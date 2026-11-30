@@ -24,6 +24,8 @@ button { font: inherit; color: inherit; }
 /* ---------- the canvas: one transformed layer; boards at canvas px inside it ---------- */
 #view { position: fixed; inset: 0; overflow: hidden; touch-action: none; cursor: default; }
 #view.panning { cursor: grabbing; }
+#layer > .dropped { z-index: 1; }
+#layer > .held { z-index: 2; }
 #layer { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
 #layer.moving { will-change: transform; }
 #layer.anim { transition: transform .2s cubic-bezier(.2, .8, .2, 1); }

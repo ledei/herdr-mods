@@ -73,6 +73,14 @@ export function createBoards({ layer, canvas, boardsUrl, camera, onChange }) {
     b.el.classList.toggle('off', b.page !== page);
     mark(b);
   }
+  /** The person's drag: the board at x, y now (canvas.json follows through the server). False when it is gone. */
+  function move(file, x, y) {
+    const b = all.get(file);
+    if (!b) return false;
+    Object.assign(b, { x, y });
+    if (b.el) place(b);
+    return true;
+  }
   function build(b) {
     const d = el('div', 'board');
     d.dataset.file = b.file;
@@ -414,7 +422,7 @@ export function createBoards({ layer, canvas, boardsUrl, camera, onChange }) {
   }
 
   return {
-    setBoards, showPage, bounds, budget, extra, visible, ask, wantThumbs, thumbReady, thumbFailed, retryThumb, fileChanged, zoomed, setPlaying,
+    setBoards, showPage, move, bounds, budget, extra, visible, ask, wantThumbs, thumbReady, thumbFailed, retryThumb, fileChanged, zoomed, setPlaying,
     get: (file) => all.get(file) || null,
     shown: () => shown,
     painted: () => visible().every((b) => b.missing || b.painted),

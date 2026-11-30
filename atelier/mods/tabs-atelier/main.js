@@ -1,7 +1,7 @@
 // The tab bar with the panel pills (Files, Changes, Browser when installed, Atelier), from herdr-figcraft-atelier.
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, exec, appHome, checking } from "herdr";
+import { spaces, panes, run, openOverlay, theme, window, shared, setShared, layout, settings, exec, appHome, checking } from "herdr";
 import { sizeCmds } from "./sizes.js";
 
 function find(node, id) {
@@ -76,7 +76,8 @@ export default class Tabs extends View {
   syncPanel(space, panel, body, enabled) {
     if (!space || !panel) return;
     const now = panel.hidden ? null : body?.active ?? null;
-    if (space.id !== this.space) {
+    const switched = space.id !== this.space;
+    if (switched) {
       const first = this.space === undefined;
       this.space = space.id; this.pending = null;
       if (!(first && !(space.id in this.panels))) {
@@ -90,12 +91,17 @@ export default class Tabs extends View {
       }
     }
     // Until the restore lands (or something else won), the old state isn't a choice.
+    const restored = Boolean(this.pending);
     if (this.pending) {
       if (this.pending.want !== now && Date.now() < this.pending.until) return;
       this.pending = null;
     }
-    if (this.panels[space.id] === now) return;
+    const was = this.panels[space.id];
+    if (was === now) return;
     this.panels[space.id] = now;
+    // The person closed the side panel (pill or key; a space switch restores to what was stored): its mods end their processes.
+    // What a restore or a space switch ends in (a pill that is gone, a restore that never landed) is nobody's close.
+    if (was && !now && !restored && !switched) setShared("panel.closed", Date.now());
     localStorage.setItem("panels", JSON.stringify(this.panels));
   }
 

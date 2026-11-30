@@ -17,6 +17,7 @@ import { send, sendJson, inside, sendFile } from './http.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PORTS = [47900, 47999];
+const IDLE_MS = Number(process.env.ATELIER_IDLE_MS) || 30000; // run from the command line, it leaves after this long unused
 const defaultHome = () => path.join(process.env.HERDR_APP_HOME || path.join(os.homedir(), '.config', 'herdr-app'), 'data', 'atelier');
 
 function listen(handler, from) {
@@ -44,9 +45,29 @@ const labelOf = (req, port) => new RegExp(`^b([0-9a-z]{1,13})\\.localhost:${port
 const boardHostOk = (req, port) => hostOk(req, port) || labelOf(req, port) !== null;
 export { boardLabel } from './boards.mjs';
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// One start at a time per home, so the "is one running" check and the port file it ends in cannot interleave.
+// shortcut: two starts that find the same killed start's lock at once can both take it; use an OS lock if that is seen.
+async function startLock(dir) {
+  const lock = path.join(dir, 'atelierd.lock');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  for (let i = 0; i < 200; i++) {
+    try { fs.writeFileSync(lock, String(process.pid), { flag: 'wx' }); return () => fs.rmSync(lock, { force: true }); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+    let owner; try { owner = Number(fs.readFileSync(lock, 'utf8')); } catch { continue; }
+    if (owner ? !alive(owner) : i > 20) fs.rmSync(lock, { force: true }); // left by a start that was killed
+    else await sleep(50);
+  }
+  throw new Error('atelierd is already running or starting (its start lock is held)');
+}
+
 /** Starts both listeners. opts: {home, runtime, dsDirs, shellDir, quiet}. Resolves {ui, boards, token, registry, close}. */
 export async function start(opts = {}) {
   const home = path.resolve(opts.home || process.env.ATELIER_HOME || defaultHome());
+  const release = await startLock(path.join(home, 'run'));
+  try { return await listenAll(home, opts); } finally { release(); }
+}
+
+async function listenAll(home, opts) {
   const portFile = path.join(home, 'run', 'atelierd.json');
   const other = await running(portFile);
   if (other) throw new Error(`atelierd is already running (pid ${other.pid}, ${other.ui})`);
@@ -96,23 +117,33 @@ export async function start(opts = {}) {
   fs.renameSync(tmp, portFile);
   if (!opts.quiet) console.log(JSON.stringify({ ui: info.ui, boards: info.boards, pid: info.pid }));
 
+  // Only this server's port file: a newer one may have written its own.
+  const forget = () => { try { if (JSON.parse(fs.readFileSync(portFile, 'utf8')).token === token) fs.rmSync(portFile); } catch { /* gone */ } };
   let closed = false;
   async function close() {
     if (closed) return;
     closed = true;
-    api.close();
+    const chromeGone = api.close();
     registry.close();
     for (const s of [uiServer, boardsServer]) s.closeAllConnections();
-    await Promise.all([uiServer, boardsServer].map((s) => new Promise((r) => s.close(r))));
-    try { if (JSON.parse(fs.readFileSync(portFile, 'utf8')).token === token) fs.rmSync(portFile); } catch { /* gone */ }
+    await Promise.all([chromeGone, ...[uiServer, boardsServer].map((s) => new Promise((r) => s.close(r)))]);
+    forget();
   }
-  return { ...info, registry, close };
+  // Leaving because unused: take back the port file and stop listening first (a later call finds no server and starts
+  // one), answer what was already accepted, then close.
+  async function leave() {
+    forget();
+    uiServer.close();
+    do await sleep(250); while (api.busy());
+    await close();
+  }
+  return { ...info, registry, close, leave, idleFor: api.idleFor };
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   start().then((d) => {
     const stop = () => d.close().then(() => process.exit(0));
-    process.on('SIGINT', stop);
-    process.on('SIGTERM', stop);
+    for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, stop);
+    const idle = setInterval(() => { if (d.idleFor() >= IDLE_MS) { clearInterval(idle); d.leave().then(() => process.exit(0)); } }, Math.min(IDLE_MS, 5000));
   }, (e) => { console.error(String(e.message || e)); process.exit(/already running/.test(e.message) ? 0 : 1); });
 }

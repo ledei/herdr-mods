@@ -55,4 +55,6 @@ window size) and `lease` every 250 ms while the panel draws: without a lease the
 The helper answers with `tab` (url, title, loading, history state, active), `key` (shortcuts it took),
 `picked` and `cookies`. It places its window above Herdr's with
 `order(.above, relativeTo:)` and follows Herdr's window from `CGWindowListCopyWindowInfo`. It exits when
-Herdr does.
+Herdr does, when you close the side panel (nothing starts until the panel is first shown; a running agent request finishes first; agents' tabs close too, and their next tool call
+starts it again), and after
+10 minutes with no panel and no request.

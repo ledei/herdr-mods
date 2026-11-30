@@ -13,6 +13,9 @@ const BAR = 36;
 const STRIP = 30; // the tab strip under the toolbar
 const CHROME = BAR + STRIP;
 const DIALOG = "herdr-browser.dialog"; // set by the import dialog while it is open (see browser-import)
+// Set by the tab bar when the person closes the side panel. A hidden copy stays alive and gets no close(), so this is
+// what ends the helper (every tab, agents’ too); drawing again, or an agent’s next tool call, starts it.
+const CLOSED = "panel.closed";
 // Herdr binds cmd-t/cmd-w to its own tabs. Deeper key contexts win, so these reach the panel first.
 const BINDINGS = [
   { keystroke: "cmd-t", action: "herdr_browser::new_tab", context: "HerdrBrowser" },
@@ -66,6 +69,8 @@ export default class Browser extends View {
     this.status = "Starting browser…";
     this.nq = Promise.resolve();
     this.live = new Map(); // tab id -> { loading, canBack, canForward }, from `tab` events
+    this.stopped = true; // no helper until this copy is drawn: a reload or a restart can come with the panel closed
+    this.closedSeen = shared(CLOSED); // an earlier close is not news
     this.bindKeys(undefined, cx);
     if (checking()) return;
     cx.timer.every(3000, (cx) => this.watchKeys(cx));
@@ -79,7 +84,7 @@ export default class Browser extends View {
   // Herdr reinstalls its keys, clearing ours, whenever keys.json's mtime changes (a save without edits too) or
   // the file is missing (then on every poll). So track the same signal: the mtime, read with stat.
   watchKeys(cx) {
-    if (this.statting) return;
+    if (this.statting || this.stopped) return;
     this.statting = true;
     cx.spawn(async (cx) => {
       let mtime = null;
@@ -119,6 +124,7 @@ export default class Browser extends View {
     this.webBin = `${appHome()}/bin/herdr-web`;
     try { this.hpid = parseInt((await exec("/bin/sh", ["-c", "echo $PPID"])).stdout, 10) || 0; } catch { this.hpid = 0; }
     while (!this.closed) {
+      if (this.stopped) { await wait(cx, 250); continue; }
       try {
         await this.nativeSession(cx);
       } catch (e) {
@@ -307,6 +313,10 @@ export default class Browser extends View {
   }
 
   nativeTick(cx) {
+    const closed = shared(CLOSED);
+    if (closed !== this.closedSeen) { this.closedSeen = closed; this.stopped = true; }
+    // Repeated until the socket ends: a close that came while the helper was still starting reaches it too.
+    if (this.stopped) { this.nraw({ op: "quit" }); this.shown = false; this.lastRect = ""; this.rendered = false; return; }
     if (!this.nsock) { this.rendered = false; return; }
     this.seedUser();
     if (this.dialogOpen()) {
@@ -419,7 +429,7 @@ export default class Browser extends View {
 
   async close() {
     this.closed = true;
-    if (this.nsock) { this.nraw({ op: "hide" }); this.nend?.(); }
+    if (this.nsock) { this.nraw({ op: "quit" }); await this.nq; this.nend?.(); }
   }
 
   message() {
@@ -427,7 +437,8 @@ export default class Browser extends View {
     return !this.nsock ? this.status ?? "Starting browser…" : this.gapR == null ? "Move the pointer over the page" : null;
   }
 
-  render() { this.rendered = true; return this.renderReal(); }
+  // Drawn: the run loop starts the helper, and an open panel has used up any earlier close.
+  render() { this.rendered = true; this.stopped = false; this.closedSeen = shared(CLOSED); return this.renderReal(); }
   renderReal() {
     const t = theme(), s = this.state;
     this.syncShown();

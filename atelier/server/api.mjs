@@ -27,7 +27,7 @@ const tokenOk = (got, token) => typeof got === 'string' && got.length === token.
 export function createApi({ registry, token, origins }) {
   const clients = new Set(); // {res, role, canvas}
   const pending = new Map(); // cmd id → {res, timer}
-  let lastView = null, shellGone = 0;
+  let lastView = null, shellGone = 0, busy = 0, lastUsed = Date.now();
   // Home is where the registry lives (<home>/canvases.json); the boards origin is known once both listeners are up.
   const thumbs = createThumbs({ home: path.dirname(registry.file), boards: () => origins.boards, emit: (ev) => registry.emit('event', ev) });
   // Play, wait, state, logs and shots (T7). atelier-web, the native view, writes live snapshots under its own folder,
@@ -58,7 +58,7 @@ export function createApi({ registry, token, origins }) {
     res.write('retry: 1000\n\n');
     const k = { res, role: url.searchParams.get('role') === 'shell' ? 'shell' : 'viewer', canvas: url.searchParams.get('canvas') || null };
     clients.add(k);
-    req.on('close', () => { clients.delete(k); if (k.role === 'shell') shellGone = Date.now(); });
+    req.on('close', () => { clients.delete(k); lastUsed = Date.now(); if (k.role === 'shell') shellGone = Date.now(); });
   }
 
   // Agent → shell: queued as an SSE event; resolves with the shell's POST /__agent/result, 504 on timeout.
@@ -208,6 +208,8 @@ export function createApi({ registry, token, origins }) {
     const bearer = /^Bearer (\S+)$/.exec(req.headers.authorization || '')?.[1];
     if (p === '/__atelier/events' && req.method === 'GET') return tokenOk(bearer ?? url.searchParams.get('t'), token) ? events(req, res, url) : sendJson(res, 401, { error: 'token required' });
     if (!tokenOk(bearer, token)) return sendJson(res, 401, { error: 'token required' });
+    busy++;
+    res.once('close', () => { busy--; lastUsed = Date.now(); });
     if (mounted.some((m) => m(req, res, url))) return;
     try {
       const out = await route(req, res, url);
@@ -219,14 +221,18 @@ export function createApi({ registry, token, origins }) {
     }
   }
 
+  // How long nothing has used atelierd: 0 while a page listens or a request runs.
+  handle.idleFor = () => (clients.size || busy ? 0 : Date.now() - lastUsed);
+  handle.busy = () => busy > 0;
   handle.close = () => {
     comments.close();
-    thumbs.close();
+    const gone = thumbs.close();
     clearInterval(heartbeat);
     registry.off('event', broadcast);
     for (const k of clients) k.res.end();
     for (const { res, timer } of pending.values()) { clearTimeout(timer); sendJson(res, 503, { error: 'atelierd stopped' }); }
     pending.clear();
+    return gone;
   };
   return handle;
 }

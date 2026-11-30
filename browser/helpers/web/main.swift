@@ -594,13 +594,41 @@ func removePortFile() {
 }
 func quit() { removePortFile(); exit(0) }
 
+// The person closed the panel: the running requests finish, nothing waiting starts, then the helper leaves. A panel
+// that draws again (`reopened`) calls it off.
+var closingSince: Date?
+func closePanel() {
+  if closingSince == nil {
+    closingSince = Date()
+    if !pickWaiters.isEmpty { cancelPick("Select element was cancelled: the Browser panel closed") }
+  }
+  rect = nil; leaseUntil = .distantPast; if winShown { hideWin() } // off the screen at once, whatever is still running
+  quitIfDone()
+}
+// 0.2 s after the last answer, so it is on its way. Every tool has a shorter deadline than the 35 s cap.
+func quitIfDone() {
+  guard let since = closingSince else { return }
+  if Date().timeIntervalSince(since) > 35 || groups.values.allSatisfy({ $0.inflight == 0 && Date().timeIntervalSince($0.lastDone) > 0.2 }) { quit() }
+}
+func reopened() {
+  guard closingSince != nil else { return }
+  closingSince = nil
+  for g in groups.values { pump(g) }
+}
+
 var lastSecond = Date.distantPast
 var lastMinute = Date()
+// With no panel, a helper an agent started lives while it is used, then this much longer.
+let idleExit = arg("--idle-exit").flatMap(Double.init) ?? 600
+var lastUsed = Date()
 func tick() {
+  quitIfDone()
   if Date().timeIntervalSince(lastSecond) >= 1 {
     lastSecond = Date()
     if kill(herdrPid, 0) != 0 { quit() } // Herdr is gone
     if portText != nil, !FileManager.default.fileExists(atPath: portFile) { writePortFile() } // a panel's `rm -f` raced us
+    if conns.contains(where: { $0.role == "panel" }) || groups.values.contains(where: { $0.inflight > 0 || !$0.queue.isEmpty }) { lastUsed = Date() }
+    else if Date().timeIntervalSince(lastUsed) > idleExit { quit() }
   }
   if Date().timeIntervalSince(lastMinute) >= 60 { lastMinute = Date(); while let g = evictPick(keep: Int.max) { closeGroup(g) } }
   sendGroups()
@@ -687,6 +715,7 @@ func hello(_ c: Conn, _ m: [String: Any]) {
 
 func handle(_ c: Conn, _ m: [String: Any]) {
   guard let op = m["op"] as? String else { return }
+  lastUsed = Date()
   switch c.role {
   case "agent"?:
     if op == "req" { agentRequest(c, m) }
@@ -714,6 +743,7 @@ func panelOp(_ c: Conn, _ m: [String: Any]) {
   let target = id.flatMap { tabsById[$0] } ?? current
   switch op {
   case "rect":
+    reopened()
     func n(_ k: String) -> Double { (m[k] as? NSNumber)?.doubleValue ?? 0 }
     rect = (n("x"), n("y"), n("w"), n("h"), n("vw"), n("vh"))
     leaseUntil = Date().addingTimeInterval(0.7)
@@ -723,7 +753,7 @@ func panelOp(_ c: Conn, _ m: [String: Any]) {
       themeBg = c; win.backgroundColor = c
       for t in tabsById.values { t.web.underPageBackgroundColor = c }
     }
-  case "lease": leaseUntil = Date().addingTimeInterval(0.7)
+  case "lease": reopened(); leaseUntil = Date().addingTimeInterval(0.7)
   case "hide": rect = nil; leaseUntil = .distantPast; if winShown { hideWin() }
   case "tab":
     if let id = id, let t = tabsById[id] { activate(t); return }
@@ -746,7 +776,7 @@ func panelOp(_ c: Conn, _ m: [String: Any]) {
     if on { setPick(target, true) } else if !pickWaiters.isEmpty { cancelPick("Select element was cancelled") } else { setPick(target, false) }
   case "cookies": importCookies(c, m)
   case "show": show(m["group"] as? String ?? "user")
-  case "quit": quit()
+  case "quit": closePanel()
   default: break
   }
 }

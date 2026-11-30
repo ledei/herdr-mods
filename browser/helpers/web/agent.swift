@@ -110,7 +110,7 @@ func agentRequest(_ c: Conn, _ m: [String: Any]) {
 }
 
 func pump(_ g: Group) {
-  while !g.running, !g.queue.isEmpty {
+  while closingSince == nil, !g.running, !g.queue.isEmpty {
     let j = g.queue.removeFirst()
     guard j.conn.open else { continue } // dropped: Rust's reconnect-and-retry must never repeat a click
     let lim = limit(j), end = j.arrived.addingTimeInterval(lim)

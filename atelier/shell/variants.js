@@ -63,7 +63,7 @@ export function init({ layer, canvas, boardsUrl, boards, camera, page, showPage,
       if (items.length) drawGroup(g, items, sel);
     }
     const cb = compare && boards.get(compare.file);
-    if (cb?.page === p) {
+    if (cb && cb.page === p) { // p is undefined until the first page shows
       want.add('compare');
       const box = compareBox(cb);
       const v = vboard('compare', compare.file, box, { v: compare.ts, title: `${stem(compare.file)} v${compare.n}, read-only`, want: true });

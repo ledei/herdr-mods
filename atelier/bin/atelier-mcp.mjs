@@ -13,6 +13,8 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import readline from 'node:readline';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { t9Tools } from './tools/t9.mjs';
 import t10Tools from './tools/t10.mjs';
 import { t11Tools } from './tools/t11.mjs';
@@ -41,7 +43,7 @@ Variants go beside the base with atelier_board op "variant", labelled, in a vari
 Scenarios, start points and mock on/off: atelier_props get, then set to preview; persist only when the user wants a new default.
 Layout changes go through atelier_board, never by hand in canvas.json. Before the first edit to a board, atelier_version checkpoint.
 Errors in the view (erroredArtboards, firstError) come from the boards: read atelier_logs and fix them before saying done.
-If Atelier is not running, the tools say so: ask the user to open the Atelier panel in herdr.
+Atelier's server leaves when unused and a tool call starts it again. If the tools still say it is not running, ask the user to open the Atelier panel in herdr.
 Motion and transitions: atelier_record films a board (frames, filmstrip, event log); headless starts from the start state, so pass steps.
 A message part "[Atelier] <canvas> <board> marked screenshot <png> on <id> (<label>)" or "… recording …" is the user pointing: open the files; the ids are the elements meant.
 With the panel closed, play needs it, but atelier_shot runner "headless" (with steps) and atelier_logs still work.`;
@@ -56,16 +58,44 @@ function portFile() {
     const pf = JSON.parse(fs.readFileSync(PORT_FILE, 'utf8'));
     if (typeof pf.ui === 'string' && typeof pf.token === 'string') return pf;
   } catch { /* none, or half written */ }
-  throw new ToolError(NOT_RUNNING);
+  throw stopped();
+}
+
+// atelierd leaves when nothing uses it (a closed panel): a call that finds none starts it, once, and tries again.
+// Only that case retries: nothing reached a server, so nothing runs twice. ATELIER_NO_SPAWN=1 turns it off.
+const stopped = () => Object.assign(new ToolError(NOT_RUNNING), { notRunning: true });
+
+async function start() {
+  // The server installed beside this home, as the panel starts it; else the one beside this file.
+  const installed = path.join(HOME, '..', '..', 'atelier', 'server', 'atelierd.mjs');
+  const server = fs.existsSync(installed) ? installed : path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'server', 'atelierd.mjs');
+  fs.mkdirSync(path.join(HOME, 'run'), { recursive: true, mode: 0o700 });
+  const log = fs.openSync(path.join(HOME, 'atelierd.log'), 'a');
+  spawn(process.execPath, [server], { cwd: '/', detached: true, stdio: ['ignore', log, log], env: { ...process.env, ATELIER_HOME: HOME } }).on('error', () => {}).unref();
+  fs.closeSync(log);
+  for (let i = 0; i < 50; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    try { const pf = portFile(); if ((await fetch(`${pf.ui}/__atelier/ping`, { signal: AbortSignal.timeout(500) })).ok) return; } catch { /* not yet */ }
+  }
+  throw stopped();
+}
+
+async function api(method, p, body) {
+  try { return await callOnce(method, p, body); } catch (e) {
+    if (!e.notRunning || process.env.ATELIER_NO_SPAWN === '1') throw e;
+    await start();
+    return callOnce(method, p, body);
+  }
 }
 
 /** One call to atelierd. Resolves the JSON body; throws ToolError with atelierd's own error text on a non-2xx. */
-function api(method, p, body) {
-  const pf = portFile(), u = new URL(pf.ui);
+function callOnce(method, p, body) {
   const data = body === undefined ? undefined : JSON.stringify(body);
   return new Promise((ok, no) => {
+    const pf = portFile(), u = new URL(pf.ui); // inside: a missing file rejects
     const req = http.request({
       host: u.hostname, port: u.port, method, path: p, timeout: 65000,
+      agent: false, // a kept-alive socket the server is just closing would fail the call as "not running"
       headers: { host: u.host, authorization: `Bearer ${pf.token}`, ...(data ? { 'content-type': 'application/json' } : {}) },
     }, (res) => {
       const chunks = [];
@@ -78,7 +108,8 @@ function api(method, p, body) {
       });
     });
     req.on('timeout', () => req.destroy(new ToolError('Atelier did not answer in time.')));
-    req.on('error', (e) => no(e instanceof ToolError ? e : new ToolError(['ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH'].includes(e.code) ? NOT_RUNNING : `Atelier could not be reached (${e.code || 'error'}).`)));
+    req.on('error', (e) => no(e instanceof ToolError ? e : e.code === 'ECONNREFUSED' ? stopped()
+      : new ToolError(['ECONNRESET', 'EHOSTUNREACH'].includes(e.code) ? NOT_RUNNING : `Atelier could not be reached (${e.code || 'error'}).`)));
     req.end(data);
   });
 }

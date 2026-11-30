@@ -119,36 +119,89 @@ function errorCard(b) {
 }
 $('errcard').querySelector('.x').onclick = () => { $('errcard').hidden = true; };
 
-// ---------- pointer: drag pans, a click selects (name strip: the board; inside a board with Select: the element) ----------
+// ---------- pointer: a click selects (name strip: the board; inside a board with Select: the element). A drag that starts
+// on a board or its name strip with Select moves that board (Cmd-Z puts it back); any other drag, and two-finger
+// scroll anywhere, pans ----------
 let drag = null;
+const moves = []; // {file, from, to}: the person's board moves, newest last
+const hits = (e) => {
+  const all = document.elementsFromPoint(e.clientX, e.clientY);
+  return { all, lbl: all.find((n) => n.classList?.contains('lbl')), board: all.find((n) => n.classList?.contains('board')) };
+};
+// Canvas px under the pointer.
+const world = (e) => { const { s, tx, ty } = camera.get(); return { x: (e.clientX - tx) / s, y: (e.clientY - ty) / s }; };
+function moveBoard(file, { x, y }) {
+  if (!boards.move(file, x, y)) return false;
+  outline(); // rings, pins, scope and variant frames follow
+  return true;
+}
+// The board in hand, and its strip, lie above the others.
+const holdBoard = (file, on) => { const b = boards.get(file); for (const n of [b?.el, b?.lbl]) n?.classList.toggle('held', on); };
+// A dropped board stays above the ones it covers. Drawing order only, nothing saved.
+// shortcut: only the latest drop is raised; keep an order if overlapping stacks become common.
+function raise(file) {
+  for (const n of layer.querySelectorAll('.dropped')) n.classList.remove('dropped');
+  const b = boards.get(file); for (const n of [b?.el, b?.lbl]) n?.classList.add('dropped');
+}
+const unsaved = new Map(); // file → {n: saves under way, filed: where canvas.json has the board, failed}
+function saveMove(file, to, from) {
+  const u = unsaved.get(file) ?? { n: 0, filed: from };
+  unsaved.set(file, u);
+  u.n++;
+  api.json('POST', '/__agent/board', { canvas: canvas.id, op: 'move', file, ...to })
+    .then(() => { u.filed = to; }, () => { u.failed = true; })
+    .finally(() => {
+      if (--u.n) return;
+      unsaved.delete(file);
+      if (!u.failed) return;
+      moveBoard(file, u.filed); // not saved: back, then to what canvas.json says now (someone else may have moved it)
+      reloadCanvas().catch(() => {});
+    });
+}
 view.addEventListener('pointerdown', (e) => {
   if ((e.button !== 0 && e.button !== 1) || full) return; // Play full screen: the gutter holds the board
   if (e.button === 0 && (tool === 'comment' ? comments.down(e) : tool === 'area' && scope.down(e))) return; // a pin, an area
   drag = { x: e.clientX, y: e.clientY, moved: false, id: e.pointerId };
+  if (e.button === 0 && tool === 'select' && boards) {
+    const top = hits(e).all.find((n) => n.classList?.contains('lbl') || n.classList?.contains('board')); // what is seen on top
+    const b = boards.get(top?.dataset.file);
+    if (b) { const at = world(e); drag.board = { file: b.file, from: { x: b.x, y: b.y }, dx: b.x - at.x, dy: b.y - at.y }; }
+  }
   view.setPointerCapture(e.pointerId);
 });
 view.addEventListener('pointermove', (e) => {
   if (!drag || e.pointerId !== drag.id) return;
   const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
   if (!drag.moved && Math.hypot(dx, dy) < 4) return;
-  if (!drag.moved) { drag.moved = true; view.classList.add('panning'); }
+  if (!drag.moved) { drag.moved = true; view.classList.add('panning'); if (drag.board) holdBoard(drag.board.file, true); }
   drag.x = e.clientX; drag.y = e.clientY;
-  camera.pan(dx, dy);
+  const m = drag.board;
+  if (!m) return camera.pan(dx, dy);
+  const at = world(e); // from the camera as it is now: a scroll during the drag carries the board along
+  m.to = { x: Math.round(at.x + m.dx), y: Math.round(at.y + m.dy) };
+  moveBoard(m.file, m.to);
 });
 view.addEventListener('pointerup', (e) => {
   if (!drag || e.pointerId !== drag.id) return;
-  const moved = drag.moved;
+  const { moved, board: m } = drag;
   drag = null;
   view.classList.remove('panning');
+  if (m) holdBoard(m.file, false);
+  if (moved && m?.to) { raise(m.file); moves.push(m); saveMove(m.file, m.to, m.from); boards.budget(keep); queueView(); }
   if (moved || e.button !== 0) return;
-  const hit = document.elementsFromPoint(e.clientX, e.clientY);
-  const lbl = hit.find((n) => n.classList?.contains('lbl')), board = hit.find((n) => n.classList?.contains('board'));
+  const { all: hit, lbl, board } = hits(e);
   if (board && hit.some((n) => n.classList?.contains('retry'))) return boards.retryThumb(board.dataset.file);
   if (lbl) return select({ board: lbl.dataset.file });
   if (board && tool === 'select') return pick(boards.get(board.dataset.file), e);
   if (!board) select();
 });
-view.addEventListener('pointercancel', () => { drag = null; view.classList.remove('panning'); });
+// A drag given up (pointercancel, Esc): the board goes back, nothing is saved.
+function dropDrag() {
+  if (drag?.board) holdBoard(drag.board.file, false);
+  if (drag?.board?.to) moveBoard(drag.board.file, drag.board.from);
+  drag = null; view.classList.remove('panning');
+}
+view.addEventListener('pointercancel', dropDrag);
 document.addEventListener('contextmenu', (e) => e.preventDefault()); // no WebKit Back/Reload menu in the canvas
 
 // ---------- toolbar, pages, zoom, keys ----------
@@ -257,9 +310,14 @@ $('zoom').onclick = () => fitPage(true);
 const esc = () => { if (comments?.escape() || scope?.escape()) return; if (full) setTool('select'); else if (sel.boards.size || sel.ids.length) select(); else post({ type: 'esc' }); };
 addEventListener('keydown', (e) => {
   if (e.target.closest?.('input, textarea, [contenteditable]')) return;
-  if (e.key === 'Escape') return esc();
+  if (e.key === 'Escape') return drag?.board?.to ? dropDrag() : esc();
   if (!boards) return;
-  if ((e.key === 'v' || e.key === 'V') && !e.metaKey && !e.ctrlKey) setTool(tool === 'select' ? 'none' : 'select');
+  if (e.key === 'z' && e.metaKey && !e.shiftKey && !drag && moves.length) {
+    e.preventDefault();
+    const m = moves.pop(), b = boards.get(m.file);
+    // Someone else moved it since: their place stays.
+    if (b?.x === m.to.x && b.y === m.to.y && moveBoard(m.file, m.from)) saveMove(m.file, m.from, m.to);
+  } else if ((e.key === 'v' || e.key === 'V') && !e.metaKey && !e.ctrlKey) setTool(tool === 'select' ? 'none' : 'select');
   else if ((e.key === 'c' || e.key === 'C') && !e.metaKey && !e.ctrlKey) setTool(tool === 'comment' ? 'select' : 'comment');
   else if (e.key === 'r' && !e.metaKey && !e.ctrlKey) setTool(tool === 'area' ? 'select' : 'area');
   else if (e.key === '!' && e.shiftKey && !full) fitPage(true);

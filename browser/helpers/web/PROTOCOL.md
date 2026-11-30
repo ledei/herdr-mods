@@ -36,7 +36,7 @@ Anything this file does not fix is up to the implementer. If an implementer has 
 - If the lock fails, another herdr-web owns this pid. Swift prints `herdr-web: another instance owns <port-file>` and exits 0 before it opens a window or a listener.
 - This settles the race between the panel's spawn (which runs `rm -f` on the port file first) and the front's spawn: the first process to get the lock wins.
 - Once a second, in `tick`, Swift rewrites its port file if the file is missing. A panel that ran `rm -f` after the winner wrote the file then finds it again within about 1 s.
-- Swift removes its port file before it exits. That happens when Herdr is gone (`kill(herdrPid,0) != 0`) and on `quit`. Swift removes the file only if it still holds Swift's own port and token.
+- Swift removes its port file before it exits. That happens when Herdr is gone (`kill(herdrPid,0) != 0`), after `quit` (the panel sends it when the person closes it: running requests finish first, waiting ones do not start, and a `rect` or `lease` calls it off) and after 10 minutes (`--idle-exit <seconds>`) with no panel connected and no request. Swift removes the file only if it still holds Swift's own port and token.
 
 ### Command line
 ```

@@ -3,7 +3,8 @@
 // page rect (`rect`), keeps it shown (`lease`) and loads the shell page; mouse and keys go straight to the page.
 // Protocol: newline-delimited JSON over 127.0.0.1 TCP. First line from the client: {op:"hello", token}.
 // Every message either way carries `op`; replies to jsAsync/snapshot carry the request's `ref`.
-// The helper sends {op:"ping"} every 10 s; clients ignore it.
+// The helper sends {op:"ping"} every 10 s; clients ignore it. {op:"quit"} ends it; so do 60 s (--idle-exit <s>) with no
+// client while docked.
 // Pop-out: {op:"detach", frame?} makes the window a titled one of its own (frame: screen points, top-left origin) that
 // ignores rect/lease/hide; {op:"attach"}, closing it, Cmd-W or the shell's {type:"dock"} bring it back. The helper
 // sends {op:"mode", popped, frame?} on hello, on each change and when the popped window moves (frame: where it was
@@ -22,7 +23,8 @@ let standaloneRect: CGRect? = arg("--standalone").flatMap { s in
   let n = s.split(separator: ",").compactMap { Double($0) }
   return n.count == 4 ? CGRect(x: n[0], y: n[1], width: n[2], height: n[3]) : nil
 }
-guard let portFile = arg("--port-file"), herdrPid != nil || standaloneRect != nil else {
+let portFile = arg("--port-file") ?? "" // a global, not a guard binding: attach() reaches quit() before its line
+if portFile.isEmpty || (herdrPid == nil && standaloneRect == nil) {
   FileHandle.standardError.write("usage: atelier-web (--herdr-pid <pid> | --standalone x,y,w,h) --port-file <path> [--snap-dir <dir>]\n".data(using: .utf8)!)
   exit(2)
 }
@@ -31,6 +33,12 @@ let parentPid = getppid()
 let snapDirs = ([URL(fileURLWithPath: portFile).deletingLastPathComponent().path] + [arg("--snap-dir")].compactMap { $0 })
   .map { URL(fileURLWithPath: $0).standardizedFileURL.resolvingSymlinksInPath().path }
 let token = (0..<24).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
+
+// Gone with its port file, so no panel dials a dead port.
+func quit() {
+  if (try? String(contentsOfFile: portFile, encoding: .utf8))?.hasSuffix(token) == true { unlink(portFile) }
+  exit(0)
+}
 
 // MARK: window
 
@@ -365,9 +373,14 @@ final class WindowEvents: NSObject, NSWindowDelegate {
 }
 let windowEvents = WindowEvents()
 
+// No client for this long and no window of its own: the panel that started it is gone without a word.
+let idleExit = arg("--idle-exit").flatMap(Double.init) ?? 60
+var lastClient = Date()
+
 func tick() {
+  if !authed.isEmpty || popped { lastClient = Date() } else if Date().timeIntervalSince(lastClient) > idleExit { quit() }
   if let s = standaloneRect {
-    if getppid() != parentPid { exit(0) } // the test runner is gone
+    if getppid() != parentPid { quit() } // the test runner is gone
     if popped { return } // its own window: it stays where the person put it
     if current == nil || hidden { if shown { win.orderOut(nil); shown = false }; return }
     place(s)
@@ -375,7 +388,7 @@ func tick() {
     return
   }
   guard let pid = herdrPid else { return }
-  if kill(pid, 0) != 0 { exit(0) } // Herdr is gone
+  if kill(pid, 0) != 0 { quit() } // Herdr is gone
   if popped { return }
   guard let r = rect, Date() < leaseUntil, current != nil, let h = herdrWindow(pid), r.w > 8, r.h > 8, r.vw > 0, r.vh > 0 else {
     if shown { win.orderOut(nil); shown = false }
@@ -497,6 +510,7 @@ func handle(_ m: [String: Any]) {
     let f = m["frame"] as? [String: Any], v = ["x", "y", "w", "h"].compactMap { (f?[$0] as? NSNumber)?.doubleValue }
     detach(v.count == 4 ? CGRect(x: v[0], y: v[1], width: v[2], height: v[3]) : nil)
   case "attach": attach()
+  case "quit": quit()
   case "front": if popped { win.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
   case "state":
     send(["op": "state", "ref": m["ref"] ?? "", "popped": popped, "titled": win.styleMask.contains(.titled), "visible": win.isVisible,

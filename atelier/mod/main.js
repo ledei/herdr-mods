@@ -1,11 +1,12 @@
 // Atelier v2: the herdr panel that hosts the Atelier shell page in a native WebKit view (atelier-web).
 // herdr draws only the strip on top (canvas, agent, composer, Send, full screen, pop out); every canvas control lives
-// in the page. The panel copy owns the sessions: it starts atelierd (shared, keeps running) and atelier-web (exits
-// with herdr), opens the canvas, and each tick tells atelier-web where the page is (rect), keeps it shown (lease) or
-// hides it. Three views (native.js modeStep): in the panel, popped out into atelier-web's own window, or full screen.
+// in the page. The panel copy owns the sessions: it starts atelierd (shared, leaves when no page or agent uses it) and
+// atelier-web (quits when the person closes the panel, or with herdr), opens the canvas, and each tick tells
+// atelier-web where the page is (rect), keeps it shown (lease) or hides it. Three views (native.js modeStep): in the panel, popped out into atelier-web's own window, or full screen.
 // Shared keys: atelier.popped (true while the page is in its own window; the pill shows a dot), atelier.full (the
 // layout nodes full screen hid), atelier.dialog and herdr-browser.dialog (a dialog's open time in ms, or "closed": the
-// page hides while one is open).
+// page hides while one is open), panel.closed (set by the tab bar when the person closes the side panel). A hidden copy
+// stays alive and gets no close(), so that key is what ends the processes; drawing again starts them.
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
 import { exec, appHome, checking, theme, settings, shared, setShared, layout, run, closeOverlay, props, pickFolder, nextCommand } from "herdr";
@@ -24,6 +25,7 @@ const MODE_REF = "shell-mode"; // the jsAsync that tells the shell its view
 const AGENT_REF = "shell-agent"; // the jsAsync that tells the shell the picked agent (T12)
 const SENT_REF = "shell-sent"; // the jsAsync that tells the shell its tray went out
 const DIALOGS = ["herdr-browser.dialog", "atelier.dialog"];
+const CLOSED = "panel.closed";
 const MAX_RECENT = 8;
 
 const wait = (cx, ms) => new Promise((resolve) => cx.timer.after(ms, () => resolve()));
@@ -70,12 +72,17 @@ export default class Atelier extends View {
     this.checks = 0;
     this.hidingLogged = new Set(); // overlay names already logged as hiding the page
     this.mode = N.initialMode(null, null);
+    // Nothing starts until this copy is drawn (a reload or a restart can come with the panel closed). A popped-out
+    // window is on screen without it, so a reload during one reconnects.
+    this.stopped = !shared("atelier.popped");
+    this.closedSeen = shared(CLOSED); // an earlier close is not news
     agent.setup(this);
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
         if (c === "focus") this.handle.focus();
         else if (c === "front") this.send_({ op: "front" }); // the pill, while popped: that window comes forward
+        else if (c === "refresh") this.reload(cx);
         cx.notify();
       }
     });
@@ -110,6 +117,7 @@ export default class Atelier extends View {
     this.webDir = `${appHome()}/data/atelier-web`;
     log(`start panel herdr=${this.hpid}`);
     while (!this.closed) {
+      if (this.stopped) { await wait(cx, 250); continue; }
       try { await this.session(cx); } catch (e) { this.setStatus(`Atelier error: ${e?.message ?? e}`, cx); }
       if (this.closed) return;
       await wait(cx, 1000);
@@ -264,7 +272,7 @@ export default class Atelier extends View {
     if (d) return d;
     if (Date.now() - (this.launched ?? 0) > 5000) {
       this.launched = Date.now();
-      // Detached and shared: it outlives this herdr. The pid file is for stopping it by hand.
+      // Detached and shared between herdr windows: it exits on its own once idle. The pid file is for stopping it by hand.
       await exec("/bin/sh", ["-c", 'mkdir -p "$1/run" && cd / && { ATELIER_HOME="$1" nohup node "$2" >>"$1/atelierd.log" 2>&1 & echo $! > "$1/run/atelierd.pid"; }', "sh", home, `${appHome()}/atelier/server/atelierd.mjs`]);
       log("atelierd started");
     }
@@ -282,6 +290,7 @@ export default class Atelier extends View {
       const r = await http(d, "POST", "/__atelier/open", { path });
       if (r?.status !== 200 || !r.json?.id) throw new Error(r?.json?.error ?? "atelierd didn't answer");
       this.canvas = { path, dir: r.json.path || path, id: r.json.id, ui: d.ui, token: d.token }; // dir: the real path atelierd writes under
+      this.refreshSeen = await readText(`${this.canvas.dir}/.atelier/refresh`); // a request already there is not a new one
       // A new document each time (shellUrl's load): the shell loads with this canvas and gets this token.
       this.send_({ op: "go", id: TAB, url: N.shellUrl(d.ui, r.json.id, path === this.settings.canvas ? this.settings.board : undefined, Date.now()) });
       log(`open canvas id=${r.json.id}`);
@@ -292,6 +301,29 @@ export default class Atelier extends View {
       log(`open canvas failed: ${e?.message ?? e}`);
       this.setStatus(`Couldn't open ${canvasName(path)}: ${e?.message ?? e}`, cx);
     }
+  }
+
+  // The update button, the "refresh" key command and a changed <canvas>/.atelier/refresh (an agent touches it after it
+  // adds or changes a board) all load the page again: the same canvas and board, new boards and files included.
+  reload(cx) {
+    if (!this.canvas || this.reloading) return;
+    this.reloading = true;
+    this.flash("Updating…", cx);
+    cx.spawn(async (cx) => {
+      try { await this.openCanvas(this.canvas.path, cx); } finally { this.reloading = false; }
+    });
+  }
+
+  checkRefresh(cx) {
+    const dir = this.canvas?.dir;
+    if (!dir || this.checkingRefresh) return;
+    this.checkingRefresh = true;
+    readText(`${dir}/.atelier/refresh`).then((t) => {
+      if (t === null || t === this.refreshSeen || this.canvas?.dir !== dir) return;
+      this.refreshSeen = t;
+      log("refresh requested");
+      this.reload(cx);
+    }).finally(() => { this.checkingRefresh = false; });
   }
 
   /** path first in Recent; open: also the canvas to open next time. Written only when that changes something. */
@@ -322,10 +354,19 @@ export default class Atelier extends View {
   // ---- each tick: theme, a restarted atelierd, and where the page is ----
 
   tick(cx) {
+    const closed = shared(CLOSED);
+    // Popped out, the canvas is its own window and stays: the close waits, and counts if it docks into a closed panel.
+    if (closed !== this.closedSeen && !this.mode.popped) {
+      this.closedSeen = closed;
+      this.stopped = true;
+    }
+    // Repeated until the socket ends: a close that came while the helper was still starting reaches it too.
+    if (this.stopped) { this.send_({ op: "quit" }); this.rendered = false; return; }
     if (!this.sock) { this.rendered = false; return; }
     const bg = theme().background;
     if (bg && bg !== this.sentBg) { this.sentBg = bg; this.send_({ op: "theme", bg }); }
     if (this.canvas && ++this.checks % 8 === 0) this.checkAtelierd(cx);
+    if (this.canvas && this.checks % 2 === 0) this.checkRefresh(cx);
     this.tellAgent(); // a pick, or the agents in the space changed
     if (this.mode.full) this.view({ type: "layout" }, cx); // the panel closed or another picked: the chat comes back
     this.place();
@@ -339,7 +380,9 @@ export default class Atelier extends View {
     this.checking_ = true;
     readText(`${appHome()}/data/atelier/run/atelierd.json`).then((t) => {
       const d = N.parseAtelierd(t);
-      if (this.canvas && d && d.token !== this.canvas.token) { log("atelierd restarted: reopening"); cx.spawn((cx) => this.openCanvas(this.canvas.path, cx)); }
+      // No port file while the panel shows: atelierd left (idle, its page's stream gone), so open again.
+      const gone = t === null && this.lastPlace?.shown;
+      if (this.canvas && (gone || (d && d.token !== this.canvas.token))) { log(gone ? "atelierd left: reopening" : "atelierd restarted: reopening"); cx.spawn((cx) => this.openCanvas(this.canvas.path, cx)); }
     }).finally(() => { this.checking_ = false; });
   }
 
@@ -348,7 +391,8 @@ export default class Atelier extends View {
   pollOverlays(cx) {
     const now = Date.now();
     const fast = Boolean(this.canvas && this.lastPlace?.shown && !this.mode.popped);
-    if (!this.sock || !this.herdrBin || !N.pollDue(this.poll, now, fast)) return;
+    // A hidden panel asks nothing: each ask runs a process.
+    if (this.stopped || !this.sock || !this.herdrBin || this.lastPlace?.shown === false || !N.pollDue(this.poll, now, fast)) return;
     this.poll = N.pollStart(this.poll, now);
     cx.spawn(async (cx) => {
       let out = null; // an error reply or a failed run reads as no answer
@@ -441,8 +485,9 @@ export default class Atelier extends View {
 
   async close() {
     this.closed = true;
+    if (shared("atelier.popped")) setShared("atelier.popped", false); // its window goes with the helper
     if (this.stale) return;
-    if (this.sock) { this.send_({ op: "hide" }); this.end?.("the panel closed"); }
+    if (this.sock) { this.send_({ op: "quit" }); await this.q; this.end?.("the panel closed"); }
   }
 
   // ---- drawing ----
@@ -450,6 +495,8 @@ export default class Atelier extends View {
   render(cx) {
     if (this.stale) return div();
     this.rendered = true;
+    this.stopped = false; // drawn again: the run loop starts the processes
+    this.closedSeen = shared(CLOSED); // an open panel has used up any earlier close
     const c = palette(), t = theme();
     return v_flex().id("atelier-root").size_full().bg(t.background).text_color(c.text)
       .track_focus(this.handle)
@@ -485,6 +532,7 @@ export default class Atelier extends View {
     const mode = N.modeOf(this.mode);
     if (mode === "popped") return [iconButton("bring-back", "dock", "Bring Atelier back", go({ type: "panel" }))];
     return [
+      iconButton("refresh", "refresh", "Update the board", (_e, cx) => { this.menu = null; this.reload(cx); }),
       mode === "full" ? iconButton("full", "collapse", "Show the chat (Esc)", go({ type: "panel" })) : iconButton("full", "expand", "Full screen", go({ type: "full" })),
       iconButton("pop-out", "popout", "Pop out into its own window", go({ type: "popOut", frame: this.settings.popFrame })),
     ];

@@ -5,6 +5,7 @@ format Claude Design uses. Atelier shows it in a side panel next to your coding 
 through Atelier's MCP tools while you watch.
 
 - Pan and zoom the canvas, open pages, select elements or whole boards.
+- Drag a board to place it somewhere else (Select tool); ⌘Z puts it back. Scroll, or drag empty space, to pan.
 - Pin comments on an element; your agent reads them and answers in the thread.
 - **Play**: the ▷ PLAY pill on a board's name strip clicks through it as a live prototype, on the canvas or full screen.
 - Variants of a board, side by side, and a copy of the whole canvas to try things in.
@@ -40,6 +41,10 @@ UI and runtime into `<home>/atelier`, and adds the `atelier` layout if you don't
 To keep your own layout and add the pill to it instead, give its tab bar block `"content": {"mod": "tabs-atelier",
 "props": {"start": "none"}}` and add `{"id": "atelier", "type": "block", "content": {"mod": "atelier"}}` to its
 `panel-body` stack. `start: "none"` keeps spaces from opening on Atelier until you pick it.
+
+Closing the side panel ends what Atelier runs: `atelier-web` quits, and `atelierd` and its thumbnail Chrome leave
+within about a minute of their last use (a popped-out canvas stays). Opening the panel starts them again, and so does an
+agent's next Atelier tool call.
 
 ## Connect your agents
 

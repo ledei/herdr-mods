@@ -4,7 +4,7 @@
 // the older ones of that file.
 // get() answers from the cache, or starts a render and says pending; the render's end is emitted as
 // {type:"thumb", canvas, file, sha, w, h} (or {…, error}) so the shell fetches it then.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -14,7 +14,7 @@ import { ownDir } from './versions.mjs';
 const CHROME = process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const PORTS = [47950, 47999]; // never 9333
 const PAGES = 6; // renders at once
-const BOOT_MS = 8000, RENDER_MS = 20000;
+const BOOT_MS = 8000, RENDER_MS = 20000, IDLE_MS = 60000, KILL_MS = 5000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const free = (p) => new Promise((r) => { const s = net.createServer().once('error', () => r(false)).listen(p, '127.0.0.1', () => s.close(() => r(true))); });
 const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -53,7 +53,13 @@ async function launch(profile) {
   const exited = new Promise((r) => proc.once('exit', r).once('error', r));
   const kill = () => { try { proc.kill(); } catch { /* gone */ } };
   process.once('exit', kill);
-  const stop = async () => { process.off('exit', kill); kill(); await exited; fs.rmSync(profile, { recursive: true, force: true }); };
+  const stop = async () => {
+    process.off('exit', kill); kill();
+    const hard = setTimeout(() => proc.kill('SIGKILL'), KILL_MS);
+    await exited; clearTimeout(hard);
+    proc.stderr.destroy(); // Chrome's crash handler and Google's updater inherit it and can outlive Chrome
+    fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
+  };
   try {
     const sock = new WebSocket(ws);
     await new Promise((ok, no) => { sock.addEventListener('open', ok, { once: true }); sock.addEventListener('error', () => no(new Error('no CDP socket')), { once: true }); });
@@ -99,16 +105,33 @@ const SETTLE = `(async () => {
   await new Promise((r) => setTimeout(r, 300));
 })()`;
 
-/** home: ATELIER_HOME (the profile goes under run/); boards(): the boards origin; emit(ev): the SSE broadcast. */
-export function createThumbs({ home, boards, emit }) {
-  let chrome = null, closed = false, broken = null;
+/** home: ATELIER_HOME (the profile goes under run/); boards(): the boards origin; emit(ev): the SSE broadcast.
+ *  The Chrome closes after idleMs without a render or session; the next one starts it again. */
+export function createThumbs({ home, boards, emit, idleMs = IDLE_MS }) {
+  let chrome = null, closed = false, broken = null, busy = 0, idle = null, closing = Promise.resolve();
   const jobs = new Map(); // png path → render promise
   const profile = path.join(home, 'run', 'thumbs-chrome'); // one atelierd per home; wiped at each launch, so a killed one leaves nothing that grows
-  const browser = () => {
-    if (chrome) return chrome.then((b) => (b.dead() ? (chrome = null, browser()) : b));
-    chrome = launch(profile).catch((e) => { chrome = null; broken = e; throw e; });
-    return chrome;
+  // A killed atelierd runs no exit handler: end what still runs on this home's profile.
+  spawnSync('pkill', ['-f', '--', `--user-data-dir=${escape(profile)}( |$)`]);
+  // Closes the Chrome, if any; resolves once its process is gone. The next launch waits for that (same profile).
+  const drop = () => {
+    const was = chrome; chrome = null;
+    if (was) closing = was.then((b) => b.close(), () => {});
+    return closing;
   };
+  const browser = () => {
+    const mine = (chrome ??= closing.then(() => launch(profile)).catch((e) => { chrome = null; broken = e; throw e; }));
+    return mine.then((b) => {
+      if (!b.dead()) return b;
+      if (chrome === mine) drop(); // its socket is gone but its process may not be: end it, once
+      return browser();
+    });
+  };
+  async function using(fn) {
+    busy++;
+    clearTimeout(idle);
+    try { return await fn(); } finally { if (!--busy && !closed) idle = setTimeout(drop, idleMs).unref(); }
+  }
 
   async function render(c, file, w, h) {
     const b = await browser();
@@ -139,7 +162,7 @@ export function createThumbs({ home, boards, emit }) {
     if (closed) fail(503, 'atelierd is stopping');
     if (broken && !chrome) { const why = broken; broken = null; fail(503, `no Chrome for snapshots: ${why.message}`); } // the next request tries again
     if (!jobs.has(png)) {
-      const job = render(c, file, w, h).then((out) => {
+      const job = using(() => render(c, file, w, h)).then((out) => {
         let now = null; try { now = sha256(fs.readFileSync(f)); } catch { /* deleted */ }
         if (now !== sha || closed) return; // changed while it rendered: the shell asks again for the new sha
         atomicWrite(png, out);
@@ -155,7 +178,8 @@ export function createThumbs({ home, boards, emit }) {
 
   /** For the headless play runner (play.mjs): board `file` on a page of its own at its canvas size, booted and
    *  settled like a snapshot; fn({evaluate(expr), capture(clip), w, h}) runs on it, then the page is freed. */
-  async function session(c, file, fn) {
+  const session = (c, file, fn) => using(() => onPage(c, file, fn));
+  async function onPage(c, file, fn) {
     c.file(file);
     const e = c.read().obj.boards[file];
     if (!e) fail(404, 'no such board in canvas.json');
@@ -181,8 +205,8 @@ export function createThumbs({ home, boards, emit }) {
 
   async function close() {
     closed = true;
-    const b = chrome; chrome = null;
-    if (b) await b.then((x) => x.close(), () => {});
+    clearTimeout(idle);
+    await drop();
   }
   return { get, session, close };
 }
