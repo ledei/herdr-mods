@@ -144,6 +144,7 @@ export default class Browser extends View {
   async run(cx) {
     this.webBin = `${appHome()}/bin/herdr-web`;
     try { this.hpid = parseInt((await exec("/bin/sh", ["-c", "echo $PPID"])).stdout, 10) || 0; } catch { this.hpid = 0; }
+    try { this.appBin = String((await exec("/bin/ps", ["-o", "comm=", "-p", String(this.hpid)])).stdout).trim(); } catch {}
     while (!this.closed) {
       if (this.stopped) { await wait(cx, 250); continue; }
       try {
@@ -350,8 +351,23 @@ export default class Browser extends View {
   // Each tick: renew the lease if this copy drew since the last one (a hidden panel doesn't draw), else hide.
   // The page window sits above Herdr, so a Herdr dialog over the page area would be hidden behind it.
   dialogOpen() {
+    if (this.covered) return true;
     const v = shared(DIALOG);
     return typeof v === "string" && v !== "closed" && Date.now() - Number(v) < 30 * 60 * 1000;
+  }
+
+  // Herdr's own overlays (palette, Settings, menus) set no dialog key and no mod API lists them: ask the app while
+  // the panel is open. Notifications don't count: they come often and leave on their own.
+  watchOverlays(cx) {
+    if (this.asking || !this.appBin || !(this.rendered || panelOpen())) return;
+    this.asking = true;
+    cx.spawn(async () => {
+      try {
+        const { overlays } = JSON.parse((await exec(this.appBin, ["status"])).stdout);
+        this.covered = overlays.some((name) => name !== (layout()?.toast ?? "toast"));
+      } catch { this.covered = false; }
+      this.asking = false;
+    });
   }
 
   nativeTick(cx) {
@@ -362,6 +378,7 @@ export default class Browser extends View {
     if (!this.nsock) { this.rendered = false; return; }
     this.seedUser();
     this.openRequested();
+    this.watchOverlays(cx);
     if (this.dialogOpen()) {
       if (this.shown) { this.nraw({ op: "hide" }); this.shown = false; this.lastRect = ""; }
       this.rendered = false;

@@ -35,6 +35,7 @@ from Xcode or the Command Line Tools) and, if `cargo` is installed, `herdr-brows
   screenshot path) into the focused terminal when an agent runs there, without Enter, and Select stays on: pick several, then write
   your message to the agent and send it. Esc or Select again stops. With any other terminal focused, the element is
   only copied.
+- The page hides while Herdr shows its command palette, Settings, help or a menu (notifications aside).
 - **Sign-ins** copies the sign-ins of sites you pick from one of your Chrome profiles into the view. It
   reads Chrome's cookie file and needs its Keychain key: macOS asks once (choose Always Allow to stop the
   prompt). It needs `herdr-browser` (`cargo`) and Chrome, and only for importing.
