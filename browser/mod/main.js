@@ -5,7 +5,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
-import { exec, appHome, checking, notify, nextCommand, theme, spaces, panes, shared, openOverlay, layout, window, run } from "herdr";
+import { exec, appHome, checking, notify, nextCommand, theme, spaces, panes, shared, openOverlay, layout, window, run, focused } from "herdr";
 import net from "net";
 import { readFile, exists } from "fs/promises";
 
@@ -40,6 +40,13 @@ const panelOpen = () => {
 // bar's mod), so a panel opened from a key or a link shows the page before the pointer has crossed it.
 const tabsMod = (n) => (n?.id === "tabs" && n.content?.mod) || (n?.children ?? []).map(tabsMod).find(Boolean);
 const gapsKey = () => `gaps:${tabsMod(layout()) ?? "?"}`;
+
+// A picked element is page text: paste it by itself only where an agent reads it. A shell without bracketed paste
+// would run its lines.
+const agentFocused = () => {
+  const f = focused();
+  return Boolean(f && (f.agent || panes().find((p) => p.terminal === f.terminal)?.program?.agent));
+};
 
 const utf8 = (bytes) => decodeURIComponent(Array.from(bytes, (b) => "%" + b.toString(16).padStart(2, "0")).join(""));
 
@@ -247,8 +254,8 @@ export default class Browser extends View {
       if (m.cancel || m.agent) this.multiPick = false;
       if (!m.cancel) {
         if (m.agent) notify({ title: `Element sent to ${m.agent}`, body: m.summary ?? "Element", level: "success" });
-        else if (this.multiPick) {
-          // The helper put the XML on the clipboard: paste it into the focused terminal (no Enter), then pick again,
+        else if (this.multiPick && agentFocused()) {
+          // The helper put the XML on the clipboard: paste it into the focused agent (no Enter), then pick again,
           // so several elements gather in the agent's prompt before the person writes and sends it. Esc or Select stops.
           run("terminal.paste");
           this.state = { ...this.state, selecting: true };

@@ -32,8 +32,9 @@ from Xcode or the Command Line Tools) and, if `cargo` is installed, `herdr-brows
   keyboard: cmd-R and shift-cmd-R (reload, ignoring the cache), cmd-[ and cmd-] (history), cmd-T, cmd-W,
   cmd-L and cmd-1 to cmd-9; cmd-C, V, X, A and Z work in the page.
 - **Select** picks elements on the page. Each one is pasted as XML (tag, box, text, styles, ancestors, HTML and a
-  screenshot path) into the focused terminal, without Enter, and Select stays on: pick several, then write
-  your message to the agent and send it. Esc or Select again stops.
+  screenshot path) into the focused terminal when an agent runs there, without Enter, and Select stays on: pick several, then write
+  your message to the agent and send it. Esc or Select again stops. With any other terminal focused, the element is
+  only copied.
 - **Sign-ins** copies the sign-ins of sites you pick from one of your Chrome profiles into the view. It
   reads Chrome's cookie file and needs its Keychain key: macOS asks once (choose Always Allow to stop the
   prompt). It needs `herdr-browser` (`cargo`) and Chrome, and only for importing.
