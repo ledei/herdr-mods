@@ -326,6 +326,8 @@ final class PickHandler: NSObject, WKScriptMessageHandler {
     let path = dir.appendingPathComponent("\(Int(Date().timeIntervalSince1970 * 1000)).png")
     func finish() {
       xml = xml.replacingOccurrences(of: "__SHOT__", with: path.path)
+      // Page text ends up pasted into a terminal: no control characters (a carriage return would press Enter).
+      xml = String(String.UnicodeScalarView(xml.unicodeScalars.filter { $0 == "\n" || $0 == "\t" || $0.properties.generalCategory != .control }))
       let w = takeWaiters()
       if let agent = w.first?.conn.name {
         // An agent asked for this element: it goes to the agent, and the clipboard is not touched.

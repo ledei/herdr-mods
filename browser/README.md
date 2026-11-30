@@ -22,7 +22,8 @@ from Xcode or the Command Line Tools) and, if `cargo` is installed, `herdr-brows
 ## Use
 
 - **Open and close** with the **Browser** pill, the palette's "Toggle browser", or cmd-shift-b. For the key,
-  add `"layout:browser": { "cmd-shift-b": "tabs-browser.browser" }` to `keys.json` (see `keys.json` here).
+  add `"layout:browser": { "cmd-shift-b": "tabs-browser.browser" }` to `keys.json` (see `keys.json` here). With the
+  Atelier tab bar, use `tabs-atelier.browser`. Closing the panel ends the browser and its tabs.
 - The first time in a layout, move the pointer over the page once: the mod learns where the page area is from a
   mouse event, then remembers it for that layout.
 - **Localhost links** (`localhost`, `127.0.0.1`, `0.0.0.0`, `[::1]`) that you Cmd-click in a terminal open in
