@@ -1,7 +1,7 @@
 // The tab bar with the panel pills (Files, Changes, Browser when installed, Atelier), from herdr-figcraft-atelier.
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, setShared, layout, settings, exec, appHome, checking } from "herdr";
+import { spaces, panes, run, openOverlay, theme, window, shared, setShared, layout, settings, exec, appHome, checking, nextCommand } from "herdr";
 import { sizeCmds } from "./sizes.js";
 
 function find(node, id) {
@@ -11,6 +11,15 @@ function find(node, id) {
     if (found) return found;
   }
   return null;
+}
+
+// <mod>.browser (cmd-shift-b, the palette): show the browser panel, or hide it when it already shows. Hiding is a
+// close like the pill's: syncPanel signals it and the browser ends.
+export function toggleBrowser() {
+  const root = layout(), panel = find(root, "panel"), body = find(root, "panel-body");
+  if (!find(root, "browser")) return;
+  if (panel && !panel.hidden && body?.active === "browser") run("layout.hide", { id: "panel" });
+  else { run("layout.select", { stack: "panel-body", child: "browser" }); run("layout.show", { id: "panel" }); }
 }
 
 // Same as the agents mod: drops a status glyph, keeps a leading bracket or quote.
@@ -40,6 +49,7 @@ export default class Tabs extends View {
     this.sizeSent = { key: "", at: 0 };
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
     if (checking()) return;
+    cx.spawn(async (cx) => { for (;;) { if ((await nextCommand()) === "browser") toggleBrowser(); cx.notify(); } });
     // The Browser pill only when the browser mod is installed (a clean home has none). exec, not readTextFile: herdr's fs
     // refuses a test home outside the person's home.
     cx.spawn(async (cx) => {
