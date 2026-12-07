@@ -4,21 +4,24 @@
 //
 // Transport: TCP on 127.0.0.1 (random port), newline-delimited JSON both ways; `<port>\n<token>\n` goes
 // to --port-file (0600). A client's first line must be {"op":"hello","token":T}, else it is closed.
-// mod -> helper: attach {udid} | detach | listDevices | edges {tag, seq, left, top, right, bottom: [a, o], radius, vw?, vh?}
+// mod -> helper: attach {udid, android?: serial} | detach | listDevices | edges {tag, seq, left, top, right, bottom: [a, o], radius, vw?, vh?}
 //   (edge = host size * a + o points; host = Herdr's window incl. titlebar, top-left origin; vw, vh: the mod's
 //   viewport, to tell Herdr's main window from its others) | lease {tag}
-//   | hide {tag} | key {code, down} | text {text} | button {name, phase?} | rotate {dir: left|right}
+//   | hide {tag} | key {code, down} (Android: key {name}) | text {text} | button {name, phase?} | rotate {dir: left|right}
 //   | annotate {on} | quit
-// helper -> mod: ping (every 5 s) | devices {devices} | attached {udid, width, height, scale} (portrait
-//   points; a rotation event follows) | rotation {value} | streamEnded | pick {label, type, id,
+// helper -> mod: ping (every 5 s) | devices {devices} (iOS; [] without Xcode) | attached {udid, width, height, scale}
+//   (portrait points, Android: device px and scale 1; a rotation event follows) | rotation {value} | streamEnded | pick {label, type, id,
 //   frame: [x, y, w, h], imagePath} | error {message}
 // Each mod copy has its own tag. The panel follows the copy that sent edges last while that copy's
 // lease holds (an edges or lease line in the last 600 ms) and it has not said hide; stale seqs are dropped.
 // Exits when the Herdr pid dies, on quit, or after 10 s without a client.
+// Android (attach with `android`): `herdr-android bridge` (android/bridge.mjs, beside this binary in Herdr's bin) runs
+// as a child and does the gRPC; frames come through a shared file (see Droid). Annotate and rotate are iOS only.
 //
 // Test hook: with HERDR_SIM_TEST_INPUT=<fifo>, lines `down|drag|up|move x y` and
 // `scroll x y dx dy began|changed|ended|wheel` (panel points, top-left origin) become synthetic events
 // on the panel, so tests never send real input.
+import Accelerate
 import AppKit
 import FBSimulatorControl
 import Foundation
@@ -257,6 +260,135 @@ struct TrackpadFinger {
   }
 }
 
+// MARK: Android
+
+/// An Android emulator, through `herdr-android bridge` (JSON lines over its stdin and stdout; it exits when its stdin
+/// closes). The emulator writes RGBA frames (rows top-down) into `file`, mapped here, and each `frame` line says one is
+/// there: it is swizzled into a BGRA IOSurface for the screen layer. The stream is asked at the panel's pixel size
+/// (never 0: that crashes the emulator), again when that size settles after a change, and stopped while hidden.
+@MainActor final class Droid {
+  let file: String
+  var size = CGSize.zero  // the device's px, once attached
+  var framed = false  // a frame was drawn: the panel may show
+  private let proc = Process()
+  private let input = Pipe()
+  private var map: UnsafeMutableRawPointer?
+  private var mapLength = 0
+  private var surface: IOSurface?
+  private var streaming: CGSize?  // asked for
+  private var wanted: (size: CGSize, since: Double)?
+  private var swiped: (() -> Void)?
+
+  init(file: String, onLine: @escaping @MainActor ([String: Any]) -> Void) throws {
+    self.file = file
+    let bin = ProcessInfo.processInfo.environment["HERDR_ANDROID"]
+      ?? URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().deletingLastPathComponent().appendingPathComponent("herdr-android").path
+    guard FileManager.default.isExecutableFile(atPath: bin) else { throw Fail(msg: "\(bin) is missing: run ./install.sh ios-sim with Node 20 or later") }
+    let output = Pipe()
+    proc.executableURL = URL(fileURLWithPath: bin)
+    proc.arguments = ["bridge"]
+    proc.standardInput = input
+    proc.standardOutput = output  // stderr: the helper's log
+    try proc.run()
+    let fd = output.fileHandleForReading.fileDescriptor
+    Thread.detachNewThread {
+      var buf = [UInt8](repeating: 0, count: 4096), pending = Data()
+      while true {
+        let k = read(fd, &buf, buf.count)
+        if k < 0 && errno == EINTR { continue }
+        if k <= 0 { break }
+        pending.append(contentsOf: buf[0..<k])
+        while let i = pending.firstIndex(of: 10) {
+          let obj = (try? JSONSerialization.jsonObject(with: pending[pending.startIndex..<i])) as? [String: Any]
+          pending = Data(pending[(i + 1)...])
+          if let obj { DispatchQueue.main.async { MainActor.assumeIsolated { onLine(obj) } } }
+        }
+      }
+      DispatchQueue.main.async { MainActor.assumeIsolated { onLine(["ended": "the Android bridge exited"]) } }
+    }
+  }
+
+  func send(_ obj: [String: Any]) {
+    guard var d = try? JSONSerialization.data(withJSONObject: obj) else { return }
+    d.append(10)
+    try? input.fileHandleForWriting.write(contentsOf: d)  // a bridge that died: its end-of-output says so
+  }
+
+  /// The device's size is known: map a file that holds a whole frame at that size (owner-only, in 16 KB pages).
+  func attached(_ s: CGSize) throws {
+    size = s
+    mapLength = (Int(s.width) * Int(s.height) * 4 + 16383) / 16384 * 16384
+    let fd = open(file, O_RDWR | O_CREAT | O_TRUNC, 0o600)
+    defer { if fd >= 0 { Darwin.close(fd) } }
+    guard fd >= 0, ftruncate(fd, off_t(mapLength)) == 0, let m = mmap(nil, mapLength, PROT_READ, MAP_SHARED, fd, 0), m != MAP_FAILED else {
+      throw Fail(msg: "cannot map \(file)")
+    }
+    map = m
+  }
+
+  /// The stream for a panel of `px` device-size pixels, or none (hidden). A new size waits until it holds 100 ms.
+  func want(_ px: CGSize?) {
+    guard size.width > 0 else { return }
+    guard let px else {
+      if streaming != nil { send(["stop": true]); streaming = nil }
+      wanted = nil
+      return
+    }
+    // The device's aspect, at most its own size; whole pixels, never 0.
+    let w = max(16, min(size.width, (px.width).rounded())), h = max(16, (w * size.height / size.width).rounded())
+    let next = CGSize(width: w, height: h)
+    if let s = streaming, abs(s.width - w) <= 2 { wanted = nil; return }
+    if streaming != nil {
+      if wanted?.size != next { wanted = (next, now()); return }
+      if now() - wanted!.since < 0.1 { return }
+    }
+    wanted = nil
+    streaming = next
+    send(["stream": ["width": Int(w), "height": Int(h), "file": file]])
+  }
+
+  /// A frame is in the file: into the layer's surface, red and blue swapped (the file is RGBA, CA wants BGRA).
+  func draw(_ w: Int, _ h: Int, into layer: CALayer) {
+    guard let map, w > 0, h > 0, w * h * 4 <= mapLength else { return }
+    if surface?.width != w || surface?.height != h {
+      surface = IOSurface(properties: [.width: w, .height: h, .bytesPerElement: 4, .pixelFormat: UInt32(kCVPixelFormatType_32BGRA)])
+      layer.contents = surface
+    }
+    guard let surface else { return }
+    surface.lock(options: [], seed: nil)
+    var src = vImage_Buffer(data: map, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 4)
+    var dst = vImage_Buffer(data: surface.baseAddress, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: surface.bytesPerRow)
+    vImagePermuteChannels_ARGB8888(&src, &dst, [2, 1, 0, 3], vImage_Flags(kvImageNoFlags))
+    surface.unlock(options: [], seed: nil)
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    layer.perform(Selector(("setContentsChanged")))
+    CATransaction.commit()
+    framed = true
+  }
+
+  func touch(_ t: Touch) {
+    switch t {
+    case .down(let p), .move(let p): send(["touch": ["x": p.x, "y": p.y, "id": 0, "pressure": 1]])
+    case .up(let p): send(["touch": ["x": p.x, "y": p.y, "id": 0, "pressure": 0]])
+    }
+  }
+
+  func swipe(_ from: CGPoint, _ to: CGPoint, then: @escaping () -> Void) {
+    swiped = then
+    send(["swipe": ["x1": from.x, "y1": from.y, "x2": to.x, "y2": to.y, "ms": 100]])
+  }
+  func swipeDone() { let f = swiped; swiped = nil; f?() }
+
+  /// The bridge exits when its stdin closes; the file goes with it.
+  func close() {
+    try? input.fileHandleForWriting.close()
+    if let map { munmap(map, mapLength) }
+    map = nil
+    unlink(file)
+  }
+}
+
 // MARK: panel
 
 final class OverlayPanel: NSPanel {
@@ -350,7 +482,7 @@ final class OverlayPanel: NSPanel {
     return convert(window!.convertPoint(fromScreen: NSPoint(x: g.x, y: NSScreen.screens[0].frame.height - g.y)), from: nil)
   }
 
-  private func push(_ t: Touch) { overlay?.hid?.touch(t) }
+  private func push(_ t: Touch) { overlay?.touch(t) }
 
   /// A hidden panel may never get the mouse-up: lift any finger now, or it stays down on the device.
   func lift() {
@@ -412,19 +544,22 @@ final class OverlayPanel: NSPanel {
   }
 
   private func swipeIfReady() {
+    let droid = overlay?.droid, q = overlay?.hid
     guard !wheel.busy, hypot(wheel.pending.dx, wheel.pending.dy) >= 24, finger == nil, !pad.isDown,
-          let q = overlay?.hid, q.idle else { return }
+          droid != nil || q?.idle == true else { return }
     let s = onScreen, from = inset(wheel.at, s)
     let to = CGPoint(x: min(max(from.x + wheel.pending.dx, 0), s.width), y: min(max(from.y + wheel.pending.dy, 0), s.height))
     wheel.pending = .zero
     wheel.busy = true
-    let dev = q.dev
-    q.run({ try await dev.send(.swipe(from.x, yStart: from.y, xEnd: to.x, yEnd: to.y, delta: SimulatorHIDEvent.defaultSwipeDelta, duration: 0.1)) }) { [weak self] in
+    let done = { [weak self] in
       guard let self else { return }
       self.wheel.busy = false
       if now() - self.wheel.last >= 0.3 { self.wheel.pending = .zero }
       self.swipeIfReady()
     }
+    if let droid { return droid.swipe(from, to, then: done) }
+    let dev = q!.dev
+    q!.run({ try await dev.send(.swipe(from.x, yStart: from.y, xEnd: to.x, yEnd: to.y, delta: SimulatorHIDEvent.defaultSwipeDelta, duration: 0.1)) }, then: done)
   }
 
   // Annotate: what is under the pointer once it rests 80 ms, one question at a time.
@@ -484,6 +619,7 @@ private func frameOf(_ el: [String: Any]) -> CGRect? {
   private var shown = false
   // the device
   private(set) var hid: HIDQueue?
+  private(set) var droid: Droid?
   private var udid: String?
   private var stream = 0  // bumped on every attach and detach: events from an older stream are ignored
   private var rotation = "upright"
@@ -558,11 +694,14 @@ private func frameOf(_ el: [String: Any]) -> CGRect? {
         do {
           let list = try devices().map { ["udid": $0.udid, "name": $0.name, "runtime": $0.runtime, "state": $0.state] }
           c.send(["ev": "devices", "devices": list])
-        } catch { c.send(["ev": "error", "message": (error as? Fail)?.msg ?? "\(error)"]) }
+        } catch {
+          olog("no iOS simulators: \((error as? Fail)?.msg ?? "\(error)")")  // a Mac without Xcode can still run Android
+          c.send(["ev": "devices", "devices": [Any]()])
+        }
       }
     case "attach":
       guard let u = r["udid"] as? String else { return error("attach: missing udid") }
-      Task { await attach(u) }
+      if let serial = r["android"] as? String { attachAndroid(u, serial: serial) } else { Task { await attach(u) } }
     case "detach": detach()
     case "edges":
       guard let tag, let seq = num("seq"), let l = pair("left"), let t = pair("top"), let rt = pair("right"), let b = pair("bottom") else {
@@ -587,6 +726,15 @@ private func frameOf(_ el: [String: Any]) -> CGRect? {
       guard let tag else { return }
       copies[tag, default: Copy()].hidden = true
       apply()
+    case "key" where droid != nil:
+      guard let name = r["name"] as? String else { return error("key: missing name") }
+      droid!.send(["key": name])
+    case "text" where droid != nil:
+      guard let text = r["text"] as? String else { return error("text: missing text") }
+      droid!.send(["text": text])
+    case "button" where droid != nil:
+      if r["phase"] == nil, let name = r["name"] as? String { droid!.send(["key": name]) }  // home, back
+    case "rotate" where droid != nil, "annotate" where droid != nil: break
     case "key":
       guard let code = num("code") else { return error("key: missing code") }
       let down = r["down"] as? Bool ?? true
@@ -673,11 +821,63 @@ private func frameOf(_ el: [String: Any]) -> CGRect? {
     }
   }
 
+  func touch(_ t: Touch) {
+    if testing { olog(String(format: "test touch %@ %.4f", "\(t)", now())) }
+    if let droid { droid.touch(t) } else { hid?.touch(t) }
+  }
+
+  private func attachAndroid(_ u: String, serial: String) {
+    detach()
+    let mine = stream
+    do {
+      droid = try Droid(file: "\(pickDir)/frame-\(mine)") { [weak self] m in self?.fromBridge(m, mine) }
+      udid = u
+      droid!.send(["attach": ["serial": serial]])
+    } catch {
+      droid = nil
+      self.error("attach \(u): \((error as? Fail)?.msg ?? "\(error)")")
+    }
+  }
+
+  private func fromBridge(_ m: [String: Any], _ mine: Int) {
+    guard stream == mine, let d = droid else { return }  // detached or attached again meanwhile
+    func int(_ o: Any?, _ k: String) -> Int? { ((o as? [String: Any])?[k] as? NSNumber)?.intValue }
+    if let w = int(m["attached"], "width"), let h = int(m["attached"], "height") {
+      do { try d.attached(CGSize(width: w, height: h)) } catch { return self.error((error as? Fail)?.msg ?? "\(error)") }
+      rotation = "upright"
+      view.turns = 0
+      view.points = d.size
+      emit(["ev": "attached", "udid": udid ?? "", "width": w, "height": h, "scale": 1])
+      emit(["ev": "rotation", "value": rotation])
+      link?.isPaused = false
+      olog("attached Android \(udid ?? "")")
+    } else if let w = int(m["frame"], "width"), let h = int(m["frame"], "height") {
+      let first = !d.framed
+      d.draw(w, h, into: view.screen)
+      if testing {
+        olog(String(format: "test frame %dx%d %.4f", w, h, now()))
+        frames += 1
+        if now() - framesAt >= 1 { olog(String(format: "test fps %d", frames)); frames = 0; framesAt = now() }
+      }
+      if first { apply() }
+    } else if m["swiped"] != nil {
+      d.swipeDone()
+    } else if let e = m["error"] as? String {
+      self.error(e)
+    } else if let why = m["ended"] as? String {
+      olog("stream ended: \(why)")
+      detach()
+      emit(["ev": "streamEnded"])
+    }
+  }
+
   private func detach() {
     view.lift()
     stream += 1
     hid?.dev.attachment?.cancel()
     hid = nil
+    droid?.close()
+    droid = nil
     udid = nil
     view.screen.contents = nil
     view.annotate = false
@@ -757,10 +957,16 @@ private func frameOf(_ el: [String: Any]) -> CGRect? {
     let live = copies.filter { !$0.value.hidden && $0.value.edges != nil && t - $0.value.live < 0.6 }
     let tag = lastTag.flatMap { live[$0] != nil ? $0 : nil } ?? live.max { $0.value.live < $1.value.live }?.key
     var want: CGRect?
-    if let tag, let e = copies[tag]?.edges, hostOn, !genie, hid != nil {
+    if let tag, let e = copies[tag]?.edges, hostOn, !genie, hid != nil || (droid?.size.width ?? 0) > 0 {
       let x0 = host.width * e[0] + e[1], y0 = host.height * e[2] + e[3]
       let x1 = host.width * e[4] + e[5], y1 = host.height * e[6] + e[7]
       if x1 - x0 >= 1 && y1 - y0 >= 1 { want = CGRect(x: host.minX + x0, y: host.minY + y0, width: x1 - x0, height: y1 - y0) }
+    }
+    if let droid {
+      // Frames at the panel's pixel size (the device's aspect, fitted), only while it is wanted on screen.
+      let k = want.map { min($0.width / droid.size.width, $0.height / droid.size.height) * (panel.screen ?? NSScreen.main)!.backingScaleFactor }
+      droid.want(k.map { CGSize(width: droid.size.width * $0, height: droid.size.height * $0) })
+      if !droid.framed { want = nil }  // nothing to show until the first frame: no black flash
     }
     guard let g = want else {
       if shown { view.lift(); panel.orderOut(nil); shown = false }

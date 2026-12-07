@@ -176,6 +176,13 @@
                       "content": {
                         "mod": "atelier"
                       }
+                    },
+                    {
+                      "id": "simulator",
+                      "type": "block",
+                      "content": {
+                        "mod": "ios-sim"
+                      }
                     }
                   ],
                   "active": "panel-empty"

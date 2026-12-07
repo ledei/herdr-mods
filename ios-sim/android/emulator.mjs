@@ -60,7 +60,7 @@ export async function running({ dir = RUNNING_DIR, others = adbOnly } = {}) {
     if (!pid || !alive(pid)) continue;
     const ini = parseIni(fs.readFileSync(path.join(dir, f), 'utf8'));
     if (!ini['port.serial']) continue;
-    out.push({ serial: `emulator-${ini['port.serial']}`, avd: ini['avd.name'] || null, pid, avdDir: ini['avd.dir'] || null,
+    out.push({ serial: `emulator-${ini['port.serial']}`, avd: ini['avd.id'] || ini['avd.name'] || null, pid, avdDir: ini['avd.dir'] || null,
       grpc: ini['grpc.port'] ? { port: +ini['grpc.port'], token: ini['grpc.token'] } : null });
   }
   for (const d of await others()) if (!out.some((o) => o.serial === d.serial)) out.push({ ...d, pid: null, avdDir: null, grpc: null });
@@ -70,6 +70,15 @@ export async function running({ dir = RUNNING_DIR, others = adbOnly } = {}) {
 // The AVD's config.ini says whether gRPC sendKey works: with hw.keyboard = no (the emulator's default) it is a silent no-op.
 export function hwKeyboard(avdDir) {
   try { return parseIni(fs.readFileSync(path.join(avdDir, 'config.ini'), 'utf8'))['hw.keyboard'] === 'yes'; } catch { return false; }
+}
+
+// The picker's line for an AVD: its display name, API level, and whether its image has 16 KB pages (ps16k), which
+// this Mac's emulator can't run (see bootFailure).
+export function avdInfo(avd, home = process.env.ANDROID_AVD_HOME || path.join(os.homedir(), '.android/avd')) {
+  let c = {};
+  try { c = parseIni(fs.readFileSync(path.join(parseIni(fs.readFileSync(path.join(home, `${avd}.ini`), 'utf8')).path, 'config.ini'), 'utf8')); } catch {}
+  const sys = `${c['image.sysdir.1'] ?? ''} ${c['tag.id'] ?? ''}`;
+  return { name: c['avd.ini.displayname'] || avd.replace(/_/g, ' '), api: +(/android-(\d+)/.exec(sys)?.[1] ?? 0) || null, pages16k: /ps16k/.test(sys) };
 }
 
 // ---- boot / shutdown ----
@@ -274,7 +283,10 @@ export async function swipe(d, x1, y1, x2, y2, ms = 300) {
   return 'grpc';
 }
 
-export const KEYS = { back: ['GoBack', 4], home: ['GoHome', 3], recents: ['AppSwitch', 187], power: ['Power', 26] };
+export const KEYS = { back: ['GoBack', 4], home: ['GoHome', 3], recents: ['AppSwitch', 187], power: ['Power', 26],
+  // the overlay's editing keys: W3C key names for gRPC, Android keycodes for adb
+  enter: ['Enter', 66], backspace: ['Backspace', 67], tab: ['Tab', 61], delete: ['Delete', 112],
+  up: ['ArrowUp', 19], down: ['ArrowDown', 20], left: ['ArrowLeft', 21], right: ['ArrowRight', 22] };
 const sh = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`; // quote for the device's shell (adb shell joins its args)
 
 // Keys and text go over gRPC only when the AVD has hw.keyboard = yes; otherwise adb input. Returns the path used.

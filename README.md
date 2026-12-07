@@ -4,7 +4,7 @@ Mods for [Herdr](https://github.com/herdrdev/herdr-app) that install into the st
 
 | Mod | What it does |
 |---|---|
-| [ios-sim](ios-sim/README.md) | A live iOS Simulator docked on the right of the Herdr window, with touch, keys, hardware buttons, rotation and an annotate mode that turns picked screen elements into a prompt for your coding agent. |
+| [ios-sim](ios-sim/README.md) | A live iOS Simulator or Android emulator in the side panel, with touch, keys, hardware buttons, rotation and an annotate mode (iOS) that turns picked screen elements into a prompt for your coding agent. |
 | [browser](browser/README.md) | A browser panel with a real native WebKit view docked in the Herdr window: tabs, element select that copies XML for your coding agent, tools for AI agents to drive their own tabs, and Chrome sign-in import. |
 | [atelier](atelier/README.md) | Live design canvases (Claude Design `.dc.html` boards) in a side panel: pan and zoom, pinned comments your agent answers, Play to click through a board as a prototype, variants, and MCP tools so Claude Code, Codex and opencode edit the canvas while you watch. |
 
@@ -30,16 +30,19 @@ Or install by hand, below.
 ## One side panel
 
 Every `./install.sh <mod>` also installs the shared side panel: a layout, **Herdr mods**
-(`herdr-mods`), where Files, Changes, Browser and Atelier open as tabs in one panel on the right, like
+(`herdr-mods`), where Files, Changes, Browser, Atelier and Simulator open as tabs in one panel on the right, like
 Claude Desktop's. Your old layouts (browser, atelier, ios-sim) stay as they are; switch when you
 like, in Settings > Look or with `herdr-app do layout.switch --name herdr-mods`.
 
 - The button at the right of the top bar, or ⌘., shows or hides the panel. Files and Changes stay
   as pills beside it: a click opens one in the panel, a second click hides the panel.
-- The panel's + adds Browser or Atelier (only installed ones are listed); × closes the shown tab.
+- The panel's + adds Browser, Atelier or Simulator (only installed ones are listed); × closes the shown tab.
   Each space remembers its own tabs.
-- ⇧⌘B opens Browser, ⇧⌘A Atelier. The installer adds these keys to your `keys.json` under
+- ⇧⌘B opens Browser, ⇧⌘A Atelier, ⇧⌘S Simulator. The installer adds these keys to your `keys.json` under
   `layout:herdr-mods` and asks before it takes a key you already use (it keeps a backup).
+- The installer never replaces a layout, so a `herdr-mods` layout installed before the Simulator tab
+  has none. To get it, delete `<home>/layouts/herdr-mods.json` (and any changes you made to it) and run
+  `./install.sh panel` again.
 
 `./install.sh panel` installs or updates only the panel.
 
@@ -47,7 +50,10 @@ like, in Settings > Look or with `herdr-app do layout.switch --name herdr-mods`.
 
 - macOS 15 or later (the helper's minimum). Tested on macOS 26.6 with Xcode 27.0 and an iOS 26.4
   simulator; older versions are untested.
-- Xcode with its iOS simulators (not only the Command Line Tools). The helper is built with Xcode's Swift.
+- For iOS simulators: Xcode with its iOS simulators (not only the Command Line Tools). The helper is built
+  with Xcode's Swift.
+- For Android emulators: the Android SDK (`emulator` and `platform-tools`) and Node 20 or later on your
+  PATH when you run the installer. One of iOS or Android is enough.
 - Network access for the first build. Swift Package Manager fetches FBSimulatorControl 1.7.8
   (Meta's [idb](https://github.com/facebook/idb) frameworks, from the `facebook/homebrew-fb`
   package, MIT-licensed). You don't need Homebrew itself.

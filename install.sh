@@ -24,7 +24,12 @@ if [ -d "$src/helper" ]; then
   [ "$(uname -s)" = Darwin ] || fail "$name needs macOS."
   [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 15 ] || fail "$name needs macOS 15 or later (this is $(sw_vers -productVersion))."
   xcrun --find swift >/dev/null 2>&1 || fail "Swift not found. Install Xcode from the App Store, then run: sudo xcode-select -s /Applications/Xcode.app"
-  xcrun simctl help >/dev/null 2>&1 || fail "xcrun simctl not found. Install Xcode (not only the Command Line Tools) and open it once."
+  # ios-sim shows iOS simulators (Xcode) and Android emulators (the Android SDK): one of them is enough.
+  if ! xcrun simctl help >/dev/null 2>&1; then
+    sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
+    [ -d "$src/android" ] && [ -x "$sdk/emulator/emulator" ] || fail "xcrun simctl not found. Install Xcode (not only the Command Line Tools) and open it once."
+    echo "No xcrun simctl (Xcode): only Android emulators will show. Install Xcode and open it once for iOS simulators."
+  fi
   echo "Building the $name helper (the first build downloads its packages)..."
   xcrun swift build -c release --package-path "$src/helper" || fail "the helper build failed (see above)."
 fi
@@ -79,6 +84,22 @@ if [ -d "$src/helper" ]; then
   cp "$out/herdr-sim" "$home/bin/.herdr-sim.new"
   mv -f "$home/bin/.herdr-sim.new" "$home/bin/herdr-sim"
   echo "Installed the helper: $home/bin/herdr-sim"
+fi
+
+# Android emulators (ios-sim): the herdr-android CLI and the overlay's bridge, run by the Node found now (a Herdr
+# started from the Dock has no shell PATH).
+if [ -d "$src/android" ]; then
+  node=$(command -v node || true)
+  if [ -n "$node" ] && "$node" -e 'process.exit(+process.versions.node.split(".")[0] >= 20 ? 0 : 1)'; then
+    mkdir -p "$home/bin/android"
+    for f in "$src/android"/*.mjs; do case $f in *.test.mjs) ;; *) cp "$f" "$home/bin/android/" ;; esac; done
+    printf '#!/bin/sh\n# Installed by herdr-mods install.sh: see and drive Android emulators (--help).\nexec "%s" "$(dirname "$0")/android/herdr-android.mjs" "$@"\n' "$node" > "$home/bin/.herdr-android.new"
+    chmod 755 "$home/bin/.herdr-android.new"
+    mv -f "$home/bin/.herdr-android.new" "$home/bin/herdr-android"
+    echo "Installed Android support: $home/bin/herdr-android (Node: $node)"
+  else
+    echo "Skipped Android support: it needs Node 20 or later (${node:-node not found}). iOS simulators work without it."
+  fi
 fi
 
 if [ -d "$src/layouts" ] && [ $shipped = no ]; then

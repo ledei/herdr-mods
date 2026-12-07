@@ -1,9 +1,10 @@
-# iOS Simulator for Herdr
+# Simulator for Herdr (iOS and Android)
 
-A live iOS Simulator docked on the right of the Herdr window: a drawn iPhone with its side
-buttons, a toolbar (device picker, Home, Rotate, Annotate, Close), and an annotate mode that
-turns picked screen elements into a prompt for your coding agent. It works with stock Herdr; no
-patched build is needed.
+A live iOS Simulator or Android emulator in Herdr: the Simulator tab of the shared side panel
+(the `herdr-mods` layout, ⇧⌘S), or a block docked on the right in the older `ios-sim` layout. A
+drawn phone, a toolbar (device picker, Home, Back on Android, Rotate and Annotate on iOS, Close),
+and an annotate mode that turns picked screen elements into a prompt for your coding agent. It
+works with stock Herdr; no patched build is needed.
 
 ## How it works
 
@@ -29,24 +30,27 @@ From the repository root:
 ```
 
 This copies the mod to `<home>/mods/ios-sim`, builds and installs the helper as
-`<home>/bin/herdr-sim`, and adds the `ios-sim` layout (Herdr's main layout with the simulator
+`<home>/bin/herdr-sim`, installs `<home>/bin/herdr-android` (Android, when Node 20 or later is on
+your PATH), and adds the `ios-sim` layout (Herdr's main layout with the simulator
 docked on the right). It never replaces a layout you already have. `<home>` is your Herdr home:
 see [Install](../README.md#install-by-hand) for how `--home` and `$HERDR_APP_HOME` pick it.
 
 `layouts/ios-sim.json` is adapted from Herdr 0.1.16's `defaults/layouts/main.json` (Apache-2.0),
 with the ios-sim block added. It is a snapshot: later changes to Herdr's main layout don't reach
-it. The icons `check.svg`, `chevron.svg` and `close.svg` are Lucide icons (ISC, see
+it. The icons `back.svg`, `chevron.svg` and `close.svg` are Lucide icons (ISC, see
 `mod/LICENSE-Lucide.txt`).
 
 ## Use
 
-1. Switch to the layout: Cmd+Shift+L until it shows, the command palette's `layout.switch`,
-   or Settings. The simulator block is on the right.
-2. Pick a device in the toolbar menu. A shut-down device boots when you pick it.
+1. In the `herdr-mods` layout press ⇧⌘S, or pick Simulator in the side panel's + menu. In the
+   `ios-sim` layout (Cmd+Shift+L until it shows, or Settings) the simulator block is on the right.
+2. Pick a device in the toolbar menu: iOS simulators, then Android emulators (a green dot: booted).
+   A shut-down device boots when you pick it.
 3. Click and drag on the screen to touch it. Click the phone frame first to type into the
    simulator with the keyboard.
 
-Close hides the block and stops the helper. To show it again, run `layout.toggle` with id
+In the side panel, the tab's × closes it, and hiding the panel stops the helper. In the `ios-sim`
+layout, Close hides the block and stops the helper. To show it again, run `layout.toggle` with id
 `ios-sim` from the command palette, or bind a key in `<home>/keys.json`:
 
 ```json
@@ -67,6 +71,7 @@ While the block has the keyboard (click the phone frame or the toolbar):
 | Cmd+Right | Rotate right |
 | Esc | Stop annotating, close the device menu |
 | Letters, digits, punctuation, Return, Tab, arrows, Delete | Type into the simulator (US layout) |
+| Esc (Android) | Back |
 
 Cmd, Ctrl and Option combinations stay with Herdr.
 
@@ -105,13 +110,15 @@ deletes these; remove the folders when you no longer need them.
 
 ## Limits
 
-- Docked only: the block must stay the last block of the layout's root row, flush with the
-  window's right and bottom edges. Floating windows and panes inside tabs aren't supported.
+- Docked only: the side panel's Simulator tab, or the last block of a layout's root row. The
+  screen's place comes from the layout's sizes, so a block whose top or right neighbours are sized
+  by weight shows no screen. Floating windows and panes inside tabs aren't supported.
 - If the block is wider than the window has room for (a narrow window), it runs off the right
   edge. The screen is hidden then and the block says "Not enough room": narrow the block or
   widen the window.
-- Herdr's menus, dialogs and toasts draw under the simulator screen where they overlap it.
-  The mod's own device menu hides the screen while it is open.
+- Herdr draws its menus and dialogs under the simulator screen, so the screen hides while one is
+  open (the mod asks Herdr's `status` four times a second while the screen shows) and while the
+  mod's own device menu is open. Toasts still draw under it.
 - Switching to Herdr from another app can show the screen a frame late (a brief flash).
 - The screen is a separate window: Mission Control and screen sharing show it as one.
 - The helper uses private macOS and Xcode frameworks (CoreSimulator through
@@ -125,9 +132,19 @@ deletes these; remove the folders when you no longer need them.
 
 ## Android
 
-`android/herdr-android.mjs` lets an agent see and drive an Android emulator from a terminal, the
-way `herdr-sim` does for iOS. It has no panel yet, and `install.sh` doesn't install it: run it
-with Node.
+Android emulators show in the same Simulator tab. Pick one in the device menu: a shut-down AVD
+boots headless (no emulator window), and its screen shows live with touch, trackpad scrolling,
+keys and text, Home and Back.
+
+- The screen comes over the emulator's gRPC port, which only an emulator started from here (or by
+  `herdr-android boot`) has. One started from Android Studio says "Started outside Herdr" and
+  offers to restart it here: `adb screencap` gives 2 to 6 frames a second, too few to use it by.
+- Rotate and Annotate are iOS only.
+- Images with 16 KB pages show "This Mac can't run this system image (16 KB pages)." and can't
+  be picked.
+
+`android/herdr-android.mjs` (installed as `<home>/bin/herdr-android`) also lets an agent see and
+drive an Android emulator from a terminal, the way `herdr-sim` does for iOS.
 
 It needs Node 20 or later and the Android SDK with the `emulator` and `platform-tools` packages.
 It looks for the SDK in `$ANDROID_HOME`, then `$ANDROID_SDK_ROOT`, then `~/Library/Android/sdk`.

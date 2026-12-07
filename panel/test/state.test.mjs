@@ -15,12 +15,12 @@ test("offered: a panel shows when the layout has it and its mod is installed; Fi
   assert.deepEqual(offered(LAYOUT, []).map((p) => p.id), ["files", "changes"]);
   assert.deepEqual(offered(LAYOUT, ["atelier", "browser"]).map((p) => p.id), ["files", "changes", "browser", "atelier"]);
   assert.deepEqual(offered(LAYOUT, ["browser"], ["changes"]).map((p) => p.id), ["changes", "browser"]);
-  // ios-sim is installed but not yet a child of panel-body (C4): no Simulator.
-  assert.deepEqual(offered(LAYOUT, ["ios-sim"]).map((p) => p.id), ["files", "changes"]);
+  assert.deepEqual(offered(LAYOUT, ["ios-sim"]).map((p) => p.id), ["files", "changes", "simulator"]);
 });
 
 test("menu: the + menu and the empty state list only the mod panels (Files and Changes are top bar pills)", () => {
   assert.deepEqual(menu(offered(LAYOUT, ["atelier", "browser"])).map((p) => p.id), ["browser", "atelier"]);
+  assert.deepEqual(menu(offered(LAYOUT, ["atelier", "browser", "ios-sim"])).map((p) => p.id), ["browser", "atelier", "simulator"]);
   assert.deepEqual(menu(offered(LAYOUT, [])), []);
 });
 

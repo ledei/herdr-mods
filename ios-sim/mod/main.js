@@ -1,13 +1,17 @@
-// iOS Simulator for stock Herdr: a drawn iPhone with a toolbar (device, Home, Rotate, Annotate,
-// Close) in a right-docked layout block. The live screen is not drawn here: the `herdr-sim overlay`
-// helper shows it in its own window, kept exactly over the empty screen area this mod leaves, and
-// takes touches there itself. This mod tells the helper where that area is (`edges`), keeps its
-// window up while the area is really on screen (`lease`), and passes keys, buttons and picks.
+// The simulator for stock Herdr, iOS and Android: a drawn phone with a toolbar (device, Home, Back, Rotate, Annotate,
+// Close) in the shared side panel's Simulator tab (herdr-mods layout) or the old ios-sim layout's right-docked block.
+// The live screen is not drawn here: the `herdr-sim overlay` helper shows it in its own window, kept exactly over the
+// empty screen area this mod leaves, and takes touches there itself (an Android emulator through its herdr-android
+// bridge). This mod tells the helper where that area is (`edges`), keeps its window up while the area is really on
+// screen (`lease`), and passes keys, buttons and picks. Android devices come from `herdr-android list`; iOS and Android
+// boot and shut down from here (simctl, herdr-android).
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { theme, checking, props, layout, run, focused, panes, appHome, exec, readTextFile, notify, nextCommand } from "herdr";
+import { theme, checking, props, layout, run, focused, panes, appHome, exec, readTextFile, notify, nextCommand, shared, setShared } from "herdr";
 import net from "net";
+import { placement, origin, tooWide, inPanel, blockOf } from "./place.js";
+import { merge, chosen } from "./devices.js";
 
 const ICON = (name) => `mods/ios-sim/${name}.svg`;
 const SPINNER = "mods/workspace-chrome/spinner.svg";
@@ -28,19 +32,20 @@ const PHONE = {
 const DEFAULT_POINTS = { width: 393, height: 852 };
 
 const booted = (d) => d?.state === "Booted";
-const order = (a, b) => booted(b) - booted(a) || a.name.localeCompare(b.name) || a.runtime.localeCompare(b.runtime);
+const android = (d) => d?.kind === "android";
+// Set by the tab bar when the person closes the side panel: a hidden copy gets no close(), so this ends the helper.
+const CLOSED = "panel.closed";
 const stop = (_e, cx) => cx.stop_propagation();
 const oneLine = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
 // Terminal control characters (ESC above all) would let app text end the bracketed paste.
 // Bidi controls would let it hide or reorder words in the prompt.
 const clean = (s) => s.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, " ");
-const find = (node, test) => !node || typeof node !== "object" ? null : test(node) ? node : (node.children ?? []).reduce((hit, c) => hit ?? find(c, test), null);
-// simctl's runtime id (prefix dropped), `iOS-26-4`, as `iOS 26.4`, like the fork's runtime_name.
-const runtimeName = (id) => { const i = id.indexOf("-"); return i < 0 ? id : `${id.slice(0, i)} ${id.slice(i + 1).replace(/-/g, ".")}`; };
 const utf8 = (bytes) => decodeURIComponent(Array.from(bytes, (b) => "%" + b.toString(16).padStart(2, "0")).join(""));
 const saved = () => { try { return localStorage.getItem("device"); } catch { return null; } };
 const save = (udid) => { try { localStorage.setItem("device", udid); } catch {} };
 
+// Mac keys an Android emulator gets by name (herdr-android's KEYS); printable ones go as text, Esc is Back.
+const ANDROID_KEYS = ["enter", "backspace", "tab", "delete", "up", "down", "left", "right"];
 // Mac key names to HID keyboard usages (US layout), as the fork's ios_sim.rs maps them.
 const NAMED = { enter: 40, escape: 41, backspace: 42, tab: 43, space: 44, home: 74, pageup: 75, delete: 76, end: 77, pagedown: 78, right: 79, left: 80, down: 81, up: 82 };
 const PUNCT = [["-", "_", 45], ["=", "+", 46], ["[", "{", 47], ["]", "}", 48], ["\\", "|", 49], [";", ":", 51], ["'", "\"", 52], ["`", "~", 53], [",", "<", 54], [".", ">", 55], ["/", "?", 56]];
@@ -86,6 +91,8 @@ export default class IosSim extends View {
   init(_props, cx) {
     this.tag = "c" + Math.floor(Math.random() * 1e9).toString(36);
     this.devices = null; // null: not listed yet
+    this.ios = null; // the helper's list
+    this.android = null; // herdr-android's list ([] when it isn't installed)
     this.udid = props()?.udid ?? saved(); // a layout block can pin a device with props {udid}
     this.attached = null; // {udid, width, height}: the helper streams this device
     this.rotation = "upright";
@@ -109,9 +116,17 @@ export default class IosSim extends View {
     this.sock = null;
     this.wq = Promise.resolve();
     this.handle = cx.focus_handle();
+    this.closedSeen = shared(CLOSED); // an earlier close is not news
     if (checking()) { this.devices = []; return; }
     cx.spawn(async (cx) => this.connectLoop(cx));
     cx.timer.every(LEASE_MS, (cx) => this.tick(cx));
+    // A hidden copy doesn't draw, so only a timer sees the panel switch away: hide the screen within a frame, not at the
+    // next tick (until then it stayed over the new panel).
+    cx.timer.every(16, () => { if (this.shownBefore && !this.wanted()) this.sync(); });
+    cx.spawn(async () => { // herdr's binary answers `status` for watchOverlays (it may not be on a Dock app's PATH)
+      const bin = (await exec("/bin/sh", ["-c", "ps -o comm= -p $PPID"]).catch(() => null))?.stdout?.trim() ?? "";
+      this.appBin = bin.startsWith("/") ? bin : null;
+    });
     cx.spawn(async (cx) => { for (;;) { const c = await nextCommand(); this.command(c, cx); cx.notify(); } });
   }
 
@@ -119,9 +134,10 @@ export default class IosSim extends View {
 
   dir() { return `${appHome()}/data/ios-sim`; }
 
-  /** Our block in the shown layout; null when this copy is somewhere else (a pane). */
-  block() { return find(layout(), (n) => n.content?.mod === "ios-sim"); }
-  wanted() { return !this.block()?.hidden; }
+  /** Our block's id in the shown layout; null when this copy is somewhere else (a pane). */
+  id() { return blockOf(layout(), "ios-sim"); }
+  /** On screen: no hidden block above it, and the side panel's stack shows it. */
+  wanted() { const p = placement(layout(), this.id()); return p ? p.shown : true; }
 
   async connectLoop(cx) {
     for (;;) {
@@ -150,7 +166,7 @@ export default class IosSim extends View {
     this.problem = null;
     this.lastEdges = "";
     this.shownBefore = false;
-    this.send({ op: "listDevices" });
+    this.refresh(cx);
     if (this.annotating) this.send({ op: "annotate", on: true });
     cx.notify();
     let buf = [];
@@ -188,14 +204,7 @@ export default class IosSim extends View {
 
   event(m, cx) {
     switch (m.ev) {
-      case "devices": {
-        this.devices = (m.devices ?? []).map((d) => ({ ...d, runtime: runtimeName(String(d.runtime ?? "")) })).sort(order);
-        // Only a lone booted device is chosen for you: other booted ones may be someone else's work.
-        const on = this.devices.filter(booted);
-        if (!this.device()) this.udid = on.length === 1 ? on[0].udid : null;
-        this.attach();
-        break;
-      }
+      case "devices": this.ios = m.devices ?? []; this.listed(); break;
       case "attached":
         this.attached = { udid: m.udid, width: m.width, height: m.height };
         this.ended = false;
@@ -211,11 +220,37 @@ export default class IosSim extends View {
     cx.notify();
   }
 
+  /** Asks both lists again: the helper's (iOS) and herdr-android's. */
+  refresh(cx) {
+    this.send({ op: "listDevices" });
+    if (this.listing || checking()) return;
+    this.listing = true;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec(`${appHome()}/bin/herdr-android`, ["list", "--json"], { timeout: 20000 });
+        this.android = r.code === 0 ? JSON.parse(r.stdout) : [];
+      } catch { this.android = []; } // not installed (no Node 20 at install time): iOS only
+      this.listing = false;
+      this.listed();
+      cx.notify();
+    });
+  }
+
+  // The device list waits for the helper's iOS list ([] on a Mac without Xcode), so a lone booted device is only
+  // chosen for you once both are in. Other booted ones may be someone else's work.
+  listed() {
+    if (!this.ios) return;
+    this.devices = merge(this.ios, this.android ?? []);
+    if (!this.device()) this.udid = chosen(this.devices);
+    this.attach();
+  }
+
   attach() {
     const d = this.device();
     if (!d || !booted(d) || this.busy || !this.wanted() || this.attached?.udid === d.udid) return;
+    if (android(d) && !d.grpc) return; // started outside Herdr: state() offers to restart it here
     this.ended = false;
-    this.send({ op: "attach", udid: d.udid });
+    this.send(android(d) ? { op: "attach", udid: d.udid, android: d.serial } : { op: "attach", udid: d.udid });
   }
 
   device() { return this.devices?.find((d) => d.udid === this.udid) ?? null; }
@@ -225,6 +260,12 @@ export default class IosSim extends View {
 
   /** Each tick: renew the lease if this copy drew since the last one (a hidden block doesn't draw). */
   tick(cx) {
+    const closed = shared(CLOSED);
+    if (closed !== this.closedSeen) { // the person closed the side panel: the helper (and any Android bridge) ends
+      this.closedSeen = closed;
+      if (inPanel(layout(), this.id())) { this.close(); this.shownBefore = false; this.attached = null; }
+    }
+    this.watchOverlays(cx);
     if (this.visible() && this.rendered) this.send({ op: "lease", tag: this.tag });
     this.rendered = false;
     this.sync();
@@ -234,37 +275,44 @@ export default class IosSim extends View {
     if (w !== this.was) {
       this.was = w;
       if (!w) { this.send({ op: "detach" }); this.attached = null; } // also stops an attach still on its way
-      if (w) this.send({ op: "listDevices" });
+      if (w) this.refresh(cx);
     }
     if (this.visible()) cx.notify(); // draws again only if shown: that is what the next lease checks
   }
 
-  /** Whether the helper's window should be over our screen area now. */
+  /** Whether the helper's window should be over our screen area now: not while a herdr dialog, popup or menu (the
+   *  + menu included) is open, as herdr draws those under it. */
   visible() {
-    return Boolean(this.sock && this.live() && !this.picking && this.wanted() && this.screenRect() && !this.tooWide());
+    return Boolean(this.sock && this.live() && !this.picking && !this.covered && this.wanted() && this.screenRect() && !this.tooWide());
   }
 
-  /** Whether the block runs off the window's right edge: the blocks left of it don't shrink below their px (or min). */
-  tooWide() {
-    const root = layout(), kids = root?.children ?? [];
-    const i = kids.findIndex((n) => n.content?.mod === "ios-sim");
-    let vp;
-    try { vp = globalThis.window.viewport_size(); } catch { return false; }
-    if (i < 0 || !this.root || !this.z) return false;
-    const sep = (root.gap ?? 0) + (root.divider?.width ?? 0);
-    const left = kids.slice(0, i).filter((n) => !n.hidden).reduce((sum, n) => sum + (n.size?.px ?? n.min ?? 0) + sep, 0);
-    return vp.width - this.root.width < left * this.z - 1;
+  // Herdr's own overlays set no shared key and no mod API lists them: ask the app while the screen shows (as the
+  // browser mod does). Notifications don't count: they come often and leave on their own.
+  watchOverlays(cx) {
+    if (!(this.sock && this.live() && this.wanted())) { this.covered = false; return; }
+    if (this.asking || !this.appBin) return;
+    this.asking = true;
+    cx.spawn(async (cx) => {
+      const was = this.covered;
+      try {
+        const { overlays } = JSON.parse((await exec("/usr/bin/env", [`HERDR_APP_HOME=${appHome()}`, this.appBin, "status"], { timeout: 2000 })).stdout);
+        this.covered = overlays.some((name) => name !== (layout()?.toast ?? "toast"));
+      } catch { this.covered = false; }
+      this.asking = false;
+      if (this.covered !== was) { this.sync(); cx.notify(); }
+    });
   }
 
-  /** The screen area in window points, from the block's and the phone area's measured sizes. */
+  vp() { try { return globalThis.window.viewport_size(); } catch { return null; } }
+  tooWide() { return Boolean(this.root && this.z && tooWide(layout(), this.id(), this.root, this.vp(), this.z)); }
+
+  /** The screen area in window points, from the block's place in the layout and the measured sizes. */
   screenRect() {
     if (!this.root || !this.stage || !this.z || !this.bar) return null;
-    let vp;
-    try { vp = globalThis.window.viewport_size(); } catch { return null; }
+    const vp = this.vp(), o = origin(layout(), this.id(), this.root, vp, this.z);
+    if (!o) return null;
     const geo = this.fitted(), s = geo.screen;
-    // The block is flush with the window's right and bottom edges (the layout puts it last in the root row).
-    const x = vp.width - this.root.width + geo.ox + s.x, y = vp.height - this.root.height + this.bar + geo.oy + s.y;
-    return { x, y, w: s.w, h: s.h, vw: vp.width, vh: vp.height, r: PHONE.screenRadius * geo.k };
+    return { x: o.x + geo.ox + s.x, y: o.y + this.bar + geo.oy + s.y, w: s.w, h: s.h, vw: vp.width, vh: vp.height, r: PHONE.screenRadius * geo.k };
   }
 
   /** Sends where the screen is, or hides the window, when that changed. */
@@ -299,8 +347,9 @@ export default class IosSim extends View {
 
   command(c, cx) {
     if (c === "focus") this.handle.focus();
-    else if (c === "devices") { this.picking = !this.picking; this.confirming = false; this.send({ op: "listDevices" }); this.sync(); }
+    else if (c === "devices") { this.picking = !this.picking; this.confirming = false; this.refresh(cx); this.sync(); }
     else if (c === "home") this.press("home");
+    else if (c === "back") this.press("back");
     else if (c === "rotate") this.rotate();
     else if (c === "annotate") this.toggleAnnotate();
     else if (c === "add") { const t = this.target(); if (t && this.picks.length) this.paste(t, cx); }
@@ -316,34 +365,39 @@ export default class IosSim extends View {
     if (this.attached && this.attached.udid !== d.udid) { this.send({ op: "detach" }); this.attached = null; }
     this.udid = d.udid;
     save(d.udid);
-    if (!booted(d)) this.act("Booting", "boot", cx);
+    if (!booted(d)) this.act("Booting", ["boot"], cx);
     else this.attach();
   }
 
-  /** Boots or shuts down the picked device with simctl (the helper only streams booted ones). */
-  act(label, verb, cx) {
-    const udid = this.udid;
+  /** Boots or shuts down the picked device (the helper only streams booted ones): simctl, or herdr-android (its boot
+   *  starts the emulator headless with gRPC and waits until Android has booted). `verbs` run in turn. */
+  act(label, verbs, cx) {
+    const d = this.device();
+    if (!d) return;
     this.busy = label;
     this.picking = false;
     this.confirming = false;
-    if (verb === "shutdown") { this.send({ op: "detach" }); this.attached = null; }
+    if (verbs[0] === "shutdown") { this.send({ op: "detach" }); this.attached = null; }
     cx.spawn(async (cx) => {
-      const r = await exec("xcrun", ["simctl", verb, udid], { timeout: 180000 }).catch((e) => ({ code: 1, stderr: String(e) }));
-      if (r.code !== 0 && !/current state: (Booted|Shutdown)/.test(r.stderr)) this.actionError = r.stderr.trim() || `simctl ${verb} failed`;
+      for (const verb of verbs) {
+        const [file, args] = android(d) ? [`${appHome()}/bin/herdr-android`, [verb, verb === "boot" ? d.avd : d.serial]] : ["xcrun", ["simctl", verb, d.udid]];
+        const r = await exec(file, args, { timeout: 330000 }).catch((e) => ({ code: 1, stderr: String(e) }));
+        if (r.code !== 0 && !/current state: (Booted|Shutdown)/.test(r.stderr)) { this.actionError = r.stderr.trim() || `${verb} failed`; break; }
+      }
       this.busy = null;
-      this.send({ op: "listDevices" });
+      this.refresh(cx);
       cx.notify();
     });
     cx.notify();
   }
 
   press(name, phase) { if (this.live()) this.send(phase ? { op: "button", name, phase } : { op: "button", name }); }
-  rotate() { if (this.live()) this.send({ op: "rotate", dir: "right" }); }
+  rotate() { if (this.live() && !android(this.device())) this.send({ op: "rotate", dir: "right" }); }
 
-  retry() {
+  retry(cx) {
     this.ended = false;
     this.attached = null;
-    this.send({ op: "listDevices" }); // its answer attaches again
+    this.refresh(cx); // its answer attaches again
   }
 
   // The runtime's cleanup hook (the block went away, another layout, Herdr quit).
@@ -353,10 +407,12 @@ export default class IosSim extends View {
     await this.sock?.write(bye).catch(() => {});
   }
 
+  // In the side panel, Close is the panel's tab close (the tab bar keeps the helper until the panel hides).
   hide() {
+    const id = this.id();
+    if (inPanel(layout(), id)) return setShared("panel.ask", { op: "close", id, at: Date.now() });
     this.close();
-    const b = this.block();
-    if (b) run("layout.hide", { id: b.id });
+    if (id) run("layout.hide", { id });
   }
 
   // MARK: annotate
@@ -427,6 +483,16 @@ export default class IosSim extends View {
       cx.notify();
       return cx.stop_propagation();
     }
+    if (android(this.device())) {
+      const ch = e.key_char ?? "", text = [...ch].length === 1 && !/[\u0000-\u001f\u007f]/.test(ch) ? ch : null;
+      let msg = null;
+      if (e.key === "escape") msg = { op: "button", name: "back" };
+      else if (ANDROID_KEYS.includes(e.key)) msg = { op: "key", name: e.key };
+      else if (text) msg = { op: "text", text };
+      if (!msg || !this.live()) return;
+      cx.stop_propagation();
+      return this.send(msg);
+    }
     const hid = this.live() && !this.annotating ? hidKey(e.key) ?? (e.key_char ? hidKey(e.key_char) : null) : null;
     if (!hid) return;
     cx.stop_propagation();
@@ -488,20 +554,23 @@ export default class IosSim extends View {
     const picker = h_flex().id("ios-sim-pick").flex_1().min_w(0).h(30).px(8).gap(7).items_center().rounded(8).cursor_pointer()
       .bg(this.picking ? t.selected : t.hover).hover((s) => s.bg(t.selected))
       .on_mouse_down("left", stop)
-      .on_click((_e, cx) => { this.picking = !this.picking; this.confirming = false; this.send({ op: "listDevices" }); this.sync(); cx.notify(); })
+      .on_click((_e, cx) => { this.picking = !this.picking; this.confirming = false; this.refresh(cx); this.sync(); cx.notify(); })
       .child(svg(ICON("phone")).size(14).flex_none().text_color(t.muted))
       .child(div().font_weight(500).truncate().child(d?.name ?? (this.devices?.length ? "Choose a simulator" : "No simulator")))
       .when(Boolean(d), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.muted).child(d.runtime)))
       .child(div().flex_1())
       .child(svg(ICON("chevron")).size(12).flex_none().text_color(t.muted));
+    // Android: Home and Back (Esc); rotate and annotate are iOS only. In the side panel its tab's × closes it.
+    const ios = !android(d), panel = inPanel(layout(), this.id());
     return h_flex().id("ios-sim-toolbar").flex_none().h(TOOLBAR).px(8).w_full().items_center().gap(2)
       .on_size_change((size, cx) => { this.bar = size.height; this.schedule(cx); })
       .child(picker)
       .child(this.tool(t, "ios-sim-home", "home", "Home  ⌘⇧H", live, false, () => this.press("home")))
-      .child(this.tool(t, "ios-sim-rotate", "rotate", "Rotate  ⌘→", live, false, () => this.rotate()))
-      .child(this.tool(t, "ios-sim-annotate", "annotate", this.annotating ? "Annotate  Esc to stop" : "Annotate", live, this.annotating, () => this.toggleAnnotate()))
-      .child(div().w(1).h(18).mx(2).flex_none().bg(t.border))
-      .child(this.tool(t, "ios-sim-close", "close", "Close", true, false, () => this.hide()));
+      .when(!ios, (el) => el.child(this.tool(t, "ios-sim-back", "back", "Back  Esc", live, false, () => this.press("back"))))
+      .when(ios, (el) => el.child(this.tool(t, "ios-sim-rotate", "rotate", "Rotate  ⌘→", live, false, () => this.rotate()))
+        .child(this.tool(t, "ios-sim-annotate", "annotate", this.annotating ? "Annotate  Esc to stop" : "Annotate", live, this.annotating, () => this.toggleAnnotate())))
+      .when(!panel, (el) => el.child(div().w(1).h(18).mx(2).flex_none().bg(t.border))
+        .child(this.tool(t, "ios-sim-close", "close", "Close", true, false, () => this.hide())));
   }
 
   tool(t, id, icon, tip, enabled, pressed, onClick) {
@@ -519,25 +588,30 @@ export default class IosSim extends View {
   menu(t, top, left) {
     const devices = this.devices ?? [];
     const current = this.device();
-    const row = (d) => h_flex().id(`ios-sim-dev-${d.udid}`).h(30).px(8).gap(8).items_center().rounded(7)
-      .when(d.udid === current?.udid, (el) => el.bg(t.selected))
-      .when(Boolean(this.busy), (el) => el.opacity(0.5))
-      .when(!this.busy, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.pick(d, cx); cx.notify(); }))
-      .child(div().truncate().when(!booted(d), (el) => el.text_color(t.muted)).child(d.name))
-      .child(div().flex_none().text_size(11.5).text_color(t.muted).child(d.runtime))
-      .child(div().flex_1())
-      .when(d.udid === current?.udid, (el) => el.child(svg(ICON("check")).size(13).flex_none().text_color(t.foreground)))
-      .when(!booted(d) && d.udid !== current?.udid, (el) => el.child(div().flex_none().text_size(11.5).text_color(t.muted).child("Boots on pick")));
+    // A dot says booted (green) or shut down; a picked shut-down device boots. A 16 KB-page image can't run: it says so.
+    const row = (d) => {
+      const can = !this.busy && !d.warn;
+      return v_flex().id(`ios-sim-dev-${d.udid}`).rounded(7)
+        .when(d.udid === current?.udid, (el) => el.bg(t.selected))
+        .when(Boolean(this.busy), (el) => el.opacity(0.5))
+        .when(can, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.pick(d, cx); cx.notify(); }))
+        .child(h_flex().h(30).px(8).gap(8).items_center()
+          .child(div().size(7).rounded(4).flex_none().when(booted(d), (el) => el.bg(t.done)).when(!booted(d), (el) => el.border(1).border_color(t.dim)))
+          .child(div().truncate().when(Boolean(d.warn), (el) => el.text_color(t.muted)).child(d.name))
+          .child(div().flex_1())
+          .child(div().flex_none().text_size(11.5).text_color(t.muted).child(d.runtime)))
+        .when(Boolean(d.warn), (el) => el.child(div().pl(23).pr(8).pb(6).text_size(11.5).line_height("16px").text_color(t.blocked).child(d.warn)));
+    };
     const heading = (text) => div().px(8).py(4).text_size(11).text_color(t.muted).child(text);
     const rule = () => div().h(1).mx(6).my(4).bg(t.border);
-    const on = devices.filter(booted), off = devices.filter((d) => !booted(d));
+    const ios = devices.filter((d) => !android(d)), droids = devices.filter(android);
     return v_flex().id("ios-sim-menu").absolute().top(top).left(left).right(8).max_h(420).overflow_y_scroll().p(5).gap(1)
       .rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_lg()
       .on_mouse_down("left", stop)
       .when(!devices.length, (el) => el.child(div().p(8).text_color(t.muted).child(this.devices ? "No simulators yet" : "Loading simulators…")))
-      .when(on.length > 0, (el) => el.child(heading("Booted")).children(on.map(row)))
-      .when(on.length > 0 && off.length > 0, (el) => el.child(rule()))
-      .when(off.length > 0, (el) => el.child(heading("Shut down")).children(off.map(row)))
+      .when(ios.length > 0, (el) => el.child(heading("iOS")).children(ios.map(row)))
+      .when(ios.length > 0 && droids.length > 0, (el) => el.child(rule()))
+      .when(droids.length > 0, (el) => el.child(heading("Android")).children(droids.map(row)))
       .when(booted(current) && !this.busy, (el) => el.child(rule()).child(this.shutdownItem(t, current)));
   }
 
@@ -556,7 +630,7 @@ export default class IosSim extends View {
       .child(label);
     return h_flex().h(34).px(8).gap(6).items_center()
       .child(div().flex_1().min_w(0).truncate().child(`Shut down ${d.name}?`))
-      .child(small("ios-sim-shutdown-yes", "Shut down", true, (cx) => this.act("Shutting down", "shutdown", cx)))
+      .child(small("ios-sim-shutdown-yes", "Shut down", true, (cx) => this.act("Shutting down", ["shutdown"], cx)))
       .child(small("ios-sim-shutdown-no", "Cancel", false, (cx) => { this.confirming = false; cx.notify(); }));
   }
 
@@ -571,14 +645,18 @@ export default class IosSim extends View {
   /** What shows instead of the phone; null when the screen is live. */
   state() {
     const d = this.device();
-    if (checking()) return { title: "iOS Simulator", body: "The simulator screen shows here." };
+    if (checking()) return { title: "Simulator", body: "The simulator or emulator screen shows here." };
     if (this.problem) return { title: "Can’t start the simulator helper", body: this.problem, button: "Try again", action: () => { this.problem = null; }, status: "Helper not running", error: true };
     if (!this.sock || !this.devices) return { spinner: true, title: "Looking for simulators", status: "Loading" };
-    if (!this.devices.length) return { title: "No simulators yet", body: "Create one in Xcode under Window › Devices and Simulators, or from a terminal:", mono: 'xcrun simctl create "iPhone 16" "iPhone 16"', button: "Refresh", action: () => this.send({ op: "listDevices" }), status: "No devices" };
+    if (!this.devices.length) return { title: "No simulators yet", body: "Create one in Xcode under Window › Devices and Simulators (or an Android emulator in Android Studio's Device Manager), or from a terminal:", mono: 'xcrun simctl create "iPhone 16" "iPhone 16"', button: "Refresh", action: (cx) => this.refresh(cx), status: "No devices" };
     if (!d) return { title: "Choose a simulator", body: "Pick one from the menu above.", button: "Choose", action: () => { this.picking = true; }, status: "No device" };
     if (this.busy) return { spinner: true, title: `${this.busy} ${d.name}`, body: this.busy === "Booting" ? "This can take a minute the first time." : "", status: this.busy };
-    if (!booted(d)) return { title: `${d.name} is shut down`, body: "Boot it to see and use its screen here.", button: `Boot ${d.name}`, action: (cx) => this.act("Booting", "boot", cx), status: "Shut down" };
-    if (this.ended) return { title: "The simulator screen stopped", body: "Try again to reconnect.", button: "Try now", action: () => this.retry(), status: "Not connected", error: true };
+    if (!booted(d) && d.warn) return { title: `${d.name} can't start here`, body: d.warn, status: "Can't start", error: true };
+    if (!booted(d)) return { title: `${d.name} is shut down`, body: "Boot it to see and use its screen here.", button: `Boot ${d.name}`, action: (cx) => this.act("Booting", ["boot"], cx), status: "Shut down" };
+    // Started outside Herdr (Android Studio, a plain emulator command): no gRPC, so no live screen. adb screencap takes
+    // 150-480 ms a frame (2-6 fps), too slow to use the phone by, so it is restarted from here instead.
+    if (android(d) && !d.grpc) return { title: "Started outside Herdr", body: `${d.name} has no live view here (it was started without gRPC, e.g. from Android Studio). Restart it from here for a live view.`, button: `Restart ${d.name} here`, action: (cx) => this.act("Restarting", ["shutdown", "boot"], cx), status: "No live view" };
+    if (this.ended) return { title: "The simulator screen stopped", body: "Try again to reconnect.", button: "Try now", action: (cx) => this.retry(cx), status: "Not connected", error: true };
     if (!this.live()) return { spinner: true, title: `Connecting to ${d.name}`, body: "The screen shows up here in a moment.", status: "Connecting" };
     if (this.tooWide()) return { title: "Not enough room", body: "Widen the window or drag the divider to narrow this block.", status: "Too wide" };
     return null;
@@ -606,7 +684,7 @@ export default class IosSim extends View {
     return div().absolute().left(u(geo.ox)).top(u(geo.oy)).w(u(geo.size.w)).h(u(geo.size.h))
       .on_mouse_down("left", (_e, cx) => { this.handle.focus(); cx.stop_propagation(); })
       // Volume and Side press like the real ones: held while the pointer is down.
-      .children(geo.buttons.map((b) => at(b.rect).id(`ios-sim-btn-${b.name}`).rounded(r(PHONE.button)).bg(PHONE.line)
+      .children((android(this.device()) ? [] : geo.buttons).map((b) => at(b.rect).id(`ios-sim-btn-${b.name}`).rounded(r(PHONE.button)).bg(PHONE.line)
         .tooltip(b.label)
         .when(!b.inert, (el) => el.cursor_pointer().hover((st) => st.bg(PHONE.lineHover))
           .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.held = b.name; this.press(b.name, "down"); })
@@ -614,7 +692,7 @@ export default class IosSim extends View {
           .on_hover((over) => { if (!over) this.release(); }))))
       .child(at(geo.body).rounded(r(PHONE.outerRadius)).bg(PHONE.body).shadow_xl())
       .child(at(geo.screen).id("ios-sim-screen").rounded(r(PHONE.screenRadius)).bg("#000000"))
-      .child(at(geo.island).rounded(Math.min(u(geo.island.w), u(geo.island.h)) / 2).bg("#000000"))
+      .when(!android(this.device()), (el) => el.child(at(geo.island).rounded(Math.min(u(geo.island.w), u(geo.island.h)) / 2).bg("#000000")))
       .child(at(geo.body).rounded(r(PHONE.outerRadius)).border(1.5).border_color(PHONE.line));
   }
 
@@ -667,7 +745,7 @@ export default class IosSim extends View {
   statusLine(t) {
     const state = this.state();
     const a = this.attached;
-    const text = state?.status ?? `Live · ${a?.width ?? "?"} × ${a?.height ?? "?"} pt`;
+    const text = state?.status ?? `Live · ${a?.width ?? "?"} × ${a?.height ?? "?"} ${android(this.device()) ? "px" : "pt"}`;
     const dot = state?.error ? t.blocked : state ? null : t.accent;
     return h_flex().flex_none().h(STATUS).px(12).gap(8).items_center().border_t(1).border_color(t.border).text_size(11.5).text_color(t.muted)
       .child(div().size(7).rounded(4).flex_none().when(Boolean(dot), (el) => el.bg(dot)).when(!dot, (el) => el.border(1.5).border_color(t.dim)))

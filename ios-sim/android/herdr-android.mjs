@@ -10,7 +10,7 @@ Coordinates are DEVICE PIXELS, origin top-left (screenshot prints the pixel size
 Device = adb serial (emulator-5554) or AVD name. --device is required for commands that act on a device; screenshot and
 describe default to the only running one. Add --json for structured output. Errors: one line on stderr, exit 1.
 
-  list [--json]                          AVDs and running emulators
+  list [--json]                          AVDs and running emulators (--json adds name, api, pages16k)
   boot <avd>                             starts it headless and waits until Android has booted
   shutdown <device>
   screenshot [--device D] [out.png]      prints path and pixel size
@@ -60,10 +60,16 @@ try {
       const [avds, devs] = await Promise.all([emu.listAvds(), emu.running()]);
       const rows = [...avds.map((avd) => ({ avd, ...devs.find((d) => d.avd === avd) })),
         ...devs.filter((d) => !avds.includes(d.avd))]
-        .map((r) => ({ avd: r.avd ?? null, serial: r.serial ?? null, state: r.serial ? 'running' : 'stopped', grpc: !!r.grpc }));
+        .map((r) => ({ avd: r.avd ?? null, serial: r.serial ?? null, state: r.serial ? 'running' : 'stopped', grpc: !!r.grpc,
+          ...(r.avd ? emu.avdInfo(r.avd) : { name: null, api: null, pages16k: false }) }));
       out(rows.map((r) => [r.avd ?? '?', r.state, r.serial ?? '', r.serial && !r.grpc ? '(no gRPC: screenshot, tap and swipe use slower adb)' : '']
         .join('  ').trim()).join('\n') || 'no AVDs', rows);
       break;
+    }
+    case 'bridge': { // the simulator overlay's child (see bridge.mjs), not for agents
+      const { bridge } = await import('./bridge.mjs');
+      await bridge({ input: process.stdin, write: (o) => process.stdout.write(JSON.stringify(o) + '\n') });
+      process.exit(0);
     }
     case 'boot': {
       const avd = args[0] ?? fail('usage: boot <avd> (see herdr-android list)');

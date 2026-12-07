@@ -6,7 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import zlib from 'node:zlib';
+import { PassThrough } from 'node:stream';
 import * as emu from './emulator.mjs';
+import { bridge } from './bridge.mjs';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-android-test-'));
 
@@ -205,12 +207,12 @@ test('keyboard fallback: gRPC keys only when config.ini says hw.keyboard = yes',
   assert.equal(emu.hwKeyboard(null), false); // adb-only emulator: no avd.dir
 });
 
-test('discovery: reads live pid_*.ini files, skips stale ones, adds adb-only emulators', async () => {
+test('discovery: reads live pid_*.ini files (the AVD by its id, not its display name), skips stale ones, adds adb-only emulators', async () => {
   const dir = tmp();
   const dead = spawn(process.execPath, ['-e', '']);
   await new Promise((r) => dead.on('exit', r));
   fs.writeFileSync(path.join(dir, `pid_${process.pid}.ini`),
-    'port.serial=5554\nport.adb=5555\navd.name=phone\navd.dir=/avds/phone.avd\ngrpc.port=8554\ngrpc.token=secret\n');
+    'port.serial=5554\nport.adb=5555\navd.id=phone\navd.name=My Phone\navd.dir=/avds/phone.avd\ngrpc.port=8554\ngrpc.token=secret\n');
   fs.writeFileSync(path.join(dir, `pid_${dead.pid}.ini`), 'port.serial=5556\navd.name=gone\ngrpc.port=8556\n');
   fs.writeFileSync(path.join(dir, 'notes.txt'), 'x=1\n');
   const list = await emu.running({ dir, others: async () => [{ serial: 'emulator-5554', avd: 'phone' }, { serial: 'emulator-5570', avd: 'studio' }] });
@@ -247,4 +249,109 @@ test('sdk lookup: ANDROID_HOME, then ANDROID_SDK_ROOT, then ~/Library/Android/sd
   assert.equal(emu.sdkRoot({ ANDROID_HOME: '/a', ANDROID_SDK_ROOT: '/b' }), '/a');
   assert.equal(emu.sdkRoot({ ANDROID_SDK_ROOT: '/b' }), '/b');
   assert.equal(emu.sdkRoot({}), path.join(os.homedir(), 'Library/Android/sdk'));
+});
+
+// ---- the overlay's bridge (bridge.mjs): JSON lines in, JSON lines out ----
+
+function startBridge(device) {
+  const input = new PassThrough(), lines = [];
+  const done = bridge({ input, write: (o) => lines.push(o), find: async (serial) => (serial === device.serial ? device : undefined) });
+  const until = async (pred) => { for (let i = 0; i < 400 && !pred(); i++) await new Promise((r) => setTimeout(r, 5)); assert.ok(pred(), JSON.stringify(lines)); };
+  return { send: (o) => input.write(JSON.stringify(o) + '\n'), lines, until, end: () => { input.end(); return done; } };
+}
+
+test('bridge: attach answers the screen size in device px; an unknown or adb-only emulator is an error', async () => {
+  const srv = await fakeServer({ getScreenshot: () => [image(4, 6, Buffer.alloc(96))] });
+  try {
+    const b = startBridge({ serial: 'emulator-5554', grpc: { port: srv.port, token: 'tok' } });
+    b.send({ attach: { serial: 'emulator-5554' } });
+    await b.until(() => b.lines.length);
+    assert.deepEqual(b.lines[0], { attached: { width: 4, height: 6 } });
+    b.send({ attach: { serial: 'emulator-9999' } });
+    await b.until(() => b.lines.length > 1);
+    assert.match(b.lines[1].error, /no running emulator emulator-9999/);
+    await b.end();
+    const c = startBridge({ serial: 'emulator-5570', grpc: null });
+    c.send({ attach: { serial: 'emulator-5570' } });
+    await c.until(() => c.lines.length);
+    assert.match(c.lines[0].error, /boot it from here for a live view/);
+    await c.end();
+  } finally { await srv.close(); }
+});
+
+test('bridge: touches go in order on one connection; moves behind a touch in flight fold into the latest; lift = pressure 0', async () => {
+  let slow = true;
+  const srv = await fakeServer({ getScreenshot: () => [image(1, 1, Buffer.alloc(4))], sendTouch: async () => { if (slow) { slow = false; await new Promise((r) => setTimeout(r, 80)); } } });
+  try {
+    const b = startBridge({ serial: 'e', grpc: { port: srv.port, token: 'tok' } });
+    b.send({ attach: { serial: 'e' } });
+    await b.until(() => b.lines.length);
+    b.send({ touch: { x: 10, y: 20, id: 0, pressure: 1 } }); // in flight for 80 ms
+    for (const y of [30, 40, 50]) b.send({ touch: { x: 10, y, id: 0, pressure: 1 } });
+    b.send({ touch: { x: 10, y: 50, id: 0, pressure: 0 } });
+    b.send({ touch: { x: 5, y: 5, id: 0, pressure: 1 } }); // a new down right after the lift is never folded away
+    b.send({ touch: { x: 5, y: 5, id: 0, pressure: 0 } });
+    await b.until(() => srv.seen.filter((s) => s.method === 'sendTouch').length === 5);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(srv.seen.filter((s) => s.method === 'sendTouch').map((s) => s.msg), [
+      emu.touchEvent(10, 20, true), emu.touchEvent(10, 50, true), emu.touchEvent(10, 50, false), emu.touchEvent(5, 5, true), emu.touchEvent(5, 5, false)]);
+    await b.end();
+  } finally { await srv.close(); }
+});
+
+test('bridge: the emulator writes frames into the file (MMAP); each is announced with the size the emulator chose', async () => {
+  let release;
+  const srv = await fakeServer({ getScreenshot: () => [image(2, 1, Buffer.alloc(8))], streamScreenshot: () => new Promise((r) => { release = r; }) });
+  try {
+    const b = startBridge({ serial: 'e', grpc: { port: srv.port, token: 'tok' } });
+    b.send({ attach: { serial: 'e' } });
+    await b.until(() => b.lines.length);
+    b.send({ stream: { width: 600, height: 1334, file: '/tmp/x/frame' } });
+    await b.until(() => release);
+    assert.deepEqual(srv.seen.find((s) => s.method === 'streamScreenshot').msg, emu.imageFormat({ width: 600, height: 1334, mmap: '/tmp/x/frame' }));
+    release([image(600, 1333, Buffer.alloc(0), 4)]); // the emulator keeps the aspect: 1333, not 1334
+    await b.until(() => b.lines.some((l) => l.frame));
+    assert.deepEqual(b.lines.find((l) => l.frame), { frame: { seq: 1, width: 600, height: 1333 } });
+    await b.until(() => b.lines.some((l) => l.ended)); // the fake's stream ended by itself
+    await b.end();
+  } finally { await srv.close(); }
+});
+
+test('bridge: a stream of size 0 is refused before the emulator hears of it (0 crashes it)', async () => {
+  const srv = await fakeServer({ getScreenshot: () => [image(1, 1, Buffer.alloc(4))] });
+  try {
+    const b = startBridge({ serial: 'e', grpc: { port: srv.port, token: 'tok' } });
+    b.send({ attach: { serial: 'e' } });
+    await b.until(() => b.lines.length);
+    b.send({ stream: { width: 0, height: 100, file: '/nonexistent' } });
+    await b.until(() => b.lines.length > 1);
+    assert.match(b.lines[1].error, /width and height > 0/);
+    await b.end();
+    assert.ok(!srv.seen.some((s) => s.method === 'streamScreenshot'));
+  } finally { await srv.close(); }
+});
+
+test('avdInfo: the AVD\'s display name, API level and whether its image has 16 KB pages, from its config.ini', () => {
+  const home = tmp();
+  const avd = (name, config) => {
+    const dir = path.join(home, `${name}.avd`);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(home, `${name}.ini`), `avd.ini.encoding=UTF-8\npath=${dir}\ntarget=android-35\n`);
+    fs.writeFileSync(path.join(dir, 'config.ini'), config);
+  };
+  avd('Pixel_9', 'avd.ini.displayname = Pixel 9\nimage.sysdir.1 = system-images/android-35/google_apis/arm64-v8a/\n');
+  avd('Big_Pages', 'image.sysdir.1 = system-images/android-37.0/google_apis_playstore_ps16k/arm64-v8a/\ntag.id = google_apis_playstore_ps16k\n');
+  assert.deepEqual(emu.avdInfo('Pixel_9', home), { name: 'Pixel 9', api: 35, pages16k: false });
+  assert.deepEqual(emu.avdInfo('Big_Pages', home), { name: 'Big Pages', api: 37, pages16k: true });
+  assert.deepEqual(emu.avdInfo('Missing', home), { name: 'Missing', api: null, pages16k: false });
+});
+
+test('keys: the overlay\'s editing keys go over gRPC by their W3C names, else as adb keyevents', async () => {
+  const sdk = fakeSdk(Buffer.alloc(0));
+  try {
+    const d = { serial: 'emulator-5570', grpc: null };
+    for (const k of ['enter', 'backspace', 'left', 'tab']) await emu.key(d, k);
+    assert.deepEqual(sdk.calls(), ['66', '67', '21', '61'].map((c) => `-s emulator-5570 shell input keyevent ${c}`));
+    assert.deepEqual(emu.KEYS.enter, ['Enter', 66]);
+  } finally { sdk.restore(); }
 });
