@@ -122,3 +122,42 @@ deletes these; remove the folders when you no longer need them.
   doesn't give it (that click goes to the helper's window).
 - `HERDR_SIM_TEST_INPUT` is a test hook: with it set, the helper reads synthetic clicks from that
   file. Don't set it outside tests.
+
+## Android
+
+`android/herdr-android.mjs` lets an agent see and drive an Android emulator from a terminal, the
+way `herdr-sim` does for iOS. It has no panel yet, and `install.sh` doesn't install it: run it
+with Node.
+
+It needs Node 20 or later and the Android SDK with the `emulator` and `platform-tools` packages.
+It looks for the SDK in `$ANDROID_HOME`, then `$ANDROID_SDK_ROOT`, then `~/Library/Android/sdk`.
+
+```sh
+node ios-sim/android/herdr-android.mjs list
+node ios-sim/android/herdr-android.mjs boot Pixel_9
+node ios-sim/android/herdr-android.mjs screenshot --device Pixel_9 shot.png
+node ios-sim/android/herdr-android.mjs tap --device Pixel_9 540 1200
+node ios-sim/android/herdr-android.mjs shutdown Pixel_9
+```
+
+Commands: `list`, `boot <avd>`, `shutdown <device>`, `screenshot [out.png]`, `tap x y`,
+`swipe x1 y1 x2 y2 [ms]`, `type <text>`, `key back|home|recents|power`, `describe`,
+`open-url <url>` and `launch <package>`. A device is an adb serial (`emulator-5554`) or an AVD
+name. Commands that act on a device need `--device`; `screenshot` and `describe` use the only
+running emulator when there is just one. Coordinates are device pixels, origin top-left.
+`--json` gives structured output. `--help` lists everything.
+
+- `boot` starts the emulator without a window and waits until Android has booted. Its log goes
+  to `$TMPDIR/herdr-android/<avd>.log`.
+- Screenshots, taps and swipes talk to the emulator over gRPC (`-grpc-use-token`), which `boot`
+  turns on. An emulator started from Android Studio, or without that flag, works too: the tool
+  uses `adb` for it (`screencap`, `input tap`/`swipe`), which is slower (about 150 ms against
+  50 ms for a screenshot). With `--json`, `via` says which way a command went.
+- Keys and typing go over gRPC only when the AVD's `config.ini` has `hw.keyboard = yes`; without
+  it the emulator ignores them silently, so the tool uses `adb shell input` instead. That way is
+  slower (about 35 ms a key against 4 ms) and types ASCII only.
+- `describe` lists the elements on screen (text, content description, resource id, bounds in
+  pixels, clickable) from `uiautomator dump`. It takes about 2 seconds.
+- System images with 16 KB pages (`ps16k`) can fail on a Mac: the emulator gets no hardware
+  acceleration and hangs. `boot` spots that in the log and stops with "This Mac can't run this
+  system image (16 KB pages)". Use an AVD with a 4 KB-page image.
