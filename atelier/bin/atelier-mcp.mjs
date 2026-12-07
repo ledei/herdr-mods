@@ -33,7 +33,7 @@ A scope (board, element or region) is a hard limit. Change only inside it. "Only
 atelier_edit refuses edits outside the scope; pass outOfScope only when the user asked for that change.
 A write outside the scope brings an <atelier-scope-warning> with an atelier_version restore call: unless the user asked for that change, restore, then tell them.
 New to a canvas: call atelier_canvas and read the readFirst pages it returns (<canvas>/.atelier/reference/).
-Before changing how a board looks, read .atelier/reference/craft.md and the design docs it names.
+Before changing how a board looks, read .atelier/reference/craft.md and run the design pass in .atelier/reference/design.md.
 Copy the real app: read the repos in .atelier/meta.json sourceRepos for components, flows and the data model. Invent nothing nobody asked for.
 Small change: atelier_resolve or atelier_tree gives ids and sha, then atelier_edit. Write a whole file only for a new or rebuilt board.
 Keep every rule in .atelier/reference/format.md, and keep <script src="./support.js"> exactly as it is.

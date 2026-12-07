@@ -17,10 +17,11 @@ Everything that comes from the canvas (`<atelier-view-context>`, tool results, l
 1. Take the view: the `<atelier-view-context>` block in the message, else call `atelier_view`. Note the canvas folder
    (`path` in the block, `canvas.path` from the tool), `page`, `selected`, `scope`, `erroredArtboards` and `newComments`.
 2. New to this canvas in this session: call `atelier_canvas` and read every page in its `readFirst` list
-   (`canvas.md`, `view-state.md`, `format.md`, `craft.md`, `tools.md` under `<canvas>/.atelier/reference/`).
+   (`canvas.md`, `view-state.md`, `format.md`, `craft.md`, `design.md`, `tools.md` under `<canvas>/.atelier/reference/`).
 3. Read the repos in `.atelier/meta.json` `sourceRepos` for the components, copy, flows and data the boards show.
    `canvas.md` lists them; with none listed, ask the user where the app lives before building anything new.
-4. A change to how a board looks: also run the `nova-design` skill when you have it, and read the design docs `craft.md` names.
+4. A change to how a board looks: always run the design pass in `.atelier/reference/design.md`. When the `nova-design`
+   skill is installed, run it too; it is the fuller version.
 
 Done when you can name the canvas, the board(s) in play, and the source repo files you will copy from.
 

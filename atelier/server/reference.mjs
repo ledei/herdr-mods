@@ -1,5 +1,5 @@
-// Per-canvas reference pages for agents, in <canvas>/.atelier/reference/: three static pages (format, view-state,
-// craft), tools.md with the tool table taken from bin/atelier-mcp.mjs's own tools/list, and canvas.md, generated from
+// Per-canvas reference pages for agents, in <canvas>/.atelier/reference/: four static pages (format, view-state,
+// craft, design), tools.md with the tool table taken from bin/atelier-mcp.mjs's own tools/list, and canvas.md, generated from
 // canvas.json, meta.json, groups.json and the board files. Written only when the text changed. atelier_canvas returns
 // their paths as readFirst.
 import fs from 'node:fs';
@@ -112,11 +112,12 @@ another board. If the change cannot be done inside the scope, say so and ask.
 
 const CRAFT = `# Craft: how to change a board well
 
-Before changing how a board looks, read these:
-- N.O.V.A design patterns: \`~/.nova/home/docs/agent/design-patterns/README.md\` (motion, gestures, components, flows).
-- N.O.V.A practices: \`~/.nova/home/docs/agent/practices/\`, at least \`ai-patterns-design.md\`, \`buttons.md\`,
-  \`colour.md\`, \`micro-interactions.md\` and \`corner-radius.md\` when the change touches them.
+Before changing how a board looks, run the design pass in \`design.md\` beside this file, and read these:
 - This canvas: \`canvas.md\` beside this file (design system, source repos, groups).
+- N.O.V.A design patterns, when present: \`~/.nova/home/docs/agent/design-patterns/README.md\` (motion, gestures,
+  components, flows).
+- N.O.V.A practices, when present: \`~/.nova/home/docs/agent/practices/\`, at least \`ai-patterns-design.md\`, \`buttons.md\`,
+  \`colour.md\`, \`micro-interactions.md\` and \`corner-radius.md\` when the change touches them.
 
 ## The user's taste
 - Taps over drags. A step that needs a drag also gets a tap target.
@@ -138,6 +139,76 @@ Before changing how a board looks, read these:
 - The canvas layout: atelier_shot view: true (fit: true for the whole page) shows the panel as the user sees it, and
   atelier_canvas layoutIssues lists overlapping boards and spread variant groups. Report those; move boards only when asked.
 - Report what you changed (file and line) and what you did not check.
+`;
+
+const DESIGN = `# Design pass: check a board before and after you change how it looks
+
+Run every check below for each board you change. Answer each question with pass or fail.
+
+## 1. Brief and states
+- Say who uses this screen and what they come to do, in one sentence.
+- List every state the screen needs before you draw: first use, normal, empty, loading, error, done.
+- Note what the user must see first, and what can wait.
+- Pass when: you can name the user, the task and every state, and each state has a board or a Tweak.
+
+## 2. Jakob's Law
+- Users spend most of their time in other apps. Copy what they already know.
+- Copy the source app first (\`sourceRepos\` in \`.atelier/meta.json\`): its navigation, controls, icons and where things sit.
+- Then copy the platform: iOS Human Interface Guidelines, Material on Android, common web patterns on the web.
+- Break a convention only when the new way is clearly better, and say so in your report.
+- Pass when: every control and screen works the way the source app or the platform does, or your report names the break and why.
+
+## 3. Nielsen's 10 heuristics
+- Status: the screen shows what is going on (saving, sent, failed).
+- Real-world words: labels use the user's words, not the system's.
+- Control: there is a clear way to undo, go back or leave.
+- Consistency: the same thing looks and works the same everywhere.
+- Error prevention: the design stops mistakes before they happen (confirm, disable, limit).
+- Recognition over recall: options are visible; the user does not have to remember them.
+- Flexibility: experts get shortcuts that do not get in the way of new users.
+- Minimal design: nothing on screen that does not help the task.
+- Error messages: plain words that say what went wrong and how to fix it.
+- Help: help is there when the user needs it, close to the task.
+- Pass when: no line above fails.
+
+## 4. States and worst-case data
+- Show empty, loading and error. Show offline when the screen needs the network.
+- Try long text, very long names and words that do not break.
+- Try 0, 1 and many items, and huge numbers.
+- Pass when: no state is missing and nothing overflows, clips or overlaps with the worst-case data.
+
+## 5. Accessibility
+- Text contrast is at least 4.5:1; large text and UI parts at least 3:1.
+- Touch targets are at least 44 pt on iOS and 48 dp on Android.
+- Every control has a label a screen reader can read, not only an icon.
+- Motion stops or fades under reduced motion.
+- Text still fits at 200% size.
+- Pass when: every line above holds.
+
+## 6. Copy
+- Plain and short. Use the app's own words, from the source repos.
+- Buttons say what they do ("Save changes", not "OK").
+- Pass when: every label and message is short, plain and in the app's words.
+
+## 7. Motion
+- Animate only to explain a change: where something came from or where it went.
+- Keep it short.
+- No motion under reduced motion.
+- Pass when: every animation explains a change, and none runs under reduced motion.
+
+## 8. Design system
+- Use only the tokens of the canvas or the source app: colours, type, spacing, radii.
+- Add no new one-off values.
+- Pass when: every colour, size and radius you added comes from a token.
+
+## 9. Check
+- Shoot each board you changed at its real phone size with atelier_shot.
+- Take a view shot with atelier_shot (view: true, with fit or area) to see it on the canvas.
+- Check that atelier_canvas layoutIssues is empty for the boards you touched.
+- Report pass or fail for each heading above, one line each.
+- Pass when: the shots look right, layoutIssues is empty, and the report is written.
+
+When the \`nova-design\` skill is installed, run it as well; it is the fuller version of this page.
 `;
 
 // bin/atelier-mcp.mjs's tools/list, asked once per process: [{name, description}], or null when it is not beside
@@ -258,8 +329,8 @@ function canvasPage(c) {
   return L.join('\n') + '\n';
 }
 
-const STATIC = { 'format.md': FORMAT, 'view-state.md': VIEW_STATE, 'craft.md': CRAFT };
-export const READ_ORDER = ['canvas.md', 'view-state.md', 'format.md', 'craft.md', 'tools.md'];
+const STATIC = { 'format.md': FORMAT, 'view-state.md': VIEW_STATE, 'craft.md': CRAFT, 'design.md': DESIGN };
+export const READ_ORDER = ['canvas.md', 'view-state.md', 'format.md', 'craft.md', 'design.md', 'tools.md'];
 
 /** Writes or refreshes <canvas>/.atelier/reference/*.md (only files whose text changed). Returns their paths, read-first order. */
 export function writeReference(c) {
