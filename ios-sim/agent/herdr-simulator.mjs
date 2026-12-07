@@ -126,7 +126,7 @@ const KEY_NAMES = 'iOS: home, lock, siri, side, volumeUp, volumeDown, enter, tab
 const xy = (what) => ({ type: 'number', minimum: 0, description: `${what} in points (iOS) or dp (Android), as in the screenshot.` });
 
 async function screenshot(d, out) {
-  const tmp = path.join(os.tmpdir(), `herdr-simulator-${process.pid}-${Date.now()}-full.png`);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-simulator-')), tmp = path.join(dir, 'full.png');
   try {
     let k;
     if (d.platform === 'ios') k = JSON.parse(await sim(['screenshot', '--device', d.id, '--json', tmp])).scale;
@@ -135,7 +135,7 @@ async function screenshot(d, out) {
     const [w, h] = [Math.round(pw / k), Math.round(ph / k)];
     await run('/usr/bin/sips', ['-z', String(h), String(w), tmp, '--out', out]);
     return { device: d.id, platform: d.platform, path: out, width: w, height: h, unit: d.platform === 'ios' ? 'pt' : 'dp' };
-  } finally { fs.rmSync(tmp, { force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
 // herdr-sim's accessibility JSON without its nulls and empty lists, frames to 0.1 pt: a third of the tokens.
@@ -146,7 +146,8 @@ function tidy(v) {
   return Object.fromEntries(Object.entries(v).filter(([, x]) => x !== null && !(Array.isArray(x) && !x.length)).map(([k, x]) => [k, tidy(x)]));
 }
 
-const shotPath = (a, d) => path.resolve(a.out ?? path.join(os.tmpdir(), `herdr-simulator-${d.id}-${Date.now()}.png`));
+// Without `out` (always over MCP) the shot goes in a private temp folder that render() removes again.
+const shotPath = (a) => a.out ? path.resolve(a.out) : path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-simulator-')), 'shot.png');
 const act = async (a, fn) => { const d = await resolve(a.device); await fn(d); return { ok: true, device: d.id, platform: d.platform }; };
 
 const TOOLS = [
@@ -187,7 +188,7 @@ const TOOLS = [
     } },
   { name: 'simulator_screenshot', op: 'screenshot', props: { device: readDevice },
     desc: `PNG of the device's screen, sized so that 1 image pixel = 1 coordinate unit for simulator_tap and simulator_swipe (iOS points, Android dp). ${COORDS}`,
-    run: async (a) => { const d = await resolve(a.device, { read: true }); return screenshot(d, shotPath(a, d)); } },
+    run: async (a) => { const d = await resolve(a.device, { read: true }); return screenshot(d, shotPath(a)); } },
   { name: 'simulator_tap', op: 'tap', props: { device, x: xy('x'), y: xy('y') }, required: ['device', 'x', 'y'],
     desc: `Tap at x,y. ${COORDS}`,
     run: async (a) => {
@@ -262,7 +263,7 @@ async function view(a) {
   const id = o?.serial ?? o?.device;
   if (typeof id !== 'string' || !id) return { panelOpen: false, device: null };
   const d = (await devices()).find((x) => matches(x, id) || (o.device && matches(x, o.device))) ?? null;
-  return { panelOpen: true, device: d ? shown(d) : { platform: o.platform, id, name: o.name ?? id, state: 'unknown' }, screenshot: d?.state === 'booted' ? await screenshot(d, shotPath(a, d)) : null };
+  return { panelOpen: true, device: d ? shown(d) : { platform: o.platform, id, name: o.name ?? id, state: 'unknown' }, screenshot: d?.state === 'booted' ? await screenshot(d, shotPath(a)) : null };
 }
 
 // ---- output ----
@@ -278,17 +279,18 @@ function viewText(v) {
 // MCP content for a result. Screenshots go as images; the file was only a step on the way.
 function render(t, v) {
   const text = (s) => ({ type: 'text', text: t.content ? `${NOTE}\n${s}` : s });
-  const image = (s) => { const data = fs.readFileSync(s.path).toString('base64'); fs.rmSync(s.path, { force: true }); return { type: 'image', data, mimeType: 'image/png' }; };
+  const image = (s) => { const data = fs.readFileSync(s.path).toString('base64'); fs.rmSync(s.path, { force: true }); try { fs.rmdirSync(path.dirname(s.path)); } catch {} return { type: 'image', data, mimeType: 'image/png' }; };
   if (t.op === 'screenshot') return { content: [image(v), text(`Screenshot of ${v.device} (${v.platform}), ${v.width}x${v.height} ${v.unit}: image pixels are tap coordinates.`)] };
   if (t.op === 'view') return { content: [...(v.screenshot ? [image(v.screenshot)] : []), text(viewText(v))] };
   if (t.op === 'describe') return { content: [text(describeText(v))] };
   return { content: [text(JSON.stringify(v, null, 1))] };
 }
 
-async function callTool(t, args) {
+// `out` (a file path) is for the CLI and call doors only: over MCP an agent must not pick a path to write and delete.
+async function callTool(t, args, mcp = false) {
   args ??= {};
   if (typeof args !== 'object' || Array.isArray(args)) throw new Error('arguments must be an object');
-  for (const k of Object.keys(args)) if (!(k in t.props) && k !== 'out') throw new Error(`unknown argument ${k} for ${t.name}`);
+  for (const k of Object.keys(args)) if (!(k in t.props) && (mcp || k !== 'out')) throw new Error(`unknown argument ${k} for ${t.name}`);
   return t.run(args);
 }
 
@@ -311,7 +313,7 @@ async function handle(msg) {
       const t = TOOLS.find((x) => x.name === msg.params?.name);
       const fail = (m) => ok({ content: [{ type: 'text', text: (t?.content ? `${NOTE}\n` : '') + m }], isError: true });
       if (!t) return fail(`unknown tool "${msg.params?.name}"`);
-      try { return ok(render(t, await callTool(t, msg.params?.arguments))); } catch (e) { return fail(e.message); }
+      try { return ok(render(t, await callTool(t, msg.params?.arguments, true))); } catch (e) { return fail(e.message); }
     }
     default: return { jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `Method not found: ${msg.method}` } };
   }

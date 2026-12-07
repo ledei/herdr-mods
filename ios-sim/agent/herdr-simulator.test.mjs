@@ -266,6 +266,9 @@ test('MCP: handshake, tools/list, a screenshot and a tap round trip, then exit w
     assert.equal(r.result.isError, true);
     assert.match(r.result.content[0].text, re);
   }
+  const out = await s.ask('tools/call', { name: 'simulator_screenshot', arguments: { device: 'phone', out: '/tmp/x.png' } });
+  assert.equal(out.result.isError, true); // over MCP an agent can't pick a file to write and delete
+  assert.match(out.result.content[0].text, /unknown argument out/);
   const bad = await s.ask('tools/call', { name: 'simulator_fly', arguments: {} });
   assert.equal(bad.result.isError, true);
   assert.equal((await s.ask('resources/list')).error.code, -32601);
