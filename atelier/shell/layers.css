@@ -18,6 +18,11 @@
 .ltwist { width: 16px; height: 16px; flex: none; padding: 0; border: 0; background: transparent; color: var(--muted); display: flex; align-items: center; justify-content: center; cursor: pointer; }
 .ltwist .ico { width: 12px; height: 12px; transition: transform .12s ease; }
 .lrow[aria-expanded="true"] .ltwist .ico { transform: rotate(90deg); }
+.ladd { width: 18px; height: 18px; flex: none; margin-left: 4px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--muted); display: flex; align-items: center; justify-content: center; cursor: pointer; opacity: 0; }
+.ladd .ico { width: 12px; height: 12px; }
+.lrow:hover .ladd, .lrow:focus-within .ladd { opacity: 1; }
+.ladd:hover { color: var(--text); background: var(--field-2); }
+.ladd:focus-visible { opacity: 1; outline: 2px solid var(--accent); outline-offset: 0; }
 .lmsg { flex: none; padding: 0 12px; color: var(--err); line-height: 18px; }
 .lmsg:not(:empty) { padding: 8px 12px; border-top: 1px solid var(--side-line); }
 .lhover { pointer-events: none; box-shadow: 0 0 0 calc(1px / var(--s)) var(--accent); background: rgba(2, 218, 150, .08); border-radius: calc(2px / var(--s)); }

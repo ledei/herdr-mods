@@ -1,9 +1,9 @@
 // Context to chat (T12, V2Send): Screenshot (S) snapshots the selected board, Mark up (M) a region dragged on a board;
 // either opens the markup editor (pen, arrow, label; undo; Esc cancels), whose Save keeps the marked PNG with the
 // element ids under the marks (server/markup.mjs). Record (⇧R) films the board for 5 s (server/record.mjs). Each
-// result is a chip in the tray; the tray's Send gives the agent picked in herdr's strip one message: the text, then
-// the attachments' paths and anchors (the mod builds it: mods/atelier/agent.js compose). The mod owns the list the
-// message takes: every change of the tray is posted to it ({type:"attach", items}).
+// result is a chip in the tray, and so is an element added from Layers (addElement). The tray is view-state `context`
+// (context()): atelier-hook hands it to the agent picked in herdr's strip with the user's next prompt, as `attached`,
+// and atelierd's SSE {type:"context-taken", ids} then takes those items out (taken()).
 // The mod tells this page the picked agent (window.__atelierAgent({name, session})); target().session is view-state
 // targetSession. frames(ev) answers atelierd's "frames" op: native snapshots of a board's rect every ~200 ms, while the
 // user plays it, for a live recording.
@@ -21,20 +21,19 @@ const I = {
   rec: SVG('<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4" fill="currentColor"/>'),
   target: SVG('<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/>'),
   x: SVG('<path d="M18 6 6 18"/><path d="m6 6 12 12"/>'),
-  send: SVG('<path d="m22 2-7 20-4-9-9-4z"/><path d="M22 2 11 13"/>'),
 };
 const MARK = '#f07a5a', MARK_INK = '#2a0e06'; // the design's markup colour (--err)
 const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html !== undefined) e.innerHTML = html; return e; };
 const button = (cls, html, label, onclick) => { const b = el('button', cls, html); b.type = 'button'; if (label) { b.setAttribute('aria-label', label); b.title = label; } b.onclick = onclick; return b; };
 const stem = (f) => f.replace(/\.dc\.html$/, '');
 const tidOf = (id) => /#(\d+)/.exec(id)?.[1];
-const MAX_ATTACH = 8; // the mod's cap (mods/atelier/agent.js): it refuses a Send with more
+const MAX_ATTACH = 8; // view-state keeps 8 context items (server/sidecar.mjs CAPS), and atelier-hook reads no more
 
 /** ctx: {api, boards, camera, layer, canvas (id), selection() → {board, …} | null, post(msg) to the mod, onChange()
- *  (view-state: targetSession)}. */
+ *  (view-state: targetSession, context)}. */
 export function init({ api, boards, camera, layer, canvas, selection, post, onChange = () => {} }) {
   let agent = null; // {name, session} from the mod
-  let items = []; // the tray: {kind, name, board, files, anchors, seconds?, frames?, preview?, timeline?}
+  let items = []; // the tray: {id, kind: 'shot'|'rec'|'el', name, board, files, anchors, seconds?, frames?, preview?, timeline?}
   const n = { shot: 0, rec: 0 }; // chip names: shot-1.png, rec-1
   let editor = null, picking = false, recording = null;
   const tb = document.getElementById('toolbar');
@@ -48,27 +47,23 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
 
   // ---------- tray ----------
   const tray = own(el('section', 'cap-tray'));
-  tray.setAttribute('role', 'region'); tray.setAttribute('aria-label', 'Attachments'); tray.hidden = true;
+  tray.setAttribute('role', 'region'); tray.setAttribute('aria-label', 'Context for the agent'); tray.hidden = true;
   const recView = el('div', 'cap-rec'), chips = el('div', 'cap-chips'), note = el('div', 'cap-note dim small');
-  // In Play the tray folds to one row (it covered the bottom of the played board): this button and Send; it opens it again.
+  // In Play the tray folds to one row (it covered the bottom of the played board): this button and the note; it opens it again.
   let playing = false, folded = false;
   const fold = button('cap-fold ghost', '', null, () => { folded = !folded; drawTray(); });
-  const field = el('label', 'cap-field', '<span class="sr">Message</span>'), input = el('input');
-  input.placeholder = 'Message'; field.append(input);
-  const sendBtn = button('prim', I.send + '<span>Send</span>', null, () => send());
   const acts = el('div', 'cap-acts');
-  acts.append(button('ghost', 'Clear', null, () => setItems([])), sendBtn);
-  tray.append(fold, recView, chips, field, acts, note);
+  acts.append(note, button('ghost', 'Clear', null, () => setItems([])));
+  tray.append(fold, recView, chips, acts);
   document.body.append(tray);
-  input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); send(); } });
 
-  // What the mod gets: only what a message names (no pixels).
-  const posted = (a) => ({ kind: a.kind, board: a.board, files: a.files, anchors: a.anchors.map(({ id, label }) => ({ id, label })), ...(a.kind === 'rec' ? { seconds: a.seconds, frames: a.frames } : {}) });
+  // What view-state gets: only what the agent reads (no pixels).
+  const posted = (a) => ({ id: a.id, kind: a.kind, board: a.board, files: a.files, anchors: a.anchors.map(({ id, label }) => ({ id, label })), ...(a.kind === 'rec' ? { seconds: a.seconds, frames: a.frames } : {}) });
   function setItems(next) {
     items = next;
-    post({ type: 'attach', items: items.map(posted) });
-    drawTray();
+    drawTray(); onChange();
   }
+  const add = (item) => setItems([...items, { id: crypto.randomUUID(), ...item }]);
   function drawTray() {
     tray.hidden = !items.length;
     tray.classList.toggle('playing', playing);
@@ -76,13 +71,14 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
     fold.textContent = folded ? `${items.length} attached · Show` : 'Fold';
     chips.replaceChildren();
     for (const a of items) {
-      const c = el('span', 'cap-chip', a.kind === 'shot' ? I.shot : I.rec);
-      c.append(a.kind === 'shot' ? a.name : `${a.name} · ${a.seconds} s`);
+      const c = el('span', 'cap-chip', a.kind === 'shot' ? I.shot : a.kind === 'el' ? I.target : I.rec);
+      c.append(a.kind === 'rec' ? `${a.name} · ${a.seconds} s` : a.name);
+      if (a.kind === 'el') c.title = a.anchors[0].id;
       c.append(button('cap-x', I.x, `Remove ${a.name}`, () => setItems(items.filter((x) => x !== a))));
       chips.append(c);
     }
     const seen = new Set();
-    for (const x of items.flatMap((a) => a.anchors)) {
+    for (const x of items.filter((a) => a.kind !== 'el').flatMap((a) => a.anchors)) { // an element's chip is its anchor
       if (seen.has(x.id) || seen.size >= 6) continue;
       seen.add(x.id);
       const c = el('span', 'cap-chip cap-anchor', I.target);
@@ -103,23 +99,9 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
       const title = el('div', 'cap-title'); title.textContent = `Recording · ${rec.seconds} s`;
       recView.append(title, img, line);
     }
-    sendBtn.querySelector('span').textContent = agent ? `Send to ${agent.name}` : 'No agent picked';
-    sendBtn.disabled = !agent;
+    note.textContent = agent ? `Goes to ${agent.name} with your next message` : 'Pick an agent in the strip above';
   }
   const say = (e) => `${(e.t / 1000).toFixed(1)} s ${e.type === 'click' ? `tap ${e.text60 || e.tag || ''}` : e.type === 'state' ? `${e.keys.join(', ')} changed` : e.type === 'animation' ? `${e.name} ${e.phase === 'end' ? 'done' : e.phase}` : e.type === 'error' ? 'error' : e.type}`.trim();
-  function send() {
-    if (!items.length && !input.value.trim()) return;
-    if (!agent) { note.textContent = 'Pick an agent in the strip above first.'; return; }
-    note.textContent = 'Sending…';
-    post({ type: 'send', text: input.value });
-  }
-  window.__atelierSent = (out) => {
-    if (out === 'sent' || out === 'queued') {
-      input.value = ''; items = []; drawTray(); // the mod emptied its list itself
-      note.textContent = out === 'sent' ? '' : 'Queued: the agent is busy';
-    } else note.textContent = String(out?.error || 'Not sent');
-    return true;
-  };
   window.__atelierAgent = (a) => {
     agent = a && typeof a.name === 'string' && typeof a.session === 'string' ? { name: a.name.slice(0, 60), session: a.session.slice(0, 100) } : null;
     drawTray(); onChange();
@@ -128,7 +110,7 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
 
   // ---------- snapshot → editor ----------
   // A full tray: nothing new starts (a finished markup is never thrown away), and the toast says why.
-  const full = () => { if (items.length < MAX_ATTACH) return false; flash(`The tray holds ${MAX_ATTACH} attachments: send or remove one first`); return true; };
+  const full = () => { if (items.length < MAX_ATTACH) return false; flash(`The tray holds ${MAX_ATTACH} items: send a message or remove one first`); return true; };
   function pickRegion() {
     if (picking) return stopPicking();
     if (full()) return;
@@ -255,7 +237,7 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
         const r = await api.json('POST', '/__atelier/markup/save', { canvas, board: b.file, png, marks: board, runner: shot.runner, state: shot.state });
         close();
         n.shot++;
-        setItems([...items, { kind: 'shot', name: `shot-${n.shot}.png`, board: b.file, files: [{ role: 'png', path: r.path }], anchors: r.anchors || [] }]);
+        add({ kind: 'shot', name: `shot-${n.shot}.png`, board: b.file, files: [{ role: 'png', path: r.path }], anchors: r.anchors || [] });
         if (r.stale) flash(r.stale);
       } catch (e) { sub.textContent = `Not saved: ${e.message}`; }
     }
@@ -275,8 +257,8 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
     try {
       const r = await api.json('POST', '/__atelier/record', { canvas, board: b.file, seconds, ...(native() ? {} : { runner: 'headless' }) });
       n.rec++;
-      setItems([...items, { kind: 'rec', name: `rec-${n.rec}`, board: b.file, seconds: r.seconds, frames: r.frames, preview: r.preview, timeline: r.timeline,
-        files: [{ role: 'filmstrip', path: r.filmstrip }, { role: 'events', path: r.events }, ...(r.video ? [{ role: 'video', path: r.video }] : [])], anchors: r.anchors || [] }]);
+      add({ kind: 'rec', name: `rec-${n.rec}`, board: b.file, seconds: r.seconds, frames: r.frames, preview: r.preview, timeline: r.timeline,
+        files: [{ role: 'filmstrip', path: r.filmstrip }, { role: 'events', path: r.events }, ...(r.video ? [{ role: 'video', path: r.video }] : [])], anchors: r.anchors || [] });
       if (native() && r.notLive) flash(`Filmed from a fresh load, not what you did: ${r.notLive}`);
     } catch (e) { flash(`Not recorded: ${e.message}`); } finally {
       clearInterval(tick); recording = null;
@@ -338,10 +320,21 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
     let t = document.querySelector('.cap-toast');
     if (!t) { t = el('div', 'cap-toast'); t.setAttribute('role', 'status'); document.body.append(t); }
     t.textContent = text; t.hidden = false;
-    t.style.bottom = tray.hidden ? '' : `${innerHeight - tray.getBoundingClientRect().top + 8}px`; // above an open tray, clear of its Send
+    t.style.bottom = tray.hidden ? '' : `${innerHeight - tray.getBoundingClientRect().top + 8}px`; // above an open tray, clear of its buttons
     clearTimeout(flashTimer); flashTimer = setTimeout(() => { t.hidden = true; }, 4000);
   }
 
   drawTray();
-  return { frames, target: () => agent, items: () => items, setPlaying(on) { playing = folded = !!on; drawTray(); } };
+  /** An element from Layers, once (by its id). */
+  function addElement(board, id, label = '') {
+    if (items.some((a) => a.kind === 'el' && a.anchors[0].id === id)) return flash('Already in the tray');
+    if (full()) return;
+    add({ kind: 'el', name: `#${tidOf(id)} ${label}`.trim(), board, files: [], anchors: [{ id, label }] });
+  }
+  return {
+    frames, addElement, target: () => agent, items: () => items, setPlaying(on) { playing = folded = !!on; drawTray(); },
+    context: () => items.map(posted),
+    /** atelier-hook printed these into a prompt (SSE context-taken): out of the tray. */
+    taken(ids) { const gone = new Set(ids); if (items.some((a) => gone.has(a.id))) setItems(items.filter((a) => !gone.has(a.id))); },
+  };
 }

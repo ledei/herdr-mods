@@ -21,19 +21,15 @@ body.capturing .board > iframe { pointer-events: none; } /* Mark up: the drag is
 .cap-x { border: 0; background: transparent; color: var(--muted-2); padding: 0; display: flex; cursor: pointer; }
 .cap-x:hover { color: var(--text); }
 .cap-x:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-radius: 3px; }
-.cap-field { display: flex; }
-.cap-field input { flex: 1; min-width: 0; height: 32px; border-radius: 8px; border: 1px solid #555; background: #232323; color: var(--text); padding: 0 10px; font: 12px var(--font); }
-.cap-field input:focus-visible { outline: 2px solid var(--accent); outline-offset: 0; }
-.cap-acts { display: flex; justify-content: flex-end; gap: 6px; }
-.cap-acts .prim .ico { width: 14px; height: 14px; }
-.cap-acts .prim:disabled { opacity: .5; cursor: default; }
-.cap-acts .prim span { overflow: hidden; text-overflow: ellipsis; }
+.cap-acts { display: flex; align-items: center; gap: 6px; }
+.cap-acts .cap-note { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cap-note:empty { display: none; }
 .cap-fold { display: none; align-self: flex-start; }
 .cap-tray.playing .cap-fold { display: inline-flex; }
 .cap-tray.folded { flex-direction: row; align-items: center; justify-content: space-between; padding: 8px 12px; }
-.cap-tray.folded > :not(.cap-fold, .cap-acts, .cap-note) { display: none; }
-.cap-tray.folded .cap-fold { align-self: center; }
+.cap-tray.folded > :not(.cap-fold, .cap-acts) { display: none; }
+.cap-tray.folded .cap-fold { align-self: center; flex: none; }
+.cap-tray.folded .cap-acts { min-width: 0; }
 
 /* ---------- the markup editor: the snapshot, fitted, with its own toolbar ---------- */
 .cap-edit { position: fixed; inset: 0; z-index: 20; display: flex; flex-direction: column; align-items: center; gap: 12px; padding: calc(16px + var(--top)) 16px 14px; background: rgba(16, 17, 20, .88); }

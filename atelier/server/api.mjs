@@ -179,6 +179,11 @@ export function createApi({ registry, token, origins }) {
     if (p === '/__agent/cmd') return cmd(req, res, b).then(() => null);
     if (p === '/__agent/result') { result(res, b); return null; }
     const c = canvasOf(b.canvas);
+    if (p === '/__agent/context/taken') { // atelier-hook printed these tray items into a prompt: the shell drops them
+      const ids = (Array.isArray(b.ids) ? b.ids : []).filter((x) => typeof x === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(x)).slice(0, 8);
+      registry.emit('event', { type: 'context-taken', canvas: c.id, ids });
+      return { ok: true, ids };
+    }
     if (Object.hasOwn(PLAY, p)) return player[PLAY[p]](c, b); // not under the canvas lock: they write nothing it guards, and take seconds
     const posts = {
       '/__agent/comments': () => side.createComment(c, b),

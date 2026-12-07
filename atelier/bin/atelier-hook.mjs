@@ -5,19 +5,22 @@
 // it and the atelier_version restore call that puts the version from before back. Nothing otherwise (Atelier closed,
 // panel closed, no scope locked, inside the scope), and nothing after 1.5 s.
 // UserPromptSubmit: reads {prompt, cwd, session_id, …} on stdin and prints
-// <atelier-view-context canvas="…">{json}</atelier-view-context> (what the user sees in Atelier, ≤2 KB) for Claude to read
-// with the prompt. Prints nothing and exits 0 when: atelierd has no port file, its ping takes over 150 ms, the whole run
+// <atelier-view-context canvas="…">{json}</atelier-view-context> (what the user sees in Atelier, ≤2 KB, ≤4 KB with
+// `attached`) for Claude to read with the prompt. `attached`, for the session picked in the strip only: the tray items
+// (view-state `context`: marked screenshots, recordings, elements added from Layers) this session has not had yet; once printed, atelierd is told
+// (POST /__agent/context/taken) and the shell takes them out of the tray. Prints nothing and exits 0 when: atelierd has no port file, its ping takes over 150 ms, the whole run
 // takes over 200 ms, the panel (shell) is closed, or this session is not the target. The target is a session whose cwd is
 // inside the open canvas folder or one of its .atelier/meta.json sourceRepos, or the session picked in the strip
 // (view-state targetSession equal to this terminal's HC_TERMINAL_ID).
-// New comment ids since this session's last prompt are remembered in $ATELIER_HOME/run/hook-<session>.json.
+// New comment ids (`seen`) and printed tray item ids (`attached`) are remembered per session in
+// $ATELIER_HOME/run/hook-<session>.json.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
 
-const T0 = Date.now(), PING_MS = 150, CAP = 2048;
+const T0 = Date.now(), PING_MS = 150, CAP = 2048, CAP_ATTACHED = 4096;
 let BUDGET = 200; // the prompt's; PostToolUse gets POST_BUDGET
 const POST_BUDGET = 1500;
 let timer = setTimeout(() => process.exit(0), BUDGET); // over budget: say nothing rather than hold up the prompt
@@ -29,6 +32,9 @@ const FILE_RE = new RegExp(`^${NAME}$`);
 const ID_RE = new RegExp(`^${NAME}#\\d{1,4}(?::\\d{1,2}(?:/\\d{1,2}){0,8})?(?:@\\d{1,3})?$`);
 const SESSION_RE = /^[A-Za-z0-9_-]{1,100}$/;
 const COMMENT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const ITEM_ID_RE = /^[A-Za-z0-9-]{1,64}$/; // the shell's crypto.randomUUID()
+const ROLES = new Set(['png', 'filmstrip', 'events', 'video', 'gif']);
+const SHOT_NAME = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/; // what atelierd names under shots/: no blanks, no brackets
 
 /** Screen- and board-written text: no controls, no < or >, one line, ≤max characters. */
 const clean = (v, max = 60) => {
@@ -64,12 +70,13 @@ async function readStdin() {
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return null; }
 }
 
+/** "picked" (the strip's pick), true (by cwd), or false. */
 function isTarget(input, view, canvasDir) {
   // The strip's pick: view-state targetSession is the picked agent's herdr address ("t3", "machine/t3"), and herdr gives
   // every terminal its own as HC_TERMINAL_ID, which Claude Code passes on to this hook. (A targetSession equal to
   // Claude's own session_id counts too, as before T12.)
   const me = process.env.HC_TERMINAL_ID;
-  if (typeof view.targetSession === 'string' && view.targetSession && (view.targetSession === me || view.targetSession === input.session_id)) return true;
+  if (typeof view.targetSession === 'string' && view.targetSession && (view.targetSession === me || view.targetSession === input.session_id)) return 'picked';
   const cwd = real(typeof input.cwd === 'string' ? input.cwd : process.cwd());
   if (inside(cwd, canvasDir)) return true;
   let meta = {}; try { meta = JSON.parse(fs.readFileSync(path.join(canvasDir, '.atelier', 'meta.json'), 'utf8')); } catch { /* none */ }
@@ -79,8 +86,23 @@ function isTarget(input, view, canvasDir) {
   return (Array.isArray(meta.sourceRepos) ? meta.sourceRepos : []).some((r) => ok(r) && inside(cwd, real(r)));
 }
 
+/** A tray item as the agent may read it, or null when it is not one atelierd and the shell made: a file outside
+ *  <canvas>/.atelier/shots, a bad board name, a shot with no file, an element with no anchor. Bad anchors are left out. */
+function attachment(a, canvasDir) {
+  if (!a || typeof a !== 'object' || !ITEM_ID_RE.test(a.id ?? '') || !['shot', 'rec', 'el'].includes(a.kind) || !FILE_RE.test(a.board ?? '')) return null;
+  const shots = `${canvasDir}/.atelier/shots/`;
+  const files = a.kind === 'el' ? [] : (Array.isArray(a.files) ? a.files : []).filter((f) => ROLES.has(f?.role) && typeof f.path === 'string'
+    && f.path.startsWith(shots) && SHOT_NAME.test(f.path.slice(shots.length)) && !f.path.split('/').includes('..') && clean(f.path, 1000) === f.path)
+    .slice(0, 5).map((f) => ({ role: f.role, path: f.path }));
+  const anchors = (Array.isArray(a.anchors) ? a.anchors : []).filter((x) => ID_RE.test(x?.id ?? '')).slice(0, 10)
+    .map((x) => ({ id: x.id, ...(clean(x.label, 60) ? { label: clean(x.label, 60) } : {}) }));
+  if (a.kind === 'el' ? !anchors.length : !files.length) return null;
+  const n = (v) => (Number.isInteger(v) && v >= 0 && v < 100000 ? v : undefined);
+  return { id: a.id, kind: a.kind, board: a.board, ...(files.length ? { files } : {}), anchors, ...(a.kind === 'rec' ? { seconds: n(a.seconds), frames: n(a.frames) } : {}) };
+}
+
 /** The context object from whitelisted fields only, named as in view-state.md ("The prompt block"). */
-function context(view, canvasDir, located, comments, seen) {
+function context(view, canvasDir, located, comments, seen, took, picked) {
   const scope = view.scope && typeof view.scope === 'object' && typeof view.scope.kind === 'string'
     ? { kind: clean(view.scope.kind, 20), ids: ids(view.scope.ids, 5), ...(Array.isArray(view.scope.rect) ? { rect: view.scope.rect.slice(0, 4).map(Number).filter(Number.isFinite) } : {}) } : null;
   const labels = new Map((Array.isArray(view.selection) ? view.selection : []).filter((s) => s && ID_RE.test(s.id ?? '')).map((s) => [s.id, s]));
@@ -91,6 +113,8 @@ function context(view, canvasDir, located, comments, seen) {
   const open = comments.filter((k) => k && COMMENT_ID_RE.test(k.id) && k.status !== 'resolved');
   const fresh = open.filter((k) => !seen.has(k.id)).map((k) => ({ id: k.id, ...(ID_RE.test(k.anchor?.id ?? '') ? { anchor: k.anchor.id } : {}), text: clean(k.text, 60) }));
   const errored = files(view.erroredArtboards, 10);
+  // The tray says "Goes to <the picked agent>": a session that is a target only by its cwd does not empty it.
+  const attached = (picked && Array.isArray(view.context) ? view.context : []).slice(0, 8).filter((a) => !took.has(a?.id)).map((a) => attachment(a, canvasDir)).filter(Boolean);
   return {
     path: clean(canvasDir, 1000) === canvasDir ? canvasDir : undefined, // a folder name with controls or <> is left out
     mode: clean(view.mode, 12), page: clean(view.page, 40), dirty: view.dirty === true || undefined,
@@ -98,10 +122,11 @@ function context(view, canvasDir, located, comments, seen) {
     erroredArtboards: errored.length ? errored : undefined, firstError: errored.length ? clean(view.firstError, 60) : undefined,
     openComments: Number.isInteger(view.openComments) ? view.openComments : open.length, newComments: fresh,
     visibleArtboards: files(view.visibleArtboards, 20),
+    attached: attached.length ? attached : undefined,
   };
 }
 
-// Lowest value first: what the agent can still get from atelier_view.
+// Lowest value first: what the agent can still get from atelier_view. `attached` goes last (render), item by item.
 const SHRINK = [
   (c) => { c.visibleArtboards = c.visibleArtboards.slice(0, 3); },
   (c) => { delete c.visibleArtboards; },
@@ -118,13 +143,20 @@ const SHRINK = [
 ];
 function render(name, ctx) {
   const wrap = (c) => `<atelier-view-context canvas="${name}">${JSON.stringify(c).replace(/</g, '\\u003c').replace(/>/g, '\\u003e')}</atelier-view-context>\n`;
+  const cap = ctx.attached ? CAP_ATTACHED : CAP;
   let out = wrap(ctx);
   for (const step of SHRINK) {
-    if (Buffer.byteLength(out) <= CAP) return { out, ctx };
+    if (Buffer.byteLength(out) <= cap) return { out, ctx };
     step(ctx);
     out = wrap(ctx);
   }
-  return Buffer.byteLength(out) <= CAP ? { out, ctx } : null;
+  // Items cut here are not marked taken: they come with the next prompt.
+  while (Buffer.byteLength(out) > cap && ctx.attached) {
+    ctx.attached.pop();
+    if (!ctx.attached.length) delete ctx.attached;
+    out = wrap(ctx);
+  }
+  return Buffer.byteLength(out) <= cap ? { out, ctx } : null;
 }
 
 const canvasName = (dir) => {
@@ -171,7 +203,8 @@ async function main() {
   const view = await get(pf, '/__agent/view', left());
   if (!view || view.shellAlive !== true || typeof view.canvas?.id !== 'string') quiet();
   const canvasDir = real(view.canvas.path);
-  if (!canvasDir || !isTarget(input, view, canvasDir)) quiet();
+  const target = canvasDir && isTarget(input, view, canvasDir);
+  if (!target) quiet();
 
   const q = (o) => new URLSearchParams(o).toString();
   const want = ids(view.selected, 5);
@@ -182,23 +215,32 @@ async function main() {
   const located = new Map(want.map((id, i) => [id, at[i]]).filter(([, r]) => r && Number.isInteger(r.line)));
   const comments = Array.isArray(cm?.comments) ? cm.comments : [];
   const sf = SESSION_RE.test(input.session_id ?? '') ? path.join(HOME, 'run', `hook-${input.session_id}.json`) : null;
-  let seen = new Set();
-  try { const s = JSON.parse(fs.readFileSync(sf, 'utf8')).seen; if (Array.isArray(s)) seen = new Set(s); } catch { /* first prompt, or no session id */ }
+  let seen = new Set(), took = new Set();
+  try {
+    const s = JSON.parse(fs.readFileSync(sf, 'utf8'));
+    if (Array.isArray(s.seen)) seen = new Set(s.seen);
+    if (Array.isArray(s.attached)) took = new Set(s.attached);
+  } catch { /* first prompt, or no session id */ }
 
-  const r = render(canvasName(canvasDir), context(view, canvasDir, located, comments, seen));
+  const r = render(canvasName(canvasDir), context(view, canvasDir, located, comments, seen, took, target === 'picked'));
   if (!r) quiet();
-  process.stdout.write(r.out, () => {
-    // Only what was printed counts as seen; ids cut by the cap come again next prompt.
-    if (sf) {
-      const all = new Set(comments.map((k) => k?.id));
-      const next = [...seen, ...r.ctx.newComments.map((k) => k.id)].filter((id) => all.has(id));
-      try {
-        const tmp = `${sf}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-        fs.writeFileSync(tmp, JSON.stringify({ seen: next }), { mode: 0o600, flag: 'wx' });
-        fs.renameSync(tmp, sf);
-      } catch { /* the next prompt reports them again */ }
-    }
-    process.exit(0);
-  });
+  await new Promise((ok) => process.stdout.write(r.out, ok));
+  // Only what was printed counts as seen; ids cut by the cap come again next prompt.
+  const printed = (r.ctx.attached ?? []).map((a) => a.id);
+  if (sf) {
+    const all = new Set(comments.map((k) => k?.id));
+    const inTray = new Set((Array.isArray(view.context) ? view.context : []).map((a) => a?.id));
+    const next = [...seen, ...r.ctx.newComments.map((k) => k.id)].filter((id) => all.has(id));
+    const nextTook = [...[...took].filter((id) => inTray.has(id)), ...printed]; // ids gone from the tray need no memory
+    try {
+      const tmp = `${sf}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ seen: next, attached: nextTook }), { mode: 0o600, flag: 'wx' });
+      fs.renameSync(tmp, sf);
+    } catch { /* the next prompt reports them again */ }
+  }
+  // The shell empties those from its tray. Within what is left of the budget: a tray item left behind is harmless,
+  // this session has it marked.
+  if (printed.length && left() > 0) await get(pf, '/__agent/context/taken', left(), { canvas: view.canvas.id, ids: printed });
+  process.exit(0);
 }
 main().catch(quiet);

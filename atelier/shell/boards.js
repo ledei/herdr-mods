@@ -7,11 +7,30 @@ import * as api from './api.js';
 import { own } from './scope.js';
 
 const LIVE = 6, LOADING = 3, THUMBS = 6, LOAD_ZONE = 700, KEEP_ZONE = 1700, PIN_MS = 30000, THUMB_WAIT = 40000, RETRY_MS = 5000;
+// Zoomed out, a board shows a quarter-size copy of its snapshot (shrunk once in the shell): a page of 100 large boards
+// is ~650 MB of decoded pixels at full size, which WebKit re-decodes and rescales while panning. The full snapshot is
+// shown only for a board on screen once a canvas px covers more than FULL_AT device px. Zoomed far out (under LIVE_AT,
+// where the name strips drop their words too) no board goes live by itself (only the selection, Show live and agents'
+// boards): a frame that small looks like its snapshot.
+const SMALL = 0.25, FULL_AT = 0.3, LIVE_AT = 0.2;
 const stem = (f) => f.replace(/\.dc\.html$/, '');
 const PILL = { // the strip's Play pill: icon and word (uppercase in shell.css)
   Play: '<span class="pp"><svg class="ico" viewBox="5 3 15 18" aria-hidden="true"><path d="M7 5v14l11-7z"/></svg>Play</span>',
   Stop: '<span class="pp"><svg class="ico" viewBox="4 4 16 16" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1" fill="currentColor"/></svg>Stop</span>',
 };
+// The snapshot at SMALL of its size, as an object URL; null when the browser can't (the full one is used then).
+async function shrink(blob, w, h) {
+  try {
+    const bmp = await createImageBitmap(blob), c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(w * SMALL)); c.height = Math.max(1, Math.round(h * SMALL));
+    const g = c.getContext('2d');
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(bmp, 0, 0, c.width, c.height);
+    bmp.close();
+    const out = await new Promise((r) => c.toBlob(r, 'image/png'));
+    return out ? URL.createObjectURL(out) : null;
+  } catch { return null; }
+}
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
 
 /** layer: the transformed layer; onChange(kind, board): 'live' | 'errors' | 'swapped' | 'painted' | 'esc' (pressed in a board)
@@ -101,7 +120,7 @@ export function createBoards({ layer, canvas, boardsUrl, camera, onChange }) {
     l.append(el('span', 'dot'), el('span', 't', b.label), el('span', 'k'), bad, play);
     l.title = b.title || b.file;
     b.el = d; b.lbl = l; b.img = img;
-    if (b.thumbUrl) { img.src = b.thumbUrl; d.classList.add('thumb'); }
+    if (b.thumbUrl) { img.src = b.shownUrl = b.smallUrl || b.thumbUrl; d.classList.add('thumb'); }
     place(b);
   }
   function mark(b) { // the name strip: live dot, "live" or "snapshot · w × h", error badge
@@ -218,12 +237,27 @@ export function createBoards({ layer, canvas, boardsUrl, camera, onChange }) {
       .sort((a, z) => (first(z) - first(a)) || (a.gap - z.gap) || (a.d - z.d));
     for (const v of cand) {
       if (want.size >= LIVE) break;
-      if (first(v) || v.gap <= LOAD_ZONE || (held(v.b) && v.gap <= KEEP_ZONE)) want.add(v.b);
+      if (first(v) || (zoom >= LIVE_AT && (v.gap <= LOAD_ZONE || (held(v.b) && v.gap <= KEEP_ZONE)))) want.add(v.b);
     }
     for (const b of all.values()) if (want.has(b)) live(b); else if (b.frame) drop(b);
     for (const x of xs) if (want.has(x) !== !!x.on) { x.on = want.has(x); x.live(x.on); }
     for (const b of all.values()) if (b.frame && b.page !== page) place(b); // follow the view
     pump();
+    detail();
+  }
+  // Small or full snapshot for each shown board, for the view as it is now (on settle, and when a snapshot arrives).
+  function detail() {
+    const near = new Set(zoom * devicePixelRatio > FULL_AT ? visible() : []);
+    for (const b of shown) if (b.img && b.thumbUrl) show(b, near);
+  }
+  // Swaps the board's image once the new one is decoded, so it never blanks in between. near: boards that get the full one.
+  function show(b, near) {
+    const url = near.has(b) || !b.smallUrl ? b.thumbUrl : b.smallUrl;
+    if (b.shownUrl === url) return b.swap;
+    b.shownUrl = url;
+    const next = new Image();
+    next.src = url;
+    return (b.swap = next.decode().catch(() => {}).then(() => { if (b.shownUrl === url && b.img) { b.img.src = url; b.el.classList.add('thumb'); } }));
   }
   const srcOf = (b) => `${boardUrl(boardsUrl, b.file)}${reloads ? `?r=${reloads}` : ''}`;
   const originOf = (b) => new URL(boardUrl(boardsUrl, b.file)).origin;
@@ -369,11 +403,11 @@ export function createBoards({ layer, canvas, boardsUrl, camera, onChange }) {
       // The slot waits for the "thumb" event, unless it came before this answer did (or the board went).
       // No event in THUMB_WAIT: asked again as if it came.
       if (!blob) { if (!s.ended && slots.get(b.file) === s) s.timer = setTimeout(() => thumbReady(b.file), THUMB_WAIT); return; }
-      const url = URL.createObjectURL(blob), old = b.thumbUrl;
-      b.thumbUrl = url; b.thumbFails = 0;
+      const url = URL.createObjectURL(blob), small = await shrink(blob, b.w, b.h), old = [b.thumbUrl, b.smallUrl];
+      b.thumbUrl = url; b.smallUrl = small; b.thumbFails = 0;
       b.el?.classList.remove('failed');
-      if (b.img) { b.img.src = url; await b.img.decode().catch(() => {}); b.el.classList.add('thumb'); }
-      if (old) URL.revokeObjectURL(old);
+      if (b.img) { b.shownUrl = null; await show(b, new Set(zoom * devicePixelRatio > FULL_AT ? visible() : [])); }
+      for (const u of old) if (u) setTimeout(() => URL.revokeObjectURL(u), 2000); // after the swap decoded the new one
     }).catch(() => failed(b)).finally(() => {
       b.painted = true; onChange('painted', b);
       if (!s.timer) { free(b.file, s); wantThumbs(); } // also asks again for one that changed while this was in flight

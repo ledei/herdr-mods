@@ -464,6 +464,7 @@ func snapshot(_ m: [String: Any], _ web: WKWebView) {
     func n(_ k: String) -> CGFloat { CGFloat((r[k] as? NSNumber)?.doubleValue ?? 0) }
     cfg.rect = CGRect(x: n("x"), y: n("y"), width: max(1, n("w")), height: max(1, n("h")))
   }
+  if let w = (m["width"] as? NSNumber)?.doubleValue, w >= 1 { cfg.snapshotWidth = NSNumber(value: w) } // points; scaled by the screen below
   cfg.afterScreenUpdates = true
   web.takeSnapshot(with: cfg) { img, err in
     do {

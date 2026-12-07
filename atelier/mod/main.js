@@ -1,5 +1,5 @@
 // Atelier v2: the herdr panel that hosts the Atelier shell page in a native WebKit view (atelier-web).
-// herdr draws only the strip on top (canvas, agent, composer, Send, full screen, pop out); every canvas control lives
+// herdr draws only the strip on top (canvas, the agent the context goes to, full screen, pop out); every canvas control lives
 // in the page. The panel copy owns the sessions: it starts atelierd (shared, leaves when no page or agent uses it) and
 // atelier-web (quits when the person closes the panel, or with herdr), opens the canvas, and each tick tells
 // atelier-web where the page is (rect), keeps it shown (lease) or hides it. Three views (native.js modeStep): in the panel, popped out into atelier-web's own window, or full screen.
@@ -23,7 +23,6 @@ const TAB = "t1";
 const INIT_REF = "shell-init"; // the jsAsync that hands the token to the shell
 const MODE_REF = "shell-mode"; // the jsAsync that tells the shell its view
 const AGENT_REF = "shell-agent"; // the jsAsync that tells the shell the picked agent (T12)
-const SENT_REF = "shell-sent"; // the jsAsync that tells the shell its tray went out
 const DIALOGS = ["herdr-browser.dialog", "atelier.dialog"];
 const CLOSED = "panel.closed";
 const MAX_RECENT = 8;
@@ -55,16 +54,13 @@ export default class Atelier extends View {
   init(_props, cx) {
     // The old float window (before T3c) may come back from a saved state: it must not start a second session.
     if (props()?.overlay) { this.stale = true; if (!checking()) closeOverlay(props().overlay); return; }
-    this.composer = InputState.new({ placeholder: "Message the agent…" });
-    this.composer.on("submit", (_e, cx) => this.send(cx));
     this.folder = InputState.new({ placeholder: "/path/to/canvas folder" });
     this.folder.on("submit", (_e, cx) => this.openFolder(this.folder.value(), cx));
     this.handle = cx.focus_handle();
     this.menu = null; // "canvas" | "agent": drawn over the page area, so the page hides while one is open
     this.settings = { recent: [] };
     this.canvas = null; // {path, id, ui, token}: the canvas the page shows, and the atelierd it was opened with
-    this.loads = 0; // shell pages loaded and handed their token
-    this.note = null; // a short line in the strip after a Send
+    this.note = null; // a short line in the strip ("Updating…")
     this.status = null; // the page area's message while the page isn't live
     this.sync = N.initialSync();
     this.size = null;
@@ -195,9 +191,7 @@ export default class Atelier extends View {
     if (m.op === "snapshot") { const done = N.shotDone(TAB, m); if (done) this.send_(done); return log(`live shot ${m.error !== undefined ? "failed" : "done"}`); }
     if (m.op !== "shell" || m.id !== TAB) return;
     const d = m.data;
-    if (d?.type === "send" && typeof d.text === "string") this.sendText(d.text, cx);
-    else if (d?.type === "attach") { this.agent.attach(d.items); cx.notify(); } // the shell's tray: the next Send takes it along
-    else if (d?.type === "esc") this.view({ type: "esc" }, cx); // Esc the shell did not use (no selection to clear)
+    if (d?.type === "esc") this.view({ type: "esc" }, cx); // Esc the shell did not use (no selection to clear)
     else if (d?.type === "full") this.view({ type: "full" }, cx); // the shell's Play full screen: the chat hidden too
     else if (d?.type === "dock") log("shell dock"); // atelier-web docks itself; its mode event follows
     else if (d?.type === "kopia" && typeof d.path === "string" && d.path.startsWith("/")) this.remember(d.path, false).catch((e) => log(`settings write failed: ${e?.message ?? e}`)); // the Versions panel's copy: in Recent
@@ -212,15 +206,13 @@ export default class Atelier extends View {
     const { pending, init } = N.shellLoadStep(this.shellLoad, m, this.canvas);
     this.shellLoad = pending;
     if (!init) return;
-    this.agent.attach([]); // a new page's tray is empty: what the old one attached belongs to it (and maybe another canvas)
-    this.loads++; // a Send on its way belongs to the page before: its answer leaves this one alone
     this.send_(N.shellInit(TAB, INIT_REF, this.canvas.token));
     this.send_(N.shellMode(TAB, MODE_REF, N.modeOf(this.mode)));
     this.sentAgent = undefined; // a new page: tell it the agent again
     this.tellAgent();
   }
 
-  // The picked agent, to the shell: its tray says "Send to <name>", and its address goes into view-state targetSession,
+  // The picked agent, to the shell: its tray says "Goes to <name>", and its address goes into view-state targetSession,
   // which atelier-hook compares with the HC_TERMINAL_ID herdr gives each terminal. Sent when it changes.
   tellAgent() {
     const t = this.canvas ? this.agent.target() : null;
@@ -430,46 +422,6 @@ export default class Atelier extends View {
     for (const op of ops) this.send_(op);
   }
 
-  // ---- sending ----
-
-  // The words stay until they went out or wait in the queue: a refused or failed Send keeps them (and so does any
-  // typing since).
-  send(cx) {
-    const text = this.composer.value().trim();
-    if (!text && !this.agent.attached().length) return; // the tray alone goes too
-    this.sendText(text, cx, () => { if (this.composer.value().trim() === text) this.composer.set_value(""); });
-  }
-
-  // The text (sanitized) and the shell's tray (paths and anchors checked, labels sanitized: agent.compose) as one
-  // message; the tray empties, and onSent runs, once it went out or waits in the queue, unless a new shell page loaded
-  // meanwhile (a canvas switch, a reload): its tray, the composer and its shell are not this Send's.
-  sendText(text, cx, onSent) {
-    const load = this.loads, canvas = this.canvas?.id;
-    const where = this.canvas && { name: canvasName(this.canvas.path), path: this.canvas.dir };
-    const tell = (outcome) => this.send_({ op: "jsAsync", id: TAB, ref: SENT_REF, code: "return window.__atelierSent ? (window.__atelierSent(outcome), true) : false", args: { outcome } });
-    const no = this.agent.refusal(where);
-    if (no) { this.flash(no.short, cx); tell({ error: no.text }); return; }
-    const clean = this.agent.message(text, where);
-    if (!clean) return;
-    // One Send at a time: a second Enter while one is on its way would be taken as queued and empty the composer.
-    if (this.sending) { this.flash("Still sending…", cx); tell({ error: "Still sending the last message: try again in a moment" }); return; }
-    this.sending = true;
-    this.flash("Sending…", cx);
-    cx.spawn(async (cx) => {
-      let out;
-      try {
-        out = await this.agent.send(clean, cx);
-        this.flash(out === "sent" ? "Sent" : "Queued: the agent is busy", cx);
-        // The composer is herdr's, shared by every page: a reload of the same canvas still empties it (onSent keeps newer typing).
-        if (load !== this.loads) { if (canvas === this.canvas?.id) onSent?.(); return; }
-        if (this.agent.attached().length) this.agent.attach([]);
-        onSent?.();
-      } catch (e) { out = { error: String(e?.message ?? e) }; this.flash(out.error, cx); }
-      finally { this.sending = false; }
-      if (load === this.loads) tell(out);
-    });
-  }
-
   flash(text, cx) {
     this.note = text;
     this.noteTimer?.cancel?.();
@@ -507,7 +459,7 @@ export default class Atelier extends View {
   }
 
   strip(c, t, cx) {
-    // Narrow panels: the composer gives up its room first, then the pills truncate; Send and the view buttons always stay.
+    // Narrow panels: the pills truncate; the view buttons always stay.
     const pill = (id, label, open, action) => h_flex().id(id).h(26).max_w(150).min_w(44).px(8).gap(4).items_center().rounded(6)
       .text_size(12).bg(open ? t.selected : t.background).text_color(t.foreground).hover((s) => s.bg(t.hover))
       .on_mouse_down("left", stop).on_click(action)
@@ -517,12 +469,7 @@ export default class Atelier extends View {
     return h_flex().id("strip").h(STRIP).flex_none().px(6).gap(4).items_center().border_b_1().border_color(t.border)
       .child(pill("canvas-pick", this.canvas ? canvasName(this.canvas.path) : this.settings.canvas ? canvasName(this.settings.canvas) : "Open a canvas", this.menu === "canvas", toggle("canvas")))
       .child(pill("agent-pick", target ? target.name : "No agent", this.menu === "agent", toggle("agent")))
-      .child(div().id("composer").flex_1().min_w(40).h(26).on_mouse_down("left", stop)
-        .child(Input.new(this.composer).h_full().px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12.5)))
-      .when(this.agent.attached().length > 0, (el) => el.child(div().id("attached").flex_none().text_size(11).text_color(t.muted)
-        .child(`+${this.agent.attached().length} attached`)))
-      .child(h_flex().id("send").h(26).px(10).flex_none().items_center().rounded(6).text_size(12).font_medium()
-        .bg(c.accent).text_color(c.accentInk).on_mouse_down("left", stop).on_click((_e, cx) => this.send(cx)).child("Send"))
+      .child(div().flex_1())
       .when(Boolean(this.note), (el) => el.child(div().max_w(140).min_w(0).truncate().text_size(11).text_color(t.muted).child(this.note)))
       .children(this.viewButtons(cx));
   }
@@ -576,7 +523,7 @@ export default class Atelier extends View {
   agentMenu(c, t) {
     const all = this.agent.list(), cur = this.agent.target();
     return v_flex().p(8).gap(2)
-      .child(div().px(10).py(4).text_size(11).text_color(t.muted).child(all.length ? "Send to" : "No agent in this space"))
+      .child(div().px(10).py(4).text_size(11).text_color(t.muted).child(all.length ? "Context goes to" : "No agent in this space"))
       .children(all.map((a) => h_flex().id(`agent-${a.key}`).px(10).py(6).gap(8).items_center().rounded(6)
         .bg(a.key === cur?.key ? t.selected : t.background).hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => { this.menu = null; cx.spawn((cx) => this.agent.pick(a.key, cx)); cx.notify(); })

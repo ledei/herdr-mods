@@ -257,13 +257,15 @@ export function modeStep(s, a, tree) {
 
 const SHOT_REF = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-/** The helper op for the shell's {type:"snapshot", ref, rect} (page px), or null for a malformed one.
+/** The helper op for the shell's {type:"snapshot", ref, rect, width?} (page px; width: the snapshot's width in points, for
+ *  a smaller picture than the rect), or null for a malformed one.
  *  @param {string} webDir @param {any} d */
 export function shotOp(webDir, d) {
   const r = d?.rect;
   if (!SHOT_REF.test(d?.ref ?? "") || !r || !["x", "y", "w", "h"].every((k) => Number.isFinite(r[k]))) return null;
   if (r.w < 1 || r.h < 1 || r.w > 8000 || r.h > 8000) return null;
-  return { op: "snapshot", ref: `shot:${d.ref}`, path: `${webDir}/shots/${d.ref}.png`, rect: { x: r.x, y: r.y, w: r.w, h: r.h } };
+  const width = Number.isFinite(d.width) && d.width >= 1 && d.width <= 8000 ? { width: d.width } : {};
+  return { op: "snapshot", ref: `shot:${d.ref}`, path: `${webDir}/shots/${d.ref}.png`, rect: { x: r.x, y: r.y, w: r.w, h: r.h }, ...width };
 }
 
 /** For atelier-web's {op:"snapshot"} reply to a shotOp: the jsAsync that hands {w, h} or {error} to the shell, else null.

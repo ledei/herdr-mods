@@ -13,7 +13,7 @@ const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 export { listComments, createComment, replyComment, resolveComment } from './comments.mjs';
 
 // ---------- view state ----------
-const CAPS = { visibleArtboards: 20, selectedArtboards: 20, erroredArtboards: 10, selected: 20, selection: 5 };
+const CAPS = { visibleArtboards: 20, selectedArtboards: 20, erroredArtboards: 10, selected: 20, selection: 5, context: 8 };
 export function writeView(c, b) {
   const { canvas, ...view } = b;
   for (const [k, n] of Object.entries(CAPS)) if (Array.isArray(view[k])) view[k] = view[k].slice(0, n);

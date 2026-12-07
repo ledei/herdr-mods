@@ -14,6 +14,7 @@ const PLUS = ICO('<path d="M12 5v14"/><path d="M5 12h14"/>');
 const HISTORY = ICO('<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/>');
 const X = ICO('<path d="M18 6 6 18"/><path d="m6 6 12 12"/>');
 const PROPS_MS = 3000;
+const SPREAD = 3; // a variant group is spread once its box is more than 3 times the area of its boards
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
 const html = (tag, cls, h) => { const e = el(tag, cls); e.innerHTML = h; return e; };
 const stem = (f) => String(f || '').replace(/\.dc\.html$/, '');
@@ -51,7 +52,7 @@ export function init({ layer, canvas, boardsUrl, boards, camera, page, showPage,
     marks.replaceChildren();
     for (const g of groups) {
       if (g.kind !== 'variants') continue;
-      const items = (g.boards || []).map((file) => ({ file, b: boards.get(file), label: g.labels?.[file] || '' })).filter((i) => i.b?.page === p)
+      const items = (g.boards || []).map((file) => ({ file, b: boards.get(file), label: g.labels?.[file] || '' })).filter((i) => i.b && i.b.page === p)
         .map((i) => ({ ...i, x: i.b.x, y: i.b.y, w: i.b.w, h: i.b.h }));
       for (const pv of g.propVariants || []) {
         if (pv.page !== p || !boards.get(pv.file)) continue;
@@ -83,15 +84,25 @@ export function init({ layer, canvas, boardsUrl, boards, camera, page, showPage,
   function drawGroup(g, items, sel) {
     const x0 = Math.min(...items.map((i) => i.x)), y0 = Math.min(...items.map((i) => i.y));
     const x1 = Math.max(...items.map((i) => i.x + i.w)), y1 = Math.max(...items.map((i) => i.y + i.h));
-    const frame = el('div', 'vframe');
-    frame.style.cssText = `${at(x0, y0, -12, -64)};width:calc(${x1 - x0}px + 24px / var(--s));height:calc(${y1 - y0}px + 76px / var(--s))`;
-    // For compareBox: the frame in canvas px with its title and bar as they are at 50 %, so the place does not move with the zoom.
-    frame.box = [x0 - 24, y0 - 128, x1 - x0 + 48, y1 - y0 + 200];
+    // Spread: the boards were moved apart (their box is mostly empty). One frame around them would cross the whole canvas
+    // and other groups, so there is none; the name sits above the base board, no wider than it.
+    const spread = (x1 - x0) * (y1 - y0) > SPREAD * items.reduce((n, i) => n + i.w * i.h, 0);
     const title = html('div', 'vtitle', `${COPY}<b></b><span></span>`);
     title.querySelector('b').textContent = g.name || 'Variants';
     title.querySelector('span').textContent = `variants · ${items.length}`;
-    title.style.cssText = at(x0, y0, -12, -64);
-    marks.append(frame, title);
+    if (spread) {
+      const base = items.find((i) => i.file === g.base) || items[0];
+      title.classList.add('spread');
+      title.style.cssText = `${at(base.x, base.y, 0, -50)};--w:${base.w}`; // above the base's pill
+      marks.append(title);
+    } else {
+      const frame = el('div', 'vframe');
+      frame.style.cssText = `${at(x0, y0, -12, -64)};width:calc(${x1 - x0}px + 24px / var(--s));height:calc(${y1 - y0}px + 76px / var(--s))`;
+      // For compareBox: the frame in canvas px with its title and bar as they are at 50 %, so the place does not move with the zoom.
+      frame.box = [x0 - 24, y0 - 128, x1 - x0 + 48, y1 - y0 + 200];
+      title.style.cssText = at(x0, y0, -12, -64);
+      marks.append(frame, title);
+    }
     for (const i of items) {
       const kept = !i.props && g.picked === i.file;
       const pill = html('div', `vpill${i.file === g.base && !i.props ? ' base' : ''}${kept ? ' kept' : ''}`, `${kept ? CHECK : ''}<b></b><span></span>`);

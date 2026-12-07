@@ -56,7 +56,7 @@ know, and an entry whose shape is wrong (prose where an id belongs).
 - \`visibleArtboards\` (≤20): boards that intersect the viewport.
 - \`selectedArtboards\` (≤20): boards selected whole, or holding selected elements.
 - \`selected\` (≤20): selected elements as ids (below), most recent last.
-- \`selection\` (≤5): \`{id, kind, label}\` for the latest of \`selected\`. The label names the element back to the user;
+- \`selection\` (≤5): \`{id, kind, label}\` for the latest of \`selected\` (the user can Cmd- or Shift-click several). The label names the element back to the user;
   it is not the content, so resolve the id before changing anything.
 - \`scope\`: \`{kind: "board"|"element"|"region", ids, rect?, board?, label, sha?}\` while the user has locked one, else
   null. A hard limit on what you may change. \`ids\`: board files for "board", else element ids (a region's are the
@@ -71,11 +71,13 @@ know, and an entry whose shape is wrong (prose where an id belongs).
   not saved), else null. atelier_props get reads the same values from the board.
 - \`openComments\`: how many comment threads on this canvas are unresolved; atelier_comments lists them.
 - \`shellAlive\`: false means the panel is closed.
-- \`targetSession\`: the herdr address ("t3") of the agent picked in the strip, else null. Sends from the panel go there.
+- \`targetSession\`: the herdr address ("t3") of the agent picked in the strip, else null. The prompt block goes there.
+- \`context\` (≤8): the tray, what the user added for the agent: \`{id, kind: "shot"|"rec"|"el", board, files: [{role, path}],
+  anchors: [{id, label}], seconds?, frames?}\`. The prompt block hands each item once to the session picked in the strip, as \`attached\`.
 - \`canvas\`: \`{id, path}\` of the open canvas. \`updated\`: ms timestamp of the last write.
 
 ## The prompt block
-\`<atelier-view-context canvas="<title>">{json}</atelier-view-context>\`, at most 2 KB. Its text is cut to 60 characters
+\`<atelier-view-context canvas="<title>">{json}</atelier-view-context>\`, at most 2 KB (4 KB with \`attached\`). Its text is cut to 60 characters
 and stripped of controls, \`<\` and \`>\`; entries that fail the id or file grammar are dropped. Fields, as above where named so:
 - \`path\`: the canvas folder; board files are \`<path>/<File>.dc.html\`.
 - \`mode\`, \`page\`, \`dirty\`, \`selectedArtboards\`, \`visibleArtboards\`, \`erroredArtboards\`, \`firstError\`, \`openComments\`.
@@ -83,6 +85,9 @@ and stripped of controls, \`<\` and \`>\`; entries that fail the id or file gram
 - \`selected\`: objects, not bare ids: \`id\`, \`file\`, and when found \`line\` (1-based), \`tag\`, \`snippet\` (the start tag),
   plus \`kind\` and \`label\` from \`selection\`.
 - \`newComments\`: threads opened since your last prompt, each \`{id, anchor, text}\`, each reported once.
+- \`attached\`: what the user put in the tray for you since your last prompt, each item once: \`{id, kind, board, files?,
+  anchors, seconds?, frames?}\`. "shot": a marked screenshot (\`files\` role "png"); "rec": a recording (roles "filmstrip",
+  "events", "video", "gif"); "el": an element from Layers (no files). Open the files; the anchor ids are the elements meant.
 - Over 2 KB, the least useful fields go first (\`visibleArtboards\`, snippets, labels); atelier_view has the rest.
 
 ## Element ids
@@ -130,6 +135,8 @@ Before changing how a board looks, read these:
   board is still. Look at it with atelier_shot, which refuses a board that is still moving.
 - Read atelier_logs for the board before saying it is done, and fix what it reports.
 - A headless shot starts from the board's start state, not where the user clicked to. Say what you did not check live.
+- The canvas layout: atelier_shot view: true (fit: true for the whole page) shows the panel as the user sees it, and
+  atelier_canvas layoutIssues lists overlapping boards and spread variant groups. Report those; move boards only when asked.
 - Report what you changed (file and line) and what you did not check.
 `;
 

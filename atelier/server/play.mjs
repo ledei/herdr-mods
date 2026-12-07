@@ -104,6 +104,7 @@ export function createPlay({ ask, shellAlive, thumbs, helperShots }) {
 
   // A PNG of the board, an element (id) or a region, once it settled (unless force). Headless replays steps first.
   async function shot(c, b) {
+    if (b.view === true) return viewShot(c, b);
     const file = board(c, b), list = checkSteps(b.steps, { optional: true }), force = b.force === true;
     const waitMs = clamp(b.waitMs, 300, 20000, 5000);
     let region = null;
@@ -136,13 +137,27 @@ export function createPlay({ ask, shellAlive, thumbs, helperShots }) {
     const ref = crypto.randomUUID();
     const r = await L.exec('shot', { ref, id: b.id, region, force, timeoutMs: waitMs }, waitMs + 20000);
     if (!r.settled && !force) notStill(r);
+    const png = collect(ref);
+    return { board: file, runner: L.runner(), settled: r.settled, ms: r.ms, running: r.running, scale: r.scale, ...(played.length ? { steps: played } : {}), ...save(c, file, png) };
+  }
+
+  // The whole panel as the user sees it (zoom, pan, frames, titles, selection), live only: the eyes on the canvas
+  // itself, not one board. fit: the whole page first, then the user's view back; chrome false: no toolbar or panels.
+  async function viewShot(c, b) {
+    if (!shellAlive(c.id)) fail(409, 'Atelier is not open: a view shot needs the canvas open in the Atelier panel.');
+    const a = b.area;
+    if (a !== undefined && !(a && ['x', 'y', 'w', 'h'].every((k) => Number.isFinite(a[k])) && a.w >= 1 && a.h >= 1)) fail(400, 'area must be {x, y, w, h} in page px');
+    const ref = crypto.randomUUID(), area = a && { x: a.x, y: a.y, w: a.w, h: a.h };
+    const L = live(c, undefined), r = await L.exec('view', { ref, fit: b.fit === true, chrome: b.chrome !== false, ...(area ? { area } : {}) }, 30000);
+    return { view: true, runner: L.runner(), zoom: r.zoom, page: r.page, ...save(c, 'view', collect(ref)) };
+  }
+  // The PNG atelier-web wrote for ref into its own folder, removed once read; never through a link.
+  function collect(ref) {
     const tmp = path.join(helperShots, `${ref}.png`);
-    let png;
     try {
       const fd = fs.openSync(tmp, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-      try { png = fs.readFileSync(fd); } finally { fs.closeSync(fd); }
+      try { return fs.readFileSync(fd); } finally { fs.closeSync(fd); }
     } catch { fail(502, 'the native snapshot did not arrive'); } finally { fs.rmSync(tmp, { force: true }); }
-    return { board: file, runner: L.runner(), settled: r.settled, ms: r.ms, running: r.running, scale: r.scale, ...(played.length ? { steps: played } : {}), ...save(c, file, png) };
   }
 
   // <canvas>/.atelier/shots/<ts>-<board>.png, never through a link; only the newest KEEP stay.

@@ -9,6 +9,11 @@
 .vtitle { display: flex; align-items: center; gap: 8px; transform: scale(calc(1 / var(--s))) translateY(calc(-100% - 8px)); font: 600 13px var(--font); color: var(--text); }
 .vtitle .ico { width: 14px; height: 14px; }
 .vtitle span { font-weight: 400; color: var(--muted-2); }
+/* A spread group's name, above its base board: no wider than the board on screen, cut with an ellipsis. */
+.vtitle.spread { max-width: calc(var(--w) * var(--s) * 1px); overflow: hidden; }
+.vtitle.spread b { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.vtitle.spread span, .vtitle.spread .ico { flex: none; }
+#layer.far .vtitle.spread { display: none; }
 /* Above the board's name strip (20 px). */
 .vpill { height: 24px; padding: 0 9px; display: flex; align-items: center; gap: 6px; border-radius: 6px; background: var(--variant); font: 600 12px var(--font); color: var(--text);
   transform: scale(calc(1 / var(--s))) translateY(calc(-100% - 26px)); }

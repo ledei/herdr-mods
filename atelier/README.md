@@ -9,7 +9,10 @@ through Atelier's MCP tools while you watch.
 - Pin comments on an element; your agent reads them and answers in the thread.
 - **Play**: the ▷ PLAY pill on a board's name strip clicks through it as a live prototype, on the canvas or full screen.
 - Variants of a board, side by side, and a copy of the whole canvas to try things in.
-- Send: the composer sends a message, the selection and screenshots to the agent in the current space.
+- Context for your agent: pick elements on the canvas or in Layers (⌘ or ⇧-click, or +), add marked screenshots; they go
+  to the agent you pick with your next message in its terminal.
+- Your agent can see the canvas: a shot of the panel as you see it, the whole page or one part of it, plus a list of
+  overlapping boards and spread variant groups.
 
 ## Requirements
 

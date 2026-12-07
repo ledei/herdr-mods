@@ -156,7 +156,41 @@ export function kopia(c) {
   return dest;
 }
 
-// What an agent needs to find its way: pages, boards (size, page, group, variant label), notes, files missing either way.
+// Layout problems an agent can't see in one board: boards that overlap on a page, variant groups whose boards were moved
+// far apart (the shell draws no frame for them: shell/variants.js SPREAD, the same rule), and group frames that overlap.
+// boards: [{file, x, y, w, h, page}]. At most 30.
+const SPREAD = 3;
+const hit = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+// A board with its name strip above it (shell/boards.js bounds): a board ending just above another covers its strip.
+const STRIP = 30;
+const withStrip = (b) => ({ x: b.x, y: b.y - STRIP, w: b.w, h: b.h + STRIP });
+export function layoutIssues(boards, groups) {
+  const out = [];
+  for (let i = 0; i < boards.length; i++) for (let j = i + 1; j < boards.length; j++) {
+    const a = boards[i], b = boards[j];
+    if (a.page === b.page && hit(withStrip(a), withStrip(b))) out.push({ kind: 'overlap', page: a.page, boards: [a.file, b.file] });
+  }
+  const frames = [];
+  for (const g of groups) {
+    if (g.kind !== 'variants') continue;
+    const items = boards.filter((x) => g.boards?.includes(x.file));
+    for (const page of new Set(items.map((x) => x.page))) {
+      const on = items.filter((x) => x.page === page);
+      if (on.length < 2) continue;
+      const x = Math.min(...on.map((v) => v.x)), y = Math.min(...on.map((v) => v.y));
+      const w = Math.max(...on.map((v) => v.x + v.w)) - x, h = Math.max(...on.map((v) => v.y + v.h)) - y;
+      if (w * h > SPREAD * on.reduce((n, v) => n + v.w * v.h, 0)) out.push({ kind: 'spread-group', page, group: g.name, boards: on.map((v) => v.file) });
+      else frames.push({ name: g.name, page, x, y, w, h });
+    }
+  }
+  for (let i = 0; i < frames.length; i++) for (let j = i + 1; j < frames.length; j++) {
+    if (frames[i].page === frames[j].page && hit(frames[i], frames[j])) out.push({ kind: 'groups-overlap', page: frames[i].page, groups: [frames[i].name, frames[j].name] });
+  }
+  return out.slice(0, 30);
+}
+
+// What an agent needs to find its way: pages, boards (size, page, group, variant label), notes, files missing either way,
+// and layout issues.
 export function summary(c) {
   const { obj: cj } = c.read();
   const groups = c.sideRead('groups.json', []);
@@ -172,5 +206,6 @@ export function summary(c) {
   return {
     id: c.id, path: c.dir, title: cj.title ?? null, pages: cj.pages ?? [], designSystems: cj.designSystems ?? [],
     boards, notes: cj.notes ?? {}, notInCanvas: onDisk.filter((f) => !Object.hasOwn(cj.boards, f)),
+    layoutIssues: layoutIssues(boards, groups),
   };
 }

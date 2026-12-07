@@ -23,27 +23,27 @@ const setState = (state, title, sub = '') => {
 let canvas = null, summary = null, boards = null, camera = null, comments = null, scope = null;
 let layers = null, inspector = null, tweaks = null; // T10 layers and inspector, T11 Tweaks (Play)
 let variants = null; // T9: variant groups, prop variants, compare, the Versions panel
-let capture = null; // T12: marked screenshots, recordings, the tray and its Send
+let capture = null; // T12: marked screenshots, recordings, elements: the tray that goes with the next prompt
 let page; // undefined until the first page is shown; null on a canvas without pages
 const cams = new Map(); // page → camera, so a page comes back where it was left
-const sel = { boards: new Set(), ids: [], labels: new Map(), el: null }; // el: {board, id, bbox} drawn as the outline
+const sel = { boards: new Set(), ids: [], labels: new Map(), els: new Map(), el: null }; // els: id → {board, id, bbox, …} each outlined; el: the latest
 let tool = 'select';
 
 // ---------- view-state: at most one PUT per 600 ms, and only when it changed ----------
 let viewTimer = 0, viewLast = 0, viewSent = '';
 function viewState() {
   const errs = summary.boards.map((r) => boards.get(r.file)).filter((b) => b?.errors.length);
-  const last = sel.ids.at(-1);
   return {
     canvas: canvas.id, mode: tool === 'none' ? 'play' : 'canvas', page, zoom: Math.round(camera.get().s * 100) / 100,
     visibleArtboards: boards.visible().slice(0, 20).map((b) => b.file),
     selectedArtboards: [...sel.boards].slice(0, 20), selected: sel.ids.slice(-20),
-    selection: last ? [{ id: last, kind: 'element', label: sel.labels.get(last) || '' }] : [],
+    selection: sel.ids.slice(-5).map((id) => ({ id, kind: 'element', label: sel.labels.get(id) || '' })),
     erroredArtboards: errs.slice(0, 10).map((b) => b.file), firstError: errs[0] ? `${errs[0].file}: ${errs[0].errors[0]}`.slice(0, 300) : null,
     dirty: false, // no edits in the shell yet
     scope: scope?.get() ?? null, openComments: comments?.openCount() ?? 0,
     play: tool === 'none' ? played : null, tweaks: tweaks?.get() ?? null,
     targetSession: capture?.target()?.session ?? null, // the agent picked in the strip (its herdr address): atelier-hook
+    context: capture?.context() ?? [], // the tray: atelier-hook gives the target session the items it has not had
   };
 }
 function queueView() {
@@ -59,23 +59,30 @@ function queueView() {
 
 // ---------- selection ----------
 function outline() {
-  layer.querySelector('.elsel')?.remove();
+  for (const n of layer.querySelectorAll('.elsel')) n.remove();
   for (const b of boards.shown()) { b.el.classList.toggle('sel', sel.boards.has(b.file) && !sel.el); b.lbl.classList.toggle('sel', sel.boards.has(b.file)); }
   comments?.draw(); scope?.draw(); variants?.draw();
-  const e = sel.el, b = e && boards.get(e.board);
-  if (!b || b.page !== page || !e.bbox || e.covered || tool === 'none') return;
-  const o = document.createElement('div');
-  o.className = 'elsel';
-  o.style.cssText = `left:${b.x + e.bbox[0]}px;top:${b.y + e.bbox[1]}px;width:${e.bbox[2]}px;height:${e.bbox[3]}px`;
-  layer.append(o);
+  for (const e of sel.els.values()) {
+    const b = boards.get(e.board);
+    if (!b || b.page !== page || !e.bbox || e.covered || tool === 'none') continue;
+    const o = document.createElement('div');
+    o.className = 'elsel';
+    o.style.cssText = `left:${b.x + e.bbox[0]}px;top:${b.y + e.bbox[1]}px;width:${e.bbox[2]}px;height:${e.bbox[3]}px`;
+    layer.append(o);
+  }
 }
-function select({ board = null, element = null } = {}) {
+// add (Cmd- or Shift-click): the element joins the selection, or leaves it when it is in it already; on another board
+// it starts a new one. sel.el is the latest element: the inspector shows it, and a scope locks it alone (scope.js
+// locks one element, as before; the others stay selected for the agent, in view-state selected and selection).
+function select({ board = null, element = null, add = false } = {}) {
+  const more = add && element && sel.el?.board === board;
+  if (!more) { sel.ids = []; sel.labels = new Map(); sel.els = new Map(); }
+  if (more && sel.els.has(element.id)) { sel.ids = sel.ids.filter((id) => id !== element.id); sel.labels.delete(element.id); sel.els.delete(element.id); }
+  else if (element) { sel.ids.push(element.id); sel.labels.set(element.id, element.label); sel.els.set(element.id, { ...element, board }); }
   sel.boards = new Set(board ? [board] : []);
-  sel.ids = element ? [element.id] : [];
-  sel.labels = new Map(element ? [[element.id, element.label]] : []);
-  sel.el = element ? { board, id: element.id, bbox: element.bbox } : null;
+  sel.el = sel.els.get(sel.ids.at(-1)) ?? null;
   outline();
-  layers?.show(board, element?.id ?? null); inspector?.show(board && element ? { board, ...element } : null);
+  layers?.show(board, sel.el?.id ?? null, sel.ids); inspector?.show(sel.el ? { ...sel.el } : null);
   errorCard(board && boards.get(board));
   boards.budget(keep);
   tweaks?.retarget(); playCheck();
@@ -96,8 +103,11 @@ function playCheck() {
 }
 // After a hot swap or an agent's steps the element may have moved, gone, or be under the next screen (or out again).
 async function refreshOutline(b) {
-  if (!sel.el || sel.el.board !== b.file) return;
-  try { const r = await boards.ask(b, 'bbox', { id: sel.el.id }); sel.el.bbox = r?.bbox ?? null; sel.el.covered = !!r?.covered; } catch { sel.el.bbox = null; }
+  const mine = [...sel.els.values()].filter((e) => e.board === b.file);
+  if (!mine.length) return;
+  await Promise.all(mine.map(async (e) => {
+    try { const r = await boards.ask(b, 'bbox', { id: e.id }); e.bbox = r?.bbox ?? null; e.covered = !!r?.covered; } catch { e.bbox = null; }
+  }));
   outline();
 }
 async function pick(b, e) {
@@ -106,7 +116,7 @@ async function pick(b, e) {
   if (!b.frame || !b.booted) return select({ board: b.file }); // a snapshot: the board, made live for the next pick
   try {
     const hit = await boards.ask(b, 'at', { x, y }, { ms: 3000 });
-    select(hit ? { board: b.file, element: hit } : { board: b.file });
+    select(hit ? { board: b.file, element: hit, add: e.metaKey || e.shiftKey } : { board: b.file });
   } catch { select({ board: b.file }); }
 }
 function errorCard(b) {
@@ -365,6 +375,7 @@ async function onEvent(ev) {
   if (ev.type === 'props') return tweaks.refresh(ev.board); // an agent's atelier_props set or reset
   if (ev.type === 'thumb') return ev.error ? boards.thumbFailed(ev.file) : boards.thumbReady(ev.file);
   if (ev.type === 'comments') return comments.reload();
+  if (ev.type === 'context-taken') return capture.taken(Array.isArray(ev.ids) ? ev.ids : []); // the hook put them in a prompt
   if (ev.type !== 'file') return;
   if (ev.file === 'canvas.json') return reloadCanvas();
   if (ev.file.endsWith('.dc.html')) comments.fileChanged(ev.file);
@@ -373,6 +384,7 @@ async function onEvent(ev) {
 // An agent's command for one board: forwarded to its bridge (live first, over the budget if need be), answered with the runner.
 async function command(ev) {
   if (ev.op === 'shot') return liveShot(ev);
+  if (ev.op === 'view') return liveView(ev);
   if (ev.op === 'frames') return capture.frames(ev); // atelier_record live: native frames
   const { board, ...args } = ev.args && typeof ev.args === 'object' ? ev.args : {};
   let out;
@@ -393,6 +405,24 @@ async function command(ev) {
 // where atelierd collects it); window.__atelierShot(ref, {w, h} | {error}) brings the answer back.
 const shots = new Map(); // ref → resolve
 window.__atelierShot = (ref, r) => { const done = shots.get(ref); shots.delete(ref); done?.(r); return !!done; };
+// The canvas chrome: toolbar, tabs, outline, comment pins, scope, panels, toasts. Hidden until the returned nodes are shown.
+// keepTitles: the group frames and variant titles stay, their Keep / New variant bars go (a view shot's canvas
+// content; a board shot drops them all).
+function hideChrome(keepTitles = false) {
+  const hide = [$('toolbar'), $('pages'), $('zoom'), $('errcard'), layer.querySelector('.elsel'), ...document.querySelectorAll(`.marks, .cpanel, .ctoast, .lpanel, .ipanel, .lfold, .tweaks, ${keepTitles ? '.vbar, ' : '.vmarks, '}.vpanel, .cap-tray, .cap-toast`)].filter(Boolean);
+  for (const n of hide) n.style.visibility = 'hidden';
+  return hide;
+}
+// rect in page px; width: the snapshot's width in points (the helper scales it by the screen), else the rect's.
+async function nativeShot(ref, rect, width) {
+  const snap = await new Promise((ok, no) => {
+    const t = setTimeout(() => { shots.delete(ref); no(new Error('the native snapshot did not answer')); }, 10000);
+    shots.set(ref, (x) => { clearTimeout(t); ok(x); });
+    post({ type: 'snapshot', ref, rect, ...(width ? { width } : {}) });
+  });
+  if (snap?.error) throw new Error(`native snapshot: ${snap.error}`);
+  return snap;
+}
 async function liveShot(ev) {
   const { board, ref, id, region, force, timeoutMs } = ev.args && typeof ev.args === 'object' ? ev.args : {};
   let out;
@@ -415,18 +445,37 @@ async function liveShot(ev) {
     if (b.page !== page || rect.w < 1 || rect.h < 1 || rect.x < 0 || rect.y < 0 || rect.x + rect.w > innerWidth || rect.y + rect.h > innerHeight) {
       throw new Error('that part of the board is not fully on screen in Atelier; bring it into view, or use runner "headless"');
     }
-    // The canvas chrome stays out of the picture: toolbar, tabs, outline, comment pins, scope, comments panel, toasts.
-    hide = [$('toolbar'), $('pages'), $('zoom'), $('errcard'), layer.querySelector('.elsel'), ...document.querySelectorAll('.marks, .cpanel, .ctoast, .lpanel, .ipanel, .lfold, .tweaks, .vmarks, .vpanel, .cap-tray, .cap-toast')].filter(Boolean);
-    for (const n of hide) n.style.visibility = 'hidden';
-    const snap = await new Promise((ok, no) => {
-      const t = setTimeout(() => { shots.delete(ref); no(new Error('the native snapshot did not answer')); }, 10000);
-      shots.set(ref, (x) => { clearTimeout(t); ok(x); });
-      post({ type: 'snapshot', ref, rect });
-    });
-    if (snap?.error) throw new Error(`native snapshot: ${snap.error}`);
+    hide = hideChrome(); // the board alone
+    await nativeShot(ref, rect);
     out = { id: ev.id, result: { settled: w.settled, ms: w.ms, running: w.running, scale: Math.round(s * 1000) / 1000, runner: RUNNER } };
   } catch (e) { out = { id: ev.id, error: String(e.message || e) }; } finally {
     for (const n of hide) n.style.visibility = '';
+    api.json('POST', '/__agent/result', out).catch(() => {});
+  }
+}
+// atelier_shot view: the whole panel as the person sees it (zoom, frames, titles, selection). fit: the whole page, area:
+// {x, y, w, h} in page px, each shown for the shot, then their view back; both may go below the 10 % zoom floor, as a
+// big page needs. At most MAX_PX on the long side: a vision model downscales anything larger and text blurs.
+const MAX_PX = 2560;
+function frame(r) {
+  const { W, H } = camera.size(), pad = 24, s = Math.min((W - pad * 2) / Math.max(r.w, 1), (H - pad * 2) / Math.max(r.h, 1), 2);
+  camera.set({ s, tx: Math.round((W - r.w * s) / 2 - r.x * s), ty: Math.round((H - r.h * s) / 2 - r.y * s) });
+}
+async function liveView(ev) {
+  const { ref, fit, chrome, area } = ev.args && typeof ev.args === 'object' ? ev.args : {};
+  let out, hide = [], back = null;
+  try {
+    if (!window.webkit?.messageHandlers?.atelierShell) throw new Error('view shots need the native view in herdr');
+    if (typeof ref !== 'string' || !/^[0-9a-f-]{36}$/.test(ref)) throw new Error('bad shot ref');
+    if (area && !(['x', 'y', 'w', 'h'].every((k) => Number.isFinite(area[k])) && area.w >= 1 && area.h >= 1)) throw new Error('area must be {x, y, w, h} in page px');
+    if (fit || area) { back = camera.get(); frame(area || boards.bounds()); await new Promise((r) => setTimeout(r, 900)); } // settle, budget, snapshot swaps
+    if (chrome === false) hide = hideChrome(true);
+    const W = innerWidth, H = innerHeight, k = Math.min(1, MAX_PX / (Math.max(W, H) * devicePixelRatio));
+    await nativeShot(ref, { x: 0, y: 0, w: W, h: H }, Math.round(W * k));
+    out = { id: ev.id, result: { zoom: Math.round(camera.get().s * 1000) / 1000, page, runner: RUNNER } };
+  } catch (e) { out = { id: ev.id, error: String(e.message || e) }; } finally {
+    for (const n of hide) n.style.visibility = '';
+    if (back) camera.set(back);
     api.json('POST', '/__agent/result', out).catch(() => {});
   }
 }
@@ -510,7 +559,7 @@ async function main() {
     onChange: (kind) => { if (kind === 'tool') setTool('comment'); else { badge(); queueView(); } } });
   scope = createScope({ layer, canvas: canvas.id, boards, camera, page: shown, onChange: queueView,
     selection: () => (sel.el ? { kind: 'element', board: sel.el.board, id: sel.el.id, bbox: sel.el.bbox, label: sel.labels.get(sel.el.id) } : sel.boards.size ? { kind: 'board', board: [...sel.boards][0] } : null) });
-  layers = createLayers({ layer, canvas: canvas.id, boards, page: shown, select });
+  layers = createLayers({ layer, canvas: canvas.id, boards, page: shown, select, addToContext: (board, id, label) => capture?.addElement(board, id, label) });
   inspector = createInspector({ canvas: canvas.id });
   tweaks = initTweaks({ api, boards, canvas: canvas.id, target: playTarget, onChange: queueView });
   variants = initVariants({ layer, canvas: canvas.id, boardsUrl: canvas.boards, boards, camera, page: shown, showPage,

@@ -58,8 +58,9 @@ Done when every target is changed at its resolved line and `git diff` (or a re-r
 
 ## 4. Check it
 
-A message with `[Atelier] <canvas> <board> marked screenshot <png> on <id> (<label>)` or `… recording …: filmstrip <png>, events <json>`
-is the user pointing: open the files, and take the ids as the elements meant (`atelier_resolve` them before editing).
+`attached` in `<atelier-view-context>` is the user pointing: a marked screenshot (`kind` "shot", a `png`), a recording
+("rec": `filmstrip`, `events`) or an element from Layers ("el"). Open the files, and take the anchor ids as the elements
+meant (`atelier_resolve` them before editing).
 
 - Click through an interactive board the way the user would: `atelier_play` with steps (`tap`, `click`, `type`,
   `key`, `scroll`, `hover`) by `text` (what the user reads on it), `id` or `selector`. Each step goes to the element
@@ -72,6 +73,11 @@ is the user pointing: open the files, and take the ids as the elements meant (`a
   `persist` writes a new default only when the user wants one.
 - Look at it: `atelier_shot` once it is still (live in the panel, or `runner: "headless"` with `steps` when the panel
   is closed: headless starts from the board's start state). Open the PNG at `path` and judge it.
+- The canvas itself (layout, overlap, what the user points at on screen): `atelier_shot` with `view: true` shoots the
+  whole panel as the user sees it; add `fit: true` for an overview of the whole page, or `area` (`{x, y, w, h}` in page
+  px, from `atelier_canvas` positions) for one part in detail; their view comes back after. `chrome: false` drops the
+  toolbar and panels. Needs the panel open and herdr on screen. `atelier_canvas` `layoutIssues` lists overlapping
+  boards and group frames and spread variant groups: report them, and move boards only when the user asks.
 - Motion, a transition, a tap that jumps: `atelier_record` (2-10 s, `steps` run while it films). Open `filmstrip.png`, read
   `events.json` (clicks with the element hit, state keys changed, animations started and finished, errors, at `t` ms).
 - `atelier_logs` with `since` from before your change: console errors, render errors and missing files are yours to

@@ -1,6 +1,7 @@
 // The layers panel (V2Canvas / V2Select): the selected board's tree from /__agent/tree (live from the board while the
 // shell is open), with collapse. Hovering a row outlines its element on the canvas, a click selects it as the Select
-// tool does, and dragging a row among its siblings moves the element in the source (POST /__atelier/edit with
+// tool does (Cmd- or Shift-click adds it to the selection), its "+" adds it to the tray that goes with the next
+// prompt (capture.js addElement), and dragging a row among its siblings moves the element in the source (POST /__atelier/edit with
 // insertBefore / insertAfter, the user's own edit). The tree comes again when the board's file changes.
 // Under 600 px the panel folds, with the inspector, into one drawer behind a "Layers" button.
 import * as api from './api.js';
@@ -8,13 +9,15 @@ import { own } from './scope.js';
 
 const ICON = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 10 5-10 5L2 7z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>';
 const CHEV = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>';
+const PLUS = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>';
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
 const stem = (f) => String(f || '').replace(/\.dc\.html$/, '');
 const OPEN_DEPTH = 2; // levels shown open at first; deeper ones open on demand or around the selection
 
-/** layer: the canvas layer (hover outline); boards: createBoards(); page(): the page shown; select({board, element}): main's. */
-export function createLayers({ layer, canvas, boards, page, select }) {
-  let board = null, tree = [], selected = null, loading = 0, timer = 0;
+/** layer: the canvas layer (hover outline); boards: createBoards(); page(): the page shown; select({board, element, add}): main's;
+ *  addToContext(board, id, label): the row's "+". */
+export function createLayers({ layer, canvas, boards, page, select, addToContext }) {
+  let board = null, tree = [], selected = null, picked = new Set(), loading = 0, timer = 0; // selected: the latest of picked
   const open = new Set(), shut = new Set(); // ids the user opened or closed
   const panel = own(el('aside', 'lpanel'));
   panel.setAttribute('aria-label', 'Layers');
@@ -57,7 +60,7 @@ export function createLayers({ layer, canvas, boards, page, select }) {
     r.setAttribute('role', 'treeitem');
     r.dataset.id = n.id;
     r.style.paddingLeft = `${8 + d * 14}px`;
-    r.setAttribute('aria-selected', String(n.id === selected));
+    r.setAttribute('aria-selected', String(picked.has(n.id)));
     const kids = n.children?.length > 0, opened = kids && isOpen(n, d);
     if (kids) r.setAttribute('aria-expanded', String(opened));
     const t = el('button', 'ltwist');
@@ -67,10 +70,16 @@ export function createLayers({ layer, canvas, boards, page, select }) {
     t.setAttribute('aria-label', opened ? 'Collapse' : 'Expand');
     if (!kids) t.style.visibility = 'hidden';
     t.onclick = (e) => { e.stopPropagation(); if (opened) { shut.add(n.id); open.delete(n.id); } else { open.add(n.id); shut.delete(n.id); } render(); };
-    r.append(t, el('span', 'lname', n.label || n.tag), el('span', 'tag', `${n.tag}${n.more ? ` +${n.more}` : ''}`));
+    const add = el('button', 'ladd');
+    add.type = 'button';
+    add.innerHTML = PLUS;
+    add.title = 'Add to context';
+    add.setAttribute('aria-label', `Add ${n.label || n.tag} to context`);
+    add.onclick = (e) => { e.stopPropagation(); addToContext?.(board, n.id, n.label || n.tag); };
+    r.append(t, el('span', 'lname', n.label || n.tag), el('span', 'tag', `${n.tag}${n.more ? ` +${n.more}` : ''}`), add);
     r.onpointerenter = () => hover(n);
     r.onpointerleave = () => hover(null);
-    r.onclick = () => select({ board, element: { id: n.id, label: n.label, bbox: n.bbox } });
+    r.onclick = (e) => select({ board, element: { id: n.id, label: n.label, bbox: n.bbox }, add: e.metaKey || e.shiftKey });
     // Drag among siblings: only template elements (a repeat inside sc-for moves with all its repeats, so not by hand).
     if (!n.id.includes('@')) {
       r.draggable = true;
@@ -126,9 +135,10 @@ export function createLayers({ layer, canvas, boards, page, select }) {
   }
 
   return {
-    /** The selected board and element (main's select()): the panel shows that board's tree, the element's row marked. */
-    show(file, id = null) {
-      selected = id;
+    /** The selected board and elements (main's select()): the panel shows that board's tree, every selected row marked;
+     *  id: the latest, whose path stays open. */
+    show(file, id = null, ids = id ? [id] : []) {
+      selected = id; picked = new Set(ids);
       panel.hidden = fold.hidden = !file;
       if (!file) { board = null; tree = []; hover(null); document.documentElement.classList.remove('lopen'); fold.setAttribute('aria-expanded', 'false'); return; }
       if (file !== board) { board = file; tree = []; open.clear(); shut.clear(); msg.textContent = ''; name.textContent = stem(file); list.replaceChildren(); load(); }
