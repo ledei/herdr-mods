@@ -35,6 +35,12 @@ const panelOpen = () => {
   const root = layout(), panel = findNode(root, "panel"), body = findNode(root, "panel-body");
   return Boolean(panel && !panel.hidden && body?.active === "browser" && window()?.visible !== false);
 };
+// The docked panel shows another of its panels, or is hidden: the page is surely off screen (elsewhere, a float or
+// another layout, the ticks decide).
+const panelLeft = () => {
+  const root = layout(), body = findNode(root, "panel-body");
+  return Boolean(body?.children?.some((c) => c.id === "browser") && (body.active !== "browser" || findNode(root, "panel")?.hidden));
+};
 
 // Each layout docks the panel with its own margins: remember the last measured ones per layout (named by its tab
 // bar's mod), so a panel opened from a key or a link shows the page before the pointer has crossed it.
@@ -96,6 +102,9 @@ export default class Browser extends View {
     if (checking()) return;
     cx.timer.every(3000, (cx) => this.watchKeys(cx));
     cx.timer.every(250, (cx) => this.nativeTick(cx));
+    // A hidden copy doesn't draw, so only a timer sees the panel switch away: hide the page within a frame, not at the
+    // next ticks (until then it stayed over the new panel). Nothing to do while the page is hidden.
+    cx.timer.every(16, () => { if (this.shown && panelLeft()) { this.nraw({ op: "hide" }); this.shown = false; this.lastRect = ""; this.rendered = false; } });
     cx.spawn(async (cx) => {
       for (;;) { if ((await nextCommand()) === "focus") this.handle.focus(); cx.notify(); }
     });
@@ -377,6 +386,8 @@ export default class Browser extends View {
     // Repeated until the socket ends: a close that came while the helper was still starting reaches it too.
     if (this.stopped) { this.nraw({ op: "quit" }); this.shown = false; this.lastRect = ""; this.rendered = false; return; }
     if (!this.nsock) { this.rendered = false; return; }
+    const bg = theme().background; // before seedUser: an empty tab and the window show this until a page paints
+    if (bg && bg !== this.sentBg && this.nsock === this.themeSock) { this.sentBg = bg; this.nraw({ op: "theme", bg }); }
     this.seedUser();
     this.openRequested();
     this.watchOverlays(cx);
@@ -385,8 +396,6 @@ export default class Browser extends View {
       this.rendered = false;
       return;
     }
-    const bg = theme().background; // an empty tab and the window show this until a page paints
-    if (bg && bg !== this.sentBg && this.nsock === this.themeSock) { this.sentBg = bg; this.nraw({ op: "theme", bg }); }
     const open = panelOpen();
     if (this.rendered || open) this.nativeSync();
     else if (this.shown) { this.nraw({ op: "hide" }); this.shown = false; this.lastRect = ""; }

@@ -1,0 +1,7 @@
+{
+  "layout:herdr-mods": {
+    "cmd-.": "herdr-mods-tabs.panel",
+    "cmd-shift-b": "herdr-mods-tabs.browser",
+    "cmd-shift-a": "herdr-mods-tabs.atelier"
+  }
+}

@@ -3,7 +3,7 @@
 set -eu
 
 repo=$(cd "$(dirname "$0")" && pwd)
-usage() { echo "usage: ./install.sh <mod> [--home DIR]   (mods: $(cd "$repo" && ls -d */mod 2>/dev/null | sed 's,/mod$,,' | tr '\n' ' '))" >&2; exit 2; }
+usage() { echo "usage: ./install.sh <mod> [--home DIR]   (mods: $(cd "$repo" && ls -d */mod 2>/dev/null | sed 's,/mod$,,' | tr '\n' ' ')panel)" >&2; exit 2; }
 fail() { echo "install.sh: $*" >&2; exit 1; }
 
 name=""
@@ -18,7 +18,7 @@ while [ $# -gt 0 ]; do
 done
 case $name in ""|*[!a-z0-9-]*) usage ;; esac
 src="$repo/$name"
-[ -d "$src/mod" ] || fail "no mod named '$name' in $repo"
+[ -d "$src/mod" ] || [ "$name" = panel ] || fail "no mod named '$name' in $repo"
 
 if [ -d "$src/helper" ]; then
   [ "$(uname -s)" = Darwin ] || fail "$name needs macOS."
@@ -35,7 +35,7 @@ shipped=no
 grep -q "\"$name\": *{" "$home/installed.json" 2>/dev/null && shipped=yes
 if [ $shipped = yes ]; then
   echo "Kept the mod: your Herdr ships its own $name mod (see $home/installed.json)."
-else
+elif [ -d "$src/mod" ]; then
   mkdir -p "$home/mods/$name"
   (cd "$src/mod" && find . -type f) | while read -r f; do
     if [ -e "$home/mods/$name/$f" ] && ! cmp -s "$src/mod/$f" "$home/mods/$name/$f"; then
@@ -95,4 +95,14 @@ if [ -d "$src/layouts" ] && [ $shipped = no ]; then
   done
 fi
 
+# The shared side panel's keys (panel/keys.json): added to your keys.json; a key you use for something else is asked.
+if [ "$name" = panel ]; then
+  if command -v node >/dev/null 2>&1; then node "$repo/panel/keys.mjs" "$home/keys.json" "$src/keys.json"
+  else echo "Node not found: add the keys in $src/keys.json to $home/keys.json yourself."; fi
+  echo "Done. Restart Herdr (or reload its mods), then pick the 'Herdr mods' layout (see README.md, One side panel)."
+  exit 0
+fi
+
 echo "Done. Restart Herdr (or reload its mods), then see $name/README.md for how to open and use it."
+# Every mod also lives in the shared side panel (the herdr-mods layout): install or update it too.
+"$repo/install.sh" panel --home "$home"

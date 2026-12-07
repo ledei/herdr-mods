@@ -97,6 +97,9 @@ export default class Atelier extends View {
     cx.timer.every(250, (cx) => this.tick(cx));
     this.poll = N.initialPoll();
     cx.timer.every(50, (cx) => this.pollOverlays(cx)); // finer than the poll, so a late tick doesn't skip one
+    // A hidden copy doesn't draw, so only a timer sees the panel switch away: hide the page within a frame, not at the
+    // next tick (until then it stayed over the new panel). Nothing to do while the page is hidden.
+    cx.timer.every(16, () => { if (this.sync.shown && this.offScreen()) this.place(); });
   }
 
   // ---- atelier-web (the browser mod's native session, with this helper's `op` events) ----
@@ -143,7 +146,8 @@ export default class Atelier extends View {
     this.sock = s;
     this.q = Promise.resolve();
     this.sync = N.initialSync();
-    this.sentBg = null;
+    this.sentBg = theme().background; // before the tab: its blank page takes this colour
+    if (this.sentBg) this.send_({ op: "theme", bg: this.sentBg });
     this.canvas = null; // a new helper has no tab: load the page again
     this.shellLoad = true; // the helper replays the tab's state on hello: a shell already there gets the token again
     // Its mode event on hello says whether the page is popped: until then, as if it were docked.
@@ -404,6 +408,12 @@ export default class Atelier extends View {
     });
   }
 
+  // The layout shows another child of the panel's stack, or hides the panel: the page must go.
+  offScreen() {
+    const tree = layout();
+    return N.placement(tree, N.blockOf(tree, "atelier") ?? "atelier")?.shown === false;
+  }
+
   place() {
     if (!this.sock) return;
     const tree = layout();
@@ -466,22 +476,31 @@ export default class Atelier extends View {
       .child(div().truncate().min_w(0).child(label)).child(icon("chevron-down", 12));
     const toggle = (name) => (_e, cx) => { this.menu = this.menu === name ? null : name; cx.notify(); };
     const target = this.agent.target();
+    // A label whose button is gone (a click swapped it) no longer shows: its pointer exit may never come.
+    const labels = [], buttons = this.viewButtons(labels), hint = labels.includes(this.hint) ? this.hint : null;
     return h_flex().id("strip").h(STRIP).flex_none().px(6).gap(4).items_center().border_b_1().border_color(t.border)
       .child(pill("canvas-pick", this.canvas ? canvasName(this.canvas.path) : this.settings.canvas ? canvasName(this.settings.canvas) : "Open a canvas", this.menu === "canvas", toggle("canvas")))
       .child(pill("agent-pick", target ? target.name : "No agent", this.menu === "agent", toggle("agent")))
       .child(div().flex_1())
-      .when(Boolean(this.note), (el) => el.child(div().max_w(140).min_w(0).truncate().text_size(11).text_color(t.muted).child(this.note)))
-      .children(this.viewButtons(cx));
+      .when(Boolean(this.note || hint), (el) => el.child(div().max_w(220).min_w(0).truncate().text_size(11).text_color(t.muted).child(this.note || hint)))
+      .children(buttons);
   }
 
-  viewButtons(cx) {
+  // The view buttons' labels show in the strip beside them (see iconButton), so this.hint is the hovered one's label.
+  viewButtons(labels) {
     const go = (a) => (_e, cx) => { this.menu = null; this.handle.focus(); this.view(a, cx); }; // focus: Esc reaches on_key_down
+    const iconButton_ = (id, name, label, action) => {
+      labels.push(label);
+      return iconButton(id, name, label, action, {
+        onHover: (on, cx) => { const h = on ? label : this.hint === label ? null : this.hint; if (h !== this.hint) { this.hint = h; cx.notify(); } },
+      });
+    };
     const mode = N.modeOf(this.mode);
-    if (mode === "popped") return [iconButton("bring-back", "dock", "Bring Atelier back", go({ type: "panel" }))];
+    if (mode === "popped") return [iconButton_("bring-back", "dock", "Bring Atelier back", go({ type: "panel" }))];
     return [
-      iconButton("refresh", "refresh", "Update the board", (_e, cx) => { this.menu = null; this.reload(cx); }),
-      mode === "full" ? iconButton("full", "collapse", "Show the chat (Esc)", go({ type: "panel" })) : iconButton("full", "expand", "Full screen", go({ type: "full" })),
-      iconButton("pop-out", "popout", "Pop out into its own window", go({ type: "popOut", frame: this.settings.popFrame })),
+      iconButton_("refresh", "refresh", "Update the board", (_e, cx) => { this.menu = null; this.reload(cx); }),
+      mode === "full" ? iconButton_("full", "collapse", "Show the chat (Esc)", go({ type: "panel" })) : iconButton_("full", "expand", "Full screen", go({ type: "full" })),
+      iconButton_("pop-out", "popout", "Pop out into its own window", go({ type: "popOut", frame: this.settings.popFrame })),
     ];
   }
 

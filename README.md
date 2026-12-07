@@ -27,6 +27,22 @@ Read ~/.config/herdr-app/AGENTS.md, then add this mod: https://github.com/ledei/
 
 Or install by hand, below.
 
+## One side panel
+
+Every `./install.sh <mod>` also installs the shared side panel: a layout, **Herdr mods**
+(`herdr-mods`), where Files, Changes, Browser and Atelier open as tabs in one panel on the right, like
+Claude Desktop's. Your old layouts (browser, atelier, ios-sim) stay as they are; switch when you
+like, in Settings > Look or with `herdr-app do layout.switch --name herdr-mods`.
+
+- The button at the right of the top bar, or ⌘., shows or hides the panel. Files and Changes stay
+  as pills beside it: a click opens one in the panel, a second click hides the panel.
+- The panel's + adds Browser or Atelier (only installed ones are listed); × closes the shown tab.
+  Each space remembers its own tabs.
+- ⇧⌘B opens Browser, ⇧⌘A Atelier. The installer adds these keys to your `keys.json` under
+  `layout:herdr-mods` and asks before it takes a key you already use (it keeps a backup).
+
+`./install.sh panel` installs or updates only the panel.
+
 ## Requirements (ios-sim)
 
 - macOS 15 or later (the helper's minimum). Tested on macOS 26.6 with Xcode 27.0 and an iOS 26.4

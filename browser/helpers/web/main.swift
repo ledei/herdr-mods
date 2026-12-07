@@ -137,6 +137,9 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
     web.allowsBackForwardNavigationGestures = true
     web.autoresizingMask = [.width, .height]
     web.underPageBackgroundColor = themeBg
+    // Clear until a real page commits: the blank page's first frame painted white over the panel. didCommit turns the
+    // white base back on for web pages, which expect it.
+    web.setValue(false, forKey: "drawsBackground")
     if agent { web.ownUndo = UndoManager() }
     noOcclusion(web)
     let push: () -> Void = { [weak self] in self?.emit() }
@@ -187,6 +190,7 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
   }
   // A new document has no pick script: the pick ends, or agent clicks there would stay refused.
   func webView(_ w: WKWebView, didCommit n: WKNavigation!) {
+    w.setValue(w.url.map { $0.scheme != "about" } ?? false, forKey: "drawsBackground")
     pick = nil
     committedURL = w.url
     if pickActive && pickTab === self { cancelPick("Select element was cancelled") }

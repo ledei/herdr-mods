@@ -23,11 +23,13 @@ export function palette() {
 
 export const icon = (name, size = 16) => svg(`mods/atelier/icons/${name}.svg`).size(size).flex_none();
 
-// A square icon button (28 px, icon 15).
-export function iconButton(id, name, label, action, { size = 28, iconSize = 15 } = {}) {
+// A square icon button (28 px, icon 15). onHover, in place of the tooltip: herdr's tooltip opens below the button,
+// which over the page is under the native view, so the strip shows the label itself.
+export function iconButton(id, name, label, action, { size = 28, iconSize = 15, onHover } = {}) {
   const c = palette();
   return div().id(id).size(size).flex_none().flex().items_center().justify_center().rounded(8)
-    .text_color(c.muted).hover((s) => s.bg(c.item).text_color(c.text)).tooltip(label).accessibility_label(label)
+    .text_color(c.muted).hover((s) => s.bg(c.item).text_color(c.text)).accessibility_label(label)
+    .when(Boolean(onHover), (el) => el.on_hover(onHover)).when(!onHover, (el) => el.tooltip(label))
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(action)
     .child(icon(name, iconSize));
 }

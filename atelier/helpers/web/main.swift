@@ -79,6 +79,9 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
     web.navigationDelegate = self
     web.uiDelegate = self
     web.autoresizingMask = [.width, .height]
+    // No white base under the shell: a new document's first frame painted white over the panel. The shell paints its
+    // own page colour, so the window's theme colour shows only until then.
+    web.setValue(false, forKey: "drawsBackground")
     let push: () -> Void = { [weak self] in self?.emit() }
     obs = [web.observe(\.url) { _, _ in push() }, web.observe(\.title) { _, _ in push() }, web.observe(\.isLoading) { _, _ in push() }]
   }
