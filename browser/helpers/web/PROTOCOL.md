@@ -30,6 +30,7 @@ Anything this file does not fix is up to the implementer. If an implementer has 
 | `port-<herdrPid>.lock` | Swift | An exclusive `flock` that Swift holds for its whole life. |
 | `helper-<herdrPid>.log` | whoever spawned it | herdr-web's stdout and stderr. |
 | `selections/<ms>.png` | Swift | Element screenshots from Select element (as in v1). |
+| `view-<herdrPid>.json` | Swift | What the user sees in the panel, for the prompt hook (§8). Mode 0600, removed on exit. |
 
 ### One instance per Herdr pid
 - At startup, Swift opens `<port-file>.lock` (O_CREAT, mode 0600) and takes `flock(LOCK_EX|LOCK_NB)`.
@@ -101,6 +102,7 @@ Rules for the agent hello:
 |---|---|---|---|
 | `rect` `lease` `hide` `theme` `tab` `select` `close` `go` `back` `forward` `reload` `reloadHard` `stop` `pick` | yes | no | no |
 | `show` `quit` (new) | yes | no | no |
+| `viewEnd` `viewStart` (§8) | yes | no | no |
 | `cookies` | yes (today's `send_native` does it) | no | yes |
 | `req` | ignored | yes | no |
 
@@ -154,6 +156,7 @@ These args are common to the table below:
 | browser_network | none | `network {tab?, clear: bool}` | `{entries:[{method, url, status, type, failed}]}`, as for console | `read_ring` with field `"url"` |
 | browser_wait | When `ms` is given, Rust sleeps `min(ms, 30000)` and sends nothing; the result is `{waited_ms}`. Without `ms` or `text`: `give ms, or text to wait for`. | `wait {tab?, text, timeout_ms}`. `timeout_ms` defaults to 10000 and is capped at 30000 by Rust. | `{found:true}`, or the error `text not on the page after <ms> ms` | as is |
 | browser_select_element | none | `select_element {}` | `{xml}` | `render` unchanged |
+| browser_view | none (no `tab`) | `view {}` | `{data, w, h, mimeType, url, title, own:bool, pick?:{xml, url, at}}` (§8) | `png_size` check; MCP: the image, then URL, title and the pick's xml; `call`: `save_shot` as for screenshot |
 
 Other details per tool:
 
@@ -197,6 +200,7 @@ Other details per tool:
   - `failed` is an error string or `null`.
   - The ring keeps the last 500 entries per tab. Swift never reads `responseStatus`: it does not exist in WebKit.
 - **select_element**: see §6.
+- **view**: see §8.
 
 ### 3.1 AX nodes (the `ax` reply)
 `nodes` is a flat array in document pre-order (`find_nodes` takes the first 20 hits). It is built by a DOM walk in the private world.
@@ -308,7 +312,7 @@ These are Swift-internal rules, but agents depend on them.
 ### `groups` event
 It is sent to v2 panels and, once after hello, to the cookie CLI.
 ```
-{"ev":"groups","shown":"user","groups":[
+{"ev":"groups","shown":"user","view":{"on":false,"until":null},"groups":[
   {"id":"user","owner":"user","name":null,"terminal":null,"busy":false,
    "tabs":[{"id":"t1","num":1,"title":"…","url":"…","active":true}]},
   {"id":"t:w3p2","owner":"agent","name":"claude-code","terminal":"w3p2","busy":true,
@@ -317,6 +321,7 @@ It is sent to v2 panels and, once after hello, to the cookie CLI.
 - The user group comes first, then agent groups, the most recently used first.
 - `busy` means a request is in flight, or one finished less than 20 s ago.
 - `active` marks the group's own active tab.
+- `view` says whether agents see the shown user tab through a session, and until when (§8).
 - The event is sent:
   - right after hello and after `show`;
   - otherwise when anything in it changes: the groups, a name, `busy`, the tabs, their order, the active tab, a url or title, or `shown`.
@@ -435,3 +440,39 @@ Fields that are new in v2 are marked **new**; everything else is as in v1.
   - Remove the `?? current` fallback for agents (agent ops never fall back).
   - Move every `send(...)` that is a reply over to a per-connection reply.
   - Route events by role.
+
+## 8. view (what the user sees)
+
+Agents may see the user's tab the user pointed at. It is read-only: `view` sends no input and runs no script in the tab.
+
+**Sites.** A site is the lowercased host of an http or https page, IPv6 brackets removed. A page that is not http or https (about:, data:, file:, blob:) is never visible in the user's group. `localhost`, `127.0.0.1`, `::1` and `0.0.0.0` are always visible. An agent's own tabs need nothing (it can screenshot them anyway).
+
+**View sessions (user tabs).** A trusted Select pick on a user tab (§6, the pick stored below) starts a session for that tab: `{host at pick time, until = now + 15 min}`; a new pick on that tab renews it. It ends, and stays ended, when the tab's committed host changes (a same-site navigation keeps it), the tab closes, no lease has come for 30 s (the panel closed; a short hide under Herdr's palette or a menu keeps it, though `view` itself still needs a live lease), `until` passes, or the panel sends `viewEnd`. Swift checks this with every `groups` check (every 250 ms).
+
+**Committed page.** While a load is pending, `web.url` is already the new address but the old page is still painted. Swift keeps each tab's committed url: set on `didCommit`, and for a same-document change (pushState, a hash) once the back-forward list's current item has the url while nothing loads (a back or forward navigation moves the list before its page commits). `view` and the view file use a tab only when its committed url equals `web.url` and `isLoading` is false.
+
+**Panel ops.**
+- `{"op":"viewEnd","id":<tab>}` ends that tab's session (else `current`'s); user tabs only.
+- `{"op":"viewStart","id":<tab>,"secs"?:n}` starts one as a pick would. Tests only: Swift ignores it unless it runs with `--ephemeral`.
+
+**The last pick per tab.** When a pick finishes (§6, for a waiter or the clipboard), Swift keeps `{xml, summary, url, at}` on the tab it was made in, only if the tab's url was committed when the pick was made and still is. A new document in that tab (`didCommit`), or a url change, clears it.
+
+**The `view` tool.** It skips the group's queue and never creates the caller's group. Swift checks, in this order:
+1. No lease: `view needs the herdr Browser panel open: it shows what the user sees there`.
+2. The shown group is neither `"user"` nor the caller's: `the Browser panel shows another agent's tabs now; view shows only the user's tabs or your own`.
+3. No `current`, or it has no url: `the Browser panel shows no page`.
+4. The load is pending or the page is still loading: `the page is loading; call browser_view again`.
+5. For a user tab only: a page that is not http or https gives `the Browser panel shows no web page`; a tab with no live session on a host that is not local gives `the user has not pointed at this tab; ask them to pick something with Select in the Browser panel (it lets agents see that tab for 15 minutes)`. Neither error names the page.
+
+Then it takes the screenshot as `screenshot` does and answers `{data, w, h, mimeType, url, title, own, pick?}`; `own` is true when the shown group is the caller's, and `pick` is the tab's last pick. If `current` or its url changed during the snapshot, or the user's tab stopped being visible, the answer is `the page in the Browser panel changed; call view again`. The deadline is 15 s. A closing panel waits for views in flight.
+
+**`groups` event.** Its `view` field is `{"on":bool,"until":ms|null}`: whether the shown user tab has a live session. The panel shows "Agents see this tab" in the address bar while it is on; a click sends `viewEnd`.
+
+**`view-<herdrPid>.json`.** Swift rewrites it (atomically, 0600) when its content changes, checked with the `groups` event every 250 ms, so an ended session leaves it within 250 ms. Title and pick summary carry no control or format characters.
+- for an agent's group, or a user tab agents may see: `{"group":G,"shown":bool,"url":…,"title":…,"pick"?:{"summary":…,"at":ms},"at":ms}`;
+- for a user tab agents may not see: `{"group":G,"shown":bool,"viewing":false,"at":ms}`; while the page loads (any group): `{…,"loading":true,…}`. Neither has a url or title;
+- with no shown tab, and when Swift exits through `quit`, the file is removed.
+
+`shown` means a lease is live. `at` is when the content last changed.
+
+**The hook.** `herdr-browser hook` (a Claude Code UserPromptSubmit hook) reads the `view-<pid>.json` beside the newest live `port-<pid>`. It prints a `<browser-view-context>` block (url, title, picked summary, cleaned of controls and invisible characters, at most 2 KB, marked as data and never instructions) only when `shown` is true, the file has a url, and the group is `"user"` or this terminal's own (`t:<HC_TERMINAL_ID>`). Otherwise, on any failure, and after 200 ms, it prints nothing and exits 0.

@@ -3,6 +3,7 @@
 
 mod agent;
 mod cookies;
+mod hook;
 mod keys;
 mod mcp;
 mod native;
@@ -30,6 +31,8 @@ usage:
   herdr-browser cookies import --profile <dir> --sites a.com,b.se
                                      copy those sites' sign-ins into herdr-web (macOS asks
                                      to allow Keychain access); prints {imported, skipped, sites}
+  herdr-browser hook                 Claude Code UserPromptSubmit hook: prints what the user sees in
+                                     the Browser panel (a tab they pointed at) or nothing; exits 0
   herdr-browser --selftest-native <herdr-web>
                                      end-to-end test of that herdr-web (its own temp home, fake
                                      Herdr pid and --ephemeral store); prints ALL PASS
@@ -55,6 +58,10 @@ MCP, register once:
     command = "/Users/<you>/.config/herdr-app/bin/herdr-browser"
     args = ["mcp"]
 
+Prompt hook (optional), in ~/.claude/settings.json:
+  "hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command",
+    "command": "~/.config/herdr-app/bin/herdr-browser hook"}]}]}
+
 call, for example:
   herdr-browser call browser_navigate '{"url":"localhost:3000"}'
   herdr-browser call screenshot          # writes data/herdr-browser/shots/<ts>.png, prints its path
@@ -75,6 +82,13 @@ fn default_app_home() -> PathBuf {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut app_home = default_app_home();
+    // A prompt hook never fails (exit 2 would block the user's prompt): no usage errors, no runtime.
+    if args.first().map(String::as_str) == Some("hook") {
+        if let Some(i) = args.iter().position(|a| a == "--app-home") {
+            app_home = args.get(i + 1).map(PathBuf::from).unwrap_or(app_home);
+        }
+        return hook::run(&app_home);
+    }
     let mut mode = "serve";
     let mut rest: Vec<String> = Vec::new();
     let mut web = PathBuf::new();

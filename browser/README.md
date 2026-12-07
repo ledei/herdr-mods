@@ -40,6 +40,21 @@ from Xcode or the Command Line Tools) and, if `cargo` is installed, `herdr-brows
   reads Chrome's cookie file and needs its Keychain key: macOS asks once (choose Always Allow to stop the
   prompt). It needs `herdr-browser` (`cargo`) and Chrome, and only for importing.
 
+## Agents see what you point at
+
+`browser_view` gives an agent a screenshot of the tab the Browser panel shows, with its URL, title and the element
+you last picked there with **Select**. Picking something in a tab lets agents see that tab for 15 minutes (a new
+pick renews it); the address bar then says **Agents see this tab**. It ends when the tab goes to another site,
+closes, the panel closes or hides, the time is up, or you click that label. Localhost pages are always visible. An
+agent sees your tabs or its own, never another agent's, and it cannot click or type in your tab.
+
+To hand Claude Code the page with every prompt, add the hook to `~/.claude/settings.json` (it prints nothing for
+a tab agents may not see, and gives up after 200 ms):
+
+```json
+"hooks": { "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "~/.config/herdr-app/bin/herdr-browser hook" }] }] }
+```
+
 ## Trade-offs
 
 The native view is a separate window over a hole the panel leaves, as in [ios-sim](../ios-sim/README.md):

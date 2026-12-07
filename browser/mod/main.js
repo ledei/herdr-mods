@@ -240,6 +240,7 @@ export default class Browser extends View {
     else if (m.ev === "groups") {
       this.groups = Array.isArray(m.groups) ? m.groups : [];
       this.shownGroup = typeof m.shown === "string" ? m.shown : "user";
+      this.view = m.view?.on ? m.view : null; // agents see the shown tab until view.until (a pick started it)
       const ids = new Set(this.groups.flatMap((g) => (g.tabs ?? []).map((t) => t.id)));
       for (const id of this.live.keys()) if (!ids.has(id)) this.live.delete(id);
       this.nativeState();
@@ -285,7 +286,7 @@ export default class Browser extends View {
 
   nativeState() {
     const v = groupView(this.groups, this.shownGroup, this.live);
-    this.state = { ...this.state, connected: true, ...v, group: this.shownGroup, groups: this.groups };
+    this.state = { ...this.state, connected: true, ...v, group: this.shownGroup, groups: this.groups, view: this.view };
     const shownUrl = v.url && v.url !== "about:blank" ? v.url : "";
     if (!this.editing && this.input.value() !== shownUrl) this.input.set_value(shownUrl);
   }
@@ -519,8 +520,9 @@ export default class Browser extends View {
       .child(btn("back", "back", live && s.canBack, () => this.tabOp("back")))
       .child(btn("fwd", "forward", live && s.canForward, () => this.tabOp("forward")))
       .child(btn("reload", "reload", live, () => this.tabOp("reload")))
-      .child(div().id("url").flex_1().min_w(0).h(26).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .child(Input.new(this.input).h_full().px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12.5)))
+      .child(div().id("url").relative().flex_1().min_w(0).h(26).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .child(Input.new(this.input).h_full().px(8).when(Boolean(live && s.view), (el) => el.pr(140)).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12.5))
+        .when(Boolean(live && s.view), (el) => el.child(this.viewChip(t, s.view))))
       .child(pill("select", "select", pick, s.selecting, live, (_e, cx) => this.setSelect(!s.selecting, cx)))
       .child(pill("signins", "key", "Sign-ins", false, true, () => this.openImport()))
       .child(div().w(12).flex_none().flex().items_center().justify_center()
@@ -537,6 +539,17 @@ export default class Browser extends View {
       .on_size_change((size, cx) => this.resized(size, cx))
       .on_mouse_move((e) => this.trackBounds(e))
       .bg(t.background).text_color(t.foreground).child(bar).child(this.strip(t, live)).child(page);
+  }
+
+  // Agents can see this tab (the user picked something in it): until the session ends, or a click stops it.
+  viewChip(t, view) {
+    const mins = Math.max(1, Math.ceil((Number(view.until) - Date.now()) / 60000));
+    const faint = /^#[0-9a-f]{6}$/i.test(t.accent) ? `${t.accent}24` : t.selected;
+    return h_flex().id("view-chip").absolute().right(3).top(3).h(20).px(6).gap(4).items_center().rounded(5)
+      .bg(faint).text_color(t.accent).text_size(11).cursor_pointer()
+      .tooltip(`Agents can see this tab for ${mins} more minute${mins === 1 ? "" : "s"}, or until it goes to another site. Click to stop now.`)
+      .on_click((_e, cx) => { this.tabOp("viewEnd"); cx.notify(); })
+      .child(svg("mods/browser/eye.svg").size(12)).child("Agents see this tab");
   }
 
   // The shown group's tabs, like herdr's own tab bar but smaller; an agent's group starts with its label.

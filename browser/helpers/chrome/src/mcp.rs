@@ -37,7 +37,7 @@ fn ref_prop(what: &str) -> Value {
     json!({"type": "string", "description": format!("Element ref like \"e123\" from browser_read_page or browser_find{what}.")})
 }
 
-pub const TOOLS: [Tool; 16] = [
+pub const TOOLS: [Tool; 17] = [
     Tool { name: "browser_tabs", op: "tabs", page_content: true,
         desc: "List, open, close or switch your tabs (each agent terminal has its own; you never see other agents' or the user's). A new or selected tab becomes your active tab, the one the panel shows when it shows yours. Returns [{id,title,url,active}].",
         schema: || obj(json!({
@@ -125,6 +125,9 @@ pub const TOOLS: [Tool; 16] = [
             "tab": tab_prop()}), &[]) },
     Tool { name: "browser_select_element", op: "select_element", page_content: true,
         desc: "Ask the user to pick an element in the Browser panel (turns on Select element mode) and wait up to 120 s. Returns the element as XML: tag, box, text, styles, ancestors, outerHTML and a screenshot path.",
+        schema: || obj(json!({}), &[]) },
+    Tool { name: "browser_view", op: "view", page_content: true,
+        desc: "What the user sees in the herdr Browser panel right now: a PNG of the tab it shows, its URL and title, and the element the user last picked there with Select (as XML). Works while the panel is open and shows the user's tabs or yours, never another agent's. A user tab is visible for 15 minutes after the user picks something in it with Select (until it goes to another site, or the user stops it), and always on localhost; if it is not, ask the user to point at it with Select. Read-only: to act on the page, open it in your own tab with browser_navigate.",
         schema: || obj(json!({}), &[]) },
 ];
 
@@ -273,6 +276,20 @@ pub fn render(t: &Tool, data: &Value) -> Value {
             ))
         }
         "select_element" => text(noted(data["xml"].as_str().unwrap_or(""))),
+        "view" => {
+            let mut s = format!(
+                "{PAGE_NOTE}\nThe user's Browser panel{}, {}x{} px (the viewport in CSS px).\nURL: {}\nTitle: {}",
+                if data["own"] == true { " (showing your own tab)" } else { "" },
+                data["w"],
+                data["h"],
+                data["url"].as_str().unwrap_or(""),
+                data["title"].as_str().unwrap_or("")
+            );
+            if let Some(x) = data["pick"]["xml"].as_str() {
+                s.push_str(&format!("\nThe element the user last picked on this page:\n{x}"));
+            }
+            json!({"content": [{"type": "image", "data": data["data"], "mimeType": "image/png"}, {"type": "text", "text": s}]})
+        }
         _ => text(noted(&serde_json::to_string_pretty(data).unwrap_or_default())),
     }
 }
@@ -428,9 +445,15 @@ pub async fn call(app_home: PathBuf, argv: &[String]) -> ExitCode {
     let (body, ok) = match res {
         Err(e) => (json!(e), false),
         Ok(mut data) => {
-            if op == "screenshot" {
+            if op == "screenshot" || op == "view" {
                 match save_shot(&conn.data_dir(), data["data"].as_str().unwrap_or("")) {
-                    Ok(p) => data = json!({"path": p, "w": data["w"], "h": data["h"]}),
+                    Ok(p) => {
+                        data["path"] = json!(p);
+                        if let Some(o) = data.as_object_mut() {
+                            o.remove("data");
+                            o.remove("mimeType");
+                        }
+                    }
                     Err(e) => {
                         println!("{}", call_output(tool, false, &json!(format!("save screenshot: {e}"))));
                         return ExitCode::from(1);
@@ -481,7 +504,8 @@ mod tests {
     async fn tools_list_shape() {
         let r = mcp().handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await.unwrap();
         let tools = r["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), 17);
+        assert!(tools.iter().any(|t| t["name"] == "browser_view"));
         for t in tools {
             assert!(t["name"].as_str().unwrap().starts_with("browser_"));
             assert!(t["description"].as_str().unwrap().len() > 20);

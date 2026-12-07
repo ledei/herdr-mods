@@ -71,7 +71,7 @@ fn alive(pid: i32) -> bool {
 }
 
 /// `port-<pid>` files whose pid is alive, newest first.
-fn candidates(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn candidates(dir: &Path) -> Vec<PathBuf> {
     let mut out: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();

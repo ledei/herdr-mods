@@ -93,7 +93,7 @@ let logHandler = LogHandler()
 
 let toolLimit: [String: Double] = ["tabs": 15, "navigate": 30, "screenshot": 15, "ax": 15, "click": 15, "type": 15, "key": 15,
                                    "form_input": 15, "scroll": 15, "get_page_text": 15, "javascript": 12, "console": 15,
-                                   "network": 15, "wait": 30, "select_element": 120]
+                                   "network": 15, "wait": 30, "select_element": 120, "view": 15]
 func limit(_ j: Job) -> Double { j.tool == "wait" ? min(30, max(0, num(j.args["timeout_ms"]) ?? 10000) / 1000) : toolLimit[j.tool] ?? 15 }
 func secs(_ s: Double) -> String { s == s.rounded() ? "\(Int(s))" : String(format: "%g", s) }
 
@@ -101,6 +101,7 @@ func agentRequest(_ c: Conn, _ m: [String: Any]) {
   let tool = m["tool"] as? String ?? ""
   let j = Job(conn: c, id: m["id"] ?? NSNull(), tool: tool, args: m["args"] as? [String: Any] ?? [:])
   guard toolLimit[tool] != nil else { j.fail("unknown tool \"\(tool)\""); return }
+  if tool == "view" { view(c, j); return } // reads no tab of the caller's: it must not create its group
   let g = agentGroup(c)
   g.name = c.name
   j.group = g
@@ -244,7 +245,7 @@ func navigate(_ t: Tab, _ j: Job) {
   wait.nav = start()
 }
 
-func screenshot(_ t: Tab, _ j: Job) {
+func screenshot(_ t: Tab, _ j: Job, _ done: (([String: Any]) -> Void)? = nil) {
   let w = t.web, b = w.bounds
   let cfg = WKSnapshotConfiguration()
   cfg.rect = b
@@ -263,7 +264,8 @@ func screenshot(_ t: Tab, _ j: Job) {
     img.draw(in: NSRect(x: 0, y: 0, width: W, height: H), from: .zero, operation: .copy, fraction: 1)
     NSGraphicsContext.restoreGraphicsState()
     guard let png = rep.representation(using: .png, properties: [:]) else { j.fail("screenshot failed: no PNG"); return }
-    j.reply(["data": png.base64EncodedString(), "w": W, "h": H, "mimeType": "image/png"])
+    let d: [String: Any] = ["data": png.base64EncodedString(), "w": W, "h": H, "mimeType": "image/png"]
+    if let done = done { done(d) } else { j.reply(d) }
   }
 }
 
@@ -504,5 +506,34 @@ func selectElement(_ g: Group, _ j: Job) {
       j.fail("Select element could not start")
       waiterGone(turnOff: false)
     }
+  }
+}
+
+// MARK: view (§8): what the user sees in the panel, on a tab the user pointed at. Read-only: no input, no script.
+
+var viewing = 0 // in flight: a closing panel waits for them too
+func view(_ c: Conn, _ j: Job) {
+  guard Date() < leaseUntil else { j.fail("view needs the herdr Browser panel open: it shows what the user sees there"); return }
+  guard shownGroup == "user" || shownGroup == c.group else {
+    j.fail("the Browser panel shows another agent's tabs now; view shows only the user's tabs or your own"); return
+  }
+  guard let cur = current, cur.web.url != nil else { j.fail("the Browser panel shows no page"); return }
+  guard let url = loaded(cur) else { j.fail("the page is loading; call browser_view again"); return }
+  let own = shownGroup == c.group // an agent's own tabs need no session: it can screenshot them anyway
+  if !own {
+    guard siteHost(url) != nil else { j.fail("the Browser panel shows no web page"); return }
+    guard userVisible(cur) else {
+      j.fail("the user has not pointed at this tab; ask them to pick something with Select in the Browser panel (it lets agents see that tab for 15 minutes)"); return
+    }
+  }
+  viewing += 1
+  j.onDone = { viewing -= 1 }
+  DispatchQueue.main.asyncAfter(deadline: .now() + limit(j)) { if !j.done { timedOut(j) } }
+  var extra: [String: Any] = ["url": url.absoluteString, "title": cur.web.title ?? "", "own": own]
+  if let p = cur.pick { extra["pick"] = ["xml": p.xml, "url": p.url, "at": ms(p.at)] }
+  screenshot(cur, j) { d in
+    // The panel moved on while the snapshot was taken: the picture may be of a page agents may no longer see.
+    guard current === cur, loaded(cur) == url, own || userVisible(cur) else { j.fail("the page in the Browser panel changed; call view again"); return }
+    j.reply(d.merging(extra) { $1 })
   }
 }

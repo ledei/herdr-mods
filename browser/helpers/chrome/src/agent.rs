@@ -403,7 +403,7 @@ fn read_opts(args: &Value) -> Result<(bool, usize, Option<i64>), String> {
 
 /// Check a tool's args and build its request (PROTOCOL.md §3).
 pub fn prepare(op: &str, args: &Value) -> Result<Step, String> {
-    let mut a = if matches!(op, "tabs" | "select_element") { Map::new() } else { tab_arg(args)? };
+    let mut a = if matches!(op, "tabs" | "select_element" | "view") { Map::new() } else { tab_arg(args)? };
     let tool = match op {
         "tabs" => {
             let action = args["action"].as_str().unwrap_or("list");
@@ -510,6 +510,7 @@ pub fn prepare(op: &str, args: &Value) -> Result<Step, String> {
             "wait"
         }
         "select_element" => "select_element",
+        "view" => "view",
         other => return Err(format!("unknown tool \"{other}\"")),
     };
     Ok(Step::Send(tool, Value::Object(a)))
@@ -532,12 +533,20 @@ fn ring_of(data: &Value) -> Ring {
 /// Post-process herdr-web's `data` for the tool's result.
 pub fn finish(op: &str, args: &Value, data: Value) -> Result<Value, String> {
     Ok(match op {
-        "screenshot" => {
+        "screenshot" | "view" => {
             use base64::Engine as _;
             let b64 = data["data"].as_str().unwrap_or("");
             let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| e.to_string())?;
             let (w, h) = png_size(&bytes).ok_or("not a PNG")?;
-            json!({"data": b64, "w": w, "h": h, "mimeType": "image/png"})
+            let mut out = json!({"data": b64, "w": w, "h": h, "mimeType": "image/png"});
+            if op == "view" {
+                for k in ["url", "title", "own", "pick"] {
+                    if !data[k].is_null() {
+                        out[k] = data[k].clone();
+                    }
+                }
+            }
+            out
         }
         "read_page" => {
             let (interactive, max, root) = read_opts(args)?;

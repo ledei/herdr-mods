@@ -116,6 +116,15 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
   var navWait: NavWait?
   var onTerminate: (() -> Void)?
   var mainMethod: Any = NSNull()
+  var pick: (xml: String, summary: String, url: String, at: Date)? // the user's last pick here, until the page changes
+  // The url of the document on screen. `web.url` runs ahead of it while a load is pending (the old page stays painted).
+  var committedURL: URL?
+  // A same-document change (pushState, a hash) is committed once the back-forward list has it and nothing loads:
+  // a back or forward navigation can move the list before its page commits.
+  func noteCommitted() { if !web.isLoading, web.url == web.backForwardList.currentItem?.url { committedURL = web.url } }
+  // A view session (user tabs): agents may see this tab until then, while it stays on `viewHost` and the panel is open.
+  var viewUntil: Date?
+  var viewHost: String?
   init(id: String, num: Int, group: Group) {
     self.id = id
     self.num = num
@@ -132,7 +141,10 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
     noOcclusion(web)
     let push: () -> Void = { [weak self] in self?.emit() }
     obs = [
-      web.observe(\.url) { [weak self] _, _ in push(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self?.urlSettled() } },
+      web.observe(\.url) { [weak self] w, _ in
+        if let s = self, s.pick?.url != w.url?.absoluteString { s.pick = nil }
+        push(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self?.noteCommitted(); self?.urlSettled() }
+      },
       web.observe(\.title) { _, _ in push() },
       web.observe(\.isLoading) { [weak self] w, _ in
         push()
@@ -174,7 +186,11 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
     decisionHandler(r.canShowMIMEType ? .allow : .cancel)
   }
   // A new document has no pick script: the pick ends, or agent clicks there would stay refused.
-  func webView(_ w: WKWebView, didCommit n: WKNavigation!) { if pickActive && pickTab === self { cancelPick("Select element was cancelled") } }
+  func webView(_ w: WKWebView, didCommit n: WKNavigation!) {
+    pick = nil
+    committedURL = w.url
+    if pickActive && pickTab === self { cancelPick("Select element was cancelled") }
+  }
   func webView(_ w: WKWebView, didFinish n: WKNavigation!) { navEnded(n, nil) }
   func webView(_ w: WKWebView, didFail n: WKNavigation!, withError e: Error) { failed(n, e) }
   func webView(_ w: WKWebView, didFailProvisionalNavigation n: WKNavigation!, withError e: Error) {
@@ -317,7 +333,8 @@ final class PickHandler: NSObject, WKScriptMessageHandler {
     guard pickActive, message.frameInfo.isMainFrame, message.webView === current?.web, let m = message.body as? [String: Any] else { return }
     pickActive = false
     if m["cancel"] != nil { cancelPick("Select element was cancelled"); return }
-    guard var xml = m["xml"] as? String, let web = current?.web else { return }
+    guard var xml = m["xml"] as? String, let tab = current else { return }
+    let web = tab.web, pickedURL = committed(tab)?.absoluteString
     let summary = m["summary"] as? String ?? "Element"
     let r = m["rect"] as? [String: Any] ?? [:]
     func n(_ k: String) -> CGFloat { CGFloat((r[k] as? NSNumber)?.doubleValue ?? 0) }
@@ -328,6 +345,11 @@ final class PickHandler: NSObject, WKScriptMessageHandler {
       xml = xml.replacingOccurrences(of: "__SHOT__", with: path.path)
       // Page text ends up pasted into a terminal: no control characters (a carriage return would press Enter).
       xml = String(String.UnicodeScalarView(xml.unicodeScalars.filter { $0 == "\n" || $0 == "\t" || $0.properties.generalCategory != .control }))
+      // Kept only if the page did not change during the snapshot: else this element is another page's.
+      if let u = pickedURL, committed(tab)?.absoluteString == u {
+        tab.pick = (xml, summary, u, Date())
+        if tab.group?.id == "user" { startView(tab) } // the user pointed at this tab: agents may see it for a while
+      }
       let w = takeWaiters()
       if let agent = w.first?.conn.name {
         // An agent asked for this element: it goes to the agent, and the clipboard is not touched.
@@ -390,6 +412,8 @@ var stage: StageWindow!
 var stageSize = NSSize(width: 1280, height: 800) // the last panel page-rect size, in points
 var rect: (x: Double, y: Double, w: Double, h: Double, vw: Double, vh: Double)?
 var leaseUntil = Date.distantPast
+var lastLease = Date.distantPast // the last lease: a session outlives a short hide (the palette, a menu), not a closed panel
+let viewGrace: TimeInterval = 30
 var winShown = false
 var themeBg = NSColor.black // the panel's background: what an empty tab and the window show before a page paints
 
@@ -521,7 +545,7 @@ func resizeStage(_ w: Double, _ h: Double) {
 
 func groupsEvent() -> [String: Any] {
   let agents = groups.values.filter { $0.agent }.sorted { $0.used > $1.used }
-  return ["ev": "groups", "shown": shownGroup, "groups": ([groups["user"]!] + agents).map { g -> [String: Any] in
+  return ["ev": "groups", "shown": shownGroup, "view": viewEvent(), "groups": ([groups["user"]!] + agents).map { g -> [String: Any] in
     ["id": g.id, "owner": g.agent ? "agent" : "user", "name": g.name ?? NSNull(), "terminal": g.terminal ?? NSNull(), "busy": g.agent && g.busy,
      "tabs": g.tabs.map { ["id": $0.id, "num": $0.num, "title": $0.web.title ?? "", "url": $0.web.url?.absoluteString ?? "", "active": $0 === g.active] }]
   }]
@@ -532,9 +556,90 @@ var lastGroupsAt = Date.distantPast
 func sendGroups(force: Bool = false) {
   guard force || Date().timeIntervalSince(lastGroupsAt) >= 0.25 else { return }
   lastGroupsAt = Date() // checked at most every 250 ms, not on every frame
+  writeView()
   guard let d = try? JSONSerialization.data(withJSONObject: groupsEvent(), options: [.sortedKeys]), force || d != lastGroups else { return }
   lastGroups = d
   for c in conns where c.role == "panel" && !c.legacy { c.sendLine(d) }
+}
+
+// MARK: what the user sees, for agents (PROTOCOL.md §8): the `view` op, view-<pid>.json, the panel's site opt-in
+
+// Written whole under a temporary name, then renamed: a reader never sees half a file. Mode 0600.
+func writeAtomic(_ path: String, _ d: Data) {
+  let u = URL(fileURLWithPath: path)
+  let tmp = u.deletingLastPathComponent().appendingPathComponent(".\(u.lastPathComponent)-tmp-\(getpid())").path
+  let fd = open(tmp, O_CREAT | O_WRONLY | O_TRUNC, 0o600)
+  guard fd >= 0 else { return }
+  _ = d.withUnsafeBytes { write(fd, $0.baseAddress, d.count) }
+  close(fd)
+  rename(tmp, path)
+}
+func ms(_ d: Date) -> Int { Int(d.timeIntervalSince1970 * 1000) }
+
+let webDir = URL(fileURLWithPath: portFile).deletingLastPathComponent()
+let viewPath = webDir.appendingPathComponent("view-\(herdrPid).json").path
+let localHosts: Set<String> = ["localhost", "127.0.0.1", "::1", "0.0.0.0"] // agents always see these
+let viewSecs = 15.0 * 60 // a pick lets agents see that tab this long
+
+// The host of an http(s) page, lowercased, without IPv6 brackets.
+func siteHost(_ u: URL?) -> String? {
+  guard let u = u, ["http", "https"].contains(u.scheme?.lowercased() ?? ""),
+        let h = u.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]")), !h.isEmpty else { return nil }
+  return h
+}
+// The page on screen, or nil while a load is pending: then `web.url` and `web.title` may not belong to what is painted.
+func committed(_ t: Tab?) -> URL? { t.flatMap { $0.committedURL != nil && $0.committedURL == $0.web.url ? $0.web.url : nil } }
+// The page on screen once it finished loading: what `view` and the view file show.
+func loaded(_ t: Tab) -> URL? { t.web.isLoading ? nil : committed(t) }
+
+// View sessions: a pick on a user tab lets agents see that tab for `viewSecs`; a new pick renews it.
+func startView(_ t: Tab, secs: Double = viewSecs) {
+  guard let h = siteHost(t.committedURL) else { return }
+  t.viewHost = h; t.viewUntil = Date().addingTimeInterval(secs)
+}
+// The session's end, while it lives: not expired, the tab's page still on the same site, the panel open or hidden
+// for under viewGrace (Herdr hides the page under its palette and menus). `view` itself still needs a live lease.
+func viewLive(_ t: Tab) -> Date? {
+  guard let u = t.viewUntil, u > Date(), t.viewHost == siteHost(t.committedURL), Date().timeIntervalSince(lastLease) < viewGrace else { return nil }
+  return u
+}
+// Ends every session that stopped living: one that ended stays ended, even if the tab comes back to its site.
+func endViews() { for t in groups["user"]?.tabs ?? [] where t.viewUntil != nil && viewLive(t) == nil { t.viewUntil = nil; t.viewHost = nil } }
+// What agents may see of a user tab: a web page on a local host, or one with a live session.
+func userVisible(_ t: Tab) -> Bool {
+  guard let h = siteHost(committed(t)) else { return false }
+  return localHosts.contains(h) || viewLive(t) != nil
+}
+// Page text bound for the view file: no control or invisible format characters.
+func visible(_ s: String) -> String { String(String.UnicodeScalarView(s.unicodeScalars.filter { ![.control, .format].contains($0.properties.generalCategory) })) }
+// For the panel's address bar: whether agents see the shown tab through a session, and until when.
+func viewEvent() -> [String: Any] {
+  guard shownGroup == "user", let t = current, let u = viewLive(t) else { return ["on": false, "until": NSNull()] }
+  return ["on": true, "until": ms(u)]
+}
+
+// view-<pid>.json for the prompt hook: the shown tab, rewritten when it changes (checked 4 times a second, so an expired
+// session is gone within 250 ms). A user tab agents may not see gives only {group, viewing:false, shown}, and a pending
+// load {group, loading:true, shown}; an agent's own tabs are always seen. No tab removes the file.
+var lastView: Data? = Data() // never a state's JSON: the first check writes or removes the file
+func writeView() {
+  endViews()
+  var s: [String: Any]?
+  if let t = current {
+    var v: [String: Any] = ["group": shownGroup, "shown": Date() < leaseUntil]
+    if loaded(t) == nil { v["loading"] = true }
+    else if let u = loaded(t), shownGroup != "user" || userVisible(t) {
+      v["url"] = u.absoluteString; v["title"] = visible(t.web.title ?? "")
+      if let p = t.pick { v["pick"] = ["summary": visible(p.summary), "at": ms(p.at)] }
+    } else { v["viewing"] = false }
+    s = v
+  }
+  let d = s.flatMap { try? JSONSerialization.data(withJSONObject: $0, options: [.sortedKeys]) }
+  guard d != lastView else { return }
+  lastView = d
+  guard var v = s else { unlink(viewPath); return }
+  v["at"] = ms(Date())
+  if let d = try? JSONSerialization.data(withJSONObject: v, options: [.sortedKeys]) { writeAtomic(viewPath, d) }
 }
 
 // MARK: Herdr's window
@@ -603,7 +708,7 @@ func hideWin() {
 func removePortFile() {
   if let text = portText, (try? String(contentsOfFile: portFile, encoding: .utf8)) == text { unlink(portFile) }
 }
-func quit() { removePortFile(); exit(0) }
+func quit() { removePortFile(); unlink(viewPath); exit(0) }
 
 // The person closed the panel: the running requests finish, nothing waiting starts, then the helper leaves. A panel
 // that draws again (`reopened`) calls it off.
@@ -619,7 +724,7 @@ func closePanel() {
 // 0.2 s after the last answer, so it is on its way. Every tool has a shorter deadline than the 35 s cap.
 func quitIfDone() {
   guard let since = closingSince else { return }
-  if Date().timeIntervalSince(since) > 35 || groups.values.allSatisfy({ $0.inflight == 0 && Date().timeIntervalSince($0.lastDone) > 0.2 }) { quit() }
+  if Date().timeIntervalSince(since) > 35 || viewing == 0 && groups.values.allSatisfy({ $0.inflight == 0 && Date().timeIntervalSince($0.lastDone) > 0.2 }) { quit() }
 }
 func reopened() {
   guard closingSince != nil else { return }
@@ -762,14 +867,14 @@ func panelOp(_ c: Conn, _ m: [String: Any]) {
     reopened()
     func n(_ k: String) -> Double { (m[k] as? NSNumber)?.doubleValue ?? 0 }
     rect = (n("x"), n("y"), n("w"), n("h"), n("vw"), n("vh"))
-    leaseUntil = Date().addingTimeInterval(3); startFast() // a lease comes every 250 ms and hiding is explicit; Herdr can stall ~1 s
+    leaseUntil = Date().addingTimeInterval(3); lastLease = Date(); startFast() // a lease comes every 250 ms and hiding is explicit; Herdr can stall ~1 s
     resizeStage(n("w"), n("h")) // refined to points in `tick` once Herdr's window is known
   case "theme":
     if let c = (m["bg"] as? String).flatMap(hexColor) {
       themeBg = c; win.backgroundColor = c
       for t in tabsById.values { t.web.underPageBackgroundColor = c }
     }
-  case "lease": reopened(); leaseUntil = Date().addingTimeInterval(3); startFast() // a lease comes every 250 ms and hiding is explicit; Herdr can stall ~1 s
+  case "lease": reopened(); leaseUntil = Date().addingTimeInterval(3); lastLease = Date(); startFast() // a lease comes every 250 ms and hiding is explicit; Herdr can stall ~1 s
   case "hide": rect = nil; leaseUntil = .distantPast; if winShown { hideWin() }
   case "tab":
     if let id = id, let t = tabsById[id] { activate(t); return }
@@ -792,6 +897,10 @@ func panelOp(_ c: Conn, _ m: [String: Any]) {
     if on { setPick(target, true) } else if !pickWaiters.isEmpty { cancelPick("Select element was cancelled") } else { setPick(target, false) }
   case "cookies": importCookies(c, m)
   case "show": show(m["group"] as? String ?? "user")
+  case "viewEnd": // the user stopped agents seeing that tab (the address bar's chip)
+    if let t = target, t.group?.id == "user" { t.viewUntil = nil; t.viewHost = nil; sendGroups(force: true) }
+  case "viewStart" where ephemeral: // tests only: what a pick does, since a test cannot make a trusted click
+    if let t = target, t.group?.id == "user" { startView(t, secs: (m["secs"] as? NSNumber)?.doubleValue ?? viewSecs); sendGroups(force: true) }
   case "quit": closePanel()
   default: break
   }
@@ -902,16 +1011,7 @@ installMenu()
 installKeys()
 
 var portText: String?
-// Written whole under a temporary name, then renamed: a reader never sees half a file.
-func writePortFile() {
-  guard let text = portText else { return }
-  let tmp = URL(fileURLWithPath: portFile).deletingLastPathComponent().appendingPathComponent(".port-tmp-\(getpid())").path
-  let fd = open(tmp, O_CREAT | O_WRONLY | O_TRUNC, 0o600)
-  guard fd >= 0 else { return }
-  _ = text.withCString { write(fd, $0, strlen($0)) }
-  close(fd)
-  rename(tmp, portFile)
-}
+func writePortFile() { if let text = portText { writeAtomic(portFile, Data(text.utf8)) } }
 
 let params = NWParameters.tcp
 params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)

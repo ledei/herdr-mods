@@ -1,6 +1,6 @@
 //! `herdr-browser --selftest-native <herdr-web>`: herdr-web end to end through the MCP door.
 //! Starts its own herdr-web (a temp home, a `sleep 600` as the fake Herdr pid, `--ephemeral`) and
-//! a local page server, drives all 16 tools for two agent terminals through `Mcp::handle`, and
+//! a local page server, drives all 17 tools for two agent terminals through `Mcp::handle`, and
 //! prints ALL PASS. It kills everything it started, and puts the pasteboard back if it changed
 //! (it never prints pasteboard contents, only whether changeCount stayed the same).
 
@@ -338,6 +338,10 @@ async fn serve_pages(l: tokio::net::TcpListener) {
             let (status, kind, body) = match path.split('?').next().unwrap_or("/") {
                 "/" => ("200 OK", "text/html; charset=utf-8", PAGE.to_string()),
                 "/two" => ("200 OK", "text/html; charset=utf-8", PAGE_TWO.to_string()),
+                "/slow" => {
+                    tokio::time::sleep(Duration::from_secs(3)).await; // a load that stays pending
+                    ("200 OK", "text/html; charset=utf-8", "<title>Slow</title>slow".to_string())
+                }
                 "/csp" => ("200 OK", "text/html; charset=utf-8", PAGE_CSP.to_string()),
                 "/api" => ("200 OK", "application/json", "{\"n\":7}".to_string()),
                 _ => ("404 Not Found", "text/plain", "no".to_string()),
@@ -433,11 +437,12 @@ async fn body(web: &Path, home: &Path, started: &mut Started, c: &mut Checks) ->
     js_once(&mut a, &base, c).await;
     tab_limit(&mut a, c).await;
     select_shown(home, &mut a, &mut b, c).await;
+    view_checks(home, pid, &base, &mut a, &mut b, c).await;
 
     let all: HashSet<String> = TOOLS.iter().map(|t| t.name.to_string()).collect();
     for ag in [&a, &b] {
         let missing: Vec<&String> = all.difference(&ag.called).collect();
-        c.check(&format!("[{}] all 16 tools were called", ag.tag), all.len() == 16 && missing.is_empty(), format!("missing {missing:?}"));
+        c.check(&format!("[{}] all 17 tools were called", ag.tag), all.len() == 17 && missing.is_empty(), format!("missing {missing:?}"));
     }
 
     // quit: herdr-web removes its port file and exits.
@@ -455,6 +460,8 @@ async fn body(web: &Path, home: &Path, started: &mut Started, c: &mut Checks) ->
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             c.check("quit: herdr-web exits and removes its port file", exited && !port_file.exists(), format!("exited {exited}, port file left {}", port_file.exists()));
+            let view = dir.join(format!("view-{pid}.json"));
+            c.check("quit: the view file is removed", !view.exists(), view.display());
         }
         Err(e) => c.check("quit: panel connects", false, e),
     }
@@ -600,6 +607,10 @@ async fn drive(a: &mut Agent, base: &str, c: &mut Checks) {
     let n = r.json();
     ck(c, "network: fetch with method and status", r.ok && n[0]["method"] == "GET" && n[0]["status"] == 200 && n[0]["type"] == "fetch", &r.text);
 
+    // view: no panel holds the lease
+    let r = a.tool("browser_view", json!({})).await;
+    ck(c, "view: needs the panel open", !r.ok && r.text.contains("view needs the herdr Browser panel open"), &r.text);
+
     // select_element: no panel holds the lease
     let r = a.tool("browser_select_element", json!({})).await;
     ck(c, "select_element: needs the panel open", !r.ok && r.text.contains("needs the herdr Browser panel open"), &r.text);
@@ -728,6 +739,217 @@ async fn select_shown(home: &Path, a: &mut Agent, b: &mut Agent, c: &mut Checks)
         );
     }
     let _ = p.send(&json!({"op": "hide"})).await;
+}
+
+/// `view` with a lease from the selftest's panel connection.
+async fn view(p: &mut crate::native::Helper, ag: &mut Agent) -> Res {
+    let _ = p.send(&json!({"op": "lease"})).await;
+    tokio::time::sleep(Duration::from_millis(50)).await; // another connection: let the lease land first
+    ag.tool("browser_view", json!({})).await
+}
+
+/// Sleep `ms` while keeping the panel's lease, as a panel does.
+async fn hold(p: &mut crate::native::Helper, ms: u64) {
+    let end = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < end {
+        let _ = p.send(&json!({"op": "lease"})).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// What a trusted pick does (a test cannot click): a view session on that user tab.
+async fn start_view(p: &mut crate::native::Helper, id: &str, secs: Option<u64>) {
+    let _ = p.send(&json!({"op": "lease"})).await;
+    let _ = p.send(&json!({"op": "viewStart", "id": id, "secs": secs})).await;
+}
+
+/// The `view` field of the next groups event that has it on (3 s), else Null.
+async fn shown_view(p: &mut crate::native::Helper) -> Value {
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        if let Ok(Ok(m)) = tokio::time::timeout(Duration::from_millis(500), p.next()).await {
+            if m["ev"] == "groups" && m["view"]["on"] == true {
+                return m["view"].clone();
+            }
+        }
+    }
+    Value::Null
+}
+
+/// `view` until `done` holds (5 s); the last result.
+async fn view_until(p: &mut crate::native::Helper, ag: &mut Agent, done: impl Fn(&Res) -> bool) -> Res {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let r = view(p, ag).await;
+        if done(&r) || Instant::now() > end {
+            return r;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// view-<pid>.json until `done` holds (5 s); the last content (Null when missing or unreadable).
+async fn view_file_until(file: &Path, done: impl Fn(&Value) -> bool) -> Value {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let v = std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        if done(&v) || Instant::now() > end {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn mode(p: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).map(|m| m.permissions().mode() & 0o777).unwrap_or(0)
+}
+
+/// What the user sees: `view` reads the user's shown tab while it has a view session (a pick starts one; here the
+/// test-only `viewStart`) or is on a local host, never another agent's tabs; the view file and the hook follow suit.
+async fn view_checks(home: &Path, pid: u32, base: &str, a: &mut Agent, b: &mut Agent, c: &mut Checks) {
+    let mut p = match crate::native::find(home, &json!({"op": "hello", "v": 2, "role": "panel"}), None).await {
+        Ok(p) => p,
+        Err(e) => return c.check("view: panel connects", false, e),
+    };
+    let file = crate::native::dir(home).join(format!("view-{pid}.json"));
+    let _ = p.send(&json!({"op": "tab", "url": format!("{base}/two?user")})).await;
+    // The user's new tab, from the groups events.
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut user: Option<(String, i64)> = None;
+    while user.is_none() && Instant::now() < end {
+        let Ok(Ok(m)) = tokio::time::timeout(Duration::from_secs(1), p.next()).await else { continue };
+        if m["ev"] == "groups" {
+            let t = &m["groups"][0]["tabs"][0];
+            user = t["id"].as_str().zip(t["num"].as_i64()).map(|(i, n)| (i.to_string(), n));
+        }
+    }
+    let Some((uid, unum)) = user else { return c.check("view: the user's tab opens", false, "no groups event with it") };
+
+    let r = view_until(&mut p, a, |r| r.ok && r.text.contains("Title: Two")).await;
+    let png = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.decode(r.raw["content"][0]["data"].as_str().unwrap_or("")).unwrap_or_default()
+    };
+    c.check(
+        "[a] view: the user's tab on localhost",
+        r.ok && r.text.contains(&format!("URL: {base}/two?user")) && !r.text.contains("your own tab") && png_size(&png).map(|(w, h)| w > 0 && h > 0) == Some(true),
+        &r.text,
+    );
+    let v = view_file_until(&file, |v| v["shown"] == true && v["url"].as_str().map(|u| u.ends_with("?user")) == Some(true)).await;
+    c.check("view file: the user's tab, mode 0600", v["group"] == "user" && v["title"] == "Two" && v["at"].is_number() && mode(&file) == 0o600, format!("{v} mode {:o}", mode(&file)));
+    let h = crate::hook::output(home, Some("selftest-a"));
+    c.check("hook: prints the user's tab", h.as_deref().map(|h| h.contains("two?user") && h.starts_with("<browser-view-context>")) == Some(true), format!("{h:?}"));
+
+    // The user's tab is out of reach of every other tool.
+    let r = a.tool("browser_javascript", json!({"code": "location.href", "tab": unum})).await;
+    c.check("isolation: an agent cannot use the user's tab", !r.ok && r.text.contains(&format!("no tab {unum}")), &r.text);
+    let r = a.tool("browser_tabs", json!({})).await;
+    c.check("isolation: an agent's tabs never list the user's", r.ok && !r.text.contains("?user"), &r.text);
+
+    // Another host (`localhost.` is not a local host here): refused until the user points at the tab.
+    let port = base.rsplit(':').next().unwrap_or("");
+    let dot = format!("http://localhost.:{port}/two?dot");
+    let _ = p.send(&json!({"op": "go", "id": uid, "url": dot})).await;
+    let v = view_file_until(&file, |v| v["viewing"] == false).await;
+    c.check("view file: a tab the user did not point at names no page", v["viewing"] == false && v.get("url").is_none() && v.get("title").is_none() && !v.to_string().contains("dot"), &v);
+    let not_pointed = |r: &Res| !r.ok && r.text.contains("the user has not pointed at this tab") && !r.text.contains("dot");
+    let r = view(&mut p, a).await;
+    c.check("[a] view: refused on a tab the user did not point at", not_pointed(&r), &r.text);
+    c.check("hook: nothing for that tab", crate::hook::output(home, None).is_none(), "printed");
+    start_view(&mut p, &uid, None).await;
+    let r = view_until(&mut p, a, |r| r.ok).await;
+    let g = shown_view(&mut p).await;
+    c.check(
+        "[a] view: works once the user points at the tab; the panel learns until when",
+        r.ok && r.text.contains(&format!("URL: {dot}")) && g["on"] == true && g["until"].is_number(),
+        format!("{} | {g}", r.text),
+    );
+    let h = crate::hook::output(home, None);
+    c.check("hook: prints the tab the user pointed at", h.as_deref().is_some_and(|h| h.contains("two?dot")), format!("{h:?}"));
+    let _ = p.send(&json!({"op": "go", "id": uid, "url": format!("{dot}2")})).await;
+    let r = view_until(&mut p, a, |r| r.ok && r.text.contains("?dot2")).await;
+    c.check("[a] view: a same-site navigation keeps the session", r.ok, &r.text);
+    let _ = p.send(&json!({"op": "viewEnd", "id": uid})).await;
+    let r = view_until(&mut p, a, |r| !r.ok).await;
+    c.check("[a] view: viewEnd (the address bar's chip) ends it", not_pointed(&r), &r.text);
+
+    // Another site ends it, and coming back does not bring it back.
+    start_view(&mut p, &uid, None).await;
+    let _ = view_until(&mut p, a, |r| r.ok).await;
+    let _ = p.send(&json!({"op": "go", "id": uid, "url": "data:text/html,<title>Secret</title>secret"})).await;
+    let r = view_until(&mut p, a, |r| !r.ok).await;
+    let v = view_file_until(&file, |v| v["viewing"] == false).await;
+    c.check(
+        "[a] view: refused on a data: page, and the file names no page",
+        !r.ok && r.text.contains("shows no web page") && !r.text.contains("Secret") && !v.to_string().contains("Secret"),
+        format!("{} | {v}", r.text),
+    );
+    let _ = p.send(&json!({"op": "go", "id": uid, "url": dot})).await;
+    let r = view_until(&mut p, a, |r| r.text.contains("not pointed")).await;
+    c.check("[a] view: going to another site ended the session for good", not_pointed(&r), &r.text);
+
+    // The session expires (2 s here), and survives a short hide of the panel.
+    start_view(&mut p, &uid, Some(2)).await;
+    let r = view_until(&mut p, a, |r| r.ok).await;
+    hold(&mut p, 2500).await;
+    let r2 = view(&mut p, a).await;
+    let v = view_file_until(&file, |v| v["viewing"] == false).await;
+    c.check("[a] view: the session expires", r.ok && not_pointed(&r2) && v.get("url").is_none(), format!("{} | {} | {v}", r.text, r2.text));
+    start_view(&mut p, &uid, None).await;
+    let r = view_until(&mut p, a, |r| r.ok).await;
+    let _ = p.send(&json!({"op": "hide"})).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let r2 = view(&mut p, a).await;
+    c.check("[a] view: a short hide (Herdr's palette, a menu) keeps the session", r.ok && r2.ok, format!("{} | {}", r.text, r2.text));
+
+    // A load from that page to localhost: until it commits, web.url says localhost while the old page is painted.
+    let _ = p.send(&json!({"op": "go", "id": uid, "url": format!("{base}/slow")})).await;
+    hold(&mut p, 700).await;
+    let r = view(&mut p, a).await;
+    let v = view_file_until(&file, |v| v["loading"] == true).await;
+    c.check(
+        "[a] view: refused while a load is pending, and the file names no page",
+        !r.ok && r.text.contains("the page is loading") && !r.text.contains("dot") && v["loading"] == true && v.get("url").is_none() && !v.to_string().contains("dot"),
+        format!("{} | {v}", r.text),
+    );
+    let r = view_until(&mut p, a, |r| r.ok).await;
+    c.check("[a] view: the page once it loaded", r.ok && r.text.contains("Title: Slow"), &r.text);
+
+    // The panel shows b's tabs: a sees nothing, b sees its own tab.
+    let _ = p.send(&json!({"op": "show", "group": "t:selftest-b"})).await;
+    let r = view_until(&mut p, a, |r| r.text.contains("another agent")).await;
+    c.check("[a] view: refused while the panel shows another agent's tabs", !r.ok && r.text.contains("shows another agent's tabs"), &r.text);
+    let r = view(&mut p, b).await;
+    c.check("[b] view: its own tab while the panel shows it", r.ok && r.text.contains("your own tab"), &r.text);
+    let ha = crate::hook::output(home, Some("selftest-a"));
+    let hb = crate::hook::output(home, Some("selftest-b"));
+    c.check("hook: only the terminal whose tabs are shown", ha.is_none() && hb.is_some_and(|h| h.contains("your own tab")), format!("{ha:?}"));
+    // a's own tab on another host: an agent's own tabs need no session.
+    let own = format!("http://localhost.:{port}/two?own");
+    let r = a.tool("browser_navigate", json!({"url": own})).await;
+    let _ = p.send(&json!({"op": "show", "group": "t:selftest-a"})).await;
+    let r2 = view_until(&mut p, a, |r| r.ok).await;
+    c.check("[a] view: its own tab on another host, with no session", r.ok && r2.ok && r2.text.contains(&format!("URL: {own}")) && r2.text.contains("your own tab"), format!("{} | {}", r.text, r2.text));
+    let r = view(&mut p, b).await;
+    c.check("[b] view: refused while the panel shows a's tabs", !r.ok && r.text.contains("shows another agent's tabs"), &r.text);
+    let v = view_file_until(&file, |v| v["group"] == "t:selftest-a").await;
+    let ha = crate::hook::output(home, Some("selftest-a"));
+    let hb = crate::hook::output(home, Some("selftest-b"));
+    c.check(
+        "view file and hook: a's own tab, for a only",
+        v["url"] == own.as_str() && ha.is_some_and(|h| h.contains("two?own")) && hb.is_none(),
+        format!("{v} | {hb:?}"),
+    );
+    for (how, js, want) in [("pushState", "history.pushState({}, '', '?pushed'), 1", "?pushed"), ("replaceState", "history.replaceState({}, '', '?replaced'), 1", "?replaced")] {
+        a.js(js).await;
+        let r = view_until(&mut p, a, |r| r.ok && r.text.contains(want)).await;
+        c.check(&format!("[a] view: works after {how} (same document)"), r.ok, &r.text);
+    }
+    let _ = p.send(&json!({"op": "show", "group": "user"})).await;
+    let _ = p.send(&json!({"op": "hide"})).await;
+    let v = view_file_until(&file, |v| v["shown"] == false).await;
+    c.check("view file: shown false once the panel hides", v["shown"] == false && crate::hook::output(home, None).is_none(), &v);
 }
 
 #[cfg(test)]
