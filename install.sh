@@ -51,7 +51,7 @@ elif [ -d "$src/mod" ]; then
   echo "Installed the mod: $home/mods/$name"
 fi
 
-# Extra mods that ship with this one (the browser's sign-in dialog and its tab bar): each goes in <home>/mods/<id>.
+# Extra mods that ship with this one (the browser's sign-in dialog, the side panel's mods): each goes in <home>/mods/<id>.
 if [ -d "$src/mods" ] && [ $shipped = no ]; then
   for m in "$src/mods"/*/; do
     id=$(basename "$m")
@@ -97,33 +97,31 @@ if [ -d "$src/android" ]; then
     chmod 755 "$home/bin/.herdr-android.new"
     mv -f "$home/bin/.herdr-android.new" "$home/bin/herdr-android"
     echo "Installed Android support: $home/bin/herdr-android (Node: $node)"
+    # The agents' CLI and MCP server for both platforms; it imports ../android/emulator.mjs.
+    mkdir -p "$home/bin/agent"
+    cp "$src/agent/herdr-simulator.mjs" "$home/bin/agent/"
+    printf '#!/bin/sh\n# Installed by herdr-mods install.sh: agents see and drive iOS simulators and Android emulators (--help).\nHERDR_APP_HOME="${HERDR_APP_HOME:-%s}" exec "%s" "$(dirname "$0")/agent/herdr-simulator.mjs" "$@"\n' "$home" "$node" > "$home/bin/.herdr-simulator.new"
+    chmod 755 "$home/bin/.herdr-simulator.new"
+    mv -f "$home/bin/.herdr-simulator.new" "$home/bin/herdr-simulator"
+    echo "Installed the agent tools: $home/bin/herdr-simulator. To give Claude Code its MCP tools, run:"
+    echo "  claude mcp add --scope user herdr-simulator -- \"$home/bin/herdr-simulator\" mcp"
   else
-    echo "Skipped Android support: it needs Node 20 or later (${node:-node not found}). iOS simulators work without it."
+    echo "Skipped Android support and herdr-simulator (the agent tools): they need Node 20 or later (${node:-node not found}). iOS simulators work without it."
   fi
 fi
 
-if [ -d "$src/layouts" ] && [ $shipped = no ]; then
-  mkdir -p "$home/layouts"
-  for f in "$src/layouts"/*.json "$src/layouts"/*.svg "$src/layouts"/*.png; do # a layout and its preview picture
-    [ -e "$f" ] || continue
-    dest="$home/layouts/$(basename "$f")"
-    if [ -e "$dest" ]; then
-      echo "Skipped the layout $dest: it already exists (yours is kept)."
-    else
-      cp "$f" "$dest"
-      echo "Installed the layout: $dest"
-    fi
-  done
-fi
-
-# The shared side panel's keys (panel/keys.json): added to your keys.json; a key you use for something else is asked.
+# The side panel (panel/): its mods, each with the shared files in panel/lib (a mod can't import another's files), the
+# keys (a key you use for something else is asked), and your layouts: the panel joins each one (panel/layout.mjs).
 if [ "$name" = panel ]; then
-  if command -v node >/dev/null 2>&1; then node "$repo/panel/keys.mjs" "$home/keys.json" "$src/keys.json"
-  else echo "Node not found: add the keys in $src/keys.json to $home/keys.json yourself."; fi
-  echo "Done. Restart Herdr (or reload its mods), then pick the 'Herdr mods' layout (see README.md, One side panel)."
+  for m in "$src/mods"/*/; do cp "$src/lib/"*.js "$home/mods/$(basename "$m")/"; done
+  if command -v node >/dev/null 2>&1; then
+    node "$src/keys.mjs" "$home/keys.json" "$src/keys.json"
+    node "$src/layout.mjs" "$home" "$repo"
+  else echo "Node not found: add the keys in $src/keys.json to $home/keys.json, and the panel to your layout, yourself (see README.md)."; fi
+  echo "Done. Restart Herdr (or reload its mods). Your mods open in your layout's side panel (see README.md, One side panel)."
   exit 0
 fi
 
 echo "Done. Restart Herdr (or reload its mods), then see $name/README.md for how to open and use it."
-# Every mod also lives in the shared side panel (the herdr-mods layout): install or update it too.
+# Every mod lives in the side panel of your own layout: install or update the panel too.
 "$repo/install.sh" panel --home "$home"

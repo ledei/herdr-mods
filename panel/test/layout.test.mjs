@@ -1,0 +1,133 @@
+// install.sh adds the side panel to the person's own layouts (layout.mjs): a personal copy of Herdr's main, and their
+// layouts that have a panel; never Herdr's files.   node --test panel/test/*.test.mjs
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { patch, copyOf, ours, HEADER } from "../layout.mjs";
+
+// fixtures/main.json is Herdr's shipped `main` layout (Apache-2.0, herdrdev/herdr-app) with its options cut to one;
+// personal.json is a personal layout of shipped mods whose status bar is a bare block.
+const load = (f) => JSON.parse(fs.readFileSync(new URL(`fixtures/${f}`, import.meta.url), "utf8"));
+const MAIN = load("main.json"), PERSONAL = load("personal.json");
+const find = (n, id) => (n?.id === id ? n : (n?.children ?? []).map((c) => find(c, id)).find(Boolean));
+const ALL = ["browser", "atelier", "ios-sim", "usage-limits"];
+
+test("main's copy: a block per installed panel mod, the header, Browser's links, the usage bar; its options kept", () => {
+  const copy = copyOf(MAIN, "main");
+  assert.equal(copy.title, "Herdr + mods");
+  assert.deepEqual(copy.options, MAIN.options);
+  const t = patch(copy, ALL).tree, body = find(t, "panel-body");
+  assert.deepEqual(body.children.map((c) => c.id), ["files", "changes", "browser", "atelier", "simulator"]);
+  assert.deepEqual(find(t, "simulator").content, { mod: "ios-sim" });
+  assert.deepEqual(body.header, HEADER);
+  assert.deepEqual(t.link_handlers, ["browser"]);
+  const bottom = find(t, "work-bottom");
+  assert.equal(bottom.size.px, 28);
+  assert.deepEqual(bottom.children, [{ id: "usage-limits", type: "block", content: { mod: "usage-limits" }, size: { weight: 1 }, min: 130 }]);
+  assert.equal(find(t, "panel").max, 2400, "Atelier's canvas takes the room by weight");
+  assert.deepEqual(MAIN, load("main.json"), "the input is not changed");
+});
+
+test("only installed mods join; without usage-limits the bottom row stays as it was", () => {
+  const t = patch(copyOf(MAIN, "main"), ["browser"]).tree;
+  assert.deepEqual(find(t, "panel-body").children.map((c) => c.id), ["files", "changes", "browser"]);
+  assert.equal(find(t, "panel").max, 900, "no Atelier: the max stays");
+  assert.deepEqual(find(t, "work-bottom"), find(MAIN, "work-bottom"));
+  const none = patch(MAIN, []).tree;
+  assert.equal(none.link_handlers, undefined);
+  assert.deepEqual(find(none, "panel-body").header, HEADER, "the header comes even before a panel mod is installed");
+});
+
+test("a second run changes nothing", () => {
+  for (const tree of [copyOf(MAIN, "main"), PERSONAL]) {
+    const once = patch(tree, ALL).tree;
+    assert.deepEqual(patch(once, ALL).tree, once);
+  }
+});
+
+test("a personal layout whose status bar is a bare block: the panel parts, and a note instead of the usage bar", () => {
+  const r = patch(PERSONAL, ALL);
+  assert.deepEqual(find(r.tree, "panel-body").children.map((c) => c.id), ["files", "changes", "browser", "atelier", "simulator"]);
+  assert.deepEqual(find(r.tree, "status"), find(PERSONAL, "status"));
+  assert.deepEqual(r.notes, ["no work-bottom or status row: no usage-limits bar"]);
+});
+
+test("a status row gets the usage bar beside the status; one already there is not added twice", () => {
+  const t = structuredClone(PERSONAL), work = find(t, "work");
+  work.children = work.children.map((c) => (c.id === "status" ? { id: "status-row", type: "row", size: { px: 28 }, children: [{ ...c, size: { weight: 1 } }] } : c));
+  const once = patch(t, ALL).tree;
+  assert.deepEqual(find(once, "status-row").children.map((c) => c.id), ["status", "usage-limits"]);
+  assert.deepEqual(patch(once, ALL).tree, once);
+});
+
+test("a layout without a side panel is left alone, with a note", () => {
+  const t = { id: "root", type: "row", children: [{ id: "main", type: "block", content: { tab: "active" } }] };
+  const r = patch(t, ALL);
+  assert.deepEqual(r.tree, t);
+  assert.match(r.notes[0], /no side panel/);
+});
+
+test("a panel with its own header keeps it, with a note", () => {
+  const t = structuredClone(PERSONAL);
+  find(t, "panel-body").header = "tabs";
+  const r = patch(t, ["browser"]);
+  assert.equal(find(r.tree, "panel-body").header, "tabs");
+  assert.match(r.notes[0], /header of its own/);
+});
+
+test("an old layout is ours to remove when it uses a tab bar we no longer ship, or matches a shipped version", () => {
+  const old = { id: "root", children: [{ id: "tabs", type: "block", content: { mod: "tabs-atelier" } }] };
+  assert.equal(ours(old, false), true);
+  assert.equal(ours(PERSONAL, false), false);
+  assert.equal(ours(PERSONAL, true), true);
+});
+
+// The CLI install.sh runs, on a throwaway home: node layout.mjs <home> <repo>.
+function home() {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), "layout-"));
+  fs.mkdirSync(path.join(h, "layouts/.state"), { recursive: true });
+  for (const m of ["browser", "atelier", "sheet-tabs"]) { fs.mkdirSync(path.join(h, "mods", m), { recursive: true }); fs.writeFileSync(path.join(h, "mods", m, "mod.json"), "{}"); }
+  fs.writeFileSync(path.join(h, "installed.json"), JSON.stringify({ "layout:main": {}, files: {} }));
+  fs.writeFileSync(path.join(h, "layouts/main.json"), JSON.stringify(MAIN));
+  fs.writeFileSync(path.join(h, "layouts/office.json"), JSON.stringify(PERSONAL));
+  fs.writeFileSync(path.join(h, "layouts/plain.json"), JSON.stringify({ id: "root", type: "row", children: [] }));
+  fs.writeFileSync(path.join(h, "layouts/browser.json"), JSON.stringify({ id: "root", children: [{ id: "tabs", content: { mod: "tabs-browser" } }] }));
+  fs.writeFileSync(path.join(h, "layouts/browser.svg"), "<svg/>");
+  fs.writeFileSync(path.join(h, "layouts/.state/browser.json"), "{}");
+  fs.writeFileSync(path.join(h, "layouts/atelier.json"), JSON.stringify({ id: "root", children: [{ id: "tabs", content: { mod: "tabs-atelier" } }] }));
+  fs.writeFileSync(path.join(h, "layouts/ios-sim.json"), JSON.stringify(PERSONAL)); // a person's own layout by that name
+  fs.writeFileSync(path.join(h, "shared.json"), JSON.stringify({ layout: "atelier" }));
+  return h;
+}
+const cli = (h) => execFileSync(process.execPath, [new URL("../layout.mjs", import.meta.url).pathname, h, "/nonexistent"], { encoding: "utf8", env: { ...process.env, HERDR_APP_HOME: h } });
+const ls = (h, d = "layouts") => fs.readdirSync(path.join(h, d)).sort();
+
+test("cli: copies main, patches the personal layouts, removes our old ones (not the one on screen), backs up; a rerun writes nothing", () => {
+  const h = home(), mainBefore = fs.readFileSync(path.join(h, "layouts/main.json"), "utf8");
+  const out = cli(h);
+  assert.equal(fs.readFileSync(path.join(h, "layouts/main.json"), "utf8"), mainBefore, "Herdr's main is never written");
+  const copy = JSON.parse(fs.readFileSync(path.join(h, "layouts/herdr-mods-main.json"), "utf8"));
+  assert.equal(copy.title, "Herdr + mods");
+  assert.deepEqual(find(copy, "panel-body").children.map((c) => c.id), ["files", "changes", "browser", "atelier"]);
+  assert.ok(find(JSON.parse(fs.readFileSync(path.join(h, "layouts/office.json"), "utf8")), "browser"));
+  assert.match(out, /Layout plain: no side panel/);
+  // browser.json is ours: gone with its preview and clicks. atelier.json is on screen and Herdr (no window here) didn't
+  // switch away: kept. ios-sim.json is the person's own: kept.
+  assert.deepEqual(ls(h), [".state", "atelier.json", "herdr-mods-main.json", "ios-sim.json", "main.json", "office.json", "plain.json"]);
+  assert.deepEqual(ls(h, "layouts/.state"), []);
+  assert.match(out, /atelier: on screen/);
+  const [b] = ls(h, "backups");
+  assert.deepEqual(ls(h, `backups/${b}/layouts`), [".state", "browser.json", "browser.svg", "ios-sim.json", "office.json"]);
+  const again = cli(h);
+  assert.doesNotMatch(again, /Backups/);
+  assert.match(again, /herdr-mods-main: up to date/);
+  // Herdr or the person formats a patched layout their way: still up to date, not rewritten.
+  const office = path.join(h, "layouts/office.json"), minified = JSON.stringify(JSON.parse(fs.readFileSync(office, "utf8")));
+  fs.writeFileSync(office, minified);
+  assert.match(cli(h), /office: up to date/);
+  assert.equal(fs.readFileSync(office, "utf8"), minified);
+  fs.rmSync(h, { recursive: true });
+});

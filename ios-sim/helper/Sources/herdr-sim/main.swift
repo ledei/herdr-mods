@@ -1,6 +1,6 @@
 // herdr-sim: one-shot CLI for agents to see and drive an iOS Simulator.
 // Lifecycle (list/boot/shutdown/launch/open-url) shells out to simctl; screenshot/input/describe use FBSimulatorControl.
-// shortcut: hand-rolled argument parsing (flags may appear anywhere), no swift-argument-parser.
+// shortcut: hand-rolled argument parsing (flags may appear anywhere before `--`), no swift-argument-parser.
 import AppKit
 import FBControlCore
 import FBSimulatorAX
@@ -60,7 +60,9 @@ do {
     case "--json": json = true
     case "--duration": duration = num(take(1, f)[0])
     case "--point": let v = take(2, f); point = (num(v[0]), num(v[1]))
-    case "-h", "--help", "help": print(usage); exit(0)
+    case "-h", "--help": print(usage); exit(0)
+    case "help" where positional.isEmpty: print(usage); exit(0)  // the command only: `type help` types it
+    case "--": positional += a; a.removeAll()  // the rest is text, even `--json` or `-h`
     default: positional.append(f)
     }
   }

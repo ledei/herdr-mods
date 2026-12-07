@@ -84,7 +84,13 @@ export function placement(tree, id) {
   };
   for (let i = 0; i < path.length - 1; i++) {
     const parent = path[i], child = path[i + 1], kids = parent.children, at = kids.indexOf(child);
-    if (parent.type === "stack") { if ((parent.active ?? kids[0]?.id) !== child.id) shown = false; continue; }
+    if (parent.type === "stack") {
+      if ((parent.active ?? kids[0]?.id) !== child.id) shown = false;
+      // A header mod (the side panel's tabs) sits above the shown child; the built-in "tabs" strip's height isn't known.
+      const h = parent.header;
+      if (h) top = top !== null && typeof h.height === "number" ? top + h.height : null;
+      continue;
+    }
     const p = pad(parent.padding), gap = parent.gap ?? 0;
     top = add(top, p.t, parent.type === "column" ? kids.slice(0, at) : [], gap);
     right = add(right, p.r, parent.type === "row" ? kids.slice(at + 1) : [], gap);

@@ -5,7 +5,7 @@
 // atelier-web where the page is (rect), keeps it shown (lease) or hides it. Three views (native.js modeStep): in the panel, popped out into atelier-web's own window, or full screen.
 // Shared keys: atelier.popped (true while the page is in its own window; the pill shows a dot), atelier.full (the
 // layout nodes full screen hid), atelier.dialog and herdr-browser.dialog (a dialog's open time in ms, or "closed": the
-// page hides while one is open), panel.closed (set by the tab bar when the person closes the side panel). A hidden copy
+// page hides while one is open), panel.closed (set by the panel's header, panel-header, when the person hides the side panel). A hidden copy
 // stays alive and gets no close(), so that key is what ends the processes; drawing again starts them.
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";

@@ -231,7 +231,7 @@ test('boot fast-fails on a 16 KB-page image log, not on a normal boot log', () =
   assert.equal(emu.bootFailure(head + 'WARNING      | hvf is not enabled on this aarch64 host.\n'), null); // not yet looping
 });
 
-test('describe: keeps the nodes an agent can act on, with bounds as numbers', () => {
+test('describe: keeps the nodes an agent can act on, with their class and bounds as numbers', () => {
   const xml = `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0">
 <node index="0" text="" resource-id="" class="android.widget.FrameLayout" content-desc="" clickable="false" bounds="[0,0][1080,2400]">
 <node index="0" text="Search &amp; go" resource-id="com.example:id/search" class="android.widget.EditText" content-desc="" clickable="true" bounds="[42,200][1038,320]" />
@@ -239,9 +239,9 @@ test('describe: keeps the nodes an agent can act on, with bounds as numbers', ()
 <node index="2" text="Clock" resource-id="" class="android.widget.TextView" content-desc="" clickable="false" bounds="[10,10][90,40]" />
 </node></hierarchy>UI hierchary dumped to: /dev/tty`;
   assert.deepEqual(emu.parseUi(xml), [
-    { text: 'Search & go', id: 'com.example:id/search', bounds: [42, 200, 1038, 320], clickable: true },
-    { desc: 'Phone', bounds: [100, 2000, 300, 2200], clickable: true },
-    { text: 'Clock', bounds: [10, 10, 90, 40] },
+    { text: 'Search & go', id: 'com.example:id/search', type: 'EditText', bounds: [42, 200, 1038, 320], clickable: true },
+    { desc: 'Phone', type: 'ImageView', bounds: [100, 2000, 300, 2200], clickable: true },
+    { text: 'Clock', type: 'TextView', bounds: [10, 10, 90, 40] },
   ]);
 });
 
@@ -253,11 +253,14 @@ test('sdk lookup: ANDROID_HOME, then ANDROID_SDK_ROOT, then ~/Library/Android/sd
 
 // ---- the overlay's bridge (bridge.mjs): JSON lines in, JSON lines out ----
 
+// The bridge also runs adb (the display's rotation, annotate): a test without its own fakeAdb gets a quiet one, so no
+// real emulator is ever asked.
 function startBridge(device) {
+  const own = process.env.ANDROID_HOME?.includes('herdr-android-test-') ? null : fakeAdb();
   const input = new PassThrough(), lines = [];
   const done = bridge({ input, write: (o) => lines.push(o), find: async (serial) => (serial === device.serial ? device : undefined) });
   const until = async (pred) => { for (let i = 0; i < 400 && !pred(); i++) await new Promise((r) => setTimeout(r, 5)); assert.ok(pred(), JSON.stringify(lines)); };
-  return { send: (o) => input.write(JSON.stringify(o) + '\n'), lines, until, end: () => { input.end(); return done; } };
+  return { send: (o) => input.write(JSON.stringify(o) + '\n'), lines, until, end: () => { input.end(); return done.finally(() => own?.restore()); } };
 }
 
 test('bridge: attach answers the screen size in device px; an unknown or adb-only emulator is an error', async () => {
@@ -266,7 +269,7 @@ test('bridge: attach answers the screen size in device px; an unknown or adb-onl
     const b = startBridge({ serial: 'emulator-5554', grpc: { port: srv.port, token: 'tok' } });
     b.send({ attach: { serial: 'emulator-5554' } });
     await b.until(() => b.lines.length);
-    assert.deepEqual(b.lines[0], { attached: { width: 4, height: 6 } });
+    assert.deepEqual(b.lines[0], { attached: { width: 4, height: 6, rotation: 0, turn: 0 } });
     b.send({ attach: { serial: 'emulator-9999' } });
     await b.until(() => b.lines.length > 1);
     assert.match(b.lines[1].error, /no running emulator emulator-9999/);
@@ -311,7 +314,7 @@ test('bridge: the emulator writes frames into the file (MMAP); each is announced
     assert.deepEqual(srv.seen.find((s) => s.method === 'streamScreenshot').msg, emu.imageFormat({ width: 600, height: 1334, mmap: '/tmp/x/frame' }));
     release([image(600, 1333, Buffer.alloc(0), 4)]); // the emulator keeps the aspect: 1333, not 1334
     await b.until(() => b.lines.some((l) => l.frame));
-    assert.deepEqual(b.lines.find((l) => l.frame), { frame: { seq: 1, width: 600, height: 1333 } });
+    assert.deepEqual(b.lines.find((l) => l.frame), { frame: { seq: 1, width: 600, height: 1333, rotation: 0 } });
     await b.until(() => b.lines.some((l) => l.ended)); // the fake's stream ended by itself
     await b.end();
   } finally { await srv.close(); }
@@ -354,4 +357,210 @@ test('keys: the overlay\'s editing keys go over gRPC by their W3C names, else as
     assert.deepEqual(sdk.calls(), ['66', '67', '21', '61'].map((c) => `-s emulator-5570 shell input keyevent ${c}`));
     assert.deepEqual(emu.KEYS.enter, ['Enter', 66]);
   } finally { sdk.restore(); }
+});
+
+// ---- rotation and annotate ----
+
+test('rotation: an on-screen point (display turned r quarters counterclockwise) maps back to the screen\'s own px', () => {
+  // A 1080 x 2400 panel. r=1: landscape with the panel's top on the left, so on-screen (0, 0) is the panel's top-right corner.
+  assert.deepEqual(emu.unrotate(0, 0, 0, 1080, 2400), [0, 0]);
+  assert.deepEqual(emu.unrotate(0, 0, 1, 1080, 2400), [1080, 0]);
+  assert.deepEqual(emu.unrotate(2400, 1080, 1, 1080, 2400), [0, 2400]);
+  assert.deepEqual(emu.unrotate(100, 200, 1, 1080, 2400), [880, 100]);
+  // r=3: the panel's top on the right; on-screen (0, 0) is its bottom-left corner.
+  assert.deepEqual(emu.unrotate(0, 0, 3, 1080, 2400), [0, 2400]);
+  assert.deepEqual(emu.unrotate(100, 200, 3, 1080, 2400), [200, 2300]);
+  // r=2: upside down
+  assert.deepEqual(emu.unrotate(100, 200, 2, 1080, 2400), [980, 2200]);
+});
+
+test('rotation: the display\'s rotation comes from dumpsys input\'s viewport line', () => {
+  assert.equal(emu.displayRotation('      Viewport INTERNAL: displayId=0, uniqueId=local:1, port=0, orientation=1, logicalFrame=[0, 0, 2400, 1080]'), 1);
+  assert.equal(emu.displayRotation('orientation=3\n'), 3);
+  assert.equal(emu.displayRotation('nothing here'), null);
+});
+
+test('rotation: frames say how the emulator turned them (Image.format.rotation)', () => {
+  // ImageFormat{rotation=2 Rotation{rotation=1 LANDSCAPE}, width=3 540, height=4 243}
+  const fmt = Buffer.concat([len(2, Buffer.from([0x08, 0x01])), varint(3 << 3), varint(540), varint(4 << 3), varint(243)]);
+  const img = emu.parseImage(len(1, fmt));
+  assert.deepEqual([img.width, img.height, img.rotation], [540, 243, 1]);
+  assert.equal(emu.parseImage(image(2, 1, Buffer.alloc(8))).rotation, 0); // PORTRAIT is proto3's default: left out
+});
+
+test('rotation: setPhysicalModel(ROTATION) carries the angles as packed floats, and its reply reads back', () => {
+  // PhysicalModelValue{target=1 ROTATION, value=3 ParameterValue{data=1 [-4.75, 0, 90]}}
+  const msg = emu.rotationModel([-4.75, 0, 90]);
+  assert.deepEqual(msg, Buffer.from([0x08, 0x01, 0x1a, 0x0e, 0x0a, 0x0c, 0x00, 0x00, 0x98, 0xc0, 0, 0, 0, 0, 0x00, 0x00, 0xb4, 0x42]));
+  assert.deepEqual(emu.parseRotationModel(msg), [-4.75, 0, 90]);
+  // the emulator's reply to getPhysicalModel, as captured from emulator 36.5 (status OK left out): a resting tilt in x
+  const [x, y, z] = emu.parseRotationModel(Buffer.from('08011a0e0a0c010098c00000000000000000', 'hex'));
+  assert.deepEqual([x.toFixed(4), y, z], ['-4.7500', 0, 0]);
+});
+
+test('annotate: the element under a point is the smallest node that holds it', () => {
+  const nodes = [
+    { text: 'Row', bounds: [0, 100, 1080, 300], clickable: true },
+    { text: 'Switch', id: 'x:id/switch', bounds: [900, 150, 1000, 250], clickable: true },
+    { desc: 'Nav', bounds: [0, 2200, 1080, 2400] },
+  ];
+  assert.equal(emu.elementAt(nodes, 950, 200).text, 'Switch');
+  assert.equal(emu.elementAt(nodes, 50, 200).text, 'Row');
+  assert.equal(emu.elementAt(nodes, 1000, 200).text, 'Row'); // right and bottom edges are outside
+  assert.equal(emu.elementAt(nodes, 500, 1000), null);
+});
+
+test('annotate: a raw screencap (header, then RGBA rows) crops to a PNG of just that rect', () => {
+  const w = 4, h = 3, head = Buffer.alloc(16);
+  head.writeUInt32LE(w, 0); head.writeUInt32LE(h, 4); head.writeUInt32LE(1, 8); head.writeUInt32LE(1, 12);
+  const px = Buffer.alloc(w * h * 4);
+  for (let i = 0; i < w * h; i++) px.fill(i, i * 4, i * 4 + 4); // each pixel's bytes = its index
+  const p = readPng(emu.cropRaw(Buffer.concat([head, px]), [1, 1, 3, 3]));
+  assert.deepEqual([p.w, p.h], [2, 2]);
+  assert.deepEqual(p.rows, [[5, 5, 5, 5, 6, 6, 6, 6], [9, 9, 9, 9, 10, 10, 10, 10]]);
+  // Android 8 and older write a 12-byte header (no colour space): the size of what follows tells them apart.
+  assert.deepEqual(readPng(emu.cropRaw(Buffer.concat([head.subarray(0, 12), px]), [0, 0, 1, 1])).rows, [[0, 0, 0, 0]]);
+  assert.deepEqual(readPng(emu.cropRaw(Buffer.concat([head, px]), [3, 2, 9, 9])).rows, [[11, 11, 11, 11]]); // clipped to the screen
+  assert.throws(() => emu.cropRaw(Buffer.concat([head, px]), [5, 5, 9, 9]), /off screen/);
+});
+
+// A fake adb for the bridge: `dumpsys` answers the display's rotation, uiautomator a dump, screencap raw pixels.
+function fakeAdb({ orientation = 0, xml = '', raw = Buffer.alloc(0) } = {}) {
+  const root = tmp(), log = path.join(root, 'adb.log');
+  fs.mkdirSync(path.join(root, 'platform-tools'));
+  fs.writeFileSync(path.join(root, 'ui.xml'), xml);
+  fs.writeFileSync(path.join(root, 'raw'), raw);
+  fs.writeFileSync(path.join(root, 'orientation'), `orientation=${orientation}\n`);
+  fs.writeFileSync(path.join(root, 'platform-tools/adb'), `#!/bin/sh\necho "$*" >> '${log}'\ncase "$*" in
+  *dumpsys*) cat '${root}/orientation';; *uiautomator*) cat '${root}/ui.xml';; *screencap*) cat '${root}/raw';; esac\n`, { mode: 0o755 });
+  const old = process.env.ANDROID_HOME;
+  process.env.ANDROID_HOME = root;
+  return { root, calls: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : []),
+    turn: (r) => fs.writeFileSync(path.join(root, 'orientation'), `orientation=${r}\n`), restore: () => { process.env.ANDROID_HOME = old; } };
+}
+// Image{format{rotation{rotation=r}, width, height}}: a frame the emulator turned r quarters
+const turned = (w, h, r) => len(1, Buffer.concat([r ? len(2, Buffer.from([0x08, r])) : Buffer.alloc(0), varint(3 << 3), varint(w), varint(4 << 3), varint(h)]));
+
+test('bridge: attach gives the panel\'s own size and the display\'s rotation, even when the device is turned', async () => {
+  const adb = fakeAdb({ orientation: 1 });
+  const srv = await fakeServer({ getScreenshot: () => [turned(2400, 1080, 1)] });
+  try {
+    const b = startBridge({ serial: 'e', grpc: { port: srv.port, token: 'tok' } });
+    b.send({ attach: { serial: 'e' } });
+    await b.until(() => b.lines.length);
+    assert.deepEqual(b.lines[0], { attached: { width: 1080, height: 2400, rotation: 1, turn: 1 } });
+    await b.end();
+  } finally { adb.restore(); await srv.close(); }
+});
+
+test('bridge: a touch on the screen as shown (display rotation in the message) lands on the panel\'s own px', async () => {
+  const adb = fakeAdb();
+  const srv = await fakeServer({ getScreenshot: () => [turned(1080, 2400, 0)] });
+  try {
+    const b = startBridge({ serial: 'e', grpc: { port: srv.port, token: 'tok' } });
+    b.send({ attach: { serial: 'e' } });
+    await b.until(() => b.lines.length);
+    b.send({ touch: { x: 100, y: 200, pressure: 1, rotation: 1 } });
+    b.send({ touch: { x: 100, y: 200, pressure: 0, rotation: 1 } });
+    b.send({ swipe: { x1: 0, y1: 0, x2: 2400, y2: 0, ms: 16, rotation: 1 } });
+    await b.until(() => b.lines.some((l) => l.swiped));
+    const touches = srv.seen.filter((s) => s.method === 'sendTouch').map((s) => s.msg);
+    assert.deepEqual(touches.slice(0, 2), [emu.touchEvent(880, 100, true), emu.touchEvent(880, 100, false)]);
+    assert.deepEqual([touches[2], touches.at(-1)], [emu.touchEvent(1080, 0, true), emu.touchEvent(1080, 2400, false)]);
+    await b.end();
+  } finally { adb.restore(); await srv.close(); }
+});
+
+test('bridge: rotate turns the device a quarter from where it is, keeping its tilt; frames carry the turn they show', async () => {
+  const adb = fakeAdb();
+  let release;
+  const srv = await fakeServer({ getScreenshot: () => [turned(1080, 2400, 0)],
+    getPhysicalModel: () => [Buffer.from('08011a0e0a0c010098c00000000000000000', 'hex')],
+    streamScreenshot: () => new Promise((r) => { release = r; }) });
+  try {
+    const b = startBridge({ serial: 'e', grpc: { port: srv.port, token: 'tok' } });
+    const set = () => srv.seen.filter((s) => s.method === 'setPhysicalModel').map((s) => emu.parseRotationModel(s.msg).map((v) => +v.toFixed(2)));
+    b.send({ attach: { serial: 'e' } });
+    await b.until(() => b.lines.length);
+    b.send({ rotate: 'right' }); // clockwise: z -90
+    b.send({ rotate: 'right' }); // upside down
+    await b.until(() => set().length === 2);
+    assert.deepEqual(set(), [[-4.75, 0, -90], [-4.75, 0, 180]]);
+    b.send({ stream: { width: 540, height: 1200, file: '/tmp/x/frame' } });
+    await b.until(() => release);
+    release([turned(540, 243, 1)]); // someone else turned it: counterclockwise
+    await b.until(() => b.lines.some((l) => l.frame));
+    assert.deepEqual(b.lines.find((l) => l.frame).frame, { seq: 1, width: 540, height: 243, rotation: 1 });
+    b.send({ rotate: 'left' });
+    await b.until(() => set().length === 3);
+    assert.deepEqual(set()[2], [-4.75, 0, 180]);
+    await b.end();
+  } finally { adb.restore(); await srv.close(); }
+});
+
+test('bridge: while streaming, the display\'s rotation is watched and each change is sent', async () => {
+  const adb = fakeAdb({ orientation: 0 });
+  const srv = await fakeServer({ getScreenshot: () => [turned(1080, 2400, 0)], streamScreenshot: () => new Promise(() => {}) });
+  try {
+    const b = startBridge({ serial: 'e', grpc: { port: srv.port, token: 'tok' } });
+    b.send({ attach: { serial: 'e' } });
+    await b.until(() => b.lines.length);
+    b.send({ stream: { width: 540, height: 1200, file: '/tmp/x/frame' } });
+    await new Promise((r) => setTimeout(r, 150));
+    adb.turn(3);
+    await b.until(() => b.lines.some((l) => l.display));
+    assert.deepEqual(b.lines.filter((l) => l.display), [{ display: { rotation: 3 } }]); // 0 was already known from attach
+    b.send({ stop: true });
+    await new Promise((r) => setTimeout(r, 50));
+    const n = adb.calls().filter((c) => c.includes('dumpsys')).length;
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(adb.calls().filter((c) => c.includes('dumpsys')).length, n); // no watching while not streaming
+    await b.end();
+  } finally { adb.restore(); await srv.close(); }
+});
+
+test('bridge: annotate answers what is under a point from one uiautomator dump, and a pick writes that element\'s pixels', async () => {
+  const xml = `<hierarchy rotation="0"><node text="Row" resource-id="" class="android.widget.LinearLayout" content-desc="" clickable="true" bounds="[0,0][4,3]">
+<node text="" resource-id="x:id/icon" class="android.widget.ImageButton" content-desc="Search" clickable="true" bounds="[1,1][3,3]" /></node></hierarchy>`;
+  const head = Buffer.alloc(16); head.writeUInt32LE(4, 0); head.writeUInt32LE(3, 4); head.writeUInt32LE(1, 8);
+  const px = Buffer.alloc(48); for (let i = 0; i < 12; i++) px.fill(i, i * 4, i * 4 + 4);
+  const adb = fakeAdb({ xml, raw: Buffer.concat([head, px]) });
+  const srv = await fakeServer({ getScreenshot: () => [turned(4, 3, 0)] });
+  try {
+    const b = startBridge({ serial: 'e', grpc: { port: srv.port, token: 'tok' } });
+    b.send({ attach: { serial: 'e' } });
+    await b.until(() => b.lines.length);
+    b.send({ annotate: true });
+    const img = path.join(tmp(), 'pick-1.png');
+    b.send({ hit: { ref: 1, x: 2, y: 2 } });
+    b.send({ hit: { ref: 2, x: 0.5, y: 0.5, image: img } });
+    b.send({ hit: { ref: 3, x: 9, y: 9 } });
+    await b.until(() => b.lines.filter((l) => l.hit).length === 3);
+    const hits = b.lines.filter((l) => l.hit).map((l) => l.hit);
+    assert.deepEqual(hits[0], { ref: 1, el: { label: 'Search', type: 'ImageButton', id: 'x:id/icon', frame: [1, 1, 2, 2] } });
+    assert.deepEqual(hits[1], { ref: 2, el: { label: 'Row', type: 'LinearLayout', id: null, frame: [0, 0, 4, 3] }, image: img });
+    assert.deepEqual(hits[2], { ref: 3, el: null });
+    assert.equal(readPng(fs.readFileSync(img)).w, 4);
+    assert.equal(adb.calls().filter((c) => c.includes('uiautomator')).length, 1); // one dump served all three
+    await b.end();
+  } finally { adb.restore(); await srv.close(); }
+});
+
+test('bridge: a new stream that sends nothing (as after a rotation) still shows the screen: one screenshot goes into the file', async () => {
+  const px = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]);
+  const srv = await fakeServer({ getScreenshot: () => [image(2, 1, px)], streamScreenshot: () => new Promise(() => {}) });
+  const file = path.join(tmp(), 'frame');
+  fs.writeFileSync(file, Buffer.alloc(16));
+  try {
+    const b = startBridge({ serial: 'e', grpc: { port: srv.port, token: 'tok' } });
+    b.send({ attach: { serial: 'e' } });
+    await b.until(() => b.lines.length);
+    b.send({ stream: { width: 2, height: 1, file } });
+    await b.until(() => b.lines.some((l) => l.frame));
+    assert.deepEqual(b.lines.find((l) => l.frame), { frame: { seq: 1, width: 2, height: 1, rotation: 0 } });
+    assert.deepEqual(fs.readFileSync(file).subarray(0, 8), px);
+    assert.deepEqual(srv.seen.filter((s) => s.method === 'getScreenshot').at(-1).msg, emu.imageFormat({ width: 2, height: 1 }));
+    b.send({ stop: true });
+    await b.end();
+  } finally { await srv.close(); }
 });

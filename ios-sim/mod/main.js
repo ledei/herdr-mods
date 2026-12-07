@@ -1,5 +1,5 @@
 // The simulator for stock Herdr, iOS and Android: a drawn phone with a toolbar (device, Home, Back, Rotate, Annotate,
-// Close) in the shared side panel's Simulator tab (herdr-mods layout) or the old ios-sim layout's right-docked block.
+// Close) in the Simulator tab of your layout's side panel (install.sh adds it), or a block docked at the window's right.
 // The live screen is not drawn here: the `herdr-sim overlay` helper shows it in its own window, kept exactly over the
 // empty screen area this mod leaves, and takes touches there itself (an Android emulator through its herdr-android
 // bridge). This mod tells the helper where that area is (`edges`), keeps its window up while the area is really on
@@ -33,7 +33,8 @@ const DEFAULT_POINTS = { width: 393, height: 852 };
 
 const booted = (d) => d?.state === "Booted";
 const android = (d) => d?.kind === "android";
-// Set by the tab bar when the person closes the side panel: a hidden copy gets no close(), so this ends the helper.
+// Set by the side panel's header (panel-header) when the person hides the panel: a hidden copy gets no close(), so this
+// ends the helper.
 const CLOSED = "panel.closed";
 const stop = (_e, cx) => cx.stop_propagation();
 const oneLine = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
@@ -250,7 +251,7 @@ export default class IosSim extends View {
     if (!d || !booted(d) || this.busy || !this.wanted() || this.attached?.udid === d.udid) return;
     if (android(d) && !d.grpc) return; // started outside Herdr: state() offers to restart it here
     this.ended = false;
-    this.send(android(d) ? { op: "attach", udid: d.udid, android: d.serial } : { op: "attach", udid: d.udid });
+    this.send(android(d) ? { op: "attach", udid: d.udid, android: d.serial, name: d.name } : { op: "attach", udid: d.udid, name: d.name });
   }
 
   device() { return this.devices?.find((d) => d.udid === this.udid) ?? null; }
@@ -392,7 +393,7 @@ export default class IosSim extends View {
   }
 
   press(name, phase) { if (this.live()) this.send(phase ? { op: "button", name, phase } : { op: "button", name }); }
-  rotate() { if (this.live() && !android(this.device())) this.send({ op: "rotate", dir: "right" }); }
+  rotate() { if (this.live()) this.send({ op: "rotate", dir: "right" }); }
 
   retry(cx) {
     this.ended = false;
@@ -407,7 +408,7 @@ export default class IosSim extends View {
     await this.sock?.write(bye).catch(() => {});
   }
 
-  // In the side panel, Close is the panel's tab close (the tab bar keeps the helper until the panel hides).
+  // In the side panel, Close is the panel's tab close, which the header does (it keeps the helper until the panel hides).
   hide() {
     const id = this.id();
     if (inPanel(layout(), id)) return setShared("panel.ask", { op: "close", id, at: Date.now() });
@@ -443,11 +444,11 @@ export default class IosSim extends View {
   /** What goes into the agent's prompt. */
   prompt() {
     const d = this.device();
-    const lines = [`Simulator: ${oneLine(d?.name) || "?"}, ${oneLine(d?.runtime) || "?"}`];
+    const lines = [`Simulator: ${oneLine(d?.name) || "?"}, ${oneLine(d?.runtime) || "?"}`], unit = android(d) ? "px" : "pt";
     this.picks.forEach(({ el, note }, i) => {
       const id = el.id ? ` (${oneLine(el.id)})` : "";
       const [x, y, w, h] = (el.frame ?? []).map(Math.round);
-      lines.push(`${i + 1}. ${oneLine(el.type)} "${oneLine(el.label)}"${id}`, `   frame ${x},${y} ${w}×${h} pt`);
+      lines.push(`${i + 1}. ${oneLine(el.type)} "${oneLine(el.label)}"${id}`, `   frame ${x},${y} ${w}×${h} ${unit}`);
       const text = oneLine(note.value());
       if (text) lines.push(`   note: ${text}`);
       if (el.imagePath) lines.push(`   image: ${oneLine(el.imagePath)}`);
@@ -489,7 +490,7 @@ export default class IosSim extends View {
       if (e.key === "escape") msg = { op: "button", name: "back" };
       else if (ANDROID_KEYS.includes(e.key)) msg = { op: "key", name: e.key };
       else if (text) msg = { op: "text", text };
-      if (!msg || !this.live()) return;
+      if (!msg || !this.live() || this.annotating) return; // as on iOS: annotating, keys don't reach the app
       cx.stop_propagation();
       return this.send(msg);
     }
@@ -560,15 +561,15 @@ export default class IosSim extends View {
       .when(Boolean(d), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.muted).child(d.runtime)))
       .child(div().flex_1())
       .child(svg(ICON("chevron")).size(12).flex_none().text_color(t.muted));
-    // Android: Home and Back (Esc); rotate and annotate are iOS only. In the side panel its tab's × closes it.
+    // Android adds Back (Esc). In the side panel its tab's × closes it.
     const ios = !android(d), panel = inPanel(layout(), this.id());
     return h_flex().id("ios-sim-toolbar").flex_none().h(TOOLBAR).px(8).w_full().items_center().gap(2)
       .on_size_change((size, cx) => { this.bar = size.height; this.schedule(cx); })
       .child(picker)
       .child(this.tool(t, "ios-sim-home", "home", "Home  ⌘⇧H", live, false, () => this.press("home")))
       .when(!ios, (el) => el.child(this.tool(t, "ios-sim-back", "back", "Back  Esc", live, false, () => this.press("back"))))
-      .when(ios, (el) => el.child(this.tool(t, "ios-sim-rotate", "rotate", "Rotate  ⌘→", live, false, () => this.rotate()))
-        .child(this.tool(t, "ios-sim-annotate", "annotate", this.annotating ? "Annotate  Esc to stop" : "Annotate", live, this.annotating, () => this.toggleAnnotate())))
+      .child(this.tool(t, "ios-sim-rotate", "rotate", "Rotate  ⌘→", live, false, () => this.rotate()))
+      .child(this.tool(t, "ios-sim-annotate", "annotate", this.annotating ? "Annotate  Esc to stop" : "Annotate", live, this.annotating, () => this.toggleAnnotate()))
       .when(!panel, (el) => el.child(div().w(1).h(18).mx(2).flex_none().bg(t.border))
         .child(this.tool(t, "ios-sim-close", "close", "Close", true, false, () => this.hide())));
   }

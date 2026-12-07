@@ -1,0 +1,2 @@
+{ "place": "none", "title": "Browser", "overlay": { "kind": "popup", "width": 2, "height": 2 },
+  "palette": [{ "title": "Show or hide the Browser panel", "command": "mod.open", "args": { "name": "panel-browser" }, "words": "web localhost preview" }] }

@@ -29,23 +29,19 @@ through Atelier's MCP tools while you watch.
 ./install.sh atelier
 ```
 
-It installs the `atelier` and `tabs-atelier` mods, builds `atelier-web` into `<home>/bin`, copies the server, canvas
-UI and runtime into `<home>/atelier`, and adds the `atelier` layout if you don't have one. Run it again after a
-`git pull` to update.
+It installs the `atelier` mod, builds `atelier-web` into `<home>/bin`, copies the server, canvas UI and runtime into
+`<home>/atelier`, and adds an Atelier tab to your layout's side panel (see
+[One side panel](../README.md#one-side-panel)). Run it again after a `git pull` to update.
 
 ## Open it
 
-- Switch to the layout: `herdr-app do layout.switch '{"name":"atelier"}'`, or pick **atelier** in Herdr's layouts.
-  Its tab bar has an **Atelier** pill at the top right, beside Files and Changes.
+- Press ⇧⌘A, or pick Atelier in the side panel's + menu. While Atelier shows, the canvas takes the room and the chat
+  narrows to a column.
 - In the panel, **Open a canvas** and pick the canvas folder.
 - A board that uses a design system reads it from `<canvas>/ds/<namespace>/`; a canvas without one falls back to
   `<home>/data/atelier/ds/`.
 
-To keep your own layout and add the pill to it instead, give its tab bar block `"content": {"mod": "tabs-atelier",
-"props": {"start": "none"}}` and add `{"id": "atelier", "type": "block", "content": {"mod": "atelier"}}` to its
-`panel-body` stack. `start: "none"` keeps spaces from opening on Atelier until you pick it.
-
-Closing the side panel ends what Atelier runs: `atelier-web` quits, and `atelierd` and its thumbnail Chrome leave
+Hiding the side panel ends what Atelier runs: `atelier-web` quits, and `atelierd` and its thumbnail Chrome leave
 within about a minute of their last use (a popped-out canvas stays). Opening the panel starts them again, and so does an
 agent's next Atelier tool call.
 
@@ -65,7 +61,7 @@ Undo with `node atelier/bin/atelier-register.mjs uninstall --real`.
 
 ## Remove
 
-Delete `<home>/mods/atelier`, `<home>/mods/tabs-atelier`, `<home>/layouts/atelier.json`, `<home>/atelier`,
+Delete `<home>/mods/atelier`, the `atelier` block in your layouts' `panel-body`, `<home>/atelier`,
 `<home>/bin/atelier-web` and, with your settings and comments' state, `<home>/data/atelier`.
 
 ## Trade-offs

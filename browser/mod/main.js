@@ -13,7 +13,7 @@ const BAR = 36;
 const STRIP = 30; // the tab strip under the toolbar
 const CHROME = BAR + STRIP;
 const DIALOG = "herdr-browser.dialog"; // set by the import dialog while it is open (see browser-import)
-// Set by the tab bar when the person closes the side panel. A hidden copy stays alive and gets no close(), so this is
+// Set by the side panel's header (panel-header) when the person hides the panel. A hidden copy stays alive and gets no close(), so this is
 // what ends the helper (every tab, agents’ too); drawing again, or an agent’s next tool call, starts it.
 const CLOSED = "panel.closed";
 // Herdr binds cmd-t/cmd-w to its own tabs. Deeper key contexts win, so these reach the panel first.
@@ -42,10 +42,9 @@ const panelLeft = () => {
   return Boolean(body?.children?.some((c) => c.id === "browser") && (body.active !== "browser" || findNode(root, "panel")?.hidden));
 };
 
-// Each layout docks the panel with its own margins: remember the last measured ones per layout (named by its tab
-// bar's mod), so a panel opened from a key or a link shows the page before the pointer has crossed it.
-const tabsMod = (n) => (n?.id === "tabs" && n.content?.mod) || (n?.children ?? []).map(tabsMod).find(Boolean);
-const gapsKey = () => `gaps:${tabsMod(layout()) ?? "?"}`;
+// Each layout docks the panel with its own margins: remember the last measured ones per layout, so a panel opened from
+// a key or a link shows the page before the pointer has crossed it.
+const gapsKey = () => `gaps:${shared("layout") ?? "?"}`;
 
 // A picked element is page text: paste it by itself only where an agent reads it. A shell without bracketed paste
 // would run its lines.

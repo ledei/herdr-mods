@@ -4,7 +4,7 @@ Mods for [Herdr](https://github.com/herdrdev/herdr-app) that install into the st
 
 | Mod | What it does |
 |---|---|
-| [ios-sim](ios-sim/README.md) | A live iOS Simulator or Android emulator in the side panel, with touch, keys, hardware buttons, rotation and an annotate mode (iOS) that turns picked screen elements into a prompt for your coding agent. |
+| [ios-sim](ios-sim/README.md) | A live iOS Simulator or Android emulator in the side panel, with touch, keys, hardware buttons, rotation and an annotate mode (iOS) that turns picked screen elements into a prompt for your coding agent, and `herdr-simulator`: a CLI and MCP server for AI agents to see and drive simulators and emulators. |
 | [browser](browser/README.md) | A browser panel with a real native WebKit view docked in the Herdr window: tabs, element select that copies XML for your coding agent, tools for AI agents to drive their own tabs, and Chrome sign-in import. |
 | [atelier](atelier/README.md) | Live design canvases (Claude Design `.dc.html` boards) in a side panel: pan and zoom, pinned comments your agent answers, Play to click through a board as a prototype, variants, and MCP tools so Claude Code, Codex and opencode edit the canvas while you watch. |
 
@@ -29,20 +29,24 @@ Or install by hand, below.
 
 ## One side panel
 
-Every `./install.sh <mod>` also installs the shared side panel: a layout, **Herdr mods**
-(`herdr-mods`), where Files, Changes, Browser, Atelier and Simulator open as tabs in one panel on the right, like
-Claude Desktop's. Your old layouts (browser, atelier, ios-sim) stay as they are; switch when you
-like, in Settings > Look or with `herdr-app do layout.switch --name herdr-mods`.
+The mods are an extension of your own layout, not layouts of their own: every `./install.sh <mod>` adds Browser,
+Atelier and Simulator (the ones you installed) as tabs in your layout's side panel, beside Files and Changes, like
+Claude Desktop's.
 
-- The button at the right of the top bar, or ⌘., shows or hides the panel. Files and Changes stay
-  as pills beside it: a click opens one in the panel, a second click hides the panel.
-- The panel's + adds Browser, Atelier or Simulator (only installed ones are listed); × closes the shown tab.
-  Each space remembers its own tabs.
-- ⇧⌘B opens Browser, ⇧⌘A Atelier, ⇧⌘S Simulator. The installer adds these keys to your `keys.json` under
-  `layout:herdr-mods` and asks before it takes a key you already use (it keeps a backup).
-- The installer never replaces a layout, so a `herdr-mods` layout installed before the Simulator tab
-  has none. To get it, delete `<home>/layouts/herdr-mods.json` (and any changes you made to it) and run
-  `./install.sh panel` again.
+- **Herdr's own layout (Herdr)** can't be changed, so the installer copies it to **Herdr + mods**
+  (`herdr-mods-main`) and adds the panel there; pick it in Settings > Look. Each run copies Herdr's layout again, so
+  the copy follows Herdr updates; your clicks on it (sizes, what shows) are kept.
+- **Your own layouts** that have a side panel (a `panel` node with a `panel-body` stack, as Herdr's has) get the
+  tabs added in place. A layout without one is left alone, and the installer says so.
+- The panel's header shows the panels open in this space, a + to add one and a button that hides the panel. Each space
+  remembers its own tabs; your layout's tab bar remembers which one shows.
+- ⇧⌘B opens Browser, ⇧⌘A Atelier, ⇧⌘S Simulator; ⌘. shows or hides the panel. The command palette has the same. The
+  installer adds these keys to your `keys.json` and asks before it takes a key you already use.
+- With the `usage-limits` mod installed, Herdr + mods also gets its bar at the bottom.
+- Browser's terminal links (Cmd-click on a localhost link) are turned on in each layout it joins.
+- Every file the installer changes is backed up first in `<home>/backups/herdr-mods-<time>/`; a second run changes
+  nothing. The layouts older versions installed (atelier, browser, ios-sim, herdr-mods) are removed when they are the
+  ones herdr-mods shipped (backed up too).
 
 `./install.sh panel` installs or updates only the panel.
 
@@ -68,11 +72,11 @@ cd herdr-mods
 
 `install.sh <mod> [--home DIR]` installs into your Herdr home: `--home`, else `$HERDR_APP_HOME`,
 else `~/.config/herdr-app`. It copies the mod into `<home>/mods/<mod>`. For ios-sim it also
-builds the `herdr-sim` helper and installs it in `<home>/bin`, and adds the `ios-sim` layout to
-`<home>/layouts`. For browser it installs three mods, builds `herdr-web` (needs `swiftc`) and, if Rust is installed, `herdr-browser`. A layout you already have is never replaced (the script says what it
-skipped), and none of your files are deleted. Run it again after a `git pull` to update: it
-overwrites the installed mod's files, and names each one that differed, so keep your own
-changes to a mod elsewhere.
+builds the `herdr-sim` helper and installs it in `<home>/bin` with, when Node 20 or later is on your PATH,
+`herdr-android` and `herdr-simulator` (the agent tools). For browser it installs two mods, builds `herdr-web` (needs
+`swiftc`) and, if Rust is installed, `herdr-browser`. Then it adds the mod to your layouts' side panel (see One side
+panel). Run it again after a `git pull` to update: it overwrites the installed mod's files, and names each one that
+differed, so keep your own changes to a mod elsewhere.
 
 Then see the mod's README ([ios-sim](ios-sim/README.md), [browser](browser/README.md), [atelier](atelier/README.md)) for how to open and use it.
 
@@ -83,7 +87,7 @@ borderless window, kept over an empty area the mod draws. That costs a few thing
 
 - Herdr's menus, dialogs and toasts draw under the simulator screen where they overlap it.
 - Switching to Herdr from another app can show the screen a frame late (a brief flash).
-- Docked only: the block sits on the right edge of the window. Floating windows and panes inside
+- Docked only: the simulator sits in the side panel, at the right edge of the window. Floating windows and panes inside
   tabs aren't supported.
 - The helper uses private macOS and Xcode frameworks (CoreSimulator through
   FBSimulatorControl). An Xcode update can break it until you reinstall.

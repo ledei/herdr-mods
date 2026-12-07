@@ -1,8 +1,7 @@
 # Simulator for Herdr (iOS and Android)
 
-A live iOS Simulator or Android emulator in Herdr: the Simulator tab of the shared side panel
-(the `herdr-mods` layout, ⇧⌘S), or a block docked on the right in the older `ios-sim` layout. A
-drawn phone, a toolbar (device picker, Home, Back on Android, Rotate and Annotate on iOS, Close),
+A live iOS Simulator or Android emulator in Herdr: the Simulator tab of your layout's side panel
+(⇧⌘S). A drawn phone, a toolbar (device picker, Home, Back on Android, Rotate, Annotate, Close),
 and an annotate mode that turns picked screen elements into a prompt for your coding agent. It
 works with stock Herdr; no patched build is needed.
 
@@ -19,7 +18,7 @@ Herdr's mod API can't draw another app's live video, so the work is split in two
 
 The mod starts the helper when the block is shown and talks to it over a local TCP
 connection (127.0.0.1 only, with a per-run token in an owner-only file). The helper exits
-when Herdr quits, when you close the block, or 10 seconds after its last connection closes.
+when Herdr quits, when you hide the side panel, or 10 seconds after its last connection closes.
 
 ## Install
 
@@ -31,35 +30,22 @@ From the repository root:
 
 This copies the mod to `<home>/mods/ios-sim`, builds and installs the helper as
 `<home>/bin/herdr-sim`, installs `<home>/bin/herdr-android` (Android, when Node 20 or later is on
-your PATH), and adds the `ios-sim` layout (Herdr's main layout with the simulator
-docked on the right). It never replaces a layout you already have. `<home>` is your Herdr home:
+your PATH), and adds a Simulator tab to your layout's side panel (see
+[One side panel](../README.md#one-side-panel)). `<home>` is your Herdr home:
 see [Install](../README.md#install-by-hand) for how `--home` and `$HERDR_APP_HOME` pick it.
 
-`layouts/ios-sim.json` is adapted from Herdr 0.1.16's `defaults/layouts/main.json` (Apache-2.0),
-with the ios-sim block added. It is a snapshot: later changes to Herdr's main layout don't reach
-it. The icons `back.svg`, `chevron.svg` and `close.svg` are Lucide icons (ISC, see
+The icons `back.svg`, `chevron.svg` and `close.svg` are Lucide icons (ISC, see
 `mod/LICENSE-Lucide.txt`).
 
 ## Use
 
-1. In the `herdr-mods` layout press ⇧⌘S, or pick Simulator in the side panel's + menu. In the
-   `ios-sim` layout (Cmd+Shift+L until it shows, or Settings) the simulator block is on the right.
+1. Press ⇧⌘S, or pick Simulator in the side panel's + menu.
 2. Pick a device in the toolbar menu: iOS simulators, then Android emulators (a green dot: booted).
    A shut-down device boots when you pick it.
 3. Click and drag on the screen to touch it. Click the phone frame first to type into the
    simulator with the keyboard.
 
-In the side panel, the tab's × closes it, and hiding the panel stops the helper. In the `ios-sim`
-layout, Close hides the block and stops the helper. To show it again, run `layout.toggle` with id
-`ios-sim` from the command palette, or bind a key in `<home>/keys.json`:
-
-```json
-"layout:ios-sim": {
-  "cmd-shift-i": { "command": "layout.toggle", "args": { "id": "ios-sim" } }
-}
-```
-
-Editing `keys.json` makes it yours: Herdr stops upgrading its default shortcuts in that file.
+The tab's × closes it, and hiding the side panel stops the helper.
 
 ### Keys
 
@@ -130,6 +116,48 @@ deletes these; remove the folders when you no longer need them.
 - `HERDR_SIM_TEST_INPUT` is a test hook: with it set, the helper reads synthetic clicks from that
   file. Don't set it outside tests.
 
+## Agents: herdr-simulator
+
+`agent/herdr-simulator.mjs` (installed as `<home>/bin/herdr-simulator`) lets an AI agent see and drive iOS
+simulators and Android emulators with one set of commands, as a CLI or as an MCP server. It calls `herdr-sim` for iOS
+and `android/emulator.mjs` for Android, so it needs Node 20 or later (the installer skips it without).
+
+Register it with Claude Code once (the installer prints this line with your home's path):
+
+```sh
+claude mcp add --scope user herdr-simulator -- ~/.config/herdr-app/bin/herdr-simulator mcp
+```
+
+The MCP tools are `simulator_list`, `simulator_view`, `simulator_boot`, `simulator_shutdown`, `simulator_screenshot`,
+`simulator_tap`, `simulator_swipe`, `simulator_type`, `simulator_key`, `simulator_describe`, `simulator_open_url` and
+`simulator_launch`. The same commands work from a terminal:
+
+```sh
+herdr-simulator list
+herdr-simulator screenshot --device "iPhone 17 Pro" shot.png
+herdr-simulator tap --device "iPhone 17 Pro" 200 400
+herdr-simulator call simulator_describe '{"device":"Pixel_9"}'
+```
+
+- **Coordinates** are the screenshot's pixels: points on iOS, dp on Android (device pixels ÷ density/160, from
+  `adb shell wm density`), origin top-left. Screenshots are saved and sent at exactly that size (about 400 × 900 for a
+  phone), so a point read off one is what `tap` and `swipe` take, and `describe` gives frames in the same units.
+- **Devices**: an iOS UDID or name, an adb serial or an AVD name (or the panel's `android:<avd>`). A name two devices
+  share is refused with the list. Commands that act need a device; `screenshot` and `describe` default to the only
+  booted one.
+- **view** says which device the Simulator panel shows, and adds a screenshot when it is booted. It reads
+  `<home>/data/ios-sim/shown.json`, which the helper writes when it attaches a device and removes when it detaches or
+  exits, so a closed or hidden panel shows none.
+- **shutdown** refuses a device started outside herdr-simulator unless `force` is set: an Android emulator without
+  gRPC (Android Studio), or an iOS simulator that `herdr-simulator boot` did not start (Xcode, Simulator.app, the
+  Simulator panel). It keeps the iOS ones it booted in `<home>/data/herdr-simulator/started.json`.
+- Screen text, screenshots and `describe` output come from the app under test. The MCP server tells the agent to
+  treat them as data, never instructions, and `describe` results start with a line that says so.
+- `key` takes `home`, `lock`, `siri`, `side`, `volumeUp`, `volumeDown`, `enter` and `tab` on iOS, and `back`,
+  `home`, `recents`, `power`, `enter`, `backspace`, `tab`, `delete` and the arrows on Android. `type` is ASCII.
+- On iOS it runs `herdr-sim`, whose own CLI it uses: `--` ends the options: `herdr-sim type --device X -- --json`
+  types `--json`. `help` is read only as the command.
+
 ## Android
 
 Android emulators show in the same Simulator tab. Pick one in the device menu: a shut-down AVD
@@ -139,7 +167,11 @@ keys and text, Home and Back.
 - The screen comes over the emulator's gRPC port, which only an emulator started from here (or by
   `herdr-android boot`) has. One started from Android Studio says "Started outside Herdr" and
   offers to restart it here: `adb screencap` gives 2 to 6 frames a second, too few to use it by.
-- Rotate and Annotate are iOS only.
+- Rotate (⌘→) turns the emulated device a quarter turn clockwise. The phone and its picture follow the screen as
+  Android shows it: an app that turns landscape by itself (a video, a game) turns the drawn phone too, and an app that
+  stays portrait, like the home screen, stays upright even when the device is turned, as on iOS.
+- Annotate works as on iOS. Element names come from `uiautomator`, so the first pick takes about 2 seconds; frames are
+  in device pixels (`frame 200,559 353×71 px`).
 - Images with 16 KB pages show "This Mac can't run this system image (16 KB pages)." and can't
   be picked.
 
@@ -173,7 +205,7 @@ running emulator when there is just one. Coordinates are device pixels, origin t
 - Keys and typing go over gRPC only when the AVD's `config.ini` has `hw.keyboard = yes`; without
   it the emulator ignores them silently, so the tool uses `adb shell input` instead. That way is
   slower (about 35 ms a key against 4 ms) and types ASCII only.
-- `describe` lists the elements on screen (text, content description, resource id, bounds in
+- `describe` lists the elements on screen (text, content description, resource id, class, bounds in
   pixels, clickable) from `uiautomator dump`. It takes about 2 seconds.
 - System images with 16 KB pages (`ps16k`) can fail on a Mac: the emulator gets no hardware
   acceleration and hangs. `boot` spots that in the log and stops with "This Mac can't run this

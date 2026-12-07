@@ -1,0 +1,2 @@
+{ "place": "none", "title": "Side panel", "overlay": { "kind": "popup", "width": 2, "height": 2 },
+  "palette": [{ "title": "Show or hide the side panel", "command": "mod.open", "args": { "name": "panel-toggle" }, "words": "panel" }] }

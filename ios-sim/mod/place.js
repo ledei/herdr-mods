@@ -1,6 +1,6 @@
 // Where the simulator block is, from the shown layout tree (layout()): no mod API gives an element's position without a
-// pointer event, and the helper's window covers the screen area. Works for the block in the shared side panel
-// (herdr-mods layout: panel > panel-body stack) and at the right of the old ios-sim layout's root row.
+// pointer event, and the helper's window covers the screen area. Works for the block in a layout's side panel
+// (panel > panel-body stack, under its header) and for a block at the right of the root row.
 // From atelier/mod/native.js placement(), plus the left edge for tooWide. No imports: tested in node.
 // shortcut: dividers count only on the left (tooWide), as the old ios-sim math did; a sibling sized by weight on the
 // top or right makes the edge unknown, and the screen then stays hidden.
@@ -35,7 +35,13 @@ export function placement(tree, id) {
   };
   for (let i = 0; i < path.length - 1; i++) {
     const parent = path[i], child = path[i + 1], kids = parent.children, at = kids.indexOf(child);
-    if (parent.type === "stack") { if ((parent.active ?? kids[0]?.id) !== child.id) shown = false; continue; }
+    if (parent.type === "stack") {
+      if ((parent.active ?? kids[0]?.id) !== child.id) shown = false;
+      // A header mod (the side panel's tabs) sits above the shown child; the built-in "tabs" strip's height isn't known.
+      const h = parent.header;
+      if (h) top = top !== null && typeof h.height === "number" ? top + h.height : null;
+      continue;
+    }
     const p = pad(parent.padding), gap = parent.gap ?? 0;
     top = add(top, p.t, parent.type === "column" ? kids.slice(0, at) : [], gap);
     right = add(right, p.r, parent.type === "row" ? kids.slice(at + 1) : [], gap);

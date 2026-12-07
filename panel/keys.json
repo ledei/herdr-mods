@@ -1,8 +1,8 @@
 {
-  "layout:herdr-mods": {
-    "cmd-.": "herdr-mods-tabs.panel",
-    "cmd-shift-b": "herdr-mods-tabs.browser",
-    "cmd-shift-a": "herdr-mods-tabs.atelier",
-    "cmd-shift-s": "herdr-mods-tabs.simulator"
+  "global": {
+    "cmd-.": "mod.open:panel-toggle",
+    "cmd-shift-b": "mod.open:panel-browser",
+    "cmd-shift-a": "mod.open:panel-atelier",
+    "cmd-shift-s": "mod.open:panel-simulator"
   }
 }

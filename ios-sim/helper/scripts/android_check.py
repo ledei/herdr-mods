@@ -2,8 +2,9 @@
 Usage: python3 -I android_check.py <herdr-sim> <overlay_host binary> <emulator serial> [evidence dir]
 herdr-sim must have herdr-android beside it (./install.sh ios-sim into a test home), and the emulator must have been
 started with gRPC (herdr-android boot <avd>). Input reaches the panel only through the HERDR_SIM_TEST_INPUT hook; where a
-touch lands on the device is read back with `adb shell getevent`. Prints PASS/FAIL lines and measurements;
-exit status = failures."""
+touch lands on the device is read back with `adb shell getevent`, and in landscape by what the tap opens (Settings'
+search). Rotation and annotate drive the device's Settings app and turn the device (and lock and free its auto-rotate):
+use a scratch emulator. Prints PASS/FAIL lines and measurements; exit status = failures."""
 import json, os, re, socket, subprocess, sys, tempfile, threading, time
 
 binary, hostbin, serial = sys.argv[1:4]
@@ -97,9 +98,13 @@ def panel():
 
 
 t0 = time.time()
-send({"op": "attach", "udid": "android:test", "android": serial})
+send({"op": "attach", "udid": "android:test", "android": serial, "name": "Scratch phone"})
 att = wait("attached", 15)
 check("attach", att and att["udid"] == "android:test" and att["width"] > 0 and att["scale"] == 1, f"{att}")
+shown = os.path.join(tmp, "shown.json")  # beside the port file: what the panel shows, for agents
+sj = until(lambda: os.path.exists(shown) and json.load(open(shown)), 2)
+check("shown-json-on-attach", sj and {k: sj[k] for k in ("platform", "device", "serial", "name")} == {"platform": "android", "device": "android:test", "serial": serial, "name": "Scratch phone"}
+      and sj["at"] > 0 and os.stat(shown).st_mode & 0o777 == 0o600, f"{sj}")
 dev_w, dev_h = att["width"], att["height"]
 p = until(panel, 5)
 first = log(r"test frame (\d+)x(\d+)")
@@ -107,6 +112,7 @@ check("first-frame-then-panel", p and first, f"panel after {(time.time() - t0) *
 # The stream is asked at the panel's pixel size: the device's aspect fitted into 320 x 700 points, times the backing scale.
 fw, fh = int(first[0].group(1)), int(first[0].group(2))
 k = min(W / dev_w, H / dev_h)
+scale = round(fw / (dev_w * k))  # the panel's backing scale: the stream is asked in its pixels
 check("stream-at-panel-size", abs(fh / fw - dev_h / dev_w) < 0.01 and fw <= dev_w and fw >= W * k * 0.9 * 1, f"{fw}x{fh} for {dev_w}x{dev_h}")
 subprocess.run(["screencapture", "-x", "-l", str(p["id"]), os.path.join(out, "panel.png")])
 with open(os.path.join(out, "device.png"), "wb") as f:
@@ -173,9 +179,148 @@ check("shown-again", until(panel, 2) and until(lambda: len(log(r"test frame")) >
 
 # A narrower panel: once its size holds, the stream comes again at the new size.
 send({"op": "edges", "tag": "a", "seq": int(time.time() * 1e5), "left": [1, -240], "top": [0, TOP], "right": [1, 0], "bottom": [0, TOP + H], "radius": 16, "vw": hw, "vh": hh})
-want = round(dev_w * min(240 / dev_w, H / dev_h))
+want = round(dev_w * min(240 / dev_w, H / dev_h) * scale)
 resized = until(lambda: [m for m in log(r"test frame (\d+)x\d+") if abs(int(m.group(1)) - want) <= 2], 3)
-check("resize-restarts-stream", resized, f"want ~{want} px wide (x backing scale 1)")
+check("resize-restarts-stream", resized, f"want ~{want} px wide (backing scale {scale})")
+
+# ---- rotation: the panel shows the screen upright (the display's rotation), whatever turn the frames come with ----
+def sh(*a):
+    return subprocess.run([adb, "-s", serial, *a], capture_output=True, text=True).stdout
+
+
+def resumed():
+    m = re.search(r"topResumedActivity=\S+ \S+ (\S+)", sh("shell", "dumpsys", "activity", "activities"))
+    return m.group(1) if m else ""
+
+
+def place(pw, ph):  # what the mod does when the rotation event comes: edges for the turned phone's screen
+    send({"op": "edges", "tag": "a", "seq": int(time.time() * 1e5), "left": [1, -pw], "top": [0, TOP], "right": [1, 0], "bottom": [0, TOP + ph], "radius": 16, "vw": hw, "vh": hh})
+
+
+def at(x, y, on, pw, ph):  # an on-screen device px -> panel points (the screen fitted, centred)
+    kk = min(pw / on[0], ph / on[1])
+    return (pw - on[0] * kk) / 2 + x * kk, (ph - on[1] * kk) / 2 + y * kk
+
+
+def search_bar():  # Settings' search bar in the display's px, from uiautomator (independent of the helper)
+    xml = sh("exec-out", "uiautomator", "dump", "/dev/tty")
+    m = re.search(r'text="Search settings"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml)
+    return [int(v) for v in m.groups()] if m else None
+
+
+def rotation_is(value, since, t=6):
+    return until(lambda: [e for when, e in events if when >= since and e.get("ev") == "rotation"][-1:] == [{"ev": "rotation", "value": value}], t)
+
+
+def frames_like(fw_, fh_, since_mark, t=4):  # a frame of about that size came after the mark
+    return until(lambda: [m for m in log(r"test frame (\d+)x(\d+)")[since_mark:] if abs(int(m.group(1)) - fw_) <= 3 and abs(int(m.group(2)) - fh_) <= 3], t)
+
+
+def shoot(name):  # a window capture right after the panel changes size can still have the old size: wait for the new one
+    for _ in range(6):
+        p = panel()
+        subprocess.run(["screencapture", "-x", "-l", str(p["id"]), os.path.join(out, name)])
+        with open(os.path.join(out, name), "rb") as f:
+            if int.from_bytes(f.read(24)[16:20], "big") == p["bounds"][2] * scale:
+                return
+        time.sleep(0.5)
+
+
+def settings_home():  # Settings' home page in front (Back closes the keyboard first, then search)
+    for _ in range(3):
+        if until(lambda: "SettingsHomepage" in resumed(), 2):
+            return True
+        sh("shell", "input", "keyevent", "4")
+    sh("shell", "am", "start", "-W", "-a", "android.settings.SETTINGS")
+    return until(lambda: "SettingsHomepage" in resumed(), 4)
+
+
+def tap_opens_search(name, on, pw, ph, shot):
+    if not settings_home():
+        return check(name, False, f"Settings' home page is not in front: {resumed()}")
+    b = until(search_bar, 6)
+    if not b:
+        return check(name, False, "no search bar in the dump")
+    x, y = at((b[0] + b[2]) / 2, (b[1] + b[3]) / 2, on, pw, ph)
+    shoot(shot)
+    inject(f"down {x:.1f} {y:.1f}", f"up {x:.1f} {y:.1f}", gap=0.05)
+    ok = until(lambda: "SearchActivity" in resumed(), 5)
+    check(name, ok, f"tapped panel ({x:.0f}, {y:.0f}) for the bar at {b}; resumed {resumed()}; panel {panel()}, shot {shot}")
+    settings_home()
+
+
+sh("shell", "cmd", "window", "user-rotation", "free")
+sh("shell", "am", "start", "-W", "-a", "android.settings.SETTINGS")
+place(W, H)
+time.sleep(1.5)
+land = (dev_h, dev_w)  # the screen shown landscape
+LW, LH = 640, round(640 * dev_w / dev_h)  # the landscape panel the mod draws
+kl = min(LW / land[0], LH / land[1]) * scale
+
+# Rotate right: the device turns clockwise; Settings follows, so the display does too (ROTATION_270).
+t = time.time(); mark = len(log(r"test frame"))
+send({"op": "rotate", "dir": "right"})
+check("rotate-right-display-follows", rotation_is("clockwise", t), f"{[e for when, e in events if when >= t]}")
+place(LW, LH)
+check("landscape-stream-at-panel-size", frames_like(round(land[0] * kl), round(land[1] * kl), mark),
+      f"want ~{round(land[0] * kl)}x{round(land[1] * kl)}, got {[m.group(0) for m in log(r'test frame \d+x\d+')][-1:]}")
+time.sleep(1)
+tap_opens_search("landscape-tap-opens-search (turned and shown clockwise)", land, LW, LH, "land-turned.png")
+
+# Rotate right again: upside down, which Settings ignores: the display stays landscape and the frames (turned 180) are
+# turned the rest of the way here.
+t = time.time(); mark = len(log(r"test frame"))
+send({"op": "rotate", "dir": "right"})
+check("upside-down-frames", frames_like(round(dev_w * kl), round(dev_h * kl), mark), f"want ~{round(dev_w * kl)}x{round(dev_h * kl)} (portrait-shaped frames)")
+time.sleep(1)
+check("upside-down-ignored-display-stays", rotation_is("clockwise", 0, 1))
+tap_opens_search("landscape-tap-opens-search (device upside down, display landscape)", land, LW, LH, "land-upside-down.png")
+
+# Two more: counterclockwise landscape, then upright again.
+t = time.time()
+send({"op": "rotate", "dir": "right"})
+check("rotate-to-counterclockwise", rotation_is("counterclockwise", t))
+t = time.time(); mark = len(log(r"test frame"))
+send({"op": "rotate", "dir": "right"})
+check("rotate-back-upright", rotation_is("upright", t))
+place(W, H)
+check("portrait-stream-again", frames_like(fw, fh, mark), f"want {fw}x{fh}")
+
+# An app forcing landscape with the device upright (here: rotation locked to 90): frames stay portrait with the
+# content sideways; the panel shows it upright, turned counterclockwise.
+t = time.time(); mark = len(log(r"test frame"))
+sh("shell", "cmd", "window", "user-rotation", "lock", "1")
+check("forced-landscape-followed", rotation_is("counterclockwise", t))
+place(LW, LH)
+check("forced-landscape-stream", frames_like(round(dev_w * kl), round(dev_h * kl), mark), f"want ~{round(dev_w * kl)}x{round(dev_h * kl)}")
+time.sleep(1)
+tap_opens_search("landscape-tap-opens-search (forced by the app)", land, LW, LH, "land-forced.png")
+
+# ---- annotate, in that forced landscape: a pick names the element under the click, in the display's px ----
+settings_home()
+send({"op": "annotate", "on": True})
+b = until(search_bar, 6)
+x, y = at((b[0] + b[2]) / 2, (b[1] + b[3]) / 2, land, LW, LH)
+t = time.time()
+inject(f"move {x:.1f} {y:.1f}")
+time.sleep(3)  # the first uiautomator dump takes ~2 s
+inject(f"down {x:.1f} {y:.1f}", f"up {x:.1f} {y:.1f}", gap=0.05)
+pick = wait("pick", 8, t)
+check("annotate-pick", pick and pick.get("label") == "Search settings" and pick.get("frame") == [b[0], b[1], b[2] - b[0], b[3] - b[1]], f"{pick} bar {b}")
+img = pick and pick.get("imagePath")
+size = None
+if img and os.path.exists(img):
+    with open(img, "rb") as f:
+        head = f.read(24)
+    size = [int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")]
+check("annotate-pick-image", size == (pick["frame"][2:] if pick else None), f"{img} {size}")
+check("annotate-taps-dont-reach-app", "SearchActivity" not in resumed(), resumed())
+shoot("annotate.png")
+send({"op": "annotate", "on": False})
+sh("shell", "cmd", "window", "user-rotation", "free")
+t = time.time()
+check("free-rotation-upright-again", rotation_is("upright", t))
+place(W, H)
 
 # Keys and Home go to the bridge; detach ends the bridge.
 send({"op": "button", "name": "home"})
@@ -187,6 +332,7 @@ send({"op": "detach"})
 time.sleep(0.5)
 bridges = subprocess.run(["pgrep", "-f", "herdr-android.mjs bridge"], capture_output=True, text=True).stdout.split()
 check("detach-ends-bridge", not bridges, f"{bridges}")
+check("shown-json-gone-on-detach", not os.path.exists(shown))
 send({"op": "quit"})
 helper.wait(5)
 check("quit-exits", helper.returncode == 0)

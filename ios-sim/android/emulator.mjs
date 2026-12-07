@@ -162,10 +162,23 @@ export function decode(buf) { // -> {fieldNo: [value...]}: varint as Number, len
 export const imageFormat = ({ format = 1, width = 0, height = 0, mmap } = {}) => Buffer.concat([
   fVar(1, format), fVar(3, width), fVar(4, height),
   mmap ? fLen(6, Buffer.concat([fVar(1, 1), fStr(2, 'file://' + mmap)])) : Buffer.alloc(0)]);
-// Image{format=1 ImageFormat, image=4, seq=5}
+// Image{format=1 ImageFormat{rotation=2 Rotation{rotation=1}}, image=4, seq=5}. rotation: how far the emulator turned
+// the picture, in quarter turns counterclockwise (the device's own turn: setPhysicalModel ROTATION).
 export const parseImage = (buf) => {
   const m = decode(buf); const f = decode(m[1]?.[0] ?? Buffer.alloc(0));
-  return { width: f[3]?.[0] ?? 0, height: f[4]?.[0] ?? 0, data: m[4]?.[0] ?? Buffer.alloc(0), seq: m[5]?.[0] ?? 0 };
+  return { width: f[3]?.[0] ?? 0, height: f[4]?.[0] ?? 0, data: m[4]?.[0] ?? Buffer.alloc(0), seq: m[5]?.[0] ?? 0,
+    rotation: f[2] ? decode(f[2][0])[1]?.[0] ?? 0 : 0 };
+};
+// PhysicalModelValue{target=1 (ROTATION=1), value=3 ParameterValue{data=1 packed floats}}: the device's turn in degrees,
+// [x, y, z]; z = 90 is a quarter turn counterclockwise (the picture's rotation 1, LANDSCAPE).
+export const rotationModel = (xyz) => {
+  const data = Buffer.alloc(12);
+  xyz.forEach((v, i) => data.writeFloatLE(v, i * 4));
+  return Buffer.concat([fVar(1, 1), fLen(3, fLen(1, data))]);
+};
+export const parseRotationModel = (buf) => {
+  const data = decode(decode(buf)[3]?.[0] ?? Buffer.alloc(0))[1]?.[0] ?? Buffer.alloc(0);
+  return [0, 1, 2].map((i) => (data.length >= i * 4 + 4 ? data.readFloatLE(i * 4) : 0));
 };
 // TouchEvent{touches=1 Touch{x=1, y=2, identifier=3, pressure=4, touch_major=5, touch_minor=6}}
 // Android reads a touch-down that carries no contact size as a stylus (Gboard then opens its handwriting sheet), and the
@@ -309,7 +322,7 @@ export async function type(d, text) {
 
 const unescape = (s) => s.replace(/&(amp|lt|gt|quot|apos|#39);/g, (_, e) => ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", '#39': "'" })[e]);
 
-// uiautomator XML -> the nodes an agent can act on: [{text, desc, id, bounds: [x1, y1, x2, y2], clickable}]
+// uiautomator XML -> the nodes an agent can act on: [{text, desc, id, type (the class's short name), bounds: [x1, y1, x2, y2], clickable}]
 export function parseUi(xml) {
   const out = [];
   for (const [, attrs] of xml.matchAll(/<node\b([^>]*?)\/?>/g)) {
@@ -320,6 +333,7 @@ export function parseUi(xml) {
     if (a.text) e.text = a.text;
     if (a['content-desc']) e.desc = a['content-desc'];
     if (a['resource-id']) e.id = a['resource-id'];
+    if (a.class) e.type = a.class.split('.').pop();
     e.bounds = (a.bounds?.match(/-?\d+/g) ?? []).map(Number);
     if (clickable) e.clickable = true;
     out.push(e);
@@ -339,6 +353,43 @@ export async function launch(d, pkg) {
   await adb(d.serial, ['shell', 'monkey', '-p', pkg, '-c', 'android.intent.category.LAUNCHER', '--pct-syskeys', '0', '1']).catch((e) => {
     throw /No activities found/.test(`${e.stdout}${e.stderr}`) ? new Error(`${pkg} has no launcher activity (is it installed?)`) : e;
   });
+}
+
+// ---- rotation and annotate (the overlay's bridge) ----
+
+// The display's rotation (quarter turns counterclockwise, Android's ROTATION_n) from `dumpsys input`; null if not there.
+export const displayRotation = (text) => { const m = /orientation=([0-3])/.exec(text); return m ? +m[1] : null; };
+
+// A point on the screen as shown upright (the display turned r quarters counterclockwise) -> the screen's own px, which
+// sendTouch takes whatever the rotation. w, h: the screen's own (unturned) size.
+export function unrotate(x, y, r, w, h) {
+  switch (r) {
+    case 1: return [w - y, x];
+    case 2: return [w - x, h - y];
+    case 3: return [y, h - x];
+    default: return [x, y];
+  }
+}
+
+// The smallest of parseUi's nodes that holds (x, y), in the display's px; null over nothing.
+export function elementAt(nodes, x, y) {
+  let best = null, area = Infinity;
+  for (const n of nodes) {
+    const [x1, y1, x2, y2] = n.bounds, a = (x2 - x1) * (y2 - y1);
+    if (x >= x1 && x < x2 && y >= y1 && y < y2 && a < area) { best = n; area = a; }
+  }
+  return best;
+}
+
+// `screencap` without -p: width, height, format (and from Android 9 a colour space) as uint32 LE, then RGBA rows, as the
+// display shows them (turned with it, unlike gRPC frames). Returns the PNG of rect [x1, y1, x2, y2], clipped to the screen.
+export function cropRaw(raw, [x1, y1, x2, y2]) {
+  const w = raw.readUInt32LE(0), h = raw.readUInt32LE(4), head = raw.length - w * h * 4;
+  const l = Math.max(0, Math.round(x1)), t = Math.max(0, Math.round(y1)), r = Math.min(w, Math.round(x2)), b = Math.min(h, Math.round(y2));
+  if (r <= l || b <= t) throw new Error('element is off screen');
+  const out = Buffer.alloc((r - l) * (b - t) * 4);
+  for (let y = t; y < b; y++) raw.copy(out, (y - t) * (r - l) * 4, head + (y * w + l) * 4, head + (y * w + r) * 4);
+  return png(r - l, b - t, out);
 }
 
 // ---- frames for an overlay ----

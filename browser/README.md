@@ -14,16 +14,14 @@ gets its own tab group; the panel shows the group of the agent in the Herdr tab 
 ./install.sh browser
 ```
 
-It installs the `browser`, `browser-import` and `tabs-browser` mods, builds `herdr-web` (needs `swiftc`,
-from Xcode or the Command Line Tools) and, if `cargo` is installed, `herdr-browser` (the agent tools and Sign-ins), then adds the
-`browser` layout. A layout you already have is kept. Open the layout, or its **Browser** pill in the
-`tabs-browser` tab bar.
+It installs the `browser` and `browser-import` mods, builds `herdr-web` (needs `swiftc`,
+from Xcode or the Command Line Tools) and, if `cargo` is installed, `herdr-browser` (the agent tools and Sign-ins), then
+adds a Browser tab to your layout's side panel (see [One side panel](../README.md#one-side-panel)).
 
 ## Use
 
-- **Open and close** with the **Browser** pill, the palette's "Toggle browser", or cmd-shift-b. For the key,
-  add `"layout:browser": { "cmd-shift-b": "tabs-browser.browser" }` to `keys.json` (see `keys.json` here). With the
-  Atelier tab bar, use `tabs-atelier.browser`. Closing the panel ends the browser and its tabs.
+- **Open and close** with ⇧⌘B, the side panel's + menu, or the palette's "Show or hide the Browser panel". Hiding the
+  side panel ends the browser and its tabs.
 - The first time in a layout, move the pointer over the page once: the mod learns where the page area is from a
   mouse event, then remembers it for that layout.
 - **Localhost links** (`localhost`, `127.0.0.1`, `0.0.0.0`, `[::1]`) that you Cmd-click in a terminal open in
