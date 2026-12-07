@@ -171,13 +171,43 @@ Run every check below for each board you change. Answer each question with pass 
 - Help: help is there when the user needs it, close to the task.
 - Pass when: no line above fails.
 
-## 4. States and worst-case data
+## 4. Fitts's Law
+- The primary action is large and sits where the thumb or pointer already is (bottom of a phone screen, next to the content it acts on).
+- Targets are at least 44 pt for touch and 24 px for a pointer, with space between neighbours.
+- Destructive actions sit away from the frequent ones, so a slip cannot hit them.
+- Pass when: the main action is the easiest target to hit, nothing is below the minimum size, and nothing destructive sits next to a frequent action.
+
+## 5. Hick's Law
+- Count the choices on each screen or step. Fewer is faster.
+- Group secondary choices, or move them behind "More", a menu or a later step.
+- Give a clear default: the likely choice is preselected or the most prominent.
+- Pass when: each screen leads with a few choices, secondary ones are grouped or tucked away, and the default is obvious.
+
+## 6. Doherty threshold
+- Every tap or click gets feedback within 400 ms (pressed state, change on screen).
+- Anything slower shows progress (spinner, skeleton, progress bar) or an optimistic state that is undone on failure.
+- Pass when: no action leaves the screen still for more than 400 ms without progress or an optimistic result.
+
+## 7. Gestalt
+- Proximity: related things sit close together; unrelated things have clear space between them.
+- Similarity: things that do the same job look alike; different jobs look different.
+- Common region: a card, panel or background groups what belongs together.
+- Pass when: you can tell what belongs together from layout alone, without reading labels.
+
+## 8. States and worst-case data
 - Show empty, loading and error. Show offline when the screen needs the network.
-- Try long text, very long names and words that do not break.
-- Try 0, 1 and many items, and huge numbers.
+- Fill each board with the worst case: long names, words and emails that do not break, one-letter names, missing fields,
+  non-Latin text and emoji.
+- Try 0, 1 and many items, and huge counts and numbers.
+- When the \`break-ui\` skill is installed, run it on the board.
 - Pass when: no state is missing and nothing overflows, clips or overlaps with the worst-case data.
 
-## 5. Accessibility
+## 9. Responsive
+- Check the board at phone, tablet and desktop widths, or at the sizes the product ships.
+- Look at each with atelier_shot; check atelier_canvas layoutIssues.
+- Pass when: at every size nothing is clipped, overlaps or scrolls sideways by accident.
+
+## 10. Accessibility
 - Text contrast is at least 4.5:1; large text and UI parts at least 3:1.
 - Touch targets are at least 44 pt on iOS and 48 dp on Android.
 - Every control has a label a screen reader can read, not only an icon.
@@ -185,23 +215,23 @@ Run every check below for each board you change. Answer each question with pass 
 - Text still fits at 200% size.
 - Pass when: every line above holds.
 
-## 6. Copy
+## 11. Copy
 - Plain and short. Use the app's own words, from the source repos.
 - Buttons say what they do ("Save changes", not "OK").
 - Pass when: every label and message is short, plain and in the app's words.
 
-## 7. Motion
+## 12. Motion
 - Animate only to explain a change: where something came from or where it went.
 - Keep it short.
 - No motion under reduced motion.
 - Pass when: every animation explains a change, and none runs under reduced motion.
 
-## 8. Design system
+## 13. Design system
 - Use only the tokens of the canvas or the source app: colours, type, spacing, radii.
 - Add no new one-off values.
 - Pass when: every colour, size and radius you added comes from a token.
 
-## 9. Check
+## 14. Check
 - Shoot each board you changed at its real phone size with atelier_shot.
 - Take a view shot with atelier_shot (view: true, with fit or area) to see it on the canvas.
 - Check that atelier_canvas layoutIssues is empty for the boards you touched.
