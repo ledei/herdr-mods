@@ -1,17 +1,15 @@
-// A browser pane. The herdr-web helper (bin/herdr-web, source in helpers/web) is the only browser: a real WebKit
-// window kept over the page area, which owns every tab, the user's and each agent's. This panel keeps the toolbar
-// and the tab strip, tells the helper where the page area is and which group of tabs to show, and talks to it
-// over a local socket (the protocol is helpers/web/PROTOCOL.md).
+// A single-tab browser pane. The herdr-web helper (bin/herdr-web, source in helpers/web) owns every WebKit tab,
+// the user's and each agent's; panel-header displays all open Browser and agent tabs in its unified strip and tells
+// this mod which tab is active via shared "panel.active". This mod renders only the single toolbar + page area.
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
-import { exec, appHome, checking, notify, nextCommand, theme, spaces, panes, shared, openOverlay, layout, window, run, focused } from "herdr";
+import { exec, appHome, checking, notify, nextCommand, theme, spaces, panes, shared, setShared, openOverlay, layout, window, run, focused } from "herdr";
 import net from "net";
 import { readFile, exists } from "fs/promises";
 
 const BAR = 36;
-const STRIP = 30; // the tab strip under the toolbar
-const CHROME = BAR + STRIP;
+const CHROME = BAR;
 const DIALOG = "herdr-browser.dialog"; // set by the import dialog while it is open (see browser-import)
 // Set by the side panel's header (panel-header) when the person hides the panel. A hidden copy stays alive and gets no close(), so this is
 // what ends the helper (every tab, agents’ too); drawing again, or an agent’s next tool call, starts it.
@@ -25,7 +23,6 @@ const KEYS_ID = JSON.stringify(BINDINGS); // part of the signature: a hot reload
 // Herdr can apply a keys.json change up to ~10 s late (its poll fallback when a file event is missed), and
 // that apply clears our bindings again: keep rebinding this long after the file changes.
 const KEYS_SETTLE = 12000;
-const MAX_TABS = 9; // the helper's limit per group
 const OPEN = "herdr-browser.open"; // {url, at}: a localhost link from a terminal (see link.js)
 
 const findNode = (n, id) => (n?.id === id ? n : (n?.children ?? []).map((c) => findNode(c, id)).find(Boolean));
@@ -59,11 +56,10 @@ const wait = (cx, ms) => new Promise((resolve) => cx.timer.after(ms, () => resol
 // The host of an http(s) URL, lowercased; "" for anything else (about:blank, data:).
 const host = (url) => (/^https?:\/\/(?:[^@/?#]*@)?(\[[^\]]*\]|[^:/?#]*)/i.exec(url ?? "")?.[1] ?? "").toLowerCase();
 
-// The shown group's tabs and the active one's live fields, from the helper's last `groups` event (which tabs
-// exist, their urls and titles) and the `tab` events (loading, back, forward). A group it doesn't list shows nothing.
-function groupView(groups, shown, live) {
+// The shown group's tabs and the selected tab's live fields, from the helper's last `groups` event and `tab` events.
+function groupView(groups, shown, live, webId) {
   const tabs = (groups?.find((g) => g.id === shown)?.tabs ?? []).map((x) => ({ id: x.id, url: x.url ?? "", title: x.title ?? "", active: Boolean(x.active) }));
-  const a = tabs.find((x) => x.active), l = (a && live.get(a.id)) || {};
+  const a = (webId ? tabs.find((x) => x.id === webId) : null) ?? tabs.find((x) => x.active), l = (a && live.get(a.id)) || {};
   return { tabs, url: a?.url ?? "", loading: Boolean(l.loading), canBack: Boolean(l.canBack), canForward: Boolean(l.canForward) };
 }
 
@@ -90,11 +86,17 @@ export default class Browser extends View {
     this.input.on("submit", (_e, cx) => this.navigate(this.input.value(), cx));
     this.input.on("focus", () => { this.editing = true; });
     // Leaving the URL bar shows the page's address again, as browsers do.
-    this.input.on("blur", () => { this.editing = false; if (this.state.url) this.input.set_value(this.state.url); });
+    this.input.on("blur", () => { this.editing = false; if (this.state.url && this.state.url !== "about:blank") this.input.set_value(this.state.url); });
     this.state = { connected: null, url: "", loading: false, canBack: false, canForward: false, selecting: false };
     this.status = "Starting browser…";
     this.nq = Promise.resolve();
     this.live = new Map(); // tab id -> { loading, canBack, canForward }, from `tab` events
+    try { this.savedUrls = JSON.parse(localStorage.getItem("browser.urls") ?? "{}") ?? {}; } catch { this.savedUrls = {}; }
+    this.lastCloseAt = 0;
+    this.createdAt = new Map();
+    this.lastPublishedTabs = "";
+    this.openedUrlAt = 0;
+    this.activePanelTab = { tab: "browser:1", group: "user", webId: "browser:1" };
     this.stopped = true; // no helper until this copy is drawn: a reload or a restart can come with the panel closed
     this.closedSeen = shared(CLOSED); // an earlier close is not news
     this.bindKeys(undefined, cx);
@@ -108,6 +110,10 @@ export default class Browser extends View {
       for (;;) { if ((await nextCommand()) === "focus") this.handle.focus(); cx.notify(); }
     });
     cx.spawn(async (cx) => this.run(cx));
+  }
+
+  saveUrls() {
+    try { localStorage.setItem("browser.urls", JSON.stringify(this.savedUrls)); } catch {}
   }
 
   // Herdr reinstalls its keys, clearing ours, whenever keys.json's mtime changes (a save without edits too) or
@@ -196,7 +202,7 @@ export default class Browser extends View {
     this.groups = undefined; // the helper's groups event, with `tab` events patched in
     this.shownGroup = "user";
     this.shownSent = null; // a new helper shows "user" until told otherwise
-    this.seeded = 0;
+    this.createdAt.clear();
     this.live.clear();
     this.stale = false;
     this.shown = false;
@@ -251,11 +257,13 @@ export default class Browser extends View {
       this.view = m.view?.on ? m.view : null; // agents see the shown tab until view.until (a pick started it)
       const ids = new Set(this.groups.flatMap((g) => (g.tabs ?? []).map((t) => t.id)));
       for (const id of this.live.keys()) if (!ids.has(id)) this.live.delete(id);
-      this.nativeState();
+      this.publishTabs();
+      this.syncPanelTabs(cx);
     } else if (m.ev === "tab") {
       if (typeof m.id !== "string") return;
       this.live.set(m.id, { loading: Boolean(m.loading), canBack: Boolean(m.canBack), canForward: Boolean(m.canForward) });
       patchTab(this.groups, m);
+      this.publishTabs();
       this.nativeState();
     } else if (m.ev === "selecting") {
       this.state = { ...this.state, selecting: Boolean(m.on), pickAgent: m.on ? m.agent ?? null : null };
@@ -282,46 +290,130 @@ export default class Browser extends View {
   // Every panel copy gets them: only the one showing the page acts, or each copy would open its own tab.
   nativeKey(m, cx) {
     if (!this.shown) return;
-    if (m.name === "newtab") this.newTab(cx);
+    if (m.name === "newtab") this.newTab();
     else if (m.name === "closetab") this.closeTab();
     else if (m.name === "focusurl") { this.editing = true; this.input.focus(); this.input.select_all?.(); }
-    else if (m.name === "selecttab") {
-      const t = this.state.tabs?.[Number(m.n) - 1];
-      if (t) this.nraw({ op: "select", id: t.id });
-    }
     cx.notify();
   }
 
   nativeState() {
-    const v = groupView(this.groups, this.shownGroup, this.live);
-    this.state = { ...this.state, connected: true, ...v, group: this.shownGroup, groups: this.groups, view: this.view };
+    const group = this.activePanelTab?.group ?? this.shownGroup;
+    const webId = this.activePanelTab?.webId;
+    const v = groupView(this.groups, group, this.live, webId);
+    this.state = { ...this.state, connected: true, ...v, group, groups: this.groups, view: this.view };
     const shownUrl = v.url && v.url !== "about:blank" ? v.url : "";
     if (!this.editing && this.input.value() !== shownUrl) this.input.set_value(shownUrl);
   }
 
-  // The helper may leave the user's group empty (the last tab closed): open a tab whenever it is, at most once a
-  // second and a half, because the groups event that shows the new tab can lag. Only a copy that drew since the last
-  // tick does it: a hidden copy keeps its timers, and two copies would open two tabs.
-  seedUser() {
-    if (!this.rendered || !this.groups || this.groups.find((g) => g.id === "user")?.tabs?.length || Date.now() - this.seeded < 1500) return;
-    this.seeded = Date.now();
-    this.nraw({ op: "tab", url: "about:blank" });
+  // Publishes user tab titles and active-tab agent browser tabs for panel-header.
+  publishTabs() {
+    if (!Array.isArray(this.groups)) return;
+    const titles = {};
+    let urlsDirty = false;
+    for (const tab of this.groups.find((g) => g.id === "user")?.tabs ?? []) {
+      titles[tab.id] = tab.title || host(tab.url) || (tab.url && tab.url !== "about:blank" ? tab.url : "") || "Browser";
+      if (tab.url && tab.url !== "about:blank" && this.savedUrls[tab.id] !== tab.url) {
+        this.savedUrls[tab.id] = tab.url;
+        urlsDirty = true;
+      }
+    }
+    if (urlsDirty) this.saveUrls();
+
+    const agents = [];
+    const activeTab = spaces().find((s) => s.active)?.tabs.find((t) => t.active);
+    if (activeTab) {
+      const here = new Set(panes().filter((p) => p.tab === activeTab.id && p.terminal).map((p) => p.terminal));
+      for (const g of this.groups) {
+        if (g.owner === "user" || !g.terminal || !here.has(g.terminal)) continue;
+        for (const tab of g.tabs ?? []) {
+          agents.push({
+            tabId: `browser-agent:${g.id}:${tab.id}`,
+            group: g.id,
+            webId: tab.id,
+            label: tab.title || host(tab.url) || g.name || "Agent",
+            agent: g.name || "agent",
+            terminal: g.terminal || "",
+          });
+        }
+      }
+    }
+    const next = { titles, agents };
+    const key = JSON.stringify(next);
+    if (key !== this.lastPublishedTabs) {
+      this.lastPublishedTabs = key;
+      setShared("browser.tabs", next);
+    }
   }
 
-  // A link from link.js: open it in the active tab when that is empty, else in a new tab. Only a copy that drew
-  // (the shown panel) takes it, and only once; a request older than 15 s is stale.
+  // Keeps herdr-web synchronized with the single tab selected in panel-header ("panel.active").
+  syncPanelTabs(cx) {
+    if (!this.nsock || !this.groups) return;
+    const act = shared("panel.active");
+    let urlsDirty = false;
+    for (const c of act?.closed ?? []) {
+      if (c.kind !== "browser" || !(c.at > this.lastCloseAt)) continue;
+      this.lastCloseAt = c.at;
+      this.nraw({ op: "close", id: c.webId || c.id });
+      if (c.id && this.savedUrls[c.id]) {
+        delete this.savedUrls[c.id];
+        urlsDirty = true;
+      }
+    }
+    if (urlsDirty) this.saveUrls();
+
+    const b = act?.browser ?? { tab: "browser:1", group: "user", webId: "browser:1" };
+    this.activePanelTab = b;
+    const grp = this.groups.find((g) => g.id === b.group);
+    const existing = grp?.tabs?.find((t) => t.id === b.webId);
+
+    if (b.group === "user") {
+      if (!existing) {
+        const now = Date.now();
+        if (now - (this.createdAt.get(b.webId) ?? 0) > 1500) {
+          this.createdAt.set(b.webId, now);
+          const reqUrl = b.openUrl?.tab === b.tab && b.openUrl.at > this.openedUrlAt ? b.openUrl.url : null;
+          if (reqUrl) this.openedUrlAt = b.openUrl.at;
+          const initUrl = reqUrl || this.savedUrls[b.tab] || "about:blank";
+          this.nraw({ op: "tab", id: b.webId, group: "user", url: initUrl });
+          if (initUrl === "about:blank" && cx) {
+            this.editing = true;
+            this.input.set_value("");
+            this.input.focus();
+          }
+        }
+      } else {
+        if (this.shownSent !== "user") {
+          this.shownSent = "user";
+          this.nraw({ op: "show", group: "user" });
+        }
+        if (!existing.active) this.nraw({ op: "select", id: b.webId });
+        if (b.openUrl?.tab === b.tab && b.openUrl.at > this.openedUrlAt) {
+          this.openedUrlAt = b.openUrl.at;
+          this.nraw({ op: "go", id: b.webId, url: b.openUrl.url });
+        }
+      }
+    } else if (existing) {
+      if (this.shownSent !== b.group) {
+        this.shownSent = b.group;
+        this.nraw({ op: "show", group: b.group });
+      }
+      if (!existing.active) this.nraw({ op: "select", id: b.webId });
+    }
+    this.nativeState();
+  }
+
+  // A link from link.js: open it in the active tab when that is empty, else open a new Browser panel tab.
   openRequested() {
     const o = shared(OPEN);
     if (!this.rendered || !this.groups || !o?.url || !(o.at > (this.openedAt ?? 0)) || Date.now() - o.at > 15000) return;
     this.openedAt = o.at;
-    const a = this.state.tabs?.find((t) => t.active), n = this.state.tabs?.length ?? 0;
-    if (!a?.url || a.url === "about:blank" || n >= MAX_TABS) this.tabOp("go", { url: o.url });
-    else this.nraw({ op: "tab", group: this.state.group, url: o.url });
+    if (!this.state.url || this.state.url === "about:blank") this.tabOp("go", { url: o.url });
+    else setShared("panel.ask", { op: "new", id: "browser", url: o.url, at: Date.now() });
   }
 
-  // An op on the active tab of the shown group; the helper reads the tab's string id.
+  // An op on the currently selected Browser panel tab; the helper reads the tab's string id.
   tabOp(op, extra) {
-    const id = this.state.tabs?.find((t) => t.active)?.id;
+    const id = this.activePanelTab?.webId ?? this.state.tabs?.find((t) => t.active)?.id;
     this.nraw({ op, ...(id ? { id } : {}), ...extra });
   }
 
@@ -385,9 +477,9 @@ export default class Browser extends View {
     // Repeated until the socket ends: a close that came while the helper was still starting reaches it too.
     if (this.stopped) { this.nraw({ op: "quit" }); this.shown = false; this.lastRect = ""; this.rendered = false; return; }
     if (!this.nsock) { this.rendered = false; return; }
-    const bg = theme().background; // before seedUser: an empty tab and the window show this until a page paints
+    const bg = theme().background; // before opening tabs: an empty tab and the window show this until a page paints
     if (bg && bg !== this.sentBg && this.nsock === this.themeSock) { this.sentBg = bg; this.nraw({ op: "theme", bg }); }
-    this.seedUser();
+    this.syncPanelTabs(cx);
     this.openRequested();
     this.watchOverlays(cx);
     if (this.dialogOpen()) {
@@ -451,40 +543,12 @@ export default class Browser extends View {
     cx.stop_propagation();
   }
 
-  // A new tab goes into the shown group, an agent's included (the helper names it). At the limit the helper
-  // refuses it, so don't clear and focus the URL bar: what's typed there would replace the active tab's page.
-  newTab(cx) {
-    if (!this.nsock || !this.groups) return;
-    if ((this.state.tabs?.length ?? 0) >= MAX_TABS) return this.showError(`At most ${MAX_TABS} tabs`, cx);
-    this.nraw({ op: "tab", group: this.state.group, url: "about:blank" });
-    this.editing = true;
-    this.input.set_value("");
-    this.input.focus();
-    cx.notify();
+  newTab() {
+    setShared("panel.ask", { op: "new", id: "browser", at: Date.now() });
   }
 
-  closeTab(id) {
-    id ??= this.state.tabs?.find((t) => t.active)?.id;
-    if (this.nsock && id != null) this.nraw({ op: "close", id });
-  }
-
-  // The group to show: an agent's whose terminal is in the herdr tab on screen (the most recently active
-  // first, as the helper orders them), else the panel's own. Null until the helper's first groups event.
-  wantedGroup() {
-    const groups = this.state.groups;
-    if (!Array.isArray(groups)) return null;
-    const tab = spaces().find((s) => s.active)?.tabs.find((t) => t.active);
-    if (!tab) return "user";
-    const here = new Set(panes().filter((p) => p.tab === tab.id && p.terminal).map((p) => p.terminal));
-    return groups.find((g) => g.owner !== "user" && g.terminal && here.has(g.terminal))?.id ?? "user";
-  }
-
-  // Runs from render: herdr re-renders on every space, tab and pane change, and only a change is sent.
-  syncShown() {
-    const want = this.wantedGroup();
-    if (!want || !this.nsock || want === this.shownSent) return;
-    this.shownSent = want;
-    this.nraw({ op: "show", group: want });
+  closeTab() {
+    setShared("panel.ask", { op: "close", id: this.activePanelTab?.tab ?? "browser:1", at: Date.now() });
   }
 
   openImport() {
@@ -509,10 +573,11 @@ export default class Browser extends View {
   }
 
   // Drawn: the run loop starts the helper, and an open panel has used up any earlier close.
-  render() { this.rendered = true; this.stopped = false; this.closedSeen = shared(CLOSED); return this.renderReal(); }
-  renderReal() {
+  render(cx) { this.rendered = true; this.stopped = false; this.closedSeen = shared(CLOSED); return this.renderReal(cx); }
+  renderReal(cx) {
     const t = theme(), s = this.state;
-    this.syncShown();
+    this.publishTabs();
+    this.syncPanelTabs(cx);
     const btn = (id, icon, enabled, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6)
       .text_color(t.dim).when(!enabled, (el) => el.opacity(0.4))
       .when(enabled, (el) => el.cursor_pointer().hover((st) => st.bg(t.hover).text_color(t.foreground)).on_click(action))
@@ -542,11 +607,11 @@ export default class Browser extends View {
       .when(Boolean(msg), (el) => el.child(div().absolute().inset_0().flex().items_center().justify_center()
         .child(div().px(12).py(6).rounded(8).bg(t.popover).border_1().border_color(t.border).text_size(12).text_color(t.muted).child(msg))));
     return v_flex().id("browser-root").size_full().key_context("HerdrBrowser")
-      .on_action("herdr_browser::new_tab", (_e, cx) => this.newTab(cx))
+      .on_action("herdr_browser::new_tab", () => this.newTab())
       .on_action("herdr_browser::close_tab", () => this.closeTab())
       .on_size_change((size, cx) => this.resized(size, cx))
       .on_mouse_move((e) => this.trackBounds(e))
-      .bg(t.background).text_color(t.foreground).child(bar).child(this.strip(t, live)).child(page);
+      .bg(t.background).text_color(t.foreground).child(bar).child(page);
   }
 
   // Agents can see this tab (the user picked something in it): until the session ends, or a click stops it.
@@ -558,38 +623,5 @@ export default class Browser extends View {
       .tooltip(`Agents can see this tab for ${mins} more minute${mins === 1 ? "" : "s"}, or until it goes to another site. Click to stop now.`)
       .on_click((_e, cx) => { this.tabOp("viewEnd"); cx.notify(); })
       .child(svg("mods/browser/eye.svg").size(12)).child("Agents see this tab");
-  }
-
-  // The shown group's tabs, like herdr's own tab bar but smaller; an agent's group starts with its label.
-  strip(t, live) {
-    const s = this.state;
-    const group = (s.groups ?? []).find((g) => g.id === s.group);
-    const agent = group && group.owner !== "user" ? [group.name || "agent", group.terminal].filter(Boolean).join(" · ") : null;
-    const tabs = live ? s.tabs ?? [] : [];
-    const item = (tab) => {
-      const show = tab.active || this.hoverTab === tab.id;
-      return h_flex().id(`btab-${tab.id}`).h(26).max_w(160).min_w(0).pl(10).pr(show ? 4 : 10).gap(4).flex_shrink_1().items_center()
-        .rounded(6).text_size(12).cursor_pointer().border_1()
-        .border_color(tab.active ? t.border : t.background).bg(tab.active ? t.raised : t.background)
-        .text_color(tab.active ? t.foreground : t.muted)
-        .when(!tab.active, (el) => el.hover((st) => st.bg(t.hover)))
-        .on_hover((on, cx) => { const next = on ? tab.id : this.hoverTab === tab.id ? null : this.hoverTab; if (next !== this.hoverTab) { this.hoverTab = next; cx.notify(); } })
-        .on_click(() => { if (!tab.active) this.nraw({ op: "select", id: tab.id }); })
-        .on_mouse_down("middle", (_e, cx) => { cx.stop_propagation(); this.closeTab(tab.id); })
-        .child(div().flex_1().min_w(0).truncate().child(tab.title || host(tab.url) || tab.url || "New tab"))
-        .when(show, (el) => el.child(div().id(`btab-x-${tab.id}`).size(18).flex_none().flex().items_center().justify_center().rounded(4)
-          .text_color(t.dim).hover((st) => st.bg(t.hover).text_color(t.foreground))
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click((_e, cx) => { cx.stop_propagation(); this.closeTab(tab.id); })
-          .child(svg("mods/browser/close.svg").size(12))));
-    };
-    return h_flex().id("strip").h(STRIP).flex_none().px(6).gap(3).items_center().min_w(0).overflow_hidden().border_b_1().border_color(t.border)
-      .when(Boolean(agent), (el) => el.child(h_flex().id("strip-agent").h(22).px(7).gap(5).flex_none().items_center().rounded(6).text_size(11.5)
-        .bg(t.selected).text_color(t.foreground).child(svg("mods/browser/agent.svg").size(12)).child(agent.length > 32 ? `${agent.slice(0, 31)}…` : agent)))
-      .children(tabs.map(item))
-      .child(div().id("btab-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim)
-        .when(live && tabs.length < MAX_TABS, (el) => el.cursor_pointer().hover((st) => st.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => this.newTab(cx)))
-        .when(!live || tabs.length >= MAX_TABS, (el) => el.opacity(0.4))
-        .child(svg("mods/browser/plus.svg").size(14)));
   }
 }

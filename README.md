@@ -39,7 +39,7 @@ Claude Desktop's.
 - **Your own layouts** that have a side panel (a `panel` node with a `panel-body` stack, as Herdr's has) get the
   tabs added in place. A layout without one is left alone, and the installer says so.
 - The panel's header shows the panels open in this space, a + to add one and a button that hides the panel. Each space
-  remembers its own tabs; your layout's tab bar remembers which one shows.
+  shares its open panel tabs, while each session (tab) remembers whether the panel is open and which tab it was viewing.
 - ⇧⌘B opens Browser, ⇧⌘A Atelier, ⇧⌘S Simulator; ⌘. shows or hides the panel. The command palette has the same. The
   installer adds these keys to your `keys.json` and asks before it takes a key you already use.
 - With the `usage-limits` mod installed, Herdr + mods also gets its bar at the bottom.

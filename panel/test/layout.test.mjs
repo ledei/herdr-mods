@@ -131,3 +131,10 @@ test("cli: copies main, patches the personal layouts, removes our old ones (not 
   assert.equal(fs.readFileSync(office, "utf8"), minified);
   fs.rmSync(h, { recursive: true });
 });
+
+test("uses sheet-tabs-mods when installed and keeps sheet-tabs otherwise", () => {
+  const withMods = patch(copyOf(MAIN, "main"), [...ALL, "sheet-tabs-mods"]).tree;
+  assert.equal(find(withMods, "tabs").content.mod, "sheet-tabs-mods");
+  const withoutMods = patch(copyOf(MAIN, "main"), ALL).tree;
+  assert.equal(find(withoutMods, "tabs").content.mod, "sheet-tabs");
+});

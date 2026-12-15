@@ -47,6 +47,10 @@ export function patch(tree, installed) {
       if ((row.size?.px ?? 28) < 28) row.size = { ...row.size, px: 28 };
     } else notes.push("no work-bottom or status row: no usage-limits bar");
   }
+  if (installed.includes("sheet-tabs-mods")) {
+    const tabs = find(t, "tabs");
+    if (tabs?.content?.mod === "sheet-tabs") tabs.content = { ...tabs.content, mod: "sheet-tabs-mods" };
+  }
   return { tree: t, notes };
 }
 
