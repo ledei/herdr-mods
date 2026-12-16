@@ -138,3 +138,109 @@ test("uses sheet-tabs-mods when installed and keeps sheet-tabs otherwise", () =>
   const withoutMods = patch(copyOf(MAIN, "main"), ALL).tree;
   assert.equal(find(withoutMods, "tabs").content.mod, "sheet-tabs");
 });
+
+test("patch preserves herdr-chat slots alongside herdr-mods panel slots across repeated runs", () => {
+  const tree = copyOf(MAIN, "main");
+  tree.terminal_menu = "chat-menu";
+  tree.link_handlers = ["chat-links"];
+  tree.floating = [
+    { id: "new-chat", content: { mod: "new-chat" } },
+    { id: "new-chat-commands", edge: "bottom", align: "start", content: { mod: "new-chat", props: { role: "commands" } } },
+  ];
+  const agents = find(tree, "agents");
+  const chatSideContent = {
+    mod: "chat-side",
+    props: { part: "agents", replaces: { mod: "sheet-side", props: { part: "agents" } } },
+  };
+  agents.content = structuredClone(chatSideContent);
+  find(tree, "panel-body").children.push({ id: "chat", type: "block", content: { mod: "chat" } });
+
+  const installed = [...ALL, "sheet-tabs-mods"];
+  const once = patch(tree, installed).tree;
+  const twice = patch(once, installed).tree;
+
+  assert.deepEqual(twice, once, "repeated patch() is idempotent");
+  assert.equal(once.terminal_menu, "chat-menu");
+  assert.deepEqual(once.link_handlers, ["chat-links", "browser"]);
+  assert.deepEqual(once.floating, tree.floating);
+  assert.deepEqual(find(once, "agents").content, chatSideContent);
+  assert.deepEqual(find(once, "chat").content, { mod: "chat" });
+  assert.deepEqual(
+    find(once, "panel-body").children.map((c) => c.id),
+    ["files", "changes", "chat", "browser", "atelier", "simulator"],
+  );
+  assert.deepEqual(find(once, "panel-body").header, HEADER);
+  assert.equal(find(once, "panel").max, 2400);
+  assert.equal(find(once, "tabs").content.mod, "sheet-tabs-mods");
+  assert.deepEqual(
+    find(once, "work-bottom").children,
+    [{ id: "usage-limits", type: "block", content: { mod: "usage-limits" }, size: { weight: 1 }, min: 130 }],
+  );
+
+  // Also preserves chat-agents + chat-* menu + custom chat tabs block without clobbering.
+  const personalChat = structuredClone(PERSONAL);
+  personalChat.terminal_menu = "chat-custom-menu";
+  find(personalChat, "sidebar-lists").children.push({
+    id: "agents",
+    type: "block",
+    content: { mod: "chat-agents", props: { replaces: { mod: "agents" } } },
+  });
+  find(personalChat, "tabs").content = { mod: "chat", props: { view: "tabs" } };
+  const patchedPersonal = patch(personalChat, installed).tree;
+  assert.equal(patchedPersonal.terminal_menu, "chat-custom-menu");
+  assert.deepEqual(find(patchedPersonal, "agents").content, { mod: "chat-agents", props: { replaces: { mod: "agents" } } });
+  assert.deepEqual(find(patchedPersonal, "tabs").content, { mod: "chat", props: { view: "tabs" } });
+  assert.deepEqual(patch(patchedPersonal, installed).tree, patchedPersonal);
+});
+
+test("ours never misclassifies a layout containing herdr-chat as an obsolete herdr-mods layout", () => {
+  const variants = [
+    { id: "root", terminal_menu: "chat-menu", children: [{ id: "tabs", content: { mod: "tabs-browser" } }] },
+    { id: "root", floating: [{ id: "new-chat", content: { mod: "new-chat" } }], children: [{ id: "tabs", content: { mod: "tabs-atelier" } }] },
+    { id: "root", children: [{ id: "tabs", content: { mod: "herdr-mods-tabs" } }, { id: "agents", content: { mod: "chat-side", props: { part: "agents" } } }] },
+    { id: "root", children: [{ id: "tabs", content: { mod: "tabs-browser" } }, { id: "agents", content: { mod: "chat-agents" } }] },
+    { id: "root", children: [{ id: "tabs", content: { mod: "tabs-browser" } }, { id: "pane", content: { mod: "chat" } }] },
+  ];
+  for (const tree of variants) {
+    assert.equal(ours(tree, false), false);
+    assert.equal(ours(tree, true), false);
+  }
+});
+
+test("cli preserves herdr-chat slots in herdr-mods-main and avoids removing old layouts with herdr-chat", () => {
+  const h = home();
+  for (const m of ["ios-sim", "usage-limits", "sheet-tabs-mods"]) {
+    fs.mkdirSync(path.join(h, "mods", m), { recursive: true });
+    fs.writeFileSync(path.join(h, "mods", m, "mod.json"), "{}");
+  }
+  // Seed an existing herdr-mods-main layout already patched by herdr-chat, plus an old browser layout with herdr-chat.
+  const chatMain = patch(copyOf(MAIN, "main"), ["browser", "atelier", "ios-sim", "usage-limits", "sheet-tabs-mods"]).tree;
+  chatMain.terminal_menu = "chat-menu";
+  chatMain.link_handlers = ["chat-links", "browser"];
+  chatMain.floating = [
+    { id: "new-chat", content: { mod: "new-chat" } },
+    { id: "new-chat-commands", edge: "bottom", align: "start", content: { mod: "new-chat", props: { role: "commands" } } },
+  ];
+  find(chatMain, "agents").content = {
+    mod: "chat-side",
+    props: { part: "agents", replaces: { mod: "sheet-side", props: { part: "agents" } } },
+  };
+  find(chatMain, "panel-body").children.push({ id: "chat-pane", type: "block", content: { mod: "chat" } });
+  fs.writeFileSync(path.join(h, "layouts/herdr-mods-main.json"), JSON.stringify(chatMain, null, 2) + "\n");
+  fs.writeFileSync(path.join(h, "layouts/browser.json"), JSON.stringify({
+    id: "root",
+    terminal_menu: "chat-menu",
+    children: [{ id: "tabs", content: { mod: "tabs-browser" } }],
+  }));
+
+  const out = cli(h);
+  assert.match(out, /herdr-mods-main: up to date/);
+  const after = JSON.parse(fs.readFileSync(path.join(h, "layouts/herdr-mods-main.json"), "utf8"));
+  assert.deepEqual(after, chatMain);
+  assert.ok(fs.existsSync(path.join(h, "layouts/browser.json")), "browser.json with herdr-chat is preserved");
+
+  const again = cli(h);
+  assert.match(again, /herdr-mods-main: up to date/);
+  assert.doesNotMatch(again, /Backups/);
+  fs.rmSync(h, { recursive: true });
+});

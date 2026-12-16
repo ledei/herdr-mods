@@ -66,9 +66,59 @@ export function copyOf(tree, name) {
   return { ...structuredClone(tree), title };
 }
 
+const isChatMod = (mod) => mod === "chat" || mod === "new-chat" || (typeof mod === "string" && mod.startsWith("chat-"));
+const isChatNode = (n) => isChatMod(n?.content?.mod) || ["new-chat", "new-chat-commands", "chat-side", "chat-menu", "chat-agents"].includes(n?.id);
+const usesChat = (n) => isChatNode(n) || (n?.children ?? []).some(usesChat);
+const hasChat = (tree) => Boolean(
+  tree && (
+    (typeof tree.terminal_menu === "string" && tree.terminal_menu.startsWith("chat-")) ||
+    (Array.isArray(tree.floating) && tree.floating.some(usesChat)) ||
+    usesChat(tree)
+  )
+);
+
+/** Preserves herdr-chat slots and non-conflicting link handlers from an existing copy onto a regenerated layout. */
+function preserveChat(target, source) {
+  if (!source) return target;
+  if (typeof source.terminal_menu === "string" && source.terminal_menu.startsWith("chat-")) {
+    target.terminal_menu = source.terminal_menu;
+  }
+  if (Array.isArray(source.floating)) {
+    const chatFloats = source.floating.filter(usesChat);
+    if (chatFloats.length) {
+      const cur = target.floating ?? [];
+      const seenIds = new Set(cur.map((f) => f?.id).filter(Boolean));
+      target.floating = [...cur, ...chatFloats.filter((f) => !f?.id || !seenIds.has(f.id)).map((f) => structuredClone(f))];
+    }
+  }
+  if (Array.isArray(source.link_handlers)) {
+    const cur = target.link_handlers ?? [];
+    const extra = source.link_handlers.filter((h) => h !== "browser" && !cur.includes(h));
+    if (extra.length) target.link_handlers = [...extra, ...cur];
+  }
+  const copyChatNodes = (srcNode) => {
+    if (!srcNode || typeof srcNode !== "object") return;
+    if (isChatNode(srcNode) && srcNode.id && srcNode.content !== undefined) {
+      const dst = find(target, srcNode.id);
+      if (dst) dst.content = structuredClone(srcNode.content);
+    }
+    for (const c of srcNode.children ?? []) {
+      if (isChatNode(c) && srcNode.id) {
+        const dstParent = find(target, srcNode.id);
+        if (dstParent && Array.isArray(dstParent.children) && !(c.id && find(target, c.id))) {
+          dstParent.children.push(structuredClone(c));
+        }
+      }
+      copyChatNodes(c);
+    }
+  };
+  copyChatNodes(source);
+  return target;
+}
+
 /** Whether an old herdr-mods layout is ours to remove: it uses a tab bar we no longer ship, or `known` (its content is
- *  a version this repository shipped). */
-export const ours = (tree, known) => known || OLD_BARS.some((m) => uses(tree, m));
+ *  a version this repository shipped). Never removes layouts containing herdr-chat slots. */
+export const ours = (tree, known) => !hasChat(tree) && (known || OLD_BARS.some((m) => uses(tree, m)));
 
 const read = (f) => { try { return fs.readFileSync(f, "utf8"); } catch { return null; } };
 const json = (s) => { try { return JSON.parse(s); } catch { return null; } };
@@ -113,7 +163,11 @@ function main([home, repo]) {
   for (const name of copies) {
     const tree = json(read(path.join(dir, `${name}.json`)));
     if (!tree || (name !== "main" && !hasPanel(tree))) continue;
-    write(`herdr-mods-${name}`, patch(copyOf(tree, name), installed).tree, `a copy of Herdr's ${name} with the side panel (pick "${copyOf(tree, name).title}" in Settings > Look)`);
+    const copyName = `herdr-mods-${name}`;
+    const copy = copyOf(tree, name);
+    const existing = json(read(path.join(dir, `${copyName}.json`)));
+    const next = preserveChat(patch(copy, installed).tree, existing);
+    write(copyName, next, `a copy of Herdr's ${name} with the side panel (pick "${copy.title}" in Settings > Look)`);
   }
 
   for (const name of old) {
