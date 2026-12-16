@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// atelier-register: installs or removes Atelier's agent side for Claude Code, Codex and opencode (plus a local Ollama
-// agent in opencode). File edits only, never the agents' own CLIs, since those write to the real configs.
-//   node atelier-register.mjs install|uninstall [--only claude,codex,opencode] [--no-ollama] [--json] [--real]
-//     [--home <ATELIER_HOME>] [--claude-dir <dir>] [--codex-home <dir>] [--opencode-dir <dir>]
-// Dirs come from the flags, else $ATELIER_HOME, $CLAUDE_CONFIG_DIR, $CODEX_HOME, $OPENCODE_CONFIG_DIR. A dir left unset
-// means the real default (~/.config/herdr-app/data/atelier, ~/.claude + ~/.claude.json, ~/.codex, ~/.config/opencode),
-// and any real path is refused before anything is written unless --real is passed.
+// atelier-register: installs or removes Atelier's agent side for Claude Code, Codex, opencode (plus a local Ollama
+// agent in opencode) and Antigravity (agy). File edits only, never the agents' own CLIs, since those write to the real configs.
+//   node atelier-register.mjs install|uninstall [--only claude,codex,opencode,agy] [--no-ollama] [--json] [--real]
+//     [--home <ATELIER_HOME>] [--claude-dir <dir>] [--codex-home <dir>] [--opencode-dir <dir>] [--gemini-dir <dir>]
+// Dirs come from the flags, else $ATELIER_HOME, $CLAUDE_CONFIG_DIR, $CODEX_HOME, $OPENCODE_CONFIG_DIR, $GEMINI_CONFIG_DIR.
+// A dir left unset means the real default (~/.config/herdr-app/data/atelier, ~/.claude + ~/.claude.json, ~/.codex,
+// ~/.config/opencode, ~/.gemini), and any real path is refused before anything is written unless --real is passed.
 //   Claude Code  <claude-dir>/.claude.json mcpServers.atelier (real: ~/.claude.json); <claude-dir>/settings.json
 //                hooks.UserPromptSubmit and hooks.PostToolUse (matcher Write|Edit|MultiEdit) running bin/atelier-hook.mjs,
 //                marked by "#atelier-hook" at the end of its command; <claude-dir>/skills/atelier/ (SKILL.md plus the
@@ -35,7 +35,7 @@ const MARK = '.atelier-owned', HOOK_TAG = '#atelier-hook', AGENTS_TAG = '<!-- at
 const LITE = 'atelier-lite', AGENT = 'atelier-local', LITE_TOOLS = 'atelier-lite_*', MODEL = 'qwen2.5:7b';
 
 const usage = (why) => {
-  console.error(`${why ? why + '\n' : ''}usage: atelier-register.mjs install|uninstall [--only claude,codex,opencode] [--no-ollama] [--json] [--real]\n  [--home <dir>] [--claude-dir <dir>] [--codex-home <dir>] [--opencode-dir <dir>]`);
+  console.error(`${why ? why + '\n' : ''}usage: atelier-register.mjs install|uninstall [--only claude,codex,opencode,agy] [--no-ollama] [--json] [--real]\n  [--home <dir>] [--claude-dir <dir>] [--codex-home <dir>] [--opencode-dir <dir>] [--gemini-dir <dir>]`);
   process.exit(2);
 };
 let opts, positionals;
@@ -43,15 +43,13 @@ try {
   ({ values: opts, positionals } = parseArgs({
     allowPositionals: true,
     options: {
-      home: { type: 'string' }, 'claude-dir': { type: 'string' }, 'codex-home': { type: 'string' }, 'opencode-dir': { type: 'string' },
+      home: { type: 'string' }, 'claude-dir': { type: 'string' }, 'codex-home': { type: 'string' }, 'opencode-dir': { type: 'string' }, 'gemini-dir': { type: 'string' },
       only: { type: 'string' }, 'no-ollama': { type: 'boolean' }, real: { type: 'boolean' }, json: { type: 'boolean' },
     },
   }));
 } catch (e) { usage(e.message); }
 const ACTION = positionals[0];
 if (!['install', 'uninstall'].includes(ACTION)) usage();
-const TARGETS = (opts.only ?? 'claude,codex,opencode').split(',').map((s) => s.trim()).filter(Boolean);
-if (!TARGETS.length || TARGETS.some((t) => !['claude', 'codex', 'opencode'].includes(t))) usage('--only takes claude, codex and opencode');
 
 // ---- where ----
 
@@ -63,6 +61,13 @@ const claudeSet = pick('claude-dir', 'CLAUDE_CONFIG_DIR');
 const CLAUDE = claudeSet ? { dir: path.resolve(claudeSet), mcpFile: path.join(path.resolve(claudeSet), '.claude.json') } : { dir: path.join(HOMEDIR, '.claude'), mcpFile: path.join(HOMEDIR, '.claude.json') };
 const CODEX = path.resolve(pick('codex-home', 'CODEX_HOME') || path.join(HOMEDIR, '.codex'));
 const OPENCODE = path.resolve(pick('opencode-dir', 'OPENCODE_CONFIG_DIR') || path.join(HOMEDIR, '.config', 'opencode'));
+const geminiSet = pick('gemini-dir', 'GEMINI_CONFIG_DIR');
+const GEMINI = path.resolve(geminiSet || path.join(HOMEDIR, '.gemini'));
+
+const agyPresent = Boolean(geminiSet) || (Boolean(opts.real) && (fs.existsSync(path.join(GEMINI, 'config')) || fs.existsSync(GEMINI)));
+const defaultTargets = agyPresent ? 'claude,codex,opencode,agy' : 'claude,codex,opencode';
+const TARGETS = (opts.only ?? defaultTargets).split(',').map((s) => s.trim()).filter(Boolean);
+if (!TARGETS.length || TARGETS.some((t) => !['claude', 'codex', 'opencode', 'agy'].includes(t))) usage('--only takes claude, codex, opencode and agy');
 
 /** The realpath of p, or of its nearest existing parent with the rest appended (so links into ~/.claude count). */
 function realish(p) {
@@ -73,14 +78,20 @@ function realish(p) {
     rest.push(path.basename(cur));
   }
 }
-const REAL = ['.claude', '.claude.json', '.codex', '.config/opencode', '.config/herdr-app', '.agents'].map((r) => realish(path.join(HOMEDIR, r)));
+const REAL = ['.claude', '.claude.json', '.codex', '.config/opencode', '.config/herdr-app', '.agents', '.gemini'].map((r) => realish(path.join(HOMEDIR, r)));
 const isReal = (p) => { const r = realish(p); return REAL.some((x) => r === x || r.startsWith(x + path.sep)); };
 
 // Refused before anything is created or locked.
-const touched = [HOME, ...(TARGETS.includes('claude') ? [CLAUDE.dir, CLAUDE.mcpFile] : []), ...(TARGETS.includes('codex') ? [CODEX] : []), ...(TARGETS.includes('opencode') ? [OPENCODE] : [])];
+const touched = [
+  HOME,
+  ...(TARGETS.includes('claude') ? [CLAUDE.dir, CLAUDE.mcpFile] : []),
+  ...(TARGETS.includes('codex') ? [CODEX] : []),
+  ...(TARGETS.includes('opencode') ? [OPENCODE] : []),
+  ...(TARGETS.includes('agy') ? [GEMINI] : []),
+];
 const real = touched.filter(isReal);
 if (real.length && !opts.real) {
-  console.error(`Refusing to write to real agent configs without --real: ${[...new Set(real)].join(', ')}\nPass explicit dirs (--home, --claude-dir, --codex-home, --opencode-dir or their env vars).`);
+  console.error(`Refusing to write to real agent configs without --real: ${[...new Set(real)].join(', ')}\nPass explicit dirs (--home, --claude-dir, --codex-home, --opencode-dir, --gemini-dir or their env vars).`);
   process.exit(2);
 }
 
@@ -329,6 +340,22 @@ function opencode(state) {
   return { config: cfg, skill: uninstallSkill(OPENCODE) };
 }
 
+// ---- Antigravity (agy) ----
+
+const AGY_MCP_ENTRY = { command: NODE, args: [MCP], env: ENV };
+
+function agy(state) {
+  const mcpFile = path.join(GEMINI, 'config', 'mcp_config.json');
+  if (ACTION === 'install') {
+    return {
+      mcp: apply(mcpFile, jsonEdit((o) => { if (!same(o.mcpServers?.atelier, AGY_MCP_ENTRY)) setIn(o, 'mcpServers', 'atelier', AGY_MCP_ENTRY); }), state),
+    };
+  }
+  return {
+    mcp: unapply(mcpFile, jsonEdit((o) => dropIn(o, 'mcpServers', 'atelier')), state, emptyJson),
+  };
+}
+
 // ---- run ----
 
 /** O_EXCL lock; one older than 5 min is a crashed run's and is taken over. */
@@ -347,7 +374,7 @@ const result = {};
 try {
   let state = { files: {}, dirs: [] };
   try { state = { files: {}, dirs: [], ...JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) }; } catch { /* first run */ }
-  const run = { claude, codex, opencode };
+  const run = { claude, codex, opencode, agy };
   for (const t of TARGETS) {
     try { result[t] = run[t](state); } catch (e) { result[t] = { failed: e.message }; code = 1; log(`${ACTION} ${t} failed: ${e.message}`); }
   }
