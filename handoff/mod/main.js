@@ -1,13 +1,17 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { appHome, checking, closeOverlay, exec, focused, home, knownAgents, notify, openOverlay, panes, props, run, setShared, shared, spaces, terminals, theme } from "herdr";
+import { appHome, checking, closeOverlay, exec, focused, hc, home, knownAgents, notify, openOverlay, panes, props, readTextFile, run, setShared, shared, spaces, terminals, theme } from "herdr";
 
 const MODES = ["reviewer", "worktree", "split"];
 const PARTNERS = [["codex-coworker", "Codex"], ["agy-coworker", "Antigravity"], ["claude-coworker", "Claude"]];
+const CHAT_TARGETS = [["agy", "Chat → Antigravity", "agy"], ["codex", "Chat → Codex", "codex"], ["claude", "Chat → Claude", "claude"]];
 const STAGE_TTL_MS = 10 * 60 * 1000;
 const CHAT_PROVIDERS = new Set(["pi", "claude", "codex", "agy", "omp", "devin"]);
+const TUI_AGENTS = { pi: "pi", claude: "claude", "claude-code": "claude", codex: "codex", agy: "agy", antigravity: "agy", omp: "omp", "oh-my-pi": "omp", devin: "devin" };
 const hexId = (n) => Array.from({ length: n }, () => Math.floor(Math.random() * 16).toString(16)).join("");
-function resolveChatProvider(term, data) {
+function resolveChatProvider(term, data, chosen) {
+  const override = typeof chosen === "string" ? chosen.toLowerCase() : (chosen?.key || "").toLowerCase();
+  if (CHAT_PROVIDERS.has(override)) return override;
   const raw = (data?.provider || term?.agent || term?.program?.key || "").toLowerCase();
   if (CHAT_PROVIDERS.has(raw)) return raw;
   if (raw.includes("antigravity")) return "agy";
@@ -43,9 +47,30 @@ export default class HandoffMenu extends View {
     return { foc, term, folder, machine: space?.machine ?? null, kids, all };
   }
 
-  async findSessionRef(term, folder) {
+  async resolveSessionRef(term, folder) {
     const labeled = term?.labels?.["revive.transcript"] || term?.labels?.["revive.session"];
-    if (labeled) return labeled;
+    if (labeled) return { ref: labeled, cwd: folder };
+    const agentKey = [term?.program?.key, term?.app, term?.status?.app, term?.agent]
+      .map((a) => TUI_AGENTS[String(a || "").toLowerCase()]).find(Boolean);
+    if (term?.address && agentKey) {
+      try {
+        const cfgText = await readTextFile(`${appHome()}/mods/chat/config.json`);
+        const cfg = JSON.parse(cfgText || "{}");
+        const g = await hc(["get", term.address, "--json"]);
+        if (cfg.host && g.code === 0) {
+          const info = JSON.parse(g.stdout);
+          const tuiCwd = info.foreground?.cwd || folder;
+          const terminal = { pid: info.pid, argv: info.argv, foreground: info.foreground && { pid: info.foreground.pid, argv: info.foreground.argv } };
+          const args = ["tui-session", "--provider", agentKey, "--terminal", JSON.stringify(terminal), "--cwd", tuiCwd];
+          const [cmd, rest] = /\.mjs$/.test(cfg.host) ? [cfg.node || "node", [cfg.host, ...args]] : [cfg.host, args];
+          const r = await exec(cmd, rest);
+          if (r.code === 0) {
+            const found = JSON.parse(r.stdout);
+            if (found?.session) return { ref: found.session, cwd: tuiCwd };
+          }
+        }
+      } catch {}
+    }
     const ag = (term?.agent || term?.program?.key || "").toLowerCase();
     const slug = folder.replace(/[^A-Za-z0-9]/g, "-");
     let cmd = 'ls -t "$1/.claude/projects/$2"/*.jsonl 2>/dev/null | head -n 1';
@@ -56,8 +81,12 @@ export default class HandoffMenu extends View {
     }
     try {
       const r = await exec("sh", ["-c", cmd, "sh", home(), slug]);
-      return r.code === 0 ? r.stdout.trim() : "";
-    } catch { return ""; }
+      return { ref: r.code === 0 ? r.stdout.trim() : "", cwd: folder };
+    } catch { return { ref: "", cwd: folder }; }
+  }
+
+  async findSessionRef(term, folder) {
+    return (await this.resolveSessionRef(term, folder)).ref;
   }
 
   handoff(cx, kind, agent) {
@@ -68,15 +97,16 @@ export default class HandoffMenu extends View {
     cx.spawn(async (cx) => {
       let closed = false;
       try {
-        const ref = await this.findSessionRef(term, folder);
-        if (!ref) { notify({ title: "No session transcript found", body: folder, level: "warning" }); return; }
-        const args = [ref, "--cwd", folder, "--json", ...(term?.address ? ["--parent", term.address] : [])];
+        const { ref, cwd } = await this.resolveSessionRef(term, folder);
+        if (!ref) { notify({ title: "No session transcript found", body: cwd, level: "warning" }); return; }
+        const args = [ref, "--cwd", cwd, "--json", ...(term?.address ? ["--parent", term.address] : [])];
         const res = await exec(`${appHome()}/bin/herdr-handoff`, args);
         if (res.code !== 0) { notify({ title: "Handoff failed", body: res.stderr || res.stdout, level: "error" }); return; }
         const data = JSON.parse(res.stdout);
+        const targetFolder = typeof data.cwd === "string" && data.cwd ? data.cwd : cwd;
         if (kind === "agent") {
           const argv = agent.key === "codex" && !agent.run.includes("--no-daemon") ? [...agent.run, "--no-daemon"] : agent.run;
-          run("tab.new", { space: foc?.space, folder, argv, task: data.checkpoint });
+          run("tab.new", { space: foc?.space, folder: targetFolder, argv, task: data.checkpoint });
         } else if (kind === "chat") {
           cx.write_to_clipboard(data.checkpoint);
           const chat = `c-${hexId(8)}`;
@@ -88,14 +118,14 @@ export default class HandoffMenu extends View {
             ...pending.slice(-15),
             { id: `handoff-${now}-${hexId(6)}`, chat, source: "handoff", text: data.checkpoint, images: [], focus: true, at: now },
           ]);
-          const targetProvider = resolveChatProvider(term, data);
+          const targetProvider = resolveChatProvider(term, data, agent);
           run("tab.new", {
             ...(foc?.space ? { space: foc.space } : {}),
             name: targetProvider,
             mod: "chat",
-            props: { chat, provider: targetProvider, ...(folder ? { cwd: folder } : {}) },
+            props: { chat, provider: targetProvider, ...(targetFolder ? { cwd: targetFolder } : {}) },
           });
-          notify({ title: "Opened herdr-chat with checkpoint", body: data.transcriptPath, level: "success" });
+          notify({ title: `Opened herdr-chat (${targetProvider}) with checkpoint`, body: data.transcriptPath, level: "success" });
         } else {
           cx.write_to_clipboard(data.checkpoint);
           notify({ title: "Checkpoint copied", body: data.transcriptPath, level: "success" });
@@ -146,6 +176,7 @@ export default class HandoffMenu extends View {
         .child(div().px(8).pt(2).text_size(11).text_color(t.dim).child("Hand off to…"))
         .children(this.agents.map((a) => row(`ho-${a.key}`, agentIcon(a, t.foreground), a.name, a.key === "codex" ? "--no-daemon" : "", (cx) => this.handoff(cx, "agent", a))))
         .child(row("ho-chat", svg("icons/agent.svg").size(13).text_color(t.muted), "Fresh herdr-chat tab", "send", (cx) => this.handoff(cx, "chat")))
+        .children(CHAT_TARGETS.map(([id, label, hint]) => row(`ho-chat-${id}`, svg("icons/agent.svg").size(13).text_color(t.muted), label, hint, (cx) => this.handoff(cx, "chat", id))))
         .child(row("ho-copy", svg("icons/shell.svg").size(13).text_color(t.muted), "Copy checkpoint", "clip", (cx) => this.handoff(cx, "copy")))
         .child(div().h(1).mx(4).my(3).bg(t.border))
         .child(h_flex().px(8).py(2).gap(4).items_center().child(div().flex_1().text_size(11).text_color(t.dim).child("Spawn Co-Worker…")).children(MODES.map((m) => pill(`m-${m}`, m, this.mode === m, (cx) => { this.mode = m; cx.notify(); }))))

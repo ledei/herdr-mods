@@ -12,6 +12,9 @@ const mockState = {
   notifications: [],
   execCalls: [],
   execResult: { code: 0, stdout: "{}", stderr: "" },
+  execImpl: null,
+  hcImpl: async () => ({ code: 1, stdout: "", stderr: "" }),
+  readTextFileImpl: async () => null,
   overlay: "ov-handoff",
   clipboard: null,
 };
@@ -32,7 +35,9 @@ export const notify = (n) => { env.notifications.push(n); return "n1"; };
 export const checking = () => true;
 export const appHome = () => "/tmp/herdr-app";
 export const home = () => "/tmp/home";
-export const exec = async (cmd, args, opts) => { env.execCalls.push({ cmd, args, opts }); return env.execResult; };
+export const hc = async (...a) => env.hcImpl(...a);
+export const readTextFile = async (p) => env.readTextFileImpl(p);
+export const exec = async (cmd, args, opts) => { env.execCalls.push({ cmd, args, opts }); return env.execImpl ? env.execImpl(cmd, args, opts) : env.execResult; };
 export const theme = () => ({ foreground: "#eee", muted: "#888", border: "#333", selected: "#222", hover: "#222", popover: "#222", dim: "#666", surface: "#111" });
 export const props = () => ({ overlay: env.overlay });
 export const openOverlay = () => "ov1";
@@ -75,6 +80,9 @@ function resetEnv() {
   mockState.runs = [];
   mockState.notifications = [];
   mockState.execCalls = [];
+  mockState.execImpl = null;
+  mockState.hcImpl = async () => ({ code: 1, stdout: "", stderr: "" });
+  mockState.readTextFileImpl = async () => null;
   mockState.clipboard = null;
   mockState.closedOverlay = null;
   mockState.spaces = [{ id: "sp1", active: true, folder: "/repo/proj" }];
@@ -192,4 +200,57 @@ test("handoff kind === 'agent' opens tab.new with agent argv (adding --no-daemon
     },
   ]);
   assert.equal(mockState.closedOverlay, "ov-handoff");
+});
+
+test("handoff kind === 'chat' with explicit target provider overrides source provider and resolves tui-session cwd", async () => {
+  resetEnv();
+  mockState.terminals = [{ address: "t1p", agent: "claude-code", cwd: "/repo", labels: {} }];
+  mockState.focused = { space: "sp1", terminal: "t1p", cwd: "/repo" };
+  mockState.readTextFileImpl = async () => JSON.stringify({ host: "/app/bin/herdr-chat-host" });
+  mockState.hcImpl = async () => ({
+    code: 0,
+    stdout: JSON.stringify({ pid: 100, argv: ["/bin/zsh"], foreground: { pid: 200, argv: ["claude"], cwd: "/repo/subproj" } }),
+    stderr: "",
+  });
+  mockState.execImpl = async (cmd, args) => {
+    if (args[0] === "tui-session") {
+      return { code: 0, stdout: JSON.stringify({ pid: 200, group: null, session: "/tmp/claude-s9.jsonl" }), stderr: "" };
+    }
+    return {
+      code: 0,
+      stdout: JSON.stringify({
+        id: "s9",
+        provider: "claude",
+        cwd: "/repo/subproj",
+        transcriptPath: "/tmp/state/s9.md",
+        checkpoint: "<conversation-checkpoint>from-t1p</conversation-checkpoint>",
+      }),
+      stderr: "",
+    };
+  };
+
+  const { cx, done } = makeCx();
+  const menu = new HandoffMenu();
+  menu.init({}, cx);
+  menu.handoff(cx, "chat", "agy");
+  await done;
+
+  assert.equal(mockState.execCalls[0].cmd, "/app/bin/herdr-chat-host");
+  assert.equal(mockState.execCalls[0].args[0], "tui-session");
+  assert.equal(mockState.execCalls[1].args[0], "/tmp/claude-s9.jsonl");
+  assert.deepEqual(mockState.runs, [
+    {
+      name: "tab.new",
+      args: {
+        space: "sp1",
+        name: "agy",
+        mod: "chat",
+        props: {
+          chat: mockState.shared.get("herdr-chat.stage")[0].chat,
+          provider: "agy",
+          cwd: "/repo/subproj",
+        },
+      },
+    },
+  ]);
 });
