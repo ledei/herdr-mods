@@ -375,6 +375,79 @@ process.stdout.write('<atelier-view-context canvas="demo">{"page":"main"}</ateli
     const bad = runNode(HOOK_BIN, [], { env, input: '{bad json' });
     assert.equal(bad.status, 0);
     assert.deepEqual(JSON.parse(bad.stdout), {});
+
+    // 8. Partial output preserved when one child finishes fast and another times out (and handles immediate exit EPIPE safely)
+    fs.writeFileSync(
+      browserBin,
+      '#!/bin/sh\necho \'<browser-view-context>{"url":"http://localhost:4000"}</browser-view-context>\'\n',
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(atelierHook, 'setTimeout(() => {}, 1000);\n');
+    const partialRes = runNode(HOOK_BIN, [], {
+      env,
+      input: JSON.stringify({ conversationId: 'conv-4', invocationNum: 0, initialNumSteps: 0, cwd: tmp, lastUserInput: 'partial' }),
+    });
+    assert.equal(partialRes.status, 0);
+    const partialJson = JSON.parse(partialRes.stdout);
+    assert.equal(partialJson.injectSteps?.length, 1);
+    assert.match(partialJson.injectSteps[0].systemMessage.systemMessage, /http:\/\/localhost:4000/);
+
+    // 9. Prefers installed $appHome/atelier/bin/atelier-hook.mjs when present and ATELIER_HOOK_PATH is unset
+    const installedAppHome = path.join(tmp, 'installed-app');
+    const installedAtelierHook = path.join(installedAppHome, 'atelier', 'bin', 'atelier-hook.mjs');
+    fs.mkdirSync(path.dirname(installedAtelierHook), { recursive: true });
+    fs.writeFileSync(
+      installedAtelierHook,
+      'process.stdout.write(\'<atelier-view-context canvas="installed">{"ok":true}</atelier-view-context>\\n\');\n',
+    );
+    const installedEnv = {
+      HERDR_HANDOFF_STATE_DIR: stateDir,
+      HERDR_APP_HOME: installedAppHome,
+      HERDR_BROWSER_BIN: path.join(tmp, 'missing-browser'),
+    };
+    const installedHookRes = runNode(HOOK_BIN, [], {
+      env: installedEnv,
+      input: JSON.stringify({ conversationId: 'conv-5', invocationNum: 0, initialNumSteps: 0, cwd: tmp, lastUserInput: 'installed' }),
+    });
+    assert.equal(installedHookRes.status, 0);
+    const installedHookJson = JSON.parse(installedHookRes.stdout);
+    assert.match(installedHookJson.injectSteps?.[0]?.systemMessage?.systemMessage || '', /canvas="installed"/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('setup-agents prefers installed $appHome paths for atelier-mcp.mjs and agy-preinvocation-hook.mjs when present', () => {
+  const tmp = mkTmp();
+  try {
+    const appHome = path.join(tmp, 'herdr-app');
+    const installedMcp = path.join(appHome, 'atelier', 'bin', 'atelier-mcp.mjs');
+    const installedHook = path.join(appHome, 'bin', 'agy-preinvocation-hook.mjs');
+    fs.mkdirSync(path.dirname(installedMcp), { recursive: true });
+    fs.mkdirSync(path.dirname(installedHook), { recursive: true });
+    fs.writeFileSync(installedMcp, '// installed mcp\n');
+    fs.writeFileSync(installedHook, '// installed hook\n');
+
+    const claudeDir = path.join(tmp, 'claude');
+    const geminiDir = path.join(tmp, 'gemini');
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.mkdirSync(path.join(geminiDir, 'config'), { recursive: true });
+
+    const r = runNode(SETUP_BIN, [
+      'install',
+      '--only', 'claude,agy',
+      '--app-home', appHome,
+      '--claude-dir', claudeDir,
+      '--gemini-dir', geminiDir,
+      '--json',
+    ]);
+    assert.equal(r.status, 0, r.stderr);
+
+    const claudeMcp = JSON.parse(fs.readFileSync(path.join(claudeDir, '.claude.json'), 'utf8'));
+    assert.deepEqual(claudeMcp.mcpServers.atelier.args, [installedMcp]);
+
+    const agyHooks = JSON.parse(fs.readFileSync(path.join(geminiDir, 'config', 'hooks.json'), 'utf8'));
+    assert.ok(agyHooks['herdr-mods-context'].PreInvocation[0].command.includes(installedHook));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import {
   buildCoworkBrief,
   formatCheckpoint,
+  getHcSubAgents,
   normalizeTemplateName,
   parseSessionFile,
   redactSecrets,
@@ -328,4 +329,133 @@ test("CLI --brief --dry-run runs end-to-end with zero side effects", () => {
     assert.match(out, /\[REDACTED:anthropic_key\]/);
     assert.ok(existsSync(path.join(stateDir, "mini.md")));
   });
+});
+
+test("parseSessionFile sanitizes traversal IDs, enforces 0o700/0o600 permissions, and resolveSessionInput rejects traversal IDs", async () => {
+  await withTempDirAsync(async (tmp) => {
+    const fakeHome = path.join(tmp, "home");
+    const claudeRoot = path.join(fakeHome, ".claude", "projects");
+    const agyRoot = path.join(fakeHome, ".gemini", "antigravity-cli", "brain");
+    const codexRoot = path.join(fakeHome, ".codex", "sessions");
+    mkdirSync(claudeRoot, { recursive: true });
+    mkdirSync(agyRoot, { recursive: true });
+    mkdirSync(codexRoot, { recursive: true });
+
+    // Place decoy files outside the provider roots that naive path.join would reach
+    writeFileSync(path.join(fakeHome, ".claude", "evil.jsonl"), "{}\n");
+    const agyEscapeLogs = path.join(fakeHome, ".gemini", "antigravity-cli", "evil", ".system_generated", "logs");
+    mkdirSync(agyEscapeLogs, { recursive: true });
+    writeFileSync(path.join(agyEscapeLogs, "transcript.jsonl"), "{}\n");
+    writeFileSync(path.join(fakeHome, ".codex", "evil.jsonl"), "{}\n");
+
+    for (const badId of ["../evil", "..\\evil", "../../evil", "sub/evil", "sub\\evil", ".."]) {
+      assert.throws(() => resolveSessionInput(badId, fakeHome), /Session not found/);
+    }
+
+    const jsonlPath = path.join(tmp, "traversal.jsonl");
+    const stateDir = path.join(tmp, "state");
+    const outsideTarget = path.join(tmp, "pwned.md");
+    writeFileSync(
+      jsonlPath,
+      `${JSON.stringify({ type: "user", sessionId: "../../pwned", cwd: tmp, message: { role: "user", content: "hello" } })}\n`,
+      "utf8",
+    );
+
+    const session = await parseSessionFile(jsonlPath, { stateDir, sessionId: "../init" });
+    assert.equal(existsSync(outsideTarget), false);
+    assert.ok(path.resolve(session.transcriptPath).startsWith(path.resolve(stateDir) + path.sep));
+    assert.equal(path.dirname(session.transcriptPath), path.resolve(stateDir));
+    assert.doesNotMatch(session.id, /[\/\\]/);
+    assert.equal(statSync(stateDir).mode & 0o777, 0o700);
+    assert.equal(statSync(session.transcriptPath).mode & 0o777, 0o600);
+  });
+});
+
+test("redactSecrets scrubs prefixed env vars, JSON keys, Authorization schemes, URL userinfo, and provider prefixes", () => {
+  const raw = [
+    "DB_PASSWORD=super_db_password_123",
+    "ANTHROPIC_API_KEY=custom_anthropic_val_999",
+    "OPENAI_API_KEY=custom_openai_val_999",
+    "AUTH_TOKEN=my_env_auth_token_999",
+    "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    '{"token":"json_tok_12345678","api_key":"json_key_12345678","password":"json_pwd_12345678"}',
+    "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+    "Authorization: Token tok_header_secret_123",
+    "Authorization: Digest digest_cred_secret_123",
+    "Authorization: ApiKey apikey_header_secret_123",
+    "URL=https://alice:s3cr3tPass@db.example.com:5432/prod",
+    "SLACK=xoxb-123456789012-1234567890123-abcdef123456",
+    "SLACK_USER=xoxp-123456789012-1234567890123-abcdef123456",
+    "GOOGLE=AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGew",
+    "STRIPE_SK=sk_live_51N9xYzAbCdEfGhIjKlMnOp",
+    "STRIPE_RK=rk_live_51N9xYzAbCdEfGhIjKlMnOp",
+    "GITLAB=glpat-abcdefghijklmnopqrst",
+    "NPM=npm_1234567890abcdefghijklmnop",
+  ].join("\n");
+
+  const scrubbed = redactSecrets(raw);
+  for (const leak of [
+    "super_db_password_123",
+    "custom_anthropic_val_999",
+    "custom_openai_val_999",
+    "my_env_auth_token_999",
+    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    "json_tok_12345678",
+    "json_key_12345678",
+    "json_pwd_12345678",
+    "dXNlcjpwYXNzd29yZA==",
+    "tok_header_secret_123",
+    "digest_cred_secret_123",
+    "apikey_header_secret_123",
+    "s3cr3tPass",
+    "xoxb-123456789012",
+    "xoxp-123456789012",
+    "AIzaSyDaGmWKa4JsXZ",
+    "sk_live_51N9xYz",
+    "rk_live_51N9xYz",
+    "glpat-abcdefghij",
+    "npm_1234567890ab",
+  ]) {
+    assert.doesNotMatch(scrubbed, new RegExp(leak.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  }
+});
+
+test("buildCoworkBrief bounds oversized goal and git.status within MAX_BRIEF_BYTES and getHcSubAgents avoids sibling dir matches", () => {
+  const session = {
+    id: "sess-big",
+    provider: "claude",
+    cwd: "/repo/app",
+    branch: "main",
+    compactSummary: "Summary ".repeat(400),
+    recentTurns: [{ role: "user", text: "Turn 1" }],
+    transcriptPath: "/tmp/sess-big.md",
+  };
+  const hugeGoal = "Implement feature: " + "goalword ".repeat(3500);
+  const hugeStatus = Array.from({ length: 1200 }, (_, i) => ` M src/deeply/nested/module_${i}.ts`).join("\n");
+
+  const brief = buildCoworkBrief({
+    session,
+    git: { root: "/repo/app", branch: "main", status: hugeStatus },
+    mode: "reviewer",
+    goal: hugeGoal,
+    parentId: "t5v",
+  });
+  assert.ok(Buffer.byteLength(brief, "utf8") <= 18 * 1024, `expected <= 18KB, got ${Buffer.byteLength(brief, "utf8")}`);
+
+  const matches = getHcSubAgents({
+    sessionCwd: "/Users/dev/repo",
+    execFile: () =>
+      JSON.stringify({
+        terminals: [
+          { address: "t1", cwd: "/Users/dev/repo" },
+          { address: "t2", cwd: "/Users/dev/repo/sub" },
+          { address: "t3", cwd: "/Users/dev/repo-other" },
+          { address: "t4", cwd: "/Users/dev/repo-other/sub" },
+        ],
+      }),
+  });
+  assert.deepEqual(
+    matches.map((m) => m.address),
+    ["t1", "t2"],
+  );
 });

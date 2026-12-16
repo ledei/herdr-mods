@@ -9,17 +9,24 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const T0 = Date.now();
-const DEADLINE_MS = 220;
+const DEADLINE_MS = 320;
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const APP_HOME = process.env.HERDR_APP_HOME || path.join(os.homedir(), '.config', 'herdr-app');
 const STATE_DIR = process.env.HERDR_HANDOFF_STATE_DIR || path.join(os.tmpdir(), 'herdr-handoff-preinvocation');
 const BROWSER_BIN = process.env.HERDR_BROWSER_BIN || path.join(APP_HOME, 'bin', 'herdr-browser');
-const ATELIER_HOOK = process.env.ATELIER_HOOK_PATH || path.resolve(DIR, '..', '..', 'atelier', 'bin', 'atelier-hook.mjs');
+const INSTALLED_ATELIER_HOOK = path.join(APP_HOME, 'atelier', 'bin', 'atelier-hook.mjs');
+const REPO_ATELIER_HOOK = path.resolve(DIR, '..', '..', 'atelier', 'bin', 'atelier-hook.mjs');
+const ATELIER_HOOK = process.env.ATELIER_HOOK_PATH || (fs.existsSync(INSTALLED_ATELIER_HOOK) ? INSTALLED_ATELIER_HOOK : REPO_ATELIER_HOOK);
 
+const activeChildren = new Set();
 let emitted = false;
 function emit(obj = {}) {
   if (emitted) return;
   emitted = true;
+  for (const ch of activeChildren) {
+    try { ch.kill('SIGKILL'); } catch { /* ignore */ }
+  }
+  activeChildren.clear();
   process.stdout.write(`${JSON.stringify(obj)}\n`, () => process.exit(0));
 }
 
@@ -65,6 +72,7 @@ function runChild(cmd, args, payload, env) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (child) activeChildren.delete(child);
       resolve(out.trim());
     };
     const timer = setTimeout(() => {
@@ -76,6 +84,8 @@ function runChild(cmd, args, payload, env) {
     } catch {
       return done('');
     }
+    activeChildren.add(child);
+    child.stdin.on('error', () => {});
     child.stdout.on('data', (c) => chunks.push(c));
     child.on('error', () => done(''));
     child.on('close', (code) => {
@@ -88,7 +98,16 @@ function runChild(cmd, args, payload, env) {
 }
 
 async function main() {
-  const safety = setTimeout(() => emit({}), DEADLINE_MS);
+  const results = [];
+  const emitResults = () => {
+    const parts = results.filter(Boolean);
+    if (!parts.length) return emit({});
+    emit({
+      injectSteps: [{ systemMessage: { systemMessage: parts.join('\n') } }],
+      terminationBehavior: '',
+    });
+  };
+  const safety = setTimeout(emitResults, DEADLINE_MS);
   safety.unref();
 
   const chunks = [];
@@ -114,19 +133,23 @@ async function main() {
     ATELIER_HOME: process.env.ATELIER_HOME || path.join(APP_HOME, 'data', 'atelier'),
   };
 
-  const tasks = [];
-  if (isExec(BROWSER_BIN)) tasks.push(runChild(BROWSER_BIN, ['hook'], adapted, env));
-  if (fs.existsSync(ATELIER_HOOK)) tasks.push(runChild(process.execPath, [ATELIER_HOOK], adapted, env));
-  if (!tasks.length) return emit({});
+  const specs = [];
+  if (isExec(BROWSER_BIN)) specs.push([BROWSER_BIN, ['hook']]);
+  if (fs.existsSync(ATELIER_HOOK)) specs.push([process.execPath, [ATELIER_HOOK]]);
+  if (!specs.length) {
+    clearTimeout(safety);
+    return emit({});
+  }
 
-  const parts = (await Promise.all(tasks)).filter(Boolean);
+  await Promise.all(
+    specs.map(([cmd, args], idx) =>
+      runChild(cmd, args, adapted, env).then((out) => {
+        results[idx] = out;
+      }),
+    ),
+  );
   clearTimeout(safety);
-  if (!parts.length) return emit({});
-
-  emit({
-    injectSteps: [{ systemMessage: { systemMessage: parts.join('\n') } }],
-    terminationBehavior: '',
-  });
+  emitResults();
 }
 
 main().catch(() => emit({}));

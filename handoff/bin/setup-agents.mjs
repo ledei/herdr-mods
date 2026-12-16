@@ -303,10 +303,14 @@ function runCli() {
   }
 
   const NODE = which('node') ?? process.execPath;
+  const installedAtelierMcp = path.join(appHome, 'atelier', 'bin', 'atelier-mcp.mjs');
+  const atelierMcpPath = fs.existsSync(installedAtelierMcp) ? installedAtelierMcp : ATELIER_MCP;
+  const installedPreinvHook = path.join(appHome, 'bin', 'agy-preinvocation-hook.mjs');
+  const preinvHookPath = fs.existsSync(installedPreinvHook) ? installedPreinvHook : AGY_PREINV_HOOK;
   const BASE_SPECS = {
     atelier: {
       command: NODE,
-      args: [ATELIER_MCP],
+      args: [atelierMcpPath],
       env: { ATELIER_HOME: path.join(appHome, 'data', 'atelier') },
     },
     'herdr-browser': {
@@ -363,7 +367,7 @@ function runCli() {
     for (const name of HERDR_SERVERS) dropIn(obj, 'mcpServers', name);
   };
 
-  const HOOK_CMD = `HERDR_APP_HOME=${sq(appHome)} ${sq(NODE)} ${sq(AGY_PREINV_HOOK)}`;
+  const HOOK_CMD = `HERDR_APP_HOME=${sq(appHome)} ${sq(NODE)} ${sq(preinvHookPath)}`;
   const AGY_HOOK_SPEC = { PreInvocation: [{ type: 'command', command: HOOK_CMD, timeout: 5 }] };
 
   const results = {};

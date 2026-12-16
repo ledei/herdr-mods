@@ -1,9 +1,20 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { appHome, checking, closeOverlay, exec, focused, home, knownAgents, notify, openOverlay, panes, props, run, spaces, terminals, theme } from "herdr";
+import { appHome, checking, closeOverlay, exec, focused, home, knownAgents, notify, openOverlay, panes, props, run, setShared, shared, spaces, terminals, theme } from "herdr";
 
 const MODES = ["reviewer", "worktree", "split"];
 const PARTNERS = [["codex-coworker", "Codex"], ["agy-coworker", "Antigravity"], ["claude-coworker", "Claude"]];
+const STAGE_TTL_MS = 10 * 60 * 1000;
+const CHAT_PROVIDERS = new Set(["pi", "claude", "codex", "agy", "omp", "devin"]);
+const hexId = (n) => Array.from({ length: n }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+function resolveChatProvider(term, data) {
+  const raw = (data?.provider || term?.agent || term?.program?.key || "").toLowerCase();
+  if (CHAT_PROVIDERS.has(raw)) return raw;
+  if (raw.includes("antigravity")) return "agy";
+  if (raw.includes("codex")) return "codex";
+  if (raw.includes("claude")) return "claude";
+  return "claude";
+}
 const agentIcon = (a, color) => {
   if (a?.icon && !a.tint) return image(a.icon).size(13).flex_none();
   return svg(a?.icon || "icons/agent.svg").size(13).flex_none().text_color(color);
@@ -68,9 +79,23 @@ export default class HandoffMenu extends View {
           run("tab.new", { space: foc?.space, folder, argv, task: data.checkpoint });
         } else if (kind === "chat") {
           cx.write_to_clipboard(data.checkpoint);
-          let sent = false;
-          try { sent = (await exec("herdr-chat-host", ["send", data.checkpoint], { cwd: folder })).code === 0; } catch {}
-          if (!sent) notify({ title: "Checkpoint copied for herdr-chat", body: data.transcriptPath, level: "info" });
+          const chat = `c-${hexId(8)}`;
+          const now = Date.now();
+          const prev = shared("herdr-chat.stage");
+          const pending = (Array.isArray(prev) ? prev : prev && typeof prev === "object" ? (Array.isArray(prev.items) ? prev.items : [prev]) : [])
+            .filter((x) => x && typeof x === "object" && !x.consumed && (!x.at || now - x.at < STAGE_TTL_MS));
+          setShared("herdr-chat.stage", [
+            ...pending.slice(-15),
+            { id: `handoff-${now}-${hexId(6)}`, chat, source: "handoff", text: data.checkpoint, images: [], focus: true, at: now },
+          ]);
+          const targetProvider = resolveChatProvider(term, data);
+          run("tab.new", {
+            ...(foc?.space ? { space: foc.space } : {}),
+            name: targetProvider,
+            mod: "chat",
+            props: { chat, provider: targetProvider, ...(folder ? { cwd: folder } : {}) },
+          });
+          notify({ title: "Opened herdr-chat with checkpoint", body: data.transcriptPath, level: "success" });
         } else {
           cx.write_to_clipboard(data.checkpoint);
           notify({ title: "Checkpoint copied", body: data.transcriptPath, level: "success" });

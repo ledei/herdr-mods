@@ -27,6 +27,7 @@ put "$here/server" "$lib/server"
 put "$here/shell" "$lib/shell"
 put "$here/bin/tools" "$lib/bin/tools"
 cp "$here/bin/atelier-mcp.mjs" "$lib/bin/atelier-mcp.mjs"
+cp "$here/bin/atelier-hook.mjs" "$lib/bin/atelier-hook.mjs"
 echo "Installed the server and canvas UI: $lib"
 
 # The board runtime is Claude Design's dc-runtime.js. It is not ours to ship: bring your own copy.

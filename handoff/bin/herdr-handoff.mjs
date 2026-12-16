@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync } from "node:fs";
+import { chmodSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import os from "node:os";
@@ -21,12 +21,22 @@ export function redactSecrets(input) {
   s = s.replace(/\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}/g, "[REDACTED:openai_key]");
   s = s.replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}/g, "[REDACTED:github_token]");
   s = s.replace(/\bgithub_pat_[A-Za-z0-9_]{20,}/g, "[REDACTED:github_token]");
+  s = s.replace(/\bxox[bpas]-[A-Za-z0-9-]{10,}/g, "[REDACTED:slack_token]");
+  s = s.replace(/\bAIza[0-9A-Za-z_-]{20,}/g, "[REDACTED:google_api_key]");
+  s = s.replace(/\b[sr]k_live_[0-9A-Za-z]{12,}/g, "[REDACTED:stripe_key]");
+  s = s.replace(/\bglpat-[A-Za-z0-9_-]{12,}/g, "[REDACTED:gitlab_token]");
+  s = s.replace(/\bnpm_[A-Za-z0-9]{12,}/g, "[REDACTED:npm_token]");
   s = s.replace(/\b(?:AKIA|ASIA|AROA|AIDA)[A-Z0-9]{16}\b/g, "[REDACTED:aws_key]");
   s = s.replace(/(\baws_secret_access_key\s*[:=]\s*['"]?)[A-Za-z0-9/+=]{30,}(['"]?)/gi, "$1[REDACTED:aws_secret]$2");
   s = s.replace(/\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, "[REDACTED:jwt]");
+  s = s.replace(/(\b[a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+:[^/\s@]*)@/gi, "$1[REDACTED:url_credentials]@");
   s = s.replace(/(\bBearer\s+)(?!\[REDACTED:)[A-Za-z0-9._~+/=-]{16,}/gi, "$1[REDACTED:bearer_token]");
   s = s.replace(
-    /(\b(?:Authorization|x-api-key|api[_-]?key|password|passwd|secret|token)\s*[:=]\s*['"]?)(?!\[REDACTED:)([^\s'"`,;}\]]{8,})(['"]?)/gi,
+    /(\bAuthorization["']?\s*[:=]\s*["']?(?:Bearer|Basic|Token|Digest|ApiKey)\s+)(?!\[REDACTED:)([^\r\n"';}\]]{6,})/gi,
+    "$1[REDACTED:auth_header]",
+  );
+  s = s.replace(
+    /(?<![A-Za-z0-9_.-])(["']?[A-Za-z0-9_.-]*(?:authorization|x-api-key|api[_-]?key|secret[_-]?(?:access[_-]?)?key|access[_-]?key|private[_-]?key|client[_-]?secret|password|passwd|secret|token)["']?\s*[:=]\s*["']?)(?!\[REDACTED:)([^\s'"`,;}\]]{8,})(["']?)/gi,
     "$1[REDACTED:secret]$3",
   );
   return s;
@@ -54,7 +64,16 @@ function deriveIdFromPath(filePath) {
   return base || "session";
 }
 
+function isSafeSessionId(id) {
+  return typeof id === "string" && id.length > 0 && !id.includes("/") && !id.includes("\\") && !id.includes("..") && !id.includes("\0");
+}
+
+function sanitizeSessionId(val) {
+  return String(val ?? "").replace(/[^A-Za-z0-9_.-]/g, "_").replace(/^\.+/, "") || "session";
+}
+
 function findClaudeSession(id, home) {
+  if (!isSafeSessionId(id)) return null;
   const root = path.join(home, ".claude", "projects");
   if (!existsSync(root)) return null;
   const direct = path.join(root, `${id}.jsonl`);
@@ -68,6 +87,7 @@ function findClaudeSession(id, home) {
 }
 
 function findAgySession(id, home) {
+  if (!isSafeSessionId(id)) return null;
   const base = path.join(home, ".gemini", "antigravity-cli", "brain", id, ".system_generated", "logs");
   const primary = path.join(base, "transcript.jsonl");
   if (existsSync(primary)) return primary;
@@ -76,6 +96,7 @@ function findAgySession(id, home) {
 }
 
 function findCodexSession(id, home) {
+  if (!isSafeSessionId(id)) return null;
   const root = path.join(home, ".codex", "sessions");
   if (!existsSync(root)) return null;
   const stack = [{ dir: root, depth: 0 }];
@@ -163,13 +184,21 @@ function writeMdEntry(stream, role, text, ts, tools) {
 }
 
 export async function parseSessionFile(filePath, opts = {}) {
-  const stateDir = opts.stateDir || path.join(getHome(), ".local", "state", "herdr-handoff");
+  const resolvedStateDir = path.resolve(opts.stateDir || path.join(getHome(), ".local", "state", "herdr-handoff"));
   const maxRecentTurns = opts.maxRecentTurns ?? DEFAULT_CHECKPOINT_TURNS;
-  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(resolvedStateDir, { recursive: true, mode: 0o700 });
+  chmodSync(resolvedStateDir, 0o700);
 
-  const initialId = opts.sessionId || deriveIdFromPath(filePath);
-  const tmpMdPath = path.join(stateDir, `.${initialId}.${process.pid}.${Date.now()}.tmp.md`);
-  const mdStream = createWriteStream(tmpMdPath, { encoding: "utf8" });
+  const assertInStateDir = (p) => {
+    if (!path.resolve(p).startsWith(resolvedStateDir + path.sep)) {
+      throw new Error(`Refusing transcript path outside stateDir: ${p}`);
+    }
+  };
+
+  const initialId = sanitizeSessionId(opts.sessionId || deriveIdFromPath(filePath));
+  const tmpMdPath = path.join(resolvedStateDir, `.${initialId}.${process.pid}.${Date.now()}.tmp.md`);
+  assertInStateDir(tmpMdPath);
+  const mdStream = createWriteStream(tmpMdPath, { encoding: "utf8", mode: 0o600 });
 
   let detectedProvider = opts.provider || null;
   let sessionId = initialId;
@@ -293,8 +322,10 @@ export async function parseSessionFile(filePath, opts = {}) {
     await new Promise((resolve) => mdStream.end(resolve));
   }
 
-  const finalId = sessionId || initialId;
-  const transcriptPath = path.join(stateDir, `${finalId}.md`);
+  const finalId = sanitizeSessionId(sessionId || initialId);
+  const transcriptPath = path.join(resolvedStateDir, `${finalId}.md`);
+  assertInStateDir(transcriptPath);
+  chmodSync(tmpMdPath, 0o600);
   renameSync(tmpMdPath, transcriptPath);
 
   return {
@@ -329,8 +360,19 @@ export function getGitInfo(cwd) {
   return { root, branch, status };
 }
 
-export function getHcSubAgents({ parentId, sessionCwd, mentionedTerminals = [] } = {}) {
-  const raw = runCmd("hc", ["ls", "--json"]);
+function isSameOrChildDir(dir, parent) {
+  const normParent = path.resolve(parent);
+  const normDir = path.resolve(dir);
+  return normDir === normParent || normDir.startsWith(normParent.endsWith(path.sep) ? normParent : normParent + path.sep);
+}
+
+export function getHcSubAgents({ parentId, sessionCwd, mentionedTerminals = [], execFile = execFileSync } = {}) {
+  let raw = "";
+  try {
+    raw = execFile("hc", ["ls", "--json"], { encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "pipe"] }).trim();
+  } catch {
+    return [];
+  }
   if (!raw) return [];
   let parsed;
   try {
@@ -345,7 +387,7 @@ export function getHcSubAgents({ parentId, sessionCwd, mentionedTerminals = [] }
   return terminals.filter((t) => {
     if (effectiveParent && (t.parent === effectiveParent || t.address === effectiveParent)) return true;
     if (mentioned.has(t.address)) return true;
-    if (!effectiveParent && sessionCwd && typeof t.cwd === "string" && t.cwd.startsWith(sessionCwd)) return true;
+    if (!effectiveParent && sessionCwd && typeof t.cwd === "string" && isSameOrChildDir(t.cwd, sessionCwd)) return true;
     return false;
   });
 }
@@ -353,6 +395,22 @@ export function getHcSubAgents({ parentId, sessionCwd, mentionedTerminals = [] }
 function truncateText(text, maxChars, suffix = "\n… [truncated; see full transcript]") {
   if (!text || text.length <= maxChars) return text;
   return text.slice(0, Math.max(0, maxChars - suffix.length)) + suffix;
+}
+
+function truncateBytes(text, maxBytes, suffix = "\n… [truncated]") {
+  if (!text || Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  const target = Math.max(0, maxBytes - suffixBytes);
+  if (target === 0) return Buffer.byteLength(suffix, "utf8") <= maxBytes ? suffix : "";
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (Buffer.byteLength(text.slice(0, mid), "utf8") <= target) lo = mid;
+    else hi = mid - 1;
+  }
+  if (lo > 0 && text.charCodeAt(lo - 1) >= 0xd800 && text.charCodeAt(lo - 1) <= 0xdbff) lo--;
+  return text.slice(0, lo) + suffix;
 }
 
 function escapeAttr(val) {
@@ -451,9 +509,11 @@ export function buildCoworkBrief({ session, git, mode = "reviewer", goal = "", p
 
   const allTurns = (session?.recentTurns || []).slice(-DEFAULT_BRIEF_TURNS);
   let summary = session?.compactSummary ? truncateText(session.compactSummary, MAX_SUMMARY_CHARS_BRIEF) : "";
+  let goalText = truncateText(redactSecrets(goal || "Assist Lead according to the ownership contract."), 4000);
+  let gitStatus = truncateText(git.status || "(clean)", 3000);
   let turnSlice = [...allTurns];
 
-  const render = (sum, turns) => {
+  const render = (sum, turns, curGoal, curStatus) => {
     const attrs = [
       `parent="${escapeAttr(effectiveParent)}"`,
       `mode="${escapeAttr(mode)}"`,
@@ -461,29 +521,44 @@ export function buildCoworkBrief({ session, git, mode = "reviewer", goal = "", p
       ...(allowFiles.length ? [`allow="${escapeAttr(allowFiles.join(","))}"`] : []),
     ].join(" ");
     const blocks = [`<cowork-brief ${attrs}>`];
-    blocks.push(`<goal>${redactSecrets(goal || "Assist Lead according to the ownership contract.")}</goal>`);
+    blocks.push(`<goal>${curGoal}</goal>`);
     blocks.push(`<ownership mode="${escapeAttr(mode)}">${ownershipText}</ownership>`);
     if (sum) blocks.push(`<summary>\n${sum}\n</summary>`);
     if (turns.length) blocks.push(`<recent-turns count="${turns.length}">\n${formatTurns(turns, 650)}\n</recent-turns>`);
-    blocks.push(`<git branch="${escapeAttr(git.branch || session?.branch || "")}">\n${git.status || "(clean)"}\n</git>`);
+    blocks.push(`<git branch="${escapeAttr(git.branch || session?.branch || "")}">\n${curStatus || "(clean)"}\n</git>`);
     if (session?.transcriptPath) blocks.push(`<full-transcript>${session.transcriptPath}</full-transcript>`);
     blocks.push(`<reply-channel>hc send ${effectiveParent} "&lt;result or blocker&gt;"</reply-channel>`);
     blocks.push(`</cowork-brief>`);
     return blocks.join("\n");
   };
 
-  let output = render(summary, turnSlice);
+  let output = render(summary, turnSlice, goalText, gitStatus);
   while (Buffer.byteLength(output, "utf8") > maxBytes && turnSlice.length > 1) {
     turnSlice.shift();
-    output = render(summary, turnSlice);
+    output = render(summary, turnSlice, goalText, gitStatus);
   }
   if (Buffer.byteLength(output, "utf8") > maxBytes && summary.length > 1200) {
     summary = truncateText(summary, 1200);
-    output = render(summary, turnSlice);
+    output = render(summary, turnSlice, goalText, gitStatus);
   }
   if (Buffer.byteLength(output, "utf8") > maxBytes && turnSlice.length > 0) {
     turnSlice = [];
-    output = render(summary, turnSlice);
+    output = render(summary, turnSlice, goalText, gitStatus);
+  }
+  if (Buffer.byteLength(output, "utf8") > maxBytes && gitStatus) {
+    const excess = Buffer.byteLength(output, "utf8") - maxBytes;
+    gitStatus = truncateBytes(gitStatus, Math.max(0, Buffer.byteLength(gitStatus, "utf8") - excess));
+    output = render(summary, turnSlice, goalText, gitStatus);
+  }
+  if (Buffer.byteLength(output, "utf8") > maxBytes && summary) {
+    const excess = Buffer.byteLength(output, "utf8") - maxBytes;
+    summary = truncateBytes(summary, Math.max(0, Buffer.byteLength(summary, "utf8") - excess));
+    output = render(summary, turnSlice, goalText, gitStatus);
+  }
+  if (Buffer.byteLength(output, "utf8") > maxBytes && goalText) {
+    const excess = Buffer.byteLength(output, "utf8") - maxBytes;
+    goalText = truncateBytes(goalText, Math.max(0, Buffer.byteLength(goalText, "utf8") - excess));
+    output = render(summary, turnSlice, goalText, gitStatus);
   }
   return output;
 }
