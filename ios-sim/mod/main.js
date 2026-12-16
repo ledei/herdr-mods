@@ -475,6 +475,10 @@ export default class IosSim extends View {
       const now = Date.now();
       const list = (Array.isArray(prev) ? prev : prev && typeof prev === "object" ? [prev] : [])
         .filter((x) => x && typeof x === "object" && !x.consumed && (!x.at || now - x.at < 10 * 60 * 1000));
+      const first = this.picks[0];
+      const title = first
+        ? [oneLine(first.el?.label || first.el?.type || "Element"), this.picks.length > 1 ? `(+${this.picks.length - 1})` : ""].filter(Boolean).join(" ")
+        : (oneLine(this.device()?.name) || "Simulator annotation");
       setShared("herdr-chat.stage", [
         ...list.slice(-15),
         {
@@ -482,6 +486,8 @@ export default class IosSim extends View {
           pane: target.pane,
           chat: target.chat,
           source: "ios-sim",
+          title,
+          subtitle: "Simulator annotation",
           text: this.prompt({ includeImages: false }),
           images: cropPaths,
           focus: true,

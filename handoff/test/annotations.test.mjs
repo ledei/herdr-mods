@@ -305,6 +305,8 @@ test("browser/mod/main.js: stages to herdr-chat when chat pane focused (preservi
   const staged = mockState.shared.get("herdr-chat.stage");
   assert.equal(staged.length, 1);
   assert.equal(staged[0].source, "browser");
+  assert.equal(staged[0].title, "button.save");
+  assert.equal(staged[0].subtitle, "Page element");
   assert.equal(staged[0].pane, "p1");
   assert.equal(staged[0].chat, "c1");
   assert.equal(staged[0].focus, false);
@@ -349,6 +351,8 @@ test("ios-sim/mod/main.js: target() resolves herdr-chat pane vs raw terminal, an
   const staged = mockState.shared.get("herdr-chat.stage");
   assert.equal(staged.length, 1);
   assert.equal(staged[0].source, "ios-sim");
+  assert.equal(staged[0].title, "Continue");
+  assert.equal(staged[0].subtitle, "Simulator annotation");
   assert.equal(staged[0].pane, "p1");
   assert.equal(staged[0].chat, "c1");
   assert.equal(staged[0].focus, true);
@@ -470,6 +474,8 @@ test("atelier/mod/agent.js & main.js: targets herdr-chat panes, stages tray item
     const staged = mockState.shared.get("herdr-chat.stage");
     assert.equal(staged.length, 1);
     assert.equal(staged[0].source, "atelier");
+    assert.equal(staged[0].title, "home.dc.html");
+    assert.equal(staged[0].subtitle, "Atelier canvas");
     assert.equal(staged[0].pane, "p-chat");
     assert.equal(staged[0].chat, "c-chat");
     assert.deepEqual(staged[0].images, ["/tmp/design-canvas/.atelier/shots/shot-1.png"]);

@@ -296,6 +296,8 @@ export default class Browser extends View {
             pane: targetChat.pane,
             chat: targetChat.chat ?? null,
             source: "browser",
+            title: m.summary || "",
+            subtitle: "Page element",
             text: m.xml || m.summary || "",
             images: m.shot ? [m.shot] : [],
             focus: !this.multiPick,

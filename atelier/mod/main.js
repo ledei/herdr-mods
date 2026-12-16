@@ -362,6 +362,8 @@ export default class Atelier extends View {
     const now = Date.now();
     const pending = (Array.isArray(prev) ? prev : prev && typeof prev === "object" ? [prev] : [])
       .filter((x) => x && typeof x === "object" && !x.consumed && (!x.at || now - x.at < 10 * 60 * 1000));
+    const board = items.find((a) => typeof a?.board === "string" && a.board)?.board || (tab?.canvas?.path ? canvasName(tab.canvas.path) : "");
+    const title = board ? (items.length > 1 ? `${board} (${items.length})` : board) : `${items.length} canvas ${items.length === 1 ? "item" : "items"}`;
     setShared("herdr-chat.stage", [
       ...pending.slice(-15),
       {
@@ -369,6 +371,8 @@ export default class Atelier extends View {
         pane: target.pane,
         chat: target.chat ?? null,
         source: "atelier",
+        title,
+        subtitle: "Atelier canvas",
         text,
         images,
         focus: true,
