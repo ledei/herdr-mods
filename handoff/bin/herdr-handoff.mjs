@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { chmodSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync } from "node:fs";
+import { chmodSync, closeSync, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import os from "node:os";
@@ -12,6 +12,10 @@ const MAX_BRIEF_BYTES = 18 * 1024;
 const MAX_SUMMARY_CHARS_CHECKPOINT = 6000;
 const MAX_SUMMARY_CHARS_BRIEF = 3500;
 const MAX_TURN_CHARS = 900;
+const MAX_SWARM_JSON_BYTES = 4 * 1024 * 1024;
+const MAX_SWARM_BOARD_READ_BYTES = 2 * 1024 * 1024;
+const MAX_SWARM_BOARD_POSTS = 200;
+const MAX_SWARM_POST_CHARS = 2000;
 
 export function redactSecrets(input) {
   if (typeof input !== "string" || !input) return "";
@@ -208,6 +212,7 @@ export async function parseSessionFile(filePath, opts = {}) {
   let turnCount = 0;
   let lineCount = 0;
   let sawCodexEventMsg = false;
+  let swarm = null;
   const recentTurns = [];
   const fallbackCodexTurns = [];
   const mentionedTerminals = new Set();
@@ -318,6 +323,14 @@ export async function parseSessionFile(filePath, opts = {}) {
         writeMdEntry(mdStream, t.role === "user" ? "User" : "Assistant", t.text, t.ts);
       }
     }
+
+    if (!detectedProvider) {
+      detectedProvider = detectProvider(filePath, null);
+    }
+    swarm = detectedProvider === "agy" ? readAgySwarmState(filePath) : null;
+    if (swarm) {
+      mdStream.write(formatSwarmMarkdown(swarm));
+    }
   } finally {
     await new Promise((resolve) => mdStream.end(resolve));
   }
@@ -340,6 +353,7 @@ export async function parseSessionFile(filePath, opts = {}) {
     turnCount,
     lineCount,
     mentionedTerminals: [...mentionedTerminals],
+    swarm: swarm || null,
   };
 }
 
@@ -364,6 +378,324 @@ function isSameOrChildDir(dir, parent) {
   const normParent = path.resolve(parent);
   const normDir = path.resolve(dir);
   return normDir === normParent || normDir.startsWith(normParent.endsWith(path.sep) ? normParent : normParent + path.sep);
+}
+
+function firstString(...vals) {
+  return vals.find((v) => typeof v === "string" && v.trim().length > 0) ?? "";
+}
+
+function redactTaskValue(val, depth = 0) {
+  if (typeof val === "string") return redactSecrets(val);
+  if (!val || typeof val !== "object" || depth > 6) return val;
+  if (Array.isArray(val)) return val.slice(0, 50).map((item) => redactTaskValue(item, depth + 1));
+  const out = Object.create(null);
+  for (const [k, v] of Object.entries(val)) {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    const cleanKey = redactSecrets(k);
+    if (typeof v === "string") {
+      const combined = redactSecrets(`${k}: ${v}`);
+      const sepIdx = combined.indexOf(": ");
+      out[cleanKey] = sepIdx >= 0 ? redactSecrets(combined.slice(sepIdx + 2)) : redactSecrets(v);
+    } else {
+      out[cleanKey] = redactTaskValue(v, depth + 1);
+    }
+  }
+  return out;
+}
+
+function formatTaskDetail(val) {
+  if (typeof val === "string") return redactSecrets(val);
+  if (val && typeof val === "object" && !Array.isArray(val)) {
+    const primary = val.title || val.line || val.text;
+    if (typeof primary === "string" && primary) return redactSecrets(primary);
+  }
+  return redactSecrets(JSON.stringify(val));
+}
+
+function formatTaskEntries(tasks) {
+  if (Array.isArray(tasks)) {
+    return tasks.map((t) => redactSecrets(typeof t === "string" ? t : `${t?.id || t?.title || "task"}: ${formatTaskDetail(t)}`));
+  }
+  if (tasks && typeof tasks === "object") {
+    return Object.entries(tasks).map(([k, v]) => redactSecrets(`${k}: ${formatTaskDetail(v)}`));
+  }
+  return [];
+}
+
+function resolveContainedSwarmFile(realSwarmDir, fileName, maxBytes = MAX_SWARM_JSON_BYTES) {
+  const candidate = path.join(realSwarmDir, fileName);
+  try {
+    const ls = lstatSync(candidate);
+    if (ls.isSymbolicLink()) {
+      const real = realpathSync(candidate);
+      if (!isSameOrChildDir(real, realSwarmDir) || real === realSwarmDir) return null;
+      const st = statSync(real);
+      if (!st.isFile() || st.size > maxBytes) return null;
+      return { path: real, size: st.size };
+    }
+    if (!ls.isFile() || ls.size > maxBytes) return null;
+    return { path: candidate, size: ls.size };
+  } catch {
+    return null;
+  }
+}
+
+function resolveAgySwarmDir(transcriptPath) {
+  if (!transcriptPath || typeof transcriptPath !== "string") return null;
+  const resolvedTranscript = path.resolve(transcriptPath);
+  const logsDir = path.dirname(resolvedTranscript);
+  const sysGenDir = path.resolve(logsDir, "..");
+  const convDir = path.resolve(sysGenDir, "..");
+  if (path.basename(logsDir) !== "logs" || path.basename(sysGenDir) !== ".system_generated") {
+    return null;
+  }
+
+  const swarmDir = path.resolve(sysGenDir, "swarm");
+  if (!isSameOrChildDir(swarmDir, convDir) || swarmDir === convDir || !existsSync(swarmDir)) {
+    return null;
+  }
+
+  try {
+    const realConvDir = realpathSync(convDir);
+    const realSwarmDir = realpathSync(swarmDir);
+    if (!isSameOrChildDir(realSwarmDir, realConvDir) || realSwarmDir === realConvDir || !statSync(realSwarmDir).isDirectory()) {
+      return null;
+    }
+    return realSwarmDir;
+  } catch {
+    return null;
+  }
+}
+
+function readJsonObject(realSwarmDir, fileName) {
+  const file = resolveContainedSwarmFile(realSwarmDir, fileName, MAX_SWARM_JSON_BYTES);
+  if (!file) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(file.path, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseSwarmRoster(membersJson) {
+  const members = membersJson?.members;
+  if (!members || typeof members !== "object" || Array.isArray(members)) return [];
+  const roster = [];
+  for (const [name, raw] of Object.entries(members)) {
+    if (!raw || typeof raw !== "object") continue;
+    const phase = redactSecrets(raw.phase);
+    roster.push({
+      name: redactSecrets(name),
+      role: redactSecrets(raw.role),
+      phase,
+      workspace: redactSecrets(raw.workspace_mode),
+      model: redactSecrets(firstString(raw.applied_model, raw.model)),
+      killed: Boolean(raw.killed) || phase.toUpperCase() === "KILLED",
+    });
+  }
+  return roster;
+}
+
+function parseSwarmTasks(rawTasks) {
+  if (Array.isArray(rawTasks)) {
+    return rawTasks.slice(0, 50).map((t) => redactTaskValue(t));
+  }
+  if (rawTasks && typeof rawTasks === "object") {
+    return redactTaskValue(rawTasks);
+  }
+  return {};
+}
+
+function parseBoardSeq(rawSeq) {
+  if (typeof rawSeq === "number") return rawSeq;
+  if (rawSeq === null || rawSeq === undefined || rawSeq === "") return null;
+  const num = Number(rawSeq);
+  return Number.isFinite(num) ? num : null;
+}
+
+function readTailTextBounded(filePath, size, maxBytes) {
+  const readBytes = Math.min(size, maxBytes);
+  const offset = Math.max(0, size - readBytes);
+  const buf = Buffer.allocUnsafe(readBytes);
+  const fd = openSync(filePath, "r");
+  let bytesRead = 0;
+  try {
+    while (bytesRead < readBytes) {
+      const n = readSync(fd, buf, bytesRead, readBytes - bytesRead, offset + bytesRead);
+      if (n <= 0) break;
+      bytesRead += n;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  let text = buf.toString("utf8", 0, bytesRead);
+  if (offset > 0) {
+    const firstNl = text.indexOf("\n");
+    text = firstNl >= 0 ? text.slice(firstNl + 1) : "";
+  }
+  return text;
+}
+
+function readSwarmBoard(realSwarmDir, fileName = "board.jsonl") {
+  const file = resolveContainedSwarmFile(realSwarmDir, fileName, Number.MAX_SAFE_INTEGER);
+  if (!file || file.size === 0) return [];
+  let rawBoard;
+  try {
+    rawBoard = readTailTextBounded(file.path, file.size, MAX_SWARM_BOARD_READ_BYTES);
+  } catch {
+    return [];
+  }
+
+  const posts = [];
+  for (const rawLine of rawBoard.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let rec;
+    try {
+      rec = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!rec || typeof rec !== "object") continue;
+    const seq = parseBoardSeq(rec.seq);
+    const agent = redactSecrets(rec.agent);
+    const rawText = typeof rec.text === "string" ? truncateText(rec.text, MAX_SWARM_POST_CHARS, "…") : "";
+    const text = redactSecrets(rawText);
+    if (seq === null && !agent && !text) continue;
+    posts.push({
+      seq,
+      agent,
+      kind: redactSecrets(rec.kind),
+      text,
+      time: redactSecrets(rec.time),
+    });
+    if (posts.length > MAX_SWARM_BOARD_POSTS) posts.shift();
+  }
+  return posts;
+}
+
+export function readAgySwarmState(transcriptPath, { maxBoardMessages = 10 } = {}) {
+  const realSwarmDir = resolveAgySwarmDir(transcriptPath);
+  if (!realSwarmDir) return null;
+
+  const membersJson = readJsonObject(realSwarmDir, "members.json");
+  const planJson = readJsonObject(realSwarmDir, "plan.json");
+  const roster = parseSwarmRoster(membersJson);
+  const title = redactSecrets(firstString(membersJson?.title, planJson?.goal?.title));
+  const goalTitle = redactSecrets(planJson?.goal?.title);
+  const goalLine = redactSecrets(firstString(planJson?.goal?.line, planJson?.goal));
+  const tasks = parseSwarmTasks(planJson?.tasks);
+  const boardAll = readSwarmBoard(realSwarmDir, "board.jsonl");
+
+  const totalCount = roster.length;
+  const activeCount = roster.filter((m) => !m.killed).length;
+  const limit = Number.isFinite(maxBoardMessages) && maxBoardMessages > 0 ? Math.floor(maxBoardMessages) : 0;
+  const boardRecent = limit > 0 ? boardAll.slice(-limit) : [];
+  const hasTasks = Array.isArray(tasks) ? tasks.length > 0 : Object.keys(tasks).length > 0;
+
+  if (!title && !goalTitle && !goalLine && !hasTasks && roster.length === 0 && boardAll.length === 0) {
+    return null;
+  }
+
+  return {
+    title,
+    activeCount,
+    totalCount,
+    goalTitle,
+    goalLine,
+    tasks,
+    roster,
+    boardAll,
+    boardRecent,
+  };
+}
+
+function neutralizeSwarmTags(text) {
+  return String(text ?? "").replace(
+    /<(\/?)(swarm-state|conversation-checkpoint|cowork-brief|summary|recent-turns|git|sub-agents|full-transcript|goal|ownership|reply-channel)(\b[^>]*)>/gi,
+    "&lt;$1$2$3&gt;",
+  );
+}
+
+function formatSwarmGoal(swarm) {
+  return [swarm.goalTitle, swarm.goalLine].filter(Boolean).join(" — ");
+}
+
+function formatSwarmMember(member, sep) {
+  return [member.name, member.role || "-", member.phase || "-", member.workspace || "-", member.model || "-"].join(sep);
+}
+
+function formatBoardPostHeader(post) {
+  return `[#${post.seq ?? "?"} ${post.agent || "-"}${post.kind ? ` ${post.kind}` : ""}]`;
+}
+
+function formatSwarmMarkdown(swarm) {
+  const lines = ["## Swarm State & Board", ""];
+  if (swarm.title) lines.push(`- **Title:** ${swarm.title}`);
+  if (swarm.totalCount > 0) lines.push(`- **Members:** ${swarm.activeCount}/${swarm.totalCount} active`);
+  const goal = formatSwarmGoal(swarm);
+  if (goal) lines.push(`- **Goal:** ${goal}`);
+
+  const taskLines = formatTaskEntries(swarm.tasks);
+  if (taskLines.length > 0) {
+    lines.push("", "### Tasks", "");
+    for (const line of taskLines) lines.push(`- ${line}`);
+  }
+
+  if (swarm.roster.length > 0) {
+    lines.push("", "### Roster", "");
+    for (const m of swarm.roster) {
+      lines.push(`- ${formatSwarmMember(m, " | ")}`);
+    }
+  }
+
+  if (swarm.boardAll.length > 0) {
+    lines.push("", "### Board", "");
+    for (const post of swarm.boardAll) {
+      const stamp = post.time ? ` (${post.time})` : "";
+      lines.push(`- ${formatBoardPostHeader(post)}${stamp} ${post.text}`);
+    }
+  }
+
+  lines.push("", "");
+  return lines.join("\n");
+}
+
+function formatSwarmXml(swarm, { boardPosts = swarm.boardRecent, maxPostChars = 0, includeDetails = true, maxBodyBytes = null } = {}) {
+  const bodyLines = [];
+  const goal = formatSwarmGoal(swarm);
+  if (goal) bodyLines.push(`goal: ${neutralizeSwarmTags(goal)}`);
+
+  if (includeDetails) {
+    const taskLines = formatTaskEntries(swarm.tasks);
+    if (taskLines.length > 0) {
+      bodyLines.push("tasks:");
+      for (const line of taskLines) bodyLines.push(`- ${neutralizeSwarmTags(line)}`);
+    }
+    if (swarm.roster.length > 0) {
+      bodyLines.push("roster:");
+      for (const m of swarm.roster) {
+        bodyLines.push(`- ${neutralizeSwarmTags(formatSwarmMember(m, " "))}`);
+      }
+    }
+  }
+
+  if (boardPosts.length > 0) {
+    bodyLines.push(`board (${boardPosts.length}/${swarm.boardAll.length}):`);
+    for (const post of boardPosts) {
+      const text = maxPostChars > 0 ? truncateText(post.text, maxPostChars) : post.text;
+      bodyLines.push(neutralizeSwarmTags(`${formatBoardPostHeader(post)} ${text}`.trim()));
+    }
+  }
+
+  let body = bodyLines.join("\n");
+  if (typeof maxBodyBytes === "number" && Buffer.byteLength(body, "utf8") > maxBodyBytes) {
+    body = maxBodyBytes > 0 ? truncateBytes(body, maxBodyBytes) : "";
+  }
+
+  const attrTitle = escapeAttr(truncateText(swarm.title, 240));
+  return `<swarm-state title="${attrTitle}" active="${escapeAttr(swarm.activeCount)}" total="${escapeAttr(swarm.totalCount)}">${body ? `\n${body}\n` : ""}</swarm-state>`;
 }
 
 export function getHcSubAgents({ parentId, sessionCwd, mentionedTerminals = [], execFile = execFileSync } = {}) {
@@ -447,6 +779,9 @@ export function formatCheckpoint(session, git, subAgents) {
   } else {
     parts.push(`<sub-agents count="0"></sub-agents>`);
   }
+  if (session.swarm) {
+    parts.push(formatSwarmXml(session.swarm));
+  }
   parts.push(`<full-transcript>${session.transcriptPath}</full-transcript>`);
   parts.push(`</conversation-checkpoint>`);
   return parts.join("\n");
@@ -512,8 +847,13 @@ export function buildCoworkBrief({ session, git, mode = "reviewer", goal = "", p
   let goalText = truncateText(redactSecrets(goal || "Assist Lead according to the ownership contract."), 4000);
   let gitStatus = truncateText(git.status || "(clean)", 3000);
   let turnSlice = [...allTurns];
+  const swarm = session?.swarm || null;
+  let swarmBoardSlice = [...(swarm?.boardRecent || [])];
+  let swarmDetails = true;
+  let includeSwarm = Boolean(swarm);
+  let swarmBodyMaxBytes = null;
 
-  const render = (sum, turns, curGoal, curStatus) => {
+  const render = () => {
     const attrs = [
       `parent="${escapeAttr(effectiveParent)}"`,
       `mode="${escapeAttr(mode)}"`,
@@ -521,44 +861,84 @@ export function buildCoworkBrief({ session, git, mode = "reviewer", goal = "", p
       ...(allowFiles.length ? [`allow="${escapeAttr(allowFiles.join(","))}"`] : []),
     ].join(" ");
     const blocks = [`<cowork-brief ${attrs}>`];
-    blocks.push(`<goal>${curGoal}</goal>`);
+    blocks.push(`<goal>${goalText}</goal>`);
     blocks.push(`<ownership mode="${escapeAttr(mode)}">${ownershipText}</ownership>`);
-    if (sum) blocks.push(`<summary>\n${sum}\n</summary>`);
-    if (turns.length) blocks.push(`<recent-turns count="${turns.length}">\n${formatTurns(turns, 650)}\n</recent-turns>`);
-    blocks.push(`<git branch="${escapeAttr(git.branch || session?.branch || "")}">\n${curStatus || "(clean)"}\n</git>`);
+    if (summary) blocks.push(`<summary>\n${summary}\n</summary>`);
+    if (turnSlice.length) blocks.push(`<recent-turns count="${turnSlice.length}">\n${formatTurns(turnSlice, 650)}\n</recent-turns>`);
+    blocks.push(`<git branch="${escapeAttr(git.branch || session?.branch || "")}">\n${gitStatus || "(clean)"}\n</git>`);
+    if (includeSwarm && swarm) {
+      blocks.push(
+        formatSwarmXml(swarm, {
+          boardPosts: swarmBoardSlice,
+          maxPostChars: 650,
+          includeDetails: swarmDetails,
+          maxBodyBytes: swarmBodyMaxBytes,
+        }),
+      );
+    }
     if (session?.transcriptPath) blocks.push(`<full-transcript>${session.transcriptPath}</full-transcript>`);
     blocks.push(`<reply-channel>hc send ${effectiveParent} "&lt;result or blocker&gt;"</reply-channel>`);
     blocks.push(`</cowork-brief>`);
     return blocks.join("\n");
   };
 
-  let output = render(summary, turnSlice, goalText, gitStatus);
-  while (Buffer.byteLength(output, "utf8") > maxBytes && turnSlice.length > 1) {
+  const byteLen = (s) => Buffer.byteLength(s, "utf8");
+  const overBudget = () => byteLen(output) > maxBytes;
+  const trimToBudget = (val) => truncateBytes(val, Math.max(0, byteLen(val) - (byteLen(output) - maxBytes)));
+
+  let output = render();
+  while (overBudget() && swarmBoardSlice.length > 2) {
+    swarmBoardSlice.shift();
+    output = render();
+  }
+  while (overBudget() && turnSlice.length > 1) {
     turnSlice.shift();
-    output = render(summary, turnSlice, goalText, gitStatus);
+    output = render();
   }
-  if (Buffer.byteLength(output, "utf8") > maxBytes && summary.length > 1200) {
+  while (overBudget() && swarmBoardSlice.length > 0) {
+    swarmBoardSlice.shift();
+    output = render();
+  }
+  if (!overBudget()) return output;
+
+  if (summary.length > 1200) {
     summary = truncateText(summary, 1200);
-    output = render(summary, turnSlice, goalText, gitStatus);
+    output = render();
   }
-  if (Buffer.byteLength(output, "utf8") > maxBytes && turnSlice.length > 0) {
+  if (overBudget() && turnSlice.length > 0) {
     turnSlice = [];
-    output = render(summary, turnSlice, goalText, gitStatus);
+    output = render();
   }
-  if (Buffer.byteLength(output, "utf8") > maxBytes && gitStatus) {
-    const excess = Buffer.byteLength(output, "utf8") - maxBytes;
-    gitStatus = truncateBytes(gitStatus, Math.max(0, Buffer.byteLength(gitStatus, "utf8") - excess));
-    output = render(summary, turnSlice, goalText, gitStatus);
+  if (overBudget() && swarm && swarmDetails) {
+    swarmDetails = false;
+    output = render();
   }
-  if (Buffer.byteLength(output, "utf8") > maxBytes && summary) {
-    const excess = Buffer.byteLength(output, "utf8") - maxBytes;
-    summary = truncateBytes(summary, Math.max(0, Buffer.byteLength(summary, "utf8") - excess));
-    output = render(summary, turnSlice, goalText, gitStatus);
+  if (overBudget() && gitStatus) {
+    gitStatus = trimToBudget(gitStatus);
+    output = render();
   }
-  if (Buffer.byteLength(output, "utf8") > maxBytes && goalText) {
-    const excess = Buffer.byteLength(output, "utf8") - maxBytes;
-    goalText = truncateBytes(goalText, Math.max(0, Buffer.byteLength(goalText, "utf8") - excess));
-    output = render(summary, turnSlice, goalText, gitStatus);
+  if (overBudget() && summary) {
+    summary = trimToBudget(summary);
+    output = render();
+  }
+  if (overBudget() && goalText) {
+    goalText = trimToBudget(goalText);
+    output = render();
+  }
+  if (overBudget() && includeSwarm && swarm) {
+    const swarmBlock = formatSwarmXml(swarm, { boardPosts: swarmBoardSlice, maxPostChars: 650, includeDetails: swarmDetails });
+    const excess = byteLen(output) - maxBytes;
+    const tagOverhead = byteLen(formatSwarmXml(swarm, { boardPosts: [], includeDetails: false, maxBodyBytes: 0 }));
+    swarmBodyMaxBytes = Math.max(0, byteLen(swarmBlock) - tagOverhead - 2 - excess);
+    output = render();
+    if (overBudget()) {
+      swarmBodyMaxBytes = 0;
+      output = render();
+    }
+    if (overBudget()) {
+      includeSwarm = false;
+      output = render();
+    }
   }
   return output;
 }
@@ -745,6 +1125,7 @@ async function main() {
       turns: session.recentTurns,
       git,
       subAgents,
+      swarm: session.swarm ?? null,
       checkpoint,
     }, null, 2)}\n`);
   } else {
