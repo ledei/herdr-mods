@@ -3,14 +3,17 @@
 set -eu
 
 repo=$(cd "$(dirname "$0")" && pwd)
-usage() { echo "usage: ./install.sh <mod> [--home DIR]   (mods: $(cd "$repo" && ls -d */mod 2>/dev/null | sed 's,/mod$,,' | tr '\n' ' ')panel)" >&2; exit 2; }
+usage() { echo "usage: ./install.sh [--connect-agents|--no-connect] <mod> [--home DIR]   (mods: $(cd "$repo" && ls -d */mod 2>/dev/null | sed 's,/mod$,,' | tr '\n' ' ')panel)" >&2; exit 2; }
 fail() { echo "install.sh: $*" >&2; exit 1; }
 
 name=""
 home="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
+connect=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --home) [ $# -ge 2 ] || usage; home=$2; shift 2 ;;
+    --connect-agents) connect=yes; shift ;;
+    --no-connect) connect=no; shift ;;
     -h|--help) usage ;;
     -*) usage ;;
     *) [ -z "$name" ] || usage; name=$1; shift ;;
@@ -121,6 +124,66 @@ if [ "$name" = panel ]; then
   echo "Done. Restart Herdr (or reload its mods). Your mods open in your layout's side panel (see README.md, One side panel)."
   exit 0
 fi
+
+# Handoff CLI binaries and hc co-worker templates.
+if [ "$name" = handoff ]; then
+  mkdir -p "$home/bin"
+  for f in herdr-handoff.mjs setup-agents.mjs agy-preinvocation-hook.mjs; do
+    [ -f "$src/bin/$f" ] || fail "missing $src/bin/$f"
+    cp "$src/bin/$f" "$home/bin/.$f.new"
+    chmod 755 "$home/bin/.$f.new"
+    mv -f "$home/bin/.$f.new" "$home/bin/$f"
+  done
+  node=$(command -v node || true)
+  if [ -n "$node" ]; then
+    printf '#!/bin/sh\n# Installed by herdr-mods install.sh: checkpoint & coworker launcher.\nHERDR_APP_HOME="${HERDR_APP_HOME:-%s}" exec "%s" "$(dirname "$0")/herdr-handoff.mjs" "$@"\n' "$home" "$node" > "$home/bin/.herdr-handoff.new"
+  else
+    printf '#!/bin/sh\n# Installed by herdr-mods install.sh: checkpoint & coworker launcher.\nHERDR_APP_HOME="${HERDR_APP_HOME:-%s}" exec "$(dirname "$0")/herdr-handoff.mjs" "$@"\n' "$home" > "$home/bin/.herdr-handoff.new"
+  fi
+  chmod 755 "$home/bin/.herdr-handoff.new"
+  mv -f "$home/bin/.herdr-handoff.new" "$home/bin/herdr-handoff"
+  echo "Installed CLI tools: $home/bin/herdr-handoff"
+
+  core_cfg="${HERDR_CORE_CONFIG:-$HOME/.config/herdr-core}"
+  tpl_dir="$core_cfg/templates"
+  mkdir -p "$tpl_dir"
+  for f in "$src/templates"/*.md; do
+    [ -f "$f" ] || continue
+    base=$(basename "$f")
+    dest="$tpl_dir/$base"
+    if [ ! -e "$dest" ]; then
+      cp "$f" "$tpl_dir/.$base.new"
+      mv -f "$tpl_dir/.$base.new" "$dest"
+      echo "Installed template: $dest"
+    elif ! cmp -s "$f" "$dest"; then
+      echo "Kept customized template: $dest (differs from $f)"
+    fi
+  done
+fi
+
+# Bidirectional opt-in agent MCP/hook wiring (--connect-agents or interactive TTY 'y'; --no-connect/non-TTY skips).
+case "$name" in
+  browser|ios-sim|atelier|handoff)
+    if [ -f "$repo/handoff/bin/setup-agents.mjs" ]; then
+      do_connect=no
+      if [ "$connect" = yes ]; then
+        do_connect=yes
+      elif [ -z "$connect" ] && [ -t 0 ] && [ -t 1 ]; then
+        printf "Connect Claude, Codex, and Antigravity MCPs/hooks to %s? [y/N] " "$home"
+        read -r ans || ans=""
+        case "$ans" in y|Y|yes|YES) do_connect=yes ;; esac
+      fi
+      if [ "$do_connect" = yes ]; then
+        node=$(command -v node || true)
+        [ -n "$node" ] || fail "node is required to connect agents (--connect-agents)."
+        "$node" "$repo/handoff/bin/setup-agents.mjs" install --app-home "$home" --real || fail "setup-agents failed (see above)."
+      else
+        echo "Skipped agent MCP/hooks setup. To connect Claude, Codex, and Antigravity manually, run:"
+        echo "  node \"$repo/handoff/bin/setup-agents.mjs\" install --app-home \"$home\" --real"
+      fi
+    fi
+    ;;
+esac
 
 echo "Done. Restart Herdr (or reload its mods), then see $name/README.md for how to open and use it."
 # Every mod lives in the side panel of your own layout: install or update the panel too.

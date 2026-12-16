@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Handoff",
+  "overlay": { "kind": "popup", "width": 320, "height": 340 },
+  "palette": [
+    { "title": "Hand off or spawn co-worker", "command": "mod.open", "args": { "name": "handoff" }, "words": "handoff coworker" }
+  ]
+}
