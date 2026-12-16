@@ -61,7 +61,8 @@ export default class HandoffMenu extends View {
           const info = JSON.parse(g.stdout);
           const tuiCwd = info.foreground?.cwd || folder;
           const terminal = { pid: info.pid, argv: info.argv, foreground: info.foreground && { pid: info.foreground.pid, argv: info.foreground.argv } };
-          const args = ["tui-session", "--provider", agentKey, "--terminal", JSON.stringify(terminal), "--cwd", tuiCwd];
+          const label = term.labels?.["herdr-chat.session"] || term.labels?.["revive.session"] || "";
+          const args = ["tui-session", "--provider", agentKey, "--terminal", JSON.stringify(terminal), "--cwd", tuiCwd, ...(label ? ["--label", label] : [])];
           const [cmd, rest] = /\.mjs$/.test(cfg.host) ? [cfg.node || "node", [cfg.host, ...args]] : [cfg.host, args];
           const r = await exec(cmd, rest);
           if (r.code === 0) {
@@ -105,7 +106,9 @@ export default class HandoffMenu extends View {
         const data = JSON.parse(res.stdout);
         const targetFolder = typeof data.cwd === "string" && data.cwd ? data.cwd : cwd;
         if (kind === "agent") {
-          const argv = agent.key === "codex" && !agent.run.includes("--no-daemon") ? [...agent.run, "--no-daemon"] : agent.run;
+          let argv = [...agent.run];
+          if (agent.key === "codex" && !argv.includes("--no-daemon")) argv.push("--no-daemon");
+          if ((agent.key === "agy" || agent.key === "antigravity") && !argv.includes("-i") && !argv.includes("--prompt-interactive")) argv.push("-i");
           run("tab.new", { space: foc?.space, folder: targetFolder, argv, task: data.checkpoint });
         } else if (kind === "chat") {
           cx.write_to_clipboard(data.checkpoint);

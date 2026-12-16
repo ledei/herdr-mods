@@ -1072,8 +1072,15 @@ async function main() {
     throw new Error(`Missing session ID or --file.\n\n${usage()}`);
   }
 
-  const effectiveCwd = opts.cwd !== process.cwd() ? opts.cwd : (session?.cwd && existsSync(session.cwd) ? session.cwd : opts.cwd);
-  const git = getGitInfo(effectiveCwd);
+  let effectiveCwd = opts.cwd !== process.cwd() ? opts.cwd : (session?.cwd && existsSync(session.cwd) ? session.cwd : opts.cwd);
+  let git = getGitInfo(effectiveCwd);
+  if (!git.root && session?.cwd && existsSync(session.cwd) && path.resolve(session.cwd) !== path.resolve(effectiveCwd)) {
+    const sessionGit = getGitInfo(session.cwd);
+    if (sessionGit.root) {
+      git = sessionGit;
+      effectiveCwd = session.cwd;
+    }
+  }
   const parentId = opts.parent || process.env.HC_TERMINAL_ID || "";
 
   if (opts.brief) {
@@ -1120,6 +1127,7 @@ async function main() {
     process.stdout.write(`${JSON.stringify({
       id: session.id,
       provider: session.provider,
+      cwd: git.root || session.cwd || effectiveCwd,
       transcriptPath: session.transcriptPath,
       compactSummary: session.compactSummary,
       turns: session.recentTurns,

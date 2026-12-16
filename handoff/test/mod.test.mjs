@@ -254,3 +254,37 @@ test("handoff kind === 'chat' with explicit target provider overrides source pro
     },
   ]);
 });
+
+test("handoff kind === 'agent' appends -i for Antigravity so task prompt is accepted", async () => {
+  resetEnv();
+  mockState.execResult = {
+    code: 0,
+    stdout: JSON.stringify({
+      id: "s1",
+      provider: "claude",
+      cwd: "/repo/proj",
+      transcriptPath: "/tmp/state/s1.md",
+      checkpoint: "<conversation-checkpoint>agy-cp</conversation-checkpoint>",
+    }),
+    stderr: "",
+  };
+
+  const { cx, done } = makeCx();
+  const menu = new HandoffMenu();
+  menu.init({}, cx);
+  menu.handoff(cx, "agent", { key: "agy", name: "Antigravity", run: ["agy"] });
+  await done;
+
+  assert.deepEqual(mockState.runs, [
+    {
+      name: "tab.new",
+      args: {
+        space: "sp1",
+        folder: "/repo/proj",
+        argv: ["agy", "-i"],
+        task: "<conversation-checkpoint>agy-cp</conversation-checkpoint>",
+      },
+    },
+  ]);
+  assert.equal(mockState.closedOverlay, "ov-handoff");
+});
