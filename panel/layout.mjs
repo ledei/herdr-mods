@@ -66,12 +66,14 @@ export function copyOf(tree, name) {
   return { ...structuredClone(tree), title };
 }
 
-const isChatMod = (mod) => mod === "chat" || mod === "new-chat" || (typeof mod === "string" && mod.startsWith("chat-"));
-const isChatNode = (n) => isChatMod(n?.content?.mod) || ["new-chat", "new-chat-commands", "chat-side", "chat-menu", "chat-agents"].includes(n?.id);
+const CHAT_IDS = new Set(["new-chat", "new-chat-commands", "chat-side", "chat-menu", "chat-agents"]);
+const isChatPrefix = (s) => typeof s === "string" && s.startsWith("chat-");
+const isChatMod = (mod) => mod === "chat" || mod === "new-chat" || isChatPrefix(mod);
+const isChatNode = (n) => isChatMod(n?.content?.mod) || CHAT_IDS.has(n?.id);
 const usesChat = (n) => isChatNode(n) || (n?.children ?? []).some(usesChat);
 const hasChat = (tree) => Boolean(
   tree && (
-    (typeof tree.terminal_menu === "string" && tree.terminal_menu.startsWith("chat-")) ||
+    isChatPrefix(tree.terminal_menu) ||
     (Array.isArray(tree.floating) && tree.floating.some(usesChat)) ||
     usesChat(tree)
   )
@@ -80,9 +82,7 @@ const hasChat = (tree) => Boolean(
 /** Preserves herdr-chat slots and non-conflicting link handlers from an existing copy onto a regenerated layout. */
 function preserveChat(target, source) {
   if (!source) return target;
-  if (typeof source.terminal_menu === "string" && source.terminal_menu.startsWith("chat-")) {
-    target.terminal_menu = source.terminal_menu;
-  }
+  if (isChatPrefix(source.terminal_menu)) target.terminal_menu = source.terminal_menu;
   if (Array.isArray(source.floating)) {
     const chatFloats = source.floating.filter(usesChat);
     if (chatFloats.length) {
@@ -98,16 +98,14 @@ function preserveChat(target, source) {
   }
   const copyChatNodes = (srcNode) => {
     if (!srcNode || typeof srcNode !== "object") return;
-    if (isChatNode(srcNode) && srcNode.id && srcNode.content !== undefined) {
-      const dst = find(target, srcNode.id);
-      if (dst) dst.content = structuredClone(srcNode.content);
+    const dst = srcNode.id ? find(target, srcNode.id) : null;
+    if (dst && isChatNode(srcNode) && srcNode.content !== undefined) {
+      dst.content = structuredClone(srcNode.content);
     }
+    const canAdopt = dst && Array.isArray(dst.children);
     for (const c of srcNode.children ?? []) {
-      if (isChatNode(c) && srcNode.id) {
-        const dstParent = find(target, srcNode.id);
-        if (dstParent && Array.isArray(dstParent.children) && !(c.id && find(target, c.id))) {
-          dstParent.children.push(structuredClone(c));
-        }
+      if (canAdopt && isChatNode(c) && !(c.id && find(target, c.id))) {
+        dst.children.push(structuredClone(c));
       }
       copyChatNodes(c);
     }

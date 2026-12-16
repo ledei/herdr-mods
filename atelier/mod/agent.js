@@ -17,37 +17,35 @@ export function setup(app) {
     const sp = space();
     if (!sp) return [];
     const all = agents().filter((a) => a.space === sp.id);
-    const spaceTabs = new Set((sp.tabs ?? []).map((t) => t.id));
     const tabById = new Map((sp.tabs ?? []).map((t) => [t.id, t]));
     const allPanes = panes();
     const f = focused();
     const chatPanes = shared("herdr-chat.panes");
+    const chatEntries = chatPanes && typeof chatPanes === "object" ? Object.entries(chatPanes) : [];
 
     const entries = [];
     const claimed = new Set();
 
-    if (chatPanes && typeof chatPanes === "object") {
-      for (const [paneId, cp] of Object.entries(chatPanes)) {
-        if (!cp || typeof cp !== "object") continue;
-        const paneInfo = allPanes.find((p) => p.pane === paneId);
-        if (!paneInfo || !spaceTabs.has(paneInfo.tab)) continue;
-        const host = cp.terminal ? all.find((a) => a.address === cp.terminal) : null;
-        if (host) claimed.add(host.address);
-        const key = cp.terminal || `chat:${paneId}`;
-        entries.push({
-          key,
-          baseName: cp.name || host?.program?.name || cp.provider || "Chat",
-          tabName: tabById.get(paneInfo.tab)?.name || host?.tab_name || "",
-          address: key,
-          status: host?.status ?? "idle",
-          focused: Boolean(paneInfo.focused || f?.pane === paneId || host?.focused),
-          isChat: true,
-          pane: paneId,
-          chat: cp.chat ?? null,
-          terminal: cp.terminal ?? null,
-          progKey: cp.provider || host?.program?.key || "chat",
-        });
-      }
+    for (const [paneId, cp] of chatEntries) {
+      if (!cp || typeof cp !== "object") continue;
+      const paneInfo = allPanes.find((p) => p.pane === paneId);
+      if (!paneInfo || !tabById.has(paneInfo.tab)) continue;
+      const host = cp.terminal ? all.find((a) => a.address === cp.terminal) : null;
+      if (host) claimed.add(host.address);
+      const key = cp.terminal || `chat:${paneId}`;
+      entries.push({
+        key,
+        baseName: cp.name || host?.program?.name || cp.provider || "Chat",
+        tabName: tabById.get(paneInfo.tab)?.name || host?.tab_name || "",
+        address: key,
+        status: host?.status ?? "idle",
+        focused: Boolean(paneInfo.focused || f?.pane === paneId || host?.focused),
+        isChat: true,
+        pane: paneId,
+        chat: cp.chat ?? null,
+        terminal: cp.terminal ?? null,
+        progKey: cp.provider || host?.program?.key || "chat",
+      });
     }
 
     for (const a of all) {

@@ -36,11 +36,19 @@ export function formatAtelierStage(items, canvasPath) {
   for (let i = 0; i < items.length; i++) {
     const a = items[i];
     if (!a || typeof a !== "object") continue;
-    const files = Array.isArray(a.files) ? a.files : [];
-    const pngs = files.filter((f) => typeof f?.path === "string" && (f.role === "png" || f.role === "filmstrip" || /\.png$/i.test(f.path)));
-    for (const f of pngs) if (!images.includes(f.path)) images.push(f.path);
-    const otherFiles = files.filter((f) => typeof f?.path === "string" && !pngs.includes(f)).map((f) => f.path);
-    const kind = a.kind === "rec" ? `Recording (${a.seconds ?? "?"}s, ${a.frames ?? "?"} frames)` : a.kind === "el" ? "Element" : "Markup";
+    const otherFiles = [];
+    for (const f of Array.isArray(a.files) ? a.files : []) {
+      if (typeof f?.path !== "string") continue;
+      const isPng = f.role === "png" || f.role === "filmstrip" || /\.png$/i.test(f.path);
+      if (isPng) {
+        if (!images.includes(f.path)) images.push(f.path);
+      } else {
+        otherFiles.push(f.path);
+      }
+    }
+    let kind = "Markup";
+    if (a.kind === "rec") kind = `Recording (${a.seconds ?? "?"}s, ${a.frames ?? "?"} frames)`;
+    else if (a.kind === "el") kind = "Element";
     lines.push(`${i + 1}. ${kind}${a.board ? ` on ${a.board}` : ""}`);
     const anchors = (Array.isArray(a.anchors) ? a.anchors : []).map((x) => (x?.label ? `${x.id} (${x.label})` : x?.id)).filter(Boolean);
     if (anchors.length) lines.push(`   anchors: ${anchors.join(", ")}`);

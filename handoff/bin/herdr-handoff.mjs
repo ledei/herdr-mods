@@ -183,6 +183,20 @@ export async function parseSessionFile(filePath, opts = {}) {
   const fallbackCodexTurns = [];
   const mentionedTerminals = new Set();
 
+  const recordTurn = (role, rawText, ts, tools) => {
+    const mdRole = role === "user" ? "User" : "Assistant";
+    const trimmed = typeof rawText === "string" ? rawText.trim() : "";
+    if (!trimmed) {
+      if (tools?.length) writeMdEntry(mdStream, mdRole, "", ts, tools);
+      return "";
+    }
+    const clean = redactSecrets(trimmed);
+    turnCount++;
+    pushTurn(recentTurns, maxRecentTurns, { role, text: clean, ts: ts || "" });
+    writeMdEntry(mdStream, mdRole, clean, ts, tools);
+    return clean;
+  };
+
   mdStream.write(`# Session Transcript: ${initialId}\n\nSource: \`${filePath}\`\n\n---\n\n`);
 
   const rl = createInterface({
@@ -225,16 +239,8 @@ export async function parseSessionFile(filePath, opts = {}) {
 
         if (rec.type === "user" || rec.type === "assistant") {
           const { text, tools } = extractClaudeBlocks(rec.message?.content);
-          const role = rec.type === "user" ? "User" : "Assistant";
-          if (text) {
-            const clean = redactSecrets(text);
-            for (const m of clean.matchAll(/<hc[^>]*>(t[0-9a-z]+)\b/gi)) mentionedTerminals.add(m[1]);
-            turnCount++;
-            pushTurn(recentTurns, maxRecentTurns, { role: rec.type, text: clean, ts: rec.timestamp || "" });
-            writeMdEntry(mdStream, role, clean, rec.timestamp, tools);
-          } else if (tools.length > 0) {
-            writeMdEntry(mdStream, role, "", rec.timestamp, tools);
-          }
+          const clean = recordTurn(rec.type, text, rec.timestamp, tools);
+          for (const m of clean.matchAll(/<hc[^>]*>(t[0-9a-z]+)\b/gi)) mentionedTerminals.add(m[1]);
         }
       } else if (detectedProvider === "codex") {
         const p = rec.payload && typeof rec.payload === "object" ? rec.payload : {};
@@ -248,52 +254,30 @@ export async function parseSessionFile(filePath, opts = {}) {
           continue;
         }
         if (rec.type === "event_msg") {
-          if (p.type === "user_message" && typeof p.message === "string" && p.message.trim()) {
+          const role = p.type === "user_message" ? "user" : p.type === "agent_message" ? "assistant" : null;
+          if (role && typeof p.message === "string" && p.message.trim()) {
             sawCodexEventMsg = true;
-            const clean = redactSecrets(p.message.trim());
-            turnCount++;
-            pushTurn(recentTurns, maxRecentTurns, { role: "user", text: clean, ts: rec.timestamp || "" });
-            writeMdEntry(mdStream, "User", clean, rec.timestamp);
-          } else if (p.type === "agent_message" && typeof p.message === "string" && p.message.trim()) {
-            sawCodexEventMsg = true;
-            const clean = redactSecrets(p.message.trim());
-            turnCount++;
-            pushTurn(recentTurns, maxRecentTurns, { role: "assistant", text: clean, ts: rec.timestamp || "" });
-            writeMdEntry(mdStream, "Assistant", clean, rec.timestamp);
+            recordTurn(role, p.message, rec.timestamp);
           }
           continue;
         }
         if (rec.type === "response_item") {
-          if (p.type === "function_call" && p.name) {
-            writeMdEntry(mdStream, "Assistant", "", rec.timestamp, [String(p.name)]);
-          } else if (p.type === "custom_tool_call" && p.name) {
+          if ((p.type === "function_call" || p.type === "custom_tool_call") && p.name) {
             writeMdEntry(mdStream, "Assistant", "", rec.timestamp, [String(p.name)]);
           } else if (p.type === "message" && (p.role === "user" || p.role === "assistant")) {
             const raw = extractCodexResponseText(p.content);
             if (!raw || raw.startsWith("# AGENTS.md instructions") || raw.startsWith("<permissions instructions>") || raw.startsWith("<environment_context>")) {
               continue;
             }
-            const clean = redactSecrets(raw);
-            pushTurn(fallbackCodexTurns, maxRecentTurns, { role: p.role, text: clean, ts: rec.timestamp || "", mdRole: p.role === "user" ? "User" : "Assistant" });
+            pushTurn(fallbackCodexTurns, maxRecentTurns, { role: p.role, text: redactSecrets(raw), ts: rec.timestamp || "" });
           }
         }
       } else if (detectedProvider === "agy") {
         if (rec.type === "USER_INPUT" && typeof rec.content === "string" && rec.content.trim()) {
-          const clean = redactSecrets(stripUserRequestWrapper(rec.content.trim()));
-          turnCount++;
-          pushTurn(recentTurns, maxRecentTurns, { role: "user", text: clean, ts: rec.created_at || "" });
-          writeMdEntry(mdStream, "User", clean, rec.created_at);
+          recordTurn("user", stripUserRequestWrapper(rec.content), rec.created_at);
         } else if (rec.type === "PLANNER_RESPONSE") {
           const tools = Array.isArray(rec.tool_calls) ? rec.tool_calls.map((t) => String(t?.name || "")).filter(Boolean) : [];
-          const raw = typeof rec.content === "string" ? rec.content.trim() : "";
-          if (raw) {
-            const clean = redactSecrets(raw);
-            turnCount++;
-            pushTurn(recentTurns, maxRecentTurns, { role: "assistant", text: clean, ts: rec.created_at || "" });
-            writeMdEntry(mdStream, "Assistant", clean, rec.created_at, tools);
-          } else if (tools.length > 0) {
-            writeMdEntry(mdStream, "Assistant", "", rec.created_at, tools);
-          }
+          recordTurn("assistant", rec.content, rec.created_at, tools);
         }
       }
     }
@@ -301,8 +285,8 @@ export async function parseSessionFile(filePath, opts = {}) {
     if (detectedProvider === "codex" && !sawCodexEventMsg && fallbackCodexTurns.length > 0) {
       for (const t of fallbackCodexTurns) {
         turnCount++;
-        pushTurn(recentTurns, maxRecentTurns, { role: t.role, text: t.text, ts: t.ts });
-        writeMdEntry(mdStream, t.mdRole, t.text, t.ts);
+        pushTurn(recentTurns, maxRecentTurns, t);
+        writeMdEntry(mdStream, t.role === "user" ? "User" : "Assistant", t.text, t.ts);
       }
     }
   } finally {
@@ -426,7 +410,9 @@ export function resolveWorktreeLocation(repoRoot, workerName, herdrAppHome) {
   const safeName = (workerName || "partner").replace(/[^a-z0-9_-]/gi, "-");
   const branch = `cowork/${safeName}`;
   if (configuredDir) {
-    const expanded = configuredDir.startsWith("~/") ? path.join(getHome(), configuredDir.slice(2)) : configuredDir === "~" ? getHome() : configuredDir;
+    let expanded = configuredDir;
+    if (configuredDir === "~") expanded = getHome();
+    else if (configuredDir.startsWith("~/")) expanded = path.join(getHome(), configuredDir.slice(2));
     return {
       worktreePath: path.resolve(expanded, repoName, `cowork-${safeName}`),
       branch,

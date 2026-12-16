@@ -23,6 +23,15 @@ const sq = (s) => `'${String(s).replaceAll("'", "'\\''")}'`;
 const readText = (f) => {
   try { return fs.readFileSync(f, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
 };
+const safeRealpath = (p) => {
+  try { return fs.realpathSync(p); } catch { return p; }
+};
+const readJsonSafe = (f, fallback = null) => {
+  try { return JSON.parse(readText(f) ?? 'null') ?? fallback; } catch { return fallback; }
+};
+const serverPresence = (servers) => (
+  servers ? Object.fromEntries([...HERDR_SERVERS, 'poo'].map((s) => [s, Boolean(servers[s])])) : {}
+);
 
 function which(name) {
   for (const d of (process.env.PATH ?? '').split(':').filter(Boolean)) {
@@ -61,8 +70,7 @@ export function detectTranslocatedPoo(options = {}) {
 
   const binPath = options.whichPoo !== undefined ? options.whichPoo : which('poo');
   if (binPath) {
-    let resolved = binPath;
-    try { resolved = fs.realpathSync(binPath); } catch { /* keep binPath */ }
+    const resolved = safeRealpath(binPath);
     if (isTranslocatedPooPath(binPath) || isTranslocatedPooPath(resolved)) {
       matches.push({ source: 'PATH', command: resolved });
     }
@@ -314,11 +322,8 @@ function runCli() {
   // Inspect existing poo commands across targeted configs before choosing poo action.
   const configPooEntries = [];
   const readJsonCmd = (file, target) => {
-    try {
-      const obj = JSON.parse(readText(file) ?? 'null');
-      const cmd = obj?.mcpServers?.poo?.command;
-      if (typeof cmd === 'string') configPooEntries.push({ source: `${target}:${file}`, command: cmd });
-    } catch { /* ignore */ }
+    const cmd = readJsonSafe(file)?.mcpServers?.poo?.command;
+    if (typeof cmd === 'string') configPooEntries.push({ source: `${target}:${file}`, command: cmd });
   };
   if (TARGETS.includes('claude')) readJsonCmd(CLAUDE.mcpFile, 'claude');
   if (TARGETS.includes('agy')) readJsonCmd(path.join(GEMINI, 'config', 'mcp_config.json'), 'agy');
@@ -331,15 +336,10 @@ function runCli() {
   const warnings = [];
   if (pooInfo.fixCommand) warnings.push(pooInfo.fixCommand);
 
+  const pathPoo = which('poo');
   const pooBinFallback = pooInfo.applicationsAppExists
     ? pooInfo.applicationsBin
-    : (() => {
-      const p = which('poo');
-      if (!p) return null;
-      let resolved = p;
-      try { resolved = fs.realpathSync(p); } catch { /* keep */ }
-      return isTranslocatedPooPath(p) || isTranslocatedPooPath(resolved) ? null : p;
-    })();
+    : (pathPoo && !isTranslocatedPooPath(pathPoo) && !isTranslocatedPooPath(safeRealpath(pathPoo)) ? pathPoo : null);
 
   const applyJsonMcp = (obj, withType) => {
     for (const name of HERDR_SERVERS) {
@@ -377,10 +377,10 @@ function runCli() {
         } else if (ACTION === 'uninstall') {
           results.claude = { mcp: applyEdit(CLAUDE.mcpFile, jsonEdit(uninstallJsonMcp)) };
         } else {
-          const obj = (() => { try { return JSON.parse(readText(CLAUDE.mcpFile) ?? '{}'); } catch { return null; } })();
+          const obj = readJsonSafe(CLAUDE.mcpFile, {});
           results.claude = {
             file: CLAUDE.mcpFile,
-            servers: obj?.mcpServers ? Object.fromEntries([...HERDR_SERVERS, 'poo'].map((s) => [s, Boolean(obj.mcpServers[s])])) : {},
+            servers: serverPresence(obj?.mcpServers),
           };
         }
       } else if (t === 'codex') {
@@ -434,12 +434,12 @@ function runCli() {
             hooks: applyEdit(hooksFile, jsonEdit((o) => { delete o['herdr-mods-context']; })),
           };
         } else {
-          const mcpObj = (() => { try { return JSON.parse(readText(mcpFile) ?? '{}'); } catch { return null; } })();
-          const hooksObj = (() => { try { return JSON.parse(readText(hooksFile) ?? '{}'); } catch { return null; } })();
+          const mcpObj = readJsonSafe(mcpFile, {});
+          const hooksObj = readJsonSafe(hooksFile, {});
           results.agy = {
             mcpFile,
             hooksFile,
-            servers: mcpObj?.mcpServers ? Object.fromEntries([...HERDR_SERVERS, 'poo'].map((s) => [s, Boolean(mcpObj.mcpServers[s])])) : {},
+            servers: serverPresence(mcpObj?.mcpServers),
             preInvocationHook: Boolean(hooksObj?.['herdr-mods-context']?.PreInvocation?.length),
           };
         }

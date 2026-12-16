@@ -301,13 +301,16 @@ export default class Browser extends View {
             focus: !this.multiPick,
             at: Date.now(),
           });
+          const label = m.summary ?? "Element";
           if (this.multiPick) {
             this.state = { ...this.state, selecting: true };
             this.tabOp("pick", { on: true });
-            notify({ title: `Element added to ${targetChat.name || targetChat.provider || "chat"}`, body: `${m.summary ?? "Element"} — pick another, or Esc to stop`, level: "success" });
-          } else {
-            notify({ title: `Element added to ${targetChat.name || targetChat.provider || "chat"}`, body: m.summary ?? "Element", level: "success" });
           }
+          notify({
+            title: `Element added to ${targetChat.name || targetChat.provider || "chat"}`,
+            body: this.multiPick ? `${label} — pick another, or Esc to stop` : label,
+            level: "success",
+          });
         } else if (this.multiPick && agentFocused()) {
           // The helper put the XML on the clipboard: paste it into the focused agent (no Enter), then pick again,
           // so several elements gather in the agent's prompt before the person writes and sends it. Esc or Select stops.

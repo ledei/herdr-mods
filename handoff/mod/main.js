@@ -4,7 +4,10 @@ import { appHome, checking, closeOverlay, exec, focused, home, knownAgents, noti
 
 const MODES = ["reviewer", "worktree", "split"];
 const PARTNERS = [["codex-coworker", "Codex"], ["agy-coworker", "Antigravity"], ["claude-coworker", "Claude"]];
-const agentIcon = (a, color) => a?.icon ? (a.tint ? svg(a.icon).size(13).flex_none().text_color(color) : image(a.icon).size(13).flex_none()) : svg("icons/agent.svg").size(13).flex_none().text_color(color);
+const agentIcon = (a, color) => {
+  if (a?.icon && !a.tint) return image(a.icon).size(13).flex_none();
+  return svg(a?.icon || "icons/agent.svg").size(13).flex_none().text_color(color);
+};
 
 export default class HandoffMenu extends View {
   init(_props, cx) {
@@ -34,11 +37,12 @@ export default class HandoffMenu extends View {
     if (labeled) return labeled;
     const ag = (term?.agent || term?.program?.key || "").toLowerCase();
     const slug = folder.replace(/[^A-Za-z0-9]/g, "-");
-    const cmd = ag.includes("agy") || ag.includes("antigravity")
-      ? 'ls -t "$1/.gemini/antigravity-cli/brain"/*/.system_generated/logs/transcript*.jsonl 2>/dev/null | head -n 1'
-      : ag.includes("codex")
-      ? 'ls -t "$1/.codex/sessions"/*/*/*/*.jsonl "$1/.codex/sessions"/*.jsonl 2>/dev/null | head -n 1'
-      : 'ls -t "$1/.claude/projects/$2"/*.jsonl 2>/dev/null | head -n 1';
+    let cmd = 'ls -t "$1/.claude/projects/$2"/*.jsonl 2>/dev/null | head -n 1';
+    if (ag.includes("agy") || ag.includes("antigravity")) {
+      cmd = 'ls -t "$1/.gemini/antigravity-cli/brain"/*/.system_generated/logs/transcript*.jsonl 2>/dev/null | head -n 1';
+    } else if (ag.includes("codex")) {
+      cmd = 'ls -t "$1/.codex/sessions"/*/*/*/*.jsonl "$1/.codex/sessions"/*.jsonl 2>/dev/null | head -n 1';
+    }
     try {
       const r = await exec("sh", ["-c", cmd, "sh", home(), slug]);
       return r.code === 0 ? r.stdout.trim() : "";
