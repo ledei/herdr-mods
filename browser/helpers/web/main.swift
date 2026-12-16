@@ -345,7 +345,7 @@ final class PickHandler: NSObject, WKScriptMessageHandler {
     let dir = selectionsDir
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let path = dir.appendingPathComponent("\(Int(Date().timeIntervalSince1970 * 1000)).png")
-    func finish() {
+    func finish(_ shotPath: String?) {
       xml = xml.replacingOccurrences(of: "__SHOT__", with: path.path)
       // Page text ends up pasted into a terminal: no control characters (a carriage return would press Enter).
       xml = String(String.UnicodeScalarView(xml.unicodeScalars.filter { $0 == "\n" || $0 == "\t" || $0.properties.generalCategory != .control }))
@@ -363,12 +363,17 @@ final class PickHandler: NSObject, WKScriptMessageHandler {
       }
       NSPasteboard.general.clearContents(); NSPasteboard.general.setString(xml, forType: .string)
       clipRefresh()
-      toPanels(["ev": "picked", "summary": summary], legacy: true)
+      var ev: [String: Any] = ["ev": "picked", "summary": summary, "xml": xml]
+      if let shotPath { ev["shot"] = shotPath }
+      toPanels(ev, legacy: true)
     }
     let cfg = WKSnapshotConfiguration(); cfg.rect = CGRect(x: n("x"), y: n("y"), width: max(1, n("w")), height: max(1, n("h")))
     web.takeSnapshot(with: cfg) { img, _ in
-      if let img = img, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) { try? png.write(to: path) }
-      finish()
+      var shotPath: String? = nil
+      if let img = img, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) {
+        if (try? png.write(to: path)) != nil { shotPath = path.path }
+      }
+      finish(shotPath)
     }
   }
 }

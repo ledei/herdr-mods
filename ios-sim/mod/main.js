@@ -442,7 +442,7 @@ export default class IosSim extends View {
   }
 
   /** What goes into the agent's prompt. */
-  prompt() {
+  prompt({ includeImages = true } = {}) {
     const d = this.device();
     const lines = [`Simulator: ${oneLine(d?.name) || "?"}, ${oneLine(d?.runtime) || "?"}`], unit = android(d) ? "px" : "pt";
     this.picks.forEach(({ el, note }, i) => {
@@ -451,7 +451,7 @@ export default class IosSim extends View {
       lines.push(`${i + 1}. ${oneLine(el.type)} "${oneLine(el.label)}"${id}`, `   frame ${x},${y} ${w}×${h} ${unit}`);
       const text = oneLine(note.value());
       if (text) lines.push(`   note: ${text}`);
-      if (el.imagePath) lines.push(`   image: ${oneLine(el.imagePath)}`);
+      if (includeImages && el.imagePath) lines.push(`   image: ${oneLine(el.imagePath)}`);
     });
     return clean(lines.join("\n"));
   }
@@ -459,13 +459,39 @@ export default class IosSim extends View {
   /** The focused pane when it runs an agent: agents turn on bracketed paste, so newlines don't send. */
   target() {
     const pane = focused()?.pane;
-    const p = pane && panes().find((x) => x.pane === pane && x.terminal && x.program?.agent);
-    return p ? { pane: p.pane, name: p.program.name || p.program.key || "agent" } : null;
+    if (!pane) return null;
+    const p = panes().find((x) => x.pane === pane && x.terminal && x.program?.agent);
+    if (p) return { pane: p.pane, name: p.program.name || p.program.key || "agent", isChat: false };
+    const cp = shared("herdr-chat.panes")?.[pane];
+    return cp ? { pane, chat: cp.chat ?? null, name: cp.provider || cp.name || "chat", isChat: true } : null;
   }
 
   // Stock Herdr has no "paste this text" command: the text goes on the clipboard and
   // terminal.paste pastes it into the agent's prompt (bracketed, so it isn't sent).
   paste(target, cx) {
+    if (target.isChat) {
+      const cropPaths = this.picks.map((p) => p.el?.imagePath).filter((p) => typeof p === "string" && p.length > 0);
+      const prev = shared("herdr-chat.stage");
+      const now = Date.now();
+      const list = (Array.isArray(prev) ? prev : prev && typeof prev === "object" ? [prev] : [])
+        .filter((x) => x && typeof x === "object" && !x.consumed && (!x.at || now - x.at < 10 * 60 * 1000));
+      setShared("herdr-chat.stage", [
+        ...list.slice(-15),
+        {
+          id: `ios-sim-${now}-${Math.random().toString(36).slice(2, 8)}`,
+          pane: target.pane,
+          chat: target.chat,
+          source: "ios-sim",
+          text: this.prompt({ includeImages: false }),
+          images: cropPaths,
+          focus: true,
+          at: now,
+        },
+      ]);
+      run("pane.focus", { pane: target.pane });
+      notify({ title: `Added to the ${target.name} prompt`, body: "Not sent: edit it, then press Return.", level: "success" });
+      return;
+    }
     cx.write_to_clipboard(this.prompt());
     run("pane.focus", { pane: target.pane });
     run("terminal.paste");

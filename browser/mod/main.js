@@ -43,11 +43,28 @@ const panelLeft = () => {
 // a key or a link shows the page before the pointer has crossed it.
 const gapsKey = () => `gaps:${shared("layout") ?? "?"}`;
 
+const STAGE_KEY = "herdr-chat.stage";
+const PANES_KEY = "herdr-chat.panes";
+
 // A picked element is page text: paste it by itself only where an agent reads it. A shell without bracketed paste
 // would run its lines.
 const agentFocused = () => {
   const f = focused();
   return Boolean(f && (f.agent || panes().find((p) => p.terminal === f.terminal)?.program?.agent));
+};
+
+const chatFocused = () => {
+  const f = focused();
+  const cp = f?.pane ? shared(PANES_KEY)?.[f.pane] : null;
+  return cp ? { pane: f.pane, ...cp } : null;
+};
+
+const stageToChat = (item) => {
+  const prev = shared(STAGE_KEY);
+  const now = Date.now();
+  const list = (Array.isArray(prev) ? prev : prev && typeof prev === "object" ? [prev] : [])
+    .filter((x) => x && typeof x === "object" && !x.consumed && (!x.at || now - x.at < 10 * 60 * 1000));
+  setShared(STAGE_KEY, [...list.slice(-15), item]);
 };
 
 const utf8 = (bytes) => decodeURIComponent(Array.from(bytes, (b) => "%" + b.toString(16).padStart(2, "0")).join(""));
@@ -271,8 +288,27 @@ export default class Browser extends View {
       this.state = { ...this.state, selecting: false, pickAgent: null };
       if (m.cancel || m.agent) this.multiPick = false;
       if (!m.cancel) {
+        const targetChat = !m.agent ? chatFocused() : null;
         if (m.agent) notify({ title: `Element sent to ${m.agent}`, body: m.summary ?? "Element", level: "success" });
-        else if (this.multiPick && agentFocused()) {
+        else if (targetChat) {
+          stageToChat({
+            id: `browser-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            pane: targetChat.pane,
+            chat: targetChat.chat ?? null,
+            source: "browser",
+            text: m.xml || m.summary || "",
+            images: m.shot ? [m.shot] : [],
+            focus: !this.multiPick,
+            at: Date.now(),
+          });
+          if (this.multiPick) {
+            this.state = { ...this.state, selecting: true };
+            this.tabOp("pick", { on: true });
+            notify({ title: `Element added to ${targetChat.name || targetChat.provider || "chat"}`, body: `${m.summary ?? "Element"} — pick another, or Esc to stop`, level: "success" });
+          } else {
+            notify({ title: `Element added to ${targetChat.name || targetChat.provider || "chat"}`, body: m.summary ?? "Element", level: "success" });
+          }
+        } else if (this.multiPick && agentFocused()) {
           // The helper put the XML on the clipboard: paste it into the focused agent (no Enter), then pick again,
           // so several elements gather in the agent's prompt before the person writes and sends it. Esc or Select stops.
           run("terminal.paste");

@@ -30,6 +30,25 @@ const base = (p) => p.replace(/\/+$/, "").split("/").pop() || p;
 const canvasName = (p) => (base(p) === "project" ? base(p.replace(/\/project\/?$/, "")) : base(p));
 const stop = (_e, cx) => cx.stop_propagation();
 
+export function formatAtelierStage(items, canvasPath) {
+  const images = [];
+  const lines = [canvasPath ? `Atelier: ${canvasName(canvasPath)}` : "Atelier"];
+  for (let i = 0; i < items.length; i++) {
+    const a = items[i];
+    if (!a || typeof a !== "object") continue;
+    const files = Array.isArray(a.files) ? a.files : [];
+    const pngs = files.filter((f) => typeof f?.path === "string" && (f.role === "png" || f.role === "filmstrip" || /\.png$/i.test(f.path)));
+    for (const f of pngs) if (!images.includes(f.path)) images.push(f.path);
+    const otherFiles = files.filter((f) => typeof f?.path === "string" && !pngs.includes(f)).map((f) => f.path);
+    const kind = a.kind === "rec" ? `Recording (${a.seconds ?? "?"}s, ${a.frames ?? "?"} frames)` : a.kind === "el" ? "Element" : "Markup";
+    lines.push(`${i + 1}. ${kind}${a.board ? ` on ${a.board}` : ""}`);
+    const anchors = (Array.isArray(a.anchors) ? a.anchors : []).map((x) => (x?.label ? `${x.id} (${x.label})` : x?.id)).filter(Boolean);
+    if (anchors.length) lines.push(`   anchors: ${anchors.join(", ")}`);
+    if (otherFiles.length) lines.push(`   files: ${otherFiles.join(", ")}`);
+  }
+  return { text: lines.join("\n"), images };
+}
+
 async function readText(path) {
   try { return String(await readFile(path, "utf8")); } catch { return null; }
 }
@@ -283,6 +302,7 @@ export default class Atelier extends View {
       const op = N.shotOp(this.webDir, d);
       if (op) { this.shotTabs.set(op.ref, m.id); this.send_(op); } else log("shell snapshot request malformed");
     }
+    else if (d?.type === "send-context") this.sendContextToChat(d, m.id, cx);
     else log(`shell event type=${typeof d?.type === "string" ? d.type.replace(/[^\w.-]/g, "").slice(0, 32) : typeof d?.type}`);
   }
 
@@ -302,11 +322,65 @@ export default class Atelier extends View {
   // which atelier-hook compares with the HC_TERMINAL_ID herdr gives each terminal. Sent when it changes.
   tellAgent(t = this.cur()) {
     const target = t.canvas ? this.agent.target() : null;
-    const agentObj = target ? { name: target.name, session: target.address } : null;
+    const agentObj = target
+      ? {
+          name: target.name,
+          session: target.address,
+          isChat: Boolean(target.isChat),
+          ...(target.pane ? { pane: target.pane } : {}),
+          ...(target.chat ? { chat: target.chat } : {}),
+        }
+      : null;
     const key = JSON.stringify(agentObj);
     if (!t.canvas || key === t.sentAgent) return;
     t.sentAgent = key;
     this.send_({ op: "jsAsync", id: t.id, ref: `${AGENT_REF}:${t.id}`, code: "for (let i = 0; i < 150 && !window.__atelierAgent; i++) await new Promise((r) => setTimeout(r, 100)); return window.__atelierAgent ? (window.__atelierAgent(agent), true) : false", args: { agent: agentObj } });
+  }
+
+  sendContextToChat(d, tabId, cx) {
+    const items = Array.isArray(d?.items) ? d.items.filter((x) => x && typeof x === "object") : [];
+    if (!items.length) return;
+    const list = this.agent.list();
+    const target =
+      list.find((a) => (d.target?.pane && a.pane === d.target.pane) || (d.target?.session && a.address === d.target.session)) ??
+      this.agent.target();
+    if (!target?.isChat) {
+      this.flash(target ? `${target.name} will get these on your next prompt` : "Pick a chat in the strip first", cx);
+      return;
+    }
+    const tab = this.getTab(tabId);
+    const { text, images } = formatAtelierStage(items, tab?.canvas?.path);
+    const prev = shared("herdr-chat.stage");
+    const now = Date.now();
+    const pending = (Array.isArray(prev) ? prev : prev && typeof prev === "object" ? [prev] : [])
+      .filter((x) => x && typeof x === "object" && !x.consumed && (!x.at || now - x.at < 10 * 60 * 1000));
+    setShared("herdr-chat.stage", [
+      ...pending.slice(-15),
+      {
+        id: `atelier-${now}-${Math.random().toString(36).slice(2, 8)}`,
+        pane: target.pane,
+        chat: target.chat ?? null,
+        source: "atelier",
+        text,
+        images,
+        focus: true,
+        at: now,
+      },
+    ]);
+    run("pane.focus", { pane: target.pane });
+    this.flash(`Sent to ${target.name}`, cx);
+    const ids = items.map((x) => x?.id).filter((id) => typeof id === "string" && id.length > 0);
+    const canvasId = typeof d.canvas === "string" && d.canvas ? d.canvas : tab?.canvas?.id;
+    if (ids.length && canvasId) {
+      cx.spawn(async (cx) => {
+        try {
+          const srv = await this.atelierd(cx);
+          await http(srv, "POST", "/__agent/context/taken", { canvas: canvasId, ids });
+        } catch (e) {
+          log(`context/taken failed: ${e?.message ?? e}`);
+        }
+      });
+    }
   }
 
   // ---- views: panel, popped (atelier-web's own window), full (the panel alone in herdr's window) ----

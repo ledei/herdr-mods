@@ -53,9 +53,17 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
   let playing = false, folded = false;
   const fold = button('cap-fold ghost', '', null, () => { folded = !folded; drawTray(); });
   const acts = el('div', 'cap-acts');
-  acts.append(note, button('ghost', 'Clear', null, () => setItems([])));
+  const sendBtn = button('prim', 'Send to prompt', 'Send tray items to the chat prompt', () => sendToPrompt());
+  sendBtn.hidden = true;
+  acts.append(note, button('ghost', 'Clear', null, () => setItems([])), sendBtn);
   tray.append(fold, recView, chips, acts);
   document.body.append(tray);
+
+  function sendToPrompt() {
+    if (!items.length || !agent) return;
+    if (!native()) return flash(`Goes to ${agent.name} with your next message`);
+    post({ type: 'send-context', canvas, target: agent, items: items.map((a) => ({ ...posted(a), name: a.name })) });
+  }
 
   // What view-state gets: only what the agent reads (no pixels).
   const posted = (a) => ({ id: a.id, kind: a.kind, board: a.board, files: a.files, anchors: a.anchors.map(({ id, label }) => ({ id, label })), ...(a.kind === 'rec' ? { seconds: a.seconds, frames: a.frames } : {}) });
@@ -100,10 +108,19 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
       recView.append(title, img, line);
     }
     note.textContent = agent ? `Goes to ${agent.name} with your next message` : 'Pick an agent in the strip above';
+    sendBtn.hidden = !items.length || !agent?.isChat;
   }
   const say = (e) => `${(e.t / 1000).toFixed(1)} s ${e.type === 'click' ? `tap ${e.text60 || e.tag || ''}` : e.type === 'state' ? `${e.keys.join(', ')} changed` : e.type === 'animation' ? `${e.name} ${e.phase === 'end' ? 'done' : e.phase}` : e.type === 'error' ? 'error' : e.type}`.trim();
   window.__atelierAgent = (a) => {
-    agent = a && typeof a.name === 'string' && typeof a.session === 'string' ? { name: a.name.slice(0, 60), session: a.session.slice(0, 100) } : null;
+    agent = a && typeof a.name === 'string' && typeof a.session === 'string'
+      ? {
+          name: a.name.slice(0, 60),
+          session: a.session.slice(0, 100),
+          isChat: Boolean(a.isChat),
+          ...(typeof a.pane === 'string' ? { pane: a.pane } : {}),
+          ...(typeof a.chat === 'string' ? { chat: a.chat } : {}),
+        }
+      : null;
     drawTray(); onChange();
     return true;
   };
