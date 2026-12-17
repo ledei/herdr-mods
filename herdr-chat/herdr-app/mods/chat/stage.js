@@ -1,4 +1,4 @@
-// Shared staging bridge between sibling Herdr mods (Browser, Simulator, Atelier)
+// Shared staging bridge between sibling Herdr mods (Browser, Simulator, Atelier, PRs)
 // and herdr-chat panes via Herdr's shared("herdr-chat.panes") / shared("herdr-chat.stage").
 
 import { shared, setShared } from "herdr";
@@ -81,18 +81,20 @@ function itemKey(item) {
   return `${item.source ?? ""}:${item.at ?? ""}:${item.pane ?? item.chat ?? ""}:${item.text ?? ""}`;
 }
 
-export const ANNOTATION_SOURCES = new Set(["browser", "ios-sim", "atelier"]);
+export const ANNOTATION_SOURCES = new Set(["browser", "ios-sim", "atelier", "prs"]);
 
 const SOURCE_SUBTITLES = {
   browser: "Page element",
   "ios-sim": "Simulator annotation",
   atelier: "Atelier canvas",
+  prs: "Pull request",
 };
 
 const SOURCE_TITLES = {
   browser: "Picked element",
   "ios-sim": "Simulator note",
   atelier: "Canvas item",
+  prs: "PR feedback",
 };
 
 const oneLine = (s, max = 52) => {

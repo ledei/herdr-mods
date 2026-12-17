@@ -11,9 +11,9 @@ import {
 import { sizeCmds, withSizes } from "../lib/sizes.js";
 import { patch } from "../layout.mjs";
 
-const MAIN = patch(JSON.parse(fs.readFileSync(new URL("fixtures/main.json", import.meta.url), "utf8")), ["browser", "atelier", "ios-sim"]).tree;
+const MAIN = patch(JSON.parse(fs.readFileSync(new URL("fixtures/main.json", import.meta.url), "utf8")), ["browser", "atelier", "ios-sim", "prs"]).tree;
 const find = (n, id) => (n.id === id ? n : (n.children ?? []).map((c) => find(c, id)).find(Boolean));
-const ALL = ["files", "changes", "browser", "atelier", "simulator"];
+const ALL = ["files", "changes", "browser", "atelier", "simulator", "prs"];
 const look = (space, shown, active, now = 0, ids = ALL) => ({ space, shown, active, ids, now });
 
 // Herdr's layout commands, as far as these tests need them (applied in order, as one batch).
@@ -34,6 +34,7 @@ test("seen: the panel, its shown child and the panels the layout holds", () => {
 
 test("toggle (the keys): opens a panel, hides the panel when it already shows; ⌘. shows or hides; missing: null", () => {
   assert.deepEqual(toggle(MAIN, "browser"), [select("browser"), SHOW]);
+  assert.deepEqual(toggle(MAIN, "prs"), [select("prs"), SHOW]);
   const shown = applyCmds(MAIN, [select("browser"), SHOW]);
   assert.deepEqual(toggle(shown, "browser"), [HIDE]);
   assert.deepEqual(toggle(shown, "atelier"), [select("atelier"), SHOW]);
@@ -49,6 +50,7 @@ test("panelOf and parseAgentTab handle user instances, singletons, and agent ids
   assert.equal(panelOf("browser:1"), "browser");
   assert.equal(panelOf("atelier:12"), "atelier");
   assert.equal(panelOf("files"), "files");
+  assert.equal(panelOf("prs"), "prs");
   assert.equal(panelOf("browser-agent:t:t3k:t4"), "browser");
   assert.deepEqual(parseAgentTab("browser-agent:t:t3k:t4"), { group: "t:t3k", webId: "t4" });
   assert.equal(parseAgentTab("browser:1"), null);
@@ -215,7 +217,7 @@ test("agent browser tabs: select, activePayload, and close", () => {
 });
 
 test("offer: adds this layout's mod panels to workspace.panels, keeping the welcome's choice; unset is Files and Changes", () => {
-  assert.deepEqual(offer(["files"], ALL), ["files", "browser", "atelier", "simulator"]);
+  assert.deepEqual(offer(["files"], ALL), ["files", "browser", "atelier", "simulator", "prs"]);
   assert.deepEqual(offer(undefined, ["files", "browser"]), ["files", "changes", "browser"]);
   assert.equal(offer(["files", "changes", "browser"], ["files", "browser"]), null);
 });

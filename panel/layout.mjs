@@ -3,7 +3,7 @@
 //   personal `herdr-mods-<name>` ("Herdr + mods"), fresh from the shipped file on every run, and that copy is patched.
 //   Your clicks on the copy live in layouts/.state and stay.
 // - Every personal layout with a `panel` node and a `panel-body` stack gets: a block for each installed panel mod
-//   (browser, atelier, simulator), the panel header, Browser's terminal links, and the usage-limits bar when that mod
+//   (browser, atelier, simulator, prs), the panel header, Browser's terminal links, and the usage-limits bar when that mod
 //   is installed. A layout without a panel is left alone, with a note.
 // - The layouts older herdr-mods versions installed (atelier, browser, ios-sim, herdr-mods) are removed when they are
 //   ours: they use a tab bar herdr-mods no longer ships, or match a version in this repository's history.
@@ -13,7 +13,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-export const PANEL_MODS = [["browser", "browser"], ["atelier", "atelier"], ["simulator", "ios-sim"]]; // [block id, mod]
+export const PANEL_MODS = [["browser", "browser"], ["atelier", "atelier"], ["simulator", "ios-sim"], ["prs", "prs"]]; // [block id, mod]
 export const HEADER = { content: { mod: "panel-header" }, height: 36 };
 export const OLD = ["atelier", "browser", "ios-sim", "herdr-mods"];
 const OLD_BARS = ["tabs-browser", "tabs-atelier", "herdr-mods-tabs"];
@@ -114,6 +114,16 @@ function preserveChat(target, source) {
   return target;
 }
 
+/** Preserves a custom user sidebar mod on the `spaces` block when regenerating a shipped copy. */
+export function preserveSpaces(target, source, installed = []) {
+  const src = find(source, "spaces"), dst = find(target, "spaces");
+  const mod = src?.content?.mod;
+  if (dst && mod && mod !== "sheet-side" && installed.includes(mod)) {
+    dst.content = structuredClone(src.content);
+  }
+  return target;
+}
+
 /** Whether an old herdr-mods layout is ours to remove: it uses a tab bar we no longer ship, or `known` (its content is
  *  a version this repository shipped). Never removes layouts containing herdr-chat slots. */
 export const ours = (tree, known) => !hasChat(tree) && (known || OLD_BARS.some((m) => uses(tree, m)));
@@ -164,7 +174,7 @@ function main([home, repo]) {
     const copyName = `herdr-mods-${name}`;
     const copy = copyOf(tree, name);
     const existing = json(read(path.join(dir, `${copyName}.json`)));
-    const next = preserveChat(patch(copy, installed).tree, existing);
+    const next = preserveSpaces(preserveChat(patch(copy, installed).tree, existing), existing, installed);
     write(copyName, next, `a copy of Herdr's ${name} with the side panel (pick "${copy.title}" in Settings > Look)`);
   }
 

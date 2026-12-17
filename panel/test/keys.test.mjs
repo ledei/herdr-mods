@@ -77,3 +77,11 @@ test("cli: no keys.json yet: none is made (Herdr's own defaults would be lost); 
   assert.equal(r.after, null);
   assert.match(r.out, /mod\.open:panel-toggle/);
 });
+
+test("shipped panel/keys.json binds cmd-shift-g to panel-prs and merges cleanly", () => {
+  const shipped = JSON.parse(fs.readFileSync(new URL("../keys.json", import.meta.url), "utf8"));
+  assert.equal(shipped.global["cmd-shift-g"], "mod.open:panel-prs");
+  const r = mergeKeys({ global: {} }, shipped);
+  assert.equal(r.keys.global["cmd-shift-g"], "mod.open:panel-prs");
+  assert.deepEqual(r.conflicts, []);
+});

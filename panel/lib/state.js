@@ -10,6 +10,7 @@ export const PANELS = [
   { id: "browser", label: "Browser", icon: "mods/browser/globe.svg", mod: "browser", multi: true },
   { id: "atelier", label: "Atelier", icon: "mods/atelier/atelier.svg", mod: "atelier", multi: true },
   { id: "simulator", label: "Simulator", icon: "mods/ios-sim/phone.svg", mod: "ios-sim" },
+  { id: "prs", label: "PRs", icon: "mods/prs/icons/pull-request.svg", mod: "prs" },
 ];
 
 export const MAX_BROWSER_TABS = 9;
@@ -29,7 +30,7 @@ export function parseAgentTab(tabId) {
   return { group: rest.slice(0, i), webId: rest.slice(i + 1) };
 }
 
-/** The underlying panel-body child id ("browser", "atelier", "files", "changes", "simulator") for a tab id. */
+/** The underlying panel-body child id ("browser", "atelier", "files", "changes", "simulator", "prs") for a tab id. */
 export function panelOf(tabId) {
   if (!tabId) return null;
   if (isAgentTab(tabId)) return "browser";

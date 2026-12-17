@@ -171,9 +171,38 @@ if [ "$name" = handoff ]; then
   done
 fi
 
+# PRs CLI and MCP server (Node 20+ required; pinned to the Node found now since Dock-launched Herdr has no shell PATH).
+if [ "$name" = prs ]; then
+  node=$(command -v node || true)
+  if [ -z "$node" ] || ! "$node" -e 'process.exit(+process.versions.node.split(".")[0] >= 20 ? 0 : 1)'; then
+    fail "prs needs Node 20 or later (${node:-node not found})."
+  fi
+  [ -f "$src/bin/herdr-prs.mjs" ] || fail "missing $src/bin/herdr-prs.mjs"
+  mkdir -p "$home/bin/prs/lib"
+  cp "$src/bin/herdr-prs.mjs" "$home/bin/prs/.herdr-prs.mjs.new"
+  chmod 755 "$home/bin/prs/.herdr-prs.mjs.new"
+  mv -f "$home/bin/prs/.herdr-prs.mjs.new" "$home/bin/prs/herdr-prs.mjs"
+  for f in "$src/bin/lib"/*.mjs; do
+    [ -f "$f" ] || continue
+    base=$(basename "$f")
+    cp "$f" "$home/bin/prs/lib/.$base.new"
+    mv -f "$home/bin/prs/lib/.$base.new" "$home/bin/prs/lib/$base"
+  done
+  gh=$(command -v gh || true)
+  extra_path="/opt/homebrew/bin:/usr/local/bin"
+  if [ -n "$gh" ]; then
+    gh_dir=$(dirname "$gh")
+    case ":$extra_path:" in *":$gh_dir:"*) ;; *) extra_path="$gh_dir:$extra_path" ;; esac
+  fi
+  printf '#!/bin/sh\n# Installed by herdr-mods install.sh: GitHub PRs CLI and MCP server (--help).\nexport PATH="${PATH:+$PATH:}%s"\nHERDR_APP_HOME="${HERDR_APP_HOME:-%s}" exec "%s" "$(dirname "$0")/prs/herdr-prs.mjs" "$@"\n' "$extra_path" "$home" "$node" > "$home/bin/.herdr-prs.new"
+  chmod 755 "$home/bin/.herdr-prs.new"
+  mv -f "$home/bin/.herdr-prs.new" "$home/bin/herdr-prs"
+  echo "Installed CLI & MCP tools: $home/bin/herdr-prs"
+fi
+
 # Bidirectional opt-in agent MCP/hook wiring (--connect-agents or interactive TTY 'y'; --no-connect/non-TTY skips).
 case "$name" in
-  browser|ios-sim|atelier|handoff)
+  browser|ios-sim|atelier|handoff|prs)
     if [ -f "$repo/handoff/bin/setup-agents.mjs" ]; then
       do_connect=no
       if [ "$connect" = yes ]; then

@@ -6,22 +6,23 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { patch, copyOf, ours, HEADER } from "../layout.mjs";
+import { patch, copyOf, ours, preserveSpaces, HEADER } from "../layout.mjs";
 
 // fixtures/main.json is Herdr's shipped `main` layout (Apache-2.0, herdrdev/herdr-app) with its options cut to one;
 // personal.json is a personal layout of shipped mods whose status bar is a bare block.
 const load = (f) => JSON.parse(fs.readFileSync(new URL(`fixtures/${f}`, import.meta.url), "utf8"));
 const MAIN = load("main.json"), PERSONAL = load("personal.json");
 const find = (n, id) => (n?.id === id ? n : (n?.children ?? []).map((c) => find(c, id)).find(Boolean));
-const ALL = ["browser", "atelier", "ios-sim", "usage-limits"];
+const ALL = ["browser", "atelier", "ios-sim", "prs", "usage-limits"];
 
 test("main's copy: a block per installed panel mod, the header, Browser's links, the usage bar; its options kept", () => {
   const copy = copyOf(MAIN, "main");
   assert.equal(copy.title, "Herdr + mods");
   assert.deepEqual(copy.options, MAIN.options);
   const t = patch(copy, ALL).tree, body = find(t, "panel-body");
-  assert.deepEqual(body.children.map((c) => c.id), ["files", "changes", "browser", "atelier", "simulator"]);
+  assert.deepEqual(body.children.map((c) => c.id), ["files", "changes", "browser", "atelier", "simulator", "prs"]);
   assert.deepEqual(find(t, "simulator").content, { mod: "ios-sim" });
+  assert.deepEqual(find(t, "prs").content, { mod: "prs" });
   assert.deepEqual(body.header, HEADER);
   assert.deepEqual(t.link_handlers, ["browser"]);
   const bottom = find(t, "work-bottom");
@@ -50,7 +51,7 @@ test("a second run changes nothing", () => {
 
 test("a personal layout whose status bar is a bare block: the panel parts, and a note instead of the usage bar", () => {
   const r = patch(PERSONAL, ALL);
-  assert.deepEqual(find(r.tree, "panel-body").children.map((c) => c.id), ["files", "changes", "browser", "atelier", "simulator"]);
+  assert.deepEqual(find(r.tree, "panel-body").children.map((c) => c.id), ["files", "changes", "browser", "atelier", "simulator", "prs"]);
   assert.deepEqual(find(r.tree, "status"), find(PERSONAL, "status"));
   assert.deepEqual(r.notes, ["no work-bottom or status row: no usage-limits bar"]);
 });
@@ -167,7 +168,7 @@ test("patch preserves herdr-chat slots alongside herdr-mods panel slots across r
   assert.deepEqual(find(once, "chat").content, { mod: "chat" });
   assert.deepEqual(
     find(once, "panel-body").children.map((c) => c.id),
-    ["files", "changes", "chat", "browser", "atelier", "simulator"],
+    ["files", "changes", "chat", "browser", "atelier", "simulator", "prs"],
   );
   assert.deepEqual(find(once, "panel-body").header, HEADER);
   assert.equal(find(once, "panel").max, 2400);
@@ -242,5 +243,33 @@ test("cli preserves herdr-chat slots in herdr-mods-main and avoids removing old 
   const again = cli(h);
   assert.match(again, /herdr-mods-main: up to date/);
   assert.doesNotMatch(again, /Backups/);
+  fs.rmSync(h, { recursive: true });
+});
+
+test("preserveSpaces and cli keep installed custom spaces sidebar mod on regenerated herdr-mods-main", () => {
+  const custom = { mod: "better-sidebar", props: { compact: true } };
+  const existing = copyOf(MAIN, "main");
+  find(existing, "spaces").content = structuredClone(custom);
+
+  const kept = preserveSpaces(copyOf(MAIN, "main"), existing, ["better-sidebar"]);
+  assert.deepEqual(find(kept, "spaces").content, custom);
+
+  const dropped = preserveSpaces(copyOf(MAIN, "main"), existing, ["browser"]);
+  assert.deepEqual(find(dropped, "spaces").content, find(MAIN, "spaces").content, "uninstalled sidebar mod falls back to shipped sheet-side");
+
+  const h = home();
+  fs.mkdirSync(path.join(h, "mods", "better-sidebar"), { recursive: true });
+  fs.writeFileSync(path.join(h, "mods", "better-sidebar", "mod.json"), "{}");
+  fs.mkdirSync(path.join(h, "mods", "prs"), { recursive: true });
+  fs.writeFileSync(path.join(h, "mods", "prs", "mod.json"), "{}");
+  const seeded = patch(copyOf(MAIN, "main"), ["browser", "atelier"]).tree;
+  find(seeded, "spaces").content = structuredClone(custom);
+  fs.writeFileSync(path.join(h, "layouts/herdr-mods-main.json"), JSON.stringify(seeded, null, 2) + "\n");
+
+  cli(h);
+  const after = JSON.parse(fs.readFileSync(path.join(h, "layouts/herdr-mods-main.json"), "utf8"));
+  assert.deepEqual(find(after, "spaces").content, custom);
+  assert.ok(find(after, "prs"), "newly installed prs mod still joins the regenerated layout");
+  assert.match(cli(h), /herdr-mods-main: up to date/);
   fs.rmSync(h, { recursive: true });
 });

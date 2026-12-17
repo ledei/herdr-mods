@@ -140,7 +140,7 @@ registerHooks({
   },
 });
 
-const stageMod = await import("../../../herdr-chat/herdr-app/mods/chat/stage.js");
+const stageMod = await import("../../herdr-chat/herdr-app/mods/chat/stage.js");
 const { default: Browser } = await import("../../browser/mod/main.js");
 const { default: IosSim } = await import("../../ios-sim/mod/main.js");
 const { setup: setupAtelierAgent } = await import("../../atelier/mod/agent.js");
@@ -212,6 +212,8 @@ test("stage.js: publishChatPane / unpublishChatPane manage herdr-chat.panes", ()
   assert.deepEqual(mockState.shared.get("herdr-chat.panes"), {
     p2: { pane: "p2", chat: "c2", terminal: "t2", provider: "codex", name: "Codex" },
   });
+  assert.equal(stageMod.ANNOTATION_SOURCES.has("prs"), true);
+  assert.deepEqual(stageMod.deriveAttachmentMeta({ source: "prs" }, ""), { title: "PR feedback", subtitle: "Pull request" });
 });
 
 test("stage.js: consumeStagedItems deduplicates by id, strips shot noise, respects focus:false, and preserves other chats", () => {

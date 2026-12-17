@@ -7,6 +7,7 @@ Mods for [Herdr](https://github.com/herdrdev/herdr-app) that install into the st
 | [ios-sim](ios-sim/README.md) | A live iOS Simulator or Android emulator in the side panel, with touch, keys, hardware buttons, rotation and an annotate mode (iOS) that turns picked screen elements into a prompt for your coding agent, and `herdr-simulator`: a CLI and MCP server for AI agents to see and drive simulators and emulators. |
 | [browser](browser/README.md) | A browser panel with a real native WebKit view docked in the Herdr window: tabs, element select that copies XML for your coding agent, tools for AI agents to drive their own tabs, and Chrome sign-in import. |
 | [atelier](atelier/README.md) | Live design canvases (Claude Design `.dc.html` boards) in a side panel: pan and zoom, pinned comments your agent answers, Play to click through a board as a prototype, variants, and MCP tools so Claude Code, Codex and opencode edit the canvas while you watch. |
+| [prs](prs/README.md) | GitHub pull requests in the side panel, scoped per chat or tab session: link PRs across repos, inspect checks, review threads, linked issues and files, send blockers or comments straight to chat, and `herdr-prs`: a CLI and MCP server for coding agents. |
 
 ## Install with your AI agent
 
@@ -25,12 +26,16 @@ Read ~/.config/herdr-app/AGENTS.md, then add this mod: https://github.com/ledei/
 Read ~/.config/herdr-app/AGENTS.md, then add this mod: https://github.com/ledei/herdr-mods/tree/main/atelier
 ```
 
+```text
+Read ~/.config/herdr-app/AGENTS.md, then add this mod: https://github.com/ledei/herdr-mods/tree/main/prs
+```
+
 Or install by hand, below.
 
 ## One side panel
 
 The mods are an extension of your own layout, not layouts of their own: every `./install.sh <mod>` adds Browser,
-Atelier and Simulator (the ones you installed) as tabs in your layout's side panel, beside Files and Changes, like
+Atelier, Simulator and PRs (the ones you installed) as tabs in your layout's side panel, beside Files and Changes, like
 Claude Desktop's.
 
 - **Herdr's own layout (Herdr)** can't be changed, so the installer copies it to **Herdr + mods**
@@ -40,7 +45,7 @@ Claude Desktop's.
   tabs added in place. A layout without one is left alone, and the installer says so.
 - The panel's header shows the panels open in this space, a + to add one and a button that hides the panel. Each space
   shares its open panel tabs, while each session (tab) remembers whether the panel is open and which tab it was viewing.
-- ⇧⌘B opens Browser, ⇧⌘A Atelier, ⇧⌘S Simulator; ⌘. shows or hides the panel. The command palette has the same. The
+- ⇧⌘B opens Browser, ⇧⌘A Atelier, ⇧⌘S Simulator, ⇧⌘G PRs; ⌘. shows or hides the panel. The command palette has the same. The
   installer adds these keys to your `keys.json` and asks before it takes a key you already use.
 - With the `usage-limits` mod installed, Herdr + mods also gets its bar at the bottom.
 - Browser's terminal links (Cmd-click on a localhost link) are turned on in each layout it joins.
@@ -67,7 +72,7 @@ Claude Desktop's.
 ```sh
 git clone https://github.com/ledei/herdr-mods.git
 cd herdr-mods
-./install.sh browser    # or: ./install.sh ios-sim, ./install.sh atelier
+./install.sh browser    # or: ./install.sh ios-sim, ./install.sh atelier, ./install.sh prs
 ```
 
 `install.sh <mod> [--home DIR]` installs into your Herdr home: `--home`, else `$HERDR_APP_HOME`,
@@ -78,7 +83,7 @@ builds the `herdr-sim` helper and installs it in `<home>/bin` with, when Node 20
 panel). Run it again after a `git pull` to update: it overwrites the installed mod's files, and names each one that
 differed, so keep your own changes to a mod elsewhere.
 
-Then see the mod's README ([ios-sim](ios-sim/README.md), [browser](browser/README.md), [atelier](atelier/README.md)) for how to open and use it.
+Then see the mod's README ([ios-sim](ios-sim/README.md), [browser](browser/README.md), [atelier](atelier/README.md), [prs](prs/README.md)) for how to open and use it.
 
 ## Trade-offs of the stock version
 
