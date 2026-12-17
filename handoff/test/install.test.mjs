@@ -88,7 +88,7 @@ test("install.sh handoff --home --no-connect installs mod, executable bins, and 
     assert.deepEqual(readdirSync(tplDir).sort(), ["agy-coworker.md", "claude-coworker.md", "codex-coworker.md"]);
     assert.deepEqual(
       readdirSync(path.join(appHome, "bin")).sort(),
-      ["agy-preinvocation-hook.mjs", "herdr-handoff", "herdr-handoff.mjs", "setup-agents.mjs"],
+      ["agy-preinvocation-hook.mjs", "herdr-handoff", "herdr-handoff.mjs", "herdr-panel", "herdr-panel.mjs", "setup-agents.mjs"],
     );
   });
 });

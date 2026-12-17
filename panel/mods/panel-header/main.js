@@ -5,8 +5,8 @@
 // state.js and sizes.js are copied in by install.sh (panel/lib).
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, openOverlay, theme, shared, setShared, layout, keys, run, checking, notify } from "herdr";
-import { PANELS, seen, record, ask, offer, toggle, hint, migrateMem, panelOf, isAgentTab, activePayload } from "./state.js";
+import { spaces, panes, openOverlay, theme, shared, setShared, layout, keys, run, checking, notify, readTextFile, appHome, window } from "herdr";
+import { PANELS, seen, record, ask, resolveTarget, offer, toggle, hint, migrateMem, panelOf, isAgentTab, activePayload } from "./state.js";
 import { sizeCmds, withSizes } from "./sizes.js";
 
 const keyOf = (id) => hint(keys().find((k) => k.action === `mod.open:panel-${id}`)?.keys);
@@ -16,6 +16,10 @@ export default class PanelHeader extends View {
     try { this.mem = JSON.parse(localStorage.getItem("tabs") ?? "{}") ?? {}; } catch { this.mem = {}; }
     this.mem = migrateMem({ tabs: this.mem.tabs ?? {}, seq: this.mem.seq });
     this.asked = shared("panel.ask")?.at; // an ask from before this copy started is not news
+    this.fileAsked = Date.now(); // stale data/panel/ask.json from before startup is ignored
+    this.fileTicks = 0;
+    this.readingAsk = false;
+    this.pendingFileAsk = null;
     this.sizeSent = { key: "", at: 0 };
     this.lastPublished = "";
     this.hoverTab = null;
@@ -68,10 +72,11 @@ export default class PanelHeader extends View {
       this.publish(s.space, agents, s.session);
       this.apply(tree, r.cmds);
     }
-    const a = shared("panel.ask");
-    if (a && a.at !== this.asked) {
-      this.asked = a.at;
-      const q = ask(this.mem, a, { ...s, now: Date.now() });
+    const applyAsk = (req) => {
+      const target = resolveTarget(req, spaces(), panes());
+      if (target.invalid) return;
+      const scoped = target.targetSpace ? { ...req, targetSpace: target.targetSpace, targetSession: target.targetSession } : req;
+      const q = ask(this.mem, scoped, { ...s, now: Date.now() });
       if (q.error) notify({ title: q.error, level: "warning" });
       this.keep(q.mem);
       if (q.cmds.length) {
@@ -79,6 +84,28 @@ export default class PanelHeader extends View {
         this.publish(s.space, agents, s.session);
         this.apply(tree, q.cmds);
       }
+    };
+    const a = shared("panel.ask");
+    if (a && a.at !== this.asked) {
+      this.asked = a.at;
+      applyAsk(a);
+    }
+    if (this.pendingFileAsk) {
+      const fa = this.pendingFileAsk;
+      this.pendingFileAsk = null;
+      applyAsk(fa);
+    }
+    if (!this.readingAsk && ++this.fileTicks % 4 === 0 && window()?.visible !== false) {
+      this.readingAsk = true;
+      readTextFile(`${appHome()}/data/panel/ask.json`).then((txt) => {
+        if (!txt) return;
+        let parsed = null;
+        try { parsed = JSON.parse(txt); } catch { return; }
+        if (parsed && typeof parsed.at === "number" && parsed.at > this.fileAsked) {
+          this.fileAsked = parsed.at;
+          this.pendingFileAsk = parsed;
+        }
+      }).catch(() => {}).finally(() => { this.readingAsk = false; });
     }
     const curEntry = this.mem.tabs?.[s.space];
     const curSession = s.session ? curEntry?.sessions?.[s.session] : null;

@@ -4,10 +4,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
-  seen, toggle, record, ask, offer, hint, select, SHOW, HIDE,
+  seen, toggle, record, ask, resolveTarget, offer, hint, select, SHOW, HIDE,
   MAX_BROWSER_TABS, panelOf, parseAgentTab, migrateMem, activePayload,
 } from "../lib/state.js";
+import { parseArgs, writePanelAsk } from "../bin/herdr-panel.mjs";
 import { sizeCmds, withSizes } from "../lib/sizes.js";
 import { patch } from "../layout.mjs";
 
@@ -412,4 +415,77 @@ test("startup safety and liveSessions pruning", () => {
   assert.equal(r.closed, false);
   assert.equal(r.mem.tabs.s1.sessions.deadTab, undefined);
   assert.equal(r.mem.tabs.s1.sessions.t1.shown, false);
+});
+
+test("resolveTarget maps terminal to exact space/session and rejects unknown terminals", () => {
+  const sp = [
+    { id: "s-wellr", tabs: [{ id: "tb-wellr" }] },
+    { id: "s-home", tabs: [{ id: "tb-home" }] },
+  ];
+  const pn = [
+    { terminal: "t79", tab: "tb-wellr" },
+    { terminal: "t77", tab: "tb-home" },
+  ];
+  assert.deepEqual(resolveTarget({ terminal: "t77" }, sp, pn), { targetSpace: "s-home", targetSession: "tb-home", invalid: false });
+  // Guard: an unknown terminal MUST NOT fall back to the active tab
+  assert.equal(resolveTarget({ terminal: "t-missing" }, sp, pn).invalid, true);
+  assert.equal(resolveTarget({ space: "s-missing" }, sp, pn).invalid, true);
+  assert.equal(resolveTarget({ space: "s-home", session: "tb-wrong" }, sp, pn).invalid, true);
+  assert.deepEqual(resolveTarget({ op: "open", id: "atelier" }, sp, pn), { targetSpace: null, targetSession: null, invalid: false });
+});
+
+test("session-targeted ask guards background agents from hijacking the focused tab and passes openCanvas", () => {
+  // User is currently looking at s-wellr / tb-wellr with Browser open
+  let r = record({}, slook("s-wellr", "tb-wellr", true, "browser", 0, ["tb-wellr"]));
+
+  // Background agent on s-home / tb-home opens Atelier with a canvas path
+  const q = ask(
+    r.mem,
+    { op: "open", id: "atelier", canvas: "/tmp/design/project", targetSpace: "s-home", targetSession: "tb-home", at: 50 },
+    slook("s-wellr", "tb-wellr", true, "browser", 50, ["tb-wellr"]),
+  );
+  // MUST emit zero live window cmds (never hijacks s-wellr)
+  assert.deepEqual(q.cmds, []);
+  assert.equal(q.mem.tabs["s-wellr"].sessions["tb-wellr"].active, "browser:1");
+  assert.equal(q.mem.tabs["s-home"].sessions["tb-home"].shown, true);
+  assert.equal(q.mem.tabs["s-home"].sessions["tb-home"].active, "atelier:2");
+  assert.deepEqual(q.mem.openCanvas, { tab: "atelier:2", path: "/tmp/design/project", at: 50 });
+
+  // When user switches to s-home / tb-home, Atelier opens automatically with openCanvas in activePayload
+  r = record(q.mem, slook("s-home", "tb-home", true, "browser", 100, ["tb-home"]));
+  assert.deepEqual(r.cmds, [select("atelier")]);
+  const payload = activePayload(r.mem, "s-home", [], "tb-home");
+  assert.equal(payload.atelier.tab, "atelier:2");
+  assert.deepEqual(payload.atelier.openCanvas, { tab: "atelier:2", path: "/tmp/design/project", at: 50 });
+
+  // Targeted open when ALREADY focused opens immediately and does not toggle closed
+  const q2 = ask(
+    r.mem,
+    { op: "open", id: "atelier", canvas: "/tmp/design2/project", targetSpace: "s-home", targetSession: "tb-home", at: 150 },
+    slook("s-home", "tb-home", true, "atelier", 150, ["tb-home"]),
+  );
+  assert.deepEqual(q2.cmds, [select("atelier"), SHOW]);
+  assert.equal(q2.mem.openCanvas.path, "/tmp/design2/project");
+});
+
+test("herdr-panel CLI enforces HC_TERMINAL_ID guard and writes atomic ask.json", () => {
+  assert.throws(() => parseArgs(["open", "atelier"], {}), /Refusing to open a panel without HC_TERMINAL_ID/);
+  assert.throws(() => parseArgs(["open", "browser", "--url", "javascript:alert(1)", "--active"], {}), /must start with http/);
+
+  const parsed = parseArgs(["open", "atelier", "--canvas", "/tmp/my-canvas/project"], { HC_TERMINAL_ID: "t77" });
+  assert.equal(parsed.req.op, "open");
+  assert.equal(parsed.req.id, "atelier");
+  assert.equal(parsed.req.terminal, "t77");
+  assert.equal(parsed.req.canvas, "/tmp/my-canvas/project");
+
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-panel-test-"));
+  try {
+    const file = writePanelAsk(tmpHome, parsed.req);
+    const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.equal(saved.terminal, "t77");
+    assert.equal(saved.canvas, "/tmp/my-canvas/project");
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
 });

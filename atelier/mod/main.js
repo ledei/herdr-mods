@@ -85,6 +85,7 @@ export default class Atelier extends View {
     this.tabs = new Map();
     this.activeTabId = "atelier:1";
     this.lastCloseAt = 0;
+    this.lastOpenCanvasAt = 0;
     this.lastPublishedTabs = "";
     this.selectedHelperTab = null;
     this.shotTabs = new Map();
@@ -263,12 +264,18 @@ export default class Atelier extends View {
     if (!this.sock) return;
 
     const t = this.getTab(this.activeTabId);
+    const oc = act?.atelier?.openCanvas;
+    const wantOpenCanvas = Boolean(oc && oc.tab === t.id && typeof oc.path === "string" && oc.path.startsWith("/") && oc.at > this.lastOpenCanvasAt);
     if (!t.created) {
       t.created = true;
       this.send_({ op: "tab", id: t.id, url: "about:blank" });
       this.selectedHelperTab = t.id;
       const saved = this.savedCanvases[t.id];
-      if (saved) {
+      if (wantOpenCanvas) {
+        this.lastOpenCanvasAt = oc.at;
+        this.menu = null;
+        cx.spawn((cx) => this.openCanvas(oc.path, cx, t.id));
+      } else if (saved) {
         cx.spawn((cx) => this.openCanvas(saved, cx, t.id));
       } else if (Object.keys(this.savedCanvases).length === 0 && this.tabs.size === 1 && this.settings.canvas) {
         cx.spawn((cx) => this.openCanvas(this.settings.canvas, cx, t.id));
@@ -276,9 +283,16 @@ export default class Atelier extends View {
         t.status = null;
         this.menu = "canvas";
       }
-    } else if (this.selectedHelperTab !== t.id) {
-      this.send_({ op: "select", id: t.id });
-      this.selectedHelperTab = t.id;
+    } else {
+      if (this.selectedHelperTab !== t.id) {
+        this.send_({ op: "select", id: t.id });
+        this.selectedHelperTab = t.id;
+      }
+      if (wantOpenCanvas) {
+        this.lastOpenCanvasAt = oc.at;
+        this.menu = null;
+        cx.spawn((cx) => this.openCanvas(oc.path, cx, t.id));
+      }
     }
   }
 

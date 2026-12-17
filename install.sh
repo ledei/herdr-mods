@@ -128,8 +128,19 @@ fi
 if [ "$name" = panel ]; then
   for m in "$src/mods"/*/; do cp "$src/lib/"*.js "$home/mods/$(basename "$m")/"; done
   if command -v node >/dev/null 2>&1; then
-    node "$src/keys.mjs" "$home/keys.json" "$src/keys.json"
-    node "$src/layout.mjs" "$home" "$repo"
+    node=$(command -v node)
+    mkdir -p "$home/bin"
+    if [ -f "$src/bin/herdr-panel.mjs" ]; then
+      cp "$src/bin/herdr-panel.mjs" "$home/bin/.herdr-panel.mjs.new"
+      chmod 755 "$home/bin/.herdr-panel.mjs.new"
+      mv -f "$home/bin/.herdr-panel.mjs.new" "$home/bin/herdr-panel.mjs"
+      printf '#!/bin/sh\n# Installed by herdr-mods install.sh: session-targeted side panel launcher (--help).\nHERDR_APP_HOME="${HERDR_APP_HOME:-%s}" exec "%s" "$(dirname "$0")/herdr-panel.mjs" "$@"\n' "$home" "$node" > "$home/bin/.herdr-panel.new"
+      chmod 755 "$home/bin/.herdr-panel.new"
+      mv -f "$home/bin/.herdr-panel.new" "$home/bin/herdr-panel"
+      echo "Installed CLI tool: $home/bin/herdr-panel"
+    fi
+    "$node" "$src/keys.mjs" "$home/keys.json" "$src/keys.json"
+    "$node" "$src/layout.mjs" "$home" "$repo"
   else echo "Node not found: add the keys in $src/keys.json to $home/keys.json, and the panel to your layout, yourself (see README.md)."; fi
   echo "Done. Restart Herdr (or reload its mods). Your mods open in your layout's side panel (see README.md, One side panel)."
   exit 0

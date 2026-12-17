@@ -56,7 +56,7 @@ Claude Desktop's.
   nothing. The layouts older versions installed (atelier, browser, ios-sim, herdr-mods) are removed when they are the
   ones herdr-mods shipped (backed up too).
 
-`./install.sh panel` installs or updates only the panel.
+`./install.sh panel` installs or updates only the panel (including `<home>/bin/herdr-panel`, a session-targeted CLI so agents open panels on their own `$HC_TERMINAL_ID` tab without hijacking another focused tab).
 
 ## Requirements (ios-sim)
 
