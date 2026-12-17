@@ -124,6 +124,18 @@ export function preserveSpaces(target, source, installed = []) {
   return target;
 }
 
+/** Replaces `sidebar-lists` children with the full-height `sessions-sidebar` block when enabled or already active. */
+export function applySessionsSidebar(target, existing, installed = [], { enable = false } = {}) {
+  const lists = find(target, "sidebar-lists");
+  const existingLists = find(existing, "sidebar-lists");
+  if (lists && installed.includes("sessions-sidebar") && (enable || uses(existingLists, "sessions-sidebar"))) {
+    lists.children = [
+      { id: "sessions", type: "block", size: { weight: 1 }, min: 90, content: { mod: "sessions-sidebar" } },
+    ];
+  }
+  return target;
+}
+
 /** Whether an old herdr-mods layout is ours to remove: it uses a tab bar we no longer ship, or `known` (its content is
  *  a version this repository shipped). Never removes layouts containing herdr-chat slots. */
 export const ours = (tree, known) => !hasChat(tree) && (known || OLD_BARS.some((m) => uses(tree, m)));
@@ -132,7 +144,10 @@ const read = (f) => { try { return fs.readFileSync(f, "utf8"); } catch { return 
 const json = (s) => { try { return JSON.parse(s); } catch { return null; } };
 const text = (tree) => JSON.stringify(tree, null, 2) + "\n";
 
-function main([home, repo]) {
+function main(argv) {
+  const flags = new Set(argv.filter((a) => a.startsWith("--")));
+  const [home, repo] = argv.filter((a) => !a.startsWith("--"));
+  const enableSessionsSidebar = flags.has("--enable-sessions-sidebar");
   const dir = path.join(home, "layouts"), out = [];
   if (!fs.existsSync(dir)) { console.log(`No ${dir} yet (start Herdr once to make it), then run this again.`); return; }
   const shipped = Object.keys(json(read(path.join(home, "installed.json"))) ?? {}).filter((k) => k.startsWith("layout:")).map((k) => k.slice(7));
@@ -174,7 +189,12 @@ function main([home, repo]) {
     const copyName = `herdr-mods-${name}`;
     const copy = copyOf(tree, name);
     const existing = json(read(path.join(dir, `${copyName}.json`)));
-    const next = preserveSpaces(preserveChat(patch(copy, installed).tree, existing), existing, installed);
+    const next = applySessionsSidebar(
+      preserveSpaces(preserveChat(patch(copy, installed).tree, existing), existing, installed),
+      existing,
+      installed,
+      { enable: enableSessionsSidebar },
+    );
     write(copyName, next, `a copy of Herdr's ${name} with the side panel (pick "${copy.title}" in Settings > Look)`);
   }
 
@@ -207,4 +227,8 @@ function main([home, repo]) {
   if (backedUp) console.log(`Backups of the changed files: ${backups}`);
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) main(process.argv.slice(2));
+const isMain = () => {
+  try { return Boolean(process.argv[1]) && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return false; }
+};
+if (isMain()) main(process.argv.slice(2));

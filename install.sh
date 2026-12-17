@@ -9,11 +9,13 @@ fail() { echo "install.sh: $*" >&2; exit 1; }
 name=""
 home="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
 connect=""
+enable_sessions_sidebar=no
 while [ $# -gt 0 ]; do
   case "$1" in
     --home) [ $# -ge 2 ] || usage; home=$2; shift 2 ;;
     --connect-agents) connect=yes; shift ;;
     --no-connect) connect=no; shift ;;
+    --enable-sessions-sidebar) enable_sessions_sidebar=yes; shift ;;
     -h|--help) usage ;;
     -*) usage ;;
     *) [ -z "$name" ] || usage; name=$1; shift ;;
@@ -140,7 +142,11 @@ if [ "$name" = panel ]; then
       echo "Installed CLI tool: $home/bin/herdr-panel"
     fi
     "$node" "$src/keys.mjs" "$home/keys.json" "$src/keys.json"
-    "$node" "$src/layout.mjs" "$home" "$repo"
+    if [ "$enable_sessions_sidebar" = yes ]; then
+      "$node" "$src/layout.mjs" "$home" "$repo" --enable-sessions-sidebar
+    else
+      "$node" "$src/layout.mjs" "$home" "$repo"
+    fi
   else echo "Node not found: add the keys in $src/keys.json to $home/keys.json, and the panel to your layout, yourself (see README.md)."; fi
   echo "Done. Restart Herdr (or reload its mods). Your mods open in your layout's side panel (see README.md, One side panel)."
   exit 0
@@ -211,6 +217,35 @@ if [ "$name" = prs ]; then
   echo "Installed CLI & MCP tools: $home/bin/herdr-prs"
 fi
 
+# Sessions sidebar CLI and indexer (Node 20+ required; pinned to the Node found now since Dock-launched Herdr has no shell PATH).
+if [ "$name" = sessions-sidebar ]; then
+  node=$(command -v node || true)
+  if [ -z "$node" ] || ! "$node" -e 'process.exit(+process.versions.node.split(".")[0] >= 20 ? 0 : 1)'; then
+    fail "sessions-sidebar needs Node 20 or later (${node:-node not found})."
+  fi
+  [ -f "$src/bin/herdr-sessions.mjs" ] || fail "missing $src/bin/herdr-sessions.mjs"
+  mkdir -p "$home/bin/sessions-sidebar/lib"
+  cp "$src/bin/herdr-sessions.mjs" "$home/bin/sessions-sidebar/.herdr-sessions.mjs.new"
+  chmod 755 "$home/bin/sessions-sidebar/.herdr-sessions.mjs.new"
+  mv -f "$home/bin/sessions-sidebar/.herdr-sessions.mjs.new" "$home/bin/sessions-sidebar/herdr-sessions.mjs"
+  for f in "$src/bin/lib"/*.mjs; do
+    [ -f "$f" ] || continue
+    base=$(basename "$f")
+    cp "$f" "$home/bin/sessions-sidebar/lib/.$base.new"
+    mv -f "$home/bin/sessions-sidebar/lib/.$base.new" "$home/bin/sessions-sidebar/lib/$base"
+  done
+  git=$(command -v git || true)
+  extra_path="/opt/homebrew/bin:/usr/local/bin"
+  if [ -n "$git" ]; then
+    git_dir=$(dirname "$git")
+    case ":$extra_path:" in *":$git_dir:"*) ;; *) extra_path="$git_dir:$extra_path" ;; esac
+  fi
+  printf '#!/bin/sh\n# Installed by herdr-mods install.sh: sessions sidebar CLI and indexer (--help).\nexport PATH="${PATH:+$PATH:}%s"\nHERDR_APP_HOME="${HERDR_APP_HOME:-%s}" exec "%s" "$(dirname "$0")/sessions-sidebar/herdr-sessions.mjs" "$@"\n' "$extra_path" "$home" "$node" > "$home/bin/.herdr-sessions.new"
+  chmod 755 "$home/bin/.herdr-sessions.new"
+  mv -f "$home/bin/.herdr-sessions.new" "$home/bin/herdr-sessions"
+  echo "Installed CLI tool: $home/bin/herdr-sessions"
+fi
+
 # Bidirectional opt-in agent MCP/hook wiring (--connect-agents or interactive TTY 'y'; --no-connect/non-TTY skips).
 case "$name" in
   browser|ios-sim|atelier|handoff|prs)
@@ -237,4 +272,8 @@ esac
 
 echo "Done. Restart Herdr (or reload its mods), then see $name/README.md for how to open and use it."
 # Every mod lives in the side panel of your own layout: install or update the panel too.
-"$repo/install.sh" panel --home "$home"
+if [ "$name" = sessions-sidebar ]; then
+  "$repo/install.sh" panel --home "$home" --enable-sessions-sidebar
+else
+  "$repo/install.sh" panel --home "$home"
+fi

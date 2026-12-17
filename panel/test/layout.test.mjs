@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { patch, copyOf, ours, preserveSpaces, HEADER } from "../layout.mjs";
+import { patch, copyOf, ours, preserveSpaces, applySessionsSidebar, HEADER } from "../layout.mjs";
 
 // fixtures/main.json is Herdr's shipped `main` layout (Apache-2.0, herdrdev/herdr-app) with its options cut to one;
 // personal.json is a personal layout of shipped mods whose status bar is a bare block.
@@ -103,7 +103,7 @@ function home() {
   fs.writeFileSync(path.join(h, "shared.json"), JSON.stringify({ layout: "atelier" }));
   return h;
 }
-const cli = (h) => execFileSync(process.execPath, [new URL("../layout.mjs", import.meta.url).pathname, h, "/nonexistent"], { encoding: "utf8", env: { ...process.env, HERDR_APP_HOME: h } });
+const cli = (h, extraArgs = []) => execFileSync(process.execPath, [new URL("../layout.mjs", import.meta.url).pathname, h, "/nonexistent", ...extraArgs], { encoding: "utf8", env: { ...process.env, HERDR_APP_HOME: h } });
 const ls = (h, d = "layouts") => fs.readdirSync(path.join(h, d)).sort();
 
 test("cli: copies main, patches the personal layouts, removes our old ones (not the one on screen), backs up; a rerun writes nothing", () => {
@@ -271,5 +271,91 @@ test("preserveSpaces and cli keep installed custom spaces sidebar mod on regener
   assert.deepEqual(find(after, "spaces").content, custom);
   assert.ok(find(after, "prs"), "newly installed prs mod still joins the regenerated layout");
   assert.match(cli(h), /herdr-mods-main: up to date/);
+  fs.rmSync(h, { recursive: true });
+});
+
+test("applySessionsSidebar replaces sidebar-lists when enabled and installed, keeping chrome, herdr-chat, and panel intact", () => {
+  const target = patch(copyOf(MAIN, "main"), [...ALL, "sessions-sidebar"]).tree;
+  target.terminal_menu = "chat-menu";
+  target.floating = [
+    { id: "new-chat", content: { mod: "new-chat" } },
+    { id: "new-chat-commands", edge: "bottom", align: "start", content: { mod: "new-chat", props: { role: "commands" } } },
+  ];
+  find(target, "panel-body").children.push({ id: "chat", type: "block", content: { mod: "chat" } });
+
+  const sidebarTopBefore = structuredClone(find(target, "sidebar-top"));
+  const sidebarFooterBefore = structuredClone(find(target, "sidebar-footer"));
+  const panelBodyBefore = structuredClone(find(target, "panel-body"));
+  const floatingBefore = structuredClone(target.floating);
+
+  const out = applySessionsSidebar(target, null, [...ALL, "sessions-sidebar"], { enable: true });
+
+  assert.deepEqual(find(out, "sidebar-lists").children, [
+    { id: "sessions", type: "block", size: { weight: 1 }, min: 90, content: { mod: "sessions-sidebar" } },
+  ]);
+  assert.deepEqual(find(out, "sidebar-top"), sidebarTopBefore);
+  assert.deepEqual(find(out, "sidebar-footer"), sidebarFooterBefore);
+  assert.equal(out.terminal_menu, "chat-menu");
+  assert.deepEqual(out.floating, floatingBefore);
+  assert.deepEqual(find(out, "panel-body"), panelBodyBefore);
+
+  // When sessions-sidebar is not installed, enable: true leaves sidebar-lists untouched.
+  const uninstalled = applySessionsSidebar(copyOf(MAIN, "main"), null, ALL, { enable: true });
+  assert.deepEqual(find(uninstalled, "sidebar-lists"), find(MAIN, "sidebar-lists"));
+});
+
+test("applySessionsSidebar preserves active sessions-sidebar across reinstalls when enable is false", () => {
+  const existing = applySessionsSidebar(copyOf(MAIN, "main"), null, ["sessions-sidebar"], { enable: true });
+  const regenerated = applySessionsSidebar(copyOf(MAIN, "main"), existing, ["sessions-sidebar"], { enable: false });
+
+  assert.deepEqual(find(regenerated, "sidebar-lists").children, [
+    { id: "sessions", type: "block", size: { weight: 1 }, min: 90, content: { mod: "sessions-sidebar" } },
+  ]);
+
+  // If sessions-sidebar is later uninstalled, regenerated copy falls back to shipped sheet-side.
+  const uninstalled = applySessionsSidebar(copyOf(MAIN, "main"), existing, ["browser"], { enable: false });
+  assert.deepEqual(find(uninstalled, "sidebar-lists"), find(MAIN, "sidebar-lists"));
+});
+
+test("applySessionsSidebar keeps better-sidebar and agents untouched when enable is false", () => {
+  const custom = { mod: "better-sidebar", props: { compact: true } };
+  const existing = copyOf(MAIN, "main");
+  find(existing, "spaces").content = structuredClone(custom);
+
+  const target = preserveSpaces(copyOf(MAIN, "main"), existing, ["better-sidebar", "sessions-sidebar"]);
+  const out = applySessionsSidebar(target, existing, ["better-sidebar", "sessions-sidebar"], { enable: false });
+
+  assert.deepEqual(find(out, "sidebar-lists").children.map((c) => c.id), ["spaces", "agents"]);
+  assert.deepEqual(find(out, "spaces").content, custom);
+  assert.deepEqual(find(out, "agents").content, find(MAIN, "agents").content);
+});
+
+test("cli --enable-sessions-sidebar activates sessions-sidebar and subsequent runs preserve it idempotently", () => {
+  const h = home();
+  fs.mkdirSync(path.join(h, "mods", "sessions-sidebar"), { recursive: true });
+  fs.writeFileSync(path.join(h, "mods", "sessions-sidebar", "mod.json"), "{}");
+
+  // Seed existing herdr-mods-main with herdr-chat slots to verify they survive activation.
+  const seeded = patch(copyOf(MAIN, "main"), ["browser", "atelier"]).tree;
+  seeded.terminal_menu = "chat-menu";
+  seeded.floating = [{ id: "new-chat", content: { mod: "new-chat" } }];
+  find(seeded, "panel-body").children.push({ id: "chat-pane", type: "block", content: { mod: "chat" } });
+  fs.writeFileSync(path.join(h, "layouts/herdr-mods-main.json"), JSON.stringify(seeded, null, 2) + "\n");
+
+  cli(h, ["--enable-sessions-sidebar"]);
+  const after = JSON.parse(fs.readFileSync(path.join(h, "layouts/herdr-mods-main.json"), "utf8"));
+  assert.deepEqual(find(after, "sidebar-lists").children, [
+    { id: "sessions", type: "block", size: { weight: 1 }, min: 90, content: { mod: "sessions-sidebar" } },
+  ]);
+  assert.deepEqual(find(after, "sidebar-top"), find(MAIN, "sidebar-top"));
+  assert.deepEqual(find(after, "sidebar-footer"), find(MAIN, "sidebar-footer"));
+  assert.equal(after.terminal_menu, "chat-menu");
+  assert.deepEqual(after.floating, seeded.floating);
+  assert.ok(find(after, "chat-pane"));
+
+  // Ordinary panel rerun (without flag) preserves sessions-sidebar with no backup or rewrite.
+  const rerun = cli(h);
+  assert.match(rerun, /herdr-mods-main: up to date/);
+  assert.doesNotMatch(rerun, /Backups/);
   fs.rmSync(h, { recursive: true });
 });

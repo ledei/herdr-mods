@@ -9,6 +9,7 @@ Mods for [Herdr](https://github.com/herdrdev/herdr-app) that install into the st
 | [atelier](atelier/README.md) | Live design canvases (Claude Design `.dc.html` boards) in a side panel: pan and zoom, pinned comments your agent answers, Play to click through a board as a prototype, variants, and MCP tools so Claude Code, Codex and opencode edit the canvas while you watch. |
 | [prs](prs/README.md) | GitHub pull requests in the side panel, scoped per chat or tab session: link PRs across repos, inspect checks, review threads, linked issues and files, send blockers or comments straight to chat, and `herdr-prs`: a CLI and MCP server for coding agents. |
 | [handoff](handoff/README.md) | Hand off a Claude Code, Codex, or Antigravity session to another agent tab, a fresh `herdr-chat` tab, or the clipboard, and spawn isolated `hc` co-workers (`reviewer`, `worktree`, or `split` mode). |
+| [sessions-sidebar](sessions-sidebar/README.md) | Full-height sessions sidebar for Herdr: browse active, recent, and closed Claude Code, Codex, and Antigravity sessions with pinning, folders, search, and one-click resume via `herdr-sessions`. |
 | [herdr-chat](herdr-chat/README.md) | Vendored native chat UI (`./install.sh chat`) for Pi, Claude Code, Codex, Antigravity, omp and Devin inside Herdr, wired with direct panel staging from Browser, Simulator, Atelier, PRs and Handoff. |
 
 ## Install with your AI agent
@@ -32,6 +33,10 @@ Read ~/.config/herdr-app/AGENTS.md, then add this mod: https://github.com/ledei/
 Read ~/.config/herdr-app/AGENTS.md, then add this mod: https://github.com/ledei/herdr-mods/tree/main/prs
 ```
 
+```text
+Read ~/.config/herdr-app/AGENTS.md, then add this mod: https://github.com/ledei/herdr-mods/tree/main/sessions-sidebar
+```
+
 Or install by hand, below.
 
 ## One side panel
@@ -42,8 +47,8 @@ Claude Desktop's.
 
 - **Herdr's own layout (Herdr)** can't be changed, so the installer copies it to **Herdr + mods**
   (`herdr-mods-main`) and adds the panel there; pick it in Settings > Look. Each run copies Herdr's layout again, so
-  the copy follows Herdr updates; your clicks on it (sizes, what shows), `herdr-chat` slots, and any custom sidebar mod
-  on `spaces` (such as `better-sidebar`) are kept.
+  the copy follows Herdr updates; your clicks on it (sizes, what shows), `herdr-chat` slots, and any active custom
+  sidebar mod (such as `sessions-sidebar` or `better-sidebar`) are kept.
 - **Your own layouts** that have a side panel (a `panel` node with a `panel-body` stack, as Herdr's has) get the
   tabs added in place. A layout without one is left alone, and the installer says so.
 - The panel's header shows the panels open in this space, a + to add one and a button that hides the panel. Each space
@@ -80,7 +85,7 @@ Claude Desktop's.
 ```sh
 git clone https://github.com/ledei/herdr-mods.git
 cd herdr-mods
-./install.sh browser    # or: ios-sim, atelier, prs, handoff, chat, panel
+./install.sh browser    # or: ios-sim, atelier, prs, handoff, sessions-sidebar, chat, panel
 ```
 
 `install.sh [--connect-agents|--no-connect] <mod> [--home DIR]` installs into your Herdr home: `--home`, else
@@ -92,6 +97,7 @@ cd herdr-mods
 - **atelier**: installs the Atelier mod, builds `herdr-atelier`, and installs the `atelier` CLI / MCP server.
 - **prs**: installs the `prs` mod and the `herdr-prs` CLI and MCP server (`<home>/bin/herdr-prs`, `<home>/bin/prs/`).
 - **handoff**: installs the `handoff` mod, `herdr-handoff` CLI, `setup-agents.mjs`, and co-worker templates.
+- **sessions-sidebar**: installs the `sessions-sidebar` mod, the `herdr-sessions` CLI and indexer (`<home>/bin/herdr-sessions`, `<home>/bin/sessions-sidebar/`), and enables it in `Herdr + mods` (needs Node 20 or later).
 - **chat**: runs the vendored `herdr-chat/install.sh` against your Herdr home.
 
 Pass `--connect-agents` to register the mod's MCP servers and hooks in Claude Code, Codex, and Antigravity via
@@ -100,7 +106,7 @@ side panel (see One side panel). Run it again after a `git pull` to update: it o
 and names each one that differed, so keep your own changes to a mod elsewhere.
 
 Then see the mod's README ([ios-sim](ios-sim/README.md), [browser](browser/README.md), [atelier](atelier/README.md),
-[prs](prs/README.md), [handoff](handoff/README.md), [herdr-chat](herdr-chat/README.md)) for how to open and use it.
+[prs](prs/README.md), [handoff](handoff/README.md), [sessions-sidebar](sessions-sidebar/README.md), [herdr-chat](herdr-chat/README.md)) for how to open and use it.
 
 ## Trade-offs of the stock version
 
