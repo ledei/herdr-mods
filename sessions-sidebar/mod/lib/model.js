@@ -63,6 +63,11 @@ export function shortFolderLabel(cwd, defaultFolder) {
   if (!normCwd) return "";
   const normDef = normalizePath(defaultFolder);
   if (normDef && normCwd === normDef) return "";
+  // Also omit bare home directory (parent of ~/Documents) so "/Users/<name>" never renders as the username.
+  if (normDef && /[/\\]Documents$/i.test(normDef)) {
+    const homeDir = normalizePath(normDef.replace(/[/\\]Documents$/i, ""));
+    if (homeDir && normCwd === homeDir) return "";
+  }
   const parts = normCwd.split(/[/\\]/).filter(Boolean);
   return parts.length ? parts[parts.length - 1] : "";
 }
@@ -266,7 +271,9 @@ export function normalizeLiveSessions({
       null;
     const resumeTarget = chatInfo?.sessionFile || null;
     const cwd = pane?.cwd || sp?.folder || null;
-    const folderName = shortFolderLabel(cwd, defaultFolder);
+    const rawSpaceName = (a.space_name || sp?.name || "").trim();
+    const quietSpace = !rawSpaceName || rawSpaceName === "~" || rawSpaceName.toLowerCase() === "documents";
+    const folderName = shortFolderLabel(cwd, defaultFolder) || (quietSpace ? "" : rawSpaceName);
     const title = labels.get(a.address) || cleanAgentTitle(a.title) || a.tab_name || a.space_name || "Session";
     const changed = changedAt[a.address]?.at ?? a.since ?? nowMs;
     const key = sessionId ? `${provider}:${sessionId}` : `live:${a.address}`;

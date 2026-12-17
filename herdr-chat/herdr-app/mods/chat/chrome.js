@@ -836,7 +836,9 @@ function folderPopover(v, t) {
 export function composerContextStrip(v, t, { width = 600 } = {}) {
   const s = v.store.state;
   const cwd = s.cwd || v.cwd || "";
-  const folderName = cwd ? (baseName(cwd.replace(/[\\/]+$/, "")) || cwd) : "Folder";
+  const normCwd = cwd.replace(/[\\/]+$/, "");
+  const normHome = (v.homeDir || "").replace(/[\\/]+$/, "");
+  const folderName = !normCwd ? "Folder" : (normHome && normCwd === normHome) ? "~" : (baseName(normCwd) || normCwd);
   const runMode = v.runMode === "worktree" ? "worktree" : "local";
   const isWorktree = runMode === "worktree";
   const hoverBg = t.raised ?? t.hover ?? alpha(t.foreground, 0.08);

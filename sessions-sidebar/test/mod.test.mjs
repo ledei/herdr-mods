@@ -580,4 +580,33 @@ describe("normalizeLiveSessions", () => {
     assert.equal(res.liveSessions[0].title, "Refactoring sidebar");
     assert.equal(res.liveSessions[0].focused, true);
   });
+
+  it("omits bare home dir username and falls back to meaningful space_name", () => {
+    const res = normalizeLiveSessions({
+      agents: [
+        { address: "t1", pane: "p1", tab: "tab1", space: "sp1", space_name: "wellr", status: "working", seq: 2, program: { key: "antigravity", name: "Antigravity", agent: true }, title: "Handover" },
+        { address: "t2", pane: "p2", tab: "tab2", space: "sp2", space_name: "~", status: "working", seq: 1, program: { key: "antigravity", name: "Antigravity", agent: true }, title: "AGENTS" },
+      ],
+      terminals: [
+        { address: "t1", state: "live", status: "working", labels: {} },
+        { address: "t2", state: "live", status: "working", labels: {} },
+      ],
+      panes: [
+        { pane: "p1", terminal: "t1", tab: "tab1", cwd: "/Users/me", title: "Handover", program: { key: "antigravity", name: "Antigravity", agent: true } },
+        { pane: "p2", terminal: "t2", tab: "tab2", cwd: "/Users/me", title: "AGENTS", program: { key: "antigravity", name: "Antigravity", agent: true } },
+      ],
+      spaces: [
+        { id: "sp1", name: "wellr", folder: "/Users/me", tabs: [{ id: "tab1", name: "Handover", named: true }] },
+        { id: "sp2", name: "~", folder: "/Users/me", tabs: [{ id: "tab2", name: "AGENTS", named: true }] },
+      ],
+      chatPanes: {},
+      changedAt: { t1: { s: "working", at: 1000 }, t2: { s: "working", at: 900 } },
+      defaultFolder: "/Users/me/Documents",
+      helperChoices: {},
+      defaultFolded: false,
+    });
+    const byAddr = new Map(res.liveSessions.map((s) => [s.address, s]));
+    assert.equal(byAddr.get("t1").folderName, "wellr");
+    assert.equal(byAddr.get("t2").folderName, "");
+  });
 });
