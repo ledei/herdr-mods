@@ -115,24 +115,6 @@ borderless window, kept over an empty area the mod draws. That costs a few thing
   FBSimulatorControl). An Xcode update can break it until you reinstall.
 - Mission Control and screen sharing show the screen as its own window.
 
-## Faster, fully integrated version
-
-The [ios-sim branch of ledei/herdr-app](https://github.com/ledei/herdr-app/tree/ios-sim) is a
-patched Herdr that draws the simulator inside its own renderer: no separate window, no flash,
-menus draw on top, and the panel can float or sit in a tab. It uses the same helper:
-
-```sh
-git clone -b ios-sim https://github.com/ledei/herdr-app.git
-cd herdr-app
-cargo build --release
-```
-
-Then run `./install.sh ios-sim` from this repository. If that build has run once, the script sees
-that your Herdr ships its own ios-sim mod, keeps it, and installs only the helper in
-`<home>/bin/herdr-sim`, where Herdr finds it. If it hasn't, the script installs the stock mod
-too; the patched build then installs its own on first start and keeps the stock one as an
-edited copy, which you can delete.
-
 ## License
 
 Apache-2.0, the same as Herdr. See [LICENSE](LICENSE).
