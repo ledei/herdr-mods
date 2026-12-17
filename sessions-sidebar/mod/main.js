@@ -28,6 +28,7 @@ import {
   window as appWindow,
 } from "herdr";
 import {
+  buildCliArgv,
   buildNewSessionAction,
   buildResumeAction,
   buildSidebarSections,
@@ -198,6 +199,8 @@ export default class SessionsSidebar extends View {
     this.pendingWatchRefresh = false;
     this.peekOverlay = null;
     this.refreshSeq = 0;
+    this.stateSeq = 0;
+    this.mutationQueue = Promise.resolve();
     this.lastRefreshAt = 0;
 
     this.hasChatMod = true;
@@ -293,9 +296,9 @@ export default class SessionsSidebar extends View {
     });
   }
 
-  async runCli(args) {
+  async runCli(cmd, positionals = [], flags = []) {
     try {
-      const res = await exec(`${appHome()}/bin/herdr-sessions`, [...args, "--json"], {
+      const res = await exec(`${appHome()}/bin/herdr-sessions`, buildCliArgv(cmd, positionals, flags), {
         timeout: CLI_TIMEOUT_MS,
       });
       const raw = (res.stdout || "").trim();
@@ -342,17 +345,18 @@ export default class SessionsSidebar extends View {
   refresh(cx, { silent = false } = {}) {
     if (checking() || this.closed) return;
     const seq = ++this.refreshSeq;
+    const startStateSeq = this.stateSeq;
     this.lastRefreshAt = Date.now();
     this.pendingWatchRefresh = false;
 
     cx.spawn(async (cx) => {
-      const res = await this.runCli(["list", "--limit", "160"]);
+      const res = await this.runCli("list", [], ["--limit", "160"]);
       if (this.closed || seq !== this.refreshSeq) return;
       if (res.ok && res.data) {
         if (Array.isArray(res.data.sessions)) {
           this.diskSessions = res.data.sessions;
         }
-        if (res.data.state && typeof res.data.state === "object") {
+        if (this.stateSeq === startStateSeq && res.data.state && typeof res.data.state === "object") {
           this.storeState = res.data.state;
           if (!this.filterPicked && res.data.state.defaultFilter) {
             this.filter = res.data.state.defaultFilter;
@@ -395,11 +399,11 @@ export default class SessionsSidebar extends View {
     return this.storeState?.defaultFolder || defaultDocsDir();
   }
 
-  openNewSession(cx, folderOverride = null) {
+  openNewSession(cx) {
     this.spacesMenuOpen = false;
     const action = buildNewSessionAction({
       hasChatMod: this.hasChatMod,
-      defaultFolder: folderOverride || this.defaultFolder(),
+      defaultFolder: this.defaultFolder(),
       defaultProvider: "agy",
       activeSpaceId: this.activeSpaceId(),
     });
@@ -483,14 +487,7 @@ export default class SessionsSidebar extends View {
     this.filterPicked = true;
     this.filterMenuOpen = false;
     cx.notify();
-    if (checking()) return;
-    cx.spawn(async (cx) => {
-      const res = await this.runCli(["set-filter", next]);
-      if (!this.closed && res.ok && res.data?.state) {
-        this.storeState = res.data.state;
-        try { cx.notify(); } catch {}
-      }
-    });
+    this.runMutation("set-filter", [next], cx, { silent: true });
   }
 
   clearSearch(cx) {
@@ -499,17 +496,28 @@ export default class SessionsSidebar extends View {
     cx.notify();
   }
 
-  runMutation(args, cx, { onSuccess } = {}) {
-    if (checking()) return;
-    cx.spawn(async (cx) => {
-      const res = await this.runCli(args);
-      if (this.closed) return;
-      if (res.ok) {
-        if (res.data?.state) this.storeState = res.data.state;
-        if (onSuccess) onSuccess(res.data);
-        try { cx.notify(); } catch {}
-      } else {
-        notify({ title: "Session action failed", body: res.error, level: "error" });
+  runMutation(cmd, positionals, cx, { onSuccess, silent = false } = {}) {
+    if (checking() || this.closed) return;
+    this.stateSeq++;
+    const prev = this.mutationQueue;
+    let release;
+    this.mutationQueue = new Promise((resolve) => { release = resolve; });
+    cx.spawn(async (innerCx) => {
+      try {
+        await prev;
+        if (this.closed) return;
+        const res = await this.runCli(cmd, positionals);
+        if (this.closed) return;
+        if (res.ok) {
+          this.stateSeq++;
+          if (res.data?.state) this.storeState = res.data.state;
+          if (onSuccess) onSuccess(res.data, innerCx);
+          try { innerCx.notify(); } catch {}
+        } else if (!silent) {
+          notify({ title: "Session action failed", body: res.error, level: "error" });
+        }
+      } finally {
+        release();
       }
     });
   }
@@ -517,8 +525,17 @@ export default class SessionsSidebar extends View {
   togglePin(session, cx) {
     this.openMenuKey = null;
     this.folderPickerKey = null;
-    const cmd = session.pinned ? "unpin" : "pin";
-    this.runMutation([cmd, session.key], cx);
+    if (session.pinned) {
+      this.runMutation("unpin", [session.key], cx);
+      if (session.liveKey && session.liveKey !== session.key) {
+        this.runMutation("unpin", [session.liveKey], cx);
+      }
+      if (session.isLive && session.address && session.herdrPinned) {
+        run("terminal.pin", { terminal: session.address, pinned: false });
+      }
+    } else {
+      this.runMutation("pin", [session.key], cx);
+    }
     cx.notify();
   }
 
@@ -530,14 +547,14 @@ export default class SessionsSidebar extends View {
       ),
     };
     cx.notify();
-    this.runMutation(["folder-toggle", folderId], cx);
+    this.runMutation("folder-toggle", [folderId], cx);
   }
 
   moveToFolder(sessionKey, folderId, cx) {
     this.openMenuKey = null;
     this.folderPickerKey = null;
-    const args = folderId ? ["folder-move", sessionKey, folderId] : ["folder-move", sessionKey];
-    this.runMutation(args, cx);
+    const positionals = folderId ? [sessionKey, folderId] : [sessionKey];
+    this.runMutation("folder-move", positionals, cx);
     cx.notify();
   }
 
@@ -558,11 +575,11 @@ export default class SessionsSidebar extends View {
       cx.notify();
       return;
     }
-    this.runMutation(["folder-create", name], cx, {
-      onSuccess: (data) => {
+    this.runMutation("folder-create", [name], cx, {
+      onSuccess: (data, innerCx) => {
         const folderId = data?.folder?.id;
         if (folderId && targetKey) {
-          this.runMutation(["folder-move", targetKey, folderId], cx);
+          this.runMutation("folder-move", [targetKey, folderId], innerCx);
         }
       },
     });
@@ -584,14 +601,14 @@ export default class SessionsSidebar extends View {
     const title = this.renameInput.value().trim();
     this.renamingKey = null;
     cx.notify();
-    this.runMutation(["rename", key, title], cx);
+    this.runMutation("rename", [key, title], cx);
   }
 
   hideSession(session, cx) {
     this.openMenuKey = null;
     this.folderPickerKey = null;
     this.undoHidden = { key: session.key, title: session.title };
-    this.runMutation(["hide", session.key], cx);
+    this.runMutation("hide", [session.key], cx);
     cx.notify();
 
     const hiddenKey = session.key;
@@ -607,7 +624,7 @@ export default class SessionsSidebar extends View {
     const item = this.undoHidden;
     if (!item) return;
     this.undoHidden = null;
-    this.runMutation(["unhide", item.key], cx);
+    this.runMutation("unhide", [item.key], cx);
     cx.notify();
   }
 
@@ -615,16 +632,14 @@ export default class SessionsSidebar extends View {
     this.spacesMenuOpen = false;
     cx.notify();
     if (checking()) return;
-    cx.spawn(async (cx) => {
+    cx.spawn(async (innerCx) => {
       try {
         const chosen = await pickFolder({ prompt: "Set Default Folder" });
         if (this.closed || !chosen) return;
-        const res = await this.runCli(["set-default-folder", chosen]);
-        if (!this.closed && res.ok && res.data?.state) {
-          this.storeState = res.data.state;
-          this.refresh(cx, { silent: true });
-          try { cx.notify(); } catch {}
-        }
+        this.runMutation("set-default-folder", [chosen], innerCx, {
+          silent: true,
+          onSuccess: (_data, c) => this.refresh(c, { silent: true }),
+        });
       } catch {}
     });
   }

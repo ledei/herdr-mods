@@ -64,10 +64,10 @@ function chipEl(id, t, { tip, onClick, active, accent } = {}) {
 const SHORT_PROVIDER = { pi: "Pi", claude: "Claude", codex: "Codex", agy: "Antigravity", omp: "omp", devin: "Devin" };
 export const shortProviderName = (id) => SHORT_PROVIDER[id] ?? PROVIDER_NAMES[id] ?? id ?? "Agent";
 
-/** True when a permission mode is elevated or non-default (anything other than default/ask/unset). */
+/** True when a permission mode is elevated or non-default (anything other than default/ask/untrusted/unset). */
 export function isNonDefaultPermission(mode) {
   const m = String(mode ?? "").trim().toLowerCase();
-  return Boolean(m && m !== "default" && m !== "ask");
+  return Boolean(m && m !== "default" && m !== "ask" && m !== "untrusted");
 }
 
 /**

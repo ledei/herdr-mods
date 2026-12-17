@@ -160,7 +160,7 @@ test("loadState strips prototype-polluting keys from persisted JSON", () => {
   }
 });
 
-test("pinSession and unpinSession manage pins idempotently", () => {
+test("pinSession and unpinSession manage pins idempotently and unpin removes folder membership", () => {
   const home = makeTempHome();
   try {
     const s1 = pinSession(home, "agy:s-1");
@@ -174,6 +174,19 @@ test("pinSession and unpinSession manage pins idempotently", () => {
     assert.deepEqual(s4.pins, ["claude:s-2"]);
     const s5 = unpinSession(home, "agy:missing");
     assert.deepEqual(s5.pins, ["claude:s-2"]);
+
+    // Folder-only pinned session (not in pins[]) is removed from folder.sessionIds on unpin
+    const { folder } = createFolder(home, "Work");
+    moveSessionToFolder(home, "claude:s-folder", folder.id);
+    pinSession(home, "claude:s-both");
+    moveSessionToFolder(home, "claude:s-both", folder.id);
+
+    const afterFolderUnpin = unpinSession(home, "claude:s-folder");
+    assert.deepEqual(afterFolderUnpin.folders.find((f) => f.id === folder.id).sessionIds, ["claude:s-both"]);
+
+    const afterBothUnpin = unpinSession(home, "claude:s-both");
+    assert.equal(afterBothUnpin.pins.includes("claude:s-both"), false);
+    assert.deepEqual(afterBothUnpin.folders.find((f) => f.id === folder.id).sessionIds, []);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

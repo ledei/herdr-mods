@@ -2459,3 +2459,133 @@ test("composerContextStrip renders Folder + Local/Worktree + Branch in git repo,
     mockSpaces = prevSpaces;
   }
 });
+
+test("regressions (#2, #4, #6, #12): sessionFile publish, retargetCwd clears stale registry sessionFile, toggleWorktreeMode guards, untrusted permission, setEffortOpen(false)", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const prevAppHome = mockAppHome;
+  const prevHome = mockHome;
+  const prevExec = mockExecImpl;
+  const prevTerminals = mockTerminals;
+  const tmpAppHome = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-chat-retarget-"));
+
+  try {
+    // #12a: Codex "untrusted" is a default ask-first permission mode (no warning badge)
+    assert.equal(isNonDefaultPermission("untrusted"), false);
+    assert.equal(isNonDefaultPermission("UNTRUSTED"), false);
+
+    // #12b: setEffortOpen(false) closes unifiedOpen when unifiedSub === "effort"
+    const vEff = makeView("claude");
+    const cx = makeCx();
+    vEff.store.state.capabilities = { thinkingLevels: ["low", "medium", "high"] };
+    vEff.setEffortOpen(true, cx);
+    assert.equal(vEff.effortOpen, true);
+    assert.equal(vEff.unifiedOpen, true);
+    assert.equal(vEff.unifiedSub, "effort");
+    vEff.setEffortOpen(false, cx);
+    assert.equal(vEff.effortOpen, false);
+    assert.equal(vEff.unifiedSub, null);
+    assert.equal(vEff.unifiedOpen, false);
+    vEff.close();
+
+    // #2: syncPanePublish publishes sessionFile and updates shared("herdr-chat.panes") on state change
+    sharedStore.clear();
+    const vPub = makeView("claude");
+    vPub.place = { pane: "p-sf", tab: "t1", space: "s1" };
+    vPub.store.state.sessionFile = null;
+    vPub.syncPanePublish();
+    assert.equal(sharedStore.get(PANES_KEY)?.["p-sf"]?.sessionFile ?? null, null);
+    vPub.store.state.sessionFile = "/Users/me/.claude/projects/repo/abc-123.jsonl";
+    vPub.afterState(cx);
+    assert.equal(sharedStore.get(PANES_KEY)?.["p-sf"]?.sessionFile, "/Users/me/.claude/projects/repo/abc-123.jsonl");
+    vPub.store.state.sessionFile = null;
+    vPub.afterState(cx);
+    assert.equal(sharedStore.get(PANES_KEY)?.["p-sf"]?.sessionFile ?? null, null);
+    vPub.close();
+
+    // #4: retargetCwd clears old registry sessionFile after old host exits so Claude/Pi never inherit old folder's sessionFile
+    mockAppHome = tmpAppHome;
+    const regDir = path.join(tmpAppHome, "data", "herdr-chat", "chats");
+    fs.mkdirSync(regDir, { recursive: true });
+    const regFile = path.join(regDir, "c-retarget.json");
+    fs.writeFileSync(
+      regFile,
+      JSON.stringify({ v: 1, chat: "c-retarget", provider: "claude", cwd: "/tmp/old-folder", sessionFile: "/tmp/old-session.jsonl" }),
+      "utf8",
+    );
+
+    const vRet = makeView("claude");
+    vRet.chat = "c-retarget";
+    vRet.cwd = "/tmp/old-folder";
+    vRet.store.state.cwd = "/tmp/old-folder";
+    vRet.store.state.sessionFile = "/tmp/old-session.jsonl";
+    vRet.conn.o = { chat: "c-retarget", cwd: "/tmp/old-folder", session: "/tmp/old-session.jsonl", provider: "claude" };
+    vRet.conn.entry = { chat: "c-retarget", sessionFile: "/tmp/old-session.jsonl" };
+    vRet.conn.autoStart = true;
+    let restartedCount = 0;
+    vRet.conn.restart = () => {
+      restartedCount++;
+      vRet.conn.autoStart = true;
+    };
+    mockTerminals = [{ address: "t1", state: "live" }];
+
+    vRet.retargetCwd("/tmp/new-folder", "folder", cx);
+    assert.equal(vRet.cwd, "/tmp/new-folder");
+    assert.equal(vRet.store.state.sessionFile, null);
+    assert.equal(vRet.conn.o.cwd, "/tmp/new-folder");
+    assert.equal(vRet.conn.o.session, null);
+    assert.equal(vRet.conn.autoStart, false, "must pause autoStart until old host exits and registry is cleared");
+    assert.equal(vRet.healing?.freshSession, true);
+    assert.equal(restartedCount, 0);
+
+    // Simulate old host exiting: healHost deletes stale registry file and then calls restart()
+    mockTerminals = [];
+    vRet.conn.status = "stopped";
+    vRet.healHost(cx);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(fs.existsSync(regFile), false, "stale registry file with old sessionFile must be deleted before restart");
+    assert.equal(vRet.conn.entry, null);
+    assert.equal(restartedCount, 1);
+
+    // #6a: toggleWorktreeMode guards empty homeDir upfront without invoking git
+    execCalls.length = 0;
+    mockHome = "";
+    const vNoHome = makeView("claude");
+    vNoHome.homeDir = "";
+    vNoHome.cwd = "/tmp/repo";
+    vNoHome.store.state.cwd = "/tmp/repo";
+    vNoHome.toggleWorktreeMode(cx);
+    assert.equal(execCalls.length, 0);
+    assert.equal(Boolean(vNoHome.worktreeBusy), false);
+    assert.match(vNoHome.flashText?.text ?? "", /home directory/i);
+
+    // #6b: toggleWorktreeMode aborts if chat becomes non-empty or folder changes while git is running
+    mockHome = "/tmp/user-home";
+    let resolveRev;
+    mockExecImpl = () => new Promise((r) => {
+      resolveRev = () => r({ code: 0, stdout: "/tmp/repo\n", stderr: "" });
+    });
+    const vRace = makeView("claude");
+    vRace.runMode = "local";
+    vRace.cwd = "/tmp/repo";
+    vRace.store.state.cwd = "/tmp/repo";
+    let retargeted = false;
+    vRace.retargetCwd = () => { retargeted = true; };
+    vRace.toggleWorktreeMode(cx);
+    await new Promise((r) => setTimeout(r, 5));
+    // User sends a message while git rev-parse is still in flight
+    vRace.store.items = [{ id: "u1", kind: "user", text: "started chatting" }];
+    resolveRev();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(retargeted, false, "must not retargetCwd after chat became non-empty mid-git");
+    assert.equal(vRace.runMode, "local");
+    assert.equal(Boolean(vRace.worktreeBusy), false);
+  } finally {
+    mockAppHome = prevAppHome;
+    mockHome = prevHome;
+    mockExecImpl = prevExec;
+    mockTerminals = prevTerminals;
+    fs.rmSync(tmpAppHome, { recursive: true, force: true });
+  }
+});

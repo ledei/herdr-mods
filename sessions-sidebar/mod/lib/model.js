@@ -4,6 +4,10 @@
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const CHAT_PROVIDERS = new Set(["agy", "claude", "codex", "pi"]);
 
+export function buildCliArgv(cmd, positionals = [], flags = []) {
+  return ["--json", ...flags, cmd, "--", ...positionals];
+}
+
 export const URGENCY = { blocked: 4, done: 3, working: 2, idle: 1 };
 
 export function urgency(status) {
@@ -265,11 +269,17 @@ export function normalizeLiveSessions({
         a.program?.name,
     );
     const chatId = term?.labels?.["herdr-chat.chat"] || chatInfo?.chat || null;
-    const sessionId =
-      term?.labels?.["herdr-chat.session"] ||
-      chatInfo?.sessionId ||
-      null;
-    const resumeTarget = chatInfo?.sessionFile || null;
+    const rawLabelSession = term?.labels?.["herdr-chat.session"] || null;
+    const labelIsPath =
+      typeof rawLabelSession === "string" &&
+      (rawLabelSession.includes("/") || rawLabelSession.includes("\\") || /\.(jsonl|db)$/i.test(rawLabelSession));
+    const sessionStem = labelIsPath
+      ? (rawLabelSession.split(/[/\\]/).filter(Boolean).pop() || "").replace(/\.(jsonl|db)$/i, "") || null
+      : null;
+    const sessionId = labelIsPath
+      ? (chatInfo?.sessionId || sessionStem)
+      : (rawLabelSession || chatInfo?.sessionId || null);
+    const resumeTarget = chatInfo?.sessionFile || (labelIsPath ? rawLabelSession : null);
     const cwd = pane?.cwd || sp?.folder || null;
     const rawSpaceName = (a.space_name || sp?.name || "").trim();
     const quietSpace = !rawSpaceName || rawSpaceName === "~" || rawSpaceName.toLowerCase() === "documents";
@@ -301,6 +311,7 @@ export function normalizeLiveSessions({
       forced: tree.forced,
       folded: tree.folded,
       pinned: Boolean(a.pinned),
+      herdrPinned: Boolean(a.pinned),
       focused: Boolean(a.focused),
       changedAt: changed,
       modifiedAt: changed,
@@ -440,11 +451,13 @@ export function mergeLiveAndClosed({ liveSessions = [], diskSessions = [], state
       (Object.hasOwn(titles, s.key) ? titles[s.key] : "") ||
       (s.liveKey && Object.hasOwn(titles, s.liveKey) ? titles[s.liveKey] : "");
     const folderId = folderByKey.get(s.key) ?? (s.liveKey ? folderByKey.get(s.liveKey) : null) ?? null;
-    const isPinned = Boolean(s.pinned || pins.has(s.key) || (s.liveKey && pins.has(s.liveKey)) || folderId);
+    const herdrPinned = Boolean(s.herdrPinned ?? s.pinned);
+    const isPinned = Boolean(herdrPinned || pins.has(s.key) || (s.liveKey && pins.has(s.liveKey)) || folderId);
     mergedLive[i] = {
       ...s,
       title: customTitle || s.title || "Session",
       pinned: isPinned,
+      herdrPinned,
       folderId,
     };
   }
@@ -543,7 +556,7 @@ export function buildSidebarSections({
       folder,
       sessions: folderBuckets.get(folder.id) ?? [],
     }))
-    .filter((entry) => entry.sessions.length > 0 || (!hasQuery && activeFilter !== "closed" && folders.length > 0 && entry.sessions.length > 0));
+    .filter((entry) => entry.sessions.length > 0 || (!hasQuery && activeFilter !== "closed"));
 
   // History groups: Today (live idle/done first, then closed today), Yesterday, MMM D...
   const historyMap = new Map();
@@ -574,7 +587,7 @@ export function buildSidebarSections({
 
   const closedRevealCount = closedSessions.filter((s) => !s.pinned).length;
   const showClosedReveal = activeFilter === "active" && !hasQuery && closedRevealCount > 0;
-  const hasPinned = pinnedFolders.some((f) => f.sessions.length > 0) || pinnedLoose.length > 0;
+  const hasPinned = pinnedFolders.length > 0 || pinnedLoose.length > 0;
 
   return {
     filter: activeFilter,

@@ -210,9 +210,20 @@ export function pinSession(appHome, sessionKey) {
 export function unpinSession(appHome, sessionKey) {
   const key = validateSessionKey(sessionKey);
   const state = loadState(appHome);
+  let changed = false;
   const next = state.pins.filter((k) => k !== key);
   if (next.length !== state.pins.length) {
     state.pins = next;
+    changed = true;
+  }
+  for (const folder of state.folders) {
+    const nextIds = folder.sessionIds.filter((k) => k !== key);
+    if (nextIds.length !== folder.sessionIds.length) {
+      folder.sessionIds = nextIds;
+      changed = true;
+    }
+  }
+  if (changed) {
     return saveState(appHome, state);
   }
   return state;

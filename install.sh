@@ -5,6 +5,7 @@ set -eu
 repo=$(cd "$(dirname "$0")" && pwd)
 usage() { echo "usage: ./install.sh [--connect-agents|--no-connect] <mod> [--home DIR]   (mods: $(cd "$repo" && ls -d */mod 2>/dev/null | sed 's,/mod$,,' | tr '\n' ' ')panel chat)" >&2; exit 2; }
 fail() { echo "install.sh: $*" >&2; exit 1; }
+sh_quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
 name=""
 home="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
@@ -240,7 +241,10 @@ if [ "$name" = sessions-sidebar ]; then
     git_dir=$(dirname "$git")
     case ":$extra_path:" in *":$git_dir:"*) ;; *) extra_path="$git_dir:$extra_path" ;; esac
   fi
-  printf '#!/bin/sh\n# Installed by herdr-mods install.sh: sessions sidebar CLI and indexer (--help).\nexport PATH="${PATH:+$PATH:}%s"\nHERDR_APP_HOME="${HERDR_APP_HOME:-%s}" exec "%s" "$(dirname "$0")/sessions-sidebar/herdr-sessions.mjs" "$@"\n' "$extra_path" "$home" "$node" > "$home/bin/.herdr-sessions.new"
+  q_extra_path=$(sh_quote "$extra_path")
+  q_home=$(sh_quote "$home")
+  q_node=$(sh_quote "$node")
+  printf '#!/bin/sh\n# Installed by herdr-mods install.sh: sessions sidebar CLI and indexer (--help).\nexport PATH="${PATH:+$PATH:}"%s\n[ -n "${HERDR_APP_HOME:-}" ] || HERDR_APP_HOME=%s\nexport HERDR_APP_HOME\nexec %s "$(dirname "$0")/sessions-sidebar/herdr-sessions.mjs" "$@"\n' "$q_extra_path" "$q_home" "$q_node" > "$home/bin/.herdr-sessions.new"
   chmod 755 "$home/bin/.herdr-sessions.new"
   mv -f "$home/bin/.herdr-sessions.new" "$home/bin/herdr-sessions"
   echo "Installed CLI tool: $home/bin/herdr-sessions"

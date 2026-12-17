@@ -21,10 +21,10 @@ function normalizeStage(raw) {
 }
 
 /** Publishes or updates this chat pane in shared("herdr-chat.panes") when fields change. */
-export function publishChatPane(paneId, { chat = null, terminal = null, provider = null, name = null } = {}) {
+export function publishChatPane(paneId, { chat = null, terminal = null, provider = null, name = null, sessionFile = null } = {}) {
   if (!paneId) return;
   const cur = normalizePanes(shared(PANES_KEY));
-  const next = { pane: paneId, chat, terminal, provider, name };
+  const next = { pane: paneId, chat, terminal, provider, name, ...(sessionFile ? { sessionFile } : {}) };
   const prev = cur[paneId];
   if (
     prev &&
@@ -32,7 +32,8 @@ export function publishChatPane(paneId, { chat = null, terminal = null, provider
     prev.chat === next.chat &&
     prev.terminal === next.terminal &&
     prev.provider === next.provider &&
-    prev.name === next.name
+    prev.name === next.name &&
+    (prev.sessionFile ?? null) === (next.sessionFile ?? null)
   ) {
     return;
   }

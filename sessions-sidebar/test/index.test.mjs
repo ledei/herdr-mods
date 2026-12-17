@@ -7,6 +7,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { cachePath, dedupeWithLive, indexSessions } from "../bin/lib/index.mjs";
 import { runCli } from "../bin/herdr-sessions.mjs";
+import { buildCliArgv } from "../mod/lib/model.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = path.resolve(__dirname, "..", "bin", "herdr-sessions.mjs");
@@ -428,10 +429,207 @@ test("CLI end-to-end --json commands, POSIX -- separator, and check-dir", async 
     assert.equal(code, 2);
     const errPayload = JSON.parse(outBuf);
     assert.equal(errPayload.code, "INVALID");
+
+    // Regression (#1): buildCliArgv puts user-entered titles/names after -- so --home=/tmp/evil and --help are stored literally
+    for (const evilTitle of ["--home=/tmp/evil", "--help"]) {
+      let buf = "";
+      const rc = await runCli(buildCliArgv("rename", [key, evilTitle]), {
+        appHome,
+        homeDir: fakeHome,
+        stdout: { write: (s) => { buf += s; } },
+        stderr: { write: () => {} },
+      });
+      assert.equal(rc, 0);
+      const payload = JSON.parse(buf);
+      assert.equal(payload.state.titles[key], evilTitle);
+    }
+    assert.equal(fs.existsSync("/tmp/evil"), false);
   } finally {
     fs.rmSync(fakeHome, { recursive: true, force: true });
     fs.rmSync(appHome, { recursive: true, force: true });
     fs.rmSync(gitRepo, { recursive: true, force: true });
     fs.rmSync(plainDir, { recursive: true, force: true });
+  }
+});
+
+test("indexSessions skips unreadable transcript without aborting scan or caching skipped", () => {
+  const fakeHome = makeTempDir("herdr-sessions-unreadable-home-");
+  const appHome = makeTempDir("herdr-sessions-unreadable-app-");
+
+  const goodFile = path.join(fakeHome, ".claude", "projects", "-Users-test-proj", "good-sess.jsonl");
+  const badFile = path.join(fakeHome, ".claude", "projects", "-Users-test-proj", "bad-sess.jsonl");
+  const baseTime = 1797500000000;
+
+  try {
+    writeFileWithMtime(
+      goodFile,
+      JSON.stringify({ type: "user", cwd: fakeHome, message: { content: "Readable session" } }) + "\n",
+      baseTime + 1000,
+    );
+    writeFileWithMtime(
+      badFile,
+      JSON.stringify({ type: "user", cwd: fakeHome, message: { content: "Temporarily unreadable" } }) + "\n",
+      baseTime + 2000,
+    );
+    fs.chmodSync(badFile, 0o000);
+
+    // Only assert unreadable skip when not running as root (root bypasses mode 000)
+    let unreadableEnforced = false;
+    try {
+      fs.openSync(badFile, "r");
+    } catch {
+      unreadableEnforced = true;
+    }
+
+    const first = indexSessions({ homeDir: fakeHome, appHome });
+    assert.ok(first.some((s) => s.key === "claude:good-sess"));
+    if (unreadableEnforced) {
+      assert.equal(first.some((s) => s.key === "claude:bad-sess"), false);
+      const cacheData = JSON.parse(fs.readFileSync(cachePath(appHome), "utf8"));
+      assert.equal(Object.hasOwn(cacheData.entries, badFile), false, "unreadable file must not be cached as skipped");
+
+      // Restoring permissions without changing mtime/size allows next scan to index it
+      fs.chmodSync(badFile, 0o600);
+      const second = indexSessions({ homeDir: fakeHome, appHome });
+      assert.ok(second.some((s) => s.key === "claude:bad-sess" && s.title === "Temporarily unreadable"));
+    }
+  } finally {
+    try { fs.chmodSync(badFile, 0o600); } catch {}
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+    fs.rmSync(appHome, { recursive: true, force: true });
+  }
+});
+
+test("extractClaudePromptText preserves <command-args> separated by newlines or <command-message>", () => {
+  const fakeHome = makeTempDir("herdr-sessions-cmdargs-home-");
+  const appHome = makeTempDir("herdr-sessions-cmdargs-app-");
+
+  try {
+    const file = path.join(fakeHome, ".claude", "projects", "-Users-test-proj", "cmd-args-sess.jsonl");
+    writeFileWithMtime(
+      file,
+      JSON.stringify({
+        type: "user",
+        cwd: fakeHome,
+        message: {
+          content: "<command-name>/nova-design</command-name>\n<command-message>nova-design</command-message>\n<command-args>splash screen</command-args>",
+        },
+      }) + "\n",
+      1797500000000,
+    );
+    const sessions = indexSessions({ homeDir: fakeHome, appHome });
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].title, "/nova-design splash screen");
+  } finally {
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+    fs.rmSync(appHome, { recursive: true, force: true });
+  }
+});
+
+test("readHeadAndTail scans past >40 KiB opening SYSTEM_MESSAGE to find USER_INPUT", () => {
+  const fakeHome = makeTempDir("herdr-sessions-bighead-home-");
+  const appHome = makeTempDir("herdr-sessions-bighead-app-");
+
+  try {
+    const agyId = "550e8400-e29b-41d4-a716-446655440099";
+    const transcript = path.join(
+      fakeHome,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      agyId,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
+    const hugeSystem = JSON.stringify({
+      type: "SYSTEM_MESSAGE",
+      content: `<user_information>\nActive Workspaces:\n- ${fakeHome}\n</user_information>\n` + "S".repeat(45 * 1024),
+    });
+    const userLine = JSON.stringify({
+      type: "USER_INPUT",
+      content: "<USER_REQUEST>Found after giant system prompt</USER_REQUEST>",
+    });
+    const filler = JSON.stringify({ type: "ASSISTANT_OUTPUT", content: "A".repeat(4096) });
+    writeFileWithMtime(
+      transcript,
+      [hugeSystem, userLine, filler, filler, filler].join("\n") + "\n",
+      1797500000000,
+    );
+
+    const sessions = indexSessions({ homeDir: fakeHome, appHome });
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].key, `agy:${agyId}`);
+    assert.equal(sessions[0].title, "Found after giant system prompt");
+    assert.equal(sessions[0].cwd, fakeHome);
+  } finally {
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+    fs.rmSync(appHome, { recursive: true, force: true });
+  }
+});
+
+test("scanAgyCandidates and countSwarmBranches skip symbolic links via lstatSync", () => {
+  const fakeHome = makeTempDir("herdr-sessions-symlink-home-");
+  const appHome = makeTempDir("herdr-sessions-symlink-app-");
+  const outsideDir = makeTempDir("herdr-sessions-outside-");
+
+  try {
+    const outsideTranscript = path.join(outsideDir, "secret.jsonl");
+    fs.writeFileSync(outsideTranscript, JSON.stringify({ type: "USER_INPUT", content: "Leaked outside secret" }) + "\n", "utf8");
+    const outsideMembers = path.join(outsideDir, "members.json");
+    fs.writeFileSync(outsideMembers, JSON.stringify({ members: { a: {}, b: {}, c: {}, d: {}, e: {} } }), "utf8");
+
+    // 1. Symlinked transcript.jsonl must be ignored completely
+    const symlinkId = "550e8400-e29b-41d4-a716-446655440077";
+    const symlinkLogs = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", symlinkId, ".system_generated", "logs");
+    fs.mkdirSync(symlinkLogs, { recursive: true });
+    fs.symlinkSync(outsideTranscript, path.join(symlinkLogs, "transcript.jsonl"));
+
+    // 2. Real transcript with symlinked swarm/members.json must not follow members.json symlink
+    const realId = "550e8400-e29b-41d4-a716-446655440078";
+    const realTranscript = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", realId, ".system_generated", "logs", "transcript.jsonl");
+    writeFileWithMtime(realTranscript, JSON.stringify({ type: "USER_INPUT", content: "Real agy session" }) + "\n", 1797500000000);
+    const realSwarm = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", realId, ".system_generated", "swarm");
+    fs.mkdirSync(realSwarm, { recursive: true });
+    fs.symlinkSync(outsideMembers, path.join(realSwarm, "members.json"));
+
+    const sessions = indexSessions({ homeDir: fakeHome, appHome });
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].key, `agy:${realId}`);
+    assert.equal(sessions[0].branchCount, 0, "symlinked members.json must be ignored");
+  } finally {
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+    fs.rmSync(appHome, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test("install.sh safely single-quotes metacharacters in generated herdr-sessions wrapper (#5)", () => {
+  const root = makeTempDir("herdr-install-quote-");
+  const marker = path.join(root, "pwned");
+  const trickyHome = path.join(root, `home' $(touch ${marker}) $HOME`);
+  const repoRoot = path.resolve(__dirname, "..", "..");
+  const installScript = path.join(repoRoot, "install.sh");
+
+  try {
+    fs.mkdirSync(trickyHome, { recursive: true });
+    execFileSync("/bin/sh", [installScript, "sessions-sidebar", "--home", trickyHome], {
+      encoding: "utf8",
+      env: { ...process.env, HOME: root },
+    });
+
+    const wrapper = path.join(trickyHome, "bin", "herdr-sessions");
+    assert.equal(fs.existsSync(wrapper), true);
+    execFileSync("/bin/sh", ["-n", wrapper], { encoding: "utf8" });
+
+    const out = execFileSync(wrapper, ["list", "--json"], {
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, HOME: root },
+    });
+    const parsed = JSON.parse(out);
+    assert.equal(parsed.state.version, 1);
+    assert.equal(fs.existsSync(marker), false, "shell metacharacters in $home must never execute");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

@@ -1,7 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
 import {
   bucketDateLabel,
+  buildCliArgv,
   buildHelperTrees,
   buildNewSessionAction,
   buildResumeAction,
@@ -608,5 +610,259 @@ describe("normalizeLiveSessions", () => {
     const byAddr = new Map(res.liveSessions.map((s) => [s.address, s]));
     assert.equal(byAddr.get("t1").folderName, "wellr");
     assert.equal(byAddr.get("t2").folderName, "");
+  });
+
+  it("deduplicates live herdr-chat tabs via published sessionFile and Pi TUI via path-shaped herdr-chat.session", () => {
+    const claudeFile = "/Users/me/.claude/projects/-Users-me-repo/sess-claude-1.jsonl";
+    const piFile = "/Users/me/.pi/agent/sessions/--Users-me-repo--/2026-12-17T10-00-00_pi-uuid.jsonl";
+
+    const normalized = normalizeLiveSessions({
+      agents: [
+        { address: "t-chat", pane: "p-chat", tab: "tab1", space: "sp1", status: "idle", pinned: true, seq: 2, app: "claude", title: "Live Claude Chat" },
+        { address: "t-pi", pane: "p-pi", tab: "tab2", space: "sp1", status: "working", pinned: false, seq: 1, app: "pi", title: "Live Pi TUI" },
+      ],
+      terminals: [
+        { address: "t-chat", state: "live", status: "idle", labels: { "herdr-chat.chat": "c-100", "herdr-chat.provider": "claude" } },
+        { address: "t-pi", state: "live", status: "working", labels: { "herdr-chat.provider": "pi", "herdr-chat.session": piFile } },
+      ],
+      panes: [
+        { pane: "p-chat", terminal: "t-chat", tab: "tab1", cwd: "/Users/me/repo", title: "Live Claude Chat" },
+        { pane: "p-pi", terminal: "t-pi", tab: "tab2", cwd: "/Users/me/repo", title: "Live Pi TUI" },
+      ],
+      spaces: [{ id: "sp1", name: "repo", folder: "/Users/me/repo", tabs: [] }],
+      chatPanes: {
+        "p-chat": { pane: "p-chat", chat: "c-100", terminal: "t-chat", provider: "claude", name: "Live Claude Chat", sessionFile: claudeFile },
+      },
+      defaultFolder: "/Users/me/Documents",
+    });
+
+    const liveChat = normalized.liveSessions.find((s) => s.address === "t-chat");
+    const livePi = normalized.liveSessions.find((s) => s.address === "t-pi");
+    assert.equal(liveChat.resumeTarget, claudeFile);
+    assert.equal(liveChat.herdrPinned, true);
+    assert.equal(livePi.resumeTarget, piFile);
+    assert.equal(livePi.sessionId, "2026-12-17T10-00-00_pi-uuid");
+    assert.equal(livePi.key, "pi:2026-12-17T10-00-00_pi-uuid");
+
+    const diskSessions = [
+      { key: "claude:sess-claude-1", provider: "claude", sessionId: "sess-claude-1", title: "Disk Claude", cwd: "/Users/me/repo", resumeTarget: claudeFile, modifiedAt: 2000 },
+      { key: "pi:pi-uuid", provider: "pi", sessionId: "pi-uuid", title: "Disk Pi", cwd: "/Users/me/repo", resumeTarget: piFile, modifiedAt: 3000 },
+      { key: "codex:other", provider: "codex", sessionId: "other", title: "Other Closed", cwd: "/Users/me/repo", resumeTarget: "/x/other.jsonl", modifiedAt: 1000 },
+    ];
+
+    const merged = mergeLiveAndClosed({ liveSessions: normalized.liveSessions, diskSessions, state: {} });
+    assert.equal(merged.live.length, 2);
+    assert.equal(merged.closed.length, 1);
+    assert.equal(merged.closed[0].key, "codex:other");
+    assert.equal(merged.live.find((s) => s.address === "t-chat").key, "claude:sess-claude-1");
+    assert.equal(merged.live.find((s) => s.address === "t-pi").key, "pi:pi-uuid");
+  });
+});
+
+describe("buildSidebarSections empty user-created folders (#14)", () => {
+  it("shows empty user-created folders in active/all without query and hides them on closed/search", () => {
+    const state = {
+      defaultFilter: "active",
+      pins: [],
+      folders: [{ id: "fld_empty", name: "Backlog", collapsed: false, sessionIds: [] }],
+      titles: {},
+      hidden: [],
+    };
+    const activeView = buildSidebarSections({ liveSessions: [], closedSessions: [], state, filter: "active", query: "" });
+    assert.equal(activeView.pinnedFolders.length, 1);
+    assert.equal(activeView.pinnedFolders[0].folder.name, "Backlog");
+    assert.equal(activeView.hasPinned, true);
+
+    const closedView = buildSidebarSections({ liveSessions: [], closedSessions: [], state, filter: "closed", query: "" });
+    assert.equal(closedView.pinnedFolders.length, 0);
+    assert.equal(closedView.hasPinned, false);
+
+    const searchView = buildSidebarSections({ liveSessions: [], closedSessions: [], state, filter: "active", query: "something" });
+    assert.equal(searchView.pinnedFolders.length, 0);
+    assert.equal(searchView.hasPinned, false);
+  });
+});
+
+describe("SessionsSidebar controller regressions (#1, #3, #7, #9)", () => {
+  it("isolates CLI positionals with --, forwards innerCx in commitNewFolder, unpins completely, and guards refresh/mutation races", async () => {
+    const execCalls = [];
+    const runCalls = [];
+    let execHandler = async () => ({ code: 0, stdout: JSON.stringify({ ok: true, state: { version: 1, pins: [], folders: [], titles: {}, hidden: [] } }), stderr: "" });
+
+    const STUBS = {
+      "gpui-kit": `export class View {} export const div = () => ({}); export const image = () => ({}); export const svg = () => ({});`,
+      "gpui-base": `
+        export const h_flex = () => ({});
+        export const v_flex = () => ({});
+        export const Popover = { new: () => ({}) };
+        export const Input = { new: () => ({}) };
+        export const InputState = { new: () => ({ _v: "", value() { return this._v; }, set_value(v) { this._v = v; }, on() {}, focus() {}, release() {} }) };
+      `,
+      "herdr": `
+        export const agents = () => [];
+        export const appHome = () => "/tmp/app-home";
+        export const checking = () => false;
+        export const closeOverlay = () => {};
+        export const exec = (...a) => globalThis.__sidebarHooks.exec(...a);
+        export const focused = () => null;
+        export const home = () => "/tmp/home";
+        export const layout = () => ({});
+        export const layoutOptions = () => ({});
+        export const notify = () => {};
+        export const openOverlay = () => null;
+        export const panes = () => [];
+        export const pickFolder = async () => null;
+        export const readTextFile = async () => null;
+        export const run = (...a) => globalThis.__sidebarHooks.run(...a);
+        export const setAgentOrder = () => {};
+        export const settings = () => ({});
+        export const shared = () => ({});
+        export const spaces = () => [];
+        export const terminals = () => [];
+        export const theme = () => ({});
+        export const watchFolder = async () => [];
+        export const window = () => ({ visible: true });
+      `,
+    };
+    globalThis.__sidebarHooks = {
+      exec: (...a) => { execCalls.push(a); return execHandler(...a); },
+      run: (...a) => { runCalls.push(a); },
+    };
+    registerHooks({
+      resolve(specifier, ctx, next) {
+        if (specifier in STUBS) return { shortCircuit: true, url: `stub-sb://${specifier}` };
+        return next(specifier, ctx);
+      },
+      load(url, ctx, next) {
+        if (url.startsWith("stub-sb://")) return { shortCircuit: true, format: "module", source: STUBS[url.slice(10)] };
+        return next(url, ctx);
+      },
+    });
+
+    const { default: SessionsSidebar } = await import("../mod/main.js");
+    const makeFreshCx = () => {
+      let expired = false;
+      const cx = {
+        notify() {},
+        spawn(fn) {
+          if (expired) throw new Error("used expired outer GPUI cx");
+          Promise.resolve().then(() => {
+            const inner = makeFreshCx();
+            return fn(inner);
+          });
+        },
+        timer: { every() {}, after() {} },
+        sleep: async () => {},
+        expire() { expired = true; },
+      };
+      return cx;
+    };
+
+    const view = new SessionsSidebar();
+    view.closed = false;
+    view.refreshSeq = 0;
+    view.stateSeq = 0;
+    view.mutationQueue = Promise.resolve();
+    view.diskSessions = [];
+    view.storeState = { version: 1, defaultFolder: "/tmp/home/Documents", defaultFilter: "active", pins: [], folders: [], titles: {}, hidden: [] };
+    view.renameInput = { _v: "", value() { return this._v; }, set_value(v) { this._v = v; }, focus() {} };
+    view.folderInput = { _v: "", value() { return this._v; }, set_value(v) { this._v = v; }, focus() {} };
+
+    // #1: buildCliArgv + commitRename places -- before user-entered title
+    assert.deepEqual(buildCliArgv("rename", ["agy:1", "--home=/tmp/evil"]), ["--json", "rename", "--", "agy:1", "--home=/tmp/evil"]);
+    execCalls.length = 0;
+    view.renamingKey = "agy:1";
+    view.renameInput.set_value("--home=/tmp/evil");
+    view.commitRename(makeFreshCx());
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(execCalls[0][1], ["--json", "rename", "--", "agy:1", "--home=/tmp/evil"]);
+
+    // #3: commitNewFolder uses inner async cx (outer cx expires immediately after synchronous call)
+    execCalls.length = 0;
+    execHandler = async (_bin, argv) => {
+      if (argv.includes("folder-create")) {
+        return { code: 0, stdout: JSON.stringify({ ok: true, folder: { id: "fld_new", name: "--help" }, state: view.storeState }), stderr: "" };
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true, state: view.storeState }), stderr: "" };
+    };
+    view.creatingFolderForKey = "claude:s-1";
+    view.folderInput.set_value("--help");
+    const outerCx = makeFreshCx();
+    view.commitNewFolder(outerCx);
+    outerCx.expire(); // outer cx is expired before folder-create completes
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(execCalls.length, 2);
+    assert.deepEqual(execCalls[0][1], ["--json", "folder-create", "--", "--help"]);
+    assert.deepEqual(execCalls[1][1], ["--json", "folder-move", "--", "claude:s-1", "fld_new"]);
+
+    // #7: togglePin unpins session.key, session.liveKey, and Herdr terminal.pin
+    execCalls.length = 0;
+    runCalls.length = 0;
+    view.togglePin({ key: "claude:s-1", liveKey: "live:t1", address: "t1", isLive: true, pinned: true, herdrPinned: true }, makeFreshCx());
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(execCalls.map((c) => c[1]), [
+      ["--json", "unpin", "--", "claude:s-1"],
+      ["--json", "unpin", "--", "live:t1"],
+    ]);
+    assert.deepEqual(runCalls, [["terminal.pin", { terminal: "t1", pinned: false }]]);
+
+    // #9: stale refresh() never overwrites newer storeState from runMutation(), and mutations serialize FIFO
+    execCalls.length = 0;
+    let releaseRefresh;
+    let releaseFirstMut;
+    const order = [];
+    execHandler = (_bin, argv) => {
+      if (argv.includes("list")) {
+        return new Promise((resolve) => {
+          releaseRefresh = () => resolve({
+            code: 0,
+            stdout: JSON.stringify({
+              sessions: [{ key: "agy:disk-1" }],
+              state: { version: 1, defaultFolder: "/tmp", defaultFilter: "active", pins: ["stale-pin"], folders: [], titles: {}, hidden: [] },
+            }),
+            stderr: "",
+          });
+        });
+      }
+      if (argv.includes("pin")) {
+        order.push("start:pin");
+        return new Promise((resolve) => {
+          releaseFirstMut = () => {
+            order.push("end:pin");
+            resolve({
+              code: 0,
+              stdout: JSON.stringify({ ok: true, state: { version: 1, defaultFolder: "/tmp", defaultFilter: "active", pins: ["fresh-pin"], folders: [], titles: {}, hidden: [] } }),
+              stderr: "",
+            });
+          };
+        });
+      }
+      order.push("start:rename");
+      return Promise.resolve({
+        code: 0,
+        stdout: JSON.stringify({ ok: true, state: { version: 1, defaultFolder: "/tmp", defaultFilter: "active", pins: ["fresh-pin"], folders: [], titles: { "fresh-pin": "New" }, hidden: [] } }),
+        stderr: "",
+      });
+    };
+
+    view.refresh(makeFreshCx(), { silent: true });
+    await new Promise((r) => setTimeout(r, 5));
+    view.runMutation("pin", ["fresh-pin"], makeFreshCx());
+    view.runMutation("rename", ["fresh-pin", "New"], makeFreshCx());
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(order, ["start:pin"], "second mutation must wait for first mutation to finish");
+
+    releaseFirstMut();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(order, ["start:pin", "end:pin", "start:rename"]);
+    assert.deepEqual(view.storeState.pins, ["fresh-pin"]);
+    assert.equal(view.storeState.titles["fresh-pin"], "New");
+
+    // Now the older refresh resolves: diskSessions updates, but stale state is rejected
+    releaseRefresh();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(view.diskSessions.length, 1);
+    assert.deepEqual(view.storeState.pins, ["fresh-pin"]);
+    assert.equal(view.storeState.titles["fresh-pin"], "New");
   });
 });

@@ -29,11 +29,12 @@ import { View, div } from "gpui-kit";
 import { fps_monitor } from "gpui-fps";
 import { v_flex, h_flex, Popup, SliderState } from "gpui-base";
 import { agents, appHome, checking, closeOverlay, exec, readTextFile, focused, hc, home, nextCommand, notify, openOverlay, panes, pickFolder, props, run, settings, setShared, shared, spaces, terminals, theme, updates, window as appWindow } from "herdr";
+import * as fs from "fs/promises";
 import { modPanes, readDoc } from "./place.js";
 import { getDoc, hideHost, locate } from "./hostpane.js";
 import { SHORTCUTS, actionName, chordOf, errors as keyErrors, keyHint, loadShortcuts, shortcuts, withKey } from "./shortcuts.js";
 import { keepKeys } from "./keymap.js";
-import { Connection, NotTaken, readConfig, readRegistry, registeredHost, runsHost } from "./connection.js";
+import { Connection, NotTaken, readConfig, readRegistry, registeredHost, registryPath, runsHost } from "./connection.js";
 import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
 import { lineOf, planProgress, row, samePlan, toolOutput } from "./cards.js";
@@ -559,8 +560,16 @@ export default class HerdrChat extends View {
     if (hl && !hl.restarted && !terminals().some((t) => t.address === hl.terminal && t.state === "live") && this.conn.status !== "connected") {
       hl.restarted = true;
       this.byeAt = null; // (its bye was ours, not another chat's)
-      this.conn.restart();
-      this.log(`the old host ${hl.terminal} ended: starting its replacement`);
+      if (hl.freshSession && cx?.spawn) {
+        this.log(`the old host ${hl.terminal} ended: clearing stale session and starting replacement`);
+        cx.spawn(async () => {
+          await this.clearRegistrySessionFile();
+          if (!this.conn?.closed) this.conn.restart();
+        });
+      } else {
+        this.conn.restart();
+        this.log(`the old host ${hl.terminal} ended: starting its replacement`);
+      }
     }
     const term = this.conn.hostTerminal();
     if (term?.parent) return false; // a sub-agent is its parent's: never restarted from here
@@ -578,12 +587,25 @@ export default class HerdrChat extends View {
   // A new host on the same session (the registry keeps it): the old one shuts
   // down (killed if it doesn't answer), and healHost starts the new one once
   // the old terminal has ended. `from`: why, for the dump (a tab, "update").
-  replaceHost(term, from, cx) {
-    this.healing = { at: Date.now(), from, terminal: term.address, oldPid: this.conn.welcome?.host?.pid ?? null };
-    this.conn.restart();
+  // When `freshSession` is true (retargetCwd), autoStart stays paused until the
+  // old host exits and the stale registry file is cleared.
+  replaceHost(term, from, cx, { freshSession = false } = {}) {
+    this.healing = { at: Date.now(), from, terminal: term.address, oldPid: this.conn.welcome?.host?.pid ?? null, freshSession };
+    if (freshSession) this.conn.autoStart = false;
+    else this.conn.restart();
     const kill = () => run("terminal.kill", { terminal: term.address });
     if (this.conn.status === "connected") this.req("shutdown", {}, cx, { timeout: 5000 }).catch(kill);
     else kill();
+  }
+
+  async clearRegistrySessionFile() {
+    try {
+      await fs.unlink(registryPath(this.chat));
+    } catch {}
+    if (this.conn) {
+      this.conn.entry = null;
+      this.conn.started = null;
+    }
   }
 
   // The chat is in the agents list as its host's terminal, and a pin is the terminal's: it would
@@ -1139,6 +1161,7 @@ export default class HerdrChat extends View {
       terminal: this.conn.hostTerminal()?.address ?? null,
       provider: this.providerId(),
       name: this.displayName(),
+      sessionFile: this.store.state.sessionFile ?? null,
     });
   }
 
@@ -2206,11 +2229,9 @@ export default class HerdrChat extends View {
   quickModels() {
     const cur = this.store?.state?.model ?? null;
     const provider = this.providerId();
-    const raw = Array.isArray(this.modelsCache)
-      ? this.modelsCache
-      : this.modelsCache?.provider === provider && Array.isArray(this.modelsCache.models)
-        ? this.modelsCache.models
-        : [];
+    const raw = this.modelsCache?.provider === provider && Array.isArray(this.modelsCache.models)
+      ? this.modelsCache.models
+      : [];
     const sameModel = (a, b) => Boolean(a && b && a.id === b.id && (!a.provider || !b.provider || a.provider === b.provider));
     const sorted = [...raw].sort((a, b) => Number(b.enabled !== false) - Number(a.enabled !== false));
     const list = [];
@@ -2236,7 +2257,6 @@ export default class HerdrChat extends View {
   prefetchModels(cx) {
     const provider = this.providerId();
     if (this.modelsFetching || this.conn?.status !== "connected") return;
-    if (Array.isArray(this.modelsCache) && this.modelsCache.length) return;
     if (this.modelsCache?.provider === provider) return;
     this.modelsFetching = true;
     cx.spawn(async (innerCx) => {
@@ -2349,13 +2369,28 @@ export default class HerdrChat extends View {
   retargetCwd(dir, reason, cx) {
     this.cwd = dir;
     this.store.state.cwd = dir;
+    this.store.state.sessionFile = null;
     if (this.conn?.o) {
       this.conn.o.cwd = dir;
       this.conn.o.session = null;
+      this.conn.o.provider = this.providerId();
     }
+    this.syncPanePublish();
     const term = this.conn?.hostTerminal?.();
-    if (term) this.replaceHost(term, reason, cx);
-    else this.conn?.restart?.();
+    if (term) {
+      this.replaceHost(term, reason, cx, { freshSession: true });
+    } else if (this.healing && !this.healing.restarted) {
+      this.healing.freshSession = true;
+      if (this.conn) this.conn.autoStart = false;
+    } else if (cx?.spawn) {
+      if (this.conn) this.conn.autoStart = false;
+      cx.spawn(async () => {
+        await this.clearRegistrySessionFile();
+        if (!this.conn?.closed) this.conn?.restart?.();
+      });
+    } else {
+      this.conn?.restart?.();
+    }
   }
 
   switchFolder(dir, cx) {
@@ -2418,10 +2453,18 @@ export default class HerdrChat extends View {
       this.flash("No working folder set", cx);
       return;
     }
+    const homeDir = (this.homeDir || home() || "").replace(/[\\/]+$/, "");
+    if (!homeDir) {
+      this.flash("Cannot determine home directory for worktree", cx);
+      return;
+    }
     this.worktreeBusy = true;
     cx.spawn(async (innerCx) => {
       try {
         const rev = await exec("git", ["-C", cwd, "rev-parse", "--show-toplevel"]);
+        if (this.conn?.closed || !this.canRetargetWorkspace() || (this.store.state.cwd || this.cwd) !== cwd) {
+          return;
+        }
         if (rev.code !== 0 || !rev.stdout?.trim()) {
           this.runMode = "local";
           this.flash("Worktree mode requires a git repository", innerCx);
@@ -2431,9 +2474,11 @@ export default class HerdrChat extends View {
         const repo = (baseName(top) || "repo").replace(/[^a-zA-Z0-9._-]/g, "-");
         const slug = `chat-${hexId(6)}`;
         const branch = `herdr/${slug}`;
-        const homeDir = (this.homeDir || home() || "").replace(/[\\/]+$/, "");
         const wtDir = `${homeDir}/.herdr/worktrees/${repo}/${slug}`;
         const add = await exec("git", ["-C", top, "worktree", "add", "-b", branch, wtDir]);
+        if (this.conn?.closed || !this.canRetargetWorkspace() || (this.store.state.cwd || this.cwd) !== cwd) {
+          return;
+        }
         if (add.code !== 0) {
           this.runMode = "local";
           this.flash(`Worktree failed: ${(add.stderr || add.stdout || `exit ${add.code}`).trim()}`, innerCx);
@@ -2445,12 +2490,14 @@ export default class HerdrChat extends View {
         this.retargetCwd(wtDir, "worktree", innerCx);
         this.flash(`Worktree ready: ${slug}`, innerCx);
       } catch (e) {
-        this.runMode = "local";
-        this.flash(`Worktree failed: ${message(e)}`, innerCx);
+        if (!this.conn?.closed && this.canRetargetWorkspace() && (this.store.state.cwd || this.cwd) === cwd) {
+          this.runMode = "local";
+          this.flash(`Worktree failed: ${message(e)}`, innerCx);
+        }
       } finally {
         this.worktreeBusy = false;
         this.debug?.mark();
-        innerCx.notify();
+        if (!this.conn?.closed) innerCx.notify();
       }
     });
   }
@@ -2545,7 +2592,10 @@ export default class HerdrChat extends View {
     if (!want) {
       this.effortSnapGen = (this.effortSnapGen ?? 0) + 1;
       this.effortDraft = null;
-      if (this.unifiedSub === "effort") this.unifiedSub = null;
+      if (this.unifiedSub === "effort") {
+        this.unifiedSub = null;
+        this.unifiedOpen = false;
+      }
       this.debug.mark();
       cx.notify();
       return;

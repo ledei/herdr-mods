@@ -3,6 +3,7 @@ import path from "node:path";
 import { atomicWriteJson, defaultAppHome, defaultHomeDir } from "./store.mjs";
 
 const HEAD_BYTES = 32 * 1024;
+const MAX_HEAD_BYTES = 256 * 1024;
 const TAIL_BYTES = 8 * 1024;
 const MAX_TITLE_CHARS = 120;
 const DEFAULT_LIMIT = 120;
@@ -13,7 +14,7 @@ export function cachePath(appHome = defaultAppHome()) {
   return path.join(appHome, "data", "sessions-sidebar", "index-cache.json");
 }
 
-function readSlice(fd, offset, length) {
+function readBytes(fd, offset, length) {
   const buf = Buffer.allocUnsafe(length);
   let total = 0;
   while (total < length) {
@@ -21,22 +22,44 @@ function readSlice(fd, offset, length) {
     if (n <= 0) break;
     total += n;
   }
-  return buf.toString("utf8", 0, total);
+  return total === length ? buf : buf.subarray(0, total);
 }
 
-function readHeadAndTail(filePath, size) {
-  if (!size || size <= 0) return { headLines: [], tailLines: [] };
+function readHeadAndTail(filePath, size, onHead = null) {
+  if (!size || size <= 0) {
+    if (typeof onHead === "function") onHead([]);
+    return { headLines: [], tailLines: [] };
+  }
   const fd = fs.openSync(filePath, "r");
   try {
     if (size <= HEAD_BYTES + TAIL_BYTES) {
-      const full = readSlice(fd, 0, size);
-      return { headLines: full.split(/\r?\n/), tailLines: [] };
+      const full = readBytes(fd, 0, size).toString("utf8");
+      const headLines = full.split(/\r?\n/);
+      if (typeof onHead === "function") onHead(headLines);
+      return { headLines, tailLines: [] };
     }
-    const headRaw = readSlice(fd, 0, HEAD_BYTES);
-    const headLines = headRaw.split(/\r?\n/);
-    if (!headRaw.endsWith("\n")) headLines.pop();
+    let headLen = Math.min(size, HEAD_BYTES);
+    const chunks = [readBytes(fd, 0, headLen)];
+    let headRaw = chunks[0].toString("utf8");
+    let headLines = headRaw.split(/\r?\n/);
+    if (headLen < size && !headRaw.endsWith("\n")) headLines.pop();
 
-    const tailRaw = readSlice(fd, size - TAIL_BYTES, TAIL_BYTES);
+    let needMore = typeof onHead === "function" ? Boolean(onHead(headLines)) : false;
+    while (headLen < size && headLen < MAX_HEAD_BYTES && (headLines.length === 0 || needMore)) {
+      const nextLen = Math.min(size, MAX_HEAD_BYTES, headLen * 2);
+      chunks.push(readBytes(fd, headLen, nextLen - headLen));
+      headLen = nextLen;
+      headRaw = Buffer.concat(chunks).toString("utf8");
+      headLines = headRaw.split(/\r?\n/);
+      if (headLen < size && !headRaw.endsWith("\n")) headLines.pop();
+      needMore = typeof onHead === "function" ? Boolean(onHead(headLines)) : false;
+    }
+
+    if (headLen >= size) {
+      return { headLines, tailLines: [] };
+    }
+
+    const tailRaw = readBytes(fd, size - TAIL_BYTES, TAIL_BYTES).toString("utf8");
     const firstNl = tailRaw.indexOf("\n");
     const tailText = firstNl >= 0 ? tailRaw.slice(firstNl + 1) : "";
     const tailLines = tailText ? tailText.split(/\r?\n/) : [];
@@ -100,8 +123,8 @@ function countSwarmBranches(swarmDir) {
   if (!swarmDir) return undefined;
   const membersFile = path.join(swarmDir, "members.json");
   try {
-    const st = fs.statSync(membersFile);
-    if (st.isFile() && st.size <= MAX_SWARM_MEMBERS_BYTES) {
+    const st = fs.lstatSync(membersFile);
+    if (!st.isSymbolicLink() && st.isFile() && st.size <= MAX_SWARM_MEMBERS_BYTES) {
       const parsed = JSON.parse(fs.readFileSync(membersFile, "utf8"));
       if (parsed?.members && typeof parsed.members === "object" && !Array.isArray(parsed.members)) {
         return Object.keys(parsed.members).length;
@@ -117,27 +140,31 @@ function countSwarmBranches(swarmDir) {
 }
 
 function parseAgy(candidate) {
-  const { headLines, tailLines } = readHeadAndTail(candidate.filePath, candidate.size);
   let title = "";
   let cwd = null;
 
-  for (const line of headLines) {
-    const rec = parseJsonLine(line);
-    if (!rec) continue;
-    if (!cwd) {
-      const directCwd = rec.cwd || rec.workspace || rec.workspacePath || rec.workspace_path || rec.metadata?.cwd;
-      if (typeof directCwd === "string" && directCwd.trim()) {
-        cwd = directCwd.trim();
-      } else if (typeof rec.content === "string") {
-        cwd = extractAgyCwdFromText(rec.content);
+  const { tailLines } = readHeadAndTail(candidate.filePath, candidate.size, (headLines) => {
+    title = "";
+    cwd = null;
+    for (const line of headLines) {
+      const rec = parseJsonLine(line);
+      if (!rec) continue;
+      if (!cwd) {
+        const directCwd = rec.cwd || rec.workspace || rec.workspacePath || rec.workspace_path || rec.metadata?.cwd;
+        if (typeof directCwd === "string" && directCwd.trim()) {
+          cwd = directCwd.trim();
+        } else if (typeof rec.content === "string") {
+          cwd = extractAgyCwdFromText(rec.content);
+        }
       }
+      if (!title && rec.type === "USER_INPUT" && typeof rec.content === "string") {
+        const cleaned = stripAgyTags(rec.content);
+        if (cleaned) title = cleaned;
+      }
+      if (title && cwd) break;
     }
-    if (!title && rec.type === "USER_INPUT" && typeof rec.content === "string") {
-      const cleaned = stripAgyTags(rec.content);
-      if (cleaned) title = cleaned;
-    }
-    if (title && cwd) break;
-  }
+    return !title;
+  });
 
   if (!cwd && tailLines.length > 0) {
     for (const line of tailLines) {
@@ -182,18 +209,18 @@ function extractClaudePromptText(rec) {
   if (!trimmed) return "";
   if (/^<local-command-(stdout|stderr|caveat)>/.test(trimmed)) return "";
   if (/^\[Request interrupted by user/.test(trimmed)) return "";
-  const cmd = /^<command-name>\/?([^<]*)<\/command-name>[\s\S]*?(?:<command-args>([\s\S]*?)<\/command-args>)?/.exec(trimmed);
+  const cmd = /^<command-name>\/?([^<]*)<\/command-name>/.exec(trimmed);
   if (cmd) {
     const name = cmd[1].trim();
     if (name === "clear") return "";
-    const args = cmd[2]?.trim() || "";
+    const argsMatch = /<command-args>([\s\S]*?)<\/command-args>/.exec(trimmed.slice(cmd[0].length));
+    const args = argsMatch?.[1]?.trim() || "";
     return cleanTitle(`/${name}${args ? ` ${args}` : ""}`);
   }
   return cleanTitle(trimmed);
 }
 
 function parseClaude(candidate) {
-  const { headLines, tailLines } = readHeadAndTail(candidate.filePath, candidate.size);
   let cwd = null;
   let customTitle = "";
   let summary = "";
@@ -217,7 +244,14 @@ function parseClaude(candidate) {
     }
   };
 
-  inspect(headLines, true);
+  const { tailLines } = readHeadAndTail(candidate.filePath, candidate.size, (headLines) => {
+    cwd = null;
+    customTitle = "";
+    summary = "";
+    firstUser = "";
+    inspect(headLines, true);
+    return !(customTitle || firstUser || summary);
+  });
   if (tailLines.length > 0) inspect(tailLines, false);
 
   const title = customTitle || firstUser || summary;
@@ -251,46 +285,53 @@ function deriveCodexId(filePath) {
 }
 
 function parseCodex(candidate) {
-  const { headLines } = readHeadAndTail(candidate.filePath, candidate.size);
   let sessionId = deriveCodexId(candidate.filePath);
   let cwd = null;
   let title = "";
   let fallbackTitle = "";
 
-  for (const line of headLines) {
-    const rec = parseJsonLine(line);
-    if (!rec) continue;
-    const p = rec.payload && typeof rec.payload === "object" ? rec.payload : {};
-    if (rec.type === "session_meta") {
-      if (typeof p.id === "string" && p.id.trim()) sessionId = p.id.trim();
-      if (!cwd && typeof p.cwd === "string" && p.cwd.trim()) cwd = p.cwd.trim();
-      continue;
-    }
-    if (rec.type === "turn_context") {
-      if (!cwd && typeof p.cwd === "string" && p.cwd.trim()) cwd = p.cwd.trim();
-      continue;
-    }
-    if (!title && rec.type === "event_msg") {
-      if (p.type === "user_message" && typeof p.message === "string") {
-        title = cleanTitle(p.message);
-      } else if (p.type === "item_completed" && p.item?.type === "UserMessage") {
-        title = cleanTitle(extractTextContent(p.item.content));
+  readHeadAndTail(candidate.filePath, candidate.size, (headLines) => {
+    sessionId = deriveCodexId(candidate.filePath);
+    cwd = null;
+    title = "";
+    fallbackTitle = "";
+
+    for (const line of headLines) {
+      const rec = parseJsonLine(line);
+      if (!rec) continue;
+      const p = rec.payload && typeof rec.payload === "object" ? rec.payload : {};
+      if (rec.type === "session_meta") {
+        if (typeof p.id === "string" && p.id.trim()) sessionId = p.id.trim();
+        if (!cwd && typeof p.cwd === "string" && p.cwd.trim()) cwd = p.cwd.trim();
+        continue;
       }
-      continue;
-    }
-    if (!fallbackTitle && rec.type === "response_item" && p.type === "message" && p.role === "user") {
-      const raw = extractTextContent(p.content).trim();
-      if (
-        raw &&
-        !raw.startsWith("# AGENTS.md instructions") &&
-        !raw.startsWith("<permissions instructions>") &&
-        !raw.startsWith("<environment_context>") &&
-        !raw.startsWith("<user_instructions>")
-      ) {
-        fallbackTitle = cleanTitle(raw);
+      if (rec.type === "turn_context") {
+        if (!cwd && typeof p.cwd === "string" && p.cwd.trim()) cwd = p.cwd.trim();
+        continue;
+      }
+      if (!title && rec.type === "event_msg") {
+        if (p.type === "user_message" && typeof p.message === "string") {
+          title = cleanTitle(p.message);
+        } else if (p.type === "item_completed" && p.item?.type === "UserMessage") {
+          title = cleanTitle(extractTextContent(p.item.content));
+        }
+        continue;
+      }
+      if (!fallbackTitle && rec.type === "response_item" && p.type === "message" && p.role === "user") {
+        const raw = extractTextContent(p.content).trim();
+        if (
+          raw &&
+          !raw.startsWith("# AGENTS.md instructions") &&
+          !raw.startsWith("<permissions instructions>") &&
+          !raw.startsWith("<environment_context>") &&
+          !raw.startsWith("<user_instructions>")
+        ) {
+          fallbackTitle = cleanTitle(raw);
+        }
       }
     }
-  }
+    return !(title || fallbackTitle);
+  });
 
   return {
     provider: "codex",
@@ -302,7 +343,6 @@ function parseCodex(candidate) {
 }
 
 function parsePi(candidate) {
-  const { headLines, tailLines } = readHeadAndTail(candidate.filePath, candidate.size);
   let sessionId = path.basename(candidate.filePath, ".jsonl");
   let cwd = null;
   let sessionName = "";
@@ -324,7 +364,14 @@ function parsePi(candidate) {
     }
   };
 
-  inspect(headLines, true);
+  const { tailLines } = readHeadAndTail(candidate.filePath, candidate.size, (headLines) => {
+    sessionId = path.basename(candidate.filePath, ".jsonl");
+    cwd = null;
+    sessionName = "";
+    firstUser = "";
+    inspect(headLines, true);
+    return !(sessionName || firstUser);
+  });
   if (tailLines.length > 0) inspect(tailLines, false);
 
   return {
@@ -380,23 +427,23 @@ function scanAgyCandidates(homeDir) {
     let filePath = path.join(logsDir, "transcript.jsonl");
     let st;
     try {
-      st = fs.statSync(filePath);
+      st = fs.lstatSync(filePath);
     } catch {
       filePath = path.join(logsDir, "transcript_full.jsonl");
       try {
-        st = fs.statSync(filePath);
+        st = fs.lstatSync(filePath);
       } catch {
         continue;
       }
     }
-    if (!st.isFile()) continue;
+    if (st.isSymbolicLink() || !st.isFile()) continue;
 
     let dbPath = null;
     let dbMtimeMs = 0;
     const candidateDb = path.join(convRoot, `${uuid}.db`);
     try {
-      const dbStat = fs.statSync(candidateDb);
-      if (dbStat.isFile()) {
+      const dbStat = fs.lstatSync(candidateDb);
+      if (!dbStat.isSymbolicLink() && dbStat.isFile()) {
         dbPath = candidateDb;
         dbMtimeMs = dbStat.mtimeMs;
       }
@@ -406,13 +453,15 @@ function scanAgyCandidates(homeDir) {
     let swarmMtimeMs = 0;
     const candidateSwarm = path.join(brainRoot, uuid, ".system_generated", "swarm");
     try {
-      const swStat = fs.statSync(candidateSwarm);
-      if (swStat.isDirectory()) {
+      const swStat = fs.lstatSync(candidateSwarm);
+      if (!swStat.isSymbolicLink() && swStat.isDirectory()) {
         swarmDir = candidateSwarm;
         swarmMtimeMs = swStat.mtimeMs;
         try {
-          const mStat = fs.statSync(path.join(candidateSwarm, "members.json"));
-          swarmMtimeMs = Math.max(swarmMtimeMs, mStat.mtimeMs);
+          const mStat = fs.lstatSync(path.join(candidateSwarm, "members.json"));
+          if (!mStat.isSymbolicLink() && mStat.isFile()) {
+            swarmMtimeMs = Math.max(swarmMtimeMs, mStat.mtimeMs);
+          }
         } catch {}
       }
     } catch {}
@@ -458,8 +507,8 @@ function scanClaudeCandidates(homeDir) {
       if (!f.isFile() || !f.name.endsWith(".jsonl") || f.name.startsWith("agent-")) continue;
       const filePath = path.join(projectPath, f.name);
       try {
-        const st = fs.statSync(filePath);
-        if (!st.isFile()) continue;
+        const st = fs.lstatSync(filePath);
+        if (st.isSymbolicLink() || !st.isFile()) continue;
         out.push({
           provider: "claude",
           sessionId: f.name.slice(0, -".jsonl".length),
@@ -480,8 +529,8 @@ function scanCodexCandidates(homeDir) {
   const out = [];
   for (const filePath of walkJsonlFiles(root, 4)) {
     try {
-      const st = fs.statSync(filePath);
-      if (!st.isFile()) continue;
+      const st = fs.lstatSync(filePath);
+      if (st.isSymbolicLink() || !st.isFile()) continue;
       out.push({
         provider: "codex",
         filePath,
@@ -499,8 +548,8 @@ function scanPiCandidates(homeDir) {
   const out = [];
   for (const filePath of walkJsonlFiles(root, 4)) {
     try {
-      const st = fs.statSync(filePath);
-      if (!st.isFile()) continue;
+      const st = fs.lstatSync(filePath);
+      if (st.isSymbolicLink() || !st.isFile()) continue;
       out.push({
         provider: "pi",
         filePath,
@@ -643,7 +692,15 @@ export function indexSessions(opts = {}) {
       data = cached.data;
     } else {
       if (stats) stats.cacheMisses = (stats.cacheMisses || 0) + 1;
-      data = parseCandidate(candidate);
+      try {
+        data = parseCandidate(candidate);
+      } catch {
+        if (Object.hasOwn(nextEntries, candidate.filePath)) {
+          delete nextEntries[candidate.filePath];
+          cacheDirty = true;
+        }
+        continue;
+      }
       nextEntries[candidate.filePath] = {
         mtimeMs: candidate.mtimeMs,
         size: candidate.size,
