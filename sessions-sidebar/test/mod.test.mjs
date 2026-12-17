@@ -690,6 +690,68 @@ describe("buildSidebarSections empty user-created folders (#14)", () => {
   });
 });
 
+describe("subsession hiding and live helper deduplication", () => {
+  it("deduplicates disk sessions belonging to live helpers and hides closed subsessions unless showSubsessions is enabled", () => {
+    const now = Date.now();
+    const merged = mergeLiveAndClosed({
+      liveSessions: [
+        {
+          key: "live:t6q",
+          liveKey: "live:t6q",
+          address: "t6q",
+          provider: "agy",
+          title: "ashsa swarm",
+          isLive: true,
+          effectiveStatus: "working",
+          helpers: [{ terminal: { address: "t7c", name: "k-kids-admin", labels: {} } }],
+        },
+      ],
+      diskSessions: [
+        { key: "agy:coord-1", provider: "agy", sessionId: "coord-1", terminal: "t6q", title: "ashsa swarm", modifiedAt: now },
+        { key: "agy:helper-1", provider: "agy", sessionId: "helper-1", terminal: "t7c", title: "/swarm Read K12", isSubsession: true, modifiedAt: now - 1000 },
+        { key: "agy:sub-closed", provider: "agy", sessionId: "sub-closed", title: "This is a side chat (/btw)", isSubsession: true, modifiedAt: now - 2000 },
+        { key: "claude:real-closed", provider: "claude", sessionId: "real-closed", title: "Real user session", modifiedAt: now - 3000 },
+      ],
+      state: { pins: [], folders: [], titles: {}, hidden: [] },
+    });
+
+    assert.equal(merged.live.length, 1);
+    assert.equal(merged.live[0].key, "agy:coord-1", "live parent deduped via terminal address");
+    assert.deepEqual(
+      merged.closed.map((s) => s.key),
+      ["agy:sub-closed", "claude:real-closed"],
+      "live helper disk session must not leak into closedSessions",
+    );
+
+    const hiddenView = buildSidebarSections({
+      liveSessions: merged.live,
+      closedSessions: merged.closed,
+      state: { showSubsessions: false },
+      filter: "all",
+      nowMs: now,
+    });
+    assert.equal(hiddenView.hiddenSubsessionCount, 1);
+    assert.equal(hiddenView.closedCount, 1);
+    assert.deepEqual(
+      hiddenView.historyGroups.flatMap((g) => g.sessions.map((s) => s.key)),
+      ["claude:real-closed"],
+    );
+
+    const shownView = buildSidebarSections({
+      liveSessions: merged.live,
+      closedSessions: merged.closed,
+      state: { showSubsessions: true },
+      filter: "all",
+      nowMs: now,
+    });
+    assert.equal(shownView.closedCount, 2);
+    assert.deepEqual(
+      shownView.historyGroups.flatMap((g) => g.sessions.map((s) => s.key)),
+      ["agy:sub-closed", "claude:real-closed"],
+    );
+  });
+});
+
 describe("SessionsSidebar controller regressions (#1, #3, #7, #9)", () => {
   it("isolates CLI positionals with --, forwards innerCx in commitNewFolder, unpins completely, and guards refresh/mutation races", async () => {
     const execCalls = [];
@@ -805,6 +867,8 @@ describe("SessionsSidebar controller regressions (#1, #3, #7, #9)", () => {
     view.mutationQueue = Promise.resolve();
     view.filterMenuOpen = false;
     view.spacesMenuOpen = false;
+    view.showSubsessions = false;
+    view.showSubsessionsPicked = false;
     view.diskSessions = [];
     view.storeState = { version: 1, defaultFolder: "/tmp/home/Documents", defaultFilter: "active", pins: [], folders: [], titles: {}, hidden: [] };
     view.renameInput = { _v: "", value() { return this._v; }, set_value(v) { this._v = v; }, focus() {} };
@@ -963,6 +1027,13 @@ describe("SessionsSidebar controller regressions (#1, #3, #7, #9)", () => {
     activeOpt.clickHandlers[0]({}, makeFreshCx());
     assert.equal(view.filter, "active");
     assert.equal(view.filterMenuOpen, false);
+
+    // Toggling Show subsessions updates view.showSubsessions and sends set-show-subsessions mutation
+    const subOpt = findById(filterPopOpen.contentNode, "filter-opt-subsessions");
+    assert.ok(subOpt && subOpt.clickHandlers.length > 0, "filter-opt-subsessions must be clickable");
+    assert.equal(view.showSubsessions, false);
+    subOpt.clickHandlers[0]({}, makeFreshCx());
+    assert.equal(view.showSubsessions, true);
 
     const spacesPop = view.renderSpacesPopover(c);
     assertTriggerAllowsPopoverPress(spacesPop, "renderSpacesPopover");

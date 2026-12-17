@@ -7,8 +7,12 @@ const MAX_HEAD_BYTES = 256 * 1024;
 const TAIL_BYTES = 8 * 1024;
 const MAX_TITLE_CHARS = 120;
 const DEFAULT_LIMIT = 120;
-const CACHE_VERSION = 1;
+const CACHE_VERSION = 2;
 const MAX_SWARM_MEMBERS_BYTES = 64 * 1024;
+const MAX_CHAT_REG_BYTES = 32 * 1024;
+const AGY_SETUP_CMD_RE = /^\/(?:thinking|model|effort)\b/i;
+const SUBSESSION_PROMPT_RE = /^(?:<swarm\b|This is a side chat \(\/btw\)|Answer the user's brief \/btw|\/swarm\s+(?:Read|Execute)\b|You are (?:research|worker|subagent|reviewer|fixer|prover|judge|mapper|lane) session\b)/i;
+const SUBSESSION_CWD_RE = /(?:[\/\\]herdr-swarm[\/\\]|(?:^|[\/\\])[^\/\\]+-worktrees[\/\\])/i;
 
 export function cachePath(appHome = defaultAppHome()) {
   return path.join(appHome, "data", "sessions-sidebar", "index-cache.json");
@@ -141,10 +145,12 @@ function countSwarmBranches(swarmDir) {
 
 function parseAgy(candidate) {
   let title = "";
+  let fallbackTitle = "";
   let cwd = null;
 
   const { tailLines } = readHeadAndTail(candidate.filePath, candidate.size, (headLines) => {
     title = "";
+    fallbackTitle = "";
     cwd = null;
     for (const line of headLines) {
       const rec = parseJsonLine(line);
@@ -159,7 +165,13 @@ function parseAgy(candidate) {
       }
       if (!title && rec.type === "USER_INPUT" && typeof rec.content === "string") {
         const cleaned = stripAgyTags(rec.content);
-        if (cleaned) title = cleaned;
+        if (cleaned) {
+          if (AGY_SETUP_CMD_RE.test(cleaned)) {
+            if (!fallbackTitle) fallbackTitle = cleaned;
+          } else {
+            title = cleaned;
+          }
+        }
       }
       if (title && cwd) break;
     }
@@ -177,13 +189,14 @@ function parseAgy(candidate) {
     }
   }
 
-  if (!title) return null;
+  const finalTitle = title || fallbackTitle;
+  if (!finalTitle) return null;
 
   const branchCount = countSwarmBranches(candidate.swarmDir);
   return {
     provider: "agy",
     sessionId: candidate.sessionId,
-    title,
+    title: finalTitle,
     cwd,
     resumeTarget: candidate.dbPath || candidate.sessionId,
     ...(branchCount !== undefined ? { branchCount } : {}),
@@ -225,11 +238,15 @@ function parseClaude(candidate) {
   let customTitle = "";
   let summary = "";
   let firstUser = "";
+  let isSidechain = false;
+  let hasTeam = false;
 
   const inspect = (lines, captureFirstUser) => {
     for (const line of lines) {
       const rec = parseJsonLine(line);
       if (!rec) continue;
+      if (rec.isSidechain === true) isSidechain = true;
+      if (typeof rec.teamName === "string" && rec.teamName.trim()) hasTeam = true;
       if (!cwd && typeof rec.cwd === "string" && rec.cwd.trim()) cwd = rec.cwd.trim();
       if (rec.type === "custom-title" && typeof rec.customTitle === "string" && rec.customTitle.trim()) {
         customTitle = cleanTitle(rec.customTitle);
@@ -249,6 +266,8 @@ function parseClaude(candidate) {
     customTitle = "";
     summary = "";
     firstUser = "";
+    isSidechain = false;
+    hasTeam = false;
     inspect(headLines, true);
     return !(customTitle || firstUser || summary);
   });
@@ -262,6 +281,9 @@ function parseClaude(candidate) {
     provider: "claude",
     sessionId: candidate.sessionId,
     title,
+    ...(firstUser && firstUser !== title ? { firstUser } : {}),
+    ...(isSidechain ? { isSidechain: true } : {}),
+    ...(hasTeam ? { hasTeam: true } : {}),
     cwd,
     resumeTarget: candidate.filePath,
   };
@@ -615,10 +637,11 @@ function parseCandidate(candidate) {
   }
 }
 
-function computeFolderName(cwd, normalizedDefaultFolder) {
+function computeFolderName(cwd, normalizedDefaultFolder, normalizedHomeDir = "") {
   if (!cwd) return "";
   const resolved = path.resolve(cwd);
   if (normalizedDefaultFolder && resolved === normalizedDefaultFolder) return "";
+  if (normalizedHomeDir && resolved === normalizedHomeDir) return "";
   return path.basename(resolved) || "";
 }
 
@@ -640,6 +663,98 @@ function matchesQuery(session, needle, customTitles) {
   return haystack.includes(needle);
 }
 
+function collectAgyChildIds(homeDir) {
+  const childIds = new Set();
+  const brainDir = path.join(homeDir, ".gemini", "antigravity-cli", "brain");
+  let entries;
+  try {
+    entries = fs.readdirSync(brainDir, { withFileTypes: true });
+  } catch {
+    return childIds;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const parentId = entry.name;
+    const sysDir = path.join(brainDir, parentId, ".system_generated");
+    const subDir = path.join(sysDir, "subagents");
+    try {
+      const subSt = fs.lstatSync(subDir);
+      if (!subSt.isSymbolicLink() && subSt.isDirectory()) {
+        for (const f of fs.readdirSync(subDir)) {
+          if (!f.endsWith(".json")) continue;
+          const id = f.slice(0, -5);
+          if (id && id !== parentId) childIds.add(id);
+        }
+      }
+    } catch {}
+    const membersFile = path.join(sysDir, "swarm", "members.json");
+    try {
+      const st = fs.lstatSync(membersFile);
+      if (!st.isSymbolicLink() && st.isFile() && st.size <= MAX_SWARM_MEMBERS_BYTES) {
+        const parsed = JSON.parse(fs.readFileSync(membersFile, "utf8"));
+        if (parsed?.members && typeof parsed.members === "object" && !Array.isArray(parsed.members)) {
+          for (const [name, member] of Object.entries(parsed.members)) {
+            const cid = typeof member?.conversation_id === "string" ? member.conversation_id.trim() : "";
+            if (!cid || cid === parentId) continue;
+            if (name === "coordinator" || member?.role === "coordinator") continue;
+            childIds.add(cid);
+          }
+        }
+      }
+    } catch {}
+  }
+  return childIds;
+}
+
+function loadHerdrChatRegistry(appHome) {
+  const bySessionId = new Map();
+  const chatsDir = path.join(appHome, "data", "herdr-chat", "chats");
+  let entries;
+  try {
+    entries = fs.readdirSync(chatsDir, { withFileTypes: true });
+  } catch {
+    return bySessionId;
+  }
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".json") || entry.name.endsWith(".segments.json")) continue;
+    const fp = path.join(chatsDir, entry.name);
+    try {
+      const st = fs.lstatSync(fp);
+      if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_CHAT_REG_BYTES) continue;
+      const parsed = JSON.parse(fs.readFileSync(fp, "utf8"));
+      if (!parsed || typeof parsed !== "object") continue;
+      const sessionFile = typeof parsed.sessionFile === "string" ? parsed.sessionFile.trim() : "";
+      if (!sessionFile) continue;
+      const stem = path.basename(sessionFile).replace(/\.(db|jsonl)$/i, "");
+      const uuidMatch = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(stem);
+      const sid = uuidMatch ? uuidMatch[1] : stem;
+      if (!sid) continue;
+      const info = {
+        chatId: typeof parsed.chat === "string" ? parsed.chat.trim() : null,
+        terminal: typeof parsed.terminal === "string" ? parsed.terminal.trim() : null,
+        cwd: typeof parsed.cwd === "string" && parsed.cwd.trim() ? parsed.cwd.trim() : null,
+        parent: typeof parsed.parent === "string" && parsed.parent.trim() ? parsed.parent.trim() : null,
+        mtimeMs: st.mtimeMs,
+      };
+      const prev = bySessionId.get(sid);
+      if (!prev || info.mtimeMs >= prev.mtimeMs) {
+        bySessionId.set(sid, info);
+      }
+    } catch {}
+  }
+  return bySessionId;
+}
+
+export function classifySubsession({ provider, sessionId, title, firstUser, cwd, agyChildIds, chatRegEntry, isSidechain, hasTeam }) {
+  if (provider === "agy" && agyChildIds?.has(sessionId)) return true;
+  if (chatRegEntry?.parent) return true;
+  if (isSidechain || hasTeam) return true;
+  const prompt = (firstUser || title || "").trim();
+  if (prompt && SUBSESSION_PROMPT_RE.test(prompt)) return true;
+  if (cwd && SUBSESSION_CWD_RE.test(cwd)) return true;
+  return false;
+}
+
 export function indexSessions(opts = {}) {
   const homeDir = opts.homeDir || defaultHomeDir();
   const appHome = opts.appHome || defaultAppHome();
@@ -648,7 +763,11 @@ export function indexSessions(opts = {}) {
   const queryNeedle = typeof opts.query === "string" ? opts.query.trim().toLowerCase() : "";
   const customTitles = opts.titles || null;
   const normalizedDefaultFolder = opts.defaultFolder ? path.resolve(opts.defaultFolder) : "";
+  const normalizedHomeDir = path.resolve(homeDir);
   const stats = opts.stats || null;
+
+  const agyChildIds = collectAgyChildIds(homeDir);
+  const chatRegistry = loadHerdrChatRegistry(appHome);
 
   const candidates = [
     ...scanAgyCandidates(homeDir),
@@ -713,16 +832,33 @@ export function indexSessions(opts = {}) {
       if (!data) continue;
     }
 
+    const chatRegEntry = chatRegistry.get(data.sessionId) || null;
+    const effectiveCwd = data.cwd || chatRegEntry?.cwd || null;
+    const isSubsession = classifySubsession({
+      provider: data.provider,
+      sessionId: data.sessionId,
+      title: data.title,
+      firstUser: data.firstUser,
+      cwd: effectiveCwd,
+      agyChildIds,
+      chatRegEntry,
+      isSidechain: data.isSidechain,
+      hasTeam: data.hasTeam,
+    });
+
     const session = {
       key: `${data.provider}:${data.sessionId}`,
       provider: data.provider,
       sessionId: data.sessionId,
       title: data.title || "",
-      cwd: data.cwd || null,
-      folderName: computeFolderName(data.cwd, normalizedDefaultFolder),
-      cwdExists: checkCwdExists(data.cwd),
+      cwd: effectiveCwd,
+      folderName: computeFolderName(effectiveCwd, normalizedDefaultFolder, normalizedHomeDir),
+      cwdExists: checkCwdExists(effectiveCwd),
       modifiedAt: candidate.modifiedAt,
       resumeTarget: data.resumeTarget,
+      ...(chatRegEntry?.chatId ? { chatId: chatRegEntry.chatId } : {}),
+      ...(chatRegEntry?.terminal ? { terminal: chatRegEntry.terminal } : {}),
+      ...(isSubsession ? { isSubsession: true } : {}),
       ...(data.branchCount !== undefined ? { branchCount: data.branchCount } : {}),
     };
 

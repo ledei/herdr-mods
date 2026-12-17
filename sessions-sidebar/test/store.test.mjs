@@ -13,6 +13,7 @@ import {
   saveState,
   setDefaultFilter,
   setDefaultFolder,
+  setShowSubsessions,
   statePath,
   toggleFolderCollapsed,
   unhideSession,
@@ -259,6 +260,14 @@ test("renameSession, hideSession, unhideSession, setDefaultFolder, setDefaultFil
     state = setDefaultFilter(home, "all");
     assert.equal(state.defaultFilter, "all");
     assert.throws(() => setDefaultFilter(home, "bogus"), (err) => err.code === "INVALID");
+
+    // Show subsessions toggle
+    assert.equal(state.showSubsessions, false);
+    state = setShowSubsessions(home, "true");
+    assert.equal(state.showSubsessions, true);
+    state = setShowSubsessions(home, false);
+    assert.equal(state.showSubsessions, false);
+    assert.throws(() => setShowSubsessions(home, "maybe"), (err) => err.code === "INVALID");
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

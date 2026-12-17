@@ -652,3 +652,75 @@ test("install.sh safely single-quotes metacharacters in generated herdr-sessions
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("indexSessions classifies subsessions (agy children, /btw, <swarm>, swarm slices) while keeping coordinator and user worktree chats visible", () => {
+  const fakeHome = makeTempDir("herdr-sub-home-");
+  const appHome = makeTempDir("herdr-sub-app-");
+  try {
+    const brainRoot = path.join(fakeHome, ".gemini", "antigravity-cli", "brain");
+    const now = Date.now();
+    const writeFile = (p, c) => writeFileWithMtime(p, c, now);
+    const writeAgy = (id, records) => {
+      const tr = path.join(brainRoot, id, ".system_generated", "logs", "transcript.jsonl");
+      writeFile(tr, records.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    };
+
+    const coordId = "11111111-1111-4111-8111-111111111111";
+    const workerId = "22222222-2222-4222-8222-222222222222";
+    const btwId = "33333333-3333-4333-8333-333333333333";
+    const sliceId = "44444444-4444-4444-8444-444444444444";
+    const userWtId = "55555555-5555-4555-8555-555555555555";
+
+    writeAgy(coordId, [
+      { type: "USER_INPUT", content: "<USER_REQUEST>\n/swarm Continue the Ashsa run as overseer\n</USER_REQUEST>" },
+    ]);
+    writeFile(
+      path.join(brainRoot, coordId, ".system_generated", "swarm", "members.json"),
+      JSON.stringify({
+        members: {
+          coordinator: { conversation_id: coordId, role: "coordinator" },
+          "worker-1": { conversation_id: workerId, role: "worker" },
+        },
+      }),
+    );
+    writeAgy(workerId, [
+      { type: "USER_INPUT", content: "<USER_REQUEST>\nImplement worker slice\n</USER_REQUEST>" },
+    ]);
+    writeAgy(btwId, [
+      { type: "USER_INPUT", content: "<USER_REQUEST>\nThis is a side chat (/btw) linked to the running main session below.\n</USER_REQUEST>" },
+    ]);
+    writeAgy(sliceId, [
+      { type: "USER_INPUT", content: "<USER_REQUEST>\n/thinking high\n</USER_REQUEST>" },
+      { type: "USER_INPUT", content: "<USER_REQUEST>\n/swarm Read ~/.nova/home/projects/ashsa/plans/K12.md\n</USER_REQUEST>" },
+    ]);
+    writeAgy(userWtId, [
+      { type: "USER_INPUT", content: "<USER_REQUEST>\nRefactor auth middleware\n</USER_REQUEST>" },
+    ]);
+
+    // Registry maps userWtId to a user-owned ~/.herdr/worktrees/app/chat-abc folder (must NOT be hidden as subsession)
+    writeFile(
+      path.join(appHome, "data", "herdr-chat", "chats", "c-userwt.json"),
+      JSON.stringify({
+        chat: "c-userwt",
+        terminal: "t99",
+        cwd: path.join(fakeHome, ".herdr", "worktrees", "app", "chat-abc"),
+        sessionFile: path.join(fakeHome, ".gemini", "antigravity-cli", "conversations", `${userWtId}.db`),
+      }),
+    );
+
+    const sessions = indexSessions({ homeDir: fakeHome, appHome });
+    const byId = new Map(sessions.map((s) => [s.sessionId, s]));
+
+    assert.equal(Boolean(byId.get(coordId)?.isSubsession), false, "swarm coordinator stays visible");
+    assert.equal(byId.get(workerId)?.isSubsession, true, "swarm worker listed in members.json is a subsession");
+    assert.equal(byId.get(btwId)?.isSubsession, true, "/btw side chat is a subsession");
+    assert.equal(byId.get(sliceId)?.isSubsession, true, "/thinking + /swarm Read slice is a subsession");
+    assert.match(byId.get(sliceId)?.title, /^\/swarm Read/, "parseAgy skips bare /thinking setup command for title");
+    assert.equal(Boolean(byId.get(userWtId)?.isSubsession), false, "user ~/.herdr/worktrees chat stays visible");
+    assert.equal(byId.get(userWtId)?.terminal, "t99");
+    assert.equal(byId.get(userWtId)?.chatId, "c-userwt");
+  } finally {
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+    fs.rmSync(appHome, { recursive: true, force: true });
+  }
+});

@@ -216,6 +216,8 @@ export default class SessionsSidebar extends View {
     };
     this.filter = "active";
     this.filterPicked = false;
+    this.showSubsessions = false;
+    this.showSubsessionsPicked = false;
     this.query = "";
     this.searchFocused = false;
     this.filterMenuOpen = false;
@@ -361,6 +363,9 @@ export default class SessionsSidebar extends View {
           if (!this.filterPicked && res.data.state.defaultFilter) {
             this.filter = res.data.state.defaultFilter;
           }
+          if (!this.showSubsessionsPicked && typeof res.data.state.showSubsessions === "boolean") {
+            this.showSubsessions = res.data.state.showSubsessions;
+          }
         }
       } else if (!silent) {
         notify({ title: "Sessions refresh failed", body: res.error, level: "warning" });
@@ -488,6 +493,14 @@ export default class SessionsSidebar extends View {
     this.filterMenuOpen = false;
     cx.notify();
     this.runMutation("set-filter", [next], cx, { silent: true });
+  }
+
+  toggleShowSubsessions(cx) {
+    const next = !this.showSubsessions;
+    this.showSubsessions = next;
+    this.showSubsessionsPicked = true;
+    cx.notify();
+    this.runMutation("set-show-subsessions", [String(next)], cx, { silent: true });
   }
 
   clearSearch(cx) {
@@ -801,7 +814,7 @@ export default class SessionsSidebar extends View {
   renderFilterPopover(c, view) {
     const { t } = c;
     const label = view.filter === "active" ? "Active" : view.filter === "closed" ? "Closed" : "All";
-    const highlighted = view.filter !== "active" || this.filterMenuOpen;
+    const highlighted = view.filter !== "active" || Boolean(view.showSubsessions) || this.filterMenuOpen;
 
     const trigger = h_flex()
       .id("sessions-filter-trigger")
@@ -849,7 +862,7 @@ export default class SessionsSidebar extends View {
     };
 
     const content = v_flex()
-      .w(152)
+      .w(188)
       .p(4)
       .gap(1)
       .rounded(9)
@@ -859,7 +872,33 @@ export default class SessionsSidebar extends View {
       .shadow_md()
       .child(opt("filter-opt-active", "active", "Active", view.liveCount))
       .child(opt("filter-opt-all", "all", "All", null))
-      .child(opt("filter-opt-closed", "closed", "Closed", view.closedCount));
+      .child(opt("filter-opt-closed", "closed", "Closed", view.closedCount))
+      .child(div().h(1).mx(4).my(3).bg(t.border))
+      .child(
+        h_flex()
+          .id("filter-opt-subsessions")
+          .h(28)
+          .px(8)
+          .rounded(6)
+          .items_center()
+          .justify_between()
+          .text_size(12)
+          .text_color(t.foreground)
+          .when(Boolean(view.showSubsessions), (el) => el.bg(t.selected))
+          .hover((s) => s.bg(t.selected))
+          .cursor_pointer()
+          .on_click((_e, cx) => this.toggleShowSubsessions(cx))
+          .child(
+            h_flex()
+              .gap(5)
+              .items_center()
+              .child("Show subsessions")
+              .when((view.hiddenSubsessionCount ?? 0) > 0, (el) =>
+                el.child(div().text_size(11).text_color(t.dim).child(String(view.hiddenSubsessionCount))),
+              ),
+          )
+          .when(Boolean(view.showSubsessions), (el) => el.child(modIcon("check", 12, c.accent))),
+      );
 
     return Popover.new("sessions-filter-popover")
       .anchor("top_right")
@@ -1649,6 +1688,7 @@ export default class SessionsSidebar extends View {
       closedSessions: merged.closed,
       state: this.storeState,
       filter: this.filter,
+      showSubsessions: this.showSubsessions,
       query: this.query,
       nowMs: now,
     });

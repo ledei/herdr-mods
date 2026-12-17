@@ -14,6 +14,7 @@ import {
   renameSession,
   setDefaultFilter,
   setDefaultFolder,
+  setShowSubsessions,
   toggleFolderCollapsed,
   unhideSession,
   unpinSession,
@@ -36,6 +37,7 @@ Usage:
   herdr-sessions unhide <key> [--home <appHome>] [--json]
   herdr-sessions set-default-folder <dir> [--home <appHome>] [--json]
   herdr-sessions set-filter <active|all|closed> [--home <appHome>] [--json]
+  herdr-sessions set-show-subsessions <true|false> [--home <appHome>] [--json]
   herdr-sessions check-dir <dir> [--json]
 `;
 
@@ -271,6 +273,12 @@ export async function runCli(argv, opts = {}) {
         const filter = requireArg(positional, 0, "<active|all|closed>");
         const state = setDefaultFilter(appHome, filter);
         result = { ok: true, defaultFilter: state.defaultFilter, state };
+        break;
+      }
+      case "set-show-subsessions": {
+        const flag = requireArg(positional, 0, "<true|false>");
+        const state = setShowSubsessions(appHome, flag);
+        result = { ok: true, showSubsessions: state.showSubsessions, state };
         break;
       }
       case "check-dir": {

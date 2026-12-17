@@ -115,6 +115,7 @@ function emptyState() {
     version: 1,
     defaultFolder: defaultUserFolder(),
     defaultFilter: "active",
+    showSubsessions: false,
     pins: [],
     folders: [],
     titles: Object.create(null),
@@ -133,6 +134,7 @@ function normalizeState(raw) {
     version: 1,
     defaultFolder,
     defaultFilter,
+    showSubsessions: Boolean(raw?.showSubsessions),
     pins: uniqueValidKeys(raw?.pins),
     folders: normalizeFolders(raw?.folders),
     titles: normalizeTitles(raw?.titles),
@@ -334,5 +336,22 @@ export function setDefaultFilter(appHome, filter) {
   }
   const state = loadState(appHome);
   state.defaultFilter = val;
+  return saveState(appHome, state);
+}
+
+export function setShowSubsessions(appHome, value) {
+  let next;
+  if (typeof value === "boolean") {
+    next = value;
+  } else if (typeof value === "string") {
+    const clean = value.trim().toLowerCase();
+    if (clean === "true" || clean === "1" || clean === "yes") next = true;
+    else if (clean === "false" || clean === "0" || clean === "no") next = false;
+  }
+  if (typeof next !== "boolean") {
+    throw new SessionsError("INVALID", `showSubsessions must be true or false (got "${value}").`);
+  }
+  const state = loadState(appHome);
+  state.showSubsessions = next;
   return saveState(appHome, state);
 }

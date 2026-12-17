@@ -358,11 +358,19 @@ export function mergeLiveAndClosed({ liveSessions = [], diskSessions = [], state
   const bySessionId = new Map();
   const byResumeTarget = new Map();
   const byChatId = new Map();
+  const byTerminal = new Map();
+  const helperTerminals = new Set();
+  const helperSessionIds = new Set();
+  const helperResumeTargets = new Set();
+  const helperChatIds = new Set();
 
   for (let i = 0; i < mergedLive.length; i++) {
     const live = mergedLive[i];
     if (live.key) byKey.set(live.key, i);
     if (live.liveKey) byKey.set(live.liveKey, i);
+    if (typeof live.address === "string" && live.address.trim()) {
+      byTerminal.set(live.address.trim(), i);
+    }
 
     const sids = [live.sessionId, live.providerSessionId].filter((v) => typeof v === "string" && v.trim());
     for (const sid of sids) {
@@ -382,6 +390,24 @@ export function mergeLiveAndClosed({ liveSessions = [], diskSessions = [], state
     for (const c of chats) {
       const clean = c.trim();
       if (!byChatId.has(clean)) byChatId.set(clean, i);
+    }
+
+    for (const helper of live.helpers ?? []) {
+      const kt = helper?.terminal;
+      if (!kt || typeof kt !== "object") continue;
+      if (typeof kt.address === "string" && kt.address.trim()) helperTerminals.add(kt.address.trim());
+      const hcChat = kt.labels?.["herdr-chat.chat"];
+      if (typeof hcChat === "string" && hcChat.trim()) helperChatIds.add(hcChat.trim());
+      const hcSess = kt.labels?.["herdr-chat.session"];
+      if (typeof hcSess === "string" && hcSess.trim()) {
+        const clean = hcSess.trim();
+        if (clean.includes("/") || clean.includes("\\")) {
+          const norm = normalizePath(clean);
+          if (norm) helperResumeTargets.add(norm);
+        } else {
+          helperSessionIds.add(clean);
+        }
+      }
     }
   }
 
@@ -408,8 +434,23 @@ export function mergeLiveAndClosed({ liveSessions = [], diskSessions = [], state
     }
 
     if (matchIdx === undefined) {
-      if (disk.sessionId && byChatId.has(disk.sessionId)) matchIdx = byChatId.get(disk.sessionId);
+      if (disk.chatId && byChatId.has(disk.chatId)) matchIdx = byChatId.get(disk.chatId);
+      else if (disk.terminal && byTerminal.has(disk.terminal)) matchIdx = byTerminal.get(disk.terminal);
+      else if (disk.sessionId && byChatId.has(disk.sessionId)) matchIdx = byChatId.get(disk.sessionId);
       else if (disk.key && byChatId.has(disk.key)) matchIdx = byChatId.get(disk.key);
+    }
+
+    // Disk session belongs to an active helper sub-agent already rendered under its parent's tree.
+    if (matchIdx === undefined) {
+      const diskNormTarget = disk.resumeTarget ? normalizePath(disk.resumeTarget) : "";
+      if (
+        (disk.terminal && helperTerminals.has(disk.terminal)) ||
+        (disk.chatId && helperChatIds.has(disk.chatId)) ||
+        (disk.sessionId && helperSessionIds.has(disk.sessionId)) ||
+        (diskNormTarget && helperResumeTargets.has(diskNormTarget))
+      ) {
+        continue;
+      }
     }
 
     if (matchIdx !== undefined) {
@@ -500,14 +541,22 @@ export function buildSidebarSections({
   closedSessions = [],
   state = {},
   filter = null,
+  showSubsessions = null,
   query = "",
   nowMs = Date.now(),
 } = {}) {
   const activeFilter = filter || state?.defaultFilter || "active";
+  const includeSubsessions =
+    typeof showSubsessions === "boolean" ? showSubsessions : Boolean(state?.showSubsessions);
   const q = String(query ?? "").trim();
   const hasQuery = q.length > 0;
 
-  const allSessions = [...liveSessions, ...closedSessions];
+  const hiddenSubsessionCount = closedSessions.filter((s) => s.isSubsession && !s.pinned).length;
+  const eligibleClosed = includeSubsessions
+    ? closedSessions
+    : closedSessions.filter((s) => !s.isSubsession || s.pinned);
+
+  const allSessions = [...liveSessions, ...eligibleClosed];
 
   const visible = allSessions.filter((item) => {
     if (hasQuery) {
@@ -585,12 +634,14 @@ export function buildSidebarSections({
     sessions: historyMap.get(label),
   }));
 
-  const closedRevealCount = closedSessions.filter((s) => !s.pinned).length;
+  const closedRevealCount = eligibleClosed.filter((s) => !s.pinned).length;
   const showClosedReveal = activeFilter === "active" && !hasQuery && closedRevealCount > 0;
   const hasPinned = pinnedFolders.length > 0 || pinnedLoose.length > 0;
 
   return {
     filter: activeFilter,
+    showSubsessions: includeSubsessions,
+    hiddenSubsessionCount,
     query: q,
     needsYou,
     working,
@@ -599,7 +650,7 @@ export function buildSidebarSections({
     hasPinned,
     historyGroups,
     liveCount: liveSessions.length,
-    closedCount: closedSessions.length,
+    closedCount: eligibleClosed.length,
     closedRevealCount,
     showClosedReveal,
     isEmpty: visible.length === 0,
