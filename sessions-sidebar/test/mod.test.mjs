@@ -507,6 +507,13 @@ describe("resume & new session payload builders", () => {
       { hasChatMod: false, defaultFolder: "/Users/me/Documents" },
     );
     assert.deepEqual(agy.args.argv, ["agy", "--conversation", "u-9"]);
+
+    const pi = buildResumeAction(
+      { key: "pi:p-1", provider: "pi", sessionId: "p-1", title: "P1", cwd: "/tmp/d", cwdExists: true, resumeTarget: "/p-1.jsonl" },
+      { hasChatMod: false, defaultFolder: "/Users/me/Documents" },
+    );
+    assert.equal(pi.kind, "terminal");
+    assert.deepEqual(pi.args.argv, ["pi", "--session", "/p-1.jsonl"]);
   });
 
   it("builds new session action for chat mod and plain terminal fallback", () => {

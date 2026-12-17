@@ -2448,6 +2448,13 @@ test("composerContextStrip renders Folder + Local/Worktree + Branch in git repo,
     assert.equal(v.runMode, "local");
     assert.match(v.flashText?.text ?? "", /git repository/i);
 
+    // 3b. Home directory (cwd === homeDir): displays "~" on the folder chip
+    v.switchFolder(v.homeDir, cx);
+    assert.equal(v.cwd, "/tmp/user-home");
+    const homeTree = captureRenderTree(() => composerContextStrip(v, bareTheme, { width: 700 }));
+    assert.ok(homeTree.ids.includes("ctx-folder"));
+    assert.ok(homeTree.texts.includes("~"));
+
     // 4. Switching folder on an active chat with history opens a new chat tab in that folder
     v.store.items = [{ id: "u1", kind: "user", text: "already chatting" }];
     v.switchFolder("/tmp/other-repo", cx);

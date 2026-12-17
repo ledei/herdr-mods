@@ -89,6 +89,24 @@ function createSyntheticSessions(fakeHome, existingRepoDir, deletedWorktreeDir) 
     baseTime + 1000,
   );
 
+  // 1c. Antigravity subagent brain containing only SYSTEM_SDK (no USER_INPUT; must be skipped)
+  const agySubagentId = "550e8400-e29b-41d4-a716-446655440003";
+  const agySubagentTranscript = path.join(
+    fakeHome,
+    ".gemini",
+    "antigravity-cli",
+    "brain",
+    agySubagentId,
+    ".system_generated",
+    "logs",
+    "transcript.jsonl",
+  );
+  writeFileWithMtime(
+    agySubagentTranscript,
+    JSON.stringify({ type: "SYSTEM_SDK", cwd: existingRepoDir, content: "Subagent system prompt" }) + "\n",
+    baseTime + 9600,
+  );
+
   // 2. Claude Code session with deleted worktree cwd + large middle + custom-title in tail
   const claudeId = "claude-sess-01";
   const claudeFile = path.join(fakeHome, ".claude", "projects", "-Users-test-wt", `${claudeId}.jsonl`);
@@ -156,7 +174,7 @@ function createSyntheticSessions(fakeHome, existingRepoDir, deletedWorktreeDir) 
     baseTime + 2000,
   );
 
-  return { agyId, agyDb, agyNoDbId, claudeId, claudeFile, codexId, codexFile, piId, piFile };
+  return { agyId, agyDb, agyNoDbId, agySubagentId, claudeId, claudeFile, codexId, codexFile, piId, piFile };
 }
 
 test("indexSessions scans agy, claude, codex, pi, sorts newest first, respects filters and bounded reads", () => {
@@ -174,8 +192,9 @@ test("indexSessions scans agy, claude, codex, pi, sorts newest first, respects f
     });
 
     // Should have 6 sessions: agy1, claude1, codex1, pi1, agy2, claudeScratchReal
-    // (agent-sub-99 and scratch-empty are excluded)
+    // (agent-sub-99, scratch-empty, and agySubagentId are excluded)
     assert.equal(sessions.length, 6);
+    assert.equal(sessions.some((s) => s.key === `agy:${fixtures.agySubagentId}`), false);
     assert.deepEqual(
       sessions.map((s) => s.key),
       [
