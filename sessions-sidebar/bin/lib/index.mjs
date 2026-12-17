@@ -1,18 +1,28 @@
 import fs from "node:fs";
 import path from "node:path";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import { atomicWriteJson, defaultAppHome, defaultHomeDir } from "./store.mjs";
+
+const require = createRequire(import.meta.url);
+let DatabaseSync = null;
+try {
+  ({ DatabaseSync } = require("node:sqlite"));
+} catch {}
 
 const HEAD_BYTES = 32 * 1024;
 const MAX_HEAD_BYTES = 256 * 1024;
 const TAIL_BYTES = 8 * 1024;
 const MAX_TITLE_CHARS = 120;
 const DEFAULT_LIMIT = 120;
-const CACHE_VERSION = 2;
+const CACHE_VERSION = 3;
 const MAX_SWARM_MEMBERS_BYTES = 64 * 1024;
 const MAX_CHAT_REG_BYTES = 32 * 1024;
 const AGY_SETUP_CMD_RE = /^\/(?:thinking|model|effort)\b/i;
-const SUBSESSION_PROMPT_RE = /^(?:<swarm\b|This is a side chat \(\/btw\)|Answer the user's brief \/btw|\/swarm\s+(?:Read|Execute)\b|You are (?:research|worker|subagent|reviewer|fixer|prover|judge|mapper|lane) session\b)/i;
+const AGY_SETUP_SUMMARY_RE = /^(?:(?:High|Medium|Low)\s+Thinking\b|Thinking\s+(?:Mode|Level|Setting)\b)/i;
+const SUBSESSION_PROMPT_RE = /^(?:<swarm\b|This is a side chat \(\/btw\)|Answer the user's brief \/btw|\/swarm\s+(?:Read|Execute)\b|Background \(from the session that started this one\):|Read [^\n]*\/brief-(?:Mapper|Reviewer|Fixer|Prover|Judge)-\d+\.md\b|You are (?:(?:the )?(?:cold )?(?:Final )?(?:Mapper|Reviewer|Fixer|Prover|Judge)\b|(?:research|worker|subagent|reviewer|fixer|prover|judge|mapper|lane) session\b|a UI-comparison reviewer\b)|Reply with just the single word:)/i;
 const SUBSESSION_CWD_RE = /(?:[\/\\]herdr-swarm[\/\\]|(?:^|[\/\\])[^\/\\]+-worktrees[\/\\])/i;
+const TEMP_EVAL_CWD_RE = /^(?:\/private)?\/(?:var\/folders|tmp)(?:\/|$)/i;
 
 export function cachePath(appHome = defaultAppHome()) {
   return path.join(appHome, "data", "sessions-sidebar", "index-cache.json");
@@ -745,13 +755,93 @@ function loadHerdrChatRegistry(appHome) {
   return bySessionId;
 }
 
-export function classifySubsession({ provider, sessionId, title, firstUser, cwd, agyChildIds, chatRegEntry, isSidechain, hasTeam }) {
+function parseFirstWorkspaceUri(rawUris) {
+  if (typeof rawUris !== "string" || !rawUris.trim()) return null;
+  try {
+    const arr = JSON.parse(rawUris);
+    if (!Array.isArray(arr)) return null;
+    for (const item of arr) {
+      if (typeof item !== "string" || !item.trim()) continue;
+      if (item.startsWith("file://")) {
+        try {
+          return fileURLToPath(item);
+        } catch {}
+      } else if (item.startsWith("/") || /^[A-Za-z]:[\\/]/.test(item)) {
+        return item.trim();
+      }
+    }
+  } catch {}
+  return null;
+}
+
+function loadAgySummaries(homeDir) {
+  const byId = new Map();
+  if (!DatabaseSync) return byId;
+  const dbPath = path.join(homeDir, ".gemini", "antigravity-cli", "conversation_summaries.db");
+  try {
+    const st = fs.lstatSync(dbPath);
+    if (st.isSymbolicLink() || !st.isFile()) return byId;
+  } catch {
+    return byId;
+  }
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const rows = db
+      .prepare(
+        "SELECT conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth FROM conversation_summaries",
+      )
+      .all();
+    for (const row of rows) {
+      const id = typeof row?.conversation_id === "string" ? row.conversation_id.trim() : "";
+      if (!id) continue;
+      const title = typeof row.title === "string" ? cleanTitle(row.title) : "";
+      const parentId = typeof row.parent_conversation_id === "string" ? row.parent_conversation_id.trim() : "";
+      const depth = Number(row.nesting_depth) || 0;
+      const cwd = parseFirstWorkspaceUri(row.workspace_uris);
+      byId.set(id, {
+        title,
+        cwd,
+        hasParent: depth > 0 || Boolean(parentId),
+        isUntitledHeadless: !title,
+      });
+    }
+  } catch {
+  } finally {
+    try {
+      db?.close();
+    } catch {}
+  }
+  return byId;
+}
+
+export function classifySubsession({
+  provider,
+  sessionId,
+  title,
+  firstUser,
+  cwd,
+  homeDir,
+  agyChildIds,
+  agySummary,
+  chatRegEntry,
+  isSidechain,
+  hasTeam,
+}) {
   if (provider === "agy" && agyChildIds?.has(sessionId)) return true;
+  if (agySummary?.hasParent || agySummary?.isUntitledHeadless) return true;
   if (chatRegEntry?.parent) return true;
   if (isSidechain || hasTeam) return true;
   const prompt = (firstUser || title || "").trim();
   if (prompt && SUBSESSION_PROMPT_RE.test(prompt)) return true;
   if (cwd && SUBSESSION_CWD_RE.test(cwd)) return true;
+  if (cwd && TEMP_EVAL_CWD_RE.test(cwd)) {
+    const normHome = homeDir ? path.resolve(homeDir) : "";
+    const normCwd = path.resolve(cwd);
+    if (!normHome || (normCwd !== normHome && !normCwd.startsWith(`${normHome}${path.sep}`))) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -767,6 +857,7 @@ export function indexSessions(opts = {}) {
   const stats = opts.stats || null;
 
   const agyChildIds = collectAgyChildIds(homeDir);
+  const agySummaries = loadAgySummaries(homeDir);
   const chatRegistry = loadHerdrChatRegistry(appHome);
 
   const candidates = [
@@ -833,14 +924,21 @@ export function indexSessions(opts = {}) {
     }
 
     const chatRegEntry = chatRegistry.get(data.sessionId) || null;
-    const effectiveCwd = data.cwd || chatRegEntry?.cwd || null;
+    const agySummary = data.provider === "agy" ? agySummaries.get(data.sessionId) || null : null;
+    const effectiveCwd = data.cwd || chatRegEntry?.cwd || agySummary?.cwd || null;
+    const displayTitle =
+      agySummary?.title && !AGY_SETUP_SUMMARY_RE.test(agySummary.title)
+        ? agySummary.title
+        : data.title || "";
     const isSubsession = classifySubsession({
       provider: data.provider,
       sessionId: data.sessionId,
       title: data.title,
       firstUser: data.firstUser,
       cwd: effectiveCwd,
+      homeDir: normalizedHomeDir,
       agyChildIds,
+      agySummary,
       chatRegEntry,
       isSidechain: data.isSidechain,
       hasTeam: data.hasTeam,
@@ -850,7 +948,7 @@ export function indexSessions(opts = {}) {
       key: `${data.provider}:${data.sessionId}`,
       provider: data.provider,
       sessionId: data.sessionId,
-      title: data.title || "",
+      title: displayTitle,
       cwd: effectiveCwd,
       folderName: computeFolderName(effectiveCwd, normalizedDefaultFolder, normalizedHomeDir),
       cwdExists: checkCwdExists(effectiveCwd),

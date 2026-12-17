@@ -469,6 +469,7 @@ export function mergeLiveAndClosed({ liveSessions = [], diskSessions = [], state
         cwdExists: live.cwdExists ?? disk.cwdExists ?? true,
         resumeTarget: live.resumeTarget || disk.resumeTarget || null,
         branchCount: live.branchCount ?? disk.branchCount,
+        isSubsession: Boolean(live.isSubsession || disk.isSubsession),
         isLive: true,
       };
     } else {
@@ -551,12 +552,19 @@ export function buildSidebarSections({
   const q = String(query ?? "").trim();
   const hasQuery = q.length > 0;
 
-  const hiddenSubsessionCount = closedSessions.filter((s) => s.isSubsession && !s.pinned).length;
+  const hiddenClosedSubCount = closedSessions.filter((s) => s.isSubsession && !s.pinned).length;
+  const hiddenLiveSubCount = liveSessions.filter(
+    (s) => s.isSubsession && !s.pinned && s.effectiveStatus !== "blocked",
+  ).length;
+  const hiddenSubsessionCount = hiddenClosedSubCount + hiddenLiveSubCount;
+  const eligibleLive = includeSubsessions
+    ? liveSessions
+    : liveSessions.filter((s) => !s.isSubsession || s.pinned || s.effectiveStatus === "blocked");
   const eligibleClosed = includeSubsessions
     ? closedSessions
     : closedSessions.filter((s) => !s.isSubsession || s.pinned);
 
-  const allSessions = [...liveSessions, ...eligibleClosed];
+  const allSessions = [...eligibleLive, ...eligibleClosed];
 
   const visible = allSessions.filter((item) => {
     if (hasQuery) {
@@ -649,7 +657,7 @@ export function buildSidebarSections({
     pinnedLoose,
     hasPinned,
     historyGroups,
-    liveCount: liveSessions.length,
+    liveCount: eligibleLive.length,
     closedCount: eligibleClosed.length,
     closedRevealCount,
     showClosedReveal,

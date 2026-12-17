@@ -749,6 +749,37 @@ describe("subsession hiding and live helper deduplication", () => {
       shownView.historyGroups.flatMap((g) => g.sessions.map((s) => s.key)),
       ["agy:sub-closed", "claude:real-closed"],
     );
+
+    // Live /btw side chats tagged isSubsession are hidden unless blocked or showSubsessions is enabled
+    const liveWithSide = [
+      ...merged.live,
+      {
+        key: "agy:live-btw",
+        provider: "agy",
+        title: "Side chat",
+        isLive: true,
+        isSubsession: true,
+        effectiveStatus: "idle",
+      },
+      {
+        key: "agy:live-btw-blocked",
+        provider: "agy",
+        title: "Side chat waiting",
+        isLive: true,
+        isSubsession: true,
+        effectiveStatus: "blocked",
+      },
+    ];
+    const activeHidden = buildSidebarSections({
+      liveSessions: liveWithSide,
+      closedSessions: [],
+      state: { showSubsessions: false },
+      filter: "active",
+      nowMs: now,
+    });
+    assert.equal(activeHidden.liveCount, 2, "idle live subsession hidden; blocked live subsession stays visible");
+    assert.equal(activeHidden.hiddenSubsessionCount, 1);
+    assert.deepEqual(activeHidden.needsYou.map((s) => s.key), ["agy:live-btw-blocked"]);
   });
 });
 

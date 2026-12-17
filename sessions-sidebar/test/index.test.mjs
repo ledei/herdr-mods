@@ -653,7 +653,7 @@ test("install.sh safely single-quotes metacharacters in generated herdr-sessions
   }
 });
 
-test("indexSessions classifies subsessions (agy children, /btw, <swarm>, swarm slices) while keeping coordinator and user worktree chats visible", () => {
+test("indexSessions classifies subsessions (agy children, /btw, <swarm>, swarm slices) while keeping coordinator and user worktree chats visible", async () => {
   const fakeHome = makeTempDir("herdr-sub-home-");
   const appHome = makeTempDir("herdr-sub-app-");
   try {
@@ -719,6 +719,46 @@ test("indexSessions classifies subsessions (agy children, /btw, <swarm>, swarm s
     assert.equal(Boolean(byId.get(userWtId)?.isSubsession), false, "user ~/.herdr/worktrees chat stays visible");
     assert.equal(byId.get(userWtId)?.terminal, "t99");
     assert.equal(byId.get(userWtId)?.chatId, "c-userwt");
+
+    // Also verify Antigravity conversation_summaries.db metadata (parent, headless untitled, clean title, temp dir)
+    let DatabaseSync = null;
+    try {
+      ({ DatabaseSync } = await import("node:sqlite"));
+    } catch {}
+    if (DatabaseSync) {
+      const dbPath = path.join(fakeHome, ".gemini", "antigravity-cli", "conversation_summaries.db");
+      const headlessId = "66666666-6666-4666-8666-666666666666";
+      const nestedId = "77777777-7777-4777-8777-777777777777";
+      writeAgy(headlessId, [
+        { type: "USER_INPUT", content: "<USER_REQUEST>\nCreate security.js exporting three browser ES module functions\n</USER_REQUEST>" },
+      ]);
+      writeAgy(nestedId, [
+        { type: "USER_INPUT", content: "<USER_REQUEST>\nChild run task\n</USER_REQUEST>" },
+      ]);
+      const db = new DatabaseSync(dbPath);
+      db.exec(`
+        CREATE TABLE conversation_summaries (
+          conversation_id TEXT PRIMARY KEY,
+          title TEXT NOT NULL DEFAULT '',
+          workspace_uris TEXT NOT NULL DEFAULT '[]',
+          parent_conversation_id TEXT NOT NULL DEFAULT '',
+          nesting_depth INTEGER NOT NULL DEFAULT 0
+        );
+      `);
+      const ins = db.prepare(
+        "INSERT INTO conversation_summaries (conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth) VALUES (?, ?, ?, ?, ?)",
+      );
+      ins.run(coordId, "Ashsa Recovery Overseer", JSON.stringify([`file://${fakeHome}/Documents/app`]), "", 0);
+      ins.run(headlessId, "", JSON.stringify(["file:///private/var/folders/xk/tmp-eval"]), "", 0);
+      ins.run(nestedId, "Nested Worker", JSON.stringify([`file://${fakeHome}`]), coordId, 1);
+      db.close();
+
+      const withDb = new Map(indexSessions({ homeDir: fakeHome, appHome }).map((s) => [s.sessionId, s]));
+      assert.equal(withDb.get(coordId)?.title, "Ashsa Recovery Overseer");
+      assert.equal(Boolean(withDb.get(coordId)?.isSubsession), false);
+      assert.equal(withDb.get(headlessId)?.isSubsession, true, "untitled headless eval in conversation_summaries.db is hidden");
+      assert.equal(withDb.get(nestedId)?.isSubsession, true, "nested parent conversation in conversation_summaries.db is hidden");
+    }
   } finally {
     fs.rmSync(fakeHome, { recursive: true, force: true });
     fs.rmSync(appHome, { recursive: true, force: true });
