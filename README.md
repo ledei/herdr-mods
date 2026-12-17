@@ -1,21 +1,44 @@
-# herdr-mods
+# 🧩 herdr-mods
 
-Mods for [Herdr](https://github.com/herdrdev/herdr-app) that install into the stock app.
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-macOS_15%2B-lightgrey.svg)](#requirements)
+[![Node](https://img.shields.io/badge/Node-20%2B-339933.svg)](#requirements)
+
+> *Extend stock [Herdr](https://github.com/herdrdev/herdr-app) with a real docked browser, live mobile simulators, interactive design canvases, GitHub PRs, a unified sessions sidebar, and agent-ready CLIs/MCP servers.*
+
+## 🌟 Highlights
+
+- **One shared side panel:** Browser, Atelier, Simulator, and PRs live as tabs beside Files and Changes in a single panel, with per-session open/active tab memory and `$HC_TERMINAL_ID`-scoped agent launches.
+- **Full-height sessions sidebar:** See live **Needs you**, **Working**, and expandable swarm helper trees alongside pinned folders, search, a **Show subsessions** toggle (hidden by default), and 1-click resume for closed Antigravity, Claude Code, Codex, and Pi sessions.
+- **Native `herdr-chat` experience:** Vendored chat UI with a unified Agent/Model/Effort/Permissions popover, Folder/Worktree/Branch context strip, and direct staging from every panel mod.
+- **Agent-first tools included:** Ships companion CLIs and MCP servers (`herdr-browser`, `herdr-simulator`, `atelier`, `herdr-prs`, `herdr-handoff`, `herdr-sessions`, `herdr-panel`) so coding agents can inspect and drive your workspace.
+- **Safe, idempotent installs:** Works with stock Herdr (no app fork needed), backs up every touched file into `<home>/backups/herdr-mods-<time>/`, and preserves your personal layouts and sidebar choices across updates.
+
+## ℹ️ Overview
+
+**herdr-mods** is a collection of modular plugins for [Herdr](https://github.com/herdrdev/herdr-app) that turn your terminal and agent workspace into an integrated product workbench. Instead of juggling separate simulator windows, browser tabs, PR dashboards, and buried session logs, each mod docks directly into Herdr's native side panel or sidebar and wires structured context straight back to your coding agent.
+
+Every `./install.sh <mod>` installs into your Herdr home (`~/.config/herdr-app` by default) and extends your layout without replacing it: Herdr's built-in layout is copied to **Herdr + mods** (`herdr-mods-main`, selectable in **Settings > Look**), while any personal layout that already has a `panel` / `panel-body` stack gets the new tabs added in place.
 
 | Mod | What it does |
 |---|---|
-| [ios-sim](ios-sim/README.md) | A live iOS Simulator or Android emulator in the side panel, with touch, keys, hardware buttons, rotation and an annotate mode (iOS) that turns picked screen elements into a prompt for your coding agent, and `herdr-simulator`: a CLI and MCP server for AI agents to see and drive simulators and emulators. |
-| [browser](browser/README.md) | A browser panel with a real native WebKit view docked in the Herdr window: tabs, element select that copies XML for your coding agent, tools for AI agents to drive their own tabs, and Chrome sign-in import. |
-| [atelier](atelier/README.md) | Live design canvases (Claude Design `.dc.html` boards) in a side panel: pan and zoom, pinned comments your agent answers, Play to click through a board as a prototype, variants, and MCP tools so Claude Code, Codex and opencode edit the canvas while you watch. |
-| [prs](prs/README.md) | GitHub pull requests in the side panel, scoped per chat or tab session: link PRs across repos, inspect checks, review threads, linked issues and files, send blockers or comments straight to chat, and `herdr-prs`: a CLI and MCP server for coding agents. |
-| [handoff](handoff/README.md) | Hand off a Claude Code, Codex, or Antigravity session to another agent tab, a fresh `herdr-chat` tab, or the clipboard, and spawn isolated `hc` co-workers (`reviewer`, `worktree`, or `split` mode). |
-| [sessions-sidebar](sessions-sidebar/README.md) | Full-height sessions sidebar for Herdr: browse active, recent, and closed Claude Code, Codex, and Antigravity sessions with pinning, folders, search, and one-click resume via `herdr-sessions`. |
-| [herdr-chat](herdr-chat/README.md) | Vendored native chat UI (`./install.sh chat`) for Pi, Claude Code, Codex, Antigravity, omp and Devin inside Herdr, wired with direct panel staging from Browser, Simulator, Atelier, PRs and Handoff. |
+| [browser](browser/README.md) | Real native WebKit browser docked in the side panel: tabs, element picker that copies structured XML for your coding agent, Chrome sign-in import, and `herdr-browser` agent tools. |
+| [ios-sim](ios-sim/README.md) | Live iOS Simulator and Android emulator in the side panel with touch, keys, hardware buttons, rotation, iOS annotate mode, and the `herdr-simulator` CLI/MCP server. |
+| [atelier](atelier/README.md) | Live design canvases (`.dc.html` boards) in the side panel: pan and zoom, pinned agent comments, Play prototype mode, variants, and MCP tools so agents edit while you watch. |
+| [prs](prs/README.md) | GitHub pull requests scoped per chat or tab session: link PRs across repos, inspect checks, review threads, linked issues, and files, send blockers straight to chat, plus the `herdr-prs` CLI/MCP server. |
+| [sessions-sidebar](sessions-sidebar/README.md) | Full-height sessions sidebar for Herdr: live status and swarm trees, pinned folders, cross-provider search, hidden subsessions by default, and 1-click resume for Antigravity, Claude Code, Codex, and Pi via `herdr-sessions`. |
+| [handoff](handoff/README.md) | Hand off a Claude Code, Codex, or Antigravity session to another agent tab, a fresh `herdr-chat` tab, or the clipboard, and spawn isolated `hc` co-workers (`reviewer`, `worktree`, or `split`). |
+| [herdr-chat](herdr-chat/README.md) | Vendored native chat UI (`./install.sh chat`) for Pi, Claude Code, Codex, Antigravity, omp, and Devin with unified composer controls, Folder/Worktree/Branch strip, and direct panel staging. |
 
-## Install with your AI agent
+### ✍️ Authors
 
-Paste one of these into the coding agent running in Herdr (Claude Code, Codex, or similar). It reads
-Herdr's own mod guide first, then follows the mod's `RECIPE.md`:
+Created and maintained by [ledei](https://github.com/ledei) and contributors in [ledei/herdr-mods](https://github.com/ledei/herdr-mods). Licensed under [Apache-2.0](LICENSE), matching Herdr.
+
+## 🚀 Usage
+
+### Install with your AI agent
+
+Paste any one-liner below into a coding agent running inside Herdr (Claude Code, Codex, Antigravity, or similar). It reads Herdr's mod guide (`AGENTS.md`) and follows the mod's `RECIPE.md`:
 
 ```text
 Read ~/.config/herdr-app/AGENTS.md, then add this mod: https://github.com/ledei/herdr-mods/tree/main/browser
@@ -37,50 +60,25 @@ Read ~/.config/herdr-app/AGENTS.md, then add this mod: https://github.com/ledei/
 Read ~/.config/herdr-app/AGENTS.md, then add this mod: https://github.com/ledei/herdr-mods/tree/main/sessions-sidebar
 ```
 
-Or install by hand, below.
+### Shortcuts and panel workflow
 
-## One side panel
+Once installed, open any panel with its shortcut or the command palette:
 
-The mods are an extension of your own layout, not layouts of their own: every `./install.sh <mod>` adds Browser,
-Atelier, Simulator and PRs (the ones you installed) as tabs in your layout's side panel, beside Files and Changes, like
-Claude Desktop's.
+| Shortcut | Action |
+|---|---|
+| `⇧⌘B` | Open Browser |
+| `⇧⌘A` | Open Atelier |
+| `⇧⌘S` | Open Simulator |
+| `⇧⌘G` | Open PRs |
+| `⌘.` | Show or hide the side panel |
 
-- **Herdr's own layout (Herdr)** can't be changed, so the installer copies it to **Herdr + mods**
-  (`herdr-mods-main`) and adds the panel there; pick it in Settings > Look. Each run copies Herdr's layout again, so
-  the copy follows Herdr updates; your clicks on it (sizes, what shows), `herdr-chat` slots, and any active custom
-  sidebar mod (such as `sessions-sidebar` or `better-sidebar`) are kept.
-- **Your own layouts** that have a side panel (a `panel` node with a `panel-body` stack, as Herdr's has) get the
-  tabs added in place. A layout without one is left alone, and the installer says so.
-- The panel's header shows the panels open in this space, a + to add one and a button that hides the panel. Each space
-  shares its open panel tabs, while each session (tab) remembers whether the panel is open and which tab it was viewing.
-- ⇧⌘B opens Browser, ⇧⌘A Atelier, ⇧⌘S Simulator, ⇧⌘G PRs; ⌘. shows or hides the panel. The command palette has the same. The
-  installer adds these keys to your `keys.json` and asks before it takes a key you already use.
-- With the `usage-limits` mod installed, Herdr + mods also gets its bar at the bottom.
-- Browser's terminal links (Cmd-click on a localhost link) are turned on in each layout it joins.
-- Every file the installer changes is backed up first in `<home>/backups/herdr-mods-<time>/`; a second run changes
-  nothing. The layouts older versions installed (atelier, browser, ios-sim, herdr-mods) are removed when they are the
-  ones herdr-mods shipped (backed up too).
+- The panel header lists open panels for the current space, a `+` button to add one, and a hide toggle. Each space shares its open panel tabs, while each tab remembers whether the panel is open and which tab it was viewing.
+- The installer adds these bindings to `keys.json` (asking before overwriting any chord you already use), enables Browser's Cmd-click localhost links, and includes the `usage-limits` bar in **Herdr + mods** when installed.
+- See each mod's README ([browser](browser/README.md), [ios-sim](ios-sim/README.md), [atelier](atelier/README.md), [prs](prs/README.md), [sessions-sidebar](sessions-sidebar/README.md), [handoff](handoff/README.md), [herdr-chat](herdr-chat/README.md)) for mod-specific usage and CLI/MCP reference.
 
-`./install.sh panel` installs or updates only the panel (including `<home>/bin/herdr-panel`, a session-targeted CLI so agents open panels on their own `$HC_TERMINAL_ID` tab without hijacking another focused tab).
+## ⬇️ Installation
 
-## Requirements (ios-sim)
-
-- macOS 15 or later (the helper's minimum). Tested on macOS 26.6 with Xcode 27.0 and an iOS 26.4
-  simulator; older versions are untested.
-- For iOS simulators: Xcode with its iOS simulators (not only the Command Line Tools). The helper is built
-  with Xcode's Swift.
-- For Android emulators: the Android SDK (`emulator` and `platform-tools`) and Node 20 or later on your
-  PATH when you run the installer. One of iOS or Android is enough.
-- Network access for the first build. Swift Package Manager fetches FBSimulatorControl 1.7.8
-  (Meta's [idb](https://github.com/facebook/idb) frameworks, from the `facebook/homebrew-fb`
-  package, MIT-licensed). You don't need Homebrew itself.
-
-## Requirements (prs)
-
-- Node 20 or later on `PATH` when running `./install.sh prs`.
-- [GitHub CLI (`gh`)](https://cli.github.com/) signed in (`gh auth login`).
-
-## Install by hand
+Clone the repository and run `./install.sh` for any mod you want:
 
 ```sh
 git clone https://github.com/ledei/herdr-mods.git
@@ -88,39 +86,54 @@ cd herdr-mods
 ./install.sh browser    # or: ios-sim, atelier, prs, handoff, sessions-sidebar, chat, panel
 ```
 
-`install.sh [--connect-agents|--no-connect] <mod> [--home DIR]` installs into your Herdr home: `--home`, else
-`$HERDR_APP_HOME`, else `~/.config/herdr-app`. It copies the mod into `<home>/mods/<mod>` and wires its tools:
+Options: `./install.sh [--connect-agents|--no-connect] <mod> [--home DIR]`
 
-- **ios-sim**: builds `herdr-sim` and installs it in `<home>/bin` with, when Node 20 or later is on your PATH,
-  `herdr-android` and `herdr-simulator` (the agent tools).
-- **browser**: installs two mods, builds `herdr-web` (needs `swiftc`) and, if Rust is installed, `herdr-browser`.
-- **atelier**: installs the Atelier mod, builds `herdr-atelier`, and installs the `atelier` CLI / MCP server.
-- **prs**: installs the `prs` mod and the `herdr-prs` CLI and MCP server (`<home>/bin/herdr-prs`, `<home>/bin/prs/`).
-- **handoff**: installs the `handoff` mod, `herdr-handoff` CLI, `setup-agents.mjs`, and co-worker templates.
-- **sessions-sidebar**: installs the `sessions-sidebar` mod, the `herdr-sessions` CLI and indexer (`<home>/bin/herdr-sessions`, `<home>/bin/sessions-sidebar/`), and enables it in `Herdr + mods` (needs Node 20 or later).
-- **chat**: runs the vendored `herdr-chat/install.sh` against your Herdr home.
+- Target home defaults to `--home`, then `$HERDR_APP_HOME`, then `~/.config/herdr-app`.
+- Pass `--connect-agents` to register MCP servers and hooks in Claude Code, Codex, and Antigravity via `handoff/bin/setup-agents.mjs`, or `--no-connect` to skip agent config edits.
+- Re-run `./install.sh <mod>` after a `git pull` to update safely (any overwritten file is reported, and layout/key backups are saved in `<home>/backups/herdr-mods-<time>/`).
 
-Pass `--connect-agents` to register the mod's MCP servers and hooks in Claude Code, Codex, and Antigravity via
-`handoff/bin/setup-agents.mjs`, or `--no-connect` to skip agent config edits. Then it adds the mod to your layouts'
-side panel (see One side panel). Run it again after a `git pull` to update: it overwrites the installed mod's files,
-and names each one that differed, so keep your own changes to a mod elsewhere.
+<details>
+<summary>What each install target sets up</summary>
 
-Then see the mod's README ([ios-sim](ios-sim/README.md), [browser](browser/README.md), [atelier](atelier/README.md),
-[prs](prs/README.md), [handoff](handoff/README.md), [sessions-sidebar](sessions-sidebar/README.md), [herdr-chat](herdr-chat/README.md)) for how to open and use it.
+- **`browser`**: Installs the Browser mods, builds `herdr-web` (needs `swiftc`), and builds `herdr-browser` if Rust is available.
+- **`ios-sim`**: Builds `herdr-sim` in `<home>/bin` plus `herdr-android` and `herdr-simulator` (requires Node 20+).
+- **`atelier`**: Installs the Atelier mod, builds `herdr-atelier`, and installs the `atelier` CLI / MCP server.
+- **`prs`**: Installs the `prs` mod plus the `herdr-prs` CLI and MCP server (`<home>/bin/herdr-prs`).
+- **`sessions-sidebar`**: Installs the `sessions-sidebar` mod and `herdr-sessions` CLI/indexer (`<home>/bin/herdr-sessions`), and activates it in **Herdr + mods**.
+- **`handoff`**: Installs the `handoff` mod, `herdr-handoff` CLI, `setup-agents.mjs`, and co-worker templates.
+- **`chat`**: Runs the vendored `herdr-chat/install.sh` against your Herdr home.
+- **`panel`**: Installs or updates only the shared side panel mods and the session-targeted `<home>/bin/herdr-panel` CLI.
 
-## Trade-offs of the stock version
+</details>
 
-Stock Herdr's mod API can't draw another app's live video, so the simulator screen is a separate
-borderless window, kept over an empty area the mod draws. That costs a few things:
+### Requirements
 
-- Herdr's menus, dialogs and toasts draw under the simulator screen where they overlap it.
-- Switching to Herdr from another app can show the screen a frame late (a brief flash).
-- Docked only: the simulator sits in the side panel, at the right edge of the window. Floating windows and panes inside
-  tabs aren't supported.
-- The helper uses private macOS and Xcode frameworks (CoreSimulator through
-  FBSimulatorControl). An Xcode update can break it until you reinstall.
-- Mission Control and screen sharing show the screen as its own window.
+- **Base:** [Herdr](https://github.com/herdrdev/herdr-app) on macOS, plus **Node 20+** on `PATH` for `sessions-sidebar`, `prs`, `handoff`, `panel`, and `ios-sim` agent tools.
+- **`browser`:** `swiftc` (Xcode Command Line Tools); optional Rust toolchain for `herdr-browser`.
+- **`prs`:** [GitHub CLI (`gh`)](https://cli.github.com/) signed in (`gh auth login`).
+- **`ios-sim`:** macOS 15+ (tested on macOS 26.6 with Xcode 27.0 / iOS 26.4), full Xcode for iOS simulators and/or Android SDK (`emulator` + `platform-tools`) for Android emulators, plus network access on first build to fetch `FBSimulatorControl` 1.7.8 (MIT).
 
-## License
+<details>
+<summary>Stock <code>ios-sim</code> window trade-offs</summary>
 
-Apache-2.0, the same as Herdr. See [LICENSE](LICENSE).
+Because stock Herdr's mod API cannot draw another app's live video directly, the simulator screen is a borderless overlay window tracked over the side panel:
+
+- Herdr menus, dialogs, and toasts draw underneath the simulator screen where they overlap.
+- Switching back to Herdr from another app can show the simulator a frame late.
+- Docked right side panel only (floating windows and in-tab panes are not supported).
+- Uses private macOS/Xcode CoreSimulator frameworks through `FBSimulatorControl`; an Xcode update may require reinstalling.
+- Mission Control and screen sharing show the simulator screen as its own window.
+
+</details>
+
+## 💭 Feedback and Contributing
+
+Found a bug, have a mod idea, or want to share your Herdr setup?
+
+- Open an [Issue](https://github.com/ledei/herdr-mods/issues) for bug reports and feature requests.
+- Start a [Discussion](https://github.com/ledei/herdr-mods/discussions) for questions, ideas, or feedback.
+- Pull requests are welcome! Each mod lives in its own folder with a `README.md`, `RECIPE.md`, and `test/` suite (`node --test <mod>/test/*.test.mjs`).
+
+## 📄 License
+
+[Apache-2.0](LICENSE), the same as Herdr.

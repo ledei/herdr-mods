@@ -18,7 +18,7 @@ Installs the `sessions-sidebar` mod into `<home>/mods/sessions-sidebar`, install
 ## What you see
 
 - **+ New** opens a new session in your default folder (`~/Documents` by default). The tucked **Spaces** button beside it opens a popover for switching your default folder or existing Herdr spaces.
-- **Search + Filter** searches live tabs and closed history simultaneously across titles, folders, providers, and swarm helper names. The trailing filter popover switches between **Active** (default: live tabs + pinned sessions + a quiet `Closed sessions N >` reveal row at the bottom), **All**, and **Closed**.
+- **Search + Filter** searches live tabs and closed history simultaneously across titles, folders, providers, and swarm helper names. The trailing filter popover switches between **Active** (default: live tabs + pinned sessions + a quiet `Closed sessions N >` reveal row at the bottom), **All**, and **Closed**, plus a **Show subsessions** toggle (off by default to hide subagents, swarm workers, headless evals, and `/btw` side chats).
 - **Needs you** and **Working** stay pinned to the top for live agents. Agents running sub-agents show an expandable tree with live status marks; any blocked helper forces its parent tree open.
 - **Pinned** keeps pinned sessions and user-created collapsible folders visible even after tabs are closed.
 - **Today / Yesterday / Date buckets** show live idle tabs and chronological closed history with swarm branch counts.
@@ -41,6 +41,7 @@ herdr-sessions hide <key> [--home <appHome>] [--json]
 herdr-sessions unhide <key> [--home <appHome>] [--json]
 herdr-sessions set-default-folder <dir> [--home <appHome>] [--json]
 herdr-sessions set-filter <active|all|closed> [--home <appHome>] [--json]
+herdr-sessions set-show-subsessions <true|false> [--home <appHome>] [--json]
 herdr-sessions check-dir <dir> [--json]
 ```
 
@@ -48,4 +49,4 @@ herdr-sessions check-dir <dir> [--json]
 
 - **Network:** none. All indexing and state operations are strictly local.
 - **Programs executed:** runs `<home>/bin/herdr-sessions` (Node 20+) via `exec` with no shell interpolation, and read-only `git --no-optional-locks` inside `herdr-sessions check-dir`.
-- **Files accessed:** reads local session logs under `~/.gemini/antigravity-cli`, `~/.claude/projects`, `~/.codex/sessions`, and `~/.pi/agent/sessions` (head/tail slices only), reads `<home>/mods/chat/mod.json` to detect `herdr-chat`, and reads/writes `<home>/data/sessions-sidebar/state.json` and `index-cache.json` atomically.
+- **Files accessed:** reads local session logs under `~/.gemini/antigravity-cli` (head/tail transcript slices plus read-only `conversation_summaries.db`), `~/.claude/projects`, `~/.codex/sessions`, and `~/.pi/agent/sessions`, reads `<home>/data/herdr-chat/chats/*.json` and `<home>/mods/chat/mod.json`, and reads/writes `<home>/data/sessions-sidebar/state.json` and `index-cache.json` atomically.
