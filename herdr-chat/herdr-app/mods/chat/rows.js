@@ -28,10 +28,10 @@ export function childrenOf(items) {
   return kids;
 }
 
-// A work group's open state when the person hasn't chosen: open while it
-// failed or was declined (the cards say what), else closed.
-export function defaultOpen(r) {
-  return r.items.some((x) => x.status === "error" || x.status === "declined");
+// Work groups always start closed (even when a step failed or was declined);
+// the CallChip header itself surfaces error/declined status and counts.
+export function defaultOpen(_r) {
+  return false;
 }
 
 const atWork = (it) => (it.kind === "thinking" ? Boolean(it.streaming) : it.kind === "tool" && (it.status === "running" || it.status === "pending"));
@@ -140,11 +140,11 @@ const VERB = {
 };
 
 // A work group's summary: "Ran 3 commands · read 2 files · edited 1 file", its
-// span of time, and its worst status.
+// span of time, failure/declined counts, and its worst status.
 export function groupSummary(items) {
   const n = {};
   const paths = { edit: new Set(), write: new Set(), read: new Set() };
-  let thinking = 0, failed = false, declined = false, running = false, start = Infinity, end = 0;
+  let thinking = 0, failed = false, declined = false, failedCount = 0, declinedCount = 0, running = false, start = Infinity, end = 0;
   for (const it of items) {
     start = Math.min(start, it.ts ?? Infinity);
     end = Math.max(end, (it.ts ?? 0) + (it.durationMs ?? 0));
@@ -157,8 +157,8 @@ export function groupSummary(items) {
     const k = VERB[type] ? type : "generic";
     if (paths[k] && it.detail?.path) paths[k].add(it.detail.path);
     n[k] = (n[k] ?? 0) + 1;
-    if (it.status === "error") failed = true;
-    if (it.status === "declined") declined = true;
+    if (it.status === "error") { failed = true; failedCount++; }
+    if (it.status === "declined") { declined = true; declinedCount++; }
     if (it.status === "running" || it.status === "pending") running = true;
   }
   const parts = [];
@@ -171,5 +171,14 @@ export function groupSummary(items) {
   if (!parts.length && thinking) parts.push("Thought");
   let text = parts.join(" · ");
   text = text.charAt(0).toUpperCase() + text.slice(1);
-  return { text, failed, declined, running, ms: end > start && start !== Infinity ? end - start : null };
+  return {
+    text,
+    failed,
+    declined,
+    failedCount,
+    declinedCount,
+    running,
+    startTs: start !== Infinity ? start : null,
+    ms: end > start && start !== Infinity ? end - start : null,
+  };
 }

@@ -1,0 +1,293 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { access } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  DEFAULT_PRESET_ID,
+  DEVICE_PRESETS,
+  UA,
+  clampDim,
+  customDevice,
+  deviceFromPreset,
+  effectiveSize,
+  fitScale,
+  sanitizeSavedDevice,
+  viewportOp,
+} from "../mod/devices.js";
+
+const mockEnv = {
+  shared: new Map(),
+  panes: [],
+  spaces: [],
+  focused: null,
+  runs: [],
+  notifications: [],
+  checking: true,
+  settings: { zoom: 1 },
+  viewport: { width: 2294, height: 1410 },
+};
+
+globalThis.__browserTestEnv = mockEnv;
+
+const HERDR_SRC = `
+const env = globalThis.__browserTestEnv;
+export const shared = (k) => env.shared.get(k);
+export const setShared = (k, v) => { if (v === undefined) env.shared.delete(k); else env.shared.set(k, v); return null; };
+export const panes = () => env.panes;
+export const spaces = () => env.spaces;
+export const focused = () => env.focused;
+export const run = (name, args) => { env.runs.push({ name, args }); return null; };
+export const notify = (n) => { env.notifications.push(n); return "n1"; };
+export const checking = () => env.checking;
+export const appHome = () => "/tmp/herdr-browser-test";
+export const exec = async () => ({ code: 0, stdout: "", stderr: "" });
+export const theme = () => ({ background: "#111", foreground: "#eee", muted: "#888", border: "#333", accent: "#0a0", selected: "#222", hover: "#222", input: "#333", popover: "#222", dim: "#666", raised: "#1a1a1a" });
+export const settings = () => env.settings;
+export const layout = () => ({});
+export const window = () => ({ visible: true, active: true });
+export const nextCommand = () => new Promise(() => {});
+export const openOverlay = () => "ov1";
+`;
+
+const GPUI_KIT_SRC = `
+export class View {}
+const mk = () => new Proxy(() => {}, { get: (_t, p) => p === "then" ? undefined : () => mk(), apply: () => mk() });
+export const div = () => mk();
+export const svg = () => mk();
+`;
+
+const GPUI_BASE_SRC = `
+const mk = () => new Proxy(() => {}, { get: (_t, p) => p === "then" ? undefined : () => mk(), apply: () => mk() });
+export const h_flex = () => mk();
+export const v_flex = () => mk();
+export const InputState = {
+  new(opts = {}) {
+    let val = opts.value ?? "";
+    const handlers = {};
+    return {
+      on(ev, fn) { handlers[ev] = fn; },
+      value() { return val; },
+      set_value(v) { val = String(v); },
+      focus() {},
+      select_all() {},
+      _emit(ev, cx) { handlers[ev]?.({}, cx); },
+    };
+  },
+};
+export const Input = { new: () => mk() };
+`;
+
+const FS_PROMISES_SRC = `
+export * from "node:fs/promises";
+import { access } from "node:fs/promises";
+export async function exists(p) { try { await access(p); return true; } catch { return false; } }
+`;
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "herdr") return { shortCircuit: true, url: "herdr-browser-test://herdr" };
+    if (specifier === "gpui-kit") return { shortCircuit: true, url: "herdr-browser-test://gpui-kit" };
+    if (specifier === "gpui-base") return { shortCircuit: true, url: "herdr-browser-test://gpui-base" };
+    if (specifier === "fs/promises") return { shortCircuit: true, url: "herdr-browser-test://fs-promises" };
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url === "herdr-browser-test://herdr") return { shortCircuit: true, format: "module", source: HERDR_SRC };
+    if (url === "herdr-browser-test://gpui-kit") return { shortCircuit: true, format: "module", source: GPUI_KIT_SRC };
+    if (url === "herdr-browser-test://gpui-base") return { shortCircuit: true, format: "module", source: GPUI_BASE_SRC };
+    if (url === "herdr-browser-test://fs-promises") return { shortCircuit: true, format: "module", source: FS_PROMISES_SRC };
+    return nextLoad(url, context);
+  },
+});
+
+const store = new Map();
+globalThis.localStorage = {
+  getItem: (k) => (store.has(k) ? store.get(k) : null),
+  setItem: (k, v) => { store.set(k, String(v)); },
+  removeItem: (k) => { store.delete(k); },
+  clear: () => { store.clear(); },
+};
+
+globalThis.window = { viewport_size: () => mockEnv.viewport };
+
+const { default: Browser } = await import("../mod/main.js");
+
+function makeBrowser() {
+  store.clear();
+  mockEnv.shared.clear();
+  mockEnv.settings = { zoom: 1 };
+  mockEnv.viewport = { width: 2294, height: 1410 };
+  const sent = [];
+  const b = new Browser();
+  const handle = { focus() {}, is_focused: () => true };
+  const cx = { notify() {}, stop_propagation() {}, bind_keys() {}, focus_handle: () => handle, timer: { every() {}, after() {} }, spawn() {} };
+  b.init({}, cx);
+  b.nsock = {};
+  b.shown = true;
+  b.size = { width: 526, height: 1298 };
+  b.gapR = 8;
+  b.gapB = 36;
+  b.nraw = (m) => sent.push(m);
+  return { b, cx, sent };
+}
+
+test("devices.js presets, clamping, rotation, fitScale, viewportOp, and sanitize", () => {
+  assert.equal(DEFAULT_PRESET_ID, "pixel-9");
+  assert.ok(DEVICE_PRESETS.some((p) => p.id === "pixel-9" && p.width === 412 && p.height === 924));
+
+  const px9 = deviceFromPreset(DEFAULT_PRESET_ID);
+  assert.equal(px9.width, 412);
+  assert.equal(px9.height, 924);
+  assert.equal(px9.platform, "Android");
+  assert.equal(px9.ua, UA.android);
+  assert.deepEqual(effectiveSize(px9), { width: 412, height: 924 });
+  assert.deepEqual(effectiveSize({ ...px9, rotated: true }), { width: 924, height: 412 });
+
+  assert.equal(clampDim(100, 412), 240);
+  assert.equal(clampDim(5000, 412), 2400);
+  assert.equal(clampDim("411.6", 412), 412);
+  assert.equal(clampDim("", 412), 412);
+  assert.equal(clampDim("bad", 924), 924);
+
+  assert.equal(fitScale(526, 1226, 412, 924, { fit: true }), 1);
+  assert.equal(fitScale(360, 700, 412, 924, { fit: false }), 1);
+  const scaled = fitScale(360, 700, 412, 924, { fit: true });
+  assert.ok(scaled < 1 && scaled >= 0.25);
+
+  assert.deepEqual(viewportOp(null, "browser:1"), { op: "viewport", id: "browser:1", off: true });
+  assert.deepEqual(viewportOp({ ...px9, rotated: true }, "browser:1"), {
+    op: "viewport",
+    id: "browser:1",
+    width: 924,
+    height: 412,
+    fit: true,
+    ua: UA.android,
+    preset: "pixel-9",
+  });
+
+  assert.equal(sanitizeSavedDevice(null), null);
+  assert.equal(sanitizeSavedDevice({ id: "unknown" }), null);
+  assert.equal(sanitizeSavedDevice({ id: "custom", width: -5, height: 400 }), null);
+  assert.equal(sanitizeSavedDevice({ id: "iphone-16", rotated: true }).width, 393);
+  assert.equal(sanitizeSavedDevice({ id: "custom", width: 100, height: 5000 }).width, 240);
+});
+
+test("Browser toggles Pixel 9 by default, switches presets, rotates, toggles fit, applies custom size, and adjusts pageRect", () => {
+  const { b, cx, sent } = makeBrowser();
+
+  const desktopRect = b.pageRect();
+  assert.equal(desktopRect.y, 112);
+  assert.equal(desktopRect.h, 1262);
+
+  b.toggleDevice(cx);
+  assert.equal(b.activeDevice().id, "pixel-9");
+  assert.deepEqual(sent.find((m) => m.op === "viewport"), {
+    op: "viewport",
+    id: "browser:1",
+    width: 412,
+    height: 924,
+    fit: true,
+    ua: UA.android,
+    preset: "pixel-9",
+  });
+
+  const mobileRect = b.pageRect();
+  assert.equal(mobileRect.y, desktopRect.y + 32);
+  assert.equal(mobileRect.h, desktopRect.h - 32);
+
+  b.selectPreset("iphone-16", cx);
+  assert.equal(b.activeDevice().id, "iphone-16");
+  assert.equal(sent.at(-2).ua, UA.iphone);
+  assert.equal(sent.at(-2).width, 393);
+
+  b.rotateDevice(cx);
+  assert.equal(b.activeDevice().rotated, true);
+  assert.equal(sent.at(-2).width, 852);
+  assert.equal(sent.at(-2).height, 393);
+
+  b.toggleFit(cx);
+  assert.equal(b.activeDevice().fit, false);
+  assert.equal(sent.at(-2).fit, false);
+
+  b.openDeviceMenu(cx);
+  assert.equal(b.dialogOpen(), true);
+  b.customW.set_value("380");
+  b.customH.set_value("810");
+  b.applyCustomDevice(cx);
+  assert.equal(b.deviceMenuOpen, false);
+  assert.equal(b.dialogOpen(), false);
+  assert.equal(b.activeDevice().id, "custom");
+  assert.equal(b.activeDevice().width, 380);
+  assert.equal(b.activeDevice().height, 810);
+
+  b.nativeKey({ name: "toggledevice" }, cx);
+  assert.equal(b.activeDevice(), null);
+  assert.deepEqual(sent.at(-2), { op: "viewport", id: "browser:1", off: true });
+  assert.equal(b.pageRect().h, desktopRect.h);
+});
+
+test("Browser ignores device toggle on agent tabs and preserves Escape dismissal on device menu", () => {
+  const { b, cx, sent } = makeBrowser();
+  b.openDeviceMenu(cx);
+  assert.equal(b.dialogOpen(), true);
+  assert.equal(sent.some((m) => m.op === "hide"), true);
+
+  b.handle.is_focused = () => false;
+  b.key({ key: "Escape", keystroke: "escape" }, cx);
+  assert.equal(b.deviceMenuOpen, false);
+  assert.equal(b.dialogOpen(), false);
+
+  b.activePanelTab = { tab: "browser-agent:t:t1:a1", group: "t:t1", webId: "a1" };
+  b.toggleDevice(cx);
+  assert.equal(b.activeDevice(), null);
+});
+
+test("Browser syncs dragged viewport events and prevents echo", () => {
+  const { b, cx, sent } = makeBrowser();
+  b.toggleDevice(cx);
+  sent.length = 0;
+
+  b.nativeEvent({ ev: "viewport", id: "browser:1", width: 390, height: 844, preset: "custom", final: false }, cx);
+  assert.equal(b.activeDevice().id, "custom");
+  assert.equal(b.activeDevice().width, 390);
+  assert.equal(b.activeDevice().height, 844);
+  assert.equal(JSON.parse(store.get("browser.tabDevices"))["browser:1"].width, 412);
+
+  b.syncViewportFor("browser:1");
+  assert.equal(sent.length, 0);
+
+  b.nativeEvent({ ev: "viewport", id: "browser:1", width: 380, height: 820, preset: "custom", final: true }, cx);
+  assert.equal(b.activeDevice().width, 380);
+  assert.equal(JSON.parse(store.get("browser.tabDevices"))["browser:1"].width, 380);
+});
+
+test("Browser openRequested routes pending links into empty tab, new tab on busy tab, or cold initial tab", () => {
+  const { b, cx, sent } = makeBrowser();
+  b.rendered = true;
+  b.groups = [{ id: "user", owner: "user", tabs: [{ id: "browser:1", url: "about:blank", title: "", active: true }] }];
+  b.nativeState();
+
+  const t1 = Date.now();
+  mockEnv.shared.set("herdr-browser.open", { url: "https://example.com/a", at: t1 });
+  b.openRequested();
+  assert.deepEqual(sent.at(-1), { op: "go", id: "browser:1", url: "https://example.com/a" });
+
+  b.groups[0].tabs[0].url = "https://example.com/a";
+  b.nativeState();
+  mockEnv.shared.set("panel.active", { browser: { tab: "browser:1", group: "user", webId: "browser:1" } });
+  mockEnv.shared.set("herdr-browser.open", { url: "https://example.com/b", at: t1 + 10 });
+  b.openRequested();
+  const ask = mockEnv.shared.get("panel.ask");
+  assert.equal(ask.op, "new");
+  assert.equal(ask.id, "browser");
+  assert.equal(ask.url, "https://example.com/b");
+
+  const { b: b2, cx: cx2, sent: sent2 } = makeBrowser();
+  b2.groups = [{ id: "user", owner: "user", tabs: [] }];
+  mockEnv.shared.set("panel.active", { browser: { tab: "browser:1", group: "user", webId: "browser:1" } });
+  mockEnv.shared.set("herdr-browser.open", { url: "https://example.com/cold", at: Date.now() });
+  b2.syncPanelTabs(cx2);
+  assert.deepEqual(sent2.find((m) => m.op === "tab"), { op: "tab", id: "browser:1", group: "user", url: "https://example.com/cold" });
+});

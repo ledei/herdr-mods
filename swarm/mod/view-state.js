@@ -1,0 +1,475 @@
+// Pure view-state derivation for the Lo-fi Swarm Studio GPUI mod.
+// Zero GPUI/Herdr imports so every layout, wire, progress, and failover edge case is unit-tested in Node.
+
+export const STAGE_W = 490;
+export const STAGE_H = 294;
+
+export const PROVIDERS = {
+  claude: { id: "claude", label: "Claude", short: "C", color: "#d97757" },
+  agy: { id: "agy", label: "Antigravity", short: "G", color: "#4d9cf6" },
+  codex: { id: "codex", label: "Codex", short: "X", color: "#34d399" },
+};
+
+export const STATUS_COLORS = {
+  working: "#34d399",
+  waiting: "#60a5fa",
+  idle: "#60a5fa",
+  done: "#34d399",
+  blocked: "#fbbf24",
+  rate_limited: "#f87171",
+  stalled: "#fbbf24",
+  stopped: "#71717a",
+  killed: "#52525b",
+};
+
+// Coordinates tuned to swarm-studio-dusk.png (490x294) matching Variant F Command-Pod layout.
+export const STUDIO_BAYS = {
+  coordinator: {
+    slot: "coordinator",
+    label: "War-Table",
+    x: 68,
+    y: 122,
+    sprite: "mods/swarm/assets/char-2.png",
+    prop: "mods/swarm/assets/PC_FRONT_ON_1.png",
+    propOffset: { dx: 18, dy: 14, w: 16, h: 32 },
+  },
+  workers: [
+    {
+      slot: "bay-1",
+      label: "Bay 1",
+      x: 204,
+      y: 108,
+      sprite: "mods/swarm/assets/char-3.png",
+      prop: "mods/swarm/assets/PC_FRONT_ON_1.png",
+      propOffset: { dx: 18, dy: 12, w: 16, h: 32 },
+    },
+    {
+      slot: "bay-2",
+      label: "Bay 2",
+      x: 298,
+      y: 108,
+      sprite: "mods/swarm/assets/char-0.png",
+      prop: "mods/swarm/assets/PC_FRONT_ON_1.png",
+      propOffset: { dx: 18, dy: 12, w: 16, h: 32 },
+    },
+    {
+      slot: "bay-3",
+      label: "Bay 3",
+      x: 392,
+      y: 108,
+      sprite: "mods/swarm/assets/char-5.png",
+      prop: "mods/swarm/assets/PC_FRONT_ON_1.png",
+      propOffset: { dx: 18, dy: 12, w: 16, h: 32 },
+    },
+    {
+      slot: "verifier",
+      label: "Verifier",
+      x: 168,
+      y: 208,
+      sprite: "mods/swarm/assets/char-1.png",
+      prop: "mods/swarm/assets/LAPTOP_FRONT_ON_1.png",
+      propOffset: { dx: 18, dy: 24, w: 16, h: 16 },
+    },
+    {
+      slot: "bay-4",
+      label: "Bay 4",
+      x: 306,
+      y: 208,
+      sprite: "mods/swarm/assets/char-4.png",
+      prop: "mods/swarm/assets/LAPTOP_FRONT_ON_1.png",
+      propOffset: { dx: 18, dy: 24, w: 16, h: 16 },
+    },
+  ],
+};
+
+export function providerMeta(id) {
+  return PROVIDERS[id] ?? { id: id || "claude", label: id || "Agent", short: (id || "A")[0].toUpperCase(), color: "#a1a1aa" };
+}
+
+export function normalizeStatus(member) {
+  if (!member) return "idle";
+  if (member.status === "killed") return "killed";
+  if (member.rateLimit) return "rate_limited";
+  const live = member.live?.status || member.status || "waiting";
+  if (live === "working" || live === "starting") return "working";
+  if (live === "blocked" || live === "error") return "blocked";
+  if (live === "done" || live === "completed") return "done";
+  if (member.live && member.live.state && member.live.state !== "live") return "stopped";
+  return "waiting";
+}
+
+export function formatRelativeAge(ts, now = Date.now()) {
+  if (!ts) return "";
+  const sec = Math.max(0, Math.floor((now - Number(ts)) / 1000));
+  if (sec < 10) return "now";
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h`;
+  return `${Math.floor(hr / 24)}d`;
+}
+
+export function pickNextProvider(currentProvider, availableProviders = [], defaultOrder = null) {
+  const avail = Array.isArray(availableProviders) ? availableProviders : [];
+  const order = (defaultOrder && defaultOrder[currentProvider]) || ["claude", "agy", "codex"];
+  for (const cand of [...order, ...avail]) {
+    if (cand !== currentProvider && avail.includes(cand)) return cand;
+  }
+  return null;
+}
+
+/** Places coordinator + active workers onto Studio bays (verifiers prefer the Verifier Bench) and Graph nodes. */
+export function assignBays(selected) {
+  const plan = selected?.plan ?? {};
+  const membersObj = selected?.members ?? {};
+  const coordProvider = plan.coordinator?.provider || "claude";
+  const coordTerminal = plan.coordinator?.terminal || null;
+  const activeWorkers = Object.entries(membersObj)
+    .filter(([, m]) => m && m.status !== "killed")
+    .map(([name, m]) => ({ name, ...m }));
+
+  const coordStatus = activeWorkers.some((w) => normalizeStatus(w) === "working") ? "working" : "waiting";
+  const coordinatorNode = {
+    name: "coordinator",
+    displayName: "@coordinator",
+    role: "coordinator",
+    isCoordinator: true,
+    provider: coordProvider,
+    providerMeta: providerMeta(coordProvider),
+    model: plan.coordinator?.model || null,
+    status: coordStatus,
+    statusColor: STATUS_COLORS[coordStatus],
+    terminal: coordTerminal,
+    chatId: null,
+    workspace: "inherit",
+    bay: STUDIO_BAYS.coordinator,
+    graphPos: { x: 86, y: 148 },
+    bubble: coordStatus === "working" ? "coordinating" : "ready",
+    rateLimit: null,
+  };
+
+  // Prefer verifier/reviewer roles for the Verifier Bench slot (index 3).
+  const slots = STUDIO_BAYS.workers.map((s) => ({ ...s, member: null }));
+  const placed = [];
+  const overflow = [];
+
+  const isVerifier = (w) => /verif|review|qa|test/i.test(`${w.role || ""} ${w.name || ""}`) || w.workspace === "reviewer";
+  const verifiers = activeWorkers.filter(isVerifier);
+  const builders = activeWorkers.filter((w) => !isVerifier(w));
+
+  const placeIn = (worker, preferredIndices) => {
+    for (const idx of preferredIndices) {
+      if (slots[idx] && !slots[idx].member) {
+        slots[idx].member = worker;
+        return slots[idx];
+      }
+    }
+    return null;
+  };
+
+  for (const w of verifiers) {
+    const slot = placeIn(w, [3, 4, 0, 1, 2]);
+    if (slot) placed.push({ worker: w, slot });
+    else overflow.push(w);
+  }
+  for (const w of builders) {
+    const slot = placeIn(w, [0, 1, 2, 4, 3]);
+    if (slot) placed.push({ worker: w, slot });
+    else overflow.push(w);
+  }
+
+  const totalWorkers = activeWorkers.length;
+  const workerNodes = activeWorkers.map((w, idx) => {
+    const hit = placed.find((p) => p.worker.name === w.name);
+    const st = normalizeStatus(w);
+    const angle = totalWorkers <= 1 ? 0 : -0.78 + (1.56 * idx) / Math.max(1, totalWorkers - 1);
+    const gx = Math.round(256 + Math.cos(angle) * 140);
+    const gy = Math.round(148 + Math.sin(angle) * 96);
+    const bubble = st === "rate_limited"
+      ? "quota hit"
+      : st === "working"
+        ? (w.role || "building")
+        : st === "done"
+          ? "done"
+          : st === "blocked"
+            ? "blocked"
+            : "idle";
+    return {
+      name: w.name,
+      displayName: `@${w.name}`,
+      role: w.role || "worker",
+      isCoordinator: false,
+      provider: w.provider || "claude",
+      providerMeta: providerMeta(w.provider || "claude"),
+      model: w.model || null,
+      status: st,
+      statusColor: STATUS_COLORS[st] ?? STATUS_COLORS.waiting,
+      terminal: w.terminal || null,
+      chatId: w.chatId || null,
+      workspace: w.workspace || "worktree",
+      cwd: w.cwd || null,
+      branch: w.branch || null,
+      rateLimit: w.rateLimit || null,
+      switchCount: Array.isArray(w.switchHistory) ? w.switchHistory.length : 0,
+      bay: hit ? hit.slot : null,
+      graphPos: { x: Math.max(150, Math.min(430, gx)), y: Math.max(46, Math.min(248, gy)) },
+      bubble,
+    };
+  });
+
+  const emptyBays = slots.filter((s) => !s.member);
+  return {
+    coordinator: coordinatorNode,
+    workers: workerNodes,
+    allNodes: [coordinatorNode, ...workerNodes],
+    emptyBays,
+    overflowCount: overflow.length,
+  };
+}
+
+/** Derives Back-Wall Progress Board steps from plan.tasks or falls back to active workers & done posts. */
+export function deriveProgress(selected, workerNodes = []) {
+  const tasks = Array.isArray(selected?.plan?.tasks) ? selected.plan.tasks : [];
+  const posts = Array.isArray(selected?.posts) ? selected.posts : [];
+  const doneSenders = new Set(
+    posts
+      .filter((p) => /\b(done|passed|verified|complete|completed)\b/i.test(p.text || "") && p.from !== "coordinator")
+      .map((p) => p.from),
+  );
+
+  let steps;
+  if (tasks.length) {
+    steps = tasks.map((t, i) => {
+      if (typeof t === "string") {
+        return { id: `step-${i}`, title: t, owner: null, status: "pending" };
+      }
+      const owner = t.owner || t.member || t.worker || null;
+      const member = owner ? workerNodes.find((w) => w.name === owner.replace(/^@/, "")) : null;
+      let status = t.status || "pending";
+      if (!t.status && member) {
+        if (member.status === "rate_limited" || member.status === "blocked") status = "blocked";
+        else if (member.status === "working") status = "working";
+        else if (doneSenders.has(member.name)) status = "done";
+      }
+      return {
+        id: t.id || `step-${i}`,
+        title: t.title || t.name || t.goal || `Step ${i + 1}`,
+        owner: owner ? owner.replace(/^@/, "") : null,
+        status,
+      };
+    });
+  } else {
+    steps = workerNodes.map((w) => ({
+      id: `worker-${w.name}`,
+      title: `${w.displayName} (${w.role})`,
+      owner: w.name,
+      status: w.status === "rate_limited" || w.status === "blocked"
+        ? "blocked"
+        : w.status === "working"
+          ? "working"
+          : doneSenders.has(w.name) || w.status === "done"
+            ? "done"
+            : "pending",
+    }));
+  }
+
+  const totalCount = steps.length;
+  const doneCount = steps.filter((s) => s.status === "done").length;
+  const workingCount = steps.filter((s) => s.status === "working").length;
+  const pct = totalCount === 0 ? 0 : Math.round(((doneCount + workingCount * 0.35) / totalCount) * 100);
+  return { steps, doneCount, totalCount, workingCount, pct: Math.min(100, pct) };
+}
+
+/** Builds orthogonal Manhattan routing wires (horizontal/vertical div segments) between placed Studio bays. */
+export function deriveRoutingWires(selected, allNodes, mode = "live") {
+  const posts = Array.isArray(selected?.posts) ? selected.posts : [];
+  const byName = new Map(allNodes.map((n) => [n.name, n]));
+  const coord = byName.get("coordinator");
+  const hops = [];
+
+  if (mode === "brief") {
+    for (const n of allNodes) {
+      if (n.isCoordinator || !n.bay || !coord?.bay) continue;
+      hops.push({ seq: null, from: "coordinator", to: n.name, color: "#f59e0b", label: "brief" });
+    }
+  } else {
+    const relevant = [...posts].reverse().filter((p) => p && p.kind !== "killed" && p.kind !== "stall");
+    for (const p of relevant) {
+      const targets = Array.isArray(p.to) ? p.to : [];
+      for (const target of targets) {
+        if (target === p.from) continue;
+        if (mode === "talk" && p.from === "coordinator" && targets.length > 1) continue;
+        const a = byName.get(p.from);
+        const b = byName.get(target);
+        if (!a?.bay || !b?.bay) continue;
+        const color = p.from === "coordinator" ? "#f59e0b" : a.providerMeta?.color || "#60a5fa";
+        hops.push({ seq: p.seq, from: p.from, to: target, color, label: `#${p.seq}` });
+        if (hops.length >= (mode === "talk" ? 3 : 2)) break;
+      }
+      if (hops.length >= (mode === "talk" ? 3 : 2)) break;
+    }
+  }
+
+  const wires = [];
+  hops.forEach((hop, idx) => {
+    const a = byName.get(hop.from);
+    const b = byName.get(hop.to);
+    if (!a?.bay || !b?.bay) return;
+    const x1 = a.bay.x + 14;
+    const y1 = a.bay.y + 38;
+    const x2 = b.bay.x + 14;
+    const y2 = b.bay.y + 38;
+    const midY = Math.round(162 + idx * 7);
+    const segments = [
+      // vertical from source to bus lane
+      { left: x1, top: Math.min(y1, midY), width: 2, height: Math.max(2, Math.abs(midY - y1)) },
+      // horizontal along bus lane
+      { left: Math.min(x1, x2), top: midY, width: Math.max(2, Math.abs(x2 - x1) + 2), height: 2 },
+      // vertical from bus lane to target
+      { left: x2, top: Math.min(y2, midY), width: 2, height: Math.max(2, Math.abs(midY - y2)) },
+    ];
+    wires.push({
+      id: `wire-${idx}-${hop.from}-${hop.to}`,
+      ...hop,
+      segments,
+      badge: { left: Math.round((x1 + x2) / 2) - 14, top: midY - 9, text: hop.label },
+    });
+  });
+  return wires;
+}
+
+export function classifyPost(post) {
+  const kind = post?.kind || "message";
+  const text = String(post?.text || "");
+  if (kind === "switched") return { tag: "switched", color: "#60a5fa" };
+  if (kind === "rate_limit") return { tag: "quota", color: "#f87171" };
+  if (kind === "stall") return { tag: "stall", color: "#fbbf24" };
+  if (kind === "brief") return { tag: "brief", color: "#a78bfa" };
+  if (kind === "killed") return { tag: "killed", color: "#71717a" };
+  if (/\b(done|passed|verified|complete)\b/i.test(text)) return { tag: "done", color: "#34d399" };
+  if (/\b(blocked|error|failed)\b/i.test(text)) return { tag: "blocked", color: "#fbbf24" };
+  return { tag: "post", color: "#94a3b8" };
+}
+
+export function filterBoardPosts(posts = [], filter = "all", now = Date.now()) {
+  const list = Array.isArray(posts) ? posts : [];
+  const filtered = filter === "all"
+    ? list
+    : list.filter((p) => p.from === filter || (Array.isArray(p.to) && p.to.includes(filter)));
+  return [...filtered].reverse().slice(0, 60).map((p) => {
+    const cls = classifyPost(p);
+    const body = String(p.text || "").replace(/\s+/g, " ").trim();
+    return {
+      seq: p.seq,
+      from: p.from || "coordinator",
+      to: Array.isArray(p.to) ? p.to : [],
+      text: body,
+      summary: body.length > 160 ? `${body.slice(0, 159).trimEnd()}…` : body,
+      age: formatRelativeAge(p.ts, now),
+      tag: cls.tag,
+      tagColor: cls.color,
+      kind: p.kind || "message",
+    };
+  });
+}
+
+/** Master pure state builder consumed by SwarmStudio.render(cx). */
+export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
+  const availableProviders = Array.isArray(snapshot?.availableProviders) ? snapshot.availableProviders : [];
+  const defaultFailoverOrder = snapshot?.defaultFailoverOrder ?? null;
+  const swarms = Array.isArray(snapshot?.swarms) ? snapshot.swarms : [];
+  const selected = snapshot?.selected ?? null;
+
+  if (!selected) {
+    return {
+      empty: true,
+      swarms,
+      availableProviders,
+      title: "Swarm Studio",
+      readOnly: false,
+      source: null,
+      coordinator: null,
+      workers: [],
+      allNodes: [],
+      emptyBays: STUDIO_BAYS.workers,
+      overflowCount: 0,
+      progress: { steps: [], doneCount: 0, totalCount: 0, workingCount: 0, pct: 0 },
+      wires: [],
+      posts: [],
+      focused: null,
+      alert: null,
+      stats: { active: 0, working: 0, rateLimited: 0, providers: [] },
+    };
+  }
+
+  const bays = assignBays(selected);
+  const progress = deriveProgress(selected, bays.workers);
+  const mode = ui.mode || "live";
+  const filter = ui.filter || "all";
+  const wires = deriveRoutingWires(selected, bays.allNodes, mode);
+  const posts = filterBoardPosts(selected.posts, filter, now);
+
+  const focusedName = ui.focusedMember || (filter !== "all" ? filter : null) || bays.workers[0]?.name || "coordinator";
+  const focusedNode = bays.allNodes.find((n) => n.name === focusedName) || bays.coordinator;
+  const fallbackProvider = focusedNode && !focusedNode.isCoordinator
+    ? pickNextProvider(focusedNode.provider, availableProviders, defaultFailoverOrder)
+    : null;
+
+  const focused = focusedNode ? {
+    ...focusedNode,
+    fallbackProvider,
+    canFocusChat: Boolean(focusedNode.terminal),
+    canSwitch: Boolean(!selected.readOnly && !focusedNode.isCoordinator && fallbackProvider),
+    canKill: Boolean(!selected.readOnly && !focusedNode.isCoordinator),
+  } : null;
+
+  const rateLimited = Array.isArray(selected.rateLimited) ? selected.rateLimited : [];
+  const failoverSuggestions = Array.isArray(selected.failoverSuggestions) ? selected.failoverSuggestions : [];
+  let alert = null;
+  if (rateLimited.length) {
+    const first = failoverSuggestions[0] || null;
+    alert = {
+      kind: "rate_limit",
+      text: `${rateLimited.map((w) => `@${w}`).join(", ")} hit provider quota.`,
+      actionLabel: first?.suggestedProvider ? `Failover to ${providerMeta(first.suggestedProvider).label}` : null,
+      actionTarget: first ? { name: first.name, provider: first.suggestedProvider } : null,
+    };
+  } else if (selected.stall?.stalled) {
+    alert = {
+      kind: "stall",
+      text: selected.stall.reason || "Swarm appears stalled.",
+      actionLabel: selected.readOnly ? null : "Nudge @all",
+      actionTarget: selected.readOnly ? null : { nudge: true },
+    };
+  }
+
+  const provSet = [];
+  for (const n of bays.allNodes) {
+    if (n.provider && !provSet.includes(n.provider)) provSet.push(n.provider);
+  }
+
+  return {
+    empty: false,
+    swarmId: selected.swarmId,
+    title: selected.plan?.title || selected.swarmId,
+    goal: selected.plan?.goal || null,
+    cwd: selected.plan?.cwd || null,
+    readOnly: Boolean(selected.readOnly),
+    source: selected.source || "herdr-swarm",
+    swarms,
+    availableProviders,
+    ...bays,
+    progress,
+    wires,
+    posts,
+    focused,
+    alert,
+    stats: {
+      active: bays.workers.length,
+      working: bays.workers.filter((w) => w.status === "working").length,
+      rateLimited: rateLimited.length,
+      providers: provSet.map(providerMeta),
+    },
+  };
+}

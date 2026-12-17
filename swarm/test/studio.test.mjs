@@ -1,0 +1,352 @@
+// Swarm Studio unit tests: pure view-state, index.json sync, native agy fallback, studio snapshot, and GPUI render invariants.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import module from "node:module";
+import {
+  assignBays,
+  buildStudioViewState,
+  deriveProgress,
+  deriveRoutingWires,
+  filterBoardPosts,
+  pickNextProvider,
+} from "../mod/view-state.js";
+import {
+  appendPost,
+  readNativeAgySwarms,
+  swarmIndexPath,
+  writeMembers,
+  writePlan,
+} from "../lib/store.mjs";
+import { createServer } from "../bin/herdr-swarm.mjs";
+
+function mkTmp(prefix = "swarm-studio-test-") {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+test("view-state places verifier on Verifier Bench, builders on Bays 1-3, and respects zero-agy failover", () => {
+  const snapshot = {
+    ok: true,
+    availableProviders: ["claude", "codex"],
+    defaultFailoverOrder: { claude: ["agy", "codex"], codex: ["claude", "agy"], agy: ["claude", "codex"] },
+    swarms: [{ swarmId: "auth-1", title: "Auth Refactor", activeCount: 3 }],
+    selected: {
+      swarmId: "auth-1",
+      source: "herdr-swarm",
+      readOnly: false,
+      plan: {
+        title: "Auth Refactor",
+        cwd: "/tmp/repo",
+        coordinator: { provider: "claude", terminal: "t1" },
+        tasks: [
+          { id: "t1", title: "Build OAuth endpoint", owner: "api", status: "done" },
+          { id: "t2", title: "Verify login flow", owner: "qa", status: "working" },
+        ],
+      },
+      members: {
+        api: { name: "api", role: "builder", provider: "codex", workspace: "worktree", terminal: "t2", chatId: "c-2", status: "waiting" },
+        ui: { name: "ui", role: "builder", provider: "claude", workspace: "worktree", terminal: "t3", chatId: "c-3", status: "working", rateLimit: { message: "quota reached" } },
+        qa: { name: "qa", role: "verifier", provider: "codex", workspace: "reviewer", terminal: "t4", chatId: "c-4", status: "working" },
+      },
+      posts: [
+        { seq: 1, ts: 1000, from: "coordinator", to: ["api", "ui"], text: "Start auth split", kind: "brief" },
+        { seq: 2, ts: 2000, from: "api", to: ["qa"], text: "Done OAuth route, @qa please verify", kind: "message" },
+      ],
+      stall: null,
+      rateLimited: ["ui"],
+      failoverSuggestions: [{ name: "ui", currentProvider: "claude", suggestedProvider: "codex" }],
+    },
+  };
+
+  const st = buildStudioViewState(snapshot, { mode: "live", filter: "all", focusedMember: "ui" }, 5000);
+  assert.equal(st.empty, false);
+  assert.equal(st.workers.find((w) => w.name === "qa")?.bay?.slot, "verifier");
+  assert.equal(st.workers.find((w) => w.name === "api")?.bay?.slot, "bay-1");
+  assert.equal(st.workers.find((w) => w.name === "ui")?.bay?.slot, "bay-2");
+  assert.equal(st.progress.doneCount, 1);
+  assert.equal(st.progress.totalCount, 2);
+  assert.ok(st.progress.pct >= 50 && st.progress.pct <= 70);
+  assert.equal(st.focused.name, "ui");
+  assert.equal(st.focused.fallbackProvider, "codex");
+  assert.equal(st.focused.canSwitch, true);
+  assert.equal(st.alert.kind, "rate_limit");
+  assert.match(st.alert.actionLabel, /Codex/);
+  assert.ok(st.wires.length >= 1);
+  assert.equal(st.wires[0].from, "api");
+  assert.equal(st.wires[0].to, "qa");
+
+  const briefWires = deriveRoutingWires(snapshot.selected, st.allNodes, "brief");
+  assert.equal(briefWires.length, 3);
+
+  const filtered = filterBoardPosts(snapshot.selected.posts, "qa", 5000);
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].seq, 2);
+  assert.equal(filtered[0].tag, "done");
+});
+
+test("view-state handles empty state and read-only native agy swarm cleanly", () => {
+  const empty = buildStudioViewState({ availableProviders: ["codex"], swarms: [], selected: null });
+  assert.equal(empty.empty, true);
+  assert.deepEqual(empty.availableProviders, ["codex"]);
+
+  const native = buildStudioViewState({
+    availableProviders: ["agy"],
+    swarms: [{ swarmId: "agy:abc", title: "Native Swarm", readOnly: true, source: "agy-native" }],
+    selected: {
+      swarmId: "agy:abc",
+      source: "agy-native",
+      readOnly: true,
+      plan: { title: "Native Swarm", coordinator: { provider: "agy" } },
+      members: { w1: { name: "w1", role: "worker", provider: "agy", status: "working" } },
+      posts: [],
+    },
+  });
+  assert.equal(native.readOnly, true);
+  assert.equal(native.focused.canSwitch, false);
+  assert.equal(native.focused.canKill, false);
+  assert.equal(pickNextProvider("agy", ["agy"]), null);
+});
+
+test("store syncIndex writes compact index.json and readNativeAgySwarms parses .system_generated/swarm", () => {
+  const tmp = mkTmp();
+  const brain = path.join(tmp, "brain");
+  try {
+    writePlan(tmp, "alpha-1", {
+      title: "Alpha",
+      cwd: "/tmp/proj",
+      coordinator: { provider: "claude", terminal: "t9" },
+      updatedAt: 1000,
+    });
+    writeMembers(tmp, "alpha-1", {
+      members: {
+        w1: { name: "w1", provider: "codex", status: "working", rateLimit: { message: "429" } },
+      },
+    });
+    appendPost(tmp, "alpha-1", { from: "w1", to: ["coordinator"], text: "Working on API" });
+
+    const idx = JSON.parse(fs.readFileSync(swarmIndexPath(tmp), "utf8"));
+    assert.equal(idx.swarms.length, 1);
+    assert.equal(idx.swarms[0].swarmId, "alpha-1");
+    assert.deepEqual(idx.swarms[0].providers, ["claude", "codex"]);
+    assert.equal(idx.swarms[0].rateLimitedCount, 1);
+
+    const nativeDir = path.join(brain, "conv-12345678", ".system_generated", "swarm");
+    fs.mkdirSync(nativeDir, { recursive: true });
+    fs.writeFileSync(path.join(nativeDir, "overview.json"), JSON.stringify({ title: "Agy Native", goal: "Ship UI" }));
+    fs.writeFileSync(path.join(nativeDir, "roster.json"), JSON.stringify({ members: [{ name: "builder-1", role: "builder", status: "working" }] }));
+    fs.writeFileSync(path.join(nativeDir, "board.jsonl"), `${JSON.stringify({ from: "builder-1", to: ["coordinator"], text: "Done" })}\n`);
+
+    const found = readNativeAgySwarms({ brainDir: brain });
+    assert.equal(found.length, 1);
+    assert.equal(found[0].readOnly, true);
+    assert.equal(found[0].title, "Agy Native");
+    assert.equal(found[0].members["builder-1"].provider, "agy");
+    assert.equal(found[0].posts.length, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("createServer().runStudioSnapshot returns combined live swarm + available providers without agy", async () => {
+  const tmp = mkTmp();
+  try {
+    const srv = createServer({
+      appHome: tmp,
+      exec: async (cmd, args) => {
+        if (cmd === "hc" && args[0] === "ls") return { code: 0, stdout: "[]", stderr: "" };
+        if (cmd === "which" && args[0] === "codex") return { code: 0, stdout: "/usr/local/bin/codex\n", stderr: "" };
+        if (cmd === "codex" && args[0] === "--version") return { code: 0, stdout: "codex 1.0", stderr: "" };
+        return { code: 127, stdout: "", stderr: "not found" };
+      },
+    });
+    const plan = await srv.callTool("swarm_plan", { title: "Zero Agy Swarm", cwd: "/tmp/zero" });
+    const snap = await srv.runStudioSnapshot({ cwd: "/tmp/zero" });
+    assert.equal(snap.ok, true);
+    assert.deepEqual(snap.availableProviders, ["codex"]);
+    assert.equal(snap.selected.swarmId, plan.swarmId);
+    assert.equal(snap.selected.readOnly, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforces single-use elements, and keeps render() pure", async () => {
+  const execCalls = [];
+  const openOverlays = [];
+  const renderedIds = new Set();
+
+  function makeEl(kind, initial = null) {
+    const node = { kind, id: null, text: initial, children: [], handlers: {}, consumed: false };
+    const proxy = new Proxy(node, {
+      get(target, prop) {
+        if (prop === "__node") return target;
+        if (prop === "id") return (v) => { target.id = v; renderedIds.add(v); return proxy; };
+        if (prop === "child") return (c) => {
+          if (c && c.__node) {
+            assert.equal(c.__node.consumed, false, `GPUI element reused twice (${c.__node.kind} ${c.__node.id || ""})`);
+            c.__node.consumed = true;
+          }
+          target.children.push(c);
+          return proxy;
+        };
+        if (prop === "children") return (arr) => {
+          for (const c of arr || []) {
+            if (c && c.__node) {
+              assert.equal(c.__node.consumed, false, `GPUI element reused twice (${c.__node.kind} ${c.__node.id || ""})`);
+              c.__node.consumed = true;
+            }
+            target.children.push(c);
+          }
+          return proxy;
+        };
+        if (prop === "when") return (cond, fn) => (cond ? fn(proxy) : proxy);
+        if (prop === "on_click") return (fn) => { target.handlers.click = fn; return proxy; };
+        if (prop === "hover" || prop === "on_size_change") return () => proxy;
+        return () => proxy;
+      },
+    });
+    return proxy;
+  }
+
+  let currentTheme = { background: "#111218", foreground: "#f4f4f5", muted: "#a1a1aa", border: "#2a2d3a" };
+  let notifyCount = 0;
+  let spawnCount = 0;
+
+  const gpuiKitSrc = `
+    export class View {}
+    export const div = () => globalThis.__testMakeEl("div");
+    export const image = (p) => globalThis.__testMakeEl("image", p);
+    export const svg = (p) => globalThis.__testMakeEl("svg", p);
+  `;
+  const gpuiBaseSrc = `
+    export const h_flex = () => globalThis.__testMakeEl("h_flex");
+    export const v_flex = () => globalThis.__testMakeEl("v_flex");
+    export const ScrollHandle = { new: () => ({}) };
+    export const InputState = {
+      new: (opts) => {
+        let val = "";
+        const listeners = {};
+        return {
+          value: () => val,
+          set_value: (v) => { val = String(v ?? ""); },
+          on: (ev, fn) => { listeners[ev] = fn; },
+          emit: (ev, cx) => listeners[ev]?.({}, cx),
+        };
+      },
+    };
+    export const Input = { new: () => globalThis.__testMakeEl("input") };
+  `;
+  const herdrSrc = `
+    export const appHome = () => "/tmp/herdr-test-home";
+    export const checking = () => false;
+    export const closeOverlay = () => {};
+    export const exec = async (cmd, args) => { globalThis.__testExecCalls.push([cmd, args]); return { code: 0, stdout: '{"ok":true}', stderr: "" }; };
+    export const focused = () => ({ terminal: "t1" });
+    export const nextCommand = () => null;
+    export const notify = () => {};
+    export const openOverlay = (o) => { globalThis.__testOverlays.push(o); return "ov-1"; };
+    export const run = () => {};
+    export const shared = () => null;
+    export const spaces = () => [{ id: "s1", active: true, folder: "/tmp/repo" }];
+    export const terminals = () => [{ address: "t2", labels: { "herdr-chat.chat": "c-2", "herdr-chat.provider": "codex" } }];
+    export const theme = () => globalThis.__testTheme;
+  `;
+
+  globalThis.__testMakeEl = makeEl;
+  globalThis.__testExecCalls = execCalls;
+  globalThis.__testOverlays = openOverlays;
+  globalThis.__testTheme = currentTheme;
+
+  const hooks = module.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "gpui-kit" || specifier === "gpui-base" || specifier === "herdr") {
+        return { url: `test-mock:${specifier}`, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url === "test-mock:gpui-kit") return { format: "module", source: gpuiKitSrc, shortCircuit: true };
+      if (url === "test-mock:gpui-base") return { format: "module", source: gpuiBaseSrc, shortCircuit: true };
+      if (url === "test-mock:herdr") return { format: "module", source: herdrSrc, shortCircuit: true };
+      return nextLoad(url, context);
+    },
+  });
+
+  try {
+    const { default: SwarmStudio } = await import(`../mod/main.js?t=${Date.now()}`);
+    const view = new SwarmStudio();
+    const cx = {
+      notify: () => { notifyCount += 1; },
+      spawn: (fn) => { spawnCount += 1; void fn(cx); },
+      timer: { every: () => {} },
+    };
+    view.init({}, cx);
+    // Reset counters after init's initial refresh
+    notifyCount = 0;
+    spawnCount = 0;
+
+    // Empty render (bare dark theme)
+    renderedIds.clear();
+    const emptyTree = view.render(cx);
+    assert.ok(emptyTree);
+    assert.equal(notifyCount, 0, "render() must never call cx.notify()");
+    assert.equal(spawnCount, 0, "render() must never call cx.spawn()");
+    assert.ok(renderedIds.has("swarm-empty"));
+
+    // Populated render (bare light theme)
+    globalThis.__testTheme = { background: "#ffffff", foreground: "#111111", muted: "#555555" };
+    view.snapshot = {
+      ok: true,
+      availableProviders: ["claude", "codex"],
+      swarms: [{ swarmId: "s-live", title: "Live Team", activeCount: 1 }],
+      selected: {
+        swarmId: "s-live",
+        source: "herdr-swarm",
+        readOnly: false,
+        plan: { title: "Live Team", coordinator: { provider: "claude", terminal: "t1" } },
+        members: { w1: { name: "w1", role: "builder", provider: "codex", workspace: "worktree", terminal: "t2", chatId: "c-2", status: "working" } },
+        posts: [{ seq: 1, ts: Date.now(), from: "coordinator", to: ["w1"], text: "Build studio" }],
+        stall: null,
+        rateLimited: [],
+        failoverSuggestions: [],
+      },
+    };
+    renderedIds.clear();
+    const liveTree = view.render(cx);
+    assert.ok(liveTree);
+    assert.equal(notifyCount, 0);
+    assert.equal(spawnCount, 0);
+    assert.ok(renderedIds.has("studio-stage"));
+    assert.ok(renderedIds.has("bay-w1"));
+    assert.ok(renderedIds.has("focused-worker-bar"));
+    assert.ok(renderedIds.has("swarm-composer"));
+
+    // Graph mode render
+    view.viewMode = "graph";
+    renderedIds.clear();
+    view.render(cx);
+    assert.ok(renderedIds.has("graph-stage"));
+    assert.ok(renderedIds.has("gnode-w1"));
+
+    // Open Chat action opens clickable herdr-chat dialog
+    view.openMemberChat({ terminal: "t2", chatId: "c-2", provider: "codex" });
+    assert.equal(openOverlays.length, 1);
+    assert.equal(openOverlays[0].mod, "chat");
+    assert.equal(openOverlays[0].props.chat, "c-2");
+
+    // Send board post dispatches swarm_post
+    execCalls.length = 0;
+    view.composerInput.set_value("hello team");
+    view.sendBoardPost(cx);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(execCalls.some(([, args]) => args[0] === "call" && args[1] === "swarm_post"));
+  } finally {
+    hooks.deregister();
+    delete globalThis.__testMakeEl;
+    delete globalThis.__testExecCalls;
+    delete globalThis.__testOverlays;
+    delete globalThis.__testTheme;
+  }
+});

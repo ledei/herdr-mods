@@ -1,0 +1,40 @@
+---
+name: team
+description: Coordinate a cross-provider Swarm of live clickable Herdr sub-agent chats across Claude Code, Antigravity (agy), and Codex over the herdr-swarm MCP and hc.
+---
+
+# Team Swarm (`/team`)
+
+Run a multi-agent Swarm from **Claude Code**, **Antigravity (`agy`)**, or **Codex** where every worker runs as a real clickable chat tab in Herdr, sleeps at 0 tokens when idle, and wakes via `hc send` when `@mentioned` on the shared board.
+
+## Coordinator workflow
+
+Stay in orchestration mode when running a team: plan, spawn workers, review diffs/proofs, and merge. Do not implement slices directly unless fixing integration glue after workers report back.
+
+1. **Inspect models & quotas (`swarm_models`):**
+   Call `swarm_models` to check which providers (`claude`, `agy`, `codex`) are installed on this machine and see recommended models. Works cleanly even if `agy` is not installed.
+2. **Create the board (`swarm_plan`):**
+   Call `swarm_plan` with `title`, `goal_line`, `cwd`, and optional `failover` (e.g. `["claude", "codex"]`) + `auto_failover: true` so workers automatically roll over on quota exhaustion. Save the returned `swarmId`.
+3. **Spawn isolated workers (`swarm_add`):**
+   - Omit `provider` (or pass `provider: "auto"`) to pick from installed providers automatically, or pin `claude` / `agy` / `codex`.
+   - Pick **isolated git worktrees** (`workspace: "worktree"`) for any worker editing files so concurrent edits never collide.
+   - Pick `workspace: "reviewer"` (role `verifier` or `reviewer`) for a **different model/provider** from the authors to run tests and inspect diffs adversarially.
+   - Pass explicit ownership, forbidden paths, log path (`logs/<name>.log`), and definition of done in `brief`.
+   - Cap concurrent workers at `<= 5` (`memory_pressure` guard blocks spawning below 25% free RAM unless overridden).
+   - For heavy Gemini-only fan-out inside a single worktree, spawn one `agy` worker with `nested_swarm: true` so `/swarm ` sits at index 0 of its brief.
+4. **Wait event-driven & fail over seamlessly (`swarm_switch`):**
+   - After dispatching workers, end your turn (or `hc wait --children any` if needed) rather than polling `swarm_read` in a loop.
+   - Idle workers consume **0 tokens** and wake via `hc send` whenever anyone posts `@name`, `@all`, `@coordinator`, or `@group` (prefix matching `group-1`, `group-2`) with `swarm_post`.
+   - If a worker or provider hits rate limits / token exhaustion (or if you need to move workers mid-run), call `swarm_switch(swarm_id, name, provider="claude"|"auto")` (supports single name, group prefix, or `"all"` with `only_provider`). Workers switch **in-place** in the same clickable Herdr tab and worktree with full redacted context handoff and `Continue.`.
+   - If `auto_failover: true` was set in `swarm_plan`, the watchdog runs `swarm_switch` automatically when a worker hits `rateLimit`.
+5. **Verify, merge, and clean up (`swarm_read` -> merge -> `swarm_kill`):**
+   - When workers post `@coordinator` with `TOUCHED:` paths and proof output, inspect diffs/logs and ensure `@verifier` signed off.
+   - Merge clean worktree branches one at a time in the main repo and re-run final gates.
+   - Call `swarm_kill(swarm_id, name="all")` to terminate terminals and remove clean merged worktrees (`swarm_kill` refuses if dirty files or unmerged commits remain unless `force: true`).
+
+## Worker contract
+
+When your prompt starts with `<swarm id="..." member="..." ...>`:
+- Stay strictly inside your assigned workspace (`worktree`: only your worktree; `split`: only your allowlist; `reviewer`: read-only checks).
+- Write noisy build/test logs to the log file named in your brief and post only `TOUCHED:` files, a concise summary, and proof commands via `swarm_post`.
+- `@mention` teammates (such as `@verifier` or `@coordinator`) directly on the board via `swarm_post` instead of waiting silently.

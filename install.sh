@@ -3,7 +3,7 @@
 set -eu
 
 repo=$(cd "$(dirname "$0")" && pwd)
-usage() { echo "usage: ./install.sh [--connect-agents|--no-connect] <mod> [--home DIR]   (mods: $(cd "$repo" && ls -d */mod 2>/dev/null | sed 's,/mod$,,' | tr '\n' ' ')panel chat)" >&2; exit 2; }
+usage() { echo "usage: ./install.sh [--connect-agents|--no-connect] <mod> [--home DIR]   (mods: $(cd "$repo" && ls -d */mod 2>/dev/null | sed 's,/mod$,,' | tr '\n' ' ')panel chat swarm)" >&2; exit 2; }
 fail() { echo "install.sh: $*" >&2; exit 1; }
 
 name=""
@@ -31,7 +31,7 @@ if [ "$name" = chat ] || [ "$name" = herdr-chat ]; then
   fi
 fi
 src="$repo/$name"
-[ -d "$src/mod" ] || [ "$name" = panel ] || fail "no mod named '$name' in $repo"
+[ -d "$src/mod" ] || [ "$name" = panel ] || [ "$name" = swarm ] || fail "no mod named '$name' in $repo"
 
 if [ -d "$src/helper" ]; then
   [ "$(uname -s)" = Darwin ] || fail "$name needs macOS."
@@ -171,9 +171,35 @@ if [ "$name" = handoff ]; then
   done
 fi
 
+# Cross-provider Swarm MCP server + CLI + /team skill (without touching panel mods).
+if [ "$name" = swarm ]; then
+  node=$(command -v node || true)
+  [ -n "$node" ] && "$node" -e 'process.exit(+process.versions.node.split(".")[0] >= 20 ? 0 : 1)' ||
+    fail "Node 20 or later is required to install swarm."
+  mkdir -p "$home/bin/swarm/bin" "$home/bin/swarm/lib"
+  rm -f "$home/bin/swarm/herdr-swarm.mjs"
+  cp "$src/bin/herdr-swarm.mjs" "$home/bin/swarm/bin/herdr-swarm.mjs"
+  cp "$src/lib/store.mjs" "$home/bin/swarm/lib/store.mjs"
+  printf '#!/bin/sh\n# Installed by herdr-mods install.sh: cross-provider Swarm MCP + CLI.\nHERDR_APP_HOME="${HERDR_APP_HOME:-%s}" exec "%s" "$(dirname "$0")/swarm/bin/herdr-swarm.mjs" "$@"\n' "$home" "$node" > "$home/bin/.herdr-swarm.new"
+  chmod 755 "$home/bin/.herdr-swarm.new"
+  mv -f "$home/bin/.herdr-swarm.new" "$home/bin/herdr-swarm"
+  echo "Installed swarm MCP + CLI: $home/bin/herdr-swarm (Node: $node)"
+
+  if [ -z "${HERDR_SKIP_SKILLS:-}" ] && [ "$home" = "$HOME/.config/herdr-app" ] && [ -f "$src/skill/team/SKILL.md" ]; then
+    mkdir -p "$HOME/.agents/skills/team"
+    cp "$src/skill/team/SKILL.md" "$HOME/.agents/skills/team/SKILL.md"
+    for target_skills in "$HOME/.claude/skills" "$HOME/.codex/skills"; do
+      if [ -d "$target_skills" ] && [ ! -d "$target_skills/team" -o -L "$target_skills/team" ]; then
+        ln -sfn ../../.agents/skills/team "$target_skills/team"
+      fi
+    done
+    echo "Installed /team skill in ~/.agents/skills/team (and linked for Claude/Codex)"
+  fi
+fi
+
 # Bidirectional opt-in agent MCP/hook wiring (--connect-agents or interactive TTY 'y'; --no-connect/non-TTY skips).
 case "$name" in
-  browser|ios-sim|atelier|handoff)
+  browser|ios-sim|atelier|handoff|swarm)
     if [ -f "$repo/handoff/bin/setup-agents.mjs" ]; then
       do_connect=no
       if [ "$connect" = yes ]; then
@@ -196,5 +222,6 @@ case "$name" in
 esac
 
 echo "Done. Restart Herdr (or reload its mods), then see $name/README.md for how to open and use it."
+if [ "$name" = swarm ]; then exit 0; fi
 # Every mod lives in the side panel of your own layout: install or update the panel too.
 "$repo/install.sh" panel --home "$home"

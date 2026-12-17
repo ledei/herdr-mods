@@ -10,6 +10,7 @@ export const PANELS = [
   { id: "browser", label: "Browser", icon: "mods/browser/globe.svg", mod: "browser", multi: true },
   { id: "atelier", label: "Atelier", icon: "mods/atelier/atelier.svg", mod: "atelier", multi: true },
   { id: "simulator", label: "Simulator", icon: "mods/ios-sim/phone.svg", mod: "ios-sim" },
+  { id: "swarm", label: "Swarm", icon: "mods/swarm/swarm.svg", mod: "swarm" },
 ];
 
 export const MAX_BROWSER_TABS = 9;

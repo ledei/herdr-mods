@@ -13,7 +13,7 @@ const DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(DIR, '..', '..');
 const ATELIER_MCP = path.join(REPO, 'atelier', 'bin', 'atelier-mcp.mjs');
 const AGY_PREINV_HOOK = path.join(DIR, 'agy-preinvocation-hook.mjs');
-const HERDR_SERVERS = ['atelier', 'herdr-browser', 'herdr-simulator'];
+const HERDR_SERVERS = ['atelier', 'herdr-browser', 'herdr-simulator', 'herdr-swarm'];
 const VALID_TARGETS = ['claude', 'codex', 'agy'];
 const TRANSLOCATED_POO_RE = /\/AppTranslocation\/.*\/Poo\.app\/.*\/poo$/;
 
@@ -319,6 +319,10 @@ function runCli() {
     },
     'herdr-simulator': {
       command: path.join(appHome, 'bin', 'herdr-simulator'),
+      args: ['mcp'],
+    },
+    'herdr-swarm': {
+      command: path.join(appHome, 'bin', 'herdr-swarm'),
       args: ['mcp'],
     },
   };

@@ -18,6 +18,7 @@ import type { RolloutPlan } from "./rollout.ts";
 import type { TokenUsage } from "./map.ts";
 import { stripAnsi } from "../../ansi.ts";
 import { AgentError } from "../types.ts";
+import { isRateLimitMessage, parseResetDurationMs } from "../quota.ts";
 import { CODEX_TOOLS } from "./tools.ts";
 import { mcpFailureNotice } from "../mcp.ts";
 import { agentEnv } from "../env.ts";
@@ -86,7 +87,7 @@ function isCodexRateLimit(err: Rec | undefined, msg: string): boolean {
     : err?.codexErrorInfo && typeof err.codexErrorInfo === "object"
       ? JSON.stringify(err.codexErrorInfo)
       : "";
-  return /usageLimitExceeded|usage_limit|rate.?limit|429|too many requests|quota/i.test(`${info} ${msg}`);
+  return /usageLimitExceeded/i.test(info) || isRateLimitMessage(`${info} ${msg}`);
 }
 
 /** A rate-limit window's length as the chat shows it: "5h", "week", "3d". */
@@ -529,7 +530,8 @@ export class CodexAdapter implements ProviderAdapter {
         const details = str(p.error?.additionalDetails);
         const full = details ? `${msg} (${details})` : msg;
         if (isCodexRateLimit(p.error, full)) {
-          this.emit({ type: "rate_limit", provider: "codex", message: full });
+          const resetAt = parseResetDurationMs(full);
+          this.emit({ type: "rate_limit", provider: "codex", ...(resetAt !== null ? { resetAt } : {}), message: full });
         }
         if (p.willRetry) {
           this.retryAttempt++;
@@ -678,7 +680,8 @@ export class CodexAdapter implements ProviderAdapter {
     if (status === "failed") {
       const failMsg = str(turn.error?.message) ?? "";
       if (isCodexRateLimit(turn.error, failMsg)) {
-        this.emit({ type: "rate_limit", provider: "codex", message: failMsg || "Codex usage limit exceeded" });
+        const resetAt = parseResetDurationMs(failMsg);
+        this.emit({ type: "rate_limit", provider: "codex", ...(resetAt !== null ? { resetAt } : {}), message: failMsg || "Codex usage limit exceeded" });
       }
       this.endRetry(false, str(turn.error?.message));
     } else this.endRetry(true);

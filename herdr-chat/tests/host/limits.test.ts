@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { idle } from "./harness.ts";
 import { startClaude } from "../fake-claude/host.ts";
 import { codexHost } from "../fake-codex/host.ts";
+import { isRateLimitMessage, parseResetDurationMs } from "../../host/providers/quota.ts";
 
 const RESET_5H = 1796040000; // epoch seconds, as both CLIs send them
 const RESET_WEEK = 1796061600;
@@ -132,4 +133,14 @@ test("codex: account/rateLimits/updated becomes state.limits, its windows named 
   } finally {
     await h.stop();
   }
+});
+
+test("quota helper: detects Individual quota reached and parses reset duration", () => {
+  const t0 = 1_797_500_000_000;
+  assert.equal(isRateLimitMessage("Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 39m1s."), true);
+  assert.equal(isRateLimitMessage("RESOURCE_EXHAUSTED: try again in 5m 39s"), true);
+  assert.equal(isRateLimitMessage("Regular syntax error"), false);
+  assert.equal(parseResetDurationMs("Individual quota reached. Resets in 39m1s.", t0), t0 + (39 * 60 + 1) * 1000);
+  assert.equal(parseResetDurationMs("Resets in 5m39s.", t0), t0 + (5 * 60 + 39) * 1000);
+  assert.equal(parseResetDurationMs("No reset timestamp"), null);
 });

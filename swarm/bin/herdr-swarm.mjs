@@ -1,0 +1,1487 @@
+#!/usr/bin/env node
+// herdr-swarm: cross-provider Swarm MCP server and CLI over hc + herdr-chat-subagent.
+// Lets Claude Code, Antigravity (agy), and Codex orchestrate and collaborate on one shared disk board.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_FAILOVER_ORDER,
+  VALID_PROVIDERS,
+  VALID_WORKSPACES,
+  appendPost,
+  assertValidSwarmId,
+  buildSubagentLaunch,
+  buildWorkerBrief,
+  bypassModeFor,
+  defaultAppHome,
+  diagnoseStall,
+  generateSwarmId,
+  listSwarms,
+  parseAgyModels,
+  parseMemoryPressure,
+  parseMentions,
+  pickFallbackProvider,
+  readJson,
+  readMembers,
+  readNativeAgySwarms,
+  readPlan,
+  readPosts,
+  resolveSwitchTargets,
+  stripAt,
+  swarmPaths,
+  validateName,
+  writeMembers,
+  writePlan,
+} from '../lib/store.mjs';
+
+const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
+const INSTRUCTIONS =
+  'Cross-provider Swarm orchestrator over Herdr hc terminals. ' +
+  'Every worker runs as a clickable herdr-chat sub-agent terminal; workers sleep at 0 tokens when idle and wake via hc send when @mentioned on the board. ' +
+  'Works with any mix of Claude Code, Antigravity (agy), and Codex (none required). ' +
+  'Use swarm_models -> swarm_plan -> swarm_add -> swarm_post / swarm_read -> swarm_switch (on quota/rate limit) -> swarm_kill. ' +
+  'Prefer isolated worktrees for writers and an adversarial verifier on a different model/provider.';
+
+function defaultExec(file, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      file,
+      args,
+      {
+        cwd: opts.cwd,
+        env: opts.env,
+        timeout: opts.timeout ?? 30000,
+        maxBuffer: 16 << 20,
+      },
+      (err, stdout, stderr) => {
+        const res = {
+          code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
+          stdout: String(stdout ?? ''),
+          stderr: String(stderr ?? ''),
+        };
+        if (!err || opts.allowFail) return resolve(res);
+        const tail = String(stderr || stdout || err.message).trim().split('\n').at(-1);
+        const wrapped = new Error(`${path.basename(file)} ${args[0] ?? ''} failed: ${tail}`);
+        wrapped.code = res.code;
+        wrapped.stdout = res.stdout;
+        wrapped.stderr = res.stderr;
+        reject(wrapped);
+      },
+    );
+  });
+}
+
+function parseJsonSafe(text) {
+  try {
+    return JSON.parse(String(text ?? '').trim());
+  } catch {
+    return null;
+  }
+}
+
+export function createServer({
+  appHome = defaultAppHome(),
+  exec = defaultExec,
+  env = process.env,
+  platform = process.platform,
+  watchdogMs = 180_000,
+  now = () => Date.now(),
+} = {}) {
+  const watchedSwarms = new Map(); // swarmId -> { lastAlertSeq: number, rateLimitAlerted: Map<string, string> }
+  let watchdogTimer = null;
+
+  const chatStateDir = () => path.join(appHome, 'data', 'herdr-chat');
+
+  function resolveSubagentBin() {
+    if (env.HERDR_CHAT_SUBAGENT && fs.existsSync(env.HERDR_CHAT_SUBAGENT)) return env.HERDR_CHAT_SUBAGENT;
+    const cfg = readJson(path.join(appHome, 'mods', 'chat', 'config.json'), null);
+    if (cfg?.host) {
+      const sibling = path.join(path.dirname(cfg.host), 'herdr-chat-subagent');
+      if (fs.existsSync(sibling)) return sibling;
+    }
+    for (const candidate of [
+      path.join(os.homedir(), 'dev', 'herdr-chat', 'bin', 'herdr-chat-subagent'),
+      path.join(os.homedir(), 'dev', 'herdr-mods', 'herdr-chat', 'bin', 'herdr-chat-subagent'),
+    ]) {
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    return 'herdr-chat-subagent';
+  }
+
+  function resolveHostBin() {
+    if (env.HERDR_CHAT_HOST && fs.existsSync(env.HERDR_CHAT_HOST)) return env.HERDR_CHAT_HOST;
+    const cfg = readJson(path.join(appHome, 'mods', 'chat', 'config.json'), null);
+    if (cfg?.host && fs.existsSync(cfg.host)) return cfg.host;
+    for (const candidate of [
+      path.join(os.homedir(), 'dev', 'herdr-chat', 'bin', 'herdr-chat-host'),
+      path.join(os.homedir(), 'dev', 'herdr-mods', 'herdr-chat', 'bin', 'herdr-chat-host'),
+    ]) {
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    return 'herdr-chat-host';
+  }
+
+  async function detectAvailableProviders() {
+    const cfg = readJson(path.join(appHome, 'mods', 'chat', 'config.json'), null);
+    const providers = {};
+    for (const p of ['claude', 'agy', 'codex']) {
+      if (typeof cfg?.[p] === 'string' && cfg[p] && fs.existsSync(cfg[p])) {
+        providers[p] = { available: true, command: cfg[p] };
+        continue;
+      }
+      try {
+        const r = await exec('which', [p], { timeout: 3000, allowFail: true });
+        const cmd = r.code === 0 ? r.stdout.trim().split('\n')[0]?.trim() : '';
+        providers[p] = cmd ? { available: true, command: cmd } : { available: false, command: null };
+      } catch {
+        providers[p] = { available: false, command: null };
+      }
+    }
+    return providers;
+  }
+
+  async function listHcTerminals() {
+    const r = await exec('hc', ['ls', '--all', '--json'], { timeout: 10000, allowFail: true });
+    if (r.code !== 0) return [];
+    const j = parseJsonSafe(r.stdout);
+    return Array.isArray(j?.terminals) ? j.terminals : Array.isArray(j) ? j : [];
+  }
+
+  async function getHcTerminal(addr) {
+    if (!addr) return null;
+    try {
+      const r = await exec('hc', ['get', addr, '--json'], { timeout: 5000, allowFail: true });
+      if (r.code !== 0) return null;
+      return parseJsonSafe(r.stdout);
+    } catch {
+      return null;
+    }
+  }
+
+  async function resolveWorkerChatId(m, live = null) {
+    if (m?.chatId) return m.chatId;
+    if (live?.labels?.['herdr-chat.chat']) return live.labels['herdr-chat.chat'];
+    if (!m?.terminal) return null;
+    const detail = await getHcTerminal(m.terminal);
+    return detail?.labels?.['herdr-chat.chat'] ?? null;
+  }
+
+  async function inspectWorkerRateLimit(m, live) {
+    const chatId = await resolveWorkerChatId(m, live);
+    if (!chatId || live?.status === 'working') return null;
+    try {
+      const r = await exec(
+        resolveHostBin(),
+        ['inspect', '--chat', chatId, '--state-dir', chatStateDir(), '--timeout', '3'],
+        { timeout: 4000, allowFail: true },
+      );
+      if (r.code !== 0) return null;
+      const parsed = parseJsonSafe(r.stdout);
+      return parsed?.state?.rateLimit ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  function liveMapFrom(terminals) {
+    const map = {};
+    for (const t of terminals) {
+      if (t?.address) map[t.address] = t;
+    }
+    return map;
+  }
+
+  function touchWatchdog(swarmId) {
+    if (!watchedSwarms.has(swarmId)) watchedSwarms.set(swarmId, { lastAlertSeq: 0, rateLimitAlerted: new Map() });
+    if (watchdogTimer || watchdogMs <= 0) return;
+    watchdogTimer = setInterval(() => {
+      runWatchdogTick().catch(() => {});
+    }, watchdogMs);
+    watchdogTimer.unref?.();
+  }
+
+  function stopWatchdogIfEmpty() {
+    if (watchedSwarms.size === 0 && watchdogTimer) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
+  }
+
+  async function runWatchdogTick() {
+    if (!watchedSwarms.size) {
+      stopWatchdogIfEmpty();
+      return [];
+    }
+    const terminals = await listHcTerminals();
+    const liveMap = liveMapFrom(terminals);
+    const alerts = [];
+    for (const [swarmId, meta] of [...watchedSwarms.entries()]) {
+      const plan = readPlan(appHome, swarmId);
+      const membersData = readMembers(appHome, swarmId);
+      if (!membersData) {
+        watchedSwarms.delete(swarmId);
+        continue;
+      }
+      const activeEntries = Object.entries(membersData.members ?? {}).filter(([, m]) => m && m.status !== 'killed');
+      if (!activeEntries.length) {
+        watchedSwarms.delete(swarmId);
+        continue;
+      }
+
+      // Check idle/done/error workers for provider rate-limit / quota exhaustion
+      for (const [wName, m] of activeEntries) {
+        const live = m.terminal ? liveMap[m.terminal] : null;
+        const rl = await inspectWorkerRateLimit(m, live);
+        if (!rl) {
+          meta.rateLimitAlerted?.delete(wName);
+          continue;
+        }
+        const rlKey = `${m.provider}:${rl.message || 'rate-limited'}`;
+        if (meta.rateLimitAlerted?.get(wName) === rlKey) continue;
+
+        const providers = await detectAvailableProviders();
+        const availableProviders = ['claude', 'agy', 'codex'].filter((p) => providers[p]?.available);
+        const nextProvider = pickFallbackProvider({
+          currentProvider: m.provider,
+          availableProviders,
+          failover: m.fallbackProviders ?? plan?.failover ?? null,
+        });
+
+        let autoSwitched = null;
+        if (plan?.autoFailover && nextProvider) {
+          const sw = await runSwarmSwitch({
+            swarm_id: swarmId,
+            name: wName,
+            provider: nextProvider,
+            reason: rl.message || `${m.provider} quota reached`,
+            continue_now: true,
+          }).catch(() => null);
+          if (sw?.switched?.length) autoSwitched = sw.switched[0];
+        }
+
+        const freshMembers = readMembers(appHome, swarmId);
+        const coordTerm = (freshMembers ?? membersData).coordinator?.terminal;
+        const text = autoSwitched
+          ? `@coordinator [auto-failover] @${wName} hit ${autoSwitched.from} quota and seamlessly switched to ${autoSwitched.to} (same worktree & context, continuing now).`
+          : `@coordinator [rate-limit] @${wName} hit ${m.provider} quota (${rl.message || 'rate limited'}). Switch with swarm_switch(swarm_id="${swarmId}", name="${wName}", provider="${nextProvider || 'claude'}").`;
+
+        const entry = appendPost(appHome, swarmId, {
+          ts: now(),
+          from: 'watchdog',
+          to: ['coordinator'],
+          text,
+          channel: 'system',
+          kind: 'rate-limit',
+        });
+        meta.lastAlertSeq = Math.max(meta.lastAlertSeq || 0, entry.seq);
+        meta.rateLimitAlerted?.set(wName, rlKey);
+        let delivered = false;
+        if (coordTerm) {
+          const envelope = `<swarm id="${swarmId}" seq="#${entry.seq}" from="@watchdog" kind="rate-limit">\n${text}\n</swarm>`;
+          const r = await exec('hc', ['send', coordTerm, envelope], { timeout: 10000, allowFail: true });
+          delivered = r.code === 0;
+        }
+        alerts.push({
+          swarmId,
+          seq: entry.seq,
+          kind: 'rate-limit',
+          worker: wName,
+          delivered,
+          autoSwitched,
+          rateLimit: rl,
+        });
+      }
+
+      const freshMembers = readMembers(appHome, swarmId);
+      if (!freshMembers) continue;
+      const posts = readPosts(appHome, swarmId);
+      const latestSeq = posts.length ? Number(posts[posts.length - 1].seq) || 0 : 0;
+      const diag = diagnoseStall({
+        members: freshMembers.members,
+        liveMap,
+        posts,
+        coordinatorLastReadSeq: freshMembers.coordinator?.lastReadSeq ?? 0,
+      });
+      if (!diag || meta.lastAlertSeq >= latestSeq) continue;
+
+      const text = `@coordinator [stall] ${diag.reason}`;
+      const entry = appendPost(appHome, swarmId, {
+        ts: now(),
+        from: 'watchdog',
+        to: ['coordinator'],
+        text,
+        channel: 'system',
+        kind: 'stall',
+      });
+      meta.lastAlertSeq = entry.seq;
+      const coordTerm = freshMembers.coordinator?.terminal;
+      let delivered = false;
+      if (coordTerm) {
+        const envelope = `<swarm id="${swarmId}" seq="#${entry.seq}" from="@watchdog" kind="stall">\n${text}\n</swarm>`;
+        const r = await exec('hc', ['send', coordTerm, envelope], { timeout: 10000, allowFail: true });
+        delivered = r.code === 0;
+      }
+      alerts.push({ swarmId, seq: entry.seq, delivered, ...diag });
+    }
+    stopWatchdogIfEmpty();
+    return alerts;
+  }
+
+  async function runSwarmModels() {
+    const providers = await detectAvailableProviders();
+    let agyRes = { code: 1, stdout: '' };
+    try {
+      agyRes = await exec('agy', ['models'], { timeout: 10000, allowFail: true });
+    } catch {}
+    const agyModels = agyRes.code === 0 ? parseAgyModels(agyRes.stdout) : [];
+    const agyAvailable = (agyRes.code === 0 && agyModels.length > 0) || Boolean(providers.agy?.available);
+    if (agyAvailable) providers.agy = { ...providers.agy, available: true };
+    const availableProviders = ['claude', 'agy', 'codex'].filter((p) => providers[p]?.available);
+    const byId = new Set(agyModels.map((m) => m.id));
+    const pickFirst = (candidates) => candidates.find((id) => byId.has(id)) ?? null;
+    const coordAgy = pickFirst(['gemini-pro-orchestrator', 'gemini-4-carbon-high', 'gemini-4-neon-high']);
+    const workerAgy = pickFirst(['gemini-4-neon-high', 'gemini-4-hydrogen-high', 'gemini-4-neon-medium']);
+    const verifierAgy = pickFirst(['gemini-4-carbon-high', 'claude-opus-5-5-high']);
+    return {
+      agyAvailable,
+      availableProviders,
+      providers,
+      defaultFailover: DEFAULT_FAILOVER_ORDER,
+      agy: agyModels,
+      claude: [
+        { id: 'opus', displayName: 'Claude Opus (default)', provider: 'claude', tier: 'orchestrator' },
+        { id: 'sonnet', displayName: 'Claude Sonnet', provider: 'claude', tier: 'fast' },
+        { id: 'haiku', displayName: 'Claude Haiku', provider: 'claude', tier: 'lightweight' },
+      ],
+      codex: [
+        { id: 'default', displayName: 'Codex CLI default (--no-daemon)', provider: 'codex', tier: 'flagship' },
+      ],
+      recommendations: {
+        coordinator: {
+          ...(providers.claude?.available || agyAvailable ? { claude: 'opus' } : {}),
+          ...(providers.codex?.available && !providers.claude?.available ? { codex: 'default' } : {}),
+          agy: agyAvailable ? coordAgy : null,
+        },
+        workers: {
+          agy: agyAvailable ? workerAgy : null,
+          ...(providers.claude?.available || agyAvailable ? { claude: 'sonnet' } : {}),
+          ...(providers.codex?.available && !providers.claude?.available ? { codex: 'default' } : {}),
+        },
+        verifier: {
+          agy: agyAvailable ? verifierAgy : null,
+          ...(providers.claude?.available || agyAvailable ? { claude: 'opus' } : {}),
+          codex: 'default',
+        },
+      },
+    };
+  }
+
+  function runSwarmList(args) {
+    return {
+      swarms: listSwarms(appHome, {
+        cwd: args.cwd || null,
+        activeOnly: Boolean(args.active_only),
+      }),
+    };
+  }
+
+  function validateProviderList(list, fieldName) {
+    if (list === undefined || list === null) return null;
+    if (!Array.isArray(list)) throw new Error(`${fieldName} must be an array of providers (claude, agy, codex)`);
+    return list.map((raw) => {
+      const p = String(raw || '').trim();
+      if (!VALID_PROVIDERS.has(p)) {
+        throw new Error(`Invalid provider "${p}" in ${fieldName}: expected claude, agy, or codex`);
+      }
+      return p;
+    });
+  }
+
+  function runSwarmPlan(args) {
+    const swarmId = args.swarm_id ? assertValidSwarmId(args.swarm_id) : generateSwarmId(args.title);
+    const existingPlan = readPlan(appHome, swarmId);
+    const existingMembers = readMembers(appHome, swarmId);
+    const ts = now();
+    const resolvedCwd = args.cwd ? path.resolve(args.cwd) : existingPlan?.cwd || process.cwd();
+    const failover =
+      args.failover !== undefined ? validateProviderList(args.failover, 'failover') : (existingPlan?.failover ?? null);
+    const autoFailover =
+      args.auto_failover !== undefined
+        ? Boolean(args.auto_failover)
+        : (existingPlan?.autoFailover ?? Boolean(failover?.length));
+    const mergedTasks = {
+      ...(existingPlan?.tasks ?? {}),
+      ...(args.tasks && typeof args.tasks === 'object' ? args.tasks : {}),
+    };
+    const plan = {
+      id: swarmId,
+      title: String(args.title),
+      goal: {
+        title: String(args.title),
+        line: args.goal_line !== undefined ? String(args.goal_line) : existingPlan?.goal?.line || '',
+      },
+      tasks: mergedTasks,
+      threads: Array.isArray(args.threads) ? args.threads : existingPlan?.threads ?? [],
+      ...(failover ? { failover } : {}),
+      autoFailover,
+      cwd: resolvedCwd,
+      createdAt: existingPlan?.createdAt ?? ts,
+      updatedAt: ts,
+    };
+    const membersData = {
+      swarmId,
+      coordinator: {
+        name: 'coordinator',
+        terminal:
+          args.coordinator_terminal !== undefined
+            ? args.coordinator_terminal || null
+            : existingMembers?.coordinator?.terminal ?? env.HC_TERMINAL_ID ?? null,
+        provider:
+          args.coordinator_provider !== undefined
+            ? args.coordinator_provider || null
+            : existingMembers?.coordinator?.provider ?? null,
+        model:
+          args.coordinator_model !== undefined
+            ? args.coordinator_model || null
+            : existingMembers?.coordinator?.model ?? null,
+        lastReadSeq: existingMembers?.coordinator?.lastReadSeq ?? 0,
+      },
+      members: existingMembers?.members ?? {},
+    };
+    const paths = swarmPaths(appHome, swarmId);
+    fs.mkdirSync(paths.logsDir, { recursive: true, mode: 0o700 });
+    writePlan(appHome, swarmId, plan);
+    writeMembers(appHome, swarmId, membersData);
+    return {
+      swarmId,
+      path: paths.dir,
+      plan,
+      coordinator: membersData.coordinator,
+    };
+  }
+
+  async function runSwarmAdd(args) {
+    const swarmId = assertValidSwarmId(args.swarm_id);
+    const name = validateName(stripAt(args.name));
+    const plan = readPlan(appHome, swarmId);
+    const membersData = readMembers(appHome, swarmId);
+    if (!plan || !membersData) {
+      throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`);
+    }
+    const fallbackProviders = validateProviderList(args.fallback_providers, 'fallback_providers');
+    let provider = String(args.provider ?? 'auto').trim() || 'auto';
+    if (provider === 'auto') {
+      const providers = await detectAvailableProviders();
+      const availableProviders = ['claude', 'agy', 'codex'].filter((p) => providers[p]?.available);
+      const coordPref = membersData.coordinator?.provider;
+      let resolved = '';
+      if (coordPref && providers[coordPref]?.available) resolved = coordPref;
+      else if (Array.isArray(fallbackProviders)) resolved = fallbackProviders.find((p) => providers[p]?.available) ?? '';
+      else if (Array.isArray(plan.failover)) resolved = plan.failover.find((p) => providers[p]?.available) ?? '';
+      if (!resolved) resolved = availableProviders[0] ?? '';
+      if (!resolved) {
+        throw new Error('No installed provider found (probed claude, agy, codex). Pass provider explicitly or check CLI install.');
+      }
+      provider = resolved;
+    } else if (!VALID_PROVIDERS.has(provider)) {
+      throw new Error(`Unsupported provider "${provider}": expected auto, claude, agy, or codex`);
+    }
+    const workspace = args.workspace || 'worktree';
+    if (!VALID_WORKSPACES.has(workspace)) {
+      throw new Error(`Invalid workspace "${workspace}": expected worktree, split, reviewer, or inherit`);
+    }
+    const role = String(args.role || (workspace === 'reviewer' ? 'verifier' : 'worker')).trim() || 'worker';
+    const existingMember = membersData.members?.[name];
+    if (existingMember && existingMember.status !== 'killed') {
+      throw new Error(`Worker "@${name}" is already active in swarm "${swarmId}"`);
+    }
+
+    const maxWorkers = Number.isInteger(args.max_workers) && args.max_workers > 0 ? args.max_workers : 5;
+    const activeWorkers = Object.values(membersData.members ?? {}).filter((m) => m && m.status !== 'killed');
+    if (activeWorkers.length >= maxWorkers) {
+      throw new Error(`Active worker cap reached (${activeWorkers.length}/${maxWorkers}). Wait for or swarm_kill a worker, or pass a higher max_workers.`);
+    }
+
+    if (!args.ignore_memory_guard && platform === 'darwin') {
+      const mp = await exec('memory_pressure', [], { timeout: 5000, allowFail: true });
+      if (mp.code === 0) {
+        const freePct = parseMemoryPressure(mp.stdout);
+        if (freePct !== null && freePct < 25) {
+          throw new Error(`macOS memory_pressure free is ${freePct}% (< 25%). Wait before spawning or pass ignore_memory_guard: true.`);
+        }
+      }
+    }
+
+    const paths = swarmPaths(appHome, swarmId);
+    fs.mkdirSync(paths.logsDir, { recursive: true, mode: 0o700 });
+    const baseCwd = plan.cwd || process.cwd();
+    let targetCwd = baseCwd;
+    let worktreeInfo = null;
+
+    if (workspace === 'worktree') {
+      const top = await exec('git', ['-C', baseCwd, 'rev-parse', '--show-toplevel'], { timeout: 10000 });
+      const repoRoot = top.stdout.trim();
+      const head = await exec('git', ['-C', repoRoot, 'rev-parse', 'HEAD'], { timeout: 10000 });
+      const baseSha = head.stdout.trim();
+      const branch = await exec('git', ['-C', repoRoot, 'rev-parse', '--abbrev-ref', 'HEAD'], { timeout: 10000, allowFail: true });
+      const baseBranch = branch.code === 0 ? branch.stdout.trim() : null;
+      let wtBranch = `swarm/${swarmId}-${name}`;
+      const existsRef = await exec('git', ['-C', repoRoot, 'show-ref', '--verify', '--quiet', `refs/heads/${wtBranch}`], { allowFail: true });
+      if (existsRef.code === 0) {
+        wtBranch = `${wtBranch}-${now().toString(36).slice(-4)}`;
+      }
+      fs.mkdirSync(paths.worktreesDir, { recursive: true, mode: 0o700 });
+      let worktreePath = path.join(paths.worktreesDir, name);
+      if (fs.existsSync(worktreePath)) {
+        worktreePath = path.join(paths.worktreesDir, `${name}-${now().toString(36).slice(-4)}`);
+      }
+      await exec('git', ['-C', repoRoot, 'worktree', 'add', '-b', wtBranch, worktreePath, 'HEAD'], { timeout: 30000 });
+      targetCwd = worktreePath;
+      worktreeInfo = { worktreePath, branch: wtBranch, repoRoot, baseSha, baseBranch };
+    }
+
+    const launch = buildSubagentLaunch({
+      provider,
+      model: args.model || null,
+      bypass: Boolean(args.bypass),
+      subagentBin: resolveSubagentBin(),
+      cwd: targetCwd,
+    });
+
+    const hcArgs = [
+      'run',
+      '--bg',
+      '--json',
+      '--name',
+      name,
+      '--cwd',
+      targetCwd,
+      '--label',
+      `herdr-swarm=${swarmId}`,
+      '--label',
+      `herdr-swarm.role=${role}`,
+      '--label',
+      `herdr-swarm.member=${name}`,
+    ];
+    if (membersData.coordinator?.terminal) {
+      hcArgs.push('--parent', membersData.coordinator.terminal);
+    }
+    hcArgs.push('--', ...launch.argv);
+
+    let term = null;
+    let chatId = null;
+    try {
+      const runRes = await exec('hc', hcArgs, { timeout: 15000 });
+      const parsed = parseJsonSafe(runRes.stdout);
+      term = parsed?.address || parsed?.terminal || null;
+      if (!term) {
+        const terms = await listHcTerminals();
+        const hit = terms.find(
+          (t) =>
+            t?.state === 'live' &&
+            t?.labels?.['herdr-swarm'] === swarmId &&
+            t?.labels?.['herdr-swarm.member'] === name,
+        );
+        term = hit?.address ?? null;
+        chatId = hit?.labels?.['herdr-chat.chat'] ?? null;
+      }
+      if (!term) throw new Error(`hc run did not return a terminal address (stdout: ${runRes.stdout.trim()})`);
+
+      await exec('hc', ['wait', term, '--output', 'sub-agent chat', '--timeout', '30'], { timeout: 35000 });
+      if (!chatId) {
+        const detail = await getHcTerminal(term);
+        chatId = detail?.labels?.['herdr-chat.chat'] ?? null;
+      }
+      if (!chatId) {
+        const termsAfter = await listHcTerminals();
+        const selfTerm = termsAfter.find((t) => t?.address === term);
+        chatId = selfTerm?.labels?.['herdr-chat.chat'] ?? null;
+      }
+      if (launch.postReadyCommand) {
+        if (chatId) {
+          try {
+            await exec(
+              resolveHostBin(),
+              ['inspect', '--chat', chatId, '--state-dir', chatStateDir(), '--wait', 'phase=idle', '--timeout', '30'],
+              { timeout: 35000, allowFail: true },
+            );
+          } catch {}
+        }
+        await exec('hc', ['send', term, launch.postReadyCommand], { timeout: 10000 });
+      }
+    } catch (err) {
+      if (term) await exec('hc', ['kill', term], { allowFail: true });
+      if (worktreeInfo) {
+        await exec('git', ['-C', worktreeInfo.repoRoot, 'worktree', 'remove', '--force', worktreeInfo.worktreePath], { allowFail: true });
+        await exec('git', ['-C', worktreeInfo.repoRoot, 'branch', '-D', worktreeInfo.branch], { allowFail: true });
+      }
+      throw err;
+    }
+
+    const logPath = path.join(paths.logsDir, `${name}.log`);
+    const briefEnvelope = buildWorkerBrief({
+      swarmId,
+      name,
+      role,
+      workspace,
+      cwd: targetCwd,
+      allow: args.allow ?? [],
+      brief: String(args.brief),
+      coordinatorTerminal: membersData.coordinator?.terminal ?? null,
+      logPath,
+    });
+    const initialPrompt = args.nested_swarm && provider === 'agy' ? `/swarm ${briefEnvelope}` : briefEnvelope;
+
+    const entry = appendPost(appHome, swarmId, {
+      ts: now(),
+      from: 'coordinator',
+      to: [name],
+      text: `@${name} [${role}] ${String(args.brief)}`,
+      channel: 'brief',
+      kind: 'brief',
+    });
+
+    await exec('hc', ['send', term, initialPrompt], { timeout: 10000 });
+
+    const ts = now();
+    membersData.members[name] = {
+      name,
+      role,
+      provider,
+      model: args.model || null,
+      workspace,
+      bypass: Boolean(args.bypass),
+      fallbackProviders,
+      terminal: term,
+      chatId,
+      cwd: targetCwd,
+      worktreePath: worktreeInfo?.worktreePath ?? null,
+      branch: worktreeInfo?.branch ?? null,
+      repoRoot: worktreeInfo?.repoRoot ?? null,
+      baseSha: worktreeInfo?.baseSha ?? null,
+      baseBranch: worktreeInfo?.baseBranch ?? null,
+      status: 'working',
+      lastReadSeq: entry.seq,
+      addedAt: ts,
+      logPath,
+      switchHistory: [],
+    };
+    writeMembers(appHome, swarmId, membersData);
+
+    plan.tasks = { ...(plan.tasks ?? {}), [name]: String(args.brief).slice(0, 140) };
+    plan.updatedAt = ts;
+    writePlan(appHome, swarmId, plan);
+
+    touchWatchdog(swarmId);
+
+    return {
+      swarmId,
+      name,
+      role,
+      provider,
+      model: args.model || null,
+      workspace,
+      terminal: term,
+      chatId,
+      cwd: targetCwd,
+      worktreePath: worktreeInfo?.worktreePath ?? null,
+      branch: worktreeInfo?.branch ?? null,
+      logPath,
+      seq: entry.seq,
+    };
+  }
+
+  async function runSwarmPost(args) {
+    const swarmId = assertValidSwarmId(args.swarm_id);
+    const from = stripAt(args.from);
+    if (!from) throw new Error('swarm_post requires non-empty `from`');
+    if (from !== 'coordinator' && from !== 'watchdog') validateName(from);
+    const plan = readPlan(appHome, swarmId);
+    const membersData = readMembers(appHome, swarmId);
+    if (!plan || !membersData) {
+      throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`);
+    }
+
+    const mentions = parseMentions(args.text, membersData.members);
+    const entry = appendPost(appHome, swarmId, {
+      ts: now(),
+      from,
+      to: mentions,
+      text: String(args.text),
+      channel: args.channel || 'general',
+      kind: args.kind || 'message',
+      ...(args.screenshot ? { screenshot: args.screenshot } : {}),
+    });
+
+    let membersDirty = false;
+    if (from === 'coordinator' && membersData.coordinator) {
+      membersData.coordinator.lastReadSeq = Math.max(membersData.coordinator.lastReadSeq || 0, entry.seq);
+      membersDirty = true;
+    } else if (membersData.members?.[from]) {
+      membersData.members[from].lastReadSeq = Math.max(membersData.members[from].lastReadSeq || 0, entry.seq);
+      membersDirty = true;
+    }
+    if (membersDirty) writeMembers(appHome, swarmId, membersData);
+
+    plan.updatedAt = entry.ts;
+    writePlan(appHome, swarmId, plan);
+
+    const targets = mentions.filter((target) => target !== from);
+    const delivered = [];
+    const skipped = [];
+    const envelope = `<swarm id="${swarmId}" seq="#${entry.seq}" from="@${from}">\n${entry.text}\n</swarm>`;
+
+    for (const target of targets) {
+      const rec = target === 'coordinator' ? membersData.coordinator : membersData.members?.[target];
+      if (!rec || rec.status === 'killed') {
+        skipped.push({ target, reason: 'not active' });
+        continue;
+      }
+      if (!rec.terminal) {
+        skipped.push({ target, reason: 'no terminal address' });
+        continue;
+      }
+      const r = await exec('hc', ['send', rec.terminal, envelope], { timeout: 10000, allowFail: true });
+      if (r.code === 0) {
+        delivered.push({ target, terminal: rec.terminal });
+      } else {
+        skipped.push({ target, terminal: rec.terminal, reason: r.stderr.trim() || `exit ${r.code}` });
+      }
+    }
+
+    return {
+      swarmId,
+      seq: entry.seq,
+      from,
+      mentions,
+      delivered,
+      skipped,
+    };
+  }
+
+  async function runSwarmRead(args) {
+    const swarmId = assertValidSwarmId(args.swarm_id);
+    const plan = readPlan(appHome, swarmId);
+    const membersData = readMembers(appHome, swarmId);
+    if (!plan || !membersData) {
+      throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`);
+    }
+
+    const posts = readPosts(appHome, swarmId, {
+      since: args.since ?? 0,
+      seqs: args.seqs ?? null,
+      limit: args.limit ?? null,
+    });
+    const allPosts = readPosts(appHome, swarmId);
+    const latestSeq = allPosts.length ? Number(allPosts[allPosts.length - 1].seq) || 0 : 0;
+
+    const reader = stripAt(args.reader || 'coordinator');
+    if (reader === 'coordinator' && membersData.coordinator) {
+      if (latestSeq > (membersData.coordinator.lastReadSeq || 0)) {
+        membersData.coordinator.lastReadSeq = latestSeq;
+        writeMembers(appHome, swarmId, membersData);
+      }
+    } else if (reader && membersData.members?.[reader]) {
+      if (latestSeq > (membersData.members[reader].lastReadSeq || 0)) {
+        membersData.members[reader].lastReadSeq = latestSeq;
+        writeMembers(appHome, swarmId, membersData);
+      }
+    }
+
+    let membersStatus = null;
+    let stall = null;
+    if (args.status !== false) {
+      const terminals = await listHcTerminals();
+      const liveMap = liveMapFrom(terminals);
+      membersStatus = {};
+      const rateLimits = {};
+      let anyRateLimited = false;
+      for (const [name, m] of Object.entries(membersData.members ?? {})) {
+        const live = m.terminal ? liveMap[m.terminal] : null;
+        if (m && m.status !== 'killed') {
+          const rl = await inspectWorkerRateLimit(m, live);
+          if (rl) {
+            rateLimits[name] = rl;
+            anyRateLimited = true;
+          }
+        }
+      }
+      let availableProviders = [];
+      if (anyRateLimited) {
+        const providers = await detectAvailableProviders();
+        availableProviders = ['claude', 'agy', 'codex'].filter((p) => providers[p]?.available);
+      }
+      for (const [name, m] of Object.entries(membersData.members ?? {})) {
+        const live = m.terminal ? liveMap[m.terminal] : null;
+        const rl = rateLimits[name] ?? null;
+        const suggested = rl
+          ? pickFallbackProvider({
+              currentProvider: m.provider,
+              availableProviders,
+              failover: m.fallbackProviders ?? plan.failover ?? null,
+            })
+          : null;
+        membersStatus[name] = {
+          ...m,
+          liveState: live?.state ?? (m.status === 'killed' ? 'killed' : 'unknown'),
+          liveStatus: live?.status ?? m.status,
+          turn: live?.turn ?? null,
+          rateLimited: Boolean(rl),
+          rateLimit: rl,
+          ...(rl ? { failoverSuggestion: { provider: suggested } } : {}),
+        };
+      }
+      stall = diagnoseStall({
+        members: membersData.members,
+        liveMap,
+        posts: allPosts,
+        coordinatorLastReadSeq: membersData.coordinator?.lastReadSeq ?? 0,
+      });
+    }
+
+    return {
+      swarmId,
+      latestSeq,
+      posts,
+      ...(args.status !== false ? { plan, coordinator: membersData.coordinator, members: membersStatus, stall } : {}),
+    };
+  }
+
+  async function runSwarmSwitch(args) {
+    const swarmId = assertValidSwarmId(args.swarm_id);
+    const targetArg = stripAt(args.name);
+    if (!targetArg) throw new Error('swarm_switch requires `name` (worker name, group prefix, or "all")');
+    const requestedProvider = args.provider !== undefined && args.provider !== null ? String(args.provider).trim() : '';
+    if (requestedProvider && requestedProvider !== 'auto' && !VALID_PROVIDERS.has(requestedProvider)) {
+      throw new Error(`Unsupported provider "${requestedProvider}": expected auto, claude, agy, or codex`);
+    }
+    const onlyProvider = args.only_provider ? String(args.only_provider).trim() : null;
+    if (onlyProvider && !VALID_PROVIDERS.has(onlyProvider)) {
+      throw new Error(`Unsupported only_provider "${onlyProvider}": expected claude, agy, or codex`);
+    }
+
+    const plan = readPlan(appHome, swarmId);
+    const membersData = readMembers(appHome, swarmId);
+    if (!plan || !membersData) {
+      throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`);
+    }
+
+    const unfiltered = resolveSwitchTargets(membersData.members, targetArg, null);
+    if (targetArg !== 'all' && unfiltered.length === 0) {
+      throw new Error(`Unknown or inactive worker "@${targetArg}" in swarm "${swarmId}"`);
+    }
+    const targets = onlyProvider ? resolveSwitchTargets(membersData.members, targetArg, onlyProvider) : unfiltered;
+
+    const switched = [];
+    const skipped = [];
+    if (!targets.length) {
+      return { swarmId, switched, skipped };
+    }
+
+    const liveMap = liveMapFrom(await listHcTerminals());
+    const hostBin = resolveHostBin();
+    const stateDir = chatStateDir();
+    let availableProviders = null;
+    const ensureAvailable = async () => {
+      if (availableProviders) return availableProviders;
+      const providers = await detectAvailableProviders();
+      availableProviders = ['claude', 'agy', 'codex'].filter((p) => providers[p]?.available);
+      return availableProviders;
+    };
+
+    const continueNow = args.continue_now !== false;
+    const shouldAbort = Boolean(args.abort);
+    const reason = args.reason ? String(args.reason).trim() : null;
+
+    for (const wName of targets) {
+      const m = membersData.members[wName];
+      const prevProvider = m.provider;
+      let targetProvider;
+      if (requestedProvider && requestedProvider !== 'auto') {
+        targetProvider = requestedProvider;
+      } else if (!requestedProvider && args.model) {
+        targetProvider = prevProvider;
+      } else {
+        targetProvider = pickFallbackProvider({
+          currentProvider: prevProvider,
+          availableProviders: await ensureAvailable(),
+          failover: m.fallbackProviders ?? plan.failover ?? null,
+        });
+        if (!targetProvider) {
+          skipped.push({ name: wName, reason: 'no fallback provider available' });
+          continue;
+        }
+      }
+
+      if (targetProvider === prevProvider && !args.model) {
+        skipped.push({ name: wName, reason: `already on ${targetProvider}` });
+        continue;
+      }
+
+      const chatId = await resolveWorkerChatId(m, liveMap[m.terminal]);
+      if (!chatId) {
+        skipped.push({ name: wName, reason: 'missing herdr-chat.chat id' });
+        continue;
+      }
+
+      if (shouldAbort) {
+        await exec(hostBin, ['op', '--chat', chatId, '--state-dir', stateDir, 'abort'], { timeout: 10000, allowFail: true });
+        await exec(hostBin, ['inspect', '--chat', chatId, '--state-dir', stateDir, '--wait', 'phase=idle', '--timeout', '15'], { timeout: 20000, allowFail: true });
+      }
+
+      const switchPayload = {
+        provider: targetProvider,
+        continueNow,
+        ...(args.model ? { model: String(args.model) } : {}),
+      };
+      if (m.bypass) {
+        const mode = bypassModeFor(targetProvider);
+        if (mode) switchPayload.mode = mode;
+      }
+
+      const swRes = await exec(
+        hostBin,
+        ['op', '--chat', chatId, '--state-dir', stateDir, 'switch_provider', JSON.stringify(switchPayload)],
+        { timeout: 65000, allowFail: true },
+      );
+      if (swRes.code !== 0) {
+        skipped.push({ name: wName, chatId, reason: (swRes.stderr || swRes.stdout || `exit ${swRes.code}`).trim() });
+        continue;
+      }
+      const parsed = parseJsonSafe(swRes.stdout);
+
+      if (m.terminal) {
+        await exec('hc', ['label', m.terminal, `herdr-chat.provider=${targetProvider}`], { timeout: 5000, allowFail: true });
+      }
+
+      const switchedAt = now();
+      m.provider = targetProvider;
+      if (args.model) m.model = String(args.model);
+      else if (targetProvider !== prevProvider) m.model = null;
+      m.chatId = chatId;
+      m.rateLimit = null;
+      m.switchHistory = [
+        ...(m.switchHistory ?? []),
+        {
+          from: prevProvider,
+          to: targetProvider,
+          model: args.model ? String(args.model) : null,
+          reason,
+          at: switchedAt,
+          checkpointPrepared: Boolean(parsed?.checkpointPrepared),
+        },
+      ];
+
+      watchedSwarms.get(swarmId)?.rateLimitAlerted?.delete(wName);
+
+      const postText = `Switched @${wName} from ${prevProvider} to ${targetProvider} (same worktree & context preserved)${reason ? `: ${reason}` : ''}`;
+      const post = appendPost(appHome, swarmId, {
+        ts: switchedAt,
+        from: 'coordinator',
+        to: [],
+        text: postText,
+        channel: 'system',
+        kind: 'switched',
+      });
+
+      switched.push({
+        name: wName,
+        terminal: m.terminal,
+        chatId,
+        from: prevProvider,
+        to: targetProvider,
+        model: m.model,
+        continueNow,
+        checkpointPrepared: Boolean(parsed?.checkpointPrepared),
+        seq: post.seq,
+      });
+    }
+
+    if (switched.length) {
+      writeMembers(appHome, swarmId, membersData);
+      plan.updatedAt = now();
+      writePlan(appHome, swarmId, plan);
+    }
+
+    return { swarmId, switched, skipped };
+  }
+
+  async function runSwarmKill(args) {
+    const swarmId = assertValidSwarmId(args.swarm_id);
+    const targetArg = stripAt(args.name);
+    const force = Boolean(args.force);
+    const plan = readPlan(appHome, swarmId);
+    const membersData = readMembers(appHome, swarmId);
+    if (!plan || !membersData) {
+      throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`);
+    }
+
+    const targets =
+      targetArg === 'all'
+        ? Object.keys(membersData.members ?? {}).filter((n) => membersData.members[n]?.status !== 'killed')
+        : [targetArg];
+
+    if (targetArg !== 'all' && !membersData.members?.[targetArg]) {
+      throw new Error(`Unknown member "@${targetArg}" in swarm "${swarmId}"`);
+    }
+
+    // Safety guard before terminating any worker with an isolated worktree
+    if (!force) {
+      for (const name of targets) {
+        const m = membersData.members[name];
+        if (!m || m.status === 'killed') continue;
+        if (m.workspace === 'worktree' && m.worktreePath && fs.existsSync(m.worktreePath)) {
+          const dirty = await exec('git', ['-C', m.worktreePath, 'status', '--porcelain'], { timeout: 10000 });
+          if (dirty.stdout.trim()) {
+            throw new Error(`Refusing to kill @${name}: uncommitted changes in ${m.worktreePath}. Land or pass force: true.`);
+          }
+          if (m.baseSha) {
+            const countRes = await exec('git', ['-C', m.worktreePath, 'rev-list', '--count', `${m.baseSha}..HEAD`], { timeout: 10000, allowFail: true });
+            const ahead = Number(countRes.stdout.trim()) || 0;
+            if (ahead > 0) {
+              const wtHead = (await exec('git', ['-C', m.worktreePath, 'rev-parse', 'HEAD'], { timeout: 10000 })).stdout.trim();
+              const merged = await exec('git', ['-C', m.repoRoot, 'merge-base', '--is-ancestor', wtHead, 'HEAD'], { timeout: 10000, allowFail: true });
+              if (merged.code !== 0) {
+                throw new Error(`Refusing to kill @${name}: ${ahead} unmerged commit(s) on ${m.branch || 'worktree'} (${wtHead.slice(0, 7)}). Merge first or pass force: true.`);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const killed = [];
+    for (const name of targets) {
+      const m = membersData.members[name];
+      if (!m || m.status === 'killed') continue;
+      if (m.terminal) {
+        await exec('hc', ['kill', m.terminal], { timeout: 10000, allowFail: true });
+      }
+      if (m.workspace === 'worktree' && m.worktreePath && m.repoRoot && fs.existsSync(m.worktreePath)) {
+        const wtArgs = ['-C', m.repoRoot, 'worktree', 'remove', ...(force ? ['--force'] : []), m.worktreePath];
+        await exec('git', wtArgs, { timeout: 15000, allowFail: true });
+        if (m.branch) {
+          await exec('git', ['-C', m.repoRoot, 'branch', force ? '-D' : '-d', m.branch], { timeout: 10000, allowFail: true });
+        }
+      }
+      m.status = 'killed';
+      m.killedAt = now();
+      appendPost(appHome, swarmId, {
+        ts: now(),
+        from: 'coordinator',
+        to: [],
+        text: `Stopped @${name}${force ? ' (forced)' : ''}`,
+        channel: 'system',
+        kind: 'killed',
+      });
+      killed.push({ name, terminal: m.terminal, branch: m.branch ?? null });
+    }
+
+    writeMembers(appHome, swarmId, membersData);
+    plan.updatedAt = now();
+    writePlan(appHome, swarmId, plan);
+
+    const remaining = Object.values(membersData.members ?? {}).filter((m) => m && m.status !== 'killed');
+    if (!remaining.length) watchedSwarms.delete(swarmId);
+    stopWatchdogIfEmpty();
+
+    return { swarmId, killed, remainingActive: remaining.length };
+  }
+
+  const TOOLS = [
+    {
+      name: 'swarm_models',
+      desc: 'List available providers/models across Claude, Antigravity (agy), and Codex with installation status and failover recommendations.',
+      props: {},
+      required: [],
+      run: () => runSwarmModels(),
+    },
+    {
+      name: 'swarm_list',
+      desc: 'List swarms in the local Herdr Swarm store (optionally filtered by cwd or active workers).',
+      props: {
+        cwd: { type: 'string', description: 'Filter swarms matching this workspace directory.' },
+        active_only: { type: 'boolean', description: 'Only return swarms with active non-killed workers.' },
+      },
+      required: [],
+      run: (args) => runSwarmList(args),
+    },
+    {
+      name: 'swarm_plan',
+      desc: 'Create or update a swarm plan (`plan.json` + `members.json`) before spawning workers.',
+      props: {
+        swarm_id: { type: 'string', description: 'Existing or custom swarm id ([a-z0-9][a-z0-9_-]*). Omit to generate one.' },
+        title: { type: 'string', description: 'Short title for the swarm.' },
+        goal_line: { type: 'string', description: 'One-sentence goal or invariant for the team.' },
+        cwd: { type: 'string', description: 'Root repository or working directory path.' },
+        tasks: { type: 'object', description: 'Optional map of member name to task summary.' },
+        threads: { type: 'array', description: 'Optional array of outcome-grouped progress threads.' },
+        failover: { type: 'array', items: { type: 'string', enum: ['claude', 'agy', 'codex'] }, description: 'Preferred fallback provider chain on quota exhaustion.' },
+        auto_failover: { type: 'boolean', description: 'Automatically run swarm_switch when watchdog sees a worker hit rateLimit.' },
+        coordinator_terminal: { type: 'string', description: 'Coordinator hc terminal id for callback wakeups (defaults to $HC_TERMINAL_ID).' },
+        coordinator_provider: { type: 'string', description: 'Coordinator provider (claude, agy, codex).' },
+        coordinator_model: { type: 'string', description: 'Coordinator model name.' },
+      },
+      required: ['title'],
+      run: (args) => runSwarmPlan(args),
+    },
+    {
+      name: 'swarm_add',
+      desc: 'Spawn a visible clickable worker sub-agent chat via `hc run --bg -- herdr-chat-subagent`, record its public brief on the board, and wake it.',
+      props: {
+        swarm_id: { type: 'string', description: 'Target swarm id created with swarm_plan.' },
+        name: { type: 'string', description: 'Lowercase worker roster name without @ (e.g. auth-fix, verifier, docs).' },
+        provider: { type: 'string', enum: ['auto', 'claude', 'agy', 'codex'], description: 'Provider powering this worker (defaults to "auto", picking from installed providers).' },
+        fallback_providers: { type: 'array', items: { type: 'string', enum: ['claude', 'agy', 'codex'] }, description: 'Per-worker fallback provider chain.' },
+        brief: { type: 'string', description: 'Clear ownership, files/scope, and definition of done.' },
+        role: { type: 'string', description: 'Worker role label (worker, verifier, reviewer, docs, security).' },
+        model: { type: 'string', description: 'Optional model id from swarm_models.' },
+        workspace: { type: 'string', enum: ['worktree', 'split', 'reviewer', 'inherit'], description: 'Workspace isolation mode (default worktree).' },
+        allow: { type: 'array', items: { type: 'string' }, description: 'File allowlist when workspace is split.' },
+        bypass: { type: 'boolean', description: 'Skip interactive permission prompts inside the worker session.' },
+        max_workers: { type: 'integer', minimum: 1, maximum: 12, description: 'Concurrent non-killed worker cap (default 5).' },
+        ignore_memory_guard: { type: 'boolean', description: 'Bypass macOS memory_pressure >= 25% free safety guard.' },
+        nested_swarm: { type: 'boolean', description: 'Prefix initial prompt with /swarm at index 0 for agy workers to fan out internally.' },
+      },
+      required: ['swarm_id', 'name', 'brief'],
+      run: (args) => runSwarmAdd(args),
+    },
+    {
+      name: 'swarm_post',
+      desc: 'Post a message to `board.jsonl` and wake any @mentioned teammates (or @all / @coordinator) via `hc send`.',
+      props: {
+        swarm_id: { type: 'string', description: 'Target swarm id.' },
+        from: { type: 'string', description: 'Sender name (coordinator or worker name).' },
+        text: { type: 'string', description: 'Message body; @mentions trigger event-driven hc send wakeups.' },
+        channel: { type: 'string', description: 'Optional channel name (default general).' },
+        kind: { type: 'string', description: 'Optional post kind (message, brief, review, done, blocked, stall).' },
+        screenshot: { type: 'string', description: 'Optional absolute image path or screenshot caption.' },
+      },
+      required: ['swarm_id', 'from', 'text'],
+      run: (args) => runSwarmPost(args),
+    },
+    {
+      name: 'swarm_read',
+      desc: 'Read board posts since a sequence number and inspect live member states, rate limits, and 0-token stall status.',
+      props: {
+        swarm_id: { type: 'string', description: 'Target swarm id.' },
+        since: { type: 'integer', minimum: 0, description: 'Return posts with seq > since (default 0).' },
+        seqs: { type: 'array', items: { type: 'integer', minimum: 1 }, description: 'Specific sequence numbers to fetch.' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Maximum number of recent posts returned.' },
+        status: { type: 'boolean', description: 'Include live hc terminal states, rateLimit checks, and 0-token stall diagnostics (default true).' },
+        reader: { type: 'string', description: 'Reader identity whose lastReadSeq pointer advances (default coordinator).' },
+      },
+      required: ['swarm_id'],
+      run: (args) => runSwarmRead(args),
+    },
+    {
+      name: 'swarm_switch',
+      desc: 'Seamlessly switch a worker, group prefix, or all workers onto another provider/model in-place, preserving terminal tab, git worktree, bypass mode, and redacted conversation checkpoint.',
+      props: {
+        swarm_id: { type: 'string', description: 'Target swarm id.' },
+        name: { type: 'string', description: 'Worker name, group prefix (e.g. "fix"), or "all".' },
+        provider: { type: 'string', enum: ['auto', 'claude', 'agy', 'codex'], description: 'Target provider (or "auto" to pick next installed fallback).' },
+        only_provider: { type: 'string', enum: ['claude', 'agy', 'codex'], description: 'Only switch matched members currently running on this provider.' },
+        model: { type: 'string', description: 'Optional target model override.' },
+        reason: { type: 'string', description: 'Optional reason recorded on the board and switch history.' },
+        continue_now: { type: 'boolean', description: 'Resume immediately with "Continue." after handoff checkpoint (default true).' },
+        abort: { type: 'boolean', description: 'Abort an active busy turn and wait for idle before switching (default false).' },
+      },
+      required: ['swarm_id', 'name'],
+      run: (args) => runSwarmSwitch(args),
+    },
+    {
+      name: 'swarm_kill',
+      desc: 'End one worker (or "all"), guarding against uncommitted changes or unmerged commits in git worktrees unless force is true.',
+      props: {
+        swarm_id: { type: 'string', description: 'Target swarm id.' },
+        name: { type: 'string', description: 'Worker name to stop, or "all".' },
+        force: { type: 'boolean', description: 'Discard uncommitted/unmerged worktree state and kill anyway.' },
+      },
+      required: ['swarm_id', 'name'],
+      run: (args) => runSwarmKill(args),
+    },
+  ];
+
+  const toolMap = new Map(TOOLS.map((t) => [t.name, t]));
+
+  async function callTool(name, rawArgs = {}) {
+    const t = toolMap.get(name);
+    if (!t) throw new Error(`Unknown tool "${name}"`);
+    const args = rawArgs ?? {};
+    if (typeof args !== 'object' || Array.isArray(args)) throw new Error('Tool arguments must be an object');
+    for (const k of Object.keys(args)) {
+      if (!(k in t.props)) throw new Error(`Unknown argument "${k}" for ${name}`);
+    }
+    for (const reqKey of t.required) {
+      if (args[reqKey] === undefined || args[reqKey] === null || args[reqKey] === '') {
+        throw new Error(`Missing required argument "${reqKey}" for ${name}`);
+      }
+    }
+    return t.run(args);
+  }
+
+  async function handleJsonRpc(msg) {
+    if (!msg || typeof msg !== 'object') {
+      return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
+    }
+    if (msg.id === undefined || msg.id === null) return null; // notification
+    const ok = (result) => ({ jsonrpc: '2.0', id: msg.id, result });
+    switch (msg.method) {
+      case 'initialize': {
+        const v = msg.params?.protocolVersion;
+        return ok({
+          protocolVersion: PROTOCOLS.includes(v) ? v : PROTOCOLS[0],
+          capabilities: { tools: {} },
+          serverInfo: { name: 'herdr-swarm', version: '0.1.0' },
+          instructions: INSTRUCTIONS,
+        });
+      }
+      case 'ping':
+        return ok({});
+      case 'tools/list':
+        return ok({
+          tools: TOOLS.map((t) => ({
+            name: t.name,
+            description: t.desc,
+            inputSchema: {
+              type: 'object',
+              properties: t.props,
+              required: t.required,
+              additionalProperties: false,
+            },
+          })),
+        });
+      case 'tools/call': {
+        const name = msg.params?.name;
+        try {
+          const data = await callTool(name, msg.params?.arguments ?? {});
+          return ok({ content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] });
+        } catch (err) {
+          return ok({ content: [{ type: 'text', text: err.message || String(err) }], isError: true });
+        }
+      }
+      default:
+        return { jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `Method not found: ${msg.method}` } };
+    }
+  }
+
+  async function serveMcp() {
+    for await (const line of readline.createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+      if (!line.trim()) continue;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })}\n`);
+        continue;
+      }
+      const reply = await handleJsonRpc(msg);
+      if (reply) process.stdout.write(`${JSON.stringify(reply)}\n`);
+    }
+    if (watchdogTimer) clearInterval(watchdogTimer);
+    watchdogTimer = null;
+  }
+
+  async function runStudioSnapshot(args = {}) {
+    const provs = await detectAvailableProviders();
+    const availableProviders = ['claude', 'agy', 'codex'].filter((p) => provs[p]?.available);
+    const herdrSwarms = listSwarms(appHome, {}).map((s) => ({
+      ...s,
+      source: 'herdr-swarm',
+      readOnly: false,
+    }));
+    const nativeSwarms = readNativeAgySwarms({});
+    const allSwarms = [
+      ...herdrSwarms,
+      ...nativeSwarms.map((n) => ({
+        swarmId: n.swarmId,
+        title: n.title,
+        goal: n.goal,
+        cwd: n.cwd,
+        updatedAt: n.updatedAt,
+        activeCount: n.activeCount,
+        totalCount: n.totalCount,
+        source: 'agy-native',
+        readOnly: true,
+      })),
+    ].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+
+    let chosenId = args.swarm_id ? String(args.swarm_id) : null;
+    if (!chosenId && args.cwd) {
+      const resolvedCwd = path.resolve(String(args.cwd));
+      const byCwdActive = allSwarms.find((s) => s.cwd && path.resolve(s.cwd) === resolvedCwd && s.activeCount > 0);
+      const byCwdAny = allSwarms.find((s) => s.cwd && path.resolve(s.cwd) === resolvedCwd);
+      chosenId = byCwdActive?.swarmId ?? byCwdAny?.swarmId ?? null;
+    }
+    if (!chosenId) {
+      chosenId = allSwarms.find((s) => s.activeCount > 0)?.swarmId ?? allSwarms[0]?.swarmId ?? null;
+    }
+
+    let selected = null;
+    if (chosenId) {
+      const nativeHit = nativeSwarms.find((n) => n.swarmId === chosenId);
+      if (nativeHit) {
+        selected = {
+          swarmId: nativeHit.swarmId,
+          source: 'agy-native',
+          readOnly: true,
+          plan: nativeHit.plan,
+          members: nativeHit.members,
+          posts: nativeHit.posts,
+          stall: null,
+          rateLimited: [],
+          failoverSuggestions: [],
+        };
+      } else {
+        try {
+          const readRes = await runSwarmRead({ swarm_id: chosenId, since: 0, limit: 120, status: true });
+          const plan = readPlan(appHome, chosenId) || {};
+          const membersData = readMembers(appHome, chosenId) || { members: {} };
+          selected = {
+            swarmId: chosenId,
+            source: 'herdr-swarm',
+            readOnly: false,
+            plan,
+            members: readRes.status?.members ?? membersData.members ?? {},
+            posts: readRes.posts ?? [],
+            stall: readRes.status?.stall ?? null,
+            rateLimited: readRes.status?.rateLimited ?? [],
+            failoverSuggestions: readRes.status?.failoverSuggestions ?? [],
+          };
+        } catch {
+          selected = null;
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      availableProviders,
+      defaultFailoverOrder: DEFAULT_FAILOVER_ORDER,
+      swarms: allSwarms,
+      selected,
+    };
+  }
+
+  return {
+    TOOLS,
+    callTool,
+    handleJsonRpc,
+    serveMcp,
+    runStudioSnapshot,
+    runWatchdogTick,
+    touchWatchdog,
+    stopWatchdog() {
+      watchedSwarms.clear();
+      stopWatchdogIfEmpty();
+    },
+  };
+}
+
+const USAGE = `herdr-swarm: cross-provider Swarm MCP server and CLI over Herdr hc + herdr-chat-subagent.
+
+Usage:
+  herdr-swarm mcp                      Start stdio JSON-RPC 2.0 MCP server
+  herdr-swarm call --list              List MCP tool names and descriptions
+  herdr-swarm call <tool> ['<json>']   Invoke one tool directly and print JSON
+  herdr-swarm models                   Show available providers & claude/agy/codex models
+  herdr-swarm list                     List swarms under $HERDR_APP_HOME
+  herdr-swarm status <swarm_id>        Inspect swarm status, rate limits, and stall diagnostics
+  herdr-swarm read <swarm_id> [since]  Read board posts since sequence number
+  herdr-swarm switch <swarm_id> <name|all> [provider|auto] [model]  Switch worker(s) seamlessly to another provider/model
+  herdr-swarm studio [swarm_id] [cwd]  Print combined JSON snapshot for the Swarm Studio UI
+`;
+
+async function runCli(argv) {
+  const cmd = argv[0];
+  if (!cmd || cmd === '-h' || cmd === '--help') {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+  const srv = createServer();
+  if (cmd === 'mcp') {
+    await srv.serveMcp();
+    return 0;
+  }
+  if (cmd === 'call') {
+    if (argv[1] === '--list') {
+      for (const t of srv.TOOLS) {
+        console.log(`${t.name.padEnd(16)} ${t.desc}`);
+      }
+      return 0;
+    }
+    const name = argv[1];
+    if (!name) throw new Error('usage: herdr-swarm call <tool> [json]');
+    const args = argv[2] ? JSON.parse(argv[2]) : {};
+    try {
+      const data = await srv.callTool(name, args);
+      console.log(JSON.stringify({ ok: true, data }, null, 2));
+      return 0;
+    } catch (e) {
+      console.log(JSON.stringify({ ok: false, error: e.message }, null, 2));
+      return 1;
+    }
+  }
+  if (cmd === 'models') {
+    console.log(JSON.stringify(await srv.callTool('swarm_models', {}), null, 2));
+    return 0;
+  }
+  if (cmd === 'list') {
+    console.log(JSON.stringify(await srv.callTool('swarm_list', {}), null, 2));
+    return 0;
+  }
+  if (cmd === 'status') {
+    if (!argv[1]) throw new Error('usage: herdr-swarm status <swarm_id>');
+    console.log(JSON.stringify(await srv.callTool('swarm_read', { swarm_id: argv[1], status: true }), null, 2));
+    return 0;
+  }
+  if (cmd === 'read') {
+    if (!argv[1]) throw new Error('usage: herdr-swarm read <swarm_id> [since]');
+    const since = argv[2] ? Number(argv[2]) : 0;
+    console.log(JSON.stringify(await srv.callTool('swarm_read', { swarm_id: argv[1], since, status: false }), null, 2));
+    return 0;
+  }
+  if (cmd === 'switch') {
+    if (!argv[1] || !argv[2]) throw new Error('usage: herdr-swarm switch <swarm_id> <name|all> [provider|auto] [model]');
+    const payload = {
+      swarm_id: argv[1],
+      name: argv[2],
+      provider: argv[3] || 'auto',
+      ...(argv[4] ? { model: argv[4] } : {}),
+    };
+    console.log(JSON.stringify(await srv.callTool('swarm_switch', payload), null, 2));
+    return 0;
+  }
+  if (cmd === 'studio') {
+    const swarmId = argv[1] && argv[1] !== '-' ? argv[1] : null;
+    const cwd = argv[2] || null;
+    console.log(JSON.stringify(await srv.runStudioSnapshot({ swarm_id: swarmId, cwd }), null, 2));
+    return 0;
+  }
+  throw new Error(`Unknown command "${cmd}". Run herdr-swarm --help.`);
+}
+
+const isDirect = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1]);
+  } catch {
+    return false;
+  }
+})();
+
+if (isDirect) {
+  runCli(process.argv.slice(2)).then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (err) => {
+      process.stderr.write(`herdr-swarm: ${err.message}\n`);
+      process.exitCode = 1;
+    },
+  );
+}

@@ -2,7 +2,7 @@
 // scrubs secrets from the live timeline, writes the full redacted Markdown transcript
 // to <stateDir>/handoffs/<chat>.md, and builds a bounded <conversation-checkpoint>.
 import { execFileSync } from "node:child_process";
-import { closeSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
+import { closeSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import type { GitState } from "./git.ts";
@@ -137,7 +137,7 @@ function escapeAttr(text: string): string {
 }
 
 function safeXmlBody(text: string): string {
-  return text.replace(/<(\/?)(swarm-state|conversation-checkpoint|summary|git-status|transcript-path|recent-turns)(\b[^>]*)>/gi, "&lt;$1$2$3&gt;");
+  return text.replace(/<(\/?)(herdr-swarm-state|swarm-state|conversation-checkpoint|summary|git-status|transcript-path|recent-turns)(\b[^>]*)>/gi, "&lt;$1$2$3&gt;");
 }
 
 function readSwarmRoster(realDir: string): { title: string; roster: SwarmMemberSummary[]; activeCount: number } {
@@ -271,6 +271,191 @@ export function readAgySwarmState(agyBrainDir: string, sessionId: string, maxBoa
   return { title, activeCount, totalCount: roster.length, goalTitle, goalLine, tasks, roster, boardAll, boardRecent };
 }
 
+export type HerdrSwarmWorker = {
+  name: string;
+  role: string;
+  provider: string;
+  model: string;
+  workspace: string;
+  terminal: string;
+  branch: string;
+  status: string;
+};
+
+export type HerdrSwarmSummary = {
+  id: string;
+  title: string;
+  goalLine: string;
+  cwd: string;
+  activeCount: number;
+  totalCount: number;
+  updatedAt: number;
+  workers: HerdrSwarmWorker[];
+  boardRecent: { seq: number; from: string; to: string[]; kind: string; text: string }[];
+};
+
+const HERDR_SWARM_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+
+function samePathOrReal(a: string, b: string): boolean {
+  const ra = resolve(a);
+  const rb = resolve(b);
+  if (ra === rb) return true;
+  try {
+    return realpathSync(ra) === realpathSync(rb);
+  } catch {
+    return false;
+  }
+}
+
+/** Reads and redacts active cross-provider herdr-swarm boards matching the current terminal or workspace. */
+export function readHerdrSwarmStates(
+  appHome: string,
+  match: { cwd?: string | null; terminal?: string | null } = {},
+  maxBoardMessages = 8,
+): HerdrSwarmSummary[] {
+  if (!appHome) return [];
+  let realBase: string;
+  try {
+    realBase = realpathSync(resolve(join(appHome, "data", "herdr-swarm")));
+    if (!statSync(realBase).isDirectory()) return [];
+  } catch {
+    return [];
+  }
+
+  let entries;
+  try {
+    entries = readdirSync(realBase, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const out: HerdrSwarmSummary[] = [];
+  for (const ent of entries) {
+    if (!HERDR_SWARM_ID_RE.test(ent.name)) continue;
+    let realDir: string;
+    try {
+      const candidate = resolve(realBase, ent.name);
+      if (lstatSync(candidate).isSymbolicLink()) continue;
+      realDir = realpathSync(candidate);
+      if (!realDir.startsWith(realBase + sep) || !statSync(realDir).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+
+    const plan = readJsonSafe(realDir, "plan.json");
+    const membersJson = readJsonSafe(realDir, "members.json");
+    if (!plan && !membersJson) continue;
+
+    const rawMembers =
+      membersJson?.members && typeof membersJson.members === "object" && !Array.isArray(membersJson.members)
+        ? (membersJson.members as Record<string, unknown>)
+        : {};
+    const workers: HerdrSwarmWorker[] = [];
+    let totalCount = 0;
+    let activeCount = 0;
+    for (const [name, info] of Object.entries(rawMembers)) {
+      totalCount++;
+      const m = info && typeof info === "object" ? (info as Record<string, unknown>) : {};
+      const status = redactSecrets(String(m.status ?? "unknown"));
+      if (status === "killed") continue;
+      activeCount++;
+      workers.push({
+        name: redactSecrets(name),
+        role: redactSecrets(String(m.role ?? "worker")),
+        provider: redactSecrets(String(m.provider ?? "")),
+        model: redactSecrets(String(m.model ?? "")),
+        workspace: redactSecrets(String(m.workspace ?? "inherit")),
+        terminal: redactSecrets(String(m.terminal ?? "")),
+        branch: redactSecrets(String(m.branch ?? "")),
+        status,
+      });
+    }
+    if (activeCount === 0) continue;
+
+    const coordTerminal = typeof membersJson?.coordinator?.terminal === "string" ? membersJson.coordinator.terminal : null;
+    const planCwd = typeof plan?.cwd === "string" && plan.cwd ? plan.cwd : null;
+    const matchesTerm = Boolean(match.terminal && coordTerminal && coordTerminal === match.terminal);
+    const matchesCwd = Boolean(match.cwd && planCwd && samePathOrReal(match.cwd, planCwd));
+    if (!matchesTerm && !matchesCwd) continue;
+
+    const boardFile = resolveContainedFile(realDir, "board.jsonl", Number.MAX_SAFE_INTEGER);
+    const posts: { seq: number; from: string; to: string[]; kind: string; text: string }[] = [];
+    if (boardFile && boardFile.size > 0) {
+      try {
+        const rawBoard = readTailTextBounded(boardFile.path, boardFile.size, MAX_SWARM_BOARD_READ_BYTES);
+        for (const line of rawBoard.split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          try {
+            const e = JSON.parse(line) as Record<string, unknown>;
+            if (!e || typeof e !== "object") continue;
+            const body = typeof e.text === "string" ? clip(e.text, MAX_SWARM_POST_CHARS) : String(e.text ?? "");
+            posts.push({
+              seq: typeof e.seq === "number" && Number.isFinite(e.seq) ? e.seq : posts.length + 1,
+              from: redactSecrets(String(e.from ?? "unknown")),
+              to: Array.isArray(e.to) ? e.to.map((x) => redactSecrets(String(x))) : [],
+              kind: typeof e.kind === "string" ? redactSecrets(e.kind) : "",
+              text: redactSecrets(body),
+            });
+            if (posts.length > MAX_SWARM_BOARD_POSTS) posts.shift();
+          } catch {}
+        }
+      } catch {}
+    }
+
+    const title = typeof plan?.title === "string" ? redactSecrets(plan.title) : ent.name;
+    const goalLine = typeof plan?.goal?.line === "string" ? redactSecrets(plan.goal.line) : "";
+    const updatedAt = typeof plan?.updatedAt === "number" && Number.isFinite(plan.updatedAt) ? plan.updatedAt : 0;
+    out.push({
+      id: ent.name,
+      title,
+      goalLine,
+      cwd: planCwd ? redactSecrets(planCwd) : "",
+      activeCount,
+      totalCount,
+      updatedAt,
+      workers,
+      boardRecent: maxBoardMessages > 0 ? posts.slice(-maxBoardMessages) : [],
+    });
+  }
+
+  return out.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 3);
+}
+
+function formatHerdrSwarmLines(
+  swarm: HerdrSwarmSummary,
+  boardCount: number,
+  maxPostChars: number,
+  includeDetails: boolean,
+): string[] {
+  const lines: string[] = [];
+  if (includeDetails) {
+    if (swarm.goalLine) lines.push(`Goal: ${clip(swarm.goalLine, 200)}`);
+    if (swarm.workers.length) {
+      lines.push("Active workers (use swarm_read / swarm_switch MCP to manage):");
+      for (const w of swarm.workers.slice(0, 15)) {
+        const meta = [
+          w.role,
+          w.model ? `${w.provider}/${w.model}` : w.provider,
+          w.status,
+          w.workspace,
+          w.branch ? `branch=${w.branch}` : "",
+          w.terminal ? `term=${w.terminal}` : "",
+        ].filter(Boolean);
+        lines.push(`- @${w.name} (${meta.join(", ")})`);
+      }
+    }
+  }
+  const posts = boardCount > 0 ? swarm.boardRecent.slice(-boardCount) : [];
+  if (posts.length) {
+    lines.push(`Recent board posts (${posts.length}):`);
+    for (const p of posts) {
+      const tag = `#${p.seq} @${p.from}${p.kind ? ` [${p.kind}]` : ""}`;
+      lines.push(`[${tag}] ${clip(p.text.replace(/\s+/g, " ").trim(), maxPostChars)}`);
+    }
+  }
+  return lines.map(safeXmlBody);
+}
+
 function formatSwarmLines(
   swarm: AgySwarmState,
   boardCount: number,
@@ -312,6 +497,7 @@ function renderMarkdown(opts: {
   sessionName?: string | null;
   git?: GitState | null;
   swarm?: AgySwarmState | null;
+  herdrSwarms?: HerdrSwarmSummary[];
   items: Item[];
 }): string {
   const lines: string[] = [
@@ -382,6 +568,23 @@ function renderMarkdown(opts: {
       }
     }
   }
+  if (opts.herdrSwarms?.length) {
+    lines.push("## Active Herdr Swarm", "");
+    for (const hs of opts.herdrSwarms) {
+      lines.push(`### ${hs.title} (${hs.id}) - ${hs.activeCount} active / ${hs.totalCount} total`, "");
+      if (hs.goalLine) lines.push(`- Goal: ${hs.goalLine}`);
+      for (const w of hs.workers) {
+        lines.push(`- @${w.name} (${w.role}, ${w.provider}${w.model ? `/${w.model}` : ""}, ${w.status}, ${w.workspace}${w.branch ? `, branch=${w.branch}` : ""})`);
+      }
+      if (hs.boardRecent.length) {
+        lines.push("", "Recent board posts:", "");
+        for (const p of hs.boardRecent) {
+          lines.push(`- #${p.seq} @${p.from}${p.kind ? ` [${p.kind}]` : ""}: ${p.text}`);
+        }
+      }
+      lines.push("");
+    }
+  }
   return lines.join("\n");
 }
 
@@ -416,6 +619,8 @@ export function prepareCheckpoint(opts: {
   toProvider: string;
   cwd: string;
   stateDir?: string | null;
+  appHome?: string | null;
+  terminal?: string | null;
   sessionId?: string | null;
   agyBrainDir?: string | null;
   sessionName?: string | null;
@@ -428,11 +633,12 @@ export function prepareCheckpoint(opts: {
 
   const brainDir = opts.agyBrainDir ?? join(homedir(), ".gemini", "antigravity-cli", "brain");
   const swarm = opts.fromProvider === "agy" && opts.sessionId ? readAgySwarmState(brainDir, opts.sessionId) : null;
+  const herdrSwarms = opts.appHome ? readHerdrSwarmStates(opts.appHome, { cwd: opts.cwd, terminal: opts.terminal }) : [];
 
   let transcriptPath: string | null = null;
   if (opts.stateDir) {
     transcriptPath = join(opts.stateDir, "handoffs", `${opts.chat}.md`);
-    atomicWrite(transcriptPath, renderMarkdown({ ...opts, swarm }), 0o600);
+    atomicWrite(transcriptPath, renderMarkdown({ ...opts, swarm, herdrSwarms }), 0o600);
   }
 
   const users = opts.items.filter((i) => i.kind === "user").length;
@@ -461,6 +667,10 @@ export function prepareCheckpoint(opts: {
   let boardMaxChars = 600;
   let includeSwarmDetails = true;
   let includeSwarmSection = Boolean(swarm);
+  let herdrBoardLimit = herdrSwarms.reduce((max, s) => Math.max(max, s.boardRecent.length), 0);
+  let herdrMaxChars = 400;
+  let includeHerdrDetails = true;
+  let includeHerdrSection = herdrSwarms.length > 0;
 
   const build = (recent: string[]) => {
     const swarmSection = includeSwarmSection && swarm
@@ -470,6 +680,13 @@ export function prepareCheckpoint(opts: {
           "</swarm-state>",
         ]
       : [];
+    const herdrSection = includeHerdrSection && herdrSwarms.length
+      ? herdrSwarms.flatMap((hs) => [
+          `<herdr-swarm-state id="${escapeAttr(hs.id)}" title="${escapeAttr(clip(hs.title || hs.id, 160))}" active="${hs.activeCount}" total="${hs.totalCount}">`,
+          ...formatHerdrSwarmLines(hs, herdrBoardLimit, herdrMaxChars, includeHerdrDetails),
+          "</herdr-swarm-state>",
+        ])
+      : [];
     return [
       `<conversation-checkpoint from="${escapeAttr(opts.fromProvider)}" to="${escapeAttr(opts.toProvider)}">`,
       "<summary>",
@@ -477,6 +694,7 @@ export function prepareCheckpoint(opts: {
       "</summary>",
       ...(gitLines.length ? ["<git-status>", ...gitLines.map(safeXmlBody), "</git-status>"] : []),
       ...swarmSection,
+      ...herdrSection,
       ...(transcriptPath ? [`<transcript-path>${safeXmlBody(transcriptPath)}</transcript-path>`, "Full redacted transcript is saved at the path above; use Read or Grep if earlier details are needed."] : []),
       ...(recent.length ? ["<recent-turns>", ...recent, "</recent-turns>"] : []),
       "</conversation-checkpoint>",
@@ -489,12 +707,20 @@ export function prepareCheckpoint(opts: {
       boardMaxChars = 200;
     } else if (boardLimit > 0) {
       boardLimit--;
+    } else if (herdrBoardLimit > 0 && herdrMaxChars > 180) {
+      herdrMaxChars = 180;
+    } else if (herdrBoardLimit > 0) {
+      herdrBoardLimit--;
     } else if (turns.length > 1) {
       turns.shift();
     } else if (includeSwarmSection && swarm && includeSwarmDetails) {
       includeSwarmDetails = false;
     } else if (includeSwarmSection) {
       includeSwarmSection = false;
+    } else if (includeHerdrSection && includeHerdrDetails) {
+      includeHerdrDetails = false;
+    } else if (includeHerdrSection) {
+      includeHerdrSection = false;
     } else if (turns.length > 0) {
       turns.shift();
     } else {

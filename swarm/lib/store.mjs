@@ -1,0 +1,567 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+
+export const SWARM_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+export const MEMBER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
+export const VALID_PROVIDERS = new Set(['claude', 'agy', 'codex']);
+export const VALID_WORKSPACES = new Set(['worktree', 'split', 'reviewer', 'inherit']);
+export const DEFAULT_FAILOVER_ORDER = {
+  agy: ['claude', 'codex'],
+  claude: ['agy', 'codex'],
+  codex: ['claude', 'agy'],
+};
+
+export function bypassModeFor(provider) {
+  if (provider === 'claude') return 'bypassPermissions';
+  if (provider === 'codex') return 'full';
+  if (provider === 'agy') return 'auto';
+  return null;
+}
+
+/** Picks the first installed fallback provider distinct from currentProvider and any already-tried providers. */
+export function pickFallbackProvider({ currentProvider = null, availableProviders = [], failover = null, tried = [] } = {}) {
+  const availableSet = new Set((Array.isArray(availableProviders) ? availableProviders : []).filter((p) => VALID_PROVIDERS.has(p)));
+  const triedSet = new Set((Array.isArray(tried) ? tried : []).filter((p) => VALID_PROVIDERS.has(p)));
+  const candidates = [
+    ...(Array.isArray(failover) ? failover : []),
+    ...(DEFAULT_FAILOVER_ORDER[currentProvider] ?? ['claude', 'agy', 'codex']),
+    ...availableSet,
+  ];
+  for (const c of candidates) {
+    if (!VALID_PROVIDERS.has(c)) continue;
+    if (!availableSet.has(c)) continue;
+    if (c === currentProvider || triedSet.has(c)) continue;
+    return c;
+  }
+  return null;
+}
+
+/** Resolves active (non-killed) member names matching "all", an exact name, or a "<group>-<n>" prefix, optionally filtered by provider. */
+export function resolveSwitchTargets(membersObj = {}, targetName = 'all', onlyProvider = null) {
+  const raw = stripAt(targetName).toLowerCase();
+  if (!raw) return [];
+  const active = Object.entries(membersObj || {}).filter(([, m]) => m && m.status !== 'killed');
+  let matched;
+  if (raw === 'all') {
+    matched = active;
+  } else if (active.some(([name]) => name === raw)) {
+    matched = active.filter(([name]) => name === raw);
+  } else {
+    const prefix = `${raw}-`;
+    matched = active.filter(([name]) => name.startsWith(prefix) && /^\d+$/.test(name.slice(prefix.length)));
+  }
+  if (onlyProvider) matched = matched.filter(([, m]) => m.provider === onlyProvider);
+  return matched.map(([name]) => name);
+}
+
+export function defaultAppHome() {
+  return process.env.HERDR_APP_HOME || path.join(os.homedir(), '.config', 'herdr-app');
+}
+
+export function swarmBaseDir(appHome = defaultAppHome()) {
+  return path.join(path.resolve(appHome), 'data', 'herdr-swarm');
+}
+
+export function swarmIndexPath(appHome = defaultAppHome()) {
+  return path.join(swarmBaseDir(appHome), 'index.json');
+}
+
+export function sanitizeSwarmId(raw) {
+  const s = String(raw ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, 48);
+  return s || 'swarm';
+}
+
+export function assertValidSwarmId(id) {
+  if (typeof id !== 'string' || !SWARM_ID_RE.test(id)) {
+    throw new Error(`Invalid swarm_id "${id}": must match ${SWARM_ID_RE}`);
+  }
+  return id;
+}
+
+export function generateSwarmId(title = 'swarm') {
+  const slug = sanitizeSwarmId(title).slice(0, 28).replace(/[-_]+$/g, '') || 'swarm';
+  const suffix = crypto.randomBytes(2).toString('hex');
+  return `${slug}-${suffix}`;
+}
+
+export function validateName(name) {
+  if (typeof name !== 'string' || !MEMBER_NAME_RE.test(name)) {
+    throw new Error(`Invalid worker name "${name}": must be 1 to 24 lowercase chars [a-z0-9_-], starting with a-z or 0-9`);
+  }
+  if (name === 'all' || name === 'coordinator' || name.startsWith('coordinator-')) {
+    throw new Error(`Reserved worker name "${name}": cannot be all, coordinator, or coordinator-*`);
+  }
+  return name;
+}
+
+export function stripAt(name) {
+  return typeof name === 'string' ? name.replace(/^@+/, '') : '';
+}
+
+export function swarmDir(appHome, swarmId) {
+  return path.join(swarmBaseDir(appHome), assertValidSwarmId(swarmId));
+}
+
+export function swarmPaths(appHome, swarmId) {
+  const dir = swarmDir(appHome, swarmId);
+  return {
+    dir,
+    plan: path.join(dir, 'plan.json'),
+    members: path.join(dir, 'members.json'),
+    board: path.join(dir, 'board.jsonl'),
+    logsDir: path.join(dir, 'logs'),
+    worktreesDir: path.join(dir, 'worktrees'),
+  };
+}
+
+function ensureDir(dir) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+}
+
+export function writeAtomic(file, text) {
+  ensureDir(path.dirname(file));
+  const tmp = `${file}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  fs.writeFileSync(tmp, text, { mode: 0o600, flag: 'wx' });
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, file);
+}
+
+export function readJson(file, fallback = null) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (e) {
+    if (e.code === 'ENOENT') return fallback;
+    throw e;
+  }
+}
+
+export function writeJson(file, value) {
+  writeAtomic(file, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+export function readPlan(appHome, swarmId) {
+  return readJson(swarmPaths(appHome, swarmId).plan, null);
+}
+
+export function writePlan(appHome, swarmId, plan) {
+  writeJson(swarmPaths(appHome, swarmId).plan, plan);
+  try { syncIndex(appHome); } catch {}
+}
+
+export function readMembers(appHome, swarmId) {
+  return readJson(swarmPaths(appHome, swarmId).members, null);
+}
+
+export function writeMembers(appHome, swarmId, members) {
+  writeJson(swarmPaths(appHome, swarmId).members, members);
+  try { syncIndex(appHome); } catch {}
+}
+
+export function readPosts(appHome, swarmId, { since = 0, seqs = null, limit = null } = {}) {
+  const file = swarmPaths(appHome, swarmId).board;
+  let raw;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    if (e.code === 'ENOENT') return [];
+    throw e;
+  }
+  const seqSet = Array.isArray(seqs) && seqs.length ? new Set(seqs.map(Number)) : null;
+  const out = [];
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const entry = JSON.parse(line);
+      if (seqSet) {
+        if (seqSet.has(entry.seq)) out.push(entry);
+      } else if (Number(entry.seq) > Number(since || 0)) {
+        out.push(entry);
+      }
+    } catch {}
+  }
+  if (typeof limit === 'number' && limit > 0 && out.length > limit) {
+    return out.slice(-limit);
+  }
+  return out;
+}
+
+export function appendPost(appHome, swarmId, entryInput) {
+  const p = swarmPaths(appHome, swarmId);
+  ensureDir(p.dir);
+  ensureDir(p.logsDir);
+  const existing = readPosts(appHome, swarmId);
+  const lastSeq = existing.length ? Number(existing[existing.length - 1].seq) || 0 : 0;
+  const entry = {
+    seq: lastSeq + 1,
+    ts: entryInput.ts ?? Date.now(),
+    from: entryInput.from,
+    to: Array.isArray(entryInput.to) ? entryInput.to : [],
+    text: String(entryInput.text ?? ''),
+    channel: entryInput.channel || 'general',
+    kind: entryInput.kind || 'message',
+    ...(entryInput.screenshot ? { screenshot: entryInput.screenshot } : {}),
+  };
+  fs.appendFileSync(p.board, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+  try { syncIndex(appHome); } catch {}
+  return entry;
+}
+
+/** Writes a compact index.json so UI surfaces (herdr-chat strip) can read active swarms in one file read without spawning node. */
+export function syncIndex(appHome = defaultAppHome()) {
+  const base = swarmBaseDir(appHome);
+  let entries;
+  try {
+    entries = fs.readdirSync(base, { withFileTypes: true });
+  } catch (e) {
+    if (e.code === 'ENOENT') return [];
+    throw e;
+  }
+  const swarms = [];
+  for (const ent of entries) {
+    if (!ent.isDirectory() || !SWARM_ID_RE.test(ent.name)) continue;
+    const plan = readPlan(appHome, ent.name);
+    const membersData = readMembers(appHome, ent.name);
+    if (!plan && !membersData) continue;
+    const members = membersData?.members ?? {};
+    const memberList = Object.values(members).filter(Boolean);
+    const active = memberList.filter((m) => m.status !== 'killed');
+    const providers = [];
+    const seenProv = new Set();
+    const coordProv = plan?.coordinator?.provider || null;
+    if (coordProv && !seenProv.has(coordProv)) { seenProv.add(coordProv); providers.push(coordProv); }
+    for (const m of active) {
+      if (m.provider && !seenProv.has(m.provider)) { seenProv.add(m.provider); providers.push(m.provider); }
+    }
+    const rateLimitedCount = active.filter((m) => Boolean(m.rateLimit)).length;
+    swarms.push({
+      swarmId: ent.name,
+      title: plan?.title || ent.name,
+      goal: plan?.goal || null,
+      cwd: plan?.cwd || null,
+      coordinatorTerminal: plan?.coordinator?.terminal || null,
+      coordinatorProvider: coordProv,
+      activeCount: active.length,
+      totalCount: memberList.length,
+      providers,
+      rateLimitedCount,
+      updatedAt: plan?.updatedAt ?? plan?.createdAt ?? 0,
+    });
+  }
+  swarms.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+  writeJson(swarmIndexPath(appHome), { updatedAt: Date.now(), swarms });
+  return swarms;
+}
+
+/** Scans native Antigravity `.system_generated/swarm` folders for read-only display alongside herdr-swarm sessions. */
+export function readNativeAgySwarms({ brainDir = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain'), limit = 6 } = {}) {
+  let convs;
+  try {
+    convs = fs.readdirSync(brainDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const found = [];
+  for (const ent of convs) {
+    if (!ent.isDirectory()) continue;
+    const swarmRoot = path.join(brainDir, ent.name, '.system_generated', 'swarm');
+    let stat;
+    try {
+      stat = fs.statSync(swarmRoot);
+    } catch {
+      continue;
+    }
+    if (!stat.isDirectory()) continue;
+    const overview = readJson(path.join(swarmRoot, 'overview.json'), null) || readJson(path.join(swarmRoot, 'state.json'), null) || {};
+    const roster = readJson(path.join(swarmRoot, 'roster.json'), null) || readJson(path.join(swarmRoot, 'members.json'), null) || {};
+    let boardPosts = [];
+    for (const fname of ['board.jsonl', 'messages.jsonl']) {
+      try {
+        const raw = fs.readFileSync(path.join(swarmRoot, fname), 'utf8');
+        let seq = 0;
+        for (const line of raw.split('\n')) {
+          if (!line.trim()) continue;
+          try {
+            const p = JSON.parse(line);
+            seq += 1;
+            boardPosts.push({
+              seq: Number(p.seq || seq),
+              ts: p.ts || p.timestamp || stat.mtimeMs,
+              from: p.from || p.sender || 'coordinator',
+              to: Array.isArray(p.to) ? p.to : [],
+              text: String(p.text || p.body || p.message || ''),
+              channel: p.channel || 'general',
+              kind: p.kind || 'message',
+            });
+          } catch {}
+        }
+        if (boardPosts.length) break;
+      } catch {}
+    }
+    const membersObj = {};
+    const rawMembers = Array.isArray(roster) ? roster : Array.isArray(roster.members) ? roster.members : Object.entries(roster.members || roster || {}).map(([k, v]) => ({ name: k, ...(v && typeof v === 'object' ? v : {}) }));
+    for (const m of rawMembers) {
+      if (!m?.name || m.name === 'coordinator') continue;
+      membersObj[m.name] = {
+        name: m.name,
+        role: m.role || 'worker',
+        provider: 'agy',
+        model: m.model || null,
+        workspace: m.workspace || 'inherit',
+        status: m.status || m.state || 'waiting',
+        terminal: null,
+        chatId: null,
+      };
+    }
+    const activeCount = Object.values(membersObj).filter((m) => m.status !== 'killed').length;
+    found.push({
+      swarmId: `agy:${ent.name.slice(0, 12)}`,
+      source: 'agy-native',
+      readOnly: true,
+      title: overview.title || `Native agy swarm (${ent.name.slice(0, 8)})`,
+      goal: overview.goal || null,
+      cwd: overview.cwd || null,
+      updatedAt: Number(overview.updatedAt || stat.mtimeMs || 0),
+      activeCount,
+      totalCount: Object.keys(membersObj).length,
+      plan: {
+        title: overview.title || `Native agy swarm (${ent.name.slice(0, 8)})`,
+        goal: overview.goal || null,
+        cwd: overview.cwd || null,
+        coordinator: { provider: 'agy', terminal: null },
+        tasks: Array.isArray(overview.groups) ? overview.groups : Array.isArray(overview.tasks) ? overview.tasks : [],
+      },
+      members: membersObj,
+      posts: boardPosts.slice(-80),
+    });
+  }
+  return found.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)).slice(0, limit);
+}
+
+export function listSwarms(appHome = defaultAppHome(), { cwd = null, activeOnly = false } = {}) {
+  const base = swarmBaseDir(appHome);
+  let entries;
+  try {
+    entries = fs.readdirSync(base, { withFileTypes: true });
+  } catch (e) {
+    if (e.code === 'ENOENT') return [];
+    throw e;
+  }
+  const wantCwd = cwd ? path.resolve(cwd) : null;
+  const out = [];
+  for (const ent of entries) {
+    if (!ent.isDirectory() || !SWARM_ID_RE.test(ent.name)) continue;
+    const plan = readPlan(appHome, ent.name);
+    const membersData = readMembers(appHome, ent.name);
+    if (!plan && !membersData) continue;
+    const swarmCwd = plan?.cwd ? path.resolve(plan.cwd) : null;
+    if (wantCwd && swarmCwd && swarmCwd !== wantCwd) continue;
+    const members = membersData?.members ?? {};
+    const memberList = Object.values(members);
+    const activeCount = memberList.filter((m) => m?.status !== 'killed').length;
+    if (activeOnly && activeCount === 0) continue;
+    out.push({
+      swarmId: ent.name,
+      title: plan?.title || ent.name,
+      goal: plan?.goal || null,
+      cwd: plan?.cwd || null,
+      createdAt: plan?.createdAt ?? null,
+      updatedAt: plan?.updatedAt ?? null,
+      activeCount,
+      totalCount: memberList.length,
+    });
+  }
+  return out.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+}
+
+/** Extracts @mentions from post text without matching email addresses; resolves @all, @coordinator, exact names, and group prefixes (@fix -> fix-1..). */
+export function parseMentions(text, membersObj = {}) {
+  const src = String(text ?? '');
+  const activeNames = Object.entries(membersObj || {})
+    .filter(([, m]) => m && m.status !== 'killed')
+    .map(([name]) => name);
+  const activeSet = new Set(activeNames);
+  const resolved = [];
+  const seen = new Set();
+  const add = (name) => {
+    if (!seen.has(name)) {
+      seen.add(name);
+      resolved.push(name);
+    }
+  };
+
+  const re = /(?:^|[\s(\[{,"'])@([a-z0-9][a-z0-9_-]{0,23})(?=$|[\s.,!?;:\])}"'])/gi;
+  for (const m of src.matchAll(re)) {
+    const token = m[1].toLowerCase();
+    if (token === 'all') {
+      add('coordinator');
+      for (const n of activeNames) add(n);
+      continue;
+    }
+    if (token === 'coordinator') {
+      add('coordinator');
+      continue;
+    }
+    if (activeSet.has(token)) {
+      add(token);
+      continue;
+    }
+    const prefix = `${token}-`;
+    for (const n of activeNames) {
+      if (n.startsWith(prefix) && /^\d+$/.test(n.slice(prefix.length))) {
+        add(n);
+      }
+    }
+  }
+  return resolved;
+}
+
+export function classifyAgyTier(id, displayName = '') {
+  const s = `${id} ${displayName}`.toLowerCase();
+  if (s.includes('orchestrator')) return 'orchestrator';
+  if (/-(?:low|lite)\b/.test(id.toLowerCase()) || /^gemini-4-hydrogen-(?:low|medium)$/i.test(id)) return 'lightweight';
+  if (/(?:carbon|opus)/i.test(s) || /-xhigh\b/i.test(id)) return 'flagship';
+  return 'fast';
+}
+
+/** Parses tab-delimited `agy models` output while keeping Orchestrator and Claude 5.5 models. */
+export function parseAgyModels(stdout) {
+  const out = [];
+  const seen = new Set();
+  for (const line of String(stdout ?? '').split(/\r?\n/)) {
+    const tab = line.indexOf('\t');
+    if (tab <= 0) continue;
+    const id = line.slice(0, tab).trim();
+    const displayName = line.slice(tab + 1).trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      displayName: displayName || id,
+      provider: 'agy',
+      tier: classifyAgyTier(id, displayName),
+    });
+  }
+  return out;
+}
+
+export function parseMemoryPressure(stdout) {
+  const m = /System-wide memory free percentage:\s*(\d+)\s*%/i.exec(String(stdout ?? ''));
+  return m ? Number(m[1]) : null;
+}
+
+/** Builds provider-specific `herdr-chat-subagent` argv and optional post-boot `/model` command. */
+export function buildSubagentLaunch({ provider, model = null, bypass = false, subagentBin = 'herdr-chat-subagent', cwd = process.cwd() }) {
+  if (!VALID_PROVIDERS.has(provider)) {
+    throw new Error(`Unsupported provider "${provider}": expected one of ${[...VALID_PROVIDERS].join(', ')}`);
+  }
+  const extra = [];
+  let postReadyCommand = null;
+  if (provider === 'claude') {
+    if (model) extra.push('--model', model);
+    if (bypass) extra.push('--dangerously-skip-permissions');
+  } else if (provider === 'codex') {
+    if (model) extra.push('-c', `model=${model}`);
+    if (bypass) extra.push('--dangerously-bypass-approvals-and-sandbox');
+  } else if (provider === 'agy') {
+    if (bypass) extra.push('--dangerously-skip-permissions');
+    if (model) postReadyCommand = model.includes('/') ? `/model ${model}` : `/model agy/${model}`;
+  }
+  const argv = [
+    subagentBin,
+    '--provider',
+    provider,
+    ...(cwd ? ['--cwd', cwd] : []),
+    ...(extra.length ? ['--', ...extra] : []),
+  ];
+  return { argv, postReadyCommand };
+}
+
+export function buildWorkerBrief({
+  swarmId,
+  name,
+  role = 'worker',
+  workspace = 'worktree',
+  cwd,
+  allow = [],
+  brief,
+  coordinatorTerminal = null,
+  logPath,
+}) {
+  const ownershipRule =
+    workspace === 'reviewer' || role === 'reviewer' || role === 'verifier'
+      ? `reviewer/verifier: inspect files and run read-only verification checks/tests in ${cwd}. Never edit files, commit, or push unless explicitly told otherwise.`
+      : workspace === 'worktree'
+        ? `worktree: edit ONLY inside your isolated worktree at ${cwd}. Never edit the coordinator's main working tree, and do not merge or push directly.`
+        : workspace === 'split'
+          ? `split: edit ONLY files matching this allowlist (${(allow || []).join(', ') || 'as specified in brief'}) under ${cwd}. Never touch files outside your ownership.`
+          : `inherit: work inside ${cwd} and touch only files explicitly owned by ${name} in your assignment.`;
+
+  return [
+    `<swarm id="${swarmId}" member="${name}" role="${role}" workspace="${workspace}" coordinator="${coordinatorTerminal || 'none'}">`,
+    `Assignment for @${name}:`,
+    brief,
+    '',
+    'Rules:',
+    `1. Ownership: ${ownershipRule}`,
+    '2. Context hygiene: write verbose command/build logs to `' + logPath + '` instead of flooding the board.',
+    '3. Team communication (via herdr-swarm MCP):',
+    `   - Call swarm_read(swarm_id="${swarmId}", reader="${name}") to catch up on board messages.`,
+    `   - When done, blocked, or handing off to a teammate (e.g. @verifier or @coordinator), call swarm_post(swarm_id="${swarmId}", from="${name}", text="...") citing TOUCHED files, proof commands run, and any blockers.`,
+    '   - @mentions wake targets automatically via hc send (0 tokens while idle); do not sleep/poll in a loop.',
+    '4. Never stop or restart shared servers, databases, or simulators you did not start.',
+    '</swarm>',
+  ].join('\n');
+}
+
+/** Deterministic 0-token stall diagnosis over members, live hc states, and unread board posts. */
+export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordinatorLastReadSeq = 0 }) {
+  const activeEntries = Object.entries(members).filter(([, m]) => m && m.status !== 'killed');
+  if (!activeEntries.length) return null;
+
+  for (const [, m] of activeEntries) {
+    const live = m.terminal ? liveMap[m.terminal] : null;
+    if (live && live.state === 'live' && (live.status === 'working' || live.status === 'starting')) {
+      return null;
+    }
+  }
+
+  const unaddressedSeqs = [];
+  for (const p of posts) {
+    if (Number(p.seq) <= Number(coordinatorLastReadSeq || 0)) continue;
+    if (p.from === 'coordinator' || p.kind === 'killed' || p.kind === 'stall') continue;
+    unaddressedSeqs.push(p.seq);
+  }
+
+  const unreadMentions = {};
+  for (const [name, m] of activeEntries) {
+    const lastRead = Number(m.lastReadSeq || 0);
+    const seqs = [];
+    for (const p of posts) {
+      if (Number(p.seq) <= lastRead) continue;
+      if (p.from === name || p.kind === 'killed' || p.kind === 'stall') continue;
+      if (Array.isArray(p.to) && p.to.includes(name)) seqs.push(p.seq);
+    }
+    if (seqs.length) unreadMentions[name] = seqs;
+  }
+
+  if (!unaddressedSeqs.length && !Object.keys(unreadMentions).length) return null;
+
+  const parts = [];
+  if (unaddressedSeqs.length) parts.push(`unaddressed posts #${unaddressedSeqs.join(', #')}`);
+  const mentionEntries = Object.entries(unreadMentions);
+  if (mentionEntries.length) {
+    parts.push(`unread mentions for ${mentionEntries.map(([n, s]) => `@${n} (#${s.join(', #')})`).join('; ')}`);
+  }
+  return {
+    stalled: true,
+    reason: `All workers idle with ${parts.join(' and ')}`,
+    unaddressedSeqs,
+    unreadMentions,
+  };
+}

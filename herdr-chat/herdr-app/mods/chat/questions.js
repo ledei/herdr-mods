@@ -225,8 +225,8 @@ export class QuestionsForm {
   }
 
   // `id`: the dialog's, so a new card's questions start scrolled to the top. `scroll`: the list's
-  // ScrollHandle (null before Herdr 0.1.15): its direct children are the questions.
-  view(t, answer, c, id, scroll) {
+  // ScrollHandle (null when rendered inline inside the timeline or before Herdr 0.1.15).
+  view(t, answer, c, id, scroll, { inline = false } = {}) {
     const qs = this.questions;
     const ready = this.answers() != null;
     const accent = t.accent ?? t.foreground;
@@ -293,10 +293,9 @@ export class QuestionsForm {
           .hover((s) => s.opacity(ready ? 0.9 : 1)).on_click((_e, cx) => { const a = this.answers(); if (a) answer("answers", a, cx); })
           .child("Submit")))
       .child(div().px(6).pb(2).text_size(11).text_color(t.dim).child(this.hint()));
-    return [
-      // The questions scroll when they don't fit the chat; AgentGate action bar stays under them.
-      v_flex().id(`dlg-questions-${id}`).min_h(0).overflow_y_scroll().when(Boolean(scroll), (e) => e.track_scroll(scroll)).gap(SPACE.block).children(blocks),
-      footer,
-    ];
+    const list = inline
+      ? v_flex().id(`dlg-questions-${id}`).gap(SPACE.block).children(blocks)
+      : v_flex().id(`dlg-questions-${id}`).min_h(0).overflow_y_scroll().when(Boolean(scroll), (e) => e.track_scroll(scroll)).gap(SPACE.block).children(blocks);
+    return [list, footer];
   }
 }

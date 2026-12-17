@@ -157,13 +157,13 @@ export class DialogCard {
   }
 
   // answer(kind, value, cx): kind "value" | "confirm" | "cancel" | "submit"
-  view(d, pending, t, answer, c) {
+  view(d, pending, t, answer, c, { inline = false } = {}) {
     if (d.method === "permission") return this.permissionView(d, pending, t, answer, c);
     if (d.method === "questions") {
       const n = (d.questions ?? []).length;
       const subtitle = n > 1 ? `${n} questions · choose options below` : "Select an option or type a custom reply";
-      return this.frame(d, pending, t, answer, { iconName: "help", tone: "accent", subtitle, cancelLabel: "cancel" })
-        .children(this.form.view(t, answer, c, d.id, this.scroll));
+      return this.frame(d, pending, t, answer, { iconName: "help", tone: "accent", subtitle, cancelLabel: "cancel", inline })
+        .children(this.form.view(t, answer, c, d.id, inline ? null : this.scroll, { inline }));
     }
     const g = gateTheme(t);
     const [head, ...rest] = String(d.title ?? "").split("\n");
@@ -240,7 +240,8 @@ export class DialogCard {
     const badge = div().flex_none().w(42).h(42).rounded(12).flex().items_center().justify_center()
       .bg(alpha(toneColor, 0.14)).border_1().border_color(alpha(toneColor, 0.24))
       .child(icon(opts.iconName ?? "shield", 19).text_color(toneColor));
-    return v_flex().min_h(0).gap(6).p(6).rounded(20).border_1().border_color(alpha(g.border, 0.9)).bg(g.surface).shadow_lg()
+    const card = v_flex().gap(6).p(6).rounded(opts.inline ? 16 : 20).border_1().border_color(alpha(g.border, 0.9)).bg(g.surface);
+    return (opts.inline ? card.shadow_sm() : card.min_h(0).shadow_lg())
       .child(h_flex().flex_none().px(8).pt(8).pb(6).gap(12).items_center()
         .child(badge)
         .child(v_flex().flex_1().min_w(0).gap(2)

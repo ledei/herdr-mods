@@ -2,7 +2,7 @@
 // The box is Linux: the Windows forms an agent writes (file:///C:/…, UNC) are only checked here.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { linkTarget } from "../../herdr-app/mods/chat/links.js";
+import { BROWSER_OPEN_KEY, findBrowserPanel, linkTarget, openWebUrl } from "../../herdr-app/mods/chat/links.js";
 
 const file = (path: string, line: number | null = null) => ({ kind: "file", path, line });
 
@@ -42,4 +42,41 @@ test("links: network paths, other schemes and in-page anchors are refused", () =
     "mailto:a@b.c", "javascript:alert(1)", "vscode://file/x", "ftp://example.com/a", "#section", "", "file://"]) {
     assert.equal(linkTarget(url).kind, "refused", url);
   }
+});
+
+test("openWebUrl routes to Browser mod when present in layout and falls back to cx.open_url otherwise", () => {
+  const shared = new Map<string, unknown>();
+  const runs: Array<[string, unknown]> = [];
+  const external: string[] = [];
+  const tree = { id: "root", children: [{ id: "panel", children: [{ id: "panel-body", children: [{ id: "files" }, { id: "browser" }] }] }] };
+
+  assert.deepEqual(findBrowserPanel(tree), { child: "browser", stack: "panel-body", panel: "panel" });
+  const modeInApp = openWebUrl("https://example.com/docs", { open_url: (u) => external.push(u) }, {
+    layout: () => tree,
+    setShared: (k, v) => { shared.set(k, v); },
+    run: (cmd, args) => { runs.push([cmd, args]); },
+  });
+  assert.equal(modeInApp, "browser");
+  assert.equal((shared.get(BROWSER_OPEN_KEY) as { url?: string } | undefined)?.url, "https://example.com/docs");
+  assert.deepEqual(runs, [
+    ["layout.select", { stack: "panel-body", child: "browser" }],
+    ["layout.show", { id: "panel" }],
+  ]);
+  assert.equal(external.length, 0);
+
+  const customTree = { id: "root", children: [{ id: "right-stack", children: [{ id: "web-pane", mod: "browser" }] }] };
+  assert.deepEqual(findBrowserPanel(customTree), { child: "web-pane", stack: "right-stack", panel: "panel" });
+
+  runs.length = 0;
+  const external2: string[] = [];
+  const noBrowser = { id: "root", children: [{ id: "panel", children: [{ id: "panel-body", children: [{ id: "files" }] }] }] };
+  assert.equal(findBrowserPanel(noBrowser), null);
+  const modeExt = openWebUrl("https://example.com/ext", { open_url: (u) => external2.push(u) }, {
+    layout: () => noBrowser,
+    setShared: (k, v) => { shared.set(k, v); },
+    run: (cmd, args) => { runs.push([cmd, args]); },
+  });
+  assert.equal(modeExt, "external");
+  assert.deepEqual(external2, ["https://example.com/ext"]);
+  assert.equal(runs.length, 0);
 });

@@ -219,6 +219,7 @@ let mockExecImpl = async () => ({ code: 0, stdout: "", stderr: "" });
 let mockHcImpl = async () => ({ code: 0, stdout: "", stderr: "" });
 let mockTerminals = [];
 let mockPanes = [];
+let mockLayout = null;
 const runCalls = [];
 let mockAppHome = "/tmp/herdr-app";
 let mockHome = "/tmp/user-home";
@@ -279,6 +280,7 @@ const STUB_EXPORTS = {
     export const hc = (...a) => globalThis.__herdrHooks.hc(...a);
     export const home = () => globalThis.__herdrHooks.home();
     export const knownAgents = async () => [];
+    export const layout = () => globalThis.__herdrHooks.layout();
     export const nextCommand = async () => new Promise(() => {});
     export const notify = () => {};
     export const openOverlay = () => null;
@@ -315,6 +317,7 @@ globalThis.__herdrHooks = {
   hc: (...a) => mockHcImpl(...a),
   terminals: () => mockTerminals,
   panes: () => mockPanes,
+  layout: () => mockLayout,
   run: (...a) => { runCalls.push(a); },
   shared: (k) => sharedStore.get(k),
   setShared: (k, v) => (v == null ? sharedStore.delete(k) : sharedStore.set(k, v)),
@@ -334,16 +337,18 @@ registerHooks({
 });
 
 const { Composer, bindComposerKeys, maxEffortGlowSpec, mentionToken, parseMentionTokenId } = await import("../../herdr-app/mods/chat/composer.js");
-const { branchChip, contextBreakdown, detectQuestionPrompt, footerControls, queueChips, rateLimitBannerState, shortProviderName, summarizeQueuedMessage } = await import("../../herdr-app/mods/chat/chrome.js");
+const { branchChip, contextBreakdown, detectQuestionPrompt, footerControls, formatQuickAnswers, queueChips, rateLimitBannerState, shortProviderName, summarizeQueuedMessage } = await import("../../herdr-app/mods/chat/chrome.js");
 const { QuestionsForm } = await import("../../herdr-app/mods/chat/questions.js");
 const { DialogCard, gateScopeLabel, partitionGateChoices } = await import("../../herdr-app/mods/chat/dialogs.js");
 const { Store } = await import("../../herdr-app/mods/chat/store.js");
 const { default: HerdrChat, detectMissingTools, normalizeProviderArg } = await import("../../herdr-app/mods/chat/main.js");
-const { MENTION_ROWS, attachmentMentionItems, hcMentionItems, mentionBadge, menuView, wheel } = await import("../../herdr-app/mods/chat/menus.js");
+const { MENTION_ROWS, attachmentMentionItems, hcMentionItems, isMentionDeck, mentionBadge, menuView, slashItems, wheel } = await import("../../herdr-app/mods/chat/menus.js");
 const { Connection } = await import("../../herdr-app/mods/chat/connection.js");
 const { PANES_KEY, STAGE_KEY } = await import("../../herdr-app/mods/chat/stage.js");
 const { MAIN_DRAFT_PREFIX, SIDE_ALIVE_PREFIX, SIDE_INBOX_PREFIX, SIDE_SEED_PREFIX, buildClientBtwPrompt, buildSideChatSeed, clientBtwArgs, formatClientBtwCard } = await import("../../herdr-app/mods/chat/btw.js");
-const { callChipParts, callChipProgress, formatCallTime, formatThinkTime, item: cardItem, parseUserAnnotations, thinking, thoughtSteps, tool } = await import("../../herdr-app/mods/chat/cards.js");
+const { callChipParts, callChipProgress, compactToolArgs, formatCallTime, formatThinkTime, item: cardItem, parseUserAnnotations, row: cardRow, splitGroupSummary, thinking, thoughtSteps, tool } = await import("../../herdr-app/mods/chat/cards.js");
+const { defaultOpen, groupSummary } = await import("../../herdr-app/mods/chat/rows.js");
+const { AUTO_RESUME_PROMPT, MAX_AUTO_ATTEMPTS, SKEW_CUSHION_MS, USAGE_PREFS_KEY, USAGE_REFRESH_KEY, USAGE_STATE_KEY, formatCountdown, matchUsageWindow, parseResetDurationMs, planAutoResume } = await import("../../herdr-app/mods/chat/auto-resume.js");
 
 function makeCx() {
   return {
@@ -554,18 +559,63 @@ test("chat UI: provider chip, /agent refusal while working, Continue now quick o
   assert.equal(v.composer.focused, true);
 });
 
-test("chat UI: rate-limit banner condition and 1-click switch to agy", async () => {
+test("chat UI: rate-limit banner condition and bidirectional 1-click failover switch", async () => {
   const now = 1_000_000;
   assert.equal(rateLimitBannerState({ rateLimit: null, limits: [] }, "claude", now), null);
-  assert.equal(rateLimitBannerState({ rateLimit: { message: "limit" }, limits: [] }, "agy", now), null);
+  assert.equal(rateLimitBannerState({ rateLimit: null, limits: [{ label: "5h", usedPercent: 96, resetsAt: now + 1000 }] }, "agy", now), null);
+  assert.deepEqual(rateLimitBannerState({ rateLimit: { message: "limit" }, limits: [] }, "agy", now), {
+    kind: "rateLimit",
+    message: "limit",
+    continueNow: true,
+    fallbackProvider: "claude",
+    fallbackProviders: ["claude", "codex"],
+    canSwitchAgy: false,
+  });
   assert.equal(rateLimitBannerState({ rateLimit: null, limits: [{ label: "5h", usedPercent: 95, resetsAt: now - 10 }] }, "claude", now), null);
   assert.equal(rateLimitBannerState({ rateLimit: null, limits: [{ label: "5h", usedPercent: 94, resetsAt: now + 1000 }] }, "claude", now), null);
 
   const hot = rateLimitBannerState({ rateLimit: null, limits: [{ label: "5h", usedPercent: 96, resetsAt: now + 1000 }] }, "claude", now);
-  assert.deepEqual({ kind: hot.kind, continueNow: hot.continueNow }, { kind: "limits", continueNow: false });
+  assert.deepEqual(
+    { kind: hot.kind, continueNow: hot.continueNow, canSwitchAgy: hot.canSwitchAgy, fallbackProvider: hot.fallbackProvider },
+    { kind: "limits", continueNow: false, canSwitchAgy: true, fallbackProvider: "agy" },
+  );
 
   const rl = rateLimitBannerState({ rateLimit: { provider: "claude", message: "429 limit" }, limits: [] }, "claude", now);
-  assert.deepEqual(rl, { kind: "rateLimit", message: "429 limit", continueNow: true });
+  assert.deepEqual(rl, {
+    kind: "rateLimit",
+    message: "429 limit",
+    continueNow: true,
+    fallbackProvider: "agy",
+    fallbackProviders: ["agy", "codex"],
+    canSwitchAgy: true,
+  });
+
+  // Zero-agy setup (never had agy): claude falls back directly to codex
+  const noAgyRl = rateLimitBannerState(
+    { rateLimit: { provider: "claude", message: "429 limit" }, limits: [] },
+    "claude",
+    now,
+    { installedProviders: ["claude", "codex"] },
+  );
+  assert.equal(noAgyRl.fallbackProvider, "codex");
+  assert.deepEqual(noAgyRl.fallbackProviders, ["codex"]);
+  assert.equal(noAgyRl.canSwitchAgy, false);
+
+  // Blocked fallback deprioritization via usage-limits state (claude blocked -> codex ranked ahead)
+  const blockedUsage = rateLimitBannerState(
+    { rateLimit: { provider: "agy", message: "Quota exhausted" }, limits: [] },
+    "agy",
+    now,
+    {
+      installedProviders: ["claude", "agy", "codex"],
+      usageLimitsState: {
+        claude: { report: { observedAt: Math.floor(now / 1000), windows: [{ id: "5h", percent: 100, resetsAt: Math.floor((now + 600_000) / 1000) }] } },
+        codex: { report: { observedAt: Math.floor(now / 1000), windows: [{ id: "5h", percent: 10 }] } },
+      },
+    },
+  );
+  assert.equal(blockedUsage.fallbackProvider, "codex");
+  assert.deepEqual(blockedUsage.fallbackProviders, ["codex", "claude"]);
 
   const v = makeView("claude");
   v.store.state.rateLimit = { provider: "claude", message: "429 limit" };
@@ -573,7 +623,20 @@ test("chat UI: rate-limit banner condition and 1-click switch to agy", async () 
   await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual(v.reqs.at(-1), { op: "switch_provider", args: { provider: "agy", continueNow: true } });
 
-  // Clears cleanly when rateLimit clears or provider becomes agy
+  // Bidirectional agy -> claude control + openProviderPicker quick failover item
+  const vAgy = makeView("agy");
+  vAgy.installedProviders = ["claude", "agy", "codex"];
+  vAgy.store.state.rateLimit = { provider: "agy", message: "Quota exhausted" };
+  vAgy.openProviderPicker(makeCx());
+  assert.equal(vAgy.picker.all[0].value, "claude:continue");
+  assert.equal(vAgy.picker.all[0].label, "Switch to Claude Code & Continue now");
+  vAgy.picker = null;
+
+  vAgy.control("switch:claude", makeCx());
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(vAgy.reqs.at(-1), { op: "switch_provider", args: { provider: "claude", continueNow: true } });
+
+  // Clears cleanly when rateLimit clears
   v.store.state.rateLimit = null;
   assert.equal(rateLimitBannerState(v.store.state, "claude", now), null);
 });
@@ -1006,13 +1069,35 @@ test("detectQuestionPrompt and quick:yes-all banner handle text choices without 
     itemId: "a2",
     hasRecommended: true,
     reply: "Yes to all (use recommended defaults)",
+    questions: [
+      {
+        prompt: "Which head?",
+        options: [
+          { key: "1", marker: "[1]", label: "Commit 24 files", recommended: true, reply: "[1] Commit 24 files" },
+          { key: "2", marker: "[2]", label: "Stash them", recommended: false, reply: "[2] Stash them" },
+        ],
+      },
+    ],
   });
 
   // Numbered choices with question mark (without Recommended)
   const qpPlain = detectQuestionPrompt([
     { id: "a3", kind: "assistant", streaming: false, text: "Pick one?\n1. Option A\n2. Option B" },
   ]);
-  assert.deepEqual(qpPlain, { itemId: "a3", hasRecommended: false, reply: "Yes to all" });
+  assert.deepEqual(qpPlain, {
+    itemId: "a3",
+    hasRecommended: false,
+    reply: "Yes to all",
+    questions: [
+      {
+        prompt: "Pick one?",
+        options: [
+          { key: "1", marker: "1.", label: "Option A", recommended: false, reply: "1. Option A" },
+          { key: "2", marker: "2.", label: "Option B", recommended: false, reply: "2. Option B" },
+        ],
+      },
+    ],
+  });
 
   // Integration with HerdrChat banner() & control("quick:yes-all" / "quick:dismiss")
   const v = makeView("agy");
@@ -2231,5 +2316,904 @@ test("CallChip tool & agent cards: parts splitting, progress asymptote, timing, 
     }
   } finally {
     globalThis.__makeEl = origMakeEl;
+  }
+});
+
+test("Work groups default closed as CallChips and individual tools render on a quiet Thought Line rail", () => {
+  const t0 = 20000;
+  const doneGroup = {
+    id: "g-1",
+    kind: "group",
+    items: [
+      { id: "t1", kind: "tool", name: "Bash", status: "done", ts: t0, durationMs: 1200, detail: { type: "bash", command: "npm test" } },
+      { id: "t2", kind: "tool", name: "Read", status: "done", ts: t0 + 1200, durationMs: 300, detail: { type: "read", path: "/tmp/proj/a.js" } },
+    ],
+  };
+  const runningGroup = {
+    id: "g-2",
+    kind: "group",
+    items: [{ id: "t3", kind: "tool", name: "Bash", status: "running", ts: t0 + 100, detail: { type: "bash", command: "npm test" } }],
+  };
+  const errorGroup = {
+    id: "g-3",
+    kind: "group",
+    items: [
+      { id: "t4", kind: "tool", name: "Bash", status: "error", ts: t0, durationMs: 400, detail: { type: "bash", command: "false", exitCode: 1 } },
+      { id: "t5", kind: "tool", name: "Bash", status: "declined", ts: t0 + 500, detail: { type: "bash", command: "rm -rf /" } },
+    ],
+  };
+
+  assert.equal(defaultOpen(doneGroup), false);
+  assert.equal(defaultOpen(runningGroup), false);
+  assert.equal(defaultOpen(errorGroup), false);
+
+  const errSum = groupSummary(errorGroup.items);
+  assert.equal(errSum.failed, true);
+  assert.equal(errSum.declined, true);
+  assert.equal(errSum.failedCount, 1);
+  assert.equal(errSum.declinedCount, 1);
+  assert.equal(errSum.startTs, t0);
+
+  assert.deepEqual(splitGroupSummary("Ran 4 commands · read 10 files · edited 3 files"), {
+    primary: "Ran 4 commands",
+    rest: "· read 10 files · edited 3 files",
+  });
+  assert.deepEqual(splitGroupSummary("Ran 4 commands"), {
+    primary: "Ran 4 commands",
+    rest: "",
+  });
+
+  assert.equal(
+    compactToolArgs('{\n  "Arguments": {},\n  "ServerName": "atelier",\n  "ToolName": "atelier_view"\n}'),
+    "ServerName: atelier · ToolName: atelier_view",
+  );
+  assert.equal(compactToolArgs("not-json"), "not-json");
+  assert.equal(compactToolArgs("x".repeat(1300)).length, 1200);
+
+  const bareTheme = { background: "#111111", foreground: "#eeeeee", muted: "#999999", dim: "#666666" };
+  let openState;
+  const ctx = {
+    t: bareTheme,
+    mono: "Menlo",
+    cwd: "/tmp/proj",
+    colW: 720,
+    now: t0 + 2500,
+    expanded: new Set(["t6"]),
+    full: new Map(),
+    children: new Map(),
+    toggle() {},
+    openFile() {},
+    openLink() {},
+    more() {},
+    copy() {},
+    copied: () => false,
+    outputView: () => makeElement(),
+    groupOpen: () => openState,
+    groupAnim: () => null,
+    groupMeasured() {},
+  };
+  const mcpTool = {
+    id: "t6",
+    kind: "tool",
+    name: "mcp atelier atelier_view",
+    status: "done",
+    ts: t0,
+    durationMs: 5,
+    args: '{"Arguments":{},"ServerName":"atelier","ToolName":"atelier_view"}',
+    output: '{"mode":"canvas"}',
+    detail: { type: "generic", tool: "mcp atelier atelier_view" },
+  };
+  const editTool = {
+    id: "t7",
+    kind: "tool",
+    name: "Edit",
+    status: "done",
+    ts: t0,
+    durationMs: 80,
+    title: "Edit /tmp/proj/a.js",
+    detail: { type: "edit", path: "/tmp/proj/a.js", added: 3, removed: 1, diff: "@@ -1,1 +1,1 @@\n-old\n+new" },
+  };
+  ctx.expanded.add("t7");
+
+  const origMakeEl = globalThis.__makeEl;
+  const seen = new WeakSet();
+  globalThis.__makeEl = () => {
+    const raw = { __isEl: true };
+    const track = (x) => {
+      if (x && typeof x === "object" && x.__isEl) {
+        if (seen.has(x)) throw new Error("single-use element reused");
+        seen.add(x);
+      }
+      if (Array.isArray(x)) for (const y of x) track(y);
+    };
+    const proxy = new Proxy(raw, {
+      get(_t, prop) {
+        if (prop === "then") return undefined;
+        if (prop === "__isEl") return true;
+        if (prop === "child" || prop === "children") return (x) => { track(x); return proxy; };
+        if (prop === "when") return (cond, cb) => { if (cond && typeof cb === "function") cb(proxy); return proxy; };
+        return () => proxy;
+      },
+    });
+    return proxy;
+  };
+  try {
+    for (const grp of [doneGroup, runningGroup, errorGroup]) {
+      openState = undefined;
+      assert.doesNotThrow(() => cardRow(grp, ctx));
+      openState = true;
+      assert.doesNotThrow(() => cardRow(grp, ctx));
+    }
+    assert.doesNotThrow(() => tool(mcpTool, ctx));
+    assert.doesNotThrow(() => tool(editTool, ctx));
+    ctx.expanded.delete("t6");
+    assert.doesNotThrow(() => tool(mcpTool, ctx));
+  } finally {
+    globalThis.__makeEl = origMakeEl;
+  }
+});
+
+test("Question dialogs and quickPromptCard render inline inside the timeline instead of pinned in chat-bottom", () => {
+  const bareTheme = { background: "#111", foreground: "#eee", muted: "#888", dim: "#666" };
+  const answer = () => {};
+  const card = new DialogCard(() => {}, () => {});
+  const qDialog = {
+    id: "q-inline-1",
+    method: "questions",
+    title: "Clarify scope",
+    questions: [
+      { id: "q1", header: "Target", question: "Where should questions live?", allowOther: true, options: [{ label: "Inline", recommended: true }, { label: "Bottom" }] },
+    ],
+  };
+  card.sync(qDialog);
+  assert.doesNotThrow(() => card.view(qDialog, 1, bareTheme, answer, { expanded: new Set() }, { inline: true }));
+
+  const v = makeView("claude");
+  const cx = makeCx();
+  v.widthPt = 900;
+  v.dialog = new DialogCard(() => {}, () => {});
+  v.store.loaded = true;
+  v.store.hasOlder = false;
+  v.store.state.phase = "idle";
+  v.store.items = [
+    { id: "u1", kind: "user", ts: 1000, text: "Design the chat" },
+    { id: "a1", kind: "assistant", ts: 2000, text: "Here are two options:\n\n1. Option A (Recommended)\n2. Option B" },
+  ];
+
+  let capturedRows = [];
+  let toBottomCalls = 0;
+  let inBottom = false;
+  const bottomIds = [];
+  const renderedIds = [];
+
+  v.timeline = {
+    sticky: false,
+    top: 0,
+    viewH: 400,
+    shown: 0,
+    toBottom() { toBottomCalls++; this.sticky = true; },
+    trace() {},
+    rowsAt: () => 0,
+    view(rows, renderRow) {
+      inBottom = false;
+      capturedRows = rows;
+      for (const r of rows) renderRow(r);
+      return globalThis.__makeEl();
+    },
+  };
+
+  const origMakeEl = globalThis.__makeEl;
+  const seen = new WeakSet();
+  globalThis.__makeEl = () => {
+    const raw = { __isEl: true };
+    const track = (x) => {
+      if (x && typeof x === "object" && x.__isEl) {
+        if (seen.has(x)) throw new Error("single-use element reused");
+        seen.add(x);
+      }
+      if (Array.isArray(x)) for (const y of x) track(y);
+    };
+    const proxy = new Proxy(raw, {
+      get(_t, prop) {
+        if (prop === "then") return undefined;
+        if (prop === "__isEl") return true;
+        if (prop === "id") {
+          return (id) => {
+            renderedIds.push(id);
+            if (id === "chat-bottom") inBottom = true;
+            if (inBottom && (id === "dlg-questions-q-inline-1" || id === "quick-prompt-card")) bottomIds.push(id);
+            return proxy;
+          };
+        }
+        if (prop === "child" || prop === "children") return (x) => { track(x); return proxy; };
+        if (prop === "when") return (cond, cb) => { if (cond && typeof cb === "function") cb(proxy); return proxy; };
+        return () => proxy;
+      },
+    });
+    return proxy;
+  };
+
+  try {
+    // 1. Structured questions dialog mounts inline in timeline and suppresses activity row.
+    v.store.state.dialog = qDialog;
+    v.afterState(cx);
+    assert.equal(toBottomCalls, 1);
+
+    inBottom = false;
+    v.renderChat(cx);
+    assert.ok(capturedRows.some((r) => r.kind === "inline" && r.id === "inline-dlg-q-inline-1"));
+    assert.ok(!capturedRows.some((r) => r.kind === "activity"));
+    assert.ok(renderedIds.includes("dlg-questions-q-inline-1"));
+    assert.deepEqual(bottomIds, []);
+
+    // 2. Idle quickPromptCard also mounts inline in timeline instead of chat-bottom.
+    v.store.state.dialog = null;
+    v.afterState(cx);
+    renderedIds.length = 0;
+    inBottom = false;
+    v.renderChat(cx);
+    assert.ok(capturedRows.some((r) => r.kind === "inline" && r.id === "inline-quick-a1"));
+    assert.ok(renderedIds.includes("quick-prompt-card"));
+    assert.ok(renderedIds.includes("quick-dismiss"));
+    assert.ok(renderedIds.includes("quick-opt-0-0"));
+    assert.ok(renderedIds.includes("quick-opt-0-1"));
+    assert.deepEqual(bottomIds, []);
+
+    // 3. Permission gate stays pinned in chat-bottom, not inline in timeline.
+    v.store.state.dialog = {
+      id: "perm-1",
+      method: "permission",
+      title: "Run tests?",
+      choices: [
+        { id: "allow_once", label: "Allow once", kind: "allow" },
+        { id: "deny", label: "Deny", kind: "deny" },
+      ],
+    };
+    v.afterState(cx);
+    capturedRows = [];
+    v.renderChat(cx);
+    assert.ok(!capturedRows.some((r) => r.kind === "inline"));
+  } finally {
+    globalThis.__makeEl = origMakeEl;
+  }
+});
+
+test("auto-resume: parses reset durations, matches usage-limits windows, and plans single resume", () => {
+  const t0 = 1_797_500_000_000;
+  assert.equal(parseResetDurationMs("Individual quota reached. Resets in 39m1s.", t0), t0 + (39 * 60 + 1) * 1000);
+  assert.equal(parseResetDurationMs("Resets in 5m 39s.", t0), t0 + (5 * 60 + 39) * 1000);
+  assert.equal(parseResetDurationMs("Try again in 2h 4m", t0), t0 + (2 * 3600 + 4 * 60) * 1000);
+  assert.equal(parseResetDurationMs("No duration", t0), null);
+  assert.equal(formatCountdown(5 * 60_000 + 39_000), "5m 39s");
+  assert.equal(formatCountdown(0), "now");
+
+  const usageState = {
+    antigravity: {
+      report: {
+        observedAt: Math.floor(t0 / 1000),
+        windows: [
+          { id: "gemini-5h", short: "5h", long: "Gemini · 5-hour", percent: 100, resetsAt: Math.floor((t0 + 600_000) / 1000) },
+          { id: "3p-5h", short: "3P 5h", long: "Claude/GPT · 5h", percent: 40, resetsAt: Math.floor((t0 + 3_600_000) / 1000) },
+        ],
+      },
+    },
+  };
+  const gemWin = matchUsageWindow("agy", { provider: "google", id: "gemini-4-neon", name: "Gemini 4 Neon" }, usageState, t0);
+  assert.equal(gemWin.blocked, true);
+  assert.equal(gemWin.windowLabel, "Gemini · 5-hour");
+  const claudeOnAgy = matchUsageWindow("agy", { provider: "anthropic", id: "claude-4", name: "Claude 4" }, usageState, t0);
+  assert.equal(claudeOnAgy.blocked, false);
+
+  const rl = { provider: "agy", message: "Individual quota reached. Resets in 5m39s." };
+  const ep = { key: "k", provider: "agy", message: rl.message, at: t0, attempts: 0, lastSentAt: 0, sending: false, refreshRequested: false };
+  const before = planAutoResume({
+    rateLimit: rl, providerId: "agy", model: { id: "gemini-4-neon" },
+    usageLimitsState: usageState, globalEnabled: true, override: null, episode: ep, now: t0 + 60_000,
+  });
+  assert.equal(before.armed, true);
+  assert.equal(before.ready, false);
+
+  // Elapsed timer triggers ready
+  const afterTimer = planAutoResume({
+    rateLimit: rl, providerId: "agy", model: { id: "gemini-4-neon" },
+    usageLimitsState: usageState, globalEnabled: true, override: null, episode: ep,
+    now: t0 + (5 * 60 + 39) * 1000 + SKEW_CUSHION_MS,
+  });
+  assert.equal(afterTimer.ready, true);
+
+  // Live usage-limits report clearing early also triggers ready
+  const clearedState = {
+    antigravity: {
+      report: {
+        observedAt: Math.floor((t0 + 15_000) / 1000),
+        windows: [{ id: "gemini-5h", short: "5h", long: "Gemini · 5-hour", percent: 0, resetsAt: null }],
+      },
+    },
+  };
+  const early = planAutoResume({
+    rateLimit: rl, providerId: "agy", model: { id: "gemini-4-neon" },
+    usageLimitsState: clearedState, globalEnabled: true, override: null, episode: ep, now: t0 + 16_000,
+  });
+  assert.equal(early.clearedByUsageLimits, true);
+  assert.equal(early.ready, true);
+
+  // Respects MAX_AUTO_ATTEMPTS
+  const maxed = planAutoResume({
+    rateLimit: rl, providerId: "agy", globalEnabled: true, episode: { ...ep, attempts: MAX_AUTO_ATTEMPTS }, now: t0 + 999_000,
+  });
+  assert.equal(maxed.capped, true);
+  assert.equal(maxed.ready, false);
+});
+
+test("chat UI: banner shows Auto-resume controls for agy and tickAutoResume sends Continue once", async () => {
+  sharedStore.clear();
+  try {
+    const v = makeView("agy");
+    v.conn.status = "connected";
+    const t0 = 1_797_500_000_000;
+    v.store.state.phase = "idle";
+    v.store.state.model = { provider: "google", id: "gemini-4-neon", name: "Gemini 4 Neon" };
+    v.store.state.rateLimit = { provider: "agy", resetAt: t0 + 60_000, message: "Individual quota reached. Resets in 1m." };
+
+    const ids = [];
+    const tObj = {
+      foreground: "#eee", background: "#111", muted: "#888", blocked: "#fa0",
+      ansi1: "#f44", solid: "#48f", solid_foreground: "#fff", raised: "#222", input: "#333",
+    };
+    const origMakeEl = globalThis.__makeEl;
+    globalThis.__makeEl = (kind, tag) => {
+      const p = origMakeEl(kind, tag);
+      const origId = p.id;
+      return new Proxy(p, {
+        get(target, prop) {
+          if (prop === "id") return (id) => { ids.push(id); return origId(id); };
+          return target[prop];
+        },
+      });
+    };
+    try {
+      v.banner(tObj);
+      assert.ok(ids.includes("auto-resume-arm"));
+      assert.ok(ids.includes("rate-limit-switch"));
+
+      v.installedProviders = ["agy"];
+      ids.length = 0;
+      v.banner(tObj);
+      assert.ok(!ids.includes("rate-limit-switch"));
+      v.installedProviders = null;
+
+      sharedStore.set(USAGE_PREFS_KEY, { autoResume: true });
+      ids.length = 0;
+      v.banner(tObj);
+      assert.ok(ids.includes("auto-resume-cancel"));
+      assert.ok(ids.includes("rate-limit-switch"));
+    } finally {
+      globalThis.__makeEl = origMakeEl;
+    }
+
+    const cx = makeCx();
+    assert.equal(v.tickAutoResume(cx, t0 + 56_000), true);
+    assert.ok(typeof sharedStore.get(USAGE_REFRESH_KEY) === "number");
+    assert.equal(v.reqs.length, 0);
+
+    // Force rejection on first attempt to verify `sending` resets cleanly in `finally`
+    const origReq = v.req.bind(v);
+    let failOnce = true;
+    v.req = async (op, args, c) => {
+      if (op === "send" && failOnce) {
+        failOnce = false;
+        throw new Error("temporary network blip");
+      }
+      return origReq(op, args, c);
+    };
+
+    // At reset + skew cushion, fires once
+    assert.equal(v.tickAutoResume(cx, t0 + 60_000 + SKEW_CUSHION_MS), true);
+    // Second call immediately after must NOT double-fire
+    assert.equal(v.tickAutoResume(cx, t0 + 60_000 + SKEW_CUSHION_MS + 400), false);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(v.autoResumeEpisode.sending, false);
+    assert.equal(v.autoResumeEpisode.attempts, 1);
+
+    // After cooldown, second attempt succeeds cleanly
+    assert.equal(v.tickAutoResume(cx, t0 + 60_000 + SKEW_CUSHION_MS + 35_000), true);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(v.reqs.filter((r) => r.op === "send").length, 1);
+    assert.deepEqual(v.reqs.find((r) => r.op === "send").args, { text: AUTO_RESUME_PROMPT, mode: "auto" });
+  } finally {
+    sharedStore.clear();
+  }
+});
+
+test("HerdrChat.openLink opens web URLs in Browser mod when in layout, else OS browser", () => {
+  const v = makeView("claude");
+  const openedExternal = [];
+  const cx = { ...makeCx(), open_url: (u) => openedExternal.push(u) };
+  sharedStore.clear();
+  runCalls.length = 0;
+
+  try {
+    mockLayout = { id: "root", children: [{ id: "panel", children: [{ id: "panel-body", children: [{ id: "browser" }] }] }] };
+    v.openLink("https://reactbits.dev/c/micro/call-chip", cx);
+    assert.equal(sharedStore.get("herdr-browser.open")?.url, "https://reactbits.dev/c/micro/call-chip");
+    assert.deepEqual(runCalls, [
+      ["layout.select", { stack: "panel-body", child: "browser" }],
+      ["layout.show", { id: "panel" }],
+    ]);
+    assert.deepEqual(openedExternal, []);
+
+    runCalls.length = 0;
+    mockLayout = { id: "root", children: [{ id: "panel", children: [{ id: "panel-body", children: [{ id: "files" }] }] }] };
+    v.openLink("https://example.com/fallback", cx);
+    assert.deepEqual(openedExternal, ["https://example.com/fallback"]);
+    assert.deepEqual(runCalls, []);
+  } finally {
+    mockLayout = null;
+    runCalls.length = 0;
+    sharedStore.clear();
+  }
+});
+
+test("Skill calls mid-sentence reuse Mention Deck layout, inline cursor insertion, and click-to-remove", () => {
+  const cx = makeCx();
+  const skills = [
+    { command: "nova-design", name: "nova-design", source: "skill", description: "Design, redesign, polish, or review product UI" },
+    { command: "nova-stage", name: "nova-stage", source: "skill", description: "Build or revise presentations" },
+  ];
+  const commands = [
+    { name: "model", description: "Choose the model", source: "builtin" },
+    { name: "nova-design", description: skills[0].description, source: "skill" },
+    { name: "nova-stage", description: skills[1].description, source: "skill" },
+  ];
+
+  // Mid-sentence trigger matches user example and tracks live cursor position
+  const sample = "I usually just start from documents so /nova could you whip up a design";
+  const slashAt = sample.indexOf("/nova");
+  const curAt = sample.indexOf(" could");
+  const c = new Composer(cx, { skills: () => skills });
+  c.set(sample, { start: curAt, end: curAt });
+  const wMid = c.wanted();
+  assert.deepEqual(wMid, { kind: "slash", query: "nova", start: slashAt, skillsOnly: true });
+
+  const matched = slashItems(commands.filter((x) => x.source === "skill"), wMid.query);
+  assert.deepEqual(matched.map((x) => x.name), ["nova-stage", "nova-design"]);
+  assert.equal(slashItems(commands.filter((x) => x.source === "skill"), "nova-d")[0].name, "nova-design");
+
+  const skillMenu = { kind: "slash", query: wMid.query, items: matched, sel: 1, start: wMid.start, skillsOnly: true };
+  assert.equal(isMentionDeck(skillMenu), true);
+  assert.equal(isMentionDeck({ kind: "slash", query: "m", items: commands, sel: 0, start: 0, skillsOnly: false }), false);
+
+  // wheel uses MENTION_ROW_H (40px) for skill Mention Deck
+  const tenSkills = Array.from({ length: 10 }, (_, i) => ({ name: `skill-${i}`, description: "desc", source: "skill" }));
+  const longSkillMenu = { kind: "slash", items: tenSkills, sel: 0, top: 0, skillsOnly: true };
+  assert.equal(wheel(longSkillMenu, -30, 10), false);
+  assert.equal(wheel(longSkillMenu, -15, 10), true);
+  assert.equal(longSkillMenu.top, 1);
+
+  // Double render menuView + mentionBadge(skill) produces fresh GPUI elements with single-use guard
+  const t = {
+    foreground: "#eee", muted: "#999", dim: "#666", border: "#333",
+    popover: "#1c1c1c", hover: "#222", selected: "#333", accent: "#48f", ansi2: "#4f4", ansi4: "#48f",
+  };
+  const origMakeEl = globalThis.__makeEl;
+  const added = new WeakSet();
+  globalThis.__makeEl = () => {
+    const raw = { __isEl: true };
+    const track = (x) => {
+      if (x && typeof x === "object" && x.__isEl) {
+        if (added.has(x)) throw new Error("single-use element reused");
+        added.add(x);
+      }
+      if (Array.isArray(x)) for (const y of x) track(y);
+    };
+    const p = new Proxy(raw, {
+      get(target, prop) {
+        if (prop === "then") return undefined;
+        if (prop === "child") return (child) => { track(child); return p; };
+        if (prop === "children") return (list) => { track(list); return p; };
+        if (prop === "when") return (cond, fn) => { if (cond) fn(p); return p; };
+        if (prop in target) return target[prop];
+        return () => p;
+      },
+    });
+    return p;
+  };
+  try {
+    mentionBadge({ kind: "skill" }, t, false);
+    menuView(skillMenu, t, { onPick() {}, onWheel() {}, onOutside() {}, keys: () => null });
+    menuView(skillMenu, t, { onPick() {}, onWheel() {}, onOutside() {}, keys: () => null });
+  } finally {
+    globalThis.__makeEl = origMakeEl;
+  }
+
+  // Insert mid-sentence without doubling following space, then verify sent message lifts skill lead
+  c.menu = skillMenu;
+  c.insertSkill(skills[0]);
+  assert.equal(c.value, "I usually just start from documents so /nova-design could you whip up a design");
+  assert.equal(c.tokens().length, 1);
+  assert.equal(c.tokens()[0].token.id, "skill:nova-design");
+  assert.equal(c.message(), "/nova-design I usually just start from documents so nova-design could you whip up a design");
+
+  // Click skill pill removes it and shifts following @mention pill cleanly
+  c.set(`${c.value} @menus`);
+  c.insertFile("herdr-app/mods/chat/menus.js");
+  assert.equal(c.tokens().length, 2);
+  const clickedSkill = c.tokens()[0];
+  assert.equal(c.handleTokenClick(clickedSkill, cx), true);
+  assert.equal(c.tokens().length, 1);
+  assert.equal(c.tokens()[0].token.id, "mention:file:herdr-app/mods/chat/menus.js");
+  assert.equal(c.value.slice(c.tokens()[0].range.start, c.tokens()[0].range.end), "@herdr-app/mods/chat/menus.js");
+});
+
+test("Skill Mention Deck falls back cleanly when an older/ACP host tags skills as extension, and binds Tab in HerdrChatMenu > Input", () => {
+  const cx = makeCx();
+  const v = makeView("agy");
+  v.composer = new Composer(cx, {
+    placeholder: "Message Antigravity…",
+    onChange: (c) => v.updateMenu(c),
+    skills: () => v.commandList().filter((c) => c.source === "skill").map((c) => ({ command: c.name, name: c.name.replace(/^skill:/, "") })),
+  });
+
+  // Case A: legacy host (e.g. pre-update agy/ACP host) tagging installed skills as extension
+  v.store.state.commands = [
+    { name: "model", description: "Choose the model", source: "builtin", handler: "client" },
+    { name: "goal", description: "Goal mode", source: "extension" },
+    { name: "plan", description: "Plan mode", source: "extension" },
+    { name: "nova-design", description: "Design UI", source: "extension" },
+    { name: "nova-stage", description: "Slides", source: "extension" },
+  ];
+
+  v.composer.ta.replace("asdasd /nova-design");
+  assert.ok(v.composer.menu, "expected mid-sentence /nova-design menu to open");
+  assert.equal(v.composer.menu.kind, "slash");
+  assert.equal(v.composer.menu.skillsOnly, true);
+  assert.equal(isMentionDeck(v.composer.menu), true);
+  assert.equal(v.composer.menu.items[0].name, "nova-design");
+
+  const skillNames = v.commandList().filter((c) => c.source === "skill").map((c) => c.name);
+  assert.equal(skillNames.includes("goal"), false);
+  assert.equal(skillNames.includes("plan"), false);
+
+  v.send = () => { throw new Error("must not send"); };
+  v.pickMenu(0, cx);
+  assert.equal(v.composer.value, "asdasd /nova-design ");
+  assert.equal(v.composer.tokens().length, 1);
+  assert.equal(v.composer.tokens()[0].token.id, "skill:nova-design");
+  assert.equal(v.composer.menu, null);
+
+  // Typing space after full skill name converts it into an inline skill pill via pillTyped
+  v.composer.clear();
+  v.composer.ta.replace("asdasd /nova-design");
+  assert.equal(v.composer.tokens().length, 0);
+  v.composer.ta.replace(" ");
+  assert.equal(v.composer.tokens().length, 1);
+  assert.equal(v.composer.tokens()[0].token.id, "skill:nova-design");
+
+  // Case B: updated host with explicit source: "skill" does NOT promote arbitrary extensions
+  v.store.state.commands = [
+    { name: "custom-ext", description: "Custom command", source: "extension" },
+    { name: "nova-design", description: "Design UI", source: "skill" },
+    { name: "skill:foo", description: "Prefixed skill", source: "skill" },
+  ];
+  assert.equal(v.commandList().find((c) => c.name === "custom-ext").source, "extension");
+
+  // Prefixed skill:foo also tokenizes when typed as /foo + space
+  v.composer.set("asdasd /foo");
+  v.composer.ta.replace(" ");
+  assert.equal(v.composer.tokens().length, 1);
+  assert.equal(v.composer.tokens()[0].token.id, "skill:skill:foo");
+
+  // Case C: bindComposerKeys binds Tab in HerdrChatMenu > Input
+  boundKeyLogs.length = 0;
+  bindComposerKeys(cx);
+  assert.ok(boundKeyLogs.some((b) => b.keystroke === "tab" && b.action === "herdrchat_tab" && b.context === "HerdrChatMenu > Input"));
+});
+
+test("detectQuestionPrompt and quickPromptCard let users pick numbered, bracketed, lettered, and multi-question options", async () => {
+  const cx = makeCx();
+
+  // 1. Exact screenshot fixture (single question with 3 bracketed options)
+  const screenshotText = [
+    "Which theme designs are you referring to so I fix the exact ones you expect?",
+    "",
+    "- [1] (Recommended) Seasonal theme illustrations on the 8 health areas (/my-wellr + /my-health, including December/winter + Jul/Midsommar/Halloween overlays)",
+    "- [2] Per-plan / per-week themes across Stressplanen, Oroplanen, and Må bättre-planen (Weeks 1-4 scenes, bands, and theme fallback everywhere)",
+    "- [3] Themes for regular step-based health plans (like Förbättra sömnen, Kost, Ergonomi, Fysisk aktivitet)",
+  ].join("\n");
+
+  const qp1 = detectQuestionPrompt([{ id: "shot-1", kind: "assistant", streaming: false, text: screenshotText }]);
+  assert.ok(qp1);
+  assert.equal(qp1.questions.length, 1);
+  assert.equal(qp1.questions[0].prompt, "Which theme designs are you referring to so I fix the exact ones you expect?");
+  assert.deepEqual(qp1.questions[0].options, [
+    {
+      key: "1",
+      marker: "[1]",
+      label: "Seasonal theme illustrations on the 8 health areas (/my-wellr + /my-health, including December/winter + Jul/Midsommar/Halloween overlays)",
+      recommended: true,
+      reply: "[1] Seasonal theme illustrations on the 8 health areas (/my-wellr + /my-health, including December/winter + Jul/Midsommar/Halloween overlays)",
+    },
+    {
+      key: "2",
+      marker: "[2]",
+      label: "Per-plan / per-week themes across Stressplanen, Oroplanen, and Må bättre-planen (Weeks 1-4 scenes, bands, and theme fallback everywhere)",
+      recommended: false,
+      reply: "[2] Per-plan / per-week themes across Stressplanen, Oroplanen, and Må bättre-planen (Weeks 1-4 scenes, bands, and theme fallback everywhere)",
+    },
+    {
+      key: "3",
+      marker: "[3]",
+      label: "Themes for regular step-based health plans (like Förbättra sömnen, Kost, Ergonomi, Fysisk aktivitet)",
+      recommended: false,
+      reply: "[3] Themes for regular step-based health plans (like Förbättra sömnen, Kost, Ergonomi, Fysisk aktivitet)",
+    },
+  ]);
+
+  const v = makeView("agy");
+  v.store.state.phase = "idle";
+  v.store.items = [{ id: "shot-1", kind: "assistant", streaming: false, text: screenshotText }];
+  v.control("quick:pick:0:1", cx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(v.dismissedQuickId, "shot-1");
+  assert.deepEqual(v.reqs.at(-1), {
+    op: "send",
+    args: {
+      text: "[2] Per-plan / per-week themes across Stressplanen, Oroplanen, and Må bättre-planen (Weeks 1-4 scenes, bands, and theme fallback everywhere)",
+      mode: "auto",
+    },
+  });
+
+  // 2. Multi-question fixture
+  const multiText = [
+    "Before I start, two quick questions:",
+    "",
+    "1. **Target branch?**",
+    "   - [1] (Recommended) main",
+    "   - [2] staging",
+    "",
+    "2. **Run E2E suite?**",
+    "   - [1] (Recommended) Yes",
+    "   - [2] No",
+  ].join("\n");
+
+  const qp2 = detectQuestionPrompt([{ id: "multi-1", kind: "assistant", streaming: false, text: multiText }]);
+  assert.ok(qp2);
+  assert.equal(qp2.questions.length, 2);
+  assert.equal(qp2.questions[0].prompt, "Target branch?");
+  assert.equal(qp2.questions[0].options.length, 2);
+  assert.equal(qp2.questions[1].prompt, "Run E2E suite?");
+  assert.equal(qp2.questions[1].options.length, 2);
+
+  v.dismissedQuickId = null;
+  v.quickPicks = null;
+  v.reqs.length = 0;
+  v.store.items = [{ id: "multi-1", kind: "assistant", streaming: false, text: multiText }];
+
+  v.control("quick:pick:0:0", cx);
+  assert.equal(v.reqs.length, 0);
+  assert.equal(v.dismissedQuickId, null);
+
+  v.control("quick:submit", cx);
+  assert.equal(v.reqs.length, 0);
+  assert.equal(v.flashText?.text, "Pick an option for every question first");
+
+  v.control("quick:pick:1:1", cx);
+  v.control("quick:submit", cx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(v.dismissedQuickId, "multi-1");
+  assert.equal(v.quickPicks, null);
+  assert.deepEqual(v.reqs.at(-1), {
+    op: "send",
+    args: {
+      text: "1. Target branch?: [1] main\n2. Run E2E suite?: [2] No",
+      mode: "auto",
+    },
+  });
+
+  v.dismissedQuickId = null;
+  v.reqs.length = 0;
+  v.control("quick:yes-all", cx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(v.reqs.at(-1), {
+    op: "send",
+    args: { text: "Yes to all (use recommended defaults)", mode: "auto" },
+  });
+
+  // 3. Lettered options & bold markdown cleanup
+  const letterText = "Which approach?\n- A. **(Recommended) Minimal patch**\n- B. Full refactor";
+  const qp3 = detectQuestionPrompt([{ id: "letter-1", kind: "assistant", streaming: false, text: letterText }]);
+  assert.ok(qp3);
+  assert.equal(qp3.questions.length, 1);
+  assert.deepEqual(qp3.questions[0].options, [
+    { key: "A", marker: "A.", label: "Minimal patch", recommended: true, reply: "A. Minimal patch" },
+    { key: "B", marker: "B.", label: "Full refactor", recommended: false, reply: "B. Full refactor" },
+  ]);
+
+  // 4. False-positive guards
+  assert.equal(detectQuestionPrompt([
+    { id: "fp-fence", kind: "assistant", streaming: false, text: "Done.\n```txt\n1. Foo\n2. Bar\n```\nWant to push?" },
+  ]), null);
+  assert.equal(detectQuestionPrompt([
+    { id: "fp-open", kind: "assistant", streaming: false, text: "Two questions:\n1. Which repo should I target?\n2. Should I commit?" },
+  ]), null);
+  assert.equal(detectQuestionPrompt([
+    { id: "fp-recap", kind: "assistant", streaming: false, text: "What I changed:\n1. Fixed A\n2. Fixed B\n\nWant me to push?" },
+  ]), null);
+
+  // formatQuickAnswers sanity
+  assert.equal(formatQuickAnswers(qp1.questions, new Map([[0, 2]])), qp1.questions[0].options[2].reply);
+  assert.equal(formatQuickAnswers(qp2.questions, { 0: 0 }), null);
+
+  // 5. Bare-theme GPUI render + single-use element check for Mode 1 and Mode 2
+  const bareTheme = { background: "#111", foreground: "#eee", muted: "#888", dim: "#666" };
+  const origMakeEl = globalThis.__makeEl;
+  const seen = new WeakSet();
+  const renderedIds = [];
+  globalThis.__makeEl = () => {
+    const raw = { __isEl: true };
+    const track = (x) => {
+      if (x && typeof x === "object" && x.__isEl) {
+        if (seen.has(x)) throw new Error("single-use element reused");
+        seen.add(x);
+      }
+      if (Array.isArray(x)) for (const y of x) track(y);
+    };
+    const proxy = new Proxy(raw, {
+      get(_t, prop) {
+        if (prop === "then") return undefined;
+        if (prop === "__isEl") return true;
+        if (prop === "id") {
+          return (id) => { renderedIds.push(id); return proxy; };
+        }
+        if (prop === "child" || prop === "children") return (x) => { track(x); return proxy; };
+        if (prop === "when") return (cond, cb) => { if (cond && typeof cb === "function") cb(proxy); return proxy; };
+        return () => proxy;
+      },
+    });
+    return proxy;
+  };
+  try {
+    // Mode 1 (single question, 3 options)
+    v.dismissedQuickId = null;
+    v.quickPicks = null;
+    v.store.items = [{ id: "shot-1", kind: "assistant", streaming: false, text: screenshotText }];
+    assert.ok(v.quickPromptCard(bareTheme, { inline: true }) !== null);
+    for (const id of ["quick-prompt-card", "quick-dismiss", "quick-opt-0-0", "quick-opt-0-1", "quick-opt-0-2"]) {
+      assert.ok(renderedIds.includes(id), `expected ${id} in Mode 1`);
+    }
+
+    // Mode 2 (multi-question, 2x2 options + yes-all + submit)
+    renderedIds.length = 0;
+    v.store.items = [{ id: "multi-1", kind: "assistant", streaming: false, text: multiText }];
+    v.control("quick:pick:0:0", cx);
+    assert.ok(v.quickPromptCard(bareTheme, { inline: true }) !== null);
+    for (const id of ["quick-prompt-card", "quick-dismiss", "quick-opt-0-0", "quick-opt-0-1", "quick-opt-1-0", "quick-opt-1-1", "quick-yes-all", "quick-submit"]) {
+      assert.ok(renderedIds.includes(id), `expected ${id} in Mode 2`);
+    }
+  } finally {
+    globalThis.__makeEl = origMakeEl;
+  }
+});
+
+test("swarmStripState matches active swarm by terminal or cwd and swarm:open focuses Swarm Studio panel", async () => {
+  const { swarmStripState, swarmStrip } = await import("../../herdr-app/mods/chat/chrome.js");
+  const idx = {
+    swarms: [
+      { swarmId: "idle-old", title: "Old", cwd: "/tmp/repo", activeCount: 0, providers: ["claude"], rateLimitedCount: 0 },
+      { swarmId: "auth-1", title: "Auth Team", cwd: "/tmp/repo", coordinatorTerminal: "t7j", activeCount: 2, providers: ["claude", "codex"], rateLimitedCount: 1 },
+    ],
+  };
+  const byTerm = swarmStripState(idx, { terminal: "t7j", cwd: "/other" });
+  assert.equal(byTerm?.swarmId, "auth-1");
+  assert.equal(byTerm?.rateLimitedCount, 1);
+
+  const byCwd = swarmStripState(idx, { terminal: "t99", cwd: "/tmp/repo/" });
+  assert.equal(byCwd?.swarmId, "auth-1");
+
+  assert.equal(swarmStripState(idx, { terminal: "t99", cwd: "/elsewhere" }), null);
+
+  const v = makeView("claude");
+  v.cwd = "/tmp/repo";
+  v.swarmIndex = idx;
+  const bareTheme = { background: "#111", foreground: "#eee", muted: "#888" };
+  assert.ok(swarmStrip(v, byCwd, bareTheme) !== null);
+
+  sharedStore.clear();
+  try {
+    v.control("swarm:open", makeCx());
+    assert.equal(sharedStore.get("swarm.focus")?.swarmId, "auth-1");
+    assert.equal(sharedStore.get("panel.ask")?.op, "open");
+    assert.equal(sharedStore.get("panel.ask")?.id, "swarm");
+  } finally {
+    sharedStore.clear();
+  }
+});
+
+test("detectQuestionPrompt parses structured ask_question tool args with is_multi_select checkboxes", async () => {
+  const askArgs = JSON.stringify({
+    questions: [
+      {
+        question: "Where should the wheel and sheet sit at rest on /my-health?",
+        options: [
+          "(Recommended) Half-wheel (sheet higher at ~360px)",
+          "Full wheel tucked tight under top bar",
+          "Keep wheel as-is",
+        ],
+      },
+      {
+        question: "What felt off about the green sheet?",
+        is_multi_select: true,
+        options: [
+          "(Recommended) Green hero band is too tall",
+          "Clicking Se utveckling hides it",
+          "Dragging feels different",
+        ],
+      },
+    ],
+  });
+  const items = [
+    { id: "x19i", kind: "tool", name: "ask_question", status: "done", args: askArgs },
+    { id: "a19j", kind: "assistant", streaming: false, text: "Please answer the questions above." },
+  ];
+  const qp = detectQuestionPrompt(items);
+  assert.ok(qp);
+  assert.equal(qp.questions.length, 2);
+  assert.equal(qp.questions[0].multiSelect, false);
+  assert.equal(qp.questions[1].multiSelect, true);
+  assert.equal(qp.questions[1].options[0].recommended, true);
+
+  const v = makeView("agy");
+  v.store.state.phase = "idle";
+  v.store.items = items;
+  const cx = makeCx();
+  v.control("quick:pick:0:1", cx);
+  v.control("quick:pick:1:0", cx);
+  v.control("quick:pick:1:2", cx);
+  v.control("quick:submit", cx);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(v.reqs.length, 1);
+  assert.equal(
+    v.reqs[0].args.text,
+    "1. Where should the wheel and sheet sit at rest on /my-health?: [2] Full wheel tucked tight under top bar\n2. What felt off about the green sheet?: [1] Green hero band is too tall; [3] Dragging feels different",
+  );
+});
+
+test("Side chat -> To main resolves live parent pane and main tick() delivers draft without TDZ error", () => {
+  const mainV = makeView("agy");
+  mainV.chat = "c-main-1";
+  const sideV = makeView("agy");
+  sideV.chat = "c-side-1";
+  sideV.sideOf = "c-main-1";
+  sideV.sideParentPane = "p-stale";
+  sideV.store.items = [{ id: "a1", kind: "assistant", streaming: false, text: "Use Score group worry for stress." }];
+
+  const prevPanes = mockPanes;
+  sharedStore.clear();
+  runCalls.length = 0;
+  try {
+    mockPanes = [
+      { pane: "p-main-live", tab: "tb1", mod: "chat" },
+      { pane: "p-side-live", tab: "tb1", mod: "chat" },
+    ];
+    sharedStore.set("herdr-chat.panes", {
+      "p-main-live": { pane: "p-main-live", chat: "c-main-1" },
+      "p-side-live": { pane: "p-side-live", chat: "c-side-1" },
+    });
+
+    sideV.control("side:to-main", makeCx());
+    assert.deepEqual(runCalls, [["pane.focus", { pane: "p-main-live" }]]);
+    assert.equal(sharedStore.get("herdr-chat:main-draft:c-main-1")?.text, "Use Score group worry for stress.");
+
+    // Calling tick(cx) on main chat must not throw ReferenceError on `changed` and must notify + fill composer
+    let notified = 0;
+    const cx = { ...makeCx(), notify() { notified += 1; } };
+    mainV.tick(cx);
+    assert.equal(mainV.composer.value, "Use Score group worry for stress.");
+    assert.equal(sharedStore.get("herdr-chat:main-draft:c-main-1") ?? null, null);
+    assert.ok(notified > 0);
+  } finally {
+    mockPanes = prevPanes;
+    sharedStore.clear();
+    runCalls.length = 0;
   }
 });

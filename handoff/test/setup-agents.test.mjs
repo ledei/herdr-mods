@@ -113,12 +113,16 @@ test('install is idempotent, creates atomic backups, fixes translocated Poo, and
     assert.equal(agyMcp.mcpServers['herdr-browser'].command, path.join(appHome, 'bin', 'herdr-browser'));
     assert.deepEqual(agyMcp.mcpServers['herdr-browser'].args, ['mcp']);
     assert.equal(agyMcp.mcpServers['herdr-simulator'].command, path.join(appHome, 'bin', 'herdr-simulator'));
+    assert.equal(agyMcp.mcpServers['herdr-swarm'].command, path.join(appHome, 'bin', 'herdr-swarm'));
+    assert.deepEqual(agyMcp.mcpServers['herdr-swarm'].args, ['mcp']);
 
     // Verify claude .claude.json
     const claudeMcp = JSON.parse(fs.readFileSync(path.join(claudeDir, '.claude.json'), 'utf8'));
     assert.equal(claudeMcp.mcpServers.atelier.type, 'stdio');
     assert.equal(claudeMcp.mcpServers['herdr-browser'].type, 'stdio');
     assert.equal(claudeMcp.mcpServers['herdr-simulator'].type, 'stdio');
+    assert.equal(claudeMcp.mcpServers['herdr-swarm'].type, 'stdio');
+    assert.equal(claudeMcp.mcpServers['herdr-swarm'].command, path.join(appHome, 'bin', 'herdr-swarm'));
     assert.equal(claudeMcp.mcpServers.poo.command, fakePooBin);
     assert.deepEqual(claudeMcp.mcpServers.pencil, existingMcp.mcpServers.pencil);
 
@@ -128,6 +132,7 @@ test('install is idempotent, creates atomic backups, fixes translocated Poo, and
     assert.match(codexToml, /\[mcp_servers\.atelier\]/);
     assert.match(codexToml, /\[mcp_servers\.herdr-browser\]/);
     assert.match(codexToml, /\[mcp_servers\.herdr-simulator\]/);
+    assert.match(codexToml, /\[mcp_servers\.herdr-swarm\]/);
     assert.match(codexToml, /\[mcp_servers\.poo\]/);
 
     // Verify agy hooks.json preserved nova-* & revive and added herdr-mods-context
@@ -155,7 +160,10 @@ test('install is idempotent, creates atomic backups, fixes translocated Poo, and
     const statusOut = JSON.parse(rs.stdout);
     assert.equal(statusOut.results.agy.preInvocationHook, true);
     assert.equal(statusOut.results.agy.servers.atelier, true);
+    assert.equal(statusOut.results.agy.servers['herdr-swarm'], true);
+    assert.equal(statusOut.results.claude.servers['herdr-swarm'], true);
     assert.equal(statusOut.results.codex.servers['herdr-browser'], true);
+    assert.equal(statusOut.results.codex.servers['herdr-swarm'], true);
 
     // --uninstall: removes only herdr-mods entries, preserves pencil, rea, poo, nova-*, revive
     const ru = runNode(SETUP_BIN, ['--uninstall', ...commonArgs], { env });
@@ -174,6 +182,7 @@ test('install is idempotent, creates atomic backups, fixes translocated Poo, and
     assert.doesNotMatch(codexAfter, /mcp_servers\.atelier/);
     assert.doesNotMatch(codexAfter, /mcp_servers\.herdr-browser/);
     assert.doesNotMatch(codexAfter, /mcp_servers\.herdr-simulator/);
+    assert.doesNotMatch(codexAfter, /mcp_servers\.herdr-swarm/);
     assert.match(codexAfter, /\[projects\."\/tmp\/my-repo"\]/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

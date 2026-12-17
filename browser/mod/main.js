@@ -4,12 +4,13 @@
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
-import { exec, appHome, checking, notify, nextCommand, theme, spaces, panes, shared, setShared, openOverlay, layout, window, run, focused } from "herdr";
+import { exec, appHome, checking, notify, nextCommand, theme, settings, spaces, panes, shared, setShared, openOverlay, layout, window, run, focused } from "herdr";
 import net from "net";
 import { readFile, exists } from "fs/promises";
+import { DEVICE_PRESETS, DEFAULT_PRESET_ID, deviceFromPreset, customDevice, effectiveSize, fitScale, viewportOp, sanitizeSavedDevice } from "./devices.js";
 
 const BAR = 36;
-const CHROME = BAR;
+const DEVICE_BAR = 32;
 const DIALOGS = ["herdr-browser.dialog", "usage-limits.open"]; // set while an overlay over the page is open
 // Set by the side panel's header (panel-header) when the person hides the panel. A hidden copy stays alive and gets no close(), so this is
 // what ends the helper (every tab, agents’ too); drawing again, or an agent’s next tool call, starts it.
@@ -114,6 +115,23 @@ export default class Browser extends View {
     this.lastPublishedTabs = "";
     this.openedUrlAt = 0;
     this.activePanelTab = { tab: "browser:1", group: "user", webId: "browser:1" };
+    this.customW = InputState.new({ placeholder: "412" });
+    this.customH = InputState.new({ placeholder: "924" });
+    this.customW.on("submit", (_e, cx) => this.applyCustomDevice(cx));
+    this.customH.on("submit", (_e, cx) => this.applyCustomDevice(cx));
+    this.deviceMenuOpen = false;
+    this.syncedViewports = new Map();
+    try { this.lastDevicePreset = sanitizeSavedDevice(JSON.parse(localStorage.getItem("browser.devicePreset") ?? "null")) ?? deviceFromPreset(DEFAULT_PRESET_ID); } catch { this.lastDevicePreset = deviceFromPreset(DEFAULT_PRESET_ID); }
+    this.tabDevices = {};
+    try {
+      const rawTabs = JSON.parse(localStorage.getItem("browser.tabDevices") ?? "{}") ?? {};
+      if (rawTabs && typeof rawTabs === "object") {
+        for (const [id, v] of Object.entries(rawTabs)) {
+          const d = sanitizeSavedDevice(v);
+          if (d) this.tabDevices[id] = d;
+        }
+      }
+    } catch {}
     this.stopped = true; // no helper until this copy is drawn: a reload or a restart can come with the panel closed
     this.closedSeen = shared(CLOSED); // an earlier close is not news
     this.bindKeys(undefined, cx);
@@ -133,6 +151,7 @@ export default class Browser extends View {
         this.lastDialogOpen = open;
         if (!open && !this.stopped && this.nsock && panelOpen()) { this.nativeSync(); cx.notify(); }
       }
+      if (!this.stopped && this.nsock) this.openRequested();
     });
     cx.spawn(async (cx) => {
       for (;;) { if ((await nextCommand()) === "focus") this.handle.focus(); cx.notify(); }
@@ -142,6 +161,101 @@ export default class Browser extends View {
 
   saveUrls() {
     try { localStorage.setItem("browser.urls", JSON.stringify(this.savedUrls)); } catch {}
+  }
+
+  saveDevices() {
+    try {
+      localStorage.setItem("browser.devicePreset", JSON.stringify(this.lastDevicePreset));
+      localStorage.setItem("browser.tabDevices", JSON.stringify(this.tabDevices));
+    } catch {}
+  }
+
+  activeWebId() {
+    return this.activePanelTab?.webId ?? this.state.tabs?.find((t) => t.active)?.id ?? "browser:1";
+  }
+
+  activeDevice() {
+    if ((this.activePanelTab?.group ?? "user") !== "user") return null;
+    return this.tabDevices[this.activeWebId()] ?? null;
+  }
+
+  chromeHeight() {
+    const zoom = Number(settings()?.zoom) || 1;
+    return (BAR + (this.activeDevice() ? DEVICE_BAR : 0)) * zoom;
+  }
+
+  syncViewportFor(webId, force = false) {
+    if (!this.nsock || !webId) return;
+    const dev = this.tabDevices[webId] ?? null;
+    const op = viewportOp(dev, webId);
+    const key = JSON.stringify(op);
+    if (!force && this.syncedViewports.get(webId) === key) return;
+    this.syncedViewports.set(webId, key);
+    this.nraw(op);
+  }
+
+  applyDevice(dev, cx) {
+    const id = this.activeWebId();
+    if (dev) {
+      this.tabDevices[id] = dev;
+      this.lastDevicePreset = dev;
+    } else {
+      delete this.tabDevices[id];
+    }
+    this.deviceMenuOpen = false;
+    this.saveDevices();
+    this.syncViewportFor(id, true);
+    this.nativeSync();
+    cx?.notify();
+  }
+
+  toggleDevice(cx) {
+    if ((this.activePanelTab?.group ?? "user") !== "user") return;
+    if (this.activeDevice()) return this.applyDevice(null, cx);
+    return this.applyDevice(this.lastDevicePreset ?? deviceFromPreset(DEFAULT_PRESET_ID), cx);
+  }
+
+  selectPreset(presetId, cx) {
+    const fit = this.activeDevice()?.fit ?? this.lastDevicePreset?.fit ?? true;
+    this.applyDevice(deviceFromPreset(presetId, { rotated: false, fit }), cx);
+  }
+
+  rotateDevice(cx) {
+    const dev = this.activeDevice();
+    if (!dev) return;
+    this.applyDevice({ ...dev, rotated: !dev.rotated }, cx);
+  }
+
+  toggleFit(cx) {
+    const dev = this.activeDevice();
+    if (!dev) return;
+    this.applyDevice({ ...dev, fit: dev.fit === false }, cx);
+  }
+
+  openDeviceMenu(cx) {
+    if ((this.activePanelTab?.group ?? "user") !== "user") return;
+    this.deviceMenuOpen = !this.deviceMenuOpen;
+    if (this.deviceMenuOpen) {
+      const ref = this.activeDevice() ?? this.lastDevicePreset ?? deviceFromPreset(DEFAULT_PRESET_ID);
+      const { width, height } = effectiveSize(ref);
+      this.customW.set_value(String(width));
+      this.customH.set_value(String(height));
+      if (this.shown) { this.nraw({ op: "hide" }); this.shown = false; this.lastRect = ""; }
+    } else {
+      this.nativeSync();
+    }
+    cx?.notify();
+  }
+
+  applyCustomDevice(cx) {
+    const fit = this.activeDevice()?.fit ?? this.lastDevicePreset?.fit ?? true;
+    const base = this.activeDevice() ?? this.lastDevicePreset;
+    const dev = customDevice(this.customW.value(), this.customH.value(), {
+      platform: base?.platform || "Mobile",
+      ua: base?.ua,
+      fit,
+    });
+    this.applyDevice(dev, cx);
   }
 
   // Herdr reinstalls its keys, clearing ours, whenever keys.json's mtime changes (a save without edits too) or
@@ -231,6 +345,7 @@ export default class Browser extends View {
     this.shownGroup = "user";
     this.shownSent = null; // a new helper shows "user" until told otherwise
     this.createdAt.clear();
+    this.syncedViewports.clear();
     this.live.clear();
     this.stale = false;
     this.shown = false;
@@ -293,6 +408,14 @@ export default class Browser extends View {
       patchTab(this.groups, m);
       this.publishTabs();
       this.nativeState();
+    } else if (m.ev === "viewport") {
+      if (typeof m.id !== "string" || !(Number(m.width) > 0) || !(Number(m.height) > 0)) return;
+      const base = this.tabDevices[m.id] ?? this.lastDevicePreset;
+      const dev = customDevice(m.width, m.height, { platform: base?.platform || "Mobile", ua: base?.ua, fit: base?.fit !== false });
+      this.tabDevices[m.id] = dev;
+      this.lastDevicePreset = dev;
+      this.syncedViewports.set(m.id, JSON.stringify(viewportOp(dev, m.id)));
+      if (m.final) this.saveDevices();
     } else if (m.ev === "selecting") {
       this.state = { ...this.state, selecting: Boolean(m.on), pickAgent: m.on ? m.agent ?? null : null };
     } else if (m.ev === "picked") {
@@ -344,6 +467,7 @@ export default class Browser extends View {
     if (!this.shown) return;
     if (m.name === "newtab") this.newTab();
     else if (m.name === "closetab") this.closeTab();
+    else if (m.name === "toggledevice") this.toggleDevice(cx);
     else if (m.name === "focusurl") { this.editing = true; this.input.focus(); this.input.select_all?.(); }
     cx.notify();
   }
@@ -405,7 +529,13 @@ export default class Browser extends View {
     for (const c of act?.closed ?? []) {
       if (c.kind !== "browser" || !(c.at > this.lastCloseAt)) continue;
       this.lastCloseAt = c.at;
-      this.nraw({ op: "close", id: c.webId || c.id });
+      const closedId = c.webId || c.id;
+      this.nraw({ op: "close", id: closedId });
+      this.syncedViewports.delete(closedId);
+      if (this.tabDevices[closedId]) {
+        delete this.tabDevices[closedId];
+        this.saveDevices();
+      }
       if (c.id && this.savedUrls[c.id]) {
         delete this.savedUrls[c.id];
         urlsDirty = true;
@@ -425,8 +555,17 @@ export default class Browser extends View {
           this.createdAt.set(b.webId, now);
           const reqUrl = b.openUrl?.tab === b.tab && b.openUrl.at > this.openedUrlAt ? b.openUrl.url : null;
           if (reqUrl) this.openedUrlAt = b.openUrl.at;
-          const initUrl = reqUrl || this.savedUrls[b.tab] || "about:blank";
+          let initUrl = reqUrl || this.savedUrls[b.tab];
+          if (!initUrl) {
+            const pending = shared(OPEN);
+            if (pending?.url && pending.at > (this.openedAt ?? 0) && now - pending.at <= 15000) {
+              this.openedAt = pending.at;
+              initUrl = pending.url;
+            }
+          }
+          initUrl ||= "about:blank";
           this.nraw({ op: "tab", id: b.webId, group: "user", url: initUrl });
+          this.syncViewportFor(b.webId, true);
           if (initUrl === "about:blank" && cx) {
             this.editing = true;
             this.input.set_value("");
@@ -439,12 +578,14 @@ export default class Browser extends View {
           this.nraw({ op: "show", group: "user" });
         }
         if (!existing.active) this.nraw({ op: "select", id: b.webId });
+        this.syncViewportFor(b.webId);
         if (b.openUrl?.tab === b.tab && b.openUrl.at > this.openedUrlAt) {
           this.openedUrlAt = b.openUrl.at;
           this.nraw({ op: "go", id: b.webId, url: b.openUrl.url });
         }
       }
     } else if (existing) {
+      if (this.deviceMenuOpen) this.deviceMenuOpen = false;
       if (this.shownSent !== b.group) {
         this.shownSent = b.group;
         this.nraw({ op: "show", group: b.group });
@@ -454,13 +595,17 @@ export default class Browser extends View {
     this.nativeState();
   }
 
-  // A link from link.js: open it in the active tab when that is empty, else open a new Browser panel tab.
+  // A link from link.js or chat: open it in the active empty user tab, else open a new Browser panel tab.
   openRequested() {
     const o = shared(OPEN);
-    if (!this.rendered || !this.groups || !o?.url || !(o.at > (this.openedAt ?? 0)) || Date.now() - o.at > 15000) return;
+    if ((!this.rendered && !panelOpen()) || !this.groups || !o?.url || !(o.at > (this.openedAt ?? 0)) || Date.now() - o.at > 15000) return;
     this.openedAt = o.at;
-    if (!this.state.url || this.state.url === "about:blank") this.tabOp("go", { url: o.url });
-    else setShared("panel.ask", { op: "new", id: "browser", url: o.url, at: Date.now() });
+    const isUserTab = (this.activePanelTab?.group ?? "user") === "user";
+    const activeId = this.activeWebId();
+    const curUrl = (this.state.url && this.state.url !== "about:blank") ? this.state.url : (this.savedUrls[activeId] || "");
+    if (isUserTab && (!curUrl || curUrl === "about:blank")) this.tabOp("go", { url: o.url });
+    else if (shared("panel.active")) setShared("panel.ask", { op: "new", id: "browser", url: o.url, at: Date.now() });
+    else this.tabOp("go", { url: o.url });
   }
 
   // An op on the currently selected Browser panel tab; the helper reads the tab's string id.
@@ -487,9 +632,10 @@ export default class Browser extends View {
     if (this.gapR == null || !this.size) return null;
     let vp;
     try { vp = globalThis.window.viewport_size(); } catch { return null; }
-    const w = this.size.width, h = this.size.height - CHROME;
+    const chrome = this.chromeHeight();
+    const w = this.size.width, h = this.size.height - chrome;
     if (w < 8 || h < 8) return null;
-    return { x: Math.round(vp.width - this.gapR - w), y: Math.round(vp.height - this.gapB - this.size.height + CHROME), w: Math.round(w), h: Math.round(h), vw: Math.round(vp.width), vh: Math.round(vp.height) };
+    return { x: Math.round(vp.width - this.gapR - w), y: Math.round(vp.height - this.gapB - this.size.height + chrome), w: Math.round(w), h: Math.round(h), vw: Math.round(vp.width), vh: Math.round(vp.height) };
   }
 
   nativeSync() {
@@ -504,7 +650,7 @@ export default class Browser extends View {
   // Each tick: renew the lease if this copy drew since the last one (a hidden panel doesn't draw), else hide.
   // The page window sits above Herdr, so a Herdr dialog over the page area would be hidden behind it.
   dialogOpen() {
-    if (this.covered) return true;
+    if (this.covered || this.deviceMenuOpen) return true;
     return DIALOGS.some((k) => {
       const v = shared(k);
       return typeof v === "string" && v !== "closed" && Date.now() - Number(v) < 30 * 60 * 1000;
@@ -585,6 +731,13 @@ export default class Browser extends View {
 
   // Only the shortcuts the helper doesn't take itself; typing and the mouse go straight to its view.
   key(e, cx) {
+    if (e.key?.toLowerCase() === "escape" && this.deviceMenuOpen) {
+      this.deviceMenuOpen = false;
+      this.nativeSync();
+      cx.notify();
+      cx.stop_propagation();
+      return;
+    }
     // Keys bubble up from the URL bar too: those are the Input's.
     if (!this.handle.is_focused()) return;
     const k = e.keystroke;
@@ -592,6 +745,7 @@ export default class Browser extends View {
     else if (k === "cmd-shift-r") this.tabOp("reloadHard");
     else if (k === "cmd-r") this.tabOp("reload");
     else if (k === "cmd-shift-s") this.setSelect(!this.state.selecting, cx);
+    else if (k === "cmd-shift-m") this.toggleDevice(cx);
     else if (e.key?.toLowerCase() === "escape" && this.state.selecting) this.setSelect(false, cx);
     else return;
     cx.stop_propagation();
@@ -641,6 +795,14 @@ export default class Browser extends View {
       .when(enabled, (el) => el.cursor_pointer().hover((st) => st.bg(t.hover)).on_click(action))
       .child(svg(`mods/browser/${icon}.svg`).size(14)).child(label);
     const live = Boolean(this.nsock);
+    const dev = this.activeDevice();
+    const canDevice = live && (this.activePanelTab?.group ?? "user") === "user";
+    const deviceBtn = div().id("device-toggle").size(26).flex_none().flex().items_center().justify_center().rounded(6)
+      .bg(dev ? t.selected : t.background).text_color(dev ? t.foreground : t.dim)
+      .when(!canDevice, (el) => el.opacity(0.4))
+      .when(canDevice, (el) => el.cursor_pointer().hover((st) => st.bg(dev ? t.selected : t.hover).text_color(t.foreground)).on_click((_e, cx) => this.toggleDevice(cx)))
+      .tooltip("Mobile view (⌘⇧M)")
+      .child(svg("mods/browser/smartphone.svg").size(14));
     // An agent asked for the pick: say whose it is, so a click on the page isn't taken for the user's own.
     const pick = s.selecting && s.pickAgent ? `For ${s.pickAgent.length > 14 ? `${s.pickAgent.slice(0, 13)}…` : s.pickAgent}` : "Select";
     const bar = h_flex().h(BAR).flex_none().px(6).gap(2).items_center().border_b_1().border_color(t.border)
@@ -650,22 +812,95 @@ export default class Browser extends View {
       .child(div().id("url").relative().flex_1().min_w(0).h(26).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .child(Input.new(this.input).h_full().px(8).when(Boolean(live && s.view), (el) => el.pr(140)).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12.5))
         .when(Boolean(live && s.view), (el) => el.child(this.viewChip(t, s.view))))
+      .child(deviceBtn)
       .child(pill("select", "select", pick, s.selecting, live, (_e, cx) => this.setSelect(!s.selecting, cx)))
       .child(pill("signins", "key", "Sign-ins", false, true, () => this.openImport()))
       .child(div().w(12).flex_none().flex().items_center().justify_center()
         .when(live && Boolean(s.loading), (el) => el.child(div().size(6).rounded(3).bg(t.accent).loop("opacity", { from: 0.25, to: 1, period: 900 }))));
+    const dbar = dev ? this.deviceBar(t, dev) : null;
     const msg = this.message();
-    // The helper's own window covers this area once it is placed; what shows here is the message before that.
+    // The helper's own window covers this area once it is placed; what shows here is the picker or message before that.
     const page = div().id("page").relative().flex_1().min_h(0).overflow_hidden().bg(t.background)
       .key_context("HerdrBrowserPage").track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
-      .when(Boolean(msg), (el) => el.child(div().absolute().inset_0().flex().items_center().justify_center()
+      .when(this.deviceMenuOpen, (el) => el.child(this.deviceMenu(t, dev)))
+      .when(!this.deviceMenuOpen && Boolean(msg), (el) => el.child(div().absolute().inset_0().flex().items_center().justify_center()
         .child(div().px(12).py(6).rounded(8).bg(t.popover).border_1().border_color(t.border).text_size(12).text_color(t.muted).child(msg))));
     return v_flex().id("browser-root").size_full().key_context("HerdrBrowser")
       .on_action("herdr_browser::new_tab", () => this.newTab())
       .on_action("herdr_browser::close_tab", () => this.closeTab())
       .on_size_change((size, cx) => this.resized(size, cx))
       .on_mouse_move((e) => this.trackBounds(e))
-      .bg(t.background).text_color(t.foreground).child(bar).child(page);
+      .bg(t.background).text_color(t.foreground).child(bar).when(Boolean(dbar), (el) => el.child(dbar)).child(page);
+  }
+
+  deviceBar(t, dev) {
+    const { width: ew, height: eh } = effectiveSize(dev);
+    const zoom = Number(settings()?.zoom) || 1;
+    const availW = this.size ? this.size.width / zoom : 0;
+    const availH = this.size ? Math.max(0, this.size.height / zoom - (BAR + DEVICE_BAR)) : 0;
+    const pct = Math.round(fitScale(availW, availH, ew, eh, { fit: dev.fit !== false }) * 100);
+    const scaleLabel = dev.fit !== false && pct < 100 ? `Fit ${pct}%` : "100%";
+    return h_flex().id("device-bar").h(DEVICE_BAR).flex_none().px(6).gap(4).items_center().border_b_1().border_color(t.border).bg(t.background)
+      .child(h_flex().id("device-preset").h(24).px(8).gap(4).items_center().rounded(6).text_size(12)
+        .bg(this.deviceMenuOpen ? t.selected : t.background).text_color(t.foreground).cursor_pointer().hover((st) => st.bg(t.hover))
+        .on_click((_e, cx) => this.openDeviceMenu(cx))
+        .child(div().truncate().max_w(130).child(dev.name))
+        .child(svg("mods/browser/chevron-down.svg").size(12)))
+      .child(h_flex().id("device-dims").h(24).px(6).items_center().rounded(5).text_size(11.5).text_color(t.muted)
+        .cursor_pointer().hover((st) => st.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => this.openDeviceMenu(cx))
+        .child(`${ew} × ${eh}`))
+      .child(div().id("device-rotate").size(24).flex_none().flex().items_center().justify_center().rounded(5)
+        .text_color(t.dim).cursor_pointer().hover((st) => st.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => this.rotateDevice(cx))
+        .tooltip("Rotate orientation")
+        .child(svg("mods/browser/rotate.svg").size(13)))
+      .child(h_flex().id("device-scale").h(24).px(7).items_center().rounded(5).text_size(11.5)
+        .bg(dev.fit === false ? t.selected : t.background).text_color(dev.fit === false ? t.foreground : t.muted)
+        .cursor_pointer().hover((st) => st.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => this.toggleFit(cx))
+        .tooltip(dev.fit === false ? "100% scale (click to fit panel)" : "Fit to panel (click for 100%)")
+        .child(scaleLabel))
+      .child(div().flex_1())
+      .child(div().id("device-close").size(24).flex_none().flex().items_center().justify_center().rounded(5)
+        .text_color(t.dim).cursor_pointer().hover((st) => st.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => this.applyDevice(null, cx))
+        .tooltip("Exit mobile view (⌘⇧M)")
+        .child(svg("mods/browser/close.svg").size(13)));
+  }
+
+  deviceMenu(t, dev) {
+    return v_flex().id("device-menu").size_full().p(10).gap(2).bg(t.background)
+      .child(h_flex().px(8).py(4).items_center()
+        .child(div().flex_1().text_size(11.5).text_color(t.muted).child("Device viewport"))
+        .child(div().id("device-menu-close").size(22).flex().items_center().justify_center().rounded(5)
+          .text_color(t.dim).cursor_pointer().hover((st) => st.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => this.openDeviceMenu(cx))
+          .child(svg("mods/browser/close.svg").size(13))))
+      .children(DEVICE_PRESETS.map((p) => {
+        const active = dev?.id === p.id;
+        return h_flex().id(`device-preset-${p.id}`).px(10).py(6).gap(8).items_center().rounded(6)
+          .bg(active ? t.selected : t.background).cursor_pointer().hover((st) => st.bg(t.hover))
+          .on_click((_e, cx) => this.selectPreset(p.id, cx))
+          .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.foreground).truncate().child(p.name))
+          .child(div().text_size(11.5).text_color(t.muted).child(`${p.width} × ${p.height}`))
+          .child(div().px(6).py(1).rounded(4).bg(t.raised).text_size(10.5).text_color(t.dim).child(p.platform));
+      }))
+      .child(div().px(8).pt(8).pb(2).text_size(11).text_color(t.muted).child("Custom size"))
+      .child(h_flex().px(6).gap(6).items_center()
+        .child(div().id("device-w-wrap").w(72).h(28).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(Input.new(this.customW).h_full().px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12)))
+        .child(div().text_size(12).text_color(t.dim).child("×"))
+        .child(div().id("device-h-wrap").w(72).h(28).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(Input.new(this.customH).h_full().px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12)))
+        .child(h_flex().id("device-custom-apply").h(28).px(10).items_center().rounded(6).text_size(12)
+          .bg(t.raised).text_color(t.foreground).cursor_pointer().hover((st) => st.bg(t.hover))
+          .on_click((_e, cx) => this.applyCustomDevice(cx)).child("Apply")))
+      .child(div().pt(6)
+        .child(h_flex().id("device-desktop").px(10).py(6).items_center().rounded(6).text_size(12)
+          .text_color(t.muted).cursor_pointer().hover((st) => st.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => this.applyDevice(null, cx))
+          .child("Desktop (Full width)")));
   }
 
   // Agents can see this tab (the user picked something in it): until the session ends, or a click stops it.

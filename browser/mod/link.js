@@ -1,5 +1,5 @@
-// A Cmd-click on a localhost link in a terminal opens it in the browser panel, like an in-app preview.
-// Other URLs, and layouts without the panel, pass to the next handler (the system browser).
+// A Cmd-click on a web link in a terminal opens it in the browser panel when present in the layout.
+// Non-http(s) links, and layouts without the panel, pass to the next handler (the system browser).
 import { layout, run, setShared } from "herdr";
 
 const has = (n, id) => Boolean(n && (n.id === id || (n.children ?? []).some((c) => has(c, id))));

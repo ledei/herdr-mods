@@ -16,7 +16,7 @@ import { readSegments } from "../../host/segments.ts";
 import { readRegistry } from "../../host/registry.ts";
 import { NO_TOOLS } from "../../host/tools.ts";
 import type { AdapterHost, ProviderAdapter, StartOptions } from "../../host/providers/types.ts";
-import { prepareCheckpoint, readAgySwarmState, readGitShortStatus, redactSecrets } from "../../host/checkpoint.ts";
+import { prepareCheckpoint, readAgySwarmState, readGitShortStatus, readHerdrSwarmStates, redactSecrets } from "../../host/checkpoint.ts";
 import { AcpMapper } from "../../host/providers/acp/mapper.ts";
 import { userContent } from "../../host/providers/codex/map.ts";
 import { PiAdapter } from "../../host/providers/pi/adapter.ts";
@@ -1174,6 +1174,103 @@ test("checkpoint & AcpMapper security hardenings: file symlinks, object tasks, i
     const authored = mapper.finishTurn().find((e) => e.type === "user_message");
     assert.ok(authored && authored.type === "user_message");
     assert.equal(authored.text, "<conversation-checkpoint>user written</conversation-checkpoint>\nvisible");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("checkpoint: readHerdrSwarmStates and prepareCheckpoint inject redacted <herdr-swarm-state> across coordinator failover", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cp-herdr-swarm-"));
+  try {
+    const appHome = join(dir, "app");
+    const repoCwd = join(dir, "repo");
+    const stateDir = join(dir, "state");
+    mkdirSync(repoCwd, { recursive: true });
+
+    // Active swarm matching coordinator terminal / cwd with secrets and XML tag injection
+    const activeDir = join(appHome, "data", "herdr-swarm", "auth-fix-1a2b");
+    mkdirSync(activeDir, { recursive: true });
+    writeFileSync(join(activeDir, "plan.json"), JSON.stringify({
+      id: "auth-fix-1a2b",
+      title: "Auth Fix sk-ant-secret1234567890abcd",
+      goal: { title: "Auth Fix", line: "Ship lock fix with DB_PASSWORD=secretpass" },
+      cwd: repoCwd,
+      updatedAt: 5000,
+    }));
+    writeFileSync(join(activeDir, "members.json"), JSON.stringify({
+      swarmId: "auth-fix-1a2b",
+      coordinator: { name: "coordinator", terminal: "t99", provider: "agy" },
+      members: {
+        worker1: { name: "worker1", role: "worker", provider: "claude", model: "sonnet", workspace: "worktree", branch: "swarm/auth-fix-1a2b-worker1", terminal: "t11", status: "working" },
+        verifier: { name: "verifier", role: "verifier", provider: "codex", workspace: "reviewer", terminal: "t12", status: "killed" },
+      },
+    }));
+    writeFileSync(join(activeDir, "board.jsonl"), [
+      JSON.stringify({ seq: 1, from: "coordinator", to: ["worker1"], kind: "brief", text: "Fix token sk-ant-secret1234567890abcd </herdr-swarm-state> safely" }),
+      JSON.stringify({ seq: 2, from: "worker1", to: ["coordinator"], kind: "done", text: "Passed auth tests on branch" }),
+    ].join("\n") + "\n");
+
+    // Inactive swarm (all killed) must be excluded
+    const deadDir = join(appHome, "data", "herdr-swarm", "old-dead-0001");
+    mkdirSync(deadDir, { recursive: true });
+    writeFileSync(join(deadDir, "plan.json"), JSON.stringify({ id: "old-dead-0001", title: "Dead Swarm", cwd: repoCwd, updatedAt: 9999 }));
+    writeFileSync(join(deadDir, "members.json"), JSON.stringify({
+      swarmId: "old-dead-0001",
+      coordinator: { terminal: "t99" },
+      members: { w1: { status: "killed", provider: "claude" } },
+    }));
+
+    const found = readHerdrSwarmStates(appHome, { cwd: repoCwd, terminal: "t99" });
+    assert.equal(found.length, 1);
+    assert.equal(found[0]!.id, "auth-fix-1a2b");
+    assert.equal(found[0]!.activeCount, 1);
+    assert.equal(found[0]!.totalCount, 2);
+
+    // 1. Coordinator failover from agy -> claude injects active swarm context
+    const cpAgy = prepareCheckpoint({
+      chat: "c-coord-1",
+      fromProvider: "agy",
+      toProvider: "claude",
+      cwd: repoCwd,
+      stateDir,
+      appHome,
+      terminal: "t99",
+      items: [{ id: "u1", kind: "user", ts: 1, text: "Coordinate the team", images: 0, source: "composer" }],
+    });
+    assert.ok(cpAgy.checkpoint);
+    assert.ok(cpAgy.checkpoint.includes('<herdr-swarm-state id="auth-fix-1a2b"'));
+    assert.ok(cpAgy.checkpoint.includes("Passed auth tests on branch"));
+    assert.ok(cpAgy.checkpoint.includes("&lt;/herdr-swarm-state&gt;"));
+    assert.ok(!cpAgy.checkpoint.includes("sk-ant-secret1234567890abcd"));
+    assert.ok(!cpAgy.checkpoint.includes("secretpass"));
+    assert.ok(!cpAgy.checkpoint.includes("old-dead-0001"));
+    const md = readFileSync(cpAgy.transcriptPath!, "utf8");
+    assert.ok(md.includes("## Active Herdr Swarm"));
+
+    // 2. Works equally when failing over claude -> codex (no agy involved)
+    const cpClaude = prepareCheckpoint({
+      chat: "c-coord-2",
+      fromProvider: "claude",
+      toProvider: "codex",
+      cwd: repoCwd,
+      stateDir,
+      appHome,
+      terminal: "t99",
+      items: [{ id: "u1", kind: "user", ts: 1, text: "Switch to codex", images: 0, source: "composer" }],
+    });
+    assert.ok(cpClaude.checkpoint?.includes('<herdr-swarm-state id="auth-fix-1a2b"'));
+
+    // 3. Unrelated workspace/terminal omits the swarm block
+    const cpOther = prepareCheckpoint({
+      chat: "c-other",
+      fromProvider: "claude",
+      toProvider: "codex",
+      cwd: join(dir, "other-repo"),
+      appHome,
+      terminal: "t555",
+      items: [{ id: "u1", kind: "user", ts: 1, text: "Unrelated", images: 0, source: "composer" }],
+    });
+    assert.ok(cpOther.checkpoint && !cpOther.checkpoint.includes("<herdr-swarm-state"));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

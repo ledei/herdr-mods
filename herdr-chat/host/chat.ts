@@ -1663,6 +1663,8 @@ export class Chat {
         toProvider: provider,
         cwd: this.opts.cwd,
         stateDir: this.opts.stateDir,
+        appHome: this.opts.appHome,
+        terminal: this.opts.terminal,
         sessionId: this.sessionId,
         agyBrainDir: this.opts.agyBrainDir,
         sessionName: this.state.sessionName,

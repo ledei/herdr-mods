@@ -28,7 +28,7 @@
 import { View, div } from "gpui-kit";
 import { fps_monitor } from "gpui-fps";
 import { v_flex, h_flex, Popup, SliderState } from "gpui-base";
-import { agents, appHome, checking, closeOverlay, exec, readTextFile, focused, hc, home, nextCommand, notify, openOverlay, panes, props, run, settings, setShared, shared, spaces, terminals, theme, updates, window as appWindow } from "herdr";
+import { agents, appHome, checking, closeOverlay, exec, readTextFile, focused, hc, home, layout, nextCommand, notify, openOverlay, panes, props, run, settings, setShared, shared, spaces, terminals, theme, updates, window as appWindow } from "herdr";
 import { modPanes, readDoc } from "./place.js";
 import { getDoc, hideHost, locate } from "./hostpane.js";
 import { SHORTCUTS, actionName, chordOf, errors as keyErrors, keyHint, loadShortcuts, shortcuts, withKey } from "./shortcuts.js";
@@ -38,10 +38,10 @@ import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
 import { lineOf, planProgress, row, samePlan, toolOutput } from "./cards.js";
 import { buildRows, cardLive, defaultOpen, groupCards } from "./rows.js";
-import { space } from "./space.js";
-import { branchChip, detectQuestionPrompt, emptyState, footerControls, planStrip, queueChips, queueLabels, rateLimitBannerState, shortProviderName, widgetTray } from "./chrome.js";
+import { SPACE, space } from "./space.js";
+import { branchChip, detectQuestionPrompt, emptyState, footerControls, formatQuickAnswers, planStrip, queueChips, queueLabels, rateLimitBannerState, shortProviderName, swarmStrip, swarmStripState, widgetTray } from "./chrome.js";
 import { openFile } from "./files.js";
-import { linkTarget } from "./links.js";
+import { linkTarget, openWebUrl } from "./links.js";
 import { Composer } from "./composer.js";
 import { Picker, attachmentMentionItems, hcMentionItems, menuView, slashItems, wheel as wheelMenu } from "./menus.js";
 import { DialogCard } from "./dialogs.js";
@@ -51,6 +51,7 @@ import { CodeView, OutputView, owners } from "./codeview.js";
 import { Viewer, readSvgSize } from "./viewer.js";
 import { TermBar } from "./termbar.js";
 import { publishChatPane, unpublishChatPane, consumeStagedItems } from "./stage.js";
+import { AUTO_RESUME_PROMPT, USAGE_PREFS_KEY, USAGE_REFRESH_KEY, USAGE_STATE_KEY, formatCountdown, planAutoResume } from "./auto-resume.js";
 import { MAIN_DRAFT_PREFIX, SIDE_ALIVE_PREFIX, SIDE_INBOX_PREFIX, SIDE_SEED_PREFIX, buildClientBtwPrompt, buildSideChatSeed, clientBtwArgs, formatClientBtwCard } from "./btw.js";
 import { DEFAULT_PROVIDER, MOD, PROVIDERS, PROVIDER_NAMES, alpha, baseName, hexId, homeRel, icon, message, monoFont, plural, providerIcon, relTime, spansText, skillsOf, uiScale, spinner, tildePath, typedText } from "./util.js";
 
@@ -184,7 +185,12 @@ export default class HerdrChat extends View {
     this.toolsNotice = null;
     this.toolsDismissed = false;
     this.dismissedQuickId = null;
+    this.quickPicks = null;
     this.switchingProvider = false;
+    this.installedProviders = null;
+    this.autoResumeOverride = null;
+    this.autoResumeEpisode = null;
+    this.lastAutoResumeSec = null;
     this.contextOpen = false;
     this.effortOpen = false;
     this.effortDraft = null;
@@ -253,7 +259,16 @@ export default class HerdrChat extends View {
     });
     if (!this.cwd) this.cwd = p.cwd ?? null;
     this.updater = new Updater({ sub: Boolean(this.sub), log: (m) => this.log(m) }); // a host older than the install (update.js)
-    cx.spawn(async (cx) => { await this.updater.load(); this.debug.mark(); cx.notify(); });
+    cx.spawn(async (cx) => {
+      await this.updater.load();
+      try {
+        const cfg = await readConfig();
+        const found = PROVIDERS.filter((id) => Boolean(cfg?.agent?.(id)?.command));
+        if (found.length) this.installedProviders = found;
+      } catch {}
+      this.debug.mark();
+      cx.notify();
+    });
     this.conn.start(cx);
     this.commands(cx);
     // Data, not animation: where the host pane is, a TUI that finished, a
@@ -450,6 +465,7 @@ export default class HerdrChat extends View {
   }
 
   tick(cx) {
+    let changed = false;
     if (!this.peekMode && !this.findPlace()) this.lookupPlace(cx);
     this.syncPanePublish();
     if (this.syncSideChat(cx)) changed = true;
@@ -457,7 +473,6 @@ export default class HerdrChat extends View {
     this.applyZoom();
     if (this.store.loaded && !this.sub && !this.sideOf) this.renameTab();
     const me = this.myPane();
-    let changed = false;
     const zk = `${Boolean(me?.zoomed)}:${panes().find((p) => p.tab === me?.tab && p.zoomed)?.pane ?? ""}`;
     if (zk !== this.lastZoomed) { this.lastZoomed = zk; this.debug.mark(); } // the dump shows it
     // Layout moves only while this tab is the shown one: a chat in a
@@ -500,6 +515,8 @@ export default class HerdrChat extends View {
       }
     }
     if (this.olderWanted && !this.loadingOlder && this.conn.status === "connected") this.fetchOlder(cx);
+    if (this.tickAutoResume(cx)) changed = true;
+    if (shown && !this.sub) this.pollSwarmIndex(cx);
     // The editor, zoomed over the tab; closed, its pane goes (and the zoom with it): back to the chat.
     if (this.editorTerm) {
       const t = terminals().find((x) => x.address === this.editorTerm.address);
@@ -972,7 +989,8 @@ export default class HerdrChat extends View {
     this.syncSideChat(cx);
     // A permission or questions card leaves the keyboard in the composer
     // (number keys, Enter and Esc answer while it's empty).
-    this.dialog.sync(s.dialog);
+    const dialogChanged = this.dialog.sync(s.dialog);
+    if (dialogChanged && s.dialog?.method === "questions") this.timeline.toBottom();
     this.composer.dialogKeys = s.dialog?.method === "select" || s.dialog?.method === "confirm";
     this.composer.askCard = s.dialog?.method === "permission" || s.dialog?.method === "questions" ? s.dialog.method : null;
     if (s.editorText != null && s.editorText !== this.editorAcked) {
@@ -1084,6 +1102,9 @@ export default class HerdrChat extends View {
       }
     }
     this.composer.clear();
+    this.autoResumeEpisode = null;
+    this.autoResumeOverride = null;
+    this.lastAutoResumeSec = null;
     this.timeline.toBottom();
     const pendingCtx = !m && this.sideOf && this.pendingSideContext ? this.pendingSideContext : null;
     const sendText = pendingCtx ? (text ? `${pendingCtx}\n\nUser question: ${text}` : pendingCtx) : text;
@@ -1206,6 +1227,15 @@ export default class HerdrChat extends View {
   }
 
   clientCommand(name, rest, cx) {
+    if (name === "auto-resume") {
+      const arg = rest.trim().toLowerCase();
+      const cur = this.autoResumeOverride !== null ? this.autoResumeOverride : Boolean(shared(USAGE_PREFS_KEY)?.autoResume);
+      const next = arg === "on" || arg === "enable" ? true : arg === "off" || arg === "disable" ? false : !cur;
+      this.autoResumeOverride = next;
+      this.flash(next ? "Auto-resume enabled for this chat" : "Auto-resume disabled for this chat", cx);
+      cx.notify();
+      return;
+    }
     if (name === "agent") {
       if (!this.canSwitchProvider(cx, "/agent isn't available in a sub-agent's chat")) return;
       if (rest) {
@@ -1369,10 +1399,8 @@ export default class HerdrChat extends View {
     const incoming = shared(`${MAIN_DRAFT_PREFIX}${this.chat}`);
     if (incoming?.text) {
       setShared(`${MAIN_DRAFT_PREFIX}${this.chat}`, null);
-      const cur = this.composer.value.replace(/\s+$/, "");
-      this.composer.set(cur ? `${cur}\n\n${incoming.text}` : incoming.text);
-      this.composer.focus();
-      this.flashText = { text: "Copied from side chat — review & press Enter", at: Date.now() };
+      this.toComposer(incoming.text);
+      this.flashText = { text: "Copied from side chat. Review and press Enter.", at: Date.now() };
       changed = true;
     }
     return changed;
@@ -1539,7 +1567,7 @@ export default class HerdrChat extends View {
       handler: "client",
       args: "[question]",
     };
-    const raw = this.store.state.commands ?? [];
+    const raw = normalizeSkillCommands(this.store.state.commands ?? []);
     let hasBtw = false;
     let out = raw.map((c) => {
       if (c.name !== "btw") return c;
@@ -1547,6 +1575,9 @@ export default class HerdrChat extends View {
       return btwCmd;
     });
     if (!hasBtw) out = [...out, btwCmd];
+    if (!this.sub && !out.some((c) => c.name === "auto-resume")) {
+      out = [...out, { name: "auto-resume", description: "Auto-resume this chat when quota resets", source: "builtin", handler: "client", args: "[on|off]" }];
+    }
     if (this.sub || out.some((c) => c.name === "agent")) return out;
     return [...out, { name: "agent", description: "Switch agent provider", source: "builtin", handler: "client", args: "[provider]" }];
   }
@@ -1564,7 +1595,7 @@ export default class HerdrChat extends View {
     if (m.kind === "files") {
       if (it && typeof it === "object" && (it.kind === "hc" || it.kind === "image" || it.kind === "attachment")) this.composer.insertMention(it);
       else this.composer.insertFile(it);
-    } else if (it.source === "skill") { // a pill; the person goes on typing
+    } else if (it.source === "skill" || m.skillsOnly) { // a pill; the person goes on typing
       this.composer.insertSkill({ command: it.name, name: it.name.replace(/^skill:/, "") });
     } else if (complete || /^</.test(it.args ?? "")) { // required args: complete, let the person type them
       this.composer.set(`/${it.name} `);
@@ -1772,16 +1803,24 @@ export default class HerdrChat extends View {
     const cur = this.providerId();
     const s = this.store.state;
     const items = [];
-    if (s.rateLimit && cur !== "agy") {
-      items.push({
-        value: "agy:continue",
-        provider: "agy",
-        continueNow: true,
-        label: "Switch to Antigravity & Continue now",
-        detail: "agy · resume turn immediately",
-        meta: "rate-limited",
-        icon: () => providerIcon("agy", 13),
+    if (s.rateLimit) {
+      const rl = rateLimitBannerState(s, cur, Date.now(), {
+        installedProviders: this.installedProviders,
+        usageLimitsState: shared(USAGE_STATE_KEY),
       });
+      const best = rl?.fallbackProvider;
+      if (best) {
+        const bestLabel = best === "agy" ? "Antigravity" : (PROVIDER_NAMES[best] ?? best);
+        items.push({
+          value: `${best}:continue`,
+          provider: best,
+          continueNow: true,
+          label: `Switch to ${bestLabel} & Continue now`,
+          detail: `${best} · resume turn immediately`,
+          meta: "rate-limited",
+          icon: () => providerIcon(best, 13),
+        });
+      }
     }
     for (const p of PROVIDERS) {
       items.push({
@@ -1805,6 +1844,9 @@ export default class HerdrChat extends View {
     if (!this.canSwitchProvider(cx)) return;
     if (this.switchingProvider) return this.flash("Already switching provider…", cx);
     this.switchingProvider = true;
+    this.autoResumeEpisode = null;
+    this.autoResumeOverride = null;
+    this.lastAutoResumeSec = null;
     this.flash(`Switching to ${PROVIDER_NAMES[provider] ?? provider}…`, cx);
     cx.spawn(async (cx) => {
       try {
@@ -2065,7 +2107,8 @@ export default class HerdrChat extends View {
       else if (digit) this.dialog.form.digit(Number(digit[1]));
       else if (key) { const ans = this.dialog.form.key(key); if (ans) this.answer("answers", ans, cx); }
       else return false;
-      this.dialog.reveal(); // the highlight's question on screen, when the card scrolls
+      if (!this.timeline.sticky) this.timeline.toBottom();
+      this.dialog.reveal(); // when rendered in empty-chat fallback
       return true;
     }
     return false;
@@ -2371,7 +2414,7 @@ export default class HerdrChat extends View {
   // editor, as a tool card's path. Anything else is refused out loud, not dropped.
   openLink(url, cx) {
     const to = linkTarget(url);
-    if (to.kind === "web") cx.open_url(to.url);
+    if (to.kind === "web") openWebUrl(to.url, cx, { layout, setShared, run });
     else if (to.kind === "file") {
       // A tool's path exists; a link's may not (or be a folder): say so, not an empty editor. fs/promises
       // reads only under home; readTextFile reads anywhere: null when absent, an error for a folder (and for
@@ -2422,20 +2465,35 @@ export default class HerdrChat extends View {
       case "chip:context": return this.setContextOpen(!this.contextOpen, cx);
       case "context:compact": this.setContextOpen(false, cx); return this.fire("compact", {}, cx);
       case "chip:permission": return this.openModePicker(cx);
-      case "switch:agy": return this.switchProvider("agy", { continueNow: Boolean(this.store.state.rateLimit) }, cx);
+      case "auto-resume:arm": this.autoResumeOverride = true; this.flash("Auto-resume armed for this chat", cx); break;
+      case "auto-resume:cancel": this.autoResumeOverride = false; this.flash("Auto-resume paused for this chat", cx); break;
       case "tools:connect": return this.connectHerdrTools(cx);
       case "tools:dismiss": this.toolsDismissed = true; break;
       case "quick:yes-all": {
         const qp = detectQuestionPrompt(this.store.items);
         if (!qp || this.store.working() || this.store.state.dialog) break;
+        this.quickPicks = null;
         this.dismissedQuickId = qp.itemId;
         this.timeline.toBottom();
         this.fire("send", { text: qp.reply, mode: "auto" }, cx);
         break;
       }
       case "quick:dismiss":
+        this.quickPicks = null;
         this.dismissedQuickId = detectQuestionPrompt(this.store.items)?.itemId ?? this.dismissedQuickId;
         break;
+      case "quick:submit": {
+        const qp = detectQuestionPrompt(this.store.items);
+        if (!qp || this.store.working() || this.store.state.dialog || !(qp.questions?.length >= 1)) break;
+        const picks = this.quickPicks?.itemId === qp.itemId ? this.quickPicks.picks : new Map();
+        const text = formatQuickAnswers(qp.questions, picks);
+        if (!text) return this.flash("Pick an option for every question first", cx);
+        this.quickPicks = null;
+        this.dismissedQuickId = qp.itemId;
+        this.timeline.toBottom();
+        this.fire("send", { text, mode: "auto" }, cx);
+        break;
+      }
       case "dialog:yes-all": {
         const a = this.dialog.form?.acceptAll?.();
         if (a) return this.answer("answers", a, cx);
@@ -2459,6 +2517,13 @@ export default class HerdrChat extends View {
       }
       case "status:toggle-hidden": this.showHidden = !this.showHidden; break;
       case "plan": this.planOpen = !this.planOpen; break;
+      case "swarm:open": {
+        const info = swarmStripState(this.swarmIndex, { terminal: this.conn?.terminal ?? null, cwd: this.cwd || this.store.state.cwd });
+        const now = Date.now();
+        if (info?.swarmId) setShared("swarm.focus", { swarmId: info.swarmId, at: now });
+        setShared("panel.ask", { op: "open", id: "swarm", at: now });
+        break;
+      }
       case "latest": this.timeline.toBottom(); break;
       case "send": return this.send(cx);
       case "peek:tab": return this.openAsTab(cx);
@@ -2466,8 +2531,23 @@ export default class HerdrChat extends View {
       case "side:to-main": {
         const text = this.store.lastAssistantText();
         if (!text || !this.sideOf) return this.flash("Nothing to send to main chat yet", cx);
-        setShared(`${MAIN_DRAFT_PREFIX}${this.sideOf}`, { text, fromTitle: this.sideTitle, ts: Date.now() });
-        if (this.sideParentPane) run("pane.focus", { pane: this.sideParentPane });
+        const livePanes = panes();
+        const paneMap = shared("herdr-chat.panes");
+        const byChat = paneMap && typeof paneMap === "object"
+          ? Object.values(paneMap).find((e) => e?.chat === this.sideOf && livePanes.some((p) => p.pane === e.pane))
+          : null;
+        const me = this.myPane();
+        const savedAlive = this.sideParentPane && livePanes.some((p) => p.pane === this.sideParentPane) ? this.sideParentPane : null;
+        const sibling = me ? livePanes.find((p) => p.tab === me.tab && p.pane !== me.pane && p.mod === MOD) : null;
+        const targetPane = byChat?.pane ?? savedAlive ?? sibling?.pane ?? null;
+        const targetChat = byChat?.chat ?? (targetPane && paneMap?.[targetPane]?.chat) ?? this.sideOf;
+        if (!targetPane) {
+          cx.write_to_clipboard?.(text);
+          return this.flash("Parent chat is closed. Copied answer to clipboard.", cx);
+        }
+        this.sideParentPane = targetPane;
+        setShared(`${MAIN_DRAFT_PREFIX}${targetChat}`, { text, fromTitle: this.sideTitle, ts: Date.now() });
+        run("pane.focus", { pane: targetPane });
         return this.flash("Sent answer to main chat composer", cx);
       }
       case "side:close": {
@@ -2487,6 +2567,41 @@ export default class HerdrChat extends View {
       case "dialog:submit": return this.answer("submit", null, cx);
       case "dialog:cancel": return this.answer("cancel", null, cx);
       default:
+        if (what.startsWith("switch:")) {
+          const target = what.slice(7);
+          if (PROVIDERS.includes(target)) return this.switchProvider(target, { continueNow: Boolean(this.store.state.rateLimit) }, cx);
+          break;
+        }
+        if (what.startsWith("quick:pick:")) {
+          const [, , qiRaw, oiRaw] = what.split(":");
+          const qi = Number(qiRaw), oi = Number(oiRaw);
+          const qp = detectQuestionPrompt(this.store.items);
+          if (!qp || this.store.working() || this.store.state.dialog) break;
+          const q = qp.questions?.[qi];
+          const opt = q?.options?.[oi];
+          if (!opt) break;
+          if (qp.questions.length === 1 && !q.multiSelect) {
+            this.quickPicks = null;
+            this.dismissedQuickId = qp.itemId;
+            this.timeline.toBottom();
+            this.fire("send", { text: opt.reply, mode: "auto" }, cx);
+            break;
+          }
+          if (this.quickPicks?.itemId !== qp.itemId) {
+            this.quickPicks = { itemId: qp.itemId, picks: new Map() };
+          }
+          if (q.multiSelect) {
+            const prev = this.quickPicks.picks.get(qi);
+            const set = prev instanceof Set ? new Set(prev) : new Set();
+            if (set.has(oi)) set.delete(oi);
+            else set.add(oi);
+            if (set.size > 0) this.quickPicks.picks.set(qi, set);
+            else this.quickPicks.picks.delete(qi);
+          } else {
+            this.quickPicks.picks.set(qi, oi);
+          }
+          break;
+        }
         if (what.startsWith("dialog:choice:")) {
           const ch = d?.choices?.find((x) => x.id === what.slice(14));
           if (ch) return this.answer("choice", this.dialog.choiceAnswer(ch), cx);
@@ -2953,6 +3068,88 @@ export default class HerdrChat extends View {
 
   // ---- view -------------------------------------------------------------------------
 
+  syncAutoResumeEpisode(s, now = Date.now()) {
+    const rl = s?.rateLimit;
+    if (!rl) {
+      this.autoResumeEpisode = null;
+      this.autoResumeOverride = null;
+      this.lastAutoResumeSec = null;
+      return null;
+    }
+    const key = `${rl.provider ?? ""}:${rl.resetAt ?? ""}:${rl.message ?? ""}`;
+    if (this.autoResumeEpisode?.key === key) return this.autoResumeEpisode;
+    const prev = this.autoResumeEpisode;
+    const sameRetry = prev && prev.provider === (rl.provider ?? "") && prev.lastSentAt > 0 && now - prev.lastSentAt < 120_000;
+    this.autoResumeEpisode = sameRetry
+      ? { ...prev, key, message: rl.message ?? "", at: now, sending: false, refreshRequested: false }
+      : { key, provider: rl.provider ?? "", message: rl.message ?? "", at: now, attempts: 0, lastSentAt: 0, sending: false, refreshRequested: false };
+    return this.autoResumeEpisode;
+  }
+
+  autoResumeState(now = Date.now()) {
+    const s = this.store.state;
+    const ep = this.syncAutoResumeEpisode(s, now);
+    return planAutoResume({
+      rateLimit: s.rateLimit,
+      providerId: this.providerId(),
+      model: s.model,
+      usageLimitsState: shared(USAGE_STATE_KEY),
+      globalEnabled: Boolean(shared(USAGE_PREFS_KEY)?.autoResume),
+      override: this.autoResumeOverride,
+      episode: ep,
+      now,
+    });
+  }
+
+  tickAutoResume(cx, now = Date.now()) {
+    if (this.sub || this.peekMode || this.viewer || this.termbar) return false;
+    const s = this.store.state;
+    if (!s.rateLimit) {
+      if (!this.autoResumeEpisode && this.autoResumeOverride === null && this.lastAutoResumeSec === null) return false;
+      this.autoResumeEpisode = null;
+      this.autoResumeOverride = null;
+      this.lastAutoResumeSec = null;
+      return true;
+    }
+    const ep = this.syncAutoResumeEpisode(s, now);
+    const ar = this.autoResumeState(now);
+    let changed = false;
+    const sec = ar.armed && ar.remainingMs !== null ? Math.ceil(ar.remainingMs / 1000) : null;
+    if (sec !== this.lastAutoResumeSec) {
+      this.lastAutoResumeSec = sec;
+      changed = true;
+    }
+    if (ar.needsRefresh && ep) {
+      ep.refreshRequested = true;
+      setShared(USAGE_REFRESH_KEY, now);
+    }
+    if (ar.ready && this.conn.status === "connected" && !this.store.working() && !s.dialog) {
+      ep.sending = true;
+      ep.attempts += 1;
+      ep.lastSentAt = now;
+      if (s.phase === "exited" || s.phase === "error") {
+        this.log("auto-resume: restarting exited host after quota reset");
+        this.flash("Quota reset · Reconnecting…", cx);
+        cx.spawn(async (cx) => {
+          try { await this.req("resume", {}, cx); }
+          catch (e) { this.flash(`resume: ${message(e)}`, cx); }
+          finally { ep.sending = false; this.debug.mark(); cx.notify(); }
+        });
+        return true;
+      }
+      this.log(`auto-resume: ${ar.clearedByUsageLimits ? "usage-limits cleared" : "reset timer elapsed"}, sending continue`);
+      this.flash("Quota reset · Resuming…", cx);
+      this.timeline.toBottom();
+      cx.spawn(async (cx) => {
+        try { await this.req("send", { text: AUTO_RESUME_PROMPT, mode: "auto" }, cx); }
+        catch (e) { this.flash(`send: ${message(e)}`, cx); }
+        finally { ep.sending = false; this.debug.mark(); cx.notify(); }
+      });
+      return true;
+    }
+    return changed;
+  }
+
   banner(t) {
     const c = this.conn;
     const s = this.store.state;
@@ -2972,13 +3169,34 @@ export default class HerdrChat extends View {
     if (c.status === "starting") return row(t.muted, spinner(12), `Starting ${this.providerName()}…`);
     if (c.status === "connecting" && !this.store.loaded) return row(t.muted, spinner(12), c.error ? `Connecting… (${c.error})` : "Connecting…");
     if (c.status === "reconnecting" || c.status === "connecting") return row(t.blocked, spinner(12), "Reconnecting…");
-    const rl = rateLimitBannerState(s, this.providerId());
+    const rl = rateLimitBannerState(s, this.providerId(), Date.now(), {
+      installedProviders: this.installedProviders,
+      usageLimitsState: shared(USAGE_STATE_KEY),
+    });
+    const ar = rl?.kind === "rateLimit" ? this.autoResumeState() : null;
+    const rlText = (msg) => {
+      if (!ar?.armed || ar.capped) return msg;
+      const tail = ar.remainingMs !== null ? `Auto-resuming in ${formatCountdown(ar.remainingMs)}` : "Auto-resuming when quota clears";
+      return `${msg} · ${tail}`;
+    };
+    const rlButtons = (extra = []) => {
+      const btns = [];
+      if (ar && !ar.capped) {
+        if (ar.armed) btns.push(["auto-resume-cancel", "Cancel auto-resume", "auto-resume:cancel"]);
+        else btns.push(["auto-resume-arm", ar.remainingMs !== null ? `Auto-resume (${formatCountdown(ar.remainingMs)})` : "Auto-resume", "auto-resume:arm"]);
+      }
+      if (rl?.fallbackProvider) {
+        const target = rl.fallbackProvider;
+        const label = target === "agy" ? "Switch to Antigravity (agy)" : `Switch to ${PROVIDER_NAMES[target] ?? target}`;
+        btns.push(["rate-limit-switch", label, `switch:${target}`]);
+      }
+      return [...btns, ...extra];
+    };
     if (s.phase === "exited" || s.phase === "error") {
       if (rl) {
-        return row(t.ansi1, icon("alert", 13), rl.message || s.error || `${this.providerName()} exited`, [
-          ["rate-limit-switch", "Switch to Antigravity (agy)", "switch:agy"],
+        return row(t.ansi1, icon("alert", 13), rlText(rl.message || s.error || `${this.providerName()} exited`), rlButtons([
           ["banner-btn", `Restart ${this.providerName()}`, "restart"],
-        ]);
+        ]));
       }
       return row(t.ansi1, icon("alert", 13), s.error ?? `${this.providerName()} exited`, restart(`Restart ${this.providerName()}`));
     }
@@ -2996,7 +3214,7 @@ export default class HerdrChat extends View {
       return row(t.blocked, icon("alert", 13), `This session is open in ${where}. Two writers would corrupt it.`,
         [["conflict-go", "Go to that chat", "conflict:go"], ["conflict-take", "Take over", "conflict:take"]]);
     }
-    if (rl) return row(t.blocked, icon("alert", 13), rl.message, [["rate-limit-switch", "Switch to Antigravity (agy)", "switch:agy"]]);
+    if (rl) return row(t.blocked, icon("alert", 13), rlText(rl.message), rlButtons());
     const u = this.updater.bar(c.welcome, this.providerName());
     if (u) return row(t.muted, icon("rotate", 13), u.text, u.button ? [["update-restart", "Restart", "update:restart"]] : []);
     if (this.toolsNotice?.needed && !this.toolsDismissed) {
@@ -3008,35 +3226,146 @@ export default class HerdrChat extends View {
     return null;
   }
 
-  // Inline AgentGate quick-reply card shown directly above the composer when an idle
-  // assistant message ends with numbered/recommended questions (never blocking the top).
-  quickPromptCard(t) {
+  // Inline AgentGate quick-reply card shown inside the timeline (or above the composer
+  // on an empty chat) when an idle assistant message ends with numbered/recommended questions.
+  quickPromptCard(t, { inline = false, qp: given = null } = {}) {
     const s = this.store.state;
     if (s.phase !== "idle" || s.dialog || this.composer.value.trim()) return null;
-    const qp = detectQuestionPrompt(this.store.items);
+    const qp = given ?? detectQuestionPrompt(this.store.items);
     if (!qp || qp.itemId === this.dismissedQuickId) return null;
     const accent = t.accent ?? t.foreground;
     const surface = t.popover ?? t.surface ?? t.background;
     const raised = t.raised ?? t.surface ?? t.background;
     const hover = t.hover ?? raised;
     const border = t.border ?? t.input ?? t.dim ?? t.muted;
+    const inputCol = t.input ?? border;
     const solid = t.solid ?? t.foreground;
     const solidFg = t.solid_foreground ?? t.background;
-    return v_flex().id("quick-prompt-card").w_full().p(6).gap(6).rounded(20).border_1().border_color(alpha(border, 0.9)).bg(surface).shadow_lg()
-      .child(h_flex().px(8).pt(8).pb(6).gap(12).items_center()
+    const card = v_flex().id("quick-prompt-card").w_full().p(6).gap(6).rounded(inline ? 16 : 20)
+      .border_1().border_color(alpha(border, 0.9)).bg(surface);
+    const root = inline ? card.shadow_sm() : card.shadow_lg();
+
+    const makeHeader = (title, subtitle, rightEl = null) =>
+      h_flex().px(8).pt(8).pb(6).gap(12).items_center()
         .child(div().flex_none().w(40).h(40).rounded(12).flex().items_center().justify_center()
           .bg(alpha(accent, 0.14)).border_1().border_color(alpha(accent, 0.24))
           .child(icon("help", 18).text_color(accent)))
         .child(v_flex().flex_1().min_w(0).gap(2)
-          .child(div().text_size(14.5).font_semibold().text_color(t.foreground).truncate()
-            .child(qp.hasRecommended ? "Accept all recommended answers?" : "Reply to these questions?"))
-          .child(div().text_size(12.5).text_color(t.muted).truncate()
-            .child(qp.hasRecommended ? "Sends the recommended default for every question above." : "Confirms all choices above in one reply."))))
+          .child(div().text_size(14.5).font_semibold().text_color(t.foreground).truncate().child(title))
+          .child(div().text_size(12.5).text_color(t.muted).truncate().child(subtitle)))
+        .children(rightEl ? [rightEl] : []);
+
+    const dismissPill = () =>
+      div().id("quick-dismiss").h(26).px(8).rounded(8).flex().items_center().cursor_pointer()
+        .bg(alpha(t.background, 0.7)).border_1().border_color(alpha(border, 0.7))
+        .text_size(11).text_color(t.dim)
+        .hover((x) => x.bg(hover).text_color(t.foreground))
+        .on_click((_e, cx) => this.control("quick:dismiss", cx))
+        .child("Dismiss");
+
+    const qs = qp.questions ?? [];
+    if (qs.length === 1 && qs[0].options.length >= 2 && !qs[0].multiSelect) {
+      const optionRows = qs[0].options.map((opt, oi) =>
+        h_flex().id(`quick-opt-0-${oi}`).min_h(38).px(10).py(8).gap(10).items_center()
+          .rounded(inline ? 6 : 10).cursor_pointer()
+          .border_1().border_color(opt.recommended ? alpha(accent, 0.35) : alpha(t.background, 0))
+          .bg(opt.recommended ? alpha(raised, 0.72) : alpha(t.background, 0))
+          .hover((x) => x.bg(raised).border_color(alpha(accent, 0.55)))
+          .on_click((_e, cx) => this.control(`quick:pick:0:${oi}`, cx))
+          .child(div().flex_none().w(22).h(22).rounded(6).flex().items_center().justify_center()
+            .text_size(11).font_semibold()
+            .bg(opt.recommended ? alpha(accent, 0.16) : raised)
+            .border_1().border_color(opt.recommended ? alpha(accent, 0.35) : alpha(border, 0.8))
+            .text_color(opt.recommended ? accent : t.muted)
+            .child(opt.key))
+          .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.foreground)
+            .when(opt.recommended, (e) => e.font_medium())
+            .child(opt.label))
+          .when(opt.recommended, (e) => e.child(div().flex_none().h(20).px(7).rounded(6).flex().items_center()
+            .bg(alpha(accent, 0.14)).border_1().border_color(alpha(accent, 0.24))
+            .text_size(10.5).font_medium().text_color(accent).child("Recommended")))
+          .child(icon("chevron-right", 13).text_color(t.dim)));
+      return root
+        .child(makeHeader("Choose an option", "Click an option to reply, or type your own below.", dismissPill()))
+        .child(v_flex().w_full().p(4).gap(4).rounded(inline ? 10 : 14).bg(t.background).children(optionRows));
+    }
+
+    if (qs.length >= 1 && qs.every((q) => q.options.length >= 2)) {
+      const picks = this.quickPicks?.itemId === qp.itemId ? this.quickPicks.picks : null;
+      const blocks = qs.map((q, qi) => {
+        const cur = picks?.get(qi);
+        const optionRows = q.options.map((opt, oi) => {
+          const on = q.multiSelect ? (cur instanceof Set && cur.has(oi)) : cur === oi;
+          const markerBox = q.multiSelect
+            ? div().flex_none().w(15).h(15).rounded(4).border_1()
+                .border_color(on ? accent : inputCol)
+                .bg(on ? accent : alpha(t.background, 0))
+                .flex().items_center().justify_center()
+                .child(on ? div().text_size(10).font_semibold().text_color(solidFg).child("✓") : div())
+            : div().flex_none().w(15).h(15).rounded_full().border_1()
+                .border_color(on ? accent : inputCol)
+                .flex().items_center().justify_center()
+                .child(on ? div().w(7).h(7).rounded_full().bg(accent) : div());
+          return h_flex().id(`quick-opt-${qi}-${oi}`).min_h(36).px(10).py(6).gap(10).items_center()
+            .rounded(inline ? 6 : 10).cursor_pointer()
+            .border_1().border_color(on ? alpha(accent, 0.6) : alpha(t.background, 0))
+            .bg(on ? raised : alpha(t.background, 0))
+            .when(on, (e) => e.shadow_sm())
+            .hover((x) => x.bg(on ? raised : alpha(raised, 0.6)))
+            .on_click((_e, cx) => this.control(`quick:pick:${qi}:${oi}`, cx))
+            .child(markerBox)
+            .child(div().flex_none().text_size(11).text_color(on ? accent : t.dim).child(opt.key))
+            .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.foreground)
+              .when(on, (e) => e.font_medium())
+              .child(opt.label))
+            .when(opt.recommended, (e) => e.child(div().flex_none().h(20).px(7).rounded(6).flex().items_center()
+              .bg(alpha(accent, 0.14)).border_1().border_color(alpha(accent, 0.24))
+              .text_size(10.5).font_medium().text_color(accent).child("Recommended")));
+        });
+        return v_flex().gap(6)
+          .when(Boolean(q.prompt || q.multiSelect), (e) => e.child(h_flex().px(6).gap(8).items_center()
+            .when(Boolean(q.prompt), (x) => x.child(div().flex_1().min_w(0).text_size(12.5).font_medium().text_color(t.foreground).child(q.prompt)))
+            .when(Boolean(q.multiSelect), (x) => x.child(div().flex_none().text_size(10.5).text_color(t.dim).child("Select all that apply")))))
+          .child(v_flex().w_full().p(4).gap(4).rounded(inline ? 10 : 14).bg(t.background).children(optionRows));
+      });
+      const answered = picks ? qs.filter((_, i) => {
+        const v = picks.get(i);
+        return v instanceof Set ? v.size > 0 : typeof v === "number";
+      }).length : 0;
+      const ready = answered === qs.length;
+      const submitLabel = ready ? "Send answers" : answered > 0 ? `Send answers (${answered}/${qs.length})` : "Send answers";
+      const footer = h_flex().w_full().gap(6)
+        .when(qp.hasRecommended, (e) => e.child(h_flex().id("quick-yes-all").flex_1().h(38).px(14).items_center().justify_center()
+          .rounded(inline ? 10 : 14).cursor_pointer()
+          .border_1().border_color(alpha(border, 0.9)).bg(raised).text_color(t.foreground).text_size(13).font_medium()
+          .hover((x) => x.bg(hover)).on_click((_e, cx) => this.control("quick:yes-all", cx)).child("Yes to all")))
+        .child(h_flex().id("quick-submit").flex_1().h(38).px(14).items_center().justify_center()
+          .rounded(inline ? 10 : 14).cursor_pointer()
+          .border_1().border_color(ready ? solid : alpha(border, 0.7))
+          .bg(ready ? solid : raised).text_color(ready ? solidFg : t.dim).text_size(13).font_semibold()
+          .hover((x) => x.opacity(ready ? 0.9 : 1))
+          .on_click((_e, cx) => this.control("quick:submit", cx))
+          .child(submitLabel));
+      const title = qs.length === 1 ? "Select options" : `Answer ${qs.length} questions`;
+      const subtitle = qs.length === 1
+        ? "Toggle all that apply, then send."
+        : qp.hasRecommended ? "Pick answers for each question, or accept recommended defaults." : "Pick answers for each question, then send.";
+      return root
+        .child(makeHeader(title, subtitle, dismissPill()))
+        .children(blocks)
+        .child(footer);
+    }
+
+    return root
+      .child(makeHeader(
+        qp.hasRecommended ? "Accept all recommended answers?" : "Reply to these questions?",
+        qp.hasRecommended ? "Sends the recommended default for every question above." : "Confirms all choices above in one reply.",
+      ))
       .child(h_flex().w_full().gap(6)
-        .child(h_flex().id("quick-dismiss").flex_1().h(38).px(14).items_center().justify_center().rounded(14).cursor_pointer()
+        .child(h_flex().id("quick-dismiss").flex_1().h(38).px(14).items_center().justify_center().rounded(inline ? 10 : 14).cursor_pointer()
           .border_1().border_color(alpha(border, 0.9)).bg(raised).text_color(t.foreground).text_size(13).font_medium()
           .hover((x) => x.bg(hover)).on_click((_e, cx) => this.control("quick:dismiss", cx)).child("Dismiss"))
-        .child(h_flex().id("quick-yes-all").flex_1().h(38).px(14).items_center().justify_center().rounded(14).cursor_pointer()
+        .child(h_flex().id("quick-yes-all").flex_1().h(38).px(14).items_center().justify_center().rounded(inline ? 10 : 14).cursor_pointer()
           .bg(solid).text_color(solidFg).text_size(13).font_semibold()
           .hover((x) => x.opacity(0.9)).on_click((_e, cx) => this.control("quick:yes-all", cx)).child("Yes to all")));
   }
@@ -3142,7 +3471,6 @@ export default class HerdrChat extends View {
     this.renders = (this.renders ?? 0) + 1;
     this.syncProviderChange(cx);
     this.syncPanePublish();
-    this.syncSideChat(cx);
     this.consumeStageGuarded(cx);
     const t = theme();
     const s = this.store.state;
@@ -3162,24 +3490,31 @@ export default class HerdrChat extends View {
         onOutside: (cx) => this.outside(cx), keys: (name) => this.slashKey(name) });
     const working = this.store.working();
     const maxEffort = this.isMaxEffort();
+    const inlineQuestion = !empty && s.dialog?.method === "questions";
+    const quickPromptMeta = !s.dialog && s.phase === "idle" && !this.composer.value.trim()
+      ? detectQuestionPrompt(this.store.items) : null;
+    const hasQuickPrompt = Boolean(quickPromptMeta && quickPromptMeta.itemId !== this.dismissedQuickId);
+    const inlineQuick = !empty && hasQuickPrompt;
     const footer = footerControls(this, t, { width: Math.max(120, this.colW() - 90) });
     const keyName = (a, plain) => (chordOf(a) === "enter" ? plain : keyHint(a));
     const sendKey = keyName("steer", "Enter");
     const followKey = keyName("followUp", null);
-    const hintText = this.flashText?.text ?? (s.dialog ? (s.dialog.method === "permission" ? "Answer above · Esc denies" : "Answer above · Esc cancels") : working
-      ? [sendKey && `${sendKey} ${s.capabilities?.steer === false ? "queues" : "steers"}`, followKey && `${followKey} after this run`, "Esc stops"].filter(Boolean).join(" · ")
-      : this.composer.focused && !this.composer.value ? [sendKey && `${sendKey} sends`, "Shift+Enter new line", "/ commands", "@ mentions", this.peekMode && "Esc closes"].filter(Boolean).join(" · ") : null);
+    const hintText = this.flashText?.text ?? (s.dialog
+      ? (inlineQuestion ? "Answer in chat · Esc cancels" : s.dialog.method === "permission" ? "Answer above · Esc denies" : "Answer above · Esc cancels")
+      : working
+        ? [sendKey && `${sendKey} ${s.capabilities?.steer === false ? "queues" : "steers"}`, followKey && `${followKey} after this run`, "Esc stops"].filter(Boolean).join(" · ")
+        : this.composer.focused && !this.composer.value ? [sendKey && `${sendKey} sends`, "Shift+Enter new line", "/ commands", "@ mentions", this.peekMode && "Esc closes"].filter(Boolean).join(" · ") : null);
     const composer = Popup.new("composer-anchor", this.composer.view(t, {
       ...c, cx, working, maxEffort, footer, action: (a, cx) => this.action(a, cx),
     }))
       .anchor("bottom_left").w_full()
       .when(Boolean(menu), (e) => e.content(div().w(this.colW()).pb(8).child(menu)));
-    const quickPrompt = this.quickPromptCard(t);
+    const quickPrompt = hasQuickPrompt && !inlineQuick ? this.quickPromptCard(t, { qp: quickPromptMeta }) : null;
     // Its height is in the dump: an open menu must not change it (an overlay, not the flow).
     const bottom = v_flex().id("chat-bottom").w_full().gap(8)
       .on_size_change((sz, cx) => { if (sz.height !== this.bottomH) { this.bottomH = sz.height; this.debug.mark(); } })
-      .when(Boolean(s.dialog), (e) => e.child(this.dialog.view(s.dialog, s.dialogsPending, t, (k, v, cx) => this.answer(k, v, cx), c)))
-      .when(!s.dialog && Boolean(quickPrompt), (e) => e.child(quickPrompt))
+      .when(Boolean(s.dialog) && !inlineQuestion, (e) => e.child(this.dialog.view(s.dialog, s.dialogsPending, t, (k, v, cx) => this.answer(k, v, cx), c)))
+      .when(Boolean(quickPrompt), (e) => e.child(quickPrompt))
       .children([widgetTray(this, above, t), queueChips(this, s, t), planStrip(this, s, t)].filter(Boolean))
       .child(composer)
       .children([widgetTray(this, below, t)].filter(Boolean))
@@ -3187,11 +3522,14 @@ export default class HerdrChat extends View {
       .child(h_flex().h(16).px(6).gap(10).items_center()
         .child(div().flex_1().min_w(0).text_size(11).truncate().text_color(this.flashText ? t.blocked : t.dim).child(hintText ?? ""))
         .children([branchChip(this, t, { width: this.colW() })].filter(Boolean)));
+    const swarmInfo = !this.sub ? swarmStripState(this.swarmIndex, { terminal: this.conn?.terminal ?? null, cwd: this.cwd || this.store.state.cwd }) : null;
+    const swarmBar = swarmInfo ? swarmStrip(this, swarmInfo, t) : null;
     let root = v_flex().id("herdr-chat").key_context("HerdrChat").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13)
       .on_size_change((sz, cx) => { if (Math.abs(sz.width - this.widthPt) > 0.5) { this.widthPt = sz.width; this.sized(this.width); cx.notify(); } })
       .on_drop((e, cx) => this.drop(e.paths ?? [], cx))
       .children(this.sub ? [this.subBar(t)] : this.sideOf ? [this.sideBar(t)] : [])
-      .children(banner ? [div().flex_none().pt(10).child(this.column(div().child(banner)))] : []);
+      .children(banner ? [div().flex_none().pt(10).child(this.column(div().child(banner)))] : [])
+      .children(swarmBar ? [div().flex_none().pt(8).child(this.column(div().child(swarmBar)))] : []);
     for (const a of Object.keys(SHORTCUTS)) root = root.on_action(actionName(a), (_e, cx) => this.shortcut(a, cx));
 
     if (empty) {
@@ -3203,10 +3541,30 @@ export default class HerdrChat extends View {
         .child(this.column(v_flex().min_h(0).gap(18).child(div().flex_none().child(emptyState(this, t))).child(bottom.min_h(0))
           .when(notes.length > 0, (e) => e.child(v_flex().flex_none().gap(2).children(notes.map((r) => row(r, c)))))).min_h(0))));
     }
-    const timeline = this.timeline.view(rows, (r) => this.column(row(r, c)), {
-      onNearTop: () => this.wantOlder(),
-      thumb: alpha(t.muted, 0.35),
-    });
+    const timelineRows = inlineQuestion ? rows.filter((r) => r.kind !== "activity") : inlineQuick ? [...rows] : rows;
+    if (inlineQuestion) {
+      timelineRows.push({
+        id: `inline-dlg-${s.dialog.id}`,
+        kind: "inline",
+        gap: SPACE.block,
+        render: () => this.dialog.view(s.dialog, s.dialogsPending, t, (k, v, cx) => this.answer(k, v, cx), c, { inline: true }),
+      });
+    } else if (inlineQuick) {
+      timelineRows.push({
+        id: `inline-quick-${quickPromptMeta.itemId}`,
+        kind: "inline",
+        gap: SPACE.block,
+        render: () => this.quickPromptCard(t, { inline: true, qp: quickPromptMeta }),
+      });
+    }
+    const timeline = this.timeline.view(
+      timelineRows,
+      (r) => this.column(r.kind === "inline" ? div().pt(r.gap ?? SPACE.block).child(r.render()) : row(r, c)),
+      {
+        onNearTop: () => this.wantOlder(),
+        thumb: alpha(t.muted, 0.35),
+      },
+    );
     return this.hud(root
       // min_h: a dialog card taller than the chat gives way first (its list scrolls), and the chat keeps
       // a few lines to read (#52).
@@ -3214,21 +3572,45 @@ export default class HerdrChat extends View {
         .child(timeline)
         // Scrolled up: a band of background at the bottom edge, so ↓ Latest sits on it, never on text.
         .when(!this.timeline.sticky, (e) => e.child(div().absolute().bottom(0).left(0).right(0).h(16).bg(alpha(t.background, 0.92)))))
-      // ↓ Latest sits on the timeline's bottom edge, over the gap above the composer, not the text.
+      // ↓ Latest (or ↓ Question) sits on the timeline's bottom edge, over the gap above the composer, not the text.
       // pt: room between the last output and the composer (feedback row 5)
       // It shrinks to the chat's height when a dialog card is taller than that (many questions, long
       // options): the card's list scrolls (dialogs.js), and its Submit and the composer stay on screen.
       .child(div().relative().flex_shrink_1().min_h(0).flex().flex_col().pt(20).pb(6).child(this.column(bottom).min_h(0))
         .when(!this.timeline.sticky, (e) => e.child(div().absolute().top(-14).left(0).right(0).flex().justify_center()
           .child(h_flex().id("latest").h(26).px(11).gap(6).items_center()
-            .rounded(13).bg(t.popover).border_1().border_color(t.input).text_size(12).text_color(t.foreground).cursor_pointer().shadow_md()
+            .rounded(13).bg(t.popover).border_1().border_color(inlineQuestion ? (t.accent ?? t.input) : t.input)
+            .text_size(12).text_color(t.foreground).cursor_pointer().shadow_md()
             .hover((x) => x.bg(t.hover)).on_click((_e, cx) => this.control("latest", cx))
-            .child(icon("arrow-down", 12)).child("Latest"))))));
+            .child(inlineQuestion ? icon("arrow-down", 12).text_color(t.accent ?? t.foreground) : icon("arrow-down", 12))
+            .child(inlineQuestion ? "Question" : "Latest"))))));
   }
 
   // The FPS HUD (debug/fps): on top of the chat, last child of the root.
   hud(el) {
     return this.debug?.fps ? el.relative().child(fps_monitor()) : el;
+  }
+
+  // Reads the compact herdr-swarm index.json periodically (zero subprocess spawns) to drive the Swarm Strip.
+  pollSwarmIndex(cx) {
+    if (checking() || this.swarmIndexBusy) return;
+    const now = Date.now();
+    if (this.swarmIndexAt && now - this.swarmIndexAt < 3000) return;
+    this.swarmIndexAt = now;
+    this.swarmIndexBusy = true;
+    cx.spawn(async (cx) => {
+      try {
+        const raw = await readTextFile(`${appHome()}/data/herdr-swarm/index.json`);
+        if (raw !== this.swarmIndexRaw) {
+          this.swarmIndexRaw = raw;
+          this.swarmIndex = raw ? JSON.parse(raw) : null;
+          cx.notify();
+        }
+      } catch {}
+      finally {
+        this.swarmIndexBusy = false;
+      }
+    });
   }
 
   // From render: only notice; tick() fetches.
@@ -3255,6 +3637,24 @@ export default class HerdrChat extends View {
       }
     });
   }
+}
+
+const NON_SKILL_SLASH = new Set([
+  "goal", "schedule", "browser", "plan", "grill-me", "teamwork", "learn", "boost", "usage", "swarm",
+  "compact", "init", "review", "diff", "mcp", "hooks", "export", "status", "statusline",
+  "cost", "doctor", "help", "logout", "login", "memory", "permissions", "pr-comments",
+  "release-notes", "vim", "config", "context", "fast", "insights", "stats", "tasks", "voice", "worktree",
+]);
+
+/** Promotes non-builtin agent commands to skills only when a host reports zero explicit skills (e.g. pre-update agy/ACP hosts). */
+export function normalizeSkillCommands(commands) {
+  const list = Array.isArray(commands) ? commands : [];
+  if (list.some((c) => c?.source === "skill")) return list;
+  return list.map((c) => {
+    if (!c || (c.source !== "extension" && c.source !== "prompt")) return c;
+    if (NON_SKILL_SLASH.has(c.name)) return c;
+    return { ...c, source: "skill" };
+  });
 }
 
 // The open picker in the debug dump: its first 12 rows.

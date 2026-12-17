@@ -2,6 +2,7 @@
 // feeds it records (and tells it what it sent) and forwards what comes out.
 // Control requests and responses are the adapter's.
 import type { NormalizedEvent, EventOf, AssistantBlock, ImageBlock, StopReason, Usage, UsageLimit } from "../types.ts";
+import { isRateLimitMessage, parseResetDurationMs } from "../quota.ts";
 import { ClaudePlans } from "./plans.ts";
 
 type Rec = Record<string, any>;
@@ -16,7 +17,7 @@ type Msg = { id: string | null; model?: string; blocks: Map<number, Block>; open
 const STOP: Record<string, StopReason> = { end_turn: "stop", stop_sequence: "stop", pause_turn: "stop", tool_use: "toolUse", max_tokens: "length", refusal: "error", model_context_window_exceeded: "length" };
 
 function isClaudeRateLimit(code: unknown, msg: unknown): boolean {
-  return /rate_?limit|overloaded|429|usage.?limit|quota.?exceeded/i.test(`${code ?? ""} ${msg ?? ""}`);
+  return isRateLimitMessage(`${code ?? ""} ${msg ?? ""}`);
 }
 
 function str(v: unknown): string | undefined {
@@ -382,7 +383,8 @@ export class ClaudeMapper {
         const hint = rec.error === "authentication_failed" || rec.error === "billing_error" ? " Sign in with `claude auth login` in a terminal (or /login)." : "";
         const errorText = (text || rec.error) + hint;
         if (isError && isClaudeRateLimit(rec.error, text)) {
-          out.push({ type: "rate_limit", provider: "claude", message: errorText });
+          const resetAt = parseResetDurationMs(errorText);
+          out.push({ type: "rate_limit", provider: "claude", ...(resetAt !== null ? { resetAt } : {}), message: errorText });
         }
         out.push({
           type: "assistant_end", content: text ? [{ type: "text", text }] : [], stopReason: isError ? "error" : "stop",
@@ -480,7 +482,8 @@ export class ClaudeMapper {
       const errors = Array.isArray(rec.errors) ? rec.errors.filter((x: unknown) => typeof x === "string" && !x.startsWith("[ede_diagnostic]")) : [];
       const error = errors.join("\n") || str(rec.result) || String(rec.subtype ?? "error");
       if (isClaudeRateLimit(rec.subtype, error)) {
-        out.push({ type: "rate_limit", provider: "claude", message: error });
+        const resetAt = parseResetDurationMs(error);
+        out.push({ type: "rate_limit", provider: "claude", ...(resetAt !== null ? { resetAt } : {}), message: error });
       }
       out.push({ type: "assistant_end", content: [], stopReason: "error", error });
     }
@@ -544,7 +547,8 @@ export class ClaudeMapper {
           delayMs: typeof rec.retry_delay_ms === "number" ? rec.retry_delay_ms : 0, error: err,
         }];
         if (isClaudeRateLimit(rec.error_status ?? rec.error, err)) {
-          out.push({ type: "rate_limit", provider: "claude", message: err });
+          const resetAt = parseResetDurationMs(err);
+          out.push({ type: "rate_limit", provider: "claude", ...(resetAt !== null ? { resetAt } : {}), message: err });
         }
         return out;
       }

@@ -249,9 +249,10 @@ func screenshot(_ t: Tab, _ j: Job, _ done: (([String: Any]) -> Void)? = nil) {
   let w = t.web, b = w.bounds
   let cfg = WKSnapshotConfiguration()
   cfg.rect = b
-  cfg.snapshotWidth = NSNumber(value: Double(b.width))
+  let z = max(0.1, w.pageZoom)
+  let W = Int((b.width / z).rounded()), H = Int((b.height / z).rounded())
+  cfg.snapshotWidth = NSNumber(value: Double(W))
   w.takeSnapshot(with: cfg) { img, err in
-    let W = Int(b.width.rounded()), H = Int(b.height.rounded())
     // Snapshots come at the screen's scale even with snapshotWidth: draw again at one pixel per CSS px.
     guard let img = img, W > 0, H > 0, let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: W, pixelsHigh: H, bitsPerSample: 8, samplesPerPixel: 4,
                                                                     hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else {

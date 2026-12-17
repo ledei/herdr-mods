@@ -6,7 +6,7 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { spaces, openOverlay, theme, shared, setShared, layout, keys, run, checking, notify } from "herdr";
-import { PANELS, seen, record, ask, offer, toggle, hint, migrateMem, panelOf, isAgentTab, activePayload } from "./state.js";
+import { PANELS, seen, record, ask, offer, hint, migrateMem, panelOf, isAgentTab, activePayload } from "./state.js";
 import { sizeCmds, withSizes } from "./sizes.js";
 
 const keyOf = (id) => hint(keys().find((k) => k.action === `mod.open:panel-${id}`)?.keys);
@@ -166,7 +166,6 @@ export default class PanelHeader extends View {
     const menu = list.filter((p) => p.mod).map((p) => ({
       id: p.id, label: p.label, icon: p.icon, keys: keyOf(p.id), multi: Boolean(p.multi), count: counts[p.id] ?? 0,
     }));
-    const hideKey = keyOf("toggle");
     const tab = (item) => {
       const showClose = item.on || this.hoverTab === item.id;
       return h_flex().id(`panel-tab-${item.id}`).h(26).max_w(168).min_w(0).px(8).gap(6).flex_shrink_1().items_center().rounded(6).text_size(12)
@@ -194,7 +193,6 @@ export default class PanelHeader extends View {
         const b = e.bounds;
         openOverlay({ mod: "panel-menu", kind: "popup", width: 236, height: 8 + 32 * Math.max(2, menu.length), props: { menu, open: open.map((p) => p.kind) }, ...(b ? { at: { x: b.x, y: b.y + b.height + 4 } } : {}) });
       })))
-      .child(div().flex_1())
-      .child(button("panel-hide", "mods/panel-header/panel-right.svg", `Hide panel${hideKey ? ` (${hideKey})` : ""}`, () => this.apply(layout(), toggle(layout(), "panel") ?? [])));
+      .child(div().flex_1());
   }
 }

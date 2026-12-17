@@ -7,6 +7,7 @@ import { AcpMapper, mapStopReason, mapUsage, type TextFilter, type ToolMeta } fr
 import { agentEnv } from "../env.ts";
 import { num, str, type ToolMap } from "../../tools.ts";
 import { AgentError } from "../types.ts";
+import { isRateLimitMessage, parseResetDurationMs } from "../quota.ts";
 import type {
   AdapterHost,
   AdapterOptions,
@@ -68,6 +69,8 @@ export type AcpProfile = {
   replyText?(): TextFilter;
   /** A session/load error that means another process has the session open (the chat shows the conflict). */
   sessionBusy?: RegExp;
+  /** Local skills to merge into `commands()` (when ACP omits skills or marks them as extensions). */
+  skills?(cwd: string): AgentCommand[];
 };
 
 type PendingAsk = { rpcId: RequestId; optionIds: Set<string> };
@@ -637,8 +640,9 @@ export class AcpAdapter implements ProviderAdapter {
         }
         if (err instanceof AcpRpcError && err.agentExited) return; // reported as `exited`: no run to settle
         const msg = errText(err);
-        if ((err instanceof AcpRpcError && err.code === 429) || /\b429\b|RESOURCE_EXHAUSTED|rate.?limit|quota.?exceeded/i.test(msg)) {
-          this.emit({ type: "rate_limit", provider: this.id, message: msg });
+        if ((err instanceof AcpRpcError && err.code === 429) || isRateLimitMessage(msg)) {
+          const resetAt = parseResetDurationMs(msg);
+          this.emit({ type: "rate_limit", provider: this.id, ...(resetAt !== null ? { resetAt } : {}), message: msg });
         }
         this.settle(proc, gen, { stopReason: "error", error: msg });
       },
@@ -734,7 +738,23 @@ export class AcpAdapter implements ProviderAdapter {
   }
 
   async commands(): Promise<AgentCommand[]> {
-    return this.availableCommands;
+    const discovered = this.profile.skills?.(this.opts.cwd) ?? [];
+    const byName = new Map(discovered.map((s) => [s.name, s]));
+    const out: AgentCommand[] = [];
+    const seen = new Set<string>();
+    for (const c of this.availableCommands) {
+      if (seen.has(c.name)) continue;
+      seen.add(c.name);
+      const skill = byName.get(c.name);
+      if (skill) out.push({ name: c.name, description: c.description || skill.description, source: "skill" });
+      else out.push(c);
+    }
+    for (const s of discovered) {
+      if (seen.has(s.name)) continue;
+      seen.add(s.name);
+      out.push(s);
+    }
+    return out;
   }
 
   async usage(): Promise<UsageInfo> {

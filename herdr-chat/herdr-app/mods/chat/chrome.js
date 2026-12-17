@@ -9,6 +9,7 @@ import { v_flex, h_flex, Popover, Slider, SliderTrack, SliderIndicator, SliderTh
 import { MOD, PROVIDER_NAMES, alpha, count, icon, money, providerIcon, resetTime, spans, spansText } from "./util.js";
 import { withKey } from "./shortcuts.js";
 import { planProgress, planSteps } from "./cards.js";
+import { matchUsageWindow } from "./auto-resume.js";
 
 const STATUS_MAX = 28;
 // A text chip's width estimate (px), its text cut at `max` characters.
@@ -64,27 +65,62 @@ function chipEl(id, t, { tip, onClick, active, accent } = {}) {
 const SHORT_PROVIDER = { pi: "Pi", claude: "Claude", codex: "Codex", agy: "Antigravity", omp: "omp", devin: "Devin" };
 export const shortProviderName = (id) => SHORT_PROVIDER[id] ?? PROVIDER_NAMES[id] ?? id ?? "Agent";
 
+const FAILOVER_ORDER = {
+  agy: ["claude", "codex"],
+  claude: ["agy", "codex"],
+  codex: ["claude", "agy"],
+};
+
+function rankFallbacks(providerId, now, opts = {}) {
+  const installed = Array.isArray(opts?.installedProviders) && opts.installedProviders.length
+    ? new Set(opts.installedProviders)
+    : null;
+  const base = [...(FAILOVER_ORDER[providerId] ?? ["claude", "agy", "codex"]), "claude", "agy", "codex"];
+  const dedup = [];
+  for (const p of base) {
+    if (!p || p === providerId || dedup.includes(p)) continue;
+    if (installed && !installed.has(p)) continue;
+    dedup.push(p);
+  }
+  const usage = opts?.usageLimitsState;
+  if (!usage || typeof usage !== "object") return dedup;
+  const blocked = new Set();
+  for (const p of dedup) {
+    if (matchUsageWindow(p, null, usage, now).blocked) blocked.add(p);
+  }
+  return [...dedup.filter((p) => !blocked.has(p)), ...dedup.filter((p) => blocked.has(p))];
+}
+
 /**
- * Returns banner info when `s.rateLimit` is active or a non-expired usage window
- * reaches >= 95% (and the active provider is not already `agy`), else `null`.
+ * Returns banner info when `s.rateLimit` is active or (for non-agy providers) a
+ * non-expired usage window reaches >= 95%, else `null`.
  */
-export function rateLimitBannerState(s, providerId, now = Date.now()) {
-  if (!s || providerId === "agy") return null;
+export function rateLimitBannerState(s, providerId, now = Date.now(), opts = {}) {
+  if (!s) return null;
   const name = PROVIDER_NAMES[providerId] ?? providerId ?? "The agent";
   if (s.rateLimit) {
+    const fallbacks = rankFallbacks(providerId, now, opts);
     return {
       kind: "rateLimit",
       message: s.rateLimit.message || `${name} is rate limited.`,
       continueNow: true,
+      fallbackProvider: fallbacks[0] ?? null,
+      fallbackProviders: fallbacks,
+      canSwitchAgy: fallbacks.includes("agy"),
     };
   }
+  if (providerId === "agy") return null;
   const hot = (s.limits ?? []).filter((l) => (!l.resetsAt || l.resetsAt > now) && l.usedPercent >= 95);
   if (!hot.length) return null;
   const top = hot.reduce((a, b) => (b.usedPercent > a.usedPercent ? b : a));
+  const fallbacks = rankFallbacks(providerId, now, opts);
   return {
     kind: "limits",
     message: `${name} ${top.label} usage is at ${Math.round(top.usedPercent)}%.`,
     continueNow: false,
+    fallbackProvider: fallbacks[0] ?? null,
+    fallbackProviders: fallbacks,
+    canSwitchAgy: fallbacks.includes("agy"),
   };
 }
 
@@ -702,35 +738,335 @@ export function emptyState(v, t) {
     .child(div().text_size(12.5).text_color(t.dim).child(cwd));
 }
 
+const CHOICE_PROMPT_RE = /\b(choose|pick|select|prefer|option|options|which|would you like|how should|where should|what should|decide)\b/i;
+const REC_TAG_RE = /\(\s*recommended\s*\)|\[\s*recommended\s*\]/gi;
+
+function cleanInlineMd(s) {
+  return String(s ?? "")
+    .replace(/^#+\s+/, "")
+    .replace(/\*\*(.+?)\*\*/g, "$1")
+    .replace(/__(.+?)__/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/(?:^|\s)\*\*|\*\*(?=\s|$|[.,:)])/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isSequentialKeys(options, style) {
+  if (!options.length) return false;
+  const first = options[0].key;
+  if (first === "1") {
+    return options.every((o, i) => o.key === String(i + 1));
+  }
+  if (first === "A" && (style === "letter" || style === "bracket")) {
+    return options.every((o, i) => o.key === String.fromCharCode(65 + i));
+  }
+  return false;
+}
+
+function classifyQuestionLines(text) {
+  const lines = String(text ?? "").split(/\r?\n/);
+  const entries = [];
+  let inFence = false;
+  for (const raw of lines) {
+    if (/^\s*```/.test(raw)) {
+      inFence = !inFence;
+      entries.push({ kind: "fence" });
+      continue;
+    }
+    if (inFence) continue;
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      entries.push({ kind: "blank" });
+      continue;
+    }
+    let m = /^(\s*)(?:[-*•]\s+)?(?:\*{1,2})?\[([1-9]|[A-Fa-f])\](?:\*{1,2})?(?:[.):-])?\s+(.+)$/.exec(raw);
+    if (m) {
+      const key = m[2].toUpperCase();
+      entries.push({ kind: "bracket", indent: m[1].length, key, marker: `[${key}]`, body: m[3] });
+      continue;
+    }
+    m = /^(\s*)(?:[-*•]\s+)?(?:\*{1,2})?([1-9])([.)])(?:\*{1,2})?\s+(.+)$/.exec(raw);
+    if (m) {
+      entries.push({ kind: "number", indent: m[1].length, key: m[2], marker: `${m[2]}${m[3]}`, body: m[4] });
+      continue;
+    }
+    m = /^(\s*)(?:[-*•]\s+)?(?:\*{1,2})?(?:([A-F])([.)])|([a-f])(\)))(?:\*{1,2})?\s+(.+)$/.exec(raw);
+    if (m) {
+      const key = (m[2] || m[4]).toUpperCase();
+      entries.push({ kind: "letter", indent: m[1].length, key, marker: `${key}${m[3] || m[5]}`, body: m[6] });
+      continue;
+    }
+    const indent = raw.match(/^\s*/)?.[0].length ?? 0;
+    entries.push({ kind: "text", indent, text: trimmed });
+  }
+  return entries;
+}
+
+function foldOptionContinuations(entries) {
+  const folded = [];
+  for (const e of entries) {
+    const prev = folded[folded.length - 1];
+    if (
+      e.kind === "text" &&
+      prev &&
+      (prev.kind === "bracket" || prev.kind === "number" || prev.kind === "letter") &&
+      e.indent >= prev.indent + 2 &&
+      !/^[-*•#]/.test(e.text) &&
+      !/\?\s*$/.test(e.text)
+    ) {
+      prev.body = `${prev.body} ${e.text}`;
+      continue;
+    }
+    folded.push(e);
+  }
+  return folded;
+}
+
+function parseQuestionGroups(text, hadAskTool, unFencedText) {
+  const folded = foldOptionContinuations(classifyQuestionLines(text));
+  const groups = [];
+  let pendingPrompt = "";
+  let currentGroup = null;
+
+  const flush = () => {
+    if (currentGroup) {
+      groups.push(currentGroup);
+      currentGroup = null;
+    }
+  };
+
+  const nextNonBlank = (from) => {
+    for (let j = from + 1; j < folded.length; j++) {
+      if (folded[j].kind !== "blank") return folded[j];
+    }
+    return null;
+  };
+
+  for (let i = 0; i < folded.length; i++) {
+    const e = folded[i];
+    if (e.kind === "blank") continue;
+    if (e.kind === "fence") {
+      flush();
+      pendingPrompt = "";
+      continue;
+    }
+    if (e.kind === "text") {
+      if (currentGroup) {
+        if (!currentGroup.trailingText) currentGroup.trailingText = e.text;
+        flush();
+      }
+      pendingPrompt = cleanInlineMd(e.text);
+      continue;
+    }
+    if (e.kind === "number") {
+      const nxt = nextNonBlank(i);
+      if (nxt && (nxt.kind === "bracket" || nxt.kind === "letter" || (nxt.kind === "number" && nxt.indent > e.indent))) {
+        flush();
+        pendingPrompt = cleanInlineMd(e.body);
+        continue;
+      }
+    }
+    if (
+      !currentGroup ||
+      e.kind !== currentGroup.style ||
+      e.indent !== currentGroup.indent ||
+      e.key === "1" ||
+      e.key === "A"
+    ) {
+      flush();
+      currentGroup = {
+        style: e.kind,
+        indent: e.indent,
+        prompt: pendingPrompt,
+        trailingText: "",
+        options: [],
+      };
+      pendingPrompt = "";
+    }
+    const cleaned = cleanInlineMd(e.body);
+    const recommended = /\(\s*recommended\s*\)|\[\s*recommended\s*\]/i.test(cleaned);
+    const label = cleaned.replace(REC_TAG_RE, " ").replace(/\s+/g, " ").trim().replace(/^[-–:]\s*/, "").trim() || (recommended ? "Recommended" : cleaned);
+    currentGroup.options.push({
+      key: e.key,
+      marker: e.marker,
+      label,
+      recommended,
+      reply: `${e.marker} ${label}`,
+    });
+  }
+  flush();
+
+  const valid = groups.filter((g) => {
+    if (g.options.length < 2 || g.options.length > 9) return false;
+    if (!isSequentialKeys(g.options, g.style)) return false;
+    if (g.style === "number" && !g.options.some((o) => o.recommended) && g.options.every((o) => /\?\s*$/.test(o.label))) {
+      return false;
+    }
+    return (
+      g.style === "bracket" ||
+      g.options.some((o) => o.recommended) ||
+      hadAskTool ||
+      /\?/.test(g.prompt) ||
+      CHOICE_PROMPT_RE.test(g.prompt) ||
+      (/\?/.test(g.trailingText) && CHOICE_PROMPT_RE.test(g.trailingText)) ||
+      (g.style === "letter" && (/\?/.test(unFencedText) || CHOICE_PROMPT_RE.test(unFencedText)))
+    );
+  });
+
+  if (valid.length > 6) return [];
+  return valid.map((g) => ({ prompt: g.prompt, options: g.options }));
+}
+
+/** Parses structured `ask_question` tool args (`{ questions: [{ question, options, is_multi_select }] }`) when available. */
+function parseAskQuestionArgs(toolItem) {
+  if (!toolItem?.args) return [];
+  let parsed;
+  try {
+    parsed = typeof toolItem.args === "string" ? JSON.parse(toolItem.args) : toolItem.args;
+  } catch {
+    return [];
+  }
+  const rawList = Array.isArray(parsed?.questions) ? parsed.questions : [];
+  if (!rawList.length || rawList.length > 6) return [];
+  const out = [];
+  for (const q of rawList) {
+    const rawOpts = Array.isArray(q?.options) ? q.options : [];
+    if (rawOpts.length < 2 || rawOpts.length > 9) continue;
+    const options = rawOpts.map((rawOpt, i) => {
+      const text = typeof rawOpt === "string" ? rawOpt : String(rawOpt?.label ?? rawOpt?.text ?? "");
+      const cleaned = cleanInlineMd(text);
+      const recommended = /\(\s*recommended\s*\)|\[\s*recommended\s*\]/i.test(cleaned);
+      const label = cleaned.replace(REC_TAG_RE, " ").replace(/\s+/g, " ").trim().replace(/^[-–:]\s*/, "").trim() || (recommended ? "Recommended" : cleaned);
+      const key = String(i + 1);
+      const marker = `[${key}]`;
+      return { key, marker, label, recommended, reply: `${marker} ${label}` };
+    });
+    out.push({
+      prompt: cleanInlineMd(q?.question ?? q?.prompt ?? ""),
+      multiSelect: Boolean(q?.is_multi_select || q?.multiSelect),
+      options,
+    });
+  }
+  return out;
+}
+
+/** Formats user-selected quick-prompt answers for a 1-question or multi-question card (supporting single and multi-select). */
+export function formatQuickAnswers(questions, picks) {
+  if (!Array.isArray(questions) || !questions.length) return null;
+  const pickOf = (qi) => (picks instanceof Map ? picks.get(qi) : picks?.[qi]);
+  const resolveSelected = (q, raw) => {
+    if (raw instanceof Set) return [...raw].sort((a, b) => a - b).map((oi) => q?.options?.[oi]).filter(Boolean);
+    if (Array.isArray(raw)) return [...raw].sort((a, b) => a - b).map((oi) => q?.options?.[oi]).filter(Boolean);
+    if (typeof raw === "number") return q?.options?.[raw] ? [q.options[raw]] : [];
+    return [];
+  };
+  if (questions.length === 1) {
+    const chosen = resolveSelected(questions[0], pickOf(0));
+    if (!chosen.length) return null;
+    return chosen.map((o) => o.reply).join("; ");
+  }
+  const lines = [];
+  for (let qi = 0; qi < questions.length; qi++) {
+    const chosen = resolveSelected(questions[qi], pickOf(qi));
+    if (!chosen.length) return null;
+    const rawPrompt = String(questions[qi]?.prompt ?? "").replace(/^\d+[.)]\s*/, "").trim();
+    const qPrompt = rawPrompt.length > 90 ? `${rawPrompt.slice(0, 89).trimEnd()}…` : rawPrompt;
+    const replyText = chosen.map((o) => o.reply).join("; ");
+    lines.push(qPrompt ? `${qi + 1}. ${qPrompt}: ${replyText}` : `${qi + 1}. ${replyText}`);
+  }
+  return lines.join("\n");
+}
+
 /**
  * Detects an unanswered multiple-choice question prompt in the latest assistant turn
- * (e.g. `agy` falling back to numbered / `[1]` choices after `ask_question`).
+ * (e.g. `agy` calling `ask_question` or emitting numbered / `[1]` choices).
  */
 export function detectQuestionPrompt(items) {
   let assistant = null;
   let hadAskTool = false;
+  let askTool = null;
   for (let i = (items?.length ?? 0) - 1; i >= 0; i--) {
     const it = items[i];
     if (!it) continue;
     if (it.kind === "user") break;
     if (it.kind === "tool" && /ask_question/i.test(String(it.name || it.title || ""))) {
       hadAskTool = true;
+      if (!askTool) askTool = it;
     } else if (!assistant && it.kind === "assistant" && !it.streaming && typeof it.text === "string" && it.text.trim()) {
       assistant = it;
     }
   }
   if (!assistant) return null;
   const text = assistant.text;
-  const hasRecommended = /\(recommended\)/i.test(text);
-  const bracketOpts = (text.match(/^\s*(?:[-*•]\s*)?\[[1-9]\]\s+/gm) ?? []).length;
-  const numberedOpts = (text.match(/^\s*(?:[-*•]\s*)?[1-9][.)]\s+/gm) ?? []).length;
-  const hasQuestion = /\?/.test(text);
-  if (!hadAskTool && !hasRecommended && !(hasQuestion && (bracketOpts >= 2 || numberedOpts >= 2))) {
+  const unFencedText = text.replace(/```[\s\S]*?(?:```|$)/g, "");
+  const structuredQuestions = askTool ? parseAskQuestionArgs(askTool) : [];
+  const questions = structuredQuestions.length ? structuredQuestions : parseQuestionGroups(text, hadAskTool, unFencedText);
+  const hasRecommended = /\(\s*recommended\s*\)|\[\s*recommended\s*\]/i.test(unFencedText)
+    || questions.some((q) => q.options.some((o) => o.recommended));
+  if (!hadAskTool && !hasRecommended && questions.length === 0) {
     return null;
   }
   return {
     itemId: assistant.id,
     hasRecommended,
     reply: hasRecommended ? "Yes to all (use recommended defaults)" : "Yes to all",
+    questions,
   };
+}
+
+const SWARM_PROVIDER_META = {
+  claude: { short: "C", color: "#d97757" },
+  agy: { short: "G", color: "#4d9cf6" },
+  codex: { short: "X", color: "#34d399" },
+};
+
+/** Selects the active herdr-swarm matching this chat's coordinator terminal or working directory. */
+export function swarmStripState(index, { terminal = null, cwd = null } = {}) {
+  const list = Array.isArray(index?.swarms) ? index.swarms : [];
+  if (!list.length) return null;
+  const active = list.filter((s) => s && Number(s.activeCount || 0) > 0);
+  if (!active.length) return null;
+  const norm = (p) => (typeof p === "string" ? p.replace(/\/+$/, "") : "");
+  const wantCwd = norm(cwd);
+  const hit = (terminal && active.find((s) => s.coordinatorTerminal === terminal))
+    || (wantCwd && active.find((s) => norm(s.cwd) === wantCwd))
+    || null;
+  if (!hit) return null;
+  return {
+    swarmId: hit.swarmId,
+    title: hit.title || hit.swarmId,
+    activeCount: Number(hit.activeCount || 0),
+    rateLimitedCount: Number(hit.rateLimitedCount || 0),
+    providers: Array.isArray(hit.providers) ? hit.providers : [],
+  };
+}
+
+/** Compact clickable Swarm Capsule shown at the top of herdr-chat when a live swarm runs for this chat/workspace. */
+export function swarmStrip(v, info, t) {
+  if (!info) return null;
+  const accent = t.accent ?? t.foreground;
+  const warn = t.blocked ?? "#f59e0b";
+  const surface = t.surface ?? t.popover ?? t.background;
+  const border = t.border ?? t.input ?? t.dim ?? t.muted;
+  const dots = info.providers.slice(0, 4).map((p, i) => {
+    const m = SWARM_PROVIDER_META[p] ?? { short: String(p || "A")[0].toUpperCase(), color: accent };
+    return div().id(`swarm-strip-p-${p}-${i}`).w(16).h(16).rounded_full().flex().items_center().justify_center()
+      .bg(alpha(m.color, 0.2)).border_1().border_color(alpha(m.color, 0.7))
+      .text_size(9).font_semibold().text_color(m.color).child(m.short);
+  });
+  const statusText = info.rateLimitedCount > 0
+    ? `${info.activeCount} active · ${info.rateLimitedCount} quota hit`
+    : `${info.activeCount} worker${info.activeCount === 1 ? "" : "s"} active`;
+  return h_flex().id("swarm-strip").w_full().h(34).px(10).gap(8).items_center().rounded(10)
+    .bg(surface).border_1().border_color(info.rateLimitedCount > 0 ? alpha(warn, 0.65) : alpha(border, 0.9))
+    .child(h_flex().gap(3).items_center().children(dots))
+    .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(info.title))
+    .child(div().flex_none().text_size(11).text_color(info.rateLimitedCount > 0 ? warn : t.muted).child(statusText))
+    .child(h_flex().id("swarm-open-studio").h(24).px(9).items_center().rounded(6).cursor_pointer()
+      .bg(alpha(accent, 0.16)).border_1().border_color(alpha(accent, 0.45))
+      .text_size(11).font_medium().text_color(accent)
+      .hover((s) => s.bg(alpha(accent, 0.24)))
+      .on_click((_e, cx) => v.control("swarm:open", cx))
+      .child("Open Studio"));
 }

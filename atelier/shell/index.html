@@ -20,7 +20,16 @@
   <div id="layer"></div>
 </main>
 
-<nav id="pages" role="tablist" aria-label="Pages" data-tip-side="bottom" hidden></nav>
+<button id="pages" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="Switch page (P)" data-tip="Switch page" data-key="P" data-tip-side="bottom" hidden>
+  <svg class="ico page-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
+  <span class="page-cur"></span>
+  <svg class="ico page-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+</button>
+<div id="pages-pop" class="ppop" role="dialog" aria-label="Switch page" hidden>
+  <div class="ppop-search" hidden><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg><input id="pages-filter" type="search" placeholder="Filter pages…" autocomplete="off" spellcheck="false" aria-label="Filter pages"></div>
+  <div id="pages-list" class="ppop-list" role="listbox" aria-label="Pages"></div>
+  <div id="pages-empty" class="ppop-empty" hidden>No matching pages</div>
+</div>
 <button id="zoom" class="ghost quiet" type="button" data-tip="Fit the page" data-key="⇧1" data-tip-side="bottom" aria-label="Fit the page (⇧1)" hidden>100%</button>
 
 <div id="errcard" role="alert" hidden>

@@ -50,6 +50,7 @@ export function bindComposerKeys(cx) {
     b.push({ keystroke: "down", action: "herdrchat_down", context: `${ctx} > Input` });
   }
   b.push({ keystroke: "tab", action: "herdrchat_tab", context: "HerdrChatMenu" });
+  b.push({ keystroke: "tab", action: "herdrchat_tab", context: "HerdrChatMenu > Input" });
   // Composer-only Tab indent / Shift+Tab outdent / Shift+Enter list continuation: never bound in HerdrChatMenu.
   for (const ctx of ["HerdrChatEmpty > Input", "HerdrChatComposer > Input"]) {
     b.push({ keystroke: "tab", action: "herdrchat_tab", context: ctx });
@@ -464,26 +465,41 @@ export class Composer {
     if (this.value.length !== before.length + 1 || !/\s/.test(this.value[this.cursor - 1] ?? "")) return;
     const head = this.value.slice(0, this.cursor - 1);
     const m = /(^|\s)\/(\S+)$/.exec(head);
-    const s = m && this.skills().find((x) => x.command === m[2]);
+    const s = m && this.skills().find((x) => x.command === m[2] || x.name === m[2]);
     if (!s) return;
     const start = head.length - m[2].length - 1;
     if (this.tokens().some((t) => t.range.start < head.length && t.range.end > start)) return;
-    this.ta.set_selected_range({ start, end: head.length });
-    this.ta.replace_with_token(skillToken(s));
-    this.ta.set_selected_range({ start: this.cursor, end: this.cursor });
-    this.value = this.ta.value();
+    this.withSyncing(() => {
+      this.ta.set_selected_range({ start, end: head.length });
+      this.ta.replace_with_token(skillToken(s));
+      this.ta.set_selected_range({ start: this.cursor, end: this.cursor });
+      this.value = this.ta.value();
+    });
   }
 
-  // A skill picked from the menu: a pill in place of the "/query" being typed, then a space.
+  // A skill picked from the Mention Deck: a pill in place of the "/query" being typed.
   insertSkill(s) {
+    const tok = skillToken(s);
     const m = this.menu;
-    const start = m?.start ?? 0;
-    const end = start + 1 + (m?.query?.length ?? 0);
-    this.ta.set_selected_range({ start, end });
-    this.ta.replace_with_token(skillToken(s));
-    this.ta.replace(" ");
-    this.value = this.ta.value();
-    this.cursor = start + skillToken(s).text.length + 1;
+    const cur = this.selectedRange().end;
+    const start = m?.start ?? cur;
+    const end = m ? Math.min(this.value.length, start + 1 + (m.query?.length ?? 0)) : cur;
+    const tail = this.value.slice(end);
+    const padAfter = tail && /^\s/.test(tail) ? "" : " ";
+    if (typeof this.ta?.replace_with_token === "function") {
+      this.withSyncing(() => {
+        this.ta.set_selected_range({ start, end });
+        this.ta.replace_with_token(tok);
+        if (padAfter) this.ta.replace(padAfter);
+        this.value = this.ta.value();
+        this.cursor = start + tok.text.length + padAfter.length;
+        this.ta.set_selected_range({ start: this.cursor, end: this.cursor });
+      });
+    } else {
+      const v = `${this.value.slice(0, start)}${tok.text}${padAfter}${tail}`;
+      const pos = start + tok.text.length + padAfter.length;
+      this.set(v, { start: pos, end: pos });
+    }
     this.menu = null;
   }
 
@@ -567,7 +583,7 @@ export class Composer {
     const inPill = (at) => this.tokens().some((t) => t.range.start <= at && t.range.end > at);
     const slash = /^\/([^\s]*)$/.exec(v);
     if (slash && !inPill(0)) return { kind: "slash", query: slash[1], start: 0 };
-    const head = v.slice(0, this.cursor);
+    const head = v.slice(0, this.selectedRange().end);
     const mid = /(^|\s)\/([^\s/]*)$/.exec(head);
     if (mid) {
       const start = head.length - mid[2].length - 1;
@@ -648,9 +664,10 @@ export class Composer {
     this.menu = null;
   }
 
-  /** Removes a clicked Mention Deck pill and shifts subsequent inline tokens cleanly. */
+  /** Removes a clicked Mention Deck or skill pill and shifts subsequent inline tokens cleanly. */
   handleTokenClick(ev, cx) {
-    if (!ev?.token?.id?.startsWith("mention:")) return false;
+    const id = ev?.token?.id;
+    if (!id || (!id.startsWith("mention:") && !id.startsWith("skill:"))) return false;
     const r = ev.range;
     if (!r || r.start < 0 || r.end > this.value.length || r.start >= r.end) return false;
     const delEnd = this.value[r.end] === " " ? r.end + 1 : r.end;
@@ -828,13 +845,17 @@ function inlineTokenEl(tok, t, { hasQuoteGutter = false } = {}) {
   return null;
 }
 
-// The pill a skill token draws in the text (cards.js draws the same in a sent message).
+// Inline skill pill sharing the Mention Deck pill visual language (click to remove).
 function skillPillEl(tok, t) {
   if (!tok.token.id.startsWith("skill:")) return null;
-  const h = Math.max(18, Math.min(22, Math.round(tok.line_height) - 2));
-  return h_flex().h(h).px(6).gap(4).items_center().rounded(5).text_size(12.5).font_medium()
-    .bg(alpha(t.accent, tok.selected ? 0.3 : 0.14)).text_color(t.accent)
-    .child(icon("book", 11.5)).child(tok.token.label ?? tok.token.text);
+  const h = Math.max(20, Math.min(24, Math.round(tok.line_height) + 1));
+  return h_flex().h(h).pl(3).pr(6).gap(5).items_center().rounded(7).border_1()
+    .border_color(tok.selected ? alpha(t.accent, 0.55) : alpha(t.accent, 0.32))
+    .bg(alpha(t.accent, tok.selected ? 0.28 : 0.14))
+    .text_size(12.5).font_medium().text_color(t.accent).cursor_pointer()
+    .child(mentionBadge({ kind: "skill" }, t, true))
+    .child(div().max_w(160).truncate().child(tok.token.label ?? tok.token.text))
+    .child(icon("x", 10).text_color(t.dim));
 }
 
 // Compact Mention Deck pill rendered inside the composer for @terminal/@file mentions (click to remove).

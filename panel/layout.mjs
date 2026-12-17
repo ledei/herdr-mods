@@ -13,7 +13,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-export const PANEL_MODS = [["browser", "browser"], ["atelier", "atelier"], ["simulator", "ios-sim"]]; // [block id, mod]
+export const PANEL_MODS = [["browser", "browser"], ["atelier", "atelier"], ["simulator", "ios-sim"], ["swarm", "swarm"]]; // [block id, mod]
 export const HEADER = { content: { mod: "panel-header" }, height: 36 };
 export const OLD = ["atelier", "browser", "ios-sim", "herdr-mods"];
 const OLD_BARS = ["tabs-browser", "tabs-atelier", "herdr-mods-tabs"];

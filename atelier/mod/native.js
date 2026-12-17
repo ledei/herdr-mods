@@ -282,3 +282,18 @@ export function shotDone(id, m) {
   const result = m.error !== undefined ? { error: String(m.error).slice(0, 300) } : { w: Number(m.w) || 0, h: Number(m.h) || 0 };
   return { op: "jsAsync", id, ref: `shot-done:${ref}`, code: "return window.__atelierShot ? window.__atelierShot(ref, result) : false", args: { ref, result } };
 }
+
+/** Active Atelier tab id from shared "panel.active": "atelier:1" only when panel-header is absent (act == null);
+ *  null when panel.active exists with no Atelier tab open so we never create a phantom "atelier:1". */
+export function resolveActiveTab(act) {
+  if (act === null || act === undefined) return "atelier:1";
+  return typeof act?.atelier?.tab === "string" && act.atelier.tab ? act.atelier.tab : null;
+}
+
+/** Whether an already-created tab without a loaded canvas should retry opening `path` now (bounded to 3 attempts). */
+export function shouldRetryCanvas(tab, path, now = Date.now()) {
+  if (!tab?.created || tab.canvas || tab.opening) return false;
+  if (typeof path !== "string" || !path.startsWith("/")) return false;
+  if ((tab.openAttempts ?? 0) >= 3) return false;
+  return now >= (tab.retryAt ?? 0);
+}

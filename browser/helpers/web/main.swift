@@ -103,6 +103,14 @@ final class NavWait {
   init(from: URL?, _ done: @escaping (String?) -> Void) { self.from = from; self.done = done }
 }
 
+struct Viewport {
+  var width: CGFloat
+  var height: CGFloat
+  var fit: Bool
+  var ua: String?
+  var preset: String?
+}
+
 final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
   let id: String // the panel's id: "t<N>" from the mod, "a<num>" from us
   let num: Int // what agents see: one counter for the whole process, never reused
@@ -116,6 +124,12 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
   var navWait: NavWait?
   var onTerminate: (() -> Void)?
   var mainMethod: Any = NSNull()
+  var viewport: Viewport?
+  func syncTouchEmulation() {
+    guard !agent else { return }
+    let on = viewport != nil
+    web.evaluateJavaScript("window.__herdrSetTouch && window.__herdrSetTouch(\(on ? "true" : "false"))", completionHandler: nil)
+  }
   var pick: (xml: String, summary: String, url: String, at: Date)? // the user's last pick here, until the page changes
   // The url of the document on screen. `web.url` runs ahead of it while a load is pending (the old page stays painted).
   var committedURL: URL?
@@ -141,6 +155,7 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
     // white base back on for web pages, which expect it.
     web.setValue(false, forKey: "drawsBackground")
     if agent { web.ownUndo = UndoManager() }
+    if #available(macOS 13.3, *) { web.isInspectable = true }
     noOcclusion(web)
     let push: () -> Void = { [weak self] in self?.emit() }
     obs = [
@@ -160,7 +175,8 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
   }
   func event() -> [String: Any] {
     ["ev": "tab", "id": id, "group": group?.id ?? "", "num": num, "url": web.url?.absoluteString ?? "", "title": web.title ?? "",
-     "loading": web.isLoading, "canBack": web.canGoBack, "canForward": web.canGoForward, "active": group?.active === self]
+     "loading": web.isLoading, "canBack": web.canGoBack, "canForward": web.canGoForward, "active": group?.active === self,
+     "scale": Int((web.pageZoom * 100).rounded())]
   }
   func emit() { toPanels(event(), legacy: group?.agent == false) }
   func navDone(_ failed: String?) { let w = navWait; navWait = nil; w?.done(failed) }
@@ -194,8 +210,9 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
     pick = nil
     committedURL = w.url
     if pickActive && pickTab === self { cancelPick("Select element was cancelled") }
+    syncTouchEmulation()
   }
-  func webView(_ w: WKWebView, didFinish n: WKNavigation!) { navEnded(n, nil) }
+  func webView(_ w: WKWebView, didFinish n: WKNavigation!) { syncTouchEmulation(); navEnded(n, nil) }
   func webView(_ w: WKWebView, didFail n: WKNavigation!, withError e: Error) { failed(n, e) }
   func webView(_ w: WKWebView, didFailProvisionalNavigation n: WKNavigation!, withError e: Error) {
     let ne = e as NSError
@@ -300,10 +317,281 @@ var pickWaiters: [Job] = [] // agents' select_element requests, all from the sho
 var pickByAgent = false // an agent turned the pick on: it turns off when its last waiter leaves
 var picking: Bool { pickActive || !pickWaiters.isEmpty }
 
+let touchScript = #"""
+(function () {
+  if (window.__herdrTouchInit) return;
+  window.__herdrTouchInit = true;
+  let enabled = /Mobile|iPad|Android/i.test(navigator.userAgent);
+  let paused = false;
+  const isActive = () => enabled && !paused;
+  const origTouchPoints = Number(navigator.maxTouchPoints || 0);
+  try {
+    Object.defineProperty(navigator, 'maxTouchPoints', {
+      configurable: true,
+      get() { return isActive() ? 5 : origTouchPoints; },
+    });
+  } catch {}
+  let addedOntouchstart = false;
+  function syncTouchProps() {
+    if (isActive()) {
+      if (!('ontouchstart' in window)) {
+        try {
+          Object.defineProperty(window, 'ontouchstart', { configurable: true, enumerable: true, writable: true, value: null });
+          addedOntouchstart = true;
+        } catch {}
+      }
+    } else if (addedOntouchstart) {
+      try { delete window.ontouchstart; } catch {}
+      addedOntouchstart = false;
+    }
+  }
+  const STYLE_ID = '__herdr_touch_style';
+  function ensureStyle() {
+    if (document.getElementById(STYLE_ID) || !document.documentElement) return;
+    const svg = encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="rgba(40,40,44,0.34)" stroke="rgba(255,255,255,0.72)" stroke-width="1.5"/></svg>');
+    const svgDown = encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" fill="rgba(40,40,44,0.54)" stroke="rgba(255,255,255,0.88)" stroke-width="1.5"/></svg>');
+    const st = document.createElement('style');
+    st.id = STYLE_ID;
+    st.textContent =
+      'html[data-herdr-touch="1"],html[data-herdr-touch="1"] *{cursor:url("data:image/svg+xml,' + svg + '") 12 12,auto !important}' +
+      'html[data-herdr-touch-down="1"],html[data-herdr-touch-down="1"] *{cursor:url("data:image/svg+xml,' + svgDown + '") 12 12,auto !important}' +
+      'html[data-herdr-touch-dragging="1"],html[data-herdr-touch-dragging="1"] *{user-select:none !important;-webkit-user-select:none !important}';
+    (document.head || document.documentElement).appendChild(st);
+  }
+  function syncDom() {
+    syncTouchProps();
+    const root = document.documentElement;
+    if (!root) return;
+    ensureStyle();
+    if (isActive()) root.dataset.herdrTouch = '1';
+    else {
+      delete root.dataset.herdrTouch;
+      delete root.dataset.herdrTouchDown;
+      delete root.dataset.herdrTouchDragging;
+    }
+  }
+  window.__herdrSetTouch = (on) => { enabled = Boolean(on); if (!isActive()) cancelGesture(); syncDom(); };
+  window.__herdrSetTouchPaused = (on) => { paused = Boolean(on); if (!isActive()) cancelGesture(); syncDom(); };
+  if (!document.documentElement && typeof MutationObserver === 'function') {
+    const mo = new MutationObserver(() => { if (document.documentElement) { mo.disconnect(); syncDom(); } });
+    mo.observe(document, { childList: true, subtree: true });
+  }
+  document.addEventListener('DOMContentLoaded', syncDom, { once: true });
+  window.addEventListener('pageshow', syncDom);
+  syncDom();
+
+  const SLOP = 6;
+  let down = false, dragging = false, prevented = false;
+  let startX = 0, startY = 0, lastX = 0, lastY = 0;
+  let target = null, allowX = true, allowY = true;
+  let samples = [], rafId = 0, suppressClickUntil = 0;
+
+  function makeTouchList(items) {
+    const list = items.slice();
+    list.item = (i) => list[i] || null;
+    return list;
+  }
+  function dispatchTouch(type, el, x, y, includeActive) {
+    if (!el || typeof el.dispatchEvent !== 'function') return false;
+    const t = {
+      identifier: 1,
+      target: el,
+      clientX: x,
+      clientY: y,
+      pageX: x + window.scrollX,
+      pageY: y + window.scrollY,
+      screenX: x,
+      screenY: y,
+      radiusX: 10,
+      radiusY: 10,
+      rotationAngle: 0,
+      force: includeActive ? 1 : 0,
+    };
+    const activeList = makeTouchList(includeActive ? [t] : []);
+    const changedList = makeTouchList([t]);
+    const ev = new Event(type, { bubbles: true, cancelable: true, composed: true });
+    try {
+      Object.defineProperties(ev, {
+        touches: { value: activeList },
+        targetTouches: { value: activeList },
+        changedTouches: { value: changedList },
+      });
+    } catch {}
+    return !el.dispatchEvent(ev);
+  }
+  function resolveTouchAxes(el) {
+    let cur = el, ax = true, ay = true;
+    while (cur && cur.nodeType === 1) {
+      const ta = (getComputedStyle(cur).touchAction || '').trim().toLowerCase();
+      if (ta && ta !== 'auto' && ta !== 'manipulation') {
+        if (ta === 'none') return { x: false, y: false };
+        const parts = ta.split(/\s+/);
+        const hasPanX = parts.some((p) => p === 'pan-x' || p === 'pan-left' || p === 'pan-right');
+        const hasPanY = parts.some((p) => p === 'pan-y' || p === 'pan-up' || p === 'pan-down');
+        if (hasPanX || hasPanY) {
+          ax = ax && hasPanX;
+          ay = ay && hasPanY;
+        }
+        break;
+      }
+      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+    }
+    return { x: ax, y: ay };
+  }
+  function shouldSkipTarget(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName;
+    if (tag === 'SELECT' || tag === 'OPTION') return true;
+    if (tag === 'INPUT' && (el.type || '').toLowerCase() === 'range') return true;
+    if (document.activeElement === el && (tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable)) return true;
+    return false;
+  }
+  function scrollByChain(startEl, dx, dy) {
+    let remX = dx, remY = dy, moved = 0;
+    const root = document.scrollingElement || document.documentElement;
+    let cur = startEl;
+    while (cur && (Math.abs(remX) > 0.1 || Math.abs(remY) > 0.1)) {
+      if (cur.nodeType === 1 && cur !== root) {
+        const cs = getComputedStyle(cur);
+        const ovY = cs.overflowY, ovX = cs.overflowX;
+        if (Math.abs(remY) > 0.1 && (ovY === 'auto' || ovY === 'scroll' || ovY === 'overlay') && cur.scrollHeight > cur.clientHeight + 1) {
+          const before = cur.scrollTop;
+          cur.scrollTop += remY;
+          const d = cur.scrollTop - before;
+          moved += Math.abs(d);
+          remY -= d;
+          if (Math.abs(remY) > 0.1 && (cs.overscrollBehaviorY === 'contain' || cs.overscrollBehaviorY === 'none')) remY = 0;
+        }
+        if (Math.abs(remX) > 0.1 && (ovX === 'auto' || ovX === 'scroll' || ovX === 'overlay') && cur.scrollWidth > cur.clientWidth + 1) {
+          const before = cur.scrollLeft;
+          cur.scrollLeft += remX;
+          const d = cur.scrollLeft - before;
+          moved += Math.abs(d);
+          remX -= d;
+          if (Math.abs(remX) > 0.1 && (cs.overscrollBehaviorX === 'contain' || cs.overscrollBehaviorX === 'none')) remX = 0;
+        }
+      }
+      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+    }
+    if (root && (Math.abs(remX) > 0.1 || Math.abs(remY) > 0.1)) {
+      const bx = root.scrollLeft, by = root.scrollTop;
+      if (Math.abs(remX) > 0.1) root.scrollLeft += remX;
+      if (Math.abs(remY) > 0.1) root.scrollTop += remY;
+      moved += Math.abs(root.scrollLeft - bx) + Math.abs(root.scrollTop - by);
+    }
+    return moved;
+  }
+  function stopMomentum() {
+    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+  }
+  function cancelGesture() {
+    stopMomentum();
+    if (down && target) dispatchTouch('touchend', target, lastX, lastY, false);
+    down = false; dragging = false; prevented = false; target = null; samples = [];
+    const root = document.documentElement;
+    if (root) { delete root.dataset.herdrTouchDown; delete root.dataset.herdrTouchDragging; }
+  }
+
+  window.addEventListener('mousedown', (e) => {
+    if (!isActive() || e.button !== 0 || e.metaKey || e.ctrlKey || e.altKey || !e.isTrusted) return;
+    stopMomentum();
+    const t = e.target;
+    if (shouldSkipTarget(t)) return;
+    down = true;
+    dragging = false;
+    startX = lastX = e.clientX;
+    startY = lastY = e.clientY;
+    target = t;
+    samples = [];
+    const axes = resolveTouchAxes(t);
+    allowX = axes.x;
+    allowY = axes.y;
+    if (document.documentElement) document.documentElement.dataset.herdrTouchDown = '1';
+    prevented = dispatchTouch('touchstart', target, startX, startY, true);
+  }, true);
+
+  window.addEventListener('dragstart', (e) => {
+    if (down && isActive()) e.preventDefault();
+  }, true);
+
+  window.addEventListener('selectstart', (e) => {
+    if (dragging && isActive()) e.preventDefault();
+  }, true);
+
+  window.addEventListener('mousemove', (e) => {
+    if (!down || !isActive()) return;
+    if ((e.buttons & 1) === 0) { finishGesture(e.clientX, e.clientY); return; }
+    if (!dragging && Math.hypot(e.clientX - startX, e.clientY - startY) < SLOP) return;
+    if (!dragging) {
+      dragging = true;
+      if (document.documentElement) document.documentElement.dataset.herdrTouchDragging = '1';
+      try { window.getSelection && window.getSelection().removeAllRanges(); } catch {}
+    }
+    const dx = e.clientX - lastX;
+    const dy = e.clientY - lastY;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    const now = performance.now();
+    samples.push({ t: now, dx, dy });
+    while (samples.length && now - samples[0].t > 100) samples.shift();
+    const movePrevented = dispatchTouch('touchmove', target, lastX, lastY, true);
+    if (!prevented && !movePrevented) scrollByChain(target, allowX ? -dx : 0, allowY ? -dy : 0);
+    e.preventDefault();
+  }, true);
+
+  function finishGesture(x, y) {
+    if (!down) return;
+    const wasDragging = dragging, wasPrevented = prevented, dragTarget = target, ax = allowX, ay = allowY;
+    const recent = samples.slice();
+    down = false; dragging = false; prevented = false; target = null; samples = [];
+    const root = document.documentElement;
+    if (root) { delete root.dataset.herdrTouchDown; delete root.dataset.herdrTouchDragging; }
+    dispatchTouch('touchend', dragTarget, x, y, false);
+    if (!wasDragging) return;
+    suppressClickUntil = performance.now() + 120;
+    const now = performance.now();
+    const kept = recent.filter((s) => now - s.t <= 100);
+    if (!kept.length || wasPrevented) return;
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    let sumX = 0, sumY = 0;
+    for (const s of kept) { sumX += s.dx; sumY += s.dy; }
+    const dtSpan = Math.max(16, now - kept[0].t);
+    let vx = ax ? -sumX / dtSpan : 0;
+    let vy = ay ? -sumY / dtSpan : 0;
+    if (Math.hypot(vx, vy) <= 0.12) return;
+    let lastT = performance.now();
+    const step = (ts) => {
+      const dt = Math.min(48, Math.max(1, ts - lastT));
+      lastT = ts;
+      const moved = scrollByChain(dragTarget, vx * dt, vy * dt);
+      const dec = Math.pow(0.95, dt / 16.667);
+      vx *= dec;
+      vy *= dec;
+      if (moved < 0.05 || Math.hypot(vx, vy) < 0.03 || !isActive()) { rafId = 0; return; }
+      rafId = requestAnimationFrame(step);
+    };
+    rafId = requestAnimationFrame(step);
+  }
+
+  window.addEventListener('mouseup', (e) => {
+    if (down && e.button === 0) finishGesture(e.clientX, e.clientY);
+  }, true);
+  window.addEventListener('blur', cancelGesture, true);
+  window.addEventListener('click', (e) => {
+    if (performance.now() < suppressClickUntil && isActive()) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+  window.addEventListener('wheel', stopMomentum, { passive: true, capture: true });
+})();
+"""#
+
 func setPick(_ t: Tab?, _ on: Bool, _ done: ((Bool) -> Void)? = nil) {
   pickActive = on
   if on { pickTab = t }
   guard let t = t else { done?(false); return }
+  if !t.agent { t.web.evaluateJavaScript("window.__herdrSetTouchPaused && window.__herdrSetTouchPaused(\(on ? "true" : "false"))", completionHandler: nil) }
   t.web.callAsyncJavaScript("(\(pickScript))(\(on ? "true" : "false")); return true", arguments: [:], in: nil, in: pickWorld) { r in
     if case .success = r { done?(true) } else { done?(false) }
   }
@@ -367,7 +655,8 @@ final class PickHandler: NSObject, WKScriptMessageHandler {
       if let shotPath { ev["shot"] = shotPath }
       toPanels(ev, legacy: true)
     }
-    let cfg = WKSnapshotConfiguration(); cfg.rect = CGRect(x: n("x"), y: n("y"), width: max(1, n("w")), height: max(1, n("h")))
+    let cfg = WKSnapshotConfiguration(); let z = web.pageZoom
+    cfg.rect = CGRect(x: n("x") * z, y: n("y") * z, width: max(1, n("w") * z), height: max(1, n("h") * z))
     web.takeSnapshot(with: cfg) { img, _ in
       var shotPath: String? = nil
       if let img = img, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) {
@@ -390,6 +679,8 @@ func makeConfig(agent: Bool) -> WKWebViewConfiguration {
   if agent { // the console and network rings: page-world hooks that can only append to them
     c.userContentController.add(logHandler, contentWorld: .page, name: "herdrLog")
     c.userContentController.addUserScript(WKUserScript(source: hooksScript, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+  } else {
+    c.userContentController.addUserScript(WKUserScript(source: touchScript, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
   }
   return c
 }
@@ -436,6 +727,171 @@ func blankHTML() -> String {
   let hex = String(format: "#%02x%02x%02x", Int(c.redComponent * 255), Int(c.greenComponent * 255), Int(c.blueComponent * 255))
   return "<html><body style=\"margin:0;background:\(hex)\"></body></html>"
 }
+func isDark(_ c: NSColor) -> Bool {
+  let s = c.usingColorSpace(.sRGB) ?? c
+  return 0.2126 * s.redComponent + 0.7152 * s.greenComponent + 0.0722 * s.blueComponent < 0.5
+}
+func backdropColor(_ bg: NSColor) -> NSColor {
+  isDark(bg) ? (bg.blended(withFraction: 0.30, of: .black) ?? bg) : (bg.blended(withFraction: 0.08, of: .black) ?? bg)
+}
+func frameBorderColor(_ bg: NSColor) -> NSColor {
+  isDark(bg) ? NSColor(white: 1, alpha: 0.12) : NSColor(white: 0, alpha: 0.14)
+}
+func layoutWeb(_ t: Tab, in bounds: NSRect) {
+  t.web.wantsLayer = true
+  if let vp = t.viewport {
+    let pad: CGFloat = (bounds.width > 120 && bounds.height > 120) ? 16 : 0
+    let usableW = max(1, bounds.width - 2 * pad), usableH = max(1, bounds.height - 2 * pad)
+    let scale: CGFloat = vp.fit ? min(1.0, max(0.25, min(usableW / vp.width, usableH / vp.height))) : 1.0
+    let fw = (vp.width * scale).rounded(), fh = (vp.height * scale).rounded()
+    let fx = ((bounds.width - fw) / 2).rounded(), fy = ((bounds.height - fh) / 2).rounded()
+    t.web.autoresizingMask = []
+    if abs(t.web.pageZoom - scale) > 0.001 { t.web.pageZoom = scale }
+    let target = NSRect(x: fx, y: fy, width: fw, height: fh)
+    if t.web.frame != target { t.web.frame = target }
+    t.web.layer?.cornerRadius = 12
+    t.web.layer?.masksToBounds = true
+    t.web.layer?.borderWidth = 1
+    t.web.layer?.borderColor = frameBorderColor(themeBg).cgColor
+  } else {
+    t.web.autoresizingMask = [.width, .height]
+    if abs(t.web.pageZoom - 1.0) > 0.001 { t.web.pageZoom = 1.0 }
+    if t.web.frame != bounds { t.web.frame = bounds }
+    t.web.layer?.cornerRadius = 0
+    t.web.layer?.masksToBounds = false
+    t.web.layer?.borderWidth = 0
+    t.web.layer?.borderColor = nil
+  }
+  if t === current { win.contentView?.needsDisplay = true }
+}
+func updateBackdrop() {
+  win.contentView?.wantsLayer = true
+  win.contentView?.layer?.masksToBounds = true
+  let bg = current?.viewport != nil ? backdropColor(themeBg) : themeBg
+  win.backgroundColor = bg
+  win.contentView?.layer?.backgroundColor = bg.cgColor
+  win.contentView?.needsDisplay = true
+}
+
+enum ResizeEdge { case none, right, bottom, corner }
+
+final class ViewportBackdropView: NSView {
+  var hoverEdge: ResizeEdge = .none
+  var dragEdge: ResizeEdge = .none
+  var dragStart: NSPoint = .zero
+  var dragStartW: CGFloat = 0
+  var dragStartH: CGFloat = 0
+  var dragScale: CGFloat = 1
+  var lastEmitAt: TimeInterval = 0
+  var tracking: NSTrackingArea?
+
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let tracking { removeTrackingArea(tracking) }
+    let ta = NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
+    addTrackingArea(ta)
+    tracking = ta
+  }
+
+  func hitEdge(at p: NSPoint) -> ResizeEdge {
+    guard NSPointInRect(p, bounds), let t = current, t.viewport != nil, !picking, bounds.width > 120, bounds.height > 120 else { return .none }
+    let f = t.web.frame
+    if p.x >= f.maxX - 8 && p.x <= f.maxX + 16 && p.y >= f.minY - 16 && p.y <= f.minY + 8 { return .corner }
+    if p.x >= f.maxX && p.x <= f.maxX + 14 && p.y > f.minY + 8 && p.y <= f.maxY { return .right }
+    if p.y >= f.minY - 14 && p.y <= f.minY && p.x >= f.minX && p.x < f.maxX - 8 { return .bottom }
+    return .none
+  }
+
+  func cursor(for edge: ResizeEdge) -> NSCursor {
+    switch edge {
+    case .right: return .resizeLeftRight
+    case .bottom: return .resizeUpDown
+    case .corner: return .crosshair
+    case .none: return .arrow
+    }
+  }
+
+  override func mouseMoved(with e: NSEvent) {
+    let p = convert(e.locationInWindow, from: nil)
+    let edge = hitEdge(at: p)
+    if edge != hoverEdge {
+      hoverEdge = edge
+      needsDisplay = true
+    }
+    cursor(for: edge).set()
+  }
+
+  override func mouseExited(with e: NSEvent) {
+    if dragEdge == .none && hoverEdge != .none {
+      hoverEdge = .none
+      needsDisplay = true
+      NSCursor.arrow.set()
+    }
+  }
+
+  override func mouseDown(with e: NSEvent) {
+    let p = convert(e.locationInWindow, from: nil)
+    let edge = hitEdge(at: p)
+    guard edge != .none, let t = current, let vp = t.viewport else { super.mouseDown(with: e); return }
+    dragEdge = edge
+    dragStart = p
+    dragStartW = vp.width
+    dragStartH = vp.height
+    dragScale = max(0.25, t.web.pageZoom)
+    lastEmitAt = 0
+    needsDisplay = true
+    cursor(for: edge).set()
+  }
+
+  func applyResize(at p: NSPoint, isFinal: Bool) {
+    guard dragEdge != .none, let t = current, let vp = t.viewport else { return }
+    let dx = p.x - dragStart.x
+    let dy = dragStart.y - p.y
+    let newW = (dragEdge == .right || dragEdge == .corner) ? min(2400, max(240, (dragStartW + 2 * dx / dragScale).rounded())) : vp.width
+    let newH = (dragEdge == .bottom || dragEdge == .corner) ? min(2400, max(240, (dragStartH + 2 * dy / dragScale).rounded())) : vp.height
+    t.viewport = Viewport(width: newW, height: newH, fit: vp.fit, ua: vp.ua, preset: "custom")
+    layoutWeb(t, in: bounds)
+    needsDisplay = true
+    let now = Date().timeIntervalSinceReferenceDate
+    if isFinal || now - lastEmitAt >= 0.05 {
+      lastEmitAt = now
+      toPanels(["ev": "viewport", "id": t.id, "width": Int(newW), "height": Int(newH), "preset": "custom", "final": isFinal], legacy: true)
+    }
+  }
+
+  override func mouseDragged(with e: NSEvent) {
+    guard dragEdge != .none else { super.mouseDragged(with: e); return }
+    applyResize(at: convert(e.locationInWindow, from: nil), isFinal: false)
+    cursor(for: dragEdge).set()
+  }
+
+  override func mouseUp(with e: NSEvent) {
+    guard dragEdge != .none else { super.mouseUp(with: e); return }
+    let p = convert(e.locationInWindow, from: nil)
+    applyResize(at: p, isFinal: true)
+    dragEdge = .none
+    hoverEdge = hitEdge(at: p)
+    needsDisplay = true
+    cursor(for: hoverEdge).set()
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    super.draw(dirtyRect)
+    guard let t = current, t.viewport != nil, !picking, bounds.width > 120, bounds.height > 120 else { return }
+    let f = t.web.frame
+    let dark = isDark(themeBg)
+    let active = dragEdge != .none ? dragEdge : hoverEdge
+    func gripColor(_ on: Bool) -> NSColor {
+      NSColor(white: dark ? 1 : 0, alpha: on ? 0.56 : 0.22)
+    }
+    gripColor(active == .right).setFill()
+    NSBezierPath(roundedRect: NSRect(x: f.maxX + 5, y: f.midY - 14, width: 3, height: 28), xRadius: 1.5, yRadius: 1.5).fill()
+    gripColor(active == .bottom).setFill()
+    NSBezierPath(roundedRect: NSRect(x: f.midX - 14, y: f.minY - 8, width: 28, height: 3), xRadius: 1.5, yRadius: 1.5).fill()
+    gripColor(active == .corner).setFill()
+    NSBezierPath(roundedRect: NSRect(x: f.maxX + 4, y: f.minY - 8, width: 5, height: 5), xRadius: 2.5, yRadius: 2.5).fill()
+  }
+}
 
 func normalize(_ text: String) -> URL? {
   let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -454,7 +910,7 @@ func openTab(_ g: Group, id: String? = nil) -> Tab {
   let t = Tab(id: id ?? "a\(n)", num: n, group: g)
   tabsById[t.id] = t
   g.tabs.append(t)
-  t.web.frame = stage.contentView!.bounds
+  layoutWeb(t, in: stage.contentView!.bounds)
   stage.contentView!.addSubview(t.web)
   stage.makeFirstResponder(t.web)
   return t
@@ -523,18 +979,23 @@ func agentGroup(_ c: Conn) -> Group {
 // `current` goes into `win`, every other tab into `stage`. The view shown before stays under the new one for a moment:
 // a view that changes windows paints white until its next frame.
 func placeViews() {
-  if let c = current, c.web.superview !== win.contentView {
-    c.web.removeFromSuperview()
-    c.web.frame = win.contentView!.bounds
-    win.contentView!.addSubview(c.web, positioned: .below, relativeTo: nil)
-    win.makeFirstResponder(c.web)
+  if let c = current {
+    if c.web.superview !== win.contentView {
+      c.web.removeFromSuperview()
+      win.contentView!.addSubview(c.web, positioned: .below, relativeTo: nil)
+      win.makeFirstResponder(c.web)
+    }
+    layoutWeb(c, in: win.contentView!.bounds)
   }
+  updateBackdrop()
   DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-    for t in tabsById.values where t !== current && t.web.superview !== stage.contentView {
-      t.web.removeFromSuperview()
-      t.web.frame = stage.contentView!.bounds
-      stage.contentView!.addSubview(t.web)
-      stage.makeFirstResponder(t.web)
+    for t in tabsById.values where t !== current {
+      if t.web.superview !== stage.contentView {
+        t.web.removeFromSuperview()
+        stage.contentView!.addSubview(t.web)
+        stage.makeFirstResponder(t.web)
+      }
+      layoutWeb(t, in: stage.contentView!.bounds)
     }
   }
 }
@@ -550,6 +1011,9 @@ func resizeStage(_ w: Double, _ h: Double) {
   guard s.width > 8, s.height > 8, s != stageSize else { return }
   stageSize = s
   stage.setFrame(NSRect(origin: cornerOrigin(s), size: s), display: false)
+  for t in tabsById.values where t !== current && t.web.superview === stage.contentView {
+    layoutWeb(t, in: stage.contentView!.bounds)
+  }
 }
 
 func groupsEvent() -> [String: Any] {
@@ -775,7 +1239,10 @@ func tick() {
   let vis = visibleRect(h.id, CGRect(x: x, y: y, width: r.w * sx, height: r.h * sx))
   let v = vis.rect
   let f = NSRect(x: v.minX.rounded(), y: (screenH - v.maxY).rounded(), width: v.width.rounded(), height: v.height.rounded())
-  if win.frame != f { win.setFrame(f, display: true); current?.web.frame = win.contentView!.bounds }
+  if win.frame != f {
+    win.setFrame(f, display: true)
+    if let c = current { layoutWeb(c, in: win.contentView!.bounds) }
+  }
   // Activating Herdr (a click, or tabbing to it) raises its window above ours for a frame, seen as a flash. So sit at
   // floating level, out of reach of any reordering, unless another app's window is over our area in a way we can't
   // trim around; then stay just above Herdr's window so that window keeps covering us.
@@ -880,8 +1347,10 @@ func panelOp(_ c: Conn, _ m: [String: Any]) {
     resizeStage(n("w"), n("h")) // refined to points in `tick` once Herdr's window is known
   case "theme":
     if let c = (m["bg"] as? String).flatMap(hexColor) {
-      themeBg = c; win.backgroundColor = c
+      themeBg = c
       for t in tabsById.values { t.web.underPageBackgroundColor = c }
+      updateBackdrop()
+      if let cur = current { layoutWeb(cur, in: win.contentView!.bounds) }
     }
   case "lease": reopened(); leaseUntil = Date().addingTimeInterval(3); lastLease = Date(); startFast() // a lease comes every 250 ms and hiding is explicit; Herdr can stall ~1 s
   case "hide": rect = nil; leaseUntil = .distantPast; if winShown { hideWin() }
@@ -904,6 +1373,29 @@ func panelOp(_ c: Conn, _ m: [String: Any]) {
   case "pick":
     let on = (m["on"] as? Bool) == true
     if on { setPick(target, true) } else if !pickWaiters.isEmpty { cancelPick("Select element was cancelled") } else { setPick(target, false) }
+  case "viewport":
+    guard let t = target else { return }
+    let wVal = (m["width"] as? NSNumber)?.doubleValue ?? 0
+    let hVal = (m["height"] as? NSNumber)?.doubleValue ?? 0
+    if (m["off"] as? Bool) == true || wVal <= 0 || hVal <= 0 {
+      t.viewport = nil
+      if t.web.customUserAgent != nil { t.web.customUserAgent = nil }
+    } else {
+      let w = min(2400, max(240, wVal)), h = min(2400, max(240, hVal))
+      let fit = (m["fit"] as? Bool) ?? true
+      let ua = m["ua"] as? String
+      let preset = m["preset"] as? String
+      t.viewport = Viewport(width: CGFloat(w), height: CGFloat(h), fit: fit, ua: ua, preset: preset)
+      if t.web.customUserAgent != ua { t.web.customUserAgent = ua }
+    }
+    if t === current {
+      layoutWeb(t, in: win.contentView!.bounds)
+      updateBackdrop()
+    } else {
+      layoutWeb(t, in: stage.contentView!.bounds)
+    }
+    t.syncTouchEmulation()
+    t.emit()
   case "cookies": importCookies(c, m)
   case "show": show(m["group"] as? String ?? "user")
   case "viewEnd": // the user stopped agents seeing that tab (the address bar's chip)
@@ -986,6 +1478,7 @@ func installKeys() {
     let k = e.charactersIgnoringModifiers?.lowercased() ?? ""
     switch k {
     case "r": if f.contains(.shift) { current?.web.reloadFromOrigin() } else { current?.web.reload() }; return nil
+    case "m" where f.contains(.shift): toPanels(["ev": "key", "name": "toggledevice"], legacy: true); return nil
     case "[": current?.web.goBack(); return nil
     case "]": current?.web.goForward(); return nil
     case "l": toPanels(["ev": "key", "name": "focusurl"], legacy: true); activateHerdr(); return nil
@@ -1006,7 +1499,7 @@ win.hasShadow = false
 win.backgroundColor = .white
 win.isReleasedWhenClosed = false
 win.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle]
-win.contentView = NSView(frame: win.contentRect(forFrameRect: win.frame))
+win.contentView = ViewportBackdropView(frame: win.contentRect(forFrameRect: win.frame))
 hideWin()
 stage = StageWindow(contentRect: NSRect(origin: cornerOrigin(stageSize), size: stageSize), styleMask: [.borderless], backing: .buffered, defer: false)
 stage.alphaValue = 0

@@ -84,8 +84,9 @@ export default class Atelier extends View {
     this.menu = null; // "canvas" | "agent": drawn over the page area, so the page hides while one is open
     this.settings = { recent: [] };
     this.tabs = new Map();
-    this.activeTabId = "atelier:1";
+    this.activeTabId = N.resolveActiveTab(shared("panel.active"));
     this.lastCloseAt = 0;
+    this.lastOpenCanvasAt = 0;
     this.lastPublishedTabs = "";
     this.selectedHelperTab = null;
     this.shotTabs = new Map();
@@ -137,16 +138,17 @@ export default class Atelier extends View {
   }
 
   getTab(id = this.activeTabId) {
+    if (!id) return null;
     let t = this.tabs.get(id);
     if (!t) {
-      t = { id, canvas: null, shellLoad: true, refreshSeen: null, sentAgent: undefined, status: null, created: false };
+      t = { id, canvas: null, shellLoad: true, refreshSeen: null, sentAgent: undefined, status: null, created: false, opening: false, openAttempts: 0, retryAt: 0, openGen: 0, wantPath: null };
       this.tabs.set(id, t);
     }
     return t;
   }
 
   cur() {
-    return this.getTab(this.activeTabId);
+    return this.activeTabId ? this.getTab(this.activeTabId) : null;
   }
 
   saveCanvases() {
@@ -211,11 +213,20 @@ export default class Atelier extends View {
     this.sync = N.initialSync();
     this.sentBg = theme().background; // before the tab: its blank page takes this colour
     if (this.sentBg) this.send_({ op: "theme", bg: this.sentBg });
-    for (const t of this.tabs.values()) { t.created = false; t.canvas = null; t.shellLoad = true; t.sentAgent = undefined; }
+    for (const t of this.tabs.values()) {
+      t.created = false;
+      t.canvas = null;
+      t.shellLoad = true;
+      t.sentAgent = undefined;
+      t.opening = false;
+      t.openAttempts = 0;
+      t.retryAt = 0;
+    }
     this.selectedHelperTab = null;
     log("page view connected");
     let why = "the helper closed it";
     const ended = new Promise((resolve) => { this.end = (reason) => { if (reason) why = reason; resolve(); }; });
+    this.publishTitles();
     this.syncPanelTabs(cx);
     (async () => {
       let buf = [];
@@ -260,20 +271,39 @@ export default class Atelier extends View {
     }
     if (dirty) { this.saveCanvases(); this.publishTitles(); }
 
-    const wantId = act?.atelier?.tab || "atelier:1";
+    let changed = dirty;
+    const wantId = N.resolveActiveTab(act);
+    if (!wantId) {
+      if (this.activeTabId !== null) {
+        this.activeTabId = null;
+        this.menu = null;
+        changed = true;
+      }
+      return changed;
+    }
     if (wantId !== this.activeTabId) {
       this.activeTabId = wantId;
       this.menu = null;
+      changed = true;
     }
-    if (!this.sock) return;
+    if (!this.sock) return changed;
 
     const t = this.getTab(this.activeTabId);
+    const oc = act?.atelier?.openCanvas;
+    const wantOpenCanvas = Boolean(oc && oc.tab === t.id && typeof oc.path === "string" && oc.path.startsWith("/") && oc.at > this.lastOpenCanvasAt);
+    const saved = this.savedCanvases[t.id];
     if (!t.created) {
       t.created = true;
       this.send_({ op: "tab", id: t.id, url: "about:blank" });
       this.selectedHelperTab = t.id;
-      const saved = this.savedCanvases[t.id];
-      if (saved) {
+      changed = true;
+      if (wantOpenCanvas) {
+        this.lastOpenCanvasAt = oc.at;
+        this.menu = null;
+        t.openAttempts = 0;
+        t.retryAt = 0;
+        cx.spawn((cx) => this.openCanvas(oc.path, cx, t.id));
+      } else if (saved) {
         cx.spawn((cx) => this.openCanvas(saved, cx, t.id));
       } else if (Object.keys(this.savedCanvases).length === 0 && this.tabs.size === 1 && this.settings.canvas) {
         cx.spawn((cx) => this.openCanvas(this.settings.canvas, cx, t.id));
@@ -281,10 +311,27 @@ export default class Atelier extends View {
         t.status = null;
         this.menu = "canvas";
       }
-    } else if (this.selectedHelperTab !== t.id) {
-      this.send_({ op: "select", id: t.id });
-      this.selectedHelperTab = t.id;
+    } else {
+      if (this.selectedHelperTab !== t.id) {
+        this.send_({ op: "select", id: t.id });
+        this.selectedHelperTab = t.id;
+        changed = true;
+      }
+      const retryPath = saved || t.wantPath;
+      if (wantOpenCanvas) {
+        this.lastOpenCanvasAt = oc.at;
+        this.menu = null;
+        t.openAttempts = 0;
+        t.retryAt = 0;
+        cx.spawn((cx) => this.openCanvas(oc.path, cx, t.id));
+        changed = true;
+      } else if (N.shouldRetryCanvas(t, retryPath, Date.now())) {
+        this.menu = null;
+        cx.spawn((cx) => this.openCanvas(retryPath, cx, t.id));
+        changed = true;
+      }
     }
+    return changed;
   }
 
   // Never log a URL, a shell payload or a jsAsync reply's text, only their type.
@@ -299,6 +346,7 @@ export default class Atelier extends View {
     if (m.op === "mode") { this.keepFrame(m.frame, cx); return this.view({ type: "helper", popped: m.popped === true }, cx); }
     if (m.op === "snapshot") {
       const tabId = this.shotTabs.get(m.ref) ?? this.activeTabId;
+      if (!tabId) return;
       this.shotTabs.delete(m.ref);
       const done = N.shotDone(tabId, m);
       if (done) this.send_(done);
@@ -334,7 +382,7 @@ export default class Atelier extends View {
   // The picked agent, to the shell: its tray says "Goes to <name>", and its address goes into view-state targetSession,
   // which atelier-hook compares with the HC_TERMINAL_ID herdr gives each terminal. Sent when it changes.
   tellAgent(t = this.cur()) {
-    if (!t.canvas) return;
+    if (!t?.canvas) return;
     const all = this.agent.list();
     const target = this.agent.target();
     const hasChatMod = Boolean(
@@ -431,7 +479,7 @@ export default class Atelier extends View {
     if (now === was) return;
     log(`view ${now}`);
     const cur = this.cur();
-    if (cur.canvas) this.send_(N.shellMode(cur.id, MODE_REF, now));
+    if (cur?.canvas) this.send_(N.shellMode(cur.id, MODE_REF, now));
     cx.notify();
   }
 
@@ -471,14 +519,22 @@ export default class Atelier extends View {
   }
 
   async openCanvas(path, cx, tabId = this.activeTabId) {
+    if (!tabId) return;
     const t = this.getTab(tabId);
+    const gen = (t.openGen = (t.openGen || 0) + 1);
+    t.opening = true;
+    t.wantPath = path;
+    t.retryAt = 0;
     this.setStatus(`Opening ${canvasName(path)}…`, cx, t);
     try {
       const d = await this.atelierd(cx);
+      if (t.openGen !== gen) return;
       const r = await http(d, "POST", "/__atelier/open", { path });
+      if (t.openGen !== gen) return;
       if (r?.status !== 200 || !r.json?.id) throw new Error(r?.json?.error ?? "atelierd didn't answer");
       t.canvas = { path, dir: r.json.path || path, id: r.json.id, ui: d.ui, token: d.token }; // dir: the real path atelierd writes under
       t.refreshSeen = await readText(`${t.canvas.dir}/.atelier/refresh`); // a request already there is not a new one
+      if (t.openGen !== gen) return;
       this.savedCanvases[t.id] = path;
       this.saveCanvases();
       this.publishTitles();
@@ -486,18 +542,28 @@ export default class Atelier extends View {
       this.send_({ op: "go", id: t.id, url: N.shellUrl(d.ui, r.json.id, path === this.settings.canvas ? this.settings.board : undefined, Date.now()) });
       log(`open canvas id=${r.json.id} tab=${t.id}`);
       await this.remember(path, true);
+      if (t.openGen !== gen) return;
+      t.openAttempts = 0;
+      t.retryAt = 0;
       this.setStatus(null, cx, t);
+      this.place();
     } catch (e) {
-      t.canvas = null;
-      log(`open canvas failed: ${e?.message ?? e}`);
-      this.setStatus(`Couldn't open ${canvasName(path)}: ${e?.message ?? e}`, cx, t);
+      if (t.openGen === gen) {
+        t.canvas = null;
+        t.openAttempts = (t.openAttempts || 0) + 1;
+        t.retryAt = Date.now() + 2000 * t.openAttempts;
+        log(`open canvas failed: ${e?.message ?? e}`);
+        this.setStatus(`Couldn't open ${canvasName(path)}: ${e?.message ?? e}`, cx, t);
+      }
+    } finally {
+      if (t.openGen === gen) t.opening = false;
     }
   }
 
   // The update button, the "refresh" key command and a changed <canvas>/.atelier/refresh (an agent touches it after it
   // adds or changes a board) all load the page again: the same canvas and board, new boards and files included.
   reload(cx, t = this.cur()) {
-    if (!t.canvas || this.reloading) return;
+    if (!t?.canvas || this.reloading) return;
     this.reloading = true;
     this.flash("Updating…", cx);
     cx.spawn(async (cx) => {
@@ -506,7 +572,7 @@ export default class Atelier extends View {
   }
 
   checkRefresh(cx, t = this.cur()) {
-    const dir = t.canvas?.dir;
+    const dir = t?.canvas?.dir;
     if (!dir || this.checkingRefresh) return;
     this.checkingRefresh = true;
     readText(`${dir}/.atelier/refresh`).then((txt) => {
@@ -527,10 +593,15 @@ export default class Atelier extends View {
 
   openFolder(text, cx, tabId = this.activeTabId) {
     const path = String(text ?? "").trim().replace(/\/+$/, "");
-    if (!path.startsWith("/")) return this.setStatus("Type an absolute folder path", cx, this.getTab(tabId));
+    const id = tabId ?? N.resolveActiveTab(shared("panel.active")) ?? "atelier:1";
+    if (!this.activeTabId) this.activeTabId = id;
+    const t = this.getTab(id);
+    if (!path.startsWith("/")) return this.setStatus("Type an absolute folder path", cx, t);
     this.menu = null;
     this.folder.set_value("");
-    cx.spawn((cx) => this.openCanvas(path, cx, tabId));
+    t.openAttempts = 0;
+    t.retryAt = 0;
+    cx.spawn((cx) => this.openCanvas(path, cx, id));
   }
 
   async browse(cx) {
@@ -559,9 +630,9 @@ export default class Atelier extends View {
     if (bg && bg !== this.sentBg) { this.sentBg = bg; this.send_({ op: "theme", bg }); }
     this.syncPanelTabs(cx);
     const t = this.cur();
-    if (t.canvas && ++this.checks % 8 === 0) this.checkAtelierd(cx, t);
-    if (t.canvas && this.checks % 2 === 0) this.checkRefresh(cx, t);
-    this.tellAgent(t); // a pick, or the agents in the space changed
+    if (t?.canvas && ++this.checks % 8 === 0) this.checkAtelierd(cx, t);
+    if (t?.canvas && this.checks % 2 === 0) this.checkRefresh(cx, t);
+    if (t) this.tellAgent(t); // a pick, or the agents in the space changed
     if (this.mode.full) this.view({ type: "layout" }, cx); // the panel closed or another picked: the chat comes back
     this.place();
     this.rendered = false;
@@ -570,7 +641,7 @@ export default class Atelier extends View {
 
   // A restarted atelierd has a new token, which the open page no longer has.
   checkAtelierd(cx, t = this.cur()) {
-    if (this.checking_) return;
+    if (!t?.canvas || this.checking_) return;
     this.checking_ = true;
     readText(`${appHome()}/data/atelier/run/atelierd.json`).then((txt) => {
       const d = N.parseAtelierd(txt);
@@ -584,15 +655,19 @@ export default class Atelier extends View {
   // thread (exec), and hide or show the page as soon as that changes, not at the next tick.
   pollOverlays(cx) {
     if (!this.stopped && this.sock) {
+      let changed = this.syncPanelTabs(cx);
       const dialogOpen = DIALOGS.some((k) => N.dialogOpen(shared(k)));
       if (dialogOpen !== this.lastDialogOpen) {
         this.lastDialogOpen = dialogOpen;
+        changed = true;
+      }
+      if (changed) {
         this.place();
         cx.notify();
       }
     }
     const now = Date.now();
-    const fast = Boolean(this.cur().canvas && this.lastPlace?.shown && !this.mode.popped);
+    const fast = Boolean(this.cur()?.canvas && this.lastPlace?.shown && !this.mode.popped);
     // A hidden panel asks nothing: each ask runs a process.
     if (this.stopped || !this.sock || !this.herdrBin || this.lastPlace?.shown === false || !N.pollDue(this.poll, now, fast)) return;
     this.poll = N.pollStart(this.poll, now);
@@ -629,7 +704,7 @@ export default class Atelier extends View {
     try { vp = globalThis.window.viewport_size(); } catch {}
     const zoom = Number(settings().zoom) || 1; // layout px and the strip are zoomed; the block size and viewport are not
     const want = N.wanted({
-      connected: Boolean(this.cur().canvas), rendered: this.rendered, place, menu: Boolean(this.menu),
+      connected: Boolean(this.cur()?.canvas), rendered: this.rendered, place, menu: Boolean(this.menu),
       popped: this.mode.popped, dialog: this.poll.open || DIALOGS.some((k) => N.dialogOpen(shared(k))),
       rect: N.pageRect({ place, size: this.size, vp, zoom, strip: STRIP }),
     });
@@ -646,9 +721,9 @@ export default class Atelier extends View {
   }
 
   setStatus(text, cx, t = this.cur()) {
-    if (t.status === text) return;
+    if (!t || t.status === text) return;
     t.status = text;
-    cx.notify();
+    try { cx?.notify?.(); } catch {}
   }
 
   async close() {
@@ -665,8 +740,6 @@ export default class Atelier extends View {
     this.rendered = true;
     this.stopped = false; // drawn again: the run loop starts the processes
     this.closedSeen = shared(CLOSED); // an open panel has used up any earlier close
-    this.publishTitles();
-    this.syncPanelTabs(cx);
     const c = palette(), t = theme();
     return v_flex().id("atelier-root").size_full().bg(t.background).text_color(c.text)
       .track_focus(this.handle)
@@ -678,7 +751,7 @@ export default class Atelier extends View {
 
   strip(c, t, cx) {
     const cur = this.cur();
-    const curPath = cur.canvas?.path ?? this.savedCanvases[cur.id];
+    const curPath = cur ? (cur.canvas?.path ?? this.savedCanvases[cur.id]) : null;
     // Narrow panels: the pills truncate; the view buttons always stay.
     const pill = (id, label, open, action) => h_flex().id(id).h(26).max_w(150).min_w(44).px(8).gap(4).items_center().rounded(6)
       .text_size(12).bg(open ? t.selected : t.background).text_color(t.foreground).hover((s) => s.bg(t.hover))
@@ -726,7 +799,8 @@ export default class Atelier extends View {
           .child(div().id("bring-back-note").text_color(c.accent).hover((s) => s.text_color(t.foreground))
             .on_click((_e, cx) => this.view({ type: "panel" }, cx)).child("Bring back"))));
     }
-    const msg = !this.savedCanvases[cur.id] && !cur.canvas && !cur.status ? "Open a canvas"
+    const msg = !cur ? "Open a canvas"
+      : !this.savedCanvases[cur.id] && !cur.canvas && !cur.status ? "Open a canvas"
       : cur.status;
     return area.when(Boolean(msg), (el) => el.child(div().absolute().inset_0().flex().items_center().justify_center().p(16)
       .child(div().px(12).py(6).rounded(8).bg(t.popover).border_1().border_color(t.border).text_size(12).text_color(t.muted).child(msg))));

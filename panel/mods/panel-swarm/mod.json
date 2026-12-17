@@ -1,0 +1,2 @@
+{ "place": "none", "title": "Swarm", "overlay": { "kind": "popup", "width": 2, "height": 2 },
+  "palette": [{ "title": "Show or hide the Swarm Studio panel", "command": "mod.open", "args": { "name": "panel-swarm" }, "words": "swarm team multi agent studio" }] }

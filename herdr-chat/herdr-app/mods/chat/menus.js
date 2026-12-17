@@ -16,8 +16,15 @@ export const ROWS = 8;
 export const MENTION_ROWS = 6;
 const ROW_H = 28;
 const MENTION_ROW_H = 40;
-const menuRows = (m) => (m?.kind === "files" ? MENTION_ROWS : ROWS);
-const menuRowH = (m) => (m?.kind === "files" ? MENTION_ROW_H : ROW_H);
+export function isMentionDeck(m) {
+  if (!m) return false;
+  if (m.kind === "files") return true;
+  if (m.kind !== "slash") return false;
+  if (m.skillsOnly) return true;
+  return Array.isArray(m.items) && m.items.length > 0 && m.items.every((x) => x && typeof x === "object" && x.source === "skill");
+}
+const menuRows = (m) => (isMentionDeck(m) ? MENTION_ROWS : ROWS);
+const menuRowH = (m) => (isMentionDeck(m) ? MENTION_ROW_H : ROW_H);
 
 // The rows on screen: `m.top` is the first, kept around the selection by the
 // keys (follow) and moved on its own by the wheel (scroll).
@@ -47,7 +54,7 @@ export function wheel(m, dy, n, rows = menuRows(m), rowH = menuRowH(m)) {
 
 export function slashItems(commands, query) {
   return (commands ?? [])
-    .map((c, i) => ({ c, r: rank(c.name, query), i }))
+    .map((c, i) => ({ c, r: Math.max(rank(c.name, query), rank(c.name.replace(/^skill:/, ""), query)), i }))
     .filter((x) => x.r > 0)
     .sort((a, b) => b.r - a.r || a.i - b.i)
     .map((x) => x.c);
@@ -172,6 +179,11 @@ export function mentionBadge(meta, t, compact = false) {
     const glyph = meta.provider ? providerIcon(meta.provider, icSize) : icon("terminal", Math.max(10, icSize - 1)).text_color(tint);
     return h_flex().w(size).h(size).flex_none().rounded(rad).bg(alpha(tint, 0.16)).items_center().justify_center().child(glyph);
   }
+  if (meta?.kind === "skill") {
+    const tint = t.accent ?? t.foreground;
+    return h_flex().w(size).h(size).flex_none().rounded(rad).bg(alpha(tint, 0.16)).items_center().justify_center()
+      .child(icon("sparkles", icSize).text_color(tint));
+  }
   const tint = t.ansi4 ?? t.accent;
   return h_flex().w(size).h(size).flex_none().rounded(rad).bg(alpha(tint, 0.16)).items_center().justify_center()
     .child(icon("file-text", icSize).text_color(tint));
@@ -187,20 +199,20 @@ function card(t, o) {
 
 // menu: {kind, query, items, sel, top}; o: {onPick(index, cx), onWheel, onOutside, keys(name) → "⇧⌘M"|null}
 export function menuView(menu, t, o) {
-  const isMentions = menu?.kind === "files";
+  const isDeck = isMentionDeck(menu);
   if (!menu?.items?.length) {
-    if (isMentions && menu.loading) {
+    if (menu?.kind === "files" && menu.loading) {
       return card(t, { id: "menu-card", pad: 6, radius: 14, onOutside: o.onOutside })
         .child(div().px(10).py(8).text_size(12).text_color(t.dim).child("Searching mentions…"));
     }
     return null;
   }
-  const limit = isMentions ? MENTION_ROWS : ROWS;
+  const limit = isDeck ? MENTION_ROWS : ROWS;
   const { start, list } = windowOf(menu.items, menu, limit);
   const rows = list.map((it, k) => {
     const i = start + k;
     const sel = i === menu.sel;
-    if (!isMentions) {
+    if (!isDeck) {
       let row = h_flex().id(`menu-${i}`).h(ROW_H).px(10).gap(10).items_center().rounded(6).cursor_pointer()
         .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { cx.stop_propagation(); o.onPick(i, cx); });
       if (sel) row = row.bg(t.selected);
@@ -214,6 +226,16 @@ export function menuView(menu, t, o) {
     let row = h_flex().id(`menu-${i}`).h(MENTION_ROW_H).pl(8).pr(10).gap(10).items_center().rounded(8).cursor_pointer()
       .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { cx.stop_propagation(); o.onPick(i, cx); });
     if (sel) row = row.bg(t.selected);
+    if (menu.kind === "slash") {
+      const label = it.name.replace(/^skill:/, "");
+      const tagText = SOURCE[it.source] === "skill" ? "Skill" : "Command";
+      return row.child(mentionBadge({ kind: "skill" }, t, false))
+        .child(v_flex().flex_1().min_w(0)
+          .child(div().min_w(0).truncate().text_size(13).font_medium().text_color(t.foreground).child(`/${label}`))
+          .when(Boolean(it.description), (e) => e.child(div().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(it.description))))
+        .child(div().flex_none().text_size(11.5).text_color(t.accent).child(tagText))
+        .when(sel, (e) => e.child(icon("corner-down-left", 13).text_color(t.muted)));
+    }
     if (it && typeof it === "object" && (it.kind === "image" || it.kind === "attachment")) {
       const primary = it.kind === "image" ? it.label : it.title;
       const secondary = it.kind === "image" ? it.detail : it.subtitle;
@@ -249,16 +271,18 @@ export function menuView(menu, t, o) {
       .when(sel, (e) => e.child(icon("corner-down-left", 13).text_color(t.muted)));
   });
   const more = menu.items.length > limit ? ` · ${start + 1}–${start + list.length} of ${menu.items.length}` : "";
+  const isMentions = menu.kind === "files";
+  const isSkillDeck = isDeck && menu.kind === "slash";
   const hcCount = isMentions ? menu.items.filter((x) => x && typeof x === "object" && x.kind === "hc").length : 0;
   const fileCount = isMentions ? menu.items.length - hcCount : menu.items.length;
   const countLabel = isMentions
     ? (hcCount > 0 ? `${plural(hcCount, "terminal")}${fileCount ? ` · ${plural(fileCount, "file")}` : ""}` : plural(menu.items.length, "file"))
-    : plural(menu.items.length, menu.skillsOnly ? "skill" : "command");
-  const footer = h_flex().px(isMentions ? 8 : 10).pt(isMentions ? 6 : 4).gap(10).text_size(10.5).text_color(t.dim)
+    : plural(menu.items.length, isSkillDeck ? "skill" : "command");
+  const footer = h_flex().px(isDeck ? 8 : 10).pt(isDeck ? 6 : 4).gap(10).text_size(10.5).text_color(t.dim)
     .child(div().flex_1().child(`${countLabel}${more}`))
-    .child("↑↓ choose · Enter " + (menu.kind === "slash" && !menu.skillsOnly ? "run" : "insert") + (menu.skillsOnly ? "" : " · Tab complete") + " · Esc close");
-  return card(t, { id: "menu-card", pad: isMentions ? 6 : 4, radius: isMentions ? 14 : 10, onWheel: (dy, cx) => o.onWheel(dy, cx), onOutside: o.onOutside })
-    .child(v_flex().gap(isMentions ? 2 : 1).children(rows)).child(footer);
+    .child("↑↓ choose · " + (isSkillDeck ? "Enter / Tab insert" : "Enter " + (menu.kind === "slash" ? "run" : "insert") + " · Tab complete") + " · Esc close");
+  return card(t, { id: "menu-card", pad: isDeck ? 6 : 4, radius: isDeck ? 14 : 10, onWheel: (dy, cx) => o.onWheel(dy, cx), onOutside: o.onOutside })
+    .child(v_flex().gap(isDeck ? 2 : 1).children(rows)).child(footer);
 }
 
 // A list to choose from, with its own filter field.

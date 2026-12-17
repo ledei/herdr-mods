@@ -1,0 +1,593 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import {
+  buildSubagentLaunch,
+  bypassModeFor,
+  diagnoseStall,
+  parseAgyModels,
+  parseMemoryPressure,
+  parseMentions,
+  pickFallbackProvider,
+  resolveSwitchTargets,
+  validateName,
+} from '../lib/store.mjs';
+import { createServer } from '../bin/herdr-swarm.mjs';
+
+const REPO = path.resolve(import.meta.dirname, '..', '..');
+const SWARM_BIN = path.join(REPO, 'swarm', 'bin', 'herdr-swarm.mjs');
+
+const AGY_MODELS_FIXTURE = [
+  'Fetching available models...',
+  'gemini-4-neon-high\tGemini 4 Neon (High)',
+  'gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)',
+  'gemini-4-neon-medium\tGemini 4 Neon (Medium)',
+  'gemini-4-neon-low\tGemini 4 Neon (Low)',
+  'gemini-4-carbon-medium\tGemini 4 Carbon (Medium)',
+  'gemini-4-carbon-high\tGemini 4 Carbon (High)',
+  'gemini-4-carbon-low\tGemini 4 Carbon (Low)',
+  'gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)',
+  'gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)',
+  'gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)',
+  'gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)',
+  'gemini-pro-orchestrator-neon\tOrchestrator (Neon)',
+  'gemini-pro-orchestrator\tOrchestrator (Carbon)',
+  'gemini-pro-orchestrator-argon\tOrchestrator (Argon)',
+  'claude-opus-5-5-low\tClaude Opus 5.5 (Low)',
+  'claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)',
+  'claude-opus-5-5-high\tClaude Opus 5.5 (High)',
+  'claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)',
+  'claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)',
+  'claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)',
+].join('\n');
+
+function mkTmp(prefix = 'herdr-swarm-test-') {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function realExec(file, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(file, args, { cwd: opts.cwd, timeout: opts.timeout ?? 15000 }, (err, stdout, stderr) => {
+      const res = {
+        code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
+        stdout: String(stdout ?? ''),
+        stderr: String(stderr ?? ''),
+      };
+      if (!err || opts.allowFail) return resolve(res);
+      const e = new Error(`${file} ${args.join(' ')} failed: ${stderr || stdout || err.message}`);
+      e.code = res.code;
+      reject(e);
+    });
+  });
+}
+
+test('parseAgyModels preserves all 20 models including Orchestrator and Claude 5.5', () => {
+  const models = parseAgyModels(AGY_MODELS_FIXTURE);
+  assert.equal(models.length, 20);
+  assert.equal(models.find((m) => m.id === 'gemini-pro-orchestrator')?.tier, 'orchestrator');
+  assert.equal(models.find((m) => m.id === 'gemini-pro-orchestrator-argon')?.tier, 'orchestrator');
+  assert.equal(models.find((m) => m.id === 'gemini-4-carbon-high')?.tier, 'flagship');
+  assert.equal(models.find((m) => m.id === 'claude-opus-5-5-high')?.tier, 'flagship');
+  assert.equal(models.find((m) => m.id === 'gemini-4-neon-high')?.tier, 'fast');
+  assert.equal(models.find((m) => m.id === 'gemini-4-neon-low')?.tier, 'lightweight');
+});
+
+test('validateName enforces roster rules and parseMentions resolves @all, @coordinator, groups, and skips emails', () => {
+  for (const good of ['a', 'auth-fix', 'fix_1', 'worker-24']) {
+    assert.equal(validateName(good), good);
+  }
+  for (const bad of ['', 'all', 'coordinator', 'coordinator-1', '-lead', 'BadCase', '@at', 'x'.repeat(25)]) {
+    assert.throws(() => validateName(bad));
+  }
+
+  const members = {
+    'fix-1': { status: 'working' },
+    'fix-2': { status: 'idle' },
+    'fix-3': { status: 'killed' },
+    verifier: { status: 'idle' },
+  };
+  assert.deepEqual(
+    parseMentions('Ping @fix and @verifier; ignore dev@example.com, check @coordinator.', members),
+    ['fix-1', 'fix-2', 'verifier', 'coordinator'],
+  );
+  assert.deepEqual(parseMentions('@all update', members), ['coordinator', 'fix-1', 'fix-2', 'verifier']);
+});
+
+test('parseMemoryPressure and buildSubagentLaunch handle all three providers cleanly', () => {
+  assert.equal(parseMemoryPressure('File I/O:\nSystem-wide memory free percentage: 58%\n'), 58);
+  assert.equal(parseMemoryPressure('no stats'), null);
+
+  const c = buildSubagentLaunch({ provider: 'claude', model: 'opus', bypass: true, subagentBin: '/bin/sub', cwd: '/repo' });
+  assert.deepEqual(c.argv, ['/bin/sub', '--provider', 'claude', '--cwd', '/repo', '--', '--model', 'opus', '--dangerously-skip-permissions']);
+  assert.equal(c.postReadyCommand, null);
+
+  const x = buildSubagentLaunch({ provider: 'codex', model: 'gpt-5', bypass: true, subagentBin: '/bin/sub', cwd: '/repo' });
+  assert.deepEqual(x.argv, ['/bin/sub', '--provider', 'codex', '--cwd', '/repo', '--', '-c', 'model=gpt-5', '--dangerously-bypass-approvals-and-sandbox']);
+  assert.equal(x.postReadyCommand, null);
+
+  const a = buildSubagentLaunch({ provider: 'agy', model: 'gemini-4-neon-high', bypass: true, subagentBin: '/bin/sub', cwd: '/repo' });
+  assert.deepEqual(a.argv, ['/bin/sub', '--provider', 'agy', '--cwd', '/repo', '--', '--dangerously-skip-permissions']);
+  assert.equal(a.postReadyCommand, '/model agy/gemini-4-neon-high');
+});
+
+test('diagnoseStall stays quiet while active and pinpoints unread mentions when idle', () => {
+  const members = {
+    'auth-fix': { terminal: 't11', status: 'working', lastReadSeq: 1 },
+    verifier: { terminal: 't12', status: 'idle', lastReadSeq: 1 },
+  };
+  const posts = [
+    { seq: 1, from: 'coordinator', to: ['auth-fix'], kind: 'brief' },
+    { seq: 2, from: 'auth-fix', to: ['verifier'], kind: 'message' },
+  ];
+
+  // Active worker -> not stalled
+  assert.equal(
+    diagnoseStall({
+      members,
+      liveMap: { t11: { state: 'live', status: 'working' }, t12: { state: 'live', status: 'done' } },
+      posts,
+      coordinatorLastReadSeq: 2,
+    }),
+    null,
+  );
+
+  // All workers idle with unaddressed post #2 & unread mention for @verifier
+  const d = diagnoseStall({
+    members,
+    liveMap: { t11: { state: 'live', status: 'done' }, t12: { state: 'live', status: 'done' } },
+    posts,
+    coordinatorLastReadSeq: 1,
+  });
+  assert.equal(d.stalled, true);
+  assert.deepEqual(d.unaddressedSeqs, [2]);
+  assert.deepEqual(d.unreadMentions, { verifier: [2] });
+});
+
+test('MCP lifecycle, worktree safety guard, 0-token watchdog, and nested /swarm launch', async () => {
+  const tmp = mkTmp();
+  try {
+    const appHome = path.join(tmp, 'herdr-app');
+    const repoRoot = path.join(tmp, 'repo');
+    fs.mkdirSync(repoRoot, { recursive: true });
+    execFileSync('git', ['init'], { cwd: repoRoot });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoRoot });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoRoot });
+    fs.writeFileSync(path.join(repoRoot, 'README.md'), 'init\n');
+    execFileSync('git', ['add', 'README.md'], { cwd: repoRoot });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoRoot });
+
+    const subagentBin = path.join(tmp, 'herdr-chat-subagent');
+    fs.writeFileSync(subagentBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+    let nextSeq = 10;
+    let memFreePct = 60;
+    const hcCalls = [];
+    const liveTerminals = new Map();
+
+    const fakeExec = async (file, args, opts = {}) => {
+      if (file === 'git') return realExec(file, args, opts);
+      if (file === 'agy' && args[0] === 'models') return { code: 0, stdout: AGY_MODELS_FIXTURE, stderr: '' };
+      if (file === 'memory_pressure') return { code: 0, stdout: `System-wide memory free percentage: ${memFreePct}%\n`, stderr: '' };
+      if (file === 'hc') {
+        hcCalls.push(args);
+        const sub = args[0];
+        if (sub === 'run') {
+          const addr = `t${++nextSeq}`;
+          const nameIdx = args.indexOf('--name');
+          const name = nameIdx >= 0 ? args[nameIdx + 1] : addr;
+          liveTerminals.set(addr, { address: addr, name, state: 'live', status: 'working', turn: 0 });
+          return { code: 0, stdout: JSON.stringify({ address: addr, name }), stderr: '' };
+        }
+        if (sub === 'wait') return { code: 0, stdout: 'sub-agent chat\n', stderr: '' };
+        if (sub === 'send') return { code: 0, stdout: '', stderr: '' };
+        if (sub === 'kill') {
+          const t = liveTerminals.get(args[1]);
+          if (t) { t.state = 'killed'; t.status = 'exited'; }
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        if (sub === 'ls') {
+          return { code: 0, stdout: JSON.stringify({ terminals: [...liveTerminals.values()] }), stderr: '' };
+        }
+      }
+      throw new Error(`Unexpected command ${file} ${args.join(' ')}`);
+    };
+
+    const srv = createServer({
+      appHome,
+      exec: fakeExec,
+      platform: 'darwin',
+      watchdogMs: 0,
+      env: { ...process.env, HC_TERMINAL_ID: 't99', HERDR_CHAT_SUBAGENT: subagentBin },
+    });
+
+    // JSON-RPC handshake + tools/list
+    const init = await srv.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
+    assert.equal(init.result.serverInfo.name, 'herdr-swarm');
+    const tools = await srv.handleJsonRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+    assert.deepEqual(
+      tools.result.tools.map((t) => t.name),
+      ['swarm_models', 'swarm_list', 'swarm_plan', 'swarm_add', 'swarm_post', 'swarm_read', 'swarm_switch', 'swarm_kill'],
+    );
+
+    // 1. swarm_plan
+    const planCall = await srv.handleJsonRpc({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'swarm_plan', arguments: { title: 'Auth Fix', goal_line: 'Lock refresh once', cwd: repoRoot } },
+    });
+    const planData = JSON.parse(planCall.result.content[0].text);
+    const swarmId = planData.swarmId;
+    assert.equal(planData.coordinator.terminal, 't99');
+
+    // 2. swarm_add (agy worktree + model override)
+    const addAuth = await srv.callTool('swarm_add', {
+      swarm_id: swarmId,
+      name: 'auth-fix',
+      provider: 'agy',
+      model: 'gemini-4-neon-high',
+      workspace: 'worktree',
+      bypass: true,
+      brief: 'Fix refresh race in src/auth.ts',
+    });
+    assert.equal(addAuth.terminal, 't11');
+    assert.ok(fs.existsSync(addAuth.worktreePath));
+    // Verify /model agy/gemini-4-neon-high sent before brief
+    const authSends = hcCalls.filter((c) => c[0] === 'send' && c[1] === 't11').map((c) => c[2]);
+    assert.equal(authSends[0], '/model agy/gemini-4-neon-high');
+    assert.match(authSends[1], /<swarm id="/);
+
+    // 3. swarm_add (nested_swarm agy slice puts /swarm at index 0)
+    const addNested = await srv.callTool('swarm_add', {
+      swarm_id: swarmId,
+      name: 'ui-slice',
+      provider: 'agy',
+      workspace: 'worktree',
+      nested_swarm: true,
+      brief: 'Update cards',
+    });
+    const nestedSends = hcCalls.filter((c) => c[0] === 'send' && c[1] === addNested.terminal).map((c) => c[2]);
+    assert.ok(nestedSends[0].startsWith('/swarm '), 'expected /swarm at index 0 for nested_swarm');
+
+    // 4. swarm_add (codex reviewer)
+    const addVer = await srv.callTool('swarm_add', {
+      swarm_id: swarmId,
+      name: 'verifier',
+      provider: 'codex',
+      role: 'verifier',
+      workspace: 'reviewer',
+      brief: 'Verify auth-fix worktree changes',
+    });
+    assert.equal(addVer.terminal, 't13');
+
+    // Memory guard triggers when free RAM < 25%
+    memFreePct = 18;
+    await assert.rejects(
+      () => srv.callTool('swarm_add', { swarm_id: swarmId, name: 'docs', provider: 'claude', workspace: 'split', brief: 'Docs' }),
+      /memory_pressure free is 18%/,
+    );
+    memFreePct = 60;
+
+    // 5. swarm_post wakes @verifier via hc send
+    const postRes = await srv.callTool('swarm_post', {
+      swarm_id: swarmId,
+      from: 'auth-fix',
+      text: '@verifier Lock ready, check race?',
+    });
+    assert.deepEqual(postRes.mentions, ['verifier']);
+    assert.equal(postRes.delivered.length, 1);
+    assert.equal(postRes.delivered[0].terminal, 't13');
+
+    // 6. Watchdog pings coordinator once when all live workers go idle with unread post
+    for (const t of liveTerminals.values()) t.status = 'done';
+    const alerts1 = await srv.runWatchdogTick();
+    assert.equal(alerts1.length, 1);
+    assert.equal(alerts1[0].delivered, true);
+    const coordPings = hcCalls.filter((c) => c[0] === 'send' && c[1] === 't99' && c[2].includes('[stall]'));
+    assert.equal(coordPings.length, 1);
+    const alerts2 = await srv.runWatchdogTick();
+    assert.equal(alerts2.length, 0);
+
+    // 7. swarm_kill safety guard: blocks dirty tree and unmerged commit, allows after merge or force
+    fs.writeFileSync(path.join(addAuth.worktreePath, 'auth.ts'), 'export const locked = true;\n');
+    await assert.rejects(() => srv.callTool('swarm_kill', { swarm_id: swarmId, name: 'auth-fix' }), /uncommitted changes/);
+
+    execFileSync('git', ['add', 'auth.ts'], { cwd: addAuth.worktreePath });
+    execFileSync('git', ['commit', '-m', 'add lock'], { cwd: addAuth.worktreePath });
+    await assert.rejects(() => srv.callTool('swarm_kill', { swarm_id: swarmId, name: 'auth-fix' }), /unmerged commit/);
+
+    // Merge auth-fix branch into main repo -> clean swarm_kill succeeds without force
+    execFileSync('git', ['merge', '--ff-only', addAuth.branch], { cwd: repoRoot });
+    const killClean = await srv.callTool('swarm_kill', { swarm_id: swarmId, name: 'auth-fix' });
+    assert.equal(killClean.killed.length, 1);
+    assert.equal(fs.existsSync(addAuth.worktreePath), false);
+
+    // Force-kill remaining workers
+    const killAll = await srv.callTool('swarm_kill', { swarm_id: swarmId, name: 'all', force: true });
+    assert.equal(killAll.remainingActive, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('herdr-swarm stdio MCP responds cleanly to initialize + tools/list + call', () => {
+  const tmp = mkTmp();
+  try {
+    const reqs = [
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }),
+      JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+      JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'swarm_list', arguments: {} } }),
+    ].join('\n') + '\n';
+    const r = spawnSync(process.execPath, [SWARM_BIN, 'mcp'], {
+      input: reqs,
+      encoding: 'utf8',
+      env: { ...process.env, HERDR_APP_HOME: tmp },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    const lines = r.stdout.trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(lines.length, 3);
+    assert.equal(lines[1].result.tools.length, 8);
+    assert.deepEqual(JSON.parse(lines[2].result.content[0].text), { swarms: [] });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('failover helpers pickFallbackProvider, bypassModeFor, and resolveSwitchTargets handle any provider subset', () => {
+  assert.equal(bypassModeFor('claude'), 'bypassPermissions');
+  assert.equal(bypassModeFor('codex'), 'full');
+  assert.equal(bypassModeFor('agy'), 'auto');
+  assert.equal(bypassModeFor('unknown'), null);
+
+  assert.equal(pickFallbackProvider({ currentProvider: 'agy', availableProviders: ['claude', 'codex'] }), 'claude');
+  assert.equal(pickFallbackProvider({ currentProvider: 'agy', availableProviders: ['codex'] }), 'codex');
+  assert.equal(
+    pickFallbackProvider({ currentProvider: 'agy', availableProviders: ['claude', 'codex'], failover: ['codex', 'claude'] }),
+    'codex',
+  );
+  assert.equal(
+    pickFallbackProvider({ currentProvider: 'agy', availableProviders: ['claude', 'codex'], tried: ['claude'] }),
+    'codex',
+  );
+  assert.equal(pickFallbackProvider({ currentProvider: 'claude', availableProviders: ['claude'] }), null);
+
+  const members = {
+    'fix-1': { status: 'working', provider: 'agy' },
+    'fix-2': { status: 'idle', provider: 'claude' },
+    'fix-3': { status: 'killed', provider: 'agy' },
+    verifier: { status: 'idle', provider: 'codex' },
+  };
+  assert.deepEqual(resolveSwitchTargets(members, 'all'), ['fix-1', 'fix-2', 'verifier']);
+  assert.deepEqual(resolveSwitchTargets(members, 'all', 'agy'), ['fix-1']);
+  assert.deepEqual(resolveSwitchTargets(members, '@fix'), ['fix-1', 'fix-2']);
+  assert.deepEqual(resolveSwitchTargets(members, 'fix', 'agy'), ['fix-1']);
+  assert.deepEqual(resolveSwitchTargets(members, 'verifier'), ['verifier']);
+});
+
+test('zero-agy mode, swarm_switch failover, rate-limit detection, and watchdog auto_failover', async () => {
+  const tmp = mkTmp();
+  try {
+    const appHome = path.join(tmp, 'herdr-app');
+    const repoRoot = path.join(tmp, 'repo');
+    fs.mkdirSync(repoRoot, { recursive: true });
+    execFileSync('git', ['init'], { cwd: repoRoot });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoRoot });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoRoot });
+    fs.writeFileSync(path.join(repoRoot, 'README.md'), 'init\n');
+    execFileSync('git', ['add', 'README.md'], { cwd: repoRoot });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoRoot });
+
+    const subagentBin = path.join(tmp, 'herdr-chat-subagent');
+    const hostBin = path.join(tmp, 'herdr-chat-host');
+    fs.writeFileSync(subagentBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    fs.writeFileSync(hostBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+    let nextSeq = 20;
+    let agyInstalled = false;
+    const liveTerminals = new Map();
+    const rateLimitedChats = new Map();
+    const hostCalls = [];
+    const hcCalls = [];
+
+    const fakeExec = async (file, args, opts = {}) => {
+      if (file === 'git') return realExec(file, args, opts);
+      if (file === 'which') {
+        const bin = args[0];
+        if (bin === 'claude') return { code: 0, stdout: '/usr/local/bin/claude\n', stderr: '' };
+        if (bin === 'codex') return { code: 0, stdout: '/usr/local/bin/codex\n', stderr: '' };
+        if (bin === 'agy' && agyInstalled) return { code: 0, stdout: '/usr/local/bin/agy\n', stderr: '' };
+        return { code: 1, stdout: '', stderr: '' };
+      }
+      if (file === 'agy' && args[0] === 'models') {
+        if (!agyInstalled) return { code: 127, stdout: '', stderr: 'agy: command not found' };
+        return { code: 0, stdout: AGY_MODELS_FIXTURE, stderr: '' };
+      }
+      if (file === 'memory_pressure') return { code: 0, stdout: 'System-wide memory free percentage: 65%\n', stderr: '' };
+      if (file === hostBin) {
+        hostCalls.push(args);
+        const cmd = args[0];
+        const chatIdx = args.indexOf('--chat');
+        const chatId = chatIdx >= 0 ? args[chatIdx + 1] : null;
+        if (cmd === 'inspect') {
+          const waitIdx = args.indexOf('--wait');
+          if (waitIdx >= 0) return { code: 0, stdout: JSON.stringify({ state: { phase: 'idle' } }), stderr: '' };
+          const rl = rateLimitedChats.get(chatId) ?? null;
+          return { code: 0, stdout: JSON.stringify({ state: { phase: 'idle', rateLimit: rl } }), stderr: '' };
+        }
+        if (cmd === 'op' && args.includes('abort')) {
+          return { code: 0, stdout: JSON.stringify({ aborted: true }), stderr: '' };
+        }
+        if (cmd === 'op' && args.includes('switch_provider')) {
+          const payload = JSON.parse(args[args.length - 1]);
+          rateLimitedChats.delete(chatId);
+          return {
+            code: 0,
+            stdout: JSON.stringify({ provider: payload.provider, checkpointPrepared: true, checkpointPath: `/tmp/${chatId}.md` }),
+            stderr: '',
+          };
+        }
+      }
+      if (file === 'hc') {
+        hcCalls.push(args);
+        const sub = args[0];
+        if (sub === 'run') {
+          const addr = `t${++nextSeq}`;
+          const nameIdx = args.indexOf('--name');
+          const name = nameIdx >= 0 ? args[nameIdx + 1] : addr;
+          const chatId = `c-${addr}`;
+          liveTerminals.set(addr, {
+            address: addr,
+            name,
+            state: 'live',
+            status: 'working',
+            turn: 0,
+            labels: { 'herdr-chat.chat': chatId },
+          });
+          return { code: 0, stdout: JSON.stringify({ address: addr, name }), stderr: '' };
+        }
+        if (sub === 'wait') return { code: 0, stdout: 'sub-agent chat\n', stderr: '' };
+        if (sub === 'send') return { code: 0, stdout: '', stderr: '' };
+        if (sub === 'label') return { code: 0, stdout: '', stderr: '' };
+        if (sub === 'kill') {
+          const t = liveTerminals.get(args[1]);
+          if (t) { t.state = 'killed'; t.status = 'exited'; }
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        if (sub === 'get') {
+          const t = liveTerminals.get(args[1]);
+          return t ? { code: 0, stdout: JSON.stringify(t), stderr: '' } : { code: 1, stdout: '', stderr: 'not found' };
+        }
+        if (sub === 'ls') {
+          // Real `hc ls --all --json` omits labels; `hc get <addr> --json` provides them
+          const summary = [...liveTerminals.values()].map(({ labels: _omit, ...rest }) => rest);
+          return { code: 0, stdout: JSON.stringify({ terminals: summary }), stderr: '' };
+        }
+      }
+      throw new Error(`Unexpected command ${file} ${args.join(' ')}`);
+    };
+
+    const srv = createServer({
+      appHome,
+      exec: fakeExec,
+      platform: 'darwin',
+      watchdogMs: 0,
+      env: { ...process.env, HC_TERMINAL_ID: 't99', HERDR_CHAT_SUBAGENT: subagentBin, HERDR_CHAT_HOST: hostBin },
+    });
+
+    // 1. Zero-agy mode: swarm_models reports agyAvailable: false and only claude/codex
+    const mNoAgy = await srv.callTool('swarm_models', {});
+    assert.equal(mNoAgy.agyAvailable, false);
+    assert.deepEqual(mNoAgy.availableProviders, ['claude', 'codex']);
+    assert.equal(mNoAgy.recommendations.workers.agy, null);
+
+    // swarm_plan without agy + swarm_add with omitted/auto provider picks claude cleanly
+    const p1 = await srv.callTool('swarm_plan', { title: 'No Agy Team', cwd: repoRoot, failover: ['claude', 'codex'], auto_failover: false });
+    const wAuto = await srv.callTool('swarm_add', {
+      swarm_id: p1.swarmId,
+      name: 'api-fix',
+      workspace: 'worktree',
+      bypass: true,
+      brief: 'Fix endpoint',
+    });
+    assert.equal(wAuto.provider, 'claude');
+    assert.equal(wAuto.chatId, 'c-t21');
+
+    // 2. Manual failover + rate-limit surfacing when agy IS installed and exhausts quota
+    agyInstalled = true;
+    const p2 = await srv.callTool('swarm_plan', { title: 'Mixed Team', cwd: repoRoot, failover: ['claude', 'codex'], auto_failover: false });
+    const w1 = await srv.callTool('swarm_add', {
+      swarm_id: p2.swarmId,
+      name: 'fix-1',
+      provider: 'agy',
+      workspace: 'worktree',
+      bypass: true,
+      brief: 'Work 1',
+    });
+    const w2 = await srv.callTool('swarm_add', {
+      swarm_id: p2.swarmId,
+      name: 'fix-2',
+      provider: 'agy',
+      workspace: 'worktree',
+      bypass: false,
+      brief: 'Work 2',
+    });
+    const w3 = await srv.callTool('swarm_add', {
+      swarm_id: p2.swarmId,
+      name: 'verifier',
+      provider: 'codex',
+      workspace: 'reviewer',
+      brief: 'Verify',
+    });
+
+    // Simulate fix-1 hitting agy rate limit
+    liveTerminals.get(w1.terminal).status = 'error';
+    rateLimitedChats.set(w1.chatId, { provider: 'agy', message: 'Quota exhausted. Resets in 39m.' });
+
+    const readRl = await srv.callTool('swarm_read', { swarm_id: p2.swarmId });
+    assert.equal(readRl.members['fix-1'].rateLimited, true);
+    assert.equal(readRl.members['fix-1'].failoverSuggestion.provider, 'claude');
+    assert.equal(readRl.members['fix-2'].rateLimited, false);
+
+    // Watchdog (auto_failover: false) alerts @coordinator once
+    const manualAlerts = await srv.runWatchdogTick();
+    assert.equal(manualAlerts.some((a) => a.kind === 'rate-limit' && a.worker === 'fix-1' && !a.autoSwitched), true);
+
+    // swarm_switch all remaining agy workers (only_provider: 'agy') with abort + auto failover -> claude
+    const swGroup = await srv.callTool('swarm_switch', {
+      swarm_id: p2.swarmId,
+      name: 'all',
+      only_provider: 'agy',
+      provider: 'auto',
+      abort: true,
+      reason: 'agy quota exhausted',
+    });
+    assert.equal(swGroup.switched.length, 2);
+    assert.equal(swGroup.skipped.length, 0);
+    assert.equal(swGroup.switched[0].to, 'claude');
+
+    const fix1Payload = JSON.parse(
+      hostCalls.find((c) => c[0] === 'op' && c.includes(w1.chatId) && c.includes('switch_provider')).at(-1),
+    );
+    assert.deepEqual(fix1Payload, { provider: 'claude', continueNow: true, mode: 'bypassPermissions' });
+    const fix2Payload = JSON.parse(
+      hostCalls.find((c) => c[0] === 'op' && c.includes(w2.chatId) && c.includes('switch_provider')).at(-1),
+    );
+    assert.deepEqual(fix2Payload, { provider: 'claude', continueNow: true });
+    assert.ok(hostCalls.some((c) => c[0] === 'op' && c.includes(w1.chatId) && c.includes('abort')));
+    assert.ok(hcCalls.some((c) => c[0] === 'label' && c[1] === w1.terminal && c[2] === 'herdr-chat.provider=claude'));
+
+    const postSwitchRead = await srv.callTool('swarm_read', { swarm_id: p2.swarmId });
+    assert.equal(postSwitchRead.members['fix-1'].provider, 'claude');
+    assert.equal(postSwitchRead.members['fix-1'].switchHistory.length, 1);
+    assert.equal(postSwitchRead.members.verifier.provider, 'codex');
+    assert.ok(postSwitchRead.posts.some((p) => p.kind === 'switched' && p.text.includes('same worktree & context preserved')));
+
+    // 3. Watchdog auto_failover: true switches worker automatically without coordinator intervention
+    const p3 = await srv.callTool('swarm_plan', { title: 'Auto Team', cwd: repoRoot, failover: ['claude', 'codex'], auto_failover: true });
+    const wAutoFail = await srv.callTool('swarm_add', {
+      swarm_id: p3.swarmId,
+      name: 'ui-fix',
+      provider: 'agy',
+      workspace: 'worktree',
+      bypass: true,
+      brief: 'Fix UI',
+    });
+    liveTerminals.get(wAutoFail.terminal).status = 'done';
+    rateLimitedChats.set(wAutoFail.chatId, { provider: 'agy', message: '429 RESOURCE_EXHAUSTED' });
+    const autoAlerts = await srv.runWatchdogTick();
+    const af = autoAlerts.find((a) => a.swarmId === p3.swarmId && a.kind === 'rate-limit');
+    assert.ok(af && af.autoSwitched);
+    assert.equal(af.autoSwitched.from, 'agy');
+    assert.equal(af.autoSwitched.to, 'claude');
+
+    await srv.callTool('swarm_kill', { swarm_id: p1.swarmId, name: 'all', force: true });
+    await srv.callTool('swarm_kill', { swarm_id: p2.swarmId, name: 'all', force: true });
+    await srv.callTool('swarm_kill', { swarm_id: p3.swarmId, name: 'all', force: true });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

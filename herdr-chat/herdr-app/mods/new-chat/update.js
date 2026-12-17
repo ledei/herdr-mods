@@ -26,7 +26,24 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { appHome, closeOverlay, hc, home, notify, openOverlay, props, readTextFile, run, setShared, shared, terminals, theme } from "herdr";
+import { appHome, closeOverlay, hc, home, layout, notify, openOverlay, props, readTextFile, run, setShared, shared, terminals, theme } from "herdr";
+
+function findBrowserPanel(node, stackId = null, panelId = null) {
+  if (!node || typeof node !== "object") return null;
+  if (node.id === "browser" || node.mod === "browser") {
+    return { child: node.id || "browser", stack: stackId || "panel-body", panel: panelId || "panel" };
+  }
+  const kids = Array.isArray(node.children) ? node.children : null;
+  if (!kids) return null;
+  const nextPanel = node.id === "panel" ? "panel" : panelId;
+  const hasDirectBrowser = kids.some((c) => c && (c.id === "browser" || c.mod === "browser"));
+  const nextStack = node.id === "panel-body" ? "panel-body" : (hasDirectBrowser && node.id ? node.id : stackId);
+  for (const child of kids) {
+    const found = findBrowserPanel(child, nextStack, nextPanel);
+    if (found) return found;
+  }
+  return null;
+}
 
 const REPO = "ChmaraX/herdr-chat";
 const RESTART_ALL = "herdr-chat.update.restart"; // a build every chat restarts on (mods/chat/update.js has the same key)
@@ -212,7 +229,15 @@ export class UpdateQuestion {
     if (what === "update" && this.state === "ask") return cx.spawn(async (cx) => {
       try { await this.update(cx); } catch (e) { this.state = "failed"; this.result = { error: String(e?.message ?? e) }; cx.notify(); }
     });
-    if (what === "notes") return cx.open_url(p.url);
+    if (what === "notes") {
+      const hit = findBrowserPanel(layout());
+      if (hit) {
+        setShared("herdr-browser.open", { url: p.url, at: Date.now() });
+        run("layout.select", { stack: hit.stack, child: hit.child });
+        return run("layout.show", { id: hit.panel });
+      }
+      return cx.open_url(p.url);
+    }
     if (what === "output" && this.result?.terminal) { run("terminal.peek", { terminal: this.result.terminal }); return this.close(); }
   }
 

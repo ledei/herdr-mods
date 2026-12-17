@@ -11,6 +11,7 @@ import { init as initTweaks } from './tweaks.js';
 import { init as initVariants } from './variants.js';
 import { init as initCapture } from './capture.js';
 import { createWarmTooltips } from './tooltip.js';
+import { createPagePicker } from './pages.js';
 
 const $ = (id) => document.getElementById(id);
 const view = $('view'), layer = $('layer');
@@ -289,6 +290,7 @@ function setMoreOpen(on) {
   menuEl.hidden = !moreOpen;
   btn.setAttribute('aria-expanded', String(moreOpen));
   if (moreOpen) {
+    if (pagePicker.isOpen()) pagePicker.setOpen(false);
     tooltips.hide(true);
     syncToolbar();
     const r = btn.getBoundingClientRect();
@@ -483,6 +485,7 @@ $('zoom').onclick = () => fitPage(true);
 // An open comment or an unlocked area goes first; a locked scope stays (it has its own unlock button).
 // Play full screen: Esc stops it, back to Design and the view it came from.
 const esc = () => {
+  if (pagePicker.isOpen()) { pagePicker.setOpen(false); return; }
   if (moreOpen) { setMoreOpen(false); return; }
   if (capture?.isPicking()) { capture.stopPicking(); syncToolbar(); return; }
   if (comments?.escape() || scope?.escape()) return;
@@ -510,38 +513,28 @@ addEventListener('keydown', (e) => {
   else if (e.key === 'R' && e.shiftKey) capture?.record();
   else if (e.key === 'm' || e.key === 'M') { capture?.pickRegion(); syncToolbar(); }
   else if (e.key === 's' || e.key === 'S') capture?.screenshot();
+  else if ((e.key === 'p' || e.key === 'P') && !e.shiftKey && (summary?.pages?.length ?? 0) > 1) { e.preventDefault(); pagePicker.toggle(); }
   else if (e.key === 'l' || e.key === 'L') toggleDrawer('layers', e.shiftKey && innerWidth >= 900);
   else if (e.key === 'i' || e.key === 'I') toggleDrawer('inspector', e.shiftKey && innerWidth >= 900);
   else if (e.key === '!' && e.shiftKey && !full) fitPage(true);
 });
-function placePageInk() {
-  const nav = $('pages'), ink = nav?.querySelector('.page-ink'), cur = nav?.querySelector('[aria-selected="true"]');
-  if (!nav || nav.hidden || !ink || !cur) return;
-  const x = Math.max(0, cur.offsetLeft - 3);
-  ink.style.width = `${cur.offsetWidth}px`;
-  ink.style.transform = `translate3d(${x}px, 0, 0)`;
-}
+const pagePicker = createPagePicker({
+  button: $('pages'),
+  popover: $('pages-pop'),
+  tooltips,
+  onSelect: (pid) => showPage(pid),
+  onOpenChange: (on) => { if (on && moreOpen) setMoreOpen(false); },
+});
 function tabs() {
-  const nav = $('pages'), pages = summary.pages || [];
-  nav.hidden = pages.length < 2;
-  let ink = nav.querySelector('.page-ink');
-  if (!ink) { ink = document.createElement('span'); ink.className = 'page-ink'; ink.setAttribute('aria-hidden', 'true'); }
-  nav.replaceChildren(ink, ...pages.map((p) => {
-    const t = document.createElement('button');
-    t.className = 'ghost'; t.type = 'button'; t.setAttribute('role', 'tab'); t.dataset.page = p.id;
-    t.textContent = p.name || p.id;
-    t.setAttribute('aria-selected', String(p.id === page));
-    t.onclick = () => showPage(p.id);
-    return t;
-  }));
-  requestAnimationFrame(placePageInk);
+  pagePicker.update({ pages: summary.pages || [], boards: summary.boards || [], activePage: page });
 }
 
 // ---------- pages ----------
 function showPage(pid, focus) {
   if (page !== undefined) cams.set(page, camera.get());
-  page = pid;
+  pagePicker.setOpen(false);
   closeMenu(false);
+  page = pid;
   Object.assign(sel, { boards: new Set(), ids: [], labels: new Map(), el: null });
   outline(); // clears the ring on the page that goes
   layers?.show(null); inspector?.show(null);
@@ -601,7 +594,7 @@ window.__atelierShot = (ref, r) => { const done = shots.get(ref); shots.delete(r
 // keepTitles: the group frames and variant titles stay, their Keep / New variant bars go (a view shot's canvas
 // content; a board shot drops them all).
 function hideChrome(keepTitles = false) {
-  const hide = [$('toolbar'), $('tb-more'), $('pages'), $('zoom'), $('errcard'), layer.querySelector('.elsel'), ...document.querySelectorAll(`.wt-shell, .marks, .cpanel, .ctoast, .lpanel, .ipanel, .tweaks, ${keepTitles ? '.vbar, ' : '.vmarks, '}.vpanel, .cap-tray, .cap-toast`)].filter(Boolean);
+  const hide = [$('toolbar'), $('tb-more'), $('pages'), $('pages-pop'), $('zoom'), $('errcard'), layer.querySelector('.elsel'), ...document.querySelectorAll(`.wt-shell, .marks, .cpanel, .ctoast, .lpanel, .ipanel, .tweaks, ${keepTitles ? '.vbar, ' : '.vmarks, '}.vpanel, .cap-tray, .cap-toast`)].filter(Boolean);
   for (const n of hide) n.style.visibility = 'hidden';
   return hide;
 }
@@ -788,7 +781,7 @@ async function main() {
   comments.reload();
   if (boards.painted()) ready();
   setTimeout(ready, 4000); // never hide the canvas behind the spinner for long
-  addEventListener('resize', () => { if (full) fitSolo(); if (moreOpen) setMoreOpen(false); requestAnimationFrame(placePageInk); boards.budget(keep); queueView(); });
+  addEventListener('resize', () => { if (full) fitSolo(); if (moreOpen) setMoreOpen(false); if (pagePicker.isOpen()) pagePicker.setOpen(false); boards.budget(keep); queueView(); });
 }
 // The Comment tool's open count.
 function badge() {

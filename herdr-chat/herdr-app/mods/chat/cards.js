@@ -292,7 +292,7 @@ function skillPill(it, s, i, c) {
   return h_flex().id(`skill-pill-${it.id}-${i}`).flex_none().h(22).px(7).gap(5).items_center().rounded(6)
     .bg(alpha(t.accent, 0.14)).text_color(t.accent).text_size(12).font_medium().tooltip(tip)
     .when(Boolean(s.body), (e) => e.cursor_pointer().hover((x) => x.bg(alpha(t.accent, 0.22))).on_click((_e, cx) => c.toggle(key, cx)))
-    .child(icon("book", 12)).child(s.name)
+    .child(icon("sparkles", 12)).child(s.name)
     .when(Boolean(s.body), (e) => e.child(icon(open ? "chevron-up" : "chevron-down", 10)));
 }
 
@@ -561,13 +561,95 @@ export function callChipParts(it, d, c) {
   return { verb: title, arg: "", path: null, shownPath: "", rest: "" };
 }
 
+/** Splits a work-group summary on the first separator into primary action + muted remainder. */
+export function splitGroupSummary(text) {
+  const s = String(text ?? "").trim();
+  const idx = s.indexOf(" · ");
+  if (idx < 0) return { primary: s, rest: "" };
+  return { primary: s.slice(0, idx), rest: s.slice(idx + 1) };
+}
+
+/** Compacts pretty-printed JSON object args (e.g., MCP calls) into one quiet summary line when short. */
+export function compactToolArgs(raw) {
+  const text = String(raw ?? "").trim();
+  if (!text) return "";
+  if (text.startsWith("{") && text.endsWith("}")) {
+    try {
+      const obj = JSON.parse(text);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        const entries = Object.entries(obj);
+        const nonEmpty = entries.filter(([, v]) => {
+          if (v == null || v === "") return false;
+          if (Array.isArray(v)) return v.length > 0;
+          if (typeof v === "object") return Object.keys(v).length > 0;
+          return true;
+        });
+        const shown = nonEmpty.length ? nonEmpty : entries;
+        const formatted = shown.map(([k, v]) => {
+          const val = typeof v === "string" ? v : JSON.stringify(v);
+          return `${k}: ${val}`;
+        }).join(" · ");
+        if (formatted && formatted.length <= 160) return formatted;
+      }
+    } catch {
+      // Fall through to trimmed plain args when partial or non-JSON.
+    }
+  }
+  return text.length > 1200 ? `${text.slice(0, 1199)}…` : text;
+}
+
+function dominantGroupIcon(items) {
+  const types = new Set(items.filter((x) => x.kind !== "thinking").map((x) => x.detail?.type ?? "generic"));
+  if (types.has("bash")) return "terminal";
+  if (types.has("edit") || types.has("write")) return "pencil";
+  if (types.has("read")) return "file-text";
+  if (types.has("search")) return "search";
+  if (types.has("agent")) return "bot";
+  if (types.has("web")) return "globe";
+  return "wrench";
+}
+
+function callChipTheme(t) {
+  const surfaceBg = t.surface ?? t.background;
+  return {
+    working: t.working ?? t.accent ?? t.foreground,
+    doneCol: t.ansi2 ?? t.accent ?? t.foreground,
+    danger: t.ansi1 ?? t.blocked ?? t.foreground,
+    blocked: t.blocked ?? t.ansi3 ?? t.foreground,
+    borderCol: t.border ?? alpha(t.foreground, 0.14),
+    surfaceBg,
+    hoverBg: t.hover ?? t.raised ?? surfaceBg,
+  };
+}
+
+function callChipTimeText(running, startTs, durationMs, c) {
+  const ms = running ? Math.max(0, (c.now ?? Date.now()) - (startTs ?? c.now ?? Date.now())) : durationMs;
+  if (running) return ms >= 1000 ? formatCallTime(ms) : "0s";
+  return ms != null && ms > 0 ? formatCallTime(ms) : "";
+}
+
+function callChipWash(id, status, startTs, c, colors) {
+  if (status === "running" || status === "pending") {
+    const fillW = Math.max(36, Math.round(callChipProgress({ status: "running", ts: startTs }, c.now) * Math.max(240, c.colW ?? 720)));
+    return div().id(`call-fill-${id}`).absolute().left(0).top(0).bottom(0).w(fillW).bg(alpha(colors.working, 0.09))
+      .transition("width", { duration: 900, easing: "ease-out" });
+  }
+  if (status === "error") return div().id(`call-fill-${id}`).absolute().inset(0).bg(alpha(colors.danger, 0.09));
+  if (status === "declined") return div().id(`call-fill-${id}`).absolute().inset(0).bg(alpha(colors.blocked, 0.08));
+  return null;
+}
+
+function callChipOuterBorder(status, colors) {
+  if (status === "error") return alpha(colors.danger, 0.45);
+  if (status === "declined") return alpha(colors.blocked, 0.45);
+  if (status === "running" || status === "pending") return alpha(colors.working, 0.35);
+  return alpha(colors.borderCol, 0.9);
+}
+
 function callChipBadge(status, iconName, t) {
-  const working = t.working ?? t.accent ?? t.foreground;
-  const doneCol = t.ansi2 ?? t.accent ?? t.foreground;
-  const danger = t.ansi1 ?? t.blocked ?? t.foreground;
-  const blocked = t.blocked ?? t.ansi3 ?? t.foreground;
+  const { working, doneCol, danger, blocked } = callChipTheme(t);
   const running = status === "running" || status === "pending";
-  const tile = h_flex().flex_none().w(26).h(26).rounded(7).items_center().justify_center();
+  const tile = h_flex().flex_none().w(26).h(26).rounded(6).items_center().justify_center();
   if (running) {
     return tile.bg(alpha(working, 0.14))
       .child(icon(iconName, 14).text_color(working).loop("opacity", { from: 0.6, to: 1, period: 1400, easing: "ease-in-out" }));
@@ -581,79 +663,68 @@ function callChipBadge(status, iconName, t) {
   return tile.bg(alpha(doneCol, 0.13)).child(icon("check", 14).text_color(doneCol));
 }
 
+// Individual tool calls stay lightweight like Thought Line: one quiet status glyph,
+// verb + path/arg, compact duration pill, and an indented left rail when opened.
 export function tool(it, c) {
   const t = c.t;
   const d = it.detail ?? { type: "generic", tool: it.name };
   if (d.type === "agent") return agentCard(it, d, c);
   const open = c.expanded.has(it.id);
   const running = it.status === "running" || it.status === "pending";
-  const working = t.working ?? t.accent ?? t.foreground;
-  const danger = t.ansi1 ?? t.blocked ?? t.foreground;
-  const blocked = t.blocked ?? t.ansi3 ?? t.foreground;
-  const borderCol = t.border ?? alpha(t.foreground, 0.14);
-  const surfaceBg = t.surface ?? t.background;
-  const hoverBg = t.hover ?? t.raised ?? surfaceBg;
+  const colors = callChipTheme(t);
   const parts = callChipParts(it, d, c);
   const added = d.added ?? null, removed = d.removed ?? null;
 
+  const glyph = running
+    ? icon(toolIcon(d), 12).text_color(colors.working).loop("opacity", { from: 0.55, to: 1, period: 1600, easing: "ease-in-out" })
+    : it.status === "error"
+      ? icon("x", 12).text_color(colors.danger)
+      : it.status === "declined"
+        ? icon("ban", 11.5).text_color(colors.blocked)
+        : icon("check", 11.5).text_color(colors.doneCol).opacity(0.75);
+
+  const verbEl = div().flex_none().text_size(12.5).font_medium()
+    .text_color(running ? t.foreground : it.status === "error" ? colors.danger : t.muted)
+    .when(running, (e) => e.loop("opacity", { from: 0.6, to: 1, period: 1600, easing: "ease-in-out" }))
+    .child(parts.verb);
+
   const labelEl = h_flex().flex_1().min_w(0).gap(6).items_center()
-    .child(div().flex_none().text_size(12.5).font_medium().text_color(t.foreground).child(parts.verb))
+    .child(verbEl)
     .when(Boolean(parts.path), (e) => e
-      .child(div().id(`path-${it.id}`).min_w(0).truncate().font_family(c.mono).text_size(12).text_color(t.muted).cursor_pointer()
+      .child(div().id(`path-${it.id}`).min_w(0).truncate().font_family(c.mono).text_size(11.5).text_color(t.dim).cursor_pointer()
         .hover((s) => s.text_color(t.accent ?? t.foreground).text_decoration_1()).tooltip(`Open ${parts.shownPath}`)
         .on_click((_e, cx) => { cx.stop_propagation(); c.openFile(parts.path, lineOf(d), cx); })
         .child(parts.shownPath))
-      .when(Boolean(parts.rest), (x) => x.child(div().flex_none().font_family(c.mono).text_size(11.5).text_color(t.dim).child(parts.rest))))
+      .when(Boolean(parts.rest), (x) => x.child(div().flex_none().font_family(c.mono).text_size(11).text_color(t.dim).child(parts.rest))))
     .when(!parts.path && Boolean(parts.arg), (e) => e
-      .child(div().flex_1().min_w(0).truncate().font_family(c.mono).text_size(12).text_color(t.muted).child(parts.arg)));
+      .child(div().flex_1().min_w(0).truncate().font_family(c.mono).text_size(11.5).text_color(t.dim).child(parts.arg)));
 
-  const elapsedMs = running
-    ? Math.max(0, (c.now ?? Date.now()) - (it.ts ?? c.now ?? Date.now()))
-    : it.durationMs;
-  const timeText = running
-    ? (elapsedMs >= 1000 ? formatCallTime(elapsedMs) : "0s")
-    : (elapsedMs != null && elapsedMs > 0 ? formatCallTime(elapsedMs) : "");
+  const timeText = callChipTimeText(running, it.ts, it.durationMs, c);
 
-  const fillW = Math.max(36, Math.round(callChipProgress(it, c.now) * Math.max(240, c.colW ?? 720)));
-  const wash = running
-    ? div().id(`call-fill-${it.id}`).absolute().left(0).top(0).bottom(0).w(fillW).bg(alpha(working, 0.09))
-      .transition("width", { duration: 900, easing: "ease-out" })
-    : it.status === "error"
-      ? div().id(`call-fill-${it.id}`).absolute().inset(0).bg(alpha(danger, 0.10))
-      : it.status === "declined"
-        ? div().id(`call-fill-${it.id}`).absolute().inset(0).bg(alpha(blocked, 0.09))
-        : null;
-
-  const head = h_flex().id(`tool-${it.id}`).relative().overflow_hidden().h(36).pl(5).pr(10).gap(8).items_center().cursor_pointer()
-    .hover((s) => s.bg(alpha(hoverBg, 0.65))).on_click((_e, cx) => c.toggle(it.id, cx))
-    .when(Boolean(wash), (e) => e.child(wash))
-    .child(callChipBadge(it.status, toolIcon(d), t))
+  const head = h_flex().id(`tool-${it.id}`).h(26).px(4).gap(6).items_center().rounded(6).cursor_pointer()
+    .hover((s) => s.bg(alpha(colors.hoverBg, 0.75))).on_click((_e, cx) => c.toggle(it.id, cx))
+    .child(glyph)
     .child(labelEl)
-    .when(d.type === "edit" && (added != null || removed != null), (e) => e.child(h_flex().flex_none().gap(6).font_family(c.mono).text_size(11.5)
-      .child(div().text_color(t.ansi2 ?? t.foreground).child(`+${added ?? 0}`)).child(div().text_color(danger).child(`−${removed ?? 0}`))))
-    .when(d.type === "bash" && d.exitCode != null && d.exitCode !== 0, (e) => e.child(chip(`exit ${d.exitCode}`, danger, t)))
-    .when(Boolean(timeText), (e) => e.child(div().flex_none().font_family(c.mono).text_size(11).text_color(running ? t.muted : t.dim).child(timeText)))
-    .when(running, (e) => e.child(spinner(11, working)))
-    .child(icon(open ? "chevron-down" : "chevron-right", 11).flex_none().text_color(t.dim).opacity(0.6));
+    .when(d.type === "edit" && (added != null || removed != null), (e) => e.child(h_flex().flex_none().gap(5).font_family(c.mono).text_size(11)
+      .child(div().text_color(colors.doneCol).child(`+${added ?? 0}`)).child(div().text_color(colors.danger).child(`−${removed ?? 0}`))))
+    .when(d.type === "bash" && d.exitCode != null && d.exitCode !== 0, (e) => e.child(chip(`exit ${d.exitCode}`, colors.danger, t)))
+    .when(Boolean(timeText), (e) => e.child(thinkTimerPill(timeText, running, c)))
+    .when(running, (e) => e.child(spinner(10, colors.working)))
+    .child(icon(open ? "chevron-down" : "chevron-right", 11).flex_none().text_color(t.dim).opacity(0.55));
 
+  const rail = () => v_flex().ml(9).pl(12).border_l_1().border_color(alpha(colors.borderCol, 0.7)).max_w_full();
   let body = null;
-  if (open) body = toolBody(it, d, c);
+  if (open) body = toolBody(it, d, c, colors);
   else if (it.status === "running" && it.output) {
-    // Running: the output's last lines, so a long command shows life.
+    // Running: the output's last lines, so a long command shows life on the trace rail.
     const lines = it.outputLines?.length ? it.outputLines.slice(-4) : asLines(it.output).slice(-4);
-    body = div().border_t_1().border_color(c.line ?? borderCol).px(10).py(6).child(outputTail(`${it.id}-tail`, lines, c));
+    body = rail().py(3).child(outputTail(`${it.id}-tail`, lines, c));
   }
-  const outerBorder = it.status === "error"
-    ? alpha(danger, 0.45)
-    : it.status === "declined"
-      ? alpha(blocked, 0.45)
-      : running
-        ? alpha(working, 0.35)
-        : alpha(borderCol, 0.9);
-  return v_flex().rounded(12).overflow_hidden().border_1().border_color(outerBorder).bg(surfaceBg).shadow_sm()
-    .child(head).children(body ? [body] : [])
-    .when(it.status === "declined", (e) => e.child(div().border_t_1().border_color(c.line ?? borderCol).px(10).py(5).text_size(11.5).text_color(blocked).child("Declined: not run")))
-    .children(it.images?.length ? [div().px(10).pb(10).child(images(it.images, it.imageSizes, it.id, c))] : []);
+  return v_flex()
+    .child(head)
+    .children(body ? [body] : [])
+    .when(it.status === "declined", (e) => e.child(rail().pb(4).text_size(11.5).text_color(colors.blocked).child("Declined: not run")))
+    .children(it.images?.length ? [v_flex().ml(9).pl(12).pb(4).child(images(it.images, it.imageSizes, it.id, c))] : []);
 }
 
 // A bash command in full, wrapped: "$ <command>" (a tool card's body, a permission card's command).
@@ -675,18 +746,14 @@ export function toolOutput(it, fullText) {
   return { lines, first: numbered ? d.offset ?? 1 : null, color: d.type === "read" ? "foreground" : "muted" };
 }
 
-function toolBody(it, d, c) {
+function toolBody(it, d, c, colors = callChipTheme(c.t)) {
   const t = c.t;
   const fullText = c.full.get(it.id);
   const out = fullText ?? it.output ?? "";
   const truncated = it.outputTruncated && fullText == null;
-  // The card's side padding is each part's: the output's is inside its selectable box
-  // (codeview.js OutputView), so a press just left of the text selects from its start.
-  const box = v_flex().border_t_1().border_color(c.line).py(8).gap(8).max_w_full();
-  const parts = [], padded = new Set();
-  if (d.type === "bash") {
-    parts.push(commandLine(d.command, c));
-  }
+  const box = v_flex().ml(9).pl(12).pt(2).pb(6).gap(6).border_l_1().border_color(alpha(colors.borderCol, 0.7)).max_w_full();
+  const parts = [];
+  if (d.type === "bash") parts.push(commandLine(d.command, c));
   if (d.type === "edit") {
     if (d.diffLines?.length) parts.push(diffView(it.id, d.diffLines, c));
     else if (d.diff) parts.push(textDiff(it.id, d.diff, c));
@@ -694,44 +761,60 @@ function toolBody(it, d, c) {
   }
   if (d.type === "write" && d.bytes != null) parts.push(div().text_size(11.5).text_color(t.dim).child(`${count(d.bytes)} bytes`));
   if (d.type === "generic" || (d.type !== "bash" && d.type !== "edit" && !out)) {
-    if (it.args && it.args !== "{}") parts.push(mono(it.args, c, t.dim));
+    const compacted = it.args && it.args !== "{}" ? compactToolArgs(it.args) : "";
+    if (compacted) parts.push(mono(compacted, c, t.dim, 11.5));
   }
   const o = toolOutput(it, fullText);
   if (o) {
     if (truncated) parts.push(h_flex().gap(8).text_size(11).text_color(t.dim).child("… earlier output")
       .child(div().id(`more-${it.id}`).text_color(t.accent).cursor_pointer().on_click((_e, cx) => c.more(it.id, cx)).child("Show all")));
-    // The selectable output (codeview.js OutputView), made by the chat (syncOutputs) once the card opened.
+    // Selectable output (codeview.js OutputView) wrapped softly without an outer card box.
     const view = c.outputView?.(it.id);
-    if (view) { padded.add(view); parts.push(view); }
+    if (view) parts.push(div().w_full().rounded(6).overflow_hidden().bg(alpha(colors.surfaceBg, 0.45)).py(4).child(view));
   }
-  // The exit code, and a copy button for the whole output (as loaded: "Show all" fetches the rest).
-  const exit = d.type === "bash" && d.exitCode != null ? chip(`exit ${d.exitCode}`, d.exitCode === 0 ? t.dim : t.ansi1, t) : null;
+  const exit = d.type === "bash" && d.exitCode != null ? chip(`exit ${d.exitCode}`, d.exitCode === 0 ? t.dim : colors.danger, t) : null;
   if (exit || o) parts.push(h_flex().items_center().children(exit ? [exit] : []).child(div().flex_1())
     .children(o ? [copyButton(`out:${it.id}`, out.replace(/\n$/, ""), c, { label: "Copy output" })] : []));
   if (!parts.length) parts.push(div().text_size(11.5).text_color(t.dim).child(it.status === "running" ? "Running…" : "No output"));
-  return box.children(parts.map((x) => (padded.has(x) ? x : div().px(10).child(x))));
+  return box.children(parts);
 }
 
-// A work group: one summary row; open, its cards (6 px apart). The running
-// group shows its live card; a finished one is closed unless it failed.
+// A work group uses ReactBits CallChip styling and defaults closed: colored icon well,
+// primary clause + muted remainder, optional error/declined count, elapsed duration, and
+// smooth slide-open Thought Line members along a quiet left rail.
 function group(r, c) {
   const t = c.t;
   const s = groupSummary(r.items);
   const open = c.groupOpen(r.id) ?? defaultOpen(r);
   const members = groupCards(r, open, c.children);
-  const head = h_flex().id(`grp-${r.id}`).h(30).px(6).gap(7).items_center().rounded(8).cursor_pointer()
-    .text_size(12.5).text_color(t.muted).hover((x) => x.bg(t.hover).text_color(t.foreground))
+  const colors = callChipTheme(t);
+  const status = s.running ? "running" : s.failed ? "error" : s.declined ? "declined" : "done";
+  const split = splitGroupSummary(s.text);
+  const timeText = callChipTimeText(s.running, s.startTs, s.ms, c);
+  const wash = callChipWash(r.id, status, s.startTs, c, colors);
+
+  const chipRow = h_flex().id(`grp-${r.id}`).relative().overflow_hidden().h(34).max_w_full().pl(4).pr(10).gap(6).items_center()
+    .rounded(10).border_1().border_color(callChipOuterBorder(status, colors)).bg(colors.surfaceBg).shadow_sm().cursor_pointer()
+    .hover((x) => x.bg(alpha(colors.hoverBg, 0.65)))
     .on_click((_e, cx) => c.toggle(r.id, cx))
-    .child(icon(open ? "chevron-down" : "chevron-right", 12).text_color(t.dim))
-    .child(div().flex_none().max_w_full().truncate().child(s.text))
-    .when(s.ms != null && s.ms >= 1000 && !s.running, (e) => e.child(div().flex_none().text_size(11.5).text_color(t.dim).child(duration(s.ms))))
-    .child(statusIcon(s.failed ? "error" : s.declined ? "declined" : s.running ? "running" : "done", t, 12));
-  // Opening and closing animate the cards' height (main.js `groupAnim`):
-  // an explicit height that changes once, with a native transition.
+    .when(Boolean(wash), (e) => e.child(wash))
+    .child(callChipBadge(status, dominantGroupIcon(r.items), t))
+    .child(div().min_w(0).truncate().text_size(12.5).font_medium().text_color(t.foreground).child(split.primary))
+    .when(Boolean(split.rest), (e) => e.child(div().min_w(0).truncate().text_size(12).text_color(t.muted).child(split.rest)))
+    .when(s.failedCount > 0, (e) => e.child(chip(`${s.failedCount} failed`, colors.danger, t)))
+    .when(s.failedCount === 0 && s.declinedCount > 0, (e) => e.child(chip(`${s.declinedCount} declined`, colors.blocked, t)))
+    .when(Boolean(timeText), (e) => e.child(div().flex_none().font_family(c.mono).text_size(11).text_color(s.running ? t.muted : t.dim).child(timeText)))
+    .when(s.running, (e) => e.child(spinner(11, colors.working)))
+    .child(icon(open ? "chevron-down" : "chevron-right", 11).flex_none().text_color(t.dim).opacity(0.65));
+
+  const head = h_flex().max_w_full().child(chipRow);
+
+  // Opening and closing animate the members' height (main.js `groupAnim`).
   const anim = c.groupAnim(r.id);
   const shownMembers = anim?.target === "close" ? r.items : members;
   let body = shownMembers.length
-    ? v_flex().id(`grp-cards-${r.id}`).flex_none().gap(SPACE.card).pt(SPACE.card).on_size_change((sz, cx) => c.groupMeasured(r.id, sz.height, cx))
+    ? v_flex().id(`grp-cards-${r.id}`).flex_none().ml(16).pl(12).pt(4).pb(2).gap(2).border_l_1().border_color(alpha(colors.borderCol, 0.65))
+      .on_size_change((sz, cx) => c.groupMeasured(r.id, sz.height, cx))
       .children(shownMembers.map((m) => (m.kind === "thinking" ? thinking(m, c) : tool(m, c))))
     : null;
   if (body && anim) {
@@ -787,54 +870,41 @@ function custom(it, c) {
       .child(div().text_size(13.5).child(prose(`cu-${it.id}`, it.text || " ", c.openLink))));
 }
 
-// A subagent (ToolDetail "agent"): its description, then the steps its run
-// produced (items with `parent` = this card), folded to "N steps" until opened.
+// A subagent (ToolDetail "agent"): CallChip header with live/open Thought Line children on a left rail.
 function agentCard(it, d, c) {
   const t = c.t;
   const kids = (c.children?.get(it.id) ?? []).filter((k) => k.kind !== "assistant" || k.text?.trim());
   const open = c.expanded.has(`kids:${it.id}`);
   const live = open ? [] : cardLive(it, c.children);
   const running = it.status === "running" || it.status === "pending";
-  const working = t.working ?? t.accent ?? t.foreground;
-  const danger = t.ansi1 ?? t.blocked ?? t.foreground;
-  const borderCol = t.border ?? alpha(t.foreground, 0.14);
-  const surfaceBg = t.surface ?? t.background;
-  const hoverBg = t.hover ?? t.raised ?? surfaceBg;
-  const fillW = Math.max(36, Math.round(callChipProgress(it, c.now) * Math.max(240, c.colW ?? 720)));
-  const wash = running
-    ? div().id(`call-fill-${it.id}`).absolute().left(0).top(0).bottom(0).w(fillW).bg(alpha(working, 0.09))
-      .transition("width", { duration: 900, easing: "ease-out" })
-    : it.status === "error"
-      ? div().id(`call-fill-${it.id}`).absolute().inset(0).bg(alpha(danger, 0.10))
-      : null;
-  const elapsedMs = running
-    ? Math.max(0, (c.now ?? Date.now()) - (it.ts ?? c.now ?? Date.now()))
-    : it.durationMs;
-  const timeText = running
-    ? (elapsedMs >= 1000 ? formatCallTime(elapsedMs) : "0s")
-    : (elapsedMs != null && elapsedMs > 0 ? formatCallTime(elapsedMs) : "");
-  const head = h_flex().id(`agent-${it.id}`).relative().overflow_hidden().h(36).pl(5).pr(10).gap(8).items_center().cursor_pointer()
-    .hover((s) => s.bg(alpha(hoverBg, 0.65))).on_click((_e, cx) => c.toggle(`kids:${it.id}`, cx))
+  const colors = callChipTheme(t);
+  const wash = callChipWash(it.id, it.status, it.ts, c, colors);
+  const timeText = callChipTimeText(running, it.ts, it.durationMs, c);
+
+  const chipRow = h_flex().id(`agent-${it.id}`).relative().overflow_hidden().h(34).max_w_full().pl(4).pr(10).gap(6).items_center()
+    .rounded(10).border_1().border_color(callChipOuterBorder(it.status, colors)).bg(colors.surfaceBg).shadow_sm().cursor_pointer()
+    .hover((s) => s.bg(alpha(colors.hoverBg, 0.65))).on_click((_e, cx) => c.toggle(`kids:${it.id}`, cx))
     .when(Boolean(wash), (e) => e.child(wash))
     .child(callChipBadge(it.status, "bot", t))
     .child(div().flex_none().text_size(12.5).font_medium().text_color(t.foreground).child("Agent"))
-    .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(d.description || it.title || it.name))
+    .child(div().min_w(0).truncate().text_size(12).text_color(t.muted).child(d.description || it.title || it.name))
     .when(Boolean(d.agentType), (e) => e.child(chip(d.agentType, t.muted, t)))
     .child(div().flex_none().text_size(11).text_color(t.dim).child(plural(kids.length, "step")))
     .when(Boolean(timeText), (e) => e.child(div().flex_none().font_family(c.mono).text_size(11).text_color(running ? t.muted : t.dim).child(timeText)))
-    .when(running, (e) => e.child(spinner(11, working)))
-    .child(icon(open ? "chevron-down" : "chevron-right", 11).flex_none().text_color(t.dim).opacity(0.6));
+    .when(running, (e) => e.child(spinner(11, colors.working)))
+    .child(icon(open ? "chevron-down" : "chevron-right", 11).flex_none().text_color(t.dim).opacity(0.65));
+
+  const rail = v_flex().ml(16).pl(12).pt(4).pb(2).gap(2).border_l_1().border_color(alpha(colors.borderCol, 0.65));
   let body = null;
   if (open && kids.length) {
-    body = v_flex().border_t_1().border_color(c.line ?? borderCol).pl(12).pr(8).py(8).gap(6)
-      .children(kids.map((k) => (k.kind === "tool" ? tool(k, c) : k.kind === "thinking" ? thinking(k, c)
-        : k.kind === "assistant" ? div().px(2).text_size(13.5).line_height("20px").child(blocks(k, c)) : item(k, c))));
+    body = rail.children(kids.map((k) => (k.kind === "tool" ? tool(k, c) : k.kind === "thinking" ? thinking(k, c)
+      : k.kind === "assistant" ? div().px(2).text_size(13.5).line_height("20px").child(blocks(k, c)) : item(k, c))));
   } else if (live.length) {
-    body = v_flex().border_t_1().border_color(c.line ?? borderCol).px(10).py(6).gap(4).children(live.map((k) => liveRow(k, c)));
+    body = rail.children(live.map((k) => liveRow(k, c)));
   }
-  const outerBorder = it.status === "error" ? alpha(danger, 0.45) : running ? alpha(working, 0.35) : alpha(borderCol, 0.9);
-  return v_flex().rounded(12).overflow_hidden().border_1().border_color(outerBorder).bg(surfaceBg).shadow_sm()
-    .child(head).children(body ? [body] : []);
+  return v_flex()
+    .child(h_flex().max_w_full().child(chipRow))
+    .children(body ? [body] : []);
 }
 
 // A step at work inside a folded agent card: a tool's title, or a thinking's seconds.
