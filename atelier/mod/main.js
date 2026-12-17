@@ -19,7 +19,7 @@ const STRIP = 36;
 const INIT_REF = "shell-init"; // the jsAsync that hands the token to the shell
 const MODE_REF = "shell-mode"; // the jsAsync that tells the shell its view
 const AGENT_REF = "shell-agent"; // the jsAsync that tells the shell the picked agent (T12)
-const DIALOGS = ["herdr-browser.dialog", "atelier.dialog"];
+const DIALOGS = ["herdr-browser.dialog", "atelier.dialog", "usage-limits.open"];
 const CLOSED = "panel.closed";
 const MAX_RECENT = 8;
 
@@ -49,6 +49,7 @@ export function formatAtelierStage(items, canvasPath) {
     let kind = "Markup";
     if (a.kind === "rec") kind = `Recording (${a.seconds ?? "?"}s, ${a.frames ?? "?"} frames)`;
     else if (a.kind === "el") kind = "Element";
+    else if (a.kind === "board") kind = "Board";
     lines.push(`${i + 1}. ${kind}${a.board ? ` on ${a.board}` : ""}`);
     const anchors = (Array.isArray(a.anchors) ? a.anchors : []).map((x) => (x?.label ? `${x.id} (${x.label})` : x?.id)).filter(Boolean);
     if (anchors.length) lines.push(`   anchors: ${anchors.join(", ")}`);
@@ -95,6 +96,8 @@ export default class Atelier extends View {
     this.rendered = false;
     this.checks = 0;
     this.hidingLogged = new Set(); // overlay names already logged as hiding the page
+    this.lastDialogOpen = false;
+    this.chatModInstalled = false;
     this.mode = N.initialMode(null, null);
     // Nothing starts until this copy is drawn (a reload or a restart can come with the panel closed). A popped-out
     // window is on screen without it, so a reload during one reconnects.
@@ -112,8 +115,10 @@ export default class Atelier extends View {
     });
     if (checking()) return;
     cx.spawn(async (cx) => {
+      this.chatModInstalled = Boolean(await readText(`${appHome()}/mods/chat/mod.json`));
       this.settings = { recent: [], ...(await readSettings().catch(() => ({}))) };
       this.publishTitles();
+      this.tellAgent();
       cx.notify();
       this.run(cx);
     });
@@ -329,18 +334,29 @@ export default class Atelier extends View {
   // The picked agent, to the shell: its tray says "Goes to <name>", and its address goes into view-state targetSession,
   // which atelier-hook compares with the HC_TERMINAL_ID herdr gives each terminal. Sent when it changes.
   tellAgent(t = this.cur()) {
-    const target = t.canvas ? this.agent.target() : null;
+    if (!t.canvas) return;
+    const all = this.agent.list();
+    const target = this.agent.target();
+    const hasChatMod = Boolean(
+      this.chatModInstalled ||
+      target?.isChat ||
+      all.some((a) => a.isChat) ||
+      Object.keys(shared("herdr-chat.panes") ?? {}).length > 0,
+    );
     const agentObj = target
       ? {
           name: target.name,
           session: target.address,
           isChat: Boolean(target.isChat),
+          hasChatMod,
           ...(target.pane ? { pane: target.pane } : {}),
           ...(target.chat ? { chat: target.chat } : {}),
         }
-      : null;
+      : hasChatMod
+        ? { name: null, session: null, isChat: false, hasChatMod: true }
+        : null;
     const key = JSON.stringify(agentObj);
-    if (!t.canvas || key === t.sentAgent) return;
+    if (key === t.sentAgent) return;
     t.sentAgent = key;
     this.send_({ op: "jsAsync", id: t.id, ref: `${AGENT_REF}:${t.id}`, code: "for (let i = 0; i < 150 && !window.__atelierAgent; i++) await new Promise((r) => setTimeout(r, 100)); return window.__atelierAgent ? (window.__atelierAgent(agent), true) : false", args: { agent: agentObj } });
   }
@@ -349,11 +365,15 @@ export default class Atelier extends View {
     const items = Array.isArray(d?.items) ? d.items.filter((x) => x && typeof x === "object") : [];
     if (!items.length) return;
     const list = this.agent.list();
-    const target =
+    const picked =
       list.find((a) => (d.target?.pane && a.pane === d.target.pane) || (d.target?.session && a.address === d.target.session)) ??
       this.agent.target();
+    const fallbackChat = d?.preferChat
+      ? (list.find((a) => a.isChat && a.focused) ?? list.find((a) => a.isChat) ?? null)
+      : null;
+    const target = picked?.isChat ? picked : fallbackChat ?? picked;
     if (!target?.isChat) {
-      this.flash(target ? `${target.name} will get these on your next prompt` : "Pick a chat in the strip first", cx);
+      this.flash(target ? `${target.name} will get these on your next prompt` : "Open or pick a chat in the strip first", cx);
       return;
     }
     const tab = this.getTab(tabId);
@@ -362,8 +382,10 @@ export default class Atelier extends View {
     const now = Date.now();
     const pending = (Array.isArray(prev) ? prev : prev && typeof prev === "object" ? [prev] : [])
       .filter((x) => x && typeof x === "object" && !x.consumed && (!x.at || now - x.at < 10 * 60 * 1000));
+    const singleEl = items.length === 1 && items[0].kind === "el" ? items[0] : null;
     const board = items.find((a) => typeof a?.board === "string" && a.board)?.board || (tab?.canvas?.path ? canvasName(tab.canvas.path) : "");
-    const title = board ? (items.length > 1 ? `${board} (${items.length})` : board) : `${items.length} canvas ${items.length === 1 ? "item" : "items"}`;
+    const title = singleEl?.name || singleEl?.anchors?.[0]?.label || (board ? (items.length > 1 ? `${board} (${items.length})` : board) : `${items.length} canvas ${items.length === 1 ? "item" : "items"}`);
+    const shouldFocus = d.focus !== false;
     setShared("herdr-chat.stage", [
       ...pending.slice(-15),
       {
@@ -375,12 +397,12 @@ export default class Atelier extends View {
         subtitle: "Atelier canvas",
         text,
         images,
-        focus: true,
+        focus: shouldFocus,
         at: now,
       },
     ]);
-    run("pane.focus", { pane: target.pane });
-    this.flash(`Sent to ${target.name}`, cx);
+    if (shouldFocus) run("pane.focus", { pane: target.pane });
+    this.flash(`Added to ${target.name}`, cx);
     const ids = items.map((x) => x?.id).filter((id) => typeof id === "string" && id.length > 0);
     const canvasId = typeof d.canvas === "string" && d.canvas ? d.canvas : tab?.canvas?.id;
     if (ids.length && canvasId) {
@@ -561,6 +583,14 @@ export default class Atelier extends View {
   // herdr draws its own dialogs, popups and menus under the native view: ask which overlays are open, off the UI
   // thread (exec), and hide or show the page as soon as that changes, not at the next tick.
   pollOverlays(cx) {
+    if (!this.stopped && this.sock) {
+      const dialogOpen = DIALOGS.some((k) => N.dialogOpen(shared(k)));
+      if (dialogOpen !== this.lastDialogOpen) {
+        this.lastDialogOpen = dialogOpen;
+        this.place();
+        cx.notify();
+      }
+    }
     const now = Date.now();
     const fast = Boolean(this.cur().canvas && this.lastPlace?.shown && !this.mode.popped);
     // A hidden panel asks nothing: each ask runs a process.

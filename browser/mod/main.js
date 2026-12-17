@@ -10,7 +10,7 @@ import { readFile, exists } from "fs/promises";
 
 const BAR = 36;
 const CHROME = BAR;
-const DIALOG = "herdr-browser.dialog"; // set by the import dialog while it is open (see browser-import)
+const DIALOGS = ["herdr-browser.dialog", "usage-limits.open"]; // set while an overlay over the page is open
 // Set by the side panel's header (panel-header) when the person hides the panel. A hidden copy stays alive and gets no close(), so this is
 // what ends the helper (every tab, agents’ too); drawing again, or an agent’s next tool call, starts it.
 const CLOSED = "panel.closed";
@@ -120,9 +120,20 @@ export default class Browser extends View {
     if (checking()) return;
     cx.timer.every(3000, (cx) => this.watchKeys(cx));
     cx.timer.every(250, (cx) => this.nativeTick(cx));
-    // A hidden copy doesn't draw, so only a timer sees the panel switch away: hide the page within a frame, not at the
+    // A hidden copy doesn't draw (or an overlay opened above the native view): hide the page within a frame, not at the
     // next ticks (until then it stayed over the new panel). Nothing to do while the page is hidden.
-    cx.timer.every(16, () => { if (this.shown && panelLeft()) { this.nraw({ op: "hide" }); this.shown = false; this.lastRect = ""; this.rendered = false; } });
+    cx.timer.every(16, () => {
+      if (this.shown && (panelLeft() || this.dialogOpen())) {
+        this.nraw({ op: "hide" }); this.shown = false; this.lastRect = ""; this.rendered = false;
+      }
+    });
+    cx.timer.every(50, (cx) => {
+      const open = this.dialogOpen();
+      if (open !== this.lastDialogOpen) {
+        this.lastDialogOpen = open;
+        if (!open && !this.stopped && this.nsock && panelOpen()) { this.nativeSync(); cx.notify(); }
+      }
+    });
     cx.spawn(async (cx) => {
       for (;;) { if ((await nextCommand()) === "focus") this.handle.focus(); cx.notify(); }
     });
@@ -494,8 +505,10 @@ export default class Browser extends View {
   // The page window sits above Herdr, so a Herdr dialog over the page area would be hidden behind it.
   dialogOpen() {
     if (this.covered) return true;
-    const v = shared(DIALOG);
-    return typeof v === "string" && v !== "closed" && Date.now() - Number(v) < 30 * 60 * 1000;
+    return DIALOGS.some((k) => {
+      const v = shared(k);
+      return typeof v === "string" && v !== "closed" && Date.now() - Number(v) < 30 * 60 * 1000;
+    });
   }
 
   // Herdr's own overlays (palette, Settings, menus) set no dialog key and no mod API lists them: ask the app while

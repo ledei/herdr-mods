@@ -10,14 +10,16 @@ import { own } from './scope.js';
 const ICON = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 10 5-10 5L2 7z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>';
 const CHEV = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>';
 const PLUS = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>';
+const CLOSE = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>';
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
 const stem = (f) => String(f || '').replace(/\.dc\.html$/, '');
 const OPEN_DEPTH = 2; // levels shown open at first; deeper ones open on demand or around the selection
 
 /** layer: the canvas layer (hover outline); boards: createBoards(); page(): the page shown; select({board, element, add}): main's;
  *  addToContext(board, id, label): the row's "+". */
-export function createLayers({ layer, canvas, boards, page, select, addToContext }) {
-  let board = null, tree = [], selected = null, picked = new Set(), loading = 0, timer = 0; // selected: the latest of picked
+export function createLayers({ layer, canvas, boards, page, select, addToContext, onClose = () => {} }) {
+  let board = null, tree = [], loadedBoard = null, selected = null, picked = new Set(), loading = 0, timer = 0; // selected: the latest of picked
+  let wantedOpen = false, chatMode = false;
   const open = new Set(), shut = new Set(); // ids the user opened or closed
   const panel = own(el('aside', 'lpanel'));
   panel.setAttribute('aria-label', 'Layers');
@@ -25,20 +27,24 @@ export function createLayers({ layer, canvas, boards, page, select, addToContext
   const head = el('div', 'lhead');
   head.innerHTML = `${ICON}<span>Layers</span>`;
   const name = el('span', 'tag lboard');
-  head.append(name);
+  const closeBtn = el('button', 'pclose');
+  closeBtn.type = 'button';
+  closeBtn.innerHTML = CLOSE;
+  closeBtn.setAttribute('aria-label', 'Close Layers');
+  closeBtn.onclick = () => { wantedOpen = false; syncVisibility(); onClose(); };
+  head.append(name, closeBtn);
   const list = el('div', 'llist');
   list.setAttribute('role', 'tree');
   const msg = el('div', 'lmsg');
   msg.setAttribute('role', 'alert');
   panel.append(head, list, msg);
-  const fold = own(el('button', 'ghost lfold'));
-  fold.type = 'button';
-  fold.innerHTML = `${ICON}<span>Layers</span>`;
-  fold.setAttribute('aria-expanded', 'false');
-  fold.hidden = true;
-  fold.onclick = () => fold.setAttribute('aria-expanded', String(document.documentElement.classList.toggle('lopen')));
-  document.body.append(panel, fold);
+  document.body.append(panel);
   const marks = el('div', 'marks lmarks');
+
+  function syncVisibility() {
+    panel.hidden = !(wantedOpen && board);
+    if (panel.hidden) hover(null);
+  }
 
   // ---------- hover outline ----------
   function hover(n) {
@@ -73,8 +79,8 @@ export function createLayers({ layer, canvas, boards, page, select, addToContext
     const add = el('button', 'ladd');
     add.type = 'button';
     add.innerHTML = PLUS;
-    add.title = 'Add to context';
-    add.setAttribute('aria-label', `Add ${n.label || n.tag} to context`);
+    add.title = chatMode ? 'Add to chat' : 'Add to context';
+    add.setAttribute('aria-label', `Add ${n.label || n.tag} to ${chatMode ? 'chat' : 'context'}`);
     add.onclick = (e) => { e.stopPropagation(); addToContext?.(board, n.id, n.label || n.tag); };
     r.append(t, el('span', 'lname', n.label || n.tag), el('span', 'tag', `${n.tag}${n.more ? ` +${n.more}` : ''}`), add);
     r.onpointerenter = () => hover(n);
@@ -116,6 +122,7 @@ export function createLayers({ layer, canvas, boards, page, select, addToContext
     try {
       const r = await api.json('GET', `/__agent/tree?canvas=${encodeURIComponent(canvas)}&board=${encodeURIComponent(want)}&depth=12`);
       if (n !== loading || want !== board) return;
+      loadedBoard = want;
       tree = Array.isArray(r.tree) ? r.tree : [];
       msg.textContent = tree.length ? '' : 'This board has no layers yet.';
       render();
@@ -135,18 +142,42 @@ export function createLayers({ layer, canvas, boards, page, select, addToContext
   }
 
   return {
-    /** The selected board and elements (main's select()): the panel shows that board's tree, every selected row marked;
-     *  id: the latest, whose path stays open. */
+    /** Records the selected board and elements without forcing the drawer open; renders/loads if currently open. */
     show(file, id = null, ids = id ? [id] : []) {
       selected = id; picked = new Set(ids);
-      panel.hidden = fold.hidden = !file;
-      if (!file) { board = null; tree = []; hover(null); document.documentElement.classList.remove('lopen'); fold.setAttribute('aria-expanded', 'false'); return; }
-      if (file !== board) { board = file; tree = []; open.clear(); shut.clear(); msg.textContent = ''; name.textContent = stem(file); list.replaceChildren(); load(); }
-      else render();
+      if (!file) {
+        board = null; loadedBoard = null; tree = []; wantedOpen = false;
+        syncVisibility();
+        return;
+      }
+      if (file !== board) {
+        board = file; loadedBoard = null; tree = []; open.clear(); shut.clear(); msg.textContent = '';
+        name.textContent = stem(file); list.replaceChildren();
+      }
+      syncVisibility();
+      if (wantedOpen) {
+        if (loadedBoard !== board) load();
+        else render();
+      }
+    },
+    setOpen(on) {
+      wantedOpen = Boolean(on) && Boolean(board);
+      syncVisibility();
+      if (wantedOpen) {
+        if (loadedBoard !== board) load();
+        else render();
+      }
+    },
+    isOpen: () => wantedOpen && Boolean(board),
+    setChatMode(on) {
+      chatMode = Boolean(on);
+      if (wantedOpen && board && tree.length) render();
     },
     /** After the board's file changed or it went live: the tree again (bboxes and ids may have moved). */
     refresh(file) {
       if (file !== board) return;
+      loadedBoard = null;
+      if (!wantedOpen) return;
       clearTimeout(timer);
       timer = setTimeout(load, 150);
     },

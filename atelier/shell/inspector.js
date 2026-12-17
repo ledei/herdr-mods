@@ -8,6 +8,8 @@ import { own } from './scope.js';
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
 const HEX = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
 const long = (h) => (h.length === 4 ? '#' + [...h.slice(1)].map((c) => c + c).join('') : h).toLowerCase();
+const CLOSE = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>';
+const CHAT_ADD = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h9"/><path d="M16 5h6"/><path d="M19 2v6"/></svg>';
 // [section, [label, style property, kind, placeholder from the rendered box]]
 const FIELDS = [
   ['Position', [['Margin', 'margin'], ['Padding', 'padding']]],
@@ -16,8 +18,9 @@ const FIELDS = [
 ];
 
 /** canvas: the canvas id. show({board, id, label, bbox}) or show(null); refresh(file) after a file change. */
-export function createInspector({ canvas }) {
-  let cur = null, data = null, n = 0, timer = 0;
+export function createInspector({ canvas, onClose = () => {}, onAddToChat = null }) {
+  let cur = null, data = null, loadedId = null, n = 0, timer = 0;
+  let wantedOpen = false, chatMode = false;
   const panel = own(el('aside', 'ipanel'));
   panel.setAttribute('aria-label', 'Inspector');
   panel.hidden = true;
@@ -25,10 +28,11 @@ export function createInspector({ canvas }) {
 
   async function load() {
     const want = cur, k = ++n;
-    if (!want) return;
+    if (!want || !wantedOpen) return;
     try {
       const d = await api.json('GET', `/__atelier/element?canvas=${encodeURIComponent(canvas)}&id=${encodeURIComponent(want.id)}`);
       if (k !== n || want !== cur) return;
+      loadedId = want.id;
       data = d;
       // A field being typed in keeps what is typed (a hot swap re-reads the element); the next change uses the new sha.
       if (!document.activeElement?.matches?.('.ipanel .ifield')) render();
@@ -100,11 +104,26 @@ export function createInspector({ canvas }) {
   }
 
   function render(error) {
-    panel.hidden = !cur;
-    if (!cur) return panel.replaceChildren();
+    panel.hidden = !(wantedOpen && cur);
+    if (panel.hidden) return panel.replaceChildren();
     const head = el('div', 'ihead');
     head.append(el('span', 'iname', cur.label || data?.tag || ''), el('span', 'tag', data ? `${data.tag} · #${data.tid}` : ''));
-    if (!data) { panel.replaceChildren(head, el('div', 'inote pad err', error || '')); return; }
+    if (chatMode && onAddToChat) {
+      const addBtn = el('button', 'pclose');
+      addBtn.type = 'button';
+      addBtn.innerHTML = CHAT_ADD;
+      addBtn.title = 'Add to chat';
+      addBtn.setAttribute('aria-label', 'Add selection to chat');
+      addBtn.onclick = () => onAddToChat(cur);
+      head.append(addBtn);
+    }
+    const closeBtn = el('button', 'pclose');
+    closeBtn.type = 'button';
+    closeBtn.innerHTML = CLOSE;
+    closeBtn.setAttribute('aria-label', 'Close Inspector');
+    closeBtn.onclick = () => { wantedOpen = false; render(); onClose(); };
+    head.append(closeBtn);
+    if (!data) { panel.replaceChildren(head, el('div', 'inote pad err', error || 'Loading…')); return; }
     const parts = [head];
     if (data.text !== null) {
       const sec = el('div', 'isec'), note = noteFor('Text');
@@ -130,10 +149,24 @@ export function createInspector({ canvas }) {
     show(s) {
       const same = s && cur && s.id === cur.id && s.board === cur.board;
       cur = s && s.id ? s : null;
-      if (!same) { data = null; errors.clear(); render(); load(); } else if (s.bbox) cur = { ...cur, bbox: s.bbox };
+      if (!cur) wantedOpen = false;
+      if (!same) { data = null; loadedId = null; errors.clear(); render(); if (wantedOpen && cur) load(); }
+      else if (s.bbox) cur = { ...cur, bbox: s.bbox };
+    },
+    setOpen(on) {
+      wantedOpen = Boolean(on) && Boolean(cur);
+      render();
+      if (wantedOpen && cur && loadedId !== cur.id) load();
+    },
+    isOpen: () => wantedOpen && Boolean(cur),
+    setChatMode(on) {
+      chatMode = Boolean(on);
+      if (wantedOpen && cur) render();
     },
     refresh(file) {
       if (!cur || cur.board !== file) return;
+      loadedId = null;
+      if (!wantedOpen) return;
       clearTimeout(timer);
       timer = setTimeout(load, 150);
     },

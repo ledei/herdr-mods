@@ -4,16 +4,24 @@ import * as api from './api.js';
 import { createCamera } from './camera.js';
 import { createBoards } from './boards.js';
 import { createComments } from './comments.js';
-import { createScope } from './scope.js';
+import { createScope, boardAt, dragRect } from './scope.js';
 import { createLayers } from './layers.js';
 import { createInspector } from './inspector.js';
 import { init as initTweaks } from './tweaks.js';
 import { init as initVariants } from './variants.js';
 import { init as initCapture } from './capture.js';
+import { createWarmTooltips } from './tooltip.js';
 
 const $ = (id) => document.getElementById(id);
 const view = $('view'), layer = $('layer');
 const RUNNER = window.webkit?.messageHandlers?.atelierShell ? 'live-webkit' : 'live-chrome';
+const CHAT_ICON = '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h9"/><path d="M16 5h6"/><path d="M19 2v6"/>';
+const COMMENT_ICON = '<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/>';
+const SLOT_KEY = 'atelier.commentSlot';
+const tooltips = createWarmTooltips();
+tooltips.attach($('toolbar'));
+tooltips.attach($('pages'));
+tooltips.attach($('zoom'));
 const setState = (state, title, sub = '') => {
   document.body.dataset.state = state;
   if (title !== undefined) $('state').querySelector('.title').textContent = title;
@@ -28,6 +36,11 @@ let page; // undefined until the first page is shown; null on a canvas without p
 const cams = new Map(); // page → camera, so a page comes back where it was left
 const sel = { boards: new Set(), ids: [], labels: new Map(), els: new Map(), el: null }; // els: id → {board, id, bbox, …} each outlined; el: the latest
 let tool = 'select';
+let hasChatMod = false;
+let commentSlotPref = (() => { try { const v = localStorage.getItem(SLOT_KEY); return v === 'annotate' || v === 'comment' || v === 'off' ? v : null; } catch { return null; } })();
+const effectiveSlot = () => (hasChatMod ? (commentSlotPref || 'annotate') : 'comment');
+let activeDrawer = null; // 'layers' | 'inspector' | null
+let moreOpen = false;
 
 // ---------- view-state: at most one PUT per 600 ms, and only when it changed ----------
 let viewTimer = 0, viewLast = 0, viewSent = '';
@@ -82,8 +95,15 @@ function select({ board = null, element = null, add = false } = {}) {
   sel.boards = new Set(board ? [board] : []);
   sel.el = sel.els.get(sel.ids.at(-1)) ?? null;
   outline();
-  layers?.show(board, sel.el?.id ?? null, sel.ids); inspector?.show(sel.el ? { ...sel.el } : null);
+  if (!board) activeDrawer = null;
+  if (!sel.el && inspector?.isOpen()) {
+    inspector.setOpen(false);
+    if (activeDrawer === 'inspector') activeDrawer = null;
+  }
+  layers?.show(board, sel.el?.id ?? null, sel.ids);
+  inspector?.show(sel.el ? { ...sel.el } : null);
   errorCard(board && boards.get(board));
+  syncToolbar();
   boards.budget(keep);
   tweaks?.retarget(); playCheck();
   queueView();
@@ -168,9 +188,26 @@ function saveMove(file, to, from) {
       reloadCanvas().catch(() => {});
     });
 }
+function annotateDown(e) {
+  const hit = boardAt(e, boards, camera);
+  if (!hit) return false;
+  dragRect(e, hit, { layer, camera }, async ({ b, rect, x, y }) => {
+    if (rect) { capture?.snapRegion(b, rect); return; }
+    const at = await boards.ask(b, 'at', { x, y }, { pin: !(b.frame && b.booted), ms: 10000 }).catch(() => null);
+    if (at) {
+      select({ board: b.file, element: at, add: e.metaKey || e.shiftKey });
+      capture?.addElement(b.file, at.id, at.label, { direct: true });
+    } else {
+      select({ board: b.file });
+      capture?.addSelection({ board: b.file });
+    }
+  });
+  return true;
+}
 view.addEventListener('pointerdown', (e) => {
+  if (moreOpen) setMoreOpen(false);
   if ((e.button !== 0 && e.button !== 1) || full) return; // Play full screen: the gutter holds the board
-  if (e.button === 0 && (tool === 'comment' ? comments.down(e) : tool === 'area' && scope.down(e))) return; // a pin, an area
+  if (e.button === 0 && (tool === 'comment' ? comments.down(e) : tool === 'area' ? scope.down(e) : tool === 'annotate' && annotateDown(e))) return; // a pin, an area, or annotate-to-chat
   drag = { x: e.clientX, y: e.clientY, moved: false, id: e.pointerId };
   if (e.button === 0 && tool === 'select' && boards) {
     const top = hits(e).all.find((n) => n.classList?.contains('lbl') || n.classList?.contains('board')); // what is seen on top
@@ -214,25 +251,153 @@ function dropDrag() {
 view.addEventListener('pointercancel', dropDrag);
 document.addEventListener('contextmenu', (e) => e.preventDefault()); // no WebKit Back/Reload menu in the canvas
 
-// ---------- toolbar, pages, zoom, keys ----------
+// ---------- toolbar, drawers, pages, zoom, keys ----------
+function stageCurrentSelection() {
+  const board = sel.el?.board || [...sel.boards][0];
+  if (!board) return false;
+  capture?.addSelection({ board, elements: [...sel.els.values()] });
+  return true;
+}
+function closeDrawers() {
+  activeDrawer = null;
+  layers?.setOpen(false);
+  inspector?.setOpen(false);
+}
+function toggleDrawer(name, keepOther = false) {
+  if (tool === 'none' || !sel.boards.size) return;
+  if (name === 'inspector' && !sel.el) return;
+  const target = name === 'layers' ? layers : inspector;
+  const other = name === 'layers' ? inspector : layers;
+  if (!target) return;
+  const next = !target.isOpen();
+  if (next) {
+    if (tool === 'comment') setTool('select');
+    variants?.closePanel();
+    if (!keepOther) other?.setOpen(false);
+    target.setOpen(true);
+    activeDrawer = name;
+  } else {
+    target.setOpen(false);
+    activeDrawer = other?.isOpen() ? (name === 'layers' ? 'inspector' : 'layers') : null;
+  }
+  syncToolbar();
+}
+function setMoreOpen(on) {
+  const menuEl = $('tb-more'), btn = $('tb-more-btn');
+  moreOpen = Boolean(on);
+  if (!menuEl || !btn) return;
+  menuEl.hidden = !moreOpen;
+  btn.setAttribute('aria-expanded', String(moreOpen));
+  if (moreOpen) {
+    tooltips.hide(true);
+    syncToolbar();
+    const r = btn.getBoundingClientRect();
+    const mw = menuEl.offsetWidth || 216;
+    const left = Math.round(Math.min(Math.max(8, r.right - mw), Math.max(8, innerWidth - mw - 8)));
+    const bottom = Math.round(innerHeight - r.top + 10);
+    menuEl.style.left = `${left}px`;
+    menuEl.style.bottom = `${bottom}px`;
+  }
+}
+function syncToolbar() {
+  const tb = $('toolbar');
+  if (!tb) return;
+  const slot = effectiveSlot();
+  const slotBtn = $('tb-chat-or-comment');
+  if (slotBtn) {
+    slotBtn.hidden = slot === 'off';
+    if (slot === 'annotate') {
+      slotBtn.dataset.tool = 'annotate';
+      const svg = slotBtn.querySelector('svg');
+      if (svg && svg.dataset.kind !== 'annotate') { svg.dataset.kind = 'annotate'; svg.innerHTML = CHAT_ICON; }
+      const tip = sel.boards.size && tool !== 'annotate' ? 'Add selection to chat' : 'Add to chat';
+      slotBtn.setAttribute('aria-label', `${tip} (C)`);
+      tooltips.setTip(slotBtn, tip, 'C');
+    } else if (slot === 'comment') {
+      slotBtn.dataset.tool = 'comment';
+      const svg = slotBtn.querySelector('svg');
+      if (svg && svg.dataset.kind !== 'comment') { svg.dataset.kind = 'comment'; svg.innerHTML = COMMENT_ICON; }
+      slotBtn.setAttribute('aria-label', 'Comment (C)');
+      tooltips.setTip(slotBtn, 'Comment', 'C');
+    }
+  }
+  const ctx = $('tb-ctx');
+  const hasBoard = sel.boards.size > 0 && tool !== 'none';
+  if (ctx) ctx.hidden = !hasBoard;
+  const inspBtn = $('tb-inspector');
+  if (inspBtn) inspBtn.hidden = !sel.el;
+  const sendSelBtn = $('tb-send-sel');
+  if (sendSelBtn) sendSelBtn.hidden = !(hasBoard && hasChatMod);
+  $('tb-layers')?.setAttribute('aria-pressed', String(Boolean(layers?.isOpen())));
+  inspBtn?.setAttribute('aria-pressed', String(Boolean(inspector?.isOpen())));
+  $('tb-markup')?.setAttribute('aria-pressed', String(Boolean(capture?.isPicking())));
+  $('tb-more-btn')?.setAttribute('aria-pressed', String(moreOpen));
+  for (const b of tb.querySelectorAll('[data-tool]')) b.setAttribute('aria-pressed', String(b.dataset.tool === tool));
+  const slotRow = $('tb-slot-row');
+  if (slotRow) {
+    slotRow.hidden = !hasChatMod;
+    for (const r of slotRow.querySelectorAll('[data-slot]')) r.setAttribute('aria-checked', String(r.dataset.slot === slot));
+  }
+  const verDot = $('tb-more')?.querySelector('.tb-dot');
+  if (verDot) verDot.hidden = !variants?.isOpen();
+  badge();
+}
 function setTool(t) {
   tool = t;
   document.body.classList.toggle('select', t === 'select');
-  document.body.classList.toggle('marking', t === 'comment' || t === 'area'); // the shell takes the clicks, as with Select
+  document.body.classList.toggle('marking', t === 'comment' || t === 'area' || t === 'annotate'); // the shell takes the clicks, as with Select
   document.body.classList.toggle('commenting', t === 'comment'); // shell.css: the comments panel has the right side
-  if (rightPanel(t) && versionsOpen()) versionsButton().click(); // one panel on the right: the last asked for
-  for (const b of $('toolbar').querySelectorAll('[data-tool]')) b.setAttribute('aria-pressed', String(b.dataset.tool === t));
+  if (t !== 'select' && capture?.isPicking()) capture.stopPicking();
+  if (rightPanel(t)) {
+    if (variants?.isOpen()) variants.closePanel();
+    closeDrawers();
+  }
   comments?.setTool(t === 'comment');
   modeSwitch();
+  syncToolbar();
   queueView();
 }
 const rightPanel = (t) => t === 'comment' || t === 'none'; // tools with a panel on the right: Comments, Tweaks
-const versionsButton = () => $('toolbar').querySelector('.tool[aria-label="Versions"]');
-const versionsOpen = () => versionsButton()?.getAttribute('aria-pressed') === 'true';
-// Versions opened over the comments panel or in Play: back to Select, so it has the right side.
-$('toolbar').addEventListener('click', (e) => { if (e.target.closest?.('.tool[aria-label="Versions"]') && versionsOpen() && rightPanel(tool)) setTool('select'); });
-// The pressed tool again: Select turns off (Play), Comment and Area go back to Select.
-for (const b of $('toolbar').querySelectorAll('[data-tool]')) b.onclick = () => setTool(tool !== b.dataset.tool ? b.dataset.tool : tool === 'select' ? 'none' : 'select');
+$('tb-chat-or-comment').onclick = () => {
+  if (effectiveSlot() === 'annotate') {
+    if (tool !== 'annotate' && sel.boards.size) { stageCurrentSelection(); return; }
+    setTool(tool === 'annotate' ? 'select' : 'annotate');
+    return;
+  }
+  setTool(tool === 'comment' ? 'select' : 'comment');
+};
+$('toolbar').querySelector('[data-tool="select"]').onclick = () => setTool(tool === 'select' ? 'none' : 'select');
+$('tb-markup').onclick = () => { setMoreOpen(false); capture?.pickRegion(); syncToolbar(); };
+$('tb-more-btn').onclick = (e) => { e.stopPropagation(); setMoreOpen(!moreOpen); };
+$('tb-layers').onclick = (e) => toggleDrawer('layers', e.shiftKey && innerWidth >= 900);
+$('tb-inspector').onclick = (e) => toggleDrawer('inspector', e.shiftKey && innerWidth >= 900);
+$('tb-send-sel').onclick = () => stageCurrentSelection();
+$('tb-more').addEventListener('click', (e) => {
+  const slotBtn = e.target.closest?.('[data-slot]');
+  if (slotBtn) {
+    commentSlotPref = slotBtn.dataset.slot;
+    try { localStorage.setItem(SLOT_KEY, commentSlotPref); } catch {}
+    if (tool === 'annotate' && commentSlotPref !== 'annotate') setTool('select');
+    else if (tool === 'comment' && commentSlotPref === 'off') setTool('select');
+    syncToolbar();
+    return;
+  }
+  const item = e.target.closest?.('[data-more]');
+  if (!item) return;
+  const action = item.dataset.more;
+  setMoreOpen(false);
+  if (action === 'area') setTool(tool === 'area' ? 'select' : 'area');
+  else if (action === 'screenshot') capture?.screenshot();
+  else if (action === 'record') capture?.record();
+  else if (action === 'versions') {
+    if (!variants?.isOpen() && rightPanel(tool)) setTool('select');
+    variants?.togglePanel();
+  } else if (action === 'comments') setTool(tool === 'comment' ? 'select' : 'comment');
+});
+addEventListener('pointerdown', (e) => {
+  if (moreOpen && !$('tb-more')?.contains(e.target) && e.target.closest?.('#tb-more-btn') !== $('tb-more-btn')) setMoreOpen(false);
+}, true);
+addEventListener('blur', () => { if (moreOpen) setMoreOpen(false); });
 // ---------- Design / Play ----------
 // Play is no shell tool at all: clicks, taps and keys go to the boards. Design brings Select back. Each board's name
 // strip has a Play pill (as in Claude Design): its menu plays that board on the canvas or full screen; Stop while it plays.
@@ -317,7 +482,17 @@ $('zoom').onclick = () => fitPage(true);
 // Esc (here or in a board) clears a selection; with none, it goes to the mod (full screen: the chat comes back).
 // An open comment or an unlocked area goes first; a locked scope stays (it has its own unlock button).
 // Play full screen: Esc stops it, back to Design and the view it came from.
-const esc = () => { if (comments?.escape() || scope?.escape()) return; if (full) setTool('select'); else if (sel.boards.size || sel.ids.length) select(); else post({ type: 'esc' }); };
+const esc = () => {
+  if (moreOpen) { setMoreOpen(false); return; }
+  if (capture?.isPicking()) { capture.stopPicking(); syncToolbar(); return; }
+  if (comments?.escape() || scope?.escape()) return;
+  if (variants?.isOpen()) { variants.closePanel(); syncToolbar(); return; }
+  if (layers?.isOpen() || inspector?.isOpen()) { closeDrawers(); syncToolbar(); return; }
+  if (full) { setTool('select'); return; }
+  if (tool !== 'select') { setTool('select'); return; }
+  if (sel.boards.size || sel.ids.length) { select(); return; }
+  post({ type: 'esc' });
+};
 addEventListener('keydown', (e) => {
   if (e.target.closest?.('input, textarea, [contenteditable]')) return;
   if (e.key === 'Escape') return drag?.board?.to ? dropDrag() : esc();
@@ -327,15 +502,31 @@ addEventListener('keydown', (e) => {
     const m = moves.pop(), b = boards.get(m.file);
     // Someone else moved it since: their place stays.
     if (b?.x === m.to.x && b.y === m.to.y && moveBoard(m.file, m.from)) saveMove(m.file, m.from, m.to);
-  } else if ((e.key === 'v' || e.key === 'V') && !e.metaKey && !e.ctrlKey) setTool(tool === 'select' ? 'none' : 'select');
-  else if ((e.key === 'c' || e.key === 'C') && !e.metaKey && !e.ctrlKey) setTool(tool === 'comment' ? 'select' : 'comment');
-  else if (e.key === 'r' && !e.metaKey && !e.ctrlKey) setTool(tool === 'area' ? 'select' : 'area');
+  } else if (e.metaKey || e.ctrlKey || e.altKey) return;
+  else if (e.key === 'v' || e.key === 'V') setTool(tool === 'select' ? 'none' : 'select');
+  else if (e.key === 'C' && e.shiftKey) setTool(tool === 'comment' ? 'select' : 'comment');
+  else if (e.key === 'c' || e.key === 'C') $('tb-chat-or-comment')?.click();
+  else if (e.key === 'r') setTool(tool === 'area' ? 'select' : 'area');
+  else if (e.key === 'R' && e.shiftKey) capture?.record();
+  else if (e.key === 'm' || e.key === 'M') { capture?.pickRegion(); syncToolbar(); }
+  else if (e.key === 's' || e.key === 'S') capture?.screenshot();
+  else if (e.key === 'l' || e.key === 'L') toggleDrawer('layers', e.shiftKey && innerWidth >= 900);
+  else if (e.key === 'i' || e.key === 'I') toggleDrawer('inspector', e.shiftKey && innerWidth >= 900);
   else if (e.key === '!' && e.shiftKey && !full) fitPage(true);
 });
+function placePageInk() {
+  const nav = $('pages'), ink = nav?.querySelector('.page-ink'), cur = nav?.querySelector('[aria-selected="true"]');
+  if (!nav || nav.hidden || !ink || !cur) return;
+  const x = Math.max(0, cur.offsetLeft - 3);
+  ink.style.width = `${cur.offsetWidth}px`;
+  ink.style.transform = `translate3d(${x}px, 0, 0)`;
+}
 function tabs() {
   const nav = $('pages'), pages = summary.pages || [];
   nav.hidden = pages.length < 2;
-  nav.replaceChildren(...pages.map((p) => {
+  let ink = nav.querySelector('.page-ink');
+  if (!ink) { ink = document.createElement('span'); ink.className = 'page-ink'; ink.setAttribute('aria-hidden', 'true'); }
+  nav.replaceChildren(ink, ...pages.map((p) => {
     const t = document.createElement('button');
     t.className = 'ghost'; t.type = 'button'; t.setAttribute('role', 'tab'); t.dataset.page = p.id;
     t.textContent = p.name || p.id;
@@ -343,6 +534,7 @@ function tabs() {
     t.onclick = () => showPage(p.id);
     return t;
   }));
+  requestAnimationFrame(placePageInk);
 }
 
 // ---------- pages ----------
@@ -409,7 +601,7 @@ window.__atelierShot = (ref, r) => { const done = shots.get(ref); shots.delete(r
 // keepTitles: the group frames and variant titles stay, their Keep / New variant bars go (a view shot's canvas
 // content; a board shot drops them all).
 function hideChrome(keepTitles = false) {
-  const hide = [$('toolbar'), $('pages'), $('zoom'), $('errcard'), layer.querySelector('.elsel'), ...document.querySelectorAll(`.marks, .cpanel, .ctoast, .lpanel, .ipanel, .lfold, .tweaks, ${keepTitles ? '.vbar, ' : '.vmarks, '}.vpanel, .cap-tray, .cap-toast`)].filter(Boolean);
+  const hide = [$('toolbar'), $('tb-more'), $('pages'), $('zoom'), $('errcard'), layer.querySelector('.elsel'), ...document.querySelectorAll(`.wt-shell, .marks, .cpanel, .ctoast, .lpanel, .ipanel, .tweaks, ${keepTitles ? '.vbar, ' : '.vmarks, '}.vpanel, .cap-tray, .cap-toast`)].filter(Boolean);
   for (const n of hide) n.style.visibility = 'hidden';
   return hide;
 }
@@ -559,13 +751,34 @@ async function main() {
     onChange: (kind) => { if (kind === 'tool') setTool('comment'); else { badge(); queueView(); } } });
   scope = createScope({ layer, canvas: canvas.id, boards, camera, page: shown, onChange: queueView,
     selection: () => (sel.el ? { kind: 'element', board: sel.el.board, id: sel.el.id, bbox: sel.el.bbox, label: sel.labels.get(sel.el.id) } : sel.boards.size ? { kind: 'board', board: [...sel.boards][0] } : null) });
-  layers = createLayers({ layer, canvas: canvas.id, boards, page: shown, select, addToContext: (board, id, label) => capture?.addElement(board, id, label) });
-  inspector = createInspector({ canvas: canvas.id });
+  layers = createLayers({
+    layer, canvas: canvas.id, boards, page: shown, select,
+    addToContext: (board, id, label) => capture?.addElement(board, id, label, { direct: true }),
+    onClose: () => { if (activeDrawer === 'layers') activeDrawer = inspector?.isOpen() ? 'inspector' : null; syncToolbar(); },
+  });
+  inspector = createInspector({
+    canvas: canvas.id,
+    onClose: () => { if (activeDrawer === 'inspector') activeDrawer = layers?.isOpen() ? 'layers' : null; syncToolbar(); },
+    onAddToChat: (c) => capture?.addElement(c.board, c.id, c.label || '', { direct: true }),
+  });
   tweaks = initTweaks({ api, boards, canvas: canvas.id, target: playTarget, onChange: queueView });
-  variants = initVariants({ layer, canvas: canvas.id, boardsUrl: canvas.boards, boards, camera, page: shown, showPage,
-    selected: () => (sel.boards.size === 1 ? [...sel.boards][0] : null), select: (file) => select({ board: file }), tell: post });
-  capture = initCapture({ api, boards, camera, layer, canvas: canvas.id, post, onChange: queueView,
-    selection: () => (sel.boards.size ? { board: [...sel.boards][0] } : null) });
+  variants = initVariants({
+    layer, canvas: canvas.id, boardsUrl: canvas.boards, boards, camera, page: shown, showPage,
+    selected: () => (sel.boards.size === 1 ? [...sel.boards][0] : null), select: (file) => select({ board: file }), tell: post,
+    onPanelChange: (open) => { if (open) closeDrawers(); syncToolbar(); },
+  });
+  capture = initCapture({
+    api, boards, camera, layer, canvas: canvas.id, post, onChange: queueView,
+    selection: () => (sel.boards.size ? { board: [...sel.boards][0] } : null),
+    onAgentChange: (a) => {
+      hasChatMod = Boolean(a?.hasChatMod || a?.isChat);
+      layers?.setChatMode(hasChatMod);
+      inspector?.setChatMode(hasChatMod);
+      if (!hasChatMod && tool === 'annotate') setTool('select');
+      syncToolbar();
+    },
+    onPickChange: () => syncToolbar(),
+  });
   await scope.restore(); // before the first view-state write, which would drop it
   boards.setBoards(summary.boards);
   const focus = api.params.board && boards.get(api.params.board);
@@ -575,13 +788,16 @@ async function main() {
   comments.reload();
   if (boards.painted()) ready();
   setTimeout(ready, 4000); // never hide the canvas behind the spinner for long
-  addEventListener('resize', () => { if (full) fitSolo(); boards.budget(keep); queueView(); });
+  addEventListener('resize', () => { if (full) fitSolo(); if (moreOpen) setMoreOpen(false); requestAnimationFrame(placePageInk); boards.budget(keep); queueView(); });
 }
 // The Comment tool's open count.
 function badge() {
-  const n = comments.openCount(), k = $('toolbar').querySelector('[data-tool="comment"] .count');
-  k.textContent = n > 99 ? '99+' : String(n);
-  k.hidden = n === 0;
+  const n = comments?.openCount() ?? 0;
+  const k = $('tb-chat-or-comment')?.querySelector('.count');
+  const m = $('tb-more')?.querySelector('.tb-badge');
+  const label = n > 99 ? '99+' : String(n);
+  if (k) { k.textContent = label; k.hidden = n === 0 || effectiveSlot() !== 'comment'; }
+  if (m) { m.textContent = label; m.hidden = n === 0 || effectiveSlot() === 'comment'; }
 }
 function ready() {
   if (document.body.dataset.state !== 'starting') return;

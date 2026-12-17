@@ -145,6 +145,7 @@ const { default: Browser } = await import("../../browser/mod/main.js");
 const { default: IosSim } = await import("../../ios-sim/mod/main.js");
 const { setup: setupAtelierAgent } = await import("../../atelier/mod/agent.js");
 const { default: Atelier, formatAtelierStage } = await import("../../atelier/mod/main.js");
+const N = await import("../../atelier/mod/native.js");
 
 function resetEnv() {
   mockState.shared.clear();
@@ -497,4 +498,84 @@ test("atelier/mod/agent.js & main.js: targets herdr-chat panes, stages tray item
     await new Promise((resolve) => server.close(resolve));
     rmSync(tmpHome, { recursive: true, force: true });
   }
+});
+
+test("usage-limits.open hides Browser, IosSim, and Atelier overlays and restores on closed", () => {
+  resetEnv();
+  const b = new Browser();
+  const sim = new IosSim();
+  sim.sock = {};
+  sim.udid = "u1";
+  sim.attached = { udid: "u1", width: 393, height: 852 };
+  sim.root = { width: 400, height: 800 };
+  sim.stage = { width: 380, height: 700 };
+  sim.z = 1;
+  sim.bar = 46;
+  sim.screenRect = () => ({ x: 100, y: 100, w: 300, h: 600, vw: 1200, vh: 900, r: 20 });
+
+  assert.equal(b.dialogOpen(), false);
+  assert.equal(sim.usageLimitsOpen(), false);
+  assert.equal(sim.visible(), true);
+  assert.ok(N.wanted({ connected: true, rendered: true, place: { shown: true, top: 0, right: 0 }, dialog: N.dialogOpen(mockState.shared.get("usage-limits.open")), popped: false, menu: false, rect: { x: 0, y: 0, w: 500, h: 500 } }));
+
+  mockState.shared.set("usage-limits.open", String(Date.now()));
+  assert.equal(b.dialogOpen(), true);
+  assert.equal(sim.usageLimitsOpen(), true);
+  assert.equal(sim.visible(), false);
+  assert.equal(N.wanted({ connected: true, rendered: true, place: { shown: true, top: 0, right: 0 }, dialog: N.dialogOpen(mockState.shared.get("usage-limits.open")), popped: false, menu: false, rect: { x: 0, y: 0, w: 500, h: 500 } }), null);
+
+  mockState.shared.set("usage-limits.open", "closed");
+  assert.equal(b.dialogOpen(), false);
+  assert.equal(sim.usageLimitsOpen(), false);
+  assert.equal(sim.visible(), true);
+  assert.ok(N.wanted({ connected: true, rendered: true, place: { shown: true, top: 0, right: 0 }, dialog: N.dialogOpen(mockState.shared.get("usage-limits.open")), popped: false, menu: false, rect: { x: 0, y: 0, w: 500, h: 500 } }));
+});
+
+test("atelier/mod/main.js: tellAgent exposes hasChatMod and sendContextToChat honors focus:false & preferChat", () => {
+  resetEnv();
+  mockState.spaces = [{ id: "s1", active: true, tabs: [{ id: "tab1", name: "Chat 1" }, { id: "tab2", name: "Term" }] }];
+  mockState.panes = [
+    { pane: "p-chat", tab: "tab1", mod: "chat", focused: false },
+    { pane: "p-term", tab: "tab2", terminal: "t-raw", focused: true },
+  ];
+  mockState.agents = [
+    { address: "t-raw", space: "s1", status: "idle", focused: true, tab_name: "Term", program: { key: "claude", name: "Claude" } },
+  ];
+  mockState.shared.set("herdr-chat.panes", {
+    "p-chat": { pane: "p-chat", chat: "c-chat", terminal: null, provider: "agy", name: "Antigravity" },
+  });
+
+  const app = new Atelier();
+  const sent = [];
+  app.send_ = (op) => sent.push(op);
+  app.settings = { recent: [] };
+  setupAtelierAgent(app);
+  app.tabs = new Map([["atelier:1", { id: "atelier:1", canvas: { id: "cv-1", path: "/tmp/design-canvas" }, sentAgent: undefined }]]);
+  app.tellAgent(app.getTab("atelier:1"));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].args.agent.hasChatMod, true);
+
+  const cx = {
+    notify() {},
+    timer: { after() { return { cancel() {} }; } },
+    spawn() {},
+  };
+  app.sendContextToChat(
+    {
+      type: "send-context",
+      canvas: "cv-1",
+      target: { session: "t-raw", isChat: false },
+      preferChat: true,
+      focus: false,
+      items: [{ id: "el-1", kind: "el", name: "#18 Hero card", board: "home.dc.html", files: [], anchors: [{ id: "home.dc.html#18", label: "Hero card" }] }],
+    },
+    "atelier:1",
+    cx,
+  );
+  const staged = mockState.shared.get("herdr-chat.stage");
+  assert.equal(staged.length, 1);
+  assert.equal(staged[0].pane, "p-chat");
+  assert.equal(staged[0].focus, false);
+  assert.equal(staged[0].title, "#18 Hero card");
+  assert.deepEqual(mockState.runs, []);
 });

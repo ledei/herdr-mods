@@ -121,9 +121,17 @@ export default class IosSim extends View {
     if (checking()) { this.devices = []; return; }
     cx.spawn(async (cx) => this.connectLoop(cx));
     cx.timer.every(LEASE_MS, (cx) => this.tick(cx));
-    // A hidden copy doesn't draw, so only a timer sees the panel switch away: hide the screen within a frame, not at the
+    // A hidden copy doesn't draw (or an overlay opened above the screen): hide the screen within a frame, not at the
     // next tick (until then it stayed over the new panel).
-    cx.timer.every(16, () => { if (this.shownBefore && !this.wanted()) this.sync(); });
+    cx.timer.every(16, () => { if (this.shownBefore && (!this.wanted() || this.usageLimitsOpen())) this.sync(); });
+    cx.timer.every(50, (cx) => {
+      const ul = this.usageLimitsOpen();
+      if (ul !== this.lastUsageLimitsOpen) {
+        this.lastUsageLimitsOpen = ul;
+        this.sync();
+        cx.notify();
+      }
+    });
     cx.spawn(async () => { // herdr's binary answers `status` for watchOverlays (it may not be on a Dock app's PATH)
       const bin = (await exec("/bin/sh", ["-c", "ps -o comm= -p $PPID"]).catch(() => null))?.stdout?.trim() ?? "";
       this.appBin = bin.startsWith("/") ? bin : null;
@@ -281,10 +289,15 @@ export default class IosSim extends View {
     if (this.visible()) cx.notify(); // draws again only if shown: that is what the next lease checks
   }
 
+  usageLimitsOpen() {
+    const v = shared("usage-limits.open");
+    return typeof v === "string" && v !== "closed" && Date.now() - Number(v) < 30 * 60 * 1000;
+  }
+
   /** Whether the helper's window should be over our screen area now: not while a herdr dialog, popup or menu (the
    *  + menu included) is open, as herdr draws those under it. */
   visible() {
-    return Boolean(this.sock && this.live() && !this.picking && !this.covered && this.wanted() && this.screenRect() && !this.tooWide());
+    return Boolean(this.sock && this.live() && !this.picking && !this.covered && !this.usageLimitsOpen() && this.wanted() && this.screenRect() && !this.tooWide());
   }
 
   // Herdr's own overlays set no shared key and no mod API lists them: ask the app while the screen shows (as the

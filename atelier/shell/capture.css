@@ -7,8 +7,8 @@ body.capturing .board > iframe { pointer-events: none; } /* Mark up: the drag is
 @keyframes cap-pulse { to { opacity: .45; } }
 @media (prefers-reduced-motion: reduce) { .tool.recording .ico { animation: none; } }
 
-/* ---------- the tray: above the toolbar ---------- */
-.cap-tray { position: fixed; left: 50%; bottom: 82px; transform: translateX(-50%); width: min(440px, calc(100vw - 32px)); max-height: calc(100vh - 120px); overflow: auto;
+/* ---------- the tray: above the slim toolbar ---------- */
+.cap-tray { position: fixed; left: 50%; bottom: 68px; transform: translateX(-50%); width: min(440px, calc(100vw - 32px)); max-height: calc(100vh - 120px); overflow: auto;
   display: flex; flex-direction: column; gap: 10px; padding: 12px; background: var(--tb); border: 1px solid var(--tb-line); border-radius: 12px; box-shadow: 0 4px 16px rgba(0, 0, 0, .4); z-index: 7; user-select: text; -webkit-user-select: text; }
 .cap-tray[hidden], .cap-rec[hidden] { display: none; }
 .cap-rec { display: flex; flex-direction: column; gap: 8px; }
@@ -45,13 +45,13 @@ body.capturing .board > iframe { pointer-events: none; } /* Mark up: the drag is
 .cap-bar .sep { width: 1px; height: 28px; background: var(--tb-line); margin: 0 7px; flex: none; }
 .cap-bar .ghost { margin-right: 4px; }
 
-.cap-toast { position: fixed; left: 50%; bottom: 82px; transform: translateX(-50%); max-width: calc(100vw - 32px); padding: 8px 12px; border-radius: 8px; background: var(--tb); border: 1px solid var(--tb-line); box-shadow: 0 4px 16px rgba(0, 0, 0, .4); font-size: 12px; z-index: 8; }
+.cap-toast { position: fixed; left: 50%; bottom: 68px; transform: translateX(-50%); max-width: calc(100vw - 32px); padding: 8px 12px; border-radius: 8px; background: var(--tb); border: 1px solid var(--tb-line); box-shadow: 0 4px 16px rgba(0, 0, 0, .4); font-size: 12px; z-index: 8; }
 .cap-toast[hidden] { display: none; }
 
 @media (max-width: 600px) {
-  .cap-tray { bottom: 68px; width: calc(100vw - 32px); }
-  .cap-bar { height: 48px; padding: 0 5px; }
-  .cap-bar .tool { width: 34px; height: 34px; }
+  .cap-tray { bottom: 60px; width: calc(100vw - 32px); }
+  .cap-bar { height: 42px; padding: 0 5px; }
+  .cap-bar .tool { width: 32px; height: 32px; }
   .cap-bar .sep { margin: 0 3px; }
 }
 .cap-tray.folded .cap-acts .ghost { display: none; }

@@ -1,7 +1,7 @@
 /* The inspector (V2Select's right panel): key-value rows 28 px, fields 26 px on #26272b, the source line at the foot.
    Shares .lpanel's frame (layers.css) as .ipanel. */
-.ipanel { right: 10px; width: 240px; overflow: auto; user-select: text; -webkit-user-select: text; }
-.ihead { height: 36px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 12px; font-weight: 600; border-bottom: 1px solid var(--side-line); }
+.ipanel { right: 10px; width: 244px; overflow: auto; user-select: text; -webkit-user-select: text; }
+.ihead { height: 36px; flex: none; display: flex; align-items: center; gap: 6px; padding: 0 6px 0 12px; font-weight: 600; border-bottom: 1px solid var(--side-line); }
 .iname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .ihead .tag { margin-left: auto; flex: none; }
 .isec { padding: 8px 0; border-bottom: 1px solid var(--side-line); }

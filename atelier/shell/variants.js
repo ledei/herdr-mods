@@ -33,7 +33,7 @@ const at = (x, y, dx = 0, dy = 0) => `left:calc(${x}px + ${dx}px / var(--s));top
 
 /** ctx: layer, canvas (id), boardsUrl, boards, camera, page() (the page shown), showPage(page, focusFile),
  *  selected() (the one selected board's file, or null), select(file), tell(message) (to the herdr panel). */
-export function init({ layer, canvas, boardsUrl, boards, camera, page, showPage, selected, select, tell }) {
+export function init({ layer, canvas, boardsUrl, boards, camera, page, showPage, selected, select, tell, onPanelChange = () => {} }) {
   let groups = [], compare = null, panelFor;
   const frames = new Map(); // key → {node, frame, props?} for prop variants and the compare board
   const marks = el('div', 'vmarks');
@@ -210,9 +210,16 @@ export function init({ layer, canvas, boardsUrl, boards, camera, page, showPage,
   panel.setAttribute('aria-label', 'Versions');
   panel.hidden = true;
   document.body.append(panel);
-  const toggle = button('tool', '', () => { panel.hidden = !panel.hidden; toggle.setAttribute('aria-pressed', String(!panel.hidden)); if (!panel.hidden) renderPanel(); }, HISTORY);
-  toggle.setAttribute('aria-label', 'Versions'); toggle.title = 'Versions'; toggle.setAttribute('aria-pressed', 'false');
-  document.getElementById('toolbar')?.append(toggle);
+  function setPanelOpen(on) {
+    const next = Boolean(on);
+    if (!next === panel.hidden) return;
+    panel.hidden = !next;
+    if (next) renderPanel();
+    onPanelChange(next);
+  }
+  const togglePanel = () => setPanelOpen(panel.hidden);
+  const closePanel = () => setPanelOpen(false);
+  const isOpen = () => !panel.hidden;
   let picked = null, naming = false, noteText = '', copied = null; // copied: the kopia's folder, while its note shows
   function note(t) { noteText = t; const n = panel.querySelector('.vnote'); if (n) n.textContent = t; }
 
@@ -240,6 +247,9 @@ export function init({ layer, canvas, boardsUrl, boards, camera, page, showPage,
       head.append(f);
       setTimeout(() => f.focus());
     } else head.append(button('ghost small', 'Checkpoint', () => { naming = true; renderPanel(); }));
+    const closeBtn = button('pclose', '', () => closePanel(), X);
+    closeBtn.setAttribute('aria-label', 'Close Versions');
+    head.append(closeBtn);
     const rows = list.map((v) => {
       const cp = cps.find((c) => c.files?.[file] === v.ts);
       const r = button(`vrow${v.ts === picked ? ' on' : ''}`, '', () => { picked = v.ts; renderPanel(); }, '<b></b><span></span><i class="dim"></i>');
@@ -305,5 +315,5 @@ export function init({ layer, canvas, boardsUrl, boards, camera, page, showPage,
   }
 
   reload();
-  return { draw, reload, onEvent };
+  return { draw, reload, onEvent, togglePanel, closePanel, isOpen };
 }

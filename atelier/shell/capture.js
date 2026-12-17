@@ -29,21 +29,15 @@ const stem = (f) => f.replace(/\.dc\.html$/, '');
 const tidOf = (id) => /#(\d+)/.exec(id)?.[1];
 const MAX_ATTACH = 8; // view-state keeps 8 context items (server/sidecar.mjs CAPS), and atelier-hook reads no more
 
-/** ctx: {api, boards, camera, layer, canvas (id), selection() → {board, …} | null, post(msg) to the mod, onChange()
- *  (view-state: targetSession, context)}. */
-export function init({ api, boards, camera, layer, canvas, selection, post, onChange = () => {} }) {
-  let agent = null; // {name, session} from the mod
-  let items = []; // the tray: {id, kind: 'shot'|'rec'|'el', name, board, files, anchors, seconds?, frames?, preview?, timeline?}
+/** ctx: {api, boards, camera, layer, canvas (id), selection() → {board, …} | null, post(msg) to the mod, onChange(),
+ *  onAgentChange(), onPickChange()}. */
+export function init({ api, boards, camera, layer, canvas, selection, post, onChange = () => {}, onAgentChange = () => {}, onPickChange = () => {} }) {
+  let agent = null; // {name, session, isChat, hasChatMod} from the mod
+  let items = []; // the tray: {id, kind: 'shot'|'rec'|'el'|'board', name, board, files, anchors, seconds?, frames?, preview?, timeline?}
   const n = { shot: 0, rec: 0 }; // chip names: shot-1.png, rec-1
   let editor = null, picking = false, recording = null;
-  const tb = document.getElementById('toolbar');
-  const tool = (label) => tb?.querySelector(`.tool[aria-label="${label}"]`);
-  const [markBtn, shotBtn, recBtn] = ['Mark up (M)', 'Screenshot (S)', 'Record (⇧R)'].map(tool);
-  for (const [b, title, fn] of [[markBtn, 'Mark up (M): drag over a board', () => pickRegion()], [shotBtn, 'Screenshot (S): the selected board, to mark up', () => screenshot()], [recBtn, 'Record (⇧R): 5 s of the selected board', () => record()]]) {
-    if (!b) continue;
-    b.disabled = false; b.title = title; b.onclick = fn;
-  }
   const boardNow = () => { const s = selection?.(); return (s?.board && boards.get(s.board)) || boards.visible()[0] || null; };
+  const hasChatMod = () => Boolean(agent?.hasChatMod || agent?.isChat);
 
   // ---------- tray ----------
   const tray = own(el('section', 'cap-tray'));
@@ -53,16 +47,41 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
   let playing = false, folded = false;
   const fold = button('cap-fold ghost', '', null, () => { folded = !folded; drawTray(); });
   const acts = el('div', 'cap-acts');
-  const sendBtn = button('prim', 'Send to prompt', 'Send tray items to the chat prompt', () => sendToPrompt());
+  const sendBtn = button('prim', 'Send to chat', 'Send tray items to the chat prompt', () => sendToPrompt());
   sendBtn.hidden = true;
   acts.append(note, button('ghost', 'Clear', null, () => setItems([])), sendBtn);
   tray.append(fold, recView, chips, acts);
   document.body.append(tray);
 
+  function stageDirect(stagedItems, { focus = false } = {}) {
+    if (!stagedItems.length || !hasChatMod()) return false;
+    const chatLabel = agent?.isChat && agent?.name ? agent.name : 'chat';
+    if (!native()) {
+      flash(`Added to ${chatLabel}`);
+      return true;
+    }
+    post({
+      type: 'send-context',
+      canvas,
+      target: agent,
+      preferChat: true,
+      focus,
+      items: stagedItems.map((a) => ({ ...posted(a), name: a.name })),
+    });
+    const label = stagedItems.length === 1 ? stagedItems[0].name : `${stagedItems.length} items`;
+    flash(`Added ${label} to ${chatLabel}`);
+    return true;
+  }
+
   function sendToPrompt() {
-    if (!items.length || !agent) return;
-    if (!native()) return flash(`Goes to ${agent.name} with your next message`);
-    post({ type: 'send-context', canvas, target: agent, items: items.map((a) => ({ ...posted(a), name: a.name })) });
+    if (!items.length) return;
+    if (!hasChatMod() && !agent) return flash('Pick a chat in the strip above');
+    if (hasChatMod()) {
+      if (!native()) return flash(`Goes to ${agent?.name || 'chat'} with your next message`);
+      post({ type: 'send-context', canvas, target: agent, preferChat: true, focus: true, items: items.map((a) => ({ ...posted(a), name: a.name })) });
+      return;
+    }
+    flash(agent?.name ? `${agent.name} gets these with your next prompt` : 'Pick an agent in the strip above');
   }
 
   // What view-state gets: only what the agent reads (no pixels).
@@ -81,7 +100,7 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
     for (const a of items) {
       const c = el('span', 'cap-chip', a.kind === 'shot' ? I.shot : a.kind === 'el' ? I.target : I.rec);
       c.append(a.kind === 'rec' ? `${a.name} · ${a.seconds} s` : a.name);
-      if (a.kind === 'el') c.title = a.anchors[0].id;
+      if (a.kind === 'el' && a.anchors[0]) c.title = a.anchors[0].id;
       c.append(button('cap-x', I.x, `Remove ${a.name}`, () => setItems(items.filter((x) => x !== a))));
       chips.append(c);
     }
@@ -107,21 +126,22 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
       const title = el('div', 'cap-title'); title.textContent = `Recording · ${rec.seconds} s`;
       recView.append(title, img, line);
     }
-    note.textContent = agent ? `Goes to ${agent.name} with your next message` : 'Pick an agent in the strip above';
-    sendBtn.hidden = !items.length || !agent?.isChat;
+    note.textContent = agent?.name ? `Goes to ${agent.name} with your next message` : hasChatMod() ? 'Ready to send to chat' : 'Pick an agent in the strip above';
+    sendBtn.hidden = !items.length || !hasChatMod();
   }
   const say = (e) => `${(e.t / 1000).toFixed(1)} s ${e.type === 'click' ? `tap ${e.text60 || e.tag || ''}` : e.type === 'state' ? `${e.keys.join(', ')} changed` : e.type === 'animation' ? `${e.name} ${e.phase === 'end' ? 'done' : e.phase}` : e.type === 'error' ? 'error' : e.type}`.trim();
   window.__atelierAgent = (a) => {
-    agent = a && typeof a.name === 'string' && typeof a.session === 'string'
+    agent = a && typeof a === 'object' && (typeof a.name === 'string' || a.hasChatMod)
       ? {
-          name: a.name.slice(0, 60),
-          session: a.session.slice(0, 100),
+          name: typeof a.name === 'string' ? a.name.slice(0, 60) : null,
+          session: typeof a.session === 'string' ? a.session.slice(0, 100) : null,
           isChat: Boolean(a.isChat),
+          hasChatMod: Boolean(a.hasChatMod || a.isChat),
           ...(typeof a.pane === 'string' ? { pane: a.pane } : {}),
           ...(typeof a.chat === 'string' ? { chat: a.chat } : {}),
         }
       : null;
-    drawTray(); onChange();
+    drawTray(); onChange(); onAgentChange(agent);
     return true;
   };
 
@@ -130,12 +150,12 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
   const full = () => { if (items.length < MAX_ATTACH) return false; flash(`The tray holds ${MAX_ATTACH} items: send a message or remove one first`); return true; };
   function pickRegion() {
     if (picking) return stopPicking();
-    if (full()) return;
+    if (!hasChatMod() && full()) return;
     picking = true;
     document.body.classList.add('capturing');
-    markBtn?.setAttribute('aria-pressed', 'true');
+    onPickChange(true);
   }
-  function stopPicking() { picking = false; document.body.classList.remove('capturing'); markBtn?.setAttribute('aria-pressed', 'false'); }
+  function stopPicking() { picking = false; document.body.classList.remove('capturing'); onPickChange(false); }
   document.getElementById('view')?.addEventListener('pointerdown', (e) => {
     if (!picking || e.button !== 0) return;
     e.stopPropagation(); e.preventDefault();
@@ -143,7 +163,8 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
     if (!hit) return stopPicking();
     dragRect(e, hit, { layer, camera }, (r) => { stopPicking(); snap(r.b, r.rect ? { x: r.rect[0], y: r.rect[1], w: r.rect[2], h: r.rect[3] } : undefined); });
   }, true);
-  function screenshot() { if (full()) return; const b = boardNow(); if (b) snap(b); else flash('Select a board first'); }
+  function screenshot() { if (!hasChatMod() && full()) return; const b = boardNow(); if (b) snap(b); else flash('Select a board first'); }
+  function snapRegion(b, region) { if (!b) return; if (!hasChatMod() && full()) return; snap(b, region); }
   async function snap(b, region) {
     tray.style.visibility = 'hidden'; // never in the picture
     try {
@@ -166,7 +187,7 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
       bar.append(kinds[k]);
     }
     bar.append(el('div', 'sep'), button('tool', I.undo, 'Undo (⌘Z)', () => { marks.pop(); paint(); }), el('div', 'sep'),
-      button('ghost', 'Cancel', 'Cancel (Esc)', () => close()), button('prim', 'Save', null, () => save()));
+      button('ghost', 'Cancel', 'Cancel (Esc)', () => close()), button('prim', hasChatMod() ? 'Add to chat' : 'Save', null, () => save()));
     const head = el('div', 'cap-head'), name = el('b'), sub = el('span', 'dim');
     name.textContent = stem(b.file);
     sub.textContent = shot.runner === 'headless-chrome' ? 'From a fresh load: the board\'s start, not where you clicked to' : 'As on screen';
@@ -254,7 +275,8 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
         const r = await api.json('POST', '/__atelier/markup/save', { canvas, board: b.file, png, marks: board, runner: shot.runner, state: shot.state });
         close();
         n.shot++;
-        add({ kind: 'shot', name: `shot-${n.shot}.png`, board: b.file, files: [{ role: 'png', path: r.path }], anchors: r.anchors || [] });
+        const shotItem = { id: crypto.randomUUID(), kind: 'shot', name: `shot-${n.shot}.png`, board: b.file, files: [{ role: 'png', path: r.path }], anchors: r.anchors || [] };
+        if (!stageDirect([shotItem], { focus: true })) setItems([...items, shotItem]);
         if (r.stale) flash(r.stale);
       } catch (e) { sub.textContent = `Not saved: ${e.message}`; }
     }
@@ -268,9 +290,12 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
     const b = boardNow();
     if (!b) return flash('Select a board first');
     recording = b.file;
-    recBtn?.setAttribute('aria-pressed', 'true');
-    recBtn?.classList.add('recording');
-    const t0 = Date.now(), tick = setInterval(() => { if (recBtn) recBtn.title = `Recording ${stem(b.file)} · ${Math.max(0, seconds - Math.floor((Date.now() - t0) / 1000))} s`; }, 250);
+    const recMenu = document.querySelector('[data-more="record"]');
+    recMenu?.classList.add('recording');
+    const t0 = Date.now(), tick = setInterval(() => {
+      const rem = Math.max(0, seconds - Math.floor((Date.now() - t0) / 1000));
+      if (recMenu) recMenu.querySelector('span').textContent = `Recording ${stem(b.file)} · ${rem}s`;
+    }, 250);
     try {
       const r = await api.json('POST', '/__atelier/record', { canvas, board: b.file, seconds, ...(native() ? {} : { runner: 'headless' }) });
       n.rec++;
@@ -279,8 +304,8 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
       if (native() && r.notLive) flash(`Filmed from a fresh load, not what you did: ${r.notLive}`);
     } catch (e) { flash(`Not recorded: ${e.message}`); } finally {
       clearInterval(tick); recording = null;
-      recBtn?.setAttribute('aria-pressed', 'false'); recBtn?.classList.remove('recording');
-      if (recBtn) recBtn.title = 'Record (⇧R): 5 s of the selected board';
+      recMenu?.classList.remove('recording');
+      if (recMenu) recMenu.querySelector('span').textContent = 'Record 5s';
     }
   }
 
@@ -324,14 +349,6 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
     } finally { tray.style.visibility = ''; }
   }
 
-  // ---------- keys, notes ----------
-  addEventListener('keydown', (e) => {
-    if (e.target.closest?.('input, textarea, [contenteditable]') || e.metaKey || e.ctrlKey || e.altKey || editor) return;
-    if (e.key === 'Escape' && picking) { e.stopImmediatePropagation(); stopPicking(); }
-    else if (e.key === 'm' || e.key === 'M') pickRegion();
-    else if (e.key === 's' || e.key === 'S') screenshot();
-    else if (e.key === 'R' && e.shiftKey) record();
-  }, true);
   let flashTimer = 0;
   function flash(text) {
     let t = document.querySelector('.cap-toast');
@@ -342,14 +359,52 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
   }
 
   drawTray();
-  /** An element from Layers, once (by its id). */
-  function addElement(board, id, label = '') {
-    if (items.some((a) => a.kind === 'el' && a.anchors[0].id === id)) return flash('Already in the tray');
-    if (full()) return;
-    add({ kind: 'el', name: `#${tidOf(id)} ${label}`.trim(), board, files: [], anchors: [{ id, label }] });
+  /** An element from Layers or Annotate tool: stages directly to chat when available, else adds to tray. */
+  function addElement(board, id, label = '', { direct = true } = {}) {
+    const cleanLabel = label || (id?.includes('#') ? id.split('#')[1] : '');
+    const name = `#${tidOf(id) ?? ''} ${cleanLabel}`.trim() || stem(board);
+    const item = { id: crypto.randomUUID(), kind: 'el', name, board, files: [], anchors: [{ id, label: cleanLabel }] };
+    if (direct && stageDirect([item], { focus: false })) return true;
+    if (items.some((a) => a.kind === 'el' && a.anchors[0].id === id)) { flash('Already in the tray'); return false; }
+    if (full()) return false;
+    setItems([...items, item]);
+    return true;
+  }
+  function addSelection({ board, elements = [] } = {}) {
+    if (!board) return false;
+    if (elements.length) {
+      const staged = elements.map((el) => ({
+        id: crypto.randomUUID(),
+        kind: 'el',
+        name: `#${tidOf(el.id) ?? ''} ${el.label || ''}`.trim() || el.id,
+        board,
+        files: [],
+        anchors: [{ id: el.id, label: el.label || '' }],
+      }));
+      if (stageDirect(staged, { focus: false })) return true;
+      let added = 0;
+      const next = [...items];
+      for (const s of staged) {
+        if (next.length >= MAX_ATTACH) break;
+        if (!next.some((x) => x.kind === 'el' && x.anchors[0]?.id === s.anchors[0].id)) {
+          next.push(s);
+          added++;
+        }
+      }
+      if (added) setItems(next);
+      else flash(next.length >= MAX_ATTACH ? `Tray full (${MAX_ATTACH})` : 'Already in the tray');
+      return added > 0;
+    }
+    const boardItem = { id: crypto.randomUUID(), kind: 'board', name: stem(board), board, files: [], anchors: [] };
+    if (stageDirect([boardItem], { focus: false })) return true;
+    if (full()) return false;
+    setItems([...items, boardItem]);
+    return true;
   }
   return {
-    frames, addElement, target: () => agent, items: () => items, setPlaying(on) { playing = folded = !!on; drawTray(); },
+    frames, addElement, addSelection, snapRegion, pickRegion, stopPicking, screenshot, record, flash,
+    hasChatMod, isPicking: () => picking,
+    target: () => agent, items: () => items, setPlaying(on) { playing = folded = !!on; drawTray(); },
     context: () => items.map(posted),
     /** atelier-hook printed these into a prompt (SSE context-taken): out of the tray. */
     taken(ids) { const gone = new Set(ids); if (items.some((a) => gone.has(a.id))) setItems(items.filter((a) => !gone.has(a.id))); },
