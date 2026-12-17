@@ -3,7 +3,7 @@
 set -eu
 
 repo=$(cd "$(dirname "$0")" && pwd)
-usage() { echo "usage: ./install.sh [--connect-agents|--no-connect] <mod> [--home DIR]   (mods: $(cd "$repo" && ls -d */mod 2>/dev/null | sed 's,/mod$,,' | tr '\n' ' ')panel)" >&2; exit 2; }
+usage() { echo "usage: ./install.sh [--connect-agents|--no-connect] <mod> [--home DIR]   (mods: $(cd "$repo" && ls -d */mod 2>/dev/null | sed 's,/mod$,,' | tr '\n' ' ')panel chat)" >&2; exit 2; }
 fail() { echo "install.sh: $*" >&2; exit 1; }
 
 name=""
@@ -20,6 +20,16 @@ while [ $# -gt 0 ]; do
   esac
 done
 case $name in ""|*[!a-z0-9-]*) usage ;; esac
+if [ "$name" = chat ] || [ "$name" = herdr-chat ]; then
+  [ -x "$repo/herdr-chat/install.sh" ] || fail "missing $repo/herdr-chat/install.sh"
+  if [ "$connect" = no ]; then
+    HERDR_APP_HOME="$home" exec "$repo/herdr-chat/install.sh" --no-connect
+  elif [ "$connect" = yes ]; then
+    HERDR_APP_HOME="$home" exec "$repo/herdr-chat/install.sh" --connect-mods
+  else
+    HERDR_APP_HOME="$home" exec "$repo/herdr-chat/install.sh"
+  fi
+fi
 src="$repo/$name"
 [ -d "$src/mod" ] || [ "$name" = panel ] || fail "no mod named '$name' in $repo"
 
