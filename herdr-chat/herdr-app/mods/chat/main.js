@@ -28,7 +28,7 @@
 import { View, div } from "gpui-kit";
 import { fps_monitor } from "gpui-fps";
 import { v_flex, h_flex, Popup, SliderState } from "gpui-base";
-import { agents, appHome, checking, closeOverlay, exec, readTextFile, focused, hc, home, nextCommand, notify, openOverlay, panes, props, run, settings, setShared, shared, spaces, terminals, theme, updates, window as appWindow } from "herdr";
+import { agents, appHome, checking, closeOverlay, exec, readTextFile, focused, hc, home, nextCommand, notify, openOverlay, panes, pickFolder, props, run, settings, setShared, shared, spaces, terminals, theme, updates, window as appWindow } from "herdr";
 import { modPanes, readDoc } from "./place.js";
 import { getDoc, hideHost, locate } from "./hostpane.js";
 import { SHORTCUTS, actionName, chordOf, errors as keyErrors, keyHint, loadShortcuts, shortcuts, withKey } from "./shortcuts.js";
@@ -39,7 +39,7 @@ import { Timeline } from "./timeline.js";
 import { lineOf, planProgress, row, samePlan, toolOutput } from "./cards.js";
 import { buildRows, cardLive, defaultOpen, groupCards } from "./rows.js";
 import { space } from "./space.js";
-import { branchChip, detectQuestionPrompt, emptyState, footerControls, planStrip, queueChips, queueLabels, rateLimitBannerState, shortProviderName, widgetTray } from "./chrome.js";
+import { composerContextStrip, detectQuestionPrompt, emptyState, footerControls, planStrip, queueChips, queueLabels, rateLimitBannerState, shortProviderName, widgetTray } from "./chrome.js";
 import { openFile } from "./files.js";
 import { linkTarget } from "./links.js";
 import { Composer } from "./composer.js";
@@ -186,6 +186,14 @@ export default class HerdrChat extends View {
     this.dismissedQuickId = null;
     this.switchingProvider = false;
     this.contextOpen = false;
+    this.unifiedOpen = false;
+    this.unifiedSub = null;
+    this.modelsCache = null;
+    this.modelsFetching = false;
+    this.folderOpen = false;
+    this.runMode = this.cwd && /\/\.herdr\/worktrees\//.test(this.cwd) ? "worktree" : "local";
+    this.localBaseCwd = null;
+    this.worktreeBusy = false;
     this.effortOpen = false;
     this.effortDraft = null;
     this.effortSlider = null;
@@ -1149,6 +1157,8 @@ export default class HerdrChat extends View {
     if (cur === this.lastProvider) return false;
     this.lastProvider = cur;
     this.toolsDismissed = false;
+    this.modelsCache = null;
+    this.modelsFetching = false;
     if (this.picker) this.picker = null;
     this.composer.setPlaceholder(`Message ${this.providerName()}…`);
     this.checkToolsOnBoot(cx, true);
@@ -1584,6 +1594,13 @@ export default class HerdrChat extends View {
   openPicker(picker, cx) {
     // A press outside the picker closed it on the way to the chip that opens it: a toggle, not a reopen.
     if (this.pickerClosed?.kind === picker.kind && Date.now() - this.pickerClosed.at < 350) return;
+    this.unifiedOpen = false;
+    this.unifiedSub = null;
+    this.effortOpen = false;
+    this.effortDraft = null;
+    this.contextOpen = false;
+    this.folderOpen = false;
+    this.statusesOpen = false;
     this.picker = picker;
     this.composer.menu = null;
     picker.focus();
@@ -1824,6 +1841,7 @@ export default class HerdrChat extends View {
     cx.spawn(async (cx) => {
       try {
         const d = await this.req("models", {}, cx);
+        this.modelsCache = { provider: this.providerId(), models: d?.models ?? [] };
         const cur = this.store.state.model;
         const models = [...(d?.models ?? [])].sort((a, b) => Number(Boolean(b.enabled)) - Number(Boolean(a.enabled)));
         const rows = (provider) => models.filter((m) => !provider || m.provider === provider)
@@ -2157,7 +2175,14 @@ export default class HerdrChat extends View {
   // The status chips' popover (chrome.js), opened and closed by its trigger.
   setStatusesOpen(open, cx) {
     this.statusesOpen = open;
-    if (open) { this.contextOpen = false; this.effortOpen = false; this.effortDraft = null; }
+    if (open) {
+      this.contextOpen = false;
+      this.unifiedOpen = false;
+      this.unifiedSub = null;
+      this.effortOpen = false;
+      this.effortDraft = null;
+      this.folderOpen = false;
+    }
     this.debug.mark();
     cx.notify();
   }
@@ -2165,9 +2190,269 @@ export default class HerdrChat extends View {
   // The context window breakdown popover (chrome.js), opened and closed by its trigger.
   setContextOpen(open, cx) {
     this.contextOpen = Boolean(open);
-    if (open) { this.statusesOpen = false; this.effortOpen = false; this.effortDraft = null; }
+    if (open) {
+      this.statusesOpen = false;
+      this.unifiedOpen = false;
+      this.unifiedSub = null;
+      this.effortOpen = false;
+      this.effortDraft = null;
+      this.folderOpen = false;
+    }
     this.debug.mark();
     cx.notify();
+  }
+
+  // Up to 4 quick-pick models for the unified composer pill popover.
+  quickModels() {
+    const cur = this.store?.state?.model ?? null;
+    const provider = this.providerId();
+    const raw = Array.isArray(this.modelsCache)
+      ? this.modelsCache
+      : this.modelsCache?.provider === provider && Array.isArray(this.modelsCache.models)
+        ? this.modelsCache.models
+        : [];
+    const sameModel = (a, b) => Boolean(a && b && a.id === b.id && (!a.provider || !b.provider || a.provider === b.provider));
+    const sorted = [...raw].sort((a, b) => Number(b.enabled !== false) - Number(a.enabled !== false));
+    const list = [];
+    for (const m of sorted) {
+      if (!m?.id || list.some((x) => sameModel(x, m))) continue;
+      list.push(m);
+      if (list.length === 4) break;
+    }
+    if (cur?.id && !list.some((x) => sameModel(x, cur))) {
+      if (list.length >= 4) list[3] = cur;
+      else list.unshift(cur);
+    }
+    const hasExplicitDefault = list.some((m) => Boolean(m.isDefault || m.default));
+    return list.map((m, idx) => ({
+      provider: m.provider ?? null,
+      id: m.id,
+      name: m.name || m.id,
+      isDefault: hasExplicitDefault ? Boolean(m.isDefault || m.default) : idx === 0,
+      selected: sameModel(cur, m),
+    }));
+  }
+
+  prefetchModels(cx) {
+    const provider = this.providerId();
+    if (this.modelsFetching || this.conn?.status !== "connected") return;
+    if (Array.isArray(this.modelsCache) && this.modelsCache.length) return;
+    if (this.modelsCache?.provider === provider) return;
+    this.modelsFetching = true;
+    cx.spawn(async (innerCx) => {
+      try {
+        const d = await this.req("models", {}, innerCx);
+        if (this.providerId() === provider) {
+          this.modelsCache = { provider, models: d?.models ?? [] };
+        }
+      } catch {} finally {
+        this.modelsFetching = false;
+        this.debug?.mark();
+        innerCx.notify();
+      }
+    });
+  }
+
+  selectQuickModel(model, cx) {
+    this.setUnifiedOpen(false, cx);
+    if (!model?.id) return;
+    const cur = this.store.state.model;
+    if (cur && cur.id === model.id && (!model.provider || cur.provider === model.provider)) return;
+    this.fire("set_model", model.provider ? { provider: model.provider, modelId: model.id } : { model: model.id }, cx);
+  }
+
+  setUnifiedOpen(open, cx) {
+    const want = Boolean(open);
+    this.unifiedOpen = want;
+    if (!want) {
+      this.unifiedSub = null;
+      this.effortOpen = false;
+      this.effortSnapGen = (this.effortSnapGen ?? 0) + 1;
+      this.effortDraft = null;
+      this.debug.mark();
+      cx.notify();
+      return;
+    }
+    this.statusesOpen = false;
+    this.contextOpen = false;
+    this.folderOpen = false;
+    this.prefetchModels(cx);
+    this.debug.mark();
+    cx.notify();
+  }
+
+  setUnifiedSub(sub, cx) {
+    const next = sub || null;
+    this.unifiedSub = next;
+    if (next === "effort") {
+      this.unifiedOpen = true;
+      this.effortOpen = true;
+      this.syncEffortSlider();
+    } else {
+      this.effortOpen = false;
+      this.effortSnapGen = (this.effortSnapGen ?? 0) + 1;
+      this.effortDraft = null;
+    }
+    this.debug.mark();
+    cx.notify();
+  }
+
+  setFolderOpen(open, cx) {
+    this.folderOpen = Boolean(open);
+    if (this.folderOpen) {
+      this.statusesOpen = false;
+      this.contextOpen = false;
+      this.unifiedOpen = false;
+      this.unifiedSub = null;
+      this.effortOpen = false;
+      this.effortDraft = null;
+    }
+    this.debug.mark();
+    cx.notify();
+  }
+
+  recentFolders() {
+    const norm = (p) => {
+      const s = String(p ?? "").trim();
+      return s.length > 1 ? s.replace(/[\\/]+$/, "") : s;
+    };
+    const homeDir = this.homeDir || home() || "";
+    const cur = norm(this.store?.state?.cwd || this.cwd || "");
+    const raw = [
+      cur,
+      homeDir ? `${norm(homeDir)}/Documents` : "",
+      ...(spaces() ?? []).map((sp) => sp?.folder),
+      ...(terminals() ?? []).map((tm) => tm?.cwd),
+    ];
+    const seen = new Set();
+    const out = [];
+    for (const item of raw) {
+      const p = norm(item);
+      if (!p || seen.has(p)) continue;
+      seen.add(p);
+      out.push({
+        path: p,
+        label: baseName(p) || p,
+        detail: tildePath(p, homeDir),
+        current: p === cur,
+      });
+      if (out.length >= 8) break;
+    }
+    return out;
+  }
+
+  canRetargetWorkspace() {
+    return !this.sub && !this.sideOf && !this.store.hasOlder && !this.localBtwCards?.length
+      && !this.store.items.some((it) => it.kind !== "notice") && !this.store.working();
+  }
+
+  retargetCwd(dir, reason, cx) {
+    this.cwd = dir;
+    this.store.state.cwd = dir;
+    if (this.conn?.o) {
+      this.conn.o.cwd = dir;
+      this.conn.o.session = null;
+    }
+    const term = this.conn?.hostTerminal?.();
+    if (term) this.replaceHost(term, reason, cx);
+    else this.conn?.restart?.();
+  }
+
+  switchFolder(dir, cx) {
+    this.folderOpen = false;
+    const target = String(dir ?? "").trim();
+    const cur = String(this.store?.state?.cwd || this.cwd || "").trim();
+    if (!target || target.replace(/[\\/]+$/, "") === cur.replace(/[\\/]+$/, "")) {
+      this.debug?.mark();
+      cx?.notify();
+      return;
+    }
+    if (this.canRetargetWorkspace()) {
+      this.store.state.git = null;
+      this.runMode = /\/\.herdr\/worktrees\//.test(target) ? "worktree" : "local";
+      this.localBaseCwd = null;
+      this.retargetCwd(target, "folder", cx);
+      this.flash(`Folder: ${baseName(target) || target}`, cx);
+      return;
+    }
+    this.newChat(cx, { cwd: target });
+    this.flash(`Opened new chat in ${baseName(target) || target}`, cx);
+  }
+
+  pickChatFolder(cx) {
+    this.folderOpen = false;
+    this.debug?.mark();
+    cx?.notify();
+    cx.spawn(async (innerCx) => {
+      try {
+        const picked = await pickFolder({ prompt: "Choose working folder" });
+        if (picked) this.switchFolder(picked, innerCx);
+      } catch (e) {
+        this.flash(`Pick folder: ${message(e)}`, innerCx);
+      }
+    });
+  }
+
+  toggleWorktreeMode(cx) {
+    if (!this.canRetargetWorkspace()) {
+      this.flash("Switch Local/Worktree on a new chat", cx);
+      return;
+    }
+    if (this.worktreeBusy) return;
+    const curMode = this.runMode === "worktree" ? "worktree" : "local";
+    if (curMode === "worktree") {
+      this.runMode = "local";
+      const base = this.localBaseCwd;
+      this.localBaseCwd = null;
+      if (base && base !== (this.store.state.cwd || this.cwd)) {
+        this.store.state.git = null;
+        this.retargetCwd(base, "local", cx);
+        this.flash(`Run mode: Local (${baseName(base) || base})`, cx);
+      } else {
+        this.flash("Run mode: Local", cx);
+      }
+      return;
+    }
+    const cwd = this.store.state.cwd || this.cwd;
+    if (!cwd) {
+      this.flash("No working folder set", cx);
+      return;
+    }
+    this.worktreeBusy = true;
+    cx.spawn(async (innerCx) => {
+      try {
+        const rev = await exec("git", ["-C", cwd, "rev-parse", "--show-toplevel"]);
+        if (rev.code !== 0 || !rev.stdout?.trim()) {
+          this.runMode = "local";
+          this.flash("Worktree mode requires a git repository", innerCx);
+          return;
+        }
+        const top = rev.stdout.trim();
+        const repo = (baseName(top) || "repo").replace(/[^a-zA-Z0-9._-]/g, "-");
+        const slug = `chat-${hexId(6)}`;
+        const branch = `herdr/${slug}`;
+        const homeDir = (this.homeDir || home() || "").replace(/[\\/]+$/, "");
+        const wtDir = `${homeDir}/.herdr/worktrees/${repo}/${slug}`;
+        const add = await exec("git", ["-C", top, "worktree", "add", "-b", branch, wtDir]);
+        if (add.code !== 0) {
+          this.runMode = "local";
+          this.flash(`Worktree failed: ${(add.stderr || add.stdout || `exit ${add.code}`).trim()}`, innerCx);
+          return;
+        }
+        this.localBaseCwd = cwd;
+        this.runMode = "worktree";
+        this.store.state.git = { name: branch, detached: false };
+        this.retargetCwd(wtDir, "worktree", innerCx);
+        this.flash(`Worktree ready: ${slug}`, innerCx);
+      } catch (e) {
+        this.runMode = "local";
+        this.flash(`Worktree failed: ${message(e)}`, innerCx);
+      } finally {
+        this.worktreeBusy = false;
+        this.debug?.mark();
+        innerCx.notify();
+      }
+    });
   }
 
   isMaxEffort() {
@@ -2211,19 +2496,7 @@ export default class HerdrChat extends View {
     }
   }
 
-  // The thinking effort slider popover (chrome.js), retaining one SliderState off render.
-  setEffortOpen(open, cx) {
-    const want = Boolean(open);
-    this.effortOpen = want;
-    if (!want) {
-      this.effortSnapGen = (this.effortSnapGen ?? 0) + 1;
-      this.effortDraft = null;
-      this.debug.mark();
-      cx.notify();
-      return;
-    }
-    this.statusesOpen = false;
-    this.contextOpen = false;
+  syncEffortSlider() {
     const levels = this.thinkingLevels();
     const cur = this.store.state.thinking ?? levels[0] ?? "off";
     const idx = Math.max(0, levels.indexOf(cur));
@@ -2263,6 +2536,26 @@ export default class HerdrChat extends View {
       this.releaseEffortSlider();
     }
     this.effortDraft = null;
+  }
+
+  // The thinking effort slider popover (chrome.js), retaining one SliderState off render.
+  setEffortOpen(open, cx) {
+    const want = Boolean(open);
+    this.effortOpen = want;
+    if (!want) {
+      this.effortSnapGen = (this.effortSnapGen ?? 0) + 1;
+      this.effortDraft = null;
+      if (this.unifiedSub === "effort") this.unifiedSub = null;
+      this.debug.mark();
+      cx.notify();
+      return;
+    }
+    this.statusesOpen = false;
+    this.contextOpen = false;
+    this.folderOpen = false;
+    this.unifiedOpen = true;
+    this.unifiedSub = "effort";
+    this.syncEffortSlider();
     this.debug.mark();
     cx.notify();
   }
@@ -2415,6 +2708,7 @@ export default class HerdrChat extends View {
     const what = name;
     const d = this.store.state.dialog;
     switch (what) {
+      case "chip:unified": return this.setUnifiedOpen(!this.unifiedOpen, cx);
       case "chip:provider": return this.openProviderPicker(cx);
       case "chip:model": return this.openModelPicker(cx);
       case "chip:thinking": return this.openThinkingPicker(cx);
@@ -2422,6 +2716,8 @@ export default class HerdrChat extends View {
       case "chip:context": return this.setContextOpen(!this.contextOpen, cx);
       case "context:compact": this.setContextOpen(false, cx); return this.fire("compact", {}, cx);
       case "chip:permission": return this.openModePicker(cx);
+      case "ctx:folder": return this.setFolderOpen(!this.folderOpen, cx);
+      case "ctx:run-mode": return this.toggleWorktreeMode(cx);
       case "switch:agy": return this.switchProvider("agy", { continueNow: Boolean(this.store.state.rateLimit) }, cx);
       case "tools:connect": return this.connectHerdrTools(cx);
       case "tools:dismiss": this.toolsDismissed = true; break;
@@ -3174,6 +3470,7 @@ export default class HerdrChat extends View {
     }))
       .anchor("bottom_left").w_full()
       .when(Boolean(menu), (e) => e.content(div().w(this.colW()).pb(8).child(menu)));
+    if (this.flashText) this.branchShown = s.git?.name ?? null;
     const quickPrompt = this.quickPromptCard(t);
     // Its height is in the dump: an open menu must not change it (an overlay, not the flow).
     const bottom = v_flex().id("chat-bottom").w_full().gap(8)
@@ -3183,10 +3480,14 @@ export default class HerdrChat extends View {
       .children([widgetTray(this, above, t), queueChips(this, s, t), planStrip(this, s, t)].filter(Boolean))
       .child(composer)
       .children([widgetTray(this, below, t)].filter(Boolean))
-      // The hint line, and the branch at its right end.
-      .child(h_flex().h(16).px(6).gap(10).items_center()
-        .child(div().flex_1().min_w(0).text_size(11).truncate().text_color(this.flashText ? t.blocked : t.dim).child(hintText ?? ""))
-        .children([branchChip(this, t, { width: this.colW() })].filter(Boolean)));
+      // Quiet Folder · Local/Worktree · Branch strip directly below the composer;
+      // transient flashText takes over cleanly while active, and shortcut hints tuck on the right when space allows.
+      .child(this.flashText
+        ? h_flex().h(24).px(6).gap(10).items_center()
+          .child(div().flex_1().min_w(0).text_size(11.5).truncate().text_color(t.blocked).child(this.flashText.text))
+        : h_flex().h(24).px(4).gap(10).items_center().justify_between()
+          .child(composerContextStrip(this, t, { width: this.colW() }))
+          .when(Boolean(hintText && this.colW() >= 520), (e) => e.child(div().flex_1().min_w(0).text_right().text_size(11).truncate().text_color(t.dim).child(hintText))));
     let root = v_flex().id("herdr-chat").key_context("HerdrChat").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13)
       .on_size_change((sz, cx) => { if (Math.abs(sz.width - this.widthPt) > 0.5) { this.widthPt = sz.width; this.sized(this.width); cx.notify(); } })
       .on_drop((e, cx) => this.drop(e.paths ?? [], cx))

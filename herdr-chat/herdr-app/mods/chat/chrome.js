@@ -6,7 +6,7 @@
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, Popover, Slider, SliderTrack, SliderIndicator, SliderThumb } from "gpui-base";
-import { MOD, PROVIDER_NAMES, alpha, count, icon, money, providerIcon, resetTime, spans, spansText } from "./util.js";
+import { MOD, PROVIDERS, PROVIDER_NAMES, alpha, baseName, count, icon, money, providerIcon, resetTime, spans, spansText } from "./util.js";
 import { withKey } from "./shortcuts.js";
 import { planProgress, planSteps } from "./cards.js";
 
@@ -63,6 +63,12 @@ function chipEl(id, t, { tip, onClick, active, accent } = {}) {
 
 const SHORT_PROVIDER = { pi: "Pi", claude: "Claude", codex: "Codex", agy: "Antigravity", omp: "omp", devin: "Devin" };
 export const shortProviderName = (id) => SHORT_PROVIDER[id] ?? PROVIDER_NAMES[id] ?? id ?? "Agent";
+
+/** True when a permission mode is elevated or non-default (anything other than default/ask/unset). */
+export function isNonDefaultPermission(mode) {
+  const m = String(mode ?? "").trim().toLowerCase();
+  return Boolean(m && m !== "default" && m !== "ask");
+}
 
 /**
  * Returns banner info when `s.rateLimit` is active or a non-expired usage window
@@ -241,18 +247,16 @@ function mixHex(bg, fg, ratio) {
   return `#${lerp(1)}${lerp(3)}${lerp(5)}`;
 }
 
-function effortPopover(v, t) {
+function effortSliderBody(v, t, { trackW = 244, popoverBg = t.popover ?? t.surface ?? t.background ?? t.hover } = {}) {
   const levels = v.thinkingLevels();
   const cur = v.store.state.thinking ?? levels[0] ?? "default";
   const shown = v.effortDraft ?? cur;
   const idx = Math.max(0, levels.indexOf(shown));
   const maxed = levels.length > 1 && idx === levels.length - 1;
-  const TRACK_W = 244;
   const PILL_H = 28;
   const INSET = PILL_H / 2;
-  const INNER_W = TRACK_W - PILL_H;
+  const INNER_W = trackW - PILL_H;
   const maxVal = Math.max(1, levels.length - 1);
-  const popoverBg = t.popover ?? t.surface ?? t.background;
   const fillColor = maxed ? SPARK : mixHex(popoverBg, t.foreground, 0.28);
 
   // Detent dots sit inside SliderIndicator (above range fill, below SliderThumb)
@@ -263,17 +267,15 @@ function effortPopover(v, t) {
       .bg(i <= idx ? alpha("#ffffff", maxed ? 0.72 : 0.62) : alpha(t.foreground, 0.28));
   });
 
-  return v_flex().id("effort-slider-popover").w(268).px(12).pt(12).pb(10).gap(8).rounded(16).border_1()
-    .border_color(maxed ? alpha(SPARK, 0.42) : t.border)
-    .bg(popoverBg).shadow_lg()
-    .child(div().w_full().text_center().text_size(15).font_semibold()
+  return v_flex().w_full().gap(8)
+    .child(div().w_full().text_center().text_size(14).font_semibold()
       .text_color(maxed ? SPARK_LIGHT : t.foreground).child(shown))
     .when(Boolean(v.effortSlider && levels.length > 1), (e) => e.child(
-      div().relative().w(TRACK_W).h(32).flex().items_center()
+      div().relative().w(trackW).h(32).flex().items_center()
         // Outer capsule track + full-diameter 28px opaque left cap (exact 14px radius, zero overlap seam)
-        .child(div().absolute().left(0).top(2).w(TRACK_W).h(PILL_H).rounded_full().bg(alpha(t.foreground, 0.09))
+        .child(div().absolute().left(0).top(2).w(trackW).h(PILL_H).rounded_full().bg(alpha(t.foreground, 0.09))
           .child(div().absolute().left(0).top(0).w(PILL_H).h(PILL_H).rounded_full().bg(fillColor)))
-        .child(div().relative().w(TRACK_W).h(32).px(INSET).flex().items_center().child(
+        .child(div().relative().w(trackW).h(32).px(INSET).flex().items_center().child(
           Slider.new(v.effortSlider).w_full().child(
             SliderTrack.new(v.effortSlider).flex().items_center().h(32).w_full().child(
               SliderIndicator.new(v.effortSlider)
@@ -299,10 +301,110 @@ function effortPopover(v, t) {
         const activeColor = active ? (maxed ? SPARK_LIGHT : t.foreground) : t.dim;
         return h_flex().id(`effort-step-${lvl}`).h(22).px(6).items_center().justify_center().rounded(6)
           .cursor_pointer().text_size(11).font_medium().bg(activeBg).text_color(activeColor)
-          .hover((st) => st.bg(t.hover).text_color(t.foreground))
+          .hover((st) => st.bg(t.hover ?? alpha(t.foreground, 0.08)).text_color(t.foreground))
           .on_click((_e, cx) => v.setEffortLevel(lvl, cx))
           .child(lvl);
       }))));
+}
+
+export function unifiedPickerPopover(v, t) {
+  const s = v.store.state;
+  const caps = s.capabilities ?? null;
+  const provider = v.providerId();
+  const providerShort = shortProviderName(provider);
+  const levels = v.thinkingLevels ? v.thinkingLevels() : (caps?.thinkingLevels ?? []);
+  const shownLevel = v.effortDraft ?? s.thinking ?? levels[0] ?? "default";
+  const maxEffort = v.isMaxEffort ? v.isMaxEffort() : (shownLevel === "max" || shownLevel === "xhigh");
+  const modes = caps?.permissionModes ?? [];
+  const curMode = modes.find((x) => x.id === s.permissionMode);
+  const permLabel = curMode?.label ?? s.permissionMode ?? "Default";
+  const sub = v.unifiedSub ?? (v.effortOpen ? "effort" : null);
+
+  const popBg = t.popover ?? t.surface ?? t.background ?? t.hover;
+  const hoverBg = t.selected ?? t.hover ?? alpha(t.foreground, 0.08);
+  const raisedBg = t.raised ?? alpha(t.foreground, 0.08);
+  const borderCol = t.border ?? alpha(t.foreground, 0.14);
+  const accentCol = t.accent ?? t.ansi4 ?? t.foreground;
+  const divider = () => div().h(1).mx(8).my(4).bg(alpha(borderCol, 0.8));
+
+  const quick = v.quickModels ? v.quickModels() : [];
+  const modelRows = quick.map((m, idx) => h_flex().id(`unified-model-${idx}`).h(34).px(10).gap(8).items_center().justify_between()
+    .rounded(8).cursor_pointer().bg(m.selected ? hoverBg : alpha(t.foreground, 0))
+    .hover((st) => st.bg(hoverBg))
+    .on_click((_e, cx) => v.selectQuickModel?.(m, cx))
+    .child(h_flex().flex_1().min_w(0).gap(6).items_center()
+      .child(div().min_w(0).truncate().text_size(13).text_color(t.foreground).child(m.name || m.id))
+      .when(Boolean(m.isDefault), (e) => e.child(div().flex_none().h(18).px(6).rounded_full().flex().items_center()
+        .bg(raisedBg).text_size(10.5).font_medium().text_color(t.muted).child("Default"))))
+    .child(m.selected
+      ? icon("check", 14).text_color(accentCol)
+      : div().flex_none().w(16).text_right().text_size(12).text_color(t.dim).child(String(idx + 1))));
+
+  const subRow = (id, label, value, valueColor, active, onClick) => h_flex().id(id).h(34).px(10).gap(8).items_center().justify_between()
+    .rounded(8).cursor_pointer().bg(active ? hoverBg : alpha(t.foreground, 0))
+    .hover((st) => st.bg(hoverBg))
+    .on_click(onClick)
+    .child(div().text_size(13).text_color(t.foreground).child(label))
+    .child(h_flex().flex_none().gap(4).items_center()
+      .when(Boolean(value), (e) => e.child(div().max_w(120).truncate().text_size(12.5).text_color(valueColor).child(value)))
+      .child(icon(active ? "chevron-down" : "chevron-right", 12).text_color(t.dim)));
+
+  const agentRows = sub === "agent" ? PROVIDERS.map((p, idx) => {
+    const selected = p === provider;
+    return h_flex().id(`unified-agent-${p}`).h(30).px(8).gap(8).items_center().justify_between()
+      .rounded(7).cursor_pointer().bg(selected ? hoverBg : alpha(t.foreground, 0))
+      .hover((st) => st.bg(hoverBg))
+      .on_click((_e, cx) => {
+        v.setUnifiedOpen?.(false, cx);
+        if (p !== provider) v.switchProvider?.(p, { continueNow: Boolean(s.rateLimit && p === "agy") }, cx);
+      })
+      .child(h_flex().flex_1().min_w(0).gap(7).items_center()
+        .child(providerIcon(p, 13))
+        .child(div().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(shortProviderName(p))))
+      .child(selected
+        ? icon("check", 13).text_color(accentCol)
+        : div().flex_none().w(14).text_right().text_size(11.5).text_color(t.dim).child(String(idx + 1)));
+  }) : [];
+
+  const permRows = sub === "permission" ? modes.map((m, idx) => {
+    const selected = m.id === s.permissionMode;
+    return h_flex().id(`unified-perm-${m.id}`).h(30).px(8).gap(8).items_center().justify_between()
+      .rounded(7).cursor_pointer().bg(selected ? hoverBg : alpha(t.foreground, 0))
+      .hover((st) => st.bg(hoverBg))
+      .on_click((_e, cx) => {
+        v.setUnifiedOpen?.(false, cx);
+        if (!selected) v.fire?.("set_permission_mode", { mode: m.id }, cx);
+      })
+      .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(m.label || m.id))
+      .child(selected
+        ? icon("check", 13).text_color(accentCol)
+        : div().flex_none().w(14).text_right().text_size(11.5).text_color(t.dim).child(String(idx + 1)));
+  }) : [];
+
+  return v_flex().id("unified-picker-menu").w(268).p(6).gap(1).rounded(14).border_1()
+    .border_color(maxEffort && sub === "effort" ? alpha(SPARK, 0.42) : borderCol)
+    .bg(popBg).shadow_lg()
+    .when(modelRows.length > 0, (e) => e.children(modelRows).child(divider()))
+    .when(levels.length > 0, (e) => e
+      .child(subRow("unified-row-effort", "Effort", shownLevel, maxEffort ? SPARK_LIGHT : t.muted, sub === "effort",
+        (_e, cx) => v.setUnifiedSub?.(sub === "effort" ? null : "effort", cx)))
+      .when(sub === "effort", (x) => x.child(v_flex().id("unified-sub-effort").mt(2).mb(2).px(8).py(8).rounded(10)
+        .bg(alpha(t.foreground, 0.04))
+        .child(effortSliderBody(v, t, { trackW: 240, popoverBg: popBg })))))
+    .child(subRow("unified-row-agent", "Agent", providerShort, t.muted, sub === "agent",
+      (_e, cx) => (v.setUnifiedSub ? v.setUnifiedSub(sub === "agent" ? null : "agent", cx) : v.control("chip:provider", cx))))
+    .when(sub === "agent", (e) => e.child(v_flex().id("unified-sub-agent").mt(2).mb(2).p(4).gap(1).rounded(10)
+      .bg(alpha(t.foreground, 0.04)).children(agentRows)))
+    .when(modes.length > 0, (e) => e
+      .child(subRow("unified-row-permission", "Permissions", permLabel, isNonDefaultPermission(s.permissionMode) ? (t.blocked ?? accentCol) : t.muted, sub === "permission",
+        (_e, cx) => (v.setUnifiedSub ? v.setUnifiedSub(sub === "permission" ? null : "permission", cx) : v.control("chip:permission", cx))))
+      .when(sub === "permission", (x) => x.child(v_flex().id("unified-sub-permission").mt(2).mb(2).p(4).gap(1).rounded(10)
+        .bg(alpha(t.foreground, 0.04)).children(permRows))))
+    .child(divider())
+    .child(subRow("unified-row-more-models", "More models", "", t.muted, false, (_e, cx) => {
+      v.setUnifiedOpen?.(false, cx);
+      v.control("chip:model", cx);
+    }));
 }
 
 function surface(t) {
@@ -313,7 +415,7 @@ function surface(t) {
 // `width`: the room left of the send button. Narrow columns get narrower
 // chips, never an overlap with the button (the row also clips):
 //   xs (< 200 px, a ~240 px column): icons only (labels in the tooltips), every status in "+N";
-//   sm (< 300 px): the model's short name, the level, a mode icon, no chevrons, every status in "+N";
+//   sm (< 300 px): the model's short name, the level, no extra labels, every status in "+N";
 //   md (< 520 px): shorter names, no cost; statuses as they fit;  full: everything.
 // As the footer narrows, the usage limits go first (two windows, then the most used one, then
 // none: fitLimits), then the cost (md), and the context meter last (a bare ring from sm). Extension
@@ -332,49 +434,58 @@ export function footerControls(v, t, { width }) {
   const left = [];
   const name = s.model?.name ?? s.model?.id ?? "Model";
   const provider = v.providerId();
-  const providerShort = shortProviderName(provider);
   const small = tiny || tier === "sm";
-  const chevron = () => (small ? div() : icon("chevron-down", 11).text_color(t.dim));
-  left.push(chipEl("chip-provider", t, { tip: `${v.providerName()} · /agent · click to switch`, onClick: (_e, cx) => v.control("chip:provider", cx) }).when(tiny, (e) => e.px(6))
-    .child(providerIcon(provider, 13))
-    .when(!tiny, (e) => e.child(div().max_w(tier === "sm" ? 54 : 90).truncate().child(providerShort)))
-    .child(chevron()));
-  drawn.push("provider");
-  const modelTip = withKey(`${v.providerName()}${s.model ? ` · ${name} (${s.model.provider}/${s.model.id})` : ""} · /model`, "model");
-  left.push(chipEl("chip-model", t, { tip: modelTip, onClick: (_e, cx) => v.control("chip:model", cx) }).when(tiny, (e) => e.px(6))
-    .child(icon("cpu", 12.5))
-    .when(!tiny, (e) => e.child(div().max_w(tier === "sm" ? 72 : tier === "md" ? 120 : 180).truncate().child(tier === "sm" ? shortModel(name) : name)))
-    .child(chevron()));
-  drawn.push("model");
   const thinkingChip = caps?.thinkingLevels?.length > 0;
   const level = s.thinking ?? "default";
   const shownLevel = v.effortDraft ?? level;
   const maxEffort = v.isMaxEffort ? v.isMaxEffort() : (shownLevel === "max" || shownLevel === "xhigh");
-  if (thinkingChip) {
-    const trigger = chipEl("chip-thinking", t, {
-      tip: withKey(withKey(`Thinking level: ${shownLevel} · drag or click`, "effort"), "cycleEffort"),
-      active: Boolean(v.effortOpen),
-    }).cursor_pointer()
-      .when(maxEffort, (e) => e.bg(alpha(SPARK, 0.16)).text_color(SPARK_LIGHT))
-      .hover((st) => st.bg(maxEffort ? alpha(SPARK, 0.24) : t.hover).text_color(maxEffort ? SPARK_LIGHT : t.foreground))
-      .when(tiny, (e) => e.px(6))
-      .child(icon("sparkles", 12.5)).when(!tiny, (e) => e.child(shownLevel)).child(chevron());
-    left.push(Popover.new("effort-popover").anchor("bottom_left").open(Boolean(v.effortOpen))
-      .on_open_change((open, cx) => v.setEffortOpen(open, cx))
-      .trigger(trigger)
-      .content(effortPopover(v, t)));
-    drawn.push("thinking");
-  }
   const modes = caps?.permissionModes ?? [];
-  if (modes.length) {
-    const m = modes.find((x) => x.id === s.permissionMode);
-    const label = m?.label ?? s.permissionMode ?? "mode";
-    const iconOnly = tier === "xs" || tier === "sm";
-    left.push(chipEl("chip-permission", t, { tip: withKey(withKey(`${label}: ${m?.description ?? "Permission mode"} · click to change`, "mode"), "cycleMode"), onClick: (_e, cx) => v.control("chip:permission", cx) })
-      .when(iconOnly, (e) => e.px(6))
-      .child(icon("shield", 12.5)).when(!iconOnly, (e) => e.child(div().max_w(tier === "md" ? 80 : 120).truncate().child(label))).child(chevron()));
+  const curMode = modes.find((x) => x.id === s.permissionMode);
+  const permLabel = curMode?.label ?? s.permissionMode ?? "Default";
+  const elevatedPerm = modes.length > 0 && isNonDefaultPermission(s.permissionMode);
+
+  const raisedBg = t.raised ?? alpha(t.foreground, 0.07);
+  const selBg = t.selected ?? t.hover ?? alpha(t.foreground, 0.12);
+  const unifiedOpen = Boolean(v.unifiedOpen || v.effortOpen);
+  const modelShown = small ? shortModel(name) : name;
+  const unifiedTip = withKey([
+    v.providerName(),
+    s.model ? `${name} (${s.model.provider}/${s.model.id})` : name,
+    thinkingChip ? `Effort: ${shownLevel}` : null,
+    modes.length ? `Permissions: ${permLabel}` : null,
+  ].filter(Boolean).join(" · "), "model");
+
+  const unifiedTrigger = chipEl("chip-unified", t, { tip: unifiedTip, active: unifiedOpen }).cursor_pointer()
+    .gap(6)
+    .bg(maxEffort ? alpha(SPARK, 0.16) : unifiedOpen ? selBg : raisedBg)
+    .text_color(t.foreground)
+    .hover((st) => st.bg(maxEffort ? alpha(SPARK, 0.24) : selBg).text_color(t.foreground))
+    .when(tiny, (e) => e.px(6))
+    .child(providerIcon(provider, 13))
+    .when(!tiny, (e) => e.child(div().max_w(tier === "sm" ? 84 : tier === "md" ? 132 : 184).truncate().child(modelShown)))
+    .when(!tiny && thinkingChip, (e) => e.child(div().flex_none().font_normal()
+      .text_color(maxEffort ? SPARK_LIGHT : t.muted).child(shownLevel)));
+
+  left.push(Popover.new("unified-picker-popover").anchor("bottom_left").open(unifiedOpen)
+    .on_open_change((open, cx) => v.setUnifiedOpen?.(open, cx))
+    .trigger(unifiedTrigger)
+    .content(unifiedPickerPopover(v, t)));
+  drawn.push("unified");
+
+  if (elevatedPerm) {
+    const warnColor = t.blocked ?? t.accent ?? t.foreground;
+    left.push(chipEl("chip-permission-badge", t, {
+      tip: withKey(withKey(`${permLabel}: ${curMode?.description ?? "Permission mode"} · click to change`, "mode"), "cycleMode"),
+      onClick: (_e, cx) => v.control("chip:permission", cx),
+    })
+      .bg(alpha(warnColor, 0.14)).text_color(warnColor)
+      .hover((st) => st.bg(alpha(warnColor, 0.22)).text_color(warnColor))
+      .when(small, (e) => e.px(6))
+      .child(icon("shield", 12))
+      .when(!small, (e) => e.child(div().max_w(tier === "md" ? 80 : 112).truncate().child(permLabel))));
     drawn.push("permission");
   }
+
   const u = s.usage;
   const showCost = v.costShown();
   const cost = !showCost || tier !== "full" ? null : u?.cost ?? null;
@@ -397,8 +508,9 @@ export function footerControls(v, t, { width }) {
     drawn.push("context", ...(cost != null ? ["cost"] : []));
   }
   // The chips before the limits, their width estimated (a chip added before them adds its own).
-  const providerW = 28 + (tiny ? 0 : providerShort.length * 6.3 + 14);
-  const chipsW = providerW + 20 + Math.min(name.length * 6.8, tier === "md" ? 120 : 180) + 46 + (thinkingChip ? 80 : 0) + (modes.length ? (tier === "md" ? 80 : 100) : 0) + (u ? (cost != null ? 90 : 50) : 0);
+  const unifiedW = 36 + (tiny ? 0 : Math.min(modelShown.length * 6.8, tier === "md" ? 132 : 184) + (thinkingChip ? shownLevel.length * 6.2 + 12 : 0));
+  const permBadgeW = elevatedPerm ? (small ? 28 : Math.min(permLabel.length * 6.5, 112) + 34) : 0;
+  const chipsW = unifiedW + permBadgeW + (u ? (cost != null ? 90 : 50) : 0);
   // The account's usage limits (a subscription's windows, as the agent reports them: protocol.md
   // v3.11), those not reset yet. The full tier only, as many as fit after the chips before them
   // (fitLimits): they go before the cost and the context. Coloured by the most used window (always
@@ -677,18 +789,90 @@ export function planStrip(v, s, t) {
     .child(head);
 }
 
-// The branch of the chat's folder (host git.ts, state.git), right of the hint
-// line under the composer; a detached HEAD shows its commit. A click copies it.
+// The branch of the chat's folder (host git.ts, state.git); a detached HEAD shows its commit. A click copies it.
 export function branchChip(v, t, { width }) {
   const g = v.store.state.git;
   const name = g?.name ?? null;
   v.branchShown = name;
   if (!name) return null;
-  return h_flex().id("branch").flex_none().max_w(Math.max(60, Math.round(width * 0.45))).min_w(0).h(16).px(4).gap(4).items_center()
-    .rounded(4).text_size(11).text_color(t.dim).cursor_pointer().hover((st) => st.bg(t.hover).text_color(t.muted))
+  const hoverBg = t.raised ?? t.hover ?? alpha(t.foreground, 0.08);
+  return h_flex().id("branch").flex_none().max_w(Math.max(60, Math.round(width * 0.42))).min_w(0).h(24).px(8).gap(5).items_center()
+    .rounded(6).text_size(12).text_color(t.muted).cursor_pointer().hover((st) => st.bg(hoverBg).text_color(t.foreground))
+    .tooltip("Copy branch name")
     .on_click((_e, cx) => v.control("branch", cx))
-    .child(icon(g.detached ? "git-commit" : "git-branch", 11))
+    .child(icon(g.detached ? "git-commit" : "git-branch", 12))
     .child(div().min_w(0).truncate().child(name));
+}
+
+function folderPopover(v, t) {
+  const popBg = t.popover ?? t.surface ?? t.background ?? t.hover;
+  const hoverBg = t.selected ?? t.hover ?? alpha(t.foreground, 0.08);
+  const borderCol = t.border ?? alpha(t.foreground, 0.14);
+  const accentCol = t.accent ?? t.ansi4 ?? t.foreground;
+  const folders = v.recentFolders ? v.recentFolders() : [];
+
+  const rows = folders.map((f, idx) => h_flex().id(`ctx-folder-item-${idx}`).h(34).px(8).gap(8).items_center().justify_between()
+    .rounded(8).cursor_pointer().bg(f.current ? hoverBg : alpha(t.foreground, 0))
+    .hover((st) => st.bg(hoverBg))
+    .on_click((_e, cx) => v.switchFolder?.(f.path, cx))
+    .child(h_flex().flex_1().min_w(0).gap(7).items_center()
+      .child(icon("folder", 12.5).text_color(f.current ? t.foreground : t.muted))
+      .child(v_flex().flex_1().min_w(0).gap(0)
+        .child(div().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(f.label))
+        .when(Boolean(f.detail), (e) => e.child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(f.detail)))))
+    .when(Boolean(f.current), (e) => e.child(icon("check", 13).text_color(accentCol))));
+
+  return v_flex().id("ctx-folder-menu").w(260).p(6).gap(1).rounded(14).border_1().border_color(borderCol)
+    .bg(popBg).shadow_lg()
+    .when(rows.length > 0, (e) => e.children(rows).child(div().h(1).mx(8).my(4).bg(alpha(borderCol, 0.8))))
+    .child(h_flex().id("ctx-folder-pick").h(32).px(8).gap(8).items_center().rounded(8).cursor_pointer()
+      .hover((st) => st.bg(hoverBg))
+      .on_click((_e, cx) => v.pickChatFolder?.(cx))
+      .child(icon("folder", 12.5).text_color(t.muted))
+      .child(div().text_size(12.5).text_color(t.foreground).child("Pick folder...")));
+}
+
+// Quiet Folder · Local/Worktree · Branch strip directly below the composer.
+export function composerContextStrip(v, t, { width = 600 } = {}) {
+  const s = v.store.state;
+  const cwd = s.cwd || v.cwd || "";
+  const folderName = cwd ? (baseName(cwd.replace(/[\\/]+$/, "")) || cwd) : "Folder";
+  const runMode = v.runMode === "worktree" ? "worktree" : "local";
+  const isWorktree = runMode === "worktree";
+  const hoverBg = t.raised ?? t.hover ?? alpha(t.foreground, 0.08);
+  const accentCol = t.accent ?? t.ansi4 ?? t.foreground;
+  const folderOpen = Boolean(v.folderOpen);
+
+  const folderTrigger = h_flex().id("ctx-folder").flex_none().max_w(Math.max(80, Math.round(width * 0.34))).min_w(0)
+    .h(24).px(8).gap(5).items_center().rounded(6).text_size(12)
+    .bg(folderOpen ? hoverBg : alpha(t.foreground, 0))
+    .text_color(folderOpen ? t.foreground : t.muted)
+    .cursor_pointer().hover((st) => st.bg(hoverBg).text_color(t.foreground))
+    .tooltip(cwd ? `${cwd} · click to switch folder` : "Switch working folder")
+    .child(icon("folder", 12.5))
+    .child(div().min_w(0).truncate().child(folderName));
+
+  const folderPill = Popover.new("ctx-folder-popover").anchor("bottom_left").open(folderOpen)
+    .on_open_change((open, cx) => v.setFolderOpen?.(open, cx))
+    .trigger(folderTrigger)
+    .content(folderPopover(v, t));
+
+  const runModePill = h_flex().id("ctx-run-mode").flex_none().h(24).px(8).gap(5).items_center().rounded(6).text_size(12)
+    .bg(isWorktree ? alpha(accentCol, 0.14) : alpha(t.foreground, 0))
+    .text_color(isWorktree ? accentCol : t.muted)
+    .cursor_pointer()
+    .hover((st) => st.bg(isWorktree ? alpha(accentCol, 0.22) : hoverBg).text_color(isWorktree ? accentCol : t.foreground))
+    .tooltip(isWorktree ? "Running in isolated worktree · click to switch to Local" : "Running locally · click to isolate in a worktree")
+    .on_click((_e, cx) => v.toggleWorktreeMode?.(cx))
+    .child(icon(isWorktree ? "git-branch" : "terminal", 12))
+    .child(isWorktree ? "Worktree" : "Local");
+
+  const branch = branchChip(v, t, { width });
+
+  return h_flex().id("composer-context-strip").flex_shrink_1().min_w(0).gap(4).items_center().overflow_hidden()
+    .child(folderPill)
+    .child(runModePill)
+    .when(Boolean(branch), (e) => e.child(branch));
 }
 
 // A new chat: the agent's name and the folder it runs in.
