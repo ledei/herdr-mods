@@ -803,6 +803,8 @@ describe("SessionsSidebar controller regressions (#1, #3, #7, #9)", () => {
     view.refreshSeq = 0;
     view.stateSeq = 0;
     view.mutationQueue = Promise.resolve();
+    view.filterMenuOpen = false;
+    view.spacesMenuOpen = false;
     view.diskSessions = [];
     view.storeState = { version: 1, defaultFolder: "/tmp/home/Documents", defaultFilter: "active", pins: [], folders: [], titles: {}, hidden: [] };
     view.renameInput = { _v: "", value() { return this._v; }, set_value(v) { this._v = v; }, focus() {} };
