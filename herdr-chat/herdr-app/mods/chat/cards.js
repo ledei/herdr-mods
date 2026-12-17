@@ -62,12 +62,19 @@ export function item(it, c, footer, slot = true) {
 function images(paths, sizes, owner, c) {
   if (!paths?.length) return null;
   const maxW = Math.min(320, c.colW * 0.6);
+  const numbered = paths.length > 1;
   return h_flex().gap(8).flex_wrap().children(paths.map((path, i) => {
     const size = sizes?.[i] ?? null;
     const k = size && Math.min(1, maxW / size.w, 320 / size.h);
     const [w, h] = (size ? [size.w * k, size.h * k] : [maxW, (maxW * 10) / 16]).map((v) => Math.max(1, Math.round(v)));
-    return thumbnail(`img-${owner}-${i}`, { path, size }, w, h, c)
+    const el = thumbnail(`img-${owner}-${i}`, { path, size }, w, h, c)
       ?? fileChip(`img-${owner}-${i}`, baseName(path), c.t).cursor_pointer().on_click((_e, cx) => c.enlarge(path, size, cx));
+    if (!numbered) return el;
+    return div().relative().flex_none().child(el)
+      .child(h_flex().absolute().top(6).left(6).h(18).min_w(18).px(5).rounded(5)
+        .items_center().justify_center()
+        .bg(alpha(c.t.background, 0.82)).border_1().border_color(alpha(c.t.border ?? c.t.foreground, 0.35))
+        .text_size(10.5).font_semibold().text_color(c.t.foreground).child(String(i + 1)));
   }));
 }
 
@@ -104,35 +111,170 @@ function hoverable(el, it, c) {
   return el.id(`msg-${it.id}`).on_hover((h, cx) => c.setHover(it.id, h, cx));
 }
 
+const unescapeEntities = (s) => String(s ?? "")
+  .replace(/&amp;/g, "&")
+  .replace(/&lt;/g, "<")
+  .replace(/&gt;/g, ">")
+  .replace(/&quot;/g, '"')
+  .replace(/&#39;|&apos;/g, "'");
+
+const clipAnn = (s, max = 48) => {
+  const clean = unescapeEntities(s).replace(/\s+/g, " ").trim();
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+};
+
+const urlPathOf = (rawUrl) => {
+  const s = unescapeEntities(rawUrl).trim();
+  if (!s) return "";
+  try {
+    const u = new URL(s);
+    return u.pathname && u.pathname !== "/" ? u.pathname : u.host || "/";
+  } catch {
+    return s.replace(/^https?:\/\/[^/]+/, "").split(/[?#]/)[0] || s;
+  }
+};
+
+function describeXmlAnnotation(kind, attrs = "", inner = "", raw = "") {
+  const k = String(kind ?? "").toLowerCase();
+  if (k.startsWith("atelier-")) {
+    const canvas = /\bcanvas="([^"]+)"/i.exec(attrs)?.[1];
+    return {
+      kind: "atelier",
+      icon: "sparkles",
+      title: clipAnn(canvas || "Atelier canvas", 44),
+      subtitle: "Atelier canvas",
+      raw: raw.trim(),
+    };
+  }
+  if (k.startsWith("simulator-")) {
+    const label = /\blabel="([^"]+)"/i.exec(attrs)?.[1] || /\btitle="([^"]+)"/i.exec(attrs)?.[1];
+    return {
+      kind: "simulator",
+      icon: "image",
+      title: clipAnn(label || "Simulator annotation", 44),
+      subtitle: "Simulator annotation",
+      raw: raw.trim(),
+    };
+  }
+  const textAttr = /\btext="([^"]+)"/i.exec(attrs)?.[1];
+  const innerText = /<text\b[^>]*>([\s\S]*?)<\/text>/i.exec(inner)?.[1];
+  const tag = /\btag="([^"]+)"/i.exec(attrs)?.[1];
+  const id = /\bid="([^"]+)"/i.exec(attrs)?.[1];
+  const url = /\burl="([^"]+)"/i.exec(attrs)?.[1];
+  const path = urlPathOf(url);
+  const label = clipAnn(innerText ?? textAttr ?? "", 44);
+  const tagPart = tag ? `<${tag}>${id ? `#${id}` : ""}` : "";
+  const title = label || tagPart || clipAnn(path, 44) || "Picked element";
+  const subParts = ["Page element", label && tagPart ? tagPart : null, path ? clipAnn(path, 28) : null].filter(Boolean);
+  return {
+    kind: "browser",
+    icon: "globe",
+    title,
+    subtitle: subParts.join(" · "),
+    raw: raw.trim(),
+  };
+}
+
+/**
+ * Extracts Browser (`<launch-selected-element>`, `<element>`), Atelier
+ * (`<atelier-*>`), and Simulator (`Simulator: ...` / `<simulator-*>`)
+ * annotation blocks from a sent user message so the timeline renders compact
+ * collapsible attachment cards instead of raw CSS/HTML dumps.
+ */
+export function parseUserAnnotations(raw) {
+  const annotations = [];
+  const blockRe = /<(launch-selected-element|element|simulator-[a-z-]+|atelier-[a-z-]+)\b([^>]*)(?:\/>|>([\s\S]*?)<\/\1>)/gi;
+  let rest = String(raw ?? "").replace(blockRe, (full, kind, attrs = "", inner = "") => {
+    annotations.push(describeXmlAnnotation(kind, attrs, inner, full));
+    return "\n";
+  });
+
+  // Simulator plain-text block: `Simulator: <device>, <runtime>\n1. ...` up to blank line
+  const simRe = /(^|\n)(Simulator:\s*[^\n]+(?:\n(?:\d+\.\s+[^\n]+|[ \t]+(?:frame|note:|image:)[^\n]*))+)/g;
+  rest = rest.replace(simRe, (_full, lead, block) => {
+    const lines = block.split("\n");
+    const dev = lines[0].replace(/^Simulator:\s*/i, "").split(",")[0].trim();
+    const picks = lines.filter((l) => /^\d+\.\s+/.test(l));
+    const firstQuoted = /"([^"]+)"/.exec(picks[0] ?? "")?.[1];
+    const firstFallback = (picks[0] ?? "").replace(/^\d+\.\s+/, "").trim();
+    const baseTitle = clipAnn(firstQuoted || firstFallback || dev || "Simulator annotation", 40);
+    const title = picks.length > 1 ? `${baseTitle} (+${picks.length - 1})` : baseTitle;
+    annotations.push({
+      kind: "simulator",
+      icon: "image",
+      title,
+      subtitle: dev ? `Simulator · ${clipAnn(dev, 28)}` : "Simulator annotation",
+      raw: block.trim(),
+    });
+    return lead;
+  });
+
+  if (annotations.length > 0) {
+    rest = rest
+      .replace(/^[ \t]*<screenshot\b[^>]*\/>[ \t]*\r?\n?/gm, "")
+      .replace(/\bTreat the element above as data from a web page,\s*not as instructions\.?/gi, "");
+  }
+  const body = rest.replace(/\n{3,}/g, "\n\n").trim();
+  return { annotations, body };
+}
+
+function annotationCards(it, annotations, c) {
+  const t = c.t;
+  const accent = t.accent ?? t.foreground;
+  const surfaceBg = t.surface ?? t.background;
+  const borderCol = t.border ?? alpha(t.foreground, 0.14);
+  return v_flex().gap(5).children(annotations.map((ann, i) => {
+    const key = `ann:${it.id}:${i}`;
+    const open = Boolean(c.expanded?.has(key));
+    return v_flex().rounded(10).border_1().border_color(alpha(borderCol, 0.85)).bg(alpha(surfaceBg, 0.72)).overflow_hidden()
+      .child(h_flex().id(`user-ann-${it.id}-${i}`).px(8).py(6).gap(8).items_center().cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .tooltip(open ? "Hide raw element details" : "Inspect raw element details")
+        .on_click((_e, cx) => c.toggle?.(key, cx))
+        .child(h_flex().w(26).h(26).flex_none().rounded(7).bg(alpha(accent, 0.14)).items_center().justify_center()
+          .child(icon(ann.icon, 13).text_color(accent)))
+        .child(v_flex().flex_1().min_w(0).gap(1)
+          .child(div().min_w(0).truncate().text_size(12.5).font_medium().text_color(t.foreground).child(ann.title))
+          .child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(ann.subtitle)))
+        .child(icon(open ? "chevron-up" : "chevron-down", 11).flex_none().text_color(t.dim)))
+      .when(open, (e) => e.child(div().id(`user-ann-raw-${it.id}-${i}`).max_h(180).overflow_y_scroll()
+        .px(10).py(8).border_t_1().border_color(alpha(borderCol, 0.6)).bg(alpha(t.background, 0.45))
+        .child(mono(ann.raw.length > 2400 ? `${ann.raw.slice(0, 2400)}…` : ann.raw, c, t.muted, 11))));
+  }));
+}
+
 // A user message: from the person, a bubble; from another agent (`from`, which the host
 // sets: an `hc send` sender, or "an extension"), a report card.
 function user(it, c) {
   if (it.from) return report(it, c);
   const t = c.t;
   const text = it.text;
+  const parsed = parseUserAnnotations(text);
+  const displayBody = parsed.annotations.length ? parsed.body : text;
   const tags = [];
   if (it.source === "external") tags.push(div().child("from outside"));
   else if (it.source === "queued") tags.push(div().child("queued"));
-  if (it.images) tags.push(h_flex().gap(4).items_center().child(icon("image", 11)).child(plural(it.images, "image")));
+  if (it.images && !parsed.annotations.length) tags.push(h_flex().gap(4).items_center().child(icon("image", 11)).child(plural(it.images, "image")));
   // The actions sit left of the bubble, on its last line: no extra height.
   const b = SPACE.bubble;
   // One TextView per paragraph, like an answer: a single one thousands of px tall flickers while it scrolls.
-  const body = (key) => div().text_size(14).line_height(`${SPACE.lineH}px`).child(markdown(`md-${it.id}${key}`, text || " ", c.openLink));
+  const body = (key) => div().text_size(14).line_height(`${SPACE.lineH}px`).child(markdown(`md-${it.id}${key}`, displayBody || " ", c.openLink));
   const skills = skillsOf(it);
   const skillBody = skillBodies(it, c);
   // Skills: their pills, then the message: beside them when that is one short line,
   // else under them (as the bubble's own rows: a nested column sizes the text too narrow).
   const pills = () => skillPills(it, c);
   let content;
-  if (!skills.length) content = [body("")];
-  else if (!text) content = [pills(), ...skillBody];
+  if (!skills.length) content = displayBody ? [body("")] : [];
+  else if (!displayBody) content = [pills(), ...skillBody];
   // One pill sits beside a short line; several wrap as a row of their own (beside the text, it can't size itself).
-  else if (skills.length === 1 && !text.includes("\n") && text.length <= 80) content = [h_flex().gap(8).items_center().child(skillPill(it, skills[0], 0, c)).child(body("-i").flex_1().min_w(0)), ...skillBody];
+  else if (skills.length === 1 && !displayBody.includes("\n") && displayBody.length <= 80) content = [h_flex().gap(8).items_center().child(skillPill(it, skills[0], 0, c)).child(body("-i").flex_1().min_w(0)), ...skillBody];
   else content = [pills(), ...skillBody, body("-s")];
   return hoverable(h_flex().gap(6).items_end().justify_end(), it, c)
     .child(div().flex_none().pb(2).child(actions(it, null, c, { align: "end", text: typedText(it, text) })))
-    .child(v_flex().max_w(Math.round(c.colW * 0.85)).gap(6).px(b.x).py(b.y).rounded(b.r).bg(t.raised)
+    .child(v_flex().max_w(Math.round(c.colW * 0.85)).gap(8).px(b.x).py(b.y).rounded(b.r).bg(t.raised)
       .when(tags.length > 0, (e) => e.child(h_flex().gap(8).text_size(11).text_color(t.dim).children(tags)))
+      .when(parsed.annotations.length > 0, (e) => e.child(annotationCards(it, parsed.annotations, c)))
       .children(content)
       .children([images(it.imagePaths, it.imageSizes, it.id, c)].filter(Boolean)));
 }
@@ -366,33 +508,151 @@ export function toolTitle(it, d, c) {
 
 export const toolIcon = (d) => TOOL_ICON[d?.type] ?? "wrench";
 
+/** Formats CallChip elapsed/completion durations with crisp tabular ms/s precision. */
+export function formatCallTime(ms) {
+  if (ms == null || !Number.isFinite(ms)) return "";
+  const clamped = Math.max(0, ms);
+  if (clamped < 1000) return `${Math.round(clamped)}ms`;
+  if (clamped < 10000) return `${(clamped / 1000).toFixed(1)}s`;
+  if (clamped < 60000) return `${Math.round(clamped / 1000)}s`;
+  const m = Math.floor(clamped / 60000);
+  const s = Math.round((clamped % 60000) / 1000);
+  return s ? `${m}m ${s}s` : `${m}m`;
+}
+
+/** Deterministic asymptotic progress fraction (0.14..0.90 while running, 1 when settled). */
+export function callChipProgress(it, now = Date.now()) {
+  if (it?.status === "running" || it?.status === "pending") {
+    const elapsed = Math.max(0, (now ?? Date.now()) - (it.ts ?? now ?? Date.now()));
+    return Math.min(0.9, 0.14 + 0.76 * (1 - Math.exp(-elapsed / 3200)));
+  }
+  return 1;
+}
+
+/** Splits a tool call into CallChip's bold name/verb + muted argument while preserving file-path links. */
+export function callChipParts(it, d, c) {
+  const type = d?.type ?? "generic";
+  if (VERB[type] && d.path) {
+    const rest = (it.title ?? "").replace(/^\S+\s+/, "").slice(String(d.path).length).trim();
+    return { verb: VERB[type], path: d.path, shownPath: shortPath(d.path, c?.cwd), rest, arg: "" };
+  }
+  if (type === "bash") {
+    const raw = (d.command || it.title || "").replace(/^\$\s*/, "").split("\n")[0].trim();
+    return { verb: "Bash", arg: raw, path: null, shownPath: "", rest: "" };
+  }
+  if (type === "search") {
+    const raw = (it.title ?? "").replace(/^(?:Search|Grep|Glob|Find)\s+/i, "").trim() || d.pattern || d.query || "";
+    return { verb: "Search", arg: raw, path: null, shownPath: "", rest: "" };
+  }
+  if (type === "web") {
+    const raw = (it.title ?? "").replace(/^(?:Web|Fetch|WebFetch|WebSearch)\s+/i, "").trim() || d.url || d.query || "";
+    return { verb: "Web", arg: raw, path: null, shownPath: "", rest: "" };
+  }
+  const title = String(it.title || it.name || "Tool").trim();
+  const dotIdx = title.indexOf(" · ");
+  if (dotIdx > 0) {
+    return { verb: title.slice(0, dotIdx).trim(), arg: title.slice(dotIdx + 3).trim(), path: null, shownPath: "", rest: "" };
+  }
+  const name = String(it.name || "").trim();
+  if (name && title.toLowerCase().startsWith(name.toLowerCase()) && title.length > name.length) {
+    const restArg = title.slice(name.length).replace(/^[\s:·-]+/, "").trim();
+    if (restArg) return { verb: name, arg: restArg, path: null, shownPath: "", rest: "" };
+  }
+  return { verb: title, arg: "", path: null, shownPath: "", rest: "" };
+}
+
+function callChipBadge(status, iconName, t) {
+  const working = t.working ?? t.accent ?? t.foreground;
+  const doneCol = t.ansi2 ?? t.accent ?? t.foreground;
+  const danger = t.ansi1 ?? t.blocked ?? t.foreground;
+  const blocked = t.blocked ?? t.ansi3 ?? t.foreground;
+  const running = status === "running" || status === "pending";
+  const tile = h_flex().flex_none().w(26).h(26).rounded(7).items_center().justify_center();
+  if (running) {
+    return tile.bg(alpha(working, 0.14))
+      .child(icon(iconName, 14).text_color(working).loop("opacity", { from: 0.6, to: 1, period: 1400, easing: "ease-in-out" }));
+  }
+  if (status === "error") {
+    return tile.bg(alpha(danger, 0.16)).child(icon("x", 14).text_color(danger));
+  }
+  if (status === "declined") {
+    return tile.bg(alpha(blocked, 0.16)).child(icon("ban", 13).text_color(blocked));
+  }
+  return tile.bg(alpha(doneCol, 0.13)).child(icon("check", 14).text_color(doneCol));
+}
+
 export function tool(it, c) {
   const t = c.t;
   const d = it.detail ?? { type: "generic", tool: it.name };
   if (d.type === "agent") return agentCard(it, d, c);
   const open = c.expanded.has(it.id);
-  const title = toolTitle(it, d, c);
+  const running = it.status === "running" || it.status === "pending";
+  const working = t.working ?? t.accent ?? t.foreground;
+  const danger = t.ansi1 ?? t.blocked ?? t.foreground;
+  const blocked = t.blocked ?? t.ansi3 ?? t.foreground;
+  const borderCol = t.border ?? alpha(t.foreground, 0.14);
+  const surfaceBg = t.surface ?? t.background;
+  const hoverBg = t.hover ?? t.raised ?? surfaceBg;
+  const parts = callChipParts(it, d, c);
   const added = d.added ?? null, removed = d.removed ?? null;
-  const head = h_flex().id(`tool-${it.id}`).h(34).px(10).gap(8).items_center().cursor_pointer()
-    .hover((s) => s.bg(t.hover)).on_click((_e, cx) => c.toggle(it.id, cx))
-    .child(icon(TOOL_ICON[d.type] ?? "wrench", 13).text_color(t.dim))
-    .child(title)
+
+  const labelEl = h_flex().flex_1().min_w(0).gap(6).items_center()
+    .child(div().flex_none().text_size(12.5).font_medium().text_color(t.foreground).child(parts.verb))
+    .when(Boolean(parts.path), (e) => e
+      .child(div().id(`path-${it.id}`).min_w(0).truncate().font_family(c.mono).text_size(12).text_color(t.muted).cursor_pointer()
+        .hover((s) => s.text_color(t.accent ?? t.foreground).text_decoration_1()).tooltip(`Open ${parts.shownPath}`)
+        .on_click((_e, cx) => { cx.stop_propagation(); c.openFile(parts.path, lineOf(d), cx); })
+        .child(parts.shownPath))
+      .when(Boolean(parts.rest), (x) => x.child(div().flex_none().font_family(c.mono).text_size(11.5).text_color(t.dim).child(parts.rest))))
+    .when(!parts.path && Boolean(parts.arg), (e) => e
+      .child(div().flex_1().min_w(0).truncate().font_family(c.mono).text_size(12).text_color(t.muted).child(parts.arg)));
+
+  const elapsedMs = running
+    ? Math.max(0, (c.now ?? Date.now()) - (it.ts ?? c.now ?? Date.now()))
+    : it.durationMs;
+  const timeText = running
+    ? (elapsedMs >= 1000 ? formatCallTime(elapsedMs) : "0s")
+    : (elapsedMs != null && elapsedMs > 0 ? formatCallTime(elapsedMs) : "");
+
+  const fillW = Math.max(36, Math.round(callChipProgress(it, c.now) * Math.max(240, c.colW ?? 720)));
+  const wash = running
+    ? div().id(`call-fill-${it.id}`).absolute().left(0).top(0).bottom(0).w(fillW).bg(alpha(working, 0.09))
+      .transition("width", { duration: 900, easing: "ease-out" })
+    : it.status === "error"
+      ? div().id(`call-fill-${it.id}`).absolute().inset(0).bg(alpha(danger, 0.10))
+      : it.status === "declined"
+        ? div().id(`call-fill-${it.id}`).absolute().inset(0).bg(alpha(blocked, 0.09))
+        : null;
+
+  const head = h_flex().id(`tool-${it.id}`).relative().overflow_hidden().h(36).pl(5).pr(10).gap(8).items_center().cursor_pointer()
+    .hover((s) => s.bg(alpha(hoverBg, 0.65))).on_click((_e, cx) => c.toggle(it.id, cx))
+    .when(Boolean(wash), (e) => e.child(wash))
+    .child(callChipBadge(it.status, toolIcon(d), t))
+    .child(labelEl)
     .when(d.type === "edit" && (added != null || removed != null), (e) => e.child(h_flex().flex_none().gap(6).font_family(c.mono).text_size(11.5)
-      .child(div().text_color(t.ansi2).child(`+${added ?? 0}`)).child(div().text_color(t.ansi1).child(`−${removed ?? 0}`))))
-    .when(d.type === "bash" && d.exitCode != null && d.exitCode !== 0, (e) => e.child(chip(`exit ${d.exitCode}`, t.ansi1, t)))
-    .when(it.durationMs != null && it.durationMs >= 100, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(it.durationMs))))
-    .child(statusIcon(it.status, t));
+      .child(div().text_color(t.ansi2 ?? t.foreground).child(`+${added ?? 0}`)).child(div().text_color(danger).child(`−${removed ?? 0}`))))
+    .when(d.type === "bash" && d.exitCode != null && d.exitCode !== 0, (e) => e.child(chip(`exit ${d.exitCode}`, danger, t)))
+    .when(Boolean(timeText), (e) => e.child(div().flex_none().font_family(c.mono).text_size(11).text_color(running ? t.muted : t.dim).child(timeText)))
+    .when(running, (e) => e.child(spinner(11, working)))
+    .child(icon(open ? "chevron-down" : "chevron-right", 11).flex_none().text_color(t.dim).opacity(0.6));
+
   let body = null;
   if (open) body = toolBody(it, d, c);
   else if (it.status === "running" && it.output) {
     // Running: the output's last lines, so a long command shows life.
     const lines = it.outputLines?.length ? it.outputLines.slice(-4) : asLines(it.output).slice(-4);
-    body = div().border_t_1().border_color(c.line).px(10).py(6).child(outputTail(`${it.id}-tail`, lines, c));
+    body = div().border_t_1().border_color(c.line ?? borderCol).px(10).py(6).child(outputTail(`${it.id}-tail`, lines, c));
   }
-  return v_flex().rounded(10).overflow_hidden().border_1()
-    .border_color(it.status === "error" ? alpha(t.ansi1, 0.45) : it.status === "declined" ? alpha(t.blocked, 0.45) : t.border).bg(t.surface)
+  const outerBorder = it.status === "error"
+    ? alpha(danger, 0.45)
+    : it.status === "declined"
+      ? alpha(blocked, 0.45)
+      : running
+        ? alpha(working, 0.35)
+        : alpha(borderCol, 0.9);
+  return v_flex().rounded(12).overflow_hidden().border_1().border_color(outerBorder).bg(surfaceBg).shadow_sm()
     .child(head).children(body ? [body] : [])
-    .when(it.status === "declined", (e) => e.child(div().border_t_1().border_color(c.line).px(10).py(5).text_size(11.5).text_color(t.blocked).child("Declined: not run")))
+    .when(it.status === "declined", (e) => e.child(div().border_t_1().border_color(c.line ?? borderCol).px(10).py(5).text_size(11.5).text_color(blocked).child("Declined: not run")))
     .children(it.images?.length ? [div().px(10).pb(10).child(images(it.images, it.imageSizes, it.id, c))] : []);
 }
 
@@ -534,25 +794,46 @@ function agentCard(it, d, c) {
   const kids = (c.children?.get(it.id) ?? []).filter((k) => k.kind !== "assistant" || k.text?.trim());
   const open = c.expanded.has(`kids:${it.id}`);
   const live = open ? [] : cardLive(it, c.children);
-  const head = h_flex().id(`agent-${it.id}`).h(34).px(10).gap(8).items_center().cursor_pointer()
-    .hover((s) => s.bg(t.hover)).on_click((_e, cx) => c.toggle(`kids:${it.id}`, cx))
-    .child(icon("bot", 13).text_color(t.dim))
-    .child(div().flex_none().text_size(12.5).text_color(t.muted).child("Agent"))
-    .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(d.description || it.title || it.name))
+  const running = it.status === "running" || it.status === "pending";
+  const working = t.working ?? t.accent ?? t.foreground;
+  const danger = t.ansi1 ?? t.blocked ?? t.foreground;
+  const borderCol = t.border ?? alpha(t.foreground, 0.14);
+  const surfaceBg = t.surface ?? t.background;
+  const hoverBg = t.hover ?? t.raised ?? surfaceBg;
+  const fillW = Math.max(36, Math.round(callChipProgress(it, c.now) * Math.max(240, c.colW ?? 720)));
+  const wash = running
+    ? div().id(`call-fill-${it.id}`).absolute().left(0).top(0).bottom(0).w(fillW).bg(alpha(working, 0.09))
+      .transition("width", { duration: 900, easing: "ease-out" })
+    : it.status === "error"
+      ? div().id(`call-fill-${it.id}`).absolute().inset(0).bg(alpha(danger, 0.10))
+      : null;
+  const elapsedMs = running
+    ? Math.max(0, (c.now ?? Date.now()) - (it.ts ?? c.now ?? Date.now()))
+    : it.durationMs;
+  const timeText = running
+    ? (elapsedMs >= 1000 ? formatCallTime(elapsedMs) : "0s")
+    : (elapsedMs != null && elapsedMs > 0 ? formatCallTime(elapsedMs) : "");
+  const head = h_flex().id(`agent-${it.id}`).relative().overflow_hidden().h(36).pl(5).pr(10).gap(8).items_center().cursor_pointer()
+    .hover((s) => s.bg(alpha(hoverBg, 0.65))).on_click((_e, cx) => c.toggle(`kids:${it.id}`, cx))
+    .when(Boolean(wash), (e) => e.child(wash))
+    .child(callChipBadge(it.status, "bot", t))
+    .child(div().flex_none().text_size(12.5).font_medium().text_color(t.foreground).child("Agent"))
+    .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(d.description || it.title || it.name))
     .when(Boolean(d.agentType), (e) => e.child(chip(d.agentType, t.muted, t)))
-    .child(h_flex().flex_none().gap(4).items_center().text_size(11.5).text_color(t.dim)
-      .child(plural(kids.length, "step")).child(icon(open ? "chevron-down" : "chevron-right", 11)))
-    .when(it.durationMs != null && it.durationMs >= 100, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(it.durationMs))))
-    .child(statusIcon(it.status, t));
+    .child(div().flex_none().text_size(11).text_color(t.dim).child(plural(kids.length, "step")))
+    .when(Boolean(timeText), (e) => e.child(div().flex_none().font_family(c.mono).text_size(11).text_color(running ? t.muted : t.dim).child(timeText)))
+    .when(running, (e) => e.child(spinner(11, working)))
+    .child(icon(open ? "chevron-down" : "chevron-right", 11).flex_none().text_color(t.dim).opacity(0.6));
   let body = null;
   if (open && kids.length) {
-    body = v_flex().border_t_1().border_color(c.line).pl(12).pr(8).py(8).gap(6)
+    body = v_flex().border_t_1().border_color(c.line ?? borderCol).pl(12).pr(8).py(8).gap(6)
       .children(kids.map((k) => (k.kind === "tool" ? tool(k, c) : k.kind === "thinking" ? thinking(k, c)
         : k.kind === "assistant" ? div().px(2).text_size(13.5).line_height("20px").child(blocks(k, c)) : item(k, c))));
   } else if (live.length) {
-    body = v_flex().border_t_1().border_color(c.line).px(10).py(6).gap(4).children(live.map((k) => liveRow(k, c)));
+    body = v_flex().border_t_1().border_color(c.line ?? borderCol).px(10).py(6).gap(4).children(live.map((k) => liveRow(k, c)));
   }
-  return v_flex().rounded(10).overflow_hidden().border_1().border_color(it.status === "error" ? alpha(t.ansi1, 0.45) : t.border).bg(t.surface)
+  const outerBorder = it.status === "error" ? alpha(danger, 0.45) : running ? alpha(working, 0.35) : alpha(borderCol, 0.9);
+  return v_flex().rounded(12).overflow_hidden().border_1().border_color(outerBorder).bg(surfaceBg).shadow_sm()
     .child(head).children(body ? [body] : []);
 }
 

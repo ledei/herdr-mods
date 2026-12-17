@@ -229,56 +229,74 @@ export class QuestionsForm {
   view(t, answer, c, id, scroll) {
     const qs = this.questions;
     const ready = this.answers() != null;
+    const accent = t.accent ?? t.foreground;
+    const accentFg = t.accent_foreground ?? t.background;
+    const raised = t.raised ?? t.surface ?? t.background;
+    const hover = t.hover ?? raised;
+    const border = t.border ?? t.input ?? t.dim ?? t.muted;
+    const inputCol = t.input ?? border;
+    const solid = t.solid ?? t.foreground;
+    const solidFg = t.solid_foreground ?? t.background;
     const blocks = qs.map((q, qi) => {
       const set = this.picked.get(q.id);
       const current = qi === this.cur.q && qs.length > 1;
       const lit = (i) => qi === this.cur.q && i === this.cur.i;
+      const optionRows = (q.options ?? []).map((o, i) => {
+        const on = set.has(o.label);
+        const active = lit(i);
+        const mark = q.multiSelect
+          ? div().flex_none().w(15).h(15).rounded(4).border_1().border_color(on ? accent : inputCol).bg(on ? accent : alpha(t.background, 0))
+            .flex().items_center().justify_center().child(on ? icon("check", 10).text_color(accentFg) : div())
+          : div().flex_none().w(15).h(15).rounded_full().border_1().border_color(on ? accent : inputCol)
+            .flex().items_center().justify_center().child(on ? div().w(7).h(7).rounded_full().bg(accent) : div());
+        return h_flex().id(`dlg-q-${q.id}-${i}`).min_h(36).px(10).py(6).gap(10).items_center().rounded(10)
+          .border_1().border_color(active ? accent : on ? alpha(accent, 0.5) : alpha(t.background, 0))
+          .bg(on ? raised : active ? alpha(raised, 0.72) : alpha(t.background, 0))
+          .when(on, (e) => e.shadow_sm())
+          .cursor_pointer()
+          .hover((s) => s.bg(on ? raised : alpha(raised, 0.6)))
+          .on_click((_e, cx) => { this.pick(qi, i); cx.notify(); })
+          .child(mark)
+          .child(v_flex().flex_1().min_w(0).gap(1)
+            .child(div().text_size(12.5).text_color(t.foreground).when(on, (e) => e.font_medium()).child(o.label))
+            .when(Boolean(o.description), (e) => e.child(div().text_size(11.5).text_color(t.dim).child(o.description))))
+          .when(qi === this.cur.q, (e) => e.child(div().flex_none().text_size(10.5).text_color(on ? accent : t.dim).child(i < 9 ? String(i + 1) : "")));
+      });
       return v_flex().flex_none().gap(6)
-        .child(h_flex().gap(8).items_center()
-          .when(Boolean(q.header), (e) => e.child(div().flex_none().h(18).px(6).rounded(6).flex().items_center().text_size(10.5)
-            .text_color(current ? t.accent : t.dim).bg(alpha(current ? t.accent : t.muted, 0.14)).child(q.header)))
+        .child(h_flex().px(6).gap(8).items_center()
+          .when(Boolean(q.header), (e) => e.child(div().flex_none().h(19).px(7).rounded(6).flex().items_center().text_size(10.5).font_medium()
+            .text_color(current ? accent : t.dim).bg(alpha(current ? accent : t.muted, 0.14)).child(q.header)))
           .child(div().flex_1().min_w(0).text_size(13).text_color(t.foreground).child(prose(`dlg-question-${q.id}`, q.question || " ", c?.openLink)))
           .when(q.multiSelect, (e) => e.child(div().text_size(11).text_color(t.dim).child("choose any"))))
-        .child(v_flex().gap(4).children((q.options ?? []).map((o, i) => {
-          const on = set.has(o.label);
-          const mark = q.multiSelect
-            ? div().flex_none().w(14).h(14).rounded(4).border_1().border_color(on ? t.accent : t.input).bg(on ? t.accent : alpha(t.background, 0))
-              .flex().items_center().justify_center().child(on ? icon("check", 10).text_color(t.accent_foreground ?? t.background) : div())
-            : div().flex_none().w(14).h(14).rounded_full().border_1().border_color(on ? t.accent : t.input)
-              .flex().items_center().justify_center().child(on ? div().w(6).h(6).rounded_full().bg(t.accent) : div());
-          return h_flex().id(`dlg-q-${q.id}-${i}`).min_h(32).px(10).py(5).gap(10).items_center().rounded(10)
-            .border_1().border_color(lit(i) ? t.accent : on ? alpha(t.accent, 0.4) : t.border).bg(on ? alpha(t.accent, 0.08) : lit(i) ? t.hover : t.background).cursor_pointer()
-            .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.pick(qi, i); cx.notify(); })
-            .child(mark)
-            .child(v_flex().flex_1().min_w(0)
-              .child(div().text_size(12.5).text_color(t.foreground).child(o.label))
-              .when(Boolean(o.description), (e) => e.child(div().text_size(11.5).text_color(t.dim).child(o.description))))
-            .when(qi === this.cur.q, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child(i < 9 ? String(i + 1) : "")));
-        })))
-        .when(this.others.has(q.id), (e) => e.child(div().id(`dlg-other-${q.id}`).key_context("HerdrChatDialog")
-          .on_action("herdrchat_dialog_enter", (_e, cx) => {
-            const out = this.key("enter", { inOther: qi });
-            if (out) answer("answers", out, cx);
-            cx.notify();
-          })
-          .on_action("herdrchat_dialog_escape", (_e, cx) => { this.key("escape", { inOther: qi }); cx.notify(); })
-          .child(Input.new(this.others.get(q.id)).h(30).px(10).rounded(8).border_1().border_color(lit(this.optionCount(q)) ? t.accent : t.input)
-            .bg(t.background).text_size(12.5))));
+        .child(v_flex().w_full().p(4).gap(4).rounded(14).bg(t.background)
+          .children(optionRows)
+          .when(this.others.has(q.id), (e) => e.child(div().id(`dlg-other-${q.id}`).key_context("HerdrChatDialog")
+            .on_action("herdrchat_dialog_enter", (_e, cx) => {
+              const out = this.key("enter", { inOther: qi });
+              if (out) answer("answers", out, cx);
+              cx.notify();
+            })
+            .on_action("herdrchat_dialog_escape", (_e, cx) => { this.key("escape", { inOther: qi }); cx.notify(); })
+            .child(Input.new(this.others.get(q.id)).h(32).px(10).rounded(10).border_1().border_color(lit(this.optionCount(q)) ? accent : alpha(inputCol, 0.8))
+              .bg(raised).text_size(12.5)))));
     });
     const canAcceptAll = qs.length > 0 && qs.every((q) => (q.options?.length ?? 0) > 0);
-    return [
-      // The questions scroll when they don't fit the chat; Submit stays under them.
-      v_flex().id(`dlg-questions-${id}`).min_h(0).overflow_y_scroll().when(Boolean(scroll), (e) => e.track_scroll(scroll)).gap(SPACE.block).children(blocks),
-      h_flex().flex_none().gap(8).items_center()
-        .child(h_flex().id("dlg-submit").h(30).px(14).items_center().rounded(10).cursor_pointer()
-          .bg(ready ? t.solid : t.raised).text_color(ready ? t.solid_foreground : t.dim).text_size(12.5).font_medium()
-          .hover((s) => s.opacity(0.88)).on_click((_e, cx) => { const a = this.answers(); if (a) answer("answers", a, cx); })
-          .child("Submit"))
-        .when(canAcceptAll, (e) => e.child(h_flex().id("dlg-yes-all").h(30).px(12).items_center().rounded(10).cursor_pointer()
-          .border_1().border_color(t.input).bg(t.raised).text_color(t.foreground).text_size(12.5).font_medium()
-          .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { const a = this.acceptAll(); if (a) answer("answers", a, cx); })
+    const footer = v_flex().flex_none().gap(6)
+      .child(h_flex().w_full().gap(6)
+        .when(canAcceptAll, (e) => e.child(h_flex().id("dlg-yes-all").flex_1().h(40).px(14).items_center().justify_center().rounded(14).cursor_pointer()
+          .border_1().border_color(alpha(border, 0.9)).bg(raised).text_color(t.foreground).text_size(13.5).font_medium()
+          .hover((s) => s.bg(hover)).on_click((_e, cx) => { const a = this.acceptAll(); if (a) answer("answers", a, cx); })
           .child("Yes to all")))
-        .child(div().text_size(11).text_color(t.dim).child(this.hint())),
+        .child(h_flex().id("dlg-submit").flex_1().h(40).px(14).items_center().justify_center().rounded(14).cursor_pointer()
+          .border_1().border_color(ready ? solid : alpha(border, 0.7))
+          .bg(ready ? solid : raised).text_color(ready ? solidFg : t.dim).text_size(13.5).font_semibold()
+          .hover((s) => s.opacity(ready ? 0.9 : 1)).on_click((_e, cx) => { const a = this.answers(); if (a) answer("answers", a, cx); })
+          .child("Submit")))
+      .child(div().px(6).pb(2).text_size(11).text_color(t.dim).child(this.hint()));
+    return [
+      // The questions scroll when they don't fit the chat; AgentGate action bar stays under them.
+      v_flex().id(`dlg-questions-${id}`).min_h(0).overflow_y_scroll().when(Boolean(scroll), (e) => e.track_scroll(scroll)).gap(SPACE.block).children(blocks),
+      footer,
     ];
   }
 }

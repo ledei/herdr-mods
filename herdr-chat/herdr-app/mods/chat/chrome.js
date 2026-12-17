@@ -228,37 +228,75 @@ function contextPopover(v, t) {
         .child(icon("rotate", 11)).child("Compact")))));
 }
 
+const SPARK = "#905bff";
+const SPARK_LIGHT = "#c4a8ff";
+
+/** Blends two hex colors into an opaque #rrggbb so overlapping slider pieces never double-composite a seam. */
+function mixHex(bg, fg, ratio) {
+  if (typeof bg !== "string" || typeof fg !== "string" || !/^#[0-9a-fA-F]{6}/.test(bg) || !/^#[0-9a-fA-F]{6}/.test(fg)) {
+    return alpha(fg, ratio);
+  }
+  const ch = (hex, off) => parseInt(hex.slice(off, off + 2), 16);
+  const lerp = (off) => Math.round(ch(bg, off) + (ch(fg, off) - ch(bg, off)) * ratio).toString(16).padStart(2, "0");
+  return `#${lerp(1)}${lerp(3)}${lerp(5)}`;
+}
+
 function effortPopover(v, t) {
   const levels = v.thinkingLevels();
   const cur = v.store.state.thinking ?? levels[0] ?? "default";
   const shown = v.effortDraft ?? cur;
   const idx = Math.max(0, levels.indexOf(shown));
   const maxed = levels.length > 1 && idx === levels.length - 1;
-  const accent = t.accent ?? t.foreground;
+  const TRACK_W = 244;
+  const PILL_H = 28;
+  const INSET = PILL_H / 2;
+  const INNER_W = TRACK_W - PILL_H;
+  const maxVal = Math.max(1, levels.length - 1);
+  const popoverBg = t.popover ?? t.surface ?? t.background;
+  const fillColor = maxed ? SPARK : mixHex(popoverBg, t.foreground, 0.28);
 
-  return v_flex().id("effort-slider-popover").w(268).p(12).gap(10).rounded(16).border_1().border_color(t.border)
-    .bg(t.popover ?? t.surface ?? t.background).shadow_md()
-    .child(v_flex().items_center().gap(2)
-      .child(div().text_size(10.5).text_color(t.dim).child("Thinking effort"))
-      .child(div().text_size(15).font_semibold().text_color(maxed ? accent : t.foreground).child(shown)))
-    .when(Boolean(v.effortSlider && levels.length > 1), (e) => e.child(Slider.new(v.effortSlider).child(
-      SliderTrack.new(v.effortSlider).flex().items_center().h(28).w_full().child(
-        SliderIndicator.new(v.effortSlider)
-          .relative().w_full().h(12).rounded_full().bg(alpha(t.foreground, 0.1))
-          .range_style((fill) => fill.rounded_full().bg(maxed ? accent : alpha(t.foreground, 0.3)))
-          .child(
-            SliderThumb.new(v.effortSlider)
-              .size(20).rounded_full()
-              .bg(maxed ? accent : t.foreground)
-              .shadow_md().ml(-10),
+  // Detent dots sit inside SliderIndicator (above range fill, below SliderThumb)
+  // so every stop stays crisply visible while the white thumb cleanly covers the active stop.
+  const detentDots = levels.map((lvl, i) => {
+    const cx = Math.round((i / maxVal) * INNER_W - 2);
+    return div().id(`effort-dot-${lvl}`).absolute().left(cx).top(12).size(4).rounded_full()
+      .bg(i <= idx ? alpha("#ffffff", maxed ? 0.72 : 0.62) : alpha(t.foreground, 0.28));
+  });
+
+  return v_flex().id("effort-slider-popover").w(268).px(12).pt(12).pb(10).gap(8).rounded(16).border_1()
+    .border_color(maxed ? alpha(SPARK, 0.42) : t.border)
+    .bg(popoverBg).shadow_lg()
+    .child(div().w_full().text_center().text_size(15).font_semibold()
+      .text_color(maxed ? SPARK_LIGHT : t.foreground).child(shown))
+    .when(Boolean(v.effortSlider && levels.length > 1), (e) => e.child(
+      div().relative().w(TRACK_W).h(32).flex().items_center()
+        // Outer capsule track + full-diameter 28px opaque left cap (exact 14px radius, zero overlap seam)
+        .child(div().absolute().left(0).top(2).w(TRACK_W).h(PILL_H).rounded_full().bg(alpha(t.foreground, 0.09))
+          .child(div().absolute().left(0).top(0).w(PILL_H).h(PILL_H).rounded_full().bg(fillColor)))
+        .child(div().relative().w(TRACK_W).h(32).px(INSET).flex().items_center().child(
+          Slider.new(v.effortSlider).w_full().child(
+            SliderTrack.new(v.effortSlider).flex().items_center().h(32).w_full().child(
+              SliderIndicator.new(v.effortSlider)
+                .relative().w_full().h(PILL_H).bg(alpha(t.foreground, 0))
+                .range_style((fill) => fill.h(PILL_H).bg(fillColor))
+                .children(detentDots)
+                // 28px concentric thumb-cap completes the right end of the active fill at every position
+                // and centers the 22px white knob with an exact 3px inset (r_outer 14 - gap 3 = r_inner 11).
+                .child(
+                  SliderThumb.new(v.effortSlider)
+                    .size(PILL_H).rounded_full().bg(fillColor).ml(-INSET)
+                    .flex().items_center().justify_center()
+                    .child(div().size(22).rounded_full().bg("#ffffff").shadow_sm()),
+                ),
+            ),
           ),
-      ),
-    )))
+        )),
+    ))
     .when(levels.length > 0, (e) => e.child(h_flex().w_full().justify_between().gap(2)
       .children(levels.map((lvl) => {
         const active = lvl === shown;
-        const activeBg = active ? alpha(maxed ? accent : t.foreground, 0.14) : alpha(t.foreground, 0);
-        const activeColor = active ? (maxed ? accent : t.foreground) : t.dim;
+        const activeBg = active ? (maxed ? alpha(SPARK, 0.22) : alpha(t.foreground, 0.14)) : alpha(t.foreground, 0);
+        const activeColor = active ? (maxed ? SPARK_LIGHT : t.foreground) : t.dim;
         return h_flex().id(`effort-step-${lvl}`).h(22).px(6).items_center().justify_center().rounded(6)
           .cursor_pointer().text_size(11).font_medium().bg(activeBg).text_color(activeColor)
           .hover((st) => st.bg(t.hover).text_color(t.foreground))
@@ -311,15 +349,14 @@ export function footerControls(v, t, { width }) {
   const thinkingChip = caps?.thinkingLevels?.length > 0;
   const level = s.thinking ?? "default";
   const shownLevel = v.effortDraft ?? level;
-  const maxEffort = shownLevel === "max" || shownLevel === "xhigh";
+  const maxEffort = v.isMaxEffort ? v.isMaxEffort() : (shownLevel === "max" || shownLevel === "xhigh");
   if (thinkingChip) {
-    const accentColor = t.accent ?? t.foreground;
     const trigger = chipEl("chip-thinking", t, {
       tip: withKey(withKey(`Thinking level: ${shownLevel} · drag or click`, "effort"), "cycleEffort"),
       active: Boolean(v.effortOpen),
-      accent: maxEffort,
     }).cursor_pointer()
-      .hover((st) => st.bg(maxEffort ? alpha(accentColor, 0.18) : t.hover).text_color(maxEffort ? accentColor : t.foreground))
+      .when(maxEffort, (e) => e.bg(alpha(SPARK, 0.16)).text_color(SPARK_LIGHT))
+      .hover((st) => st.bg(maxEffort ? alpha(SPARK, 0.24) : t.hover).text_color(maxEffort ? SPARK_LIGHT : t.foreground))
       .when(tiny, (e) => e.px(6))
       .child(icon("sparkles", 12.5)).when(!tiny, (e) => e.child(shownLevel)).child(chevron());
     left.push(Popover.new("effort-popover").anchor("bottom_left").open(Boolean(v.effortOpen))

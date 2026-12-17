@@ -14,7 +14,7 @@
 //   HerdrChatQuestions the same for a questions card, and Space ticks
 // Esc is ours in all of them.
 
-import { div } from "gpui-kit";
+import { Background, PathBuilder, div } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea } from "gpui-base";
 import { alpha, baseName, fileChip, icon, spinner, thumbnail } from "./util.js";
 import { applyShiftEnter, exportMessage, findLineStartMarkers, hasLeadingIndent, indentLines, quoteBarRanges } from "./markdown.js";
@@ -81,8 +81,30 @@ export function rank(name, q) {
 // (`/skill:diagnose`), so the value reads as typed; the pill shows its name.
 export const skillToken = (s) => ({ id: `skill:${s.command}`, text: `/${s.command}`, label: s.name });
 
-/** Inline Mention Deck pill token metadata for an @terminal/agent or @file selection. */
+/** Inline Mention Deck pill token metadata for an @image, @attachment, @terminal/agent, or @file selection. */
 export function mentionToken(itemOrText) {
+  if (itemOrText && typeof itemOrText === "object" && itemOrText.kind === "image") {
+    const idx = Math.max(1, Number(itemOrText.index) || 1);
+    const detail = String(itemOrText.detail ?? "").replace(/:/g, " ");
+    return {
+      id: `mention:img:${idx}:${detail}`,
+      text: `[Image ${idx}]`,
+      label: `Image ${idx}`,
+    };
+  }
+  if (itemOrText && typeof itemOrText === "object" && itemOrText.kind === "attachment") {
+    const idx = Math.max(1, Number(itemOrText.index) || 1);
+    const imgIdx = itemOrText.imageIndex ? Math.max(1, Number(itemOrText.imageIndex)) : null;
+    const rawTitle = String(itemOrText.title ?? `Attachment ${idx}`).replace(/\s+/g, " ").trim();
+    const short = rawTitle.length > 26 ? `${rawTitle.slice(0, 25)}…` : rawTitle;
+    const src = String(itemOrText.source ?? "browser").replace(/:/g, "");
+    const refText = imgIdx ? `[Image ${imgIdx}: ${short}]` : `[Element ${idx}: ${short}]`;
+    return {
+      id: `mention:att:${src}:${idx}:${short}`,
+      text: refText,
+      label: `${imgIdx ?? idx} · ${short}`,
+    };
+  }
   if (itemOrText && typeof itemOrText === "object" && itemOrText.kind === "hc") {
     const addr = String(itemOrText.address ?? "");
     const label = itemOrText.name ? `${addr} · ${itemOrText.name}` : addr;
@@ -103,6 +125,14 @@ export function mentionToken(itemOrText) {
 /** Parses `mention:...` inline token ids back into badge metadata. */
 export function parseMentionTokenId(id) {
   if (typeof id !== "string") return null;
+  if (id.startsWith("mention:img:")) {
+    const parts = id.split(":");
+    return { kind: "image", index: Number(parts[2]) || 1, detail: parts.slice(3).join(":") };
+  }
+  if (id.startsWith("mention:att:")) {
+    const parts = id.split(":");
+    return { kind: "attachment", source: parts[2] || "browser", index: Number(parts[3]) || 1, title: parts.slice(4).join(":") };
+  }
   if (id.startsWith("mention:file:")) return { kind: "file", path: id.slice(13) };
   if (id.startsWith("mention:hc:")) {
     const parts = id.split(":");
@@ -113,6 +143,61 @@ export function parseMentionTokenId(id) {
 
 // An image chip's thumbnail: a fixed box, so the composer keeps its height while the image loads.
 const THUMB = { w: 64, h: 48 };
+
+const SPARK_HEX = "#905bff";
+const SPARK_DEEP = "#6d3bff";
+
+/**
+ * Pure descriptor for the static, zero-lag max-effort violet glow inside the composer.
+ * Uses smooth Metal GPU oklab gradients (`paint_path`) when available so there are zero
+ * horizontal step seams and zero background re-renders.
+ */
+export function maxEffortGlowSpec() {
+  return {
+    height: 76,
+    baseStops: [
+      { color: alpha(SPARK_HEX, 0.22), at: 0 },
+      { color: alpha(SPARK_HEX, 0), at: 0.92 },
+    ],
+    coreStops: [
+      { color: alpha(SPARK_DEEP, 0.18), at: 0 },
+      { color: alpha(SPARK_HEX, 0), at: 0.42 },
+    ],
+  };
+}
+
+function maxEffortGlow(cx, active) {
+  if (!active) return null;
+  const spec = maxEffortGlowSpec();
+  const canPaint = Boolean(cx?.paint_path && PathBuilder?.fill && Background?.linear_gradient && Background?.stop);
+  const layer = div().id("composer-max-glow").absolute().left(0).right(0).bottom(0).h(spec.height).rounded_b(19).overflow_hidden();
+
+  if (canPaint) {
+    const rect = () => PathBuilder.fill()
+      .move_to("0%", "0%").line_to("100%", "0%").line_to("100%", "100%").line_to("0%", "100%").close().build();
+    const baseGrad = Background.linear_gradient(
+      0,
+      Background.stop(spec.baseStops[0].color, spec.baseStops[0].at),
+      Background.stop(spec.baseStops[1].color, spec.baseStops[1].at),
+    ).color_space("oklab");
+    const coreGrad = Background.linear_gradient(
+      0,
+      Background.stop(spec.coreStops[0].color, spec.coreStops[0].at),
+      Background.stop(spec.coreStops[1].color, spec.coreStops[1].at),
+    ).color_space("oklab");
+    return layer
+      .child(cx.paint_path(rect(), baseGrad).absolute().inset(0))
+      .child(cx.paint_path(rect(), coreGrad).absolute().inset(0));
+  }
+
+  // Soft 12-step fallback when paint_path isn't present in headless test stubs
+  const steps = Array.from({ length: 12 }, (_, i) => {
+    const frac = (i + 1) / 12;
+    return { h: Math.round(spec.height * frac), a: Number((0.014 * (1 - frac * 0.45)).toFixed(4)) };
+  });
+  return layer
+    .children(steps.map((b, i) => div().id(`composer-glow-${i}`).absolute().left(0).right(0).bottom(0).h(b.h).rounded_b(19).bg(alpha(SPARK_HEX, b.a))));
+}
 
 export class Composer {
   // `skills()`: the chat's skill commands, [{command, name}] (main.js).
@@ -488,8 +573,11 @@ export class Composer {
       const start = head.length - mid[2].length - 1;
       if (!inPill(start)) return { kind: "slash", query: mid[2], start, skillsOnly: true };
     }
-    const at = /(^|\s)@([^\s@]*)$/.exec(v);
-    if (at) return { kind: "files", query: at[2] };
+    const at = /(^|\s)@([^\s@]*)$/.exec(head);
+    if (at) {
+      const start = head.length - at[2].length - 1;
+      if (!inPill(start)) return { kind: "files", query: at[2], start };
+    }
     return null;
   }
 
@@ -505,24 +593,57 @@ export class Composer {
     this.insertMention(`@${path}`);
   }
 
-  // Replace "@query" at the end with an @mention inline pill (literal text preserved in value).
+  // Replace "@query" at the cursor with an @mention inline pill (literal text preserved in value).
   insertMention(itemOrText) {
     const tok = mentionToken(itemOrText);
-    const m = /(^|\s)@([^\s@]*)$/.exec(this.value);
+    const cur = this.selectedRange().end;
+    const head = this.value.slice(0, cur);
+    const m = /(^|\s)@([^\s@]*)$/.exec(head);
     if (m && typeof this.ta?.replace_with_token === "function") {
       const start = m.index + m[1].length;
-      const end = this.value.length;
+      const end = cur;
+      const tail = this.value.slice(end);
+      const padAfter = tail && /^\s/.test(tail) ? "" : " ";
       this.withSyncing(() => {
         this.ta.set_selected_range({ start, end });
         this.ta.replace_with_token(tok);
-        this.ta.replace(" ");
+        if (padAfter) this.ta.replace(padAfter);
         this.value = this.ta.value();
-        this.cursor = start + tok.text.length + 1;
+        this.cursor = start + tok.text.length + padAfter.length;
+        this.ta.set_selected_range({ start: this.cursor, end: this.cursor });
+      });
+    } else if (m) {
+      const start = m.index + m[1].length;
+      const v = `${this.value.slice(0, start)}${tok.text} ${this.value.slice(cur)}`;
+      this.set(v, { start: start + tok.text.length + 1, end: start + tok.text.length + 1 });
+    } else {
+      this.insertInlineRef(itemOrText);
+    }
+    this.menu = null;
+  }
+
+  /** Inserts an inline Mention Deck pill (e.g. [Image 1]) directly at the current cursor position. */
+  insertInlineRef(itemOrText) {
+    const tok = mentionToken(itemOrText);
+    const sel = this.selectedRange();
+    const beforeChar = sel.start > 0 ? this.value[sel.start - 1] : "";
+    const afterChar = sel.end < this.value.length ? this.value[sel.end] : "";
+    const padBefore = beforeChar && !/\s/.test(beforeChar) ? " " : "";
+    const padAfter = afterChar && /\s/.test(afterChar) ? "" : " ";
+    if (typeof this.ta?.replace_with_token === "function") {
+      this.withSyncing(() => {
+        this.ta.set_selected_range(sel);
+        if (padBefore) this.ta.replace(padBefore);
+        this.ta.replace_with_token(tok);
+        if (padAfter) this.ta.replace(padAfter);
+        this.value = this.ta.value();
+        this.cursor = sel.start + padBefore.length + tok.text.length + padAfter.length;
         this.ta.set_selected_range({ start: this.cursor, end: this.cursor });
       });
     } else {
-      const v = this.value.replace(/(^|\s)@([^\s@]*)$/, (_m, pre) => `${pre}${tok.text} `);
-      this.set(v);
+      const next = `${this.value.slice(0, sel.start)}${padBefore}${tok.text}${padAfter}${this.value.slice(sel.end)}`;
+      const pos = sel.start + padBefore.length + tok.text.length + padAfter.length;
+      this.set(next, { start: pos, end: pos });
     }
     this.menu = null;
   }
@@ -560,12 +681,17 @@ export class Composer {
     const linkedChips = new Set(this.attachments.flatMap((a) => a.chips ?? []));
     const attCards = this.attachments.map((att, i) => {
       const loading = (att.chips ?? []).some((ch) => ch.pending);
-      const badge = h_flex().w(34).h(34).flex_none().rounded(6).border_1().border_color(t.border).bg(t.surface)
-        .items_center().justify_center()
+      const firstChip = (att.chips ?? []).find((ch) => this.chips.includes(ch));
+      const imageIndex = firstChip ? this.chips.indexOf(firstChip) + 1 : null;
+      const refItem = { kind: "attachment", index: i + 1, imageIndex, title: att.title, subtitle: att.subtitle, source: att.source || "browser" };
+      const badge = h_flex().id(`att-ref-${i}`).w(34).h(34).flex_none().rounded(6).border_1().border_color(t.border).bg(t.surface)
+        .items_center().justify_center().cursor_pointer()
+        .tooltip(`Click to reference ${mentionToken(refItem).text} at cursor`)
+        .on_click((_e, cx) => { cx.stop_propagation(); this.insertInlineRef(refItem); this.focus(); this.onChange?.(cx); cx.notify(); })
         .child(loading
           ? spinner(14, t.muted)
           : h_flex().w(20).h(20).rounded_full().bg(t.accent).text_color(t.solid_foreground)
-            .items_center().justify_center().text_size(11).font_semibold().child(String(i + 1)));
+            .items_center().justify_center().text_size(11).font_semibold().child(String(imageIndex ?? i + 1)));
       const rm = div().id(`att-x-${i}`).absolute().top(5).right(5).p(2).rounded(4).cursor_pointer()
         .text_color(t.muted).hover((s) => s.text_color(t.foreground).bg(t.hover))
         .on_click((_e, cx) => { cx.stop_propagation(); this.removeAttachment(i); cx.notify(); })
@@ -580,6 +706,15 @@ export class Composer {
     });
     const chips = this.chips.flatMap((ch, i) => {
       if (linkedChips.has(ch)) return [];
+      const refItem = { kind: "image", index: i + 1, label: `Image ${i + 1}`, detail: ch.label || "Attached image" };
+      const refBadge = h_flex().id(`chip-ref-${i}`).absolute().top(4).left(4).h(18).min_w(18).px(4).rounded(5)
+        .items_center().justify_center().cursor_pointer()
+        .bg(alpha(t.background, 0.82)).border_1().border_color(alpha(t.border, 0.9))
+        .text_size(10.5).font_semibold().text_color(t.foreground)
+        .hover((s) => s.bg(t.accent ?? t.foreground).text_color(t.solid_foreground ?? t.background))
+        .tooltip(`Click to insert [Image ${i + 1}] at cursor (or type @${i + 1})`)
+        .on_click((_e, cx) => { cx.stop_propagation(); this.insertInlineRef(refItem); this.focus(); this.onChange?.(cx); cx.notify(); })
+        .child(String(i + 1));
       const x = div().id(`chip-x-${i}`).cursor_pointer().rounded(4).hover((s) => s.text_color(t.foreground).bg(t.hover))
         .on_click((_e, cx) => { cx.stop_propagation(); this.removeChip(i); cx.notify(); }).child(icon("x", 11));
       const thumb = ch.pending
@@ -588,7 +723,8 @@ export class Composer {
         : thumbnail(`chip-${i}`, ch, THUMB.w, THUMB.h, c);
       this.drawn.push(ch.pending ? "spinner" : thumb ? "thumbnail" : "file");
       if (thumb) {
-        return [div().relative().flex_none().child(thumb.tooltip(ch.pending ? "Attaching…" : ch.label))
+        return [div().relative().flex_none().child(thumb.tooltip(ch.pending ? "Attaching…" : `${ch.label} · click #${i + 1} to mention inline`))
+          .child(refBadge)
           .child(x.absolute().top(4).right(4).p(1).bg(t.raised).border_1().border_color(t.border).text_color(t.muted))];
       }
       return [fileChip(`chip-${i}`, ch.label, t).pr(6).bg(t.raised).child(x)];
@@ -650,12 +786,14 @@ export class Composer {
       .tooltip(stop ? `Stop (Esc${stopKey ? ` · ${stopKey}` : ""})` : working ? "Steer (Enter)" : "Send (Enter)")
       .on_click((_e, cx) => c.action(stop ? "herdrchat_stop" : "herdrchat_enter", cx))
       .child(icon(stop ? "square" : "arrow-up", stop ? 11 : 15));
+    const glow = maxEffortGlow(c.cx, maxEffort);
     const borderCol = maxEffort
-      ? alpha(t.accent ?? t.foreground, this.focused ? 0.55 : 0.38)
+      ? alpha(SPARK_HEX, this.focused ? 0.58 : 0.40)
       : this.focused ? alpha(t.foreground, 0.22) : alpha(t.border ?? t.input, 0.9);
-    return v_flex().w_full().rounded(20).px(10).pt(12).pb(10).border_1().border_color(borderCol).bg(t.surface)
+    return v_flex().relative().overflow_hidden().w_full().rounded(20).px(10).pt(12).pb(10).border_1().border_color(borderCol).bg(t.surface)
       .when(this.focused, (e) => e.shadow_md())
       .when(!this.focused, (e) => e.shadow_sm())
+      .when(Boolean(glow), (e) => e.child(glow))
       .when(attCards.length > 0, (e) => e.child(h_flex().pb(8).gap(8).flex_wrap().children(attCards)))
       .child(wrap)
       .when(chips.length > 0, (e) => e.child(h_flex().px(4).pb(8).gap(6).flex_wrap().children(chips)))

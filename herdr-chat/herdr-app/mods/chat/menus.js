@@ -90,11 +90,83 @@ export function hcMentionItems(terms, query, { excludeAddress = null } = {}) {
   return out.sort((a, b) => b.score - a.score || a.index - b.index).map((x) => x.item);
 }
 
+/** Attached images and staged annotations ranked for `@` Mention Deck inline insertion. */
+export function attachmentMentionItems(attachments, chips, query) {
+  const q = String(query ?? "").trim();
+  const linked = new Set((attachments ?? []).flatMap((a) => a?.chips ?? []));
+  const raw = [];
+
+  (chips ?? []).forEach((ch, idx) => {
+    if (!ch || linked.has(ch)) return;
+    raw.push({
+      kind: "image",
+      index: idx + 1,
+      sortKey: idx + 1,
+      label: `Image ${idx + 1}`,
+      detail: String(ch.label || "Attached image"),
+    });
+  });
+
+  (attachments ?? []).forEach((att, idx) => {
+    if (!att) return;
+    const firstChip = (att.chips ?? []).find((ch) => (chips ?? []).includes(ch));
+    const imageIndex = firstChip ? (chips ?? []).indexOf(firstChip) + 1 : null;
+    raw.push({
+      kind: "attachment",
+      index: idx + 1,
+      imageIndex,
+      sortKey: imageIndex ?? ((chips ?? []).length + idx + 1),
+      title: String(att.title || `Attachment ${idx + 1}`),
+      subtitle: String(att.subtitle || "Attachment"),
+      source: att.source || "browser",
+    });
+  });
+
+  raw.sort((a, b) => a.sortKey - b.sortKey);
+  if (!q) return raw;
+  const ranked = [];
+  for (let i = 0; i < raw.length; i++) {
+    const it = raw[i];
+    const num = it.kind === "image" ? it.index : (it.imageIndex ?? it.index);
+    const score = it.kind === "image"
+      ? Math.max(
+        rank(String(num), q) * 2,
+        rank(`img${num}`, q) * 2,
+        rank(`image ${num}`, q) * 2,
+        rank("image", q),
+        rank("img", q),
+        rank(it.detail, q),
+      )
+      : Math.max(
+        rank(String(num), q) * 2,
+        rank(`img${num}`, q) * 2,
+        rank(it.title, q) * 1.5,
+        rank(it.subtitle, q),
+        rank("image", q),
+        rank("img", q),
+        rank("element", q),
+      );
+    if (score > 0) ranked.push({ it, score, i });
+  }
+  return ranked.sort((a, b) => b.score - a.score || a.i - b.i).map((x) => x.it);
+}
+
 /** Tinted rounded-square Mention Deck badge shared by @ menu rows and composer pills. */
 export function mentionBadge(meta, t, compact = false) {
   const size = compact ? 18 : 28;
   const rad = compact ? 4 : 7;
   const icSize = compact ? 11 : 15;
+  if (meta?.kind === "image") {
+    const tint = t.ansi2 ?? t.accent ?? t.foreground;
+    return h_flex().w(size).h(size).flex_none().rounded(rad).bg(alpha(tint, 0.16)).items_center().justify_center()
+      .child(icon("image", icSize).text_color(tint));
+  }
+  if (meta?.kind === "attachment") {
+    const tint = t.accent ?? t.foreground;
+    const glyph = meta.source === "atelier" ? "sparkles" : meta.source === "ios-sim" ? "image" : "globe";
+    return h_flex().w(size).h(size).flex_none().rounded(rad).bg(alpha(tint, 0.16)).items_center().justify_center()
+      .child(icon(glyph, icSize).text_color(tint));
+  }
   if (meta?.kind === "hc") {
     const tint = meta.status === "error" || meta.status === "blocked" ? t.blocked : (meta.provider ? t.accent : t.muted);
     const glyph = meta.provider ? providerIcon(meta.provider, icSize) : icon("terminal", Math.max(10, icSize - 1)).text_color(tint);
@@ -142,6 +214,18 @@ export function menuView(menu, t, o) {
     let row = h_flex().id(`menu-${i}`).h(MENTION_ROW_H).pl(8).pr(10).gap(10).items_center().rounded(8).cursor_pointer()
       .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { cx.stop_propagation(); o.onPick(i, cx); });
     if (sel) row = row.bg(t.selected);
+    if (it && typeof it === "object" && (it.kind === "image" || it.kind === "attachment")) {
+      const primary = it.kind === "image" ? it.label : it.title;
+      const secondary = it.kind === "image" ? it.detail : it.subtitle;
+      const tagText = it.kind === "image" ? `Image #${it.index}` : (it.imageIndex ? `Image #${it.imageIndex}` : `Pick #${it.index}`);
+      const tagColor = it.kind === "image" ? (t.ansi2 ?? t.accent ?? t.foreground) : (t.accent ?? t.foreground);
+      return row.child(mentionBadge(it, t, false))
+        .child(v_flex().flex_1().min_w(0)
+          .child(div().min_w(0).truncate().text_size(13).font_medium().text_color(t.foreground).child(primary))
+          .when(Boolean(secondary), (e) => e.child(div().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(secondary))))
+        .child(div().flex_none().text_size(11.5).text_color(tagColor).child(tagText))
+        .when(sel, (e) => e.child(icon("corner-down-left", 13).text_color(t.muted)));
+    }
     if (it && typeof it === "object" && it.kind === "hc") {
       const primary = it.name || it.address;
       const secondary = [it.name ? it.address : null, it.where || it.agent].filter(Boolean).join(" · ");

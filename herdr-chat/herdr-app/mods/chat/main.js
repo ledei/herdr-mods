@@ -43,7 +43,7 @@ import { branchChip, detectQuestionPrompt, emptyState, footerControls, planStrip
 import { openFile } from "./files.js";
 import { linkTarget } from "./links.js";
 import { Composer } from "./composer.js";
-import { Picker, hcMentionItems, menuView, slashItems, wheel as wheelMenu } from "./menus.js";
+import { Picker, attachmentMentionItems, hcMentionItems, menuView, slashItems, wheel as wheelMenu } from "./menus.js";
 import { DialogCard } from "./dialogs.js";
 import { Debug } from "./debug.js";
 import { Updater, quiet } from "./update.js";
@@ -190,6 +190,7 @@ export default class HerdrChat extends View {
     this.effortDraft = null;
     this.effortSlider = null;
     this.effortSliderKey = "";
+    this.effortSnapGen = 0;
     this.queueCollapsed = new Set();
     this.sideOf = p.sideOf ?? null;
     this.sideParentPane = p.sideParentPane ?? null;
@@ -1501,22 +1502,25 @@ export default class HerdrChat extends View {
       this.composer.menu = items.length ? { kind: "slash", query: w.query, items, sel, start: w.start, skillsOnly: Boolean(w.skillsOnly) } : null;
       return;
     }
-    if (prev?.kind === "files" && prev.query === w.query) return;
+    const attSig = `${this.composer.attachments.length}:${this.composer.chips.length}`;
+    if (prev?.kind === "files" && prev.query === w.query && prev.attSig === attSig) return;
+    const attItems = attachmentMentionItems(this.composer.attachments, this.composer.chips, w.query);
     const hcItems = hcMentionItems(terminals(), w.query, { excludeAddress: this.conn?.hostTerminal?.()?.address ?? null });
-    const menu = { kind: "files", query: w.query, items: hcItems.length ? hcItems : (prev?.kind === "files" ? prev.items : []), sel: 0, loading: true };
+    const immediate = [...attItems, ...hcItems];
+    const menu = { kind: "files", query: w.query, attSig, items: immediate.length ? immediate : (prev?.kind === "files" ? prev.items : []), sel: 0, loading: true };
     this.composer.menu = menu;
     const token = (this.filesToken = (this.filesToken ?? 0) + 1);
     cx.spawn(async (cx) => {
       try {
         const d = await this.req("files", { query: w.query, limit: 50 }, cx);
         if (token !== this.filesToken || this.composer.menu !== menu) return;
-        menu.items = [...hcItems, ...(d?.files ?? [])];
+        menu.items = [...immediate, ...(d?.files ?? [])];
         menu.sel = Math.min(menu.sel, Math.max(0, menu.items.length - 1));
         menu.loading = false;
         if (!menu.items.length) this.composer.menu = null;
       } catch {
         if (this.composer.menu === menu) {
-          menu.items = hcItems;
+          menu.items = immediate;
           menu.loading = false;
           if (!menu.items.length) this.composer.menu = null;
         }
@@ -1558,7 +1562,7 @@ export default class HerdrChat extends View {
     const it = m?.items?.[i ?? m.sel];
     if (!it) return;
     if (m.kind === "files") {
-      if (it && typeof it === "object" && it.kind === "hc") this.composer.insertMention(it);
+      if (it && typeof it === "object" && (it.kind === "hc" || it.kind === "image" || it.kind === "attachment")) this.composer.insertMention(it);
       else this.composer.insertFile(it);
     } else if (it.source === "skill") { // a pill; the person goes on typing
       this.composer.insertSkill({ command: it.name, name: it.name.replace(/^skill:/, "") });
@@ -2042,7 +2046,6 @@ export default class HerdrChat extends View {
   askAction(a, d, cx) {
     const digit = /^herdrchat_digit_(\d)$/.exec(a);
     if (d.method === "permission") {
-      const n = (d.choices ?? []).length;
       if (digit) return this.answer("choice", this.dialog.choiceFor(d, Number(digit[1])), cx), true;
       if (a === "herdrchat_enter") return this.answer("choice", this.dialog.choiceFor(d, "enter"), cx), true;
       if (a === "herdrchat_escape") {
@@ -2050,7 +2053,10 @@ export default class HerdrChat extends View {
         if (deny) this.answer("choice", deny, cx); else this.answer("cancel", null, cx);
         return true;
       }
-      if ((a === "herdrchat_up" || a === "herdrchat_down") && n) { this.dialog.sel = (this.dialog.sel + (a === "herdrchat_up" ? -1 : 1) + n) % n; return true; }
+      if (a === "herdrchat_up" || a === "herdrchat_down") {
+        this.dialog.movePermission(a === "herdrchat_up" ? -1 : 1, d);
+        return true;
+      }
       return false;
     }
     if (d.method === "questions") {
@@ -2164,7 +2170,40 @@ export default class HerdrChat extends View {
     cx.notify();
   }
 
+  isMaxEffort() {
+    const levels = this.thinkingLevels();
+    const shown = this.effortDraft ?? this.store.state.thinking ?? null;
+    if (!shown) return false;
+    if (levels.length > 1) return levels.indexOf(shown) === levels.length - 1;
+    return shown === "max" || shown === "xhigh";
+  }
+
+  animateEffortSliderTo(targetIdx, cx) {
+    const slider = this.effortSlider;
+    if (!slider) return;
+    const start = Number(slider.value?.() ?? targetIdx);
+    if (!Number.isFinite(start) || Math.abs(targetIdx - start) < 0.005) {
+      slider.set_value(targetIdx);
+      cx.notify();
+      return;
+    }
+    const gen = (this.effortSnapGen = (this.effortSnapGen ?? 0) + 1);
+    const duration = 75;
+    const t0 = Date.now();
+    cx.spawn(async (innerCx) => {
+      while (this.effortSnapGen === gen && this.effortSlider === slider) {
+        const p = Math.min(1, (Date.now() - t0) / duration);
+        const eased = 1 - Math.pow(1 - p, 4);
+        slider.set_value(start + (targetIdx - start) * eased);
+        innerCx.notify();
+        if (p >= 1) break;
+        await innerCx.sleep(16);
+      }
+    });
+  }
+
   releaseEffortSlider() {
+    this.effortSnapGen = (this.effortSnapGen ?? 0) + 1;
     if (this.effortSlider) {
       try { this.effortSlider.release?.(); } catch {}
       this.effortSlider = null;
@@ -2177,6 +2216,7 @@ export default class HerdrChat extends View {
     const want = Boolean(open);
     this.effortOpen = want;
     if (!want) {
+      this.effortSnapGen = (this.effortSnapGen ?? 0) + 1;
       this.effortDraft = null;
       this.debug.mark();
       cx.notify();
@@ -2191,8 +2231,9 @@ export default class HerdrChat extends View {
       const key = levels.join("|");
       if (!this.effortSlider || this.effortSliderKey !== key) {
         this.releaseEffortSlider();
-        const slider = SliderState.new({ min: 0, max: levels.length - 1, step: 1, value: idx });
+        const slider = SliderState.new({ min: 0, max: levels.length - 1, step: 0.01, value: idx });
         slider.on("change", (val, innerCx) => {
+          this.effortSnapGen = (this.effortSnapGen ?? 0) + 1;
           const lvls = this.thinkingLevels();
           const next = lvls[Math.max(0, Math.min(lvls.length - 1, Math.round(val)))];
           if (next && next !== this.effortDraft) {
@@ -2202,8 +2243,10 @@ export default class HerdrChat extends View {
         });
         slider.on("release", (val, innerCx) => {
           const lvls = this.thinkingLevels();
-          const next = lvls[Math.max(0, Math.min(lvls.length - 1, Math.round(val)))];
+          const targetIdx = Math.max(0, Math.min(lvls.length - 1, Math.round(val)));
+          const next = lvls[targetIdx];
           this.effortDraft = null;
+          this.animateEffortSliderTo(targetIdx, innerCx);
           if (next && next !== this.store.state.thinking) {
             this.fire("set_thinking", { level: next }, innerCx);
           } else {
@@ -2213,6 +2256,7 @@ export default class HerdrChat extends View {
         this.effortSlider = slider;
         this.effortSliderKey = key;
       } else {
+        this.effortSnapGen = (this.effortSnapGen ?? 0) + 1;
         this.effortSlider.set_value(idx);
       }
     } else {
@@ -2228,7 +2272,7 @@ export default class HerdrChat extends View {
     const idx = levels.indexOf(level);
     if (idx < 0) return;
     this.effortDraft = null;
-    if (this.effortSlider) this.effortSlider.set_value(idx);
+    if (this.effortSlider) this.animateEffortSliderTo(idx, cx);
     if (level !== this.store.state.thinking) this.fire("set_thinking", { level }, cx);
     else cx.notify();
     this.debug.mark();
@@ -2961,16 +3005,40 @@ export default class HerdrChat extends View {
         ["tools-dismiss", "Dismiss", "tools:dismiss"],
       ]);
     }
-    if (s.phase === "idle" && !s.dialog && !this.composer.value.trim()) {
-      const qp = detectQuestionPrompt(this.store.items);
-      if (qp && qp.itemId !== this.dismissedQuickId) {
-        return row(t.accent, icon("help", 13), qp.hasRecommended ? "Accept all recommended answers?" : "Reply to these questions?", [
-          ["quick-yes-all", "Yes to all", "quick:yes-all"],
-          ["quick-dismiss", "Dismiss", "quick:dismiss"],
-        ]);
-      }
-    }
     return null;
+  }
+
+  // Inline AgentGate quick-reply card shown directly above the composer when an idle
+  // assistant message ends with numbered/recommended questions (never blocking the top).
+  quickPromptCard(t) {
+    const s = this.store.state;
+    if (s.phase !== "idle" || s.dialog || this.composer.value.trim()) return null;
+    const qp = detectQuestionPrompt(this.store.items);
+    if (!qp || qp.itemId === this.dismissedQuickId) return null;
+    const accent = t.accent ?? t.foreground;
+    const surface = t.popover ?? t.surface ?? t.background;
+    const raised = t.raised ?? t.surface ?? t.background;
+    const hover = t.hover ?? raised;
+    const border = t.border ?? t.input ?? t.dim ?? t.muted;
+    const solid = t.solid ?? t.foreground;
+    const solidFg = t.solid_foreground ?? t.background;
+    return v_flex().id("quick-prompt-card").w_full().p(6).gap(6).rounded(20).border_1().border_color(alpha(border, 0.9)).bg(surface).shadow_lg()
+      .child(h_flex().px(8).pt(8).pb(6).gap(12).items_center()
+        .child(div().flex_none().w(40).h(40).rounded(12).flex().items_center().justify_center()
+          .bg(alpha(accent, 0.14)).border_1().border_color(alpha(accent, 0.24))
+          .child(icon("help", 18).text_color(accent)))
+        .child(v_flex().flex_1().min_w(0).gap(2)
+          .child(div().text_size(14.5).font_semibold().text_color(t.foreground).truncate()
+            .child(qp.hasRecommended ? "Accept all recommended answers?" : "Reply to these questions?"))
+          .child(div().text_size(12.5).text_color(t.muted).truncate()
+            .child(qp.hasRecommended ? "Sends the recommended default for every question above." : "Confirms all choices above in one reply."))))
+      .child(h_flex().w_full().gap(6)
+        .child(h_flex().id("quick-dismiss").flex_1().h(38).px(14).items_center().justify_center().rounded(14).cursor_pointer()
+          .border_1().border_color(alpha(border, 0.9)).bg(raised).text_color(t.foreground).text_size(13).font_medium()
+          .hover((x) => x.bg(hover)).on_click((_e, cx) => this.control("quick:dismiss", cx)).child("Dismiss"))
+        .child(h_flex().id("quick-yes-all").flex_1().h(38).px(14).items_center().justify_center().rounded(14).cursor_pointer()
+          .bg(solid).text_color(solidFg).text_size(13).font_semibold()
+          .hover((x) => x.opacity(0.9)).on_click((_e, cx) => this.control("quick:yes-all", cx)).child("Yes to all")));
   }
 
   // A new chat: nothing said yet (startup notices don't count).
@@ -3093,7 +3161,7 @@ export default class HerdrChat extends View {
       : menuView(this.composer.menu, t, { onPick: (i, cx) => this.pickMenu(i, cx), onWheel: (dy, cx) => this.wheel(dy, cx),
         onOutside: (cx) => this.outside(cx), keys: (name) => this.slashKey(name) });
     const working = this.store.working();
-    const maxEffort = s.thinking === "max" || s.thinking === "xhigh";
+    const maxEffort = this.isMaxEffort();
     const footer = footerControls(this, t, { width: Math.max(120, this.colW() - 90) });
     const keyName = (a, plain) => (chordOf(a) === "enter" ? plain : keyHint(a));
     const sendKey = keyName("steer", "Enter");
@@ -3101,13 +3169,17 @@ export default class HerdrChat extends View {
     const hintText = this.flashText?.text ?? (s.dialog ? (s.dialog.method === "permission" ? "Answer above · Esc denies" : "Answer above · Esc cancels") : working
       ? [sendKey && `${sendKey} ${s.capabilities?.steer === false ? "queues" : "steers"}`, followKey && `${followKey} after this run`, "Esc stops"].filter(Boolean).join(" · ")
       : this.composer.focused && !this.composer.value ? [sendKey && `${sendKey} sends`, "Shift+Enter new line", "/ commands", "@ mentions", this.peekMode && "Esc closes"].filter(Boolean).join(" · ") : null);
-    const composer = Popup.new("composer-anchor", this.composer.view(t, { ...c, working, maxEffort, footer, action: (a, cx) => this.action(a, cx) }))
+    const composer = Popup.new("composer-anchor", this.composer.view(t, {
+      ...c, cx, working, maxEffort, footer, action: (a, cx) => this.action(a, cx),
+    }))
       .anchor("bottom_left").w_full()
       .when(Boolean(menu), (e) => e.content(div().w(this.colW()).pb(8).child(menu)));
+    const quickPrompt = this.quickPromptCard(t);
     // Its height is in the dump: an open menu must not change it (an overlay, not the flow).
     const bottom = v_flex().id("chat-bottom").w_full().gap(8)
       .on_size_change((sz, cx) => { if (sz.height !== this.bottomH) { this.bottomH = sz.height; this.debug.mark(); } })
       .when(Boolean(s.dialog), (e) => e.child(this.dialog.view(s.dialog, s.dialogsPending, t, (k, v, cx) => this.answer(k, v, cx), c)))
+      .when(!s.dialog && Boolean(quickPrompt), (e) => e.child(quickPrompt))
       .children([widgetTray(this, above, t), queueChips(this, s, t), planStrip(this, s, t)].filter(Boolean))
       .child(composer)
       .children([widgetTray(this, below, t)].filter(Boolean))
