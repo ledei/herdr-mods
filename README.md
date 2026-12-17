@@ -8,6 +8,8 @@ Mods for [Herdr](https://github.com/herdrdev/herdr-app) that install into the st
 | [browser](browser/README.md) | A browser panel with a real native WebKit view docked in the Herdr window: tabs, element select that copies XML for your coding agent, tools for AI agents to drive their own tabs, and Chrome sign-in import. |
 | [atelier](atelier/README.md) | Live design canvases (Claude Design `.dc.html` boards) in a side panel: pan and zoom, pinned comments your agent answers, Play to click through a board as a prototype, variants, and MCP tools so Claude Code, Codex and opencode edit the canvas while you watch. |
 | [prs](prs/README.md) | GitHub pull requests in the side panel, scoped per chat or tab session: link PRs across repos, inspect checks, review threads, linked issues and files, send blockers or comments straight to chat, and `herdr-prs`: a CLI and MCP server for coding agents. |
+| [handoff](handoff/README.md) | Hand off a Claude Code, Codex, or Antigravity session to another agent tab, a fresh `herdr-chat` tab, or the clipboard, and spawn isolated `hc` co-workers (`reviewer`, `worktree`, or `split` mode). |
+| [herdr-chat](herdr-chat/README.md) | Vendored native chat UI (`./install.sh chat`) for Pi, Claude Code, Codex, Antigravity, omp and Devin inside Herdr, wired with direct panel staging from Browser, Simulator, Atelier, PRs and Handoff. |
 
 ## Install with your AI agent
 
@@ -40,7 +42,8 @@ Claude Desktop's.
 
 - **Herdr's own layout (Herdr)** can't be changed, so the installer copies it to **Herdr + mods**
   (`herdr-mods-main`) and adds the panel there; pick it in Settings > Look. Each run copies Herdr's layout again, so
-  the copy follows Herdr updates; your clicks on it (sizes, what shows) are kept.
+  the copy follows Herdr updates; your clicks on it (sizes, what shows), `herdr-chat` slots, and any custom sidebar mod
+  on `spaces` (such as `better-sidebar`) are kept.
 - **Your own layouts** that have a side panel (a `panel` node with a `panel-body` stack, as Herdr's has) get the
   tabs added in place. A layout without one is left alone, and the installer says so.
 - The panel's header shows the panels open in this space, a + to add one and a button that hides the panel. Each space
@@ -67,23 +70,37 @@ Claude Desktop's.
   (Meta's [idb](https://github.com/facebook/idb) frameworks, from the `facebook/homebrew-fb`
   package, MIT-licensed). You don't need Homebrew itself.
 
+## Requirements (prs)
+
+- Node 20 or later on `PATH` when running `./install.sh prs`.
+- [GitHub CLI (`gh`)](https://cli.github.com/) signed in (`gh auth login`).
+
 ## Install by hand
 
 ```sh
 git clone https://github.com/ledei/herdr-mods.git
 cd herdr-mods
-./install.sh browser    # or: ./install.sh ios-sim, ./install.sh atelier, ./install.sh prs
+./install.sh browser    # or: ios-sim, atelier, prs, handoff, chat, panel
 ```
 
-`install.sh <mod> [--home DIR]` installs into your Herdr home: `--home`, else `$HERDR_APP_HOME`,
-else `~/.config/herdr-app`. It copies the mod into `<home>/mods/<mod>`. For ios-sim it also
-builds the `herdr-sim` helper and installs it in `<home>/bin` with, when Node 20 or later is on your PATH,
-`herdr-android` and `herdr-simulator` (the agent tools). For browser it installs two mods, builds `herdr-web` (needs
-`swiftc`) and, if Rust is installed, `herdr-browser`. Then it adds the mod to your layouts' side panel (see One side
-panel). Run it again after a `git pull` to update: it overwrites the installed mod's files, and names each one that
-differed, so keep your own changes to a mod elsewhere.
+`install.sh [--connect-agents|--no-connect] <mod> [--home DIR]` installs into your Herdr home: `--home`, else
+`$HERDR_APP_HOME`, else `~/.config/herdr-app`. It copies the mod into `<home>/mods/<mod>` and wires its tools:
 
-Then see the mod's README ([ios-sim](ios-sim/README.md), [browser](browser/README.md), [atelier](atelier/README.md), [prs](prs/README.md)) for how to open and use it.
+- **ios-sim**: builds `herdr-sim` and installs it in `<home>/bin` with, when Node 20 or later is on your PATH,
+  `herdr-android` and `herdr-simulator` (the agent tools).
+- **browser**: installs two mods, builds `herdr-web` (needs `swiftc`) and, if Rust is installed, `herdr-browser`.
+- **atelier**: installs the Atelier mod, builds `herdr-atelier`, and installs the `atelier` CLI / MCP server.
+- **prs**: installs the `prs` mod and the `herdr-prs` CLI and MCP server (`<home>/bin/herdr-prs`, `<home>/bin/prs/`).
+- **handoff**: installs the `handoff` mod, `herdr-handoff` CLI, `setup-agents.mjs`, and co-worker templates.
+- **chat**: runs the vendored `herdr-chat/install.sh` against your Herdr home.
+
+Pass `--connect-agents` to register the mod's MCP servers and hooks in Claude Code, Codex, and Antigravity via
+`handoff/bin/setup-agents.mjs`, or `--no-connect` to skip agent config edits. Then it adds the mod to your layouts'
+side panel (see One side panel). Run it again after a `git pull` to update: it overwrites the installed mod's files,
+and names each one that differed, so keep your own changes to a mod elsewhere.
+
+Then see the mod's README ([ios-sim](ios-sim/README.md), [browser](browser/README.md), [atelier](atelier/README.md),
+[prs](prs/README.md), [handoff](handoff/README.md), [herdr-chat](herdr-chat/README.md)) for how to open and use it.
 
 ## Trade-offs of the stock version
 
