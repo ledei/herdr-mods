@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // setup-agents: idempotently installs, uninstalls, or inspects herdr-mods MCP servers (atelier, herdr-browser,
-// herdr-simulator, poo) across Claude Code, Codex, and Antigravity (agy), plus agy's PreInvocation hook.
+// herdr-simulator, herdr-prs, poo) across Claude Code, Codex, and Antigravity (agy), plus agy's PreInvocation hook.
 // Never touches real ~/.claude*, ~/.codex, or ~/.gemini configs unless --real is passed.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -13,7 +13,7 @@ const DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(DIR, '..', '..');
 const ATELIER_MCP = path.join(REPO, 'atelier', 'bin', 'atelier-mcp.mjs');
 const AGY_PREINV_HOOK = path.join(DIR, 'agy-preinvocation-hook.mjs');
-const HERDR_SERVERS = ['atelier', 'herdr-browser', 'herdr-simulator', 'herdr-swarm'];
+const HERDR_SERVERS = ['atelier', 'herdr-browser', 'herdr-simulator', 'herdr-prs', 'herdr-swarm'];
 const VALID_TARGETS = ['claude', 'codex', 'agy'];
 const TRANSLOCATED_POO_RE = /\/AppTranslocation\/.*\/Poo\.app\/.*\/poo$/;
 
@@ -319,6 +319,10 @@ function runCli() {
     },
     'herdr-simulator': {
       command: path.join(appHome, 'bin', 'herdr-simulator'),
+      args: ['mcp'],
+    },
+    'herdr-prs': {
+      command: path.join(appHome, 'bin', 'herdr-prs'),
       args: ['mcp'],
     },
     'herdr-swarm': {

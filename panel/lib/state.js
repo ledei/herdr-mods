@@ -10,6 +10,7 @@ export const PANELS = [
   { id: "browser", label: "Browser", icon: "mods/browser/globe.svg", mod: "browser", multi: true },
   { id: "atelier", label: "Atelier", icon: "mods/atelier/atelier.svg", mod: "atelier", multi: true },
   { id: "simulator", label: "Simulator", icon: "mods/ios-sim/phone.svg", mod: "ios-sim" },
+  { id: "prs", label: "PRs", icon: "mods/prs/icons/pull-request.svg", mod: "prs" },
   { id: "swarm", label: "Swarm", icon: "mods/swarm/swarm.svg", mod: "swarm" },
 ];
 
@@ -30,7 +31,7 @@ export function parseAgentTab(tabId) {
   return { group: rest.slice(0, i), webId: rest.slice(i + 1) };
 }
 
-/** The underlying panel-body child id ("browser", "atelier", "files", "changes", "simulator") for a tab id. */
+/** The underlying panel-body child id ("browser", "atelier", "files", "changes", "simulator", "prs") for a tab id. */
 export function panelOf(tabId) {
   if (!tabId) return null;
   if (isAgentTab(tabId)) return "browser";
@@ -295,12 +296,38 @@ export function record(rawMem, { space, session = null, liveSessions = null, sho
   };
 }
 
-/** A request from the header, the + menu, Browser shortcuts or a panel mod ("panel.ask"):
- *  {op: "open" | "new" | "select" | "close", id, url?, at?}. */
+/** Resolves an external/agent panel request's target {space, session} from terminal id or explicit space/session.
+ *  Guard: if a terminal or space/session was specified and cannot be matched, returns {invalid: true} instead of
+ *  falling back to whichever tab happens to have focus. */
+export function resolveTarget(req, spacesList = [], panesList = []) {
+  if (!req || typeof req !== "object") return { invalid: true };
+  if (typeof req.terminal === "string" && req.terminal) {
+    const pane = (panesList ?? []).find((p) => p?.terminal === req.terminal);
+    if (!pane?.tab) return { invalid: true };
+    const sp = (spacesList ?? []).find((s) => (s?.tabs ?? []).some((t) => t?.id === pane.tab));
+    if (!sp?.id) return { invalid: true };
+    return { targetSpace: sp.id, targetSession: pane.tab, invalid: false };
+  }
+  if (req.space || req.session) {
+    const sp = (spacesList ?? []).find((s) => s?.id === req.space || (!req.space && (s?.tabs ?? []).some((t) => t?.id === req.session)));
+    if (!sp?.id) return { invalid: true };
+    if (req.session && !(sp.tabs ?? []).some((t) => t?.id === req.session)) return { invalid: true };
+    return { targetSpace: sp.id, targetSession: req.session ?? null, invalid: false };
+  }
+  return { targetSpace: null, targetSession: null, invalid: false };
+}
+
+/** A request from the header, the + menu, Browser shortcuts, a panel mod ("panel.ask"), or herdr-panel CLI:
+ *  {op: "open" | "new" | "select" | "close", id, url?, canvas?, targetSpace?, targetSession?, at?}.
+ *  When targetSpace/targetSession points to a non-focused session, updates that session's saved state without
+ *  emitting live window cmds so the currently focused agent tab is never hijacked. */
 export function ask(rawMem, req, { space, session = null, shown, active, ids, now = Date.now() }) {
   const mem = migrateMem(rawMem);
-  if (!space || !req?.op) return { mem, cmds: [] };
-  const e = entry(mem, space);
+  const targetSpace = req?.targetSpace ?? space;
+  const targetSession = req?.targetSession ?? (req?.targetSpace && req.targetSpace !== space ? null : session);
+  if (!targetSpace || !req?.op) return { mem, cmds: [] };
+  const isFocused = targetSpace === space && (!targetSession || !session || targetSession === session);
+  const e = entry(mem, targetSpace);
 
   if (req.op === "new") {
     const kind = req.id;
@@ -311,17 +338,19 @@ export function ask(rawMem, req, { space, session = null, shown, active, ids, no
     const a = alloc(mem, kind);
     const open = [...e.open, a.id];
     const last = { ...(e.last ?? {}), [kind]: a.id };
-    const openUrl = req.url ? { tab: a.id, url: req.url, at: req.at ?? now } : mem.openUrl;
-    const sessions = withSession(e, session, { shown: true, active: a.id });
+    const openUrl = kind === "browser" && req.url ? { tab: a.id, url: req.url, at: req.at ?? now } : mem.openUrl;
+    const openCanvas = kind === "atelier" && req.canvas ? { tab: a.id, path: req.canvas, at: req.at ?? now } : mem.openCanvas;
+    const sessions = withSession(e, targetSession, { shown: true, active: a.id });
     return {
       mem: {
         ...mem,
         seq: a.seq,
         ...(openUrl ? { openUrl } : {}),
-        expect: { shown: true, active: kind, at: now },
-        tabs: { ...mem.tabs, [space]: { open, active: a.id, last, ...(session || e.sessions ? { sessions } : {}) } },
+        ...(openCanvas ? { openCanvas } : {}),
+        ...(isFocused ? { expect: { shown: true, active: kind, at: now } } : {}),
+        tabs: { ...mem.tabs, [targetSpace]: { open, active: isFocused ? a.id : e.active, last, ...(targetSession || e.sessions ? { sessions } : {}) } },
       },
-      cmds: [select(kind), SHOW],
+      cmds: isFocused ? [select(kind), SHOW] : [],
     };
   }
 
@@ -329,7 +358,9 @@ export function ask(rawMem, req, { space, session = null, shown, active, ids, no
     const kind = req.id;
     if (!ids.includes(kind)) return { mem, cmds: [] };
     if (isMulti(kind)) {
-      const existing = (e.last?.[kind] && e.open.includes(e.last[kind]) ? e.last[kind] : null) ?? e.open.find((x) => panelOf(x) === kind);
+      const existing = (targetSession && e.sessions?.[targetSession]?.active && panelOf(e.sessions[targetSession].active) === kind && e.open.includes(e.sessions[targetSession].active) ? e.sessions[targetSession].active : null)
+        ?? (e.last?.[kind] && e.open.includes(e.last[kind]) ? e.last[kind] : null)
+        ?? e.open.find((x) => panelOf(x) === kind);
       let seq = mem.seq, open = e.open, id = existing;
       if (!id) {
         const a = alloc(mem, kind);
@@ -338,17 +369,30 @@ export function ask(rawMem, req, { space, session = null, shown, active, ids, no
         open = [...e.open, id];
       }
       const last = { ...(e.last ?? {}), [kind]: id };
-      const sessions = withSession(e, session, { shown: true, active: id });
+      const openUrl = kind === "browser" && req.url ? { tab: id, url: req.url, at: req.at ?? now } : mem.openUrl;
+      const openCanvas = kind === "atelier" && req.canvas ? { tab: id, path: req.canvas, at: req.at ?? now } : mem.openCanvas;
+      const sessions = withSession(e, targetSession, { shown: true, active: id });
       return {
-        mem: { ...mem, seq, expect: { shown: true, active: kind, at: now }, tabs: { ...mem.tabs, [space]: { open, active: id, last, ...(session || e.sessions ? { sessions } : {}) } } },
-        cmds: [select(kind), SHOW],
+        mem: {
+          ...mem,
+          seq,
+          ...(openUrl ? { openUrl } : {}),
+          ...(openCanvas ? { openCanvas } : {}),
+          ...(isFocused ? { expect: { shown: true, active: kind, at: now } } : {}),
+          tabs: { ...mem.tabs, [targetSpace]: { open, active: isFocused ? id : e.active, last, ...(targetSession || e.sessions ? { sessions } : {}) } },
+        },
+        cmds: isFocused ? [select(kind), SHOW] : [],
       };
     }
     const open = e.open.includes(kind) ? e.open : [...e.open, kind];
-    const sessions = withSession(e, session, { shown: true, active: kind });
+    const sessions = withSession(e, targetSession, { shown: true, active: kind });
     return {
-      mem: { ...mem, expect: { shown: true, active: kind, at: now }, tabs: { ...mem.tabs, [space]: { open, active: kind, last: e.last ?? {}, ...(session || e.sessions ? { sessions } : {}) } } },
-      cmds: [select(kind), SHOW],
+      mem: {
+        ...mem,
+        ...(isFocused ? { expect: { shown: true, active: kind, at: now } } : {}),
+        tabs: { ...mem.tabs, [targetSpace]: { open, active: isFocused ? kind : e.active, last: e.last ?? {}, ...(targetSession || e.sessions ? { sessions } : {}) } },
+      },
+      cmds: isFocused ? [select(kind), SHOW] : [],
     };
   }
 
@@ -455,7 +499,7 @@ export function activePayload(rawMem, space, agents = [], session = null) {
     ?? (e.last?.atelier && e.open.includes(e.last.atelier) ? e.last.atelier : null)
     ?? e.open.find((x) => panelOf(x) === "atelier")
     ?? null;
-  const atelier = aTab ? { tab: aTab } : null;
+  const atelier = aTab ? { tab: aTab, ...(mem.openCanvas?.tab === aTab ? { openCanvas: mem.openCanvas } : {}) } : null;
   return { browser, atelier, closed: mem.closed ?? [] };
 }
 

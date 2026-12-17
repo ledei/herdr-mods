@@ -5,15 +5,18 @@ set -eu
 repo=$(cd "$(dirname "$0")" && pwd)
 usage() { echo "usage: ./install.sh [--connect-agents|--no-connect] <mod> [--home DIR]   (mods: $(cd "$repo" && ls -d */mod 2>/dev/null | sed 's,/mod$,,' | tr '\n' ' ')panel chat swarm)" >&2; exit 2; }
 fail() { echo "install.sh: $*" >&2; exit 1; }
+sh_quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
 name=""
 home="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
 connect=""
+enable_sessions_sidebar=no
 while [ $# -gt 0 ]; do
   case "$1" in
     --home) [ $# -ge 2 ] || usage; home=$2; shift 2 ;;
     --connect-agents) connect=yes; shift ;;
     --no-connect) connect=no; shift ;;
+    --enable-sessions-sidebar) enable_sessions_sidebar=yes; shift ;;
     -h|--help) usage ;;
     -*) usage ;;
     *) [ -z "$name" ] || usage; name=$1; shift ;;
@@ -128,8 +131,23 @@ fi
 if [ "$name" = panel ]; then
   for m in "$src/mods"/*/; do cp "$src/lib/"*.js "$home/mods/$(basename "$m")/"; done
   if command -v node >/dev/null 2>&1; then
-    node "$src/keys.mjs" "$home/keys.json" "$src/keys.json"
-    node "$src/layout.mjs" "$home" "$repo"
+    node=$(command -v node)
+    mkdir -p "$home/bin"
+    if [ -f "$src/bin/herdr-panel.mjs" ]; then
+      cp "$src/bin/herdr-panel.mjs" "$home/bin/.herdr-panel.mjs.new"
+      chmod 755 "$home/bin/.herdr-panel.mjs.new"
+      mv -f "$home/bin/.herdr-panel.mjs.new" "$home/bin/herdr-panel.mjs"
+      printf '#!/bin/sh\n# Installed by herdr-mods install.sh: session-targeted side panel launcher (--help).\nHERDR_APP_HOME="${HERDR_APP_HOME:-%s}" exec "%s" "$(dirname "$0")/herdr-panel.mjs" "$@"\n' "$home" "$node" > "$home/bin/.herdr-panel.new"
+      chmod 755 "$home/bin/.herdr-panel.new"
+      mv -f "$home/bin/.herdr-panel.new" "$home/bin/herdr-panel"
+      echo "Installed CLI tool: $home/bin/herdr-panel"
+    fi
+    "$node" "$src/keys.mjs" "$home/keys.json" "$src/keys.json"
+    if [ "$enable_sessions_sidebar" = yes ]; then
+      "$node" "$src/layout.mjs" "$home" "$repo" --enable-sessions-sidebar
+    else
+      "$node" "$src/layout.mjs" "$home" "$repo"
+    fi
   else echo "Node not found: add the keys in $src/keys.json to $home/keys.json, and the panel to your layout, yourself (see README.md)."; fi
   echo "Done. Restart Herdr (or reload its mods). Your mods open in your layout's side panel (see README.md, One side panel)."
   exit 0
@@ -197,9 +215,70 @@ if [ "$name" = swarm ]; then
   fi
 fi
 
+# PRs CLI and MCP server (Node 20+ required; pinned to the Node found now since Dock-launched Herdr has no shell PATH).
+if [ "$name" = prs ]; then
+  node=$(command -v node || true)
+  if [ -z "$node" ] || ! "$node" -e 'process.exit(+process.versions.node.split(".")[0] >= 20 ? 0 : 1)'; then
+    fail "prs needs Node 20 or later (${node:-node not found})."
+  fi
+  [ -f "$src/bin/herdr-prs.mjs" ] || fail "missing $src/bin/herdr-prs.mjs"
+  mkdir -p "$home/bin/prs/lib"
+  cp "$src/bin/herdr-prs.mjs" "$home/bin/prs/.herdr-prs.mjs.new"
+  chmod 755 "$home/bin/prs/.herdr-prs.mjs.new"
+  mv -f "$home/bin/prs/.herdr-prs.mjs.new" "$home/bin/prs/herdr-prs.mjs"
+  for f in "$src/bin/lib"/*.mjs; do
+    [ -f "$f" ] || continue
+    base=$(basename "$f")
+    cp "$f" "$home/bin/prs/lib/.$base.new"
+    mv -f "$home/bin/prs/lib/.$base.new" "$home/bin/prs/lib/$base"
+  done
+  gh=$(command -v gh || true)
+  extra_path="/opt/homebrew/bin:/usr/local/bin"
+  if [ -n "$gh" ]; then
+    gh_dir=$(dirname "$gh")
+    case ":$extra_path:" in *":$gh_dir:"*) ;; *) extra_path="$gh_dir:$extra_path" ;; esac
+  fi
+  printf '#!/bin/sh\n# Installed by herdr-mods install.sh: GitHub PRs CLI and MCP server (--help).\nexport PATH="${PATH:+$PATH:}%s"\nHERDR_APP_HOME="${HERDR_APP_HOME:-%s}" exec "%s" "$(dirname "$0")/prs/herdr-prs.mjs" "$@"\n' "$extra_path" "$home" "$node" > "$home/bin/.herdr-prs.new"
+  chmod 755 "$home/bin/.herdr-prs.new"
+  mv -f "$home/bin/.herdr-prs.new" "$home/bin/herdr-prs"
+  echo "Installed CLI & MCP tools: $home/bin/herdr-prs"
+fi
+
+# Sessions sidebar CLI and indexer (Node 20+ required; pinned to the Node found now since Dock-launched Herdr has no shell PATH).
+if [ "$name" = sessions-sidebar ]; then
+  node=$(command -v node || true)
+  if [ -z "$node" ] || ! "$node" -e 'process.exit(+process.versions.node.split(".")[0] >= 20 ? 0 : 1)'; then
+    fail "sessions-sidebar needs Node 20 or later (${node:-node not found})."
+  fi
+  [ -f "$src/bin/herdr-sessions.mjs" ] || fail "missing $src/bin/herdr-sessions.mjs"
+  mkdir -p "$home/bin/sessions-sidebar/lib"
+  cp "$src/bin/herdr-sessions.mjs" "$home/bin/sessions-sidebar/.herdr-sessions.mjs.new"
+  chmod 755 "$home/bin/sessions-sidebar/.herdr-sessions.mjs.new"
+  mv -f "$home/bin/sessions-sidebar/.herdr-sessions.mjs.new" "$home/bin/sessions-sidebar/herdr-sessions.mjs"
+  for f in "$src/bin/lib"/*.mjs; do
+    [ -f "$f" ] || continue
+    base=$(basename "$f")
+    cp "$f" "$home/bin/sessions-sidebar/lib/.$base.new"
+    mv -f "$home/bin/sessions-sidebar/lib/.$base.new" "$home/bin/sessions-sidebar/lib/$base"
+  done
+  git=$(command -v git || true)
+  extra_path="/opt/homebrew/bin:/usr/local/bin"
+  if [ -n "$git" ]; then
+    git_dir=$(dirname "$git")
+    case ":$extra_path:" in *":$git_dir:"*) ;; *) extra_path="$git_dir:$extra_path" ;; esac
+  fi
+  q_extra_path=$(sh_quote "$extra_path")
+  q_home=$(sh_quote "$home")
+  q_node=$(sh_quote "$node")
+  printf '#!/bin/sh\n# Installed by herdr-mods install.sh: sessions sidebar CLI and indexer (--help).\nexport PATH="${PATH:+$PATH:}"%s\n[ -n "${HERDR_APP_HOME:-}" ] || HERDR_APP_HOME=%s\nexport HERDR_APP_HOME\nexec %s "$(dirname "$0")/sessions-sidebar/herdr-sessions.mjs" "$@"\n' "$q_extra_path" "$q_home" "$q_node" > "$home/bin/.herdr-sessions.new"
+  chmod 755 "$home/bin/.herdr-sessions.new"
+  mv -f "$home/bin/.herdr-sessions.new" "$home/bin/herdr-sessions"
+  echo "Installed CLI tool: $home/bin/herdr-sessions"
+fi
+
 # Bidirectional opt-in agent MCP/hook wiring (--connect-agents or interactive TTY 'y'; --no-connect/non-TTY skips).
 case "$name" in
-  browser|ios-sim|atelier|handoff|swarm)
+  browser|ios-sim|atelier|handoff|prs|swarm)
     if [ -f "$repo/handoff/bin/setup-agents.mjs" ]; then
       do_connect=no
       if [ "$connect" = yes ]; then
@@ -224,4 +303,8 @@ esac
 echo "Done. Restart Herdr (or reload its mods), then see $name/README.md for how to open and use it."
 if [ "$name" = swarm ]; then exit 0; fi
 # Every mod lives in the side panel of your own layout: install or update the panel too.
-"$repo/install.sh" panel --home "$home"
+if [ "$name" = sessions-sidebar ]; then
+  "$repo/install.sh" panel --home "$home" --enable-sessions-sidebar
+else
+  "$repo/install.sh" panel --home "$home"
+fi

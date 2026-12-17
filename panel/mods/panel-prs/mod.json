@@ -1,0 +1,2 @@
+{ "place": "none", "title": "PRs", "overlay": { "kind": "popup", "width": 2, "height": 2 },
+  "palette": [{ "title": "Show or hide the PRs panel", "command": "mod.open", "args": { "name": "panel-prs" }, "words": "github pull requests review" }] }

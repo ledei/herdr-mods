@@ -1,2 +1,6 @@
 browser/helpers/chrome/target/
 herdr-chat/node_modules/
+**/gpui-kit.d.ts
+**/herdr.d.ts
+prs/mod/jsconfig.json
+sessions-sidebar/mod/jsconfig.json

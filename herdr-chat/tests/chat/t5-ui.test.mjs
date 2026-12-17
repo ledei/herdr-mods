@@ -220,6 +220,8 @@ let mockHcImpl = async () => ({ code: 0, stdout: "", stderr: "" });
 let mockTerminals = [];
 let mockPanes = [];
 let mockLayout = null;
+let mockSpaces = [];
+let mockPickFolder = async () => null;
 const runCalls = [];
 let mockAppHome = "/tmp/herdr-app";
 let mockHome = "/tmp/user-home";
@@ -285,13 +287,14 @@ const STUB_EXPORTS = {
     export const notify = () => {};
     export const openOverlay = () => null;
     export const panes = () => globalThis.__herdrHooks.panes();
+    export const pickFolder = (...a) => globalThis.__herdrHooks.pickFolder(...a);
     export const props = () => ({});
     export const readTextFile = (p) => globalThis.__herdrHooks.readTextFile(p);
     export const run = (...a) => globalThis.__herdrHooks.run(...a);
     export const settings = () => ({});
     export const setShared = (k, v) => globalThis.__herdrHooks.setShared(k, v);
     export const shared = (k) => globalThis.__herdrHooks.shared(k);
-    export const spaces = () => [];
+    export const spaces = () => globalThis.__herdrHooks.spaces();
     export const terminals = () => globalThis.__herdrHooks.terminals();
     export const theme = () => ({
       background: "#111", foreground: "#eee", muted: "#888", dim: "#666", border: "#333",
@@ -318,6 +321,8 @@ globalThis.__herdrHooks = {
   terminals: () => mockTerminals,
   panes: () => mockPanes,
   layout: () => mockLayout,
+  spaces: () => mockSpaces,
+  pickFolder: (...a) => mockPickFolder(...a),
   run: (...a) => { runCalls.push(a); },
   shared: (k) => sharedStore.get(k),
   setShared: (k, v) => (v == null ? sharedStore.delete(k) : sharedStore.set(k, v)),
@@ -337,7 +342,7 @@ registerHooks({
 });
 
 const { Composer, bindComposerKeys, maxEffortGlowSpec, mentionToken, parseMentionTokenId } = await import("../../herdr-app/mods/chat/composer.js");
-const { branchChip, contextBreakdown, detectQuestionPrompt, footerControls, formatQuickAnswers, queueChips, rateLimitBannerState, shortProviderName, summarizeQueuedMessage } = await import("../../herdr-app/mods/chat/chrome.js");
+const { branchChip, composerContextStrip, contextBreakdown, detectQuestionPrompt, footerControls, formatQuickAnswers, isNonDefaultPermission, queueChips, rateLimitBannerState, shortProviderName, summarizeQueuedMessage, unifiedPickerPopover } = await import("../../herdr-app/mods/chat/chrome.js");
 const { QuestionsForm } = await import("../../herdr-app/mods/chat/questions.js");
 const { DialogCard, gateScopeLabel, partitionGateChoices } = await import("../../herdr-app/mods/chat/dialogs.js");
 const { Store } = await import("../../herdr-app/mods/chat/store.js");
@@ -484,8 +489,7 @@ test("chat UI: provider chip, /agent refusal while working, Continue now quick o
   assert.equal(shortProviderName("agy"), "Antigravity");
   assert.equal(shortProviderName("claude"), "Claude");
   footerControls(v, { foreground: "#fff", muted: "#888", dim: "#666", hover: "#222", ansi1: "#f44", blocked: "#fa0" }, { width: 600 });
-  assert.equal(v.footerChips[0], "provider");
-  assert.equal(v.footerChips[1], "model");
+  assert.deepEqual(v.footerChips, ["unified"]);
 
   assert.ok(v.commandList().some((c) => c.name === "agent"));
   assert.equal(normalizeProviderArg("antigravity"), "agy");
@@ -3215,5 +3219,364 @@ test("Side chat -> To main resolves live parent pane and main tick() delivers dr
     mockPanes = prevPanes;
     sharedStore.clear();
     runCalls.length = 0;
+  }
+});
+
+function captureRenderTree(fn) {
+  const orig = globalThis.__makeEl;
+  const ids = [];
+  const texts = [];
+  const seen = new WeakSet();
+  globalThis.__makeEl = () => {
+    const raw = { __isEl: true };
+    const track = (x) => {
+      if (typeof x === "string" || typeof x === "number") texts.push(String(x));
+      if (x && typeof x === "object" && x.__isEl) {
+        if (seen.has(x)) throw new Error("single-use element reused");
+        seen.add(x);
+      }
+      if (Array.isArray(x)) for (const y of x) track(y);
+    };
+    const proxy = new Proxy(raw, {
+      get(_t, prop) {
+        if (prop === "then") return undefined;
+        if (prop === "__isEl") return true;
+        if (prop === "id") return (val) => { ids.push(val); return proxy; };
+        if (prop === "child" || prop === "children" || prop === "trigger" || prop === "content") {
+          return (x) => { track(x); return proxy; };
+        }
+        if (prop === "when") return (cond, cb) => { if (cond && typeof cb === "function") cb(proxy); return proxy; };
+        return () => proxy;
+      },
+    });
+    return proxy;
+  };
+  try {
+    const result = fn();
+    return { result, ids, texts };
+  } finally {
+    globalThis.__makeEl = orig;
+  }
+}
+
+test("unified Agent/Model/Effort/Permissions pill collapses 4 chips, shows permission badge only when non-default, and renders submenus safely", async () => {
+  assert.equal(isNonDefaultPermission(null), false);
+  assert.equal(isNonDefaultPermission("default"), false);
+  assert.equal(isNonDefaultPermission("ask"), false);
+  assert.equal(isNonDefaultPermission("auto"), true);
+  assert.equal(isNonDefaultPermission("accept-edits"), true);
+  assert.equal(isNonDefaultPermission("plan"), true);
+  assert.equal(isNonDefaultPermission("bypassPermissions"), true);
+  assert.equal(isNonDefaultPermission("yolo"), true);
+
+  const v = makeView("agy");
+  const cx = makeCx();
+  v.store.state.model = { provider: "antigravity", id: "gemini-4-neon", name: "Gemini 4 Neon" };
+  v.store.state.thinking = "high";
+  v.store.state.permissionMode = "default";
+  v.store.state.capabilities = {
+    thinkingLevels: ["low", "medium", "high", "max"],
+    permissionModes: [
+      { id: "default", label: "Default", description: "Ask before edits" },
+      { id: "auto", label: "Auto-accept", description: "Accept edits automatically" },
+      { id: "plan", label: "Plan only", description: "Read-only planning" },
+    ],
+  };
+  v.modelsCache = {
+    provider: "agy",
+    models: [
+      { provider: "antigravity", id: "gemini-4-neon", name: "Gemini 4 Neon", enabled: true },
+      { provider: "antigravity", id: "gemini-4-pro", name: "Gemini 4 Pro", enabled: true },
+      { provider: "antigravity", id: "gemini-4-flash", name: "Gemini 4 Flash", enabled: true },
+      { provider: "antigravity", id: "claude-opus-4-7", name: "Claude Opus 4.7", enabled: true },
+      { provider: "antigravity", id: "extra-model", name: "Extra Model", enabled: true },
+    ],
+  };
+
+  const quick = v.quickModels();
+  assert.equal(quick.length, 4);
+  assert.equal(quick[0].isDefault, true);
+  assert.equal(quick[0].selected, true);
+  assert.equal(quick[1].id, "gemini-4-pro");
+  assert.equal(quick[1].selected, false);
+
+  const bareTheme = { background: "#111", foreground: "#eee", muted: "#888", dim: "#666" };
+
+  // Default permission mode: only unified pill (no separate provider/model/thinking/permission chips)
+  const closed = captureRenderTree(() => footerControls(v, bareTheme, { width: 700 }));
+  assert.deepEqual(v.footerChips, ["unified"]);
+  assert.ok(closed.ids.includes("chip-unified"));
+  assert.equal(closed.ids.includes("chip-provider"), false);
+  assert.equal(closed.ids.includes("chip-model"), false);
+  assert.equal(closed.ids.includes("chip-thinking"), false);
+  assert.equal(closed.ids.includes("chip-permission"), false);
+  assert.equal(closed.ids.includes("chip-permission-badge"), false);
+
+  // Unified popover exposes Default tag, 1-4 quick models, and Effort/Agent/Permissions/More models rows
+  v.setUnifiedOpen(true, cx);
+  assert.equal(v.unifiedOpen, true);
+  const openPop = captureRenderTree(() => unifiedPickerPopover(v, bareTheme));
+  assert.ok(openPop.ids.includes("unified-picker-menu"));
+  assert.ok(openPop.ids.includes("unified-model-0"));
+  assert.ok(openPop.ids.includes("unified-model-3"));
+  assert.ok(openPop.texts.includes("Default"));
+  assert.ok(openPop.texts.includes("2") && openPop.texts.includes("3") && openPop.texts.includes("4"));
+  assert.ok(openPop.ids.includes("unified-row-effort"));
+  assert.ok(openPop.ids.includes("unified-row-agent"));
+  assert.ok(openPop.ids.includes("unified-row-permission"));
+  assert.ok(openPop.ids.includes("unified-row-more-models"));
+  assert.ok(openPop.texts.includes("Effort") && openPop.texts.includes("Agent") && openPop.texts.includes("Permissions") && openPop.texts.includes("More models"));
+
+  // Single-use GPUI element guard passes for footerControls across closed, open, and every submenu under bareTheme
+  for (const sub of [null, "effort", "agent", "permission"]) {
+    v.setUnifiedSub(sub, cx);
+    const runTree = captureRenderTree(() => footerControls(v, bareTheme, { width: 700 }));
+    if (sub === "effort") assert.ok(runTree.ids.includes("unified-sub-effort"));
+    if (sub === "agent") assert.ok(runTree.ids.includes("unified-sub-agent"));
+    if (sub === "permission") assert.ok(runTree.ids.includes("unified-sub-permission"));
+  }
+
+  // Quick-picking a model closes unified popover and fires set_model
+  v.selectQuickModel(quick[1], cx);
+  assert.equal(v.unifiedOpen, false);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(v.reqs.at(-1), { op: "set_model", args: { provider: "antigravity", modelId: "gemini-4-pro" } });
+
+  // Non-default permission mode surfaces chip-permission-badge beside chip-unified
+  v.store.state.permissionMode = "auto";
+  const elevated = captureRenderTree(() => footerControls(v, bareTheme, { width: 700 }));
+  assert.deepEqual(v.footerChips, ["unified", "permission"]);
+  assert.ok(elevated.ids.includes("chip-unified"));
+  assert.ok(elevated.ids.includes("chip-permission-badge"));
+  assert.ok(elevated.texts.includes("Auto-accept"));
+
+  v.close();
+});
+
+test("composerContextStrip renders Folder + Local/Worktree + Branch in git repo, omits Branch in plain folder, and toggles Local/Worktree", async () => {
+  const prevExec = mockExecImpl;
+  const prevSpaces = mockSpaces;
+  const prevRunLen = runCalls.length;
+  mockSpaces = [{ id: "s1", folder: "/tmp/other-repo", tabs: [] }];
+  try {
+    const v = makeView("claude");
+    const cx = makeCx();
+    v.cwd = "/tmp/wellr-frontend";
+    v.store.state.cwd = "/tmp/wellr-frontend";
+    v.store.state.git = { name: "feat/sessions-sidebar", detached: false };
+    v.conn.o = { cwd: "/tmp/wellr-frontend", session: null };
+    v.conn.restart = () => { v.restarted = (v.restarted ?? 0) + 1; };
+
+    const bareTheme = { background: "#111", foreground: "#eee", muted: "#888", dim: "#666" };
+
+    // 1. Git repo: renders Folder + Local + Branch cleanly under single-use guard
+    const gitTree = captureRenderTree(() => composerContextStrip(v, bareTheme, { width: 700 }));
+    assert.ok(gitTree.ids.includes("ctx-folder"));
+    assert.ok(gitTree.ids.includes("ctx-run-mode"));
+    assert.ok(gitTree.ids.includes("branch"));
+    assert.ok(gitTree.texts.includes("wellr-frontend"));
+    assert.ok(gitTree.texts.includes("Local"));
+    assert.ok(gitTree.texts.includes("feat/sessions-sidebar"));
+
+    // Recent folders includes current folder, ~/Documents, and space folder
+    const folders = v.recentFolders();
+    assert.ok(folders.some((f) => f.path === "/tmp/wellr-frontend" && f.current));
+    assert.ok(folders.some((f) => f.path === "/tmp/user-home/Documents"));
+    assert.ok(folders.some((f) => f.path === "/tmp/other-repo"));
+
+    // Folder popover open also passes single-use guard under bareTheme
+    v.setFolderOpen(true, cx);
+    const folderOpenTree = captureRenderTree(() => composerContextStrip(v, bareTheme, { width: 700 }));
+    assert.ok(folderOpenTree.ids.includes("ctx-folder-menu"));
+    assert.ok(folderOpenTree.ids.includes("ctx-folder-pick"));
+
+    // 2. Toggle Local -> Worktree in a git repo creates isolated worktree via git exec (no shell)
+    execCalls.length = 0;
+    mockExecImpl = async (cmd, args) => {
+      if (cmd === "git" && args.includes("rev-parse")) return { code: 0, stdout: "/tmp/wellr-frontend\n", stderr: "" };
+      if (cmd === "git" && args.includes("worktree")) return { code: 0, stdout: "", stderr: "" };
+      return { code: 1, stdout: "", stderr: "unexpected" };
+    };
+    v.toggleWorktreeMode(cx);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(v.runMode, "worktree");
+    assert.equal(execCalls.length, 2);
+    assert.equal(execCalls[0][0], "git");
+    assert.deepEqual(execCalls[0][1], ["-C", "/tmp/wellr-frontend", "rev-parse", "--show-toplevel"]);
+    assert.equal(execCalls[1][0], "git");
+    assert.equal(execCalls[1][1][2], "worktree");
+    assert.equal(execCalls[1][1][3], "add");
+    assert.match(v.cwd, /^\/tmp\/user-home\/\.herdr\/worktrees\/wellr-frontend\/chat-[0-9a-f]+$/);
+
+    const wtTree = captureRenderTree(() => composerContextStrip(v, bareTheme, { width: 700 }));
+    assert.ok(wtTree.texts.includes("Worktree"));
+
+    // Toggle Worktree -> Local restores base folder cleanly
+    v.toggleWorktreeMode(cx);
+    assert.equal(v.runMode, "local");
+    assert.equal(v.cwd, "/tmp/wellr-frontend");
+
+    // 3. Plain folder (~/Documents): omits Branch chip and explains when Worktree is clicked
+    v.switchFolder("/tmp/user-home/Documents", cx);
+    assert.equal(v.cwd, "/tmp/user-home/Documents");
+    assert.equal(v.store.state.git, null);
+    const plainTree = captureRenderTree(() => composerContextStrip(v, bareTheme, { width: 700 }));
+    assert.ok(plainTree.ids.includes("ctx-folder"));
+    assert.ok(plainTree.ids.includes("ctx-run-mode"));
+    assert.equal(plainTree.ids.includes("branch"), false);
+    assert.ok(plainTree.texts.includes("Documents"));
+
+    mockExecImpl = async () => ({ code: 128, stdout: "", stderr: "not a git repository" });
+    v.toggleWorktreeMode(cx);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(v.runMode, "local");
+    assert.match(v.flashText?.text ?? "", /git repository/i);
+
+    // 3b. Home directory (cwd === homeDir): displays "~" on the folder chip
+    v.switchFolder(v.homeDir, cx);
+    assert.equal(v.cwd, "/tmp/user-home");
+    const homeTree = captureRenderTree(() => composerContextStrip(v, bareTheme, { width: 700 }));
+    assert.ok(homeTree.ids.includes("ctx-folder"));
+    assert.ok(homeTree.texts.includes("~"));
+
+    // 4. Switching folder on an active chat with history opens a new chat tab in that folder
+    v.store.items = [{ id: "u1", kind: "user", text: "already chatting" }];
+    v.switchFolder("/tmp/other-repo", cx);
+    const newTabCall = runCalls.slice(prevRunLen).find((c) => c[0] === "tab.new");
+    assert.ok(newTabCall, "expected new chat tab when switching folder on non-empty chat");
+    assert.equal(newTabCall[1]?.props?.cwd, "/tmp/other-repo");
+  } finally {
+    mockExecImpl = prevExec;
+    mockSpaces = prevSpaces;
+  }
+});
+
+test("regressions (#2, #4, #6, #12): sessionFile publish, retargetCwd clears stale registry sessionFile, toggleWorktreeMode guards, untrusted permission, setEffortOpen(false)", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const prevAppHome = mockAppHome;
+  const prevHome = mockHome;
+  const prevExec = mockExecImpl;
+  const prevTerminals = mockTerminals;
+  const tmpAppHome = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-chat-retarget-"));
+
+  try {
+    // #12a: Codex "untrusted" is a default ask-first permission mode (no warning badge)
+    assert.equal(isNonDefaultPermission("untrusted"), false);
+    assert.equal(isNonDefaultPermission("UNTRUSTED"), false);
+
+    // #12b: setEffortOpen(false) closes unifiedOpen when unifiedSub === "effort"
+    const vEff = makeView("claude");
+    const cx = makeCx();
+    vEff.store.state.capabilities = { thinkingLevels: ["low", "medium", "high"] };
+    vEff.setEffortOpen(true, cx);
+    assert.equal(vEff.effortOpen, true);
+    assert.equal(vEff.unifiedOpen, true);
+    assert.equal(vEff.unifiedSub, "effort");
+    vEff.setEffortOpen(false, cx);
+    assert.equal(vEff.effortOpen, false);
+    assert.equal(vEff.unifiedSub, null);
+    assert.equal(vEff.unifiedOpen, false);
+    vEff.close();
+
+    // #2: syncPanePublish publishes sessionFile and updates shared("herdr-chat.panes") on state change
+    sharedStore.clear();
+    const vPub = makeView("claude");
+    vPub.place = { pane: "p-sf", tab: "t1", space: "s1" };
+    vPub.store.state.sessionFile = null;
+    vPub.syncPanePublish();
+    assert.equal(sharedStore.get(PANES_KEY)?.["p-sf"]?.sessionFile ?? null, null);
+    vPub.store.state.sessionFile = "/Users/me/.claude/projects/repo/abc-123.jsonl";
+    vPub.afterState(cx);
+    assert.equal(sharedStore.get(PANES_KEY)?.["p-sf"]?.sessionFile, "/Users/me/.claude/projects/repo/abc-123.jsonl");
+    vPub.store.state.sessionFile = null;
+    vPub.afterState(cx);
+    assert.equal(sharedStore.get(PANES_KEY)?.["p-sf"]?.sessionFile ?? null, null);
+    vPub.close();
+
+    // #4: retargetCwd clears old registry sessionFile after old host exits so Claude/Pi never inherit old folder's sessionFile
+    mockAppHome = tmpAppHome;
+    const regDir = path.join(tmpAppHome, "data", "herdr-chat", "chats");
+    fs.mkdirSync(regDir, { recursive: true });
+    const regFile = path.join(regDir, "c-retarget.json");
+    fs.writeFileSync(
+      regFile,
+      JSON.stringify({ v: 1, chat: "c-retarget", provider: "claude", cwd: "/tmp/old-folder", sessionFile: "/tmp/old-session.jsonl" }),
+      "utf8",
+    );
+
+    const vRet = makeView("claude");
+    vRet.chat = "c-retarget";
+    vRet.cwd = "/tmp/old-folder";
+    vRet.store.state.cwd = "/tmp/old-folder";
+    vRet.store.state.sessionFile = "/tmp/old-session.jsonl";
+    vRet.conn.o = { chat: "c-retarget", cwd: "/tmp/old-folder", session: "/tmp/old-session.jsonl", provider: "claude" };
+    vRet.conn.entry = { chat: "c-retarget", sessionFile: "/tmp/old-session.jsonl" };
+    vRet.conn.autoStart = true;
+    let restartedCount = 0;
+    vRet.conn.restart = () => {
+      restartedCount++;
+      vRet.conn.autoStart = true;
+    };
+    mockTerminals = [{ address: "t1", state: "live" }];
+
+    vRet.retargetCwd("/tmp/new-folder", "folder", cx);
+    assert.equal(vRet.cwd, "/tmp/new-folder");
+    assert.equal(vRet.store.state.sessionFile, null);
+    assert.equal(vRet.conn.o.cwd, "/tmp/new-folder");
+    assert.equal(vRet.conn.o.session, null);
+    assert.equal(vRet.conn.autoStart, false, "must pause autoStart until old host exits and registry is cleared");
+    assert.equal(vRet.healing?.freshSession, true);
+    assert.equal(restartedCount, 0);
+
+    // Simulate old host exiting: healHost deletes stale registry file and then calls restart()
+    mockTerminals = [];
+    vRet.conn.status = "stopped";
+    vRet.healHost(cx);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(fs.existsSync(regFile), false, "stale registry file with old sessionFile must be deleted before restart");
+    assert.equal(vRet.conn.entry, null);
+    assert.equal(restartedCount, 1);
+
+    // #6a: toggleWorktreeMode guards empty homeDir upfront without invoking git
+    execCalls.length = 0;
+    mockHome = "";
+    const vNoHome = makeView("claude");
+    vNoHome.homeDir = "";
+    vNoHome.cwd = "/tmp/repo";
+    vNoHome.store.state.cwd = "/tmp/repo";
+    vNoHome.toggleWorktreeMode(cx);
+    assert.equal(execCalls.length, 0);
+    assert.equal(Boolean(vNoHome.worktreeBusy), false);
+    assert.match(vNoHome.flashText?.text ?? "", /home directory/i);
+
+    // #6b: toggleWorktreeMode aborts if chat becomes non-empty or folder changes while git is running
+    mockHome = "/tmp/user-home";
+    let resolveRev;
+    mockExecImpl = () => new Promise((r) => {
+      resolveRev = () => r({ code: 0, stdout: "/tmp/repo\n", stderr: "" });
+    });
+    const vRace = makeView("claude");
+    vRace.runMode = "local";
+    vRace.cwd = "/tmp/repo";
+    vRace.store.state.cwd = "/tmp/repo";
+    let retargeted = false;
+    vRace.retargetCwd = () => { retargeted = true; };
+    vRace.toggleWorktreeMode(cx);
+    await new Promise((r) => setTimeout(r, 5));
+    // User sends a message while git rev-parse is still in flight
+    vRace.store.items = [{ id: "u1", kind: "user", text: "started chatting" }];
+    resolveRev();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(retargeted, false, "must not retargetCwd after chat became non-empty mid-git");
+    assert.equal(vRace.runMode, "local");
+    assert.equal(Boolean(vRace.worktreeBusy), false);
+  } finally {
+    mockAppHome = prevAppHome;
+    mockHome = prevHome;
+    mockExecImpl = prevExec;
+    mockTerminals = prevTerminals;
+    fs.rmSync(tmpAppHome, { recursive: true, force: true });
   }
 });

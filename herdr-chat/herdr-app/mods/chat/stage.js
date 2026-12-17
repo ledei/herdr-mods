@@ -1,4 +1,4 @@
-// Shared staging bridge between sibling Herdr mods (Browser, Simulator, Atelier)
+// Shared staging bridge between sibling Herdr mods (Browser, Simulator, Atelier, PRs)
 // and herdr-chat panes via Herdr's shared("herdr-chat.panes") / shared("herdr-chat.stage").
 
 import { shared, setShared } from "herdr";
@@ -21,10 +21,10 @@ function normalizeStage(raw) {
 }
 
 /** Publishes or updates this chat pane in shared("herdr-chat.panes") when fields change. */
-export function publishChatPane(paneId, { chat = null, terminal = null, provider = null, name = null } = {}) {
+export function publishChatPane(paneId, { chat = null, terminal = null, provider = null, name = null, sessionFile = null } = {}) {
   if (!paneId) return;
   const cur = normalizePanes(shared(PANES_KEY));
-  const next = { pane: paneId, chat, terminal, provider, name };
+  const next = { pane: paneId, chat, terminal, provider, name, ...(sessionFile ? { sessionFile } : {}) };
   const prev = cur[paneId];
   if (
     prev &&
@@ -32,7 +32,8 @@ export function publishChatPane(paneId, { chat = null, terminal = null, provider
     prev.chat === next.chat &&
     prev.terminal === next.terminal &&
     prev.provider === next.provider &&
-    prev.name === next.name
+    prev.name === next.name &&
+    (prev.sessionFile ?? null) === (next.sessionFile ?? null)
   ) {
     return;
   }
@@ -81,18 +82,20 @@ function itemKey(item) {
   return `${item.source ?? ""}:${item.at ?? ""}:${item.pane ?? item.chat ?? ""}:${item.text ?? ""}`;
 }
 
-export const ANNOTATION_SOURCES = new Set(["browser", "ios-sim", "atelier"]);
+export const ANNOTATION_SOURCES = new Set(["browser", "ios-sim", "atelier", "prs"]);
 
 const SOURCE_SUBTITLES = {
   browser: "Page element",
   "ios-sim": "Simulator annotation",
   atelier: "Atelier canvas",
+  prs: "Pull request",
 };
 
 const SOURCE_TITLES = {
   browser: "Picked element",
   "ios-sim": "Simulator note",
   atelier: "Canvas item",
+  prs: "PR feedback",
 };
 
 const oneLine = (s, max = 52) => {

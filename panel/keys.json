@@ -3,6 +3,7 @@
     "cmd-.": "mod.open:panel-toggle",
     "cmd-shift-b": "mod.open:panel-browser",
     "cmd-shift-a": "mod.open:panel-atelier",
-    "cmd-shift-s": "mod.open:panel-simulator"
+    "cmd-shift-s": "mod.open:panel-simulator",
+    "cmd-shift-g": "mod.open:panel-prs"
   }
 }
