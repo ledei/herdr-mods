@@ -669,7 +669,6 @@ export default class SessionsSidebar extends View {
       .hover((s) => s.bg(t.selected).text_color(t.foreground))
       .cursor_pointer()
       .tooltip("Spaces and default folder")
-      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .child(modIcon("layers", 14));
 
     const content = v_flex()
@@ -796,7 +795,7 @@ export default class SessionsSidebar extends View {
         cx.notify();
       })
       .trigger(trigger)
-      .content(content);
+      .when(this.spacesMenuOpen, (el) => el.content(content));
   }
 
   renderFilterPopover(c, view) {
@@ -819,7 +818,6 @@ export default class SessionsSidebar extends View {
       .hover((s) => s.bg(t.selected).text_color(t.foreground))
       .cursor_pointer()
       .tooltip("Filter sessions (Active / All / Closed)")
-      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .child(modIcon("filter", 11))
       .child(label);
 
@@ -871,7 +869,7 @@ export default class SessionsSidebar extends View {
         cx.notify();
       })
       .trigger(trigger)
-      .content(content);
+      .when(this.filterMenuOpen, (el) => el.content(content));
   }
 
   renderRowMenu(c, session) {
@@ -893,7 +891,6 @@ export default class SessionsSidebar extends View {
       .hover((s) => s.bg(t.selected).text_color(t.foreground))
       .cursor_pointer()
       .tooltip("Session actions")
-      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .child(modIcon("more-horizontal", 13));
 
     const menuItem = (id, iconName, text, onClick, opts = {}) =>
@@ -1049,7 +1046,7 @@ export default class SessionsSidebar extends View {
         cx.notify();
       })
       .trigger(trigger)
-      .content(content);
+      .when(isOpen, (el) => el.content(content));
   }
 
   renderInlineRename(c) {
@@ -1424,7 +1421,6 @@ export default class SessionsSidebar extends View {
                 .cursor_pointer()
                 .hover((s) => s.bg(t.selected).text_color(t.foreground))
                 .tooltip(session.folded ? "Show helpers" : "Hide helpers")
-                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                 .on_click((_e, cx) => {
                   cx.stop_propagation();
                   this.toggleHelpers(session.address, session.folded, cx);
@@ -1464,7 +1460,6 @@ export default class SessionsSidebar extends View {
               .text_color(t.foreground)
               .hover((s) => s.bg(t.selected))
               .cursor_pointer()
-              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
               .on_click((_e, cx) => {
                 cx.stop_propagation();
                 this.resumeSession(session, cx);
@@ -1935,7 +1930,6 @@ export default class SessionsSidebar extends View {
           .border_color(this.searchFocused || hasQuery ? t.border : "#00000000")
           .bg(this.searchFocused || hasQuery ? t.surface : "#00000000")
           .when(!this.searchFocused && !hasQuery, (el) => el.hover((s) => s.bg(t.hover)))
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .child(modIcon("search", 14, this.searchFocused || hasQuery ? c.accent : t.muted))
           .child(
             div()

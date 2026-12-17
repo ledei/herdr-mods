@@ -696,13 +696,46 @@ describe("SessionsSidebar controller regressions (#1, #3, #7, #9)", () => {
     const runCalls = [];
     let execHandler = async () => ({ code: 0, stdout: JSON.stringify({ ok: true, state: { version: 1, pins: [], folders: [], titles: {}, hidden: [] } }), stderr: "" });
 
+    const makeNodeSrc = `
+      function makeNode(tag, idArg) {
+        const node = {
+          tag,
+          idVal: idArg ?? null,
+          childrenList: [],
+          mouseDownHandlers: [],
+          clickHandlers: [],
+          triggerNode: null,
+          contentNode: null,
+          openVal: null,
+          onOpenChangeFn: null,
+        };
+        const proxy = new Proxy(node, {
+          get(target, prop) {
+            if (prop in target) return target[prop];
+            if (prop === "id") return (v) => { target.idVal = v; return proxy; };
+            if (prop === "child") return (c) => { if (c) target.childrenList.push(c); return proxy; };
+            if (prop === "children") return (arr) => { if (Array.isArray(arr)) target.childrenList.push(...arr); return proxy; };
+            if (prop === "when") return (cond, fn) => { if (cond) fn(proxy); return proxy; };
+            if (prop === "on_mouse_down") return (btn, fn) => { target.mouseDownHandlers.push({ btn, fn }); return proxy; };
+            if (prop === "on_click") return (fn) => { target.clickHandlers.push(fn); return proxy; };
+            if (prop === "trigger") return (t) => { target.triggerNode = t; return proxy; };
+            if (prop === "content") return (c) => { target.contentNode = c; return proxy; };
+            if (prop === "open") return (v) => { target.openVal = v; return proxy; };
+            if (prop === "on_open_change") return (fn) => { target.onOpenChangeFn = fn; return proxy; };
+            return () => proxy;
+          },
+        });
+        return proxy;
+      }
+    `;
     const STUBS = {
-      "gpui-kit": `export class View {} export const div = () => ({}); export const image = () => ({}); export const svg = () => ({});`,
+      "gpui-kit": `${makeNodeSrc} export class View {} export const div = () => makeNode("div"); export const image = () => makeNode("image"); export const svg = () => makeNode("svg");`,
       "gpui-base": `
-        export const h_flex = () => ({});
-        export const v_flex = () => ({});
-        export const Popover = { new: () => ({}) };
-        export const Input = { new: () => ({}) };
+        ${makeNodeSrc}
+        export const h_flex = () => makeNode("h_flex");
+        export const v_flex = () => makeNode("v_flex");
+        export const Popover = { new: (id) => makeNode("Popover", id) };
+        export const Input = { new: () => makeNode("Input") };
         export const InputState = { new: () => ({ _v: "", value() { return this._v; }, set_value(v) { this._v = v; }, on() {}, focus() {}, release() {} }) };
       `,
       "herdr": `
@@ -871,5 +904,75 @@ describe("SessionsSidebar controller regressions (#1, #3, #7, #9)", () => {
     assert.equal(view.diskSessions.length, 1);
     assert.deepEqual(view.storeState.pins, ["fresh-pin"]);
     assert.equal(view.storeState.titles["fresh-pin"], "New");
+
+    // 5. Popover triggers must NOT swallow left mouse_down via stop_propagation()
+    //    (in GPUI, Popover wraps trigger and listens for mouse_down; stop_propagation on trigger blocks opening).
+    const c = {
+      t: {
+        foreground: "#fff",
+        muted: "#aaa",
+        dim: "#777",
+        border: "#333",
+        hover: "#222",
+        selected: "#2a2a2a",
+        surface: "#1a1a1a",
+        raised: "#252525",
+        blocked: "#f59e0b",
+        working: "#f59e0b",
+      },
+      accent: "#3b82f6",
+      err: "#ef4444",
+      pop: "#1e1e1e",
+      ctrlBorder: "#333",
+      monoFont: "Menlo",
+    };
+    const assertTriggerAllowsPopoverPress = (pop, label) => {
+      assert.ok(pop.triggerNode, `${label} must provide a trigger`);
+      for (const h of pop.triggerNode.mouseDownHandlers) {
+        if (h.btn !== "left") continue;
+        let stopped = false;
+        h.fn({}, { stop_propagation() { stopped = true; } });
+        assert.equal(stopped, false, `${label} trigger must not call stop_propagation() on left mouse_down`);
+      }
+    };
+
+    const filterView = { filter: "all", liveCount: 2, closedCount: 5 };
+    const filterPopClosed = view.renderFilterPopover(c, filterView);
+    assertTriggerAllowsPopoverPress(filterPopClosed, "renderFilterPopover");
+    assert.equal(filterPopClosed.openVal, false);
+
+    // Opening via Popover on_open_change opens menu and clicking Active switches filter
+    filterPopClosed.onOpenChangeFn(true, makeFreshCx());
+    assert.equal(view.filterMenuOpen, true);
+    const filterPopOpen = view.renderFilterPopover(c, { ...filterView, filter: view.filter });
+    assert.equal(filterPopOpen.openVal, true);
+    assert.ok(filterPopOpen.contentNode, "open filter popover must materialize content");
+    const findById = (n, id) => {
+      if (!n || typeof n !== "object") return null;
+      if (n.idVal === id) return n;
+      for (const ch of n.childrenList ?? []) {
+        const hit = findById(ch, id);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const activeOpt = findById(filterPopOpen.contentNode, "filter-opt-active");
+    assert.ok(activeOpt && activeOpt.clickHandlers.length > 0, "filter-opt-active must be clickable");
+    activeOpt.clickHandlers[0]({}, makeFreshCx());
+    assert.equal(view.filter, "active");
+    assert.equal(view.filterMenuOpen, false);
+
+    const spacesPop = view.renderSpacesPopover(c);
+    assertTriggerAllowsPopoverPress(spacesPop, "renderSpacesPopover");
+
+    const rowMenuPop = view.renderRowMenu(c, {
+      key: "claude:abc",
+      provider: "claude",
+      title: "Demo",
+      isLive: false,
+      pinned: false,
+      folderId: null,
+    });
+    assertTriggerAllowsPopoverPress(rowMenuPop, "renderRowMenu");
   });
 });
