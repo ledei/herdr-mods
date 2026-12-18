@@ -40,7 +40,7 @@ import { Timeline } from "./timeline.js";
 import { lineOf, planProgress, row, samePlan, toolOutput } from "./cards.js";
 import { buildRows, cardLive, defaultOpen, groupCards } from "./rows.js";
 import { SPACE, space } from "./space.js";
-import { branchChip, composerContextStrip, detectQuestionPrompt, emptyState, footerControls, formatQuickAnswers, planStrip, queueChips, queueLabels, rateLimitBannerState, shortProviderName, swarmStrip, swarmStripState, widgetTray } from "./chrome.js";
+import { branchChip, composerContextStrip, detectQuestionPrompt, emptyState, footerControls, formatQuickAnswers, planStrip, queueChips, queueLabels, rateLimitBannerState, shortProviderName, swarmStrip, swarmStripState, taskStrip, widgetTray } from "./chrome.js";
 import { openFile } from "./files.js";
 import { linkTarget, openWebUrl } from "./links.js";
 import { Composer } from "./composer.js";
@@ -607,7 +607,8 @@ export default class HerdrChat extends View {
     if (Date.now() - (this.sweptAt ?? 0) > 30000) this.sweepOrphans(cx);
     // Elapsed seconds (thinking, the activity line) while Pi works: data, once a second.
     const sec = Math.floor(Date.now() / 1000);
-    if ((this.store.working() || this.store.state.dialog) && sec !== this.lastSec) { this.lastSec = sec; changed = true; }
+    // The task row's elapsed seconds count on the same second, only while a task runs.
+    if ((this.store.working() || this.store.state.dialog || runningTasks(this.store.state).length) && sec !== this.lastSec) { this.lastSec = sec; changed = true; }
     if (this.copiedAt.size) for (const [k, at] of this.copiedAt) if (Date.now() - at > 1500) {
       this.copiedAt.delete(k);
       changed = true;
@@ -1101,6 +1102,7 @@ export default class HerdrChat extends View {
     if (this.composer.menu?.kind === "slash") this.updateMenu(cx);
     // The strip's steps stay open while the same plan is on, not for the next one.
     if (!samePlan(this.planShown, s.plan)) this.planOpen = false;
+    if (!runningTasks(s).length) this.tasksOpen = false;
     this.planShown = s.plan;
   }
 
@@ -2931,6 +2933,7 @@ export default class HerdrChat extends View {
       }
       case "status:toggle-hidden": this.showHidden = !this.showHidden; break;
       case "plan": this.planOpen = !this.planOpen; break;
+      case "tasks": this.tasksOpen = !this.tasksOpen; break;
       case "swarm:open": {
         const info = swarmStripState(this.swarmIndex, { terminal: this.conn?.terminal ?? null, cwd: this.cwd || this.store.state.cwd });
         const now = Date.now();
@@ -3457,6 +3460,7 @@ export default class HerdrChat extends View {
       capabilities: s.capabilities ?? null, permissionMode: s.permissionMode ?? null,
       phase: s.phase, error: s.error, model: s.model ? `${s.model.provider}/${s.model.id}` : null, thinking: s.thinking,
       sessionFile: s.sessionFile, sessionName: s.sessionName, usage: s.usage, limits: s.limits ?? null, queue: s.queue,
+      tasks: runningTasks(s).length ? { running: runningTasks(s).length, listed: s.tasks.length, open: Boolean(this.tasksOpen) } : null,
       plan: s.plan?.steps?.length ? { ...planProgress(s.plan), steps: s.plan.steps.map((x) => [x.text, x.status]), open: Boolean(this.planOpen) } : null,
       dialog: s.dialog ? { id: s.dialog.id, method: s.dialog.method, title: s.dialog.title, value: this.dialog.field ? this.dialog.value() : null, commandShown: this.dialog.commandShown ?? null,
         ...this.dialog.form?.debugState() } : null,
@@ -3974,7 +3978,7 @@ export default class HerdrChat extends View {
       .on_size_change((sz, cx) => { if (sz.height !== this.bottomH) { this.bottomH = sz.height; this.debug.mark(); } })
       .when(Boolean(s.dialog) && !inlineQuestion, (e) => e.child(this.dialog.view(s.dialog, s.dialogsPending, t, (k, v, cx) => this.answer(k, v, cx), c)))
       .when(Boolean(quickPrompt), (e) => e.child(quickPrompt))
-      .children([widgetTray(this, above, t), queueChips(this, s, t), planStrip(this, s, t)].filter(Boolean))
+      .children([widgetTray(this, above, t), queueChips(this, s, t), taskStrip(this, s, t), planStrip(this, s, t)].filter(Boolean))
       .child(composer)
       .children([widgetTray(this, below, t)].filter(Boolean))
       // Quiet Folder · Local/Worktree · Branch strip directly below the composer;

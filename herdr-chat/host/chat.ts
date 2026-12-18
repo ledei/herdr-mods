@@ -29,6 +29,7 @@ import type { ImageFile } from "./imagesize.ts";
 import { Renderer, diffLines, warmRender } from "./render.ts";
 import { presentTool, prettyArgs } from "./tools.ts";
 import { AgentError } from "./providers/types.ts";
+import type { TaskInfo } from "./providers/types.ts";
 import { createAdapter, PROVIDERS, providerNames } from "./providers/index.ts";
 import { prepareCheckpoint, readAgySwarmState } from "./checkpoint.ts";
 import { buildBtwPrompt, formatBtwCard, runBtwQuery, type BtwQueryRequest } from "./btw.ts";
@@ -81,6 +82,8 @@ export type ChatState = {
   thinking: string | null;
   /** The agent's current plan (Timeline.plan), shown above the composer; null: none. */
   plan: Plan | null;
+  /** The chat's running sub-agents and background tasks (a Claude feed); [] when none run. */
+  tasks: TaskInfo[];
   usage: { contextTokens: number | null; contextWindow: number | null; percent: number | null; cost: number | null } | null;
   /** The account's usage limits (a subscription's windows, as the agent reports them: the `limits` event); null: none yet. */
   limits: UsageLimit[] | null;
@@ -255,7 +258,7 @@ export class Chat {
     this.catalog = new SessionCatalog(opts.adapter.sessions, opts.cwd, () => this.state.sessionFile);
     this.state = {
       phase: "starting", error: null, cwd: opts.cwd, sessionFile: opts.session, sessionName: null, agentVersion: null,
-      model: null, thinking: null, plan: null, usage: null, limits: null, rateLimit: null, queue: { steering: [], followUp: [] }, dialog: null, dialogsPending: 0,
+      model: null, thinking: null, plan: null, tasks: [], usage: null, limits: null, rateLimit: null, queue: { steering: [], followUp: [] }, dialog: null, dialogsPending: 0,
       statuses: [], widgets: [], title: null, editorText: null, commands: [],
       provider: this.adapter.id, providerName: this.adapter.name, capabilities: structuredClone(this.adapter.capabilities), permissionMode: null,
       // Until start() knows the session: a client may connect before it runs (main.ts listens first).
@@ -439,7 +442,7 @@ export class Chat {
       return;
     }
     // limits: the agent may come back on another account (/login), so it reports them again.
-    this.set({ phase: "starting", error: null, sessionFile, conflict: null, historyPending: sessionFile !== null, limits: null });
+    this.set({ phase: "starting", error: null, sessionFile, conflict: null, historyPending: sessionFile !== null, limits: null, tasks: [] });
     this.warm = warmRender().catch((e) => this.opts.log(`render warm-up failed: ${errText(e)}`)); // while the agent starts
     void this.boot(gen, sessionFile);
   }
@@ -765,6 +768,9 @@ export class Chat {
       case "limits":
         // The account's, not the session's: kept across a session change, like the statuses.
         this.set({ limits: ev.limits.length ? ev.limits : null });
+        return;
+      case "tasks":
+        this.set({ tasks: ev.tasks });
         return;
       case "rate_limit":
         this.turnRateLimited = true;
@@ -1774,6 +1780,7 @@ export class Chat {
         permissionMode: null,
         usage: null,
         limits: null,
+        tasks: [],
         rateLimit: null,
         statuses: [],
         widgets: [],

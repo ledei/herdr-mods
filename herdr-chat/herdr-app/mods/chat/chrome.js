@@ -6,7 +6,7 @@
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, Popover, Slider, SliderTrack, SliderIndicator, SliderThumb } from "gpui-base";
-import { MOD, PROVIDERS, PROVIDER_NAMES, alpha, baseName, count, icon, money, providerIcon, resetTime, spans, spansText } from "./util.js";
+import { MOD, PROVIDERS, PROVIDER_NAMES, alpha, baseName, count, duration, icon, money, plural, providerIcon, resetTime, spans, spansText, spinner } from "./util.js";
 import { withKey } from "./shortcuts.js";
 import { planProgress, planSteps } from "./cards.js";
 import { matchUsageWindow } from "./auto-resume.js";
@@ -823,6 +823,43 @@ export function planStrip(v, s, t) {
     .when(open, (e) => e.child(div().id("plan-steps").max_h(240).overflow_y_scroll().px(12).py(10).border_b_1().border_color(alpha(t.border, 0.6))
       .child(planSteps(plan, t))))
     .child(head);
+}
+
+// The chat's running sub-agents and background tasks (state.tasks, a Claude feed):
+// "3 running tasks" above the composer, hidden when none run. A click lists them
+// (label, kind, elapsed) under it; finished ones stay in the list while others run.
+const TASK_ICONS = { subagent: "bot", shell: "terminal", monitor: "eye", other: "cpu" };
+const TASK_KINDS = { subagent: "agent", shell: "command", monitor: "monitor", other: "task" };
+export const runningTasks = (s) => (s.tasks ?? []).filter((x) => x.status === "running");
+
+export function taskStrip(v, s, t) {
+  const list = s.tasks ?? [];
+  const running = runningTasks(s).length;
+  if (!running) return null;
+  const open = v.tasksOpen;
+  const now = Date.now();
+  const head = h_flex().id("task-strip").h(28).px(10).gap(8).items_center().text_size(12).cursor_pointer()
+    .hover((st) => st.bg(t.hover)).tooltip(open ? "Hide the tasks" : "Show the running tasks")
+    .on_click((_e, cx) => v.control("tasks", cx))
+    .child(spinner(12, t.accent))
+    .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(`${plural(running, "running task")}`))
+    .child(icon(open ? "chevron-down" : "chevron-right", 11).text_color(t.dim));
+  const row = (x) => {
+    const live = x.status === "running";
+    const color = live ? t.accent : x.status === "failed" ? t.ansi1 : t.ansi2;
+    const ms = Math.max(0, (live ? now : x.endedAt ?? now) - x.startedAt);
+    return h_flex().id(`task-${x.id}`).w_full().min_h(24).py(3).gap(8).items_center().text_size(12)
+      .child(icon(TASK_ICONS[x.kind] ?? "cpu", 12).text_color(live ? t.muted : t.dim))
+      .child(v_flex().flex_1().min_w(0)
+        .child(div().min_w(0).truncate().text_color(live ? t.foreground : t.muted).child(x.label))
+        .when(Boolean(live && x.progress), (e) => e.child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(x.progress))))
+      .child(div().flex_none().text_size(10.5).text_color(t.dim).child(x.detail && x.kind === "subagent" ? x.detail : TASK_KINDS[x.kind] ?? "task"))
+      .child(div().flex_none().w(44).text_size(10.5).text_color(color).child(live ? duration(Math.floor(ms / 1000) * 1000) : x.status === "failed" ? "failed" : "done"));
+  };
+  return v_flex().w_full().rounded(10).border_1().border_color(t.border).bg(t.surface).overflow_hidden()
+    .child(head)
+    .when(open, (e) => e.child(div().id("task-rows").max_h(240).overflow_y_scroll().px(12).py(6).border_t_1().border_color(alpha(t.border, 0.6))
+      .children(list.map(row))));
 }
 
 // The branch of the chat's folder (host git.ts, state.git); a detached HEAD shows its commit. A click copies it.

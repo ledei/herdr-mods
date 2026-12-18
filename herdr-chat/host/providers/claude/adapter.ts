@@ -327,6 +327,7 @@ export class ClaudeAdapter implements ProviderAdapter {
 
   /** What belongs to one session of the process: its tasks, live output, asks, and the settle and interrupt timers. */
   private endSessionState(): void {
+    for (const ev of this.mapper.dropTasks()) this.forward(ev);
     for (const t of this.tasks.values()) clearInterval(t.timer);
     this.tasks.clear();
     this.liveOutput.clear();

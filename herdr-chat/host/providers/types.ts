@@ -10,6 +10,22 @@ import type { ToolMap } from "../tools.ts";
 
 export type { ToolDetail, UserSource, StopReason, Usage, PlanStep };
 
+export type TaskKind = "subagent" | "shell" | "monitor" | "other";
+/** One sub-agent or background task of a chat (`ChatState.tasks`). */
+export type TaskInfo = {
+  id: string;
+  label: string;
+  kind: TaskKind;
+  status: "running" | "done" | "failed";
+  /** Epoch ms the host saw it start (the client counts elapsed time from it). */
+  startedAt: number;
+  endedAt?: number;
+  /** The agent type of a sub-agent (Explore, ...). */
+  detail?: string;
+  /** The last thing it did, while it runs. */
+  progress?: string;
+};
+
 /** Provider ids. The core treats this as an opaque string; these are the known ones. */
 export type ProviderId = "pi" | "claude" | "codex" | "agy" | "omp" | "devin" | (string & {});
 
@@ -186,6 +202,12 @@ export type NormalizedEvent = Common &
       }
     /** The agent's plan: it replaces the chat's plan. No steps: the plan is gone. */
     | { type: "plan"; parent?: undefined; explanation?: string; steps: PlanStep[] }
+    /**
+     * The chat's background work: its sub-agents, background shell commands and monitors, replacing
+     * the last list. An empty list: nothing runs. Only Claude reports it.
+     * TODO(tasks): Codex (collab agents), Pi, Devin, agy and omp have no equivalent feed yet.
+     */
+    | { type: "tasks"; tasks: TaskInfo[] }
     /** A subagent's plan: a card in the group of its `parent`, replaced in place per `key`. */
     | { type: "subagent_plan"; key: string; parent: string; explanation?: string; steps: PlanStep[] }
 

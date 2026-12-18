@@ -4,6 +4,7 @@
 import type { NormalizedEvent, EventOf, AssistantBlock, ImageBlock, StopReason, Usage, UsageLimit } from "../types.ts";
 import { isRateLimitMessage, parseResetDurationMs } from "../quota.ts";
 import { ClaudePlans } from "./plans.ts";
+import { ClaudeTasks } from "./tasks.ts";
 
 type Rec = Record<string, any>;
 
@@ -119,6 +120,7 @@ export class ClaudeMapper {
   /** Records that ended a turn (`result`), for the adapter's settle fallback. */
   lastResultAt = 0;
   private plans = new ClaudePlans();
+  private tasks = new ClaudeTasks();
 
   /**
    * A mapper for a new session in this same process (an in-process /clear): what belongs to the process
@@ -204,6 +206,12 @@ export class ClaudeMapper {
     });
   }
 
+  /** The session is over (process gone, /clear): none of its tasks runs. */
+  dropTasks(): NormalizedEvent[] {
+    const ev = this.tasks.clear();
+    return ev ? [ev] : [];
+  }
+
   /** The history's events with their plan events. The live session's todo lists carry on from them. */
   resume(history: NormalizedEvent[]): NormalizedEvent[] {
     this.plans = new ClaudePlans();
@@ -211,6 +219,8 @@ export class ClaudeMapper {
   }
 
   private events(rec: Rec): NormalizedEvent[] {
+    const tasks = this.tasks.observe(rec);
+    if (tasks) return [tasks];
     switch (rec.type) {
       case "stream_event":
         return rec.parent_tool_use_id ? [] : this.stream(rec.event ?? {});

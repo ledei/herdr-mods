@@ -692,6 +692,16 @@ under the composer; a click copies it.
 - **The questions** (`mods/new-chat/update.js`, the layout's floating block; each one a window, never a dialog, so the app stays usable while nobody answers, and one at a time: asking again replaces it in place): after an install, "Update N chats?" (Update sets the shared `herdr-chat.update.restart` to the build: each chat restarts once quiet and on screen, so the one showing restarts now and the others as they are opened (v3.10); Later sets `herdr-chat.update.later`: a bar in each chat, its Restart and `/reload` still work). For a release install, once a day (or `new-chat.update-check`), GitHub's latest release (tags `X.Y.Z` only): "X is available" → Update runs `update --version X` in a core terminal, with a PATH holding the node, hc and agents config.json names (a core terminal lacks the login PATH). The update is done when that terminal ends (shared `herdr-chat.update.running`, then `.result`); on success the restart question follows. Settings: `"updates": {"check": false}` turns the lookup off; `feed` points it elsewhere. The lookup sends `User-Agent: herdr-chat/<version>`: GitHub's API refuses a request without one (403), and the app's `fetch` sends none (before 0.7.1, every lookup failed this way and was taken for being offline). The daily lookup fails quietly; `new-chat.update-check` shows why it failed.
 - **Shutdown** cuts a client that doesn't close its side within 500 ms, so a restart never waits on a client.
 
+## v3.7: running tasks (state)
+
+```
+tasks: { id; label; kind: "subagent" | "shell" | "monitor" | "other";
+         status: "running" | "done" | "failed"; startedAt: number /* epoch ms */; endedAt?: number;
+         detail?: string /* a sub-agent's type */; progress?: string /* its last tool, while it runs */ }[]   // [] when none
+```
+
+The chat's sub-agents and background commands and monitors, shown as the "N running tasks" row above the composer. Claude Code only (its `task_started`, `task_progress`, `task_updated` and `task_notification` records, `host/providers/claude/tasks.ts`); the other agents send `[]`. A finished task stays in the list while another still runs; when none runs the list is `[]`. A new session or a provider switch clears it. The client counts elapsed time from `startedAt`.
+
 ## v3.6: the plan (state, not an item)
 
 ### ChatState
