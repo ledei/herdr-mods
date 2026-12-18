@@ -418,7 +418,7 @@ export default class SwarmStudio extends View {
   }
 
   renderStudioStage(st, p) {
-    const stageW = Math.max(300, Math.min(STAGE_W, Math.round(this.widthPt)));
+    const stageW = Math.max(300, Math.min(STAGE_W * 3, Math.round(this.widthPt)));
     const scale = stageW / STAGE_W;
     const stageH = Math.round(STAGE_H * scale);
     const sx = (v) => Math.round(v * scale);
@@ -520,7 +520,7 @@ export default class SwarmStudio extends View {
   }
 
   renderGraphStage(st, p) {
-    const stageW = Math.max(300, Math.min(STAGE_W, Math.round(this.widthPt)));
+    const stageW = Math.max(300, Math.min(STAGE_W * 3, Math.round(this.widthPt)));
     const scale = stageW / STAGE_W;
     const stageH = Math.round(STAGE_H * scale);
     const sx = (v) => Math.round(v * scale);
