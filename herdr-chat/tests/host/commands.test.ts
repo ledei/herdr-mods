@@ -48,7 +48,7 @@ test("menus: Pi keeps its built-ins; Claude Code and Codex get theirs, named for
       ["resume", "client"], ["reload", "host"], ["copy", "client"], ["transcript", "client"], ["btw", "client"], ["tui", "client"],
       ["login", "client", [FAKE_CLAUDE, "auth", "login"]], ["settings", "client", [FAKE_CLAUDE], { input: "/config" }], ["fork", "client"],
       // Its terminal-only commands, through its TUI (those the chat has its own way for left out).
-      ...["doctor", "color", "focus", "reload-plugins", "theme", "logout", "terminal-setup", "statusline", "vim", "ide", "install-github-app", "keybindings"]
+      ...["doctor", "color", "focus", "reload-plugins", "theme", "logout", "terminal-setup", "statusline", "vim", "ide", "install-github-app", "keybindings", "remote-control", "rc"]
         .map((n) => [n, "client", { input: `/${n}` }]),
     ]);
     namedFor(c.state, "Claude Code");

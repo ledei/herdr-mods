@@ -38,7 +38,7 @@ const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"];
 // Claude Code's commands that work only in its TUI (with `terminal_slash_commands`
 // from its init). Offered through the TUI (tuiCommands), except those the chat has
 // its own way for (HANDLED).
-const TUI_ONLY = new Set(["doctor", "color", "focus", "reload-plugins", "theme", "login", "logout", "config", "terminal-setup", "statusline", "vim", "ide", "resume", "exit", "quit", "install-github-app", "keybindings"]);
+const TUI_ONLY = new Set(["doctor", "color", "focus", "reload-plugins", "theme", "login", "logout", "config", "terminal-setup", "statusline", "vim", "ide", "resume", "exit", "quit", "install-github-app", "keybindings", "remote-control", "rc"]);
 
 const HANDLED = new Set(["login", "config", "resume", "exit", "quit"]);
 
