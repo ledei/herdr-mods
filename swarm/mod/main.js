@@ -519,19 +519,6 @@ export default class SwarmStudio extends View {
     );
   }
 
-  /** Replay + quick actions row under the stage (Atelier S1 "replay-dock"). */
-  renderReplayDock(st, p) {
-    const progress = st.progress;
-    return h_flex().id("replay-dock").w_full().h(34).px(10).gap(6).items_center()
-      .bg("#12141c").border_b(1).border_color(p.border)
-      .child(div().text_size(10.5).text_color(p.dim).pr(4).child("Replay"))
-      .child(this.pill("mode-brief", "Brief", this.replayMode === "brief", p, (cx) => { this.replayMode = "brief"; cx.notify(); }, { small: true }))
-      .child(this.pill("mode-talk", "Talk", this.replayMode === "talk", p, (cx) => { this.replayMode = "talk"; cx.notify(); }, { small: true }))
-      .child(this.pill("mode-live", "Live", this.replayMode === "live", p, (cx) => { this.replayMode = "live"; cx.notify(); }, { small: true }))
-      .child(div().flex_1())
-      .child(this.pill("toggle-steps", `Steps ${progress.doneCount}/${progress.totalCount}`, this.stepsOpen, p, (cx) => { this.stepsOpen = !this.stepsOpen; cx.notify(); }, { color: "#34d399", small: true }));
-  }
-
   renderGraphStage(st, p) {
     const stageW = Math.max(300, Math.min(STAGE_W, Math.round(this.widthPt)));
     const scale = stageW / STAGE_W;
@@ -632,7 +619,9 @@ export default class SwarmStudio extends View {
     ];
     return h_flex().id("swarm-filter-bar").w_full().px(10).py(6).gap(4).items_center()
       .bg(p.bg).border_b(1).border_color(p.border).overflow_x_scrollbar()
-      .children(chips);
+      .children(chips)
+      .child(div().flex_1())
+      .child(this.pill("toggle-steps", `Steps ${st.progress.doneCount}/${st.progress.totalCount}`, this.stepsOpen, p, (cx) => { this.stepsOpen = !this.stepsOpen; cx.notify(); }, { color: "#34d399", small: true }));
   }
 
   renderFocusedBar(st, p) {
@@ -755,7 +744,6 @@ export default class SwarmStudio extends View {
       .when(st.empty, (el) => el.child(this.renderEmpty(st, p)))
       .when(!st.empty, (el) => el
         .child(this.viewMode === "graph" ? this.renderGraphStage(st, p) : this.renderStudioStage(st, p))
-        .child(this.renderReplayDock(st, p))
         .children(stepsDrawer ? [stepsDrawer] : [])
         .children(spawnDrawer ? [spawnDrawer] : [])
         .child(this.renderFilterBar(st, p))
