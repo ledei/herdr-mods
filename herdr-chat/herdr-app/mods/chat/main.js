@@ -131,8 +131,29 @@ export async function detectMissingTools({ provider, appHomeDir, homeDir, readTe
   return { needed: missing.length > 0, missing, installed, provider, configPath, hasSetupScript };
 }
 
+const LIVE_VIEWS = Symbol.for("herdr-chat.views");
+const VIEW_BUILDS = Symbol.for("herdr-chat.viewBuilds");
+const VIEW_BUILD = (globalThis[VIEW_BUILDS] = (globalThis[VIEW_BUILDS] ?? 0) + 1);
+
+export function retireOlderViews(build = VIEW_BUILD) {
+  const live = globalThis[LIVE_VIEWS];
+  if (!live) return 0;
+  let retired = 0;
+  for (const v of [...live]) {
+    if ((v._build ?? 0) < build) {
+      live.delete(v);
+      try { v.stopTasks?.(); } catch {}
+      retired++;
+    }
+  }
+  return retired;
+}
+retireOlderViews(VIEW_BUILD);
+
 export default class HerdrChat extends View {
   init(_props, cx) {
+    this._build = VIEW_BUILD;
+    (globalThis[LIVE_VIEWS] ??= new Set()).add(this);
     const p = props() ?? {};
     if (p.viewer) {
       // An enlarged image or diagram, opened by a chat as an overlay (viewer.js: zoom and pan).
@@ -223,6 +244,18 @@ export default class HerdrChat extends View {
         else if (seed.prompt) this.pendingSideContext = seed.prompt;
       }
     }
+    this.closed = false;
+    this.sweeping = false;
+    this.redirectPending = false;
+    this.refocusTimers = [];
+    this.tickTimer = null;
+    this.fastTimer = null;
+    this.bootFocusTimer = null;
+    this.lookupPlaceTimer = null;
+    this._keysInitTask = null;
+    this._updaterInitTask = null;
+    this._stopKeys = null;
+    this._stopCommands = null;
     this.prefs = loadPrefs();
     this.place = null; // {pane, tab, space}: this chat's own pane, from the layout document (place.js)
     this.placeFrom = null; // "doc" | "guess" (no document to read)
@@ -235,9 +268,10 @@ export default class HerdrChat extends View {
     if (!this.peekMode) this.lookupPlace(cx);
     // Chat-scoped shortcuts (shortcuts.js): defaults, then the person's keys.json; then the
     // chat's bindings in the app's keymap, kept there when Herdr rebuilds it (keymap.js).
-    cx.spawn(async (cx) => {
+    this._keysInitTask = cx.spawn(async (cx) => {
       await loadShortcuts();
-      keepKeys(cx);
+      if (this.closed) return;
+      this._stopKeys = keepKeys(cx);
       this.keysReady = true;
       this.debug.mark();
       cx.notify();
@@ -268,13 +302,16 @@ export default class HerdrChat extends View {
     });
     if (!this.cwd) this.cwd = p.cwd ?? null;
     this.updater = new Updater({ sub: Boolean(this.sub), log: (m) => this.log(m) }); // a host older than the install (update.js)
-    cx.spawn(async (cx) => {
+    this._updaterInitTask = cx.spawn(async (cx) => {
       await this.updater.load();
+      if (this.closed) return;
       try {
         const cfg = await readConfig();
+        if (this.closed) return;
         const found = PROVIDERS.filter((id) => Boolean(cfg?.agent?.(id)?.command));
         if (found.length) this.installedProviders = found;
       } catch {}
+      if (this.closed) return;
       this.debug.mark();
       cx.notify();
     });
@@ -282,22 +319,31 @@ export default class HerdrChat extends View {
     this.commands(cx);
     // Data, not animation: where the host pane is, a TUI that finished, a
     // dialog's countdown. Cheap when nothing changed (no notify).
-    cx.timer.every(400, (cx) => this.tick(cx));
+    this.tickTimer = cx.timer.every(400, (cx) => { if (!this.closed) this.tick(cx); });
     // A new host's pane is hidden, then labeled, in steps (keepHostHidden): until both are done the
     // steps are tried every 100 ms, not at the tick's 400, for FAST_MS after the chat opens or a new host
     // appears (then the tick goes on alone). Its own quiet and app-read waits still hold.
+    this.armFastHide(cx);
+    this.composer.focus();
+    this.bootFocusTimer = cx.timer.after(400, () => { if (!this.closed) this.composer.focus(); });
+    this.checkToolsOnBoot(cx);
+    // The right-click menu's Open as a chat tab (chat-menu): straight on to the tab.
+    if (this.peekMode && p.then === "tab") this.openAsTab(cx);
+  }
+
+  armFastHide(cx) {
     this.fastUntil = Date.now() + FAST_MS;
-    cx.timer.every(100, (cx) => {
-      if (this.sub || this.peekMode || Date.now() > this.fastUntil) return;
+    if (this.sub || this.peekMode || this.closed || this.fastTimer || !cx?.timer?.every) return;
+    this.fastTimer = cx.timer.every(100, (cx) => {
+      if (this.closed || this.sub || this.peekMode || Date.now() > this.fastUntil) {
+        this.fastTimer?.cancel?.();
+        this.fastTimer = null;
+        return;
+      }
       const term = this.conn.hostTerminal();
       if (!term || (this.hide?.terminal === term.address && this.hide.hidden === true && term.labels?.["herdr.tab"])) return;
       this.keepHostHidden(this.myPane(), cx);
     });
-    this.composer.focus();
-    cx.timer.after(400, () => this.composer.focus());
-    this.checkToolsOnBoot(cx);
-    // The right-click menu's Open as a chat tab (chat-menu): straight on to the tab.
-    if (this.peekMode && p.then === "tab") this.openAsTab(cx);
   }
 
   log(m) {
@@ -362,7 +408,10 @@ export default class HerdrChat extends View {
       this.debug.mark();
       cx.notify();
       // A new tab's pane reaches the layout document a moment late: ask again soon, not at the next 400 ms tick.
-      if (!this.place && !this.findPlace() && Date.now() < this.fastUntil) cx.timer.after(120, (cx) => this.lookupPlace(cx));
+      if (!this.closed && !this.place && !this.findPlace() && Date.now() < this.fastUntil) {
+        this.lookupPlaceTimer?.cancel?.();
+        this.lookupPlaceTimer = cx.timer.after(120, (cx) => { if (!this.closed) this.lookupPlace(cx); });
+      }
     });
   }
 
@@ -445,8 +494,11 @@ export default class HerdrChat extends View {
   // it into the composer (or the open picker / dialog field) then, each
   // time only while `ok()` still holds.
   refocus(cx, ok = () => true) {
-    cx.timer.after(150, () => { if (ok()) this.focusInput(); });
-    cx.timer.after(500, () => { if (ok()) this.focusInput(); });
+    for (const t of this.refocusTimers ?? []) t?.cancel?.();
+    this.refocusTimers = [
+      cx.timer.after(150, () => { if (!this.closed && ok()) this.focusInput(); }),
+      cx.timer.after(500, () => { if (!this.closed && ok()) this.focusInput(); }),
+    ];
   }
 
   // The switch to this chat's tab (seen in render, on the focus change, and in
@@ -459,10 +511,10 @@ export default class HerdrChat extends View {
     const shown = Boolean(me) && focused()?.tab === me.tab;
     const entered = shown && !this.wasShown;
     this.wasShown = shown;
-    if (!entered || this.peekMode) return;
+    if (!entered || this.peekMode || this.closed) return;
     const ours = () => Boolean(appWindow()?.active) && this.myPane()?.pane === focused()?.pane
       && !this.handoff && !this.editorTerm && this.store.state.phase !== "handoff";
-    cx.spawn(async (cx) => this.refocus(cx, ours));
+    this.refocus(cx, ours);
   }
 
   focusInput() {
@@ -672,7 +724,7 @@ export default class HerdrChat extends View {
     let h = this.hide;
     if (h?.terminal !== term.address) {
       h = this.hide = { terminal: term.address, at: Date.now(), pane: null, tab: null, hidden: null, checkedAt: 0, writes: [], errors: 0, stale: true };
-      this.fastUntil = Date.now() + FAST_MS;
+      this.armFastHide(cx);
       this.debug.mark();
     }
     const sig = panes().filter((p) => p.tab === me.tab).map((p) => p.pane).sort().join(",");
@@ -861,39 +913,46 @@ export default class HerdrChat extends View {
   //   host (from before a host refused to be a chat's second, host/claim.ts);
   // - the shell herdr-core restored in a host's place.
   sweepOrphans(cx) {
+    if (this.closed || this.sweeping || checking()) return;
+    this.sweeping = true;
     this.sweptAt = Date.now();
     cx.spawn(async () => {
-      let doc;
-      try { doc = await readDoc(); } catch { return; }
-      if (!doc?.spaces) return;
-      this.docPanes = modPanes(doc, MOD);
-      this.docAt = Date.now();
-      const chats = new Set(this.docPanes.map((x) => x.props?.chat).filter(Boolean));
-      const registries = new Map(); // chat → its registry entry, read once per sweep
-      const toEnd = new Map(); // terminal → why it goes
-      for (const t of terminals()) {
-        const chat = t.labels?.["herdr-chat.chat"];
-        if (t.state !== "live" || !chat) continue;
-        // A sub-agent (a parent, or the launcher's role=subagent) has no pane by design and is its parent's.
-        if (runsHost(t) && (t.parent || t.labels?.["herdr-chat.role"] !== "host")) continue;
-        let why = null;
-        if (!runsHost(t)) why = `${t.address} is a shell restored in chat ${chat}'s host's place`;
-        else if (!chats.has(chat)) why = `orphan host ${t.address} (chat ${chat} has no pane)`;
-        else {
-          if (!registries.has(chat)) registries.set(chat, await readRegistry(chat));
-          const host = registeredHost(registries.get(chat));
-          if (host && host.address !== t.address) why = `${t.address} is a second host of chat ${chat} (its registry names ${host.address})`;
+      try {
+        let doc;
+        try { doc = await readDoc(); } catch { return; }
+        if (this.closed || !doc?.spaces) return;
+        this.docPanes = modPanes(doc, MOD);
+        this.docAt = Date.now();
+        const chats = new Set(this.docPanes.map((x) => x.props?.chat).filter(Boolean));
+        const registries = new Map(); // chat → its registry entry, read once per sweep
+        const toEnd = new Map(); // terminal → why it goes
+        for (const t of terminals()) {
+          const chat = t.labels?.["herdr-chat.chat"];
+          if (t.state !== "live" || !chat) continue;
+          // A sub-agent (a parent, or the launcher's role=subagent) has no pane by design and is its parent's.
+          if (runsHost(t) && (t.parent || t.labels?.["herdr-chat.role"] !== "host")) continue;
+          let why = null;
+          if (!runsHost(t)) why = `${t.address} is a shell restored in chat ${chat}'s host's place`;
+          else if (!chats.has(chat)) why = `orphan host ${t.address} (chat ${chat} has no pane)`;
+          else {
+            if (!registries.has(chat)) registries.set(chat, await readRegistry(chat));
+            if (this.closed) return;
+            const host = registeredHost(registries.get(chat));
+            if (host && host.address !== t.address) why = `${t.address} is a second host of chat ${chat} (its registry names ${host.address})`;
+          }
+          if (!why) continue;
+          toEnd.set(t.address, why);
+          if (this.orphans?.get(t.address) !== why) continue;
+          this.log(`${why}: ending it`);
+          run("terminal.kill", { terminal: t.address });
         }
-        if (!why) continue;
-        toEnd.set(t.address, why);
-        if (this.orphans?.get(t.address) !== why) continue;
-        this.log(`${why}: ending it`);
-        run("terminal.kill", { terminal: t.address });
+        this.orphans = toEnd;
+        // The host removes the attachments of chats closed while their host was down (protocol.md
+        // "Attachments"). An older host has no sweep_attachments: req logs it.
+        if (this.conn?.status === "connected") this.req("sweep_attachments", { open: [...chats] }).catch(() => {});
+      } finally {
+        this.sweeping = false;
       }
-      this.orphans = toEnd;
-      // The host removes the attachments of chats closed while their host was down (protocol.md
-      // "Attachments"). An older host has no sweep_attachments: req logs it.
-      if (this.conn.status === "connected") this.req("sweep_attachments", { open: [...chats] }).catch(() => {});
     });
   }
 
@@ -3021,17 +3080,22 @@ export default class HerdrChat extends View {
   commands(cx) {
     const queue = [];
     let wake = null;
-    cx.spawn(async () => {
-      for (;;) {
-        queue.push(await nextCommand());
+    let stopped = false;
+    const reader = cx.spawn(async () => {
+      while (!stopped && !this.closed) {
+        const c = await nextCommand();
+        if (stopped || this.closed) return;
+        queue.push(c);
         if (wake) wake();
       }
     });
-    cx.spawn(async (cx) => {
-      for (;;) {
+    const worker = cx.spawn(async (cx) => {
+      while (!stopped && !this.closed) {
         if (!queue.length) await new Promise((r) => (wake = r));
         wake = null;
+        if (stopped || this.closed) return;
         const c = queue.shift();
+        if (c == null) continue;
         try {
           this.command(c, cx);
         } catch (e) {
@@ -3041,6 +3105,12 @@ export default class HerdrChat extends View {
         cx.notify();
       }
     });
+    this._stopCommands = () => {
+      stopped = true;
+      if (wake) { const w = wake; wake = null; w(); }
+      reader?.cancel?.();
+      worker?.cancel?.();
+    };
   }
 
   command(c, cx) {
@@ -3229,7 +3299,35 @@ export default class HerdrChat extends View {
     });
   }
 
+  stopTasks() {
+    globalThis[LIVE_VIEWS]?.delete(this);
+    if (this.viewer) { this.viewer.close?.(); return; }
+    if (this.termbar) { this.termbar.dispose?.(); return; }
+    this.closed = true;
+    this.tickTimer?.cancel?.();
+    this.tickTimer = null;
+    this.fastTimer?.cancel?.();
+    this.fastTimer = null;
+    this.bootFocusTimer?.cancel?.();
+    this.bootFocusTimer = null;
+    this.lookupPlaceTimer?.cancel?.();
+    this.lookupPlaceTimer = null;
+    for (const t of this.refocusTimers ?? []) t?.cancel?.();
+    this.refocusTimers = [];
+    this._keysInitTask?.cancel?.();
+    this._keysInitTask = null;
+    this._updaterInitTask?.cancel?.();
+    this._updaterInitTask = null;
+    this._stopKeys?.();
+    this._stopKeys = null;
+    this._stopCommands?.();
+    this._stopCommands = null;
+    this.debug?.close?.();
+    this.conn?.close?.();
+  }
+
   close() {
+    this.stopTasks();
     if (this.viewer || this.termbar) return;
     if (this.sideOf) {
       setShared(`${SIDE_ALIVE_PREFIX}${this.chat}`, null);
@@ -3240,15 +3338,6 @@ export default class HerdrChat extends View {
     const paneId = this._publishedPaneId ?? this.place?.pane ?? null;
     if (paneId) unpublishChatPane(paneId);
     this._publishedPaneId = null;
-    // A sub-agent's host is its parent's: closing its peek or its tab leaves it running.
-    if (this.sub || this.conn.hostTerminal()?.parent) {
-      this.conn?.close();
-      return;
-    }
-    // The chat's pane closed alone leaves the host's hidden pane, a tab that
-    // shows nothing. The host watches for that itself (host/panewatch.ts): it
-    // closes its pane, and the tab with it.
-    this.conn?.close();
   }
 
   // ---- a sub-agent's chat ----------------------------------------------------------
@@ -3799,7 +3888,21 @@ export default class HerdrChat extends View {
     // focus change re-renders, so give it back now, not on the next tick.
     const fp = focused()?.pane;
     this.focusOnShow(cx);
-    if (fp && fp === this.hide?.pane && !this.handoff) cx.spawn(async (cx) => { await cx.sleep(1); if (this.redirectFocus(cx)) { this.redirectsFromRender = (this.redirectsFromRender ?? 0) + 1; this.debug.mark(); cx.notify(); } });
+    if (!this.closed && !this.redirectPending && fp && fp === this.hide?.pane && !this.handoff) {
+      this.redirectPending = true;
+      cx.spawn(async (cx) => {
+        try {
+          await cx.sleep(1);
+          if (!this.closed && this.redirectFocus(cx)) {
+            this.redirectsFromRender = (this.redirectsFromRender ?? 0) + 1;
+            this.debug.mark();
+            cx.notify();
+          }
+        } finally {
+          this.redirectPending = false;
+        }
+      });
+    }
     let el;
     try {
       el = this.renderChat(cx);

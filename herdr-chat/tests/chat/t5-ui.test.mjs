@@ -219,6 +219,8 @@ let mockExecImpl = async () => ({ code: 0, stdout: "", stderr: "" });
 let mockHcImpl = async () => ({ code: 0, stdout: "", stderr: "" });
 let mockTerminals = [];
 let mockPanes = [];
+let mockFocused = null;
+let mockWatchFolder = () => Object.assign(Promise.resolve([]), { cancel() {} });
 let mockLayout = null;
 let mockSpaces = [];
 let mockPickFolder = async () => null;
@@ -278,7 +280,7 @@ const STUB_EXPORTS = {
     export const checking = () => globalThis.__herdrHooks.checking();
     export const closeOverlay = () => {};
     export const exec = (...a) => globalThis.__herdrHooks.exec(...a);
-    export const focused = () => null;
+    export const focused = () => globalThis.__herdrHooks.focused();
     export const hc = (...a) => globalThis.__herdrHooks.hc(...a);
     export const home = () => globalThis.__herdrHooks.home();
     export const knownAgents = async () => [];
@@ -304,7 +306,7 @@ const STUB_EXPORTS = {
     });
     export const updates = () => ({});
     export const window = () => ({ active: true });
-    export const watchFolder = async () => [];
+    export const watchFolder = (...a) => globalThis.__herdrHooks.watchFolder(...a);
   `,
 };
 
@@ -320,6 +322,8 @@ globalThis.__herdrHooks = {
   hc: (...a) => mockHcImpl(...a),
   terminals: () => mockTerminals,
   panes: () => mockPanes,
+  focused: () => mockFocused,
+  watchFolder: (...a) => mockWatchFolder(...a),
   layout: () => mockLayout,
   spaces: () => mockSpaces,
   pickFolder: (...a) => mockPickFolder(...a),
@@ -346,7 +350,7 @@ const { branchChip, composerContextStrip, contextBreakdown, detectQuestionPrompt
 const { QuestionsForm } = await import("../../herdr-app/mods/chat/questions.js");
 const { DialogCard, gateScopeLabel, partitionGateChoices } = await import("../../herdr-app/mods/chat/dialogs.js");
 const { Store } = await import("../../herdr-app/mods/chat/store.js");
-const { default: HerdrChat, detectMissingTools, normalizeProviderArg } = await import("../../herdr-app/mods/chat/main.js");
+const { default: HerdrChat, detectMissingTools, normalizeProviderArg, retireOlderViews } = await import("../../herdr-app/mods/chat/main.js");
 const { MENTION_ROWS, attachmentMentionItems, hcMentionItems, isMentionDeck, mentionBadge, menuView, slashItems, wheel } = await import("../../herdr-app/mods/chat/menus.js");
 const { Connection } = await import("../../herdr-app/mods/chat/connection.js");
 const { PANES_KEY, STAGE_KEY } = await import("../../herdr-app/mods/chat/stage.js");
@@ -3578,5 +3582,179 @@ test("regressions (#2, #4, #6, #12): sessionFile publish, retargetCwd clears sta
     mockExecImpl = prevExec;
     mockTerminals = prevTerminals;
     fs.rmSync(tmpAppHome, { recursive: true, force: true });
+  }
+});
+
+test("host task budget: sweepOrphans, render redirectFocus, and close() prevent 1024-task exhaustion", async () => {
+  const prevExec = mockExecImpl;
+  const prevFocused = mockFocused;
+  const prevWatch = mockWatchFolder;
+  const prevRead = mockReadTextFile;
+  const prevPanes = mockPanes;
+  const prevSpaces = mockSpaces;
+  const prevTerminals = mockTerminals;
+
+  function makeTrackedCx() {
+    let activeSpawns = 0;
+    let totalSpawns = 0;
+    const timers = [];
+    const spawns = [];
+    const cx = {
+      notify() {},
+      bind_keys(list) { boundKeyLogs.push(...list); },
+      paint_path: () => makeElement(),
+      focus_handle: () => ({ focus() {}, is_focused: () => false }),
+      sleep: (ms = 0) => new Promise((r) => setTimeout(r, Math.min(ms, 25))),
+      spawn(fn) {
+        totalSpawns++;
+        activeSpawns++;
+        const rec = {
+          done: false,
+          cancelled: false,
+          cancel() {
+            if (!this.cancelled && !this.done) {
+              this.cancelled = true;
+              this.done = true;
+              activeSpawns--;
+            }
+          },
+          is_done() { return this.done; },
+        };
+        spawns.push(rec);
+        Promise.resolve()
+          .then(() => fn(cx))
+          .catch(() => {})
+          .finally(() => {
+            if (!rec.done) {
+              rec.done = true;
+              activeSpawns--;
+            }
+          });
+        return rec;
+      },
+      timer: {
+        every(ms, fn) {
+          const t = { kind: "every", ms, fn, cancelled: false, cancel() { this.cancelled = true; }, is_done() { return this.cancelled; } };
+          timers.push(t);
+          return t;
+        },
+        after(ms, fn) {
+          const t = { kind: "after", ms, fn, cancelled: false, cancel() { this.cancelled = true; }, is_done() { return this.cancelled; } };
+          timers.push(t);
+          return t;
+        },
+      },
+      stats() {
+        return {
+          activeSpawns,
+          totalSpawns,
+          activeEveryTimers: timers.filter((t) => t.kind === "every" && !t.cancelled).length,
+          activeAfterTimers: timers.filter((t) => t.kind === "after" && !t.cancelled).length,
+          timers,
+          spawns,
+        };
+      },
+    };
+    return cx;
+  }
+
+  try {
+    // 1. sweepOrphans must guard against overlapping in-flight sweeps AND rpc() must pass a finite timeout to exec()
+    execCalls.length = 0;
+    let resolveStalledExec;
+    mockExecImpl = () => new Promise((r) => { resolveStalledExec = () => r({ code: 1, stdout: "", stderr: "timeout" }); });
+    const vSweep = makeView("claude");
+    const cxSweep = makeTrackedCx();
+    for (let i = 0; i < 20; i++) {
+      vSweep.sweptAt = 0;
+      vSweep.sweepOrphans(cxSweep);
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(cxSweep.stats().totalSpawns, 1, "overlapping sweepOrphans ticks must not pile up cx.spawn tasks");
+    assert.equal(execCalls.length, 1, "stalled readDoc must not spawn multiple hc connect subprocesses");
+    const rpcOpts = execCalls[0]?.[2];
+    assert.ok(typeof rpcOpts?.timeout === "number" && rpcOpts.timeout > 0 && rpcOpts.timeout <= 30_000,
+      `hostpane rpc() must pass a bounded timeout to exec(), got: ${JSON.stringify(rpcOpts)}`);
+    resolveStalledExec?.();
+    await new Promise((r) => setTimeout(r, 10));
+    // After settling, another sweep can run
+    vSweep.sweptAt = 0;
+    vSweep.sweepOrphans(cxSweep);
+    assert.equal(cxSweep.stats().totalSpawns, 2, "sweepOrphans must resume after prior sweep settles");
+    resolveStalledExec?.();
+    vSweep.close();
+
+    // 2. render(cx) must not spawn an unbounded cx.spawn on every frame while focus is on the hidden host pane
+    mockPanes = [
+      { pane: "p-chat", tab: "t1", mod: "chat" },
+      { pane: "p-host", tab: "t1", terminal: "term-1" },
+    ];
+    mockSpaces = [{ id: "s1", tabs: [{ id: "t1" }] }];
+    mockFocused = { pane: "p-host", tab: "t1" };
+    const vRender = makeView("claude");
+    vRender.place = { pane: "p-chat", tab: "t1", space: "s1" };
+    vRender.hide = { pane: "p-host", tab: "t1", terminal: "term-1", hidden: true };
+    vRender.wasShown = true;
+    const cxRender = makeTrackedCx();
+    for (let i = 0; i < 50; i++) {
+      vRender.render(cxRender);
+    }
+    assert.ok(cxRender.stats().totalSpawns <= 1,
+      `render(cx) must guard redirectFocus spawn; got ${cxRender.stats().totalSpawns} spawns across 50 frames`);
+    vRender.close();
+
+    // 3. HerdrChat.close() must cancel all long-lived timers, watchFolder handles, and command/connection tasks
+    const watches = [];
+    mockWatchFolder = () => {
+      let resolveWatch;
+      const p = new Promise((r) => { resolveWatch = r; });
+      const w = Object.assign(p, {
+        cancelled: false,
+        cancel() {
+          this.cancelled = true;
+          resolveWatch?.([]);
+        },
+      });
+      watches.push(w);
+      return w;
+    };
+    mockReadTextFile = async () => null;
+    mockExecImpl = async () => ({ code: 0, stdout: "/tmp/herdr-app\n", stderr: "" });
+    mockFocused = null;
+    const vLife = new HerdrChat();
+    const cxLife = makeTrackedCx();
+    vLife.init({}, cxLife);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(cxLife.stats().activeEveryTimers >= 3, "active chat should register background timers");
+    vLife.close();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(cxLife.stats().activeEveryTimers, 0, "close() must cancel every repeating timer");
+    assert.equal(cxLife.stats().activeAfterTimers, 0, "close() must cancel pending one-shot timers");
+    assert.equal(cxLife.stats().activeSpawns, 0, "close() must cancel/settle all long-lived spawned tasks");
+    assert.ok(watches.every((w) => w.cancelled), "close() must cancel active watchFolder handles");
+
+    // 4. Hot-reload retirement stops older builds' timers/tasks without wiping shared pane registry
+    sharedStore.clear();
+    const vReload = new HerdrChat();
+    const cxReload = makeTrackedCx();
+    vReload.init({}, cxReload);
+    vReload.place = { pane: "p-keep", tab: "t1", space: "s1" };
+    vReload.syncPanePublish();
+    await new Promise((r) => setTimeout(r, 20));
+    const retired = retireOlderViews((vReload._build ?? 1) + 1);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(retired, 1, "hot-reload retirement must stop prior build's live view");
+    assert.equal(cxReload.stats().activeEveryTimers, 0, "retireOlderViews must cancel prior build's repeating timers");
+    assert.equal(cxReload.stats().activeSpawns, 0, "retireOlderViews must cancel prior build's spawned tasks");
+    assert.equal(sharedStore.get(PANES_KEY)?.["p-keep"]?.pane, "p-keep", "retireOlderViews must preserve shared pane metadata for the incoming build");
+    vReload.close();
+  } finally {
+    mockExecImpl = prevExec;
+    mockFocused = prevFocused;
+    mockWatchFolder = prevWatch;
+    mockReadTextFile = prevRead;
+    mockPanes = prevPanes;
+    mockSpaces = prevSpaces;
+    mockTerminals = prevTerminals;
   }
 });

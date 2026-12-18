@@ -146,7 +146,7 @@ export class Connection {
   }
 
   start(cx) {
-    cx.spawn(async (cx) => {
+    this.loopTask = cx.spawn(async (cx) => {
       while (!this.closed) {
         try {
           await this.once(cx);
@@ -160,7 +160,8 @@ export class Connection {
       }
     });
     // Requests nobody answered within their time: fail them, keep the loop.
-    cx.timer.every(1000, () => {
+    this.timeoutTimer = cx.timer.every(1000, () => {
+      if (this.closed) return;
       const now = Date.now();
       for (const [id, p] of this.pending) {
         if (now > p.deadline) {
@@ -341,6 +342,11 @@ export class Connection {
 
   close() {
     this.closed = true;
+    this.timeoutTimer?.cancel?.();
+    this.timeoutTimer = null;
+    this.loopTask?.cancel?.();
+    this.loopTask = null;
+    this.failPending("closed");
     this.resync();
   }
 }

@@ -56,19 +56,33 @@ export function keepKeys(cx) {
     installed = true;
     install(cx);
   }
-  cx.spawn(async (cx) => {
+  let stopped = false;
+  let activeWatch = null;
+  const task = cx.spawn(async (cx) => {
     const dir = await (home ??= resolvedHome());
+    if (stopped) return;
     const keys = `${dir}/keys.json`;
-    for (;;) {
+    while (!stopped) {
       let changed;
       try {
-        changed = await watchFolder(dir);
+        activeWatch = watchFolder(dir);
+        changed = await activeWatch;
+        activeWatch = null;
       } catch {
+        activeWatch = null;
+        if (stopped) return;
         await cx.sleep(RETRY); // a watch can fail (a folder too big to watch): try again
         continue;
       }
+      if (stopped) return;
       // A batch with the folder itself: too many changes to list, keys.json may be one.
-      if (changed.some((p) => p === keys || p === dir)) written(cx);
+      if (Array.isArray(changed) && changed.some((p) => p === keys || p === dir)) written(cx);
     }
   });
+  return () => {
+    stopped = true;
+    activeWatch?.cancel?.();
+    activeWatch = null;
+    task?.cancel?.();
+  };
 }

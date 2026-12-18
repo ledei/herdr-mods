@@ -67,23 +67,28 @@ export class Viewer {
     this.under = null; // {scale, until}: drawn under a bucket that may still be loading
     this.wheels = 0;
     this.focus = cx.focus_handle();
+    this.closed = false;
+    this._tasks = [];
     this.debug = new Debug(cx, "viewer", () => this.dump());
     if (!this.natural) {
-      cx.spawn(async (cx) => {
+      this._tasks.push(cx.spawn(async (cx) => {
         this.natural = (await readSvgSize(this.abs).catch(() => null)) ?? { w: 1600, h: 1000 };
+        if (this.closed) return;
         this.refit();
         cx.notify();
-      });
+      }));
     }
     this.refit();
-    cx.spawn(async (cx) => {
+    this._tasks.push(cx.spawn(async (cx) => {
       await cx.sleep(30);
+      if (this.closed) return;
       this.focus.focus();
       cx.notify();
-    });
-    cx.spawn(async (cx) => {
-      for (;;) {
+    }));
+    this._tasks.push(cx.spawn(async (cx) => {
+      while (!this.closed) {
         const c = await nextCommand();
+        if (this.closed) return;
         if (c === "focus") this.focus.focus();
         else if (c.startsWith("viewer:")) {
           try {
@@ -95,7 +100,14 @@ export class Viewer {
         this.debug.mark();
         cx.notify();
       }
-    });
+    }));
+  }
+
+  close() {
+    this.closed = true;
+    this.debug?.close?.();
+    for (const t of this._tasks) t?.cancel?.();
+    this._tasks = [];
   }
 
   // ---- geometry ----------------------------------------------------------------------

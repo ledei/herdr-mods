@@ -14,16 +14,28 @@ export class Debug {
   constructor(cx, chat, snapshot, onEnabled) {
     this.on = false;
     this.dirty = false;
+    this.closed = false;
     this.chat = chat;
     this.snapshot = snapshot;
     this.writes = 0;
-    cx.spawn(async () => {
-      this.on = (await readTextFile(`${stateDir()}/debug/enabled`)) !== null;
-      this.fps = (await readTextFile(`${stateDir()}/debug/fps`)) !== null; // the FPS HUD (gpui-fps) over the chat
+    this.initTask = cx.spawn(async () => {
+      const on = (await readTextFile(`${stateDir()}/debug/enabled`)) !== null;
+      const fps = (await readTextFile(`${stateDir()}/debug/fps`)) !== null; // the FPS HUD (gpui-fps) over the chat
+      if (this.closed) return;
+      this.on = on;
+      this.fps = fps;
       if (this.on) onEnabled?.();
       this.dirty = true;
     });
-    cx.timer.every(150, (cx) => this.flush(cx));
+    this.flushTimer = cx.timer.every(150, (cx) => this.flush(cx));
+  }
+
+  close() {
+    this.closed = true;
+    this.flushTimer?.cancel?.();
+    this.flushTimer = null;
+    this.initTask?.cancel?.();
+    this.initTask = null;
   }
 
   mark() {
@@ -35,7 +47,7 @@ export class Debug {
   }
 
   flush(cx) {
-    if (!this.on || !this.dirty || this.writing) return;
+    if (this.closed || !this.on || !this.dirty || this.writing) return;
     this.dirty = false;
     this.writing = true;
     let body;

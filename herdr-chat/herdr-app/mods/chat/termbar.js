@@ -20,15 +20,23 @@ export class TermBar {
     this.p = p;
     this.overlay = props()?.overlay ?? null;
     this.confirm = false;
+    this.closed = false;
     // The buttons by command too (`chat.termbar:<done|back|quit|cancel|tab>`, for the E2E).
-    cx.spawn(async (cx) => {
-      for (;;) {
+    this._cmdTask = cx.spawn(async (cx) => {
+      while (!this.closed) {
         const c = await nextCommand();
+        if (this.closed) return;
         if (!c.startsWith("termbar:")) continue;
         this.act(c.slice(8));
         cx.notify();
       }
     });
+  }
+
+  dispose() {
+    this.closed = true;
+    this._cmdTask?.cancel?.();
+    this._cmdTask = null;
   }
 
   act(what) {

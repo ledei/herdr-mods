@@ -13,14 +13,21 @@ import { PLATFORM } from "./platform.js";
 import { hexId } from "./util.js";
 
 const HELLO = '{"jsonrpc":"2.0","id":1,"method":"hello","params":{"generation":1}}';
+const RPC_TIMEOUT_MS = 15_000;
 const q = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+
+function rpcTimeout(at) {
+  return Math.max(0, at ? at - Date.now() : 0) + RPC_TIMEOUT_MS;
+}
 
 // One request over `hc connect`: its result, or a thrown error (`kind` set from the core's error data).
 // `at` (epoch ms): connected first, the request is sent then (the process start doesn't delay it).
 async function rpc(method, params, at = null) {
   const req = JSON.stringify({ jsonrpc: "2.0", id: 2, method, params });
   const wait = at ? `perl -MTime::HiRes=time,sleep -e '$d = $ARGV[0] - time; sleep($d) if $d > 0' ${(at / 1000).toFixed(3)}; ` : "";
-  const r = PLATFORM.win ? await winRpc(req, at) : await exec("/bin/sh", ["-c", `{ printf '%s\\n' ${q(HELLO)}; ${wait}printf '%s\\n' ${q(req)}; } | hc connect`]);
+  const r = PLATFORM.win
+    ? await winRpc(req, at)
+    : await exec("/bin/sh", ["-c", `{ printf '%s\\n' ${q(HELLO)}; ${wait}printf '%s\\n' ${q(req)}; } | hc connect`], { timeout: rpcTimeout(at) });
   if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || `hc connect: exit ${r.code}`);
   const res = r.stdout.trim().split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).find((x) => x?.id === 2);
   if (!res) throw new Error(`${method}: no answer`);
@@ -38,7 +45,7 @@ async function winRpc(req, at) {
   const file = `${dir}/${hexId(16)}.jsonl`;
   await fs.writeFile(file, `${HELLO}\n${req}\n`);
   try {
-    return await exec(cfg.node || "node", [cfg.host, ...(cfg.hc ? [`HERDR_CHAT_HC=${cfg.hc}`] : []), "core-rpc", "--lines-file", file, ...(at ? ["--at", String(Math.round(at))] : [])]);
+    return await exec(cfg.node || "node", [cfg.host, ...(cfg.hc ? [`HERDR_CHAT_HC=${cfg.hc}`] : []), "core-rpc", "--lines-file", file, ...(at ? ["--at", String(Math.round(at))] : [])], { timeout: rpcTimeout(at) });
   } finally {
     await fs.unlink(file).catch(() => {});
   }
