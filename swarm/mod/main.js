@@ -657,7 +657,7 @@ export default class SwarmStudio extends View {
               .child(div().text_size(10).text_color(p.dim).child(post.age)))
             .child(div().text_size(11.5).text_color(p.fg).child(post.summary));
         })
-      : [div().w_full().py(24).flex().justify_center().text_size(12).text_color(p.muted).child("No board posts yet. Mention @worker below or spawn a bay.")];
+      : [div().w_full().py(24).flex().justify_center().text_size(12).text_color(p.muted).child(st.readOnly ? "This is Antigravity's own /swarm, shown read-only: it has no board to chat on. Start a swarm with /team in a chat to message agents here." : "No board posts yet. Mention @worker below or spawn a bay.")];
 
     return v_flex().id("swarm-board-feed").flex_1().min_h(0).w_full().p(8).gap(6)
       .overflow_y_scrollbar().track_scroll(this.feedScroll)
