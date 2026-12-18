@@ -9,10 +9,11 @@ import {
 import {
   STAGE_W, STAGE_H, buildStudioViewState, providerMeta,
 } from "./view-state.js";
-import { stepActors, bob } from "./motion.js";
+import { stepActors, poseOf, spritePath, TILE, SITTING_OFFSET_PX } from "./motion.js";
 
 const POLL_MS = 1800;
-const WALK_MS = 100;
+const WALK_MS = 50;
+const SHOW_WIRES = false;
 
 function hexAlpha(hex, a) {
   if (typeof hex !== "string" || !hex.startsWith("#")) return hex;
@@ -92,8 +93,11 @@ export default class SwarmStudio extends View {
     const dt = Math.min(0.5, (now - this.lastWalk) / 1000);
     this.lastWalk = now;
     if (this.viewMode !== "studio" || !this.snapshot || checking()) return;
-    const st = buildStudioViewState(this.snapshot, this.uiOpts());
-    if (stepActors(this.actors, st.allNodes, dt, now)) cx.notify();
+    if (this.walkSnap !== this.snapshot) {
+      this.walkSnap = this.snapshot;
+      this.walkNodes = buildStudioViewState(this.snapshot, this.uiOpts()).allNodes;
+    }
+    if (stepActors(this.actors, this.walkNodes, dt)) cx.notify();
   }
 
   swarmBin() {
@@ -421,38 +425,33 @@ export default class SwarmStudio extends View {
     const agentEls = nodes.map((n) => {
       const sel = focusedName === n.name;
       const act = this.actors.get(n.name);
-      const bx = sx(act ? act.x : n.bay.x);
-      const by = sx((act ? act.y : n.bay.y) + bob(act, Date.now()));
-      const walking = Boolean(act?.walking);
-      const charW = Math.max(22, sx(28));
-      const charH = Math.max(36, sx(47));
-      const propW = Math.max(12, sx(n.bay.propOffset.w));
-      const propH = Math.max(12, sx(n.bay.propOffset.h));
-      return div().id(`bay-${n.name}`).absolute().left(bx - 16).top(by - 20).cursor_pointer()
+      // Pixel Agents sprite frame: 16x32 art on a 24.5 stage-unit tile, so 1.53 units per art pixel.
+      const k = (TILE / 16) * scale;
+      const charW = Math.round(16 * k);
+      const charH = Math.round(32 * k);
+      const pose = act ? poseOf(act) : { dir: "d", frame: 1 };
+      const sitting = act?.state === "type" ? SITTING_OFFSET_PX * k : 0;
+      const charIdx = /char-(\d)/.exec(n.bay.sprite)?.[1] ?? "0";
+      const bx = Math.round(act ? act.x * scale : sx(n.bay.x));
+      // Feet sit at the tile's centre (PA anchors the sprite 24 art px above it).
+      const spriteTop = Math.round((act ? act.y * scale : sx(n.bay.y)) - 24 * k + sitting);
+      const walking = act?.state === "walk";
+      const wrapW = 110;
+      return div().id(`bay-${n.name}`).absolute().left(bx - wrapW / 2).top(spriteTop - 20).w(wrapW).cursor_pointer()
         .on_click((_e, cx) => {
           this.focusedMember = n.name;
           this.confirmKill = null;
           cx.notify();
         })
         .child(v_flex().items_center().gap(2)
-          // Paper bubble (Atelier Variant E): cream paper, walnut border, hard shadow
-          .child(h_flex().px(6).py(1).gap(4).items_center()
+          // Paper bubble (Atelier Variant E): cream paper, walnut border; fixed 16 high so the sprite lines up under it
+          .child(h_flex().h(16).px(6).gap(4).items_center()
             .bg("#f6ead0").border_1().border_color(sel ? n.providerMeta.color : "#6e4a2f")
             .child(div().w(5).h(5).rounded_full().bg(n.statusColor))
-            .child(div().text_size(9.5).font_semibold().text_color("#3f2a1e").child(walking ? "walking" : n.bubble)))
-          // Sprite + provider ring + desk prop
-          .child(h_flex().items_end().gap(2)
-            .child(div().relative().w(charW + 4).h(charH + 4).rounded(8)
-              .border_1().border_color(sel ? n.providerMeta.color : hexAlpha(n.providerMeta.color, 0.35))
-              .bg(sel ? hexAlpha(n.providerMeta.color, 0.16) : hexAlpha("#0b0d14", 0.25))
-              .flex().items_center().justify_center()
-              .child(image(n.bay.sprite).w(charW).h(charH))
-              .child(div().absolute().top(-4).right(-4).w(14).h(14).rounded_full()
-                .flex().items_center().justify_center()
-                .bg("#0e1118").border_1().border_color(n.providerMeta.color)
-                .text_size(8).font_semibold().text_color(n.providerMeta.color)
-                .child(n.providerMeta.short)))
-            .child(image(n.bay.prop).w(propW).h(propH)))
+            .child(div().text_size(9.5).font_semibold().text_color("#3f2a1e").child(walking ? "walking" : n.bubble))
+            .child(div().text_size(8).font_semibold().text_color(n.providerMeta.color).child(n.providerMeta.short)))
+          // Animated Pixel Agents frame (walk / type / seated), no ring box
+          .child(image(spritePath(charIdx, pose.dir, pose.frame)).w(charW).h(charH))
           // Name tag
           .child(div().px(5).py(1).rounded(4).bg(sel ? n.providerMeta.color : "#0d1018dd")
             .text_size(9.5).font_semibold().text_color(sel ? "#090b10" : "#e4e4e7")
@@ -476,8 +475,8 @@ export default class SwarmStudio extends View {
               .child(div().text_size(9.5).font_semibold().text_color("#34d399").child(`${progress.doneCount}/${progress.totalCount} · ${progress.pct}%`)))
             .child(div().w_full().h(4).rounded(2).bg("#1e2433").overflow_hidden()
               .child(div().h_full().w(Math.max(4, Math.round(((sx(184)) * progress.pct) / 100))).bg("#34d399").rounded(2)))))
-        // Routing wires
-        .children(wireEls)
+        // Routing wires are anchored to the old fixed bays; agents now walk between seats, so they stay hidden.
+        .children(SHOW_WIRES ? wireEls : [])
         // Placed agent sprites
         .children(agentEls)
         // First open bay "+ Spawn" affordance
