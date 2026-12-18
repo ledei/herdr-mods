@@ -9,8 +9,10 @@ import {
 import {
   STAGE_W, STAGE_H, buildStudioViewState, providerMeta,
 } from "./view-state.js";
+import { stepActors, bob } from "./motion.js";
 
 const POLL_MS = 1800;
+const WALK_MS = 100;
 
 function hexAlpha(hex, a) {
   if (typeof hex !== "string" || !hex.startsWith("#")) return hex;
@@ -66,6 +68,8 @@ export default class SwarmStudio extends View {
     this.polling = false;
     this.shownPeek = null;
     this.feedScroll = ScrollHandle.new();
+    this.actors = new Map();
+    this.lastWalk = Date.now();
 
     this.composerInput = InputState.new({ placeholder: "Message the board (@worker wakes them)..." });
     this.composerInput.on("submit", (_e, cx) => this.sendBoardPost(cx));
@@ -79,6 +83,17 @@ export default class SwarmStudio extends View {
     if (checking()) return;
     this.refresh(cx);
     cx.timer.every(POLL_MS, (cx) => this.tick(cx));
+    cx.timer.every(WALK_MS, (cx) => this.walk(cx));
+  }
+
+  /** Moves the pixel-office agents; only repaints when someone actually moved. */
+  walk(cx) {
+    const now = Date.now();
+    const dt = Math.min(0.5, (now - this.lastWalk) / 1000);
+    this.lastWalk = now;
+    if (this.viewMode !== "studio" || !this.snapshot || checking()) return;
+    const st = buildStudioViewState(this.snapshot, this.uiOpts());
+    if (stepActors(this.actors, st.allNodes, dt, now)) cx.notify();
   }
 
   swarmBin() {
@@ -405,8 +420,10 @@ export default class SwarmStudio extends View {
 
     const agentEls = nodes.map((n) => {
       const sel = focusedName === n.name;
-      const bx = sx(n.bay.x);
-      const by = sx(n.bay.y);
+      const act = this.actors.get(n.name);
+      const bx = sx(act ? act.x : n.bay.x);
+      const by = sx((act ? act.y : n.bay.y) + bob(act, Date.now()));
+      const walking = Boolean(act?.walking);
       const charW = Math.max(22, sx(28));
       const charH = Math.max(36, sx(47));
       const propW = Math.max(12, sx(n.bay.propOffset.w));
@@ -418,11 +435,11 @@ export default class SwarmStudio extends View {
           cx.notify();
         })
         .child(v_flex().items_center().gap(2)
-          // Status bubble
-          .child(h_flex().px(5).py(1).gap(4).items_center().rounded(5)
-            .bg("#0d1018e6").border_1().border_color(sel ? n.providerMeta.color : hexAlpha(n.statusColor, 0.55))
+          // Paper bubble (Atelier Variant E): cream paper, walnut border, hard shadow
+          .child(h_flex().px(6).py(1).gap(4).items_center()
+            .bg("#f6ead0").border_1().border_color(sel ? n.providerMeta.color : "#6e4a2f")
             .child(div().w(5).h(5).rounded_full().bg(n.statusColor))
-            .child(div().text_size(9).font_medium().text_color("#f4f4f5").child(n.bubble)))
+            .child(div().text_size(9.5).font_semibold().text_color("#3f2a1e").child(walking ? "walking" : n.bubble)))
           // Sprite + provider ring + desk prop
           .child(h_flex().items_end().gap(2)
             .child(div().relative().w(charW + 4).h(charH + 4).rounded(8)
