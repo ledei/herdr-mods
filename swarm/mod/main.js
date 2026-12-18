@@ -70,6 +70,8 @@ export default class SwarmStudio extends View {
     this.shownPeek = null;
     this.feedScroll = ScrollHandle.new();
     this.actors = new Map();
+    this.heightPt = 0;
+    this.feedKey = "";
     this.lastWalk = Date.now();
 
     this.composerInput = InputState.new({ placeholder: "Message the board (@worker wakes them)..." });
@@ -85,6 +87,19 @@ export default class SwarmStudio extends View {
     this.refresh(cx);
     cx.timer.every(POLL_MS, (cx) => this.tick(cx));
     cx.timer.every(WALK_MS, (cx) => this.walk(cx));
+  }
+
+  /** Scrolls the feed to its newest post when one arrives or the swarm/filter changes (oldest-first feed). */
+  followFeed() {
+    try {
+      const st = buildStudioViewState(this.snapshot, this.uiOpts());
+      const last = st.posts[st.posts.length - 1];
+      const key = `${st.swarmId}|${this.filter}|${last ? last.seq : 0}`;
+      if (key !== this.feedKey) {
+        this.feedKey = key;
+        if (st.posts.length) this.feedScroll.scroll_to_item(st.posts.length - 1);
+      }
+    } catch {}
   }
 
   /** Moves the pixel-office agents; only repaints when someone actually moved. */
@@ -140,6 +155,7 @@ export default class SwarmStudio extends View {
         if (res.code === 0 && res.stdout) {
           const parsed = JSON.parse(res.stdout);
           this.snapshot = parsed;
+          this.followFeed();
           if (!this.selectedSwarmId && parsed.selected?.swarmId) {
             this.selectedSwarmId = parsed.selected.swarmId;
           }
@@ -388,7 +404,7 @@ export default class SwarmStudio extends View {
         .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(p.fg).child(st.title))
         .when(canCycle, (el) => el.child(div().flex_none().text_size(10).text_color(p.dim).child(`(${st.swarms.length})`))))
       .when(dots.length > 0, (el) => el.child(h_flex().gap(3).items_center().children(dots)))
-      .when(st.readOnly, (el) => el.child(div().px(6).py(2).rounded(5).bg(hexAlpha("#4d9cf6", 0.14)).border_1().border_color(hexAlpha("#4d9cf6", 0.4))
+      .when(st.readOnly && !st.canPost, (el) => el.child(div().px(6).py(2).rounded(5).bg(hexAlpha("#4d9cf6", 0.14)).border_1().border_color(hexAlpha("#4d9cf6", 0.4))
         .text_size(10).text_color("#4d9cf6").child("Read-only")))
       .when(!st.empty, (el) => el.child(h_flex().gap(2).p(2).rounded(7).bg(p.surface).border_1().border_color(p.border)
         .child(this.pill("view-studio", "Studio", this.viewMode === "studio", p, (cx) => { this.viewMode = "studio"; cx.notify(); }, { small: true }))
@@ -418,9 +434,16 @@ export default class SwarmStudio extends View {
   }
 
   renderStudioStage(st, p) {
-    const stageW = Math.max(300, Math.min(STAGE_W * 3, Math.round(this.widthPt)));
-    const scale = stageW / STAGE_W;
-    const stageH = Math.round(STAGE_H * scale);
+    // Fill the width; when that would be taller than ~42% of the panel, crop up to 12% off the room
+    // (more top than bottom) and, only if still too tall, shrink.
+    const CROP = 0.88;
+    let scale = Math.max(300, Math.min(STAGE_W * 3, Math.round(this.widthPt))) / STAGE_W;
+    const maxH = this.heightPt ? Math.max(260, Math.round(this.heightPt * 0.42)) : Infinity;
+    if (STAGE_H * scale * CROP > maxH) scale = Math.max(300 / STAGE_W, maxH / (STAGE_H * CROP));
+    const stageW = Math.round(STAGE_W * scale);
+    const fullH = Math.round(STAGE_H * scale);
+    const stageH = Math.min(fullH, Math.max(maxH, Math.round(fullH * CROP)));
+    const oy = Math.round((fullH - stageH) * 0.6);
     const sx = (v) => Math.round(v * scale);
 
     const nodes = st.allNodes.filter((n) => n.bay);
@@ -461,10 +484,12 @@ export default class SwarmStudio extends View {
       const spriteTop = Math.round((act ? act.y * scale : sx(n.bay.y)) - 24 * k + sitting);
       const walking = act?.state === "walk";
       const wrapW = 110;
-      return div().id(`bay-${n.name}`).absolute().left(bx - wrapW / 2).top(spriteTop - 20).w(wrapW).cursor_pointer()
+      return div().id(`bay-${n.name}`).absolute().left(bx - wrapW / 2).top(spriteTop - 20 - oy).w(wrapW).cursor_pointer()
         .on_click((_e, cx) => {
+          const again = this.focusedMember === n.name;
           this.focusedMember = n.name;
           this.confirmKill = null;
+          if (again && (n.terminal || n.conversationId)) this.openMemberChat(n, cx);
           cx.notify();
         })
         .child(v_flex().items_center().gap(2)
@@ -472,7 +497,7 @@ export default class SwarmStudio extends View {
           .child(h_flex().h(16).px(6).gap(4).items_center()
             .bg("#f6ead0").border_1().border_color(sel ? n.providerMeta.color : "#6e4a2f")
             .child(div().w(5).h(5).rounded_full().bg(n.statusColor))
-            .child(div().text_size(9.5).font_semibold().text_color("#3f2a1e").child(walking ? "walking" : n.bubble))
+            .child(div().text_size(9.5).font_semibold().text_color("#3f2a1e").child(walking ? "walking" : (n.status === "working" || !n.lastAge ? n.bubble : `${n.bubble} · ${n.lastAge}`)))
             .child(div().text_size(8).font_semibold().text_color(n.providerMeta.color).child(n.providerMeta.short)))
           // Animated Pixel Agents frame (walk / type / seated), no ring box
           .child(image(spritePath(charIdx, pose.dir, pose.frame)).w(charW).h(charH))
@@ -487,7 +512,7 @@ export default class SwarmStudio extends View {
 
     return div().id("studio-stage-wrap").w_full().flex().justify_center().bg("#0a0c12").border_b(1).border_color(p.border)
       .child(div().id("studio-stage").relative().w(stageW).h(stageH).overflow_hidden()
-        .child(image("mods/swarm/assets/swarm-studio-dusk.png").w(stageW).h(stageH))
+        .child(image("mods/swarm/assets/swarm-studio-dusk.png").absolute().left(0).top(-oy).w(stageW).h(fullH))
         // Back-Wall Progress Board
         .child(div().id("back-wall-board").absolute().left(sx(144)).top(sx(10)).w(sx(202)).px(8).py(5).rounded(6).cursor_pointer()
           .bg("#12151fee").border_1().border_color(this.stepsOpen ? p.accent : "#384152")
@@ -505,7 +530,7 @@ export default class SwarmStudio extends View {
         .children(agentEls)
         // First open bay "+ Spawn" affordance
         .when(Boolean(emptySlot), (el) =>
-          el.child(div().id("empty-bay-spawn").absolute().left(sx(emptySlot.x)).top(sx(emptySlot.y + 8))
+          el.child(div().id("empty-bay-spawn").absolute().left(sx(emptySlot.x)).top(sx(emptySlot.y + 8) - oy)
             .px(7).py(4).rounded(6).cursor_pointer()
             .bg("#0d1018cc").border_1().border_color("#3f475a")
             .text_size(10).font_medium().text_color("#cbd5e1")
@@ -610,17 +635,30 @@ export default class SwarmStudio extends View {
     const chips = [
       this.pill("flt-all", `All (${st.posts.length})`, this.filter === "all", p, (cx) => { this.filter = "all"; cx.notify(); }, { small: true }),
       ...st.allNodes.map((n) =>
-        this.pill(`flt-${n.name}`, `${n.displayName} · ${n.providerMeta.short}`, this.filter === n.name, p, (cx) => {
+        this.pill(`flt-${n.name}`, `${n.displayName} · ${n.providerMeta.short}`, this.focusedMember === n.name || this.filter === n.name, p, (cx) => {
           this.filter = this.filter === n.name ? "all" : n.name;
           this.focusedMember = n.name;
           this.confirmKill = null;
           cx.notify();
         }, { color: n.providerMeta.color, small: true })),
     ];
+    // The focused member's actions sit at the end of the same row (no separate bar).
+    const f = st.focused;
+    const isConfirming = f && this.confirmKill === f.name;
+    const actions = f ? [
+      ...(f.canFocusChat ? [this.pill("act-chat", `Chat ${f.displayName}`, false, p, (cx) => this.openMemberChat(f, cx), { small: true })] : []),
+      ...(f.canSwitch ? [this.pill("act-switch", `Switch → ${providerMeta(f.fallbackProvider).label}`, true, p, (cx) => this.switchWorker(st.swarmId, f.name, f.fallbackProvider, cx), { color: providerMeta(f.fallbackProvider).color, small: true })] : []),
+      ...(f.canKill && !isConfirming ? [this.pill("act-kill", "Kill", false, p, (cx) => { this.confirmKill = f.name; cx.notify(); }, { color: "#f87171", small: true })] : []),
+      ...(f.canKill && isConfirming ? [
+        this.pill("act-kill-confirm", "Confirm Kill", true, p, (cx) => this.killWorker(st.swarmId, f.name, cx), { color: "#f87171", small: true }),
+        this.pill("act-kill-cancel", "Cancel", false, p, (cx) => { this.confirmKill = null; cx.notify(); }, { small: true }),
+      ] : []),
+    ] : [];
     return h_flex().id("swarm-filter-bar").w_full().flex_none().px(10).py(6).gap(4).items_center().flex_wrap()
       .bg(p.bg).border_b(1).border_color(p.border)
       .children(chips)
       .child(div().flex_1())
+      .children(actions)
       .child(this.pill("toggle-steps", `Steps ${st.progress.doneCount}/${st.progress.totalCount}`, this.stepsOpen, p, (cx) => { this.stepsOpen = !this.stepsOpen; cx.notify(); }, { color: "#34d399", small: true }));
   }
 
@@ -729,13 +767,13 @@ export default class SwarmStudio extends View {
     const alert = this.renderAlert(st, p);
     const stepsDrawer = !st.empty ? this.renderStepsDrawer(st, p) : null;
     const spawnDrawer = !st.empty ? this.renderSpawnDrawer(st, p) : null;
-    const focusedBar = !st.empty ? this.renderFocusedBar(st, p) : null;
     const composer = !st.empty ? this.renderComposer(st, p) : null;
 
     return v_flex().id("swarm-studio").size_full().min_h(0).bg(p.bg).text_color(p.fg)
       .on_size_change((sz, cx) => {
-        if (Math.abs(sz.width - this.widthPt) > 2) {
+        if (Math.abs(sz.width - this.widthPt) > 2 || Math.abs(sz.height - (this.heightPt || 0)) > 2) {
           this.widthPt = sz.width;
+          this.heightPt = sz.height;
           cx.notify();
         }
       })
@@ -747,7 +785,6 @@ export default class SwarmStudio extends View {
         .children(stepsDrawer ? [stepsDrawer] : [])
         .children(spawnDrawer ? [spawnDrawer] : [])
         .child(this.renderFilterBar(st, p))
-        .children(focusedBar ? [focusedBar] : [])
         .child(this.renderBoardFeed(st, p))
         .children(composer ? [composer] : []));
   }

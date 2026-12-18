@@ -320,7 +320,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     assert.equal(spawnCount, 0);
     assert.ok(renderedIds.has("studio-stage"));
     assert.ok(renderedIds.has("bay-w1"));
-    assert.ok(renderedIds.has("focused-worker-bar"));
+    assert.ok(renderedIds.has("swarm-filter-bar"));
     assert.ok(renderedIds.has("swarm-composer"));
 
     // Graph mode render

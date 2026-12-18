@@ -359,7 +359,8 @@ export function filterBoardPosts(posts = [], filter = "all", now = Date.now()) {
   const filtered = filter === "all"
     ? list
     : list.filter((p) => p.from === filter || (Array.isArray(p.to) && p.to.includes(filter)));
-  return [...filtered].reverse().slice(0, 60).map((p) => {
+  // Oldest first (like the Atelier board), the worker's one-off brief left out.
+  return filtered.filter((p) => (p.kind || "message") !== "brief").slice(-60).map((p) => {
     const cls = classifyPost(p);
     const body = String(p.text || "").replace(/\s+/g, " ").trim();
     return {
@@ -411,6 +412,12 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
   const filter = ui.filter || "all";
   const wires = deriveRoutingWires(selected, bays.allNodes, mode);
   const posts = filterBoardPosts(selected.posts, filter, now);
+
+  // What each agent did last, for its bubble ("idle · 8h").
+  for (const n of bays.allNodes) {
+    const mine = [...(selected.posts || [])].reverse().find((x) => x.from === n.name);
+    n.lastAge = mine ? formatRelativeAge(mine.ts, now) : "";
+  }
 
   const focusedName = ui.focusedMember || (filter !== "all" ? filter : null) || bays.workers[0]?.name || "coordinator";
   const focusedNode = bays.allNodes.find((n) => n.name === focusedName) || bays.coordinator;
