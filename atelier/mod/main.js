@@ -16,6 +16,8 @@ import * as agent from "./agent.js";
 import * as N from "./native.js";
 
 const STRIP = 36;
+const MAX_PENDING_WRITES = 200;
+let inflight = 0; // status polls started and not settled; a climbing number is the leak behind the host task limit
 const INIT_REF = "shell-init"; // the jsAsync that hands the token to the shell
 const MODE_REF = "shell-mode"; // the jsAsync that tells the shell its view
 const AGENT_REF = "shell-agent"; // the jsAsync that tells the shell the picked agent (T12)
@@ -210,6 +212,7 @@ export default class Atelier extends View {
     }
     this.sock = s;
     this.q = Promise.resolve();
+    this.pending = 0;
     this.sync = N.initialSync();
     this.sentBg = theme().background; // before the tab: its blank page takes this colour
     if (this.sentBg) this.send_({ op: "theme", bg: this.sentBg });
@@ -254,7 +257,10 @@ export default class Atelier extends View {
   send_(m) {
     const s = this.sock;
     if (!s) return;
-    this.q = this.q.then(() => s.write(JSON.stringify(m) + "\n")).catch((e) => this.end?.(`write failed: ${e?.message ?? e}`));
+    // The host allows 1024 outstanding tasks per mod: a stalled helper must not pile writes up behind it.
+    if (this.pending >= MAX_PENDING_WRITES) { this.end?.("write backlog: the page view stopped reading"); return; }
+    this.pending++;
+    this.q = this.q.then(() => s.write(JSON.stringify(m) + "\n")).finally(() => { this.pending--; }).catch((e) => this.end?.(`write failed: ${e?.message ?? e}`));
   }
 
   // Synchronizes atelier-web tabs with panel-header's active Atelier tab ("panel.active").
@@ -673,7 +679,9 @@ export default class Atelier extends View {
     this.poll = N.pollStart(this.poll, now);
     cx.spawn(async (cx) => {
       let out = null; // an error reply or a failed run reads as no answer
-      try { out = (await exec("/usr/bin/env", [`HERDR_APP_HOME=${appHome()}`, this.herdrBin, "status"], { timeout: 2000 })).stdout; } catch {}
+      inflight++;
+      if (inflight > 8 && inflight % 8 === 1) log(`host calls in flight: ${inflight} (status polls that never settled)`);
+      try { out = (await exec("/usr/bin/env", [`HERDR_APP_HOME=${appHome()}`, this.herdrBin, "status"], { timeout: 2000 })).stdout; } catch {} finally { inflight--; }
       const was = this.poll.open;
       const ignore = [...N.ignoredOverlays(this.settings.ignoreOverlays), ...N.ignoredOverlays(settings()["atelier.ignoreOverlays"])];
       this.poll = N.pollEnd(this.poll, out, ignore);

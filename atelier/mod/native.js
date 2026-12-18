@@ -135,7 +135,7 @@ export function wanted({ connected, rendered, place, dialog, popped, menu, rect 
 // (the panel logs each such name once), and a toast mod with another name than "toast" counts as a dialog.
 
 const NOT_OVER = ["atelier", "toast", "ios-sim"];
-const POLL_MS = 90, POLL_IDLE_MS = 500; // 90, not 100: the 50 ms timer's tick at ~100 ms still asks when it lands early
+const POLL_MS = 180, POLL_IDLE_MS = 1000; // fewer host calls: each exec counts against the host's 1024 outstanding tasks
 
 /** The open overlays' names from `herdr-app status` output, else null. */
 export function herdrOverlays(stdout) {
