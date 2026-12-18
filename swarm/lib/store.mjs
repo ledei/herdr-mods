@@ -575,9 +575,10 @@ export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordina
  */
 export function postNativeAgyBoard({ swarmId, text, from = 'user', brainDir = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain') }) {
   const prefix = String(swarmId).replace(/^agy:/, '');
-  if (!/^[0-9a-f-]{4,}$/i.test(prefix)) throw new Error(`Bad native swarm id "${swarmId}"`);
-  const dir = fs.readdirSync(brainDir).find((n) => n.startsWith(prefix));
-  if (!dir) throw new Error(`No native swarm "${swarmId}"`);
+  if (!/^[0-9a-f-]{12,36}$/i.test(prefix)) throw new Error(`Bad native swarm id "${swarmId}"`);
+  const hits = fs.readdirSync(brainDir).filter((n) => n.startsWith(prefix));
+  if (hits.length !== 1) throw new Error(hits.length ? `Native swarm id "${swarmId}" is ambiguous` : `No native swarm "${swarmId}"`);
+  const dir = hits[0];
   const file = path.join(brainDir, dir, '.system_generated', 'swarm', 'board.jsonl');
   let raw = '';
   try { raw = fs.readFileSync(file, 'utf8'); } catch {}

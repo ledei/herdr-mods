@@ -157,12 +157,16 @@ export default class SwarmStudio extends View {
   }
 
   runSwarmCall(tool, payload, label, cx, onDone = null) {
+    this.runSwarmArgs(["call", tool, JSON.stringify(payload)], label, cx, onDone);
+  }
+
+  runSwarmArgs(args, label, cx, onDone = null) {
     if (this.busyAction || checking()) return;
     this.busyAction = label;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const res = await exec(this.swarmBin(), ["call", tool, JSON.stringify(payload)], { timeout: 65000 });
+        const res = await exec(this.swarmBin(), args, { timeout: 65000 });
         let parsed = null;
         try { parsed = JSON.parse(res.stdout); } catch {}
         if (res.code !== 0 || parsed?.ok === false) {
@@ -215,7 +219,8 @@ export default class SwarmStudio extends View {
         : "";
     const text = `${prefix}${raw}`;
     this.composerInput.set_value("");
-    this.runSwarmCall("swarm_post", { swarm_id: st.swarmId, from: st.readOnly ? "user" : "coordinator", text }, "Post", cx);
+    if (st.readOnly) this.runSwarmArgs(["post-native", st.swarmId, text], "Post", cx);
+    else this.runSwarmCall("swarm_post", { swarm_id: st.swarmId, from: "coordinator", text }, "Post", cx);
   }
 
   submitSpawn(cx) {

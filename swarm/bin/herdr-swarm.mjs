@@ -697,10 +697,7 @@ export function createServer({
 
   async function runSwarmPost(args) {
     if (String(args.swarm_id || '').startsWith('agy:')) {
-      const text = String(args.text || '').trim();
-      if (!text) throw new Error('swarm_post requires `text`');
-      const entry = postNativeAgyBoard({ swarmId: args.swarm_id, text, from: 'user' });
-      return { ok: true, seq: entry.seq, native: true };
+      throw new Error('Native agy swarms take posts from the Studio panel only, not through swarm_post.');
     }
     const swarmId = assertValidSwarmId(args.swarm_id);
     const from = stripAt(args.from);
@@ -1430,6 +1427,19 @@ async function runCli(argv) {
       return 0;
     } catch (e) {
       console.log(JSON.stringify({ ok: false, error: e.message }, null, 2));
+      return 1;
+    }
+  }
+  if (cmd === 'post-native') {
+    // The Studio panel's composer: the only writer that labels a native board post as the person ("user").
+    const text = argv.slice(2).join(' ').trim();
+    try {
+      if (!argv[1] || !text) throw new Error('usage: herdr-swarm post-native <agy:id> <text>');
+      const entry = postNativeAgyBoard({ swarmId: argv[1], text, from: 'user' });
+      console.log(JSON.stringify({ ok: true, data: { seq: entry.seq } }));
+      return 0;
+    } catch (e) {
+      console.log(JSON.stringify({ ok: false, error: e.message }));
       return 1;
     }
   }

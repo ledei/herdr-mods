@@ -34,3 +34,11 @@ test("posting appends the next seq as agy's own line format", () => {
   assert.equal(lines[1].agent, "user");
   assert.throws(() => postNativeAgyBoard({ swarmId: "agy:zzzz", text: "x", brainDir: brain }));
 });
+
+test("short or ambiguous native ids are refused", () => {
+  const { brain } = fixture();
+  assert.throws(() => postNativeAgyBoard({ swarmId: "agy:abcd", text: "x", brainDir: brain }), /Bad native/);
+  const dir2 = path.join(brain, "abcd1234-0000-4000-8000-111111111111", ".system_generated", "swarm");
+  fs.mkdirSync(dir2, { recursive: true });
+  assert.throws(() => postNativeAgyBoard({ swarmId: "agy:abcd1234-000", text: "x", brainDir: brain }), /ambiguous/);
+});
