@@ -119,3 +119,84 @@ test("departed agents are dropped and unknown slots ignored", () => {
   stepActors(actors, node("idle", "nope"), 0.05);
   assert.equal(actors.size, 0);
 });
+
+import { startErrand, lookAtViewer, talkSpot, LOUNGE, TABLE_SPOT } from "../mod/motion.js";
+
+test("a post to a teammate sends the author over to them, they talk, then walk back to the chair", () => {
+  const actors = new Map();
+  const nodes = [
+    { name: "a", status: "working", bay: { slot: "bay-1" } },
+    { name: "b", status: "working", bay: { slot: "bay-2" } },
+  ];
+  run(actors, nodes, 0.2);
+  assert.equal(startErrand(actors, "a", "b"), true);
+  assert.equal(startErrand(actors, "a", "b"), false, "one errand at a time");
+  const spot = talkSpot(actors.get("b").seat);
+  assert.ok(isWalkable(spot.col, spot.row));
+  let sawTalk = false;
+  for (let t = 0; t < 30 && actors.get("a").errand; t += 0.05) {
+    stepActors(actors, nodes, 0.05);
+    if (actors.get("a").errand?.phase === "talk") {
+      sawTalk = true;
+      assert.equal(actors.get("a").col, spot.col);
+      assert.equal(actors.get("a").row, spot.row);
+    }
+  }
+  assert.ok(sawTalk, "stood next to b and talked");
+  assert.equal(actors.get("a").errand, null);
+  run(actors, nodes, 3);
+  assert.equal(actors.get("a").col, actors.get("a").seat.col, "back at the chair");
+  assert.equal(actors.get("a").row, actors.get("a").seat.row);
+});
+
+test("a broadcast walks the author to the war-table spot", () => {
+  const actors = new Map();
+  const nodes = [{ name: "c", status: "working", bay: { slot: "coordinator" } }];
+  run(actors, nodes, 0.2);
+  assert.equal(startErrand(actors, "c", "all"), true);
+  let reached = false;
+  for (let t = 0; t < 20; t += 0.05) {
+    stepActors(actors, nodes, 0.05);
+    const a = actors.get("c");
+    if (a.errand?.phase === "talk") { reached = a.col === TABLE_SPOT.col && a.row === TABLE_SPOT.row; break; }
+  }
+  assert.ok(reached);
+});
+
+test("an errand to someone who is not in the office does nothing", () => {
+  const actors = new Map();
+  run(actors, [{ name: "a", status: "working", bay: { slot: "bay-1" } }], 0.2);
+  assert.equal(startErrand(actors, "a", "ghost"), false);
+  assert.equal(startErrand(actors, "ghost", "a"), false);
+});
+
+test("a finished agent leaves the desk for a lounge spot, and two do not share one", () => {
+  const actors = new Map();
+  const mk = (s1, s2) => [
+    { name: "a", status: s1, bay: { slot: "bay-1" } },
+    { name: "b", status: s2, bay: { slot: "bay-2" } },
+  ];
+  run(actors, mk("working", "working"), 0.5);
+  const done = mk("done", "done");
+  run(actors, done, 15);
+  const [a, b] = [actors.get("a"), actors.get("b")];
+  assert.ok(LOUNGE.some((l) => l.col === a.col && l.row === a.row), "a is in the lounge");
+  assert.ok(LOUNGE.some((l) => l.col === b.col && l.row === b.row), "b is in the lounge");
+  assert.notDeepEqual([a.col, a.row], [b.col, b.row]);
+  const spotA = LOUNGE.find((l) => l.col === a.col && l.row === a.row);
+  assert.equal(poseOf(a).dir, spotA.dir, "sits facing the war-table");
+  assert.equal(a.state, "type", "seated, not standing");
+  // New work: back to the desk.
+  run(actors, mk("working", "working"), 15);
+  assert.deepEqual([actors.get("a").col, actors.get("a").row], [SEATS["bay-1"].col, SEATS["bay-1"].row]);
+});
+
+test("a click makes an agent face the viewer for a moment", () => {
+  const actors = new Map();
+  const nodes = [{ name: "a", status: "working", bay: { slot: "bay-1" } }];
+  run(actors, nodes, 0.2);
+  assert.equal(lookAtViewer(actors, "a", 1), true);
+  assert.equal(poseOf(actors.get("a")).dir, "d");
+  run(actors, nodes, 1.3);
+  assert.equal(poseOf(actors.get("a")).dir, SEATS["bay-1"].dir);
+});

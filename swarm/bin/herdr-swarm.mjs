@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import net from 'node:net';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
@@ -171,8 +172,126 @@ export function createServer({
     return detail?.labels?.['herdr-chat.chat'] ?? null;
   }
 
+  // The agent's own model and effort, read from its chat host (cached a few seconds).
+  const chatInfoCache = new Map();
+  async function inspectWorkerModel(m, live) {
+    const chatId = await resolveWorkerChatId(m, live);
+    if (!chatId) return null;
+    const hit = chatInfoCache.get(chatId);
+    if (hit && Date.now() - hit.at < (hit.info?.dialog ? 1500 : 15000)) return hit.info;
+    let info = null;
+    try {
+      const r = await exec(
+        resolveHostBin(),
+        ['inspect', '--chat', chatId, '--state-dir', chatStateDir(), '--timeout', '3'],
+        { timeout: 4000, allowFail: true },
+      );
+      const st = r.code === 0 ? parseJsonSafe(r.stdout)?.state : null;
+      if (st) {
+        const d = st.dialog;
+        info = {
+          chatId,
+          model: st.model?.name ?? st.model?.id ?? null,
+          effort: st.thinking ?? null,
+          dialog: d
+            ? {
+                id: d.id,
+                method: d.method,
+                title: d.title ?? '',
+                detail: d.tool?.title ?? d.message ?? '',
+                choices: d.method === 'permission' ? (d.choices ?? []).map((c) => ({ id: c.id, label: c.label, kind: c.kind })) : [],
+              }
+            : null,
+        };
+      }
+    } catch {
+      info = null;
+    }
+    chatInfoCache.set(chatId, { at: Date.now(), info });
+    return info;
+  }
+
+  // Where a worktree worker's work stands: uncommitted, how many commits ahead, and whether they are in the repo's HEAD already.
+  const landingCache = new Map();
+  async function workerLanding(m) {
+    if (!m || m.workspace !== 'worktree' || !m.worktreePath || !fs.existsSync(m.worktreePath)) return null;
+    const hit = landingCache.get(m.worktreePath);
+    if (hit && Date.now() - hit.at < 8000) return hit.value;
+    let value = null;
+    try {
+      const dirty = (await exec('git', ['-C', m.worktreePath, 'status', '--porcelain'], { timeout: 8000, allowFail: true })).stdout.trim().length > 0;
+      let ahead = 0;
+      let merged = true;
+      if (m.baseSha) {
+        ahead = Number((await exec('git', ['-C', m.worktreePath, 'rev-list', '--count', `${m.baseSha}..HEAD`], { timeout: 8000, allowFail: true })).stdout.trim()) || 0;
+        if (ahead > 0) {
+          const head = (await exec('git', ['-C', m.worktreePath, 'rev-parse', 'HEAD'], { timeout: 8000, allowFail: true })).stdout.trim();
+          merged = (await exec('git', ['-C', m.repoRoot, 'merge-base', '--is-ancestor', head, 'HEAD'], { timeout: 8000, allowFail: true })).code === 0;
+        }
+      }
+      value = { dirty, ahead, merged, branch: m.branch || null };
+    } catch {
+      value = null;
+    }
+    landingCache.set(m.worktreePath, { at: Date.now(), value });
+    return value;
+  }
+
+  // Merges a worker's branch into the repo's current branch. A failed merge is aborted, never left half done.
+  async function mergeWorker(swarmIdRaw, nameRaw) {
+    const swarmId = assertValidSwarmId(swarmIdRaw);
+    const name = stripAt(nameRaw);
+    const m = (readMembers(appHome, swarmId)?.members ?? {})[name];
+    if (!m || !m.branch || !m.repoRoot) throw new Error(`@${name} has no branch to merge`);
+    const land = await workerLanding(m);
+    if (land?.dirty) throw new Error(`@${name} has uncommitted changes in its worktree; commit them first`);
+    if (land && land.merged) throw new Error(`@${name}'s work is already merged`);
+    const r = await exec('git', ['-C', m.repoRoot, 'merge', '--no-ff', '--no-edit', m.branch], { timeout: 60000, allowFail: true });
+    landingCache.delete(m.worktreePath);
+    if (r.code !== 0) {
+      await exec('git', ['-C', m.repoRoot, 'merge', '--abort'], { timeout: 10000, allowFail: true });
+      throw new Error(`Merge of ${m.branch} failed and was undone: ${(r.stderr || r.stdout).trim().split('\n').slice(-2).join(' ')}`);
+    }
+    return { merged: m.branch };
+  }
+
+  // Answers one open dialog on a chat host, the same op the chat's own approval card sends.
+  async function answerChatDialog(chatId, dialogId, choiceId, message) {
+    if (!/^c-[0-9a-f]{4,}$/i.test(String(chatId))) throw new Error('bad chat id');
+    const reg = readJson(path.join(chatStateDir(), 'chats', `${chatId}.json`), null);
+    if (!reg?.port || !reg?.token) throw new Error(`chat ${chatId} is not running`);
+    return new Promise((resolve, reject) => {
+      const sock = net.connect(reg.port, '127.0.0.1');
+      let buf = '';
+      const done = (err, v) => { clearTimeout(timer); sock.destroy(); chatInfoCache.delete(chatId); err ? reject(err) : resolve(v); };
+      const timer = setTimeout(() => done(new Error('chat host did not answer')), 4000);
+      sock.on('error', (e) => done(e));
+      sock.on('connect', () => {
+        sock.write(JSON.stringify({ t: 'hello', v: 1, token: reg.token, client: 'cli' }) + '\n');
+        sock.write(JSON.stringify({ t: 'req', id: 'a1', op: 'dialog_answer', dialog: String(dialogId), choice: String(choiceId), ...(message ? { message } : {}) }) + '\n');
+      });
+      sock.on('data', (chunk) => {
+        buf += chunk;
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, i);
+          buf = buf.slice(i + 1);
+          let m;
+          try { m = JSON.parse(line); } catch { continue; }
+          if (m.t === 'res' && m.id === 'a1') return m.ok ? done(null, true) : done(new Error(m.error || 'answer refused'));
+        }
+      });
+    });
+  }
+
   async function inspectWorkerRateLimit(m, live) {
     const chatId = await resolveWorkerChatId(m, live);
+    // An agent that stopped on its provider's usage limit ends in an error; the message says so.
+    if (live?.status === 'error' && m?.terminal) {
+      const detail = await getHcTerminal(m.terminal);
+      const msg = String(detail?.status?.msg ?? '');
+      if (/usage limit|quota|rate.?limit|try again at/i.test(msg)) return { kind: 'quota', message: msg };
+    }
     if (!chatId || live?.status === 'working') return null;
     try {
       const r = await exec(
@@ -814,11 +933,16 @@ export function createServer({
           }
         }
       }
-      let availableProviders = [];
-      if (anyRateLimited) {
-        const providers = await detectAvailableProviders();
-        availableProviders = ['claude', 'agy', 'codex'].filter((p) => providers[p]?.available);
-      }
+      const providers = await detectAvailableProviders();
+      const availableProviders = ['claude', 'agy', 'codex'].filter((p) => providers[p]?.available);
+      const modelInfo = {};
+      const landings = {};
+      await Promise.all(Object.entries(membersData.members ?? {}).map(async ([name, m]) => {
+        if (m && m.status !== 'killed') {
+          modelInfo[name] = await inspectWorkerModel(m, m.terminal ? liveMap[m.terminal] : null);
+          landings[name] = await workerLanding(m);
+        }
+      }));
       for (const [name, m] of Object.entries(membersData.members ?? {})) {
         const live = m.terminal ? liveMap[m.terminal] : null;
         const rl = rateLimits[name] ?? null;
@@ -834,6 +958,12 @@ export function createServer({
           liveState: live?.state ?? (m.status === 'killed' ? 'killed' : 'unknown'),
           liveStatus: live?.status ?? m.status,
           turn: live?.turn ?? null,
+          live: live ? { status: live.status, state: live.state } : undefined,
+          landing: landings[name] ?? null,
+          chatId: modelInfo[name]?.chatId ?? null,
+          dialog: modelInfo[name]?.dialog ?? null,
+          liveModel: modelInfo[name]?.model ?? null,
+          liveEffort: modelInfo[name]?.effort ?? null,
           rateLimited: Boolean(rl),
           rateLimit: rl,
           ...(rl ? { failoverSuggestion: { provider: suggested } } : {}),
@@ -1364,9 +1494,9 @@ export function createServer({
             source: 'herdr-swarm',
             readOnly: false,
             plan,
-            members: readRes.status?.members ?? membersData.members ?? {},
+            members: readRes.members ?? readRes.status?.members ?? membersData.members ?? {},
             posts: readRes.posts ?? [],
-            stall: readRes.status?.stall ?? null,
+            stall: readRes.stall ?? readRes.status?.stall ?? null,
             rateLimited: readRes.status?.rateLimited ?? [],
             failoverSuggestions: readRes.status?.failoverSuggestions ?? [],
           };
@@ -1391,6 +1521,8 @@ export function createServer({
     handleJsonRpc,
     serveMcp,
     runStudioSnapshot,
+    answerChatDialog,
+    mergeWorker,
     runWatchdogTick,
     touchWatchdog,
     stopWatchdog() {
@@ -1441,6 +1573,70 @@ async function runCli(argv) {
       return 0;
     } catch (e) {
       console.log(JSON.stringify({ ok: false, error: e.message }, null, 2));
+      return 1;
+    }
+  }
+  if (cmd === 'merge-worker') {
+    // The Studio panel's "Merge its work".
+    try {
+      if (!argv[1] || !argv[2]) throw new Error('usage: herdr-swarm merge-worker <swarm> <name>');
+      const data = await srv.mergeWorker(argv[1], argv[2]);
+      console.log(JSON.stringify({ ok: true, data }));
+      return 0;
+    } catch (e) {
+      console.log(JSON.stringify({ ok: false, error: e.message }));
+      return 1;
+    }
+  }
+  if (cmd === 'answer-dialog') {
+    // The Studio panel's Allow / Deny buttons: answers a worker's open approval, like the card in its own chat.
+    try {
+      const [chatId, dialogId, choiceId] = [argv[1], argv[2], argv[3]];
+      if (!chatId || !dialogId || !choiceId) throw new Error('usage: herdr-swarm answer-dialog <chat> <dialog> <choice> [message]');
+      await srv.answerChatDialog(chatId, dialogId, choiceId, argv.slice(4).join(' ').trim() || null);
+      console.log(JSON.stringify({ ok: true, data: { answered: true } }));
+      return 0;
+    } catch (e) {
+      console.log(JSON.stringify({ ok: false, error: e.message }));
+      return 1;
+    }
+  }
+  if (cmd === 'archive-finished') {
+    // Moves swarms whose workers are all killed into data/herdr-swarm/archive/ (nothing is deleted; move one back to restore it).
+    try {
+      const appHome = defaultAppHome();
+      const base = path.join(path.resolve(appHome), 'data', 'herdr-swarm');
+      const archive = path.join(base, 'archive');
+      const moved = [];
+      for (const s of listSwarms(appHome, {})) {
+        if (s.activeCount > 0 || s.totalCount === 0) continue;
+        fs.mkdirSync(archive, { recursive: true });
+        fs.renameSync(path.join(base, s.swarmId), path.join(archive, s.swarmId));
+        moved.push(s.swarmId);
+      }
+      console.log(JSON.stringify({ ok: true, data: { archived: moved } }));
+      return 0;
+    } catch (e) {
+      console.log(JSON.stringify({ ok: false, error: e.message }));
+      return 1;
+    }
+  }
+  if (cmd === 'prune-subsessions') {
+    // Closes idle agent chats that "Open chat" started for native agy swarm members (agy-<id>-<member>, never run a turn).
+    // The agy conversation stays on disk, so "Open chat" brings it back.
+    try {
+      const ls = await new Promise((resolve, reject) => execFile('hc', ['ls'], { timeout: 10000 }, (e, so) => (e ? reject(e) : resolve(so))));
+      const terms = JSON.parse(ls).terminals || [];
+      const closed = [];
+      for (const t of terms) {
+        if (!/^agy-[0-9a-f]{8}-/.test(t.name || '') || t.status !== 'idle' || (t.turn ?? 0) > 0) continue;
+        await new Promise((resolve) => execFile('hc', ['kill', t.name], { timeout: 10000 }, () => resolve()));
+        closed.push(t.name);
+      }
+      console.log(JSON.stringify({ ok: true, data: { closed } }));
+      return 0;
+    } catch (e) {
+      console.log(JSON.stringify({ ok: false, error: e.message }));
       return 1;
     }
   }
