@@ -30,3 +30,15 @@ test("omp offers /rc and /remote-control and types /collab", async () => {
     assert.equal((cmd as any)?.input, "/collab");
   }
 });
+
+test("claude offers /rc and /remote-control and types the same command in the TUI", async () => {
+  const { ClaudeAdapter } = await import("../../host/providers/claude/adapter.ts");
+  const a = new ClaudeAdapter({ cwd: process.cwd() } as any);
+  const names = a.tuiCommands().map((c) => c.name);
+  for (const n of ["rc", "remote-control"]) {
+    assert.ok(names.includes(n), n);
+    const cmd = builtins(ctxOf(a)).find((c) => c.name === n);
+    assert.ok(cmd, `${n} in the slash menu`);
+    assert.equal((cmd as any).input, `/${n}`);
+  }
+});
