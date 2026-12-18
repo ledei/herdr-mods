@@ -7,6 +7,11 @@ description: Coordinate a cross-provider Swarm of live clickable Herdr sub-agent
 
 Run a multi-agent Swarm from **Claude Code**, **Antigravity (`agy`)**, or **Codex** where every worker runs as a real clickable chat tab in Herdr, sleeps at 0 tokens when idle, and wakes via `hc send` when `@mentioned` on the shared board.
 
+**Tool transport:** Call the `herdr-swarm` MCP tools (`swarm_models`, `swarm_plan`, `swarm_add`, `swarm_post`, `swarm_read`, `swarm_switch`, `swarm_kill`) when loaded. If an already-running session does not have the `herdr-swarm` MCP tools loaded yet, call the exact same tools through the CLI instead with zero restart:
+```sh
+~/.config/herdr-app/bin/herdr-swarm call <tool> '<json>'
+```
+
 ## Coordinator workflow
 
 Stay in orchestration mode when running a team: plan, spawn workers, review diffs/proofs, and merge. Do not implement slices directly unless fixing integration glue after workers report back.
