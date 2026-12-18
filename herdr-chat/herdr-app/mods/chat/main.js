@@ -150,6 +150,15 @@ export function retireOlderViews(build = VIEW_BUILD) {
 }
 retireOlderViews(VIEW_BUILD);
 
+const sidebarLabel = (t) => {
+  // Same names as the left panel: a sub-agent shows its name; a chat shows its tab, under its space.
+  const sp = spaces();
+  const tabId = t.labels?.["herdr.tab"];
+  const space = sp.find((x) => x.tabs.some((y) => y.id === tabId));
+  const tab = space?.tabs.find((y) => y.id === tabId);
+  return { name: t.name || tab?.name || "", where: [space?.name || String(t.labels?.where ?? "").split(" / ")[0], t.name && tab?.name && tab.name !== t.name ? tab.name : null].filter(Boolean).join(" · ") };
+};
+
 export default class HerdrChat extends View {
   init(_props, cx) {
     this._build = VIEW_BUILD;
@@ -1625,7 +1634,7 @@ export default class HerdrChat extends View {
     const attSig = `${this.composer.attachments.length}:${this.composer.chips.length}`;
     if (prev?.kind === "files" && prev.query === w.query && prev.attSig === attSig) return;
     const attItems = attachmentMentionItems(this.composer.attachments, this.composer.chips, w.query);
-    const hcItems = hcMentionItems(terminals(), w.query, { excludeAddress: this.conn?.hostTerminal?.()?.address ?? null });
+    const hcItems = hcMentionItems(terminals(), w.query, { excludeAddress: this.conn?.hostTerminal?.()?.address ?? null, labelFor: sidebarLabel });
     const immediate = [...attItems, ...hcItems];
     const menu = { kind: "files", query: w.query, attSig, items: immediate.length ? immediate : (prev?.kind === "files" ? prev.items : []), sel: 0, loading: true };
     this.composer.menu = menu;
@@ -2925,7 +2934,7 @@ export default class HerdrChat extends View {
       case "swarm:open": {
         const info = swarmStripState(this.swarmIndex, { terminal: this.conn?.terminal ?? null, cwd: this.cwd || this.store.state.cwd });
         const now = Date.now();
-        if (info?.swarmId) setShared("swarm.focus", { swarmId: info.swarmId, at: now });
+        if (info?.swarmId) setShared("swarm.focus", { swarmId: info.swarmId, terminal: this.conn?.terminal ?? null, at: now });
         setShared("panel.ask", { op: "open", id: "swarm", at: now });
         break;
       }

@@ -31,14 +31,25 @@ test("omp offers /rc and /remote-control and types /collab", async () => {
   }
 });
 
-test("claude offers /rc and /remote-control and types the same command in the TUI", async () => {
+test("claude runs /rc and /remote-control in the chat, not in the TUI", async () => {
   const { ClaudeAdapter } = await import("../../host/providers/claude/adapter.ts");
   const a = new ClaudeAdapter({ cwd: process.cwd(), args: [] } as any);
-  const names = a.tuiCommands().map((c) => c.name);
+  assert.deepEqual(a.tuiCommands().map((c) => c.name).filter((n) => n === "rc" || n === "remote-control"), []);
   for (const n of ["rc", "remote-control"]) {
-    assert.ok(names.includes(n), n);
-    const cmd = builtins(ctxOf(a)).find((c) => c.name === n);
-    assert.ok(cmd, `${n} in the slash menu`);
-    assert.equal((cmd as any).input, `/${n}`);
+    const cmd = builtins({ ...ctxOf(a), remoteControl: true }).find((c) => c.name === n);
+    assert.equal(cmd?.handler, "host", n);
+    assert.equal((cmd as any).input, undefined);
   }
+});
+
+test("claude remoteControl sends the remote_control request and keeps the link", async () => {
+  const { ClaudeAdapter } = await import("../../host/providers/claude/adapter.ts");
+  const a: any = new ClaudeAdapter({ cwd: process.cwd(), args: [] } as any);
+  const sent: any[] = [];
+  a.require = () => ({ control: async (req: any) => { sent.push(req); return req.enabled ? { session_url: "https://claude.ai/code/session_x" } : {}; } });
+  assert.deepEqual(await a.remoteControl(), { active: true, url: "https://claude.ai/code/session_x" });
+  assert.deepEqual(await a.remoteControl(true), { active: true, url: "https://claude.ai/code/session_x" });
+  assert.equal(sent.length, 1);
+  assert.deepEqual(await a.remoteControl(), { active: false, url: null });
+  assert.deepEqual(sent.map((r) => r.enabled), [true, false]);
 });

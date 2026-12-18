@@ -65,7 +65,7 @@ const SOURCE = { builtin: "", extension: "ext", prompt: "prompt", skill: "skill"
 const HC_PROVIDERS = { pi: "pi", claude: "claude", "claude-code": "claude", codex: "codex", agy: "agy", antigravity: "agy", omp: "omp", "oh-my-pi": "omp", devin: "devin" };
 
 /** Live Herdr (`hc`) terminals formatted and ranked for `@` mentions in the composer menu. */
-export function hcMentionItems(terms, query, { excludeAddress = null } = {}) {
+export function hcMentionItems(terms, query, { excludeAddress = null, labelFor = null } = {}) {
   const out = [];
   for (const t of terms ?? []) {
     if (!t || t.state !== "live" || !t.address || t.address === excludeAddress) continue;
@@ -74,11 +74,12 @@ export function hcMentionItems(terms, query, { excludeAddress = null } = {}) {
     const item = {
       kind: "hc",
       address: t.address,
-      name: t.name || t.title || "",
+      // The name the sidebar shows (the agent's name, else its tab), not the raw terminal title.
+      name: labelFor?.(t)?.name || t.name || t.title || "",
       agent: rawAgent,
       provider,
       status: typeof t.status === "string" ? t.status : (t.status?.state ?? ""),
-      where: t.labels?.where || "",
+      where: labelFor?.(t)?.where || t.labels?.where || "",
     };
     if (!query) {
       out.push({ item, score: 1, index: out.length });

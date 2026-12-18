@@ -40,7 +40,7 @@ const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"];
 // its own way for (HANDLED).
 const TUI_ONLY = new Set(["doctor", "color", "focus", "reload-plugins", "theme", "login", "logout", "config", "terminal-setup", "statusline", "vim", "ide", "resume", "exit", "quit", "install-github-app", "keybindings", "remote-control", "rc"]);
 
-const HANDLED = new Set(["login", "config", "resume", "exit", "quit"]);
+const HANDLED = new Set(["login", "config", "resume", "exit", "quit", "remote-control", "rc"]);
 
 const num = (v: string | undefined, d: number) => (v && Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : d);
 const STALL_MS = () => num(process.env.HERDR_CHAT_CLAUDE_STALL_MS, 90_000);
@@ -139,6 +139,7 @@ export class ClaudeAdapter implements ProviderAdapter {
   // ---------------------------------------------------------------- lifecycle
 
   async start(session: string | null, host: AdapterHost, opts?: StartOptions): Promise<StartInfo> {
+    this.rc = null; // a new process has no bridge
     this.host = host;
     this.cleanupCheckpointFile();
     this.configuredModel = readUserSettings().model ?? null;
@@ -708,6 +709,24 @@ export class ClaudeAdapter implements ProviderAdapter {
         const description = typeof c.description === "string" ? c.description : "";
         return { name: c.name, description, source: /\((user|project|plugin[^)]*|managed)\)\s*$/.test(description) ? "skill" : "extension" };
       });
+  }
+
+  private rc: { url: string | null } | null = null;
+
+  /** Remote Control through Claude Code's own `remote_control` control request (the same bridge as `claude --remote-control`). */
+  async remoteControl(on?: boolean): Promise<{ active: boolean; url: string | null }> {
+    const p = this.require();
+    const enable = on ?? !this.rc;
+    if (!enable) {
+      if (this.rc) await p.control({ subtype: "remote_control", enabled: false }, 15_000);
+      this.rc = null;
+      return { active: false, url: null };
+    }
+    if (this.rc) return { active: true, url: this.rc.url };
+    const r: Rec = await p.control({ subtype: "remote_control", enabled: true }, 30_000);
+    const url = typeof r.session_url === "string" && r.session_url ? r.session_url : typeof r.connect_url === "string" ? r.connect_url : null;
+    this.rc = { url };
+    return { active: true, url };
   }
 
   async usage(): Promise<UsageInfo> {

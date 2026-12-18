@@ -395,6 +395,11 @@ export interface ProviderAdapter {
   tuiCommands?(): { name: string; description: string }[];
   readonly tuiOnlyCommands?: string[];
   /**
+   * Optional: Remote Control inside the chat (/rc, /remote-control). `on` true starts it, false ends it,
+   * undefined toggles. Resolves with the state and the session link; rejects with why it can't start.
+   */
+  remoteControl?(on?: boolean): Promise<{ active: boolean; url: string | null }>;
+  /**
    * Optional: what the chat types into the agent's terminal once it is idle,
    * for a built-in that opens one (a utility, a TUI command), so
    * the person lands on that screen (Pi: "/login"). Null: nothing.

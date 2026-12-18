@@ -275,6 +275,7 @@ export class Chat {
       name: a.name, capabilities: this.state.capabilities, tuiCommands: a.tuiCommands?.() ?? [],
       utility: (n) => a.utilityCommand?.(n) ?? null,
       tuiInput: (n) => a.tuiInput?.(n) ?? null,
+      remoteControl: typeof a.remoteControl === "function",
     });
     return mergeCommands(builtin, this.agentCommands);
   }
@@ -1357,8 +1358,27 @@ export class Chat {
         if (!rest) throw new Error("Usage: /btw <question>");
         this.startBtw(rest);
         return;
+      case "remote-control":
+      case "rc":
+        return this.remoteControl(rest);
     }
     this.toast("info", `/${name} is available in the chat window.`);
+  }
+
+  /** /rc [on|off]: Remote Control inside the chat, with the link as a notice. */
+  private async remoteControl(arg: string): Promise<void> {
+    const a = this.adapter;
+    if (!a.remoteControl) return this.toast("info", `${this.agent} has no Remote Control in the chat.`);
+    const word = arg.trim().toLowerCase();
+    const on = word === "on" || word === "start" ? true : word === "off" || word === "stop" ? false : undefined;
+    try {
+      const r = await a.remoteControl(on);
+      this.notice("info", r.active
+        ? `Remote Control is on. Open this session from the web or phone:\n${r.url ?? "(no link yet)"}\nRun /rc again to stop it.`
+        : "Remote Control is off.");
+    } catch (e) {
+      this.notice("warning", `Remote Control: ${errText(e)}`);
+    }
   }
 
   private startBtw(question: string): void {

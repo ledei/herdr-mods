@@ -26,6 +26,8 @@ export type BuiltinContext = {
   tuiCommands: { name: string; description: string }[];
   /** What to type into the agent's terminal for a command that opens one, or null. */
   tuiInput?: (name: string) => string | null;
+  /** The agent runs Remote Control inside the chat (/rc, /remote-control). */
+  remoteControl?: boolean;
 };
 
 const B = (name: string, description: string, handler: "host" | "client", args?: string): Command => ({ name, description, source: "builtin", handler, ...(args ? { args } : {}) });
@@ -58,6 +60,10 @@ export function builtins(ctx: BuiltinContext): Command[] {
   utility("login", "Sign in (in a terminal)");
   utility("settings", `Open ${n}'s settings (in a terminal)`);
   utility("scoped-models", "Choose the models for cycling (in a terminal)");
+  if (ctx.remoteControl) {
+    out.push(B("remote-control", "Control this session from the web or phone (Remote Control); run again to stop", "host"));
+    out.push(B("rc", "Alias of /remote-control", "host"));
+  }
   if (caps.fork) out.push(B("fork", "Fork from an earlier message: a new session up to it", "client"));
   if (caps.tui) {
     for (const c of ctx.tuiCommands) {
@@ -70,7 +76,7 @@ export function builtins(ctx: BuiltinContext): Command[] {
 }
 
 /** Every core built-in name, offered or not: an agent command with one of these names is never listed. */
-const ALL_BUILTIN_NAMES = new Set(["model", "thinking", "compact", "new", "clear", "name", "resume", "reload", "copy", "transcript", "btw", "tui", "login", "settings", "scoped-models", "fork"]);
+const ALL_BUILTIN_NAMES = new Set(["model", "thinking", "compact", "new", "clear", "name", "resume", "reload", "copy", "transcript", "btw", "tui", "login", "settings", "scoped-models", "fork", "remote-control", "rc"]);
 
 export function mergeCommands(builtin: Command[], agentCommands: unknown): Command[] {
   const out = [...builtin];
