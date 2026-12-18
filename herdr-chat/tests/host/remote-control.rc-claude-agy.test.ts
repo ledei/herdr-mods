@@ -20,3 +20,13 @@ test("agy lists /remote-control as a TUI command that types /remote-control", ()
   assert.ok(cmd, "in the slash menu");
   assert.equal((cmd as any).input, "/remote-control");
 });
+
+test("omp offers /rc and /remote-control and types /collab", async () => {
+  const { OMP_PROFILE } = await import("../../host/providers/omp/profile.ts");
+  const a = new AcpAdapter({ cwd: process.cwd(), command: "omp" } as any, OMP_PROFILE);
+  assert.deepEqual(a.tuiCommands().map((c) => c.name), ["rc", "remote-control"]);
+  for (const n of ["rc", "remote-control"]) {
+    const cmd = builtins(ctxOf(a)).find((c) => c.name === n);
+    assert.equal((cmd as any)?.input, "/collab");
+  }
+});
