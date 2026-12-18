@@ -158,6 +158,19 @@ export default class SwarmStudio extends View {
     return { terminal: terminals_.length ? terminals_.join(",") : null, cwd };
   }
 
+  /** True when the node is the chat the person is in (its terminal is in the focused tab). */
+  isThisChat(n) {
+    const mine = String(this.context().terminal || "").split(",");
+    return Boolean(n?.terminal && mine.includes(n.terminal));
+  }
+
+  /** "Claude", "Codex", "Antigravity" beside the name, so the agent type is readable at a glance. */
+  agentLabel(n) {
+    return n.isCoordinator
+      ? `Coordinator · ${n.providerMeta.label}${this.isThisChat(n) ? " (this chat)" : ""}`
+      : `${n.displayName} · ${n.providerMeta.label}`;
+  }
+
   /** The person picked a swarm: it stays for this chat only, not for every chat. */
   pinSwarm(id) {
     const c = this.context();
@@ -530,9 +543,10 @@ export default class SwarmStudio extends View {
           // Animated Pixel Agents frame (walk / type / seated), no ring box
           .child(image(spritePath(charIdx, pose.dir, pose.frame)).w(charW).h(charH))
           // Name tag
-          .child(div().px(5).py(1).rounded(4).bg(sel ? n.providerMeta.color : "#0d1018dd")
+          .child(v_flex().items_center().px(5).py(1).rounded(4).bg(sel ? n.providerMeta.color : "#0d1018dd")
             .text_size(9.5).font_semibold().text_color(sel ? "#090b10" : "#e4e4e7")
-            .child(n.displayName)));
+            .child(n.isCoordinator ? "Coordinator" : n.displayName)
+            .child(div().text_size(8.5).text_color(sel ? "#090b10" : n.providerMeta.color).child(n.providerMeta.label))));
     });
 
     const emptySlot = !st.readOnly ? st.emptyBays[0] : null;
@@ -663,7 +677,7 @@ export default class SwarmStudio extends View {
     const chips = [
       this.pill("flt-all", `All (${st.posts.length})`, this.filter === "all", p, (cx) => { this.filter = "all"; cx.notify(); }, { small: true }),
       ...st.allNodes.map((n) =>
-        this.pill(`flt-${n.name}`, `${n.displayName} · ${n.providerMeta.short}`, this.focusedMember === n.name || this.filter === n.name, p, (cx) => {
+        this.pill(`flt-${n.name}`, this.agentLabel(n), this.focusedMember === n.name || this.filter === n.name, p, (cx) => {
           this.filter = this.filter === n.name ? "all" : n.name;
           this.focusedMember = n.name;
           this.confirmKill = null;
