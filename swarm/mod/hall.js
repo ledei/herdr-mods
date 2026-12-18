@@ -20,7 +20,7 @@ export const CARD_TITLES = {
   keep: ["Keep", "Guildmaster's office"],
   summons: ["Summons", "the quest comes in"],
   archive: ["Archive", "readers and reviewers"],
-  council: ["Council", "the one ask"],
+  council: ["Council", "needs you"],
   forge1: ["Forge", "row 1"],
   forge2: ["Forge", "row 2"],
   forge3: ["Forge", "row 3"],
@@ -167,12 +167,13 @@ export function assignRooms(nodes, memo, opts = {}) {
   const builtForge = memo.built.filter((c) => c.startsWith("forge")).length;
 
   // Who goes where, before seats: group name -> nodes.
-  const groups = { keep: [], summons: [], archive: [], watch: [], forge: [], pods: [], hearth: [] };
+  const groups = { keep: [], summons: [], archive: [], watch: [], forge: [], pods: [], hearth: [], council: [] };
   const fallback = new Map();
   for (const n of list) {
     const home = n.isCoordinator ? (workers.length && !opts.boardEmpty ? "keep" : "summons") : homeRoom(n);
     if (n.status === "done") groups.hearth.push(n);
     else if (n.status === "rate_limited" && !n.isCoordinator) { groups.pods.push(n); fallback.set(n.name, home); }
+    else if (n.status === "blocked" && !n.isCoordinator) { groups.council.push(n); fallback.set(n.name, home); }
     else groups[home].push(n);
   }
 
@@ -188,6 +189,7 @@ export function assignRooms(nodes, memo, opts = {}) {
     archive: [...seatsIn("archive", "archive"), ...standIn("archive")],
     watch: [...seatsIn("watch", "watch"), ...standIn("watch")],
     forge: [...forgeCards.flatMap((c) => seatsIn(c, "desk")), ...forgeCards.flatMap((c) => seatsIn(c, "chip"))],
+    council: seatsIn("council", "council"),
     pods: seatsIn("pods", "pod"),
     hearth: seatsIn("hearth", "lounge"),
   };
@@ -219,6 +221,10 @@ export function assignRooms(nodes, memo, opts = {}) {
   fill("keep", groups.keep, lost);
   fill("summons", groups.summons, lost);
   fill("hearth", groups.hearth, lost);
+  // Blocked on the user's decision: the Council holds six; the rest keep their own desk with the ring.
+  const councilless = [];
+  fill("council", groups.council, (n) => councilless.push(n));
+  for (const n of councilless) groups[fallback.get(n.name) || "forge"].push(n);
   // Out of quota with every pod taken: stays in its own room.
   const podless = [];
   fill("pods", groups.pods, (n) => podless.push(n));
