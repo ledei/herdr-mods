@@ -1456,7 +1456,15 @@ async function runCli(argv) {
       const name = `agy-${String(swarmId).slice(4, 12)}-${member}`;
       const session = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'conversations', `${conversationId}.db`);
       const hcArgs = ['run', '--bg', '--name', name, '--', cmdLine, '--provider', 'agy', '--session', session, ...(cwd ? ['--cwd', cwd] : [])];
-      const out = await new Promise((resolve, reject) => execFile('hc', hcArgs, { timeout: 20000 }, (e, so, se) => (e ? reject(new Error(String(se || e.message).split('\n')[0])) : resolve(so))));
+      // Already open (a second click): reuse the live terminal instead of failing on its name.
+      const live = await new Promise((resolve) => execFile('hc', ['get', name], { timeout: 8000 }, (e, so) => {
+        try { resolve(!e && JSON.parse(so).state === 'live'); } catch { resolve(false); }
+      }));
+      if (live) {
+        console.log(JSON.stringify({ ok: true, data: { terminal: name, reused: true } }));
+        return 0;
+      }
+      const out = await new Promise((resolve, reject) => execFile('hc', hcArgs, { timeout: 20000 }, (e, so, se) => (e ? reject(new Error((() => { const t = String(se || so || e.message); try { const j = JSON.parse(t); return j.error?.message || t; } catch { return t.split('\n')[0]; } })())) : resolve(so))));
       console.log(JSON.stringify({ ok: true, data: { terminal: name, hc: String(out).trim().slice(0, 200) } }));
       return 0;
     } catch (e) {
