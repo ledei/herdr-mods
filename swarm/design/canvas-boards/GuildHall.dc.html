@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Guild hall: the office follows the Quest</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0;background:#0b0d14;color:#e6e8ee;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif}
+button{font-family:inherit}
+.g-pill{cursor:pointer;border:1px solid #2f3646;background:#151a26;color:#c8cfdf;border-radius:999px;padding:6px 12px;font-size:12px;line-height:1.2;white-space:nowrap}
+.g-pill:hover{background:#1c2232}
+.g-pill:focus-visible,.g-btn:focus-visible{outline:2px solid #7aa2f7;outline-offset:2px}
+.g-btn{cursor:pointer;border:1px solid #2f3646;background:#151a26;color:#e6e8ee;border-radius:8px;padding:7px 14px;font-size:12.5px}
+.g-btn:hover{background:#1c2232}
+.g-card{border:1px solid #232a3a;background:#10141f;border-radius:12px}
+.g-floor{position:relative;width:1000px;height:620px;background:#14111c;border-radius:12px;border:1px solid #2a3040;overflow:hidden}
+.g-abs{position:absolute}
+.g-room{position:absolute;box-sizing:border-box;border-radius:10px;transition:box-shadow .5s ease,border-color .5s ease,filter .5s ease}
+.g-ag{position:absolute;transition:left .95s cubic-bezier(.45,0,.25,1),top .95s cubic-bezier(.45,0,.25,1),opacity .4s ease;image-rendering:pixelated}
+.g-tag{position:absolute;transform:translateX(-50%);padding:1px 6px;border-radius:4px;font-size:10px;font-weight:600;white-space:nowrap;background:#0d1018e6;transition:left .95s cubic-bezier(.45,0,.25,1),top .95s cubic-bezier(.45,0,.25,1),opacity .4s ease}
+.g-bub{position:absolute;transform:translateX(-50%);padding:2px 8px;background:#f6ead0;border:1px solid #6e4a2f;color:#3f2a1e;font-size:10.5px;font-weight:600;white-space:nowrap;border-radius:3px;transition:left .95s cubic-bezier(.45,0,.25,1),top .95s cubic-bezier(.45,0,.25,1),opacity .4s ease}
+@media (prefers-reduced-motion: reduce){.g-ag,.g-tag,.g-bub,.g-room{transition:none !important}}
+</style>
+</helmet>
+<div style="width:1440px;padding:28px 24px 32px;box-sizing:border-box;">
+  <div style="display:flex;align-items:flex-end;gap:16px;margin-bottom:6px;">
+    <div style="font-size:24px;font-weight:700;letter-spacing:-.01em;">Guild hall: the office follows the Quest</div>
+    <div style="font-size:13px;color:#8892a8;padding-bottom:4px;">Seven rooms, one per stage. Move the Quest along and watch who walks where.</div>
+  </div>
+  <div style="font-size:12.5px;color:#8892a8;margin-bottom:16px;max-width:1100px;line-height:1.5;">The hall is dynamic: the active room lights up, rooms a recipe does not use are shuttered, the Forge adds rows of desks as smiths are added, and agents move to the Hearth as their work is checked. This is a schematic. The pixel-art pass reuses the same plan.</div>
+
+  <div style="display:flex;gap:20px;align-items:flex-start;">
+    <!-- LEFT: controls + floor -->
+    <div style="width:1000px;flex:none;">
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
+        <span style="font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#8892a8;width:62px;">Stage</span>
+        <sc-for list="{{ stagePills }}" as="p" hint-placeholder-count="8">
+          <button class="g-pill" id="{{ p.id }}" onClick="{{ p.pick }}" style="{{ p.style }}">{{ p.name }}</button>
+        </sc-for>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
+        <span style="font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#8892a8;width:62px;">Recipe</span>
+        <sc-for list="{{ recipePills }}" as="p" hint-placeholder-count="3">
+          <button class="g-pill" onClick="{{ p.pick }}" style="{{ p.style }}">{{ p.name }}</button>
+        </sc-for>
+        <span style="font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#8892a8;margin-left:14px;">Smiths</span>
+        <sc-for list="{{ countPills }}" as="p" hint-placeholder-count="5">
+          <button class="g-pill" onClick="{{ p.pick }}" style="{{ p.style }}">{{ p.name }}</button>
+        </sc-for>
+        <span style="font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#8892a8;margin-left:14px;">Events</span>
+        <sc-for list="{{ eventPills }}" as="p" hint-placeholder-count="2">
+          <button class="g-pill" onClick="{{ p.pick }}" style="{{ p.style }}">{{ p.name }}</button>
+        </sc-for>
+        <button class="g-btn" onClick="{{ toggle }}" style="margin-left:auto;">{{ playLabel }}</button>
+      </div>
+
+      <div class="g-floor">
+        <sc-for list="{{ rooms }}" as="r" hint-placeholder-count="8">
+          <div class="g-room" style="{{ r.style }}"></div>
+        </sc-for>
+        <sc-for list="{{ furn }}" as="f" hint-placeholder-count="40">
+          <div class="g-abs" style="{{ f.style }}">{{ f.text }}</div>
+        </sc-for>
+        <sc-for list="{{ labels }}" as="l" hint-placeholder-count="8">
+          <div class="g-abs" style="{{ l.style }}"><b style="font-size:12px;">{{ l.name }}</b> <span style="opacity:.7;font-size:11px;">{{ l.sub }}</span></div>
+        </sc-for>
+        <sc-for list="{{ shutters }}" as="s" hint-placeholder-count="2">
+          <div class="g-abs" style="{{ s.style }}">{{ s.text }}</div>
+        </sc-for>
+        <sc-for list="{{ sprites }}" as="a" hint-placeholder-count="20">
+          <img class="g-ag" src="{{ a.src }}" style="{{ a.style }}">
+        </sc-for>
+        <sc-for list="{{ tags }}" as="t" hint-placeholder-count="20">
+          <div class="g-tag" style="{{ t.style }}">{{ t.text }}</div>
+        </sc-for>
+        <sc-for list="{{ bubbles }}" as="b" hint-placeholder-count="6">
+          <div class="g-bub" style="{{ b.style }}">{{ b.text }}</div>
+        </sc-for>
+      </div>
+      <div style="display:flex;gap:18px;margin-top:10px;font-size:11.5px;color:#8892a8;flex-wrap:wrap;">
+        <span><span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:#7aa2f7;margin-right:5px;"></span>active room</span>
+        <span><span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:#f5b86a;margin-right:5px;"></span>waiting for you</span>
+        <span><span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:repeating-linear-gradient(45deg,#3a4256 0 3px,#1b2030 3px 6px);margin-right:5px;"></span>shuttered for this recipe</span>
+        <span><span style="display:inline-block;width:10px;height:10px;border-radius:50%;border:1.5px solid #f5b86a;margin-right:5px;"></span>parked step</span>
+      </div>
+    </div>
+
+    <!-- RIGHT: what is happening + rules -->
+    <div style="width:376px;flex:none;">
+      <div class="g-card" style="padding:14px 16px;">
+        <div style="font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#7aa2f7;">{{ cap.title }}</div>
+        <div style="font-size:14px;line-height:1.5;margin-top:6px;">{{ cap.text }}</div>
+        <div style="display:flex;gap:16px;margin-top:12px;font-size:12px;color:#8892a8;">
+          <span>Agents <b style="color:#e6e8ee;">{{ stat.agents }}</b></span>
+          <span>Rooms in use <b style="color:#e6e8ee;">{{ stat.rooms }}</b></span>
+          <span>Forge rows <b style="color:#e6e8ee;">{{ stat.rows }}</b></span>
+        </div>
+      </div>
+
+      <div class="g-card" style="margin-top:12px;padding:14px 16px;">
+        <div style="font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#8892a8;margin-bottom:8px;">How the hall changes</div>
+        <sc-for list="{{ rules }}" as="r" hint-placeholder-count="8">
+          <div style="display:flex;gap:10px;margin-bottom:9px;font-size:12.5px;line-height:1.45;color:#aab2c5;">
+            <span style="flex:none;width:6px;height:6px;border-radius:50%;background:#7aa2f7;margin-top:6px;"></span>
+            <span><b style="color:#e6e8ee;">{{ r.title }}</b> {{ r.text }}</span>
+          </div>
+        </sc-for>
+      </div>
+    </div>
+  </div>
+</div>
+</x-dc>
+
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":960},"stage":{"editor":"int","default":0,"min":0,"max":7,"section":"Start"}}'>
+const STAGE_NAMES = ["Summons", "Archive", "Council", "Forge", "Watch", "Keep", "Hearth", "After Done"];
+const ROOMS = [
+  { id: 0, name: "Summons", sub: "Reception", x: 0, y: 0, w: 170, h: 200, floor: "#2b2436" },
+  { id: 1, name: "Archive", sub: "Library", x: 180, y: 0, w: 300, h: 200, floor: "#242a3d" },
+  { id: 2, name: "Council", sub: "Meeting room", x: 490, y: 0, w: 250, h: 200, floor: "#2e2539" },
+  { id: 5, name: "Keep", sub: "Coordinator's office", x: 750, y: 0, w: 250, h: 200, floor: "#33283a" },
+  { id: 3, name: "Forge", sub: "Workshop", x: 0, y: 250, w: 560, h: 370, floor: "#2a2a35" },
+  { id: 4, name: "Warden's Watch", sub: "Review bench", x: 570, y: 250, w: 210, h: 180, floor: "#223039" },
+  { id: 6, name: "Hearth", sub: "Lounge", x: 790, y: 250, w: 210, h: 370, floor: "#3a2c36" },
+  { id: 9, name: "Quota pods", sub: "Sleep until reset", x: 570, y: 440, w: 210, h: 180, floor: "#25252f" },
+];
+const USED = {
+  big: [0, 1, 2, 3, 4, 5, 6, 9],
+  small: [0, 3, 4, 5, 6, 9],
+  research: [0, 1, 4, 5, 6],
+};
+const RECIPES = [{ id: "big", name: "Big feature" }, { id: "small", name: "Small feature" }, { id: "research", name: "Research" }];
+const COUNTS = [3, 5, 8, 12, 16];
+const CAPTIONS = [
+  ["Summons", "You hand the Guildmaster a quest. It picks a recipe and shows it. The mailbox is where your questions will wait."],
+  ["Archive", "Sages walk to the library and read the code in parallel. Nobody edits anything. The Guildmaster waits at the Keep."],
+  ["Council", "Sages and the Guildmaster meet at the table. The one ask goes to you, and you come to the doorway."],
+  ["Forge", "Smiths walk in and sit at desks, one step each. The Forge grows by a row for every four smiths."],
+  ["Warden's Watch", "Wardens from another provider take the benches and check each step. Smiths stay at their desks in case a step comes back."],
+  ["Keep", "Checked smiths and sages go to the Hearth. The Guildmaster merges and builds the proof. A parked step stays at its desk."],
+  ["Hearth", "You read the proof and decide. Done, Send back or Keep going."],
+  ["After Done", "You confirmed. The Guildmaster joins the party. Workers are closed and the Quest archives."],
+];
+const TONES = { Guildmaster: "#f5b86a", sage: "#9ec1ff", smith: "#8fe0b4", warden: "#c4a7f5", you: "#ffe08a" };
+const WALK = [0, 1, 2, 1], TYPE = [3, 4];
+
+function slotForge(k) { return { x: 70 + (k % 4) * 130, y: 300 + Math.floor(k / 4) * 110 + 56 }; }
+function slotLounge(j) { return { x: 822 + (j % 4) * 48, y: 344 + Math.floor(j / 4) * 58 }; }
+
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = { stage: Math.max(0, Math.min(7, (props && props.stage) || 0)), recipe: "big", n: 5, quota: false, parked: false, playing: false, frame: 0 };
+    this.prev = {};
+    this.changedAt = 0;
+  }
+  componentDidMount() {
+    this.t1 = setInterval(() => { if (Date.now() - this.changedAt < 1150 || this.state.playing === 'x') this.setState({ frame: this.state.frame + 1 }); }, 130);
+    this.t2 = setInterval(() => {
+      if (!this.state.playing) return;
+      this.touch({ stage: this.state.stage >= 7 ? 0 : this.state.stage + 1 });
+    }, 3600);
+  }
+  componentWillUnmount() { clearInterval(this.t1); clearInterval(this.t2); }
+  touch(patch) { this.changedAt = Date.now(); this.setState(patch); }
+
+  agents() {
+    const { stage, recipe, n, quota, parked } = this.state;
+    const out = [];
+    const lounge = [];
+    const add = (a) => out.push(a);
+    const smiths = recipe === "small" ? 1 : recipe === "research" ? 0 : n;
+    const sages = recipe === "small" ? 0 : recipe === "big" ? 3 : 4;
+    const wardens = recipe === "big" ? Math.max(1, Math.min(4, Math.ceil(smiths / 2))) : 1;
+    const deskCap = Math.min(smiths, 12);
+
+    // you
+    const youAt = [{ x: 60, y: 170 }, { x: 60, y: 170 }, { x: 690, y: 178 }, null, null, null, { x: 930, y: 585 }, { x: 930, y: 585 }][stage];
+    if (youAt) add({ id: "you", role: "you", name: "You", char: 0, x: youAt.x, y: youAt.y, mode: "stand", dir: stage === 6 || stage === 7 ? "u" : "d", bubble: stage === 2 ? "Go with picks" : stage === 6 ? "Done, send back or keep going" : null });
+
+    // guildmaster
+    const gPos = [{ x: 85, y: 118 }, { x: 870, y: 150 }, { x: 615, y: 160 }, { x: 870, y: 150 }, { x: 870, y: 150 }, { x: 870, y: 150 }, { x: 870, y: 150 }, null][stage];
+    if (gPos) add({ id: "g", role: "Guildmaster", name: "Guildmaster", char: 0, x: gPos.x, y: gPos.y, mode: stage === 0 ? "type" : "stand", dir: stage === 2 ? "u" : "u", bubble: stage === 0 ? "Recipe: " + RECIPES.find((r) => r.id === recipe).name : stage === 2 && recipe !== "research" ? "2 questions" : stage === 5 ? "Proof ready" : null });
+    else lounge.push({ id: "g", role: "Guildmaster", name: "Guildmaster", char: 0 });
+
+    // sages
+    for (let i = 0; i < sages; i++) {
+      if (stage < 1) continue;
+      let pos = null, mode = "stand", dir = "u";
+      const arch = { x: 235 + (i % 4) * 75, y: 92 };
+      const keepArch = (stage === 4 && recipe === "research");
+      if (stage === 1 || keepArch) { pos = arch; mode = "type"; }
+      else if (stage === 2 && recipe === "big") { const seats = [{ x: 575, y: 90 }, { x: 655, y: 90 }, { x: 560, y: 140 }]; pos = seats[i] || seats[0]; dir = "d"; }
+      if (pos) add({ id: "s" + i, role: "sage", name: "sage-" + (i + 1), char: 1, x: pos.x, y: pos.y, mode, dir });
+      else lounge.push({ id: "s" + i, role: "sage", name: "sage-" + (i + 1), char: 1 });
+    }
+
+    // smiths
+    for (let k = 0; k < smiths; k++) {
+      if (stage < 3) continue;
+      const parkedOne = parked && k === 1;
+      const quotaOne = quota && k === 1 && !parked;
+      if (quotaOne && stage <= 4) { add({ id: "m" + k, role: "smith", name: "smith-" + (k + 1), char: 2, x: 625, y: 520, mode: "stand", dir: "d", bubble: "quota, back 14:20" }); continue; }
+      if (stage <= 4 || parkedOne) {
+        if (k < deskCap) { const p = slotForge(k); add({ id: "m" + k, role: "smith", name: "smith-" + (k + 1), char: 2, x: p.x, y: p.y, mode: stage === 3 ? "type" : "sit", dir: "u", ring: parkedOne && stage >= 4, bubble: parkedOne && stage >= 5 ? "parked" : stage === 3 && k === 0 ? "building" : null }); }
+        else { const j = k - deskCap; add({ id: "m" + k, role: "smith", name: "smith-" + (k + 1), char: 2, x: 110 + j * 64, y: 268, mode: "stand", dir: "d", bubble: j === 0 ? "waiting for a desk" : null }); }
+      } else lounge.push({ id: "m" + k, role: "smith", name: "smith-" + (k + 1), char: 2 });
+    }
+
+    // wardens
+    for (let i = 0; i < wardens; i++) {
+      if (stage < 4) continue;
+      if (stage === 4) add({ id: "w" + i, role: "warden", name: "warden-" + (i + 1), char: 3, x: 600 + (i % 3) * 62, y: 330 + Math.floor(i / 3) * 40, mode: "type", dir: "u", bubble: i === 0 ? "checking" : null });
+      else lounge.push({ id: "w" + i, role: "warden", name: "warden-" + (i + 1), char: 3 });
+    }
+
+    lounge.forEach((a, j) => { const p = slotLounge(j); add({ ...a, x: p.x, y: p.y, mode: "sit", dir: "d", lounge: true }); });
+    return { list: out, counts: { smiths, sages, wardens, deskCap } };
+  }
+
+  renderVals() {
+    const { stage, recipe, n, quota, parked, playing, frame } = this.state;
+    const used = new Set(USED[recipe]);
+    const { list, counts } = this.agents();
+    const rows = Math.max(1, Math.ceil(Math.min(counts.smiths || 1, 12) / 4));
+    const waiting = stage === 2 && recipe === "big" || stage === 5 || stage === 6 || parked && stage >= 5;
+    const moving = Date.now() - this.changedAt < 1050;
+
+    // rooms
+    const activeId = stage === 7 ? 6 : stage;
+    const rooms = ROOMS.map((r) => {
+      const isUsed = used.has(r.id);
+      const on = r.id === activeId && isUsed;
+      const border = on ? (waiting ? "#f5b86a" : "#7aa2f7") : "#35304a";
+      const glow = on ? "0 0 0 2px " + (waiting ? "#f5b86a55" : "#7aa2f755") + ",0 0 36px " + (waiting ? "#f5b86a33" : "#7aa2f733") + " inset" : "none";
+      const dim = !isUsed ? "filter:brightness(.55) saturate(.6);" : !on ? "filter:brightness(.82);" : "";
+      let h = r.h;
+      let extra = "";
+      if (r.id === 3) { h = 60 + rows * 110 + 20; extra = ""; }
+      return { style: "left:" + r.x + "px;top:" + r.y + "px;width:" + r.w + "px;height:" + h + "px;background:" + r.floor + ";border:2px solid " + border + ";box-shadow:" + glow + ";" + dim + extra };
+    });
+    // Forge shrinks to the rows in use; the rest is the annex, drawn dim
+    const forgeH = 60 + rows * 110 + 20;
+    const annex = { style: "left:0;top:" + (250 + forgeH + 6) + "px;width:560px;height:" + (370 - forgeH - 6) + "px;border:2px dashed #2f2a40;border-radius:10px;box-sizing:border-box;color:#4a4560;font-size:11px;padding:6px 10px;" + (rows >= 3 ? "display:none;" : ""), text: "Annex closed: opens a row for every 4 more smiths" };
+
+    // furniture
+    const furn = [];
+    const F = (x, y, w, h, bg, extra, text) => furn.push({ style: "left:" + x + "px;top:" + y + "px;width:" + w + "px;height:" + h + "px;background:" + bg + ";" + (extra || ""), text: text || "" });
+    // summons
+    F(30, 112, 110, 26, "#6b4a35", "border-radius:3px;");
+    F(60, 100, 20, 12, "#1b2233", "border-radius:2px;");
+    F(128, 22, 30, 36, waiting ? "#f5b86a" : "#8a7aa8", "border-radius:4px;color:#2a1b04;font-size:10px;font-weight:700;text-align:center;line-height:36px;", waiting ? "1" : "");
+    // archive shelves + tables
+    for (let i = 0; i < 3; i++) F(196 + i * 96, 38, 84, 24, "repeating-linear-gradient(90deg,#7a4d3a 0 6px,#5b7aa8 6px 10px,#a8803f 10px 15px,#4b8f6e 15px 19px)", "border-radius:2px;border:1px solid #1b1424;");
+    F(215, 112, 90, 26, "#5a4234", "border-radius:3px;"); F(350, 112, 90, 26, "#5a4234", "border-radius:3px;");
+    // council table
+    F(560, 78, 130, 58, "#6b4a35", "border-radius:50%;box-shadow:0 4px 0 #3b2a20;");
+    // keep desk, proof board, parked shelf
+    F(820, 118, 110, 28, "#6b4a35", "border-radius:3px;"); F(850, 104, 22, 14, "#1b2233", "border-radius:2px;");
+    F(790, 36, 120, 28, "#12151fee", "border:1px solid #384152;border-radius:6px;color:#cbd5e1;font-size:10.5px;font-weight:700;padding:5px 8px;box-sizing:border-box;", stage >= 5 && stage !== 7 ? "PROOF: ready" : "PROOF: pending");
+    F(924, 36, 62, 28, parked && stage >= 5 ? "#2b2008" : "#14111c", "border:1.5px solid " + (parked && stage >= 5 ? "#f5b86a" : "#2f2a40") + ";border-radius:6px;color:#f5b86a;font-size:10.5px;font-weight:700;text-align:center;line-height:27px;", parked && stage >= 5 ? "1 parked" : "");
+    // forge desks
+    for (let k = 0; k < rows * 4; k++) {
+      const p = slotForge(k);
+      const live = k < counts.deskCap && stage >= 3;
+      F(p.x - 34, p.y - 56, 68, 28, live ? "#6b4a35" : "#2f2a3a", "border-radius:3px;" + (live ? "" : "border:1px dashed #4a4560;box-sizing:border-box;"));
+      F(p.x - 10, p.y - 68, 20, 12, live && stage === 3 ? "#3fae7a" : "#1b2233", "border-radius:2px;");
+    }
+    // watch benches
+    for (let i = 0; i < 3; i++) F(588 + i * 64, 296, 56, 26, "#4a5a6a", "border-radius:3px;");
+    // hearth: rug, sofas, trophy shelf
+    F(806, 296, 178, 12, "#2a1e26", "border-radius:2px;");
+    F(806, 320, 178, 200, "#4a2f43", "border-radius:12px;opacity:.55;");
+    F(806, 540, 80, 34, "#6a4f8a", "border-radius:8px;"); F(900, 540, 84, 34, "#6a4f8a", "border-radius:8px;");
+    F(930, 272, 50, 20, "#a8803f", "border-radius:3px;");
+    // quota pods
+    for (let i = 0; i < 4; i++) F(586 + i * 48, 500, 40, 60, quota && i === 1 ? "#3a3f55" : "#1f2230", "border-radius:8px;border:1px solid #35304a;");
+    furn.push({ style: annex.style, text: annex.text });
+    // lamps (glow of the active room)
+    const lampRoom = ROOMS.find((r) => r.id === activeId);
+    if (lampRoom && used.has(lampRoom.id)) furn.push({ style: "left:" + (lampRoom.x + lampRoom.w / 2 - 90) + "px;top:" + (lampRoom.y + 14) + "px;width:180px;height:120px;background:radial-gradient(ellipse at center,#ffb86a33,transparent 70%);pointer-events:none;", text: "" });
+
+    // labels and shutters
+    const labels = [], shutters = [];
+    ROOMS.forEach((r) => {
+      const isUsed = used.has(r.id);
+      const hh = r.id === 3 ? forgeH : r.h;
+      labels.push({ name: r.name, sub: r.sub, style: "left:" + (r.x + 10) + "px;top:" + (r.y + 6) + "px;color:" + (isUsed ? (r.id === activeId ? "#e6e8ee" : "#aab2c5") : "#5a6378") + ";" });
+      if (!isUsed) shutters.push({ style: "left:" + (r.x + 2) + "px;top:" + (r.y + 2) + "px;width:" + (r.w - 4) + "px;height:" + (hh - 4) + "px;background:repeating-linear-gradient(45deg,#3a425688 0 6px,#1b203088 6px 12px);border-radius:8px;display:flex;align-items:center;justify-content:center;color:#aab2c5;font-size:12px;font-weight:600;", text: r.id === 9 ? "" : "Not used in this recipe" });
+    });
+    if (!quota) shutters.push({ style: "left:572px;top:442px;width:206px;height:176px;background:#14111ccc;border-radius:8px;display:flex;align-items:center;justify-content:center;color:#6b7488;font-size:11.5px;", text: "Empty until a smith hits its quota" });
+
+    // sprites, tags, bubbles
+    list.sort((a, b) => a.y - b.y);
+    const sprites = [], tags = [], bubbles = [];
+    list.forEach((a) => {
+      const prev = this.prev[a.id];
+      const walking = moving && prev && (Math.abs(prev.x - a.x) > 2 || Math.abs(prev.y - a.y) > 2);
+      let dir = a.dir, f = 1;
+      if (walking) { const dx = a.x - prev.x, dy = a.y - prev.y; dir = Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? "r" : "l") : (dy > 0 ? "d" : "u"); f = WALK[frame % 4]; }
+      else if (a.mode === "type") f = TYPE[frame % 2];
+      else if (a.mode === "sit") f = 7;
+      const w = 24, h = 48;
+      sprites.push({ src: "assets/team-office/sprites/c" + a.char + "-" + dir + "-" + f + ".png", style: "left:" + (a.x - w / 2) + "px;top:" + (a.y - h + (a.mode === "sit" || a.mode === "type" ? 3 : 0)) + "px;width:" + w + "px;height:" + h + "px;z-index:" + Math.round(a.y) + ";" + (a.ring ? "filter:drop-shadow(0 0 3px #f5b86a);" : "") });
+      tags.push({ text: a.name, style: "left:" + a.x + "px;top:" + (a.y + 3) + "px;z-index:900;color:" + (TONES[a.role] || "#e4e4e7") + ";" + (a.role === "you" ? "border:1px solid #ffe08a;" : "") });
+      if (a.bubble) bubbles.push({ text: a.bubble, style: "left:" + a.x + "px;top:" + (a.y - h - 22) + "px;z-index:950;" + (a.bubble === "parked" || /quota/.test(a.bubble) ? "background:#fde2c8;border-color:#b45309;color:#7c2d12;" : "") });
+    });
+    const nextPrev = {};
+    list.forEach((a) => { nextPrev[a.id] = { x: a.x, y: a.y }; });
+    this.settle(nextPrev);
+
+    const roomsInUse = ROOMS.filter((r) => used.has(r.id) && r.id !== 9).length;
+    const cap = { title: CAPTIONS[stage][0], text: CAPTIONS[stage][1] + (recipe === "small" && stage <= 2 ? " (Small feature: the Archive and Council are shuttered.)" : recipe === "research" && stage === 3 ? " (Research: the Forge is shuttered.)" : "") };
+    const pillStyle = (on) => on ? "background:#7aa2f7;color:#0b0d14;border-color:#7aa2f7;font-weight:700;" : "";
+    const touch = (p) => () => this.touch(p);
+
+    return {
+      rooms, furn, labels, shutters, sprites, tags, bubbles, cap,
+      stat: { agents: list.length, rooms: roomsInUse, rows },
+      stagePills: STAGE_NAMES.map((name, i) => ({ id: "stage-" + i, name, style: pillStyle(stage === i), pick: () => this.touch({ stage: i, playing: false }) })),
+      recipePills: RECIPES.map((r) => ({ name: r.name, style: pillStyle(recipe === r.id), pick: () => this.touch({ recipe: r.id }) })),
+      countPills: COUNTS.map((c) => ({ name: String(c), style: pillStyle(n === c) + (recipe !== "big" ? "opacity:.4;" : ""), pick: () => this.touch({ n: c, recipe: "big" }) })),
+      eventPills: [
+        { name: "A smith hits quota", style: pillStyle(quota), pick: () => this.touch({ quota: !quota }) },
+        { name: "A step is parked", style: pillStyle(parked), pick: () => this.touch({ parked: !parked }) },
+      ],
+      playLabel: playing ? "Pause" : "Play the Quest",
+      toggle: () => this.touch({ playing: !playing }),
+      rules: [
+        { title: "The active room lights up.", text: "Blue glow normally, amber when the Quest is waiting for you." },
+        { title: "Unused rooms are shuttered.", text: "A small feature skips the Archive and Council. Research skips the Forge." },
+        { title: "The Forge grows by rows.", text: "One row of four desks per four smiths, up to 12. Past 12, extra smiths stand at the door with name chips." },
+        { title: "Finished agents go to the Hearth.", text: "Sages after the Council, smiths and wardens once their steps are checked." },
+        { title: "You appear where you are needed.", text: "At the Summons, at the Council door for the ask, and at the Hearth to decide. Away otherwise." },
+        { title: "The mailbox counts what needs you.", text: "It lights at the ask, at proof, and for any parked step." },
+        { title: "A parked step stays at its desk.", text: "Amber ring on the smith, and a parked box on the Keep wall." },
+        { title: "Quota pods open only when needed.", text: "The smith sleeps there and walks back at the reset." },
+      ],
+    };
+  }
+  keyOf() { const t = this.state; return [t.stage, t.recipe, t.n, t.quota, t.parked].join("|"); }
+  settle(next) {
+    // positions seen at the previous render become the "from" side for the next move
+    if (!this.snap || this.snapKey !== this.keyOf()) { this.prev = this.snap || {}; this.snapKey = this.keyOf(); }
+    this.snap = next;
+  }
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Team office: a full run</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0;background:#0b0d14;color:#e6e8ee;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif}
+.pa-stage{position:relative;width:960px;height:576px;overflow:hidden;image-rendering:pixelated;background:#1a1410;border-radius:12px;border:1px solid #2a3040}
+.pa-stage img{position:absolute;image-rendering:pixelated}
+.pa-bubble{position:absolute;transform:translateX(-50%);padding:2px 8px;background:#f6ead0;border:1px solid #6e4a2f;color:#3f2a1e;font-size:11px;font-weight:600;white-space:nowrap;border-radius:2px}
+.pa-tag{position:absolute;transform:translateX(-50%);padding:1px 6px;background:#0d1018dd;color:#e4e4e7;font-size:10px;font-weight:600;border-radius:4px;white-space:nowrap}
+.pa-btn{cursor:pointer;border:1px solid #2f3646;background:#151a26;color:#e6e8ee;border-radius:8px;padding:6px 12px;font-size:12px}
+.pa-btn:hover{background:#1c2232}
+.pa-row{display:flex;gap:10px;align-items:flex-start}
+.pa-card{flex:1;border:1px solid #232a3a;background:#10141f;border-radius:10px;padding:10px 12px;font-size:12px;line-height:1.5;color:#aab2c5}
+.pa-card b{color:#e6e8ee;display:block;margin-bottom:2px;font-size:12.5px}
+.pa-seg{flex:1;height:6px;border-radius:2px;background:#2a3042}
+@media (prefers-reduced-motion: reduce){.pa-stage *{transition:none !important}}
+</style>
+</helmet>
+<div style="width:1000px;padding:20px;box-sizing:border-box;">
+  <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px;">
+    <div style="font-size:18px;font-weight:700;">Team harness in the office</div>
+    <div style="font-size:12px;color:#8892a8;">One real run, played with the Pixel Agents engine rules: path-finding, depth sort, errands, lounge chairs</div>
+    <div style="flex:1;"></div>
+    <button class="pa-btn" onClick="{{ toggle }}">{{ playLabel }}</button>
+    <button class="pa-btn" onClick="{{ restart }}">Restart</button>
+  </div>
+  <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;">
+    <div style="font-size:13px;font-weight:700;color:#7dd3a8;min-width:150px;">{{ phase }}</div>
+    <div style="font-size:12.5px;color:#c8cfdf;">{{ caption }}</div>
+  </div>
+  <div class="pa-stage">
+    <img src="assets/office/base.png" style="left:0;top:0;width:960px;height:576px;">
+    <sc-for list="{{ layers }}" as="l" hint-placeholder-count="30">
+      <img src="{{ l.src }}" style="{{ l.style }}">
+    </sc-for>
+    <img src="assets/office/light.png" style="left:0;top:0;width:960px;height:576px;pointer-events:none;">
+    <div style="position:absolute;left:432px;top:18px;width:230px;padding:6px 10px;background:#12151fee;border:1px solid #384152;border-radius:6px;">
+      <div style="display:flex;justify-content:space-between;font-size:10.5px;font-weight:700;color:#cbd5e1;"><span>PLAN</span><span style="color:{{ planColor }}">{{ planText }}</span></div>
+      <div style="display:flex;gap:3px;margin:5px 0;">
+        <sc-for list="{{ segs }}" as="s" hint-placeholder-count="3"><div class="pa-seg" style="{{ s.style }}"></div></sc-for>
+      </div>
+      <div style="font-size:10.5px;color:#94a3b8;">{{ planNow }}</div>
+    </div>
+    <sc-for list="{{ bubbles }}" as="b" hint-placeholder-count="3">
+      <div class="pa-bubble" style="{{ b.style }}">{{ b.text }}</div>
+    </sc-for>
+    <sc-for list="{{ tags }}" as="g" hint-placeholder-count="4">
+      <div class="pa-tag" style="{{ g.style }}">{{ g.text }}</div>
+    </sc-for>
+  </div>
+  <div class="pa-row" style="margin-top:12px;">
+    <div class="pa-card"><b>@mention is an errand</b>Whoever posts <i>@name</i> on the board walks to a free tile beside that desk, says it for a moment while the listener looks up, then walks back.</div>
+    <div class="pa-card"><b>@all goes to the war-table</b>A broadcast is said at the table. Everyone hears it; nobody leaves their chair.</div>
+    <div class="pa-card"><b>Done means lounge</b>A finished agent leaves the desk and sits at a free table chair, dimmed. New work sends it back to its own desk.</div>
+    <div class="pa-card"><b>Click an agent</b>It turns to face you and the panel filters to it. A second click opens its chat.</div>
+  </div>
+  <div style="margin-top:10px;font-size:11px;color:#6f7890;">Source: swarm/mod/motion.js (actor state machine, errands, lounge) and the exported Pixel Agents layout in swarm/mod/assets/office. This board replays it as a storyboard; the live panel runs the same rules on real swarm state.</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1000,"height":840},"start":{"editor":"int","default":0,"min":0,"max":59,"section":"Playback"}}'>
+const OFFICE = {"furniture":[{"file":"furn-0.png","x":16,"y":48,"w":48,"h":32,"zY":80},{"file":"furn-1.png","x":32,"y":48,"w":16,"h":32,"zY":80.5},{"file":"furn-2.png","x":32,"y":64,"w":16,"h":32,"zY":97},{"file":"furn-3.png","x":256,"y":48,"w":48,"h":32,"zY":80},{"file":"furn-4.png","x":272,"y":48,"w":16,"h":32,"zY":80.5},{"file":"furn-5.png","x":272,"y":64,"w":16,"h":32,"zY":97},{"file":"furn-6.png","x":16,"y":128,"w":48,"h":32,"zY":160},{"file":"furn-7.png","x":32,"y":128,"w":16,"h":32,"zY":160.5},{"file":"furn-8.png","x":32,"y":144,"w":16,"h":32,"zY":177},{"file":"furn-9.png","x":256,"y":128,"w":48,"h":32,"zY":160},{"file":"furn-10.png","x":272,"y":128,"w":16,"h":32,"zY":160.5},{"file":"furn-11.png","x":272,"y":144,"w":16,"h":32,"zY":177},{"file":"furn-12.png","x":128,"y":64,"w":32,"h":32,"zY":96},{"file":"furn-13.png","x":160,"y":64,"w":32,"h":32,"zY":96},{"file":"furn-14.png","x":144,"y":96,"w":16,"h":16,"zY":113},{"file":"furn-15.png","x":160,"y":96,"w":16,"h":16,"zY":113},{"file":"furn-16.png","x":144,"y":48,"w":16,"h":16,"zY":64},{"file":"furn-17.png","x":160,"y":48,"w":16,"h":16,"zY":64},{"file":"furn-18.png","x":112,"y":64,"w":16,"h":16,"zY":80},{"file":"furn-19.png","x":192,"y":64,"w":16,"h":16,"zY":80},{"file":"furn-20.png","x":144,"y":64,"w":16,"h":16,"zY":96.5},{"file":"furn-21.png","x":64,"y":32,"w":16,"h":32,"zY":64},{"file":"furn-22.png","x":64,"y":80,"w":16,"h":16,"zY":96},{"file":"furn-23.png","x":240,"y":32,"w":16,"h":32,"zY":64},{"file":"furn-24.png","x":240,"y":80,"w":16,"h":16,"zY":96},{"file":"furn-25.png","x":64,"y":128,"w":16,"h":32,"zY":160},{"file":"furn-26.png","x":64,"y":160,"w":16,"h":16,"zY":176},{"file":"furn-27.png","x":240,"y":128,"w":16,"h":32,"zY":160},{"file":"furn-28.png","x":224,"y":160,"w":16,"h":32,"zY":192},{"file":"furn-29.png","x":80,"y":32,"w":16,"h":32,"zY":64},{"file":"furn-30.png","x":224,"y":32,"w":16,"h":32,"zY":64},{"file":"furn-31.png","x":180,"y":66,"w":10,"h":12,"zY":96.5},{"file":"furn-32.png","x":51,"y":58,"w":10,"h":12,"zY":80.5},{"file":"furn-33.png","x":291,"y":58,"w":10,"h":12,"zY":80.5},{"file":"furn-34.png","x":51,"y":138,"w":10,"h":12,"zY":160.5},{"file":"furn-35.png","x":291,"y":138,"w":10,"h":12,"zY":160.5}],"blocked":[[0,0],[1,0],[2,0],[3,0],[4,0],[5,0],[6,0],[7,0],[8,0],[9,0],[10,0],[11,0],[12,0],[13,0],[14,0],[15,0],[16,0],[17,0],[18,0],[19,0],[0,1],[1,1],[2,1],[3,1],[4,1],[5,1],[6,1],[7,1],[8,1],[9,1],[10,1],[11,1],[12,1],[13,1],[14,1],[15,1],[16,1],[17,1],[18,1],[19,1],[4,3],[5,3],[9,3],[10,3],[14,3],[15,3],[1,4],[2,4],[3,4],[7,4],[8,4],[9,4],[10,4],[11,4],[12,4],[16,4],[17,4],[18,4],[2,5],[4,5],[8,5],[9,5],[10,5],[11,5],[15,5],[17,5],[9,6],[10,6],[1,9],[2,9],[3,9],[4,9],[15,9],[16,9],[17,9],[18,9],[2,10],[4,10],[17,10],[14,11]]};
+const COLS = 20, ROWS = 12, T = 16, K = 3;
+const key = (c, r) => c + "," + r;
+const BLOCK = new Set(OFFICE.blocked.map((p) => key(p[0], p[1])));
+for (let c = 0; c < COLS; c++) for (let r = 0; r < 2; r++) BLOCK.add(key(c, r));
+const SEATS = { coordinator: [2, 5, "u"], a: [17, 5, "u"], b: [2, 10, "u"], rev: [17, 10, "u"] };
+const SPOT = { coordinator: [2, 6], a: [17, 6], b: [2, 11], rev: [17, 11] };
+const TABLE = [9, 7, "u"], DOOR = [9, 11];
+const LOUNGE = [[12, 4, "l"], [7, 4, "r"], [10, 3, "d"], [9, 3, "d"]];
+const WALK = [0, 1, 2, 1], TYPE = [3, 4];
+const NAMES = { coordinator: "Coordinator", a: "builder-a", b: "builder-b", rev: "reviewer" };
+const CHAR = { coordinator: 0, a: 1, b: 2, rev: 3 };
+
+function bfs(from, to, own) {
+  const q = [from], prev = { [key(from[0], from[1])]: null };
+  const ok = (c, r) => c >= 0 && c < COLS && r >= 0 && r < ROWS && (!BLOCK.has(key(c, r)) || (own && own[0] === c && own[1] === r));
+  while (q.length) {
+    const cur = q.shift();
+    if (cur[0] === to[0] && cur[1] === to[1]) break;
+    for (const d of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const n = [cur[0] + d[0], cur[1] + d[1]];
+      if (ok(n[0], n[1]) && !(key(n[0], n[1]) in prev)) { prev[key(n[0], n[1])] = cur; q.push(n); }
+    }
+  }
+  if (!(key(to[0], to[1]) in prev)) return [];
+  const out = [];
+  for (let c = to; c; c = prev[key(c[0], c[1])]) out.unshift(c);
+  return out.slice(1);
+}
+
+// The storyboard: [time s, actor, commands]. go = walk (to, facing, sit when arriving), say = bubble, wait, type = typing on/off, done = dim
+const SCRIPT = [
+  [0, "coordinator", [{ type: 1 }, { say: "swarm_plan: 3 slices", s: 3.2 }]],
+  [4, "a", [{ appear: DOOR }, { go: SEATS.a }, { type: 1 }, { say: "ready", s: 1.6 }]],
+  [4.2, "coordinator", [{ say: "swarm_add builder-a", s: 2.2 }]],
+  [6, "b", [{ appear: DOOR }, { go: SEATS.b }, { type: 1 }, { say: "ready", s: 1.6 }]],
+  [8, "rev", [{ appear: DOOR }, { go: SEATS.rev }, { type: 1 }, { say: "ready", s: 1.6 }]],
+  [11, "coordinator", [{ go: TABLE, noSit: 1 }, { say: "@all brief: own your paths", s: 2.8 }, { go: SEATS.coordinator }, { type: 1 }]],
+  [16, "a", [{ say: "working: parser.ts", s: 2.4 }]],
+  [16.6, "b", [{ say: "working: store.ts", s: 2.4 }]],
+  [17.2, "rev", [{ say: "reading the plan", s: 2.4 }]],
+  [21, "b", [{ say: "! needs permission", s: 3.2, warn: 1 }]],
+  [21.8, "coordinator", [{ go: SPOT.b, noSit: 1, dir: "u" }, { say: "@builder-b allow once", s: 2.6 }, { go: SEATS.coordinator }, { type: 1 }]],
+  [25.6, "b", [{ say: "thanks, continuing", s: 2 }]],
+  [28, "a", [{ go: SPOT.coordinator, noSit: 1, dir: "u" }, { say: "@coordinator DONE: parser.ts", s: 2.8 }, { go: LOUNGE[0] }, { done: 1 }]],
+  [28.4, "coordinator", [{ wait: 3.2 }, { say: "queued for review", s: 2 }]],
+  [33, "rev", [{ go: SPOT.b, noSit: 1, dir: "u" }, { say: "@builder-b fix: null check", s: 2.8 }, { go: SEATS.rev }, { type: 1 }]],
+  [37.5, "b", [{ say: "fixed, DONE", s: 1.8 }, { go: SPOT.coordinator, noSit: 1, dir: "u" }, { say: "@coordinator DONE: store.ts", s: 2.6 }, { go: LOUNGE[1] }, { done: 1 }]],
+  [44, "coordinator", [{ go: TABLE, noSit: 1 }, { say: "merge a, merge b: 3 of 3", s: 3 }, { go: SEATS.coordinator }, { type: 1 }]],
+  [48, "rev", [{ say: "signed off", s: 2 }, { go: LOUNGE[2] }, { done: 1 }]],
+  [53, "coordinator", [{ say: "Everyone is done: stop and clean up", s: 3.5 }, { go: LOUNGE[3] }, { done: 1 }]],
+];
+const PHASES = [
+  [0, "1 · Plan", "The coordinator splits the goal into slices and writes the plan on the board (swarm_plan)."],
+  [4, "2 · Spawn", "Workers come in through the door and take their desks: two builders and a reviewer on another model."],
+  [11, "3 · Brief", "An @all post is said at the war-table. Nobody leaves their chair."],
+  [16, "4 · Work", "Idle agents cost nothing; working agents type and post progress."],
+  [21, "5 · Ask", "A blocked worker raises a card. The coordinator walks over, answers, and goes back."],
+  [28, "6 · Hand in", "A DONE post to @coordinator walks over with the touched files, then the builder takes a lounge chair."],
+  [33, "7 · Review", "The reviewer walks to the builder with a finding. The builder fixes it and hands in."],
+  [44, "8 · Merge", "The coordinator merges one branch at a time and ticks the plan."],
+  [53, "9 · Wrap-up", "Everyone is done. One button stops the team; clean worktrees are removed."],
+];
+const LOOP = 60;
+const START = 0;
+
+class Component extends DCLogic {
+  constructor(props) {
+    super(props); this.state = { n: 0, playing: true }; this.reset();
+    const s0 = Number((props && props.start) || START);
+    for (let i = 0; i < s0 * 20; i++) this.step(0.05);
+  }
+  reset() {
+    this.t = 0; this.fired = 0;
+    this.actors = {};
+    for (const id of Object.keys(NAMES)) {
+      const s = SEATS[id];
+      this.actors[id] = { id, col: s[0], row: s[1], x: s[0] * T + 8, y: s[1] * T + 8, dir: s[2], mode: "hidden", q: [], cur: null, path: [], prog: 0, bubble: null, done: false, typing: false, fr: 0, ft: 0, wait: 0 };
+    }
+    this.actors.coordinator.mode = "sit";
+    this.planDone = 0;
+  }
+  componentDidMount() {
+    this.timer = setInterval(() => { if (this.state.playing) { this.step(0.05); this.setState({ n: this.state.n + 1 }); } }, 50);
+  }
+  componentWillUnmount() { clearInterval(this.timer); }
+  step(dt) {
+    this.t += dt;
+    if (this.t >= LOOP) this.reset();
+    while (this.fired < SCRIPT.length && SCRIPT[this.fired][0] <= this.t) {
+      const ev = SCRIPT[this.fired++];
+      this.actors[ev[1]].q.push(...ev[2].map((c) => ({ ...c })));
+    }
+    if (this.t > 30 && this.planDone < 1) this.planDone = 1;
+    if (this.t > 44 && this.planDone < 2) this.planDone = 2;
+    if (this.t > 47 && this.planDone < 3) this.planDone = 3;
+    for (const a of Object.values(this.actors)) this.update(a, dt);
+  }
+  update(a, dt) {
+    if (a.bubble && (a.bubble.left -= dt) <= 0) a.bubble = null;
+    a.ft += dt;
+    if (a.mode === "walk") {
+      if (a.ft > 0.15) { a.ft = 0; a.fr = (a.fr + 1) % 4; }
+      const tgt = a.path[0];
+      if (!tgt) { this.arrive(a); return; }
+      a.prog += dt * 3;
+      const tx = tgt[0] * T + 8, ty = tgt[1] * T + 8, fx = a.col * T + 8, fy = a.row * T + 8;
+      a.dir = tgt[0] > a.col ? "r" : tgt[0] < a.col ? "l" : tgt[1] > a.row ? "d" : "u";
+      const p = Math.min(1, a.prog);
+      a.x = fx + (tx - fx) * p; a.y = fy + (ty - fy) * p;
+      if (a.prog >= 1) { a.col = tgt[0]; a.row = tgt[1]; a.path.shift(); a.prog = 0; if (!a.path.length) this.arrive(a); }
+      return;
+    }
+    if (a.mode === "sit" && a.ft > 0.3) { a.ft = 0; a.fr = (a.fr + 1) % 2; }
+    if (a.wait > 0) { a.wait -= dt; return; }
+    const c = a.q.shift();
+    if (!c) return;
+    if (c.appear) { a.col = c.appear[0]; a.row = c.appear[1]; a.x = a.col * T + 8; a.y = a.row * T + 8; a.mode = "stand"; a.dir = "u"; }
+    else if (c.go) {
+      const own = c.noSit ? null : c.go;
+      const p = bfs([a.col, a.row], [c.go[0], c.go[1]], own);
+      a.arriveCmd = c; a.mode = "walk"; a.path = p; a.prog = 0; a.fr = 0;
+      if (!p.length) this.arrive(a);
+    }
+    else if (c.say) { a.bubble = { text: c.say, left: c.s || 2, warn: c.warn }; a.wait = (c.s || 2) * 0.7; }
+    else if (c.wait) a.wait = c.wait;
+    else if ("type" in c) a.typing = !!c.type;
+    else if (c.done) a.done = true;
+  }
+  arrive(a) {
+    const c = a.arriveCmd || {};
+    a.x = a.col * T + 8; a.y = a.row * T + 8; a.fr = 0;
+    if (c.noSit) { a.mode = "stand"; a.dir = c.dir || (c.go && c.go[2]) || "d"; }
+    else { a.mode = "sit"; a.dir = c.go ? c.go[2] : a.dir; }
+    if (c.noSit && c.go && c.go[2]) a.dir = c.go[2];
+    a.done = c.done || a.done;
+    a.arriveCmd = null;
+  }
+  renderVals() {
+    const sprite = (a) => {
+      let dir = a.dir, f = 1;
+      if (a.mode === "walk") f = WALK[a.fr % 4];
+      else if (a.mode === "sit") f = a.typing && !a.done ? TYPE[a.fr % 2] : 7;
+      return "assets/sprites/c" + CHAR[a.id] + "-" + dir + "-" + f + ".png";
+    };
+    const layers = OFFICE.furniture.map((f) => ({ z: f.zY, src: "assets/office/" + f.file, style: "left:" + f.x * K + "px;top:" + f.y * K + "px;width:" + f.w * K + "px;height:" + f.h * K + "px;" }));
+    const bubbles = [], tags = [];
+    for (const a of Object.values(this.actors)) {
+      if (a.mode === "hidden") continue;
+      const sit = a.mode === "sit" ? 6 : 0;
+      const top = (a.y + sit - 32) * K;
+      layers.push({ z: a.y + 8 + 0.5, src: sprite(a), style: "left:" + (a.x - 8) * K + "px;top:" + top + "px;width:" + 16 * K + "px;height:" + 32 * K + "px;" + (a.done ? "opacity:.72;" : "") });
+      tags.push({ text: NAMES[a.id], style: "left:" + a.x * K + "px;top:" + ((a.y + sit + 4) * K) + "px;" });
+      if (a.bubble) bubbles.push({ text: a.bubble.text, style: "left:" + a.x * K + "px;top:" + (top - 22) + "px;" + (a.bubble.warn ? "background:#fde2c8;border-color:#b45309;color:#7c2d12;" : "") });
+    }
+    layers.sort((x, y) => x.z - y.z);
+    let phase = PHASES[0];
+    for (const p of PHASES) if (this.t >= p[0]) phase = p;
+    const steps = ["parser", "store", "review"];
+    const segs = steps.map((s, i) => ({ style: "background:" + (i < this.planDone ? "#34d399" : i === this.planDone ? "#60a5fa" : "#2a3042") + ";" }));
+    const all = this.planDone >= 3;
+    return {
+      layers, bubbles, tags, segs,
+      phase: phase[1], caption: phase[2],
+      planText: all ? "3 of 3 done" : this.planDone + " of 3 done", planColor: all ? "#34d399" : "#cbd5e1",
+      planNow: all ? "All steps done" : "Now: " + steps[Math.min(this.planDone, 2)],
+      playLabel: this.state.playing ? "Pause" : "Play",
+      toggle: () => this.setState({ playing: !this.state.playing }),
+      restart: () => { this.reset(); this.setState({ n: this.state.n + 1, playing: true }); },
+    };
+  }
+}
+</script>
+</body>
+</html>

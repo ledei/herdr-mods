@@ -1,0 +1,25 @@
+{
+ "v": 3,
+ "attachments": {},
+ "title": "Team office",
+ "pages": [
+  {
+   "id": "team",
+   "name": "Team in the office"
+  }
+ ],
+ "boards": {
+  "Team.dc.html": {
+   "x": 0,
+   "y": 0,
+   "w": 1000,
+   "h": 840,
+   "page": "team",
+   "title": "Team harness: a full run",
+   "is_interactive": true
+  }
+ },
+ "launch": {
+  "view": "canvas"
+ }
+}

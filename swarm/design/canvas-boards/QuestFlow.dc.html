@@ -1,0 +1,451 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Quest: how a run behaves</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0;background:#0b0d14;color:#e6e8ee;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif}
+button{font-family:inherit}
+.q-btn{cursor:pointer;border:1px solid #2f3646;background:#151a26;color:#e6e8ee;border-radius:8px;padding:7px 14px;font-size:12.5px;line-height:1.2}
+.q-btn:hover{background:#1c2232}
+.q-btn:focus-visible,.q-row:focus-visible,.q-log:focus-visible{outline:2px solid #7aa2f7;outline-offset:2px}
+.q-btn[disabled]{opacity:.4;cursor:default}
+.q-card{border:1px solid #232a3a;background:#10141f;border-radius:12px}
+.q-row{cursor:pointer;display:grid;grid-template-columns:210px 1fr 1.5fr 150px;gap:16px;padding:10px 14px;border-top:1px solid #1b2130;font-size:12.5px;line-height:1.45;color:#aab2c5;text-align:left;background:transparent;border-left:3px solid transparent;border-right:0;border-bottom:0;width:100%;color:#aab2c5}
+.q-row:hover{background:#121726}
+.q-log{cursor:pointer;display:flex;gap:10px;align-items:flex-start;width:100%;text-align:left;background:transparent;border:0;border-radius:8px;padding:6px 8px;color:#aab2c5;font-size:12.5px;line-height:1.45}
+.q-log:hover{background:#151a28}
+.q-node{transition:background .15s ease,border-color .15s ease}
+@media (prefers-reduced-motion: reduce){.q-node,.q-btn{transition:none !important}}
+</style>
+</helmet>
+<div style="width:1440px;padding:28px 24px 32px;box-sizing:border-box;">
+
+  <div style="display:flex;align-items:flex-end;gap:16px;margin-bottom:6px;">
+    <div style="font-size:24px;font-weight:700;letter-spacing:-.01em;">Quest: how a run behaves</div>
+    <div style="font-size:13px;color:#8892a8;padding-bottom:4px;">A Guild takes a Quest through seven rooms. Pick an edge case below, then step through it.</div>
+  </div>
+  <div style="font-size:12.5px;color:#8892a8;margin-bottom:18px;max-width:1100px;line-height:1.5;">Each step shows who is working, what the panel shows, and the rule that fired. You are only asked at the Summons, at the Council (once), when something is parked, and at the Hearth.</div>
+
+  <div style="display:flex;gap:20px;align-items:flex-start;">
+
+    <!-- LEFT: rail, narration, log -->
+    <div style="width:820px;flex:none;">
+      <div class="q-card" style="padding:18px 6px 14px;">
+        <div style="display:flex;">
+          <sc-for list="{{ nodes }}" as="n" hint-placeholder-count="7">
+            <div style="width:117px;position:relative;text-align:center;">
+              <div style="{{ n.lineStyle }}"></div>
+              <sc-if value="{{ n.showRound }}" hint-placeholder-val="{{ false }}">
+                <div style="position:absolute;left:0;right:0;top:-14px;font-size:10.5px;font-weight:700;color:#c4a7f5;">{{ n.round }}</div>
+              </sc-if>
+              <div class="q-node" style="{{ n.dotStyle }}">{{ n.num }}</div>
+              <div style="margin-top:8px;font-size:13px;font-weight:700;color:{{ n.nameColor }};">{{ n.name }}</div>
+              <div style="font-size:11px;color:#8892a8;margin-top:1px;">{{ n.room }}</div>
+              <div style="font-size:11px;color:#6b7488;margin-top:1px;padding:0 6px;">{{ n.who }}</div>
+            </div>
+          </sc-for>
+        </div>
+        <div style="display:flex;gap:16px;justify-content:center;margin-top:14px;font-size:11px;color:#8892a8;">
+          <span><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#7aa2f7;margin-right:5px;"></span>now</span>
+          <span><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#3fae7a;margin-right:5px;"></span>visited</span>
+          <span><span style="display:inline-block;width:9px;height:9px;border-radius:50%;border:1px dashed #4a5268;margin-right:5px;"></span>not used here</span>
+          <span><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#f5b86a;margin-right:5px;"></span>waiting for you</span>
+        </div>
+      </div>
+
+      <div class="q-card" style="margin-top:14px;padding:16px 18px;">
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;">
+          <div style="font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#7aa2f7;">{{ cur.stageName }}</div>
+          <div style="font-size:12px;color:#8892a8;">{{ cur.who }}</div>
+          <div style="flex:1;"></div>
+          <div style="font-size:12px;color:#8892a8;">Step {{ cur.n }} of {{ cur.total }}</div>
+        </div>
+        <div style="font-size:15px;line-height:1.5;color:#e6e8ee;min-height:68px;">{{ cur.text }}</div>
+        <div style="display:flex;gap:18px;margin-top:10px;font-size:12px;line-height:1.45;">
+          <div style="flex:1;"><span style="color:#8892a8;">Rule </span><span style="color:#c8cfdf;">{{ cur.rule }}</span></div>
+          <div style="flex:1;"><span style="color:#8892a8;">Panel shows </span><span style="color:{{ cur.pillColor }};font-weight:600;">{{ cur.pill }}</span></div>
+        </div>
+        <div style="display:flex;gap:8px;margin-top:14px;align-items:center;">
+          <button class="q-btn" onClick="{{ prev }}" disabled="{{ atStart }}">Back</button>
+          <button class="q-btn" onClick="{{ toggle }}">{{ playLabel }}</button>
+          <button class="q-btn" onClick="{{ next }}" disabled="{{ atEnd }}">Next step</button>
+          <button class="q-btn" onClick="{{ restart }}">Restart</button>
+          <div style="flex:1;"></div>
+          <div style="font-size:12px;color:#8892a8;">{{ sc.title }}</div>
+        </div>
+      </div>
+
+      <div class="q-card" style="margin-top:14px;padding:10px 8px;">
+        <div style="font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#8892a8;padding:2px 8px 6px;">This edge case, step by step</div>
+        <sc-for list="{{ log }}" as="s" hint-placeholder-count="6">
+          <button class="q-log" onClick="{{ s.pick }}" style="{{ s.style }}">
+            <span style="flex:none;width:20px;height:20px;border-radius:50%;text-align:center;line-height:20px;font-size:11px;font-weight:700;{{ s.badgeStyle }}">{{ s.n }}</span>
+            <span style="flex:none;width:112px;font-weight:600;color:{{ s.nameColor }};">{{ s.stageName }}</span>
+            <span style="flex:1;">{{ s.text }}</span>
+          </button>
+        </sc-for>
+      </div>
+    </div>
+
+    <!-- RIGHT: panel mock -->
+    <div style="width:552px;flex:none;">
+      <div style="font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#8892a8;margin:0 0 8px 2px;">What the Guild panel shows</div>
+      <div class="q-card" style="padding:16px;background:#0e121c;">
+        <div style="display:flex;align-items:center;gap:10px;">
+          <div style="font-size:15px;font-weight:700;">{{ sc.questName }}</div>
+          <div style="font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid #2f3646;color:#aab2c5;">{{ sc.recipe }}</div>
+          <div style="flex:1;"></div>
+          <div style="font-size:11.5px;font-weight:600;color:{{ cur.pillColor }};">{{ cur.pill }}</div>
+        </div>
+        <div style="display:flex;gap:4px;margin:12px 0 14px;">
+          <sc-for list="{{ chips }}" as="c" hint-placeholder-count="7">
+            <div style="{{ c.style }}">{{ c.name }}</div>
+          </sc-for>
+        </div>
+
+        <div style="font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#8892a8;margin-bottom:6px;">Plan</div>
+        <sc-for list="{{ rows }}" as="r" hint-placeholder-count="3">
+          <div style="display:flex;align-items:center;gap:10px;padding:8px 10px;border:1px solid #1f2536;border-radius:8px;margin-bottom:6px;background:#10141f;">
+            <div style="flex:1;font-size:13px;color:#e6e8ee;">{{ r.label }}</div>
+            <div style="{{ r.chipStyle }}">{{ r.verdict }}</div>
+          </div>
+        </sc-for>
+
+        <sc-if value="{{ hasNeeds }}" hint-placeholder-val="{{ true }}">
+          <div style="margin-top:12px;border:1px solid #5a4620;background:#1d1708;border-radius:10px;padding:10px 12px;">
+            <div style="font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#f5b86a;margin-bottom:4px;">Needs you · {{ needsCount }}</div>
+            <sc-for list="{{ needs }}" as="x" hint-placeholder-count="1">
+              <div style="font-size:12.5px;color:#f0dcb4;line-height:1.5;">{{ x.text }}</div>
+            </sc-for>
+          </div>
+        </sc-if>
+
+        <div style="display:flex;gap:8px;margin-top:14px;">
+          <div style="{{ act.done }}">Done</div>
+          <div style="{{ act.send }}">Send back</div>
+          <div style="{{ act.keep }}">Keep going</div>
+        </div>
+        <div style="font-size:11.5px;color:#6b7488;margin-top:8px;line-height:1.45;">{{ actHint }}</div>
+      </div>
+
+      <div style="margin-top:14px;display:flex;gap:10px;">
+        <div class="q-card" style="flex:1;padding:10px 12px;font-size:12px;line-height:1.5;color:#aab2c5;"><b style="color:#e6e8ee;display:block;margin-bottom:2px;">Worker report</b>PASS, ISSUES or BLOCKED, with evidence.</div>
+        <div class="q-card" style="flex:1;padding:10px 12px;font-size:12px;line-height:1.5;color:#aab2c5;"><b style="color:#e6e8ee;display:block;margin-bottom:2px;">Warden verdict</b>VERIFIED, NOT VERIFIED or INCONCLUSIVE. Inconclusive is not a pass.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TABLE -->
+  <div style="margin-top:26px;">
+    <div style="display:flex;align-items:baseline;gap:12px;margin-bottom:8px;">
+      <div style="font-size:16px;font-weight:700;">All edge cases</div>
+      <div style="font-size:12.5px;color:#8892a8;">Click a row to play it above.</div>
+    </div>
+    <div class="q-card" style="overflow:hidden;">
+      <div style="display:grid;grid-template-columns:210px 1fr 1.5fr 150px;gap:16px;padding:9px 14px 9px 17px;font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#8892a8;">
+        <div>Edge case</div><div>What triggers it</div><div>What the Quest does</div><div>Who decides</div>
+      </div>
+      <sc-for list="{{ table }}" as="t" hint-placeholder-count="16">
+        <button class="q-row" onClick="{{ t.pick }}" style="{{ t.style }}">
+          <div><span style="display:block;font-size:10.5px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#6b7488;">{{ t.group }}</span><span style="font-weight:600;color:#e6e8ee;font-size:13px;">{{ t.title }}</span></div>
+          <div>{{ t.trigger }}</div>
+          <div>{{ t.does }}</div>
+          <div style="color:{{ t.whoColor }};font-weight:600;">{{ t.who }}</div>
+        </button>
+      </sc-for>
+    </div>
+  </div>
+</div>
+</x-dc>
+
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":2020},"scenario":{"editor":"int","default":0,"min":0,"max":16,"section":"Start"}}'>
+const STAGES = [
+  { name: "Summons", room: "Reception", who: "You and the Guildmaster" },
+  { name: "Archive", room: "Library", who: "Sages, read-only" },
+  { name: "Council", room: "Meeting room", who: "Guildmaster and sages" },
+  { name: "Forge", room: "Workshop", who: "Smiths, own worktrees" },
+  { name: "Warden's Watch", room: "Review bench", who: "Wardens, other provider" },
+  { name: "Keep", room: "Coordinator's office", who: "Guildmaster" },
+  { name: "Hearth", room: "Lounge", who: "You decide" },
+];
+const LABELS = ["S1 Theme tokens", "S2 Settings toggle", "S3 Save the choice"];
+const W = "", B = "Building", P = "PASS", VF = "VERIFIED", NV = "NOT VERIFIED", IN = "INCONCLUSIVE", PK = "PARKED", M = "MERGED", Q = "QUOTA", WT = "WAITING", UM = "UNMERGED", RD = "READING";
+// step(stage, who, text, rule, verdicts, opts{needs[], pill, tone, round})
+const st = (stage, who, text, rule, v, o) => ({ stage, who, text, rule, v, ...(o || {}) });
+
+const SCENARIOS = [
+  { group: "Recipes", title: "Big feature, happy path", recipe: "Big feature", questName: "Quest: Dark mode", labels: LABELS,
+    trigger: "You send a feature that touches several modules.", does: "All seven rooms. One ask at the Council, parallel smiths, a warden per step, proof at the Keep, your decision at the Hearth.", who: "You, at the end",
+    steps: [
+      st(0, "You and the Guildmaster", "You send: Add a dark mode toggle to Settings. The recipe chip reads Big feature, and you can change it.", "The recipe chip is editable.", [W, W, W], { pill: "Quest started", tone: "blue" }),
+      st(1, "Three sages", "Three sages read the theme, settings and storage code in parallel. Each writes findings with path:line. Nothing is edited.", "The Archive is read-only.", [W, W, W], { pill: "Researching", tone: "blue" }),
+      st(2, "Guildmaster and sages", "Findings become 3 steps, each with an owner, allowed paths and a check command. Two gaps come to you in one round, each with a recommended answer.", "The one ask.", [W, W, W], { needs: ["2 questions, recommended answers ready"], pill: "Waiting for you", tone: "amber" }),
+      st(2, "You", "You tap Go with picks. The done check is written down and fixed. The Quest never asks again.", "The done check is fixed here.", [W, W, W], { pill: "Plan locked", tone: "green" }),
+      st(3, "Three smiths", "Smiths build S1 to S3 in separate worktrees, one commit per step. You can pause or @mention any of them.", "One writer per path.", [B, B, B], { pill: "Building", tone: "blue" }),
+      st(4, "Wardens, another provider", "A warden from another provider checks each step and tries to break it. All three come back VERIFIED.", "The author never judges its own step.", [VF, VF, VF], { pill: "Checking", tone: "blue" }),
+      st(5, "Guildmaster", "The Guildmaster merges one branch at a time, reruns the done check, and builds the proof card. The done check is green.", "Proof first, then merge.", [M, M, M], { needs: ["Proof card is ready"], pill: "Proof ready", tone: "amber" }),
+      st(6, "You", "You read the proof and press Done. The Guildmaster proposes closing, you confirm, the Quest archives and the party sits at the Hearth.", "You decide when it is done.", [M, M, M], { pill: "Done", tone: "green" }),
+    ] },
+  { group: "Recipes", title: "Small feature", recipe: "Small feature", questName: "Quest: Fix the Save button", labels: ["S1 Fix button state", "", ""],
+    trigger: "A one-file fix or a small, clear change.", does: "Skips the Archive and the Council. One smith, one warden, then proof. About 400 lines at most.", who: "You, at the end",
+    steps: [
+      st(0, "You and the Guildmaster", "You send: The Save button stays disabled after editing a name. The recipe is Small feature: one smith, one warden, no meeting.", "The Council runs only if there are gaps.", [W, "", ""], { pill: "Quest started", tone: "blue" }),
+      st(3, "One smith", "One smith fixes it in its own worktree and commits.", "Same rules, fewer rooms.", [B, "", ""], { pill: "Building", tone: "blue" }),
+      st(4, "One warden", "A warden from another provider reruns the repro and the nearby tests. VERIFIED.", "A fresh evaluator, even for small work.", [VF, "", ""], { pill: "Checking", tone: "blue" }),
+      st(5, "Guildmaster", "Merge, rerun the done check, proof card.", "Proof first, then merge.", [M, "", ""], { needs: ["Proof card is ready"], pill: "Proof ready", tone: "amber" }),
+      st(6, "You", "You press Done.", "You decide when it is done.", [M, "", ""], { pill: "Done", tone: "green" }),
+    ] },
+  { group: "Recipes", title: "Research only", recipe: "Research", questName: "Quest: How do we add dark mode?", labels: ["A1 How storage works", "A2 Theming today", "A3 What others do"],
+    trigger: "You ask a how, why or is-it-worth-it question.", does: "Sages read in parallel, a warden checks each citation, the Keep writes one report. Nothing is built or merged.", who: "You, at the end",
+    steps: [
+      st(0, "You and the Guildmaster", "You send a question. The recipe chip reads Research: read-only, the output is a report.", "Nothing is built.", [W, W, W], { pill: "Quest started", tone: "blue" }),
+      st(1, "Three sages", "Each sage takes one angle and writes findings with sources.", "Each load-bearing claim has a source.", [RD, RD, RD], { pill: "Researching", tone: "blue" }),
+      st(4, "Warden", "A warden opens every citation. A2 says something its source does not say.", "Findings need a run or a source that proves them.", [VF, NV, VF], { pill: "A2 failed a check", tone: "amber" }),
+      st(1, "Sage on A2", "A fresh sage rewrites A2 with the right source. The warden checks it again.", "A fresh worker per fix round.", [VF, VF, VF], { round: "Fix round 1", pill: "All verified", tone: "green" }),
+      st(5, "Guildmaster", "The Guildmaster merges the findings into one report. There are no branches to merge.", "One report, not raw dumps.", [VF, VF, VF], { needs: ["Report is ready"], pill: "Report ready", tone: "amber" }),
+      st(6, "You", "You read it and press Done. Nothing can be lost on close.", "You decide when it is done.", [VF, VF, VF], { pill: "Done", tone: "green" }),
+    ] },
+  { group: "Crew limits", title: "A smith hits its quota", recipe: "Big feature", questName: "Quest: Dark mode", labels: LABELS,
+    trigger: "A provider runs out of quota while a smith is working.", does: "The step moves to another provider in the same worktree. If none has quota, it waits at 0 tokens and wakes itself.", who: "The Guildmaster",
+    steps: [
+      st(3, "Smith on S2", "Three smiths are building. The smith on S2 hits its quota.", "Quota is detected, not guessed.", [B, Q, B], { pill: "Quota hit on S2", tone: "amber" }),
+      st(3, "Guildmaster", "S2's worktree and commits stay. The step moves to another provider with a redacted summary and a Continue message.", "Failover keeps the worktree and the tab.", [B, B, B], { pill: "S2 moved to Codex", tone: "blue" }),
+      st(3, "Guildmaster", "If no provider has quota, S2 waits at 0 tokens and the panel shows when it resumes. The other steps carry on.", "Waiting costs nothing.", [P, WT, P], { pill: "S2 waits, resumes 14:20", tone: "amber" }),
+      st(3, "Smith on S2", "The quota resets. S2 wakes by itself and carries on from its last commit.", "Resume from the last commit.", [P, B, P], { pill: "Building", tone: "blue" }),
+      st(4, "Wardens", "Wardens check each step as it lands.", "Evaluators are separate agents.", [VF, VF, VF], { pill: "Checking", tone: "blue" }),
+    ] },
+  { group: "Failures", title: "The warden fails a step twice", recipe: "Big feature", questName: "Quest: Dark mode", labels: LABELS,
+    trigger: "A warden proves a step is broken, and the fix does not hold.", does: "A fresh smith gets each fix round. After 2 rounds the step is parked, and the rest of the Quest goes on.", who: "You, for the parked step",
+    steps: [
+      st(4, "Warden", "The warden runs S2's check: the toggle does not persist after a restart. It posts the failing command and its output.", "A finding counts only when a run shows it.", [VF, NV, VF], { round: "Round 1", pill: "S2 failed a check", tone: "amber" }),
+      st(3, "Fresh smith", "A fresh smith takes S2 with the failure attached. The old smith is not resumed.", "Fresh workers per round.", [VF, B, VF], { round: "Fix round 1", pill: "Fixing S2", tone: "blue" }),
+      st(4, "Warden", "Checked again: still failing, with a different cause.", "The warden reruns the same check.", [VF, NV, VF], { round: "Round 2", pill: "S2 failed again", tone: "amber" }),
+      st(3, "Fresh smith", "A second fresh smith gets the last round, with both failures attached.", "The cap is 2 rounds.", [VF, B, VF], { round: "Fix round 2", pill: "Fixing S2", tone: "blue" }),
+      st(4, "Warden", "Still failing. The cap is reached, so S2 is parked with the evidence from both attempts.", "Stop at the cap, do not spin.", [VF, PK, VF], { needs: ["S2 parked: 2 fix rounds failed"], pill: "S2 parked", tone: "amber" }),
+      st(5, "Guildmaster", "The Quest carries on: S1 and S3 are merged. S2 sits in Needs you with a recommended default: keep the branch, do not merge.", "A parked step never blocks the rest.", [M, PK, M], { needs: ["S2 parked: keep the branch, do not merge?"], pill: "Proof ready, 1 parked", tone: "amber" }),
+    ] },
+  { group: "Failures", title: "The warden cannot check it", recipe: "Big feature", questName: "Quest: Dark mode", labels: LABELS,
+    trigger: "A check needs something the warden does not have, such as a login or a device.", does: "INCONCLUSIVE is not a pass. It goes to Needs you with exactly what could not be checked.", who: "You",
+    steps: [
+      st(4, "Warden", "The warden cannot run S3's check: it needs a signed-in device account.", "Inconclusive is not a pass.", [VF, VF, IN], { pill: "S3 inconclusive", tone: "amber" }),
+      st(5, "Guildmaster", "S3 goes to Needs you with what could not be checked, and two buttons: I checked it, or Rerun.", "Never hide a negative.", [VF, VF, IN], { needs: ["S3: could not verify (needs login). I checked it / Rerun"], pill: "Needs you", tone: "amber" }),
+      st(4, "Fresh warden", "You sign in and tap Rerun. A fresh warden checks again: VERIFIED.", "A fresh evaluator on every rerun.", [VF, VF, VF], { pill: "All verified", tone: "green" }),
+      st(5, "Guildmaster", "Merge, rerun the done check, proof card.", "Proof first, then merge.", [M, M, M], { needs: ["Proof card is ready"], pill: "Proof ready", tone: "amber" }),
+    ] },
+  { group: "Failures", title: "A smith goes quiet", recipe: "Big feature", questName: "Quest: Dark mode", labels: LABELS,
+    trigger: "A smith sends nothing for 10 minutes.", does: "A nudge first. With no answer, a fresh smith resumes from the last commit and the resume note.", who: "The Guildmaster",
+    steps: [
+      st(3, "Heartbeat", "A smith on S2 has sent nothing for 10 minutes. The heartbeat notices.", "Silence is checked, not assumed.", [B, B, B], { pill: "S2 is quiet", tone: "amber" }),
+      st(3, "Guildmaster", "The Guildmaster nudges with an @mention asking for status. No answer after 2 minutes.", "Nudge before replacing.", [B, B, B], { pill: "S2 nudged", tone: "amber" }),
+      st(3, "Fresh smith", "The silent smith is closed. A fresh smith starts from S2's last commit and the resume note. The swap is written to the decision log.", "Work lives in commits and files.", [B, B, B], { pill: "S2 replaced", tone: "blue" }),
+      st(4, "Wardens", "Wardens check as normal.", "Nothing else changes.", [VF, VF, VF], { pill: "Checking", tone: "blue" }),
+    ] },
+  { group: "Failures", title: "A smith loosens the check", recipe: "Big feature", questName: "Quest: Dark mode", labels: LABELS,
+    trigger: "To make a test pass, a smith raises a timeout or skips a test.", does: "A changed gate is not proof. The Guildmaster reruns the original check, it fails, and the step goes to a fresh smith.", who: "The Guildmaster",
+    steps: [
+      st(3, "Smith on S2", "The S2 smith cannot make a test pass, so it raises the timeout in the check script and reports PASS.", "Workers report, they do not judge.", [P, P, P], { pill: "Building", tone: "blue" }),
+      st(4, "Warden", "The warden sees that the diff touches the check itself. A changed gate is not proof.", "Loosening a gate needs the Guildmaster's countersign.", [VF, NV, VF], { pill: "S2 gate changed", tone: "amber" }),
+      st(5, "Guildmaster", "The Guildmaster reruns S2 with the original check. It fails. The gate is locked for the next round.", "The owner wants green, so the root checks.", [VF, NV, VF], { pill: "Original check failed", tone: "amber" }),
+      st(3, "Fresh smith", "A fresh smith fixes the code, not the check.", "Fix the code, not the gate.", [VF, B, VF], { round: "Fix round 1", pill: "Fixing S2", tone: "blue" }),
+      st(4, "Warden", "Checked against the original gate: VERIFIED.", "A fresh check on the real gate.", [VF, VF, VF], { pill: "All verified", tone: "green" }),
+    ] },
+  { group: "Failures", title: "The Guildmaster restarts mid-run", recipe: "Big feature", questName: "Quest: Dark mode", labels: LABELS,
+    trigger: "The Guildmaster's chat compacts, or herdr restarts, while smiths work.", does: "It reads the plan file, the decision log and the resume note. Smiths and wardens are separate chats and keep going.", who: "Nobody, it self-resumes",
+    steps: [
+      st(3, "Smiths", "The Guildmaster's context fills and compacts. Three smiths are mid-step.", "State lives in files, not in a chat.", [B, B, B], { pill: "Building", tone: "blue" }),
+      st(3, "Smiths", "Smiths are their own chats. They are unaffected and keep committing.", "One chat per worker.", [P, B, B], { pill: "Building", tone: "blue" }),
+      st(5, "Guildmaster", "It wakes, reads the plan file, the decision log and the resume note, and sees S1 is done. It does not redo finished steps.", "Read the trail, do not redo it.", [P, B, B], { pill: "Guildmaster resumed", tone: "green" }),
+      st(4, "Wardens", "Warden checks start for S1 as if nothing happened.", "Same flow after a restart.", [VF, B, B], { pill: "Checking S1", tone: "blue" }),
+    ] },
+  { group: "Planning", title: "Two steps want the same file", recipe: "Big feature", questName: "Quest: Dark mode", labels: LABELS,
+    trigger: "The plan check finds S1 and S2 both own settings.ts.", does: "The Council puts them in order, or splits the file first. Two smiths never write the same path at once.", who: "The Guildmaster",
+    steps: [
+      st(2, "Guildmaster", "The plan check finds that S1 and S2 both own settings.ts.", "One writer per path.", [W, W, W], { pill: "Plan check", tone: "amber" }),
+      st(2, "Guildmaster", "The Council puts them in order: S2 waits for S1. The order is written into the plan.", "Serialise, or split the file first.", [W, WT, W], { pill: "Plan locked", tone: "green" }),
+      st(3, "Smiths", "S1 and S3 build in parallel. S2 waits.", "Parallel only across separate paths.", [B, WT, B], { pill: "Building", tone: "blue" }),
+      st(3, "Smith on S2", "S1 commits. S2 starts from S1's commit, not in parallel.", "Build on the verified base.", [P, B, P], { pill: "Building", tone: "blue" }),
+    ] },
+  { group: "Planning", title: "You never answer the ask", recipe: "Big feature", questName: "Quest: Dark mode", labels: LABELS,
+    trigger: "The Council posts its one round of questions and you are away.", does: "The Quest sleeps at 0 tokens. Nothing is built on an unanswered gap. A Needs you badge shows in the sidebar.", who: "You, when you return",
+    steps: [
+      st(2, "Guildmaster", "The Council posts its one round of questions. You are away.", "Nothing builds on unanswered gaps.", [W, W, W], { needs: ["2 questions waiting"], pill: "Waiting for you", tone: "amber" }),
+      st(2, "Guildmaster", "The Quest sleeps at 0 tokens. No smith has started. The sidebar shows a Needs you badge.", "Waiting costs nothing.", [W, W, W], { needs: ["2 questions waiting"], pill: "Asleep, waiting for you", tone: "amber" }),
+      st(2, "You", "An hour later you tap Go with picks. The Quest wakes and moves on.", "Go with picks is always one tap.", [W, W, W], { pill: "Plan locked", tone: "green" }),
+      st(3, "Smiths", "Smiths start.", "Same flow from here.", [B, B, B], { pill: "Building", tone: "blue" }),
+    ] },
+  { group: "Planning", title: "The task is bigger than it looked", recipe: "Small feature, then Big", questName: "Quest: Rename the setting", labels: LABELS,
+    trigger: "A task sounds small but touches 14 files in 3 modules.", does: "The Guildmaster switches the recipe, says so in Decided for you, and lets you undo it. No extra question.", who: "The Guildmaster, you can undo",
+    steps: [
+      st(0, "You and the Guildmaster", "You send a task that sounds small. The recipe chip reads Small feature.", "The recipe chip is editable.", [W, W, W], { pill: "Quest started", tone: "blue" }),
+      st(2, "Guildmaster", "Before planning, the Council re-reads the scope: 14 files in 3 modules. That is a Big feature.", "Check the recipe against the scope.", [W, W, W], { pill: "Re-planning", tone: "amber" }),
+      st(2, "Guildmaster", "It switches the recipe and writes it under Decided for you, with Undo. It adds no question.", "Reversible choices are logged, not asked.", [W, W, W], { pill: "Switched to Big feature", tone: "blue" }),
+      st(3, "Smiths", "Three smiths build.", "Same flow from here.", [B, B, B], { pill: "Building", tone: "blue" }),
+    ] },
+  { group: "Crew limits", title: "More than 5 smiths are needed", recipe: "Big feature", questName: "Quest: Migrate 8 modules", labels: ["S1 to S3 shown", "", ""],
+    trigger: "The plan has 8 independent steps. The cap is 5.", does: "Going over the cap needs your yes. Five smiths sit at desks, the rest stand at the Forge door with name chips and walk in as desks free up.", who: "You, for the cap",
+    steps: [
+      st(2, "Guildmaster", "The Council wants 8 smiths for 8 independent steps. The cap is 5, so it asks.", "Over the cap needs a yes.", [W, "", ""], { needs: ["Raise the cap from 5 to 8?"], pill: "Waiting for you", tone: "amber" }),
+      st(3, "Smiths", "You approve. Five smiths sit at desks. Three stand at the Forge door with name chips.", "Nobody is hidden behind a +N label.", [B, "", ""], { pill: "5 building, 3 waiting", tone: "blue" }),
+      st(3, "Guildmaster", "If memory is low, spawning waits instead of failing. A smith that finishes frees a desk and the next walks in.", "Spawning is guarded by free memory.", [P, "", ""], { pill: "6 building, 2 waiting", tone: "blue" }),
+      st(4, "Wardens", "Wardens check each step as it lands, not all at the end.", "Verify each unit before the next.", [VF, "", ""], { pill: "Checking", tone: "blue" }),
+    ] },
+  { group: "Your decisions", title: "You send it back: a fix", recipe: "Big feature", questName: "Quest: Dark mode", labels: LABELS,
+    trigger: "At the Hearth you spot a bug the checks missed.", does: "Send back goes to the Forge. A fresh smith gets your note, the plan and the last commit. The Quest never closes.", who: "You",
+    steps: [
+      st(6, "You", "You read the proof and see the toggle flickers on launch. You press Send back and type a note.", "You decide, and you can send it back.", [M, M, M], { pill: "Done?", tone: "amber" }),
+      st(3, "Fresh smith", "A fresh smith gets your note, the plan and the last commit.", "A fresh worker per round.", [M, B, M], { round: "Send back 1", pill: "Fixing S2", tone: "blue" }),
+      st(4, "Warden", "A warden from another provider checks the fix: VERIFIED.", "A fresh evaluator.", [M, VF, M], { pill: "Checking", tone: "blue" }),
+      st(5, "Guildmaster", "Merge, and rerun the done check.", "Proof first, then merge.", [M, M, M], { needs: ["Proof card is ready"], pill: "Proof ready", tone: "amber" }),
+      st(6, "You", "Back at the Hearth. The Quest was never closed.", "You decide when it is done.", [M, M, M], { pill: "Done?", tone: "amber" }),
+    ] },
+  { group: "Your decisions", title: "You send it back: new scope", recipe: "Big feature", questName: "Quest: Dark mode", labels: [...LABELS, "S4 Onboarding toggle"],
+    trigger: "At the Hearth you add: also put it on the onboarding screen.", does: "New scope goes to the Council. The plan gets a step, only new gaps are asked, and the done check changes only with your yes.", who: "You",
+    steps: [
+      st(6, "You", "You press Send back and write: also add it to the onboarding screen.", "New scope goes to the Council.", [M, M, M, W], { pill: "Done?", tone: "amber" }),
+      st(2, "Guildmaster", "The plan gets a step S4. Only questions about the new step are asked, once.", "One ask per round.", [M, M, M, W], { needs: ["1 question about S4"], pill: "Waiting for you", tone: "amber" }),
+      st(2, "You", "The done check changes. You approve it, and the old one is kept in the log.", "The done check changes only with your yes.", [M, M, M, W], { pill: "Plan updated", tone: "green" }),
+      st(3, "Smith", "Only S4 is built. S1 to S3 are left alone.", "Do not touch finished work.", [M, M, M, B], { round: "Scope round", pill: "Building S4", tone: "blue" }),
+      st(4, "Warden", "The warden also reruns S1 to S3's checks, because S4 touched shared files.", "Re-check what shared files can break.", [VF, VF, VF, VF], { pill: "Checking", tone: "blue" }),
+      st(5, "Guildmaster", "Merge, rerun the done check, proof card.", "Proof first, then merge.", [M, M, M, M], { needs: ["Proof card is ready"], pill: "Proof ready", tone: "amber" }),
+    ] },
+  { group: "Your decisions", title: "You close with unmerged work", recipe: "Big feature", questName: "Quest: Dark mode", labels: LABELS,
+    trigger: "You press Close while one branch has commits that are not merged.", does: "A confirm lists the branch and commits. Default is Merge first. Nothing is discarded silently.", who: "You",
+    steps: [
+      st(6, "You", "You press Close. S3's branch has 2 commits that are not merged.", "Closing checks for unmerged work.", [M, M, UM], { pill: "Done?", tone: "amber" }),
+      st(6, "Guild panel", "A confirm lists the branch and its commits. Default is Merge first. The other choices are Keep the branch, tagged as a backup, or Discard.", "Never discard silently.", [M, M, UM], { needs: ["Close: S3 has 2 unmerged commits. Merge first / Keep / Discard"], pill: "Confirm close", tone: "amber" }),
+      st(5, "Guildmaster", "You pick Merge first. The Guildmaster merges and reruns the done check.", "Proof first, then merge.", [M, M, M], { pill: "Merging", tone: "blue" }),
+      st(6, "Guild panel", "Close runs: workers are closed, worktrees removed, the Quest archived. You can reopen it.", "Archived, never deleted.", [M, M, M], { pill: "Closed", tone: "green" }),
+    ] },
+  { group: "Your decisions", title: "You pick the wrong recipe", recipe: "Research, then Big", questName: "Quest: Dark mode", labels: LABELS,
+    trigger: "You choose Research, then decide you want it built.", does: "Research findings carry over. The recipe changes to Big feature at the Council, and the Quest keeps its history.", who: "You",
+    steps: [
+      st(6, "You", "A research Quest finishes. You read the report and want it built.", "You decide, and you can continue.", [VF, VF, VF], { pill: "Done?", tone: "amber" }),
+      st(2, "Guildmaster", "You press Keep going. The recipe changes to Big feature, and the findings are the starting point for the plan.", "Findings carry over.", [W, W, W], { needs: ["Plan from findings: 2 questions"], pill: "Waiting for you", tone: "amber" }),
+      st(3, "Smiths", "After your one ask, smiths build as usual.", "Same flow from here.", [B, B, B], { pill: "Building", tone: "blue" }),
+    ] },
+];
+
+const TONES = { blue: "#7aa2f7", green: "#3fae7a", amber: "#f5b86a", red: "#f08a8a" };
+const CHIP = {
+  "": ["#6b7488", "#161b28", "#222a3a", "waiting"],
+  Building: ["#9ec1ff", "#12203a", "#24406e", "Building"],
+  READING: ["#9ec1ff", "#12203a", "#24406e", "Reading"],
+  PASS: ["#8fe0b4", "#0f2a1e", "#1f5a3e", "PASS"],
+  VERIFIED: ["#8fe0b4", "#0f2a1e", "#1f5a3e", "VERIFIED"],
+  MERGED: ["#8fe0b4", "#0f2a1e", "#1f5a3e", "MERGED"],
+  "NOT VERIFIED": ["#f4a0a0", "#2c1214", "#6e2a2e", "NOT VERIFIED"],
+  QUOTA: ["#f5b86a", "#2b2008", "#6b5018", "QUOTA HIT"],
+  WAITING: ["#f5b86a", "#2b2008", "#6b5018", "WAITING"],
+  INCONCLUSIVE: ["#f5b86a", "#2b2008", "#6b5018", "INCONCLUSIVE"],
+  PARKED: ["#f5b86a", "#2b2008", "#6b5018", "PARKED"],
+  UNMERGED: ["#f5b86a", "#2b2008", "#6b5018", "UNMERGED"],
+};
+
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    const s = Math.max(0, Math.min(SCENARIOS.length - 1, (props && props.scenario) || 0));
+    this.state = { sid: s, i: 0, playing: false };
+  }
+  componentDidMount() {
+    this.timer = setInterval(() => {
+      if (!this.state.playing) return;
+      const last = SCENARIOS[this.state.sid].steps.length - 1;
+      if (this.state.i >= last) this.setState({ playing: false });
+      else this.setState({ i: this.state.i + 1 });
+    }, 2800);
+  }
+  componentWillUnmount() { clearInterval(this.timer); }
+
+  renderVals() {
+    const { sid, i, playing } = this.state;
+    const sc = SCENARIOS[sid];
+    const step = sc.steps[i];
+    const total = sc.steps.length;
+    const visited = new Set(sc.steps.slice(0, i).map((s) => s.stage));
+    const used = new Set(sc.steps.map((s) => s.stage));
+    used.add(6); // you always decide at the Hearth
+    const needsNow = (step.needs || []);
+    const waiting = needsNow.length > 0;
+
+    const nodes = STAGES.map((g, idx) => {
+      const isNow = idx === step.stage;
+      const isVisited = visited.has(idx) && !isNow;
+      const skipped = !used.has(idx);
+      let bg = "#10141f", bd = "#2f3646", col = "#8892a8", ring = "none", dash = "solid";
+      if (skipped) { bd = "#3a4256"; dash = "dashed"; col = "#4a5268"; bg = "transparent"; }
+      if (isVisited) { bg = "#3fae7a"; bd = "#3fae7a"; col = "#06130c"; }
+      if (isNow) { bg = waiting ? "#f5b86a" : "#7aa2f7"; bd = bg; col = "#0b0d14"; ring = "0 0 0 4px " + (waiting ? "#f5b86a33" : "#7aa2f733"); }
+      const lineOn = idx < STAGES.length - 1 && visited.has(idx) && (visited.has(idx + 1) || idx + 1 === step.stage);
+      const lineSkip = skipped || !used.has(idx + 1);
+      return {
+        name: g.name, room: g.room, who: g.who, num: idx + 1,
+        nameColor: isNow ? "#e6e8ee" : skipped ? "#5a6378" : "#c8cfdf",
+        dotStyle: "margin:0 auto;width:34px;height:34px;border-radius:50%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:700;border:1.5px " + dash + " " + bd + ";background:" + bg + ";color:" + col + ";box-shadow:" + ring + ";",
+        lineStyle: idx < STAGES.length - 1 ? "position:absolute;left:calc(50% + 22px);width:calc(100% - 44px);top:16px;height:0;border-top:2px " + (lineSkip ? "dashed #2f3646" : lineOn ? "solid #3fae7a" : "solid #2a3042") + ";" : "display:none;",
+        showRound: isNow && !!step.round, round: step.round || "",
+      };
+    });
+
+    const labelsAll = sc.labels;
+    const rows = labelsAll.map((label, idx) => ({ label, idx })).filter((r) => r.label).map((r) => {
+      const v = (step.v && step.v[r.idx]) || "";
+      const c = CHIP[v] || CHIP[""];
+      return { label: r.label, verdict: c[3], chipStyle: "font-size:11px;font-weight:700;letter-spacing:.03em;padding:3px 9px;border-radius:999px;color:" + c[0] + ";background:" + c[1] + ";border:1px solid " + c[2] + ";" };
+    });
+
+    const chips = STAGES.map((g, idx) => {
+      const isNow = idx === step.stage;
+      const done = visited.has(idx) && !isNow;
+      const skipped = !used.has(idx);
+      return { name: g.name.replace("Warden's Watch", "Watch"), style: "flex:1;text-align:center;font-size:10.5px;font-weight:600;padding:4px 0;border-radius:6px;white-space:nowrap;overflow:hidden;" + (isNow ? "background:" + (waiting ? "#f5b86a" : "#7aa2f7") + ";color:#0b0d14;" : done ? "background:#12281d;color:#8fe0b4;" : skipped ? "background:transparent;color:#4a5268;border:1px dashed #2a3042;" : "background:#161b28;color:#6b7488;") };
+    });
+
+    const atHearth = step.stage === 6;
+    const hasDone = atHearth;
+    const btn = (on, primary) => "flex:1;text-align:center;font-size:13px;font-weight:600;padding:9px 0;border-radius:8px;" + (on ? (primary ? "background:#3fae7a;color:#06130c;border:1px solid #3fae7a;" : "background:#151a26;color:#e6e8ee;border:1px solid #2f3646;") : "background:#0f131d;color:#4a5268;border:1px solid #1b2130;");
+    const act = { done: btn(hasDone, true), send: btn(hasDone, false), keep: btn(hasDone, false) };
+    const actHint = atHearth ? "You decide here: Done, Send back or Keep going." : "Done, Send back and Keep going unlock at the Hearth. Until then the Quest runs by itself.";
+
+    const pick = (n) => () => this.setState({ sid: n, i: 0, playing: false });
+    const table = SCENARIOS.map((s, n) => ({
+      group: s.group, title: s.title, trigger: s.trigger, does: s.does, who: s.who,
+      whoColor: /^You/.test(s.who) ? "#f5b86a" : "#8fe0b4",
+      pick: pick(n),
+      style: n === sid ? "background:#131a2c;border-left:3px solid #7aa2f7;" : "",
+    }));
+
+    const log = sc.steps.map((s, n) => ({
+      n: n + 1, stageName: STAGES[s.stage].name, text: s.text,
+      nameColor: n === i ? "#e6e8ee" : n < i ? "#8fe0b4" : "#8892a8",
+      style: n === i ? "background:#151d33;color:#e6e8ee;" : n < i ? "color:#8892a8;" : "",
+      badgeStyle: n === i ? "background:#7aa2f7;color:#0b0d14;" : n < i ? "background:#12281d;color:#8fe0b4;" : "background:#161b28;color:#6b7488;",
+      pick: () => this.setState({ i: n, playing: false }),
+    }));
+
+    return {
+      nodes, rows, chips, table, log, act, actHint,
+      sc: { title: sc.title, recipe: sc.recipe, questName: sc.questName },
+      cur: {
+        stageName: STAGES[step.stage].name + " · " + STAGES[step.stage].room, who: step.who, n: i + 1, total,
+        text: step.text, rule: step.rule, pill: step.pill || "", pillColor: TONES[step.tone] || "#8892a8",
+      },
+      hasNeeds: waiting, needsCount: needsNow.length, needs: needsNow.map((t) => ({ text: t })),
+      atStart: i === 0, atEnd: i >= total - 1,
+      playLabel: playing ? "Pause" : "Play",
+      prev: () => this.setState({ i: Math.max(0, i - 1), playing: false }),
+      next: () => this.setState({ i: Math.min(total - 1, i + 1), playing: false }),
+      toggle: () => this.setState({ playing: !playing, i: playing ? i : (i >= total - 1 ? 0 : i) }),
+      restart: () => this.setState({ i: 0, playing: true }),
+    };
+  }
+}
+</script>
+</body>
+</html>
