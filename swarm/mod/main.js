@@ -207,7 +207,7 @@ export default class SwarmStudio extends View {
   sendBoardPost(cx) {
     const raw = this.composerInput.value().trim();
     const st = buildStudioViewState(this.snapshot, this.uiOpts());
-    if (!raw || st.empty || st.readOnly) return;
+    if (!raw || st.empty || !st.canPost) return;
     const prefix = this.composerTarget && this.composerTarget !== "all" && !raw.includes(`@${this.composerTarget}`)
       ? `@${this.composerTarget} `
       : this.composerTarget === "all" && !/@[a-z0-9]/i.test(raw)
@@ -215,7 +215,7 @@ export default class SwarmStudio extends View {
         : "";
     const text = `${prefix}${raw}`;
     this.composerInput.set_value("");
-    this.runSwarmCall("swarm_post", { swarm_id: st.swarmId, from: "coordinator", text }, "Post", cx);
+    this.runSwarmCall("swarm_post", { swarm_id: st.swarmId, from: st.readOnly ? "user" : "coordinator", text }, "Post", cx);
   }
 
   submitSpawn(cx) {
@@ -657,7 +657,7 @@ export default class SwarmStudio extends View {
               .child(div().text_size(10).text_color(p.dim).child(post.age)))
             .child(div().text_size(11.5).text_color(p.fg).child(post.summary));
         })
-      : [div().w_full().py(24).flex().justify_center().text_size(12).text_color(p.muted).child(st.readOnly ? "This is Antigravity's own /swarm, shown read-only: it has no board to chat on. Start a swarm with /team in a chat to message agents here." : "No board posts yet. Mention @worker below or spawn a bay.")];
+      : [div().w_full().py(24).flex().justify_center().text_size(12).text_color(p.muted).child("No board posts yet. Mention @worker below or spawn a bay.")];
 
     return v_flex().id("swarm-board-feed").flex_1().min_h(0).w_full().p(8).gap(6)
       .overflow_y_scrollbar().track_scroll(this.feedScroll)
@@ -665,7 +665,7 @@ export default class SwarmStudio extends View {
   }
 
   renderComposer(st, p) {
-    if (st.readOnly) return null;
+    if (!st.canPost) return null;
     const targets = ["all", ...st.workers.map((w) => w.name)];
     const curTarget = targets.includes(this.composerTarget) ? this.composerTarget : "all";
     const cycleTarget = (cx) => {

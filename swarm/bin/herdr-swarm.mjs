@@ -27,6 +27,7 @@ import {
   readJson,
   readMembers,
   readNativeAgySwarms,
+  postNativeAgyBoard,
   readPlan,
   readPosts,
   resolveSwitchTargets,
@@ -695,6 +696,12 @@ export function createServer({
   }
 
   async function runSwarmPost(args) {
+    if (String(args.swarm_id || '').startsWith('agy:')) {
+      const text = String(args.text || '').trim();
+      if (!text) throw new Error('swarm_post requires `text`');
+      const entry = postNativeAgyBoard({ swarmId: args.swarm_id, text, from: 'user' });
+      return { ok: true, seq: entry.seq, native: true };
+    }
     const swarmId = assertValidSwarmId(args.swarm_id);
     const from = stripAt(args.from);
     if (!from) throw new Error('swarm_post requires non-empty `from`');

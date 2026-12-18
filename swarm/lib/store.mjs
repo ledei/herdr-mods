@@ -289,12 +289,14 @@ export function readNativeAgySwarms({ brainDir = path.join(os.homedir(), '.gemin
           try {
             const p = JSON.parse(line);
             seq += 1;
+            const text = String(p.text || p.body || p.message || '');
+            const when = p.time ? Date.parse(String(p.time).replace(' ', 'T')) : NaN;
             boardPosts.push({
               seq: Number(p.seq || seq),
-              ts: p.ts || p.timestamp || stat.mtimeMs,
-              from: p.from || p.sender || 'coordinator',
-              to: Array.isArray(p.to) ? p.to : [],
-              text: String(p.text || p.body || p.message || ''),
+              ts: p.ts || p.timestamp || (Number.isFinite(when) ? when : stat.mtimeMs),
+              from: p.from || p.sender || p.agent || 'coordinator',
+              to: Array.isArray(p.to) ? p.to : [...new Set([...text.matchAll(/(?:^|\s)@([a-z0-9][a-z0-9_-]*)/gi)].map((m) => m[1].toLowerCase()))],
+              text,
               channel: p.channel || 'general',
               kind: p.kind || 'message',
             });
@@ -323,6 +325,7 @@ export function readNativeAgySwarms({ brainDir = path.join(os.homedir(), '.gemin
       swarmId: `agy:${ent.name.slice(0, 12)}`,
       source: 'agy-native',
       readOnly: true,
+      canPost: true,
       title: overview.title || `Native agy swarm (${ent.name.slice(0, 8)})`,
       goal: overview.goal || null,
       cwd: overview.cwd || null,
@@ -564,4 +567,29 @@ export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordina
     unaddressedSeqs,
     unreadMentions,
   };
+}
+
+/**
+ * Appends a message to a native Antigravity swarm's board (`swarmId` is `agy:<first 12 chars of its folder>`).
+ * agy's own supervisor reads that board and wakes members it mentions, so this is how the panel chats to it.
+ */
+export function postNativeAgyBoard({ swarmId, text, from = 'user', brainDir = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain') }) {
+  const prefix = String(swarmId).replace(/^agy:/, '');
+  if (!/^[0-9a-f-]{4,}$/i.test(prefix)) throw new Error(`Bad native swarm id "${swarmId}"`);
+  const dir = fs.readdirSync(brainDir).find((n) => n.startsWith(prefix));
+  if (!dir) throw new Error(`No native swarm "${swarmId}"`);
+  const file = path.join(brainDir, dir, '.system_generated', 'swarm', 'board.jsonl');
+  let raw = '';
+  try { raw = fs.readFileSync(file, 'utf8'); } catch {}
+  let seq = 0;
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue;
+    try { seq = Math.max(seq, Number(JSON.parse(line).seq) || 0); } catch {}
+  }
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const time = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  const entry = { seq: seq + 1, agent: from, text: String(text), time, kind: 'message', request_id: crypto.randomUUID() };
+  fs.appendFileSync(file, `${raw && !raw.endsWith('\n') ? '\n' : ''}${JSON.stringify(entry)}\n`);
+  return entry;
 }

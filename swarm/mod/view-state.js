@@ -456,6 +456,7 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
     goal: selected.plan?.goal || null,
     cwd: selected.plan?.cwd || null,
     readOnly: Boolean(selected.readOnly),
+    canPost: !selected.readOnly || Boolean(selected.canPost),
     source: selected.source || "herdr-swarm",
     swarms,
     availableProviders,
