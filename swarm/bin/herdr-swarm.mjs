@@ -1320,18 +1320,18 @@ export function createServer({
     // No "newest active swarm anywhere" fallback when the panel knows where it is, or every chat would show the same swarm.
     const scoped = Boolean(args.terminal || args.cwd);
     if (!chosenId && args.terminal) {
-      const term = String(args.terminal);
+      const mine = new Set(String(args.terminal).split(',').filter(Boolean));
       const hit = herdrSwarms.find((s) => {
         const plan = readPlan(appHome, s.swarmId);
         const mem = readMembers(appHome, s.swarmId);
-        return plan?.coordinator?.terminal === term || mem?.coordinator?.terminal === term || Object.values(mem?.members ?? {}).some((m) => m?.terminal === term);
+        return [plan?.coordinator?.terminal, mem?.coordinator?.terminal, ...Object.values(mem?.members ?? {}).map((m) => m?.terminal)].some((t) => t && mine.has(t));
       });
       chosenId = hit?.swarmId ?? null;
     }
     if (!chosenId && args.cwd) {
+      // The chat's folder lies inside the swarm's folder (never the other way round, or a chat in ~ would match everything).
       const resolvedCwd = path.resolve(String(args.cwd));
-      const inside = (a, b) => a === b || a.startsWith(b + path.sep);
-      const matches = allSwarms.filter((s) => s.cwd && (inside(resolvedCwd, path.resolve(s.cwd)) || inside(path.resolve(s.cwd), resolvedCwd)));
+      const matches = allSwarms.filter((s) => s.cwd && path.resolve(s.cwd) !== os.homedir() && (resolvedCwd === path.resolve(s.cwd) || resolvedCwd.startsWith(path.resolve(s.cwd) + path.sep)));
       chosenId = (matches.find((s) => s.activeCount > 0) ?? matches[0])?.swarmId ?? null;
     }
     if (!chosenId && !scoped) {

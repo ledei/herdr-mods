@@ -243,7 +243,8 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     export const checking = () => false;
     export const closeOverlay = () => {};
     export const exec = async (cmd, args) => { globalThis.__testExecCalls.push([cmd, args]); return { code: 0, stdout: '{"ok":true}', stderr: "" }; };
-    export const focused = () => ({ terminal: "t1" });
+    export const focused = () => ({ terminal: "t1", tab: "tb1" });
+    export const agents = () => [{ address: "t1", tab: "tb1" }];
     export const nextCommand = () => null;
     export const notify = () => {};
     export const openOverlay = (o) => { globalThis.__testOverlays.push(o); return "ov-1"; };

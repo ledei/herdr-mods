@@ -3,7 +3,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import {
-  appHome, checking, closeOverlay, exec, focused, nextCommand,
+  agents, appHome, checking, closeOverlay, exec, focused, nextCommand,
   notify, openOverlay, run, shared, spaces, terminals, theme,
 } from "herdr";
 import {
@@ -145,11 +145,17 @@ export default class SwarmStudio extends View {
     this.refresh(cx);
   }
 
-  /** The chat this panel is beside: its focused terminal and folder. The swarm shown follows it. */
+  /** The chat this panel is beside: every terminal in the focused tab, and the folder it works in. */
   context() {
-    let terminal = null;
-    try { terminal = focused()?.terminal || null; } catch {}
-    return { terminal, cwd: activeSpaceCwd() };
+    let terminals_ = [];
+    let cwd = null;
+    try {
+      const f = focused();
+      terminals_ = (agents() ?? []).filter((a) => a.tab === f?.tab).map((a) => a.address);
+      const mine = (terminals() ?? []).find((t) => terminals_.includes(t.address));
+      cwd = mine?.cwd || f?.cwd || null;
+    } catch {}
+    return { terminal: terminals_.length ? terminals_.join(",") : null, cwd };
   }
 
   /** The person picked a swarm: it stays for this chat only, not for every chat. */
