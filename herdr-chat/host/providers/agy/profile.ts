@@ -138,6 +138,8 @@ export const AGY_PROFILE: AcpProfile = {
   sessionFiles: (ids) => new Map(ids.map((id) => [id, agySessionPath(id)])),
   sessionIdOf: agySessionIdOf,
   tuiArgs: (id) => ["--conversation", id],
+  // Remote Control runs only in agy's interactive TUI (`agy --help`: --remote-control; its changelog: `/remote-control`).
+  tuiCommands: [{ name: "remote-control", description: "Control this session from the web or phone (Remote Control)" }],
   defaults: () => readAgyUserSettings(),
   skills: (cwd) => readAgySkills(cwd),
 };

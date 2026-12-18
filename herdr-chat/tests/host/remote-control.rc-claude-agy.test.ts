@@ -1,0 +1,22 @@
+// Remote Control is interactive-only in Claude Code and Antigravity, so the chat offers it through their TUI.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { builtins } from "../../host/commands.ts";
+import { AcpAdapter } from "../../host/providers/acp/adapter.ts";
+import { AGY_PROFILE } from "../../host/providers/agy/profile.ts";
+
+const ctxOf = (a: any) => ({
+  name: a.name,
+  capabilities: a.capabilities,
+  utility: () => null,
+  tuiCommands: a.tuiCommands(),
+  tuiInput: (n: string) => a.tuiInput?.(n) ?? null,
+});
+
+test("agy lists /remote-control as a TUI command that types /remote-control", () => {
+  const a = new AcpAdapter({ cwd: process.cwd(), command: "agy" } as any, AGY_PROFILE);
+  assert.deepEqual(a.tuiCommands().map((c) => c.name), ["remote-control"]);
+  const cmd = builtins(ctxOf(a)).find((c) => c.name === "remote-control");
+  assert.ok(cmd, "in the slash menu");
+  assert.equal((cmd as any).input, "/remote-control");
+});

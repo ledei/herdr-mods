@@ -61,6 +61,8 @@ export type AcpProfile = {
   sessionIdOf(ref: string): string;
   /** The agent's TUI on a session: its arguments after the command (`/tui`). */
   tuiArgs(id: string): string[];
+  /** The agent's commands that exist only in its terminal UI (picked, the chat opens the TUI and types `/<name>`). */
+  tuiCommands?: { name: string; description: string }[];
   /** The person's own defaults the agent's ACP mode doesn't apply itself, applied to a new session. */
   defaults?(): { model?: string; agentMode?: string };
   /** What the agent says about a tool call in its own `_meta` (its name for the tool, a declined call). */
@@ -762,6 +764,10 @@ export class AcpAdapter implements ProviderAdapter {
     const win = this.contextWindow;
     const percent = used !== null && win !== null && win > 0 ? Math.min(100, (used / win) * 100) : null;
     return { contextTokens: used, contextWindow: win, percent, cost: this.profile.cost ? this.cost : null };
+  }
+
+  tuiCommands(): { name: string; description: string }[] {
+    return this.profile.tuiCommands ?? [];
   }
 
   tuiCommand(session: string): string[] {
