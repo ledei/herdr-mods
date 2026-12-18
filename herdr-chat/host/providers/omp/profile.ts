@@ -21,4 +21,10 @@ export const OMP_PROFILE: AcpProfile = {
   sessionFiles: ompSessionPaths,
   sessionIdOf: ompSessionIdOf,
   tuiArgs: (id) => ["--resume", id],
+  // OMP has no /rc; its same-session browser or phone control is /collab.
+  tuiCommands: [
+    { name: "rc", description: "Control this session from the web or phone (OMP /collab)" },
+    { name: "remote-control", description: "Control this session from the web or phone (OMP /collab)" },
+  ],
+  tuiInput: (name) => (name === "rc" || name === "remote-control" ? "/collab" : null),
 };
