@@ -141,6 +141,7 @@ export function assignBays(selected) {
     status: coordStatus,
     statusColor: STATUS_COLORS[coordStatus],
     terminal: coordTerminal,
+    conversationId: plan.coordinator?.conversationId || null,
     chatId: null,
     workspace: "inherit",
     bay: STUDIO_BAYS.coordinator,
@@ -206,6 +207,7 @@ export function assignBays(selected) {
       status: st,
       statusColor: STATUS_COLORS[st] ?? STATUS_COLORS.waiting,
       terminal: w.terminal || null,
+      conversationId: w.conversationId || null,
       chatId: w.chatId || null,
       workspace: w.workspace || "worktree",
       cwd: w.cwd || null,
@@ -419,7 +421,7 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
   const focused = focusedNode ? {
     ...focusedNode,
     fallbackProvider,
-    canFocusChat: Boolean(focusedNode.terminal),
+    canFocusChat: Boolean(focusedNode.terminal || (selected.readOnly && focusedNode.conversationId)),
     canSwitch: Boolean(!selected.readOnly && !focusedNode.isCoordinator && fallbackProvider),
     canKill: Boolean(!selected.readOnly && !focusedNode.isCoordinator),
   } : null;

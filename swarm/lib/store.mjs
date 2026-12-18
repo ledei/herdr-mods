@@ -307,15 +307,17 @@ export function readNativeAgySwarms({ brainDir = path.join(os.homedir(), '.gemin
     }
     const membersObj = {};
     const rawMembers = Array.isArray(roster) ? roster : Array.isArray(roster.members) ? roster.members : Object.entries(roster.members || roster || {}).map(([k, v]) => ({ name: k, ...(v && typeof v === 'object' ? v : {}) }));
+    const coordRow = rawMembers.find((m) => m?.name === 'coordinator');
     for (const m of rawMembers) {
       if (!m?.name || m.name === 'coordinator') continue;
       membersObj[m.name] = {
+        conversationId: m.conversation_id || null,
         name: m.name,
         role: m.role || 'worker',
         provider: 'agy',
         model: m.model || null,
         workspace: m.workspace || 'inherit',
-        status: m.status || m.state || 'waiting',
+        status: m.killed || m.phase === 'KILLED' ? 'killed' : m.status || m.state || 'waiting',
         terminal: null,
         chatId: null,
       };
@@ -336,7 +338,7 @@ export function readNativeAgySwarms({ brainDir = path.join(os.homedir(), '.gemin
         title: overview.title || `Native agy swarm (${ent.name.slice(0, 8)})`,
         goal: overview.goal || null,
         cwd: overview.cwd || null,
-        coordinator: { provider: 'agy', terminal: null },
+        coordinator: { provider: 'agy', terminal: null, conversationId: coordRow?.conversation_id || null, model: coordRow?.model || null },
         tasks: Array.isArray(overview.groups) ? overview.groups : Array.isArray(overview.tasks) ? overview.tasks : [],
       },
       members: membersObj,
@@ -593,4 +595,19 @@ export function postNativeAgyBoard({ swarmId, text, from = 'user', brainDir = pa
   const entry = { seq: seq + 1, agent: from, text: String(text), time, kind: 'message', request_id: crypto.randomUUID() };
   fs.appendFileSync(file, `${raw && !raw.endsWith('\n') ? '\n' : ''}${JSON.stringify(entry)}\n`);
   return entry;
+}
+
+/** The agy conversation behind a member of a native swarm (`coordinator` included), plus the swarm's folder. */
+export function nativeAgyConversation({ swarmId, member, brainDir = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain') }) {
+  const prefix = String(swarmId).replace(/^agy:/, '');
+  if (!/^[0-9a-f-]{12,36}$/i.test(prefix)) throw new Error(`Bad native swarm id "${swarmId}"`);
+  const hits = fs.readdirSync(brainDir).filter((n) => n.startsWith(prefix));
+  if (hits.length !== 1) throw new Error(`No unique native swarm "${swarmId}"`);
+  const root = path.join(brainDir, hits[0], '.system_generated', 'swarm');
+  const roster = readJson(path.join(root, 'members.json'), null) || readJson(path.join(root, 'roster.json'), null) || {};
+  const row = (roster.members || roster)[member];
+  const id = row?.conversation_id;
+  if (!id || !/^[0-9a-f-]{36}$/i.test(id)) throw new Error(`No agy conversation for @${member}`);
+  const overview = readJson(path.join(root, 'overview.json'), null) || readJson(path.join(root, 'state.json'), null) || {};
+  return { conversationId: id, cwd: overview.cwd || null };
 }

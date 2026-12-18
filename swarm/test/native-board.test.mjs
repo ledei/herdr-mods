@@ -42,3 +42,18 @@ test("short or ambiguous native ids are refused", () => {
   fs.mkdirSync(dir2, { recursive: true });
   assert.throws(() => postNativeAgyBoard({ swarmId: "agy:abcd1234-000", text: "x", brainDir: brain }), /ambiguous/);
 });
+
+import { nativeAgyConversation } from "../lib/store.mjs";
+test("native member resolves to its agy conversation; killed members show as killed", () => {
+  const { brain, dir } = fixture();
+  const id = "11111111-2222-4333-8444-555555555555";
+  fs.writeFileSync(path.join(dir, "members.json"), JSON.stringify({ members: {
+    coordinator: { conversation_id: id, role: "coordinator" },
+    worker: { conversation_id: "66666666-2222-4333-8444-555555555555", killed: true, phase: "KILLED" },
+  } }));
+  const [s] = readNativeAgySwarms({ brainDir: brain });
+  assert.equal(s.plan.coordinator.conversationId, id);
+  assert.equal(s.members.worker.status, "killed");
+  assert.equal(nativeAgyConversation({ swarmId: s.swarmId, member: "coordinator", brainDir: brain }).conversationId, id);
+  assert.throws(() => nativeAgyConversation({ swarmId: s.swarmId, member: "nobody", brainDir: brain }));
+});

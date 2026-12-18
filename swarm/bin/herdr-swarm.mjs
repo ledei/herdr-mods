@@ -28,6 +28,7 @@ import {
   readMembers,
   readNativeAgySwarms,
   postNativeAgyBoard,
+  nativeAgyConversation,
   readPlan,
   readPosts,
   resolveSwitchTargets,
@@ -1437,6 +1438,26 @@ async function runCli(argv) {
       if (!argv[1] || !text) throw new Error('usage: herdr-swarm post-native <agy:id> <text>');
       const entry = postNativeAgyBoard({ swarmId: argv[1], text, from: 'user' });
       console.log(JSON.stringify({ ok: true, data: { seq: entry.seq } }));
+      return 0;
+    } catch (e) {
+      console.log(JSON.stringify({ ok: false, error: e.message }));
+      return 1;
+    }
+  }
+  if (cmd === 'open-native-chat') {
+    // Starts a herdr-chat host (agy provider) on a native swarm member's conversation, as an hc terminal named agy-<swarm>-<member>.
+    try {
+      const [swarmId, member] = [argv[1], argv[2]];
+      if (!swarmId || !member) throw new Error('usage: herdr-swarm open-native-chat <agy:id> <member>');
+      const { conversationId, cwd } = nativeAgyConversation({ swarmId, member });
+      const tpl = fs.readFileSync(path.join(os.homedir(), '.config', 'herdr-core', 'templates', 'agy-chat.md'), 'utf8');
+      const cmdLine = /^command:\s*'?([^'\n]+?)'?\s+--provider agy\s*$/m.exec(tpl)?.[1];
+      if (!cmdLine) throw new Error('agy-chat template not found; install herdr-chat first');
+      const name = `agy-${String(swarmId).slice(4, 12)}-${member}`;
+      const session = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'conversations', `${conversationId}.db`);
+      const hcArgs = ['run', '--bg', '--name', name, '--', cmdLine, '--provider', 'agy', '--session', session, ...(cwd ? ['--cwd', cwd] : [])];
+      const out = await new Promise((resolve, reject) => execFile('hc', hcArgs, { timeout: 20000 }, (e, so, se) => (e ? reject(new Error(String(se || e.message).split('\n')[0])) : resolve(so))));
+      console.log(JSON.stringify({ ok: true, data: { terminal: name, hc: String(out).trim().slice(0, 200) } }));
       return 0;
     } catch (e) {
       console.log(JSON.stringify({ ok: false, error: e.message }));

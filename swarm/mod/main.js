@@ -187,8 +187,27 @@ export default class SwarmStudio extends View {
     });
   }
 
-  openMemberChat(member) {
-    if (!member?.terminal) return;
+  /** A native agy member has no terminal: the CLI starts a chat host on its conversation, then we show it. */
+  openNativeChat(member, cx) {
+    const st = buildStudioViewState(this.snapshot, this.uiOpts());
+    cx.spawn(async (cx) => {
+      try {
+        const res = await exec(this.swarmBin(), ["open-native-chat", st.swarmId, member.name], { timeout: 25000 });
+        let parsed = null;
+        try { parsed = JSON.parse(res.stdout); } catch {}
+        if (res.code !== 0 || !parsed?.ok) throw new Error(parsed?.error || res.stderr?.trim() || `exit ${res.code}`);
+        try { run("agent.focus", { terminal: parsed.data.terminal }); } catch {}
+      } catch (e) {
+        notify({ title: "Swarm: Open Chat failed", body: e?.message || String(e), level: "warning" });
+      }
+    });
+  }
+
+  openMemberChat(member, cx) {
+    if (!member?.terminal) {
+      if (member?.conversationId && cx) this.openNativeChat(member, cx);
+      return;
+    }
     const list = terminals();
     const term = list.find((t) => t.address === member.terminal);
     const chatId = term?.labels?.["herdr-chat.chat"] || member.chatId;
@@ -497,13 +516,20 @@ export default class SwarmStudio extends View {
         .when(st.overflowCount > 0, (el) =>
           el.child(div().absolute().right(8).top(8).px(6).py(2).rounded(5).bg("#0d1018dd").border_1().border_color(p.border)
             .text_size(10).text_color("#cbd5e1").child(`+${st.overflowCount} more`)))
-        // Bottom-left replay dock + steps toggle
-        .child(h_flex().id("replay-dock").absolute().left(8).bottom(8).gap(4).p(3).rounded(7)
-          .bg("#0b0d14e6").border_1().border_color("#2b3142")
-          .child(this.pill("mode-live", "Live", this.replayMode === "live", p, (cx) => { this.replayMode = "live"; cx.notify(); }, { small: true }))
-          .child(this.pill("mode-brief", "Brief", this.replayMode === "brief", p, (cx) => { this.replayMode = "brief"; cx.notify(); }, { small: true }))
-          .child(this.pill("mode-talk", "Talk", this.replayMode === "talk", p, (cx) => { this.replayMode = "talk"; cx.notify(); }, { small: true }))
-          .child(this.pill("toggle-steps", `Steps ${progress.doneCount}/${progress.totalCount}`, this.stepsOpen, p, (cx) => { this.stepsOpen = !this.stepsOpen; cx.notify(); }, { color: "#34d399", small: true }))));
+    );
+  }
+
+  /** Replay + quick actions row under the stage (Atelier S1 "replay-dock"). */
+  renderReplayDock(st, p) {
+    const progress = st.progress;
+    return h_flex().id("replay-dock").w_full().h(34).px(10).gap(6).items_center()
+      .bg("#12141c").border_b(1).border_color(p.border)
+      .child(div().text_size(10.5).text_color(p.dim).pr(4).child("Replay"))
+      .child(this.pill("mode-brief", "Brief", this.replayMode === "brief", p, (cx) => { this.replayMode = "brief"; cx.notify(); }, { small: true }))
+      .child(this.pill("mode-talk", "Talk", this.replayMode === "talk", p, (cx) => { this.replayMode = "talk"; cx.notify(); }, { small: true }))
+      .child(this.pill("mode-live", "Live", this.replayMode === "live", p, (cx) => { this.replayMode = "live"; cx.notify(); }, { small: true }))
+      .child(div().flex_1())
+      .child(this.pill("toggle-steps", `Steps ${progress.doneCount}/${progress.totalCount}`, this.stepsOpen, p, (cx) => { this.stepsOpen = !this.stepsOpen; cx.notify(); }, { color: "#34d399", small: true }));
   }
 
   renderGraphStage(st, p) {
@@ -613,20 +639,14 @@ export default class SwarmStudio extends View {
     const f = st.focused;
     if (!f) return null;
     const isConfirming = this.confirmKill === f.name;
-    return h_flex().id("focused-worker-bar").w_full().px(10).py(7).gap(8).items_center()
-      .bg(p.surface).border_b(1).border_color(p.border)
-      .child(div().w(8).h(8).rounded_full().flex_none().bg(f.statusColor))
-      .child(v_flex().flex_1().min_w(0).gap(1)
-        .child(h_flex().gap(6).items_center()
-          .child(div().text_size(12).font_semibold().text_color(p.fg).child(f.displayName))
-          .child(div().px(5).py(1).rounded(4).bg(hexAlpha(f.providerMeta.color, 0.16))
-            .text_size(10).font_semibold().text_color(f.providerMeta.color)
-            .child(f.model ? `${f.providerMeta.label} · ${f.model}` : f.providerMeta.label))
-          .child(div().text_size(10.5).text_color(p.muted).child(f.workspace)))
-        .when(Boolean(f.branch || f.terminal), (el) =>
-          el.child(div().text_size(10.5).text_color(p.dim).truncate().child([f.terminal, f.branch].filter(Boolean).join(" · ")))))
+    const where = [f.terminal, f.branch].filter(Boolean).join(" · ");
+    const text = `${f.displayName} · ${f.model ? `${f.providerMeta.label} · ${f.model}` : f.providerMeta.label}${where ? ` · ${where}` : ""}`;
+    return h_flex().id("focused-worker-bar").w_full().h(30).px(12).gap(6).items_center()
+      .bg("#131620").border_b(1).border_color(p.border)
+      .child(div().w(6).h(6).rounded_full().flex_none().bg(f.statusColor))
+      .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(p.muted).child(text))
       .when(f.canFocusChat, (el) =>
-        el.child(this.pill("act-chat", "Open Chat", false, p, () => this.openMemberChat(f), { small: true })))
+        el.child(this.pill("act-chat", "Open Chat", false, p, (cx) => this.openMemberChat(f, cx), { small: true })))
       .when(f.canSwitch, (el) =>
         el.child(this.pill("act-switch", `Switch → ${providerMeta(f.fallbackProvider).label}`, true, p, (cx) => this.switchWorker(st.swarmId, f.name, f.fallbackProvider, cx), {
           color: providerMeta(f.fallbackProvider).color,
@@ -641,30 +661,38 @@ export default class SwarmStudio extends View {
   }
 
   renderBoardFeed(st, p) {
+    const last = st.posts.length - 1;
     const items = st.posts.length
-      ? st.posts.map((post) => {
+      ? st.posts.map((post, i) => {
           const sender = st.allNodes.find((n) => n.name === post.from);
-          const sColor = sender?.providerMeta?.color || p.accent;
-          const targets = post.to.length ? ` → ${post.to.map((t) => `@${t}`).join(" ")}` : "";
-          return v_flex().id(`post-${post.seq}`).w_full().px(9).py(7).gap(3).rounded(8).cursor_pointer()
-            .bg(p.surface).border_1().border_color(hexAlpha(p.border, 0.85))
-            .hover((s) => s.border_color(hexAlpha(sColor, 0.55)))
+          const sColor = sender?.providerMeta?.color || p.fg;
+          const hi = i === last && Boolean(post.diff || post.tag === "done");
+          return v_flex().id(`post-${post.seq}`).w_full().px(14).py(11).gap(5).cursor_pointer()
+            .bg(hi ? hexAlpha("#5b9cf6", 0.07) : p.bg).border_b(1).border_color(p.border)
             .on_click((_e, cx) => {
               if (sender) this.focusedMember = sender.name;
               cx.notify();
             })
-            .child(h_flex().gap(6).items_center()
-              .child(div().text_size(10).font_semibold().text_color(p.dim).child(`#${post.seq}`))
-              .child(div().text_size(11).font_semibold().text_color(sColor).child(`@${post.from}`))
-              .when(Boolean(targets), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(p.muted).child(targets)))
-              .when(!targets, (el) => el.child(div().flex_1()))
-              .child(div().px(5).py(1).rounded(4).bg(hexAlpha(post.tagColor, 0.16)).text_size(9.5).font_semibold().text_color(post.tagColor).child(post.tag))
-              .child(div().text_size(10).text_color(p.dim).child(post.age)))
-            .child(div().text_size(11.5).text_color(p.fg).child(post.summary));
+            .child(h_flex().gap(7).items_center()
+              .child(div().text_size(10.5).text_color(p.dim).child(`#${post.seq}`))
+              .child(div().text_size(12.5).font_semibold().text_color(sColor).child(`@${post.from}`))
+              .when(post.to.length > 0, (el) => el
+                .child(div().text_size(11).text_color(p.dim).child("→"))
+                .children(post.to.slice(0, 3).map((t, ti) => {
+                  const tn = st.allNodes.find((n) => n.name === t);
+                  const tc = tn?.providerMeta?.color || "#8fb4ff";
+                  return div().id(`post-${post.seq}-to-${ti}`).px(6).py(1).rounded(5).cursor_pointer()
+                    .bg(hexAlpha(tc, 0.14)).text_size(11).text_color(tc)
+                    .on_click((_e, cx) => { this.filter = t; this.focusedMember = t; cx.notify(); })
+                    .child(`@${t}`);
+                })))
+              .child(div().flex_1())
+              .child(div().text_size(11).text_color(p.dim).child(post.age)))
+            .child(div().text_size(12.5).text_color(hi ? p.fg : p.muted).child(post.summary));
         })
       : [div().w_full().py(24).flex().justify_center().text_size(12).text_color(p.muted).child("No board posts yet. Mention @worker below or spawn a bay.")];
 
-    return v_flex().id("swarm-board-feed").flex_1().min_h(0).w_full().p(8).gap(6)
+    return v_flex().id("swarm-board-feed").flex_1().min_h(0).w_full()
       .overflow_y_scrollbar().track_scroll(this.feedScroll)
       .children(items);
   }
@@ -678,9 +706,9 @@ export default class SwarmStudio extends View {
       this.composerTarget = targets[(idx + 1) % targets.length] || "all";
       cx.notify();
     };
-    return h_flex().id("swarm-composer").w_full().px(8).py(8).gap(6).items_center()
-      .bg(p.bg).border_t(1).border_color(p.border)
-      .child(this.pill("comp-target", `To @${curTarget}`, true, p, cycleTarget, { small: true }))
+    return h_flex().id("swarm-composer").w_full().px(12).py(8).gap(8).items_center()
+      .bg("#101218").border_t(1).border_color(p.border)
+      .child(this.pill("comp-target", `To: @${curTarget}`, false, p, cycleTarget))
       .child(div().flex_1().min_w(0)
         .child(Input.new(this.composerInput).h(28).px(8).rounded(6).border_1().border_color(p.border).bg(p.surface).text_size(12)))
       .child(this.pill("comp-send", this.busyAction ? "…" : "Send", true, p, (cx) => this.sendBoardPost(cx), { color: p.accent }));
@@ -727,6 +755,7 @@ export default class SwarmStudio extends View {
       .when(st.empty, (el) => el.child(this.renderEmpty(st, p)))
       .when(!st.empty, (el) => el
         .child(this.viewMode === "graph" ? this.renderGraphStage(st, p) : this.renderStudioStage(st, p))
+        .child(this.renderReplayDock(st, p))
         .children(stepsDrawer ? [stepsDrawer] : [])
         .children(spawnDrawer ? [spawnDrawer] : [])
         .child(this.renderFilterBar(st, p))
