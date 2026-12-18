@@ -1334,6 +1334,7 @@ export function createServer({
           swarmId: nativeHit.swarmId,
           source: 'agy-native',
           readOnly: true,
+          canPost: true,
           plan: nativeHit.plan,
           members: nativeHit.members,
           posts: nativeHit.posts,

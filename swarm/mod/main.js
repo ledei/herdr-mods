@@ -617,8 +617,8 @@ export default class SwarmStudio extends View {
           cx.notify();
         }, { color: n.providerMeta.color, small: true })),
     ];
-    return h_flex().id("swarm-filter-bar").w_full().px(10).py(6).gap(4).items_center()
-      .bg(p.bg).border_b(1).border_color(p.border).overflow_x_scrollbar()
+    return h_flex().id("swarm-filter-bar").w_full().flex_none().px(10).py(6).gap(4).items_center().flex_wrap()
+      .bg(p.bg).border_b(1).border_color(p.border)
       .children(chips)
       .child(div().flex_1())
       .child(this.pill("toggle-steps", `Steps ${st.progress.doneCount}/${st.progress.totalCount}`, this.stepsOpen, p, (cx) => { this.stepsOpen = !this.stepsOpen; cx.notify(); }, { color: "#34d399", small: true }));
