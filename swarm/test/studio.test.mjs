@@ -324,6 +324,23 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     assert.ok(renderedIds.has("bay-w1"));
     assert.ok(renderedIds.has("swarm-filter-bar"));
     assert.ok(renderedIds.has("swarm-composer"));
+    assert.ok(renderedIds.has("hall-card-keep") && renderedIds.has("hall-card-forge1"), "Keep and the Forge row are built");
+    assert.ok(renderedIds.has("hall-bar") && renderedIds.has("plan-popover") && renderedIds.has("empty-bay-spawn"));
+
+    // The walk timer places the team; a worker who joins later walks in along the street and is drawn there.
+    view.widthPt = 650;
+    view.heightPt = 900;
+    view.walk(cx);
+    view.snapshot = {
+      ...view.snapshot,
+      selected: { ...view.snapshot.selected, members: { ...view.snapshot.selected.members, rev: { name: "rev", role: "reviewer", provider: "claude", workspace: "reviewer", terminal: "t5", status: "working" } } },
+    };
+    view.lastWalk = Date.now() - 100;
+    view.walk(cx);
+    assert.equal(view.actors.get("rev").street?.from, null, "rev is on the street");
+    renderedIds.clear();
+    view.render(cx);
+    assert.ok(renderedIds.has("hall-card-archive") && renderedIds.has("spr-rev") && renderedIds.has("bay-rev") && renderedIds.has("street-lane"));
 
     // Graph mode render
     view.viewMode = "graph";

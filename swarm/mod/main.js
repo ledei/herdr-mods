@@ -9,12 +9,11 @@ import {
 import {
   STAGE_W, STAGE_H, buildStudioViewState, providerMeta,
 } from "./view-state.js";
-import { OFFICE } from "./office-data.js";
-import { stepActors, poseOf, spritePath, startErrand, lookAtViewer, TILE, SITTING_OFFSET_PX } from "./motion.js";
+import { newHallMemo, assignRooms, fitStage, streetBands, roomOf, roomData, CARD_TITLES, TILE, HEAD_PT, BAR_PT } from "./hall.js";
+import { stepActors, poseOf, spritePath, spriteRect, startErrand, lookAtViewer, isSeated, CHAR_ZY_OFFSET } from "./motion.js";
 
 const POLL_MS = 1800;
 const WALK_MS = 50;
-const SHOW_WIRES = false;
 
 function hexAlpha(hex, a) {
   if (typeof hex !== "string" || !/^#[0-9a-fA-F]{3,8}$/.test(hex)) return hex;
@@ -28,7 +27,7 @@ function hexAlpha(hex, a) {
 
 const STEP_COLORS = { done: "#34d399", working: "#60a5fa", blocked: "#fbbf24" };
 function stepColor(status, p) { return STEP_COLORS[status] || "#2a3042"; }
-/** One line for the wall board: what is happening now, else what comes next. */
+/** One line for the hall bar: what is happening now, else what comes next. */
 function currentStepText(progress) {
   const now = progress.steps.find((x) => x.status === "working") || progress.steps.find((x) => x.status === "blocked");
   if (now) return `${now.status === "blocked" ? "Stuck" : "Now"}: ${now.title}`;
@@ -94,6 +93,12 @@ export default class SwarmStudio extends View {
     this.shownPeek = null;
     this.feedScroll = ScrollHandle.new();
     this.actors = new Map();
+    this.hallMemo = newHallMemo();
+    this.hallSnap = null;
+    this.hallRooms = null;
+    this.hallFitKey = "";
+    this.hallFit = null;
+    this.hallWarm = false;
     this.pinned = null;
     this.ctxKey = "";
     this.heightPt = 0;
@@ -105,7 +110,7 @@ export default class SwarmStudio extends View {
     this.spawnNameInput = InputState.new({ placeholder: "worker name (e.g. api, ui, verifier)" });
     this.spawnBriefInput = InputState.new({ placeholder: "Assignment brief and done criteria..." });
     this.spawnBriefInput.on("submit", (_e, cx) => this.submitSpawn(cx));
-    this.newTitleInput = InputState.new({ placeholder: "Swarm title (e.g. Auth refactor)" });
+    this.newTitleInput = InputState.new({ placeholder: "Quest title (e.g. Auth refactor)" });
     this.newGoalInput = InputState.new({ placeholder: "Goal / acceptance criteria..." });
     this.newGoalInput.on("submit", (_e, cx) => this.submitNewSwarm(cx));
 
@@ -128,19 +133,48 @@ export default class SwarmStudio extends View {
     } catch {}
   }
 
-  /** Moves the pixel-office agents; only repaints when someone actually moved. */
+  /**
+   * The guild hall for the current snapshot and panel size: rooms and seats (once per snapshot, build order kept in
+   * hallMemo until the swarm changes) and the packed layout (once per built rooms and panel size).
+   */
+  hallState(st) {
+    const swarmId = st.swarmId || null;
+    if (this.hallMemo.swarmId !== swarmId) {
+      this.hallMemo = newHallMemo(swarmId);
+      this.actors.clear();
+      this.hallSnap = null;
+      this.hallWarm = false;
+      this.errandQueue = [];
+    }
+    if (this.hallSnap !== this.snapshot || !this.hallRooms) {
+      this.hallSnap = this.snapshot;
+      this.hallRooms = assignRooms(st.allNodes, this.hallMemo, { boardEmpty: !this.snapshot?.selected?.posts?.length });
+    }
+    const key = `${this.hallMemo.built.join(",")}|${Math.round(this.widthPt)}|${Math.round(this.heightPt || 0)}`;
+    if (key !== this.hallFitKey) {
+      this.hallFitKey = key;
+      this.hallFit = fitStage(this.hallMemo.built, this.widthPt, this.heightPt);
+    }
+    return { ...this.hallRooms, ...this.hallFit };
+  }
+
+  /** Moves the hall agents; only repaints when someone actually moved. */
   walk(cx) {
     const now = Date.now();
     const dt = Math.min(0.5, (now - this.lastWalk) / 1000);
     this.lastWalk = now;
     if (this.viewMode !== "studio" || !this.snapshot || checking()) return;
-    if (this.walkSnap !== this.snapshot) {
-      this.walkSnap = this.snapshot;
-      this.walkNodes = buildStudioViewState(this.snapshot, this.uiOpts()).allNodes;
-    }
+    const st = this.walkSnap === this.snapshot ? this.walkSt : buildStudioViewState(this.snapshot, this.uiOpts());
+    this.walkSnap = this.snapshot;
+    this.walkSt = st;
+    if (st.empty) return;
+    const hall = this.hallState(st);
     this.queueErrands();
     this.runErrands();
-    if (stepActors(this.actors, this.walkNodes, dt)) cx.notify();
+    // The first step after a swarm (re)loads places everyone; agents that join later walk in from the street.
+    const moved = stepActors(this.actors, hall.placements, dt, { layout: hall.layout, walkIn: this.hallWarm });
+    this.hallWarm = true;
+    if (moved) cx.notify();
   }
 
   /** New board posts become walks: the author goes over to the one they @mentioned (or to the table for @all). */
@@ -286,14 +320,14 @@ export default class SwarmStudio extends View {
         try { parsed = JSON.parse(res.stdout); } catch {}
         if (res.code !== 0 || parsed?.ok === false) {
           const msg = parsed?.error || res.stderr?.trim() || `exit ${res.code}`;
-          notify({ title: `Swarm: ${label} failed`, body: msg, level: "warning" });
+          notify({ title: `Quest: ${label} failed`, body: msg, level: "warning" });
           this.lastError = msg;
         } else {
           this.lastError = null;
           if (onDone) onDone(parsed?.data ?? parsed);
         }
       } catch (e) {
-        notify({ title: `Swarm: ${label} failed`, body: e?.message || String(e), level: "warning" });
+        notify({ title: `Quest: ${label} failed`, body: e?.message || String(e), level: "warning" });
       } finally {
         this.busyAction = null;
         cx.notify();
@@ -313,7 +347,7 @@ export default class SwarmStudio extends View {
         if (res.code !== 0 || !parsed?.ok) throw new Error(parsed?.error || res.stderr?.trim() || `exit ${res.code}`);
         try { run("agent.focus", { terminal: parsed.data.terminal }); } catch {}
       } catch (e) {
-        notify({ title: "Swarm: Open Chat failed", body: e?.message || String(e), level: "warning" });
+        notify({ title: "Quest: Open Chat failed", body: e?.message || String(e), level: "warning" });
       }
     });
   }
@@ -391,7 +425,7 @@ export default class SwarmStudio extends View {
     const title = this.newTitleInput.value().trim();
     const goal = this.newGoalInput.value().trim();
     if (!title) {
-      notify({ title: "Enter a swarm title", level: "warning" });
+      notify({ title: "Enter a quest title", level: "warning" });
       return;
     }
     const cwd = activeSpaceCwd();
@@ -405,7 +439,7 @@ export default class SwarmStudio extends View {
         ...(coord.terminal ? { coordinator_terminal: coord.terminal } : {}),
         ...(coord.provider ? { coordinator_provider: coord.provider } : {}),
       },
-      "Create swarm",
+      "Create quest",
       cx,
       (data) => {
         this.newTitleInput.set_value("");
@@ -413,7 +447,7 @@ export default class SwarmStudio extends View {
         this.newSwarmOpen = false;
         if (data?.swarmId) this.pinSwarm(data.swarmId);
         this.spawnOpen = true;
-        notify({ title: `Created swarm "${title}"`, level: "success" });
+        notify({ title: `Created quest "${title}"`, level: "success" });
       },
     );
   }
@@ -421,7 +455,7 @@ export default class SwarmStudio extends View {
   switchWorker(swarmId, name, targetProvider, cx) {
     this.runSwarmCall(
       "swarm_switch",
-      { swarm_id: swarmId, name, provider: targetProvider || "auto", reason: "Switched from Swarm Studio" },
+      { swarm_id: swarmId, name, provider: targetProvider || "auto", reason: "Switched from Quest Studio" },
       `Switch @${name}`,
       cx,
       () => notify({ title: `Switched @${name} to ${providerMeta(targetProvider).label}`, level: "success" }),
@@ -542,7 +576,7 @@ export default class SwarmStudio extends View {
       .children(shown.map(row))
       .when(older.length > 0, (el) => el.child(act("swarm-older", this.showOlderSwarms ? "Hide older" : `Show ${older.length} older`, (cx) => { this.showOlderSwarms = !this.showOlderSwarms; cx.notify(); })))
       .when(finishedHerdr > 0, (el) => el.child(act("swarm-archive", `Clear ${finishedHerdr} finished (archived, not deleted)`, (cx) => {
-        this.runSwarmArgs(["archive-finished"], "Clear finished swarms", cx, () => notify({ title: "Finished swarms archived", level: "success" }));
+        this.runSwarmArgs(["archive-finished"], "Clear finished quests", cx, () => notify({ title: "Finished quests archived", level: "success" }));
         this.swarmMenuOpen = false; cx.notify();
       })))
       .child(act("swarm-prune", "Close idle agent chats", (cx) => {
@@ -575,78 +609,131 @@ export default class SwarmStudio extends View {
         }, { color, small: true })));
   }
 
+  /**
+   * The guild hall bento in the old office slot: a bar (Plan, + Spawn, +N more) over room cards packed in build
+   * order, joined by streets. Cards draw base, furniture and agents depth-sorted by zY (Pixel Agents), then light.
+   * Agents on a street, bubbles and name tags are drawn at hall level so a card never clips them.
+   */
   renderStudioStage(st, p) {
-    // Fill the width; when that would be taller than ~42% of the panel, crop up to 12% off the room
-    // (more top than bottom) and, only if still too tall, shrink.
-    const CROP = 0.88;
-    let scale = Math.max(300, Math.min(STAGE_W * 3, Math.round(this.widthPt))) / STAGE_W;
-    const maxH = this.heightPt ? Math.max(260, Math.round(this.heightPt * 0.42)) : Infinity;
-    if (STAGE_H * scale * CROP > maxH) scale = Math.max(300 / STAGE_W, maxH / (STAGE_H * CROP));
-    const stageW = Math.round(STAGE_W * scale);
-    const fullH = Math.round(STAGE_H * scale);
-    const stageH = Math.min(fullH, Math.max(maxH, Math.round(fullH * CROP)));
-    const oy = Math.round((fullH - stageH) * 0.6);
-    const sx = (v) => Math.round(v * scale);
-
-    const nodes = st.allNodes.filter((n) => n.bay);
+    const hall = this.hallState(st);
+    const L = hall.layout;
+    const s = L.scale;
+    const px = (v) => Math.round(v * s);
+    const stageW = px(L.width);
+    const byName = new Map(st.allNodes.map((n) => [n.name, n]));
     const focusedName = st.focused?.name;
+    const perCard = new Map();
+    for (const [name, pl] of hall.placements) perCard.set(pl.card, [...(perCard.get(pl.card) || []), name]);
 
-    const wireEls = [];
-    for (const w of st.wires) {
-      w.segments.forEach((seg, si) => {
-        wireEls.push(
-          div().id(`${w.id}-s${si}`).absolute()
-            .left(sx(seg.left)).top(sx(seg.top))
-            .w(Math.max(2, sx(seg.width))).h(Math.max(2, sx(seg.height)))
-            .bg(hexAlpha(w.color, 0.85)).rounded(1),
-        );
-      });
-      wireEls.push(
-        div().id(`${w.id}-badge`).absolute()
-          .left(sx(w.badge.left)).top(sx(w.badge.top))
-          .px(4).py(1).rounded(4)
-          .bg("#0e1017ee").border_1().border_color(hexAlpha(w.color, 0.8))
-          .text_size(9).font_semibold().text_color(w.color)
-          .child(w.badge.text),
-      );
+    // Where each placed agent is drawn: on a street (hall art px) or in a card (card art px).
+    const who = [];
+    for (const [name, pl] of hall.placements) {
+      const n = byName.get(name);
+      if (!n) continue;
+      const a = this.actors.get(name) || null;
+      if (a?.street) {
+        if (!a.street.d && !a.sx && !a.sy) continue; // not on its route yet
+        who.push({ n, a, pl, street: true, hx: a.sx, hy: a.sy, seated: false, pose: poseOf(a) });
+        continue;
+      }
+      const card = a?.card || pl.card;
+      const c = L.cards[card];
+      if (!c) continue;
+      const lx = a ? a.x : pl.col * TILE + TILE / 2;
+      const ly = a ? a.y : pl.row * TILE + TILE / 2;
+      const seated = a ? isSeated(a) : pl.mode !== "stand";
+      const pose = a ? poseOf(a) : { dir: pl.dir || "d", frame: seated ? 7 : 1 };
+      who.push({ n, a, pl, card, lx, ly, hx: c.x + lx, hy: c.y + c.head + ly, seated, pose });
     }
 
-    // Pixel Agents depth sort: furniture and agents are drawables ordered by zY, so a chair back or a desk
-    // edge hides the lower body of whoever sits behind it. Bubbles and name tags float above everything.
-    const k = (TILE / 16) * scale; // stage px per art pixel (the room is 16 px per tile)
-    const unitToArt = 16 / TILE;
-    const drawables = OFFICE.furniture.map((f, i) => ({
-      z: f.zY,
-      el: image(`mods/swarm/assets/office/${f.file}`).absolute().left(Math.round(f.x * k)).top(Math.round(f.y * k) - oy).w(Math.round(f.w * k)).h(Math.round(f.h * k)),
-    }));
+    const sprite = (w, left, top) => div().id(`spr-${w.n.name}`).absolute().left(left).top(top).w(px(16)).h(px(32))
+      .when(w.n.status === "done", (e) => e.opacity(0.72))
+      .child(image(spritePath(w.pl.char, w.pose.dir, w.pose.frame)).w(px(16)).h(px(32)));
+
+    const cardEls = Object.entries(L.cards).map(([id, c]) => {
+      const room = roomOf(id);
+      const d = roomData(id);
+      const artW = px(d.cols * TILE), artH = px(d.rows * TILE);
+      const layers = d.furn.map(([file, x, y, w, h, z]) => ({
+        z, el: image(`mods/swarm/assets/hall/${room}/${file}`).absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)),
+      }));
+      for (const w of who) {
+        if (w.street || w.card !== id) continue;
+        const r = spriteRect(w.lx, w.ly, w.seated);
+        const z = w.ly + TILE / 2 + CHAR_ZY_OFFSET;
+        if (w.pl.ring) {
+          layers.push({ z: z - 0.01, el: div().absolute().left(px(w.lx - 7)).top(px(r.y + r.h - 3)).w(px(14)).h(px(5)).rounded_full()
+            .bg(hexAlpha("#f5b86a", 0.3)).border_1().border_color("#f5b86a") });
+        }
+        layers.push({ z, el: sprite(w, px(r.x), px(r.y)) });
+      }
+      layers.sort((a, b) => a.z - b.z);
+      const here = (perCard.get(id) || []).map((nm) => hall.placements.get(nm));
+      const seats = Object.values(d.slots).filter((x) => x[3] === "seat").length;
+      const seated = here.filter((x) => x.mode !== "stand").length;
+      const count = !here.length ? "" : seats ? `${seated} of ${seats}${here.length > seated ? ` + ${here.length - seated} standing` : ""}` : String(here.length);
+      const [title, sub] = CARD_TITLES[id] || [id, ""];
+      const head = h_flex().w_full().h(HEAD_PT).flex_none().px(6).gap(5).items_center().overflow_hidden()
+        .bg("#0e111a").border_b(1).border_color("#232a3a").text_size(10.5)
+        .child(div().flex_none().font_semibold().text_color("#e6e8ee").child(title))
+        .when(artW >= 170, (el) => el.child(div().min_w(0).truncate().text_color("#8892a8").child(sub)))
+        .when(hall.needs.has(id), (el) => el.child(div().flex_none().px(6).rounded_full().bg(hexAlpha("#f5b86a", 0.14))
+          .border_1().border_color(hexAlpha("#f5b86a", 0.55)).text_size(9.5).font_semibold().text_color("#f5b86a").child("needs you")))
+        .child(div().flex_1())
+        .child(div().flex_none().text_color("#8892a8").child(count));
+      return div().id(`hall-card-${id}`).absolute().left(px(c.x)).top(px(c.y)).w(artW).h(HEAD_PT + artH)
+        .overflow_hidden().rounded(6).bg("#14111c")
+        .child(head)
+        .child(div().relative().w(artW).h(artH)
+          .child(image(`mods/swarm/assets/hall/${room}/base.png`).absolute().left(0).top(0).w(artW).h(artH))
+          .children(layers.map((l) => l.el))
+          .child(image(`mods/swarm/assets/hall/${room}/light.png`).absolute().left(0).top(0).w(artW).h(artH)));
+    });
+
+    const streetEls = streetBands(L).map((b) => div().id(`street-${b.id}`).absolute()
+      .left(px(b.x)).top(px(b.y)).w(Math.max(2, px(b.w))).h(Math.max(2, px(b.h)))
+      .rounded(3).bg("#1a1522").border_1().border_color("#2e2538"));
+    const walkerEls = who.filter((w) => w.street).map((w) => { const r = spriteRect(w.hx, w.hy, false); return sprite(w, px(r.x), px(r.y)); });
+
+    // Bubble above, name tag under the feet, both decoration only; the sprite box is the click target, so two
+    // neighbours never share one. Where agents sit closer than 64 pt the tag is a short name and the bubble shows
+    // only for the focused, travelling or stuck agent. The focused agent's labels draw last (on top).
+    const near = (w) => Math.min(Infinity, ...who.filter((o) => o !== w).map((o) => Math.hypot(o.hx - w.hx, o.hy - w.hy) * s));
+    const clampX = (cx_, wrapW) => Math.max(0, Math.min(stageW - wrapW, cx_ - Math.round(wrapW / 2)));
     const labelEls = [];
-    for (const n of nodes) {
+    const clickEls = [];
+    const order = [...who].sort((x, y) => (x.n.name === focusedName) - (y.n.name === focusedName) || x.hy - y.hy);
+    for (const w of order) {
+      const { n, a } = w;
       const sel = focusedName === n.name;
-      const act = this.actors.get(n.name);
-      const charW = Math.round(16 * k);
-      const charH = Math.round(32 * k);
-      const pose = act ? poseOf(act) : { dir: "d", frame: 1 };
-      const sit = act?.state === "type" ? OFFICE.sittingOffsetPx : 0;
-      const charIdx = /char-(\d)/.exec(n.bay.sprite)?.[1] ?? "0";
-      const axArt = act ? act.x * unitToArt : n.bay.x * unitToArt;
-      const ayArt = act ? act.y * unitToArt : n.bay.y * unitToArt;
-      const bx = Math.round(axArt * k);
-      // PA: anchored at the bottom centre of the tile centre (plus the sitting offset); depth = tile bottom.
-      const spriteTop = Math.round((ayArt + sit) * k) - charH;
-      const walking = act?.state === "walk";
-      const er = act?.errand;
+      const compact = near(w) < 64;
+      const r = spriteRect(w.hx, w.hy, w.seated);
+      const er = a?.errand;
+      const walking = a?.state === "walk";
       const bubbleText = er
         ? (er.phase === "talk" ? `→ ${er.label}` : er.phase === "go" ? `to ${er.label}` : "back to desk")
         : walking ? (n.status === "done" ? "done" : "walking")
         : (n.status === "working" || !n.lastAge ? n.bubble : `${n.bubble} · ${n.lastAge}`);
-      drawables.push({
-        z: ayArt + 8 + OFFICE.charZYOffset,
-        el: div().id(`spr-${n.name}`).absolute().left(bx - Math.round(charW / 2)).top(spriteTop - oy).w(charW).h(charH)
+      const showBubble = !compact || sel || Boolean(er) || n.status === "blocked" || n.status === "rate_limited";
+      const name = n.isCoordinator ? (compact ? "Coord" : "Coordinator") : compact && n.name.length > 7 ? `${n.name.slice(0, 6)}…` : compact ? n.name : n.displayName;
+      const wrapW = compact ? 64 : 120;
+      if (showBubble) {
+        // Paper bubble (Atelier Variant E): cream paper, walnut border (amber when stuck)
+        labelEls.push(h_flex().absolute().left(clampX(px(w.hx), 140)).top(px(r.y) - 18).w(140).justify_center()
           .when(n.status === "done", (el) => el.opacity(0.72))
-          .child(image(spritePath(charIdx, pose.dir, pose.frame)).w(charW).h(charH)),
-      });
-      const wrapW = 110;
-      labelEls.push(div().id(`bay-${n.name}`).absolute().left(bx - wrapW / 2).top(spriteTop - 20 - oy).w(wrapW).cursor_pointer()
+          .child(h_flex().h(16).px(5).gap(4).items_center()
+            .bg("#f6ead0").border_1().border_color(sel ? n.providerMeta.color : w.pl.ring ? "#b45309" : "#6e4a2f")
+            .child(div().w(5).h(5).rounded_full().bg(n.statusColor))
+            .child(div().text_size(9.5).font_semibold().text_color("#3f2a1e").child(bubbleText))
+            .child(div().text_size(8).font_semibold().text_color(n.providerMeta.color).child(n.providerMeta.short))));
+      }
+      labelEls.push(h_flex().absolute().left(clampX(px(w.hx), wrapW)).top(px(r.y + r.h) + 1).w(wrapW).justify_center()
+        .when(n.status === "done", (el) => el.opacity(0.72))
+        .child(h_flex().gap(3).items_center().px(4).py(1).rounded(4).bg(sel ? n.providerMeta.color : "#0d1018dd")
+          .text_size(compact ? 8.5 : 9.5).font_semibold().text_color(sel ? "#090b10" : "#e4e4e7")
+          .child(image(`mods/swarm/assets/icons/${n.providerMeta.id}.svg`).size(compact ? 9 : 11).flex_none())
+          .child(name)));
+      clickEls.push(div().id(`bay-${n.name}`).absolute().left(px(r.x)).top(px(r.y)).w(px(r.w)).h(px(r.h)).cursor_pointer()
         .on_click((_e, cx) => {
           const again = this.focusedMember === n.name && this.filter === n.name;
           this.focusedMember = n.name;
@@ -655,56 +742,47 @@ export default class SwarmStudio extends View {
           lookAtViewer(this.actors, n.name);
           if (again && (n.terminal || n.conversationId)) this.openMemberChat(n, cx);
           cx.notify();
-        })
-        .when(n.status === "done", (el) => el.opacity(0.72))
-        .child(v_flex().items_center().gap(2)
-          // Paper bubble (Atelier Variant E): cream paper, walnut border; fixed 16 high so the sprite lines up under it
-          .child(h_flex().h(16).px(6).gap(4).items_center()
-            .bg("#f6ead0").border_1().border_color(sel ? n.providerMeta.color : "#6e4a2f")
-            .child(div().w(5).h(5).rounded_full().bg(n.statusColor))
-            .child(div().text_size(9.5).font_semibold().text_color("#3f2a1e").child(bubbleText))
-            .child(div().text_size(8).font_semibold().text_color(n.providerMeta.color).child(n.providerMeta.short)))
-          // The sprite itself is a depth-sorted drawable; this spacer keeps the name tag under it
-          .child(div().w(charW).h(charH))
-          // Name tag
-          .child(h_flex().gap(4).items_center().px(5).py(2).rounded(4).bg(sel ? n.providerMeta.color : "#0d1018dd")
-            .text_size(9.5).font_semibold().text_color(sel ? "#090b10" : "#e4e4e7")
-            .child(image(`mods/swarm/assets/icons/${n.providerMeta.id}.svg`).size(11).flex_none())
-            .child(n.isCoordinator ? "Coordinator" : n.displayName))));
+        }));
     }
-    drawables.sort((a, b) => a.z - b.z);
-    const sortedEls = drawables.map((d) => d.el);
 
-    const emptySlot = !st.readOnly ? st.emptyBays[0] : null;
-    const progress = st.progress;
+    // "+ Spawn" sits on the first free Forge desk; without one it is a button in the bar.
+    const fd = !st.readOnly && hall.freeDesk && L.cards[hall.freeDesk.card];
+    const openSpawn = (_e, cx) => { this.spawnOpen = true; cx.notify(); };
+    const spawnEl = fd ? div().id("empty-bay-spawn").absolute()
+      .left(px(fd.x + hall.freeDesk.col * TILE) - 22).top(px(fd.y + fd.head + hall.freeDesk.row * TILE) - 6)
+      .px(6).py(2).rounded(6).cursor_pointer()
+      .bg("#0d1018cc").border_1().border_color("#3f475a")
+      .text_size(9.5).font_medium().text_color("#cbd5e1")
+      .hover((h) => h.border_color(p.accent).text_color("#ffffff"))
+      .on_click(openSpawn)
+      .child("+ Spawn") : null;
 
-    return div().id("studio-stage-wrap").w_full().flex().justify_center().bg("#0a0c12").border_b(1).border_color(p.border)
-      .child(div().id("studio-stage").relative().w(stageW).h(stageH).overflow_hidden()
-        .child(image("mods/swarm/assets/office/base.png").absolute().left(0).top(-oy).w(stageW).h(fullH))
-        // Back-Wall Progress Board
-        // Back-Wall Progress Board: click opens the full plan as a popover anchored to the board.
-        .child(div().absolute().left(sx(160)).top(sx(10)).w(sx(190)).child(this.renderPlanPopover(st, p, progress)))
-        // Routing wires are anchored to the old fixed bays; agents now walk between seats, so they stay hidden.
-        .children(SHOW_WIRES ? wireEls : [])
-        // Placed agent sprites
-        .children(sortedEls)
-        // Lofi lighting: warm lamp pools, window glow and a vignette, above the agents and below the labels.
-        .when(Boolean(OFFICE.light), (el) => el.child(image(`mods/swarm/assets/office/${OFFICE.light}`).absolute().left(0).top(-oy).w(stageW).h(fullH)))
-        .children(labelEls)
-        // First open bay "+ Spawn" affordance
-        .when(Boolean(emptySlot), (el) =>
-          el.child(div().id("empty-bay-spawn").absolute().left(sx(emptySlot.x)).top(sx(emptySlot.y + 8) - oy)
-            .px(7).py(4).rounded(6).cursor_pointer()
-            .bg("#0d1018cc").border_1().border_color("#3f475a")
-            .text_size(10).font_medium().text_color("#cbd5e1")
-            .hover((s) => s.border_color(p.accent).text_color("#ffffff"))
-            .on_click((_e, cx) => { this.spawnOpen = true; cx.notify(); })
-            .child("+ Spawn Bay")))
-        // Overflow badge if > 5 workers
-        .when(st.overflowCount > 0, (el) =>
-          el.child(div().absolute().right(8).top(8).px(6).py(2).rounded(5).bg("#0d1018dd").border_1().border_color(p.border)
-            .text_size(10).text_color("#cbd5e1").child(`+${st.overflowCount} more`)))
-    );
+    const barPill = (id, label, onClick) => h_flex().id(id).h(16).px(6).items_center().rounded(5).cursor_pointer()
+      .bg("#12151fee").border_1().border_color("#384152").text_size(9.5).font_medium().text_color("#cbd5e1")
+      .hover((h) => h.border_color(p.accent).text_color("#ffffff"))
+      .on_click(onClick).child(label);
+    const bar = h_flex().id("hall-bar").w_full().h(BAR_PT).flex_none().px(8).gap(6).items_center()
+      .child(div().flex_1().min_w(0).truncate().text_size(10).text_color("#8892a8")
+        .child(currentStepText(st.progress)))
+      .when(hall.overflow.length > 0, (el) => el.child(div().id("hall-overflow").h(16).px(6).flex().items_center().rounded(5)
+        .bg("#0d1018dd").border_1().border_color(p.border).text_size(9.5).text_color("#cbd5e1").child(`+${hall.overflow.length} more`)))
+      .when(!st.readOnly && !fd, (el) => el.child(barPill("hall-spawn", "+ Spawn", openSpawn)))
+      .child(div().flex_none().w(150).child(this.renderPlanPopover(st, p, st.progress)));
+
+    const hallEl = div().id("studio-stage").relative().w(stageW).h(hall.hallH).flex_none()
+      .children(streetEls)
+      .children(cardEls)
+      .children(walkerEls)
+      .children(labelEls)
+      .children(clickEls)
+      .children(spawnEl ? [spawnEl] : []);
+    const view = L.scroll
+      ? div().id("hall-scroll").w(stageW).h(hall.viewH).overflow_y_scroll().child(hallEl)
+      : div().id("hall-view").w(stageW).h(hall.viewH).overflow_hidden().child(hallEl);
+
+    return v_flex().id("studio-stage-wrap").w_full().bg("#0a0c12").border_b(1).border_color(p.border)
+      .child(bar)
+      .child(h_flex().w_full().justify_center().child(view));
   }
 
   renderGraphStage(st, p) {
@@ -774,17 +852,15 @@ export default class SwarmStudio extends View {
         })
       : [div().px(8).py(6).text_size(11.5).text_color(p.muted).child("No steps recorded yet. Spawn workers or post a plan to track progress.")];
     const allDone = pr.doneCount === pr.totalCount && pr.totalCount > 0;
-    const trigger = div().id("back-wall-board").w_full().px(8).py(5).rounded(6).cursor_pointer()
+    // A one-line board in the hall bar: click opens the full plan as a popover anchored to it.
+    const trigger = h_flex().id("back-wall-board").w_full().h(16).px(6).gap(5).items_center().rounded(5).cursor_pointer()
       .bg("#12151fee").border_1().border_color(this.stepsOpen ? p.accent : "#384152")
       .hover((h) => h.border_color(p.accent))
-      .child(v_flex().gap(4)
-        .child(h_flex().items_center().justify_between()
-          .child(div().text_size(9.5).font_semibold().text_color("#cbd5e1").child("PLAN \u25be"))
-          .child(div().text_size(9.5).font_semibold().text_color(allDone ? "#34d399" : "#cbd5e1").child(pr.totalCount ? `${pr.doneCount} of ${pr.totalCount} done` : "no steps yet")))
-        .child(h_flex().w_full().h(5).gap(2)
-          .children((pr.steps.length ? pr.steps : [{ status: "pending" }]).map((stp, i) =>
-            div().id(`seg-${i}`).flex_1().h_full().rounded(2).bg(stepColor(stp.status, p)))))
-        .child(div().text_size(9.5).text_color("#94a3b8").truncate().child(currentStepText(pr))));
+      .child(div().flex_none().text_size(9.5).font_semibold().text_color("#cbd5e1").child("PLAN \u25be"))
+      .child(h_flex().flex_1().h(4).gap(1)
+        .children((pr.steps.length ? pr.steps : [{ status: "pending" }]).map((stp, i) =>
+          div().id(`seg-${i}`).flex_1().h_full().rounded(2).bg(stepColor(stp.status, p)))))
+      .child(div().flex_none().text_size(9.5).font_semibold().text_color(allDone ? "#34d399" : "#cbd5e1").child(pr.totalCount ? `${pr.doneCount}/${pr.totalCount}` : "0/0"));
     const card = v_flex().id("steps-drawer").w(300).p(10).gap(8).rounded(12).bg(p.surface).border_1().border_color(hexAlpha(p.border, 0.9)).shadow_lg()
       .child(h_flex().items_center().gap(8)
         .child(div().text_size(13).font_semibold().text_color(p.fg).child("Plan"))
@@ -792,7 +868,7 @@ export default class SwarmStudio extends View {
       .child(h_flex().w_full().h(5).gap(2)
         .children((pr.steps.length ? pr.steps : [{ status: "pending" }]).map((stp, i) => div().id(`dseg-${i}`).flex_1().h_full().rounded(2).bg(stepColor(stp.status, p)))))
       .children(rows);
-    return Popover.new("plan-popover").anchor("top_left").open(this.stepsOpen)
+    return Popover.new("plan-popover").anchor("top_right").open(this.stepsOpen)
       .on_open_change((open, cx) => { this.stepsOpen = open; cx.notify(); })
       .trigger(trigger).content(card);
   }
@@ -1021,7 +1097,7 @@ export default class SwarmStudio extends View {
             .child(div().text_size(11.5).text_color(ok ? "#34d399" : "#fbbf24").child(state))))
           .child(h_flex().gap(6).justify_end()
             .child(this.pill("wrapup-stop", clean ? "Stop everyone and clean up" : "Stop everyone", true, p,
-              (cx) => this.runSwarmCall("swarm_kill", { swarm_id: st.swarmId, name: "all" }, "Wrap up", cx, () => notify({ title: "Swarm wrapped up", level: "success" })), { color: "#34d399" })))));
+              (cx) => this.runSwarmCall("swarm_kill", { swarm_id: st.swarmId, name: "all" }, "Wrap up", cx, () => notify({ title: "Quest wrapped up", level: "success" })), { color: "#34d399" })))));
     }
     return cards;
   }
@@ -1180,17 +1256,17 @@ export default class SwarmStudio extends View {
       .child(div().w(44).h(44).rounded(12).bg(hexAlpha(p.accent, 0.14)).border_1().border_color(hexAlpha(p.accent, 0.3))
         .flex().items_center().justify_center()
         .child(svg("mods/swarm/swarm.svg").size(22).text_color(p.accent)))
-      .child(div().text_size(14).font_semibold().text_color(p.fg).child("No active swarm in this workspace"))
+      .child(div().text_size(14).font_semibold().text_color(p.fg).child("No active quest in this workspace"))
       .child(div().max_w(320).text_size(12).text_color(p.muted).child(`Start a cross-provider team with /team in any chat, or create one right here. Installed: ${avail}.`))
       .when(!this.newSwarmOpen, (el) =>
-        el.child(this.pill("empty-new-swarm", "+ New Swarm Here", true, p, (cx) => { this.newSwarmOpen = true; cx.notify(); }, { color: "#34d399" })))
+        el.child(this.pill("empty-new-swarm", "+ New Quest Here", true, p, (cx) => { this.newSwarmOpen = true; cx.notify(); }, { color: "#34d399" })))
       .when(this.newSwarmOpen, (el) =>
         el.child(v_flex().w_full().max_w(360).p(12).gap(8).rounded(10).bg(p.surface).border_1().border_color(p.border)
           .child(Input.new(this.newTitleInput).h(30).px(8).rounded(6).border_1().border_color(p.border).bg(p.bg).text_size(12))
           .child(Input.new(this.newGoalInput).h(30).px(8).rounded(6).border_1().border_color(p.border).bg(p.bg).text_size(12))
           .child(h_flex().gap(6).justify_end()
             .child(this.pill("new-cancel", "Cancel", false, p, (cx) => { this.newSwarmOpen = false; cx.notify(); }, { small: true }))
-            .child(this.pill("new-create", "Create Swarm", true, p, (cx) => this.submitNewSwarm(cx), { color: "#34d399", small: true })))));
+            .child(this.pill("new-create", "Create Quest", true, p, (cx) => this.submitNewSwarm(cx), { color: "#34d399", small: true })))));
   }
 
   render(_cx) {

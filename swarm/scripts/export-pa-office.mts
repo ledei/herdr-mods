@@ -309,8 +309,8 @@ function buildLight(lights: any[], w: number, h: number): Canvas {
  * (sx, sy) stretched radius; the sum is capped at 1.3. The scene is drawn with `multiply` by min(sum, 1), then
  * `color-dodge` by (1 - 1/sum) where sum > 1. Pixels outside the floor/wall area are left alone.
  */
-function duskLightmap(furniture: any[], tileMap: number[][], cols: number, rows: number): { mul: Float32Array; dodge: Float32Array; ok: Uint8Array } {
-  const AMBIENT = [0.42, 0.36, 0.52], WARM = [1, 0.74, 0.42], SUNSET = [1, 0.6, 0.4], GREEN = [0.5, 1, 0.62], AMBER = [1, 0.66, 0.24], CAP = 1.3;
+function duskLightmap(furniture: any[], tileMap: number[][], cols: number, rows: number, ambient?: number[], extraLights?: any[]): { mul: Float32Array; dodge: Float32Array; ok: Uint8Array } {
+  const AMBIENT = ambient ?? [0.42, 0.36, 0.52], WARM = [1, 0.74, 0.42], SUNSET = [1, 0.6, 0.4], GREEN = [0.5, 1, 0.62], AMBER = [1, 0.66, 0.24], CAP = 1.3;
   const table: Record<string, any[]> = {
     FLOOR_LAMP: [{ dx: 0.5, dy: 0.6, radius: 3.4, intensity: 1, color: WARM }],
     DESK_LAMP: [{ dx: 0.65, dy: 0.6, radius: 1.9, intensity: 0.85, color: WARM }],
@@ -327,6 +327,8 @@ function duskLightmap(furniture: any[], tileMap: number[][], cols: number, rows:
     else if (type.startsWith("PC") && type.includes("_ON")) lights.push({ x: f.col + 0.5, y: f.row + 0.45, radius: 1.3, intensity: 0.55, color: GREEN, sx: 1, sy: 1 });
     else if (type.startsWith("LAPTOP") && type.includes("_ON")) lights.push({ x: f.col + 0.5, y: f.row + 0.5, radius: 0.9, intensity: 0.45, color: GREEN, sx: 1, sy: 1 });
   }
+  // layout.extraLights: lights for hand-drawn sprites, in tile units {x, y, radius, intensity, color, sx?, sy?}
+  for (const l of extraLights ?? []) lights.push({ sx: 1, sy: 1, ...l });
   const w = cols * 16, h = (rows + 1) * 16; // the map starts one tile above the room
   const sum = new Float32Array(w * h * 3);
   for (let i = 0; i < sum.length; i += 3) { sum[i] = AMBIENT[0]; sum[i + 1] = AMBIENT[1]; sum[i + 2] = AMBIENT[2]; }
@@ -418,21 +420,28 @@ for (const cu of layout.custom ?? []) {
   const file = `furn-${n}.png`;
   let c: Canvas, x: number, y: number, zY: number;
   if (cu.kind === "floorLamp") { c = floorLampSprite(); x = cu.col * T; y = cu.row * T; zY = y + c.h; }
+  else if (cu.kind === "png") {
+    // a hand-drawn sprite: {file (absolute or relative to the layout), x, y, w, h, zY, blocked}
+    const f = path.resolve(path.dirname(layoutPath), cu.file);
+    c = mk(cu.w, cu.h);
+    blit(c, pngRegion(fs.readFileSync(f), 0, 0, cu.w, cu.h), 0, 0);
+    x = cu.x; y = cu.y; zY = cu.zY;
+  }
   else if (cu.kind === "deskLamp") { c = deskLampSprite(); x = cu.x; y = cu.y; zY = cu.deskRow * T + 32 + 0.5; }
   else { c = tableLampSprite(); x = cu.x; y = cu.y; zY = cu.zY; }
   savePng(`${outDir}/${file}`, c);
   furniture.push({ file, x, y, w: c.w, h: c.h, zY, type: cu.kind });
   for (const b of cu.blocked ?? []) extraBlocked.push(b);
 }
-const lightCanvas = PLAIN ? mk(W, H) : PADUSK ? bakeDuskOverlay(duskLightmap(layout.furniture, tileMap, cols, rows), W, H) : buildLight(layout.lights ?? [], W, H);
+const lightCanvas = PLAIN ? mk(W, H) : PADUSK ? bakeDuskOverlay(duskLightmap(layout.furniture, tileMap, cols, rows, layout.ambient, layout.extraLights), W, H) : buildLight(layout.lights ?? [], W, H);
 if (!PLAIN) savePng(`${outDir}/light.png`, lightCanvas);
 
 const seats = layoutToSeats(layout.furniture);
 const FACE = ["d", "l", "r", "u"]; // PA Direction: DOWN 0, LEFT 1, RIGHT 2, UP 3
-const seatOut = [...seats.values()].map((s: any) => ({
+const seatOut = [...[...seats.values()].map((s: any) => ({
   col: s.seatCol, row: s.seatRow, dir: FACE[s.facingDir],
   ...(seatNames[`${s.seatCol},${s.seatRow}`] ? { name: seatNames[`${s.seatCol},${s.seatRow}`] } : {}),
-}));
+})), ...(layout.extraSeats ?? [])];
 const blockedSet: Set<string> = getBlockedTiles(layout.furniture);
 for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) if (tileMap[r][c] === 0 || tileMap[r][c] === 255) blockedSet.add(`${c},${r}`);
 for (const [bc, br] of extraBlocked) blockedSet.add(`${bc},${br}`);
@@ -479,7 +488,7 @@ savePng(`${outDir}/preview.png`, prev, SCALE);
 if (DUSK) {
   const lit = mk(W, H);
   lit.d.set(prev.d);
-  applyDusk(lit, duskLightmap(layout.furniture, tileMap, cols, rows));
+  applyDusk(lit, duskLightmap(layout.furniture, tileMap, cols, rows, layout.ambient, layout.extraLights));
   savePng(`${outDir}/preview-dusk.png`, lit, SCALE);
 }
 console.log(`exported ${furniture.length} furniture sprites, ${baked.length} baked wall items, ${seatOut.length} seats, ${blocked.length} blocked tiles -> ${outDir}`);

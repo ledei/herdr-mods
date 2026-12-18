@@ -1,6 +1,6 @@
 {
-  "name": "Swarm",
-  "description": "Lo-fi pixel Swarm Studio and live multi-agent board for cross-provider swarms (Claude Code, Antigravity, Codex)",
+  "name": "Quest",
+  "description": "Lo-fi pixel Quest Studio and live multi-agent board for cross-provider swarms (Claude Code, Antigravity, Codex)",
   "version": "1.0.0",
   "main": "main.js"
 }

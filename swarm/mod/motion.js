@@ -1,112 +1,28 @@
-// Studio agent motion: a port of the Pixel Agents character engine (MIT, github.com/pablodelucca/pixel-agents):
-// office/layout/tileMap.ts (walkability + 4-connected BFS) and office/engine/characters.ts
-// (idle / walk / type state machine, wander with a rest in the chair).
-// Pure, so it is testable without a GUI. Distances are in tiles; the view scales them to stage units.
-
-import { STAGE_W, STAGE_H } from "./view-state.js";
-import { OFFICE } from "./office-data.js";
-
-export const COLS = 20;
-export const ROWS = 12;
-export const TILE = STAGE_W / COLS; // 24.5 stage units, one cell of the 960x576 room (48 px)
-export const TILE_H = STAGE_H / ROWS;
+// Guild hall agent motion: a port of the Pixel Agents character engine (MIT, github.com/pablodelucca/pixel-agents),
+// office/engine/characters.ts (walk / type / sit with 4-connected BFS), spread over many room cards.
+// Inside a card an agent walks tile by tile; between cards it walks out of its door, along the streets
+// (hall.js routeBetween, recomputed every frame from the current layout) and in by the other door.
+// Pure, so it is testable without a GUI. Card positions are art px (16 per tile); street positions are hall art px.
+import { TILE, findPath, isWalkable, slotOf, routeBetween, pointAlong } from "./hall.js";
 
 // Constants from pixel-agents constants.ts. Walk speed is 48 px/s on 16 px tiles = 3 tiles/s.
 export const WALK_TILES_PER_SEC = 3;
+/** Streets are long: agents hurry along them. */
+export const STREET_PX_PER_SEC = 150;
 export const WALK_FRAME_DURATION_SEC = 0.15;
 export const TYPE_FRAME_DURATION_SEC = 0.3;
-// Wander pauses (PA: 2..20 s) and chair rests (PA: 120..240 s) are shortened so the office is watchable.
-export const WANDER_PAUSE_MIN_SEC = 2;
-export const WANDER_PAUSE_MAX_SEC = 8;
-export const WANDER_MOVES_BEFORE_REST_MIN = 3;
-export const WANDER_MOVES_BEFORE_REST_MAX = 6;
-export const SEAT_REST_MIN_SEC = 6;
-export const SEAT_REST_MAX_SEC = 12;
 /** Frame order inside a direction row of the sheet: walk1-3, type1-2, read1-2, seated. */
 export const WALK_FRAMES = [0, 1, 2, 1];
 export const TYPE_FRAMES = [3, 4];
 export const SEATED_FRAME = 7;
 export const STAND_FRAME = 1;
-/** PA draws a seated character this many sprite pixels lower (of a 16 px tile). */
+/** PA draws a seated character this many sprite pixels lower, and sorts it at zY = y + tile/2 + 0.5. */
 export const SITTING_OFFSET_PX = 6;
+export const CHAR_ZY_OFFSET = 0.5;
+export const ERRAND_TALK_SEC = 2.6;
 
-// The room is Pixel Agents' own layout (scripts/export-pa-office.mts): walls, furniture footprints and chairs
-// come from office-data.js. Chairs are blocked for everyone except the agent that owns them
-// (PA: withOwnSeatUnblocked), which findPath's `own` argument handles.
-const SEAT_DIR = { u: "u", d: "d", l: "l", r: "r" };
-
-/** Seat per bay slot (a desk chair or table chair), with the facing PA derives from the chair. */
-export const SEATS = {};
-for (const s of OFFICE.seats) if (s.name) SEATS[s.name] = { col: s.col, row: s.row, dir: SEAT_DIR[s.dir] || "u" };
-
-const key = (c, r) => `${c},${r}`;
-export const BLOCKED = new Set();
-for (const [c, r] of OFFICE.blocked) BLOCKED.add(key(c, r));
-for (let c = 0; c < COLS; c++) for (let r = 0; r < OFFICE.wallTop; r++) BLOCKED.add(key(c, r));
-
-export function isWalkable(col, row, blocked = BLOCKED) {
-  if (col < 0 || col >= COLS || row < 0 || row >= ROWS) return false;
-  return !blocked.has(key(col, row));
-}
-
-export function walkableTiles(blocked = BLOCKED) {
-  const out = [];
-  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) if (isWalkable(c, r, blocked)) out.push({ col: c, row: r });
-  return out;
-}
-
-/**
- * BFS on a 4-connected grid. Returns the path excluding the start and including the end,
- * or [] when already there or unreachable. `own` is the walker's chair: allowed even though blocked.
- */
-export function findPath(sc, sr, ec, er, blocked = BLOCKED, own = null) {
-  if (sc === ec && sr === er) return [];
-  const ownKey = own ? key(own.col, own.row) : null;
-  const ok = (c, r) => (ownKey === key(c, r) ? true : isWalkable(c, r, blocked));
-  if (!ok(ec, er)) return [];
-  const startKey = key(sc, sr), endKey = key(ec, er);
-  const seen = new Set([startKey]);
-  const parent = new Map();
-  const queue = [[sc, sr]];
-  const dirs = [[0, -1], [0, 1], [-1, 0], [1, 0]];
-  for (let head = 0; head < queue.length; head++) {
-    const [c, r] = queue[head];
-    if (key(c, r) === endKey) {
-      const path = [];
-      for (let k = endKey; k !== startKey; k = parent.get(k)) {
-        const [pc, pr] = k.split(",").map(Number);
-        path.unshift({ col: pc, row: pr });
-      }
-      return path;
-    }
-    for (const [dc, dr] of dirs) {
-      const nc = c + dc, nr = r + dr, nk = key(nc, nr);
-      if (seen.has(nk) || !ok(nc, nr)) continue;
-      seen.add(nk);
-      parent.set(nk, key(c, r));
-      queue.push([nc, nr]);
-    }
-  }
-  return [];
-}
-
-function hash(str) {
-  let h = 2166136261;
-  for (let i = 0; i < str.length; i++) h = Math.imul(h ^ str.charCodeAt(i), 16777619);
-  return h >>> 0;
-}
-
-/** Small deterministic rng (so tests are repeatable); the view seeds it from the agent name. */
-export function makeRng(seed) {
-  let s = seed || 1;
-  return () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; };
-}
-
-export const atDesk = (status) => status === "working" || status === "blocked" || status === "rate_limited";
-
-const range = (rand, min, max) => min + rand() * (max - min);
-const int = (rand, min, max) => min + Math.floor(rand() * (max - min + 1));
-export const tileCenter = (col, row) => ({ x: (col + 0.5) * TILE, y: (row + 0.5) * TILE_H });
+export { TILE };
+export const tileCenter = (col, row) => ({ x: col * TILE + TILE / 2, y: row * TILE + TILE / 2 });
 
 function dirBetween(fc, fr, tc, tr) {
   if (tc > fc) return "r";
@@ -114,23 +30,34 @@ function dirBetween(fc, fr, tc, tr) {
   return tr > fr ? "d" : "u";
 }
 
-function createActor(name, seat, rand) {
-  const c = tileCenter(seat.col, seat.row);
-  return {
-    name, state: "type", dir: seat.dir, x: c.x, y: c.y, col: seat.col, row: seat.row,
-    path: [], moveProgress: 0, frame: 0, frameTimer: 0,
-    wanderTimer: 0, wanderCount: 0, wanderLimit: int(rand, WANDER_MOVES_BEFORE_REST_MIN, WANDER_MOVES_BEFORE_REST_MAX),
-    seatTimer: range(rand, 1, 4), active: false, seat, rand,
+const stateFor = (mode) => (mode === "type" ? "type" : mode === "sit" ? "sit" : "idle");
+export const isSeated = (a) => a.state === "type" || a.state === "sit";
+
+function createActor(name, p, walkIn) {
+  const a = {
+    name, char: p.char ?? 0, card: p.card, col: p.col, row: p.row, ...tileCenter(p.col, p.row),
+    dir: p.dir || "d", state: stateFor(p.mode), path: [], moveProgress: 0, frame: 0, frameTimer: 0,
+    street: null, sx: 0, sy: 0, errand: null, faceTimer: 0, faceDir: null, faceTarget: null,
   };
+  // Agents that join later walk in from the top of the lane instead of appearing at their desk.
+  if (walkIn) { a.card = null; a.street = { from: null, to: p.card, d: 0 }; a.state = "walk"; }
+  return a;
 }
 
-function goTo(a, path, countWander) {
-  a.path = path; a.moveProgress = 0; a.state = "walk"; a.frame = 0; a.frameTimer = 0;
-  if (countWander) a.wanderCount++;
+/** Where the agent is headed: its errand spot while on an errand, else its placement. */
+const goalOf = (a, p) => (a.errand && a.errand.phase !== "back" ? a.errand.spot : p);
+
+function walkFrame(a) {
+  if (a.frameTimer >= WALK_FRAME_DURATION_SEC) { a.frameTimer -= WALK_FRAME_DURATION_SEC; a.frame = (a.frame + 1) % 4; }
 }
 
-function pathToSeat(a, blocked) {
-  return findPath(a.col, a.row, a.seat.col, a.seat.row, blocked, a.seat);
+function snap(a) { const c = tileCenter(a.col, a.row); a.x = c.x; a.y = c.y; }
+
+/** The tile the agent is walking to in its current card: the goal, or its own door when the goal is elsewhere. */
+function legEnd(a, g) {
+  if (a.card === g.card) return { col: g.col, row: g.row };
+  const d = slotOf(a.card, "door");
+  return d ? { col: d.col, row: d.row } : { col: g.col, row: g.row };
 }
 
 function stepAlongPath(a, dt) {
@@ -144,161 +71,92 @@ function stepAlongPath(a, dt) {
   if (a.moveProgress >= 1) {
     a.col = next.col; a.row = next.row; a.x = to.x; a.y = to.y;
     a.path.shift(); a.moveProgress = 0;
+    return true;
   }
+  return false;
 }
 
-/** One frame of the port of PA's updateCharacter. */
-export function updateActor(a, dt, tiles, blocked = BLOCKED) {
+function finishErrand(a, actors) {
+  const l = a.errand?.listener && actors.get(a.errand.listener);
+  if (l) l.faceTarget = null;
+  a.errand = null;
+}
+
+/** One frame for one actor. `p` is its placement, `layout` the hall layout (for streets). */
+export function updateActor(a, p, dt, layout, actors = new Map()) {
   a.frameTimer += dt;
   if (a.faceTimer > 0) a.faceTimer -= dt;
-  if (a.errand) return updateErrand(a, dt, blocked);
-  if (a.done) return updateDone(a, dt, blocked);
-  // Got up from a lounge chair that is not this agent's own seat: stand first, then head to the desk.
-  if (a.state === "type" && !(a.col === a.seat.col && a.row === a.seat.row)) { a.state = "idle"; a.frame = 0; a.wanderTimer = 0; }
-  if (a.state === "type") {
-    if (a.frameTimer >= TYPE_FRAME_DURATION_SEC) { a.frameTimer -= TYPE_FRAME_DURATION_SEC; a.frame = (a.frame + 1) % 2; }
-    if (!a.active) {
-      if (a.seatTimer > 0) { a.seatTimer -= dt; return; }
-      a.seatTimer = 0; a.state = "idle"; a.frame = 0; a.frameTimer = 0;
-      a.wanderTimer = range(a.rand, WANDER_PAUSE_MIN_SEC, WANDER_PAUSE_MAX_SEC);
-      a.wanderCount = 0;
-      a.wanderLimit = int(a.rand, WANDER_MOVES_BEFORE_REST_MIN, WANDER_MOVES_BEFORE_REST_MAX);
-    }
+  const g = goalOf(a, p);
+
+  if (a.street) {
+    const pts = routeBetween(layout, a.street.from, a.street.to);
+    if (!pts) return; // the room is not laid out yet: wait where they are
+    walkFrame(a);
+    a.street.d += STREET_PX_PER_SEC * dt;
+    const pos = pointAlong(pts, a.street.d);
+    a.sx = pos.x; a.sy = pos.y; a.dir = pos.dir;
+    if (!pos.end) return;
+    // In by the door; the next frame walks to the slot.
+    const door = slotOf(a.street.to, "door");
+    a.card = a.street.to; a.col = door.col; a.row = door.row; snap(a);
+    a.street = null; a.state = "idle"; a.dir = "u"; a.frame = 0;
     return;
   }
-  if (a.state === "idle") {
-    a.frame = 0;
-    if (a.active) {
-      const path = pathToSeat(a, blocked);
-      if (path.length > 0) goTo(a, path, false);
-      else { a.state = "type"; a.dir = a.seat.dir; a.frame = 0; a.frameTimer = 0; }
-      return;
-    }
-    a.wanderTimer -= dt;
-    if (a.wanderTimer <= 0) {
-      if (a.wanderCount >= a.wanderLimit) {
-        const path = pathToSeat(a, blocked);
-        if (path.length > 0) { goTo(a, path, false); return; }
-      }
-      if (tiles.length > 0) {
-        const t = tiles[Math.floor(a.rand() * tiles.length)];
-        const path = findPath(a.col, a.row, t.col, t.row, blocked, a.seat);
-        if (path.length > 0) goTo(a, path, true);
-      }
-      a.wanderTimer = range(a.rand, WANDER_PAUSE_MIN_SEC, WANDER_PAUSE_MAX_SEC);
-    }
-    return;
-  }
-  // walk
-  if (a.frameTimer >= WALK_FRAME_DURATION_SEC) { a.frameTimer -= WALK_FRAME_DURATION_SEC; a.frame = (a.frame + 1) % 4; }
-  if (a.path.length === 0) {
-    const c = tileCenter(a.col, a.row);
-    a.x = c.x; a.y = c.y;
-    const atSeat = a.col === a.seat.col && a.row === a.seat.row;
-    if (atSeat) {
-      a.state = "type"; a.dir = a.seat.dir;
-      if (!a.active) {
-        a.seatTimer = range(a.rand, SEAT_REST_MIN_SEC, SEAT_REST_MAX_SEC);
-        a.wanderCount = 0;
-        a.wanderLimit = int(a.rand, WANDER_MOVES_BEFORE_REST_MIN, WANDER_MOVES_BEFORE_REST_MAX);
-      }
-    } else {
-      a.state = "idle";
-      a.wanderTimer = range(a.rand, WANDER_PAUSE_MIN_SEC, WANDER_PAUSE_MAX_SEC);
-    }
-    a.frame = 0; a.frameTimer = 0;
-    return;
-  }
-  stepAlongPath(a, dt);
-  if (a.active) {
-    // Became active mid-wander: head for the chair instead.
-    const last = a.path[a.path.length - 1];
-    if (!last || last.col !== a.seat.col || last.row !== a.seat.row) {
-      const np = pathToSeat(a, blocked);
-      if (np.length > 0) { a.path = np; a.moveProgress = 0; }
-    }
-  }
-}
 
-// Where finished agents wait: the chairs around the war-table, facing it.
-export const LOUNGE = [
-  { col: 9, row: 6, dir: "u" }, { col: 10, row: 3, dir: "d" },
-  { col: 7, row: 4, dir: "r" }, { col: 12, row: 4, dir: "l" },
-  { col: 10, row: 6, dir: "u" }, { col: 9, row: 3, dir: "d" },
-];
-/** Where the coordinator stands to address everybody (@all): below the war-table, facing it. */
-export const TABLE_SPOT = { col: 9, row: 7, dir: "u" };
-
-function walkFrame(a) {
-  if (a.frameTimer >= WALK_FRAME_DURATION_SEC) { a.frameTimer -= WALK_FRAME_DURATION_SEC; a.frame = (a.frame + 1) % 4; }
-}
-
-function arrive(a) {
-  const c = tileCenter(a.col, a.row);
-  a.x = c.x; a.y = c.y; a.state = "idle"; a.frame = 0; a.frameTimer = 0;
-}
-
-/** A finished agent leaves the desk and waits at its lounge spot. */
-function updateDone(a, dt, blocked) {
-  const L = a.lounge || LOUNGE[0];
   if (a.state === "walk") {
     walkFrame(a);
-    if (a.path.length === 0) { arrive(a); a.state = "type"; a.dir = L.dir || "d"; return; }
-    stepAlongPath(a, dt);
-    return;
+    if (a.path.length) {
+      const reached = stepAlongPath(a, dt);
+      if (!reached) return;
+      // On every tile: drop the path when the goal moved, the next frame plans a new one.
+      const end = legEnd(a, goalOf(a, p));
+      const last = a.path[a.path.length - 1];
+      if (a.path.length && (last.col !== end.col || last.row !== end.row)) { a.path = []; a.state = "idle"; return; }
+      if (a.path.length) return;
+    }
+    a.state = "idle"; a.frame = 0; a.frameTimer = 0;
   }
-  a.frame = 0;
-  if (a.col === L.col && a.row === L.row) { a.state = "type"; a.dir = L.dir || "d"; return; }
-  const path = findPath(a.col, a.row, L.col, L.row, blocked, L);
-  if (path.length > 0) goTo(a, path, false);
-}
 
-/** Walk to a spot, say something for a moment, walk back to the chair. */
-function updateErrand(a, dt, blocked) {
-  const e = a.errand;
-  if (e.phase === "go") {
-    if (a.state === "walk") {
-      walkFrame(a);
-      if (a.path.length === 0) { arrive(a); a.dir = e.spot.dir; e.phase = "talk"; e.timer = ERRAND_TALK_SEC; return; }
-      stepAlongPath(a, dt);
+  // Not walking: leave for another card, walk to the goal, or settle on it.
+  if (a.card !== g.card) {
+    const door = slotOf(a.card, "door");
+    if (!door) { a.card = g.card; a.col = g.col; a.row = g.row; snap(a); return; }
+    if (a.col === door.col && a.row === door.row) {
+      a.street = { from: a.card, to: g.card, d: 0 };
+      a.state = "walk"; a.frame = 0;
+      const pos = pointAlong(routeBetween(layout, a.card, g.card) || [[0, 0]], 0);
+      a.sx = pos.x; a.sy = pos.y;
+      a.card = null;
       return;
     }
-    const path = findPath(a.col, a.row, e.spot.col, e.spot.row, blocked, a.seat);
-    if (path.length > 0) goTo(a, path, false);
-    else { arrive(a); a.dir = e.spot.dir; e.phase = "talk"; e.timer = ERRAND_TALK_SEC; }
+    const path = findPath(a.card, a.col, a.row, door.col, door.row);
+    if (path.length) { a.path = path; a.state = "walk"; a.moveProgress = 0; a.frame = 0; }
+    else { a.col = door.col; a.row = door.row; snap(a); }
     return;
   }
-  if (e.phase === "talk") {
-    a.state = "idle"; a.frame = 0;
-    e.timer -= dt;
-    if (e.timer <= 0) e.phase = "back";
-    return;
+  if (a.col !== g.col || a.row !== g.row) {
+    const path = findPath(a.card, a.col, a.row, g.col, g.row, g);
+    if (path.length) { a.path = path; a.state = "walk"; a.moveProgress = 0; a.frame = 0; return; }
+    a.col = g.col; a.row = g.row; snap(a); // unreachable: put them there rather than freeze
   }
-  // back
-  if (a.state === "walk") {
-    walkFrame(a);
-    if (a.path.length === 0) { arrive(a); finishErrand(a); return; }
-    stepAlongPath(a, dt);
-    return;
+  // On the goal tile.
+  if (a.errand) {
+    if (a.errand.phase === "go") { a.errand.phase = "talk"; a.errand.timer = ERRAND_TALK_SEC; }
+    else if (a.errand.phase === "talk") { a.errand.timer -= dt; if (a.errand.timer <= 0) a.errand.phase = "back"; }
+    else finishErrand(a, actors);
   }
-  const path = pathToSeat(a, blocked);
-  if (path.length > 0) goTo(a, path, false);
-  else finishErrand(a);
+  const st = a.errand ? "idle" : stateFor(g.mode);
+  if (a.state !== st) { a.state = st; a.frame = 0; a.frameTimer = 0; }
+  a.dir = g.dir || a.dir;
+  if (a.state === "type" && a.frameTimer >= TYPE_FRAME_DURATION_SEC) { a.frameTimer -= TYPE_FRAME_DURATION_SEC; a.frame = (a.frame + 1) % 2; }
 }
 
-function finishErrand(a) {
-  a.errand = null; a.state = "type"; a.dir = a.seat.dir; a.frame = 0; a.frameTimer = 0;
-  a.seatTimer = range(a.rand, 1, 3);
-}
-
-export const ERRAND_TALK_SEC = 2.6;
-
-/** The free tile next to a seat from which to talk to whoever sits there: nearest first, in front of them preferred. */
-export function talkSpot(seat, blocked = BLOCKED) {
+/** The free tile next to a seat in its card from which to talk to whoever sits there: nearest, in front preferred. */
+export function talkSpot(card, seat) {
   let best = null;
   for (let r = seat.row - 3; r <= seat.row + 3; r++) {
     for (let c = seat.col - 3; c <= seat.col + 3; c++) {
-      if (!isWalkable(c, r, blocked)) continue;
+      if (!isWalkable(card, c, r)) continue;
       const d = Math.abs(c - seat.col) + Math.abs(r - seat.row);
       if (d === 0) continue;
       const score = d * 10 + (r < seat.row ? 4 : 0) + Math.abs(c - seat.col);
@@ -306,33 +164,34 @@ export function talkSpot(seat, blocked = BLOCKED) {
     }
   }
   if (!best) return null;
-  return { col: best.col, row: best.row, dir: dirBetween(best.col, best.row, seat.col, seat.row) };
+  return { card, col: best.col, row: best.row, dir: dirBetween(best.col, best.row, seat.col, seat.row), mode: "stand" };
 }
 
 /**
- * `from` posted to `to` ("all" for a broadcast): the sender walks over to say it, the listener turns to look.
- * Returns true when an errand started (the sender is free, at a desk or idle, and the target is in the office).
+ * `from` posted to `to` ("all" for a broadcast): the author walks over (through the streets when the other agent
+ * is in another room), says it, and walks back. A broadcast from the coordinator goes to the door of the busiest
+ * other room; from anyone else, to the coordinator. Returns true when an errand started.
  */
 export function startErrand(actors, from, to) {
   const a = actors.get(from);
-  if (!a || a.errand || a.done) return false;
-  let spot;
-  let label;
+  if (!a || a.errand || a.street) return false;
   let listener = null;
-  if (to === "all") {
-    spot = TABLE_SPOT; label = "@all";
+  let spot = null;
+  if (to === "all" && from === "coordinator") {
+    const count = new Map();
+    for (const x of actors.values()) if (x !== a && x.card && x.card !== a.card) count.set(x.card, (count.get(x.card) || 0) + 1);
+    const card = [...count.entries()].sort((p, q) => q[1] - p[1])[0]?.[0];
+    const enter = card && slotOf(card, "enter");
+    if (!enter) return false;
+    spot = { card, col: enter.col, row: enter.row, dir: "u", mode: "stand" };
   } else {
-    listener = actors.get(to);
-    if (!listener || listener === a) return false;
-    spot = talkSpot(listener.seat);
-    label = `@${to}`;
+    listener = actors.get(to === "all" ? "coordinator" : to);
+    if (!listener || listener === a || !listener.card || listener.street) return false;
+    spot = talkSpot(listener.card, listener);
     if (!spot) return false;
   }
-  a.errand = { phase: "go", to, label, spot, timer: 0 };
-  if (listener && !listener.errand) {
-    // The listener looks toward the visitor while they are talking.
-    listener.faceTarget = { dir: dirBetween(listener.col, listener.row, spot.col, spot.row), until: 0 };
-  }
+  a.errand = { phase: "go", to, label: to === "all" ? "@all" : `@${to}`, spot, timer: 0, listener: listener?.name ?? null };
+  if (listener && !listener.errand) listener.faceTarget = { dir: dirBetween(listener.col, listener.row, spot.col, spot.row) };
   return true;
 }
 
@@ -344,43 +203,24 @@ export function lookAtViewer(actors, name, seconds = 1.6) {
   return true;
 }
 
-const sig = (a) => `${a.state}|${a.dir}|${a.frame}|${a.x.toFixed(2)}|${a.y.toFixed(2)}|${a.active}|${a.errand?.phase ?? ''}|${a.faceTimer > 0 ? 1 : 0}|${a.done ? 1 : 0}`;
-
-/** The lounge spot for the nth finished agent (stable by name among those already waiting there). */
-function loungeIndex(actors, name) {
-  const taken = new Set();
-  for (const [k, x] of actors) {
-    if (k === name) continue;
-    if (x.done && x.lounge) taken.add(LOUNGE.indexOf(x.lounge));
-    else if (x.seat) { const i = LOUNGE.findIndex((l) => l.col === x.seat.col && l.row === x.seat.row); if (i >= 0) taken.add(i); }
-  }
-  for (let i = 0; i < LOUNGE.length; i++) if (!taken.has(i)) return i;
-  return hash(name) % LOUNGE.length;
-}
+const sig = (a) => `${a.card}|${a.state}|${a.dir}|${a.frame}|${a.x.toFixed(1)}|${a.y.toFixed(1)}|${a.street ? a.street.d.toFixed(1) : ""}|${a.errand?.phase ?? ""}|${a.faceTimer > 0 ? 1 : 0}|${a.faceTarget ? 1 : 0}`;
 
 /**
- * actors: Map name -> actor. nodes: [{ name, status, bay: { slot } }].
- * Returns true when anything an observer can see changed (position, pose or frame).
+ * actors: Map name -> actor. placements: Map name -> { card, col, row, dir, mode, char } (hall.js assignRooms).
+ * opts.layout: the hall layout (streets). opts.walkIn: new agents walk in from the street (false on first sight).
+ * Returns true when anything an observer can see changed.
+ * @param {{ layout?: any, walkIn?: boolean }} [opts]
  */
-export function stepActors(actors, nodes, dt) {
-  const tiles = walkableTiles();
+export function stepActors(actors, placements, dt, opts = {}) {
   let changed = false;
-  const seen = new Set();
-  for (const n of nodes) {
-    const seat = n.bay && SEATS[n.bay.slot];
-    if (!seat) continue;
-    seen.add(n.name);
-    let a = actors.get(n.name);
-    if (!a) { a = createActor(n.name, seat, makeRng(hash(n.name))); actors.set(n.name, a); changed = true; }
+  for (const [name, p] of placements) {
+    let a = actors.get(name);
+    if (!a) { a = createActor(name, p, Boolean(opts.walkIn && opts.layout)); actors.set(name, a); changed = true; }
     const before = sig(a);
-    a.active = atDesk(n.status);
-    const wasDone = a.done;
-    a.done = n.status === "done" && !a.errand;
-    if (a.done && !wasDone) a.lounge = LOUNGE[loungeIndex(actors, n.name)];
-    updateActor(a, dt, tiles);
+    updateActor(a, p, dt, opts.layout, actors);
     if (sig(a) !== before) changed = true;
   }
-  for (const k of [...actors.keys()]) if (!seen.has(k)) { actors.delete(k); changed = true; }
+  for (const k of [...actors.keys()]) if (!placements.has(k)) { actors.delete(k); changed = true; }
   return changed;
 }
 
@@ -388,12 +228,19 @@ export function stepActors(actors, nodes, dt) {
 export function poseOf(a) {
   if (a.state === "walk") return { dir: a.dir, frame: WALK_FRAMES[a.frame % 4] };
   // Not walking: a click turns the agent to the viewer; a visitor makes the listener look at them.
-  const face = a.faceTimer > 0 ? a.faceDir : (a.errand ? null : (a.faceTarget && a.faceTarget.dir) || null);
+  const face = a.faceTimer > 0 ? a.faceDir : (a.errand ? null : a.faceTarget?.dir || null);
   if (face && a.state === "idle") return { dir: face, frame: STAND_FRAME };
-  if (face && a.state === "type" && a.faceTimer > 0) return { dir: face, frame: SEATED_FRAME };
-  if (a.state === "type") return { dir: a.dir, frame: a.active ? TYPE_FRAMES[a.frame % 2] : SEATED_FRAME };
+  if (face && isSeated(a) && a.faceTimer > 0) return { dir: face, frame: SEATED_FRAME };
+  if (a.state === "type") return { dir: a.dir, frame: TYPE_FRAMES[a.frame % 2] };
+  if (a.state === "sit") return { dir: a.dir, frame: SEATED_FRAME };
   return { dir: a.dir, frame: STAND_FRAME };
 }
+
+/**
+ * The sprite box of an agent standing (or seated) on (x, y), the tile centre in card art px: 16 x 32, anchored at
+ * its bottom centre, seated 6 px lower (PA). It is also the click target, so neighbours never share one.
+ */
+export const spriteRect = (x, y, seated) => ({ x: x - TILE / 2, y: y + (seated ? SITTING_OFFSET_PX : 0) - 2 * TILE, w: TILE, h: 2 * TILE });
 
 /** App-relative image path of a sliced frame (see scripts/slice-sprites.mjs). */
 export const spritePath = (char, dir, frame) => `mods/swarm/assets/sprites/c${char}-${dir}-${frame}.png`;

@@ -1,0 +1,539 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Guild hall (bento): only the rooms a Quest needs</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0;background:#0b0d14;color:#e6e8ee;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif}
+button{font-family:inherit}
+.h-pill{cursor:pointer;border:1px solid #2f3646;background:#151a26;color:#c8cfdf;border-radius:999px;padding:6px 12px;font-size:12px;line-height:1.2;white-space:nowrap}
+.h-pill:hover{background:#1c2232}
+.h-pill:focus-visible,.h-btn:focus-visible{outline:2px solid #7aa2f7;outline-offset:2px}
+.h-btn{cursor:pointer;border:1px solid #2f3646;background:#151a26;color:#e6e8ee;border-radius:8px;padding:7px 14px;font-size:12.5px}
+.h-btn:hover{background:#1c2232}
+.h-panel{border:1px solid #232a3a;background:#10141f;border-radius:12px}
+.h-stage{position:relative;width:1408px;overflow:visible}
+.h-stage>img{position:absolute;image-rendering:pixelated;pointer-events:none}
+.h-st{position:absolute;left:0;top:0;background:#1a1522;border:1px solid #2e2538;border-radius:6px;box-sizing:border-box;pointer-events:none}
+.h-pos{position:absolute;left:0;top:0}
+.h-in{position:relative;box-sizing:border-box;border:1px solid #2a3040;background:#14111c;border-radius:10px;overflow:hidden;animation:h-in .22s cubic-bezier(0.23,1,0.32,1)}
+.h-head{height:26px;box-sizing:border-box;padding:0 10px;display:flex;align-items:center;gap:8px;background:#0e111a;border-bottom:1px solid #232a3a;font-size:11.5px;white-space:nowrap}
+.h-art{position:relative;overflow:hidden;image-rendering:pixelated}
+.h-art img{position:absolute;image-rendering:pixelated}
+.h-tag{position:absolute;transform:translateX(-50%);padding:1px 6px;border-radius:4px;font-size:10px;font-weight:600;white-space:nowrap;background:#0d1018dd;pointer-events:none}
+.h-bub{position:absolute;transform:translateX(-50%);padding:2px 8px;background:#f6ead0;border:1px solid #6e4a2f;color:#3f2a1e;font-size:11px;font-weight:600;white-space:nowrap;border-radius:2px;pointer-events:none}
+@keyframes h-in{from{opacity:0;transform:scale(.97)}to{opacity:1;transform:scale(1)}}
+@media (prefers-reduced-motion: reduce){.h-pos{transition:opacity .2s !important}.h-in{animation:none}}
+</style>
+</helmet>
+<div style="width:1440px;min-height:2300px;padding:24px 16px 28px;box-sizing:border-box;">
+  <div style="display:flex;align-items:flex-end;gap:16px;margin-bottom:6px;">
+    <div style="font-size:24px;font-weight:700;letter-spacing:-.01em;">{{ hall.title }}</div>
+    <div style="font-size:13px;color:#8892a8;padding-bottom:4px;">{{ hall.sub }}</div>
+  </div>
+
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:12px 0 10px;">
+    <span style="font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#8892a8;width:62px;">Quest</span>
+    <sc-for list="{{ questPills }}" as="p" hint-placeholder-count="3">
+      <button class="h-pill" id="{{ p.id }}" onClick="{{ p.pick }}" style="{{ p.style }}">{{ p.name }}</button>
+    </sc-for>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 10px;">
+    <span style="font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#8892a8;width:62px;">Stage</span>
+    <sc-for list="{{ stagePills }}" as="p" hint-placeholder-count="8">
+      <button class="h-pill" id="{{ p.id }}" onClick="{{ p.pick }}" style="{{ p.style }}">{{ p.name }}</button>
+    </sc-for>
+    <button class="h-btn" onClick="{{ toggle }}" style="margin-left:auto;">{{ playLabel }}</button>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px;">
+    <span style="font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#8892a8;width:62px;">Recipe</span>
+    <sc-for list="{{ recipePills }}" as="p" hint-placeholder-count="3">
+      <button class="h-pill" onClick="{{ p.pick }}" style="{{ p.style }}">{{ p.name }}</button>
+    </sc-for>
+    <span style="font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#8892a8;margin-left:14px;">Smiths</span>
+    <sc-for list="{{ countPills }}" as="p" hint-placeholder-count="5">
+      <button class="h-pill" id="{{ p.id }}" onClick="{{ p.pick }}" style="{{ p.style }}">{{ p.name }}</button>
+    </sc-for>
+    <span style="font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#8892a8;margin-left:14px;">Events</span>
+    <sc-for list="{{ eventPills }}" as="p" hint-placeholder-count="2">
+      <button class="h-pill" onClick="{{ p.pick }}" style="{{ p.style }}">{{ p.name }}</button>
+    </sc-for>
+  </div>
+
+  <div style="display:flex;gap:16px;margin-bottom:16px;align-items:stretch;">
+    <div class="h-panel" style="width:520px;flex:none;padding:14px 16px;">
+      <div style="font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#7aa2f7;">{{ cap.title }}</div>
+      <div style="font-size:14px;line-height:1.5;margin-top:6px;">{{ cap.text }}</div>
+      <div style="display:flex;gap:16px;margin-top:12px;font-size:12px;color:#8892a8;">
+        <span>Agents <b style="color:#e6e8ee;">{{ stat.agents }}</b></span>
+        <span>Rooms open <b style="color:#e6e8ee;">{{ stat.rooms }}</b></span>
+        <span>Waiting for you <b style="color:{{ stat.waitColor }};">{{ stat.wait }}</b></span>
+      </div>
+    </div>
+    <div class="h-panel" style="flex:1;padding:14px 16px;">
+      <div style="font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#8892a8;margin-bottom:8px;">How the hall changes</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px 24px;">
+        <sc-for list="{{ rules }}" as="r" hint-placeholder-count="6">
+          <div style="font-size:12.5px;line-height:1.45;color:#aab2c5;"><b style="color:#e6e8ee;">{{ r.title }}</b> {{ r.text }}</div>
+        </sc-for>
+      </div>
+    </div>
+  </div>
+
+  <div class="h-stage" style="{{ stageStyle }}">
+    <sc-for list="{{ streets }}" as="s" hint-placeholder-count="12">
+      <div class="h-st" style="{{ s.style }}"></div>
+    </sc-for>
+    <sc-for list="{{ cards }}" as="c" hint-placeholder-count="10">
+      <div class="h-pos" style="{{ c.posStyle }}">
+        <div class="h-in" style="{{ c.boxStyle }}">
+          <div class="h-head">
+            <span style="font-weight:700;color:#e6e8ee;">{{ c.title }}</span>
+            <span style="color:#8892a8;">{{ c.sub }}</span>
+            <span style="{{ c.needStyle }}">{{ c.need }}</span>
+            <span style="margin-left:auto;color:#8892a8;">{{ c.count }}</span>
+          </div>
+          <div class="h-art" style="{{ c.artStyle }}">
+            <img src="{{ c.base }}" style="{{ c.imgStyle }}">
+            <sc-for list="{{ c.layers }}" as="l" hint-placeholder-count="30">
+              <img src="{{ l.src }}" style="{{ l.style }}">
+            </sc-for>
+            <img src="{{ c.light }}" style="{{ c.imgStyle }}pointer-events:none;">
+            <sc-for list="{{ c.tags }}" as="t" hint-placeholder-count="6">
+              <div class="h-tag" style="{{ t.style }}">{{ t.text }}</div>
+            </sc-for>
+            <sc-for list="{{ c.bubbles }}" as="b" hint-placeholder-count="2">
+              <div class="h-bub" style="{{ b.style }}">{{ b.text }}</div>
+            </sc-for>
+          </div>
+        </div>
+      </div>
+    </sc-for>
+    <sc-for list="{{ walkers }}" as="w" hint-placeholder-count="6">
+      <img src="{{ w.src }}" style="{{ w.style }}">
+    </sc-for>
+    <sc-for list="{{ wtags }}" as="t" hint-placeholder-count="6">
+      <div class="h-tag" style="{{ t.style }}">{{ t.text }}</div>
+    </sc-for>
+  </div>
+</div>
+</x-dc>
+
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":2300},"stage":{"editor":"int","default":0,"min":0,"max":7,"section":"Start"}}'>
+const DATA = {"archive":{"cols":14,"rows":9,"furn":[["furn-0.png",48,48,32,32,80],["furn-1.png",48,32,16,16,48],["furn-2.png",64,32,16,16,48],["furn-3.png",48,80,16,16,97],["furn-4.png",64,80,16,16,97],["furn-5.png",128,48,32,32,80],["furn-6.png",128,32,16,16,48],["furn-7.png",144,32,16,16,48],["furn-8.png",128,80,16,16,97],["furn-9.png",144,80,16,16,97],["furn-10.png",16,32,16,32,64],["furn-11.png",192,32,16,32,64],["furn-12.png",96,32,16,32,64],["furn-13.png",192,80,16,32,112],["furn-14.png",64,48,16,16,80.5],["furn-15.png",144,64,16,16,80.5]],"blocked":[[0,0],[1,0],[2,0],[3,0],[4,0],[5,0],[6,0],[7,0],[8,0],[9,0],[10,0],[11,0],[12,0],[13,0],[0,1],[1,1],[2,1],[3,1],[4,1],[5,1],[6,1],[7,1],[8,1],[9,1],[10,1],[11,1],[12,1],[13,1],[0,2],[3,2],[4,2],[8,2],[9,2],[13,2],[0,3],[1,3],[4,3],[6,3],[12,3],[13,3],[0,4],[3,4],[4,4],[8,4],[9,4],[13,4],[0,5],[3,5],[4,5],[8,5],[9,5],[13,5],[0,6],[12,6],[13,6],[0,7],[13,7],[0,8],[1,8],[2,8],[3,8],[4,8],[5,8],[8,8],[9,8],[10,8],[11,8],[12,8],[13,8]],"slots":{"archive-1":[3,2,"d","seat"],"archive-2":[4,2,"d","seat"],"archive-3":[8,2,"d","seat"],"archive-4":[9,2,"d","seat"],"archive-5":[3,5,"u","seat"],"archive-6":[4,5,"u","seat"],"archive-7":[8,5,"u","seat"],"archive-8":[9,5,"u","seat"],"door":[6,8,"d","door"],"enter":[6,7,"u","enter"]}},"council":{"cols":13,"rows":9,"furn":[["furn-0.png",64,48,64,32,80],["furn-1.png",80,32,16,16,48],["furn-2.png",96,32,16,16,48],["furn-3.png",80,80,16,16,97],["furn-4.png",96,80,16,16,97],["furn-5.png",48,48,16,16,64],["furn-6.png",128,48,16,16,64],["furn-7.png",160,32,16,32,64],["furn-8.png",16,80,16,32,112],["furn-9.png",80,48,16,16,80.5],["furn-10.png",176,80,16,16,96]],"blocked":[[0,0],[1,0],[2,0],[3,0],[4,0],[5,0],[6,0],[7,0],[8,0],[9,0],[10,0],[11,0],[12,0],[0,1],[1,1],[2,1],[3,1],[4,1],[5,1],[6,1],[7,1],[8,1],[9,1],[10,1],[11,1],[12,1],[0,2],[5,2],[6,2],[12,2],[0,3],[3,3],[4,3],[5,3],[6,3],[7,3],[8,3],[10,3],[12,3],[0,4],[4,4],[5,4],[6,4],[7,4],[12,4],[0,5],[5,5],[6,5],[11,5],[12,5],[0,6],[1,6],[12,6],[0,7],[12,7],[0,8],[1,8],[2,8],[3,8],[4,8],[5,8],[8,8],[9,8],[10,8],[11,8],[12,8]],"slots":{"council-1":[5,2,"d","seat"],"council-2":[6,2,"d","seat"],"council-3":[3,3,"r","seat"],"council-4":[8,3,"l","seat"],"council-5":[5,5,"u","seat"],"council-6":[6,5,"u","seat"],"door":[6,8,"d","door"],"enter":[6,7,"u","enter"]}},"forge-row":{"cols":26,"rows":11,"furn":[["furn-0.png",64,48,48,48,96],["furn-1.png",80,64,16,32,96.5],["furn-2.png",96,80,16,16,96.5],["furn-3.png",80,96,16,16,113],["furn-4.png",144,48,48,48,96],["furn-5.png",160,64,16,32,96.5],["furn-6.png",176,80,16,16,96.5],["furn-7.png",160,96,16,16,113],["furn-8.png",224,48,48,48,96],["furn-9.png",240,64,16,32,96.5],["furn-10.png",256,80,16,16,96.5],["furn-11.png",240,96,16,16,113],["furn-12.png",304,48,48,48,96],["furn-13.png",320,64,16,32,96.5],["furn-14.png",336,80,16,16,96.5],["furn-15.png",320,96,16,16,113],["furn-16.png",128,80,16,32,112],["furn-17.png",288,80,16,32,112],["furn-18.png",352,96,16,32,128],["furn-19.png",16,128,16,16,144],["furn-20.png",32,32,16,32,64],["furn-21.png",368,48,16,32,80]],"blocked":[[0,0],[1,0],[2,0],[3,0],[4,0],[5,0],[6,0],[7,0],[8,0],[9,0],[10,0],[11,0],[12,0],[13,0],[14,0],[15,0],[16,0],[17,0],[18,0],[19,0],[20,0],[21,0],[22,0],[23,0],[24,0],[25,0],[0,1],[1,1],[2,1],[3,1],[4,1],[5,1],[6,1],[7,1],[8,1],[9,1],[10,1],[11,1],[12,1],[13,1],[14,1],[15,1],[16,1],[17,1],[18,1],[19,1],[20,1],[21,1],[22,1],[23,1],[24,1],[25,1],[0,2],[25,2],[0,3],[2,3],[25,3],[0,4],[23,4],[25,4],[0,5],[4,5],[5,5],[9,5],[10,5],[14,5],[15,5],[19,5],[20,5],[25,5],[0,6],[5,6],[8,6],[10,6],[15,6],[18,6],[20,6],[25,6],[0,7],[22,7],[25,7],[0,8],[1,8],[25,8],[0,9],[25,9],[0,10],[1,10],[2,10],[3,10],[4,10],[5,10],[6,10],[7,10],[8,10],[9,10],[10,10],[11,10],[14,10],[15,10],[16,10],[17,10],[18,10],[19,10],[20,10],[21,10],[22,10],[23,10],[24,10],[25,10]],"slots":{"desk-1":[5,6,"u","seat"],"desk-2":[10,6,"u","seat"],"desk-3":[15,6,"u","seat"],"desk-4":[20,6,"u","seat"],"chip-1":[9,8,"d","stand"],"chip-2":[10,8,"d","stand"],"chip-3":[11,8,"d","stand"],"chip-4":[14,8,"d","stand"],"chip-5":[15,8,"d","stand"],"chip-6":[16,8,"d","stand"],"door":[12,10,"d","door"],"enter":[12,9,"u","enter"]}},"hearth":{"cols":12,"rows":13,"furn":[["furn-0.png",80,96,32,32,128],["furn-1.png",80,96,16,16,128.5],["furn-2.png",80,64,32,16,80],["furn-3.png",80,128,32,16,145],["furn-4.png",48,96,16,32,112],["furn-5.png",112,96,16,32,112],["furn-6.png",32,32,16,16,48],["furn-7.png",144,32,16,16,48],["furn-8.png",32,144,16,16,161],["furn-9.png",144,144,16,16,161],["furn-10.png",144,64,32,32,96],["furn-11.png",144,64,16,16,96.5],["furn-12.png",16,80,16,32,112],["furn-13.png",160,128,16,32,160],["furn-14.png",16,144,16,32,176],["furn-15.png",160,64,16,16,96.5]],"blocked":[[0,0],[1,0],[2,0],[3,0],[4,0],[5,0],[6,0],[7,0],[8,0],[9,0],[10,0],[11,0],[0,1],[1,1],[2,1],[3,1],[4,1],[5,1],[6,1],[7,1],[8,1],[9,1],[10,1],[11,1],[0,2],[2,2],[9,2],[11,2],[0,3],[11,3],[0,4],[5,4],[6,4],[9,4],[10,4],[11,4],[0,5],[9,5],[10,5],[11,5],[0,6],[1,6],[3,6],[5,6],[6,6],[7,6],[11,6],[0,7],[3,7],[5,7],[6,7],[7,7],[11,7],[0,8],[5,8],[6,8],[11,8],[0,9],[2,9],[9,9],[10,9],[11,9],[0,10],[1,10],[11,10],[0,11],[11,11],[0,12],[1,12],[2,12],[3,12],[4,12],[7,12],[8,12],[9,12],[10,12],[11,12]],"slots":{"lounge-1":[2,2,"d","seat"],"lounge-2":[9,2,"d","seat"],"lounge-3":[5,4,"d","seat"],"lounge-4":[6,4,"d","seat"],"lounge-5":[3,6,"r","seat"],"lounge-6":[7,6,"l","seat"],"lounge-7":[3,7,"r","seat"],"lounge-8":[7,7,"l","seat"],"lounge-9":[5,8,"u","seat"],"lounge-10":[6,8,"u","seat"],"lounge-11":[2,9,"u","seat"],"lounge-12":[9,9,"u","seat"],"lounge-13":[4,3,"d","stand"],"lounge-14":[5,3,"d","stand"],"lounge-15":[6,3,"d","stand"],"lounge-16":[7,3,"d","stand"],"lounge-17":[4,10,"u","stand"],"lounge-18":[5,10,"u","stand"],"lounge-19":[6,10,"u","stand"],"lounge-20":[7,10,"u","stand"],"lounge-21":[2,5,"r","stand"],"lounge-22":[2,7,"r","stand"],"lounge-23":[10,6,"l","stand"],"lounge-24":[10,7,"l","stand"],"door":[5,12,"d","door"],"enter":[5,11,"u","enter"]}},"keep":{"cols":16,"rows":10,"furn":[["furn-0.png",16,80,16,32,112],["furn-1.png",224,32,16,32,64],["furn-2.png",224,80,16,32,112],["furn-3.png",208,112,16,16,128],["furn-4.png",88,0,96,32,0.1],["furn-5.png",92,14,44,16,0.2],["furn-6.png",150,10,16,16,0.2],["furn-7.png",190,6,16,24,0.2],["furn-8.png",210,6,16,24,0.2],["furn-9.png",104,36,64,44,80],["furn-10.png",124,65,24,31,97]],"blocked":[[0,0],[1,0],[2,0],[3,0],[4,0],[5,0],[6,0],[7,0],[8,0],[9,0],[10,0],[11,0],[12,0],[13,0],[14,0],[15,0],[0,1],[1,1],[2,1],[3,1],[4,1],[5,1],[6,1],[7,1],[8,1],[9,1],[10,1],[11,1],[12,1],[13,1],[14,1],[15,1],[0,2],[15,2],[0,3],[6,3],[7,3],[8,3],[9,3],[10,3],[14,3],[15,3],[0,4],[6,4],[7,4],[8,4],[9,4],[10,4],[15,4],[0,5],[8,5],[15,5],[0,6],[1,6],[14,6],[15,6],[0,7],[13,7],[15,7],[0,8],[15,8],[0,9],[1,9],[2,9],[3,9],[4,9],[5,9],[8,9],[9,9],[10,9],[11,9],[12,9],[13,9],[14,9],[15,9]],"slots":{"keep-1":[8,5,"u","seat"],"stand-1":[5,5,"d","stand"],"stand-2":[11,5,"d","stand"],"stand-3":[10,6,"d","stand"],"door":[6,9,"d","door"],"enter":[6,8,"u","enter"],"parked":[13,2,"u","parked"]}},"pods":{"cols":11,"rows":9,"furn":[["furn-0.png",32,48,16,16,64],["furn-1.png",64,48,16,16,64],["furn-2.png",96,48,16,16,64],["furn-3.png",128,48,16,16,64],["furn-4.png",16,32,16,32,64],["furn-5.png",48,96,16,16,112],["furn-6.png",112,96,16,16,112],["furn-7.png",144,80,16,32,112]],"blocked":[[0,0],[1,0],[2,0],[3,0],[4,0],[5,0],[6,0],[7,0],[8,0],[9,0],[10,0],[0,1],[1,1],[2,1],[3,1],[4,1],[5,1],[6,1],[7,1],[8,1],[9,1],[10,1],[0,2],[10,2],[0,3],[1,3],[2,3],[4,3],[6,3],[8,3],[10,3],[0,4],[10,4],[0,5],[10,5],[0,6],[3,6],[7,6],[9,6],[10,6],[0,7],[10,7],[0,8],[1,8],[2,8],[3,8],[4,8],[7,8],[8,8],[9,8],[10,8]],"slots":{"pod-1":[2,3,"d","seat"],"pod-2":[4,3,"d","seat"],"pod-3":[6,3,"d","seat"],"pod-4":[8,3,"d","seat"],"door":[5,8,"d","door"],"enter":[5,7,"u","enter"]}},"summons":{"cols":8,"rows":9,"furn":[["furn-0.png",32,48,48,32,80],["furn-1.png",48,48,16,32,80.5],["furn-2.png",64,48,16,16,80.5],["furn-3.png",48,64,16,32,97],["furn-4.png",96,80,16,32,112],["furn-5.png",96,32,16,32,64],["furn-6.png",16,96,16,16,112]],"blocked":[[0,0],[1,0],[2,0],[3,0],[4,0],[5,0],[6,0],[7,0],[0,1],[1,1],[2,1],[3,1],[4,1],[5,1],[6,1],[7,1],[0,2],[7,2],[0,3],[6,3],[7,3],[0,4],[2,4],[3,4],[4,4],[7,4],[0,5],[3,5],[7,5],[0,6],[1,6],[6,6],[7,6],[0,7],[7,7],[0,8],[1,8],[2,8],[5,8],[6,8],[7,8]],"slots":{"summons-1":[3,5,"u","seat"],"stand-1":[2,6,"d","stand"],"stand-2":[4,6,"d","stand"],"stand-3":[5,4,"d","stand"],"door":[3,8,"d","door"],"enter":[3,7,"u","enter"],"mailbox":[1,2,"u","mailbox"]}},"watch":{"cols":12,"rows":9,"furn":[["furn-0.png",16,48,32,32,80],["furn-1.png",16,32,16,16,48],["furn-2.png",32,32,16,16,48],["furn-3.png",16,80,16,16,97],["furn-4.png",32,80,16,16,97],["furn-5.png",16,48,16,16,80.5],["furn-6.png",80,48,32,32,80],["furn-7.png",80,32,16,16,48],["furn-8.png",96,32,16,16,48],["furn-9.png",80,80,16,16,97],["furn-10.png",96,80,16,16,97],["furn-11.png",80,48,16,16,80.5],["furn-12.png",144,48,32,32,80],["furn-13.png",144,48,16,16,80.5],["furn-14.png",160,48,16,16,80.5],["furn-15.png",128,32,16,32,64],["furn-16.png",160,80,16,32,112]],"blocked":[[0,0],[1,0],[2,0],[3,0],[4,0],[5,0],[6,0],[7,0],[8,0],[9,0],[10,0],[11,0],[0,1],[1,1],[2,1],[3,1],[4,1],[5,1],[6,1],[7,1],[8,1],[9,1],[10,1],[11,1],[0,2],[1,2],[2,2],[5,2],[6,2],[11,2],[0,3],[8,3],[11,3],[0,4],[1,4],[2,4],[5,4],[6,4],[9,4],[10,4],[11,4],[0,5],[1,5],[2,5],[5,5],[6,5],[11,5],[0,6],[10,6],[11,6],[0,7],[11,7],[0,8],[1,8],[2,8],[3,8],[4,8],[7,8],[8,8],[9,8],[10,8],[11,8]],"slots":{"watch-1":[1,2,"d","seat"],"watch-2":[2,2,"d","seat"],"watch-3":[5,2,"d","seat"],"watch-4":[6,2,"d","seat"],"watch-5":[1,5,"u","seat"],"watch-6":[2,5,"u","seat"],"watch-7":[5,5,"u","seat"],"watch-8":[6,5,"u","seat"],"door":[5,8,"d","door"],"enter":[5,7,"u","enter"]}}};
+const T = 16, K = 2, HEAD = 26, GAP = 16, W = 1392, LANE = W + 8, STREET_SPEED = 300;
+const key = (c, r) => c + "," + r;
+for (const d of Object.values(DATA)) d.block = new Set(d.blocked.map((p) => key(p[0], p[1])));
+const roomOf = (card) => (card.indexOf("forge") === 0 ? "forge-row" : card);
+const D = (card) => DATA[roomOf(card)];
+const WALK = [0, 1, 2, 1], TYPE = [3, 4];
+const CARDS = ["keep", "summons", "archive", "council", "forge1", "forge2", "forge3", "pods", "watch", "hearth"];
+const TITLES = { summons: ["Summons", "the quest comes in"], archive: ["Archive", "sages read"], council: ["Council", "the one ask"], keep: ["Keep", "Guildmaster's office"], forge1: ["Forge", "row 1"], forge2: ["Forge", "row 2"], forge3: ["Forge", "row 3"], watch: ["Warden's Watch", "checks"], pods: ["Quota pods", "asleep until reset"], hearth: ["Hearth", "done and checked"] };
+const STAGE_NAMES = ["Summons", "Archive", "Council", "Forge", "Watch", "Keep", "Hearth", "After Done"];
+const PRIMARY = [["summons"], ["archive"], ["council"], ["forge"], ["watch"], ["keep"], ["hearth"], ["hearth"]];
+const USED = {
+  big: ["summons", "archive", "council", "forge", "watch", "keep", "hearth"],
+  small: ["summons", "forge", "watch", "keep", "hearth"],
+  research: ["summons", "archive", "watch", "keep", "hearth"],
+};
+const RECIPES = [{ id: "big", name: "Big feature" }, { id: "small", name: "Small feature" }, { id: "research", name: "Research" }];
+const COUNTS = [3, 5, 8, 12, 16];
+const QUESTS = [
+  { name: "Fix /rc for every agent", hall: "Hall of the Open Link", sub: "A small feature: it builds the Forge and the Watch, never an Archive or Council.", recipe: "small", n: 1, order: ["keep", "summons", "forge1", "watch", "hearth", "pods", "forge2", "forge3", "archive", "council"] },
+  { name: "Find the Atelier task leak", hall: "Hall of Quiet Archives", sub: "Research: it builds the Archive and the Watch, never a Forge.", recipe: "research", n: 3, order: ["archive", "keep", "summons", "watch", "hearth", "council", "forge1", "forge2", "forge3", "pods"] },
+  { name: "Quest flow in the Swarm panel", hall: "Hall of the Long Forge", sub: "A big feature: it builds every room, two Forge rows for eight smiths.", recipe: "big", n: 8, order: ["keep", "summons", "archive", "council", "forge1", "forge2", "forge3", "pods", "watch", "hearth"] },
+];
+const CAPTIONS = [
+  ["Summons", "You hand the Guildmaster a quest. It picks a recipe and shows it. The Keep is its office, waiting."],
+  ["Archive", "Sages walk to the library and read the code in parallel. Nobody edits anything."],
+  ["Council", "Sages and the Guildmaster meet at the table. The one ask goes to you, and you come to the door."],
+  ["Forge", "Smiths walk in and sit in the cubicles, one step each. Every four smiths open another row."],
+  ["Warden's Watch", "Wardens from another provider take the benches and check each step. Smiths stay at their desks in case a step comes back."],
+  ["Keep", "Checked smiths and sages leave for the Hearth. The Guildmaster merges and builds the proof. A parked step stays at its desk."],
+  ["Hearth", "You read the proof and decide: Done, Send back or Keep going."],
+  ["After Done", "You confirmed. The Guildmaster joins the party, workers are closed, and the Quest archives."],
+];
+const TONES = { Guildmaster: "#f5b86a", sage: "#9ec1ff", smith: "#8fe0b4", warden: "#c4a7f5", you: "#ffe08a" };
+
+function bfs(card, from, to, own) {
+  const d = D(card), q = [from], prev = { [key(from[0], from[1])]: null };
+  const ok = (c, r) => c >= 0 && c < d.cols && r >= 0 && r < d.rows && (!d.block.has(key(c, r)) || (own && own[0] === c && own[1] === r));
+  while (q.length) {
+    const cur = q.shift();
+    if (cur[0] === to[0] && cur[1] === to[1]) break;
+    for (const s of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const n = [cur[0] + s[0], cur[1] + s[1]];
+      if (ok(n[0], n[1]) && !(key(n[0], n[1]) in prev)) { prev[key(n[0], n[1])] = cur; q.push(n); }
+    }
+  }
+  if (!(key(to[0], to[1]) in prev)) return null;
+  const out = [];
+  for (let c = to; c; c = prev[key(c[0], c[1])]) out.unshift(c);
+  return out.slice(1);
+}
+function nearFree(card, base, taken) {
+  const d = D(card), seen = new Set([key(base[0], base[1])]), q = [base];
+  while (q.length) {
+    const c = q.shift();
+    if (!d.block.has(key(c[0], c[1])) && !taken.has(card + ":" + key(c[0], c[1]))) return c;
+    for (const s of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const n = [c[0] + s[0], c[1] + s[1]];
+      if (n[0] >= 0 && n[0] < d.cols && n[1] >= 0 && n[1] < d.rows && !seen.has(key(n[0], n[1]))) { seen.add(key(n[0], n[1])); q.push(n); }
+    }
+  }
+  return base;
+}
+function pack(items) {
+  const rest = items.slice(), out = {}, bottoms = {};
+  let y = 0;
+  while (rest.length) {
+    let x = 0, rowH = 0, i = 0;
+    const ids = [];
+    while (i < rest.length) {
+      const c = rest[i];
+      if (x === 0 || x + c.w <= W) { out[c.id] = [x, y]; ids.push(c.id); x += c.w + GAP; rowH = Math.max(rowH, c.h); rest.splice(i, 1); } else i++;
+    }
+    for (const id of ids) bottoms[id] = y + rowH;
+    y += rowH + GAP;
+  }
+  return { pos: out, bottoms, height: Math.max(0, y - GAP) };
+}
+
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.saved = {};
+    this.built = [];
+    this.state = { quest: 2, stage: Math.max(0, Math.min(7, (props && props.stage) || 0)), recipe: "big", n: 8, quota: false, parked: false, playing: false, tick: 0 };
+    this.actors = {};
+    this.first = true;
+    this.prevPresent = {};
+    this.lastPos = {};
+    this.sync();
+  }
+  componentDidMount() {
+    this.mounted = true;
+    this.reduce = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    this.t1 = setInterval(() => { if (this.advance(0.05)) this.setState({ tick: this.state.tick + 1 }); }, 50);
+    this.t2 = setInterval(() => { if (this.state.playing) this.go({ stage: this.state.stage >= 7 ? 0 : this.state.stage + 1 }); }, 7500);
+  }
+  componentWillUnmount() { clearInterval(this.t1); clearInterval(this.t2); }
+  pickQuest(i) {
+    const cur = this.state;
+    this.saved[cur.quest] = { stage: cur.stage, recipe: cur.recipe, n: cur.n, quota: cur.quota, parked: cur.parked, built: this.built.slice() };
+    const q = QUESTS[i], sv = this.saved[i] || { stage: 0, recipe: q.recipe, n: q.n, quota: false, parked: false };
+    this.actors = {}; this.first = true; this.prevPresent = {}; this.lastPos = {};
+    this.built = (sv.built || []).slice(); delete sv.built;
+    this.lastChange = Date.now();
+    this.setState({ quest: i, playing: false, ...sv }, () => this.sync());
+  }
+  go(patch) { if (patch.stage === 0 || patch.recipe) this.built = []; this.lastChange = Date.now(); this.setState(patch, () => this.sync()); }
+
+  desired() {
+    const { stage, recipe, n, quota, parked } = this.state;
+    const out = [], lounge = [], taken = new Set();
+    const slot = (card, name) => { const s = D(card).slots[name]; if (s) taken.add(card + ":" + key(s[0], s[1])); return s; };
+    const add = (id, role, name, char, card, slotName, mode, bubble, extra) => {
+      const s = slot(card, slotName);
+      out.push({ id, role, name, char, card, col: s[0], row: s[1], dir: s[2], mode, bubble: bubble || null, ...(extra || {}) });
+    };
+    const smiths = recipe === "small" ? 1 : recipe === "research" ? 0 : n;
+    const sages = recipe === "small" ? 0 : recipe === "big" ? 3 : 4;
+    const wardens = recipe === "big" ? Math.max(1, Math.min(4, Math.ceil(smiths / 2))) : 1;
+    const deskCap = Math.min(smiths, 12);
+
+    const g = [["summons", "summons-1"], ["keep", "keep-1"], ["council", "council-1"], ["keep", "keep-1"], ["keep", "keep-1"], ["keep", "keep-1"], ["keep", "keep-1"], null][stage];
+    const gSel = (stage === 1 && recipe !== "small" && false) ? null : g;
+    if (gSel) add("g", "Guildmaster", "Guildmaster", 0, gSel[0], gSel[1], stage === 2 ? "sit" : "type", stage === 0 ? "Recipe: " + RECIPES.find((x) => x.id === recipe).name : stage === 2 && recipe === "big" ? "2 questions" : stage === 5 ? "Proof ready" : null);
+    else lounge.push({ id: "g", role: "Guildmaster", name: "Guildmaster", char: 0 });
+
+    for (let i = 0; i < sages; i++) {
+      if (stage < 1) continue;
+      const inArchive = stage === 1 || (stage === 4 && recipe === "research");
+      if (inArchive) add("s" + i, "sage", "sage-" + (i + 1), 1, "archive", "archive-" + (i + 1), "type");
+      else if (stage === 2 && recipe === "big") add("s" + i, "sage", "sage-" + (i + 1), 1, "council", "council-" + (i + 2), "sit");
+      else lounge.push({ id: "s" + i, role: "sage", name: "sage-" + (i + 1), char: 1 });
+    }
+
+    for (let k = 0; k < smiths; k++) {
+      if (stage < 3) continue;
+      const parkedOne = parked && k === 1;
+      const quotaOne = quota && k === 1 && !parked;
+      const nm = "smith-" + (k + 1);
+      if (quotaOne && stage <= 4) { add("m" + k, "smith", nm, 2, "pods", "pod-1", "sit", "quota, back 14:20"); continue; }
+      if (stage <= 4 || parkedOne) {
+        if (k < deskCap) add("m" + k, "smith", nm, 2, "forge" + (Math.floor(k / 4) + 1), "desk-" + ((k % 4) + 1), stage === 3 ? "type" : "sit", parkedOne && stage >= 5 ? "parked" : stage === 3 && k === 0 ? "building" : null, { ring: parkedOne && stage >= 4 });
+        else add("m" + k, "smith", nm, 2, "forge1", "chip-" + (k - deskCap + 1), "stand", k === deskCap ? "waiting for a desk" : null);
+      } else lounge.push({ id: "m" + k, role: "smith", name: nm, char: 2 });
+    }
+
+    for (let i = 0; i < wardens; i++) {
+      if (stage < 4) continue;
+      if (stage === 4) add("w" + i, "warden", "warden-" + (i + 1), 3, "watch", "watch-" + (i + 1), "type", i === 0 ? "checking" : null);
+      else lounge.push({ id: "w" + i, role: "warden", name: "warden-" + (i + 1), char: 3 });
+    }
+
+    this.overflow = 0;
+    lounge.forEach((a, j) => {
+      const nmx = "lounge-" + (j + 1), s = DATA.hearth.slots[nmx];
+      if (s) add(a.id, a.role, a.name, a.char, "hearth", nmx, s[3] === "seat" ? "sit" : "stand", null, { lounge: true });
+      else this.overflow++;
+    });
+
+    const yc = { 0: "summons", 2: recipe === "big" ? "council" : null, 6: "hearth", 7: "hearth" }[stage];
+    if (yc) {
+      const en = D(yc).slots.enter;
+      const sp = nearFree(yc, [en[0] + (yc === "summons" ? 1 : 0), en[1] - 1], taken);
+      out.push({ id: "you", role: "you", name: "You", char: 0, card: yc, col: sp[0], row: sp[1], dir: yc === "summons" ? "d" : "u", mode: "stand", bubble: stage === 2 ? "Go with picks" : stage === 6 ? "Done, send back or keep going" : null });
+    }
+    return out;
+  }
+
+  sync() {
+    const want = this.desired();
+    const ids = new Set(want.map((w) => w.id));
+    for (const id of Object.keys(this.actors)) if (!ids.has(id)) delete this.actors[id];
+    for (const w of want) {
+      let a = this.actors[w.id];
+      if (!a) {
+        if (this.first) a = this.actors[w.id] = { id: w.id, card: w.card, col: w.col, row: w.row, x: w.col * T + 8, y: w.row * T + 8, dir: w.dir, mode: w.mode, path: [], prog: 0, fr: 0, ft: 0, bubble: null };
+        else a = this.actors[w.id] = { id: w.id, card: null, street: { from: null, to: w.card, d: 0 }, col: 0, row: 0, x: 0, y: 0, dir: "d", mode: "walk", path: [], prog: 0, fr: 0, ft: 0, bubble: null };
+      }
+      Object.assign(a, { role: w.role, name: w.name, char: w.char, ring: !!w.ring });
+      a.bubble = w.bubble;
+      a.want = w;
+      if (a.mode !== "walk") this.repath(a);
+      else a.repath = true;
+    }
+    this.first = false;
+    if (this.mounted) this.setState({ tick: this.state.tick + 1 });
+  }
+  teleport(a) {
+    const w = a.want;
+    a.card = w.card; a.col = w.col; a.row = w.row; a.x = a.col * T + 8; a.y = a.row * T + 8; a.mode = w.mode; a.dir = w.dir; a.path = []; a.hopping = false; a.street = null;
+  }
+  repath(a) {
+    const w = a.want;
+    if (a.card !== w.card) {
+      const dr = D(a.card).slots.door;
+      const to = [dr[0], dr[1]];
+      if (a.col === to[0] && a.row === to[1]) { this.startStreet(a); return; }
+      const p = bfs(a.card, [a.col, a.row], to, null);
+      if (!p || this.reduce) { this.teleport(a); return; }
+      a.hopping = true; a.path = p; a.prog = 0; a.mode = "walk"; a.fr = 0;
+      return;
+    }
+    a.hopping = false;
+    if (a.col === w.col && a.row === w.row) { a.mode = w.mode; a.dir = w.dir; a.path = []; return; }
+    const own = w.mode === "stand" ? null : [w.col, w.row];
+    const p = bfs(a.card, [a.col, a.row], [w.col, w.row], own);
+    if (!p || this.reduce) { this.teleport(a); return; }
+    a.path = p; a.prog = 0; a.mode = "walk"; a.fr = 0;
+  }
+  startStreet(a) {
+    const w = a.want;
+    a.street = { from: a.card, to: w.card, d: 0 };
+    a.card = null; a.hopping = false; a.path = []; a.mode = "walk"; a.fr = 0;
+  }
+  land(a) {
+    const to = a.street.to, dr = D(to).slots.door;
+    a.street = null; a.card = to; a.col = dr[0]; a.row = dr[1]; a.x = a.col * T + 8; a.y = a.row * T + 8; a.dir = "u"; a.mode = "stand"; a.path = [];
+    this.repath(a);
+  }
+  doorFeet(id) {
+    const L = this.layout[id], d = D(id).slots.door;
+    return [L.x + (d[0] * T + 8) * K, L.y + HEAD + (d[1] * T + 8) * K];
+  }
+  // stage-px polyline from one door, down to the street under its row, along it (and the right lane between rows), up to the next door
+  route(from, to) {
+    const Lt = this.layout && this.layout[to];
+    if (!Lt) return null;
+    const Lf = from && this.layout[from];
+    const tf = this.doorFeet(to), pts = [];
+    if (Lf) { const f = this.doorFeet(from); pts.push(f, [f[0], Lf.y + Lf.h], [f[0], Lf.gut]); if (Lf.gut !== Lt.gut) pts.push([LANE, Lf.gut], [LANE, Lt.gut]); }
+    else pts.push([LANE, 4], [LANE, Lt.gut]);
+    pts.push([tf[0], Lt.gut], [tf[0], Lt.y + Lt.h], tf);
+    return pts;
+  }
+  streetPos(a) {
+    const pts = this.route(a.street.from, a.street.to);
+    if (!pts) return null;
+    let d = a.street.d, dir = "d";
+    for (let i = 1; i < pts.length; i++) {
+      const p = pts[i - 1], q = pts[i], len = Math.abs(q[0] - p[0]) + Math.abs(q[1] - p[1]);
+      if (len === 0) continue;
+      dir = q[0] > p[0] ? "r" : q[0] < p[0] ? "l" : q[1] > p[1] ? "d" : "u";
+      if (d <= len) return { x: p[0] + (q[0] - p[0]) * (d / len), y: p[1] + (q[1] - p[1]) * (d / len), dir };
+      d -= len;
+    }
+    const l = pts[pts.length - 1];
+    return { x: l[0], y: l[1], dir, end: true };
+  }
+  advance(dt) {
+    let any = false;
+    for (const a of Object.values(this.actors)) {
+      a.ft += dt;
+      if (a.street) {
+        const sp = this.streetPos(a);
+        if (!sp) continue;
+        any = true;
+        if (a.ft > 0.15) { a.ft = 0; a.fr = (a.fr + 1) % 4; }
+        a.street.d += dt * STREET_SPEED;
+        if (sp.end) this.land(a);
+        continue;
+      }
+      if (a.mode === "walk") {
+        any = true;
+        if (a.ft > 0.15) { a.ft = 0; a.fr = (a.fr + 1) % 4; }
+        const tgt = a.path[0];
+        if (!tgt) { this.arrive(a); continue; }
+        a.prog += dt * 4.5;
+        const tx = tgt[0] * T + 8, ty = tgt[1] * T + 8, fx = a.col * T + 8, fy = a.row * T + 8;
+        a.dir = tgt[0] > a.col ? "r" : tgt[0] < a.col ? "l" : tgt[1] > a.row ? "d" : "u";
+        const p = Math.min(1, a.prog);
+        a.x = fx + (tx - fx) * p; a.y = fy + (ty - fy) * p;
+        if (a.prog >= 1) {
+          a.col = tgt[0]; a.row = tgt[1]; a.path.shift(); a.prog = 0;
+          if (a.repath) { a.repath = false; this.repath(a); }
+          else if (!a.path.length) this.arrive(a);
+        }
+      } else if (a.mode === "type" && !this.reduce && (this.state.playing || Date.now() - (this.lastChange || 0) < 5000)) { any = true; if (a.ft > 0.3) { a.ft = 0; a.fr = (a.fr + 1) % 2; } }
+    }
+    return any;
+  }
+  arrive(a) {
+    if (a.hopping) { this.startStreet(a); return; }
+    const w = a.want;
+    a.x = a.col * T + 8; a.y = a.row * T + 8; a.fr = 0; a.mode = w.mode; a.dir = w.dir;
+  }
+
+  renderVals() {
+    const { stage, recipe, n, quota, parked, playing } = this.state;
+    const used = new Set(USED[recipe]);
+    const actors = Object.values(this.actors);
+    const smiths = recipe === "small" ? 1 : recipe === "research" ? 0 : n;
+    const rows = Math.max(1, Math.ceil(Math.min(smiths || 1, 12) / 4));
+    const needAsk = stage === 2 && recipe === "big";
+    const needProof = stage === 5;
+    const needCall = stage === 6;
+    const needPark = parked && stage >= 5;
+    const needs = (needAsk ? 1 : 0) + (needProof ? 1 : 0) + (needCall ? 1 : 0) + (needPark ? 1 : 0);
+
+    // rooms are built when their step starts and then stay: the hall is the Quest's history, in build order
+    const add = (id) => { if (this.built.indexOf(id) < 0) this.built.push(id); };
+    add("keep");
+    for (let st = 0; st <= stage; st++) {
+      for (const r of PRIMARY[st]) {
+        if (!used.has(r)) continue;
+        if (r === "forge") for (let i = 1; i <= rows; i++) add("forge" + i); else add(r);
+      }
+    }
+    if (quota && stage >= 3 && smiths > 0) add("pods");
+    for (const a of actors) { if (a.card) add(a.card); if (a.want) add(a.want.card); }
+    const present = new Set(this.built);
+
+    const list = this.built.map((c) => c).map((id) => { const d = D(id); return { id, w: d.cols * T * K, h: HEAD + d.rows * T * K }; });
+    const pk = pack(list);
+    this.layout = {};
+    for (const it of list) { const p = pk.pos[it.id]; this.layout[it.id] = { x: p[0], y: p[1], w: it.w, h: it.h, gut: pk.bottoms[it.id] + GAP / 2 }; }
+
+    const byCard = {};
+    for (const a of actors) if (a.card) (byCard[a.card] = byCard[a.card] || []).push(a);
+    const cards = CARDS.map((id) => {
+      const d = D(id), isPresent = present.has(id);
+      const w = d.cols * T * K, aw = w, ah = d.rows * T * K;
+      const root = roomOf(id);
+      if (isPresent) this.lastPos[id] = pk.pos[id];
+      const pos = this.lastPos[id] || [0, 0];
+      const was = !!this.prevPresent[id];
+      this.prevPresent[id] = isPresent;
+      const layers = d.furn.map((f) => ({ z: f[5], src: "assets/guild-hall-bento/" + root + "/" + f[0], style: "left:" + f[1] * K + "px;top:" + f[2] * K + "px;width:" + f[3] * K + "px;height:" + f[4] * K + "px;" }));
+      const tags = [], bubbles = [];
+      const here = byCard[id] || [];
+      for (const a of here) {
+        const sit = a.mode === "sit" || a.mode === "type" ? 6 : 0;
+        let f = 1;
+        if (a.mode === "walk") f = WALK[a.fr % 4];
+        else if (a.mode === "type") f = this.reduce ? 3 : TYPE[a.fr % 2];
+        else if (a.mode === "sit") f = 7;
+        const top = (Math.round(a.y + sit) - 32) * K;
+        layers.push({ z: a.y + 8 + 0.5, src: "assets/team-office/sprites/c" + a.char + "-" + a.dir + "-" + f + ".png", style: "left:" + (a.x - 8) * K + "px;top:" + top + "px;width:" + 16 * K + "px;height:" + 32 * K + "px;" + (a.ring ? "filter:drop-shadow(0 0 3px #f5b86a);" : "") });
+        tags.push({ text: a.role !== "Guildmaster" && a.role !== "you" && ((a.want && (a.want.lounge || a.want.mode === "stand")) || id === "watch" || id === "archive" || id === "council") ? a.name.replace("smith-", "sm").replace("sage-", "sg").replace("warden-", "wd") : a.name, style: "left:" + a.x * K + "px;top:" + ((a.y + sit + 3) * K) + "px;color:" + (TONES[a.role] || "#e4e4e7") + ";" + (a.role === "you" ? "border:1px solid #ffe08a;" : "") });
+        if (a.bubble && a.mode !== "walk") bubbles.push({ text: a.bubble, style: "left:" + a.x * K + "px;top:" + (top - 20) + "px;" + (/parked|quota/.test(a.bubble) ? "background:#fde2c8;border-color:#b45309;color:#7c2d12;" : "") });
+      }
+      layers.sort((x, y) => x.z - y.z);
+      const tt = TITLES[id];
+      let need = "";
+      if (id === "council" && needAsk) need = "needs your answer";
+      else if (id === "keep" && (needProof || needPark)) need = needPark && !needProof ? "1 parked" : "proof ready";
+      else if (id === "hearth" && needCall) need = "needs your call";
+      const seats = Object.values(d.slots).filter((s) => s[3] === "seat").length;
+      const over = id === "hearth" && this.overflow ? " +" + this.overflow + " more" : "";
+      return {
+        title: tt[0], sub: tt[1], need,
+        needStyle: need ? "padding:1px 7px;border-radius:999px;background:#f5b86a22;border:1px solid #f5b86a88;color:#f5b86a;font-weight:700;font-size:10.5px;" : "display:none;",
+        count: (() => { const hh = here.filter((x) => x.role !== "you"); const sd = hh.filter((x) => x.mode === "sit" || x.mode === "type" || x.mode === "walk").length, st = hh.length - sd; return hh.length ? (seats ? sd + " of " + seats : String(hh.length)) + (st && seats ? " + " + st + " waiting" : "") + over : over; })(),
+        posStyle: "transform:translate(" + pos[0] + "px," + pos[1] + "px);opacity:" + (isPresent ? 1 : 0) + ";visibility:" + (isPresent ? "visible" : "hidden") + ";pointer-events:none;" + (this.reduce ? "" : "transition:" + (was && isPresent ? "transform .4s cubic-bezier(0.23,1,0.32,1)," : "") + "opacity .25s ease-out,visibility .25s;"),
+        boxStyle: "width:" + w + "px;height:" + (HEAD + ah) + "px;",
+        artStyle: "width:" + aw + "px;height:" + ah + "px;",
+        imgStyle: "left:0;top:0;width:" + aw + "px;height:" + ah + "px;",
+        base: "assets/guild-hall-bento/" + root + "/base.png",
+        light: "assets/guild-hall-bento/" + root + "/light.png",
+        layers, tags, bubbles,
+      };
+    });
+
+    const ease = this.reduce ? "" : "transition:transform .4s cubic-bezier(0.23,1,0.32,1);";
+    const streets = [], gutters = new Set();
+    for (const it of list) {
+      const L = this.layout[it.id], dr = D(it.id).slots.door;
+      gutters.add(L.gut);
+      streets.push({ style: "width:" + 2 * T * K + "px;height:" + (L.gut - (L.y + L.h) + 8) + "px;transform:translate(" + (L.x + dr[0] * T * K) + "px," + (L.y + L.h - 2) + "px);" + ease });
+    }
+    for (const g of gutters) streets.push({ style: "width:" + (LANE + 8) + "px;height:12px;transform:translate(0px," + (g - 6) + "px);" + ease });
+    if (gutters.size) streets.push({ style: "width:12px;height:" + (pk.height + GAP) + "px;transform:translate(" + (LANE - 6) + "px,0px);" });
+    const walkers = [], wtags = [];
+    for (const a of actors) {
+      if (!a.street) continue;
+      const sp = this.streetPos(a);
+      if (!sp) continue;
+      walkers.push({ src: "assets/team-office/sprites/c" + a.char + "-" + sp.dir + "-" + WALK[a.fr % 4] + ".png", style: "left:" + (sp.x - 8 * K) + "px;top:" + (sp.y - 32 * K) + "px;width:" + 16 * K + "px;height:" + 32 * K + "px;" });
+      wtags.push({ text: a.role === "Guildmaster" || a.role === "you" ? a.name : a.name.replace("smith-", "sm").replace("sage-", "sg").replace("warden-", "wd"), style: "left:" + sp.x + "px;top:" + (sp.y + 4) + "px;color:" + (TONES[a.role] || "#e4e4e7") + ";" });
+    }
+    const pillStyle = (on) => on ? "background:#7aa2f7;color:#0b0d14;border-color:#7aa2f7;font-weight:700;" : "";
+    const skip = !used.has(PRIMARY[stage][0]) ? (recipe === "small" ? " (Small feature: no Archive and no Council.)" : " (Research: no Forge.)") : "";
+    const cap = { title: CAPTIONS[stage][0], text: CAPTIONS[stage][1] + skip };
+    return {
+      cards, cap, streets, walkers, wtags,
+      hall: { title: QUESTS[this.state.quest].hall, sub: QUESTS[this.state.quest].name + ". " + QUESTS[this.state.quest].sub },
+      questPills: QUESTS.map((q, i) => ({ id: "quest-" + i, name: q.name, style: pillStyle(this.state.quest === i), pick: () => this.pickQuest(i) })),
+      stageStyle: "height:" + (Math.max(560, pk.height) + GAP) + "px;",
+      stat: { agents: actors.length, rooms: list.length, wait: needs, waitColor: needs ? "#f5b86a" : "#e6e8ee" },
+      stagePills: STAGE_NAMES.map((name, i) => ({ id: "stage-" + i, name, style: pillStyle(stage === i), pick: () => this.go({ stage: i, playing: false }) })),
+      recipePills: RECIPES.map((r) => ({ name: r.name, style: pillStyle(recipe === r.id), pick: () => this.go({ recipe: r.id }) })),
+      countPills: COUNTS.map((c) => ({ id: "n-" + c, name: String(c), style: pillStyle(n === c && recipe === "big") + (recipe !== "big" ? "opacity:.55;" : ""), pick: () => this.go({ n: c, recipe: "big" }) })),
+      eventPills: [
+        { name: "A smith hits quota", style: pillStyle(quota), pick: () => this.go({ quota: !quota }) },
+        { name: "A step is parked", style: pillStyle(parked), pick: () => this.go({ parked: !parked }) },
+      ],
+      playLabel: playing ? "Pause" : "Play the Quest",
+      toggle: () => this.setState({ playing: !playing }),
+      rules: [
+        { title: "A room is built when its step starts.", text: "The Archive when research begins, the Forge when building begins. A small feature never builds an Archive or Council." },
+        { title: "The Forge grows by rows.", text: "One cubicle row per four smiths, up to three. Past 12, smiths wait at the door." },
+        { title: "Rooms stay once built.", text: "A finished room is never removed. The hall is the history of this Quest, in the order it was built." },
+        { title: "Every Quest ends with its own hall.", text: "Recipe, smith count, quota events and parked steps all change which rooms exist and where." },
+        { title: "Rooms are connected.", text: "Agents leave by the door, walk the street to the next room and come in by its door. You arrive the same way." },
+        { title: "Quota pods open on demand.", text: "The smith sleeps there and walks back at the reset." },
+      ],
+    };
+  }
+}
+</script>
+</body>
+</html>
