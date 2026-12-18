@@ -350,3 +350,21 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     delete globalThis.__testTheme;
   }
 });
+
+test("runStudioSnapshot scopes to the chat: its folder or terminal, never the newest swarm anywhere", async () => {
+  const tmp = mkTmp();
+  try {
+    const srv = createServer({
+      appHome: tmp,
+      exec: async (cmd, args) => (cmd === "hc" && args[0] === "ls" ? { code: 0, stdout: "[]", stderr: "" } : { code: 127, stdout: "", stderr: "" }),
+    });
+    const a = await srv.callTool("swarm_plan", { title: "A", cwd: "/tmp/proj-a", coordinator_terminal: "t11" });
+    await srv.callTool("swarm_plan", { title: "B", cwd: "/tmp/proj-b" });
+    assert.equal((await srv.runStudioSnapshot({ cwd: "/tmp/proj-a/sub" })).selected.swarmId, a.swarmId);
+    assert.equal((await srv.runStudioSnapshot({ cwd: "/tmp/elsewhere" })).selected, null);
+    assert.equal((await srv.runStudioSnapshot({ cwd: "/tmp/elsewhere", terminal: "t11" })).selected.swarmId, a.swarmId);
+    assert.ok((await srv.runStudioSnapshot({})).selected, "unscoped CLI use still falls back to the newest");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -70,6 +70,8 @@ export default class SwarmStudio extends View {
     this.shownPeek = null;
     this.feedScroll = ScrollHandle.new();
     this.actors = new Map();
+    this.pinned = null;
+    this.ctxKey = "";
     this.heightPt = 0;
     this.feedKey = "";
     this.lastWalk = Date.now();
@@ -123,7 +125,7 @@ export default class SwarmStudio extends View {
     const cmd = nextCommand();
     if (cmd) {
       if (cmd.startsWith("select:")) {
-        this.selectedSwarmId = cmd.slice(7).trim() || null;
+        this.pinSwarm(cmd.slice(7).trim() || null);
         this.filter = "all";
         this.focusedMember = null;
         this.confirmKill = null;
@@ -134,7 +136,7 @@ export default class SwarmStudio extends View {
     const want = shared("swarm.focus");
     if (want?.swarmId && want.at !== this._lastFocusAt) {
       this._lastFocusAt = want.at;
-      this.selectedSwarmId = want.swarmId;
+      this.pinSwarm(want.swarmId);
       this.filter = "all";
       this.focusedMember = null;
       this.refresh(cx);
@@ -143,12 +145,34 @@ export default class SwarmStudio extends View {
     this.refresh(cx);
   }
 
+  /** The chat this panel is beside: its focused terminal and folder. The swarm shown follows it. */
+  context() {
+    let terminal = null;
+    try { terminal = focused()?.terminal || null; } catch {}
+    return { terminal, cwd: activeSpaceCwd() };
+  }
+
+  /** The person picked a swarm: it stays for this chat only, not for every chat. */
+  pinSwarm(id) {
+    const c = this.context();
+    this.selectedSwarmId = id;
+    this.pinned = { id, key: `${c.terminal || ""}|${c.cwd || ""}` };
+  }
+
   refresh(cx) {
     if (this.polling || checking()) return;
+    const c = this.context();
+    const key = `${c.terminal || ""}|${c.cwd || ""}`;
+    if (key !== this.ctxKey) {
+      this.ctxKey = key;
+      this.selectedSwarmId = this.pinned?.key === key ? this.pinned.id : null;
+      this.filter = "all";
+      this.focusedMember = null;
+      this.confirmKill = null;
+      this.feedKey = "";
+    }
     this.polling = true;
-    const args = ["studio", this.selectedSwarmId || "-"];
-    const cwd = activeSpaceCwd();
-    if (cwd) args.push(cwd);
+    const args = ["studio", this.selectedSwarmId || "-", c.cwd || "-", c.terminal || "-"];
     cx.spawn(async (cx) => {
       try {
         const res = await exec(this.swarmBin(), args, { timeout: 8000 });
@@ -156,9 +180,7 @@ export default class SwarmStudio extends View {
           const parsed = JSON.parse(res.stdout);
           this.snapshot = parsed;
           this.followFeed();
-          if (!this.selectedSwarmId && parsed.selected?.swarmId) {
-            this.selectedSwarmId = parsed.selected.swarmId;
-          }
+
           this.lastError = null;
         } else if (res.stderr) {
           this.lastError = res.stderr.trim().split("\n")[0];
@@ -312,7 +334,7 @@ export default class SwarmStudio extends View {
         this.newTitleInput.set_value("");
         this.newGoalInput.set_value("");
         this.newSwarmOpen = false;
-        if (data?.swarmId) this.selectedSwarmId = data.swarmId;
+        if (data?.swarmId) this.pinSwarm(data.swarmId);
         this.spawnOpen = true;
         notify({ title: `Created swarm "${title}"`, level: "success" });
       },
@@ -383,7 +405,7 @@ export default class SwarmStudio extends View {
       const idx = st.swarms.findIndex((s) => s.swarmId === st.swarmId);
       const next = st.swarms[(idx + 1) % st.swarms.length];
       if (!next) return;
-      this.selectedSwarmId = next.swarmId;
+      this.pinSwarm(next.swarmId);
       this.filter = "all";
       this.focusedMember = null;
       this.confirmKill = null;

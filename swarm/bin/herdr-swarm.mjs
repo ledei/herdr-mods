@@ -1316,13 +1316,25 @@ export function createServer({
     ].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
 
     let chosenId = args.swarm_id ? String(args.swarm_id) : null;
+    // A chat's panel shows that chat's swarm: the one it coordinates (or works in), else the one for its folder.
+    // No "newest active swarm anywhere" fallback when the panel knows where it is, or every chat would show the same swarm.
+    const scoped = Boolean(args.terminal || args.cwd);
+    if (!chosenId && args.terminal) {
+      const term = String(args.terminal);
+      const hit = herdrSwarms.find((s) => {
+        const plan = readPlan(appHome, s.swarmId);
+        const mem = readMembers(appHome, s.swarmId);
+        return plan?.coordinator?.terminal === term || mem?.coordinator?.terminal === term || Object.values(mem?.members ?? {}).some((m) => m?.terminal === term);
+      });
+      chosenId = hit?.swarmId ?? null;
+    }
     if (!chosenId && args.cwd) {
       const resolvedCwd = path.resolve(String(args.cwd));
-      const byCwdActive = allSwarms.find((s) => s.cwd && path.resolve(s.cwd) === resolvedCwd && s.activeCount > 0);
-      const byCwdAny = allSwarms.find((s) => s.cwd && path.resolve(s.cwd) === resolvedCwd);
-      chosenId = byCwdActive?.swarmId ?? byCwdAny?.swarmId ?? null;
+      const inside = (a, b) => a === b || a.startsWith(b + path.sep);
+      const matches = allSwarms.filter((s) => s.cwd && (inside(resolvedCwd, path.resolve(s.cwd)) || inside(path.resolve(s.cwd), resolvedCwd)));
+      chosenId = (matches.find((s) => s.activeCount > 0) ?? matches[0])?.swarmId ?? null;
     }
-    if (!chosenId) {
+    if (!chosenId && !scoped) {
       chosenId = allSwarms.find((s) => s.activeCount > 0)?.swarmId ?? allSwarms[0]?.swarmId ?? null;
     }
 
@@ -1505,8 +1517,9 @@ async function runCli(argv) {
   }
   if (cmd === 'studio') {
     const swarmId = argv[1] && argv[1] !== '-' ? argv[1] : null;
-    const cwd = argv[2] || null;
-    console.log(JSON.stringify(await srv.runStudioSnapshot({ swarm_id: swarmId, cwd }), null, 2));
+    const cwd = argv[2] && argv[2] !== '-' ? argv[2] : null;
+    const terminal = argv[3] && argv[3] !== '-' ? argv[3] : null;
+    console.log(JSON.stringify(await srv.runStudioSnapshot({ swarm_id: swarmId, cwd, terminal }), null, 2));
     return 0;
   }
   throw new Error(`Unknown command "${cmd}". Run herdr-swarm --help.`);
