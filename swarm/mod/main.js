@@ -1257,7 +1257,7 @@ export default class SwarmStudio extends View {
         .flex().items_center().justify_center()
         .child(svg("mods/swarm/swarm.svg").size(22).text_color(p.accent)))
       .child(div().text_size(14).font_semibold().text_color(p.fg).child("No active quest in this workspace"))
-      .child(div().max_w(320).text_size(12).text_color(p.muted).child(`Start a cross-provider team with /team in any chat, or create one right here. Installed: ${avail}.`))
+      .child(div().max_w(320).text_size(12).text_color(p.muted).child(`Start a cross-provider quest with /quest in any chat, or create one right here. Installed: ${avail}.`))
       .when(!this.newSwarmOpen, (el) =>
         el.child(this.pill("empty-new-swarm", "+ New Quest Here", true, p, (cx) => { this.newSwarmOpen = true; cx.notify(); }, { color: "#34d399" })))
       .when(this.newSwarmOpen, (el) =>

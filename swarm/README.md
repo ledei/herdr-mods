@@ -1,6 +1,6 @@
 # herdr-swarm
 
-Cross-provider Swarm orchestrator (`herdr-swarm` MCP server + CLI + `/team` skill) over Herdr Core (`hc`) and `herdr-chat-subagent`. Lets Claude Code, Antigravity (`agy`), and Codex coordinate mixed-model worker teams on a single disk-backed board (`board.jsonl`, `members.json`, `plan.json`).
+Cross-provider Swarm orchestrator (`herdr-swarm` MCP server + CLI + `/quest` skill) over Herdr Core (`hc`) and `herdr-chat-subagent`. Lets Claude Code, Antigravity (`agy`), and Codex coordinate mixed-model worker teams on a single disk-backed board (`board.jsonl`, `members.json`, `plan.json`).
 
 ## Install
 
@@ -10,7 +10,7 @@ Cross-provider Swarm orchestrator (`herdr-swarm` MCP server + CLI + `/team` skil
 
 This installs:
 - `~/.config/herdr-app/bin/herdr-swarm` (MCP server + CLI wrapper) and its `lib/store.mjs` module
-- `/team` skill (`~/.agents/skills/team/SKILL.md`, linked into `~/.claude/skills` and `~/.codex/skills`)
+- `/quest` skill (`~/.agents/skills/quest/SKILL.md`, linked into `~/.claude/skills` and `~/.codex/skills`)
 - `herdr-swarm` stdio MCP registration in Claude Code (`~/.claude.json`), Codex (`~/.codex/config.toml`), and Antigravity (`~/.gemini/config/mcp_config.json`) via `handoff/bin/setup-agents.mjs`
 
 (Pass `--no-connect` to skip writing global CLI configs.)

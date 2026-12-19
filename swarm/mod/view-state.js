@@ -1,4 +1,4 @@
-// Pure view-state derivation for the Lo-fi Swarm Studio GPUI mod.
+// Pure view-state derivation for the Lo-fi Quest Studio GPUI mod.
 // Zero GPUI/Herdr imports so every layout, wire, progress, and failover edge case is unit-tested in Node.
 
 export const STAGE_W = 490;
@@ -394,7 +394,7 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
       empty: true,
       swarms,
       availableProviders,
-      title: "Swarm Studio",
+      title: "Quest Studio",
       readOnly: false,
       source: null,
       coordinator: null,

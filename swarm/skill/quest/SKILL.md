@@ -1,9 +1,9 @@
 ---
-name: team
-description: Coordinate a cross-provider Swarm of live clickable Herdr sub-agent chats across Claude Code, Antigravity (agy), and Codex over the herdr-swarm MCP and hc.
+name: quest
+description: Run a Quest: coordinate a cross-provider team (Swarm) of live clickable Herdr sub-agent chats across Claude Code, Antigravity (agy), and Codex over the herdr-swarm MCP and hc.
 ---
 
-# Team Swarm (`/team`)
+# Quest (`/quest`)
 
 Run a multi-agent Swarm from **Claude Code**, **Antigravity (`agy`)**, or **Codex** where every worker runs as a real clickable chat tab in Herdr, sleeps at 0 tokens when idle, and wakes via `hc send` when `@mentioned` on the shared board.
 

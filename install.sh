@@ -189,7 +189,7 @@ if [ "$name" = handoff ]; then
   done
 fi
 
-# Cross-provider Swarm MCP server + CLI + /team skill (without touching panel mods).
+# Cross-provider Swarm MCP server + CLI + /quest skill (without touching panel mods).
 if [ "$name" = swarm ]; then
   node=$(command -v node || true)
   [ -n "$node" ] && "$node" -e 'process.exit(+process.versions.node.split(".")[0] >= 20 ? 0 : 1)' ||
@@ -203,15 +203,18 @@ if [ "$name" = swarm ]; then
   mv -f "$home/bin/.herdr-swarm.new" "$home/bin/herdr-swarm"
   echo "Installed swarm MCP + CLI: $home/bin/herdr-swarm (Node: $node)"
 
-  if [ -z "${HERDR_SKIP_SKILLS:-}" ] && [ "$home" = "$HOME/.config/herdr-app" ] && [ -f "$src/skill/team/SKILL.md" ]; then
-    mkdir -p "$HOME/.agents/skills/team"
-    cp "$src/skill/team/SKILL.md" "$HOME/.agents/skills/team/SKILL.md"
+  if [ -z "${HERDR_SKIP_SKILLS:-}" ] && [ "$home" = "$HOME/.config/herdr-app" ] && [ -f "$src/skill/quest/SKILL.md" ]; then
+    mkdir -p "$HOME/.agents/skills/quest"
+    cp "$src/skill/quest/SKILL.md" "$HOME/.agents/skills/quest/SKILL.md"
     for target_skills in "$HOME/.claude/skills" "$HOME/.codex/skills"; do
-      if [ -d "$target_skills" ] && [ ! -d "$target_skills/team" -o -L "$target_skills/team" ]; then
-        ln -sfn ../../.agents/skills/team "$target_skills/team"
+      if [ -d "$target_skills" ] && [ ! -d "$target_skills/quest" -o -L "$target_skills/quest" ]; then
+        ln -sfn ../../.agents/skills/quest "$target_skills/quest"
       fi
+      # The skill was called /team before: drop only the link this installer made.
+      if [ -L "$target_skills/team" ] && [ "$(readlink "$target_skills/team")" = "../../.agents/skills/team" ]; then rm "$target_skills/team"; fi
     done
-    echo "Installed /team skill in ~/.agents/skills/team (and linked for Claude/Codex)"
+    rm -rf "$HOME/.agents/skills/team"
+    echo "Installed /quest skill in ~/.agents/skills/quest (and linked for Claude/Codex)"
   fi
 fi
 
