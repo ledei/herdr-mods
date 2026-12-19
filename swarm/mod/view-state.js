@@ -119,6 +119,15 @@ export function pickNextProvider(currentProvider, availableProviders = [], defau
   return null;
 }
 
+/** A worker whose latest post is kind "done" and who is idle again has finished: the Hearth, not the desk. */
+export function postedDone(posts, name) {
+  const list = Array.isArray(posts) ? posts : [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i]?.from === name) return list[i].kind === "done";
+  }
+  return false;
+}
+
 /** Places coordinator + active workers onto Studio bays (verifiers prefer the Verifier Bench) and Graph nodes. */
 export function assignBays(selected) {
   const plan = selected?.plan ?? {};
@@ -183,7 +192,8 @@ export function assignBays(selected) {
   const totalWorkers = activeWorkers.length;
   const workerNodes = activeWorkers.map((w, idx) => {
     const hit = placed.find((p) => p.worker.name === w.name);
-    const st = normalizeStatus(w);
+    const base = normalizeStatus(w);
+    const st = base === "waiting" && postedDone(selected?.posts, w.name) ? "done" : base;
     const angle = totalWorkers <= 1 ? 0 : -0.78 + (1.56 * idx) / Math.max(1, totalWorkers - 1);
     const gx = Math.round(256 + Math.cos(angle) * 140);
     const gy = Math.round(148 + Math.sin(angle) * 96);

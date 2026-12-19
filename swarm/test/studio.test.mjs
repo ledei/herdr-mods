@@ -387,3 +387,20 @@ test("runStudioSnapshot scopes to the chat: its folder or terminal, never the ne
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("an idle worker whose latest post is kind done counts as done; a later wake-up makes it work again", () => {
+  const sel = (posts, live) => ({
+    plan: { coordinator: { provider: "claude" } },
+    members: { scout: { role: "researcher", provider: "claude", live: { status: live, state: "live" } } },
+    posts,
+  });
+  const done = [{ from: "scout", kind: "done", text: "finished" }];
+  const idle = assignBays(sel(done, "idle")).allNodes.find((n) => n.name === "scout");
+  assert.equal(idle.status, "done");
+  const woken = assignBays(sel([...done, { from: "scout", kind: "message", text: "more" }], "idle")).allNodes.find((n) => n.name === "scout");
+  assert.equal(woken.status, "waiting", "a newer non-done post of its own undoes it");
+  const busy = assignBays(sel(done, "working")).allNodes.find((n) => n.name === "scout");
+  assert.equal(busy.status, "working");
+  const quiet = assignBays(sel([], "idle")).allNodes.find((n) => n.name === "scout");
+  assert.equal(quiet.status, "waiting");
+});
