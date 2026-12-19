@@ -1,2 +1,2 @@
 import { launcher } from "./launch.js";
-export default launcher("swarm", "Swarm");
+export default launcher("swarm", "Quest");
