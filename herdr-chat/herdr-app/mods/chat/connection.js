@@ -1,6 +1,17 @@
-import { appHome, hc, readTextFile, terminals } from "herdr";
+import { appHome, exec, hc, readTextFile, terminals } from "herdr";
 import { openLink } from "./transport.js";
 import { DEFAULT_PROVIDER, MOD, message } from "./util.js";
+
+// Why a connection attempt failed, on disk (the mod's own log is memory only). At most one line every 10 s, so a
+// chat that cannot connect costs one host call per 10 s, not one per retry.
+let lastFileLog = 0;
+function fileLog(chat, text) {
+  const now = Date.now();
+  if (now - lastFileLog < 10000) return;
+  lastFileLog = now;
+  const line = `${new Date().toISOString()} ${chat} ${text}\n`;
+  exec("/bin/sh", ["-c", 'printf %s "$1" >> "$0"', `${appHome()}/data/herdr-chat/mod-connect.log`, line], { timeout: 3000 }).catch(() => {});
+}
 
 export const stateDir = () => `${appHome()}/data/herdr-chat`;
 export const registryPath = (chat) => `${stateDir()}/chats/${chat}.json`;
@@ -152,6 +163,7 @@ export class Connection {
           await this.once(cx);
         } catch (e) {
           this.o.log?.(`connection: ${message(e)}`);
+          fileLog(this.o.chat, `loop error: ${message(e)}`);
           if (!this.closed) this.set(this.connects ? "reconnecting" : "connecting", message(e), cx);
         }
         this.failPending("disconnected");
@@ -192,6 +204,7 @@ export class Connection {
     try {
       link = await openLink(entry);
     } catch (e) {
+      fileLog(this.o.chat, `open failed port=${entry.wsPort ?? entry.port} pid=${entry.pid}: ${message(e)}`);
       await this.ensureHost(cx, entry);
       return;
     }
@@ -231,6 +244,7 @@ export class Connection {
       if (!welcomed) {
         // A wrong token (a newer host wrote the registry) closes without a reply.
         this.o.log?.("closed before welcome");
+        fileLog(this.o.chat, "closed before welcome (token mismatch?)");
       }
     } finally {
       this.link = null;
