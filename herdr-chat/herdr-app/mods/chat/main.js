@@ -40,7 +40,7 @@ import { Timeline } from "./timeline.js";
 import { lineOf, planProgress, row, samePlan, toolOutput } from "./cards.js";
 import { buildRows, cardLive, defaultOpen, groupCards } from "./rows.js";
 import { SPACE, space } from "./space.js";
-import { branchChip, composerContextStrip, detectQuestionPrompt, emptyState, footerControls, formatQuickAnswers, planStrip, queueChips, queueLabels, rateLimitBannerState, shortProviderName, swarmStrip, swarmStripState, taskStrip, widgetTray } from "./chrome.js";
+import { branchChip, composerContextStrip, detectQuestionPrompt, emptyState, footerControls, formatQuickAnswers, planStrip, queueChips, queueLabels, rateLimitBannerState, runningTasks, shortProviderName, swarmStrip, swarmStripState, taskStrip, widgetTray } from "./chrome.js";
 import { openFile } from "./files.js";
 import { linkTarget, openWebUrl } from "./links.js";
 import { Composer } from "./composer.js";
