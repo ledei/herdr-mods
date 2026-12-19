@@ -4,12 +4,12 @@ import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, ScrollHandle, Popover } from "gpui-base";
 import {
   agents, appHome, checking, closeOverlay, exec, focused, nextCommand,
-  notify, openOverlay, run, shared, spaces, terminals, theme,
+  notify, openOverlay, readTextFile, run, shared, spaces, terminals, theme, writeTextFile,
 } from "herdr";
 import {
   STAGE_W, STAGE_H, buildStudioViewState, providerMeta,
 } from "./view-state.js";
-import { newHallMemo, assignRooms, fitStage, streetBands, roomOf, roomData, CARD_TITLES, TILE, HEAD_PT, BAR_PT } from "./hall.js";
+import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, streetBands, roomOf, roomData, CARD_TITLES, TILE, HEAD_PT, BAR_PT } from "./hall.js";
 import { stepActors, poseOf, spritePath, spriteRect, startErrand, lookAtViewer, isSeated, CHAR_ZY_OFFSET } from "./motion.js";
 
 const POLL_MS = 1800;
@@ -146,6 +146,11 @@ export default class SwarmStudio extends View {
       this.hallWarm = false;
       this.errandQueue = [];
     }
+    if (this.hallPending && this.hallPending.swarmId === swarmId) {
+      mergeMemo(this.hallMemo, this.hallPending.data);
+      this.hallPending = null;
+      this.hallRooms = null;
+    }
     if (this.hallSnap !== this.snapshot || !this.hallRooms) {
       this.hallSnap = this.snapshot;
       this.hallRooms = assignRooms(st.allNodes, this.hallMemo, { boardEmpty: !this.snapshot?.selected?.posts?.length });
@@ -156,6 +161,37 @@ export default class SwarmStudio extends View {
       this.hallFit = fitStage(this.hallMemo.built, this.widthPt, this.heightPt);
     }
     return { ...this.hallRooms, ...this.hallFit };
+  }
+
+  /**
+   * The built rooms and seats survive a reload: read once per swarm, written when they change (one write per new
+   * room or seat change). Runs from the poll, never from render.
+   */
+  syncHallFile(swarmId, cx) {
+    if (!swarmId || checking()) return;
+    const file = `${appHome()}/data/herdr-swarm/${swarmId}/hall.json`;
+    if (this.hallFileFor !== swarmId) {
+      this.hallFileFor = swarmId;
+      this.hallLoaded = null;
+      this.hallSaved = null;
+      readTextFile(file).then((txt) => {
+        if (this.hallFileFor !== swarmId) return;
+        this.hallDisk = txt ?? null; // writeTextFile only replaces what it last saw
+        try { if (txt) this.hallPending = { swarmId, data: JSON.parse(txt) }; } catch {}
+        this.hallLoaded = swarmId;
+        this.hallSnap = null;
+        cx.notify();
+      }).catch(() => { if (this.hallFileFor === swarmId) this.hallLoaded = swarmId; });
+      return;
+    }
+    if (this.hallLoaded !== swarmId || this.hallMemo.swarmId !== swarmId || !this.hallMemo.built.length) return;
+    const json = JSON.stringify(memoToJson(this.hallMemo));
+    if (json === this.hallSaved) return;
+    this.hallSaved = json;
+    writeTextFile(file, json, this.hallDisk).then(() => { this.hallDisk = json; }).catch(() => {
+      this.hallSaved = null;
+      readTextFile(file).then((t) => { this.hallDisk = t ?? null; }).catch(() => {});
+    });
   }
 
   /** Moves the hall agents; only repaints when someone actually moved. */
@@ -291,6 +327,7 @@ export default class SwarmStudio extends View {
           const parsed = JSON.parse(res.stdout);
           this.snapshot = parsed;
           this.followFeed();
+          this.syncHallFile(parsed?.selected?.swarmId, cx);
 
           this.lastError = null;
         } else if (res.stderr) {

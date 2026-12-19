@@ -250,6 +250,8 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     export const notify = () => {};
     export const openOverlay = (o) => { globalThis.__testOverlays.push(o); return "ov-1"; };
     export const run = () => {};
+    export const readTextFile = async () => null;
+    export const writeTextFile = async () => null;
     export const shared = () => null;
     export const spaces = () => [{ id: "s1", active: true, folder: "/tmp/repo" }];
     export const terminals = () => [{ address: "t2", labels: { "herdr-chat.chat": "c-2", "herdr-chat.provider": "codex" } }];

@@ -143,6 +143,24 @@ export function newHallMemo(swarmId = null) {
   return { swarmId, built: [], seats: new Map() };
 }
 
+/** What is kept between reloads: the rooms built so far (in build order) and who sat where. */
+export function memoToJson(memo) {
+  return { v: 1, built: memo.built.slice(), seats: [...memo.seats].map(([name, seat]) => [name, seat]) };
+}
+
+/** Puts a saved hall back under a fresh memo: saved rooms first (only ones that exist), then any built since. */
+export function mergeMemo(memo, data) {
+  if (!data || data.v !== 1 || !Array.isArray(data.built)) return false;
+  const known = (c) => CARD_ORDER.includes(c);
+  const built = data.built.filter(known);
+  for (const c of memo.built) if (!built.includes(c)) built.push(c);
+  memo.built = built;
+  for (const [name, seat] of Array.isArray(data.seats) ? data.seats : []) {
+    if (typeof name === "string" && seat && known(seat.card) && !memo.seats.has(name)) memo.seats.set(name, { card: seat.card, slot: String(seat.slot) });
+  }
+  return true;
+}
+
 /** Mode an agent shows on a slot: typing when working at a seat, seated otherwise, standing on a standing spot. */
 function modeFor(status, kind) {
   if (kind !== "seat") return "stand";

@@ -193,3 +193,20 @@ test("stage fit at 650x900, 500x700, 900x1000 with 3, 8, 16 workers and with eve
   }
   assert.ok(TILE === 16);
 });
+
+test("the built rooms and seats survive a reload: saved rooms come back first, newer ones are kept", async () => {
+  const { memoToJson, mergeMemo } = await import("../mod/hall.js");
+  const memo = newHallMemo("s1");
+  const r = assignRooms(nodesOf({ rev: { role: "reviewer", workspace: "reviewer" }, api: { role: "builder" } }), memo);
+  assert.ok(memo.built.includes("archive"));
+  const saved = JSON.parse(JSON.stringify(memoToJson(memo)));
+  // After a reload everyone is done: only the Hearth is used now.
+  const fresh = newHallMemo("s1");
+  assert.equal(mergeMemo(fresh, saved), true);
+  const after = assignRooms(nodesOf({ rev: { role: "reviewer", workspace: "reviewer", status: "done" }, api: { role: "builder", status: "done" } }), fresh);
+  assert.deepEqual(after.built.slice(0, 3), saved.built.slice(0, 3), "the old rooms keep their order");
+  assert.ok(after.built.includes("archive") && after.built.includes("forge1") && after.built.includes("hearth"));
+  assert.equal(mergeMemo(newHallMemo("s1"), { v: 2 }), false);
+  assert.equal(mergeMemo(newHallMemo("s1"), { v: 1, built: ["nonsense", "watch"] }), true);
+  assert.ok(r.placements.size > 0);
+});
