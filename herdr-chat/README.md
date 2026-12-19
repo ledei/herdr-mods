@@ -43,7 +43,7 @@ https://github.com/user-attachments/assets/cefe4c53-19f6-4c3b-8188-f8480f4c2816
   `/tui`…). A skill becomes a pill in your message.
 - **The agent's own screens** - `/login`, `/settings` and the commands that
   only exist in the agent's terminal UI open in a dialog over the chat.
-  `/tui` continues the session there.
+  `/tui` continues the session there. A chat stuck on "Reconnecting…" or "The chat's host stopped" has an **Open in terminal** button: it stops the chat's host and opens the same session in the agent's terminal UI (Claude only when the host is down; Restart the chat for the others).
 - **`/fork`** - a new session up to any earlier message, with that message
   back in the composer.
 - **Continue as chat** - right-click a running Pi, Claude Code, Codex,

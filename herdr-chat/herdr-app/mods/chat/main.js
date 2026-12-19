@@ -2915,6 +2915,7 @@ export default class HerdrChat extends View {
         if (a) return this.answer("answers", a, cx);
         break;
       }
+      case "tui:offline": return this.openTerminalInstead(cx);
       case "handoff:return": return this.returnToChat(cx);
       case "handoff:show": return this.showHandoff(cx);
       case "handoff:close": return this.closeTui(cx);
@@ -3186,7 +3187,14 @@ export default class HerdrChat extends View {
         const prog = cfg.agent(this.providerId()).tui;
         let argv;
         if (mode === "session") {
-          const d = await this.req("handoff", {}, cx, { timeout: 20000 });
+          let d = null;
+          try {
+            d = await this.req("handoff", {}, cx, { timeout: this.conn.status === "connected" ? 20000 : 2000 });
+          } catch (e) {
+            // Host unreachable (Reconnecting…): rebuild the command from the registry, so the terminal UI is always one click away.
+            if (this.conn.status === "connected") throw e;
+            d = { argv: this.offlineTuiArgv(cfg) };
+          }
           if (!d?.argv?.length) throw new Error("this chat has no session yet");
           argv = prog ? withProgram(d.argv, prog) : [...d.argv];
         } else argv = prog ? withProgram(utilityArgv, prog) : [...utilityArgv];
@@ -3211,6 +3219,23 @@ export default class HerdrChat extends View {
       this.debug.mark();
       cx.notify();
     });
+  }
+
+  // The agent's terminal command for this chat's session, without the host (registry: provider, session file).
+  // Claude only: its resume command is `claude --resume <session id>`; the other agents' commands come from the host.
+  offlineTuiArgv(cfg) {
+    const e = this.conn.entry;
+    const id = String(e?.sessionFile ?? "").split("/").pop()?.replace(/\.jsonl$/, "");
+    if (this.providerId() !== "claude" || !id) throw new Error(`the host is down and ${this.providerName()}'s terminal command needs it: Restart the chat first`);
+    return [cfg.agent("claude").command || "claude", "--resume", id];
+  }
+
+  // The stuck chat's way out (Reconnecting…, host stopped): stop its host, then continue the same session in the terminal UI.
+  openTerminalInstead(cx) {
+    const term = this.conn.hostTerminal();
+    if (term) { this.log(`terminal instead: closing host ${term.address}`); run("terminal.kill", { terminal: term.address }); }
+    this.conn.status !== "connected" && (this.handoff = null);
+    this.startHandoff("session", "tui", cx);
   }
 
   // The hand-off's terminal in a dialog over the window, under termbar.js's bar.
@@ -3609,14 +3634,14 @@ export default class HerdrChat extends View {
         .bg(i === 0 ? t.solid : t.raised).text_color(i === 0 ? t.solid_foreground : t.foreground)
         .border_1().border_color(i === 0 ? t.solid : t.input).text_size(12).hover((x) => x.opacity(0.85))
         .on_click((_e, cx) => this.control(what, cx)).child(label)));
-    const restart = (label) => [["banner-btn", label, "restart"]];
+    const restart = (label) => [["banner-btn", label, "restart"], ["banner-tui", "Open in terminal", "tui:offline"]];
     if (this.sub && (c.status === "stopped" || c.status === "failed")) return row(t.muted, icon("info", 13), "The sub-agent ended. Its parent started it and ends it; the session is kept.");
     if (c.status === "stopped" && this.byeAt) return row(t.muted, icon("info", 13), "This chat was closed: its session moved to another chat (Take over there).", restart("Reopen here"));
     if (c.status === "stopped") return row(t.blocked, icon("alert", 13), "The chat's host stopped. The session is kept.", restart("Restart"));
     if (c.status === "failed") return row(t.ansi1, icon("alert", 13), c.error ?? "Couldn't start the host", restart("Retry"));
     if (c.status === "starting") return row(t.muted, spinner(12), `Starting ${this.providerName()}…`);
     if (c.status === "connecting" && !this.store.loaded) return row(t.muted, spinner(12), c.error ? `Connecting… (${c.error})` : "Connecting…");
-    if (c.status === "reconnecting" || c.status === "connecting") return row(t.blocked, spinner(12), "Reconnecting…");
+    if (c.status === "reconnecting" || c.status === "connecting") return row(t.blocked, spinner(12), "Reconnecting…", [["banner-tui", "Open in terminal", "tui:offline"]]);
     const rl = rateLimitBannerState(s, this.providerId(), Date.now(), {
       installedProviders: this.installedProviders,
       usageLimitsState: shared(USAGE_STATE_KEY),
