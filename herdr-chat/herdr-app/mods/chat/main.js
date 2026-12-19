@@ -3954,6 +3954,18 @@ export default class HerdrChat extends View {
     return el;
   }
 
+  // Chat | Terminal: the way to the agent's own terminal UI, in every state (healthy, Reconnecting, host stopped).
+  modeTabs(t) {
+    const tab = (id, label, active, on) => h_flex().id(id).h(28).px(10).items_center().text_size(12)
+      .border_b_2().border_color(active ? t.foreground : alpha(t.foreground, 0))
+      .text_color(active ? t.foreground : t.muted)
+      .when(!active, (e) => e.cursor_pointer().hover((x) => x.text_color(t.foreground)).on_click((_e, cx) => on(cx)))
+      .child(label);
+    return div().flex_none().w_full().px(12).child(h_flex().gap(4).items_center()
+      .child(tab("mode-chat", "Chat", true, () => {}))
+      .child(tab("mode-terminal", "Terminal", false, (cx) => (this.conn.status === "connected" ? this.startHandoff("session", "tui", cx) : this.openTerminalInstead(cx)))));
+  }
+
   renderChat(cx) {
     this.renders = (this.renders ?? 0) + 1;
     this.syncProviderChange(cx);
@@ -4019,7 +4031,7 @@ export default class HerdrChat extends View {
     let root = v_flex().id("herdr-chat").key_context("HerdrChat").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13)
       .on_size_change((sz, cx) => { if (Math.abs(sz.width - this.widthPt) > 0.5) { this.widthPt = sz.width; this.sized(this.width); cx.notify(); } })
       .on_drop((e, cx) => this.drop(e.paths ?? [], cx))
-      .children(this.sub ? [this.subBar(t)] : this.sideOf ? [this.sideBar(t)] : [])
+      .children(this.sub ? [this.subBar(t)] : this.sideOf ? [this.sideBar(t)] : [this.modeTabs(t)])
       .children(banner ? [div().flex_none().pt(10).child(this.column(div().child(banner)))] : [])
       .children(swarmBar ? [div().flex_none().pt(8).child(this.column(div().child(swarmBar)))] : []);
     for (const a of Object.keys(SHORTCUTS)) root = root.on_action(actionName(a), (_e, cx) => this.shortcut(a, cx));
