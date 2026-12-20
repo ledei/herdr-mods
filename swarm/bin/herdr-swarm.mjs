@@ -701,8 +701,13 @@ export function createServer({
       const top = await exec('git', ['-C', baseCwd, 'rev-parse', '--show-toplevel'], { timeout: 10000 });
       const repoRoot = top.stdout.trim();
       const baseRef = String(args.base ?? plan.base ?? '').trim();
-      if (baseRef) await exec('git', ['-C', repoRoot, 'fetch'], { timeout: 120000, allowFail: true });
-      const head = await exec('git', ['-C', repoRoot, 'rev-parse', baseRef ? `${baseRef}^{commit}` : 'HEAD'], { timeout: 10000 });
+      if (baseRef.startsWith('-')) throw new Error(`Invalid base "${baseRef}": must not start with "-"`);
+      if (baseRef) {
+        const remotes = (await exec('git', ['-C', repoRoot, 'remote'], { timeout: 10000, allowFail: true })).stdout.split('\n').map((r) => r.trim()).filter(Boolean);
+        const remote = remotes.find((r) => baseRef.startsWith(`${r}/`));
+        if (remote) await exec('git', ['-C', repoRoot, 'fetch', '--end-of-options', remote], { timeout: 120000, allowFail: true });
+      }
+      const head = await exec('git', ['-C', repoRoot, 'rev-parse', ...(baseRef ? ['--verify', '--end-of-options', `${baseRef}^{commit}`] : ['HEAD'])], { timeout: 10000 });
       const baseSha = head.stdout.trim();
       const branch = await exec('git', ['-C', repoRoot, 'rev-parse', '--abbrev-ref', 'HEAD'], { timeout: 10000, allowFail: true });
       const baseBranch = baseRef || (branch.code === 0 ? branch.stdout.trim() : null);
@@ -828,15 +833,18 @@ export function createServer({
     const setupCmd = args.setup !== undefined ? String(args.setup || '').trim() : plan.setup || '';
     let setupFailure = null;
     if (setupCmd && workspace === 'worktree') {
-      const res = await exec('sh', ['-c', setupCmd], { cwd: targetCwd, timeout: 600000, allowFail: true });
+      const capMs = Number(env.SWARM_SETUP_TIMEOUT_MS) > 0 ? Number(env.SWARM_SETUP_TIMEOUT_MS) : 300000;
+      const t0 = Date.now();
+      const res = await exec('sh', ['-c', setupCmd], { cwd: targetCwd, timeout: capMs, allowFail: true });
       if (res.code !== 0) {
+        const timedOut = Date.now() - t0 >= capMs - 50;
         const tail = `${res.stderr}\n${res.stdout}`.trim().split('\n').slice(-5).join('\n');
-        setupFailure = `setup \`${setupCmd}\` failed (exit ${res.code}) in ${targetCwd}\n${tail}`;
+        setupFailure = `setup \`${setupCmd}\` ${timedOut ? `timed out after ${Math.round(capMs / 1000)}s` : `failed (exit ${res.code})`} in ${targetCwd}\n${tail}`;
         appendPost(appHome, swarmId, {
           ts: now(),
           from: 'coordinator',
           to: ['coordinator'],
-          text: `@coordinator @${name} is blocked: ${setupFailure}. The worker was not woken.`,
+          text: `@coordinator @${name} is blocked: ${setupFailure}. The worker was not woken. Fix the cause, then @mention @${name} on the board: its first wake re-sends the original brief.`,
           channel: 'system',
           kind: 'blocked',
         });
@@ -862,7 +870,7 @@ export function createServer({
       baseSha: worktreeInfo?.baseSha ?? null,
       baseBranch: worktreeInfo?.baseBranch ?? null,
       status: setupFailure ? 'blocked' : 'working',
-      ...(setupFailure ? { setupError: setupFailure } : {}),
+      ...(setupFailure ? { setupError: setupFailure, pendingPrompt: initialPrompt } : {}),
       lastReadSeq: entry.seq,
       addedAt: ts,
       logPath,
@@ -952,6 +960,15 @@ export function createServer({
       if (!rec.terminal) {
         skipped.push({ target, reason: 'no terminal address' });
         continue;
+      }
+      if (rec.pendingPrompt) {
+        const first = await exec('hc', ['send', rec.terminal, rec.pendingPrompt], { timeout: 10000, allowFail: true });
+        if (first.code === 0) {
+          delete rec.pendingPrompt;
+          delete rec.setupError;
+          rec.status = 'working';
+          writeMembers(appHome, swarmId, membersData);
+        }
       }
       const r = await exec('hc', ['send', rec.terminal, envelope], { timeout: 10000, allowFail: true });
       if (r.code === 0) {
