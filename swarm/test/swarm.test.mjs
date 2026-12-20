@@ -113,6 +113,111 @@ test('parseMemoryPressure and buildSubagentLaunch handle all three providers cle
   assert.equal(a.postReadyCommand, '/model agy/gemini-4-neon-high');
 });
 
+test('diagnoseStall ignores done/review/info posts and VERIFIED text', () => {
+  const members = { verifier: { terminal: 't12', status: 'idle', lastReadSeq: 0 } };
+  const liveMap = { t12: { state: 'live', status: 'done' } };
+  const posts = [
+    { seq: 1, from: 'w', to: ['verifier'], kind: 'done', text: '@verifier TOUCHED: a.js' },
+    { seq: 2, from: 'w', to: ['verifier'], kind: 'review', text: '@verifier please review?' },
+    { seq: 3, from: 'w', to: ['verifier'], kind: 'info', text: '@verifier fyi' },
+    { seq: 4, from: 'w', to: ['verifier'], kind: 'message', text: 'VERIFIED @verifier all green' },
+  ];
+  assert.equal(diagnoseStall({ members, liveMap, posts, coordinatorLastReadSeq: 0 }), null);
+  const asks = [...posts, { seq: 5, from: 'w', to: ['verifier'], kind: 'message', text: '@verifier can you check this?' }];
+  assert.deepEqual(diagnoseStall({ members, liveMap, posts: asks, coordinatorLastReadSeq: 0 }).unreadMentions, { verifier: [5] });
+});
+
+test('swarm_post `to` skips body parsing; codex usage-limit error auto-fails over; kill saves logs/ and shots/', async () => {
+  const tmp = mkTmp();
+  try {
+    const appHome = path.join(tmp, 'herdr-app');
+    const repoRoot = path.join(tmp, 'repo');
+    fs.mkdirSync(repoRoot, { recursive: true });
+    execFileSync('git', ['init'], { cwd: repoRoot });
+    execFileSync('git', ['config', 'user.email', 't@e.com'], { cwd: repoRoot });
+    execFileSync('git', ['config', 'user.name', 'T'], { cwd: repoRoot });
+    fs.writeFileSync(path.join(repoRoot, 'README.md'), 'init\n');
+    execFileSync('git', ['add', 'README.md'], { cwd: repoRoot });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoRoot });
+    const subagentBin = path.join(tmp, 'sub');
+    const hostBin = path.join(tmp, 'host');
+    fs.writeFileSync(subagentBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    fs.writeFileSync(hostBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    let nextSeq = 40;
+    const live = new Map();
+    const sends = [];
+    const switched = [];
+    const fakeExec = async (file, args, opts = {}) => {
+      if (file === 'git') return realExec(file, args, opts);
+      if (file === 'which') return args[0] === 'agy' ? { code: 1, stdout: '', stderr: '' } : { code: 0, stdout: `/bin/${args[0]}\n`, stderr: '' };
+      if (file === 'memory_pressure') return { code: 0, stdout: 'System-wide memory free percentage: 65%\n', stderr: '' };
+      if (file === hostBin) {
+        if (args[0] === 'op' && args.includes('switch_provider')) {
+          switched.push(JSON.parse(args.at(-1)).provider);
+          return { code: 0, stdout: JSON.stringify({ checkpointPrepared: true }), stderr: '' };
+        }
+        return { code: 0, stdout: JSON.stringify({ state: { phase: 'idle' } }), stderr: '' };
+      }
+      if (file === 'hc') {
+        const sub = args[0];
+        if (sub === 'run') {
+          const addr = `t${++nextSeq}`;
+          live.set(addr, { address: addr, state: 'live', status: 'working', labels: { 'herdr-chat.chat': `c-${addr}` } });
+          return { code: 0, stdout: JSON.stringify({ address: addr }), stderr: '' };
+        }
+        if (sub === 'send') { sends.push(args[1]); return { code: 0, stdout: '', stderr: '' }; }
+        if (sub === 'get') { const t = live.get(args[1]); return t ? { code: 0, stdout: JSON.stringify(t), stderr: '' } : { code: 1, stdout: '', stderr: '' }; }
+        if (sub === 'ls') return { code: 0, stdout: JSON.stringify({ terminals: [...live.values()].map(({ labels: _l, status_detail: _s, ...r }) => r) }), stderr: '' };
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      throw new Error(`Unexpected ${file} ${args.join(' ')}`);
+    };
+    const srv = createServer({
+      appHome, exec: fakeExec, platform: 'darwin', watchdogMs: 0,
+      env: { ...process.env, HC_TERMINAL_ID: 't99', HERDR_CHAT_SUBAGENT: subagentBin, HERDR_CHAT_HOST: hostBin },
+    });
+    const plan = await srv.callTool('swarm_plan', { title: 'Mix', cwd: repoRoot, failover: ['claude'], auto_failover: true });
+    const w = await srv.callTool('swarm_add', { swarm_id: plan.swarmId, name: 'cx', provider: 'codex', workspace: 'worktree', bypass: true, brief: 'work' });
+    await srv.callTool('swarm_add', { swarm_id: plan.swarmId, name: 'other', provider: 'claude', workspace: 'reviewer', brief: 'x' });
+
+    // `to` given: backticked @other in the body wakes nobody.
+    sends.length = 0;
+    const quoted = await srv.callTool('swarm_post', { swarm_id: plan.swarmId, from: 'coordinator', text: 'the mention `@other` is just text', to: [] });
+    assert.deepEqual(quoted.mentions, []);
+    assert.equal(sends.length, 0);
+    const addressed = await srv.callTool('swarm_post', { swarm_id: plan.swarmId, from: 'coordinator', text: 'hello', to: ['other'] });
+    assert.deepEqual(addressed.mentions, ['other']);
+
+    // codex stops idle with a usage-limit message (not status error): watchdog switches it.
+    const t = live.get(w.terminal);
+    t.status = 'idle';
+    t.status_detail = true;
+    t.msg = "You've hit your usage limit. Try again at Jan 16th, 2027.";
+    const alerts = await srv.runWatchdogTick();
+    assert.ok(alerts.some((a) => a.kind === 'rate-limit' && a.worker === 'cx' && a.autoSwitched));
+    assert.deepEqual(switched, ['claude']);
+
+    // kill: untracked logs/ and shots/ are saved aside, source changes still refuse.
+    const members = JSON.parse(fs.readFileSync(path.join(appHome, 'data', 'herdr-swarm', plan.swarmId, 'members.json'), 'utf8'));
+    const wt = members.members.cx.worktreePath;
+    fs.mkdirSync(path.join(wt, 'logs'));
+    fs.writeFileSync(path.join(wt, 'logs', 'a.log'), 'noise');
+    fs.mkdirSync(path.join(wt, 'shots'));
+    fs.writeFileSync(path.join(wt, 'shots', 'a.png'), 'png');
+    fs.writeFileSync(path.join(wt, 'src.txt'), 'real work');
+    await assert.rejects(srv.callTool('swarm_kill', { swarm_id: plan.swarmId, name: 'cx' }), /uncommitted/);
+    fs.rmSync(path.join(wt, 'src.txt'));
+    await srv.callTool('swarm_kill', { swarm_id: plan.swarmId, name: 'cx' });
+    const art = path.join(appHome, 'data', 'herdr-swarm', plan.swarmId, 'artifacts', 'cx');
+    assert.equal(fs.readFileSync(path.join(art, 'logs', 'a.log'), 'utf8'), 'noise');
+    assert.ok(fs.existsSync(path.join(art, 'shots', 'a.png')));
+    assert.equal(fs.existsSync(wt), false);
+    await srv.callTool('swarm_kill', { swarm_id: plan.swarmId, name: 'all', force: true });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('diagnoseStall stays quiet while active and pinpoints unread mentions when idle', () => {
   const members = {
     'auth-fix': { terminal: 't11', status: 'working', lastReadSeq: 1 },
@@ -120,7 +225,7 @@ test('diagnoseStall stays quiet while active and pinpoints unread mentions when 
   };
   const posts = [
     { seq: 1, from: 'coordinator', to: ['auth-fix'], kind: 'brief' },
-    { seq: 2, from: 'auth-fix', to: ['verifier'], kind: 'message' },
+    { seq: 2, from: 'auth-fix', to: ['verifier'], kind: 'message', text: '@verifier can you review?' },
   ];
 
   // Active worker -> not stalled

@@ -524,6 +524,15 @@ export function buildWorkerBrief({
   ].join('\n');
 }
 
+/** True for a post that asks something of its readers: a message, brief or blocked post with a question or request. */
+export function postNeedsAction(p) {
+  const kind = p.kind || 'message';
+  if (kind !== 'message' && kind !== 'brief' && kind !== 'blocked') return false;
+  const text = String(p.text ?? '');
+  if (/^\s*(VERIFIED|TOUCHED|DONE)\b/i.test(text)) return false;
+  return kind === 'blocked' || kind === 'brief' || /\?|\b(please|pls|can you|could you|need|review|check|fix|run|add|take|handle|send|post|reply|confirm)\b/i.test(text);
+}
+
 /** Deterministic 0-token stall diagnosis over members, live hc states, and unread board posts. */
 export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordinatorLastReadSeq = 0 }) {
   const activeEntries = Object.entries(members).filter(([, m]) => m && m.status !== 'killed');
@@ -539,7 +548,7 @@ export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordina
   const unaddressedSeqs = [];
   for (const p of posts) {
     if (Number(p.seq) <= Number(coordinatorLastReadSeq || 0)) continue;
-    if (p.from === 'coordinator' || p.kind === 'killed' || p.kind === 'stall') continue;
+    if (p.from === 'coordinator' || p.kind === 'killed' || p.kind === 'stall' || !postNeedsAction(p)) continue;
     unaddressedSeqs.push(p.seq);
   }
 
@@ -549,7 +558,7 @@ export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordina
     const seqs = [];
     for (const p of posts) {
       if (Number(p.seq) <= lastRead) continue;
-      if (p.from === name || p.kind === 'killed' || p.kind === 'stall') continue;
+      if (p.from === name || p.kind === 'killed' || p.kind === 'stall' || !postNeedsAction(p)) continue;
       if (Array.isArray(p.to) && p.to.includes(name)) seqs.push(p.seq);
     }
     if (seqs.length) unreadMentions[name] = seqs;
