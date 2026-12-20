@@ -15,7 +15,7 @@ const run = (file, args, opts = {}) =>
     });
   });
 
-function setup() {
+function setup(extraEnv = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-setup-base-'));
   const repo = path.join(tmp, 'repo');
   fs.mkdirSync(repo);
@@ -46,7 +46,7 @@ function setup() {
   };
   const srv = createServer({
     appHome: path.join(tmp, 'app'), exec, platform: 'darwin', watchdogMs: 0,
-    env: { ...process.env, HC_TERMINAL_ID: 't99', HERDR_CHAT_SUBAGENT: sub, NOVA_WORKTREES_FILE: wtFile },
+    env: { ...process.env, HC_TERMINAL_ID: 't99', HERDR_CHAT_SUBAGENT: sub, NOVA_WORKTREES_FILE: wtFile, ...extraEnv },
   });
   return { tmp, repo, g, srv, wtFile, sent };
 }
@@ -87,5 +87,36 @@ test('setup failure posts blocked and does not wake the worker; per-worker overr
     assert.equal(ok.blocked, undefined);
     assert.equal(ok.baseSha, g('rev-parse', 'feature'));
     assert.equal(sent.length, 1);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('blocked worker gets its brief on first wake; bad base rejected; setup timeout cap', async () => {
+  const { tmp, repo, srv, sent } = setup();
+  try {
+    await srv.callTool('swarm_plan', { swarm_id: 's3', title: 'T', cwd: repo });
+    await assert.rejects(
+      srv.callTool('swarm_add', { swarm_id: 's3', name: 'bad', provider: 'claude', brief: 'x', base: '--output=/tmp/x' }),
+      /must not start with/,
+    );
+    const add = await srv.callTool('swarm_add', { swarm_id: 's3', name: 'w1', provider: 'claude', brief: 'x', setup: 'exit 1' });
+    assert.equal(add.blocked, true);
+    assert.equal(sent.length, 0);
+    await srv.callTool('swarm_post', { swarm_id: 's3', from: 'coordinator', text: '@w1 retry' });
+    assert.equal(sent.length, 2);
+    assert.match(sent[0][2], /Assignment|w1/);
+    assert.match(sent[1][2], /retry/);
+    const m = await srv.callTool('swarm_list', {});
+    assert.ok(m);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('setup timeout returns blocked', async () => {
+  const { tmp, repo, srv, sent } = setup({ SWARM_SETUP_TIMEOUT_MS: '300' });
+  try {
+    await srv.callTool('swarm_plan', { swarm_id: 's4', title: 'T', cwd: repo });
+    const add = await srv.callTool('swarm_add', { swarm_id: 's4', name: 'w1', provider: 'claude', brief: 'x', setup: 'exec sleep 2' });
+    assert.equal(add.blocked, true);
+    assert.match(add.setupError, /timed out/);
+    assert.equal(sent.length, 0);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
