@@ -202,7 +202,7 @@ test('watchdog: only the coordinator process watches; an early pass after swarm_
     const bR = await bP;
     assert.equal(aR.switched.length, 1);
     assert.deepEqual(bR.switched.map((x) => x.name), ['zz']);
-    assert.ok(bR.skipped.some((x) => x.name === 'cx2' && /already switched|in progress/.test(x.reason)));
+    assert.ok(bR.skipped.some((x) => x.name === 'cx2' && /already switched/.test(x.reason)));
 
     // Concurrent switches for one member run once.
     const cur = JSON.parse(fs.readFileSync(path.join(appHome, 'data', 'herdr-swarm', plan.swarmId, 'members.json'), 'utf8')).members.cx.provider;
