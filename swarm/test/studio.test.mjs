@@ -12,6 +12,7 @@ import {
   deriveRoutingWires,
   filterBoardPosts,
   pickNextProvider,
+  proofOf,
 } from "../mod/view-state.js";
 import {
   appendPost,
@@ -405,4 +406,49 @@ test("an idle worker whose latest post is kind done counts as done; a later wake
   assert.equal(busy.status, "working");
   const quiet = assignBays(sel([], "idle")).allNodes.find((n) => n.name === "scout");
   assert.equal(quiet.status, "waiting");
+});
+
+test("killed members leave the desk: Hearth if they posted done or the Quest ended, else removed", () => {
+  const members = {
+    a: { status: "killed", provider: "claude", role: "worker" },
+    b: { status: "killed", provider: "codex", role: "worker" },
+    c: { status: "active", provider: "claude", role: "worker", live: { status: "working", state: "live" } },
+  };
+  const posts = [{ seq: 1, from: "a", kind: "done", text: "finished", ts: 1 }];
+  const out = assignBays({ plan: {}, members, posts });
+  const by = Object.fromEntries(out.workers.map((w) => [w.name, w]));
+  assert.equal(by.a.status, "done");
+  assert.equal(by.b, undefined);
+  assert.equal(by.c.status, "working");
+  const ended = assignBays({ plan: {}, members: { a: members.a, b: members.b }, posts: [] });
+  assert.deepEqual(ended.workers.map((w) => w.status), ["done", "done"]);
+  const st = buildStudioViewState({ selected: { swarmId: "x", plan: {}, members: { a: members.a, b: members.b }, posts: [] } });
+  assert.equal(st.ended, true);
+  assert.equal(buildStudioViewState({ selected: { swarmId: "x", plan: {}, members, posts } }).ended, false);
+});
+
+test("plan progress: done post, killed after done, merged PR; tasks as a map", () => {
+  const members = {
+    a: { status: "killed" },
+    b: { status: "active", live: { status: "working", state: "live" } },
+    c: { status: "active", live: { status: "working", state: "live" } },
+  };
+  const posts = [
+    { seq: 1, from: "a", kind: "done", text: "ok", ts: 1 },
+    { seq: 2, from: "c", kind: "status", text: "merged https://github.com/o/r/pull/7 head abc1234def", ts: 2 },
+  ];
+  const selected = { plan: { tasks: { t1: { title: "One", owner: "a" }, t2: { title: "Two", owner: "@b" }, t3: "Three" } }, members, posts };
+  const p = deriveProgress(selected, assignBays(selected).workers);
+  assert.deepEqual(p.steps.map((s) => s.status), ["done", "working", "pending"]);
+  const sel2 = { plan: { tasks: [{ title: "C", owner: "c" }] }, members, posts };
+  assert.equal(deriveProgress(sel2, assignBays(sel2).workers).steps[0].status, "done");
+});
+
+test("proof link parses PR URL and head sha; codex null model shows default", () => {
+  const posts = [{ from: "w", text: "PR https://github.com/o/r/pull/12 head: 0123456789abcdef" }, { from: "w", text: "sha: deadbeef1" }];
+  assert.deepEqual(proofOf(posts, "w"), { pr: "https://github.com/o/r/pull/12", sha: "deadbee", merged: false });
+  assert.equal(proofOf(posts, "nobody"), null);
+  const out = assignBays({ plan: {}, members: { w: { provider: "codex", model: null, status: "active" }, v: { provider: "codex", model: "null", status: "active" } }, posts: [] });
+  assert.deepEqual(out.workers.map((w) => w.model), ["default", "default"]);
+  assert.equal(out.workers[0].proof, null);
 });

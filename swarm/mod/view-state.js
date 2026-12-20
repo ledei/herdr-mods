@@ -119,6 +119,17 @@ export function pickNextProvider(currentProvider, availableProviders = [], defau
   return null;
 }
 
+/** A real model name, or "default" when the provider (Codex) reports none. */
+export function modelLabel(model) {
+  const m = typeof model === "string" ? model.trim() : "";
+  return !m || /^(null|undefined)$/i.test(m) ? "default" : m;
+}
+
+/** Any done / VERIFIED post by this member. */
+export function hasDonePost(posts, name) {
+  return (Array.isArray(posts) ? posts : []).some((p) => p?.from === name && (p.kind === "done" || /\bVERIFIED\b/.test(p.text || "")));
+}
+
 /** A worker whose latest post is kind "done" and who is idle again has finished: the Hearth, not the desk. */
 export function postedDone(posts, name) {
   const list = Array.isArray(posts) ? posts : [];
@@ -128,15 +139,48 @@ export function postedDone(posts, name) {
   return false;
 }
 
+const GONE_STATES = new Set(["gone", "exited", "dead", "missing", "closed", "killed"]);
+/** Killed, or its terminal no longer exists. */
+export function isGone(m) {
+  return Boolean(m) && (m.status === "killed" || GONE_STATES.has(String(m.live?.state || "").toLowerCase()));
+}
+
+/** The Quest has ended when it has members and every one of them is gone. */
+export function questEnded(members) {
+  const list = Object.values(members && typeof members === "object" ? members : {}).filter(Boolean);
+  return list.length > 0 && list.every(isGone);
+}
+
+const PR_URL = /https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/i;
+const SHA_RE = /\b(?:head(?:\s+sha)?|sha)\s*[:=]?\s*`?([0-9a-f]{7,40})\b/i;
+
+/** Latest PR URL and short head SHA a member posted, or null. `merged` when that post says the PR merged. */
+export function proofOf(posts, name) {
+  const list = Array.isArray(posts) ? posts : [];
+  let pr = null, sha = null, merged = false;
+  for (let i = list.length - 1; i >= 0 && !(pr && sha); i--) {
+    const p = list[i];
+    if (p?.from !== name) continue;
+    const text = String(p.text || "");
+    const prHit = !pr ? text.match(PR_URL) : null;
+    if (prHit) { pr = prHit[0]; merged = /\bmerged\b/i.test(text); }
+    const shaHit = !sha ? text.match(SHA_RE) : null;
+    if (shaHit) sha = shaHit[1].slice(0, 7);
+  }
+  return pr || sha ? { pr, sha, merged } : null;
+}
+
 /** Places coordinator + active workers onto Studio bays (verifiers prefer the Verifier Bench) and Graph nodes. */
 export function assignBays(selected) {
   const plan = selected?.plan ?? {};
   const membersObj = selected?.members ?? {};
   const coordProvider = plan.coordinator?.provider || "claude";
   const coordTerminal = plan.coordinator?.terminal || null;
+  // Gone members leave their desk: to the Hearth if they finished (or the Quest ended), else off the map.
+  const ended = questEnded(membersObj);
   const activeWorkers = Object.entries(membersObj)
-    .filter(([, m]) => m && m.status !== "killed")
-    .map(([name, m]) => ({ name, ...m }));
+    .filter(([name, m]) => m && (!isGone(m) || ended || postedDone(selected?.posts, name) || hasDonePost(selected?.posts, name)))
+    .map(([name, m]) => ({ name, ...m, gone: isGone(m) }));
 
   const coordStatus = activeWorkers.some((w) => normalizeStatus(w) === "working") ? "working" : "waiting";
   const coordinatorNode = {
@@ -192,7 +236,7 @@ export function assignBays(selected) {
   const totalWorkers = activeWorkers.length;
   const workerNodes = activeWorkers.map((w, idx) => {
     const hit = placed.find((p) => p.worker.name === w.name);
-    const base = normalizeStatus(w);
+    const base = w.gone ? "done" : normalizeStatus(w);
     const st = base === "waiting" && postedDone(selected?.posts, w.name) ? "done" : base;
     const angle = totalWorkers <= 1 ? 0 : -0.78 + (1.56 * idx) / Math.max(1, totalWorkers - 1);
     const gx = Math.round(256 + Math.cos(angle) * 140);
@@ -213,7 +257,9 @@ export function assignBays(selected) {
       isCoordinator: false,
       provider: w.provider || "claude",
       providerMeta: providerMeta(w.provider || "claude"),
-      model: w.liveModel || w.model || null,
+      model: modelLabel(w.liveModel || w.model),
+      proof: proofOf(selected?.posts, w.name),
+      gone: w.gone,
       effort: w.liveEffort || w.effort || null,
       chatId: w.chatId || null,
       dialog: w.dialog || null,
@@ -247,7 +293,13 @@ export function assignBays(selected) {
 
 /** Derives Back-Wall Progress Board steps from plan.tasks or falls back to active workers & done posts. */
 export function deriveProgress(selected, workerNodes = []) {
-  const tasks = Array.isArray(selected?.plan?.tasks) ? selected.plan.tasks : [];
+  const rawTasks = selected?.plan?.tasks;
+  // tasks may be an array or a map of id -> task | title.
+  const tasks = Array.isArray(rawTasks)
+    ? rawTasks
+    : rawTasks && typeof rawTasks === "object"
+      ? Object.entries(rawTasks).map(([id, t]) => (t && typeof t === "object" ? { id, ...t } : { id, title: String(t) }))
+      : [];
   const posts = Array.isArray(selected?.posts) ? selected.posts : [];
   const doneSenders = new Set(
     posts
@@ -255,6 +307,7 @@ export function deriveProgress(selected, workerNodes = []) {
       .map((p) => p.from),
   );
 
+  const finished = (name) => doneSenders.has(name) || hasDonePost(posts, name) || Boolean(proofOf(posts, name)?.merged);
   let steps;
   if (tasks.length) {
     steps = tasks.map((t, i) => {
@@ -262,17 +315,18 @@ export function deriveProgress(selected, workerNodes = []) {
         return { id: `step-${i}`, title: t, owner: null, status: "pending" };
       }
       const owner = t.owner || t.member || t.worker || null;
-      const member = owner ? workerNodes.find((w) => w.name === owner.replace(/^@/, "")) : null;
+      const ownerName = owner ? String(owner).replace(/^@/, "") : null;
+      const member = ownerName ? workerNodes.find((w) => w.name === ownerName) : null;
       let status = t.status || "pending";
-      if (!t.status && member) {
-        if (member.status === "rate_limited" || member.status === "blocked") status = "blocked";
-        else if (member.status === "working") status = "working";
-        else if (doneSenders.has(member.name)) status = "done";
+      if (!t.status && ownerName) {
+        if (member && (member.status === "rate_limited" || member.status === "blocked")) status = "blocked";
+        else if (member && member.status === "working" && !finished(ownerName)) status = "working";
+        else if (finished(ownerName)) status = "done";
       }
       return {
         id: t.id || `step-${i}`,
         title: t.title || t.name || t.goal || `Step ${i + 1}`,
-        owner: owner ? owner.replace(/^@/, "") : null,
+        owner: ownerName,
         status,
       };
     });
@@ -285,7 +339,7 @@ export function deriveProgress(selected, workerNodes = []) {
         ? "blocked"
         : w.status === "working"
           ? "working"
-          : doneSenders.has(w.name) || w.status === "done"
+          : finished(w.name) || w.status === "done"
             ? "done"
             : "pending",
     }));
@@ -417,6 +471,7 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
       posts: [],
       focused: null,
       alert: null,
+      ended: false,
       stats: { active: 0, working: 0, rateLimited: 0, providers: [] },
     };
   }
@@ -479,6 +534,7 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
     title: selected.plan?.title || selected.swarmId,
     goal: selected.plan?.goal || null,
     cwd: selected.plan?.cwd || null,
+    ended: questEnded(selected.members),
     readOnly: Boolean(selected.readOnly),
     canPost: !selected.readOnly || Boolean(selected.canPost),
     source: selected.source || "herdr-swarm",

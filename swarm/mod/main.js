@@ -28,7 +28,8 @@ function hexAlpha(hex, a) {
 const STEP_COLORS = { done: "#34d399", working: "#60a5fa", blocked: "#fbbf24" };
 function stepColor(status, p) { return STEP_COLORS[status] || "#2a3042"; }
 /** One line for the hall bar: what is happening now, else what comes next. */
-function currentStepText(progress) {
+function currentStepText(progress, ended) {
+  if (ended) return "Quest ended";
   const now = progress.steps.find((x) => x.status === "working") || progress.steps.find((x) => x.status === "blocked");
   if (now) return `${now.status === "blocked" ? "Stuck" : "Now"}: ${now.title}`;
   const next = progress.steps.find((x) => x.status === "pending");
@@ -800,7 +801,7 @@ export default class SwarmStudio extends View {
       .on_click(onClick).child(label);
     const bar = h_flex().id("hall-bar").w_full().h(BAR_PT).flex_none().px(8).gap(6).items_center()
       .child(div().flex_1().min_w(0).truncate().text_size(10).text_color("#8892a8")
-        .child(currentStepText(st.progress)))
+        .child(currentStepText(st.progress, st.ended)))
       .when(hall.overflow.length > 0, (el) => el.child(div().id("hall-overflow").h(16).px(6).flex().items_center().rounded(5)
         .bg("#0d1018dd").border_1().border_color(p.border).text_size(9.5).text_color("#cbd5e1").child(`+${hall.overflow.length} more`)))
       .when(!st.readOnly && !fd, (el) => el.child(barPill("hall-spawn", "+ Spawn", openSpawn)))
@@ -1042,7 +1043,7 @@ export default class SwarmStudio extends View {
       .child(div().w(6).h(6).rounded_full().flex_none().bg(f.statusColor))
       .child(div().text_size(11).text_color(p.muted).child(f.status));
     const modelSeg = h_flex().h_full().px(10).gap(6).items_center().bg(p.surface).text_size(11.5).text_color(p.muted)
-      .child(div().child(f.model || f.providerMeta.label))
+      .child(div().child(f.model && f.model !== "default" ? f.model : `${f.providerMeta.label} · default`))
       .when(Boolean(f.effort), (el) => el.child(div().px(6).py(1).rounded(4).bg(p.raised).text_size(10.5).text_color(p.fg).child(f.effort)));
     return barOf([picker, vdiv(), statusSeg, vdiv(), modelSeg, vdiv(), actions]);
   }
@@ -1149,6 +1150,8 @@ export default class SwarmStudio extends View {
       .bg("#131620").border_b(1).border_color(p.border)
       .child(div().w(6).h(6).rounded_full().flex_none().bg(f.statusColor))
       .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(p.muted).child(text))
+      .when(Boolean(f.proof), (el) => el.child(div().flex_none().text_size(10).text_color(p.dim)
+        .child([f.proof.pr && f.proof.pr.replace(/^https?:\/\/github\.com\//, ""), f.proof.sha].filter(Boolean).join(" · "))))
       .when(f.canFocusChat, (el) =>
         el.child(this.pill("act-chat", "Open Chat", false, p, (cx) => this.openMemberChat(f, cx), { small: true })))
       .when(f.canSwitch, (el) =>
