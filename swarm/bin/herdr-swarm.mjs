@@ -92,8 +92,10 @@ export function createServer({
   env = process.env,
   platform = process.platform,
   watchdogMs = 180_000,
+  earlyPassMs = [25_000, 60_000],
   now = () => Date.now(),
 } = {}) {
+  const switching = new Set(); // 'swarm/member' keys with a switch in flight
   const watchedSwarms = new Map(); // swarmId -> { lastAlertSeq: number, rateLimitAlerted: Map<string, string> }
   let watchdogTimer = null;
 
@@ -339,7 +341,8 @@ export function createServer({
     }
   }
 
-  async function runWatchdogTick() {
+  // opts.swarmId limits the pass to one swarm; opts.rateLimitOnly skips the stall check (early passes after swarm_add).
+  async function runWatchdogTick(opts = {}) {
     if (!watchedSwarms.size) {
       stopWatchdogIfEmpty();
       return [];
@@ -348,6 +351,7 @@ export function createServer({
     const liveMap = liveMapFrom(terminals);
     const alerts = [];
     for (const [swarmId, meta] of [...watchedSwarms.entries()]) {
+      if (opts.swarmId && opts.swarmId !== swarmId) continue;
       const plan = readPlan(appHome, swarmId);
       const membersData = readMembers(appHome, swarmId);
       if (!membersData) {
@@ -425,6 +429,7 @@ export function createServer({
         });
       }
 
+      if (opts.rateLimitOnly) continue;
       const freshMembers = readMembers(appHome, swarmId);
       if (!freshMembers) continue;
       const posts = readPosts(appHome, swarmId);
@@ -883,6 +888,12 @@ export function createServer({
     writePlan(appHome, swarmId, plan);
 
     touchWatchdog(swarmId);
+    if (!setupFailure) {
+      for (const ms of earlyPassMs) {
+        const t = setTimeout(() => { runWatchdogTick({ swarmId, rateLimitOnly: true }).catch(() => {}); }, ms);
+        t.unref?.();
+      }
+    }
 
     return {
       swarmId,
@@ -917,8 +928,9 @@ export function createServer({
       throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`);
     }
 
+    // Only the coordinator's process runs a watchdog; workers' MCP processes never do.
+    if (from === 'coordinator') touchWatchdog(swarmId);
     // An explicit `to` list is the only addressing; the body is not parsed, so quoted or backticked @names wake nobody.
-    touchWatchdog(swarmId);
     const mentions = Array.isArray(args.to)
       ? [...new Set(args.to.map((n) => stripAt(n).toLowerCase()).filter((n) => n === 'all' || n === 'coordinator' || membersData.members?.[n]))]
           .flatMap((n) => (n === 'all' ? ['coordinator', ...Object.keys(membersData.members).filter((k) => membersData.members[k]?.status !== 'killed')] : [n]))
@@ -996,7 +1008,7 @@ export function createServer({
       throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`);
     }
 
-    touchWatchdog(swarmId);
+    if (stripAt(args.reader || 'coordinator') === 'coordinator') touchWatchdog(swarmId);
     const posts = readPosts(appHome, swarmId, {
       since: args.since ?? 0,
       seqs: args.seqs ?? null,
@@ -1134,7 +1146,16 @@ export function createServer({
     const shouldAbort = Boolean(args.abort);
     const reason = args.reason ? String(args.reason).trim() : null;
 
+    const mine = [];
+    try {
     for (const wName of targets) {
+      const key = `${swarmId}/${wName}`;
+      if (switching.has(key)) {
+        skipped.push({ name: wName, reason: 'switch already in progress' });
+        continue;
+      }
+      switching.add(key);
+      mine.push(key);
       const m = membersData.members[wName];
       const prevProvider = m.provider;
       let targetProvider;
@@ -1237,6 +1258,9 @@ export function createServer({
         seq: post.seq,
       });
     }
+    } finally {
+      for (const k of mine) switching.delete(k);
+    }
 
     if (switched.length) {
       writeMembers(appHome, swarmId, membersData);
@@ -1317,7 +1341,9 @@ export function createServer({
         }
         if (copyErrors.length) {
           // Keep the worktree and its registry row so nothing is lost, and say so.
-          failed.push({ name, error: `could not save artifacts (${copyErrors.join('; ')}); worktree kept at ${m.worktreePath}` });
+          const error = `could not save artifacts (${copyErrors.join('; ')}); worktree kept at ${m.worktreePath}`;
+          failed.push({ name, terminal: m.terminal, branch: m.branch ?? null, error });
+          appendPost(appHome, swarmId, { ts: now(), from: 'coordinator', to: [], text: `@${name} stopped but kept its worktree: ${error}`, channel: 'system', kind: 'blocked' });
           m.status = 'killed';
           m.killedAt = now();
           continue;

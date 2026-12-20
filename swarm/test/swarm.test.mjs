@@ -113,6 +113,88 @@ test('parseMemoryPressure and buildSubagentLaunch handle all three providers cle
   assert.equal(a.postReadyCommand, '/model agy/gemini-4-neon-high');
 });
 
+test('watchdog: only the coordinator process watches; an early pass after swarm_add auto-fails over once', async () => {
+  const tmp = mkTmp();
+  try {
+    const appHome = path.join(tmp, 'herdr-app');
+    const repoRoot = path.join(tmp, 'repo');
+    fs.mkdirSync(repoRoot, { recursive: true });
+    execFileSync('git', ['init'], { cwd: repoRoot });
+    execFileSync('git', ['config', 'user.email', 't@e.com'], { cwd: repoRoot });
+    execFileSync('git', ['config', 'user.name', 'T'], { cwd: repoRoot });
+    fs.writeFileSync(path.join(repoRoot, 'README.md'), 'init\n');
+    execFileSync('git', ['add', 'README.md'], { cwd: repoRoot });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoRoot });
+    const sub = path.join(tmp, 'sub');
+    const host = path.join(tmp, 'host');
+    fs.writeFileSync(sub, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    fs.writeFileSync(host, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    let n = 80;
+    let rateLimit = null;
+    const live = new Map();
+    const switches = [];
+    const fakeExec = async (file, args, opts = {}) => {
+      if (file === 'git') return realExec(file, args, opts);
+      if (file === 'which') return args[0] === 'agy' ? { code: 1, stdout: '', stderr: '' } : { code: 0, stdout: `/bin/${args[0]}\n`, stderr: '' };
+      if (file === 'memory_pressure') return { code: 0, stdout: 'System-wide memory free percentage: 65%\n', stderr: '' };
+      if (file === host) {
+        if (args[0] === 'op' && args.includes('switch_provider')) {
+          switches.push(JSON.parse(args.at(-1)).provider);
+          await new Promise((r) => setTimeout(r, 60));
+          return { code: 0, stdout: '{}', stderr: '' };
+        }
+        return { code: 0, stdout: JSON.stringify({ state: { phase: 'idle', rateLimit } }), stderr: '' };
+      }
+      if (file === 'hc') {
+        const sub2 = args[0];
+        if (sub2 === 'run') {
+          const addr = `t${++n}`;
+          live.set(addr, { address: addr, state: 'live', status: 'working', labels: { 'herdr-chat.chat': `c-${addr}` } });
+          return { code: 0, stdout: JSON.stringify({ address: addr }), stderr: '' };
+        }
+        if (sub2 === 'get') { const t = live.get(args[1]); return t ? { code: 0, stdout: JSON.stringify(t), stderr: '' } : { code: 1, stdout: '', stderr: '' }; }
+        if (sub2 === 'ls') return { code: 0, stdout: JSON.stringify({ terminals: [...live.values()].map(({ labels: _l, ...r }) => r) }), stderr: '' };
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      throw new Error(`Unexpected ${file} ${args.join(' ')}`);
+    };
+    const mk = (extra = {}) => createServer({
+      appHome, exec: fakeExec, platform: 'darwin', watchdogMs: 0,
+      env: { ...process.env, NOVA_WORKTREES_FILE: path.join(tmp, 'wt.md'), HC_TERMINAL_ID: 't99', HERDR_CHAT_SUBAGENT: sub, HERDR_CHAT_HOST: host },
+      ...extra,
+    });
+    const coord = mk({ earlyPassMs: [40] });
+    const plan = await coord.callTool('swarm_plan', { title: 'W', cwd: repoRoot, failover: ['claude'], auto_failover: true });
+    const w = await coord.callTool('swarm_add', { swarm_id: plan.swarmId, name: 'cx', provider: 'codex', workspace: 'reviewer', brief: 'go' });
+    // The worker fails within seconds, long before the first 180s tick.
+    live.get(w.terminal).status = 'idle';
+    rateLimit = { provider: 'codex', message: "You've hit your usage limit" };
+    await new Promise((r) => setTimeout(r, 400));
+    assert.deepEqual(switches, ['claude']);
+
+    // A worker's process (fresh server) never watches; the coordinator's does.
+    rateLimit = { provider: 'claude', message: 'usage limit again' };
+    const worker = mk();
+    await worker.callTool('swarm_post', { swarm_id: plan.swarmId, from: 'cx', text: 'status' });
+    await worker.callTool('swarm_read', { swarm_id: plan.swarmId, reader: 'cx' });
+    assert.deepEqual(await worker.runWatchdogTick(), []);
+    await worker.callTool('swarm_read', { swarm_id: plan.swarmId, reader: 'coordinator' });
+    assert.equal((await worker.runWatchdogTick()).some((a) => a.kind === 'rate-limit'), true);
+
+    // Concurrent switches for one member run once.
+    const cur = JSON.parse(fs.readFileSync(path.join(appHome, 'data', 'herdr-swarm', plan.swarmId, 'members.json'), 'utf8')).members.cx.provider;
+    const other = cur === 'claude' ? 'codex' : 'claude';
+    const [a, b] = await Promise.all([
+      coord.callTool('swarm_switch', { swarm_id: plan.swarmId, name: 'cx', provider: other }),
+      coord.callTool('swarm_switch', { swarm_id: plan.swarmId, name: 'cx', provider: other }),
+    ]);
+    assert.equal(a.switched.length + b.switched.length, 1);
+    assert.ok([...a.skipped, ...b.skipped].some((x) => /in progress/.test(x.reason)));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('parseMentions ignores names inside backticks, double quotes and fenced blocks', () => {
   const members = { other: { status: 'idle' } };
   assert.deepEqual(parseMentions('see `@other` here', members), []);
@@ -158,6 +240,7 @@ test('swarm_kill reports an artifact copy failure and keeps the worktree', async
     fs.writeFileSync(path.join(appHome, 'data', 'herdr-swarm', plan.swarmId, 'artifacts', 'cx'), 'blocker');
     const r = await srv.callTool('swarm_kill', { swarm_id: plan.swarmId, name: 'cx' });
     assert.equal(r.failed?.[0]?.name, 'cx');
+    assert.ok((await srv.callTool('swarm_read', { swarm_id: plan.swarmId })).posts.some((p) => p.kind === 'blocked' && p.text.includes('kept its worktree')));
     assert.ok(fs.existsSync(wt));
     assert.ok(fs.readFileSync(reg, 'utf8').includes('cx') || fs.readFileSync(reg, 'utf8').includes(path.basename(wt)));
   } finally {
