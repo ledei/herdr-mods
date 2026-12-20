@@ -386,7 +386,11 @@ export function listSwarms(appHome = defaultAppHome(), { cwd = null, activeOnly 
 
 /** Extracts @mentions from post text without matching email addresses; resolves @all, @coordinator, exact names, and group prefixes (@fix -> fix-1..). */
 export function parseMentions(text, membersObj = {}) {
-  const src = String(text ?? '');
+  // Code spans, fenced blocks and double-quoted spans quote a name; they never address it.
+  const src = String(text ?? '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`\n]*`/g, ' ')
+    .replace(/"[^"\n]*"/g, ' ');
   const activeNames = Object.entries(membersObj || {})
     .filter(([, m]) => m && m.status !== 'killed')
     .map(([name]) => name);

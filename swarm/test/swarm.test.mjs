@@ -113,6 +113,58 @@ test('parseMemoryPressure and buildSubagentLaunch handle all three providers cle
   assert.equal(a.postReadyCommand, '/model agy/gemini-4-neon-high');
 });
 
+test('parseMentions ignores names inside backticks, double quotes and fenced blocks', () => {
+  const members = { other: { status: 'idle' } };
+  assert.deepEqual(parseMentions('see `@other` here', members), []);
+  assert.deepEqual(parseMentions('he said "@other will do it"', members), []);
+  assert.deepEqual(parseMentions('x\n```\n@other\n```\ny', members), []);
+  assert.deepEqual(parseMentions('real @other and `@other`', members), ['other']);
+});
+
+test('swarm_kill reports an artifact copy failure and keeps the worktree', async () => {
+  const tmp = mkTmp();
+  try {
+    const appHome = path.join(tmp, 'herdr-app');
+    const repoRoot = path.join(tmp, 'repo');
+    fs.mkdirSync(repoRoot, { recursive: true });
+    execFileSync('git', ['init'], { cwd: repoRoot });
+    execFileSync('git', ['config', 'user.email', 't@e.com'], { cwd: repoRoot });
+    execFileSync('git', ['config', 'user.name', 'T'], { cwd: repoRoot });
+    fs.writeFileSync(path.join(repoRoot, 'README.md'), 'init\n');
+    execFileSync('git', ['add', 'README.md'], { cwd: repoRoot });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoRoot });
+    const sub = path.join(tmp, 'sub');
+    fs.writeFileSync(sub, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    let n = 60;
+    const fakeExec = async (file, args, opts = {}) => {
+      if (file === 'git') return realExec(file, args, opts);
+      if (file === 'which') return { code: 0, stdout: `/bin/${args[0]}\n`, stderr: '' };
+      if (file === 'memory_pressure') return { code: 0, stdout: 'System-wide memory free percentage: 65%\n', stderr: '' };
+      if (file === 'hc') return { code: 0, stdout: args[0] === 'run' ? JSON.stringify({ address: `t${++n}` }) : '', stderr: '' };
+      throw new Error(`Unexpected ${file}`);
+    };
+    const reg = path.join(tmp, 'worktrees.md');
+    const srv = createServer({
+      appHome, exec: fakeExec, platform: 'darwin', watchdogMs: 0,
+      env: { ...process.env, NOVA_WORKTREES_FILE: reg, HC_TERMINAL_ID: 't99', HERDR_CHAT_SUBAGENT: sub },
+    });
+    const plan = await srv.callTool('swarm_plan', { title: 'K', cwd: repoRoot });
+    await srv.callTool('swarm_add', { swarm_id: plan.swarmId, name: 'cx', provider: 'claude', workspace: 'worktree', brief: 'w' });
+    const wt = JSON.parse(fs.readFileSync(path.join(appHome, 'data', 'herdr-swarm', plan.swarmId, 'members.json'), 'utf8')).members.cx.worktreePath;
+    fs.mkdirSync(path.join(wt, 'logs'));
+    fs.writeFileSync(path.join(wt, 'logs', 'a.log'), 'x');
+    // A file where the artifacts directory should go makes the copy fail.
+    fs.mkdirSync(path.join(appHome, 'data', 'herdr-swarm', plan.swarmId, 'artifacts'), { recursive: true });
+    fs.writeFileSync(path.join(appHome, 'data', 'herdr-swarm', plan.swarmId, 'artifacts', 'cx'), 'blocker');
+    const r = await srv.callTool('swarm_kill', { swarm_id: plan.swarmId, name: 'cx' });
+    assert.equal(r.failed?.[0]?.name, 'cx');
+    assert.ok(fs.existsSync(wt));
+    assert.ok(fs.readFileSync(reg, 'utf8').includes('cx') || fs.readFileSync(reg, 'utf8').includes(path.basename(wt)));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('diagnoseStall ignores done/review/info posts and VERIFIED text', () => {
   const members = { verifier: { terminal: 't12', status: 'idle', lastReadSeq: 0 } };
   const liveMap = { t12: { state: 'live', status: 'done' } };
@@ -144,6 +196,7 @@ test('swarm_post `to` skips body parsing; codex usage-limit error auto-fails ove
     fs.writeFileSync(subagentBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     fs.writeFileSync(hostBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     let nextSeq = 40;
+    let rateLimit = null;
     const live = new Map();
     const sends = [];
     const switched = [];
@@ -156,7 +209,7 @@ test('swarm_post `to` skips body parsing; codex usage-limit error auto-fails ove
           switched.push(JSON.parse(args.at(-1)).provider);
           return { code: 0, stdout: JSON.stringify({ checkpointPrepared: true }), stderr: '' };
         }
-        return { code: 0, stdout: JSON.stringify({ state: { phase: 'idle' } }), stderr: '' };
+        return { code: 0, stdout: JSON.stringify({ state: { phase: 'idle', rateLimit } }), stderr: '' };
       }
       if (file === 'hc') {
         const sub = args[0];
@@ -174,7 +227,7 @@ test('swarm_post `to` skips body parsing; codex usage-limit error auto-fails ove
     };
     const srv = createServer({
       appHome, exec: fakeExec, platform: 'darwin', watchdogMs: 0,
-      env: { ...process.env, HC_TERMINAL_ID: 't99', HERDR_CHAT_SUBAGENT: subagentBin, HERDR_CHAT_HOST: hostBin },
+      env: { ...process.env, NOVA_WORKTREES_FILE: path.join(tmp, 'worktrees.md'), HC_TERMINAL_ID: 't99', HERDR_CHAT_SUBAGENT: subagentBin, HERDR_CHAT_HOST: hostBin },
     });
     const plan = await srv.callTool('swarm_plan', { title: 'Mix', cwd: repoRoot, failover: ['claude'], auto_failover: true });
     const w = await srv.callTool('swarm_add', { swarm_id: plan.swarmId, name: 'cx', provider: 'codex', workspace: 'worktree', bypass: true, brief: 'work' });
@@ -191,11 +244,12 @@ test('swarm_post `to` skips body parsing; codex usage-limit error auto-fails ove
     // codex stops idle with a usage-limit message (not status error): watchdog switches it.
     const t = live.get(w.terminal);
     t.status = 'idle';
-    t.status_detail = true;
-    t.msg = "You've hit your usage limit. Try again at Jan 16th, 2027.";
+    rateLimit = { provider: 'codex', message: "You've hit your usage limit. Try again at Jan 16th." };
     const alerts = await srv.runWatchdogTick();
     assert.ok(alerts.some((a) => a.kind === 'rate-limit' && a.worker === 'cx' && a.autoSwitched));
     assert.deepEqual(switched, ['claude']);
+    // The alerted key is on disk: a fresh server (MCP restart) does not alert again for the same limit.
+    assert.ok(fs.existsSync(path.join(appHome, 'data', 'herdr-swarm', plan.swarmId, 'watchdog.json')));
 
     // kill: untracked logs/ and shots/ are saved aside, source changes still refuse.
     const members = JSON.parse(fs.readFileSync(path.join(appHome, 'data', 'herdr-swarm', plan.swarmId, 'members.json'), 'utf8'));
@@ -305,7 +359,7 @@ test('MCP lifecycle, worktree safety guard, 0-token watchdog, and nested /swarm 
       exec: fakeExec,
       platform: 'darwin',
       watchdogMs: 0,
-      env: { ...process.env, HC_TERMINAL_ID: 't99', HERDR_CHAT_SUBAGENT: subagentBin },
+      env: { ...process.env, NOVA_WORKTREES_FILE: path.join(tmp, 'worktrees.md'), HC_TERMINAL_ID: 't99', HERDR_CHAT_SUBAGENT: subagentBin },
     });
 
     // JSON-RPC handshake + tools/list
@@ -580,7 +634,7 @@ test('zero-agy mode, swarm_switch failover, rate-limit detection, and watchdog a
       exec: fakeExec,
       platform: 'darwin',
       watchdogMs: 0,
-      env: { ...process.env, HC_TERMINAL_ID: 't99', HERDR_CHAT_SUBAGENT: subagentBin, HERDR_CHAT_HOST: hostBin },
+      env: { ...process.env, NOVA_WORKTREES_FILE: path.join(tmp, 'worktrees.md'), HC_TERMINAL_ID: 't99', HERDR_CHAT_SUBAGENT: subagentBin, HERDR_CHAT_HOST: hostBin },
     });
 
     // 1. Zero-agy mode: swarm_models reports agyAvailable: false and only claude/codex
