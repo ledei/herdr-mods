@@ -322,6 +322,14 @@ export function createServer({
     try { fs.writeFileSync(alertedFile(swarmId), JSON.stringify(Object.fromEntries(meta.rateLimitAlerted))); } catch {}
   }
 
+  // Only the coordinator's own terminal may run the watchdog (HC_TERMINAL_ID unset, as in tests, counts).
+  function isCoordinatorProcess(swarmId) {
+    const me = env.HC_TERMINAL_ID;
+    if (!me) return true;
+    const coord = readMembers(appHome, swarmId)?.coordinator?.terminal ?? readPlan(appHome, swarmId)?.coordinatorTerminal ?? null;
+    return !coord || coord === me;
+  }
+
   function touchWatchdog(swarmId) {
     if (!watchedSwarms.has(swarmId)) {
       const saved = readJson(alertedFile(swarmId), {});
@@ -929,7 +937,7 @@ export function createServer({
     }
 
     // Only the coordinator's process runs a watchdog; workers' MCP processes never do.
-    if (from === 'coordinator') touchWatchdog(swarmId);
+    if (from === 'coordinator' && isCoordinatorProcess(swarmId)) touchWatchdog(swarmId);
     // An explicit `to` list is the only addressing; the body is not parsed, so quoted or backticked @names wake nobody.
     const mentions = Array.isArray(args.to)
       ? [...new Set(args.to.map((n) => stripAt(n).toLowerCase()).filter((n) => n === 'all' || n === 'coordinator' || membersData.members?.[n]))]
@@ -1008,7 +1016,7 @@ export function createServer({
       throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`);
     }
 
-    if (stripAt(args.reader || 'coordinator') === 'coordinator') touchWatchdog(swarmId);
+    if (stripAt(args.reader || 'coordinator') === 'coordinator' && isCoordinatorProcess(swarmId)) touchWatchdog(swarmId);
     const posts = readPosts(appHome, swarmId, {
       since: args.since ?? 0,
       seqs: args.seqs ?? null,
@@ -1156,6 +1164,13 @@ export function createServer({
       }
       switching.add(key);
       mine.push(key);
+      // Another switch may have finished since our read: skip when the member changed under us.
+      const stale = readMembers(appHome, swarmId)?.members?.[wName];
+      const seen = membersData.members[wName];
+      if (stale && seen && (stale.provider !== seen.provider || stale.terminal !== seen.terminal)) {
+        skipped.push({ name: wName, reason: 'already switched' });
+        continue;
+      }
       const m = membersData.members[wName];
       const prevProvider = m.provider;
       let targetProvider;

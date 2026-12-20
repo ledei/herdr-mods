@@ -131,6 +131,7 @@ test('watchdog: only the coordinator process watches; an early pass after swarm_
     fs.writeFileSync(host, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     let n = 80;
     let rateLimit = null;
+    const delays = [];
     const live = new Map();
     const switches = [];
     const fakeExec = async (file, args, opts = {}) => {
@@ -140,7 +141,7 @@ test('watchdog: only the coordinator process watches; an early pass after swarm_
       if (file === host) {
         if (args[0] === 'op' && args.includes('switch_provider')) {
           switches.push(JSON.parse(args.at(-1)).provider);
-          await new Promise((r) => setTimeout(r, 60));
+          await new Promise((r) => setTimeout(r, delays.length ? delays.shift() : 60));
           return { code: 0, stdout: '{}', stderr: '' };
         }
         return { code: 0, stdout: JSON.stringify({ state: { phase: 'idle', rateLimit } }), stderr: '' };
@@ -180,6 +181,28 @@ test('watchdog: only the coordinator process watches; an early pass after swarm_
     assert.deepEqual(await worker.runWatchdogTick(), []);
     await worker.callTool('swarm_read', { swarm_id: plan.swarmId, reader: 'coordinator' });
     assert.equal((await worker.runWatchdogTick()).some((a) => a.kind === 'rate-limit'), true);
+
+    // A worker process reading with no reader does not start a watchdog.
+    rateLimit = { provider: 'claude', message: 'usage limit third' };
+    const worker2 = createServer({
+      appHome, exec: fakeExec, platform: 'darwin', watchdogMs: 0,
+      env: { ...process.env, HC_TERMINAL_ID: 't777', HERDR_CHAT_SUBAGENT: sub, HERDR_CHAT_HOST: host },
+    });
+    await worker2.callTool('swarm_read', { swarm_id: plan.swarmId });
+    assert.deepEqual(await worker2.runWatchdogTick(), []);
+
+    // Overlap: B (all) is slow on its first member; A switches the second member meanwhile; B must then skip it.
+    const plan2 = await coord.callTool('swarm_plan', { title: 'W2', cwd: repoRoot, failover: ['claude'], auto_failover: false });
+    await coord.callTool('swarm_add', { swarm_id: plan2.swarmId, name: 'zz', provider: 'claude', workspace: 'reviewer', brief: 'a' });
+    await coord.callTool('swarm_add', { swarm_id: plan2.swarmId, name: 'cx2', provider: 'claude', workspace: 'reviewer', brief: 'b' });
+    delays.push(250, 10);
+    const bP = coord.callTool('swarm_switch', { swarm_id: plan2.swarmId, name: 'all', provider: 'codex' });
+    await new Promise((r) => setTimeout(r, 40));
+    const aR = await coord.callTool('swarm_switch', { swarm_id: plan2.swarmId, name: 'cx2', provider: 'codex' });
+    const bR = await bP;
+    assert.equal(aR.switched.length, 1);
+    assert.deepEqual(bR.switched.map((x) => x.name), ['zz']);
+    assert.ok(bR.skipped.some((x) => x.name === 'cx2' && /already switched|in progress/.test(x.reason)));
 
     // Concurrent switches for one member run once.
     const cur = JSON.parse(fs.readFileSync(path.join(appHome, 'data', 'herdr-swarm', plan.swarmId, 'members.json'), 'utf8')).members.cx.provider;
