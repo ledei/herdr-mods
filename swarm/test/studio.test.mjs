@@ -452,3 +452,18 @@ test("proof link parses PR URL and head sha; codex null model shows default", ()
   assert.deepEqual(out.workers.map((w) => w.model), ["default", "default"]);
   assert.equal(out.workers[0].proof, null);
 });
+
+test("string-valued task map defaults owner to the key; 'not VERIFIED' and 'not merged' do not finish", () => {
+  const members = { a: { status: "active", live: { status: "working", state: "live" } }, b: { status: "active", live: { status: "working", state: "live" } }, c: { status: "active", live: { status: "working", state: "live" } } };
+  const posts = [
+    { seq: 1, from: "a", kind: "done", text: "ok", ts: 1 },
+    { seq: 2, from: "b", kind: "review", text: "not VERIFIED, 3 findings", ts: 2 },
+    { seq: 3, from: "c", kind: "status", text: "https://github.com/o/r/pull/9 not merged yet", ts: 3 },
+  ];
+  const selected = { plan: { tasks: { a: "do A", b: "do B", c: "do C" } }, members, posts };
+  const p = deriveProgress(selected, assignBays(selected).workers);
+  assert.deepEqual(p.steps.map((s) => [s.owner, s.status]), [["a", "done"], ["b", "working"], ["c", "working"]]);
+  assert.equal(proofOf(posts, "c").merged, false);
+  const v = [{ seq: 1, from: "b", kind: "review", text: "VERIFIED: all good", ts: 1 }];
+  assert.equal(deriveProgress({ plan: { tasks: { b: "x" } }, members, posts: v }, assignBays({ plan: {}, members, posts: v }).workers).steps[0].status, "done");
+});

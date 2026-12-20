@@ -127,7 +127,7 @@ export function modelLabel(model) {
 
 /** Any done / VERIFIED post by this member. */
 export function hasDonePost(posts, name) {
-  return (Array.isArray(posts) ? posts : []).some((p) => p?.from === name && (p.kind === "done" || /\bVERIFIED\b/.test(p.text || "")));
+  return (Array.isArray(posts) ? posts : []).some((p) => p?.from === name && (p.kind === "done" || /^\s*VERIFIED\b/.test(p.text || "")));
 }
 
 /** A worker whose latest post is kind "done" and who is idle again has finished: the Hearth, not the desk. */
@@ -163,7 +163,7 @@ export function proofOf(posts, name) {
     if (p?.from !== name) continue;
     const text = String(p.text || "");
     const prHit = !pr ? text.match(PR_URL) : null;
-    if (prHit) { pr = prHit[0]; merged = /\bmerged\b/i.test(text); }
+    if (prHit) { pr = prHit[0]; merged = /\bmerged\b/i.test(text) && !/\b(?:not|never|isn't|wasn't)\s+(?:yet\s+)?merged\b/i.test(text); }
     const shaHit = !sha ? text.match(SHA_RE) : null;
     if (shaHit) sha = shaHit[1].slice(0, 7);
   }
@@ -298,23 +298,17 @@ export function deriveProgress(selected, workerNodes = []) {
   const tasks = Array.isArray(rawTasks)
     ? rawTasks
     : rawTasks && typeof rawTasks === "object"
-      ? Object.entries(rawTasks).map(([id, t]) => (t && typeof t === "object" ? { id, ...t } : { id, title: String(t) }))
+      ? Object.entries(rawTasks).map(([id, t]) => (t && typeof t === "object" ? { id, _key: true, ...t } : { id, _key: true, title: String(t) }))
       : [];
   const posts = Array.isArray(selected?.posts) ? selected.posts : [];
-  const doneSenders = new Set(
-    posts
-      .filter((p) => /\b(done|passed|verified|complete|completed)\b/i.test(p.text || "") && p.from !== "coordinator")
-      .map((p) => p.from),
-  );
-
-  const finished = (name) => doneSenders.has(name) || hasDonePost(posts, name) || Boolean(proofOf(posts, name)?.merged);
+  const finished = (name) => hasDonePost(posts, name) || Boolean(proofOf(posts, name)?.merged);
   let steps;
   if (tasks.length) {
     steps = tasks.map((t, i) => {
       if (typeof t === "string") {
         return { id: `step-${i}`, title: t, owner: null, status: "pending" };
       }
-      const owner = t.owner || t.member || t.worker || null;
+      const owner = t.owner || t.member || t.worker || (t._key ? t.id : null);
       const ownerName = owner ? String(owner).replace(/^@/, "") : null;
       const member = ownerName ? workerNodes.find((w) => w.name === ownerName) : null;
       let status = t.status || "pending";
