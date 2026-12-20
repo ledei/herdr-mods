@@ -526,6 +526,47 @@ export function createServer({
     });
   }
 
+  function expandHome(p) {
+    return p === '~' || p.startsWith('~/') ? path.join(os.homedir(), p.slice(1)) : p;
+  }
+
+  // ~/.nova/worktrees.md registry: one table row per worktree; the file's other content stays untouched.
+  const worktreesFile = () => env.NOVA_WORKTREES_FILE || path.join(os.homedir(), '.nova', 'worktrees.md');
+  const tildePath = (p) => (p === os.homedir() || p.startsWith(os.homedir() + path.sep) ? '~' + p.slice(os.homedir().length) : p);
+  const cell = (v) => String(v ?? '').replace(/\|/g, '/').replace(/\s+/g, ' ').trim();
+
+  function registerWorktree({ repoRoot, branch, worktreePath, base, task }) {
+    try {
+      const file = worktreesFile();
+      let text = '';
+      try { text = fs.readFileSync(file, 'utf8'); } catch {}
+      if (!text) text = '| Repo | Branch | Path | Base | Ports | Task | Status | PR |\n|---|---|---|---|---|---|---|---|\n';
+      if (!text.endsWith('\n')) text += '\n';
+      const row = `| ${[path.basename(repoRoot), branch, tildePath(worktreePath), base, '-', cell(task).slice(0, 80), 'active', ''].map(cell).join(' | ')} |\n`;
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, text + row);
+    } catch {}
+  }
+
+  // status: 'merged' marks the row; null drops it.
+  function updateWorktreeRow(worktreePath, status) {
+    try {
+      const file = worktreesFile();
+      const text = fs.readFileSync(file, 'utf8');
+      const tp = tildePath(worktreePath);
+      const out = [];
+      for (const line of text.split('\n')) {
+        const cells = line.startsWith('|') ? line.split('|').slice(1, -1).map((c) => c.trim()) : null;
+        if (cells && cells.length >= 8 && cells[2] === tp) {
+          if (status === null) continue;
+          cells[6] = status;
+          out.push(`| ${cells.join(' | ')} |`);
+        } else out.push(line);
+      }
+      fs.writeFileSync(file, out.join('\n'));
+    } catch {}
+  }
+
   function runSwarmPlan(args) {
     const swarmId = args.swarm_id ? assertValidSwarmId(args.swarm_id) : generateSwarmId(args.title);
     const existingPlan = readPlan(appHome, swarmId);
@@ -554,6 +595,9 @@ export function createServer({
       ...(failover ? { failover } : {}),
       autoFailover,
       cwd: resolvedCwd,
+      worktreeRoot: args.worktree_root ? path.resolve(expandHome(String(args.worktree_root))) : existingPlan?.worktreeRoot ?? null,
+      setup: args.setup !== undefined ? String(args.setup || '').trim() || null : existingPlan?.setup ?? null,
+      base: args.base !== undefined ? String(args.base || '').trim() || null : existingPlan?.base ?? null,
       createdAt: existingPlan?.createdAt ?? ts,
       updatedAt: ts,
     };
@@ -650,21 +694,25 @@ export function createServer({
     if (workspace === 'worktree') {
       const top = await exec('git', ['-C', baseCwd, 'rev-parse', '--show-toplevel'], { timeout: 10000 });
       const repoRoot = top.stdout.trim();
-      const head = await exec('git', ['-C', repoRoot, 'rev-parse', 'HEAD'], { timeout: 10000 });
+      const baseRef = String(args.base ?? plan.base ?? '').trim();
+      if (baseRef) await exec('git', ['-C', repoRoot, 'fetch'], { timeout: 120000, allowFail: true });
+      const head = await exec('git', ['-C', repoRoot, 'rev-parse', baseRef ? `${baseRef}^{commit}` : 'HEAD'], { timeout: 10000 });
       const baseSha = head.stdout.trim();
       const branch = await exec('git', ['-C', repoRoot, 'rev-parse', '--abbrev-ref', 'HEAD'], { timeout: 10000, allowFail: true });
-      const baseBranch = branch.code === 0 ? branch.stdout.trim() : null;
+      const baseBranch = baseRef || (branch.code === 0 ? branch.stdout.trim() : null);
+      const wtRoot = args.worktree_root ? path.resolve(expandHome(String(args.worktree_root))) : plan.worktreeRoot || paths.worktreesDir;
       let wtBranch = `swarm/${swarmId}-${name}`;
       const existsRef = await exec('git', ['-C', repoRoot, 'show-ref', '--verify', '--quiet', `refs/heads/${wtBranch}`], { allowFail: true });
       if (existsRef.code === 0) {
         wtBranch = `${wtBranch}-${now().toString(36).slice(-4)}`;
       }
-      fs.mkdirSync(paths.worktreesDir, { recursive: true, mode: 0o700 });
-      let worktreePath = path.join(paths.worktreesDir, name);
+      fs.mkdirSync(wtRoot, { recursive: true, mode: 0o700 });
+      let worktreePath = path.join(wtRoot, name);
       if (fs.existsSync(worktreePath)) {
-        worktreePath = path.join(paths.worktreesDir, `${name}-${now().toString(36).slice(-4)}`);
+        worktreePath = path.join(wtRoot, `${name}-${now().toString(36).slice(-4)}`);
       }
-      await exec('git', ['-C', repoRoot, 'worktree', 'add', '-b', wtBranch, worktreePath, 'HEAD'], { timeout: 30000 });
+      await exec('git', ['-C', repoRoot, 'worktree', 'add', '-b', wtBranch, worktreePath, baseSha], { timeout: 30000 });
+      registerWorktree({ repoRoot, branch: wtBranch, worktreePath, base: baseRef || baseBranch || baseSha.slice(0, 7), task: args.brief });
       targetCwd = worktreePath;
       worktreeInfo = { worktreePath, branch: wtBranch, repoRoot, baseSha, baseBranch };
     }
@@ -741,6 +789,7 @@ export function createServer({
     } catch (err) {
       if (term) await exec('hc', ['kill', term], { allowFail: true });
       if (worktreeInfo) {
+        updateWorktreeRow(worktreeInfo.worktreePath, null);
         await exec('git', ['-C', worktreeInfo.repoRoot, 'worktree', 'remove', '--force', worktreeInfo.worktreePath], { allowFail: true });
         await exec('git', ['-C', worktreeInfo.repoRoot, 'branch', '-D', worktreeInfo.branch], { allowFail: true });
       }
@@ -770,7 +819,24 @@ export function createServer({
       kind: 'brief',
     });
 
-    await exec('hc', ['send', term, initialPrompt], { timeout: 10000 });
+    const setupCmd = args.setup !== undefined ? String(args.setup || '').trim() : plan.setup || '';
+    let setupFailure = null;
+    if (setupCmd && workspace === 'worktree') {
+      const res = await exec('sh', ['-c', setupCmd], { cwd: targetCwd, timeout: 600000, allowFail: true });
+      if (res.code !== 0) {
+        const tail = `${res.stderr}\n${res.stdout}`.trim().split('\n').slice(-5).join('\n');
+        setupFailure = `setup \`${setupCmd}\` failed (exit ${res.code}) in ${targetCwd}\n${tail}`;
+        appendPost(appHome, swarmId, {
+          ts: now(),
+          from: 'coordinator',
+          to: ['coordinator'],
+          text: `@coordinator @${name} is blocked: ${setupFailure}. The worker was not woken.`,
+          channel: 'system',
+          kind: 'blocked',
+        });
+      }
+    }
+    if (!setupFailure) await exec('hc', ['send', term, initialPrompt], { timeout: 10000 });
 
     const ts = now();
     membersData.members[name] = {
@@ -789,7 +855,8 @@ export function createServer({
       repoRoot: worktreeInfo?.repoRoot ?? null,
       baseSha: worktreeInfo?.baseSha ?? null,
       baseBranch: worktreeInfo?.baseBranch ?? null,
-      status: 'working',
+      status: setupFailure ? 'blocked' : 'working',
+      ...(setupFailure ? { setupError: setupFailure } : {}),
       lastReadSeq: entry.seq,
       addedAt: ts,
       logPath,
@@ -815,6 +882,8 @@ export function createServer({
       cwd: targetCwd,
       worktreePath: worktreeInfo?.worktreePath ?? null,
       branch: worktreeInfo?.branch ?? null,
+      baseSha: worktreeInfo?.baseSha ?? null,
+      ...(setupFailure ? { blocked: true, setupError: setupFailure } : {}),
       logPath,
       seq: entry.seq,
     };
@@ -1219,9 +1288,12 @@ export function createServer({
         }
         const wtArgs = ['-C', m.repoRoot, 'worktree', 'remove', ...(force ? ['--force'] : []), m.worktreePath];
         await exec('git', wtArgs, { timeout: 15000, allowFail: true });
+        let merged = false;
         if (m.branch) {
-          await exec('git', ['-C', m.repoRoot, 'branch', force ? '-D' : '-d', m.branch], { timeout: 10000, allowFail: true });
+          const del = await exec('git', ['-C', m.repoRoot, 'branch', force ? '-D' : '-d', m.branch], { timeout: 10000, allowFail: true });
+          merged = !force && del.code === 0;
         }
+        updateWorktreeRow(m.worktreePath, merged ? 'merged' : null);
       }
       m.status = 'killed';
       m.killedAt = now();
@@ -1280,6 +1352,9 @@ export function createServer({
         coordinator_terminal: { type: 'string', description: 'Coordinator hc terminal id for callback wakeups (defaults to $HC_TERMINAL_ID).' },
         coordinator_provider: { type: 'string', description: 'Coordinator provider (claude, agy, codex).' },
         coordinator_model: { type: 'string', description: 'Coordinator model name.' },
+        worktree_root: { type: 'string', description: 'Folder for worker worktrees (default: the swarm dir worktrees/). Only set when the user or repo names one; never guess.' },
+        setup: { type: 'string', description: 'Command run inside each new worktree before the worker wakes (e.g. "pnpm i"). On failure a blocked note is posted and the worker is not woken.' },
+        base: { type: 'string', description: 'Branch or ref new worktree branches start from (e.g. origin/main). `git fetch` runs first. Default: current HEAD.' },
       },
       required: ['title'],
       run: (args) => runSwarmPlan(args),
@@ -1300,6 +1375,9 @@ export function createServer({
         bypass: { type: 'boolean', description: 'Skip interactive permission prompts inside the worker session.' },
         max_workers: { type: 'integer', minimum: 1, maximum: 12, description: 'Concurrent non-killed worker cap (default 5).' },
         ignore_memory_guard: { type: 'boolean', description: 'Bypass macOS memory_pressure >= 25% free safety guard.' },
+        worktree_root: { type: 'string', description: 'Override the plan worktree_root for this worker.' },
+        setup: { type: 'string', description: 'Override the plan setup command for this worker ("" to skip).' },
+        base: { type: 'string', description: 'Override the plan base ref for this worker.' },
         nested_swarm: { type: 'boolean', description: 'Prefix initial prompt with /swarm at index 0 for agy workers to fan out internally.' },
       },
       required: ['swarm_id', 'name', 'brief'],

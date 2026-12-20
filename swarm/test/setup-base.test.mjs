@@ -1,0 +1,91 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile, execFileSync } from 'node:child_process';
+import { createServer } from '../bin/herdr-swarm.mjs';
+
+const run = (file, args, opts = {}) =>
+  new Promise((resolve, reject) => {
+    execFile(file, args, { cwd: opts.cwd, timeout: opts.timeout ?? 15000 }, (err, stdout, stderr) => {
+      const res = { code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout: String(stdout), stderr: String(stderr) };
+      if (!err || opts.allowFail) return resolve(res);
+      reject(new Error(`${file} ${args.join(' ')} failed: ${stderr || stdout}`));
+    });
+  });
+
+function setup() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-setup-base-'));
+  const repo = path.join(tmp, 'repo');
+  fs.mkdirSync(repo);
+  const g = (...a) => execFileSync('git', a, { cwd: repo }).toString().trim();
+  g('init', '-b', 'main');
+  g('config', 'user.email', 't@e.x');
+  g('config', 'user.name', 'T');
+  fs.writeFileSync(path.join(repo, 'a.txt'), '1\n');
+  g('add', '.'); g('commit', '-m', 'one');
+  g('branch', 'feature');
+  fs.writeFileSync(path.join(repo, 'b.txt'), '2\n');
+  g('add', '.'); g('commit', '-m', 'two');
+  const sub = path.join(tmp, 'sub');
+  fs.writeFileSync(sub, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const wtFile = path.join(tmp, 'worktrees.md');
+  fs.writeFileSync(wtFile, 'Last checked: x\n| Repo | Branch | Path | Base | Ports | Task | Status | PR |\n|---|---|---|---|---|---|---|---|\n| old | b | ~/p | main | - | t | active | |\n');
+  const sent = [];
+  let n = 10;
+  const exec = async (file, args, opts = {}) => {
+    if (file === 'git' || file === 'sh') return run(file, args, opts);
+    if (file === 'memory_pressure') return { code: 0, stdout: 'System-wide memory free percentage: 60%\n', stderr: '' };
+    if (file === 'hc') {
+      if (args[0] === 'run') return { code: 0, stdout: JSON.stringify({ address: `t${++n}` }), stderr: '' };
+      if (args[0] === 'send') sent.push(args);
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    throw new Error(`unexpected ${file}`);
+  };
+  const srv = createServer({
+    appHome: path.join(tmp, 'app'), exec, platform: 'darwin', watchdogMs: 0,
+    env: { ...process.env, HC_TERMINAL_ID: 't99', HERDR_CHAT_SUBAGENT: sub, NOVA_WORKTREES_FILE: wtFile },
+  });
+  return { tmp, repo, g, srv, wtFile, sent };
+}
+
+test('base, worktree_root, setup success, registry row and kill', async () => {
+  const { tmp, repo, g, srv, wtFile, sent } = setup();
+  try {
+    const root = path.join(tmp, 'wt');
+    const plan = await srv.callTool('swarm_plan', { swarm_id: 's1', title: 'T', cwd: repo, worktree_root: root, setup: 'touch ready.txt && echo ready.txt >> $(git rev-parse --git-path info/exclude)', base: 'feature' });
+    const add = await srv.callTool('swarm_add', { swarm_id: 's1', name: 'w1', provider: 'claude', brief: 'do it' });
+    assert.equal(add.worktreePath, path.join(root, 'w1'));
+    assert.equal(add.baseSha, g('rev-parse', 'feature'));
+    assert.ok(fs.existsSync(path.join(root, 'w1', 'ready.txt')));
+    assert.ok(!fs.existsSync(path.join(root, 'w1', 'b.txt')));
+    assert.equal(sent.length, 1);
+    const md = fs.readFileSync(wtFile, 'utf8');
+    assert.ok(md.startsWith('Last checked: x\n'));
+    assert.match(md, /\| repo \| swarm\/s1-w1 \| .*w1 \| feature \| - \| do it \| active \|  \|/);
+    assert.match(md, /\| old \| b \|/);
+    await srv.callTool('swarm_kill', { swarm_id: 's1', name: 'w1' });
+    const after = fs.readFileSync(wtFile, 'utf8');
+    assert.match(after, /\| repo \| swarm\/s1-w1 \| .* \| merged \|/);
+    assert.ok(plan.plan.worktreeRoot === root);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('setup failure posts blocked and does not wake the worker; per-worker override; no base keeps HEAD', async () => {
+  const { tmp, repo, g, srv, sent } = setup();
+  try {
+    await srv.callTool('swarm_plan', { swarm_id: 's2', title: 'T', cwd: repo, setup: 'exit 3' });
+    const add = await srv.callTool('swarm_add', { swarm_id: 's2', name: 'w1', provider: 'claude', brief: 'x' });
+    assert.equal(add.blocked, true);
+    assert.equal(sent.length, 0);
+    assert.equal(add.baseSha, g('rev-parse', 'HEAD'));
+    const read = await srv.callTool('swarm_read', { swarm_id: 's2', reader: 'coordinator' });
+    assert.ok(read.posts.some((p) => p.kind === 'blocked' && /setup/.test(p.text)));
+    const ok = await srv.callTool('swarm_add', { swarm_id: 's2', name: 'w2', provider: 'claude', brief: 'y', setup: 'true', base: 'feature' });
+    assert.equal(ok.blocked, undefined);
+    assert.equal(ok.baseSha, g('rev-parse', 'feature'));
+    assert.equal(sent.length, 1);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
