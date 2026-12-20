@@ -55,7 +55,7 @@ test('base, worktree_root, setup success, registry row and kill', async () => {
   const { tmp, repo, g, srv, wtFile, sent } = setup();
   try {
     const root = path.join(tmp, 'wt');
-    const plan = await srv.callTool('swarm_plan', { swarm_id: 's1', title: 'T', cwd: repo, worktree_root: root, setup: 'touch ready.txt', base: 'feature' });
+    const plan = await srv.callTool('swarm_plan', { swarm_id: 's1', title: 'T', cwd: repo, worktree_root: root, setup: 'touch ready.txt && echo ready.txt >> $(git rev-parse --git-path info/exclude)', base: 'feature' });
     const add = await srv.callTool('swarm_add', { swarm_id: 's1', name: 'w1', provider: 'claude', brief: 'do it' });
     assert.equal(add.worktreePath, path.join(root, 'w1'));
     assert.equal(add.baseSha, g('rev-parse', 'feature'));
