@@ -34,6 +34,7 @@ import {
   readPosts,
   resolveSwitchTargets,
   stripAt,
+  swarmDir,
   swarmPaths,
   validateName,
   writeMembers,
@@ -287,10 +288,12 @@ export function createServer({
   async function inspectWorkerRateLimit(m, live) {
     const chatId = await resolveWorkerChatId(m, live);
     // An agent that stopped on its provider's usage limit ends in an error; the message says so.
-    if (live?.status === 'error' && m?.terminal) {
+    // codex reports it as a turn error while hc may show it idle/done/blocked, so every non-working state is checked.
+    const QUOTA_RE = /usage limit|quota|rate.?limit|try again at|resource_exhausted|\b429\b/i;
+    if (live && live.status !== 'working' && live.status !== 'starting' && m?.terminal) {
       const detail = await getHcTerminal(m.terminal);
-      const msg = String(detail?.status?.msg ?? '');
-      if (/usage limit|quota|rate.?limit|try again at/i.test(msg)) return { kind: 'quota', message: msg };
+      const msg = String(detail?.status?.msg ?? detail?.msg ?? detail?.error ?? live?.msg ?? '');
+      if (QUOTA_RE.test(msg)) return { kind: 'quota', message: msg };
     }
     if (!chatId || live?.status === 'working') return null;
     try {
@@ -300,8 +303,10 @@ export function createServer({
         { timeout: 4000, allowFail: true },
       );
       if (r.code !== 0) return null;
-      const parsed = parseJsonSafe(r.stdout);
-      return parsed?.state?.rateLimit ?? null;
+      const st = parseJsonSafe(r.stdout)?.state;
+      if (st?.rateLimit) return st.rateLimit;
+      const errText = String(st?.error?.message ?? st?.error ?? st?.lastError?.message ?? st?.lastError ?? '');
+      return errText && QUOTA_RE.test(errText) ? { kind: 'quota', message: errText } : null;
     } catch {
       return null;
     }
@@ -829,7 +834,11 @@ export function createServer({
       throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`);
     }
 
-    const mentions = parseMentions(args.text, membersData.members);
+    // An explicit `to` list is the only addressing; the body is not parsed, so quoted or backticked @names wake nobody.
+    const mentions = Array.isArray(args.to)
+      ? [...new Set(args.to.map((n) => stripAt(n).toLowerCase()).filter((n) => n === 'all' || n === 'coordinator' || membersData.members?.[n]))]
+          .flatMap((n) => (n === 'all' ? ['coordinator', ...Object.keys(membersData.members).filter((k) => membersData.members[k]?.status !== 'killed')] : [n]))
+      : parseMentions(args.text, membersData.members);
     const entry = appendPost(appHome, swarmId, {
       ts: now(),
       from,
@@ -1170,7 +1179,9 @@ export function createServer({
         if (!m || m.status === 'killed') continue;
         if (m.workspace === 'worktree' && m.worktreePath && fs.existsSync(m.worktreePath)) {
           const dirty = await exec('git', ['-C', m.worktreePath, 'status', '--porcelain'], { timeout: 10000 });
-          if (dirty.stdout.trim()) {
+          // The swarm's own artifact folders are not source: save them aside, then they no longer block the kill.
+          const real = dirty.stdout.split('\n').filter((l) => l.trim() && !/^\?\? (logs|shots)\/$/.test(l.trim()));
+          if (real.length) {
             throw new Error(`Refusing to kill @${name}: uncommitted changes in ${m.worktreePath}. Land or pass force: true.`);
           }
           if (m.baseSha) {
@@ -1196,6 +1207,16 @@ export function createServer({
         await exec('hc', ['kill', m.terminal], { timeout: 10000, allowFail: true });
       }
       if (m.workspace === 'worktree' && m.worktreePath && m.repoRoot && fs.existsSync(m.worktreePath)) {
+        // Keep the swarm's own artifacts (logs/, shots/) under <swarm>/artifacts/<member>/ before the worktree goes.
+        for (const dir of ['logs', 'shots']) {
+          const src = path.join(m.worktreePath, dir);
+          const tracked = await exec('git', ['-C', m.worktreePath, 'ls-files', '--', dir], { timeout: 10000, allowFail: true });
+          if (!fs.existsSync(src) || tracked.stdout.trim()) continue;
+          try {
+            fs.cpSync(src, path.join(swarmDir(appHome, swarmId), 'artifacts', name, dir), { recursive: true });
+            fs.rmSync(src, { recursive: true, force: true });
+          } catch {}
+        }
         const wtArgs = ['-C', m.repoRoot, 'worktree', 'remove', ...(force ? ['--force'] : []), m.worktreePath];
         await exec('git', wtArgs, { timeout: 15000, allowFail: true });
         if (m.branch) {
@@ -1293,6 +1314,7 @@ export function createServer({
         text: { type: 'string', description: 'Message body; @mentions trigger event-driven hc send wakeups.' },
         channel: { type: 'string', description: 'Optional channel name (default general).' },
         kind: { type: 'string', description: 'Optional post kind (message, brief, review, done, blocked, stall).' },
+        to: { type: 'array', items: { type: 'string' }, description: 'Optional explicit recipients. When given, @mentions in the body are not parsed.' },
         screenshot: { type: 'string', description: 'Optional absolute image path or screenshot caption.' },
       },
       required: ['swarm_id', 'from', 'text'],
