@@ -287,14 +287,8 @@ export function createServer({
 
   async function inspectWorkerRateLimit(m, live) {
     const chatId = await resolveWorkerChatId(m, live);
-    // An agent that stopped on its provider's usage limit ends in an error; the message says so.
-    // codex reports it as a turn error while hc may show it idle/done/blocked, so every non-working state is checked.
+    // codex and the other providers surface a usage limit to the chat host as state.rateLimit.
     const QUOTA_RE = /usage limit|quota|rate.?limit|try again at|resource_exhausted|\b429\b/i;
-    if (live && live.status !== 'working' && live.status !== 'starting' && m?.terminal) {
-      const detail = await getHcTerminal(m.terminal);
-      const msg = String(detail?.status?.msg ?? detail?.msg ?? detail?.error ?? live?.msg ?? '');
-      if (QUOTA_RE.test(msg)) return { kind: 'quota', message: msg };
-    }
     if (!chatId || live?.status === 'working') return null;
     try {
       const r = await exec(
@@ -320,8 +314,17 @@ export function createServer({
     return map;
   }
 
+  // The alerted keys survive an MCP restart: <swarm>/watchdog.json.
+  const alertedFile = (swarmId) => path.join(swarmDir(appHome, swarmId), 'watchdog.json');
+  function saveAlerted(swarmId, meta) {
+    try { fs.writeFileSync(alertedFile(swarmId), JSON.stringify(Object.fromEntries(meta.rateLimitAlerted))); } catch {}
+  }
+
   function touchWatchdog(swarmId) {
-    if (!watchedSwarms.has(swarmId)) watchedSwarms.set(swarmId, { lastAlertSeq: 0, rateLimitAlerted: new Map() });
+    if (!watchedSwarms.has(swarmId)) {
+      const saved = readJson(alertedFile(swarmId), {});
+      watchedSwarms.set(swarmId, { lastAlertSeq: 0, rateLimitAlerted: new Map(Object.entries(saved ?? {})) });
+    }
     if (watchdogTimer || watchdogMs <= 0) return;
     watchdogTimer = setInterval(() => {
       runWatchdogTick().catch(() => {});
@@ -362,7 +365,7 @@ export function createServer({
         const live = m.terminal ? liveMap[m.terminal] : null;
         const rl = await inspectWorkerRateLimit(m, live);
         if (!rl) {
-          meta.rateLimitAlerted?.delete(wName);
+          if (meta.rateLimitAlerted?.delete(wName)) saveAlerted(swarmId, meta);
           continue;
         }
         const rlKey = `${m.provider}:${rl.message || 'rate-limited'}`;
@@ -404,6 +407,7 @@ export function createServer({
         });
         meta.lastAlertSeq = Math.max(meta.lastAlertSeq || 0, entry.seq);
         meta.rateLimitAlerted?.set(wName, rlKey);
+        saveAlerted(swarmId, meta);
         let delivered = false;
         if (coordTerm) {
           const envelope = `<swarm id="${swarmId}" seq="#${entry.seq}" from="@watchdog" kind="rate-limit">\n${text}\n</swarm>`;
@@ -537,6 +541,8 @@ export function createServer({
 
   function registerWorktree({ repoRoot, branch, worktreePath, base, task }) {
     try {
+      // Tests must point NOVA_WORKTREES_FILE at a temp file; never write the real registry from a test run.
+      if (!env.NOVA_WORKTREES_FILE && process.env.NODE_TEST_CONTEXT) return;
       const file = worktreesFile();
       let text = '';
       try { text = fs.readFileSync(file, 'utf8'); } catch {}
@@ -904,6 +910,7 @@ export function createServer({
     }
 
     // An explicit `to` list is the only addressing; the body is not parsed, so quoted or backticked @names wake nobody.
+    touchWatchdog(swarmId);
     const mentions = Array.isArray(args.to)
       ? [...new Set(args.to.map((n) => stripAt(n).toLowerCase()).filter((n) => n === 'all' || n === 'coordinator' || membersData.members?.[n]))]
           .flatMap((n) => (n === 'all' ? ['coordinator', ...Object.keys(membersData.members).filter((k) => membersData.members[k]?.status !== 'killed')] : [n]))
@@ -972,6 +979,7 @@ export function createServer({
       throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`);
     }
 
+    touchWatchdog(swarmId);
     const posts = readPosts(appHome, swarmId, {
       since: args.since ?? 0,
       seqs: args.seqs ?? null,
@@ -1269,6 +1277,7 @@ export function createServer({
     }
 
     const killed = [];
+    const failed = [];
     for (const name of targets) {
       const m = membersData.members[name];
       if (!m || m.status === 'killed') continue;
@@ -1277,6 +1286,7 @@ export function createServer({
       }
       if (m.workspace === 'worktree' && m.worktreePath && m.repoRoot && fs.existsSync(m.worktreePath)) {
         // Keep the swarm's own artifacts (logs/, shots/) under <swarm>/artifacts/<member>/ before the worktree goes.
+        const copyErrors = [];
         for (const dir of ['logs', 'shots']) {
           const src = path.join(m.worktreePath, dir);
           const tracked = await exec('git', ['-C', m.worktreePath, 'ls-files', '--', dir], { timeout: 10000, allowFail: true });
@@ -1284,7 +1294,16 @@ export function createServer({
           try {
             fs.cpSync(src, path.join(swarmDir(appHome, swarmId), 'artifacts', name, dir), { recursive: true });
             fs.rmSync(src, { recursive: true, force: true });
-          } catch {}
+          } catch (e) {
+            copyErrors.push(`${dir}: ${e.message}`);
+          }
+        }
+        if (copyErrors.length) {
+          // Keep the worktree and its registry row so nothing is lost, and say so.
+          failed.push({ name, error: `could not save artifacts (${copyErrors.join('; ')}); worktree kept at ${m.worktreePath}` });
+          m.status = 'killed';
+          m.killedAt = now();
+          continue;
         }
         const wtArgs = ['-C', m.repoRoot, 'worktree', 'remove', ...(force ? ['--force'] : []), m.worktreePath];
         await exec('git', wtArgs, { timeout: 15000, allowFail: true });
@@ -1316,7 +1335,7 @@ export function createServer({
     if (!remaining.length) watchedSwarms.delete(swarmId);
     stopWatchdogIfEmpty();
 
-    return { swarmId, killed, remainingActive: remaining.length };
+    return { swarmId, killed, ...(failed.length ? { failed } : {}), remainingActive: remaining.length };
   }
 
   const TOOLS = [
