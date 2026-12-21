@@ -15,6 +15,7 @@ const LOADED = new Date().toISOString(); // module code runs once per source ver
 import net from "net";
 import { placement, origin, tooWide, inPanel, blockOf } from "./place.js";
 import { merge, chosen } from "./devices.js";
+import { driveLine, driveHeight, driveBar } from "./drivebar.js";
 
 const ICON = (name) => `mods/ios-sim/${name}.svg`;
 const SPINNER = "mods/workspace-chrome/spinner.svg";
@@ -331,7 +332,8 @@ export default class IosSim extends View {
     const vp = this.vp(), o = origin(layout(), this.id(), this.root, vp, this.z);
     if (!o) return null;
     const geo = this.fitted(), s = geo.screen;
-    return { x: o.x + geo.ox + s.x, y: o.y + this.bar + geo.oy + s.y, w: s.w, h: s.h, vw: vp.width, vh: vp.height, r: PHONE.screenRadius * geo.k };
+    const drive = driveHeight(driveLine("simulator")); // the drive line sits above the toolbar (window px, like this.bar)
+    return { x: o.x + geo.ox + s.x, y: o.y + drive + this.bar + geo.oy + s.y, w: s.w, h: s.h, vw: vp.width, vh: vp.height, r: PHONE.screenRadius * geo.k };
   }
 
   /** Sends where the screen is, or hides the window, when that changed. */
@@ -570,6 +572,7 @@ export default class IosSim extends View {
       // Herdr's zoom: mod units to points. A wide ruler keeps the size's rounding out of it.
       .child(div().id("ios-sim-ruler").absolute().top(0).left(0).w(RULER).h(0)
         .on_size_change((size, cx) => { this.z = size.width / RULER; this.schedule(cx); cx.notify(); }))
+      .children([driveBar(driveLine("simulator"), t, { check: "mods/ios-sim/check.svg" })].filter(Boolean))
       .child(this.toolbar(t))
       .child(div().id("ios-sim-stage").relative().flex_1().min_h(0).w_full()
         .on_size_change((size, cx) => { this.stage = size; this.schedule(cx); cx.notify(); })

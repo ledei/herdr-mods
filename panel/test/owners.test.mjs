@@ -249,3 +249,11 @@ test("tabRows: own-tab rows join In use now once, after the drives; a tab alread
   assert.deepEqual(rows.inUse.map((r) => r.id), ["browser:1", "browser-agent:t:t30:a4", "browser-agent:t:t31:a5"]);
   assert.equal(rows.inUse[1].canOpen, true, "the map's own-tab row gets Open too");
 });
+
+import { memberNames } from "../lib/owners.js";
+
+test("memberNames: terminal to name and provider over every quest's members.json (coordinator too); junk is skipped", () => {
+  const a = { coordinator: { name: "coordinator", provider: "claude", terminal: "t1" }, members: { fe: { name: "fe-dev", provider: "codex", terminal: "t21" }, x: { name: "no-terminal" } } };
+  const b = { members: { be: { name: "be-api", provider: "claude", terminal: "t30" } } };
+  assert.deepEqual(memberNames([a, null, "junk", b]), { t1: { name: "coordinator", provider: "claude" }, t21: { name: "fe-dev", provider: "codex" }, t30: { name: "be-api", provider: "claude" } });
+});

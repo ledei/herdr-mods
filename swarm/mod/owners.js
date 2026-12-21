@@ -203,3 +203,15 @@ export function ownRows(agents, names) {
     mode: MODE.own, since: null, canTakeBack: false, canOpen: true,
   }));
 }
+
+/** {terminal: {name, provider}} over parsed members.json files (one per quest), for the own-tab line and rows. */
+export function memberNames(list) {
+  const out = {};
+  for (const m of list ?? []) {
+    if (!m || typeof m !== "object") continue;
+    for (const x of [m.coordinator, ...Object.values(m.members ?? {})]) {
+      if (x?.terminal && typeof x.terminal === "string") out[x.terminal] = { name: x.name ?? x.terminal, provider: x.provider ?? null };
+    }
+  }
+  return out;
+}

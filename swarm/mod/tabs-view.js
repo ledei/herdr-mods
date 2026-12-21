@@ -4,18 +4,22 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { shared, setShared } from "herdr";
-import { tabRows } from "./owners.js";
+import { tabRows, ownRows, memberNames } from "./owners.js";
 
 const PROVIDER = { claude: "#d97757", agy: "#5b9cf6", codex: "#34c78b" };
 const initials = (name) => String(name ?? "?").split(/[-_ ]/).map((w) => w[0]).join("").slice(0, 2).toUpperCase();
 
+// The agent browser tabs that exist now (shared browser.tabs agents: the agents in the herdr tab the person looks at)
+// whose terminal is one of this quest's members (`nodes`: the Quest panel's allNodes) are "own tab" rows with Open.
+const rowsOf = (quest, nodes) => tabRows(shared("panel.owners") ?? {}, quest, Date.now(), ownRows(shared("browser.tabs")?.agents, memberNames([{ members: nodes ?? [] }])));
+
 /** How many tabs this quest's agents use now (the count on the Tabs pill). */
-export const tabCount = (quest) => (quest ? tabRows(shared("panel.owners") ?? {}, quest, Date.now()).inUse.length : 0);
+export const tabCount = (quest, nodes) => (quest ? rowsOf(quest, nodes).inUse.length : 0);
 
 const ask = (op) => setShared("panel.ask", { ...op, at: Date.now() });
 
-export function renderTabs(quest, p) {
-  const rows = tabRows(shared("panel.owners") ?? {}, quest, Date.now());
+export function renderTabs(quest, p, nodes) {
+  const rows = rowsOf(quest, nodes);
   const sec = (text) => div().px(14).pt(14).pb(6).text_size(11.5).font_semibold().text_color(p.muted).child(text);
   const avatar = (r) => div().size(22).flex_none().rounded(11).flex().items_center().justify_center().bg(PROVIDER[r.provider] ?? p.accent)
     .text_size(10).font_bold().text_color("#111316").child(initials(r.agent));
@@ -23,7 +27,7 @@ export function renderTabs(quest, p) {
     .child(avatar(r))
     .child(v_flex().flex_1().min_w(0)
       .child(div().text_size(12.5).text_color(r.note ? p.muted : p.fg).truncate().child(r.label))
-      .child(div().text_size(11.5).text_color(p.muted).truncate().child(r.note ? `${r.agent} · ${r.note}` : `${r.agent} · since ${r.since}`)))
+      .child(div().text_size(11.5).text_color(p.muted).truncate().child(r.note ? `${r.agent} · ${r.note}` : r.since ? `${r.agent} · since ${r.since}` : `${r.agent} · ${r.mode}`)))
     .children(right);
   const chip = (text) => div().px(6).py(2).rounded(4).bg(p.raised).text_size(11).text_color(p.fg).flex_none().child(text);
   const button = (id, text, onClick) => div().id(id).h(26).px(10).flex().items_center().rounded(6).flex_none().cursor_pointer()
@@ -40,7 +44,9 @@ export function renderTabs(quest, p) {
       .child(sw))
     .child(sec("In use now"))
     .children(rows.inUse.length
-      ? rows.inUse.map((r, i) => row(r, i, [chip(r.mode), ...(r.canTakeBack ? [button(`takeback-${i}`, "Take back", () => ask({ op: "takeback", id: r.id }))] : [])]))
+      ? rows.inUse.map((r, i) => row(r, i, [chip(r.mode),
+        ...(r.canTakeBack ? [button(`takeback-${i}`, "Take back", () => ask({ op: "takeback", id: r.id }))] : []),
+        ...(r.canOpen ? [button(`open-${i}`, "Open", () => ask({ op: "select", id: r.id }))] : [])]))
       : [div().px(14).py(10).text_size(12).text_color(p.muted).child("No agent is using a panel tab.")])
     .when(rows.earlier.length > 0, (el) => el.child(sec("Earlier")).children(rows.earlier.map((r, i) => row(r, i, []))));
 }
