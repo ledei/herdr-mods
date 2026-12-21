@@ -210,3 +210,42 @@ test("the built rooms and seats survive a reload: saved rooms come back first, n
   assert.equal(mergeMemo(newHallMemo("s1"), { v: 1, built: ["nonsense", "watch"] }), true);
   assert.ok(r.placements.size > 0);
 });
+
+test("stages place the coordinator and researchers: Keep desk while researching, Council table at the council, back after approval", () => {
+  const nodes = nodesOf({ read1: { role: "researcher", workspace: "reviewer" }, read2: { role: "researcher", workspace: "reviewer" }, ver: { role: "verifier", workspace: "reviewer" }, smith: { role: "builder" } });
+  const cardOf = (r, name) => r.placements.get(name).card;
+  for (const stage of ["summons", "archive"]) {
+    const r = assignRooms(nodes, newHallMemo("a"), { stage, boardEmpty: true });
+    assert.equal(cardOf(r, "coordinator"), "keep", `${stage}: coordinator at the Keep desk, even with an empty board`);
+    assert.equal(cardOf(r, "read1"), "archive");
+    assert.equal(r.planReady, false);
+  }
+  const memo = newHallMemo("a");
+  const c = assignRooms(nodes, memo, { stage: "council", awaitingApproval: true });
+  assert.equal(cardOf(c, "coordinator"), "council");
+  assert.equal(cardOf(c, "read1"), "council");
+  assert.equal(cardOf(c, "read2"), "council");
+  assert.equal(cardOf(c, "ver"), "watch", "verifiers stay in the Watch");
+  assert.equal(cardOf(c, "smith"), "forge1");
+  assert.equal(c.planReady, true);
+  assert.equal(c.placements.get("coordinator").ring, true, "the ring marks who waits on the person");
+  assert.ok(c.needs.has("council"));
+  assert.ok(memo.built.includes("council"));
+  const d = assignRooms(nodes, memo, { stage: "council" });
+  assert.equal(d.planReady, false, "drafting: gathered, but nothing to approve yet");
+  const f = assignRooms(nodes, memo, { stage: "forge" });
+  assert.equal(cardOf(f, "coordinator"), "keep");
+  assert.equal(cardOf(f, "read1"), "archive", "researchers go back to their studies after approval");
+  assert.ok(memo.built.includes("council"), "a built card stays");
+});
+
+test("no stage (a quest from before the gate) keeps the old placement; more researchers than seats stay in the Archive", () => {
+  const nodes = nodesOf({ smith: { role: "builder" } });
+  assert.equal(assignRooms(nodes, newHallMemo("a"), { boardEmpty: true }).placements.get("coordinator").card, "summons");
+  assert.equal(assignRooms(nodes, newHallMemo("a"), {}).placements.get("coordinator").card, "keep");
+  const many = nodesOf(Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`r${i}`, { role: "researcher", workspace: "reviewer" }])));
+  const r = assignRooms(many, newHallMemo("a"), { stage: "council", awaitingApproval: true });
+  const at = (card) => [...r.placements.values()].filter((p) => p.card === card).length;
+  assert.equal(at("council"), 6, "the table seats six");
+  assert.equal(at("archive"), 3, "the rest keep their study");
+});

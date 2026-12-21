@@ -374,6 +374,13 @@ export function deriveProgress(selected, workerNodes = []) {
   return { steps, doneCount, totalCount, workingCount, pct: Math.min(100, pct) };
 }
 
+/** The approval gate of a plan: { stage, council, awaiting }. No stage means a quest from before the gate (it runs as a forge). */
+export function gateOf(plan) {
+  const stage = typeof plan?.stage === "string" ? plan.stage : "forge";
+  const council = typeof plan?.council?.state === "string" ? plan.council.state : null;
+  return { stage, council, awaiting: stage === "council" && council === "awaiting_approval" };
+}
+
 /**
  * What the quest pill needs for one chat: null when this chat has no (writable) quest or no plan steps.
  * `planDone`: every step finished by a done post, VERIFIED, a merged proof or an explicit status (no via:"review").
@@ -382,6 +389,18 @@ export function deriveProgress(selected, workerNodes = []) {
 export function questSummary(selected, workerNodes = [], chatTerminals = []) {
   if (!selected?.swarmId || selected.readOnly) return null;
   const { steps, doneCount, totalCount } = deriveProgress(selected, workerNodes);
+  const coordTerm = selected.coordinatorTerminal || selected.plan?.coordinator?.terminal || null;
+  // A plan waiting for the person shows in the pill even before it has steps.
+  if (gateOf(selected.plan).awaiting) {
+    return {
+      swarmId: selected.swarmId,
+      title: selected.plan?.title || selected.swarmId,
+      steps: steps.map((s) => ({ id: s.id, title: s.title, owner: s.owner, status: s.status })),
+      doneCount, totalCount, planDone: false, reviewPending: false, complete: false,
+      awaitingApproval: true,
+      canApprove: Boolean(coordTerm) && chatTerminals.includes(coordTerm),
+    };
+  }
   if (!totalCount) return null;
   const allShownDone = doneCount === totalCount;
   const viaReview = steps.some((s) => s.via === "review");
@@ -599,6 +618,8 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
     tasks: selected.plan?.tasks || null,
     cwd: selected.plan?.cwd || null,
     ended: questEnded(selected.members),
+    stage: gateOf(selected.plan).stage,
+    awaitingApproval: !selected.readOnly && gateOf(selected.plan).awaiting,
     readOnly: Boolean(selected.readOnly),
     canPost: !selected.readOnly || Boolean(selected.canPost),
     source: selected.source || "herdr-swarm",

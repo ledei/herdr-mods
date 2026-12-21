@@ -2,7 +2,7 @@
 
 A small floating pill at the top centre of the chat window that shows the quest (swarm) running for the focused chat:
 title, one progress segment per plan step, and `n/m`. Tap it to open the steps list below. When every step is done it
-turns green and offers **Complete quest**, which ends the swarm and removes its data. A chat with no quest shows nothing.
+turns green and offers **Complete quest**, which ends the swarm and removes its data. While the Council waits for the person, the pill reads **Council: plan awaiting approval**; in the coordinator's chat it has **Approve plan**, which runs `herdr-swarm approve <id>`. A chat with no quest shows nothing.
 
 Needs the swarm mod (`./install.sh swarm`), which publishes the quest state the pill reads.
 

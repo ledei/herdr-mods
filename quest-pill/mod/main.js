@@ -104,6 +104,28 @@ export default class QuestPill extends View {
     });
   }
 
+  /** Approval is CLI only (`herdr-swarm approve`), never `call`. Same busy/error bookkeeping as complete(). */
+  approve(q, cx) {
+    const id = q.swarmId;
+    if (this.busyBy[id] || !q.awaitingApproval || !q.canApprove) return;
+    this.busyBy[id] = true;
+    delete this.errorBy[id];
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await exec(`${appHome()}/bin/herdr-swarm`, ["approve", id], { timeout: 30000 });
+        let parsed = null;
+        try { parsed = JSON.parse(res.stdout); } catch {}
+        if (res.code !== 0 || parsed?.ok === false) this.errorBy[id] = errorLine(res);
+      } catch (e) {
+        this.errorBy[id] = firstLine(e?.message || e);
+      } finally {
+        this.busyBy[id] = false;
+        cx.notify();
+      }
+    });
+  }
+
   // Herdr draws the frame of a floating mod (background, border, radius, padding), so the row is content only.
   // Measured on the live frame: about 5 px above and below and none at the sides. The row pads 5 px on the right so
   // the Complete button has an even 5 px (6 with the border) gap on three sides, and 10 px on the left for the text.
@@ -124,6 +146,20 @@ export default class QuestPill extends View {
     const total = q.totalCount;
     const title = div().min_w(56).max_w(240).truncate().text_size(11.5).text_color(t.muted).child(q.title);
     const err = this.errorBy[id] ? div().id("qp-error").max_w(MAX_W).truncate().text_size(11.5).text_color(t.blocked).child(this.errorBy[id]) : null;
+
+    if (q.awaitingApproval) {
+      const off = this.busyBy[id];
+      const pill = this.shell().id("quest-pill").child(div().id("qp-dot").w(7).h(7).rounded(99).flex_none().bg(t.blocked))
+        .child(div().flex_none().text_size(12).font_semibold().text_color(t.foreground).child("Council: plan awaiting approval"))
+        .child(title);
+      if (q.canApprove) {
+        pill.child(h_flex().id("qp-approve").h(BUTTON_H).px(14).rounded(BUTTON_R).items_center().flex_none()
+          .bg(off ? t.raised : t.solid).text_size(12).font_semibold().text_color(off ? t.dim : t.solid_foreground)
+          .when(!off, (b) => b.on_click((_e, cx) => this.approve(q, cx)))
+          .child(off ? "Approving…" : "Approve plan"));
+      }
+      return err ? v_flex().gap(6).child(pill).child(err) : pill;
+    }
 
     if (q.planDone) {
       const pill = this.shell().id("quest-pill").child(div().text_size(12).text_color(t.done).child("✓"))

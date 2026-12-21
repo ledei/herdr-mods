@@ -173,7 +173,8 @@ function modeFor(status, kind) {
  * Appends newly used cards to memo.built (Keep first, never removed). The coordinator waits in the Summons until there
  * are workers and the board has a post (opts.boardEmpty).
  * Returns { placements: Map name -> { card, slot, col, row, dir, mode, ring, char }, overflow: [names],
- *   freeDesk: { card, col, row } | null, needs: Set of cards with an agent waiting on the person }.
+ *   freeDesk: { card, col, row } | null, needs: Set of cards with an agent waiting on the person, planReady: the Council holds a plan
+ *   waiting for approval }. opts.stage (plan.json) places the coordinator and researchers by stage; opts.awaitingApproval rings the Council.
  */
 export function assignRooms(nodes, memo, opts = {}) {
   const list = Array.isArray(nodes) ? nodes : [];
@@ -182,13 +183,18 @@ export function assignRooms(nodes, memo, opts = {}) {
   const taken = new Set();
   const overflow = [];
   const needs = new Set();
+  const stage = opts.stage || "forge";
+  const gated = Boolean(opts.stage); // a quest with a stage: the coordinator never waits in the Summons
+  const planReady = Boolean(opts.awaitingApproval);
   const builtForge = memo.built.filter((c) => c.startsWith("forge")).length;
 
   // Who goes where, before seats: group name -> nodes.
   const groups = { keep: [], summons: [], archive: [], watch: [], forge: [], pods: [], hearth: [], council: [] };
   const fallback = new Map();
   for (const n of list) {
-    const home = n.isCoordinator ? (workers.length && !opts.boardEmpty ? "keep" : "summons") : homeRoom(n);
+    let home = n.isCoordinator ? (gated || (workers.length && !opts.boardEmpty) ? "keep" : "summons") : homeRoom(n);
+    // The Council plans in the open: the coordinator and every researcher gather at its table until the plan is approved.
+    if (stage === "council" && (n.isCoordinator || home === "archive")) { fallback.set(n.name, home); home = "council"; }
     if (n.status === "done") groups.hearth.push(n);
     else if (n.status === "rate_limited" && !n.isCoordinator) { groups.pods.push(n); fallback.set(n.name, home); }
     else if (n.status === "blocked" && !n.isCoordinator) { groups.council.push(n); fallback.set(n.name, home); }
@@ -213,13 +219,15 @@ export function assignRooms(nodes, memo, opts = {}) {
   };
 
   const place = (n, c) => {
+    // Blocked on the person, or the coordinator at the Council table with the plan waiting for approval.
+    const waits = n.status === "blocked" || (planReady && n.isCoordinator && c.card === "council");
     taken.add(`${c.card}:${c.slot}`);
     memo.seats.set(n.name, { card: c.card, slot: c.slot });
     placements.set(n.name, {
       card: c.card, slot: c.slot, col: c.col, row: c.row, dir: c.dir,
-      mode: modeFor(n.status, c.kind), ring: n.status === "blocked", char: charOf(n.name),
+      mode: modeFor(n.status, c.kind), ring: waits, char: charOf(n.name),
     });
-    if (n.status === "blocked") needs.add(c.card);
+    if (waits) needs.add(c.card);
   };
   const fill = (group, members, onFull) => {
     const cands = candidates[group];
@@ -260,7 +268,7 @@ export function assignRooms(nodes, memo, opts = {}) {
   for (const c of candidates.forge) {
     if (c.kind === "seat" && memo.built.includes(c.card) && !taken.has(`${c.card}:${c.slot}`)) { freeDesk = { card: c.card, col: c.col, row: c.row }; break; }
   }
-  return { placements, overflow, freeDesk, needs, built: memo.built };
+  return { placements, overflow, freeDesk, needs, planReady: planReady && needs.has("council"), built: memo.built };
 }
 
 /** Card size in art px (header included, at `head` art px high). */

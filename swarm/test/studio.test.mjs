@@ -249,7 +249,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     export const window = () => ({ visible: globalThis.__testVisible !== false });
     export const checking = () => false;
     export const closeOverlay = () => {};
-    export const exec = async (cmd, args) => { globalThis.__testExecCalls.push([cmd, args]); return { code: 0, stdout: globalThis.__testReply || '{"ok":true}', stderr: "" }; };
+    export const exec = async (cmd, args) => { globalThis.__testExecCalls.push([cmd, args]); if (globalThis.__testExecFail && args[0] === "approve") return globalThis.__testExecFail; return { code: 0, stdout: globalThis.__testReply || '{"ok":true}', stderr: "" }; };
     export const focused = () => globalThis.__testFocus || ({ terminal: "t1", tab: "tb1" });
     export const agents = () => globalThis.__testAgents || [{ address: "t1", tab: "tb1" }];
     export const nextCommand = () => new Promise((resolve) => { (globalThis.__testCommands ??= []).push(resolve); });
@@ -567,6 +567,55 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     view.sendBoardPost(cx);
     await new Promise((r) => setTimeout(r, 10));
     assert.ok(execCalls.some(([, args]) => args[0] === "call" && args[1] === "swarm_post"));
+    const postCall = execCalls.find(([, args]) => args[0] === "call" && args[1] === "swarm_post");
+    assert.equal(JSON.parse(postCall[1][2]).as_person, true, "the message box posts as the person (at the Keep it sends the quest back to the forge)");
+
+    // Council: the plan waits for approval. Banner in the Studio and the Plan tab; Approve runs the CLI `approve`, not `call`.
+    {
+      const findNode = (el, id) => { let hit = null; const go = (e) => { const n = e?.__node; if (!n || hit) return; if (n.id === id) hit = n; n.children.forEach(go); }; go(el); return hit; };
+      const savedSnap = view.snapshot;
+      const gate = (stage, council) => {
+        view.snapshot = { ok: true, availableProviders: ["claude"], swarms: [{ swarmId: "s-live", title: "Live Team" }], selected: {
+          swarmId: "s-live", source: "herdr-swarm", readOnly: false, plan: { title: "Live Team", stage, council, coordinator: { provider: "claude", terminal: "t1" } },
+          members: { w1: { name: "w1", role: "builder", provider: "codex", workspace: "worktree", terminal: "t2", status: "working" } }, posts: [], stall: null, rateLimited: [], failoverSuggestions: [] } };
+      };
+      gate("archive", { state: "drafting" });
+      renderedIds.clear(); view.render(cx);
+      assert.ok(!renderedIds.has("plan-approval"), "no banner while researching");
+      gate("council", { state: "awaiting_approval", proposedAt: 1 });
+      for (const mode of ["studio", "plan"]) {
+        view.viewMode = mode;
+        renderedIds.clear();
+        const tree = view.render(cx);
+        assert.ok(renderedIds.has("plan-approval") && renderedIds.has("approve-run"), `banner in the ${mode} view`);
+        assert.ok(findNode(tree, "approve-run").children.includes("Approve and run"));
+      }
+      view.viewMode = "studio";
+      execCalls.length = 0;
+      const btn = findNode(view.render(cx), "approve-run");
+      btn.handlers.click({}, cx);
+      btn.handlers.click({}, cx);
+      assert.equal(view.busyAction, "Approve plan", "busy while it runs");
+      assert.ok(findNode(view.render(cx), "approve-run").children.includes("Approving…"));
+      await new Promise((r) => setTimeout(r, 10));
+      const approves = execCalls.filter(([, args]) => args[0] === "approve");
+      assert.equal(approves.length, 1, "a double press runs it once");
+      assert.deepEqual(approves[0][1], ["approve", "s-live"]);
+      // a refused approval keeps the banner and shows the first error line
+      gate("council", { state: "awaiting_approval", proposedAt: 1 }); // the refresh after the first call replaced the snapshot
+      globalThis.__testExecFail = { code: 1, stdout: JSON.stringify({ ok: false, error: "Council is not awaiting approval\nsecond" }), stderr: "" };
+      findNode(view.render(cx), "approve-run").handlers.click({}, cx);
+      await new Promise((r) => setTimeout(r, 10));
+      delete globalThis.__testExecFail;
+      gate("council", { state: "awaiting_approval", proposedAt: 1 });
+      renderedIds.clear();
+      const after = view.render(cx);
+      assert.equal(findNode(after, "approve-error").children[0], "Council is not awaiting approval");
+      gate("forge", { state: "approved", approvedAt: 2 });
+      renderedIds.clear(); view.render(cx);
+      assert.ok(!renderedIds.has("plan-approval") && !view.approveError, "approved: banner and error gone");
+      view.snapshot = savedSnap;
+    }
 
   } finally {
     delete globalThis.__testVisible;
@@ -784,4 +833,19 @@ test("planFileOf finds the plan's markdown file", () => {
 test("planBriefMarkdown lists the goal then each brief", () => {
   assert.equal(planBriefMarkdown({ title: "T", line: "L" }, { a: " do a ", b: "" }), "# T\n\nL\n\n## @a\n\ndo a");
   assert.equal(planBriefMarkdown(null, null), "");
+});
+
+test("gateOf and questSummary: the pill sees a plan awaiting approval, even before it has steps; only the coordinator chat can approve", async () => {
+  const { gateOf, questSummary, buildStudioViewState: build } = await import("../mod/view-state.js");
+  assert.deepEqual(gateOf({}), { stage: "forge", council: null, awaiting: false }, "no stage runs as forge");
+  assert.equal(gateOf({ stage: "council", council: { state: "drafting" } }).awaiting, false);
+  assert.equal(gateOf({ stage: "council", council: { state: "awaiting_approval" } }).awaiting, true);
+  const sel = { swarmId: "q1", plan: { title: "T", stage: "council", council: { state: "awaiting_approval" }, coordinator: { terminal: "t1" } }, members: {}, posts: [] };
+  assert.equal(questSummary({ ...sel, plan: { ...sel.plan, stage: "forge" } }), null, "approved and no steps: no pill");
+  const mine = questSummary(sel, [], ["t1"]);
+  assert.deepEqual([mine.awaitingApproval, mine.canApprove, mine.totalCount], [true, true, 0]);
+  assert.equal(questSummary(sel, [], ["t9"]).canApprove, false);
+  const st = build({ availableProviders: [], swarms: [], selected: sel });
+  assert.deepEqual([st.stage, st.awaitingApproval], ["council", true]);
+  assert.equal(build({ availableProviders: [], swarms: [], selected: { ...sel, readOnly: true } }).awaitingApproval, false);
 });
