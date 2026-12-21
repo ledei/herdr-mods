@@ -3,6 +3,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { devlog } from "./devlog.js";
 import { renderTabs, tabCount } from "./tabs-view.js";
+import { pickerModel } from "./designs-view.js";
 import { h_flex, v_flex, InputState, Input, ScrollHandle, Popover, TextView } from "gpui-base";
 import {
   agents, appHome, checking, closeOverlay, exec, focused, home, nextCommand,
@@ -90,6 +91,10 @@ export default class SwarmStudio extends View {
     this.viewMode = "studio"; // "studio" | "plan" | "tabs"
     this.planPath = null;
     this.planText = null;
+    this.designs = []; // approved designs of the open quest (designs.json), for the Plan tab picker
+    this.designsFor = null;
+    this.designSel = null; // slug of the design open in the Plan tab; null is the plan
+    this.docMenuOpen = false;
     this.replayMode = "live"; // "live" | "brief" | "talk"
     this.filter = "all";
     this.focusedMember = null;
@@ -288,6 +293,26 @@ export default class SwarmStudio extends View {
       this.planText = txt;
       cx.notify();
     }).catch(() => {});
+  }
+
+  /** Reads the quest's designs.json for the Plan tab picker; from the poll, repaints only on a change. */
+  syncDesigns(swarmId, cx) {
+    if (!swarmId) return;
+    if (this.designsFor !== swarmId) { this.designsFor = swarmId; this.designs = []; this.designSel = null; this.docMenuOpen = false; }
+    readTextFile(`${appHome()}/data/herdr-swarm/${swarmId}/designs.json`).then((txt) => {
+      if (this.designsFor !== swarmId) return;
+      let list = [];
+      try { const v = txt ? JSON.parse(txt) : []; list = Array.isArray(v) ? v.filter((d) => d && typeof d.slug === "string") : []; } catch {}
+      if (JSON.stringify(list) === JSON.stringify(this.designs)) return;
+      this.designs = list;
+      cx.notify();
+    }).catch(() => {});
+  }
+
+  /** Opens an approved design's live canvas in the Atelier panel of the tab in front (panel's own open command). */
+  openInAtelier(design) {
+    exec(`${appHome()}/bin/herdr-panel`, ["open", "atelier", "--active", "--canvas", design.canvas], { timeout: 8000 })
+      .catch((e) => { this.lastError = `Could not open Atelier: ${String(e?.message ?? e).split("\n")[0]}`; });
   }
 
   /** The system's Reduce motion setting (macOS), read once: the Hall's room life then stands still. */
@@ -558,6 +583,7 @@ export default class SwarmStudio extends View {
           this.followFeed();
           this.syncHallFile(parsed?.selected?.swarmId, cx);
           this.syncPlanFile(parsed?.selected?.plan, cx);
+          this.syncDesigns(parsed?.selected?.swarmId, cx);
           this.watchSwarm(parsed?.selected?.swarmId || null, cx);
 
           this.lastError = null;
@@ -1282,6 +1308,63 @@ export default class SwarmStudio extends View {
       .child(h_flex().w_full().justify_center().child(view));
   }
 
+  /** The Plan tab's document picker (design: QuestPlanDocs.dc.html): file icon, open doc, chevron, and "plan.md · N designs approved". */
+  renderDocPicker(st, p, model) {
+    const cur = model.current;
+    const bar = (ch) => div().text_size(11.5).text_color(p.muted).child(ch);
+    const file = (c) => div().flex_none().text_size(12).text_color(c).child("\u25a4");
+    const trigger = h_flex().id("doc-picker").h(28).pl(9).pr(10).gap(7).items_center().rounded(9).cursor_pointer()
+      .bg(this.docMenuOpen ? hexAlpha(p.accent, 0.1) : p.surface).border_1().border_color(this.docMenuOpen ? hexAlpha(p.accent, 0.55) : p.border)
+      .text_size(12.5).font_medium().text_color(p.fg).hover((h) => h.bg(p.raised))
+      .child(file(p.muted)).child(div().max_w(180).truncate().child(cur.kind === "plan" ? "Plan" : cur.name))
+      .child(div().text_size(10).text_color(p.dim).child(this.docMenuOpen ? "\u25b4" : "\u25be"));
+    const pickDoc = (slug) => (cx) => { this.designSel = slug; this.docMenuOpen = false; cx.notify(); };
+    const item = (id, active, icon, title, sub, right, onClick) =>
+      h_flex().id(id).w_full().px(8).py(6).gap(10).items_center().rounded(8).cursor_pointer()
+        .bg(active ? hexAlpha(p.accent, 0.12) : p.surface).hover((h) => h.bg(p.raised))
+        .on_click((_e, cx) => onClick(cx))
+        .child(icon)
+        .child(v_flex().flex_1().min_w(0)
+          .child(div().text_size(12.5).text_color(p.fg).truncate().child(title))
+          .child(div().text_size(11).text_color(p.muted).truncate().child(sub)))
+        .child(right);
+    const box = (child) => div().w(44).h(30).flex_none().rounded(5).overflow_hidden().flex().items_center().justify_center()
+      .bg(p.bg).border_1().border_color(p.border).child(child);
+    const sec = (text) => div().px(8).pt(8).pb(4).text_size(10.5).font_semibold().text_color(p.dim).child(text);
+    const menu = v_flex().id("doc-menu").w(330).p(6).gap(1).rounded(12).bg(p.surface).border_1().border_color(p.border).shadow_lg()
+      .child(sec("Plan"))
+      .child(item("doc-plan", cur.kind === "plan", box(file(p.muted)), "Plan", `${model.planName}${model.planUpdated ? ` \u00b7 updated ${model.planUpdated}` : ""}`,
+        div().text_size(12).text_color(p.accent).child(cur.kind === "plan" ? "\u2713" : ""), pickDoc(null)))
+      .when(model.designs.length > 0, (el) => el
+        .child(div().h(1).mx(4).my(4).bg(p.border))
+        .child(sec("Approved designs"))
+        .children(model.designs.map((d) => item(`doc-${d.slug}`, cur.kind === "design" && cur.design.slug === d.slug,
+          box(d.thumb ? image(d.thumb).w(44).h(30) : div().text_size(10).text_color(p.dim).child("\u25a2")),
+          d.title, `Atelier \u00b7 ${d.board.replace(/\.dc\.html$/, "")}`,
+          div().text_size(10.5).text_color("#34d399").child(d.day), pickDoc(d.slug)))));
+    const picker = Popover.new("doc-menu-popover").anchor("top_left").open(this.docMenuOpen)
+      .on_open_change((open, cx) => { this.docMenuOpen = open; cx.notify(); })
+      .trigger(trigger).content(menu);
+    return h_flex().w_full().flex_none().h(44).px(14).gap(8).items_center()
+      .child(picker)
+      .child(div().flex_1())
+      .child(bar(model.summary));
+  }
+
+  /** An approved design in the stage: its frozen snapshot (or a plain placeholder), the day, board and version, Open in Atelier. */
+  renderDesignDoc(st, p, cur) {
+    const d = cur.design;
+    const preview = cur.preview
+      ? image(cur.preview).w_full()
+      : div().id("design-placeholder").w_full().h(160).flex().items_center().justify_center().text_size(12).text_color(p.muted).child("No snapshot saved for this design");
+    return v_flex().id("design-doc").w_full().gap(10)
+      .child(div().mx(14).rounded(10).overflow_hidden().bg(p.bg).border_1().border_color(p.border).child(preview))
+      .child(h_flex().px(14).gap(8).items_center()
+        .child(div().h(20).px(7).flex().items_center().rounded_full().bg(hexAlpha("#34d399", 0.12)).text_size(10.5).font_semibold().text_color("#34d399").child(cur.badge))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(p.muted).child(`${d.board.replace(/\.dc\.html$/, "")} \u00b7 version ${String(d.sha ?? "").slice(0, 7) || "unknown"}`))
+        .child(this.pill("open-atelier", "Open in Atelier", false, p, () => this.openInAtelier(d), { small: true })));
+  }
+
   renderPlanStage(st, p) {
     const stageW = Math.max(300, Math.min(STAGE_W * 3, Math.round(this.widthPt)));
     const stageH = Math.round(STAGE_H * stageW / STAGE_W);
@@ -1290,8 +1373,12 @@ export default class SwarmStudio extends View {
     const body = this.planText != null || brief
       ? TextView.markdown("plan-md", this.planText ?? note + brief).selectable()
       : div().id("plan-empty").text_size(12).text_color(p.muted).child("No plan yet.");
-    return div().id("plan-stage-wrap").w_full().h(stageH).bg("#0c0e14").border_b(1).border_color(p.border)
-      .child(div().id("plan-scroll").size_full().overflow_y_scroll().px(16).py(12).child(body));
+    const planName = this.planPath ? this.planPath.split("/").pop() : "plan.md";
+    const model = pickerModel({ planName, designs: this.designs, dir: `data/herdr-swarm/${st.swarmId}`, selected: this.designSel });
+    const content = model.current.kind === "design" ? this.renderDesignDoc(st, p, model.current) : div().px(16).child(body);
+    return v_flex().id("plan-stage-wrap").w_full().h(stageH).bg("#0c0e14").border_b(1).border_color(p.border)
+      .child(this.renderDocPicker(st, p, model))
+      .child(div().id("plan-scroll").w_full().flex_1().min_h(0).overflow_y_scroll().py(4).child(content));
   }
 
   renderPlanPopover(st, p, progress) {

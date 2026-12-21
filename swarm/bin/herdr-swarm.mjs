@@ -8,6 +8,7 @@ import readline from 'node:readline';
 import net from 'node:net';
 import { execFile, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { addDesign, readDesigns, removeDesign } from '../lib/designs.mjs';
 import { beforeApproval, checkPlanFile, stageOf } from '../lib/gate.mjs';
 import {
   DEFAULT_FAILOVER_ORDER,
@@ -1053,6 +1054,8 @@ export function createServer({
       brief: String(args.brief),
       coordinatorTerminal: membersData.coordinator?.terminal ?? null,
       logPath,
+      designs: readDesigns(paths.dir),
+      questDir: paths.dir,
     });
     const initialPrompt = args.nested_swarm && provider === 'agy' ? `/swarm ${briefEnvelope}` : briefEnvelope;
 
@@ -1294,6 +1297,23 @@ export function createServer({
     writePlan(appHome, id, plan);
     const posted = await runSwarmPost({ swarm_id: id, from: 'council', to: ['coordinator'], channel: 'system', kind: 'approved', text: '@coordinator The person approved the plan. Spawn the writers and verifiers now and run to the report without asking.' });
     return { swarmId: id, stage: 'forge', delivered: posted.delivered };
+  }
+
+  // CLI only (not a tool): record or drop an approved design for a quest. The person approves a design; the coordinator records it.
+  function runSwarmDesign(swarmId, action, rest) {
+    const { id } = loadGatePlan(swarmId);
+    const dir = swarmDir(appHome, id);
+    const opt = (flag) => { const i = rest.indexOf(flag); return i >= 0 ? rest[i + 1] : undefined; };
+    if (action === 'add') {
+      const canvas = opt('--canvas'), board = opt('--board');
+      if (!canvas || !board) throw new Error('usage: herdr-swarm design <swarm_id> add --canvas <folder> --board <name> [--title <text>] [--png <file>]');
+      return { swarmId: id, design: addDesign(dir, { canvas: path.resolve(canvas), board, title: opt('--title'), png: opt('--png') ? path.resolve(opt('--png')) : undefined }) };
+    }
+    if (action === 'remove') {
+      if (!rest[0]) throw new Error('usage: herdr-swarm design <swarm_id> remove <slug>');
+      return { swarmId: id, removed: removeDesign(dir, rest[0]).slug };
+    }
+    throw new Error('usage: herdr-swarm design <swarm_id> add|remove ...');
   }
 
   // The coordinator's report: forge to keep. The quest then pauses for the person.
@@ -2047,6 +2067,7 @@ export function createServer({
     answerChatDialog,
     mergeWorker,
     approve: runSwarmApprove,
+    design: runSwarmDesign,
     runWatchdogTick,
     touchWatchdog,
     stopWatchdog() {
@@ -2063,6 +2084,8 @@ Usage:
   herdr-swarm call --list              List MCP tool names and descriptions
   herdr-swarm call <tool> ['<json>']   Invoke one tool directly and print JSON
   herdr-swarm approve <swarm_id>       Approve the plan waiting at the Council (the person only; not an MCP tool)
+  herdr-swarm design <swarm_id> add --canvas <folder> --board <name> [--title <t>] [--png <file>]
+                                       Record an approved design (frozen sha and snapshot); remove <slug> drops it (not an MCP tool)
   herdr-swarm models                   Show available providers & claude/agy/codex models
   herdr-swarm list                     List swarms under $HERDR_APP_HOME
   herdr-swarm status <swarm_id>        Inspect swarm status, rate limits, and stall diagnostics
@@ -2106,6 +2129,17 @@ async function runCli(argv) {
     try {
       if (!argv[1]) throw new Error('usage: herdr-swarm approve <swarm_id>');
       console.log(JSON.stringify({ ok: true, data: await srv.approve(argv[1]) }));
+      return 0;
+    } catch (e) {
+      console.log(JSON.stringify({ ok: false, error: e.message }));
+      return 1;
+    }
+  }
+  if (cmd === 'design') {
+    // Records or removes an approved design in the quest folder. Not an MCP tool.
+    try {
+      if (!argv[1] || !argv[2]) throw new Error('usage: herdr-swarm design <swarm_id> add|remove ...');
+      console.log(JSON.stringify({ ok: true, data: srv.design(argv[1], argv[2], argv.slice(3)) }));
       return 0;
     } catch (e) {
       console.log(JSON.stringify({ ok: false, error: e.message }));
