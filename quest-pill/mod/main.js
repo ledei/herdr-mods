@@ -28,10 +28,12 @@ export function errorLine(res) {
 }
 
 const MAX_W = 480;
-// Herdr's floating frame: radius 8, 1 px border + 5 px padding. Gap to the button 3, so inner = 8 - 3 (practices/corner-radius.md).
-const FRAME_R = 8, FRAME_GAP = 3, BUTTON_R = FRAME_R - FRAME_GAP;
-// The button is 32 px in a 26 px row: it overflows 3 px above and below, so its gap to the frame (5 px padding + 1 px border) is 3 on every side.
-const ROW_H = 26, BUTTON_H = ROW_H + 2 * (6 - FRAME_GAP);
+// Herdr's floating frame (measured): radius 8, 1 px border + 5 px padding top and bottom, none at the sides.
+// One padding everywhere: FRAME_GAP (6) from the frame's outer edge to the button on top, bottom and right, and to the
+// content on the left. The button is the row's height, so nothing overflows the frame.
+// Strictly concentric the button would be 8 - 6 = 2, which reads square; corner-radius.md allows a small minimum radius.
+const FRAME_R = 8, FRAME_GAP = 6, BUTTON_R_MIN = 4, BUTTON_R = Math.max(FRAME_R - FRAME_GAP, BUTTON_R_MIN);
+const ROW_H = 26, BUTTON_H = ROW_H, EDGE_PAD = FRAME_GAP - 1;
 const firstLine = (x) => String(x ?? "").split("\n")[0];
 
 export default class QuestPill extends View {
@@ -105,8 +107,8 @@ export default class QuestPill extends View {
   // Herdr draws the frame of a floating mod (background, border, radius, padding), so the row is content only.
   // Measured on the live frame: about 5 px above and below and none at the sides. The row pads 5 px on the right so
   // the Complete button has an even 5 px (6 with the border) gap on three sides, and 10 px on the left for the text.
-  shell(pr = 5) {
-    return h_flex().h(ROW_H).pl(10).pr(pr).gap(10).items_center().max_w(MAX_W);
+  shell(pr = EDGE_PAD) {
+    return h_flex().h(ROW_H).pl(EDGE_PAD).pr(pr).gap(10).items_center().max_w(MAX_W);
   }
 
   render(_cx) {
@@ -124,12 +126,12 @@ export default class QuestPill extends View {
     const err = this.errorBy[id] ? div().id("qp-error").max_w(MAX_W).truncate().text_size(11.5).text_color(t.blocked).child(this.errorBy[id]) : null;
 
     if (q.planDone) {
-      const pill = this.shell(q.complete ? FRAME_GAP - 1 : 5).id("quest-pill").child(div().text_size(12).text_color(t.done).child("✓"))
+      const pill = this.shell().id("quest-pill").child(div().text_size(12).text_color(t.done).child("✓"))
         .child(div().text_size(12).font_semibold().text_color(t.foreground).child("Plan complete"))
         .child(div().min_w(0).max_w(260).truncate().text_size(11.5).text_color(t.muted).child(`${total}/${total} steps · ${q.title}`));
       if (q.complete) {
         const off = this.busyBy[id] || this.blockedBy[id];
-        pill.child(h_flex().id("qp-complete").h(BUTTON_H).px(14).rounded(BUTTON_R).items_center().flex_none()
+        pill.child(h_flex().id("qp-complete").h(BUTTON_H).px(12).rounded(BUTTON_R).items_center().flex_none()
           .bg(off ? t.raised : t.solid).text_size(12).font_semibold().text_color(off ? t.dim : t.solid_foreground)
           .when(!off, (b) => b.on_click((_e, cx) => this.complete(q, cx)))
           .child(this.busyBy[id] ? "Completing…" : "Complete quest"));
