@@ -165,7 +165,7 @@ test('watchdog: only the coordinator process watches; an early pass after swarm_
       ...extra,
     });
     const coord = mk({ earlyPassMs: [40] });
-    const plan = await coord.callTool('swarm_plan', { title: 'W', cwd: repoRoot, failover: ['claude'], auto_failover: true });
+    const plan = await coord.callTool('swarm_plan', { approval: false, title: 'W', cwd: repoRoot, failover: ['claude'], auto_failover: true });
     const w = await coord.callTool('swarm_add', { swarm_id: plan.swarmId, name: 'cx', provider: 'codex', workspace: 'reviewer', brief: 'go' });
     // The worker fails within seconds, long before the first 180s tick.
     live.get(w.terminal).status = 'idle';
@@ -192,7 +192,7 @@ test('watchdog: only the coordinator process watches; an early pass after swarm_
     assert.deepEqual(await worker2.runWatchdogTick(), []);
 
     // Overlap: B (all) is slow on its first member; A switches the second member meanwhile; B must then skip it.
-    const plan2 = await coord.callTool('swarm_plan', { title: 'W2', cwd: repoRoot, failover: ['claude'], auto_failover: false });
+    const plan2 = await coord.callTool('swarm_plan', { approval: false, title: 'W2', cwd: repoRoot, failover: ['claude'], auto_failover: false });
     await coord.callTool('swarm_add', { swarm_id: plan2.swarmId, name: 'zz', provider: 'claude', workspace: 'reviewer', brief: 'a' });
     await coord.callTool('swarm_add', { swarm_id: plan2.swarmId, name: 'cx2', provider: 'claude', workspace: 'reviewer', brief: 'b' });
     delays.push(250, 10);
@@ -253,7 +253,7 @@ test('swarm_kill reports an artifact copy failure and keeps the worktree', async
       appHome, exec: fakeExec, platform: 'darwin', watchdogMs: 0,
       env: { ...process.env, NOVA_WORKTREES_FILE: reg, HC_TERMINAL_ID: 't99', HERDR_CHAT_SUBAGENT: sub },
     });
-    const plan = await srv.callTool('swarm_plan', { title: 'K', cwd: repoRoot });
+    const plan = await srv.callTool('swarm_plan', { approval: false, title: 'K', cwd: repoRoot });
     await srv.callTool('swarm_add', { swarm_id: plan.swarmId, name: 'cx', provider: 'claude', workspace: 'worktree', brief: 'w' });
     const wt = JSON.parse(fs.readFileSync(path.join(appHome, 'data', 'herdr-swarm', plan.swarmId, 'members.json'), 'utf8')).members.cx.worktreePath;
     fs.mkdirSync(path.join(wt, 'logs'));
@@ -335,7 +335,7 @@ test('swarm_post `to` skips body parsing; codex usage-limit error auto-fails ove
       appHome, exec: fakeExec, platform: 'darwin', watchdogMs: 0,
       env: { ...process.env, NOVA_WORKTREES_FILE: path.join(tmp, 'worktrees.md'), HC_TERMINAL_ID: 't99', HERDR_CHAT_SUBAGENT: subagentBin, HERDR_CHAT_HOST: hostBin },
     });
-    const plan = await srv.callTool('swarm_plan', { title: 'Mix', cwd: repoRoot, failover: ['claude'], auto_failover: true });
+    const plan = await srv.callTool('swarm_plan', { approval: false, title: 'Mix', cwd: repoRoot, failover: ['claude'], auto_failover: true });
     const w = await srv.callTool('swarm_add', { swarm_id: plan.swarmId, name: 'cx', provider: 'codex', workspace: 'worktree', bypass: true, brief: 'work' });
     await srv.callTool('swarm_add', { swarm_id: plan.swarmId, name: 'other', provider: 'claude', workspace: 'reviewer', brief: 'x' });
 
@@ -474,7 +474,7 @@ test('MCP lifecycle, worktree safety guard, 0-token watchdog, and nested /swarm 
     const tools = await srv.handleJsonRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
     assert.deepEqual(
       tools.result.tools.map((t) => t.name),
-      ['swarm_models', 'swarm_list', 'swarm_plan', 'swarm_add', 'swarm_post', 'swarm_read', 'swarm_switch', 'swarm_kill'],
+      ['swarm_models', 'swarm_list', 'swarm_plan', 'swarm_propose', 'swarm_report', 'swarm_add', 'swarm_post', 'swarm_read', 'swarm_switch', 'swarm_kill'],
     );
 
     // 1. swarm_plan
@@ -482,7 +482,7 @@ test('MCP lifecycle, worktree safety guard, 0-token watchdog, and nested /swarm 
       jsonrpc: '2.0',
       id: 3,
       method: 'tools/call',
-      params: { name: 'swarm_plan', arguments: { title: 'Auth Fix', goal_line: 'Lock refresh once', cwd: repoRoot } },
+      params: { name: 'swarm_plan', arguments: { approval: false, title: 'Auth Fix', goal_line: 'Lock refresh once', cwd: repoRoot } },
     });
     const planData = JSON.parse(planCall.result.content[0].text);
     const swarmId = planData.swarmId;
@@ -595,7 +595,7 @@ test('herdr-swarm stdio MCP responds cleanly to initialize + tools/list + call',
     assert.equal(r.status, 0, r.stderr);
     const lines = r.stdout.trim().split('\n').map((l) => JSON.parse(l));
     assert.equal(lines.length, 3);
-    assert.equal(lines[1].result.tools.length, 8);
+    assert.equal(lines[1].result.tools.length, 10);
     assert.deepEqual(JSON.parse(lines[2].result.content[0].text), { swarms: [] });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -750,7 +750,7 @@ test('zero-agy mode, swarm_switch failover, rate-limit detection, and watchdog a
     assert.equal(mNoAgy.recommendations.workers.agy, null);
 
     // swarm_plan without agy + swarm_add with omitted/auto provider picks claude cleanly
-    const p1 = await srv.callTool('swarm_plan', { title: 'No Agy Team', cwd: repoRoot, failover: ['claude', 'codex'], auto_failover: false });
+    const p1 = await srv.callTool('swarm_plan', { approval: false, title: 'No Agy Team', cwd: repoRoot, failover: ['claude', 'codex'], auto_failover: false });
     const wAuto = await srv.callTool('swarm_add', {
       swarm_id: p1.swarmId,
       name: 'api-fix',
@@ -763,7 +763,7 @@ test('zero-agy mode, swarm_switch failover, rate-limit detection, and watchdog a
 
     // 2. Manual failover + rate-limit surfacing when agy IS installed and exhausts quota
     agyInstalled = true;
-    const p2 = await srv.callTool('swarm_plan', { title: 'Mixed Team', cwd: repoRoot, failover: ['claude', 'codex'], auto_failover: false });
+    const p2 = await srv.callTool('swarm_plan', { approval: false, title: 'Mixed Team', cwd: repoRoot, failover: ['claude', 'codex'], auto_failover: false });
     const w1 = await srv.callTool('swarm_add', {
       swarm_id: p2.swarmId,
       name: 'fix-1',
@@ -832,7 +832,7 @@ test('zero-agy mode, swarm_switch failover, rate-limit detection, and watchdog a
     assert.ok(postSwitchRead.posts.some((p) => p.kind === 'switched' && p.text.includes('same worktree & context preserved')));
 
     // 3. Watchdog auto_failover: true switches worker automatically without coordinator intervention
-    const p3 = await srv.callTool('swarm_plan', { title: 'Auto Team', cwd: repoRoot, failover: ['claude', 'codex'], auto_failover: true });
+    const p3 = await srv.callTool('swarm_plan', { approval: false, title: 'Auto Team', cwd: repoRoot, failover: ['claude', 'codex'], auto_failover: true });
     const wAutoFail = await srv.callTool('swarm_add', {
       swarm_id: p3.swarmId,
       name: 'ui-fix',

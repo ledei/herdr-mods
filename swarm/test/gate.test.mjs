@@ -1,0 +1,180 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createServer } from '../bin/herdr-swarm.mjs';
+import { readPlan, readPosts, writePlan } from '../lib/store.mjs';
+import { checkPlanFile } from '../lib/gate.mjs';
+
+const step = (n, name, owner, owns, done, after) =>
+  `### Step ${n}: ${name}\n${owner ? `- owner: ${owner}\n` : ''}${owns ? `- owns: ${owns}\n` : ''}${done ? `- done: ${done}\n` : ''}${after ? `- after: ${after}\n` : ''}\n`;
+const GOOD = `# Plan\n\n## Goal\nx\n\n${step(1, 'core', 'core-dev', 'src/core/', 'tests pass')}${step(2, 'ui', 'ui-dev', 'src/ui/', 'screenshot ok')}`;
+
+async function setup() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-gate-'));
+  const appHome = path.join(tmp, 'app');
+  const sent = [];
+  const live = new Map();
+  let n = 10;
+  const exec = async (file, args) => {
+    if (file === 'which') return { code: 0, stdout: `/bin/${args[0]}\n`, stderr: '' };
+    if (file === 'memory_pressure') return { code: 0, stdout: 'System-wide memory free percentage: 65%\n', stderr: '' };
+    if (file === 'hc') {
+      if (args[0] === 'run') {
+        const a = `t${++n}`;
+        live.set(a, { address: a, state: 'live', status: 'working', labels: { 'herdr-chat.chat': `c-${a}` } });
+        return { code: 0, stdout: JSON.stringify({ address: a }), stderr: '' };
+      }
+      if (args[0] === 'send') sent.push(args.slice(1));
+      if (args[0] === 'get') { const t = live.get(args[1]); return t ? { code: 0, stdout: JSON.stringify(t), stderr: '' } : { code: 1, stdout: '', stderr: '' }; }
+      if (args[0] === 'ls') return { code: 0, stdout: JSON.stringify({ terminals: [...live.values()] }), stderr: '' };
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const srv = createServer({ appHome, exec, platform: 'darwin', watchdogMs: 0, earlyPassMs: [], env: { ...process.env, HC_TERMINAL_ID: 't1' } });
+  const planFile = path.join(tmp, 'my-plan.md');
+  fs.writeFileSync(planFile, GOOD);
+  const start = async (extra = {}) => srv.callTool('swarm_plan', { title: 'Q', cwd: tmp, coordinator_terminal: 't1', plan_file: planFile, ...extra });
+  const reviewer = (id, name = 'rd') => srv.callTool('swarm_add', { swarm_id: id, name, provider: 'claude', workspace: 'reviewer', brief: 'read', task: 'read' });
+  return { tmp, appHome, srv, sent, planFile, start, reviewer, plan: (id) => readPlan(appHome, id) };
+}
+
+test('checkPlanFile: owner, owns, done, overlap, after, parallel cap', () => {
+  const r = (t) => checkPlanFile(t);
+  assert.equal(r(GOOD).ok, true);
+  const missing = r(`## Plan\n${step(1, 'a', null, null, null)}`);
+  assert.equal(missing.ok, false);
+  assert.match(missing.failures.join('\n'), /owner/);
+  assert.match(missing.failures.join('\n'), /owns/);
+  assert.match(missing.failures.join('\n'), /done/);
+  assert.equal(r('# nothing here').ok, false);
+  const overlap = `${step(1, 'a', 'x', 'src/', 'ok')}${step(2, 'b', 'y', 'src/ui/app.js', 'ok')}`;
+  assert.match(r(overlap).failures.join('\n'), /src\/.*src\/ui\/app\.js|both own/);
+  const ordered = `${step(1, 'a', 'x', 'src/', 'ok')}${step(2, 'b', 'y', 'src/ui/app.js', 'ok', 'Step 1')}`;
+  assert.equal(r(ordered).ok, true);
+  const many = Array.from({ length: 6 }, (_, i) => step(i + 1, `s${i}`, `o${i}`, `p${i}/`, 'ok')).join('');
+  const m = r(many);
+  assert.equal(m.ok, true);
+  assert.match(m.warnings.join('\n'), /6 independent/);
+});
+
+test('new plan starts in summons; approval:false and old plans run as forge', async () => {
+  const h = await setup();
+  const p = await h.start();
+  assert.equal(h.plan(p.swarmId).stage, 'summons');
+  assert.equal(h.plan(p.swarmId).council.state, 'drafting');
+  const p2 = await h.start({ approval: false });
+  assert.equal(h.plan(p2.swarmId).stage, 'forge');
+  const w = await h.srv.callTool('swarm_add', { swarm_id: p2.swarmId, name: 'wr', provider: 'claude', workspace: 'split', brief: 'build' });
+  assert.equal(w.name, 'wr');
+  // a plan.json written before this feature has no stage: still a forge, never gated
+  const p3 = await h.start();
+  const old = h.plan(p3.swarmId);
+  delete old.stage; delete old.council;
+  writePlan(h.appHome, p3.swarmId, old);
+  await h.srv.callTool('swarm_add', { swarm_id: p3.swarmId, name: 'wr', provider: 'claude', workspace: 'split', brief: 'build' });
+  assert.equal(h.plan(p3.swarmId).stage, undefined);
+  await assert.rejects(h.srv.callTool('swarm_propose', { swarm_id: p3.swarmId }), /already/);
+  // re-planning keeps the stage
+  await h.start({ swarm_id: p.swarmId });
+  assert.equal(h.plan(p.swarmId).stage, 'summons');
+});
+
+test('before approval only reviewers spawn; the first one moves summons to archive', async () => {
+  const h = await setup();
+  const { swarmId } = await h.start();
+  await assert.rejects(
+    h.srv.callTool('swarm_add', { swarm_id: swarmId, name: 'wr', provider: 'claude', workspace: 'worktree', brief: 'build' }),
+    /workspace: "reviewer"/,
+  );
+  await assert.rejects(h.srv.callTool('swarm_add', { swarm_id: swarmId, name: 'wr', provider: 'claude', workspace: 'split', brief: 'b' }), /approv/i);
+  assert.deepEqual(Object.keys(readPlan(h.appHome, swarmId).tasks ?? {}), []);
+  await h.reviewer(swarmId);
+  assert.equal(h.plan(swarmId).stage, 'archive');
+});
+
+test('swarm_propose runs the plan check and moves archive to council', async () => {
+  const h = await setup();
+  const { swarmId } = await h.start();
+  await h.reviewer(swarmId);
+  // generated plan.md is not a real plan
+  const gen = await h.start({ swarm_id: swarmId, plan_file: '' });
+  const bad = await h.srv.callTool('swarm_propose', { swarm_id: swarmId });
+  assert.equal(bad.ok, false);
+  assert.match(bad.failures.join('\n'), /plan_file/);
+  assert.equal(h.plan(swarmId).stage, 'archive');
+  void gen;
+  fs.writeFileSync(h.planFile, `${step(1, 'a', 'x', 'src/', 'ok')}${step(2, 'b', 'y', 'src/ui/', 'ok')}`);
+  await h.start({ swarm_id: swarmId, plan_file: h.planFile });
+  const overlap = await h.srv.callTool('swarm_propose', { swarm_id: swarmId });
+  assert.equal(overlap.ok, false);
+  assert.equal(h.plan(swarmId).stage, 'archive');
+  fs.writeFileSync(h.planFile, GOOD);
+  const ok = await h.srv.callTool('swarm_propose', { swarm_id: swarmId });
+  assert.equal(ok.ok, true);
+  const p = h.plan(swarmId);
+  assert.equal(p.stage, 'council');
+  assert.equal(p.council.state, 'awaiting_approval');
+  assert.ok(p.council.proposedAt > 0);
+});
+
+test('a researcher in council sends the quest back to archive, then propose again', async () => {
+  const h = await setup();
+  const { swarmId } = await h.start();
+  await h.reviewer(swarmId);
+  await h.srv.callTool('swarm_propose', { swarm_id: swarmId });
+  assert.equal(h.plan(swarmId).stage, 'council');
+  await h.reviewer(swarmId, 'rd2');
+  assert.equal(h.plan(swarmId).stage, 'archive');
+  assert.equal(h.plan(swarmId).council.state, 'drafting');
+  assert.equal((await h.srv.callTool('swarm_propose', { swarm_id: swarmId })).ok, true);
+  assert.equal(h.plan(swarmId).council.state, 'awaiting_approval');
+});
+
+test('swarm_approve: CLI only, only from awaiting_approval, once; wakes the coordinator', async () => {
+  const h = await setup();
+  assert.equal(h.srv.TOOLS.some((t) => t.name === 'swarm_approve'), false);
+  const { swarmId } = await h.start();
+  await assert.rejects(h.srv.callTool('swarm_approve', { swarm_id: swarmId }), /Unknown tool/);
+  await assert.rejects(h.srv.approve(swarmId), /not awaiting/i);
+  await h.reviewer(swarmId);
+  await assert.rejects(h.srv.approve(swarmId), /not awaiting/i);
+  await h.srv.callTool('swarm_propose', { swarm_id: swarmId });
+  const r = await h.srv.approve(swarmId);
+  assert.equal(r.stage, 'forge');
+  const p = h.plan(swarmId);
+  assert.equal(p.council.state, 'approved');
+  assert.ok(p.council.approvedAt > 0);
+  const post = readPosts(h.appHome, swarmId).at(-1);
+  assert.deepEqual(post.to, ['coordinator']);
+  assert.ok(h.sent.some((s) => s[0] === 't1' && /approved/i.test(s[1])));
+  await assert.rejects(h.srv.approve(swarmId), /not awaiting/i);
+  const w = await h.srv.callTool('swarm_add', { swarm_id: swarmId, name: 'wr', provider: 'claude', workspace: 'split', brief: 'build' });
+  assert.equal(w.name, 'wr');
+});
+
+test('swarm_report moves forge to keep; a post from the person moves it back, approval kept', async () => {
+  const h = await setup();
+  const { swarmId } = await h.start();
+  await assert.rejects(h.srv.callTool('swarm_report', { swarm_id: swarmId, text: 'done' }), /forge/);
+  await h.reviewer(swarmId);
+  await h.srv.callTool('swarm_propose', { swarm_id: swarmId });
+  await h.srv.approve(swarmId);
+  const r = await h.srv.callTool('swarm_report', { swarm_id: swarmId, text: 'Built X. Proof: tests pass.' });
+  assert.equal(r.stage, 'keep');
+  assert.equal(h.plan(swarmId).stage, 'keep');
+  const rep = readPosts(h.appHome, swarmId).at(-1);
+  assert.equal(rep.kind, 'report');
+  assert.match(rep.text, /Proof/);
+  // the coordinator's own posts do not leave keep
+  await h.srv.callTool('swarm_post', { swarm_id: swarmId, from: 'coordinator', text: 'note', to: [] });
+  assert.equal(h.plan(swarmId).stage, 'keep');
+  await h.srv.callTool('swarm_post', { swarm_id: swarmId, from: 'coordinator', text: 'change the title', as_person: true });
+  assert.equal(h.plan(swarmId).stage, 'forge');
+  assert.equal(h.plan(swarmId).council.state, 'approved');
+  // old quest without a stage can report too
+  const q = await h.start({ approval: false });
+  assert.equal((await h.srv.callTool('swarm_report', { swarm_id: q.swarmId, text: 'r' })).stage, 'keep');
+});

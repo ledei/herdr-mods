@@ -269,3 +269,35 @@ test("item 8: Quest completed shows only in the chat that completed it; dot puls
     assert.ok(timers.after.length >= 1);
   } finally { hooks.deregister(); }
 });
+
+test("council: a plan awaiting approval shows in the coordinator chat with Approve plan, which runs the CLI approve (not call)", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    const waiting = { ...quest([]), awaitingApproval: true, canApprove: true, complete: false };
+    globalThis.__shared["swarm.quest"] = { [KEY]: waiting };
+    globalThis.__reply = { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+    let el = view.render(cx);
+    assert.match(textOf(el), /Council: plan awaiting approval \| Auth refactor \| Approve plan/);
+    const btn = byId(el, "qp-approve");
+    btn.handlers.click({}, cx);
+    btn.handlers.click({}, cx);
+    assert.match(textOf(view.render(cx)), /Approving…/);
+    await flush();
+    assert.equal(globalThis.__exec.length, 1, "no double press");
+    assert.deepEqual(globalThis.__exec[0], ["/h/bin/herdr-swarm", ["approve", "q1"], { timeout: 30000 }]);
+    // refused: first error line, button back
+    globalThis.__reply = { code: 1, stdout: JSON.stringify({ ok: false, error: "Council is not awaiting approval\nmore" }), stderr: "" };
+    byId(view.render(cx), "qp-approve").handlers.click({}, cx);
+    await flush();
+    el = view.render(cx);
+    assert.equal(textOf({ __node: byId(el, "qp-error") }), "Council is not awaiting approval");
+    assert.ok(byId(el, "qp-approve"));
+    // a worker chat or another chat sees the state but never the button
+    globalThis.__shared["swarm.quest"] = { [KEY]: { ...waiting, canApprove: false } };
+    el = view.render(cx);
+    assert.match(textOf(el), /Council: plan awaiting approval/);
+    assert.equal(byId(el, "qp-approve"), null);
+    view.approve({ ...waiting, canApprove: false }, cx);
+    assert.equal(globalThis.__exec.length, 2, "approve() itself refuses without canApprove");
+  } finally { hooks.deregister(); }
+});

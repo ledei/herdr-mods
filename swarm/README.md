@@ -26,6 +26,15 @@ This installs:
 7. `swarm_switch`: switches a worker, group, or `"all"` (with optional `only_provider`) onto another provider/model in-place via `herdr-chat-host op switch_provider`, preserving the terminal tab, git worktree, bypass permissions, and redacted conversation checkpoint.
 8. `swarm_kill`: refuses to discard uncommitted edits or unmerged commits unless `force: true`, then closes `hc` terminals and removes merged worktrees.
 
+## Approval gate
+
+`plan.json` carries `stage` (`summons`, `archive`, `council`, `forge`, `keep`) and `council` (`{state: drafting | awaiting_approval | approved, proposedAt, approvedAt}`). A plan with no `stage` is a running quest and counts as `forge`: it is never gated. `swarm_plan` with `approval: false` starts in `forge` too.
+
+- `swarm_plan` starts in `summons`. Before approval `swarm_add` only takes `workspace: "reviewer"` (researchers, reviewers, verifiers); the first one moves the quest to `archive`. A researcher spawned at `council` moves it back to `archive` and the Council to `drafting`.
+- `swarm_propose` runs the plan check on `plan_file` and, if it passes, moves to `council` / `awaiting_approval`. The file must be a real plan (not the generated `plan.md`) with steps written as `### Step N: name` and the lines `owner:`, `owns:` (comma separated paths), `done:` and optionally `after:` (a step number, owner or title). Steps whose `owns` overlap need an `after` between them. More than 5 independent steps is reported as a warning for the Council to ask about. Failures come back as `{ok: false, failures}` and change nothing.
+- `herdr-swarm approve <swarm_id>` (CLI only, never an MCP tool; the Quest panel runs it) refuses unless the Council is `awaiting_approval`, then sets `approved`, `stage: forge` and posts `@coordinator`.
+- `swarm_report` (coordinator, only in `forge`) posts the report and moves to `keep`. A `swarm_post` with `as_person: true` (set by the Quest panel, never by agents) at `keep` moves back to `forge`; the approval stays.
+
 ## CLI Usage
 
 ```sh
