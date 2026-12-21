@@ -5,7 +5,7 @@ import { devlog } from "./devlog.js";
 import { h_flex, v_flex, InputState, Input, ScrollHandle, Popover } from "gpui-base";
 import {
   agents, appHome, checking, closeOverlay, exec, focused, nextCommand,
-  notify, openOverlay, readTextFile, run, shared, spaces, terminals, theme, writeTextFile,
+  notify, openOverlay, readTextFile, run, shared, spaces, terminals, theme, watchFolder, writeTextFile,
 } from "herdr";
 import {
   STAGE_W, STAGE_H, buildStudioViewState, providerMeta,
@@ -16,6 +16,9 @@ import { stepActors, poseOf, spritePath, spriteRect, startErrand, lookAtViewer, 
 const log = devlog("swarm");
 const LOADED = new Date().toISOString(); // module code runs once per source version: a new value means a reload
 const POLL_MS = 1800;
+// Board changes arrive through a folder watch; the poll only refreshes when nothing has for this long.
+const STALE_MS = 5000;
+const WATCH_COALESCE_MS = 300;
 const WALK_MS = 50;
 
 function hexAlpha(hex, a) {
@@ -205,6 +208,7 @@ export default class SwarmStudio extends View {
     const now = Date.now();
     const dt = Math.min(0.5, (now - this.lastWalk) / 1000);
     this.lastWalk = now;
+    if (this.dirty) this.kick(cx);
     if (this.viewMode !== "studio" || !this.snapshot || checking()) return;
     const st = this.walkSnap === this.snapshot ? this.walkSt : buildStudioViewState(this.snapshot, this.uiOpts());
     this.walkSnap = this.snapshot;
@@ -276,7 +280,43 @@ export default class SwarmStudio extends View {
       this.refresh(cx);
       return;
     }
+    if (Date.now() - (this.lastRefreshAt || 0) >= STALE_MS) this.refresh(cx);
+  }
+
+  /** Watches the selected swarm's data folder: board, members and plan changes refresh the panel at once. */
+  watchSwarm(swarmId, cx) {
+    if (checking() || swarmId === this.watchFor) return;
+    this.stopWatch();
+    this.watchFor = swarmId;
+    if (!swarmId) return;
+    const dir = `${appHome()}/data/herdr-swarm/${swarmId}`;
+    cx.spawn(async (cx) => {
+      while (this.watchFor === swarmId) {
+        const w = watchFolder(dir);
+        this.watch = w;
+        try { await w; } catch { return; }
+        if (this.watchFor !== swarmId) return;
+        this.kick(cx);
+      }
+    });
+  }
+
+  stopWatch() {
+    this.watchFor = null;
+    const w = this.watch;
+    this.watch = null;
+    try { w?.cancel?.(); } catch {}
+  }
+
+  /** At most one refresh per WATCH_COALESCE_MS; a change during a poll or inside the window is picked up after it. */
+  kick(cx) {
+    if (this.polling || Date.now() - (this.lastRefreshAt || 0) < WATCH_COALESCE_MS) { this.dirty = true; return; }
+    this.dirty = false;
     this.refresh(cx);
+  }
+
+  async close() {
+    this.stopWatch();
   }
 
   /** The chat this panel is beside: every terminal in the focused tab, and the folder it works in. */
@@ -325,6 +365,7 @@ export default class SwarmStudio extends View {
       this.feedKey = "";
     }
     this.polling = true;
+    this.lastRefreshAt = Date.now();
     const args = ["studio", this.selectedSwarmId || "-", c.cwd || "-", c.terminal || "-"];
     cx.spawn(async (cx) => {
       try {
@@ -334,6 +375,7 @@ export default class SwarmStudio extends View {
           this.snapshot = parsed;
           this.followFeed();
           this.syncHallFile(parsed?.selected?.swarmId, cx);
+          this.watchSwarm(parsed?.selected?.swarmId || null, cx);
 
           this.lastError = null;
         } else if (res.stderr) {
@@ -345,6 +387,7 @@ export default class SwarmStudio extends View {
         this.lastError = msg;
       } finally {
         this.polling = false;
+        this.lastRefreshAt = Date.now();
         cx.notify();
       }
     });

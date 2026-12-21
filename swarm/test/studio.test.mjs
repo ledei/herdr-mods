@@ -244,7 +244,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     export const appHome = () => "/tmp/herdr-test-home";
     export const checking = () => false;
     export const closeOverlay = () => {};
-    export const exec = async (cmd, args) => { globalThis.__testExecCalls.push([cmd, args]); return { code: 0, stdout: '{"ok":true}', stderr: "" }; };
+    export const exec = async (cmd, args) => { globalThis.__testExecCalls.push([cmd, args]); return { code: 0, stdout: globalThis.__testReply || '{"ok":true}', stderr: "" }; };
     export const focused = () => ({ terminal: "t1", tab: "tb1" });
     export const agents = () => [{ address: "t1", tab: "tb1" }];
     export const nextCommand = () => null;
@@ -257,8 +257,16 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     export const spaces = () => [{ id: "s1", active: true, folder: "/tmp/repo" }];
     export const terminals = () => [{ address: "t2", labels: { "herdr-chat.chat": "c-2", "herdr-chat.provider": "codex" } }];
     export const theme = () => globalThis.__testTheme;
+    export const watchFolder = (dir) => {
+      const w = { dir, cancelled: false };
+      const p = new Promise((res) => { w.fire = () => res([dir + "/board.jsonl"]); w.cancel = () => { w.cancelled = true; res([]); }; });
+      p.cancel = () => w.cancel();
+      globalThis.__testWatches.push(w);
+      return p;
+    };
   `;
 
+  globalThis.__testWatches = [];
   globalThis.__testMakeEl = makeEl;
   globalThis.__testExecCalls = execCalls;
   globalThis.__testOverlays = openOverlays;
@@ -291,6 +299,52 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     // Reset counters after init's initial refresh
     notifyCount = 0;
     spawnCount = 0;
+
+    // A board change refreshes at once; switching swarm cancels the old watch and starts a new one.
+    {
+      const savedSnapshot = view.snapshot;
+      const flush = () => new Promise((r) => setImmediate(r));
+      globalThis.__testReply = JSON.stringify({ ok: true, swarms: [], selected: { swarmId: "s-a", source: "herdr-swarm", members: {}, posts: [] } });
+      await flush(); // let init's first refresh settle
+      view.watchSwarm("s-a", cx);
+      assert.equal(globalThis.__testWatches.length, 1);
+      assert.equal(globalThis.__testWatches[0].dir, "/tmp/herdr-test-home/data/herdr-swarm/s-a");
+      view.watchSwarm("s-a", cx);
+      assert.equal(globalThis.__testWatches.length, 1, "same swarm keeps its watch");
+      view.polling = false;
+      view.lastRefreshAt = 0;
+      const before = globalThis.__testExecCalls.length;
+      globalThis.__testWatches[0].fire();
+      await flush();
+      assert.equal(globalThis.__testExecCalls.length, before + 1, "a change triggers one refresh");
+      await flush();
+      assert.equal(globalThis.__testWatches.length, 2, "the watch is re-armed after a change");
+      // A burst inside the coalesce window waits instead of refreshing again.
+      view.polling = false;
+      view.lastRefreshAt = Date.now();
+      globalThis.__testWatches[1].fire();
+      await flush();
+      assert.equal(globalThis.__testExecCalls.length, before + 1, "burst is coalesced");
+      assert.equal(view.dirty, true);
+      globalThis.__testReply = JSON.stringify({ ok: true, swarms: [], selected: { swarmId: "s-b", source: "herdr-swarm", members: {}, posts: [] } });
+      const W = globalThis.__testWatches;
+      const armed = W[W.length - 1];
+      view.watchSwarm("s-b", cx);
+      assert.equal(armed.cancelled, true, "old watch cancelled on switch");
+      assert.equal(W.length, W.indexOf(armed) + 2, "a new watch starts");
+      const fresh = W[W.length - 1];
+      assert.ok(fresh.dir.endsWith("/s-b"));
+      assert.equal(fresh.cancelled, false);
+      await flush();
+      assert.equal(W[W.length - 1], fresh, "the cancelled loop does not re-arm");
+      await view.close();
+      assert.equal(fresh.cancelled, true, "close cancels the watch");
+      view.dirty = false;
+      delete globalThis.__testReply;
+      view.snapshot = savedSnapshot;
+      notifyCount = 0;
+      spawnCount = 0;
+    }
 
     // Empty render (bare dark theme)
     renderedIds.clear();
