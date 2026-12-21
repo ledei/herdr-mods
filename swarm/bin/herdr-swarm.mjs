@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import net from 'node:net';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_FAILOVER_ORDER,
@@ -93,6 +93,7 @@ export function createServer({
   platform = process.platform,
   watchdogMs = 180_000,
   earlyPassMs = [25_000, 60_000],
+  hostCommandRe = /herdr-chat/,
   now = () => Date.now(),
 } = {}) {
   const switching = new Set(); // 'swarm/member' keys with a switch in flight
@@ -330,14 +331,28 @@ export function createServer({
     return out;
   }
 
+  // A chat host is a process of ours whose command line says herdr-chat. EPERM means another user's process: dead for us.
+  // One ps call per pid, cached a few seconds (a watchdog tick).
+  const hostPidCache = new Map();
+  const noSessionFile = new Set();
   const pidAlive = (pid) => {
     if (!Number.isInteger(pid) || pid <= 0) return false;
-    try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
+    const hit = hostPidCache.get(pid);
+    if (hit && Date.now() - hit.at < 5000) return hit.ok;
+    let ok = false;
+    try {
+      process.kill(pid, 0);
+      const ps = spawnSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8', timeout: 3000 });
+      ok = ps.status === 0 && hostCommandRe.test(ps.stdout || '');
+    } catch {}
+    hostPidCache.set(pid, { at: Date.now(), ok });
+    return ok;
   };
   const isLiveTerm = (t) => Boolean(t) && (t.state === undefined || t.state === 'live');
   // A registry entry names a terminal only while its host process lives or that live terminal sits in the chat's folder:
   // terminal addresses are reused, so an old entry must never claim a stranger's terminal.
-  const trustedReg = (r, live) => pidAlive(r.pid) || Boolean(live?.[r.terminal]?.cwd && r.cwd && live[r.terminal].cwd === r.cwd);
+  // Registries that recorded no pid fall back to the folder match; one with a pid stands or falls with that process.
+  const trustedReg = (r, live) => (r.pid ? pidAlive(r.pid) : Boolean(live?.[r.terminal]?.cwd && r.cwd && live[r.terminal].cwd === r.cwd));
 
   // chatId/sessionFile of the chat hosted on `terminal` (or named `chatId`): newest trusted entry, live ones first.
   // {} when the registry has no match. `live` is the hc ls map when the caller has one.
@@ -347,6 +362,26 @@ export function createServer({
       .sort((a, b) => (isLiveTerm(live?.[b.terminal]) - isLiveTerm(live?.[a.terminal])) || b.startedAt - a.startedAt);
     const hit = hits[0];
     return hit ? { chatId: hit.chatId, ...(hit.sessionFile ? { sessionFile: hit.sessionFile } : {}) } : {};
+  }
+
+  // Writes only what this process changed between `before` (a snapshot taken when it read members.json) and `after`
+  // into a fresh members.json, so patches other processes made during our awaits survive. New members are inserted.
+  function commitMembersDiff(swarmId, before, after) {
+    const fresh = readMembers(appHome, swarmId);
+    if (!fresh) return;
+    const apply = (dst, was, now2) => {
+      for (const k of new Set([...Object.keys(was ?? {}), ...Object.keys(now2 ?? {})])) {
+        if (JSON.stringify(was?.[k]) === JSON.stringify(now2?.[k])) continue;
+        if (now2?.[k] === undefined) delete dst[k]; else dst[k] = now2[k];
+      }
+    };
+    if (after.coordinator) { fresh.coordinator ??= {}; apply(fresh.coordinator, before.coordinator, after.coordinator); }
+    fresh.members ??= {};
+    for (const [n, rec] of Object.entries(after.members ?? {})) {
+      if (!before.members?.[n] || !fresh.members[n]) fresh.members[n] = rec;
+      else apply(fresh.members[n], before.members[n], rec);
+    }
+    writeMembers(appHome, swarmId, fresh);
   }
 
   // Patches only the named fields of one record in a fresh members.json (never a stale whole copy), mirrors them into the
@@ -374,12 +409,15 @@ export function createServer({
     if (!terminals.length) return { terminal: rec.terminal ?? null, verified: false, unresolved: !rec.terminal };
     const live = liveMapFrom(terminals);
     if (rec.terminal && isLiveTerm(live[rec.terminal])) {
-      if (!rec.sessionFile || !rec.chatId) {
+      const noSf = `${swarmId}/${who}/${rec.chatId}`;
+      if ((!rec.sessionFile || !rec.chatId) && !noSessionFile.has(noSf)) {
         const id = chatIdentity({ terminal: rec.terminal, chatId: rec.chatId ?? null, live });
         const fields = {};
         if (!rec.chatId && id.chatId) fields.chatId = id.chatId;
         if (!rec.sessionFile && id.sessionFile) fields.sessionFile = id.sessionFile;
         if (Object.keys(fields).length) patchRecord(swarmId, who, fields, rec);
+        // A chat whose registry entry has no sessionFile (agy, pi) will not grow one: stop rescanning for it.
+        else if (rec.chatId && !rec.sessionFile) noSessionFile.add(noSf);
       }
       return { terminal: rec.terminal, verified: true };
     }
@@ -777,6 +815,7 @@ export function createServer({
     if (!plan || !membersData) {
       throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`);
     }
+    const membersBefore = structuredClone(membersData);
     const fallbackProviders = validateProviderList(args.fallback_providers, 'fallback_providers');
     let provider = String(args.provider ?? 'auto').trim() || 'auto';
     if (provider === 'auto') {
@@ -1016,11 +1055,13 @@ export function createServer({
     if (membersData.coordinator?.terminal && !membersData.coordinator.sessionFile) {
       Object.assign(membersData.coordinator, chatIdentity({ terminal: membersData.coordinator.terminal }));
     }
-    writeMembers(appHome, swarmId, membersData);
+    commitMembersDiff(swarmId, membersBefore, membersData);
 
-    plan.tasks = { ...(plan.tasks ?? {}), [name]: String(args.brief).slice(0, 140) };
-    plan.updatedAt = ts;
-    writePlan(appHome, swarmId, plan);
+    // The plan too may have changed during the spawn: patch this task into a fresh copy.
+    const freshPlan = readPlan(appHome, swarmId) ?? plan;
+    freshPlan.tasks = { ...(freshPlan.tasks ?? {}), [name]: String(args.brief).slice(0, 140) };
+    freshPlan.updatedAt = ts;
+    writePlan(appHome, swarmId, freshPlan);
 
     touchWatchdog(swarmId);
     if (!setupFailure) {
@@ -1253,6 +1294,7 @@ export function createServer({
       throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`);
     }
 
+    const membersBefore = structuredClone(membersData);
     const unfiltered = resolveSwitchTargets(membersData.members, targetArg, null);
     if (targetArg !== 'all' && unfiltered.length === 0) {
       throw new Error(`Unknown or inactive worker "@${targetArg}" in swarm "${swarmId}"`);
@@ -1404,7 +1446,7 @@ export function createServer({
     }
 
     if (switched.length) {
-      writeMembers(appHome, swarmId, membersData);
+      commitMembersDiff(swarmId, membersBefore, membersData);
       plan.updatedAt = now();
       writePlan(appHome, swarmId, plan);
     }
@@ -1422,6 +1464,7 @@ export function createServer({
       throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`);
     }
 
+    const membersBefore = structuredClone(membersData);
     const targets =
       targetArg === 'all'
         ? Object.keys(membersData.members ?? {}).filter((n) => membersData.members[n]?.status !== 'killed')
@@ -1511,7 +1554,7 @@ export function createServer({
       killed.push({ name, terminal: m.terminal, branch: m.branch ?? null });
     }
 
-    writeMembers(appHome, swarmId, membersData);
+    commitMembersDiff(swarmId, membersBefore, membersData);
     plan.updatedAt = now();
     writePlan(appHome, swarmId, plan);
 

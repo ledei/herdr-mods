@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createServer } from '../bin/herdr-swarm.mjs';
-import { readMembers, readPosts, writeMembers } from '../lib/store.mjs';
+import { readMembers, readPlan, readPosts, writeMembers } from '../lib/store.mjs';
 
 // A fake hc with a settable live set, a temp herdr-chat registry and a recorded send log.
 function setup() {
@@ -23,7 +23,7 @@ function setup() {
     if (args[0] === 'send') { sends.push(args[1]); return { code: live.has(args[1]) ? 0 : 1, stdout: '', stderr: live.has(args[1]) ? '' : 'no such terminal' }; }
     return { code: 0, stdout: '', stderr: '' };
   };
-  const mk = (term) => createServer({ appHome, exec, watchdogMs: 0, env: { HC_TERMINAL_ID: term, HOME: appHome } });
+  const mk = (term) => createServer({ appHome, exec, watchdogMs: 0, hostCommandRe: /node/, env: { HC_TERMINAL_ID: term, HOME: appHome } });
   return { appHome, live, sends, cwds, reg, mk };
 }
 
@@ -143,7 +143,7 @@ test('verified path backfills a missing identity once, newest entry for a reused
   assert.equal(readPosts(t.appHome, plan.swarmId).some((p) => p.kind === 'system'), false);
 });
 
-test('dead-pid registry is ignored unless the live cwd matches', async () => {
+test('registry trust: dead pid and pid-with-cwd-match are rejected, pid-less entries use the folder', async () => {
   const t = setup();
   t.live.add('t1');
   t.reg('c-aaaa1111', 't1', '/s/coord.jsonl');
@@ -151,14 +151,82 @@ test('dead-pid registry is ignored unless the live cwd matches', async () => {
   mkMembers(t, plan.swarmId, { w: worker({ terminal: 't2', chatId: null }) });
   t.live.add('t2');
   t.reg('c-stale000', 't2', '/s/stranger.jsonl', 3, { pid: DEAD_PID, cwd: '/elsewhere' });
-  t.cwds.t2 = '/w2';
+  t.cwds.t2 = '/elsewhere'; // cwd matches, but a pid is recorded and dead: never trusted
   const srv = t.mk('t1');
-  await srv.callTool('swarm_post', { swarm_id: plan.swarmId, from: 'coordinator', text: 'x', to: ['w'] });
+  await srv.callTool('swarm_post', { swarm_id: plan.swarmId, from: 'x', text: 'x', to: ['w'] });
   assert.equal(readMembers(t.appHome, plan.swarmId).members.w.sessionFile, undefined);
-  // Same entry with a matching live cwd is trusted again.
-  t.cwds.t2 = '/elsewhere';
-  await srv.callTool('swarm_post', { swarm_id: plan.swarmId, from: 'coordinator', text: 'y', to: ['w'] });
+  // The same entry without a pid falls back to the folder match.
+  t.reg('c-stale000', 't2', '/s/stranger.jsonl', 3, { pid: null, cwd: '/elsewhere' });
+  await srv.callTool('swarm_post', { swarm_id: plan.swarmId, from: 'x', text: 'y', to: ['w'] });
   assert.equal(readMembers(t.appHome, plan.swarmId).members.w.sessionFile, '/s/stranger.jsonl');
+});
+
+test('EPERM pid and a live pid that is not a herdr-chat host are not trusted', async () => {
+  for (const [pid, re] of [[1, /./], [process.pid, /herdr-chat/]]) {
+    const t = setup();
+    t.live.add('t1'); t.live.add('t2');
+    t.reg('c-aaaa1111', 't1', '/s/coord.jsonl');
+    const plan = await t.mk('t1').callTool('swarm_plan', { title: 'Q' });
+    mkMembers(t, plan.swarmId, { w: worker({ terminal: 't2', chatId: null }) });
+    t.reg('c-recyc000', 't2', '/s/x.jsonl', 3, { pid, cwd: '/nowhere' });
+    const srv = createServer({ appHome: t.appHome, exec: async (f, a) => (a[0] === 'ls' ? { code: 0, stdout: JSON.stringify({ terminals: [{ address: 't1', state: 'live' }, { address: 't2', state: 'live' }] }), stderr: '' } : { code: 0, stdout: '', stderr: '' }), watchdogMs: 0, hostCommandRe: re, env: { HC_TERMINAL_ID: 't1' } });
+    await srv.callTool('swarm_post', { swarm_id: plan.swarmId, from: 'x', text: 'x', to: ['w'] });
+    assert.equal(readMembers(t.appHome, plan.swarmId).members.w.sessionFile, undefined, `pid ${pid}`);
+  }
+});
+
+test('swarm_add keeps concurrent patches and both records of two simultaneous adds', async () => {
+  const t = setup();
+  const bin = path.join(t.appHome, 'stub');
+  fs.writeFileSync(bin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  t.live.add('t1');
+  t.reg('c-aaaa1111', 't1', '/s/coord.jsonl');
+  let n = 20;
+  let plan;
+  const base = async (file, args) => {
+    if (file === 'which') return { code: 0, stdout: `/bin/${args[0]}\n`, stderr: '' };
+    if (file === 'memory_pressure') return { code: 0, stdout: 'System-wide memory free percentage: 65%\n', stderr: '' };
+    if (file !== 'hc') return { code: 0, stdout: '{}', stderr: '' };
+    if (args[0] === 'run') {
+      const addr = `t${++n}`;
+      t.live.add(addr);
+      await new Promise((r) => setTimeout(r, 80));
+      // Another process patches members.json while this spawn is in flight.
+      const md = readMembers(t.appHome, plan.swarmId);
+      md.coordinator.lastReadSeq = 77;
+      writeMembers(t.appHome, plan.swarmId, md);
+      return { code: 0, stdout: JSON.stringify({ address: addr }), stderr: '' };
+    }
+    if (args[0] === 'get') return { code: 0, stdout: JSON.stringify({ labels: { 'herdr-chat.chat': `c-${args[1]}` } }), stderr: '' };
+    if (args[0] === 'ls') return { code: 0, stdout: JSON.stringify({ terminals: [...t.live].map((address) => ({ address, state: 'live' })) }), stderr: '' };
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const srv = createServer({ appHome: t.appHome, exec: base, watchdogMs: 0, earlyPassMs: [], hostCommandRe: /node/, env: { HC_TERMINAL_ID: 't1', HERDR_CHAT_SUBAGENT: bin, HERDR_CHAT_HOST: bin } });
+  plan = await srv.callTool('swarm_plan', { title: 'Q' });
+  await Promise.all(['a1', 'a2'].map((name) => srv.callTool('swarm_add', { swarm_id: plan.swarmId, name, provider: 'claude', workspace: 'reviewer', brief: `b ${name}` })));
+  const md = readMembers(t.appHome, plan.swarmId);
+  assert.deepEqual(Object.keys(md.members).sort(), ['a1', 'a2']);
+  assert.equal(md.coordinator.lastReadSeq, 77);
+  assert.deepEqual(Object.keys(readPlan(t.appHome, plan.swarmId).tasks).sort(), ['a1', 'a2']);
+});
+
+test('a chat whose registry has no sessionFile is not rescanned', async () => {
+  const t = setup();
+  t.live.add('t1'); t.live.add('t2');
+  t.reg('c-aaaa1111', 't1', '/s/coord.jsonl');
+  t.reg('c-nosf0000', 't2', undefined);
+  const plan = await t.mk('t1').callTool('swarm_plan', { title: 'Q' });
+  mkMembers(t, plan.swarmId, { w: worker({ terminal: 't2', chatId: 'c-nosf0000' }) });
+  const srv = t.mk('t1');
+  let reads = 0;
+  const orig = fs.readdirSync;
+  fs.readdirSync = (...a) => { if (String(a[0]).endsWith('chats')) reads++; return orig(...a); };
+  try {
+    await srv.callTool('swarm_post', { swarm_id: plan.swarmId, from: 'x', text: '1', to: ['w'] });
+    const first = reads;
+    await srv.callTool('swarm_post', { swarm_id: plan.swarmId, from: 'x', text: '2', to: ['w'] });
+    assert.equal(reads, first);
+  } finally { fs.readdirSync = orig; }
 });
 
 test('a concurrent members.json change is not lost and a duplicate move is not posted', async () => {
