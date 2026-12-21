@@ -607,6 +607,15 @@ test("plan progress: done post, killed after done, merged PR; tasks as a map", (
   assert.equal(deriveProgress(sel2, assignBays(sel2).workers).steps[0].status, "done");
 });
 
+test("plan progress: an idle reviewer with a review post is done; a working one is not", () => {
+  const posts = [{ seq: 1, from: "rev", kind: "review", text: "ok-to-merge", ts: 1 }];
+  const mk = (live) => ({ plan: { tasks: [{ title: "Review", owner: "rev" }] }, posts, members: { rev: { role: "reviewer", status: "active", live: { status: live, state: "live" } } } });
+  const idle = mk("idle");
+  assert.equal(deriveProgress(idle, assignBays(idle).workers).steps[0].status, "done");
+  const busy = mk("working");
+  assert.equal(deriveProgress(busy, assignBays(busy).workers).steps[0].status, "working");
+});
+
 test("proof link parses PR URL and head sha; codex null model shows default", () => {
   const posts = [{ from: "w", text: "PR https://github.com/o/r/pull/12 head: 0123456789abcdef" }, { from: "w", text: "sha: deadbeef1" }];
   assert.deepEqual(proofOf(posts, "w"), { pr: "https://github.com/o/r/pull/12", sha: "deadbee", merged: false });

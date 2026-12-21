@@ -301,6 +301,9 @@ export function deriveProgress(selected, workerNodes = []) {
       ? Object.entries(rawTasks).map(([id, t]) => (t && typeof t === "object" ? { id, _key: true, ...t } : { id, _key: true, title: String(t) }))
       : [];
   const posts = Array.isArray(selected?.posts) ? selected.posts : [];
+  // A reviewer or verifier reports with kind "review" and never posts "done": once idle after a review, its step is finished.
+  const reviewedAndIdle = (member, name) => Boolean(member) && /^(reviewer|verifier)$/i.test(String(member.role || "")) && member.status !== "working"
+    && posts.some((p) => p?.from === name && p.kind === "review");
   const finished = (name) => hasDonePost(posts, name) || Boolean(proofOf(posts, name)?.merged);
   let steps;
   if (tasks.length) {
@@ -315,7 +318,7 @@ export function deriveProgress(selected, workerNodes = []) {
       if (!t.status && ownerName) {
         if (member && (member.status === "rate_limited" || member.status === "blocked")) status = "blocked";
         else if (member && member.status === "working" && !finished(ownerName)) status = "working";
-        else if (finished(ownerName)) status = "done";
+        else if (finished(ownerName) || reviewedAndIdle(member, ownerName)) status = "done";
       }
       return {
         id: t.id || `step-${i}`,
