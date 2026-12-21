@@ -106,6 +106,7 @@ export default class SwarmStudio extends View {
     this.composerTarget = "all";
     this.confirmKill = null;
     this.busyAction = null;
+    this.approveError = null;
     this.lastError = null;
     this.widthPt = STAGE_W;
     this.polling = false;
@@ -206,7 +207,7 @@ export default class SwarmStudio extends View {
     }
     if (this.hallSnap !== this.snapshot || !this.hallRooms) {
       this.hallSnap = this.snapshot;
-      this.hallRooms = assignRooms(st.allNodes, this.hallMemo, { boardEmpty: !this.snapshot?.selected?.posts?.length });
+      this.hallRooms = assignRooms(st.allNodes, this.hallMemo, { boardEmpty: !this.snapshot?.selected?.posts?.length, stage: st.readOnly ? null : this.snapshot?.selected?.plan?.stage || null, awaitingApproval: st.awaitingApproval });
     }
     const key = `${this.hallMemo.built.join(",")}|${Math.round(this.widthPt)}|${Math.round(this.heightPt || 0)}`;
     if (key !== this.hallFitKey) {
@@ -531,7 +532,7 @@ export default class SwarmStudio extends View {
     this.runSwarmArgs(["call", tool, JSON.stringify(payload)], label, cx, onDone);
   }
 
-  runSwarmArgs(args, label, cx, onDone = null) {
+  runSwarmArgs(args, label, cx, onDone = null, onFail = null) {
     if (this.busyAction || checking()) return;
     this.busyAction = label;
     cx.notify();
@@ -544,6 +545,7 @@ export default class SwarmStudio extends View {
           const msg = parsed?.error || res.stderr?.trim() || `exit ${res.code}`;
           notify({ title: `Quest: ${label} failed`, body: msg, level: "warning" });
           this.lastError = msg;
+          if (onFail) onFail(msg);
         } else {
           this.lastError = null;
           if (onDone) onDone(parsed?.data ?? parsed);
@@ -612,7 +614,7 @@ export default class SwarmStudio extends View {
     const text = `${prefix}${raw}`;
     this.composerInput.set_value("");
     if (st.readOnly) this.runSwarmArgs(["post-native", st.swarmId, text], "Post", cx);
-    else this.runSwarmCall("swarm_post", { swarm_id: st.swarmId, from: "coordinator", text }, "Post", cx);
+    else this.runSwarmCall("swarm_post", { swarm_id: st.swarmId, from: "coordinator", text, as_person: true }, "Post", cx);
   }
 
   submitSpawn(cx) {
@@ -813,6 +815,30 @@ export default class SwarmStudio extends View {
         .trigger(label).content(menu));
   }
 
+  /** Approval is CLI only: `herdr-swarm approve <id>` (not `call`). One press at a time (busyAction), the error stays in the banner. */
+  approvePlan(st, cx) {
+    if (this.busyAction || !st.awaitingApproval) return;
+    this.approveError = null;
+    this.runSwarmArgs(["approve", st.swarmId], "Approve plan", cx, () => notify({ title: "Plan approved", body: "The coordinator is starting the writers.", level: "success" }),
+      (msg) => { this.approveError = String(msg).split("\n")[0]; });
+  }
+
+  /** The plan waits at the Council: approve here, ask for changes in the message box. Shown in the Studio and the Plan tab. */
+  renderApprovalBanner(st, p) {
+    if (!st.awaitingApproval) { this.approveError = null; return null; }
+    const busy = this.busyAction === "Approve plan";
+    const c = "#f5b86a";
+    return v_flex().id("plan-approval").w_full().flex_none().px(10).py(7).gap(4)
+      .bg(hexAlpha(c, 0.1)).border_b(1).border_color(hexAlpha(c, 0.4))
+      .child(h_flex().w_full().gap(8).items_center()
+        .child(div().w(6).h(6).rounded_full().flex_none().bg(c))
+        .child(v_flex().flex_1().min_w(0).gap(1)
+          .child(div().text_size(12).font_semibold().text_color(p.fg).child("Plan ready for your approval"))
+          .child(div().text_size(11).text_color(p.muted).child("Want something changed? Write it in the message box below and the Council will revise the plan.")))
+        .child(this.pill("approve-run", busy ? "Approving…" : "Approve and run", !busy, p, (cx) => this.approvePlan(st, cx), { color: "#34d399" })))
+      .when(Boolean(this.approveError), (el) => el.child(div().id("approve-error").text_size(11).text_color("#f87171").child(this.approveError)));
+  }
+
   renderAlert(st, p) {
     if (!st.alert && !this.lastError) return null;
     const isErr = Boolean(!st.alert && this.lastError);
@@ -902,7 +928,7 @@ export default class SwarmStudio extends View {
         .child(div().flex_none().font_semibold().text_color("#e6e8ee").child(title))
         .when(artW >= 170, (el) => el.child(div().min_w(0).truncate().text_color("#8892a8").child(sub)))
         .when(hall.needs.has(id), (el) => el.child(div().flex_none().px(6).rounded_full().bg(hexAlpha("#f5b86a", 0.14))
-          .border_1().border_color(hexAlpha("#f5b86a", 0.55)).text_size(9.5).font_semibold().text_color("#f5b86a").child("needs you")))
+          .border_1().border_color(hexAlpha("#f5b86a", 0.55)).text_size(9.5).font_semibold().text_color("#f5b86a").child(id === "council" && hall.planReady ? "plan ready, needs you" : "needs you")))
         .child(div().flex_1())
         .child(div().flex_none().text_color("#8892a8").child(count));
       return div().id(`hall-card-${id}`).absolute().left(px(c.x)).top(px(c.y)).w(artW).h(HEAD_PT + artH)
@@ -1470,6 +1496,7 @@ export default class SwarmStudio extends View {
     const p = this.palette(t);
     const st = buildStudioViewState(this.snapshot, this.uiOpts());
     const alert = this.renderAlert(st, p);
+    const approval = !st.empty ? this.renderApprovalBanner(st, p) : null;
     const spawnDrawer = !st.empty ? this.renderSpawnDrawer(st, p) : null;
     const composer = !st.empty ? this.renderComposer(st, p) : null;
 
@@ -1483,6 +1510,7 @@ export default class SwarmStudio extends View {
       })
       .child(this.renderHeader(st, p))
       .children(alert ? [alert] : [])
+      .children(approval ? [approval] : [])
       .when(st.empty, (el) => el.child(this.renderEmpty(st, p)))
       .when(!st.empty, (el) => el
         .child(this.viewMode === "plan" ? this.renderPlanStage(st, p) : this.renderStudioStage(st, p))
