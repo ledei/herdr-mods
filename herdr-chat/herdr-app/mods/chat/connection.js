@@ -1,11 +1,13 @@
 import { appHome, hc, readTextFile, terminals } from "herdr";
 import { devlog } from "./devlog.js";
+import { flushGate } from "./flushgate.js";
 import { openLink } from "./transport.js";
 import { DEFAULT_PROVIDER, MOD, message } from "./util.js";
 
 // Dev log (devlog/README.md): off unless the flag file exists, buffered, one file for the whole mod. No timer here:
 // a chat runs once per open chat and the host allows 1024 tasks per mod.
 export const chatlog = devlog("herdr-chat");
+export const chatFlush = flushGate(chatlog);
 
 export const stateDir = () => `${appHome()}/data/herdr-chat`;
 export const registryPath = (chat) => `${stateDir()}/chats/${chat}.json`;
@@ -146,6 +148,7 @@ export class Connection {
   set(status, error, cx) {
     if (this.status === status && this.error === error) return;
     chatlog("connection", { chat: this.o.chat, from: this.status, to: status, error: error ?? null, connects: this.connects });
+    if (status === "failed" || status === "reconnecting" || status === "stopped" || error) chatFlush();
     this.status = status;
     this.error = error ?? null;
     this.o.onChange?.(cx);
@@ -159,6 +162,7 @@ export class Connection {
         } catch (e) {
           this.o.log?.(`connection: ${message(e)}`);
           chatlog.error("connection loop", e);
+          chatFlush();
           if (!this.closed) this.set(this.connects ? "reconnecting" : "connecting", message(e), cx);
         }
         this.failPending("disconnected");
@@ -200,6 +204,7 @@ export class Connection {
       link = await openLink(entry);
     } catch (e) {
       chatlog("open failed", { chat: this.o.chat, port: entry.wsPort ?? entry.port, pid: entry.pid, message: message(e) });
+      chatFlush();
       await this.ensureHost(cx, entry);
       return;
     }
@@ -240,6 +245,7 @@ export class Connection {
         // A wrong token (a newer host wrote the registry) closes without a reply.
         this.o.log?.("closed before welcome");
         chatlog("closed before welcome", { chat: this.o.chat, hint: "token mismatch?" });
+        chatFlush();
       }
     } finally {
       chatlog("link closed", { chat: this.o.chat, closing: this.closed });
@@ -288,6 +294,7 @@ export class Connection {
       this.started = null;
       this.startFailed = true;
       chatlog("host start failed", { chat: this.o.chat, why: "config.json has no host" });
+      chatFlush();
       this.set("failed", `mods/${MOD}/config.json has no "host"`, cx);
       return;
     }
@@ -322,6 +329,7 @@ export class Connection {
       if (this.started === started) this.started = null;
       this.startFailed = true;
       chatlog("host start failed", { chat: this.o.chat, code: r.code, output: (r.stderr || r.stdout).trim().slice(0, 300) });
+      chatFlush();
       this.set("failed", startError((r.stderr || r.stdout).trim(), this.o.cwd), cx);
       return;
     }
