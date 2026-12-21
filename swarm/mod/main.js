@@ -19,6 +19,13 @@ const POLL_MS = 1800;
 // Board changes arrive through a folder watch; the poll only refreshes when nothing has for this long.
 const STALE_MS = 5000;
 const WATCH_COALESCE_MS = 300;
+const WATCH_RETRY_MS = 5000;
+const WATCH_EMPTY_MS = 1000;
+// worktrees/ (big), logs/ and hall.json change all the time and say nothing the panel shows.
+const watchNoise = (p, dir) => {
+  const rel = String(p).startsWith(dir) ? String(p).slice(dir.length) : String(p);
+  return rel.includes("/worktrees/") || rel.includes("/logs/") || /^\/(worktrees|logs)$/.test(rel) || rel === "/hall.json";
+};
 const WALK_MS = 50;
 
 function hexAlpha(hex, a) {
@@ -280,7 +287,10 @@ export default class SwarmStudio extends View {
       this.refresh(cx);
       return;
     }
-    if (Date.now() - (this.lastRefreshAt || 0) >= STALE_MS) this.refresh(cx);
+    if (this.watchFor && !this.watchLive && Date.now() >= (this.watchRetryAt || 0)) this.startWatch(cx);
+    const c = this.context();
+    const ctxChanged = `${c.terminal || ""}|${c.cwd || ""}` !== this.ctxKey;
+    if (ctxChanged || Date.now() - (this.lastRefreshAt || 0) >= STALE_MS) this.refresh(cx);
   }
 
   /** Watches the selected swarm's data folder: board, members and plan changes refresh the panel at once. */
@@ -288,21 +298,49 @@ export default class SwarmStudio extends View {
     if (checking() || swarmId === this.watchFor) return;
     this.stopWatch();
     this.watchFor = swarmId;
-    if (!swarmId) return;
+    this.watchRetryAt = 0;
+    this.startWatch(cx);
+  }
+
+  /** One loop per generation; a cancelled, replaced or closed generation exits without touching the new one. */
+  startWatch(cx) {
+    const swarmId = this.watchFor;
+    if (!swarmId || checking() || this.watchLive) return;
+    const gen = this.watchGen;
     const dir = `${appHome()}/data/herdr-swarm/${swarmId}`;
+    this.watchLive = true;
     cx.spawn(async (cx) => {
-      while (this.watchFor === swarmId) {
-        const w = watchFolder(dir);
-        this.watch = w;
-        try { await w; } catch { return; }
-        if (this.watchFor !== swarmId) return;
-        this.kick(cx);
+      try {
+        while (this.watchGen === gen) {
+          const w = watchFolder(dir);
+          this.watch = w;
+          let paths;
+          try { paths = await w; } catch (e) {
+            if (this.watchGen !== gen) return;
+            this.watch = null;
+            this.watchRetryAt = Date.now() + WATCH_RETRY_MS;
+            if (!this.watchFailLogged) { this.watchFailLogged = true; log.error("watch", e); }
+            return;
+          }
+          if (this.watchGen !== gen) return;
+          if (!paths || !paths.length) { // not our cancel: back off a moment before re-arming
+            this.watch = null;
+            this.watchRetryAt = Date.now() + WATCH_EMPTY_MS;
+            return;
+          }
+          if (paths.every((p) => watchNoise(p, dir))) continue;
+          this.kick(cx);
+        }
+      } finally {
+        if (this.watchGen === gen) this.watchLive = false;
       }
     });
   }
 
   stopWatch() {
+    this.watchGen = (this.watchGen || 0) + 1;
     this.watchFor = null;
+    this.watchLive = false;
     const w = this.watch;
     this.watch = null;
     try { w?.cancel?.(); } catch {}
