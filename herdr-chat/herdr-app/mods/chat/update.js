@@ -13,7 +13,7 @@
 // the restart.
 
 import { shared, terminals } from "herdr";
-import { readConfig } from "./connection.js";
+import { chatlog, readConfig } from "./connection.js";
 
 /** The build the person asked every chat to restart on (new-chat's question sets it; the same key there). */
 const RESTART_ALL = "herdr-chat.update.restart";
@@ -83,6 +83,7 @@ export class Updater {
     if (!this.canRestart(welcome) || replacing || !host) return false;
     if (!(this.wanted || (this.forAll() && shown)) || !quiet(state, host.address)) return false;
     this.log(`host ${host.address} runs ${welcome.host?.build ?? "an older build"}, the install ${this.cfg.build}: restarting it`);
+    chatlog("host update due", { host: host.address, running: welcome.host?.build ?? null, install: this.cfg.build });
     this.triedFor = this.cfg.build;
     this.updatingTo = this.label();
     return true;
@@ -96,6 +97,7 @@ export class Updater {
     this.updatingTo = null;
     this.wanted = false;
     if (older(rec.host, this.cfg)) {
+      chatlog("host update failed", { got: rec.host?.build ?? null, install: this.cfg?.build ?? null });
       this.log(`restarted, but the host says ${rec.host?.build ?? "no build"}, the install ${this.cfg?.build}`);
       return null;
     }

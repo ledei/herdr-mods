@@ -10,11 +10,14 @@ import { exec, appHome, checking, theme, settings, shared, setShared, layout, ru
 import net from "net";
 import { readFile } from "fs/promises";
 import { log } from "./log.js";
+import { devlog } from "./devlog.js";
 import { readSettings, updateSettings } from "./settings.js";
 import { palette, icon, iconButton } from "./theme.js";
 import * as agent from "./agent.js";
 import * as N from "./native.js";
 
+const BUILD = new Date().toISOString(); // module code runs once per source version: this stamps the reload
+const dlog = devlog("atelier"); // dev log, off unless data/devlog/on exists (devlog/README.md)
 const STRIP = 36;
 const MAX_PENDING_WRITES = 200;
 let inflight = 0; // status polls started and not settled; a climbing number is the leak behind the host task limit
@@ -78,6 +81,8 @@ async function http(d, method, path, body) {
 
 export default class Atelier extends View {
   init(_props, cx) {
+    dlog("reload", { build: BUILD, copy: props()?.overlay ? "overlay" : "panel" });
+    if (!checking()) dlog.watchGaps(cx);
     // The old float window (before T3c) may come back from a saved state: it must not start a second session.
     if (props()?.overlay) { this.stale = true; if (!checking()) closeOverlay(props().overlay); return; }
     this.folder = InputState.new({ placeholder: "/path/to/canvas folder" });
@@ -184,7 +189,7 @@ export default class Atelier extends View {
     log(`start panel herdr=${this.hpid}`);
     while (!this.closed) {
       if (this.stopped) { await wait(cx, 250); continue; }
-      try { await this.session(cx); } catch (e) { this.setStatus(`Atelier error: ${e?.message ?? e}`, cx); }
+      try { await this.session(cx); } catch (e) { dlog.error("session", e); this.setStatus(`Atelier error: ${e?.message ?? e}`, cx); }
       if (this.closed) return;
       await wait(cx, 1000);
     }
@@ -251,6 +256,7 @@ export default class Atelier extends View {
     if (this.sock === s) this.sock = null;
     try { s.close(); } catch {}
     log(`page view disconnected: ${why}`);
+    dlog("page view disconnected", { why });
     cx.notify();
   }
 
@@ -258,7 +264,7 @@ export default class Atelier extends View {
     const s = this.sock;
     if (!s) return;
     // The host allows 1024 outstanding tasks per mod: a stalled helper must not pile writes up behind it.
-    if (this.pending >= MAX_PENDING_WRITES) { this.end?.("write backlog: the page view stopped reading"); return; }
+    if (this.pending >= MAX_PENDING_WRITES) { dlog("write backlog", { pending: this.pending }); this.end?.("write backlog: the page view stopped reading"); return; }
     this.pending++;
     this.q = this.q.then(() => s.write(JSON.stringify(m) + "\n")).finally(() => { this.pending--; }).catch((e) => this.end?.(`write failed: ${e?.message ?? e}`));
   }
@@ -559,6 +565,7 @@ export default class Atelier extends View {
         t.openAttempts = (t.openAttempts || 0) + 1;
         t.retryAt = Date.now() + 2000 * t.openAttempts;
         log(`open canvas failed: ${e?.message ?? e}`);
+        dlog.error("open canvas", e);
         this.setStatus(`Couldn't open ${canvasName(path)}: ${e?.message ?? e}`, cx, t);
       }
     } finally {
@@ -680,18 +687,20 @@ export default class Atelier extends View {
     cx.spawn(async (cx) => {
       let out = null; // an error reply or a failed run reads as no answer
       inflight++;
-      if (inflight > 8 && inflight % 8 === 1) log(`host calls in flight: ${inflight} (status polls that never settled)`);
-      try { out = (await exec("/usr/bin/env", [`HERDR_APP_HOME=${appHome()}`, this.herdrBin, "status"], { timeout: 2000 })).stdout; } catch {} finally { inflight--; }
+      if (inflight > 8 && inflight % 8 === 1) { log(`host calls in flight: ${inflight} (status polls that never settled)`); dlog("host calls in flight", { inflight }); }
+      try { out = (await exec("/usr/bin/env", [`HERDR_APP_HOME=${appHome()}`, this.herdrBin, "status"], { timeout: 2000 })).stdout; this.pollFailed = false; } catch (e) { if (!this.pollFailed) dlog.error("overlay poll (herdr status), logged once per failure streak", e); this.pollFailed = true; } finally { inflight--; }
       const was = this.poll.open;
       const ignore = [...N.ignoredOverlays(this.settings.ignoreOverlays), ...N.ignoredOverlays(settings()["atelier.ignoreOverlays"])];
       this.poll = N.pollEnd(this.poll, out, ignore);
       for (const n of this.poll.hiding) {
         if (this.hidingLogged.has(n)) continue;
         this.hidingLogged.add(n);
+        dlog("overlay hides the page", { name: n });
         log(`herdr overlay ${JSON.stringify(n)} hides the page (a window that stays open? add it to ignoreOverlays in data/atelier/settings.json)`);
       }
       if (this.poll.open === was) return;
       log(`herdr overlay ${this.poll.open ? "open" : "closed"}`);
+      dlog("herdr overlay", { open: this.poll.open });
       this.place();
       cx.notify();
     });

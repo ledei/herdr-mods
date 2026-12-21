@@ -34,7 +34,7 @@ import { modPanes, readDoc } from "./place.js";
 import { getDoc, hideHost, locate } from "./hostpane.js";
 import { SHORTCUTS, actionName, chordOf, errors as keyErrors, keyHint, loadShortcuts, shortcuts, withKey } from "./shortcuts.js";
 import { keepKeys } from "./keymap.js";
-import { Connection, NotTaken, readConfig, readRegistry, registeredHost, registryPath, runsHost } from "./connection.js";
+import { Connection, NotTaken, chatlog, readConfig, readRegistry, registeredHost, registryPath, runsHost } from "./connection.js";
 import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
 import { lineOf, planProgress, row, samePlan, toolOutput } from "./cards.js";
@@ -673,7 +673,8 @@ export default class HerdrChat extends View {
     if (freshSession) this.conn.autoStart = false;
     else this.conn.restart();
     const kill = () => run("terminal.kill", { terminal: term.address });
-    if (this.conn.status === "connected") this.req("shutdown", {}, cx, { timeout: 5000 }).catch(kill);
+    chatlog("replace host", { chat: this.chat, from, terminal: term.address, freshSession });
+    if (this.conn.status === "connected") this.req("shutdown", {}, cx, { timeout: 5000 }).catch((e) => { chatlog.error("host shutdown (killing it)", e); kill(); });
     else kill();
   }
 
@@ -851,6 +852,7 @@ export default class HerdrChat extends View {
     if (reason && this.fallback?.terminal !== term.address) {
       this.fallback = { terminal: term.address, reason, at: Date.now(), resized: null, resizedAt: 0 };
       this.log(`fallback for the host ${term.address}: ${reason}`);
+      chatlog("pane hide fallback", { chat: this.chat, terminal: term.address, reason });
       this.noticeFallback(reason);
     }
     const f = this.fallback;
@@ -3178,6 +3180,7 @@ export default class HerdrChat extends View {
     if (this.sub) return this.flash(`/${name} isn't available in a sub-agent's chat: its parent drives this session (/transcript shows the host's terminal)`, cx);
     if (this.handoff) return this.flash(`${this.providerName()}'s terminal is already open`, cx);
     this.handoff = { mode, name, terminal: null, at: Date.now(), overlay: null };
+    chatlog("handoff start", { chat: this.chat, mode, name });
     this.debug.mark();
     cx.spawn(async (cx) => {
       try {
@@ -3193,6 +3196,7 @@ export default class HerdrChat extends View {
           } catch (e) {
             // Host unreachable (Reconnecting…): rebuild the command from the registry, so the terminal UI is always one click away.
             if (this.conn.status === "connected") throw e;
+            chatlog("offline terminal fallback", { chat: this.chat, status: this.conn.status, why: message(e) });
             d = { argv: this.offlineTuiArgv(cfg) };
           }
           if (!d?.argv?.length) throw new Error("this chat has no session yet");
@@ -3211,6 +3215,7 @@ export default class HerdrChat extends View {
           .then(() => { this.handoff && (this.handoff.reported = true); }, () => {});
         if (input) this.typeWhenIdle(this.handoff.terminal, input);
       } catch (e) {
+        chatlog.error(`handoff ${name}`, e);
         this.flash(`/${name}: ${message(e)}`, cx);
         const wasSession = this.handoff?.mode === "session"; // (a utility never stopped the agent)
         this.handoff = null;
@@ -3270,6 +3275,7 @@ export default class HerdrChat extends View {
     this.confirmClose = null;
     if (h.overlay) closeOverlay(h.overlay);
     this.log(`handoff ${h.name} finished`);
+    chatlog("handoff end", { chat: this.chat, name: h.name, mode: h.mode, ms: Date.now() - h.at, reported: Boolean(h.reported) });
     if (h.mode === "utility" || !this.hostOwnsHandoff() || !h.reported) this.fire("resume", {}, cx);
     const me = this.myPane();
     if (me) run("pane.focus", { pane: me.pane });

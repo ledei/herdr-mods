@@ -1,17 +1,11 @@
-import { appHome, exec, hc, readTextFile, terminals } from "herdr";
+import { appHome, hc, readTextFile, terminals } from "herdr";
+import { devlog } from "./devlog.js";
 import { openLink } from "./transport.js";
 import { DEFAULT_PROVIDER, MOD, message } from "./util.js";
 
-// Why a connection attempt failed, on disk (the mod's own log is memory only). At most one line every 10 s, so a
-// chat that cannot connect costs one host call per 10 s, not one per retry.
-let lastFileLog = 0;
-function fileLog(chat, text) {
-  const now = Date.now();
-  if (now - lastFileLog < 10000) return;
-  lastFileLog = now;
-  const line = `${new Date().toISOString()} ${chat} ${text}\n`;
-  exec("/bin/sh", ["-c", 'printf %s "$1" >> "$0"', `${appHome()}/data/herdr-chat/mod-connect.log`, line], { timeout: 3000 }).catch(() => {});
-}
+// Dev log (devlog/README.md): off unless the flag file exists, buffered, one file for the whole mod. No timer here:
+// a chat runs once per open chat and the host allows 1024 tasks per mod.
+export const chatlog = devlog("herdr-chat");
 
 export const stateDir = () => `${appHome()}/data/herdr-chat`;
 export const registryPath = (chat) => `${stateDir()}/chats/${chat}.json`;
@@ -151,6 +145,7 @@ export class Connection {
 
   set(status, error, cx) {
     if (this.status === status && this.error === error) return;
+    chatlog("connection", { chat: this.o.chat, from: this.status, to: status, error: error ?? null, connects: this.connects });
     this.status = status;
     this.error = error ?? null;
     this.o.onChange?.(cx);
@@ -163,7 +158,7 @@ export class Connection {
           await this.once(cx);
         } catch (e) {
           this.o.log?.(`connection: ${message(e)}`);
-          fileLog(this.o.chat, `loop error: ${message(e)}`);
+          chatlog.error("connection loop", e);
           if (!this.closed) this.set(this.connects ? "reconnecting" : "connecting", message(e), cx);
         }
         this.failPending("disconnected");
@@ -204,7 +199,7 @@ export class Connection {
     try {
       link = await openLink(entry);
     } catch (e) {
-      fileLog(this.o.chat, `open failed port=${entry.wsPort ?? entry.port} pid=${entry.pid}: ${message(e)}`);
+      chatlog("open failed", { chat: this.o.chat, port: entry.wsPort ?? entry.port, pid: entry.pid, message: message(e) });
       await this.ensureHost(cx, entry);
       return;
     }
@@ -244,9 +239,10 @@ export class Connection {
       if (!welcomed) {
         // A wrong token (a newer host wrote the registry) closes without a reply.
         this.o.log?.("closed before welcome");
-        fileLog(this.o.chat, "closed before welcome (token mismatch?)");
+        chatlog("closed before welcome", { chat: this.o.chat, hint: "token mismatch?" });
       }
     } finally {
+      chatlog("link closed", { chat: this.o.chat, closing: this.closed });
       this.link = null;
       link.close();
       if (!this.closed) this.set("reconnecting", null, cx);
@@ -291,6 +287,7 @@ export class Connection {
     if (!host) {
       this.started = null;
       this.startFailed = true;
+      chatlog("host start failed", { chat: this.o.chat, why: "config.json has no host" });
       this.set("failed", `mods/${MOD}/config.json has no "host"`, cx);
       return;
     }
@@ -318,11 +315,13 @@ export class Connection {
       ...(agent.command ? [`--${provider}`, agent.command] : []),
       ...(agent.args.length ? ["--", ...agent.args] : []),
     ];
+    chatlog("host start", { chat: this.o.chat, provider });
     const r = await hc(args);
     this.o.log?.(`hc run host: code ${r.code} ${r.stdout.trim()} ${r.stderr.trim()}`);
     if (r.code !== 0) {
       if (this.started === started) this.started = null;
       this.startFailed = true;
+      chatlog("host start failed", { chat: this.o.chat, code: r.code, output: (r.stderr || r.stdout).trim().slice(0, 300) });
       this.set("failed", startError((r.stderr || r.stdout).trim(), this.o.cwd), cx);
       return;
     }
