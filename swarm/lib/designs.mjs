@@ -52,15 +52,19 @@ export function addDesign(dir, { canvas, board, title, png, now = new Date().toI
   let source = null;
   if (png) {
     if (!fs.existsSync(png)) throw new Error(`png "${png}" does not exist`);
+    if (!isPng(png)) throw new Error(`png "${png}" is not a PNG image (a .png file that starts with the PNG signature)`);
     source = png;
   } else {
     source = newestShot(root, name);
   }
   let snapshot = null;
   if (source) {
-    fs.mkdirSync(path.join(dir, 'designs'), { recursive: true });
+    const designs = designsDir(dir, { create: true });
+    if (!designs) throw new Error(`${path.join(dir, 'designs')} is not a plain folder (a link?): remove it and add the design again`);
     snapshot = `designs/${slug}.png`;
-    fs.copyFileSync(source, path.join(dir, snapshot));
+    const dest = path.join(designs, `${slug}.png`);
+    fs.rmSync(dest, { force: true }); // a link planted at the destination is removed, never written through
+    fs.copyFileSync(source, dest, fs.constants.COPYFILE_EXCL);
   }
   const entry = { slug, title: title || name, canvas: root, board: `${name}.dc.html`, sha, approvedAt: now, snapshot };
   const all = before.filter((d) => !same(d));
@@ -70,11 +74,29 @@ export function addDesign(dir, { canvas, board, title, png, now = new Date().toI
   return entry;
 }
 
-/** Deletes designs/<file> only when it really is inside <dir>/designs (designs.json is plain text anyone can edit). */
+const PNG_SIGNATURE = Buffer.from('89504e470d0a1a0a', 'hex');
+function isPng(file) {
+  if (!/\.png$/i.test(file)) return false;
+  const head = Buffer.alloc(8);
+  let fd;
+  try { fd = fs.openSync(file, 'r'); return fs.readSync(fd, head, 0, 8, 0) === 8 && head.equals(PNG_SIGNATURE); } catch { return false; } finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
+/** <dir>/designs as a real folder (not a link), by its real path; null when it is missing or a link. */
+function designsDir(dir, { create = false } = {}) {
+  const want = path.join(fs.realpathSync(dir), 'designs');
+  if (create) fs.mkdirSync(want, { recursive: true });
+  try { return fs.lstatSync(want).isDirectory() ? want : null; } catch { return null; }
+}
+
+/** Deletes designs/<name>.png only when it is a plain file directly in the real <dir>/designs folder: designs.json is
+ *  plain text anyone can edit, and a link planted in designs/ (or designs/ itself a link) must not reach another file. */
 function removeSnapshot(dir, snapshot) {
-  const root = path.resolve(dir, 'designs');
-  const target = path.resolve(dir, snapshot);
-  if (target.startsWith(root + path.sep)) fs.rmSync(target, { force: true });
+  const designs = designsDir(dir);
+  const name = String(snapshot).replace(/^designs\//, '');
+  if (!designs || !/^[\w.-]+\.png$/i.test(name) || name.startsWith('.')) return;
+  const target = path.join(designs, name);
+  try { if (fs.lstatSync(target).isFile()) fs.rmSync(target); } catch { /* gone already */ }
 }
 
 export function removeDesign(dir, slug) {

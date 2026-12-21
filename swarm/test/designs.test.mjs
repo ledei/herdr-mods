@@ -9,6 +9,7 @@ import { buildWorkerBrief } from "../lib/store.mjs";
 import { pickerModel, dayLabel, withExistingSnapshots } from "../mod/designs-view.js";
 
 const PNG = Buffer.from("89504e470d0a1a0a", "hex");
+const OLD = Buffer.concat([PNG, Buffer.from("old")]);
 function fixture({ shots = true } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "designs-"));
   const canvas = path.join(tmp, "canvas");
@@ -16,7 +17,7 @@ function fixture({ shots = true } = {}) {
   fs.writeFileSync(path.join(canvas, "canvas.json"), "{}");
   fs.writeFileSync(path.join(canvas, "QuestPlanDocs.dc.html"), "<html>v1</html>");
   if (shots) {
-    fs.writeFileSync(path.join(canvas, ".atelier", "shots", "2026-12-21T08-00-00-000Z-QuestPlanDocs.png"), "old");
+    fs.writeFileSync(path.join(canvas, ".atelier", "shots", "2026-12-21T08-00-00-000Z-QuestPlanDocs.png"), OLD);
     fs.writeFileSync(path.join(canvas, ".atelier", "shots", "2026-12-21T09-00-00-000Z-QuestPlanDocs.png"), PNG);
     fs.writeFileSync(path.join(canvas, ".atelier", "shots", "2026-12-21T10-00-00-000Z-Other.png"), "other");
   }
@@ -50,9 +51,9 @@ test("later edits to the board do not change the frozen sha or png", () => {
 test("--png wins over the shots folder; no shots and no png records no snapshot", () => {
   const a = fixture();
   const own = path.join(a.tmp, "mine.png");
-  fs.writeFileSync(own, "mine");
+  fs.writeFileSync(own, Buffer.concat([PNG, Buffer.from("mine")]));
   const d = addDesign(a.dir, { canvas: a.canvas, board: "QuestPlanDocs.dc.html", png: own });
-  assert.equal(fs.readFileSync(path.join(a.dir, d.snapshot), "utf8"), "mine");
+  assert.deepEqual(fs.readFileSync(path.join(a.dir, d.snapshot)), Buffer.concat([PNG, Buffer.from("mine")]));
   const b = fixture({ shots: false });
   const e = addDesign(b.dir, { canvas: b.canvas, board: "QuestPlanDocs" });
   assert.equal(e.snapshot, null);
@@ -176,7 +177,7 @@ test("two boards with the same slug get different slugs and keep their own png; 
   assert.notEqual(a.slug, b.slug);
   assert.equal(readDesigns(dir).length, 2);
   assert.deepEqual(fs.readFileSync(path.join(dir, b.snapshot)), PNG);
-  assert.equal(fs.readFileSync(path.join(dir, a.snapshot), "utf8"), "old");
+  assert.deepEqual(fs.readFileSync(path.join(dir, a.snapshot)), OLD);
   const a2 = addDesign(dir, { canvas, board: "My Board", png: path.join(canvas, ".atelier", "shots", "2026-12-21T09-00-00-000Z-QuestPlanDocs.png") });
   assert.equal(a2.slug, a.slug);
   assert.equal(readDesigns(dir).length, 2);
@@ -189,4 +190,58 @@ test("re-adding a board without a png does not orphan the old png", () => {
   const again = addDesign(dir, { canvas, board: "QuestPlanDocs" });
   assert.equal(again.snapshot, null);
   assert.equal(fs.existsSync(path.join(dir, first.snapshot)), false);
+});
+
+// r2 nits: removeDesign must not follow a link planted in designs/; --png takes only a real PNG.
+test("removeDesign leaves the target of a link planted in designs/ alone", () => {
+  const { canvas, dir, tmp } = fixture();
+  const victim = path.join(tmp, "victim.txt");
+  fs.writeFileSync(victim, "keep me");
+  addDesign(dir, { canvas, board: "QuestPlanDocs" });
+  // the snapshot itself replaced by a link
+  fs.rmSync(path.join(dir, "designs", "questplandocs.png"));
+  fs.symlinkSync(victim, path.join(dir, "designs", "questplandocs.png"));
+  removeDesign(dir, "questplandocs");
+  assert.equal(fs.readFileSync(victim, "utf8"), "keep me");
+  // a sub-folder link inside designs/, named by a hand-edited designs.json
+  const outside = path.join(tmp, "outside");
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, "x.png"), "keep me too");
+  fs.symlinkSync(outside, path.join(dir, "designs", "sub"));
+  fs.writeFileSync(path.join(dir, "designs.json"), JSON.stringify([{ slug: "s", snapshot: "designs/sub/x.png" }]));
+  removeDesign(dir, "s");
+  assert.equal(fs.readFileSync(path.join(outside, "x.png"), "utf8"), "keep me too");
+  // designs/ itself a link
+  fs.rmSync(path.join(dir, "designs"), { recursive: true });
+  fs.symlinkSync(outside, path.join(dir, "designs"));
+  fs.writeFileSync(path.join(dir, "designs.json"), JSON.stringify([{ slug: "t", snapshot: "designs/x.png" }]));
+  removeDesign(dir, "t");
+  assert.equal(fs.readFileSync(path.join(outside, "x.png"), "utf8"), "keep me too");
+  assert.throws(() => addDesign(dir, { canvas, board: "QuestPlanDocs" }), /plain folder/);
+});
+
+test("design add never writes through a link planted at the snapshot path", () => {
+  const { canvas, dir, tmp } = fixture();
+  const victim = path.join(tmp, "victim.txt");
+  fs.writeFileSync(victim, "keep me");
+  fs.mkdirSync(path.join(dir, "designs"));
+  fs.symlinkSync(victim, path.join(dir, "designs", "questplandocs.png"));
+  addDesign(dir, { canvas, board: "QuestPlanDocs" });
+  assert.equal(fs.readFileSync(victim, "utf8"), "keep me");
+  assert.equal(fs.lstatSync(path.join(dir, "designs", "questplandocs.png")).isFile(), true);
+});
+
+test("--png takes only a .png that starts with the PNG signature", () => {
+  const { canvas, dir, tmp } = fixture();
+  const hosts = path.join(tmp, "hosts");
+  fs.writeFileSync(hosts, "127.0.0.1 localhost");
+  const fake = path.join(tmp, "fake.png");
+  fs.writeFileSync(fake, "not a png");
+  const renamed = path.join(tmp, "real.txt");
+  fs.writeFileSync(renamed, PNG);
+  for (const png of [hosts, fake, renamed]) assert.throws(() => addDesign(dir, { canvas, board: "QuestPlanDocs", png }), /PNG/, png);
+  assert.deepEqual(readDesigns(dir), []);
+  const ok = path.join(tmp, "ok.PNG");
+  fs.writeFileSync(ok, PNG);
+  assert.ok(addDesign(dir, { canvas, board: "QuestPlanDocs", png: ok }).snapshot);
 });
