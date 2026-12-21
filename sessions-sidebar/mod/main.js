@@ -27,6 +27,9 @@ import {
   watchFolder,
   window as appWindow,
 } from "herdr";
+import { devlog } from "./devlog.js";
+const log = devlog("sessions-sidebar");
+const LOADED = new Date().toISOString(); // module code runs once per source version: a new value means a reload
 import {
   buildCliArgv,
   buildNewSessionAction,
@@ -258,6 +261,8 @@ export default class SessionsSidebar extends View {
 
     if (checking()) return;
 
+    log("init", { loaded: LOADED });
+    log.watchGaps(cx);
     this.detectChatMod(cx);
     this.startWatch(cx);
     this.refresh(cx, { silent: true });
@@ -273,6 +278,8 @@ export default class SessionsSidebar extends View {
 
   close() {
     this.closed = true;
+    log("close");
+    void log.flush();
     try { this.folderWatch?.cancel(); } catch {}
     if (this.peekOverlay) {
       try { closeOverlay(this.peekOverlay); } catch {}
@@ -314,6 +321,7 @@ export default class SessionsSidebar extends View {
       const message = parsed?.error || (res.stderr || "").trim() || raw || `herdr-sessions exited ${res.code}`;
       return { ok: false, error: message };
     } catch (err) {
+      log.error("cli", err);
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   }

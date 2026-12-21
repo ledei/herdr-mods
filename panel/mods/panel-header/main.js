@@ -8,6 +8,9 @@ import { h_flex } from "gpui-base";
 import { spaces, panes, openOverlay, theme, shared, setShared, layout, keys, run, checking, notify, readTextFile, appHome, window } from "herdr";
 import { PANELS, seen, record, ask, resolveTarget, offer, hint, migrateMem, panelOf, isAgentTab, activePayload } from "./state.js";
 import { sizeCmds, withSizes } from "./sizes.js";
+import { devlog } from "./devlog.js";
+const log = devlog("panel-header");
+const LOADED = new Date().toISOString(); // module code runs once per source version: a new value means a reload
 
 const keyOf = (id) => hint(keys().find((k) => k.action === `mod.open:panel-${id}`)?.keys);
 
@@ -24,6 +27,8 @@ export default class PanelHeader extends View {
     this.lastPublished = "";
     this.hoverTab = null;
     if (checking()) return;
+    log("init", { loaded: LOADED });
+    log.watchGaps(cx);
     cx.timer.every(50, (cx) => this.tick(cx));
   }
 
@@ -105,7 +110,7 @@ export default class PanelHeader extends View {
           this.fileAsked = parsed.at;
           this.pendingFileAsk = parsed;
         }
-      }).catch(() => {}).finally(() => { this.readingAsk = false; });
+      }).catch((e) => log.error("ask", e)).finally(() => { this.readingAsk = false; });
     }
     const curEntry = this.mem.tabs?.[s.space];
     const curSession = s.session ? curEntry?.sessions?.[s.session] : null;

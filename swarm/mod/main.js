@@ -1,6 +1,7 @@
 // Swarm Studio: native GPUI Lo-fi pixel office and live multi-agent board for herdr-swarm.
 // Pure render(cx): all background refreshes run on timers or click handlers, never inside render.
 import { View, div, image, svg } from "gpui-kit";
+import { devlog } from "./devlog.js";
 import { h_flex, v_flex, InputState, Input, ScrollHandle, Popover } from "gpui-base";
 import {
   agents, appHome, checking, closeOverlay, exec, focused, nextCommand,
@@ -12,6 +13,8 @@ import {
 import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, streetBands, roomOf, roomData, CARD_TITLES, TILE, HEAD_PT, BAR_PT } from "./hall.js";
 import { stepActors, poseOf, spritePath, spriteRect, startErrand, lookAtViewer, isSeated, CHAR_ZY_OFFSET } from "./motion.js";
 
+const log = devlog("swarm");
+const LOADED = new Date().toISOString(); // module code runs once per source version: a new value means a reload
 const POLL_MS = 1800;
 const WALK_MS = 50;
 
@@ -116,6 +119,8 @@ export default class SwarmStudio extends View {
     this.newGoalInput.on("submit", (_e, cx) => this.submitNewSwarm(cx));
 
     if (checking()) return;
+    log("init", { loaded: LOADED });
+    log.watchGaps(cx);
     this.refresh(cx);
     cx.timer.every(POLL_MS, (cx) => this.tick(cx));
     cx.timer.every(WALK_MS, (cx) => this.walk(cx));
@@ -335,7 +340,9 @@ export default class SwarmStudio extends View {
           this.lastError = res.stderr.trim().split("\n")[0];
         }
       } catch (e) {
-        this.lastError = e?.message || "Could not load swarm status";
+        const msg = e?.message || "Could not load swarm status";
+        if (msg !== this.lastError) log.error("refresh", e); // not every poll
+        this.lastError = msg;
       } finally {
         this.polling = false;
         cx.notify();
@@ -365,6 +372,7 @@ export default class SwarmStudio extends View {
           if (onDone) onDone(parsed?.data ?? parsed);
         }
       } catch (e) {
+        log.error(`action:${label}`, e);
         notify({ title: `Quest: ${label} failed`, body: e?.message || String(e), level: "warning" });
       } finally {
         this.busyAction = null;
@@ -385,6 +393,7 @@ export default class SwarmStudio extends View {
         if (res.code !== 0 || !parsed?.ok) throw new Error(parsed?.error || res.stderr?.trim() || `exit ${res.code}`);
         try { run("agent.focus", { terminal: parsed.data.terminal }); } catch {}
       } catch (e) {
+        log.error("open-chat", e);
         notify({ title: "Quest: Open Chat failed", body: e?.message || String(e), level: "warning" });
       }
     });
