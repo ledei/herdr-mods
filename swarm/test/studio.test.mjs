@@ -650,3 +650,22 @@ test("string-valued task map defaults owner to the key; 'not VERIFIED' and 'not 
   const v = [{ seq: 1, from: "b", kind: "review", text: "VERIFIED: all good", ts: 1 }];
   assert.equal(deriveProgress({ plan: { tasks: { b: "x" } }, members, posts: v }, assignBays({ plan: {}, members, posts: v }).workers).steps[0].status, "done");
 });
+
+test("questSummary and nextQuestMap: complete, no-quest and changed-only publishing", async () => {
+  const { questSummary, nextQuestMap } = await import("../mod/view-state.js");
+  const sel = (tasks, extra = {}) => ({ swarmId: "q1", plan: { title: "T", tasks }, members: {}, posts: [], ...extra });
+  assert.equal(questSummary(null), null);
+  assert.equal(questSummary(sel([], {}), []), null, "no steps: no quest");
+  assert.equal(questSummary(sel([{ id: "a", title: "A", status: "done" }], { readOnly: true })), null);
+  const part = questSummary(sel([{ id: "a", title: "A", owner: "x", status: "done" }, { id: "b", title: "B", status: "pending" }]));
+  assert.deepEqual([part.doneCount, part.totalCount, part.complete, part.title], [1, 2, false, "T"]);
+  assert.deepEqual(part.steps[0], { id: "a", title: "A", owner: "x", status: "done" });
+  const full = questSummary(sel([{ id: "a", title: "A", status: "done" }]));
+  assert.equal(full.complete, true);
+  // changed-only: equal summary returns null, a change returns the new map, no quest removes the key.
+  assert.equal(nextQuestMap({ k: full }, "k", { ...full }), null);
+  assert.equal(nextQuestMap({}, "k", null), null);
+  assert.deepEqual(Object.keys(nextQuestMap({}, "k", full)), ["k"]);
+  assert.deepEqual(nextQuestMap({ k: full, j: part }, "k", null), { j: part });
+  assert.equal(nextQuestMap(undefined, "k", full).k, full);
+});

@@ -1,0 +1,7 @@
+{
+  "name": "Quest pill",
+  "description": "Floating pill at the top of the chat showing the quest running for the focused chat",
+  "version": "1.0.0",
+  "place": "none",
+  "main": "main.js"
+}

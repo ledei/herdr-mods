@@ -5,10 +5,10 @@ import { devlog } from "./devlog.js";
 import { h_flex, v_flex, InputState, Input, ScrollHandle, Popover } from "gpui-base";
 import {
   agents, appHome, checking, closeOverlay, exec, focused, nextCommand,
-  notify, openOverlay, readTextFile, run, shared, spaces, terminals, theme, watchFolder, window, writeTextFile,
+  notify, openOverlay, readTextFile, run, setShared, shared, spaces, terminals, theme, watchFolder, window, writeTextFile,
 } from "herdr";
 import {
-  STAGE_W, STAGE_H, buildStudioViewState, providerMeta,
+  STAGE_W, STAGE_H, assignBays, buildStudioViewState, nextQuestMap, providerMeta, questSummary,
 } from "./view-state.js";
 import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, streetBands, roomOf, roomData, CARD_TITLES, TILE, HEAD_PT, BAR_PT } from "./hall.js";
 import { stepActors, poseOf, spritePath, spriteRect, startErrand, lookAtViewer, isSeated, CHAR_ZY_OFFSET } from "./motion.js";
@@ -438,7 +438,7 @@ export default class SwarmStudio extends View {
     this.polling = true;
     this.lastRefreshAt = Date.now();
     const args = ["studio", this.selectedSwarmId || "-", c.cwd || "-", c.terminal || "-"];
-    try { this.spawnRefresh(cx, args); } catch (e) {
+    try { this.spawnRefresh(cx, args, key); } catch (e) {
       // spawn refused (render context): hand the change back to the tick.
       this.polling = false;
       this.ctxKey = prevKey;
@@ -461,13 +461,23 @@ export default class SwarmStudio extends View {
     try { this.refresh(cx); } catch (e) { log.error("context-refresh", e); }
   }
 
-  spawnRefresh(cx, args) {
+  /** Publishes this chat's quest for the quest pill; setShared re-renders every mod, so only when it changed. */
+  publishQuest(key, selected) {
+    try {
+      const summary = selected ? questSummary(selected, assignBays(selected).workers) : null;
+      const next = nextQuestMap(shared("swarm.quest"), key, summary);
+      if (next) setShared("swarm.quest", next);
+    } catch (e) { log.error("publish-quest", e); }
+  }
+
+  spawnRefresh(cx, args, key) {
     cx.spawn(async (cx) => {
       try {
         const res = await exec(this.swarmBin(), args, { timeout: 8000 });
         if (res.code === 0 && res.stdout) {
           const parsed = JSON.parse(res.stdout);
           this.snapshot = parsed;
+          this.publishQuest(key, parsed?.selected);
           this.followFeed();
           this.syncHallFile(parsed?.selected?.swarmId, cx);
           this.watchSwarm(parsed?.selected?.swarmId || null, cx);

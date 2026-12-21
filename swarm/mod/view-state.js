@@ -356,6 +356,30 @@ export function deriveProgress(selected, workerNodes = []) {
   return { steps, doneCount, totalCount, workingCount, pct: Math.min(100, pct) };
 }
 
+/** What the quest pill needs for one chat: null when this chat has no (writable) quest or no plan steps. */
+export function questSummary(selected, workerNodes = []) {
+  if (!selected?.swarmId || selected.readOnly) return null;
+  const { steps, doneCount, totalCount } = deriveProgress(selected, workerNodes);
+  if (!totalCount) return null;
+  return {
+    swarmId: selected.swarmId,
+    title: selected.plan?.title || selected.swarmId,
+    steps: steps.map((s) => ({ id: s.id, title: s.title, owner: s.owner, status: s.status })),
+    doneCount,
+    totalCount,
+    complete: doneCount === totalCount,
+  };
+}
+
+/** Returns the next quest map for `key`, or null when it would equal `map` (so setShared runs only on change). */
+export function nextQuestMap(map, key, summary) {
+  const cur = map && typeof map === "object" ? map : {};
+  if (JSON.stringify(cur[key] ?? null) === JSON.stringify(summary ?? null)) return null;
+  const next = { ...cur };
+  if (summary) next[key] = summary; else delete next[key];
+  return next;
+}
+
 /** Builds orthogonal Manhattan routing wires (horizontal/vertical div segments) between placed Studio bays. */
 export function deriveRoutingWires(selected, allNodes, mode = "live") {
   const posts = Array.isArray(selected?.posts) ? selected.posts : [];
