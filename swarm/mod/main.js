@@ -5,7 +5,7 @@ import { devlog } from "./devlog.js";
 import { h_flex, v_flex, InputState, Input, ScrollHandle, Popover } from "gpui-base";
 import {
   agents, appHome, checking, closeOverlay, exec, focused, nextCommand,
-  notify, openOverlay, readTextFile, run, shared, spaces, terminals, theme, watchFolder, writeTextFile,
+  notify, openOverlay, readTextFile, run, shared, spaces, terminals, theme, watchFolder, window, writeTextFile,
 } from "herdr";
 import {
   STAGE_W, STAGE_H, buildStudioViewState, providerMeta,
@@ -26,7 +26,10 @@ const watchNoise = (p, dir) => {
   const rel = String(p).startsWith(dir) ? String(p).slice(dir.length) : String(p);
   return rel.includes("/worktrees/") || rel.includes("/logs/") || /^\/(worktrees|logs)$/.test(rel) || rel === "/hall.json";
 };
+// The hall walk steps at WALK_MS while someone moves, slows when the hall is still and stops while the window is hidden.
 const WALK_MS = 50;
+const WALK_IDLE_MS = 250;
+const WALK_HIDDEN_MS = 1000;
 
 function hexAlpha(hex, a) {
   if (typeof hex !== "string" || !/^#[0-9a-fA-F]{3,8}$/.test(hex)) return hex;
@@ -132,8 +135,40 @@ export default class SwarmStudio extends View {
     log("init", { loaded: LOADED });
     log.watchGaps(cx);
     this.refresh(cx);
-    cx.timer.every(POLL_MS, (cx) => this.tick(cx));
-    cx.timer.every(WALK_MS, (cx) => this.walk(cx));
+    this.pollTask = cx.timer.every(POLL_MS, (cx) => this.tick(cx));
+    if (!checking()) this.listenForCommands(cx);
+    this.scheduleWalk(cx, WALK_MS);
+  }
+
+  /** One loop waits for key commands ("<mod>:select:<swarm>"); nextCommand() is a promise, so it is awaited once here, never polled from tick. */
+  listenForCommands(cx) {
+    cx.spawn(async (cx) => {
+      while (!this.closed) {
+        let cmd;
+        try { cmd = await nextCommand(); } catch { return; }
+        if (this.closed) return;
+        try {
+          if (typeof cmd === "string" && cmd.startsWith("select:")) {
+            this.pinSwarm(cmd.slice(7).trim() || null);
+            this.filter = "all";
+            this.focusedMember = null;
+            this.confirmKill = null;
+          }
+          this.refresh(cx);
+          cx.notify();
+        } catch (e) { log.error("command", e); }
+      }
+    });
+  }
+
+  /** One walk timer at a time, re-armed after each step; close() cancels it so a rebuilt view leaves no timer behind. */
+  scheduleWalk(cx, ms) {
+    if (this.closed) return;
+    this.walkTask = cx.timer.after(ms, (cx) => {
+      let next = WALK_IDLE_MS;
+      try { next = this.walk(cx); } catch (e) { log.error("walk", e); }
+      this.scheduleWalk(cx, next);
+    });
   }
 
   /** Scrolls the feed to its newest post when one arrives or the swarm/filter changes (oldest-first feed). */
@@ -212,15 +247,16 @@ export default class SwarmStudio extends View {
 
   /** Moves the hall agents; only repaints when someone actually moved. */
   walk(cx) {
+    if (window()?.visible === false) { this.lastWalk = Date.now(); return WALK_HIDDEN_MS; }
     const now = Date.now();
     const dt = Math.min(0.5, (now - this.lastWalk) / 1000);
     this.lastWalk = now;
     if (this.dirty) this.kick(cx);
-    if (this.viewMode !== "studio" || !this.snapshot || checking()) return;
+    if (this.viewMode !== "studio" || !this.snapshot || checking()) return WALK_IDLE_MS;
     const st = this.walkSnap === this.snapshot ? this.walkSt : buildStudioViewState(this.snapshot, this.uiOpts());
     this.walkSnap = this.snapshot;
     this.walkSt = st;
-    if (st.empty) return;
+    if (st.empty) return WALK_IDLE_MS;
     const hall = this.hallState(st);
     this.queueErrands();
     this.runErrands();
@@ -228,6 +264,7 @@ export default class SwarmStudio extends View {
     const moved = stepActors(this.actors, hall.placements, dt, { layout: hall.layout, walkIn: this.hallWarm });
     this.hallWarm = true;
     if (moved) cx.notify();
+    return moved ? WALK_MS : WALK_IDLE_MS;
   }
 
   /** New board posts become walks: the author goes over to the one they @mentioned (or to the table for @all). */
@@ -264,17 +301,6 @@ export default class SwarmStudio extends View {
   }
 
   tick(cx) {
-    const cmd = nextCommand();
-    if (cmd) {
-      if (cmd.startsWith("select:")) {
-        this.pinSwarm(cmd.slice(7).trim() || null);
-        this.filter = "all";
-        this.focusedMember = null;
-        this.confirmKill = null;
-      }
-      this.refresh(cx);
-      return;
-    }
     const want = shared("swarm.focus");
     if (want?.swarmId && want.at !== this._lastFocusAt) {
       this._lastFocusAt = want.at;
@@ -356,6 +382,9 @@ export default class SwarmStudio extends View {
   }
 
   async close() {
+    this.closed = true;
+    this.pollTask?.cancel();
+    this.walkTask?.cancel();
     this.stopWatch();
   }
 

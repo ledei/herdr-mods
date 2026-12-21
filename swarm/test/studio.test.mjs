@@ -242,12 +242,13 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
   `;
   const herdrSrc = `
     export const appHome = () => "/tmp/herdr-test-home";
+    export const window = () => ({ visible: globalThis.__testVisible !== false });
     export const checking = () => false;
     export const closeOverlay = () => {};
     export const exec = async (cmd, args) => { globalThis.__testExecCalls.push([cmd, args]); return { code: 0, stdout: globalThis.__testReply || '{"ok":true}', stderr: "" }; };
     export const focused = () => globalThis.__testFocus || ({ terminal: "t1", tab: "tb1" });
     export const agents = () => globalThis.__testAgents || [{ address: "t1", tab: "tb1" }];
-    export const nextCommand = () => null;
+    export const nextCommand = () => new Promise((resolve) => { (globalThis.__testCommands ??= []).push(resolve); });
     export const notify = () => {};
     export const openOverlay = (o) => { globalThis.__testOverlays.push(o); return "ov-1"; };
     export const run = () => {};
@@ -292,12 +293,24 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
   try {
     const { default: SwarmStudio } = await import(`../mod/main.js?t=${Date.now()}`);
     const view = new SwarmStudio();
+    const timers = { every: { cancelled: 0 }, after: { calls: [], cancelled: 0 } };
     const cx = {
       notify: () => { notifyCount += 1; },
       spawn: (fn) => { spawnCount += 1; void fn(cx); },
-      timer: { every: () => {} },
+      timer: {
+        every: () => ({ cancel: () => { timers.every.cancelled += 1; } }),
+        after: (ms, fn) => { timers.after.calls.push({ ms, fn }); return { cancel: () => { timers.after.cancelled += 1; } }; },
+      },
     };
     view.init({}, cx);
+    assert.equal(timers.after.calls.length, 1, "init arms exactly one walk timer");
+    // nextCommand() is a pending promise: one listener, however often the poll ticks.
+    assert.equal(globalThis.__testCommands.length, 1, "init waits for key commands once");
+    for (let i = 0; i < 5; i++) view.tick(cx);
+    assert.equal(globalThis.__testCommands.length, 1, "tick never waits for commands itself");
+    globalThis.__testCommands[0]("");
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(globalThis.__testCommands.length, 2, "a command re-arms the single listener");
     // Reset counters after init's initial refresh
     notifyCount = 0;
     spawnCount = 0;
@@ -341,6 +354,14 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
       assert.equal(W[W.length - 1], fresh, "the cancelled loop does not re-arm");
       await view.close();
       assert.equal(fresh.cancelled, true, "close cancels the watch");
+      // close() also cancels both timers, and a walk step already in flight does not re-arm.
+      assert.equal(timers.every.cancelled, 1);
+      assert.equal(timers.after.cancelled, 1);
+      const timersArmed = timers.after.calls.length;
+      timers.after.calls[timersArmed - 1].fn(cx);
+      assert.equal(timers.after.calls.length, timersArmed, "a closed view arms no more timers");
+      view.closed = false; // the rest of this test keeps using the view
+      view.scheduleWalk(cx, 50);
       // Noise under worktrees/, logs/ and hall.json does not refresh; a root path does.
       view.watchSwarm("s-c", cx);
       const live = () => globalThis.__testWatches.filter((x) => !x.done && !x.cancelled);
@@ -472,6 +493,14 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     view.lastWalk = Date.now() - 100;
     view.walk(cx);
     assert.equal(view.actors.get("rev").street?.from, null, "rev is on the street");
+    assert.ok([50, 250].includes(view.walk(cx)), "walk returns the delay to its next step");
+    globalThis.__testVisible = false;
+    assert.equal(view.walk(cx), 1000, "a hidden window slows the walk to a crawl");
+    globalThis.__testVisible = true;
+    // Each walk step re-arms one timer; none pile up.
+    const before = timers.after.calls.length;
+    timers.after.calls[before - 1].fn(cx);
+    assert.equal(timers.after.calls.length, before + 1, "a step arms exactly the next one");
     renderedIds.clear();
     view.render(cx);
     assert.ok(renderedIds.has("hall-card-archive") && renderedIds.has("spr-rev") && renderedIds.has("bay-rev") && renderedIds.has("street-lane"));
@@ -495,7 +524,10 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     view.sendBoardPost(cx);
     await new Promise((r) => setTimeout(r, 10));
     assert.ok(execCalls.some(([, args]) => args[0] === "call" && args[1] === "swarm_post"));
+
   } finally {
+    delete globalThis.__testVisible;
+    delete globalThis.__testCommands;
     hooks.deregister();
     delete globalThis.__testMakeEl;
     delete globalThis.__testExecCalls;
