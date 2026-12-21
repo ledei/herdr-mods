@@ -43,4 +43,5 @@ Stay in orchestration mode when running a team: plan, spawn workers, review diff
 When your prompt starts with `<swarm id="..." member="..." ...>`:
 - Stay strictly inside your assigned workspace (`worktree`: only your worktree; `split`: only your allowlist; `reviewer`: read-only checks).
 - Write noisy build/test logs to the log file named in your brief and post only `TOUCHED:` files, a concise summary, and proof commands via `swarm_post`.
+- Mark your step finished on the plan with a final `swarm_post` of kind `done`. A reviewer or verifier whose verdict is clean may instead open that post with `VERIFIED`. A `review` post that lacks `VERIFIED` (findings, "ok-to-merge" notes) leaves the step open, so the plan keeps showing it as Waiting.
 - `@mention` teammates (such as `@verifier` or `@coordinator`) directly on the board via `swarm_post` instead of waiting silently.
