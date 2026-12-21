@@ -5,12 +5,18 @@
 // state.js and sizes.js are copied in by install.sh (panel/lib).
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, panes, openOverlay, theme, shared, setShared, layout, keys, run, checking, notify, readTextFile, appHome, window } from "herdr";
-import { PANELS, seen, record, ask, resolveTarget, offer, hint, migrateMem, panelOf, isAgentTab, activePayload } from "./state.js";
+import { spaces, panes, openOverlay, theme, shared, setShared, layout, keys, run, checking, notify, readTextFile, writeTextFile, appHome, window, exec, watchFolder } from "herdr";
+import { PANELS, seen, record, ask, resolveTarget, offer, hint, migrateMem, panelOf, isAgentTab, activePayload, tabFor } from "./state.js";
+import { emptyOwners, applyOp, release, freshAsks } from "./owners.js";
+import { questLog } from "./qlog.js";
 import { sizeCmds, withSizes } from "./sizes.js";
 import { devlog } from "./devlog.js";
 const log = devlog("panel-header");
 const LOADED = new Date().toISOString(); // module code runs once per source version: a new value means a reload
+
+const PROVIDER = { claude: "#d97757", agy: "#5b9cf6", codex: "#34c78b" };
+const OWNER_OPS = new Set(["take", "release", "takeback", "allow"]);
+const TYPING_MS = 3000;
 
 const keyOf = (id) => hint(keys().find((k) => k.action === `mod.open:panel-${id}`)?.keys);
 
@@ -23,6 +29,12 @@ export default class PanelHeader extends View {
     this.fileTicks = 0;
     this.readingAsk = false;
     this.pendingFileAsk = null;
+    try { this.owners = { ...emptyOwners(), ...JSON.parse(localStorage.getItem("owners") ?? "{}") }; } catch { this.owners = emptyOwners(); }
+    this.askStart = Date.now(); // request files from before startup are ignored
+    this.seenAsks = new Set();
+    this.queue = []; // asks read from data/panel/ask/, applied in order
+    this.held = []; // window commands an agent's ask wanted while the person was typing
+    this.mirror = { busy: false, dirty: false };
     this.sizeSent = { key: "", at: 0 };
     this.lastPublished = "";
     this.hoverTab = null;
@@ -30,6 +42,84 @@ export default class PanelHeader extends View {
     log("init", { loaded: LOADED });
     log.watchGaps(cx);
     cx.timer.every(50, (cx) => this.tick(cx));
+    this.setOwners(this.owners);
+    cx.spawn((cx) => this.watchAsks(cx));
+  }
+
+  // One file per request in data/panel/ask/: woken by the folder watch, so no timer reads the disk.
+  async watchAsks(_cx) {
+    const dir = `${appHome()}/data/panel/ask`;
+    try {
+      await exec("/bin/mkdir", ["-p", dir]);
+      for (;;) {
+        const r = await exec("/bin/ls", ["-1", dir]);
+        for (const name of freshAsks(r.stdout.split("\n"), this.seenAsks, this.askStart)) {
+          this.seenAsks.add(name);
+          const txt = await readTextFile(`${dir}/${name}`);
+          try { const req = JSON.parse(txt ?? ""); if (req && typeof req.op === "string") this.queue.push(req); } catch (e) { log.error("ask-file", e); }
+        }
+        await watchFolder(dir);
+      }
+    } catch (e) { log.error("watch-asks", e); }
+  }
+
+  typing() {
+    const at = shared("panel.typing"); // ms timestamp, set by whatever sees the person's keys (the chat)
+    return typeof at === "number" && Date.now() - at < TYPING_MS;
+  }
+
+  // The single writer of panel.owners and its file mirror (data/panel/owners.json, read by the CLI and the MCP gates).
+  setOwners(next) {
+    this.owners = next;
+    try { localStorage.setItem("owners", JSON.stringify(next)); } catch {}
+    setShared("panel.owners", next);
+    void this.writeMirror();
+  }
+
+  async writeMirror() {
+    if (this.mirror.busy) { this.mirror.dirty = true; return; }
+    this.mirror.busy = true;
+    try {
+      const file = `${appHome()}/data/panel/owners.json`;
+      await exec("/bin/mkdir", ["-p", `${appHome()}/data/panel`]);
+      await writeTextFile(file, JSON.stringify({ ...this.owners, at: Date.now() }), await readTextFile(file));
+    } catch (e) { log.error("mirror", e); }
+    this.mirror.busy = false;
+    if (this.mirror.dirty) { this.mirror.dirty = false; void this.writeMirror(); }
+  }
+
+  // take / release / takeback / allow. A refused take changes nothing (the CLI and the MCP gate already told the agent).
+  ownerOp(req, s) {
+    if (!OWNER_OPS.has(req.op)) return false;
+    const t = req.terminal ? resolveTarget(req, spaces(), panes()) : { targetSpace: s.space, targetSession: s.session, invalid: false };
+    if (t.invalid) return true;
+    const titles = { ...(shared("browser.tabs")?.titles ?? {}), ...(shared("atelier.tabs")?.titles ?? {}) };
+    const ctx = {
+      tabOf: (kind) => tabFor(this.mem, kind, t.targetSpace ?? s.space, t.targetSession ?? s.session),
+      labelOf: (id) => titles[id] || PANELS.find((p) => p.id === panelOf(id))?.label || id,
+      now: Date.now(),
+    };
+    const r = applyOp(this.owners, req, ctx);
+    if (!r) return false;
+    if (r.refused) { log("take-refused", { by: req.by, id: req.id, why: r.refused }); return true; }
+    if (r.events.length) { this.setOwners(r.owners); for (const ev of r.events) { log("owner", ev); questLog(ev); } }
+    return true;
+  }
+
+  // A closed tab ends its drive: no banner for a tab that is gone.
+  dropGone() {
+    const open = new Set(Object.values(this.mem.tabs ?? {}).flatMap((e) => e?.open ?? []));
+    let o = this.owners, events = [];
+    for (const [id, e] of Object.entries(this.owners.tabs ?? {})) {
+      if (e.mode !== "driving-yours" || !id.includes(":") || isAgentTab(id) || open.has(id)) continue;
+      const r = release(o, id, e.driver, Date.now());
+      o = r.owners; events = events.concat(r.events);
+    }
+    if (events.length) { this.setOwners(o); for (const ev of events) { log("owner", ev); questLog(ev); } }
+  }
+
+  takeBack(id) {
+    this.ownerOp({ op: "takeback", id, at: Date.now() }, this.look().s);
   }
 
   look() {
@@ -78,11 +168,13 @@ export default class PanelHeader extends View {
       this.apply(tree, r.cmds);
     }
     const applyAsk = (req) => {
+      if (this.ownerOp(req, s)) return;
       const target = resolveTarget(req, spaces(), panes());
       if (target.invalid) return;
       const scoped = target.targetSpace ? { ...req, targetSpace: target.targetSpace, targetSession: target.targetSession } : req;
-      const q = ask(this.mem, scoped, { ...s, now: Date.now() });
+      const q = ask(this.mem, scoped, { ...s, now: Date.now(), typing: this.typing() });
       if (q.error) notify({ title: q.error, level: "warning" });
+      if (q.held?.length) this.held = q.held;
       this.keep(q.mem);
       if (q.cmds.length) {
         acted = true;
@@ -94,6 +186,14 @@ export default class PanelHeader extends View {
     if (a && a.at !== this.asked) {
       this.asked = a.at;
       applyAsk(a);
+    }
+    while (this.queue.length) applyAsk(this.queue.shift());
+    if (this.held.length && !this.typing()) {
+      const cmds = this.held;
+      this.held = [];
+      acted = true;
+      this.publish(s.space, agents, s.session);
+      this.apply(tree, cmds);
     }
     if (this.pendingFileAsk) {
       const fa = this.pendingFileAsk;
@@ -130,6 +230,7 @@ export default class PanelHeader extends View {
       }
     }
     this.publish(s.space, agents, s.session);
+    if (Object.keys(this.owners.tabs ?? {}).length) this.dropGone();
     const panels = offer(shared("workspace.panels"), s.ids);
     if (panels) setShared("workspace.panels", panels);
     if (!acted) this.syncSizes(tree);
@@ -180,7 +281,9 @@ export default class PanelHeader extends View {
         : kind === "atelier" ? (atelierMeta.titles?.[tabId] || p.label)
         : p.label;
       const on = Boolean(s.shown && (activeId === tabId || (!activeId && s.active === kind)));
-      open.push({ id: tabId, kind, label, tooltip: label, icon: p.icon, on, agent: false });
+      const drive = this.owners.tabs?.[tabId];
+      const driven = drive?.mode === "driving-yours" ? drive : null;
+      open.push({ id: tabId, kind, label, tooltip: driven ? `${label}: ${driven.agent?.name ?? "an agent"} is driving` : label, icon: p.icon, on, agent: false, driven });
     }
     if (s.ids.includes("browser")) {
       for (const a of browserMeta.agents ?? []) {
@@ -190,6 +293,8 @@ export default class PanelHeader extends View {
       }
     }
 
+    const drivenNow = open.find((x) => x.on && x.driven);
+    const banner = drivenNow ? { ...drivenNow.driven, id: drivenNow.id } : null;
     const counts = {};
     for (const tabId of spaceEntry?.open ?? []) {
       const k = panelOf(tabId);
@@ -210,6 +315,7 @@ export default class PanelHeader extends View {
         .on_mouse_down("middle", (_e, cx) => { cx.stop_propagation(); this.close_(item.id); cx.notify(); })
         .on_click((_e, cx) => { this.select_(item.id); cx.notify(); })
         .child(svg(item.icon).size(13).flex_none().when(item.agent && !item.on, (el) => el.text_color(t.accent)))
+        .when(item.driven, (el) => el.child(div().size(6).flex_none().rounded(3).bg(PROVIDER[item.driven.agent?.provider] ?? t.accent)))
         .child(div().flex_1().min_w(0).truncate().child(item.label))
         .when(showClose, (el) => el.child(div().id(`panel-close-${item.id}`).flex_none().text_color(t.dim).hover((st) => st.text_color(t.foreground)).tooltip(`Close ${item.label}`)
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -225,6 +331,17 @@ export default class PanelHeader extends View {
         const b = e.bounds;
         openOverlay({ mod: "panel-menu", kind: "popup", width: 236, height: 8 + 32 * Math.max(2, menu.length), props: { menu, open: open.map((p) => p.kind) }, ...(b ? { at: { x: b.x, y: b.y + b.height + 4 } } : {}) });
       })))
+      .when(Boolean(banner), (el) => el.child(this.banner(t, banner)))
       .child(div().flex_1());
+  }
+
+  // Who is driving the tab you are on, with Take back. The design's full-width bar needs a taller header than the layout
+  // gives (36 px), so it sits in the tab row; Take back ends the drive at once.
+  banner(t, drive) {
+    const color = PROVIDER[drive.agent?.provider] ?? t.accent;
+    return h_flex().id("panel-drive").h(26).flex_none().ml(4).pl(8).pr(3).gap(8).items_center().rounded(6).bg(t.selected).border_l(2).border_color(color).text_size(12)
+      .child(div().text_color(t.foreground).child(`${drive.agent?.name ?? "An agent"} is driving this tab`))
+      .child(div().id("panel-takeback").h(20).px(8).flex().items_center().rounded(4).text_color(t.background).bg(t.foreground).font_weight(600).tooltip("End the drive now; the agent moves to its own tab")
+        .hover((st) => st.bg(t.muted)).on_click((_e, cx) => { this.takeBack(drive.id); cx.notify(); }).child("Take back"));
   }
 }
