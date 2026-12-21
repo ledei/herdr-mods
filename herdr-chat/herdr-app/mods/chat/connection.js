@@ -148,7 +148,7 @@ export class Connection {
   set(status, error, cx) {
     if (this.status === status && this.error === error) return;
     chatlog("connection", { chat: this.o.chat, from: this.status, to: status, error: error ?? null, connects: this.connects });
-    if (status === "failed" || status === "reconnecting" || status === "stopped" || error) chatFlush();
+    if (status === "failed" || status === "reconnecting" || status === "stopped" || error) chatFlush(cx);
     this.status = status;
     this.error = error ?? null;
     this.o.onChange?.(cx);
@@ -162,7 +162,7 @@ export class Connection {
         } catch (e) {
           this.o.log?.(`connection: ${message(e)}`);
           chatlog.error("connection loop", e);
-          chatFlush();
+          chatFlush(cx);
           if (!this.closed) this.set(this.connects ? "reconnecting" : "connecting", message(e), cx);
         }
         this.failPending("disconnected");
@@ -204,7 +204,7 @@ export class Connection {
       link = await openLink(entry);
     } catch (e) {
       chatlog("open failed", { chat: this.o.chat, port: entry.wsPort ?? entry.port, pid: entry.pid, message: message(e) });
-      chatFlush();
+      chatFlush(cx);
       await this.ensureHost(cx, entry);
       return;
     }
@@ -245,7 +245,7 @@ export class Connection {
         // A wrong token (a newer host wrote the registry) closes without a reply.
         this.o.log?.("closed before welcome");
         chatlog("closed before welcome", { chat: this.o.chat, hint: "token mismatch?" });
-        chatFlush();
+        chatFlush(cx);
       }
     } finally {
       chatlog("link closed", { chat: this.o.chat, closing: this.closed });
@@ -294,7 +294,7 @@ export class Connection {
       this.started = null;
       this.startFailed = true;
       chatlog("host start failed", { chat: this.o.chat, why: "config.json has no host" });
-      chatFlush();
+      chatFlush(cx);
       this.set("failed", `mods/${MOD}/config.json has no "host"`, cx);
       return;
     }
@@ -329,7 +329,7 @@ export class Connection {
       if (this.started === started) this.started = null;
       this.startFailed = true;
       chatlog("host start failed", { chat: this.o.chat, code: r.code, output: (r.stderr || r.stdout).trim().slice(0, 300) });
-      chatFlush();
+      chatFlush(cx);
       this.set("failed", startError((r.stderr || r.stdout).trim(), this.o.cwd), cx);
       return;
     }

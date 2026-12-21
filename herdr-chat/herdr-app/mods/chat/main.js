@@ -674,7 +674,7 @@ export default class HerdrChat extends View {
     else this.conn.restart();
     const kill = () => run("terminal.kill", { terminal: term.address });
     chatlog("replace host", { chat: this.chat, from, terminal: term.address, freshSession });
-    if (this.conn.status === "connected") this.req("shutdown", {}, cx, { timeout: 5000 }).catch((e) => { chatlog.error("host shutdown (killing it)", e); chatFlush(); kill(); });
+    if (this.conn.status === "connected") this.req("shutdown", {}, cx, { timeout: 5000 }).catch((e) => { chatlog.error("host shutdown (killing it)", e); chatFlush(cx); kill(); });
     else kill();
   }
 
@@ -1050,7 +1050,7 @@ export default class HerdrChat extends View {
   onRecord(rec, cx) {
     if (rec.t === "welcome") {
       cx.spawn(async (cx) => {
-        const note = await this.updater.onWelcome(rec, this.healing?.oldPid);
+        const note = await this.updater.onWelcome(rec, this.healing?.oldPid, cx);
         if (note) this.flash(note, cx);
         this.debug.mark();
         cx.notify();
@@ -3216,7 +3216,7 @@ export default class HerdrChat extends View {
         if (input) this.typeWhenIdle(this.handoff.terminal, input);
       } catch (e) {
         chatlog.error(`handoff ${name}`, e);
-        chatFlush();
+        chatFlush(cx);
         this.flash(`/${name}: ${message(e)}`, cx);
         const wasSession = this.handoff?.mode === "session"; // (a utility never stopped the agent)
         this.handoff = null;

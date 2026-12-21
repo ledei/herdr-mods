@@ -81,7 +81,7 @@ async function http(d, method, path, body) {
 
 export default class Atelier extends View {
   init(_props, cx) {
-    dlog("reload", { build: BUILD, copy: props()?.overlay ? "overlay" : "panel" });
+    if (!checking()) dlog("reload", { build: BUILD, copy: props()?.overlay ? "overlay" : "panel" });
     if (!checking()) dlog.watchGaps(cx);
     // The old float window (before T3c) may come back from a saved state: it must not start a second session.
     if (props()?.overlay) { this.stale = true; if (!checking()) closeOverlay(props().overlay); return; }

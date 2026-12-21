@@ -90,7 +90,7 @@ export class Updater {
   }
 
   /** A welcome: config.json again (a new install may have come); the note when it's the new host. Returns a flash text or null. */
-  async onWelcome(rec, oldPid) {
+  async onWelcome(rec, oldPid, cx) {
     await this.load();
     if (!this.updatingTo || rec.host?.pid === oldPid) return null;
     const to = this.updatingTo;
@@ -98,7 +98,7 @@ export class Updater {
     this.wanted = false;
     if (older(rec.host, this.cfg)) {
       chatlog("host update failed", { got: rec.host?.build ?? null, install: this.cfg?.build ?? null });
-      chatFlush();
+      chatFlush(cx);
       this.log(`restarted, but the host says ${rec.host?.build ?? "no build"}, the install ${this.cfg?.build}`);
       return null;
     }
