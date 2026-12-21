@@ -843,6 +843,14 @@ async fn person_drive(home: &Path, base: &str, a: &mut Agent, c: &mut Checks) {
     let person = user_url_until(&mut p, id, |u| u.contains("?mine")).await;
     c.check("[a] drive: an explicit tab id is still the agent's own", r.ok && !person.contains("?mine") && person.contains("?driven"), &format!("{} | person {person}", r.text));
 
+    // A take the map lists of a person's tab herdr-web does not have (the helper restarted, say): every call says how out.
+    let _ = std::fs::write(pdir.join("owners.json"), owners(json!({"allow": true, "taken": {}}), true).replace(id, "browser:8"));
+    let r1 = a.tool("browser_click", json!({"x": 5, "y": 5})).await;
+    let r2 = a.tool("browser_click", json!({"x": 5, "y": 5})).await;
+    let gone = |r: &Res| !r.ok && r.text.contains("is not open in the browser now") && r.text.contains("herdr-panel release browser:8");
+    c.check("drive: a take of a tab herdr-web does not have says how out, every call", gone(&r1) && gone(&r2), &format!("{} | {}", r1.text, r2.text));
+    let _ = std::fs::write(pdir.join("owners.json"), owners(json!({"allow": true, "taken": {}}), true));
+
     // Take back: the map lists the tab as taken (the drive entry gone). The next call says the drive ended and does
     // nothing; the one after acts in the agent's own tab.
     let _ = std::fs::write(pdir.join("owners.json"), owners(json!({"allow": true, "taken": {format!("selftest-a|{id}"): {"kind": "browser", "at": 2}}}), false));

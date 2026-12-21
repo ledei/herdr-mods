@@ -39,7 +39,8 @@ pub enum Route {
 pub fn route(owners: &Value, who: Option<&Who>) -> Route {
     let Some(who) = who else { return Route::Own };
     let Some(tabs) = owners.get("tabs").and_then(Value::as_object) else { return Route::Own };
-    let hit = tabs.iter().find(|(_, e)| e["driver"] == who.by.as_str() && e["kind"] == "browser" && e["mode"] == "driving-yours");
+    // Only a tab of the person's ("browser:<n>"): not an agent tab, not the bare panel name (no browser tab was open).
+    let hit = tabs.iter().find(|(id, e)| id.starts_with("browser:") && e["driver"] == who.by.as_str() && e["kind"] == "browser" && e["mode"] == "driving-yours");
     let Some((tab, _)) = hit else { return Route::Own };
     let q = &owners["quests"][who.quest.as_str()];
     if q["allow"] == false {

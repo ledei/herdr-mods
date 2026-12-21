@@ -146,7 +146,8 @@ func run(_ g: Group, _ j: Job) {
   if j.tool == "tabs" { tabsTool(g, j); return }
   let t: Tab
   if let id = a["drive"] as? String { // the person's tab, taken with herdr-panel take (Rust routed it; the map must agree)
-    guard let x = drivenTab(g, id) else { j.fail(driveRefused); return }
+    guard driveAllowed(g, id) else { j.fail(driveRefused); return }
+    guard let x = groups["user"]?.tabs.first(where: { $0.id == id }) else { j.fail(driveGone(id)); return }
     t = x
     cursorBegin(t, j)
   } else if let n = a["tab"] as? NSNumber {
@@ -549,17 +550,17 @@ func view(_ c: Conn, _ j: Job) {
 
 let driveRefused = "the side panel lists no drive of the person's tab by you now (taken back, released, or the tab closed); your tools act in your own tab: call browser_read_page there"
 
-/// The person's tab `id` when the side panel's map (data/panel/owners.json, written by panel-header) still lists this
-/// group's terminal as driving it and the quest allows it. A second check behind Rust: anything else is nil.
-func drivenTab(_ g: Group, _ id: String) -> Tab? {
+func driveGone(_ id: String) -> String { "the person's tab you took (\(id)) is not open in the browser now; release it (herdr-panel release \(id)), or pass tab (one of yours from browser_tabs)" }
+
+/// True when the side panel's map (data/panel/owners.json, written by panel-header) still lists this group's terminal
+/// as driving the person's tab `id` and the quest allows it. A second check behind Rust.
+func driveAllowed(_ g: Group, _ id: String) -> Bool {
   let file = webDir.deletingLastPathComponent().appendingPathComponent("panel/owners.json")
   guard let term = g.terminal, let d = try? Data(contentsOf: file), let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
         let e = (o["tabs"] as? [String: Any])?[id] as? [String: Any],
-        e["driver"] as? String == term, e["kind"] as? String == "browser", e["mode"] as? String == "driving-yours" else { return nil }
-  if let q = (o["quests"] as? [String: Any])?[e["quest"] as? String ?? ""] as? [String: Any] {
-    if q["allow"] as? Bool == false || (q["taken"] as? [String: Any])?["\(term)|\(id)"] != nil { return nil }
-  }
-  return groups["user"]?.tabs.first { $0.id == id }
+        e["driver"] as? String == term, e["kind"] as? String == "browser", e["mode"] as? String == "driving-yours" else { return false }
+  let q = (o["quests"] as? [String: Any])?[e["quest"] as? String ?? ""] as? [String: Any]
+  return q?["allow"] as? Bool != false && (q?["taken"] as? [String: Any])?["\(term)|\(id)"] == nil
 }
 
 /// The agent's named cursor (QuestTabs.dc.html state 1): a pointer in its provider colour with its name beside it, over

@@ -46,6 +46,7 @@ export function check(o, req) {
 /** An agent drives the person's tab (or opens its own, own: true). req: {by, name, provider, role, quest, tabId, kind, label, own?}. */
 export function take(o, req, now) {
   if (!req?.by) return { owners: o, refused: DENY.nobody, events: [] };
+  if (String(req.tabId ?? "").startsWith("browser-agent:")) req = { ...req, own: true }; // an agent tab is never the person's
   const c = check(o, req);
   if (!c.ok) return { owners: o, refused: c.reason, events: [] };
   const cur = o.tabs?.[req.tabId];
@@ -160,7 +161,8 @@ export function openPlan(o, req, ctx) {
  *  (browser/helpers/chrome/src/drive.rs) follows the same rules; panel/test/fixtures/browser-route.json pins both. */
 export function browserRoute(o, who) {
   if (!who?.by || !o || typeof o !== "object") return { target: "own" };
-  const hit = Object.entries(o.tabs ?? {}).find(([, e]) => e?.driver === who.by && e.kind === "browser" && e.mode === "driving-yours");
+  // Only a tab of the person's ("browser:<n>"): not an agent tab, not the bare panel name (no browser tab was open).
+  const hit = Object.entries(o.tabs ?? {}).find(([id, e]) => id.startsWith("browser:") && e?.driver === who.by && e.kind === "browser" && e.mode === "driving-yours");
   if (!hit) return { target: "own" };
   const c = check(o, { ...who, kind: "browser", tabId: hit[0] });
   return c.ok ? { target: "drive", tab: hit[0] } : { target: "refused", reason: c.reason };

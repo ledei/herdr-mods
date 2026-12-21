@@ -257,3 +257,10 @@ test("memberNames: terminal to name and provider over every quest's members.json
   const b = { members: { be: { name: "be-api", provider: "claude", terminal: "t30" } } };
   assert.deepEqual(memberNames([a, null, "junk", b]), { t1: { name: "coordinator", provider: "claude" }, t21: { name: "fe-dev", provider: "codex" }, t30: { name: "be-api", provider: "claude" } });
 });
+
+test("a take of the agent's own browser tab is its own tab: no banner, nothing of the person's is taken", () => {
+  const r = take(emptyOwners(), { ...fe, tabId: "browser-agent:t:t21:a4", kind: "browser", label: "health" }, 1);
+  assert.equal(r.owners.tabs["browser-agent:t:t21:a4"].mode, "own");
+  assert.deepEqual(r.events.map((e) => e.type), ["own"]);
+  assert.equal(panelLine(r.owners, "browser-agent:t:t21:a4", { now: 2 }).mode, "own");
+});

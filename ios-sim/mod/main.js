@@ -579,7 +579,7 @@ export default class IosSim extends View {
         .child(this.stageContent(t, z)))
       .when(this.annotating, (el) => el.child(div().flex_none().w_full().px(PAD).pb(PAD).flex().justify_center().child(this.card(t))))
       .child(this.statusLine(t))
-      .when(this.picking, (el) => el.child(this.menu(t, TOOLBAR - 4, 8)));
+      .when(this.picking, (el) => el.child(this.menu(t, TOOLBAR - 4 + driveHeight(driveLine("simulator")) / (this.z || 1), 8))); // under the toolbar, below any drive line
   }
 
   /** The phone fitted to the phone area, in points, with its offset there (whole points). */
