@@ -51,7 +51,10 @@ const CLEAR_MS = () => num(process.env.HERDR_CHAT_CLAUDE_CLEAR_MS, 15_000);
 /** A model without its context suffix: `opus[1m]` → `opus`, `claude-opus-5-5[1m]` → `claude-opus-5-5`. */
 const withoutContext = (model: string) => model.replace(/\[[^\]]+\]$/, "");
 /** A supportedModels entry's name as the chip and picker show it: "Sonnet 5.5 (recommended)" → "Sonnet 5.5". */
-const displayName = (m: Rec) => {
+/** A command whose description ends in "(user)", "(project)", "(plugin …)" or "(managed)" is a skill. [^()]: linear (was quadratic on "(plugin" repeated). */
+export const commandSource = (description: string): "skill" | "extension" =>
+  /\((?:user|project|plugin[^()]*|managed)\)\s*$/.test(description) ? "skill" : "extension";
+export const displayName = (m: Rec) => {
   const s = String(m.displayName ?? m.value), at = /\(recommended\)\s*$/i.exec(s)?.index; // no leading \s*: quadratic on spaces
   return at === undefined ? s : s.slice(0, at).trimEnd();
 };
@@ -711,7 +714,7 @@ export class ClaudeAdapter implements ProviderAdapter {
       .filter((c) => c && typeof c.name === "string" && !hidden.has(c.name))
       .map((c) => {
         const description = typeof c.description === "string" ? c.description : "";
-        return { name: c.name, description, source: /\((user|project|plugin[^)]*|managed)\)\s*$/.test(description) ? "skill" : "extension" };
+        return { name: c.name, description, source: commandSource(description) };
       });
   }
 

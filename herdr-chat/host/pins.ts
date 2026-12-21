@@ -164,6 +164,11 @@ export function stripPosterTail(text: string, key: string | null): string {
   return want.length === got.length && timingSafeEqual(want, got) ? before : text;
 }
 
+/** The poster with `line` added on a line of its own. (?<!\n): one try per run of newlines, linear (\n+$ was quadratic). */
+export function withLine(poster: string, line: string): string {
+  return `${poster.replace(/(?<!\n)\n+$/, "")}${poster.trim() ? "\n" : ""}${line}`;
+}
+
 // ---------------------------------------------------------------- the store
 
 const empty = (): Stored => ({ secret: randomBytes(32).toString("hex"), poster: "", rev: 0, edited: null, undo: null, marks: [], unseen: 0, pins: [], pending: [], history: [{ rev: 0, text: "", by: null }] });

@@ -27,6 +27,6 @@ export function asSent(p: Prompt): string {
 /** A message `stackedSkills` wrote, back as typed (`/a /b rest`); any other text as it is. */
 export function typedSkills(text: string): string {
   if (!text.startsWith(LEAD)) return text;
-  const m = /^ ((?:\/\S+ ?)+)(?:\n\n([\s\S]*))?$/.exec(text.slice(LEAD.length));
+  const m = /^ (\/\S+(?: \/\S+)* ?)(?:\n\n([\s\S]*))?$/.exec(text.slice(LEAD.length)); // not (\/\S+ ?)+: exponential on "/a/a/a…"
   return m ? `${m[1]!.trim()}${m[2] ? ` ${m[2]}` : ""}` : text;
 }
