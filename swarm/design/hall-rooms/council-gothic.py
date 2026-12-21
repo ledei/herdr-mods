@@ -189,4 +189,18 @@ def band(c):
             c.box(x + 1, y + 1, 14, 6, (SLATE[0], SLATE[1], SLATE[2], SLATE[3]), outline=False)
             c.hl(x, y, 16, SLATE[0]); c.vl(x, y, 8, SLATE[0])
     c.vl(1, 0, c.H, STONE[3], .4); c.vl(W - 2, 0, c.H, STONE[0])
-grow(cv, 134, band).save(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'council-gothic-160.png')); print('ok')
+big = grow(cv, 134, band)
+big.save(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'council-gothic-160.png'))
+# Front layers for the Hall, cut from the 160 px base so they match it pixel for pixel: the table (with what stands
+# on it) hides the back row's legs; the high chair backs of the front row hide the lower half of whoever sits there.
+def cut_layer(inside, name):
+    f = Canvas(W, big.H)
+    for y in range(big.H):
+        for x in range(W):
+            if inside(x, y): f.buf[y][x] = big.buf[y][x]
+    f.save(os.path.join(os.path.dirname(os.path.abspath(__file__)), name))
+cut_layer(lambda x, y: 42 <= x <= 166 and 74 <= y <= 106, 'council-table.png')
+mask = Canvas(W, big.H)
+cv = mask
+for cx_ in (72, 104, 136): chair_front(cx_, 98)
+cut_layer(lambda x, y: mask.buf[y][x][3] > 0 and y >= 102, 'council-chairs.png'); print('ok')
