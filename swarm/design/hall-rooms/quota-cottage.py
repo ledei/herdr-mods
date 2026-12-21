@@ -138,6 +138,14 @@ def back():
     cv.rect(9, 58, 46, 8, LINEN[2]); cv.hl(9, 58, 46, LINEN[3])
     cv.ell(14, 58, 5, 3, LINEN[3]); cv.ell(19, 59, 6, 3.5, KNIT[3]); [cv.vl(x, 57, 5, KNIT[1], .5) for x in range(15, 24, 2)]
     cv.save(os.path.join(OUT, 'quota-cottage.png'))
+    # The Hall's 160 px room (pixlib.grow): the same floorboards on a taller canvas fill the new band.
+    def band(c):
+        c.rect(0, 0, W, c.H, '#080503')
+        for row, y in enumerate(range(60, c.H - 8, 5)):
+            c.rect(2, y, W - 4, 5, FLOORW[2] if row % 2 else FLOORW[1]); c.hl(2, y, W - 4, FLOORW[0])
+            for x in range((row * 19) % 31, W, 31): c.vl(x, y + 1, 4, FLOORW[0])
+            for _ in range(8): c.hl(2 + c.rnd.randrange(W - 8), y + 2, c.rnd.choice([3, 5]), FLOORW[3], .4)
+    grow(cv, 120, band).save(os.path.join(OUT, 'quota-cottage-160.png'))
 
 def front():
     f = Canvas(W, H, 62)
@@ -163,5 +171,6 @@ def front():
     f.box(5, 76, 4, 14, WOODB)
     f.ell(32, 92, 28, 2, '#000000', .45)
     f.save(os.path.join(OUT, 'quota-cottage-front.png'))
+    grow(f, 120).save(os.path.join(OUT, 'quota-cottage-front-160.png'))
 
 back(); front()

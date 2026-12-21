@@ -180,4 +180,13 @@ candelabra(36, 132); candelabra(172, 132)
 cv.rect(0, 134, 88, 10, '#08090b'); cv.rect(120, 134, 88, 10, '#08090b')
 cv.hl(0, 134, 88, STONE[3]); cv.hl(120, 134, 88, STONE[3])
 cv.vl(1, 0, 134, STONE[3], .4); cv.vl(W - 2, 0, 134, STONE[0])
-cv.save(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'council-gothic.png')); print('ok')
+cv.save(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'council-gothic.png'))
+# The Hall's 160 px room (pixlib.grow): the same slate floor on a taller canvas fills the new band.
+def band(c):
+    c.rect(0, 57, W, c.H - 57, SLATE[1])
+    for row, y in enumerate(range(57, c.H, 8)):
+        for x in range(-(row % 2) * 8, W, 16):
+            c.box(x + 1, y + 1, 14, 6, (SLATE[0], SLATE[1], SLATE[2], SLATE[3]), outline=False)
+            c.hl(x, y, 16, SLATE[0]); c.vl(x, y, 8, SLATE[0])
+    c.vl(1, 0, c.H, STONE[3], .4); c.vl(W - 2, 0, c.H, STONE[0])
+grow(cv, 134, band).save(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'council-gothic-160.png')); print('ok')

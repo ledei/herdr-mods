@@ -130,3 +130,48 @@ def tallplant(cv, x, y):
             cv.P(x + dx + sway, j, LEAF[1 + (k % 3)])
             if (j + k) % 4 == 0: cv.P(x + dx + sway + (1 if k % 2 else -1), j, LEAF[3]); cv.P(x + dx + sway + (2 if k % 2 else -2), j + 1, LEAF[2])
     cv.shadow(x - 2, y, 14, 3)
+
+# ---------------------------------------------------------------- Hall build helpers (not used by the canvas renders)
+ROOM_H = 160   # every Hall room is one height (asked Dec 21)
+
+def load_png(path):
+    """Reads an 8-bit RGB or RGBA, non-interlaced PNG into a Canvas."""
+    data = open(path, 'rb').read()
+    pos, idat, w = 8, b'', 0
+    while pos < len(data):
+        n, = struct.unpack('>I', data[pos:pos + 4]); t = data[pos + 4:pos + 8]; d = data[pos + 8:pos + 8 + n]; pos += 12 + n
+        if t == b'IHDR':
+            w, h, depth, ctype, _, _, inter = struct.unpack('>IIBBBBB', d)
+            assert depth == 8 and ctype in (2, 6) and not inter, path
+            bpp = 4 if ctype == 6 else 3
+        elif t == b'IDAT': idat += d
+    raw = zlib.decompress(idat); stride = w * bpp
+    cv = Canvas(w, h); prev = bytearray(stride); i = 0
+    for y in range(h):
+        f = raw[i]; line = bytearray(raw[i + 1:i + 1 + stride]); i += 1 + stride
+        for x in range(stride):
+            a = line[x - bpp] if x >= bpp else 0; b = prev[x]; c = prev[x - bpp] if x >= bpp else 0
+            if f == 1: line[x] = (line[x] + a) & 255
+            elif f == 2: line[x] = (line[x] + b) & 255
+            elif f == 3: line[x] = (line[x] + (a + b) // 2) & 255
+            elif f == 4:
+                p = a + b - c; pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[x] = (line[x] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        cv.buf[y] = [tuple(line[k:k + 4]) if bpp == 4 else tuple(line[k:k + 3]) + (255,) for k in range(0, stride, bpp)]
+        prev = line
+    return cv
+
+def grow(cv, cut, floor=None, height=ROOM_H, seed=1):
+    """The room made `height` tall without touching its look: rows above `cut` stay pixel for pixel, the rows from
+    `cut` down (the front wall with its doorway) move to the bottom, and the new band between them is floor drawn by
+    floor(canvas) on a fresh canvas of the new height (its own seed, so the room's random draws are unchanged).
+    Without `floor` the band is transparent (a front layer)."""
+    add = height - cv.H
+    if add <= 0: return cv
+    out = Canvas(cv.W, height, seed)
+    if floor: floor(out)
+    for y in range(cut): out.buf[y] = cv.buf[y][:]
+    if not floor:
+        for y in range(cut, cut + add): out.buf[y] = [(0, 0, 0, 0)] * cv.W
+    for y in range(cut, cv.H): out.buf[y + add] = cv.buf[y][:]
+    return out

@@ -1,4 +1,4 @@
-"""Renders the six smith rooms (128x144 each) as pixel art. The real Keep desk, chair,
+"""Renders the six smith rooms (128x144 each, grown to 128x160 for the Hall: more floor, see pixlib.grow) as pixel art. The real Keep desk, chair,
 character and the scrolling code screen are layered on top by the board, at desk (32,38)."""
 import math, os, sys
 sys.path.insert(0, os.path.dirname(__file__))
@@ -11,6 +11,8 @@ DX, DY = 32, 38          # where the board places the Keep desk
 def shell(cv, ceil, wall, floor, skirt=EBONY):
     cv.rect(0, 0, W, H, '#0b0907')
     ceil(cv); wall(cv); floor(cv)
+    # the same floor on a taller canvas, for the Hall's 160 px rooms (pixlib.grow)
+    cv.band = lambda c: (c.rect(0, 0, W, c.H, '#0b0907'), floor(c), c.vl(1, 0, c.H, skirt[3], .5), c.vl(W - 2, 0, c.H, skirt[1]))
     cv.hl(2, 57, W - 4, skirt[3]); cv.rect(2, 58, W - 4, 2, skirt[0])
     for y in range(60, 76): cv.hl(2, y, W - 4, '#000000', .35 * (1 - (y - 60) / 16))   # depth toward the wall
     # front wall with doorway
@@ -20,7 +22,8 @@ def shell(cv, ceil, wall, floor, skirt=EBONY):
     # desk + chair contact shadows
     cv.ell(64, 81, 34, 2.5, '#000000', .5); cv.ell(64, 98, 12, 2, '#000000', .45)
 
-def planks(cv, ramp, y0=60, y1=144, h=5, seed=0):
+def planks(cv, ramp, y0=60, y1=None, h=5, seed=0):
+    y1 = y1 or cv.H
     for row, y in enumerate(range(y0, y1, h)):
         cv.rect(2, y, W - 4, h, ramp[2] if row % 2 else ramp[1])
         cv.hl(2, y, W - 4, ramp[0])
@@ -76,7 +79,7 @@ def hobbit():
     tallplant(cv, 108, 132); pot(cv, 12, 104)
     for (x, y) in ((30, 92), (34, 94)):
         cv.hl(x, y, 3, '#c83a3a'); cv.hl(x - 1, y + 1, 5, '#a02020'); cv.P(x, y, '#ffffff'); cv.vl(x + 1, y + 2, 2, CREAM[3])
-    cv.save(os.path.join(OUT, 'smith-1.png'))
+    cv.save(os.path.join(OUT, 'smith-1.png')); grow(cv, 134, cv.band).save(os.path.join(OUT, 'smith-1-160.png'))
 
 # ---------------------------------------------------------------- 2 lofi
 def lofi():
@@ -127,7 +130,7 @@ def lofi():
     for j in range(60, 100):
         s = (j - 60) * .6
         for i in range(int(40 - s), int(88 + s)): cv.P(i, j, '#ffcf8a', .12 * (1 - (j - 60) / 40))
-    cv.save(os.path.join(OUT, 'smith-2.png'))
+    cv.save(os.path.join(OUT, 'smith-2.png')); grow(cv, 134, cv.band).save(os.path.join(OUT, 'smith-2-160.png'))
 
 # ---------------------------------------------------------------- 3 imperial
 def imperial():
@@ -142,7 +145,7 @@ def imperial():
             c.box(x, 10, 10, 44, PN, outline=False); c.rect(x + 2, 12, 6, 40, PN[1]); c.vl(x + 2, 12, 40, PN[0]); c.vl(x + 7, 12, 40, PN[3])
     def floor(c):
         cx, cy = 64, 104
-        for j in range(60, 144):
+        for j in range(60, c.H):
             for i in range(2, W - 2):
                 a = (math.degrees(math.atan2(j - cy, i - cx)) + 360) % 360
                 k = int(a // 45) % 2
@@ -186,7 +189,7 @@ def imperial():
         for i in range(int(4 - 0), int(20 + s)): cv.P(i, j, '#ffffff', .07)
         for i in range(int(108 - s), 124): cv.P(i, j, '#ffffff', .07)
     tallplant(cv, 112, 132)
-    cv.save(os.path.join(OUT, 'smith-3.png'))
+    cv.save(os.path.join(OUT, 'smith-3.png')); grow(cv, 134, cv.band).save(os.path.join(OUT, 'smith-3-160.png'))
 
 # ---------------------------------------------------------------- 4 cozy olive study
 def olive():
@@ -237,7 +240,7 @@ def olive():
     for j in range(104, 122, 3):
         for i in range(26 + (j % 2) * 3, 102, 6): cv.P(i, j, '#d8c8a0'); cv.P(i + 1, j + 1, '#2a4a5a')
     tallplant(cv, 106, 132)
-    cv.save(os.path.join(OUT, 'smith-4.png'))
+    cv.save(os.path.join(OUT, 'smith-4.png')); grow(cv, 134, cv.band).save(os.path.join(OUT, 'smith-4-160.png'))
 
 # ---------------------------------------------------------------- 5 homelab
 def homelab():
@@ -252,7 +255,7 @@ def homelab():
     def floor(c):
         c.rect(2, 60, W - 4, 84, '#3a3c42')
         for _ in range(500): c.P(2 + c.rnd.randrange(W - 4), 60 + c.rnd.randrange(84), c.rnd.choice(['#2e3036', '#46484e']))
-        for y in range(60, 144, 21): c.hl(2, y, W - 4, '#2a2c30')
+        for y in range(60, c.H, 21): c.hl(2, y, W - 4, '#2a2c30')
     shell(cv, ceil, wall, floor, ('#0e0e10', '#1a1a1e', '#26262c', '#3a3a42'))
     # pegboard with tools + cable coils, task lamp
     cv.box(4, 9, 26, 22, ('#0c0d10', '#16181c', '#1e2126', '#2c3038'))
@@ -298,7 +301,7 @@ def homelab():
     # floor cables
     for i in range(20, 98): cv.P(i, 106 + int(2 * math.sin(i / 9)), '#e0c34a')
     for i in range(30, 112): cv.P(i, 112 + int(2 * math.sin(i / 7)), '#c9453a')
-    cv.save(os.path.join(OUT, 'smith-5.png'))
+    cv.save(os.path.join(OUT, 'smith-5.png')); grow(cv, 134, cv.band).save(os.path.join(OUT, 'smith-5-160.png'))
 
 # ---------------------------------------------------------------- 6 F1 fan
 def f1():
@@ -312,7 +315,7 @@ def f1():
         c.rect(2, 6, W - 4, 51, BE[2])
         for _ in range(220): c.P(2 + c.rnd.randrange(W - 4), 6 + c.rnd.randrange(51), c.rnd.choice([BE[1], BE[3]]), .45)
     def floor(c):
-        for j in range(60, 144):
+        for j in range(60, c.H):
             for i in range(2, W - 2):
                 u = (i + (j // 3) * 3) % 12
                 v = (i - (j // 3) * 3) % 12
@@ -342,7 +345,7 @@ def f1():
         cv.hl(16, j, 96, '#15171a' if (j // 2) % 2 else '#ebe6da')
     for j in range(98, 130, 2): cv.P(14, j, '#ebe6da'); cv.P(113, j, '#ebe6da')
     tallplant(cv, 110, 132)
-    cv.save(os.path.join(OUT, 'smith-6.png'))
+    cv.save(os.path.join(OUT, 'smith-6.png')); grow(cv, 134, cv.band).save(os.path.join(OUT, 'smith-6-160.png'))
 
 for fn in (hobbit, lofi, imperial, olive, homelab, f1):
     fn()
