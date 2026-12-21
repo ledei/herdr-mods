@@ -108,7 +108,7 @@ test("the agent's tail: the poster and pins in one tag, stripped from what the p
   b.write("you", "## Goal\nShip it", 0);
   b.pin({ text: "Never push.", author: "you", by: "you", ts: 1 });
   const tail = posterTail(b.view(), "/x/bin/herdr-chat", b.key);
-  assert.match(tail, /^<chat-poster rev="\d+" key="[0-9a-f]{16}">/);
+  assert.match(tail, /^<chat-poster rev="\d+" sig="[0-9a-f]{32}">/);
   assert.match(tail, /\/x\/bin\/herdr-chat pin/);
   assert.match(tail, /Ship it/);
   assert.match(tail, /Never push\./);
@@ -165,7 +165,7 @@ test("host: the poster goes to the agent after its next prompt, never shows in t
 
     await c.req("send", { text: "second" });
     await c.waitFor((x) => idle(x) && x.items.filter((i: any) => i.kind === "assistant").length === 2, 5000);
-    assert.match(prompts(h)[1]!, /^second\n\n<chat-poster rev="1" key="[0-9a-f]{16}">\n[^\n]*`\/\S+\/bin\/herdr-chat pin`[\s\S]*Ship the gate[\s\S]*<\/chat-poster>$/, "the poster, with the line that points at the command");
+    assert.match(prompts(h)[1]!, /^second\n\n<chat-poster rev="1" sig="[0-9a-f]{32}">\n[^\n]*`\/\S+\/bin\/herdr-chat pin`[\s\S]*Ship the gate[\s\S]*<\/chat-poster>$/, "the poster, with the line that points at the command");
     await c.req("send", { text: "third" });
     await c.waitFor((x) => idle(x) && x.items.filter((i: any) => i.kind === "assistant").length === 3, 5000);
     assert.equal(prompts(h)[2], "third", "unchanged: no tail");
@@ -248,7 +248,7 @@ test("claude: the agent gets the poster after the prompt, the bubble shows only 
     await c.req("send", { text: "hello" });
     await c.waitFor((x) => idle(x) && x.items.some((i: any) => i.kind === "assistant"), 10_000);
     const sent = h.inputs().filter((r) => r.type === "user").map((r) => JSON.stringify(r.message.content));
-    assert.match(sent[0]!, /^"hello\\n\\n<chat-poster rev=\\"1\\" key=\\"[0-9a-f]{16}\\">[\s\S]*Ship the gate[\s\S]*<\/chat-poster>"$/);
+    assert.match(sent[0]!, /^"hello\\n\\n<chat-poster rev=\\"1\\" sig=\\"[0-9a-f]{32}\\">[\s\S]*Ship the gate[\s\S]*<\/chat-poster>"$/);
     assert.deepEqual(userTexts(h), ["hello"], "the echo's tail never shows");
     const start = h.inputs().find((r) => r.type === "_start");
     assert.equal(start.env.HERDR_CHAT_ID, "c-test");
@@ -267,7 +267,7 @@ test("codex: the agent gets the poster after the prompt, the bubble shows only t
     await c.waitFor((x) => idle(x) && x.items.some((i: any) => i.kind === "assistant"), 10_000);
     const turn = h.requests("turn/start")[0];
     const text = turn.params.input.filter((i: any) => i.type === "text").map((i: any) => i.text).join("\n");
-    assert.match(text, /^hello\n\n<chat-poster rev="1" key="[0-9a-f]{16}">[\s\S]*Ship the gate[\s\S]*<\/chat-poster>/);
+    assert.match(text, /^hello\n\n<chat-poster rev="1" sig="[0-9a-f]{32}">[\s\S]*Ship the gate[\s\S]*<\/chat-poster>/);
     assert.deepEqual(userTexts(h), ["hello"]);
     const start = h.codexMessages().find((r) => r._start);
     assert.equal(start.env.HERDR_CHAT_ID, "c-test");

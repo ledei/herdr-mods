@@ -833,20 +833,26 @@ pins: {
 
 | op | args | reply | notes |
 |---|---|---|---|
-| `pins` | | the `pins` state | |
-| `pin_poster` | `text` (the whole poster) or `append` (a line); `rev`: the rev the writer's text started from; `as: "agent"` for the agent | `pins` + `queued` | merges line by line against `rev` (a clash keeps both lines, the person's first). The person's later saves don't count against their own buffer. An agent write within 2.5 s of the person's last keystroke waits (`queued`, `waiting`) and lands once they stop |
-| `pin_undo` | | `pins` | takes back the agent's last edit, keeping the person's lines since |
-| `pin_seen` | | `pins` | the person opened the card: clears `marks` and `unseen` |
-| `pin_message` | `item` (a timeline id), or `text` (words from a message: the latest that has them), or `last: true` (the agent's last answer); `as` | `pins` | a snapshot of the text, its author and time; `item` is relinked by text after a restart or compaction |
-| `pin_remove` | `pin`; `as` | `pins` | |
+| `pins` | | the `pins` state | from a client other than the mod, the agent was shown this rev: it is kept for the agent's write |
+| `pin_poster` | `text` (the whole poster) or `append` (a line); `rev`: the rev the writer's text started from (needed with `text`) | `pins` + `queued` | merges line by line against `rev` (a clash keeps both lines, the person's first). The person's later saves don't count against their own buffer. An agent `rev` no longer kept is refused (read again); the revs the agent was shown are kept for its last 20 reads, any other for the last 30 saves. An agent write within 2.5 s of the person's last keystroke waits (`queued`, `waiting`) and lands once they stop |
+| `pin_undo` | | `pins` | the mod only: takes back the agent's last edit, keeping the person's lines since |
+| `pin_seen` | | `pins` | the mod only: the person opened the card: clears `marks` and `unseen` |
+| `pin_message` | `item` (a timeline id), or `text` (words from a message: the latest that has them), or `last: true` (the agent's last answer) | `pins` | a snapshot of the text, its author and time; `item` is relinked by text after a restart or compaction |
+| `pin_remove` | `pin` | `pins` | |
+
+Who wrote is the connection's, never an argument: only the mod's own connection (hello `client: "mod"`) is the person;
+every other client (`herdr-chat pin`, `herdr-chat-host op`) is the agent. The agent runs as the same OS user and can read
+the registry's token, so this holds against the agent's tools, not against code written to forge the mod's hello.
 
 ### The agent's side
 
 - The host sets `HERDR_CHAT_ID` and `HERDR_CHAT_STATE_DIR`, which every agent inherits; `bin/herdr-chat pin`
   (`read`, `write`, `append`, `message`, `unpin`, `json`, `help`) finds the chat by them.
-- After a prompt the host adds `<chat-poster rev="N" key="K">…</chat-poster>`: the line that names the command by its
+- After a prompt the host adds `<chat-poster rev="N" sig="S">…</chat-poster>`: the line that names the command by its
   full path, the poster and the pinned messages. Sent on a host's first prompt, after a compaction or a new session,
   and when the person changed the poster or the pins; never for a slash command, never for the agent's own change,
   and never on its own: the person's edits don't wake the agent.
-- `K` is the chat's own key, kept in the pins file and never on the wire. The timeline drops only a tail with that key
-  at the very end of a user message, so no message (an `hc send` from another agent) can hide text from the person.
+- `S` signs the rev and the exact text of the tail (HMAC-SHA256) with the chat's own key, kept in the pins file and never
+  on the wire. The timeline drops only the last block of a user message, running to its very end, whose `S` matches its
+  text, so nothing the agent or a message (an `hc send` from another agent) writes can hide other text from the person.
+- `write` needs `--rev`, the rev the agent read (the tail's or `herdr-chat pin`'s).

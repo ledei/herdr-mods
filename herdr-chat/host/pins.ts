@@ -2,9 +2,10 @@
 // <stateDir>/pins/<chat>.json, written only by this host. The person edits from
 // the mod (pin_* ops), the agent through `herdr-chat pin` (the same ops, `as:
 // "agent"`). Writes merge line by line against the rev the writer started
-// from, so neither side loses a line; the agent's writes wait while the person
-// types. The agent sees the store as a <chat-poster> tail on its next prompt.
-import { randomBytes } from "node:crypto";
+// from (the agent must name it: a rev no longer kept is refused), so neither side
+// loses a line; the agent's writes wait while the person types. The agent sees the
+// store as a <chat-poster> tail on its next prompt, signed with a key it never sees.
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { atomicWrite } from "./registry.ts";
 
@@ -28,12 +29,12 @@ export type PinView = {
 };
 
 type Stored = Omit<PinView, "undo" | "waiting"> & {
-  /** This chat's tail key (stripPosterTail): stays in this file, never on the wire. */
+  /** This chat's tail signing key (stripPosterTail): stays in this file, never on the wire. */
   key: string;
   undo: { before: string; after: string } | null;
   pending: { base: string; text: string; at: number }[];
-  /** Recent revs, for merging a writer's buffer against the rev it started from. */
-  history: { rev: number; text: string; by: Who | null }[];
+  /** Recent revs, for merging a writer's buffer against the rev it started from; read: the agent was shown it. */
+  history: { rev: number; text: string; by: Who | null; read?: boolean }[];
 };
 
 /** Typed within this long: the person is typing, so the agent's edits wait. */
@@ -41,7 +42,9 @@ export const TYPING_MS = 2500;
 const MAX_POSTER = 16 * 1024;
 const MAX_PIN = 2000;
 const MAX_PINS = 50;
+/** Revs kept for writers' buffers; the ones the agent was shown are kept longer (KEEP_READ), until its next turns. */
 const KEEP_REVS = 30;
+const KEEP_READ = 20;
 
 // ---------------------------------------------------------------- merge
 
@@ -125,25 +128,36 @@ function changed(before: string, after: string): { added: string[]; removed: num
 
 /** The poster and pins as the agent gets them after a prompt, with the one line that points at the command. */
 export function posterTail(v: PinView, bin: string, key: string): string {
-  const esc = (s: string) => s.replace(/<\/chat-poster/gi, "<\\/chat-poster");
+  const esc = (s: string) => s.replace(/<(\/?)chat-poster/gi, "<$1chat-poster\u200b");
   const pins = v.pins.map((p) => `- ${p.author}, pinned by ${p.by === "agent" ? "you" : "the person"}: ${esc(p.text).replace(/\s+/g, " ").slice(0, 400)}`);
-  return [
-    `<chat-poster rev="${v.rev}" key="${key}">`,
-    `This chat's Pinned poster, shared with the person (they may have changed it since your last turn; their edits never wake you). Read it, edit it or pin a message with \`${bin} pin\` (\`${bin} pin help\`).`,
+  const body = [
+    `This chat's Pinned poster, shared with the person (they may have changed it since your last turn; their edits never wake you). Read it, edit it or pin a message with \`${bin} pin\` (\`${bin} pin help\`); \`${bin} pin write --rev ${v.rev}\` writes from this rev.`,
     v.poster.trim() ? esc(v.poster) : "(The poster is empty.)",
     ...(pins.length ? ["Pinned messages:", ...pins] : []),
-    "</chat-poster>",
   ].join("\n");
+  return `<chat-poster rev="${v.rev}" sig="${sign(key, v.rev, body)}">\n${body}\n</chat-poster>`;
 }
 
+/** The tail's signature: over its rev and exact body, with the chat's key, which never leaves the host. */
+function sign(key: string, rev: number | string, body: string): string {
+  return createHmac("sha256", key).update(`${rev}\n${body}`).digest("hex").slice(0, 32);
+}
+
+const TAIL = /^<chat-poster rev="(\d+)" sig="([0-9a-f]{32})">\n([\s\S]*)\n<\/chat-poster>\s*$/;
+
 /**
- * A user message without the tail this chat's host added (what the person sees). Only a tail
- * with the chat's own key, at the very end, goes: a message from anyone else can't hide text
- * from the person by wrapping it in the tag.
+ * A user message without the tail this chat's host added (what the person sees). Only one
+ * block goes: the last one, running to the very end, whose signature matches its exact text.
+ * The agent never has the key, so nothing it or a message writes can hide other text from the
+ * person; a copy of a real tail hides only what the host wrote in it.
  */
 export function stripPosterTail(text: string, key: string | null): string {
-  if (!key || !text.includes(`key="${key}"`)) return text;
-  return text.replace(new RegExp(`\\s*<chat-poster rev="\\d+" key="${key}">[\\s\\S]*?</chat-poster>\\s*$`), "");
+  if (!key) return text;
+  const at = text.lastIndexOf("<chat-poster rev=\"");
+  const m = at < 0 ? null : TAIL.exec(text.slice(at));
+  if (!m) return text;
+  const want = Buffer.from(sign(key, m[1]!, m[3]!)), got = Buffer.from(m[2]!);
+  return want.length === got.length && timingSafeEqual(want, got) ? text.slice(0, at).replace(/\s+$/, "") : text;
 }
 
 // ---------------------------------------------------------------- the store
@@ -183,11 +197,35 @@ export class PinBoard {
     return this.now() - this.typingAt < TYPING_MS;
   }
 
-  private textAt(rev: number, who: Who): string {
-    // The person's own later saves don't count against their buffer: it already has them.
+  /**
+   * The poster at `rev`, the base of a buffer started there. The person's own later saves
+   * don't count against their buffer (it already has them); their buffer is the card's, so a
+   * rev no longer kept is the current one. The agent's must be kept: else it reads again.
+   */
+  textAt(rev: number, who: Who = "agent"): string {
     let r = rev;
     if (who === "you") while (r < this.s.rev && this.s.history.find((h) => h.rev === r + 1)?.by === "you") r++;
-    return this.s.history.find((h) => h.rev === r)?.text ?? this.s.poster;
+    const h = this.s.history.find((x) => x.rev === r);
+    if (h) return h.text;
+    if (who === "you") return this.s.poster;
+    throw new Error(`Rev ${rev} of the poster is no longer kept (now rev ${this.s.rev}): read the poster again (herdr-chat pin) and write from that rev.`);
+  }
+
+  /** The agent was shown `rev` (a tail or a read): kept for its write until KEEP_READ later reads. */
+  read(rev: number): void {
+    const h = this.s.history.find((x) => x.rev === rev);
+    if (!h || h.read) return;
+    h.read = true;
+    this.prune();
+    this.save();
+  }
+
+  private prune(): void {
+    const h = this.s.history;
+    const reads = h.filter((x) => x.read);
+    const dropRead = new Set(reads.slice(0, Math.max(0, reads.length - KEEP_READ)));
+    const recent = new Set(h.slice(-KEEP_REVS));
+    this.s.history = h.filter((x) => recent.has(x) || (x.read && !dropRead.has(x)));
   }
 
   private commit(text: string, by: Who): void {
@@ -195,12 +233,13 @@ export class PinBoard {
     s.poster = text.slice(0, MAX_POSTER);
     s.rev++;
     s.history.push({ rev: s.rev, text: s.poster, by });
-    if (s.history.length > KEEP_REVS) s.history.splice(0, s.history.length - KEEP_REVS);
+    this.prune();
   }
 
-  /** A write of the whole poster by `who`, from the buffer they started at `baseRev`. */
+  /** A write of the whole poster by `who`, from the buffer they started at `baseRev` (the agent must name it). */
   write(who: Who, text: string, baseRev: number): { rev: number; waiting: boolean } {
     text = String(text).replace(/\r\n?/g, "\n");
+    if (!Number.isInteger(baseRev)) throw new Error("A write of the poster needs the rev it started from (--rev: herdr-chat pin shows it).");
     const base = this.textAt(baseRev, who);
     if (who === "you") {
       this.typingAt = this.now();

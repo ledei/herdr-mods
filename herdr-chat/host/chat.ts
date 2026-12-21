@@ -200,6 +200,8 @@ const NO_QUEUE: EventOf<"queue_changed"> = { type: "queue_changed", steering: []
 const MAX_UNCONFIRMED = 100;
 
 type Rec = Record<string, any>;
+/** Who sent an op: only the mod's own connection is the person (server.ts). */
+export type OpFrom = { person: boolean };
 
 function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -2157,16 +2159,22 @@ export class Chat {
     return v;
   }
 
-  /** `as: "agent"` is `herdr-chat pin`; else the person, from the card. */
-  private static who(a: Rec): Who {
-    return a.as === "agent" ? "agent" : "you";
+  /** The person is the mod's own connection; every other client (`herdr-chat pin`, `op`) is the agent. */
+  private static who(from: OpFrom): Who {
+    return from.person ? "you" : "agent";
+  }
+
+  /** The person's own buttons (Undo, the card opened): never the agent's. */
+  private static personOnly(from: OpFrom, what: string): void {
+    if (!from.person) throw new Error(`${what} is the person's, from the Pinned card`);
   }
 
   /** A write of the poster: `text` (the whole poster) or `append` (a line), from the buffer at `rev`. */
-  private pinPoster(a: Rec): PinView & { queued: boolean } {
+  private pinPoster(a: Rec, from: OpFrom): PinView & { queued: boolean } {
     const pins = this.requirePins();
-    const who = Chat.who(a);
-    const rev = Number.isInteger(a.rev) ? (a.rev as number) : pins.view().rev;
+    const who = Chat.who(from);
+    // A whole poster names the rev it started from (pins.write refuses one without); a line appends to the current one.
+    const rev = typeof a.append === "string" ? pins.view().rev : (a.rev as number);
     const text = typeof a.append === "string" ? `${pins.view().poster.replace(/\n+$/, "")}${pins.view().poster.trim() ? "\n" : ""}${a.append}` : a.text;
     if (typeof text !== "string") throw new Error("pin_poster needs `text` (the whole poster) or `append` (a line)");
     const r = pins.write(who, text, rev);
@@ -2188,9 +2196,9 @@ export class Chat {
   }
 
   /** Pin a message: `item` (a timeline id), else `text` (the latest message that has it), else `last` (the agent's last answer). */
-  private pinMessage(a: Rec): PinView {
+  private pinMessage(a: Rec, from: OpFrom): PinView {
     const pins = this.requirePins();
-    const by = Chat.who(a);
+    const by = Chat.who(from);
     const msgs = this.timeline.items.filter((i): i is Extract<Item, { kind: "user" | "assistant" }> => i.kind === "user" || i.kind === "assistant");
     let it: (typeof msgs)[number] | undefined;
     if (typeof a.item === "string" && a.item) it = msgs.find((i) => i.id === a.item);
@@ -2231,11 +2239,12 @@ export class Chat {
     const key = this.pinsKey();
     if (key === this.pinsSentRev) return null;
     this.pinsSentRev = key;
-    return posterTail(this.pins.view(), PIN_COMMAND, this.pins.key);
+    this.pins.read(v.rev);
+    return posterTail(v, PIN_COMMAND, this.pins.key);
   }
 
   /** The `op` dispatcher used by the server. */
-  async op(name: string, a: Rec): Promise<unknown> {
+  async op(name: string, a: Rec, from: OpFrom = { person: false }): Promise<unknown> {
     switch (name) {
       case "send": {
         const from = typeof a.from === "string" ? a.from : undefined;
@@ -2340,21 +2349,26 @@ export class Chat {
       case "set_theme":
         this.setTheme(a.colors, a.dark);
         return {};
-      case "pins":
-        return this.requirePins().view();
+      case "pins": {
+        const v = this.requirePins().view();
+        if (!from.person) this.requirePins().read(v.rev); // the agent read it: its write may start there
+        return v;
+      }
       case "pin_poster":
-        return this.pinPoster(a);
+        return this.pinPoster(a, from);
       case "pin_undo":
+        Chat.personOnly(from, "Undo");
         this.requirePins().undo();
         return this.pinsChanged();
       case "pin_seen":
+        Chat.personOnly(from, "Marking the card seen");
         this.requirePins().seen();
         return this.pinsChanged();
       case "pin_message":
-        return this.pinMessage(a);
+        return this.pinMessage(a, from);
       case "pin_remove":
         if (!this.requirePins().unpin(String(a.pin ?? ""))) throw new Error(`No pin ${String(a.pin ?? "")}`);
-        if (Chat.who(a) === "agent") this.agentKnowsPins();
+        if (Chat.who(from) === "agent") this.agentKnowsPins();
         return this.pinsChanged();
     }
     throw new Error(`Unknown op: ${name}`);
