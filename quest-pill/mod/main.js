@@ -29,12 +29,12 @@ export function errorLine(res) {
 
 const MAX_W = 480;
 // Herdr's floating frame (measured): radius 8, 1 px border + 5 px padding top and bottom, none at the sides.
-// One padding everywhere: FRAME_GAP (6) from the frame's outer edge to the button on top, bottom and right, and to the
-// content on the left. The button is the row's height, so nothing overflows the frame.
-// Strictly concentric the button would be 8 - 6 = 2, which reads square (measured: a 4 px setting renders about 3). A floor of 6
-// keeps the corner round; the corner gap swells about 1.7 px against the 6 px sides (corner-radius.md: minimum radius).
-const FRAME_R = 8, FRAME_GAP = 6, BUTTON_R_MIN = 6, BUTTON_R = Math.max(FRAME_R - FRAME_GAP, BUTTON_R_MIN);
-const ROW_H = 26, BUTTON_H = ROW_H, EDGE_PAD = FRAME_GAP - 1;
+// corner-radius.md: inner radius = outer radius - gap, gap measured edge to edge (the border counts). A rounder button
+// needs a smaller gap, so FRAME_GAP is 2 px on every side (top, bottom, right, and the content's left) and the button's
+// radius is 8 - 2 = 6, concentric with the frame. The frame pads 6 px above and below, so the button is taller than the
+// row and overflows it by the difference; the row's left and right padding is the gap minus the 1 px border.
+const FRAME_R = 8, FRAME_GAP = 2, FRAME_PAD_V = 6, BUTTON_R = FRAME_R - FRAME_GAP;
+const ROW_H = 26, BUTTON_H = ROW_H + 2 * (FRAME_PAD_V - FRAME_GAP), EDGE_PAD = FRAME_GAP - 1;
 const firstLine = (x) => String(x ?? "").split("\n")[0];
 
 export default class QuestPill extends View {
@@ -132,7 +132,7 @@ export default class QuestPill extends View {
         .child(div().min_w(0).max_w(260).truncate().text_size(11.5).text_color(t.muted).child(`${total}/${total} steps · ${q.title}`));
       if (q.complete) {
         const off = this.busyBy[id] || this.blockedBy[id];
-        pill.child(h_flex().id("qp-complete").h(BUTTON_H).px(12).rounded(BUTTON_R).items_center().flex_none()
+        pill.child(h_flex().id("qp-complete").h(BUTTON_H).px(14).rounded(BUTTON_R).items_center().flex_none()
           .bg(off ? t.raised : t.solid).text_size(12).font_semibold().text_color(off ? t.dim : t.solid_foreground)
           .when(!off, (b) => b.on_click((_e, cx) => this.complete(q, cx)))
           .child(this.busyBy[id] ? "Completing…" : "Complete quest"));
