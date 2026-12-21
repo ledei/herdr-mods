@@ -28,12 +28,11 @@ export function errorLine(res) {
 }
 
 const MAX_W = 480;
-// Herdr's floating frame (measured): radius 8, 1 px border + 5 px padding top and bottom, none at the sides.
-// corner-radius.md: inner radius = outer radius - gap, gap measured edge to edge (the border counts). A rounder button
-// needs a smaller gap, so FRAME_GAP is 5 px on every side (top, bottom, right, and the content's left) and the button's
-// radius is 8 - 5 = 3, concentric with the frame. The frame pads 6 px above and below, so the button is taller than the
-// row and overflows it by the difference; the row's left and right padding is the gap minus the 1 px border.
-const FRAME_R = 8, FRAME_GAP = 5, FRAME_PAD_V = 6, BUTTON_R = FRAME_R - FRAME_GAP;
+// Herdr's floating frame (measured): radius 8, 1 px border + 5 px padding top and bottom, none at the sides. It does not
+// draw its corners fully, so the Complete button is a pill (corner-radius.md, "When it doesn't apply": the inner shape is
+// not meant to echo the outer one) with an even gap on every side: top, bottom, right, and the content's left.
+// The frame pads 6 px above and below, so a button taller than the row overflows it by the difference.
+const FRAME_GAP = 5, FRAME_PAD_V = 6, BUTTON_R = 99;
 const ROW_H = 26, BUTTON_H = ROW_H + 2 * (FRAME_PAD_V - FRAME_GAP), EDGE_PAD = FRAME_GAP - 1;
 const firstLine = (x) => String(x ?? "").split("\n")[0];
 
