@@ -1,0 +1,32 @@
+{
+  "about": "Where an agent's browser tools act. Shared by panel/test/owners.test.mjs (owners.js browserRoute) and browser/helpers/chrome/src/drive.rs: both must give the same answer.",
+  "cases": [
+    { "name": "not in a quest: own tab", "who": null,
+      "owners": { "tabs": { "browser:1": { "kind": "browser", "driver": "t21", "mode": "driving-yours", "quest": "gate" } } },
+      "want": { "target": "own" } },
+    { "name": "in a quest, nothing taken: own tab", "who": { "by": "t21", "role": "worker", "quest": "gate" },
+      "owners": { "tabs": {}, "quests": {} },
+      "want": { "target": "own" } },
+    { "name": "a recorded take: the person's tab", "who": { "by": "t21", "role": "worker", "quest": "gate" },
+      "owners": { "tabs": { "browser:2": { "kind": "browser", "driver": "t21", "mode": "driving-yours", "quest": "gate" } }, "quests": { "gate": { "allow": true, "taken": {} } } },
+      "want": { "target": "drive", "tab": "browser:2" } },
+    { "name": "another agent's take: own tab", "who": { "by": "t22", "role": "worker", "quest": "gate" },
+      "owners": { "tabs": { "browser:2": { "kind": "browser", "driver": "t21", "mode": "driving-yours", "quest": "gate" } } },
+      "want": { "target": "own" } },
+    { "name": "its own tab recorded (own mode): own tab", "who": { "by": "t21", "role": "worker", "quest": "gate" },
+      "owners": { "tabs": { "browser-agent:t:t21:a4": { "kind": "browser", "driver": "t21", "mode": "own", "quest": "gate" } } },
+      "want": { "target": "own" } },
+    { "name": "a Simulator take does not move the browser", "who": { "by": "t21", "role": "worker", "quest": "gate" },
+      "owners": { "tabs": { "simulator": { "kind": "simulator", "driver": "t21", "mode": "driving-yours", "quest": "gate" } } },
+      "want": { "target": "own" } },
+    { "name": "switch off while the map still lists the take: refused", "who": { "by": "t21", "role": "worker", "quest": "gate" },
+      "owners": { "tabs": { "browser:2": { "kind": "browser", "driver": "t21", "mode": "driving-yours", "quest": "gate" } }, "quests": { "gate": { "allow": false, "taken": {} } } },
+      "want": { "target": "refused", "reason": "off" } },
+    { "name": "taken back while the map still lists the take: refused", "who": { "by": "t21", "role": "worker", "quest": "gate" },
+      "owners": { "tabs": { "browser:2": { "kind": "browser", "driver": "t21", "mode": "driving-yours", "quest": "gate" } }, "quests": { "gate": { "taken": { "t21|browser:2": { "kind": "browser", "at": 5 } } } } },
+      "want": { "target": "refused", "reason": "takenBack" } },
+    { "name": "a broken map: own tab", "who": { "by": "t21", "role": "worker", "quest": "gate" },
+      "owners": null,
+      "want": { "target": "own" } }
+  ]
+}

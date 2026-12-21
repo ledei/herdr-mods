@@ -178,3 +178,74 @@ test("switch off ends the drives running in that quest at once; the agents' own 
   assert.deepEqual(r.events.map((e) => e.type), ["deny_drives", "take_back", "take_back"]);
   assert.equal(check(r.owners, { ...fe, kind: "browser" }).reason, DENY.off);
 });
+
+import fs from "node:fs";
+import { browserRoute, panelLine, ownRows, BACK_MS } from "../lib/owners.js";
+
+test("browserRoute: the shared fixture (the Rust MCP reads the same file and must agree)", () => {
+  const { cases } = JSON.parse(fs.readFileSync(new URL("./fixtures/browser-route.json", import.meta.url), "utf8"));
+  for (const c of cases) {
+    const got = browserRoute(c.owners, c.who);
+    const want = c.want.reason ? { target: "refused", reason: DENY[c.want.reason] } : c.want;
+    assert.deepEqual(got, want, c.name);
+  }
+});
+
+test("take keeps the agent's why and the quest's title for the banner; none given, none stored", () => {
+  const r = take(emptyOwners(), { ...fe, ...mine, why: "checking the export page", questTitle: "approval gate" }, 1);
+  assert.equal(r.owners.tabs["browser:1"].why, "checking the export page");
+  assert.equal(r.owners.tabs["browser:1"].questTitle, "approval gate");
+  const bare = take(emptyOwners(), { ...fe, ...mine }, 1).owners.tabs["browser:1"];
+  assert.equal("why" in bare || "questTitle" in bare, false);
+  assert.equal(take(emptyOwners(), { ...fe, ...mine, why: "x".repeat(500) }, 1).owners.tabs["browser:1"].why.length, 200);
+});
+
+test("panelLine: the banner for a driven tab, with the quest and why on its second line", () => {
+  const o = take(emptyOwners(), { ...fe, ...mine, why: "checking the export page", questTitle: "approval gate" }, 1).owners;
+  assert.deepEqual(panelLine(o, "browser:1", { now: 2 }), {
+    mode: "drive", tab: "browser:1", agent: "fe-dev", provider: "claude", text: "fe-dev is driving this tab", sub: "Quest: approval gate · checking the export page",
+  });
+  const bare = take(emptyOwners(), { ...fe, ...mine }, 1).owners;
+  assert.equal(panelLine(bare, "browser:1", { now: 2 }).sub, "Quest: gate", "no why: no dangling dot; no title: the quest id");
+  assert.equal(panelLine(o, "browser:9", { now: 2 }), null, "another tab: nothing");
+  assert.equal(panelLine(emptyOwners(), null, { now: 2 }), null);
+});
+
+test("panelLine: an agent's own browser tab says so quietly, with the member's name when the quest knows it", () => {
+  const agents = [{ tabId: "browser-agent:t:t30:a4", agent: "claude-code", terminal: "t30", label: "localhost:3011" }];
+  const names = { t30: { name: "be-api", provider: "claude" } };
+  assert.deepEqual(panelLine(emptyOwners(), "browser-agent:t:t30:a4", { agents, names, now: 1 }), {
+    mode: "own", tab: "browser-agent:t:t30:a4", agent: "be-api", provider: "claude", text: "be-api's own tab. Your tabs are untouched.",
+  });
+  assert.equal(panelLine(emptyOwners(), "browser-agent:t:t30:a4", { agents, now: 1 }).agent, "claude-code", "not in a quest: the client's name");
+});
+
+test("panelLine: after Take back the person's tab says it is theirs again for a few seconds, then nothing", () => {
+  const o = takeBack(take(emptyOwners(), { ...fe, ...mine }, 1).owners, "browser:1", 1000).owners;
+  assert.deepEqual(panelLine(o, "browser:1", { now: 1500 }), {
+    mode: "back", tab: "browser:1", agent: "fe-dev", provider: "claude", text: "Yours again.", sub: "fe-dev carries on in its own tab.", until: 1000 + BACK_MS,
+  });
+  assert.equal(panelLine(o, "browser:1", { now: 1000 + BACK_MS }), null);
+  const released = release(take(emptyOwners(), { ...fe, ...mine }, 1).owners, "browser:1", "t21", 1000).owners;
+  assert.equal(panelLine(released, "browser:1", { now: 1500 }), null, "a release is the agent's own doing: no line");
+});
+
+test("ownRows: the agent browser tabs of this quest's members are own-tab rows with Open; others are left out", () => {
+  const agents = [
+    { tabId: "browser-agent:t:t30:a4", agent: "claude-code", terminal: "t30", label: "localhost:3011/api/health" },
+    { tabId: "browser-agent:t:t99:a7", agent: "codex", terminal: "t99", label: "elsewhere" },
+  ];
+  const names = { t30: { name: "be-api", provider: "claude" } };
+  assert.deepEqual(ownRows(agents, names), [{ id: "browser-agent:t:t30:a4", kind: "browser", label: "localhost:3011/api/health", agent: "be-api", provider: "claude", mode: "own tab", since: null, canTakeBack: false, canOpen: true }]);
+  assert.deepEqual(ownRows(undefined, names), []);
+});
+
+test("tabRows: own-tab rows join In use now once, after the drives; a tab already in the map is not listed twice", () => {
+  let o = take(emptyOwners(), { ...fe, ...mine }, 1).owners;
+  o = take(o, { ...fe, by: "t30", name: "be-api", tabId: "browser-agent:t:t30:a4", kind: "browser", label: "health", own: true }, 2).owners;
+  const own = [{ id: "browser-agent:t:t30:a4", kind: "browser", label: "health", agent: "be-api", provider: "claude", mode: "own tab", since: null, canTakeBack: false, canOpen: true },
+    { id: "browser-agent:t:t31:a5", kind: "browser", label: "docs", agent: "docs-bot", provider: "codex", mode: "own tab", since: null, canTakeBack: false, canOpen: true }];
+  const rows = tabRows(o, "gate", 60000, own);
+  assert.deepEqual(rows.inUse.map((r) => r.id), ["browser:1", "browser-agent:t:t30:a4", "browser-agent:t:t31:a5"]);
+  assert.equal(rows.inUse[1].canOpen, true, "the map's own-tab row gets Open too");
+});

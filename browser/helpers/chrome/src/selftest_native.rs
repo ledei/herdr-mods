@@ -438,6 +438,7 @@ async fn body(web: &Path, home: &Path, started: &mut Started, c: &mut Checks) ->
     tab_limit(&mut a, c).await;
     select_shown(home, &mut a, &mut b, c).await;
     view_checks(home, pid, &base, &mut a, &mut b, c).await;
+    person_drive(home, &base, &mut a, c).await;
 
     let all: HashSet<String> = TOOLS.iter().map(|t| t.name.to_string()).collect();
     for ag in [&a, &b] {
@@ -738,6 +739,124 @@ async fn select_shown(home: &Path, a: &mut Agent, b: &mut Agent, c: &mut Checks)
             &r.text,
         );
     }
+    let _ = p.send(&json!({"op": "hide"})).await;
+}
+
+/// The url of the user tab `id` in the next groups event where `done` holds for it (5 s); the last one seen.
+async fn user_url_until(p: &mut crate::native::Helper, id: &str, done: impl Fn(&str) -> bool) -> String {
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut last = String::new();
+    while Instant::now() < end {
+        let _ = p.send(&json!({"op": "lease"})).await;
+        if let Ok(Ok(m)) = tokio::time::timeout(Duration::from_millis(500), p.next()).await {
+            if m["ev"] == "groups" {
+                let tabs = m["groups"][0]["tabs"].as_array().cloned().unwrap_or_default();
+                if let Some(u) = tabs.iter().find(|t| t["id"] == id).and_then(|t| t["url"].as_str()) {
+                    last = u.to_string();
+                    if done(u) {
+                        return last;
+                    }
+                }
+            }
+        }
+    }
+    last
+}
+
+/// An agent that took the person's tab (`herdr-panel take`, recorded in data/panel/owners.json) drives that tab with
+/// its usual tools; without the map's permission it is refused (by Rust, and by herdr-web behind it); after Take back
+/// the next call says the drive ended, and the one after acts in its own tab again.
+async fn person_drive(home: &Path, base: &str, a: &mut Agent, c: &mut Checks) {
+    let mut p = match crate::native::find(home, &json!({"op": "hello", "v": 2, "role": "panel"}), None).await {
+        Ok(p) => p,
+        Err(e) => return c.check("drive: panel connects", false, e),
+    };
+    let (id, quest) = ("browser:7", "selftest-q");
+    let _ = p.send(&json!({"op": "tab", "id": id, "group": "user", "url": format!("{base}/?person")})).await;
+    let u = user_url_until(&mut p, id, |u| u.contains("?person")).await;
+    if !u.contains("?person") {
+        return c.check("drive: the person's tab opens", false, u);
+    }
+    let qdir = home.join("data/herdr-swarm").join(quest);
+    let pdir = home.join("data/panel");
+    let _ = std::fs::create_dir_all(&qdir);
+    let _ = std::fs::create_dir_all(&pdir);
+    let members = json!({"coordinator": {"name": "coordinator", "terminal": "selftest-coord"},
+        "members": {"fe": {"name": "fe-dev", "role": "worker", "provider": "codex", "terminal": "selftest-a"}}});
+    let _ = std::fs::write(qdir.join("members.json"), members.to_string());
+    let owners = |q: Value, listed: bool| {
+        let tabs = if listed { json!({id: {"kind": "browser", "label": "Person", "owner": "user", "driver": "selftest-a", "mode": "driving-yours", "quest": quest, "agent": {"name": "fe-dev", "provider": "codex", "role": "worker"}, "since": 1}}) } else { json!({}) };
+        json!({"tabs": tabs, "quests": {quest: q}, "earlier": []}).to_string()
+    };
+    let own_active = |r: &Res| r.json().as_array().into_iter().flatten().find(|t| t["active"] == true).and_then(|t| t["url"].as_str().map(str::to_string)).unwrap_or_default();
+
+    // No take recorded: the tools stay in the agent's own tab.
+    let _ = std::fs::write(pdir.join("owners.json"), owners(json!({"allow": true, "taken": {}}), false));
+    let r = a.tool("browser_navigate", json!({"url": format!("{base}/two?own")})).await;
+    let person = user_url_until(&mut p, id, |u| u.contains("?own")).await;
+    c.check("[a] drive: with no take the tools stay in the agent's own tab", r.ok && !person.contains("?own"), &format!("{} | person {person}", r.text));
+
+    // Switch off while the map still lists the take: refused with the reason, nothing reaches the person's tab.
+    let _ = std::fs::write(pdir.join("owners.json"), owners(json!({"allow": false, "taken": {}}), true));
+    let r = a.tool("browser_navigate", json!({"url": format!("{base}/two?off")})).await;
+    let person = user_url_until(&mut p, id, |u| u.contains("?off")).await;
+    c.check("[a] drive: without permission (switch off) it is refused with the reason", !r.ok && r.text.contains(crate::drive::DENY_OFF) && !person.contains("?off"), &format!("{} | person {person}", r.text));
+
+    // herdr-web checks the map too: a drive the map does not list is refused even when asked for directly.
+    let _ = std::fs::write(pdir.join("owners.json"), owners(json!({"allow": true, "taken": {}}), false));
+    let hello = json!({"op": "hello", "v": 2, "role": "agent", "name": "selftest-raw", "group": "t:selftest-a", "terminal": "selftest-a"});
+    match crate::native::find(home, &hello, None).await {
+        Ok(mut raw) => {
+            let _ = raw.send(&json!({"op": "req", "id": 1, "tool": "navigate", "args": {"drive": id, "url": format!("{base}/two?raw")}})).await;
+            let mut res = Value::Null;
+            let end = Instant::now() + Duration::from_secs(10);
+            while res.is_null() && Instant::now() < end {
+                if let Ok(Ok(m)) = tokio::time::timeout(Duration::from_secs(1), raw.next()).await {
+                    if m["ev"] == "res" {
+                        res = m;
+                    }
+                }
+            }
+            let person = user_url_until(&mut p, id, |u| u.contains("?raw")).await;
+            c.check("drive: herdr-web refuses a drive the map does not list", res["ok"] == false && res["error"].as_str().unwrap_or("").contains("lists no drive") && !person.contains("?raw"), &format!("{res} | person {person}"));
+        }
+        Err(e) => c.check("drive: a raw agent connects", false, e),
+    }
+
+    // A recorded take: navigate, read and javascript act on the person's tab, the agent's own tab stays as it was.
+    let _ = std::fs::write(pdir.join("owners.json"), owners(json!({"allow": true, "taken": {}}), true));
+    let own_before = own_active(&a.tool("browser_tabs", json!({})).await);
+    let r = a.tool("browser_navigate", json!({"url": format!("{base}/two?driven")})).await;
+    let person = user_url_until(&mut p, id, |u| u.contains("?driven")).await;
+    c.check("[a] drive: an allowed drive reaches the person's tab", r.ok && person.contains("?driven"), &format!("{} | person {person}", r.text));
+    let js = a.js("location.search").await;
+    let page = a.tool("browser_read_page", json!({})).await;
+    let click = a.tool("browser_click", json!({"x": 5, "y": 5})).await;
+    let own_after = own_active(&a.tool("browser_tabs", json!({})).await);
+    c.check(
+        "[a] drive: read, javascript and click act there too; the agent's own tab is untouched",
+        js == json!("?driven") && page.ok && page.text.contains("Two") && click.ok && own_before == own_after && !own_after.contains("driven"),
+        &format!("js {js} | page ok {} | click {} | own {own_before} -> {own_after}", page.ok, click.text),
+    );
+    let tab = a.tab_ids().await.first().copied().unwrap_or(0);
+    let r = a.tool("browser_navigate", json!({"url": format!("{base}/two?mine"), "tab": tab})).await;
+    let person = user_url_until(&mut p, id, |u| u.contains("?mine")).await;
+    c.check("[a] drive: an explicit tab id is still the agent's own", r.ok && !person.contains("?mine") && person.contains("?driven"), &format!("{} | person {person}", r.text));
+
+    // Take back: the map lists the tab as taken (the drive entry gone). The next call says the drive ended and does
+    // nothing; the one after acts in the agent's own tab.
+    let _ = std::fs::write(pdir.join("owners.json"), owners(json!({"allow": true, "taken": {format!("selftest-a|{id}"): {"kind": "browser", "at": 2}}}), false));
+    let r = a.tool("browser_navigate", json!({"url": format!("{base}/two?after")})).await;
+    let r2 = a.tool("browser_navigate", json!({"url": format!("{base}/two?after2")})).await;
+    let person = user_url_until(&mut p, id, |u| u.contains("?after")).await;
+    let own = own_active(&a.tool("browser_tabs", json!({})).await);
+    c.check(
+        "[a] drive: after Take back the next call says the drive ended, then the agent carries on in its own tab",
+        !r.ok && r.text.contains("drive of the person's tab ended") && r2.ok && !person.contains("?after") && own.contains("?after2"),
+        &format!("{} | {} | person {person} | own {own}", r.text, r2.text),
+    );
+    let _ = std::fs::remove_file(pdir.join("owners.json"));
+    let _ = p.send(&json!({"op": "close", "id": id})).await;
     let _ = p.send(&json!({"op": "hide"})).await;
 }
 
