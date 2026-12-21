@@ -507,8 +507,9 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     assert.ok(renderedIds.has("bay-w1"));
     assert.ok(renderedIds.has("swarm-filter-bar"));
     assert.ok(renderedIds.has("swarm-composer"));
-    assert.ok(renderedIds.has("hall-card-keep") && renderedIds.has("hall-card-forge1"), "Keep and the Forge row are built");
-    assert.ok(renderedIds.has("hall-bar") && renderedIds.has("plan-popover") && renderedIds.has("empty-bay-spawn"));
+    assert.ok(renderedIds.has("hall-card-keep") && [...renderedIds].some((id) => /^hall-card-smith-\d:/.test(id)), "Keep and a Forge room are built");
+    assert.ok(renderedIds.has("screen-keep") && renderedIds.has("hall-gate"), "the Keep monitor and the street gate are drawn");
+    assert.ok(renderedIds.has("hall-bar") && renderedIds.has("plan-popover") && renderedIds.has("hall-spawn"), "+ Spawn sits in the bar (every smith has its own room)");
 
     // The walk timer places the team; a worker who joins later walks in along the street and is drawn there.
     view.widthPt = 650;
@@ -531,7 +532,25 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     assert.equal(timers.after.calls.length, before + 1, "a step arms exactly the next one");
     renderedIds.clear();
     view.render(cx);
-    assert.ok(renderedIds.has("hall-card-archive") && renderedIds.has("spr-rev") && renderedIds.has("bay-rev") && renderedIds.has("street-lane"));
+    assert.ok(renderedIds.has("hall-card-study-reviewer:rev") && renderedIds.has("spr-rev") && renderedIds.has("bay-rev"), "a reviewer gets its own study");
+    assert.equal(view.summon?.name, "rev", "the Keep plays its summon for the newcomer");
+    // Reduce motion: the summon's end state stays until its time is up, then one repaint clears it.
+    view.reduceMotion = true;
+    view.hallClock = view.summon.at + 3;
+    view.lastWalk = Date.now();
+    notifyCount = 0;
+    view.walk(cx);
+    assert.equal(view.summon, null, "the summon plays once");
+    assert.ok(notifyCount > 0, "the hall repaints when the summon ends");
+    // Out of quota with reduced motion: rev is simply asleep in its cottage (no walk), z's over the bed.
+    const sel = view.snapshot.selected;
+    view.snapshot = { ...view.snapshot, selected: { ...sel, rateLimited: ["rev"], members: { ...sel.members, rev: { ...sel.members.rev, rateLimit: { message: "quota resets at 14:20" } } } } };
+    view.walk(cx);
+    assert.equal(view.actors.get("rev").state, "sleep", "no walk with reduced motion");
+    renderedIds.clear();
+    view.render(cx);
+    assert.ok(renderedIds.has("hall-card-cottage:rev") && renderedIds.has("zz-cottage:rev") && renderedIds.has("spr-rev"), "the sleeper lies in its cottage under drifting z's");
+    view.reduceMotion = false;
 
     // Plan tab: the goal's .md file is read on the poll and shown as markdown
     globalThis.__testPlanText = "# Plan\n\n- step one";
