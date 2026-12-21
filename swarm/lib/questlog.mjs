@@ -135,11 +135,26 @@ export function createQuestLog({ appHome, env = process.env, now = () => Date.no
 
 const matchesSwarm = (line, swarmId) => !swarmId || line.includes(`"swarmId":${JSON.stringify(swarmId)}`);
 
-/** The log (and quest.log.1) as raw lines, optionally one swarm, last `tail`. */
+// The side panel writes its take / release / take_back / allow / deny events to data/panel/events.jsonl and does not
+// depend on this code; the reader turns them into quest log lines (`ISO quest panel.<type> {json}`) for `logs`.
+export const panelEventsPath = (appHome) => path.join(appHome, 'data', 'panel', 'events.jsonl');
+
+export function panelEventLine(raw) {
+  try {
+    const { type, quest, at, ...rest } = JSON.parse(raw);
+    if (!type || typeof quest !== 'string') return null;
+    return redactSecrets(`${new Date(Number(at) || 0).toISOString()} quest panel.${type} ${JSON.stringify({ swarmId: quest, ...rest }, clipValue)}`);
+  } catch { return null; }
+}
+
+const readLines = (f) => { try { return fs.readFileSync(f, 'utf8').split('\n').filter(Boolean); } catch { return []; } };
+
+/** The log (and quest.log.1) plus the panel's events as raw lines, oldest first, optionally one swarm, last `tail`. */
 export function readQuestLog(appHome, { swarmId, tail = 200 } = {}) {
   const file = questLogPath(appHome);
-  const read = (f) => { try { return fs.readFileSync(f, 'utf8').split('\n').filter(Boolean); } catch { return []; } };
-  const lines = [...read(`${file}.1`), ...read(file)].filter((l) => matchesSwarm(l, swarmId));
+  const panel = readLines(panelEventsPath(appHome)).map(panelEventLine).filter(Boolean);
+  const lines = [...readLines(`${file}.1`), ...readLines(file), ...panel].filter((l) => matchesSwarm(l, swarmId));
+  lines.sort((a, b) => (a.slice(0, 24) < b.slice(0, 24) ? -1 : a.slice(0, 24) > b.slice(0, 24) ? 1 : 0)); // stable: ISO times sort as text
   return tail > 0 ? lines.slice(-tail) : lines;
 }
 
@@ -150,23 +165,26 @@ export function parseQuestLine(line) {
   try { return { ts: m[1], event: m[2], ...JSON.parse(m[3]) }; } catch { return { raw: line }; }
 }
 
-/** Calls onLines(newLines) as the log grows; returns a stop function. */
+/** Calls onLines(newLines) as the quest log and the panel's events grow; returns a stop function. */
 export function followQuestLog(appHome, { swarmId } = {}, onLines) {
-  const file = questLogPath(appHome);
-  let pos = 0;
-  try { pos = fs.statSync(file).size; } catch { /* not created yet */ }
-  const timer = setInterval(() => {
-    try {
-      const size = fs.statSync(file).size;
-      if (size < pos) pos = 0; // rotated
-      if (size === pos) return;
-      const buf = Buffer.alloc(size - pos);
-      const fd = fs.openSync(file, 'r');
-      try { fs.readSync(fd, buf, 0, buf.length, pos); } finally { fs.closeSync(fd); }
-      pos = size;
-      const lines = buf.toString('utf8').split('\n').filter((l) => l && matchesSwarm(l, swarmId));
-      if (lines.length) onLines(lines);
-    } catch { /* file missing: wait */ }
-  }, 500);
+  const watch = (file, convert) => {
+    let pos = 0;
+    try { pos = fs.statSync(file).size; } catch { /* not created yet */ }
+    return () => {
+      try {
+        const size = fs.statSync(file).size;
+        if (size < pos) pos = 0; // rotated
+        if (size === pos) return;
+        const buf = Buffer.alloc(size - pos);
+        const fd = fs.openSync(file, 'r');
+        try { fs.readSync(fd, buf, 0, buf.length, pos); } finally { fs.closeSync(fd); }
+        pos = size;
+        const lines = buf.toString('utf8').split('\n').filter(Boolean).map(convert).filter((l) => l && matchesSwarm(l, swarmId));
+        if (lines.length) onLines(lines);
+      } catch { /* file missing: wait */ }
+    };
+  };
+  const ticks = [watch(questLogPath(appHome), (l) => l), watch(panelEventsPath(appHome), panelEventLine)];
+  const timer = setInterval(() => ticks.forEach((t) => t()), 500);
   return () => clearInterval(timer);
 }

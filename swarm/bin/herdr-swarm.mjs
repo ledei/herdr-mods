@@ -530,6 +530,11 @@ export function createServer({
       // Check idle/done/error workers for provider rate-limit / quota exhaustion
       for (const [wName, m] of activeEntries) {
         const live = m.terminal ? liveMap[m.terminal] : null;
+        const seen = `${m.status ?? ''}/${live?.status ?? 'gone'}/${live?.state ?? ''}`;
+        if (lastStatus.get(`${swarmId}/${wName}`) !== seen) {
+          questLog.log('status', { swarmId, name: wName, provider: m.provider, member: m.status, hc: live?.status ?? 'gone', state: live?.state, from: lastStatus.get(`${swarmId}/${wName}`) });
+          lastStatus.set(`${swarmId}/${wName}`, seen);
+        }
         const rl = await inspectWorkerRateLimit(m, live);
         if (!rl) {
           if (meta.rateLimitAlerted?.delete(wName)) saveAlerted(swarmId, meta);
@@ -537,6 +542,7 @@ export function createServer({
         }
         const rlKey = `${m.provider}:${rl.message || 'rate-limited'}`;
         if (meta.rateLimitAlerted?.get(wName) === rlKey) continue;
+        questLog.log('status', { swarmId, name: wName, why: 'rate limited', provider: m.provider, reason: rl.message });
 
         const providers = await detectAvailableProviders();
         const availableProviders = ['claude', 'agy', 'codex'].filter((p) => providers[p]?.available);
@@ -556,6 +562,7 @@ export function createServer({
             continue_now: true,
           }).catch(() => null);
           if (sw?.switched?.length) autoSwitched = sw.switched[0];
+          questLog.log('status', { swarmId, name: wName, why: 'failover', to: nextProvider, switched: autoSwitched });
         }
 
         const freshMembers = readMembers(appHome, swarmId);
@@ -617,6 +624,7 @@ export function createServer({
         kind: 'stall',
       });
       meta.lastAlertSeq = entry.seq;
+      questLog.log('status', { swarmId, why: 'stall', reason: diag.reason });
       const coordRes = await resolveCoordinatorTerminal(swarmId, { membersData: freshMembers, terminals });
       const coordTerm = coordRes.terminal;
       let delivered = false;
@@ -787,6 +795,7 @@ export function createServer({
     return off ? { approval: false, stage: 'forge' } : { stage: 'summons', council: { state: 'drafting' } };
   }
 
+  const lastStatus = new Map(); // 'swarm/name' -> last status the watchdog logged
   function runSwarmPlan(args) {
     const swarmId = args.swarm_id ? assertValidSwarmId(args.swarm_id) : generateSwarmId(args.title);
     const existingPlan = readPlan(appHome, swarmId);
@@ -864,6 +873,7 @@ export function createServer({
       writeGeneratedPlanFile(generatedPlanFile, plan);
     }
     writePlan(appHome, swarmId, plan);
+    questLog.plan(swarmId, { title: plan.title, stage: stageOf(plan), council: plan.council?.state, approval: plan.approval !== false, existing: Boolean(existingPlan) });
     writeMembers(appHome, swarmId, membersData);
     const warnings = [];
     if (!Object.keys(plan.tasks ?? {}).length) warnings.push('tasks is empty: pass tasks {worker: "short step title"} so the Quest panel shows real steps (or give swarm_add a `task` per worker).');
@@ -1145,6 +1155,7 @@ export function createServer({
     freshPlan.updatedAt = ts;
     // The first reader moves the Summons to the Archive; one spawned at the Council sends the plan back to drafting.
     if (['summons', 'council'].includes(stageOf(freshPlan)) && workspace === 'reviewer') {
+      questLog.stage(swarmId, { from: stageOf(freshPlan), to: 'archive', by: 'swarm_add', name });
       freshPlan.stage = 'archive';
       freshPlan.council = { ...freshPlan.council, state: 'drafting' };
     }
@@ -1158,6 +1169,7 @@ export function createServer({
       }
     }
 
+    questLog.log('spawn', { swarmId, name, role, provider, model: args.model || null, workspace, terminal: term, worktree: worktreeInfo?.worktreePath ?? null, branch: worktreeInfo?.branch ?? null, baseSha: worktreeInfo?.baseSha ?? null, setup: setupCmd ? (setupFailure ? { ok: false, error: setupFailure } : { ok: true }) : 'none', stage: stageOf(freshPlan) });
     return {
       swarmId,
       name,
@@ -1200,7 +1212,10 @@ export function createServer({
           .flatMap((n) => (n === 'all' ? ['coordinator', ...Object.keys(membersData.members).filter((k) => membersData.members[k]?.status !== 'killed')] : [n]))
       : parseMentions(args.text, membersData.members);
     // The person writing at the Keep sends the quest back to the Forge; their approval stays.
-    if (args.as_person && stageOf(plan) === 'keep') plan.stage = 'forge';
+    if (args.as_person && stageOf(plan) === 'keep') {
+      plan.stage = 'forge';
+      questLog.stage(swarmId, { from: 'keep', to: 'forge', by: 'person', author: from });
+    }
     const entry = appendPost(appHome, swarmId, {
       ts: now(),
       from,
@@ -1286,7 +1301,9 @@ export function createServer({
     }
     const check = text ? checkPlanFile(text) : { failures: [], warnings: [] };
     failures.push(...check.failures);
+    questLog.propose(id, { ok: !failures.length, failures, warnings: check.warnings, planFile: plan.planFile });
     if (failures.length) return { swarmId: id, ok: false, failures, warnings: check.warnings, stage: stageOf(plan) };
+    questLog.stage(id, { from: stageOf(plan), to: 'council', council: 'awaiting_approval', by: 'swarm_propose' });
     plan.stage = 'council';
     plan.council = { state: 'awaiting_approval', proposedAt: now() };
     plan.updatedAt = now();
@@ -1300,6 +1317,8 @@ export function createServer({
     if (stageOf(plan) !== 'council' || plan.council?.state !== 'awaiting_approval') {
       throw new Error(`Council is not awaiting approval (stage ${stageOf(plan)}${plan.council?.state ? `, ${plan.council.state}` : ''}): nothing to approve.`);
     }
+    questLog.approve(id, { by: 'person', proposedAt: plan.council?.proposedAt });
+    questLog.stage(id, { from: 'council', to: 'forge', council: 'approved', by: 'swarm_approve' });
     plan.stage = 'forge';
     plan.council = { ...plan.council, state: 'approved', approvedAt: now() };
     plan.updatedAt = now();
@@ -1316,10 +1335,12 @@ export function createServer({
     if (action === 'add') {
       const canvas = opt('--canvas'), board = opt('--board');
       if (!canvas || !board) throw new Error('usage: herdr-swarm design <swarm_id> add --canvas <folder> --board <name> [--title <text>] [--png <file>]');
+      questLog.log('design', { swarmId: id, action: 'add', canvas, board, title: opt('--title') });
       return { swarmId: id, design: addDesign(dir, { canvas: path.resolve(canvas), board, title: opt('--title'), png: opt('--png') ? path.resolve(opt('--png')) : undefined }) };
     }
     if (action === 'remove') {
       if (!rest[0]) throw new Error('usage: herdr-swarm design <swarm_id> remove <slug>');
+      questLog.log('design', { swarmId: id, action: 'remove', slug: rest[0] });
       return { swarmId: id, removed: removeDesign(dir, rest[0]).slug };
     }
     throw new Error('usage: herdr-swarm design <swarm_id> add|remove ...');
@@ -1329,6 +1350,7 @@ export function createServer({
   function runSwarmReport(args) {
     const { id, plan } = loadGatePlan(args.swarm_id);
     if (stageOf(plan) !== 'forge') throw new Error(`swarm_report is for a running quest (stage forge); this one is at ${stageOf(plan)}.`);
+    questLog.stage(id, { from: 'forge', to: 'keep', by: 'swarm_report' });
     plan.stage = 'keep';
     plan.updatedAt = now();
     writePlan(appHome, id, plan);
@@ -1732,6 +1754,7 @@ export function createServer({
       fs.rmSync(swarmDir(appHome, swarmId), { recursive: true, force: true });
     }
 
+    questLog.log('kill', { swarmId, target: targetArg, killed, failed, kept, remainingActive: remaining.length, removed: completed });
     return { swarmId, killed, ...(failed.length ? { failed } : {}), remainingActive: remaining.length, ...(completed ? { removed: true } : {}), ...(targetArg === 'all' && kept.length ? { removed: false, kept } : {}) };
   }
 
