@@ -9,21 +9,28 @@ import { fileURLToPath } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
 const source = readFileSync(join(here, "devlog.js"), "utf8");
+const redact = readFileSync(join(here, "redact.js"), "utf8");
 const targets = JSON.parse(readFileSync(join(here, "targets.json"), "utf8"));
 
+// [folder, file name, source text]: devlog.js and redact.js go into every target; redact.js also feeds the quest log (Node, so .mjs).
+const copies = [
+  ...targets.flatMap((t) => [[t, "devlog.js", source], [t, "redact.js", redact]]),
+  ["swarm/lib", "redact.mjs", redact],
+];
+
 export function stale() {
-  return targets.filter((t) => {
-    const f = join(root, t, "devlog.js");
-    return !existsSync(f) || readFileSync(f, "utf8") !== source;
-  });
+  return copies.filter(([t, name, text]) => {
+    const f = join(root, t, name);
+    return !existsSync(f) || readFileSync(f, "utf8") !== text;
+  }).map(([t, name]) => `${t}/${name}`);
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const bad = stale();
   if (process.argv.includes("--check")) {
-    for (const t of bad) console.error(`out of sync: ${t}/devlog.js`);
+    for (const t of bad) console.error(`out of sync: ${t}`);
     process.exit(bad.length ? 1 : 0);
   }
-  for (const t of targets) writeFileSync(join(root, t, "devlog.js"), source);
-  console.log(`synced devlog.js into ${targets.length} folders`);
+  for (const [t, name, text] of copies) writeFileSync(join(root, t, name), text);
+  console.log(`synced ${copies.length} files`);
 }

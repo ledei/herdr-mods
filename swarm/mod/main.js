@@ -3,7 +3,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { devlog } from "./devlog.js";
 import { renderTabs, tabCount } from "./tabs-view.js";
-import { pickerModel } from "./designs-view.js";
+import { pickerModel, withExistingSnapshots } from "./designs-view.js";
 import { h_flex, v_flex, InputState, Input, ScrollHandle, Popover, TextView } from "gpui-base";
 import {
   agents, appHome, checking, closeOverlay, exec, focused, home, nextCommand,
@@ -304,9 +304,17 @@ export default class SwarmStudio extends View {
       if (this.designsFor !== swarmId) return;
       let list = [];
       try { const v = txt ? JSON.parse(txt) : []; list = Array.isArray(v) ? v.filter((d) => d && typeof d.slug === "string") : []; } catch {}
-      if (JSON.stringify(list) === JSON.stringify(this.designs)) return;
-      this.designs = list;
-      cx.notify();
+      const apply = (names) => {
+        if (this.designsFor !== swarmId) return;
+        if (names) list = withExistingSnapshots(list, names);
+        if (JSON.stringify(list) === JSON.stringify(this.designs)) return;
+        this.designs = list;
+        cx.notify();
+      };
+      if (!list.some((d) => d.snapshot)) return apply(null);
+      // The host has no exists check: list the folder, so a deleted snapshot shows the placeholder, not a broken image.
+      exec("/bin/ls", ["-1", `${appHome()}/data/herdr-swarm/${swarmId}/designs`], { timeout: 3000 })
+        .then((r) => apply(r.code === 0 ? String(r.stdout ?? "").split("\n").filter(Boolean) : []), () => apply(null));
     }).catch(() => {});
   }
 
