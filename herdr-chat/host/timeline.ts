@@ -1,6 +1,7 @@
 // Normalized agent events → timeline Items (protocol.md "Item"). Provider-neutral
 // and pure: no I/O except through the injected image saver. Callers read
 // `dirty` to know which items changed.
+import { stripPosterTail } from "./pins.ts";
 import { stripAnsi, toSpans } from "./ansi.ts";
 import type { Span } from "./ansi.ts";
 import { presentTool, applyResult, prettyArgs, NO_TOOLS, type ToolMap } from "./tools.ts";
@@ -210,7 +211,7 @@ export class Timeline {
 
   addUser(raw: string, images: number, source: UserSource, sender?: string, ts = Date.now(), blocks: ImageBlock[] = [], skills?: SkillRef[]): UserItem {
     this.carry = {};
-    const { text, from } = senderOf(raw, source, sender);
+    const { text, from } = senderOf(stripPosterTail(raw), source, sender);
     const item = this.add<UserItem>({ id: newId("u"), kind: "user", ts, text: bounded(text), images: Math.max(images, blocks.length), source, ...(from ? { from } : {}), ...(skills?.length ? { skills } : {}) });
     if (!item.parent) {
       this.turnStart = { userId: item.id, plan: this.plan, marker: this.turnMarker };
@@ -223,7 +224,7 @@ export class Timeline {
 
   /** A sent message's echo: the agent's text (an expanded template), the skills it ran, its images and time. */
   confirmUser(item: UserItem, raw: string, blocks: ImageBlock[], ts?: number, skills?: SkillRef[]): void {
-    const { text } = senderOf(raw, item.source, item.from);
+    const { text } = senderOf(stripPosterTail(raw), item.source, item.from);
     if (skills?.length) {
       item.skills = skills;
       item.text = bounded(text);

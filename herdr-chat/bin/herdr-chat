@@ -1,0 +1,13 @@
+#!/bin/sh
+# herdr-chat: the agent's commands inside a chat (`herdr-chat pin`): runs the host's entry, like herdr-chat-host.
+self="$0"
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case "$link" in
+    /*) self="$link" ;;
+    *) self="$(dirname "$self")/$link" ;;
+  esac
+done
+root="$(cd "$(dirname "$self")/.." && pwd)"
+main="$root/host/main.js"; [ -f "$main" ] || main="$root/host/main.ts"
+exec "${HERDR_CHAT_NODE:-node}" "$main" "$@"
