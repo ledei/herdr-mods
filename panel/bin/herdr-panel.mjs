@@ -4,10 +4,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { askFileName, check, tabRows } from "../lib/owners.js";
-import { identify, readOwners } from "../lib/guard.mjs";
+import { check, tabRows } from "../lib/owners.js";
+import { identify, readOwners, writeAskFile } from "../lib/guard.mjs";
 
 const VALID_PANELS = new Set(["files", "changes", "browser", "atelier", "simulator", "prs", "swarm"]);
 // What an agent or a person is likely to type for a panel.
@@ -77,29 +76,7 @@ export function parseArgs(argv, env = process.env) {
   return { help: false, appHome, req };
 }
 
-/** One file per request in data/panel/ask/ (so two agents' asks never overwrite each other): written whole, then renamed. */
-export function writePanelAsk(appHome, req) {
-  const dir = path.join(appHome, "data", "panel", "ask");
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(dir, 0o700); } catch {}
-  const rand = crypto.randomBytes(4).toString("hex");
-  const target = path.join(dir, askFileName(req.at ?? Date.now(), rand));
-  const tmp = path.join(dir, `.${rand}.${process.pid}.tmp`);
-  fs.writeFileSync(tmp, JSON.stringify(req, null, 2) + "\n", { mode: 0o600, flag: "wx" });
-  fs.renameSync(tmp, target);
-  prune(dir);
-  return target;
-}
-
-// Old request files are dead weight: drop those over a day old, whenever a new one is written.
-function prune(dir) {
-  try {
-    for (const n of fs.readdirSync(dir)) {
-      const f = path.join(dir, n);
-      if (Date.now() - fs.statSync(f).mtimeMs > 86400000) fs.rmSync(f, { force: true });
-    }
-  } catch {}
-}
+export { writeAskFile as writePanelAsk };
 
 const fail = (err) => ({ code: 1, out: "", err });
 const done = (out) => ({ code: 0, out: typeof out === "string" ? out : JSON.stringify(out) + "\n", err: "" });
@@ -111,8 +88,10 @@ export function runCli(argv, env = process.env) {
   try {
     if (cmd === "open") {
       const parsed = parseArgs(argv, env);
-      const file = writePanelAsk(parsed.appHome, parsed.req);
-      return done({ ok: true, file, request: parsed.req });
+      const who = parsed.req.terminal ? identify(parsed.appHome, parsed.req.terminal) : null; // an open by a quest agent says who
+      const req = who ? { ...parsed.req, ...who } : parsed.req;
+      const file = writeAskFile(parsed.appHome, req);
+      return done({ ok: true, file, request: req });
     }
     if (!["take", "release", "list"].includes(cmd)) return fail(`Unknown command: ${cmd}. Use: herdr-panel open|take|release|list`);
     const args = argv.slice(1);
@@ -138,8 +117,8 @@ export function runCli(argv, env = process.env) {
       if (!c.ok) return fail(c.reason);
     }
     const req = { op: cmd, id, kind, at: Date.now(), terminal, ...who, ...(why ? { why: String(why).slice(0, 200) } : {}) };
-    const file = writePanelAsk(appHome, req);
-    return done({ ok: true, file, request: req, note: cmd === "take" ? "Asked. The banner names you in the person's tab until they press Take back." : "Released." });
+    const file = writeAskFile(appHome, req);
+    return done({ ok: true, file, request: req, note: cmd === "take" ? "Asked. The banner names you in the person's tab until they press Take back. Run herdr-panel list to confirm it was recorded." : "Released." });
   } catch (err) {
     return fail(String(err?.message ?? err));
   }

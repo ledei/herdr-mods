@@ -149,3 +149,32 @@ test("applyOp: the kind comes from the tab, a request that lies about it changes
   const rev2 = applyOp(emptyOwners(), { op: "take", id: "atelier:1", kind: "simulator", ...rev }, ctx);
   assert.equal(rev2.refused, DENY.designs, "a reviewer cannot take Atelier by calling it a Simulator");
 });
+
+import { openPlan } from "../lib/owners.js";
+
+test("an agent's open --url or --canvas on the person's tab is a take: banner when allowed, its own tab when not", () => {
+  const ctx = { tabOf: () => "browser:1", labelOf: () => "Wellr: Admin", now: 7 };
+  const req = { op: "open", id: "browser", url: "http://localhost:3002/x", ...fe };
+  const ok = openPlan(emptyOwners(), req, ctx);
+  assert.equal(ok.req.op, "open");
+  assert.equal(ok.owners.tabs["browser:1"].driver, "t21");
+  assert.deepEqual(ok.events.map((e) => e.type), ["take"]);
+  const off = openPlan(setAllow(emptyOwners(), "gate", false), req, ctx);
+  assert.equal(off.req.op, "new", "switch off: a new tab of its own");
+  assert.deepEqual(off.owners.tabs, {});
+  const back = takeBack(ok.owners, "browser:1", 8).owners;
+  assert.equal(openPlan(back, req, ctx).req.op, "new", "taken back: its own tab");
+  assert.equal(openPlan(emptyOwners(), { op: "open", id: "browser", by: "t21" }, ctx).events.length, 0, "no url: just opens the panel");
+  assert.equal(openPlan(emptyOwners(), { op: "open", id: "atelier", canvas: "/c", ...rev }, ctx).req.op, "new", "a reviewer cannot take Atelier");
+});
+
+test("switch off ends the drives running in that quest at once; the agents' own tabs stay", () => {
+  const ctx = { tabOf: () => null, labelOf: (id) => id, now: 9 };
+  let o = take(emptyOwners(), { ...fe, ...mine }, 1).owners;
+  o = take(o, { ...rev, tabId: "simulator", kind: "simulator" }, 2).owners;
+  o = take(o, { ...fe, by: "t30", name: "be-api", tabId: "browser-agent:t:t30:t2", kind: "browser", own: true }, 3).owners;
+  const r = applyOp(o, { op: "allow", quest: "gate", allow: false }, ctx);
+  assert.deepEqual(Object.keys(r.owners.tabs), ["browser-agent:t:t30:t2"]);
+  assert.deepEqual(r.events.map((e) => e.type), ["deny_drives", "take_back", "take_back"]);
+  assert.equal(check(r.owners, { ...fe, kind: "browser" }).reason, DENY.off);
+});

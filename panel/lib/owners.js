@@ -124,6 +124,26 @@ export function applyOp(o, req, ctx) {
   }
   if (req.op === "release") return release(o, tabId(req.id), req.by, ctx.now);
   if (req.op === "takeback") return takeBack(o, req.id, ctx.now);
-  if (req.op === "allow") return { owners: setAllow(o, req.quest, req.allow !== false), events: [{ type: req.allow === false ? "deny_drives" : "allow_drives", quest: req.quest, at: ctx.now }] };
+  if (req.op === "allow") {
+    // Off ends the drives that are running (the agents move to their own tabs); on lets them drive again.
+    let cur = o, events = [{ type: req.allow === false ? "deny_drives" : "allow_drives", quest: req.quest, at: ctx.now }];
+    if (req.allow === false) {
+      for (const [id, e] of Object.entries(o.tabs ?? {})) {
+        if (e.quest !== req.quest || e.mode !== "driving-yours") continue;
+        const r = takeBack(cur, id, ctx.now);
+        cur = r.owners; events = events.concat(r.events);
+      }
+    }
+    return { owners: setAllow(cur, req.quest, req.allow !== false), events };
+  }
   return null;
+}
+
+/** An agent's `open browser --url` or `open atelier --canvas` acts on the person's tab, so it is a take: recorded (banner,
+ *  row, log) when allowed; when not allowed it becomes `new`, the agent's own tab. Anything else passes through. */
+export function openPlan(o, req, ctx) {
+  if (req.op !== "open" || !req.by || !req.quest || !(req.url || req.canvas) || !["browser", "atelier"].includes(req.id)) return { req, owners: o, events: [] };
+  const tab = ctx.tabOf(req.id);
+  const t = take(o, { ...req, tabId: tab, kind: req.id, label: ctx.labelOf(tab) }, ctx.now);
+  return t.refused ? { req: { ...req, op: "new" }, owners: o, events: [], refused: t.refused } : { req, owners: t.owners, events: t.events };
 }

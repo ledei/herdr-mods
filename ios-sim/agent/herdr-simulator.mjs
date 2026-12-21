@@ -17,8 +17,8 @@ async function panelGate(op) {
   const appHome = process.env.HERDR_APP_HOME || path.join(os.homedir(), '.config', 'herdr-app');
   for (const rel of ['../../lib/guard.mjs', '../../panel/lib/guard.mjs']) {
     try {
-      const { gate } = await import(new URL(rel, import.meta.url));
-      const g = gate(appHome, 'simulator', { terminal: process.env.HC_TERMINAL_ID });
+      const { drive } = await import(new URL(rel, import.meta.url));
+      const g = drive(appHome, 'simulator', { terminal: process.env.HC_TERMINAL_ID });
       if (!g.ok) throw new Error(g.reason);
       return;
     } catch (e) { if (e instanceof Error && !/Cannot find module|ERR_MODULE_NOT_FOUND/.test(String(e.code ?? e.message))) throw e; }

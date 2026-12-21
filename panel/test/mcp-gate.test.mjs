@@ -53,3 +53,24 @@ test("Atelier MCP: reviewers and verifiers are sent to the Plan tab designs; a w
   const worker = await call(ATELIER, [], { ...env, HC_TERMINAL_ID: "t21" }, "atelier_view", {});
   assert.doesNotMatch(worker, /Plan tab/);
 });
+
+test("Simulator MCP: a drive files one take (banner and row), not one per tool call; Atelier tools file none", async () => {
+  const h = appHome(emptyOwners());
+  const env = { HERDR_APP_HOME: h, HOME: h, HC_TERMINAL_ID: "t22" };
+  await call(SIM, ["mcp"], env, "simulator_tap", { device: "x", x: 1, y: 1 });
+  const dir = path.join(h, "data", "panel", "ask");
+  const files = () => (fs.existsSync(dir) ? fs.readdirSync(dir).filter((n) => n.endsWith(".json")) : []);
+  assert.equal(files().length, 1);
+  const ask = JSON.parse(fs.readFileSync(path.join(dir, files()[0]), "utf8"));
+  assert.deepEqual({ op: ask.op, id: ask.id, name: ask.name, role: ask.role, quest: ask.quest }, { op: "take", id: "simulator", name: "reviewer-1", role: "reviewer", quest: "gate" });
+  const h2 = appHome(emptyOwners());
+  await call(ATELIER, [], { HERDR_APP_HOME: h2, ATELIER_HOME: path.join(h2, "a"), HOME: h2, HC_TERMINAL_ID: "t21" }, "atelier_view", {});
+  assert.equal(fs.existsSync(path.join(h2, "data", "panel", "ask")), false);
+});
+
+test("Atelier MCP: Take back of the person's Atelier tab does not stop the agent's own canvas tools", async () => {
+  const taken = takeBack(take(emptyOwners(), { by: "t21", name: "fe-dev", quest: "gate", tabId: "atelier:1", kind: "atelier" }, 1).owners, "atelier:1", 2).owners;
+  const h = appHome(taken);
+  const out = await call(ATELIER, [], { HERDR_APP_HOME: h, ATELIER_HOME: path.join(h, "a"), HOME: h, HC_TERMINAL_ID: "t21" }, "atelier_view", {});
+  assert.doesNotMatch(out, /took this tab back/);
+});
