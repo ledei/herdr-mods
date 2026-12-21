@@ -852,7 +852,7 @@ the registry's token, so this holds against the agent's tools, not against code 
   full path, the poster and the pinned messages. Sent on a host's first prompt, after a compaction or a new session,
   and when the person changed the poster or the pins; never for a slash command, never for the agent's own change,
   and never on its own: the person's edits don't wake the agent.
-- `S` signs the rev and the exact text of the tail (HMAC-SHA256) with the chat's own key, kept in the pins file and never
+- `S` signs the rev, the exact text of the tail and the message before it (HMAC-SHA256) with the chat's own key, kept in the pins file and never
   on the wire. The timeline drops only the last block of a user message, running to its very end, whose `S` matches its
   text, so nothing the agent or a message (an `hc send` from another agent) writes can hide other text from the person.
 - `write` needs `--rev`, the rev the agent read (the tail's or `herdr-chat pin`'s).
