@@ -15,7 +15,7 @@ const READ_ONLY = new Set(['list', 'view', 'screenshot', 'describe']);
 async function panelGate(op) {
   if (READ_ONLY.has(op) || !process.env.HC_TERMINAL_ID) return;
   const appHome = process.env.HERDR_APP_HOME || path.join(os.homedir(), '.config', 'herdr-app');
-  for (const rel of ['../panel/lib/guard.mjs', '../../panel/lib/guard.mjs']) {
+  for (const rel of ['../../lib/guard.mjs', '../../panel/lib/guard.mjs']) {
     try {
       const { gate } = await import(new URL(rel, import.meta.url));
       const g = gate(appHome, 'simulator', { terminal: process.env.HC_TERMINAL_ID });

@@ -56,7 +56,7 @@ class ToolError extends Error {}
 async function panelGate() {
   if (!process.env.HC_TERMINAL_ID) return;
   const appHome = process.env.HERDR_APP_HOME || path.join(os.homedir(), '.config', 'herdr-app');
-  for (const rel of ['../panel/lib/guard.mjs', '../../panel/lib/guard.mjs']) {
+  for (const rel of ['../../lib/guard.mjs', '../../panel/lib/guard.mjs']) {
     let gate;
     try { ({ gate } = await import(new URL(rel, import.meta.url))); } catch { continue; }
     const g = gate(appHome, 'atelier', { terminal: process.env.HC_TERMINAL_ID });

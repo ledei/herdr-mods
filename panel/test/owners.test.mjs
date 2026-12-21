@@ -141,3 +141,11 @@ test("a request file may take or release, never allow or takeback; identity come
   assert.equal(memberOf(m, "t9"), null);
   assert.equal(memberOf(null, "t21"), null);
 });
+
+test("applyOp: the kind comes from the tab, a request that lies about it changes nothing", () => {
+  const ctx = { tabOf: () => null, labelOf: (id) => id, now: 1 };
+  const r = applyOp(emptyOwners(), { op: "take", id: "browser:3", kind: "simulator", ...fe }, ctx);
+  assert.equal(r.owners.tabs["browser:3"].kind, "browser");
+  const rev2 = applyOp(emptyOwners(), { op: "take", id: "atelier:1", kind: "simulator", ...rev }, ctx);
+  assert.equal(rev2.refused, DENY.designs, "a reviewer cannot take Atelier by calling it a Simulator");
+});

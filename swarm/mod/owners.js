@@ -120,7 +120,7 @@ export function applyOp(o, req, ctx) {
   const tabId = (id) => (String(id).includes(":") ? id : ctx.tabOf(id) ?? id);
   if (req.op === "take") {
     const id = tabId(req.id);
-    return take(o, { ...req, tabId: id, kind: req.kind ?? kindOf(id), label: ctx.labelOf(id) }, ctx.now);
+    return take(o, { ...req, tabId: id, kind: kindOf(id), label: ctx.labelOf(id) }, ctx.now); // the kind is the tab's, never the request's
   }
   if (req.op === "release") return release(o, tabId(req.id), req.by, ctx.now);
   if (req.op === "takeback") return takeBack(o, req.id, ctx.now);

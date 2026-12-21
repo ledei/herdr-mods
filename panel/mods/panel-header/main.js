@@ -67,7 +67,9 @@ export default class PanelHeader extends View {
   }
 
   // A request file is anyone's: it may ask for a panel, take or release, never allow or takeback (the person's own
-  // buttons). Who is taking is read from the quest's members.json, not from the file, so it cannot claim another role.
+  // buttons). Name, role and provider are read from the quest's members.json for a terminal that is in that quest, so a
+  // file cannot claim another role or quest. It can still name another terminal: the map is for clarity and consent, not
+  // security (same-user processes can claim any terminal, as with the browser's groups).
   async trusted(req) {
     if (!req || typeof req.op !== "string") return null;
     if (!["open", "new", "select", "close", ...FILE_OWNER_OPS].includes(req.op)) return null;
@@ -77,7 +79,7 @@ export default class PanelHeader extends View {
     let members = null;
     try { members = JSON.parse((await readTextFile(`${appHome()}/data/herdr-swarm/${quest}/members.json`)) ?? ""); } catch { return null; }
     const who = memberOf(members, req.terminal);
-    return who ? { op: req.op, id: req.id, kind: req.kind, at: req.at, terminal: req.terminal, ...who, quest } : null;
+    return who ? { op: req.op, id: req.id, at: req.at, terminal: req.terminal, ...who, quest } : null;
   }
 
   typing() {
