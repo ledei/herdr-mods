@@ -11,7 +11,7 @@ import {
 import {
   STAGE_W, STAGE_H, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, nextQuestMap, providerMeta, questSummary,
 } from "./view-state.js";
-import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, roomOf, roomData, cardTitle, ownerOf, tileXY, lifeAt, wakesAt, SUMMON_SEC, TILE, HEAD_PT, BAR_PT } from "./hall.js";
+import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, roomOf, roomData, cardTitle, ownerOf, tileXY, summonAt, wakesAt, SUMMON_SEC, TILE, HEAD_PT, BAR_PT } from "./hall.js";
 import { stepActors, poseOf, spritePath, sleepPath, spriteRect, startErrand, lookAtViewer, isSeated, CHAR_ZY_OFFSET } from "./motion.js";
 
 const log = devlog("swarm");
@@ -120,7 +120,7 @@ export default class SwarmStudio extends View {
     this.hallFitKey = "";
     this.hallFit = null;
     this.hallWarm = false;
-    // The Hall's clock (seconds) drives room life; the Keep plays its summon once per joining worker.
+    // The Hall's clock (seconds) times the Keep's summon, played once per joining worker; other room life loops natively.
     this.hallClock = 0;
     this.summon = null;
     this.reduceMotion = false;
@@ -282,7 +282,7 @@ export default class SwarmStudio extends View {
       .catch(() => {});
   }
 
-  /** Moves the hall agents and its clock; only repaints when someone actually moved (room life rides on those repaints). */
+  /** Moves the hall agents and its clock; only repaints when someone actually moved (and while the Keep plays its summon). */
   walk(cx) {
     if (window()?.visible === false) { this.lastWalk = Date.now(); return WALK_HIDDEN_MS; }
     const now = Date.now();
@@ -302,11 +302,11 @@ export default class SwarmStudio extends View {
     const onJoin = (name) => { if (name !== "coordinator") this.summon = { name, at: this.hallClock }; };
     const moved = stepActors(this.actors, hall.placements, dt, { layout: hall.layout, walkIn: this.hallWarm, onJoin, instant: this.reduceMotion });
     this.hallWarm = true;
-    // Clock-driven room life (the summon, a scrolling monitor) needs repaints even when nobody walks.
-    const summoning = this.summon && this.hallClock - this.summon.at < SUMMON_SEC;
-    const typing = !this.reduceMotion && [...this.actors.values()].some((a) => a.state === "type");
-    if (moved || summoning || typing) cx.notify();
-    if (this.summon && !summoning) this.summon = null;
+    // The Keep's summon is drawn from the hall clock: repaint while it plays and once more when it ends.
+    const summoning = Boolean(this.summon) && this.hallClock - this.summon.at < SUMMON_SEC;
+    const ended = Boolean(this.summon) && !summoning;
+    if (ended) this.summon = null;
+    if (moved || (summoning && !this.reduceMotion) || ended) cx.notify();
     return moved || (summoning && !this.reduceMotion) ? WALK_MS : WALK_IDLE_MS;
   }
 
@@ -984,16 +984,13 @@ export default class SwarmStudio extends View {
           fx.push(screen.child(div().absolute().left(px(3)).top(px(2)).w(px(20)).h(px(4)).rounded(px(2)).bg("#f3e6c8"))
             .child(div().absolute().left(px(26)).top(px(2)).w(px(on ? 14 : 9)).h(px(4)).rounded(px(2)).bg(hexAlpha("#f3e6c8", 0.6))));
         } else if (typing) {
-          const { scroll } = lifeAt(clock, { reduced, seed: id.length });
+          // A column of code lines that a native loop scrolls up and back (no repaints); still with reduced motion.
           const W = [16, 6, 20, 10, 6, 14, 22, 8, 18, 12, 6, 16], X = [3, 1, 6, 3, 9, 1, 6, 3, 1, 9, 3, 6];
-          const lines = [];
-          for (let k = 0; k < 24; k++) {
-            const y = (k * 3 + 1) - scroll;
-            if (y < -2 || y > sh) continue;
-            const j = k % 12;
-            lines.push(div().absolute().left(px(X[j])).top(px(y)).w(px(W[j])).h(px(2)).bg(j % 4 === 0 ? col : j % 3 === 0 ? "#8fbf6a" : "#d9c08a"));
-          }
-          fx.push(screen.children(lines));
+          const lines = W.map((w, j) => div().absolute().left(px(X[j])).top(px(j * 3 + 1)).w(px(w)).h(px(2))
+            .bg(j % 4 === 0 ? col : j % 3 === 0 ? "#8fbf6a" : "#d9c08a"));
+          const top0 = 0, top1 = -px(36 - sh);
+          fx.push(screen.child(div().id(`code-${id}`).absolute().left(0).top(top0).w(px(sw)).h(px(36)).children(lines)
+            .when(!reduced, (e) => e.loop("top", { from: top0, to: top1, period: 8000 + (id.length % 4) * 700, easing: "linear" }))));
         } else {
           // Idle: standby with a soft amber dot and a slow pulse.
           fx.push(screen.child(div().id(`standby-${id}`).absolute().left(px(sw / 2 - 1)).top(px(sh / 2 - 1)).w(px(2)).h(px(2)).rounded_full().bg("#f5b86a")
@@ -1010,7 +1007,7 @@ export default class SwarmStudio extends View {
           .bg(hexAlpha("#c8d8e8", 0.16)).when(!reduced, (e) => e.loop("left", { from: left, to: left + px(4), period: 12000 })));
       }
       if (life.scan) {
-        // The Warden lab's scan bar sweeps across the wall display.
+        // The Warden lab's scan bar sweeps across the wall (HallSim: 20 px wide, x 20 to 104, ease in-out).
         const [x, y, w, h, range] = life.scan;
         fx.push(div().id(`scan-${id}`).absolute().left(px(x)).top(px(y)).w(px(w)).h(Math.max(1, px(h))).bg(hexAlpha("#7ff6ff", 0.6))
           .when(!reduced, (e) => e.loop("left", { from: px(x), to: px(x + range), period: 3000 })));
@@ -1019,11 +1016,13 @@ export default class SwarmStudio extends View {
       if (life.zz && sleeper) {
         // Z's drift up and fade over the sleeper (native loops); with reduced motion they stay put.
         const top = px(life.zz[1] - 12);
-        fx.push(div().id(`zz-${id}`).absolute().left(px(life.zz[0])).top(top).opacity(0.85)
-          .when(!reduced, (e) => e.loop("top", { from: top, to: top - px(6), period: 2400 }).loop("opacity", { from: 0.9, to: 0.15, period: 2400 }))
-          .text_size(Math.max(7, px(8))).font_bold().text_color("#cfd8ff").child("z z"));
+        // One loop per element: the outer div drifts, the inner one fades.
+        fx.push(div().id(`zz-${id}`).absolute().left(px(life.zz[0])).top(top)
+          .when(!reduced, (e) => e.loop("top", { from: top, to: top - px(6), period: 2400 }))
+          .child(div().id(`zz-fade-${id}`).opacity(0.85).when(!reduced, (e) => e.loop("opacity", { from: 0.9, to: 0.15, period: 2400 }))
+            .text_size(Math.max(7, px(8))).font_bold().text_color("#cfd8ff").child("z z")));
       }
-      const summon = id === "keep" && this.summon ? lifeAt(clock, { summonAge, reduced }).summon : null;
+      const summon = id === "keep" && this.summon ? summonAt(summonAge, { reduced }) : null;
       if (summon) {
         // Summon, once per spawn (ForgeRooms): the monitor bar fills, a glow and a gold ring open around the chair,
         // sparks rise, a messenger spark leaves by the door toward the Forge, and the card names the new worker.

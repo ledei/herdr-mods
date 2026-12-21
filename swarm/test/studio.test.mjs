@@ -534,8 +534,15 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     view.render(cx);
     assert.ok(renderedIds.has("hall-card-study-reviewer:rev") && renderedIds.has("spr-rev") && renderedIds.has("bay-rev"), "a reviewer gets its own study");
     assert.equal(view.summon?.name, "rev", "the Keep plays its summon for the newcomer");
-    // Out of quota with reduced motion: rev is simply asleep in its cottage (no walk), z's over the bed.
+    // Reduce motion: the summon's end state stays until its time is up, then one repaint clears it.
     view.reduceMotion = true;
+    view.hallClock = view.summon.at + 3;
+    view.lastWalk = Date.now();
+    notifyCount = 0;
+    view.walk(cx);
+    assert.equal(view.summon, null, "the summon plays once");
+    assert.ok(notifyCount > 0, "the hall repaints when the summon ends");
+    // Out of quota with reduced motion: rev is simply asleep in its cottage (no walk), z's over the bed.
     const sel = view.snapshot.selected;
     view.snapshot = { ...view.snapshot, selected: { ...sel, rateLimited: ["rev"], members: { ...sel.members, rev: { ...sel.members.rev, rateLimit: { message: "quota resets at 14:20" } } } } };
     view.walk(cx);

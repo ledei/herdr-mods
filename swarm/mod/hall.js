@@ -530,29 +530,24 @@ const easeInOut = (x) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) 
 const clamp01 = (x) => Math.max(0, Math.min(1, x));
 
 /**
- * Room life at hall clock `t` seconds, for drawing. `scroll`: the monitor's code scroll in art px, a line every 0.33 s
- * (HallSim). `summon` (`summonAge` seconds since a worker spawned, null once it is over): the monitor bar fills, a glow
- * and a gold ring open around the chair, sparks rise (staggered 150 ms), a messenger spark travels to the door toward the
- * Forge (1.3 s), the name card shows. It plays once per spawn. Reduced motion: no scroll, and the summon shows only
- * its end state (full bar and the card), without glow, ring, sparks or travel.
+ * The Keep's summon `age` seconds after a worker spawned, for drawing; null once it is over (it plays once per spawn).
+ * The monitor bar fills, a glow and a gold ring open around the chair, sparks rise (staggered 150 ms), a messenger
+ * spark travels to the door toward the Forge (1.3 s), the name card fades in. Reduced motion: only the end state
+ * (full bar and the card), without glow, ring, sparks or travel.
  */
-export function lifeAt(t, { summonAge = Infinity, reduced = false, seed = 0 } = {}) {
-  const on = summonAge >= 0 && summonAge < SUMMON_SEC;
-  if (reduced) return { scroll: 0, summon: on ? { bar: 1, card: 1, glow: null, ring: null, sparks: [], messenger: null } : null };
-  if (!on) return { scroll: 3 * (Math.floor(t / 0.33 + seed) % 12), summon: null };
-  const ring = summonAge < 0.7 ? easeOut(summonAge / 0.7) : null;
-  const sparks = [0, 1, 2, 3].map((i) => clamp01((summonAge - 0.15 * i) / 0.9)).map((k, i) => ({ i, rise: easeOut(k), opacity: k > 0 && k < 1 ? 1 - k : 0 }));
-  const m = (summonAge - 0.4) / 1.3;
+export function summonAt(age, { reduced = false } = {}) {
+  if (!(age >= 0 && age < SUMMON_SEC)) return null;
+  if (reduced) return { bar: 1, card: 1, glow: null, ring: null, sparks: [], messenger: null };
+  const ring = age < 0.7 ? easeOut(age / 0.7) : null;
+  const m = (age - 0.4) / 1.3;
   return {
-    scroll: 3 * (Math.floor(t / 0.33 + seed) % 12),
-    summon: {
-      bar: easeOut(clamp01(summonAge / 0.7)),
-      glow: clamp01(1 - summonAge / 1.6),
-      ring: ring === null ? null : { scale: 0.3 + 1.3 * ring, opacity: 1 - ring },
-      sparks: sparks.filter((x) => x.opacity > 0),
-      messenger: m > 0 && m < 1 ? easeInOut(m) : null,
-      card: easeOut(clamp01(summonAge / 0.4)),
-    },
+    bar: easeOut(clamp01(age / 0.7)),
+    glow: clamp01(1 - age / 1.6),
+    ring: ring === null ? null : { scale: 0.3 + 1.3 * ring, opacity: 1 - ring },
+    sparks: [0, 1, 2, 3].map((i) => clamp01((age - 0.15 * i) / 0.9))
+      .map((k, i) => ({ i, rise: easeOut(k), opacity: k > 0 && k < 1 ? 1 - k : 0 })).filter((x) => x.opacity > 0),
+    messenger: m > 0 && m < 1 ? easeInOut(m) : null,
+    card: easeOut(clamp01(age / 0.4)),
   };
 }
 

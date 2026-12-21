@@ -7,7 +7,7 @@ import { buildStudioViewState } from "../mod/view-state.js";
 import { HALL } from "../mod/hall-data.js";
 import {
   packCards, layoutHall, fitStage, routeBetween, pointAlong, doorPoint, streetDoor, assignRooms, newHallMemo, homeRoom,
-  isWalkable, findPath, slotOf, roomData, kindOf, roomOf, ownerOf, charOf, checkRoutes, streetPath, lifeAt, memoToJson,
+  isWalkable, findPath, slotOf, roomData, kindOf, roomOf, ownerOf, charOf, checkRoutes, streetPath, summonAt, SUMMON_SEC, memoToJson,
   mergeMemo, wakesAt, MIN_SCALE, BAR_PT, GAP, TILE,
 } from "../mod/hall.js";
 
@@ -291,21 +291,17 @@ test("more researchers than Council seats keep their study", () => {
   assert.equal(at("archive"), 3, "the rest keep their study");
 });
 
-test("room life follows the hall clock; the summon plays once; reduced motion freezes it", () => {
-  assert.notEqual(lifeAt(0.1).scroll, lifeAt(0.5).scroll, "the monitor scrolls a line every 0.33 s");
-  const s0 = lifeAt(10, { summonAge: 0 }).summon;
+test("the Keep's summon plays once; reduced motion shows only its end state", () => {
+  const s0 = summonAt(0);
   assert.equal(s0.ring.opacity, 1);
   assert.equal(s0.bar, 0);
-  const s1 = lifeAt(10, { summonAge: 0.6 }).summon;
+  const s1 = summonAt(0.6);
   assert.ok(s1.ring.scale > 1.2 && s1.bar > 0.9 && s1.glow > 0 && s1.sparks.length > 0, "ring opens, bar fills, sparks rise");
-  assert.ok(lifeAt(10, { summonAge: 1 }).summon.messenger > 0, "the messenger leaves toward the Forge");
-  assert.equal(lifeAt(10, { summonAge: 1 }).summon.ring, null, "the ring is over after 0.7 s");
-  assert.equal(lifeAt(10, { summonAge: 2.6 }).summon, null, "the summon plays once");
-  assert.equal(lifeAt(10).summon, null);
-  const still = [0, 0.4, 1.7, 9].map((t) => lifeAt(t, { summonAge: 0.2, reduced: true }));
-  for (const x of still) assert.deepEqual(x, still[0], "reduced motion: nothing moves");
-  assert.deepEqual(still[0].summon, { bar: 1, card: 1, glow: null, ring: null, sparks: [], messenger: null }, "its end state only");
-  assert.equal(lifeAt(3, { reduced: true }).scroll, 0);
+  assert.ok(summonAt(1).messenger > 0, "the messenger leaves toward the Forge");
+  assert.equal(summonAt(1).ring, null, "the ring is over after 0.7 s");
+  assert.equal(summonAt(SUMMON_SEC + 0.1), null, "the summon plays once");
+  assert.equal(summonAt(Infinity), null);
+  for (const t of [0, 0.4, 1.7]) assert.deepEqual(summonAt(t, { reduced: true }), { bar: 1, card: 1, glow: null, ring: null, sparks: [], messenger: null }, "reduced motion: its end state only");
 });
 
 test("a sleeper's badge says when it wakes, from the quota reset", () => {

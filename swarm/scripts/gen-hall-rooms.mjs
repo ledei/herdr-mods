@@ -73,7 +73,7 @@ export const ROOMS = {
     walls: [[0, 0, 144, 78], [0, 78, 34, 46], [110, 78, 34, 46], [60, 104, 52, 34]],
     spots: { "lab-1": [72, 102, "d", "seat"] },
     door: [72, 150], enter: [88, 150],
-    life: { scan: [44, 30, 12, 2, 46] },
+    life: { scan: [20, 30, 20, 2, 84] },
   },
   cottage: {
     title: "Cottage", base: "quota-cottage-160.png", w: 112, ox: 0, oy: 2,
