@@ -314,6 +314,7 @@ export default class SwarmStudio extends View {
         while (this.watchGen === gen) {
           const w = watchFolder(dir);
           this.watch = w;
+          if (this.kickOnArm) { this.kickOnArm = false; this.kick(cx); }
           let paths;
           try { paths = await w; } catch (e) {
             if (this.watchGen !== gen) return;
@@ -326,6 +327,7 @@ export default class SwarmStudio extends View {
           if (!paths || !paths.length) { // not our cancel: back off a moment before re-arming
             this.watch = null;
             this.watchRetryAt = Date.now() + WATCH_EMPTY_MS;
+            this.kickOnArm = true; // changes made while the watch was down
             return;
           }
           if (paths.every((p) => watchNoise(p, dir))) continue;

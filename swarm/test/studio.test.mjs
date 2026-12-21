@@ -366,6 +366,9 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
       assert.ok(live()[0].dir.endsWith("/s-a"));
       // An empty batch that was not our cancel waits before re-arming; the tick re-arms it.
       const wn = globalThis.__testWatches.length;
+      view.polling = false;
+      view.lastRefreshAt = Date.now();
+      const n1 = globalThis.__testExecCalls.length;
       live()[0].fire([]);
       await flush();
       assert.equal(globalThis.__testWatches.length, wn, "no immediate re-arm after an empty batch");
@@ -373,6 +376,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
       view.watchRetryAt = 0;
       view.tick(cx);
       assert.equal(globalThis.__testWatches.length, wn + 1, "the tick re-arms");
+      assert.ok(view.dirty || view.polling || globalThis.__testExecCalls.length > n1, "re-arming after an empty batch also refreshes");
       // A rejected watch clears the handle and retries from the tick after 5 s.
       view.watchSwarm("s-d", cx);
       globalThis.__testWatchReject = true;
