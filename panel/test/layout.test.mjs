@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { patch, copyOf, ours, preserveSpaces, applySessionsSidebar, HEADER } from "../layout.mjs";
+import { patch, copyOf, ours, preserveSpaces, preserveQuestPill, applySessionsSidebar, HEADER } from "../layout.mjs";
 
 // fixtures/main.json is Herdr's shipped `main` layout (Apache-2.0, herdrdev/herdr-app) with its options cut to one;
 // personal.json is a personal layout of shipped mods whose status bar is a bare block.
@@ -358,4 +358,13 @@ test("cli --enable-sessions-sidebar activates sessions-sidebar and subsequent ru
   assert.match(rerun, /herdr-mods-main: up to date/);
   assert.doesNotMatch(rerun, /Backups/);
   fs.rmSync(h, { recursive: true });
+});
+
+test("preserveQuestPill keeps the pill on a regenerated copy only while quest-pill is installed", () => {
+  const pill = { id: "quest-pill", content: { mod: "quest-pill" }, edge: "top", align: "center" };
+  const existing = copyOf(MAIN, "main");
+  const chat = (n) => (n?.content?.tab === "active" ? n : (n.children ?? []).map(chat).find(Boolean));
+  chat(existing).floating = [pill];
+  assert.deepEqual(chat(preserveQuestPill(copyOf(MAIN, "main"), existing, ["quest-pill"])).floating, [pill]);
+  assert.equal(chat(preserveQuestPill(copyOf(MAIN, "main"), existing, [])).floating, undefined);
 });

@@ -124,6 +124,16 @@ export function preserveSpaces(target, source, installed = []) {
   return target;
 }
 
+/** Keeps the quest pill (quest-pill/install-layout.mjs) on the chat tab block when regenerating a shipped copy, so one run writes the file once. */
+export function preserveQuestPill(target, source, installed = []) {
+  const chat = (n) => (n?.content?.tab === "active" ? n : (n?.children ?? []).map(chat).find(Boolean));
+  const pill = chat(source)?.floating?.find((f) => f?.id === "quest-pill"), dst = chat(target);
+  if (pill && dst && installed.includes("quest-pill") && !(dst.floating ?? []).some((f) => f?.id === "quest-pill")) {
+    dst.floating = [...(dst.floating ?? []), structuredClone(pill)];
+  }
+  return target;
+}
+
 /** Replaces `sidebar-lists` children with the full-height `sessions-sidebar` block when enabled or already active. */
 export function applySessionsSidebar(target, existing, installed = [], { enable = false } = {}) {
   const lists = find(target, "sidebar-lists");
@@ -190,7 +200,7 @@ function main(argv) {
     const copy = copyOf(tree, name);
     const existing = json(read(path.join(dir, `${copyName}.json`)));
     const next = applySessionsSidebar(
-      preserveSpaces(preserveChat(patch(copy, installed).tree, existing), existing, installed),
+      preserveQuestPill(preserveSpaces(preserveChat(patch(copy, installed).tree, existing), existing, installed), existing, installed),
       existing,
       installed,
       { enable: enableSessionsSidebar },
