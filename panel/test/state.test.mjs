@@ -496,3 +496,19 @@ test("herdr-panel CLI enforces HC_TERMINAL_ID guard and writes atomic ask.json",
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+import { ask as askFocus } from "../lib/state.js";
+
+test("focus guard: an agent's ask never opens or switches the panel while the person types; the commands are held", () => {
+  const look = (typing) => ({ space: "s1", session: "t1", shown: false, active: "files", ids: ALL, now: 10, typing });
+  const req = { op: "open", id: "atelier", by: "t21" };
+  const typing = askFocus({ tabs: {} }, req, look(true));
+  assert.deepEqual(typing.cmds, []);
+  assert.deepEqual(typing.held, [select("atelier"), SHOW]);
+  assert.equal(typing.mem.expect, undefined, "nothing was applied, so nothing is expected");
+  const idle = askFocus({ tabs: {} }, req, look(false));
+  assert.deepEqual(idle.cmds, [select("atelier"), SHOW]);
+  // the person's own asks (no agent) and an ask for another tab are not held
+  assert.deepEqual(askFocus({ tabs: {} }, { op: "open", id: "atelier" }, look(true)).cmds, [select("atelier"), SHOW]);
+  assert.deepEqual(askFocus({ tabs: {} }, { ...req, targetSpace: "s1", targetSession: "t9" }, look(true)).held, undefined);
+});
