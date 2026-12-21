@@ -797,15 +797,13 @@ export function createServer({
   }
 
   // A new plan starts in the Summons (gate on) or straight in the forge (approval: false); an old plan keeps what it has.
-  // Switching the gate off is only allowed before the proposal; a new plan_file at the Council goes back to drafting.
+  // approval: false is accepted only on a brand-new plan: once a quest was gated it stays gated (a re-plan resets the
+  // Council to drafting, so "before the proposal" cannot be told apart from "after"). A new plan_file at the Council goes back to drafting.
   function gateFields(existing, approval, { replanned = false, readers = false } = {}) {
     const off = approval === undefined ? existing?.approval === false : approval === false;
     if (!existing) return off ? { approval: false, stage: 'forge' } : { stage: 'summons', council: { state: 'drafting' } };
-    if (approval === false && existing.stage && existing.approval !== false) {
-      if (!['summons', 'archive'].includes(existing.stage)) {
-        throw new Error(`approval cannot be switched off once the plan is proposed (stage ${existing.stage}): only the person's approval in the Quest panel moves it on.`);
-      }
-      return { approval: false, stage: 'forge' };
+    if (approval === false && existing.approval !== false && (existing.council || existing.stage)) {
+      throw new Error(`approval cannot be switched off on a quest that started gated (stage ${existing.stage ?? 'unknown'}): only the person's approval in the Quest panel moves it on.`);
     }
     if (replanned && existing.stage === 'council') return { stage: readers ? 'archive' : 'summons', council: { state: 'drafting' } };
     return { ...(existing.stage ? { stage: existing.stage } : {}), ...(existing.council ? { council: existing.council } : {}), ...(off ? { approval: false } : {}) };
@@ -1217,8 +1215,9 @@ export function createServer({
   function runAgentPost(args) {
     const from = stripAt(args.from).toLowerCase();
     if (RESERVED_SENDERS.has(from)) throw new Error(`from "${from}" is reserved: the person posts from the Quest panel and the Council only on approval, never through swarm_post.`);
-    if (RESERVED_KINDS.has(String(args.kind ?? '').toLowerCase())) throw new Error(`kind "${args.kind}" is reserved for the Council's approval and swarm_report.`);
-    return runSwarmPost(args);
+    const kind = String(args.kind ?? '').trim().toLowerCase(); // " Report" is the kind "report": check and store one spelling
+    if (RESERVED_KINDS.has(kind)) throw new Error(`kind "${kind}" is reserved for the Council's approval and swarm_report.`);
+    return runSwarmPost({ ...args, kind: kind || undefined });
   }
 
   // The person's message from the Quest panel (CLI only, not a tool): stored as the person, always wakes the coordinator,
@@ -1853,7 +1852,7 @@ export function createServer({
         worktree_root: { type: 'string', description: 'Folder for worker worktrees (default: the swarm dir worktrees/). Only set when the user or repo names one; never guess.' },
         setup: { type: 'string', description: 'Command run inside each new worktree before the worker wakes (e.g. "pnpm i"). On failure a blocked note is posted and the worker is not woken.' },
         base: { type: 'string', description: 'Branch or ref new worktree branches start from (e.g. origin/main). `git fetch` runs first. Default: current HEAD.' },
-        approval: { type: 'boolean', description: 'false skips the approval gate (writers may start at once). Default: the plan starts in the Summons and needs the person\'s approval at the Council.' },
+        approval: { type: 'boolean', description: 'false skips the approval gate (writers may start at once); only on a new quest, a quest that started gated stays gated. Default: the plan starts in the Summons and needs the person\'s approval at the Council.' },
       },
       required: ['title'],
       run: (args) => runSwarmPlan(args),

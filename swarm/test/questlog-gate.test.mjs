@@ -95,7 +95,8 @@ test('design add and remove are logged', async () => {
   fs.mkdirSync(canvas, { recursive: true });
   fs.writeFileSync(path.join(canvas, 'canvas.json'), '{}');
   fs.writeFileSync(path.join(canvas, 'Board.dc.html'), '<html></html>');
-  const added = h.srv.design(swarmId, 'add', ['--canvas', canvas, '--board', 'Board', '--png', path.join(canvas, 'Board.dc.html')]);
+  fs.writeFileSync(path.join(canvas, 'Board.png'), Buffer.from('89504e470d0a1a0a', 'hex'));
+  const added = h.srv.design(swarmId, 'add', ['--canvas', canvas, '--board', 'Board', '--png', path.join(canvas, 'Board.png')]);
   h.srv.design(swarmId, 'remove', [added.design.slug]);
   assert.deepEqual(h.rows('design').map((r) => r.action), ['add', 'remove']);
 });

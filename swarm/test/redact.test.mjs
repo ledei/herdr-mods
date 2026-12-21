@@ -4,8 +4,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { redactSecrets } from '../lib/redact.mjs';
-import { createQuestLog } from '../lib/questlog.mjs';
+import { redactSecrets, SECRET_PATTERNS } from '../lib/redact.mjs';
+import { createQuestLog, parseQuestLine } from '../lib/questlog.mjs';
 
 const LEAKS = {
   stripe: ['sk\x5flive_51HABCDEFGHIJKLMNOPQRSTUV', '51HABCDEFGHIJKLMNOPQRSTUV'],
@@ -49,4 +49,71 @@ test('the quest log redacts argv arrays and cuts after redacting', async () => {
   const log = fs.readFileSync(ql.file, 'utf8');
   for (const core of ['hunter2hunter2', 'tok0123456789', '51HABCDEFGHIJKLMNOPQRSTUV']) assert.ok(!log.includes(core), core);
   assert.equal(fs.statSync(ql.file).mode & 0o777, 0o600);
+});
+
+// N1 (r2): the quest log's ReDoS through object keys and the quadratic patterns (adv/redos-key, redos, sec2/redos2).
+const fast = (label, f, ms = 100) => {
+  const t0 = performance.now();
+  f();
+  const took = performance.now() - t0;
+  assert.ok(took < ms, `${label}: ${took.toFixed(0)} ms`);
+};
+
+test('N1: every 64k-char input redacts in under 100 ms', () => {
+  const n = 64000;
+  const inputs = {
+    'a- run': 'a-'.repeat(n / 2),
+    'word chars': 'a'.repeat(n),
+    'repeated eyJ': ('eyJ' + 'a'.repeat(12) + '.').repeat(n / 16),
+    'eyJ- run': 'eyJ-'.repeat(n / 4),
+    'many BEGIN': '-----BEGIN A PRIVATE KEY-----'.repeat(Math.ceil(n / 29)),
+    'scheme://user:': 'a://' + 'b'.repeat(n) + ':',
+    'url user: repeat': ('a://' + 'b'.repeat(20) + ':').repeat(n / 25),
+    'secret_ repeat': 'secret_'.repeat(n / 7),
+    'spaces': ' '.repeat(n) + 'x',
+    'private key, no END': '-----BEGIN PRIVATE KEY-----' + 'x'.repeat(n),
+  };
+  for (const [label, s] of Object.entries(inputs)) {
+    assert.ok(s.length >= n - 16, label);
+    fast(label, () => redactSecrets(s));
+    // redactSecrets cuts at 20k chars, so time each pattern on the whole 64k too: each must be linear on its own.
+    SECRET_PATTERNS.forEach(([re, rep], i) => fast(`${label}, pattern ${i}`, () => s.replace(re, rep)));
+  }
+});
+
+test('N1: a 64k object key in a tool call logs in under 100 ms, cut and redacted', async () => {
+  const appHome = fs.mkdtempSync(path.join(os.tmpdir(), 'redact-key-'));
+  const ql = createQuestLog({ appHome, env: { HERDR_QUEST_LOG: '1' } });
+  const t0 = performance.now();
+  await ql.tool('swarm_plan', { swarm_id: 'q1', tasks: { ['a-'.repeat(32000)]: 'x', 'DB_PASSWORD=hunter2hunter2': 'y' } }, async () => ({}));
+  const took = performance.now() - t0;
+  assert.ok(took < 100, `${took.toFixed(0)} ms`);
+  const log = fs.readFileSync(ql.file, 'utf8');
+  assert.ok(log.length < 10000, `line is cut: ${log.length}`);
+  assert.ok(!log.includes('hunter2hunter2'), 'a secret in a key is redacted');
+});
+
+test('N1: a long line of many posts logs in under 100 ms', async () => {
+  const appHome = fs.mkdtempSync(path.join(os.tmpdir(), 'redact-line-'));
+  const ql = createQuestLog({ appHome, env: { HERDR_QUEST_LOG: '1' } });
+  const posts = Array.from({ length: 100 }, (_, i) => ({ seq: i, from: 'fe', text: 'a-'.repeat(750) }));
+  const t0 = performance.now();
+  await ql.tool('swarm_read', { swarm_id: 'q1' }, async () => ({ posts }));
+  const took = performance.now() - t0;
+  assert.ok(took < 100, `${took.toFixed(0)} ms`);
+  const result = fs.readFileSync(ql.file, 'utf8').split('\n').filter(Boolean).map(parseQuestLine).at(-1);
+  assert.equal(result.event, 'tool.result', 'a cut line keeps its event');
+  assert.ok(result.raw.includes('…[cut '));
+});
+
+test('short passwords are redacted when the name is a password word', () => {
+  for (const [text, core] of [['{"password":"hunter2"}', 'hunter2'], ['PGPASSWORD=hunter2', 'hunter2'], ["db_password: 'abc'", 'abc'], ['"passwd" = "pw1"', 'pw1']]) {
+    assert.ok(!redactSecrets(text).includes(core), redactSecrets(text));
+  }
+  assert.equal(redactSecrets('passwordless: yes'), 'passwordless: yes');
+});
+
+test('a JWT still redacts after Bearer, in JSON and after =', () => {
+  const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop';
+  for (const t of [`Bearer ${jwt}`, `{"token":"${jwt}"}`, `x=${jwt}`, `see ${jwt}`, `(${jwt})`]) assert.ok(!redactSecrets(t).includes('abcdefghijklmnop'), t);
 });

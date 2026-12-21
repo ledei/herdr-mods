@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createServer } from '../bin/herdr-swarm.mjs';
 import { readPlan, readPosts } from '../lib/store.mjs';
-import { checkPlanFile } from '../lib/gate.mjs';
+import { checkPlanFile, parseSteps } from '../lib/gate.mjs';
 import { hideChat, postText, unreadCount } from '../mod/chat-state.js';
 
 const step = (n, name, owner, owns, done, after) =>
@@ -82,6 +82,9 @@ test('G5: agents cannot post as the person, as the council, an approval or a rep
   await assert.rejects(post({ from: 'user' }), /reserved|person/i);
   await assert.rejects(post({ kind: 'approved' }), /kind/);
   await assert.rejects(post({ kind: 'report' }), /kind/);
+  for (const kind of [' report', 'report ', ' Approved\t', '\nREPORT']) await assert.rejects(post({ kind }), /kind/, JSON.stringify(kind)); // r2 nit
+  await post({ kind: ' Status ' });
+  assert.equal(s.posts(id).at(-1).kind, 'status');
   const worker = s.make('t99');
   await assert.rejects(worker.callTool('swarm_report', { swarm_id: id, text: 'fake' }), /coordinator/);
   assert.equal(s.plan(id).stage, 'forge');
@@ -141,6 +144,24 @@ test('G3: overlap check normalises paths; self, duplicate and cyclic after are r
   assert.equal(checkPlanFile(bad.caseDiff, { cwd: '/repo', platform: 'linux' }).ok, true, 'case matters off macOS');
 });
 
+test('G3 (r2): ~/ paths, quoted paths and ; lists overlap; step headers in fenced code are not steps', () => {
+  const opts = { cwd: '/Users/me/dev/repo', platform: 'darwin', home: '/Users/me' };
+  const bad = {
+    tilde: `${step(1, 'a', 'x', '~/dev/repo/src', 'd')}${step(2, 'b', 'y', 'src', 'd')}`,
+    tildeCase: `${step(1, 'a', 'x', '~/Dev/Repo/src/ui', 'd')}${step(2, 'b', 'y', 'src', 'd')}`,
+    quoted: `${step(1, 'a', 'x', '"src/mod"', 'd')}${step(2, 'b', 'y', 'src/mod/main.js', 'd')}`,
+    single: `${step(1, 'a', 'x', "'src/mod'", 'd')}${step(2, 'b', 'y', 'src/mod', 'd')}`,
+    semicolon: `${step(1, 'a', 'x', 'src; lib', 'd')}${step(2, 'b', 'y', 'lib/x.js', 'd')}`,
+  };
+  for (const [k, v] of Object.entries(bad)) assert.equal(checkPlanFile(v, opts).ok, false, k);
+  // ~ outside the repo stays outside it.
+  assert.equal(checkPlanFile(`${step(1, 'a', 'x', '~/other/src', 'd')}${step(2, 'b', 'y', 'src', 'd')}`, opts).ok, true);
+  const fenced = `${step(1, 'a', 'x', 'src/core', 'd')}\n\`\`\`md\n### Step 9: example\n- owner: z\n- owns: src/core\n\`\`\`\n\n${step(2, 'b', 'y', 'src/ui', 'd')}`;
+  const r = checkPlanFile(fenced, opts);
+  assert.deepEqual(r.failures, []);
+  assert.deepEqual(parseSteps(fenced).map((x) => x.id), ['1', '2']);
+});
+
 test('G4: approval:false is refused once proposed; before that it moves the quest cleanly to the forge', async () => {
   const s = setup();
   const { swarmId: id } = await s.start();
@@ -151,11 +172,36 @@ test('G4: approval:false is refused once proposed; before that it moves the ques
   await s.srv.approve(id);
   await assert.rejects(s.start({ swarm_id: id, approval: false }), /approval/);
 
+  // A brand-new plan with approval:false runs ungated from the start.
+  const fresh = setup();
+  const { swarmId: f } = await fresh.start({ approval: false });
+  assert.equal(fresh.plan(f).stage, 'forge');
+  assert.equal(fresh.plan(f).approval, false);
+  await fresh.add(f, 'any', 'reviewer', 'worker'); // no gate
+  await assert.rejects(fresh.add(f, 'you'), /Reserved/);
+  await fresh.start({ swarm_id: f, approval: false }); // re-plan of an ungated quest stays ungated
+  assert.equal(fresh.plan(f).approval, false);
+
+  // Once gated it stays gated, even before the first proposal.
   const early = setup();
   const { swarmId: e } = await early.start();
-  await early.start({ swarm_id: e, approval: false });
-  assert.equal(early.plan(e).stage, 'forge');
-  assert.equal(early.plan(e).approval, false);
-  await early.add(e, 'any', 'reviewer', 'worker'); // no gate any more
-  await assert.rejects(early.add(e, 'you'), /Reserved/);
+  await assert.rejects(early.start({ swarm_id: e, approval: false }), /approval/);
+  assert.equal(early.plan(e).stage, 'summons');
+  await assert.rejects(early.add(e, 'w', 'worktree'), /approv/i);
+});
+
+test('G4 (r2): propose, re-plan with another plan_file, then approval:false is refused and no writer spawns', async () => {
+  const s = setup();
+  const { swarmId: id } = await s.start();
+  await s.add(id, 'rd', 'reviewer', 'researcher');
+  await s.srv.callTool('swarm_propose', { swarm_id: id });
+  const other = path.join(s.tmp, 'other.md');
+  fs.writeFileSync(other, GOOD);
+  await s.start({ swarm_id: id, plan_file: other });
+  assert.equal(s.plan(id).stage, 'archive');
+  assert.equal(s.plan(id).council.state, 'drafting');
+  await assert.rejects(s.start({ swarm_id: id, approval: false, plan_file: other }), /approval/);
+  assert.equal(s.plan(id).stage, 'archive');
+  assert.notEqual(s.plan(id).approval, false);
+  await assert.rejects(s.add(id, 'w1', 'worktree'), /approv/i);
 });

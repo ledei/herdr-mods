@@ -1,4 +1,5 @@
 // Quest approval gate: stages and the Council's plan check.
+import os from 'node:os';
 import path from 'node:path';
 
 export const STAGES = ['summons', 'archive', 'council', 'forge', 'keep'];
@@ -12,18 +13,24 @@ const HEAD = /^#{2,4}\s+(?:step\s*)?(\d+)\s*[.):\-]?\s*(.*)$/i;
 const FIELD = /^\s*(?:[-*]\s*)?\**\s*(owner|owns|done check|done|after)\s*\**\s*:\s*\**\s*(.*?)\s*$/i;
 const clean = (s) => String(s).toLowerCase().replace(/^step\s*/, '').replace(/[`*]/g, '').trim();
 const dir = (p) => p.replace(/\/\*\*?$|\/+$/g, '');
+const unquote = (s) => s.replace(/^(["'`])(.*)\1$/, '$2').trim();
+const FENCE = /^\s*(```|~~~)/;
 
 export function parseSteps(text) {
   const steps = [];
   let cur = null;
+  let fence = null; // a step header or field inside a fenced code block is an example, not a step
   for (const line of String(text ?? '').split('\n')) {
+    const f0 = FENCE.exec(line);
+    if (f0) { if (!fence) fence = f0[1]; else if (f0[1] === fence) fence = null; continue; }
+    if (fence) continue;
     const h = HEAD.exec(line);
     if (h) { cur = { id: h[1], title: h[2].trim(), owner: '', owns: [], done: '', after: [] }; steps.push(cur); continue; }
     if (/^#{1,4}\s/.test(line)) { cur = null; continue; }
     const f = cur && FIELD.exec(line);
     if (!f) continue;
     const key = f[1].toLowerCase();
-    const list = f[2].split(',').map((x) => x.replace(/`/g, '').trim().replace(/^\*\*|\*\*$/g, '').trim()).filter(Boolean); // keep glob stars, drop **bold**
+    const list = f[2].split(/[,;]/).map((x) => unquote(x.trim().replace(/^\*\*|\*\*$/g, '').trim()).replace(/`/g, '').trim()).filter(Boolean); // keep glob stars, drop **bold** and quotes
     if (key === 'owner') cur.owner = f[2].replace(/[`*@]/g, '').trim();
     else if (key === 'owns') cur.owns = list.map(dir);
     else if (key === 'after') cur.after = list;
@@ -33,10 +40,13 @@ export function parseSteps(text) {
 }
 
 // One spelling per path, so the overlap check compares places, not text: a glob owns the folder before its first
-// wildcard, an absolute path inside cwd becomes relative, macOS paths compare without case. "" is the whole repo.
-export function normPath(p, { cwd = null, platform = process.platform } = {}) {
+// wildcard, ~/ is the home folder, an absolute path inside cwd becomes relative, macOS paths compare without case,
+// surrounding quotes are dropped. "" is the whole repo.
+export function normPath(p, { cwd = null, platform = process.platform, home = os.homedir() } = {}) {
   const fold = platform === 'darwin' || platform === 'win32' ? (x) => x.toLowerCase() : (x) => x;
-  let s = fold(String(p).trim().replace(/\\/g, '/'));
+  let s = unquote(String(p).trim()).replace(/\\/g, '/');
+  if (home && (s === '~' || s.startsWith('~/'))) s = home.replace(/\\/g, '/').replace(/\/+$/, '') + s.slice(1);
+  s = fold(s);
   const wild = s.search(/[*?[{]/);
   if (wild >= 0) s = s.slice(0, s.lastIndexOf('/', wild) + 1);
   if (cwd && path.posix.isAbsolute(s)) {

@@ -29,7 +29,7 @@ This installs:
 
 ## Approval gate
 
-`plan.json` carries `stage` (`summons`, `archive`, `council`, `forge`, `keep`) and `council` (`{state: drafting | awaiting_approval | approved, proposedAt, approvedAt}`). A plan with no `stage` is a running quest and counts as `forge`: it is never gated. `swarm_plan` with `approval: false` starts in `forge` too.
+`plan.json` carries `stage` (`summons`, `archive`, `council`, `forge`, `keep`) and `council` (`{state: drafting | awaiting_approval | approved, proposedAt, approvedAt}`). A plan with no `stage` is a running quest and counts as `forge`: it is never gated. `swarm_plan` with `approval: false` on a new quest starts in `forge` too; on a quest that started gated it is refused (it stays gated until the person approves).
 
 - `swarm_plan` starts in `summons`. Before approval `swarm_add` only takes `workspace: "reviewer"` (researchers, reviewers, verifiers); the first one moves the quest to `archive`. A researcher spawned at `council` moves it back to `archive` and the Council to `drafting`.
 - `swarm_propose` runs the plan check on `plan_file` and, if it passes, moves to `council` / `awaiting_approval`. The file must be a real plan (not the generated `plan.md`) with steps written as `### Step N: name` and the lines `owner:`, `owns:` (comma separated paths), `done:` and optionally `after:` (a step number, owner or title). Steps whose `owns` overlap need an `after` between them. More than 5 independent steps is reported as a warning for the Council to ask about. Failures come back as `{ok: false, failures}` and change nothing.
