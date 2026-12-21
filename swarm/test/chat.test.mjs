@@ -71,8 +71,18 @@ test("@all and no chip both wake everyone and show everyone; a typed mention is 
     assert.equal(chipFilter(chip), "all");
     assert.equal(postText("status?", chip), "@all status?");
   }
-  assert.equal(postText("@ui look", null), "@ui look", "the person's own @ is left alone");
-  assert.equal(postText("@api look", "api"), "@api look", "no doubled prefix");
+  assert.equal(postText("@ui look", null, ["ui"]), "@ui look", "the person's own @ is left alone");
+  assert.equal(postText("@api look", "api", ["api"]), "@api look", "no doubled prefix");
+});
+
+test("only a real member mention counts: an email, a quoted or code name, or a longer name still gets the prefix", () => {
+  const names = ["ui", "uikit", "api"];
+  assert.equal(postText("mail me at a@b.com", null, names), "@all mail me at a@b.com");
+  assert.equal(postText('the "@ui" label', null, names), '@all the "@ui" label');
+  assert.equal(postText("rename `@ui` in code", null, names), "@all rename `@ui` in code");
+  assert.equal(postText("@nobody look", null, names), "@all @nobody look", "not a member");
+  assert.equal(postText("ask @uikit", "ui", names), "@ui ask @uikit", "@uikit is not @ui");
+  assert.equal(postText("@all hi", null, []), "@all hi");
 });
 
 const LAYOUT = layoutHall(["keep", "smith-1:a", "study-reader:r"], 650, 400);
