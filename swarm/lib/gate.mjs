@@ -1,4 +1,6 @@
 // Quest approval gate: stages and the Council's plan check.
+import path from 'node:path';
+
 export const STAGES = ['summons', 'archive', 'council', 'forge', 'keep'];
 export const MAX_PARALLEL = 5;
 
@@ -21,7 +23,7 @@ export function parseSteps(text) {
     const f = cur && FIELD.exec(line);
     if (!f) continue;
     const key = f[1].toLowerCase();
-    const list = f[2].split(',').map((x) => x.replace(/[`*]/g, '').trim()).filter(Boolean);
+    const list = f[2].split(',').map((x) => x.replace(/`/g, '').trim().replace(/^\*\*|\*\*$/g, '').trim()).filter(Boolean); // keep glob stars, drop **bold**
     if (key === 'owner') cur.owner = f[2].replace(/[`*@]/g, '').trim();
     else if (key === 'owns') cur.owns = list.map(dir);
     else if (key === 'after') cur.after = list;
@@ -30,15 +32,38 @@ export function parseSteps(text) {
   return steps;
 }
 
-const overlaps = (a, b) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+// One spelling per path, so the overlap check compares places, not text: a glob owns the folder before its first
+// wildcard, an absolute path inside cwd becomes relative, macOS paths compare without case. "" is the whole repo.
+export function normPath(p, { cwd = null, platform = process.platform } = {}) {
+  let s = String(p).trim().replace(/\\/g, '/');
+  const wild = s.search(/[*?[{]/);
+  if (wild >= 0) s = s.slice(0, s.lastIndexOf('/', wild) + 1);
+  if (cwd && path.posix.isAbsolute(s)) {
+    const rel = path.posix.relative(cwd.replace(/\\/g, '/'), s);
+    if (!rel.startsWith('..')) s = rel;
+  }
+  s = s ? path.posix.normalize(s) : '';
+  s = s.replace(/^(\.\/)+/, '').replace(/\/+$/, '');
+  if (s === '.') s = '';
+  return platform === 'darwin' || platform === 'win32' ? s.toLowerCase() : s;
+}
+
+const overlaps = (a, b) => a === b || !a || !b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 
 // Returns { ok, failures, warnings }. Failures block the proposal; warnings are for the Council to raise.
-export function checkPlanFile(text) {
+// opts.cwd and opts.platform steer path normalisation (see normPath).
+export function checkPlanFile(text, opts = {}) {
   const failures = [];
   const warnings = [];
   const steps = parseSteps(text);
   if (!steps.length) return { ok: false, failures: ['no steps found: write each step as "### Step N: name" with owner, owns and done lines'], warnings };
   const label = (s) => `Step ${s.id}${s.title ? ` (${s.title})` : ''}`;
+  const ids = new Set();
+  for (const s of steps) {
+    if (ids.has(s.id)) failures.push(`Step ${s.id} appears twice: give every step its own number`);
+    ids.add(s.id);
+    s.places = s.owns.map((p) => normPath(p, opts));
+  }
   for (const s of steps) {
     if (!s.owner) failures.push(`${label(s)} has no owner`);
     if (!s.owns.length) failures.push(`${label(s)} has no owns (the paths it may change)`);
@@ -50,14 +75,17 @@ export function checkPlanFile(text) {
     for (const ref of s.after) {
       const t = find(ref);
       if (!t) failures.push(`${label(s)} runs after "${ref}", which is not a step`);
+      else if (t === s) failures.push(`${label(s)} runs after itself`);
       else before.get(s).add(t);
     }
   }
   const reaches = (from, to, seen = new Set()) => [...before.get(from)].some((n) => n === to || (!seen.has(n) && seen.add(n) && reaches(n, to, seen)));
+  for (const s of steps) if (before.get(s).size && reaches(s, s)) failures.push(`${label(s)} is in an after cycle: the steps wait for each other forever`);
   for (let i = 0; i < steps.length; i++) {
     for (let j = i + 1; j < steps.length; j++) {
       const [a, b] = [steps[i], steps[j]];
-      const hit = a.owns.find((p) => b.owns.some((q) => overlaps(p, q)));
+      const k = a.places.findIndex((p) => b.places.some((q) => overlaps(p, q)));
+      const hit = k >= 0 ? a.owns[k] : null;
       if (hit && !reaches(a, b) && !reaches(b, a)) failures.push(`${label(a)} and ${label(b)} both own ${hit} but neither runs after the other: add an after line`);
     }
   }

@@ -223,8 +223,10 @@ if [ "$name" = swarm ]; then
   mkdir -p "$home/bin/swarm/bin" "$home/bin/swarm/lib"
   rm -f "$home/bin/swarm/herdr-swarm.mjs"
   cp "$src/bin/herdr-swarm.mjs" "$home/bin/swarm/bin/herdr-swarm.mjs"
-  cp "$src/lib/store.mjs" "$home/bin/swarm/lib/store.mjs"
-  cp "$src/lib/questlog.mjs" "$home/bin/swarm/lib/questlog.mjs"
+  # Every lib module ships: the CLI imports several (store, gate, designs, questlog) and a missing one kills it.
+  for f in "$src/lib"/*.mjs; do
+    cp "$f" "$home/bin/swarm/lib/$(basename "$f")"
+  done
   printf '#!/bin/sh\n# Installed by herdr-mods install.sh: cross-provider Swarm MCP + CLI.\nHERDR_APP_HOME="${HERDR_APP_HOME:-%s}" exec "%s" "$(dirname "$0")/swarm/bin/herdr-swarm.mjs" "$@"\n' "$home" "$node" > "$home/bin/.herdr-swarm.new"
   chmod 755 "$home/bin/.herdr-swarm.new"
   mv -f "$home/bin/.herdr-swarm.new" "$home/bin/herdr-swarm"

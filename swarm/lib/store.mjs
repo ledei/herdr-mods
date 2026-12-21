@@ -95,8 +95,8 @@ export function validateName(name) {
   if (typeof name !== 'string' || !MEMBER_NAME_RE.test(name)) {
     throw new Error(`Invalid worker name "${name}": must be 1 to 24 lowercase chars [a-z0-9_-], starting with a-z or 0-9`);
   }
-  if (name === 'all' || name === 'coordinator' || name.startsWith('coordinator-')) {
-    throw new Error(`Reserved worker name "${name}": cannot be all, coordinator, or coordinator-*`);
+  if (['all', 'coordinator', 'user', 'council'].includes(name) || name.startsWith('coordinator-')) {
+    throw new Error(`Reserved worker name "${name}": cannot be all, coordinator, user, council, or coordinator-*`);
   }
   return name;
 }
@@ -207,6 +207,7 @@ export function appendPost(appHome, swarmId, entryInput) {
     channel: entryInput.channel || 'general',
     kind: entryInput.kind || 'message',
     ...(entryInput.screenshot ? { screenshot: entryInput.screenshot } : {}),
+    ...(entryInput.as_person ? { as_person: true } : {}),
   };
   fs.appendFileSync(p.board, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
   try { syncIndex(appHome); } catch {}

@@ -363,7 +363,7 @@ export default class SwarmStudio extends View {
     const now = Date.now();
     for (const post of posts) {
       if ((post.seq || 0) <= this.seenSeq) continue;
-      if (post.from === "user" || post.kind === "brief") continue;
+      if (post.from === "user" || post.as_person || post.kind === "brief") continue;
       if (now - (post.ts || now) > 90000) continue;
       const to = Array.isArray(post.to) ? post.to : [];
       const target = to.includes("all") ? "all" : to.find((t) => t !== post.from && this.actors.has(t));
@@ -794,10 +794,10 @@ export default class SwarmStudio extends View {
     const raw = this.composerInput.value().trim();
     const st = buildStudioViewState(this.snapshot, this.uiOpts());
     if (!raw || st.empty || !st.canPost) return;
-    const text = postText(raw, this.liveChip(st));
+    const text = postText(raw, this.liveChip(st), st.allNodes.map((n) => n.name));
     this.composerInput.set_value("");
     if (st.readOnly) this.runSwarmArgs(["post-native", st.swarmId, text], "Post", cx);
-    else this.runSwarmCall("swarm_post", { swarm_id: st.swarmId, from: "coordinator", text, as_person: true }, "Post", cx);
+    else this.runSwarmArgs(["post-person", st.swarmId, text], "Post", cx); // as the person: wakes the coordinator too
   }
 
   submitSpawn(cx) {

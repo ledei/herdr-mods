@@ -580,14 +580,15 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     assert.equal(openOverlays[0].mod, "chat");
     assert.equal(openOverlays[0].props.chat, "c-2");
 
-    // Send board post dispatches swarm_post
+    // Send board post: the message box posts as the person through the CLI (not the swarm_post tool), so the coordinator wakes
     execCalls.length = 0;
     view.composerInput.set_value("hello team");
     view.sendBoardPost(cx);
     await new Promise((r) => setTimeout(r, 10));
-    assert.ok(execCalls.some(([, args]) => args[0] === "call" && args[1] === "swarm_post"));
-    const postCall = execCalls.find(([, args]) => args[0] === "call" && args[1] === "swarm_post");
-    assert.equal(JSON.parse(postCall[1][2]).as_person, true, "the message box posts as the person (at the Keep it sends the quest back to the forge)");
+    assert.ok(!execCalls.some(([, args]) => args[0] === "call" && args[1] === "swarm_post"), "not as the coordinator via swarm_post");
+    const postCall = execCalls.find(([, args]) => args[0] === "post-person");
+    assert.ok(postCall, "the message box runs herdr-swarm post-person");
+    assert.equal(postCall[1][2], "@all hello team");
 
     // Council: the plan waits for approval. Banner in the Studio and the Plan tab; Approve runs the CLI `approve`, not `call`.
     {
