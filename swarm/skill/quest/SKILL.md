@@ -19,13 +19,17 @@ Stay in orchestration mode when running a team: plan, spawn workers, review diff
 1. **Inspect models & quotas (`swarm_models`):**
    Call `swarm_models` to check which providers (`claude`, `agy`, `codex`) are installed on this machine and see recommended models. Works cleanly even if `agy` is not installed.
 2. **Create the board (`swarm_plan`):**
-   Call `swarm_plan` with `title`, `goal_line`, `cwd`, `plan_file` (path of the plan `.md`, when one exists: the Quest panel's Plan tab shows it), and optional `failover` (e.g. `["claude", "codex"]`) + `auto_failover: true` so workers automatically roll over on quota exhaustion. Save the returned `swarmId`.
+   Call `swarm_plan` with `title`, `goal_line`, `cwd` and all three plan fields. They are required: the Quest panel builds its steps, Plan tab and progress from them.
+   - `plan_file`: the plan as a Markdown file (the goal, the steps, the order, how it is verified). Write it first. The Plan tab shows it.
+   - `tasks`: `{ "<worker name>": "short step title" }`, one per worker you will spawn, under about 60 characters ("Build the pill mod", not the brief). Without it the panel shows the worker's brief as the step.
+   - `threads`: the outcomes the quest is for, so progress reads as what was achieved.
+   Optional: `failover` (e.g. `["claude", "codex"]`) + `auto_failover: true` so workers roll over on quota exhaustion. The reply lists anything missing under `warnings`: fix it before spawning. A new plan opens the Quest side panel on your chat by itself. Save the returned `swarmId`.
    Optional repo setup: `worktree_root` (folder for worktrees; set only if the user or repo names one, never guess), `setup` (command run in each new worktree before the worker wakes, e.g. `pnpm i`; a failure posts a blocked note and the worker stays asleep) and `base` (ref the worktree branches start from, e.g. `origin/main`; `git fetch` runs first, default is current HEAD). `swarm_add` accepts the same three to override per worker. Each worktree is listed in `~/.nova/worktrees.md`.
 3. **Spawn isolated workers (`swarm_add`):**
    - Omit `provider` (or pass `provider: "auto"`) to pick from installed providers automatically, or pin `claude` / `agy` / `codex`.
    - Pick **isolated git worktrees** (`workspace: "worktree"`) for any worker editing files so concurrent edits never collide.
    - Pick `workspace: "reviewer"` (role `verifier` or `reviewer`) for a **different model/provider** from the authors to run tests and inspect diffs adversarially.
-   - Pass explicit ownership, forbidden paths, log path (`logs/<name>.log`), and definition of done in `brief`.
+   - Pass explicit ownership, forbidden paths, log path (`logs/<name>.log`), and definition of done in `brief`, and a short step title in `task` (unless `swarm_plan` `tasks` already names this worker). The reply warns when neither exists.
    - Cap concurrent workers at `<= 5` (`memory_pressure` guard blocks spawning below 25% free RAM unless overridden).
    - For heavy Gemini-only fan-out inside a single worktree, spawn one `agy` worker with `nested_swarm: true` so `/swarm ` sits at index 0 of its brief.
 4. **Wait event-driven & fail over seamlessly (`swarm_switch`):**

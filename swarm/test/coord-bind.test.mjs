@@ -272,3 +272,66 @@ test('member without a sessionFile still rebinds by chatId', async () => {
   assert.deepEqual(r.delivered, [{ target: 'w', terminal: 't7' }]);
   assert.equal(readMembers(t.appHome, plan.swarmId).members.w.sessionFile, '/s/w.jsonl');
 });
+
+test('swarm_plan warns about missing tasks, plan_file and threads, writes plan.md and opens the Quest panel once', async () => {
+  const t = setup();
+  t.live.add('t1');
+  const srv = createServer({ appHome: t.appHome, exec: async () => ({ code: 0, stdout: '{}', stderr: '' }), watchdogMs: 0, earlyPassMs: [], env: { HC_TERMINAL_ID: 't1' } });
+  const plan = await srv.callTool('swarm_plan', { title: 'Q', goal_line: 'ship it' });
+  assert.equal(plan.warnings.length, 3);
+  assert.equal(plan.plan.planFile, path.join(plan.path, 'plan.md'));
+  assert.match(fs.readFileSync(plan.plan.planFile, 'utf8'), /# Q\n\nship it/);
+  assert.equal(plan.panelOpened, true);
+  const ask = JSON.parse(fs.readFileSync(path.join(t.appHome, 'data', 'panel', 'ask.json'), 'utf8'));
+  assert.deepEqual({ op: ask.op, id: ask.id, terminal: ask.terminal }, { op: 'open', id: 'swarm', terminal: 't1' });
+  assert.equal(typeof ask.at, 'number');
+  // An update with tasks and threads: no panel again, the generated plan.md follows, only the plan_file warning stays.
+  const again = await srv.callTool('swarm_plan', { swarm_id: plan.swarmId, title: 'Q', tasks: { a: 'Build it' }, threads: [{ title: 'Pill works' }] });
+  assert.equal(again.panelOpened, false);
+  assert.equal(again.warnings.length, 1);
+  assert.match(again.warnings[0], /plan_file/);
+  assert.match(fs.readFileSync(again.plan.planFile, 'utf8'), /\*\*a\*\*: Build it/);
+  // A plan_file of the coordinator's is kept and nothing is generated.
+  const own = path.join(t.appHome, 'mine.md');
+  fs.writeFileSync(own, '# mine\n');
+  const withFile = await srv.callTool('swarm_plan', { swarm_id: plan.swarmId, title: 'Q', plan_file: own });
+  assert.equal(withFile.plan.planFile, own);
+  assert.equal(withFile.warnings, undefined);
+  // The Quest panel can be switched off.
+  const quiet = setup();
+  const s2 = createServer({ appHome: quiet.appHome, exec: async () => ({ code: 0, stdout: '{}', stderr: '' }), watchdogMs: 0, earlyPassMs: [], env: { HC_TERMINAL_ID: 't1', HERDR_SWARM_NO_PANEL: '1' } });
+  const p2 = await s2.callTool('swarm_plan', { title: 'Q2' });
+  assert.equal(p2.panelOpened, false);
+  assert.equal(fs.existsSync(path.join(quiet.appHome, 'data', 'panel', 'ask.json')), false);
+});
+
+test('swarm_add keeps the step title from swarm_plan or its task argument, and derives a short one from the brief otherwise', async () => {
+  const t = setup();
+  const bin = path.join(t.appHome, 'stub');
+  fs.writeFileSync(bin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  t.live.add('t1');
+  t.reg('c-aaaa1111', 't1', '/s/coord.jsonl');
+  let n = 40;
+  const exec = async (file, args) => {
+    if (file === 'which') return { code: 0, stdout: `/bin/${args[0]}\n`, stderr: '' };
+    if (file === 'memory_pressure') return { code: 0, stdout: 'System-wide memory free percentage: 65%\n', stderr: '' };
+    if (file !== 'hc') return { code: 0, stdout: '{}', stderr: '' };
+    if (args[0] === 'run') { const addr = `t${++n}`; t.live.add(addr); return { code: 0, stdout: JSON.stringify({ address: addr }), stderr: '' }; }
+    if (args[0] === 'get') return { code: 0, stdout: JSON.stringify({ labels: { 'herdr-chat.chat': `c-${args[1]}` } }), stderr: '' };
+    if (args[0] === 'ls') return { code: 0, stdout: JSON.stringify({ terminals: [...t.live].map((address) => ({ address, state: 'live' })) }), stderr: '' };
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const srv = createServer({ appHome: t.appHome, exec, watchdogMs: 0, earlyPassMs: [], hostCommandRe: /node/, env: { HC_TERMINAL_ID: 't1', HERDR_SWARM_NO_PANEL: '1', HERDR_CHAT_SUBAGENT: bin, HERDR_CHAT_HOST: bin } });
+  const plan = await srv.callTool('swarm_plan', { title: 'Q', tasks: { a1: 'Build the pill' } });
+  const add = (name, extra) => srv.callTool('swarm_add', { swarm_id: plan.swarmId, name, provider: 'claude', workspace: 'reviewer', ...extra });
+  const r1 = await add('a1', { brief: 'Repo: /Users/x/repo\nA very long brief that used to become the step title' });
+  const r2 = await add('a2', { brief: 'Repo: /Users/x/repo\nImplement the layout installer\nMore detail' });
+  const r3 = await add('a3', { brief: 'whatever', task: 'Verify it' });
+  const tasks = readPlan(t.appHome, plan.swarmId).tasks;
+  assert.equal(tasks.a1, 'Build the pill');
+  assert.equal(r1.warnings, undefined);
+  assert.equal(tasks.a2, 'Implement the layout installer');
+  assert.match(r2.warnings[0], /no step title for @a2/);
+  assert.equal(tasks.a3, 'Verify it');
+  assert.equal(r3.warnings, undefined);
+});

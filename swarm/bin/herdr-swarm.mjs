@@ -733,6 +733,42 @@ export function createServer({
     } catch {}
   }
 
+  // A step title for the Quest panel from a worker's brief: its first line that is not a path or a label, cut short.
+  function shortTaskTitle(brief, name, role) {
+    const lines = String(brief ?? '').split('\n').map((l) => l.trim()).filter(Boolean);
+    const line = lines.find((l) => !/^(repo|cwd|worktree|base|files?|log|branch)\s*:/i.test(l) && !/(^|\s)\/(Users|home|tmp|private)\//.test(l));
+    const text = (line ?? '').replace(/^[#>*\-\s]+/, '').replace(/\s+/g, ' ');
+    if (!text) return `${name}${role ? ` (${role})` : ''}`;
+    return text.length > 60 ? `${text.slice(0, 59).trimEnd()}…` : text;
+  }
+
+  // The Quest panel's Plan tab shows plan_file; without one the swarm writes a short plan.md so the tab is never empty.
+  function writeGeneratedPlanFile(file, plan) {
+    const tasks = Object.entries(plan.tasks ?? {});
+    const threads = Array.isArray(plan.threads) ? plan.threads : [];
+    const lines = [`# ${plan.title}`, ''];
+    if (plan.goal?.line) lines.push(plan.goal.line, '');
+    if (tasks.length) lines.push('## Steps', '', ...tasks.map(([n, t]) => `- **${n}**: ${typeof t === 'string' ? t : t?.title ?? ''}`), '');
+    if (threads.length) lines.push('## Threads', '', ...threads.map((t) => `- ${typeof t === 'string' ? t : t?.title ?? t?.name ?? JSON.stringify(t)}`), '');
+    fs.writeFileSync(file, `${lines.join('\n')}\n`, { mode: 0o600 });
+  }
+
+  // Opens the Quest side panel on the coordinator's chat, the way `herdr-panel open quest` does: the panel header reads
+  // data/panel/ask.json. Best effort: a missing panel or an unwritable folder never fails the plan.
+  function askQuestPanel(terminal) {
+    if (!terminal || env.HERDR_SWARM_NO_PANEL) return false;
+    try {
+      const dir = path.join(appHome, 'data', 'panel');
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const tmp = path.join(dir, `.ask.json.${process.pid}.${Date.now()}.tmp`);
+      fs.writeFileSync(tmp, `${JSON.stringify({ op: 'open', id: 'swarm', terminal, at: Date.now() }, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+      fs.renameSync(tmp, path.join(dir, 'ask.json'));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function runSwarmPlan(args) {
     const swarmId = args.swarm_id ? assertValidSwarmId(args.swarm_id) : generateSwarmId(args.title);
     const existingPlan = readPlan(appHome, swarmId);
@@ -802,13 +838,26 @@ export function createServer({
     };
     const paths = swarmPaths(appHome, swarmId);
     fs.mkdirSync(paths.logsDir, { recursive: true, mode: 0o700 });
+    const generatedPlanFile = path.join(paths.dir, 'plan.md');
+    // No plan_file given: keep a generated plan.md current, so the Plan tab always has something to show.
+    if (!plan.planFile || plan.planFile === generatedPlanFile) {
+      plan.planFile = generatedPlanFile;
+      writeGeneratedPlanFile(generatedPlanFile, plan);
+    }
     writePlan(appHome, swarmId, plan);
     writeMembers(appHome, swarmId, membersData);
+    const warnings = [];
+    if (!Object.keys(plan.tasks ?? {}).length) warnings.push('tasks is empty: pass tasks {worker: "short step title"} so the Quest panel shows real steps (or give swarm_add a `task` per worker).');
+    if (plan.planFile === generatedPlanFile) warnings.push('plan_file not set: a generated plan.md lists the steps. Write the real plan as a .md file and pass it as plan_file.');
+    if (!(plan.threads ?? []).length) warnings.push('threads is empty: pass threads grouped by outcome so progress reads as what was achieved.');
+    const panelOpened = existingPlan ? false : askQuestPanel(coordTerminal);
     return {
       swarmId,
       path: paths.dir,
       plan,
       coordinator: membersData.coordinator,
+      ...(warnings.length ? { warnings } : {}),
+      panelOpened,
     };
   }
 
@@ -1064,7 +1113,11 @@ export function createServer({
 
     // The plan too may have changed during the spawn: patch this task into a fresh copy.
     const freshPlan = readPlan(appHome, swarmId) ?? plan;
-    freshPlan.tasks = { ...(freshPlan.tasks ?? {}), [name]: String(args.brief).slice(0, 140) };
+    // A step title the coordinator gave (swarm_plan tasks, or `task` here) is kept; only a missing one is derived from the brief.
+    const givenTask = args.task ? String(args.task).trim() : '';
+    const keptTask = freshPlan.tasks?.[name];
+    const derivedTask = !givenTask && !keptTask;
+    freshPlan.tasks = { ...(freshPlan.tasks ?? {}), [name]: givenTask || keptTask || shortTaskTitle(args.brief, name, role) };
     freshPlan.updatedAt = ts;
     writePlan(appHome, swarmId, freshPlan);
 
@@ -1090,6 +1143,7 @@ export function createServer({
       branch: worktreeInfo?.branch ?? null,
       baseSha: worktreeInfo?.baseSha ?? null,
       ...(setupFailure ? { blocked: true, setupError: setupFailure } : {}),
+      ...(derivedTask ? { warnings: [`no step title for @${name}: derived "${freshPlan.tasks[name]}". Pass task="..." to swarm_add (or tasks in swarm_plan).`] } : {}),
       logPath,
       seq: entry.seq,
     };
@@ -1599,7 +1653,7 @@ export function createServer({
     },
     {
       name: 'swarm_plan',
-      desc: 'Create or update a swarm plan (`plan.json` + `members.json`) before spawning workers.',
+      desc: 'Create or update a swarm plan (`plan.json` + `members.json`) before spawning workers. Always pass `tasks` (short step title per worker), `plan_file` (the plan as a .md file) and `threads` (outcomes): the Quest panel builds its steps and Plan tab from them, and the reply lists what is missing. A new plan opens the Quest side panel on the coordinator chat.',
       props: {
         swarm_id: { type: 'string', description: 'Existing or custom swarm id ([a-z0-9][a-z0-9_-]*). Omit to generate one.' },
         title: { type: 'string', description: 'Short title for the swarm.' },
@@ -1629,6 +1683,7 @@ export function createServer({
         provider: { type: 'string', enum: ['auto', 'claude', 'agy', 'codex'], description: 'Provider powering this worker (defaults to "auto", picking from installed providers).' },
         fallback_providers: { type: 'array', items: { type: 'string', enum: ['claude', 'agy', 'codex'] }, description: 'Per-worker fallback provider chain.' },
         brief: { type: 'string', description: 'Clear ownership, files/scope, and definition of done.' },
+        task: { type: 'string', description: 'Short step title for the Quest panel (under about 60 characters). Without it, and without a swarm_plan tasks entry, one is derived from the brief.' },
         role: { type: 'string', description: 'Worker role label (worker, verifier, reviewer, docs, security).' },
         model: { type: 'string', description: 'Optional model id from swarm_models.' },
         workspace: { type: 'string', enum: ['worktree', 'split', 'reviewer', 'inherit'], description: 'Workspace isolation mode (default worktree).' },

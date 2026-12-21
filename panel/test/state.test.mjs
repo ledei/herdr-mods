@@ -468,6 +468,13 @@ test("session-targeted ask guards background agents from hijacking the focused t
   assert.equal(q2.mem.openCanvas.path, "/tmp/design2/project");
 });
 
+test("herdr-panel opens every panel an agent may ask for, with the names people type", () => {
+  for (const [typed, id] of [["quest", "swarm"], ["swarm", "swarm"], ["pr", "prs"], ["prs", "prs"], ["atelier", "atelier"], ["browser", "browser"], ["sim", "simulator"], ["files", "files"], ["changes", "changes"]]) {
+    assert.equal(parseArgs(["open", typed], { HC_TERMINAL_ID: "t1" }).req.id, id, typed);
+  }
+  assert.throws(() => parseArgs(["open", "nope"], { HC_TERMINAL_ID: "t1" }), /Invalid panel "nope"/);
+});
+
 test("herdr-panel CLI enforces HC_TERMINAL_ID guard and writes atomic ask.json", () => {
   assert.throws(() => parseArgs(["open", "atelier"], {}), /Refusing to open a panel without HC_TERMINAL_ID/);
   assert.throws(() => parseArgs(["open", "browser", "--url", "javascript:alert(1)", "--active"], {}), /must start with http/);

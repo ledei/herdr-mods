@@ -150,6 +150,17 @@ if [ "$name" = panel ]; then
       mv -f "$home/bin/.herdr-panel.new" "$home/bin/herdr-panel"
       echo "Installed CLI tool: $home/bin/herdr-panel"
     fi
+    # The skill that tells agents the CLI exists (same placement as the /quest skill).
+    if [ -z "${HERDR_SKIP_SKILLS:-}" ] && [ "$home" = "$HOME/.config/herdr-app" ] && [ -f "$src/skill/herdr-panel/SKILL.md" ]; then
+      mkdir -p "$HOME/.agents/skills/herdr-panel"
+      cp "$src/skill/herdr-panel/SKILL.md" "$HOME/.agents/skills/herdr-panel/SKILL.md"
+      for target_skills in "$HOME/.claude/skills" "$HOME/.codex/skills"; do
+        if [ -d "$target_skills" ] && [ ! -d "$target_skills/herdr-panel" -o -L "$target_skills/herdr-panel" ]; then
+          ln -sfn ../../.agents/skills/herdr-panel "$target_skills/herdr-panel"
+        fi
+      done
+      echo "Installed the herdr-panel skill in ~/.agents/skills/herdr-panel (and linked for Claude/Codex)"
+    fi
     "$node" "$src/keys.mjs" "$home/keys.json" "$src/keys.json"
     if [ "$enable_sessions_sidebar" = yes ]; then
       "$node" "$src/layout.mjs" "$home" "$repo" --enable-sessions-sidebar

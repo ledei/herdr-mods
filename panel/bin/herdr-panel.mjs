@@ -7,7 +7,9 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 
-const VALID_PANELS = new Set(["files", "changes", "browser", "atelier", "simulator", "prs"]);
+const VALID_PANELS = new Set(["files", "changes", "browser", "atelier", "simulator", "prs", "swarm"]);
+// What an agent or a person is likely to type for a panel.
+const ALIASES = { quest: "swarm", quests: "swarm", pr: "prs", "pull-requests": "prs", sim: "simulator", ios: "simulator" };
 
 export function defaultAppHome() {
   return process.env.HERDR_APP_HOME || path.join(os.homedir(), ".config", "herdr-app");
@@ -19,9 +21,10 @@ export function parseArgs(argv, env = process.env) {
   if (!cmd || cmd === "-h" || cmd === "--help") return { help: true };
   if (cmd !== "open") throw new Error(`Unknown command: ${cmd}. Use: herdr-panel open <panel>`);
 
-  const id = args.shift();
+  const asked = args.shift();
+  const id = ALIASES[asked] ?? asked;
   if (!id || !VALID_PANELS.has(id)) {
-    throw new Error(`Invalid panel "${id ?? ""}". Expected one of: ${[...VALID_PANELS].join(", ")}`);
+    throw new Error(`Invalid panel "${asked ?? ""}". Expected one of: ${[...VALID_PANELS].join(", ")} (quest = swarm)`);
   }
 
   let terminal = env.HC_TERMINAL_ID || null;
@@ -85,7 +88,7 @@ export function writePanelAsk(appHome, req) {
 
 const HELP = `Usage: herdr-panel open <panel> [options]
 
-Panels: atelier, browser, prs, simulator, files, changes
+Panels: atelier, browser, prs, simulator, files, changes, quest (alias: swarm)
 
 Options:
   --terminal ID   Target the space/tab hosting this Herdr terminal (default: $HC_TERMINAL_ID)
