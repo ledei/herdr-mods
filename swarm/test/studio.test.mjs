@@ -302,6 +302,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
 
     // A board change refreshes at once; switching swarm cancels the old watch and starts a new one.
     {
+      const savedSnapshot = view.snapshot;
       const flush = () => new Promise((r) => setImmediate(r));
       globalThis.__testReply = JSON.stringify({ ok: true, swarms: [], selected: { swarmId: "s-a", source: "herdr-swarm", members: {}, posts: [] } });
       await flush(); // let init's first refresh settle
@@ -340,6 +341,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
       assert.equal(fresh.cancelled, true, "close cancels the watch");
       view.dirty = false;
       delete globalThis.__testReply;
+      view.snapshot = savedSnapshot;
       notifyCount = 0;
       spawnCount = 0;
     }
