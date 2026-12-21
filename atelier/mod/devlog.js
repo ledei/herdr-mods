@@ -12,6 +12,7 @@
 // memory (cap 200, oldest dropped and counted) and flushed at most once per 10 s to
 // <appHome>/data/devlog/<mod>.log, rotated at about 900 KB (bytes) to <mod>.log.1. Nothing here throws.
 import * as host from "herdr";
+import { redactSecrets, redactReplacer } from "./redact.js";
 
 const FLUSH_MS = 10_000;
 const MAX_LINES = 200;
@@ -51,9 +52,23 @@ const bytes = (str) => {
   return n;
 };
 
+// Every line is redacted (devlog/redact.js) before it is buffered: a log must never hold a token.
 const safeJson = (data) => {
-  try { return JSON.stringify(data); } catch { return JSON.stringify(String(data)); }
+  try { return JSON.stringify(data, redactReplacer()); } catch { return JSON.stringify(redactSecrets(String(data))); }
 };
+
+// The host write API cannot set a mode, so lock the files down with chmod once per file per process.
+const locked = new Set();
+async function lockDown(files) {
+  const todo = files.filter((f) => !locked.has(f));
+  if (!todo.length || typeof host.exec !== "function") return;
+  try {
+    const d = dir();
+    await host.exec("chmod", ["700", d], { timeout: 3000 });
+    const r = await host.exec("chmod", ["600", ...todo], { timeout: 3000 });
+    if (!r || !r.code) for (const f of todo) locked.add(f);
+  } catch {}
+}
 
 export function devlog(mod) {
   let on; // undefined until the flag read settles, then true or false
@@ -94,11 +109,13 @@ export function devlog(mod) {
       const body = (orig ?? "") + add;
       await host.writeTextFile(file, body, orig);
       wrote = true;
+      await lockDown([file]);
       // Rotate only after the main write succeeded, so no line lands in both files.
       if (bytes(body) > ROTATE_BYTES) {
         try {
           await host.writeTextFile(`${file}.1`, body, await host.readTextFile(`${file}.1`));
           await host.writeTextFile(file, "", body);
+          await lockDown([`${file}.1`]);
         } catch {}
       }
     } catch {
@@ -123,7 +140,7 @@ export function devlog(mod) {
     try {
       ask();
       if (on === false) return;
-      push(`${new Date().toISOString()} ${mod} ${event}${data === undefined ? "" : " " + safeJson(data)}`);
+      push(redactSecrets(`${new Date().toISOString()} ${mod} ${event}${data === undefined ? "" : " " + safeJson(data)}`));
     } catch {}
   };
 

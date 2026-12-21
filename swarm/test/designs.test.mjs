@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { addDesign, removeDesign, readDesigns, designsBriefLines } from "../lib/designs.mjs";
 import { buildWorkerBrief } from "../lib/store.mjs";
-import { pickerModel, dayLabel } from "../mod/designs-view.js";
+import { pickerModel, dayLabel, withExistingSnapshots } from "../mod/designs-view.js";
 
 const PNG = Buffer.from("89504e470d0a1a0a", "hex");
 function fixture({ shots = true } = {}) {
@@ -139,4 +139,54 @@ test("the CLI has design add|remove, and it is not an MCP tool", async () => {
   const main = fs.readFileSync(new URL("../mod/main.js", import.meta.url), "utf8");
   assert.match(main, /pickerModel\(/);
   assert.match(main, /Open in Atelier/);
+});
+
+test("U3: a deleted snapshot file gives the placeholder, not a preview path", () => {
+  const list = [{ slug: "a", title: "A", board: "A.dc.html", approvedAt: "2026-12-21T12:00:00Z", snapshot: "designs/a.png" },
+                { slug: "b", title: "B", board: "B.dc.html", approvedAt: "2026-12-21T13:00:00Z", snapshot: "designs/b.png" }];
+  const m = pickerModel({ designs: withExistingSnapshots(list, ["b.png"]), dir: "q", selected: "a" });
+  assert.equal(m.designs.find((d) => d.slug === "a").thumb, null);
+  assert.equal(m.current.preview, null);
+  assert.equal(m.designs.find((d) => d.slug === "b").thumb, "q/designs/b.png");
+});
+
+test("U3: the brief says no snapshot when the png was deleted", () => {
+  const { canvas, dir } = fixture();
+  const d = addDesign(dir, { canvas, board: "QuestPlanDocs" });
+  fs.rmSync(path.join(dir, d.snapshot));
+  assert.match(designsBriefLines(readDesigns(dir), dir).join("\n"), /no snapshot/);
+});
+
+test("removeDesign never deletes outside the quest's designs folder", () => {
+  const { tmp, dir } = fixture();
+  const secret = path.join(tmp, "secret.txt");
+  fs.writeFileSync(secret, "keep");
+  fs.writeFileSync(path.join(dir, "designs.json"), JSON.stringify([{ slug: "x", title: "X", board: "X.dc.html", snapshot: "../secret.txt" }]));
+  removeDesign(dir, "x");
+  assert.equal(fs.readFileSync(secret, "utf8"), "keep");
+  assert.deepEqual(readDesigns(dir), []);
+});
+
+test("two boards with the same slug get different slugs and keep their own png; re-adding one replaces only it", () => {
+  const { canvas, dir } = fixture();
+  fs.writeFileSync(path.join(canvas, "My Board.dc.html"), "<html>one</html>");
+  fs.writeFileSync(path.join(canvas, "my-board.dc.html"), "<html>two</html>");
+  const a = addDesign(dir, { canvas, board: "My Board", png: path.join(canvas, ".atelier", "shots", "2026-12-21T08-00-00-000Z-QuestPlanDocs.png") });
+  const b = addDesign(dir, { canvas, board: "my-board", png: path.join(canvas, ".atelier", "shots", "2026-12-21T09-00-00-000Z-QuestPlanDocs.png") });
+  assert.notEqual(a.slug, b.slug);
+  assert.equal(readDesigns(dir).length, 2);
+  assert.deepEqual(fs.readFileSync(path.join(dir, b.snapshot)), PNG);
+  assert.equal(fs.readFileSync(path.join(dir, a.snapshot), "utf8"), "old");
+  const a2 = addDesign(dir, { canvas, board: "My Board", png: path.join(canvas, ".atelier", "shots", "2026-12-21T09-00-00-000Z-QuestPlanDocs.png") });
+  assert.equal(a2.slug, a.slug);
+  assert.equal(readDesigns(dir).length, 2);
+});
+
+test("re-adding a board without a png does not orphan the old png", () => {
+  const { canvas, dir } = fixture();
+  const first = addDesign(dir, { canvas, board: "QuestPlanDocs" });
+  fs.rmSync(path.join(canvas, ".atelier", "shots"), { recursive: true });
+  const again = addDesign(dir, { canvas, board: "QuestPlanDocs" });
+  assert.equal(again.snapshot, null);
+  assert.equal(fs.existsSync(path.join(dir, first.snapshot)), false);
 });

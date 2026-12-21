@@ -13,13 +13,15 @@ test("every mod copy of devlog.js equals the source", () => {
 });
 
 // Loads devlog.js against a fake "herdr" host with an in-memory file system.
-async function load(files, { flag = true } = {}) {
+async function load(files, { flag = true, noExec = false } = {}) {
   const calls = { read: 0, write: 0 };
-  globalThis.__dl = { files, calls, flag };
+  const modes = new Map(); // path -> chmod mode set through host.exec
+  globalThis.__dl = { files, calls, flag, modes, noExec };
   const src = `
     const d = globalThis.__dl;
     export const appHome = () => "/h";
     export const readTextFile = async (p) => { d.calls.read++; if (p === "/h/data/devlog/on") return d.flag ? "" : null; return d.files.has(p) ? d.files.get(p) : null; };
+    export const exec = d.noExec ? undefined : async (f, a) => { if (f === "chmod") for (const p of a.slice(1)) d.modes.set(p, a[0]); return { code: 0, stdout: "", stderr: "" }; };
     export const writeTextFile = async (p, t, exp) => { d.calls.write++; const cur = d.files.has(p) ? d.files.get(p) : null; if (cur !== exp) throw new Error("stale"); d.files.set(p, t); return null; };
   `;
   const id = `test-mock:herdr-${Math.random()}`; // module cache is per URL
@@ -29,7 +31,7 @@ async function load(files, { flag = true } = {}) {
   });
   try {
     const m = await import(`./devlog.js?t=${Math.random()}`);
-    return { ...m, calls, hooks };
+    return { ...m, calls, hooks, modes };
   } finally { hooks.deregister(); }
 }
 const tick = () => new Promise((r) => setTimeout(r, 5));
@@ -186,4 +188,35 @@ test("byte length matches Buffer.byteLength for 1, 2, 3 and 4 byte chars", async
   log("x", text);
   await log.flush(true);
   assert.ok(files.get("/h/data/devlog/m.log").includes(text));
+});
+
+test("Q3: lines are redacted before they reach the file", async () => {
+  const files = new Map();
+  const { devlog } = await load(files);
+  const log = devlog("m");
+  log("post", { text: "key sk\x5flive_51HABCDEFGHIJKLMNOPQRSTUV and OPENAI_KEY=zzzSECRETzzz1234567890", args: ["--password", "hunter2hunter2"], cookie: "Cookie: session=abcdefSECRETcookie1234567" });
+  log.error("x", new Error("failed with --token tok0123456789abc"));
+  await log.flush(true);
+  const text = files.get("/h/data/devlog/m.log");
+  for (const core of ["51HABCDEFGHIJKLMNOPQRSTUV", "zzzSECRETzzz1234567890", "hunter2hunter2", "abcdefSECRETcookie1234567", "tok0123456789abc"]) assert.ok(!text.includes(core), core);
+});
+
+test("Q3: the log file and folder are chmod 0600 / 0700 after the first write, and the rotated file too", async () => {
+  const files = new Map();
+  const { devlog, modes } = await load(files);
+  const log = devlog("m");
+  log("a"); await log.flush(true);
+  assert.equal(modes.get("/h/data/devlog/m.log"), "600");
+  assert.equal(modes.get("/h/data/devlog"), "700");
+  files.set("/h/data/devlog/m.log", "x".repeat(899_990) + "\n");
+  log("b"); await log.flush(true);
+  assert.equal(modes.get("/h/data/devlog/m.log.1"), "600");
+});
+
+test("Q3: a host without exec still logs", async () => {
+  const files = new Map();
+  const { devlog } = await load(files, { noExec: true });
+  const log = devlog("m");
+  log("a"); await log.flush(true);
+  assert.ok(files.get("/h/data/devlog/m.log").includes(" m a"));
 });
