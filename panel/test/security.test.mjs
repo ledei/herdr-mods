@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import {
-  emptyOwners, take, takeBack, setAllow, check, applyOp, openPlan, browserRoute, panelLine, trustedAsk, whoAmong, validOwners, DENY,
+  emptyOwners, take, takeBack, setAllow, check, applyOp, openPlan, browserRoute, panelLine, trustedAsk, whoAmong, validOwners, tabRows, DENY,
 } from "../lib/owners.js";
 import { ask, tabFor } from "../lib/state.js";
 import { identify, gate, drive, mirrorPath } from "../lib/guard.mjs";
@@ -127,6 +127,18 @@ test("S2 guard and CLI: a fake quest '0000' does not get past Off (verifier: `he
   assert.match(r.err, /turned off/);
 });
 
+test("S2 a coordinator's own second quest: its drive still lists under the real quest, and Allow there lifts the Take back", () => {
+  const t1 = whoAmong([{ quest: "0000", members: FAKE("t1") }, { quest: "gate", members: GATE }], "t1");
+  assert.deepEqual(t1.quests, ["0000", "gate"]);
+  const driven = take(emptyOwners(), { ...t1, tabId: "browser:1", kind: "browser" }, 1).owners;
+  assert.deepEqual(tabRows(driven, "gate", 2).inUse.map((r) => r.id), ["browser:1"], "the person sees it in the real quest's Tabs");
+  const back = takeBack(driven, "browser:1", 3).owners;
+  assert.equal(tabRows(back, "gate", 4).earlier.length, 1);
+  assert.equal(check(back, { ...t1, kind: "simulator" }).reason, DENY.takenBack);
+  assert.equal(check(setAllow(back, "gate", true), { ...t1, kind: "simulator" }).ok, true, "Allow on the real quest lifts it");
+  assert.equal(check(setAllow(back, "other", true), { ...t1, kind: "simulator" }).reason, DENY.takenBack, "Allow on an unrelated quest does not");
+});
+
 // ---- S3: after Take back no verb regains any of the person's tabs ----
 
 test("S3 the verifier's chain: open --url then take browser:2 after Take back is refused; allowing again lifts it", () => {
@@ -197,6 +209,14 @@ test("S4 the agent's own tab is reused while it is open: the person's tab keeps 
   mem = ask(mem, p2.req, look).mem;
   assert.deepEqual(mem.openUrl, { tab: "browser:2", url: "https://b.example", at: p2.req.at ?? 10 });
   assert.deepEqual(mem.tabs.s1.open, ["browser:1", "browser:2"]);
+});
+
+test("S4 an open aimed at an own tab that is not open in this space is a new tab, never the person's page", () => {
+  const mem = { tabs: { s1: { open: ["browser:1"], active: "browser:1", last: { browser: "browser:1" } }, s2: { open: ["browser:2"], active: "browser:2" } }, seq: 2 };
+  const look = { space: "s1", shown: true, active: "browser", ids: ["browser"], now: 10 };
+  const r = ask(mem, { op: "open", id: "browser", url: "https://x.example", tab: "browser:2" }, look).mem;
+  assert.deepEqual(r.tabs.s1.open, ["browser:1", "browser:3"]);
+  assert.equal(r.openUrl.tab, "browser:3");
 });
 
 // ---- Q2: data/panel/events.jsonl only with the dev log on, 0600, rotated at 5 MB ----

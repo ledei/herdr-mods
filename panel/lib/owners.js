@@ -33,10 +33,21 @@ const quest = (o, q) => o.quests?.[q] ?? { allow: true, taken: {} };
 const withQuest = (o, q, patch) => ({ ...o, quests: { ...o.quests, [q]: { ...quest(o, q), ...patch } } });
 const later = (o, entry) => ({ ...o, earlier: [...(o.earlier ?? []), entry].slice(-EARLIER_MAX) });
 
+/** Is this map entry (a drive, a Take back, an earlier row) part of quest q? Its quest, or any quest its agent was in. */
+const inQuest = (e, q) => e?.quest === q || (Array.isArray(e?.quests) && e.quests.includes(q));
+
 export function setAllow(o, q, allow) {
   const cur = quest(o, q);
-  // Allowing again forgets the Take backs of this quest: the agent may drive those tabs once more.
-  return withQuest(o, q, { allow: Boolean(allow), taken: allow ? {} : cur.taken });
+  if (!allow) return withQuest(o, q, { allow: false, taken: cur.taken });
+  // Allowing again forgets the Take backs of this quest, also those filed under another quest of the same agent: the
+  // agent may drive those tabs once more.
+  const quests = {};
+  for (const [name, v] of Object.entries(o.quests ?? {})) {
+    if (name === q) continue;
+    const taken = Object.fromEntries(Object.entries(v?.taken ?? {}).filter(([, t]) => !inQuest(t, q)));
+    quests[name] = { ...v, taken };
+  }
+  return { ...o, quests: { ...quests, [q]: { ...cur, allow: true, taken: {} } } };
 }
 
 /** True when the person took a tab back from this agent in one of these quests: it then drives none of the person's
@@ -85,8 +96,9 @@ function end(o, tabId, why, now, extra = {}) {
   if (!e) return { owners: o, events: [] };
   const tabs = { ...o.tabs };
   delete tabs[tabId];
-  const done = later({ ...o, tabs }, { tab: tabId, kind: e.kind, label: e.label, quest: e.quest, agent: e.agent, by: e.driver, at: now, why });
-  return { owners: extra.taken ? withQuest(done, e.quest, { taken: { ...quest(done, e.quest).taken, [`${e.driver}|${tabId}`]: { kind: e.kind, at: now } } }) : done,
+  const qs = Array.isArray(e.quests) ? { quests: e.quests } : {};
+  const done = later({ ...o, tabs }, { tab: tabId, kind: e.kind, label: e.label, quest: e.quest, ...qs, agent: e.agent, by: e.driver, at: now, why });
+  return { owners: extra.taken ? withQuest(done, e.quest, { taken: { ...quest(done, e.quest).taken, [`${e.driver}|${tabId}`]: { kind: e.kind, at: now, ...qs } } }) : done,
     events: [{ type: extra.type, tab: tabId, kind: e.kind, by: e.driver, agent: e.agent?.name, quest: e.quest, at: now }] };
 }
 
@@ -112,12 +124,12 @@ const clock = (at) => new Date(at).toTimeString().slice(0, 5);
 /** What the Quest panel's Tabs section lists for one quest: {allow, inUse: rows, earlier: rows}. `own`: ownRows() of
  *  the agent browser tabs that exist now, listed after the map's rows (a tab already in the map is not listed twice). */
 export function tabRows(o, q, now, own = []) {
-  const mapped = Object.entries(o.tabs ?? {}).filter(([, e]) => e.quest === q).sort((a, b) => a[1].since - b[1].since).map(([id, e]) => ({
+  const mapped = Object.entries(o.tabs ?? {}).filter(([, e]) => inQuest(e, q)).sort((a, b) => a[1].since - b[1].since).map(([id, e]) => ({
     id, kind: e.kind, label: e.label, agent: e.agent?.name ?? e.driver, provider: e.agent?.provider ?? null, mode: MODE[e.mode] ?? e.mode,
     since: ago(now - e.since), canTakeBack: e.mode === "driving-yours", canOpen: e.mode === "own",
   }));
   const inUse = mapped.concat(own.filter((r) => !mapped.some((m) => m.id === r.id)));
-  const earlier = (o.earlier ?? []).filter((e) => e.quest === q).slice().reverse().map((e) => ({
+  const earlier = (o.earlier ?? []).filter((e) => inQuest(e, q)).slice().reverse().map((e) => ({
     id: e.tab, kind: e.kind, label: e.label, agent: e.agent?.name ?? e.by, provider: e.agent?.provider ?? null,
     note: e.why === "taken back" ? `you took it back ${clock(e.at)}` : `released ${clock(e.at)}`,
   }));
@@ -180,7 +192,7 @@ export function applyOp(o, req, ctx) {
     let cur = o, events = [{ type: req.allow === false ? "deny_drives" : "allow_drives", quest: req.quest, at: ctx.now }];
     if (req.allow === false) {
       for (const [id, e] of Object.entries(o.tabs ?? {})) {
-        if (e.mode !== "driving-yours" || !(e.quest === req.quest || e.quests?.includes(req.quest))) continue;
+        if (e.mode !== "driving-yours" || !inQuest(e, req.quest)) continue;
         const r = takeBack(cur, id, ctx.now);
         cur = r.owners; events = events.concat(r.events);
       }

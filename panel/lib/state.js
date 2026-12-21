@@ -357,6 +357,10 @@ function askRaw(rawMem, req, { space, session = null, shown, active, ids, now = 
   if (req.op === "open") {
     const kind = req.id;
     if (!ids.includes(kind)) return { mem, cmds: [] };
+    // An open aimed at one tab (req.tab, the agent's own) that is not open here is a new tab, never another one's page.
+    if (req.tab !== undefined && !(typeof req.tab === "string" && panelOf(req.tab) === kind && e.open.includes(req.tab))) {
+      return askRaw(rawMem, { ...req, op: "new", tab: undefined }, { space, session, shown, active, ids, now });
+    }
     if (isMulti(kind)) {
       // req.tab: the agent's own tab of this kind (set by the header from the owners map, owners.js openPlan).
       const existing = (typeof req.tab === "string" && panelOf(req.tab) === kind && e.open.includes(req.tab) ? req.tab : null)

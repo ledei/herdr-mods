@@ -199,7 +199,7 @@ export default class PanelHeader extends View {
     if (!(req.fromFile || req.by) || !(req.url || req.canvas)) return { req, own: false };
     const titles = { ...(shared("browser.tabs")?.titles ?? {}), ...(shared("atelier.tabs")?.titles ?? {}) };
     const space = target.targetSpace ?? s.space, session = target.targetSession ?? s.session;
-    const plan = openPlan(this.owners, req, { tabOf: (k) => tabFor(this.mem, k, space, session), labelOf: (id) => titles[id] || id, now: Date.now(), isOpen: (id) => this.isOpen(id) });
+    const plan = openPlan(this.owners, req, { tabOf: (k) => tabFor(this.mem, k, space, session), labelOf: (id) => titles[id] || id, now: Date.now(), isOpen: (id) => Boolean(this.mem.tabs?.[space]?.open?.includes(id)) });
     if (plan.events.length) { this.setOwners(plan.owners); this.logEvents(plan.events); }
     if (plan.refused) log("open-own-tab", { by: req.by, why: plan.refused });
     return { req: plan.req, own: Boolean(plan.own) };
