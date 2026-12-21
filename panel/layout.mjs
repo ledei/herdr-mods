@@ -127,9 +127,10 @@ export function preserveSpaces(target, source, installed = []) {
 /** Keeps the quest pill (quest-pill/install-layout.mjs) on the chat tab block when regenerating a shipped copy, so one run writes the file once. */
 export function preserveQuestPill(target, source, installed = []) {
   const chat = (n) => (n?.content?.tab === "active" ? n : (n?.children ?? []).map(chat).find(Boolean));
-  const pill = chat(source)?.floating?.find((f) => f?.id === "quest-pill"), dst = chat(target);
-  if (pill && dst && installed.includes("quest-pill") && !(dst.floating ?? []).some((f) => f?.id === "quest-pill")) {
-    dst.floating = [...(dst.floating ?? []), structuredClone(pill)];
+  const pills = chat(source)?.floating, dst = chat(target);
+  const pill = Array.isArray(pills) ? pills.find((f) => f?.id === "quest-pill") : null;
+  if (pill && dst && installed.includes("quest-pill") && !(Array.isArray(dst.floating) ? dst.floating : []).some((f) => f?.id === "quest-pill")) {
+    dst.floating = [...(Array.isArray(dst.floating) ? dst.floating : []), structuredClone(pill)];
   }
   return target;
 }
