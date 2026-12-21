@@ -98,14 +98,16 @@ export default class QuestPill extends View {
     });
   }
 
-  shell(t, ok) {
-    return h_flex().h(34).px(12).gap(10).items_center().rounded(99).max_w(MAX_W).bg(t.popover).border(1).border_color(ok ? t.done : t.border);
+  // Herdr draws the frame of a floating mod (background, border, radius, padding), so the row is content only.
+  // The frame pads 6 px around it, so the Complete button (radius 6) sits concentric with the frame (about 12).
+  shell() {
+    return h_flex().h(26).pl(8).pr(0).gap(10).items_center().max_w(MAX_W);
   }
 
   render(_cx) {
     const t = theme();
     if (this.done && this.done.key === chatKey()) {
-      return this.shell(t, true).id("quest-pill").child(div().text_size(12).text_color(t.done).child("✓"))
+      return this.shell().id("quest-pill").child(div().text_size(12).text_color(t.done).child("✓"))
         .child(div().text_size(12).font_semibold().text_color(t.foreground).child("Quest completed"))
         .child(div().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(`${this.done.title} removed`));
     }
@@ -117,17 +119,17 @@ export default class QuestPill extends View {
     const err = this.errorBy[id] ? div().id("qp-error").max_w(MAX_W).truncate().text_size(11.5).text_color(t.blocked).child(this.errorBy[id]) : null;
 
     if (q.planDone) {
-      const pill = this.shell(t, true).id("quest-pill").child(div().text_size(12).text_color(t.done).child("✓"))
+      const pill = this.shell().id("quest-pill").child(div().text_size(12).text_color(t.done).child("✓"))
         .child(div().text_size(12).font_semibold().text_color(t.foreground).child("Plan complete"))
         .child(div().min_w(0).max_w(260).truncate().text_size(11.5).text_color(t.muted).child(`${total}/${total} steps · ${q.title}`));
       if (q.complete) {
         const off = this.busyBy[id] || this.blockedBy[id];
-        pill.child(h_flex().id("qp-complete").h(26).px(12).rounded(99).items_center().flex_none()
+        pill.child(h_flex().id("qp-complete").h(26).px(12).rounded(6).items_center().flex_none()
           .bg(off ? t.raised : t.solid).text_size(12).font_semibold().text_color(off ? t.dim : t.solid_foreground)
           .when(!off, (b) => b.on_click((_e, cx) => this.complete(q, cx)))
           .child(this.busyBy[id] ? "Completing…" : "Complete quest"));
       }
-      return err ? v_flex().gap(6).items_center().child(pill).child(err) : pill;
+      return err ? v_flex().gap(6).child(pill).child(err) : pill;
     }
 
     const working = q.steps.some((s) => s.status === "working");
@@ -137,7 +139,7 @@ export default class QuestPill extends View {
     const bar = h_flex().gap(3).flex_none().children(q.steps.map((s, i) =>
       div().id(`qp-seg-${i}`).w(16).h(4).rounded(2).bg(s.status === "done" ? t.done : t.raised)));
     const open = Boolean(this.openBy[id]);
-    const head = this.shell(t, false).id("quest-pill").on_click((_e, cx) => { this.openBy[id] = !open; cx.notify(); })
+    const head = this.shell().id("quest-pill").on_click((_e, cx) => { this.openBy[id] = !open; cx.notify(); })
       .child(dot)
       .child(div().flex_none().text_size(12).font_semibold().text_color(t.foreground).child("Ongoing quest"))
       .child(title)
@@ -145,9 +147,9 @@ export default class QuestPill extends View {
       .child(div().flex_none().text_size(11).text_color(t.muted).child(`${q.doneCount}/${total}`))
       .when(q.reviewPending, (h) => h.child(div().id("qp-waiting").flex_none().truncate().text_size(11.5).text_color(t.muted).child("Waiting for the reviewer's final done")))
       .child(div().flex_none().text_size(11).text_color(t.muted).child(open ? "⌃" : "⌄"));
-    const col = v_flex().gap(6).items_center().child(head);
+    const col = v_flex().gap(6).child(head);
     if (open) {
-      col.child(v_flex().id("qp-steps").w(340).p(8).rounded(12).bg(t.popover).border(1).border_color(t.border)
+      col.child(v_flex().id("qp-steps").w(340).pt(6).border_t(1).border_color(t.border)
         .child(h_flex().id("qp-steps-head").h(32).px(8).gap(8).items_center()
           .child(div().min_w(0).max_w(140).truncate().text_size(12).font_semibold().text_color(t.foreground).child(q.title))
           .child(div().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(`Complete the quest once all ${total} steps are done`)))
