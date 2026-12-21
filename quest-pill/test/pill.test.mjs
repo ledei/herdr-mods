@@ -22,7 +22,7 @@ const walk = (el, fn) => { if (!el?.__node) return; fn(el.__node); el.__node.chi
 const textOf = (el) => { const out = []; walk(el, (n) => n.children.forEach((c) => typeof c === "string" && out.push(c))); return out.join(" | "); };
 const byId = (el, id) => { let hit = null; walk(el, (n) => { if (n.id === id) hit = n; }); return hit; };
 
-const kit = `export class View {} export const div = () => globalThis.__mk("div");`;
+const kit = `export class View {} export const div = () => globalThis.__mk("div"); export const svg = () => globalThis.__mk("svg");`;
 const base = `export const h_flex = () => globalThis.__mk("h_flex"); export const v_flex = () => globalThis.__mk("v_flex");`;
 const herdr = `
   export const appHome = () => "/h";

@@ -1,6 +1,6 @@
 // Quest pill: a floating pill showing the quest (swarm) of the focused chat.
 // Reads shared("swarm.quest"), published by the swarm mod, keyed by '<terminal>|<cwd>'. No timers except the 4 s "completed" hold.
-import { View, div } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { agents, appHome, exec, focused, shared, terminals, theme } from "herdr";
 
@@ -28,6 +28,8 @@ export function errorLine(res) {
 }
 
 const MAX_W = 480;
+// Herdr's floating frame: radius 8, 1 px border + 5 px padding = 6 px gap to the button, so inner = 8 - 6 (practices/corner-radius.md).
+const FRAME_R = 8, FRAME_GAP = 6, BUTTON_R = FRAME_R - FRAME_GAP;
 const firstLine = (x) => String(x ?? "").split("\n")[0];
 
 export default class QuestPill extends View {
@@ -100,7 +102,7 @@ export default class QuestPill extends View {
 
   // Herdr draws the frame of a floating mod (background, border, radius, padding), so the row is content only.
   // Measured on the live frame: about 5 px above and below and none at the sides. The row pads 5 px on the right so
-  // the Complete button (radius 6) has an even 5 px gap on three sides, and 10 px on the left for the text.
+  // the Complete button has an even 5 px (6 with the border) gap on three sides, and 10 px on the left for the text.
   shell() {
     return h_flex().h(26).pl(10).pr(5).gap(10).items_center().max_w(MAX_W);
   }
@@ -125,7 +127,7 @@ export default class QuestPill extends View {
         .child(div().min_w(0).max_w(260).truncate().text_size(11.5).text_color(t.muted).child(`${total}/${total} steps · ${q.title}`));
       if (q.complete) {
         const off = this.busyBy[id] || this.blockedBy[id];
-        pill.child(h_flex().id("qp-complete").h(26).px(12).rounded(6).items_center().flex_none()
+        pill.child(h_flex().id("qp-complete").h(26).px(12).rounded(BUTTON_R).items_center().flex_none()
           .bg(off ? t.raised : t.solid).text_size(12).font_semibold().text_color(off ? t.dim : t.solid_foreground)
           .when(!off, (b) => b.on_click((_e, cx) => this.complete(q, cx)))
           .child(this.busyBy[id] ? "Completing…" : "Complete quest"));
@@ -147,7 +149,7 @@ export default class QuestPill extends View {
       .child(bar)
       .child(div().flex_none().text_size(11).text_color(t.muted).child(`${q.doneCount}/${total}`))
       .when(q.reviewPending, (h) => h.child(div().id("qp-waiting").flex_none().truncate().text_size(11.5).text_color(t.muted).child("Waiting for reviewer")))
-      .child(div().flex_none().text_size(11).text_color(t.muted).child(open ? "⌃" : "⌄"));
+      .child(svg(`mods/quest-pill/chevron-${open ? "up" : "down"}.svg`).size(12).flex_none().text_color(t.muted));
     const col = v_flex().gap(6).child(head);
     if (open) {
       col.child(v_flex().id("qp-steps").w(340).pt(6).border_t(1).border_color(t.border)
