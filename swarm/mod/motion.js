@@ -38,7 +38,7 @@ function createActor(name, p, walkIn) {
   const a = {
     name, char: p.char ?? 0, card: p.card, col: p.col, row: p.row, ...tileCenter(p.col, p.row),
     dir: p.dir || "d", state: stateFor(p.mode), path: [], moveProgress: 0, frame: 0, frameTimer: 0,
-    street: null, sx: 0, sy: 0, errand: null, faceTimer: 0, faceDir: null, faceTarget: null,
+    street: null, sx: 0, sy: 0, errand: null, say: null, faceTimer: 0, faceDir: null, faceTarget: null,
   };
   // Agents that join later walk in at the gate instead of appearing at their desk.
   if (walkIn) { a.card = null; a.street = { from: null, to: p.card, d: 0 }; a.state = "walk"; }
@@ -87,6 +87,7 @@ function finishErrand(a, actors) {
 export function updateActor(a, p, dt, layout, actors = new Map()) {
   a.frameTimer += dt;
   if (a.faceTimer > 0) a.faceTimer -= dt;
+  if (a.say && (a.say.timer -= dt) <= 0) a.say = null;
   const g = goalOf(a, p);
 
   if (a.street) {
@@ -173,9 +174,9 @@ export function talkSpot(card, seat) {
  * is in another room), says it, and walks back. A broadcast from the coordinator goes to the door of the busiest
  * other room; from anyone else, to the coordinator. Returns true when an errand started.
  */
-export function startErrand(actors, from, to) {
+export function startErrand(actors, from, to, text = "") {
   const a = actors.get(from);
-  if (!a || a.errand || a.street) return false;
+  if (!a || a.errand || a.street || a.say) return false;
   let listener = null;
   let spot = null;
   if (to === "all" && from === "coordinator") {
@@ -191,9 +192,23 @@ export function startErrand(actors, from, to) {
     spot = talkSpot(listener.card, listener);
     if (!spot) return false;
   }
-  a.errand = { phase: "go", to, label: to === "all" ? "@all" : `@${to}`, spot, timer: 0, listener: listener?.name ?? null };
+  a.errand = { phase: "go", to, label: to === "all" ? "@all" : `@${to}`, text, spot, timer: 0, listener: listener?.name ?? null };
   if (listener && !listener.errand) listener.faceTarget = { dir: dirBetween(listener.col, listener.row, spot.col, spot.row) };
   return true;
+}
+
+/** No walk possible (or Reduce motion): the sender's bubble shows at its own desk for the talk time, no walk, no letter. */
+export function sayAtDesk(actors, from, to, text = "") {
+  const a = actors.get(from);
+  if (!a || a.errand || a.say) return false;
+  a.say = { label: to === "all" ? "@all" : `@${to}`, text, timer: ERRAND_TALK_SEC };
+  return true;
+}
+
+/** Whether an errand from `from` to `to` could start now: the sender is free and the receiver has a room to walk to. */
+export function errandBlocked(actors, from) {
+  const a = actors.get(from);
+  return !a || Boolean(a.errand || a.street || a.say);
 }
 
 /** Turn an agent toward the viewer (a click): it faces the camera for a moment unless it is walking. */
@@ -204,7 +219,7 @@ export function lookAtViewer(actors, name, seconds = 1.6) {
   return true;
 }
 
-const sig = (a) => `${a.card}|${a.state}|${a.dir}|${a.frame}|${a.x.toFixed(1)}|${a.y.toFixed(1)}|${a.street ? a.street.d.toFixed(1) : ""}|${a.errand?.phase ?? ""}|${a.faceTimer > 0 ? 1 : 0}|${a.faceTarget ? 1 : 0}`;
+const sig = (a) => `${a.card}|${a.state}|${a.dir}|${a.frame}|${a.x.toFixed(1)}|${a.y.toFixed(1)}|${a.street ? a.street.d.toFixed(1) : ""}|${a.errand?.phase ?? ""}|${a.say ? 1 : 0}|${a.faceTimer > 0 ? 1 : 0}|${a.faceTarget ? 1 : 0}`;
 
 /**
  * actors: Map name -> actor. placements: Map name -> { card, col, row, dir, mode, char } (hall.js assignRooms).
