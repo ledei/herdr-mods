@@ -144,7 +144,7 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
     self.num = num
     self.group = group
     agent = group.agent
-    web = HerdrWebView(frame: NSRect(origin: .zero, size: stageSize), configuration: group.agent ? agentConfig : config)
+    web = HerdrWebView(frame: NSRect(origin: .zero, size: stageSize), configuration: group.agent ? group.agentConfig! : config)
     super.init()
     web.navigationDelegate = self
     web.uiDelegate = self
@@ -670,8 +670,19 @@ let pickHandler = PickHandler()
 
 // MARK: state
 
-let store: WKWebsiteDataStore = ephemeral ? .nonPersistent() : .default() // sign-ins persist between runs
-func makeConfig(agent: Bool) -> WKWebViewConfiguration {
+let store: WKWebsiteDataStore = ephemeral ? .nonPersistent() : .default() // the user's; sign-ins persist between runs
+// Each agent group gets its own non-persistent store, so a localhost login (same cookie names on every port) is per agent.
+// Non-persistent, not forIdentifier: nothing to clean up, and it is seeded from the user's store each time.
+func isLocalCookie(_ c: HTTPCookie) -> Bool {
+  let d = c.domain.lowercased().drop { $0 == "." }
+  return d == "localhost" || d == "127.0.0.1" || d == "::1" || d.hasSuffix(".localhost")
+}
+func copyOtherCookies(_ cookies: [HTTPCookie], to s: WKWebsiteDataStore, _ done: @escaping () -> Void = {}) {
+  let g = DispatchGroup()
+  for c in cookies where !isLocalCookie(c) { g.enter(); s.httpCookieStore.setCookie(c) { g.leave() } }
+  g.notify(queue: .main, execute: done)
+}
+func makeConfig(agent: Bool, store: WKWebsiteDataStore) -> WKWebViewConfiguration {
   let c = WKWebViewConfiguration()
   c.websiteDataStore = store
   c.preferences.isElementFullscreenEnabled = true
@@ -684,8 +695,7 @@ func makeConfig(agent: Bool) -> WKWebViewConfiguration {
   }
   return c
 }
-let config = makeConfig(agent: false)
-let agentConfig = makeConfig(agent: true)
+let config = makeConfig(agent: false, store: store)
 
 final class Group {
   let id: String // "user", or an agent's "t:<terminal>" | "n:<name>"
@@ -698,9 +708,21 @@ final class Group {
   var inflight = 0
   var running = false
   var queue: [Job] = []
-  init(_ id: String) { self.id = id }
+  let agentConfig: WKWebViewConfiguration? // an agent group's own jar; popups get the opener's configuration, so they share it
+  let store: WKWebsiteDataStore?
+  init(_ id: String) {
+    self.id = id
+    if id == "user" { store = nil; agentConfig = nil; return }
+    let s = WKWebsiteDataStore.nonPersistent()
+    store = s
+    agentConfig = makeConfig(agent: true, store: s)
+    seedJar(s)
+  }
   var agent: Bool { id != "user" }
   var busy: Bool { inflight > 0 || !queue.isEmpty || Date().timeIntervalSince(lastDone) < 20 }
+}
+func seedJar(_ s: WKWebsiteDataStore) { // the person's other sign-ins; localhost ones stay per agent
+  store.httpCookieStore.getAllCookies { copyOtherCookies($0, to: s) }
 }
 var groups: [String: Group] = ["user": Group("user")]
 var shownGroup = "user"
@@ -1330,6 +1352,7 @@ func importCookies(_ c: Conn, _ m: [String: Any]) {
     imported += 1
     group.enter()
     store.httpCookieStore.setCookie(cookie) { group.leave() }
+    for g in groups.values { if let s = g.store { copyOtherCookies([cookie], to: s) } }
   }
   group.notify(queue: .main) { c.send(["ev": "cookies", "imported": imported, "skipped": skipped]); current?.web.reload() }
 }
