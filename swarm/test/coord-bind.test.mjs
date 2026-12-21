@@ -135,7 +135,7 @@ test('verified path backfills a missing identity once, newest entry for a reused
   writeMembers(t.appHome, plan.swarmId, md);
   const srv2 = t.mk('t1');
   await srv2.runWatchdogTick(); // no watched swarm: nothing yet
-  await srv2.callTool('swarm_post', { swarm_id: plan.swarmId, from: 'coordinator', text: 'go', to: ['w', 'coordinator'] });
+  await srv2.callTool('swarm_post', { swarm_id: plan.swarmId, from: 'x', text: 'go', to: ['w', 'coordinator'] });
   const after = readMembers(t.appHome, plan.swarmId);
   assert.equal(after.members.w.chatId, 'c-a9d7fc9a');
   assert.equal(after.members.w.sessionFile, '/s/new.jsonl');
