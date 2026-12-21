@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import { designsBriefLines } from './designs.mjs';
 
 export const SWARM_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 export const MEMBER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
@@ -501,6 +502,8 @@ export function buildWorkerBrief({
   brief,
   coordinatorTerminal = null,
   logPath,
+  designs = [],
+  questDir = '',
 }) {
   const ownershipRule =
     workspace === 'reviewer' || role === 'reviewer' || role === 'verifier'
@@ -526,6 +529,7 @@ export function buildWorkerBrief({
     '   - @mentions wake targets automatically via hc send (0 tokens while idle); do not sleep/poll in a loop.',
     '4. Never stop or restart shared servers, databases, or simulators you did not start.',
     '5. Side panel: to act on the page the person is looking at, run `herdr-panel take browser|simulator --why "<what you check>"` first (a banner names you; they can take it back); otherwise use your own tab (`herdr-panel open browser --new`). Reviewers and verifiers never use Atelier: read the approved designs in the Plan tab.',
+    ...designsBriefLines(designs, questDir),
     '</swarm>',
   ].join('\n');
 }
