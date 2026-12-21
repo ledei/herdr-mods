@@ -512,3 +512,16 @@ test("focus guard: an agent's ask never opens or switches the panel while the pe
   assert.deepEqual(askFocus({ tabs: {} }, { op: "open", id: "atelier" }, look(true)).cmds, [select("atelier"), SHOW]);
   assert.deepEqual(askFocus({ tabs: {} }, { ...req, targetSpace: "s1", targetSession: "t9" }, look(true)).held, undefined);
 });
+
+test("focus guard: a request FILE (fromFile, no by) is held while the person types too (verifier S4)", () => {
+  const look = (typing) => ({ space: "s1", session: "t1", shown: false, active: "files", ids: ALL, now: 10, typing });
+  for (const req of [{ op: "open", id: "browser", fromFile: true }, { op: "open", id: "browser", by: "t21" }, { op: "open", id: "browser", fromFile: true, by: "t21" }]) {
+    const typing = askFocus({ tabs: {} }, req, look(true));
+    assert.deepEqual(typing.cmds, [], JSON.stringify(req));
+    assert.deepEqual(typing.held, [select("browser"), SHOW], JSON.stringify(req));
+    assert.deepEqual(askFocus({ tabs: {} }, req, look(false)).cmds, [select("browser"), SHOW], "not typing: applied now");
+  }
+  const own = askFocus({ tabs: {} }, { op: "open", id: "browser" }, look(true));
+  assert.deepEqual(own.cmds, [select("browser"), SHOW], "the person's own in-process ask is not held");
+  assert.equal(own.held, undefined);
+});

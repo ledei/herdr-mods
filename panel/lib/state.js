@@ -484,12 +484,12 @@ function askRaw(rawMem, req, { space, session = null, shown, active, ids, now = 
   };
 }
 
-/** ask() with the focus guard: an agent's ask (`by` set) never opens or switches the panel while the person types
- *  (look.typing). The window commands come back as `held` instead of `cmds`, to apply when typing stops; the saved tab
+/** ask() with the focus guard: an agent's ask (`by` set, or read from a request file: `fromFile`) never opens or
+ *  switches the panel while the person types (look.typing). The window commands come back as `held` instead of `cmds`, to apply when typing stops; the saved tab
  *  state still updates, so the panel is ready when they look. The person's own asks are never held. */
 export function ask(rawMem, req, look) {
   const r = askRaw(rawMem, req, look);
-  if (!look?.typing || !req?.by || !r.cmds?.length) return r;
+  if (!look?.typing || !(req?.fromFile || req?.by) || !r.cmds?.length) return r;
   const { expect: _unused, ...mem } = r.mem;
   return { ...r, mem, cmds: [], held: r.cmds };
 }
