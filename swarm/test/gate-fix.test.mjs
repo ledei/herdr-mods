@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createServer } from '../bin/herdr-swarm.mjs';
 import { readPlan, readPosts } from '../lib/store.mjs';
-import { checkPlanFile } from '../lib/gate.mjs';
+import { checkPlanFile, parseSteps } from '../lib/gate.mjs';
 import { hideChat, postText, unreadCount } from '../mod/chat-state.js';
 
 const step = (n, name, owner, owns, done, after) =>
@@ -139,6 +139,24 @@ test('G3: overlap check normalises paths; self, duplicate and cyclic after are r
   const good = `${step(1, 'a', 'x', './src/core/', 'd')}${step(2, 'b', 'y', 'src/ui/*.js', 'd')}${step(3, 'c', 'z', 'src/core/a.js', 'd', '1')}`;
   assert.deepEqual(checkPlanFile(good, { cwd: '/repo', platform: 'darwin' }).failures, []);
   assert.equal(checkPlanFile(bad.caseDiff, { cwd: '/repo', platform: 'linux' }).ok, true, 'case matters off macOS');
+});
+
+test('G3 (r2): ~/ paths, quoted paths and ; lists overlap; step headers in fenced code are not steps', () => {
+  const opts = { cwd: '/Users/me/dev/repo', platform: 'darwin', home: '/Users/me' };
+  const bad = {
+    tilde: `${step(1, 'a', 'x', '~/dev/repo/src', 'd')}${step(2, 'b', 'y', 'src', 'd')}`,
+    tildeCase: `${step(1, 'a', 'x', '~/Dev/Repo/src/ui', 'd')}${step(2, 'b', 'y', 'src', 'd')}`,
+    quoted: `${step(1, 'a', 'x', '"src/mod"', 'd')}${step(2, 'b', 'y', 'src/mod/main.js', 'd')}`,
+    single: `${step(1, 'a', 'x', "'src/mod'", 'd')}${step(2, 'b', 'y', 'src/mod', 'd')}`,
+    semicolon: `${step(1, 'a', 'x', 'src; lib', 'd')}${step(2, 'b', 'y', 'lib/x.js', 'd')}`,
+  };
+  for (const [k, v] of Object.entries(bad)) assert.equal(checkPlanFile(v, opts).ok, false, k);
+  // ~ outside the repo stays outside it.
+  assert.equal(checkPlanFile(`${step(1, 'a', 'x', '~/other/src', 'd')}${step(2, 'b', 'y', 'src', 'd')}`, opts).ok, true);
+  const fenced = `${step(1, 'a', 'x', 'src/core', 'd')}\n\`\`\`md\n### Step 9: example\n- owner: z\n- owns: src/core\n\`\`\`\n\n${step(2, 'b', 'y', 'src/ui', 'd')}`;
+  const r = checkPlanFile(fenced, opts);
+  assert.deepEqual(r.failures, []);
+  assert.deepEqual(parseSteps(fenced).map((x) => x.id), ['1', '2']);
 });
 
 test('G4: approval:false is refused once proposed; before that it moves the quest cleanly to the forge', async () => {
