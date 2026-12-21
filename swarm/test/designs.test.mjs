@@ -257,3 +257,14 @@ test("a shot that is a link or not a PNG is not copied", () => {
   fs.writeFileSync(path.join(shots, "2026-12-21T09-00-00-000Z-QuestPlanDocs.png"), "plain text");
   assert.equal(addDesign(dir, { canvas, board: "QuestPlanDocs" }).snapshot, null);
 });
+
+test("a shots folder linked outside the canvas is not read", () => {
+  const { canvas, dir, tmp } = fixture({ shots: false });
+  const elsewhere = path.join(tmp, "elsewhere");
+  fs.mkdirSync(elsewhere);
+  fs.writeFileSync(path.join(elsewhere, "2026-12-21T09-00-00-000Z-QuestPlanDocs.png"), PNG);
+  fs.rmSync(path.join(canvas, ".atelier"), { recursive: true });
+  fs.mkdirSync(path.join(canvas, ".atelier"));
+  fs.symlinkSync(elsewhere, path.join(canvas, ".atelier", "shots"));
+  assert.equal(addDesign(dir, { canvas, board: "QuestPlanDocs" }).snapshot, null);
+});

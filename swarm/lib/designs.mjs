@@ -28,7 +28,10 @@ function canvasRoot(canvas) {
 function newestShot(root, name) {
   const dir = path.join(root, '.atelier', 'shots');
   let names = [];
-  try { names = fs.readdirSync(dir); } catch { return null; }
+  try {
+    if (!fs.realpathSync(dir).startsWith(fs.realpathSync(root) + path.sep)) return null; // .atelier or shots linked elsewhere
+    names = fs.readdirSync(dir);
+  } catch { return null; }
   const hit = names.filter((n) => n.endsWith(`-${name}.png`)).sort().pop();
   return hit ? path.join(dir, hit) : null;
 }
