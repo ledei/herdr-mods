@@ -62,7 +62,7 @@ export const chipFilter = (chip) => (chip && chip !== "all" ? chip : "all");
  * code, double quotes, an email or a longer name do not count. */
 export function mentionsIn(text, names) {
   const src = String(text || "").replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " ").replace(/"[^"\n]*"/g, " ");
-  const known = new Set([...names, "all"].map((n) => String(n).toLowerCase()));
+  const known = new Set([...names, "all", "coordinator"].map((n) => String(n).toLowerCase()));
   const re = /(?:^|[\s(\[{,"'])@([a-z0-9][a-z0-9_-]{0,23})(?=$|[\s.,!?;:\])}"'])/gi;
   return [...src.matchAll(re)].map((m) => m[1].toLowerCase()).filter((n) => known.has(n));
 }

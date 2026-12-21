@@ -35,17 +35,18 @@ export function parseSteps(text) {
 // One spelling per path, so the overlap check compares places, not text: a glob owns the folder before its first
 // wildcard, an absolute path inside cwd becomes relative, macOS paths compare without case. "" is the whole repo.
 export function normPath(p, { cwd = null, platform = process.platform } = {}) {
-  let s = String(p).trim().replace(/\\/g, '/');
+  const fold = platform === 'darwin' || platform === 'win32' ? (x) => x.toLowerCase() : (x) => x;
+  let s = fold(String(p).trim().replace(/\\/g, '/'));
   const wild = s.search(/[*?[{]/);
   if (wild >= 0) s = s.slice(0, s.lastIndexOf('/', wild) + 1);
   if (cwd && path.posix.isAbsolute(s)) {
-    const rel = path.posix.relative(cwd.replace(/\\/g, '/'), s);
+    const rel = path.posix.relative(fold(cwd.replace(/\\/g, '/')), s);
     if (!rel.startsWith('..')) s = rel;
   }
   s = s ? path.posix.normalize(s) : '';
   s = s.replace(/^(\.\/)+/, '').replace(/\/+$/, '');
   if (s === '.') s = '';
-  return platform === 'darwin' || platform === 'win32' ? s.toLowerCase() : s;
+  return s;
 }
 
 const overlaps = (a, b) => a === b || !a || !b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);

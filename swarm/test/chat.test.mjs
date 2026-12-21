@@ -83,6 +83,7 @@ test("only a real member mention counts: an email, a quoted or code name, or a l
   assert.equal(postText("@nobody look", null, names), "@all @nobody look", "not a member");
   assert.equal(postText("ask @uikit", "ui", names), "@ui ask @uikit", "@uikit is not @ui");
   assert.equal(postText("@all hi", null, []), "@all hi");
+  assert.equal(postText("@coordinator just you", null, ["ui"]), "@coordinator just you", "the coordinator is a real name");
 });
 
 const LAYOUT = layoutHall(["keep", "smith-1:a", "study-reader:r"], 650, 400);

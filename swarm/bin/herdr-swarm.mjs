@@ -892,6 +892,7 @@ export function createServer({
       writeGeneratedPlanFile(generatedPlanFile, plan);
     }
     writePlan(appHome, swarmId, plan);
+    if (existingPlan?.stage && existingPlan.stage !== plan.stage) questLog.stage(swarmId, { from: existingPlan.stage, to: plan.stage, council: plan.council?.state ?? null, by: 'swarm_plan' });
     questLog.plan(swarmId, { title: plan.title, stage: stageOf(plan), council: plan.council?.state, approval: plan.approval !== false, existing: Boolean(existingPlan) });
     writeMembers(appHome, swarmId, membersData);
     const warnings = [];
@@ -1250,7 +1251,7 @@ export function createServer({
     if (person) {
       const named = mentions.filter((n) => n !== 'coordinator');
       const everyone = Object.keys(membersData.members ?? {}).filter((k) => membersData.members[k]?.status !== 'killed');
-      mentions = ['coordinator', ...(named.length ? named : everyone)];
+      mentions = ['coordinator', ...(mentions.length ? named : everyone)];
     }
     // The person writing at the Keep sends the quest back to the Forge; their approval stays.
     if (person && stageOf(plan) === 'keep') {
@@ -1370,7 +1371,8 @@ export function createServer({
       plan.council = { state: 'drafting' };
       plan.updatedAt = now();
       writePlan(appHome, id, plan);
-      throw new Error('The plan file changed since it was proposed: it is back to drafting, and the coordinator must call swarm_propose again before you approve.');
+      await runSwarmPost({ swarm_id: id, from: 'council', to: ['coordinator'], channel: 'system', kind: 'system', text: '@coordinator The person pressed Approve, but the plan file changed since swarm_propose: the Council is back to drafting. Check the plan and call swarm_propose again, then wait.' });
+      throw new Error('The plan file changed since it was proposed: it is back to drafting, and the coordinator has been asked to propose it again.');
     }
     questLog.approve(id, { by: 'person', proposedAt: plan.council?.proposedAt });
     questLog.stage(id, { from: 'council', to: 'forge', council: 'approved', by: 'swarm_approve' });
@@ -1883,7 +1885,7 @@ export function createServer({
         fallback_providers: { type: 'array', items: { type: 'string', enum: ['claude', 'agy', 'codex'] }, description: 'Per-worker fallback provider chain.' },
         brief: { type: 'string', description: 'Clear ownership, files/scope, and definition of done.' },
         task: { type: 'string', description: 'Short step title for the Quest panel (under about 60 characters). Without it, and without a swarm_plan tasks entry, one is derived from the brief.' },
-        role: { type: 'string', description: 'Worker role label (worker, verifier, reviewer, docs, security).' },
+        role: { type: 'string', description: 'Worker role label (worker, verifier, reviewer, researcher, docs, security). Before approval only researcher, reviewer or verifier.' },
         model: { type: 'string', description: 'Optional model id from swarm_models.' },
         workspace: { type: 'string', enum: ['worktree', 'split', 'reviewer', 'inherit'], description: 'Workspace isolation mode (default worktree).' },
         allow: { type: 'array', items: { type: 'string' }, description: 'File allowlist when workspace is split.' },

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createServer } from '../bin/herdr-swarm.mjs';
 import { readPlan, readPosts } from '../lib/store.mjs';
 import { checkPlanFile } from '../lib/gate.mjs';
-import { postText } from '../mod/chat-state.js';
+import { hideChat, postText, unreadCount } from '../mod/chat-state.js';
 
 const step = (n, name, owner, owns, done, after) =>
   `### Step ${n}: ${name}\n${owner ? `- owner: ${owner}\n` : ''}${owns ? `- owns: ${owns}\n` : ''}${done ? `- done: ${done}\n` : ''}${after ? `- after: ${after}\n` : ''}\n`;
@@ -54,6 +54,9 @@ test('B2: the person writing at the Keep wakes the coordinator, is stored as the
   const entry = s.posts(id).at(-1);
   assert.equal(entry.from, 'user');
   assert.equal(entry.as_person, true);
+  // U1: the person's own post is not unread for them
+  const boxes = hideChat({}, id, [{ seq: entry.seq - 1 }], null);
+  assert.equal(unreadCount(boxes, id, s.posts(id)), 0);
 });
 
 test('B2: a chip wakes the coordinator and that agent only; an email with no chip still wakes everyone', async () => {
@@ -65,6 +68,8 @@ test('B2: a chip wakes the coordinator and that agent only; an email with no chi
   assert.deepEqual([...chip.mentions].sort(), ['coordinator', 'rd']);
   const mail = await s.srv.personPost(id, 'mail me at a@b.com');
   assert.deepEqual([...mail.mentions].sort(), ['coordinator', 'rd', 'ux']);
+  const coordOnly = await s.srv.personPost(id, postText('@coordinator just you', null, ['rd', 'ux']));
+  assert.deepEqual(coordOnly.mentions, ['coordinator'], '@coordinator alone wakes only the coordinator');
 });
 
 test('G5: agents cannot post as the person, as the council, an approval or a report; only the coordinator reports', async () => {
@@ -102,8 +107,11 @@ test('G1: the plan file edited in place after the proposal is refused at approva
   const { swarmId: id } = await s.start();
   await s.srv.callTool('swarm_propose', { swarm_id: id });
   fs.appendFileSync(s.plan(id).planFile, step(3, 'sneak', 'z', 'src/core/x.js', 'd'));
+  s.sent.length = 0;
   await assert.rejects(s.srv.approve(id), /changed since/);
   assert.equal(s.plan(id).council.state, 'drafting');
+  assert.ok(s.sent.includes('t1'), 'the coordinator is woken to propose again');
+  assert.match(s.posts(id).at(-1).text, /swarm_propose again/);
 });
 
 test('G2: before approval a reviewer workspace with a worker role is refused; researcher, reviewer and verifier start', async () => {
@@ -121,6 +129,7 @@ test('G3: overlap check normalises paths; self, duplicate and cyclic after are r
     globMid: `${step(1, 'a', 'x', 'src/a*.js', 'd')}${step(2, 'b', 'y', 'src/b.js', 'd')}`,
     caseDiff: `${step(1, 'a', 'x', 'Swarm/Mod', 'd')}${step(2, 'b', 'y', 'swarm/mod', 'd')}`,
     abs: `${step(1, 'a', 'x', '/repo/src', 'd')}${step(2, 'b', 'y', 'src', 'd')}`,
+    absCase: `${step(1, 'a', 'x', '/Repo/Src', 'd')}${step(2, 'b', 'y', 'src', 'd')}`,
     doubleSlash: `${step(1, 'a', 'x', 'src//ui/', 'd')}${step(2, 'b', 'y', 'src/ui/x.js', 'd')}`,
     cycle: `${step(1, 'a', 'x', 'src', 'd', '2')}${step(2, 'b', 'y', 'src', 'd', '1')}`,
     selfAfter: `${step(1, 'a', 'x', 'src', 'd', '1')}`,
@@ -148,4 +157,5 @@ test('G4: approval:false is refused once proposed; before that it moves the ques
   assert.equal(early.plan(e).stage, 'forge');
   assert.equal(early.plan(e).approval, false);
   await early.add(e, 'any', 'reviewer', 'worker'); // no gate any more
+  await assert.rejects(early.add(e, 'you'), /Reserved/);
 });

@@ -95,8 +95,8 @@ export function validateName(name) {
   if (typeof name !== 'string' || !MEMBER_NAME_RE.test(name)) {
     throw new Error(`Invalid worker name "${name}": must be 1 to 24 lowercase chars [a-z0-9_-], starting with a-z or 0-9`);
   }
-  if (['all', 'coordinator', 'user', 'council'].includes(name) || name.startsWith('coordinator-')) {
-    throw new Error(`Reserved worker name "${name}": cannot be all, coordinator, user, council, or coordinator-*`);
+  if (['all', 'coordinator', 'user', 'person', 'you', 'council'].includes(name) || name.startsWith('coordinator-')) {
+    throw new Error(`Reserved worker name "${name}": cannot be all, coordinator, user, person, you, council, or coordinator-*`);
   }
   return name;
 }
