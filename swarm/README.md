@@ -46,3 +46,7 @@ herdr-swarm switch <swarm_id> <name|all> [provider|auto] [model]
 herdr-swarm call --list
 herdr-swarm call swarm_plan '{"title":"Auth fix"}'
 ```
+
+## Credits
+
+The F1 car on the wall of Forge room 6 in the Quest Hall is pixel art by **pixelyourcar**, used with the artist's permission. See `mod/CREDITS.md` for all credits.

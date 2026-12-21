@@ -7,7 +7,7 @@ import {
 import { layoutHall, slotOf, isWalkable, roomData } from "../mod/hall.js";
 
 const at = (card, slot) => { const x = slotOf(card, slot); return [x.col, x.row]; };
-const LAYOUT = layoutHall(["keep", "forge1", "archive", "hearth"], 650, 400);
+const LAYOUT = layoutHall(["keep", "smith-1:a", "smith-2:b", "study-reader:r", "hearth", "cottage:z"], 650, 400);
 const place = (card, slot, mode = "type", char = 0) => {
   const s = slotOf(card, slot);
   return { card, slot, col: s.col, row: s.row, dir: s.dir, mode, char };
@@ -18,13 +18,13 @@ const run = (actors, placements, seconds, dt = 0.05, onStep = null) => {
 
 test("a working agent starts on its desk and types with frames 3 and 4", () => {
   const actors = new Map();
-  const pl = new Map([["w", place("forge1", "desk-1")]]);
+  const pl = new Map([["w", place("smith-1:a", "desk-1")]]);
   stepActors(actors, pl, 0.05, { layout: LAYOUT });
   const a = actors.get("w");
-  assert.equal(a.card, "forge1");
+  assert.equal(a.card, "smith-1:a");
   assert.equal(a.state, "type");
   assert.ok(isSeated(a));
-  assert.deepEqual([a.col, a.row], at("forge1", "desk-1"));
+  assert.deepEqual([a.col, a.row], at("smith-1:a", "desk-1"));
   const frames = new Set();
   for (let i = 0; i < 40; i++) { stepActors(actors, pl, 0.05, { layout: LAYOUT }); frames.add(poseOf(a).frame); }
   assert.deepEqual([...frames].sort(), [3, 4]);
@@ -32,14 +32,14 @@ test("a working agent starts on its desk and types with frames 3 and 4", () => {
 
 test("moving to another room: out by the door, along the street, in by the target door, then to the seat", () => {
   const actors = new Map();
-  run(actors, new Map([["w", place("forge1", "desk-1")]]), 0.1);
+  run(actors, new Map([["w", place("smith-1:a", "desk-1")]]), 0.1);
   const pl = new Map([["w", place("hearth", "lounge-1", "sit")]]);
   const a = actors.get("w");
   let onStreet = false, arrived = null, walkFrames = [];
   run(actors, pl, 40, 0.05, () => {
     if (a.state === "walk" && a.card) {
       const here = `${a.card}:${a.col},${a.row}`;
-      const ownChair = here === `forge1:${at("forge1", "desk-1")}` || here === `hearth:${at("hearth", "lounge-1")}`;
+      const ownChair = here === `smith-1:a:${at("smith-1:a", "desk-1")}` || here === `hearth:${at("hearth", "lounge-1")}`;
       assert.ok(ownChair || isWalkable(a.card, a.col, a.row), `walkable ${a.card} ${a.col},${a.row}`);
       const f = poseOf(a).frame; if (walkFrames.at(-1) !== f) walkFrames.push(f);
     }
@@ -57,31 +57,33 @@ test("moving to another room: out by the door, along the street, in by the targe
   assert.deepEqual(walkFrames.slice(0, 4), [0, 1, 2, 1]);
 });
 
-test("agents that join later walk in from the top of the lane; the first snapshot places them", () => {
+test("agents that join later walk in at the gate and are announced once; the first snapshot places them", () => {
   const actors = new Map();
-  stepActors(actors, new Map([["a", place("forge1", "desk-1")]]), 0.05, { layout: LAYOUT, walkIn: false });
-  assert.equal(actors.get("a").card, "forge1");
-  stepActors(actors, new Map([["a", place("forge1", "desk-1")], ["b", place("forge1", "desk-2")]]), 0.05, { layout: LAYOUT, walkIn: true });
+  stepActors(actors, new Map([["a", place("smith-1:a", "desk-1")]]), 0.05, { layout: LAYOUT, walkIn: false });
+  assert.equal(actors.get("a").card, "smith-1:a");
+  const joined = [];
+  stepActors(actors, new Map([["a", place("smith-1:a", "desk-1")], ["b", place("smith-2:b", "desk-1")]]), 0.05, { layout: LAYOUT, walkIn: true, onJoin: (n) => joined.push(n) });
+  assert.deepEqual(joined, ["b"], "only the newcomer is announced (the Keep plays its summon)");
   const b = actors.get("b");
   assert.equal(b.card, null);
   assert.equal(b.street.from, null);
-  run(actors, new Map([["a", place("forge1", "desk-1")], ["b", place("forge1", "desk-2")]]), 20);
-  assert.deepEqual([b.card, b.col, b.row, b.state], ["forge1", ...at("forge1", "desk-2"), "type"]);
+  run(actors, new Map([["a", place("smith-1:a", "desk-1")], ["b", place("smith-2:b", "desk-1")]]), 20);
+  assert.deepEqual([b.card, b.col, b.row, b.state], ["smith-2:b", ...at("smith-2:b", "desk-1"), "type"]);
 });
 
 test("a post to someone in another room: the author walks over, talks beside them, and walks back", () => {
   const actors = new Map();
-  const pl = new Map([["coordinator", place("keep", "keep-1")], ["b", place("archive", "archive-1")]]);
+  const pl = new Map([["coordinator", place("keep", "keep-1")], ["b", place("study-reader:r", "study-1")]]);
   run(actors, pl, 0.2);
   assert.equal(startErrand(actors, "coordinator", "b"), true);
   assert.equal(startErrand(actors, "coordinator", "b"), false, "one errand at a time");
-  const spot = talkSpot("archive", actors.get("b"));
-  assert.ok(isWalkable("archive", spot.col, spot.row));
+  const spot = talkSpot("study-reader:r", actors.get("b"));
+  assert.ok(isWalkable("study-reader:r", spot.col, spot.row));
   const c = actors.get("coordinator");
   let talked = false, street = false;
   run(actors, pl, 60, 0.05, () => {
     if (c.street) street = true;
-    if (c.errand?.phase === "talk") { talked = true; assert.deepEqual([c.card, c.col, c.row], ["archive", spot.col, spot.row]); }
+    if (c.errand?.phase === "talk") { talked = true; assert.deepEqual([c.card, c.col, c.row], ["study-reader:r", spot.col, spot.row]); }
   });
   assert.ok(street && talked);
   assert.equal(c.errand, null);
@@ -90,7 +92,7 @@ test("a post to someone in another room: the author walks over, talks beside the
 
 test("an errand to someone not in the hall does nothing; departed agents are dropped", () => {
   const actors = new Map();
-  run(actors, new Map([["a", place("forge1", "desk-1")]]), 0.2);
+  run(actors, new Map([["a", place("smith-1:a", "desk-1")]]), 0.2);
   assert.equal(startErrand(actors, "a", "ghost"), false);
   assert.equal(startErrand(actors, "ghost", "a"), false);
   stepActors(actors, new Map(), 0.05, { layout: LAYOUT });
@@ -99,7 +101,7 @@ test("an errand to someone not in the hall does nothing; departed agents are dro
 
 test("a click makes an agent face the viewer for a moment", () => {
   const actors = new Map();
-  const pl = new Map([["a", place("forge1", "desk-1")]]);
+  const pl = new Map([["a", place("smith-1:a", "desk-1")]]);
   run(actors, pl, 0.2);
   assert.equal(lookAtViewer(actors, "a", 1), true);
   assert.equal(poseOf(actors.get("a")).dir, "d");
@@ -111,14 +113,15 @@ test("a click makes an agent face the viewer for a moment", () => {
 test("a broadcast: the coordinator walks to the busiest other room, anyone else walks to the coordinator", () => {
   const actors = new Map();
   const pl = new Map([
-    ["coordinator", place("keep", "keep-1")], ["a", place("forge1", "desk-1")], ["b", place("forge1", "desk-2")], ["r", place("archive", "archive-1")],
+    ["coordinator", place("keep", "keep-1")], ["a", place("smith-1:a", "desk-1")], ["b", place("smith-2:b", "desk-1")], ["r", place("study-reader:r", "study-1")],
   ]);
   run(actors, pl, 0.2);
   assert.equal(startErrand(actors, "coordinator", "all"), true);
   const c = actors.get("coordinator");
   let spot = null;
   run(actors, pl, 40, 0.05, () => { if (!spot && c.errand?.phase === "talk") spot = [c.card, c.col, c.row]; });
-  assert.deepEqual(spot, ["forge1", ...at("forge1", "enter")], "stood inside the Forge door");
+  assert.ok(spot && spot[0].startsWith("smith-"), "stood inside a Forge door");
+  assert.deepEqual(spot.slice(1), at(spot[0], "enter"));
   assert.equal(startErrand(actors, "r", "all"), true);
   const r = actors.get("r");
   let to = null;
@@ -127,9 +130,9 @@ test("a broadcast: the coordinator walks to the busiest other room, anyone else 
 });
 
 test("sprite boxes (the click targets) of agents on different slots never cover another agent's middle", () => {
-  for (const card of ["keep", "summons", "archive", "council", "forge1", "watch", "pods", "hearth"]) {
+  for (const card of ["keep", "council", "hearth"]) {
     const spots = Object.entries(roomData(card).slots).filter(([, v]) => v[3] === "seat" || v[3] === "stand")
-      .map(([k, [c, r, , kind]]) => ({ k, ...tileCenter(c, r), seated: kind === "seat" }));
+      .map(([k, [c, r, , kind, nx = 0, ny = 0]]) => { const t = tileCenter(c, r); return { k, x: t.x + nx, y: t.y + ny, seated: kind === "seat" }; });
     for (const p of spots) for (const q of spots) {
       if (p === q) continue;
       const b = spriteRect(q.x, q.y, q.seated);
@@ -137,4 +140,14 @@ test("sprite boxes (the click targets) of agents on different slots never cover 
       assert.ok(!(p.x > b.x && p.x < b.x + b.w && my > b.y && my < b.y + b.h), `${card}: ${p.k} inside ${q.k}`);
     }
   }
+});
+
+test("out of quota: the agent walks to its cottage and lies down asleep", () => {
+  const actors = new Map();
+  run(actors, new Map([["z", place("smith-1:a", "desk-1")]]), 0.1);
+  const pl = new Map([["z", place("cottage:z", "bed-1", "sleep")]]);
+  run(actors, pl, 40);
+  const a = actors.get("z");
+  assert.deepEqual([a.card, a.col, a.row, a.state], ["cottage:z", ...at("cottage:z", "bed-1"), "sleep"]);
+  assert.deepEqual(poseOf(a), { dir: "d", frame: 0, sleep: true });
 });

@@ -139,3 +139,8 @@ Found a bug, have a mod idea, or want to share your Herdr setup?
 ## 📄 License
 
 [Apache-2.0](LICENSE), the same as Herdr.
+
+## 🙏 Credits
+
+- The F1 car on the wall of Quest Forge room 6 is pixel art by **pixelyourcar**, used with the artist's permission. See [`swarm/mod/CREDITS.md`](swarm/mod/CREDITS.md).
+- The Hall's agent motion is a port of the [Pixel Agents](https://github.com/pablodelucca/pixel-agents) character engine (MIT).

@@ -507,8 +507,9 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     assert.ok(renderedIds.has("bay-w1"));
     assert.ok(renderedIds.has("swarm-filter-bar"));
     assert.ok(renderedIds.has("swarm-composer"));
-    assert.ok(renderedIds.has("hall-card-keep") && renderedIds.has("hall-card-forge1"), "Keep and the Forge row are built");
-    assert.ok(renderedIds.has("hall-bar") && renderedIds.has("plan-popover") && renderedIds.has("empty-bay-spawn"));
+    assert.ok(renderedIds.has("hall-card-keep") && [...renderedIds].some((id) => /^hall-card-smith-\d:/.test(id)), "Keep and a Forge room are built");
+    assert.ok(renderedIds.has("screen-keep") && renderedIds.has("hall-gate"), "the Keep monitor and the street gate are drawn");
+    assert.ok(renderedIds.has("hall-bar") && renderedIds.has("plan-popover") && renderedIds.has("hall-spawn"), "+ Spawn sits in the bar (every smith has its own room)");
 
     // The walk timer places the team; a worker who joins later walks in along the street and is drawn there.
     view.widthPt = 650;
@@ -531,7 +532,8 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     assert.equal(timers.after.calls.length, before + 1, "a step arms exactly the next one");
     renderedIds.clear();
     view.render(cx);
-    assert.ok(renderedIds.has("hall-card-archive") && renderedIds.has("spr-rev") && renderedIds.has("bay-rev") && renderedIds.has("street-lane"));
+    assert.ok(renderedIds.has("hall-card-study-reviewer:rev") && renderedIds.has("spr-rev") && renderedIds.has("bay-rev"), "a reviewer gets its own study");
+    assert.equal(view.summon?.name, "rev", "the Keep plays its summon for the newcomer");
 
     // Plan tab: the goal's .md file is read on the poll and shown as markdown
     globalThis.__testPlanText = "# Plan\n\n- step one";

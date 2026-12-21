@@ -2,7 +2,8 @@
 // office/engine/characters.ts (walk / type / sit with 4-connected BFS), spread over many room cards.
 // Inside a card an agent walks tile by tile; between cards it walks out of its door, along the streets
 // (hall.js routeBetween, recomputed every frame from the current layout) and in by the other door.
-// Pure, so it is testable without a GUI. Card positions are art px (16 per tile); street positions are hall art px.
+// Pure, so it is testable without a GUI. Card positions are art px on the room's own tile grid (16 per tile, drawn from
+// the room's ox, oy: hall.js tileXY); street positions are hall art px.
 import { TILE, findPath, isWalkable, slotOf, routeBetween, pointAlong } from "./hall.js";
 
 // Constants from pixel-agents constants.ts. Walk speed is 48 px/s on 16 px tiles = 3 tiles/s.
@@ -30,7 +31,7 @@ function dirBetween(fc, fr, tc, tr) {
   return tr > fr ? "d" : "u";
 }
 
-const stateFor = (mode) => (mode === "type" ? "type" : mode === "sit" ? "sit" : "idle");
+const stateFor = (mode) => (mode === "type" ? "type" : mode === "sit" ? "sit" : mode === "sleep" ? "sleep" : "idle");
 export const isSeated = (a) => a.state === "type" || a.state === "sit";
 
 function createActor(name, p, walkIn) {
@@ -39,7 +40,7 @@ function createActor(name, p, walkIn) {
     dir: p.dir || "d", state: stateFor(p.mode), path: [], moveProgress: 0, frame: 0, frameTimer: 0,
     street: null, sx: 0, sy: 0, errand: null, faceTimer: 0, faceDir: null, faceTarget: null,
   };
-  // Agents that join later walk in from the top of the lane instead of appearing at their desk.
+  // Agents that join later walk in at the gate instead of appearing at their desk.
   if (walkIn) { a.card = null; a.street = { from: null, to: p.card, d: 0 }; a.state = "walk"; }
   return a;
 }
@@ -207,15 +208,20 @@ const sig = (a) => `${a.card}|${a.state}|${a.dir}|${a.frame}|${a.x.toFixed(1)}|$
 
 /**
  * actors: Map name -> actor. placements: Map name -> { card, col, row, dir, mode, char } (hall.js assignRooms).
- * opts.layout: the hall layout (streets). opts.walkIn: new agents walk in from the street (false on first sight).
- * Returns true when anything an observer can see changed.
- * @param {{ layout?: any, walkIn?: boolean }} [opts]
+ * opts.layout: the hall layout (streets). opts.walkIn: new agents walk in from the gate (false on first sight), and
+ * opts.onJoin(name) is told about each of them (the Keep plays its summon). Returns true when anything an observer can
+ * see changed.
+ * @param {{ layout?: any, walkIn?: boolean, onJoin?: (name: string) => void }} [opts]
  */
 export function stepActors(actors, placements, dt, opts = {}) {
   let changed = false;
   for (const [name, p] of placements) {
     let a = actors.get(name);
-    if (!a) { a = createActor(name, p, Boolean(opts.walkIn && opts.layout)); actors.set(name, a); changed = true; }
+    if (!a) {
+      const walkIn = Boolean(opts.walkIn && opts.layout);
+      a = createActor(name, p, walkIn); actors.set(name, a); changed = true;
+      if (walkIn) opts.onJoin?.(name);
+    }
     const before = sig(a);
     updateActor(a, p, dt, opts.layout, actors);
     if (sig(a) !== before) changed = true;
@@ -224,9 +230,10 @@ export function stepActors(actors, placements, dt, opts = {}) {
   return changed;
 }
 
-/** Which sheet frame and direction to draw: PA's walk [0,1,2,1], type [3,4], seated 7, standing 1. */
+/** Which sheet frame and direction to draw: PA's walk [0,1,2,1], type [3,4], seated 7, standing 1; asleep lies in bed. */
 export function poseOf(a) {
   if (a.state === "walk") return { dir: a.dir, frame: WALK_FRAMES[a.frame % 4] };
+  if (a.state === "sleep") return { dir: "d", frame: 0, sleep: true };
   // Not walking: a click turns the agent to the viewer; a visitor makes the listener look at them.
   const face = a.faceTimer > 0 ? a.faceDir : (a.errand ? null : a.faceTarget?.dir || null);
   if (face && a.state === "idle") return { dir: face, frame: STAND_FRAME };
@@ -244,3 +251,5 @@ export const spriteRect = (x, y, seated) => ({ x: x - TILE / 2, y: y + (seated ?
 
 /** App-relative image path of a sliced frame (see scripts/slice-sprites.mjs). */
 export const spritePath = (char, dir, frame) => `mods/swarm/assets/sprites/c${char}-${dir}-${frame}.png`;
+/** The sleeper: the front frame turned on its side with closed eyes, 32 x 16 (design/hall-rooms/sleep-sprites.py). */
+export const sleepPath = (char) => `mods/swarm/assets/sprites/c${char}-sleep.png`;

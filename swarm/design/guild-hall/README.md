@@ -1,5 +1,8 @@
 # Guild hall floorplan
 
+> Superseded (Dec 21): the Hall now draws the approved rooms in `design/hall-rooms/` (generated into `design/guild-hall-bento/` by `scripts/gen-hall-rooms.mjs`). The Summons room is removed; the Keep plays the summon. This folder is kept for history and is not read by the mod.
+
+
 44 x 28 tiles, 16 art px per tile (704 x 448), lofi dusk, built from the user's Obsidian Pixel Agents assets with the baked dusk light.
 Source of truth: `layout.json` (Pixel Agents layout format, `"dusk": true`). Rebuild: `node scripts/gen-guild-layout.mjs`, export with `scripts/export-pa-office.mts` (ASSETS=<plugin assets>, DUSK=1, CHARS=none), then `gen-guild-slots.mjs`.
 

@@ -1,5 +1,6 @@
 // Guild hall: slots.json, overlay PNGs and README.md from the exporter output.
-// Usage (from a dir that has pngjs, e.g. /tmp/pa-export): node gen-guild-slots.mjs <exported-dir> <design/guild-hall dir>
+// Superseded (Dec 21) by gen-hall-rooms.mjs: this builds the old single-room design/guild-hall, which the mod no longer reads
+// (it still has the Summons room, removed from the Hall). Usage (from a dir that has pngjs, e.g. /tmp/pa-export): node gen-guild-slots.mjs <exported-dir> <design/guild-hall dir>
 import fs from "node:fs";
 import { PNG } from "pngjs";
 const [, , expDir, outDir] = process.argv;
