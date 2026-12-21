@@ -28,11 +28,11 @@ grep -h ' stall \| error:' ~/.config/herdr-app/data/devlog/*.log | sort
 
 A line is `ISO-time mod event {json}`. Events:
 
-- `init`: the mod loaded (with a `build` marker; a second `init` without a restart means a reload).
+- `init`: the mod loaded, with `{loaded: <time the module was loaded>}`. A new `loaded` value without a Herdr restart means a reload.
 - `stall`: ticks of a 2 s timer arrived more than 3x late, so Herdr or the mod was frozen for `gapMs`.
   Compare the time with `watcher.log`.
 - `error:<where>`: a caught error with its message and first stack lines.
-- `dropped`: lines lost because more than 200 piled up between flushes.
+- `dropped`: lines lost because more than 200 lines (or 64 KB) piled up between flushes, or a write failed.
 
 Lines are buffered and written at most every 10 s, so the last seconds before a hard hang can be missing.
 
@@ -44,7 +44,7 @@ const log = devlog("my-mod");            // module scope is fine: no host call u
 log("init", { build: BUILD });
 log.error("refresh", err);               // in catch blocks
 log.watchGaps(cx);                       // once, in init(): one cx.timer.every(2000)
-async close() { await log.flush(); }     // optional
+async close() { await log.flush(true); }  // optional; plain flush() is rate limited to once per 10 s
 ```
 
 Never throws. `devlog/devlog.js` is the source of truth; every mod folder keeps a copy

@@ -279,7 +279,7 @@ export default class SessionsSidebar extends View {
   close() {
     this.closed = true;
     log("close");
-    void log.flush();
+    void log.flush(true);
     try { this.folderWatch?.cancel(); } catch {}
     if (this.peekOverlay) {
       try { closeOverlay(this.peekOverlay); } catch {}

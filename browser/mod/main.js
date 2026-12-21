@@ -779,7 +779,7 @@ export default class Browser extends View {
   async close() {
     this.closed = true;
     log("close");
-    void log.flush();
+    void log.flush(true);
     if (this.nsock) { this.nraw({ op: "quit" }); await this.nq; this.nend?.(); }
   }
 

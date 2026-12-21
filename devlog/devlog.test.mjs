@@ -38,7 +38,7 @@ test("off without the flag file: no write, one read", async () => {
   const files = new Map();
   const { devlog, calls } = await load(files, { flag: false });
   const log = devlog("m");
-  log("a"); log.error("x", new Error("boom")); await tick(); log("b"); await log.flush();
+  log("a"); log.error("x", new Error("boom")); await tick(); log("b"); await log.flush(true);
   assert.equal(calls.read, 1);
   assert.equal(calls.write, 0);
 });
@@ -52,7 +52,7 @@ test("on: buffers, flushes in one write, formats lines, never throws", async () 
   const circular = {}; circular.me = circular;
   log("c", circular);
   assert.equal(calls.write, 0, "no write before flush");
-  await log.flush();
+  await log.flush(true);
   assert.equal(calls.write, 1);
   const text = files.get("/h/data/devlog/m.log");
   const rows = text.trim().split("\n");
@@ -67,7 +67,7 @@ test("buffer cap drops oldest and counts", async () => {
   const log = devlog("m");
   log("first"); await tick();
   for (let i = 0; i < 250; i++) log("e" + i);
-  await log.flush();
+  await log.flush(true);
   const rows = files.get("/h/data/devlog/m.log").trim().split("\n");
   assert.match(rows[0], / dropped \{"lines":\d+\}/);
   assert.equal(rows.length, 201);
@@ -79,9 +79,9 @@ test("rotates near 900 KB into .1", async () => {
   const { devlog } = await load(files);
   const log = devlog("m");
   log("a"); await tick(); log("b");
-  await log.flush();
-  assert.equal(files.get("/h/data/devlog/m.log.1").length, 899_991);
-  assert.match(files.get("/h/data/devlog/m.log"), / m a/);
+  await log.flush(true);
+  assert.match(files.get("/h/data/devlog/m.log.1"), / m b$/m);
+  assert.equal(files.get("/h/data/devlog/m.log"), "");
 });
 
 test("watchGaps registers one timer and logs a stall", async () => {
@@ -94,7 +94,7 @@ test("watchGaps registers one timer and logs a stall", async () => {
   assert.equal(n, 1);
   await new Promise((r) => setTimeout(r, 90));
   fn();
-  await log.flush();
+  await log.flush(true);
   assert.match(files.get("/h/data/devlog/m.log"), / m stall \{"gapMs":\d+,"expectedMs":20\}/);
 });
 
@@ -108,6 +108,64 @@ test("flush right after the first log waits for the flag read", async () => {
   const { devlog } = await load(files);
   const log = devlog("m");
   log("early");
-  await log.flush();
+  await log.flush(true);
   assert.match(files.get("/h/data/devlog/m.log"), / m early/);
+});
+
+test("plain flush is rate limited to one write per 10 s; forced flush is not", async () => {
+  const files = new Map();
+  const { devlog, calls } = await load(files);
+  const log = devlog("m");
+  log("a"); await tick();
+  await log.flush(true);
+  const w = calls.write;
+  log("b"); await log.flush(); await log.flush();
+  assert.equal(calls.write, w, "error storm: no extra write inside 10 s");
+  await log.flush(true);
+  assert.match(files.get("/h/data/devlog/m.log"), / m b/);
+});
+
+test("buffer is capped by bytes, not characters", async () => {
+  const files = new Map();
+  const { devlog } = await load(files);
+  const log = devlog("m");
+  log("a"); await tick();
+  for (let i = 0; i < 60; i++) log("big", "é".repeat(1500)); // about 3 KB each: 180 KB of bytes
+  await log.flush(true);
+  const text = files.get("/h/data/devlog/m.log");
+  assert.ok(new TextEncoder().encode(text).length < 80_000);
+  assert.match(text, / dropped \{"lines":\d+\}/);
+});
+
+test("a failed write is counted in dropped and reported on the next line", async () => {
+  const files = new Map();
+  const { devlog } = await load(files);
+  const log = devlog("m");
+  log("a"); await tick();
+  const set = files.set.bind(files);
+  files.set = () => { throw new Error("disk"); };
+  log("lost1"); log("lost2");
+  await log.flush(true);
+  files.set = set;
+  log("after");
+  await log.flush(true);
+  const text = files.get("/h/data/devlog/m.log");
+  assert.match(text, / dropped \{"lines":3\}/); // a, lost1, lost2
+  assert.ok(!text.includes("lost1"));
+});
+
+test("rotation happens after the main write: no line in both files", async () => {
+  const files = new Map([["/h/data/devlog/m.log", "x".repeat(899_990) + "\n"]]);
+  const { devlog } = await load(files);
+  const log = devlog("m");
+  log("a"); await tick();
+  await log.flush(true);
+  const rotated = files.get("/h/data/devlog/m.log.1");
+  assert.match(rotated, / m a/);
+  assert.equal(files.get("/h/data/devlog/m.log"), "");
+  // multi-byte content counts by bytes
+  const f2 = new Map([["/h/data/devlog/m.log", "é".repeat(450_000)]]);
+  const l2 = (await load(f2)).devlog("m");
+  l2("b"); await tick(); await l2.flush(true);
+  assert.ok(f2.has("/h/data/devlog/m.log.1"));
 });

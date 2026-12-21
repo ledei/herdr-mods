@@ -423,7 +423,7 @@ export default class IosSim extends View {
   // One direct write: the runtime cancels cleanup after 250 ms, before a queued write may run.
   async close() {
     log("close");
-    void log.flush();
+    void log.flush(true);
     const bye = JSON.stringify({ op: "hide", tag: this.tag }) + "\n" + JSON.stringify({ op: "quit" }) + "\n";
     await this.sock?.write(bye).catch(() => {});
   }

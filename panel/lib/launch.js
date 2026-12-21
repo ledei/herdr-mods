@@ -12,7 +12,7 @@ export const launcher = (id, label) => class extends View {
     if (checking()) return;
     const log = devlog(`panel-${id}`);
     log("toggle");
-    void log.flush();
+    void log.flush(true);
     const tree = layout(), cmds = toggle(tree, id);
     if (cmds) for (const [name, args] of withSizes(tree, cmds, shared("panel.sizes") ?? {}).cmds) run(name, args);
     else notify({ title: `${label}: not in this layout`, body: "Run herdr-mods' ./install.sh again to add the side panel to your layout.", level: "warning" });

@@ -131,7 +131,7 @@ export default class PrsPanel extends View {
   close() {
     this.closed = true;
     log("close");
-    void log.flush();
+    void log.flush(true);
     try { this.folderWatch?.cancel(); } catch {}
     for (const st of [
       this.linkInput,
