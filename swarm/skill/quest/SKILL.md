@@ -58,7 +58,7 @@ The person writes loosely. Say the goal back in one line (post it, or put it in 
 
 The approval posts `@coordinator`. From that post until you call `swarm_report`, **ask the person nothing.** Decide, and keep going.
 
-1. Spawn writers (`swarm_add`, `workspace: "worktree"`) and one verifier per step on a different provider or model (`workspace: "reviewer"`). Pass explicit ownership (the step's `owns`), forbidden paths, the log path (`logs/<name>.log`), and the step's `done` check in `brief`, and a short step title in `task` (unless `swarm_plan` `tasks` already names the worker). Respect the plan's `after` order.
+1. Spawn writers (`swarm_add`, `workspace: "worktree"`) and one verifier per step on a different provider or model (`workspace: "reviewer"`). Pass explicit ownership (the step's `owns`), forbidden paths, the log path (`logs/<name>.log`), and the step's `done` check in `brief`, and the step it does in `step` (its number or name; the Quest panel lists the plan file's steps and ticks each from its workers, and a worker with no step, such as a fix round, shows as fix work). Respect the plan's `after` order.
    - Omit `provider` (or pass `"auto"`) to pick from installed providers, or pin one.
    - Cap concurrent workers at `<= 5` (`memory_pressure` guard blocks spawning below 25% free RAM unless overridden).
    - For heavy Gemini-only fan-out in one worktree, spawn one `agy` worker with `nested_swarm: true`.

@@ -10,7 +10,7 @@ import {
   notify, openOverlay, readTextFile, run, setShared, shared, spaces, terminals, theme, watchFolder, window, writeTextFile,
 } from "herdr";
 import {
-  STAGE_W, STAGE_H, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, nextQuestMap, providerMeta, questSummary,
+  STAGE_W, STAGE_H, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, nextQuestMap, providerMeta, questSummary, wrapUpLines,
 } from "./view-state.js";
 import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, roomOf, roomData, cardTitle, ownerOf, tileXY, summonAt, wakesAt, SUMMON_SEC, TILE, HEAD_PT, BAR_PT } from "./hall.js";
 import { stepActors, poseOf, spritePath, sleepPath, spriteRect, startErrand, sayAtDesk, errandBlocked, lookAtViewer, isSeated, CHAR_ZY_OFFSET } from "./motion.js";
@@ -1674,25 +1674,21 @@ export default class SwarmStudio extends View {
             .when(Boolean(deny), (e2) => e2.child(btn("ans-deny", "Deny", p.fg, false, send(deny))))
             .child(btn("ans-allow", "Allow", p.fg, true, send(session ? allowSession : (allowOnce || allowSession))))))));
     }
-    // Everyone is done: list what is left and stop them all in one click (the swarm refuses if work is unmerged).
-    const crew = st.allNodes.filter((n) => !n.isCoordinator);
-    if (crew.length && crew.every((n) => n.status === "done") && !st.readOnly) {
-      const lines = crew.map((n) => {
-        const l = n.landing;
-        const state = !l ? "no worktree" : l.dirty ? "uncommitted changes" : l.ahead > 0 && !l.merged ? `${l.ahead} unmerged commit${l.ahead === 1 ? "" : "s"}` : "merged";
-        return { n, state, ok: !l || (!l.dirty && (l.ahead === 0 || l.merged)) };
-      });
+    // Everyone is done: list who is still alive or holds unmerged work, and stop them all in one click (the swarm
+    // refuses if work is unmerged). Hidden once everyone is stopped with nothing left.
+    const lines = wrapUpLines(this.snapshot?.selected, st.workers);
+    if (lines) {
       const clean = lines.every((x) => x.ok);
       cards.push(div().id("wrap-up").w_full().flex_none().px(10).pt(6).child(
         v_flex().w_full().px(10).py(8).gap(6).rounded(12).bg(p.card).border_1().border_color(hexAlpha("#34d399", 0.4)).shadow_sm()
           .child(h_flex().gap(7).items_center()
             .child(div().text_size(12.5).font_semibold().text_color(p.fg).child("Everyone is done"))
             .child(div().flex_1().text_size(11.5).text_color(p.dim).child(clean ? "All work is merged" : "Some work is not merged yet")))
-          .children(lines.map(({ n, state, ok }) => h_flex().gap(7).items_center()
+          .children(lines.map((n) => h_flex().gap(7).items_center()
             .child(image(`mods/swarm/assets/icons/${n.providerMeta.id}.svg`).size(13).flex_none())
             .child(div().text_size(11.5).text_color(p.fg).child(n.displayName))
             .child(div().flex_1())
-            .child(div().text_size(11.5).text_color(ok ? "#34d399" : "#fbbf24").child(state))))
+            .child(div().text_size(11.5).text_color(n.ok ? "#34d399" : "#fbbf24").child(n.state))))
           .child(h_flex().gap(6).justify_end()
             .child(this.pill("wrapup-stop", clean ? "Stop everyone and clean up" : "Stop everyone", true, p,
               (cx) => this.runSwarmCall("swarm_kill", { swarm_id: st.swarmId, name: "all" }, "Wrap up", cx, () => notify({ title: "Quest wrapped up", level: "success" })), { color: "#34d399" })))));

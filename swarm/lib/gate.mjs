@@ -39,6 +39,28 @@ export function parseSteps(text) {
   return steps;
 }
 
+// A step's short name: its title up to the first colon ("gate-core: the stage…" → "gate-core").
+export const stepName = (s) => String(s.title ?? '').split(':')[0].trim() || `Step ${s.id}`;
+
+// The plan step a worker does: its explicit `step` (number or name), else the first "STEP N" / "Step N" in its brief
+// (case kept, so a fix brief's "see step 9" is no claim), else the first "(name)" naming a step. Null when none.
+export function stepFor(steps, { step, brief } = {}) {
+  const byId = (n) => steps.find((s) => s.id === String(n)) ?? null;
+  const byName = (n) => steps.find((s) => stepName(s).toLowerCase() === String(n).trim().toLowerCase()) ?? null;
+  if (step != null && String(step).trim()) {
+    const v = String(step).trim().replace(/^step\s*/i, '');
+    return byId(v) ?? byName(v);
+  }
+  const text = String(brief ?? '');
+  const num = /\b(?:STEP|Step) (\d+)\b/.exec(text);
+  if (num) return byId(num[1]);
+  for (const m of text.matchAll(/\(([^()\s]+)\)/g)) {
+    const hit = byName(m[1]);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 // One spelling per path, so the overlap check compares places, not text: a glob owns the folder before its first
 // wildcard, ~/ is the home folder, an absolute path inside cwd becomes relative, macOS paths compare without case,
 // surrounding quotes are dropped. "" is the whole repo.

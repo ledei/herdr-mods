@@ -151,11 +151,14 @@ export function hasDonePost(posts, name) {
   return (Array.isArray(posts) ? posts : []).some((p) => p?.from === name && (p.kind === "done" || /^\s*VERIFIED\b/.test(p.text || "") || saysDone(p, name)));
 }
 
-/** A plain message that opens "@coordinator <name> done" / "DONE": workers briefed before kind="done" was required report this way. */
+/**
+ * A plain message that opens "@coordinator <name> done" / "DONE", or "@coordinator Step 3 done" / "STEP 4 (quest-log)
+ * finished": workers briefed before kind="done" was required report this way.
+ */
 function saysDone(p, name) {
   if (p.kind && p.kind !== "message") return false;
   const who = String(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`^\\s*(@[\\w-]+\\s+)*(${who}\\s+)?done\\b`, "i").test(p.text || "");
+  return new RegExp(`^\\s*(@[\\w-]+\\s+)*(${who}\\s+)?(step\\s*\\d+\\s*(\\([^)]*\\)\\s*)?)?(done|finished)\\b`, "i").test(p.text || "");
 }
 
 /** A worker whose latest post is kind "done" and who is idle again has finished: the Hearth, not the desk. */
@@ -328,7 +331,10 @@ export function deriveProgress(selected, workerNodes = []) {
     && posts.some((p) => p?.from === name && p.kind === "review");
   const finished = (name) => hasDonePost(posts, name) || Boolean(proofOf(posts, name)?.merged);
   let steps;
-  if (tasks.length) {
+  let extra;
+  const planSteps = Array.isArray(selected?.planSteps) ? selected.planSteps : [];
+  if (planSteps.length) ({ steps, extra } = planStepProgress(selected, planSteps));
+  else if (tasks.length) {
     steps = tasks.map((t, i) => {
       if (typeof t === "string") {
         return { id: `step-${i}`, title: t, owner: null, status: "pending" };
@@ -371,7 +377,72 @@ export function deriveProgress(selected, workerNodes = []) {
   const doneCount = steps.filter((s) => s.status === "done").length;
   const workingCount = steps.filter((s) => s.status === "working").length;
   const pct = totalCount === 0 ? 0 : Math.round(((doneCount + workingCount * 0.35) / totalCount) * 100);
-  return { steps, doneCount, totalCount, workingCount, pct: Math.min(100, pct) };
+  return { steps, doneCount, totalCount, workingCount, pct: Math.min(100, pct), ...(extra ? { extra } : {}) };
+}
+
+/**
+ * The plan file's steps (`selected.planSteps`, each with the workers doing it), their status from those workers' raw
+ * member records: blocked while one is blocked, working while one works, done once one posted done or merged proof
+ * (`via: "review"` when only a reviewer's review posts finish it). Workers with no step are `extra` (fix work), not steps.
+ */
+function planStepProgress(selected, planSteps) {
+  const members = selected?.members && typeof selected.members === "object" ? selected.members : {};
+  const posts = [...(Array.isArray(selected?.earlierPosts) ? selected.earlierPosts : []), ...(Array.isArray(selected?.posts) ? selected.posts : [])];
+  const stateOf = (name) => {
+    const m = members[name];
+    if (!m) return null;
+    const live = isGone(m) ? "gone" : normalizeStatus(m);
+    const done = hasDonePost(posts, name) || Boolean(proofOf(posts, name)?.merged);
+    const reviewed = !done && /^(reviewer|verifier)$/i.test(String(m.role || "")) && live !== "working" && posts.some((p) => p?.from === name && p.kind === "review");
+    return {
+      blocked: live === "blocked" || live === "rate_limited",
+      working: live === "working" && !done,
+      done: done || reviewed,
+      viaReview: reviewed,
+    };
+  };
+  const steps = planSteps.map((s, i) => {
+    const workers = Array.isArray(s.workers) ? s.workers : [];
+    const states = workers.map(stateOf).filter(Boolean);
+    const status = states.some((x) => x.blocked) ? "blocked"
+      : states.some((x) => x.working) ? "working"
+        : states.some((x) => x.done) ? "done"
+          : "pending";
+    const via = status === "done" && states.filter((x) => x.done).every((x) => x.viaReview) ? "review" : null;
+    const owner = workers.find((w, j) => states[j]?.working) || workers[workers.length - 1] || null;
+    return { id: `step-${s.id ?? i + 1}`, title: s.title || `Step ${s.id ?? i + 1}`, owner, status, ...(via ? { via } : {}) };
+  });
+  const inStep = new Set(planSteps.flatMap((s) => (Array.isArray(s.workers) ? s.workers : [])));
+  const others = Object.keys(members).filter((n) => !inStep.has(n));
+  if (!others.length) return { steps };
+  const running = others.filter((n) => { const x = stateOf(n); return x && (x.working || x.blocked); }).length;
+  return { steps, extra: { label: beforeApprovalStage(selected?.plan) ? "Research" : "Fix work", total: others.length, running } };
+}
+
+const beforeApprovalStage = (plan) => ["summons", "archive", "council"].includes(plan?.stage);
+
+/**
+ * The "Everyone is done" card's rows, or null when the card should hide: only once every live crew member is done,
+ * and only while one is still alive or a worktree (a stopped member's too) holds uncommitted or unmerged work.
+ */
+export function wrapUpLines(selected, workerNodes = []) {
+  if (!selected || selected.readOnly) return null;
+  const members = selected.members && typeof selected.members === "object" ? selected.members : {};
+  const nodes = new Map(workerNodes.map((n) => [n.name, n]));
+  const lines = [];
+  for (const [name, m] of Object.entries(members)) {
+    if (!m) continue;
+    const gone = isGone(m);
+    const node = nodes.get(name);
+    if (!gone && node?.status !== "done") return null;
+    const l = m.landing || null;
+    const ok = !l || (!l.dirty && (l.ahead === 0 || l.merged));
+    if (gone && ok) continue;
+    const state = !l ? "no worktree" : l.dirty ? "uncommitted changes" : !ok ? `${l.ahead} unmerged commit${l.ahead === 1 ? "" : "s"}` : "merged";
+    const provider = node?.providerMeta || providerMeta(m.provider || "claude");
+    lines.push({ name, displayName: `@${name}`, providerMeta: provider, state, ok });
+  }
+  return lines.length ? lines : null;
 }
 
 /** The approval gate of a plan: { stage, council, awaiting }. No stage means a quest from before the gate (it runs as a forge). */
@@ -388,7 +459,7 @@ export function gateOf(plan) {
  */
 export function questSummary(selected, workerNodes = [], chatTerminals = []) {
   if (!selected?.swarmId || selected.readOnly) return null;
-  const { steps, doneCount, totalCount } = deriveProgress(selected, workerNodes);
+  const { steps, doneCount, totalCount, extra } = deriveProgress(selected, workerNodes);
   const coordTerm = selected.coordinatorTerminal || selected.plan?.coordinator?.terminal || null;
   // A plan waiting for the person shows in the pill even before it has steps.
   if (gateOf(selected.plan).awaiting) {
@@ -415,6 +486,8 @@ export function questSummary(selected, workerNodes = [], chatTerminals = []) {
     planDone,
     reviewPending: allShownDone && viaReview,
     complete: planDone && Boolean(coordTerminal) && chatTerminals.includes(coordTerminal),
+    ...(extra ? { extra } : {}),
+    ...(gateOf(selected.plan).stage === "keep" ? { keep: true } : {}),
   };
 }
 

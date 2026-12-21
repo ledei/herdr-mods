@@ -301,3 +301,33 @@ test("council: a plan awaiting approval shows in the coordinator chat with Appro
     assert.equal(globalThis.__exec.length, 2, "approve() itself refuses without canApprove");
   } finally { hooks.deregister(); }
 });
+
+test("plan steps: the extra fix-work line shows in the open list and is not counted in n of m", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    globalThis.__shared["swarm.quest"] = { [KEY]: { ...quest(["done", "working"]), extra: { total: 3, running: 2 } } };
+    let el = view.render(cx);
+    assert.match(textOf(el), /1\/2/);
+    assert.equal(byId(el, "qp-extra"), null, "closed pill has no extra line");
+    byId(el, "quest-pill").handlers.click({}, cx);
+    el = view.render(cx);
+    assert.match(textOf({ __node: byId(el, "qp-steps") }), /1 of 2 done/);
+    assert.equal(textOf({ __node: byId(el, "qp-extra") }), "Fix work: 2 running");
+    globalThis.__shared["swarm.quest"] = { [KEY]: { ...quest(["done", "working"]), extra: { total: 3, running: 0 } } };
+    assert.equal(textOf({ __node: byId(view.render(cx), "qp-extra") }), "Fix work done");
+  } finally { hooks.deregister(); }
+});
+
+test("Keep stage: the head says the quest waits for review, ongoing or complete", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    globalThis.__shared["swarm.quest"] = { [KEY]: { ...quest(["done", "done"]), planDone: false, complete: false, reviewPending: true, keep: true } };
+    let el = view.render(cx);
+    assert.match(textOf(el), /Waiting for your review \| Auth refactor \| 2\/2/);
+    assert.doesNotMatch(textOf(el), /Ongoing quest|Waiting for reviewer/);
+    globalThis.__shared["swarm.quest"] = { [KEY]: { ...quest(["done", "done"]), keep: true } };
+    el = view.render(cx);
+    assert.match(textOf(el), /Waiting for your review \| 2\/2 steps/);
+    assert.ok(byId(el, "qp-complete"), "the coordinator can still complete the quest");
+  } finally { hooks.deregister(); }
+});
