@@ -396,9 +396,11 @@ export default class SwarmStudio extends View {
     if (this.polling || checking()) return;
     const c = this.context();
     const key = `${c.terminal || ""}|${c.cwd || ""}`;
+    const prevKey = this.ctxKey;
     if (key !== this.ctxKey) {
+      if (prevKey) log("context", { from: prevKey, to: key });
       this.ctxKey = key;
-      this.selectedSwarmId = this.pinned?.key === key ? this.pinned.id : null;
+      this.selectedSwarmId = this.pinned?.key === key ? this.pinned.id : this.knownSwarmFor(c.terminal);
       this.filter = "all";
       this.focusedMember = null;
       this.confirmKill = null;
@@ -407,6 +409,30 @@ export default class SwarmStudio extends View {
     this.polling = true;
     this.lastRefreshAt = Date.now();
     const args = ["studio", this.selectedSwarmId || "-", c.cwd || "-", c.terminal || "-"];
+    try { this.spawnRefresh(cx, args); } catch (e) {
+      // spawn refused (render context): hand the change back to the tick.
+      this.polling = false;
+      this.ctxKey = prevKey;
+      throw e;
+    }
+  }
+
+  /** The Quest this chat coordinates, when the last snapshot's swarm list already says so. */
+  knownSwarmFor(terminal) {
+    const mine = String(terminal || "").split(",").filter(Boolean);
+    const hit = (this.snapshot?.swarms || []).find((s) => s.coordinatorTerminal && mine.includes(s.coordinatorTerminal));
+    return hit?.swarmId || null;
+  }
+
+  /** Render noticed another chat: one refresh per change (ctxKey and polling are set before the spawn). */
+  syncContext(cx) {
+    if (this.polling || checking()) return;
+    const c = this.context();
+    if (`${c.terminal || ""}|${c.cwd || ""}` === this.ctxKey) return;
+    try { this.refresh(cx); } catch (e) { log.error("context-refresh", e); }
+  }
+
+  spawnRefresh(cx, args) {
     cx.spawn(async (cx) => {
       try {
         const res = await exec(this.swarmBin(), args, { timeout: 8000 });
@@ -1401,7 +1427,8 @@ export default class SwarmStudio extends View {
             .child(this.pill("new-create", "Create Quest", true, p, (cx) => this.submitNewSwarm(cx), { color: "#34d399", small: true })))));
   }
 
-  render(_cx) {
+  render(cx) {
+    this.syncContext(cx);
     const t = theme();
     const p = this.palette(t);
     const st = buildStudioViewState(this.snapshot, this.uiOpts());
