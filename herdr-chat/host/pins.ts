@@ -4,7 +4,8 @@
 // "agent"`). Writes merge line by line against the rev the writer started
 // from (the agent must name it: a rev no longer kept is refused), so neither side
 // loses a line; the agent's writes wait while the person types. The agent sees the
-// store as a <chat-poster> tail on its next prompt, signed with a key it never sees.
+// store as a <chat-poster> tail on its next prompt, signed with the chat's key. The key is not sent to the agent,
+// but sits in the pins file, readable by the same OS user (protocol.md).
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { atomicWrite } from "./registry.ts";
@@ -139,9 +140,9 @@ export function posterTail(v: PinView, bin: string, key: string, before: string)
   return `<chat-poster rev="${v.rev}" sig="${sign(key, v.rev, body, before)}">\n${body}\n</chat-poster>`;
 }
 
-/** The tail's signature: over its rev, exact body and the message before it, with the chat's key, which never leaves the host. */
+/** The tail's signature: over its rev, exact body and the message before it, with the chat's key, never sent to the agent (it is in the pins file). */
 function sign(key: string, rev: number | string, body: string, before: string): string {
-  return createHmac("sha256", key).update(JSON.stringify([String(rev), body, before.replace(/\s+$/, "")])).digest("hex").slice(0, 32);
+  return createHmac("sha256", key).update(JSON.stringify([String(rev), body, before.trimEnd()])).digest("hex").slice(0, 32);
 }
 
 const TAIL = /^<chat-poster rev="(\d+)" sig="([0-9a-f]{32})">\n([\s\S]*)\n<\/chat-poster>\s*$/;
@@ -149,15 +150,16 @@ const TAIL = /^<chat-poster rev="(\d+)" sig="([0-9a-f]{32})">\n([\s\S]*)\n<\/cha
 /**
  * A user message without the tail this chat's host added (what the person sees). Only one
  * block goes: the last one, running to the very end, whose signature matches its exact text.
- * The agent never has the key, so nothing it or a message writes can hide other text from the
- * person, and a real tail signed for one message doesn't verify after another.
+ * The key is not sent to the agent, so nothing it or a message writes can hide other text from
+ * the person, and a real tail signed for one message doesn't verify after another. (It is in the
+ * pins file, which the same OS user can read: protocol.md.)
  */
 export function stripPosterTail(text: string, key: string | null): string {
   if (!key) return text;
   const at = text.lastIndexOf("<chat-poster rev=\"");
   const m = at < 0 ? null : TAIL.exec(text.slice(at));
   if (!m) return text;
-  const before = text.slice(0, at).replace(/\s+$/, "");
+  const before = text.slice(0, at).trimEnd(); // not /\s+$/: quadratic on a long run of spaces
   const want = Buffer.from(sign(key, m[1]!, m[3]!, before)), got = Buffer.from(m[2]!);
   return want.length === got.length && timingSafeEqual(want, got) ? before : text;
 }

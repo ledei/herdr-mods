@@ -51,7 +51,10 @@ const CLEAR_MS = () => num(process.env.HERDR_CHAT_CLAUDE_CLEAR_MS, 15_000);
 /** A model without its context suffix: `opus[1m]` → `opus`, `claude-opus-5-5[1m]` → `claude-opus-5-5`. */
 const withoutContext = (model: string) => model.replace(/\[[^\]]+\]$/, "");
 /** A supportedModels entry's name as the chip and picker show it: "Sonnet 5.5 (recommended)" → "Sonnet 5.5". */
-const displayName = (m: Rec) => String(m.displayName ?? m.value).replace(/\s*\(recommended\)\s*$/i, "");
+const displayName = (m: Rec) => {
+  const s = String(m.displayName ?? m.value), at = /\(recommended\)\s*$/i.exec(s)?.index; // no leading \s*: quadratic on spaces
+  return at === undefined ? s : s.slice(0, at).trimEnd();
+};
 /** Claude Code's alias that runs Opus in plan mode and Sonnet otherwise (supportedModels may not list it). */
 const OPUSPLAN = "opusplan";
 

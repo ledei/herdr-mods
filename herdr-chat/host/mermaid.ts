@@ -99,8 +99,9 @@ export function flattenSvg(svg: string, bg: string): string {
   const vars = new Map<string, string>();
   const collect = (decls: string) => {
     for (const d of decls.split(";")) {
-      const m = /^\s*(--[\w-]+)\s*:\s*([\s\S]+?)\s*$/.exec(d);
-      if (m) vars.set(m[1]!, m[2]!);
+      const i = d.indexOf(":"); // not a regex: `\s*$` after a lazy value was quadratic on a long run of spaces
+      const name = d.slice(0, i).trim(), value = d.slice(i + 1).trim();
+      if (i > 0 && /^--[\w-]+$/.test(name) && value) vars.set(name, value);
     }
   };
   const root = /<svg\b[^>]*>/.exec(svg);
