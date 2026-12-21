@@ -99,9 +99,10 @@ export default class QuestPill extends View {
   }
 
   // Herdr draws the frame of a floating mod (background, border, radius, padding), so the row is content only.
-  // The frame pads 6 px around it, so the Complete button (radius 6) sits concentric with the frame (about 12).
+  // Measured on the live frame: about 5 px above and below and none at the sides. The row pads 5 px on the right so
+  // the Complete button (radius 6) has an even 5 px gap on three sides, and 10 px on the left for the text.
   shell() {
-    return h_flex().h(26).pl(8).pr(0).gap(10).items_center().max_w(MAX_W);
+    return h_flex().h(26).pl(10).pr(5).gap(10).items_center().max_w(MAX_W);
   }
 
   render(_cx) {

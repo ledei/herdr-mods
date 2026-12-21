@@ -82,6 +82,15 @@ export const STUDIO_BAYS = {
   ],
 };
 
+/** The plan's markdown file: `plan.planFile`, else the first absolute or `~/` .md path in the goal. Null when none. */
+export function planFileOf(plan) {
+  for (const t of [plan?.planFile, plan?.goal?.line, plan?.goal?.title]) {
+    const m = typeof t === "string" && t.match(/(?:^|[\s("'`])((?:~|)\/[^\s"'`)\]]*\.md)(?![\w/])/);
+    if (m) return m[1];
+  }
+  return null;
+}
+
 export function providerMeta(id) {
   return PROVIDERS[id] ?? { id: id || "claude", label: id || "Agent", short: (id || "A")[0].toUpperCase(), color: "#a1a1aa" };
 }
@@ -205,7 +214,6 @@ export function assignBays(selected) {
     chatId: null,
     workspace: "inherit",
     bay: STUDIO_BAYS.coordinator,
-    graphPos: { x: 86, y: 148 },
     bubble: coordStatus === "working" ? "coordinating" : "ready",
     rateLimit: null,
   };
@@ -245,9 +253,6 @@ export function assignBays(selected) {
     const hit = placed.find((p) => p.worker.name === w.name);
     const base = w.gone ? "done" : normalizeStatus(w);
     const st = base === "waiting" && postedDone(selected?.posts, w.name) ? "done" : base;
-    const angle = totalWorkers <= 1 ? 0 : -0.78 + (1.56 * idx) / Math.max(1, totalWorkers - 1);
-    const gx = Math.round(256 + Math.cos(angle) * 140);
-    const gy = Math.round(148 + Math.sin(angle) * 96);
     const bubble = st === "rate_limited"
       ? "quota hit"
       : st === "working"
@@ -283,7 +288,6 @@ export function assignBays(selected) {
       limitMessage: w.rateLimit ? (w.rateLimit.message || w.rateLimit.text || "Out of quota") : null,
       switchCount: Array.isArray(w.switchHistory) ? w.switchHistory.length : 0,
       bay: hit ? hit.slot : null,
-      graphPos: { x: Math.max(150, Math.min(430, gx)), y: Math.max(46, Math.min(248, gy)) },
       bubble,
     };
   });
