@@ -29,8 +29,8 @@ export type PinView = {
 };
 
 type Stored = Omit<PinView, "undo" | "waiting"> & {
-  /** This chat's tail signing key (stripPosterTail): stays in this file, never on the wire. */
-  key: string;
+  /** This chat's tail signing key (stripPosterTail): stays in this file, never on the wire. (Not `key`: that one went out in old tails.) */
+  secret: string;
   undo: { before: string; after: string } | null;
   pending: { base: string; text: string; at: number }[];
   /** Recent revs, for merging a writer's buffer against the rev it started from; read: the agent was shown it. */
@@ -127,7 +127,8 @@ function changed(before: string, after: string): { added: string[]; removed: num
 // ---------------------------------------------------------------- the agent's tail
 
 /** The poster and pins as the agent gets them after a prompt, with the one line that points at the command. */
-export function posterTail(v: PinView, bin: string, key: string): string {
+/** `before`: the message the tail goes after; the signature binds the two, so the tail can't be moved under another text. */
+export function posterTail(v: PinView, bin: string, key: string, before: string): string {
   const esc = (s: string) => s.replace(/<(\/?)chat-poster/gi, "<$1chat-poster\u200b");
   const pins = v.pins.map((p) => `- ${p.author}, pinned by ${p.by === "agent" ? "you" : "the person"}: ${esc(p.text).replace(/\s+/g, " ").slice(0, 400)}`);
   const body = [
@@ -135,12 +136,12 @@ export function posterTail(v: PinView, bin: string, key: string): string {
     v.poster.trim() ? esc(v.poster) : "(The poster is empty.)",
     ...(pins.length ? ["Pinned messages:", ...pins] : []),
   ].join("\n");
-  return `<chat-poster rev="${v.rev}" sig="${sign(key, v.rev, body)}">\n${body}\n</chat-poster>`;
+  return `<chat-poster rev="${v.rev}" sig="${sign(key, v.rev, body, before)}">\n${body}\n</chat-poster>`;
 }
 
-/** The tail's signature: over its rev and exact body, with the chat's key, which never leaves the host. */
-function sign(key: string, rev: number | string, body: string): string {
-  return createHmac("sha256", key).update(`${rev}\n${body}`).digest("hex").slice(0, 32);
+/** The tail's signature: over its rev, exact body and the message before it, with the chat's key, which never leaves the host. */
+function sign(key: string, rev: number | string, body: string, before: string): string {
+  return createHmac("sha256", key).update(JSON.stringify([String(rev), body, before.replace(/\s+$/, "")])).digest("hex").slice(0, 32);
 }
 
 const TAIL = /^<chat-poster rev="(\d+)" sig="([0-9a-f]{32})">\n([\s\S]*)\n<\/chat-poster>\s*$/;
@@ -149,20 +150,21 @@ const TAIL = /^<chat-poster rev="(\d+)" sig="([0-9a-f]{32})">\n([\s\S]*)\n<\/cha
  * A user message without the tail this chat's host added (what the person sees). Only one
  * block goes: the last one, running to the very end, whose signature matches its exact text.
  * The agent never has the key, so nothing it or a message writes can hide other text from the
- * person; a copy of a real tail hides only what the host wrote in it.
+ * person, and a real tail signed for one message doesn't verify after another.
  */
 export function stripPosterTail(text: string, key: string | null): string {
   if (!key) return text;
   const at = text.lastIndexOf("<chat-poster rev=\"");
   const m = at < 0 ? null : TAIL.exec(text.slice(at));
   if (!m) return text;
-  const want = Buffer.from(sign(key, m[1]!, m[3]!)), got = Buffer.from(m[2]!);
-  return want.length === got.length && timingSafeEqual(want, got) ? text.slice(0, at).replace(/\s+$/, "") : text;
+  const before = text.slice(0, at).replace(/\s+$/, "");
+  const want = Buffer.from(sign(key, m[1]!, m[3]!, before)), got = Buffer.from(m[2]!);
+  return want.length === got.length && timingSafeEqual(want, got) ? before : text;
 }
 
 // ---------------------------------------------------------------- the store
 
-const empty = (): Stored => ({ key: randomBytes(8).toString("hex"), poster: "", rev: 0, edited: null, undo: null, marks: [], unseen: 0, pins: [], pending: [], history: [{ rev: 0, text: "", by: null }] });
+const empty = (): Stored => ({ secret: randomBytes(32).toString("hex"), poster: "", rev: 0, edited: null, undo: null, marks: [], unseen: 0, pins: [], pending: [], history: [{ rev: 0, text: "", by: null }] });
 
 export class PinBoard {
   readonly file: string;
@@ -177,18 +179,19 @@ export class PinBoard {
     try {
       if (existsSync(file)) this.s = { ...empty(), ...(JSON.parse(readFileSync(file, "utf8")) as Partial<Stored>) };
     } catch {}
+    delete (this.s as { key?: string }).key; // an old file's key went out in its tails: never a secret
     // Edits that waited when the last host stopped: nobody is typing now.
     if (this.s.pending.length) this.drain();
   }
 
   /** The key of this chat's tails. */
   get key(): string {
-    return this.s.key;
+    return this.s.secret;
   }
 
   view(): PinView {
-    const { pending, history, undo, key, ...rest } = this.s;
-    void history, key;
+    const { pending, history, undo, secret, ...rest } = this.s;
+    void history, secret;
     return { ...rest, undo: undo !== null, waiting: pending.length };
   }
 
@@ -302,7 +305,7 @@ export class PinBoard {
   }
 
   pin(p: { text: string; author: string; by: Who; ts: number | null; item?: string }): Pin {
-    const pin: Pin = { id: `p-${randomBytes(4).toString("hex")}`, text: stripPosterTail(String(p.text), this.s.key).slice(0, MAX_PIN), author: p.author, by: p.by, at: this.now(), ts: p.ts, ...(p.item ? { item: p.item } : {}) };
+    const pin: Pin = { id: `p-${randomBytes(4).toString("hex")}`, text: stripPosterTail(String(p.text), this.s.secret).slice(0, MAX_PIN), author: p.author, by: p.by, at: this.now(), ts: p.ts, ...(p.item ? { item: p.item } : {}) };
     this.s.pins = [pin, ...this.s.pins.filter((x) => !(x.text === pin.text && x.author === pin.author))].slice(0, MAX_PINS);
     if (p.by === "agent") this.s.unseen++;
     this.save();

@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, realpathSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { PinBoard, posterTail, stripPosterTail } from "../../host/pins.ts";
@@ -73,7 +73,7 @@ test("S5: a CLI connection is always the agent, whatever `as` it sends; Undo and
 test("S6: the tail carries no secret, and a message can't hide text from the person with a forged one", () => {
   const { b } = board();
   b.write("you", "## Goal\nShip it", 0);
-  const tail = posterTail(b.view(), "/x/bin/herdr-chat", b.key);
+  const tail = posterTail(b.view(), "/x/bin/herdr-chat", b.key, "hello");
   assert.ok(!tail.includes(b.key), "the host's secret never goes to the agent");
   assert.equal(stripPosterTail(`hello\n\n${tail}`, b.key), "hello", "the host's own tail goes");
   // Everything the agent has seen (the whole tail) can't make another block strippable.
@@ -89,7 +89,23 @@ test("S6: the tail carries no secret, and a message can't hide text from the per
   // A real tail followed by more: nothing goes; a forged block before a real tail stays in view.
   assert.equal(stripPosterTail(`a\n\n${tail}\n\nafter`, b.key), `a\n\n${tail}\n\nafter`);
   const inner = `hello ${open}HIDDEN</chat-poster>`;
-  assert.equal(stripPosterTail(`${inner}\n\n${tail}`, b.key), inner);
+  assert.equal(stripPosterTail(`${inner}\n\n${tail}`, b.key), `${inner}\n\n${tail}`, "signed for \"hello\", not for this text");
+  // A real tail, replayed after another message, hides nothing: it was signed for "hello".
+  assert.equal(stripPosterTail(`visible\n\n${tail}`, b.key), `visible\n\n${tail}`);
+});
+
+test("S6: an old pins file's key (it went out in the old tails) is never the signing secret", () => {
+  const { b } = board();
+  b.write("you", "## Goal", 0);
+  const file = b.file;
+  const legacy = "0123456789abcdef";
+  const stored = JSON.parse(readFileSync(file, "utf8"));
+  delete stored.secret;
+  writeFileSync(file, JSON.stringify({ ...stored, key: legacy }));
+  const again = new PinBoard(file);
+  assert.notEqual(again.key, legacy);
+  const forged = posterTail(again.view(), "/x", legacy, "hello");
+  assert.equal(stripPosterTail(`hello\n\n${forged}`, again.key), `hello\n\n${forged}`, "a tail signed with the leaked key stays in view");
 });
 
 // ---------------------------------------------------------------- S7

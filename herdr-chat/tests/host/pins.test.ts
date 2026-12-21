@@ -107,7 +107,7 @@ test("the agent's tail: the poster and pins in one tag, stripped from what the p
   const { b } = board();
   b.write("you", "## Goal\nShip it", 0);
   b.pin({ text: "Never push.", author: "you", by: "you", ts: 1 });
-  const tail = posterTail(b.view(), "/x/bin/herdr-chat", b.key);
+  const tail = posterTail(b.view(), "/x/bin/herdr-chat", b.key, "hello");
   assert.match(tail, /^<chat-poster rev="\d+" sig="[0-9a-f]{32}">/);
   assert.match(tail, /\/x\/bin\/herdr-chat pin/);
   assert.match(tail, /Ship it/);

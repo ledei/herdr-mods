@@ -1320,7 +1320,7 @@ export class Chat {
     }
     // The poster and pins ride after the message when they changed since the agent last had them (never for a slash command).
     const tail = isCommand ? null : this.pinTail();
-    const withTail = (t: string) => (tail ? `${t}${t ? "\n\n" : ""}${tail}` : t);
+    const withTail = (t: string) => (tail ? `${t}${t ? "\n\n" : ""}${tail(t)}` : t);
     const undo = () => {
       if (tail) this.pinsSentRev = null; // not delivered: the next prompt carries it
       this.unconfirmed.delete(id);
@@ -2174,7 +2174,8 @@ export class Chat {
     const pins = this.requirePins();
     const who = Chat.who(from);
     // A whole poster names the rev it started from (pins.write refuses one without); a line appends to the current one.
-    const rev = typeof a.append === "string" ? pins.view().rev : (a.rev as number);
+    // The person's card always sends one; without, theirs is the current rev (their own saves never clash).
+    const rev = typeof a.append === "string" || (who === "you" && !Number.isInteger(a.rev)) ? pins.view().rev : (a.rev as number);
     const text = typeof a.append === "string" ? `${pins.view().poster.replace(/\n+$/, "")}${pins.view().poster.trim() ? "\n" : ""}${a.append}` : a.text;
     if (typeof text !== "string") throw new Error("pin_poster needs `text` (the whole poster) or `append` (a line)");
     const r = pins.write(who, text, rev);
@@ -2232,7 +2233,7 @@ export class Chat {
    * The tail for the next prompt, while the chat has a poster or a pin: once per host, session and
    * compaction, and again after the person changed them. An empty card costs the agent nothing.
    */
-  private pinTail(): string | null {
+  private pinTail(): ((before: string) => string) | null {
     if (!this.pins) return null;
     const v = this.pins.view();
     if (!v.poster.trim() && !v.pins.length) return null;
@@ -2240,7 +2241,8 @@ export class Chat {
     if (key === this.pinsSentRev) return null;
     this.pinsSentRev = key;
     this.pins.read(v.rev);
-    return posterTail(v, PIN_COMMAND, this.pins.key);
+    const secret = this.pins.key;
+    return (before) => posterTail(v, PIN_COMMAND, secret, before);
   }
 
   /** The `op` dispatcher used by the server. */
