@@ -31,8 +31,9 @@ const MAX_W = 480;
 // Herdr's floating frame (measured): radius 8, 1 px border + 5 px padding top and bottom, none at the sides.
 // One padding everywhere: FRAME_GAP (6) from the frame's outer edge to the button on top, bottom and right, and to the
 // content on the left. The button is the row's height, so nothing overflows the frame.
-// Strictly concentric the button would be 8 - 6 = 2, which reads square; corner-radius.md allows a small minimum radius.
-const FRAME_R = 8, FRAME_GAP = 6, BUTTON_R_MIN = 4, BUTTON_R = Math.max(FRAME_R - FRAME_GAP, BUTTON_R_MIN);
+// Strictly concentric the button would be 8 - 6 = 2, which reads square (measured: a 4 px setting renders about 3). A floor of 6
+// keeps the corner round; the corner gap swells about 1.7 px against the 6 px sides (corner-radius.md: minimum radius).
+const FRAME_R = 8, FRAME_GAP = 6, BUTTON_R_MIN = 6, BUTTON_R = Math.max(FRAME_R - FRAME_GAP, BUTTON_R_MIN);
 const ROW_H = 26, BUTTON_H = ROW_H, EDGE_PAD = FRAME_GAP - 1;
 const firstLine = (x) => String(x ?? "").split("\n")[0];
 
