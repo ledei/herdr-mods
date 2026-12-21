@@ -1563,13 +1563,15 @@ export function createServer({
     stopWatchdogIfEmpty();
 
     // A quest that ended cleanly (every worker stopped, nothing kept back) is removed; a failed or partial kill keeps it.
-    const completed = targetArg === 'all' && !failed.length && !remaining.length && Object.keys(membersData.members ?? {}).length > 0;
+    // Any member's worktree still on disk (kept after a failed artifact copy, even on an earlier press) also keeps it.
+    const kept = Object.values(membersData.members ?? {}).filter((m) => m?.worktreePath && fs.existsSync(m.worktreePath)).map((m) => m.worktreePath);
+    const completed = targetArg === 'all' && !failed.length && !kept.length && !remaining.length && Object.keys(membersData.members ?? {}).length > 0;
     if (completed) {
       watchedSwarms.delete(swarmId);
       fs.rmSync(swarmDir(appHome, swarmId), { recursive: true, force: true });
     }
 
-    return { swarmId, killed, ...(failed.length ? { failed } : {}), remainingActive: remaining.length, ...(completed ? { removed: true } : {}) };
+    return { swarmId, killed, ...(failed.length ? { failed } : {}), remainingActive: remaining.length, ...(completed ? { removed: true } : {}), ...(targetArg === 'all' && kept.length ? { removed: false, kept } : {}) };
   }
 
   const TOOLS = [

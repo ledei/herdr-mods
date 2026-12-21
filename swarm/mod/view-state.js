@@ -322,16 +322,19 @@ export function deriveProgress(selected, workerNodes = []) {
       const ownerName = owner ? String(owner).replace(/^@/, "") : null;
       const member = ownerName ? workerNodes.find((w) => w.name === ownerName) : null;
       let status = t.status || "pending";
+      let via = null; // "review": finished only by the idle-reviewer heuristic, not by a done/VERIFIED post
       if (!t.status && ownerName) {
         if (member && (member.status === "rate_limited" || member.status === "blocked")) status = "blocked";
         else if (member && member.status === "working" && !finished(ownerName)) status = "working";
-        else if (finished(ownerName) || reviewedAndIdle(member, ownerName)) status = "done";
+        else if (finished(ownerName)) status = "done";
+        else if (reviewedAndIdle(member, ownerName)) { status = "done"; via = "review"; }
       }
       return {
         id: t.id || `step-${i}`,
         title: t.title || t.name || t.goal || `Step ${i + 1}`,
         owner: ownerName,
         status,
+        ...(via ? { via } : {}),
       };
     });
   } else {
@@ -356,28 +359,45 @@ export function deriveProgress(selected, workerNodes = []) {
   return { steps, doneCount, totalCount, workingCount, pct: Math.min(100, pct) };
 }
 
-/** What the quest pill needs for one chat: null when this chat has no (writable) quest or no plan steps. */
-export function questSummary(selected, workerNodes = []) {
+/**
+ * What the quest pill needs for one chat: null when this chat has no (writable) quest or no plan steps.
+ * `planDone`: every step finished by a done post, VERIFIED, a merged proof or an explicit status (no via:"review").
+ * `complete` (the destructive button) also needs this chat to be the quest's coordinator (`chatTerminals`).
+ */
+export function questSummary(selected, workerNodes = [], chatTerminals = []) {
   if (!selected?.swarmId || selected.readOnly) return null;
   const { steps, doneCount, totalCount } = deriveProgress(selected, workerNodes);
   if (!totalCount) return null;
+  const allShownDone = doneCount === totalCount;
+  const viaReview = steps.some((s) => s.via === "review");
+  const planDone = allShownDone && !viaReview;
+  const coordTerminal = selected.plan?.coordinator?.terminal || null;
   return {
     swarmId: selected.swarmId,
     title: selected.plan?.title || selected.swarmId,
     steps: steps.map((s) => ({ id: s.id, title: s.title, owner: s.owner, status: s.status })),
     doneCount,
     totalCount,
-    complete: doneCount === totalCount,
+    planDone,
+    reviewPending: allShownDone && viaReview,
+    complete: planDone && Boolean(coordTerminal) && chatTerminals.includes(coordTerminal),
   };
 }
 
-/** Returns the next quest map for `key`, or null when it would equal `map` (so setShared runs only on change). */
-export function nextQuestMap(map, key, summary) {
+/**
+ * Returns the next quest map with `key` set to `summary` (or removed), or null when nothing would change
+ * (so setShared runs only on change). With `liveIds`, keys whose swarm is not in it are dropped.
+ */
+export function nextQuestMap(map, key, summary, liveIds = null) {
   const cur = map && typeof map === "object" ? map : {};
-  if (JSON.stringify(cur[key] ?? null) === JSON.stringify(summary ?? null)) return null;
-  const next = { ...cur };
-  if (summary) next[key] = summary; else delete next[key];
-  return next;
+  const next = {};
+  for (const [k, v] of Object.entries(cur)) if (k !== key && (!liveIds || liveIds.has(v?.swarmId))) next[k] = v;
+  if (summary) next[key] = summary;
+  // keep the original key order when only the value changed
+  const ordered = {};
+  for (const k of Object.keys(cur)) if (k in next) ordered[k] = next[k];
+  for (const k of Object.keys(next)) if (!(k in ordered)) ordered[k] = next[k];
+  return JSON.stringify(ordered) === JSON.stringify(cur) ? null : ordered;
 }
 
 /** Builds orthogonal Manhattan routing wires (horizontal/vertical div segments) between placed Studio bays. */

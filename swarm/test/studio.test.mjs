@@ -316,12 +316,23 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     {
       const sel = { swarmId: "q9", plan: { title: "Q", tasks: [{ id: "a", title: "A", status: "done" }] }, members: {}, posts: [] };
       const n0 = globalThis.__testSetShared || 0;
-      view.publishQuest("t1|/x", sel);
-      view.publishQuest("t1|/x", sel);
+      view.questPublished = true;
+      view.publishQuest("t1|/x", sel, ["q9"]);
+      view.publishQuest("t1|/x", sel, ["q9"]);
       assert.equal(globalThis.__testSetShared, n0 + 1, "unchanged quest is not published twice");
-      assert.equal(globalThis.__testShared["swarm.quest"]["t1|/x"].complete, true);
-      view.publishQuest("t1|/x", null);
-      assert.equal(globalThis.__testSetShared, n0 + 2);
+      assert.equal(globalThis.__testShared["swarm.quest"]["t1|/x"].planDone, true);
+      // first publish of a session replaces the persisted map; a second copy's differing entry is not overwritten
+      globalThis.__testShared["swarm.quest"] = { "old|/y": { swarmId: "gone", steps: [] } };
+      view.questPublished = false;
+      view.publishQuest("t1|/x", sel, ["q9"]);
+      assert.deepEqual(Object.keys(globalThis.__testShared["swarm.quest"]), ["t1|/x"], "persisted map replaced on the first publish");
+      const other = { ...sel, swarmId: "q8" };
+      globalThis.__testShared["swarm.quest"]["t1|/x"] = { swarmId: "q8", title: "x", steps: [], doneCount: 0, totalCount: 1, complete: false };
+      const nFlip = globalThis.__testSetShared;
+      view.publishQuest("t1|/x", sel, ["q9", "q8"]);
+      assert.equal(globalThis.__testSetShared, nFlip, "another copy's live entry for the same key is left alone");
+      view.publishQuest("t1|/x", null, ["q9"]);
+      assert.equal(globalThis.__testSetShared, nFlip + 1);
       assert.equal(globalThis.__testShared["swarm.quest"]["t1|/x"], undefined);
     }
     // Reset counters after init's initial refresh
@@ -674,11 +685,45 @@ test("questSummary and nextQuestMap: complete, no-quest and changed-only publish
   assert.deepEqual([part.doneCount, part.totalCount, part.complete, part.title], [1, 2, false, "T"]);
   assert.deepEqual(part.steps[0], { id: "a", title: "A", owner: "x", status: "done" });
   const full = questSummary(sel([{ id: "a", title: "A", status: "done" }]));
-  assert.equal(full.complete, true);
+  assert.equal(full.planDone, true);
   // changed-only: equal summary returns null, a change returns the new map, no quest removes the key.
   assert.equal(nextQuestMap({ k: full }, "k", { ...full }), null);
   assert.equal(nextQuestMap({}, "k", null), null);
   assert.deepEqual(Object.keys(nextQuestMap({}, "k", full)), ["k"]);
   assert.deepEqual(nextQuestMap({ k: full, j: part }, "k", null), { j: part });
   assert.equal(nextQuestMap(undefined, "k", full).k, full);
+});
+
+test("fix round: via:'review' steps never make the plan complete; only the coordinator chat can complete (items 2,3)", async () => {
+  const { questSummary, deriveProgress } = await import("../mod/view-state.js");
+  const members = { dev: { name: "dev", role: "builder", status: "idle" }, verifier: { name: "verifier", role: "verifier", status: "idle" } };
+  const nodes = [{ name: "dev", role: "builder", status: "idle" }, { name: "verifier", role: "verifier", status: "idle" }];
+  const sel = (posts) => ({
+    swarmId: "q1", plan: { title: "T", coordinator: { terminal: "t1" }, tasks: [{ id: "a", title: "A", owner: "dev" }, { id: "b", title: "B", owner: "verifier" }] },
+    members, posts,
+  });
+  const reviewOnly = sel([{ from: "dev", kind: "done", text: "done" }, { from: "verifier", kind: "review", text: "1. MUST-FIX x" }]);
+  assert.equal(deriveProgress(reviewOnly, nodes).steps[1].via, "review");
+  assert.equal(deriveProgress(reviewOnly, nodes).steps[1].status, "done", "still shown as Done");
+  const w = questSummary(reviewOnly, nodes, ["t1"]);
+  assert.deepEqual([w.doneCount, w.totalCount, w.complete, w.planDone, w.reviewPending], [2, 2, false, false, true]);
+  const strict = sel([{ from: "dev", kind: "done", text: "done" }, { from: "verifier", kind: "done", text: "VERIFIED" }]);
+  const s = questSummary(strict, nodes, ["t1"]);
+  assert.deepEqual([s.complete, s.planDone, s.reviewPending], [true, true, false]);
+  // a worker chat or an unrelated chat: same look, never the button
+  const other = questSummary(strict, nodes, ["t9"]);
+  assert.deepEqual([other.complete, other.planDone], [false, true]);
+  assert.equal(questSummary(strict, nodes, []).complete, false);
+  // explicit task status counts as strict
+  const explicit = questSummary({ swarmId: "q", plan: { coordinator: { terminal: "t1" }, tasks: [{ id: "a", title: "A", status: "done" }] }, members: {}, posts: [] }, [], ["t1"]);
+  assert.equal(explicit.complete, true);
+});
+
+test("fix round: nextQuestMap prunes keys whose swarm is gone (item 6)", async () => {
+  const { nextQuestMap } = await import("../mod/view-state.js");
+  const q = (id) => ({ swarmId: id, title: id, steps: [], doneCount: 0, totalCount: 0, complete: false });
+  const next = nextQuestMap({ a: q("old"), b: q("live") }, "c", q("new"), new Set(["live", "new"]));
+  assert.deepEqual(Object.keys(next).sort(), ["b", "c"]);
+  assert.deepEqual(Object.keys(nextQuestMap({ a: q("old"), b: q("live") }, "b", q("live"), new Set(["live"]))), ["b"], "a prune alone is a change");
+  assert.equal(nextQuestMap({ b: q("live") }, "b", q("live"), new Set(["live"])), null);
 });

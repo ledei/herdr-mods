@@ -136,3 +136,23 @@ test('setup timeout returns blocked', async () => {
     assert.equal(sent.length, 0);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
+
+test('kill all never deletes the quest while a worktree is kept on disk (also on a second press)', async () => {
+  const { tmp, repo, srv } = setup();
+  try {
+    await srv.callTool('swarm_plan', { swarm_id: 'k1', title: 'T', cwd: repo });
+    const add = await srv.callTool('swarm_add', { swarm_id: 'k1', name: 'w1', provider: 'claude', brief: 'x' });
+    const dir = path.join(tmp, 'app', 'data', 'herdr-swarm', 'k1');
+    fs.mkdirSync(path.join(add.worktreePath, 'logs'));
+    fs.writeFileSync(path.join(add.worktreePath, 'logs', 'run.log'), 'precious');
+    fs.writeFileSync(path.join(dir, 'artifacts'), 'a file, so the artifact copy fails');
+    const first = await srv.callTool('swarm_kill', { swarm_id: 'k1', name: 'all' });
+    assert.notEqual(first.removed, true);
+    assert.match(first.failed[0].error, /worktree kept at/);
+    const second = await srv.callTool('swarm_kill', { swarm_id: 'k1', name: 'all' });
+    assert.equal(second.removed, false);
+    assert.deepEqual(second.kept, [add.worktreePath]);
+    assert.ok(fs.existsSync(dir), 'quest folder stays');
+    assert.equal(fs.readFileSync(path.join(add.worktreePath, 'logs', 'run.log'), 'utf8'), 'precious');
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});

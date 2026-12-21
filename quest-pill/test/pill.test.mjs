@@ -40,6 +40,8 @@ const quest = (statuses) => ({
   swarmId: "q1", title: "Auth refactor",
   steps: statuses.map((s, i) => step(i + 1, s)),
   doneCount: statuses.filter((s) => s === "done").length, totalCount: statuses.length,
+  planDone: statuses.every((s) => s === "done"),
+  reviewPending: false,
   complete: statuses.every((s) => s === "done"),
 });
 
@@ -114,8 +116,13 @@ test("state 2 and 3: plan complete, Complete quest runs the kill, completed hold
     assert.match(textOf(view.render(cx)), /Quest completed \| Auth refactor removed/);
     assert.equal(timers.after.length, 1);
     assert.equal(timers.after[0].ms, 4000);
+    // while the hold runs, the stale entry is ignored; the publisher drops it, then the pill hides
+    delete globalThis.__shared["swarm.quest"][KEY];
     timers.after[0].fn(cx);
-    assert.equal(textOf(view.render(cx)), "", "pill hides, even while the stale entry is still published");
+    assert.equal(textOf(view.render(cx)), "", "pill hides after the hold");
+    // item 4: a new quest reusing the id shows
+    globalThis.__shared["swarm.quest"] = { [KEY]: quest(["working"]) };
+    assert.match(textOf(view.render(cx)), /Ongoing quest/);
   } finally { hooks.deregister(); }
 });
 
@@ -152,5 +159,113 @@ test("close() cancels the hide timer and no timer.every is ever armed", async ()
     await view.close();
     assert.equal(timers.after[0].cancelled, true);
     assert.equal(timers.every, 0);
+  } finally { hooks.deregister(); }
+});
+
+const fail = (extra) => ({ code: 0, stdout: JSON.stringify({ ok: true, data: { swarmId: "q1", ...extra } }), stderr: "" });
+
+test("item 1: a reply with failed[] shows failed[0].error and disables Complete quest", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    globalThis.__shared["swarm.quest"] = { [KEY]: quest(["done"]) };
+    globalThis.__reply = fail({ failed: [{ name: "w1", error: "could not save artifacts; worktree kept at /x\nmore" }] });
+    byId(view.render(cx), "qp-complete").handlers.click({}, cx);
+    await flush();
+    const el = view.render(cx);
+    assert.equal(textOf({ __node: byId(el, "qp-error") }), "could not save artifacts; worktree kept at /x");
+    assert.equal(byId(el, "qp-complete").handlers.click, undefined, "button is off");
+    const n = globalThis.__exec.length;
+    view.complete(quest(["done"]), cx);
+    await flush();
+    assert.equal(globalThis.__exec.length, n, "a blocked quest never runs the kill again");
+  } finally { hooks.deregister(); }
+});
+
+test("item 1: kept[] without failed[] shows the fallback text and disables the button", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    globalThis.__shared["swarm.quest"] = { [KEY]: quest(["done"]) };
+    globalThis.__reply = fail({ removed: false, kept: ["/wt/w1"] });
+    byId(view.render(cx), "qp-complete").handlers.click({}, cx);
+    await flush();
+    const el = view.render(cx);
+    assert.equal(textOf({ __node: byId(el, "qp-error") }), "Quest data was not removed");
+    assert.equal(byId(el, "qp-complete").handlers.click, undefined);
+  } finally { hooks.deregister(); }
+});
+
+test("item 2: all steps shown done but one via review stays Ongoing with n/n and the waiting text", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    globalThis.__shared["swarm.quest"] = { [KEY]: { ...quest(["done", "done"]), planDone: false, complete: false, reviewPending: true } };
+    const el = view.render(cx);
+    assert.match(textOf(el), /Ongoing quest .* 2\/2 \| Waiting for the reviewer's final done/);
+    assert.equal(byId(el, "qp-complete"), null);
+  } finally { hooks.deregister(); }
+});
+
+test("item 3: a non-coordinator chat sees Plan complete without the button", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    globalThis.__shared["swarm.quest"] = { [KEY]: { ...quest(["done"]), complete: false } };
+    const el = view.render(cx);
+    assert.match(textOf(el), /Plan complete \| 1\/1 steps/);
+    assert.equal(byId(el, "qp-complete"), null);
+  } finally { hooks.deregister(); }
+});
+
+test("item 5: error and open list are per quest, not per chat", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    globalThis.__shared["swarm.quest"] = { [KEY]: quest(["done"]) };
+    globalThis.__reply = { code: 1, stdout: JSON.stringify({ ok: false, error: "refused" }), stderr: "" };
+    byId(view.render(cx), "qp-complete").handlers.click({}, cx);
+    await flush();
+    assert.ok(byId(view.render(cx), "qp-error"));
+    globalThis.__shared["swarm.quest"] = { [KEY]: { ...quest(["working", "pending"]), swarmId: "q2" } };
+    let el = view.render(cx);
+    assert.equal(byId(el, "qp-error"), null, "another quest shows no error");
+    byId(el, "quest-pill").handlers.click({}, cx);
+    globalThis.__shared["swarm.quest"] = { [KEY]: { ...quest(["working", "pending"]), swarmId: "q3" } };
+    assert.equal(byId(view.render(cx), "qp-steps"), null, "another quest's list is closed");
+  } finally { hooks.deregister(); }
+});
+
+test("item 7: title and error are truncated and capped at 420 px", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    globalThis.__shared["swarm.quest"] = { [KEY]: { ...quest(["working"]), title: "x".repeat(300) } };
+    const el = view.render(cx);
+    assert.equal(byId(el, "quest-pill").calls.find((c) => c[0] === "max_w")[1], 420);
+    let trunc = 0;
+    walk(el, (n) => { if (n.calls.some((c) => c[0] === "truncate")) trunc += 1; });
+    assert.ok(trunc >= 1);
+  } finally { hooks.deregister(); }
+});
+
+test("item 8: Quest completed shows only in the chat that completed it; dot pulses only while a step works; header row and colours", async () => {
+  const { view, cx, timers, hooks } = await setup();
+  try {
+    globalThis.__shared["swarm.quest"] = { [KEY]: quest(["done"]) };
+    globalThis.__reply = { code: 0, stdout: JSON.stringify({ ok: true, data: { removed: true } }), stderr: "" };
+    byId(view.render(cx), "qp-complete").handlers.click({}, cx);
+    await flush();
+    view.done.key = "other|/x";
+    view.hiddenSwarm = null;
+    assert.doesNotMatch(textOf(view.render(cx)), /Quest completed/);
+    globalThis.__shared["swarm.quest"] = { [KEY]: quest(["done", "pending"]) };
+    let el = view.render(cx);
+    assert.ok(!byId(el, "qp-dot").calls.some((c) => c[0] === "loop"), "no pulse without a working step");
+    assert.equal(byId(el, "qp-dot").calls.find((c) => c[0] === "bg")[1], "#focus");
+    globalThis.__shared["swarm.quest"] = { [KEY]: quest(["done", "working"]) };
+    el = view.render(cx);
+    assert.ok(byId(el, "qp-dot").calls.some((c) => c[0] === "loop"));
+    byId(el, "quest-pill").handlers.click({}, cx);
+    el = view.render(cx);
+    assert.match(textOf({ __node: byId(el, "qp-steps-head") }), /Auth refactor \| Complete the quest once all 2 steps are done/);
+    const row = byId(el, "qp-step-0");
+    const colours = []; walk({ __node: row }, (n) => n.calls.filter((c) => c[0] === "text_color").forEach((c) => colours.push(c[1])));
+    assert.deepEqual(colours, ["#done", "#muted", "#dim", "#done"], "done title muted, owner dim");
+    assert.ok(timers.after.length >= 1);
   } finally { hooks.deregister(); }
 });

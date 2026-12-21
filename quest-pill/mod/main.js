@@ -27,13 +27,18 @@ export function errorLine(res) {
   return String(msg).split("\n")[0];
 }
 
+const MAX_W = 420;
+const firstLine = (x) => String(x ?? "").split("\n")[0];
+
 export default class QuestPill extends View {
   init(_props, _cx) {
-    this.open = false;
-    this.busy = false;
-    this.error = null;
-    this.done = null; // { title } while the "Quest completed" state shows
-    this.hiddenSwarm = null; // a quest just completed: ignore its stale entry until the publisher drops it
+    // Everything per quest is keyed by swarmId, so one chat's error or open list never shows in another chat.
+    this.openBy = {};
+    this.errorBy = {};
+    this.busyBy = {};
+    this.blockedBy = {}; // a partial kill kept data: Complete quest stays off
+    this.done = null; // { key, title } while the "Quest completed" state shows, in the chat that completed it
+    this.hiddenSwarm = null; // just completed: ignore its stale entry until the publisher drops it
     this.hideTask = null;
     this.closed = false;
   }
@@ -45,88 +50,113 @@ export default class QuestPill extends View {
   }
 
   quest() {
-    const q = (shared("swarm.quest") || {})[chatKey()];
+    const all = shared("swarm.quest") || {};
+    // A new quest may reuse the id: forget the hidden id once no entry carries it any more.
+    if (this.hiddenSwarm && !Object.values(all).some((q) => q?.swarmId === this.hiddenSwarm)) this.hiddenSwarm = null;
+    const q = all[chatKey()];
     return q && q.swarmId !== this.hiddenSwarm ? q : null;
   }
 
   complete(q, cx) {
-    if (this.busy) return;
-    this.busy = true;
-    this.error = null;
+    const id = q.swarmId;
+    if (this.busyBy[id] || this.blockedBy[id]) return;
+    this.busyBy[id] = true;
+    delete this.errorBy[id];
+    const key = chatKey();
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const res = await exec(`${appHome()}/bin/herdr-swarm`, ["call", "swarm_kill", JSON.stringify({ swarm_id: q.swarmId, name: "all" })], { timeout: 30000 });
+        const res = await exec(`${appHome()}/bin/herdr-swarm`, ["call", "swarm_kill", JSON.stringify({ swarm_id: id, name: "all" })], { timeout: 30000 });
         let parsed = null;
         try { parsed = JSON.parse(res.stdout); } catch {}
         const data = parsed?.data ?? parsed;
-        if (res.code !== 0 || parsed?.ok === false || !data?.removed) {
-          this.error = res.code === 0 && parsed?.ok !== false ? "Quest data was not removed" : errorLine(res);
-        } else if (!this.closed) {
-          this.done = { title: q.title };
-          this.hiddenSwarm = q.swarmId;
-          this.open = false;
-          this.hideTask?.cancel();
-          this.hideTask = cx.timer.after(COMPLETED_MS, (cx) => {
-            this.hideTask = null;
-            this.done = null;
-            cx.notify();
-          });
+        if (res.code === 0 && parsed?.ok !== false && data?.removed) {
+          if (!this.closed) {
+            this.done = { key, title: q.title };
+            this.hiddenSwarm = id;
+            this.hideTask?.cancel();
+            this.hideTask = cx.timer.after(COMPLETED_MS, (cx) => {
+              this.hideTask = null;
+              this.done = null;
+              this.hiddenSwarm = null;
+              cx.notify();
+            });
+          }
+        } else if (res.code !== 0 || parsed?.ok === false) {
+          this.errorBy[id] = errorLine(res);
+        } else {
+          // Reply ok but the data stayed: say why when the server did, and keep the button off.
+          this.errorBy[id] = data?.failed?.[0]?.error ? firstLine(data.failed[0].error) : "Quest data was not removed";
+          if (data?.failed?.length || data?.kept?.length) this.blockedBy[id] = true;
         }
       } catch (e) {
-        this.error = String(e?.message || e).split("\n")[0];
+        this.errorBy[id] = firstLine(e?.message || e);
       } finally {
-        this.busy = false;
+        this.busyBy[id] = false;
         cx.notify();
       }
     });
   }
 
   shell(t, ok) {
-    return h_flex().h(34).px(12).gap(10).items_center().rounded(99).bg(t.popover).border(1).border_color(ok ? t.done : t.border);
+    return h_flex().h(34).px(12).gap(10).items_center().rounded(99).max_w(MAX_W).bg(t.popover).border(1).border_color(ok ? t.done : t.border);
   }
 
   render(_cx) {
     const t = theme();
-    if (this.done) {
+    if (this.done && this.done.key === chatKey()) {
       return this.shell(t, true).id("quest-pill").child(div().text_size(12).text_color(t.done).child("✓"))
         .child(div().text_size(12).font_semibold().text_color(t.foreground).child("Quest completed"))
-        .child(div().text_size(11.5).text_color(t.muted).child(`${this.done.title} removed`));
+        .child(div().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(`${this.done.title} removed`));
     }
     const q = this.quest();
     if (!q) return div();
+    const id = q.swarmId;
     const total = q.totalCount;
-    const bar = h_flex().gap(3).children(q.steps.map((s, i) =>
-      div().id(`qp-seg-${i}`).w(16).h(4).rounded(2).bg(s.status === "done" ? t.done : t.raised)));
-    const err = this.error ? div().id("qp-error").text_size(11.5).text_color(t.blocked).child(this.error) : null;
+    const title = div().min_w(0).max_w(260).truncate().text_size(11.5).text_color(t.muted).child(q.title);
+    const err = this.errorBy[id] ? div().id("qp-error").max_w(MAX_W).truncate().text_size(11.5).text_color(t.blocked).child(this.errorBy[id]) : null;
 
-    if (q.complete) {
+    if (q.planDone) {
       const pill = this.shell(t, true).id("quest-pill").child(div().text_size(12).text_color(t.done).child("✓"))
         .child(div().text_size(12).font_semibold().text_color(t.foreground).child("Plan complete"))
-        .child(div().text_size(11.5).text_color(t.muted).child(`${total}/${total} steps · ${q.title}`))
-        .child(h_flex().id("qp-complete").h(26).px(12).rounded(99).items_center().bg(t.solid)
-          .text_size(12).font_semibold().text_color(t.solid_foreground)
-          .on_click((_e, cx) => this.complete(q, cx))
-          .child(this.busy ? "Completing…" : "Complete quest"));
+        .child(div().min_w(0).max_w(260).truncate().text_size(11.5).text_color(t.muted).child(`${total}/${total} steps · ${q.title}`));
+      if (q.complete) {
+        const off = this.busyBy[id] || this.blockedBy[id];
+        pill.child(h_flex().id("qp-complete").h(26).px(12).rounded(99).items_center().flex_none()
+          .bg(off ? t.raised : t.solid).text_size(12).font_semibold().text_color(off ? t.dim : t.solid_foreground)
+          .when(!off, (b) => b.on_click((_e, cx) => this.complete(q, cx)))
+          .child(this.busyBy[id] ? "Completing…" : "Complete quest"));
+      }
       return err ? v_flex().gap(6).items_center().child(pill).child(err) : pill;
     }
 
-    const head = this.shell(t, false).id("quest-pill").on_click((_e, cx) => { this.open = !this.open; cx.notify(); })
-      .child(div().id("qp-dot").w(7).h(7).rounded(99).bg(t.working).loop("opacity", { from: 0.35, to: 1, period: 1200 }))
-      .child(div().text_size(12).font_semibold().text_color(t.foreground).child("Ongoing quest"))
-      .child(div().text_size(11.5).text_color(t.muted).child(q.title))
+    const working = q.steps.some((s) => s.status === "working");
+    // No reduced-motion flag is exposed by herdr.d.ts, so the pulse is limited to the busy state.
+    const dot = div().id("qp-dot").w(7).h(7).rounded(99).flex_none().bg(t.focus ?? t.accent)
+      .when(working, (d) => d.loop("opacity", { from: 0.35, to: 1, period: 1200 }));
+    const bar = h_flex().gap(3).flex_none().children(q.steps.map((s, i) =>
+      div().id(`qp-seg-${i}`).w(16).h(4).rounded(2).bg(s.status === "done" ? t.done : t.raised)));
+    const open = Boolean(this.openBy[id]);
+    const head = this.shell(t, false).id("quest-pill").on_click((_e, cx) => { this.openBy[id] = !open; cx.notify(); })
+      .child(dot)
+      .child(div().flex_none().text_size(12).font_semibold().text_color(t.foreground).child("Ongoing quest"))
+      .child(title)
       .child(bar)
-      .child(div().text_size(11).text_color(t.muted).child(`${q.doneCount}/${total}`))
-      .child(div().text_size(11).text_color(t.muted).child(this.open ? "⌃" : "⌄"));
+      .child(div().flex_none().text_size(11).text_color(t.muted).child(`${q.doneCount}/${total}`))
+      .when(q.reviewPending, (h) => h.child(div().id("qp-waiting").text_size(11.5).text_color(t.muted).child("Waiting for the reviewer's final done")))
+      .child(div().flex_none().text_size(11).text_color(t.muted).child(open ? "⌃" : "⌄"));
     const col = v_flex().gap(6).items_center().child(head);
-    if (this.open) {
+    if (open) {
       col.child(v_flex().id("qp-steps").w(340).p(8).rounded(12).bg(t.popover).border(1).border_color(t.border)
+        .child(h_flex().id("qp-steps-head").h(32).px(8).gap(8).items_center()
+          .child(div().min_w(0).max_w(140).truncate().text_size(12).font_semibold().text_color(t.foreground).child(q.title))
+          .child(div().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(`Complete the quest once all ${total} steps are done`)))
         .children(q.steps.map((s, i) => h_flex().id(`qp-step-${i}`).h(32).px(8).gap(9).items_center().text_size(12.5)
           .child(div().w(16).h(16).rounded(99).border(1).border_color(s.status === "done" ? t.done : t.border)
             .text_size(10).text_color(t.done).child(s.status === "done" ? "✓" : ""))
-          .child(div().flex_1().truncate().text_color(t.foreground).child(s.title))
-          .child(div().text_size(11.5).text_color(t.muted).child(s.owner ? `@${s.owner}` : ""))
-          .child(div().text_size(11.5).text_color(t.done).child(s.status === "done" ? "Done" : "")))));
+          .child(div().flex_1().min_w(0).truncate().text_color(s.status === "done" ? t.muted : t.foreground).child(s.title))
+          .child(div().text_size(11.5).text_color(t.dim).child(s.owner ? `@${s.owner}` : ""))
+          .child(div().text_size(11).text_color(t.done).child(s.status === "done" ? "Done" : "")))));
     }
     if (err) col.child(err);
     return col;

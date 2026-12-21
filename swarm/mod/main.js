@@ -462,10 +462,20 @@ export default class SwarmStudio extends View {
   }
 
   /** Publishes this chat's quest for the quest pill; setShared re-renders every mod, so only when it changed. */
-  publishQuest(key, selected) {
+  publishQuest(key, selected, liveIds = []) {
     try {
-      const summary = selected ? questSummary(selected, assignBays(selected).workers) : null;
-      const next = nextQuestMap(shared("swarm.quest"), key, summary);
+      const chat = key.split("|")[0].split(",").filter(Boolean);
+      const summary = selected ? questSummary(selected, assignBays(selected).workers, chat) : null;
+      // The first publish of a session replaces what an earlier session left in the persisted map.
+      const base = this.questPublished ? shared("swarm.quest") : {};
+      const cur = base?.[key];
+      this.wrote ??= {};
+      const live = new Set(liveIds);
+      // Another panel copy owns this key's live entry (different quest): leave it, or the two would flip it every poll.
+      if (summary && cur && cur.swarmId !== summary.swarmId && live.has(cur.swarmId) && this.wrote[key] !== cur.swarmId) return;
+      const next = nextQuestMap(base, key, summary, live);
+      this.questPublished = true;
+      if (summary) this.wrote[key] = summary.swarmId; else delete this.wrote[key];
       if (next) setShared("swarm.quest", next);
     } catch (e) { log.error("publish-quest", e); }
   }
@@ -477,7 +487,7 @@ export default class SwarmStudio extends View {
         if (res.code === 0 && res.stdout) {
           const parsed = JSON.parse(res.stdout);
           this.snapshot = parsed;
-          this.publishQuest(key, parsed?.selected);
+          this.publishQuest(key, parsed?.selected, (parsed?.swarms || []).map((x) => x.swarmId));
           this.followFeed();
           this.syncHallFile(parsed?.selected?.swarmId, cx);
           this.watchSwarm(parsed?.selected?.swarmId || null, cx);
