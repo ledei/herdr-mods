@@ -44,6 +44,7 @@ import { branchChip, composerContextStrip, detectQuestionPrompt, emptyState, foo
 import { openFile } from "./files.js";
 import { linkTarget, openWebUrl } from "./links.js";
 import { Composer } from "./composer.js";
+import { PinCard } from "./pins.js";
 import { Picker, attachmentMentionItems, hcMentionItems, menuView, slashItems, wheel as wheelMenu } from "./menus.js";
 import { DialogCard } from "./dialogs.js";
 import { Debug } from "./debug.js";
@@ -185,6 +186,7 @@ export default class HerdrChat extends View {
     this.cwd = p.cwd || null;
     this.store = new Store();
     this.timeline = new Timeline("herdr-chat-timeline", uiScale);
+    this.pinCard = new PinCard(this);
     this.expanded = new Set();
     this.localBtwCards = [];
     this.full = new Map();
@@ -287,7 +289,7 @@ export default class HerdrChat extends View {
     });
     this.composer = new Composer(cx, {
       placeholder: `Message ${PROVIDER_NAMES[this.provider ?? DEFAULT_PROVIDER] ?? "the agent"}…`,
-      onChange: (cx) => { this.updateMenu(cx); this.debug.mark(); cx.notify(); },
+      onChange: (cx) => { this.markTyping(); this.updateMenu(cx); this.debug.mark(); cx.notify(); },
       onPasteOther: (cx) => this.pasteImage(cx),
       // req logs a failure. An older host has no detach_image: its chips aren't the chat's copies.
       // A paste still being saved has no file yet: pasteImage detaches the one that comes.
@@ -359,6 +361,23 @@ export default class HerdrChat extends View {
     this.logLines.push(`${new Date().toISOString().slice(11, 23)} ${m}`);
     if (this.logLines.length > 60) this.logLines.shift();
     this.debug?.mark();
+  }
+
+  // The person is typing in the composer: the side panel's focus guard reads `panel.typing`
+  // (a time, fresh for 3 s), so nothing takes the focus meanwhile. At most once a second.
+  markTyping() {
+    const now = Date.now();
+    if (now - (this.typingSharedAt ?? 0) < 1000) return;
+    this.typingSharedAt = now;
+    setShared("panel.typing", now);
+  }
+
+  // A pin's message: scrolled to near the top when it's in the timeline.
+  revealMessage(pin, cx) {
+    const want = (pin.text ?? "").trim();
+    const hit = (r) => r.item && (r.item.id === pin.item || (want && (r.item.text ?? "").trim() === want));
+    if (this.timeline.reveal(hit)) return cx.notify();
+    this.flash(this.store.hasOlder ? "That message is further back: scroll up to load older messages" : "That message isn't in this chat's timeline any more", cx);
   }
 
   flash(text, cx) {
@@ -1795,6 +1814,7 @@ export default class HerdrChat extends View {
         this.composer.focus();
         break;
       case "newChat": return this.newChat(cx);
+      case "pins": return this.pinCard.toggle(cx, { key: true });
       default: this.log(`unknown shortcut ${a}`);
     }
     this.debug.mark();
@@ -2174,6 +2194,7 @@ export default class HerdrChat extends View {
     else if (a === "herdrchat_open_mentions") return this.toggleMentions(cx);
     else if (a === "herdrchat_escape") {
       if (m) this.composer.menu = null;
+      else if (this.pinCard.open) this.pinCard.close(cx);
       else if (this.store.state.dialog) this.answer("cancel", null, cx);
       else if (this.store.working()) this.abort(cx);
       else if (this.peekMode) return this.closePeek();
@@ -3907,6 +3928,8 @@ export default class HerdrChat extends View {
       copy: (id, text, cx) => this.copy(id, text, cx), copied: (id) => this.copiedAt.has(id),
       enlarge: (p, size, cx) => this.enlarge(p, size, cx), svgSize: (p) => this.svgSize(p), traceThumb: (p, w, h) => this.thumbsSeen?.add(p, w, h),
       traceActions: (id, list) => { this.hoverActions = { id, list }; },
+      // Pin on the hover bar: only with a host that keeps pins (an older one has no state.pins).
+      canPin: Boolean(this.store.state.pins), pinned: this.pinCard.pinnedIds(), pin: (it, cx) => this.pinCard.pinItem(it, cx),
       openFile: (p, line, cx) => this.openFile(p, line, cx), openLink: (url, cx) => this.openLink(url, cx), editResend: (it, cx) => this.editResend(it, cx),
       setHover: (id, on, cx) => this.setHover(id, on, cx), svgHover: this.svgHover ?? null,
       setSvgHover: (key, on, cx) => this.setSvgHover(key, on, cx), groupOpen: (id) => this.groups.get(id),
@@ -4042,6 +4065,7 @@ export default class HerdrChat extends View {
       .children(banner ? [div().flex_none().pt(10).child(this.column(div().child(banner)))] : [])
       .children(swarmBar ? [div().flex_none().pt(8).child(this.column(div().child(swarmBar)))] : []);
     for (const a of Object.keys(SHORTCUTS)) root = root.on_action(actionName(a), (_e, cx) => this.shortcut(a, cx));
+    root = root.on_action("herdrchat_pins_escape", (_e, cx) => this.pinCard.close(cx));
 
     if (empty) {
       // Startup notices (an extension's warning) don't end the empty state: they show under it.
@@ -4079,10 +4103,16 @@ export default class HerdrChat extends View {
     return this.hud(root
       // min_h: a dialog card taller than the chat gives way first (its list scrolls), and the chat keeps
       // a few lines to read (#52).
-      .child(div().relative().flex_1().min_h(TIMELINE_MIN).flex().flex_col()
+      .child(div().id("timeline-box").relative().flex_1().min_h(TIMELINE_MIN).flex().flex_col()
+        .on_size_change((sz, cx) => {
+          const k = this.timeline.scale();
+          const w = sz.width / k, h = sz.height / k;
+          if (Math.abs(w - this.pinCard.w) > 0.5 || Math.abs(h - this.pinCard.h) > 0.5) { this.pinCard.w = w; this.pinCard.h = h; cx.notify(); }
+        })
         .child(timeline)
         // Scrolled up: a band of background at the bottom edge, so ↓ Latest sits on it, never on text.
-        .when(!this.timeline.sticky, (e) => e.child(div().absolute().bottom(0).left(0).right(0).h(16).bg(alpha(t.background, 0.92)))))
+        .when(!this.timeline.sticky, (e) => e.child(div().absolute().bottom(0).left(0).right(0).h(16).bg(alpha(t.background, 0.92))))
+        .children(this.pinCard.view(t, cx)))
       // ↓ Latest (or ↓ Question) sits on the timeline's bottom edge, over the gap above the composer, not the text.
       // pt: room between the last output and the composer (feedback row 5)
       // It shrinks to the chat's height when a dialog card is taller than that (many questions, long

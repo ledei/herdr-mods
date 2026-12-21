@@ -2204,9 +2204,14 @@ export class Chat {
     return `${v.rev}:${v.pins.map((p) => p.id).join(",")}`;
   }
 
-  /** The tail for the next prompt: once per host, session and compaction, and again after the person changed the poster or pins. */
+  /**
+   * The tail for the next prompt, while the chat has a poster or a pin: once per host, session and
+   * compaction, and again after the person changed them. An empty card costs the agent nothing.
+   */
   private pinTail(): string | null {
     if (!this.pins) return null;
+    const v = this.pins.view();
+    if (!v.poster.trim() && !v.pins.length) return null;
     const key = this.pinsKey();
     if (key === this.pinsSentRev) return null;
     this.pinsSentRev = key;

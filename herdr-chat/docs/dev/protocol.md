@@ -808,3 +808,45 @@ rateLimit: { provider: string; window?: string; resetAt?: number | null; message
 | op | args | data | notes |
 |---|---|---|---|
 | `switch_provider` | `provider`, `model?`, `thinking?`, `mode?`, `continueNow?` | `{provider, checkpointPrepared, checkpointPath}` | Refused while `phase` is `"working"`, `"compacting"`, or `"handoff"`. Lazily prepares a redacted `.md` transcript under `<stateDir>/handoffs/<chat>.md` and a bounded `<conversation-checkpoint>` (delivered via `--append-system-prompt-file` on Claude, `developerInstructions` on Codex `thread/start`, and hidden first-turn prefix on ACP without mutating timeline user items). Boots the new adapter and rolls back cleanly if startup fails. Updates `<stateDir>/chats/<chat>.segments.json`, `<stateDir>/chats/<chat>.json`, OSC 7501 `app=`, `Timeline.tools`, `capabilities`, `commands`, and `ChatState`. |
+
+## v3.14: the Pinned card (additive)
+
+One short Markdown poster per chat, plus pinned messages; the person and the agent both write them. The host keeps
+them in `<stateDir>/pins/<chat>.json` (0600, this PC only; host/pins.ts) and is their one writer: the mod and the
+agent's `herdr-chat pin` (host/pincli.ts) both go through the ops below.
+
+### ChatState
+
+```ts
+pins: {
+  poster: string; rev: number;
+  edited: { by: "you" | "agent"; at: number; lines: number } | null; // the footer
+  undo: boolean;          // the agent's last edit can be taken back
+  marks: string[];        // lines the agent changed since the person last opened the card
+  unseen: number;         // the agent's changes since then (the tab's count)
+  pins: { id; text; author; by: "you" | "agent"; at; ts: number | null; item?: string }[]; // newest first
+  waiting: number;        // agent edits held while the person types
+} | null;                 // null: no state dir. A mod meeting an older host (no `pins`) shows no tab and no Pin button
+```
+
+### Ops
+
+| op | args | reply | notes |
+|---|---|---|---|
+| `pins` | | the `pins` state | |
+| `pin_poster` | `text` (the whole poster) or `append` (a line); `rev`: the rev the writer's text started from; `as: "agent"` for the agent | `pins` + `queued` | merges line by line against `rev` (a clash keeps both lines, the person's first). The person's later saves don't count against their own buffer. An agent write within 2.5 s of the person's last keystroke waits (`queued`, `waiting`) and lands once they stop |
+| `pin_undo` | | `pins` | takes back the agent's last edit, keeping the person's lines since |
+| `pin_seen` | | `pins` | the person opened the card: clears `marks` and `unseen` |
+| `pin_message` | `item` (a timeline id), or `text` (words from a message: the latest that has them), or `last: true` (the agent's last answer); `as` | `pins` | a snapshot of the text, its author and time; `item` is relinked by text after a restart or compaction |
+| `pin_remove` | `pin`; `as` | `pins` | |
+
+### The agent's side
+
+- The host sets `HERDR_CHAT_ID` and `HERDR_CHAT_STATE_DIR`, which every agent inherits; `bin/herdr-chat pin`
+  (`read`, `write`, `append`, `message`, `unpin`, `json`, `help`) finds the chat by them.
+- After a prompt the host adds `<chat-poster rev="N" key="K">…</chat-poster>`: the line that names the command by its
+  full path, the poster and the pinned messages. Sent on a host's first prompt, after a compaction or a new session,
+  and when the person changed the poster or the pins; never for a slash command, never for the agent's own change,
+  and never on its own: the person's edits don't wake the agent.
+- `K` is the chat's own key, kept in the pins file and never on the wire. The timeline drops only a tail with that key
+  at the very end of a user message, so no message (an `hc send` from another agent) can hide text from the person.

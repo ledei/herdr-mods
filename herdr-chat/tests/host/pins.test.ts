@@ -154,7 +154,7 @@ test("host: the poster goes to the agent after its next prompt, never shows in t
     assert.deepEqual(c.state.pins.pins, []);
     await c.req("send", { text: "first" });
     await c.waitFor((x) => idle(x) && x.items.some((i: any) => i.kind === "assistant"), 5000);
-    assert.match(prompts(h)[0]!, /^first\n\n<chat-poster rev="0" key="[0-9a-f]{16}">[\s\S]*bin\/herdr-chat pin[\s\S]*<\/chat-poster>$/, "the pointer line, once per host");
+    assert.equal(prompts(h)[0], "first", "an empty card costs the agent nothing");
     assert.deepEqual(userTexts(h), ["first"], "the bubble shows what you typed");
 
     const before = h.piCommands().length;
@@ -165,7 +165,7 @@ test("host: the poster goes to the agent after its next prompt, never shows in t
 
     await c.req("send", { text: "second" });
     await c.waitFor((x) => idle(x) && x.items.filter((i: any) => i.kind === "assistant").length === 2, 5000);
-    assert.match(prompts(h)[1]!, /^second\n\n<chat-poster rev="1" key="[0-9a-f]{16}">[\s\S]*Ship the gate/);
+    assert.match(prompts(h)[1]!, /^second\n\n<chat-poster rev="1" key="[0-9a-f]{16}">\n[^\n]*`\/\S+\/bin\/herdr-chat pin`[\s\S]*Ship the gate[\s\S]*<\/chat-poster>$/, "the poster, with the line that points at the command");
     await c.req("send", { text: "third" });
     await c.waitFor((x) => idle(x) && x.items.filter((i: any) => i.kind === "assistant").length === 3, 5000);
     assert.equal(prompts(h)[2], "third", "unchanged: no tail");

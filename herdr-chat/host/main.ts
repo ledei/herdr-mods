@@ -2,7 +2,8 @@
 // herdr-chat-host: serve | run | tui-session | inspect | send | op | build
 import { randomBytes } from "node:crypto";
 import { appendFileSync, mkdirSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import { Chat } from "./chat.ts";
 import { Attachments } from "./attachments.ts";
@@ -21,6 +22,7 @@ import { appHomeOf, labelSelf, newChatId, planSubagent } from "./subagent.ts";
 import { readChatConfig } from "./settings.ts";
 import { PaneWatch } from "./panewatch.ts";
 import { hostBuild } from "./build.ts";
+import { chatEnv } from "./providers/env.ts";
 import { pinCli, PIN_USAGE } from "./pincli.ts";
 
 const USAGE = `herdr-chat-host serve   --chat <id> --cwd <dir> --state-dir <dir> [--provider pi] [--session <file>] [--after-pid <pid> [--model <provider/id>] [--thinking <level>]] [--app-home <dir>] [--<provider> <cmd>] [-- <agent args>]
@@ -62,8 +64,11 @@ async function serve(a: Args, extra: { hint?: string; warning?: string | null } 
   const sessionArg = a.flags.get("session")?.[0];
   const session = sessionArg ? resolve(sessionArg) : null;
   // The agent's `herdr-chat pin` finds its chat by these (pincli.ts).
-  process.env.HERDR_CHAT_ID = chatId;
-  process.env.HERDR_CHAT_STATE_DIR = stateDir;
+  // Only the agent's environment (providers/env.ts), not the host's: its ambient hooks run as before.
+  chatEnv.HERDR_CHAT_ID = chatId;
+  chatEnv.HERDR_CHAT_STATE_DIR = stateDir;
+  // …and by name: this checkout's or release's bin, after the person's own PATH (Windows has no sh shim: the tail names the entry).
+  if (process.platform !== "win32") chatEnv.PATH = [process.env.PATH, join(dirname(fileURLToPath(import.meta.url)), "..", "bin")].filter(Boolean).join(delimiter);
   const terminalId = process.env.HC_TERMINAL_ID ?? null;
   const logDir = join(stateDir, "logs");
   mkdirSync(logDir, { recursive: true, mode: 0o700 });

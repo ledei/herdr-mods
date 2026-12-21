@@ -2,6 +2,7 @@
 // events and `get_messages` history into normalized events, and carries out
 // the core's commands. The settle fallback (a `get_state` probe after a quiet
 // spell) lives here because it is Pi's.
+import { withChatEnv } from "../env.ts";
 import { basename, dirname } from "node:path";
 import { PiProcess } from "./rpc.ts";
 import { execFileResolved, resolveCommand, withEnv } from "../../process.ts";
@@ -213,7 +214,7 @@ export class PiAdapter implements ProviderAdapter {
     this.pendingCheckpoint = opts?.checkpoint ?? null;
     const args = ["--mode", "rpc", ...this.opts.args, ...(session ? ["--session", session] : [])];
     host.log(`spawn ${this.opts.command} ${args.join(" ")}`);
-    const env = { ...process.env, HERDR_CHAT_HOST: "1" };
+    const env = { ...withChatEnv(), HERDR_CHAT_HOST: "1" };
     const pi = new PiProcess({ command: this.opts.command, args, cwd: this.opts.cwd, env });
     this.proc = pi;
     pi.onEvent = (rec) => this.proc === pi && this.onRecord(rec);

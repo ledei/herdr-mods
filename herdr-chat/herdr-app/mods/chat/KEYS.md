@@ -20,6 +20,7 @@ own Linux keys, the desktop and the chat's text fields leave free:
 | `latest` | Ctrl+Shift+↓ |
 | `focusComposer` | Ctrl+L |
 | `newChat` | Ctrl+Alt+N |
+| `pins` | Ctrl+Alt+P |
 
 The others are the same as on macOS. Ctrl+C is a text field's copy there, so
 `stop` on Ctrl+C works outside the composer and the pickers' fields only (the
@@ -45,6 +46,7 @@ Konsole's Ctrl+Alt+T).
 | `latest` | ⇧⌘B (`cmd-shift-b`) | Scrolls to the latest message. |
 | `focusComposer` | ⌘L (`cmd-l`) | Puts the keyboard back in the composer and closes an open picker. |
 | `newChat` | ⇧⌘N (`cmd-shift-n`) | Opens a new chat tab with the same agent in the same folder. |
+| `pins` | ⌥⌘P (`cmd-alt-p`) | Opens or closes the Pinned card: the chat's poster and pinned messages. Opened by a key, the tab stays for the chat even with nothing pinned. Esc closes it. Not ⇧⌘P: that is Herdr's command palette. |
 
 `steer` and `followUp` work in the composer only. In a menu Enter picks, and
 on an approval card with nothing typed it answers. Shift+Enter is always a new

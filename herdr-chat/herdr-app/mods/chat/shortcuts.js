@@ -28,6 +28,7 @@ export const SHORTCUTS = {
   latest: "Scroll to the latest message",
   focusComposer: "Focus the composer",
   newChat: "New chat in this folder, same agent",
+  pins: "Open or close the Pinned card (the chat's poster and pinned messages)",
 };
 
 export const actionName = (a) => `herdrchat_k_${a}`;

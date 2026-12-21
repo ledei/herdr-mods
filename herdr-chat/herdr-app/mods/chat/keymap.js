@@ -19,6 +19,7 @@ import { appHome, exec, watchFolder } from "herdr";
 import { bindComposerKeys } from "./composer.js";
 import { bindSelectKeys } from "./selection.js";
 import { bindShortcuts } from "./shortcuts.js";
+import { bindPinKeys } from "./pins.js";
 import { PLATFORM } from "./platform.js";
 
 const AFTER_WRITE = [300, 1500]; // ms after the last write to keys.json: the installs
@@ -32,6 +33,7 @@ function install(cx) {
   bindComposerKeys(cx);
   bindShortcuts(cx);
   bindSelectKeys(cx);
+  bindPinKeys(cx);
 }
 
 // Each watching chat sees the write; the installs are no chat's, so one that
