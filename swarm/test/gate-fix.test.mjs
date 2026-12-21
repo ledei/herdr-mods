@@ -82,6 +82,9 @@ test('G5: agents cannot post as the person, as the council, an approval or a rep
   await assert.rejects(post({ from: 'user' }), /reserved|person/i);
   await assert.rejects(post({ kind: 'approved' }), /kind/);
   await assert.rejects(post({ kind: 'report' }), /kind/);
+  for (const kind of [' report', 'report ', ' Approved\t', '\nREPORT']) await assert.rejects(post({ kind }), /kind/, JSON.stringify(kind)); // r2 nit
+  await post({ kind: ' Status ' });
+  assert.equal(s.posts(id).at(-1).kind, 'status');
   const worker = s.make('t99');
   await assert.rejects(worker.callTool('swarm_report', { swarm_id: id, text: 'fake' }), /coordinator/);
   assert.equal(s.plan(id).stage, 'forge');

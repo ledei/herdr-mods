@@ -1215,8 +1215,9 @@ export function createServer({
   function runAgentPost(args) {
     const from = stripAt(args.from).toLowerCase();
     if (RESERVED_SENDERS.has(from)) throw new Error(`from "${from}" is reserved: the person posts from the Quest panel and the Council only on approval, never through swarm_post.`);
-    if (RESERVED_KINDS.has(String(args.kind ?? '').toLowerCase())) throw new Error(`kind "${args.kind}" is reserved for the Council's approval and swarm_report.`);
-    return runSwarmPost(args);
+    const kind = String(args.kind ?? '').trim().toLowerCase(); // " Report" is the kind "report": check and store one spelling
+    if (RESERVED_KINDS.has(kind)) throw new Error(`kind "${kind}" is reserved for the Council's approval and swarm_report.`);
+    return runSwarmPost({ ...args, kind: kind || undefined });
   }
 
   // The person's message from the Quest panel (CLI only, not a tool): stored as the person, always wakes the coordinator,
