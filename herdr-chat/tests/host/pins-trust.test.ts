@@ -174,3 +174,12 @@ test("S7: random person edits and agent writes from stale revs never lose a line
     }
   }
 });
+
+test("a long run of spaces before the tail is checked in linear time (verifier N2: /\\s+$/ took 2.7 s)", () => {
+  const key = "k".repeat(64);
+  const text = "x" + " ".repeat(80_000) + "y" + `<chat-poster rev="1" sig="${"a".repeat(32)}">\nb\n</chat-poster>`;
+  const t0 = performance.now();
+  assert.equal(stripPosterTail(text, key), text, "a wrong signature keeps the block");
+  posterTail({ rev: 1, poster: "", pins: [] } as any, "herdr-chat", key, "x" + " ".repeat(80_000) + "y");
+  assert.ok(performance.now() - t0 < 50, `took ${(performance.now() - t0).toFixed(0)} ms`);
+});

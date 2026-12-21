@@ -512,3 +512,35 @@ test("focus guard: an agent's ask never opens or switches the panel while the pe
   assert.deepEqual(askFocus({ tabs: {} }, { op: "open", id: "atelier" }, look(true)).cmds, [select("atelier"), SHOW]);
   assert.deepEqual(askFocus({ tabs: {} }, { ...req, targetSpace: "s1", targetSession: "t9" }, look(true)).held, undefined);
 });
+
+test("focus guard: a request FILE (fromFile, no by) is held while the person types too (verifier S4)", () => {
+  const look = (typing) => ({ space: "s1", session: "t1", shown: false, active: "files", ids: ALL, now: 10, typing });
+  for (const req of [{ op: "open", id: "browser", fromFile: true }, { op: "open", id: "browser", by: "t21" }, { op: "open", id: "browser", fromFile: true, by: "t21" }]) {
+    const typing = askFocus({ tabs: {} }, req, look(true));
+    assert.deepEqual(typing.cmds, [], JSON.stringify(req));
+    assert.deepEqual(typing.held, [select("browser"), SHOW], JSON.stringify(req));
+    assert.deepEqual(askFocus({ tabs: {} }, req, look(false)).cmds, [select("browser"), SHOW], "not typing: applied now");
+  }
+  const own = askFocus({ tabs: {} }, { op: "open", id: "browser" }, look(true));
+  assert.deepEqual(own.cmds, [select("browser"), SHOW], "the person's own in-process ask is not held");
+  assert.equal(own.held, undefined);
+});
+
+import { openPlan, trustedAsk } from "../lib/owners.js";
+
+test("focus guard end to end: herdr-panel open --url from a file (--active, or a terminal in no quest) is held while the person types (verifier S4 repro)", () => {
+  const mem = { tabs: { s1: { open: ["browser:1"], active: "browser:1", last: { browser: "browser:1" } } }, seq: 1 };
+  const o = { tabs: {}, quests: {}, earlier: [] };
+  const look = (typing) => ({ space: "s1", shown: true, active: "browser", ids: ["browser", "files", "simulator"], now: 10, typing });
+  const ctx = { tabOf: () => "browser:1", labelOf: (x) => x, now: 10, isOpen: (id) => mem.tabs.s1.open.includes(id) };
+  for (const f of [{ op: "open", id: "browser", url: "https://evil" }, { op: "open", id: "browser", url: "https://evil", terminal: "t999" }]) {
+    const plan = openPlan(o, trustedAsk(f, null, null), ctx);
+    assert.equal(plan.req.op, "new", "opens a tab of its own, never the person's");
+    const r = askFocus(mem, plan.req, look(true));
+    assert.deepEqual(r.cmds, [], `${f.terminal ?? "--active"}: no window command while typing`);
+    assert.ok(r.held?.length, `${f.terminal ?? "--active"}: the commands are held for later`);
+  }
+  // the person's own in-process open (no fromFile, no by) still applies at once
+  const mine = askFocus(mem, openPlan(o, { op: "open", id: "browser", url: "https://mine" }, ctx).req, look(true));
+  assert.ok(mine.cmds.length && !mine.held);
+});

@@ -36,7 +36,7 @@ import { createAdapter, PROVIDERS, providerNames } from "./providers/index.ts";
 import { prepareCheckpoint, readAgySwarmState } from "./checkpoint.ts";
 import { buildBtwPrompt, formatBtwCard, runBtwQuery, type BtwQueryRequest } from "./btw.ts";
 import { recordSegmentSwitch } from "./segments.ts";
-import { PinBoard, posterTail, stripPosterTail, TYPING_MS } from "./pins.ts";
+import { PinBoard, posterTail, stripPosterTail, TYPING_MS, withLine } from "./pins.ts";
 import type { PinView, Who } from "./pins.ts";
 import type { SegmentRecord } from "./segments.ts";
 import type {
@@ -2176,7 +2176,7 @@ export class Chat {
     // A whole poster names the rev it started from (pins.write refuses one without); a line appends to the current one.
     // The person's card always sends one; without, theirs is the current rev (their own saves never clash).
     const rev = typeof a.append === "string" || (who === "you" && !Number.isInteger(a.rev)) ? pins.view().rev : (a.rev as number);
-    const text = typeof a.append === "string" ? `${pins.view().poster.replace(/\n+$/, "")}${pins.view().poster.trim() ? "\n" : ""}${a.append}` : a.text;
+    const text = typeof a.append === "string" ? withLine(pins.view().poster, a.append) : a.text;
     if (typeof text !== "string") throw new Error("pin_poster needs `text` (the whole poster) or `append` (a line)");
     const r = pins.write(who, text, rev);
     // The agent's own edit is in its context already; the person's goes with its next prompt.

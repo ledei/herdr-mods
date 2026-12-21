@@ -853,6 +853,7 @@ the registry's token, so this holds against the agent's tools, not against code 
   and when the person changed the poster or the pins; never for a slash command, never for the agent's own change,
   and never on its own: the person's edits don't wake the agent.
 - `S` signs the rev, the exact text of the tail and the message before it (HMAC-SHA256) with the chat's own key, kept in the pins file and never
-  on the wire. The timeline drops only the last block of a user message, running to its very end, whose `S` matches its
+  on the wire. The key is not sent to the agent, but the agent runs as the same OS user and can read the pins file, so
+  this holds against what the agent sends and the messages it writes, not against code that reads that file. The timeline drops only the last block of a user message, running to its very end, whose `S` matches its
   text, so nothing the agent or a message (an `hc send` from another agent) writes can hide other text from the person.
 - `write` needs `--rev`, the rev the agent read (the tail's or `herdr-chat pin`'s).
