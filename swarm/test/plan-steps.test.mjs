@@ -1,4 +1,4 @@
-// Quest progress follows the approved plan's steps (not one row per worker); the wrap-up card hides once everyone is stopped.
+// Quest progress follows the approved plan's steps (not one row per worker); the wrap-up card's rows and its Hide rule.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createServer } from '../bin/herdr-swarm.mjs';
 import { appendPost, readPlan, readMembers, writeMembers } from '../lib/store.mjs';
-import { assignBays, deriveProgress, questSummary, wrapUpLines } from '../mod/view-state.js';
+import { assignBays, deriveProgress, questSummary, wrapUpHidden, wrapUpLines, wrapUpSeen } from '../mod/view-state.js';
 
 const PLAN = `# Plan\n\n## Steps\n\n### Step 1: core\n- owner: core-dev\n- owns: src/core/\n- done: tests pass\n\n### 2. ui: the screens (mod)\n- owner: ui-dev\n- owns: src/ui/\n- done: screenshot ok\n`;
 
@@ -116,18 +116,24 @@ test('deriveProgress with plan steps: a step done only by review posts is done v
   assert.equal(q.totalCount, 3);
 });
 
-test('wrapUpLines: hidden once everyone is stopped with nothing left; shown for a live member or a leftover worktree', () => {
-  const sel = (members) => ({ swarmId: 's', members, posts: [{ from: 'a', kind: 'done', text: 'ok' }, { from: 'b', kind: 'done', text: 'ok' }] });
+test('wrapUpLines: shown once every crew member is done (stopped ones too, as before); a stopped worktree with leftover work shows it', () => {
+  const sel = (members) => ({ swarmId: 's', plan: { stage: 'keep' }, members, posts: [{ from: 'a', kind: 'done', text: 'ok' }, { from: 'b', kind: 'done', text: 'ok' }] });
   const lines = (s) => wrapUpLines(s, assignBays(s).workers);
-  assert.equal(lines(sel({ a: { status: 'killed' }, b: { status: 'killed' } })), null);
-  assert.equal(lines(sel({ a: { status: 'killed', landing: { dirty: false, ahead: 2, merged: true } }, b: { status: 'killed' } })), null);
-  const alive = lines(sel({ a: { status: 'waiting', live: { state: 'live', status: 'idle' } }, b: { status: 'killed' } }));
-  assert.deepEqual(alive.map((l) => [l.name, l.state]), [['a', 'no worktree']]);
+  assert.deepEqual(lines(sel({ a: { status: 'killed' }, b: { status: 'killed' } })).map((l) => [l.name, l.state]), [['a', 'no worktree'], ['b', 'no worktree']]);
   const left = lines(sel({ a: { status: 'killed', landing: { dirty: true, ahead: 0, merged: true } }, b: { status: 'killed' } }));
-  assert.deepEqual(left.map((l) => [l.name, l.state, l.ok]), [['a', 'uncommitted changes', false]]);
+  assert.deepEqual(left.map((l) => [l.name, l.state, l.ok]), [['a', 'uncommitted changes', false], ['b', 'no worktree', true]]);
   assert.equal(lines(sel({ a: { status: 'working', live: { state: 'live', status: 'working' } }, b: { status: 'killed' } })), null, 'not while someone works');
-  const keep = { ...sel({ a: { status: 'killed', landing: { dirty: true, ahead: 0, merged: true } }, b: { status: 'killed' } }), plan: { stage: 'keep' } };
-  assert.equal(lines(keep), null, 'never at the Keep once all are stopped');
+});
+
+test('wrapUpHidden: a dismissal holds until a new member joins or a landing turns dirty or unmerged', () => {
+  const line = (name, ok = true) => ({ name, ok });
+  const seen = wrapUpSeen([line('a'), line('b', false)]);
+  assert.deepEqual(seen, { names: ['a', 'b'], unmerged: ['b'] });
+  assert.equal(wrapUpHidden(null, [line('a')]), false);
+  assert.equal(wrapUpHidden(seen, [line('b', false), line('a')]), true);
+  assert.equal(wrapUpHidden(seen, [line('a'), line('b')]), true, 'work getting merged keeps it hidden');
+  assert.equal(wrapUpHidden(seen, [line('a'), line('b', false), line('c')]), false, 'a new member brings it back');
+  assert.equal(wrapUpHidden(seen, [line('a', false), line('b', false)]), false, 'a landing turning dirty brings it back');
 });
 
 const LIVE = path.join(os.homedir(), '.config/herdr-app/data/herdr-swarm/quest-approval-gate');

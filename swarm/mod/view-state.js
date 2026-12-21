@@ -422,29 +422,32 @@ function planStepProgress(selected, planSteps) {
 const beforeApprovalStage = (plan) => ["summons", "archive", "council"].includes(plan?.stage);
 
 /**
- * The "Everyone is done" card's rows, or null when the card should hide: only once every live crew member is done,
- * and only while one is still alive or a worktree (a stopped member's too) holds uncommitted or unmerged work.
+ * The "Everyone is done" card's rows, or null while a crew member is not done yet. Each row: the member, its landing
+ * state ("no worktree", "uncommitted changes", "N unmerged commits", "merged") and `ok` when nothing is left to merge.
  */
 export function wrapUpLines(selected, workerNodes = []) {
   if (!selected || selected.readOnly) return null;
-  const members = selected.members && typeof selected.members === "object" ? selected.members : {};
-  // At the Keep, once everyone is stopped, the person reviews: no card (Complete quest refuses or reports unmerged work).
-  if (gateOf(selected.plan).stage === "keep" && Object.values(members).every((m) => !m || isGone(m))) return null;
-  const nodes = new Map(workerNodes.map((n) => [n.name, n]));
-  const lines = [];
-  for (const [name, m] of Object.entries(members)) {
-    if (!m) continue;
-    const gone = isGone(m);
-    const node = nodes.get(name);
-    if (!gone && node?.status !== "done") return null;
-    const l = m.landing || null;
+  const crew = workerNodes.filter((n) => !n.isCoordinator);
+  if (!crew.length || crew.some((n) => n.status !== "done")) return null;
+  return crew.map((n) => {
+    const l = n.landing;
     const ok = !l || (!l.dirty && (l.ahead === 0 || l.merged));
-    if (gone && ok) continue;
     const state = !l ? "no worktree" : l.dirty ? "uncommitted changes" : !ok ? `${l.ahead} unmerged commit${l.ahead === 1 ? "" : "s"}` : "merged";
-    const provider = node?.providerMeta || providerMeta(m.provider || "claude");
-    lines.push({ name, displayName: `@${name}`, providerMeta: provider, state, ok });
-  }
-  return lines.length ? lines : null;
+    return { name: n.name, displayName: n.displayName, providerMeta: n.providerMeta, state, ok };
+  });
+}
+
+/** What a Hide of the wrap-up card saw: the member names and those with work left to merge. */
+export function wrapUpSeen(lines) {
+  return { names: lines.map((l) => l.name).sort(), unmerged: lines.filter((l) => !l.ok).map((l) => l.name).sort() };
+}
+
+/** True while a Hide still holds: no member joined since, and no landing turned dirty or unmerged since. */
+export function wrapUpHidden(seen, lines) {
+  if (!seen || !Array.isArray(seen.names)) return false;
+  const names = new Set(seen.names);
+  const unmerged = new Set(Array.isArray(seen.unmerged) ? seen.unmerged : []);
+  return lines.every((l) => names.has(l.name) && (l.ok || unmerged.has(l.name)));
 }
 
 /** The approval gate of a plan: { stage, council, awaiting }. No stage means a quest from before the gate (it runs as a forge). */
