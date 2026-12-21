@@ -265,7 +265,8 @@ export class ChatServer implements Sink {
     const id = rec.id;
     const op = String(rec.op ?? "");
     try {
-      const data = await this.chat.op(op, rec);
+      // Only the mod's own connection acts as the person (pins.ts); every other client is the agent's.
+      const data = await this.chat.op(op, rec, { person: client.kind === "mod" });
       // An op's effects reach every client before its result.
       this.chat.flush();
       client.send({ t: "res", id, ok: true, data: data ?? {} });
