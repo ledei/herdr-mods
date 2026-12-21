@@ -1,6 +1,9 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { appHome, checking, closeOverlay, exec, focused, hc, home, knownAgents, notify, openOverlay, panes, props, readTextFile, run, setShared, shared, spaces, terminals, theme } from "herdr";
+import { devlog } from "./devlog.js";
+const log = devlog("handoff");
+const LOADED = new Date().toISOString(); // module code runs once per source version: a new value means a reload
 
 const MODES = ["reviewer", "worktree", "split"];
 const PARTNERS = [["codex-coworker", "Codex"], ["agy-coworker", "Antigravity"], ["claude-coworker", "Claude"]];
@@ -32,8 +35,10 @@ export default class HandoffMenu extends View {
     this.handle = cx.focus_handle();
     this.handle.focus();
     if (checking()) return;
+    log("init", { loaded: LOADED });
+    log.watchGaps(cx);
     cx.spawn(async (cx) => {
-      try { this.agents = (await knownAgents({ on: this.ctx().machine })).filter((a) => a.installed); } catch {}
+      try { this.agents = (await knownAgents({ on: this.ctx().machine })).filter((a) => a.installed); } catch (e) { log.error("knownAgents", e); }
       try { cx.notify(); } catch {}
     });
   }

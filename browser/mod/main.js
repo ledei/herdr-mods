@@ -5,6 +5,9 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
 import { exec, appHome, checking, notify, nextCommand, theme, settings, spaces, panes, shared, setShared, openOverlay, layout, window, run, focused } from "herdr";
+import { devlog } from "./devlog.js";
+const log = devlog("browser");
+const LOADED = new Date().toISOString(); // module code runs once per source version: a new value means a reload
 import net from "net";
 import { readFile, exists } from "fs/promises";
 import { DEVICE_PRESETS, DEFAULT_PRESET_ID, deviceFromPreset, customDevice, effectiveSize, fitScale, viewportOp, sanitizeSavedDevice } from "./devices.js";
@@ -136,6 +139,8 @@ export default class Browser extends View {
     this.closedSeen = shared(CLOSED); // an earlier close is not news
     this.bindKeys(undefined, cx);
     if (checking()) return;
+    log("init", { loaded: LOADED });
+    log.watchGaps(cx);
     cx.timer.every(3000, (cx) => this.watchKeys(cx));
     cx.timer.every(250, (cx) => this.nativeTick(cx));
     // A hidden copy doesn't draw (or an overlay opened above the native view): hide the page within a frame, not at the
@@ -306,6 +311,7 @@ export default class Browser extends View {
       try {
         await this.nativeSession(cx);
       } catch (e) {
+        log.error("session", e);
         this.setStatus(`Browser error: ${e?.message ?? e}`, cx);
       }
       if (this.closed) return;
@@ -772,6 +778,8 @@ export default class Browser extends View {
 
   async close() {
     this.closed = true;
+    log("close");
+    void log.flush();
     if (this.nsock) { this.nraw({ op: "quit" }); await this.nq; this.nend?.(); }
   }
 

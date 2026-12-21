@@ -9,6 +9,9 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { theme, checking, props, layout, run, focused, panes, appHome, exec, readTextFile, notify, nextCommand, shared, setShared } from "herdr";
+import { devlog } from "./devlog.js";
+const log = devlog("ios-sim");
+const LOADED = new Date().toISOString(); // module code runs once per source version: a new value means a reload
 import net from "net";
 import { placement, origin, tooWide, inPanel, blockOf } from "./place.js";
 import { merge, chosen } from "./devices.js";
@@ -119,6 +122,8 @@ export default class IosSim extends View {
     this.handle = cx.focus_handle();
     this.closedSeen = shared(CLOSED); // an earlier close is not news
     if (checking()) { this.devices = []; return; }
+    log("init", { loaded: LOADED });
+    log.watchGaps(cx);
     cx.spawn(async (cx) => this.connectLoop(cx));
     cx.timer.every(LEASE_MS, (cx) => this.tick(cx));
     // A hidden copy doesn't draw (or an overlay opened above the screen): hide the screen within a frame, not at the
@@ -151,7 +156,7 @@ export default class IosSim extends View {
   async connectLoop(cx) {
     for (;;) {
       if (this.wanted()) {
-        try { await this.session(cx); } catch (e) { this.problem = String(e?.message ?? e); }
+        try { await this.session(cx); } catch (e) { if (String(e?.message ?? e) !== this.problem) log.error("session", e); this.problem = String(e?.message ?? e); }
         this.sock = null;
         this.attached = null;
         cx.notify();
@@ -417,6 +422,8 @@ export default class IosSim extends View {
   // The runtime's cleanup hook (the block went away, another layout, Herdr quit).
   // One direct write: the runtime cancels cleanup after 250 ms, before a queued write may run.
   async close() {
+    log("close");
+    void log.flush();
     const bye = JSON.stringify({ op: "hide", tag: this.tag }) + "\n" + JSON.stringify({ op: "quit" }) + "\n";
     await this.sock?.write(bye).catch(() => {});
   }

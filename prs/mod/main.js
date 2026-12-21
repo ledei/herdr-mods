@@ -17,6 +17,9 @@ import {
   watchFolder,
   window,
 } from "herdr";
+import { devlog } from "./devlog.js";
+const log = devlog("prs");
+const LOADED = new Date().toISOString(); // module code runs once per source version: a new value means a reload
 import { colors, iconBtn, pillTab, timeAgo } from "./views/ui.js";
 import {
   buildBlockersPrompt,
@@ -113,6 +116,8 @@ export default class PrsPanel extends View {
     this.reviewerInput.on("submit", (_e, cx) => this.requestReviewer(cx));
 
     if (checking()) return;
+    log("init", { loaded: LOADED });
+    log.watchGaps(cx);
 
     const ctx = this.currentSession();
     this.state.sessionKey = ctx.key;
@@ -125,6 +130,8 @@ export default class PrsPanel extends View {
 
   close() {
     this.closed = true;
+    log("close");
+    void log.flush();
     try { this.folderWatch?.cancel(); } catch {}
     for (const st of [
       this.linkInput,
@@ -171,6 +178,7 @@ export default class PrsPanel extends View {
       const code = parsed?.code || (/not logged in|auth login/i.test(message) ? "GH_UNAUTH" : /ENOENT|not installed|command not found/i.test(message) ? "GH_MISSING" : "CLI_ERROR");
       return { ok: false, error: { code, message } };
     } catch (err) {
+      log.error("cli", err);
       const message = err instanceof Error ? err.message : String(err);
       const code = /ENOENT/i.test(message) ? "CLI_MISSING" : "NETWORK";
       return { ok: false, error: { code, message } };
