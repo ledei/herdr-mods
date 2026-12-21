@@ -316,7 +316,7 @@ export function createServer({
     return map;
   }
 
-  // herdr-chat registry: chats/<chat>.json = {chat, terminal, sessionFile}. A herdr restart re-hosts the same
+  // herdr-chat registry: chats/<chat>.json = {chat, terminal, sessionFile, pid, cwd}. A herdr restart re-hosts the same
   // Claude session under a NEW terminal and chat id, so identity is the sessionFile, not the terminal.
   function readChatRegistry() {
     const dir = path.join(chatStateDir(), 'chats');
@@ -325,45 +325,78 @@ export function createServer({
     const out = [];
     for (const n of names) {
       const reg = readJson(path.join(dir, n), null);
-      if (reg && typeof reg === 'object') out.push({ chatId: reg.chat || n.slice(0, -5), terminal: reg.terminal ?? null, sessionFile: reg.sessionFile ?? null, startedAt: Number(reg.startedAt) || 0 });
+      if (reg && typeof reg === 'object') out.push({ chatId: reg.chat || n.slice(0, -5), terminal: reg.terminal ?? null, sessionFile: reg.sessionFile ?? null, startedAt: Number(reg.startedAt) || 0, pid: reg.pid ?? null, cwd: reg.cwd ?? null });
     }
     return out;
   }
 
-  // chatId/sessionFile of the chat hosted on `terminal` (or named `chatId`), or {} when the registry has no match.
-  function chatIdentity({ terminal = null, chatId = null } = {}) {
-    const hit = readChatRegistry().find((r) => (chatId && r.chatId === chatId) || (terminal && r.terminal === terminal));
+  const pidAlive = (pid) => {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
+  };
+  const isLiveTerm = (t) => Boolean(t) && (t.state === undefined || t.state === 'live');
+  // A registry entry names a terminal only while its host process lives or that live terminal sits in the chat's folder:
+  // terminal addresses are reused, so an old entry must never claim a stranger's terminal.
+  const trustedReg = (r, live) => pidAlive(r.pid) || Boolean(live?.[r.terminal]?.cwd && r.cwd && live[r.terminal].cwd === r.cwd);
+
+  // chatId/sessionFile of the chat hosted on `terminal` (or named `chatId`): newest trusted entry, live ones first.
+  // {} when the registry has no match. `live` is the hc ls map when the caller has one.
+  function chatIdentity({ terminal = null, chatId = null, live = null } = {}) {
+    const hits = readChatRegistry()
+      .filter((r) => (chatId ? r.chatId === chatId : terminal && r.terminal === terminal) && trustedReg(r, live))
+      .sort((a, b) => (isLiveTerm(live?.[b.terminal]) - isLiveTerm(live?.[a.terminal])) || b.startedAt - a.startedAt);
+    const hit = hits[0];
     return hit ? { chatId: hit.chatId, ...(hit.sessionFile ? { sessionFile: hit.sessionFile } : {}) } : {};
   }
 
-  const isLiveTerm = (t) => Boolean(t) && (t.state === undefined || t.state === 'live');
+  // Patches only the named fields of one record in a fresh members.json (never a stale whole copy), mirrors them into the
+  // caller's copy, and reports what changed. undefined deletes a field. Writes nothing when nothing differs.
+  function patchRecord(swarmId, who, fields, mirror = null) {
+    const fresh = readMembers(appHome, swarmId);
+    const rec = fresh && (who === 'coordinator' ? fresh.coordinator : fresh.members?.[who]);
+    if (!rec) return { changed: false, from: null };
+    const diff = Object.entries(fields).filter(([k, v]) => (v === undefined ? k in rec : rec[k] !== v));
+    const from = rec.terminal ?? null;
+    if (diff.length) {
+      for (const [k, v] of diff) { if (v === undefined) delete rec[k]; else rec[k] = v; }
+      writeMembers(appHome, swarmId, fresh);
+    }
+    if (mirror) for (const [k, v] of Object.entries(fields)) { if (v === undefined) delete mirror[k]; else mirror[k] = v; }
+    return { changed: diff.length > 0, terminalMoved: diff.some(([k]) => k === 'terminal'), from };
+  }
 
-  // One record (coordinator or member): its stored terminal if live, else the live terminal of the same chat
-  // (same sessionFile, or same chatId), persisted back to members.json. `terminals` = the `hc ls` list.
-  // An empty list means hc could not be asked, so the stored terminal stands unverified.
+  // One record (coordinator or member): its stored terminal if live (backfilling a missing chat identity from the
+  // registry), else the live terminal of the same chat (same sessionFile, or same chatId), persisted to members.json.
+  // `terminals` = the `hc ls` list. An empty list means hc could not be asked, so the stored terminal stands unverified.
   function resolveRecordTerminal(swarmId, membersData, who, terminals) {
     const rec = who === 'coordinator' ? membersData.coordinator : membersData.members?.[who];
     if (!rec) return { terminal: null, unresolved: true, reason: 'no such record' };
     if (!terminals.length) return { terminal: rec.terminal ?? null, verified: false, unresolved: !rec.terminal };
     const live = liveMapFrom(terminals);
-    if (rec.terminal && isLiveTerm(live[rec.terminal])) return { terminal: rec.terminal, verified: true };
-    if (!rec.chatId && !rec.sessionFile) return { terminal: rec.terminal ?? null, unresolved: true, reason: `terminal ${rec.terminal ?? '?'} is not live and no chat identity is recorded` };
-    const cands = readChatRegistry()
-      .filter((r) => r.terminal && isLiveTerm(live[r.terminal]) && ((rec.sessionFile && r.sessionFile === rec.sessionFile) || (rec.chatId && r.chatId === rec.chatId)))
-      .sort((a, b) => b.startedAt - a.startedAt);
-    const hit = cands[0];
-    if (!hit) return { terminal: rec.terminal ?? null, unresolved: true, reason: `terminal ${rec.terminal ?? '?'} is not live and its chat has no live terminal` };
-    const from = rec.terminal;
-    rec.terminal = hit.terminal;
-    rec.chatId = hit.chatId;
-    if (hit.sessionFile) rec.sessionFile = hit.sessionFile;
-    if (who === 'coordinator') {
-      const plan = readPlan(appHome, swarmId);
-      if (plan?.coordinatorTerminal) { plan.coordinatorTerminal = hit.terminal; writePlan(appHome, swarmId, plan); }
+    if (rec.terminal && isLiveTerm(live[rec.terminal])) {
+      if (!rec.sessionFile || !rec.chatId) {
+        const id = chatIdentity({ terminal: rec.terminal, chatId: rec.chatId ?? null, live });
+        const fields = {};
+        if (!rec.chatId && id.chatId) fields.chatId = id.chatId;
+        if (!rec.sessionFile && id.sessionFile) fields.sessionFile = id.sessionFile;
+        if (Object.keys(fields).length) patchRecord(swarmId, who, fields, rec);
+      }
+      return { terminal: rec.terminal, verified: true };
     }
-    writeMembers(appHome, swarmId, membersData);
-    appendPost(appHome, swarmId, { ts: now(), from: 'watchdog', to: [], text: `${who} moved ${from} -> ${hit.terminal}`, channel: 'system', kind: 'system' });
-    return { terminal: hit.terminal, verified: true, rebound: { from, to: hit.terminal } };
+    if (!rec.chatId && !rec.sessionFile) return { terminal: rec.terminal ?? null, unresolved: true, reason: `terminal ${rec.terminal ?? '?'} is not live and no chat identity is recorded` };
+    const hit = readChatRegistry()
+      .filter((r) => r.terminal && isLiveTerm(live[r.terminal]) && trustedReg(r, live) && ((rec.sessionFile && r.sessionFile === rec.sessionFile) || (rec.chatId && r.chatId === rec.chatId)))
+      .sort((a, b) => b.startedAt - a.startedAt)[0];
+    if (!hit) return { terminal: rec.terminal ?? null, unresolved: true, reason: `terminal ${rec.terminal ?? '?'} is not live and its chat has no live terminal` };
+    const res = patchRecord(swarmId, who, { terminal: hit.terminal, chatId: hit.chatId, ...(hit.sessionFile ? { sessionFile: hit.sessionFile } : {}) }, rec);
+    if (res.terminalMoved) {
+      if (who === 'coordinator') {
+        const plan = readPlan(appHome, swarmId);
+        if (plan?.coordinatorTerminal && plan.coordinatorTerminal !== hit.terminal) { plan.coordinatorTerminal = hit.terminal; writePlan(appHome, swarmId, plan); }
+      }
+      appendPost(appHome, swarmId, { ts: now(), from: 'watchdog', to: [], text: `${who} moved ${res.from} -> ${hit.terminal}`, channel: 'system', kind: 'system' });
+    }
+    return { terminal: hit.terminal, verified: true, ...(res.terminalMoved ? { rebound: { from: res.from, to: hit.terminal } } : {}) };
   }
 
   // The one resolver every wake path uses. Mutates membersData when given (callers hold a copy they write later).
@@ -373,7 +406,7 @@ export function createServer({
     return resolveRecordTerminal(swarmId, md, 'coordinator', terminals ?? (await listHcTerminals()));
   }
 
-  // Rebinds every member whose terminal died but whose chat lives on elsewhere.
+  // Rebinds every member whose terminal died but whose chat lives on elsewhere, and backfills missing identities.
   async function rebindMembers(swarmId, membersData, terminals) {
     const moved = [];
     for (const [name, m] of Object.entries(membersData.members ?? {})) {
@@ -949,6 +982,12 @@ export function createServer({
     }
     if (!setupFailure) await exec('hc', ['send', term, initialPrompt], { timeout: 10000 });
 
+    // The chat registry may appear a moment after spawn: look a few times, the watchdog backfills later otherwise.
+    let workerIdentity = chatIdentity({ chatId, terminal: term });
+    for (let i = 0; i < 2 && !workerIdentity.sessionFile; i++) {
+      await new Promise((r) => setTimeout(r, 150));
+      workerIdentity = chatIdentity({ chatId, terminal: term });
+    }
     const ts = now();
     membersData.members[name] = {
       name,
@@ -959,8 +998,8 @@ export function createServer({
       bypass: Boolean(args.bypass),
       fallbackProviders,
       terminal: term,
-      chatId,
-      ...(chatIdentity({ chatId, terminal: term }).sessionFile ? { sessionFile: chatIdentity({ chatId, terminal: term }).sessionFile } : {}),
+      chatId: chatId ?? workerIdentity.chatId ?? null,
+      ...(workerIdentity.sessionFile ? { sessionFile: workerIdentity.sessionFile } : {}),
       cwd: targetCwd,
       worktreePath: worktreeInfo?.worktreePath ?? null,
       branch: worktreeInfo?.branch ?? null,
@@ -1074,10 +1113,7 @@ export function createServer({
       if (rec.pendingPrompt) {
         const first = await exec('hc', ['send', rec.terminal, rec.pendingPrompt], { timeout: 10000, allowFail: true });
         if (first.code === 0) {
-          delete rec.pendingPrompt;
-          delete rec.setupError;
-          rec.status = 'working';
-          writeMembers(appHome, swarmId, membersData);
+          patchRecord(swarmId, target, { pendingPrompt: undefined, setupError: undefined, status: 'working' }, rec);
         }
       }
       const r = await exec('hc', ['send', rec.terminal, envelope], { timeout: 10000, allowFail: true });

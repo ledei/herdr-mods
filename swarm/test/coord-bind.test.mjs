@@ -13,16 +13,18 @@ function setup() {
   fs.mkdirSync(chats, { recursive: true });
   const live = new Set();
   const sends = [];
-  const reg = (chat, terminal, sessionFile, startedAt = 1) =>
-    fs.writeFileSync(path.join(chats, `${chat}.json`), JSON.stringify({ v: 1, chat, terminal, sessionFile, pid: null, startedAt }));
+  const cwds = {};
+  const reg = (chat, terminal, sessionFile, startedAt = 1, extra = {}) =>
+    fs.writeFileSync(path.join(chats, `${chat}.json`), JSON.stringify({ v: 1, chat, terminal, sessionFile, pid: process.pid, cwd: '/w', startedAt, ...extra }));
   const exec = async (file, args) => {
+    if (file === 'hc' && args[0] === 'ls') return { code: 0, stdout: JSON.stringify({ terminals: [...live].map((address) => ({ address, state: 'live', cwd: cwds[address] })) }), stderr: '' };
     if (file !== 'hc') throw new Error(`unexpected ${file}`);
     if (args[0] === 'ls') return { code: 0, stdout: JSON.stringify({ terminals: [...live].map((address) => ({ address, state: 'live' })) }), stderr: '' };
     if (args[0] === 'send') { sends.push(args[1]); return { code: live.has(args[1]) ? 0 : 1, stdout: '', stderr: live.has(args[1]) ? '' : 'no such terminal' }; }
     return { code: 0, stdout: '', stderr: '' };
   };
   const mk = (term) => createServer({ appHome, exec, watchdogMs: 0, env: { HC_TERMINAL_ID: term, HOME: appHome } });
-  return { appHome, live, sends, reg, mk };
+  return { appHome, live, sends, cwds, reg, mk };
 }
 
 const SESSION = '/s/a.jsonl';
@@ -108,4 +110,97 @@ test('studio finds a re-hosted chat Quest by session file', async () => {
   t.reg('c-eeee5555', 't2', SESSION, 9);
   const snap = await t.mk('t2').runStudioSnapshot({ terminal: 't2' });
   assert.equal(snap.selected?.swarmId, plan.swarmId);
+});
+
+const mkMembers = (t, id, members) => {
+  const md = readMembers(t.appHome, id);
+  md.members = members;
+  writeMembers(t.appHome, id, md);
+};
+const worker = (o) => ({ name: 'w', role: 'implementer', provider: 'claude', status: 'working', lastReadSeq: 0, ...o });
+const DEAD_PID = 2 ** 30;
+
+test('verified path backfills a missing identity once, newest entry for a reused address', async () => {
+  const t = setup();
+  t.live.add('t1'); t.live.add('t6q');
+  t.reg('c-aaaa1111', 't1', '/s/coord.jsonl');
+  const srv = t.mk('t1');
+  const plan = await srv.callTool('swarm_plan', { title: 'Q' });
+  // Older record: no identity at all. Two registries name t6q; the newer one is the live chat.
+  t.reg('c-51dee043', 't6q', '/s/old.jsonl', 1);
+  t.reg('c-a9d7fc9a', 't6q', '/s/new.jsonl', 7);
+  mkMembers(t, plan.swarmId, { w: worker({ terminal: 't6q', chatId: null }) });
+  const md = readMembers(t.appHome, plan.swarmId);
+  delete md.coordinator.chatId; delete md.coordinator.sessionFile;
+  writeMembers(t.appHome, plan.swarmId, md);
+  const srv2 = t.mk('t1');
+  await srv2.runWatchdogTick(); // no watched swarm: nothing yet
+  await srv2.callTool('swarm_post', { swarm_id: plan.swarmId, from: 'coordinator', text: 'go', to: ['w', 'coordinator'] });
+  const after = readMembers(t.appHome, plan.swarmId);
+  assert.equal(after.members.w.chatId, 'c-a9d7fc9a');
+  assert.equal(after.members.w.sessionFile, '/s/new.jsonl');
+  assert.equal(after.coordinator.sessionFile, '/s/coord.jsonl');
+  assert.equal(readPosts(t.appHome, plan.swarmId).some((p) => p.kind === 'system'), false);
+});
+
+test('dead-pid registry is ignored unless the live cwd matches', async () => {
+  const t = setup();
+  t.live.add('t1');
+  t.reg('c-aaaa1111', 't1', '/s/coord.jsonl');
+  const plan = await t.mk('t1').callTool('swarm_plan', { title: 'Q' });
+  mkMembers(t, plan.swarmId, { w: worker({ terminal: 't2', chatId: null }) });
+  t.live.add('t2');
+  t.reg('c-stale000', 't2', '/s/stranger.jsonl', 3, { pid: DEAD_PID, cwd: '/elsewhere' });
+  t.cwds.t2 = '/w2';
+  const srv = t.mk('t1');
+  await srv.callTool('swarm_post', { swarm_id: plan.swarmId, from: 'coordinator', text: 'x', to: ['w'] });
+  assert.equal(readMembers(t.appHome, plan.swarmId).members.w.sessionFile, undefined);
+  // Same entry with a matching live cwd is trusted again.
+  t.cwds.t2 = '/elsewhere';
+  await srv.callTool('swarm_post', { swarm_id: plan.swarmId, from: 'coordinator', text: 'y', to: ['w'] });
+  assert.equal(readMembers(t.appHome, plan.swarmId).members.w.sessionFile, '/s/stranger.jsonl');
+});
+
+test('a concurrent members.json change is not lost and a duplicate move is not posted', async () => {
+  const t = setup();
+  t.live.add('t1');
+  t.reg('c-aaaa1111', 't1', '/s/coord.jsonl');
+  const plan = await t.mk('t1').callTool('swarm_plan', { title: 'Q' });
+  mkMembers(t, plan.swarmId, { w: worker({ terminal: 't2', chatId: 'c-bbbb2222', sessionFile: '/s/w.jsonl' }), k: worker({ name: 'k', terminal: 't3', status: 'killed', chatId: 'c-kkkk', sessionFile: '/s/k.jsonl' }), n: worker({ name: 'n', terminal: 't4' }) });
+  t.live.delete('t2'); t.live.add('t9'); t.live.add('t8');
+  t.reg('c-cccc3333', 't9', '/s/w.jsonl', 5);
+  t.reg('c-kkkk9999', 't8', '/s/k.jsonl', 5);
+  const a = t.mk('t1');
+  const b = t.mk('t1');
+  const stale = readMembers(t.appHome, plan.swarmId); // process A read before B rebinds
+  const terminals = [...t.live].map((address) => ({ address, state: 'live' }));
+  await b.runWatchdogTick(); // nothing watched: no-op
+  // B rebinds w; meanwhile another writer changed lastReadSeq on the file.
+  const md = readMembers(t.appHome, plan.swarmId);
+  md.members.n.lastReadSeq = 42;
+  writeMembers(t.appHome, plan.swarmId, md);
+  const r1 = await a.callTool('swarm_post', { swarm_id: plan.swarmId, from: 'coordinator', text: 'one', to: ['w', 'k', 'n'] });
+  assert.equal(r1.delivered.find((d) => d.target === 'w').terminal, 't9');
+  assert.equal(r1.skipped.some((s) => s.target === 'k'), true); // killed: not active
+  const after = readMembers(t.appHome, plan.swarmId);
+  assert.equal(after.members.n.lastReadSeq, 42);
+  assert.equal(after.members.k.terminal, 't3'); // killed member never rebound
+  // A second process still holding the old copy resolves the same move: no second write, no second post.
+  stale.members.w.terminal = 't2';
+  await b.callTool('swarm_post', { swarm_id: plan.swarmId, from: 'coordinator', text: 'two', to: ['w'] });
+  assert.equal(readPosts(t.appHome, plan.swarmId).filter((p) => p.kind === 'system' && /w moved/.test(p.text)).length, 1);
+  assert.ok(terminals.length > 0 && stale);
+});
+
+test('member without a sessionFile still rebinds by chatId', async () => {
+  const t = setup();
+  t.live.add('t1');
+  t.reg('c-aaaa1111', 't1', '/s/coord.jsonl');
+  const plan = await t.mk('t1').callTool('swarm_plan', { title: 'Q' });
+  mkMembers(t, plan.swarmId, { w: worker({ terminal: 't2', chatId: 'c-bbbb2222' }) });
+  t.live.add('t7');
+  t.reg('c-bbbb2222', 't7', '/s/w.jsonl', 4);
+  const r = await t.mk('t1').callTool('swarm_post', { swarm_id: plan.swarmId, from: 'coordinator', text: 'x', to: ['w'] });
+  assert.deepEqual(r.delivered, [{ target: 'w', terminal: 't7' }]);
+  assert.equal(readMembers(t.appHome, plan.swarmId).members.w.sessionFile, '/s/w.jsonl');
 });
