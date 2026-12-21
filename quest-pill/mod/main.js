@@ -5,6 +5,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { agents, appHome, exec, focused, shared, terminals, theme } from "herdr";
 
 const COMPLETED_MS = 4000;
+const REVIEW = "Waiting for your review"; // the Keep stage: the work is in, the person reviews it
 
 /** Same formula as swarm/mod/main.js context(): the chat in focus is every agent terminal in the focused tab. */
 export function chatKey() {
@@ -163,7 +164,7 @@ export default class QuestPill extends View {
 
     if (q.planDone) {
       const pill = this.shell().id("quest-pill").child(div().text_size(12).text_color(t.done).child("✓"))
-        .child(div().text_size(12).font_semibold().text_color(t.foreground).child("Plan complete"))
+        .child(div().text_size(12).font_semibold().text_color(t.foreground).child(q.keep ? REVIEW : "Plan complete"))
         .child(div().min_w(0).max_w(260).truncate().text_size(11.5).text_color(t.muted).child(`${total}/${total} steps · ${q.title}`));
       if (q.complete) {
         const off = this.busyBy[id] || this.blockedBy[id];
@@ -175,7 +176,7 @@ export default class QuestPill extends View {
       return err ? v_flex().gap(6).child(pill).child(err) : pill;
     }
 
-    const working = q.steps.some((s) => s.status === "working");
+    const working = q.steps.some((s) => s.status === "working") || Boolean(q.extra?.running);
     // No reduced-motion flag is exposed by herdr.d.ts, so the pulse is limited to the busy state.
     const dot = div().id("qp-dot").w(7).h(7).rounded(99).flex_none().bg(t.focus ?? t.accent)
       .when(working, (d) => d.loop("opacity", { from: 0.35, to: 1, period: 1200 }));
@@ -184,11 +185,11 @@ export default class QuestPill extends View {
     const open = Boolean(this.openBy[id]);
     const head = this.shell().id("quest-pill").on_click((_e, cx) => { this.openBy[id] = !open; cx.notify(); })
       .child(dot)
-      .child(div().flex_none().text_size(12).font_semibold().text_color(t.foreground).child("Ongoing quest"))
+      .child(div().flex_none().text_size(12).font_semibold().text_color(t.foreground).child(q.keep ? REVIEW : "Ongoing quest"))
       .child(title)
       .child(bar)
       .child(div().flex_none().text_size(11).text_color(t.muted).child(`${q.doneCount}/${total}`))
-      .when(q.reviewPending, (h) => h.child(div().id("qp-waiting").flex_none().truncate().text_size(11.5).text_color(t.muted).child("Waiting for reviewer")))
+      .when(q.reviewPending && !q.keep, (h) => h.child(div().id("qp-waiting").flex_none().truncate().text_size(11.5).text_color(t.muted).child("Waiting for reviewer")))
       .child(svg(`mods/quest-pill/chevron-${open ? "up" : "down"}.svg`).size(12).flex_none().text_color(t.muted));
     const col = v_flex().gap(6).child(head);
     if (open) {
@@ -198,7 +199,7 @@ export default class QuestPill extends View {
           .child(div().flex_none().text_size(11.5).text_color(t.muted).child(`${q.doneCount} of ${total} done`)))
         .children(q.steps.map((s, i) => {
           // A plan step's title is often the whole worker brief; the owner then names the row.
-          const brief = !s.title || s.title.length > 44 || /[\/\n]/.test(s.title) || /^repo:/i.test(s.title);
+          const brief = !q.fromPlan && (!s.title || s.title.length > 44 || /[\/\n]/.test(s.title) || /^repo:/i.test(s.title));
           const done = s.status === "done";
           return h_flex().id(`qp-step-${i}`).h(32).px(8).gap(9).items_center().text_size(12.5)
             .child(h_flex().w(16).h(16).flex_none().rounded(99).items_center().justify_center().text_size(10)
@@ -207,7 +208,10 @@ export default class QuestPill extends View {
             .child(div().flex_1().min_w(0).truncate().text_color(done ? t.muted : t.foreground).child(brief ? (s.owner || s.title || "Step") : s.title))
             .child(div().flex_none().text_size(11.5).text_color(t.dim).child(!brief && s.owner ? `@${s.owner}` : ""))
             .child(div().flex_none().text_size(11).text_color(t.done).child(done ? "Done" : ""));
-        })));
+        }))
+        // Workers outside the plan's steps (fix rounds, helpers): one quiet line, not counted in n of m.
+        .when(Boolean(q.extra?.total), (l) => l.child(h_flex().id("qp-extra").h(28).px(8).items_center().text_size(11.5).text_color(t.dim)
+          .child(`${q.extra.label || "Fix work"}${q.extra.running ? `: ${q.extra.running} running` : " done"}`))));
     }
     if (err) col.child(err);
     return col;

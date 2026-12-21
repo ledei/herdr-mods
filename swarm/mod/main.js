@@ -10,7 +10,7 @@ import {
   notify, openOverlay, readTextFile, run, setShared, shared, spaces, terminals, theme, watchFolder, window, writeTextFile,
 } from "herdr";
 import {
-  STAGE_W, STAGE_H, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, nextQuestMap, providerMeta, questSummary,
+  STAGE_W, STAGE_H, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, nextQuestMap, providerMeta, questSummary, wrapUpHidden, wrapUpLines, wrapUpSeen,
 } from "./view-state.js";
 import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, roomOf, roomData, cardTitle, ownerOf, tileXY, summonAt, wakesAt, SUMMON_SEC, TILE, HEAD_PT, BAR_PT } from "./hall.js";
 import { stepActors, poseOf, spritePath, sleepPath, spriteRect, startErrand, sayAtDesk, errandBlocked, lookAtViewer, isSeated, CHAR_ZY_OFFSET } from "./motion.js";
@@ -22,6 +22,7 @@ import {
 const log = devlog("swarm");
 const LOADED = new Date().toISOString(); // module code runs once per source version: a new value means a reload
 const POLL_MS = 1800;
+const WRAP_HIDDEN = "swarm.wrapUpHidden"; // swarm id -> what a Hide of the "Everyone is done" card saw
 // Board changes arrive through a folder watch; the poll only refreshes when nothing has for this long.
 const STALE_MS = 5000;
 const WATCH_COALESCE_MS = 300;
@@ -1675,24 +1676,26 @@ export default class SwarmStudio extends View {
             .child(btn("ans-allow", "Allow", p.fg, true, send(session ? allowSession : (allowOnce || allowSession))))))));
     }
     // Everyone is done: list what is left and stop them all in one click (the swarm refuses if work is unmerged).
-    const crew = st.allNodes.filter((n) => !n.isCoordinator);
-    if (crew.length && crew.every((n) => n.status === "done") && !st.readOnly) {
-      const lines = crew.map((n) => {
-        const l = n.landing;
-        const state = !l ? "no worktree" : l.dirty ? "uncommitted changes" : l.ahead > 0 && !l.merged ? `${l.ahead} unmerged commit${l.ahead === 1 ? "" : "s"}` : "merged";
-        return { n, state, ok: !l || (!l.dirty && (l.ahead === 0 || l.merged)) };
-      });
+    // The person can hide it for this quest (shared state, so a reload keeps it) until a member joins or work turns unmerged.
+    const lines = wrapUpLines(this.snapshot?.selected, st.workers);
+    const hidden = shared(WRAP_HIDDEN) ?? {};
+    if (lines && !wrapUpHidden(hidden[st.swarmId], lines)) {
       const clean = lines.every((x) => x.ok);
+      const hide = () => setShared(WRAP_HIDDEN, { ...(shared(WRAP_HIDDEN) ?? {}), [st.swarmId]: wrapUpSeen(lines) });
       cards.push(div().id("wrap-up").w_full().flex_none().px(10).pt(6).child(
         v_flex().w_full().px(10).py(8).gap(6).rounded(12).bg(p.card).border_1().border_color(hexAlpha("#34d399", 0.4)).shadow_sm()
           .child(h_flex().gap(7).items_center()
             .child(div().text_size(12.5).font_semibold().text_color(p.fg).child("Everyone is done"))
-            .child(div().flex_1().text_size(11.5).text_color(p.dim).child(clean ? "All work is merged" : "Some work is not merged yet")))
-          .children(lines.map(({ n, state, ok }) => h_flex().gap(7).items_center()
+            .child(div().flex_1().text_size(11.5).text_color(p.dim).child(clean ? "All work is merged" : "Some work is not merged yet"))
+            .child(h_flex().id("wrapup-hide").size(21).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
+              .border_1().border_color(hexAlpha(p.border, 0.85)).bg(p.surface).text_color(p.muted)
+              .hover((h) => h.bg(p.raised).text_color(p.fg)).accessibility_label("Hide").tooltip("Hide")
+              .on_click(() => hide()).child(svg("mods/swarm/assets/icons/close.svg").size(12).flex_none())))
+          .children(lines.map((n) => h_flex().gap(7).items_center()
             .child(image(`mods/swarm/assets/icons/${n.providerMeta.id}.svg`).size(13).flex_none())
             .child(div().text_size(11.5).text_color(p.fg).child(n.displayName))
             .child(div().flex_1())
-            .child(div().text_size(11.5).text_color(ok ? "#34d399" : "#fbbf24").child(state))))
+            .child(div().text_size(11.5).text_color(n.ok ? "#34d399" : "#fbbf24").child(n.state))))
           .child(h_flex().gap(6).justify_end()
             .child(this.pill("wrapup-stop", clean ? "Stop everyone and clean up" : "Stop everyone", true, p,
               (cx) => this.runSwarmCall("swarm_kill", { swarm_id: st.swarmId, name: "all" }, "Wrap up", cx, () => notify({ title: "Quest wrapped up", level: "success" })), { color: "#34d399" })))));

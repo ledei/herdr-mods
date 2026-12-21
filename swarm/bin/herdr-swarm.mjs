@@ -10,7 +10,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { addDesign, readDesigns, removeDesign } from '../lib/designs.mjs';
-import { beforeApproval, checkPlanFile, stageOf } from '../lib/gate.mjs';
+import { beforeApproval, checkPlanFile, parseSteps, stageOf, stepFor, stepName } from '../lib/gate.mjs';
 import {
   DEFAULT_FAILOVER_ORDER,
   VALID_PROVIDERS,
@@ -770,6 +770,26 @@ export function createServer({
   }
 
   // The Quest panel's Plan tab shows plan_file; without one the swarm writes a short plan.md so the tab is never empty.
+  // The steps of the plan's markdown file ("### Step N: name" blocks); [] with no file, an unreadable one, or the generated plan.md.
+  function planFileSteps(plan) {
+    if (!plan?.planFile) return [];
+    try { return parseSteps(fs.readFileSync(plan.planFile, 'utf8')); } catch { return []; }
+  }
+
+  // The plan's steps for the Quest panel, each with the workers doing it (see stepFor), from every brief on the board.
+  function planStepsOf(plan, members, board) {
+    const steps = planFileSteps(plan);
+    if (!steps.length) return null;
+    const briefs = {};
+    for (const p of board) if (p?.kind === 'brief') for (const t of p.to ?? []) briefs[t] = p.text;
+    const out = steps.map((s) => ({ id: s.id, title: stepName(s), workers: [] }));
+    for (const [name, m] of Object.entries(members ?? {})) {
+      const hit = stepFor(steps, { step: m?.step, brief: briefs[name] });
+      if (hit) out[steps.indexOf(hit)].workers.push(name);
+    }
+    return out;
+  }
+
   function writeGeneratedPlanFile(file, plan) {
     const tasks = Object.entries(plan.tasks ?? {});
     const threads = Array.isArray(plan.threads) ? plan.threads : [];
@@ -894,7 +914,7 @@ export function createServer({
     questLog.plan(swarmId, { title: plan.title, stage: stageOf(plan), council: plan.council?.state, approval: plan.approval !== false, existing: Boolean(existingPlan) });
     writeMembers(appHome, swarmId, membersData);
     const warnings = [];
-    if (!Object.keys(plan.tasks ?? {}).length) warnings.push('tasks is empty: pass tasks {worker: "short step title"} so the Quest panel shows real steps (or give swarm_add a `task` per worker).');
+    if (!Object.keys(plan.tasks ?? {}).length && !planFileSteps(plan).length) warnings.push('tasks is empty: pass tasks {worker: "short step title"} so the Quest panel shows real steps (or give swarm_add a `task` per worker).');
     if (plan.planFile === generatedPlanFile) warnings.push('plan_file not set: a generated plan.md lists the steps. Write the real plan as a .md file and pass it as plan_file.');
     if (!(plan.threads ?? []).length) warnings.push('threads is empty: pass threads grouped by outcome so progress reads as what was achieved.');
     const panelOpened = existingPlan ? false : askQuestPanel(coordTerminal);
@@ -949,6 +969,11 @@ export function createServer({
     const existingMember = membersData.members?.[name];
     if (existingMember && existingMember.status !== 'killed') {
       throw new Error(`Worker "@${name}" is already active in swarm "${swarmId}"`);
+    }
+    const stepArg = args.step != null && String(args.step).trim() ? String(args.step).trim() : null;
+    const planSteps = planFileSteps(plan);
+    if (stepArg && planSteps.length && !stepFor(planSteps, { step: stepArg })) {
+      throw new Error(`step ${stepArg} is not in the plan file: use a step number or name from it (${planSteps.map((s) => `${s.id} ${stepName(s)}`).join(', ')})`);
     }
 
     const maxWorkers = Number.isInteger(args.max_workers) && args.max_workers > 0 ? args.max_workers : 5;
@@ -1143,6 +1168,7 @@ export function createServer({
       provider,
       model: args.model || null,
       workspace,
+      ...(stepArg ? { step: stepArg } : {}),
       bypass: Boolean(args.bypass),
       fallbackProviders,
       terminal: term,
@@ -1171,8 +1197,11 @@ export function createServer({
     // A step title the coordinator gave (swarm_plan tasks, or `task` here) is kept; only a missing one is derived from the brief.
     const givenTask = args.task ? String(args.task).trim() : '';
     const keptTask = freshPlan.tasks?.[name];
-    const derivedTask = !givenTask && !keptTask;
-    freshPlan.tasks = { ...(freshPlan.tasks ?? {}), [name]: givenTask || keptTask || shortTaskTitle(args.brief, name, role) };
+    // A plan file with steps is the step list: workers map onto its steps, they do not become steps of their own.
+    const freshSteps = planFileSteps(freshPlan);
+    const derivedTask = !freshSteps.length && !givenTask && !keptTask;
+    const noStep = freshSteps.length && !stepFor(freshSteps, { step: stepArg, brief: args.brief });
+    if (!freshSteps.length) freshPlan.tasks = { ...(freshPlan.tasks ?? {}), [name]: givenTask || keptTask || shortTaskTitle(args.brief, name, role) };
     freshPlan.updatedAt = ts;
     // The first reader moves the Summons to the Archive; one spawned at the Council sends the plan back to drafting.
     if (['summons', 'council'].includes(stageOf(freshPlan)) && workspace === 'reviewer') {
@@ -1206,6 +1235,7 @@ export function createServer({
       baseSha: worktreeInfo?.baseSha ?? null,
       ...(setupFailure ? { blocked: true, setupError: setupFailure } : {}),
       ...(derivedTask ? { warnings: [`no step title for @${name}: derived "${freshPlan.tasks[name]}". Pass task="..." to swarm_add (or tasks in swarm_plan).`] } : {}),
+      ...(noStep ? { warnings: [`@${name} does no plan step, so the Quest panel shows it as fix work. If it does one, pass step="<number or name>".`] } : {}),
       logPath,
       seq: entry.seq,
     };
@@ -1468,10 +1498,10 @@ export function createServer({
       const modelInfo = {};
       const landings = {};
       await Promise.all(Object.entries(membersData.members ?? {}).map(async ([name, m]) => {
-        if (m && m.status !== 'killed') {
-          modelInfo[name] = await inspectWorkerModel(m, m.terminal ? liveMap[m.terminal] : null);
-          landings[name] = await workerLanding(m);
-        }
+        if (!m) return;
+        // A stopped worker's worktree can still hold unmerged work (the wrap-up card needs to know); a removed one costs nothing.
+        landings[name] = await workerLanding(m);
+        if (m.status !== 'killed') modelInfo[name] = await inspectWorkerModel(m, m.terminal ? liveMap[m.terminal] : null);
       }));
       for (const [name, m] of Object.entries(membersData.members ?? {})) {
         const live = m.terminal ? liveMap[m.terminal] : null;
@@ -1883,6 +1913,7 @@ export function createServer({
         provider: { type: 'string', enum: ['auto', 'claude', 'agy', 'codex'], description: 'Provider powering this worker (defaults to "auto", picking from installed providers).' },
         fallback_providers: { type: 'array', items: { type: 'string', enum: ['claude', 'agy', 'codex'] }, description: 'Per-worker fallback provider chain.' },
         brief: { type: 'string', description: 'Clear ownership, files/scope, and definition of done.' },
+        step: { type: 'string', description: 'The plan file step this worker does: its number ("3") or name. Without it the brief\'s first "STEP N" or "(name)" decides; a worker with no step (a fix round, a helper) shows as fix work, not as a step.' },
         task: { type: 'string', description: 'Short step title for the Quest panel (under about 60 characters). Without it, and without a swarm_plan tasks entry, one is derived from the brief.' },
         role: { type: 'string', description: 'Worker role label (worker, verifier, reviewer, researcher, docs, security). Before approval only researcher, reviewer or verifier.' },
         model: { type: 'string', description: 'Optional model id from swarm_models.' },
@@ -2132,6 +2163,16 @@ export function createServer({
             rateLimited: readRes.status?.rateLimited ?? [],
             failoverSuggestions: readRes.status?.failoverSuggestions ?? [],
           };
+          const board = readPosts(appHome, chosenId);
+          const planSteps = planStepsOf(plan, membersData.members, board);
+          if (planSteps) {
+            selected.planSteps = planSteps;
+            // Done proof older than the posts window still counts for a step.
+            const first = selected.posts[0]?.seq ?? Infinity;
+            const doers = new Set(planSteps.flatMap((s) => s.workers));
+            const earlier = board.filter((p) => p.seq < first && doers.has(p.from) && p.kind !== 'brief');
+            if (earlier.length) selected.earlierPosts = earlier;
+          }
         } catch {
           selected = null;
         }
