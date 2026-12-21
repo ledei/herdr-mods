@@ -34,7 +34,7 @@ import { modPanes, readDoc } from "./place.js";
 import { getDoc, hideHost, locate } from "./hostpane.js";
 import { SHORTCUTS, actionName, chordOf, errors as keyErrors, keyHint, loadShortcuts, shortcuts, withKey } from "./shortcuts.js";
 import { keepKeys } from "./keymap.js";
-import { Connection, NotTaken, chatlog, readConfig, readRegistry, registeredHost, registryPath, runsHost } from "./connection.js";
+import { Connection, NotTaken, chatFlush, chatlog, readConfig, readRegistry, registeredHost, registryPath, runsHost } from "./connection.js";
 import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
 import { lineOf, planProgress, row, samePlan, toolOutput } from "./cards.js";
@@ -674,7 +674,7 @@ export default class HerdrChat extends View {
     else this.conn.restart();
     const kill = () => run("terminal.kill", { terminal: term.address });
     chatlog("replace host", { chat: this.chat, from, terminal: term.address, freshSession });
-    if (this.conn.status === "connected") this.req("shutdown", {}, cx, { timeout: 5000 }).catch((e) => { chatlog.error("host shutdown (killing it)", e); kill(); });
+    if (this.conn.status === "connected") this.req("shutdown", {}, cx, { timeout: 5000 }).catch((e) => { chatlog.error("host shutdown (killing it)", e); chatFlush(); kill(); });
     else kill();
   }
 
@@ -3216,6 +3216,7 @@ export default class HerdrChat extends View {
         if (input) this.typeWhenIdle(this.handoff.terminal, input);
       } catch (e) {
         chatlog.error(`handoff ${name}`, e);
+        chatFlush();
         this.flash(`/${name}: ${message(e)}`, cx);
         const wasSession = this.handoff?.mode === "session"; // (a utility never stopped the agent)
         this.handoff = null;
