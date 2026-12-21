@@ -259,7 +259,9 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     export const theme = () => globalThis.__testTheme;
     export const watchFolder = (dir) => {
       const w = { dir, cancelled: false };
-      const p = new Promise((res) => { w.fire = () => res([dir + "/board.jsonl"]); w.cancel = () => { w.cancelled = true; res([]); }; });
+      w.cancel = () => { w.cancelled = true; w.done = true; w.res?.([]); };
+      if (globalThis.__testWatchReject) { const rp = Promise.reject(new Error("watch cap")); rp.catch(() => {}); rp.cancel = () => {}; globalThis.__testWatches.push(w); return rp; }
+      const p = new Promise((res) => { w.res = res; w.fire = (paths = [dir + "/board.jsonl"]) => { w.done = true; res(paths); }; });
       p.cancel = () => w.cancel();
       globalThis.__testWatches.push(w);
       return p;
@@ -339,6 +341,55 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
       assert.equal(W[W.length - 1], fresh, "the cancelled loop does not re-arm");
       await view.close();
       assert.equal(fresh.cancelled, true, "close cancels the watch");
+      // Noise under worktrees/, logs/ and hall.json does not refresh; a root path does.
+      view.watchSwarm("s-c", cx);
+      const live = () => globalThis.__testWatches.filter((x) => !x.done && !x.cancelled);
+      let cur = live();
+      assert.equal(cur.length, 1);
+      const dirC = cur[0].dir;
+      view.polling = false;
+      view.lastRefreshAt = 0;
+      const n0 = globalThis.__testExecCalls.length;
+      cur[0].fire([`${dirC}/worktrees/w1/src/a.js`, `${dirC}/logs/w1.log`, `${dirC}/hall.json`]);
+      await flush();
+      assert.equal(globalThis.__testExecCalls.length, n0, "noise batch is skipped");
+      assert.equal(live().length, 1, "and the watch is re-armed");
+      live()[0].fire([dirC]);
+      await flush();
+      assert.equal(globalThis.__testExecCalls.length, n0 + 1, "a root path refreshes");
+      // A to B to A leaves exactly one live loop.
+      view.watchSwarm("s-a", cx);
+      view.watchSwarm("s-b", cx);
+      view.watchSwarm("s-a", cx);
+      await flush();
+      assert.equal(live().length, 1);
+      assert.ok(live()[0].dir.endsWith("/s-a"));
+      // An empty batch that was not our cancel waits before re-arming; the tick re-arms it.
+      const wn = globalThis.__testWatches.length;
+      live()[0].fire([]);
+      await flush();
+      assert.equal(globalThis.__testWatches.length, wn, "no immediate re-arm after an empty batch");
+      assert.ok(view.watchRetryAt > Date.now() + 500 && view.watchRetryAt <= Date.now() + 1000);
+      view.watchRetryAt = 0;
+      view.tick(cx);
+      assert.equal(globalThis.__testWatches.length, wn + 1, "the tick re-arms");
+      // A rejected watch clears the handle and retries from the tick after 5 s.
+      view.watchSwarm("s-d", cx);
+      globalThis.__testWatchReject = true;
+      view.stopWatch();
+      view.watchSwarm("s-d", cx);
+      await flush();
+      delete globalThis.__testWatchReject;
+      assert.equal(view.watch, null);
+      assert.equal(view.watchLive, false);
+      assert.ok(view.watchRetryAt > Date.now() + 4000);
+      const wr = globalThis.__testWatches.length;
+      view.tick(cx);
+      assert.equal(globalThis.__testWatches.length, wr, "no retry before 5 s");
+      view.watchRetryAt = 0;
+      view.tick(cx);
+      assert.equal(globalThis.__testWatches.length, wr + 1, "retry after 5 s");
+      view.stopWatch();
       view.dirty = false;
       delete globalThis.__testReply;
       view.snapshot = savedSnapshot;
