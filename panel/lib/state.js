@@ -321,7 +321,7 @@ export function resolveTarget(req, spacesList = [], panesList = []) {
  *  {op: "open" | "new" | "select" | "close", id, url?, canvas?, targetSpace?, targetSession?, at?}.
  *  When targetSpace/targetSession points to a non-focused session, updates that session's saved state without
  *  emitting live window cmds so the currently focused agent tab is never hijacked. */
-export function ask(rawMem, req, { space, session = null, shown, active, ids, now = Date.now() }) {
+function askRaw(rawMem, req, { space, session = null, shown, active, ids, now = Date.now() }) {
   const mem = migrateMem(rawMem);
   const targetSpace = req?.targetSpace ?? space;
   const targetSession = req?.targetSession ?? (req?.targetSpace && req.targetSpace !== space ? null : session);
@@ -476,6 +476,24 @@ export function ask(rawMem, req, { space, session = null, shown, active, ids, no
     mem: { ...mem, closed, expect: { shown: true, active: nextKind, at: now }, tabs: { ...mem.tabs, [space]: { open, active: next, last, ...(session || e.sessions ? { sessions } : {}) } } },
     cmds: [select(nextKind)],
   };
+}
+
+/** ask() with the focus guard: an agent's ask (`by` set) never opens or switches the panel while the person types
+ *  (look.typing). The window commands come back as `held` instead of `cmds`, to apply when typing stops; the saved tab
+ *  state still updates, so the panel is ready when they look. The person's own asks are never held. */
+export function ask(rawMem, req, look) {
+  const r = askRaw(rawMem, req, look);
+  if (!look?.typing || !req?.by || !r.cmds?.length) return r;
+  const { expect: _unused, ...mem } = r.mem;
+  return { ...r, mem, cmds: [], held: r.cmds };
+}
+
+/** The tab of this kind the person is on in a session (the one an agent drives), else the last or first open one. */
+export function tabFor(rawMem, kind, space, session = null) {
+  const e = entry(migrateMem(rawMem), space);
+  const cur = (session && e.sessions?.[session]?.active) || e.active;
+  if (cur && panelOf(cur) === kind) return cur;
+  return (e.last?.[kind] && e.open.includes(e.last[kind]) ? e.last[kind] : null) ?? e.open.find((x) => panelOf(x) === kind) ?? kind;
 }
 
 /** Computes the shared "panel.active" payload for the active space (and session, if given), read by browser & atelier mods. */
