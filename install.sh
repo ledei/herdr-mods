@@ -224,6 +224,7 @@ if [ "$name" = swarm ]; then
   rm -f "$home/bin/swarm/herdr-swarm.mjs"
   cp "$src/bin/herdr-swarm.mjs" "$home/bin/swarm/bin/herdr-swarm.mjs"
   cp "$src/lib/store.mjs" "$home/bin/swarm/lib/store.mjs"
+  cp "$src/lib/questlog.mjs" "$home/bin/swarm/lib/questlog.mjs"
   printf '#!/bin/sh\n# Installed by herdr-mods install.sh: cross-provider Swarm MCP + CLI.\nHERDR_APP_HOME="${HERDR_APP_HOME:-%s}" exec "%s" "$(dirname "$0")/swarm/bin/herdr-swarm.mjs" "$@"\n' "$home" "$node" > "$home/bin/.herdr-swarm.new"
   chmod 755 "$home/bin/.herdr-swarm.new"
   mv -f "$home/bin/.herdr-swarm.new" "$home/bin/herdr-swarm"

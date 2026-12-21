@@ -238,6 +238,7 @@ export default class SwarmStudio extends View {
       this.hallSnap = this.snapshot;
       this.hallRooms = assignRooms(st.allNodes, this.hallMemo, { boardEmpty: !this.snapshot?.selected?.posts?.length, stage: st.readOnly ? null : this.snapshot?.selected?.plan?.stage || null, awaitingApproval: st.awaitingApproval });
     }
+    this.logHallRooms(swarmId);
     // Chat folded away: the Hall takes the space (the stage may use about 70% of the panel instead of 42%).
     const folded = this.chatFolded(swarmId);
     const key = `${this.hallMemo.built.join(",")}|${Math.round(this.widthPt)}|${Math.round(this.heightPt || 0)}|${folded ? 1 : 0}`;
@@ -572,6 +573,33 @@ export default class SwarmStudio extends View {
     } catch (e) { log.error("publish-quest", e); }
   }
 
+  // Dev log (off unless switched on): stage and step-status changes, and each agent's Hall room. Ids and labels only.
+  logSteps(sel) {
+    try {
+      if (!sel?.swarmId || sel.readOnly) return;
+      const prev = this.lastSteps?.swarmId === sel.swarmId ? this.lastSteps : { swarmId: sel.swarmId, stage: null, council: null, status: {} };
+      const stage = sel.plan?.stage ?? null, council = sel.plan?.council?.state ?? null;
+      if (prev.stage !== stage || prev.council !== council) log("stage", { swarmId: sel.swarmId, from: prev.stage, to: stage, council });
+      const status = {};
+      for (const [name, m] of Object.entries(sel.members ?? {})) {
+        status[name] = `${m?.status ?? ""}/${m?.liveState ?? ""}`;
+        if (prev.status[name] !== status[name]) log("step", { swarmId: sel.swarmId, name, from: prev.status[name] ?? null, to: status[name] });
+      }
+      this.lastSteps = { swarmId: sel.swarmId, stage, council, status };
+    } catch { /* a log must not break a refresh */ }
+  }
+
+  logHallRooms(swarmId) {
+    try {
+      const rooms = {};
+      for (const [name, p] of this.hallRooms?.placements ?? []) rooms[name] = p.card;
+      const json = JSON.stringify(rooms);
+      if (this.lastHallRooms?.swarmId === swarmId && this.lastHallRooms.json === json) return;
+      this.lastHallRooms = { swarmId, json };
+      if (Object.keys(rooms).length) log("hall-rooms", { swarmId, rooms });
+    } catch { /* ignore */ }
+  }
+
   spawnRefresh(cx, args, key) {
     cx.spawn(async (cx) => {
       try {
@@ -579,6 +607,7 @@ export default class SwarmStudio extends View {
         if (res.code === 0 && res.stdout) {
           const parsed = JSON.parse(res.stdout);
           this.snapshot = parsed;
+          this.logSteps(parsed?.selected);
           this.publishQuest(key, parsed?.selected, (parsed?.swarms || []).map((x) => x.swarmId));
           this.followFeed();
           this.syncHallFile(parsed?.selected?.swarmId, cx);
@@ -608,6 +637,7 @@ export default class SwarmStudio extends View {
 
   runSwarmArgs(args, label, cx, onDone = null, onFail = null) {
     if (this.busyAction || checking()) return;
+    log("press", { label, cmd: args[0], tool: args[0] === "call" ? args[1] : undefined, swarmId: args[0] === "call" ? undefined : args[1] });
     this.busyAction = label;
     cx.notify();
     cx.spawn(async (cx) => {
@@ -735,6 +765,7 @@ export default class SwarmStudio extends View {
   }
 
   toggleChat(st, cx) {
+    log("press", { label: isHidden(this.chatBoxes, st.swarmId) ? "Show chat" : "Hide chat", swarmId: st.swarmId });
     if (isHidden(this.chatBoxes, st.swarmId)) {
       const { boxes, restore } = showChat(this.chatBoxes, st.swarmId);
       this.chatBoxes = boxes;

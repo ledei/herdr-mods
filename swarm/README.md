@@ -50,9 +50,29 @@ herdr-swarm list
 herdr-swarm status <swarm_id>
 herdr-swarm read <swarm_id> [since]
 herdr-swarm switch <swarm_id> <name|all> [provider|auto] [model]
+herdr-swarm logs [swarm_id] [--tail N] [--follow] [--json]
 herdr-swarm call --list
 herdr-swarm call swarm_plan '{"title":"Auth fix"}'
 ```
+
+## Quest debug log
+
+A local log of the whole quest, to find out what happened across processes. Off by default.
+
+```sh
+mkdir -p ~/.config/herdr-app/data/devlog && touch ~/.config/herdr-app/data/devlog/on   # the shared dev-log switch
+# or, for one shell: HERDR_QUEST_LOG=1
+herdr-swarm logs <swarm_id> --tail 100      # --follow to stream, --json for one object per line
+```
+
+- File: `~/.config/herdr-app/data/devlog/quest.log` (rotates at 5 MB to `quest.log.1`; folder 0700, file 0600). It lives outside the swarm folder, so it survives **Complete quest**, and it is never written into a repo, handoff, bundle or commit.
+- One line per event: `ISO quest <event> {json}`, with `swarmId`, `pid` and the caller's terminal (`HC_TERMINAL_ID`), so one `grep` follows a quest across processes.
+- Events: `tool.call` / `tool.result` / `tool.error` (arguments, result, ms), `exec` (every `hc` and `git` command: args, exit code, ms), `post` (every board post, watchdog alerts included; who was woken or skipped is in the `swarm_post` `tool.result`), and `plan`, `stage`, `propose`, `approve` (written by the gate code through `createServer().questLog`).
+- Gate and worker events: `plan`, `stage` (from, to, by), `propose` (ok, plan-check failures and warnings), `approve`, `spawn` (provider, model, worktree, branch, setup result), `kill` (killed, failed, kept worktrees), `status` (the watchdog saw a worker change state, or rate limit, failover or stall with the reason), `design` (add or remove).
+- The side panel's take, release, take_back, allow and deny events are in `data/panel/events.jsonl` (the panel writes it and does not depend on swarm); `herdr-swarm logs` merges them into the quest's lines as `panel.<type>`, ordered by time. That file is written by the panel, not by the quest logger.
+- Secrets and tokens are redacted with the worker handoff's patterns; any text over 1500 characters is cut and the cut size noted.
+- With the switch off the cost is one cached `existsSync` per 2 s. The log never throws and never slows a call.
+- The Quest panel's own events go into `swarm.log` (the mod's dev log, same switch): `stage` and `step` changes, `hall-rooms` (each agent's room), `press` (Approve, Hide chat, Show chat and every other button, with label only, never the text sent).
 
 ## Credits
 
