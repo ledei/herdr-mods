@@ -2,6 +2,8 @@
 // Pure render(cx): all background refreshes run on timers or click handlers, never inside render.
 import { View, div, image, svg } from "gpui-kit";
 import { devlog } from "./devlog.js";
+import { renderTabs, tabCount } from "./tabs-view.js";
+import { pickerModel } from "./designs-view.js";
 import { h_flex, v_flex, InputState, Input, ScrollHandle, Popover, TextView } from "gpui-base";
 import {
   agents, appHome, checking, closeOverlay, exec, focused, home, nextCommand,
@@ -10,8 +12,12 @@ import {
 import {
   STAGE_W, STAGE_H, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, nextQuestMap, providerMeta, questSummary,
 } from "./view-state.js";
-import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, streetBands, roomOf, roomData, CARD_TITLES, TILE, HEAD_PT, BAR_PT } from "./hall.js";
-import { stepActors, poseOf, spritePath, spriteRect, startErrand, lookAtViewer, isSeated, CHAR_ZY_OFFSET } from "./motion.js";
+import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, roomOf, roomData, cardTitle, ownerOf, tileXY, summonAt, wakesAt, SUMMON_SEC, TILE, HEAD_PT, BAR_PT } from "./hall.js";
+import { stepActors, poseOf, spritePath, sleepPath, spriteRect, startErrand, sayAtDesk, errandBlocked, lookAtViewer, isSeated, CHAR_ZY_OFFSET } from "./motion.js";
+import {
+  hideChat, showChat, isHidden, unreadCount, scrollMark, restoreIndex, previewOf, mentionQuery, mentionOptions, withoutMention,
+  wakeTarget, chipFilter, postText, bubbleOf, letterTargets,
+} from "./chat-state.js";
 
 const log = devlog("swarm");
 const LOADED = new Date().toISOString(); // module code runs once per source version: a new value means a reload
@@ -82,9 +88,13 @@ export default class SwarmStudio extends View {
   init(_props, cx) {
     this.snapshot = null;
     this.selectedSwarmId = null;
-    this.viewMode = "studio"; // "studio" | "plan"
+    this.viewMode = "studio"; // "studio" | "plan" | "tabs"
     this.planPath = null;
     this.planText = null;
+    this.designs = []; // approved designs of the open quest (designs.json), for the Plan tab picker
+    this.designsFor = null;
+    this.designSel = null; // slug of the design open in the Plan tab; null is the plan
+    this.docMenuOpen = false;
     this.replayMode = "live"; // "live" | "brief" | "talk"
     this.filter = "all";
     this.focusedMember = null;
@@ -92,7 +102,9 @@ export default class SwarmStudio extends View {
     this.agentMenuOpen = false;
     this.swarmMenuOpen = false;
     this.showOlderSwarms = false;
-    this.targetMenuOpen = false;
+    this.chip = null; // the @ chip: an agent name, "all" or null (no chip wakes everyone)
+    this.chatBoxes = {}; // per quest: { hidden, since, scroll } (chat-state.js), kept in data/herdr-swarm/chat-ui.json
+    this.mentionQ = null;
     this.actionsMenuOpen = false;
     this.expandedPosts = new Set();
     this.approvalScope = "once"; // "once" | "session"
@@ -103,9 +115,9 @@ export default class SwarmStudio extends View {
     this.newSwarmOpen = false;
     this.spawnProvider = "auto";
     this.spawnWorkspace = "worktree";
-    this.composerTarget = "all";
     this.confirmKill = null;
     this.busyAction = null;
+    this.approveError = null;
     this.lastError = null;
     this.widthPt = STAGE_W;
     this.polling = false;
@@ -118,6 +130,10 @@ export default class SwarmStudio extends View {
     this.hallFitKey = "";
     this.hallFit = null;
     this.hallWarm = false;
+    // The Hall's clock (seconds) times the Keep's summon, played once per joining worker; other room life loops natively.
+    this.hallClock = 0;
+    this.summon = null;
+    this.reduceMotion = false;
     this.pinned = null;
     this.ctxKey = "";
     this.heightPt = 0;
@@ -125,7 +141,17 @@ export default class SwarmStudio extends View {
     this.lastWalk = Date.now();
 
     this.composerInput = InputState.new({ placeholder: "Message the team…" });
-    this.composerInput.on("submit", (_e, cx) => this.sendBoardPost(cx));
+    this.composerInput.on("submit", (_e, cx) => {
+      // Enter with the @ list open picks its first agent instead of posting.
+      const first = this.mentionQ != null ? mentionOptions(this.mentionQ, this.snapshotNodes())[0] : null;
+      if (first) this.pickChip(first.name, cx); else this.sendBoardPost(cx);
+    });
+    // The Keep's write state follows the message box: you type, the Guildmaster's monitor shows it.
+    this.composerInput.on("change", (_e, cx) => {
+      const writing = this.composerInput.value().trim().length > 0;
+      const q = mentionQuery(this.composerInput.value());
+      if (writing !== this.writing || q !== this.mentionQ) { this.writing = writing; this.mentionQ = q; cx.notify(); }
+    });
     this.spawnNameInput = InputState.new({ placeholder: "worker name (e.g. api, ui, verifier)" });
     this.spawnBriefInput = InputState.new({ placeholder: "Assignment brief and done criteria..." });
     this.spawnBriefInput.on("submit", (_e, cx) => this.submitSpawn(cx));
@@ -139,6 +165,8 @@ export default class SwarmStudio extends View {
     this.refresh(cx);
     this.pollTask = cx.timer.every(POLL_MS, (cx) => this.tick(cx));
     if (!checking()) this.listenForCommands(cx);
+    this.readReduceMotion();
+    this.loadChatBoxes(cx);
     this.scheduleWalk(cx, WALK_MS);
   }
 
@@ -177,6 +205,7 @@ export default class SwarmStudio extends View {
   followFeed() {
     try {
       const st = buildStudioViewState(this.snapshot, this.uiOpts());
+      if (isHidden(this.chatBoxes, st.swarmId)) return; // a folded list keeps where it was
       const last = st.posts[st.posts.length - 1];
       const key = `${st.swarmId}|${this.filter}|${last ? last.seq : 0}`;
       if (key !== this.feedKey) {
@@ -198,6 +227,7 @@ export default class SwarmStudio extends View {
       this.hallSnap = null;
       this.hallWarm = false;
       this.errandQueue = [];
+      this.chip = null; // a chip belongs to its quest
     }
     if (this.hallPending && this.hallPending.swarmId === swarmId) {
       mergeMemo(this.hallMemo, this.hallPending.data);
@@ -206,12 +236,14 @@ export default class SwarmStudio extends View {
     }
     if (this.hallSnap !== this.snapshot || !this.hallRooms) {
       this.hallSnap = this.snapshot;
-      this.hallRooms = assignRooms(st.allNodes, this.hallMemo, { boardEmpty: !this.snapshot?.selected?.posts?.length });
+      this.hallRooms = assignRooms(st.allNodes, this.hallMemo, { boardEmpty: !this.snapshot?.selected?.posts?.length, stage: st.readOnly ? null : this.snapshot?.selected?.plan?.stage || null, awaitingApproval: st.awaitingApproval });
     }
-    const key = `${this.hallMemo.built.join(",")}|${Math.round(this.widthPt)}|${Math.round(this.heightPt || 0)}`;
+    // Chat folded away: the Hall takes the space (the stage may use about 70% of the panel instead of 42%).
+    const folded = this.chatFolded(swarmId);
+    const key = `${this.hallMemo.built.join(",")}|${Math.round(this.widthPt)}|${Math.round(this.heightPt || 0)}|${folded ? 1 : 0}`;
     if (key !== this.hallFitKey) {
       this.hallFitKey = key;
-      this.hallFit = fitStage(this.hallMemo.built, this.widthPt, this.heightPt);
+      this.hallFit = fitStage(this.hallMemo.built, this.widthPt, folded && this.heightPt ? this.heightPt * (0.7 / 0.42) : this.heightPt);
     }
     return { ...this.hallRooms, ...this.hallFit };
   }
@@ -263,12 +295,40 @@ export default class SwarmStudio extends View {
     }).catch(() => {});
   }
 
-  /** Moves the hall agents; only repaints when someone actually moved. */
+  /** Reads the quest's designs.json for the Plan tab picker; from the poll, repaints only on a change. */
+  syncDesigns(swarmId, cx) {
+    if (!swarmId) return;
+    if (this.designsFor !== swarmId) { this.designsFor = swarmId; this.designs = []; this.designSel = null; this.docMenuOpen = false; }
+    readTextFile(`${appHome()}/data/herdr-swarm/${swarmId}/designs.json`).then((txt) => {
+      if (this.designsFor !== swarmId) return;
+      let list = [];
+      try { const v = txt ? JSON.parse(txt) : []; list = Array.isArray(v) ? v.filter((d) => d && typeof d.slug === "string") : []; } catch {}
+      if (JSON.stringify(list) === JSON.stringify(this.designs)) return;
+      this.designs = list;
+      cx.notify();
+    }).catch(() => {});
+  }
+
+  /** Opens an approved design's live canvas in the Atelier panel of the tab in front (panel's own open command). */
+  openInAtelier(design) {
+    exec(`${appHome()}/bin/herdr-panel`, ["open", "atelier", "--active", "--canvas", design.canvas], { timeout: 8000 })
+      .catch((e) => { this.lastError = `Could not open Atelier: ${String(e?.message ?? e).split("\n")[0]}`; });
+  }
+
+  /** The system's Reduce motion setting (macOS), read once: the Hall's room life then stands still. */
+  readReduceMotion() {
+    exec("defaults", ["read", "com.apple.universalaccess", "reduceMotion"], { timeout: 3000 })
+      .then((res) => { this.reduceMotion = String(res?.stdout ?? "").trim() === "1"; })
+      .catch(() => {});
+  }
+
+  /** Moves the hall agents and its clock; only repaints when someone actually moved (and while the Keep plays its summon). */
   walk(cx) {
     if (window()?.visible === false) { this.lastWalk = Date.now(); return WALK_HIDDEN_MS; }
     const now = Date.now();
     const dt = Math.min(0.5, (now - this.lastWalk) / 1000);
     this.lastWalk = now;
+    this.hallClock += dt;
     if (this.dirty) this.kick(cx);
     if (this.viewMode !== "studio" || !this.snapshot || checking()) return WALK_IDLE_MS;
     const st = this.walkSnap === this.snapshot ? this.walkSt : buildStudioViewState(this.snapshot, this.uiOpts());
@@ -277,12 +337,19 @@ export default class SwarmStudio extends View {
     if (st.empty) return WALK_IDLE_MS;
     const hall = this.hallState(st);
     this.queueErrands();
-    this.runErrands();
+    const started = this.runErrands();
     // The first step after a swarm (re)loads places everyone; agents that join later walk in from the street.
-    const moved = stepActors(this.actors, hall.placements, dt, { layout: hall.layout, walkIn: this.hallWarm });
+    const onJoin = (name) => { if (name !== "coordinator") this.summon = { name, at: this.hallClock }; };
+    const moved = stepActors(this.actors, hall.placements, dt, { layout: hall.layout, walkIn: this.hallWarm, onJoin, instant: this.reduceMotion });
     this.hallWarm = true;
-    if (moved) cx.notify();
-    return moved ? WALK_MS : WALK_IDLE_MS;
+    // The Keep's summon is drawn from the hall clock: repaint while it plays and once more when it ends.
+    const summoning = Boolean(this.summon) && this.hallClock - this.summon.at < SUMMON_SEC;
+    const ended = Boolean(this.summon) && !summoning;
+    if (ended) this.summon = null;
+    if (moved || started || (summoning && !this.reduceMotion) || ended) cx.notify();
+    // A talk (bubble) is timed by this loop: keep the fast step while one is open or waiting.
+    const talking = this.errandQueue.length > 0 || [...this.actors.values()].some((x) => x.errand || x.say);
+    return moved || talking || (summoning && !this.reduceMotion) ? WALK_MS : WALK_IDLE_MS;
   }
 
   /** New board posts become walks: the author goes over to the one they @mentioned (or to the table for @all). */
@@ -299,19 +366,26 @@ export default class SwarmStudio extends View {
       if (now - (post.ts || now) > 90000) continue;
       const to = Array.isArray(post.to) ? post.to : [];
       const target = to.includes("all") ? "all" : to.find((t) => t !== post.from && this.actors.has(t));
-      if (target) this.errandQueue.push({ from: post.from, to: target, at: now });
+      if (target) this.errandQueue.push({ from: post.from, to: target, text: String(post.text || ""), at: now });
     }
     this.seenSeq = Math.max(this.seenSeq, top);
     if (this.errandQueue.length > 6) this.errandQueue.splice(0, this.errandQueue.length - 6);
   }
 
+  /** Starts the queued errands whose sender is free; returns true when one started (its bubble or walk needs a repaint). */
   runErrands() {
-    if (!this.errandQueue?.length) return;
+    if (!this.errandQueue?.length) return false;
     const now = Date.now();
+    let started = false;
     this.errandQueue = this.errandQueue.filter((e) => {
       if (now - e.at > 15000 || !this.actors.has(e.from)) return false;
-      return !startErrand(this.actors, e.from, e.to);
+      if (errandBlocked(this.actors, e.from)) return true; // one talk at a time per sender: this post waits its turn
+      // Reduce motion skips the walk: the bubble shows at the sender's desk, no letter. So does a walk that cannot happen.
+      if (this.reduceMotion || !startErrand(this.actors, e.from, e.to, e.text)) sayAtDesk(this.actors, e.from, e.to, e.text);
+      started = true;
+      return false;
     });
+    return started;
   }
 
   swarmBin() {
@@ -509,6 +583,7 @@ export default class SwarmStudio extends View {
           this.followFeed();
           this.syncHallFile(parsed?.selected?.swarmId, cx);
           this.syncPlanFile(parsed?.selected?.plan, cx);
+          this.syncDesigns(parsed?.selected?.swarmId, cx);
           this.watchSwarm(parsed?.selected?.swarmId || null, cx);
 
           this.lastError = null;
@@ -531,7 +606,7 @@ export default class SwarmStudio extends View {
     this.runSwarmArgs(["call", tool, JSON.stringify(payload)], label, cx, onDone);
   }
 
-  runSwarmArgs(args, label, cx, onDone = null) {
+  runSwarmArgs(args, label, cx, onDone = null, onFail = null) {
     if (this.busyAction || checking()) return;
     this.busyAction = label;
     cx.notify();
@@ -544,6 +619,7 @@ export default class SwarmStudio extends View {
           const msg = parsed?.error || res.stderr?.trim() || `exit ${res.code}`;
           notify({ title: `Quest: ${label} failed`, body: msg, level: "warning" });
           this.lastError = msg;
+          if (onFail) onFail(msg);
         } else {
           this.lastError = null;
           if (onDone) onDone(parsed?.data ?? parsed);
@@ -600,19 +676,97 @@ export default class SwarmStudio extends View {
     run("agent.focus", { terminal: member.terminal });
   }
 
+  /** Hidden and the fade is over: the list takes no space (it fades for 200 ms first). */
+  chatFolded(swarmId) {
+    return isHidden(this.chatBoxes, swarmId) && this.folding !== swarmId;
+  }
+
+  snapshotNodes() {
+    return buildStudioViewState(this.snapshot, this.uiOpts()).allNodes || [];
+  }
+
+  /** A picked @ chip: sets who the post wakes and filters the list to that agent (@all and no chip show everyone). */
+  pickChip(name, cx) {
+    this.chip = name;
+    this.filter = chipFilter(name);
+    this.focusedMember = this.filter === "all" ? null : this.filter;
+    this.composerInput.set_value(withoutMention(this.composerInput.value()));
+    this.mentionQ = null;
+    cx.notify();
+  }
+
+  /** Every filter change goes through here: the chip and the list go together (a different filter drops the chip). */
+  setFilter(name) {
+    this.filter = name;
+    this.focusedMember = name === "all" ? null : name;
+    if (this.chip && chipFilter(this.chip) !== name) this.chip = null;
+  }
+
+  /** The chip, unless its agent is not in this quest. */
+  liveChip(st) {
+    return this.chip === "all" || st.allNodes.some((n) => n.name === this.chip) ? this.chip : null;
+  }
+
+  clearChip(cx) {
+    this.chip = null;
+    this.filter = "all";
+    this.focusedMember = null;
+    cx.notify();
+  }
+
+  /** Remembered per quest: read once, written when the fold changes (outside render). */
+  loadChatBoxes(cx) {
+    if (this.chatBoxesLoaded) return;
+    this.chatBoxesLoaded = true;
+    const file = `${appHome()}/data/herdr-swarm/chat-ui.json`;
+    readTextFile(file).then((txt) => {
+      this.chatDisk = txt ?? null;
+      try { if (txt) this.chatBoxes = { ...JSON.parse(txt), ...this.chatBoxes }; } catch {}
+      cx.notify();
+    }).catch(() => {});
+  }
+
+  saveChatBoxes() {
+    const file = `${appHome()}/data/herdr-swarm/chat-ui.json`;
+    const json = JSON.stringify(this.chatBoxes);
+    writeTextFile(file, json, this.chatDisk ?? null).then(() => { this.chatDisk = json; }).catch(() => {
+      readTextFile(file).then((t) => { this.chatDisk = t ?? null; }).catch(() => {});
+    });
+  }
+
+  toggleChat(st, cx) {
+    if (isHidden(this.chatBoxes, st.swarmId)) {
+      const { boxes, restore } = showChat(this.chatBoxes, st.swarmId);
+      this.chatBoxes = boxes;
+      const last = st.posts[st.posts.length - 1];
+      this.feedKey = `${st.swarmId}|${this.filter}|${last ? last.seq : 0}`; // the follow must not jump past the restored place
+      if (st.posts.length) { try { this.feedScroll.scroll_to_item(restoreIndex(restore, st.posts.length)); } catch {} }
+    } else {
+      let mark = { atEnd: true, index: 0 };
+      try {
+        const o = this.feedScroll.offset(), c = this.feedScroll.content_size(), v = this.feedScroll.viewport_size();
+        mark = scrollMark(o.y, c.height, v.height, st.posts.length);
+      } catch {}
+      this.chatBoxes = hideChat(this.chatBoxes, st.swarmId, this.snapshot?.selected?.posts, mark);
+      if (!this.reduceMotion) {
+        // Fade out for 200 ms (native opacity transition), then give the space to the Hall: one timer, once.
+        this.folding = st.swarmId;
+        this.foldTask = cx.timer.after(220, (cx2) => { if (this.folding === st.swarmId) { this.folding = null; this.hallSnap = null; cx2.notify(); } });
+      }
+    }
+    if (isHidden(this.chatBoxes, st.swarmId) === false) this.folding = null;
+    this.saveChatBoxes();
+    cx.notify();
+  }
+
   sendBoardPost(cx) {
     const raw = this.composerInput.value().trim();
     const st = buildStudioViewState(this.snapshot, this.uiOpts());
     if (!raw || st.empty || !st.canPost) return;
-    const prefix = this.composerTarget && this.composerTarget !== "all" && !raw.includes(`@${this.composerTarget}`)
-      ? `@${this.composerTarget} `
-      : this.composerTarget === "all" && !/@[a-z0-9]/i.test(raw)
-        ? "@all "
-        : "";
-    const text = `${prefix}${raw}`;
+    const text = postText(raw, this.liveChip(st));
     this.composerInput.set_value("");
     if (st.readOnly) this.runSwarmArgs(["post-native", st.swarmId, text], "Post", cx);
-    else this.runSwarmCall("swarm_post", { swarm_id: st.swarmId, from: "coordinator", text }, "Post", cx);
+    else this.runSwarmCall("swarm_post", { swarm_id: st.swarmId, from: "coordinator", text, as_person: true }, "Post", cx);
   }
 
   submitSpawn(cx) {
@@ -763,7 +917,8 @@ export default class SwarmStudio extends View {
         .text_size(10).text_color("#4d9cf6").child("Read-only")))
       .when(!st.empty, (el) => el.child(h_flex().gap(2).p(2).rounded(7).bg(p.surface).border_1().border_color(p.border)
         .child(this.pill("view-studio", "Studio", this.viewMode === "studio", p, (cx) => { this.viewMode = "studio"; cx.notify(); }, { small: true }))
-        .child(this.pill("view-plan", "Plan", this.viewMode === "plan", p, (cx) => { this.viewMode = "plan"; cx.notify(); }, { small: true }))))
+        .child(this.pill("view-plan", "Plan", this.viewMode === "plan", p, (cx) => { this.viewMode = "plan"; cx.notify(); }, { small: true }))
+        .child(this.pill("view-tabs", tabCount(st.swarmId, st.allNodes) ? `Tabs ${tabCount(st.swarmId, st.allNodes)}` : "Tabs", this.viewMode === "tabs", p, (cx) => { this.viewMode = "tabs"; cx.notify(); }, { small: true }))))
       .when(!st.empty && !st.readOnly, (el) => el.child(this.pill("hdr-spawn", "+ Bay", this.spawnOpen, p, (cx) => { this.spawnOpen = !this.spawnOpen; this.newSwarmOpen = false; cx.notify(); }, { small: true })))
       .child(this.pill("hdr-refresh", this.busyAction ? "…" : "↻", false, p, (cx) => this.refresh(cx), { small: true }));
   }
@@ -813,6 +968,30 @@ export default class SwarmStudio extends View {
         .trigger(label).content(menu));
   }
 
+  /** Approval is CLI only: `herdr-swarm approve <id>` (not `call`). One press at a time (busyAction), the error stays in the banner. */
+  approvePlan(st, cx) {
+    if (this.busyAction || !st.awaitingApproval) return;
+    this.approveError = null;
+    this.runSwarmArgs(["approve", st.swarmId], "Approve plan", cx, () => notify({ title: "Plan approved", body: "The coordinator is starting the writers.", level: "success" }),
+      (msg) => { this.approveError = String(msg).split("\n")[0]; });
+  }
+
+  /** The plan waits at the Council: approve here, ask for changes in the message box. Shown in the Studio and the Plan tab. */
+  renderApprovalBanner(st, p) {
+    if (!st.awaitingApproval) { this.approveError = null; return null; }
+    const busy = this.busyAction === "Approve plan";
+    const c = "#f5b86a";
+    return v_flex().id("plan-approval").w_full().flex_none().px(10).py(7).gap(4)
+      .bg(hexAlpha(c, 0.1)).border_b(1).border_color(hexAlpha(c, 0.4))
+      .child(h_flex().w_full().gap(8).items_center()
+        .child(div().w(6).h(6).rounded_full().flex_none().bg(c))
+        .child(v_flex().flex_1().min_w(0).gap(1)
+          .child(div().text_size(12).font_semibold().text_color(p.fg).child("Plan ready for your approval"))
+          .child(div().text_size(11).text_color(p.muted).child("Want something changed? Write it in the message box below and the Council will revise the plan.")))
+        .child(this.pill("approve-run", busy ? "Approving…" : "Approve and run", !busy, p, (cx) => this.approvePlan(st, cx), { color: "#34d399" })))
+      .when(Boolean(this.approveError), (el) => el.child(div().id("approve-error").text_size(11).text_color("#f87171").child(this.approveError)));
+  }
+
   renderAlert(st, p) {
     if (!st.alert && !this.lastError) return null;
     const isErr = Boolean(!st.alert && this.lastError);
@@ -849,7 +1028,8 @@ export default class SwarmStudio extends View {
     const perCard = new Map();
     for (const [name, pl] of hall.placements) perCard.set(pl.card, [...(perCard.get(pl.card) || []), name]);
 
-    // Where each placed agent is drawn: on a street (hall art px) or in a card (card art px).
+    // Where each placed agent is drawn: on a street (hall art px) or in a card (card art px: the room's tile grid
+    // starts at its ox, oy; a settled agent takes its slot's nudge; a sleeper lies in the bed).
     const who = [];
     for (const [name, pl] of hall.placements) {
       const n = byName.get(name);
@@ -863,26 +1043,48 @@ export default class SwarmStudio extends View {
       const card = a?.card || pl.card;
       const c = L.cards[card];
       if (!c) continue;
-      const lx = a ? a.x : pl.col * TILE + TILE / 2;
-      const ly = a ? a.y : pl.row * TILE + TILE / 2;
-      const seated = a ? isSeated(a) : pl.mode !== "stand";
-      const pose = a ? poseOf(a) : { dir: pl.dir || "d", frame: seated ? 7 : 1 };
+      const d = roomData(card);
+      const settled = !a || (a.state !== "walk" && a.card === pl.card && a.col === pl.col && a.row === pl.row);
+      const pose = a ? poseOf(a) : { dir: pl.dir || "d", frame: pl.mode === "stand" ? 1 : 7, sleep: pl.mode === "sleep" };
+      const t = a ? { x: d.ox + a.x, y: d.oy + a.y } : tileXY(card, pl.col, pl.row);
+      let lx = t.x + (settled ? pl.nx || 0 : 0), ly = t.y + (settled ? pl.ny || 0 : 0);
+      if (pose.sleep && d.life.sleep) { lx = d.life.sleep[0] + 16; ly = d.life.sleep[1] + 16; }
+      const seated = !pose.sleep && (a ? isSeated(a) : pl.mode !== "stand");
       who.push({ n, a, pl, card, lx, ly, hx: c.x + lx, hy: c.y + c.head + ly, seated, pose });
     }
 
+    const reduced = this.reduceMotion;
+    const clock = this.hallClock;
+    const summonAge = this.summon ? clock - this.summon.at : Infinity;
     const sprite = (w, left, top) => div().id(`spr-${w.n.name}`).absolute().left(left).top(top).w(px(16)).h(px(32))
       .when(w.n.status === "done", (e) => e.opacity(0.72))
+      // Idle at the Keep desk: a 1 px breath every 4 s (ForgeRooms idle); still with reduced motion.
+      .when(!reduced && w.n.isCoordinator && w.a?.state === "sit", (e) => e.loop("top", { from: top, to: top - Math.max(1, px(1)), period: 4000 }))
       .child(image(spritePath(w.pl.char, w.pose.dir, w.pose.frame)).w(px(16)).h(px(32)));
+    // A lamp's warm glow: flickers (HallSim), steady with reduced motion.
+    const glowEl = (id, [x, y, w, h, color]) => div().id(id).absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).rounded_full()
+      .bg(hexAlpha(color, 0.22)).opacity(0.9)
+      .when(!reduced, (e) => e.loop("opacity", { from: 0.7, to: 1, period: 1700 + (id.length % 5) * 230 }));
 
     const cardEls = Object.entries(L.cards).map(([id, c]) => {
       const room = roomOf(id);
       const d = roomData(id);
-      const artW = px(d.cols * TILE), artH = px(d.rows * TILE);
+      const life = d.life || {};
+      const artW = px(d.w), artH = px(d.h);
+      const here = (perCard.get(id) || []).map((nm) => hall.placements.get(nm));
       const layers = d.furn.map(([file, x, y, w, h, z]) => ({
         z, el: image(`mods/swarm/assets/hall/${room}/${file}`).absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)),
       }));
       for (const w of who) {
         if (w.street || w.card !== id) continue;
+        if (w.pose.sleep && life.sleep) {
+          // Asleep: the sprite on its side under the duvet (the front layer), breathing 1 px, z's drifting up.
+          const top = px(life.sleep[1]);
+          layers.push({ z: 1, el: div().id(`spr-${w.n.name}`).absolute().left(px(life.sleep[0])).top(top).w(px(32)).h(px(16))
+            .when(!reduced, (e) => e.loop("top", { from: top, to: top - Math.max(1, px(1)), period: 3000 }))
+            .child(image(sleepPath(w.pl.char)).w(px(32)).h(px(16))) });
+          continue;
+        }
         const r = spriteRect(w.lx, w.ly, w.seated);
         const z = w.ly + TILE / 2 + CHAR_ZY_OFFSET;
         if (w.pl.ring) {
@@ -892,31 +1094,121 @@ export default class SwarmStudio extends View {
         layers.push({ z, el: sprite(w, px(r.x), px(r.y)) });
       }
       layers.sort((a, b) => a.z - b.z);
-      const here = (perCard.get(id) || []).map((nm) => hall.placements.get(nm));
-      const seats = Object.values(d.slots).filter((x) => x[3] === "seat").length;
-      const seated = here.filter((x) => x.mode !== "stand").length;
-      const count = !here.length ? "" : seats ? `${seated} of ${seats}${here.length > seated ? ` + ${here.length - seated} standing` : ""}` : String(here.length);
-      const [title, sub] = CARD_TITLES[id] || [id, ""];
+
+      // Room life (HallSim), drawn over the art. The monitor scrolls code in the provider's colour while its owner
+      // types; the Keep's monitor shows your message while you write, else standby with a slow pulse.
+      const fx = [];
+      const owner = here.find((x) => x.slot === "keep-1" || x.slot === "desk-1");
+      const ownerNode = owner && [...hall.placements.entries()].find(([, v]) => v === owner)?.[0];
+      const ownerActor = ownerNode && this.actors.get(ownerNode);
+      if (life.screen) {
+        const [sx, sy, sw, sh, bg] = life.screen;
+        const typing = ownerActor?.state === "type" && ownerActor.card === id;
+        const col = byName.get(ownerNode)?.providerMeta?.color || "#d9c08a";
+        const screen = div().id(`screen-${id}`).absolute().left(px(sx)).top(px(sy)).w(px(sw)).h(px(sh)).overflow_hidden().bg(bg);
+        if (id === "keep" && this.writing) {
+          // Write: your words as tiny bubbles on the Guildmaster's monitor, typing in two frames.
+          const on = reduced || Math.floor(clock / 0.4) % 2 === 0;
+          fx.push(screen.child(div().absolute().left(px(3)).top(px(2)).w(px(20)).h(px(4)).rounded(px(2)).bg("#f3e6c8"))
+            .child(div().absolute().left(px(26)).top(px(2)).w(px(on ? 14 : 9)).h(px(4)).rounded(px(2)).bg(hexAlpha("#f3e6c8", 0.6))));
+        } else if (typing) {
+          // A column of code lines that a native loop scrolls up and back (no repaints); still with reduced motion.
+          const W = [16, 6, 20, 10, 6, 14, 22, 8, 18, 12, 6, 16], X = [3, 1, 6, 3, 9, 1, 6, 3, 1, 9, 3, 6];
+          const lines = W.map((w, j) => div().absolute().left(px(X[j])).top(px(j * 3 + 1)).w(px(w)).h(px(2))
+            .bg(j % 4 === 0 ? col : j % 3 === 0 ? "#8fbf6a" : "#d9c08a"));
+          const top0 = 0, top1 = -px(36 - sh);
+          fx.push(screen.child(div().id(`code-${id}`).absolute().left(0).top(top0).w(px(sw)).h(px(36)).children(lines)
+            .when(!reduced, (e) => e.loop("top", { from: top0, to: top1, period: 8000 + (id.length % 4) * 700, easing: "linear" }))));
+        } else {
+          // Idle: standby with a soft amber dot and a slow pulse.
+          fx.push(screen.child(div().id(`standby-${id}`).absolute().left(px(sw / 2 - 1)).top(px(sh / 2 - 1)).w(px(2)).h(px(2)).rounded_full().bg("#f5b86a")
+            .when(!reduced, (e) => e.loop("opacity", { from: 0.35, to: 1, period: 3000 }))));
+        }
+      }
+      if (life.glow) fx.push(glowEl(`glow-${id}`, life.glow));
+      for (const [i, [x, y]] of (life.candles || []).entries()) fx.push(glowEl(`candle-${id}-${i}`, [x - 6, y - 6, 12, 12, "#ffcf70"]));
+      for (const [i, [x, y]] of (life.lamps || []).entries()) fx.push(glowEl(`lamp-${id}-${i}`, [x - 9, y - 7, 18, 14, "#ffe6a8"]));
+      for (const [i, [x, y, w, h]] of (life.mist || []).entries()) {
+        // Mist drifting slowly across the leaded windows (LoungeCouncil, 12 s).
+        const left = px(x + 2);
+        fx.push(div().id(`mist-${id}-${i}`).absolute().left(left).top(px(y + h / 2)).w(px(w - 8)).h(px(6)).rounded_full()
+          .bg(hexAlpha("#c8d8e8", 0.16)).when(!reduced, (e) => e.loop("left", { from: left, to: left + px(4), period: 12000 })));
+      }
+      if (life.scan) {
+        // The Warden lab's scan bar sweeps across the wall (HallSim: 20 px wide, x 20 to 104, ease in-out).
+        const [x, y, w, h, range] = life.scan;
+        fx.push(div().id(`scan-${id}`).absolute().left(px(x)).top(px(y)).w(px(w)).h(Math.max(1, px(h))).bg(hexAlpha("#7ff6ff", 0.6))
+          .when(!reduced, (e) => e.loop("left", { from: px(x), to: px(x + range), period: 3000 })));
+      }
+      const sleeper = who.find((w) => w.card === id && w.pose.sleep);
+      if (life.zz && sleeper) {
+        // Z's drift up and fade over the sleeper (native loops); with reduced motion they stay put.
+        const top = px(life.zz[1] - 12);
+        // One loop per element: the outer div drifts, the inner one fades.
+        fx.push(div().id(`zz-${id}`).absolute().left(px(life.zz[0])).top(top)
+          .when(!reduced, (e) => e.loop("top", { from: top, to: top - px(6), period: 2400 }))
+          .child(div().id(`zz-fade-${id}`).opacity(0.85).when(!reduced, (e) => e.loop("opacity", { from: 0.9, to: 0.15, period: 2400 }))
+            .text_size(Math.max(7, px(8))).font_bold().text_color("#cfd8ff").child("z z")));
+      }
+      const summon = id === "keep" && this.summon ? summonAt(summonAge, { reduced }) : null;
+      if (summon) {
+        // Summon, once per spawn (ForgeRooms): the monitor bar fills, a glow and a gold ring open around the chair,
+        // sparks rise, a messenger spark leaves by the door toward the Forge, and the card names the new worker.
+        const [cx0, cy0] = life.ring;
+        if (life.screen) {
+          const [sx, sy, sw, sh] = life.screen;
+          fx.push(div().absolute().left(px(sx + 2)).top(px(sy + sh - 3)).w(px((sw - 4) * summon.bar)).h(Math.max(1, px(2))).bg("#ffd98a"));
+        }
+        if (summon.glow) fx.push(div().absolute().left(px(cx0 - 28)).top(px(cy0 - 22)).w(px(56)).h(px(44)).rounded_full().bg(hexAlpha("#ffd98a", 0.25 * summon.glow)));
+        if (summon.ring) {
+          const r = 30 * summon.ring.scale;
+          fx.push(div().absolute().left(px(cx0 - r)).top(px(cy0 - r)).w(px(2 * r)).h(px(2 * r)).rounded_full()
+            .border_2().border_color("#ffd98a").opacity(summon.ring.opacity));
+        }
+        for (const k of summon.sparks) {
+          const x = cx0 - 12 + k.i * 8, y = cy0 - 8 - 26 * k.rise;
+          fx.push(div().absolute().left(px(x)).top(px(y)).w(px(2)).h(px(2)).bg("#fff1c2").opacity(k.opacity));
+        }
+        if (summon.messenger !== null) {
+          const x = cx0 + (d.doorX - cx0) * summon.messenger, y = cy0 + (d.h - 6 - cy0) * summon.messenger;
+          fx.push(div().absolute().left(px(x - 2)).top(px(y - 2)).w(px(4)).h(px(4)).rounded_full().bg("#ffd98a"));
+        }
+        fx.push(h_flex().absolute().left(0).top(px(4)).w(artW).justify_center().opacity(summon.card)
+          .child(div().px(6).py(1).rounded(4).bg("#0d1018dd").border_1().border_color(hexAlpha("#ffd98a", 0.6))
+            .text_size(9.5).font_semibold().text_color("#ffd98a").child(`${this.summon.name} summoned`)));
+      }
+      // The door mat where the room meets the street.
+      fx.push(div().absolute().left(px(d.doorX - 8)).top(px(d.h - 3)).w(px(16)).h(px(3)).bg("#6b4a2e"));
+
+      const [title, ownerName] = cardTitle(id);
+      const ownerMeta = ownerOf(id) ? byName.get(ownerOf(id))?.providerMeta : null;
+      const wakes = room === "cottage" && here.some((x) => x.mode === "sleep") ? wakesAt(byName.get(ownerName)?.rateLimit) : null;
+      const whoText = ownerName ? (wakes ? `${ownerName} · wakes ${wakes}` : ownerName) : here.length ? String(here.length) : "";
       const head = h_flex().w_full().h(HEAD_PT).flex_none().px(6).gap(5).items_center().overflow_hidden()
         .bg("#0e111a").border_b(1).border_color("#232a3a").text_size(10.5)
         .child(div().flex_none().font_semibold().text_color("#e6e8ee").child(title))
-        .when(artW >= 170, (el) => el.child(div().min_w(0).truncate().text_color("#8892a8").child(sub)))
+        .when(Boolean(ownerMeta), (el) => el.child(div().flex_none().w(6).h(6).rounded_full().bg(ownerMeta.color)))
+        .child(div().min_w(0).flex_1().truncate().text_color("#9aa5bd").child(whoText))
         .when(hall.needs.has(id), (el) => el.child(div().flex_none().px(6).rounded_full().bg(hexAlpha("#f5b86a", 0.14))
-          .border_1().border_color(hexAlpha("#f5b86a", 0.55)).text_size(9.5).font_semibold().text_color("#f5b86a").child("needs you")))
-        .child(div().flex_1())
-        .child(div().flex_none().text_color("#8892a8").child(count));
+          .border_1().border_color(hexAlpha("#f5b86a", 0.55)).text_size(9.5).font_semibold().text_color("#f5b86a").child(id === "council" && hall.planReady ? "plan ready, needs you" : "needs you")));
+      // Magic Bento card: rounded 12, dark fill, an inset rim and a soft shadow; it slides when the hall re-packs.
       return div().id(`hall-card-${id}`).absolute().left(px(c.x)).top(px(c.y)).w(artW).h(HEAD_PT + artH)
-        .overflow_hidden().rounded(6).bg("#14111c")
+        .when(!reduced, (e) => e.transition("left", { duration: 350, easing: "ease-out" }).transition("top", { duration: 350, easing: "ease-out" }))
+        .overflow_hidden().rounded(12).bg("#16141b").border_1().border_color(hexAlpha("#ffffff", 0.07)).shadow_lg()
         .child(head)
-        .child(div().relative().w(artW).h(artH)
+        .child(div().relative().w(artW).h(artH).overflow_hidden()
           .child(image(`mods/swarm/assets/hall/${room}/base.png`).absolute().left(0).top(0).w(artW).h(artH))
           .children(layers.map((l) => l.el))
-          .child(image(`mods/swarm/assets/hall/${room}/light.png`).absolute().left(0).top(0).w(artW).h(artH)));
+          .children(fx));
     });
 
-    const streetEls = streetBands(L).map((b) => div().id(`street-${b.id}`).absolute()
-      .left(px(b.x)).top(px(b.y)).w(Math.max(2, px(b.w))).h(Math.max(2, px(b.h)))
-      .rounded(3).bg("#1a1522").border_1().border_color("#2e2538"));
+    // Streets: the whole hall floor is cobble (8 px grid), the cards sit on it; the gate at the top right.
+    const tile = px(256);
+    const streetEls = [];
+    for (let y = 0; y < L.height; y += 256) for (let x = 0; x < L.width; x += 256) {
+      streetEls.push(image("mods/swarm/assets/street.png").absolute().left(px(x)).top(px(y)).w(tile).h(tile));
+    }
+    streetEls.push(div().id("hall-gate").absolute().left(px(L.gateX - 10)).top(0).w(px(20)).h(Math.max(2, px(4))).bg("#6b4a2e").border_1().border_color("#2a1a0e"));
     const walkerEls = who.filter((w) => w.street).map((w) => { const r = spriteRect(w.hx, w.hy, false); return sprite(w, px(r.x), px(r.y)); });
 
     // Bubble above, name tag under the feet, both decoration only; the sprite box is the click target, so two
@@ -926,6 +1218,7 @@ export default class SwarmStudio extends View {
     const clampX = (cx_, wrapW) => Math.max(0, Math.min(stageW - wrapW, cx_ - Math.round(wrapW / 2)));
     const labelEls = [];
     const clickEls = [];
+    const letters = letterTargets(this.actors);
     const order = [...who].sort((x, y) => (x.n.name === focusedName) - (y.n.name === focusedName) || x.hy - y.hy);
     for (const w of order) {
       const { n, a } = w;
@@ -938,10 +1231,19 @@ export default class SwarmStudio extends View {
         ? (er.phase === "talk" ? `→ ${er.label}` : er.phase === "go" ? `to ${er.label}` : "back to desk")
         : walking ? (n.status === "done" ? "done" : "walking")
         : (n.status === "working" || !n.lastAge ? n.bubble : `${n.bubble} · ${n.lastAge}`);
-      const showBubble = !compact || sel || Boolean(er) || n.status === "blocked" || n.status === "rate_limited";
+      const talk = bubbleOf(a); // an errand in its talk phase, or the desk bubble when no walk is possible
+      const showBubble = !talk && (!compact || sel || Boolean(er) || n.status === "blocked" || n.status === "rate_limited");
       const name = n.isCoordinator ? (compact ? "Coord" : "Coordinator") : compact && n.name.length > 7 ? `${n.name.slice(0, 6)}…` : compact ? n.name : n.displayName;
       const wrapW = compact ? 64 : 120;
-      if (showBubble) {
+      if (talk) {
+        // The speech bubble: paper over the sender, "→ @receiver" and the start of the post, for the talk time.
+        labelEls.push(h_flex().id(`say-${n.name}`).absolute().left(clampX(px(w.hx), 160)).top(px(r.y) - 34).w(160).justify_center()
+          .child(v_flex().max_w(160).px(6).py(3).gap(1).bg("#f6ead0").border_1().border_color(n.providerMeta.color)
+            .child(h_flex().gap(4).items_center()
+              .child(div().text_size(9.5).font_semibold().text_color("#3f2a1e").child(talk.label))
+              .child(div().text_size(8).font_semibold().text_color(n.providerMeta.color).child(n.providerMeta.short)))
+            .child(div().max_w(148).truncate().text_size(9).text_color("#5a4332").child(talk.text))));
+      } else if (showBubble) {
         // Paper bubble (Atelier Variant E): cream paper, walnut border (amber when stuck)
         labelEls.push(h_flex().absolute().left(clampX(px(w.hx), 140)).top(px(r.y) - 18).w(140).justify_center()
           .when(n.status === "done", (el) => el.opacity(0.72))
@@ -950,6 +1252,14 @@ export default class SwarmStudio extends View {
             .child(div().w(5).h(5).rounded_full().bg(n.statusColor))
             .child(div().text_size(9.5).font_semibold().text_color("#3f2a1e").child(bubbleText))
             .child(div().text_size(8).font_semibold().text_color(n.providerMeta.color).child(n.providerMeta.short))));
+      }
+      if (letters.has(n.name)) {
+        // A small letter pops over the receiver while the sender talks; it bobs on a native loop (still with Reduce motion, which never gets here).
+        const top0 = px(r.y) - 6;
+        labelEls.push(div().id(`letter-${n.name}`).absolute().left(px(r.x + r.w) - 2).top(top0).w(14).h(10).flex().items_center().justify_center()
+          .bg("#f6ead0").border_1().border_color("#6e4a2f")
+          .when(!this.reduceMotion, (e) => e.loop("top", { from: top0, to: top0 - 3, period: 700 }))
+          .child(div().absolute().left(0).top(2).w_full().h(1).bg("#6e4a2f")));
       }
       labelEls.push(h_flex().absolute().left(clampX(px(w.hx), wrapW)).top(px(r.y + r.h) + 1).w(wrapW).justify_center()
         .when(n.status === "done", (el) => el.opacity(0.72))
@@ -960,8 +1270,7 @@ export default class SwarmStudio extends View {
       clickEls.push(div().id(`bay-${n.name}`).absolute().left(px(r.x)).top(px(r.y)).w(px(r.w)).h(px(r.h)).cursor_pointer()
         .on_click((_e, cx) => {
           const again = this.focusedMember === n.name && this.filter === n.name;
-          this.focusedMember = n.name;
-          this.filter = n.name;
+          this.setFilter(n.name);
           this.confirmKill = null;
           lookAtViewer(this.actors, n.name);
           if (again && (n.terminal || n.conversationId)) this.openMemberChat(n, cx);
@@ -969,17 +1278,8 @@ export default class SwarmStudio extends View {
         }));
     }
 
-    // "+ Spawn" sits on the first free Forge desk; without one it is a button in the bar.
-    const fd = !st.readOnly && hall.freeDesk && L.cards[hall.freeDesk.card];
+    // "+ Spawn" is a button in the bar (every smith gets its own room, so there is no free desk to put it on).
     const openSpawn = (_e, cx) => { this.spawnOpen = true; cx.notify(); };
-    const spawnEl = fd ? div().id("empty-bay-spawn").absolute()
-      .left(px(fd.x + hall.freeDesk.col * TILE) - 22).top(px(fd.y + fd.head + hall.freeDesk.row * TILE) - 6)
-      .px(6).py(2).rounded(6).cursor_pointer()
-      .bg("#0d1018cc").border_1().border_color("#3f475a")
-      .text_size(9.5).font_medium().text_color("#cbd5e1")
-      .hover((h) => h.border_color(p.accent).text_color("#ffffff"))
-      .on_click(openSpawn)
-      .child("+ Spawn") : null;
 
     const barPill = (id, label, onClick) => h_flex().id(id).h(16).px(6).items_center().rounded(5).cursor_pointer()
       .bg("#12151fee").border_1().border_color("#384152").text_size(9.5).font_medium().text_color("#cbd5e1")
@@ -990,16 +1290,15 @@ export default class SwarmStudio extends View {
         .child(currentStepText(st.progress, st.ended)))
       .when(hall.overflow.length > 0, (el) => el.child(div().id("hall-overflow").h(16).px(6).flex().items_center().rounded(5)
         .bg("#0d1018dd").border_1().border_color(p.border).text_size(9.5).text_color("#cbd5e1").child(`+${hall.overflow.length} more`)))
-      .when(!st.readOnly && !fd, (el) => el.child(barPill("hall-spawn", "+ Spawn", openSpawn)))
+      .when(!st.readOnly, (el) => el.child(barPill("hall-spawn", "+ Spawn", openSpawn)))
       .child(div().flex_none().w(150).child(this.renderPlanPopover(st, p, st.progress)));
 
-    const hallEl = div().id("studio-stage").relative().w(stageW).h(hall.hallH).flex_none()
+    const hallEl = div().id("studio-stage").relative().w(stageW).h(hall.hallH).flex_none().overflow_hidden().bg("#37312c")
       .children(streetEls)
       .children(cardEls)
       .children(walkerEls)
       .children(labelEls)
-      .children(clickEls)
-      .children(spawnEl ? [spawnEl] : []);
+      .children(clickEls);
     const view = L.scroll
       ? div().id("hall-scroll").w(stageW).h(hall.viewH).overflow_y_scroll().child(hallEl)
       : div().id("hall-view").w(stageW).h(hall.viewH).overflow_hidden().child(hallEl);
@@ -1007,6 +1306,63 @@ export default class SwarmStudio extends View {
     return v_flex().id("studio-stage-wrap").w_full().bg("#0a0c12").border_b(1).border_color(p.border)
       .child(bar)
       .child(h_flex().w_full().justify_center().child(view));
+  }
+
+  /** The Plan tab's document picker (design: QuestPlanDocs.dc.html): file icon, open doc, chevron, and "plan.md · N designs approved". */
+  renderDocPicker(st, p, model) {
+    const cur = model.current;
+    const bar = (ch) => div().text_size(11.5).text_color(p.muted).child(ch);
+    const file = (c) => div().flex_none().text_size(12).text_color(c).child("\u25a4");
+    const trigger = h_flex().id("doc-picker").h(28).pl(9).pr(10).gap(7).items_center().rounded(9).cursor_pointer()
+      .bg(this.docMenuOpen ? hexAlpha(p.accent, 0.1) : p.surface).border_1().border_color(this.docMenuOpen ? hexAlpha(p.accent, 0.55) : p.border)
+      .text_size(12.5).font_medium().text_color(p.fg).hover((h) => h.bg(p.raised))
+      .child(file(p.muted)).child(div().max_w(180).truncate().child(cur.kind === "plan" ? "Plan" : cur.name))
+      .child(div().text_size(10).text_color(p.dim).child(this.docMenuOpen ? "\u25b4" : "\u25be"));
+    const pickDoc = (slug) => (cx) => { this.designSel = slug; this.docMenuOpen = false; cx.notify(); };
+    const item = (id, active, icon, title, sub, right, onClick) =>
+      h_flex().id(id).w_full().px(8).py(6).gap(10).items_center().rounded(8).cursor_pointer()
+        .bg(active ? hexAlpha(p.accent, 0.12) : p.surface).hover((h) => h.bg(p.raised))
+        .on_click((_e, cx) => onClick(cx))
+        .child(icon)
+        .child(v_flex().flex_1().min_w(0)
+          .child(div().text_size(12.5).text_color(p.fg).truncate().child(title))
+          .child(div().text_size(11).text_color(p.muted).truncate().child(sub)))
+        .child(right);
+    const box = (child) => div().w(44).h(30).flex_none().rounded(5).overflow_hidden().flex().items_center().justify_center()
+      .bg(p.bg).border_1().border_color(p.border).child(child);
+    const sec = (text) => div().px(8).pt(8).pb(4).text_size(10.5).font_semibold().text_color(p.dim).child(text);
+    const menu = v_flex().id("doc-menu").w(330).p(6).gap(1).rounded(12).bg(p.surface).border_1().border_color(p.border).shadow_lg()
+      .child(sec("Plan"))
+      .child(item("doc-plan", cur.kind === "plan", box(file(p.muted)), "Plan", `${model.planName}${model.planUpdated ? ` \u00b7 updated ${model.planUpdated}` : ""}`,
+        div().text_size(12).text_color(p.accent).child(cur.kind === "plan" ? "\u2713" : ""), pickDoc(null)))
+      .when(model.designs.length > 0, (el) => el
+        .child(div().h(1).mx(4).my(4).bg(p.border))
+        .child(sec("Approved designs"))
+        .children(model.designs.map((d) => item(`doc-${d.slug}`, cur.kind === "design" && cur.design.slug === d.slug,
+          box(d.thumb ? image(d.thumb).w(44).h(30) : div().text_size(10).text_color(p.dim).child("\u25a2")),
+          d.title, `Atelier \u00b7 ${d.board.replace(/\.dc\.html$/, "")}`,
+          div().text_size(10.5).text_color("#34d399").child(d.day), pickDoc(d.slug)))));
+    const picker = Popover.new("doc-menu-popover").anchor("top_left").open(this.docMenuOpen)
+      .on_open_change((open, cx) => { this.docMenuOpen = open; cx.notify(); })
+      .trigger(trigger).content(menu);
+    return h_flex().w_full().flex_none().h(44).px(14).gap(8).items_center()
+      .child(picker)
+      .child(div().flex_1())
+      .child(bar(model.summary));
+  }
+
+  /** An approved design in the stage: its frozen snapshot (or a plain placeholder), the day, board and version, Open in Atelier. */
+  renderDesignDoc(st, p, cur) {
+    const d = cur.design;
+    const preview = cur.preview
+      ? image(cur.preview).w_full()
+      : div().id("design-placeholder").w_full().h(160).flex().items_center().justify_center().text_size(12).text_color(p.muted).child("No snapshot saved for this design");
+    return v_flex().id("design-doc").w_full().gap(10)
+      .child(div().mx(14).rounded(10).overflow_hidden().bg(p.bg).border_1().border_color(p.border).child(preview))
+      .child(h_flex().px(14).gap(8).items_center()
+        .child(div().h(20).px(7).flex().items_center().rounded_full().bg(hexAlpha("#34d399", 0.12)).text_size(10.5).font_semibold().text_color("#34d399").child(cur.badge))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(p.muted).child(`${d.board.replace(/\.dc\.html$/, "")} \u00b7 version ${String(d.sha ?? "").slice(0, 7) || "unknown"}`))
+        .child(this.pill("open-atelier", "Open in Atelier", false, p, () => this.openInAtelier(d), { small: true })));
   }
 
   renderPlanStage(st, p) {
@@ -1017,8 +1373,12 @@ export default class SwarmStudio extends View {
     const body = this.planText != null || brief
       ? TextView.markdown("plan-md", this.planText ?? note + brief).selectable()
       : div().id("plan-empty").text_size(12).text_color(p.muted).child("No plan yet.");
-    return div().id("plan-stage-wrap").w_full().h(stageH).bg("#0c0e14").border_b(1).border_color(p.border)
-      .child(div().id("plan-scroll").size_full().overflow_y_scroll().px(16).py(12).child(body));
+    const planName = this.planPath ? this.planPath.split("/").pop() : "plan.md";
+    const model = pickerModel({ planName, designs: this.designs, dir: `data/herdr-swarm/${st.swarmId}`, selected: this.designSel });
+    const content = model.current.kind === "design" ? this.renderDesignDoc(st, p, model.current) : div().px(16).child(body);
+    return v_flex().id("plan-stage-wrap").w_full().h(stageH).bg("#0c0e14").border_b(1).border_color(p.border)
+      .child(this.renderDocPicker(st, p, model))
+      .child(div().id("plan-scroll").w_full().flex_1().min_h(0).overflow_y_scroll().py(4).child(content));
   }
 
   renderPlanPopover(st, p, progress) {
@@ -1114,8 +1474,7 @@ export default class SwarmStudio extends View {
     const sel = st.allNodes.find((n) => n.name === this.filter) || null;
     const close = (cx) => { this.agentMenuOpen = false; cx.notify(); };
     const pick = (name) => (cx) => {
-      this.filter = name;
-      this.focusedMember = name === "all" ? null : name;
+      this.setFilter(name);
       this.confirmKill = null;
       close(cx);
     };
@@ -1142,12 +1501,19 @@ export default class SwarmStudio extends View {
       .on_open_change((open, cx) => { this.agentMenuOpen = open; cx.notify(); })
       .trigger(trigger).content(menu);
     const planChip = chip("toggle-steps", `Plan ${st.progress.doneCount}/${st.progress.totalCount} steps`, this.stepsOpen, "#34d399", (cx) => { this.stepsOpen = !this.stepsOpen; cx.notify(); });
+    const talkTint = st.allNodes.find((n) => n.name === this.chip)?.providerMeta.color || p.accent;
+    const talkChip = h_flex().id("talking-with").h(24).pl(9).pr(6).gap(5).items_center().rounded(12).cursor_pointer()
+      .bg(hexAlpha(talkTint, 0.14)).border_1().border_color(hexAlpha(talkTint, 0.4)).text_size(11).font_medium().text_color(talkTint)
+      .hover((h) => h.bg(hexAlpha(talkTint, 0.24)))
+      .on_click((_e, cx) => this.clearChip(cx))
+      .child(`Talking with @${this.chip}`).child(div().text_size(12).text_color(p.dim).child("×"));
     const vdiv = () => div().w(1).h_full().flex_none().bg(p.border);
     // One control: pick who (Everyone or an agent), and the same pill carries that agent's status, model and actions.
     const barOf = (segments) => v_flex().w_full().flex_none().bg(p.bg).border_b(1).border_color(p.border)
       .child(h_flex().id("swarm-filter-bar").w_full().flex_none().px(10).py(8).gap(6).items_center().flex_wrap()
         .child(h_flex().id("swarm-actions-pill").h(28).rounded(8).border_1().border_color(p.border).bg(p.surface).items_center().overflow_hidden().children(segments))
         .child(div().flex_1())
+        .when(Boolean(this.liveChip(st)) && this.chip !== "all", (el) => el.child(talkChip))
         .child(planChip));
 
     const f = this.filter !== "all" ? st.focused : null;
@@ -1179,7 +1545,7 @@ export default class SwarmStudio extends View {
     const actionsMenu = v_flex().id("actions-menu").w(250).p(4).gap(1).rounded(8).bg(p.surface).border_1().border_color(p.border).shadow_lg()
       .children(f.canFocusChat ? [mrow("act-chat", null, "Open chat", "", p.fg, (cx) => { this.openMemberChat(f, cx); closeMenu(cx); })] : [])
       .children(f.status === "done" && !f.isCoordinator ? [
-        mrow("act-newtask", null, "Give it a new task", "", p.fg, (cx) => { this.composerTarget = f.name; closeMenu(cx); }),
+        mrow("act-newtask", null, "Give it a new task", "", p.fg, (cx) => { this.pickChip(f.name, cx); closeMenu(cx); }),
         ...(f.landing && f.landing.ahead > 0 && !f.landing.merged && !f.landing.dirty
           ? [mrow("act-merge", null, `Merge its work (${f.landing.ahead} commit${f.landing.ahead === 1 ? "" : "s"})`, "", "#34d399",
               (cx) => { this.runSwarmArgs(["merge-worker", st.swarmId, f.name], `Merge @${f.name}`, cx, () => notify({ title: `Merged ${f.landing.branch || f.name}`, level: "success" })); closeMenu(cx); })]
@@ -1360,7 +1726,7 @@ export default class SwarmStudio extends View {
                   const tc = tn?.providerMeta?.color || "#8fb4ff";
                   return div().id(`post-${post.seq}-to-${ti}`).px(6).py(1).rounded(5).cursor_pointer()
                     .bg(hexAlpha(tc, 0.16)).text_size(11).text_color(tc)
-                    .on_click((_e, cx) => { this.filter = t; this.focusedMember = t; cx.notify(); })
+                    .on_click((_e, cx) => { this.setFilter(t); cx.notify(); })
                     .child(`@${t}`);
                 })))))
             .child(div().text_size(13).text_color(hexAlpha(p.fg, 0.92)).child(body))
@@ -1380,15 +1746,21 @@ export default class SwarmStudio extends View {
         })
       : [div().w_full().py(24).flex().justify_center().text_size(12).text_color(p.muted).child("No board posts yet. Mention @worker below or spawn a bay.")];
 
-    return v_flex().id("swarm-board-feed").flex_1().min_h(0).w_full()
+    // Hide chat: the list fades out (200 ms ease-out, opacity only; the kit has no transform), then takes no space and the
+    // Hall grows into it. The list stays mounted so its scroll position is kept.
+    const hidden = isHidden(this.chatBoxes, st.swarmId);
+    const folded = this.chatFolded(st.swarmId);
+    return v_flex().id("swarm-board-feed").min_h(0).w_full()
+      .when(folded, (el) => el.flex_none().h(0))
+      .when(!folded, (el) => el.flex_1())
+      .opacity(hidden ? 0 : 1)
+      .when(!this.reduceMotion, (el) => el.transition("opacity", { duration: 200, easing: "ease-out" }))
       .overflow_y_scrollbar().track_scroll(this.feedScroll)
       .children(items);
   }
 
   renderComposer(st, p) {
     if (!st.canPost) return null;
-    const targets = ["all", ...st.workers.map((w) => w.name)];
-    const curTarget = targets.includes(this.composerTarget) ? this.composerTarget : "all";
     const nodeOf = (name) => st.allNodes.find((n) => n.name === name) || null;
     const iconFor = (name) => {
       const n = nodeOf(name);
@@ -1396,37 +1768,41 @@ export default class SwarmStudio extends View {
         ? image(`mods/swarm/assets/icons/${n.providerMeta.id}.svg`).size(14).flex_none()
         : svg("mods/swarm/swarm.svg").size(14).flex_none().text_color(p.muted);
     };
-    const choose = (name) => (cx) => { this.composerTarget = name; this.targetMenuOpen = false; cx.notify(); };
-    const row = (name) => {
-      const active = name === curTarget;
-      const n = nodeOf(name);
-      return h_flex().id(`to-${name}`).w_full().h(30).px(8).gap(8).items_center().rounded(6).cursor_pointer()
-        .bg(active ? p.raised : p.surface).text_size(12).text_color(active ? p.fg : p.muted)
-        .hover((h) => h.bg(p.raised).text_color(p.fg))
-        .on_click((_e, cx) => choose(name)(cx))
-        .child(iconFor(name))
-        .child(div().flex_1().min_w(0).truncate().child(name === "all" ? "Everyone" : `@${name}`))
-        .child(div().text_size(10.5).text_color(p.dim).child(n ? n.providerMeta.label : "wakes all"))
-        .child(div().w(12).text_color(p.accent).child(active ? "✓" : ""));
-    };
-    const tint = nodeOf(curTarget)?.providerMeta.color || null;
-    const trigger = h_flex().id("comp-target").h(26).px(9).gap(6).items_center().cursor_pointer()
-      .bg(tint ? hexAlpha(tint, 0.12) : p.card)
-      .text_size(12).font_medium().text_color(tint || p.fg)
-      .hover((h) => h.bg(tint ? hexAlpha(tint, 0.2) : p.raised))
-      .child(iconFor(curTarget))
-      .child(curTarget === "all" ? "Everyone" : `@${curTarget}`)
-      .child(div().text_size(9).text_color(p.dim).child("▾"));
-    const menu = v_flex().id("to-menu").w(250).p(4).gap(1).rounded(8).bg(p.surface).border_1().border_color(p.border).shadow_lg()
-      .children(targets.map(row));
-    const picker = Popover.new("to-popover").anchor("bottom_left").open(this.targetMenuOpen)
-      .on_open_change((open, cx) => { this.targetMenuOpen = open; cx.notify(); })
-      .trigger(trigger).content(menu);
-    // Split pill: a fixed "To" segment and the recipient segment that opens the menu.
-    const splitPill = h_flex().h(28).rounded(10).border_1().border_color(hexAlpha(p.border, 0.9)).bg(p.card).items_center().overflow_hidden()
-      .child(div().h_full().px(9).flex().items_center().bg(hexAlpha(p.fg, 0.05)).text_size(11.5).text_color(p.dim).child("To"))
-      .child(div().w(1).h_full().bg(p.border))
-      .child(picker);
+    const chip = this.liveChip(st);
+    const target = wakeTarget(chip);
+    const tint = nodeOf(chip)?.providerMeta.color || p.accent;
+    // Typing @ opens the agent list (name, provider, @all); a pick becomes the chip.
+    const options = this.mentionQ != null ? mentionOptions(this.mentionQ, st.allNodes) : [];
+    const mentionList = options.length
+      ? v_flex().id("mention-list").w_full().p(4).gap(1).rounded(10).bg(p.surface).border_1().border_color(p.border).shadow_lg()
+          .child(div().px(8).pt(4).pb(2).text_size(10.5).text_color(p.dim).child("Mention to send and filter"))
+          .children(options.map((o) => h_flex().id(`mention-${o.name}`).w_full().h(28).px(8).gap(8).items_center().rounded(6).cursor_pointer()
+            .text_size(12).text_color(p.muted).hover((h) => h.bg(p.raised).text_color(p.fg))
+            .on_click((_e, cx) => this.pickChip(o.name, cx))
+            .child(iconFor(o.name))
+            .child(div().flex_1().min_w(0).truncate().child(o.label))
+            .child(div().text_size(10.5).text_color(p.dim).child(o.sub))))
+      : null;
+    const chipEl = chip
+      ? h_flex().id("comp-chip").h(22).pl(8).pr(5).gap(5).items_center().rounded(11).cursor_pointer()
+          .bg(hexAlpha(tint, 0.14)).border_1().border_color(hexAlpha(tint, 0.4)).text_size(11.5).font_medium().text_color(tint)
+          .hover((h) => h.bg(hexAlpha(tint, 0.24)))
+          .on_click((_e, cx) => this.clearChip(cx))
+          .child(`@${chip}`).child(div().text_size(12).text_color(p.dim).child("×"))
+      : null;
+    const hidden = isHidden(this.chatBoxes, st.swarmId);
+    const unread = unreadCount(this.chatBoxes, st.swarmId, this.snapshot?.selected?.posts);
+    // Hide chat: a plain button in the bottom row, left of the hint and Send. Hidden, it reads Show chat with a red count.
+    const hideBtn = h_flex().id("chat-fold").h(26).px(9).gap(6).items_center().rounded(8).cursor_pointer().flex_none()
+      .bg(hexAlpha(p.fg, 0.06)).text_size(11.5).font_medium().text_color(p.muted)
+      .hover((h) => h.bg(p.raised).text_color(p.fg))
+      .on_click((_e, cx) => this.toggleChat(st, cx))
+      .child(hidden ? "Show chat" : "Hide chat")
+      .when(hidden && unread > 0, (el) => el.child(div().h(16).px(6).flex().items_center().rounded_full().bg("#ef4444")
+        .text_size(10).font_semibold().text_color("#ffffff").child(`${unread} new`)));
+    const newest = hidden ? st.posts[st.posts.length - 1] : null;
+    const preview = previewOf(newest);
+    const newestNode = newest ? nodeOf(newest.from) : null;
     const hasText = this.composerInput.value().trim().length > 0 && !this.busyAction;
     // Same anatomy as the chat's composer: rounded 20 card, input on top, one 34px footer row,
     // a 32px rounded-10 send button that turns solid once there is text.
@@ -1436,13 +1812,21 @@ export default class SwarmStudio extends View {
       .on_click((_e, cx) => this.sendBoardPost(cx))
       .child(this.busyAction ? div().text_size(13).child("…") : svg("mods/swarm/assets/icons/arrow-up.svg").size(15).flex_none());
     return div().id("swarm-composer").w_full().flex_none().px(10).pt(8).pb(10).bg(p.bg)
-      .child(v_flex().w_full().rounded(20).px(10).pt(12).pb(10).gap(6).border_1().border_color(hexAlpha(p.border, 0.9)).bg(p.card).shadow_sm()
-        .child(Input.new(this.composerInput).w_full().h(30).px(4).text_size(13.5))
-        .child(h_flex().w_full().h(34).gap(8).items_center()
-          .child(splitPill)
-          .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(p.dim)
-            .child(curTarget === "all" ? "Wakes everyone" : `Wakes @${curTarget}`))
-          .child(sendBtn)));
+      .child(v_flex().w_full().gap(6)
+        .children(mentionList ? [mentionList] : [])
+        .children(preview ? [h_flex().id("chat-preview").w_full().h(22).px(10).gap(6).items_center().text_size(11.5)
+          .children(newestNode ? [image(`mods/swarm/assets/icons/${newestNode.providerMeta.id}.svg`).size(13).flex_none()] : [])
+          .child(div().flex_none().font_semibold().text_color(newestNode?.providerMeta.color || p.muted).child(preview.head))
+          .child(div().flex_1().min_w(0).truncate().text_color(p.dim).child(preview.text))
+          .child(div().flex_none().text_size(10.5).text_color(p.dim).child(preview.age))] : [])
+        .child(v_flex().w_full().rounded(20).px(10).pt(12).pb(10).gap(6).border_1().border_color(hexAlpha(p.border, 0.9)).bg(p.card).shadow_sm()
+          .children(chipEl ? [h_flex().w_full().gap(6).items_center().child(chipEl)] : [])
+          .child(Input.new(this.composerInput).w_full().h(30).px(4).text_size(13.5))
+          .child(h_flex().w_full().h(34).gap(8).items_center()
+            .child(hideBtn)
+            .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(p.dim)
+              .child(target === "all" ? "Wakes everyone" : `Wakes @${target}`))
+            .child(sendBtn))));
   }
 
   renderEmpty(st, p) {
@@ -1470,6 +1854,7 @@ export default class SwarmStudio extends View {
     const p = this.palette(t);
     const st = buildStudioViewState(this.snapshot, this.uiOpts());
     const alert = this.renderAlert(st, p);
+    const approval = !st.empty ? this.renderApprovalBanner(st, p) : null;
     const spawnDrawer = !st.empty ? this.renderSpawnDrawer(st, p) : null;
     const composer = !st.empty ? this.renderComposer(st, p) : null;
 
@@ -1483,9 +1868,10 @@ export default class SwarmStudio extends View {
       })
       .child(this.renderHeader(st, p))
       .children(alert ? [alert] : [])
+      .children(approval ? [approval] : [])
       .when(st.empty, (el) => el.child(this.renderEmpty(st, p)))
       .when(!st.empty, (el) => el
-        .child(this.viewMode === "plan" ? this.renderPlanStage(st, p) : this.renderStudioStage(st, p))
+        .child(this.viewMode === "plan" ? this.renderPlanStage(st, p) : this.viewMode === "tabs" ? renderTabs(st.swarmId, p, st.allNodes) : this.renderStudioStage(st, p))
         .children(spawnDrawer ? [spawnDrawer] : [])
         .child(this.renderFilterBar(st, p))
         .child(this.renderBoardFeed(st, p))

@@ -15,6 +15,7 @@ import { readSettings, updateSettings } from "./settings.js";
 import { palette, icon, iconButton } from "./theme.js";
 import * as agent from "./agent.js";
 import * as N from "./native.js";
+import { driveLine, driveHeight, driveBar } from "./drivebar.js";
 
 const BUILD = new Date().toISOString(); // module code runs once per source version: this stamps the reload
 const dlog = devlog("atelier"); // dev log, off unless data/devlog/on exists (devlog/README.md)
@@ -723,7 +724,7 @@ export default class Atelier extends View {
     const want = N.wanted({
       connected: Boolean(this.cur()?.canvas), rendered: this.rendered, place, menu: Boolean(this.menu),
       popped: this.mode.popped, dialog: this.poll.open || DIALOGS.some((k) => N.dialogOpen(shared(k))),
-      rect: N.pageRect({ place, size: this.size, vp, zoom, strip: STRIP }),
+      rect: N.pageRect({ place, size: this.size, vp, zoom, strip: STRIP + driveHeight(driveLine("atelier")) / zoom }), // the drive line sits above the strip
     });
     const { ops, state } = N.step(this.sync, want);
     this.sync = state;
@@ -762,6 +763,7 @@ export default class Atelier extends View {
       .track_focus(this.handle)
       .on_key_down((e, cx) => { if (e.keystroke === "escape" && this.mode.full) this.view({ type: "esc" }, cx); }) // herdr has the keys
       .on_size_change((size, cx) => { this.size = size; this.place(); })
+      .children([driveBar(driveLine("atelier"), t, { check: "mods/atelier/check.svg" })].filter(Boolean))
       .child(this.strip(c, t, cx))
       .child(this.body(c, t, cx));
   }

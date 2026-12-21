@@ -6,5 +6,6 @@
   "resume": "ctrl-shift-r",
   "latest": "ctrl-shift-down",
   "focusComposer": "ctrl-l",
-  "newChat": "ctrl-alt-n"
+  "newChat": "ctrl-alt-n",
+  "pins": "ctrl-alt-p"
 }

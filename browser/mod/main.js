@@ -10,6 +10,7 @@ const log = devlog("browser");
 const LOADED = new Date().toISOString(); // module code runs once per source version: a new value means a reload
 import net from "net";
 import { readFile, exists } from "fs/promises";
+import { driveLine, driveHeight, driveBar } from "./drivebar.js";
 import { DEVICE_PRESETS, DEFAULT_PRESET_ID, deviceFromPreset, customDevice, effectiveSize, fitScale, viewportOp, sanitizeSavedDevice } from "./devices.js";
 
 const BAR = 36;
@@ -186,7 +187,7 @@ export default class Browser extends View {
 
   chromeHeight() {
     const zoom = Number(settings()?.zoom) || 1;
-    return (BAR + (this.activeDevice() ? DEVICE_BAR : 0)) * zoom;
+    return (BAR + (this.activeDevice() ? DEVICE_BAR : 0)) * zoom + driveHeight(driveLine("browser")); // the drive line sits above the bar
   }
 
   syncViewportFor(webId, force = false) {
@@ -838,7 +839,8 @@ export default class Browser extends View {
       .on_action("herdr_browser::close_tab", () => this.closeTab())
       .on_size_change((size, cx) => this.resized(size, cx))
       .on_mouse_move((e) => this.trackBounds(e))
-      .bg(t.background).text_color(t.foreground).child(bar).when(Boolean(dbar), (el) => el.child(dbar)).child(page);
+      .bg(t.background).text_color(t.foreground).children([driveBar(driveLine("browser"), t, { check: "mods/browser/check.svg" })].filter(Boolean))
+      .child(bar).when(Boolean(dbar), (el) => el.child(dbar)).child(page);
   }
 
   deviceBar(t, dev) {

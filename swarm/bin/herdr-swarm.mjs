@@ -8,6 +8,8 @@ import readline from 'node:readline';
 import net from 'node:net';
 import { execFile, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { addDesign, readDesigns, removeDesign } from '../lib/designs.mjs';
+import { beforeApproval, checkPlanFile, stageOf } from '../lib/gate.mjs';
 import {
   DEFAULT_FAILOVER_ORDER,
   VALID_PROVIDERS,
@@ -778,6 +780,13 @@ export function createServer({
     }
   }
 
+  // A new plan starts in the Summons (gate on) or straight in the forge (approval: false); an old plan keeps what it has.
+  function gateFields(existing, approval) {
+    const off = approval === undefined ? existing?.approval === false : approval === false;
+    if (existing) return { ...(existing.stage ? { stage: existing.stage } : {}), ...(existing.council ? { council: existing.council } : {}), ...(off ? { approval: false } : {}) };
+    return off ? { approval: false, stage: 'forge' } : { stage: 'summons', council: { state: 'drafting' } };
+  }
+
   function runSwarmPlan(args) {
     const swarmId = args.swarm_id ? assertValidSwarmId(args.swarm_id) : generateSwarmId(args.title);
     const existingPlan = readPlan(appHome, swarmId);
@@ -816,6 +825,7 @@ export function createServer({
       base: args.base !== undefined ? String(args.base || '').trim() || null : existingPlan?.base ?? null,
       createdAt: existingPlan?.createdAt ?? ts,
       updatedAt: ts,
+      ...gateFields(existingPlan, args.approval),
     };
     const coordTerminal =
       args.coordinator_terminal !== undefined
@@ -900,6 +910,9 @@ export function createServer({
     const workspace = args.workspace || 'worktree';
     if (!VALID_WORKSPACES.has(workspace)) {
       throw new Error(`Invalid workspace "${workspace}": expected worktree, split, reviewer, or inherit`);
+    }
+    if (beforeApproval(plan) && workspace !== 'reviewer') {
+      throw new Error(`The plan is not approved yet (stage ${stageOf(plan)}), so only read-only researchers and reviewers can start: use workspace: "reviewer". Research first, write the plan, call swarm_propose, then wait at the Council for the person to approve. Writers start after approval.`);
     }
     const role = String(args.role || (workspace === 'reviewer' ? 'verifier' : 'worker')).trim() || 'worker';
     const existingMember = membersData.members?.[name];
@@ -1050,6 +1063,8 @@ export function createServer({
       brief: String(args.brief),
       coordinatorTerminal: membersData.coordinator?.terminal ?? null,
       logPath,
+      designs: readDesigns(paths.dir),
+      questDir: paths.dir,
     });
     const initialPrompt = args.nested_swarm && provider === 'agy' ? `/swarm ${briefEnvelope}` : briefEnvelope;
 
@@ -1128,6 +1143,11 @@ export function createServer({
     const derivedTask = !givenTask && !keptTask;
     freshPlan.tasks = { ...(freshPlan.tasks ?? {}), [name]: givenTask || keptTask || shortTaskTitle(args.brief, name, role) };
     freshPlan.updatedAt = ts;
+    // The first reader moves the Summons to the Archive; one spawned at the Council sends the plan back to drafting.
+    if (['summons', 'council'].includes(stageOf(freshPlan)) && workspace === 'reviewer') {
+      freshPlan.stage = 'archive';
+      freshPlan.council = { ...freshPlan.council, state: 'drafting' };
+    }
     writePlan(appHome, swarmId, freshPlan);
 
     touchWatchdog(swarmId);
@@ -1179,6 +1199,8 @@ export function createServer({
       ? [...new Set(args.to.map((n) => stripAt(n).toLowerCase()).filter((n) => n === 'all' || n === 'coordinator' || membersData.members?.[n]))]
           .flatMap((n) => (n === 'all' ? ['coordinator', ...Object.keys(membersData.members).filter((k) => membersData.members[k]?.status !== 'killed')] : [n]))
       : parseMentions(args.text, membersData.members);
+    // The person writing at the Keep sends the quest back to the Forge; their approval stays.
+    if (args.as_person && stageOf(plan) === 'keep') plan.stage = 'forge';
     const entry = appendPost(appHome, swarmId, {
       ts: now(),
       from,
@@ -1241,6 +1263,77 @@ export function createServer({
       delivered,
       skipped,
     };
+  }
+
+  function loadGatePlan(swarmId) {
+    const id = assertValidSwarmId(swarmId);
+    const plan = readPlan(appHome, id);
+    if (!plan || !readMembers(appHome, id)) throw new Error(`Unknown swarm_id "${id}": call swarm_plan first`);
+    return { id, plan };
+  }
+
+  // The coordinator proposes the plan: the plan check runs, then the Council waits for the person.
+  function runSwarmPropose(args) {
+    const { id, plan } = loadGatePlan(args.swarm_id);
+    if (plan.approval === false) throw new Error('This quest has approval switched off: nothing to propose.');
+    if (!beforeApproval(plan)) throw new Error(`The plan is already approved (stage ${stageOf(plan)}): nothing to propose.`);
+    const generated = path.join(swarmDir(appHome, id), 'plan.md');
+    const failures = [];
+    let text = '';
+    if (!plan.planFile || plan.planFile === generated) failures.push('plan_file is not set to a real plan: write the plan as a .md file and pass it to swarm_plan as plan_file (the generated plan.md does not count)');
+    else {
+      try { text = fs.readFileSync(plan.planFile, 'utf8'); } catch { failures.push(`plan_file ${plan.planFile} cannot be read`); }
+    }
+    const check = text ? checkPlanFile(text) : { failures: [], warnings: [] };
+    failures.push(...check.failures);
+    if (failures.length) return { swarmId: id, ok: false, failures, warnings: check.warnings, stage: stageOf(plan) };
+    plan.stage = 'council';
+    plan.council = { state: 'awaiting_approval', proposedAt: now() };
+    plan.updatedAt = now();
+    writePlan(appHome, id, plan);
+    return { swarmId: id, ok: true, stage: 'council', warnings: check.warnings, next: 'Stop and wait at the Council: the person approves in the Quest panel. Do not spawn writers.' };
+  }
+
+  // CLI only (not a tool): the person's approval, from the Quest panel.
+  async function runSwarmApprove(swarmId) {
+    const { id, plan } = loadGatePlan(swarmId);
+    if (stageOf(plan) !== 'council' || plan.council?.state !== 'awaiting_approval') {
+      throw new Error(`Council is not awaiting approval (stage ${stageOf(plan)}${plan.council?.state ? `, ${plan.council.state}` : ''}): nothing to approve.`);
+    }
+    plan.stage = 'forge';
+    plan.council = { ...plan.council, state: 'approved', approvedAt: now() };
+    plan.updatedAt = now();
+    writePlan(appHome, id, plan);
+    const posted = await runSwarmPost({ swarm_id: id, from: 'council', to: ['coordinator'], channel: 'system', kind: 'approved', text: '@coordinator The person approved the plan. Spawn the writers and verifiers now and run to the report without asking.' });
+    return { swarmId: id, stage: 'forge', delivered: posted.delivered };
+  }
+
+  // CLI only (not a tool): record or drop an approved design for a quest. The person approves a design; the coordinator records it.
+  function runSwarmDesign(swarmId, action, rest) {
+    const { id } = loadGatePlan(swarmId);
+    const dir = swarmDir(appHome, id);
+    const opt = (flag) => { const i = rest.indexOf(flag); return i >= 0 ? rest[i + 1] : undefined; };
+    if (action === 'add') {
+      const canvas = opt('--canvas'), board = opt('--board');
+      if (!canvas || !board) throw new Error('usage: herdr-swarm design <swarm_id> add --canvas <folder> --board <name> [--title <text>] [--png <file>]');
+      return { swarmId: id, design: addDesign(dir, { canvas: path.resolve(canvas), board, title: opt('--title'), png: opt('--png') ? path.resolve(opt('--png')) : undefined }) };
+    }
+    if (action === 'remove') {
+      if (!rest[0]) throw new Error('usage: herdr-swarm design <swarm_id> remove <slug>');
+      return { swarmId: id, removed: removeDesign(dir, rest[0]).slug };
+    }
+    throw new Error('usage: herdr-swarm design <swarm_id> add|remove ...');
+  }
+
+  // The coordinator's report: forge to keep. The quest then pauses for the person.
+  function runSwarmReport(args) {
+    const { id, plan } = loadGatePlan(args.swarm_id);
+    if (stageOf(plan) !== 'forge') throw new Error(`swarm_report is for a running quest (stage forge); this one is at ${stageOf(plan)}.`);
+    plan.stage = 'keep';
+    plan.updatedAt = now();
+    writePlan(appHome, id, plan);
+    const entry = appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: String(args.text), channel: 'general', kind: 'report' });
+    return { swarmId: id, stage: 'keep', seq: entry.seq };
   }
 
   async function runSwarmRead(args) {
@@ -1679,9 +1772,27 @@ export function createServer({
         worktree_root: { type: 'string', description: 'Folder for worker worktrees (default: the swarm dir worktrees/). Only set when the user or repo names one; never guess.' },
         setup: { type: 'string', description: 'Command run inside each new worktree before the worker wakes (e.g. "pnpm i"). On failure a blocked note is posted and the worker is not woken.' },
         base: { type: 'string', description: 'Branch or ref new worktree branches start from (e.g. origin/main). `git fetch` runs first. Default: current HEAD.' },
+        approval: { type: 'boolean', description: 'false skips the approval gate (writers may start at once). Default: the plan starts in the Summons and needs the person\'s approval at the Council.' },
       },
       required: ['title'],
       run: (args) => runSwarmPlan(args),
+    },
+    {
+      name: 'swarm_propose',
+      desc: 'Put the finished plan on the Council table. Runs the plan check (a real plan_file; every step has an owner, owns and a done check; steps that own the same path are ordered with after). On success the quest moves to the Council and waits for the person to approve: stop and wait, spawn no writers. Failures come back as a list; nothing changes.',
+      props: { swarm_id: { type: 'string', description: 'Target swarm id.' } },
+      required: ['swarm_id'],
+      run: (args) => runSwarmPropose(args),
+    },
+    {
+      name: 'swarm_report',
+      desc: 'Coordinator only, once every step is verified (or stopped with a reason): moves the quest from the Forge to the Keep and posts the report (what was built, the proof, the verifier verdict, anything stopped or left open). The quest then pauses for the person.',
+      props: {
+        swarm_id: { type: 'string', description: 'Target swarm id.' },
+        text: { type: 'string', description: 'The report.' },
+      },
+      required: ['swarm_id', 'text'],
+      run: (args) => runSwarmReport(args),
     },
     {
       name: 'swarm_add',
@@ -1719,6 +1830,7 @@ export function createServer({
         kind: { type: 'string', description: 'Optional post kind (message, brief, review, done, blocked, stall).' },
         to: { type: 'array', items: { type: 'string' }, description: 'Optional explicit recipients. When given, @mentions in the body are not parsed.' },
         screenshot: { type: 'string', description: 'Optional absolute image path or screenshot caption.' },
+        as_person: { type: 'boolean', description: 'Set by the Quest panel for what the person types: at the Keep it sends the quest back to the Forge. Agents never set it.' },
       },
       required: ['swarm_id', 'from', 'text'],
       run: (args) => runSwarmPost(args),
@@ -1965,6 +2077,8 @@ export function createServer({
     runStudioSnapshot,
     answerChatDialog,
     mergeWorker,
+    approve: runSwarmApprove,
+    design: runSwarmDesign,
     runWatchdogTick,
     touchWatchdog,
     stopWatchdog() {
@@ -1980,6 +2094,9 @@ Usage:
   herdr-swarm mcp                      Start stdio JSON-RPC 2.0 MCP server
   herdr-swarm call --list              List MCP tool names and descriptions
   herdr-swarm call <tool> ['<json>']   Invoke one tool directly and print JSON
+  herdr-swarm approve <swarm_id>       Approve the plan waiting at the Council (the person only; not an MCP tool)
+  herdr-swarm design <swarm_id> add --canvas <folder> --board <name> [--title <t>] [--png <file>]
+                                       Record an approved design (frozen sha and snapshot); remove <slug> drops it (not an MCP tool)
   herdr-swarm models                   Show available providers & claude/agy/codex models
   herdr-swarm list                     List swarms under $HERDR_APP_HOME
   herdr-swarm status <swarm_id>        Inspect swarm status, rate limits, and stall diagnostics
@@ -2016,6 +2133,28 @@ async function runCli(argv) {
       return 0;
     } catch (e) {
       console.log(JSON.stringify({ ok: false, error: e.message }, null, 2));
+      return 1;
+    }
+  }
+  if (cmd === 'approve') {
+    // The Quest panel's Approve and run. Not an MCP tool: agents cannot approve.
+    try {
+      if (!argv[1]) throw new Error('usage: herdr-swarm approve <swarm_id>');
+      console.log(JSON.stringify({ ok: true, data: await srv.approve(argv[1]) }));
+      return 0;
+    } catch (e) {
+      console.log(JSON.stringify({ ok: false, error: e.message }));
+      return 1;
+    }
+  }
+  if (cmd === 'design') {
+    // Records or removes an approved design in the quest folder. Not an MCP tool.
+    try {
+      if (!argv[1] || !argv[2]) throw new Error('usage: herdr-swarm design <swarm_id> add|remove ...');
+      console.log(JSON.stringify({ ok: true, data: srv.design(argv[1], argv[2], argv.slice(3)) }));
+      return 0;
+    } catch (e) {
+      console.log(JSON.stringify({ ok: false, error: e.message }));
       return 1;
     }
   }

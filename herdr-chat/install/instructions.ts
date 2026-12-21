@@ -29,6 +29,7 @@ export const BLOCK = [
   'To start a Pi, Claude Code, Codex, Antigravity, omp or Devin sub-agent, run `hc run --bg --name <name> pi-chat "<task>"` (or `claude-chat`, `codex-chat`, `agy-chat`, `omp-chat`, `devin-chat`), so the person can open it as a chat.',
   "Use `hc run --bg --name <name> -- pi` (or `-- claude`, `-- codex`, `-- agy`, `-- omp`, `-- devin`) only when you need its terminal UI.",
   "Everything else is the same: `hc send`, `hc wait`, `hc read` and `hc kill` by name.",
+  "In a herdr-chat chat, `herdr-chat pin` shows the chat's Pinned poster and pinned messages, which the person also edits: keep the goal, decisions and next steps there (`herdr-chat pin help`).",
   END,
 ].join("\n") + "\n";
 

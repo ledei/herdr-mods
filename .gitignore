@@ -11,3 +11,4 @@ devlog/*.log
 browser/mod/jsconfig.json
 handoff/mod/jsconfig.json
 ios-sim/mod/jsconfig.json
+__pycache__/

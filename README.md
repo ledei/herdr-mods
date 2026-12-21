@@ -104,7 +104,7 @@ Options: `./install.sh [--connect-agents|--no-connect] <mod> [--home DIR]`
 - **`quest-pill`**: Installs the `quest-pill` mod and adds its floating block to the chat tab block of **Herdr + mods** and your panel layouts (idempotent; remove with `node quest-pill/install-layout.mjs <home> --remove`).
 - **`handoff`**: Installs the `handoff` mod, `herdr-handoff` CLI, `setup-agents.mjs`, and co-worker templates.
 - **`chat`**: Runs the vendored `herdr-chat/install.sh` against your Herdr home.
-- **`panel`**: Installs or updates only the shared side panel mods and the session-targeted `<home>/bin/herdr-panel` CLI.
+- **`panel`**: Installs or updates only the shared side panel mods and the session-targeted `<home>/bin/herdr-panel` CLI (`open`, `take`, `release`, `list`). During a quest an agent may drive the tab you are looking at: the panel header names it with a **Take back** button, the Quest panel's **Tabs** view lists who uses which tab with a per-quest switch, the Simulator tools refuse a drive the map (`panel.owners`, mirrored in `data/panel/owners.json`) does not allow, the Atelier tools refuse reviewers and verifiers, and an agent's `open --url` / `--canvas` on your tab counts as a take. Not built yet: clicking and typing in your own Browser page, and the agent's named cursor (they need the browser helper). Requests are one file each in `data/panel/ask/`.
 
 </details>
 
@@ -139,3 +139,8 @@ Found a bug, have a mod idea, or want to share your Herdr setup?
 ## 📄 License
 
 [Apache-2.0](LICENSE), the same as Herdr.
+
+## 🙏 Credits
+
+- The F1 car on the wall of Quest Forge room 6 is pixel art by **pixelyourcar**, used with the artist's permission. See [`swarm/mod/CREDITS.md`](swarm/mod/CREDITS.md).
+- The Hall's agent motion is a port of the [Pixel Agents](https://github.com/pablodelucca/pixel-agents) character engine (MIT).

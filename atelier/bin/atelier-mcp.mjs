@@ -51,6 +51,21 @@ const LITE_INSTRUCTIONS = 'Answer comments on the design canvas open in Atelier.
 
 class ToolError extends Error {}
 
+// The side panel's ownership map (panel/lib/guard.mjs): reviewers and verifiers do not drive the canvas (they read the
+// approved designs in the Plan tab). Its tools work on the agent's own canvas files, so Take back does not stop them.
+// Missing guard or map never blocks.
+async function panelGate() {
+  if (!process.env.HC_TERMINAL_ID) return;
+  const appHome = process.env.HERDR_APP_HOME || path.join(os.homedir(), '.config', 'herdr-app');
+  for (const rel of ['../../lib/guard.mjs', '../../panel/lib/guard.mjs']) {
+    let drive;
+    try { ({ drive } = await import(new URL(rel, import.meta.url))); } catch { continue; }
+    const g = drive(appHome, 'atelier', { terminal: process.env.HC_TERMINAL_ID });
+    if (!g.ok) throw new ToolError(g.reason);
+    return;
+  }
+}
+
 // ---- atelierd ----
 
 function portFile() {
@@ -361,6 +376,7 @@ async function call(id, params) {
   try {
     if (!a || typeof a !== 'object' || Array.isArray(a)) throw new ToolError(`${name} takes an object of arguments.`);
     check(name, a);
+    await panelGate();
     reply(id, toolText(DATA + JSON.stringify(await t.run(a))));
   } catch (e) {
     if (!(e instanceof ToolError)) throw e;

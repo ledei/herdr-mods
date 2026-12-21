@@ -142,6 +142,10 @@ if [ "$name" = panel ]; then
     node=$(command -v node)
     mkdir -p "$home/bin"
     if [ -f "$src/bin/herdr-panel.mjs" ]; then
+      # The CLI imports ../lib (owners.js, guard.mjs): $home/lib beside $home/bin. The Simulator and Atelier MCP servers find
+      # guard.mjs there too (../../lib from their own folders).
+      mkdir -p "$home/lib"
+      for f in "$src/lib/owners.js" "$src/lib/guard.mjs"; do cp "$f" "$home/lib/"; done
       cp "$src/bin/herdr-panel.mjs" "$home/bin/.herdr-panel.mjs.new"
       chmod 755 "$home/bin/.herdr-panel.mjs.new"
       mv -f "$home/bin/.herdr-panel.mjs.new" "$home/bin/herdr-panel.mjs"
@@ -154,12 +158,14 @@ if [ "$name" = panel ]; then
     if [ -z "${HERDR_SKIP_SKILLS:-}" ] && [ "$home" = "$HOME/.config/herdr-app" ] && [ -f "$src/skill/herdr-panel/SKILL.md" ]; then
       mkdir -p "$HOME/.agents/skills/herdr-panel"
       cp "$src/skill/herdr-panel/SKILL.md" "$HOME/.agents/skills/herdr-panel/SKILL.md"
-      for target_skills in "$HOME/.claude/skills" "$HOME/.codex/skills"; do
+      # Each skills folder links to ~/.agents/skills with as many ../ as it is deep below $HOME (agy's is one deeper).
+      for entry in ".claude/skills:../.." ".codex/skills:../.." ".gemini/config/skills:../../.."; do
+        target_skills="$HOME/${entry%%:*}"; up="${entry##*:}"
         if [ -d "$target_skills" ] && [ ! -d "$target_skills/herdr-panel" -o -L "$target_skills/herdr-panel" ]; then
-          ln -sfn ../../.agents/skills/herdr-panel "$target_skills/herdr-panel"
+          ln -sfn "$up/.agents/skills/herdr-panel" "$target_skills/herdr-panel"
         fi
       done
-      echo "Installed the herdr-panel skill in ~/.agents/skills/herdr-panel (and linked for Claude/Codex)"
+      echo "Installed the herdr-panel skill in ~/.agents/skills/herdr-panel (and linked for Claude, Codex and Antigravity)"
     fi
     "$node" "$src/keys.mjs" "$home/keys.json" "$src/keys.json"
     if [ "$enable_sessions_sidebar" = yes ]; then

@@ -5,42 +5,145 @@ description: Run a Quest: coordinate a cross-provider team (Swarm) of live click
 
 # Quest (`/quest`)
 
-Run a multi-agent Swarm from **Claude Code**, **Antigravity (`agy`)**, or **Codex** where every worker runs as a real clickable chat tab in Herdr, sleeps at 0 tokens when idle, and wakes via `hc send` when `@mentioned` on the shared board.
+Run a multi-agent Swarm, gated by the person's approval of a plan, from **Claude Code**, **Antigravity (`agy`)**, or **Codex** where every worker runs as a real clickable chat tab in Herdr, sleeps at 0 tokens when idle, and wakes via `hc send` when `@mentioned` on the shared board.
 
-**Tool transport:** Call the `herdr-swarm` MCP tools (`swarm_models`, `swarm_plan`, `swarm_add`, `swarm_post`, `swarm_read`, `swarm_switch`, `swarm_kill`) when loaded. If an already-running session does not have the `herdr-swarm` MCP tools loaded yet, call the exact same tools through the CLI instead with zero restart:
+**Tool transport:** Call the `herdr-swarm` MCP tools (`swarm_models`, `swarm_plan`, `swarm_add`, `swarm_propose`, `swarm_report`, `swarm_post`, `swarm_read`, `swarm_switch`, `swarm_kill`) when loaded. If an already-running session does not have the `herdr-swarm` MCP tools loaded yet, call the exact same tools through the CLI instead with zero restart:
 ```sh
 ~/.config/herdr-app/bin/herdr-swarm call <tool> '<json>'
 ```
 
+## The stages
+
+A quest moves through rooms. The stage lives in `plan.json`; the Quest panel shows it.
+
+| Stage | Room | You |
+|---|---|---|
+| `summons` | Keep | Restate the request in one line. |
+| `archive` | Archive | Read-only researchers read and report. No writer exists. |
+| `council` | Council | Write the plan, `swarm_propose`, then **stop and wait**. |
+| `forge` | Forge, Watch | After approval: writers and verifiers build. You run to the report. |
+| `keep` | Keep | `swarm_report` is posted. The quest pauses for the person. |
+
+A quest with no stage counts as `forge` and is not gated. `swarm_plan` with `approval: false` also skips the gate.
+
 ## Coordinator workflow
 
-Stay in orchestration mode when running a team: plan, spawn workers, review diffs/proofs, and merge. Do not implement slices directly unless fixing integration glue after workers report back.
+Stay in orchestration mode: plan, spawn workers, review diffs and proof, merge. Do not implement slices yourself unless you are fixing integration glue after workers report back.
 
-1. **Inspect models & quotas (`swarm_models`):**
-   Call `swarm_models` to check which providers (`claude`, `agy`, `codex`) are installed on this machine and see recommended models. Works cleanly even if `agy` is not installed.
-2. **Create the board (`swarm_plan`):**
-   Call `swarm_plan` with `title`, `goal_line`, `cwd` and all three plan fields. They are required: the Quest panel builds its steps, Plan tab and progress from them.
-   - `plan_file`: the plan as a Markdown file (the goal, the steps, the order, how it is verified). Write it first. The Plan tab shows it.
-   - `tasks`: `{ "<worker name>": "short step title" }`, one per worker you will spawn, under about 60 characters ("Build the pill mod", not the brief). Without it the panel shows the worker's brief as the step.
-   - `threads`: the outcomes the quest is for, so progress reads as what was achieved.
-   Optional: `failover` (e.g. `["claude", "codex"]`) + `auto_failover: true` so workers roll over on quota exhaustion. The reply lists anything missing under `warnings`: fix it before spawning. A new plan opens the Quest side panel on your chat by itself. Save the returned `swarmId`.
-   Optional repo setup: `worktree_root` (folder for worktrees; set only if the user or repo names one, never guess), `setup` (command run in each new worktree before the worker wakes, e.g. `pnpm i`; a failure posts a blocked note and the worker stays asleep) and `base` (ref the worktree branches start from, e.g. `origin/main`; `git fetch` runs first, default is current HEAD). `swarm_add` accepts the same three to override per worker. Each worktree is listed in `~/.nova/worktrees.md`.
-3. **Spawn isolated workers (`swarm_add`):**
-   - Omit `provider` (or pass `provider: "auto"`) to pick from installed providers automatically, or pin `claude` / `agy` / `codex`.
-   - Pick **isolated git worktrees** (`workspace: "worktree"`) for any worker editing files so concurrent edits never collide.
-   - Pick `workspace: "reviewer"` (role `verifier` or `reviewer`) for a **different model/provider** from the authors to run tests and inspect diffs adversarially.
-   - Pass explicit ownership, forbidden paths, log path (`logs/<name>.log`), and definition of done in `brief`, and a short step title in `task` (unless `swarm_plan` `tasks` already names this worker). The reply warns when neither exists.
+### 1. Keep: restate the request
+
+The person writes loosely. Say the goal back in one line (post it, or put it in `goal_line`). Do not ask more questions yet. Research comes first.
+
+### 2. Archive: research (`swarm_models`, `swarm_plan`, `swarm_add`)
+
+1. Call `swarm_models` to see which providers (`claude`, `agy`, `codex`) are installed.
+2. Call `swarm_plan` with `title`, `goal_line`, `cwd`, and the plan fields. A new plan starts at `summons` and opens the Quest panel. Save the `swarmId`. Optional: `failover` (e.g. `["claude", "codex"]`) with `auto_failover: true`; `worktree_root`, `setup`, `base` (see below).
+3. Spawn one to three researchers with `swarm_add`, `workspace: "reviewer"`, role `reviewer`. Before approval `swarm_add` takes only read-only agents and refuses writers. The first researcher moves the quest to `archive`. Give each a different angle (brief template below). Then end your turn. They post findings and wake you.
+
+### 3. Council: write the plan and propose it
+
+1. Read the findings (`swarm_read`).
+2. Write the plan as a real `.md` file in the template below. Pass it to `swarm_plan` as `plan_file` (call `swarm_plan` again with the same swarm; the generated `plan.md` does not count). Also pass `tasks` (`{ "<worker>": "short step title" }`, under 60 characters) and `threads` (the outcomes the quest is for). Fix anything the reply lists under `warnings`.
+3. Call `swarm_propose(swarm_id)`. It runs the plan check. If it returns `ok: false`, read `failures`, fix the plan file, and propose again. Nothing changed on a failure.
+4. On `ok: true` the quest is at the Council, awaiting approval. **Stop. Wait.** Spawn no writer. Never run `swarm_approve` or `herdr-swarm approve`: only the person approves, in the Quest panel (**Approve and run** or **Approve plan** in the pill).
+5. Relay `warnings` to the person only through the plan's open decisions (for example, more than 5 independent steps). The Council asks its one round of questions there.
+
+**Before approval, the person may answer or ask for changes** in the message box. Handle it like this:
+- If you can answer from what you know, edit the plan file and call `swarm_propose` again.
+- If it needs more reading, spawn researchers again (`workspace: "reviewer"`). That moves the quest back to `archive` and the Council to `drafting`. Read the findings, update the plan, `swarm_propose` again, and wait again.
+- Repeat until the person approves. These are the only times the quest asks the person anything.
+
+### 4. Forge: run to the report without asking
+
+The approval posts `@coordinator`. From that post until you call `swarm_report`, **ask the person nothing.** Decide, and keep going.
+
+1. Spawn writers (`swarm_add`, `workspace: "worktree"`) and one verifier per step on a different provider or model (`workspace: "reviewer"`). Pass explicit ownership (the step's `owns`), forbidden paths, the log path (`logs/<name>.log`), and the step's `done` check in `brief`, and a short step title in `task` (unless `swarm_plan` `tasks` already names the worker). Respect the plan's `after` order.
+   - Omit `provider` (or pass `"auto"`) to pick from installed providers, or pin one.
    - Cap concurrent workers at `<= 5` (`memory_pressure` guard blocks spawning below 25% free RAM unless overridden).
-   - For heavy Gemini-only fan-out inside a single worktree, spawn one `agy` worker with `nested_swarm: true` so `/swarm ` sits at index 0 of its brief.
-4. **Wait event-driven & fail over seamlessly (`swarm_switch`):**
-   - After dispatching workers, end your turn (or `hc wait --children any` if needed) rather than polling `swarm_read` in a loop.
-   - Idle workers consume **0 tokens** and wake via `hc send` whenever anyone posts `@name`, `@all`, `@coordinator`, or `@group` (prefix matching `group-1`, `group-2`) with `swarm_post`.
-   - If a worker or provider hits rate limits / token exhaustion (or if you need to move workers mid-run), call `swarm_switch(swarm_id, name, provider="claude"|"auto")` (supports single name, group prefix, or `"all"` with `only_provider`). Workers switch **in-place** in the same clickable Herdr tab and worktree with full redacted context handoff and `Continue.`.
-   - If `auto_failover: true` was set in `swarm_plan`, the watchdog runs `swarm_switch` automatically when a worker hits `rateLimit`.
-5. **Verify, merge, and clean up (`swarm_read` -> merge -> `swarm_kill`):**
-   - When workers post `@coordinator` with `TOUCHED:` paths and proof output, inspect diffs/logs and ensure `@verifier` signed off.
-   - Merge clean worktree branches one at a time in the main repo and re-run final gates.
-   - Call `swarm_kill(swarm_id, name="all")` to terminate terminals and remove clean merged worktrees (`swarm_kill` refuses if dirty files or unmerged commits remain unless `force: true`)). When every worker has stopped cleanly the quest is complete and its data folder is removed; a refused or partial kill keeps it.
+   - For heavy Gemini-only fan-out in one worktree, spawn one `agy` worker with `nested_swarm: true`.
+   - Repo setup, optional: `worktree_root` (set only if the user or repo names one, never guess), `setup` (command run in each new worktree before the worker wakes, e.g. `pnpm i`; a failure posts a blocked note and the worker stays asleep), `base` (ref the branches start from; `git fetch` runs first). `swarm_add` accepts the same three per worker. Each worktree is listed in `~/.nova/worktrees.md`.
+2. Wait event-driven. End your turn rather than polling `swarm_read`. Idle workers use 0 tokens and wake on `@name`, `@all`, `@coordinator` or `@group` (prefix matching `group-1`, `group-2`) via `swarm_post`.
+3. Unblock the team yourself. A blocked worker gets an answer from you or a teammate on the board. A worker or provider at its rate limit: `swarm_switch(swarm_id, name, provider="claude"|"auto")` (a name, a group prefix, or `"all"` with `only_provider`). It switches in place, same tab and worktree, with a redacted handoff. With `auto_failover: true` the watchdog does this for you.
+4. Review each `TOUCHED:` post and proof. Send work back when it falls short. Choose between options yourself. Merge clean worktree branches one at a time on the local branch and re-run the final gates.
+5. A step that truly cannot finish without the person (a missing login or key, say) is **stopped**, not asked about. Write what was needed into the report. The rest of the quest keeps going.
+6. **Outward actions are never automatic.** No `git push`, no pull request, no merge into main. They wait for the person after the report.
+
+### 5. Keep: report (`swarm_report`)
+
+When every step is verified (or stopped with a reason), call `swarm_report(swarm_id, text)`. It posts the report and moves the quest to `keep`. The report says:
+- what was built, step by step;
+- the proof (commands and output) and the verifier's verdict;
+- anything stopped or left open, and what the person must do for it;
+- the outward actions waiting (push, PR, merge).
+
+Then stop. The person reviews.
+
+### 6. Changes at the Keep go back to the Forge
+
+What the person writes in the message box at the Keep moves the quest back to `forge`. The approval stays; there is no new plan or approval. Treat it as a new round: read the change, spawn or wake workers, run to the next `swarm_report` the same way, without asking. This repeats until the person presses **Complete quest**.
+
+### 7. Clean up (`swarm_kill`)
+
+Only after the person completes the quest, or asks you to: `swarm_kill(swarm_id, name="all")` closes terminals and removes clean merged worktrees. It refuses if files are dirty or commits are unmerged unless `force: true`. When every worker has stopped cleanly the quest is complete and its data folder is removed. A refused or partial kill keeps it.
+
+## Plan template
+
+Write the plan file exactly in this shape. The plan check reads the `### Step N: name` heading and the lines under it. Each step needs `owner`, `owns` and `done`. `after` is optional.
+
+```md
+# <Title>
+
+## Goal
+One or two sentences: what the person gets.
+
+## Scope and non-goals
+- In: ...
+- Out: ...
+
+## Steps
+
+### Step 1: <name>
+- owner: <worker name>
+- owns: path/a/, path/b.mjs
+- done: <a check anyone can run, with the expected result>
+
+### Step 2: <name>
+- owner: <worker name>
+- owns: path/c/
+- done: <check>
+- after: Step 1
+
+## Order
+Which steps run in parallel, which wait, and why.
+
+## Risks
+- <risk>: <how a step guards against it>
+
+## Open decisions
+- <question for the person>. Default if unanswered: <default>.
+```
+
+Rules the check enforces:
+- Every step has an owner, at least one `owns` path (comma separated) and a `done` line.
+- Two steps whose `owns` overlap (the same path, or one inside the other) need an `after` between them, directly or through other steps. `after` takes a step number (`Step 1`), an owner, or a step title.
+- More than 5 steps with no `after` is a warning: the Council asks the person to confirm the order. At most 5 workers run at once.
+- Write headings as `### Step N: name`. Do not use other fields or reorder the lines inside a step.
+
+## Researcher brief template
+
+Spawn each researcher with `workspace: "reviewer"` and a brief like this. Give each a different angle.
+
+```text
+You are a read-only researcher for: <goal line>.
+Angle: <code map | risks and prior art | how to verify>.
+Read: <repos, folders, docs to start from>. Change nothing.
+Report in one post (@coordinator, kind done), under 300 words:
+- Code map: the files and functions this touches, and who calls them.
+- Risks and prior art: what could break, what already exists, past attempts.
+- How to verify: the commands and checks that prove the change works.
+Cite file paths and line numbers. Say what you did not check.
+Put long output in logs/<name>.log.
+```
 
 ## Worker contract
 

@@ -72,6 +72,17 @@ export class Timeline {
     this.sticky = true;
   }
 
+  // Scrolls the first laid-out row that `match(row)` accepts to near the top. False: none is.
+  reveal(match) {
+    const l = this.laid;
+    const i = l ? l.items.findIndex(match) : -1;
+    if (i < 0) return false;
+    this.sticky = false;
+    this.top = Math.max(0, l.offs[i] - 24);
+    if (this.top >= this.total - this.viewH - 2) this.sticky = true;
+    return true;
+  }
+
   // Items were put in front (history): keep what's on screen where it is. The
   // next view() finds one of the rows shown now and puts it back at the same
   // y. (The items themselves don't say how much room they take: tools and
