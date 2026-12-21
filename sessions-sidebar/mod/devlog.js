@@ -38,8 +38,18 @@ function flagOn() {
   return flagState;
 }
 
-const enc = new TextEncoder();
-const bytes = (str) => enc.encode(str).length;
+// UTF-8 byte length without TextEncoder or Buffer: the mod runtime is QuickJS, not Node.
+const bytes = (str) => {
+  let n = 0;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    if (c < 0x80) n += 1;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xd800 && c < 0xdc00 && i + 1 < str.length && (str.charCodeAt(i + 1) & 0xfc00) === 0xdc00) { n += 4; i++; }
+    else n += 3;
+  }
+  return n;
+};
 
 const safeJson = (data) => {
   try { return JSON.stringify(data); } catch { return JSON.stringify(String(data)); }

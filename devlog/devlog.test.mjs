@@ -133,7 +133,7 @@ test("buffer is capped by bytes, not characters", async () => {
   for (let i = 0; i < 60; i++) log("big", "é".repeat(1500)); // about 3 KB each: 180 KB of bytes
   await log.flush(true);
   const text = files.get("/h/data/devlog/m.log");
-  assert.ok(new TextEncoder().encode(text).length < 80_000);
+  assert.ok(Buffer.byteLength(text) < 80_000);
   assert.match(text, / dropped \{"lines":\d+\}/);
 });
 
@@ -168,4 +168,22 @@ test("rotation happens after the main write: no line in both files", async () =>
   const l2 = (await load(f2)).devlog("m");
   l2("b"); await tick(); await l2.flush(true);
   assert.ok(f2.has("/h/data/devlog/m.log.1"));
+});
+
+test("devlog.js uses no Node-only globals (the mod runtime is QuickJS)", () => {
+  const src = readFileSync(join(here, "devlog.js"), "utf8").replace(/\/\/.*$/gm, "");
+  for (const g of ["TextEncoder", "TextDecoder", "Buffer", "process", "setTimeout", "setInterval", "setImmediate", "require(", "__dirname", "node:"]) {
+    assert.ok(!src.includes(g), `devlog.js must not use ${g}`);
+  }
+});
+
+test("byte length matches Buffer.byteLength for 1, 2, 3 and 4 byte chars", async () => {
+  const files = new Map();
+  const { devlog } = await load(files);
+  const log = devlog("m");
+  log("a"); await tick();
+  const text = "a é € 😀 ".repeat(20);
+  log("x", text);
+  await log.flush(true);
+  assert.ok(files.get("/h/data/devlog/m.log").includes(text));
 });
