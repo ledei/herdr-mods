@@ -82,13 +82,25 @@ export const STUDIO_BAYS = {
   ],
 };
 
-/** The plan's markdown file: `plan.planFile`, else the first absolute or `~/` .md path in the goal. Null when none. */
+/** The plan's markdown file: `plan.planFile` as recorded, else the first absolute or `~/` .md path in the goal. Null when none. */
 export function planFileOf(plan) {
-  for (const t of [plan?.planFile, plan?.goal?.line, plan?.goal?.title]) {
+  if (typeof plan?.planFile === "string" && plan.planFile.trim()) return plan.planFile.trim();
+  for (const t of [plan?.goal?.line, plan?.goal?.title]) {
     const m = typeof t === "string" && t.match(/(?:^|[\s("'`])((?:~|)\/[^\s"'`)\]]*\.md)(?![\w/])/);
     if (m) return m[1];
   }
   return null;
+}
+
+/** Markdown for a quest with no plan file: its goal, then each worker's brief. Empty string when it has neither. */
+export function planBriefMarkdown(goal, tasks) {
+  const parts = [];
+  if (goal?.title) parts.push(`# ${goal.title}`);
+  if (goal?.line) parts.push(goal.line);
+  for (const [name, text] of Object.entries(tasks || {})) {
+    if (typeof text === "string" && text.trim()) parts.push(`## @${name}\n\n${text.trim()}`);
+  }
+  return parts.join("\n\n");
 }
 
 export function providerMeta(id) {
@@ -186,7 +198,7 @@ export function proofOf(posts, name) {
   return pr || sha ? { pr, sha, merged } : null;
 }
 
-/** Places coordinator + active workers onto Studio bays (verifiers prefer the Verifier Bench) and Graph nodes. */
+/** Places coordinator + active workers onto Studio bays (verifiers prefer the Verifier Bench). */
 export function assignBays(selected) {
   const plan = selected?.plan ?? {};
   const membersObj = selected?.members ?? {};
@@ -248,8 +260,7 @@ export function assignBays(selected) {
     else overflow.push(w);
   }
 
-  const totalWorkers = activeWorkers.length;
-  const workerNodes = activeWorkers.map((w, idx) => {
+  const workerNodes = activeWorkers.map((w) => {
     const hit = placed.find((p) => p.worker.name === w.name);
     const base = w.gone ? "done" : normalizeStatus(w);
     const st = base === "waiting" && postedDone(selected?.posts, w.name) ? "done" : base;
@@ -585,6 +596,7 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
     swarmId: selected.swarmId,
     title: selected.plan?.title || selected.swarmId,
     goal: selected.plan?.goal || null,
+    tasks: selected.plan?.tasks || null,
     cwd: selected.plan?.cwd || null,
     ended: questEnded(selected.members),
     readOnly: Boolean(selected.readOnly),

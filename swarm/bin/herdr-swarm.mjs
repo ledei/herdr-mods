@@ -749,6 +749,10 @@ export function createServer({
       ...(existingPlan?.tasks ?? {}),
       ...(args.tasks && typeof args.tasks === 'object' ? args.tasks : {}),
     };
+    const planFile =
+      args.plan_file !== undefined
+        ? String(args.plan_file || '').trim() ? path.resolve(expandHome(String(args.plan_file).trim())) : null
+        : existingPlan?.planFile ?? null;
     const plan = {
       id: swarmId,
       title: String(args.title),
@@ -759,6 +763,7 @@ export function createServer({
       tasks: mergedTasks,
       threads: Array.isArray(args.threads) ? args.threads : existingPlan?.threads ?? [],
       ...(failover ? { failover } : {}),
+      ...(planFile ? { planFile } : {}),
       autoFailover,
       cwd: resolvedCwd,
       worktreeRoot: args.worktree_root ? path.resolve(expandHome(String(args.worktree_root))) : existingPlan?.worktreeRoot ?? null,
@@ -1600,6 +1605,7 @@ export function createServer({
         title: { type: 'string', description: 'Short title for the swarm.' },
         goal_line: { type: 'string', description: 'One-sentence goal or invariant for the team.' },
         cwd: { type: 'string', description: 'Root repository or working directory path.' },
+        plan_file: { type: 'string', description: 'Markdown file holding the plan, shown on the Quest panel\'s Plan tab. Pass "" to clear.' },
         tasks: { type: 'object', description: 'Optional map of member name to task summary.' },
         threads: { type: 'array', description: 'Optional array of outcome-grouped progress threads.' },
         failover: { type: 'array', items: { type: 'string', enum: ['claude', 'agy', 'codex'] }, description: 'Preferred fallback provider chain on quota exhaustion.' },

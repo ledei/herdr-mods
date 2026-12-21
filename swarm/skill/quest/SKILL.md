@@ -19,7 +19,7 @@ Stay in orchestration mode when running a team: plan, spawn workers, review diff
 1. **Inspect models & quotas (`swarm_models`):**
    Call `swarm_models` to check which providers (`claude`, `agy`, `codex`) are installed on this machine and see recommended models. Works cleanly even if `agy` is not installed.
 2. **Create the board (`swarm_plan`):**
-   Call `swarm_plan` with `title`, `goal_line`, `cwd`, and optional `failover` (e.g. `["claude", "codex"]`) + `auto_failover: true` so workers automatically roll over on quota exhaustion. Save the returned `swarmId`.
+   Call `swarm_plan` with `title`, `goal_line`, `cwd`, `plan_file` (path of the plan `.md`, when one exists: the Quest panel's Plan tab shows it), and optional `failover` (e.g. `["claude", "codex"]`) + `auto_failover: true` so workers automatically roll over on quota exhaustion. Save the returned `swarmId`.
    Optional repo setup: `worktree_root` (folder for worktrees; set only if the user or repo names one, never guess), `setup` (command run in each new worktree before the worker wakes, e.g. `pnpm i`; a failure posts a blocked note and the worker stays asleep) and `base` (ref the worktree branches start from, e.g. `origin/main`; `git fetch` runs first, default is current HEAD). `swarm_add` accepts the same three to override per worker. Each worktree is listed in `~/.nova/worktrees.md`.
 3. **Spawn isolated workers (`swarm_add`):**
    - Omit `provider` (or pass `provider: "auto"`) to pick from installed providers automatically, or pin `claude` / `agy` / `codex`.

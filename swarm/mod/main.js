@@ -2,13 +2,13 @@
 // Pure render(cx): all background refreshes run on timers or click handlers, never inside render.
 import { View, div, image, svg } from "gpui-kit";
 import { devlog } from "./devlog.js";
-import { h_flex, v_flex, InputState, Input, ScrollHandle, Popover } from "gpui-base";
+import { h_flex, v_flex, InputState, Input, ScrollHandle, Popover, TextView } from "gpui-base";
 import {
-  agents, appHome, checking, closeOverlay, exec, focused, nextCommand,
+  agents, appHome, checking, closeOverlay, exec, focused, home, nextCommand,
   notify, openOverlay, readTextFile, run, setShared, shared, spaces, terminals, theme, watchFolder, window, writeTextFile,
 } from "herdr";
 import {
-  STAGE_W, STAGE_H, assignBays, buildStudioViewState, nextQuestMap, providerMeta, questSummary,
+  STAGE_W, STAGE_H, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, nextQuestMap, providerMeta, questSummary,
 } from "./view-state.js";
 import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, streetBands, roomOf, roomData, CARD_TITLES, TILE, HEAD_PT, BAR_PT } from "./hall.js";
 import { stepActors, poseOf, spritePath, spriteRect, startErrand, lookAtViewer, isSeated, CHAR_ZY_OFFSET } from "./motion.js";
@@ -82,7 +82,9 @@ export default class SwarmStudio extends View {
   init(_props, cx) {
     this.snapshot = null;
     this.selectedSwarmId = null;
-    this.viewMode = "studio"; // "studio" | "graph"
+    this.viewMode = "studio"; // "studio" | "plan"
+    this.planPath = null;
+    this.planText = null;
     this.replayMode = "live"; // "live" | "brief" | "talk"
     this.filter = "all";
     this.focusedMember = null;
@@ -243,6 +245,22 @@ export default class SwarmStudio extends View {
       this.hallSaved = null;
       readTextFile(file).then((t) => { this.hallDisk = t ?? null; }).catch(() => {});
     });
+  }
+
+  /** Reads the plan's markdown file for the Plan tab; runs from the poll, never from render, and repaints only on a change. */
+  syncPlanFile(plan, cx) {
+    const raw = planFileOf(plan);
+    const path = raw && (raw.startsWith("~/") ? home() + raw.slice(1) : raw);
+    if (!path) {
+      if (this.planPath) { this.planPath = this.planText = null; cx.notify(); }
+      return;
+    }
+    readTextFile(path).then((txt) => {
+      if (path === this.planPath && txt === this.planText) return;
+      this.planPath = path;
+      this.planText = txt;
+      cx.notify();
+    }).catch(() => {});
   }
 
   /** Moves the hall agents; only repaints when someone actually moved. */
@@ -490,6 +508,7 @@ export default class SwarmStudio extends View {
           this.publishQuest(key, parsed?.selected, (parsed?.swarms || []).map((x) => x.swarmId));
           this.followFeed();
           this.syncHallFile(parsed?.selected?.swarmId, cx);
+          this.syncPlanFile(parsed?.selected?.plan, cx);
           this.watchSwarm(parsed?.selected?.swarmId || null, cx);
 
           this.lastError = null;
@@ -744,7 +763,7 @@ export default class SwarmStudio extends View {
         .text_size(10).text_color("#4d9cf6").child("Read-only")))
       .when(!st.empty, (el) => el.child(h_flex().gap(2).p(2).rounded(7).bg(p.surface).border_1().border_color(p.border)
         .child(this.pill("view-studio", "Studio", this.viewMode === "studio", p, (cx) => { this.viewMode = "studio"; cx.notify(); }, { small: true }))
-        .child(this.pill("view-graph", "Graph", this.viewMode === "graph", p, (cx) => { this.viewMode = "graph"; cx.notify(); }, { small: true }))))
+        .child(this.pill("view-plan", "Plan", this.viewMode === "plan", p, (cx) => { this.viewMode = "plan"; cx.notify(); }, { small: true }))))
       .when(!st.empty && !st.readOnly, (el) => el.child(this.pill("hdr-spawn", "+ Bay", this.spawnOpen, p, (cx) => { this.spawnOpen = !this.spawnOpen; this.newSwarmOpen = false; cx.notify(); }, { small: true })))
       .child(this.pill("hdr-refresh", this.busyAction ? "…" : "↻", false, p, (cx) => this.refresh(cx), { small: true }));
   }
@@ -990,47 +1009,16 @@ export default class SwarmStudio extends View {
       .child(h_flex().w_full().justify_center().child(view));
   }
 
-  renderGraphStage(st, p) {
+  renderPlanStage(st, p) {
     const stageW = Math.max(300, Math.min(STAGE_W * 3, Math.round(this.widthPt)));
-    const scale = stageW / STAGE_W;
-    const stageH = Math.round(STAGE_H * scale);
-    const sx = (v) => Math.round(v * scale);
-    const focusedName = st.focused?.name;
-
-    const links = st.workers.map((w, i) => {
-      const c = st.coordinator.graphPos;
-      const x1 = sx(c.x + 26);
-      const y1 = sx(c.y);
-      const x2 = sx(w.graphPos.x - 26);
-      const y2 = sx(w.graphPos.y);
-      const midX = Math.round((x1 + x2) / 2);
-      return [
-        div().id(`glink-a-${i}`).absolute().left(Math.min(x1, midX)).top(y1).w(Math.max(2, Math.abs(midX - x1))).h(2).bg(hexAlpha(w.providerMeta.color, 0.45)),
-        div().id(`glink-b-${i}`).absolute().left(midX).top(Math.min(y1, y2)).w(2).h(Math.max(2, Math.abs(y2 - y1))).bg(hexAlpha(w.providerMeta.color, 0.45)),
-        div().id(`glink-c-${i}`).absolute().left(Math.min(midX, x2)).top(y2).w(Math.max(2, Math.abs(x2 - midX))).h(2).bg(hexAlpha(w.providerMeta.color, 0.45)),
-      ];
-    }).flat();
-
-    const cards = st.allNodes.map((n) => {
-      const sel = focusedName === n.name;
-      return div().id(`gnode-${n.name}`).absolute()
-        .left(sx(n.graphPos.x) - 52).top(sx(n.graphPos.y) - 22)
-        .w(104).px(7).py(5).rounded(8).cursor_pointer()
-        .bg(sel ? hexAlpha(n.providerMeta.color, 0.18) : "#131620ee")
-        .border_1().border_color(sel ? n.providerMeta.color : hexAlpha(n.providerMeta.color, 0.45))
-        .on_click((_e, cx) => { this.focusedMember = n.name; this.confirmKill = null; cx.notify(); })
-        .child(v_flex().gap(2)
-          .child(h_flex().gap(4).items_center()
-            .child(div().w(6).h(6).rounded_full().bg(n.statusColor))
-            .child(div().flex_1().min_w(0).truncate().text_size(10.5).font_semibold().text_color("#f4f4f5").child(n.displayName))
-            .child(div().text_size(9).font_semibold().text_color(n.providerMeta.color).child(n.providerMeta.short)))
-          .child(div().text_size(9.5).text_color("#94a3b8").truncate().child(`${n.role} · ${n.bubble}`)));
-    });
-
-    return div().id("graph-stage-wrap").w_full().flex().justify_center().bg("#0c0e14").border_b(1).border_color(p.border)
-      .child(div().id("graph-stage").relative().w(stageW).h(stageH).overflow_hidden()
-        .children(links)
-        .children(cards));
+    const stageH = Math.round(STAGE_H * stageW / STAGE_W);
+    const brief = this.planText == null ? planBriefMarkdown(st.goal, st.tasks) : "";
+    const note = this.planPath && this.planText == null ? `*Could not read ${this.planPath}; showing the quest brief.*\n\n` : "";
+    const body = this.planText != null || brief
+      ? TextView.markdown("plan-md", this.planText ?? note + brief).selectable()
+      : div().id("plan-empty").text_size(12).text_color(p.muted).child("No plan yet.");
+    return div().id("plan-stage-wrap").w_full().h(stageH).bg("#0c0e14").border_b(1).border_color(p.border)
+      .child(div().id("plan-scroll").size_full().overflow_y_scroll().px(16).py(12).child(body));
   }
 
   renderPlanPopover(st, p, progress) {
@@ -1497,7 +1485,7 @@ export default class SwarmStudio extends View {
       .children(alert ? [alert] : [])
       .when(st.empty, (el) => el.child(this.renderEmpty(st, p)))
       .when(!st.empty, (el) => el
-        .child(this.viewMode === "graph" ? this.renderGraphStage(st, p) : this.renderStudioStage(st, p))
+        .child(this.viewMode === "plan" ? this.renderPlanStage(st, p) : this.renderStudioStage(st, p))
         .children(spawnDrawer ? [spawnDrawer] : [])
         .child(this.renderFilterBar(st, p))
         .child(this.renderBoardFeed(st, p))

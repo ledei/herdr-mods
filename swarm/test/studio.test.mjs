@@ -7,6 +7,8 @@ import path from "node:path";
 import module from "node:module";
 import {
   assignBays,
+  planBriefMarkdown,
+  planFileOf,
   buildStudioViewState,
   deriveProgress,
   deriveRoutingWires,
@@ -225,6 +227,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     export const h_flex = () => globalThis.__testMakeEl("h_flex");
     export const v_flex = () => globalThis.__testMakeEl("v_flex");
     export const ScrollHandle = { new: () => ({}) };
+    export const TextView = { markdown: (id, md) => globalThis.__testMakeEl("textview").id(id).text(md) };
     export const Popover = { new: (id) => globalThis.__testMakeEl("popover").id(id) };
     export const InputState = {
       new: (opts) => {
@@ -242,6 +245,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
   `;
   const herdrSrc = `
     export const appHome = () => "/tmp/herdr-test-home";
+    export const home = () => "/Users/test";
     export const window = () => ({ visible: globalThis.__testVisible !== false });
     export const checking = () => false;
     export const closeOverlay = () => {};
@@ -252,7 +256,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     export const notify = () => {};
     export const openOverlay = (o) => { globalThis.__testOverlays.push(o); return "ov-1"; };
     export const run = () => {};
-    export const readTextFile = async () => null;
+    export const readTextFile = async (p) => { (globalThis.__testReads ??= []).push(p); return globalThis.__testPlanText ?? null; };
     export const writeTextFile = async () => null;
     export const shared = (k) => (globalThis.__testShared ??= {})[k] ?? null;
     export const setShared = (k, v) => { (globalThis.__testShared ??= {})[k] = v; globalThis.__testSetShared = (globalThis.__testSetShared || 0) + 1; return null; };
@@ -529,12 +533,27 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     view.render(cx);
     assert.ok(renderedIds.has("hall-card-archive") && renderedIds.has("spr-rev") && renderedIds.has("bay-rev") && renderedIds.has("street-lane"));
 
-    // Graph mode render
-    view.viewMode = "graph";
+    // Plan tab: the goal's .md file is read on the poll and shown as markdown
+    globalThis.__testPlanText = "# Plan\n\n- step one";
+    globalThis.__testReads = [];
+    view.syncPlanFile({ goal: { line: "Run ~/notes/plan.md phase by phase" } }, cx);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(globalThis.__testReads, ["/Users/test/notes/plan.md"], "~ expands to the home folder");
+    view.viewMode = "plan";
     renderedIds.clear();
     view.render(cx);
-    assert.ok(renderedIds.has("graph-stage"));
-    assert.ok(renderedIds.has("gnode-w1"));
+    assert.ok(renderedIds.has("plan-md") && !renderedIds.has("plan-empty"));
+    view.syncPlanFile({ goal: { line: "no file here" } }, cx);
+    renderedIds.clear();
+    view.render(cx);
+    assert.ok(renderedIds.has("plan-empty") && !renderedIds.has("plan-md"), "no path and no brief: empty, no stale plan");
+    view.snapshot.selected.plan.goal = { title: "Live Team", line: "Ship it" };
+    renderedIds.clear();
+    view.render(cx);
+    assert.ok(renderedIds.has("plan-md") && !renderedIds.has("plan-empty"), "no file: the goal is shown instead");
+    delete globalThis.__testPlanText;
+    delete globalThis.__testReads;
+    view.viewMode = "studio";
 
     // Open Chat action opens clickable herdr-chat dialog
     view.openMemberChat({ terminal: "t2", chatId: "c-2", provider: "codex" });
@@ -751,4 +770,18 @@ test("real swarm_plan via the CLI: the coordinator terminal comes from members.j
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("planFileOf finds the plan's markdown file", () => {
+  assert.equal(planFileOf({ planFile: "/a/b.md", goal: { line: "Run /c/d.md" } }), "/a/b.md", "explicit planFile wins");
+  assert.equal(planFileOf({ goal: { line: "Run /Users/me/x-plan.md phase by phase; every P0 green" } }), "/Users/me/x-plan.md");
+  assert.equal(planFileOf({ goal: { line: "Follow ~/.nova/home/p/plan.md." } }), "~/.nova/home/p/plan.md");
+  assert.equal(planFileOf({ goal: { line: "see docs/plan.md" } }), null, "a relative path is not trusted");
+  assert.equal(planFileOf({ goal: { line: "Build the pill" } }), null);
+  assert.equal(planFileOf(null), null);
+});
+
+test("planBriefMarkdown lists the goal then each brief", () => {
+  assert.equal(planBriefMarkdown({ title: "T", line: "L" }, { a: " do a ", b: "" }), "# T\n\nL\n\n## @a\n\ndo a");
+  assert.equal(planBriefMarkdown(null, null), "");
 });
