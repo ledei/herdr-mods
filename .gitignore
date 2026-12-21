@@ -4,3 +4,7 @@ herdr-chat/node_modules/
 **/herdr.d.ts
 prs/mod/jsconfig.json
 sessions-sidebar/mod/jsconfig.json
+
+# personal dev logs never leave this machine
+**/*.devlog
+devlog/*.log
