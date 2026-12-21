@@ -553,14 +553,35 @@ let driveRefused = "the side panel lists no drive of the person's tab by you now
 func driveGone(_ id: String) -> String { "the person's tab you took (\(id)) is not open in the browser now; release it (herdr-panel release \(id)), or pass tab (one of yours from browser_tabs)" }
 
 /// True when the side panel's map (data/panel/owners.json, written by panel-header) still lists this group's terminal
-/// as driving the person's tab `id` and the quest allows it. A second check behind Rust.
+/// as driving the person's tab `id` and the quest allows it. A second check behind Rust, with the same rules
+/// (panel/lib/owners.js browserRoute): a map that is not panel-header's shape is no drive; the entry's quest must be one
+/// the terminal is in by the quests' members.json; Off, or a Take back of any tab, in any of those quests refuses.
 func driveAllowed(_ g: Group, _ id: String) -> Bool {
-  let file = webDir.deletingLastPathComponent().appendingPathComponent("panel/owners.json")
-  guard let term = g.terminal, let d = try? Data(contentsOf: file), let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
-        let e = (o["tabs"] as? [String: Any])?[id] as? [String: Any],
+  let data = webDir.deletingLastPathComponent()
+  guard let term = g.terminal, let d = try? Data(contentsOf: data.appendingPathComponent("panel/owners.json")),
+        let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+        let tabs = o["tabs"] as? [String: Any], let quests = o["quests"] as? [String: Any],
+        let e = tabs[id] as? [String: Any], let quest = e["quest"] as? String,
         e["driver"] as? String == term, e["kind"] as? String == "browser", e["mode"] as? String == "driving-yours" else { return false }
-  let q = (o["quests"] as? [String: Any])?[e["quest"] as? String ?? ""] as? [String: Any]
-  return q?["allow"] as? Bool != false && (q?["taken"] as? [String: Any])?["\(term)|\(id)"] == nil
+  let mine = questsOf(term, root: data.appendingPathComponent("herdr-swarm"))
+  guard mine.contains(quest) else { return false }
+  for q in mine {
+    guard let qd = quests[q] as? [String: Any] else { continue }
+    if qd["allow"] as? Bool == false { return false }
+    if let taken = qd["taken"] as? [String: Any], taken.keys.contains(where: { $0.hasPrefix("\(term)|") }) { return false }
+  }
+  return true
+}
+
+/// The quests (folder names under data/herdr-swarm) whose members.json lists this terminal as coordinator or member.
+func questsOf(_ term: String, root: URL) -> [String] {
+  let dirs = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+  return dirs.sorted().filter { q in
+    guard let d = try? Data(contentsOf: root.appendingPathComponent(q).appendingPathComponent("members.json")),
+          let m = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return false }
+    if (m["coordinator"] as? [String: Any])?["terminal"] as? String == term { return true }
+    return ((m["members"] as? [String: Any]) ?? [:]).values.contains { ($0 as? [String: Any])?["terminal"] as? String == term }
+  }
 }
 
 /// The agent's named cursor (QuestTabs.dc.html state 1): a pointer in its provider colour with its name beside it, over

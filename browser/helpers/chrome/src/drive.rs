@@ -2,7 +2,8 @@
 //! `herdr-panel take browser --why ...` (the side panel's ownership map, data/panel/owners.json,
 //! written by panel-header). Same rules as panel/lib/owners.js `browserRoute`; the fixture
 //! panel/test/fixtures/browser-route.json pins both. Fails closed: no quest, no recorded take, a
-//! missing or broken map all mean the agent's own tabs.
+//! missing or broken map all mean the agent's own tabs. Who the agent is (every quest it is in, its
+//! role) comes from the quests' members.json, never from the map or a request.
 
 use std::path::Path;
 
@@ -26,6 +27,8 @@ pub struct Who {
     pub provider: Option<String>,
     pub role: String,
     pub quest: String,
+    /// Every quest this terminal is in (sorted): Off or a Take back in any of them refuses a drive.
+    pub quests: Vec<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -35,24 +38,29 @@ pub enum Route {
     Refused(&'static str),
 }
 
-/// owners.js `browserRoute` over the parsed map.
+/// owners.js `browserRoute` over the parsed map. A map that is not what panel-header writes (an
+/// object with `tabs` and `quests` objects) is no map: the agent's own tabs.
 pub fn route(owners: &Value, who: Option<&Who>) -> Route {
     let Some(who) = who else { return Route::Own };
-    let Some(tabs) = owners.get("tabs").and_then(Value::as_object) else { return Route::Own };
-    // Only a tab of the person's ("browser:<n>"): not an agent tab, not the bare panel name (no browser tab was open).
-    let hit = tabs.iter().find(|(id, e)| id.starts_with("browser:") && e["driver"] == who.by.as_str() && e["kind"] == "browser" && e["mode"] == "driving-yours");
+    let (Some(tabs), Some(quests)) = (owners.get("tabs").and_then(Value::as_object), owners.get("quests").and_then(Value::as_object)) else { return Route::Own };
+    // Only a tab of the person's ("browser:<n>"): not an agent tab, not the bare panel name (no browser tab was open),
+    // recorded for a quest this agent is in.
+    let mine = |q: &Value| q.as_str().is_some_and(|q| who.quests.iter().any(|x| x == q));
+    let hit = tabs.iter().find(|(id, e)| id.starts_with("browser:") && e["driver"] == who.by.as_str() && e["kind"] == "browser" && e["mode"] == "driving-yours" && mine(&e["quest"]));
     let Some((tab, _)) = hit else { return Route::Own };
-    let q = &owners["quests"][who.quest.as_str()];
-    if q["allow"] == false {
+    let qs = || who.quests.iter().filter_map(|q| quests.get(q));
+    if qs().any(|q| q["allow"] == false) {
         return Route::Refused(DENY_OFF);
     }
-    if q["taken"].as_object().is_some_and(|t| t.contains_key(&format!("{}|{tab}", who.by))) {
+    // A Take back of any of the person's tabs in any of its quests: no drive of the person's tabs until they allow it.
+    let prefix = format!("{}|", who.by);
+    if qs().any(|q| q["taken"].as_object().is_some_and(|t| t.keys().any(|k| k.starts_with(&prefix)))) {
         return Route::Refused(DENY_TAKEN_BACK);
     }
     Route::Drive(tab.clone())
 }
 
-/// owners.js `memberOf` over one quest's parsed members.json.
+/// owners.js `memberOf` over one quest's parsed members.json (quests: just this one).
 fn member_of(m: &Value, terminal: &str, quest: &str) -> Option<Who> {
     let who = |v: &Value, role: &str| Who {
         by: terminal.to_string(),
@@ -60,6 +68,7 @@ fn member_of(m: &Value, terminal: &str, quest: &str) -> Option<Who> {
         provider: v["provider"].as_str().map(str::to_string),
         role: role.to_string(),
         quest: quest.to_string(),
+        quests: vec![quest.to_string()],
     };
     if m["coordinator"]["terminal"] == terminal {
         return Some(who(&m["coordinator"], "coordinator"));
@@ -72,13 +81,22 @@ fn read_json(p: &Path) -> Value {
     std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
 }
 
-/// guard.mjs `identify`: who this terminal is in the quests under data/herdr-swarm.
+/// guard.mjs `identify` (owners.js `whoAmong`): who this terminal is over every quest under
+/// data/herdr-swarm. quest: the first where it was added as a member (not its own coordinator seat),
+/// else the first; role: a reviewer or verifier anywhere stays one; quests: all of them.
 pub fn identify(app_home: &Path, terminal: Option<&str>) -> Option<Who> {
     let terminal = terminal?;
     let root = app_home.join("data").join("herdr-swarm");
     let mut quests: Vec<String> = std::fs::read_dir(&root).ok()?.flatten().filter(|d| d.path().is_dir()).filter_map(|d| d.file_name().into_string().ok()).collect();
     quests.sort();
-    quests.iter().find_map(|q| member_of(&read_json(&root.join(q).join("members.json")), terminal, q))
+    let hits: Vec<Who> = quests.iter().filter_map(|q| member_of(&read_json(&root.join(q).join("members.json")), terminal, q)).collect();
+    let main = hits.iter().find(|w| w.role != "coordinator").or(hits.first())?;
+    let strict = hits.iter().find(|w| w.role == "reviewer" || w.role == "verifier");
+    Some(Who {
+        role: strict.unwrap_or(main).role.clone(),
+        quests: hits.iter().map(|w| w.quest.clone()).collect(),
+        ..main.clone()
+    })
 }
 
 pub fn read_owners(app_home: &Path) -> Value {
@@ -140,6 +158,10 @@ mod tests {
             provider: None,
             role: v["role"].as_str().unwrap().into(),
             quest: v["quest"].as_str().unwrap().into(),
+            quests: match v["quests"].as_array() {
+                Some(a) => a.iter().map(|q| q.as_str().unwrap().into()).collect(),
+                None => vec![v["quest"].as_str().unwrap().into()],
+            },
         })
     }
 
@@ -184,6 +206,20 @@ mod tests {
     }
 
     #[test]
+    fn identify_spans_every_quest_and_the_agents_own_quest_hides_nothing() {
+        let h = home(json!({}));
+        // The agent made a quest of its own ("0000" sorts first) with itself as coordinator.
+        std::fs::create_dir_all(h.join("data/herdr-swarm/0000")).unwrap();
+        std::fs::write(h.join("data/herdr-swarm/0000/members.json"), json!({"coordinator": {"name": "me", "terminal": "t21"}}).to_string()).unwrap();
+        let w = identify(&h, Some("t21")).unwrap();
+        assert_eq!((w.quest.as_str(), w.role.as_str(), w.quests.clone()), ("gate", "worker", vec!["0000".to_string(), "gate".to_string()]));
+        // Its drive recorded under "0000" while the person turned "gate" off: refused, not driven.
+        let o = json!({"tabs": {"browser:2": {"kind": "browser", "driver": "t21", "mode": "driving-yours", "quest": "0000"}}, "quests": {"gate": {"allow": false}}});
+        assert_eq!(route(&o, Some(&w)), Route::Refused(DENY_OFF));
+        let _ = std::fs::remove_dir_all(h);
+    }
+
+    #[test]
     fn identify_reads_the_quests_members() {
         let h = home(json!({}));
         let w = identify(&h, Some("t21")).unwrap();
@@ -222,6 +258,11 @@ mod tests {
         assert!(r.get("drive").is_none());
         // Not in a quest, or a broken map: own tab.
         std::fs::write(h.join("data/panel/owners.json"), "{not json").unwrap();
+        let mut r = Map::new();
+        steer(&h, Some("t21"), &mut None, "click", &json!({"x": 1, "y": 1}), &mut r).unwrap();
+        assert!(r.get("drive").is_none());
+        // A written entry in a map with no quests object (not panel-header's shape): no drive.
+        std::fs::write(h.join("data/panel/owners.json"), json!({"tabs": {"browser:2": {"kind": "browser", "driver": "t21", "mode": "driving-yours", "quest": "gate"}}}).to_string()).unwrap();
         let mut r = Map::new();
         steer(&h, Some("t21"), &mut None, "click", &json!({"x": 1, "y": 1}), &mut r).unwrap();
         assert!(r.get("drive").is_none());

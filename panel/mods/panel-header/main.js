@@ -7,8 +7,8 @@ import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { spaces, panes, openOverlay, theme, shared, setShared, layout, keys, run, checking, notify, readTextFile, writeTextFile, appHome, window, exec, watchFolder } from "herdr";
 import { PANELS, seen, record, ask, resolveTarget, offer, hint, migrateMem, panelOf, isAgentTab, activePayload, tabFor } from "./state.js";
-import { emptyOwners, applyOp, openPlan, release, freshAsks, memberOf, memberNames, panelLine, FILE_OWNER_OPS } from "./owners.js";
-import { questLog } from "./qlog.js";
+import { emptyOwners, applyOp, openPlan, take, release, freshAsks, memberNames, panelLine, trustedAsk, whoAmong, validOwners } from "./owners.js";
+import { questLog, eventsCommand } from "./qlog.js";
 import { sizeCmds, withSizes } from "./sizes.js";
 import { devlog } from "./devlog.js";
 const log = devlog("panel-header");
@@ -35,7 +35,7 @@ export default class PanelHeader extends View {
     this.scanTicks = 0;
     this.queue = []; // asks read from data/panel/ask/, applied in order
     this.held = []; // window commands an agent's ask wanted while the person was typing
-    this.mirror = { busy: false, dirty: false };
+    this.mirror = { busy: false, dirty: false, text: null, checking: false, ticks: 0 };
     this.sizeSent = { key: "", at: 0 };
     this.lastPublished = "";
     this.hoverTab = null;
@@ -82,23 +82,30 @@ export default class PanelHeader extends View {
   }
 
   // A request file is anyone's: it may ask for a panel, take or release, never allow or takeback (the person's own
-  // buttons). Name, role and provider are read from the quest's members.json for a terminal that is in that quest, so a
-  // file cannot claim another role or quest. It can still name another terminal: the map is for clarity and consent, not
+  // buttons). Who it is (name, role, every quest it is in) is read from the quests' members.json for its terminal
+  // (owners.js whoAmong); the file's own by/quest/role/name are ignored, so a quest of the agent's own cannot hide it from
+  // the person's Off switch or Take back. It can still name another terminal: the map is for clarity and consent, not
   // security (same-user processes can claim any terminal, as with the browser's groups).
   async trusted(req) {
-    if (!req || typeof req.op !== "string") return null;
-    if (!["open", "new", "select", "close", ...FILE_OWNER_OPS].includes(req.op)) return null;
-    const claims = FILE_OWNER_OPS.has(req.op) || (req.op === "open" && (req.url || req.canvas) && req.quest);
-    if (!claims) return req;
-    const quest = String(req.quest ?? "");
-    if (!/^[a-z0-9][a-z0-9._-]*$/i.test(quest)) return null;
-    let members = null;
-    try { members = JSON.parse((await readTextFile(`${appHome()}/data/herdr-swarm/${quest}/members.json`)) ?? ""); } catch { return null; }
-    const who = memberOf(members, req.terminal);
-    if (!who) return null;
+    if (!req || typeof req !== "object") return null;
+    const terminal = typeof req.terminal === "string" ? req.terminal : null;
+    const who = terminal ? whoAmong(await this.memberships(), terminal) : null;
     let questTitle = null; // the banner's "Quest: <title>"
-    try { questTitle = JSON.parse((await readTextFile(`${appHome()}/data/herdr-swarm/${quest}/plan.json`)) ?? "")?.title ?? null; } catch {}
-    return { op: req.op, id: req.id, at: req.at, terminal: req.terminal, ...(req.url ? { url: req.url } : {}), ...(req.canvas ? { canvas: req.canvas } : {}), ...(req.why ? { why: String(req.why).slice(0, 200) } : {}), ...(typeof questTitle === "string" ? { questTitle: questTitle.slice(0, 120) } : {}), ...who, quest };
+    if (who) try { questTitle = JSON.parse((await readTextFile(`${appHome()}/data/herdr-swarm/${who.quest}/plan.json`)) ?? "")?.title ?? null; } catch {}
+    return trustedAsk(req, who, questTitle);
+  }
+
+  // [{quest, members}] over every quest folder in data/herdr-swarm (read fresh: a request is judged by who it is now).
+  async memberships() {
+    const root = `${appHome()}/data/herdr-swarm`;
+    const out = [];
+    try {
+      const r = await exec("/bin/ls", ["-1", root]);
+      for (const quest of r.stdout.split("\n").filter((x) => /^[a-z0-9][a-z0-9._-]*$/i.test(x))) {
+        try { out.push({ quest, members: JSON.parse((await readTextFile(`${root}/${quest}/members.json`)) ?? "") }); } catch {}
+      }
+    } catch (e) { log.error("members", e); }
+    return out;
   }
 
   typing() {
@@ -114,16 +121,33 @@ export default class PanelHeader extends View {
     void this.writeMirror();
   }
 
+  // A failed write is tried again on the next check; a mirror that differs from what this header wrote last (an agent
+  // wrote it, or the write was lost) is written again within ~1 s, so a drive filed by hand never outlives a check.
   async writeMirror() {
     if (this.mirror.busy) { this.mirror.dirty = true; return; }
     this.mirror.busy = true;
+    const text = JSON.stringify({ ...this.owners, at: Date.now() });
     try {
       const file = `${appHome()}/data/panel/owners.json`;
       await exec("/bin/mkdir", ["-p", `${appHome()}/data/panel`]);
-      await writeTextFile(file, JSON.stringify({ ...this.owners, at: Date.now() }), await readTextFile(file));
-    } catch (e) { log.error("mirror", e); }
+      await writeTextFile(file, text, await readTextFile(file));
+      this.mirror.text = text;
+    } catch (e) { this.mirror.text = null; log.error("mirror", e); }
     this.mirror.busy = false;
     if (this.mirror.dirty) { this.mirror.dirty = false; void this.writeMirror(); }
+  }
+
+  async checkMirror() {
+    if (this.mirror.checking || this.mirror.busy) return;
+    this.mirror.checking = true;
+    try {
+      const now = await readTextFile(`${appHome()}/data/panel/owners.json`);
+      if (this.mirror.text === null || now !== this.mirror.text) {
+        if (this.mirror.text !== null) log("mirror-changed", { by: "not this header", size: now?.length ?? 0 });
+        await this.writeMirror();
+      }
+    } catch (e) { log.error("mirror-check", e); }
+    this.mirror.checking = false;
   }
 
   // take / release / takeback / allow. A refused take changes nothing (the CLI and the MCP gate already told the agent).
@@ -144,12 +168,14 @@ export default class PanelHeader extends View {
     return true;
   }
 
-  // A closed tab ends its drive: no banner for a tab that is gone.
+  isOpen(id) { return Object.values(this.mem.tabs ?? {}).some((e) => e?.open?.includes(id)); }
+
+  // A closed tab ends its drive (no banner for a tab that is gone), and an agent's own panel tab that closed is forgotten.
   dropGone() {
     const open = new Set(Object.values(this.mem.tabs ?? {}).flatMap((e) => e?.open ?? []));
     let o = this.owners, events = [];
     for (const [id, e] of Object.entries(this.owners.tabs ?? {})) {
-      if (e.mode !== "driving-yours" || !id.includes(":") || isAgentTab(id) || open.has(id)) continue;
+      if (!["driving-yours", "own"].includes(e.mode) || !id.includes(":") || isAgentTab(id) || open.has(id)) continue;
       const r = release(o, id, e.driver, Date.now());
       o = r.owners; events = events.concat(r.events);
     }
@@ -157,24 +183,34 @@ export default class PanelHeader extends View {
   }
 
   // Take and release events: the dev log, the quest-log hook (a no-op until step 4's logger sets it), and a local file the
-  // logger can read: data/panel/events.jsonl (tab ids, agent names, quest ids; no page content).
+  // logger can read: data/panel/events.jsonl (tab ids, agent names, quest ids; no page content). That file is written only
+  // while the dev log is on, 0600, rotated at 5 MB (qlog.js eventsCommand).
   logEvents(events) {
     for (const ev of events) {
       log("owner", ev);
       questLog(ev);
-      exec("/bin/sh", ["-c", 'printf "%s\\n" "$1" >> "$2"', "sh", JSON.stringify(ev), `${appHome()}/data/panel/events.jsonl`]).catch(() => {});
+      exec(...eventsCommand(appHome(), ev)).catch(() => {});
     }
   }
 
-  // An agent's open --url / --canvas acts on the person's tab: record it as a take, or send it to a tab of its own.
+  // An agent's open --url / --canvas (a request file) navigates the person's tab only as an allowed take (recorded);
+  // anything else opens in a tab of the agent's own (owners.js openPlan). Returns {req, own}.
   driveOfOpen(req, target, s) {
-    if (req.op !== "open" || !(req.url || req.canvas)) return req;
+    if (!(req.fromFile || req.by) || !(req.url || req.canvas)) return { req, own: false };
     const titles = { ...(shared("browser.tabs")?.titles ?? {}), ...(shared("atelier.tabs")?.titles ?? {}) };
     const space = target.targetSpace ?? s.space, session = target.targetSession ?? s.session;
-    const plan = openPlan(this.owners, req, { tabOf: (k) => tabFor(this.mem, k, space, session), labelOf: (id) => titles[id] || id, now: Date.now() });
+    const plan = openPlan(this.owners, req, { tabOf: (k) => tabFor(this.mem, k, space, session), labelOf: (id) => titles[id] || id, now: Date.now(), isOpen: (id) => this.isOpen(id) });
     if (plan.events.length) { this.setOwners(plan.owners); this.logEvents(plan.events); }
     if (plan.refused) log("open-own-tab", { by: req.by, why: plan.refused });
-    return plan.req;
+    return { req: plan.req, own: Boolean(plan.own) };
+  }
+
+  // The tab a `new` just made for an agent is its own: the panel says so and a take never turns it into the person's.
+  recordOwn(req, mem) {
+    const tab = req.id === "browser" ? mem.openUrl?.tab : mem.openCanvas?.tab;
+    if (!tab || this.isOpen(tab) || this.owners.tabs?.[tab]) return; // only a tab this ask made (this.mem is still the old state)
+    const r = take(validOwners(this.owners) ? this.owners : emptyOwners(), { ...req, tabId: tab, kind: req.id, label: req.id === "browser" ? "Agent tab" : "Agent canvas", own: true }, Date.now());
+    if (!r.refused) { this.setOwners(r.owners); this.logEvents(r.events); }
   }
 
   takeBack(id) {
@@ -230,9 +266,11 @@ export default class PanelHeader extends View {
       if (this.ownerOp(req, s)) return;
       const target = resolveTarget(req, spaces(), panes());
       if (target.invalid) return;
-      req = this.driveOfOpen(req, target, s);
+      const plan = this.driveOfOpen(req, target, s);
+      req = plan.req;
       const scoped = target.targetSpace ? { ...req, targetSpace: target.targetSpace, targetSession: target.targetSession } : req;
       const q = ask(this.mem, scoped, { ...s, now: Date.now(), typing: this.typing() });
+      if (plan.own && q.mem !== this.mem) this.recordOwn(req, q.mem);
       if (q.error) notify({ title: q.error, level: "warning" });
       if (q.held?.length) this.held = [...this.held, ...q.held];
       this.keep(q.mem);
@@ -249,6 +287,7 @@ export default class PanelHeader extends View {
     }
     while (this.queue.length) applyAsk(this.queue.shift());
     if (++this.scanTicks % 40 === 0 && window()?.visible !== false) void this.scanAsks();
+    if (++this.mirror.ticks % 20 === 0) void this.checkMirror();
     if (this.held.length && !this.typing()) {
       const cmds = this.held;
       this.held = [];

@@ -12,7 +12,8 @@
             "mode": "driving-yours",
             "quest": "gate"
           }
-        }
+        },
+        "quests": {}
       },
       "want": {
         "target": "own"
@@ -76,7 +77,8 @@
             "mode": "driving-yours",
             "quest": "gate"
           }
-        }
+        },
+        "quests": {}
       },
       "want": {
         "target": "own"
@@ -97,7 +99,8 @@
             "mode": "own",
             "quest": "gate"
           }
-        }
+        },
+        "quests": {}
       },
       "want": {
         "target": "own"
@@ -118,7 +121,8 @@
             "mode": "driving-yours",
             "quest": "gate"
           }
-        }
+        },
+        "quests": {}
       },
       "want": {
         "target": "own"
@@ -211,7 +215,8 @@
             "mode": "driving-yours",
             "quest": "gate"
           }
-        }
+        },
+        "quests": {}
       },
       "want": {
         "target": "own"
@@ -232,10 +237,167 @@
             "mode": "driving-yours",
             "quest": "gate"
           }
+        },
+        "quests": {}
+      },
+      "want": {
+        "target": "own"
+      }
+    },
+    {
+      "name": "a map with no quests object (not what panel-header writes): own tab",
+      "who": {
+        "by": "t21",
+        "role": "worker",
+        "quest": "gate"
+      },
+      "owners": {
+        "tabs": {
+          "browser:2": {
+            "kind": "browser",
+            "driver": "t21",
+            "mode": "driving-yours",
+            "quest": "gate"
+          }
         }
       },
       "want": {
         "target": "own"
+      }
+    },
+    {
+      "name": "an empty object for a map: own tab",
+      "who": {
+        "by": "t21",
+        "role": "worker",
+        "quest": "gate"
+      },
+      "owners": {},
+      "want": {
+        "target": "own"
+      }
+    },
+    {
+      "name": "a drive entry for a quest the agent is not in: own tab",
+      "who": {
+        "by": "t21",
+        "role": "worker",
+        "quest": "gate"
+      },
+      "owners": {
+        "tabs": {
+          "browser:2": {
+            "kind": "browser",
+            "driver": "t21",
+            "mode": "driving-yours",
+            "quest": "zzz"
+          }
+        },
+        "quests": {}
+      },
+      "want": {
+        "target": "own"
+      }
+    },
+    {
+      "name": "the agent's own quest does not get past Off in its other quest",
+      "who": {
+        "by": "t21",
+        "role": "worker",
+        "quest": "gate",
+        "quests": [
+          "0000",
+          "gate"
+        ]
+      },
+      "owners": {
+        "tabs": {
+          "browser:2": {
+            "kind": "browser",
+            "driver": "t21",
+            "mode": "driving-yours",
+            "quest": "0000"
+          }
+        },
+        "quests": {
+          "gate": {
+            "allow": false,
+            "taken": {}
+          }
+        }
+      },
+      "want": {
+        "target": "refused",
+        "reason": "off"
+      }
+    },
+    {
+      "name": "the agent's own quest does not get past a Take back in its other quest",
+      "who": {
+        "by": "t21",
+        "role": "worker",
+        "quest": "gate",
+        "quests": [
+          "0000",
+          "gate"
+        ]
+      },
+      "owners": {
+        "tabs": {
+          "browser:2": {
+            "kind": "browser",
+            "driver": "t21",
+            "mode": "driving-yours",
+            "quest": "0000"
+          }
+        },
+        "quests": {
+          "gate": {
+            "allow": true,
+            "taken": {
+              "t21|browser:1": {
+                "kind": "browser",
+                "at": 1
+              }
+            }
+          }
+        }
+      },
+      "want": {
+        "target": "refused",
+        "reason": "takenBack"
+      }
+    },
+    {
+      "name": "a Take back of one tab refuses a drive of another of the person's tabs",
+      "who": {
+        "by": "t21",
+        "role": "worker",
+        "quest": "gate"
+      },
+      "owners": {
+        "tabs": {
+          "browser:3": {
+            "kind": "browser",
+            "driver": "t21",
+            "mode": "driving-yours",
+            "quest": "gate"
+          }
+        },
+        "quests": {
+          "gate": {
+            "taken": {
+              "t21|simulator": {
+                "kind": "simulator",
+                "at": 1
+              }
+            }
+          }
+        }
+      },
+      "want": {
+        "target": "refused",
+        "reason": "takenBack"
       }
     }
   ]
