@@ -12,7 +12,7 @@ import {
   DEFAULT_FAILOVER_ORDER,
   VALID_PROVIDERS,
   VALID_WORKSPACES,
-  appendPost,
+  appendPost as appendPostRaw,
   assertValidSwarmId,
   buildSubagentLaunch,
   buildWorkerBrief,
@@ -40,6 +40,7 @@ import {
   writeMembers,
   writePlan,
 } from '../lib/store.mjs';
+import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
 
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const INSTRUCTIONS =
@@ -88,7 +89,7 @@ function parseJsonSafe(text) {
 
 export function createServer({
   appHome = defaultAppHome(),
-  exec = defaultExec,
+  exec: execIn = defaultExec,
   env = process.env,
   platform = process.platform,
   watchdogMs = 180_000,
@@ -96,6 +97,14 @@ export function createServer({
   hostCommandRe = /herdr-chat/,
   now = () => Date.now(),
 } = {}) {
+  const questLog = createQuestLog({ appHome, env, now });
+  const exec = questLog.wrapExec(execIn);
+  // Every board post (watchdog alerts too) goes into the quest log.
+  const appendPost = (home, swarmId, post) => {
+    const entry = appendPostRaw(home, swarmId, post);
+    questLog.log('post', { swarmId, seq: entry.seq, from: entry.from, to: entry.to, channel: entry.channel, kind: entry.kind, text: entry.text });
+    return entry;
+  };
   const switching = new Set(); // 'swarm/member' keys with a switch in flight
   const watchedSwarms = new Map(); // swarmId -> { lastAlertSeq: number, rateLimitAlerted: Map<string, string> }
   let watchdogTimer = null;
@@ -1759,7 +1768,8 @@ export function createServer({
 
   const toolMap = new Map(TOOLS.map((t) => [t.name, t]));
 
-  async function callTool(name, rawArgs = {}) {
+  const callTool = (name, rawArgs) => questLog.tool(name, rawArgs, () => callToolRaw(name, rawArgs));
+  async function callToolRaw(name, rawArgs = {}) {
     const t = toolMap.get(name);
     if (!t) throw new Error(`Unknown tool "${name}"`);
     const args = rawArgs ?? {};
@@ -1948,6 +1958,7 @@ export function createServer({
 
   return {
     TOOLS,
+    questLog,
     callTool,
     handleJsonRpc,
     serveMcp,
@@ -1974,6 +1985,7 @@ Usage:
   herdr-swarm status <swarm_id>        Inspect swarm status, rate limits, and stall diagnostics
   herdr-swarm read <swarm_id> [since]  Read board posts since sequence number
   herdr-swarm switch <swarm_id> <name|all> [provider|auto] [model]  Switch worker(s) seamlessly to another provider/model
+  herdr-swarm logs [swarm_id] [--tail N] [--follow] [--json]  Show the local quest debug log (see swarm/README.md)
   herdr-swarm studio [swarm_id] [cwd]  Print combined JSON snapshot for the Swarm Studio UI
 `;
 
@@ -2140,6 +2152,27 @@ async function runCli(argv) {
       ...(argv[4] ? { model: argv[4] } : {}),
     };
     console.log(JSON.stringify(await srv.callTool('swarm_switch', payload), null, 2));
+    return 0;
+  }
+  if (cmd === 'logs') {
+    const rest = argv.slice(1);
+    const flagVal = (f) => { const i = rest.indexOf(f); return i < 0 ? null : rest.splice(i, 2)[1]; };
+    const tailArg = flagVal('--tail');
+    const tail = tailArg === null ? 200 : Number(tailArg);
+    if (!Number.isInteger(tail) || tail < 0) throw new Error('usage: herdr-swarm logs [swarm_id] [--tail N] [--follow] [--json]');
+    const follow = rest.includes('--follow') && rest.splice(rest.indexOf('--follow'), 1).length > 0;
+    const json = rest.includes('--json') && rest.splice(rest.indexOf('--json'), 1).length > 0;
+    const swarmId = rest[0] ? assertValidSwarmId(rest[0]) : undefined;
+    const show = (l) => console.log(json ? JSON.stringify(parseQuestLine(l)) : l);
+    const lines = readQuestLog(defaultAppHome(), { swarmId, tail });
+    if (!lines.length && !follow) {
+      process.stderr.write(`No quest log yet: ${srv.questLog.file}\nSwitch it on: mkdir -p ~/.config/herdr-app/data/devlog && touch ~/.config/herdr-app/data/devlog/on (or HERDR_QUEST_LOG=1), then reload.\n`);
+    }
+    lines.forEach(show);
+    if (follow) {
+      followQuestLog(defaultAppHome(), { swarmId }, (ls) => ls.forEach(show));
+      await new Promise(() => {});
+    }
     return 0;
   }
   if (cmd === 'studio') {
