@@ -27,6 +27,7 @@ Every `./install.sh <mod>` installs into your Herdr home (`~/.config/herdr-app` 
 | [atelier](atelier/README.md) | Live design canvases (`.dc.html` boards) in the side panel: pan and zoom, pinned agent comments, Play prototype mode, variants, and MCP tools so agents edit while you watch. |
 | [prs](prs/README.md) | GitHub pull requests scoped per chat or tab session: link PRs across repos, inspect checks, review threads, linked issues, and files, send blockers straight to chat, plus the `herdr-prs` CLI/MCP server. |
 | [sessions-sidebar](sessions-sidebar/README.md) | Full-height sessions sidebar for Herdr: live status and swarm trees, pinned folders, cross-provider search, hidden subsessions by default, and 1-click resume for Antigravity, Claude Code, Codex, and Pi via `herdr-sessions`. |
+| [quest-pill](quest-pill/README.md) | Floating pill at the top centre of the chat window showing the quest (swarm) running for the focused chat: progress per plan step, a steps list, and **Complete quest** when the plan is done. Needs the `swarm` mod. |
 | [handoff](handoff/README.md) | Hand off a Claude Code, Codex, or Antigravity session to another agent tab, a fresh `herdr-chat` tab, or the clipboard, and spawn isolated `hc` co-workers (`reviewer`, `worktree`, or `split`). |
 | [herdr-chat](herdr-chat/README.md) | Vendored native chat UI (`./install.sh chat`) for Pi, Claude Code, Codex, Antigravity, omp, and Devin with unified composer controls, Folder/Worktree/Branch strip, and direct panel staging. |
 
@@ -100,6 +101,7 @@ Options: `./install.sh [--connect-agents|--no-connect] <mod> [--home DIR]`
 - **`atelier`**: Installs the Atelier mod, builds `herdr-atelier`, and installs the `atelier` CLI / MCP server.
 - **`prs`**: Installs the `prs` mod plus the `herdr-prs` CLI and MCP server (`<home>/bin/herdr-prs`).
 - **`sessions-sidebar`**: Installs the `sessions-sidebar` mod and `herdr-sessions` CLI/indexer (`<home>/bin/herdr-sessions`), and activates it in **Herdr + mods**.
+- **`quest-pill`**: Installs the `quest-pill` mod and adds its floating block to the chat tab block of **Herdr + mods** and your panel layouts (idempotent; remove with `node quest-pill/install-layout.mjs <home> --remove`).
 - **`handoff`**: Installs the `handoff` mod, `herdr-handoff` CLI, `setup-agents.mjs`, and co-worker templates.
 - **`chat`**: Runs the vendored `herdr-chat/install.sh` against your Herdr home.
 - **`panel`**: Installs or updates only the shared side panel mods and the session-targeted `<home>/bin/herdr-panel` CLI.

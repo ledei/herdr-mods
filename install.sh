@@ -7,6 +7,14 @@ usage() { echo "usage: ./install.sh [--connect-agents|--no-connect] <mod> [--hom
 fail() { echo "install.sh: $*" >&2; exit 1; }
 sh_quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
+# The quest pill floats over the chat tab block of your layouts. The panel step rebuilds "Herdr + mods" from Herdr's own
+# main, so the pill is added after every panel run once quest-pill is installed.
+quest_pill_layout() {
+  [ -f "$home/mods/quest-pill/mod.json" ] && [ -f "$repo/quest-pill/install-layout.mjs" ] || return 0
+  if command -v node >/dev/null 2>&1; then node "$repo/quest-pill/install-layout.mjs" "$home"
+  else echo "Node not found: add the quest-pill floating block to your layout yourself (see quest-pill/README.md)."; fi
+}
+
 name=""
 home="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
 connect=""
@@ -149,6 +157,7 @@ if [ "$name" = panel ]; then
       "$node" "$src/layout.mjs" "$home" "$repo"
     fi
   else echo "Node not found: add the keys in $src/keys.json to $home/keys.json, and the panel to your layout, yourself (see README.md)."; fi
+  quest_pill_layout
   echo "Done. Restart Herdr (or reload its mods). Your mods open in your layout's side panel (see README.md, One side panel)."
   exit 0
 fi
@@ -311,3 +320,4 @@ if [ "$name" = sessions-sidebar ]; then
 else
   "$repo/install.sh" panel --home "$home"
 fi
+quest_pill_layout
