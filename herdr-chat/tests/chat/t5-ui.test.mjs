@@ -353,6 +353,7 @@ const { Store } = await import("../../herdr-app/mods/chat/store.js");
 const { default: HerdrChat, detectMissingTools, normalizeProviderArg, retireOlderViews } = await import("../../herdr-app/mods/chat/main.js");
 const { MENTION_ROWS, attachmentMentionItems, hcMentionItems, isMentionDeck, mentionBadge, menuView, slashItems, wheel } = await import("../../herdr-app/mods/chat/menus.js");
 const { Connection } = await import("../../herdr-app/mods/chat/connection.js");
+const { PinCard } = await import("../../herdr-app/mods/chat/pins.js");
 const { PANES_KEY, STAGE_KEY } = await import("../../herdr-app/mods/chat/stage.js");
 const { MAIN_DRAFT_PREFIX, SIDE_ALIVE_PREFIX, SIDE_INBOX_PREFIX, SIDE_SEED_PREFIX, buildClientBtwPrompt, buildSideChatSeed, clientBtwArgs, formatClientBtwCard } = await import("../../herdr-app/mods/chat/btw.js");
 const { callChipParts, callChipProgress, compactToolArgs, formatCallTime, formatThinkTime, item: cardItem, parseUserAnnotations, row: cardRow, splitGroupSummary, thinking, thoughtSteps, tool } = await import("../../herdr-app/mods/chat/cards.js");
@@ -381,6 +382,7 @@ function makeView(provider = "claude") {
   v.store.state.providerName = { pi: "Pi", claude: "Claude Code", codex: "Codex", agy: "Antigravity" }[provider] ?? provider;
   v.lastProvider = provider;
   v.composer = new Composer(makeCx(), { placeholder: `Message ${v.providerName()}…` });
+  v.pinCard = new PinCard(v);
   v.debug = { mark() {}, trace() { return null; } };
   v.timeline = { toBottom() {}, trace() {}, view: () => makeElement(), rowsAt: () => 0, top: 0, viewH: 400, sticky: true, shown: 0 };
   v.dialog = { sync() {}, view: () => makeElement(), reveal() {} };

@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { appendFileSync, mkdirSync, rmSync } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { IS_WIN } from "./platform.ts";
 import { homedir } from "node:os";
 import { Chat } from "./chat.ts";
 import { Attachments } from "./attachments.ts";
@@ -68,7 +69,7 @@ async function serve(a: Args, extra: { hint?: string; warning?: string | null } 
   chatEnv.HERDR_CHAT_ID = chatId;
   chatEnv.HERDR_CHAT_STATE_DIR = stateDir;
   // …and by name: this checkout's or release's bin, after the person's own PATH (Windows has no sh shim: the tail names the entry).
-  if (process.platform !== "win32") chatEnv.PATH = [process.env.PATH, join(dirname(fileURLToPath(import.meta.url)), "..", "bin")].filter(Boolean).join(delimiter);
+  if (!IS_WIN) chatEnv.PATH = [process.env.PATH, join(dirname(fileURLToPath(import.meta.url)), "..", "bin")].filter(Boolean).join(delimiter);
   const terminalId = process.env.HC_TERMINAL_ID ?? null;
   const logDir = join(stateDir, "logs");
   mkdirSync(logDir, { recursive: true, mode: 0o700 });

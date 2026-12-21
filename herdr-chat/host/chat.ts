@@ -4,6 +4,7 @@
 import { mkdirSync, writeFileSync, rmSync, readFileSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { IS_WIN } from "./platform.ts";
 import { homedir } from "node:os";
 import { commandLines, execFileResolved, unwrapEnv } from "./process.ts";
 import { programName } from "./providers/tui.ts";
@@ -52,7 +53,7 @@ const STARTUP_TIMEOUT_MS = 45_000;
 const COMMAND_HINT_MS = 10_000;
 /** `herdr-chat pin` as the agent runs it: this checkout's or release's bin, by its full path (Windows: the host's entry). */
 const HOST_DIR = dirname(fileURLToPath(import.meta.url));
-const PIN_COMMAND = process.platform === "win32"
+const PIN_COMMAND = IS_WIN
   ? `"${process.execPath}" "${join(HOST_DIR, existsSync(join(HOST_DIR, "main.js")) ? "main.js" : "main.ts")}"`
   : join(HOST_DIR, "..", "bin", "herdr-chat");
 // A chat host's own command line (bin/herdr-chat-host or its .mjs, or host/main.ts/.js run by node): not a TUI.
@@ -402,7 +403,9 @@ export class Chat {
     const old = this.timeline;
     this.timeline = t;
     this.pinsSentRev = null;
-    if (this.pins?.relink((p) => this.pinTarget(p))) this.state.pins = this.pins.view();
+    if (this.pins?.relink((p) => this.pinTarget(p))) {
+      this.state.pins = this.pins.view(); // goes out with the snapshot below
+    }
     Object.assign(this.state, state);
     t.dirty.clear();
     t.planChanged = false;
@@ -860,8 +863,9 @@ export class Chat {
   private publishQueue(): void {
     const ev = this.agentQueue;
     // A queued text in an `hc send` envelope (one the agent queued itself) shows without it, its sender in `…From`.
-    const steeringEnv = ev.steering.map((x) => parseHcEnvelope(x));
-    const followUpEnv = [...ev.followUp, ...this.held.map((h) => h.text)].map((x) => parseHcEnvelope(x));
+    // Nor with the poster tail the host added.
+    const steeringEnv = ev.steering.map((x) => parseHcEnvelope(this.untail(x)));
+    const followUpEnv = [...ev.followUp, ...this.held.map((h) => h.text)].map((x) => parseHcEnvelope(this.untail(x)));
     const steering = steeringEnv.map((e) => e.text);
     const followUp = followUpEnv.map((e) => e.text);
     if (!steering.length && !followUp.length) {
@@ -910,6 +914,9 @@ export class Chat {
 
   /** Unsent text goes back to the person's composer (`editorText`), after any not yet acknowledged. */
   private returnToComposer(texts: string[]): void {
+    // A queued message that carried the poster tail never reached the agent: send it again next time.
+    if (this.pins && texts.some((t) => t !== this.untail(t))) this.pinsSentRev = null;
+    texts = texts.map((t) => this.untail(t));
     this.set({ editorText: [this.state.editorText, ...texts].filter(Boolean).join("\n\n") });
   }
 
@@ -1309,7 +1316,11 @@ export class Chat {
         }
       }, COMMAND_HINT_MS);
     }
+    // The poster and pins ride after the message when they changed since the agent last had them (never for a slash command).
+    const tail = isCommand ? null : this.pinTail();
+    const withTail = (t: string) => (tail ? `${t}${t ? "\n\n" : ""}${tail}` : t);
     const undo = () => {
+      if (tail) this.pinsSentRev = null; // not delivered: the next prompt carries it
       this.unconfirmed.delete(id);
       if (sent.item && this.timeline.remove(sent.item)) this.schedule();
       if (counted && this.expectRun > 0 && !this.runActive) {
@@ -1320,9 +1331,6 @@ export class Chat {
         }
       }
     };
-    // The poster and pins ride after the message when they changed since the agent last had them (never for a slash command).
-    const tail = isCommand ? null : this.pinTail();
-    const withTail = (t: string) => (tail ? `${t}${t ? "\n\n" : ""}${tail}` : t);
     const reply = agent.prompt({ id, text: withTail(message), ...(lead ? { lead: { ...lead, rest: withTail(lead.rest) } } : {}), images, mode, busy: working }).then((d) => {
       if (isCommand) this.clearCommandHint();
       if (d.disposition === "aborted") {
@@ -1459,7 +1467,10 @@ export class Chat {
     this.pendingSendNow = null;
     const held = this.held.map((h) => h.text);
     this.held = [];
-    const restored = [...(await this.adapter.clearQueue()), ...urgent, ...held];
+    const queued = [...(await this.adapter.clearQueue()), ...urgent, ...held];
+    // They go back to the composer without the poster tail; one that carried it never reached the agent.
+    const restored = queued.map((t) => this.untail(t));
+    if (restored.some((t, i) => t !== queued[i])) this.pinsSentRev = null;
     // The queue is gone (its texts go back to the composer): none of it will be echoed.
     for (const [id, p] of this.unconfirmed) if (p.source === "queued") this.unconfirmed.delete(id);
     this.agentQueue = NO_QUEUE;
@@ -1789,6 +1800,7 @@ export class Chat {
       }
 
       this.adapter = nextAdapter;
+      this.pinsSentRev = null; // a new agent: it gets the poster with its first prompt
       this.sessionId = null;
       this.agentCommands = [];
       this.catalog = new SessionCatalog(nextAdapter.sessions, this.opts.cwd, () => this.state.sessionFile);
@@ -2129,6 +2141,11 @@ export class Chat {
 
   // ---------------------------------------------------------------- pins (pins.ts)
 
+  /** A text without this chat's poster tail. */
+  private untail(text: string): string {
+    return stripPosterTail(text, this.pins?.key ?? null);
+  }
+
   private requirePins(): PinBoard {
     if (!this.pins) throw new Error("This chat keeps no pins (no state dir)");
     return this.pins;
@@ -2187,11 +2204,10 @@ export class Chat {
     return this.pinsChanged();
   }
 
-  /** A pin's message in this timeline: its id while that's here, else the latest message with its text. */
-  private pinTarget(p: { text: string; item?: string }): string | undefined {
+  /** A pin's message in a new timeline, by its text (ids are minted per host: an old one may name another message). */
+  private pinTarget(p: { text: string }): string | undefined {
     const msgs = this.timeline.items.filter((i) => i.kind === "user" || i.kind === "assistant");
-    if (p.item && msgs.some((i) => i.id === p.item)) return p.item;
-    return msgs.findLast((i) => stripPosterTail((i as { text?: string }).text ?? "", this.pins?.key ?? null).trim() === p.text)?.id;
+    return msgs.findLast((i) => this.untail((i as { text?: string }).text ?? "").trim() === p.text)?.id;
   }
 
   /** The agent's own change is in its context: no tail for it (unless it still needs the whole poster). */

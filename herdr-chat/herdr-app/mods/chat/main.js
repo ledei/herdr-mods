@@ -4072,9 +4072,10 @@ export default class HerdrChat extends View {
       const notes = rows.filter((r) => r.kind === "item" && r.item.kind === "notice").slice(-3);
       // min_h(0) down to `bottom`, the rest flex_none: a dialog taller than the chat scrolls its list
       // here too (dialogs.js), and its Submit and the composer stay on screen.
-      return this.hud(root.child(v_flex().flex_1().min_h(0).justify_center().pb(40)
+      const emptyBox = v_flex().id("empty-box").relative().flex_1().min_h(0).justify_center().pb(40)
         .child(this.column(v_flex().min_h(0).gap(18).child(div().flex_none().child(emptyState(this, t))).child(bottom.min_h(0))
-          .when(notes.length > 0, (e) => e.child(v_flex().flex_none().gap(2).children(notes.map((r) => row(r, c)))))).min_h(0))));
+          .when(notes.length > 0, (e) => e.child(v_flex().flex_none().gap(2).children(notes.map((r) => row(r, c)))))).min_h(0));
+      return this.hud(root.child(this.pinBox(emptyBox, t, cx)));
     }
     const timelineRows = inlineQuestion ? rows.filter((r) => r.kind !== "activity") : inlineQuick ? [...rows] : rows;
     if (inlineQuestion) {
@@ -4103,16 +4104,10 @@ export default class HerdrChat extends View {
     return this.hud(root
       // min_h: a dialog card taller than the chat gives way first (its list scrolls), and the chat keeps
       // a few lines to read (#52).
-      .child(div().id("timeline-box").relative().flex_1().min_h(TIMELINE_MIN).flex().flex_col()
-        .on_size_change((sz, cx) => {
-          const k = this.timeline.scale();
-          const w = sz.width / k, h = sz.height / k;
-          if (Math.abs(w - this.pinCard.w) > 0.5 || Math.abs(h - this.pinCard.h) > 0.5) { this.pinCard.w = w; this.pinCard.h = h; cx.notify(); }
-        })
+      .child(this.pinBox(div().id("timeline-box").relative().flex_1().min_h(TIMELINE_MIN).flex().flex_col()
         .child(timeline)
         // Scrolled up: a band of background at the bottom edge, so ↓ Latest sits on it, never on text.
-        .when(!this.timeline.sticky, (e) => e.child(div().absolute().bottom(0).left(0).right(0).h(16).bg(alpha(t.background, 0.92))))
-        .children(this.pinCard.view(t, cx)))
+        .when(!this.timeline.sticky, (e) => e.child(div().absolute().bottom(0).left(0).right(0).h(16).bg(alpha(t.background, 0.92)))), t, cx))
       // ↓ Latest (or ↓ Question) sits on the timeline's bottom edge, over the gap above the composer, not the text.
       // pt: room between the last output and the composer (feedback row 5)
       // It shrinks to the chat's height when a dialog card is taller than that (many questions, long
@@ -4125,6 +4120,15 @@ export default class HerdrChat extends View {
             .hover((x) => x.bg(t.hover)).on_click((_e, cx) => this.control("latest", cx))
             .child(inlineQuestion ? icon("arrow-down", 12).text_color(t.accent ?? t.foreground) : icon("arrow-down", 12))
             .child(inlineQuestion ? "Question" : "Latest"))))));
+  }
+
+  // The box the Pinned tab and card sit in (pins.js): it reports its size; they go last, over its content.
+  pinBox(el, t, cx) {
+    return el.on_size_change((sz, cx) => {
+      const k = this.timeline.scale();
+      const w = sz.width / k, h = sz.height / k;
+      if (Math.abs(w - this.pinCard.w) > 0.5 || Math.abs(h - this.pinCard.h) > 0.5) { this.pinCard.w = w; this.pinCard.h = h; cx.notify(); }
+    }).children(this.pinCard.view(t, cx));
   }
 
   // The FPS HUD (debug/fps): on top of the chat, last child of the root.

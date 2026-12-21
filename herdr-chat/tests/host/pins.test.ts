@@ -225,3 +225,75 @@ test("host: pins survive a compact and a restart", async () => {
     await again.stop();
   }
 });
+
+// ---------------------------------------------------------------- every provider the chat draws
+
+import { mkdirSync } from "node:fs";
+import { startClaude } from "../fake-claude/host.ts";
+import { codexHost } from "../fake-codex/host.ts";
+
+/** A temp dir whose chat already has a poster (as after an earlier host). */
+function seeded(name: string): string {
+  const d = realpathSync(mkdtempSync(join(tmpdir(), `pich-${name}-`)));
+  mkdirSync(join(d, "state", "pins"), { recursive: true });
+  new PinBoard(join(d, "state", "pins", "c-test.json")).write("you", "## Goal\nShip the gate", 0);
+  return d;
+}
+
+test("claude: the agent gets the poster after the prompt, the bubble shows only the message, and the chat's env", async () => {
+  const h = await startClaude({ name: "pins-claude", dir: seeded("pins-claude") });
+  try {
+    const c = h.client;
+    await c.waitFor(idle, 10_000);
+    await c.req("send", { text: "hello" });
+    await c.waitFor((x) => idle(x) && x.items.some((i: any) => i.kind === "assistant"), 10_000);
+    const sent = h.inputs().filter((r) => r.type === "user").map((r) => JSON.stringify(r.message.content));
+    assert.match(sent[0]!, /^"hello\\n\\n<chat-poster rev=\\"1\\" key=\\"[0-9a-f]{16}\\">[\s\S]*Ship the gate[\s\S]*<\/chat-poster>"$/);
+    assert.deepEqual(userTexts(h), ["hello"], "the echo's tail never shows");
+    const start = h.inputs().find((r) => r.type === "_start");
+    assert.equal(start.env.HERDR_CHAT_ID, "c-test");
+    assert.match(start.env.PATH, /herdr-chat\/bin$/, "herdr-chat pin by name, after the person's PATH");
+  } finally {
+    await h.stop();
+  }
+});
+
+test("codex: the agent gets the poster after the prompt, the bubble shows only the message, and the chat's id", async () => {
+  const h = await codexHost({ name: "pins-codex", dir: seeded("pins-codex") });
+  try {
+    const c = h.client;
+    await c.waitFor(idle, 10_000);
+    await c.req("send", { text: "hello" });
+    await c.waitFor((x) => idle(x) && x.items.some((i: any) => i.kind === "assistant"), 10_000);
+    const turn = h.requests("turn/start")[0];
+    const text = turn.params.input.filter((i: any) => i.type === "text").map((i: any) => i.text).join("\n");
+    assert.match(text, /^hello\n\n<chat-poster rev="1" key="[0-9a-f]{16}">[\s\S]*Ship the gate[\s\S]*<\/chat-poster>/);
+    assert.deepEqual(userTexts(h), ["hello"]);
+    const start = h.codexMessages().find((r) => r._start);
+    assert.equal(start.env.HERDR_CHAT_ID, "c-test");
+  } finally {
+    await h.stop();
+  }
+});
+
+test("host: a queued message never shows the tail, nor gives it back to the composer, and the agent gets it next time", async () => {
+  const h = await startHost({ name: "pins-queue", scenario: "long-stream.json", speed: 1 });
+  try {
+    const c = h.client;
+    await c.waitFor(idle, 10_000);
+    await c.req("send", { text: "go" });
+    await c.waitFor((x) => x.state.phase === "working", 5000);
+    await c.req("pin_poster", { text: "## Goal\nShip the gate", rev: 0 });
+    await c.req("send", { text: "steer me", mode: "followUp" });
+    await c.waitFor((x) => [...x.state.queue.steering, ...x.state.queue.followUp].length === 1, 5000, "queued");
+    assert.deepEqual([...c.state.queue.steering, ...c.state.queue.followUp], ["steer me"]);
+    const { restored } = await c.req("abort");
+    assert.deepEqual(restored, ["steer me"], "back to the composer as typed");
+    await c.waitFor(idle, 10_000);
+    await c.req("send", { text: "again" });
+    await c.waitFor(() => prompts(h).some((p) => p.startsWith("again")), 5000);
+    assert.match(prompts(h).find((p) => p.startsWith("again"))!, /Ship the gate/, "the undelivered tail goes with the next prompt");
+  } finally {
+    await h.stop();
+  }
+});

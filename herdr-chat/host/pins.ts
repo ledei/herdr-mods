@@ -163,6 +163,8 @@ export class PinBoard {
     try {
       if (existsSync(file)) this.s = { ...empty(), ...(JSON.parse(readFileSync(file, "utf8")) as Partial<Stored>) };
     } catch {}
+    // Edits that waited when the last host stopped: nobody is typing now.
+    if (this.s.pending.length) this.drain();
   }
 
   /** The key of this chat's tails. */
@@ -276,15 +278,15 @@ export class PinBoard {
     return true;
   }
 
-  /** A pin's message in this timeline, for the mod's scroll (ids change on restart). */
+  /** Each pin's message in a new timeline, for the mod's scroll and its Pin button; none found: no id. */
   relink(find: (p: Pin) => string | undefined): boolean {
     let moved = false;
     for (const p of this.s.pins) {
       const id = find(p);
-      if (id && id !== p.item) {
-        p.item = id;
-        moved = true;
-      }
+      if (id === p.item) continue;
+      if (id) p.item = id;
+      else delete p.item;
+      moved = true;
     }
     return moved;
   }

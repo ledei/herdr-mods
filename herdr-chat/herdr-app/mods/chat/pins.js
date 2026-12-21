@@ -83,6 +83,8 @@ export class PinCard {
     this.base = this.pins.rev;
     this.sent = this.pins.poster;
     this.ta.on("change", (_e, cx) => {
+      if (this.syncing) return; // the host's merged text, set below: not the person's edit
+      this.v.markTyping?.();
       this.dirty = true;
       this.save(cx);
     });
@@ -96,17 +98,15 @@ export class PinCard {
     this.saving = true;
     cx.spawn(async (cx) => {
       try {
-        while (this.ta && this.dirty) {
+        // After Done the editor is gone: its last text (`final`) still goes.
+        while (this.dirty) {
           this.dirty = false;
-          const text = this.ta.value();
+          const text = this.ta ? this.ta.value() : this.final;
           const r = await this.v.req("pin_poster", { text, rev: this.base }, cx);
           this.base = r.rev;
           this.sent = text;
           // The host merged a line in (the agent's, after you paused): show it, unless you typed since.
-          if (this.ta && r.poster !== text && !this.dirty && this.ta.value() === text) {
-            this.ta.set_value(r.poster);
-            this.sent = r.poster;
-          }
+          if (this.ta && r.poster !== text && !this.dirty && this.ta.value() === text) this.setEditor(r.poster);
           await cx.sleep(SAVE_MS);
         }
       } catch (e) {
@@ -118,14 +118,25 @@ export class PinCard {
     });
   }
 
+  setEditor(text) {
+    this.syncing = true;
+    try {
+      this.ta.set_value(text);
+    } finally {
+      this.syncing = false;
+    }
+    this.sent = text;
+  }
+
   done(cx) {
     if (!this.ta) return;
-    if (this.ta.value() !== this.sent) {
+    const ta = this.ta;
+    this.final = ta.value();
+    this.ta = null;
+    if (this.final !== this.sent) {
       this.dirty = true;
       this.save(cx);
     }
-    const ta = this.ta;
-    this.ta = null;
     ta.blur();
     cx.spawn(async (cx) => {
       while (this.saving) await cx.sleep(20);
@@ -139,9 +150,8 @@ export class PinCard {
     const p = this.pins;
     if (!this.ta || !p || p.rev === this.base || this.saving || this.dirty) return;
     if (this.ta.value() !== this.sent) return;
-    this.ta.set_value(p.poster);
+    this.setEditor(p.poster);
     this.base = p.rev;
-    this.sent = p.poster;
   }
 
   // The hover bar's Pin: pins the message, or unpins it when it is pinned.
