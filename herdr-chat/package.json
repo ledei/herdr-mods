@@ -29,7 +29,8 @@
   },
   "bin": {
     "herdr-chat-host": "bin/herdr-chat-host",
-    "herdr-chat-subagent": "bin/herdr-chat-subagent"
+    "herdr-chat-subagent": "bin/herdr-chat-subagent",
+    "herdr-chat": "bin/herdr-chat"
   },
   "files": [
     "bin/",

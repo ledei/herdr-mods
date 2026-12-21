@@ -2,7 +2,9 @@
 // herdr-chat-host: serve | run | tui-session | inspect | send | op | build
 import { randomBytes } from "node:crypto";
 import { appendFileSync, mkdirSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { IS_WIN } from "./platform.ts";
 import { homedir } from "node:os";
 import { Chat } from "./chat.ts";
 import { Attachments } from "./attachments.ts";
@@ -21,6 +23,8 @@ import { appHomeOf, labelSelf, newChatId, planSubagent } from "./subagent.ts";
 import { readChatConfig } from "./settings.ts";
 import { PaneWatch } from "./panewatch.ts";
 import { hostBuild } from "./build.ts";
+import { chatEnv } from "./providers/env.ts";
+import { pinCli, PIN_USAGE } from "./pincli.ts";
 
 const USAGE = `herdr-chat-host serve   --chat <id> --cwd <dir> --state-dir <dir> [--provider pi] [--session <file>] [--after-pid <pid> [--model <provider/id>] [--thinking <level>]] [--app-home <dir>] [--<provider> <cmd>] [-- <agent args>]
   (--app-home: the Herdr app's home, whose app it asks to close its hidden pane once its chat's pane is gone; default $HERDR_APP_HOME, else ~/.config/herdr-app)
@@ -37,6 +41,7 @@ herdr-chat-host inspect --chat <id> --state-dir <dir> [--wait 'phase=idle,items>
   (inspect/send/op wait up to --timeout seconds, default 10 s for connecting and 30 s for --wait, for a starting host)
 herdr-chat-host send    --chat <id> --state-dir <dir> [--mode auto|steer|followUp] [--image <path>]... <text>
 herdr-chat-host op      --chat <id> --state-dir <dir> <op> ['<json args>']
+herdr-chat-host pin [read|write|append|message|unpin|json|help] (also \`herdr-chat pin\`; the chat from $HERDR_CHAT_ID and $HERDR_CHAT_STATE_DIR, or --chat and --state-dir)
 herdr-chat-host build
   (this host's {version, build} as JSON: the install records it, so a chat can tell a host older than the install)`;
 
@@ -59,6 +64,12 @@ async function serve(a: Args, extra: { hint?: string; warning?: string | null } 
   const stateDir = resolve(a.flags.get("state-dir")?.[0] ?? defaultStateDir());
   const sessionArg = a.flags.get("session")?.[0];
   const session = sessionArg ? resolve(sessionArg) : null;
+  // The agent's `herdr-chat pin` finds its chat by these (pincli.ts).
+  // Only the agent's environment (providers/env.ts), not the host's: its ambient hooks run as before.
+  chatEnv.HERDR_CHAT_ID = chatId;
+  chatEnv.HERDR_CHAT_STATE_DIR = stateDir;
+  // …and by name: this checkout's or release's bin, after the person's own PATH (Windows has no sh shim: the tail names the entry).
+  if (!IS_WIN) chatEnv.PATH = [process.env.PATH, join(dirname(fileURLToPath(import.meta.url)), "..", "bin")].filter(Boolean).join(delimiter);
   const terminalId = process.env.HC_TERMINAL_ID ?? null;
   const logDir = join(stateDir, "logs");
   mkdirSync(logDir, { recursive: true, mode: 0o700 });
@@ -341,6 +352,15 @@ async function main(): Promise<void> {
         const data = await c.req("send", { text, mode: a.flags.get("mode")?.[0] ?? "auto", images: a.flags.get("image") ?? [] });
         process.stdout.write(JSON.stringify(data) + "\n");
       });
+    case "pin": {
+      if (!a.flags.has("chat") && process.env.HERDR_CHAT_ID) a.flags.set("chat", [process.env.HERDR_CHAT_ID]);
+      if (!a.flags.has("state-dir") && process.env.HERDR_CHAT_STATE_DIR) a.flags.set("state-dir", [process.env.HERDR_CHAT_STATE_DIR]);
+      if (a.rest[0] === "help" || a.flags.has("help")) return void process.stdout.write(PIN_USAGE + "\n");
+      if (!a.flags.has("chat")) die("pin works inside a herdr-chat chat (no $HERDR_CHAT_ID): or pass --chat and --state-dir");
+      return withClient(a, async (c) => {
+        process.stdout.write((await pinCli(a, (op, args) => c.req(op, args))) + "\n");
+      });
+    }
     case "op":
       return withClient(a, async (c) => {
         const [op, json] = a.rest;

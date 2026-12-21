@@ -2,7 +2,9 @@
 // events into ChatState + Items, runs ops. Provider-neutral: it sees the agent
 // only through host/providers/types.ts.
 import { mkdirSync, writeFileSync, rmSync, readFileSync, existsSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { IS_WIN } from "./platform.ts";
 import { homedir } from "node:os";
 import { commandLines, execFileResolved, unwrapEnv } from "./process.ts";
 import { programName } from "./providers/tui.ts";
@@ -34,6 +36,8 @@ import { createAdapter, PROVIDERS, providerNames } from "./providers/index.ts";
 import { prepareCheckpoint, readAgySwarmState } from "./checkpoint.ts";
 import { buildBtwPrompt, formatBtwCard, runBtwQuery, type BtwQueryRequest } from "./btw.ts";
 import { recordSegmentSwitch } from "./segments.ts";
+import { PinBoard, posterTail, stripPosterTail, TYPING_MS } from "./pins.ts";
+import type { PinView, Who } from "./pins.ts";
 import type { SegmentRecord } from "./segments.ts";
 import type {
   ProviderAdapter, AdapterHost, NormalizedEvent, EventOf, Capabilities, Ask, AskAnswer, ModelInfo, PermissionChoice, Question, AgentModel, ForkPoint, UsageLimit, RateLimitInfo,
@@ -47,6 +51,11 @@ const SEND_REPLY_WAIT_MS = 1500;
 const STARTUP_DIALOG_HINT_MS = 10_000;
 const STARTUP_TIMEOUT_MS = 45_000;
 const COMMAND_HINT_MS = 10_000;
+/** `herdr-chat pin` as the agent runs it: this checkout's or release's bin, by its full path (Windows: the host's entry). */
+const HOST_DIR = dirname(fileURLToPath(import.meta.url));
+const PIN_COMMAND = IS_WIN
+  ? `"${process.execPath}" "${join(HOST_DIR, existsSync(join(HOST_DIR, "main.js")) ? "main.js" : "main.ts")}"`
+  : join(HOST_DIR, "..", "bin", "herdr-chat");
 // A chat host's own command line (bin/herdr-chat-host or its .mjs, or host/main.ts/.js run by node): not a TUI.
 const CHAT_HOST = /herdr-chat-(host|subagent)(\.mjs)?$|host[\\/]main\.[jt]s$/;
 
@@ -110,6 +119,8 @@ export type ChatState = {
    * that already shows the conversation (a restarted host) keeps it until this clears.
    */
   historyPending: boolean;
+  /** The Pinned poster and pinned messages (pins.ts); null: no state dir. */
+  pins: PinView | null;
 };
 
 const URGENT = new Set<keyof ChatState>(["phase", "dialog", "dialogsPending", "queue", "error", "editorText", "handoff", "conflict", "rateLimit"]);
@@ -248,10 +259,15 @@ export class Chat {
   private git: GitWatch;
   private catalog: SessionCatalog;
   private generation = 0;
+  private pins: PinBoard | null = null;
+  /** The pins rev the agent last got as a tail; null: it needs them again (a new host, session or compaction). */
+  private pinsSentRev: string | null = null;
+  private pinsDrain: ReturnType<typeof setTimeout> | null = null;
 
   constructor(opts: ChatOptions) {
     this.opts = opts;
     this.adapter = opts.adapter;
+    if (opts.stateDir) this.pins = new PinBoard(join(opts.stateDir, "pins", `${opts.chat}.json`));
     this.timeline = this.newTimeline();
     this.render = new Renderer(opts.imageDir ?? null, (id) => this.timeline.rawOutput.get(id), opts.log);
     this.files = new FileIndex(opts.cwd);
@@ -262,7 +278,7 @@ export class Chat {
       statuses: [], widgets: [], title: null, editorText: null, commands: [],
       provider: this.adapter.id, providerName: this.adapter.name, capabilities: structuredClone(this.adapter.capabilities), permissionMode: null,
       // Until start() knows the session: a client may connect before it runs (main.ts listens first).
-      handoff: null, conflict: null, git: null, historyPending: true,
+      handoff: null, conflict: null, git: null, historyPending: true, pins: this.pins?.view() ?? null,
     };
     this.state.commands = this.menu();
     this.git = new GitWatch(opts.cwd, (git) => this.set({ git }), opts.log);
@@ -289,6 +305,12 @@ export class Chat {
   }
 
   private newTimeline(): Timeline {
+    const t = this.makeTimeline();
+    t.posterKey = this.pins?.key ?? null;
+    return t;
+  }
+
+  private makeTimeline(): Timeline {
     const dir = this.opts.imageDir;
     if (!dir) return new Timeline(this.opts.cwd, null, this.adapter.tools);
     const EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg", "image/gif": "gif", "image/webp": "webp" };
@@ -380,6 +402,10 @@ export class Chat {
     this.flush();
     const old = this.timeline;
     this.timeline = t;
+    this.pinsSentRev = null;
+    if (this.pins?.relink((p) => this.pinTarget(p))) {
+      this.state.pins = this.pins.view(); // goes out with the snapshot below
+    }
     Object.assign(this.state, state);
     t.dirty.clear();
     t.planChanged = false;
@@ -837,8 +863,9 @@ export class Chat {
   private publishQueue(): void {
     const ev = this.agentQueue;
     // A queued text in an `hc send` envelope (one the agent queued itself) shows without it, its sender in `…From`.
-    const steeringEnv = ev.steering.map((x) => parseHcEnvelope(x));
-    const followUpEnv = [...ev.followUp, ...this.held.map((h) => h.text)].map((x) => parseHcEnvelope(x));
+    // Nor with the poster tail the host added.
+    const steeringEnv = ev.steering.map((x) => parseHcEnvelope(this.untail(x)));
+    const followUpEnv = [...ev.followUp, ...this.held.map((h) => h.text)].map((x) => parseHcEnvelope(this.untail(x)));
     const steering = steeringEnv.map((e) => e.text);
     const followUp = followUpEnv.map((e) => e.text);
     if (!steering.length && !followUp.length) {
@@ -887,6 +914,9 @@ export class Chat {
 
   /** Unsent text goes back to the person's composer (`editorText`), after any not yet acknowledged. */
   private returnToComposer(texts: string[]): void {
+    // A queued message that carried the poster tail never reached the agent: send it again next time.
+    if (this.pins && texts.some((t) => t !== this.untail(t))) this.pinsSentRev = null;
+    texts = texts.map((t) => this.untail(t));
     this.set({ editorText: [this.state.editorText, ...texts].filter(Boolean).join("\n\n") });
   }
 
@@ -915,6 +945,7 @@ export class Chat {
   }
 
   private onCompaction(ev: EventOf<"compaction">): void {
+    if (ev.phase !== "start") this.pinsSentRev = null;
     if (ev.phase === "start") {
       this.compactionNotice = this.timeline.addNotice("info", "compaction", ev.reason === "overflow" ? "Context overflow: compacting the conversation…" : "Compacting the conversation…").id;
       this.set({ phase: "compacting" });
@@ -1285,7 +1316,11 @@ export class Chat {
         }
       }, COMMAND_HINT_MS);
     }
+    // The poster and pins ride after the message when they changed since the agent last had them (never for a slash command).
+    const tail = isCommand ? null : this.pinTail();
+    const withTail = (t: string) => (tail ? `${t}${t ? "\n\n" : ""}${tail}` : t);
     const undo = () => {
+      if (tail) this.pinsSentRev = null; // not delivered: the next prompt carries it
       this.unconfirmed.delete(id);
       if (sent.item && this.timeline.remove(sent.item)) this.schedule();
       if (counted && this.expectRun > 0 && !this.runActive) {
@@ -1296,7 +1331,7 @@ export class Chat {
         }
       }
     };
-    const reply = agent.prompt({ id, text: message, ...(lead ? { lead } : {}), images, mode, busy: working }).then((d) => {
+    const reply = agent.prompt({ id, text: withTail(message), ...(lead ? { lead: { ...lead, rest: withTail(lead.rest) } } : {}), images, mode, busy: working }).then((d) => {
       if (isCommand) this.clearCommandHint();
       if (d.disposition === "aborted") {
         undo();
@@ -1432,7 +1467,10 @@ export class Chat {
     this.pendingSendNow = null;
     const held = this.held.map((h) => h.text);
     this.held = [];
-    const restored = [...(await this.adapter.clearQueue()), ...urgent, ...held];
+    const queued = [...(await this.adapter.clearQueue()), ...urgent, ...held];
+    // They go back to the composer without the poster tail; one that carried it never reached the agent.
+    const restored = queued.map((t) => this.untail(t));
+    if (restored.some((t, i) => t !== queued[i])) this.pinsSentRev = null;
     // The queue is gone (its texts go back to the composer): none of it will be echoed.
     for (const [id, p] of this.unconfirmed) if (p.source === "queued") this.unconfirmed.delete(id);
     this.agentQueue = NO_QUEUE;
@@ -1762,6 +1800,7 @@ export class Chat {
       }
 
       this.adapter = nextAdapter;
+      this.pinsSentRev = null; // a new agent: it gets the poster with its first prompt
       this.sessionId = null;
       this.agentCommands = [];
       this.catalog = new SessionCatalog(nextAdapter.sessions, this.opts.cwd, () => this.state.sessionFile);
@@ -1850,7 +1889,7 @@ export class Chat {
 
   /** A message as the person would type it again: a skill as its `/command`. */
   private asTyped(text: string): string {
-    const s = this.withSkills(text);
+    const s = this.withSkills(stripPosterTail(text, this.pins?.key ?? null));
     return typedText(s.text, s.skills);
   }
 
@@ -2100,6 +2139,101 @@ export class Chat {
     this.schedule();
   }
 
+  // ---------------------------------------------------------------- pins (pins.ts)
+
+  /** A text without this chat's poster tail. */
+  private untail(text: string): string {
+    return stripPosterTail(text, this.pins?.key ?? null);
+  }
+
+  private requirePins(): PinBoard {
+    if (!this.pins) throw new Error("This chat keeps no pins (no state dir)");
+    return this.pins;
+  }
+
+  private pinsChanged(): PinView {
+    const v = this.requirePins().view();
+    this.set({ pins: v });
+    return v;
+  }
+
+  /** `as: "agent"` is `herdr-chat pin`; else the person, from the card. */
+  private static who(a: Rec): Who {
+    return a.as === "agent" ? "agent" : "you";
+  }
+
+  /** A write of the poster: `text` (the whole poster) or `append` (a line), from the buffer at `rev`. */
+  private pinPoster(a: Rec): PinView & { queued: boolean } {
+    const pins = this.requirePins();
+    const who = Chat.who(a);
+    const rev = Number.isInteger(a.rev) ? (a.rev as number) : pins.view().rev;
+    const text = typeof a.append === "string" ? `${pins.view().poster.replace(/\n+$/, "")}${pins.view().poster.trim() ? "\n" : ""}${a.append}` : a.text;
+    if (typeof text !== "string") throw new Error("pin_poster needs `text` (the whole poster) or `append` (a line)");
+    const r = pins.write(who, text, rev);
+    // The agent's own edit is in its context already; the person's goes with its next prompt.
+    if (who === "agent" && !r.waiting && pins.view().poster === text) this.agentKnowsPins();
+    if (who === "you" || r.waiting) this.scheduleDrain();
+    return { ...this.pinsChanged(), queued: r.waiting };
+  }
+
+  /** The agent's edits that waited land once the person stops typing. */
+  private scheduleDrain(): void {
+    if (this.pinsDrain) clearTimeout(this.pinsDrain);
+    this.pinsDrain = setTimeout(() => {
+      this.pinsDrain = null;
+      if (this.pins?.view().waiting && !this.pins.drain()) return this.scheduleDrain();
+      this.pinsChanged();
+    }, TYPING_MS + 50);
+    this.pinsDrain.unref?.();
+  }
+
+  /** Pin a message: `item` (a timeline id), else `text` (the latest message that has it), else `last` (the agent's last answer). */
+  private pinMessage(a: Rec): PinView {
+    const pins = this.requirePins();
+    const by = Chat.who(a);
+    const msgs = this.timeline.items.filter((i): i is Extract<Item, { kind: "user" | "assistant" }> => i.kind === "user" || i.kind === "assistant");
+    let it: (typeof msgs)[number] | undefined;
+    if (typeof a.item === "string" && a.item) it = msgs.find((i) => i.id === a.item);
+    else if (typeof a.text === "string" && a.text.trim()) it = msgs.findLast((i) => (i.text ?? "").includes(String(a.text).trim()));
+    else if (a.last === true) it = msgs.findLast((i) => i.kind === "assistant");
+    if (!it && !(typeof a.text === "string" && a.text.trim())) throw new Error("pin_message needs `item`, `text` or `last`: no such message");
+    const text = it ? (it.text ?? "").trim() : String(a.text).trim();
+    const author = !it ? (by === "agent" ? this.agent : "You") : it.kind === "user" ? (it.from ?? "You") : this.agent;
+    pins.pin({ text, author, by, ts: it?.ts ?? null, ...(it ? { item: it.id } : {}) });
+    if (by === "agent") this.agentKnowsPins();
+    return this.pinsChanged();
+  }
+
+  /** A pin's message in a new timeline, by its text (ids are minted per host: an old one may name another message). */
+  private pinTarget(p: { text: string }): string | undefined {
+    const msgs = this.timeline.items.filter((i) => i.kind === "user" || i.kind === "assistant");
+    return msgs.findLast((i) => this.untail((i as { text?: string }).text ?? "").trim() === p.text)?.id;
+  }
+
+  /** The agent's own change is in its context: no tail for it (unless it still needs the whole poster). */
+  private agentKnowsPins(): void {
+    if (this.pinsSentRev !== null) this.pinsSentRev = this.pinsKey();
+  }
+
+  private pinsKey(): string {
+    const v = this.pins!.view();
+    return `${v.rev}:${v.pins.map((p) => p.id).join(",")}`;
+  }
+
+  /**
+   * The tail for the next prompt, while the chat has a poster or a pin: once per host, session and
+   * compaction, and again after the person changed them. An empty card costs the agent nothing.
+   */
+  private pinTail(): string | null {
+    if (!this.pins) return null;
+    const v = this.pins.view();
+    if (!v.poster.trim() && !v.pins.length) return null;
+    const key = this.pinsKey();
+    if (key === this.pinsSentRev) return null;
+    this.pinsSentRev = key;
+    return posterTail(this.pins.view(), PIN_COMMAND, this.pins.key);
+  }
+
   /** The `op` dispatcher used by the server. */
   async op(name: string, a: Rec): Promise<unknown> {
     switch (name) {
@@ -2206,6 +2340,22 @@ export class Chat {
       case "set_theme":
         this.setTheme(a.colors, a.dark);
         return {};
+      case "pins":
+        return this.requirePins().view();
+      case "pin_poster":
+        return this.pinPoster(a);
+      case "pin_undo":
+        this.requirePins().undo();
+        return this.pinsChanged();
+      case "pin_seen":
+        this.requirePins().seen();
+        return this.pinsChanged();
+      case "pin_message":
+        return this.pinMessage(a);
+      case "pin_remove":
+        if (!this.requirePins().unpin(String(a.pin ?? ""))) throw new Error(`No pin ${String(a.pin ?? "")}`);
+        if (Chat.who(a) === "agent") this.agentKnowsPins();
+        return this.pinsChanged();
     }
     throw new Error(`Unknown op: ${name}`);
   }
