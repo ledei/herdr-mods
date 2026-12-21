@@ -96,6 +96,15 @@ test('secrets are redacted and long text is cut with the cut size noted', () => 
   assert.equal(redactSecrets('Bearer abcdefghijklmnopqrstuvwxyz'), 'Bearer [REDACTED]');
 });
 
+test('a secret that straddles the 1500-char cut is still redacted', () => {
+  const home = tmp();
+  flagOn(home);
+  const key = `-----BEGIN PRIVATE KEY-----\n${'MIIEvQIBADANBgkqhkiG9w0BAQEFAASC'.repeat(80)}\n-----END PRIVATE KEY-----`;
+  createQuestLog({ appHome: home }).log('post', { swarmId: 'q1', text: `${'a'.repeat(MAX_FIELD_CHARS - 20)}${key}` });
+  assert.ok(!lines(home)[0].includes('MIIEvQ'));
+  assert.equal(redactSecrets('x -----BEGIN RSA PRIVATE KEY-----\nMIIEvQabc'), 'x [REDACTED PRIVATE KEY]');
+});
+
 test('folder is 0700 and file 0600', () => {
   const home = tmp();
   flagOn(home);

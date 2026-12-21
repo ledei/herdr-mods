@@ -14,6 +14,7 @@ const FLAG_CACHE_MS = 2000;
 // Swarm installs as plain files with no herdr-chat next to it, so it cannot import that one.
 const SECRET_PATTERNS = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED PRIVATE KEY]'],
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g, '[REDACTED PRIVATE KEY]'], // unterminated block: redact to the end
   [/\bsk-ant-[A-Za-z0-9_-]{10,}/g, '[REDACTED]'],
   [/\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}/g, '[REDACTED]'],
   [/\bAIza[0-9A-Za-z_-]{30,}/g, '[REDACTED]'],
@@ -33,10 +34,11 @@ export function redactSecrets(text) {
   return out;
 }
 
-/** JSON.stringify replacer: cuts long strings to MAX_FIELD_CHARS and notes how much was cut. */
+/** JSON.stringify replacer: redacts each string first, then cuts it to MAX_FIELD_CHARS and notes the cut (a cut must not hide a secret from the redactor). */
 function clipValue(_k, v) {
-  if (typeof v === 'string' && v.length > MAX_FIELD_CHARS) return `${v.slice(0, MAX_FIELD_CHARS)}…[cut ${v.length - MAX_FIELD_CHARS} chars]`;
-  return v;
+  if (typeof v !== 'string') return v;
+  const r = redactSecrets(v);
+  return r.length > MAX_FIELD_CHARS ? `${r.slice(0, MAX_FIELD_CHARS)}…[cut ${r.length - MAX_FIELD_CHARS} chars]` : r;
 }
 
 export function questLogPath(appHome) {
