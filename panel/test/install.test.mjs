@@ -9,7 +9,7 @@ import { spawnSync } from "node:child_process";
 const REPO = path.resolve(import.meta.dirname, "..", "..");
 
 test("install.sh panel: libs beside the CLI, and the herdr-panel skill linked for Claude, Codex and Antigravity (agy is one folder deeper)", () => {
-  const h = fs.mkdtempSync(path.join(os.tmpdir(), "panel-install-"));
+  const h = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "panel-install-"))); // the CLI compares argv[1] with its real path
   const app = path.join(h, ".config", "herdr-app");
   for (const d of [".claude/skills", ".codex/skills", ".gemini/config/skills", ".config/herdr-app/layouts", ".config/herdr-app/mods"]) fs.mkdirSync(path.join(h, d), { recursive: true });
   const r = spawnSync("sh", [path.join(REPO, "install.sh"), "panel", "--home", app, "--no-connect"], { env: { ...process.env, HOME: h, HERDR_APP_HOME: app }, encoding: "utf8" });
