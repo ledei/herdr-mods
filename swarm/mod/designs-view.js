@@ -13,6 +13,12 @@ export function dayLabel(iso, now = new Date()) {
   return `${MONTHS[d.getMonth()]} ${d.getDate()}`;
 }
 
+/** Drops the snapshot of every design whose PNG is not among `names` (file names in the quest's designs/ folder), so the placeholder shows instead of a missing image. */
+export function withExistingSnapshots(list, names) {
+  const have = new Set(names);
+  return list.map((d) => (typeof d.snapshot === "string" && !have.has(d.snapshot.replace(/^designs\//, "")) ? { ...d, snapshot: null } : d));
+}
+
 export function pickerModel({ planName = "plan.md", planUpdated = "", designs = [], dir = "", selected = null, now = new Date() }) {
   const list = [...designs]
     .sort((a, b) => String(a.approvedAt).localeCompare(String(b.approvedAt)))

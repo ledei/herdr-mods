@@ -40,8 +40,15 @@ export function addDesign(dir, { canvas, board, title, png, now = new Date().toI
   const boardFile = path.join(root, `${name}.dc.html`);
   if (!fs.existsSync(boardFile)) throw new Error(`Board "${name}" does not exist in ${root}`);
   const sha = crypto.createHash('sha256').update(fs.readFileSync(boardFile)).digest('hex');
-  const slug = slugOf(name);
-  if (!slug) throw new Error(`board "${board}" is not a board name`);
+  const base = slugOf(name);
+  if (!base) throw new Error(`board "${board}" is not a board name`);
+  const before = readDesigns(dir);
+  const same = (d) => d.board === `${name}.dc.html` && d.canvas === root; // adding the same board again replaces it
+  const mine = before.find(same);
+  // "My Board" and "my-board" slug alike: another board never takes over an existing slug (-2, -3, ...).
+  const taken = new Set(before.filter((d) => !same(d)).map((d) => d.slug));
+  let slug = mine?.slug ?? base;
+  for (let n = 2; taken.has(slug); n++) slug = `${base}-${n}`;
   let source = null;
   if (png) {
     if (!fs.existsSync(png)) throw new Error(`png "${png}" does not exist`);
@@ -56,10 +63,18 @@ export function addDesign(dir, { canvas, board, title, png, now = new Date().toI
     fs.copyFileSync(source, path.join(dir, snapshot));
   }
   const entry = { slug, title: title || name, canvas: root, board: `${name}.dc.html`, sha, approvedAt: now, snapshot };
-  const all = readDesigns(dir).filter((d) => d.slug !== slug);
+  const all = before.filter((d) => !same(d));
   all.push(entry);
+  if (mine?.snapshot && mine.snapshot !== snapshot) removeSnapshot(dir, mine.snapshot); // a re-add without a png must not orphan the old one
   writeAtomic(file(dir), JSON.stringify(all, null, 2) + '\n');
   return entry;
+}
+
+/** Deletes designs/<file> only when it really is inside <dir>/designs (designs.json is plain text anyone can edit). */
+function removeSnapshot(dir, snapshot) {
+  const root = path.resolve(dir, 'designs');
+  const target = path.resolve(dir, snapshot);
+  if (target.startsWith(root + path.sep)) fs.rmSync(target, { force: true });
 }
 
 export function removeDesign(dir, slug) {
@@ -67,7 +82,7 @@ export function removeDesign(dir, slug) {
   const hit = all.find((d) => d.slug === slug);
   if (!hit) throw new Error(`No approved design "${slug}"`);
   writeAtomic(file(dir), JSON.stringify(all.filter((d) => d !== hit), null, 2) + '\n');
-  if (hit.snapshot) fs.rmSync(path.join(dir, hit.snapshot), { force: true });
+  if (typeof hit.snapshot === 'string') removeSnapshot(dir, hit.snapshot);
   return hit;
 }
 
@@ -76,6 +91,6 @@ export function designsBriefLines(designs, dir) {
   if (!designs?.length) return [];
   return [
     'Approved designs (build from these frozen snapshots, not from the live canvas):',
-    ...designs.map((d) => `   - ${d.title} (${d.board}): ${d.snapshot ? path.join(dir, d.snapshot) : 'no snapshot, open the board in the Plan tab'}`),
+    ...designs.map((d) => `   - ${d.title} (${d.board}): ${d.snapshot && fs.existsSync(path.join(dir, d.snapshot)) ? path.join(dir, d.snapshot) : 'no snapshot, open the board in the Plan tab'}`),
   ];
 }

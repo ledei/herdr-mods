@@ -5,41 +5,21 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { redactSecrets, redactReplacer } from './redact.mjs';
 
 export const MAX_LOG_BYTES = 5 * 1024 * 1024;
 export const MAX_FIELD_CHARS = 1500;
 const FLAG_CACHE_MS = 2000;
 
-// Copy of SECRET_PATTERNS in herdr-chat/host/checkpoint.ts (the worker handoff redactor).
-// Swarm installs as plain files with no herdr-chat next to it, so it cannot import that one.
-const SECRET_PATTERNS = [
-  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED PRIVATE KEY]'],
-  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g, '[REDACTED PRIVATE KEY]'], // unterminated block: redact to the end
-  [/\bsk-ant-[A-Za-z0-9_-]{10,}/g, '[REDACTED]'],
-  [/\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}/g, '[REDACTED]'],
-  [/\bAIza[0-9A-Za-z_-]{30,}/g, '[REDACTED]'],
-  [/\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{20,}/g, '[REDACTED]'],
-  [/\bxox[baprs]-[A-Za-z0-9-]{10,}/g, '[REDACTED]'],
-  [/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED]'],
-  [/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}/gi, '$1[REDACTED]'],
-  [/\b(Authorization["']?\s*[:=]\s*["']?(?:Bearer|Basic|Token|Digest|ApiKey)\s+)(?:[A-Za-z0-9_.-]+=(?:"[^"\r\n]*"|[^\s,\r\n]+)(?:\s*,\s*[A-Za-z0-9_.-]+=(?:"[^"\r\n]*"|[^\s,\r\n]+))*|[^\s"'`\r\n]{4,})/gi, '$1[REDACTED]'],
-  [/([a-z][a-z0-9+.-]*:\/\/)([^:\s/@"'`<>]+):([^@\s/"'`<>]+)@/gi, '$1$2:[REDACTED]@'],
-  [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, '[REDACTED JWT]'],
-  [/(["']?\b[A-Za-z0-9_-]*(?:api[_-]?key|secret(?:[_-][A-Za-z0-9_-]+)?|token|password|passwd|auth(?:_token)?)\b["']?\s*[:=]\s*["']?)([^\s"'`]{8,})/gi, '$1[REDACTED]'],
-];
-
-export function redactSecrets(text) {
-  let out = String(text ?? '');
-  for (const [re, rep] of SECRET_PATTERNS) out = out.replace(re, rep);
-  return out;
-}
+// Redaction lives in redact.mjs, a copy of devlog/redact.js (the same pure file the Quest panel mod uses; devlog/sync.mjs keeps them equal).
+export { redactSecrets };
 
 /** JSON.stringify replacer: redacts each string first, then cuts it to MAX_FIELD_CHARS and notes the cut (a cut must not hide a secret from the redactor). */
-function clipValue(_k, v) {
+const clipValue = redactReplacer((_k, v) => {
   if (typeof v !== 'string') return v;
-  const r = redactSecrets(v);
+  const r = v;
   return r.length > MAX_FIELD_CHARS ? `${r.slice(0, MAX_FIELD_CHARS)}…[cut ${r.length - MAX_FIELD_CHARS} chars]` : r;
-}
+});
 
 export function questLogPath(appHome) {
   return path.join(appHome, 'data', 'devlog', 'quest.log');
