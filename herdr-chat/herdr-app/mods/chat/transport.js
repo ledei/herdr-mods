@@ -50,11 +50,17 @@ async function wsLink(port) {
         throw e;
       }
     },
+    // false: Herdr refused the call (the window's mods hold all 1024 host tasks), the socket is still open; close again later.
     close() {
-      if (closed) return;
+      if (closed) return true;
+      try {
+        ws.close().catch(() => {});
+      } catch {
+        return false;
+      }
       closed = true;
       links.delete(link);
-      ws.close().catch(() => {});
+      return true;
     },
   };
   links.add(link);
@@ -100,6 +106,7 @@ async function legacyTcpLink(port) {
       try {
         sock.close();
       } catch {}
+      return true;
     },
   };
 }

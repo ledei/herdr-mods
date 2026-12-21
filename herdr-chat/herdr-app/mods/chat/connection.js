@@ -5,7 +5,7 @@ import { openLink } from "./transport.js";
 import { DEFAULT_PROVIDER, MOD, message } from "./util.js";
 
 // Dev log (devlog/README.md): off unless the flag file exists, buffered, one file for the whole mod. No timer here:
-// a chat runs once per open chat and the host allows 1024 tasks per mod.
+// a chat runs once per open chat, and the host allows 1024 tasks per window, shared by every mod in it.
 export const chatlog = devlog("herdr-chat");
 export const chatFlush = flushGate(chatlog);
 
@@ -109,6 +109,8 @@ export class Connection {
     this.status = "connecting"; // connecting | starting | connected | reconnecting | stopped | failed
     this.error = null;
     this.link = null;
+    this.unclosed = []; // links whose close Herdr refused (start's timer closes them)
+    this.looping = false;
     this.pending = new Map();
     this.nextId = 1;
     this.closed = false;
@@ -155,23 +157,12 @@ export class Connection {
   }
 
   start(cx) {
-    this.loopTask = cx.spawn(async (cx) => {
-      while (!this.closed) {
-        try {
-          await this.once(cx);
-        } catch (e) {
-          this.o.log?.(`connection: ${message(e)}`);
-          chatlog.error("connection loop", e);
-          chatFlush(cx);
-          if (!this.closed) this.set(this.connects ? "reconnecting" : "connecting", message(e), cx);
-        }
-        this.failPending("disconnected");
-        if (this.closed) return;
-        await cx.sleep(this.startingUp() ? 100 : BACKOFF[Math.min(this.attempt++, BACKOFF.length - 1)]);
-      }
-    });
-    // Requests nobody answered within their time: fail them, keep the loop.
-    this.timeoutTimer = cx.timer.every(1000, () => {
+    this.run(cx);
+    // Requests nobody answered within their time: fail them. And the loop's keeper: every mod of the
+    // window shares 1024 host tasks, and while they are all taken Herdr refuses a new one (a sleep, a
+    // socket's close) by throwing. The loop then ends; this timer, which holds its task already,
+    // closes what couldn't be closed and starts the loop again once a task is free.
+    this.timeoutTimer = cx.timer.every(1000, (cx) => {
       if (this.closed) return;
       const now = Date.now();
       for (const [id, p] of this.pending) {
@@ -180,7 +171,37 @@ export class Connection {
           p.reject(new Error(`${p.op}: no reply from the host`));
         }
       }
+      this.unclosed = this.unclosed.filter((link) => !link.close());
+      if (!this.looping) this.run(cx);
     });
+  }
+
+  run(cx) {
+    this.looping = true;
+    try {
+      this.loopTask = cx.spawn(async (cx) => {
+        try {
+          while (!this.closed) {
+            try {
+              await this.once(cx);
+            } catch (e) {
+              this.o.log?.(`connection: ${message(e)}`);
+              chatlog.error("connection loop", e);
+              chatFlush(cx);
+              if (!this.closed) this.set(this.connects ? "reconnecting" : "connecting", message(e), cx);
+            }
+            this.failPending("disconnected");
+            if (this.closed) return;
+            await cx.sleep(this.startingUp() ? 100 : BACKOFF[Math.min(this.attempt++, BACKOFF.length - 1)]);
+          }
+        } finally {
+          this.looping = false;
+        }
+      });
+    } catch (e) {
+      this.looping = false;
+      this.o.log?.(`connection: ${message(e)}`);
+    }
   }
 
   // First open of this chat, waiting for its tab or for the host just started to register: poll
@@ -250,7 +271,7 @@ export class Connection {
     } finally {
       chatlog("link closed", { chat: this.o.chat, closing: this.closed });
       this.link = null;
-      link.close();
+      if (!link.close()) this.unclosed.push(link);
       if (!this.closed) this.set("reconnecting", null, cx);
     }
   }
@@ -369,5 +390,7 @@ export class Connection {
     this.loopTask = null;
     this.failPending("closed");
     this.resync();
+    for (const link of this.unclosed) link.close();
+    this.unclosed = [];
   }
 }
