@@ -176,7 +176,7 @@ export function talkSpot(card, seat) {
  */
 export function startErrand(actors, from, to, text = "") {
   const a = actors.get(from);
-  if (!a || a.errand || a.street) return false;
+  if (!a || a.errand || a.street || a.say) return false;
   let listener = null;
   let spot = null;
   if (to === "all" && from === "coordinator") {
@@ -200,7 +200,7 @@ export function startErrand(actors, from, to, text = "") {
 /** No walk possible (or Reduce motion): the sender's bubble shows at its own desk for the talk time, no walk, no letter. */
 export function sayAtDesk(actors, from, to, text = "") {
   const a = actors.get(from);
-  if (!a || a.errand) return false;
+  if (!a || a.errand || a.say) return false;
   a.say = { label: to === "all" ? "@all" : `@${to}`, text, timer: ERRAND_TALK_SEC };
   return true;
 }
@@ -208,7 +208,7 @@ export function sayAtDesk(actors, from, to, text = "") {
 /** Whether an errand from `from` to `to` could start now: the sender is free and the receiver has a room to walk to. */
 export function errandBlocked(actors, from) {
   const a = actors.get(from);
-  return !a || Boolean(a.errand || a.street);
+  return !a || Boolean(a.errand || a.street || a.say);
 }
 
 /** Turn an agent toward the viewer (a click): it faces the camera for a moment unless it is walking. */

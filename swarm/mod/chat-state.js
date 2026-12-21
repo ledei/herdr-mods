@@ -43,12 +43,12 @@ export function mentionQuery(text) {
   const m = /(^|\s)@([a-z0-9_-]*)$/i.exec(String(text || ""));
   return m ? m[2].toLowerCase() : null;
 }
-/** Agents to offer for `@query`: @all first, then agents whose name starts with or contains the query. */
+/** Agents to offer for `@query` (as the design lists them: agents, then @all) whose name starts with or contains the query. */
 export function mentionOptions(query, nodes) {
   if (query == null) return [];
   const q = query.toLowerCase();
-  const rows = [{ name: "all", provider: "", label: "@all", sub: "wakes everyone" }];
-  for (const n of nodes) rows.push({ name: n.name, provider: n.providerMeta?.label || n.provider || "", label: `@${n.name}`, sub: n.providerMeta?.label || n.provider || "" });
+  const rows = nodes.map((n) => ({ name: n.name, provider: n.providerMeta?.label || n.provider || "", label: `@${n.name}`, sub: n.providerMeta?.label || n.provider || "" }));
+  rows.push({ name: "all", provider: "", label: "@all", sub: "wakes everyone" });
   return rows.filter((r) => !q || r.name.startsWith(q) || r.name.includes(q));
 }
 /** The box text with the unfinished `@query` removed (a picked chip replaces it). */

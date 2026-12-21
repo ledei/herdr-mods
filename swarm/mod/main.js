@@ -222,6 +222,7 @@ export default class SwarmStudio extends View {
       this.hallSnap = null;
       this.hallWarm = false;
       this.errandQueue = [];
+      this.chip = null; // a chip belongs to its quest
     }
     if (this.hallPending && this.hallPending.swarmId === swarmId) {
       mergeMemo(this.hallMemo, this.hallPending.data);
@@ -232,10 +233,12 @@ export default class SwarmStudio extends View {
       this.hallSnap = this.snapshot;
       this.hallRooms = assignRooms(st.allNodes, this.hallMemo, { boardEmpty: !this.snapshot?.selected?.posts?.length, stage: st.readOnly ? null : this.snapshot?.selected?.plan?.stage || null, awaitingApproval: st.awaitingApproval });
     }
-    const key = `${this.hallMemo.built.join(",")}|${Math.round(this.widthPt)}|${Math.round(this.heightPt || 0)}`;
+    // Chat folded away: the Hall takes the space (the stage may use about 70% of the panel instead of 42%).
+    const folded = this.chatFolded(swarmId);
+    const key = `${this.hallMemo.built.join(",")}|${Math.round(this.widthPt)}|${Math.round(this.heightPt || 0)}|${folded ? 1 : 0}`;
     if (key !== this.hallFitKey) {
       this.hallFitKey = key;
-      this.hallFit = fitStage(this.hallMemo.built, this.widthPt, this.heightPt);
+      this.hallFit = fitStage(this.hallMemo.built, this.widthPt, folded && this.heightPt ? this.heightPt * (0.7 / 0.42) : this.heightPt);
     }
     return { ...this.hallRooms, ...this.hallFit };
   }
@@ -309,7 +312,7 @@ export default class SwarmStudio extends View {
     if (st.empty) return WALK_IDLE_MS;
     const hall = this.hallState(st);
     this.queueErrands();
-    this.runErrands();
+    const started = this.runErrands();
     // The first step after a swarm (re)loads places everyone; agents that join later walk in from the street.
     const onJoin = (name) => { if (name !== "coordinator") this.summon = { name, at: this.hallClock }; };
     const moved = stepActors(this.actors, hall.placements, dt, { layout: hall.layout, walkIn: this.hallWarm, onJoin, instant: this.reduceMotion });
@@ -318,8 +321,10 @@ export default class SwarmStudio extends View {
     const summoning = Boolean(this.summon) && this.hallClock - this.summon.at < SUMMON_SEC;
     const ended = Boolean(this.summon) && !summoning;
     if (ended) this.summon = null;
-    if (moved || (summoning && !this.reduceMotion) || ended) cx.notify();
-    return moved || (summoning && !this.reduceMotion) ? WALK_MS : WALK_IDLE_MS;
+    if (moved || started || (summoning && !this.reduceMotion) || ended) cx.notify();
+    // A talk (bubble) is timed by this loop: keep the fast step while one is open or waiting.
+    const talking = this.errandQueue.length > 0 || [...this.actors.values()].some((x) => x.errand || x.say);
+    return moved || talking || (summoning && !this.reduceMotion) ? WALK_MS : WALK_IDLE_MS;
   }
 
   /** New board posts become walks: the author goes over to the one they @mentioned (or to the table for @all). */
@@ -342,16 +347,20 @@ export default class SwarmStudio extends View {
     if (this.errandQueue.length > 6) this.errandQueue.splice(0, this.errandQueue.length - 6);
   }
 
+  /** Starts the queued errands whose sender is free; returns true when one started (its bubble or walk needs a repaint). */
   runErrands() {
-    if (!this.errandQueue?.length) return;
+    if (!this.errandQueue?.length) return false;
     const now = Date.now();
+    let started = false;
     this.errandQueue = this.errandQueue.filter((e) => {
       if (now - e.at > 15000 || !this.actors.has(e.from)) return false;
-      // Reduce motion skips the walk: the bubble shows at the sender's desk, no letter.
-      if (!this.reduceMotion && errandBlocked(this.actors, e.from)) return true;
-      if (!this.reduceMotion && startErrand(this.actors, e.from, e.to, e.text)) return false;
-      return !sayAtDesk(this.actors, e.from, e.to, e.text); // no walk possible: the bubble at the desk
+      if (errandBlocked(this.actors, e.from)) return true; // one talk at a time per sender: this post waits its turn
+      // Reduce motion skips the walk: the bubble shows at the sender's desk, no letter. So does a walk that cannot happen.
+      if (this.reduceMotion || !startErrand(this.actors, e.from, e.to, e.text)) sayAtDesk(this.actors, e.from, e.to, e.text);
+      started = true;
+      return false;
     });
+    return started;
   }
 
   swarmBin() {
@@ -641,6 +650,11 @@ export default class SwarmStudio extends View {
     run("agent.focus", { terminal: member.terminal });
   }
 
+  /** Hidden and the fade is over: the list takes no space (it fades for 200 ms first). */
+  chatFolded(swarmId) {
+    return isHidden(this.chatBoxes, swarmId) && this.folding !== swarmId;
+  }
+
   snapshotNodes() {
     return buildStudioViewState(this.snapshot, this.uiOpts()).allNodes || [];
   }
@@ -653,6 +667,18 @@ export default class SwarmStudio extends View {
     this.composerInput.set_value(withoutMention(this.composerInput.value()));
     this.mentionQ = null;
     cx.notify();
+  }
+
+  /** Every filter change goes through here: the chip and the list go together (a different filter drops the chip). */
+  setFilter(name) {
+    this.filter = name;
+    this.focusedMember = name === "all" ? null : name;
+    if (this.chip && chipFilter(this.chip) !== name) this.chip = null;
+  }
+
+  /** The chip, unless its agent is not in this quest. */
+  liveChip(st) {
+    return this.chip === "all" || st.allNodes.some((n) => n.name === this.chip) ? this.chip : null;
   }
 
   clearChip(cx) {
@@ -696,7 +722,13 @@ export default class SwarmStudio extends View {
         mark = scrollMark(o.y, c.height, v.height, st.posts.length);
       } catch {}
       this.chatBoxes = hideChat(this.chatBoxes, st.swarmId, this.snapshot?.selected?.posts, mark);
+      if (!this.reduceMotion) {
+        // Fade out for 200 ms (native opacity transition), then give the space to the Hall: one timer, once.
+        this.folding = st.swarmId;
+        this.foldTask = cx.timer.after(220, (cx2) => { if (this.folding === st.swarmId) { this.folding = null; this.hallSnap = null; cx2.notify(); } });
+      }
     }
+    if (isHidden(this.chatBoxes, st.swarmId) === false) this.folding = null;
     this.saveChatBoxes();
     cx.notify();
   }
@@ -705,7 +737,7 @@ export default class SwarmStudio extends View {
     const raw = this.composerInput.value().trim();
     const st = buildStudioViewState(this.snapshot, this.uiOpts());
     if (!raw || st.empty || !st.canPost) return;
-    const text = postText(raw, this.chip);
+    const text = postText(raw, this.liveChip(st));
     this.composerInput.set_value("");
     if (st.readOnly) this.runSwarmArgs(["post-native", st.swarmId, text], "Post", cx);
     else this.runSwarmCall("swarm_post", { swarm_id: st.swarmId, from: "coordinator", text, as_person: true }, "Post", cx);
@@ -1180,7 +1212,7 @@ export default class SwarmStudio extends View {
       if (talk) {
         // The speech bubble: paper over the sender, "→ @receiver" and the start of the post, for the talk time.
         labelEls.push(h_flex().id(`say-${n.name}`).absolute().left(clampX(px(w.hx), 160)).top(px(r.y) - 34).w(160).justify_center()
-          .child(v_flex().max_w(160).px(6).py(3).gap(1).bg("#f6ead0").border_1().border_color(n.providerMeta.color).rounded(4)
+          .child(v_flex().max_w(160).px(6).py(3).gap(1).bg("#f6ead0").border_1().border_color(n.providerMeta.color)
             .child(h_flex().gap(4).items_center()
               .child(div().text_size(9.5).font_semibold().text_color("#3f2a1e").child(talk.label))
               .child(div().text_size(8).font_semibold().text_color(n.providerMeta.color).child(n.providerMeta.short)))
@@ -1199,9 +1231,9 @@ export default class SwarmStudio extends View {
         // A small letter pops over the receiver while the sender talks; it bobs on a native loop (still with Reduce motion, which never gets here).
         const top0 = px(r.y) - 6;
         labelEls.push(div().id(`letter-${n.name}`).absolute().left(px(r.x + r.w) - 2).top(top0).w(14).h(10).flex().items_center().justify_center()
-          .bg("#f6ead0").border_1().border_color("#6e4a2f").rounded(2).text_size(8).text_color("#6e4a2f")
+          .bg("#f6ead0").border_1().border_color("#6e4a2f")
           .when(!this.reduceMotion, (e) => e.loop("top", { from: top0, to: top0 - 3, period: 700 }))
-          .child("✉"));
+          .child(div().absolute().left(0).top(2).w_full().h(1).bg("#6e4a2f")));
       }
       labelEls.push(h_flex().absolute().left(clampX(px(w.hx), wrapW)).top(px(r.y + r.h) + 1).w(wrapW).justify_center()
         .when(n.status === "done", (el) => el.opacity(0.72))
@@ -1212,8 +1244,7 @@ export default class SwarmStudio extends View {
       clickEls.push(div().id(`bay-${n.name}`).absolute().left(px(r.x)).top(px(r.y)).w(px(r.w)).h(px(r.h)).cursor_pointer()
         .on_click((_e, cx) => {
           const again = this.focusedMember === n.name && this.filter === n.name;
-          this.focusedMember = n.name;
-          this.filter = n.name;
+          this.setFilter(n.name);
           this.confirmKill = null;
           lookAtViewer(this.actors, n.name);
           if (again && (n.terminal || n.conversationId)) this.openMemberChat(n, cx);
@@ -1356,9 +1387,7 @@ export default class SwarmStudio extends View {
     const sel = st.allNodes.find((n) => n.name === this.filter) || null;
     const close = (cx) => { this.agentMenuOpen = false; cx.notify(); };
     const pick = (name) => (cx) => {
-      this.filter = name;
-      this.focusedMember = name === "all" ? null : name;
-      if (this.chip && chipFilter(this.chip) !== name) this.chip = null; // the chip and the list go together
+      this.setFilter(name);
       this.confirmKill = null;
       close(cx);
     };
@@ -1397,7 +1426,7 @@ export default class SwarmStudio extends View {
       .child(h_flex().id("swarm-filter-bar").w_full().flex_none().px(10).py(8).gap(6).items_center().flex_wrap()
         .child(h_flex().id("swarm-actions-pill").h(28).rounded(8).border_1().border_color(p.border).bg(p.surface).items_center().overflow_hidden().children(segments))
         .child(div().flex_1())
-        .when(Boolean(this.chip) && this.chip !== "all", (el) => el.child(talkChip))
+        .when(Boolean(this.liveChip(st)) && this.chip !== "all", (el) => el.child(talkChip))
         .child(planChip));
 
     const f = this.filter !== "all" ? st.focused : null;
@@ -1610,7 +1639,7 @@ export default class SwarmStudio extends View {
                   const tc = tn?.providerMeta?.color || "#8fb4ff";
                   return div().id(`post-${post.seq}-to-${ti}`).px(6).py(1).rounded(5).cursor_pointer()
                     .bg(hexAlpha(tc, 0.16)).text_size(11).text_color(tc)
-                    .on_click((_e, cx) => { this.filter = t; this.focusedMember = t; cx.notify(); })
+                    .on_click((_e, cx) => { this.setFilter(t); cx.notify(); })
                     .child(`@${t}`);
                 })))))
             .child(div().text_size(13).text_color(hexAlpha(p.fg, 0.92)).child(body))
@@ -1630,13 +1659,15 @@ export default class SwarmStudio extends View {
         })
       : [div().w_full().py(24).flex().justify_center().text_size(12).text_color(p.muted).child("No board posts yet. Mention @worker below or spawn a bay.")];
 
-    // Hide chat folds the list away (200 ms ease-out, opacity and height) and the Hall takes the space; the list stays
-    // mounted so its scroll position is kept.
+    // Hide chat: the list fades out (200 ms ease-out, opacity only; the kit has no transform), then takes no space and the
+    // Hall grows into it. The list stays mounted so its scroll position is kept.
     const hidden = isHidden(this.chatBoxes, st.swarmId);
+    const folded = this.chatFolded(st.swarmId);
     return v_flex().id("swarm-board-feed").min_h(0).w_full()
-      .when(hidden, (el) => el.flex_none().h(0).opacity(0))
-      .when(!hidden, (el) => el.flex_1().opacity(1))
-      .when(!this.reduceMotion, (el) => el.transition("opacity", { duration: 200, easing: "ease-out" }).transition("height", { duration: 200, easing: "ease-out" }))
+      .when(folded, (el) => el.flex_none().h(0))
+      .when(!folded, (el) => el.flex_1())
+      .opacity(hidden ? 0 : 1)
+      .when(!this.reduceMotion, (el) => el.transition("opacity", { duration: 200, easing: "ease-out" }))
       .overflow_y_scrollbar().track_scroll(this.feedScroll)
       .children(items);
   }
@@ -1650,13 +1681,14 @@ export default class SwarmStudio extends View {
         ? image(`mods/swarm/assets/icons/${n.providerMeta.id}.svg`).size(14).flex_none()
         : svg("mods/swarm/swarm.svg").size(14).flex_none().text_color(p.muted);
     };
-    const chip = this.chip;
+    const chip = this.liveChip(st);
     const target = wakeTarget(chip);
     const tint = nodeOf(chip)?.providerMeta.color || p.accent;
     // Typing @ opens the agent list (name, provider, @all); a pick becomes the chip.
-    const options = this.mentionQ != null ? mentionOptions(this.mentionQ, st.workers) : [];
+    const options = this.mentionQ != null ? mentionOptions(this.mentionQ, st.allNodes) : [];
     const mentionList = options.length
       ? v_flex().id("mention-list").w_full().p(4).gap(1).rounded(10).bg(p.surface).border_1().border_color(p.border).shadow_lg()
+          .child(div().px(8).pt(4).pb(2).text_size(10.5).text_color(p.dim).child("Mention to send and filter"))
           .children(options.map((o) => h_flex().id(`mention-${o.name}`).w_full().h(28).px(8).gap(8).items_center().rounded(6).cursor_pointer()
             .text_size(12).text_color(p.muted).hover((h) => h.bg(p.raised).text_color(p.fg))
             .on_click((_e, cx) => this.pickChip(o.name, cx))
@@ -1681,7 +1713,9 @@ export default class SwarmStudio extends View {
       .child(hidden ? "Show chat" : "Hide chat")
       .when(hidden && unread > 0, (el) => el.child(div().h(16).px(6).flex().items_center().rounded_full().bg("#ef4444")
         .text_size(10).font_semibold().text_color("#ffffff").child(`${unread} new`)));
-    const preview = hidden ? previewOf(st.posts[st.posts.length - 1]) : null;
+    const newest = hidden ? st.posts[st.posts.length - 1] : null;
+    const preview = previewOf(newest);
+    const newestNode = newest ? nodeOf(newest.from) : null;
     const hasText = this.composerInput.value().trim().length > 0 && !this.busyAction;
     // Same anatomy as the chat's composer: rounded 20 card, input on top, one 34px footer row,
     // a 32px rounded-10 send button that turns solid once there is text.
@@ -1694,7 +1728,8 @@ export default class SwarmStudio extends View {
       .child(v_flex().w_full().gap(6)
         .children(mentionList ? [mentionList] : [])
         .children(preview ? [h_flex().id("chat-preview").w_full().h(22).px(10).gap(6).items_center().text_size(11.5)
-          .child(div().flex_none().font_semibold().text_color(p.muted).child(preview.head))
+          .children(newestNode ? [image(`mods/swarm/assets/icons/${newestNode.providerMeta.id}.svg`).size(13).flex_none()] : [])
+          .child(div().flex_none().font_semibold().text_color(newestNode?.providerMeta.color || p.muted).child(preview.head))
           .child(div().flex_1().min_w(0).truncate().text_color(p.dim).child(preview.text))
           .child(div().flex_none().text_size(10.5).text_color(p.dim).child(preview.age))] : [])
         .child(v_flex().w_full().rounded(20).px(10).pt(12).pb(10).gap(6).border_1().border_color(hexAlpha(p.border, 0.9)).bg(p.card).shadow_sm()

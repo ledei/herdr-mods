@@ -6,7 +6,7 @@ import {
   wakeTarget, chipFilter, postText, bubbleOf, letterTargets,
 } from "../mod/chat-state.js";
 import { filterBoardPosts } from "../mod/view-state.js";
-import { stepActors, startErrand, sayAtDesk, ERRAND_TALK_SEC } from "../mod/motion.js";
+import { stepActors, startErrand, sayAtDesk, errandBlocked, ERRAND_TALK_SEC } from "../mod/motion.js";
 import { layoutHall, slotOf } from "../mod/hall.js";
 
 const posts = (n) => Array.from({ length: n }, (_, i) => ({ seq: i + 1, from: i % 2 ? "ui" : "api", to: ["coordinator"], text: `post ${i + 1}`, ts: Date.now() }));
@@ -44,7 +44,7 @@ test("typing @ opens the agent list with @all; a chip sets who the post wakes an
   assert.equal(mentionQuery("mail me@x"), null, "an @ inside a word is no mention");
   assert.equal(mentionQuery("done"), null);
   const nodes = [{ name: "fe-dev", providerMeta: { label: "Claude" } }, { name: "api", providerMeta: { label: "Codex" } }];
-  assert.deepEqual(mentionOptions("", nodes).map((o) => o.name), ["all", "fe-dev", "api"]);
+  assert.deepEqual(mentionOptions("", nodes).map((o) => o.name), ["fe-dev", "api", "all"]);
   assert.deepEqual(mentionOptions("f", nodes).map((o) => o.name), ["fe-dev"]);
   assert.deepEqual(mentionOptions("al", nodes).map((o) => o.name), ["all"]);
   assert.equal(mentionOptions(null, nodes).length, 0);
@@ -118,4 +118,18 @@ test("no walk possible or Reduce motion: the bubble shows at the sender's desk, 
   for (let t = 0; t < ERRAND_TALK_SEC + 0.2; t += 0.05) stepActors(actors, pl, 0.05, { layout: LAYOUT, instant: true });
   assert.equal(bubbleOf(a), null, "closed");
   assert.equal(sayAtDesk(actors, "ghost", "a", "x"), false);
+});
+
+test("one talk at a time per sender: a second post waits while the first bubble is open", () => {
+  const actors = new Map();
+  const pl = new Map([["a", place("smith-1:a", "desk-1")]]);
+  stepActors(actors, pl, 0.05, { layout: LAYOUT, instant: true });
+  assert.equal(sayAtDesk(actors, "a", "x", "first"), true);
+  assert.equal(errandBlocked(actors, "a"), true);
+  assert.equal(sayAtDesk(actors, "a", "x", "second"), false, "does not overwrite the first");
+  assert.equal(startErrand(actors, "a", "x", "second"), false, "and does not walk with a bubble open");
+  assert.equal(bubbleOf(actors.get("a")).text, "first");
+  for (let t = 0; t < ERRAND_TALK_SEC + 0.2; t += 0.05) stepActors(actors, pl, 0.05, { layout: LAYOUT, instant: true });
+  assert.equal(errandBlocked(actors, "a"), false, "free again after the talk");
+  assert.equal(sayAtDesk(actors, "a", "x", "second"), true);
 });
