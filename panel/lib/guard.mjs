@@ -3,7 +3,7 @@
 // Safe by default: a missing or broken map, or a terminal that is in no quest, never blocks anyone.
 import fs from "node:fs";
 import path from "node:path";
-import { check } from "./owners.js";
+import { check, memberOf } from "./owners.js";
 
 export const mirrorPath = (appHome) => path.join(appHome, "data", "panel", "owners.json");
 const readJson = (file) => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; } };
@@ -20,12 +20,8 @@ export function identify(appHome, terminal) {
   let dirs = [];
   try { dirs = fs.readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name); } catch { return null; }
   for (const quest of dirs) {
-    const m = readJson(path.join(root, quest, "members.json"));
-    if (!m) continue;
-    if (m.coordinator?.terminal === terminal) return { by: terminal, name: m.coordinator.name ?? "coordinator", provider: m.coordinator.provider ?? null, role: "coordinator", quest };
-    for (const mem of Object.values(m.members ?? {})) {
-      if (mem?.terminal === terminal) return { by: terminal, name: mem.name, provider: mem.provider ?? null, role: mem.role ?? "worker", quest };
-    }
+    const who = memberOf(readJson(path.join(root, quest, "members.json")), terminal);
+    if (who) return { ...who, quest };
   }
   return null;
 }

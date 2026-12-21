@@ -130,3 +130,14 @@ test("tabFor: the tab of that kind the session is on, else the last one, else th
   assert.equal(tabFor(mem, "atelier", "s1", "t1"), "atelier");
   assert.equal(tabFor(mem, "simulator", "s1"), "simulator");
 });
+
+import { memberOf, FILE_OWNER_OPS } from "../lib/owners.js";
+
+test("a request file may take or release, never allow or takeback; identity comes from members.json", () => {
+  assert.deepEqual([...FILE_OWNER_OPS].sort(), ["release", "take"]);
+  const m = { coordinator: { name: "coordinator", terminal: "t1" }, members: { a: { name: "fe-dev", role: "worker", provider: "claude", terminal: "t21" } } };
+  assert.deepEqual(memberOf(m, "t21"), { by: "t21", name: "fe-dev", provider: "claude", role: "worker" });
+  assert.equal(memberOf(m, "t1").role, "coordinator");
+  assert.equal(memberOf(m, "t9"), null);
+  assert.equal(memberOf(null, "t21"), null);
+});

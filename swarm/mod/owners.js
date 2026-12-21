@@ -101,6 +101,18 @@ export function tabRows(o, q, now) {
   return { allow: quest(o, q).allow !== false, inUse, earlier };
 }
 
+/** Who a terminal is in one quest's members.json (parsed): {by, name, provider, role}, or null. */
+export function memberOf(m, terminal) {
+  if (!m || !terminal) return null;
+  if (m.coordinator?.terminal === terminal) return { by: terminal, name: m.coordinator.name ?? "coordinator", provider: m.coordinator.provider ?? null, role: "coordinator" };
+  const mem = Object.values(m.members ?? {}).find((x) => x?.terminal === terminal);
+  return mem ? { by: terminal, name: mem.name, provider: mem.provider ?? null, role: mem.role ?? "worker" } : null;
+}
+
+/** Ops a request FILE may carry. allow and takeback are the person's: only the header's own buttons and the Quest Tabs
+ *  view (shared panel.ask, in process) may send them, so an agent cannot flip the switch or fake a Take back. */
+export const FILE_OWNER_OPS = new Set(["take", "release"]);
+
 /** One ask that is about ownership: {op: "take"|"release"|"takeback"|"allow", ...}. ctx: {tabOf(kind) -> the tab the
  *  person is on for that kind, labelOf(tabId), now}. Returns {owners, events, refused?}; null for any other op. */
 export function applyOp(o, req, ctx) {

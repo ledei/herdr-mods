@@ -7,7 +7,7 @@ import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { spaces, panes, openOverlay, theme, shared, setShared, layout, keys, run, checking, notify, readTextFile, writeTextFile, appHome, window, exec, watchFolder } from "herdr";
 import { PANELS, seen, record, ask, resolveTarget, offer, hint, migrateMem, panelOf, isAgentTab, activePayload, tabFor } from "./state.js";
-import { emptyOwners, applyOp, release, freshAsks } from "./owners.js";
+import { emptyOwners, applyOp, release, freshAsks, memberOf, FILE_OWNER_OPS } from "./owners.js";
 import { questLog } from "./qlog.js";
 import { sizeCmds, withSizes } from "./sizes.js";
 import { devlog } from "./devlog.js";
@@ -56,11 +56,28 @@ export default class PanelHeader extends View {
         for (const name of freshAsks(r.stdout.split("\n"), this.seenAsks, this.askStart)) {
           this.seenAsks.add(name);
           const txt = await readTextFile(`${dir}/${name}`);
-          try { const req = JSON.parse(txt ?? ""); if (req && typeof req.op === "string") this.queue.push(req); } catch (e) { log.error("ask-file", e); }
+          try {
+            const req = await this.trusted(JSON.parse(txt ?? ""));
+            if (req) this.queue.push(req);
+          } catch (e) { log.error("ask-file", e); }
         }
         await watchFolder(dir);
       }
     } catch (e) { log.error("watch-asks", e); }
+  }
+
+  // A request file is anyone's: it may ask for a panel, take or release, never allow or takeback (the person's own
+  // buttons). Who is taking is read from the quest's members.json, not from the file, so it cannot claim another role.
+  async trusted(req) {
+    if (!req || typeof req.op !== "string") return null;
+    if (!["open", "new", "select", "close", ...FILE_OWNER_OPS].includes(req.op)) return null;
+    if (!FILE_OWNER_OPS.has(req.op)) return req;
+    const quest = String(req.quest ?? "");
+    if (!/^[a-z0-9][a-z0-9._-]*$/i.test(quest)) return null;
+    let members = null;
+    try { members = JSON.parse((await readTextFile(`${appHome()}/data/herdr-swarm/${quest}/members.json`)) ?? ""); } catch { return null; }
+    const who = memberOf(members, req.terminal);
+    return who ? { op: req.op, id: req.id, kind: req.kind, at: req.at, terminal: req.terminal, ...who, quest } : null;
   }
 
   typing() {
