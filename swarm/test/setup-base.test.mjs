@@ -73,6 +73,22 @@ test('base, worktree_root, setup success, registry row and kill', async () => {
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 
+test('killing one worker keeps the quest; killing all cleanly removes it', async () => {
+  const { tmp, repo, srv } = setup();
+  try {
+    await srv.callTool('swarm_plan', { swarm_id: 's9', title: 'T', cwd: repo });
+    await srv.callTool('swarm_add', { swarm_id: 's9', name: 'w1', provider: 'claude', brief: 'x' });
+    await srv.callTool('swarm_add', { swarm_id: 's9', name: 'w2', provider: 'claude', brief: 'y' });
+    const dir = path.join(tmp, 'app', 'data', 'herdr-swarm', 's9');
+    const one = await srv.callTool('swarm_kill', { swarm_id: 's9', name: 'w1' });
+    assert.equal(one.removed, undefined);
+    assert.ok(fs.existsSync(dir), 'one worker stopped: the quest stays');
+    const all = await srv.callTool('swarm_kill', { swarm_id: 's9', name: 'all' });
+    assert.equal(all.removed, true);
+    assert.equal(fs.existsSync(dir), false, 'every worker stopped: the quest is removed');
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
 test('setup failure posts blocked and does not wake the worker; per-worker override; no base keeps HEAD', async () => {
   const { tmp, repo, g, srv, sent } = setup();
   try {

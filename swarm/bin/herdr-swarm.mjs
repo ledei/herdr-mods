@@ -1562,7 +1562,14 @@ export function createServer({
     if (!remaining.length) watchedSwarms.delete(swarmId);
     stopWatchdogIfEmpty();
 
-    return { swarmId, killed, ...(failed.length ? { failed } : {}), remainingActive: remaining.length };
+    // A quest that ended cleanly (every worker stopped, nothing kept back) is removed; a failed or partial kill keeps it.
+    const completed = targetArg === 'all' && !failed.length && !remaining.length && Object.keys(membersData.members ?? {}).length > 0;
+    if (completed) {
+      watchedSwarms.delete(swarmId);
+      fs.rmSync(swarmDir(appHome, swarmId), { recursive: true, force: true });
+    }
+
+    return { swarmId, killed, ...(failed.length ? { failed } : {}), remainingActive: remaining.length, ...(completed ? { removed: true } : {}) };
   }
 
   const TOOLS = [
@@ -1676,7 +1683,7 @@ export function createServer({
     },
     {
       name: 'swarm_kill',
-      desc: 'End one worker (or "all"), guarding against uncommitted changes or unmerged commits in git worktrees unless force is true.',
+      desc: 'End one worker (or "all"), guarding against uncommitted changes or unmerged commits in git worktrees unless force is true. Ending "all" cleanly completes the quest and removes its data folder.',
       props: {
         swarm_id: { type: 'string', description: 'Target swarm id.' },
         name: { type: 'string', description: 'Worker name to stop, or "all".' },

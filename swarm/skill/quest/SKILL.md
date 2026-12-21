@@ -36,7 +36,7 @@ Stay in orchestration mode when running a team: plan, spawn workers, review diff
 5. **Verify, merge, and clean up (`swarm_read` -> merge -> `swarm_kill`):**
    - When workers post `@coordinator` with `TOUCHED:` paths and proof output, inspect diffs/logs and ensure `@verifier` signed off.
    - Merge clean worktree branches one at a time in the main repo and re-run final gates.
-   - Call `swarm_kill(swarm_id, name="all")` to terminate terminals and remove clean merged worktrees (`swarm_kill` refuses if dirty files or unmerged commits remain unless `force: true`).
+   - Call `swarm_kill(swarm_id, name="all")` to terminate terminals and remove clean merged worktrees (`swarm_kill` refuses if dirty files or unmerged commits remain unless `force: true`)). When every worker has stopped cleanly the quest is complete and its data folder is removed; a refused or partial kill keeps it.
 
 ## Worker contract
 
