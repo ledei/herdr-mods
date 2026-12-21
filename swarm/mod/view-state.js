@@ -371,7 +371,7 @@ export function questSummary(selected, workerNodes = [], chatTerminals = []) {
   const allShownDone = doneCount === totalCount;
   const viaReview = steps.some((s) => s.via === "review");
   const planDone = allShownDone && !viaReview;
-  const coordTerminal = selected.plan?.coordinator?.terminal || null;
+  const coordTerminal = selected.coordinatorTerminal || selected.plan?.coordinator?.terminal || null;
   return {
     swarmId: selected.swarmId,
     title: selected.plan?.title || selected.swarmId,

@@ -244,7 +244,7 @@ export function syncIndex(appHome = defaultAppHome()) {
       title: plan?.title || ent.name,
       goal: plan?.goal || null,
       cwd: plan?.cwd || null,
-      coordinatorTerminal: plan?.coordinator?.terminal || null,
+      coordinatorTerminal: membersData?.coordinator?.terminal || plan?.coordinator?.terminal || plan?.coordinatorTerminal || null,
       coordinatorProvider: coordProv,
       activeCount: active.length,
       totalCount: memberList.length,

@@ -1862,6 +1862,8 @@ export function createServer({
             source: 'herdr-swarm',
             readOnly: false,
             plan,
+            // Real plans keep the coordinator's terminal in members.json (the resolver rebinds it when the chat moves).
+            coordinatorTerminal: membersData.coordinator?.terminal ?? plan.coordinatorTerminal ?? null,
             members: readRes.members ?? readRes.status?.members ?? membersData.members ?? {},
             posts: readRes.posts ?? [],
             stall: readRes.stall ?? readRes.status?.stall ?? null,

@@ -15,9 +15,10 @@ const chatBlock = (n) => (n?.content?.tab === "active" ? n : (n?.children ?? [])
 export function patch(tree, { remove = false } = {}) {
   const t = structuredClone(tree), block = chatBlock(t);
   if (!block) return { tree: t, note: "no chat tab block ({tab:'active'}): left as it is" };
-  const rest = (block.floating ?? []).filter((f) => f?.id !== PILL.id);
+  const floating = Array.isArray(block.floating) ? block.floating : [];
+  const rest = floating.filter((f) => f?.id !== PILL.id);
   if (remove) { if (rest.length) block.floating = rest; else delete block.floating; return { tree: t }; }
-  if (rest.length === (block.floating ?? []).length) block.floating = [...rest, structuredClone(PILL)];
+  if (rest.length === floating.length) block.floating = [...rest, structuredClone(PILL)];
   return { tree: t };
 }
 
