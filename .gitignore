@@ -8,3 +8,6 @@ sessions-sidebar/mod/jsconfig.json
 # personal dev logs never leave this machine
 **/*.devlog
 devlog/*.log
+browser/mod/jsconfig.json
+handoff/mod/jsconfig.json
+ios-sim/mod/jsconfig.json
