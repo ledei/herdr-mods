@@ -7,7 +7,7 @@ import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { spaces, panes, openOverlay, theme, shared, setShared, layout, keys, run, checking, notify, readTextFile, writeTextFile, appHome, window, exec, watchFolder } from "herdr";
 import { PANELS, seen, record, ask, resolveTarget, offer, hint, migrateMem, panelOf, isAgentTab, activePayload, tabFor } from "./state.js";
-import { emptyOwners, applyOp, openPlan, release, freshAsks, memberOf, FILE_OWNER_OPS } from "./owners.js";
+import { emptyOwners, applyOp, openPlan, release, freshAsks, memberOf, memberNames, panelLine, FILE_OWNER_OPS } from "./owners.js";
 import { questLog } from "./qlog.js";
 import { sizeCmds, withSizes } from "./sizes.js";
 import { devlog } from "./devlog.js";
@@ -39,6 +39,9 @@ export default class PanelHeader extends View {
     this.sizeSent = { key: "", at: 0 };
     this.lastPublished = "";
     this.hoverTab = null;
+    this.names = {}; // terminal -> {name, provider} over the quests' members, for the own-tab line
+    this.namesTicks = 0;
+    this.lastDrive = "";
     if (checking()) return;
     log("init", { loaded: LOADED });
     log.watchGaps(cx);
@@ -92,7 +95,10 @@ export default class PanelHeader extends View {
     let members = null;
     try { members = JSON.parse((await readTextFile(`${appHome()}/data/herdr-swarm/${quest}/members.json`)) ?? ""); } catch { return null; }
     const who = memberOf(members, req.terminal);
-    return who ? { op: req.op, id: req.id, at: req.at, terminal: req.terminal, ...(req.url ? { url: req.url } : {}), ...(req.canvas ? { canvas: req.canvas } : {}), ...(req.why ? { why: String(req.why).slice(0, 200) } : {}), ...who, quest } : null;
+    if (!who) return null;
+    let questTitle = null; // the banner's "Quest: <title>"
+    try { questTitle = JSON.parse((await readTextFile(`${appHome()}/data/herdr-swarm/${quest}/plan.json`)) ?? "")?.title ?? null; } catch {}
+    return { op: req.op, id: req.id, at: req.at, terminal: req.terminal, ...(req.url ? { url: req.url } : {}), ...(req.canvas ? { canvas: req.canvas } : {}), ...(req.why ? { why: String(req.why).slice(0, 200) } : {}), ...(typeof questTitle === "string" ? { questTitle: questTitle.slice(0, 120) } : {}), ...who, quest };
   }
 
   typing() {
@@ -286,10 +292,41 @@ export default class PanelHeader extends View {
     }
     this.publish(s.space, agents, s.session);
     if (Object.keys(this.owners.tabs ?? {}).length) this.dropGone();
+    this.publishDrive(s, agents);
+    if (++this.namesTicks % 200 === 1 && window()?.visible !== false) void this.readNames();
     const panels = offer(shared("workspace.panels"), s.ids);
     if (panels) setShared("workspace.panels", panels);
     if (!acted) this.syncSizes(tree);
     if (this.mem.tabs !== was || this.mem.tabs?.[s.space]?.active !== wasActive || r.switched) cx.notify();
+  }
+
+  // The line above the tab the panel shows (owners.js panelLine), drawn by the Browser, Atelier and Simulator panels
+  // (drivebar.js): who drives it with Take back, an agent's own tab, or "Yours again" after Take back.
+  publishDrive(s, agents) {
+    const entry = this.mem.tabs?.[s.space];
+    const activeId = (s.session && entry?.sessions?.[s.session]?.active) || entry?.active;
+    const shown = !s.shown ? null : activeId && panelOf(activeId) === s.active ? activeId : s.active;
+    const now = Date.now();
+    const d = panelLine(this.owners, shown, { agents, names: this.names, now });
+    const next = d ? { ...d, kind: panelOf(d.tab), fading: Boolean(d.until && now > d.until - 600) } : null;
+    const key = JSON.stringify(next);
+    if (key !== this.lastDrive) { this.lastDrive = key; setShared("panel.drive", next); }
+  }
+
+  // Every quest's members (data/herdr-swarm/*/members.json): who an agent tab's terminal is. Every 10 s, gently.
+  async readNames() {
+    if (this.readingNames) return;
+    this.readingNames = true;
+    try {
+      const root = `${appHome()}/data/herdr-swarm`;
+      const r = await exec("/bin/ls", ["-1", root]);
+      const list = [];
+      for (const q of r.stdout.split("\n").filter((x) => /^[a-z0-9][a-z0-9._-]*$/i.test(x))) {
+        try { list.push(JSON.parse((await readTextFile(`${root}/${q}/members.json`)) ?? "")); } catch {}
+      }
+      this.names = memberNames(list);
+    } catch (e) { log.error("names", e); }
+    this.readingNames = false;
   }
 
   // Atelier shown, the chat narrows to a column and the canvas takes the rest; any other panel, or none, the chat fills.
@@ -348,8 +385,6 @@ export default class PanelHeader extends View {
       }
     }
 
-    const drivenNow = open.find((x) => x.on && x.driven);
-    const banner = drivenNow ? { ...drivenNow.driven, id: drivenNow.id } : null;
     const counts = {};
     for (const tabId of spaceEntry?.open ?? []) {
       const k = panelOf(tabId);
@@ -386,17 +421,6 @@ export default class PanelHeader extends View {
         const b = e.bounds;
         openOverlay({ mod: "panel-menu", kind: "popup", width: 236, height: 8 + 32 * Math.max(2, menu.length), props: { menu, open: open.map((p) => p.kind) }, ...(b ? { at: { x: b.x, y: b.y + b.height + 4 } } : {}) });
       })))
-      .when(Boolean(banner), (el) => el.child(this.banner(t, banner)))
       .child(div().flex_1());
-  }
-
-  // Who is driving the tab you are on, with Take back. The design's full-width bar needs a taller header than the layout
-  // gives (36 px), so it sits in the tab row; Take back ends the drive at once.
-  banner(t, drive) {
-    const color = PROVIDER[drive.agent?.provider] ?? t.accent;
-    return h_flex().id("panel-drive").h(26).flex_none().ml(4).pl(8).pr(3).gap(8).items_center().rounded(6).bg(t.selected).border_l(2).border_color(color).text_size(12)
-      .child(div().text_color(t.foreground).child(`${drive.agent?.name ?? "An agent"} is driving this tab`))
-      .child(div().id("panel-takeback").h(20).px(8).flex().items_center().rounded(4).text_color(t.background).bg(t.foreground).font_weight(600).tooltip("End the drive now; the agent moves to its own tab")
-        .hover((st) => st.bg(t.muted)).on_click((_e, cx) => { this.takeBack(drive.id); cx.notify(); }).child("Take back"));
   }
 }

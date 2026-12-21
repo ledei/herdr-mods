@@ -4,7 +4,8 @@
 // security: any process of the same user can claim a terminal id.
 //
 // owners = { tabs: { [tabId]: {kind, label, owner: "user"|"<terminal>", driver: "user"|"<terminal>",
-//                              mode: "own"|"driving-yours"|"watching", quest, agent: {name, provider, role}, since} },
+//                              mode: "own"|"driving-yours"|"watching", quest, agent: {name, provider, role}, since,
+//                              why?, questTitle?} },
 //            quests: { [quest]: { allow: boolean (default true), taken: { "<terminal>|<tabId>": {kind, at} } } },
 //            earlier: [{tab, kind, label, quest, agent, at, why: "taken back"|"released"}] }   (newest last, 20 kept)
 
@@ -45,6 +46,7 @@ export function check(o, req) {
 /** An agent drives the person's tab (or opens its own, own: true). req: {by, name, provider, role, quest, tabId, kind, label, own?}. */
 export function take(o, req, now) {
   if (!req?.by) return { owners: o, refused: DENY.nobody, events: [] };
+  if (String(req.tabId ?? "").startsWith("browser-agent:")) req = { ...req, own: true }; // an agent tab is never the person's
   const c = check(o, req);
   if (!c.ok) return { owners: o, refused: c.reason, events: [] };
   const cur = o.tabs?.[req.tabId];
@@ -55,6 +57,7 @@ export function take(o, req, now) {
     kind: req.kind, label: req.label ?? req.kind, owner: req.own ? req.by : "user", driver: req.by,
     mode: req.own ? "own" : "driving-yours", quest: req.quest ?? null,
     agent: { name: req.name ?? req.by, provider: req.provider ?? null, role: req.role ?? null }, since: now,
+    ...(req.why ? { why: String(req.why).slice(0, 200) } : {}), ...(req.questTitle ? { questTitle: String(req.questTitle).slice(0, 120) } : {}),
   };
   return { owners: { ...o, tabs: { ...o.tabs, [req.tabId]: entry } }, events: [{ type: req.own ? "own" : "take", tab: req.tabId, kind: req.kind, by: req.by, agent: entry.agent.name, quest: entry.quest, at: now }] };
 }
@@ -88,12 +91,14 @@ const ago = (ms) => (ms < 60000 ? "just now" : ms < 3600000 ? `${Math.floor(ms /
 const MODE = { "driving-yours": "driving yours", own: "own tab", watching: "watching" };
 const clock = (at) => new Date(at).toTimeString().slice(0, 5);
 
-/** What the Quest panel's Tabs section lists for one quest: {allow, inUse: rows, earlier: rows}. */
-export function tabRows(o, q, now) {
-  const inUse = Object.entries(o.tabs ?? {}).filter(([, e]) => e.quest === q).sort((a, b) => a[1].since - b[1].since).map(([id, e]) => ({
+/** What the Quest panel's Tabs section lists for one quest: {allow, inUse: rows, earlier: rows}. `own`: ownRows() of
+ *  the agent browser tabs that exist now, listed after the map's rows (a tab already in the map is not listed twice). */
+export function tabRows(o, q, now, own = []) {
+  const mapped = Object.entries(o.tabs ?? {}).filter(([, e]) => e.quest === q).sort((a, b) => a[1].since - b[1].since).map(([id, e]) => ({
     id, kind: e.kind, label: e.label, agent: e.agent?.name ?? e.driver, provider: e.agent?.provider ?? null, mode: MODE[e.mode] ?? e.mode,
-    since: ago(now - e.since), canTakeBack: e.mode === "driving-yours",
+    since: ago(now - e.since), canTakeBack: e.mode === "driving-yours", canOpen: e.mode === "own",
   }));
+  const inUse = mapped.concat(own.filter((r) => !mapped.some((m) => m.id === r.id)));
   const earlier = (o.earlier ?? []).filter((e) => e.quest === q).slice().reverse().map((e) => ({
     id: e.tab, kind: e.kind, label: e.label, agent: e.agent?.name ?? e.by, provider: e.agent?.provider ?? null,
     note: e.why === "taken back" ? `you took it back ${clock(e.at)}` : `released ${clock(e.at)}`,
@@ -146,4 +151,69 @@ export function openPlan(o, req, ctx) {
   const tab = ctx.tabOf(req.id);
   const t = take(o, { ...req, tabId: tab, kind: req.id, label: ctx.labelOf(tab) }, ctx.now);
   return t.refused ? { req: { ...req, op: "new" }, owners: o, events: [], refused: t.refused } : { req, owners: t.owners, events: t.events };
+}
+
+// ---- where an agent's browser tools act, and what the panel says above the tab ----
+
+/** Where an agent's browser tools act: {target: "own"} | {target: "drive", tab} | {target: "refused", reason}.
+ *  who: {by, role, quest} from members.json, or null. Fails closed: only a recorded take of the person's browser tab by
+ *  this agent drives it; anything else (no quest, no take, a broken map) stays in its own tabs. The Rust MCP
+ *  (browser/helpers/chrome/src/drive.rs) follows the same rules; panel/test/fixtures/browser-route.json pins both. */
+export function browserRoute(o, who) {
+  if (!who?.by || !o || typeof o !== "object") return { target: "own" };
+  // Only a tab of the person's ("browser:<n>"): not an agent tab, not the bare panel name (no browser tab was open).
+  const hit = Object.entries(o.tabs ?? {}).find(([id, e]) => id.startsWith("browser:") && e?.driver === who.by && e.kind === "browser" && e.mode === "driving-yours");
+  if (!hit) return { target: "own" };
+  const c = check(o, { ...who, kind: "browser", tabId: hit[0] });
+  return c.ok ? { target: "drive", tab: hit[0] } : { target: "refused", reason: c.reason };
+}
+
+/** How long "Yours again" stays on the tab after Take back. */
+export const BACK_MS = 5000;
+const isAgentTabId = (id) => typeof id === "string" && id.startsWith("browser-agent:");
+
+/** The line the panel draws above the tab it shows (QuestTabs.dc.html states 1, 3, 4), or null.
+ *  ctx: {agents: shared browser.tabs agents, names: {terminal: {name, provider}} from the quests' members, now}. */
+export function panelLine(o, tab, { agents = [], names = {}, now } = {}) {
+  if (!tab) return null;
+  const e = o?.tabs?.[tab];
+  if (e?.mode === "driving-yours") {
+    const name = e.agent?.name ?? e.driver;
+    const sub = [`Quest: ${e.questTitle || e.quest || "none"}`, e.why].filter(Boolean).join(" · ");
+    return { mode: "drive", tab, agent: name, provider: e.agent?.provider ?? null, text: `${name} is driving this tab`, sub };
+  }
+  if (isAgentTabId(tab)) {
+    const a = agents.find((x) => x.tabId === tab);
+    if (!a && e?.mode !== "own") return null;
+    const who = names[a?.terminal] ?? null;
+    const name = who?.name ?? e?.agent?.name ?? a?.agent ?? "An agent";
+    return { mode: "own", tab, agent: name, provider: who?.provider ?? e?.agent?.provider ?? null, text: `${name}'s own tab. Your tabs are untouched.` };
+  }
+  const back = (o?.earlier ?? []).filter((x) => x.tab === tab).at(-1);
+  if (back?.why === "taken back" && now - back.at < BACK_MS) {
+    const name = back.agent?.name ?? back.by;
+    return { mode: "back", tab, agent: name, provider: back.agent?.provider ?? null, text: "Yours again.", sub: `${name} carries on in its own tab.`, until: back.at + BACK_MS };
+  }
+  return null;
+}
+
+/** Quest Tabs rows for the agent browser tabs that exist now (shared browser.tabs agents) whose terminal is a member
+ *  of the quest (`names`: {terminal: {name, provider}}). They open, there is nothing to take back. */
+export function ownRows(agents, names) {
+  return (agents ?? []).filter((a) => names?.[a.terminal]).map((a) => ({
+    id: a.tabId, kind: "browser", label: a.label || "Agent tab", agent: names[a.terminal].name, provider: names[a.terminal].provider ?? null,
+    mode: MODE.own, since: null, canTakeBack: false, canOpen: true,
+  }));
+}
+
+/** {terminal: {name, provider}} over parsed members.json files (one per quest), for the own-tab line and rows. */
+export function memberNames(list) {
+  const out = {};
+  for (const m of list ?? []) {
+    if (!m || typeof m !== "object") continue;
+    for (const x of [m.coordinator, ...Object.values(m.members ?? {})]) {
+      if (x?.terminal && typeof x.terminal === "string") out[x.terminal] = { name: x.name ?? x.terminal, provider: x.provider ?? null };
+    }
+  }
+  return out;
 }

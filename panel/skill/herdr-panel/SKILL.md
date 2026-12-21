@@ -41,5 +41,5 @@ In a quest you may use the tab the person is looking at (default: allowed). It i
 - `take` is refused with a reason when the person turned agent drives off for the quest, or took that tab back from you. Do not retry: use your own tab.
 - Reviewers and verifiers may drive the Simulator. The Atelier tools refuse them: they read the approved designs in the Plan tab (the frozen snapshots).
 - The Simulator tools refuse a drive the map does not allow, with the same reasons, and file the take for you on your first action. `herdr-panel open browser --url` and `open atelier --canvas` act on the person's tab, so they count as a take too: when it is not allowed they open a new tab of yours instead.
-- Clicking or typing in the person's own Browser page is not available yet: the browser tools work in your own tab.
+- After `take browser`, the herdr-browser tools without a `tab` id (navigate, click, type, read_page, screenshot, ...) act on the person's tab; your name shows on their page as a cursor while you act. A `tab` id from browser_tabs is still one of yours; console and network read only yours. After Take back your next browser call is refused once ("Your drive ... ended"): read the page again in your own tab and carry on there.
 - Opening a panel never moves focus while the person types: it is held until they stop.

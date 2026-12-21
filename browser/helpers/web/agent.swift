@@ -145,7 +145,12 @@ func run(_ g: Group, _ j: Job) {
   let a = j.args
   if j.tool == "tabs" { tabsTool(g, j); return }
   let t: Tab
-  if let n = a["tab"] as? NSNumber {
+  if let id = a["drive"] as? String { // the person's tab, taken with herdr-panel take (Rust routed it; the map must agree)
+    guard driveAllowed(g, id) else { j.fail(driveRefused); return }
+    guard let x = groups["user"]?.tabs.first(where: { $0.id == id }) else { j.fail(driveGone(id)); return }
+    t = x
+    cursorBegin(t, j)
+  } else if let n = a["tab"] as? NSNumber {
     guard let x = g.tabs.first(where: { $0.num == n.intValue }) else { j.fail("no tab \(n.intValue); call tabs to list them"); return }
     t = x
   } else {
@@ -297,7 +302,9 @@ func click(_ t: Tab, _ j: Job) {
     guard !pickingOn(t) else { j.fail(pickRefused); return }
     let w = t.web
     w.noMenuUntil = Date().addingTimeInterval(limit(j) + 0.5) // a hung page's barrier never ends: the menu must come back
-    let p = w.convert(NSPoint(x: x, y: y), to: nil) // WKWebView is flipped: CSS y goes down, like the view's
+    let z = max(0.1, w.pageZoom) // CSS px to view points: a user tab in mobile view is zoomed
+    let p = w.convert(NSPoint(x: x * z, y: y * z), to: nil) // WKWebView is flipped: CSS y goes down, like the view's
+    if j.args["drive"] != nil { cursorMove(t, x * z, y * z) }
     let wn = w.window?.windowNumber ?? 0
     var ts = ProcessInfo.processInfo.systemUptime
     let (down, up): (NSEvent.EventType, NSEvent.EventType) = button == "right" ? (.rightMouseDown, .rightMouseUp) : button == "middle" ? (.otherMouseDown, .otherMouseUp) : (.leftMouseDown, .leftMouseUp)
@@ -538,3 +545,72 @@ func view(_ c: Conn, _ j: Job) {
     j.reply(d.merging(extra) { $1 })
   }
 }
+
+// MARK: driving the person's tab (herdr-panel take; PROTOCOL.md §9)
+
+let driveRefused = "the side panel lists no drive of the person's tab by you now (taken back, released, or the tab closed); your tools act in your own tab: call browser_read_page there"
+
+func driveGone(_ id: String) -> String { "the person's tab you took (\(id)) is not open in the browser now; release it (herdr-panel release \(id)), or pass tab (one of yours from browser_tabs)" }
+
+/// True when the side panel's map (data/panel/owners.json, written by panel-header) still lists this group's terminal
+/// as driving the person's tab `id` and the quest allows it. A second check behind Rust.
+func driveAllowed(_ g: Group, _ id: String) -> Bool {
+  let file = webDir.deletingLastPathComponent().appendingPathComponent("panel/owners.json")
+  guard let term = g.terminal, let d = try? Data(contentsOf: file), let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+        let e = (o["tabs"] as? [String: Any])?[id] as? [String: Any],
+        e["driver"] as? String == term, e["kind"] as? String == "browser", e["mode"] as? String == "driving-yours" else { return false }
+  let q = (o["quests"] as? [String: Any])?[e["quest"] as? String ?? ""] as? [String: Any]
+  return q?["allow"] as? Bool != false && (q?["taken"] as? [String: Any])?["\(term)|\(id)"] == nil
+}
+
+/// The agent's named cursor (QuestTabs.dc.html state 1): a pointer in its provider colour with its name beside it, over
+/// the driven page while it acts. A native view on top of the page: never in the DOM (read_page and screenshots do not
+/// see it) and never hit by the person's clicks.
+final class AgentCursor: NSView {
+  var name = "" { didSet { needsDisplay = true; fit() } }
+  var color = NSColor.systemOrange { didSet { needsDisplay = true } }
+  var gen = 0
+  static let ink = NSColor(srgbRed: 0x11 / 255.0, green: 0x13 / 255.0, blue: 0x16 / 255.0, alpha: 1)
+  static let font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+  override var isFlipped: Bool { true }
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  var tagSize: NSSize { (name as NSString).size(withAttributes: [.font: AgentCursor.font]) }
+  func fit() { setFrameSize(NSSize(width: 16 + tagSize.width + 12 + 2, height: 12 + tagSize.height + 6 + 2)) }
+  override func draw(_ dirty: NSRect) {
+    let arrow = NSBezierPath()
+    for (i, p) in [(1, 1), (12, 9), (7, 10), (10, 16), (8, 17), (5, 11), (1, 14)].enumerated() {
+      let q = NSPoint(x: Double(p.0), y: Double(p.1))
+      if i == 0 { arrow.move(to: q) } else { arrow.line(to: q) }
+    }
+    arrow.close()
+    color.setFill(); arrow.fill()
+    AgentCursor.ink.setStroke(); arrow.lineWidth = 1; arrow.stroke()
+    let s = tagSize, box = NSRect(x: 16, y: 12, width: s.width + 12, height: s.height + 6)
+    color.setFill(); NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4).fill()
+    (name as NSString).draw(at: NSPoint(x: box.minX + 6, y: box.minY + 3), withAttributes: [.font: AgentCursor.font, .foregroundColor: AgentCursor.ink])
+  }
+}
+var cursors: [String: AgentCursor] = [:] // by the driven tab's id
+
+/// A driven request starts: the cursor shows (where it last was) until 3 s after the last request ends.
+func cursorBegin(_ t: Tab, _ j: Job) {
+  let spec = j.args["cursor"] as? [String: Any] ?? [:]
+  let c = cursors[t.id] ?? AgentCursor(frame: NSRect(x: 24, y: 24, width: 10, height: 10))
+  cursors[t.id] = c
+  c.name = String((spec["name"] as? String ?? "agent").prefix(40))
+  c.color = (spec["color"] as? String).flatMap(hexColor) ?? .systemOrange
+  if c.superview !== t.web { c.removeFromSuperview(); t.web.addSubview(c) }
+  c.gen += 1
+  c.alphaValue = 1
+  let gen = c.gen, prev = j.onDone
+  j.onDone = {
+    prev?()
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+      guard c.gen == gen else { return } // another request since: it keeps the cursor up
+      NSAnimationContext.runAnimationGroup({ ctx in ctx.duration = 0.4; c.animator().alphaValue = 0 }, completionHandler: { if c.gen == gen { c.removeFromSuperview(); cursors[t.id] = nil } })
+    }
+  }
+}
+
+/// The pointer's tip goes to (x, y) in the view's points.
+func cursorMove(_ t: Tab, _ x: Double, _ y: Double) { cursors[t.id]?.setFrameOrigin(NSPoint(x: x - 1, y: y - 1)) }

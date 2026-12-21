@@ -476,3 +476,18 @@ Then it takes the screenshot as `screenshot` does and answers `{data, w, h, mime
 `shown` means a lease is live. `at` is when the content last changed.
 
 **The hook.** `herdr-browser hook` (a Claude Code UserPromptSubmit hook) reads the `view-<pid>.json` beside the newest live `port-<pid>`. It prints a `<browser-view-context>` block (url, title, picked summary, cleaned of controls and invisible characters, at most 2 KB, marked as data and never instructions) only when `shown` is true, the file has a url, and the group is `"user"` or this terminal's own (`t:<HC_TERMINAL_ID>`). Otherwise, on any failure, and after 200 ms, it prints nothing and exits 0.
+
+## 9. Driving the person's tab (herdr-panel take)
+
+In a quest, an agent may drive the tab the person is looking at: `herdr-panel take browser --why <text>` asks the side panel, and panel-header records the take in its ownership map (`<app_home>/data/panel/owners.json`, `tabs[<tab id>] = {kind: "browser", driver: <terminal>, mode: "driving-yours", quest, ...}`). The person ends it with Take back. This changes §2's rule that agent ops never touch user tabs, for that one tab only.
+
+- **Rust (`drive.rs`)** routes, per request, every tool that acts on a tab (navigate, screenshot, read_page, find, click, type, key, form_input, scroll, get_page_text, javascript, wait with text) when it has no `tab` arg: it finds the caller in `data/herdr-swarm/*/members.json` by `HC_TERMINAL_ID` and reads the map with the rules of `panel/lib/owners.js` `browserRoute` (the fixture `panel/test/fixtures/browser-route.json` pins both).
+  - A recorded take that the quest still allows: the `req` args gain `drive: "<tab id>"` and `cursor: {name, color}` (the member's name, its provider colour).
+  - The map lists the take but the quest's switch is off or the tab is in its taken list: the call is refused with owners.js DENY.off or DENY.takenBack.
+  - No take, no quest, a missing or broken map: nothing changes (the agent's own tabs). An explicit `tab` is always one of the agent's own; tabs, select_element and view never follow a drive.
+  - The first call after a drive ends (the last call on this connection drove, this one would not) is refused once with "Your drive of the person's tab ended ...", so refs and x,y from the person's page never land on another page.
+  - console and network while driving are refused: user tabs keep no console or network ring.
+- **Swift** checks the map again behind Rust: `drive` is honoured only when `tabs[drive]` names this group's terminal as driver in mode `driving-yours`, kind `browser`, and the quest is not switched off and has not taken it back; then the request runs on the user-group tab with that id (never `current`). Otherwise: `the side panel lists no drive of the person's tab by you now ...`.
+- **Cursor.** While a driven request runs, and for 3 s after the last one, the page shows the agent's named cursor: a native view over the WKWebView (pointer in the provider colour, the name beside it), not in the DOM, never hit by clicks, not in snapshots. A click moves it to the point clicked.
+- Clicks scale CSS px by `pageZoom` (a user tab in mobile view is zoomed; agent tabs never are).
+- User tabs keep the user-tab navigation policy (not §5's agent-tab policy) while driven.

@@ -589,7 +589,10 @@ pub async fn run(conn: &mut Conn, op: &str, args: &Value) -> Result<Value, Strin
             tokio::time::sleep(Duration::from_millis(ms)).await;
             Ok(json!({"waited_ms": ms}))
         }
-        Step::Send(tool, req) => {
+        Step::Send(tool, mut req) => {
+            if let Value::Object(m) = &mut req {
+                crate::drive::steer(&conn.app_home, conn.terminal.as_deref(), &mut conn.drove, op, args, m)?;
+            }
             let data = conn.request(op, tool, &req).await?;
             finish(op, args, data)
         }
