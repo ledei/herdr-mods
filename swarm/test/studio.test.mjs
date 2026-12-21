@@ -254,7 +254,8 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     export const run = () => {};
     export const readTextFile = async () => null;
     export const writeTextFile = async () => null;
-    export const shared = () => null;
+    export const shared = (k) => (globalThis.__testShared ??= {})[k] ?? null;
+    export const setShared = (k, v) => { (globalThis.__testShared ??= {})[k] = v; globalThis.__testSetShared = (globalThis.__testSetShared || 0) + 1; return null; };
     export const spaces = () => [{ id: "s1", active: true, folder: "/tmp/repo" }];
     export const terminals = () => [{ address: "t2", labels: { "herdr-chat.chat": "c-2", "herdr-chat.provider": "codex" } }];
     export const theme = () => globalThis.__testTheme;
@@ -311,6 +312,18 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     globalThis.__testCommands[0]("");
     await new Promise((r) => setTimeout(r, 5));
     assert.equal(globalThis.__testCommands.length, 2, "a command re-arms the single listener");
+    // The quest pill's feed: one setShared per change, removed when the chat has no quest.
+    {
+      const sel = { swarmId: "q9", plan: { title: "Q", tasks: [{ id: "a", title: "A", status: "done" }] }, members: {}, posts: [] };
+      const n0 = globalThis.__testSetShared || 0;
+      view.publishQuest("t1|/x", sel);
+      view.publishQuest("t1|/x", sel);
+      assert.equal(globalThis.__testSetShared, n0 + 1, "unchanged quest is not published twice");
+      assert.equal(globalThis.__testShared["swarm.quest"]["t1|/x"].complete, true);
+      view.publishQuest("t1|/x", null);
+      assert.equal(globalThis.__testSetShared, n0 + 2);
+      assert.equal(globalThis.__testShared["swarm.quest"]["t1|/x"], undefined);
+    }
     // Reset counters after init's initial refresh
     notifyCount = 0;
     spawnCount = 0;
