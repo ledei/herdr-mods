@@ -28,6 +28,8 @@ export type PinView = {
 };
 
 type Stored = Omit<PinView, "undo" | "waiting"> & {
+  /** This chat's tail key (stripPosterTail): stays in this file, never on the wire. */
+  key: string;
   undo: { before: string; after: string } | null;
   pending: { base: string; text: string; at: number }[];
   /** Recent revs, for merging a writer's buffer against the rev it started from. */
@@ -121,14 +123,12 @@ function changed(before: string, after: string): { added: string[]; removed: num
 
 // ---------------------------------------------------------------- the agent's tail
 
-const TAIL_RE = /\s*<chat-poster\b[^>]*>[\s\S]*?<\/chat-poster>\s*/g;
-
 /** The poster and pins as the agent gets them after a prompt, with the one line that points at the command. */
-export function posterTail(v: PinView, bin: string): string {
+export function posterTail(v: PinView, bin: string, key: string): string {
   const esc = (s: string) => s.replace(/<\/chat-poster/gi, "<\\/chat-poster");
   const pins = v.pins.map((p) => `- ${p.author}, pinned by ${p.by === "agent" ? "you" : "the person"}: ${esc(p.text).replace(/\s+/g, " ").slice(0, 400)}`);
   return [
-    `<chat-poster rev="${v.rev}">`,
+    `<chat-poster rev="${v.rev}" key="${key}">`,
     `This chat's Pinned poster, shared with the person (they may have changed it since your last turn; their edits never wake you). Read it, edit it or pin a message with \`${bin} pin\` (\`${bin} pin help\`).`,
     v.poster.trim() ? esc(v.poster) : "(The poster is empty.)",
     ...(pins.length ? ["Pinned messages:", ...pins] : []),
@@ -136,15 +136,19 @@ export function posterTail(v: PinView, bin: string): string {
   ].join("\n");
 }
 
-/** A user message without the tail the host added (what the person sees). */
-export function stripPosterTail(text: string): string {
-  if (!text.includes("<chat-poster")) return text;
-  return text.replace(TAIL_RE, "\n\n").trim();
+/**
+ * A user message without the tail this chat's host added (what the person sees). Only a tail
+ * with the chat's own key, at the very end, goes: a message from anyone else can't hide text
+ * from the person by wrapping it in the tag.
+ */
+export function stripPosterTail(text: string, key: string | null): string {
+  if (!key || !text.includes(`key="${key}"`)) return text;
+  return text.replace(new RegExp(`\\s*<chat-poster rev="\\d+" key="${key}">[\\s\\S]*?</chat-poster>\\s*$`), "");
 }
 
 // ---------------------------------------------------------------- the store
 
-const empty = (): Stored => ({ poster: "", rev: 0, edited: null, undo: null, marks: [], unseen: 0, pins: [], pending: [], history: [{ rev: 0, text: "", by: null }] });
+const empty = (): Stored => ({ key: randomBytes(8).toString("hex"), poster: "", rev: 0, edited: null, undo: null, marks: [], unseen: 0, pins: [], pending: [], history: [{ rev: 0, text: "", by: null }] });
 
 export class PinBoard {
   readonly file: string;
@@ -161,9 +165,14 @@ export class PinBoard {
     } catch {}
   }
 
+  /** The key of this chat's tails. */
+  get key(): string {
+    return this.s.key;
+  }
+
   view(): PinView {
-    const { pending, history, undo, ...rest } = this.s;
-    void history;
+    const { pending, history, undo, key, ...rest } = this.s;
+    void history, key;
     return { ...rest, undo: undo !== null, waiting: pending.length };
   }
 
@@ -252,7 +261,7 @@ export class PinBoard {
   }
 
   pin(p: { text: string; author: string; by: Who; ts: number | null; item?: string }): Pin {
-    const pin: Pin = { id: `p-${randomBytes(4).toString("hex")}`, text: stripPosterTail(String(p.text)).slice(0, MAX_PIN), author: p.author, by: p.by, at: this.now(), ts: p.ts, ...(p.item ? { item: p.item } : {}) };
+    const pin: Pin = { id: `p-${randomBytes(4).toString("hex")}`, text: stripPosterTail(String(p.text), this.s.key).slice(0, MAX_PIN), author: p.author, by: p.by, at: this.now(), ts: p.ts, ...(p.item ? { item: p.item } : {}) };
     this.s.pins = [pin, ...this.s.pins.filter((x) => !(x.text === pin.text && x.author === pin.author))].slice(0, MAX_PINS);
     if (p.by === "agent") this.s.unseen++;
     this.save();

@@ -166,6 +166,9 @@ export class Timeline {
   /** The callId of the event being applied's parent, if any. */
   private parentCall: string | undefined;
 
+  /** The chat's pin tail key: a user message's tail with it is the host's own, not shown (pins.ts). */
+  posterKey: string | null = null;
+
   constructor(cwd: string, saveImage: ImageSaver | null = null, tools: ToolMap = NO_TOOLS) {
     this.cwd = cwd;
     this.saveImage = saveImage;
@@ -211,7 +214,7 @@ export class Timeline {
 
   addUser(raw: string, images: number, source: UserSource, sender?: string, ts = Date.now(), blocks: ImageBlock[] = [], skills?: SkillRef[]): UserItem {
     this.carry = {};
-    const { text, from } = senderOf(stripPosterTail(raw), source, sender);
+    const { text, from } = senderOf(stripPosterTail(raw, this.posterKey), source, sender);
     const item = this.add<UserItem>({ id: newId("u"), kind: "user", ts, text: bounded(text), images: Math.max(images, blocks.length), source, ...(from ? { from } : {}), ...(skills?.length ? { skills } : {}) });
     if (!item.parent) {
       this.turnStart = { userId: item.id, plan: this.plan, marker: this.turnMarker };
@@ -224,7 +227,7 @@ export class Timeline {
 
   /** A sent message's echo: the agent's text (an expanded template), the skills it ran, its images and time. */
   confirmUser(item: UserItem, raw: string, blocks: ImageBlock[], ts?: number, skills?: SkillRef[]): void {
-    const { text } = senderOf(stripPosterTail(raw), item.source, item.from);
+    const { text } = senderOf(stripPosterTail(raw, this.posterKey), item.source, item.from);
     if (skills?.length) {
       item.skills = skills;
       item.text = bounded(text);

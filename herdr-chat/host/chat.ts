@@ -266,6 +266,7 @@ export class Chat {
   constructor(opts: ChatOptions) {
     this.opts = opts;
     this.adapter = opts.adapter;
+    if (opts.stateDir) this.pins = new PinBoard(join(opts.stateDir, "pins", `${opts.chat}.json`));
     this.timeline = this.newTimeline();
     this.render = new Renderer(opts.imageDir ?? null, (id) => this.timeline.rawOutput.get(id), opts.log);
     this.files = new FileIndex(opts.cwd);
@@ -276,12 +277,8 @@ export class Chat {
       statuses: [], widgets: [], title: null, editorText: null, commands: [],
       provider: this.adapter.id, providerName: this.adapter.name, capabilities: structuredClone(this.adapter.capabilities), permissionMode: null,
       // Until start() knows the session: a client may connect before it runs (main.ts listens first).
-      handoff: null, conflict: null, git: null, historyPending: true, pins: null,
+      handoff: null, conflict: null, git: null, historyPending: true, pins: this.pins?.view() ?? null,
     };
-    if (opts.stateDir) {
-      this.pins = new PinBoard(join(opts.stateDir, "pins", `${opts.chat}.json`));
-      this.state.pins = this.pins.view();
-    }
     this.state.commands = this.menu();
     this.git = new GitWatch(opts.cwd, (git) => this.set({ git }), opts.log);
   }
@@ -307,6 +304,12 @@ export class Chat {
   }
 
   private newTimeline(): Timeline {
+    const t = this.makeTimeline();
+    t.posterKey = this.pins?.key ?? null;
+    return t;
+  }
+
+  private makeTimeline(): Timeline {
     const dir = this.opts.imageDir;
     if (!dir) return new Timeline(this.opts.cwd, null, this.adapter.tools);
     const EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg", "image/gif": "gif", "image/webp": "webp" };
@@ -1874,7 +1877,7 @@ export class Chat {
 
   /** A message as the person would type it again: a skill as its `/command`. */
   private asTyped(text: string): string {
-    const s = this.withSkills(stripPosterTail(text));
+    const s = this.withSkills(stripPosterTail(text, this.pins?.key ?? null));
     return typedText(s.text, s.skills);
   }
 
@@ -2188,7 +2191,7 @@ export class Chat {
   private pinTarget(p: { text: string; item?: string }): string | undefined {
     const msgs = this.timeline.items.filter((i) => i.kind === "user" || i.kind === "assistant");
     if (p.item && msgs.some((i) => i.id === p.item)) return p.item;
-    return msgs.findLast((i) => stripPosterTail((i as { text?: string }).text ?? "").trim() === p.text)?.id;
+    return msgs.findLast((i) => stripPosterTail((i as { text?: string }).text ?? "", this.pins?.key ?? null).trim() === p.text)?.id;
   }
 
   /** The agent's own change is in its context: no tail for it (unless it still needs the whole poster). */
@@ -2207,7 +2210,7 @@ export class Chat {
     const key = this.pinsKey();
     if (key === this.pinsSentRev) return null;
     this.pinsSentRev = key;
-    return posterTail(this.pins.view(), PIN_COMMAND);
+    return posterTail(this.pins.view(), PIN_COMMAND, this.pins.key);
   }
 
   /** The `op` dispatcher used by the server. */
