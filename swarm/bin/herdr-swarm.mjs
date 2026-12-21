@@ -316,6 +316,74 @@ export function createServer({
     return map;
   }
 
+  // herdr-chat registry: chats/<chat>.json = {chat, terminal, sessionFile}. A herdr restart re-hosts the same
+  // Claude session under a NEW terminal and chat id, so identity is the sessionFile, not the terminal.
+  function readChatRegistry() {
+    const dir = path.join(chatStateDir(), 'chats');
+    let names = [];
+    try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')); } catch { return []; }
+    const out = [];
+    for (const n of names) {
+      const reg = readJson(path.join(dir, n), null);
+      if (reg && typeof reg === 'object') out.push({ chatId: reg.chat || n.slice(0, -5), terminal: reg.terminal ?? null, sessionFile: reg.sessionFile ?? null, startedAt: Number(reg.startedAt) || 0 });
+    }
+    return out;
+  }
+
+  // chatId/sessionFile of the chat hosted on `terminal` (or named `chatId`), or {} when the registry has no match.
+  function chatIdentity({ terminal = null, chatId = null } = {}) {
+    const hit = readChatRegistry().find((r) => (chatId && r.chatId === chatId) || (terminal && r.terminal === terminal));
+    return hit ? { chatId: hit.chatId, ...(hit.sessionFile ? { sessionFile: hit.sessionFile } : {}) } : {};
+  }
+
+  const isLiveTerm = (t) => Boolean(t) && (t.state === undefined || t.state === 'live');
+
+  // One record (coordinator or member): its stored terminal if live, else the live terminal of the same chat
+  // (same sessionFile, or same chatId), persisted back to members.json. `terminals` = the `hc ls` list.
+  // An empty list means hc could not be asked, so the stored terminal stands unverified.
+  function resolveRecordTerminal(swarmId, membersData, who, terminals) {
+    const rec = who === 'coordinator' ? membersData.coordinator : membersData.members?.[who];
+    if (!rec) return { terminal: null, unresolved: true, reason: 'no such record' };
+    if (!terminals.length) return { terminal: rec.terminal ?? null, verified: false, unresolved: !rec.terminal };
+    const live = liveMapFrom(terminals);
+    if (rec.terminal && isLiveTerm(live[rec.terminal])) return { terminal: rec.terminal, verified: true };
+    if (!rec.chatId && !rec.sessionFile) return { terminal: rec.terminal ?? null, unresolved: true, reason: `terminal ${rec.terminal ?? '?'} is not live and no chat identity is recorded` };
+    const cands = readChatRegistry()
+      .filter((r) => r.terminal && isLiveTerm(live[r.terminal]) && ((rec.sessionFile && r.sessionFile === rec.sessionFile) || (rec.chatId && r.chatId === rec.chatId)))
+      .sort((a, b) => b.startedAt - a.startedAt);
+    const hit = cands[0];
+    if (!hit) return { terminal: rec.terminal ?? null, unresolved: true, reason: `terminal ${rec.terminal ?? '?'} is not live and its chat has no live terminal` };
+    const from = rec.terminal;
+    rec.terminal = hit.terminal;
+    rec.chatId = hit.chatId;
+    if (hit.sessionFile) rec.sessionFile = hit.sessionFile;
+    if (who === 'coordinator') {
+      const plan = readPlan(appHome, swarmId);
+      if (plan?.coordinatorTerminal) { plan.coordinatorTerminal = hit.terminal; writePlan(appHome, swarmId, plan); }
+    }
+    writeMembers(appHome, swarmId, membersData);
+    appendPost(appHome, swarmId, { ts: now(), from: 'watchdog', to: [], text: `${who} moved ${from} -> ${hit.terminal}`, channel: 'system', kind: 'system' });
+    return { terminal: hit.terminal, verified: true, rebound: { from, to: hit.terminal } };
+  }
+
+  // The one resolver every wake path uses. Mutates membersData when given (callers hold a copy they write later).
+  async function resolveCoordinatorTerminal(swarmId, { membersData = null, terminals = null } = {}) {
+    const md = membersData ?? readMembers(appHome, swarmId);
+    if (!md?.coordinator) return { terminal: null, unresolved: true, reason: 'no coordinator' };
+    return resolveRecordTerminal(swarmId, md, 'coordinator', terminals ?? (await listHcTerminals()));
+  }
+
+  // Rebinds every member whose terminal died but whose chat lives on elsewhere.
+  async function rebindMembers(swarmId, membersData, terminals) {
+    const moved = [];
+    for (const [name, m] of Object.entries(membersData.members ?? {})) {
+      if (!m || m.status === 'killed') continue;
+      const r = resolveRecordTerminal(swarmId, membersData, name, terminals);
+      if (r.rebound) moved.push({ name, ...r.rebound });
+    }
+    return moved;
+  }
+
   // The alerted keys survive an MCP restart: <swarm>/watchdog.json.
   const alertedFile = (swarmId) => path.join(swarmDir(appHome, swarmId), 'watchdog.json');
   function saveAlerted(swarmId, meta) {
@@ -326,8 +394,12 @@ export function createServer({
   function isCoordinatorProcess(swarmId) {
     const me = env.HC_TERMINAL_ID;
     if (!me) return true;
-    const coord = readMembers(appHome, swarmId)?.coordinator?.terminal ?? readPlan(appHome, swarmId)?.coordinatorTerminal ?? null;
-    return !coord || coord === me;
+    const rec = readMembers(appHome, swarmId)?.coordinator;
+    const coord = rec?.terminal ?? readPlan(appHome, swarmId)?.coordinatorTerminal ?? null;
+    if (!coord || coord === me) return true;
+    // A re-hosted coordinator chat runs under a new terminal: same session or chat id still counts.
+    const mine = chatIdentity({ terminal: me });
+    return Boolean((mine.sessionFile && mine.sessionFile === rec?.sessionFile) || (mine.chatId && mine.chatId === rec?.chatId));
   }
 
   function touchWatchdog(swarmId) {
@@ -366,6 +438,7 @@ export function createServer({
         watchedSwarms.delete(swarmId);
         continue;
       }
+      await rebindMembers(swarmId, membersData, terminals);
       const activeEntries = Object.entries(membersData.members ?? {}).filter(([, m]) => m && m.status !== 'killed');
       if (!activeEntries.length) {
         watchedSwarms.delete(swarmId);
@@ -404,7 +477,8 @@ export function createServer({
         }
 
         const freshMembers = readMembers(appHome, swarmId);
-        const coordTerm = (freshMembers ?? membersData).coordinator?.terminal;
+        const coordRes = await resolveCoordinatorTerminal(swarmId, { membersData: freshMembers ?? membersData, terminals });
+        const coordTerm = coordRes.terminal;
         const text = autoSwitched
           ? `@coordinator [auto-failover] @${wName} hit ${autoSwitched.from} quota and seamlessly switched to ${autoSwitched.to} (same worktree & context, continuing now).`
           : `@coordinator [rate-limit] @${wName} hit ${m.provider} quota (${rl.message || 'rate limited'}). Switch with swarm_switch(swarm_id="${swarmId}", name="${wName}", provider="${nextProvider || 'claude'}").`;
@@ -432,6 +506,7 @@ export function createServer({
           kind: 'rate-limit',
           worker: wName,
           delivered,
+          ...(coordRes.unresolved ? { unresolved: coordRes.reason } : {}),
           autoSwitched,
           rateLimit: rl,
         });
@@ -460,14 +535,15 @@ export function createServer({
         kind: 'stall',
       });
       meta.lastAlertSeq = entry.seq;
-      const coordTerm = freshMembers.coordinator?.terminal;
+      const coordRes = await resolveCoordinatorTerminal(swarmId, { membersData: freshMembers, terminals });
+      const coordTerm = coordRes.terminal;
       let delivered = false;
       if (coordTerm) {
         const envelope = `<swarm id="${swarmId}" seq="#${entry.seq}" from="@watchdog" kind="stall">\n${text}\n</swarm>`;
         const r = await exec('hc', ['send', coordTerm, envelope], { timeout: 10000, allowFail: true });
         delivered = r.code === 0;
       }
-      alerts.push({ swarmId, seq: entry.seq, delivered, ...diag });
+      alerts.push({ swarmId, seq: entry.seq, delivered, ...(coordRes.unresolved ? { unresolved: coordRes.reason } : {}), ...diag });
     }
     stopWatchdogIfEmpty();
     return alerts;
@@ -620,14 +696,22 @@ export function createServer({
       createdAt: existingPlan?.createdAt ?? ts,
       updatedAt: ts,
     };
+    const coordTerminal =
+      args.coordinator_terminal !== undefined
+        ? args.coordinator_terminal || null
+        : existingMembers?.coordinator?.terminal ?? env.HC_TERMINAL_ID ?? null;
+    // The coordinator's chat identity survives a re-host under a new terminal; unchanged terminal keeps what was recorded.
+    const prevCoord = existingMembers?.coordinator;
+    const coordIdentity = prevCoord?.terminal === coordTerminal && prevCoord?.sessionFile
+      ? { chatId: prevCoord.chatId, sessionFile: prevCoord.sessionFile }
+      : chatIdentity({ terminal: coordTerminal });
     const membersData = {
       swarmId,
       coordinator: {
         name: 'coordinator',
-        terminal:
-          args.coordinator_terminal !== undefined
-            ? args.coordinator_terminal || null
-            : existingMembers?.coordinator?.terminal ?? env.HC_TERMINAL_ID ?? null,
+        terminal: coordTerminal,
+        ...(coordIdentity.chatId ? { chatId: coordIdentity.chatId } : {}),
+        ...(coordIdentity.sessionFile ? { sessionFile: coordIdentity.sessionFile } : {}),
         provider:
           args.coordinator_provider !== undefined
             ? args.coordinator_provider || null
@@ -876,6 +960,7 @@ export function createServer({
       fallbackProviders,
       terminal: term,
       chatId,
+      ...(chatIdentity({ chatId, terminal: term }).sessionFile ? { sessionFile: chatIdentity({ chatId, terminal: term }).sessionFile } : {}),
       cwd: targetCwd,
       worktreePath: worktreeInfo?.worktreePath ?? null,
       branch: worktreeInfo?.branch ?? null,
@@ -889,6 +974,9 @@ export function createServer({
       logPath,
       switchHistory: [],
     };
+    if (membersData.coordinator?.terminal && !membersData.coordinator.sessionFile) {
+      Object.assign(membersData.coordinator, chatIdentity({ terminal: membersData.coordinator.terminal }));
+    }
     writeMembers(appHome, swarmId, membersData);
 
     plan.tasks = { ...(plan.tasks ?? {}), [name]: String(args.brief).slice(0, 140) };
@@ -970,6 +1058,7 @@ export function createServer({
     const delivered = [];
     const skipped = [];
     const envelope = `<swarm id="${swarmId}" seq="#${entry.seq}" from="@${from}">\n${entry.text}\n</swarm>`;
+    const terminals = targets.length ? await listHcTerminals() : [];
 
     for (const target of targets) {
       const rec = target === 'coordinator' ? membersData.coordinator : membersData.members?.[target];
@@ -977,6 +1066,7 @@ export function createServer({
         skipped.push({ target, reason: 'not active' });
         continue;
       }
+      const res = resolveRecordTerminal(swarmId, membersData, target, terminals);
       if (!rec.terminal) {
         skipped.push({ target, reason: 'no terminal address' });
         continue;
@@ -992,9 +1082,9 @@ export function createServer({
       }
       const r = await exec('hc', ['send', rec.terminal, envelope], { timeout: 10000, allowFail: true });
       if (r.code === 0) {
-        delivered.push({ target, terminal: rec.terminal });
+        delivered.push({ target, terminal: rec.terminal, ...(res.unresolved ? { unresolved: res.reason } : {}) });
       } else {
-        skipped.push({ target, terminal: rec.terminal, reason: r.stderr.trim() || `exit ${r.code}` });
+        skipped.push({ target, terminal: rec.terminal, ...(res.unresolved ? { unresolved: res.reason } : {}), reason: r.stderr.trim() || `exit ${r.code}` });
       }
     }
 
@@ -1634,6 +1724,19 @@ export function createServer({
         return [plan?.coordinator?.terminal, mem?.coordinator?.terminal, ...Object.values(mem?.members ?? {}).map((m) => m?.terminal)].some((t) => t && mine.has(t));
       });
       chosenId = hit?.swarmId ?? null;
+      if (!chosenId) {
+        // A chat re-hosted under a new terminal still finds its Quest through its session file or chat id.
+        const ids = [...mine].map((t) => chatIdentity({ terminal: t }));
+        const sessions = new Set(ids.map((i) => i.sessionFile).filter(Boolean));
+        const chats = new Set(ids.map((i) => i.chatId).filter(Boolean));
+        const same = (r) => r && ((r.sessionFile && sessions.has(r.sessionFile)) || (r.chatId && chats.has(r.chatId)));
+        if (sessions.size || chats.size) {
+          chosenId = herdrSwarms.find((s) => {
+            const mem = readMembers(appHome, s.swarmId);
+            return same(mem?.coordinator) || Object.values(mem?.members ?? {}).some(same);
+          })?.swarmId ?? null;
+        }
+      }
     }
     if (!chosenId && args.cwd) {
       // The chat's folder lies inside the swarm's folder (never the other way round, or a chat in ~ would match everything).
