@@ -127,7 +127,14 @@ export function modelLabel(model) {
 
 /** Any done / VERIFIED post by this member. */
 export function hasDonePost(posts, name) {
-  return (Array.isArray(posts) ? posts : []).some((p) => p?.from === name && (p.kind === "done" || /^\s*VERIFIED\b/.test(p.text || "")));
+  return (Array.isArray(posts) ? posts : []).some((p) => p?.from === name && (p.kind === "done" || /^\s*VERIFIED\b/.test(p.text || "") || saysDone(p, name)));
+}
+
+/** A plain message that opens "@coordinator <name> done" / "DONE": workers briefed before kind="done" was required report this way. */
+function saysDone(p, name) {
+  if (p.kind && p.kind !== "message") return false;
+  const who = String(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`^\\s*(@[\\w-]+\\s+)*(${who}\\s+)?done\\b`, "i").test(p.text || "");
 }
 
 /** A worker whose latest post is kind "done" and who is idle again has finished: the Hearth, not the desk. */

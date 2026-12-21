@@ -522,6 +522,7 @@ export function buildWorkerBrief({
     '3. Team communication (via herdr-swarm MCP):',
     `   - Call swarm_read(swarm_id="${swarmId}", reader="${name}") to catch up on board messages.`,
     `   - When done, blocked, or handing off to a teammate (e.g. @verifier or @coordinator), call swarm_post(swarm_id="${swarmId}", from="${name}", text="...") citing TOUCHED files, proof commands run, and any blockers.`,
+    `   - Your final post when finished MUST use kind="done" (swarm_post(..., kind="done")): the plan marks your step complete only from that. Use kind="blocked" when you cannot continue.`,
     '   - @mentions wake targets automatically via hc send (0 tokens while idle); do not sleep/poll in a loop.',
     '4. Never stop or restart shared servers, databases, or simulators you did not start.',
     '</swarm>',

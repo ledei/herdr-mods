@@ -616,6 +616,17 @@ test("plan progress: an idle reviewer with a review post is done; a working one 
   assert.equal(deriveProgress(busy, assignBays(busy).workers).steps[0].status, "working");
 });
 
+test("plan progress: a message that opens '@coordinator <name> done' finishes the step; 'not done' and other kinds do not", () => {
+  const members = { a: { status: "active", live: { status: "idle", state: "live" } }, b: { status: "active", live: { status: "idle", state: "live" } }, c: { status: "active", live: { status: "idle", state: "live" } } };
+  const posts = [
+    { seq: 1, from: "a", kind: "message", text: "@coordinator a DONE (2 commits on swarm/x)", ts: 1 },
+    { seq: 2, from: "b", kind: "message", text: "@coordinator b is not done yet, still testing", ts: 2 },
+    { seq: 3, from: "c", kind: "blocked", text: "@coordinator c done? need a decision", ts: 3 },
+  ];
+  const sel = { plan: { tasks: [{ title: "A", owner: "a" }, { title: "B", owner: "b" }, { title: "C", owner: "c" }] }, members, posts };
+  assert.deepEqual(deriveProgress(sel, assignBays(sel).workers).steps.map((s) => s.status), ["done", "pending", "pending"]);
+});
+
 test("proof link parses PR URL and head sha; codex null model shows default", () => {
   const posts = [{ from: "w", text: "PR https://github.com/o/r/pull/12 head: 0123456789abcdef" }, { from: "w", text: "sha: deadbeef1" }];
   assert.deepEqual(proofOf(posts, "w"), { pr: "https://github.com/o/r/pull/12", sha: "deadbee", merged: false });
