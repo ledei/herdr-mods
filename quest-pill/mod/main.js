@@ -143,7 +143,7 @@ export default class QuestPill extends View {
       .child(title)
       .child(bar)
       .child(div().flex_none().text_size(11).text_color(t.muted).child(`${q.doneCount}/${total}`))
-      .when(q.reviewPending, (h) => h.child(div().id("qp-waiting").text_size(11.5).text_color(t.muted).child("Waiting for the reviewer's final done")))
+      .when(q.reviewPending, (h) => h.child(div().id("qp-waiting").flex_none().truncate().text_size(11.5).text_color(t.muted).child("Waiting for the reviewer's final done")))
       .child(div().flex_none().text_size(11).text_color(t.muted).child(open ? "⌃" : "⌄"));
     const col = v_flex().gap(6).items_center().child(head);
     if (open) {

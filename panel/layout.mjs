@@ -86,7 +86,7 @@ function preserveChat(target, source) {
   if (Array.isArray(source.floating)) {
     const chatFloats = source.floating.filter(usesChat);
     if (chatFloats.length) {
-      const cur = target.floating ?? [];
+      const cur = Array.isArray(target.floating) ? target.floating : [];
       const seenIds = new Set(cur.map((f) => f?.id).filter(Boolean));
       target.floating = [...cur, ...chatFloats.filter((f) => !f?.id || !seenIds.has(f.id)).map((f) => structuredClone(f))];
     }

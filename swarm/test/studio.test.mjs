@@ -727,3 +727,28 @@ test("fix round: nextQuestMap prunes keys whose swarm is gone (item 6)", async (
   assert.deepEqual(Object.keys(nextQuestMap({ a: q("old"), b: q("live") }, "b", q("live"), new Set(["live"]))), ["b"], "a prune alone is a change");
   assert.equal(nextQuestMap({ b: q("live") }, "b", q("live"), new Set(["live"])), null);
 });
+
+test("real swarm_plan via the CLI: the coordinator terminal comes from members.json and enables Complete quest", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { questSummary } = await import("../mod/view-state.js");
+  const tmp = mkTmp();
+  try {
+    const bin = path.resolve(import.meta.dirname, "../bin/herdr-swarm.mjs");
+    const env = { ...process.env, HERDR_APP_HOME: tmp, HC_TERMINAL_ID: "t77" };
+    const call = (...a) => JSON.parse(execFileSync("node", [bin, ...a], { env, encoding: "utf8", timeout: 20000 }));
+    const planOut = call("call", "swarm_plan", JSON.stringify({ swarm_id: "real1", title: "Real", cwd: tmp, tasks: { dev: "build it" } }));
+    const plan = JSON.parse(fs.readFileSync(path.join(tmp, "data/herdr-swarm/real1/plan.json"), "utf8"));
+    assert.equal(plan.coordinator?.terminal, undefined, "a real plan has no plan.coordinator.terminal");
+    assert.ok(planOut);
+    const snap = call("studio", "real1", tmp, "t77");
+    assert.equal(snap.selected.coordinatorTerminal, "t77");
+    const sel = { ...snap.selected, posts: [{ seq: 1, from: "dev", kind: "done", text: "done" }] };
+    assert.equal(questSummary(sel, [], ["t77"]).complete, true, "coordinator chat gets the button");
+    assert.equal(questSummary(sel, [], ["t5"]).complete, false, "another chat does not");
+    // the index row falls back to the members coordinator terminal too
+    const idx = JSON.parse(fs.readFileSync(path.join(tmp, "data/herdr-swarm/index.json"), "utf8"));
+    assert.equal(idx.swarms.find((s) => s.swarmId === "real1")?.coordinatorTerminal, "t77");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
