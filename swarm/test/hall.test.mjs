@@ -291,18 +291,21 @@ test("more researchers than Council seats keep their study", () => {
   assert.equal(at("archive"), 3, "the rest keep their study");
 });
 
-test("room life follows the hall clock and freezes with reduced motion", () => {
-  const a = lifeAt(0.1), b = lifeAt(0.5);
-  assert.notEqual(a.scroll, b.scroll, "the monitor scrolls a line every 0.33 s");
-  assert.equal(lifeAt(10, { summonAge: 0 }).ring.opacity, 1);
-  assert.ok(lifeAt(10, { summonAge: 1.2 }).ring.scale > 1.4);
-  assert.equal(lifeAt(10, { summonAge: 1.31 }).ring, null, "the summon plays once");
-  assert.equal(lifeAt(10).ring, null);
-  assert.ok(lifeAt(1.2).zz.dy < lifeAt(0.2).zz.dy, "z's rise");
+test("room life follows the hall clock; the summon plays once; reduced motion freezes it", () => {
+  assert.notEqual(lifeAt(0.1).scroll, lifeAt(0.5).scroll, "the monitor scrolls a line every 0.33 s");
+  const s0 = lifeAt(10, { summonAge: 0 }).summon;
+  assert.equal(s0.ring.opacity, 1);
+  assert.equal(s0.bar, 0);
+  const s1 = lifeAt(10, { summonAge: 0.6 }).summon;
+  assert.ok(s1.ring.scale > 1.2 && s1.bar > 0.9 && s1.glow > 0 && s1.sparks.length > 0, "ring opens, bar fills, sparks rise");
+  assert.ok(lifeAt(10, { summonAge: 1 }).summon.messenger > 0, "the messenger leaves toward the Forge");
+  assert.equal(lifeAt(10, { summonAge: 1 }).summon.ring, null, "the ring is over after 0.7 s");
+  assert.equal(lifeAt(10, { summonAge: 2.6 }).summon, null, "the summon plays once");
+  assert.equal(lifeAt(10).summon, null);
   const still = [0, 0.4, 1.7, 9].map((t) => lifeAt(t, { summonAge: 0.2, reduced: true }));
-  for (const s of still) assert.deepEqual(s, still[0], "reduced motion: nothing moves");
-  assert.equal(still[0].ring, null);
-  assert.equal(still[0].zz.opacity, 1);
+  for (const x of still) assert.deepEqual(x, still[0], "reduced motion: nothing moves");
+  assert.deepEqual(still[0].summon, { bar: 1, card: 1, glow: null, ring: null, sparks: [], messenger: null }, "its end state only");
+  assert.equal(lifeAt(3, { reduced: true }).scroll, 0);
 });
 
 test("a sleeper's badge says when it wakes, from the quota reset", () => {

@@ -213,14 +213,19 @@ const sig = (a) => `${a.card}|${a.state}|${a.dir}|${a.frame}|${a.x.toFixed(1)}|$
  * see changed.
  * @param {{ layout?: any, walkIn?: boolean, onJoin?: (name: string) => void }} [opts]
  */
+/** Steps every actor `dt` seconds toward its placement. opts: layout, walkIn (joiners enter at the gate), onJoin(name), instant (reduced motion: no walking). */
 export function stepActors(actors, placements, dt, opts = {}) {
   let changed = false;
   for (const [name, p] of placements) {
     let a = actors.get(name);
     if (!a) {
       const walkIn = Boolean(opts.walkIn && opts.layout);
-      a = createActor(name, p, walkIn); actors.set(name, a); changed = true;
+      a = createActor(name, p, walkIn && !opts.instant); actors.set(name, a); changed = true;
       if (walkIn) opts.onJoin?.(name);
+    }
+    // Reduced motion: nobody walks; an agent whose place changed is simply there.
+    if (opts.instant && (a.street || a.errand || a.card !== p.card || a.col !== p.col || a.row !== p.row)) {
+      a = createActor(name, p, false); actors.set(name, a); changed = true;
     }
     const before = sig(a);
     updateActor(a, p, dt, opts.layout, actors);

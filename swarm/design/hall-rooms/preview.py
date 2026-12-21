@@ -63,6 +63,16 @@ def room(name):
                 for i in range(16 * k):
                     if tint and (i + j) % 6 == 0: out.P(x0 + i, y0 + j, tint, .55)
                     if i == 0 or j == 0: out.P(x0 + i, y0 + j, '#ff00ff', .35)
+    # Room life spots in cyan: rects (screen, glow, scan, mist) outlined, points (ring, candles, lamps, z's) as crosses.
+    L = R.get('life', {})
+    rects = [L[n][:4] for n in ('screen', 'glow') if n in L] + [v[:4] for v in L.get('mist', [])]
+    if 'scan' in L: x, y, w, h, rng = L['scan']; rects.append([x, y, w + rng, h])
+    pts = [L[n] for n in ('ring', 'zz') if n in L] + L.get('candles', []) + L.get('lamps', [])
+    for x, y, w, h in rects:
+        for i in range(int(w * k)): out.P(int(x * k) + i, int(y * k), '#00e5ff'); out.P(int(x * k) + i, int((y + h) * k) - 1, '#00e5ff')
+        for j in range(int(h * k)): out.P(int(x * k), int(y * k) + j, '#00e5ff'); out.P(int((x + w) * k) - 1, int(y * k) + j, '#00e5ff')
+    for x, y in pts:
+        for i in range(-6, 7): out.P(x * k + i, y * k, '#00e5ff'); out.P(x * k, y * k + i, '#00e5ff')
     out.save(os.path.join(d, 'preview.png'))
     return out
 

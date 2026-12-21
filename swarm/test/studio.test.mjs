@@ -534,6 +534,16 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     view.render(cx);
     assert.ok(renderedIds.has("hall-card-study-reviewer:rev") && renderedIds.has("spr-rev") && renderedIds.has("bay-rev"), "a reviewer gets its own study");
     assert.equal(view.summon?.name, "rev", "the Keep plays its summon for the newcomer");
+    // Out of quota with reduced motion: rev is simply asleep in its cottage (no walk), z's over the bed.
+    view.reduceMotion = true;
+    const sel = view.snapshot.selected;
+    view.snapshot = { ...view.snapshot, selected: { ...sel, rateLimited: ["rev"], members: { ...sel.members, rev: { ...sel.members.rev, rateLimit: { message: "quota resets at 14:20" } } } } };
+    view.walk(cx);
+    assert.equal(view.actors.get("rev").state, "sleep", "no walk with reduced motion");
+    renderedIds.clear();
+    view.render(cx);
+    assert.ok(renderedIds.has("hall-card-cottage:rev") && renderedIds.has("zz-cottage:rev") && renderedIds.has("spr-rev"), "the sleeper lies in its cottage under drifting z's");
+    view.reduceMotion = false;
 
     // Plan tab: the goal's .md file is read on the poll and shown as markdown
     globalThis.__testPlanText = "# Plan\n\n- step one";

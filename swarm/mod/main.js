@@ -10,7 +10,7 @@ import {
 import {
   STAGE_W, STAGE_H, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, nextQuestMap, providerMeta, questSummary,
 } from "./view-state.js";
-import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, roomOf, roomData, cardTitle, ownerOf, tileXY, lifeAt, wakesAt, TILE, HEAD_PT, BAR_PT } from "./hall.js";
+import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, roomOf, roomData, cardTitle, ownerOf, tileXY, lifeAt, wakesAt, SUMMON_SEC, TILE, HEAD_PT, BAR_PT } from "./hall.js";
 import { stepActors, poseOf, spritePath, sleepPath, spriteRect, startErrand, lookAtViewer, isSeated, CHAR_ZY_OFFSET } from "./motion.js";
 
 const log = devlog("swarm");
@@ -296,13 +296,17 @@ export default class SwarmStudio extends View {
     if (st.empty) return WALK_IDLE_MS;
     const hall = this.hallState(st);
     this.queueErrands();
-    this.runErrands();
+    if (!this.reduceMotion) this.runErrands();
     // The first step after a swarm (re)loads places everyone; agents that join later walk in from the street.
     const onJoin = (name) => { if (name !== "coordinator") this.summon = { name, at: this.hallClock }; };
-    const moved = stepActors(this.actors, hall.placements, dt, { layout: hall.layout, walkIn: this.hallWarm, onJoin });
+    const moved = stepActors(this.actors, hall.placements, dt, { layout: hall.layout, walkIn: this.hallWarm, onJoin, instant: this.reduceMotion });
     this.hallWarm = true;
-    if (moved) cx.notify();
-    return moved ? WALK_MS : WALK_IDLE_MS;
+    // Clock-driven room life (the summon, a scrolling monitor) needs repaints even when nobody walks.
+    const summoning = this.summon && this.hallClock - this.summon.at < SUMMON_SEC;
+    const typing = !this.reduceMotion && [...this.actors.values()].some((a) => a.state === "type");
+    if (moved || summoning || typing) cx.notify();
+    if (this.summon && !summoning) this.summon = null;
+    return moved || (summoning && !this.reduceMotion) ? WALK_MS : WALK_IDLE_MS;
   }
 
   /** New board posts become walks: the author goes over to the one they @mentioned (or to the table for @all). */
@@ -1009,20 +1013,38 @@ export default class SwarmStudio extends View {
         fx.push(div().id(`scan-${id}`).absolute().left(px(x)).top(px(y)).w(px(w)).h(Math.max(1, px(h))).bg(hexAlpha("#7ff6ff", 0.6))
           .when(!reduced, (e) => e.loop("left", { from: px(x), to: px(x + range), period: 3000 })));
       }
-      if (life.zz && here.some((x) => x.mode === "sleep") && ownerActor?.state === "sleep") {
-        const { zz } = lifeAt(clock, { reduced });
-        fx.push(div().id(`zz-${id}`).absolute().left(px(life.zz[0])).top(px(life.zz[1] - 12) + px(zz.dy)).opacity(zz.opacity)
+      const sleeper = who.find((w) => w.card === id && w.pose.sleep);
+      if (life.zz && sleeper) {
+        // Z's drift up and fade over the sleeper (native loops); with reduced motion they stay put.
+        const top = px(life.zz[1] - 12);
+        fx.push(div().id(`zz-${id}`).absolute().left(px(life.zz[0])).top(top).opacity(0.85)
+          .when(!reduced, (e) => e.loop("top", { from: top, to: top - px(6), period: 2400 }).loop("opacity", { from: 0.9, to: 0.15, period: 2400 }))
           .text_size(Math.max(7, px(8))).font_bold().text_color("#cfd8ff").child("z z"));
       }
-      if (id === "keep" && this.summon && summonAge < 2.5) {
-        // Summon: a gold ring opens around the chair once per spawn and the card names the new worker.
-        const ring = lifeAt(clock, { summonAge, reduced }).ring;
-        if (ring) {
-          const r = 30 * ring.scale;
-          fx.push(div().absolute().left(px(life.ring[0] - r)).top(px(life.ring[1] - r)).w(px(2 * r)).h(px(2 * r)).rounded_full()
-            .border_2().border_color("#ffd98a").opacity(ring.opacity));
+      const summon = id === "keep" && this.summon ? lifeAt(clock, { summonAge, reduced }).summon : null;
+      if (summon) {
+        // Summon, once per spawn (ForgeRooms): the monitor bar fills, a glow and a gold ring open around the chair,
+        // sparks rise, a messenger spark leaves by the door toward the Forge, and the card names the new worker.
+        const [cx0, cy0] = life.ring;
+        if (life.screen) {
+          const [sx, sy, sw, sh] = life.screen;
+          fx.push(div().absolute().left(px(sx + 2)).top(px(sy + sh - 3)).w(px((sw - 4) * summon.bar)).h(Math.max(1, px(2))).bg("#ffd98a"));
         }
-        fx.push(h_flex().absolute().left(0).top(px(4)).w(artW).justify_center()
+        if (summon.glow) fx.push(div().absolute().left(px(cx0 - 28)).top(px(cy0 - 22)).w(px(56)).h(px(44)).rounded_full().bg(hexAlpha("#ffd98a", 0.25 * summon.glow)));
+        if (summon.ring) {
+          const r = 30 * summon.ring.scale;
+          fx.push(div().absolute().left(px(cx0 - r)).top(px(cy0 - r)).w(px(2 * r)).h(px(2 * r)).rounded_full()
+            .border_2().border_color("#ffd98a").opacity(summon.ring.opacity));
+        }
+        for (const k of summon.sparks) {
+          const x = cx0 - 12 + k.i * 8, y = cy0 - 8 - 26 * k.rise;
+          fx.push(div().absolute().left(px(x)).top(px(y)).w(px(2)).h(px(2)).bg("#fff1c2").opacity(k.opacity));
+        }
+        if (summon.messenger !== null) {
+          const x = cx0 + (d.doorX - cx0) * summon.messenger, y = cy0 + (d.h - 6 - cy0) * summon.messenger;
+          fx.push(div().absolute().left(px(x - 2)).top(px(y - 2)).w(px(4)).h(px(4)).rounded_full().bg("#ffd98a"));
+        }
+        fx.push(h_flex().absolute().left(0).top(px(4)).w(artW).justify_center().opacity(summon.card)
           .child(div().px(6).py(1).rounded(4).bg("#0d1018dd").border_1().border_color(hexAlpha("#ffd98a", 0.6))
             .text_size(9.5).font_semibold().text_color("#ffd98a").child(`${this.summon.name} summoned`)));
       }
@@ -1110,17 +1132,8 @@ export default class SwarmStudio extends View {
         }));
     }
 
-    // "+ Spawn" sits on the first free Forge desk; without one it is a button in the bar.
-    const fd = !st.readOnly && hall.freeDesk && L.cards[hall.freeDesk.card];
+    // "+ Spawn" is a button in the bar (every smith gets its own room, so there is no free desk to put it on).
     const openSpawn = (_e, cx) => { this.spawnOpen = true; cx.notify(); };
-    const spawnEl = fd ? div().id("empty-bay-spawn").absolute()
-      .left(px(fd.x + hall.freeDesk.col * TILE) - 22).top(px(fd.y + fd.head + hall.freeDesk.row * TILE) - 6)
-      .px(6).py(2).rounded(6).cursor_pointer()
-      .bg("#0d1018cc").border_1().border_color("#3f475a")
-      .text_size(9.5).font_medium().text_color("#cbd5e1")
-      .hover((h) => h.border_color(p.accent).text_color("#ffffff"))
-      .on_click(openSpawn)
-      .child("+ Spawn") : null;
 
     const barPill = (id, label, onClick) => h_flex().id(id).h(16).px(6).items_center().rounded(5).cursor_pointer()
       .bg("#12151fee").border_1().border_color("#384152").text_size(9.5).font_medium().text_color("#cbd5e1")
@@ -1131,7 +1144,7 @@ export default class SwarmStudio extends View {
         .child(currentStepText(st.progress, st.ended)))
       .when(hall.overflow.length > 0, (el) => el.child(div().id("hall-overflow").h(16).px(6).flex().items_center().rounded(5)
         .bg("#0d1018dd").border_1().border_color(p.border).text_size(9.5).text_color("#cbd5e1").child(`+${hall.overflow.length} more`)))
-      .when(!st.readOnly && !fd, (el) => el.child(barPill("hall-spawn", "+ Spawn", openSpawn)))
+      .when(!st.readOnly, (el) => el.child(barPill("hall-spawn", "+ Spawn", openSpawn)))
       .child(div().flex_none().w(150).child(this.renderPlanPopover(st, p, st.progress)));
 
     const hallEl = div().id("studio-stage").relative().w(stageW).h(hall.hallH).flex_none().overflow_hidden().bg("#37312c")
@@ -1139,8 +1152,7 @@ export default class SwarmStudio extends View {
       .children(cardEls)
       .children(walkerEls)
       .children(labelEls)
-      .children(clickEls)
-      .children(spawnEl ? [spawnEl] : []);
+      .children(clickEls);
     const view = L.scroll
       ? div().id("hall-scroll").w(stageW).h(hall.viewH).overflow_y_scroll().child(hallEl)
       : div().id("hall-view").w(stageW).h(hall.viewH).overflow_hidden().child(hallEl);

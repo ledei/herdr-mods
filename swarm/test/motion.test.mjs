@@ -151,3 +151,18 @@ test("out of quota: the agent walks to its cottage and lies down asleep", () => 
   assert.deepEqual([a.card, a.col, a.row, a.state], ["cottage:z", ...at("cottage:z", "bed-1"), "sleep"]);
   assert.deepEqual(poseOf(a), { dir: "d", frame: 0, sleep: true });
 });
+
+test("reduced motion: nobody walks; a joiner and a mover are simply in place, the joiner still announced", () => {
+  const actors = new Map();
+  stepActors(actors, new Map([["a", place("smith-1:a", "desk-1")]]), 0.05, { layout: LAYOUT, instant: true });
+  const joined = [];
+  const pl = new Map([["a", place("study-reader:a", "study-1")], ["b", place("smith-2:b", "desk-1")]]);
+  stepActors(actors, pl, 0.05, { layout: LAYOUT, walkIn: true, instant: true, onJoin: (n) => joined.push(n) });
+  assert.deepEqual(joined, ["b"]);
+  for (const [n, p] of pl) {
+    const a = actors.get(n);
+    assert.equal(a.street, null);
+    assert.notEqual(a.state, "walk");
+    assert.deepEqual([a.card, a.col, a.row], [p.card, p.col, p.row]);
+  }
+});

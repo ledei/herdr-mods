@@ -26,7 +26,7 @@ const smith = (n, extra = {}) => ({
   walls: [[0, 0, 128, 62], [0, 0, 6, H], [122, 0, 6, H], [32, 62, 64, 20], ...(extra.walls || [])],
   spots: { "desk-1": [64, 82, "u", "seat"] },
   door: [64, 146], enter: [64, 130],
-  life: { screen: [39, 41, 50, 9, "#14110a"], glow: [84, 44, 28, 22, "#ffb84a"] },
+  life: { screen: [39, 41, 50, 9, "#14110a"], glow: [74, 48, 30, 24, "#ffb84a"] },
 });
 
 export const ROOMS = {
@@ -39,7 +39,7 @@ export const ROOMS = {
     spots: { "keep-1": [128, 118, "u", "seat"], "stand-1": [80, 102, "r", "stand"], "stand-2": [176, 102, "l", "stand"], "stand-3": [160, 134, "l", "stand"] },
     door: [104, 150], enter: [104, 134],
     // Monitor screen over the desk art, desk lamp glow, the summon ring around the chair.
-    life: { screen: [103, 77, 50, 9, "#081620"], glow: [150, 62, 30, 24, "#ffb84a"], ring: [128, 104] },
+    life: { screen: [103, 77, 50, 9, "#081620"], glow: [138, 84, 30, 24, "#ffb84a"], ring: [128, 104] },
   },
   "smith-1": smith(1, { walls: [[6, 64, 20, 28], [100, 72, 22, 22], [8, 96, 18, 16], [106, 96, 16, 34]] }),
   "smith-2": smith(2, { walls: [[8, 98, 18, 34], [102, 84, 20, 22]] }),
@@ -73,7 +73,7 @@ export const ROOMS = {
     walls: [[0, 0, 144, 78], [0, 78, 34, 46], [110, 78, 34, 46], [60, 104, 52, 34]],
     spots: { "lab-1": [72, 102, "d", "seat"] },
     door: [72, 150], enter: [88, 150],
-    life: { scan: [20, 30, 20, 2, 84] },
+    life: { scan: [44, 30, 12, 2, 46] },
   },
   cottage: {
     title: "Cottage", base: "quota-cottage-160.png", w: 112, ox: 0, oy: 2,
