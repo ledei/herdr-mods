@@ -27,7 +27,7 @@ export function errorLine(res) {
   return String(msg).split("\n")[0];
 }
 
-const MAX_W = 420;
+const MAX_W = 480;
 const firstLine = (x) => String(x ?? "").split("\n")[0];
 
 export default class QuestPill extends View {
@@ -115,7 +115,7 @@ export default class QuestPill extends View {
     if (!q) return div();
     const id = q.swarmId;
     const total = q.totalCount;
-    const title = div().min_w(0).max_w(260).truncate().text_size(11.5).text_color(t.muted).child(q.title);
+    const title = div().min_w(56).max_w(240).truncate().text_size(11.5).text_color(t.muted).child(q.title);
     const err = this.errorBy[id] ? div().id("qp-error").max_w(MAX_W).truncate().text_size(11.5).text_color(t.blocked).child(this.errorBy[id]) : null;
 
     if (q.planDone) {
@@ -145,20 +145,26 @@ export default class QuestPill extends View {
       .child(title)
       .child(bar)
       .child(div().flex_none().text_size(11).text_color(t.muted).child(`${q.doneCount}/${total}`))
-      .when(q.reviewPending, (h) => h.child(div().id("qp-waiting").flex_none().truncate().text_size(11.5).text_color(t.muted).child("Waiting for the reviewer's final done")))
+      .when(q.reviewPending, (h) => h.child(div().id("qp-waiting").flex_none().truncate().text_size(11.5).text_color(t.muted).child("Waiting for reviewer")))
       .child(div().flex_none().text_size(11).text_color(t.muted).child(open ? "⌃" : "⌄"));
     const col = v_flex().gap(6).child(head);
     if (open) {
       col.child(v_flex().id("qp-steps").w(340).pt(6).border_t(1).border_color(t.border)
         .child(h_flex().id("qp-steps-head").h(32).px(8).gap(8).items_center()
-          .child(div().min_w(0).max_w(140).truncate().text_size(12).font_semibold().text_color(t.foreground).child(q.title))
-          .child(div().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(`Complete the quest once all ${total} steps are done`)))
-        .children(q.steps.map((s, i) => h_flex().id(`qp-step-${i}`).h(32).px(8).gap(9).items_center().text_size(12.5)
-          .child(div().w(16).h(16).rounded(99).border(1).border_color(s.status === "done" ? t.done : t.border)
-            .text_size(10).text_color(t.done).child(s.status === "done" ? "✓" : ""))
-          .child(div().flex_1().min_w(0).truncate().text_color(s.status === "done" ? t.muted : t.foreground).child(s.title))
-          .child(div().text_size(11.5).text_color(t.dim).child(s.owner ? `@${s.owner}` : ""))
-          .child(div().text_size(11).text_color(t.done).child(s.status === "done" ? "Done" : "")))));
+          .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(q.title))
+          .child(div().flex_none().text_size(11.5).text_color(t.muted).child(`${q.doneCount} of ${total} done`)))
+        .children(q.steps.map((s, i) => {
+          // A plan step's title is often the whole worker brief; the owner then names the row.
+          const brief = !s.title || s.title.length > 44 || /[\/\n]/.test(s.title) || /^repo:/i.test(s.title);
+          const done = s.status === "done";
+          return h_flex().id(`qp-step-${i}`).h(32).px(8).gap(9).items_center().text_size(12.5)
+            .child(h_flex().w(16).h(16).flex_none().rounded(99).items_center().justify_center().text_size(10)
+              .when(done, (c) => c.bg(t.done).text_color(t.solid_foreground).child("✓"))
+              .when(!done, (c) => c.border(1).border_color(t.border)))
+            .child(div().flex_1().min_w(0).truncate().text_color(done ? t.muted : t.foreground).child(brief ? (s.owner || s.title || "Step") : s.title))
+            .child(div().flex_none().text_size(11.5).text_color(t.dim).child(!brief && s.owner ? `@${s.owner}` : ""))
+            .child(div().flex_none().text_size(11).text_color(t.done).child(done ? "Done" : ""));
+        })));
     }
     if (err) col.child(err);
     return col;

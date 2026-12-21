@@ -199,7 +199,7 @@ test("item 2: all steps shown done but one via review stays Ongoing with n/n and
   try {
     globalThis.__shared["swarm.quest"] = { [KEY]: { ...quest(["done", "done"]), planDone: false, complete: false, reviewPending: true } };
     const el = view.render(cx);
-    assert.match(textOf(el), /Ongoing quest .* 2\/2 \| Waiting for the reviewer's final done/);
+    assert.match(textOf(el), /Ongoing quest .* 2\/2 \| Waiting for reviewer/);
     assert.equal(byId(el, "qp-complete"), null);
   } finally { hooks.deregister(); }
 });
@@ -231,12 +231,12 @@ test("item 5: error and open list are per quest, not per chat", async () => {
   } finally { hooks.deregister(); }
 });
 
-test("item 7: title and error are truncated and capped at 420 px", async () => {
+test("item 7: title and error are truncated and capped at 480 px", async () => {
   const { view, cx, hooks } = await setup();
   try {
     globalThis.__shared["swarm.quest"] = { [KEY]: { ...quest(["working"]), title: "x".repeat(300) } };
     const el = view.render(cx);
-    assert.equal(byId(el, "quest-pill").calls.find((c) => c[0] === "max_w")[1], 420);
+    assert.equal(byId(el, "quest-pill").calls.find((c) => c[0] === "max_w")[1], 480);
     let trunc = 0;
     walk(el, (n) => { if (n.calls.some((c) => c[0] === "truncate")) trunc += 1; });
     assert.ok(trunc >= 1);
@@ -262,10 +262,10 @@ test("item 8: Quest completed shows only in the chat that completed it; dot puls
     assert.ok(byId(el, "qp-dot").calls.some((c) => c[0] === "loop"));
     byId(el, "quest-pill").handlers.click({}, cx);
     el = view.render(cx);
-    assert.match(textOf({ __node: byId(el, "qp-steps-head") }), /Auth refactor \| Complete the quest once all 2 steps are done/);
+    assert.match(textOf({ __node: byId(el, "qp-steps-head") }), /Auth refactor \| 1 of 2 done/);
     const row = byId(el, "qp-step-0");
     const colours = []; walk({ __node: row }, (n) => n.calls.filter((c) => c[0] === "text_color").forEach((c) => colours.push(c[1])));
-    assert.deepEqual(colours, ["#done", "#muted", "#dim", "#done"], "done title muted, owner dim");
+    assert.deepEqual(colours, ["#solid_foreground", "#muted", "#dim", "#done"], "check on the filled dot, done title muted, owner dim");
     assert.ok(timers.after.length >= 1);
   } finally { hooks.deregister(); }
 });
