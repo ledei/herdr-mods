@@ -797,15 +797,13 @@ export function createServer({
   }
 
   // A new plan starts in the Summons (gate on) or straight in the forge (approval: false); an old plan keeps what it has.
-  // Switching the gate off is only allowed before the proposal; a new plan_file at the Council goes back to drafting.
+  // approval: false is accepted only on a brand-new plan: once a quest was gated it stays gated (a re-plan resets the
+  // Council to drafting, so "before the proposal" cannot be told apart from "after"). A new plan_file at the Council goes back to drafting.
   function gateFields(existing, approval, { replanned = false, readers = false } = {}) {
     const off = approval === undefined ? existing?.approval === false : approval === false;
     if (!existing) return off ? { approval: false, stage: 'forge' } : { stage: 'summons', council: { state: 'drafting' } };
-    if (approval === false && existing.stage && existing.approval !== false) {
-      if (!['summons', 'archive'].includes(existing.stage)) {
-        throw new Error(`approval cannot be switched off once the plan is proposed (stage ${existing.stage}): only the person's approval in the Quest panel moves it on.`);
-      }
-      return { approval: false, stage: 'forge' };
+    if (approval === false && existing.approval !== false && (existing.council || existing.stage)) {
+      throw new Error(`approval cannot be switched off on a quest that started gated (stage ${existing.stage ?? 'unknown'}): only the person's approval in the Quest panel moves it on. Start a new quest with approval: false instead.`);
     }
     if (replanned && existing.stage === 'council') return { stage: readers ? 'archive' : 'summons', council: { state: 'drafting' } };
     return { ...(existing.stage ? { stage: existing.stage } : {}), ...(existing.council ? { council: existing.council } : {}), ...(off ? { approval: false } : {}) };

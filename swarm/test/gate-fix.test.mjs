@@ -151,11 +151,36 @@ test('G4: approval:false is refused once proposed; before that it moves the ques
   await s.srv.approve(id);
   await assert.rejects(s.start({ swarm_id: id, approval: false }), /approval/);
 
+  // A brand-new plan with approval:false runs ungated from the start.
+  const fresh = setup();
+  const { swarmId: f } = await fresh.start({ approval: false });
+  assert.equal(fresh.plan(f).stage, 'forge');
+  assert.equal(fresh.plan(f).approval, false);
+  await fresh.add(f, 'any', 'reviewer', 'worker'); // no gate
+  await assert.rejects(fresh.add(f, 'you'), /Reserved/);
+  await fresh.start({ swarm_id: f, approval: false }); // re-plan of an ungated quest stays ungated
+  assert.equal(fresh.plan(f).approval, false);
+
+  // Once gated it stays gated, even before the first proposal.
   const early = setup();
   const { swarmId: e } = await early.start();
-  await early.start({ swarm_id: e, approval: false });
-  assert.equal(early.plan(e).stage, 'forge');
-  assert.equal(early.plan(e).approval, false);
-  await early.add(e, 'any', 'reviewer', 'worker'); // no gate any more
-  await assert.rejects(early.add(e, 'you'), /Reserved/);
+  await assert.rejects(early.start({ swarm_id: e, approval: false }), /approval/);
+  assert.equal(early.plan(e).stage, 'summons');
+  await assert.rejects(early.add(e, 'w', 'worktree'), /approv/i);
+});
+
+test('G4 (r2): propose, re-plan with another plan_file, then approval:false is refused and no writer spawns', async () => {
+  const s = setup();
+  const { swarmId: id } = await s.start();
+  await s.add(id, 'rd', 'reviewer', 'researcher');
+  await s.srv.callTool('swarm_propose', { swarm_id: id });
+  const other = path.join(s.tmp, 'other.md');
+  fs.writeFileSync(other, GOOD);
+  await s.start({ swarm_id: id, plan_file: other });
+  assert.equal(s.plan(id).stage, 'archive');
+  assert.equal(s.plan(id).council.state, 'drafting');
+  await assert.rejects(s.start({ swarm_id: id, approval: false, plan_file: other }), /approval/);
+  assert.equal(s.plan(id).stage, 'archive');
+  assert.notEqual(s.plan(id).approval, false);
+  await assert.rejects(s.add(id, 'w1', 'worktree'), /approv/i);
 });
