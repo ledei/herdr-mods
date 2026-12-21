@@ -9,7 +9,7 @@ Cross-provider Swarm orchestrator (`herdr-swarm` MCP server + CLI + `/quest` ski
 ```
 
 This installs:
-- `~/.config/herdr-app/bin/herdr-swarm` (MCP server + CLI wrapper) and its `lib/store.mjs` module
+- `~/.config/herdr-app/bin/herdr-swarm` (MCP server + CLI wrapper) and every `lib/*.mjs` module it imports
 - `/quest` skill (`~/.agents/skills/quest/SKILL.md`, linked into `~/.claude/skills` and `~/.codex/skills`)
 - `herdr-swarm` stdio MCP registration in Claude Code (`~/.claude.json`), Codex (`~/.codex/config.toml`), and Antigravity (`~/.gemini/config/mcp_config.json`) via `handoff/bin/setup-agents.mjs`
 
@@ -34,7 +34,7 @@ This installs:
 - `swarm_plan` starts in `summons`. Before approval `swarm_add` only takes `workspace: "reviewer"` (researchers, reviewers, verifiers); the first one moves the quest to `archive`. A researcher spawned at `council` moves it back to `archive` and the Council to `drafting`.
 - `swarm_propose` runs the plan check on `plan_file` and, if it passes, moves to `council` / `awaiting_approval`. The file must be a real plan (not the generated `plan.md`) with steps written as `### Step N: name` and the lines `owner:`, `owns:` (comma separated paths), `done:` and optionally `after:` (a step number, owner or title). Steps whose `owns` overlap need an `after` between them. More than 5 independent steps is reported as a warning for the Council to ask about. Failures come back as `{ok: false, failures}` and change nothing.
 - `herdr-swarm approve <swarm_id>` (CLI only, never an MCP tool; the Quest panel runs it) refuses unless the Council is `awaiting_approval`, then sets `approved`, `stage: forge` and posts `@coordinator`.
-- `swarm_report` (coordinator, only in `forge`) posts the report and moves to `keep`. A `swarm_post` with `as_person: true` (set by the Quest panel, never by agents) at `keep` moves back to `forge`; the approval stays.
+- `swarm_report` (coordinator, only in `forge`) posts the report and moves to `keep`. What the person types in the Quest panel goes through `herdr-swarm post-person` (CLI only, not an MCP tool): it is stored from `user` with `as_person`, always wakes the coordinator (plus the agents it names, or everyone), and at `keep` moves back to `forge`; the approval stays. Agents cannot post from `user` or `council`, use kind `approved` or `report`, or call `swarm_report` unless they are the coordinator.
 
 ## Workflow
 

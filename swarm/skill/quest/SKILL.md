@@ -52,6 +52,7 @@ The person writes loosely. Say the goal back in one line (post it, or put it in 
 - If you can answer from what you know, edit the plan file and call `swarm_propose` again.
 - If it needs more reading, spawn researchers again (`workspace: "reviewer"`). That moves the quest back to `archive` and the Council to `drafting`. Read the findings, update the plan, `swarm_propose` again, and wait again.
 - Repeat until the person approves. These are the only times the quest asks the person anything.
+- Any edit to the plan file after `swarm_propose` needs a new `swarm_propose`: Approve refuses a plan that changed since it was proposed and sends it back to drafting (you are woken to propose again). Changing `plan_file` in `swarm_plan` does the same. `approval: false` is refused once proposed.
 
 ### 4. Forge: run to the report without asking
 

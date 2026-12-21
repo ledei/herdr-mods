@@ -171,7 +171,7 @@ test('swarm_report moves forge to keep; a post from the person moves it back, ap
   // the coordinator's own posts do not leave keep
   await h.srv.callTool('swarm_post', { swarm_id: swarmId, from: 'coordinator', text: 'note', to: [] });
   assert.equal(h.plan(swarmId).stage, 'keep');
-  await h.srv.callTool('swarm_post', { swarm_id: swarmId, from: 'coordinator', text: 'change the title', as_person: true });
+  await h.srv.personPost(swarmId, 'change the title');
   assert.equal(h.plan(swarmId).stage, 'forge');
   assert.equal(h.plan(swarmId).council.state, 'approved');
   // old quest without a stage can report too

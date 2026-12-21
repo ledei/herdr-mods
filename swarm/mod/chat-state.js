@@ -20,7 +20,7 @@ export const isHidden = (boxes, swarmId) => Boolean(boxes?.[swarmId]?.hidden);
 export function unreadCount(boxes, swarmId, posts) {
   const box = boxes?.[swarmId];
   if (!box?.hidden) return 0;
-  return (Array.isArray(posts) ? posts : []).filter((p) => (p.seq || 0) > box.since && p.from !== "user" && (p.kind || "message") !== "brief").length;
+  return (Array.isArray(posts) ? posts : []).filter((p) => (p.seq || 0) > box.since && p.from !== "user" && !p.as_person && (p.kind || "message") !== "brief").length;
 }
 /** Where the list was when it folded: at its end, or about this post index (a ScrollHandle can only reveal an item). */
 export function scrollMark(offsetY, contentH, viewportH, count) {
@@ -58,12 +58,21 @@ export const withoutMention = (text) => String(text || "").replace(/(^|\s)@[a-z0
 export const wakeTarget = (chip) => (chip && chip !== "all" ? chip : "all");
 /** The list filter a chip sets: only a real agent filters; @all and no chip show everyone. */
 export const chipFilter = (chip) => (chip && chip !== "all" ? chip : "all");
-/** The post text sent: an @ prefix for the chip's agent (or @all), unless the text already names it. */
-export function postText(raw, chip) {
+/** The names of `names` (plus "all") that `text` really @mentions, read as the board reads it (store.mjs parseMentions):
+ * code, double quotes, an email or a longer name do not count. */
+export function mentionsIn(text, names) {
+  const src = String(text || "").replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " ").replace(/"[^"\n]*"/g, " ");
+  const known = new Set([...names, "all", "coordinator"].map((n) => String(n).toLowerCase()));
+  const re = /(?:^|[\s(\[{,"'])@([a-z0-9][a-z0-9_-]{0,23})(?=$|[\s.,!?;:\])}"'])/gi;
+  return [...src.matchAll(re)].map((m) => m[1].toLowerCase()).filter((n) => known.has(n));
+}
+/** The post text sent: an @ prefix for the chip's agent (or @all), unless the text already names it (or, with no chip, any agent). */
+export function postText(raw, chip, names = []) {
   const text = String(raw || "").trim();
   const t = wakeTarget(chip);
-  if (t === "all") return /@[a-z0-9]/i.test(text) ? text : `@all ${text}`;
-  return text.includes(`@${t}`) ? text : `@${t} ${text}`;
+  const named = mentionsIn(text, names);
+  if (t === "all") return named.length ? text : `@all ${text}`;
+  return named.includes(t) ? text : `@${t} ${text}`;
 }
 
 /** The speech bubble over an agent right now, or null: an errand in its talk phase, or a desk bubble (no walk possible). */

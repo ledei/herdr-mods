@@ -65,7 +65,7 @@ test('plan, spawn, propose with findings, approve, report, person change: each l
   await h.srv.approve(swarmId);
   assert.equal(h.rows('approve')[0].swarmId, swarmId);
   await h.srv.callTool('swarm_report', { swarm_id: swarmId, text: 'done' });
-  await h.srv.callTool('swarm_post', { swarm_id: swarmId, from: 'coordinator', text: 'change', as_person: true });
+  await h.srv.personPost(swarmId, 'change');
   assert.deepEqual(h.rows('stage').map((r) => `${r.from}>${r.to}`), ['summons>archive', 'archive>council', 'council>forge', 'forge>keep', 'keep>forge']);
   assert.ok(h.rows('stage').every((r) => r.swarmId === swarmId));
   assert.ok(h.rows('post').length >= 3);
