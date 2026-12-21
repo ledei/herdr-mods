@@ -24,7 +24,7 @@ A quest moves through rooms. The stage lives in `plan.json`; the Quest panel sho
 | `forge` | Forge, Watch | After approval: writers and verifiers build. You run to the report. |
 | `keep` | Keep | `swarm_report` is posted. The quest pauses for the person. |
 
-A quest with no stage counts as `forge` and is not gated. `swarm_plan` with `approval: false` also skips the gate.
+A quest with no stage counts as `forge` and is not gated. `swarm_plan` with `approval: false` on a new quest also skips the gate; a quest that started gated stays gated.
 
 ## Coordinator workflow
 
@@ -52,7 +52,7 @@ The person writes loosely. Say the goal back in one line (post it, or put it in 
 - If you can answer from what you know, edit the plan file and call `swarm_propose` again.
 - If it needs more reading, spawn researchers again (`workspace: "reviewer"`). That moves the quest back to `archive` and the Council to `drafting`. Read the findings, update the plan, `swarm_propose` again, and wait again.
 - Repeat until the person approves. These are the only times the quest asks the person anything.
-- Any edit to the plan file after `swarm_propose` needs a new `swarm_propose`: Approve refuses a plan that changed since it was proposed and sends it back to drafting (you are woken to propose again). Changing `plan_file` in `swarm_plan` does the same. `approval: false` is refused once proposed.
+- Any edit to the plan file after `swarm_propose` needs a new `swarm_propose`: Approve refuses a plan that changed since it was proposed and sends it back to drafting (you are woken to propose again). Changing `plan_file` in `swarm_plan` does the same. `approval: false` is refused on any quest that started gated, proposed or not.
 
 ### 4. Forge: run to the report without asking
 

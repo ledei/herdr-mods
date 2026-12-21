@@ -138,11 +138,12 @@ export function readQuestLog(appHome, { swarmId, tail = 200 } = {}) {
   return tail > 0 ? lines.slice(-tail) : lines;
 }
 
-/** `ISO quest <event> {json}` to {ts, event, ...data}; an unparsable line keeps its raw text. */
+/** `ISO quest <event> {json}` to {ts, event, ...data}; an unparsable line keeps its raw text (and its time and event,
+ *  when only the JSON is broken, as in a line cut short by the redactor). */
 export function parseQuestLine(line) {
-  const m = /^(\S+) quest (\S+) (\{.*\})$/s.exec(line);
+  const m = /^(\S+) quest (\S+) (\{.*)$/s.exec(line);
   if (!m) return { raw: line };
-  try { return { ts: m[1], event: m[2], ...JSON.parse(m[3]) }; } catch { return { raw: line }; }
+  try { return { ts: m[1], event: m[2], ...JSON.parse(m[3]) }; } catch { return { ts: m[1], event: m[2], raw: line }; }
 }
 
 /** Calls onLines(newLines) as the quest log and the panel's events grow; returns a stop function. */

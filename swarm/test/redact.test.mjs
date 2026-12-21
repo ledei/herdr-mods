@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { redactSecrets, SECRET_PATTERNS } from '../lib/redact.mjs';
-import { createQuestLog } from '../lib/questlog.mjs';
+import { createQuestLog, parseQuestLine } from '../lib/questlog.mjs';
 
 const LEAKS = {
   stripe: ['sk\x5flive_51HABCDEFGHIJKLMNOPQRSTUV', '51HABCDEFGHIJKLMNOPQRSTUV'],
@@ -65,6 +65,8 @@ test('N1: every 64k-char input redacts in under 100 ms', () => {
     'a- run': 'a-'.repeat(n / 2),
     'word chars': 'a'.repeat(n),
     'repeated eyJ': ('eyJ' + 'a'.repeat(12) + '.').repeat(n / 16),
+    'eyJ- run': 'eyJ-'.repeat(n / 4),
+    'many BEGIN': '-----BEGIN A PRIVATE KEY-----'.repeat(Math.ceil(n / 29)),
     'scheme://user:': 'a://' + 'b'.repeat(n) + ':',
     'url user: repeat': ('a://' + 'b'.repeat(20) + ':').repeat(n / 25),
     'secret_ repeat': 'secret_'.repeat(n / 7),
@@ -99,6 +101,9 @@ test('N1: a long line of many posts logs in under 100 ms', async () => {
   await ql.tool('swarm_read', { swarm_id: 'q1' }, async () => ({ posts }));
   const took = performance.now() - t0;
   assert.ok(took < 100, `${took.toFixed(0)} ms`);
+  const result = fs.readFileSync(ql.file, 'utf8').split('\n').filter(Boolean).map(parseQuestLine).at(-1);
+  assert.equal(result.event, 'tool.result', 'a cut line keeps its event');
+  assert.ok(result.raw.includes('…[cut '));
 });
 
 test('short passwords are redacted when the name is a password word', () => {
@@ -106,4 +111,9 @@ test('short passwords are redacted when the name is a password word', () => {
     assert.ok(!redactSecrets(text).includes(core), redactSecrets(text));
   }
   assert.equal(redactSecrets('passwordless: yes'), 'passwordless: yes');
+});
+
+test('a JWT still redacts after Bearer, in JSON and after =', () => {
+  const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop';
+  for (const t of [`Bearer ${jwt}`, `{"token":"${jwt}"}`, `x=${jwt}`, `see ${jwt}`, `(${jwt})`]) assert.ok(!redactSecrets(t).includes('abcdefghijklmnop'), t);
 });

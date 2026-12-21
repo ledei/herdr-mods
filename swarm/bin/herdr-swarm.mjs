@@ -803,7 +803,7 @@ export function createServer({
     const off = approval === undefined ? existing?.approval === false : approval === false;
     if (!existing) return off ? { approval: false, stage: 'forge' } : { stage: 'summons', council: { state: 'drafting' } };
     if (approval === false && existing.approval !== false && (existing.council || existing.stage)) {
-      throw new Error(`approval cannot be switched off on a quest that started gated (stage ${existing.stage ?? 'unknown'}): only the person's approval in the Quest panel moves it on. Start a new quest with approval: false instead.`);
+      throw new Error(`approval cannot be switched off on a quest that started gated (stage ${existing.stage ?? 'unknown'}): only the person's approval in the Quest panel moves it on.`);
     }
     if (replanned && existing.stage === 'council') return { stage: readers ? 'archive' : 'summons', council: { state: 'drafting' } };
     return { ...(existing.stage ? { stage: existing.stage } : {}), ...(existing.council ? { council: existing.council } : {}), ...(off ? { approval: false } : {}) };
@@ -1852,7 +1852,7 @@ export function createServer({
         worktree_root: { type: 'string', description: 'Folder for worker worktrees (default: the swarm dir worktrees/). Only set when the user or repo names one; never guess.' },
         setup: { type: 'string', description: 'Command run inside each new worktree before the worker wakes (e.g. "pnpm i"). On failure a blocked note is posted and the worker is not woken.' },
         base: { type: 'string', description: 'Branch or ref new worktree branches start from (e.g. origin/main). `git fetch` runs first. Default: current HEAD.' },
-        approval: { type: 'boolean', description: 'false skips the approval gate (writers may start at once). Default: the plan starts in the Summons and needs the person\'s approval at the Council.' },
+        approval: { type: 'boolean', description: 'false skips the approval gate (writers may start at once); only on a new quest, a quest that started gated stays gated. Default: the plan starts in the Summons and needs the person\'s approval at the Council.' },
       },
       required: ['title'],
       run: (args) => runSwarmPlan(args),

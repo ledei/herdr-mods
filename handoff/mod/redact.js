@@ -26,7 +26,7 @@ export const SECRET_PATTERNS = [
   [/\b((?:Set-)?Cookie["']?\s*:\s*["']?)(?!\[REDACTED)[^\r\n"'\\]+/gi, "$1" + R],
   // The lookbehind starts a scheme only where a scheme can start, so a long word is tried once, not once per letter.
   [/((?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/)([^:\s/@"'`<>]+):([^@\s/"'`<>]+)@/gi, "$1$2:[REDACTED]@"],
-  [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, "[REDACTED JWT]"],
+  [/(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, "[REDACTED JWT]"], // from a token start only: linear on "eyJ-" runs
   // CLI flags: --password hunter2, --token=abc, and the JSON form of an argv array ["--password","hunter2"].
   [new RegExp(`(--?(?:${NAMES})(?:=|\\s+)["']?)(?!\\[REDACTED)[^\\s"'\`]+`, "gi"), "$1" + R],
   [new RegExp(`(--?(?:${NAMES})"\\s*,\\s*")(?!\\[REDACTED)[^"]+`, "gi"), "$1" + R],
