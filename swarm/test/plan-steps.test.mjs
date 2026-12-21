@@ -166,3 +166,15 @@ test('a plain "Step N done" / "STEP N (name) finished" report counts as done; a 
   assert.equal(status('@coordinator STEP 8 (chat) done, committed locally'), 'done');
   assert.equal(status('@coordinator step 2 is blocked; done soon'), 'pending');
 });
+
+test('at the Keep a step a reviewer finished counts as done, so Complete quest is offered to the coordinator', () => {
+  const sel = (stage) => ({ swarmId: 's', coordinatorTerminal: 't1', plan: { stage }, planSteps: [{ id: '1', title: 'core', workers: ['a'] }, { id: '2', title: 'verify', workers: ['v'] }],
+    members: { a: { status: 'killed' }, v: { status: 'killed', role: 'verifier' } },
+    posts: [{ from: 'a', text: '@coordinator Step 1 done' }, { from: 'v', kind: 'review', text: 'PASS' }] });
+  const forge = questSummary(sel('forge'), [], ['t1']);
+  const keep = questSummary(sel('keep'), [], ['t1']);
+  assert.equal(forge.planDone, false);
+  assert.equal(keep.planDone, true);
+  assert.equal(keep.complete, true);
+  assert.equal(keep.reviewPending, false);
+});

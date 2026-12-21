@@ -481,7 +481,9 @@ export function questSummary(selected, workerNodes = [], chatTerminals = []) {
   const allShownDone = doneCount === totalCount;
   const viaReview = steps.some((s) => s.via === "review");
   // Fix work still running holds the plan open, or Complete quest would be offered mid fix round.
-  const planDone = allShownDone && !viaReview && !extra?.running;
+  // At the Keep the coordinator has handed in the report, so a step a reviewer finished counts as done.
+  const atKeep = gateOf(selected.plan).stage === "keep";
+  const planDone = allShownDone && (!viaReview || atKeep) && !extra?.running;
   const coordTerminal = selected.coordinatorTerminal || selected.plan?.coordinator?.terminal || null;
   return {
     swarmId: selected.swarmId,
@@ -490,7 +492,7 @@ export function questSummary(selected, workerNodes = [], chatTerminals = []) {
     doneCount,
     totalCount,
     planDone,
-    reviewPending: allShownDone && viaReview,
+    reviewPending: allShownDone && viaReview && !atKeep,
     complete: planDone && Boolean(coordTerminal) && chatTerminals.includes(coordTerminal),
     ...(extra ? { extra } : {}),
     ...(gateOf(selected.plan).stage === "keep" ? { keep: true } : {}),
