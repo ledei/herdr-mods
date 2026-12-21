@@ -245,3 +245,15 @@ test("--png takes only a .png that starts with the PNG signature", () => {
   fs.writeFileSync(ok, PNG);
   assert.ok(addDesign(dir, { canvas, board: "QuestPlanDocs", png: ok }).snapshot);
 });
+
+test("a shot that is a link or not a PNG is not copied", () => {
+  const { canvas, dir, tmp } = fixture({ shots: false });
+  const secret = path.join(tmp, "secret.png");
+  fs.writeFileSync(secret, Buffer.concat([PNG, Buffer.from("private")]));
+  const shots = path.join(canvas, ".atelier", "shots");
+  fs.symlinkSync(secret, path.join(shots, "2026-12-21T09-00-00-000Z-QuestPlanDocs.png"));
+  assert.equal(addDesign(dir, { canvas, board: "QuestPlanDocs" }).snapshot, null);
+  fs.rmSync(path.join(shots, "2026-12-21T09-00-00-000Z-QuestPlanDocs.png"));
+  fs.writeFileSync(path.join(shots, "2026-12-21T09-00-00-000Z-QuestPlanDocs.png"), "plain text");
+  assert.equal(addDesign(dir, { canvas, board: "QuestPlanDocs" }).snapshot, null);
+});

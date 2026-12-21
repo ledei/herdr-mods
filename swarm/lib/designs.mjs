@@ -52,10 +52,11 @@ export function addDesign(dir, { canvas, board, title, png, now = new Date().toI
   let source = null;
   if (png) {
     if (!fs.existsSync(png)) throw new Error(`png "${png}" does not exist`);
-    if (!isPng(png)) throw new Error(`png "${png}" is not a PNG image (a .png file that starts with the PNG signature)`);
-    source = png;
+    source = readPng(png, { follow: true });
+    if (!source) throw new Error(`png "${png}" is not a PNG image (a .png file that starts with the PNG signature)`);
   } else {
-    source = newestShot(root, name);
+    const shot = newestShot(root, name);
+    source = shot && readPng(shot, { follow: false }); // the canvas is agent-writable: a link or a non-PNG shot is skipped
   }
   let snapshot = null;
   if (source) {
@@ -64,7 +65,7 @@ export function addDesign(dir, { canvas, board, title, png, now = new Date().toI
     snapshot = `designs/${slug}.png`;
     const dest = path.join(designs, `${slug}.png`);
     fs.rmSync(dest, { force: true }); // a link planted at the destination is removed, never written through
-    fs.copyFileSync(source, dest, fs.constants.COPYFILE_EXCL);
+    fs.writeFileSync(dest, source, { flag: 'wx' });
   }
   const entry = { slug, title: title || name, canvas: root, board: `${name}.dc.html`, sha, approvedAt: now, snapshot };
   const all = before.filter((d) => !same(d));
@@ -75,11 +76,21 @@ export function addDesign(dir, { canvas, board, title, png, now = new Date().toI
 }
 
 const PNG_SIGNATURE = Buffer.from('89504e470d0a1a0a', 'hex');
-function isPng(file) {
-  if (!/\.png$/i.test(file)) return false;
-  const head = Buffer.alloc(8);
+/** The bytes of a regular .png file that starts with the PNG signature, else null. Read through one descriptor, so the
+ *  file checked is the file copied; follow: false refuses a link (O_NOFOLLOW). */
+function readPng(file, { follow }) {
+  if (!/\.png$/i.test(file)) return null;
   let fd;
-  try { fd = fs.openSync(file, 'r'); return fs.readSync(fd, head, 0, 8, 0) === 8 && head.equals(PNG_SIGNATURE); } catch { return false; } finally { if (fd !== undefined) fs.closeSync(fd); }
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (follow ? 0 : fs.constants.O_NOFOLLOW));
+    if (!fs.fstatSync(fd).isFile()) return null;
+    const bytes = fs.readFileSync(fd);
+    return bytes.subarray(0, 8).equals(PNG_SIGNATURE) ? bytes : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
 }
 
 /** <dir>/designs as a real folder (not a link), by its real path; null when it is missing or a link. */
