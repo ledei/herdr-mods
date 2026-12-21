@@ -755,7 +755,7 @@ test("real swarm_plan via the CLI: the coordinator terminal comes from members.j
     const bin = path.resolve(import.meta.dirname, "../bin/herdr-swarm.mjs");
     const env = { ...process.env, HERDR_APP_HOME: tmp, HC_TERMINAL_ID: "t77" };
     const call = (...a) => JSON.parse(execFileSync("node", [bin, ...a], { env, encoding: "utf8", timeout: 20000 }));
-    const planOut = call("call", "swarm_plan", JSON.stringify({ swarm_id: "real1", title: "Real", cwd: tmp, tasks: { dev: "build it" } }));
+    const planOut = call("call", "swarm_plan", JSON.stringify({ approval: false, swarm_id: "real1", title: "Real", cwd: tmp, tasks: { dev: "build it" } }));
     const plan = JSON.parse(fs.readFileSync(path.join(tmp, "data/herdr-swarm/real1/plan.json"), "utf8"));
     assert.equal(plan.coordinator?.terminal, undefined, "a real plan has no plan.coordinator.terminal");
     assert.ok(planOut);

@@ -55,7 +55,7 @@ test('base, worktree_root, setup success, registry row and kill', async () => {
   const { tmp, repo, g, srv, wtFile, sent } = setup();
   try {
     const root = path.join(tmp, 'wt');
-    const plan = await srv.callTool('swarm_plan', { swarm_id: 's1', title: 'T', cwd: repo, worktree_root: root, setup: 'touch ready.txt && echo ready.txt >> $(git rev-parse --git-path info/exclude)', base: 'feature' });
+    const plan = await srv.callTool('swarm_plan', { approval: false, swarm_id: 's1', title: 'T', cwd: repo, worktree_root: root, setup: 'touch ready.txt && echo ready.txt >> $(git rev-parse --git-path info/exclude)', base: 'feature' });
     const add = await srv.callTool('swarm_add', { swarm_id: 's1', name: 'w1', provider: 'claude', brief: 'do it' });
     assert.equal(add.worktreePath, path.join(root, 'w1'));
     assert.equal(add.baseSha, g('rev-parse', 'feature'));
@@ -76,7 +76,7 @@ test('base, worktree_root, setup success, registry row and kill', async () => {
 test('killing one worker keeps the quest; killing all cleanly removes it', async () => {
   const { tmp, repo, srv } = setup();
   try {
-    await srv.callTool('swarm_plan', { swarm_id: 's9', title: 'T', cwd: repo });
+    await srv.callTool('swarm_plan', { approval: false, swarm_id: 's9', title: 'T', cwd: repo });
     await srv.callTool('swarm_add', { swarm_id: 's9', name: 'w1', provider: 'claude', brief: 'x' });
     await srv.callTool('swarm_add', { swarm_id: 's9', name: 'w2', provider: 'claude', brief: 'y' });
     const dir = path.join(tmp, 'app', 'data', 'herdr-swarm', 's9');
@@ -92,7 +92,7 @@ test('killing one worker keeps the quest; killing all cleanly removes it', async
 test('setup failure posts blocked and does not wake the worker; per-worker override; no base keeps HEAD', async () => {
   const { tmp, repo, g, srv, sent } = setup();
   try {
-    await srv.callTool('swarm_plan', { swarm_id: 's2', title: 'T', cwd: repo, setup: 'exit 3' });
+    await srv.callTool('swarm_plan', { approval: false, swarm_id: 's2', title: 'T', cwd: repo, setup: 'exit 3' });
     const add = await srv.callTool('swarm_add', { swarm_id: 's2', name: 'w1', provider: 'claude', brief: 'x' });
     assert.equal(add.blocked, true);
     assert.equal(sent.length, 0);
@@ -109,7 +109,7 @@ test('setup failure posts blocked and does not wake the worker; per-worker overr
 test('blocked worker gets its brief on first wake; bad base rejected; setup timeout cap', async () => {
   const { tmp, repo, srv, sent } = setup();
   try {
-    await srv.callTool('swarm_plan', { swarm_id: 's3', title: 'T', cwd: repo });
+    await srv.callTool('swarm_plan', { approval: false, swarm_id: 's3', title: 'T', cwd: repo });
     await assert.rejects(
       srv.callTool('swarm_add', { swarm_id: 's3', name: 'bad', provider: 'claude', brief: 'x', base: '--output=/tmp/x' }),
       /must not start with/,
@@ -129,7 +129,7 @@ test('blocked worker gets its brief on first wake; bad base rejected; setup time
 test('setup timeout returns blocked', async () => {
   const { tmp, repo, srv, sent } = setup({ SWARM_SETUP_TIMEOUT_MS: '300' });
   try {
-    await srv.callTool('swarm_plan', { swarm_id: 's4', title: 'T', cwd: repo });
+    await srv.callTool('swarm_plan', { approval: false, swarm_id: 's4', title: 'T', cwd: repo });
     const add = await srv.callTool('swarm_add', { swarm_id: 's4', name: 'w1', provider: 'claude', brief: 'x', setup: 'exec sleep 2' });
     assert.equal(add.blocked, true);
     assert.match(add.setupError, /timed out/);
@@ -140,7 +140,7 @@ test('setup timeout returns blocked', async () => {
 test('kill all never deletes the quest while a worktree is kept on disk (also on a second press)', async () => {
   const { tmp, repo, srv } = setup();
   try {
-    await srv.callTool('swarm_plan', { swarm_id: 'k1', title: 'T', cwd: repo });
+    await srv.callTool('swarm_plan', { approval: false, swarm_id: 'k1', title: 'T', cwd: repo });
     const add = await srv.callTool('swarm_add', { swarm_id: 'k1', name: 'w1', provider: 'claude', brief: 'x' });
     const dir = path.join(tmp, 'app', 'data', 'herdr-swarm', 'k1');
     fs.mkdirSync(path.join(add.worktreePath, 'logs'));
