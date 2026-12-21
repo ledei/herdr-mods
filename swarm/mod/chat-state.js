@@ -1,0 +1,84 @@
+// Team chat logic, pure so it is testable without a GUI: hide/show per quest, @ chips, and the Hall's speech bubble text.
+
+/** The newest post seq in a list. */
+export const topSeq = (posts) => (Array.isArray(posts) ? posts : []).reduce((m, x) => Math.max(m, x?.seq || 0), 0);
+
+/**
+ * Per-quest chat fold. `boxes` is a plain object swarmId -> { hidden, since, scroll } (JSON-safe, so it can be remembered).
+ * Hiding records the newest seq ("since") and where the list was; showing hands that position back.
+ */
+export function hideChat(boxes, swarmId, posts, scroll) {
+  return { ...boxes, [swarmId]: { hidden: true, since: topSeq(posts), scroll: scroll || { atEnd: true, index: 0 } } };
+}
+export function showChat(boxes, swarmId) {
+  const box = boxes[swarmId];
+  if (!box?.hidden) return { boxes, restore: null };
+  return { boxes: { ...boxes, [swarmId]: { ...box, hidden: false } }, restore: box.scroll };
+}
+export const isHidden = (boxes, swarmId) => Boolean(boxes?.[swarmId]?.hidden);
+/** Posts that arrived while the chat was hidden (not from the person). */
+export function unreadCount(boxes, swarmId, posts) {
+  const box = boxes?.[swarmId];
+  if (!box?.hidden) return 0;
+  return (Array.isArray(posts) ? posts : []).filter((p) => (p.seq || 0) > box.since && p.from !== "user" && (p.kind || "message") !== "brief").length;
+}
+/** Where the list was when it folded: at its end, or about this post index (a ScrollHandle can only reveal an item). */
+export function scrollMark(offsetY, contentH, viewportH, count) {
+  const atEnd = offsetY + viewportH >= contentH - 1;
+  const index = contentH > 0 && count > 0 ? Math.max(0, Math.min(count - 1, Math.floor((offsetY / contentH) * count))) : 0;
+  return { atEnd, index };
+}
+/** Which post to reveal after Show chat: the newest when it was at its end, else where it was. */
+export const restoreIndex = (mark, count) => (!mark || mark.atEnd ? Math.max(0, count - 1) : Math.min(mark.index, Math.max(0, count - 1)));
+/** The one-line preview above the box while the chat is hidden: sender, receiver, start of the text. */
+export function previewOf(post, max = 90) {
+  if (!post) return null;
+  const to = post.to?.length ? ` → ${post.to.slice(0, 2).map((t) => `@${t}`).join(" ")}` : "";
+  const text = String(post.text || "").replace(/\s+/g, " ").trim();
+  return { head: `@${post.from}${to}`, text: text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text, age: post.age || "" };
+}
+
+/** `@` typed at the end of the box text: the query after it, or null when no mention is being typed. */
+export function mentionQuery(text) {
+  const m = /(^|\s)@([a-z0-9_-]*)$/i.exec(String(text || ""));
+  return m ? m[2].toLowerCase() : null;
+}
+/** Agents to offer for `@query`: @all first, then agents whose name starts with or contains the query. */
+export function mentionOptions(query, nodes) {
+  if (query == null) return [];
+  const q = query.toLowerCase();
+  const rows = [{ name: "all", provider: "", label: "@all", sub: "wakes everyone" }];
+  for (const n of nodes) rows.push({ name: n.name, provider: n.providerMeta?.label || n.provider || "", label: `@${n.name}`, sub: n.providerMeta?.label || n.provider || "" });
+  return rows.filter((r) => !q || r.name.startsWith(q) || r.name.includes(q));
+}
+/** The box text with the unfinished `@query` removed (a picked chip replaces it). */
+export const withoutMention = (text) => String(text || "").replace(/(^|\s)@[a-z0-9_-]*$/i, "$1").trimStart();
+
+/** The chip: null = no chip (wakes everyone, no filter), "all" = @all chip (wakes everyone), else one agent. */
+export const wakeTarget = (chip) => (chip && chip !== "all" ? chip : "all");
+/** The list filter a chip sets: only a real agent filters; @all and no chip show everyone. */
+export const chipFilter = (chip) => (chip && chip !== "all" ? chip : "all");
+/** The post text sent: an @ prefix for the chip's agent (or @all), unless the text already names it. */
+export function postText(raw, chip) {
+  const text = String(raw || "").trim();
+  const t = wakeTarget(chip);
+  if (t === "all") return /@[a-z0-9]/i.test(text) ? text : `@all ${text}`;
+  return text.includes(`@${t}`) ? text : `@${t} ${text}`;
+}
+
+/** The speech bubble over an agent right now, or null: an errand in its talk phase, or a desk bubble (no walk possible). */
+export function bubbleOf(a) {
+  if (a?.errand?.phase === "talk") return { label: `→ ${a.errand.label}`, text: clip(a.errand.text), pop: true };
+  if (a?.say && a.say.timer > 0) return { label: `→ ${a.say.label}`, text: clip(a.say.text), pop: false };
+  return null;
+}
+/** The names under a letter pop: the listener of every errand in its talk phase. */
+export function letterTargets(actors) {
+  const out = new Set();
+  for (const a of actors.values()) if (a.errand?.phase === "talk" && a.errand.listener) out.add(a.errand.listener);
+  return out;
+}
+function clip(text, max = 60) {
+  const t = String(text || "").replace(/\s+/g, " ").trim();
+  return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
+}

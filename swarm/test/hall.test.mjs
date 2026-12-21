@@ -141,6 +141,12 @@ test("assignment: every role lands in its own room; the coordinator at the Keep 
   assert.equal(homeRoom({ role: "verifier", workspace: "reviewer" }), "watch", "a verifier wins over the reviewer workspace");
   assert.equal(homeRoom({ role: "latest-usage-message", workspace: "worktree" }), "forge", "word starts only");
   assert.equal(homeRoom({ role: "test runner", workspace: "worktree" }), "watch");
+  assert.equal(homeRoom({ role: "worker", name: "tests", workspace: "worktree" }), "forge", "a writer named tests stays in the Forge");
+  assert.equal(homeRoom({ role: "builder", name: "reviewer-ui", workspace: "worktree" }), "forge", "the name is not read when a role is set");
+  assert.equal(homeRoom({ role: "worker", name: "qa-fixes", workspace: "reviewer" }), "archive", "the reviewer workspace decides before the name");
+  assert.equal(homeRoom({ name: "tests" }), "watch", "no role: the name decides");
+  assert.equal(homeRoom({ name: "scout" }), "archive");
+  assert.equal(homeRoom({ role: "qa", workspace: "worktree" }), "watch");
   assert.equal(kindOf("smith-4:x"), "forge");
   assert.equal(kindOf("study-reviewer:x"), "archive");
   assert.equal(roomOf("lab:v-1"), "lab");

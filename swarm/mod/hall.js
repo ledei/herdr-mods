@@ -109,10 +109,11 @@ export function findPath(card, sc, sr, ec, er, own = null) {
   return [];
 }
 
-/** Which kind of room an agent works in, from its role, name and workspace (word starts, so "latest" is no test). A verifier wins over a reviewer. */
+/** Which kind of room an agent works in, from its role, workspace and, without a role, its name (word starts, so "latest" is no test). A verifier wins over a reviewer. */
 export function homeRoom(n) {
   if (n.isCoordinator) return "keep";
-  const text = `${n.role || ""} ${n.name || ""}`;
+  // Role and workspace decide; the name is read only when no role is set (a writer named "tests" is still a writer).
+  const text = n.role ? n.role : n.name || "";
   if (/\b(verif|warden|qa\b|test)/i.test(text)) return "watch";
   if (n.workspace === "reviewer" || /\b(review|research|sage|scout|explor|audit|analy)/i.test(text)) return "archive";
   return "forge";
