@@ -763,6 +763,28 @@ async fn user_url_until(p: &mut crate::native::Helper, id: &str, done: impl Fn(&
     last
 }
 
+/// A drive asked of herdr-web directly (as a raw agent of terminal selftest-a, past Rust): its reply and the person's
+/// tab URL after.
+async fn raw_drive(home: &Path, p: &mut crate::native::Helper, id: &str, url: &str, mark: &str) -> (Value, String) {
+    let hello = json!({"op": "hello", "v": 2, "role": "agent", "name": "selftest-raw", "group": "t:selftest-a", "terminal": "selftest-a"});
+    let mut raw = match crate::native::find(home, &hello, None).await {
+        Ok(r) => r,
+        Err(e) => return (json!({"ok": "connect failed", "error": e.to_string()}), String::new()),
+    };
+    let _ = raw.send(&json!({"op": "req", "id": 1, "tool": "navigate", "args": {"drive": id, "url": url}})).await;
+    let mut res = Value::Null;
+    let end = Instant::now() + Duration::from_secs(10);
+    while res.is_null() && Instant::now() < end {
+        if let Ok(Ok(m)) = tokio::time::timeout(Duration::from_secs(1), raw.next()).await {
+            if m["ev"] == "res" {
+                res = m;
+            }
+        }
+    }
+    let person = user_url_until(p, id, |u| u.contains(mark)).await;
+    (res, person)
+}
+
 /// An agent that took the person's tab (`herdr-panel take`, recorded in data/panel/owners.json) drives that tab with
 /// its usual tools; without the map's permission it is refused (by Rust, and by herdr-web behind it); after Take back
 /// the next call says the drive ended, and the one after acts in its own tab again.
@@ -804,24 +826,24 @@ async fn person_drive(home: &Path, base: &str, a: &mut Agent, c: &mut Checks) {
 
     // herdr-web checks the map too: a drive the map does not list is refused even when asked for directly.
     let _ = std::fs::write(pdir.join("owners.json"), owners(json!({"allow": true, "taken": {}}), false));
-    let hello = json!({"op": "hello", "v": 2, "role": "agent", "name": "selftest-raw", "group": "t:selftest-a", "terminal": "selftest-a"});
-    match crate::native::find(home, &hello, None).await {
-        Ok(mut raw) => {
-            let _ = raw.send(&json!({"op": "req", "id": 1, "tool": "navigate", "args": {"drive": id, "url": format!("{base}/two?raw")}})).await;
-            let mut res = Value::Null;
-            let end = Instant::now() + Duration::from_secs(10);
-            while res.is_null() && Instant::now() < end {
-                if let Ok(Ok(m)) = tokio::time::timeout(Duration::from_secs(1), raw.next()).await {
-                    if m["ev"] == "res" {
-                        res = m;
-                    }
-                }
-            }
-            let person = user_url_until(&mut p, id, |u| u.contains("?raw")).await;
-            c.check("drive: herdr-web refuses a drive the map does not list", res["ok"] == false && res["error"].as_str().unwrap_or("").contains("lists no drive") && !person.contains("?raw"), &format!("{res} | person {person}"));
-        }
-        Err(e) => c.check("drive: a raw agent connects", false, e),
-    }
+    let (res, person) = raw_drive(home, &mut p, id, &format!("{base}/two?raw"), "?raw").await;
+    c.check("drive: herdr-web refuses a drive the map does not list", res["ok"] == false && res["error"].as_str().unwrap_or("").contains("lists no drive") && !person.contains("?raw"), &format!("{res} | person {person}"));
+
+    // A quest of the agent's own ("0000", itself as coordinator) does not get past Off in its real quest, and a map
+    // with no quests object (not panel-header's shape) is no drive: herdr-web refuses both when asked directly.
+    let fake = home.join("data/herdr-swarm/0000-selftest");
+    let _ = std::fs::create_dir_all(&fake);
+    let _ = std::fs::write(fake.join("members.json"), json!({"coordinator": {"name": "me", "terminal": "selftest-a"}}).to_string());
+    let forged = owners(json!({"allow": false, "taken": {}}), true).replace(&format!("\"quest\":\"{quest}\""), "\"quest\":\"0000-selftest\"");
+    let _ = std::fs::write(pdir.join("owners.json"), &forged);
+    let (res, person) = raw_drive(home, &mut p, id, &format!("{base}/two?fake"), "?fake").await;
+    c.check("drive: herdr-web refuses a drive filed under the agent's own quest while its quest is off", res["ok"] == false && !person.contains("?fake"), &format!("{res} | person {person} | map {forged}"));
+    let mut no_quests: Value = serde_json::from_str(&owners(json!({"allow": true, "taken": {}}), true)).unwrap_or_default();
+    if let Some(m) = no_quests.as_object_mut() { m.remove("quests"); }
+    let _ = std::fs::write(pdir.join("owners.json"), no_quests.to_string());
+    let (res, person) = raw_drive(home, &mut p, id, &format!("{base}/two?shape"), "?shape").await;
+    c.check("drive: herdr-web refuses a drive from a map that is not panel-header's shape", res["ok"] == false && !person.contains("?shape"), &format!("{res} | person {person}"));
+    let _ = std::fs::remove_dir_all(&fake);
 
     // A recorded take: navigate, read and javascript act on the person's tab, the agent's own tab stays as it was.
     let _ = std::fs::write(pdir.join("owners.json"), owners(json!({"allow": true, "taken": {}}), true));

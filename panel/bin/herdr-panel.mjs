@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { check, tabRows } from "../lib/owners.js";
+import { check, tabRows, emptyOwners } from "../lib/owners.js";
 import { identify, readOwners, writeAskFile } from "../lib/guard.mjs";
 
 const VALID_PANELS = new Set(["files", "changes", "browser", "atelier", "simulator", "prs", "swarm"]);
@@ -91,7 +91,12 @@ export function runCli(argv, env = process.env) {
       const who = parsed.req.terminal ? identify(parsed.appHome, parsed.req.terminal) : null; // an open by a quest agent says who
       const req = who ? { ...parsed.req, ...who } : parsed.req;
       const file = writeAskFile(parsed.appHome, req);
-      return done({ ok: true, file, request: req });
+      // What the header will do (it decides again from members.json and the map): only an allowed take of a quest agent
+      // navigates the person's tab; otherwise the page opens in a tab of the agent's own.
+      if (!req.url && !req.canvas) return done({ ok: true, file, request: req });
+      const c = who && req.op === "open" ? check(readOwners(parsed.appHome), { ...who, kind: req.id }) : { ok: false, reason: "not a quest agent's take" };
+      return done({ ok: true, file, request: req, note: c.ok ? "Opens in the person's tab as a take: a banner names you until they press Take back."
+        : `Opens in a tab of your own; the person's tab is untouched (${c.reason}).` });
     }
     if (!["take", "release", "list"].includes(cmd)) return fail(`Unknown command: ${cmd}. Use: herdr-panel open|take|release|list`);
     const args = argv.slice(1);
@@ -106,8 +111,8 @@ export function runCli(argv, env = process.env) {
     if (!terminal) return fail("herdr-panel " + cmd + " needs HC_TERMINAL_ID (it is set in every Herdr terminal).");
     const who = identify(appHome, terminal);
     if (!who) return fail(`Terminal ${terminal} is not part of a quest, so there is no one to drive for. Use herdr-panel open for your own chat.`);
-    const owners = readOwners(appHome);
-    if (cmd === "list") return done({ quest: who.quest, ...tabRows(owners, who.quest, Date.now()) });
+    const owners = readOwners(appHome); // null: no valid map, and then a take is refused (check)
+    if (cmd === "list") return done({ quest: who.quest, ...tabRows(owners ?? emptyOwners(), who.quest, Date.now()) });
     if (!target) return fail(`herdr-panel ${cmd} needs a tab: a panel name (browser, atelier, simulator, prs, files, changes, quest) or a tab id from list.`);
     const id = ALIASES[target] ?? target;
     const kind = id.split(":")[0].replace(/^browser-agent$/, "browser");

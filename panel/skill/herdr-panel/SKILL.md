@@ -37,9 +37,9 @@ In a quest you may use the tab the person is looking at (default: allowed). It i
 ~/.config/herdr-app/bin/herdr-panel list                                           # who uses which tab in this quest, as JSON
 ```
 
-- A banner in the person's panel names you with a **Take back** button. Take back ends your drive at once. You then work in your **own** tab (`herdr-panel open browser --new`) and do not drive that tab again this quest unless the person allows it from Quest Tabs.
-- `take` is refused with a reason when the person turned agent drives off for the quest, or took that tab back from you. Do not retry: use your own tab.
+- A banner in the person's panel names you with a **Take back** button. Take back ends your drive at once. You then work in your **own** tab (`herdr-panel open browser --new`) and drive none of the person's tabs (browser, Atelier or Simulator) again this quest unless the person allows it from Quest Tabs.
+- `take` is refused with a reason when the person turned agent drives off for the quest, took a tab back from you, or the panel's ownership map is missing. Do not retry: use your own tab.
 - Reviewers and verifiers may drive the Simulator. The Atelier tools refuse them: they read the approved designs in the Plan tab (the frozen snapshots).
-- The Simulator tools refuse a drive the map does not allow, with the same reasons, and file the take for you on your first action. `herdr-panel open browser --url` and `open atelier --canvas` act on the person's tab, so they count as a take too: when it is not allowed they open a new tab of yours instead.
+- The Simulator tools refuse a drive the map does not allow, with the same reasons, and file the take for you on your first action. `herdr-panel open browser --url` and `open atelier --canvas` act on the person's tab, so they count as a take too: when it is not allowed, or you are not in a quest, they open a tab of your own instead (the same one again while it is open) and the person's tab keeps its page.
 - After `take browser`, the herdr-browser tools without a `tab` id (navigate, click, type, read_page, screenshot, ...) act on the person's tab; your name shows on their page as a cursor while you act. A `tab` id from browser_tabs is still one of yours; console and network read only yours. After Take back your next browser call is refused once ("Your drive ... ended"): read the page again in your own tab and carry on there.
 - Opening a panel never moves focus while the person types: it is held until they stop.

@@ -154,7 +154,7 @@ import { openPlan } from "../lib/owners.js";
 
 test("an agent's open --url or --canvas on the person's tab is a take: banner when allowed, its own tab when not", () => {
   const ctx = { tabOf: () => "browser:1", labelOf: () => "Wellr: Admin", now: 7 };
-  const req = { op: "open", id: "browser", url: "http://localhost:3002/x", ...fe };
+  const req = { op: "open", id: "browser", url: "http://localhost:3002/x", fromFile: true, ...fe };
   const ok = openPlan(emptyOwners(), req, ctx);
   assert.equal(ok.req.op, "open");
   assert.equal(ok.owners.tabs["browser:1"].driver, "t21");
@@ -165,7 +165,7 @@ test("an agent's open --url or --canvas on the person's tab is a take: banner wh
   const back = takeBack(ok.owners, "browser:1", 8).owners;
   assert.equal(openPlan(back, req, ctx).req.op, "new", "taken back: its own tab");
   assert.equal(openPlan(emptyOwners(), { op: "open", id: "browser", by: "t21" }, ctx).events.length, 0, "no url: just opens the panel");
-  assert.equal(openPlan(emptyOwners(), { op: "open", id: "atelier", canvas: "/c", ...rev }, ctx).req.op, "new", "a reviewer cannot take Atelier");
+  assert.equal(openPlan(emptyOwners(), { op: "open", id: "atelier", canvas: "/c", fromFile: true, ...rev }, ctx).req.op, "new", "a reviewer cannot take Atelier");
 });
 
 test("switch off ends the drives running in that quest at once; the agents' own tabs stay", () => {

@@ -21,7 +21,7 @@ const asks = (h) => fs.readdirSync(path.join(h, "data", "panel", "ask")).filter(
 
 test("identify: a terminal is a worker, reviewer or the coordinator of a quest; unknown is nobody", () => {
   const h = home();
-  assert.deepEqual(identify(h, "t21"), { by: "t21", name: "fe-dev", provider: "claude", role: "worker", quest: "gate" });
+  assert.deepEqual(identify(h, "t21"), { by: "t21", name: "fe-dev", provider: "claude", role: "worker", quest: "gate", quests: ["gate"] });
   assert.equal(identify(h, "t22").role, "reviewer");
   assert.equal(identify(h, "t1").role, "coordinator");
   assert.equal(identify(h, "t99"), null);
@@ -47,6 +47,8 @@ test("take after the person took the tab back is refused; a reviewer is refused 
 
 test("take, release: allowed takes write one file each; two at once leave two files", () => {
   const h = home();
+  assert.match(runCli(["take", "browser", "--home", h], { HC_TERMINAL_ID: "t21" }).err, /ownership map/, "no map: no take");
+  mirror(h, emptyOwners());
   const a = runCli(["take", "browser", "--why", "checking export", "--home", h], { HC_TERMINAL_ID: "t21" });
   const b = runCli(["take", "simulator", "--home", h], { HC_TERMINAL_ID: "t22" });
   assert.equal(a.code, 0); assert.equal(b.code, 0);
@@ -85,7 +87,8 @@ test("open keeps working and now writes one file per request (legacy ask.json is
 
 test("gate (what the MCP servers call): refuses a drive the map does not allow, passes everything else", () => {
   const h = home();
-  assert.deepEqual(gate(h, "browser", { terminal: "t21" }), { ok: true }, "no map yet: allowed");
+  assert.equal(gate(h, "browser", { terminal: "t21" }).ok, false, "no map yet: no drive of the person's tab (fail closed)");
+  assert.equal(gate(h, "browser", { terminal: "t21", own: true }).ok, true, "its own tab needs no map");
   mirror(h, setAllow(emptyOwners(), "gate", false));
   const off = gate(h, "browser", { terminal: "t21" });
   assert.equal(off.ok, false); assert.match(off.reason, /turned off/);
@@ -96,6 +99,7 @@ test("gate (what the MCP servers call): refuses a drive the map does not allow, 
   assert.equal(gate(h, "simulator", { terminal: "t22" }).ok, true, "a reviewer may drive the Simulator");
   assert.match(gate(h, "atelier", { terminal: "t22" }).reason, /Plan tab/);
   fs.writeFileSync(mirrorPath(h), "{not json");
-  assert.equal(gate(h, "browser", { terminal: "t21" }).ok, true, "a broken mirror never locks anyone out");
-  assert.equal(readOwners(h).tabs && Object.keys(readOwners(h).tabs).length, 0);
+  assert.match(gate(h, "browser", { terminal: "t21" }).reason, /ownership map/, "a broken mirror refuses the drive");
+  assert.equal(gate(h, "browser", { terminal: "t99" }).ok, true, "and still never blocks a terminal in no quest");
+  assert.equal(readOwners(h), null);
 });
