@@ -49,7 +49,8 @@ test('a quest with a plan file lists the plan steps; workers map by step arg, ST
     await h.add(id, 'a', 'build the core', { step: 1 });
     await h.add(id, 'b', 'You own STEP 2 (ui) of the plan. Step 1 (core) is someone else.');
     await h.add(id, 'c', 'Follow-up to (core): tidy it.');
-    await h.add(id, 'fix', 'Fix round: see step 2 and the (blocker) list.');
+    const fix = await h.add(id, 'fix', 'Fix round: see step 2 and the (blocker) list.');
+    assert.match(fix.warnings.join('\n'), /does no plan step.*fix work/);
     await assert.rejects(h.add(id, 'z', 'x', { step: 9 }), /step 9/i);
     assert.deepEqual(Object.keys(readPlan(h.appHome, id).tasks ?? {}), [], 'workers are not appended to plan.tasks');
     assert.equal(readMembers(h.appHome, id).members.a.step, '1');
@@ -70,13 +71,19 @@ test('a quest with a plan file lists the plan steps; workers map by step arg, ST
     assert.deepEqual(q.steps.map((s) => s.status), ['done', 'blocked']);
     assert.equal(q.doneCount, 1);
 
+    // Every step done while fix work runs: the plan is not complete yet, so no Complete quest mid fix round.
+    appendPost(h.appHome, id, { from: 'b', to: ['coordinator'], text: 'ui in', kind: 'done' });
+    h.live.get(readMembers(h.appHome, id).members.b.terminal).status = 'idle';
+    ({ q } = await summaryOf(h, id));
+    assert.deepEqual([q.doneCount, q.extra.running, q.planDone, q.complete], [2, 1, false, false]);
+
     // b is killed after a merged proof; fix is killed too: everything done, and the fix line says so.
-    appendPost(h.appHome, id, { from: 'b', to: ['coordinator'], text: 'PR https://github.com/o/r/pull/3 merged' });
     await h.srv.callTool('swarm_kill', { swarm_id: id, name: 'b' }).catch(() => {});
     await h.srv.callTool('swarm_kill', { swarm_id: id, name: 'fix' }).catch(() => {});
     ({ q } = await summaryOf(h, id));
     assert.deepEqual(q.steps.map((s) => s.status), ['done', 'done']);
     assert.deepEqual(q.extra, { label: "Fix work", total: 1, running: 0 });
+    assert.equal(q.planDone, true);
   } finally { fs.rmSync(h.tmp, { recursive: true, force: true }); }
 });
 
@@ -119,6 +126,8 @@ test('wrapUpLines: hidden once everyone is stopped with nothing left; shown for 
   const left = lines(sel({ a: { status: 'killed', landing: { dirty: true, ahead: 0, merged: true } }, b: { status: 'killed' } }));
   assert.deepEqual(left.map((l) => [l.name, l.state, l.ok]), [['a', 'uncommitted changes', false]]);
   assert.equal(lines(sel({ a: { status: 'working', live: { state: 'live', status: 'working' } }, b: { status: 'killed' } })), null, 'not while someone works');
+  const keep = { ...sel({ a: { status: 'killed', landing: { dirty: true, ahead: 0, merged: true } }, b: { status: 'killed' } }), plan: { stage: 'keep' } };
+  assert.equal(lines(keep), null, 'never at the Keep once all are stopped');
 });
 
 const LIVE = path.join(os.homedir(), '.config/herdr-app/data/herdr-swarm/quest-approval-gate');
@@ -139,7 +148,7 @@ test('live quest-approval-gate data: 10 plan steps, all done, fix work on one ex
     assert.deepEqual(q.steps.filter((s) => s.status !== 'done').map((s) => s.title), []);
     assert.equal(q.doneCount, 10);
     assert.ok(q.extra?.total >= 6, 'fix rounds are one extra line, not steps');
-    assert.equal(q.keep, true);
+    assert.equal(Boolean(q.keep), plan.stage === 'keep');
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 

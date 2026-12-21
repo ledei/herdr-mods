@@ -428,6 +428,8 @@ const beforeApprovalStage = (plan) => ["summons", "archive", "council"].includes
 export function wrapUpLines(selected, workerNodes = []) {
   if (!selected || selected.readOnly) return null;
   const members = selected.members && typeof selected.members === "object" ? selected.members : {};
+  // At the Keep, once everyone is stopped, the person reviews: no card (Complete quest refuses or reports unmerged work).
+  if (gateOf(selected.plan).stage === "keep" && Object.values(members).every((m) => !m || isGone(m))) return null;
   const nodes = new Map(workerNodes.map((n) => [n.name, n]));
   const lines = [];
   for (const [name, m] of Object.entries(members)) {
@@ -475,7 +477,8 @@ export function questSummary(selected, workerNodes = [], chatTerminals = []) {
   if (!totalCount) return null;
   const allShownDone = doneCount === totalCount;
   const viaReview = steps.some((s) => s.via === "review");
-  const planDone = allShownDone && !viaReview;
+  // Fix work still running holds the plan open, or Complete quest would be offered mid fix round.
+  const planDone = allShownDone && !viaReview && !extra?.running;
   const coordTerminal = selected.coordinatorTerminal || selected.plan?.coordinator?.terminal || null;
   return {
     swarmId: selected.swarmId,
@@ -488,6 +491,7 @@ export function questSummary(selected, workerNodes = [], chatTerminals = []) {
     complete: planDone && Boolean(coordTerminal) && chatTerminals.includes(coordTerminal),
     ...(extra ? { extra } : {}),
     ...(gateOf(selected.plan).stage === "keep" ? { keep: true } : {}),
+    ...(selected.planSteps?.length ? { fromPlan: true } : {}),
   };
 }
 

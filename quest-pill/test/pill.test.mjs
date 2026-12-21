@@ -331,3 +331,17 @@ test("Keep stage: the head says the quest waits for review, ongoing or complete"
     assert.ok(byId(el, "qp-complete"), "the coordinator can still complete the quest");
   } finally { hooks.deregister(); }
 });
+
+test("plan steps: a long plan step title stays the title (no owner swap); running fix work pulses the dot", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    const long = "panel-control/browser: agents drive the side panel during a quest";
+    globalThis.__shared["swarm.quest"] = { [KEY]: { ...quest(["done", "pending"]), planDone: false, complete: false, fromPlan: true,
+      steps: [step(1, "done"), { id: 2, title: long, owner: "w2", status: "pending" }], extra: { label: "Fix work", total: 1, running: 1 } } };
+    let el = view.render(cx);
+    assert.ok(byId(el, "qp-dot").calls.some((c) => c[0] === "loop"), "fix work running pulses");
+    byId(el, "quest-pill").handlers.click({}, cx);
+    el = view.render(cx);
+    assert.match(textOf({ __node: byId(el, "qp-step-1") }), new RegExp(long));
+  } finally { hooks.deregister(); }
+});

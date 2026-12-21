@@ -1197,9 +1197,11 @@ export function createServer({
     // A step title the coordinator gave (swarm_plan tasks, or `task` here) is kept; only a missing one is derived from the brief.
     const givenTask = args.task ? String(args.task).trim() : '';
     const keptTask = freshPlan.tasks?.[name];
-    const derivedTask = !givenTask && !keptTask;
     // A plan file with steps is the step list: workers map onto its steps, they do not become steps of their own.
-    if (!planFileSteps(freshPlan).length) freshPlan.tasks = { ...(freshPlan.tasks ?? {}), [name]: givenTask || keptTask || shortTaskTitle(args.brief, name, role) };
+    const freshSteps = planFileSteps(freshPlan);
+    const derivedTask = !freshSteps.length && !givenTask && !keptTask;
+    const noStep = freshSteps.length && !stepFor(freshSteps, { step: stepArg, brief: args.brief });
+    if (!freshSteps.length) freshPlan.tasks = { ...(freshPlan.tasks ?? {}), [name]: givenTask || keptTask || shortTaskTitle(args.brief, name, role) };
     freshPlan.updatedAt = ts;
     // The first reader moves the Summons to the Archive; one spawned at the Council sends the plan back to drafting.
     if (['summons', 'council'].includes(stageOf(freshPlan)) && workspace === 'reviewer') {
@@ -1233,6 +1235,7 @@ export function createServer({
       baseSha: worktreeInfo?.baseSha ?? null,
       ...(setupFailure ? { blocked: true, setupError: setupFailure } : {}),
       ...(derivedTask ? { warnings: [`no step title for @${name}: derived "${freshPlan.tasks[name]}". Pass task="..." to swarm_add (or tasks in swarm_plan).`] } : {}),
+      ...(noStep ? { warnings: [`@${name} does no plan step, so the Quest panel shows it as fix work. If it does one, pass step="<number or name>".`] } : {}),
       logPath,
       seq: entry.seq,
     };

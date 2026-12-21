@@ -176,7 +176,7 @@ export default class QuestPill extends View {
       return err ? v_flex().gap(6).child(pill).child(err) : pill;
     }
 
-    const working = q.steps.some((s) => s.status === "working");
+    const working = q.steps.some((s) => s.status === "working") || Boolean(q.extra?.running);
     // No reduced-motion flag is exposed by herdr.d.ts, so the pulse is limited to the busy state.
     const dot = div().id("qp-dot").w(7).h(7).rounded(99).flex_none().bg(t.focus ?? t.accent)
       .when(working, (d) => d.loop("opacity", { from: 0.35, to: 1, period: 1200 }));
@@ -199,7 +199,7 @@ export default class QuestPill extends View {
           .child(div().flex_none().text_size(11.5).text_color(t.muted).child(`${q.doneCount} of ${total} done`)))
         .children(q.steps.map((s, i) => {
           // A plan step's title is often the whole worker brief; the owner then names the row.
-          const brief = !s.title || s.title.length > 44 || /[\/\n]/.test(s.title) || /^repo:/i.test(s.title);
+          const brief = !q.fromPlan && (!s.title || s.title.length > 44 || /[\/\n]/.test(s.title) || /^repo:/i.test(s.title));
           const done = s.status === "done";
           return h_flex().id(`qp-step-${i}`).h(32).px(8).gap(9).items_center().text_size(12.5)
             .child(h_flex().w(16).h(16).flex_none().rounded(99).items_center().justify_center().text_size(10)
