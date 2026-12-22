@@ -530,7 +530,7 @@ An agent's own input never counts: its clicks go to the view directly, and its u
 - Always a change, because it cannot be told: a page that loads or does not answer in 300 ms, a visible canvas, plugin, cross-origin frame or empty custom element, more than 30000 elements, 250 or more requests listed; and a script that returned a value.
 - `form_input` with the value the field already holds (its answer says `same: true`) neither counts nor resets.
 - A Take back or Off during that last wait is the answer (`... The last action ran.`), and nothing is paused.
-- Limits: what only an animation or a `:hover` colour shows is not seen. In the person's tab a request still under way is not seen either (its page gets no hooks), so three quick clicks there that only start slow requests count as stuck. So does the same address loaded three times. A page that changes by itself hides a stuck agent.
+- Limits: what only an animation shows is not seen, nor a `:hover` that changes only a colour, size, position or clip (which elements show is told by display, visibility and opacity). In the person's tab a request still under way is not seen either (its page gets no hooks), so three quick clicks there that only start slow requests count as stuck. So does the same address loaded three times. A page that changes by itself hides a stuck agent.
 - Not counted: an agent with no terminal, and while there is no map: nobody could press Continue.
 
 **Known limits.** Text that arrives with no key going down (dictation, the emoji picker) and going back or forward with a swipe do not pause.

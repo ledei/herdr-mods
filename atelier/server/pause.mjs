@@ -204,7 +204,7 @@ export function createPauses({ appHome, shellAlive, mark, files }) {
     };
     step.ran = async (ran, all, steps, s) => {
       const stuck = counts && await tryRan(L, id, terminal, JSON.stringify([board, s]), 'step');
-      if (stuck) refuse(ran < all ? stuck.replace('The last one ran too.', `${ran} of ${all} steps ran, the rest did not.`) : stuck, { steps });
+      if (stuck) refuse(ran < all ? stuck.replace(/The last (one ran too|action ran)\./, `${ran} of ${all} steps ran, the rest did not.`) : stuck, { steps });
     };
     if (!counts) return step;
     if (one) {

@@ -69,8 +69,8 @@ The native view is a separate window over a hole the panel leaves, as in [ios-si
   press Continue in the line above the toolbar. Scrolling and moving the pointer don't stop it.
 - When three things an agent does in a row change nothing (clicks, keys, scrolls, typing, scripts, page loads), its tab
   pauses by itself. The line above the toolbar says what it tried, and Continue lets it go on. It looks at the page again
-  first, and an action that did nothing before runs only once more. Limits: three quick clicks in your own tab that only
-  start slow requests, and the same address loaded three times, count as stuck too.
+  first, and an action that did nothing before runs only once more. Limits: three quick clicks in a tab of yours that
+  an agent drives, when they only start slow requests, and the same address loaded three times, count as stuck too.
 - Docked only: floating windows and panes inside tabs are not supported.
 
 ## How it works

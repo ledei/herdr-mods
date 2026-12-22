@@ -370,7 +370,7 @@ test("stuck: edits that save the same text, moves that move nothing and steps co
 
 test("stuck: a Take back or drives off after the third step is the answer, and nothing is paused", async (t) => {
   const driven = take(emptyOwners(), { by: "t7", name: "dev", quest: "gate", tabId: "atelier:1", kind: "atelier" }, 1).owners;
-  await Promise.all([[takeBack(driven, "atelier:1", 2).owners, /took this tab back.* The last action ran\./], [setAllow(driven, "gate", false), /turned off agent drives.* The last action ran\./]].map(async ([owners, re]) => {
+  await Promise.all([[takeBack(driven, "atelier:1", 2).owners, /took this tab back.* 1 of 5 steps ran, the rest did not\./, FIVE], [setAllow(driven, "gate", false), /turned off agent drives.* The last action ran\./]].map(async ([owners, re, steps]) => {
     const A = await setup(t), a = await A.open("a"), shell = await A.shell(a.id), q = path.join(A.home, "data", "herdr-swarm", "gate");
     fs.mkdirSync(q, { recursive: true });
     fs.writeFileSync(path.join(q, "members.json"), JSON.stringify({ members: { dev: { name: "dev", role: "worker", terminal: "t7" } } }));
@@ -379,7 +379,7 @@ test("stuck: a Take back or drives off after the third step is the answer, and n
     for (let i = 0; i < 2; i++) assert.equal((await A.agent("play", step(a.id, "div"))).status, 200);
     let waits = 0;
     shell.on = async (op) => { if (op === "wait" && ++waits === 1) setTimeout(() => A.panel.set(() => owners), 300); };
-    assert.match((await A.agent("play", step(a.id, "div"))).error, re);
+    assert.match((await A.agent("play", { ...step(a.id, "div"), ...(steps && { steps }) })).error, re);
     assert.equal(A.panel.read().paused?.[a.key], undefined);
     assert.equal((await A.agent("play", step(a.id, "div"))).status, 200, "its own canvas: it goes on");
   }));
