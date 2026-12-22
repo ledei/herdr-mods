@@ -2521,7 +2521,7 @@ export function createServer({
     }
 
     const membersBefore = structuredClone(membersData);
-    const lead = plan.sideQuests ? leadHere(swarmId) : null;
+    const lead = plan.sideQuests ? requireLead(swarmId, 'swarm_kill', 'ask @coordinator on the board instead.') : null;
     const targets =
       targetArg === 'all'
         ? Object.keys(membersData.members ?? {}).filter((n) => membersData.members[n]?.status !== 'killed')
