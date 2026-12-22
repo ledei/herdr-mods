@@ -426,7 +426,11 @@ fn mark_arg(m: &Value) -> Result<Value, String> {
         _ => (&["x", "y", "width", "height"], "give ref, or x, y, width and height"),
     };
     for k in keys {
-        o[k] = json!(m[k].as_f64().ok_or(want)?);
+        let v = m[k].as_f64().ok_or(want)?;
+        if v.abs() > 100_000.0 {
+            return Err(format!("{k} must be within 100000 either way"));
+        }
+        o[k] = json!(v);
     }
     if ["width", "height"].iter().any(|k| o[k].as_f64().is_some_and(|v| v <= 0.0)) {
         return Err("width and height must be more than 0".into());
@@ -839,6 +843,8 @@ mod tests {
             (json!([{"shape": "box", "ref": "e1"}, {"shape": "box", "x": 1, "y": 2}]), "mark 2: give ref, or x, y, width and height"),
             (json!([{"shape": "circle", "x": 1, "y": 2, "width": 0, "height": 5}]), "mark 1: width and height must be more than 0"),
             (json!([{"shape": "arrow", "x": 1, "y": 2}]), "mark 1: give ref (what it points at), or x, y (its start) and x2, y2 (its head)"),
+            (json!([{"shape": "arrow", "x": -100_001, "y": 2, "x2": 3, "y2": 4}]), "mark 1: x must be within 100000 either way"),
+            (json!([{"shape": "box", "x": 1, "y": 2, "width": 1e300, "height": 5}]), "mark 1: width must be within 100000 either way"),
             (json!([{"shape": "label", "ref": "e1"}]), "mark 1: a label needs text"),
             (json!([{"shape": "label", "ref": "e1", "text": " "}]), "mark 1: a label needs text"),
             (json!([{"shape": "label", "text": "x"}]), "mark 1: give ref, or x and y"),
@@ -848,7 +854,8 @@ mod tests {
             let e = marks(m).err().unwrap();
             assert!(e.starts_with(why) && e.ends_with("Nothing was drawn."), "{e}");
         }
-        assert!(marks(json!([{"shape": "box", "ref": "e1", "text": "å".repeat(80)}])).is_ok());
+        assert!(marks(json!([{"shape": "box", "ref": "e1", "text": "🙂".repeat(80)}])).is_ok()); // code points, as [...text].length
+        assert!(marks(json!([{"shape": "box", "x": -100_000, "y": 0, "width": 100_000, "height": 5}])).is_ok());
         assert!(marks(json!(vec![json!({"shape": "box", "ref": "e1"}); 20])).is_ok());
         assert_eq!(marks(json!(vec![json!({"shape": "box", "ref": "e1"}); 21])).err().unwrap(), "at most 20 marks on a page. Nothing was drawn.");
     }

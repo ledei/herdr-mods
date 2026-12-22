@@ -109,8 +109,9 @@ func drawMarks(_ t: Tab, _ g: Group, _ j: Job) {
   let list = j.args["marks"] as? [[String: Any]] ?? [], first = nextMark
   let texts = list.map { visible(oneLine($0["text"] as? String ?? "")).trimmingCharacters(in: .whitespaces) }
   let none = "Nothing was drawn."
-  if texts.contains(where: { $0.count > markText }) { j.fail("a mark's text is over \(markText) characters. \(none)"); return }
+  if texts.contains(where: { $0.unicodeScalars.count > markText }) { j.fail("a mark's text is over \(markText) characters. \(none)"); return }
   if let i = list.indices.first(where: { list[$0]["shape"] as? String == "label" && texts[$0].isEmpty }) { j.fail("mark \(i + 1): a label needs text. \(none)"); return }
+  if list.isEmpty { if t.marks?.by === g { setMarks(t, []) }; j.reply(["marks": 0, "offscreen": 0]); return } // clear alone: the caller's marks only
   nextMark += list.count
   lib(t, "place", ["marks": list, "first": first]) { r in
     guard !j.done else { return }
@@ -120,6 +121,7 @@ func drawMarks(_ t: Tab, _ g: Group, _ j: Job) {
       if case .failure(let e) = r { j.fail("\(e.msg). \(none)") } else { j.fail(none) }
       return
     }
+    // Marks of an agent that drove this tab before are not kept: only one agent may draw on a tab, and `sweepMarks` ends them too.
     let kept = j.args["clear"] as? Bool == true || t.marks?.by !== g ? [] : t.marks?.marks ?? []
     guard kept.count + list.count <= markMax else {
       j.fail("at most \(markMax) marks on a page, and it has \(kept.count): wait until they go, or pass clear: true. \(none)"); return
