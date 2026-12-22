@@ -24,7 +24,7 @@ export const STAND_FRAME = 1;
 /** PA draws a seated character this many sprite pixels lower, and sorts it at zY = y + tile/2 + 0.5. */
 export const SITTING_OFFSET_PX = 6;
 export const CHAR_ZY_OFFSET = 0.5;
-export const ERRAND_TALK_SEC = 2.6;
+export const ERRAND_TALK_SEC = 3.5; // as on the approved board
 /** A visitor whose receiver is still away waits this long on arrival, then says it anyway, so nobody waits for ever. */
 export const ERRAND_WAIT_SEC = 20;
 /** The most walking one step does, so a long tick (an idle one, before the first step) never makes a jump. */
@@ -387,7 +387,7 @@ const sig = (a) => `${a.card}|${a.state}|${a.dir}|${a.frame}|${a.x.toFixed(1)}|$
  * see changed.
  * @param {{ layout?: any, walkIn?: boolean, onJoin?: (name: string) => void }} [opts]
  */
-/** Steps every actor `dt` seconds toward its placement. opts: layout, walkIn (joiners enter at the gate), onJoin(name), instant (reduced motion: no walking). */
+/** Steps every actor `dt` seconds toward its placement. opts: layout, walkIn (joiners enter at the gate), onJoin(name), instant (reduced motion: no walking, no typing hands). */
 export function stepActors(actors, placements, dt, opts = {}) {
   let changed = false;
   for (const [name, p] of placements) {
@@ -404,6 +404,7 @@ export function stepActors(actors, placements, dt, opts = {}) {
     a.goal = p;
     const before = sig(a);
     updateActor(a, p, dt, opts.layout, actors);
+    if (opts.instant && a.state === "type") a.frame = 0; // the hands rest: one still frame
     if (sig(a) !== before) changed = true;
   }
   for (const k of [...actors.keys()]) if (!placements.has(k)) { actors.delete(k); changed = true; }

@@ -110,7 +110,7 @@ test("rooms: every room is 160 art px tall at its approved width, the Summons an
   for (const [room, w] of Object.entries(widths)) {
     assert.equal(HALL[room].h, 160, room);
     assert.equal(HALL[room].w, w, room);
-    assert.ok(fs.existsSync(new URL(`../mod/assets/hall/${room}/base.png`, import.meta.url)), `${room} base art`);
+    assert.ok(fs.existsSync(new URL(`../mod/assets/house/room-${room}.png`, import.meta.url)), `${room}: the picture the Hall draws`);
     for (const [file] of HALL[room].furn) assert.ok(fs.existsSync(new URL(`../mod/assets/hall/${room}/${file}`, import.meta.url)), `${room} ${file}`);
   }
   assert.equal(HALL.hearth.doorX, 120, "the Hearth door is at x 120 (approved)");
@@ -408,7 +408,7 @@ test("every read-only agent has a place in the Council until the plan is approve
   const r = assignRooms(nodesOf(researchers(11)), newHallMemo("a"), { stage: "council", awaitingApproval: true });
   assert.equal(count(r, "council"), 12, "the coordinator and 11 researchers");
   const slots = [...r.placements.values()].map((p) => p.slot);
-  assert.deepEqual(slots.slice(0, 7), ["council-1", "council-2", "council-3", "council-4", "council-5", "council-6", "stand-1"]);
+  assert.deepEqual(slots.slice(0, 7), ["council-1", "council-3", "council-4", "council-6", "council-2", "council-5", "stand-1"]);
   assert.equal(new Set(slots).size, 12, "nobody shares a place");
   const many = assignRooms(nodesOf(researchers(14)), newHallMemo("a"), { stage: "council" });
   assert.deepEqual([count(many, "council"), count(many, "archive")], [12, 3], "past 12 they keep their own study");
@@ -588,4 +588,14 @@ test("credit: the pixelyourcar wall car is credited in the README and the mod's 
     const text = fs.readFileSync(new URL(f, import.meta.url), "utf8");
     assert.match(text, /pixelyourcar/, f);
   }
+});
+
+test("the first people at the Council table sit apart, as on the board; a saved seat stays", () => {
+  const readers = (n) => nodesOf(Object.fromEntries(Array.from({ length: n }, (_, i) => [`r${i}`, { role: "reader", workspace: "reviewer" }])));
+  const seats = (r) => [...r.placements.values()].map((p) => p.slot);
+  assert.deepEqual(seats(assignRooms(readers(3), newHallMemo("a"), { stage: "council" })), ["council-1", "council-3", "council-4", "council-6"], "the coordinator and three readers");
+  assert.deepEqual(seats(assignRooms(readers(6), newHallMemo("b"), { stage: "council" })).slice(4), ["council-2", "council-5", "stand-1"], "then the places between them, then standing");
+  const memo = newHallMemo("c");
+  memo.seats.set("r1", { card: "council", slot: "council-2" });
+  assert.equal(assignRooms(readers(2), memo, { stage: "council" }).placements.get("r1").slot, "council-2");
 });
