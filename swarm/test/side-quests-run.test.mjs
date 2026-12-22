@@ -604,6 +604,30 @@ test('what other side quests do in the meantime costs a post and a finish no new
   kept(n());
 });
 
+test('a file that is changed, checked and tested again while finish asks git: it looks again, and finishes at the newest commit', async () => {
+  const s = await running();
+  const a = standIns(s);
+  for (const task of ['1', '2']) for (const lane of ['builder', 'checker']) await a.lane('housec', { task, lane });
+  await a.cases('housec', 's1');
+  const old = a.head();
+  let asked = 0;
+  s.hooks['git -C'] = (args) => {
+    if (args.at(-1) === 'HEAD' && args.at(-2) === 'rev-parse') return void asked++;
+    if (asked !== 2) return;
+    asked++; // git has just said which commit is checked out, for the quest that is finished there
+    s.commit(s.cwd, { 'src/p1/a.js': 'newer\n' });
+    const lists = s.lists();
+    const file = lists.files.find((f) => f.path === 'src/p1/a.js');
+    file.commits.push(a.head());
+    file.check = { ...file.check, commit: a.head() };
+    for (const c of lists.cases) if (c.quest === 's1') c.commit = a.head();
+    writeLists(s.appHome, s.id, lists);
+  };
+  await s.side('finish', {}, 'housec');
+  assert.notEqual(a.head(), old, 'it changed in the middle');
+  assert.equal(s.lists().quests[0].locked.commit, a.head());
+});
+
 test('a file of the step that changes while its result is posted: git is asked again, and the result for older code is refused', async () => {
   for (const about of ['step', 'case', 'journey']) {
     const s = await running();

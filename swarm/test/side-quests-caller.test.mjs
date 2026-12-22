@@ -14,9 +14,9 @@ const chatFile = (s, chat, more) => {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, `${chat}.json`), JSON.stringify({ v: 1, chat, startedAt: 1, ...more }));
 };
-/** A swarm server as Codex starts it in the chat of `name`: no terminal id, its host above it. `known`: the chat is in the registry. */
-function codex(t, s, name, { known = true } = {}) {
-  const child = spawn(process.execPath, [PARENT, process.execPath, BIN, 'mcp'], { env: s.env, stdio: ['pipe', 'pipe', 'inherit'] });
+/** A swarm server as Codex starts it in the chat of `name`: no terminal id, its host above it. `known`: the chat is in the registry. `hosts`: a file that gets the pids of its host and of one more around that. */
+function codex(t, s, name, { known = true, hosts = null } = {}) {
+  const child = spawn(process.execPath, [...(hosts ? [PARENT, process.execPath] : []), PARENT, process.execPath, BIN, 'mcp'], { env: { ...s.env, ...(hosts ? { HOST_PIDS: hosts } : {}) }, stdio: ['pipe', 'pipe', 'inherit'] });
   t.after(() => child.stdin.end());
   const { terminal, chatId } = s.members()[name];
   if (known) chatFile(s, chatId, { terminal, pid: child.pid });
@@ -39,6 +39,19 @@ test('a side coordinator in Codex runs its side quest: its server finds the chat
   assert.equal(s.members()['build-1'].startedBy, 'housec');
   assert.equal(JSON.parse(fs.readFileSync(path.join(s.hcDir, `${s.members()['build-1'].terminal}.json`))).parent, s.members().housec.terminal, 'it is its child, as from any other coordinator');
   await assert.rejects(call('swarm_side_quest', { do: 'stop', quest: 'Trust', why: 'x' }), /run by @trustc/);
+});
+
+test('a chat inside another chat: the nearest one calls, also when the other started earlier or later', async (t) => {
+  const s = await running();
+  const hosts = path.join(s.appHome, 'hosts');
+  const call = codex(t, s, 'housec', { known: false, hosts });
+  await call('swarm_read'); // by now both hosts run
+  const [around, nearest] = fs.readFileSync(hosts, 'utf8').trim().split('\n').map(Number);
+  chatFile(s, s.members().housec.chatId, { terminal: s.members().housec.terminal, pid: nearest, startedAt: 5 });
+  for (const startedAt of [1, 9]) {
+    chatFile(s, s.members().trustc.chatId, { terminal: s.members().trustc.terminal, pid: around, startedAt });
+    await assert.rejects(call('swarm_side_quest', { do: 'stop', quest: 'Trust', why: 'x' }), /run by @trustc/, `housec asks, also around a chat that started at ${startedAt}`);
+  }
 });
 
 test('a builder in Codex is no coordinator, and its own post counts', async (t) => {
