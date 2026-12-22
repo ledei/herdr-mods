@@ -315,7 +315,7 @@ func click(_ t: Tab, _ j: Job) {
   let flags = modFlags((a["mods"] as? NSNumber)?.intValue ?? 0)
   let go: (Double, Double) -> Void = { x, y in
     guard !pickingOn(t) else { j.fail(pickRefused); return }
-    if let g = j.group, let why = pausedReason(t, g) { j.fail(why); return } // finding the ref took a moment
+    if let g = j.group, let why = stoppedReason(t, g, j) { j.fail(why); return } // finding the ref took a moment
     let w = t.web
     w.noMenuUntil = Date().addingTimeInterval(limit(j) + 0.5) // a hung page's barrier never ends: the menu must come back
     let z = max(0.1, w.pageZoom) // CSS px to view points: a user tab in mobile view is zoomed
@@ -402,7 +402,7 @@ func keys(_ t: Tab, _ j: Job) {
   func press(_ i: Int) {
     guard i < ks.count else { j.reply([String: Any]()); return }
     guard !pickingOn(t) else { j.fail(pickRefused); return }
-    if let g = j.group, let why = pausedReason(t, g) {
+    if let g = j.group, let why = stoppedReason(t, g, j) {
       j.fail(i == 0 ? why : why.replacingOccurrences(of: "Nothing was done.", with: "\(i) of \(ks.count) keys were pressed, the rest were not.")); return
     }
     let k = ks[i], w = t.web
@@ -437,7 +437,7 @@ func javascript(_ t: Tab, _ j: Job) {
   let probe = "return typeof (async function () { return (" + code + "\n) })"
   t.web.callAsyncJavaScript(probe, arguments: [:], in: nil, in: agentWorld) { r in
     guard live() else { return }
-    if let g = j.group, let why = pausedReason(t, g) { j.fail(why); return }
+    if let g = j.group, let why = stoppedReason(t, g, j) { j.fail(why); return }
     switch r {
     case .success: expression()
     case .failure(let e):
@@ -641,6 +641,12 @@ func pausedReason(_ t: Tab, _ g: Group) -> String? {
   return "The pause on this tab is over, and the page may have changed. Nothing was done: read the page again (browser_read_page) before you act."
 }
 
+/// Why a request that waited a moment may not act any more: the person took the tab back, or paused it.
+func stoppedReason(_ t: Tab, _ g: Group, _ j: Job) -> String? {
+  if let id = j.args["drive"] as? String, !driveAllowed(g, id) { return driveRefused }
+  return pausedReason(t, g)
+}
+
 /// owners.js isPaused's text, word for word. The refusal is reported, once per pause and agent: then Continue wakes it.
 func refuse(_ p: Pause, _ t: Tab, _ g: Group) -> String {
   if let term = g.terminal, filedRefusals.insert("\(term)|\(pauseKey(t))|\(p.at)").inserted {
@@ -701,7 +707,7 @@ func tryComes(_ t: Tab, _ g: Group, _ j: Job, _ go: @escaping () -> Void) {
   markNow(t) { m in
     guard !j.done else { return }
     guard tabsById[t.id] === t else { j.fail("the tab was closed"); return }
-    if let why = pausedReason(t, g) { j.fail(why); return } // looking took a moment
+    if let why = stoppedReason(t, g, j) { j.fail(why); return } // looking took a moment
     var s = t.tries[term] ?? Tries()
     if m == nil || m != s.mark || t.heard != s.heard { s = Tries() }
     if clearedAt(ownersMap(), pauseKey(t)) > s.at { s.run = [] } // the person may have fixed something

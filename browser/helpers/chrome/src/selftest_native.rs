@@ -886,6 +886,17 @@ async fn person_drive(home: &Path, base: &str, a: &mut Agent, c: &mut Checks) {
     c.check("drive: a take of a tab herdr-web does not have says how out, every call", gone(&r1) && gone(&r2), &format!("{} | {}", r1.text, r2.text));
     let _ = std::fs::write(pdir.join("owners.json"), owners(json!({"allow": true, "taken": {}}), true));
 
+    // Take back while herdr-web still looks at the page, which hangs, before it acts: nothing reaches the person's tab.
+    a.js("setTimeout(() => { const end = Date.now() + 2000; while (Date.now() < end); }, 50); 1").await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let take_back = async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = std::fs::write(pdir.join("owners.json"), owners(json!({"allow": true, "taken": {}}), false));
+    };
+    let late = format!("{base}/two?late");
+    let ((res, person), _) = tokio::join!(raw_drive(home, &mut p, id, &late, "?late"), take_back);
+    c.check("drive: a take back while an action waits stops it", res["ok"] == false && res["error"].as_str().unwrap_or("").contains("lists no drive") && !person.contains("?late"), &format!("{res} | person {person}"));
+
     // Take back: the map lists the tab as taken (the drive entry gone). The next call says the drive ended and does
     // nothing; the one after acts in the agent's own tab.
     let _ = std::fs::write(pdir.join("owners.json"), owners(json!({"allow": true, "taken": {format!("selftest-a|{id}"): {"kind": "browser", "at": 2}}}), false));
