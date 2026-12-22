@@ -33,10 +33,24 @@ test("a drive has Take back; with marks also Clear marks, beside it as the secon
   assert.deepEqual(buttons({ ...drive, marks: true }), [["Clear marks", false], ["Take back", true]]);
 });
 
+test("the quiet line with marks has Clear marks at its right end, for its own tab; not while paused", () => {
+  const using = { ...own, tab: "atelier:3", text: "be-api is using this canvas." };
+  for (const d of [own, using]) {
+    const line = bar({ ...d, marks: true }), clear = byId(line, "panel-drive-clear-marks");
+    assert.deepEqual(buttons({ ...d, marks: true }), [["Clear marks", false]]);
+    assert.equal(texts(line).at(-1), "Clear marks", "after the text");
+    assert.ok(all(line).some((e) => call(e, "truncate") && call(e, "flex_1") && texts(e).join("") === d.text), "the text gives way");
+    host.shared = {};
+    call(clear, "on_click")[0]({}, cx);
+    assert.equal(host.shared["panel.clearMarks"].tab, d.tab);
+  }
+  assert.deepEqual(buttons({ ...ownPaused, marks: true }), [["Continue", true]]);
+});
+
 test("the height is the same before and after a pause, at every zoom, as drawn and as counted", () => {
   for (const zoom of [1, 1.25]) {
     host.zoom = zoom;
-    for (const [before, after, h] of [[drive, paused, DRIVE_H], [own, ownPaused, LINE_H]]) {
+    for (const [before, after, h] of [[drive, paused, DRIVE_H], [own, ownPaused, LINE_H], [{ ...own, marks: true }, ownPaused, LINE_H]]) {
       assert.equal(driveHeight(before), h * zoom);
       assert.equal(driveHeight(after), h * zoom);
       assert.deepEqual([call(bar(before), "h"), call(bar(after), "h")], [[h], [h]]);

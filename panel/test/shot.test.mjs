@@ -7,7 +7,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { runShot, runCli } from "../bin/herdr-panel.mjs";
-import { shotDir } from "../lib/shot.mjs";
+import { spawn, spawnSync } from "node:child_process";
+import { shot as takeShot, shotDir } from "../lib/shot.mjs";
 import { paint, read } from "./png.mjs";
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "panel-shot-")));
@@ -29,7 +30,7 @@ function home({ k = 1, bar = 0, inShot = bar > 0, at = {}, base } = {}) {
   const top = inShot ? bar : 0, r = (x, y, w, hh, c) => [x * k, (y + top) * k, w * k, hh * k, c];
   fs.writeFileSync(path.join(h, "base.png"), base ?? paint(W * k, (H + top) * k, [[0, 0, W * k, top * k, BAR], r(0, 0, W, H, CHAT), r(RECT.x, RECT.y, 200, HEADER, TITLE), r(400, 46, 200, TOOLBAR, ADDRESS), r(AREA.x, AREA.y, AREA.w, AREA.h, EMPTY)]));
   fs.writeFileSync(path.join(bin, "herdr-app"), `#!/bin/sh\necho x >> "$HERDR_APP_HOME/shots"\ncp "$HERDR_APP_HOME/base.png" "$2"\n`, { mode: 0o755 });
-  const state = { h, bar, asked: [], at: { shown: true, panel: "browser", tab: "browser:1", rect: RECT, header: HEADER, vw: W, vh: H, titled: ["browser:1"], herdr: process.pid, ...at } };
+  const state = { h, bar, asked: [], at: { shown: true, panel: "browser", tab: "browser:1", rect: RECT, header: HEADER, vw: W, vh: H, titled: ["browser:1"], herdr: process.pid, changed: 1, ...at } };
   const timer = setInterval(() => {
     for (const n of fs.readdirSync(ask).filter((x) => x.endsWith(".json"))) {
       let q; try { q = JSON.parse(fs.readFileSync(path.join(ask, n), "utf8")); } catch { continue; }
@@ -62,7 +63,7 @@ async function helper(s, dir, file, answer) {
 }
 // A page that is orange with a cyan square in its top left, so its place and its scale both show.
 const page = (w, h) => paint(w, h, [[0, 0, w, h, PAGE], [0, 0, w / 4, w / 4, CORNER]]).toString("base64");
-const spot = (s, box = AREA, more = {}) => ({ page: { ...box, y: box.y + s.bar }, herdr: { w: W, h: H + s.bar }, ...more });
+const spot = (s, box = AREA, more = {}) => ({ tab: s.at?.tab ?? "browser:1", changed: 1, page: { ...box, y: box.y + s.bar }, herdr: { w: W, h: H + s.bar }, ...more });
 const browser = (s, answer) => helper(s, "herdr-web", `port-${process.pid}`, (m, n) => ({ ev: "res", id: m.id, ...answer(m, n) }));
 const shared = (s) => browser(s, () => ({ ok: true, data: { data: page(400, 648), url: "http://localhost/", title: "x", place: spot(s) } }));
 const atelier = (s, answer) => helper(s, "atelier-web", `port-${process.pid}`, (m) => ({ op: "view", ref: m.ref, ...answer }));
@@ -135,6 +136,14 @@ test("the titles of other Browser tabs in the panel's header are covered; the ag
   assert.equal(ok(await u.shot()).png.has(TITLE), 0, "also while another panel shows");
 });
 
+test("the page of another tab than the one the header shows: neither the page, nor that tab's title and address", async () => {
+  // The helper still shows the agent's own tab, which `view` always allows; the header is on a tab nobody shared.
+  const s = home(); await browser(s, () => ({ ok: true, data: { data: page(400, 648), url: "a", own: true, place: { ...spot(s), tab: "browser-agent:t:t9:a1" } } }));
+  const r = ok(await s.shot());
+  assert.match(r.missing[0], /changing to another tab/);
+  for (const c of [PAGE, TITLE, ADDRESS]) assert.equal(r.png.has(c), 0, c);
+});
+
 test("a hidden tab never appears: a helper that says its page is not on screen gives words instead", async () => {
   const s = home(); await browser(s, () => ({ ok: false, error: "the page in the Browser panel is not on screen now" }));
   const r = ok(await s.shot());
@@ -184,9 +193,12 @@ test("an older Browser helper, one that is silent, and none at all: the picture 
   const s = home(); await browser(s, () => ({ ok: true, data: { data: page(400, 648), url: "a" } }));
   const old = ok(await s.shot());
   assert.match(old.missing[0], /older build/);
+  const o = home(); await browser(o, () => ({ ok: true, data: { data: page(400, 648), url: "a", place: { ...spot(o), changed: undefined } } }));
+  assert.match(ok(await o.shot()).missing[0], /older build/, "one that cannot say when it changed");
+  assert.match((await home({ at: { changed: undefined } }).shot()).err, /older build/, "the header likewise");
   assert.equal(old.png.has(PAGE), 0);
   const t = home(); await helper(t, "herdr-web", `port-${process.pid}`, () => null);
-  assert.match(ok(await t.shot()).missing[0], /does not answer/);
+  assert.match(ok(await t.shot()).missing[0], /did not answer in time/);
   assert.match(ok(await home().shot()).missing[0], /not running/);
 });
 
@@ -242,9 +254,107 @@ test("outside a quest and without a terminal it works too, as nobody's tabs", as
   assert.equal(got[0].group, "n:herdr-panel");
 });
 
+const quest = (s, role) => { const q = path.join(s.h, "data", "herdr-swarm", "q1"); fs.mkdirSync(q, { recursive: true }); fs.writeFileSync(path.join(q, "members.json"), JSON.stringify({ coordinator: { terminal: "t1", name: "c" }, members: { r: { terminal: "t9", name: "r", role } } })); };
+test("a reviewer or verifier, whom Atelier's own tools refuse, gets the reason and not the canvas; a worker gets the canvas", async () => {
+  for (const role of ["reviewer", "verifier", "worker"]) {
+    const s = home({ at: { panel: "atelier", tab: "atelier:1", titled: [] } }); quest(s, role); await atelier(s, { png: page(200, 324), place: spot(s) });
+    const r = ok(await s.shot());
+    assert.equal(r.png.has(PAGE) > 0, role === "worker", role);
+    if (role !== "worker") assert.match(r.missing[0], /Not in this picture: the Atelier page\. .*(review|design)/i);
+  }
+});
+
+test("a switch away and back while the picture is made does not count as no change: the time of the last change tells", async () => {
+  const at = (n) => ({ shown: true, panel: "browser", tab: "browser:1", rect: RECT, header: HEADER, vw: W, vh: H, titled: ["browser:1"], herdr: process.pid, changed: n });
+  // In panel-header's answer: another tab was drawn between the first two asks.
+  const s = home(); await shared(s); s.at = (n) => at(n === 1 ? 1 : 2);
+  assert.deepEqual(ok(await s.shot()).missing, []);
+  assert.equal(fs.readFileSync(path.join(s.h, "shots"), "utf8").length, 4, "taken again");
+  // In the Browser's own.
+  const t = home(); await browser(t, (_m, n) => ({ ok: true, data: { data: page(400, 648), url: "a", place: { ...spot(t), changed: n === 1 ? 1 : 2 } } }));
+  assert.deepEqual(ok(await t.shot()).missing, []);
+  assert.equal(fs.readFileSync(path.join(t.h, "shots"), "utf8").length, 4, "taken again");
+});
+
+test("a change shortly before Herdr's drawing: it waits, as the drawn address bar can be later than the page", async () => {
+  for (const where of ["header", "helper"]) {
+    const s = home(), changed = Date.now(); let drawn = 0;
+    if (where === "header") s.at = { ...s.at, changed };
+    await browser(s, () => ({ ok: true, data: { data: page(400, 648), url: "a", place: { ...spot(s), ...(where === "helper" ? { changed } : {}) } } }));
+    ok(await s.shot()); drawn = fs.statSync(path.join(s.h, "shots")).birthtimeMs;
+    assert.ok(drawn - changed >= 1000, `${where}: ${drawn - changed} ms`);
+  }
+});
+
+test("a time of change in the future (a clock that was set back) counts as just changed", async () => {
+  const s = home({ at: { changed: Date.now() + 3600000 } }); await shared(s); const t = Date.now();
+  assert.deepEqual(ok(await s.shot()).missing, []);
+  const waited = fs.statSync(path.join(s.h, "shots")).birthtimeMs - t;
+  assert.ok(waited >= 1000 && waited < 5000, `${waited} ms`);
+});
+
+test("the Quest panel with rows of others' Browser tabs: its body is covered, as a row has the tab's title", async () => {
+  const s = home({ at: { panel: "swarm", tab: "swarm", titled: [], rows: ["browser:1"] } });
+  const r = ok(await s.shot());
+  assert.match(r.missing[0], /Quest panel hidden/);
+  assert.deepEqual([r.png.has(ADDRESS), r.png.has(EMPTY), r.png.has(TITLE) > 0], [0, 0, true]);
+  const t = home({ at: { panel: "swarm", tab: "swarm", titled: [], rows: ["browser-agent:t:t9:a1"] } });
+  assert.deepEqual(ok(await t.shot()).missing, [], "the agent's own tabs are no secret to it");
+});
+
+test("nothing it writes can be read by others at any time, also not Herdr's own drawing", async () => {
+  const s = home(); await shared(s); fs.chmodSync(path.join(s.h, "base.png"), 0o644);
+  const seen = new Map(), dir = path.join(root, "herdr-panel-shots"); let on = true;
+  const watch = (async () => { while (on) { for (const n of fs.existsSync(dir) ? fs.readdirSync(dir, { recursive: true }) : []) try { const st = fs.lstatSync(path.join(dir, n)); if (st.isFile()) seen.set(`${path.basename(n)} ${(st.mode & 0o777).toString(8)}`, 1); } catch { /* gone */ } await new Promise((r) => setImmediate(r)); } })();
+  ok(await s.shot()); on = false; await watch;
+  assert.deepEqual([...seen.keys()].filter((k) => !k.endsWith(" 600")), []);
+});
+
+test("stopped by a signal it leaves nothing; what a killed one left goes at the next picture", { timeout: 20000 }, async () => {
+  const cli = path.resolve(import.meta.dirname, "..", "bin", "herdr-panel.mjs");
+  for (const sig of ["SIGTERM", "SIGINT", "SIGKILL"]) {
+    const s = home(), tmp = path.join(s.h, "tmp"), dir = path.join(tmp, "herdr-panel-shots"); fs.mkdirSync(tmp); await shared(s);
+    fs.writeFileSync(path.join(s.h, "stub", "herdr-app"), `#!/bin/sh\ncp "$HERDR_APP_HOME/base.png" "$2"\nexec sleep 3 >/dev/null 2>&1\n`);
+    const env = { ...process.env, PATH: `${s.h}/stub:${process.env.PATH}`, TMPDIR: tmp, HC_TERMINAL_ID: "t9" };
+    const p = spawn(process.execPath, [cli, "shot", "--home", s.h], { env, stdio: "ignore" }), gone = new Promise((r) => p.on("exit", r));
+    const left = () => (fs.existsSync(dir) ? fs.readdirSync(dir, { recursive: true }) : []);
+    while (!left().some((n) => n.endsWith("base.png"))) await new Promise((r) => setTimeout(r, 10));
+    p.kill(sig); await gone;
+    if (sig === "SIGKILL") spawnSync(process.execPath, ["-e", `import(${JSON.stringify(path.resolve(import.meta.dirname, "../lib/shot.mjs"))}).then((m) => m.shotDir())`], { env });
+    assert.deepEqual(left(), [], sig);
+    if (sig !== "SIGKILL") assert.deepEqual(fs.readdirSync(path.join(s.h, "data", "panel", "ask")), [], "no question left either");
+  }
+});
+
+test("it ends in time with a clear error, whatever hangs, and leaves nothing", async () => {
+  const s = home(); await shared(s);
+  fs.writeFileSync(path.join(s.h, "stub", "herdr-app"), `#!/bin/sh\necho $$ > "$HERDR_APP_HOME/pid"\nsleep 6\n`);
+  const t = Date.now();
+  await assert.rejects(takeShot(s.h, { env: { PATH: `${s.h}/stub:${process.env.PATH}`, HC_TERMINAL_ID: "t9" }, limit: 2000 }), /took longer than 2 seconds/);
+  assert.ok(Date.now() - t < 2600, `${Date.now() - t} ms`);
+  assert.deepEqual(fs.readdirSync(path.join(s.h, "data", "panel", "ask")), []);
+});
+
+test("-h is --help", () => {
+  const cli = path.resolve(import.meta.dirname, "..", "bin", "herdr-panel.mjs");
+  assert.match(String(spawnSync(process.execPath, [cli, "shot", "-h"]).stdout), /shot \[--window\]/);
+});
+
 describe("shot", { concurrency: 4 }, () => { for (const c of cases) plain(...c); });
 
 plain("what the pictures were made of is gone, also when there was no picture", () => assert.deepEqual(fs.readdirSync(shotDir()).filter((n) => n.startsWith("work-")), []));
+
+plain("the clean-up touches its own names only, and no link", () => {
+  const dir = shotDir(), old = new Date(Date.now() - 7200000), away = fs.mkdtempSync(path.join(root, "away-"));
+  fs.writeFileSync(path.join(away, "x"), "keep");
+  for (const n of ["notes.txt", "mine-photo.png", "panel-notes.txt"]) { fs.writeFileSync(path.join(dir, n), "keep"); fs.utimesSync(path.join(dir, n), old, old); }
+  fs.mkdirSync(path.join(dir, "folder")); fs.utimesSync(path.join(dir, "folder"), old, old);
+  for (const n of ["work-1-link", "panel-link.png"]) { fs.symlinkSync(away, path.join(dir, n)); fs.lutimesSync(path.join(dir, n), old, old); }
+  shotDir();
+  const left = fs.readdirSync(dir);
+  for (const n of ["notes.txt", "mine-photo.png", "panel-notes.txt", "folder", "work-1-link", "panel-link.png"]) { assert.ok(left.includes(n), n); fs.rmSync(path.join(dir, n), { recursive: true }); }
+  assert.deepEqual(fs.readdirSync(away), ["x"]);
+});
 
 plain("old pictures go: after an hour, and all but the newest 20", () => {
   const dir = shotDir(), old = path.join(dir, "panel-old.png");

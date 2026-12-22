@@ -168,13 +168,14 @@ Options:
 
 shot prints {path, width, height, panel, scale, missing}. "missing" says what the picture leaves out, and so does the
 picture: a Browser tab the person has not shared (they share it with Select in the Browser panel), a popped-out Atelier, a
-page whose helper does not answer. It only reads: it works while you are paused, but does not count as having looked at the
-page again. Only you can read the file; each shot removes those older than an hour and all but the newest 20.
+page whose helper does not answer in time. It takes 30 seconds at most. It only reads: it works while you are paused, but
+does not count as having looked at the page again. Only you can read the file; each shot removes those older than an hour
+and all but the newest 20.
 `;
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
-  const r = args[0] === "shot" && !args.includes("--help") ? await runShot(args.slice(1)) : runCli(args[0] === "shot" ? ["--help"] : args);
+  const r = args[0] === "shot" && !args.some((a) => a === "-h" || a === "--help") ? await runShot(args.slice(1)) : runCli(args[0] === "shot" ? ["--help"] : args);
   if (r.out) process.stdout.write(r.out);
   if (r.err) process.stderr.write(`${r.err}\n`);
   process.exit(r.code);

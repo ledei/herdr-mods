@@ -13,30 +13,39 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { promisify, isDeepStrictEqual } from "node:util";
-import { writeAskFile } from "./guard.mjs";
+import { writeAskFile, drive } from "./guard.mjs";
 
 const run = promisify(execFile);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const HELPERS = { browser: "Browser", atelier: "Atelier", simulator: "Simulator" };
-const OLD = "its helper is an older build or does not answer; close and open the panel again after installing";
+const OLD = "its helper is an older build; close and open the panel again after installing";
+const LATE = "its helper did not answer in time";
 const HOUR = 3600000, KEEP = 20, TITLE_BAR = 64;
+const LIMIT = 30000; // the whole command, ms
+const SETTLE = 1000; // Herdr can draw a tab's title and address this much later than the tab changed
 export const NOT_SHARED = "Browser tab not shared";
 
 const readJson = (file) => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; } };
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
 
-/** The folder for the pictures, this person's only. Every shot removes what is older than an hour and all but the newest 20;
- *  it is in the temp folder, so macOS clears the rest. */
+const remove = (f) => fs.rmSync(f, { recursive: true, force: true, maxRetries: 3 });
+const mine = new Set(); // what a shot under way has on disk besides its picture: a signal removes it too
+
+/** The folder for the pictures, this person's only. Every shot removes its own kind of file only: pictures older than an hour,
+ *  all but the newest 20, and what a killed shot left. It is in the temp folder, so macOS clears the rest. */
 export function shotDir(now = Date.now()) {
   const dir = path.join(os.tmpdir(), "herdr-panel-shots");
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const st = fs.lstatSync(dir);
   if (!st.isDirectory() || st.uid !== process.getuid()) throw new Error(`${dir} is not a folder of yours`);
   fs.chmodSync(dir, 0o700);
-  const all = [];
-  for (const n of fs.readdirSync(dir)) try { all.push([path.join(dir, n), fs.statSync(path.join(dir, n)).mtimeMs]); } catch { /* another shot removed it */ }
-  all.sort((a, b) => b[1] - a[1]);
-  all.filter(([f, at], i) => now - at > HOUR || (i >= KEEP && f.endsWith(".png"))).forEach(([f]) => fs.rmSync(f, { recursive: true, force: true }));
+  const pictures = [];
+  for (const n of fs.readdirSync(dir)) try {
+    const f = path.join(dir, n), at = fs.lstatSync(f), pid = Number(/^work-(\d+)-/.exec(n)?.[1]); // a link is neither a file nor a folder here
+    if (/^(panel|window)-.*\.png$/.test(n) && at.isFile()) pictures.push([f, at.mtimeMs]);
+    if (pid && at.isDirectory() && (!alive(pid) || now - at.mtimeMs > HOUR)) remove(f); // left by one that was killed
+  } catch { /* another shot removed it */ }
+  pictures.sort((a, b) => b[1] - a[1]).filter(([, at], k) => now - at > HOUR || k >= KEEP).forEach(([f]) => remove(f));
   return dir;
 }
 
@@ -45,10 +54,11 @@ async function askPlace(appHome, ms) {
   const ref = crypto.randomBytes(8).toString("hex"), dir = path.join(appHome, "data", "panel", "place"), file = path.join(dir, `${ref}.json`);
   try { for (const n of fs.readdirSync(dir)) if (Date.now() - fs.statSync(path.join(dir, n)).mtimeMs > 60000) fs.rmSync(path.join(dir, n), { force: true }); } catch { /* none yet */ }
   const ask = writeAskFile(appHome, { op: "place", ref, at: Date.now() });
+  for (const f of [ask, file]) mine.add(f);
   try {
     for (const end = Date.now() + ms; Date.now() < end; await sleep(25)) { const a = readJson(file); if (a) return a; }
     return null;
-  } finally { for (const f of [ask, file]) fs.rmSync(f, { force: true }); }
+  } finally { for (const f of [ask, file]) { remove(f); mine.delete(f); } }
 }
 
 /** Sends `lines` to a helper and gives its first answer that `is` accepts; null when there is none in time. */
@@ -91,23 +101,25 @@ const pageOf = {
       { op: "hello", token, v: 2, role: "agent", group: terminal ? `t:${terminal}` : "n:herdr-panel", terminal }, // no name: it would rename the agent's tabs
       { op: "req", id: 1, tool: "view", args: { place: true } },
     ], (r) => r.ev === "res" && r.id === 1, ms);
-    if (!m) return { why: OLD };
+    if (!m) return { why: LATE };
     if (!m.ok) return /not pointed at this tab/.test(m.error) ? { why: NOT_SHARED } : { why: String(m.error), again: /loading|changed|moved/.test(m.error) };
-    return m.data?.place ? { png: m.data.data, place: m.data.place, url: m.data.url } : { why: OLD };
+    if (!m.data?.place?.changed) return { why: OLD };
+    // `view` allowed the tab it names; the title and address in Herdr's drawing are of the header's tab. They must be one.
+    return m.data.place.tab === at.tab ? { png: m.data.data, place: m.data.place, url: m.data.url } : { why: "it is changing to another tab", again: true };
   },
   async atelier(appHome, at, _terminal, ms) {
     const port = portOf(path.join(appHome, "data", "atelier-web"), at.herdr), ref = crypto.randomUUID();
     if (!port) return { why: "its helper is not running" };
     const m = await talk(port, (token) => [{ op: "hello", token }, { op: "view", ref }], (r) => r.op === "view" && r.ref === ref, ms);
     if (m?.popped) return { why: "it is popped out in a window of its own, so it is left out" };
-    return m?.png ? m : { why: m?.error ?? OLD, again: Boolean(m) };
+    return m?.png ? m : { why: m?.error ?? LATE, again: /moved/.test(m?.error) }; // an older one does not know `view`: it is silent too
   },
   async simulator(appHome, _at, _terminal, ms) {
     const dir = path.join(appHome, "data", "ios-sim"), shown = readJson(path.join(dir, "shown.json")), ref = crypto.randomUUID();
     if (!shown) return { why: "no device's screen is shown" };
     if (!shown.view) return { why: OLD }; // asked, an older helper shows the person an error
     const m = await talk(path.join(dir, "port"), (token) => [{ op: "hello", token }, { op: "view", ref }], (r) => r.ev === "view" && r.ref === ref, ms);
-    return m?.png ? m : { why: m?.error ?? OLD, again: Boolean(m) };
+    return m?.png ? m : { why: m?.error ?? LATE, again: Boolean(m) };
   },
 };
 
@@ -134,19 +146,29 @@ export function placeOf(place, at, { k, top }) {
 const pngSize = (file) => { const b = fs.readFileSync(file); return { w: b.readUInt32BE(16), h: b.readUInt32BE(20) }; };
 
 /** One try: {spec, answer} for shot-draw.jxa, {error}, or {moved: true} when the panel changed while it was taken or its page
- *  is not ready (on the last try, that is what the picture says). */
-async function take(appHome, { window, terminal, env, ms, work, last }) {
-  const at = await askPlace(appHome, ms);
-  if (!at) return { error: "The side panel did not answer, so no picture was taken: this layout has no herdr-mods side panel, or an older build runs (install the panel again)." };
+ *  is not ready (on the last try, that is what the picture says). `left(ms)`: at most that, within the command's time. */
+async function take(appHome, { window, terminal, env, left, work, last }) {
+  const at = await askPlace(appHome, left(4000));
+  if (!at?.changed) return { error: "The side panel did not answer, so no picture was taken: this layout has no herdr-mods side panel, or an older build runs (install the panel again)." };
   if (!at.shown && !window) return { error: "The side panel is closed: there is nothing to take a picture of." };
   if (at.shown && !isBox(at.rect)) return { error: "Herdr's layout does not say where the side panel is, so no picture was taken." };
   const helper = at.shown && Object.hasOwn(HELPERS, at.panel) ? pageOf[at.panel] : null;
   // The page before and after Herdr's own drawing: a tab the person may not share must not slip in between.
-  const before = await helper?.(appHome, at, terminal, ms);
+  // No more than the panel's own tools give: Atelier's refuse a reviewer or verifier, looking included.
+  const may = helper && at.panel === "atelier" ? drive(appHome, "atelier", { terminal }) : { ok: true };
+  const look = async () => (may.ok ? helper?.(appHome, at, terminal, left(6000)) : { why: may.reason });
+  const before = await look();
+  // `changed`, from both: when the panel last showed something else. So a switch away and back is seen (they are compared
+  // below), and right after one Herdr may still draw the other tab's title and address: wait that out. A time in the future
+  // (the clock was set back) counts as just now.
+  const calm = Math.max(at.changed, before?.place?.changed ?? 0) + SETTLE - Date.now();
+  if (calm > 0) await sleep(left(Math.min(calm, SETTLE)));
   const base = path.join(work, "base.png");
-  await run("herdr-app", ["shot", base], { env: { ...env, HERDR_APP_HOME: appHome, PATH: `${env.PATH ?? ""}:${path.join(os.homedir(), ".local", "bin")}` }, timeout: 15000 });
-  let page = before?.why ? before : await helper?.(appHome, at, terminal, ms);
-  if (!isDeepStrictEqual(at, await askPlace(appHome, ms)) || (page?.again && !last) || (page && !page.why && !(isDeepStrictEqual(before.place, page.place) && before.url === page.url))) return { moved: true };
+  await run("herdr-app", ["shot", base], { env: { ...env, HERDR_APP_HOME: appHome, PATH: `${env.PATH ?? ""}:${path.join(os.homedir(), ".local", "bin")}` }, timeout: left(10000), killSignal: "SIGKILL" })
+    .catch((e) => { throw new Error(e.killed ? "Herdr did not give its own picture in time (herdr-app shot)." : `herdr-app shot failed: ${String(e.stderr || e.message).trim()}`); });
+  fs.chmodSync(base, 0o600); // the running Herdr writes it, with its own mode
+  let page = before?.why ? before : await look();
+  if (!isDeepStrictEqual(at, await askPlace(appHome, left(4000))) || (page?.again && !last) || (page && !page.why && !(isDeepStrictEqual(before.place, page.place) && before.url === page.url))) return { moved: true };
 
   const size = pngSize(base), s = scaleOf(size, at);
   if (!s) return { error: "Herdr's picture is of a window of another size than the side panel's, so the panel cannot be found in it." };
@@ -165,36 +187,57 @@ async function take(appHome, { window, terminal, env, ms, work, last }) {
     fs.writeFileSync(png, Buffer.from(page.png, "base64"), { mode: 0o600 });
     spec.pages.push({ png, bg: page.place.bg, ...spot });
   } else if (page) {
-    const text = page.why === NOT_SHARED ? NOT_SHARED : `Not in this picture: the ${HELPERS[at.panel]} page. ${page.why[0].toUpperCase()}${page.why.slice(1)}.`;
+    const text = page.why === NOT_SHARED ? NOT_SHARED : `Not in this picture: the ${HELPERS[at.panel]} page. ${page.why[0].toUpperCase()}${page.why.slice(1).replace(/\.$/, "")}.`;
     // The Browser's title and address are Herdr's drawing: all of the panel is covered. Else a line at its foot.
     cover(text, at.panel === "browser" ? at.rect : { ...at.rect, y: at.rect.y + at.rect.h - 40, h: 40 });
   }
   // The header draws the titles of the Browser tabs behind this one too. Only the tab `view` allowed and the agent's own may show.
-  const mine = (id) => (id === at.tab && at.panel === "browser" && spot?.page) || (terminal && id.startsWith(`browser-agent:t:${terminal}:`));
-  if (at.shown && at.titled?.some((id) => !mine(id)) && !(at.panel === "browser" && !spot?.page)) {
+  const known = (id) => (id === at.tab && at.panel === "browser" && spot?.page) || (terminal && id.startsWith(`browser-agent:t:${terminal}:`));
+  if (at.shown && at.titled?.some((id) => !known(id)) && !(at.panel === "browser" && !spot?.page)) {
     cover("Panel tabs hidden: a Browser tab here is not shared", { ...at.rect, h: at.header });
+  }
+  // The Quest panel's Tabs view names Browser tabs by their titles; whether that view is open is not known here.
+  if (at.shown && at.panel === "swarm" && at.rows?.some((id) => !known(id))) {
+    cover("Quest panel hidden: it can list Browser tabs that are not shared, by their titles", { ...at.rect, y: at.rect.y + at.header, h: at.rect.h - at.header });
   }
   return { spec, answer: { panel: at.shown ? at.panel : null, scale: s.k, missing } };
 }
 
 /** Takes the picture: {ok, path, width, height, panel, scale, missing}. Throws with the reason when there is none. */
-export async function shot(appHome, { window = false, env = process.env, ms = 4000 } = {}) {
-  const dir = shotDir(), work = fs.mkdtempSync(path.join(dir, "work-"));
+export async function shot(appHome, { window = false, env = process.env, limit = LIMIT } = {}) {
+  process.umask(0o077); // whatever is written from here on, also by the programs it runs, is this person's only
+  const dir = shotDir(), work = fs.mkdtempSync(path.join(dir, `work-${process.pid}-`)), end = Date.now() + limit - 200; // its parts end first and clean up
+  mine.add(work);
+  const stop = (_sig, n) => { mine.forEach(remove); process.exit(128 + n); }, SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP"];
+  for (const s of SIGNALS) process.on(s, stop);
+  let timer;
+  const over = new Error(`The picture took longer than ${limit / 1000} seconds, so there is none. Try again in a moment.`);
+  const late = new Promise((_ok, no) => { timer = setTimeout(no, limit, over); });
   try {
-    let r = { moved: true };
-    for (let i = 0; i < 4 && r.moved; i++) {
-      if (i) await sleep(400);
-      r = await take(appHome, { window, terminal: env.HC_TERMINAL_ID || null, env, ms, work, last: i === 3 });
-    }
-    if (r.moved) throw new Error("The side panel kept changing while the picture was taken (a page that loads, or a panel that moves). Try again in a moment.");
-    if (r.error) throw new Error(r.error);
-    const spec = path.join(work, "spec.json"), drawn = path.join(work, "out.png");
-    fs.writeFileSync(spec, JSON.stringify({ ...r.spec, out: drawn }), { mode: 0o600 });
-    await run("/usr/bin/osascript", ["-l", "JavaScript", fileURLToPath(new URL("./shot-draw.jxa", import.meta.url)), spec], { timeout: 20000 });
-    fs.chmodSync(drawn, 0o600);
-    const file = path.join(dir, `${window ? "window" : "panel"}-${new Date().toISOString().replace(/[:.]/g, "-")}-${crypto.randomBytes(2).toString("hex")}.png`);
-    const { w, h } = pngSize(drawn);
-    fs.renameSync(drawn, file);
-    return { ok: true, path: file, width: w, height: h, ...r.answer };
-  } finally { fs.rmSync(work, { recursive: true, force: true }); }
+    return await Promise.race([late, make(appHome, { window, env, dir, work, left: (ms) => Math.max(1, Math.min(ms, end - Date.now())) })]);
+  } catch (e) {
+    throw Date.now() >= end ? over : e; // a part that was cut short by the limit
+  } finally {
+    clearTimeout(timer);
+    for (const s of SIGNALS) process.off(s, stop);
+    remove(work);
+    mine.delete(work);
+  }
+}
+
+async function make(appHome, { window, env, dir, work, left }) {
+  let r = { moved: true };
+  for (let i = 0; i < 4 && r.moved; i++) {
+    if (i) await sleep(400);
+    r = await take(appHome, { window, terminal: env.HC_TERMINAL_ID || null, env, left, work, last: i === 3 });
+  }
+  if (r.moved) throw new Error("The side panel kept changing while the picture was taken (a page that loads, or a panel that moves). Try again in a moment.");
+  if (r.error) throw new Error(r.error);
+  const spec = path.join(work, "spec.json"), drawn = path.join(work, "out.png");
+  fs.writeFileSync(spec, JSON.stringify({ ...r.spec, out: drawn }), { mode: 0o600 });
+  await run("/usr/bin/osascript", ["-l", "JavaScript", fileURLToPath(new URL("./shot-draw.jxa", import.meta.url)), spec], { timeout: left(10000), killSignal: "SIGKILL" });
+  const file = path.join(dir, `${window ? "window" : "panel"}-${new Date().toISOString().replace(/[:.]/g, "-")}-${crypto.randomBytes(2).toString("hex")}.png`);
+  const { w, h } = pngSize(drawn);
+  fs.renameSync(drawn, file);
+  return { ok: true, path: file, width: w, height: h, ...r.answer };
 }

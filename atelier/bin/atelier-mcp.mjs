@@ -19,6 +19,7 @@ import { t9Tools } from './tools/t9.mjs';
 import t10Tools from './tools/t10.mjs';
 import { t11Tools } from './tools/t11.mjs';
 import { t12Tools } from './tools/t12.mjs';
+import { marksTools } from './tools/marks.mjs';
 import { panelLib, pauseKey, touches } from '../server/pause.mjs';
 import { canvasId, realDir } from '../server/canvas.mjs';
 
@@ -340,7 +341,7 @@ const TOOLS = {
 };
 
 // edit and props, then version and variants (T9's atelier_version adds checkpoint restore and compare).
-Object.assign(TOOLS, t10Tools({ api, canvasOf, ToolError, CANVAS, ID }), t11Tools({ api, canvasOf, CANVAS, BOARD }), t12Tools({ api, canvasOf, CANVAS, BOARD }), t9Tools({ api, qs, canvasOf, ToolError, CANVAS, BOARD }));
+Object.assign(TOOLS, t10Tools({ api, canvasOf, ToolError, CANVAS, ID }), t11Tools({ api, canvasOf, CANVAS, BOARD }), t12Tools({ api, canvasOf, CANVAS, BOARD }), marksTools({ api, canvasOf, CANVAS }), t9Tools({ api, qs, canvasOf, ToolError, CANVAS, BOARD }));
 
 const fullList = () => Object.entries(TOOLS).map(([name, t]) => ({
   name, description: t.description,

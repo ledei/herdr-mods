@@ -333,6 +333,7 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
   }
   async function film(rect, ms, every, s) {
     tray.style.visibility = 'hidden';
+    document.body.classList.add('filming'); // shell.css: no agent's marks, also not one drawn meanwhile
     try {
       const got = [], t0 = Date.now();
       for (let i = 0; t0 + i * every < t0 + ms; i++) {
@@ -346,7 +347,7 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
         }));
       }
       return { frames: (await Promise.all(got)).filter(Boolean), scale: Math.round(s * 1000) / 1000, runner: RUNNER };
-    } finally { tray.style.visibility = ''; }
+    } finally { tray.style.visibility = ''; document.body.classList.remove('filming'); }
   }
 
   let flashTimer = 0;
