@@ -674,3 +674,57 @@ test("visitors to the Council table take its standing places, nearest first", ()
   }
   assert.deepEqual([talkSpot("council", place("council", "council-1")).col, talkSpot("council", place("council", "council-1")).row], [2, 4]);
 });
+
+test("a receiver who left while the message was still waiting is named at the desk too", () => {
+  const { actors, pl, a } = trio();
+  assert.ok(startErrand(actors, "a", ["ghost", "r"], "hi"));
+  assert.ok(until(actors, pl, () => !a.errand));
+  assert.equal(a.say?.label, "@ghost");
+});
+
+test("after turning round in a hallway the sender faces the way it walks", () => {
+  const w = farErrand(40);
+  startErrand(w.actors, "s", "r");
+  intoHallway(w, 2);
+  w.pl.delete("r");
+  let prev = [w.s.sx, w.s.sy], checked = 0;
+  for (let i = 0; i < 200 && w.s.errand; i++) {
+    w.step();
+    if (!w.s.street) { prev = null; continue; }
+    const [dx, dy] = prev ? [w.s.sx - prev[0], w.s.sy - prev[1]] : [0, 0];
+    prev = [w.s.sx, w.s.sy];
+    if (Boolean(dx) === Boolean(dy)) continue; // standing, or a corner within the step
+    assert.equal(w.s.dir, dx ? (dx > 0 ? "r" : "l") : dy > 0 ? "d" : "u");
+    checked++;
+  }
+  assert.ok(checked > 10, `${checked} steps`);
+});
+
+test("a goal that moves while its walker is inside a room is not walked to first", () => {
+  const stand = (col) => ({ card: "keep", col, row: 7, mode: "stand" });
+  const actors = new Map(), pl = new Map([["a", stand(1)]]);
+  run(actors, pl, 0.1);
+  pl.set("a", stand(13));
+  run(actors, pl, 1);
+  const a = actors.get("a"), turnedAt = a.col;
+  pl.set("a", stand(1));
+  let furthest = 0;
+  run(actors, pl, 6, 0.05, () => { furthest = Math.max(furthest, a.col); });
+  assert.ok(furthest <= turnedAt + 1, `walked on to column ${furthest} after turning at ${turnedAt}`);
+  assert.equal(a.col, 1);
+});
+
+test("no seat in any kind of room ever gets a visitor in its doorway, however many come", () => {
+  for (const [card] of Object.entries(SEATS)) {
+    const door = slotOf(card, "door");
+    for (const slot of Object.keys(roomData(card).slots).filter((s) => s !== "door" && s !== "enter")) {
+      const seat = place(card, slot), taken = new Set();
+      for (let i = 0; i < 12; i++) {
+        const p = talkSpot(card, seat, taken);
+        if (!p) break;
+        assert.ok(!(p.col === door.col && p.row === door.row), `${card} ${slot}: visitor ${i} in the doorway`);
+        taken.add(`${card}:${p.col},${p.row}`);
+      }
+    }
+  }
+});
