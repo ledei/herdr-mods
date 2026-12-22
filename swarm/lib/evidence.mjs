@@ -76,8 +76,8 @@ function readAreas(words) {
   const areas = new Set();
   const unknown = [];
   for (const word of words) {
+    if (isNone(String(word).trim())) continue;
     const said = String(word).split('(')[0].trim().toLowerCase();
-    if (isNone(said)) continue;
     if (AREAS.includes(said)) areas.add(said);
     else unknown.push(flat(word, 60) || 'nothing');
   }

@@ -111,6 +111,10 @@ test('level: an area typed wrongly counts as risky', () => {
   assert.equal(levelOf({ change: { ...change(file('src/a.ts')), touches: 'payments' } }), 'Strict');
   for (const touches of ['none', ['none'], ['None.'], []]) assert.equal(levelOf({ change: { ...change(file('src/a.ts')), touches } }), 'Quick', JSON.stringify(touches));
   assert.equal(levelOf({ change: { ...change(file('src/a.ts')), touches: ['none', 'saved data'] } }), 'Strict', 'none beside an area does not take it away');
+  const but = planWith('Level: Quick', 'Touches: none (but payments)');
+  assert.match(but.problems.join('\n'), /none \(but payments\)/, 'a none with a condition is not none');
+  assert.equal(levelOf({ plan: but, change: change(file('src/a.ts')) }), 'Strict');
+  assert.equal(levelOf({ change: { ...change(file('src/a.ts')), touches: ['none (but payments)'] } }), 'Strict');
   assert.deepEqual(planWith('Level: Quick', `Touches: ${AREAS.join(', ')}`).touches, AREAS);
 });
 
