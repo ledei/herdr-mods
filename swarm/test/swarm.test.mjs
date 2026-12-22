@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   buildSubagentLaunch,
   bypassModeFor,
@@ -12,8 +12,14 @@ import {
   parseMemoryPressure,
   parseMentions,
   pickFallbackProvider,
+  readMembers,
+  readPlan,
+  readPosts,
   resolveSwitchTargets,
+  updateMembers,
+  updatePlan,
   validateName,
+  withSwarmLock,
 } from '../lib/store.mjs';
 import { createServer } from '../bin/herdr-swarm.mjs';
 
@@ -855,4 +861,174 @@ test('zero-agy mode, swarm_switch failover, rate-limit detection, and watchdog a
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+// ---- One lock per quest: real processes write at the same moment ----
+// Every child gets a fake exec: a real one would type into the person's own terminals.
+
+const STORE = path.join(REPO, 'swarm', 'lib', 'store.mjs');
+const childCode = `
+  import fs from 'node:fs';
+  const store = await import(${JSON.stringify(STORE)});
+  const { createServer } = await import(${JSON.stringify(SWARM_BIN)});
+  const [appHome, id, who, n] = process.argv.slice(1);
+  const calls = Number(n);
+  const exec = async (file, args) => ({ code: 0, stdout: args[0] === 'ls' ? '{"terminals":[]}' : '{}', stderr: '' });
+  const srv = createServer({ appHome, exec, platform: 'linux', watchdogMs: 0, earlyPassMs: [], env: { HOME: appHome, HC_TERMINAL_ID: 'tx' } });
+  const start = async () => { process.stdout.write('ready\\n'); await new Promise((r) => process.stdin.once('data', r)); };
+`;
+
+/** Runs one child per body, all let go at the same moment once every one is ready. Resolves with their exit signals or codes. */
+async function race(appHome, id, bodies, n = 0) {
+  const kids = bodies.map((body, i) => {
+    const kid = spawn(process.execPath, ['--input-type=module', '-e', `${childCode}\n${body}\nprocess.exit(0);`, appHome, id, `w${i + 1}`, String(n)], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let err = '';
+    kid.stderr.on('data', (d) => { err += d; });
+    return {
+      kid,
+      ready: new Promise((resolve) => { kid.stdout.once('data', resolve); kid.once('exit', resolve); }),
+      done: new Promise((resolve) => kid.once('exit', (code, signal) => resolve({ end: signal ?? code, err }))),
+    };
+  });
+  await Promise.all(kids.map((k) => k.ready));
+  for (const k of kids) k.kid.stdin.write('go\n');
+  return Promise.all(kids.map((k) => k.done));
+}
+
+/** A quest at the Council, awaiting approval, with read-only members and no real terminals. `hook` sees every hc and host call first. */
+async function questAtCouncil(names, hook = async () => null) {
+  const tmp = mkTmp('swarm-lock-');
+  const appHome = path.join(tmp, 'app');
+  const planFile = path.join(tmp, 'p.md');
+  fs.writeFileSync(planFile, '# Plan\n\n### Step 1: core\n- owner: core-dev\n- owns: src/core/\n- done: tests pass\n');
+  const live = [];
+  const terminal = (address) => ({ address, state: 'live', status: 'idle', labels: { 'herdr-chat.chat': `c-${address}` } });
+  const exec = async (file, args) => {
+    await hook(file, args);
+    if (file === 'which') return { code: 0, stdout: `/bin/${args[0]}\n`, stderr: '' };
+    if (file === 'hc' && args[0] === 'run') { live.push(`t${live.length + 11}`); return { code: 0, stdout: JSON.stringify({ address: live.at(-1) }), stderr: '' }; }
+    if (file === 'hc' && args[0] === 'get') return { code: 0, stdout: JSON.stringify(terminal(args[1])), stderr: '' };
+    if (file === 'hc' && args[0] === 'ls') return { code: 0, stdout: JSON.stringify({ terminals: live.map(terminal) }), stderr: '' };
+    return { code: 0, stdout: '{}', stderr: '' };
+  };
+  const srv = createServer({ appHome, exec, platform: 'linux', watchdogMs: 0, earlyPassMs: [], env: { HOME: tmp, HC_TERMINAL_ID: 't1' } });
+  const { swarmId: id } = await srv.callTool('swarm_plan', { title: 'Q', cwd: tmp, coordinator_terminal: 't1', plan_file: planFile });
+  for (const name of names) await srv.callTool('swarm_add', { swarm_id: id, name, provider: 'claude', workspace: 'reviewer', role: 'researcher', brief: 'read' });
+  const propose = () => updatePlan(appHome, id, (p) => { p.stage = 'council'; p.council = { state: 'awaiting_approval' }; });
+  return { tmp, appHome, id, srv, propose, plan: () => readPlan(appHome, id), posts: () => readPosts(appHome, id), cleanup: () => fs.rmSync(tmp, { recursive: true, force: true }) };
+}
+
+test('lock: separate processes that post, read and change the plan at once lose nothing and number every post once', async () => {
+  const q = await questAtCouncil(['w1', 'w2']);
+  try {
+    const before = q.posts().length;
+    const N = 40;
+    const post = `await start(); for (let i = 0; i < calls; i++) { await srv.callTool('swarm_post', { swarm_id: id, from: who, to: ['coordinator'], text: who + ' ' + i }); await srv.callTool('swarm_read', { swarm_id: id, reader: who, status: false }); }`;
+    const plan = `await start(); for (let i = 0; i < calls; i++) store.updatePlan(appHome, id, (p) => { p.count = (p.count ?? 0) + 1; });`;
+    const members = `await start(); for (let i = 0; i < calls; i++) store.updateMembers(appHome, id, (m) => { m.members.w1.count = (m.members.w1.count ?? 0) + 1; });`;
+    for (const r of await race(q.appHome, q.id, [post, post, plan, plan, members, members], N)) assert.deepEqual(r, { end: 0, err: '' });
+    const seqs = q.posts().map((p) => p.seq);
+    assert.equal(seqs.length - before, 2 * N, 'no post is lost');
+    assert.deepEqual(seqs, seqs.map((_, i) => i + 1), 'every number once, in order');
+    assert.equal(q.plan().count, 2 * N, 'no plan write is lost');
+    assert.equal(readMembers(q.appHome, q.id).members.w1.count, 2 * N, 'no member write is lost');
+  } finally { q.cleanup(); }
+});
+
+test('lock: a holder that is killed blocks nobody, and only one process takes over from it', async () => {
+  const q = await questAtCouncil(['w1']);
+  try {
+    const die = `await start(); store.withSwarmLock(appHome, id, () => process.kill(process.pid, 'SIGKILL'));`;
+    const add = `await start(); for (let i = 0; i < calls; i++) store.updatePlan(appHome, id, (p) => { p.count = (p.count ?? 0) + 1; });`;
+    for (let round = 1; round <= 4; round++) {
+      const ends = await race(q.appHome, q.id, [die, die, add, add, add, add, add, add], 10);
+      assert.deepEqual(ends.map((r) => r.end), ['SIGKILL', 'SIGKILL', 0, 0, 0, 0, 0, 0], ends.map((r) => r.err).join('\n'));
+      assert.equal(q.plan().count, round * 60);
+    }
+  } finally { q.cleanup(); }
+});
+
+test('lock: a stale lock is taken over by its own name, so a slow second process cannot remove the new holder', async () => {
+  const q = await questAtCouncil(['w1']);
+  try {
+    const lock = path.join(q.appHome, 'data', 'herdr-swarm', '.locks', q.id);
+    const gone = spawnSync(process.execPath, ['-e', '']).pid;
+    fs.mkdirSync(lock, { recursive: true });
+    fs.writeFileSync(path.join(lock, `${gone}-dead`), '');
+    withSwarmLock(q.appHome, q.id, () => {
+      const [mine] = fs.readdirSync(lock);
+      assert.match(mine, new RegExp(`^${process.pid}-`));
+      // The late process does what it decided while the dead holder's lock was there.
+      assert.throws(() => fs.unlinkSync(path.join(lock, `${gone}-dead`)), /ENOENT/);
+      assert.throws(() => fs.rmdirSync(lock), /ENOTEMPTY/);
+      assert.deepEqual(fs.readdirSync(lock), [mine]);
+    });
+    assert.equal(fs.existsSync(lock), false, 'released');
+    // A reused pid: the number belongs to a living process, but one that started long after the lock was taken.
+    fs.mkdirSync(lock, { recursive: true });
+    const reused = path.join(lock, `${process.pid}-reused`);
+    fs.writeFileSync(reused, '');
+    fs.utimesSync(reused, 1000, 1000);
+    assert.equal(withSwarmLock(q.appHome, q.id, () => 'mine'), 'mine');
+  } finally { q.cleanup(); }
+});
+
+test('lock: a living holder is never pushed out; the others get an error in words', async () => {
+  const q = await questAtCouncil(['w1']);
+  const lock = path.join(q.appHome, 'data', 'herdr-swarm', '.locks', q.id);
+  try {
+    fs.mkdirSync(lock, { recursive: true });
+    fs.writeFileSync(path.join(lock, `${process.pid}-busy`), '');
+    assert.throws(() => withSwarmLock(q.appHome, q.id, () => {}, { waitMs: 1500 }), /busy.*try again/i);
+    assert.deepEqual(fs.readdirSync(lock), [`${process.pid}-busy`]);
+    assert.deepEqual(fs.readdirSync(path.dirname(lock)), [q.id], 'the waiting process leaves nothing behind');
+    fs.rmSync(lock, { recursive: true });
+    assert.throws(() => withSwarmLock(q.appHome, q.id, async () => {}), /await/, 'never held across an await');
+    assert.equal(fs.existsSync(lock), false);
+  } finally { q.cleanup(); }
+});
+
+for (const verb of ['switch', 'kill']) {
+  test(`an approval given by another process during a ${verb} survives`, async () => {
+    let armed = false;
+    const q = await questAtCouncil(['map', 'risk'], async (file, args) => {
+      if (!armed || !(verb === 'switch' ? args.includes('switch_provider') : file === 'hc' && args[0] === 'kill')) return;
+      armed = false;
+      const [r] = await race(q.appHome, q.id, ['await start(); await srv.approve(id);']);
+      assert.deepEqual(r, { end: 0, err: '' });
+    });
+    try {
+      q.propose();
+      armed = true;
+      const r = await q.srv.callTool(`swarm_${verb}`, { swarm_id: q.id, name: 'risk', ...(verb === 'switch' ? { provider: 'agy' } : {}) });
+      assert.equal((r.switched ?? r.killed).length, 1);
+      assert.equal(armed, false, 'the approval ran in the middle');
+      assert.equal(q.plan().stage, 'forge');
+      assert.equal(q.plan().council.state, 'approved');
+      assert.ok(q.posts().some((p) => p.kind === 'approved'));
+    } finally { q.cleanup(); }
+  });
+}
+
+test('an approval racing posts, reads, a re-plan and a second propose is never undone', async () => {
+  const q = await questAtCouncil(['w1', 'w2']);
+  try {
+    const post = `await start(); for (let i = 0; i < calls; i++) { await srv.callTool('swarm_post', { swarm_id: id, from: who, to: ['coordinator'], text: who + i }); }`;
+    const replan = `await start(); for (let i = 0; i < calls; i++) await srv.callTool('swarm_plan', { swarm_id: id, title: 'Q' + i });`;
+    const approve = `await start(); await srv.approve(id);`;
+    for (let i = 0; i < 4; i++) {
+      q.propose();
+      for (const r of await race(q.appHome, q.id, [post, post, replan, approve], 8)) assert.deepEqual(r, { end: 0, err: '' });
+      assert.equal(q.plan().stage, 'forge');
+      assert.equal(q.plan().council.state, 'approved');
+    }
+  } finally { q.cleanup(); }
+});
+
+test('the server changes plan.json, members.json and the board only through the locked helpers', () => {
+  const src = fs.readFileSync(SWARM_BIN, 'utf8');
+  const uses = (name) => src.split('\n').filter((l) => l.includes(`${name}(`)).length;
+  assert.equal(uses('writePlan'), 1, 'only swarm_plan creates the file; change a plan with updatePlan');
+  assert.equal(uses('writeMembers'), 1, 'only swarm_plan creates the file; change members with updateMembers');
+  assert.doesNotMatch(src, /paths?\.(plan|members|board)\b/);
 });

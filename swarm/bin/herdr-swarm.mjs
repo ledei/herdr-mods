@@ -39,7 +39,10 @@ import {
   stripAt,
   swarmDir,
   swarmPaths,
+  updateMembers,
+  updatePlan,
   validateName,
+  withSwarmLock,
   writeMembers,
   writePlan,
 } from '../lib/store.mjs';
@@ -386,37 +389,52 @@ export function createServer({
   // Writes only what this process changed between `before` (a snapshot taken when it read members.json) and `after`
   // into a fresh members.json, so patches other processes made during our awaits survive. New members are inserted.
   function commitMembersDiff(swarmId, before, after) {
-    const fresh = readMembers(appHome, swarmId);
-    if (!fresh) return;
     const apply = (dst, was, now2) => {
       for (const k of new Set([...Object.keys(was ?? {}), ...Object.keys(now2 ?? {})])) {
         if (JSON.stringify(was?.[k]) === JSON.stringify(now2?.[k])) continue;
         if (now2?.[k] === undefined) delete dst[k]; else dst[k] = now2[k];
       }
     };
-    if (after.coordinator) { fresh.coordinator ??= {}; apply(fresh.coordinator, before.coordinator, after.coordinator); }
-    fresh.members ??= {};
-    for (const [n, rec] of Object.entries(after.members ?? {})) {
-      if (!before.members?.[n] || !fresh.members[n]) fresh.members[n] = rec;
-      else apply(fresh.members[n], before.members[n], rec);
-    }
-    writeMembers(appHome, swarmId, fresh);
+    updateMembers(appHome, swarmId, (fresh) => {
+      if (after.coordinator) { fresh.coordinator ??= {}; apply(fresh.coordinator, before.coordinator, after.coordinator); }
+      fresh.members ??= {};
+      for (const [n, rec] of Object.entries(after.members ?? {})) {
+        if (!before.members?.[n] || !fresh.members[n]) fresh.members[n] = rec;
+        else apply(fresh.members[n], before.members[n], rec);
+      }
+    });
   }
 
   // Patches only the named fields of one record in a fresh members.json (never a stale whole copy), mirrors them into the
   // caller's copy, and reports what changed. undefined deletes a field. Writes nothing when nothing differs.
   function patchRecord(swarmId, who, fields, mirror = null) {
-    const fresh = readMembers(appHome, swarmId);
-    const rec = fresh && (who === 'coordinator' ? fresh.coordinator : fresh.members?.[who]);
-    if (!rec) return { changed: false, from: null };
-    const diff = Object.entries(fields).filter(([k, v]) => (v === undefined ? k in rec : rec[k] !== v));
-    const from = rec.terminal ?? null;
-    if (diff.length) {
+    let rec = null;
+    let diff = [];
+    let from = null;
+    updateMembers(appHome, swarmId, (fresh) => {
+      rec = who === 'coordinator' ? fresh.coordinator : fresh.members?.[who];
+      if (!rec) return false;
+      diff = Object.entries(fields).filter(([k, v]) => (v === undefined ? k in rec : rec[k] !== v));
+      from = rec.terminal ?? null;
       for (const [k, v] of diff) { if (v === undefined) delete rec[k]; else rec[k] = v; }
-      writeMembers(appHome, swarmId, fresh);
-    }
+      return diff.length > 0;
+    });
+    if (!rec) return { changed: false, from: null };
     if (mirror) for (const [k, v] of Object.entries(fields)) { if (v === undefined) delete mirror[k]; else mirror[k] = v; }
     return { changed: diff.length > 0, terminalMoved: diff.some(([k]) => k === 'terminal'), from };
+  }
+
+  /** `who` has read the board up to `seq`; never moves back. `mirror` is the caller's own copy of members.json. */
+  function markRead(swarmId, who, seq, mirror) {
+    const recordIn = (data) => (who === 'coordinator' ? data.coordinator : data.members?.[who]);
+    const rec = recordIn(mirror);
+    if (!rec || seq <= (rec.lastReadSeq || 0)) return;
+    rec.lastReadSeq = seq;
+    updateMembers(appHome, swarmId, (fresh) => {
+      const mine = recordIn(fresh);
+      if (!mine || seq <= (mine.lastReadSeq || 0)) return false;
+      mine.lastReadSeq = seq;
+    });
   }
 
   // One record (coordinator or member): its stored terminal if live (backfilling a missing chat identity from the
@@ -448,8 +466,10 @@ export function createServer({
     const res = patchRecord(swarmId, who, { terminal: hit.terminal, chatId: hit.chatId, ...(hit.sessionFile ? { sessionFile: hit.sessionFile } : {}) }, rec);
     if (res.terminalMoved) {
       if (who === 'coordinator') {
-        const plan = readPlan(appHome, swarmId);
-        if (plan?.coordinatorTerminal && plan.coordinatorTerminal !== hit.terminal) { plan.coordinatorTerminal = hit.terminal; writePlan(appHome, swarmId, plan); }
+        updatePlan(appHome, swarmId, (plan) => {
+          if (!plan.coordinatorTerminal || plan.coordinatorTerminal === hit.terminal) return false;
+          plan.coordinatorTerminal = hit.terminal;
+        });
       }
       appendPost(appHome, swarmId, { ts: now(), from: 'watchdog', to: [], text: `${who} moved ${res.from} -> ${hit.terminal}`, channel: 'system', kind: 'system' });
     }
@@ -838,87 +858,92 @@ export function createServer({
   const lastStatus = new Map(); // 'swarm/name' -> last status the watchdog logged
   function runSwarmPlan(args) {
     const swarmId = args.swarm_id ? assertValidSwarmId(args.swarm_id) : generateSwarmId(args.title);
-    const existingPlan = readPlan(appHome, swarmId);
-    const existingMembers = readMembers(appHome, swarmId);
-    const ts = now();
-    const resolvedCwd = args.cwd ? path.resolve(args.cwd) : existingPlan?.cwd || process.cwd();
-    const failover =
-      args.failover !== undefined ? validateProviderList(args.failover, 'failover') : (existingPlan?.failover ?? null);
-    const autoFailover =
-      args.auto_failover !== undefined
-        ? Boolean(args.auto_failover)
-        : (existingPlan?.autoFailover ?? Boolean(failover?.length));
-    const mergedTasks = {
-      ...(existingPlan?.tasks ?? {}),
-      ...(args.tasks && typeof args.tasks === 'object' ? args.tasks : {}),
-    };
-    const planFile =
-      args.plan_file !== undefined
-        ? String(args.plan_file || '').trim() ? path.resolve(expandHome(String(args.plan_file).trim())) : null
-        : existingPlan?.planFile ?? null;
-    const plan = {
-      id: swarmId,
-      title: String(args.title),
-      goal: {
-        title: String(args.title),
-        line: args.goal_line !== undefined ? String(args.goal_line) : existingPlan?.goal?.line || '',
-      },
-      tasks: mergedTasks,
-      threads: Array.isArray(args.threads) ? args.threads : existingPlan?.threads ?? [],
-      ...(failover ? { failover } : {}),
-      ...(planFile ? { planFile } : {}),
-      autoFailover,
-      cwd: resolvedCwd,
-      worktreeRoot: args.worktree_root ? path.resolve(expandHome(String(args.worktree_root))) : existingPlan?.worktreeRoot ?? null,
-      setup: args.setup !== undefined ? String(args.setup || '').trim() || null : existingPlan?.setup ?? null,
-      base: args.base !== undefined ? String(args.base || '').trim() || null : existingPlan?.base ?? null,
-      createdAt: existingPlan?.createdAt ?? ts,
-      updatedAt: ts,
-      ...gateFields(existingPlan, args.approval, {
-        replanned: (planFile ?? null) !== (existingPlan?.planFile ?? null),
-        readers: Object.keys(existingMembers?.members ?? {}).length > 0,
-      }),
-    };
-    const coordTerminal =
+    const coordTerminalOf = (existing) =>
       args.coordinator_terminal !== undefined
         ? args.coordinator_terminal || null
-        : existingMembers?.coordinator?.terminal ?? env.HC_TERMINAL_ID ?? null;
-    // The coordinator's chat identity survives a re-host under a new terminal; unchanged terminal keeps what was recorded.
-    const prevCoord = existingMembers?.coordinator;
-    const coordIdentity = prevCoord?.terminal === coordTerminal && prevCoord?.sessionFile
-      ? { chatId: prevCoord.chatId, sessionFile: prevCoord.sessionFile }
-      : chatIdentity({ terminal: coordTerminal });
-    const membersData = {
-      swarmId,
-      coordinator: {
-        name: 'coordinator',
-        terminal: coordTerminal,
-        ...(coordIdentity.chatId ? { chatId: coordIdentity.chatId } : {}),
-        ...(coordIdentity.sessionFile ? { sessionFile: coordIdentity.sessionFile } : {}),
-        provider:
-          args.coordinator_provider !== undefined
-            ? args.coordinator_provider || null
-            : existingMembers?.coordinator?.provider ?? null,
-        model:
-          args.coordinator_model !== undefined
-            ? args.coordinator_model || null
-            : existingMembers?.coordinator?.model ?? null,
-        lastReadSeq: existingMembers?.coordinator?.lastReadSeq ?? 0,
-      },
-      members: existingMembers?.members ?? {},
-    };
-    const paths = swarmPaths(appHome, swarmId);
-    fs.mkdirSync(paths.logsDir, { recursive: true, mode: 0o700 });
-    const generatedPlanFile = path.join(paths.dir, 'plan.md');
-    // No plan_file given: keep a generated plan.md current, so the Plan tab always has something to show.
-    if (!plan.planFile || plan.planFile === generatedPlanFile) {
-      plan.planFile = generatedPlanFile;
-      writeGeneratedPlanFile(generatedPlanFile, plan);
-    }
-    writePlan(appHome, swarmId, plan);
+        : existing?.coordinator?.terminal ?? env.HC_TERMINAL_ID ?? null;
+    const identity = chatIdentity({ terminal: coordTerminalOf(readMembers(appHome, swarmId)) }); // asks ps, so before the lock
+    const { existingPlan, plan, membersData, paths, generatedPlanFile, coordTerminal } = withSwarmLock(appHome, swarmId, () => {
+      const existingPlan = readPlan(appHome, swarmId);
+      const existingMembers = readMembers(appHome, swarmId);
+      const ts = now();
+      const resolvedCwd = args.cwd ? path.resolve(args.cwd) : existingPlan?.cwd || process.cwd();
+      const failover =
+        args.failover !== undefined ? validateProviderList(args.failover, 'failover') : (existingPlan?.failover ?? null);
+      const autoFailover =
+        args.auto_failover !== undefined
+          ? Boolean(args.auto_failover)
+          : (existingPlan?.autoFailover ?? Boolean(failover?.length));
+      const mergedTasks = {
+        ...(existingPlan?.tasks ?? {}),
+        ...(args.tasks && typeof args.tasks === 'object' ? args.tasks : {}),
+      };
+      const planFile =
+        args.plan_file !== undefined
+          ? String(args.plan_file || '').trim() ? path.resolve(expandHome(String(args.plan_file).trim())) : null
+          : existingPlan?.planFile ?? null;
+      const plan = {
+        id: swarmId,
+        title: String(args.title),
+        goal: {
+          title: String(args.title),
+          line: args.goal_line !== undefined ? String(args.goal_line) : existingPlan?.goal?.line || '',
+        },
+        tasks: mergedTasks,
+        threads: Array.isArray(args.threads) ? args.threads : existingPlan?.threads ?? [],
+        ...(failover ? { failover } : {}),
+        ...(planFile ? { planFile } : {}),
+        autoFailover,
+        cwd: resolvedCwd,
+        worktreeRoot: args.worktree_root ? path.resolve(expandHome(String(args.worktree_root))) : existingPlan?.worktreeRoot ?? null,
+        setup: args.setup !== undefined ? String(args.setup || '').trim() || null : existingPlan?.setup ?? null,
+        base: args.base !== undefined ? String(args.base || '').trim() || null : existingPlan?.base ?? null,
+        createdAt: existingPlan?.createdAt ?? ts,
+        updatedAt: ts,
+        ...gateFields(existingPlan, args.approval, {
+          replanned: (planFile ?? null) !== (existingPlan?.planFile ?? null),
+          readers: Object.keys(existingMembers?.members ?? {}).length > 0,
+        }),
+      };
+      const coordTerminal = coordTerminalOf(existingMembers);
+      // The coordinator's chat identity survives a re-host under a new terminal; unchanged terminal keeps what was recorded.
+      const prevCoord = existingMembers?.coordinator;
+      const coordIdentity = prevCoord?.terminal === coordTerminal && prevCoord?.sessionFile
+        ? { chatId: prevCoord.chatId, sessionFile: prevCoord.sessionFile }
+        : identity;
+      const membersData = {
+        swarmId,
+        coordinator: {
+          name: 'coordinator',
+          terminal: coordTerminal,
+          ...(coordIdentity.chatId ? { chatId: coordIdentity.chatId } : {}),
+          ...(coordIdentity.sessionFile ? { sessionFile: coordIdentity.sessionFile } : {}),
+          provider:
+            args.coordinator_provider !== undefined
+              ? args.coordinator_provider || null
+              : existingMembers?.coordinator?.provider ?? null,
+          model:
+            args.coordinator_model !== undefined
+              ? args.coordinator_model || null
+              : existingMembers?.coordinator?.model ?? null,
+          lastReadSeq: existingMembers?.coordinator?.lastReadSeq ?? 0,
+        },
+        members: existingMembers?.members ?? {},
+      };
+      const paths = swarmPaths(appHome, swarmId);
+      fs.mkdirSync(paths.logsDir, { recursive: true, mode: 0o700 });
+      const generatedPlanFile = path.join(paths.dir, 'plan.md');
+      // No plan_file given: keep a generated plan.md current, so the Plan tab always has something to show.
+      if (!plan.planFile || plan.planFile === generatedPlanFile) {
+        plan.planFile = generatedPlanFile;
+        writeGeneratedPlanFile(generatedPlanFile, plan);
+      }
+      writePlan(appHome, swarmId, plan);
+      writeMembers(appHome, swarmId, membersData);
+      return { existingPlan, plan, membersData, paths, generatedPlanFile, coordTerminal };
+    });
     if (existingPlan?.stage && existingPlan.stage !== plan.stage) questLog.stage(swarmId, { from: existingPlan.stage, to: plan.stage, council: plan.council?.state ?? null, by: 'swarm_plan' });
     questLog.plan(swarmId, { title: plan.title, stage: stageOf(plan), council: plan.council?.state, approval: plan.approval !== false, existing: Boolean(existingPlan) });
-    writeMembers(appHome, swarmId, membersData);
     const warnings = [];
     if (!Object.keys(plan.tasks ?? {}).length && !planFileSteps(plan).length) warnings.push('tasks is empty: pass tasks {worker: "short step title"} so the Quest panel shows real steps (or give swarm_add a `task` per worker).');
     if (plan.planFile === generatedPlanFile) warnings.push('plan_file not set: a generated plan.md lists the steps. Write the real plan as a .md file and pass it as plan_file.');
@@ -1199,23 +1224,25 @@ export function createServer({
     commitMembersDiff(swarmId, membersBefore, membersData);
 
     // The plan too may have changed during the spawn: patch this task into a fresh copy.
-    const freshPlan = readPlan(appHome, swarmId) ?? plan;
-    // A step title the coordinator gave (swarm_plan tasks, or `task` here) is kept; only a missing one is derived from the brief.
-    const givenTask = args.task ? String(args.task).trim() : '';
-    const keptTask = freshPlan.tasks?.[name];
-    // A plan file with steps is the step list: workers map onto its steps, they do not become steps of their own.
-    const freshSteps = planFileSteps(freshPlan);
-    const derivedTask = !freshSteps.length && !givenTask && !keptTask;
-    const noStep = freshSteps.length && !stepFor(freshSteps, { step: stepArg, brief: args.brief });
-    if (!freshSteps.length) freshPlan.tasks = { ...(freshPlan.tasks ?? {}), [name]: givenTask || keptTask || shortTaskTitle(args.brief, name, role) };
-    freshPlan.updatedAt = ts;
-    // The first reader moves the Summons to the Archive; one spawned at the Council sends the plan back to drafting.
-    if (['summons', 'council'].includes(stageOf(freshPlan)) && workspace === 'reviewer') {
-      questLog.stage(swarmId, { from: stageOf(freshPlan), to: 'archive', by: 'swarm_add', name });
-      freshPlan.stage = 'archive';
-      freshPlan.council = { ...freshPlan.council, state: 'drafting' };
-    }
-    writePlan(appHome, swarmId, freshPlan);
+    let derivedTask = false;
+    let noStep = false;
+    const freshPlan = updatePlan(appHome, swarmId, (freshPlan) => {
+      // A step title the coordinator gave (swarm_plan tasks, or `task` here) is kept; only a missing one is derived from the brief.
+      const givenTask = args.task ? String(args.task).trim() : '';
+      const keptTask = freshPlan.tasks?.[name];
+      // A plan file with steps is the step list: workers map onto its steps, they do not become steps of their own.
+      const freshSteps = planFileSteps(freshPlan);
+      derivedTask = !freshSteps.length && !givenTask && !keptTask;
+      noStep = freshSteps.length && !stepFor(freshSteps, { step: stepArg, brief: args.brief });
+      if (!freshSteps.length) freshPlan.tasks = { ...(freshPlan.tasks ?? {}), [name]: givenTask || keptTask || shortTaskTitle(args.brief, name, role) };
+      freshPlan.updatedAt = ts;
+      // The first reader moves the Summons to the Archive; one spawned at the Council sends the plan back to drafting.
+      if (['summons', 'council'].includes(stageOf(freshPlan)) && workspace === 'reviewer') {
+        questLog.stage(swarmId, { from: stageOf(freshPlan), to: 'archive', by: 'swarm_add', name });
+        freshPlan.stage = 'archive';
+        freshPlan.council = { ...freshPlan.council, state: 'drafting' };
+      }
+    }) ?? plan;
 
     touchWatchdog(swarmId);
     if (!setupFailure) {
@@ -1288,41 +1315,38 @@ export function createServer({
       const everyone = Object.keys(membersData.members ?? {}).filter((k) => membersData.members[k]?.status !== 'killed');
       mentions = ['coordinator', ...(mentions.length ? named : everyone)];
     }
-    // A Council round is bounded: agents wake each other, so without a cap two of them could talk all night.
-    const seated = !person && beforeApproval(plan) && plan.council?.round?.members.includes(from) ? plan.council.round.members : [];
-    if (mentions.some((n) => n !== from && seated.includes(n)) && councilRound(plan, membersData.members, readPosts(appHome, swarmId)).sentToTeam(from) >= COUNCIL_POSTS) {
-      throw new Error(`You have used your ${COUNCIL_POSTS} Council posts to teammates. Sign off now: swarm_post with kind="done" and to=["coordinator"], saying what is agreed, what is still disputed and the steps you recommend.`);
-    }
-    // The person writing at the Keep sends the quest back to the Forge; their approval stays.
-    if (person && stageOf(plan) === 'keep') {
-      plan.stage = 'forge';
-      questLog.stage(swarmId, { from: 'keep', to: 'forge', by: 'person', author: from });
-    }
-    const entry = appendPost(appHome, swarmId, {
-      ts: now(),
-      from,
-      to: mentions,
-      text: String(args.text),
-      channel: args.channel || 'general',
-      kind: args.kind || 'message',
-      ...(args.screenshot ? { screenshot: args.screenshot } : {}),
-      ...(person ? { as_person: true } : {}),
+    const entry = withSwarmLock(appHome, swarmId, () => {
+      const { plan } = loadGatePlan(swarmId);
+      // A Council round is bounded: agents wake each other, so without a cap two of them could talk all night.
+      const seated = !person && beforeApproval(plan) && plan.council?.round?.members.includes(from) ? plan.council.round.members : [];
+      if (mentions.some((n) => n !== from && seated.includes(n)) && councilRound(plan, membersData.members, readPosts(appHome, swarmId)).sentToTeam(from) >= COUNCIL_POSTS) {
+        throw new Error(`You have used your ${COUNCIL_POSTS} Council posts to teammates. Sign off now: swarm_post with kind="done" and to=["coordinator"], saying what is agreed, what is still disputed and the steps you recommend.`);
+      }
+      // The person writing at the Keep sends the quest back to the Forge; their approval stays.
+      const reopened = person && stageOf(plan) === 'keep';
+      if (reopened) questLog.stage(swarmId, { from: 'keep', to: 'forge', by: 'person', author: from });
+      const entry = appendPost(appHome, swarmId, {
+        ts: now(),
+        from,
+        to: mentions,
+        text: String(args.text),
+        channel: args.channel || 'general',
+        kind: args.kind || 'message',
+        ...(args.screenshot ? { screenshot: args.screenshot } : {}),
+        ...(person ? { as_person: true } : {}),
+      });
+
+      markRead(swarmId, from, entry.seq, membersData);
+      updatePlan(appHome, swarmId, (p) => Object.assign(p, { updatedAt: entry.ts, ...(reopened ? { stage: 'forge' } : {}) }));
+      return entry;
     });
+    return { swarmId, seq: entry.seq, from, mentions, ...(await deliver(swarmId, membersData, entry)) };
+  }
 
-    let membersDirty = false;
-    if (from === 'coordinator' && membersData.coordinator) {
-      membersData.coordinator.lastReadSeq = Math.max(membersData.coordinator.lastReadSeq || 0, entry.seq);
-      membersDirty = true;
-    } else if (membersData.members?.[from]) {
-      membersData.members[from].lastReadSeq = Math.max(membersData.members[from].lastReadSeq || 0, entry.seq);
-      membersDirty = true;
-    }
-    if (membersDirty) writeMembers(appHome, swarmId, membersData);
-
-    plan.updatedAt = entry.ts;
-    writePlan(appHome, swarmId, plan);
-
-    const targets = mentions.filter((target) => target !== from);
+  /** Wakes everyone a saved post is addressed to. */
+  async function deliver(swarmId, membersData, entry) {
+    const { from } = entry;
+    const targets = entry.to.filter((target) => target !== from);
     const delivered = [];
     const skipped = [];
     const envelope = `<swarm id="${swarmId}" seq="#${entry.seq}" from="@${from}">\n${entry.text}\n</swarm>`;
@@ -1353,14 +1377,7 @@ export function createServer({
       }
     }
 
-    return {
-      swarmId,
-      seq: entry.seq,
-      from,
-      mentions,
-      delivered,
-      skipped,
-    };
+    return { delivered, skipped };
   }
 
   function loadGatePlan(swarmId) {
@@ -1405,8 +1422,8 @@ export function createServer({
     const without = { ...old?.without, ...Object.fromEntries(dropped.map((n) => [n, lastSeq])) };
     const seats = before.seats.filter((n) => !dropped.includes(n));
     const save = (patch) => {
-      Object.assign(plan, patch, { updatedAt: now() });
-      writePlan(appHome, id, plan);
+      Object.assign(plan, patch);
+      updatePlan(appHome, id, (p) => Object.assign(p, patch, { updatedAt: now() }));
       questLog.log('council', { swarmId: id, round: plan.council.round, topic });
     };
     if (seats.length < 2) {
@@ -1444,6 +1461,10 @@ export function createServer({
 
   // The coordinator proposes the plan: the plan check runs, then the Council waits for the person.
   function runSwarmPropose(args) {
+    return withSwarmLock(appHome, args.swarm_id, () => proposeLocked(args));
+  }
+
+  function proposeLocked(args) {
     const { id, plan } = loadGatePlan(args.swarm_id);
     if (plan.approval === false) throw new Error('This quest has approval switched off: nothing to propose.');
     if (!beforeApproval(plan)) throw new Error(`The plan is already approved (stage ${stageOf(plan)}): nothing to propose.`);
@@ -1459,15 +1480,32 @@ export function createServer({
     questLog.propose(id, { ok: !failures.length, failures, warnings: check.warnings, planFile: plan.planFile });
     if (failures.length) return { swarmId: id, ok: false, failures, warnings: check.warnings, stage: stageOf(plan) };
     questLog.stage(id, { from: stageOf(plan), to: 'council', council: 'awaiting_approval', by: 'swarm_propose' });
-    plan.stage = 'council';
-    plan.council = { ...draftingCouncil(plan), state: 'awaiting_approval', proposedAt: now(), planSha: sha256(text) };
-    plan.updatedAt = now();
-    writePlan(appHome, id, plan);
+    updatePlan(appHome, id, (p) => {
+      p.stage = 'council';
+      p.council = { ...draftingCouncil(p), state: 'awaiting_approval', proposedAt: now(), planSha: sha256(text) };
+      p.updatedAt = now();
+    });
     return { swarmId: id, ok: true, stage: 'council', warnings: check.warnings, next: 'Stop and wait at the Council: the person approves in the Quest panel. Do not spawn writers.' };
   }
 
   // CLI only (not a tool): the person's approval, from the Quest panel.
   async function runSwarmApprove(swarmId) {
+    const id = assertValidSwarmId(swarmId);
+    // The decision and the post that tells the coordinator are saved together; waking it can fail without losing either.
+    const { approved, entry } = withSwarmLock(appHome, id, () => {
+      const approved = approveLocked(id);
+      const text = approved
+        ? '@coordinator The person approved the plan. Spawn the writers and verifiers now and run to the report without asking.'
+        : '@coordinator The person pressed Approve, but the plan file changed since swarm_propose: the Council is back to drafting. Check the plan and call swarm_propose again, then wait.';
+      return { approved, entry: appendPost(appHome, id, { ts: now(), from: 'council', to: ['coordinator'], text, channel: 'system', kind: approved ? 'approved' : 'system' }) };
+    });
+    const { delivered } = await deliver(id, readMembers(appHome, id), entry);
+    if (!approved) throw new Error('The plan file changed since it was proposed: it is back to drafting, and the coordinator has been asked to propose it again.');
+    return { swarmId: id, stage: 'forge', delivered };
+  }
+
+  // True when approved, false when the plan file is no longer the proposed one (then the quest is back to drafting).
+  function approveLocked(swarmId) {
     const { id, plan } = loadGatePlan(swarmId);
     if (stageOf(plan) !== 'council' || plan.council?.state !== 'awaiting_approval') {
       throw new Error(`Council is not awaiting approval (stage ${stageOf(plan)}${plan.council?.state ? `, ${plan.council.state}` : ''}): nothing to approve.`);
@@ -1479,21 +1517,13 @@ export function createServer({
     if (changed) {
       const readers = Object.keys(readMembers(appHome, id)?.members ?? {}).length > 0;
       questLog.stage(id, { from: 'council', to: readers ? 'archive' : 'summons', council: 'drafting', by: 'swarm_approve', reason: 'plan changed' });
-      plan.stage = readers ? 'archive' : 'summons';
-      plan.council = draftingCouncil(plan);
-      plan.updatedAt = now();
-      writePlan(appHome, id, plan);
-      await runSwarmPost({ swarm_id: id, from: 'council', to: ['coordinator'], channel: 'system', kind: 'system', text: '@coordinator The person pressed Approve, but the plan file changed since swarm_propose: the Council is back to drafting. Check the plan and call swarm_propose again, then wait.' });
-      throw new Error('The plan file changed since it was proposed: it is back to drafting, and the coordinator has been asked to propose it again.');
+      updatePlan(appHome, id, (p) => Object.assign(p, { stage: readers ? 'archive' : 'summons', council: draftingCouncil(p), updatedAt: now() }));
+      return false;
     }
     questLog.approve(id, { by: 'person', proposedAt: plan.council?.proposedAt });
     questLog.stage(id, { from: 'council', to: 'forge', council: 'approved', by: 'swarm_approve' });
-    plan.stage = 'forge';
-    plan.council = { ...plan.council, state: 'approved', approvedAt: now() };
-    plan.updatedAt = now();
-    writePlan(appHome, id, plan);
-    const posted = await runSwarmPost({ swarm_id: id, from: 'council', to: ['coordinator'], channel: 'system', kind: 'approved', text: '@coordinator The person approved the plan. Spawn the writers and verifiers now and run to the report without asking.' });
-    return { swarmId: id, stage: 'forge', delivered: posted.delivered };
+    updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'forge', council: { ...p.council, state: 'approved', approvedAt: now() }, updatedAt: now() }));
+    return true;
   }
 
   // CLI only (not a tool): record or drop an approved design for a quest. The person approves a design; the coordinator records it.
@@ -1517,14 +1547,15 @@ export function createServer({
 
   // The coordinator's report: forge to keep. The quest then pauses for the person.
   function runSwarmReport(args) {
-    const { id, plan } = loadGatePlan(args.swarm_id);
+    const { id } = loadGatePlan(args.swarm_id);
     if (!isCoordinatorProcess(id)) throw new Error('swarm_report is for the coordinator only: post your result on the board for @coordinator instead.');
-    if (stageOf(plan) !== 'forge') throw new Error(`swarm_report is for a running quest (stage forge); this one is at ${stageOf(plan)}.`);
-    questLog.stage(id, { from: 'forge', to: 'keep', by: 'swarm_report' });
-    plan.stage = 'keep';
-    plan.updatedAt = now();
-    writePlan(appHome, id, plan);
-    const entry = appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: String(args.text), channel: 'general', kind: 'report' });
+    const entry = withSwarmLock(appHome, id, () => {
+      const stage = stageOf(readPlan(appHome, id));
+      if (stage !== 'forge') throw new Error(`swarm_report is for a running quest (stage forge); this one is at ${stage}.`);
+      questLog.stage(id, { from: 'forge', to: 'keep', by: 'swarm_report' });
+      updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'keep', updatedAt: now() }));
+      return appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: String(args.text), channel: 'general', kind: 'report' });
+    });
     return { swarmId: id, stage: 'keep', seq: entry.seq };
   }
 
@@ -1545,18 +1576,7 @@ export function createServer({
     const allPosts = readPosts(appHome, swarmId);
     const latestSeq = allPosts.length ? Number(allPosts[allPosts.length - 1].seq) || 0 : 0;
 
-    const reader = stripAt(args.reader || 'coordinator');
-    if (reader === 'coordinator' && membersData.coordinator) {
-      if (latestSeq > (membersData.coordinator.lastReadSeq || 0)) {
-        membersData.coordinator.lastReadSeq = latestSeq;
-        writeMembers(appHome, swarmId, membersData);
-      }
-    } else if (reader && membersData.members?.[reader]) {
-      if (latestSeq > (membersData.members[reader].lastReadSeq || 0)) {
-        membersData.members[reader].lastReadSeq = latestSeq;
-        writeMembers(appHome, swarmId, membersData);
-      }
-    }
+    markRead(swarmId, stripAt(args.reader || 'coordinator'), latestSeq, membersData);
 
     let membersStatus = null;
     let stall = null;
@@ -1800,8 +1820,7 @@ export function createServer({
 
     if (switched.length) {
       commitMembersDiff(swarmId, membersBefore, membersData);
-      plan.updatedAt = now();
-      writePlan(appHome, swarmId, plan);
+      updatePlan(appHome, swarmId, (fresh) => { fresh.updatedAt = now(); });
     }
 
     return { swarmId, switched, skipped };
@@ -1908,20 +1927,28 @@ export function createServer({
     }
 
     commitMembersDiff(swarmId, membersBefore, membersData);
-    plan.updatedAt = now();
-    writePlan(appHome, swarmId, plan);
+    updatePlan(appHome, swarmId, (fresh) => { fresh.updatedAt = now(); });
 
-    const remaining = Object.values(membersData.members ?? {}).filter((m) => m && m.status !== 'killed');
+    const activeIn = (data) => Object.values(data?.members ?? {}).filter((m) => m && m.status !== 'killed');
+    const remaining = activeIn(readMembers(appHome, swarmId));
     if (!remaining.length) watchedSwarms.delete(swarmId);
     stopWatchdogIfEmpty();
 
     // A quest that ended cleanly (every worker stopped, nothing kept back) is removed; a failed or partial kill keeps it.
     // Any member's worktree still on disk (kept after a failed artifact copy, even on an earlier press) also keeps it.
     const kept = Object.values(membersData.members ?? {}).filter((m) => m?.worktreePath && fs.existsSync(m.worktreePath)).map((m) => m.worktreePath);
-    const completed = targetArg === 'all' && !failed.length && !kept.length && !remaining.length && Object.keys(membersData.members ?? {}).length > 0;
+    const dir = swarmDir(appHome, swarmId);
+    const trash = path.join(path.dirname(dir), `.removed-${swarmId}-${process.pid}`);
+    // Out of the way in one move while nobody can write to it; a member added meanwhile keeps the quest.
+    const completed = targetArg === 'all' && !failed.length && !kept.length && Object.keys(membersData.members ?? {}).length > 0
+      && withSwarmLock(appHome, swarmId, () => {
+        if (!fs.existsSync(dir) || activeIn(readMembers(appHome, swarmId)).length) return false;
+        fs.renameSync(dir, trash);
+        return true;
+      });
     if (completed) {
       watchedSwarms.delete(swarmId);
-      fs.rmSync(swarmDir(appHome, swarmId), { recursive: true, force: true });
+      fs.rmSync(trash, { recursive: true, force: true });
     }
 
     questLog.log('kill', { swarmId, target: targetArg, killed, failed, kept, remainingActive: remaining.length, removed: completed });
@@ -2422,7 +2449,7 @@ async function runCli(argv) {
       for (const s of listSwarms(appHome, {})) {
         if (s.activeCount > 0 || s.totalCount === 0) continue;
         fs.mkdirSync(archive, { recursive: true });
-        fs.renameSync(path.join(base, s.swarmId), path.join(archive, s.swarmId));
+        withSwarmLock(appHome, s.swarmId, () => fs.renameSync(path.join(base, s.swarmId), path.join(archive, s.swarmId)));
         moved.push(s.swarmId);
       }
       console.log(JSON.stringify({ ok: true, data: { archived: moved } }));

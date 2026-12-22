@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { designsBriefLines } from './designs.mjs';
 
 export const SWARM_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -146,22 +147,136 @@ export function writeJson(file, value) {
   writeAtomic(file, `${JSON.stringify(value, null, 2)}\n`);
 }
 
+// ---- The lock: one per quest, around every change to its plan.json, members.json and board.jsonl ----
+//
+// A lock is the folder <herdr-swarm>/.locks/<quest>, holding one file named after its owner (<pid>-<random>).
+// It is prepared under another name and renamed into place, so a lock is never seen without its owner. Renaming a folder
+// works over a missing or empty one only, so exactly one process gets it.
+// A dead owner is cleared by deleting its file by name: a process that is late to do so finds nothing to delete, and can
+// never remove the lock of whoever took over. A living owner is never pushed out, however slow it is.
+const held = new Map(); // lock folder -> { changed }, the locks this process holds now
+const nap = new Int32Array(new SharedArrayBuffer(4));
+const TAKEN = new Set(['ENOTEMPTY', 'EEXIST']);
+
+const listDir = (dir) => { try { return fs.readdirSync(dir); } catch { return []; } };
+
+/** True when the process that wrote `ownerFile` has ended. `reusedPid` also asks whether its number went to a newer process. */
+function ownerGone(ownerFile, { reusedPid }) {
+  const pid = Number.parseInt(path.basename(ownerFile), 10);
+  if (!(pid > 0)) return true; // not an owner's file
+  try {
+    process.kill(pid, 0);
+  } catch (e) {
+    return e.code === 'ESRCH';
+  }
+  if (!reusedPid) return false;
+  const ps = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 3000, env: { ...process.env, LC_ALL: 'C' } });
+  const taken = fs.statSync(ownerFile, { throwIfNoEntry: false })?.mtimeMs;
+  return Date.parse(String(ps.stdout ?? '').trim()) > taken; // false when either time is unknown
+}
+
+function takeLock(lock, ready, waitMs) {
+  const t0 = Date.now();
+  let nextPidCheck = t0 + 1000;
+  for (;;) {
+    try {
+      fs.renameSync(ready, lock);
+      return;
+    } catch (e) {
+      if (!TAKEN.has(e.code)) throw e;
+    }
+    const reusedPid = Date.now() >= nextPidCheck;
+    if (reusedPid) nextPidCheck = Date.now() + 1000;
+    const owner = listDir(lock)[0];
+    if (owner && ownerGone(path.join(lock, owner), { reusedPid })) {
+      fs.rmSync(path.join(lock, owner), { force: true });
+      continue;
+    }
+    if (Date.now() - t0 > waitMs) {
+      throw new Error(`Quest "${path.basename(lock)}" is busy: process ${Number.parseInt(owner, 10) || 'unknown'} has been changing it for ${Math.round(waitMs / 1000)} s. Nothing was saved; try again.`);
+    }
+    Atomics.wait(nap, 0, 0, 1 + Math.random() * 4);
+  }
+}
+
+/**
+ * Runs `fn` while no other process can change this quest. Read inside it, decide, write, return. `fn` is synchronous and
+ * short: run hc, git and other programs before or after, never inside. Calls inside one another share the lock.
+ */
+export function withSwarmLock(appHome, swarmId, fn, { waitMs = 10_000 } = {}) {
+  const lock = path.join(swarmBaseDir(appHome), '.locks', assertValidSwarmId(swarmId));
+  if (held.has(lock)) return fn();
+  const owner = `${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+  const ready = `${lock}.${owner}`;
+  ensureDir(ready);
+  try {
+    fs.writeFileSync(path.join(ready, owner), '', { mode: 0o600 });
+    takeLock(lock, ready, waitMs);
+  } catch (e) {
+    fs.rmSync(ready, { recursive: true, force: true });
+    throw e;
+  }
+  const state = { changed: false };
+  held.set(lock, state);
+  try {
+    const result = fn();
+    if (typeof result?.then === 'function') throw new Error('withSwarmLock: never await while holding the lock');
+    return result;
+  } finally {
+    held.delete(lock);
+    fs.rmSync(path.join(lock, owner), { force: true });
+    try { fs.rmdirSync(lock); } catch {} // the next process may have it already
+    if (state.changed) try { syncIndex(appHome); } catch {} // reads every quest, so only after the release
+  }
+}
+
+function changed(appHome, swarmId) {
+  held.get(path.join(swarmBaseDir(appHome), '.locks', swarmId)).changed = true;
+}
+
 export function readPlan(appHome, swarmId) {
   return readJson(swarmPaths(appHome, swarmId).plan, null);
 }
 
+/** Replaces the whole file: for a new quest only. Change an existing plan with updatePlan. */
 export function writePlan(appHome, swarmId, plan) {
-  writeJson(swarmPaths(appHome, swarmId).plan, plan);
-  try { syncIndex(appHome); } catch {}
+  withSwarmLock(appHome, swarmId, () => {
+    writeJson(swarmPaths(appHome, swarmId).plan, plan);
+    changed(appHome, swarmId);
+  });
+}
+
+function update(read, write, appHome, swarmId, change) {
+  return withSwarmLock(appHome, swarmId, () => {
+    const fresh = read(appHome, swarmId);
+    if (fresh && change(fresh) !== false) write(appHome, swarmId, fresh);
+    return fresh;
+  });
+}
+
+/**
+ * The way to change plan.json: `change(plan)` edits the plan as it is on disk now, under the lock. Set only the fields
+ * that are yours; return false to write nothing. Returns the plan, or null when the quest does not exist.
+ */
+export function updatePlan(appHome, swarmId, change) {
+  return update(readPlan, writePlan, appHome, swarmId, change);
 }
 
 export function readMembers(appHome, swarmId) {
   return readJson(swarmPaths(appHome, swarmId).members, null);
 }
 
+/** Replaces the whole file: for a new quest only. Change existing members with updateMembers. */
 export function writeMembers(appHome, swarmId, members) {
-  writeJson(swarmPaths(appHome, swarmId).members, members);
-  try { syncIndex(appHome); } catch {}
+  withSwarmLock(appHome, swarmId, () => {
+    writeJson(swarmPaths(appHome, swarmId).members, members);
+    changed(appHome, swarmId);
+  });
+}
+
+/** The way to change members.json: like updatePlan. */
+export function updateMembers(appHome, swarmId, change) {
+  return update(readMembers, writeMembers, appHome, swarmId, change);
 }
 
 export function readPosts(appHome, swarmId, { since = 0, seqs = null, limit = null } = {}) {
@@ -194,24 +309,25 @@ export function readPosts(appHome, swarmId, { since = 0, seqs = null, limit = nu
 
 export function appendPost(appHome, swarmId, entryInput) {
   const p = swarmPaths(appHome, swarmId);
-  ensureDir(p.dir);
-  ensureDir(p.logsDir);
-  const existing = readPosts(appHome, swarmId);
-  const lastSeq = existing.length ? Number(existing[existing.length - 1].seq) || 0 : 0;
-  const entry = {
-    seq: lastSeq + 1,
-    ts: entryInput.ts ?? Date.now(),
-    from: entryInput.from,
-    to: Array.isArray(entryInput.to) ? entryInput.to : [],
-    text: String(entryInput.text ?? ''),
-    channel: entryInput.channel || 'general',
-    kind: entryInput.kind || 'message',
-    ...(entryInput.screenshot ? { screenshot: entryInput.screenshot } : {}),
-    ...(entryInput.as_person ? { as_person: true } : {}),
-  };
-  fs.appendFileSync(p.board, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
-  try { syncIndex(appHome); } catch {}
-  return entry;
+  return withSwarmLock(appHome, swarmId, () => {
+    ensureDir(p.dir);
+    ensureDir(p.logsDir);
+    const lastSeq = readPosts(appHome, swarmId).reduce((max, post) => Math.max(max, Number(post.seq) || 0), 0);
+    const entry = {
+      seq: lastSeq + 1,
+      ts: entryInput.ts ?? Date.now(),
+      from: entryInput.from,
+      to: Array.isArray(entryInput.to) ? entryInput.to : [],
+      text: String(entryInput.text ?? ''),
+      channel: entryInput.channel || 'general',
+      kind: entryInput.kind || 'message',
+      ...(entryInput.screenshot ? { screenshot: entryInput.screenshot } : {}),
+      ...(entryInput.as_person ? { as_person: true } : {}),
+    };
+    fs.appendFileSync(p.board, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+    changed(appHome, swarmId);
+    return entry;
+  });
 }
 
 /** Writes a compact index.json so UI surfaces (herdr-chat strip) can read active swarms in one file read without spawning node. */
