@@ -45,6 +45,7 @@ you last picked there with **Select**. Picking something in a tab lets agents se
 pick renews it); the address bar then says **Agents see this tab**. It ends when the tab goes to another site,
 closes, the panel closes or hides, the time is up, or you click that label. Localhost pages are always visible. An
 agent sees your tabs or its own, never another agent's, and it cannot click or type in your tab.
+`herdr-panel shot` follows the same rule: in its picture of the side panel, a tab agents may not see is a plain box.
 
 To hand Claude Code the page with every prompt, add the hook to `~/.claude/settings.json` (it prints nothing for
 a tab agents may not see, and gives up after 200 ms):

@@ -14,7 +14,7 @@ test("install.sh panel: libs beside the CLI, and the herdr-panel skill linked fo
   for (const d of [".claude/skills", ".codex/skills", ".gemini/config/skills", ".config/herdr-app/layouts", ".config/herdr-app/mods"]) fs.mkdirSync(path.join(h, d), { recursive: true });
   const r = spawnSync("sh", [path.join(REPO, "install.sh"), "panel", "--home", app, "--no-connect"], { env: { ...process.env, HOME: h, HERDR_APP_HOME: app }, encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr + r.stdout);
-  for (const f of ["owners.js", "guard.mjs"]) assert.ok(fs.existsSync(path.join(app, "lib", f)), f);
+  for (const f of ["owners.js", "guard.mjs", "shot.mjs", "shot-draw.jxa"]) assert.ok(fs.existsSync(path.join(app, "lib", f)), f);
   for (const d of [".claude/skills", ".codex/skills", ".gemini/config/skills"]) {
     const link = path.join(h, d, "herdr-panel");
     assert.ok(fs.lstatSync(link).isSymbolicLink(), d);

@@ -1381,6 +1381,19 @@ async fn view(p: &mut crate::native::Helper, ag: &mut Agent) -> Res {
     ag.tool("browser_view", json!({})).await
 }
 
+/// The answer to `view {place: true}`, as `herdr-panel shot` asks it: an agent's hello without a name.
+async fn placed(home: &Path, p: &mut crate::native::Helper) -> Value {
+    let hello = json!({"op": "hello", "v": 2, "role": "agent", "group": "t:selftest-shot", "terminal": "selftest-shot"});
+    let Ok(mut h) = crate::native::find(home, &hello, None).await else { return Value::Null };
+    let _ = p.send(&json!({"op": "lease"})).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = h.send(&json!({"op": "req", "id": 1, "tool": "view", "args": {"place": true}})).await;
+    match tokio::time::timeout(Duration::from_secs(16), h.next()).await {
+        Ok(Ok(m)) => m,
+        _ => Value::Null,
+    }
+}
+
 /// Sleep `ms` while keeping the panel's lease, as a panel does.
 async fn hold(p: &mut crate::native::Helper, ms: u64) {
     let end = Instant::now() + Duration::from_millis(ms);
@@ -1489,6 +1502,12 @@ async fn view_checks(home: &Path, pid: u32, base: &str, a: &mut Agent, b: &mut A
     let not_pointed = |r: &Res| !r.ok && r.text.contains("the user has not pointed at this tab") && !r.text.contains("dot");
     let r = view(&mut p, a).await;
     c.check("[a] view: refused on a tab the user did not point at", not_pointed(&r), &r.text);
+    let r = placed(home, &mut p).await;
+    c.check(
+        "view with place: refused there by the same rule, with nothing of the page",
+        r["ok"] == false && r["error"].as_str().is_some_and(|e| e.contains("the user has not pointed at this tab")) && r.get("data").is_none() && !r.to_string().contains("dot"),
+        &r,
+    );
     c.check("hook: nothing for that tab", crate::hook::output(home, None).is_none(), "printed");
     start_view(&mut p, &uid, None).await;
     let r = view_until(&mut p, a, |r| r.ok).await;
@@ -1498,6 +1517,8 @@ async fn view_checks(home: &Path, pid: u32, base: &str, a: &mut Agent, b: &mut A
         r.ok && r.text.contains(&format!("URL: {dot}")) && g["on"] == true && g["until"].is_number(),
         format!("{} | {g}", r.text),
     );
+    let r = placed(home, &mut p).await; // this test's Herdr has no window, so the page is never on screen
+    c.check("view with place: none while the page is not on screen", r["error"] == "the page in the Browser panel is not on screen now" && r.get("data").is_none(), &r);
     let h = crate::hook::output(home, None);
     c.check("hook: prints the tab the user pointed at", h.as_deref().is_some_and(|h| h.contains("two?dot")), format!("{h:?}"));
     let _ = p.send(&json!({"op": "go", "id": uid, "url": format!("{dot}2")})).await;

@@ -84,7 +84,7 @@ A helper spawned by the front has no panel, so it shows no window. The panel ado
 |---|---|---|---|
 | panel, v2 | `{"op":"hello","token":T,"v":2,"role":"panel"}` | `{"ev":"hello","v":2,"role":"panel"}` | One `tab` event for every tab in every group, then one `groups` event. |
 | panel, legacy | `{"op":"hello","token":T}`: `v` missing or below 2, and `role` missing or `"panel"` | `{"ev":"hello","v":2,"role":"panel"}` | `tab` events for user-group tabs only, now and later. It gets no `groups` event and no `selecting` event. |
-| agent | `{"op":"hello","token":T,"v":2,"role":"agent","name":N,"group":G,"terminal":TERM\|null}` | `{"ev":"hello","v":2,"role":"agent","group":G}` | Only `res` lines. |
+| agent | `{"op":"hello","token":T,"v":2,"role":"agent","name":N,"group":G,"terminal":TERM\|null}` | `{"ev":"hello","v":2,"role":"agent","group":G}` | Only `res` lines. Without `name` the group keeps the one it has. |
 | cookies | `{"op":"hello","token":T,"v":2,"role":"cookies"}` | `{"ev":"hello","v":2,"role":"cookies"}` | One `groups` event as a snapshot, then only the `cookies` reply. |
 
 A hello with `v:2` and no `role` is a v2 panel.
@@ -158,7 +158,7 @@ These args are common to the table below:
 | browser_network | none | `network {tab?, clear: bool}` | `{entries:[{method, url, status, type, failed}]}`, as for console | `read_ring` with field `"url"` |
 | browser_wait | When `ms` is given, Rust sleeps `min(ms, 30000)` and sends nothing; the result is `{waited_ms}`. Without `ms` or `text`: `give ms, or text to wait for`. | `wait {tab?, text, timeout_ms}`. `timeout_ms` defaults to 10000 and is capped at 30000 by Rust. | `{found:true}`, or the error `text not on the page after <ms> ms` | as is |
 | browser_select_element | none | `select_element {}` | `{xml}` | `render` unchanged |
-| browser_view | none (no `tab`) | `view {}` | `{data, w, h, mimeType, url, title, own:bool, pick?:{xml, url, at}}` (§8) | `png_size` check; MCP: the image, then URL, title and the pick's xml; `call`: `save_shot` as for screenshot |
+| browser_view | none (no `tab`) | `view {}`; `herdr-panel shot` sends `view {place: true}` | `{data, w, h, mimeType, url, title, own:bool, pick?:{xml, url, at}, place?}` (§8) | `png_size` check; MCP: the image, then URL, title and the pick's xml; `call`: `save_shot` as for screenshot |
 
 Other details per tool:
 
@@ -468,6 +468,12 @@ Agents may see the user's tab the user pointed at. It is read-only: `view` sends
 5. For a user tab only: a page that is not http or https gives `the Browser panel shows no web page`; a tab with no live session on a host that is not local gives `the user has not pointed at this tab; ask them to pick something with Select in the Browser panel (it lets agents see that tab for 15 minutes)`. Neither error names the page.
 
 Then it takes the screenshot as `screenshot` does and answers `{data, w, h, mimeType, url, title, own, pick?}`; `own` is true when the shown group is the caller's, and `pick` is the tab's last pick. If `current` or its url changed during the snapshot, or the user's tab stopped being visible, the answer is `the page in the Browser panel changed; call view again`. The deadline is 15 s. A closing panel waits for views in flight.
+
+**`view {"place":true}`** is for `herdr-panel shot`, which puts the page into a picture of the side panel. The checks above come first, so it never says more than `view`. Then:
+- the PNG has the pixels the page takes on the person's display, not one per CSS px;
+- the answer adds `place`: `{"page":R,"clip":R,"bg":"#rrggbb","tab":T,"changed":ms,"herdr":{"w":n,"h":n}}`, `R` = `{x, y, w, h}` in points from the top left of Herdr's window. `page` is the web view (inset in mobile view), `clip` the part of the panel `win` covers, `bg` the colour around the page, `tab` the tab this is, as the panel names it (`browser:1`, `browser-agent:<group>:<id>`; when it is not the tab the panel's header shows, the caller must leave the page out and cover the title and address), `changed` when the shown tab, its address or its sharing last changed (two views with the same place but another `changed` had something else between them; the panel's address bar can be drawn a moment later than this), `herdr` the size of Herdr's window;
+- while `win` is hidden it fails with `the page in the Browser panel is not on screen now`; if the place changed during the snapshot, with `the page in the Browser panel moved; call view again`.
+An older helper ignores `place` and answers without it: the caller must then leave the page out.
 
 **`groups` event.** Its `view` field is `{"on":bool,"until":ms|null}`: whether the shown user tab has a live session. The panel shows "Agents see this tab" in the address bar while it is on; a click sends `viewEnd`.
 

@@ -8,15 +8,17 @@
 //   (edge = host size * a + o points; host = Herdr's window incl. titlebar, top-left origin; vw, vh: the mod's
 //   viewport, to tell Herdr's main window from its others) | lease {tag}
 //   | hide {tag} | key {code, down} (Android: key {name}) | text {text} | button {name, phase?} | rotate {dir: left|right}
-//   | annotate {on} | quit
+//   | annotate {on} | view {ref} | quit
 // helper -> mod: ping (every 5 s) | devices {devices} (iOS; [] without Xcode) | attached {udid, width, height, scale}
 //   (portrait points, Android: device px and scale 1; a rotation event follows) | rotation {value} | streamEnded | pick {label, type, id,
 //   frame: [x, y, w, h], imagePath} | error {message}
+//   | view {ref, png, place: {page, herdr}} or {ref, error}, to its asker alone: the panel's picture for `herdr-panel shot`,
+//   and where it is in points from the top left of Herdr's window (`herdr`: that window's size)
 // Each mod copy has its own tag. The panel follows the copy that sent edges last while that copy's
 // lease holds (an edges or lease line in the last 600 ms) and it has not said hide; stale seqs are dropped.
 // Exits when the Herdr pid dies, on quit, or after 10 s without a client.
 // While a device is attached, shown.json beside the port file (0600) says which: {platform: ios|android, device: udid,
-// serial? (Android), name, at: ms}, for agents (`herdr-simulator view`). Detach and exit remove it.
+// serial? (Android), name, at: ms, view: true (this helper has the view op)}, for agents (`herdr-simulator view`). Detach and exit remove it.
 // The person stepping in (a mouse button down on the device outside annotate, or a key, text, button or rotate line) stops
 // the agents that use the device: see StepIn.
 // Android (attach with `android`): `herdr-android bridge` (android/bridge.mjs, beside this binary in Herdr's bin) runs
@@ -631,6 +633,29 @@ final class OverlayPanel: NSPanel {
     CATransaction.commit()
   }
 
+  /// All this view shows now, at `scale` pixels per point: the screen, turned and fitted, and the frames over it, with the
+  /// rounded corners cut. A layer that should be in an agent's picture too is drawn here, like `picks`.
+  func picture(_ scale: CGFloat) -> CGImage? {
+    guard let f = fitted(), let raw = screen.contents, CFGetTypeID(raw as CFTypeRef) == IOSurfaceGetTypeID(),
+          let ctx = CGContext(data: nil, width: Int((bounds.width * scale).rounded()), height: Int((bounds.height * scale).rounded()), bitsPerComponent: 8, bytesPerRow: 0,
+                              space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+    let s = raw as! IOSurfaceRef
+    IOSurfaceLock(s, .readOnly, nil)
+    defer { IOSurfaceUnlock(s, .readOnly, nil) }
+    let up = CIImage(ioSurface: s).oriented([.up, .right, .down, .left][turns])
+    guard let img = CIContext().createCGImage(up, from: up.extent) else { return nil }
+    ctx.scaleBy(x: scale, y: scale)
+    let r = min(layer!.cornerRadius, bounds.width / 2, bounds.height / 2)
+    ctx.addPath(CGPath(roundedRect: bounds, cornerWidth: r, cornerHeight: r, transform: nil))
+    ctx.clip()
+    ctx.setFillColor(CGColor(gray: 0, alpha: 1))
+    ctx.fill(bounds)
+    ctx.interpolationQuality = .high
+    ctx.draw(img, in: f)
+    for l in [picks, hover] { l.render(in: ctx) }
+    return ctx.makeImage()
+  }
+
   /// On-screen device points (top-left origin) to view points.
   private func toView(_ r: CGRect, _ f: CGRect) -> CGRect {
     let kx = f.width / onScreen.width, ky = f.height / onScreen.height
@@ -939,6 +964,7 @@ private func frameOf(_ el: [String: Any]) -> CGRect? {
     case "annotate":
       view.annotate = r["on"] as? Bool ?? false
       droid?.send(["annotate": view.annotate])
+    case "view": c.send(["ev": "view", "ref": r["ref"] ?? ""].merging(pictured()) { a, _ in a })
     case "quit":
       olog("quit")
       exit(0)
@@ -1083,6 +1109,7 @@ private func frameOf(_ el: [String: Any]) -> CGRect? {
     if !on { unlink(p); return }
     var o = shownDevice
     o["at"] = ms()
+    o["view"] = true
     guard let d = try? JSONSerialization.data(withJSONObject: o), writeAtomic(p, String(decoding: d, as: UTF8.self)) else { return olog("cannot write \(p)") }
   }
 
@@ -1215,6 +1242,17 @@ private func frameOf(_ el: [String: Any]) -> CGRect? {
       panel.order(.above, relativeTo: Int(target))
       shown = true
     }
+  }
+
+  /// The panel's picture and its place in Herdr's window, taken in one go on the main thread; an error while it is hidden.
+  private func pictured() -> [String: Any] {
+    guard shown, hostOn, !host.isNull else { return ["error": "the device's screen is not on screen now"] }
+    guard let img = view.picture(panel.backingScaleFactor), let png = NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:]) else {
+      return ["error": "the device's screen could not be read"]
+    }
+    let f = panel.frame, top = NSScreen.screens[0].frame.height - f.maxY
+    return ["png": png.base64EncodedString(), "place": ["page": ["x": f.minX - host.minX, "y": top - host.minY, "w": f.width, "h": f.height],
+                                                        "herdr": ["w": host.width, "h": host.height]] as [String: Any]]
   }
 
   // MARK: test hook

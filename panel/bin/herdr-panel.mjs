@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { check, tabRows, emptyOwners } from "../lib/owners.js";
 import { identify, readOwners, writeAskFile, pauseGate } from "../lib/guard.mjs";
+import { shot } from "../lib/shot.mjs";
 
 const VALID_PANELS = new Set(["files", "changes", "browser", "atelier", "simulator", "prs", "swarm"]);
 // What an agent or a person is likely to type for a panel.
@@ -20,7 +21,7 @@ export function parseArgs(argv, env = process.env) {
   const args = [...argv];
   const cmd = args.shift();
   if (!cmd || cmd === "-h" || cmd === "--help") return { help: true };
-  if (cmd !== "open") throw new Error(`Unknown command: ${cmd}. Use: herdr-panel open|take|release|list`);
+  if (cmd !== "open") throw new Error(`Unknown command: ${cmd}. Use: herdr-panel open|take|release|list|shot`);
 
   const asked = args.shift();
   const id = ALIASES[asked] ?? asked;
@@ -103,7 +104,7 @@ export function runCli(argv, env = process.env) {
       return done({ ok: true, file, request: req, note: c.ok ? "Opens in the person's tab as a take: a banner names you until they press Take back."
         : `Opens in a tab of your own; the person's tab is untouched (${c.reason}).` });
     }
-    if (!["take", "release", "list"].includes(cmd)) return fail(`Unknown command: ${cmd}. Use: herdr-panel open|take|release|list`);
+    if (!["take", "release", "list"].includes(cmd)) return fail(`Unknown command: ${cmd}. Use: herdr-panel open|take|release|list|shot`);
     const args = argv.slice(1);
     let appHome = env.HERDR_APP_HOME || defaultAppHome(), why = null, target = null;
     for (let i = 0; i < args.length; i++) {
@@ -134,10 +135,22 @@ export function runCli(argv, env = process.env) {
   }
 }
 
+/** shot as one call: a promise of {code, out, err}. Any terminal may ask, in a quest or not, paused or not: it only reads. */
+export async function runShot(argv, env = process.env) {
+  let appHome = env.HERDR_APP_HOME || defaultAppHome(), window = false;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--home") appHome = argv[++i] ?? appHome;
+    else if (argv[i] === "--window") window = true;
+    else return fail(`Unknown argument: ${argv[i]}. Use: herdr-panel shot [--window]`);
+  }
+  try { return done(await shot(appHome, { window, env })); } catch (err) { return fail(String(err?.message ?? err)); }
+}
+
 const HELP = `Usage: herdr-panel open <panel> [options]
        herdr-panel take <panel|tab> [--why TEXT]   drive the tab the person is looking at (a banner names you; refused when not allowed)
        herdr-panel release <tab>                   give a driven tab back
        herdr-panel list                            this quest's tabs: who uses which, as JSON
+       herdr-panel shot [--window]                 a picture (PNG) of the side panel as the person sees it, page included
 
 Panels: atelier, browser, prs, simulator, files, changes, quest (alias: swarm)
 
@@ -149,11 +162,20 @@ Options:
   --canvas PATH   (atelier) Open this canvas folder on the target agent's Atelier tab
   --url URL       (browser) Open this http(s) URL on the target agent's Browser tab
   --new           (atelier/browser) Open a new panel tab instance instead of reusing
+  --window        (shot) The whole Herdr window instead. It can show the person's other chats and terminals: use it only
+                  when you need more than the side panel
   --home DIR      Herdr app home (default: $HERDR_APP_HOME or ~/.config/herdr-app)
+
+shot prints {path, width, height, panel, scale, missing}. "missing" says what the picture leaves out, and so does the
+picture: a Browser tab the person has not shared (they share it with Select in the Browser panel), a popped-out Atelier, a
+page whose helper does not answer in time. It takes 30 seconds at most. It only reads: it works while you are paused, but
+does not count as having looked at the page again. Only you can read the file; each shot removes those older than an hour
+and all but the newest 20.
 `;
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const r = runCli(process.argv.slice(2));
+  const args = process.argv.slice(2);
+  const r = args[0] === "shot" && !args.some((a) => a === "-h" || a === "--help") ? await runShot(args.slice(1)) : runCli(args[0] === "shot" ? ["--help"] : args);
   if (r.out) process.stdout.write(r.out);
   if (r.err) process.stderr.write(`${r.err}\n`);
   process.exit(r.code);
