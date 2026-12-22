@@ -212,6 +212,7 @@ function codexTable(name, spec) {
     `command = ${JSON.stringify(spec.command)}`,
     `args = ${JSON.stringify(spec.args)}`,
   ];
+  if (spec.env_vars) lines.push(`env_vars = ${JSON.stringify(spec.env_vars)}`);
   if (spec.env && Object.keys(spec.env).length) {
     const kvs = Object.entries(spec.env).map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join(', ');
     lines.push(`env = { ${kvs} }`);
@@ -401,7 +402,7 @@ function runCli() {
           results.codex = {
             mcp: applyEdit(tomlFile, (cur) => {
               let next = cur ?? '';
-              for (const name of HERDR_SERVERS) next = withTable(next, name, codexTable(name, BASE_SPECS[name]));
+              for (const name of HERDR_SERVERS) next = withTable(next, name, codexTable(name, { ...BASE_SPECS[name], ...(name === 'herdr-swarm' ? { env_vars: ['HC_TERMINAL_ID'] } : {}) })); // Codex passes on only what it is told to
               const existingPooCmd = readTomlMcpCommand(next, 'poo');
               if (existingPooCmd) {
                 if (isTranslocatedPooPath(existingPooCmd) && pooInfo.applicationsAppExists) {
