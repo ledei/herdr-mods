@@ -1,17 +1,23 @@
-// Guild hall bento: which room each agent belongs in, which room cards are built (in build order, never removed),
-// how the cards pack into the panel (dense bento, the approved HallSim), and the streets in the gaps between them.
+// Guild house: which room each agent belongs in, which rooms are built (in build order, never removed), how they stand
+// in rows (the approved GuildHouse board), and the hallways and the passage that join them.
 // Pure (no GPUI/Herdr imports) so it is unit-tested in Node. Units are art pixels (16 per tile) unless named *Pt.
 import { HALL } from "./hall-data.js";
 
 export const TILE = 16;
 /** Card header strip (room name, who, "needs you"), in points at every scale so its text stays readable. */
 export const HEAD_PT = 20;
-/** Every card keeps one gap free on each side: the gaps join up into the streets. Art px. */
-export const GAP = 16;
-/** The street grid: 8 art px cells, blocked inside cards. */
-export const CELL = 8;
-/** A turn costs this many cells, so routes take the fewest turns among the shortest ways. */
-export const TURN_COST = 2.5;
+/** The house (GuildHouse board), art px: walls and pillars, the passage down the left side, the hallway under each row, roof, base. */
+export const WALL = 8;
+export const PASSAGE = 32;
+export const HALLWAY = 24;
+export const ROOF = 8;
+export const BASE = 6;
+const ROOM_H = 160;
+/** Where feet walk: this far down in a hallway, and in the middle of the passage. */
+const WALK_Y = 16;
+const WALK_X = WALL + PASSAGE / 2;
+/** The first row needs no passage beside it, so it starts after the wall and its pillar; later rows start after the passage. */
+const rowStart = (row) => (row ? WALL + PASSAGE + WALL : 2 * WALL);
 export const MIN_SCALE = 0.55;
 export const MAX_SCALE = 2;
 /** Forge room themes (ForgeCharacters): the n-th smith gets room n, cycling after six. */
@@ -143,14 +149,20 @@ export function memoToJson(memo) {
 /** A card id this build can draw (an old hall.json may hold "summons", "forge1", "archive" and the like). */
 const known = (c) => typeof c === "string" && Boolean(HALL[roomOf(c)]) && (c.includes(":") ? Boolean(ownerOf(c)) : ["keep", "council", "hearth"].includes(c));
 
-/** Puts a saved hall back under a fresh memo: saved rooms first (only ones that exist), then any built since. */
+/**
+ * Puts a saved hall back under a fresh memo: saved rooms first (only ones that exist), then any built since. An agent
+ * has one room of each kind: the first one stays (reloads used to give a smith a second Forge).
+ */
 export function mergeMemo(memo, data) {
   if (!data || data.v !== 1 || !Array.isArray(data.built)) return false;
-  const built = data.built.filter(known);
-  for (const c of memo.built) if (!built.includes(c)) built.push(c);
-  memo.built = built;
+  const rooms = new Map();
+  for (const c of [...data.built.filter(known), ...memo.built]) {
+    const k = `${kindOf(c)}:${ownerOf(c) ?? ""}`;
+    if (!rooms.has(k)) rooms.set(k, c);
+  }
+  memo.built = [...rooms.values()];
   for (const [name, seat] of Array.isArray(data.seats) ? data.seats : []) {
-    if (typeof name === "string" && seat && known(seat.card) && !memo.seats.has(name)) memo.seats.set(name, { card: seat.card, slot: String(seat.slot) });
+    if (typeof name === "string" && seat && memo.built.includes(seat.card) && !memo.seats.has(name)) memo.seats.set(name, { card: seat.card, slot: String(seat.slot) });
   }
   return true;
 }
@@ -166,11 +178,13 @@ function modeFor(status, kind) {
  * Places every node (view-state allNodes) on a slot of a card. Status first (done to the Hearth, out of quota to
  * its own cottage), then role (see homeRoom): the coordinator at the Keep's desk, a smith in its own Forge room, a
  * reader or reviewer in its own Archive study, a verifier in its own Warden lab. Seats in the shared rooms are sticky.
- * Appends newly used cards to memo.built (Keep first, never removed).
+ * Appends newly used cards to memo.built (Keep and Hearth first, never removed).
  * Returns { placements: Map name -> { card, slot, col, row, dir, mode, ring, char, nx, ny }, overflow: [names],
  *   freeDesk: null (every smith has its own room), needs: Set of cards with an agent waiting on the person,
  *   planReady: the Council holds a plan waiting for approval }. opts.stage (plan.json) places the coordinator and
- *   researchers by stage; opts.awaitingApproval rings the Council.
+ *   researchers by stage; opts.awaitingApproval rings the Council. Optional: opts.smallJob (true: no Council, the plan
+ *   waits in the Keep) and opts.stuck (names that can't go on but don't wait for the person, stuck or crashed: they keep
+ *   their own room, without a ring).
  */
 export function assignRooms(nodes, memo, opts = {}) {
   const list = Array.isArray(nodes) ? nodes : [];
@@ -180,19 +194,23 @@ export function assignRooms(nodes, memo, opts = {}) {
   const needs = new Set();
   const stage = opts.stage || "forge";
   const planReady = Boolean(opts.awaitingApproval);
+  const smallJob = Boolean(opts.smallJob);
+  const stuck = new Set(opts.stuck || []);
+  const waitsForPerson = (n) => n.status === "blocked" && !stuck.has(n.name);
 
   // Who goes where, before seats: group name -> nodes.
   const groups = { keep: [], archive: [], watch: [], forge: [], pods: [], hearth: [], council: [] };
   const fallback = new Map();
   for (const n of list) {
-    let home = homeRoom(n);
+    const home = homeRoom(n), isStuck = stuck.has(n.name) && !n.isCoordinator, done = n.status === "done" && !isStuck;
     // The Council plans in the open: the coordinator and every read-only agent gather at its table until the plan is
     // approved, also those that have posted "done" (a report or a sign-off). One whose chat is closed does not.
-    const meets = stage === "council" && !n.gone && (n.isCoordinator || home === "archive" || n.workspace === "reviewer");
-    if (meets) { fallback.set(n.name, n.status === "done" ? "hearth" : home); home = "council"; }
-    if (n.status === "done" && !meets) groups.hearth.push(n);
-    else if (n.status === "rate_limited" && !n.isCoordinator) { groups.pods.push(n); fallback.set(n.name, home); }
-    else if (n.status === "blocked" && !n.isCoordinator) { groups.council.push(n); fallback.set(n.name, home); }
+    const meets = stage === "council" && !smallJob && !n.gone && !isStuck && (n.isCoordinator || home === "archive" || n.workspace === "reviewer");
+    fallback.set(n.name, done ? "hearth" : home);
+    if (n.status === "rate_limited" && !n.isCoordinator) groups.pods.push(n);
+    else if (meets) groups.council.push(n);
+    else if (done) groups.hearth.push(n);
+    else if (waitsForPerson(n) && !n.isCoordinator && !smallJob) groups.council.push(n);
     else groups[home].push(n);
   }
 
@@ -200,13 +218,13 @@ export function assignRooms(nodes, memo, opts = {}) {
   const seatsIn = (card, prefix) => numbered(roomOf(card), prefix).map((slot) => ({ card, slot, ...slotOf(card, slot) }));
   const candidates = {
     keep: [...seatsIn("keep", "keep"), ...seatsIn("keep", "stand")],
-    council: seatsIn("council", "council"),
+    council: [...seatsIn("council", "council"), ...seatsIn("council", "stand")],
     hearth: seatsIn("hearth", "lounge"),
   };
 
   const place = (n, c) => {
-    // Blocked on the person, or the coordinator at the Council table with the plan waiting for approval.
-    const waits = n.status === "blocked" || (planReady && n.isCoordinator && c.card === "council");
+    // Blocked on the person, or the coordinator with the plan waiting for approval (at the Council table; in a small job, in the Keep).
+    const waits = waitsForPerson(n) || (planReady && n.isCoordinator && (smallJob || c.card === "council"));
     taken.add(`${c.card}:${c.slot}`);
     memo.seats.set(n.name, { card: c.card, slot: c.slot });
     placements.set(n.name, {
@@ -248,10 +266,12 @@ export function assignRooms(nodes, memo, opts = {}) {
   };
 
   const lost = (n) => overflow.push(n.name);
-  // Blocked on the person's decision, or gathered to plan: the Council holds six; the rest keep their own room.
-  const councilless = [];
-  fill("council", groups.council, (n) => councilless.push(n));
-  for (const n of councilless) groups[fallback.get(n.name) || "forge"].push(n);
+  // The Council has a dozen places. When they run out: the coordinator first, then who waits for the person, then the rest;
+  // whoever has no place keeps their own room.
+  const rank = (n) => (n.isCoordinator ? 0 : waitsForPerson(n) ? 1 : 2);
+  const table = groups.council.sort((a, b) => rank(a) - rank(b));
+  for (const n of table.splice(candidates.council.length)) groups[fallback.get(n.name)].push(n);
+  fill("council", table, lost);
   fill("keep", groups.keep, lost);
   fill("hearth", groups.hearth, lost);
   for (const n of groups.pods) own(n, "pods");
@@ -259,96 +279,83 @@ export function assignRooms(nodes, memo, opts = {}) {
   for (const n of groups.watch) own(n, "watch");
   for (const n of groups.forge) own(n, "forge");
 
-  // Build order: Keep first, then rooms as they are first used, never removed.
-  for (const c of ["keep", ...[...placements.values()].map((p) => p.card)]) if (!memo.built.includes(c)) memo.built.push(c);
+  // Build order: Keep and Hearth first (a saved hall without a Hearth gets it last, so no room moves), then rooms as they
+  // are first used, never removed.
+  for (const c of ["keep", "hearth", ...[...placements.values()].map((p) => p.card)]) if (!memo.built.includes(c)) memo.built.push(c);
   for (const name of [...memo.seats.keys()]) if (!placements.has(name)) memo.seats.delete(name);
-  return { placements, overflow, freeDesk: null, needs, planReady: planReady && needs.has("council"), built: memo.built };
-}
-
-/** Card size in art px (header included, at `head` art px high). Every room is 160 art px tall. */
-export function cardSize(card, head) {
-  const d = roomData(card);
-  return { w: d.w, h: head + d.h };
+  return { placements, overflow, freeDesk: null, needs, planReady: planReady && needs.has(smallJob ? "keep" : "council"), built: memo.built };
 }
 
 /**
- * Dense bento (HallSim packAt): a skyline packer in build order. Each card, padded by one GAP, goes to the lowest free
- * y, then the lowest x; every card keeps GAP free on each side, so the gaps form one street network. `worldW` is the
- * hall width in art px. Returns { cards: { id: { x, y, w, h } }, height } or null when a card is wider than the hall.
- */
-export function packCards(items, worldW) {
-  const area = worldW - GAP;
-  let sky = [{ x: 0, w: area, y: 0 }];
-  const cards = {};
-  let bottom = 0;
-  for (const it of items) {
-    const iw = it.w + GAP, ih = it.h + GAP;
-    if (iw > area + 0.01) return null;
-    let best = null;
-    for (const seg of sky) {
-      const x = seg.x;
-      if (x + iw > area + 0.01) continue;
-      let y = 0;
-      for (const o of sky) if (o.x < x + iw - 0.01 && o.x + o.w > x + 0.01) y = Math.max(y, o.y);
-      if (!best || y < best.y - 0.01 || (Math.abs(y - best.y) < 0.01 && x < best.x)) best = { x, y };
-    }
-    if (!best) return null;
-    const { x, y } = best, x1 = x + iw, next = [];
-    for (const o of sky) {
-      if (o.x + o.w <= x + 0.01 || o.x >= x1 - 0.01) { next.push(o); continue; }
-      if (o.x < x) next.push({ x: o.x, w: x - o.x, y: o.y });
-      if (o.x + o.w > x1) next.push({ x: x1, w: o.x + o.w - x1, y: o.y });
-    }
-    next.push({ x, w: iw, y: y + ih });
-    next.sort((p, q) => p.x - q.x);
-    sky = next;
-    cards[it.id] = { x: GAP + x, y: GAP + y, w: it.w, h: it.h };
-    bottom = Math.max(bottom, y + ih);
-  }
-  return { cards, height: GAP + bottom };
-}
-
-function packAt(built, scale, panelW) {
-  const head = HEAD_PT / scale, worldW = panelW / scale;
-  const pk = packCards(built.map((id) => ({ id, ...cardSize(id, head) })), worldW);
-  if (!pk) return null;
-  const cards = {};
-  for (const [id, c] of Object.entries(pk.cards)) cards[id] = { ...c, head };
-  // The gate, where newcomers walk in: top right, in the right-hand gap.
-  return { scale, head, cards, width: worldW, height: pk.height, gateX: worldW - GAP / 2 };
-}
-
-/**
- * The largest scale (MAX_SCALE down to MIN_SCALE, in 0.01 steps) at which the packed hall fits panelW x maxH. When
- * none fits, MIN_SCALE with `scroll: true` (the stage scrolls inside its slot); smaller only when one card is wider
- * than the panel. maxH may be Infinity (height not known yet).
- * Returns { scale, head, cards: { id: { x, y, w, h, head } }, width, height, gateX, scroll } in art px.
+ * The house in a panelW x maxH space. Rooms are placed one by one in build order: each goes into the first row with space
+ * at its right end, else onto a new row; when the house gets too tall or too narrow, the scale drops (MAX_SCALE down to
+ * MIN_SCALE, in 0.01 steps) and the rows get longer. So a room added later never changes the row or x of another. At
+ * MIN_SCALE the house scrolls (`scroll: true`); smaller only when a room is wider than the panel. maxH may be Infinity
+ * (height not known yet).
+ * Returns, in art px: { scale, head, width, height, scroll, gateX, gateY (where newcomers walk in: the right end of the
+ * first hallway), cards: { id: { x, y, w, h, head, row } } (h with the header) } and, for drawing the house, rects
+ * { x, y, w, h }: rows: [{ x, beam, hallway, unused (after the last pillar, or null) }], passage (first to last hallway,
+ * null with one row), pillars (with row), walls [left, right, base], roof, gate.
  */
 export function layoutHall(built, panelW, maxH) {
   const W = Math.max(120, panelW || 0);
-  for (let i = Math.round(MAX_SCALE * 100); i >= Math.round(MIN_SCALE * 100); i--) {
-    const L = packAt(built, i / 100, W);
-    if (L && L.height * L.scale <= maxH) return { ...L, scroll: false };
+  const places = {}, ends = []; // ends: where the next room of each row starts
+  const heightAt = (rows, pct) => ROOF + rows * ((HEAD_PT * 100) / pct + ROOM_H + HALLWAY) + BASE;
+  const fits = (rows, pct) => (heightAt(rows, pct) * pct) / 100 <= maxH;
+  const rowFor = (w, pct) => {
+    const right = (W * 100) / pct - WALL, row = ends.findIndex((x) => x + w <= right);
+    return row >= 0 ? row : rowStart(ends.length) + w <= right ? ends.length : -1;
+  };
+  let pct = Math.round(MAX_SCALE * 100);
+  const min = Math.round(MIN_SCALE * 100);
+  for (const id of built) {
+    const { w } = roomData(id);
+    let p = pct, row = rowFor(w, p);
+    while (p > min && (row < 0 || !fits(Math.max(ends.length, row + 1), p))) row = rowFor(w, --p);
+    while (row < 0) row = rowFor(w, --p);
+    pct = p;
+    if (row === ends.length) ends.push(rowStart(row));
+    places[id] = { x: ends[row], w, row };
+    ends[row] += w + WALL;
   }
-  let L = packAt(built, MIN_SCALE, W);
-  for (let i = Math.round(MIN_SCALE * 100) - 1; !L && i >= 10; i--) L = packAt(built, i / 100, W);
-  return { ...L, scroll: L.height * L.scale > maxH };
+  const scale = pct / 100, head = HEAD_PT / scale, width = W / scale, height = heightAt(ends.length, pct), right = width - WALL;
+  const rowY = (row) => ROOF + row * (head + ROOM_H + HALLWAY), hallY = (row) => rowY(row) + (head + ROOM_H);
+  const cards = {}, pillars = [];
+  for (const [id, { x, w, row }] of Object.entries(places)) {
+    cards[id] = { x, y: rowY(row), w, h: head + ROOM_H, head, row };
+    for (const px of x === rowStart(row) ? [x - WALL, x + w] : [x + w]) pillars.push({ x: px, y: rowY(row) + head, w: WALL, h: ROOM_H, row });
+  }
+  const rows = ends.map((end, row) => ({
+    x: rowStart(row),
+    beam: { x: rowStart(row) - WALL, y: rowY(row), w: width - rowStart(row) + WALL, h: head },
+    hallway: { x: WALL, y: hallY(row), w: right - WALL, h: HALLWAY },
+    unused: right > end ? { x: end, y: rowY(row) + head, w: right - end, h: ROOM_H } : null,
+  }));
+  return {
+    scale, head, cards, width, height, scroll: (height * pct) / 100 > maxH, gateX: right, gateY: hallY(0) + WALK_Y,
+    rows, pillars,
+    passage: rows.length > 1 ? { x: WALL, y: hallY(0), w: PASSAGE, h: hallY(rows.length - 1) + HALLWAY - hallY(0) } : null,
+    walls: [{ x: 0, y: ROOF, w: WALL, h: height - ROOF }, { x: right, y: ROOF, w: WALL, h: height - ROOF }, { x: 0, y: height - BASE, w: width, h: BASE }],
+    roof: { x: 0, y: 0, w: width, h: ROOF },
+    gate: { x: right, y: hallY(0) + 2, w: WALL, h: HALLWAY - 4 },
+  };
 }
 
 /** The strip above the cards (Plan, + Spawn, +N more), in points. It never scrolls, so the plan popover stays anchored. */
 export const BAR_PT = 22;
-/** The stage slot is capped at 42% of the panel height (never under 260 pt), as the old office was. */
-export const stageMaxH = (panelH) => (panelH ? Math.max(260, Math.round(panelH * 0.42)) : Infinity);
+/** The stage slot is capped at 42% of the panel height (never under 260 pt), 70% while the chat is folded away. */
+export const stageMaxH = (panelH, share = 0.42) => (panelH ? Math.max(260, Math.round(panelH * share)) : Infinity);
 
 /**
- * The hall in the stage slot of a panelW x panelH panel. `viewH` is the visible height of the cards (in points);
- * when the packed hall is taller (layout.scroll) the cards scroll inside it. Slot height is BAR_PT + viewH.
+ * The house in the stage slot of a panelW x panelH panel. `viewH` is the visible height of the house (in points); when
+ * the house is taller (layout.scroll) it scrolls inside it. Slot height is BAR_PT + viewH. Rooms are always placed for
+ * the unfolded chat, so folding it (`folded`) moves nothing and only shows more.
  */
-export function fitStage(built, panelW, panelH) {
-  const maxH = stageMaxH(panelH);
-  const layout = layoutHall(built, panelW, maxH - BAR_PT);
-  const hallH = Math.ceil(layout.height * layout.scale);
-  return { maxH, layout, hallH, viewH: Math.min(hallH, maxH - BAR_PT) };
+export function fitStage(built, panelW, panelH, { folded = false } = {}) {
+  const maxH = stageMaxH(panelH, folded ? 0.7 : 0.42);
+  const layout = layoutHall(built, panelW, stageMaxH(panelH) - BAR_PT);
+  const hallH = Math.ceil(layout.height * layout.scale), viewH = Math.min(hallH, maxH - BAR_PT);
+  return { maxH, layout: { ...layout, scroll: hallH > viewH }, hallH, viewH };
 }
 
 /** A tile of a card in hall art px (its centre). */
@@ -364,103 +371,18 @@ export function doorPoint(layout, card) {
   return hallXY(layout, card, d[0], d[1]);
 }
 
-/** Where a card's door meets the street: on the street, half a gap under the card's bottom edge, in hall art px. */
-export function streetDoor(layout, card) {
+/** Where a room's door meets the hallway below it, in hall art px. */
+function hallwayDoor(layout, card) {
   const L = layout.cards[card];
-  return [L.x + roomData(card).doorX, L.y + L.h + GAP / 2];
-}
-
-const grids = new WeakMap();
-/** The street grid of a layout: 8 art px cells, blocked where a card is. Cached per layout. */
-export function gridOf(L) {
-  let g = grids.get(L);
-  if (g) return g;
-  const cols = Math.ceil(L.width / CELL), rows = Math.ceil(L.height / CELL), free = new Uint8Array(cols * rows);
-  const rects = Object.values(L.cards);
-  for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) {
-    const cx = i * CELL + CELL / 2, cy = j * CELL + CELL / 2;
-    free[j * cols + i] = rects.some((c) => cx > c.x - 1 && cx < c.x + c.w + 1 && cy > c.y - 1 && cy < c.y + c.h + 1) ? 0 : 1;
-  }
-  g = { cols, rows, free };
-  grids.set(L, g);
-  return g;
-}
-
-/**
- * The shortest way with the fewest turns between two street points (Dijkstra over cell x heading, a turn costs
- * TURN_COST), straight runs merged into elbows; the first and last legs snap to the exact points. Null when there is
- * no way through.
- */
-export function streetPath(L, a, b) {
-  const { cols, rows, free } = gridOf(L);
-  const cell = (p) => {
-    const i = Math.max(0, Math.min(cols - 1, Math.floor(p[0] / CELL))), j = Math.max(0, Math.min(rows - 1, Math.floor(p[1] / CELL)));
-    return j * cols + i;
-  };
-  const s0 = cell(a), t0 = cell(b);
-  const N = cols * rows * 4, dist = new Float64Array(N).fill(Infinity), prev = new Int32Array(N).fill(-1);
-  const D = [[1, 0], [-1, 0], [0, 1], [0, -1]], heap = [];
-  const push = (d, st) => {
-    heap.push([d, st]);
-    for (let k = heap.length - 1; k > 0;) { const p = (k - 1) >> 1; if (heap[p][0] <= heap[k][0]) break; [heap[p], heap[k]] = [heap[k], heap[p]]; k = p; }
-  };
-  const pop = () => {
-    const top = heap[0], last = heap.pop();
-    if (heap.length) {
-      heap[0] = last;
-      for (let k = 0; ;) {
-        const l = 2 * k + 1, r = l + 1;
-        let m = k;
-        if (l < heap.length && heap[l][0] < heap[m][0]) m = l;
-        if (r < heap.length && heap[r][0] < heap[m][0]) m = r;
-        if (m === k) break;
-        [heap[m], heap[k]] = [heap[k], heap[m]]; k = m;
-      }
-    }
-    return top;
-  };
-  for (let d = 0; d < 4; d++) { dist[s0 * 4 + d] = 0; push(0, s0 * 4 + d); }
-  let end = -1;
-  while (heap.length) {
-    const [d, st] = pop();
-    if (d > dist[st]) continue;
-    const c = st >> 2, h = st & 3;
-    if (c === t0) { end = st; break; }
-    const ci = c % cols, cj = (c / cols) | 0;
-    for (let nh = 0; nh < 4; nh++) {
-      const ni = ci + D[nh][0], nj = cj + D[nh][1];
-      if (ni < 0 || nj < 0 || ni >= cols || nj >= rows) continue;
-      const nc = nj * cols + ni;
-      if (!free[nc] && nc !== t0) continue;
-      const nd = d + 1 + (nh === h ? 0 : TURN_COST), ns = nc * 4 + nh;
-      if (nd < dist[ns]) { dist[ns] = nd; prev[ns] = st; push(nd, ns); }
-    }
-  }
-  if (end < 0) return null;
-  const cells = [];
-  for (let st = end; st >= 0; st = prev[st]) cells.unshift(st >> 2);
-  const ctr = (c) => [(c % cols) * CELL + CELL / 2, ((c / cols) | 0) * CELL + CELL / 2];
-  const pts = [a.slice()];
-  for (let k = 1; k < cells.length - 1; k++) {
-    const p = ctr(cells[k - 1]), q = ctr(cells[k]), r = ctr(cells[k + 1]);
-    if ((q[0] - p[0]) * (r[1] - q[1]) - (q[1] - p[1]) * (r[0] - q[0]) !== 0) pts.push(q);
-  }
-  const out = [];
-  const add = (p) => {
-    const l = out[out.length - 1];
-    if (l && Math.abs(l[0] - p[0]) > 0.01 && Math.abs(l[1] - p[1]) > 0.01) out.push([p[0], l[1]]);
-    out.push(p);
-  };
-  for (const p of pts) add(p);
-  add(b.slice());
-  return out;
+  return [L.x + roomData(card).doorX, L.y + L.h + WALK_Y];
 }
 
 const routes = new WeakMap();
 /**
- * The street walk between two doors as a polyline in hall art px: from the door tile out to the street, along the
- * gaps (streetPath), in by the other door to its door tile. `from` null enters at the gate (top right). Null when
- * `to` (or `from`) is not built or there is no way through. Cached per layout, so a walker can ask every frame.
+ * The walk between two doors as a polyline in hall art px. There is only one way: from the door tile out to the hallway,
+ * along it, down or up the passage when the other room is in another row, and in by the other door to its door tile.
+ * `from` null enters at the front door (gateX, gateY). Null when `to` (or `from`) is not built. Cached per layout, so a
+ * walker can ask every frame.
  */
 export function routeBetween(layout, from, to) {
   if (!layout?.cards?.[to] || (from && !layout.cards[from])) return null;
@@ -468,23 +390,10 @@ export function routeBetween(layout, from, to) {
   if (!m) { m = new Map(); routes.set(layout, m); }
   const k = `${from}|${to}`;
   if (m.has(k)) return m.get(k);
-  const pts = [];
-  let start;
-  if (from) {
-    const f = doorPoint(layout, from), s = streetDoor(layout, from);
-    pts.push(f, [s[0], f[1]]);
-    start = s;
-  } else {
-    start = [layout.gateX, 2];
-  }
-  const goal = streetDoor(layout, to), t = doorPoint(layout, to);
-  const mid = streetPath(layout, start, goal);
-  let out = null;
-  if (mid) {
-    pts.push(...mid, [goal[0], t[1]], t);
-    // Drop zero-length legs and merge straight runs.
-    out = pts.filter((p, i) => i === 0 || p[0] !== pts[i - 1][0] || p[1] !== pts[i - 1][1]);
-  }
+  const inside = (card) => { const door = doorPoint(layout, card), out = hallwayDoor(layout, card); return [door, [out[0], door[1]], out]; };
+  const start = from ? inside(from) : [[layout.gateX, layout.gateY]], goal = inside(to).reverse();
+  const passage = (from ? layout.cards[from].row : 0) === layout.cards[to].row ? [] : [[WALK_X, start.at(-1)[1]], [WALK_X, goal[0][1]]];
+  const out = [...start, ...passage, ...goal].filter((p, i, pts) => i === 0 || p[0] !== pts[i - 1][0] || p[1] !== pts[i - 1][1]);
   m.set(k, out);
   return out;
 }
@@ -508,22 +417,6 @@ export function pointAlong(pts, d) {
   }
   const last = pts[pts.length - 1];
   return { x: last[0], y: last[1], dir, end: true };
-}
-
-/** Every door must reach the gate and every other door through the gaps (HallSim's route check). */
-export function checkRoutes(layout) {
-  const ids = Object.keys(layout.cards);
-  let pairs = 0, bad = 0;
-  for (const a of ids) {
-    pairs++;
-    if (!streetPath(layout, [layout.gateX, 2], streetDoor(layout, a))) bad++;
-    for (const b of ids) {
-      if (a === b) continue;
-      pairs++;
-      if (!streetPath(layout, streetDoor(layout, a), streetDoor(layout, b))) bad++;
-    }
-  }
-  return { pairs, bad };
 }
 
 /** How long the Keep's summon lasts (ForgeRooms: ring 0.7 s, sparks staggered 150 ms, messenger 1.3 s, card 400 ms). */
