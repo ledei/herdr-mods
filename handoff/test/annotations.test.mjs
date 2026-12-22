@@ -39,6 +39,7 @@ export const shared = (k) => env.shared.get(k);
 export const setShared = (k, v) => { if (v === undefined) env.shared.delete(k); else env.shared.set(k, v); return null; };
 export const panes = () => env.panes;
 export const agents = () => env.agents;
+export const terminals = () => [];
 export const spaces = () => env.spaces;
 export const focused = () => env.focused;
 export const run = (name, args) => { env.runs.push({ name, args }); return null; };
