@@ -373,6 +373,10 @@ test('challenge: a step that stopped lets out what was found about that step, an
   await found(s, 'red', [{ what: 'The key is readable', security: true }]);
   await report(s);
   assert.match(last(s), /Not answered, found by 1 model, security: The key is readable/);
+  const u = await built(planOf(NORMAL, { steps: [{ id: 1 }, { id: 2 }] }));
+  await u.post('check', `NOT VERIFIED ${u.git('rev-parse', 'HEAD')} step 2`, { findings: [{ what: 'The key is readable', security: true }] });
+  await u.call('swarm_decide', { kind: 'stopped', step: '2', why: 'the service is gone', what: 'another service' });
+  await report(u); // a tester of everything says in its result which step it is about
   for (const step of ['1', undefined]) {
     const t = await built(planOf(NORMAL, { steps: [{ id: 1 }, { id: 2 }] }));
     await t.call('swarm_decide', { kind: 'stopped', step: '2', why: 'the service is gone', what: 'another service' });
@@ -393,7 +397,9 @@ test('challenge: a finding that blocks holds the report also in a quest without 
 
 test('challenge: what is found after the report is told to the person when it is about security, and all of it is kept', async () => {
   const s = await built(planOf(NORMAL));
-  await challenged(s, 'red', 'opus', []);
+  const early = await challenged(s, 'red', 'opus', [{ what: 'No limit on tries', security: true }]);
+  assert.equal(s.posts().at(-1).seq, early.seq, 'before the report nothing is told apart');
+  await answer(s, { same: [`${early.seq}.1`], outcome: 'acted on' });
   await report(s);
   await found(s, 'red', [{ what: 'A name is unclear' }]);
   assert.equal(s.posts().at(-1).from, 'red', 'only security is told apart');
@@ -468,6 +474,7 @@ test('challenge: one model is no challenge by several, so it is asked for or lef
   await assert.rejects(report(s), /Only claude opus looked/, 'a second agent on the same model');
   await report(s, { skipped: [{ check: 'challenge', why: 'no quota for a second model' }] });
   assert.match(needs(s), /- Skipped: a challenge by several models, since other code depends on it\. Only claude opus looked for what is wrong, so this is no second opinion\. Why: no quota for a second model/);
+  assert.match(needs(s), /Not done: a challenge of the plan .*Why: no quota for a second model/, 'the reason is about both');
   assert.match(last(s), /\n- A challenge by claude opus: `npm test`/);
   assert.doesNotMatch(last(s), /\n- A challenge by several models/);
 });
@@ -638,6 +645,7 @@ test('rivals: at a rate limit without a model named, one is chosen that breaks n
   const { switched } = await to({ provider: 'auto' });
   assert.equal(switched.length, 1);
   assert.deepEqual([s.members().umpire.provider, s.members().umpire.model], ['claude', 'haiku']);
+  assert.equal(JSON.parse(s.calls.findLast((c) => c.includes('switch_provider')).at(-1)).model, 'haiku', 'the chat gets that model');
   assert.match(s.posts().findLast((p) => p.decision).decision.what, /@umpire from codex to claude haiku/);
   const t = await judged();
   assert.equal((await t.call('swarm_switch', { name: 'umpire', provider: 'claude', reason: 'its quota is used up' })).switched.length, 1, 'a provider without a model too');
@@ -648,9 +656,16 @@ test('rivals: at a rate limit without a model named, one is chosen that breaks n
   const w = await setup(planOf(RIVALS, { ...TEAM, agents: [...TEAM.agents.slice(0, 2), 'umpire (judge): agy default high, because it made none of them'] })).approve({ recipe: 'build' });
   await w.add('red', { step: '1' });
   await w.add('umpire', { workspace: 'reviewer' });
+  assert.match((await w.call('swarm_switch', { name: 'red', provider: 'agy', reason: 'its quota is used up' })).skipped[0]?.reason ?? '', /These work: .*codex default/, 'a provider that was asked for is not changed for another');
   await w.call('swarm_switch', { name: 'red', provider: 'auto', reason: 'its quota is used up' });
   assert.deepEqual([w.members().red.provider, w.members().red.model], ['codex', null], 'the next provider when the first one breaks a rule');
   assert.ok(!('model' in JSON.parse(w.calls.find((c) => c.includes('switch_provider')).at(-1))), 'default is no name of a model');
+  const y = await setup(planOf(RIVALS, { ...TEAM, agents: ['red (builder): agy gemini-helium-high high, because x', TEAM.agents[1], 'umpire (judge): codex default high, because y'] })).approve({ recipe: 'build', failover: ['agy', 'claude'] });
+  y.hooks['agy models'] = () => ({ code: 0, stdout: 'gemini-helium-high\tGemini Helium\ngemini-4-neon-high\tGemini 4 Neon\n', stderr: '' });
+  await y.add('red', { step: '1' });
+  await y.add('umpire', { workspace: 'reviewer' });
+  await y.call('swarm_switch', { name: 'umpire', provider: 'auto', reason: 'its quota is used up' });
+  assert.deepEqual([y.members().umpire.provider, y.members().umpire.model], ['agy', 'gemini-4-neon-high'], 'the provider whose turn it is comes first');
   const x = await judged();
   assert.equal((await x.call('swarm_switch', { name: 'red', provider: 'claude', model: 'sonnet', reason: 'I want it' })).switched.length, 1, 'whoever names a model may name that of another rival');
   const v = await judged();
