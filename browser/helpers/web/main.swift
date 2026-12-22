@@ -136,6 +136,7 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
   }
   var heard = 0 // console lines and requests so far, and `tries`, each agent's by terminal: see `tryComes`
   var tries: [String: Tries] = [:]
+  var marks: MarkLayer? // what an agent drew here, while there is any (marks.swift)
   var looked = ms(Date()) // when an agent last read this page (or was told to): see `pausedReason`
   var pick: (xml: String, summary: String, url: String, at: Date)? // the user's last pick here, until the page changes
   // The url of the document on screen. `web.url` runs ahead of it while a load is pending (the old page stays painted).
@@ -215,6 +216,7 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
   func webView(_ w: WKWebView, didCommit n: WKNavigation!) {
     w.setValue(w.url.map { $0.scheme != "about" } ?? false, forKey: "drawsBackground")
     pick = nil
+    dropMarks(self)
     committedURL = w.url
     if pickActive && pickTab === self { cancelPick("Select element was cancelled") }
     syncTouchEmulation()
@@ -694,6 +696,7 @@ func makeConfig(agent: Bool, store: WKWebsiteDataStore) -> WKWebViewConfiguratio
   c.websiteDataStore = store
   c.preferences.isElementFullscreenEnabled = true
   c.userContentController.add(pickHandler, contentWorld: pickWorld, name: "herdrPick")
+  c.userContentController.add(markHandler, contentWorld: agentWorld, name: "herdrMarks")
   if agent { // the console and network rings: page-world hooks that can only append to them
     c.userContentController.add(logHandler, contentWorld: .page, name: "herdrLog")
     c.userContentController.addUserScript(WKUserScript(source: hooksScript, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
@@ -1051,7 +1054,7 @@ func groupsEvent() -> [String: Any] {
   let agents = groups.values.filter { $0.agent }.sorted { $0.used > $1.used }
   return ["ev": "groups", "helper": helperId, "shown": shownGroup, "view": viewEvent(), "groups": ([groups["user"]!] + agents).map { g -> [String: Any] in
     ["id": g.id, "owner": g.agent ? "agent" : "user", "name": g.name ?? NSNull(), "terminal": g.terminal ?? NSNull(), "busy": g.agent && g.busy,
-     "tabs": g.tabs.map { ["id": $0.id, "num": $0.num, "title": $0.web.title ?? "", "url": $0.web.url?.absoluteString ?? "", "active": $0 === g.active] }]
+     "tabs": g.tabs.map { ["id": $0.id, "num": $0.num, "title": $0.web.title ?? "", "url": $0.web.url?.absoluteString ?? "", "active": $0 === g.active, "marks": $0.marks?.marks.count ?? 0] }]
   }]
 }
 var lastGroups = Data()
@@ -1061,6 +1064,7 @@ func sendGroups(force: Bool = false) {
   guard force || Date().timeIntervalSince(lastGroupsAt) >= 0.25 else { return }
   lastGroupsAt = Date() // checked at most every 250 ms, not on every frame
   writeView()
+  sweepMarks()
   guard let d = try? JSONSerialization.data(withJSONObject: groupsEvent(), options: [.sortedKeys]), force || d != lastGroups else { return }
   lastGroups = d
   for c in conns where c.role == "panel" && !c.legacy { c.sendLine(d) }
@@ -1293,6 +1297,7 @@ final class Conn {
   var group: String? // an agent's group
   var name = "cli"
   var terminal: String?
+  var stays = false // open as long as its agent lives (the MCP door): its end takes the agent's marks away
   var open = true
   init(_ c: NWConnection) { nw = c }
   func sendLine(_ d: Data) {
@@ -1331,6 +1336,7 @@ func hello(_ c: Conn, _ m: [String: Any]) {
     guard validGroup(g) else { c.send(["ev": "hello", "v": 2, "role": "agent", "error": "bad group"]); c.close(); return }
     c.role = "agent"; c.group = g
     c.name = m["name"] as? String ?? "cli"; c.terminal = m["terminal"] as? String
+    c.stays = m["stays"] as? Bool == true
     if m["name"] is String { groups[g]?.name = c.name } // the last name seen wins; `herdr-panel shot` gives none
     c.send(["ev": "hello", "v": 2, "role": "agent", "group": g])
   case "cookies"? where v >= 2:
@@ -1436,6 +1442,8 @@ func panelOp(_ c: Conn, _ m: [String: Any]) {
     if let t = target, t.group?.id == "user" { t.viewUntil = nil; t.viewHost = nil; sendGroups(force: true) }
   case "viewStart" where ephemeral: // tests only: what a pick does, since a test cannot make a trusted click
     if let t = target, t.group?.id == "user" { startView(t, secs: (m["secs"] as? NSNumber)?.doubleValue ?? viewSecs); sendGroups(force: true) }
+  case "clearMarks": if let t = id.flatMap({ tabsById[$0] }) { setMarks(t, []); sendGroups(force: true) } // the bar's button, or its agent ended
+  case "marksNow" where ephemeral: if let t = target { marksNow(c, t, m) } // tests only
   case "personInput" where ephemeral: personInput(m) // tests only: the person's click or key
   case "quit": closePanel()
   default: break
@@ -1478,6 +1486,9 @@ func dropped(_ c: Conn) {
     pickWaiters.removeAll { $0.conn === c }
     for j in gone { j.drop() }
     waiterGone(turnOff: pickByAgent)
+  }
+  if c.stays, !conns.contains(where: { $0.stays && $0.group == c.group }) {
+    for t in tabsById.values where t.marks?.by?.id == c.group { setMarks(t, []) }
   }
   if c.role == "panel" && !conns.contains(where: { $0.role == "panel" }) { show("user") } // no panel: the user's tabs are shown
 }

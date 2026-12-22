@@ -401,6 +401,39 @@ fn read_opts(args: &Value) -> Result<(bool, usize, Option<i64>), String> {
     Ok((interactive, max, get_ref(args)?))
 }
 
+/// One mark of browser_mark, checked: herdr-web gets only the fields its shape uses.
+fn mark_arg(m: &Value) -> Result<Value, String> {
+    let shape = m["shape"].as_str().filter(|s| matches!(*s, "box" | "circle" | "arrow" | "label")).ok_or("shape must be box, circle, arrow or label")?;
+    let mut o = json!({"shape": shape});
+    if !m["text"].is_null() {
+        let t = m["text"].as_str().ok_or("text must be a string")?;
+        let n = t.chars().count();
+        if n > 80 {
+            return Err(format!("text is {n} characters, at most 80"));
+        }
+        o["text"] = json!(t);
+    }
+    if shape == "label" && m["text"].as_str().is_none_or(|t| t.trim().is_empty()) {
+        return Err("a label needs text".into());
+    }
+    if let Some(r) = get_ref(m)? {
+        o["ref"] = json!(r);
+        return Ok(o);
+    }
+    let (keys, want): (&[&str], _) = match shape {
+        "arrow" => (&["x", "y", "x2", "y2"], "give ref (what it points at), or x, y (its start) and x2, y2 (its head)"),
+        "label" => (&["x", "y"], "give ref, or x and y"),
+        _ => (&["x", "y", "width", "height"], "give ref, or x, y, width and height"),
+    };
+    for k in keys {
+        o[k] = json!(m[k].as_f64().ok_or(want)?);
+    }
+    if ["width", "height"].iter().any(|k| o[k].as_f64().is_some_and(|v| v <= 0.0)) {
+        return Err("width and height must be more than 0".into());
+    }
+    Ok(o)
+}
+
 /// Check a tool's args and build its request (PROTOCOL.md §3).
 pub fn prepare(op: &str, args: &Value) -> Result<Step, String> {
     let mut a = if matches!(op, "tabs" | "select_element" | "view") { Map::new() } else { tab_arg(args)? };
@@ -491,6 +524,25 @@ pub fn prepare(op: &str, args: &Value) -> Result<Step, String> {
             a.insert("dx".into(), json!(args["dx"].as_f64().unwrap_or(0.0)));
             a.insert("dy".into(), json!(args["dy"].as_f64().unwrap_or(0.0)));
             "scroll"
+        }
+        "mark" => {
+            const NONE: &str = "Nothing was drawn.";
+            let marks = match &args["marks"] {
+                Value::Null => &[][..],
+                Value::Array(v) => &v[..],
+                _ => return Err(format!("marks must be a list. {NONE}")),
+            };
+            let clear = args["clear"] == true;
+            if marks.is_empty() && !clear {
+                return Err("give marks to draw, or clear: true".into());
+            }
+            if marks.len() > 20 {
+                return Err(format!("at most 20 marks on a page. {NONE}"));
+            }
+            let marks = marks.iter().enumerate().map(|(i, m)| mark_arg(m).map_err(|e| format!("mark {}: {e}. {NONE}", i + 1))).collect::<Result<Vec<_>, _>>()?;
+            a.insert("clear".into(), json!(clear));
+            a.insert("marks".into(), json!(marks));
+            "mark"
         }
         "javascript" => {
             a.insert("code".into(), json!(str_arg(args, "code")?));
@@ -765,6 +817,40 @@ mod tests {
         assert_eq!(send("wait", json!({"text": "Done", "timeout_ms": 60_000})), ("wait", json!({"text": "Done", "timeout_ms": 30_000})));
         assert_eq!(prepare("wait", &json!({})).err().unwrap(), "give ms, or text to wait for");
         assert_eq!(send("select_element", json!({"tab": 3})), ("select_element", json!({})));
+    }
+
+    #[test]
+    fn marks_are_checked_before_they_are_sent() {
+        let marks = |m: Value| prepare("mark", &json!({"marks": m}));
+        assert_eq!(
+            send("mark", json!({"tab": 2, "marks": [
+                {"shape": "box", "ref": "e5", "x": 1, "y": 2}, {"shape": "circle", "x": 1, "y": 2, "width": 30, "height": 40.5, "text": "here"},
+                {"shape": "arrow", "x": 1, "y": 2, "x2": 3, "y2": 4}, {"shape": "arrow", "ref": "e6", "text": "This one"}, {"shape": "label", "x": 9, "y": 8, "text": "<b>hi</b>"}]})),
+            ("mark", json!({"tab": 2, "clear": false, "marks": [
+                {"shape": "box", "ref": 5}, {"shape": "circle", "x": 1.0, "y": 2.0, "width": 30.0, "height": 40.5, "text": "here"},
+                {"shape": "arrow", "x": 1.0, "y": 2.0, "x2": 3.0, "y2": 4.0}, {"shape": "arrow", "ref": 6, "text": "This one"}, {"shape": "label", "x": 9.0, "y": 8.0, "text": "<b>hi</b>"}]}))
+        );
+        assert_eq!(send("mark", json!({"clear": true})), ("mark", json!({"clear": true, "marks": []})));
+        for none in [json!({}), json!({"marks": []}), json!({"clear": false})] {
+            assert_eq!(prepare("mark", &none).err().unwrap(), "give marks to draw, or clear: true");
+        }
+        for (m, why) in [
+            (json!([{"shape": "star", "ref": "e1"}]), "mark 1: shape must be box, circle, arrow or label"),
+            (json!([{"shape": "box", "ref": "e1"}, {"shape": "box", "x": 1, "y": 2}]), "mark 2: give ref, or x, y, width and height"),
+            (json!([{"shape": "circle", "x": 1, "y": 2, "width": 0, "height": 5}]), "mark 1: width and height must be more than 0"),
+            (json!([{"shape": "arrow", "x": 1, "y": 2}]), "mark 1: give ref (what it points at), or x, y (its start) and x2, y2 (its head)"),
+            (json!([{"shape": "label", "ref": "e1"}]), "mark 1: a label needs text"),
+            (json!([{"shape": "label", "ref": "e1", "text": " "}]), "mark 1: a label needs text"),
+            (json!([{"shape": "label", "text": "x"}]), "mark 1: give ref, or x and y"),
+            (json!([{"shape": "box", "ref": "e1", "text": "å".repeat(81)}]), "mark 1: text is 81 characters, at most 80"),
+            (json!("box"), "marks must be a list"),
+        ] {
+            let e = marks(m).err().unwrap();
+            assert!(e.starts_with(why) && e.ends_with("Nothing was drawn."), "{e}");
+        }
+        assert!(marks(json!([{"shape": "box", "ref": "e1", "text": "å".repeat(80)}])).is_ok());
+        assert!(marks(json!(vec![json!({"shape": "box", "ref": "e1"}); 20])).is_ok());
+        assert_eq!(marks(json!(vec![json!({"shape": "box", "ref": "e1"}); 21])).err().unwrap(), "at most 20 marks on a page. Nothing was drawn.");
     }
 
     #[test]

@@ -37,7 +37,7 @@ fn ref_prop(what: &str) -> Value {
     json!({"type": "string", "description": format!("Element ref like \"e123\" from browser_read_page or browser_find{what}.")})
 }
 
-pub const TOOLS: [Tool; 17] = [
+pub const TOOLS: [Tool; 18] = [
     Tool { name: "browser_tabs", op: "tabs", page_content: true,
         desc: "List, open, close or switch your tabs (each agent terminal has its own; you never see other agents' or the user's). A new or selected tab becomes your active tab, the one the panel shows when it shows yours. Returns [{id,title,url,active}].",
         schema: || obj(json!({
@@ -96,6 +96,19 @@ pub const TOOLS: [Tool; 17] = [
             "x": {"type": "number"}, "y": {"type": "number"},
             "ref": ref_prop(""),
             "tab": tab_prop()}), &[]) },
+    Tool { name: "browser_mark", op: "mark", page_content: false,
+        desc: "Draw on the page to show the user something: a box or circle around an element, an arrow that points at it, a label beside it. Give a ref (the mark follows the element while the page scrolls or resizes; it does not scroll the page to it), or viewport CSS px as in the screenshot (that mark goes away once the page scrolls). A new call adds to what is there. Marks go away after 30 seconds, on a new page, when the user clears them or steps in, and with clear:true. Clicks go through them, and browser_screenshot and browser_read_page leave them out. At most 20 on a page. Returns {marks (on the page now), offscreen (how many of them are out of view)}.",
+        schema: || obj(json!({
+            "marks": {"type": "array", "maxItems": 20, "items": obj(json!({
+                "shape": {"type": "string", "enum": ["box", "circle", "arrow", "label"]},
+                "ref": ref_prop(": what the mark is around, points at or stands beside"),
+                "x": {"type": "number", "description": "Without ref: the left edge; for an arrow, where it starts."},
+                "y": {"type": "number", "description": "Without ref: the top edge; for an arrow, where it starts."},
+                "width": {"type": "number", "description": "Box or circle without ref."}, "height": {"type": "number", "description": "Box or circle without ref."},
+                "x2": {"type": "number", "description": "Arrow without ref: its head."}, "y2": {"type": "number", "description": "Arrow without ref: its head."},
+                "text": {"type": "string", "maxLength": 80, "description": "Plain text on the mark, at most 80 characters; a label needs it."}}), &["shape"])},
+            "clear": {"type": "boolean", "description": "Remove the marks on the page first; alone, only that."},
+            "tab": tab_prop()}), &[]) },
     Tool { name: "browser_get_page_text", op: "get_page_text", page_content: true,
         desc: "The page's visible text (document.body.innerText) with its title and URL.",
         schema: || obj(json!({"max_chars": {"type": "integer", "description": "Default 50000."}, "tab": tab_prop()}), &[]) },
@@ -145,6 +158,8 @@ pub struct Conn {
     pub terminal: Option<String>,
     /// Start herdr-web when none runs; None with HERDR_BROWSER_NO_SPAWN=1.
     pub spawn: Option<Spawn>,
+    /// The connection stays open while the agent lives (`serve`): when it closes, herdr-web removes the agent's marks.
+    pub stays: bool,
     helper: Option<Helper>,
     next_id: u64,
     /// The person's tab the last call drove (drive.rs): the first call after the drive ends is refused once.
@@ -161,7 +176,7 @@ impl Conn {
     pub fn new(app_home: PathBuf, name: &str) -> Conn {
         let terminal = std::env::var("HC_TERMINAL_ID").ok().filter(|t| !t.trim().is_empty());
         let spawn = (std::env::var("HERDR_BROWSER_NO_SPAWN").as_deref() != Ok("1")).then(Spawn::herdr);
-        Conn { app_home, name: name.to_string(), terminal, spawn, helper: None, next_id: 1, drove: None }
+        Conn { app_home, name: name.to_string(), terminal, spawn, stays: false, helper: None, next_id: 1, drove: None }
     }
 
     fn data_dir(&self) -> PathBuf {
@@ -171,7 +186,7 @@ impl Conn {
     /// The agent hello, built when connecting: the name is known only after `initialize`.
     fn hello(&self) -> Value {
         let (group, terminal) = crate::proto::agent_group_key(&self.name, self.terminal.as_deref());
-        json!({"op": "hello", "v": 2, "role": "agent", "name": self.name, "group": group, "terminal": terminal})
+        json!({"op": "hello", "v": 2, "role": "agent", "name": self.name, "group": group, "terminal": terminal, "stays": self.stays})
     }
 
     async fn send_recv(&mut self, op: &str, tool: &str, args: &Value) -> Result<Value, Fail> {
@@ -346,6 +361,7 @@ impl Mcp {
 
 pub async fn serve(app_home: PathBuf) -> ExitCode {
     let mut mcp = Mcp { conn: Conn::new(app_home, "mcp") };
+    mcp.conn.stays = true;
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     let mut out = tokio::io::stdout();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -506,7 +522,7 @@ mod tests {
     async fn tools_list_shape() {
         let r = mcp().handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await.unwrap();
         let tools = r["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 18);
         assert!(tools.iter().any(|t| t["name"] == "browser_view"));
         for t in tools {
             assert!(t["name"].as_str().unwrap().starts_with("browser_"));
@@ -611,7 +627,7 @@ mod tests {
         assert_eq!(r["result"]["isError"], true);
         assert_eq!(r["result"]["content"][0]["text"], format!("{PAGE_NOTE}\nError: boom"));
         let seen = seen.lock().unwrap().clone();
-        assert_eq!(seen[0], json!({"op": "hello", "token": "test-token", "v": 2, "role": "agent", "name": "codex", "group": "t:w3p2", "terminal": "w3p2"}));
+        assert_eq!(seen[0], json!({"op": "hello", "token": "test-token", "v": 2, "role": "agent", "name": "codex", "group": "t:w3p2", "terminal": "w3p2", "stays": false}));
         assert_eq!(seen[1], json!({"op": "req", "id": 1, "tool": "tabs", "args": {"action": "list"}}));
         assert_eq!(seen[2], json!({"op": "req", "id": 2, "tool": "javascript", "args": {"code": "x"}}));
         // One connection for both calls: an open agent connection keeps the group attached.

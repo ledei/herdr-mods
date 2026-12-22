@@ -16,7 +16,7 @@ pub const DENY_TAKEN_BACK: &str = "The person took this tab back. Work in your o
 pub const ENDED: &str = "Your drive of the person's tab ended (they took it back, or you released it): your browser tools act in your own tab again. Read the page there (browser_read_page) before you act.";
 
 /// Tools that act on a tab: they follow a drive. tabs, select_element, view and a `wait` of ms do not.
-const DRIVEN: [&str; 12] = ["navigate", "screenshot", "read_page", "find", "click", "type", "key", "form_input", "scroll", "get_page_text", "javascript", "wait"];
+const DRIVEN: [&str; 13] = ["navigate", "screenshot", "read_page", "find", "click", "type", "key", "form_input", "scroll", "get_page_text", "javascript", "wait", "mark"];
 /// Tools that read a ring only the agent's own tabs keep.
 const OWN_ONLY: [&str; 2] = ["console", "network"];
 
@@ -238,6 +238,9 @@ mod tests {
         steer(&h, Some("t21"), &mut drove, "click", &json!({"x": 1, "y": 2}), &mut req).unwrap();
         assert_eq!(req["drive"], "browser:2");
         assert_eq!(req["cursor"], json!({"name": "fe-dev", "color": "#34c78b"}));
+        let mut m = Map::new();
+        steer(&h, Some("t21"), &mut drove, "mark", &json!({"clear": true}), &mut m).unwrap();
+        assert_eq!(m["drive"], "browser:2");
         // An explicit tab is the agent's own; tabs and view never follow.
         for (op, args) in [("click", json!({"tab": 4})), ("tabs", json!({})), ("view", json!({})), ("select_element", json!({}))] {
             let mut r = Map::new();

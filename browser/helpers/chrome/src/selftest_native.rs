@@ -1,6 +1,6 @@
 //! `herdr-browser --selftest-native <herdr-web>`: herdr-web end to end through the MCP door.
 //! Starts its own herdr-web (a temp home, a `sleep 600` as the fake Herdr pid, `--ephemeral`) and
-//! a local page server, drives all 17 tools for two agent terminals through `Mcp::handle`, and
+//! a local page server, drives all 18 tools for two agent terminals through `Mcp::handle`, and
 //! prints ALL PASS. It kills everything it started, and puts the pasteboard back if it changed
 //! (it never prints pasteboard contents, only whether changeCount stayed the same).
 
@@ -43,6 +43,15 @@ fetch('/api').then(r => r.json()).then(j => { document.getElementById('api').tex
 const PAGE_TWO: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Two</title></head><body><p>Second page</p></body></html>"#;
 
 const PAGE_CSP: &str = r#"<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'"><title>Csp</title></head><body><p>No scripts here</p></body></html>"#;
+
+/// For the marks: a button to mark, one at the right edge, one far below, one in a scroller, one in a frame.
+const PAGE_MARKS: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Marks</title><style>body{margin:0;height:3000px;background:#fff;font:16px sans-serif}button,div,iframe{position:absolute;box-sizing:border-box}#in *{position:static}</style></head><body>
+<button id=target style="left:200px;top:150px;width:120px;height:40px">Target</button>
+<button id=edge style="right:60px;top:500px;width:100px;height:40px">Edge</button>
+<button id=far style="left:200px;top:2000px;width:100px;height:40px">Far</button>
+<div id=in style="left:600px;top:100px;width:200px;height:120px;overflow:auto"><p style="height:60px;margin:0">in</p><button id=row style="width:100px;height:20px">Row</button><p style="height:900px">end</p></div>
+<iframe id=fr style="left:600px;top:300px;width:300px;height:200px;border:0" srcdoc="<body style='margin:0;height:900px'><button id=inner style='position:absolute;left:20px;top:80px;width:90px;height:30px'>Inner</button>"></iframe>
+<script>window.seen = []; addEventListener('click', (e) => seen.push('click:' + e.target.id + ':' + e.isTrusted));</script></body></html>"#;
 
 // ---------------------------------------------------------------- pasteboard (objc runtime)
 
@@ -338,6 +347,7 @@ async fn serve_pages(l: tokio::net::TcpListener) {
             let (status, kind, body) = match path.split('?').next().unwrap_or("/") {
                 "/" => ("200 OK", "text/html; charset=utf-8", PAGE.to_string()),
                 "/two" => ("200 OK", "text/html; charset=utf-8", PAGE_TWO.to_string()),
+                "/marks" => ("200 OK", "text/html; charset=utf-8", PAGE_MARKS.to_string()),
                 "/slow" => {
                     tokio::time::sleep(Duration::from_secs(3)).await; // a load that stays pending
                     ("200 OK", "text/html; charset=utf-8", "<title>Slow</title>slow".to_string())
@@ -442,11 +452,12 @@ async fn body(web: &Path, home: &Path, started: &mut Started, c: &mut Checks) ->
     person_drive(home, &base, &mut a, c).await;
     pause_checks(home, &base, &mut a, &mut b, c).await;
     stuck_checks(home, &base, &mut a, &mut b, c).await;
+    mark_checks(home, &base, &mut a, &mut b, c).await;
 
     let all: HashSet<String> = TOOLS.iter().map(|t| t.name.to_string()).collect();
     for ag in [&a, &b] {
         let missing: Vec<&String> = all.difference(&ag.called).collect();
-        c.check(&format!("[{}] all 17 tools were called", ag.tag), all.len() == 17 && missing.is_empty(), format!("missing {missing:?}"));
+        c.check(&format!("[{}] all 18 tools were called", ag.tag), all.len() == 18 && missing.is_empty(), format!("missing {missing:?}"));
     }
 
     // quit: herdr-web removes its port file and exits.
@@ -991,6 +1002,302 @@ async fn active_tab(ag: &mut Agent) -> (String, i64) {
     let r = ag.tool("browser_tabs", json!({})).await;
     let n = r.json().as_array().into_iter().flatten().find(|t| t["active"] == true).and_then(|t| t["id"].as_i64()).unwrap_or(0);
     (format!("a{n}"), n)
+}
+
+// ---------------------------------------------------------------- marks (PROTOCOL.md §11)
+
+/// The pixels of a PNG as (width, height, BGR(A) bytes, bytes per pixel, bytes per row), rows from the top: macOS's own `sips` decodes it.
+fn pixels(home: &Path, png: &[u8]) -> Option<impl Fn(usize, usize) -> [u8; 3]> {
+    let (src, bmp) = (home.join("marks.png"), home.join("marks.bmp"));
+    std::fs::write(&src, png).ok()?;
+    Command::new("/usr/bin/sips").args(["-s", "format", "bmp"]).arg(&src).arg("--out").arg(&bmp).stdout(Stdio::null()).stderr(Stdio::null()).status().ok()?;
+    let b = std::fs::read(&bmp).ok()?;
+    let at = |i: usize| i32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    let (start, w, h, bpp) = (at(10) as usize, at(18) as usize, at(22), u16::from_le_bytes([b[28], b[29]]) as usize / 8);
+    let row = (w * bpp).div_ceil(4) * 4;
+    Some(move |x: usize, y: usize| {
+        let y = if h > 0 { h as usize - 1 - y } else { y };
+        let i = start + y * row + x * bpp;
+        [b[i + 2], b[i + 1], b[i]]
+    })
+}
+
+fn near(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1.0)
+}
+
+impl Person {
+    /// The marks on a tab (the ephemeral-only hook): each {id, shape, x, y, w, h, on, left}, places in the view's points; and the reply.
+    async fn marks(&mut self, id: &str, more: Value) -> (Vec<Value>, Value) {
+        let mut m = json!({"op": "marksNow", "id": id});
+        m.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let _ = self.p.send(&m).await;
+        while let Ok(Ok(v)) = tokio::time::timeout(Duration::from_secs(4), self.p.next()).await {
+            if v["ev"] == "res" && v["id"] == "marksNow" {
+                return (v["data"]["marks"].as_array().cloned().unwrap_or_default(), v["data"].clone());
+            }
+        }
+        (vec![], Value::Null)
+    }
+    /// The marks once `ok`, or what they are after 3 s.
+    async fn marks_until(&mut self, id: &str, ok: impl Fn(&[Value]) -> bool) -> (bool, String) {
+        let end = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (v, all) = self.marks(id, json!({})).await;
+            if !all.is_null() && ok(&v) { return (true, String::new()); }
+            if Instant::now() > end { return (false, json!(v).to_string()); }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+fn rect_of(m: &Value) -> Vec<f64> {
+    ["x", "y", "w", "h"].iter().filter_map(|k| m[k].as_f64()).collect()
+}
+
+/// An agent draws on the page: the marks follow their element, never touch the page, and go away in every way they should.
+async fn mark_checks(home: &Path, base: &str, a: &mut Agent, b: &mut Agent, c: &mut Checks) {
+    let p = match crate::native::find(home, &json!({"op": "hello", "v": 2, "role": "panel"}), None).await {
+        Ok(p) => p,
+        Err(e) => return c.check("marks: panel connects", false, e),
+    };
+    let mut me = Person { p, ask: home.join("data/panel/ask"), owners: home.join("data/panel/owners.json"), map: json!({"tabs": {}, "quests": {}, "cleared": {}}) };
+    me.forget();
+    me.write(json!({}));
+    let page = format!("{base}/marks");
+    async fn refs(ag: &mut Agent) -> impl Fn(&str) -> String {
+        let t = ag.tool("browser_read_page", json!({})).await.text;
+        move |n: &str| ref_of(&t, &format!("\"{n}\"")).unwrap_or_default()
+    }
+    async fn draw(ag: &mut Agent, marks: Value) -> Res { ag.tool("browser_mark", json!({"marks": marks})).await }
+    // An element's place in the top page, from the page itself.
+    async fn place(ag: &mut Agent, el: &str) -> Vec<f64> {
+        let v = ag.js(&format!("(() => {{ const r = ({el}).getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; }})()")).await;
+        v.as_array().into_iter().flatten().filter_map(Value::as_f64).collect()
+    }
+
+    b.tool("browser_navigate", json!({"url": page})).await;
+    let tab = active_tab(b).await.0;
+    let key = format!("browser-agent:t:selftest-b:{tab}");
+    me.op(json!({"op": "show", "group": "t:selftest-b"})).await;
+    let before = b.js("document.documentElement.outerHTML").await;
+    let r = refs(b).await;
+    let read = b.tool("browser_read_page", json!({})).await.text;
+    let bare = b.tool("browser_screenshot", json!({})).await.raw["content"][0]["data"].clone();
+
+    // Where they are, and what the reply says.
+    let res = draw(b, json!([{"shape": "box", "ref": r("Target")}, {"shape": "arrow", "ref": r("Target"), "text": "Press me"}, {"shape": "label", "x": 400, "y": 300, "text": "<b>note</b>"}, {"shape": "circle", "ref": r("Far")}])).await;
+    let (m, all) = me.marks(&tab, json!({})).await;
+    let left = m.first().and_then(|x| x["left"].as_f64()).unwrap_or(0.0);
+    c.check("[b] marks: drawn where the element is; the reply counts them and the ones out of view", res.ok && res.json() == json!({"marks": 4, "offscreen": 1}) && m.len() == 4 && near(&rect_of(&m[0]), &[200.0, 150.0, 120.0, 40.0]) && near(&rect_of(&m[1]), &rect_of(&m[0])) && near(&rect_of(&m[2])[..2], &[400.0, 300.0]) && m.iter().all(|x| x["on"] == true), format!("{} | {}", res.text, json!(m)));
+    c.check("marks: each stays 30 s", left > 25_000.0 && left <= 30_000.0, left);
+
+    // The page and the tools that read it know nothing of them; the shot has them.
+    let after = b.js("document.documentElement.outerHTML").await;
+    let read2 = b.tool("browser_read_page", json!({})).await.text;
+    let found = b.tool("browser_find", json!({"query": "note"})).await;
+    let text = b.tool("browser_get_page_text", json!({})).await.text;
+    let bare2 = b.tool("browser_screenshot", json!({})).await.raw["content"][0]["data"].clone();
+    let seen = b.js("[typeof (window.webkit && webkit.messageHandlers && webkit.messageHandlers.herdrMarks), typeof window.__herdr]").await;
+    c.check("[b] marks: not in the page, read_page, find, the page's text or the screenshot, and the page cannot see how they follow",
+        before == after && read == read2 && found.json() == json!([]) && !text.contains("note") && !text.contains("Press me") && bare == bare2 && bare.is_string() && seen == json!(["undefined", "undefined"]),
+        format!("dom {} read {} find {} shot {} | {seen}", before == after, read == read2, found.text, bare == bare2));
+    use base64::Engine as _;
+    let png = base64::engine::general_purpose::STANDARD.decode(all["shot"].as_str().unwrap_or("")).unwrap_or_default();
+    let s = png_size(&png).map(|x| x.0 as f64 / all["w"].as_f64().unwrap_or(1.0)).unwrap_or(0.0);
+    if let Some(px) = (s > 0.0).then(|| pixels(home, &png)).flatten() {
+        let at = |x: f64, y: f64| px((x * s) as usize, (y * s) as usize);
+        let close = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) < 40);
+        // The box runs 8 px outside the button, the label starts at its own x,y, and nothing is where it would be upside down.
+        let (line, label, free, flipped) = (at(260.0, 142.0), at(403.0, 304.0), at(260.0, 130.0), at(260.0, all["h"].as_f64().unwrap_or(0.0) - 142.0));
+        c.check("marks: the panel's shot shows them, the right way up", close(line, [0x1d, 0x7f, 0x57]) && close(label, [0x34, 0xc7, 0x8b]) && free == [255; 3] && flipped == [255; 3], format!("line {line:?} label {label:?} free {free:?} flipped {flipped:?}"));
+        if let Ok(to) = std::env::var("HERDR_SELFTEST_SHOT") { let _ = std::fs::write(to, &png); }
+    } else {
+        c.check("marks: the panel's shot is a picture", false, png.len());
+    }
+
+    // The person's pointer reaches the page through a mark. This agent has no terminal, so nothing pauses it.
+    let mut n = Agent::new(home, "n").await;
+    n.m.conn.terminal = None;
+    n.tool("browser_navigate", json!({"url": page})).await;
+    let ntab = active_tab(&mut n).await.0;
+    me.op(json!({"op": "show", "group": "n:selftest-n"})).await;
+    let rn = refs(&mut n).await;
+    let res = draw(&mut n, json!([{"shape": "box", "x": 210, "y": 155, "width": 100, "height": 30}, {"shape": "label", "x": 215, "y": 158, "text": "over the button"}, {"shape": "circle", "ref": rn("Target")}])).await;
+    let (_, all) = me.marks(&ntab, json!({"press": [250, 170]})).await;
+    let got = n.js_until("[seen.includes('click:target:true'), document.querySelector('#target').matches(':hover')]", &json!([true, true])).await;
+    let (m, _) = me.marks(&ntab, json!({})).await;
+    c.check("marks: a click and a hover on a mark reach the page under it, which keeps the keyboard; the mark stays", res.ok && all["hit"] == "web" && got == json!([true, true]) && m.len() == 3, format!("{} | {got} | hit {} | {}", res.text, all["hit"], json!(m)));
+    n.tool("browser_tabs", json!({"action": "close"})).await;
+    me.op(json!({"op": "show", "group": "t:selftest-b"})).await;
+
+    // Scrolling the page: the ones by ref follow, the one at x,y goes.
+    b.js("scrollTo(0, 70); 1").await;
+    let (ok, was) = me.marks_until(&tab, |m| m.len() == 3 && near(&rect_of(&m[0]), &[200.0, 80.0, 120.0, 40.0]) && near(&rect_of(&m[2])[1..2], &[1930.0])).await;
+    c.check("[b] marks: by ref they follow the page's scroll; at x,y they go", ok, was);
+    b.js("scrollTo(0, 0); 1").await;
+
+    // clear: true removes them, alone or before new ones.
+    let r1 = b.tool("browser_mark", json!({"clear": true})).await;
+    let (m1, _) = me.marks(&tab, json!({})).await;
+    draw(b, json!([{"shape": "box", "ref": r("Target")}])).await;
+    let r2 = b.tool("browser_mark", json!({"clear": true, "marks": [{"shape": "box", "ref": r("Row")}, {"shape": "box", "ref": r("Inner")}]})).await;
+    let (m2, _) = me.marks(&tab, json!({})).await;
+    let (row, fr) = (place(b, "document.querySelector('#row')").await, place(b, "document.querySelector('#fr')").await);
+    let inner = [fr[0] + 20.0, fr[1] + 80.0, 90.0, 30.0];
+    c.check("[b] marks: clear removes them, and draws the new ones after", r1.json()["marks"] == 0 && m1.is_empty() && r2.json()["marks"] == 2 && m2.len() == 2 && near(&rect_of(&m2[0]), &row) && near(&rect_of(&m2[1]), &inner), format!("{} | {} | {} | {row:?} {inner:?}", r1.text, r2.text, json!(m2)));
+
+    // A scroller inside the page and one inside a frame: they follow, hide while scrolled out of sight, and come back.
+    b.js("document.querySelector('#in').scrollTop = 30; document.querySelector('#fr').contentWindow.scrollTo(0, 25); 1").await;
+    let (ok, was) = me.marks_until(&tab, |m| m.len() == 2 && near(&rect_of(&m[0])[1..2], &[row[1] - 30.0]) && near(&rect_of(&m[1])[1..2], &[inner[1] - 25.0]) && m.iter().all(|x| x["on"] == true)).await;
+    b.js("document.querySelector('#in').scrollTop = 300; document.querySelector('#fr').contentWindow.scrollTo(0, 400); 1").await;
+    let (ok2, was2) = me.marks_until(&tab, |m| m.len() == 2 && m.iter().all(|x| x["on"] == false)).await;
+    b.js("document.querySelector('#in').scrollTop = 0; document.querySelector('#fr').contentWindow.scrollTo(0, 0); 1").await;
+    let (ok3, was3) = me.marks_until(&tab, |m| m.len() == 2 && m.iter().all(|x| x["on"] == true) && near(&rect_of(&m[0]), &row)).await;
+    c.check("[b] marks: they follow a scroller and a frame, and hide while the element is scrolled out of them", ok && ok2 && ok3, format!("{was} | {was2} | {was3}"));
+
+    // The element goes, with nothing scrolling: so does its mark. One hidden for a while keeps it.
+    b.js("document.querySelector('#row').style.display = 'none'; document.querySelector('#fr').remove(); 1").await;
+    let (ok, was) = me.marks_until(&tab, |m| m.len() == 1 && m[0]["on"] == false).await;
+    b.js("document.querySelector('#row').remove(); 1").await;
+    let (ok2, was2) = me.marks_until(&tab, |m| m.is_empty()).await;
+    let (_, all) = me.marks(&tab, json!({})).await;
+    c.check("[b] marks: one goes with its element or the element's frame; with the last one the layer goes too", ok && ok2 && all["layer"] == false, format!("{was} | {was2} | {}", all["layer"]));
+
+    // An x,y mark goes when a scroller under it moves, not when another one does.
+    b.tool("browser_navigate", json!({"url": page})).await;
+    draw(b, json!([{"shape": "box", "x": 620, "y": 130, "width": 50, "height": 50}, {"shape": "box", "x": 20, "y": 130, "width": 50, "height": 50}])).await;
+    b.js("document.querySelector('#in').scrollTop = 30; 1").await;
+    let (ok, was) = me.marks_until(&tab, |m| m.len() == 1 && near(&rect_of(&m[0])[..1], &[20.0])).await;
+    b.js("history.pushState(0, '', '?next'); 1").await;
+    let (ok2, was2) = me.marks_until(&tab, |m| m.is_empty()).await;
+    c.check("[b] marks: at x,y one goes when what is under it scrolls, or the address changes", ok && ok2, format!("{was} | {was2}"));
+
+    // Resize (a hidden tab takes the panel's size) and the mobile view's zoom.
+    let r = refs(b).await;
+    draw(b, json!([{"shape": "box", "ref": r("Edge")}, {"shape": "box", "ref": r("Target")}])).await;
+    let edge = "document.querySelector('#edge')";
+    let (wide, _) = me.marks(&tab, json!({})).await;
+    me.op(json!({"op": "show", "group": "user"})).await;
+    me.op(json!({"op": "rect", "x": 0, "y": 0, "w": 900, "h": 700, "vw": 900, "vh": 700})).await;
+    let e = place(b, edge).await;
+    let (ok, was) = me.marks_until(&tab, |m| m.len() == 2 && near(&rect_of(&m[0]), &e) && near(&rect_of(&m[1]), &[200.0, 150.0, 120.0, 40.0])).await;
+    c.check("[b] marks: they follow a resize", ok && wide.len() == 2 && near(&[rect_of(&wide[0])[0] - e[0]], &[380.0]), format!("{} | {e:?} | {was}", json!(wide)));
+    me.op(json!({"op": "rect", "x": 0, "y": 0, "w": 1280, "h": 800, "vw": 1280, "vh": 800})).await;
+    me.op(json!({"op": "hide"})).await;
+    me.op(json!({"op": "viewport", "id": tab, "width": 2000, "height": 1000, "fit": true})).await;
+    let z = 1248.0 / 2000.0;
+    let e: Vec<f64> = place(b, edge).await.iter().map(|v| v * z).collect();
+    let (ok, was) = me.marks_until(&tab, |m| m.len() == 2 && near(&rect_of(&m[0]), &e) && near(&rect_of(&m[1]), &[200.0 * z, 150.0 * z, 120.0 * z, 40.0 * z])).await;
+    c.check("[b] marks: they follow the zoom", ok, was);
+    me.op(json!({"op": "viewport", "id": tab, "off": true})).await;
+
+    // Refused whole: nothing of the call is drawn.
+    b.tool("browser_mark", json!({"clear": true})).await;
+    let long = draw(b, json!([{"shape": "box", "ref": r("Target")}, {"shape": "label", "ref": r("Target"), "text": "x".repeat(81)}])).await;
+    let off = draw(b, json!([{"shape": "box", "ref": r("Target")}, {"shape": "label", "x": 5000, "y": 10, "text": "x"}])).await;
+    let gone = draw(b, json!([{"shape": "box", "ref": r("Target")}, {"shape": "box", "ref": "e99999"}])).await;
+    let (none, _) = me.marks(&tab, json!({})).await;
+    let many: Vec<Value> = (0..19).map(|_| json!({"shape": "box", "ref": r("Target")})).collect();
+    let most = draw(b, json!(many)).await;
+    let over = draw(b, json!([{"shape": "box", "ref": r("Target")}, {"shape": "box", "ref": r("Edge")}])).await;
+    let (some, _) = me.marks(&tab, json!({})).await;
+    c.check("[b] marks: too long a text, a place off the page, a ref that is gone or more than 20 on the page draw nothing, and say so",
+        [&long, &off, &gone, &over].iter().all(|r| !r.ok && r.text.contains("Nothing was drawn")) && none.is_empty() && most.ok && over.text.contains("at most 20 marks") && some.len() == 19,
+        format!("{} | {} | {} | {} | {} | {}", long.text, off.text, gone.text, most.text, over.text, some.len()));
+
+    // Each way they all go. Clear marks, a new page, the 30 seconds, the agent's connection.
+    me.op(json!({"op": "clearMarks", "id": tab})).await;
+    let (m, _) = me.marks(&tab, json!({})).await;
+    c.check("[b] marks: Clear marks removes them", some.len() == 19 && m.is_empty(), json!(m));
+    let one = |t: &str| json!([{"shape": "box", "ref": r(t)}]);
+    draw(b, one("Target")).await;
+    b.tool("browser_navigate", json!({"url": page})).await;
+    let (m, _) = me.marks(&tab, json!({})).await;
+    c.check("[b] marks: a new page removes them", m.is_empty(), json!(m));
+    let r = refs(b).await;
+    let one = |t: &str| json!([{"shape": "box", "ref": r(t)}]);
+    draw(b, one("Target")).await;
+    let (m, _) = me.marks(&tab, json!({"secs": 1.0})).await;
+    draw(b, one("Edge")).await;
+    let (ok, was) = me.marks_until(&tab, |m| m.len() == 1 && near(&rect_of(&m[0])[1..2], &[500.0])).await;
+    c.check("[b] marks: each goes when its own time is over", m.len() == 1 && ok, format!("{} | {was}", json!(m)));
+    for (stays, what) in [(false, "one call's connection closing leaves them"), (true, "the agent's own connection closing removes them")] {
+        let hello = json!({"op": "hello", "v": 2, "role": "agent", "name": "selftest-raw", "group": "t:selftest-b", "terminal": "selftest-b", "stays": stays});
+        let raw = crate::native::find(home, &hello, None).await;
+        c.check("marks: a raw agent connects", raw.is_ok(), "");
+        drop(raw);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let (m, _) = me.marks(&tab, json!({})).await;
+        c.check(&format!("[b] marks: {what}"), m.is_empty() == stays, json!(m));
+    }
+
+    // Drawing is no try: the third click that changes nothing still pauses the tab, and the pause takes the marks away.
+    me.op(json!({"op": "show", "group": "t:selftest-b"})).await;
+    b.js("document.activeElement.blur(); 1").await;
+    let click = json!({"x": 30, "y": 700});
+    b.tool("browser_click", click.clone()).await;
+    b.js("1").await;
+    let mut out = vec![b.tool("browser_click", click.clone()).await];
+    out.push(draw(b, json!([{"shape": "box", "ref": r("Far")}, {"shape": "label", "x": 30, "y": 600, "text": "hm"}])).await);
+    out.push(b.tool("browser_click", click.clone()).await);
+    out.push(draw(b, one("Target")).await);
+    let y = b.tool("browser_get_page_text", json!({})).await.ok;
+    let (m, _) = me.marks(&tab, json!({})).await;
+    let last = b.tool("browser_click", click).await;
+    let (m2, _) = me.marks(&tab, json!({})).await;
+    let r4 = draw(b, one("Target")).await;
+    c.check("[b] marks: drawing neither counts nor resets the stuck rule, and a stuck tab loses its marks", y && out.iter().all(|r| r.ok) && m.len() == 3 && last.text.contains(STUCK_NOW) && m2.is_empty() && !r4.ok && r4.text.contains(STUCK), format!("{:?} | {} | {} | {}", out.iter().map(|r| &r.text).collect::<Vec<_>>(), last.text, json!(m2), r4.text));
+    me.record(&key);
+    me.go_on(&key);
+
+    // The person steps in: the marks go at once, and a paused agent draws nothing.
+    let r1 = draw(b, one("Target")).await;
+    b.tool("browser_read_page", json!({})).await;
+    let r2 = draw(b, one("Target")).await;
+    me.click().await;
+    let (m, _) = me.marks(&tab, json!({})).await;
+    let r3 = draw(b, one("Target")).await;
+    let (m2, _) = me.marks(&tab, json!({})).await;
+    c.check("[b] marks: the person steps in: they go, and a paused agent cannot draw", !r1.ok && r1.text.contains(READ_AGAIN) && r2.ok && m.is_empty() && !r3.ok && r3.text.contains(PAUSED) && m2.is_empty(), format!("{} | {} | {} | {}", r1.text, r2.text, json!(m), r3.text));
+    me.go_on(&key);
+    b.tool("browser_read_page", json!({})).await;
+
+    // The person's tab, driven by a: gone on Take back and when drives go off; herdr-web refuses a drive the map does not list.
+    let id = "browser:6";
+    me.op(json!({"op": "show", "group": "user"})).await;
+    me.op(json!({"op": "tab", "id": id, "group": "user", "url": page})).await;
+    let _ = user_url_until(&mut me.p, id, |u| u.contains("/marks")).await;
+    let quest = |allow: bool| json!({"selftest-q": {"allow": allow, "taken": {}}});
+    for (what, tabs, quests) in [("Take back", json!({}), quest(true)), ("turning drives off", Value::Null, quest(false))] {
+        me.map["tabs"] = json!({id: {"kind": "browser", "driver": "selftest-a", "mode": "driving-yours", "quest": "selftest-q"}});
+        me.map["quests"] = quest(true);
+        me.write(json!({}));
+        a.js_until("[location.pathname, document.readyState]", &json!(["/marks", "complete"])).await;
+        let r = refs(a).await;
+        let r1 = draw(a, json!([{"shape": "arrow", "ref": r("Target"), "text": "Here"}])).await;
+        let (m, _) = me.marks(id, json!({})).await;
+        if !tabs.is_null() { me.map["tabs"] = tabs; }
+        me.map["quests"] = quests;
+        me.write(json!({}));
+        let (ok, was) = me.marks_until(id, |m| m.is_empty()).await;
+        c.check(&format!("[a] marks: in the person's tab it drives; {what} removes them"), r1.ok && m.len() == 1 && ok, format!("{} | {} | {was}", r1.text, json!(m)));
+    }
+    let hello = json!({"op": "hello", "v": 2, "role": "agent", "name": "selftest-raw", "group": "t:selftest-a", "terminal": "selftest-a"});
+    if let Ok(mut raw) = crate::native::find(home, &hello, None).await {
+        let _ = raw.send(&json!({"op": "req", "id": 1, "tool": "mark", "args": {"drive": id, "marks": [{"shape": "label", "x": 5, "y": 5, "text": "no"}]}})).await;
+        let mut res = Value::Null;
+        while let Ok(Ok(m)) = tokio::time::timeout(Duration::from_secs(4), raw.next()).await {
+            if m["ev"] == "res" { res = m; break; }
+        }
+        let (m, _) = me.marks(id, json!({})).await;
+        c.check("marks: herdr-web refuses to draw in a drive the map does not list", res["ok"] == false && res["error"].as_str().unwrap_or("").contains("lists no drive") && m.is_empty(), res);
+    }
+    me.map = json!({"tabs": {}, "quests": {}, "cleared": {}});
+    me.write(json!({}));
+    a.tool("browser_tabs", json!({})).await;
+    me.op(json!({"op": "close", "id": id})).await;
+    me.op(json!({"op": "hide"})).await;
 }
 
 /// The person steps in: a click or a key in a tab an agent uses pauses it there until Continue. The person's input comes

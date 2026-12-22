@@ -4,7 +4,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
-import { exec, appHome, checking, notify, nextCommand, theme, settings, spaces, panes, shared, setShared, openOverlay, layout, window, run, focused } from "herdr";
+import { exec, appHome, checking, notify, nextCommand, theme, settings, spaces, panes, shared, setShared, openOverlay, layout, window, run, focused, terminals } from "herdr";
 import { devlog } from "./devlog.js";
 const log = devlog("browser");
 const LOADED = new Date().toISOString(); // module code runs once per source version: a new value means a reload
@@ -28,6 +28,8 @@ const KEYS_ID = JSON.stringify(BINDINGS); // part of the signature: a hot reload
 // Herdr can apply a keys.json change up to ~10 s late (its poll fallback when a file event is missed), and
 // that apply clears our bindings again: keep rebinding this long after the file changes.
 const KEYS_SETTLE = 12000;
+const MARKS = "panel.marks"; // {pause key: true} while an agent's marks are on that tab; every panel writes its own keys
+const CLEAR_MARKS = "panel.clearMarks"; // {tab: pause key, at}: the person pressed Clear marks in the bar
 const OPEN = "herdr-browser.open"; // {url, at}: a localhost link from a terminal (see link.js)
 
 const findNode = (n, id) => (n?.id === id ? n : (n?.children ?? []).map((c) => findNode(c, id)).find(Boolean));
@@ -138,6 +140,7 @@ export default class Browser extends View {
     } catch {}
     this.stopped = true; // no helper until this copy is drawn: a reload or a restart can come with the panel closed
     this.closedSeen = shared(CLOSED); // an earlier close is not news
+    this.clearedAt = shared(CLEAR_MARKS)?.at ?? 0;
     this.bindKeys(undefined, cx);
     if (checking()) return;
     log("init", { loaded: LOADED });
@@ -410,6 +413,7 @@ export default class Browser extends View {
       const ids = new Set(this.groups.flatMap((g) => (g.tabs ?? []).map((t) => t.id)));
       for (const id of this.live.keys()) if (!ids.has(id)) this.live.delete(id);
       this.publishTabs();
+      this.syncMarks();
       this.syncPanelTabs(cx);
     } else if (m.ev === "tab") {
       if (typeof m.id !== "string") return;
@@ -533,6 +537,29 @@ export default class Browser extends View {
     }
   }
 
+  // The marks agents drew (browser_mark): tells the bar which tabs have some, and passes its Clear marks on.
+  syncMarks() {
+    const c = shared(CLEAR_MARKS), own = {};
+    const press = c?.at > this.clearedAt ? c.tab : null;
+    if (press) this.clearedAt = c.at;
+    if (!this.nsock || !Array.isArray(this.groups)) return;
+    const all = this.groups.some((g) => g.tabs?.some((t) => t.marks)) ? terminals() : [];
+    for (const g of this.groups) {
+      const ended = g.owner !== "user" && g.terminal && all.length > 0 && !all.some((t) => t.address === g.terminal && t.state !== "finished");
+      for (const tab of g.tabs ?? []) {
+        const key = g.owner === "user" ? tab.id : `browser-agent:${g.id}:${tab.id}`;
+        if (key === press || (ended && tab.marks)) this.nraw({ op: "clearMarks", id: tab.id });
+        if (tab.marks) own[key] = true;
+      }
+    }
+    this.publishMarks(own);
+  }
+  publishMarks(own) {
+    const was = shared(MARKS) ?? {};
+    const next = { ...Object.fromEntries(Object.entries(was).filter(([k]) => !k.startsWith("browser"))), ...own };
+    if (Object.keys(next).sort().join() !== Object.keys(was).sort().join()) setShared(MARKS, next);
+  }
+
   // Its helper is gone. An agent may start the next one while this panel is hidden: the old id would make panel-header drop
   // that one's pauses unanswered. Not known is fine: it takes them, and ends none.
   forgetHelper() {
@@ -540,6 +567,7 @@ export default class Browser extends View {
     if (!helper || helper !== this.helper) return; // another copy is connected to the next one
     this.lastPublishedTabs = "";
     setShared("browser.tabs", rest);
+    this.publishMarks({});
   }
 
   // Keeps herdr-web synchronized with the single tab selected in panel-header ("panel.active").
@@ -704,6 +732,7 @@ export default class Browser extends View {
     if (!this.nsock) { this.rendered = false; return; }
     const bg = theme().background; // before opening tabs: an empty tab and the window show this until a page paints
     if (bg && bg !== this.sentBg && this.nsock === this.themeSock) { this.sentBg = bg; this.nraw({ op: "theme", bg }); }
+    this.syncMarks();
     this.syncPanelTabs(cx);
     this.openRequested();
     this.watchOverlays(cx);
@@ -812,6 +841,7 @@ export default class Browser extends View {
   renderReal(cx) {
     const t = theme(), s = this.state;
     this.publishTabs();
+    this.syncMarks();
     this.syncPanelTabs(cx);
     const btn = (id, icon, enabled, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6)
       .text_color(t.dim).when(!enabled, (el) => el.opacity(0.4))
