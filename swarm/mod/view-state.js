@@ -148,7 +148,7 @@ export function modelLabel(model) {
 
 /** Any done / VERIFIED post by this member. */
 export function hasDonePost(posts, name) {
-  return (Array.isArray(posts) ? posts : []).some((p) => p?.from === name && (p.kind === "done" || /^\s*VERIFIED\b/.test(p.text || "") || saysDone(p, name)));
+  return (Array.isArray(posts) ? posts : []).some((p) => p?.from === name && (p.kind === "done" || p.verdict?.result === "VERIFIED" || /^\s*VERIFIED\b/.test(p.text || "") || saysDone(p, name)));
 }
 
 /**
@@ -159,6 +159,17 @@ function saysDone(p, name) {
   if (p.kind && p.kind !== "message") return false;
   const who = String(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`^\\s*(@[\\w-]+\\s+)*(${who}\\s+)?(step\\s*\\d+\\s*(\\([^)]*\\)\\s*)?)?(done|finished)\\b`, "i").test(p.text || "");
+}
+
+const isTester = (m) => /^(verifier|tester|reviewer|judge)\b/i.test(String(m?.role || "").trim());
+/** A test result: `verdict` on the post (lib/verdicts.mjs), else how the text opens, as older posts have only that. */
+const resultOf = (p) => p.verdict?.result
+  ?? /^(?:[\s*_`>#]|@[a-z0-9-]+[:,]?)*(NOT VERIFIED|VERIFIED|INCONCLUSIVE)\b/i.exec(String(p.text || "").slice(0, 400))?.[1].toUpperCase() ?? null;
+/** A tester whose last word on some step was no pass: whatever else they posted, their step is not finished. A review without a result is a pass. */
+function notPassed(posts, name, m) {
+  const last = new Map();
+  if (isTester(m)) for (const p of posts) if (p?.from === name && (resultOf(p) || p.kind === "review")) last.set(p.verdict?.step ?? "", resultOf(p) ?? "VERIFIED");
+  return [...last.values()].some((result) => result !== "VERIFIED");
 }
 
 /** A worker whose latest post is kind "done" and who is idle again has finished: the Hearth, not the desk. */
@@ -211,14 +222,10 @@ function hallNodesOf(selected, nodes) {
 }
 
 /** One line for the hall bar: what is happening now, else what comes next. A crashed agent is never the one at work, or next. */
-function nowLine(selected, hallNodes, ended) {
+function nowLine({ steps, totalCount }, hallNodes, ended) {
   if (ended) return "Quest ended";
-  const crashed = new Set(hallNodes.filter((n) => n.trouble === "crashed").map((n) => n.name));
-  // Its last known state can still say "working": here it waits.
-  const members = Object.fromEntries(Object.entries(selected.members || {}).map(([name, m]) => [name, crashed.has(name) ? { ...m, status: "waiting", live: undefined } : m]));
-  const { steps, totalCount } = deriveProgress({ ...selected, members }, hallNodes.filter((n) => !n.isCoordinator));
-  const first = (test) => steps.find((s) => s.status !== "done" && test(s))?.title, died = (s) => crashed.has(s.owner);
-  const lines = [["Now", first((s) => s.status === "working" && !died(s))], ["Crashed", first(died)], ["Stuck", first((s) => s.status === "blocked")], ["Next", first((s) => s.status === "pending")]];
+  const crashed = new Set(hallNodes.filter((n) => n.trouble === "crashed").map((n) => n.name)), first = (status, test = () => true) => steps.find((s) => s.status === status && test(s))?.title;
+  const lines = [["Now", first("working")], ["Crashed", first("blocked", (s) => crashed.has(s.owner))], ["Stuck", first("blocked")], ["Next", first("pending")]];
   const hit = lines.find(([, title]) => title);
   return hit ? `${hit[0]}: ${hit[1]}` : totalCount ? "All steps done" : "Spawn workers or post a plan";
 }
@@ -375,8 +382,10 @@ export function deriveProgress(selected, workerNodes = []) {
   const posts = Array.isArray(selected?.posts) ? selected.posts : [];
   // A reviewer or verifier reports with kind "review" and never posts "done": once idle after a review, its step is finished.
   const reviewedAndIdle = (member, name) => Boolean(member) && /^(reviewer|verifier)$/i.test(String(member.role || "")) && member.status !== "working"
-    && posts.some((p) => p?.from === name && p.kind === "review");
-  const finished = (name) => hasDonePost(posts, name) || Boolean(proofOf(posts, name)?.merged);
+    && posts.some((p) => p?.from === name && p.kind === "review") && !notPassed(posts, name, member);
+  const members = selected?.members && typeof selected.members === "object" ? selected.members : {};
+  const finished = (name) => !notPassed(posts, name, members[name]) && (hasDonePost(posts, name) || Boolean(proofOf(posts, name)?.merged));
+  const cantGoOn = (name) => Boolean(members[name] && troubleOf(selected, name, members[name]));
   let steps;
   let extra;
   const planSteps = Array.isArray(selected?.planSteps) ? selected.planSteps : [];
@@ -397,6 +406,7 @@ export function deriveProgress(selected, workerNodes = []) {
         else if (finished(ownerName)) status = "done";
         else if (reviewedAndIdle(member, ownerName)) { status = "done"; via = "review"; }
       }
+      if (status !== "done" && cantGoOn(ownerName)) status = "blocked";
       return {
         id: t.id || `step-${i}`,
         title: t.title || t.name || t.goal || `Step ${i + 1}`,
@@ -410,11 +420,11 @@ export function deriveProgress(selected, workerNodes = []) {
       id: `worker-${w.name}`,
       title: `${w.displayName} (${w.role})`,
       owner: w.name,
-      status: w.status === "rate_limited" || w.status === "blocked"
+      status: w.status === "rate_limited" || w.status === "blocked" || cantGoOn(w.name)
         ? "blocked"
         : w.status === "working"
           ? "working"
-          : finished(w.name) || w.status === "done"
+          : finished(w.name) || (w.status === "done" && !notPassed(posts, w.name, w))
             ? "done"
             : "pending",
     }));
@@ -429,7 +439,8 @@ export function deriveProgress(selected, workerNodes = []) {
 
 /**
  * The plan file's steps (`selected.planSteps`, each with the workers doing it), their status from those workers' raw
- * member records: blocked while one is blocked, working while one works, done once one posted done or merged proof
+ * member records: blocked while one is blocked, working while one works, done once one posted done or merged proof.
+ * One that crashed or is stuck blocks its step too, unless a colleague works on it, or finished it while this one waited
  * (`via: "review"` when only a reviewer's review posts finish it). Workers with no step are `extra` (fix work), not steps.
  */
 function planStepProgress(selected, planSteps) {
@@ -439,24 +450,28 @@ function planStepProgress(selected, planSteps) {
     const m = members[name];
     if (!m) return null;
     const live = isGone(m) ? "gone" : normalizeStatus(m);
-    const done = hasDonePost(posts, name) || Boolean(proofOf(posts, name)?.merged);
-    const reviewed = !done && /^(reviewer|verifier)$/i.test(String(m.role || "")) && live !== "working" && posts.some((p) => p?.from === name && p.kind === "review");
+    const open = notPassed(posts, name, m), trouble = Boolean(troubleOf(selected, name, m));
+    const done = !open && (hasDonePost(posts, name) || Boolean(proofOf(posts, name)?.merged));
+    const reviewed = !done && !open && /^(reviewer|verifier)$/i.test(String(m.role || "")) && live !== "working" && posts.some((p) => p?.from === name && p.kind === "review");
     return {
       blocked: live === "blocked" || live === "rate_limited",
       working: live === "working" && !done,
       done: done || reviewed,
       viaReview: reviewed,
+      trouble: trouble && !reviewed,
     };
   };
   const steps = planSteps.map((s, i) => {
     const workers = Array.isArray(s.workers) ? s.workers : [];
-    const states = workers.map(stateOf).filter(Boolean);
+    const names = workers.filter((w) => members[w]), states = names.map(stateOf);
     const status = states.some((x) => x.blocked) ? "blocked"
-      : states.some((x) => x.working) ? "working"
-        : states.some((x) => x.done) ? "done"
-          : "pending";
+      : states.some((x) => x.working && !x.trouble) ? "working"
+        : states.some((x) => x.working) ? "blocked" // it died at work
+          : states.some((x) => x.done) ? "done"
+            : states.some((x) => x.trouble) ? "blocked"
+              : "pending";
     const via = status === "done" && states.filter((x) => x.done).every((x) => x.viaReview) ? "review" : null;
-    const owner = workers.find((w, j) => states[j]?.working) || workers[workers.length - 1] || null;
+    const owner = names.find((w, j) => states[j].working && !states[j].trouble) || (status === "blocked" && names.find((w, j) => states[j].trouble)) || workers[workers.length - 1] || null;
     return { id: `step-${s.id ?? i + 1}`, title: s.title || `Step ${s.id ?? i + 1}`, owner, status, ...(via ? { via } : {}) };
   });
   const inStep = new Set(planSteps.flatMap((s) => (Array.isArray(s.workers) ? s.workers : [])));
@@ -760,7 +775,7 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
     smallJob: Boolean(selected.plan?.smallJob),
     ...bays,
     hallNodes,
-    now: nowLine(selected, hallNodes, questEnded(selected.members)),
+    now: nowLine(progress, hallNodes, questEnded(selected.members)),
     progress,
     wires,
     posts,

@@ -1,8 +1,8 @@
 // Who can't go on, and why: "stuck" waits for the team, "crashed" is a chat that closed by itself. Both from real signals,
-// and only the Hall reads them: every other list shows what it did before.
+// for the Hall and for the steps (the line at the top, the PLAN list, the quest pill). The lists of agents do not change.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildStudioViewState } from "../mod/view-state.js";
+import { assignBays, buildStudioViewState, questSummary } from "../mod/view-state.js";
 import { assignRooms, newHallMemo } from "../mod/hall.js";
 
 const NOW = 10_000_000;
@@ -81,7 +81,62 @@ test("the line at the top never names a crashed agent as working, or as next", (
   assert.equal(line({ a: member() }), "Next: @other (builder)");
   assert.equal(line({}, steps(["Build it", "other"]), [{ from: "other", kind: "done" }]), "All steps done");
   assert.equal(line({ a: { ...died, status: "killed" }, other: member({ status: "killed" }) }), "Quest ended");
-  assert.equal(view({ a: died }).progress.steps.find((x) => x.owner === "a").status, "working", "the plan's own list is left as it is");
+});
+
+test("a step whose agent crashed or is stuck needs attention in the PLAN list and the quest pill: never in progress, never next", () => {
+  const died = member({ status: "working", live: live(null, "finished", "exited") }), busy = member({ terminal: "t3", status: "working", live: live("working") });
+  const steps = (...list) => ({ selected: { planSteps: list.map(([title, ...workers], i) => ({ id: i + 1, title, workers })) } });
+  // [the PLAN list, the pill, the line at the top] for one quest
+  const all = (members, posts, more = {}) => {
+    const st = view(members, posts, more), selected = { swarmId: "q", plan: { title: "Q", stage: "forge", ...more.plan }, members: { other: member({ terminal: "t2" }), ...members }, posts: posts.map((p) => ({ text: "Hi", kind: "message", ...p })), ...more.selected };
+    const pill = questSummary(selected, assignBays(selected).workers, []);
+    assert.deepEqual(pill.steps.map((x) => x.status), st.progress.steps.map((x) => x.status), "both say the same");
+    return [st.progress.steps.map((x) => x.status).join(" "), st.now];
+  };
+  const blocked = { from: "a", kind: "blocked", text: "Which folder?" }, one = steps(["Build it", "a"], ["Check it", "other"]);
+  const task = (status) => ({ plan: { tasks: [{ title: "Build it", owner: "a", ...(status ? { status } : {}) }] } });
+  for (const m of [died, { ...died, status: "waiting" }]) {
+    assert.deepEqual(all({ a: m }, [], one), ["blocked pending", "Crashed: Build it"]);
+    assert.deepEqual(all({ a: m }, [], task()), ["blocked", "Crashed: Build it"]);
+    assert.deepEqual(all({ a: m }, []), ["pending blocked", "Crashed: @a (builder)"], "no plan: a line for each agent");
+  }
+  for (const word of ["working", "pending"]) assert.deepEqual(all({ a: died }, [], task(word)), ["blocked", "Crashed: Build it"], `the plan itself says ${word}`);
+  assert.deepEqual(all({ a: died }, [], task("done")), ["done", "All steps done"]);
+  assert.deepEqual(all({ a: member() }, [blocked], one), ["blocked pending", "Stuck: Build it"]);
+  assert.deepEqual(all({ a: member() }, [blocked], task()), ["blocked", "Stuck: Build it"]);
+  assert.deepEqual(all({ a: member() }, [blocked]), ["pending blocked", "Stuck: @a (builder)"]);
+  // Somebody else on the same step: at work, or done after taking over from one that waited.
+  assert.deepEqual(all({ a: died, b: busy }, [], steps(["Build it", "a", "b"])), ["working", "Now: Build it"]);
+  assert.deepEqual(all({ a: { ...died, status: "waiting" }, b: member({ terminal: "t3" }) }, [{ from: "b", kind: "done" }], steps(["Build it", "a", "b"])), ["done", "All steps done"]);
+  assert.deepEqual(all({ a: died, b: member({ terminal: "t3" }) }, [{ from: "b", kind: "done" }], steps(["Build it", "a", "b"])), ["blocked", "Crashed: Build it"], "it died at work: that part is not done");
+  // Finished first, closed later: done.
+  assert.deepEqual(all({ a: died }, [{ from: "a", kind: "done" }], one), ["done pending", "Next: Check it"]);
+});
+
+test("a tester's result that is no pass never finishes a step; a clean review still does", () => {
+  const plans = [{ plan: { tasks: [{ title: "Check", owner: "qa" }] } }, { selected: { planSteps: [{ id: 1, title: "Check", workers: ["qa"] }] } }, {}];
+  const step = (posts, role = "verifier") => {
+    const out = plans.map((more) => view({ qa: member({ role }) }, posts.map((p) => ({ from: "qa", kind: "review", ...p })), more).progress.steps.find((x) => x.owner === "qa").status);
+    assert.equal(new Set(out.slice(0, 2)).size, 1, `${JSON.stringify(posts)}: ${out}`);
+    return out[0] === "done" || out[2] === "done" ? "done" : "open";
+  };
+  const said = (result, stepId = "1", text = "See the log") => ({ text, verdict: { result, commit: "abc1234", step: stepId, repo: null } });
+  for (const role of ["verifier", "reviewer", "tester"]) {
+    for (const p of [said("NOT VERIFIED"), said("INCONCLUSIVE"), { text: "NOT VERIFIED abc1234 step 4\nTwo findings" }, { text: "@coordinator **Not verified**: it crashes" }, { text: "INCONCLUSIVE, the Mac was too busy" }]) {
+      assert.equal(step([p], role), "open", `${role}: ${JSON.stringify(p)}`);
+      assert.equal(step([{ ...p, kind: "done" }], role), "open", "also as a done post, as they were sent before");
+    }
+    assert.equal(step([said("VERIFIED")], role), "done");
+    assert.equal(step([{ text: "VERIFIED abc1234 step 4" }], role), "done");
+  }
+  for (const text of ["ok-to-merge", "Looks good. It is not verified on Windows, which the plan leaves out.", "1. MUST-FIX x"]) assert.equal(step([{ text }]), "done", `a review without a result, as before: ${text}`);
+  // The last word on each step counts.
+  assert.equal(step([said("NOT VERIFIED"), said("VERIFIED")]), "done", "fixed and tested again");
+  assert.equal(step([said("VERIFIED"), said("NOT VERIFIED")]), "open", "it broke later");
+  assert.equal(step([{ text: "NOT VERIFIED: two findings" }, { text: "Both are fixed, ok-to-merge" }], "reviewer"), "done");
+  assert.equal(step([said("NOT VERIFIED", "3"), said("VERIFIED", "4")]), "open", "another step's pass does not cover it");
+  // Only testers give results: a builder's done post is one, whatever it starts with.
+  assert.equal(step([{ kind: "done", text: "Not verified on Windows, the rest works" }], "builder"), "done");
 });
 
 test("earlierDone: an old done report of any member, for the Hall alone; it finishes no step and hides no running work", () => {

@@ -1037,7 +1037,7 @@ test("plan progress: a message that opens '@coordinator <name> done' finishes th
     { seq: 3, from: "c", kind: "blocked", text: "@coordinator c done? need a decision", ts: 3 },
   ];
   const sel = { plan: { tasks: [{ title: "A", owner: "a" }, { title: "B", owner: "b" }, { title: "C", owner: "c" }] }, members, posts };
-  assert.deepEqual(deriveProgress(sel, assignBays(sel).workers).steps.map((s) => s.status), ["done", "pending", "pending"]);
+  assert.deepEqual(deriveProgress(sel, assignBays(sel).workers).steps.map((s) => s.status), ["done", "pending", "blocked"], "a last word of kind blocked needs attention");
 });
 
 test("proof link parses PR URL and head sha; codex null model shows default", () => {
