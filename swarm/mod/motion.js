@@ -21,6 +21,8 @@ export const STAND_FRAME = 1;
 export const SITTING_OFFSET_PX = 6;
 export const CHAR_ZY_OFFSET = 0.5;
 export const ERRAND_TALK_SEC = 2.6;
+/** A visitor whose receiver is still away waits this long on arrival, then says it anyway, so nobody waits for ever. */
+export const ERRAND_WAIT_SEC = 20;
 
 export { TILE };
 export const tileCenter = (col, row) => ({ x: col * TILE + TILE / 2, y: row * TILE + TILE / 2 });
@@ -77,10 +79,39 @@ function stepAlongPath(a, dt) {
   return false;
 }
 
-function finishErrand(a, actors) {
-  const l = a.errand?.listener && actors.get(a.errand.listener);
-  if (l) l.faceTarget = null;
-  a.errand = null;
+/** Where an actor belongs (its latest placement, kept by stepActors) and whether it is away from there. */
+const seatOf = (a) => a.goal || a;
+const isAway = (a) => Boolean(a.street || a.errand || a.card !== seatOf(a).card || a.col !== seatOf(a).col || a.row !== seatOf(a).row);
+const tileKey = (s) => `${s.card}:${s.col},${s.row}`;
+
+/** A tile from which `a` can talk to `listener` at its place, not taken by another visitor or bystander. */
+function visitSpot(actors, a, listener) {
+  const seat = seatOf(listener);
+  const taken = new Set();
+  for (const x of actors.values()) {
+    if (x === a) continue;
+    if (x.errand) taken.add(tileKey(x.errand.spot)); else taken.add(tileKey(seatOf(x)));
+  }
+  return talkSpot(seat.card, seat, taken) || talkSpot(seat.card, seat);
+}
+
+/** Points the errand at the next receiver that is in the hall. False when there is none left. */
+function nextStop(actors, a, errand) {
+  while (errand.rest.length) {
+    const name = errand.rest.shift();
+    const l = actors.get(name);
+    const spot = l && l !== a && seatOf(l).card && visitSpot(actors, a, l);
+    if (!spot) continue;
+    Object.assign(errand, { phase: "go", spot, seat: tileKey(seatOf(l)), listener: name, label: `@${name}`, timer: 0, waited: 0 });
+    return true;
+  }
+  return false;
+}
+
+/** Puts an actor straight back on its placement: its errand's way there is gone. */
+function goHome(a, p) {
+  a.errand = null; a.street = null; a.path = []; a.card = p.card; a.col = p.col; a.row = p.row; snap(a);
+  a.state = stateFor(p.mode); a.frame = 0; a.dir = p.dir || a.dir;
 }
 
 /** One frame for one actor. `p` is its placement, `layout` the hall layout (for streets). */
@@ -88,6 +119,22 @@ export function updateActor(a, p, dt, layout, actors = new Map()) {
   a.frameTimer += dt;
   if (a.faceTimer > 0) a.faceTimer -= dt;
   if (a.say && (a.say.timer -= dt) <= 0) a.say = null;
+  const e = a.errand;
+  // A room on the way went away (a quest ended it, or the saved hall replaced it): be at the placement, never freeze.
+  // While the placement's own room is not laid out yet, wait.
+  const gone = (card) => Boolean(card && layout?.cards && !layout.cards[card]);
+  if (!gone(p.card) && (gone(a.card) || gone(a.street?.from) || gone(a.street?.to) || (e && e.phase !== "back" && gone(e.spot.card)))) { goHome(a, p); return; }
+  if (e) {
+    // The receiver left the hall: turn back. It moved to another place: go there instead.
+    if (e.listener && e.phase === "go") {
+      const l = actors.get(e.listener);
+      if (!l) { if (!nextStop(actors, a, e)) e.phase = "back"; }
+      else if (tileKey(seatOf(l)) !== e.seat) {
+        const spot = visitSpot(actors, a, l);
+        if (spot) { e.spot = spot; e.seat = tileKey(seatOf(l)); }
+      }
+    }
+  }
   const g = goalOf(a, p);
 
   if (a.street) {
@@ -143,9 +190,15 @@ export function updateActor(a, p, dt, layout, actors = new Map()) {
   }
   // On the goal tile.
   if (a.errand) {
-    if (a.errand.phase === "go") { a.errand.phase = "talk"; a.errand.timer = ERRAND_TALK_SEC; }
-    else if (a.errand.phase === "talk") { a.errand.timer -= dt; if (a.errand.timer <= 0) a.errand.phase = "back"; }
-    else finishErrand(a, actors);
+    const l = a.errand.listener && actors.get(a.errand.listener);
+    if (a.errand.phase === "go") {
+      // The receiver is still away: stand at their place and wait for them.
+      if (l && isAway(l) && a.errand.waited < ERRAND_WAIT_SEC) a.errand.waited += dt;
+      else { a.errand.phase = "talk"; a.errand.timer = ERRAND_TALK_SEC; }
+    } else if (a.errand.phase === "talk") {
+      a.errand.timer -= dt;
+      if (a.errand.timer <= 0 && !nextStop(actors, a, a.errand)) a.errand.phase = "back";
+    } else a.errand = null;
   }
   const st = a.errand ? "idle" : stateFor(g.mode);
   if (a.state !== st) { a.state = st; a.frame = 0; a.frameTimer = 0; }
@@ -154,11 +207,11 @@ export function updateActor(a, p, dt, layout, actors = new Map()) {
 }
 
 /** The free tile next to a seat in its card from which to talk to whoever sits there: nearest, in front preferred. */
-export function talkSpot(card, seat) {
+export function talkSpot(card, seat, taken = null) {
   let best = null;
   for (let r = seat.row - 3; r <= seat.row + 3; r++) {
     for (let c = seat.col - 3; c <= seat.col + 3; c++) {
-      if (!isWalkable(card, c, r)) continue;
+      if (!isWalkable(card, c, r) || taken?.has(`${card}:${c},${r}`)) continue;
       const d = Math.abs(c - seat.col) + Math.abs(r - seat.row);
       if (d === 0) continue;
       const score = d * 10 + (r < seat.row ? 4 : 0) + Math.abs(c - seat.col);
@@ -170,30 +223,29 @@ export function talkSpot(card, seat) {
 }
 
 /**
- * `from` posted to `to` ("all" for a broadcast): the author walks over (through the streets when the other agent
- * is in another room), says it, and walks back. A broadcast from the coordinator goes to the door of the busiest
- * other room; from anyone else, to the coordinator. Returns true when an errand started.
+ * `from` posted to `to` (a name, a list of names, or "all"): the author walks over (through the hallways when the other
+ * agent is in another room), says it, and walks back. Several receivers are visited in turn on one walk. The walk aims at
+ * the receiver's place, also while they are away from it. A broadcast from the coordinator goes to the door of the
+ * busiest other room; from anyone else, to the coordinator. Returns true when an errand started.
  */
 export function startErrand(actors, from, to, text = "") {
   const a = actors.get(from);
   if (!a || a.errand || a.street || a.say) return false;
-  let listener = null;
-  let spot = null;
-  if (to === "all" && from === "coordinator") {
+  const names = [to].flat();
+  if (names.includes("all") && from === "coordinator") {
     const count = new Map();
     for (const x of actors.values()) if (x !== a && x.card && x.card !== a.card) count.set(x.card, (count.get(x.card) || 0) + 1);
     const card = [...count.entries()].sort((p, q) => q[1] - p[1])[0]?.[0];
     const enter = card && slotOf(card, "enter");
     if (!enter) return false;
-    spot = { card, col: enter.col, row: enter.row, dir: "u", mode: "stand" };
-  } else {
-    listener = actors.get(to === "all" ? "coordinator" : to);
-    if (!listener || listener === a || !listener.card || listener.street) return false;
-    spot = talkSpot(listener.card, listener);
-    if (!spot) return false;
+    const spot = { card, col: enter.col, row: enter.row, dir: "u", mode: "stand" };
+    a.errand = { phase: "go", to: "all", label: "@all", text, spot, timer: 0, waited: 0, listener: null, rest: [] };
+    return true;
   }
-  a.errand = { phase: "go", to, label: to === "all" ? "@all" : `@${to}`, text, spot, timer: 0, listener: listener?.name ?? null };
-  if (listener && !listener.errand) listener.faceTarget = { dir: dirBetween(listener.col, listener.row, spot.col, spot.row) };
+  const errand = { to, text, rest: names.includes("all") ? ["coordinator"] : [...names] };
+  if (!nextStop(actors, a, errand)) return false;
+  if (names.includes("all")) errand.label = "@all";
+  a.errand = errand;
   return true;
 }
 
@@ -201,14 +253,21 @@ export function startErrand(actors, from, to, text = "") {
 export function sayAtDesk(actors, from, to, text = "") {
   const a = actors.get(from);
   if (!a || a.errand || a.say) return false;
-  a.say = { label: to === "all" ? "@all" : `@${to}`, text, timer: ERRAND_TALK_SEC };
+  a.say = { label: [to].flat().map((name) => `@${name}`).join(" "), text, timer: ERRAND_TALK_SEC };
   return true;
 }
 
-/** Whether an errand from `from` to `to` could start now: the sender is free and the receiver has a room to walk to. */
-export function errandBlocked(actors, from) {
+/**
+ * Whether a message from `from` should wait: the sender is out, talking, or being talked to, or (when `to` is given)
+ * every receiver in the hall is away from its place. A receiver who is not in the hall is no reason to wait.
+ */
+export function errandBlocked(actors, from, to = null) {
   const a = actors.get(from);
-  return !a || Boolean(a.errand || a.street || a.say);
+  if (!a || a.errand || a.street || a.say) return true;
+  if ([...actors.values()].some((x) => x.errand?.phase === "talk" && x.errand.listener === from)) return true;
+  const names = to === null ? [] : [to].flat().map((n) => (n === "all" ? "coordinator" : n));
+  const present = names.filter((n) => n !== from).map((n) => actors.get(n)).filter(Boolean);
+  return present.length > 0 && present.every(isAway);
 }
 
 /** Turn an agent toward the viewer (a click): it faces the camera for a moment unless it is walking. */
@@ -242,11 +301,25 @@ export function stepActors(actors, placements, dt, opts = {}) {
     if (opts.instant && (a.street || a.errand || a.card !== p.card || a.col !== p.col || a.row !== p.row)) {
       a = createActor(name, p, false); actors.set(name, a); changed = true;
     }
+    a.goal = p;
     const before = sig(a);
     updateActor(a, p, dt, opts.layout, actors);
     if (sig(a) !== before) changed = true;
   }
   for (const k of [...actors.keys()]) if (!placements.has(k)) { actors.delete(k); changed = true; }
+  // Whoever is being walked to, or talked to, turns to their visitor; the first one wins.
+  const facing = new Map();
+  for (const x of actors.values()) {
+    const e = x.errand, l = e?.listener && e.phase !== "back" && actors.get(e.listener);
+    if (!l || facing.has(l)) continue;
+    const s = seatOf(l);
+    facing.set(l, { dir: dirBetween(s.col, s.row, e.spot.col, e.spot.row) });
+  }
+  for (const a of actors.values()) {
+    const next = facing.get(a) || null;
+    if (next?.dir !== a.faceTarget?.dir) changed = true;
+    a.faceTarget = next;
+  }
   return changed;
 }
 

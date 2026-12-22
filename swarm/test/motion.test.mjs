@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  stepActors, poseOf, startErrand, lookAtViewer, talkSpot, spritePath, tileCenter, isSeated, spriteRect,
+  stepActors, poseOf, startErrand, errandBlocked, lookAtViewer, talkSpot, spritePath, tileCenter, isSeated, spriteRect,
 } from "../mod/motion.js";
 import { layoutHall, slotOf, isWalkable, roomData } from "../mod/hall.js";
 
@@ -164,5 +164,204 @@ test("reduced motion: nobody walks; a joiner and a mover are simply in place, th
     assert.equal(a.street, null);
     assert.notEqual(a.state, "walk");
     assert.deepEqual([a.card, a.col, a.row], [p.card, p.col, p.row]);
+  }
+});
+
+// ---------- every pair of rooms ----------
+const seatOf = (card) => Object.keys(roomData(card).slots).find((s) => ["seat", "bed"].includes(roomData(card).slots[s][3]));
+const roomsOf = (n) => {
+  // Builder, tester and the Keep are always there; the rest of a quest fills up after them.
+  const ids = ["keep", "smith-1:builder", "lab:tester", "hearth", "council", "cottage:z"].slice(0, n === 3 ? 3 : 6);
+  for (let i = 0; ids.length < n; i++) ids.push(i % 3 === 2 ? `lab:t${i}` : i % 3 === 0 ? `smith-${(i % 6) + 1}:s${i}` : `study-reader:r${i}`);
+  return ids;
+};
+
+/** Sends one errand from a room to a room and follows it until the sender is home. Returns what went wrong, or null. */
+function visit(layout, from, to, dt = 0.25) {
+  const actors = new Map();
+  const pl = new Map([["s", place(from, seatOf(from))], ["r", place(to, seatOf(to))]]);
+  const step = () => stepActors(actors, pl, dt, { layout });
+  step();
+  if (!startErrand(actors, "s", "r", "found a problem")) return "did not start";
+  const s = actors.get("s"), home = pl.get("s"), seat = pl.get("r");
+  let talked = false, prev = null;
+  for (let t = 0; t < 600 && s.errand; t += dt) {
+    step();
+    if (s.card && s.state === "walk") {
+      const own = [home, seat].some((q) => q.card === s.card && q.col === s.col && q.row === s.row);
+      if (!own && !isWalkable(s.card, s.col, s.row)) return `walked through furniture at ${s.card} ${s.col},${s.row}`;
+    }
+    // Walking, never jumping: one tile per step at most inside a room.
+    if (s.card && prev?.card === s.card && Math.abs(s.x - prev.x) + Math.abs(s.y - prev.y) > 16.01) return `jumped in ${s.card}`;
+    prev = { card: s.card, x: s.x, y: s.y };
+    if (s.errand?.phase === "talk") {
+      talked = true;
+      if (s.card !== seat.card || Math.abs(s.col - seat.col) + Math.abs(s.row - seat.row) > 4) return `talked at ${s.card} ${s.col},${s.row}`;
+    }
+  }
+  if (!talked) return "never talked";
+  if (s.errand || s.card !== home.card || s.col !== home.col || s.row !== home.row) return `did not get home (${s.card} ${s.col},${s.row})`;
+  return null;
+}
+
+for (const n of [3, 15, 40]) {
+  test(`a message is walked over and back between every pair of ${n} rooms`, () => {
+    const ids = roomsOf(n);
+    const layout = layoutHall(ids, 1700, Infinity);
+    assert.equal(ids.length, n);
+    const bad = [];
+    for (const from of ids) for (const to of ids) {
+      if (from === to) continue;
+      const why = visit(layout, from, to);
+      if (why) bad.push(`${from} -> ${to}: ${why}`);
+    }
+    assert.deepEqual(bad.slice(0, 5), [], `${bad.length} bad pairs`);
+  });
+}
+
+test("a tester that finds a problem walks to the builder's room, talks and walks back, also at a narrow panel", () => {
+  assert.equal(visit(layoutHall(roomsOf(15), 650, Infinity), "lab:tester", "smith-1:builder", 0.05), null);
+});
+
+// ---------- what can happen on the way ----------
+const trio = () => {
+  const actors = new Map();
+  const pl = new Map([["a", place("smith-1:a", "desk-1")], ["b", place("smith-2:b", "desk-1")], ["r", place("study-reader:r", "study-1")]]);
+  run(actors, pl, 0.2);
+  return { actors, pl, a: actors.get("a"), b: actors.get("b"), r: actors.get("r") };
+};
+const until = (actors, pl, done, layout = LAYOUT) => {
+  for (let t = 0; t < 120; t += 0.05) { if (done()) return true; stepActors(actors, pl, 0.05, { layout }); }
+  return false;
+};
+
+test("two messages at once from one sender: the second waits until the sender is home", () => {
+  const { actors, pl, a } = trio();
+  assert.equal(startErrand(actors, "a", "r"), true);
+  assert.equal(errandBlocked(actors, "a", "b"), true);
+  assert.equal(startErrand(actors, "a", "b"), false);
+  assert.ok(until(actors, pl, () => !a.errand));
+  assert.equal(errandBlocked(actors, "a", "b"), false);
+  assert.equal(startErrand(actors, "a", "b"), true);
+});
+
+test("two senders to one receiver stand on different tiles", () => {
+  const { actors, pl, a, b } = trio();
+  assert.equal(startErrand(actors, "a", "r"), true);
+  assert.equal(startErrand(actors, "b", "r"), true);
+  assert.notDeepEqual([a.errand.spot.col, a.errand.spot.row], [b.errand.spot.col, b.errand.spot.row]);
+  assert.ok(until(actors, pl, () => !a.errand && !b.errand));
+});
+
+test("a receiver who is away: the sender is told to wait; a walker already there waits for them to come back", () => {
+  const { actors, pl, a, r } = trio();
+  assert.equal(startErrand(actors, "r", "b"), true);
+  assert.ok(until(actors, pl, () => !r.card), "the receiver has left");
+  assert.equal(errandBlocked(actors, "a", "r"), true);
+  assert.equal(errandBlocked(actors, "a", "ghost"), false, "not in the hall is not a wait: it is said at the desk");
+  // Started anyway: it aims at the receiver's room, not at wherever they are, and talks once they are back.
+  assert.equal(startErrand(actors, "a", "r"), true);
+  assert.equal(a.errand.spot.card, "study-reader:r");
+  let talkedToEmptyChair = false;
+  assert.ok(until(actors, pl, () => {
+    if (a.errand?.phase === "talk" && r.card !== "study-reader:r") talkedToEmptyChair = true;
+    return !a.errand && !r.errand;
+  }));
+  assert.equal(talkedToEmptyChair, false);
+});
+
+test("two agents sent to each other in the same instant both finish", () => {
+  const { actors, pl, a, b } = trio();
+  assert.equal(startErrand(actors, "a", "b"), true);
+  assert.equal(startErrand(actors, "b", "a"), true);
+  assert.ok(until(actors, pl, () => !a.errand && !b.errand), "nobody waits for ever");
+});
+
+test("someone being talked to does not walk off mid-sentence", () => {
+  const { actors, pl, a } = trio();
+  startErrand(actors, "a", "r");
+  assert.equal(errandBlocked(actors, "r", "b"), false);
+  assert.ok(until(actors, pl, () => a.errand?.phase === "talk"));
+  assert.equal(errandBlocked(actors, "r", "b"), true);
+});
+
+test("a receiver who moves to another room mid-walk is followed there", () => {
+  const { actors, pl, a } = trio();
+  startErrand(actors, "a", "r");
+  run(actors, pl, 0.5);
+  pl.set("r", place("hearth", "lounge-1", "sit"));
+  let at = null;
+  assert.ok(until(actors, pl, () => { if (a.errand?.phase === "talk") at = a.card; return !a.errand; }));
+  assert.equal(at, "hearth");
+  assert.equal(a.card, "smith-1:a");
+});
+
+test("several receivers: one walk that stops at each of them in turn, then home", () => {
+  const { actors, pl, a } = trio();
+  assert.equal(startErrand(actors, "a", ["b", "ghost", "r"]), true);
+  const stops = [];
+  assert.ok(until(actors, pl, () => {
+    if (a.errand?.phase === "talk" && stops.at(-1) !== a.card) stops.push(a.card);
+    return !a.errand;
+  }));
+  assert.deepEqual(stops, ["smith-2:b", "study-reader:r"]);
+  assert.equal(a.card, "smith-1:a");
+});
+
+test("the receiver leaves the quest mid-walk: the sender turns for home", () => {
+  const { actors, pl, a } = trio();
+  startErrand(actors, "a", "r");
+  run(actors, pl, 0.5);
+  pl.delete("r");
+  assert.ok(until(actors, pl, () => !a.errand && a.card === "smith-1:a"));
+  assert.deepEqual([a.col, a.row], at("smith-1:a", "desk-1"));
+});
+
+test("a sender that leaves mid-walk leaves nobody turned towards it", () => {
+  const { actors, pl, r } = trio();
+  startErrand(actors, "a", "r");
+  run(actors, pl, 0.2);
+  assert.ok(r.faceTarget);
+  pl.delete("a");
+  run(actors, pl, 0.1);
+  assert.equal(r.faceTarget, null);
+});
+
+test("a room that goes away mid-walk puts the walker back home instead of freezing it", () => {
+  const gone = (id) => layoutHall(["keep", "smith-1:a", "smith-2:b", "study-reader:r", "hearth", "cottage:z"].filter((c) => c !== id), 650, 400);
+  for (const [when, drop] of [["on the street", "study-reader:r"], ["inside the room", "study-reader:r"]]) {
+    const { actors, pl, a } = trio();
+    startErrand(actors, "a", "r");
+    assert.ok(until(actors, pl, () => (when === "on the street" ? !a.card : a.card === "study-reader:r")), when);
+    pl.delete("r");
+    stepActors(actors, pl, 0.05, { layout: gone(drop) });
+    assert.ok(until(actors, pl, () => !a.errand && a.card === "smith-1:a", gone(drop)), when);
+    assert.deepEqual([a.col, a.row, a.street], [...at("smith-1:a", "desk-1"), null], when);
+  }
+  // A walker whose starting room disappears arrives where it was going.
+  const { actors, pl, a } = trio();
+  pl.set("a", place("hearth", "lounge-1", "sit"));
+  assert.ok(until(actors, pl, () => !a.card));
+  assert.ok(until(actors, pl, () => a.card === "hearth" && a.state === "sit", gone("smith-1:a")));
+});
+
+test("a saved hall that drops an agent's room puts the agent at its placement", () => {
+  const without = layoutHall(["keep", "smith-2:a", "smith-2:b", "hearth"], 650, 400);
+  const home = place("smith-2:a", "desk-1");
+  for (const [when, ready] of [
+    ["sitting in it", (a) => a.state === "type"],
+    ["on the way out of it", (a) => !a.card],
+    ["on the way to it", (a) => !a.card],
+  ]) {
+    const actors = new Map();
+    const start = new Map([["a", place(when === "on the way to it" ? "hearth" : "smith-1:a", when === "on the way to it" ? "lounge-1" : "desk-1")]]);
+    run(actors, start, 0.2);
+    const a = actors.get("a");
+    if (when !== "sitting in it") {
+      start.set("a", place(when === "on the way to it" ? "smith-1:a" : "hearth", when === "on the way to it" ? "desk-1" : "lounge-1"));
+      assert.ok(until(actors, start, () => ready(a)), when);
+    }
+    stepActors(actors, new Map([["a", home]]), 0.05, { layout: without });
+    assert.deepEqual([a.card, a.col, a.row, a.street], ["smith-2:a", home.col, home.row, null], when);
   }
 });
