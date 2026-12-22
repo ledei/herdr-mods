@@ -125,7 +125,7 @@ export function takeBack(o, tabId, now, key = tabId) {
 // owners.paused  = { [key]: {kind: "browser"|"simulator"|"atelier", why: "person"|"stuck", at, held: [{by, name?, provider?,
 //                    quest?, quests?, refused?}], tried?, helper?, drive?} }
 // owners.cleared = { [key]: at }    when the key's last pause ended (Continue, Take back, closed, ended); kept a day
-// owners.chats   = { [terminal]: chat id, or "" for no chat }    the held agents and drivers, as last seen live
+// owners.chats   = { [terminal]: chat id, or "" for no chat }    held agents, drivers and those taken back from, as last seen live
 // owners.uses    = { [key]: { [terminal]: {at, by, name?, provider?, quest?, quests?} } }   simulator and atelier, USE_MS
 //
 // key: "browser:<n>" (a panel tab) | "browser-agent:<group>:<web id>" (an agent's own tab) | "simulator:<udid or serial>" |
@@ -268,10 +268,12 @@ export const agentAt = (list, by, chat) => (list ?? []).find((t) => t?.address =
 /** Drivers and held agents. */
 export const agentsIn = (o) => [...new Set([...Object.values(o.tabs ?? {}).filter((e) => e.mode === "driving-yours").map((e) => e.driver), ...Object.values(o.paused ?? {}).flatMap((p) => p.held.map((h) => h.by))])];
 
-/** Remembers which chat each of them is, and moves one whose chat runs in a new terminal there: it is the same agent. */
+/** Remembers which chat each of them is, and moves one whose chat runs in a new terminal there: it is the same agent. So
+ *  is one the person took a tab back from: a restart does not lift the Take back. */
 export function follow(o, list) {
   const chats = {}, moved = {};
-  for (const by of agentsIn(o)) {
+  const back = Object.values(o.quests ?? {}).flatMap((q) => Object.keys(q?.taken ?? {})).map((k) => k.slice(0, k.indexOf("|")));
+  for (const by of new Set([...agentsIn(o), ...back])) {
     const t = (list ?? []).find((x) => x?.address === by);
     const chat = t?.labels?.[CHAT] ?? (t?.state === "live" ? o.chats?.[by] || "" : o.chats?.[by]);
     const at = chat ? agentAt(list, by, chat)?.address ?? by : by;
@@ -286,7 +288,8 @@ export function follow(o, list) {
     if (was && h.refused) was.refused = true;
     return was ? out : [...out, { ...h, by: to(h.by) }];
   }, []);
-  return { ...o, chats, tabs: each(o.tabs, (e) => ({ ...e, driver: to(e.driver), owner: to(e.owner) })), paused: each(o.paused, (p) => ({ ...p, held: held(p.held) })),
+  const taken = (q) => ({ ...q, taken: Object.fromEntries(Object.entries(q?.taken ?? {}).map(([k, v]) => { const i = k.indexOf("|"); return [to(k.slice(0, i)) + k.slice(i), v]; })) });
+  return { ...o, chats, quests: each(o.quests, taken), tabs: each(o.tabs, (e) => ({ ...e, driver: to(e.driver), owner: to(e.owner) })), paused: each(o.paused, (p) => ({ ...p, held: held(p.held) })),
     uses: each(o.uses, (u) => Object.fromEntries(Object.values(u).map((x) => [to(x.by), { ...x, by: to(x.by) }]))) };
 }
 

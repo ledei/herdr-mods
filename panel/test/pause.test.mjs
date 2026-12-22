@@ -319,3 +319,14 @@ test("CLI: open --url is refused while the agent's tab is paused; --new still op
   assert.match(r.err, /stepped in/);
   assert.equal(runCli(["open", "browser", "--new", "--url", "http://localhost:3000", "--home", h], { HC_TERMINAL_ID: "t21" }).code, 0);
 });
+
+test("Take back holds for a chat whose host restarts: its new terminal may not drive either, until the person allows it", () => {
+  const term = (address) => ({ address, state: "live", labels: { "herdr-chat.chat": "c-7" }, program: { shell: false, agent: true } });
+  let o = O.follow(driven(), [term("t21")]);
+  o = O.follow(takeBack(o, TAB, 5).owners, [term("t21")]); // it drives nothing now, but is still remembered
+  o = O.follow(o, [term("t30")]);
+  const now = { ...fe, by: "t30" };
+  assert.equal(take(o, { ...now, tabId: TAB, kind: "browser" }, 9).refused, O.DENY.takenBack);
+  assert.deepEqual(Object.keys(o.quests.gate.taken), [`t30|${TAB}`]);
+  assert.equal(take(O.setAllow(o, "gate", true), { ...now, tabId: TAB, kind: "browser" }, 9).refused, undefined);
+});
