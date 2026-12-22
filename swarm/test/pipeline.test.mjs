@@ -344,7 +344,7 @@ test('finish line: it changes only when the person names the question, and the r
   await s.post('check', 'VERIFIED whole quest', 'done', ALL_PROVEN);
   await s.call('swarm_report', { text: 'Built.' });
   const { text } = s.posts().at(-1);
-  assert.match(text, /^## Needs you\n- Nothing\.\n\n## Finish line\n- `npm test` ends with at most 3 failures/);
+  assert.match(text, /^## Needs you\n(- Step [12], by @check: no repository was found for these files, so this result was not checked\.\n){2}\n## Finish line\n- `npm test` ends with at most 3 failures/);
   assert.match(text, /0 failures[^]*Yes, three is ok/);
 });
 
@@ -794,7 +794,7 @@ test('results: a step whose files git does not know is compared as a whole, and 
   await none.check();
   for (const n of [1, 2]) await none.post('check', `VERIFIED 1234567 step ${n}`);
   await none.call('swarm_report', { text: 'x' });
-  assert.match(none.posts().at(-1).text, /step 1 \(core\): VERIFIED at 1234567 by @check \(#\d+\), but git did not check that commit: this folder has no git\n/);
+  assert.match(none.posts().at(-1).text, /step 1 \(core\): VERIFIED at 1234567 by @check \(#\d+\), but no repository was found to check that commit in\n/);
 });
 
 test('results: a test result counts only from the tester\'s own terminal', async () => {
@@ -883,8 +883,8 @@ test('results: in a folder without git a tester needs no commit, and the report 
   await s.post('check', 'VERIFIED 1234567 step 2');
   assert.deepEqual(s.posts().filter((p) => p.verdict).map((p) => [p.verdict.commit, p.verdict.repo]), [[null, null], ['1234567', null]], 'kept as the tester wrote it');
   await s.call('swarm_report', { text: 'x' });
-  assert.match(s.posts().at(-1).text, /step 1 \(core\): VERIFIED by @check \(#\d+\), no commit: this folder has no git\n.*step 2 \(ui\): VERIFIED at 1234567 by @check \(#\d+\), but git did not check that commit/);
-  assert.match(s.posts().at(-1).text, /^## Needs you\n[^#]*- Git did not check 1234567, the commit @check tested for step 2/);
+  assert.match(s.posts().at(-1).text, /step 1 \(core\): VERIFIED by @check \(#\d+\), no commit: no repository was found\n.*step 2 \(ui\): VERIFIED at 1234567 by @check \(#\d+\), but no repository was found to check that commit in/);
+  assert.match(s.posts().at(-1).text, /^## Needs you\n[^#]*- Step 2, tested at 1234567 by @check: no repository was found for these files, so this result was not checked/);
   const git = setup({ git: true });
   repo(git).commit({ 'src/core/a.js': '1' });
   await git.approve();
@@ -899,6 +899,37 @@ test('results: a commit without any digit is one where a commit stands, and a wo
     await s.post('check', text, 'review');
     assert.equal(s.posts().at(-1).verdict.commit, commit, text);
   }
+});
+
+test('results: a second commit that is not read is named in the answer, with how to write it', async () => {
+  const s = await setup().approve();
+  await s.check();
+  const [a, b, c] = ['1234567', 'abcdef8', '9abcdef'];
+  for (const [text, commits, left] of [
+    [`VERIFIED ${a} ${b} step 1`, [a], [b]], [`VERIFIED ${a}; ${b} step 1`, [a], [b]], [`VERIFIED ${a}/${b} step 1`, [a], [b]],
+    [`VERIFIED ${a} (app), ${b} (other) step 1`, [a], [b]], [`VERIFIED whole quest: ${a}, ${b}`, [a], [b]], [`VERIFIED ${a}, ${b} step 1, not ${c}`, [a, b], [c]],
+    [`NOT VERIFIED ${a} ${b} step 1: it hangs`, [a], [b]], [`INCONCLUSIVE ${a} ${b} ${c} step 1`, [a], [b, c]],
+  ]) {
+    const { note } = await s.post('check', text, 'review');
+    const { verdict } = s.posts().at(-1);
+    assert.deepEqual([verdict.commit, ...(verdict.also ?? []).map((x) => x.commit)], commits, text);
+    assert.match(note ?? '', new RegExp(`Not counted as tested: ${left.join(' and ')}\\.`), text);
+    assert.match(note, new RegExp(`"${verdict.result} <commit>, <commit> ${verdict.step === 'whole' ? 'whole quest' : 'step 1'}"`), text);
+  }
+  for (const text of [`VERIFIED ${a}, ${b} step 1`, `VERIFIED ${a} step 1`, `VERIFIED ${a} step 1, the same as ${a}abc`, `VERIFIED step 1 at ${a}, the defaced page is back`]) {
+    assert.doesNotMatch((await s.post('check', text)).note ?? '', /Not counted/, text);
+  }
+});
+
+test('results: a tester whose question is taken for a result hears how to send it', async () => {
+  const s = await setup().approve();
+  await s.check();
+  for (const text of ['Question: is the NOT VERIFIED still open?', 'INCONCLUSIVE or not?']) {
+    await assert.rejects(s.post('check', text, 'message'), /Not a result\? Write it without those words in capitals\./, text);
+    await s.post('check', text.replace('NOT VERIFIED', 'not verified').replace('INCONCLUSIVE', 'Inconclusive'), 'message');
+    assert.equal(s.posts().at(-1).verdict, undefined);
+  }
+  await assert.rejects(s.post('check', 'All good.'), (e) => /a tester ends with a test result/.test(e.message) && !/capitals/.test(e.message));
 });
 
 test('results: the role in the plan counts, not the one given at the start, and what is not saved as a result is refused', async () => {
@@ -1067,12 +1098,11 @@ test('results: a file no step owns belongs to its repository: a VERIFIED of the 
   const commitThere = (text) => { fs.writeFileSync(path.join(other, 'README.md'), text); inOther('add', '-A'); inOther('commit', '-qm', text); return inOther('rev-parse', 'HEAD'); };
   inOther('init', '-qb', 'main');
   const there = commitThere('1');
-  s.write(ONE);
+  s.write(ONE.replace('src/core/', 'src/core/, ../other/docs/'));
   await s.approve();
   await s.check();
-  updateMembers(s.appHome, s.id, (m) => { m.members.check.repoRoot = other; });
   const report = () => s.call('swarm_report', { text: 'x' });
-  await s.post('check', `VERIFIED ${c} step 1`);
+  await s.post('check', `VERIFIED ${c}, ${there} step 1`);
   const c2 = commit({ 'README.md': '2' });
   await s.post('check', `VERIFIED ${there} whole quest`);
   await assert.rejects(report(), /README\.md.*no step owns/);
@@ -1245,7 +1275,7 @@ test('repositories: a step with files in two needs a result in each, and the rep
   await assert.rejects(report(), /README\.md changed after the steps were tested \(in .*other\).*no step owns it/);
   s.write(ONE.replace('src/core/', 'src/core/, ../other/lib/, ../nowhere/notes/'));
   await say(`VERIFIED ${b.git('rev-parse', 'HEAD')} whole quest`);
-  assert.match(await report(STRICT), /step 1 \(core\): no git repository has \.\.\/nowhere\/notes, so nothing shows which version of it was tested/);
+  assert.match(await report(STRICT), /step 1 \(core\): no repository was found for \.\.\/nowhere\/notes, so nothing shows which version of it was tested/);
 });
 
 test('repositories: a quest in a folder above them is held against their commits, and "no git" is not said', async () => {
@@ -1254,7 +1284,7 @@ test('repositories: a quest in a folder above them is held against their commits
   await say(`VERIFIED ${one.first} step 1`);
   await say(`VERIFIED ${two.first} step 1`);
   assert.deepEqual(s.posts().slice(-2).map((p) => p.verdict.repo), [one.cwd, two.cwd]);
-  assert.doesNotMatch(await report(), /no git/);
+  assert.doesNotMatch(await report(), /no repository was found/);
   one.commit({ 'lib/a.js': '2' });
   await assert.rejects(report(), /step 1 \(core\) in .*repoA: VERIFIED at .*older code: lib\/a\.js changed since/);
   await say(`VERIFIED ${one.git('rev-parse', 'HEAD')} step 1`);

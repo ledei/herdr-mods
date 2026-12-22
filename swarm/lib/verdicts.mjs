@@ -15,7 +15,7 @@ function stepsIn(line) {
 
 const firstLine = (text) => String(text ?? '').trimStart().split('\n', 1)[0].slice(0, 400);
 
-/** { result, commit, commits, step, steps } from the first line of a post, commit and step null when they are not there (`commits` and `steps`: every one it names); null when it is no test result. */
+/** { result, commit, commits, unread, step, steps } from the first line of a post, commit and step null when they are not there (`commits` and `steps`: every one it names, `unread`: other commits on that line, which count for nothing); null when it is no test result. */
 export function parseVerdict(text) {
   const line = firstLine(text).replace(/^(?:[\s*_`>#]|@[a-z0-9-]+[:,]?)+/i, '');
   const result = /^(NOT VERIFIED|VERIFIED|INCONCLUSIVE)\b/i.exec(line)?.[1].toUpperCase();
@@ -25,8 +25,9 @@ export function parseVerdict(text) {
   const listed = hashes(/^(?:NOT VERIFIED|VERIFIED|INCONCLUSIVE)[\s:*`]+([0-9a-f]{7,40}\b(?:[`*]*(?: *[,&+] *| +and +)[`*]*[0-9a-f]{7,40}\b)*)/i.exec(line)?.[1]);
   const other = hashes(line).find((hash) => /\d/.test(hash)) ?? /\b(?:at|commit)[ `]+([0-9a-f]{7,40})\b/i.exec(line)?.[1];
   const commits = [...new Set((listed.length ? listed : [other]).filter(Boolean).map((hash) => hash.toLowerCase()))];
+  const unread = [...new Set(hashes(line).map((hash) => hash.toLowerCase()))].filter((hash) => /\d/.test(hash) && !commits.some((c) => c.startsWith(hash) || hash.startsWith(c)));
   const steps = stepsIn(line);
-  return { result, commit: commits[0] ?? null, commits, step: steps[0] ?? null, steps };
+  return { result, commit: commits[0] ?? null, commits, unread, step: steps[0] ?? null, steps };
 }
 
 /**
@@ -46,7 +47,7 @@ export function takeVerdict(member, { text, kind }, { commits = [], needed = [],
   if (claims && !tester) throw new Error(`Not posted: @${member.name} is here as ${member.role} (workspace ${member.workspace}), so it is no tester and this would not count as a test result. Start the post with other words, and leave the test result to a tester. Was it started to test? Then stop it and start it again with role "tester" and workspace "reviewer".`);
   const refuse = (why) => new Error(`Not posted: ${why}. To give a test result, ${VERDICT_RULE}.`);
   // Read as a "no" by whoever reads it, and saved as nothing: that would be lost in silence.
-  if (tester && told && !claims && /\b(?:NOT VERIFIED|INCONCLUSIVE)\b/.test(firstLine(text))) throw refuse(said ? 'it names no step and no commit' : 'its first line has a test result in it, but does not start with it');
+  if (tester && told && !claims && /\b(?:NOT VERIFIED|INCONCLUSIVE)\b/.test(firstLine(text))) throw new Error(`${refuse(said ? 'it names no step and no commit' : 'its first line has a test result in it, but does not start with it').message} Not a result? Write it without those words in capitals.`);
   if (!claims && !(tester && told && kind === 'done')) return {};
   if (!said) throw refuse('a tester ends with a test result');
   if (said.steps.length > 1) throw refuse(`its first line names ${said.steps.map((s) => (s === 'whole' ? 'the whole quest' : `step ${s}`)).join(' and ')}, and a result is for one. Send one post for each`);
@@ -68,6 +69,7 @@ export function takeVerdict(member, { text, kind }, { commits = [], needed = [],
   const rest = pass && named.length ? needed.filter((r) => !named.includes(r)) : [];
   const notes = [
     ...(pass ? [] : [`Saved: ${said.result} is not a pass, so ${step === 'whole' ? 'the quest' : `step ${step}`} stays open. Test the fix on its new commit and post again.`]),
+    ...(said.unread.length ? [`Not counted as tested: ${said.unread.join(' and ')}. More than one commit goes right after the result, with commas: "${said.result} <commit>, <commit> ${step === 'whole' ? 'whole quest' : `step ${step}`}". Did you test ${said.unread.length > 1 ? 'those' : 'that one'} too? Post it again so.`] : []),
     ...(rest.length ? [`Saved for ${named.join(' and ')}. The files of ${what} also lie in ${rest.join(' and ')}: that needs a result at a commit there too.`] : []),
     ...(commits.some((c) => c.git === null) ? ['Git did not answer, so the commit is saved as you wrote it and looked up when the coordinator reports.'] : []),
   ];
@@ -204,7 +206,7 @@ export function reportResults(building, posts, stops, changed, facts) {
   const lines = [];
   const passed = new Map();
   const needs = [];
-  const unseen = []; // commits that git could not look up
+  const unseen = []; // results that git could not hold against anything
   const open = new Set(stops.map((d) => d.step));
   const loose = (post) => (post.verdict.repo ? facts.loose(post) ?? null : []);
   const some = (files) => `${files.slice(0, 5).join(', ')}${files.length > 5 ? ` and ${files.length - 5} more` : ''}`;
@@ -228,7 +230,7 @@ export function reportResults(building, posts, stops, changed, facts) {
   const passIn = (repo) => passes.find((p) => p.verdict.repo === repo);
 
   const strays = new Map(); // repository -> files that no step owns, changed since a step was tested; null among them: git cannot say
-  const noRepo = ({ commit, unsure }) => (unsure ? ', and git did not answer' : commit ? ', but git did not check that commit: this folder has no git' : ', no commit: this folder has no git');
+  const noRepo = ({ commit, unsure }) => (unsure ? ', and git did not answer' : commit ? ', but no repository was found to check that commit in' : ', no commit: no repository was found');
   for (const step of building) {
     const units = reposToPass(step, posts, facts);
     const results = units.map((unit) => {
@@ -247,7 +249,7 @@ export function reportResults(building, posts, stops, changed, facts) {
         // Never as if the step itself was tested at the later commit.
         if (covered) lines.push(`- ${label}: ${problem}. The whole quest was tested later, at ${by.verdict.commit?.slice(0, 7) ?? 'no commit'} by @${by.from} (#${by.seq})${both(own)}`);
         else lines.push(`- ${label}: ${at(by)}${repo ? '' : noRepo(by.verdict)}${both(own)}`);
-        if (!repo && commit && !unsure) unseen.push(`- Git did not check ${commit.slice(0, 7)}, the commit @${own.last.from} tested for step ${step.id}: none of its files lie in a git repository, so nobody can see whether they changed since.`);
+        if (!repo && !unsure) unseen.push(`- Step ${step.id}, ${commit ? `tested at ${commit.slice(0, 7)} ` : ''}by @${own.last.from}: no repository was found for these files, so this result was not checked.`);
         return by;
       }
       if (stop) lines.push(`- ${label}: stopped (#${stop.seq}). ${problem}`);
@@ -255,7 +257,7 @@ export function reportResults(building, posts, stops, changed, facts) {
       return null;
     });
     const bare = units[0] ? facts.bare(step.id) : [];
-    if (bare.length) lines.push(`- step ${step.id} (${step.name}): no git repository has ${some(bare)}, so nothing shows which version of ${bare.length > 1 ? 'those' : 'it'} was tested`);
+    if (bare.length) lines.push(`- step ${step.id} (${step.name}): no repository was found for ${some(bare)}, so nothing shows which version of ${bare.length > 1 ? 'those' : 'it'} was tested`);
     if (results.includes(null)) continue;
     passed.set(step.id, results);
     open.delete(step.id);

@@ -515,6 +515,16 @@ test('pause: a post wakes only those who may still work; the person always gets 
   assert.equal(sq.holdsWake(null, agents, { to: 'k1' }), false);
 });
 
+test('pause: with lists that cannot be read, a paused side quest wakes nobody but by the person', () => {
+  const agents = sq.everybody(null, [{ name: 'b1', busy: true, unknown: true }, { name: 'k1', unknown: true }, { name: 'house', coordinator: true, unknown: true }]);
+  const holds = (pause, to, extra = {}) => sq.holdsWake(pause, agents, { to, ...extra });
+  const one = sq.pause(null, { ...YOU, sideQuest: 's1' });
+  assert.deepEqual(['b1', 'k1', 'house', 'coordinator'].map((n) => holds(one, n)), [false, true, true, false], 'whoever finishes a step gets answers, and the orchestrator is in no side quest');
+  assert.equal(holds(one, 'k1', { fromPerson: true }), false);
+  assert.equal(holds(sq.resume(one, { ...YOU, sideQuest: 's1' }), 'k1'), false, 'nothing is paused any more');
+  assert.equal(holds(null, 'k1'), false);
+});
+
 test('restart: an agent that is gone gives its step back with what was done, one being started gets time', () => {
   let s = go(finishStep(begin(), '1'), '2', 'builder', 'b2');
   s = claim(s, { task: '3', lane: 'builder', agent: 'b3', at: 1000 });
@@ -676,7 +686,7 @@ test('hall: exactly the fields side-view reads, and what is not known is left ou
 
 test('hall: who belongs to which side quest, also when they are finished; the newest one counts', () => {
   const s = go(begin(), '1', 'builder', 'b1');
-  const members = (stepOf) => sq.hallView(s, { stepOf }).members;
+  const members = (stepOf) => sq.hallView(s, { agents: sq.everybody(s, Object.entries(stepOf).map(([name, step]) => ({ name, step }))) }).members;
   assert.deepEqual(members({ b1: '1', tries: '3', helper: null, stranger: '99' }), { b1: 's1', tries: 's2', house: 's1', trust: 's2' });
   assert.equal(members({ b1: '3' }).b1, 's2', 'the same name again in another side quest');
 });
@@ -684,7 +694,7 @@ test('hall: who belongs to which side quest, also when they are finished; the ne
 test('hall: a task without a house has no tab, and a list of only such tasks shows none', () => {
   const list = begin(STEPS.slice(0, 3), [1, 2, 3].map((n) => ({ name: `T${n}`, steps: `${n}` })), { kind: 'separate tasks', journey: '' });
   assert.deepEqual(sq.hallView(list, { live: [] }).sideQuests, []);
-  assert.deepEqual(sq.hallView(go(list, '1', 'builder', 'b1'), { stepOf: { b1: '1' } }).members, {}, 'its agents are in the main hall');
+  assert.deepEqual(sq.hallView(go(list, '1', 'builder', 'b1'), {}).members, {}, 'its agents are in the main hall');
 });
 
 // ---- Post 125: a finished side quest is one that works now ----

@@ -19,15 +19,25 @@ export function standsAt(cwd, place) {
   return { dir: at, rest };
 }
 
+/** The repositories directly inside a folder that is in none itself, as places beside `place`. Only a look one level down, for the plan check: finding none proves nothing. */
+export function reposInside(cwd, place) {
+  const { dir, rest } = standsAt(cwd, place);
+  const isRepo = (at) => fs.existsSync(path.join(at, '.git'));
+  for (let at = dir, up; at !== up; up = at, at = path.dirname(at)) if (rest.length || isRepo(at)) return [];
+  try { return fs.readdirSync(dir).filter((name) => isRepo(path.join(dir, name))).map((name) => `${path.join(place, name)}/`); } catch { return []; }
+}
+
 /**
- * The repositories of a quest. `git(dir)(args)` runs git there and resolves { code, stdout }; `noGit()` says whether this
- * computer has none. `steps` are the building steps { id, owns, addedOwns }, `roots` the folders its workers
- * work in, or the repositories their worktrees are of, and `known` those the quest has seen: in them "not a repository" is no answer.
+ * The repositories of a quest: the one it runs in, and those its steps' paths lie in. No other is looked for.
+ * `git(dir)(args)` runs git there and resolves { code, stdout }; `noGit()` says whether this computer has none. `steps`
+ * are the building steps { id, owns, addedOwns }, `roots` the folders its workers work in, or the repositories their
+ * worktrees are of (they add none), and `known` those the quest has seen: in them "not a repository" is no answer.
  * A repository goes by the first checkout named here, so a worktree is its repository. Resolves:
  * - cwd: the repository of the quest's own folder, or null
  * - owned: the repositories the steps' paths lie in; building(id): whether that is one of the steps
  * - of(id): { repos, silent, bare } for a building step, or for the whole quest with any other id: the repositories a
  *   result for it may name a commit of, the folders of its paths for which git gave no answer, and its paths that lie in none
+ * - strangers: the repositories the workers work in that are none of the quest's
  * - paths(repo, places): those places as paths inside that repository, "" for all of it
  * - checkouts(repo): the folders of it that the steps' paths lie in, each { top, paths }
  * - has(repo, ref): the full commit, null when it is not there, undefined when git did not answer
@@ -64,8 +74,8 @@ export async function readRepos({ git, noGit, cwd, steps, roots = [], known = []
   const of = (id) => {
     const whole = !steps.some((s) => s.id === id);
     const mine = places.filter((p) => whole || p.id === id);
-    const repos = new Set([...mine.map((p) => p.repo), ...(whole ? [here, ...rootRepos] : [])].filter(Boolean));
-    const silent = [...mine, ...(whole && !mine.length ? [{ ...own, dir: home }] : [])].filter((p) => p.silent).map((p) => p.dir);
+    const repos = new Set([...mine.map((p) => p.repo), whole && here].filter(Boolean));
+    const silent = [...mine, ...(whole ? [{ ...own, dir: home }] : [])].filter((p) => p.silent).map((p) => p.dir);
     return { repos: [...first.values()].filter((r) => repos.has(r)), silent, bare: mine.filter((p) => !p.repo && !p.silent).map((p) => p.place) };
   };
   const looked = new Map();
@@ -81,6 +91,7 @@ export async function readRepos({ git, noGit, cwd, steps, roots = [], known = []
   };
   return {
     cwd: here,
+    strangers: [...new Set(rootRepos)].filter((repo) => !of(null).repos.includes(repo)),
     owned: [...first.values()].filter((repo) => places.some((p) => p.repo === repo)),
     building: (id) => steps.some((s) => s.id === id),
     of,

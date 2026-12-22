@@ -56,6 +56,8 @@ export function setup(plan = {}, { platform = 'linux', now = undefined } = {}) {
   s.make = (terminal, more = {}) => createServer({ appHome: s.appHome, exec, platform, watchdogMs: 0, earlyPassMs: [], parentCommand: () => '', ...(now ? { now } : {}), env: { ...s.env, HC_TERMINAL_ID: terminal }, ...more });
   s.terminal = (address, more = {}) => fs.writeFileSync(path.join(s.hcDir, `${address}.json`), JSON.stringify({ address, state: 'live', status: 'idle', labels: {}, ...more }));
   s.status = (name, status) => { const file = path.join(s.hcDir, `${s.members()[name].terminal}.json`); fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file)), status })); };
+  /** Its terminal ended, for one of the reasons hc gives. */
+  s.end = (name, reason) => { const file = path.join(s.hcDir, `${name === 'coordinator' ? 't1' : s.members()[name].terminal}.json`); fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file)), state: 'finished', status: null, reason })); };
   s.die = (name) => fs.rmSync(path.join(s.hcDir, `${name === 'coordinator' ? 't1' : s.members()[name].terminal}.json`));
   s.terminal('t1');
   s.srv = s.make('t1');
@@ -236,6 +238,7 @@ export const MIN = 60_000;
 export async function timed(plan) {
   const clock = { at: Date.UTC(2026, 0, 5, 9) };
   const s = await running(plan, { now: () => clock.at });
+  s.now = () => clock.at;
   s.later = (minutes) => { clock.at += minutes * MIN; };
   s.tick = (srv = s.srv) => { srv.touchWatchdog(s.id); return srv.runWatchdogTick(); };
   s.steps = (name) => s.sent(name).split('Your next step').length - 1;

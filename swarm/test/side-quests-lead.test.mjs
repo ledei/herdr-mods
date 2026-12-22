@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { GROWN, running, setup, sqBy, standIns, THREE_STEPS, timed, TWO, until } from './fake/side-run.mjs';
+import { GROWN, inShell, running, setup, sqBy, standIns, THREE_STEPS, timed, TWO, until } from './fake/side-run.mjs';
 
 // ---- Who may change the lists, and with what ----
 
@@ -105,7 +105,7 @@ test('the Hall gets what it shows: the side quests, who belongs to which, the pa
   assert.equal((await snapshot(s)).hallView.paused.by, 'you');
   fs.writeFileSync(path.join(s.appHome, 'data/herdr-swarm', s.id, 'side-quests.json'), '{"half');
   const broken = await snapshot(s);
-  assert.deepEqual(Object.keys(broken.hallView), ['error']);
+  assert.deepEqual([Object.keys(broken.hallView), broken.hallView.paused.by], [['error', 'paused'], 'you']);
   assert.match(broken.hallView.error, /side quests cannot be read/);
   assert.ok(broken.members.build, 'the rest of the panel stays');
 });
@@ -255,4 +255,123 @@ test('case, raise, change by name, and show: what a coordinator adds holds up it
   await assert.rejects(s.side('change', { files: ['src/p1/a.js'], commit: '1234567' }, 'housec'), /git does not know/);
   await assert.rejects(s.side('dance', {}, 'housec'), /do is one of/);
   for (const name of ['build-1', 'check-2']) await assert.rejects(s.side('next', {}, name), /ask your coordinator/);
+});
+
+// ---- Check of the Hall: one list of who is where, for the panel, Pause and the limit ----
+
+/** Step 1 has been through its lanes: what comes next is somebody who tries the cases. */
+async function stepOneDone() {
+  const s = await running();
+  const a = standIns(s);
+  await s.add('build-9', { step: '1', lane: 'builder' }, 'housec');
+  await a.work('build-9', { task: '1', lane: 'builder' });
+  await s.add('check-9', { step: '1', lane: 'checker' }, 'housec');
+  await a.check('check-9', '1');
+  for (const name of ['build-9', 'check-9']) s.status(name, 'idle');
+  return s;
+}
+
+test('an agent that tries a side quest\'s cases is one of its agents: at work, asking, paused and finishing, and it takes one place', async () => {
+  const s = await stepOneDone();
+  await s.add('check-1', { step: '1', workspace: 'reviewer' }, 'housec');
+  s.status('check-1', 'working');
+  let { hallView } = await snapshot(s);
+  assert.deepEqual([hallView.sideQuests[0].working, hallView.sideQuests[1].working, hallView.members['check-1']], [1, 0, 's1']);
+  await assert.rejects(s.add('build-1', { step: '2', lane: 'builder', max_workers: 1 }, 'housec'), /1 agents are at work/, 'counted once');
+  await s.add('build-1', { step: '2', lane: 'builder', max_workers: 2 }, 'housec');
+  s.status('check-1', 'blocked');
+  ({ hallView } = await snapshot(s));
+  assert.deepEqual([hallView.sideQuests[0].state, hallView.sideQuests[0].needs], ['needs', ['check-1']]);
+  s.status('check-1', 'working');
+  await s.srv.pause(s.id, { terminal: 't77', sideQuest: 'The house' });
+  assert.match(s.sent('check-1'), /paused the side quest "The house"/, 'it hears of the pause');
+  ({ hallView } = await snapshot(s));
+  assert.deepEqual(hallView.sideQuests[0].paused.finishing.sort(), ['build-1', 'check-1']);
+  s.status('check-1', 'idle');
+  await s.post('check-1', 'I stop here', { kind: 'blocked' });
+  assert.deepEqual((await snapshot(s)).hallView.sideQuests[0].paused.finishing, ['build-1']);
+  await s.post('coordinator', 'a question', { to: ['check-1'], kind: 'message' });
+  assert.doesNotMatch(s.sent('check-1'), /a question/, 'a post waits for Resume, as for everybody of a paused side quest');
+  await s.srv.pause(s.id, { terminal: 't77', sideQuest: 'The house', resume: true });
+  assert.match(s.sent('check-1'), /#\d+|a question/);
+});
+
+test('an agent that had a lane and now tries the cases under the same name still takes a place', async () => {
+  const s = await stepOneDone();
+  await s.call('swarm_kill', { name: 'check-9' }, 'housec');
+  await s.add('check-9', { step: '1', workspace: 'reviewer' }, 'housec');
+  s.status('check-9', 'working');
+  assert.equal((await snapshot(s)).hallView.sideQuests[0].working, 1);
+  await assert.rejects(s.add('build-3', { step: '3', lane: 'builder', max_workers: 1 }, 'trustc'), /1 agents are at work/);
+});
+
+test('a coordinator that still types when its side quest is paused is still finishing, and takes no place', async () => {
+  const s = await running();
+  s.status('housec', 'working');
+  s.status('trustc', 'idle');
+  await s.srv.pause(s.id, { terminal: 't77', sideQuest: 'The house' });
+  let { hallView } = await snapshot(s);
+  assert.deepEqual([hallView.sideQuests[0].paused.finishing, hallView.sideQuests[0].working], [['housec'], 0]);
+  await s.srv.pause(s.id, { terminal: 't77' });
+  assert.deepEqual((await snapshot(s)).hallView.paused.finishing, ['housec']);
+  s.status('housec', 'idle');
+  ({ hallView } = await snapshot(s));
+  assert.deepEqual([hallView.sideQuests[0].paused.finishing, hallView.paused.finishing], [[], []]);
+});
+
+test('damaged lists in a paused quest: the pause still shows, and Pause and Resume of the whole quest work', async () => {
+  const s = await running();
+  const file = path.join(s.appHome, 'data/herdr-swarm', s.id, 'side-quests.json');
+  const good = fs.readFileSync(file, 'utf8');
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  s.status('build', 'working');
+  fs.writeFileSync(file, '{"half');
+  const paused = await s.cli(['pause', s.id], inShell);
+  assert.deepEqual([paused.ok, paused.data?.paused], [true, 'you'], paused.error);
+  const { hallView } = await snapshot(s);
+  assert.deepEqual(Object.keys(hallView).sort(), ['error', 'paused']);
+  assert.deepEqual([hallView.paused.by, hallView.paused.finishing.includes('build')], ['you', true]);
+  assert.equal((await s.cli(['post-person', s.id, 'hello'], inShell)).ok, true, 'the person still gets through');
+  const resumed = await s.cli(['resume', s.id], inShell);
+  assert.deepEqual([resumed.ok, resumed.data?.paused], [true, null], resumed.error);
+  assert.deepEqual(Object.keys((await snapshot(s)).hallView), ['error']);
+  const one = await s.cli(['pause', s.id, 'Trust'], inShell);
+  assert.deepEqual([one.ok, /cannot be read/.test(one.error), /JSON|side-quests\.json|Unexpected|ENO/.test(one.error), /side-quests\.json/.test(one.todo)], [false, true, false, true], one.error);
+  fs.writeFileSync(file, good);
+  assert.equal((await s.cli(['pause', s.id, 'Trust'], inShell)).ok, true);
+});
+
+test('damaged lists while one side quest is paused: a post to its agents waits, the person gets through, and it goes out after repair and Resume', async () => {
+  const s = await stepOneDone();
+  await s.add('check-1', { step: '1', workspace: 'reviewer' }, 'housec');
+  await s.post('check-1', 'I stop here', { kind: 'blocked' });
+  await s.srv.pause(s.id, { terminal: 't77', sideQuest: 'The house' });
+  const file = path.join(s.appHome, 'data/herdr-swarm', s.id, 'side-quests.json');
+  const good = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, '{"half');
+  await s.post('coordinator', 'question-one', { to: ['check-1'], kind: 'message' });
+  assert.doesNotMatch(s.sent('check-1'), /question-one/);
+  assert.equal(s.run().held.length, 1);
+  await s.srv.personPost(s.id, '@check-1 hello');
+  assert.match(s.sent('check-1'), /hello/);
+  fs.writeFileSync(file, good);
+  await s.srv.pause(s.id, { terminal: 't77', sideQuest: 'The house', resume: true });
+  assert.match(s.sent('check-1'), /question-one/);
+  assert.deepEqual(s.run().held, []);
+});
+
+test('a builder\'s work that is not merged: the next step says merge first, and a tester hears why its result does not count', async () => {
+  const s = await running();
+  const a = standIns(s);
+  await s.add('build-1', { step: '1', lane: 'builder' }, 'housec');
+  await a.build('build-1', { 'src/p1/a.js': '1\n' });
+  const { next } = await s.side('next', {}, 'housec');
+  assert.deepEqual([next.do, next.lane], ['start', 'checker']);
+  assert.match(next.text, /src\/p1\/a\.js is not merged into the main working tree yet.*[Mm]erge/);
+  await s.add('check-1', { step: '1', lane: 'checker' }, 'housec');
+  await assert.rejects(a.check('check-1', '1'), (e) => /src\/p1\/a\.js is not merged into the main working tree yet/.test(e.message) && !/older code/.test(e.message));
+  await a.merge(s.members()['build-1'].branch);
+  assert.doesNotMatch((await s.side('next', {}, 'housec')).next.text, /merge/i);
+  await a.check('check-1', '1');
+  assert.equal(s.lists().tasks[0].lanes.checker.state, 'done');
 });

@@ -118,6 +118,7 @@ export function swarmPaths(appHome, swarmId) {
     dir,
     plan: path.join(dir, 'plan.json'),
     approved: path.join(dir, 'approved.json'),
+    approvedPlan: path.join(dir, 'approved-plan.md'), // the plan's text as the person approved it
     members: path.join(dir, 'members.json'),
     board: path.join(dir, 'board.jsonl'),
     run: path.join(dir, 'run.json'),
@@ -320,7 +321,7 @@ const NEW_RUN = () => ({ pause: null, limit: null, runs: 0, starting: {}, held: 
 const mustExist = (appHome, swarmId) => { if (!fs.existsSync(swarmPaths(appHome, swarmId).plan)) throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`); };
 /** A saved file that has to be readable: a damaged one must never look like "nothing saved". */
 function readWhole(file, what) {
-  try { return readJson(file, null); } catch (e) { throw damaged(`${what} cannot be read (${file}: ${e.message}).`); }
+  try { return readJson(file, null); } catch (e) { throw damaged(`${what} cannot be read.`, `${file}: ${e.message}`); }
 }
 
 export const readRun = (appHome, swarmId) => ({ ...NEW_RUN(), ...readWhole(swarmPaths(appHome, swarmId).run, 'How the quest is paused') });
@@ -337,7 +338,7 @@ export function readLists(appHome, swarmId, plan = readPlan(appHome, swarmId)) {
   if (!plan?.sideQuests) return null;
   const file = swarmPaths(appHome, swarmId).sideQuests;
   const lists = readWhole(file, 'The saved side quests');
-  if (lists === null) throw damaged(`The saved side quests are gone (${file}).`);
+  if (lists === null) throw damaged('The saved side quests are gone.', file);
   return whole(lists);
 }
 export const writeLists = (appHome, swarmId, lists) => withSwarmLock(appHome, swarmId, () => {
@@ -749,6 +750,10 @@ export function postNeedsAction(p) {
 }
 
 /** Deterministic 0-token stall diagnosis over members, live hc states, and unread board posts. */
+/** Whether a terminal of `hc ls` still runs. hc says it in `state`; its `reason` (exited, killed, holder_lost, spawn_failed, stopped_by_restart) only says how it ended. */
+export const isLiveTerm = (t) => Boolean(t) && (t.state === undefined || t.state === 'live');
+
+/** Why nobody goes on by itself, or null. `stopped` are those whose terminal is gone before they had finished. An empty `liveMap` means that hc did not answer: then nobody counts as gone. */
 export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordinatorLastReadSeq = 0 }) {
   const activeEntries = Object.entries(members).filter(([, m]) => m && m.status !== 'killed');
   if (!activeEntries.length) return null;
@@ -760,6 +765,9 @@ export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordina
     }
   }
 
+  const gone = new Set(activeEntries.filter(([, m]) => m.terminal && Object.keys(liveMap).length && !isLiveTerm(liveMap[m.terminal])).map(([name]) => name));
+  const stopped = [...gone].filter((name) => !posts.some((p) => p.from === name && ['done', 'review'].includes(p.kind) && p.seq > (members[name].briefSeq ?? 0)));
+
   const unaddressedSeqs = [];
   for (const p of posts) {
     if (Number(p.seq) <= Number(coordinatorLastReadSeq || 0)) continue;
@@ -769,6 +777,7 @@ export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordina
 
   const unreadMentions = {};
   for (const [name, m] of activeEntries) {
+    if (gone.has(name)) continue;
     const lastRead = Number(m.lastReadSeq || 0);
     const seqs = [];
     for (const p of posts) {
@@ -779,7 +788,7 @@ export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordina
     if (seqs.length) unreadMentions[name] = seqs;
   }
 
-  if (!unaddressedSeqs.length && !Object.keys(unreadMentions).length) return null;
+  if (!unaddressedSeqs.length && !Object.keys(unreadMentions).length && !stopped.length) return null;
 
   const parts = [];
   if (unaddressedSeqs.length) parts.push(`unaddressed posts #${unaddressedSeqs.join(', #')}`);
@@ -789,7 +798,11 @@ export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordina
   }
   return {
     stalled: true,
-    reason: `All workers idle with ${parts.join(' and ')}`,
+    reason: [
+      stopped.length ? `@${stopped.join(', @')} stopped: ${stopped.length > 1 ? 'their terminals are' : 'its terminal is'} gone, and nobody comes back by itself` : null,
+      parts.length ? `${!gone.size ? 'All workers idle' : gone.size < activeEntries.length ? 'The others are idle' : 'Nobody is at work,'} with ${parts.join(' and ')}` : null,
+    ].filter(Boolean).join('. '),
+    stopped,
     unaddressedSeqs,
     unreadMentions,
   };

@@ -655,5 +655,5 @@ test('skill pages: every rule of the quest is still on one of them, however shor
   assert.match(page('side-quests'), /Only you start challengers and answer findings/);
   // What steps 6 and 7 say about proof, when the work is in more than one repository too.
   const evidence = page('evidence');
-  for (const rule of ['stays up', 'Other repositories', 'changed no files', 'cover each repository', '<commit>, <commit> whole quest', '`check: "eval"`', 'decision you made', 'also runs below Strict', '`output: ""`', 'look at a window', 'opens with them', 'how many of the level', 'only reads tests nothing', 'everything runs again on the final commit']) assert.match(evidence, new RegExp(rule), rule);
+  for (const rule of ['stays up', 'those the steps\' `owns` lie in, and no other', 'changed no files', 'cover each repository', '<commit>, <commit> whole quest', '`check: "eval"`', 'decision you made', 'also runs below Strict', '`output: ""`', 'look at a window', 'opens with them', 'how many of the level', 'only reads tests nothing', 'everything runs again on the final commit']) assert.match(evidence, new RegExp(rule), rule);
 });

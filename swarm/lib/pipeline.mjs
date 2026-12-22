@@ -1,6 +1,7 @@
 // The pipeline rules a plan has to follow, on top of gate.mjs. Each group has its own file; this one has the plan's
 // sections, the finish line and the approved designs.
 import { agentFailures, buildingSteps, parseAgents } from './agents.mjs';
+import { reposInside } from './repos.mjs';
 import { evalChanges, proofLevel, readProofPlan } from './evidence.mjs';
 import { FENCE, beforeApproval, parseSteps, section, stepName } from './gate.mjs';
 import { readRecipe, recipeFailures } from './recipes.mjs';
@@ -55,6 +56,12 @@ function proofFailures(text) {
   return [...proof.problems, ...proofLevel({ plan: proof, owns: ownsOf(text) }).problems];
 }
 
+/** The plan names each repository, since a report covers no other: a folder above them does not. */
+const repoFailures = (text, { plan = {} }) => parseSteps(text).flatMap((s) => s.owns.flatMap((place) => {
+  const inside = reposInside(plan.cwd || process.cwd(), place);
+  return inside.length ? [`Step ${s.id} (${stepName(s)}) owns ${place}/, a folder without git with repositories in it: say which one: ${inside.slice(0, 10).join(', ')}`] : [];
+}));
+
 /** The approved proof plan and its level. Nothing for a plan proposed before these rules: that quest goes on without them. */
 function frozenProof(text) {
   const proof = readProofPlan(text);
@@ -101,7 +108,7 @@ export function checkSmallJob(plan, small, readers) {
 }
 
 /** Every check a plan has to pass under these rules. A new group of rules adds its own function here. */
-const PLAN_CHECKS = [finishLineFailures, agentFailures, smallJobFailures, designFailures, proofFailures, recipeFailures];
+const PLAN_CHECKS = [finishLineFailures, agentFailures, smallJobFailures, designFailures, proofFailures, repoFailures, recipeFailures];
 export const pipelineFailures = (text, context) => PLAN_CHECKS.flatMap((check) => check(text, context));
 
 const asBuilding = (s) => ({ id: s.id, name: stepName(s), owners: [s.owner.toLowerCase()], owns: s.owns });

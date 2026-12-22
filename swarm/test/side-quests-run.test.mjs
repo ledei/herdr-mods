@@ -145,7 +145,7 @@ test('an older session that saves plan.json without knowing about Pause does not
 test('a damaged pause file starts nobody and says which file', async () => {
   const s = await setup().approve();
   fs.writeFileSync(path.join(s.appHome, 'data', 'herdr-swarm', s.id, 'run.json'), '{"pause":');
-  await assert.rejects(s.add('build', { workspace: 'split', step: '1' }), /cannot be read.*run\.json/);
+  await assert.rejects(s.add('build', { workspace: 'split', step: '1' }), (e) => /How the quest is paused cannot be read/.test(e.message) && /run\.json/.test(e.todo));
   assert.deepEqual(s.started(), []);
 });
 
@@ -209,6 +209,13 @@ test('a start that fails on the way gives its place back', async () => {
   delete s.hooks['git -C'];
   assert.deepEqual([s.run().starting, s.run().runs], [{}, 0]);
   await s.add('build', { step: '1' });
+});
+
+test('without side quests nobody is left out of the 12 at work, whatever role an agent was started with', async () => {
+  const s = await setup().approve();
+  updateMembers(s.appHome, s.id, (m) => { for (let i = 0; i < 12; i++) m.members[`old-${i}`] = { name: `old-${i}`, role: 'coordinator', status: 'working', terminal: `t9${i}`, briefSeq: 0 }; });
+  for (let i = 0; i < 12; i++) s.terminal(`t9${i}`);
+  await assert.rejects(s.add('build', { workspace: 'split', step: '1' }), /12 agents are at work, and 12 is the most/);
 });
 
 test('how many work at once follows who is at work and the free memory, up to 12', async () => {
@@ -448,20 +455,85 @@ test('records: a change riskier than planned adds the missing lanes', async () =
   assert.deepEqual(Object.keys(s.lists().tasks[0].lanes).sort(), ['builder', 'checker', 'prover', 'researcher']);
 });
 
-test('a post and a change to the lists get through however often others were quicker', async () => {
+/** Somebody else changes the lists with `change(lists, n)` while git is asked, `times` times; returns how often that was. */
+function meanwhile(s, times, change) {
+  let n = 0;
+  s.hooks['git -C'] = (args) => { if (args.includes('HEAD') && n < times) { const lists = s.lists(); change(lists, ++n); writeLists(s.appHome, s.id, lists); } };
+  return () => n;
+}
+const headsAsked = (s, from) => s.calls.slice(from).filter((c) => c[0] === 'git' && c.includes('HEAD')).length;
+const row = (path, repo, commit, quest) => ({ repo, path, quests: [quest], tasks: [], by: [], commits: [commit], check: null });
+
+test('a post and a change to the lists get through however often others changed what they are about', async () => {
   const s = await running();
   await s.add('build-1', { step: '1', lane: 'builder' }, 'housec');
   s.commit(s.members()['build-1'].worktreePath, { 'src/p1/a.js': 'x\n' });
-  /** Somebody else writes the lists while git is asked, this many times. */
-  const busy = (times) => { let n = 0; const end = () => n; s.hooks['git -C'] = (args) => { if (args.includes('HEAD') && n < times) { const lists = s.lists(); lists.tasks[2].seen = `${times}-${++n}`; writeLists(s.appHome, s.id, lists); } }; return end; };
-  const first = busy(44);
+  const first = meanwhile(s, 44, (lists, n) => { lists.tasks[0].seen = n; });
   await s.post('build-1', 'built it');
   assert.equal(first(), 44);
   assert.equal(s.lists().tasks[0].lanes.builder.state, 'done');
   s.git('merge', '-q', '--no-edit', s.members()['build-1'].branch);
-  const second = busy(44);
+  const second = meanwhile(s, 44, (lists, n) => { lists.files.push(row(`src/p3/${n}.js`, lists.repos[0], s.git('rev-parse', 'HEAD'), 's2')); });
   await s.side('change');
   assert.equal(second(), 44);
+});
+
+test('what other side quests do in the meantime costs a post and a finish no new try, and none of it is lost', async () => {
+  const s = await running();
+  const a = standIns(s);
+  await s.add('build-9', { step: '1', lane: 'builder' }, 'housec');
+  s.commit(s.members()['build-9'].worktreePath, { 'src/p1/a.js': 'x\n' });
+  const others = (lists, n) => { lists.tasks[2].seen = n; lists.cases.find((c) => c.quest === 's2').seen = n; lists.files = [...lists.files.filter((f) => f.path !== 'src/p3/a.js'), row('src/p3/a.js', lists.repos[0], `${n}`.padStart(7, 'a'), 's2')]; };
+  const quiet = async (what) => { const from = s.calls.length; await what(); return headsAsked(s, from); };
+  const kept = (n) => { const l = s.lists(); assert.deepEqual([l.tasks[2].seen, l.files.find((f) => f.path === 'src/p3/a.js').commits], [n, [`${n}`.padStart(7, 'a')]], 'what they wrote is still there'); };
+  let n = meanwhile(s, 500, others);
+  assert.ok(await quiet(() => s.post('build-9', 'built it')) < 12);
+  assert.equal(s.lists().tasks[0].lanes.builder.state, 'done');
+  kept(n());
+  await a.merge(s.members()['build-9'].branch);
+  await s.add('check-9', { step: '1', lane: 'checker' }, 'housec');
+  assert.ok(await quiet(() => a.check('check-9', '1', { cases: [{ id: 's1.1', result: 'pass' }] })) < 12);
+  assert.equal(s.lists().files.find((f) => f.path === 'src/p1/a.js').check?.by, 'check-9');
+  kept(n());
+  delete s.hooks['git -C'];
+  const l = s.lists();
+  l.files = l.files.filter((f) => f.path !== 'src/p3/a.js');
+  writeLists(s.appHome, s.id, l);
+  await a.lane('housec', { task: '2', lane: 'builder' });
+  await a.lane('housec', { task: '2', lane: 'checker' });
+  await a.cases('housec', 's1');
+  n = meanwhile(s, 500, others);
+  await s.side('finish', {}, 'housec');
+  assert.ok(n() < 30, `${n()} tries`);
+  assert.ok(s.lists().quests[0].locked);
+  kept(n());
+});
+
+test('a file of the step that changes while its result is posted: git is asked again, and the result for older code is refused', async () => {
+  for (const about of ['step', 'case', 'journey']) {
+    const s = await running();
+    const a = standIns(s);
+    await a.lane('housec', { task: '1', lane: 'builder' });
+    await s.add('check-1', about === 'journey' ? { workspace: 'reviewer' } : { step: '1', lane: 'checker' }, about === 'journey' ? 'coordinator' : 'housec');
+    const at = a.head();
+    // For the case and the journey it is a file of another step.
+    const file = about === 'step' ? 'src/p1/a.js' : 'src/p2/a.js';
+    let done = false;
+    s.hooks['git -C'] = (args) => {
+      if (done || !args.includes('rev-parse')) return;
+      done = true;
+      const commit = s.commit(s.cwd, { [file]: 'newer\n' });
+      const lists = s.lists();
+      const known = lists.files.find((f) => f.path === file);
+      if (known) Object.assign(known, { commits: [...known.commits, commit], check: null }); else lists.files.push(row(file, lists.repos[0], commit, 's1'));
+      writeLists(s.appHome, s.id, lists);
+    };
+    const post = about === 'journey'
+      ? s.post('check-1', `VERIFIED ${at} whole quest`, { ...proofAt(at), cases: [{ id: 'journey', result: 'pass' }] })
+      : s.post('check-1', `VERIFIED ${at} step 1`, { ...proofAt(at), ...(about === 'case' ? { cases: [{ id: 's1.1', result: 'pass' }] } : {}) });
+    await assert.rejects(post, /older code/, about);
+    assert.equal(done, true);
+  }
 });
 
 /** A quest whose first step has files in two repositories, both built and on the lists. */
@@ -532,13 +604,13 @@ test('git that does not answer: a result for the lists is refused for now, not k
 
 test('what the panel shows is in words for a person; what an agent should do is a field of its own', async () => {
   const s = await running();
-  const agentWords = /Start nobody|withoutRecord|force: true|--seen|swarm_/;
+  const agentWords = /JSON|EEXIST|ENO|Start nobody|withoutRecord|force: true|--seen|swarm_/;
   const lists = path.join(s.appHome, 'data', 'herdr-swarm', s.id, 'side-quests.json');
   const good = fs.readFileSync(lists, 'utf8');
   for (const [text, words] of [['{"half', /cannot be read/], ['{}', /are damaged/]]) {
     fs.writeFileSync(lists, text);
     const r = await s.cli(['pause', s.id, 'Trust'], inShell);
-    assert.deepEqual([r.ok, words.test(r.error), agentWords.test(r.error), r.todo], [false, true, false, 'Start nobody and put the file back from a copy.'], r.error);
+    assert.deepEqual([r.ok, words.test(r.error), agentWords.test(r.error), /^Start nobody and put the file back from a copy\./.test(r.todo)], [false, true, false, true], r.error);
   }
   await assert.rejects(s.side('next', {}, 'housec'), (e) => /damaged/.test(e.message) && /Start nobody/.test(e.todo));
   fs.writeFileSync(lists, good);

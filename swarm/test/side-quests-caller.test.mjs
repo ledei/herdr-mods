@@ -1,0 +1,107 @@
+// Who calls the engine: Codex starts its MCP server without HC_TERMINAL_ID, so the chat above it has to say it.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import readline from 'node:readline';
+import { BIN, PROVEN, proofAt, running, setup } from './fake/side-run.mjs';
+
+const PARENT = path.join(import.meta.dirname, 'fake', 'herdr-chat-parent.mjs');
+const chatFile = (s, chat, more) => {
+  const dir = path.join(s.appHome, 'data', 'herdr-chat', 'chats');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `${chat}.json`), JSON.stringify({ v: 1, chat, startedAt: 1, ...more }));
+};
+/** A swarm server as Codex starts it in the chat of `name`: no terminal id, its host above it. `known`: the chat is in the registry. */
+function codex(t, s, name, { known = true } = {}) {
+  const child = spawn(process.execPath, [PARENT, process.execPath, BIN, 'mcp'], { env: s.env, stdio: ['pipe', 'pipe', 'inherit'] });
+  t.after(() => child.stdin.end());
+  const { terminal, chatId } = s.members()[name];
+  if (known) chatFile(s, chatId, { terminal, pid: child.pid });
+  const lines = readline.createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  let id = 0;
+  return async (tool, args = {}) => {
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name: tool, arguments: { swarm_id: s.id, ...args } } })}\n`);
+    const { result } = JSON.parse((await lines.next()).value);
+    if (result.isError) throw new Error(result.content[0].text);
+    return JSON.parse(result.content[0].text);
+  };
+}
+
+test('a side coordinator in Codex runs its side quest: its server finds the chat above it', async (t) => {
+  const s = await running();
+  const call = codex(t, s, 'housec');
+  const { next } = await call('swarm_side_quest', { do: 'next' });
+  assert.deepEqual([next.do, next.task, next.lane], ['start', '1', 'builder'], next.text);
+  await call('swarm_add', { name: 'build-1', brief: 'build it', task: 't', step: '1', lane: 'builder' });
+  assert.equal(s.members()['build-1'].startedBy, 'housec');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(s.hcDir, `${s.members()['build-1'].terminal}.json`))).parent, s.members().housec.terminal, 'it is its child, as from any other coordinator');
+  await assert.rejects(call('swarm_side_quest', { do: 'stop', quest: 'Trust', why: 'x' }), /run by @trustc/);
+});
+
+test('a builder in Codex is no coordinator, and its own post counts', async (t) => {
+  const s = await running();
+  await s.add('build-1', { step: '1', lane: 'builder' }, 'housec');
+  const call = codex(t, s, 'build-1');
+  for (const [tool, args] of [['swarm_side_quest', { do: 'stop', quest: 's1', why: 'x' }], ['swarm_kill', { name: 'housec' }], ['swarm_report', { text: 'x' }], ['swarm_decide', { kind: 'made', what: 'x', why: 'y' }]]) {
+    await assert.rejects(call(tool, args), /for the coordinator only/, tool);
+  }
+  await assert.rejects(call('swarm_add', { name: 'build-2', brief: 'x', task: 't', step: '3', lane: 'builder' }), /only the coordinators start agents/);
+  assert.equal(s.lists().quests[0].stopped ?? null, null);
+  s.commit(s.members()['build-1'].worktreePath, { 'src/p1/a.js': 'x\n' });
+  assert.match((await call('swarm_post', { from: 'build-1', to: ['housec'], text: 'built it', kind: 'done' })).note, /Recorded: 1 changed file/);
+});
+
+test('nobody can tell who calls: what is for coordinators is refused, with the command to run instead', async (t) => {
+  const s = await running();
+  const call = codex(t, s, 'housec', { known: false });
+  const args = { do: 'raise', step: '1', level: 'Strict', why: "it's risky" };
+  const e = await call('swarm_side_quest', args).then(() => null, (e) => e);
+  assert.match(e?.message ?? 'let through', /cannot tell which agent is calling/);
+  const [command] = /\S*herdr-swarm'? call swarm_side_quest '.*'(?=\n|$|\. )/.exec(e.message) ?? assert.fail(e.message);
+  const said = await new Promise((resolve) => { let out = ''; const sh = spawn('/bin/sh', ['-c', `set -- ${command.slice(command.indexOf(' call '))}; printf %s "$3"`]); sh.stdout.on('data', (d) => { out += d; }); sh.on('close', () => resolve(out)); });
+  assert.deepEqual(JSON.parse(said), { swarm_id: s.id, ...args }, 'the same call, quoted for a shell');
+  for (const [tool, args] of [['swarm_add', { name: 'build-1', brief: 'x', task: 't', step: '1', lane: 'builder' }], ['swarm_kill', { name: 'housec' }], ['swarm_report', { text: 'x' }], ['swarm_switch', { name: 'housec', provider: 'claude' }], ['swarm_decide', { kind: 'made', what: 'x', why: 'y' }]]) {
+    await assert.rejects(call(tool, args), /cannot tell which agent is calling/, tool);
+  }
+  assert.equal((await call('swarm_side_quest', { do: 'next' }).catch((e) => e)) instanceof Error, true);
+  assert.ok((await call('swarm_read', {})).swarmId ?? true, 'reading is for everybody');
+  const cli = await s.cli(['call', 'swarm_side_quest', JSON.stringify({ swarm_id: s.id, do: 'next' })]);
+  assert.deepEqual([cli.ok, /herdr-swarm/.test(cli.error), /call swarm_side_quest/.test(cli.todo)], [false, false, true], 'the person reads no command');
+  assert.equal((await s.cli(['call', 'swarm_side_quest', JSON.stringify({ swarm_id: s.id, do: 'next' })], { HC_TERMINAL_ID: s.members().housec.terminal })).ok, true);
+});
+
+test('the panel has no terminal id either: its buttons work in a quest with side quests', async () => {
+  const s = await running();
+  await s.add('build-1', { step: '1', lane: 'builder' }, 'housec');
+  const app = s.make(undefined, { parentCommand: () => '/Applications/Herdr.app/Contents/MacOS/Herdr\n' });
+  await app.callTool('swarm_kill', { swarm_id: s.id, name: 'build-1' });
+  assert.equal(s.members()['build-1'].status, 'killed');
+  await app.callTool('swarm_kill', { swarm_id: s.id, name: 'all' });
+});
+
+test('a quest without side quests goes by the terminal id alone, as before', async () => {
+  const s = await setup().approve();
+  await s.add('build', { workspace: 'split', step: '1' });
+  const { terminal, chatId } = s.members().build;
+  chatFile(s, chatId, { terminal, pid: process.pid });
+  const bare = s.make(undefined, { hostCommandRe: /node/ });
+  await bare.callTool('swarm_decide', { swarm_id: s.id, kind: 'made', what: 'x', why: 'y', evidence: 'z', undo: 'w' });
+  assert.equal(s.posts().at(-1).kind, 'decision');
+});
+
+test('nobody can tell who posts: a result or finished work is refused with the command to run, a plain message is not', async (t) => {
+  const s = await running();
+  await s.add('build-1', { step: '1', lane: 'builder' }, 'housec');
+  s.commit(s.members()['build-1'].worktreePath, { 'src/p1/a.js': 'x\n' });
+  const call = codex(t, s, 'build-1', { known: false });
+  const post = (text, more = {}) => call('swarm_post', { from: 'build-1', to: ['housec'], text, ...more });
+  await assert.rejects(post('built it', { kind: 'done' }), /own work.*cannot tell which agent is calling[\s\S]*call swarm_post /);
+  await s.add('check-9', { workspace: 'reviewer' });
+  const tester = codex(t, s, 'check-9', { known: false });
+  await assert.rejects(tester('swarm_post', { from: 'check-9', to: ['coordinator'], text: `VERIFIED ${s.git('rev-parse', 'HEAD')} step 2`, kind: 'review', ...proofAt(s.git('rev-parse', 'HEAD')) }), /own test result.*cannot tell which agent is calling[\s\S]*call swarm_post /);
+  assert.equal(s.posts().some((p) => ['done', 'review'].includes(p.kind)), false);
+  assert.equal(s.lists().tasks[0].lanes.builder.state, 'running');
+  assert.equal((await post('halfway')).seq > 0, true);
+});
