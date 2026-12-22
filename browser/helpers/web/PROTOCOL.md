@@ -508,18 +508,22 @@ An agent's own input never counts: its clicks go to the view directly, and its u
 
 **Which tabs.** An agent's own tab (key `browser-agent:<group>:<tab id>`), when its group has a terminal; and a user tab (key: its id, `browser:<n>`) that the map lists with an agent as driver. In any other tab nothing happens.
 
-**The report.** Swift stops the agent at once in memory and writes one request file `{op: "pause", key, why: "person", at, terminal?, helper?}` in `data/panel/ask/` (`terminal` and `helper` for an own tab only). It writes no other while the tab is paused.
+**The report.** Swift stops the agent at once in memory and writes one request file `{op: "pause", key, why: "person", at, terminal?, helper?}` in `data/panel/ask/` (`terminal` and `helper` for an own tab only). Another click while the tab is paused reports nothing new.
 
 **Is it paused?** Swift reads `data/panel/owners.json` for each action, so Continue counts from the next action:
 - `paused[key]` is in the map: yes. For an own tab only when its `helper` is this run's id: tab ids start again in the next run. A user tab's pause survives a restart of herdr-web this way.
-- Else Swift's own stop counts for at most 2 s, until the map shows it, and not once `cleared[key]` is at or after it.
+- Else Swift's own stop counts, with no time limit, until the map answers it: with `paused[key]`, or with `cleared[key]` at or after it.
 - A missing or broken map changes nothing: the last good one counts.
 
-**Refused while paused:** `navigate`, `click`, `type`, `key`, `form_input`, `scroll`, `javascript`, `tabs` with `close` of that tab, and `select_element` while the panel shows that tab. The answer comes at once and is owners.js `isPaused`'s text. It is checked when a queued request starts, again just before a click by `ref` and before a script runs, and between the keys of a `key` request; that answer says `<i> of <n> keys were pressed, the rest were not.` in place of `Nothing was done.` Everything that reads or waits still works. A script already running is not stopped.
+**No answer yet.** Every 2 s Swift files the report again, with the same `at` in the body and a new time in the file name, and after it the refusals so far; refusals missing from the map when it shows the pause are filed once more. It keeps the last 10 of these files. A header that never answers leaves the agent stopped, with no Continue: closing the tab, or hiding the panel, ends it.
 
-**Refusals** are reported once per pause and agent as `{op: "refused", key, at, terminal}`, so that Continue wakes the agent.
+**Refused while paused:** `navigate`, `click`, `type`, `key`, `form_input`, `scroll`, `javascript`, `tabs` with `close` of that tab, `tabs` with `new` or with `select` of another tab while the panel shows that tab (the person would see, and type in, another page), and `select_element` while the panel shows that tab. The answer comes at once and is owners.js `isPaused`'s text. It is checked when a queued request starts, again just before a click by `ref` and before a script runs, and between the keys of a `key` request; that answer says `<i> of <n> keys were pressed, the rest were not.` in place of `Nothing was done.` Everything that reads or waits still works. A script already running is not stopped.
+
+**Refusals** are reported, once per pause and agent and again only as above, as `{op: "refused", key, at, terminal}`, so that Continue wakes the agent.
 
 **After the pause** the first action there is refused once with `The pause on this tab is over, and the page may have changed. Nothing was done: read the page again (browser_read_page) before you act.`, unless the agent read the page since (`ax`, `screenshot` or `get_page_text`).
+
+**Known limits.** Text that arrives with no key going down (dictation, the emoji picker) and going back or forward with a swipe do not pause.
 
 **For panel-header** the mod publishes shared `browser.tabs` `{helper, own}`: the `groups` event's `helper`, and the key of every agent tab in all groups.
 

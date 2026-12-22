@@ -954,6 +954,7 @@ func activate(_ t: Tab) {
 func closeTab(_ t: Tab) {
   guard let g = t.group, let i = g.tabs.firstIndex(where: { $0 === t }) else { return }
   let pid = webPid(t.web)
+  stepped[pauseKey(t)] = nil // closing the tab ends our own stop there
   g.tabs.remove(at: i)
   tabsById.removeValue(forKey: t.id)
   t.web.stopLoading(); t.web.removeFromSuperview()

@@ -79,9 +79,10 @@ export default class PanelHeader extends View {
     try {
       const r = await exec("/bin/ls", ["-1", dir]);
       for (const name of freshAsks(r.stdout.split("\n"), this.seenAsks, this.askStart - PAUSE_GRACE_MS)) {
-        this.seenAsks.add(name);
         try {
-          const req = await this.trusted(JSON.parse((await readTextFile(`${dir}/${name}`)) ?? ""));
+          const text = await readTextFile(`${dir}/${name}`); // a failed read throws: not seen, so the next scan reads it again
+          this.seenAsks.add(name);
+          const req = await this.trusted(JSON.parse(text ?? ""));
           if (req && (PAUSE_OPS.has(req.op) || Number(name.slice(0, 14)) >= this.askStart)) this.queue.push(req);
         } catch (e) { log.error("ask-file", e); }
       }

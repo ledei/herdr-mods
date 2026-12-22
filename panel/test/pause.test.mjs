@@ -26,8 +26,10 @@ test("pause: the agent that drives the tab is held, and the entry lies beside ta
   assert.deepEqual(r.events.map((e) => [e.type, e.tab, e.by]), [["pause", TAB, "t21"]]);
 });
 
-test("pause: a click where no agent works pauses nothing; a key we do not know is dropped", () => {
-  for (const key of [TAB, SIM, CANVAS]) assert.deepEqual(O.pause(emptyOwners(), { key, why: "person", at: 1 }, { now: 1 }), { owners: emptyOwners(), events: [] });
+test("pause: a click where no agent works pauses nothing and is answered: that report is over; a key we do not know is dropped", () => {
+  for (const key of [TAB, SIM, CANVAS]) assert.deepEqual(O.pause(emptyOwners(), { key, why: "person", at: 1 }, { now: 5 }), { owners: { ...emptyOwners(), cleared: { [key]: 1 } }, events: [] });
+  // An own tab's helper always names the agent: without one it is no helper's report, and must not end a real stop.
+  assert.deepEqual(O.pause(emptyOwners(), { key: OWN, why: "person", at: 1 }, { now: 5 }).owners, emptyOwners());
   for (const key of ["prs", "__proto__", "simulator", "browser:x", "", undefined]) assert.deepEqual(O.pause(driven(), { ...fe, key, why: "stuck", at: 1 }, { now: 1 }).owners, driven());
 });
 
@@ -42,7 +44,7 @@ test("pause: everyone who used the device lately waits, in a quest or not; an ol
 test("pause: the agent the bar names as driving the Simulator is held however long ago it tapped, unless it works on another device", () => {
   const o = take(simUsed(fe), { ...fe, tabId: "simulator", kind: "simulator" }, 55).owners, late = 50 + 2 * O.USE_MS;
   assert.deepEqual(O.pause(o, { key: SIM, why: "person", at: late }, { now: late }).owners.paused?.[SIM]?.held.map((h) => h.by), ["t21"]);
-  assert.equal(O.pause(o, { key: "simulator:UDID-2", why: "person", at: 60 }, { now: 60 }).owners, o, "it uses UDID-1 now");
+  assert.equal(O.pause(o, { key: "simulator:UDID-2", why: "person", at: 60 }, { now: 60 }).owners.paused, undefined, "it uses UDID-1 now");
 });
 
 test("pause: another device, tab or canvas keeps working; the paused one refuses everybody", () => {
@@ -140,6 +142,26 @@ test("a report from before Continue, read late, does not pause again; a new clic
   const o = O.resume(paused(), { [TAB]: 100 }, 200).owners;
   assert.equal(O.pause(o, { key: TAB, why: "person", at: 150 }, { now: 210 }).owners, o);
   assert.ok(O.pause(o, { key: TAB, why: "person", at: 201 }, { now: 210 }).owners.paused[TAB]);
+});
+
+test("the same pause filed again changes nothing: not while paused, not after Continue or Take back, whoever drives by then", () => {
+  const again = { key: TAB, why: "person", at: 100 };
+  const on = paused();
+  assert.equal(O.pause(on, again, { now: 2100 }).owners, on);
+  for (const over of [O.resume(on, { [TAB]: 100 }, 3000).owners, O.takeBack(on, TAB, 3000).owners]) {
+    const o = take(release(over, TAB, "t21", 3000).owners, { ...be, tabId: TAB, kind: "browser" }, 3001).owners;
+    assert.equal(o.tabs[TAB].driver, "t23");
+    assert.equal(O.pause(o, again, { now: 4100 }).owners, o);
+  }
+  const gone = release(driven(), TAB, "t21", 90).owners; // nobody left to hold: answered once
+  const o = O.pause(gone, again, { now: 2100 }).owners;
+  assert.equal(O.pause(o, again, { now: 4100 }).owners, o);
+});
+
+test("an own tab's pause from a new browser helper takes the place of an earlier run's", () => {
+  const was = O.pause(emptyOwners(), { ...be, key: OWN, why: "person", at: 10, helper: "h1" }, { now: 10 }).owners;
+  const o = O.pause(was, { ...fe, key: OWN, why: "person", at: 20, helper: "h2" }, { now: 30 }).owners;
+  assert.deepEqual([o.paused[OWN].at, o.paused[OWN].helper, o.paused[OWN].held.map((h) => h.by)], [20, "h2", ["t21"]]);
 });
 
 test("refused: an agent the pause did not name is held too; without a pause, or from before it, nothing changes", () => {

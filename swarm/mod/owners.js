@@ -124,7 +124,8 @@ export function takeBack(o, tabId, now, key = tabId) {
 //
 // owners.paused  = { [key]: {kind: "browser"|"simulator"|"atelier", why: "person"|"stuck", at, held: [{by, name?, provider?,
 //                    quest?, quests?, refused?}], tried?, helper?, drive?} }
-// owners.cleared = { [key]: at }    when the key's last pause ended (Continue, Take back, closed, ended); kept a day
+// owners.cleared = { [key]: at }    when the key's last pause ended (Continue, Take back, closed, ended), or the at of a
+//                    report with nobody to hold; kept a day
 // owners.chats   = { [terminal]: chat id, or "" for no chat }    held agents, drivers and those taken back from, as last seen live
 // owners.uses    = { [key]: { [terminal]: {at, by, name?, provider?, quest?, quests?} } }   simulator and atelier, USE_MS
 //
@@ -139,14 +140,19 @@ export function takeBack(o, tabId, now, key = tabId) {
 //
 // Who may write it: panel-header only. Anyone may ASK it to, by a request file (guard.mjs writeAskFile, data/panel/ask/):
 //   {op: "pause", key, why, at, terminal?, tried?, helper?}  a helper or a stuck agent. It can only stop work. terminal:
-//       an agent to hold (needed for an own tab). Dropped when no agent uses that key.
+//       an agent to hold (needed for an own tab). When no agent uses that key it pauses nothing.
 //   {op: "used" | "refused", key, at, terminal}  a tool door: this agent acted on that device or canvas, or was refused
 //       there (then Continue wakes it; terminal is required). guard.mjs pauseGate files both. A door that is not Node (the
 //       Browser's) files "refused" itself, once per pause and agent; a browser key needs no "used".
 //   The file: <14-digit ms>-<[a-z0-9]+>.json, JSON, 0600, written under a name starting with "." and then renamed.
 // Continue is the person's: only the bar sends it, in process, as shared "panel.continue" {[key]: the pause's at}. No file
-// op ends a pause. A restart or reload keeps it, also of a chat's host: the chat's new terminal takes its place (follow). A helper that also stops by itself, before the map shows the pause, does so
-// for at most 2 s; from then on the map decides, and cleared[key] >= its report's at means that pause is over.
+// op ends a pause. A restart or reload keeps it, also of a chat's host: the chat's new terminal takes its place (follow). A helper stops
+// the agent by itself at once, and holds that stop with no time limit until the map answers its report: paused[key] (from
+// then on the map decides) or cleared[key] >= the report's at (that pause is over). While unanswered it files the report
+// again about every 2 s: the same at in the body, a new time in the file name, and any "refused" the map lacks after it.
+// So the header answers every pause it reads: it records it, or sets cleared[key] = at when there is nobody to hold. The
+// same report again changes nothing, also after Continue or Take back. A header that never answers leaves the agent
+// stopped; closing the tab or hiding the panel ends it.
 // Mods tell the header what their tabs show: shared "simulator.tabs" and "atelier.tabs" {keys: {[panel tab id]: key}}, and
 // "browser.tabs" {helper: id, own: [every agent tab id "browser-agent:...", in all chats]}.
 
@@ -172,8 +178,9 @@ export function isPaused(o, key) {
 }
 
 /** A pause is reported. req: {key, why, at, by?, tried?, helper?}; ctx: {now, keys?: {[panel tab]: key}}. Holds the agent
- *  it names, the driver or owner of that tab, and everyone who used the device or canvas lately; nobody: no pause. While
- *  paused, a new report only adds who else is held. One from before the key's last pause ended is old news. */
+ *  it names, the driver or owner of that tab, and everyone who used the device or canvas lately; nobody: no pause, and
+ *  cleared says so to the helper that waits for an answer. While paused, a new report only adds who else is held. One
+ *  from before the key's last pause ended is old news. */
 export function pause(o, req, { now, keys = {} }) {
   const same = { owners: o, events: [] };
   const key = req?.key, at = Math.min(Number.isFinite(req?.at) ? req.at : now, now);
@@ -183,11 +190,14 @@ export function pause(o, req, { now, keys = {} }) {
   const sim = kindOf(key) === "simulator" && o.tabs?.simulator?.mode === "driving-yours" ? o.tabs.simulator : null;
   const uses = (k) => recent(o, k, now).some((u) => u.by === sim.driver);
   if (sim && (uses(key) || !Object.keys(o.uses ?? {}).some((k) => k.startsWith("simulator:") && uses(k)))) on.push(sim);
-  const cur = pauseOf(o, key), held = [...(cur?.held ?? [])];
+  const was = pauseOf(o, key), cur = was?.helper && req.helper && was.helper !== req.helper ? null : was; // an earlier run's tab of that id
+  const held = [...(cur?.held ?? [])];
   for (const w of [...(req.by ? [req] : []), ...on.map((e) => ({ ...e, ...e.agent, by: e.driver })), ...recent(o, key, now)]) {
     if (!held.some((h) => h.by === w.by)) held.push(whoOf(w));
   }
-  if (held.length === (cur?.held.length ?? 0)) return same;
+  // An own tab's helper always names the agent: a report without one is not a helper's, and must not end its stop.
+  if (!held.length) return isAgentTabId(key) ? same : { owners: { ...o, cleared: { ...keptCleared(o, now), [key]: at } }, events: [] };
+  if (held.length === cur?.held.length) return same;
   const drive = on.some((e) => e.mode === "driving-yours");
   const next = cur ? { ...cur, held } : { kind: kindOf(key), why: req.why === "stuck" ? "stuck" : "person", at, held,
     ...(typeof req.tried === "string" && TRIED.test(req.tried) ? { tried: req.tried } : {}), ...(req.helper ? { helper: req.helper } : {}), ...(drive ? { drive: true } : {}) };
@@ -214,6 +224,8 @@ export function refused(o, req) {
   return { owners: { ...o, paused: { ...o.paused, [req.key]: { ...p, held } } }, events: [] };
 }
 
+const keptCleared = (o, now) => Object.fromEntries(Object.entries(o.cleared ?? {}).filter(([, at]) => now - at < DAY_MS));
+
 /** Lets go of the held agents that pred(key, held, pause) picks; a pause that holds nobody any more is over. */
 function letGo(o, now, type, pred) {
   const paused = {}, over = {}, events = [];
@@ -224,8 +236,7 @@ function letGo(o, now, type, pred) {
     for (const h of p.held) if (!held.includes(h)) events.push(pauseEvent(type, key, p, h, now));
   }
   if (!events.length) return { owners: o, events };
-  const cleared = Object.fromEntries(Object.entries(o.cleared ?? {}).filter(([, at]) => now - at < DAY_MS));
-  return { owners: { ...o, paused, cleared: { ...cleared, ...over } }, events };
+  return { owners: { ...o, paused, cleared: { ...keptCleared(o, now), ...over } }, events };
 }
 
 /** The person pressed Continue. pressed: shared "panel.continue", {[key]: the at of the pause it was pressed for}, so a

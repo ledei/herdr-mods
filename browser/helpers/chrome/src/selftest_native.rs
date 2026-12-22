@@ -953,10 +953,15 @@ impl Person {
         m["paused"] = paused;
         let _ = std::fs::write(&self.owners, m.to_string());
     }
-    /// What panel-header writes once it read the pause's request file.
+    /// How many pauses were reported: the same one filed again keeps its `at`.
+    fn pauses(&self) -> usize {
+        self.asks("pause").iter().map(|a| a.2["at"].as_u64()).collect::<std::collections::BTreeSet<_>>().len()
+    }
+    /// What panel-header writes once it read the pause's request files.
     fn record(&self, key: &str) -> Value {
         let a = self.asks("pause").pop().map(|x| x.2).unwrap_or(Value::Null);
-        self.write(json!({key: {"kind": "browser", "why": a["why"], "at": a["at"], "helper": a["helper"], "held": [{"by": "x"}]}}));
+        let held: Vec<_> = self.asks("refused").iter().map(|r| json!({"by": r.2["terminal"], "refused": true})).chain([json!({"by": "x"})]).collect();
+        self.write(json!({key: {"kind": "browser", "why": a["why"], "at": a["at"], "helper": a["helper"], "held": held}}));
         a
     }
     /// The person pressed Continue.
@@ -1003,6 +1008,10 @@ async fn pause_checks(home: &Path, base: &str, a: &mut Agent, b: &mut Agent, c: 
     let r = b.tool("browser_click", json!({"x": 640, "y": 400})).await;
     c.check("[b] pause: moving the pointer or switching tabs with cmd-2 pauses nothing", r.ok && me.asks("pause").is_empty(), &r.text);
 
+    b.tool("browser_tabs", json!({"action": "new"})).await;
+    let other = active_tab(b).await.1;
+    b.tool("browser_tabs", json!({"action": "select", "id": num})).await;
+
     // The person clicks: paused at once, before any map says so, and reported.
     me.click().await;
     let clicks = b.tool("browser_click", json!({"x": 640, "y": 400})).await;
@@ -1023,30 +1032,55 @@ async fn pause_checks(home: &Path, base: &str, a: &mut Agent, b: &mut Agent, c: 
     let asks = me.asks("pause");
     let (name, md, ask) = asks.first().cloned().unwrap_or_default();
     c.check(
-        "pause: reported once, as a request file panel-header reads",
-        asks.len() == 1 && md == 0o600 && ask["key"] == key.as_str() && ask["why"] == "person" && ask["terminal"] == "selftest-b" && ask["helper"].as_str().is_some_and(|h| !h.is_empty())
+        "pause: reported as one pause, in a request file panel-header reads",
+        me.pauses() == 1 && md == 0o600 && ask["key"] == key.as_str() && ask["why"] == "person" && ask["terminal"] == "selftest-b" && ask["helper"].as_str().is_some_and(|h| !h.is_empty())
             && name.len() > 20 && name[..14] == format!("{:014}", ask["at"].as_u64().unwrap_or(0)) && name.as_bytes()[14] == b'-' && name.ends_with(".json") && name[15..name.len() - 5].bytes().all(|x| x.is_ascii_lowercase() || x.is_ascii_digit()),
         format!("{asks:?}"),
     );
     let asks = me.asks("refused");
-    c.check("pause: the refusal is reported once, after the pause", asks.len() == 1 && asks[0].0 > name && asks[0].2["key"] == key.as_str() && asks[0].2["terminal"] == "selftest-b" && asks[0].2["at"].as_u64() >= ask["at"].as_u64(), format!("{asks:?}"));
+    c.check("pause: the refusal is reported after the pause", !asks.is_empty() && asks.iter().all(|a| a.2["at"] == asks[0].2["at"]) && asks[0].0 > name && asks[0].2["key"] == key.as_str() && asks[0].2["terminal"] == "selftest-b" && asks[0].2["at"].as_u64() >= ask["at"].as_u64(), format!("{asks:?}"));
     let r = a.tool("browser_navigate", json!({"url": format!("{base}/?free")})).await;
     let r2 = a.tool("browser_click", json!({"x": 640, "y": 400})).await;
     c.check("[a] pause: another agent keeps working", r.ok && r2.ok, format!("{} | {}", r.text, r2.text));
+    // The person looks at the paused page: no other tab takes its place. Elsewhere the agent may.
     let r = b.tool("browser_tabs", json!({"action": "new"})).await;
-    let (_, other) = active_tab(b).await;
+    let r2 = b.tool("browser_tabs", json!({"action": "select", "id": other})).await;
+    let r3 = b.tool("browser_tabs", json!({"action": "select", "id": num})).await;
+    let still = active_tab(b).await.1;
+    c.check("[b] pause: tabs new and select do not replace the paused page the person sees", paused(&r) && paused(&r2) && r3.ok && still == num, format!("{} | {} | {} | {still}", r.text, r2.text, r3.text));
     let r2 = b.tool("browser_click", json!({"x": 5, "y": 5, "tab": other})).await;
     let r3 = b.tool("browser_tabs", json!({"action": "close", "id": other})).await;
+    me.op(json!({"op": "show", "group": "user"})).await;
+    let r = b.tool("browser_tabs", json!({"action": "new"})).await;
+    let third = active_tab(b).await.1;
+    let r4 = b.tool("browser_tabs", json!({"action": "close", "id": third})).await;
     b.tool("browser_tabs", json!({"action": "select", "id": num})).await;
-    c.check("[b] pause: another tab of the same agent keeps working", r.ok && other != num && r2.ok && r3.ok, format!("{} | {} | {}", r.text, r2.text, r3.text));
+    me.op(json!({"op": "show", "group": "t:selftest-b"})).await;
+    c.check("[b] pause: another tab of the same agent keeps working; it may open one while the person sees another browser", r.ok && third != num && r2.ok && r3.ok && r4.ok, format!("{} | {} | {} | {}", r.text, r2.text, r3.text, r4.text));
 
-    // The map holds it from then on; a broken map does not free it; Continue frees it at once.
+    // No answer yet: it holds with no time limit, and is filed again with the click's own time, the refusal after it.
+    me.forget();
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    let r = b.tool("browser_click", json!({"x": 640, "y": 400})).await;
+    let r2 = b.tool("browser_navigate", json!({"url": format!("{base}/two")})).await;
+    let (again, refusals) = (me.asks("pause"), me.asks("refused"));
+    c.check("[b] pause: with no answer from the header it holds past 2 s", paused(&r) && paused(&r2), format!("{} | {}", r.text, r2.text));
+    c.check(
+        "pause: with no answer it is filed again about every 2 s: the same time inside, a new one in the name",
+        (2..=3).contains(&again.len()) && again.iter().all(|x| x.2 == ask && x.0 > name) && again[0].0[..14] != again[1].0[..14]
+            && refusals.len() == again.len() && refusals[0].0 > again[0].0 && refusals[0].2["terminal"] == "selftest-b",
+        format!("{again:?} {refusals:?}"),
+    );
+    // A late answer: the map holds it from then on, and nothing is filed any more.
     me.record(&key);
     tokio::time::sleep(Duration::from_millis(2300)).await;
+    me.forget();
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    c.check("pause: once the map shows it, it is not filed again", me.asks("pause").is_empty() && me.asks("refused").is_empty(), format!("{:?}", me.asks("pause")));
     let r = b.tool("browser_click", json!({"x": 640, "y": 400})).await;
     let _ = std::fs::write(&me.owners, "{not json");
     let r2 = b.tool("browser_click", json!({"x": 640, "y": 400})).await;
-    c.check("[b] pause: it holds past 2 s once the map lists it, and through a broken map", paused(&r) && paused(&r2), format!("{} | {}", r.text, r2.text));
+    c.check("[b] pause: it holds while the map lists it, and through a broken map", paused(&r) && paused(&r2), format!("{} | {}", r.text, r2.text));
     me.go_on(&key);
     let r = b.tool("browser_click", json!({"x": 640, "y": 400})).await;
     let r2 = b.tool("browser_click", json!({"x": 640, "y": 400})).await;
@@ -1056,12 +1090,26 @@ async fn pause_checks(home: &Path, base: &str, a: &mut Agent, b: &mut Agent, c: 
     for (what, k, mods) in [("a key", "x", 0), ("cmd-R", "r", 4)] {
         me.input(json!({"type": "key", "key": k, "mods": mods})).await;
         let r = b.tool("browser_scroll", json!({"dy": 10})).await;
-        let n = me.asks("pause").len();
+        let n = me.pauses();
         me.go_on(&key);
         b.tool("browser_read_page", json!({})).await;
         let r2 = b.tool("browser_scroll", json!({"dy": 10})).await;
         c.check(&format!("[b] pause: {what} of the person pauses; reading after Continue is enough"), paused(&r) && n == 1 && r2.ok, format!("{n} | {} | {}", r.text, r2.text));
     }
+
+    // The header found nobody to hold: `cleared` at the report's own time ends the stop, and an older one does not.
+    me.click().await;
+    let at = me.asks("pause").pop().and_then(|x| x.2["at"].as_u64()).unwrap_or(0);
+    me.map["cleared"][&key] = json!(at - 1);
+    me.write(json!({}));
+    let r = b.tool("browser_scroll", json!({"dy": 10})).await;
+    me.map["cleared"][&key] = json!(at);
+    me.write(json!({}));
+    b.tool("browser_read_page", json!({})).await;
+    let r2 = b.tool("browser_scroll", json!({"dy": 10})).await;
+    me.forget();
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    c.check("[b] pause: cleared at the report's time ends it and its repeats, an older one does not", paused(&r) && r2.ok && at > 0 && me.asks("pause").is_empty(), format!("{} | {} | {:?}", r.text, r2.text, me.asks("pause")));
 
     // A press of many keys stops midway: each key keeps the page busy for 40 ms.
     b.tool("browser_navigate", json!({"url": format!("{base}/two?keys")})).await;
@@ -1108,6 +1156,7 @@ async fn pause_checks(home: &Path, base: &str, a: &mut Agent, b: &mut Agent, c: 
     // A paused agent is idle: with more than 8 agent groups the longest idle one that nobody is attached to closes, but
     // not one with a paused tab.
     let mut raws = vec![];
+    let mut idle = String::new(); // the paused one's key
     for i in 0..10 {
         let g = format!("t:selftest-idle{i}");
         let hello = json!({"op": "hello", "v": 2, "role": "agent", "name": "selftest-idle", "group": g, "terminal": format!("selftest-idle{i}")});
@@ -1119,7 +1168,8 @@ async fn pause_checks(home: &Path, base: &str, a: &mut Agent, b: &mut Agent, c: 
                 me.forget();
                 me.op(json!({"op": "show", "group": g})).await;
                 me.click().await;
-                me.record(&format!("browser-agent:{g}:a{n}"));
+                idle = format!("browser-agent:{g}:a{n}");
+                me.record(&idle);
                 me.op(json!({"op": "show", "group": "user"})).await;
             }
             break;
@@ -1133,11 +1183,10 @@ async fn pause_checks(home: &Path, base: &str, a: &mut Agent, b: &mut Agent, c: 
     }
     c.check("pause: idle cleanup keeps a paused agent's tab and closes another", left.contains("selftest-idle0") && !left.contains("selftest-idle1\""), &left);
     drop(raws);
+    me.go_on(&idle);
 
     // The person's tab, driven by a.
     let id = "browser:9";
-    me.write(json!({}));
-    me.forget();
     me.op(json!({"op": "show", "group": "user"})).await;
     me.op(json!({"op": "tab", "id": id, "group": "user", "url": format!("{base}/?mine")})).await;
     let _ = user_url_until(&mut me.p, id, |u| u.contains("?mine")).await;

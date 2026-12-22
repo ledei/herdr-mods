@@ -211,6 +211,7 @@ func tabsTool(_ g: Group, _ j: Job) {
   switch a["action"] as? String ?? "list" {
   case "list": break
   case "new":
+    if let no = replacesPaused(g) { j.fail(no); return }
     guard g.tabs.count < 9 else { j.fail("At most 9 tabs"); return }
     var url: URL?
     if let u = a["url"] as? String { guard let x = agentURL(u) else { j.fail(urlRefused); return }; url = x }
@@ -225,6 +226,7 @@ func tabsTool(_ g: Group, _ j: Job) {
   case "select":
     guard let n = id else { j.fail("id is required"); return }
     guard let t = g.tabs.first(where: { $0.num == n }) else { j.fail("no tab \(n)"); return }
+    if t !== g.active, let no = replacesPaused(g) { j.fail(no); return }
     clipBegin(); j.guarded = true
     activate(t)
   case let x: j.fail("action must be list, new, close or select, not \"\(x)\""); return
@@ -562,7 +564,9 @@ let acts: Set<String> = ["navigate", "click", "type", "key", "form_input", "scro
 /// This run of herdr-web. An own tab's id starts again at a1 in the next run, so a pause of another run is not this tab's.
 let helperId = (0..<8).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
 struct Pause { let at: Int; var stuck = false; var tried: String? }
-var stepped: [String: Int] = [:] // pause key -> when the person stepped in: our own stop until the map shows it
+/// Our own stop, from the person's click until the map answers. `ask`: its report. `refused`: the agents refused by it.
+struct Stop { let at: Int; let ask: [String: Any]; var refused: [String] = []; var shown = false; var files: [URL] = [] }
+var stepped: [String: Stop] = [:] // by pause key
 var filedRefusals = Set<String>()
 var lastOwners: [String: Any] = [:]
 
@@ -575,15 +579,47 @@ func ownersMap() -> [String: Any] {
 func pauseKey(_ t: Tab) -> String { t.agent ? "browser-agent:\(t.group?.id ?? ""):\(t.id)" : t.id }
 func clearedAt(_ o: [String: Any], _ key: String) -> Int { ((o["cleared"] as? [String: Any])?[key] as? NSNumber)?.intValue ?? 0 }
 
-/// The pause on this tab now, or nil. The map decides; our own stop bridges the moment until the map shows it, 2 s at most.
+/// The map's pause on this tab. An own tab's only when it is of this run.
+func mapPause(_ o: [String: Any], _ t: Tab) -> [String: Any]? {
+  guard let p = (o["paused"] as? [String: Any])?[pauseKey(t)] as? [String: Any], !t.agent || p["helper"] as? String == helperId else { return nil }
+  return p
+}
+
+/// The pause on this tab now, or nil. Our own stop holds, however long, until the map answers it: from then on the map decides.
 func pausedNow(_ t: Tab) -> Pause? {
   let o = ownersMap(), key = pauseKey(t)
-  if let p = (o["paused"] as? [String: Any])?[key] as? [String: Any], !t.agent || p["helper"] as? String == helperId {
+  if let p = mapPause(o, t) {
+    stepped[key]?.shown = true
     return Pause(at: (p["at"] as? NSNumber)?.intValue ?? 0, stuck: p["why"] as? String == "stuck", tried: p["tried"] as? String)
   }
-  if let at = stepped[key], clearedAt(o, key) < at, ms(Date()) - at < 2000 { return Pause(at: at) }
+  if let s = stepped[key], !s.shown, clearedAt(o, key) < s.at { return Pause(at: s.at) }
   stepped[key] = nil
   return nil
+}
+
+/// Files our own stop again every 2 s until the map answers it: a header that was away, or lost the first file, still reads
+/// it. The refusals the map lacks go after it, or Continue would not wake those agents.
+func remind(_ t: Tab, _ key: String, _ at: Int) {
+  DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak t] in
+    guard let s = stepped[key], s.at == at else { return }
+    guard let t = t, tabsById[t.id] === t, pausedNow(t) != nil else { stepped[key] = nil; return }
+    let p = mapPause(ownersMap(), t)
+    let woken = (p?["held"] as? [[String: Any]] ?? []).filter { $0["refused"] as? Bool == true }.compactMap { $0["by"] as? String }
+    let now = ms(Date())
+    var files = s.files
+    if p == nil { files.append(fileAsk(s.ask, at: at, filed: now)) }
+    for term in s.refused where !woken.contains(term) { files.append(fileAsk(["op": "refused", "key": key, "terminal": term], at: now, filed: now + 1)) }
+    if p != nil { stepped[key] = nil; return }
+    while files.count > 10 { try? FileManager.default.removeItem(at: files.removeFirst()) } // a header that never reads them
+    stepped[key]?.files = files
+    remind(t, key, at)
+  }
+}
+
+/// Why this agent may not put another of its tabs in front, or nil: the person sees its paused page, and may be typing in it.
+func replacesPaused(_ g: Group) -> String? {
+  guard g.id == shownGroup, let cur = g.active, let p = pausedNow(cur) else { return nil }
+  return refuse(p, cur, g)
 }
 
 /// Why this agent may not act on the tab now, or nil. The first action after a pause ended is refused once, unless the
@@ -595,10 +631,12 @@ func pausedReason(_ t: Tab, _ g: Group) -> String? {
   return "The pause on this tab is over, and the page may have changed. Nothing was done: read the page again (browser_read_page) before you act."
 }
 
-/// owners.js isPaused's text, word for word. The refusal is reported once per pause and agent: then Continue wakes it.
+/// owners.js isPaused's text, word for word. The refusal is reported, once per pause and agent: then Continue wakes it.
 func refuse(_ p: Pause, _ t: Tab, _ g: Group) -> String {
   if let term = g.terminal, filedRefusals.insert("\(term)|\(pauseKey(t))|\(p.at)").inserted {
-    fileAsk(["op": "refused", "key": pauseKey(t), "terminal": term], at: max(ms(Date()), p.at + 1)) // sorts after the pause's own file
+    let at = max(ms(Date()), p.at + 1) // sorts after the pause's own file
+    fileAsk(["op": "refused", "key": pauseKey(t), "terminal": term], at: at, filed: at)
+    stepped[pauseKey(t)]?.refused.append(term)
   }
   let why = p.stuck ? "Paused as stuck: \(p.tried.map { "\($0), and nothing changed" } ?? "the last actions changed nothing")." : "Paused: the person stepped in on this tab."
   return "\(why) Nothing was done. Do not retry and do not work around it: end your turn and wait until the person presses Continue (you get a message). Then read the page again before you act\(p.stuck ? ", and try something else" : "; it may have changed")."
@@ -615,16 +653,18 @@ func stepIn(_ t: Tab) {
   } else {
     guard let e = (ownersMap()["tabs"] as? [String: Any])?[key] as? [String: Any], let d = e["driver"] as? String, d != "user" else { return }
   }
-  stepped[key] = at
-  fileAsk(ask, at: at)
+  stepped[key] = Stop(at: at, ask: ask)
+  fileAsk(ask, at: at, filed: at)
+  remind(t, key, at)
 }
 
-/// A request file for panel-header, as guard.mjs writeAskFile writes it.
-func fileAsk(_ ask: [String: Any], at: Int) {
+/// A request file for panel-header, as guard.mjs writeAskFile writes it. at: the report's own time; filed: the file name's.
+@discardableResult func fileAsk(_ ask: [String: Any], at: Int, filed: Int) -> URL {
   let dir = webDir.deletingLastPathComponent().appendingPathComponent("panel/ask")
   try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-  let name = String(format: "%014ld-%08x.json", at, UInt32.random(in: 0...UInt32.max))
+  let name = String(format: "%014ld-%08x.json", filed, UInt32.random(in: 0...UInt32.max))
   if let d = try? JSONSerialization.data(withJSONObject: ask.merging(["at": at]) { $1 }) { writeAtomic(dir.appendingPathComponent(name).path, d) }
+  return dir.appendingPathComponent(name)
 }
 
 /// Tests only (--ephemeral): {type: "down"|"up"|"move"|"key", x, y (from the window's top left), key, mods} as the
