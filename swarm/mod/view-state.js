@@ -201,13 +201,14 @@ function notPassed(posts, name, m) {
 const isChecker = (m) => m?.workspace === "reviewer" && /^(verifier|tester|reviewer|judge)\b/i.test(String(m.role || "").trim());
 
 /**
- * The newest test result about a plan step, from whichever tester: true a pass, false not one, null none yet. A result
+ * The newest test result about a plan step, from whichever tester: `pass` true, false or null (none yet), and `noAt`, the
+ * number of the post that failed it. A result
  * that names no step counts when it is from one of the step's own testers; one of theirs for the whole quest only takes a
  * pass back (lib/verdicts.mjs covers a step with it only after that step's own pass). As there, a commit that was passed
  * is not put in doubt by an INCONCLUSIVE, and from somebody whose results are saved only a saved pass counts.
  */
 function stepResult(posts, members, id, builders, testers) {
-  let pass = null, wholeNo = false;
+  let pass = null, wholeNo = false, noAt;
   const saves = new Set(), passed = new Set();
   for (const p of posts) {
     const from = p?.from;
@@ -217,13 +218,15 @@ function stepResult(posts, members, id, builders, testers) {
     if (saved) saves.add(from);
     if (yes && saves.has(from) && !saved) continue;
     if (said.result === "INCONCLUSIVE" && passed.has(p.verdict?.commit)) continue;
-    if (said.step === "whole") { if (own) wholeNo = !yes; continue; }
+    if (said.step === "whole") { if (own) { wholeNo = !yes; if (!yes) noAt = p.seq; } continue; }
     if (said.step === null ? !own : String(said.step) !== String(id)) continue;
     pass = yes;
     wholeNo = false;
+    if (!yes) noAt = p.seq;
     if (yes && p.verdict?.commit) passed.add(p.verdict.commit);
   }
-  return wholeNo ? false : pass;
+  const now = wholeNo ? false : pass;
+  return { pass: now, noAt: now === false ? noAt : undefined };
 }
 
 /** A worker whose latest post is kind "done" and who is idle again has finished: the Hearth, not the desk. */
@@ -519,8 +522,9 @@ export function deriveProgress(selected, workerNodes = []) {
  * The plan file's steps (`selected.planSteps`, each with the workers doing it), their status from those workers' raw
  * member records: blocked while one is blocked, working while one works, done once one posted done or merged proof.
  * The newest test result for the step overrules that (stepResult): not a pass, and it is not done; a pass, and it is.
- * Under the new rules (plan.rules) a building step with a tester is not done before there is one. Whoever was briefed
- * again and has handed in nothing since is at work on it, whatever they posted before.
+ * Under the new rules (plan.rules) a building step with a tester is not done before there is one. Whoever is at work and
+ * has handed in nothing since their last brief, or a builder since the check failed, is at work on it, whatever they
+ * posted before.
  * One that crashed or is stuck blocks its step too, unless a colleague works on it, or finished it while this one waited
  * (`via: "review"` when only a reviewer's review posts finish it). Workers with no step are `extra` (fix work), not steps.
  */
@@ -529,19 +533,20 @@ function planStepProgress(selected, planSteps) {
   const posts = [...(Array.isArray(selected?.earlierPosts) ? selected.earlierPosts : []), ...(Array.isArray(selected?.posts) ? selected.posts : [])];
   // For results, also what a tester without a step said before the posts the panel gets.
   const said = [...(Array.isArray(selected?.earlierDone) ? selected.earlierDone : []), ...posts].sort((a, b) => (a?.seq ?? -1) - (b?.seq ?? -1));
-  // Briefed again, at work, and nothing handed in since: what was handed in before is not this work.
-  const again = (name, m, live) => {
-    if (live !== "working" || !Number.isFinite(m.briefSeq)) return false;
-    const since = posts.filter((p) => p?.from === name && p.seq > m.briefSeq);
+  // At work, and nothing handed in since the last brief or the failed check: what was handed in before is not this work.
+  const again = (name, m, live, noAt) => {
+    const from = Math.max(...[m.briefSeq, noAt].filter(Number.isFinite));
+    if (live !== "working" || !Number.isFinite(from)) return false;
+    const since = posts.filter((p) => p?.from === name && p.seq > from);
     return !hasDonePost(since, name) && !proofOf(since, name)?.merged && !(isTester(m) && since.some((p) => p.kind === "review" || resultOf(p)));
   };
-  const stateOf = (name) => {
+  const stateOf = (name, noAt) => {
     const m = members[name];
     if (!m) return null;
     const live = isGone(m) ? "gone" : normalizeStatus(m);
     const open = notPassed(posts, name, m), why = troubleOf(selected, name, m), trouble = Boolean(why);
     const own = standing(selected, name, posts);
-    const redo = again(name, m, live);
+    const redo = again(name, m, live, noAt);
     const done = !redo && !open && (hasDonePost(own, name) || Boolean(proofOf(own, name)?.merged));
     const reviewed = !done && !open && /^(reviewer|verifier)$/i.test(String(m.role || "")) && live !== "working" && own.some((p) => p?.from === name && p.kind === "review");
     return {
@@ -556,9 +561,10 @@ function planStepProgress(selected, planSteps) {
   };
   const steps = planSteps.map((s, i) => {
     const workers = Array.isArray(s.workers) ? s.workers : [];
-    const names = workers.filter((w) => members[w]), states = names.map(stateOf);
+    const names = workers.filter((w) => members[w]);
     const testers = names.filter((w) => isChecker(members[w])), builders = names.filter((w) => !isChecker(members[w]));
-    const pass = stepResult(said, members, s.id ?? i + 1, builders, testers);
+    const { pass, noAt } = stepResult(said, members, s.id ?? i + 1, builders, testers);
+    const states = names.map((w) => stateOf(w, builders.includes(w) ? noAt : undefined));
     const unchecked = Boolean(selected?.plan?.rules) && pass === null && builders.length > 0 && testers.length > 0;
     const status = states.some((x) => x.blocked) ? "blocked"
       : states.some((x) => x.working && !x.trouble) ? "working"

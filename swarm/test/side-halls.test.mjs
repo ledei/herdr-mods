@@ -1580,6 +1580,12 @@ test("a step is done by its newest test result, and not while somebody is at it"
   assert.equal(read([built, yes(4)], { members: fixing }).status, "working");
   assert.equal(read([built, yes(4), at(6, "b1", "done")], { members: fixing }).status, "done", "handed in again");
 
+  // A fix round is often sent as a plain message: at work after the failed check, with nothing handed in since.
+  const busy = (briefSeq) => ({ b1: who("b1", "worker", { briefSeq, live: { state: "live", status: "working" } }) });
+  assert.equal(read([built, no], { members: busy(1) }).status, "working", "repairing");
+  assert.equal(read([built, no], { rules: 0, members: busy(undefined) }).status, "working", "without briefSeq too");
+  assert.equal(read([built, no, at(4, "b1", "done")], { members: busy(1) }).status, "pending", "handed in, waits for the check");
+
   // Under the new rules a step with a tester waits for a result; a stopped tester that said nothing gives none.
   assert.equal(read([built]).status, "pending");
   assert.equal(read([built], { members: { t1: who("t1", "verifier", { status: "killed" }) } }).status, "pending");
