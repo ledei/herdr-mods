@@ -46,6 +46,7 @@ const watchNoise = (p, dir) => {
 // The hall walk steps at WALK_MS while someone moves, slows when the hall is still and stops while the window is hidden.
 const WALK_MS = 50;
 const WALK_IDLE_MS = 250;
+const WALK_CUT_MS = 1000; // after a walk that did not finish
 const WALK_HIDDEN_MS = 1000;
 /** How long to wait before a draw that was cut off is tried again: twice as long each time, at most the normal poll. */
 const waitAfter = (cut, wait) => (cut ? Math.min(wait * 2, POLL_MS) : WALK_IDLE_MS);
@@ -207,21 +208,20 @@ export default class SwarmStudio extends View {
   /** One loop waits for key commands ("<mod>:select:<swarm>"); nextCommand() is a promise, so it is awaited once here, never polled from tick. */
   listenForCommands(cx) {
     cx.spawn(async (cx) => {
-      while (!this.closed) {
-        let cmd;
-        try { cmd = await nextCommand(); } catch { return; }
-        if (this.closed) return;
-        try {
-          if (typeof cmd === "string" && cmd.startsWith("select:")) {
-            this.pinSwarm(cmd.slice(7).trim() || null);
-            this.filter = "all";
-            this.focusedMember = null;
-            this.confirmKill = null;
-          }
-          this.refresh(cx);
-          cx.notify();
-        } catch (e) { log.error("command", e); }
-      }
+      let cmd;
+      try { cmd = await nextCommand(); } catch { return; }
+      if (this.closed) return;
+      this.listenForCommands(cx); // the next wait first: handling this one may be cut off
+      try {
+        if (typeof cmd === "string" && cmd.startsWith("select:")) {
+          this.pinSwarm(cmd.slice(7).trim() || null);
+          this.filter = "all";
+          this.focusedMember = null;
+          this.confirmKill = null;
+        }
+        this.refresh(cx);
+        cx.notify();
+      } catch (e) { log.error("command", e); }
     });
   }
 
@@ -245,10 +245,14 @@ export default class SwarmStudio extends View {
   scheduleWalk(cx, ms) {
     if (this.closed) return;
     this.walkTask = cx.timer.after(ms, (cx) => {
-      this.scheduleWalk(cx, ms); // the next step first: a walk that is cut off must not end the chain
+      // The next step is armed first: a walk that is cut off must not end the chain. One cut off before waits longer.
+      const pace = this.walkUnfinished ? WALK_CUT_MS : ms;
+      this.scheduleWalk(cx, pace);
+      this.walkUnfinished = true;
       let next = WALK_IDLE_MS;
       try { next = this.walk(cx); } catch (e) { log.error("walk", e); }
-      if (next === ms || this.closed) return;
+      this.walkUnfinished = false;
+      if (next === pace || this.closed) return;
       this.walkTask.cancel();
       this.scheduleWalk(cx, next);
     });

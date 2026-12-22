@@ -53,7 +53,8 @@ function barRoom(label, count, waiting) {
 function stepBar(t, steps, room) {
   const n = steps.length, fits = n * SEG_W + (n - 1) * SEG_GAP <= room;
   const gap = fits ? SEG_GAP : THIN_GAP, w = fits ? SEG_W : Math.min(SEG_W, Math.floor((room - (n - 1) * gap) / n));
-  const bar = h_flex().id("qp-bar").gap(gap).flex_none();
+  // In a chat narrower than the pill the title gives way first (flex_shrink below), then the bar, which never spills.
+  const bar = h_flex().id("qp-bar").gap(gap).min_w(0).overflow_hidden();
   if (w >= THIN_MIN) {
     return bar.children(steps.map((s, i) => div().id(`qp-seg-${i}`).w(w).h(4).rounded(Math.min(2, w / 2)).bg(s.status === "done" ? t.done : t.raised)));
   }
@@ -234,7 +235,7 @@ export default class QuestPill extends View {
     const head = this.shell().id("quest-pill").on_click((_e, cx) => { this.openBy[id] = !open; cx.notify(); })
       .child(dot)
       .child(div().flex_none().text_size(12).font_semibold().text_color(t.foreground).child(label))
-      .child(title)
+      .child(title.flex_shrink(1000))
       .child(bar)
       .child(div().flex_none().text_size(11).text_color(t.muted).child(count))
       .when(waiting, (h) => h.child(div().id("qp-waiting").flex_none().truncate().text_size(11.5).text_color(t.muted).child(WAITING)))

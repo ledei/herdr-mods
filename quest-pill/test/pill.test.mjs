@@ -466,7 +466,8 @@ test("a task cut off after the answer leaves no button busy and no \"Quest compl
 });
 
 // Fault 5: the bar ran out of the pill. The row is 480 px at most and only the title gives way (down to 56), so the bar
-// gets what the rest leaves. The text widths here were measured on a live frame and are not the pill's own estimates.
+// gets what the rest leaves. The text widths here are not the pill's own estimates: "Ongoing quest" was measured on a
+// live frame (80 px, shot proof-trial/fault5-pill-overflow.png), the other two follow at about the same width a letter.
 const num = (n, name) => n.calls.find((c) => c[0] === name)?.[1];
 const barOf = (el) => {
   let bar;
@@ -505,6 +506,15 @@ test("the step bar stays inside the pill at any number of steps", async () => {
       assert.equal(num(parts[0], "bg"), "#done");
       assert.equal(num(parts[n - 1], "bg"), "#raised");
     }
+    // A chat narrower than the pill: the title gives way first, down to its 56 px, and only then the bar.
+    const narrow = at(steps(40));
+    const flat = (el, name) => el.calls.find((c) => c[0] === name)?.[1];
+    let bar, title;
+    walk(narrow, (n) => { if (n.children.some((c) => /^qp-seg-/.test(c?.__node?.id))) bar = n; if (flat(n, "max_w") === 240) title = n; });
+    assert.ok(flat(title, "flex_shrink") >= 100, "the title gives way first");
+    assert.equal(flat(bar, "min_w"), 0);
+    assert.ok(!bar.calls.some((c) => c[0] === "flex_none") && bar.calls.some((c) => c[0] === "overflow_hidden"), "the bar can narrow and never spills");
+
     // Too many to tell apart: one bar in parts by state, in proportion, and only the states there are.
     const state = (i) => (i < 30 ? "done" : i < 40 ? "working" : i < 41 ? "blocked" : "pending");
     const { parts } = barOf(at(steps(60, state)));

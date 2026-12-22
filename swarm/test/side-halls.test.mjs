@@ -541,7 +541,7 @@ const MOCKS = {
     export const InputState = { new: () => ({ value: () => "", set_value() {}, on() {} }) }; export const Input = { new: x("input") };`,
   herdr: `const no = () => {}; export const appHome = () => "/h"; export const home = () => "/h"; export const window = () => ({ visible: true }); export const settings = () => ({ zoom: 1 });
     export const checking = () => false; export const closeOverlay = no; export const exec = async (cmd, args) => { globalThis.__ran.push(args); return globalThis.__answer; };
-    export const focused = () => ({ terminal: "t1" }); export const agents = () => []; export const nextCommand = () => new Promise(no);
+    export const focused = () => ({ terminal: "t1" }); export const agents = () => []; export const nextCommand = () => globalThis.__command?.() ?? new Promise(no);
     export const notify = (n) => { globalThis.__toasts.push(n); }; export const openOverlay = no; export const run = no; export const readTextFile = async () => null; export const writeTextFile = async (f, t) => { (globalThis.__wrote ||= []).push([f, t]); };
     export const shared = (k) => globalThis.__shared[k] ?? null; export const setShared = (k, v) => { globalThis.__shared[k] = v; return null; };
     export const spaces = () => []; export const terminals = () => []; export const theme = () => ({}); export const watchFolder = () => globalThis.__watch?.() ?? new Promise(no);`,
@@ -1422,7 +1422,33 @@ test("a walk step that is cut off still has a next one", async () => {
     p.view.scheduleWalk(p.cx, 250);
     armed[0].fn(p.cx);
     assert.deepEqual(armed.slice(1).filter((t) => t.live).map((t) => t.ms), [50], "one next step, at the pace the walk asks for");
+
+    // One that keeps being cut off is not tried again at the fast step for ever.
+    armed.length = 0;
+    p.view.walk = () => { for (;;); };
+    p.view.scheduleWalk(p.cx, 50);
+    for (let i = 0; i < 3; i++) assert.throws(() => vm.runInNewContext("run()", { run: () => armed.filter((t) => t.live).at(-1).fn(p.cx) }, { timeout: 20 }));
+    assert.equal(armed.at(-1).ms, 1000);
     delete p.view.walk;
+  });
+});
+
+test("a key command cut off while it is handled does not end the listening", async () => {
+  await panel(async (open) => {
+    let asked = 0, say;
+    globalThis.__command = () => { asked += 1; return new Promise((resolve) => { say = resolve; }); };
+    try {
+      const p = open(), jobs = [], cx = { ...p.cx, spawn: (f) => jobs.push(f) };
+      p.view.listenForCommands(cx);
+      void jobs.shift()(cx);
+      let during;
+      p.view.pinSwarm = () => { during = jobs.length; };
+      say("select:q9");
+      await new Promise((r) => setImmediate(r));
+      assert.equal(during, 1, "the next command is waited for before this one is handled");
+      void jobs.shift()(cx);
+      assert.equal(asked, 2);
+    } finally { delete globalThis.__command; }
   });
 });
 
