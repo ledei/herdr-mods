@@ -91,11 +91,14 @@ test('question: two researchers meet at the Council first, and what they still d
 
 test('question: what the person writes at the Keep opens it again without letting anybody write, and it is answered again', async () => {
   const s = await question();
+  s.srv = s.make('t1', { env: { ...s.env, HC_TERMINAL_ID: 't1', HERDR_QUEST_LOG: '1' } });
+  await reads(s, 'code');
   await s.call('swarm_report', { text: ANSWER });
   await s.srv.personPost(s.id, 'And on a phone?', { terminal: 't77' });
   assert.equal(s.plan().stage, 'archive');
+  const moves = fs.readFileSync(s.srv.questLog.file, 'utf8').split('\n').filter((l) => / quest stage /.test(l)).map((l) => JSON.parse(l.slice(l.indexOf('{'))));
+  assert.deepEqual(moves.slice(-2).map((m) => [m.from, m.to]), [['archive', 'keep'], ['keep', 'archive']]);
   await assert.rejects(s.add('dev'), /is a question/);
-  await reads(s, 'map');
   await s.call('swarm_report', { text: ANSWER.replace('twice', 'twice on a phone too') });
   assert.equal(s.plan().stage, 'keep');
   assert.match(last(s), /on a phone too/);
@@ -173,6 +176,9 @@ test('no recipe: the plan is proposed, approved and saved as before, also when i
   await s.srv.approve(s.id);
   assert.deepEqual(s.plan().approvedFields, ['finishLine', 'size', 'agents', 'building', 'proof', 'proofLevel', 'start']);
   assert.deepEqual(s.plan().building[0].owners, ['build']);
+  s.hooks['hc run'] = () => { throw new Error('opus is not answering'); };
+  await assert.rejects(s.add('build', { step: '1' }), /not answering/);
+  assert.ok(!('failedStarts' in s.plan()));
 });
 
 const RIVALS = [...NORMAL, '- rivals: how posts are stored. Agents: red, blue. Judge: umpire. Why: every quest reads the format. Cost: about three times one builder'];
@@ -181,6 +187,8 @@ const TEAM = { agents: ['red (builder): claude opus high, because it is the hard
 test('plan: everyone who makes a version counts as a builder of that step', async () => {
   const s = await setup(planOf(RIVALS, TEAM)).approve();
   assert.deepEqual(s.plan().building.map((b) => b.owners), [['red', 'blue']]);
+  const two = await setup(planOf(RIVALS, { ...TEAM, steps: [{ id: 1, owner: 'red' }, { id: 2 }] })).approve();
+  assert.deepEqual(two.plan().building.map((b) => b.owners), [['red', 'blue'], ['build']], 'and of no other step');
 });
 
 // ---- A challenge ----
@@ -218,6 +226,10 @@ test('challenge: the plan is challenged before the approval, without a seat at t
   await challenger(t, 'red', 'opus');
   await replan(t, { small_job: true });
   assert.equal(t.plan().smallJob, true, 'it is no second researcher');
+  const u = await setup().start({ small_job: true });
+  await challenger(u, 'red', 'opus');
+  await reads(u, 'map');
+  assert.deepEqual(u.started(), ['red', 'map'], 'nor does it take the place of the first');
 });
 
 test('challenge: a finding carries the model that found it, from the list of agents, and a number to answer it by', async () => {
@@ -299,6 +311,9 @@ test('challenge: asked for below Strict too when other code depends on the work,
   const t = await built(planOf(NORMAL));
   await report(t);
   assert.doesNotMatch(last(t), /challenge/i);
+  const both = await built(STRICT.replace('- others depend on: none', DEPENDS));
+  const asked = await report(both).then(() => '', (e) => e.message);
+  assert.equal(asked.match(/\(challenge\)/g).length, 1, 'Strict asks for it already');
 });
 
 // ---- Rivals, and which models ----
@@ -337,6 +352,11 @@ test('models: one that did not start in this quest is not picked again until it 
   assert.deepEqual(await picks({ count: 1, not: [{ provider: 'claude', model: 'sonnet' }] }), ['haiku'], 'the judge is on none of the rivals\' models');
   await challenger(s, 'red', 'opus');
   assert.deepEqual(await picks(), ['opus', 'sonnet']);
+  s.hooks['hc run'] = () => { throw new Error('claude is not answering'); };
+  await assert.rejects(challenger(s, 'blue'), /not answering/);
+  assert.deepEqual(await picks(), [], 'not even its default model starts');
+  for (const args of [{ count: 0 }, { count: 4 }, { count: 1.5 }]) await assert.rejects(s.call('swarm_models', args), /1, 2 or 3/);
+  for (const not of [[{ provider: 'claude' }], [null], 'opus']) await assert.rejects(s.call('swarm_models', { not }), /list of \{ provider, model \}/);
 });
 
 test('rivals: the judge never runs on the model of a rival, not at the start and not after a switch', async () => {
@@ -386,6 +406,10 @@ test('models: the quota of Antigravity for other makers counts for every model o
 test('challenge: a challenger hears how to send what it found, signs off with it, and never works in a place to write or gives a test result', async () => {
   const s = await built(planOf(LINKED, CHALLENGERS));
   await assert.rejects(s.add('red'), /challenger only reads.*workspace: "reviewer"/);
+  await assert.rejects(s.add('third', { role: 'Challenger of the code', provider: 'claude', model: 'haiku', effort: 'high', reason: 'one more' }), /challenger only reads/);
+  const old = await setup().start({ approval: false });
+  await old.add('red', { role: 'challenger', workspace: 'split' });
+  assert.deepEqual(old.started(), ['red'], 'a quest from before these rules goes on as it was');
   await s.add('red', { workspace: 'reviewer' });
   const brief = s.sent('red');
   assert.match(brief, /Your findings: send findings: \[\{ what, security, shown \}\]/);
