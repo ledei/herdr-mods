@@ -413,7 +413,9 @@ test("a long walk is brisk at one pace from door to door, and its steps keep up;
       assert.ok(brisk ? sec > 11.5 && pace >= Math.min(3, sec / 11.5) - 0.01 && pace <= Math.min(3, (sec + 6) / 11.5) + 0.01 : Math.abs(pace - 1) < 0.01, `pace ${pace} for ${sec} s of hallway`);
       assert.ok(full(l.street).length > l.street.length * 0.8, "one pace for the whole walk");
       // The feet: one frame per 0.15 s at today's pace, faster by the same factor when hurrying (no sliding).
-      assert.ok(Math.abs(mean(l.frames) - 0.15 / pace) < 0.012, `frame ${mean(l.frames)} at pace ${pace}`);
+      // The median: a frame cut short where a door restarts the step cycle says nothing about the pace.
+      const frame = [...l.frames].sort((x, y) => x - y)[l.frames.length >> 1];
+      assert.ok(Math.abs(frame - 0.15 / pace) < 0.011, `frame ${frame} at pace ${pace}`);
     }
   }
 });
@@ -449,4 +451,198 @@ test("the longest walks are held at 3 times today's pace, so every step frame is
     prev = s.frame;
   }
   assert.ok(!moved.has(2) && !moved.has(3), `frames skipped: ${[...moved]}`);
+});
+
+// ---------- a receiver that is gone, or moves, while the sender is in a hallway ----------
+const DT = 0.05;
+/** A long errand in a big house: the sender in the Keep, receivers in the rooms furthest from it. */
+function farErrand(n) {
+  const ids = roomsOf(n), layout = layoutHall(ids, 650, Infinity);
+  const far = ids.slice(1).filter((id) => /^(smith|study|lab)/.test(id))
+    .sort((a, b) => routeLength(routeBetween(layout, "keep", b)) - routeLength(routeBetween(layout, "keep", a)));
+  const actors = new Map();
+  const pl = new Map([["s", place("keep", "keep-1")], ["r", place(far[0], seatOf(far[0]))], ["q", place(far[1], seatOf(far[1]))]]);
+  const step = () => stepActors(actors, pl, DT, { layout });
+  step();
+  return { actors, pl, step, layout, far, s: actors.get("s") };
+}
+/** Steps until the errand is over, recording the hallway speed of every step and the rooms walked into. */
+function follow(w, seconds = 90) {
+  const speeds = [], rooms = [];
+  let prev = null, t = 0;
+  for (; t < seconds && w.s.errand; t += DT) {
+    w.step();
+    if (w.s.card && rooms.at(-1) !== w.s.card) rooms.push(w.s.card);
+    if (w.s.street && prev) speeds.push(Math.abs(w.s.sx - prev[0]) + Math.abs(w.s.sy - prev[1]));
+    prev = w.s.street ? [w.s.sx, w.s.sy] : null;
+  }
+  return { speeds, rooms, t };
+}
+/** Runs until the sender is `seconds` into a hallway; returns the px it moves in one step there. */
+function intoHallway(w, seconds = 1) {
+  let t = 0, prev = null, px = 0;
+  for (let i = 0; i < 2000 && t < seconds; i++) {
+    w.step();
+    if (!w.s.street) continue;
+    if (prev) px = Math.max(px, Math.abs(w.s.sx - prev[0]) + Math.abs(w.s.sy - prev[1]));
+    prev = [w.s.sx, w.s.sy];
+    t += DT;
+  }
+  return px;
+}
+/** One pace: no step is longer than the walk's own, and only corners and the turn are shorter. */
+const onePace = (speeds, px, what) => {
+  assert.ok(Math.max(...speeds) <= px + 0.01, `${what}: faster than before, ${Math.max(...speeds)} against ${px}`);
+  const full = speeds.filter((v) => v > px - 0.01).length;
+  assert.ok(full >= speeds.length * 0.8, `${what}: slowed down, only ${full} of ${speeds.length} steps at ${px}`);
+};
+
+for (const n of [15, 40]) {
+  test(`${n} rooms: the receiver leaves while the sender is in a hallway: it turns round at the same pace and says it at its desk`, () => {
+    const w = farErrand(n);
+    assert.ok(startErrand(w.actors, "s", "r", "found a problem"));
+    const px = intoHallway(w);
+    w.pl.delete("r");
+    const { speeds, rooms, t } = follow(w);
+    onePace(speeds, px, "turning round");
+    assert.deepEqual(rooms, ["keep"], "never walked on to the empty room");
+    assert.ok(t < 3, `home ${t.toFixed(1)} s after the receiver left, 1 s into the hallway`);
+    assert.deepEqual([w.s.card, w.s.col, w.s.row], ["keep", ...at("keep", "keep-1")]);
+    assert.deepEqual([w.s.say?.label, w.s.say?.text], ["@r", "found a problem"]);
+  });
+
+  test(`${n} rooms: with several receivers, one that leaves is passed over at the same pace and named at the desk`, () => {
+    const w = farErrand(n);
+    assert.ok(startErrand(w.actors, "s", ["r", "q"], "hi"));
+    const px = intoHallway(w);
+    w.pl.delete("r");
+    let heard = false;
+    const step = w.step;
+    w.step = () => { step(); heard ||= w.s.errand?.phase === "talk" && w.s.card === w.far[1]; };
+    const { speeds, rooms } = follow(w);
+    // The walk to q and the walk home each have their own pace; up to q it is the one the walk started with.
+    onePace(speeds.slice(0, 40), px, "on to the next");
+    assert.ok(heard, "the second receiver heard it");
+    assert.ok(!rooms.includes(w.far[0]), "not into the empty room");
+    assert.equal(w.s.say?.label, "@r");
+  });
+
+  test(`${n} rooms: a receiver that only moves is followed, at the same pace`, () => {
+    const w = farErrand(n);
+    assert.ok(startErrand(w.actors, "s", "r"));
+    const px = intoHallway(w);
+    w.pl.set("r", place("hearth", "lounge-1", "sit"));
+    let talked = null;
+    const step = w.step;
+    w.step = () => { step(); if (w.s.errand?.phase === "talk") talked = w.s.card; };
+    const speeds = [];
+    let prev = null;
+    for (let t = 0; t < 90 && !talked; t += DT) {
+      w.step();
+      if (w.s.street && prev) speeds.push(Math.abs(w.s.sx - prev[0]) + Math.abs(w.s.sy - prev[1]));
+      prev = w.s.street ? [w.s.sx, w.s.sy] : null;
+    }
+    onePace(speeds, px, "following");
+    assert.equal(talked, "hearth");
+  });
+}
+
+test("a receiver that leaves while the sender waits at its place: home, then said at the desk", () => {
+  const { actors, pl, a, r } = trio();
+  assert.ok(startErrand(actors, "r", "b"));
+  assert.ok(until(actors, pl, () => !r.card));
+  assert.ok(startErrand(actors, "a", "r", "later"));
+  assert.ok(until(actors, pl, () => a.card === "study-reader:r" && a.errand.waited > 0.5));
+  pl.delete("r");
+  assert.ok(until(actors, pl, () => !a.errand));
+  assert.deepEqual([a.card, a.say?.label], ["smith-1:a", "@r"]);
+});
+
+// ---------- even steps ----------
+/** Px walked inside a room in each step of one path, without its first and last step. */
+function roomSteps(dt, far) {
+  const ids = roomsOf(far ? 40 : 3), layout = layoutHall(ids, far ? 500 : 1700, Infinity);
+  const to = far ? ids.slice(1).sort((a, b) => routeLength(routeBetween(layout, "keep", b)) - routeLength(routeBetween(layout, "keep", a)))[0] : ids[1];
+  const actors = new Map();
+  const pl = new Map([["s", place("keep", "keep-1")], ["r", place(to, seatOf(to))]]);
+  const step = () => stepActors(actors, pl, dt, { layout });
+  step();
+  startErrand(actors, "s", "r");
+  const s = actors.get("s"), paths = [];
+  let prev = null, path = null, pace = 1;
+  for (let t = 0; t < 90 && s.errand?.phase !== "talk"; t += dt) {
+    step();
+    pace = s.errand?.pace || pace;
+    const walking = s.card && s.state === "walk" && s.path.length;
+    if (walking && prev?.card === s.card) path.push(Math.abs(s.x - prev.x) + Math.abs(s.y - prev.y));
+    else if (walking) paths.push((path = []));
+    prev = walking ? { card: s.card, x: s.x, y: s.y } : null;
+  }
+  return { steps: paths.flatMap((p) => p.slice(1)), pace };
+}
+
+test("steps inside a room are even, at today's pace and at 3 times it", () => {
+  for (const [far, pace] of [[false, 1], [true, 3]]) {
+    const got = roomSteps(DT, far);
+    assert.equal(got.pace, pace);
+    const want = 48 * pace * DT;
+    assert.ok(got.steps.length > 3, `${got.steps.length} steps`);
+    const uneven = got.steps.filter((v) => Math.abs(v - want) > 0.01);
+    assert.deepEqual(uneven, [], `${want} px a step`);
+  }
+});
+
+test("a long tick never makes a jump: no step is longer than a tenth of a second's walk", () => {
+  for (const far of [false, true]) {
+    const { steps, pace } = roomSteps(0.5, far);
+    assert.ok(steps.every((v) => v <= 48 * pace * 0.1 + 0.01), `${Math.max(...steps)} px in one step`);
+  }
+  const w = farErrand(40);
+  startErrand(w.actors, "s", "r");
+  intoHallway(w, 0.5);
+  const from = [w.s.sx, w.s.sy];
+  stepActors(w.actors, w.pl, 0.5, { layout: w.layout });
+  assert.ok(Math.abs(w.s.sx - from[0]) + Math.abs(w.s.sy - from[1]) <= 150 * 3 * 0.1 + 0.01);
+});
+
+// ---------- where visitors stand (the approved board) ----------
+const BOARD = { keep: [[4, 5], [10, 5], [12, 7]], smith: [[3, 7]] };
+const SEATS = { keep: "keep-1", "smith-1:a": "desk-1", "smith-2:a": "desk-1", "smith-3:a": "desk-1", "smith-4:a": "desk-1", "smith-5:a": "desk-1", "smith-6:a": "desk-1",
+  "study-reader:a": "study-1", "study-reviewer:a": "study-1", "lab:a": "lab-1", "cottage:a": "bed-1", council: "council-1", hearth: "lounge-1" };
+
+test("visitors stand where the board puts them, cover nobody at the desk and never talk in a doorway", () => {
+  for (const [card, slot] of Object.entries(SEATS)) {
+    const seat = place(card, slot);
+    const actors = new Map(), pl = new Map([["r", seat]]);
+    for (let i = 0; i < 4; i++) pl.set(`v${i}`, place("smith-1:home", "desk-1"));
+    const layout = layoutHall([...new Set([card, "smith-1:home", "keep"])], 900, Infinity);
+    stepActors(actors, pl, DT, { layout });
+    const spots = [0, 1, 2, 3].map((i) => {
+      assert.ok(startErrand(actors, `v${i}`, "r"), `${card}: visitor ${i} has a place`);
+      return actors.get(`v${i}`).errand.spot;
+    });
+    const door = slotOf(card, "door");
+    for (const [i, p] of spots.entries()) {
+      assert.ok(isWalkable(card, p.col, p.row), `${card}: ${p.col},${p.row} is blocked`);
+      assert.ok(!(p.col === door.col && p.row === door.row), `${card}: visitor ${i} talks in the doorway`);
+      assert.ok(!(p.col === seat.col && Math.abs(p.row - seat.row) < 2), `${card}: visitor ${i} covers the one at the desk`);
+    }
+    assert.equal(new Set(spots.map((p) => `${p.col},${p.row}`)).size, 4, `${card}: a shared tile`);
+    const board = BOARD[card.startsWith("smith") ? "smith" : card] ?? [];
+    assert.deepEqual(spots.slice(0, board.length).map((p) => [p.col, p.row]), board, card);
+  }
+});
+
+test("visitors to the Council table take its standing places, nearest first", () => {
+  const stands = Object.entries(roomData("council").slots).filter(([, v]) => v[3] === "stand").map(([, v]) => `${v[0]},${v[1]}`);
+  for (const chair of ["council-1", "council-3", "council-5"]) {
+    const seat = place("council", chair), taken = new Set();
+    for (let i = 0; i < stands.length; i++) {
+      const p = talkSpot("council", seat, taken);
+      assert.ok(stands.includes(`${p.col},${p.row}`), `${chair}: visitor ${i} at ${p.col},${p.row}`);
+      taken.add(`council:${p.col},${p.row}`);
+    }
+    assert.equal(taken.size, stands.length);
+  }
+  assert.deepEqual([talkSpot("council", place("council", "council-1")).col, talkSpot("council", place("council", "council-1")).row], [2, 4]);
 });
