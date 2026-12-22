@@ -43,6 +43,7 @@ final class Job {
 var clipDepth = 0
 var clipSaved: [[(NSPasteboard.PasteboardType, Data)]] = []
 var clipCount = 0
+var clipWrites = 0 // how often a page wrote it: a copy counts as a change, see `markNow`
 func clipSave() {
   let pb = NSPasteboard.general
   clipSaved = (pb.pasteboardItems ?? []).map { it in it.types.compactMap { t in it.data(forType: t).map { (t, $0) } } }
@@ -53,6 +54,7 @@ func clipBegin() { if clipDepth == 0 { clipSave() }; clipDepth += 1 }
 func clipRestore() {
   let pb = NSPasteboard.general
   guard pb.changeCount != clipCount else { return }
+  clipWrites += 1
   pb.clearContents()
   let items = clipSaved.map { kept -> NSPasteboardItem in let it = NSPasteboardItem(); for (t, d) in kept { it.setData(d, forType: t) }; return it }
   if !items.isEmpty { pb.writeObjects(items) }
@@ -688,7 +690,7 @@ let tryElse = "You did exactly this before and it changed nothing, again. Nothin
 /// A slow answer to the third try: a click on a local or near server is answered well within this. Its first 300 ms are clipEnd's.
 let settle = 1.0
 
-/// What the page looks like now (agentjs.swift H.mark) and how many tabs its agent has; nil when that cannot be told: the
+/// What the page looks like now (agentjs.swift H.mark), how many tabs its agent has and how many copies pages made; nil when that cannot be told: the
 /// page loads, hangs, or shows what a script cannot read.
 func markNow(_ t: Tab, _ done: @escaping (String?) -> Void) {
   var once = false
@@ -696,7 +698,7 @@ func markNow(_ t: Tab, _ done: @escaping (String?) -> Void) {
   guard !t.web.isLoading else { end(nil); return }
   DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { end(nil) }
   lib(t, "mark", [:]) { r in
-    if case .success(let o) = r, let m = o["mark"] as? String, !t.web.isLoading { end("\(m) \(t.group?.tabs.count ?? 0)") } else { end(nil) }
+    if case .success(let o) = r, let m = o["mark"] as? String, !t.web.isLoading { end("\(m) \(t.group?.tabs.count ?? 0) \(clipWrites)") } else { end(nil) }
   }
 }
 
@@ -716,15 +718,17 @@ func tryComes(_ t: Tab, _ g: Group, _ j: Job, _ go: @escaping () -> Void) {
     let args = j.args.filter { !["tab", "drive"].contains($0.key) }
     let act = j.tool + String(decoding: (try? JSONSerialization.data(withJSONObject: args, options: [.sortedKeys])) ?? Data(), as: UTF8.self)
     if s.no.contains(act) { j.fail(tryElse); return }
-    j.ran = { r, answer in tryRan(t, g, term, j.tool, act, r, answer) }
+    j.ran = { r, answer in tryRan(t, g, term, j, act, r, answer) }
     go()
   }
 }
 
 /// It ran and is about to be answered with `r`. When it is the third in a row that changed nothing, also after a moment for
 /// a slow change: the tab is paused, and that is the answer.
-func tryRan(_ t: Tab, _ g: Group, _ term: String, _ tool: String, _ act: String, _ r: [String: Any], _ answer: @escaping ([String: Any]) -> Void) {
+func tryRan(_ t: Tab, _ g: Group, _ term: String, _ j: Job, _ act: String, _ r: [String: Any], _ answer: @escaping ([String: Any]) -> Void) {
+  let tool = j.tool
   guard var s = t.tries[term], tabsById[t.id] === t else { answer(r); return }
+  if tool == "form_input", (r["data"] as? [String: Any])?["same"] as? Bool == true { answer(r); return } // the field held it already: no try
   if tool == "javascript", let v = r["data"], !(v is NSNull) { t.tries[term] = nil; answer(r); return } // it told the agent something
   if tool == "navigate" { s.heard = t.heard } // its own requests; the page they brought is compared
   if s.once.contains(act) {
@@ -737,6 +741,9 @@ func tryRan(_ t: Tab, _ g: Group, _ term: String, _ tool: String, _ act: String,
   let end = Date().addingTimeInterval(settle - 0.3)
   func look() {
     markNow(t) { m in
+      if let id = j.args["drive"] as? String, !driveAllowed(g, id) { // taken back meanwhile: nothing to pause
+        t.tries[term] = nil; answer(["ok": false, "error": driveRefused + ". The last action ran."]); return
+      }
       guard m != nil, m == s.mark, t.heard == s.heard, tabsById[t.id] === t else { t.tries[term] = nil; answer(r); return }
       if Date() < end { DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { look() }; return }
       let word = Set(s.run.map { $0[0] }).count == 1 ? s.run[0][0] : "action"

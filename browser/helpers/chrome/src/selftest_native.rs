@@ -1292,6 +1292,7 @@ async fn stuck_checks(home: &Path, base: &str, a: &mut Agent, b: &mut Agent, c: 
         ("clicks that only write to the console", "document.onclick = () => { console.log('hit'); }; 1", "browser_click", json!({"x": 300, "y": 300})),
         ("a slow change after the third click", "window.n = 0; document.onclick = () => { if (++n === 3) setTimeout(() => document.body.append('late'), 700); }; 1", "browser_click", json!({"x": 300, "y": 300})),
         ("clicks on a page with a canvas", "document.onclick = null; document.body.innerHTML = '<canvas width=500 height=500></canvas>'; 1", "browser_click", json!({"x": 300, "y": 300})),
+        ("arrow keys between the <br> lines of a contenteditable", "document.body.innerHTML = '<div contenteditable>aaaa<br>bbbb<br>cccc<br>dddd<br>eeee<br>ffff</div>'; document.querySelector('div').focus(); getSelection().collapse(document.querySelector('div').firstChild, 0); 1", "browser_key", json!({"keys": "ArrowDown"})),
         ("scripts that return something", "document.body.innerHTML = 'x'; 1", "browser_javascript", json!({"code": "document.title"})),
     ] {
         let (ok, seen) = four(b, js, tool, args).await;
@@ -1303,6 +1304,36 @@ async fn stuck_checks(home: &Path, base: &str, a: &mut Agent, b: &mut Agent, c: 
     me.record(&key);
     me.go_on(&key);
 
+    // Clicks on plain text move a caret nobody sees: no change. A menu that only CSS :hover opens is one.
+    b.tool("browser_read_page", json!({})).await;
+    b.js("document.body.innerHTML = '<h1>Heading words</h1>' + '<p>some plain words in a row</p>'.repeat(9); 1").await;
+    let mut out = vec![];
+    for (x, y) in [(40, 40), (60, 90), (90, 130)] { out.push(b.tool("browser_click", json!({"x": x, "y": y})).await); }
+    c.check("[b] stuck: three clicks on different spots of plain text pause the tab", out[0].ok && out[1].ok && out[2].text.contains(STUCK_NOW), format!("{:?}", out.iter().map(|r| &r.text).collect::<Vec<_>>()));
+    me.record(&key);
+    me.go_on(&key);
+    b.tool("browser_read_page", json!({})).await;
+    b.js("document.body.innerHTML = '<style>div{float:left;width:100px;height:100px}ul{display:none}div:hover ul{display:block}</style>' + '<div>menu<ul><li>item</ul></div>'.repeat(4); 1").await;
+    let mut out = vec![];
+    for x in [50, 150, 250, 350] { out.push(b.tool("browser_click", json!({"x": x, "y": 50})).await); }
+    c.check("[b] stuck: clicks that open one :hover menu after the other: not stuck", out.iter().all(|r| r.ok) && me.pauses() == 0, format!("{:?}", out.iter().map(|r| &r.text).collect::<Vec<_>>()));
+
+    // Filling in what a field holds already neither counts nor resets; a field that takes nothing else counts.
+    b.js("document.body.innerHTML = '<input id=f aria-label=field value=ab>'; 1").await;
+    let found = b.tool("browser_find", json!({"query": "field"})).await.text;
+    let field = found.split("\"e").nth(1).and_then(|s| s.split('"').next()).map(|n| format!("e{n}")).unwrap_or_default();
+    let mut out = vec![];
+    for _ in 0..4 { out.push(b.tool("browser_form_input", json!({"ref": field, "value": "ab"})).await); }
+    c.check("[b] stuck: a field filled with the value it has: not stuck", out.iter().all(|r| r.ok) && me.pauses() == 0, format!("{found} {:?}", out.iter().map(|r| &r.text).collect::<Vec<_>>()));
+    b.js("document.querySelector('#f').oninput = (e) => { e.target.value = 'ab'; }; 1").await;
+    let r1 = b.tool("browser_form_input", json!({"ref": field, "value": "x"})).await;
+    let same = b.tool("browser_form_input", json!({"ref": field, "value": "ab"})).await;
+    let r2 = b.tool("browser_form_input", json!({"ref": field, "value": "y"})).await;
+    let r3 = b.tool("browser_form_input", json!({"ref": field, "value": "z"})).await;
+    c.check("[b] stuck: a field that puts its old value back counts, also with such a fill in between", r1.ok && same.ok && r2.ok && r3.text.contains("Paused as stuck: 3 text inputs, and nothing changed. The last one ran too."), format!("{} | {} | {} | {}", r1.text, same.text, r2.text, r3.text));
+    me.record(&key);
+    me.go_on(&key);
+
     // The person's tab, driven by a: held by its own key, with no helper in the report.
     let id = "browser:8";
     me.op(json!({"op": "show", "group": "user"})).await;
@@ -1311,15 +1342,23 @@ async fn stuck_checks(home: &Path, base: &str, a: &mut Agent, b: &mut Agent, c: 
     me.map["tabs"] = json!({id: {"kind": "browser", "driver": "selftest-a", "mode": "driving-yours", "quest": "selftest-q"}});
     me.map["quests"] = json!({"selftest-q": {"allow": true, "taken": {}}});
     me.write(json!({}));
+    a.js_until("[location.search, document.readyState]", &json!(["?mine", "complete"])).await; // sooner, a script runs in the blank page before it
     let (ok, seen) = four(a, "document.onclick = () => { const x = new XMLHttpRequest(); x.open('GET', '/api', false); x.send(); }; 1", "browser_click", json!({"x": 300, "y": 300})).await;
     c.check("[a] stuck: in the person's tab a click that only makes a request passes too, once it ended", ok, seen);
     a.js("document.onclick = null; 1").await;
     let (r1, r2, r3) = (click(a, 300).await, click(a, 300).await, click(a, 300).await);
     let ask = me.asks("pause");
     c.check("[a] stuck: three clicks that change nothing pause the person's tab it drives", r1.ok && r2.ok && r3.text.contains(STUCK_NOW) && ask.len() == 1 && ask[0].2["key"] == id && ask[0].2["terminal"] == "selftest-a" && ask[0].2["helper"].is_null(), format!("{} | {} | {} | {ask:?}", r1.text, r2.text, r3.text));
-    me.map["tabs"] = json!({});
     me.record(id);
     me.go_on(id);
+    // Take back while herdr-web still waits for a slow change after the third.
+    a.tool("browser_read_page", json!({})).await;
+    a.js("document.body.innerHTML = 'x'; 1").await;
+    let (r1, r2) = (click(a, 310).await, click(a, 320).await);
+    me.map["tabs"] = json!({});
+    let (r3, _) = tokio::join!(click(a, 330), async { tokio::time::sleep(Duration::from_millis(600)).await; me.write(json!({})); });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    c.check("[a] stuck: a take back after the third try is the answer, and pauses nothing", r1.ok && r2.ok && r3.text.contains("lists no drive") && r3.text.contains("The last action ran.") && me.pauses() == 0, format!("{} | {} | {}", r1.text, r2.text, r3.text));
     me.op(json!({"op": "close", "id": id})).await;
 
     // What the comparison adds to a click, on a page of 3000 elements that changes each time.
