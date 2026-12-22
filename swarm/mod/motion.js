@@ -192,7 +192,11 @@ export function updateActor(a, p, dt, layout, actors = new Map()) {
     } else if (tileKey(seatOf(l)) !== e.seat) {
       // Only moved: go there instead. From a standstill that is a new walk; on the way, the pace stays.
       const spot = visitSpot(actors, a, l);
-      if (spot) { if (e.arrived) newWalk(e); e.spot = spot; e.seat = tileKey(seatOf(l)); }
+      if (spot) {
+        if (e.arrived) newWalk(e);
+        e.spot = spot; e.seat = tileKey(seatOf(l));
+        if (a.street) a.street.turn = spot.card;
+      }
     }
   }
   const g = goalOf(a, p);
@@ -294,7 +298,7 @@ export function updateActor(a, p, dt, layout, actors = new Map()) {
 /**
  * Where to stand to talk to whoever sits at `seat`: the board's spot for this kind of room when it is free, else the
  * free tile nearest to it (to the seat in rooms the board has none for), in front preferred. Never a blocked tile, the
- * doorway, or right above or below the one at the desk.
+ * doorway, or a tile from which the sprite would cover the one at the desk.
  */
 export function talkSpot(card, seat, taken = null) {
   // At the Council table the board's standing places are in the room's own slots: the nearest one first.
@@ -310,7 +314,7 @@ export function talkSpot(card, seat, taken = null) {
   let best = null;
   for (let r = seat.row - 3; r <= seat.row + 3; r++) {
     for (let c = seat.col - 3; c <= seat.col + 3; c++) {
-      if (!free(c, r) || (door && c === door.col && r === door.row) || (c === seat.col && Math.abs(r - seat.row) < 2)) continue;
+      if (!free(c, r) || (door && c === door.col && r === door.row) || (c === seat.col && r - seat.row >= -1 && r - seat.row <= 2)) continue;
       const score = (Math.abs(c - near.col) + Math.abs(r - near.row)) * 10 + (r < seat.row ? 4 : 0) + Math.abs(c - seat.col);
       if (!best || score < best.score) best = { col: c, row: r, score };
     }

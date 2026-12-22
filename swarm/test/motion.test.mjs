@@ -497,6 +497,44 @@ const onePace = (speeds, px, what) => {
   assert.ok(full >= speeds.length * 0.8, `${what}: slowed down, only ${full} of ${speeds.length} steps at ${px}`);
 };
 
+/** Every hallway step up to the next talk, the rooms walked into, and where the talk was. */
+function untilTalk(w) {
+  const speeds = [], rooms = [];
+  let prev = w.s.street ? [w.s.sx, w.s.sy] : null;
+  for (let t = 0; t < 90 && w.s.errand?.phase !== "talk"; t += DT) {
+    w.step();
+    if (w.s.card && rooms.at(-1) !== w.s.card) rooms.push(w.s.card);
+    if (w.s.street && prev) speeds.push(Math.abs(w.s.sx - prev[0]) + Math.abs(w.s.sy - prev[1]));
+    prev = w.s.street ? [w.s.sx, w.s.sy] : null;
+  }
+  return { speeds, rooms, at: w.s.card };
+}
+
+test("the next receiver is in a room the sender has already passed: back to where the ways part, no jump, then there", () => {
+  const w = farErrand(40);
+  w.pl.set("q", place("smith-1:builder", "desk-1"));
+  w.step();
+  assert.ok(startErrand(w.actors, "s", ["r", "q"], "hi"));
+  const px = intoHallway(w, 3);
+  const home = [w.s.street.from, routeBetween(w.layout, "keep", "smith-1:builder")[0]];
+  const turnedAt = [w.s.sx, w.s.sy];
+  w.pl.delete("r");
+  let back = false, atDoor = false, before = turnedAt;
+  const step = w.step;
+  w.step = () => {
+    step();
+    if (!w.s.street) return;
+    atDoor ||= Math.abs(w.s.sx - home[1][0]) + Math.abs(w.s.sy - home[1][1]) < 16;
+    back ||= Math.abs(w.s.sx - home[1][0]) + Math.abs(w.s.sy - home[1][1]) < Math.abs(before[0] - home[1][0]) + Math.abs(before[1] - home[1][1]) - 1;
+  };
+  const { speeds, rooms, at: heardIn } = untilTalk(w);
+  assert.ok(Math.max(...speeds) <= px + 0.01, `a jump of ${Math.max(...speeds)}`);
+  onePace(speeds, px, "back to the fork");
+  assert.ok(back, "it did turn back");
+  assert.ok(!atDoor, "only as far as the ways part, not all the way home");
+  assert.deepEqual([heardIn, rooms.includes(w.far[0])], ["smith-1:builder", false]);
+});
+
 for (const n of [15, 40]) {
   test(`${n} rooms: the receiver leaves while the sender is in a hallway: it turns round at the same pace and says it at its desk`, () => {
     const w = farErrand(n);
@@ -516,14 +554,11 @@ for (const n of [15, 40]) {
     assert.ok(startErrand(w.actors, "s", ["r", "q"], "hi"));
     const px = intoHallway(w);
     w.pl.delete("r");
-    let heard = false;
-    const step = w.step;
-    w.step = () => { step(); heard ||= w.s.errand?.phase === "talk" && w.s.card === w.far[1]; };
-    const { speeds, rooms } = follow(w);
-    // The walk to q and the walk home each have their own pace; up to q it is the one the walk started with.
-    onePace(speeds.slice(0, 40), px, "on to the next");
-    assert.ok(heard, "the second receiver heard it");
+    const { speeds, rooms, at: heardIn } = untilTalk(w);
+    onePace(speeds, px, "on to the next");
+    assert.equal(heardIn, w.far[1], "the second receiver heard it");
     assert.ok(!rooms.includes(w.far[0]), "not into the empty room");
+    follow(w);
     assert.equal(w.s.say?.label, "@r");
   });
 
@@ -532,18 +567,10 @@ for (const n of [15, 40]) {
     assert.ok(startErrand(w.actors, "s", "r"));
     const px = intoHallway(w);
     w.pl.set("r", place("hearth", "lounge-1", "sit"));
-    let talked = null;
-    const step = w.step;
-    w.step = () => { step(); if (w.s.errand?.phase === "talk") talked = w.s.card; };
-    const speeds = [];
-    let prev = null;
-    for (let t = 0; t < 90 && !talked; t += DT) {
-      w.step();
-      if (w.s.street && prev) speeds.push(Math.abs(w.s.sx - prev[0]) + Math.abs(w.s.sy - prev[1]));
-      prev = w.s.street ? [w.s.sx, w.s.sy] : null;
-    }
+    const { speeds, rooms, at: talked } = untilTalk(w);
     onePace(speeds, px, "following");
     assert.equal(talked, "hearth");
+    assert.ok(!rooms.includes(w.far[0]), "not by way of the room it left");
   });
 }
 
@@ -625,7 +652,8 @@ test("visitors stand where the board puts them, cover nobody at the desk and nev
     for (const [i, p] of spots.entries()) {
       assert.ok(isWalkable(card, p.col, p.row), `${card}: ${p.col},${p.row} is blocked`);
       assert.ok(!(p.col === door.col && p.row === door.row), `${card}: visitor ${i} talks in the doorway`);
-      assert.ok(!(p.col === seat.col && Math.abs(p.row - seat.row) < 2), `${card}: visitor ${i} covers the one at the desk`);
+      // A sprite is 2 tiles tall and a seated one sits 6 px low: two rows below the chair still touches it.
+      assert.ok(!(p.col === seat.col && p.row - seat.row >= -1 && p.row - seat.row <= 2), `${card}: visitor ${i} covers the one at the desk`);
     }
     assert.equal(new Set(spots.map((p) => `${p.col},${p.row}`)).size, 4, `${card}: a shared tile`);
     const board = BOARD[card.startsWith("smith") ? "smith" : card] ?? [];
