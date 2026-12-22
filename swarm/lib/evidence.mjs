@@ -198,12 +198,12 @@ const MEDIA = /\.(png|jpe?g|gif|webp|avif|ico|icns|heic|pdf|mp[34]|m4a|wav|mov|w
 const DATA_FILE = /\.(sql|db|sqlite3?)$|(^|\/)\.gitattributes$|(^|\/)\.env(?!(?:\.[^/]*)?\.(?:example|sample|template|dist)$)(\.[^/]*)?$|(^|\/)(requirements[^/]*\.txt|pyproject\.toml|cargo\.toml|go\.mod|gemfile|podfile)$/i;
 // No path says that code saves data or takes a lock, so changed lines are read too. Finding nothing proves nothing.
 const IN_CODE = {
-  'saved data': /\b(?:(?:writeFile|appendFile|copyFile|unlink|rename|truncate|rm)Sync|writeFile|appendFile|writeTextFile|createWriteStream|unlink|SaveChanges(?:Async)?|localStorage|indexedDB|AsyncStorage|UserDefaults|SharedPreferences)\b|\b(?:insert\s+into|delete\s+from|(?:create|alter|drop)\s+table|update\s+[\w."[\]]{1,100}\s+set)\b|(?<!\w)_?(?:db|tx|_context|database|dbContext|prisma|knex|supabase|firestore|repo|\w{0,40}repository|(?:db|pg|sql|mysql|mongo|prisma|supabase)client)(?:\??\.\w{1,40}(?:\([^()]{0,80}\))?){0,3}\??\.(?:update|delete)(?:One|Many)?\(|(?<!\w)_?client(?:\??\.\w{1,40}(?:\([^()]{0,80}\))?){0,3}\??\.delete(?:One|Many)?\(/i,
+  'saved data': /\b(?:(?:writeFile|appendFile|copyFile|unlink|rename|truncate|rm)Sync|writeFile|appendFile|writeTextFile|createWriteStream|unlink|SaveChanges(?:Async)?|localStorage|indexedDB|AsyncStorage|UserDefaults|SharedPreferences)\b|\b(?:insert\s+into|delete\s+from|(?:create|alter|drop)\s+table|update\s+[\w."[\]]{1,100}\s+set)\b|(?<!\w)_?(?:db|tx|client(?!\??\.update\()|_context|database|dbContext|prisma|knex|supabase|firestore|repo|\w{0,40}repository|(?:db|pg|sql|mysql|mongo|prisma|supabase)client)(?:\??\.\w{1,40}(?:\([^()]{0,80}\))?){0,3}\??\.(?:update|delete)(?:One|Many)?\(|\.(?:update|delete)Many\(/i,
   'same time': /\b(?:mutex|semaphore|atomics|interlocked|flock|beginTransaction|with\w{0,40}lock)\b/i,
 };
-// Many things are called `client`, and `update` on one means saved data only when the shown lines of its file name a database.
-const CLIENT_UPDATE = /(?<!\w)_?client(?:\??\.\w{1,40}(?:\([^()]{0,80}\))?){0,3}\??\.update(?:One|Many)?\(/i;
-const DATABASE = /(?<![a-z])(?:pg|postgres(?:ql)?|mysql2?|mariadb|sqlite3?|mssql|mongo(?:db|client|ose)?|prisma(?:client)?|supabase|firestore|redis|dynamodb|cassandra|typeorm|sequelize|knex|drizzle)(?![a-z])|(?<!\w)client\??\.from\(/i;
+// Many things are called `client`: a bare `client.update(` means saved data only when the shown lines of its file name a database.
+const CLIENT_UPDATE = /(?<!\w)_?client\??\.update\(/i;
+const DATABASE = /(?<![a-z])(?:pg|postgres(?:ql)?|mysql2?|mariadb|sqlite3?|mssql|mongo(?:db|client|ose)?|prisma(?:client)?|supabase|firestore|redis|dynamodb|cassandra|typeorm|sequelize|knex|drizzle)(?![a-z])/i;
 const MAX_PATH = 1000;
 
 function readPath(raw) {
@@ -453,7 +453,7 @@ export function stepVerdict({ result, proofs, idle = false, ...facts } = {}) {
   }
   const redLacks = reds.map((p) => lacksOf(p, known));
   const gaps = [];
-  if (idle) gaps.push('it changed no files');
+  if (idle) gaps.push('it changed no files that git can see');
   else if (!reds.length) gaps.push('no test was shown that failed before the change');
   else if (redLacks.every((l) => l.length)) gaps.push(`the test that should have failed first does not count: ${redLacks[0].join('; ')}`);
   return { verified: !missing.length, missing, gaps };
@@ -606,9 +606,22 @@ function resultLine(output) {
   return flat(lines.slice(at > 0 && SAYS_RESULT.test(lines[at - 1].slice(0, 1000)) ? at - 1 : at, at + 1).join(', '));
 }
 
-function proofLine(label, p) {
+function proofLine(label, p, on = onCommit(p.commit)) {
   const gave = isText(p.output) ? `gave "${resultLine(p.output)}"` : `ended with ${p.exit}${p.logBytes > 0 ? '' : ' and no output'}`;
-  return `- ${label}: \`${flat(p.command)}\` ${gave} on ${onCommit(p.commit)}${p.logBytes > 0 ? `, see ${flat(p.log)}` : ''}${Number.isInteger(p.post) ? ` (#${p.post})` : ''}`;
+  return `- ${label}: \`${flat(p.command)}\` ${gave} on ${on}${p.logBytes > 0 ? `, see ${flat(p.log)}` : ''}${Number.isInteger(p.post) ? ` (#${p.post})` : ''}`;
+}
+
+/** Lines about commits, each said once with every commit it holds for: { add(write, commit), lines() }. */
+function perCommit() {
+  const said = new Map();
+  return {
+    add(write, commit) {
+      const key = write('');
+      if (!said.has(key)) said.set(key, { write, commits: new Set() });
+      said.get(key).commits.add(onCommit(commit));
+    },
+    lines: () => [...said.values()].map(({ write, commits }) => write([...commits].join(', '))),
+  };
 }
 
 const sameRule = (a, b) => flat(a).toLowerCase() === flat(b).toLowerCase();
@@ -639,16 +652,16 @@ export function evidenceReport({ level = proofLevel(), rise = null, sources = nu
   // The coordinator may run commands again, but it led the work, so it neither reviews nor judges it.
   const fresh = factsOf({ builders: [...list(builders), 'coordinator'], head, changed, git });
   const whyLeft = (check) => flat(list(skipped).find((s) => s?.check === check)?.why);
-  const proven = [];
+  const works = perCommit();
+  const broken = perCommit();
   const notProven = [];
   const unexplained = [];
-  const left = [];
-  const [failures, skips] = [[], []];
+  const [left, skips] = [[], []];
 
   const verdicts = list(steps).map((step) => ({ step, ...stepVerdict({ head, changed, git, ...step }) }));
   for (const { step, verified, missing, gaps } of verdicts) {
     const label = `Step ${flat(step.id, 20)} (${flat(step.title, 100)})`;
-    if (verified) proven.push(...step.proofs.filter((p) => !p.red).map((p) => proofLine(label, p)));
+    if (verified) for (const p of step.proofs) if (!p.red) works.add((on) => proofLine(label, p, on), p.commit);
     for (const lack of [...missing, ...gaps]) notProven.push(`- ${label}: ${lack}`);
   }
   // A tester's own passing runs of every step that was finished are the tests nearby.
@@ -666,12 +679,11 @@ export function evidenceReport({ level = proofLevel(), rise = null, sources = nu
     // The final run is of everything, so of each repository the work is in.
     const open = check === 'final' && good.length ? repos.filter((repo) => !good.some((p) => p.repo === repo)) : [];
     const done = (good.length > 0 && !open.length) || (check === 'nearby' && nearby);
-    proven.push(...good.map((p) => proofLine(`${name[0].toUpperCase()}${name.slice(1)}${p.what ? `, ${flat(p.what)}` : ''}`, p)));
-    if (done && !good.length) proven.push('- The tests nearby: a tester ran them for each step, see above');
+    for (const p of good) works.add((on) => proofLine(`${name[0].toUpperCase()}${name.slice(1)}${p.what ? `, ${flat(p.what)}` : ''}`, p, on), p.commit);
+    if (done && !good.length) works.add(() => '- The tests nearby: a tester ran them for each step, see above');
     if (done && !failing.length) passes++;
     const why = whyLeft(check);
-    const failed = failing.map((p) => `- Failed: ${name}. \`${flat(p.command)}\` ended with exit code ${p.exit} on ${onCommit(p.commit)}${isText(p.output) ? `: "${resultLine(p.output)}"` : ''}${why ? `. Why it is left: ${why}` : ''}`);
-    failures.push(...failed);
+    for (const p of failing) broken.add((on) => `- Failed: ${name}. \`${flat(p.command)}\` ended with exit code ${p.exit} on ${on}${isText(p.output) ? `: "${resultLine(p.output)}"` : ''}${why ? `. Why it is left: ${why}` : ''}`, p.commit);
     if (done) continue;
     const old = open.length ? lacks.filter((l, i) => l.length && open.includes(given[i].repo)).at(-1) : null;
     const lack = open.length ? `Nothing counts for ${open.map((r) => flat(r)).join(', ')}${old ? `: ${old.join('; ')}` : ', where nobody ran it'}` : given.length ? `Its proof does not count: ${lacks.at(-1).join('; ')}` : '';
@@ -682,21 +694,22 @@ export function evidenceReport({ level = proofLevel(), rise = null, sources = nu
   }
 
   const { passed, missing, failed } = judge(points, answers, fresh, list(repos));
-  for (const p of passed) proven.push(`- Point ${p.n}, ${flat(p.text)} The judge on ${onCommit(p.commit)}: ${flat(p.seen)}`);
+  for (const p of passed) works.add((on) => `- Point ${p.n}, ${flat(p.text)} The judge on ${on}: ${flat(p.seen)}`, p.commit);
   const known = new Set(list(testers).map(nameOf));
   const tired = [...new Set(list(answers).map((a) => nameOf(a?.by)).filter((by) => known.has(by)))];
   if (tired.length && level.level !== 'Quick') notProven.push(`- The judge: ${tired.map((by) => `@${flat(by, 60)}`).join(', ')} also tested a step, so nobody new looked at the whole`);
   const unjudged = whyLeft('eval');
   if (missing.length && unjudged) left.push({ name: 'the judge\'s answer to some or all points', why: unjudged });
   else if (missing.length) unexplained.push(`- the judge's answers (eval). ${missing.join('; ')}`);
-  const judged = [...failed.map((l) => `- The judge: ${l}`), ...missing.map((l) => `- The judge: ${l}. Why: ${unjudged || 'no reason given'}`)];
+  const judged = [...[...new Set(failed)].map((l) => `- The judge: ${l}`), ...missing.map((l) => `- The judge: ${l}. Why: ${unjudged || 'no reason given'}`)];
   for (const { rule, why } of level.notModelled) notProven.push(`- No formal model: Warden would normally ask for one of "${flat(rule)}", because ${flat(why)}. None was approved, so none ran.`);
 
-  if (facts.noGit) notProven.push('- No commit: this folder has no git, so nothing shows that the files are still the ones that were tested');
+  if (facts.noGit) notProven.push('- No commit: no repository was found for these files, so nothing shows that the files are still the ones that were tested');
 
   const count = passes < checks.length ? [`- ${passes} of the ${plural(checks.length, 'check')} that ${level.level} asks for passed. "How it was proven" below has the details.`] : [];
   // Each of these is said once, at the top of the report.
-  const told = [...failures, ...judged, ...skips];
+  const told = [...broken.lines(), ...judged, ...skips];
+  const proven = works.lines();
   const above = told.length ? [`- ${notProven.length ? 'Also' : 'Not proven are'} the ${plural(told.length, 'line')} about checks and the judge under "Needs you" at the top.`] : [];
   const block = (title, lines) => `${title}\n${(lines.length ? lines : ['- Nothing.']).join('\n')}`;
   const text = [
@@ -717,6 +730,7 @@ function readFrom({ read, unread }) {
   return [
     `Changes read for the level: ${list(read).map(({ repo, from, to }) => `${flat(repo)} (${onCommit(from)} to ${onCommit(to)})`).join(', ') || 'none'}.`,
     ...(list(unread).length ? [`Not found or not readable, so this counts as Strict: ${unread.map((name) => flat(name)).join(', ')}.`] : []),
+    'A change in any other repository is not seen.',
     'A script sees only the common signs of risk. For the rest, this level relies on what the plan and the testers said the change touches.',
   ];
 }

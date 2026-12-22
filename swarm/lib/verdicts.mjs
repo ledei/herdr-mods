@@ -204,7 +204,7 @@ export function reportResults(building, posts, stops, changed, facts) {
   const lines = [];
   const passed = new Map();
   const needs = [];
-  const unseen = []; // commits that git could not look up
+  const unseen = []; // results that git could not hold against anything
   const open = new Set(stops.map((d) => d.step));
   const loose = (post) => (post.verdict.repo ? facts.loose(post) ?? null : []);
   const some = (files) => `${files.slice(0, 5).join(', ')}${files.length > 5 ? ` and ${files.length - 5} more` : ''}`;
@@ -228,7 +228,7 @@ export function reportResults(building, posts, stops, changed, facts) {
   const passIn = (repo) => passes.find((p) => p.verdict.repo === repo);
 
   const strays = new Map(); // repository -> files that no step owns, changed since a step was tested; null among them: git cannot say
-  const noRepo = ({ commit, unsure }) => (unsure ? ', and git did not answer' : commit ? ', but git did not check that commit: this folder has no git' : ', no commit: this folder has no git');
+  const noRepo = ({ commit, unsure }) => (unsure ? ', and git did not answer' : commit ? ', but no repository was found to check that commit in' : ', no commit: no repository was found');
   for (const step of building) {
     const units = reposToPass(step, posts, facts);
     const results = units.map((unit) => {
@@ -247,7 +247,7 @@ export function reportResults(building, posts, stops, changed, facts) {
         // Never as if the step itself was tested at the later commit.
         if (covered) lines.push(`- ${label}: ${problem}. The whole quest was tested later, at ${by.verdict.commit?.slice(0, 7) ?? 'no commit'} by @${by.from} (#${by.seq})${both(own)}`);
         else lines.push(`- ${label}: ${at(by)}${repo ? '' : noRepo(by.verdict)}${both(own)}`);
-        if (!repo && commit && !unsure) unseen.push(`- Git did not check ${commit.slice(0, 7)}, the commit @${own.last.from} tested for step ${step.id}: none of its files lie in a git repository, so nobody can see whether they changed since.`);
+        if (!repo && !unsure) unseen.push(`- Step ${step.id}, ${commit ? `tested at ${commit.slice(0, 7)} ` : ''}by @${own.last.from}: no repository was found for these files, so this result was not checked.`);
         return by;
       }
       if (stop) lines.push(`- ${label}: stopped (#${stop.seq}). ${problem}`);
@@ -255,7 +255,7 @@ export function reportResults(building, posts, stops, changed, facts) {
       return null;
     });
     const bare = units[0] ? facts.bare(step.id) : [];
-    if (bare.length) lines.push(`- step ${step.id} (${step.name}): no git repository has ${some(bare)}, so nothing shows which version of ${bare.length > 1 ? 'those' : 'it'} was tested`);
+    if (bare.length) lines.push(`- step ${step.id} (${step.name}): no repository was found for ${some(bare)}, so nothing shows which version of ${bare.length > 1 ? 'those' : 'it'} was tested`);
     if (results.includes(null)) continue;
     passed.set(step.id, results);
     open.delete(step.id);

@@ -2050,7 +2050,7 @@ export function createServer({
       noGit: () => (none ??= exec('which', ['git'], { timeout: 3000, allowFail: true }).then((r) => r.code === 1)),
       cwd: plan.cwd || process.cwd(),
       steps: stepsToProve(plan, readText(plan.planFile)),
-      roots: workedIn(members),
+      roots: [...new Set(Object.values(members ?? {}).map((m) => m?.repoRoot ?? (m?.workspace === 'reviewer' ? null : m?.cwd)).filter(Boolean))], // where each worker changes files
       known: [...new Set([plan.start?.repo, ...worktreesOf, ...seen])].filter(Boolean),
     });
   }
@@ -2063,7 +2063,7 @@ export function createServer({
   async function commitOf(repos, step, ref) {
     const { repos: mine, silent } = repos.of(step);
     if (!mine.length) return { git: silent.length ? null : false, sha: null, repo: null, repos: mine };
-    const others = [...new Set([...repos.of('whole').repos, repos.cwd])].filter((r) => r && !mine.includes(r));
+    const others = [...repos.of('whole').repos, ...repos.strangers].filter((r) => !mine.includes(r));
     let sure = !silent.length;
     for (const repo of ref ? [...mine, ...others] : []) {
       const sha = await repos.has(repo, ref);
@@ -2179,7 +2179,7 @@ export function createServer({
     }
     // A quest that builds nothing, or only outside git, is looked at in its own folder.
     const cover = repos.owned.length ? repos.owned : building.length ? [] : [repos.cwd].filter(Boolean);
-    return { here: repos.cwd, cover, ends, results, changed, older, loose, outside, silent, quiet, repos };
+    return { here: repos.cwd, cover, ends, results, changed, older, loose, outside, silent, quiet, repos, strange: await untold(readPosts(appHome, plan.id), members, repos) };
   }
 
   // What the proof part of the report needs from git: the real change since the quest began, and for each proof about the
@@ -2204,74 +2204,40 @@ export function createServer({
       if (!ends.has(repo) || since.has(`${commit} ${repo}`)) continue;
       since.set(`${commit} ${repo}`, { head: ends.get(repo), since: await changedFiles(gitIn(repo), { from: commit, to: ends.get(repo), paths: [] }) });
     }
-    const all = new Map(ends);
-    const unread = [];
     const cwd = standsAt(plan.cwd || process.cwd(), '.').dir;
-    const below = new Set();
-    for (const { name, dir } of placesOf(plan, members)) {
-      const top = await gitIn(dir)(['rev-parse', '--show-toplevel']);
-      // A quest in a folder without git has nothing to read there.
-      if (top.code !== 0 && (here || top.code !== 128 || !within(dir, cwd))) unread.push(name);
-      else if (top.code !== 0) {
-        // But a repository in it is part of what the plan names, and one around it that git cannot open is no "no git".
-        for (let at = dir; at !== cwd; at = path.dirname(at)) if (fs.existsSync(path.join(at, '.git'))) below.add(at);
-        if (fs.existsSync(path.join(cwd, '.git'))) below.add(cwd);
-        const { found, all: seen } = reposIn(dir);
-        if (!seen) unread.push(name);
-        for (const inner of found) below.add(inner);
-      } else {
-        const at = (await repos.named(top.stdout.trim())).repo ?? top.stdout.trim();
-        if (!all.has(at)) all.set(at, (await gitIn(dir)(['rev-parse', 'HEAD'])).stdout.trim());
-      }
-    }
-    const neighbours = new Set();
-    for (const dir of below) {
-      const at = (await repos.named(dir)).repo;
-      const head = at && await gitIn(at)(['rev-parse', 'HEAD']);
-      if (head?.code !== 0) unread.push(dir);
-      else if (!all.has(at)) { all.set(at, head.stdout.trim()); neighbours.add(at); }
-    }
+    const whole = repos.of('whole');
+    // A path in the quest's own folder without git has nothing to read; one elsewhere should have.
+    const unread = [...whole.silent, ...whole.bare.filter((place) => here || !within(standsAt(cwd, place).dir, cwd))];
     const files = [];
     const read = [];
-    for (const [at, end] of all) {
+    for (const at of whole.repos) {
+      const end = ends.get(at);
       const git = gitIn(at);
-      const start = await startOf(git, end, plan, at, Object.values(members ?? {}).filter((m) => m?.repoRoot === at).map((m) => m.baseSha));
+      const start = end && await startOf(git, end, plan, at, Object.values(members ?? {}).filter((m) => m?.repoRoot === at).map((m) => m.baseSha));
       const diff = (...how) => git(['diff', '-M', '--no-ext-diff', '--no-textconv', '--no-color', ...how, start, end, '--']);
       const [stat, patch] = start ? [await diff('--numstat', '-z'), await diff('-p')] : [];
       if (stat?.code !== 0 || patch.code !== 0) { unread.push(at); continue; }
       const here = readDiff(stat.stdout, patch.stdout);
-      if (neighbours.has(at) && !here.length) continue; // nobody touched it, and the plan does not name it
       files.push(...here.map((f) => ({ ...f, repo: at })));
       read.push({ repo: at, from: start, to: end, changed: here.length > 0 });
     }
     return { homes, since, files, read, unread: [...new Set(unread)] };
   }
 
-  /** The repositories inside a folder that is in none: { found, all }. `all` is false when it was too much to look through. */
-  function reposIn(dir) {
-    const found = [];
-    const folders = [dir];
-    for (let i = 0; i < folders.length; i++) {
-      if (i >= 5000) return { found, all: false };
-      let entries;
-      try { entries = fs.readdirSync(folders[i], { withFileTypes: true }); } catch { return { found, all: false }; }
-      if (entries.some((e) => e.name === '.git')) found.push(folders[i]);
-      else folders.push(...entries.filter((e) => e.isDirectory() && e.name !== 'node_modules').map((e) => path.join(folders[i], e.name)));
+  // Commits builders show in a repository the plan does not name, in a worktree or a post: only told, never read.
+  async function untold(posts, members, repos) {
+    const found = new Map(); // repository -> its line
+    const tell = (name, commit, repo) => found.has(repo) || found.set(repo, `- Not tested: @${name} has commit ${commit.slice(0, 7)} in ${repo}, a repository the plan does not name.`);
+    for (const [name, m] of Object.entries(members ?? {})) {
+      const repo = m?.baseSha && m.branch ? (await repos.named(m.repoRoot)).repo : null;
+      if (!repos.strangers.includes(repo)) continue;
+      const { code, stdout } = await gitIn(repo)(['rev-list', '-1', `${m.baseSha}..${m.branch}`, '--']);
+      if (code === 0 && stdout.trim()) tell(name, stdout.trim(), repo);
     }
-    return { found, all: true };
-  }
-
-  // The folder each worker changed files in; of a worktree, the repository it is of.
-  const workedIn = (members) => [...new Set(Object.values(members ?? {}).map((m) => m?.repoRoot ?? (m?.workspace === 'reviewer' ? null : m?.cwd)).filter(Boolean))];
-
-  /** The folders that say which repositories the quest may have changed besides its own: { name, dir }. The place a path names may not exist yet, so the nearest folder that does stands for it. */
-  function placesOf(plan, members) {
-    const places = new Map(workedIn(members).map((dir) => [dir, dir]));
-    for (const place of stepsToProve(plan, readText(plan.planFile)).flatMap((s) => [...s.owns, ...(s.addedOwns ?? [])])) {
-      const { dir } = standsAt(plan.cwd || process.cwd(), place);
-      if (!places.has(dir)) places.set(dir, place);
+    for (const { from, evidence } of posts) for (const x of evidence?.proofs ?? []) {
+      if (!x.red && repos.strangers.includes(x.repo) && members?.[from]?.workspace !== 'reviewer') tell(from, x.commit, x.repo);
     }
-    return [...places].map(([dir, name]) => ({ name, dir }));
+    return [...found.values()];
   }
 
   // Where the quest's change begins: before every worker's branch and the approval. Too early only counts more as changed.
@@ -2291,11 +2257,12 @@ export function createServer({
   }
 
   // Throws when a building step has no result that counts for the final code. Steps 6 and later add their own checks here.
-  function testedNow(plan, posts, { here, cover, ends, changed, older, loose, outside, silent, quiet, repos }) {
+  function testedNow(plan, posts, { here, cover, strange, ends, changed, older, loose, outside, silent, quiet, repos }) {
     const { failures, lines, stopped, passed, needs } = reportResults(stepsToProve(plan, readText(plan.planFile)), posts, decisionsOf(posts).stopped, ({ seq, verdict }, step) => changed.get(`${seq}/${step.id}/${verdict.repo}`), {
       gone: hasLeft(plan.id), older: (a, b) => older.has(`${a} ${b}`), loose: ({ seq, verdict }) => loose.get(`${seq}/${verdict.repo}`), lineSince: plan.finishLine?.changedBy,
       repos: (id) => repos.of(id).repos, bare: (id) => repos.of(id).bare, cover, here, silent: (id) => repos.of(id).silent, quiet: (repo) => quiet.has(repo),
     });
+    needs.push(...strange);
     const shown = cover.filter((repo) => ends.has(repo));
     const silence = silent ? ['- Git did not answer, also at the second try. The results below are what the testers said: nobody could check that the tested code is still the code at the end, or that all of it is committed.'] : [];
     for (const { repo, top, sha, dirty, ahead, unknown, named } of outside) {
@@ -2312,7 +2279,7 @@ export function createServer({
     if (failures.length) {
       throw new Error(`Not reported yet: every building step needs a tester's VERIFIED for the code as it is at ${final.length ? `the final commit ${final.join(' and ')}` : 'the end'}.\n${failures.join('\n')}\nLet a tester check it again on that commit. Is the final commit not the one checked out there? Pass it as commit${final.length > 1 ? ', one for each repository with a comma between them' : ''}. Does a step stay unfinished? Record it: swarm_decide with kind "stopped", its step, why, and what is needed; the report then opens with it.`);
     }
-    const none = silent ? 'not known, git did not answer' : 'not known, this is no git repository';
+    const none = silent ? 'not known, git did not answer' : 'not known, no repository was found';
     return { stopped, passed, silence, needs, lines: [...(final.length ? final : [none]).map((commit) => `- final commit: ${commit}`), ...lines] };
   }
 
@@ -2367,7 +2334,7 @@ export function createServer({
         idle,
         title: by.some((p) => p.verdict.step === 'whole') ? `${step.name}, tested again only with the whole quest` : step.name,
         result: by[0]?.verdict.result ?? 'stopped',
-        proofs: [...by.flatMap((post) => (post.evidence?.proofs ?? []).filter((x) => !x.red).map((x) => ({ ...x, post: post.seq }))), ...reds],
+        proofs: [...by.flatMap((post) => (post.evidence?.proofs ?? []).filter((x) => !x.red).flatMap(spots).filter((x) => !x.repo || !post.verdict.repo || x.repo === post.verdict.repo).map((x) => ({ ...x, post: post.seq }))), ...reds],
         builders: [...step.owners, ...writers.filter((w) => w.step === step.id).map((w) => w.name)],
         head: ends.get(by[0]?.verdict.repo) ?? sha,
         git: homes.length > 0 || silent.length > 0,
@@ -2408,9 +2375,9 @@ export function createServer({
     const facts = newRules(before) && before.building ? await codeSince(before, final) : null; // asks git, so before the lock
     if (facts && before.proof) {
       facts.proof = await proofFacts(before, facts);
-      // The whole quest is also in each repository that changed since the approval, whoever owns its files, or that git did not show.
+      // The whole quest is in each of its repositories that a step owns files in, that changed since the approval, or that git did not show.
       const { read, unread } = facts.proof;
-      facts.cover = [...facts.ends.keys()].filter((repo) => facts.cover.includes(repo) || unread.includes(repo) || read.some((r) => r.repo === repo && r.changed));
+      facts.cover = facts.repos.of('whole').repos.filter((repo) => facts.cover.includes(repo) || unread.includes(repo) || read.some((r) => r.repo === repo && r.changed));
     }
     // The commit the report is about in each repository, as the lists name them: by the main folder.
     const finals = {};
