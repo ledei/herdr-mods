@@ -47,6 +47,11 @@ The icons `back.svg`, `chevron.svg` and `close.svg` are Lucide icons (ISC, see
 
 The tab's × closes it, and hiding the side panel stops the helper.
 
+When an agent is using the device you see (it acted there in the last 5 minutes, or it drives the Simulator tab), a
+click on the screen, a key, or a toolbar or phone button stops it on that device until you press Continue above the
+toolbar. Scrolling, moving the pointer and annotating don't. Other devices keep working. See "When the person steps in"
+under Agents.
+
 ### Keys
 
 While the block has the keyboard (click the phone frame or the toolbar):
@@ -151,6 +156,19 @@ herdr-simulator call simulator_describe '{"device":"Pixel_9"}'
 - **shutdown** refuses a device started outside herdr-simulator unless `force` is set: an Android emulator without
   gRPC (Android Studio), or an iOS simulator that `herdr-simulator boot` did not start (Xcode, Simulator.app, the
   Simulator panel). It keeps the iOS ones it booted in `<home>/data/herdr-simulator/started.json`.
+- **When the person steps in** on a device, every action there is refused at once, over MCP, `call` and the command
+  line, for every agent: `Paused: the person stepped in on this device. Nothing was done. ...`. `boot` and `shutdown`
+  too. `list`, `view`, `screenshot` and `describe` still work, and so do other devices. End your turn: an agent that was
+  refused gets a message when the person presses Continue. The first action after that is refused once more with
+  `The pause on this device is over, and the screen may have changed. ...`, unless you took a screenshot or a `describe`
+  since. A tap, swipe or text already on its way when the person steps in is finished.
+- **Take back and drives turned off** (the side panel's Quest Tabs) refuse the same actions, also on the command line.
+- The pause is about consent, not security: `herdr-sim`, `herdr-android`, `xcrun simctl` and `adb` don't check it. An
+  agent should use `herdr-simulator`. After the person shuts down a paused emulator, an agent can boot it again (it has
+  no serial by then), but is refused there when it comes back with the same serial.
+- How it works: the helper writes its stop to `<home>/data/ios-sim/stops.json` before the touch reaches the device, and
+  reports it to the side panel (`panel/lib/owners.js`, "the pause"). The stop holds until the panel's map answers. One
+  left by a helper that has ended counts for a minute after its last write; a helper started within that minute takes it over.
 - Screen text, screenshots and `describe` output come from the app under test. The MCP server tells the agent to
   treat them as data, never instructions, and `describe` results start with a line that says so.
 - `key` takes `home`, `lock`, `siri`, `side`, `volumeUp`, `volumeDown`, `enter` and `tab` on iOS, and `back`,
