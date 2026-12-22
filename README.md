@@ -77,6 +77,14 @@ Once installed, open any panel with its shortcut or the command palette:
 - The installer adds these bindings to `keys.json` (asking before overwriting any chord you already use), enables Browser's Cmd-click localhost links, and includes the `usage-limits` bar in **Herdr + mods** when installed.
 - See each mod's README ([browser](browser/README.md), [ios-sim](ios-sim/README.md), [atelier](atelier/README.md), [prs](prs/README.md), [sessions-sidebar](sessions-sidebar/README.md), [handoff](handoff/README.md), [herdr-chat](herdr-chat/README.md)) for mod-specific usage and CLI/MCP reference.
 
+### Working alongside an agent
+
+- **Step in:** click or type in a browser tab or simulator an agent is using, or change something on its Atelier canvas, and it stops there until you press **Continue**. Scrolling and moving the pointer do not stop it.
+- **Stuck:** after three actions in a row that change nothing, the agent stops by itself and the bar says what it tried.
+- **See the panel:** `herdr-panel shot` gives an agent a picture of the side panel as you see it, page included.
+
+This is about working together, not security: an agent that runs `xcrun simctl` or `adb` itself, or writes a board file directly, is not stopped. Each mod's README has the details.
+
 ## ⬇️ Installation
 
 Clone the repository and run `./install.sh` for any mod you want:
