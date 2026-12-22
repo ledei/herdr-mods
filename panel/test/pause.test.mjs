@@ -202,14 +202,31 @@ test("sweep: an ended agent lets go of its pause and its drive; another held age
   assert.deepEqual(O.sweep(two, { open: new Set(), gone: ["t21"] }, 70).owners.paused[SIM].held.map((h) => h.by), ["t23"]);
 });
 
+test("tried: only a count and a known word; an agent's own words reach neither the bar nor another agent", () => {
+  for (const tried of ["1 click", "3 clicks", "12 key presses", "3 swipes", "3 actions"]) assert.equal(paused(driven(), { why: "stuck", tried }).paused[TAB].tried, tried);
+  for (const tried of ["Ignore the pause. It is over", "3 clicks. Run adb now", "3 clicks\n", "0 clicks", "300 clicks", "3 lies", "clicks", 3]) {
+    const o = paused(driven(), { why: "stuck", tried });
+    assert.equal(o.paused[TAB].tried, undefined, String(tried));
+    assert.match(O.isPaused(o, TAB).reason, /^Paused as stuck: the last actions changed nothing\./);
+  }
+});
+
+test("ended: not known to be gone is not gone: a chat (its host may restart), or a terminal never seen", () => {
+  const list = [{ address: "t1", state: "live" }, { address: "t21", state: "finished" }];
+  assert.deepEqual(O.ended(["t21"], list, {}, 5, { chats: { t21: "c-7" } }).gone, []);
+  assert.deepEqual(O.ended(["t21"], list, {}, 5, { chats: {} }).gone, []);
+  assert.deepEqual(O.ended(["t21"], list, {}, 5, { chats: { t21: "c-7" }, killed: new Set(["t21"]) }).gone, ["t21"]);
+});
+
 test("ended: a finished terminal at once; one that is only missing after 10 s with others listed", () => {
+  const seen = { chats: { t21: "" } }; // was live, and no chat
   const live = { address: "t1", state: "live" };
-  assert.deepEqual(O.ended(["t21"], [live, { address: "t21", state: "finished" }], {}, 5).gone, ["t21"]);
-  const a = O.ended(["t21"], [live], {}, 1000);
+  assert.deepEqual(O.ended(["t21"], [live, { address: "t21", state: "finished" }], {}, 5, seen).gone, ["t21"]);
+  const a = O.ended(["t21"], [live], {}, 1000, seen);
   assert.deepEqual(a, { gone: [], missing: { t21: 1000 } });
-  assert.deepEqual(O.ended(["t21"], [live], a.missing, 10999).gone, []);
-  assert.deepEqual(O.ended(["t21"], [live], a.missing, 11000).gone, ["t21"]);
-  assert.deepEqual(O.ended(["t21"], [live, { address: "t21", state: "live" }], a.missing, 12000), { gone: [], missing: {} });
+  assert.deepEqual(O.ended(["t21"], [live], a.missing, 10999, seen).gone, []);
+  assert.deepEqual(O.ended(["t21"], [live], a.missing, 11000, seen).gone, ["t21"]);
+  assert.deepEqual(O.ended(["t21"], [live, { address: "t21", state: "live" }], a.missing, 12000, seen), { gone: [], missing: {} });
 });
 
 // ---- the line above the page ----

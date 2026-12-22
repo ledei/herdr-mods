@@ -7,7 +7,7 @@ import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { spaces, panes, openOverlay, theme, shared, setShared, layout, keys, run, checking, notify, readTextFile, writeTextFile, appHome, window, exec, watchFolder, terminals, hc } from "herdr";
 import { PANELS, seen, record, ask, resolveTarget, offer, hint, migrateMem, panelOf, isAgentTab, activePayload, tabFor } from "./state.js";
-import { emptyOwners, applyOp, openPlan, take, release, freshAsks, memberNames, panelLine, trustedAsk, whoAmong, validOwners, PAUSE_OPS, sweep, ended, resume, closesPaused } from "./owners.js";
+import { emptyOwners, applyOp, openPlan, take, release, freshAsks, memberNames, panelLine, trustedAsk, whoAmong, validOwners, PAUSE_OPS, sweep, ended, follow, agentAt, agentsIn, resume, closesPaused } from "./owners.js";
 import { questLog, eventsCommand } from "./qlog.js";
 import { sizeCmds, withSizes } from "./sizes.js";
 import { devlog } from "./devlog.js";
@@ -17,6 +17,7 @@ const LOADED = new Date().toISOString(); // module code runs once per source ver
 const PROVIDER = { claude: "#d97757", agy: "#5b9cf6", codex: "#34c78b" };
 const OWNER_OPS = new Set(["take", "release", "takeback", "allow"]);
 const TYPING_MS = 3000;
+const WAKE_MS = 120000; // Continue while a chat's host restarts: its new terminal is woken when it comes, this long
 const PAUSE_GRACE_MS = 60000; // a pause filed while the header was reloading still counts
 
 const keyOf = (id) => hint(keys().find((k) => k.action === `mod.open:panel-${id}`)?.keys);
@@ -46,6 +47,8 @@ export default class PanelHeader extends View {
     this.keys = {}; // panel tab -> the device or canvas it shows (owners.js, "the pause")
     this.wasOpen = null; // the open tabs at the last look: null until the first, so a restart closes nothing
     this.missing = {};
+    this.killed = new Set(); // terminals and chat ids of agents their quest stopped
+    this.wakes = [];
     this.goneTicks = 0;
     if (checking()) return;
     log("init", { loaded: LOADED });
@@ -161,7 +164,7 @@ export default class PanelHeader extends View {
     if (PAUSE_OPS.has(req.op)) {
       const name = req.name ?? (req.by ? terminals().find((x) => x.address === req.by)?.program?.name : undefined);
       const r = applyOp(this.owners, { ...req, name }, { keys: this.keys, now: Date.now() });
-      if (r.owners !== this.owners) { this.setOwners(r.owners); this.logEvents(r.events); }
+      if (r.owners !== this.owners) { this.setOwners(follow(r.owners, terminals())); this.logEvents(r.events); }
       return true;
     }
     if (!OWNER_OPS.has(req.op)) return false;
@@ -187,12 +190,17 @@ export default class PanelHeader extends View {
     setShared("panel.continue", null);
     const r = resume(this.owners, pressed, Date.now());
     if (r.owners === this.owners) return;
+    const chats = this.owners.chats ?? {};
     this.setOwners(r.owners); this.logEvents(r.events);
-    for (const w of r.wake) {
-      // Only a live agent: hc send types and presses Enter, which a plain shell would run.
-      if (!terminals().some((t) => t.address === w.by && t.state !== "finished" && (t.agent || t.report))) { log("wake-skipped", { by: w.by }); continue; }
-      hc(["send", w.by, w.text]).then((x) => { if (x.code) log("wake-failed", { by: w.by, code: x.code }); }).catch((e) => log.error("wake", e));
-    }
+    for (const w of r.wake) this.wake({ ...w, chat: chats[w.by], until: Date.now() + WAKE_MS });
+  }
+
+  // Only a terminal known to run an agent: hc send types and presses Enter, which a plain shell would run.
+  wake(w) {
+    const to = agentAt(terminals(), w.by, w.chat)?.address;
+    if (!to && w.chat && Date.now() < w.until) { this.wakes.push(w); return; }
+    if (!to) { log("wake-skipped", { by: w.by }); return; }
+    hc(["send", to, w.text]).then((x) => { if (x.code) log("wake-failed", { by: to, code: x.code }); }).catch((e) => log.error("wake", e));
   }
 
   isOpen(id) { return Object.values(this.mem.tabs ?? {}).some((e) => e?.open?.includes(id)); }
@@ -210,13 +218,14 @@ export default class PanelHeader extends View {
     const now = Date.now(), web = shared("browser.tabs") ?? {};
     let gone = [];
     if (this.goneTicks++ % 20 === 0) {
-      const bys = [...Object.values(o.tabs ?? {}).filter((e) => e.mode === "driving-yours").map((e) => e.driver), ...Object.values(o.paused ?? {}).flatMap((p) => p.held.map((h) => h.by))];
-      ({ gone, missing: this.missing } = ended(bys, terminals(), this.missing, now));
+      for (const w of this.wakes.splice(0)) this.wake(w);
+      o = follow(o, terminals());
+      ({ gone, missing: this.missing } = ended(agentsIn(o), terminals(), this.missing, now, { chats: o.chats, killed: this.killed }));
     }
     const r = sweep(o, { open, closed: [...(this.wasOpen ?? [])].filter((id) => !open.has(id)), keys: this.keys, helper: web.helper, agentTabs: web.own, gone }, now);
     this.wasOpen = open;
     o = r.owners; events = events.concat(r.events);
-    if (events.length) { this.setOwners(o); this.logEvents(events); }
+    if (o !== this.owners) { this.setOwners(o); this.logEvents(events); }
   }
 
   // Take and release events: the dev log, the quest-log hook (a no-op until step 4's logger sets it), and a local file the
@@ -405,6 +414,7 @@ export default class PanelHeader extends View {
         try { list.push(JSON.parse((await readTextFile(`${root}/${q}/members.json`)) ?? "")); } catch {}
       }
       this.names = memberNames(list);
+      this.killed = new Set(list.flatMap((m) => Object.values(m?.members ?? {})).filter((x) => x?.status === "killed").flatMap((x) => [x.terminal, x.chatId]).filter(Boolean));
     } catch (e) { log.error("names", e); }
     this.readingNames = false;
   }

@@ -125,13 +125,16 @@ export function takeBack(o, tabId, now, key = tabId) {
 // owners.paused  = { [key]: {kind: "browser"|"simulator"|"atelier", why: "person"|"stuck", at, held: [{by, name?, provider?,
 //                    quest?, quests?, refused?}], tried?, helper?, drive?} }
 // owners.cleared = { [key]: at }    when the key's last pause ended (Continue, Take back, closed, ended); kept a day
+// owners.chats   = { [terminal]: chat id, or "" for no chat }    the held agents and drivers, as last seen live
 // owners.uses    = { [key]: { [terminal]: {at, by, name?, provider?, quest?, quests?} } }   simulator and atelier, USE_MS
 //
 // key: "browser:<n>" (a panel tab) | "browser-agent:<group>:<web id>" (an agent's own tab) | "simulator:<udid or serial>" |
 //      "atelier:<canvas id>". It lies beside `tabs`, never in a tab's entry: take() builds a new entry.
 // held: who is named in the bar and may be woken. The pause itself refuses EVERY agent on that key, in a quest or not.
 //   refused: it tried to act while paused, so Continue wakes it. at: ms, the report's own time; it names the pause.
-//   tried: what a stuck agent did, as in "3 clicks" (the bar adds "nothing changed"). helper: the browser helper's id, for
+//   tried: what a stuck agent did, "<1 to 99> <word>" and nothing else (the bar adds "nothing changed"), so no agent's own
+//   text reaches another agent or the bar. The words, one or many: click, tap, swipe, scroll, key press, text input, page
+//   load, app launch, script, edit, step; action for a mix. Any other text is dropped, the pause stays. helper: the browser helper's id, for
 //   its own tabs. drive: the person's tab was being driven (the 40 px bar with Take back, also after a release).
 //
 // Who may write it: panel-header only. Anyone may ASK it to, by a request file (guard.mjs writeAskFile, data/panel/ask/):
@@ -142,7 +145,7 @@ export function takeBack(o, tabId, now, key = tabId) {
 //       Browser's) files "refused" itself, once per pause and agent; a browser key needs no "used".
 //   The file: <14-digit ms>-<[a-z0-9]+>.json, JSON, 0600, written under a name starting with "." and then renamed.
 // Continue is the person's: only the bar sends it, in process, as shared "panel.continue" {[key]: the pause's at}. No file
-// op ends a pause. A restart or reload keeps it. A helper that also stops by itself, before the map shows the pause, does so
+// op ends a pause. A restart or reload keeps it, also of a chat's host: the chat's new terminal takes its place (follow). A helper that also stops by itself, before the map shows the pause, does so
 // for at most 2 s; from then on the map decides, and cleared[key] >= its report's at means that pause is over.
 // Mods tell the header what their tabs show: shared "simulator.tabs" and "atelier.tabs" {keys: {[panel tab id]: key}}, and
 // "browser.tabs" {helper: id, own: [every agent tab id "browser-agent:...", in all chats]}.
@@ -151,6 +154,7 @@ export function takeBack(o, tabId, now, key = tabId) {
  *  drives the tab. */
 export const USE_MS = 300000;
 const DAY_MS = 86400000, MISSING_MS = 10000;
+const TRIED = /^[1-9]\d? (?:(?:click|tap|swipe|scroll|text input|page load|script|edit|step|action)s?|key press(?:es)?|app launch(?:es)?)$/;
 const PAUSE_KEY = /^(?:browser:\d+|browser-agent:\S+:[^\s:]+|simulator:\S+|atelier:\S+)$/;
 const NOUN = { browser: ["tab", "page"], simulator: ["device", "screen"], atelier: ["canvas", "canvas"] };
 const kindOf = (id) => String(id ?? "").split(":")[0].replace(/^browser-agent$/, "browser");
@@ -186,7 +190,7 @@ export function pause(o, req, { now, keys = {} }) {
   if (held.length === (cur?.held.length ?? 0)) return same;
   const drive = on.some((e) => e.mode === "driving-yours");
   const next = cur ? { ...cur, held } : { kind: kindOf(key), why: req.why === "stuck" ? "stuck" : "person", at, held,
-    ...(req.tried ? { tried: req.tried } : {}), ...(req.helper ? { helper: req.helper } : {}), ...(drive ? { drive: true } : {}) };
+    ...(typeof req.tried === "string" && TRIED.test(req.tried) ? { tried: req.tried } : {}), ...(req.helper ? { helper: req.helper } : {}), ...(drive ? { drive: true } : {}) };
   return { owners: { ...o, paused: { ...o.paused, [key]: next } }, events: held.slice(cur?.held.length ?? 0).map((h) => pauseEvent("pause", key, next, h, now)) };
 }
 const pauseEvent = (type, key, p, h, now) => ({ type, tab: key, kind: p.kind, by: h.by, agent: h.name, quest: h.quest ?? null, why: p.why, at: now });
@@ -255,15 +259,48 @@ export function sweep(o, { open, closed = [], keys = {}, helper, agentTabs, gone
   return { owners: r.owners, events: events.concat(r.events) };
 }
 
+const CHAT = "herdr-chat.chat";
+/** A live terminal known to run an agent now. `agent` in the list is any program's name ("zsh" too), so it says nothing. */
+const runsAgent = (t) => t?.state === "live" && Boolean(t.program) && !t.program.shell && Boolean(t.program.agent || t.labels?.[CHAT]);
+/** Where this agent runs now: its terminal, or its chat's new one after the chat's host restarted. Null when not known. */
+export const agentAt = (list, by, chat) => (list ?? []).find((t) => t?.address === by && runsAgent(t)) ?? (chat ? (list ?? []).find((t) => t?.labels?.[CHAT] === chat && runsAgent(t)) : null) ?? null;
+
+/** Drivers and held agents. */
+export const agentsIn = (o) => [...new Set([...Object.values(o.tabs ?? {}).filter((e) => e.mode === "driving-yours").map((e) => e.driver), ...Object.values(o.paused ?? {}).flatMap((p) => p.held.map((h) => h.by))])];
+
+/** Remembers which chat each of them is, and moves one whose chat runs in a new terminal there: it is the same agent. */
+export function follow(o, list) {
+  const chats = {}, moved = {};
+  for (const by of agentsIn(o)) {
+    const t = (list ?? []).find((x) => x?.address === by);
+    const chat = t?.labels?.[CHAT] ?? (t?.state === "live" ? o.chats?.[by] || "" : o.chats?.[by]);
+    const at = chat ? agentAt(list, by, chat)?.address ?? by : by;
+    if (at !== by) moved[by] = at;
+    if (chat !== undefined) chats[at] = chat;
+  }
+  if (!Object.keys(moved).length) return JSON.stringify(chats) === JSON.stringify(o.chats ?? {}) ? o : { ...o, chats };
+  const to = (by) => (Object.hasOwn(moved, by) ? moved[by] : by);
+  const each = (map, f) => Object.fromEntries(Object.entries(map ?? {}).map(([k, v]) => [k, f(v)]));
+  const held = (list) => list.reduce((out, h) => {
+    const was = out.find((x) => x.by === to(h.by));
+    if (was && h.refused) was.refused = true;
+    return was ? out : [...out, { ...h, by: to(h.by) }];
+  }, []);
+  return { ...o, chats, tabs: each(o.tabs, (e) => ({ ...e, driver: to(e.driver), owner: to(e.owner) })), paused: each(o.paused, (p) => ({ ...p, held: held(p.held) })),
+    uses: each(o.uses, (u) => Object.fromEntries(Object.values(u).map((x) => [to(x.by), { ...x, by: to(x.by) }]))) };
+}
+
 /** Which of these agent terminals ended. list: terminals(). A finished one at once; one that is only missing after 10 s
- *  while others are listed (an empty list is a core that is not there yet). missing: {[terminal]: since}, for the next look. */
-export function ended(bys, list, missing, now) {
+ *  while others are listed (an empty list is a core that is not there yet). missing: {[terminal]: since}, for the next look.
+ *  Only what is known to be gone: a terminal seen live as no chat (chats, from follow), or an agent its quest stopped
+ *  (killed: terminals and chat ids). A chat's host may be restarting: it stays, and the person can always Continue. */
+export function ended(bys, list, missing, now, { chats = {}, killed = new Set() } = {}) {
   const gone = [], next = {}, any = (list ?? []).some((t) => t?.state === "live");
   for (const by of new Set(bys)) {
     const t = (list ?? []).find((x) => x?.address === by);
     if (t ? t.state !== "finished" : !any) continue;
     const since = t ? -Infinity : missing[by] ?? now;
-    if (now - since >= MISSING_MS) gone.push(by);
+    if (now - since >= MISSING_MS && (chats[by] === "" || killed.has(by) || killed.has(chats[by]))) gone.push(by);
     else next[by] = since;
   }
   return { gone, missing: next };

@@ -57,3 +57,9 @@ test("Continue names its own pause in panel.continue; an ask in the same tick, o
   host.shared["panel.drive"] = paused;
   assert.equal(driveLine("browser"), paused);
 });
+
+test("the secondary button is the board's .btn-sec: raised fill, 1 px border that does not show, medium weight; the primary has none", () => {
+  const css = (d, id) => { const e = byId(bar(d), id); return [call(e, "bg")[0], call(e, "border")?.[0], call(e, "border_color")?.[0], Boolean(call(e, "font_medium")), Boolean(call(e, "font_semibold"))]; };
+  for (const [d, id] of [[paused, "panel-drive-takeback"], [{ ...drive, marks: true }, "panel-drive-clear-marks"]]) assert.deepEqual(css(d, id), ["raised", 1, "raised", true, false]);
+  assert.deepEqual(css(paused, "panel-drive-continue"), ["solid", undefined, undefined, false, true]);
+});

@@ -28,11 +28,12 @@ export function driveHeight(d) {
   return (d.mode === "drive" ? DRIVE_H : LINE_H) * (Number(settings()?.zoom) || 1);
 }
 
-/** A 24 px button in the line; primary: the one the person most likely wants. */
+/** A 24 px button in the line; primary: the one the person most likely wants. The other is the board's .btn-sec, whose
+ *  border has the fill's colour (theme().border would draw an outline the board does not show). */
 const button = (id, label, tip, t, primary, press) => div().id(id).h(24).px(10).flex_none().flex().items_center().rounded(6).cursor_pointer()
   .bg(primary ? t.solid ?? t.foreground : t.raised).text_color(primary ? t.solid_foreground ?? t.background : t.foreground)
-  .when(!primary, (el) => el.border(1).border_color(t.border))
-  .text_size(12).font_semibold().hover((st) => st.bg(primary ? t.muted : t.hover)).tooltip(tip)
+  .when(!primary, (el) => el.border(1).border_color(t.raised).font_medium()).when(primary, (el) => el.font_semibold())
+  .text_size(12).hover((st) => st.bg(primary ? t.muted : t.hover)).tooltip(tip)
   .on_click((_e, cx) => { press(); cx.notify(); }).child(label);
 const pauseSign = (t) => h_flex().w(10).h(12).flex_none().items_center().justify_center().gap(2.4)
   .children([0, 1].map(() => div().w(2.8).h(10).rounded(1).bg(t.foreground)));

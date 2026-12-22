@@ -8,7 +8,7 @@ const { default: PanelHeader } = await import("../mods/panel-header/main.js");
 const TAB = "browser:1", SIM = "simulator:UDID-1", OWN = "browser-agent:g:a1";
 const fe = { by: "t21", name: "fe-dev", provider: "codex", role: "worker", quest: "gate" };
 const driven = take(emptyOwners(), { ...fe, tabId: TAB, kind: "browser" }, 1).owners;
-const live = (...a) => a.map((address) => ({ address, state: "live", agent: "claude" }));
+const live = (...a) => a.map((address) => ({ address, state: "live", agent: "claude", status: "working", program: { key: "claude", name: "Claude Code", shell: false, agent: true } }));
 const later = () => new Promise((r) => setTimeout(r, 5));
 let n = 0;
 
@@ -60,8 +60,15 @@ test("Continue wakes a refused agent with hc send, its arguments a list; never o
   await h.look_();
   file({ op: "refused", key: SIM, terminal: "t99" }, Date.now() + 1);
   file({ op: "refused", key: SIM, terminal: "--force" }, Date.now() + 1);
-  file({ op: "refused", key: SIM, terminal: "t50" }, Date.now() + 1);
-  host.terminals = [...host.terminals, { address: "t50", state: "live", status: "unknown" }];
+  // As `hc ls --all --json` lists them: `agent` is any program's name, a shell's too.
+  const notAgents = [
+    { address: "t50", state: "live", agent: "zsh", program: { key: "shell", name: "zsh", shell: true, agent: false } },
+    { address: "t51", state: "live", agent: "env", program: { key: "program", name: "env", shell: false, agent: false } },
+    { address: "t52", state: "live", agent: "sh", labels: { "herdr-chat.chat": "c-1" }, program: { key: "shell", name: "sh", shell: true, agent: false } },
+    { address: "t53", state: "live", agent: "zsh" },
+  ];
+  for (const t of notAgents) file({ op: "refused", key: SIM, terminal: t.address }, Date.now() + 1);
+  host.terminals = [...host.terminals, ...notAgents];
   await h.look_();
   host.shared["panel.continue"] = { [SIM]: map().paused[SIM].at };
   await h.look_();
@@ -140,4 +147,54 @@ test("an open --url on a paused tab is not run; Continue then wakes the agent th
   host.shared["panel.continue"] = { [TAB]: map().paused[TAB].at };
   await h.look_();
   assert.deepEqual(host.hc.map((a) => a.slice(0, 2)), [["send", "t21"]]);
+});
+
+test("a chat whose host restarts is the same agent: the pause and the drive stay, and Continue wakes its new terminal", async () => {
+  const h = start(driven);
+  const chat = (address) => ({ ...live(address)[0], labels: { "herdr-chat.chat": "c-7" } });
+  host.terminals = [...live("t1"), chat("t21")];
+  file({ op: "pause", key: TAB, why: "person" });
+  await h.look_();
+  file({ op: "refused", key: TAB, terminal: "t21" });
+  await h.look_();
+  host.terminals = [...live("t1"), { address: "t21", state: "finished", agent: "herdr-chat-subagent" }];
+  await h.look_(45);
+  assert.ok(map().paused[TAB], "between the two hosts: still paused");
+  host.terminals = [...live("t1"), chat("t30")];
+  await h.look_(25);
+  assert.deepEqual([map().paused[TAB].held.map((x) => x.by), map().tabs[TAB].driver], [["t30"], "t30"]);
+  host.shared["panel.continue"] = { [TAB]: map().paused[TAB].at };
+  await h.look_();
+  assert.deepEqual(host.hc.map((a) => a.slice(0, 2)), [["send", "t30"]]);
+});
+
+test("a chat its quest has stopped is really gone: its pause ends", async () => {
+  const h = start(driven);
+  host.terminals = [...live("t1"), { ...live("t21")[0], labels: { "herdr-chat.chat": "c-7" } }];
+  file({ op: "pause", key: TAB, why: "person" });
+  await h.look_();
+  host.terminals = [...live("t1"), { address: "t21", state: "finished", agent: "herdr-chat-subagent" }];
+  const f = "/h/data/herdr-swarm/gate/members.json", m = JSON.parse(host.files[f]);
+  m.members.fe.status = "killed";
+  host.files[f] = JSON.stringify(m);
+  await h.look_(210); // members are read every 200 ticks
+  await h.look_(25);
+  assert.deepEqual([map().paused, map().tabs], [{}, {}]);
+});
+
+test("Continue pressed while the chat's host is between terminals wakes the new one when it comes, once", async () => {
+  const h = start(driven);
+  const chat = (address) => ({ ...live(address)[0], labels: { "herdr-chat.chat": "c-7" } });
+  host.terminals = [...live("t1"), chat("t21")];
+  file({ op: "pause", key: TAB, why: "person" });
+  await h.look_();
+  file({ op: "refused", key: TAB, terminal: "t21" });
+  await h.look_();
+  host.terminals = live("t1");
+  host.shared["panel.continue"] = { [TAB]: map().paused[TAB].at };
+  await h.look_(25);
+  assert.deepEqual(host.hc, []);
+  host.terminals = [...live("t1"), chat("t30")];
+  await h.look_(45);
+  assert.deepEqual(host.hc.map((a) => a.slice(0, 2)), [["send", "t30"]]);
 });
