@@ -137,6 +137,39 @@ test('wrapUpHidden: a dismissal holds until a new member joins or a landing turn
 });
 
 const LIVE = path.join(os.homedir(), '.config/herdr-app/data/herdr-swarm/quest-approval-gate');
+test('the snapshot says who reported done before the newest 120 posts, for every member, with and without plan steps', async () => {
+  for (const steps of [true, false]) {
+    const h = await setup();
+    try {
+      const { swarmId: id } = await h.srv.callTool('swarm_plan', { title: 'Q', cwd: h.tmp, coordinator_terminal: 't1', approval: false, ...(steps ? { plan_file: h.planFile } : {}) });
+      for (const name of ['kind', 'words', 'busy', 'late']) await h.add(id, name, 'finished means tests pass');
+      const say = (from, text, kind = 'message') => appendPost(h.appHome, id, { from, to: ['coordinator'], text, kind });
+      say('kind', 'first round', 'done');
+      say('kind', `second round ${'x'.repeat(500)}`, 'done');
+      say('kind', 'the script is finished too');
+      say('words', '@coordinator words done');
+      say('words', `${'x'.repeat(300)} done`);
+      say('busy', 'still reading');
+      for (let i = 0; i < 125; i++) say('busy', `note ${i}`);
+      say('late', 'in the window', 'done');
+      const { selected } = await h.srv.runStudioSnapshot({ swarm_id: id });
+      assert.equal(Boolean(selected.planSteps), steps);
+      assert.deepEqual(selected.earlierDone, [
+        { from: 'kind', kind: 'done', text: `second round ${'x'.repeat(500)}`.slice(0, 200) },
+        { from: 'words', kind: 'message', text: '@coordinator words done' },
+      ]);
+      assert.equal(selected.earlierPosts, undefined, 'none of them does a plan step');
+    } finally { fs.rmSync(h.tmp, { recursive: true, force: true }); }
+  }
+  const h = await setup();
+  try {
+    const { swarmId: id } = await h.srv.callTool('swarm_plan', { title: 'Q', cwd: h.tmp, coordinator_terminal: 't1', approval: false });
+    await h.add(id, 'a', 'b');
+    appendPost(h.appHome, id, { from: 'a', to: ['coordinator'], text: 'x', kind: 'done' });
+    assert.equal('earlierDone' in (await h.srv.runStudioSnapshot({ swarm_id: id })).selected, false);
+  } finally { fs.rmSync(h.tmp, { recursive: true, force: true }); }
+});
+
 test('live quest-approval-gate data: 10 plan steps, all done, fix work on one extra line', { skip: !fs.existsSync(path.join(LIVE, 'approval-plan.md')) && 'live quest folder not present' }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-live-'));
   try {

@@ -118,7 +118,24 @@ const FIELD = /^\s*(?:[-*]\s*)?\**\s*(owner|owns|done check|done|after)\s*\**\s*
 const clean = (s) => String(s).toLowerCase().replace(/^step\s*/, '').replace(/[`*]/g, '').trim();
 const dir = (p) => p.replace(/\/\*\*?$|\/+$/g, '');
 const unquote = (s) => s.replace(/^(["'`])(.*)\1$/, '$2').trim();
-const FENCE = /^\s*(```|~~~)/;
+export const FENCE = /^\s*(```|~~~)/;
+
+/** The text under every heading of the plan that starts with `title`, without trailing spaces; null when there is none. Code blocks belong to it, headings inside them do not count. */
+export function section(text, title) {
+  let found = null;
+  let level = 0;
+  let fence = null;
+  for (const raw of String(text ?? '').split('\n')) {
+    const line = raw.trimEnd();
+    const mark = FENCE.exec(line)?.[1];
+    const heading = fence || mark ? null : /^(#{1,6})\s+(.*)$/.exec(line);
+    if (mark) { if (!fence) fence = mark; else if (mark === fence) fence = null; }
+    if (heading && heading[2].toLowerCase().startsWith(title.toLowerCase())) { found ??= []; level = heading[1].length; continue; }
+    if (heading && (heading[1].length <= level || HEAD.test(line))) level = 0; // a step is never part of the section above it
+    if (level) found.push(line);
+  }
+  return found && found.join('\n').trim();
+}
 
 export function parseSteps(text) {
   const steps = [];

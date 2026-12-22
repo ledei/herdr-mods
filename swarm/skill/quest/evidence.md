@@ -1,0 +1,71 @@
+# Proof and eval in a quest
+
+Read this when you write the plan, check a step, judge the whole, or write the report. The order is always the same: each step is proven, the whole is judged, and the final version is proven again.
+
+## In the plan (coordinator)
+
+Add both sections. The plan check reads them, and approval locks them.
+
+```md
+## Proof
+- Level: Standard
+- Touches: none
+
+## Eval
+1. <what the person can see or do when it is done>
+2. <one thing per point, in the person's words>
+```
+
+- **Touches:** any of `saved data`, `sign-in`, `payments`, `privacy`, `same time` (things that happen at the same time), separated by commas, or `none`. Read the code before you write `none`. File names rarely show that code saves something, and the script finds only the common ways of saving.
+- **Level:** `Quick`, `Standard` or `Strict`. The script works it out from the plan, and again from the real change. The highest one counts. You can raise it, never lower it. Anything in **Touches** makes it Strict.
+- **Eval:** write the points from what the person asked for, before anything is built. After approval nobody changes them. If a point turns out wrong, ask the person.
+
+**Formal models** (TLA+, Alloy, Lean) never start by themselves. Two lines in `## Proof` are about them, one rule per line:
+
+- To suggest one: `- Formal: <one rule>. Tool: TLA+. Why: <reason>. Cost: <extra time or quota>`. It runs only if the person approves the plan with that line in it.
+- When a rule would get a model in Warden and you do not suggest one: `- Warden would model: <the rule>`. That means rules about states that affect each other, who can do what, retries, order, time windows, money, things that cannot be undone, or a lock that must be released. The work is then Strict, and the report says no model ran.
+
+## What runs at each level
+
+Each level also does everything above it in this table. The word in brackets is the `check` you put on that proof.
+
+| Level | When | What runs |
+|---|---|---|
+| Quick | up to 40 lines in 3 files, or only documents, and nothing sensitive | the failing test first; the tests nearby (`nearby`); one tester, who also answers the eval; everything again on the final commit (`final`) |
+| Standard | most quests | a fresh reviewer (`review`); edge cases (`edges`); the real app (`app`); breaking the code on purpose to see the tests notice (`break`); a judge of its own for the eval |
+| Strict | anything in **Touches**, sensitive files, or over 800 lines or 25 files | a challenge by several models (`challenge`); a security review (`security`); stress tests with many random cases (`stress`) |
+| Formal | the approved plan names the rule | one model per approved rule (`model`, with the rule's exact words in `rule`), and nothing else gets a model |
+
+Whoever runs one of these sends it as a proof with that `check`. The passing run of a `VERIFIED <commit> whole quest` counts as `final`.
+
+If a check does not fit the work, skip it and say why: `skipped: [{ check, why }]` in `swarm_report`. The report shows it near the top under "Not proven", with your reason. A check with no proof and no reason holds the report back.
+
+## A proof
+
+"It works" counts only with all of these. Send them as `proofs: [{ ... }]` with `swarm_post`, from your own terminal, at most 20 in one post:
+
+- `command`: exactly what was run, so that someone else can run it again. Over 1,000 characters: put it in a script.
+- `output`: what it printed, with the result at the end. Or `log`: a file in the quest's `logs` folder.
+- `exit`: the number the command ended with. Only 0 is a pass, so a script that expects a failure ends with 0 when it saw that failure.
+- `commit`: the commit it ran on. Without it, the one your test result names. A folder without git has none: leave it out, the rest is still needed.
+- `what`: in a few words, what it shows.
+
+For a review, `command` is the diff you read (`git diff <base>..<head>`) and `output` is what you found. `exit` is 0 only when you found nothing that has to be fixed first, otherwise 1.
+
+**Builder:** write the test first and run it before your change. Send that run with `red: true` and the exit code it failed with. Then send the passing run. Your own passing run never verifies your step.
+
+**Tester:** you built none of it. Run the commands yourself, on the commit you name. Do not copy the builder's output. If a file of the step changes after your commit, your result stops counting and you run it again. A `VERIFIED` without a passing proof is refused. It also needs `touches`: read the changed code and name what it really touches (the areas above), or `["none"]`. If you or the plan names an area, the quest is Strict. Put a rule that Warden would model in `gated`; never start a model for it yourself. If you could not run something, the result is INCONCLUSIVE, which is not a pass.
+
+## The eval
+
+**Coordinator:** give the judge what the person asked for, the approved design, the points and the final commit. Never give it the builders' reports or your own summary. Above Quick, the judge has not built, tested or reviewed any of it.
+
+**Judge:** use it the way the person would. Answer every point once, with `answers: [{ n, answer, seen }]` on your `swarm_post`: `yes`, `no` or `unclear`, and in `seen` what you did and what you saw. With a `no` or `unclear`, your result is NOT VERIFIED. `unclear` is not a yes. Judge what the point says, not what was probably meant.
+
+When a quest changes how agents behave, also give a real task to agents that are not told it is a test.
+
+After the eval's problems are fixed, everything runs again on the final commit.
+
+## The report
+
+The script writes the part about proof from what was saved: the level, each thing that works with its command, output and commit, and everything not proven. Do not claim in your own text that something works when that list does not show it. Before you report, rerun the most important commands yourself.
