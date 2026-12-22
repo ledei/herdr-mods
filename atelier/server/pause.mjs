@@ -36,14 +36,14 @@ const looks = (m, p, b) => (m === 'GET' ? ['canvas', 'tree', 'resolve'].some((r)
   : (p === '/__agent/shot' && !b.steps) || ((p === '/__agent/state' || p === '/__agent/props') && !touches(p, b)));
 
 // Stuck (owners.js): an agent's tries here are its live steps, and its edits of the files. Every other change (a comment, a
-// variant, a Tweak, a restore) starts the count again; pictures and recordings without steps, and failures, do neither.
-const EDITS = ['edit', 'write', 'board'].map((r) => `/__agent/${r}`), PICTURES = ['/__agent/shot', '/__agent/record'];
+// variant, a Tweak, a restore) starts the count again; pictures and recordings without steps, marks, and failures, do neither.
+const EDITS = ['edit', 'write', 'board'].map((r) => `/__agent/${r}`), NEITHER = ['/__agent/shot', '/__agent/record', '/__agent/marks'];
 // A slow answer to the third try. Each step has waited for 300 ms of quiet by then; a prototype's own mock delay is under 1 s.
 const SETTLE = 1000;
 
 /** appHome: the folder with data/panel/; shellAlive(id): the canvas is open; mark(id, board) → what the live board looks like
- *  now (bridge.js op mark), null when it cannot tell; files(id) → a hash of canvas.json and the boards' files. */
-export function createPauses({ appHome, shellAlive, mark, files }) {
+ *  now (bridge.js op mark), null when it cannot tell; onStop(id): a pause starts; files(id) → a hash of canvas.json and the boards' files. */
+export function createPauses({ appHome, shellAlive, onStop, mark, files }) {
   const lib = panelLib();
   // canvas id → {at, seen, over (when), look (who waited), looked (since it is over, or was asked to), refused, files, gone, timer}
   const stops = new Map();
@@ -59,6 +59,7 @@ export function createPauses({ appHome, shellAlive, mark, files }) {
     s.timer = setInterval(() => lib.then((L) => tick(L, id, s)), AGAIN);
     s.timer.unref();
     stops.set(id, s);
+    onStop?.(id);
     return s;
   }
   const end = (s) => { s.over = Date.now(); clearInterval(s.timer); };
@@ -190,8 +191,9 @@ export function createPauses({ appHome, shellAlive, mark, files }) {
       m.set(terminal, Date.now());
       L.pauseGate(appHome, pauseKey(id), { terminal }); // files "used"
     }
+    const ended = () => refusal(L, id, terminal) ?? (stops.get(id) === began ? null : OVER);
     const check = (ran, all, steps) => {
-      const stopped = refusal(L, id, terminal) ?? (stops.get(id) === began ? null : OVER);
+      const stopped = ended();
       if (stopped) refuse(stopped.replace('Nothing was done.', ran < all ? `${ran} of ${all} steps ran, the rest did not.` : 'The steps ran, the screenshot was not taken.'), { steps });
     };
     const counts = terminal && shellAlive(id), one = p === '/__agent/cmd' ? b.op === 'play' : EDITS.includes(p); // closed: nobody could press Continue
@@ -202,6 +204,7 @@ export function createPauses({ appHome, shellAlive, mark, files }) {
       if (!await tryComes(L, id, terminal, JSON.stringify([board, s]), board)) refuse(ran ? L.TRY_ELSE.replace('Nothing was done.', `${ran} of ${all} steps ran, the rest did not.`) : L.TRY_ELSE, { steps });
       check(ran, all, steps); // looking took a moment
     };
+    step.still = () => { const stopped = ended(); if (stopped) refuse(stopped); }; // the same check for a call without steps
     step.ran = async (ran, all, steps, s) => {
       const stuck = counts && await tryRan(L, id, terminal, JSON.stringify([board, s]), 'step');
       if (stuck) refuse(ran < all ? stuck.replace(/The last (one ran too|action ran)\./, `${ran} of ${all} steps ran, the rest did not.`) : stuck, { steps });
@@ -217,9 +220,13 @@ export function createPauses({ appHome, shellAlive, mark, files }) {
         const stuck = await tryRan(L, id, terminal, act, p === '/__agent/cmd' ? 'step' : 'edit');
         if (stuck) refuse(stuck, answer);
       };
-    } else if (!b.steps && !PICTURES.includes(p)) tries.delete(`${terminal} ${id}`);
+    } else if (!b.steps && !NEITHER.includes(p)) tries.delete(`${terminal} ${id}`);
     return step;
   }
 
-  return { stepIn, gate, close: () => { for (const s of stops.values()) clearInterval(s.timer); } };
+  /** Is the canvas paused now, and why may this terminal not drive it (a Take back, drives off)? For marks.mjs. */
+  const paused = async (id) => { const L = await lib, s = L && readMap(L) && now(L, id); return Boolean(s && !s.over); };
+  const denied = async (terminal) => (await lib)?.gate(appHome, 'atelier', { terminal }).reason ?? null;
+
+  return { stepIn, gate, paused, denied, close: () => { for (const s of stops.values()) clearInterval(s.timer); } };
 }

@@ -20,6 +20,7 @@ import { mountProps } from './props.mjs';
 import { mountRecord } from './record.mjs';
 import { mountMarkup } from './markup.mjs';
 import { createPauses } from './pause.mjs';
+import { mountMarks } from './marks.mjs';
 import path from 'node:path';
 
 const SHELL_GRACE = 3000; // a shell that dropped its stream this recently counts as open (it is reconnecting)
@@ -47,12 +48,13 @@ export function createApi({ registry, token, origins }) {
 
   const shells = (id) => [...clients].filter((k) => k.role === 'shell' && (!id || !k.canvas || k.canvas === id));
   const shellAlive = (id) => shells(id).length > 0;
-  const pauses = createPauses({ appHome: path.dirname(path.dirname(path.dirname(registry.file))), shellAlive,
+  const pauses = createPauses({ appHome: path.dirname(path.dirname(path.dirname(registry.file))), shellAlive, onStop: (id) => marks.stopped(id),
     mark: async (id, board) => { try { return (await ask({ canvas: id, op: 'mark', args: { board }, timeoutMs: 500 })).body.result.mark ?? null; } catch { return null; } },
     files: (id) => { const { dir } = registry.get(id), h = crypto.createHash('sha256'); for (const f of fs.readdirSync(dir).sort()) if (f === 'canvas.json' || f.endsWith('.dc.html')) h.update(`${f}\0`).update(fs.readFileSync(path.join(dir, f))); return h.digest('hex'); } });
   const comments = mountComments({ registry, broadcast, shellAlive });
+  const marks = mountMarks({ registry, ask: (b) => ask(b), shellAlive, broadcast, pauses });
   // T9 variant groups and versions, T10 element edits, T11 Tweaks: each answers its own routes, as comments does.
-  const mounted = [comments, mountGroups({ registry, broadcast, shellAlive }), mountEdit({ registry }), mountProps({ registry, ask: (b) => ask(b), shellAlive, broadcast }),
+  const mounted = [comments, marks, mountGroups({ registry, broadcast, shellAlive }), mountEdit({ registry }), mountProps({ registry, ask: (b) => ask(b), shellAlive, broadcast }),
     mountRecord({ registry, ask: (b) => ask(b), shellAlive, thumbs, helperShots }), mountMarkup({ registry, ask: (b) => ask(b), shellAlive, thumbs, player })]; // T12
 
   const canvasOf = (ref) => registry.get(ref) || fail(404, 'unknown canvas: open it first with POST /__atelier/open {path}');
@@ -216,6 +218,7 @@ export function createApi({ registry, token, origins }) {
     if (!url.pathname.startsWith('/__agent/') || req.headers['x-atelier-shell']) return;
     const b = req.method === 'POST' ? await readJson(req) : {}, ref = req.method === 'POST' ? b.canvas : url.searchParams.get('canvas'); // as the routes read it
     if (url.pathname === '/__agent/cmd' && b.op === 'play' && b.args?.steps?.length > 1) fail(400, 'one step at a time here; /__agent/play takes a list');
+    if (url.pathname === '/__agent/cmd' && b.op === 'draw') fail(400, 'draw with /__agent/marks, which checks the marks');
     // A command that names no canvas goes to every open one.
     const ids = ref ? [registry.get(ref)?.id] : url.pathname === '/__agent/cmd' ? shells().map((k) => k.canvas) : [];
     for (const id of new Set(ids.filter(Boolean))) req.step = await pauses.gate(id, req.headers['x-herdr-terminal'] || null, req.method, url.pathname, b);
@@ -259,6 +262,7 @@ export function createApi({ registry, token, origins }) {
   handle.close = () => {
     comments.close();
     pauses.close();
+    marks.close();
     const gone = thumbs.close();
     clearInterval(heartbeat);
     registry.off('event', broadcast);

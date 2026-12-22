@@ -75,12 +75,21 @@ body.select .board > iframe { pointer-events: none; } /* Select: the shell picks
 /* Play full screen: the played board alone (.solo) with its gutter; the canvas chrome and the side panels hidden. The
    other boards as .off: unseen, their frames still laid out for an agent's steps. */
 body.playfull #layer > :not(.solo) { opacity: 0; pointer-events: none; }
+body.playfull #layer > .amarks { opacity: 1; } /* marks.js shows the played board's only */
 body.playfull :is(#toolbar, #tb-more, #pages, #pages-pop, #zoom, #errcard, .wt-shell, .tweaks, .cpanel, .lpanel, .ipanel, .vpanel, .cap-tray, .ctoast, .cap-toast) { display: none !important; }
 body.playfull .board.sel { box-shadow: none; }
 
 /* The page title: canvas-positioned above the page's top-left, screen-sized like the name strips (V2Canvas). */
 .ptitle { position: absolute; transform-origin: 0 0; transform: scale(calc(1 / var(--s))) translateY(calc(-100% - 30px)); font: 600 22px/28px var(--font); color: var(--text); white-space: nowrap; pointer-events: none; }
 
+/* An agent's marks (marks.js), screen-sized; under the open comment thread (4) */
+.amarks { position: absolute; left: 0; top: 0; width: 0; height: 0; transform-origin: 0 0; transform: scale(calc(1 / var(--s))); pointer-events: none; z-index: 3; }
+body.filming .amarks { visibility: hidden; }
+.amarks svg { position: absolute; left: 0; top: 0; overflow: visible; fill: none; stroke: #1d7f57; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; }
+.atext { position: absolute; width: max-content; max-width: 240px; padding: 4.5px 8px; border-radius: 4px; background: #34c78b; color: #111316; font: 600 12px/15px var(--font); overflow-wrap: anywhere; }
+.atext.over { transform: translateY(-100%); }
+.atext.after { transform: translateY(-50%); }
+.atext.before { transform: translate(-100%, -50%); }
 .elsel { position: absolute; pointer-events: none; box-shadow: 0 0 0 calc(2px / var(--s)) var(--accent), 0 0 0 calc(5px / var(--s)) rgba(2, 218, 150, .18); border-radius: calc(2px / var(--s)); }
 
 .note { position: absolute; white-space: pre-wrap; pointer-events: none; }
