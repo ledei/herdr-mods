@@ -11,11 +11,11 @@
 //   | annotate {on} | view {ref} | quit
 // herdr-simulator (an agent) or mod -> helper: marks {ref, key, by, quests, marks: [{shape: box|circle|arrow|label, x, y,
 //   width?, height?, x2?, y2?, text?}]} draws over the device (on-screen points; Android: device px), {clear: true, key?} removes
-//   all, {clear: true, from} those of an ended agent. Answer, to its asker alone: marked {ref, marks: how many} or {ref, error}
+//   all, with `from` only that agent's (null: of a caller in no terminal). Answer, to its asker alone: marked {ref, marks: how many} or {ref, error}
 // helper -> mod: ping (every 5 s) | devices {devices} (iOS; [] without Xcode) | attached {udid, width, height, scale}
 //   (portrait points, Android: device px and scale 1; a rotation event follows) | rotation {value} | streamEnded | pick {label, type, id,
 //   frame: [x, y, w, h], imagePath} | error {message}
-//   | marks {key, count, by: [terminal]}, when what is drawn changed
+//   | marks {key, count, by: [terminal]}, when what is drawn changed, and after hello when something is
 //   | view {ref, png, place: {page, herdr}} or {ref, error}, to its asker alone: the panel's picture for `herdr-panel shot`,
 //   and where it is in points from the top left of Herdr's window (`herdr`: that window's size)
 // Each mod copy has its own tag. The panel follows the copy that sent edges last while that copy's
@@ -979,7 +979,10 @@ private func frameOf(_ el: [String: Any]) -> CGRect? {
     let r = (try? JSONSerialization.jsonObject(with: Data(s.utf8))) as? [String: Any] ?? [:]
     let op = r["op"] as? String ?? ""
     guard c.authed else {
-      if op == "hello", let t = r["token"] as? String, sameToken(t, token) { c.authed = true } else { c.close() }
+      if op == "hello", let t = r["token"] as? String, sameToken(t, token) {
+        c.authed = true
+        if !view.marks.isEmpty { c.send(drawn) }  // the bar's Clear marks needs it, also in a mod copy that came later
+      } else { c.close() }
       return
     }
     func num(_ k: String) -> Double? { (r[k] as? NSNumber)?.doubleValue }
@@ -1292,7 +1295,7 @@ private func frameOf(_ el: [String: Any]) -> CGRect? {
     if r["clear"] as? Bool == true {
       if let k = r["key"] as? String, k != key { return ["marks": 0] }
       let from = r["from"] as? String
-      show(marks: from == nil ? [] : view.marks.filter { $0.by != from })
+      show(marks: r["from"] == nil ? [] : view.marks.filter { $0.by != from })
       return ["marks": view.marks.count]
     }
     guard let key, r["key"] as? String == key, shown, hostOn else {
@@ -1314,10 +1317,14 @@ private func frameOf(_ el: [String: Any]) -> CGRect? {
   /// The person or an agent touches the device, it turned or it is another one: marks cannot follow what is under them.
   func clearMarks() { show(marks: []) }
 
+  private var drawn: [String: Any] {
+    ["ev": "marks", "key": key ?? "", "count": view.marks.count, "by": Array(Set(view.marks.compactMap(\.by))).sorted()]
+  }
+
   private func show(marks: [Mark]) {
     guard marks.count != view.marks.count else { return }  // only ever added to or filtered
     view.marks = marks
-    emit(["ev": "marks", "key": key ?? "", "count": marks.count, "by": Array(Set(marks.compactMap(\.by))).sorted()])
+    emit(drawn)
     if marks.isEmpty { markTimer?.invalidate(); markTimer = nil }
     if !marks.isEmpty && markTimer == nil {
       markTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in

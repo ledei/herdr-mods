@@ -3,7 +3,7 @@ Usage: python3 -I overlay_check.py <herdr-sim> <overlay_host binary> <udid> [evi
 Serves a test page, opens it in the simulator's Safari, and reads the touches it reports back.
 Input reaches the panel only through the HERDR_SIM_TEST_INPUT hook (no real mouse or keyboard).
 Prints PASS/FAIL lines; exit status = failures."""
-import base64, http.server, json, os, socket, struct, subprocess, sys, tempfile, threading, time
+import atexit, base64, http.server, json, os, socket, struct, subprocess, sys, tempfile, threading, time
 from urllib.parse import parse_qs, urlparse
 
 binary, hostbin, udid = sys.argv[1:4]
@@ -80,6 +80,15 @@ def hcmd(s):
 hpid = json.loads(host.stdout.readline())["pid"]
 hcmd("frame 100 120 700 800")
 
+
+def upright():
+    """At the start, as a run that was cut off may have left the device turned, and at the end, however this one ends."""
+    time.sleep(1.5)  # a turn that comes during the last one is ignored
+    subprocess.run([binary, "rotate", "--device", udid, "portrait"], capture_output=True)
+
+
+upright()
+atexit.register(upright)
 srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 subprocess.run(["xcrun", "simctl", "openurl", udid, f"http://127.0.0.1:{srv.server_address[1]}/"], check=True)
@@ -577,7 +586,19 @@ code, said = draw(BOX)
 check("marks-a-paused-agent-is-told", code == 1 and "Paused: the person stepped in" in said, said)
 answer(uses={})
 raw(marks=[BOX], by="t8")
-c.send({"op": "marks", "clear": True, "from": "t7"})
+raw(marks=[BOX], by=None)
+agent("screenshot", "--device", udid, os.path.join(out, "after-the-pause.png"))  # or its next call is refused once
+draw(BOX)
+code, said = agent("mark", "--device", udid, "--clear")
+check("marks-an-agents-clear-takes-only-its-own", code == 0 and "marks there now: 2" in said and until(lambda: count() == 2, 2), f"{said} {count()} left")
+late = Conn()  # a mod copy that connects now must know of them, or the bar loses Clear marks
+e = late.wait("marks", 2)
+check("marks-told-to-who-connects-later", e and e["count"] == 2 and e["key"] == KEY, f"{e}")
+late.s.close()
+r = raw(clear=True, **{"from": None})
+check("marks-of-no-terminal-cleared-alone", r.get("marks") == 1, f"{r}")
+r = [raw(marks=[{**BOX, "width": 1e308, "height": 1e308}], by="t9"), raw(clear=True, **{"from": "t9"})]
+check("marks-a-huge-one-does-no-harm", r[1].get("marks") == 1 and helper.poll() is None, f"{r}")
 r = [raw(marks=[BOX] * 19), raw(marks=[BOX]), raw(marks=[{**BOX, "x": 5000}], by="t9"), raw(marks=[BOX], key="simulator:other")]
 check("marks-at-most-20-and-only-on-this-screen", r[0].get("marks") == 20 and "at most 20" in r[1].get("error", "") and count() == 20
       and "does not show this device" in r[3].get("error", ""), f"{r}")
@@ -609,8 +630,7 @@ subprocess.run([binary, "screenshot", "--device", udid, dev], stdout=subprocess.
 if os.path.exists(shot) and os.path.getsize(shot) > 0:
     scale = float(subprocess.run(["sips", "-g", "pixelWidth", shot], capture_output=True, text=True).stdout.split()[-1]) / PW
     x0, y0, k = to_panel(0, 0, turned=True)
-    # The device screenshot is the raw portrait surface with the content turned inside; turned clockwise once it is upright.
-    d = hcmd(f"diff {shot} {dev} 1 {x0 * scale:.0f} {y0 * scale:.0f} {dev_h * k * scale:.0f} {dev_w * k * scale:.0f}")
+    d = hcmd(f"diff {shot} {dev} 0 {x0 * scale:.0f} {y0 * scale:.0f} {dev_h * k * scale:.0f} {dev_w * k * scale:.0f}")
     check("rotated-content-upright", "same" in d and d["same"] < 0.5 * d["turned"], f"{d}")
 else:
     check("rotated-content-upright", False, "screencapture gave no image (Screen Recording permission?)")
@@ -622,6 +642,7 @@ check("rotate-left-back-upright", r and r["value"] == "upright", f"{r}")
 answer(cleared={KEY: ms()})  # the key above paused the agents: nothing could be drawn
 until(lambda: stop_at() is None, 4)
 cleared_by("a-turn-from-elsewhere", lambda: subprocess.run([binary, "rotate", "--device", udid, "landscapeLeft"], capture_output=True))
+time.sleep(1.5)  # a turn that comes during the last one is ignored
 t = time.time()
 subprocess.run([binary, "rotate", "--device", udid, "portrait"], capture_output=True)
 r = c.wait("rotation", 12, after=t, pred=lambda e: e["value"] == "upright")
