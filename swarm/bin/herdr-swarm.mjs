@@ -2545,6 +2545,21 @@ export function createServer({
     watchdogTimer = null;
   }
 
+  // Who reported done before post `first`, as { from, kind, text }: each member's latest post of kind done, else those that
+  // say so in words. The panel shows a member that finished long ago as finished; view-state.js decides (everDone).
+  function doneBefore(board, first, members = {}) {
+    const said = new Map();
+    for (const p of board) {
+      if (!(p.seq < first) || p.kind === 'brief' || !Object.hasOwn(members, p.from)) continue;
+      const text = String(p.text ?? '').slice(0, 200);
+      const post = { from: p.from, kind: p.kind, text };
+      const before = said.get(p.from) ?? [];
+      if (p.kind === 'done') said.set(p.from, [post]);
+      else if (before[0]?.kind !== 'done' && /\b(done|finished|VERIFIED)\b/i.test(text)) said.set(p.from, [...before, post]);
+    }
+    return [...said.values()].flat();
+  }
+
   async function runStudioSnapshot(args = {}) {
     const provs = await detectAvailableProviders();
     const availableProviders = ['claude', 'agy', 'codex'].filter((p) => provs[p]?.available);
@@ -2640,6 +2655,8 @@ export function createServer({
             failoverSuggestions: readRes.status?.failoverSuggestions ?? [],
           };
           const board = readPosts(appHome, chosenId);
+          const earlierDone = doneBefore(board, selected.posts[0]?.seq ?? Infinity, membersData.members);
+          if (earlierDone.length) selected.earlierDone = earlierDone;
           const planSteps = planStepsOf(plan, membersData.members, board);
           if (planSteps) {
             selected.planSteps = planSteps;
