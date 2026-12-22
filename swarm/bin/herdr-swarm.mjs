@@ -97,6 +97,7 @@ const OLDER = {
 const TELL_AGAIN_MS = 30 * 60_000;
 const MOST_TOLD = 2; // times somebody hears one and the same thing
 const QUIET_MS = 3 * 60_000; // so long an agent rests before it counts as silent
+const WORKED_MS = 30 * 60_000; // so long it was at work before its next silence is a new one
 const WATCH_MS = 10 * 60_000; // so long nobody has looked after a quest with side quests: another coordinator's process does
 const AT_REST = new Set(['done', 'blocked', 'review']); // after a post of these kinds an agent waits
 const UNDER_WAY = { MERGE_HEAD: 'merge', 'rebase-merge': 'rebase', 'rebase-apply': 'rebase', CHERRY_PICK_HEAD: 'cherry-pick', REVERT_HEAD: 'revert', sequencer: 'cherry-pick or revert' }; // git's own files -> what they mean
@@ -3874,13 +3875,18 @@ export function createServer({
         if (!lists && asks) continue; // an ordinary quest does not save who heard a question, and hears of an unread one as a stall
         const lead = at(members[lists?.quests.find((q) => q.id === a.quest)?.coordinator]);
         const top = at(coordinator);
-        // The same silence until it writes, is answered, has a new brief or terminal, or somebody else coordinates it. Short work ends none.
+        // The same silence until it writes, somebody writes to it, it has a new brief or terminal, somebody else coordinates it, or it was at work for half an hour. Short work ends none.
         const key = [m.terminal, m.briefSeq, last?.seq, asks, lead].join(' ');
+        const toIt = all.findLast((p) => p.to.includes(a.name) && ![a.name, 'watchdog'].includes(p.from));
+        const to = toIt?.seq ?? null;
         const saved = run.told[`quiet/${a.name}`];
-        const before = saved?.key === key ? saved : { key, since: null, at: null, n: 0, up: false };
+        const fresh = { key, to, since: null, work: null, at: null, n: 0, up: false };
+        const before = saved?.key !== key || (saved.work && now() - saved.work >= WORKED_MS) ? fresh
+          : saved.to !== to ? { ...saved, to, n: 0, up: false, arrived: false } // the times stay: "go on" to one that never moves brings an alert each half hour at most, and hides none
+          : saved;
         const rests = !['working', 'starting', 'blocked'].includes(t.status) && !sq.pausedBy(run.pause, a.quest);
-        const now2 = quiet[`quiet/${a.name}`] = { ...before, since: rests ? before.since ?? now() : null };
-        if (!rests || now() - now2.since < QUIET_MS || (asks && (before.arrived || run.told[`heard/${a.name}`]?.seq === last.seq))) continue;
+        const now2 = quiet[`quiet/${a.name}`] = { ...before, since: rests ? before.since ?? now() : null, work: t.status === 'working' ? before.work ?? now() : null };
+        if (!rests || now() - Math.max(now2.since, toIt?.ts ?? 0) < QUIET_MS || (asks && (before.arrived || run.told[`heard/${a.name}`]?.seq === last.seq))) continue;
         const who = whoHears(before, { lead, top });
         if (!who) continue;
         Object.assign(now2, { at: now() }, who === 'lead' ? { n: before.n + 1 } : { up: true });
@@ -4065,10 +4071,11 @@ export function createServer({
           const old = plan.agents?.[name];
           if (!agents[name] || (old && JSON.stringify(old) !== JSON.stringify(agents[name]))) throw new Error(old ? `Nothing was added. @${name} is in the plan they approved as ${old.role}: give the new coordinator another name.` : `Nothing was added. The line of @${name} in "## Agents" is not readable.`);
         }
+        const inOld = (quest) => (news.quests.some((q) => q.id === quest) ? '' : ` in "${lists.quests.find((q) => q.id === quest).name}"`);
         const what = [
           ...news.quests.map((q) => `the side quest "${q.name}"`),
-          ...news.tasks.map((t) => `step ${t.id} (${t.name}), which changes ${t.owns.map(where).join(', ') || 'no files'}`),
-          ...news.cases.map((c) => `the case "${c.text}"${news.quests.some((q) => q.id === c.quest) ? '' : ` in "${lists.quests.find((q) => q.id === c.quest).name}"`}`),
+          ...news.tasks.map((t) => `step ${t.id} (${t.name})${inOld(t.quest)}, which changes ${t.owns.map(where).join(', ') || 'no files'}`),
+          ...news.cases.map((c) => `the case "${c.text}"${inOld(c.quest)}`),
         ].join('; ');
         if (!answer) {
           if (asked?.adds === facts.sha) return { lists: s, question: asked.seq };
@@ -4734,6 +4741,10 @@ export function createServer({
             failoverSuggestions: readRes.status?.failoverSuggestions ?? [],
           };
           const board = readPosts(appHome, chosenId);
+          // A question waits for the person however many posts came after it. Beside the posts: what counts from the first of them must not see it.
+          const waiting = new Set(decisionsOf(board).open.map((q) => q.seq));
+          const openQuestions = board.filter((p) => waiting.has(p.seq) && p.seq < (selected.posts[0]?.seq ?? Infinity));
+          if (openQuestions.length) selected.openQuestions = openQuestions;
           const earlierDone = doneBefore(board, selected.posts[0]?.seq ?? Infinity, membersData.members);
           if (earlierDone.length) selected.earlierDone = earlierDone;
           const hallView = await hallNow(chosenId, selected.members);

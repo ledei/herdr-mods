@@ -176,6 +176,16 @@ test('new fix rounds: a no keeps it stopped and closes the question, another rea
   assert.match(s.posts().at(-1).text, /Now: "The house" stays stopped/);
 });
 
+test('add: a new step in a side quest that is there already says in which one', async () => {
+  const s = await running();
+  s.write({ steps: [...THREE_STEPS, { id: 4 }], quests: TWO.map((q, i) => (i ? q : { ...q, steps: `${q.steps}, 4` })) });
+  const { question } = await s.side('add');
+  assert.match(s.posts().find((p) => p.seq === question).text, /Add to the quest: step 4 \(part-4\) in "The house", which changes/);
+  s.write(GROWN);
+  const { question: whole } = await s.side('add');
+  assert.doesNotMatch(s.posts().find((p) => p.seq === whole).text.split('\n')[0], /step 4 \(part-4\) in /, 'a new side quest is named itself');
+});
+
 test('add: the question names the repository when it is another one', async () => {
   const s = await running();
   const other = path.join(s.tmp, 'other');
@@ -226,6 +236,22 @@ test('a step that was stopped stays stopped for the panel, also when more posts 
   const selected = await snapshot(s);
   assert.ok(selected.posts[0].seq > seq, 'the stop is older than the posts it gets');
   assert.deepEqual((selected.earlierPosts ?? []).filter((p) => p.decision).map((p) => [p.seq, p.decision.kind, p.decision.step]), [[seq, 'stopped', '1']]);
+});
+
+test('a question that still waits for the person reaches the panel, however many posts came after it', async () => {
+  const s = await setup().approve();
+  const ask = async (what) => (await s.call('swarm_decide', { kind: 'ask', what, why: 'it is yours', default: 'we wait' })).seq;
+  const many = () => { for (let i = 0; i < 130; i++) appendPost(s.appHome, s.id, { ts: Date.now(), from: 'coordinator', to: [], text: `note ${i}`, channel: 'general', kind: 'message' }); };
+  const [waits, answered] = [await ask('Blue or green?'), await ask('Round or square?')];
+  await s.call('swarm_decide', { kind: 'answered', what: 'square', answers: answered, person_post: (await s.srv.personPost(s.id, `#${answered} square`, { terminal: 't77' })).seq });
+  assert.equal('openQuestions' in (await snapshot(s)), false, 'it is among the posts the panel gets');
+  many();
+  await ask('Big or small?');
+  const { posts, openQuestions } = await snapshot(s);
+  assert.deepEqual(openQuestions, s.posts().filter((p) => p.seq === waits), 'only what is open, and not what the posts have');
+  assert.ok(posts[0].seq > waits && !posts.some((p) => p.seq === waits), 'and never among the posts');
+  await s.call('swarm_decide', { kind: 'answered', what: 'blue', answers: waits, person_post: (await s.srv.personPost(s.id, `#${waits} blue`, { terminal: 't77' })).seq });
+  assert.equal('openQuestions' in (await snapshot(s)), false);
 });
 
 test('the Hall of a quest without side quests has the field only while it is paused', async () => {

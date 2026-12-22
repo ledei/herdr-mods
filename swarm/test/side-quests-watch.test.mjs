@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { recordOf } from '../lib/closing.mjs';
 import * as sq from '../lib/side-quests.mjs';
-import { updateMembers, updateRun, writeLists } from '../lib/store.mjs';
+import { appendPost, updateMembers, updateRun, writeLists } from '../lib/store.mjs';
 import { running, setup, standIns, timed } from './fake/side-run.mjs';
 
 const said = (s, name, words) => s.sent(name).split(words).length - 1;
@@ -148,6 +148,50 @@ test('a night in which nobody answers: the side coordinator twice, the orchestra
   const steps = await night(idle);
   assert.deepEqual([steps.woken, steps.stalls], [{ housec: 2, coordinator: 1 }, 0], 'a side coordinator that does not take its next step');
   assert.match(idle.posts().at(-1).text, /^@coordinator @housec was told twice[^]*step 1/);
+});
+
+/** How often the watchdog said since `from` that build-1 rests: [to its side coordinator, to the orchestrator]. */
+const quietSaid = (s, from) => ['housec', 'coordinator'].map((name) => s.posts().filter((p) => p.seq > from && p.from === 'watchdog' && p.to[0] === name && p.text.includes('@build-1 rests without')).length);
+
+test('a silence is a new one after somebody wrote to the agent, or after half an hour of work: then it is told again, with the same end', async () => {
+  const goOn = (s) => s.post('housec', '@build-1 go on', { kind: 'message', to: ['build-1'] });
+  const cases = [
+    ['nothing happens', async () => {}, [0, 0]],
+    ['it works 6 minutes', (s) => work(s, 6), [0, 0]],
+    ['it works 30 minutes', (s) => work(s, 30), [2, 1]],
+    ['it works 3 hours', (s) => work(s, 180), [2, 1]],
+    ['its coordinator writes, and nothing moves', goOn, [2, 1]],
+    ['its coordinator writes, and it works 30 minutes', async (s) => { await goOn(s); await work(s, 30); }, [2, 1]],
+    ['the watchdog writes to it', async (s) => { appendPost(s.appHome, s.id, { ts: s.now(), from: 'watchdog', to: ['build-1'], text: 'x', channel: 'system', kind: 'message' }); }, [0, 0]],
+  ];
+  const work = async (s, minutes) => { s.status('build-1', 'working'); for (let i = 0; i * 3 < minutes; i++) { s.later(3); await s.tick(); } s.status('build-1', 'idle'); };
+  await Promise.all(cases.map(async ([what, happens, want]) => {
+    const s = await withBuilder();
+    await night(s, { hours: 3 });
+    assert.deepEqual(quietSaid(s, 0), [2, 1], what);
+    const from = s.posts().at(-1).seq;
+    await happens(s);
+    await night(s);
+    assert.deepEqual(quietSaid(s, from), want, what);
+  }));
+});
+
+test('a side coordinator that writes "go on" again and again to an agent that never moves: the alerts do not outrun its posts, and come at most every half hour', async () => {
+  for (const often of ['after each alert', 'between all looks']) {
+    const s = await withBuilder();
+    let heard = 0;
+    let wrote = 0;
+    const from = s.posts().at(-1).seq;
+    await night(s, { each: () => {
+      const [n] = quietSaid(s, from);
+      if (often === 'after each alert' && n === heard) return; // nothing new to answer
+      heard = n;
+      wrote++;
+      appendPost(s.appHome, s.id, { ts: s.now() - 5 * 60_000, from: 'housec', to: ['build-1'], text: '@build-1 go on', channel: 'general', kind: 'message' });
+    } });
+    const all = s.posts().filter((p) => p.seq > from && p.from === 'watchdog').length;
+    assert.deepEqual({ wrote, alerts: quietSaid(s, from), all }, { wrote: often === 'after each alert' ? 16 : 48, alerts: [16, 0], all: 17 }, often);
+  }
 });
 
 test('a next step that comes back after something happened in between is told again, from the beginning', async () => {
