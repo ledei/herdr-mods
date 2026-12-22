@@ -385,6 +385,22 @@ test('swarm_post `to` skips body parsing; codex usage-limit error auto-fails ove
   }
 });
 
+test('diagnoseStall: whoever is gone is not idle but stopped, unless it had finished; hc that does not answer says nothing', () => {
+  const members = { build: { terminal: 't1' }, check: { terminal: 't2' }, done: { terminal: 't3' } };
+  const posts = [{ seq: 1, from: 'done', to: ['coordinator'], kind: 'done', text: 'x' }, { seq: 2, from: 'check', to: ['build', 'done'], kind: 'message', text: 'can you look?' }];
+  const ended = { state: 'finished', status: null, reason: 'stopped_by_restart' };
+  const of = (liveMap, read = 2) => diagnoseStall({ members, liveMap, posts, coordinatorLastReadSeq: read });
+  const all = of({ t1: ended, t2: ended, t3: ended });
+  assert.deepEqual([all.stopped, all.unreadMentions], [['build', 'check'], {}]);
+  assert.match(all.reason, /^@build, @check stopped/);
+  assert.doesNotMatch(all.reason, /idle|@done/);
+  assert.match(of({ t1: ended, t2: ended, t3: ended }, 1).reason, /unaddressed posts #2/);
+  assert.doesNotMatch(of({ t1: ended, t2: ended, t3: ended }, 1).reason, /idle/);
+  const some = of({ t1: ended, t2: { state: 'live', status: 'idle' }, t3: { state: 'live', status: 'idle' } });
+  assert.deepEqual([some.stopped, some.unreadMentions], [['build'], { done: [2] }]);
+  assert.equal(of({ t1: ended, t2: { state: 'live', status: 'working' }, t3: ended }), null, 'as long as somebody works');
+  assert.deepEqual(of({}).stopped, [], 'hc did not answer');
+});
 test('diagnoseStall stays quiet while active and pinpoints unread mentions when idle', () => {
   const members = {
     'auth-fix': { terminal: 't11', status: 'working', lastReadSeq: 1 },
@@ -565,7 +581,7 @@ test('MCP lifecycle, worktree safety guard, 0-token watchdog, and nested /swarm 
 
     // 7. swarm_kill safety guard: blocks dirty tree and unmerged commit, allows after merge or force
     fs.writeFileSync(path.join(addAuth.worktreePath, 'auth.ts'), 'export const locked = true;\n');
-    await assert.rejects(() => srv.callTool('swarm_kill', { swarm_id: swarmId, name: 'auth-fix' }), /uncommitted changes/);
+    await assert.rejects(() => srv.callTool('swarm_kill', { swarm_id: swarmId, name: 'auth-fix' }), (e) => /uncommitted changes/.test(e.message) && !/\/\w/.test(e.message) && /Commit and merge.*auth-fix/s.test(e.todo));
 
     execFileSync('git', ['add', 'auth.ts'], { cwd: addAuth.worktreePath });
     execFileSync('git', ['commit', '-m', 'add lock'], { cwd: addAuth.worktreePath });

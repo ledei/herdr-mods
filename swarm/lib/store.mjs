@@ -746,6 +746,10 @@ export function postNeedsAction(p) {
 }
 
 /** Deterministic 0-token stall diagnosis over members, live hc states, and unread board posts. */
+/** Whether a terminal of `hc ls` still runs. hc says it in `state`; its `reason` (exited, killed, holder_lost, spawn_failed, stopped_by_restart) only says how it ended. */
+export const isLiveTerm = (t) => Boolean(t) && (t.state === undefined || t.state === 'live');
+
+/** Why nobody goes on by itself, or null. `stopped` are those whose terminal is gone before they had finished. An empty `liveMap` means that hc did not answer: then nobody counts as gone. */
 export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordinatorLastReadSeq = 0 }) {
   const activeEntries = Object.entries(members).filter(([, m]) => m && m.status !== 'killed');
   if (!activeEntries.length) return null;
@@ -757,6 +761,9 @@ export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordina
     }
   }
 
+  const gone = new Set(activeEntries.filter(([, m]) => m.terminal && Object.keys(liveMap).length && !isLiveTerm(liveMap[m.terminal])).map(([name]) => name));
+  const stopped = [...gone].filter((name) => !posts.some((p) => p.from === name && ['done', 'review'].includes(p.kind) && p.seq > (members[name].briefSeq ?? 0)));
+
   const unaddressedSeqs = [];
   for (const p of posts) {
     if (Number(p.seq) <= Number(coordinatorLastReadSeq || 0)) continue;
@@ -766,6 +773,7 @@ export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordina
 
   const unreadMentions = {};
   for (const [name, m] of activeEntries) {
+    if (gone.has(name)) continue;
     const lastRead = Number(m.lastReadSeq || 0);
     const seqs = [];
     for (const p of posts) {
@@ -776,7 +784,7 @@ export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordina
     if (seqs.length) unreadMentions[name] = seqs;
   }
 
-  if (!unaddressedSeqs.length && !Object.keys(unreadMentions).length) return null;
+  if (!unaddressedSeqs.length && !Object.keys(unreadMentions).length && !stopped.length) return null;
 
   const parts = [];
   if (unaddressedSeqs.length) parts.push(`unaddressed posts #${unaddressedSeqs.join(', #')}`);
@@ -786,7 +794,11 @@ export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordina
   }
   return {
     stalled: true,
-    reason: `All workers idle with ${parts.join(' and ')}`,
+    reason: [
+      stopped.length ? `@${stopped.join(', @')} stopped: ${stopped.length > 1 ? 'their terminals are' : 'its terminal is'} gone, and nobody comes back by itself` : null,
+      parts.length ? `${!gone.size ? 'All workers idle' : gone.size < activeEntries.length ? 'The others are idle' : 'Nobody is at work,'} with ${parts.join(' and ')}` : null,
+    ].filter(Boolean).join('. '),
+    stopped,
     unaddressedSeqs,
     unreadMentions,
   };

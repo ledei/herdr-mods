@@ -62,6 +62,26 @@ test('who is woken for a fix has its brief on the board before its lane runs', a
   assert.ok(s.posts().some((p) => p.kind === 'brief' && /mend it/.test(p.text)));
 });
 
+// ---- A terminal that ended, in every way hc knows ----
+
+for (const reason of ['stopped_by_restart', 'holder_lost', 'exited', 'killed', 'spawn_failed']) test(`ended with ${reason}: nobody counts as there, the places are free, and builder and coordinator are started again under their names`, async () => {
+  const s = await timed();
+  await s.add('build-1', { step: '1', lane: 'builder' }, 'housec');
+  s.status('build-1', 'working');
+  s.status('housec', 'working');
+  for (const name of ['build-1', 'housec', 'trustc']) s.end(name, reason);
+  s.later(16);
+  await s.tick();
+  assert.equal(s.lists().tasks[0].lanes.builder.state, 'todo');
+  assert.match(s.sent('coordinator'), /@coordinator Your next step: "The house" has no coordinator at work: start @housec/);
+  assert.equal(s.posts().some((p) => /rests without|All workers idle/.test(p.text)), false);
+  const old = s.members().housec.terminal;
+  await s.add('housec');
+  assert.notEqual(s.members().housec.terminal, old);
+  assert.deepEqual((({ do: what, task }) => [what, task])((await s.side('next', {}, 'housec')).next), ['start', '1']);
+  assert.equal((await s.add('build-1', { step: '1', lane: 'builder' }, 'housec')).again, undefined, 'a new terminal, not a message to the old one');
+});
+
 // ---- Rest without a word ----
 
 test('an agent that ends its turn without a post: its own coordinator hears which one, not at once, and again after half an hour', async () => {
@@ -241,4 +261,25 @@ test('closing keeps the plan the person approved; one that was changed since is 
     assert.equal(text(kept[0]).trim(), approved.trim());
     if (edited) assert.match(text(kept[1]), /nobody approved this/);
   }
+});
+
+test('after a restart of the Mac the alert names who stopped and says how to start them again, with and without side quests', async () => {
+  const s = await setup().approve();
+  await s.add('build', { step: '1' });
+  s.end('build', 'stopped_by_restart');
+  s.srv.touchWatchdog(s.id);
+  await s.srv.runWatchdogTick();
+  const alerts = () => s.posts().filter((p) => p.kind === 'stall').map((p) => p.text);
+  assert.equal(alerts().length, 1);
+  assert.match(alerts()[0], /@build stopped[\s\S]*swarm_kill[\s\S]*swarm_add/);
+  assert.doesNotMatch(alerts()[0], /idle|Nudge/);
+  await s.srv.runWatchdogTick();
+  assert.equal(alerts().length, 1);
+  const q = await timed();
+  await q.add('build-1', { step: '1', lane: 'builder' }, 'housec');
+  q.end('build-1', 'stopped_by_restart');
+  await q.tick();
+  const [text] = q.posts().filter((p) => p.kind === 'stall').map((p) => p.text);
+  assert.match(text, /@build-1 stopped[\s\S]*do="next"/);
+  assert.doesNotMatch(text, /All workers idle|swarm_kill/);
 });

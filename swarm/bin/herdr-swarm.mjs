@@ -39,6 +39,7 @@ import {
   readRun,
   SWARM_ID_RE,
   resolveSwitchTargets,
+  isLiveTerm,
   stripAt,
   swarmDir,
   swarmPaths,
@@ -428,7 +429,6 @@ export function createServer({
     hostPidCache.set(pid, { at: Date.now(), ok });
     return ok;
   };
-  const isLiveTerm = (t) => Boolean(t) && (t.state === undefined || t.state === 'live');
   // A registry entry names a terminal only while its host process lives or that live terminal sits in the chat's folder:
   // terminal addresses are reused, so an old entry must never claim a stranger's terminal.
   // Registries that recorded no pid fall back to the folder match; one with a pid stands or falls with that process.
@@ -774,7 +774,8 @@ export function createServer({
       });
       if (!diag || meta.lastAlertSeq >= latestSeq) continue;
 
-      const text = `@${boss} [stall] ${diag.reason}`;
+      const again = plan?.sideQuests ? 'Ask for the next step (swarm_side_quest with do="next"): it says whom to start again, under the same name.' : 'To go on: commit and merge what is left in its worktree, stop it with swarm_kill, then start it again with swarm_add.';
+      const text = `@${boss} [stall] ${diag.reason}${diag.stopped.length ? `. ${again}` : ''}`;
       const entry = appendPost(appHome, swarmId, {
         ts: now(),
         from: 'watchdog',
@@ -2836,7 +2837,7 @@ export function createServer({
           // The swarm's own artifact folders are not source: save them aside, then they no longer block the kill.
           const real = dirty.stdout.split('\n').filter((l) => l.trim() && !/^\?\? (logs|shots)\/$/.test(l.trim()));
           if (real.length) {
-            throw Object.assign(new Error(`@${name} was not stopped: it has uncommitted changes in ${m.worktreePath}.`), { todo: 'Commit and merge them first, or pass force: true to throw them away.' });
+            throw Object.assign(new Error(`@${name} was not stopped: it has uncommitted changes in its worktree.`), { todo: `Commit and merge them first, or pass force: true to throw them away. The worktree is ${m.worktreePath}` });
           }
           if (m.baseSha) {
             const countRes = await exec('git', ['-C', m.worktreePath, 'rev-list', '--count', `${m.baseSha}..HEAD`], { timeout: 10000, allowFail: true });
