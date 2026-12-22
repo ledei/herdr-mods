@@ -65,6 +65,8 @@ The native view is a separate window over a hole the panel leaves, as in [ios-si
   agent's tab group gets its own cookie jar, kept until the group closes or the helper exits. A new jar starts with
   a copy of your cookies for every site except `localhost`, `127.0.0.1` and `*.localhost`, so agents keep your
   other sign-ins, but a localhost login (the same cookie names on every port) is per agent and never touches yours.
+- Click or type in a tab an agent is using (its own, or yours while it drives) and the agent stops in that tab until you
+  press Continue in the line above the toolbar. Scrolling and moving the pointer don't stop it.
 - Docked only: floating windows and panes inside tabs are not supported.
 
 ## How it works

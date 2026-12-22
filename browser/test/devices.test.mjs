@@ -291,3 +291,33 @@ test("Browser openRequested routes pending links into empty tab, new tab on busy
   b2.syncPanelTabs(cx2);
   assert.deepEqual(sent2.find((m) => m.op === "tab"), { op: "tab", id: "browser:1", group: "user", url: "https://example.com/cold" });
 });
+
+test("Browser publishes the helper's id and every agent's tabs, in all chats, for the pause", () => {
+  const { b, cx } = makeBrowser();
+  const tab = (id) => ({ id, url: "", title: "", active: true });
+  b.nativeEvent({ ev: "groups", helper: "h1", shown: "user", groups: [
+    { id: "user", owner: "user", tabs: [tab("browser:1")] },
+    { id: "t:t5", owner: "agent", terminal: "t5", tabs: [tab("a2"), tab("a3")] },
+    { id: "t:t6", owner: "agent", terminal: "t6", tabs: [tab("a4")] },
+  ] }, cx);
+  const pub = mockEnv.shared.get("browser.tabs");
+  assert.equal(pub.helper, "h1");
+  assert.deepEqual(pub.own, ["browser-agent:t:t5:a2", "browser-agent:t:t5:a3", "browser-agent:t:t6:a4"]);
+  assert.deepEqual(pub.agents, []); // none of them is in the herdr tab in front
+});
+
+test("Browser marks the person's own address bar and reload keys, never an agent's or a link's page", () => {
+  const { b, cx, sent } = makeBrowser();
+  b.navigate("example.com", cx);
+  b.key({ key: "r", keystroke: "cmd-r" }, cx);
+  b.key({ key: "r", keystroke: "cmd-shift-r" }, cx);
+  assert.deepEqual(sent.map((m) => [m.op, m.person]), [["go", true], ["reload", true], ["reloadHard", true]]);
+
+  sent.length = 0;
+  b.groups = [{ id: "user", owner: "user", tabs: [{ id: "browser:1", url: "about:blank", title: "", active: true }] }];
+  mockEnv.shared.set("panel.active", { browser: { tab: "browser:1", group: "user", webId: "browser:1", openUrl: { tab: "browser:1", url: "https://example.com/agent", at: Date.now() } } });
+  b.syncPanelTabs(cx);
+  const go = sent.find((m) => m.op === "go");
+  assert.equal(go.url, "https://example.com/agent");
+  assert.equal("person" in go, false);
+});

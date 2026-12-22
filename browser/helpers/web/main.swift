@@ -16,6 +16,9 @@ final class HerdrApp: NSApplication {
       if e.type == .keyDown { k.unused() }
       return
     }
+    // Before the page gets it: from here on no agent acts there. Keys are noticed in installKeys, which runs inside super.
+    if [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(e.type), let t = current, e.window === t.web.window, !pickingOn(t),
+       e.window?.contentView?.hitTest(e.locationInWindow)?.isDescendant(of: t.web) == true { stepIn(t) }
     super.sendEvent(e)
   }
 }
@@ -44,7 +47,7 @@ final class OverlayWindow: NSWindow {
   override var canBecomeKey: Bool { true }
   override var canBecomeMain: Bool { false }
   override func sendEvent(_ e: NSEvent) {
-    if e.type == .leftMouseDown || e.type == .rightMouseDown { NSApp.activate(ignoringOtherApps: true) }
+    if e.type == .leftMouseDown || e.type == .rightMouseDown, !testInput { NSApp.activate(ignoringOtherApps: true) }
     super.sendEvent(e)
   }
   override func noResponder(for s: Selector) {} // no beep
@@ -130,6 +133,7 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
     let on = viewport != nil
     web.evaluateJavaScript("window.__herdrSetTouch && window.__herdrSetTouch(\(on ? "true" : "false"))", completionHandler: nil)
   }
+  var looked = ms(Date()) // when an agent last read this page (or was told to): see `pausedReason`
   var pick: (xml: String, summary: String, url: String, at: Date)? // the user's last pick here, until the page changes
   // The url of the document on screen. `web.url` runs ahead of it while a load is pending (the old page stays painted).
   var committedURL: URL?
@@ -978,9 +982,10 @@ func closeGroup(_ g: Group) {
 func attached(_ g: Group) -> Bool { conns.contains { $0.open && $0.role == "agent" && $0.group == g.id } }
 
 // The agent group to close next (evict_pick): one nobody is attached to and idle for 30 min; else, while more than
-// `keep` agent groups exist, the one idle longest, unattached ones first. Never the user's, the shown one or a busy one.
+// `keep` agent groups exist, the one idle longest, unattached ones first. Never the user's, the shown one, a busy one or
+// one with a paused tab: its agent waits for the person.
 func evictPick(keep: Int) -> Group? {
-  let free = groups.values.filter { $0.agent && $0.id != shownGroup && $0.inflight == 0 && $0.queue.isEmpty }
+  let free = groups.values.filter { $0.agent && $0.id != shownGroup && $0.inflight == 0 && $0.queue.isEmpty && !$0.tabs.contains { pausedNow($0) != nil } }
   func oldest(_ att: Bool) -> Group? { free.filter { attached($0) == att }.min { $0.used < $1.used } }
   if let g = oldest(false), Date().timeIntervalSince(g.used) >= 30 * 60 { return g }
   if groups.values.filter({ $0.agent }).count <= keep { return nil }
@@ -1040,7 +1045,7 @@ func resizeStage(_ w: Double, _ h: Double) {
 
 func groupsEvent() -> [String: Any] {
   let agents = groups.values.filter { $0.agent }.sorted { $0.used > $1.used }
-  return ["ev": "groups", "shown": shownGroup, "view": viewEvent(), "groups": ([groups["user"]!] + agents).map { g -> [String: Any] in
+  return ["ev": "groups", "helper": helperId, "shown": shownGroup, "view": viewEvent(), "groups": ([groups["user"]!] + agents).map { g -> [String: Any] in
     ["id": g.id, "owner": g.agent ? "agent" : "user", "name": g.name ?? NSNull(), "terminal": g.terminal ?? NSNull(), "busy": g.agent && g.busy,
      "tabs": g.tabs.map { ["id": $0.id, "num": $0.num, "title": $0.web.title ?? "", "url": $0.web.url?.absoluteString ?? "", "active": $0 === g.active] }]
   }]
@@ -1361,6 +1366,8 @@ func panelOp(_ c: Conn, _ m: [String: Any]) {
   guard let op = m["op"] as? String else { return }
   let id = m["id"] as? String
   let target = id.flatMap { tabsById[$0] } ?? current
+  // The mod marks what the person pressed in its toolbar or address bar; a link's or an agent's page has no mark.
+  if m["person"] as? Bool == true, let t = target, ["go", "back", "forward", "reload", "reloadHard"].contains(op) { stepIn(t) }
   switch op {
   case "rect":
     reopened()
@@ -1425,6 +1432,7 @@ func panelOp(_ c: Conn, _ m: [String: Any]) {
     if let t = target, t.group?.id == "user" { t.viewUntil = nil; t.viewHost = nil; sendGroups(force: true) }
   case "viewStart" where ephemeral: // tests only: what a pick does, since a test cannot make a trusted click
     if let t = target, t.group?.id == "user" { startView(t, secs: (m["secs"] as? NSNumber)?.doubleValue ?? viewSecs); sendGroups(force: true) }
+  case "personInput" where ephemeral: personInput(m) // tests only: the person's click or key
   case "quit": closePanel()
   default: break
   }
@@ -1497,18 +1505,20 @@ func installMenu() {
 func installKeys() {
   NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
     let f = e.modifierFlags
-    guard e.window === win, f.contains(.command), !f.contains(.control), !f.contains(.option) else { return e }
+    // The person typed in the page. Not the panel's own shortcuts below (tabs, the address bar): they leave the page alone.
+    func typed() { if let t = current, e.window === t.web.window, !(pickingOn(t) && e.keyCode == 0x35) { stepIn(t) } } // Escape ends a pick
+    guard e.window === win, f.contains(.command), !f.contains(.control), !f.contains(.option) else { typed(); return e }
     let k = e.charactersIgnoringModifiers?.lowercased() ?? ""
     switch k {
-    case "r": if f.contains(.shift) { current?.web.reloadFromOrigin() } else { current?.web.reload() }; return nil
+    case "r": typed(); if f.contains(.shift) { current?.web.reloadFromOrigin() } else { current?.web.reload() }; return nil
     case "m" where f.contains(.shift): toPanels(["ev": "key", "name": "toggledevice"], legacy: true); return nil
-    case "[": current?.web.goBack(); return nil
-    case "]": current?.web.goForward(); return nil
+    case "[": typed(); current?.web.goBack(); return nil
+    case "]": typed(); current?.web.goForward(); return nil
     case "l": toPanels(["ev": "key", "name": "focusurl"], legacy: true); activateHerdr(); return nil
     case "t": toPanels(["ev": "key", "name": "newtab"], legacy: true); activateHerdr(); return nil
     case "w": toPanels(["ev": "key", "name": "closetab"], legacy: true); return nil
     case "1", "2", "3", "4", "5", "6", "7", "8", "9": toPanels(["ev": "key", "name": "selecttab", "n": Int(k) ?? 1], legacy: true); return nil
-    default: return e
+    default: typed(); return e
     }
   }
 }

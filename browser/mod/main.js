@@ -403,6 +403,7 @@ export default class Browser extends View {
     } else if (m.ev === "key") return this.nativeKey(m, cx);
     else if (m.ev === "groups") {
       this.groups = Array.isArray(m.groups) ? m.groups : [];
+      this.helper = m.helper;
       this.shownGroup = typeof m.shown === "string" ? m.shown : "user";
       this.view = m.view?.on ? m.view : null; // agents see the shown tab until view.until (a pick started it)
       const ids = new Set(this.groups.flatMap((g) => (g.tabs ?? []).map((t) => t.id)));
@@ -520,7 +521,9 @@ export default class Browser extends View {
         }
       }
     }
-    const next = { titles, agents };
+    // For the pause (panel/lib/owners.js): which helper run this is, and every agent's tabs, in all chats.
+    const own = this.groups.filter((g) => g.owner !== "user").flatMap((g) => (g.tabs ?? []).map((tab) => `browser-agent:${g.id}:${tab.id}`));
+    const next = { titles, agents, helper: this.helper, own };
     const key = JSON.stringify(next);
     if (key !== this.lastPublishedTabs) {
       this.lastPublishedTabs = key;
@@ -620,6 +623,10 @@ export default class Browser extends View {
     const id = this.activePanelTab?.webId ?? this.state.tabs?.find((t) => t.active)?.id;
     this.nraw({ op, ...(id ? { id } : {}), ...extra });
   }
+
+  // The person's own press in the toolbar, the address bar or a shortcut here: it pauses an agent that uses the tab. A page
+  // opened from a link or for an agent goes through tabOp or nraw, without the mark.
+  personOp(op, extra) { this.tabOp(op, { ...extra, person: true }); }
 
   // Where the page area is, in window units. Mouse events carry the panel's bounds; between them the panel is
   // assumed flush with the window's right and bottom edges (as the layout docks it), so a resize follows.
@@ -724,7 +731,7 @@ export default class Browser extends View {
   navigate(text, cx) {
     const url = text.trim();
     if (!url) return;
-    this.tabOp("go", { url });
+    this.personOp("go", { url });
     this.handle.focus();
     cx.notify();
   }
@@ -749,8 +756,8 @@ export default class Browser extends View {
     if (!this.handle.is_focused()) return;
     const k = e.keystroke;
     if (k === "cmd-l") this.input.focus();
-    else if (k === "cmd-shift-r") this.tabOp("reloadHard");
-    else if (k === "cmd-r") this.tabOp("reload");
+    else if (k === "cmd-shift-r") this.personOp("reloadHard");
+    else if (k === "cmd-r") this.personOp("reload");
     else if (k === "cmd-shift-s") this.setSelect(!this.state.selecting, cx);
     else if (k === "cmd-shift-m") this.toggleDevice(cx);
     else if (e.key?.toLowerCase() === "escape" && this.state.selecting) this.setSelect(false, cx);
@@ -815,9 +822,9 @@ export default class Browser extends View {
     // An agent asked for the pick: say whose it is, so a click on the page isn't taken for the user's own.
     const pick = s.selecting && s.pickAgent ? `For ${s.pickAgent.length > 14 ? `${s.pickAgent.slice(0, 13)}…` : s.pickAgent}` : "Select";
     const bar = h_flex().h(BAR).flex_none().px(6).gap(2).items_center().border_b_1().border_color(t.border)
-      .child(btn("back", "back", live && s.canBack, () => this.tabOp("back")))
-      .child(btn("fwd", "forward", live && s.canForward, () => this.tabOp("forward")))
-      .child(btn("reload", "reload", live, () => this.tabOp("reload")))
+      .child(btn("back", "back", live && s.canBack, () => this.personOp("back")))
+      .child(btn("fwd", "forward", live && s.canForward, () => this.personOp("forward")))
+      .child(btn("reload", "reload", live, () => this.personOp("reload")))
       .child(div().id("url").relative().flex_1().min_w(0).h(26).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .child(Input.new(this.input).h_full().px(8).when(Boolean(live && s.view), (el) => el.pr(140)).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12.5))
         .when(Boolean(live && s.view), (el) => el.child(this.viewChip(t, s.view))))

@@ -149,7 +149,6 @@ func run(_ g: Group, _ j: Job) {
     guard driveAllowed(g, id) else { j.fail(driveRefused); return }
     guard let x = groups["user"]?.tabs.first(where: { $0.id == id }) else { j.fail(driveGone(id)); return }
     t = x
-    cursorBegin(t, j)
   } else if let n = a["tab"] as? NSNumber {
     guard let x = g.tabs.first(where: { $0.num == n.intValue }) else { j.fail("no tab \(n.intValue); call tabs to list them"); return }
     t = x
@@ -158,6 +157,9 @@ func run(_ g: Group, _ j: Job) {
     t = x
   }
   j.tab = t
+  if acts.contains(j.tool), let why = pausedReason(t, g) { j.fail(why); return }
+  if ["ax", "screenshot", "get_page_text"].contains(j.tool) { t.looked = ms(Date()) }
+  if a["drive"] != nil { cursorBegin(t, j) }
   if ["click", "key", "type", "form_input", "javascript"].contains(j.tool) { clipBegin(); j.guarded = true }
   switch j.tool {
   case "navigate": navigate(t, j)
@@ -218,6 +220,7 @@ func tabsTool(_ g: Group, _ j: Job) {
   case "close":
     let n = id ?? g.active?.num ?? 0
     guard let t = g.tabs.first(where: { $0.num == n }) else { j.fail("no tab \(n)"); return }
+    if let p = pausedNow(t) { j.fail(refuse(p, t, g)); return }
     closeTab(t)
   case "select":
     guard let n = id else { j.fail("id is required"); return }
@@ -300,6 +303,7 @@ func click(_ t: Tab, _ j: Job) {
   let flags = modFlags((a["mods"] as? NSNumber)?.intValue ?? 0)
   let go: (Double, Double) -> Void = { x, y in
     guard !pickingOn(t) else { j.fail(pickRefused); return }
+    if let g = j.group, let why = pausedReason(t, g) { j.fail(why); return } // finding the ref took a moment
     let w = t.web
     w.noMenuUntil = Date().addingTimeInterval(limit(j) + 0.5) // a hung page's barrier never ends: the menu must come back
     let z = max(0.1, w.pageZoom) // CSS px to view points: a user tab in mobile view is zoomed
@@ -386,6 +390,9 @@ func keys(_ t: Tab, _ j: Job) {
   func press(_ i: Int) {
     guard i < ks.count else { j.reply([String: Any]()); return }
     guard !pickingOn(t) else { j.fail(pickRefused); return }
+    if let g = j.group, let why = pausedReason(t, g) {
+      j.fail(i == 0 ? why : why.replacingOccurrences(of: "Nothing was done.", with: "\(i) of \(ks.count) keys were pressed, the rest were not.")); return
+    }
     let k = ks[i], w = t.web
     let key = k["key"] as? String ?? "", code = k["code"] as? String ?? "", mods = (k["mods"] as? NSNumber)?.intValue ?? 0
     var flags = modFlags(mods)
@@ -400,7 +407,7 @@ func keys(_ t: Tab, _ j: Job) {
                        charactersIgnoringModifiers: chars.lowercased(), isARepeat: false, keyCode: keyCodes[code] ?? 0)
     }
     guard let d = ev(.keyDown, now), let u = ev(.keyUp, now + 0.03) else { press(i + 1); return }
-    agentKeys.removeAll { Date().timeIntervalSince($0.at) > 10 }
+    agentKeys.removeAll { Date().timeIntervalSince($0.at) > 120 } // a page that hung hands them back late: not the person's
     agentKeys.append(AgentKey(d, w, chord)); agentKeys.append(AgentKey(u, w, nil))
     w.keyDown(with: d); w.keyUp(with: u)
     barrier(t, 2) { press(i + 1) }
@@ -418,6 +425,7 @@ func javascript(_ t: Tab, _ j: Job) {
   let probe = "return typeof (async function () { return (" + code + "\n) })"
   t.web.callAsyncJavaScript(probe, arguments: [:], in: nil, in: agentWorld) { r in
     guard live() else { return }
+    if let g = j.group, let why = pausedReason(t, g) { j.fail(why); return }
     switch r {
     case .success: expression()
     case .failure(let e):
@@ -495,6 +503,7 @@ func selectElement(_ g: Group, _ j: Job) {
   guard g.id == shownGroup, let cur = current else {
     j.fail("select_element needs the herdr Browser panel to show your tabs; it shows another browser now (it follows the herdr tab the user looks at)"); return
   }
+  if let p = pausedNow(cur) { j.fail(refuse(p, cur, g)); return }
   g.inflight += 1; g.used = Date()
   j.onDone = { g.inflight -= 1; g.used = Date(); g.lastDone = Date() }
   if pickWaiters.isEmpty { toPanels(["ev": "selecting", "on": true, "agent": j.conn.name], legacy: false) }
@@ -544,6 +553,98 @@ func view(_ c: Conn, _ j: Job) {
     guard current === cur, loaded(cur) == url, own || userVisible(cur) else { j.fail("the page in the Browser panel changed; call view again"); return }
     j.reply(d.merging(extra) { $1 })
   }
+}
+
+// MARK: the pause (PROTOCOL.md §10; the rules are panel/lib/owners.js, "the pause")
+
+/// Tools that act on a tab: a pause refuses them. The others only read or wait.
+let acts: Set<String> = ["navigate", "click", "type", "key", "form_input", "scroll", "javascript"]
+/// This run of herdr-web. An own tab's id starts again at a1 in the next run, so a pause of another run is not this tab's.
+let helperId = (0..<8).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
+struct Pause { let at: Int; var stuck = false; var tried: String? }
+var stepped: [String: Int] = [:] // pause key -> when the person stepped in: our own stop until the map shows it
+var filedRefusals = Set<String>()
+var lastOwners: [String: Any] = [:]
+
+/// panel-header's map now; the last good one while the file is missing or broken, so that never ends a pause.
+func ownersMap() -> [String: Any] {
+  if let d = try? Data(contentsOf: webDir.deletingLastPathComponent().appendingPathComponent("panel/owners.json")),
+     let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any], o["tabs"] is [String: Any], o["quests"] is [String: Any] { lastOwners = o }
+  return lastOwners
+}
+func pauseKey(_ t: Tab) -> String { t.agent ? "browser-agent:\(t.group?.id ?? ""):\(t.id)" : t.id }
+func clearedAt(_ o: [String: Any], _ key: String) -> Int { ((o["cleared"] as? [String: Any])?[key] as? NSNumber)?.intValue ?? 0 }
+
+/// The pause on this tab now, or nil. The map decides; our own stop bridges the moment until the map shows it, 2 s at most.
+func pausedNow(_ t: Tab) -> Pause? {
+  let o = ownersMap(), key = pauseKey(t)
+  if let p = (o["paused"] as? [String: Any])?[key] as? [String: Any], !t.agent || p["helper"] as? String == helperId {
+    return Pause(at: (p["at"] as? NSNumber)?.intValue ?? 0, stuck: p["why"] as? String == "stuck", tried: p["tried"] as? String)
+  }
+  if let at = stepped[key], clearedAt(o, key) < at, ms(Date()) - at < 2000 { return Pause(at: at) }
+  stepped[key] = nil
+  return nil
+}
+
+/// Why this agent may not act on the tab now, or nil. The first action after a pause ended is refused once, unless the
+/// agent read the page since.
+func pausedReason(_ t: Tab, _ g: Group) -> String? {
+  if let p = pausedNow(t) { return refuse(p, t, g) }
+  guard clearedAt(ownersMap(), pauseKey(t)) > t.looked else { return nil }
+  t.looked = ms(Date())
+  return "The pause on this tab is over, and the page may have changed. Nothing was done: read the page again (browser_read_page) before you act."
+}
+
+/// owners.js isPaused's text, word for word. The refusal is reported once per pause and agent: then Continue wakes it.
+func refuse(_ p: Pause, _ t: Tab, _ g: Group) -> String {
+  if let term = g.terminal, filedRefusals.insert("\(term)|\(pauseKey(t))|\(p.at)").inserted {
+    fileAsk(["op": "refused", "key": pauseKey(t), "terminal": term], at: max(ms(Date()), p.at + 1)) // sorts after the pause's own file
+  }
+  let why = p.stuck ? "Paused as stuck: \(p.tried.map { "\($0), and nothing changed" } ?? "the last actions changed nothing")." : "Paused: the person stepped in on this tab."
+  return "\(why) Nothing was done. Do not retry and do not work around it: end your turn and wait until the person presses Continue (you get a message). Then read the page again before you act\(p.stuck ? ", and try something else" : "; it may have changed")."
+}
+
+/// The person clicked or typed in this tab: an agent that uses it stops now. Its own tab, or the person's tab it drives.
+func stepIn(_ t: Tab) {
+  guard pausedNow(t) == nil else { return }
+  let key = pauseKey(t), at = ms(Date())
+  var ask: [String: Any] = ["op": "pause", "key": key, "why": "person"]
+  if t.agent {
+    guard let term = t.group?.terminal else { return } // no terminal, no bar: nobody could press Continue
+    ask["terminal"] = term; ask["helper"] = helperId
+  } else {
+    guard let e = (ownersMap()["tabs"] as? [String: Any])?[key] as? [String: Any], let d = e["driver"] as? String, d != "user" else { return }
+  }
+  stepped[key] = at
+  fileAsk(ask, at: at)
+}
+
+/// A request file for panel-header, as guard.mjs writeAskFile writes it.
+func fileAsk(_ ask: [String: Any], at: Int) {
+  let dir = webDir.deletingLastPathComponent().appendingPathComponent("panel/ask")
+  try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+  let name = String(format: "%014ld-%08x.json", at, UInt32.random(in: 0...UInt32.max))
+  if let d = try? JSONSerialization.data(withJSONObject: ask.merging(["at": at]) { $1 }) { writeAtomic(dir.appendingPathComponent(name).path, d) }
+}
+
+/// Tests only (--ephemeral): {type: "down"|"up"|"move"|"key", x, y (from the window's top left), key, mods} as the
+/// person's own event, through the app's event path and never the system's. `testInput` keeps it from activating the app.
+var testInput = false
+func personInput(_ m: [String: Any]) {
+  let flags = modFlags((m["mods"] as? NSNumber)?.intValue ?? 0), ts = ProcessInfo.processInfo.systemUptime
+  let e: NSEvent?
+  if m["type"] as? String == "key" {
+    let k = m["key"] as? String ?? ""
+    e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: ts, windowNumber: win.windowNumber, context: nil, characters: k,
+                         charactersIgnoringModifiers: k, isARepeat: false, keyCode: keyCodes["Key\(k.uppercased())"] ?? keyCodes["Digit\(k)"] ?? 0)
+  } else {
+    let type: NSEvent.EventType = m["type"] as? String == "down" ? .leftMouseDown : m["type"] as? String == "up" ? .leftMouseUp : .mouseMoved
+    let p = NSPoint(x: num(m["x"]) ?? 0, y: win.contentView!.bounds.height - (num(m["y"]) ?? 0))
+    e = NSEvent.mouseEvent(with: type, location: p, modifierFlags: flags, timestamp: ts, windowNumber: win.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)
+  }
+  testInput = true
+  if let e = e { NSApp.sendEvent(e) }
+  testInput = false
 }
 
 // MARK: driving the person's tab (herdr-panel take; PROTOCOL.md §9)
