@@ -79,12 +79,17 @@ export function checkSmallJob(plan, small, readers) {
 const PLAN_CHECKS = [finishLineFailures, agentFailures, smallJobFailures, designFailures];
 export const pipelineFailures = (text, context) => PLAN_CHECKS.flatMap((check) => check(text, context));
 
-const buildingIn = (text, agents) => buildingSteps(parseSteps(text), agents).map((s) => ({ id: s.id, name: stepName(s), owner: s.owner, owns: s.owns }));
+const buildingIn = (text, agents) => buildingSteps(parseSteps(text), agents).map((s) => ({ id: s.id, name: stepName(s), owners: [s.owner.toLowerCase()], owns: s.owns }));
 
-/** The building steps the report has to answer for: those in the plan file now, and any approved one taken out of it since. */
+/** The building steps the report has to answer for: the approved ones, and any added to the plan file since. An edit there adds owners and paths to an approved step, and takes none away. */
 export function stepsToProve(plan, text) {
   const now = text ? buildingIn(text, plan.agents) : [];
-  return [...(plan.building ?? []).filter((old) => !now.some((s) => s.id === old.id)), ...now].sort((a, b) => a.id - b.id);
+  const approved = plan.building ?? [];
+  const both = approved.map((step) => {
+    const edited = now.find((s) => s.id === step.id);
+    return edited ? { ...step, owners: [...step.owners, ...edited.owners], owns: [...step.owns, ...edited.owns] } : step;
+  });
+  return [...both, ...now.filter((s) => !approved.some((old) => old.id === s.id))].sort((a, b) => a.id - b.id);
 }
 
 /** What the person approves with the plan and nobody edits afterwards, as fields of plan.json. `text` is the approved plan. */

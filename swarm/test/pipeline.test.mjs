@@ -80,7 +80,7 @@ function setup({ git = false, chat = {} } = {}) {
   s.replan = (args) => s.call('swarm_plan', { title: 'Q', ...args });
   s.add = (name, args = {}) => s.call('swarm_add', { name, workspace: 'split', brief: 'b', task: 't', ...args });
   s.check = (name = 'check', args = {}) => s.add(name, { workspace: 'reviewer', ...args });
-  s.post = (from, text, kind = 'done', args = {}) => s.call('swarm_post', { from, to: ['coordinator'], text, kind, ...args });
+  s.post = (from, text, kind = 'done', args = {}) => make(s.members()[from]?.terminal ?? 't1').callTool('swarm_post', { swarm_id: s.id, from, to: ['coordinator'], text, kind, ...args });
   s.prove = async () => { await s.check(); for (const n of [1, 2]) await s.post('check', `VERIFIED 1234567 step ${n}`); };
   s.failures = async (text) => { if (text) write(text); return ((await s.call('swarm_propose')).failures ?? []).join('\n'); };
   s.plan = () => readPlan(appHome, s.id);
@@ -598,6 +598,49 @@ test('results: a step whose files git does not know is compared as a whole, and 
   assert.match(none.posts().at(-1).text, /not checked by git/);
 });
 
+test('results: a test result counts only from the tester\'s own terminal', async () => {
+  const s = await setup().approve();
+  await s.check();
+  await s.add('core-dev');
+  const as = (terminal) => s.make(terminal).callTool('swarm_post', { swarm_id: s.id, from: 'check', text: 'VERIFIED 1234567 step 1', kind: 'done' });
+  for (const terminal of [s.members()['core-dev'].terminal, 't1']) await assert.rejects(as(terminal), /only @check/i, terminal);
+  await as(s.members().check.terminal);
+  assert.equal(s.posts().at(-1).verdict.step, '1');
+});
+
+test('results: editing the plan file after approval changes neither who built a step nor which files count', async () => {
+  const s = setup({ git: true });
+  const { commit } = repo(s);
+  const c = commit({ 'src/core/a.js': '1', 'docs/x.md': '1' });
+  s.write(ONE);
+  await s.approve();
+  await s.check();
+  await s.check('core-dev', { role: 'verifier' });
+  s.write(ONE.replace('- owner: core-dev', '- owner: someone').replace('- owns: src/core/', '- owns: docs/'));
+  await s.post('core-dev', `VERIFIED ${c} step 1`);
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /no result by a tester/, 'the approved owner does not test its own step');
+  await s.post('check', `VERIFIED ${c} step 1`);
+  commit({ 'src/core/a.js': '2' });
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /src\/core\/a\.js/, 'the approved files still count');
+});
+
+test('results: testers that disagree on the whole quest are no pass, and neither is a result git never saw', async () => {
+  const s = setup({ git: true });
+  s.write(ONE);
+  await s.approve();
+  for (const n of ['check', 'check-two']) await s.check(n);
+  await s.post('check', 'VERIFIED 1234567 step 1');
+  const c = repo(s).commit({ 'src/core/a.js': '1' });
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /git never checked/);
+  await s.post('check-two', `NOT VERIFIED ${c} whole quest: it crashes`);
+  await s.post('check', `VERIFIED ${c} whole quest`);
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /whole quest: NOT VERIFIED .*@check-two/);
+  await s.post('check', `VERIFIED ${c} step 1`);
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /whole quest: NOT VERIFIED/);
+  await s.post('check-two', `VERIFIED ${c} whole quest`);
+  await s.call('swarm_report', { text: 'x' });
+});
+
 test('results: a researcher from before the approval was never told the form, so it can still sign off; its test result counts', async () => {
   const s = await setup().start();
   await s.check('check', { provider: 'claude' });
@@ -643,9 +686,11 @@ const child = `
   const { createServer } = await import(${JSON.stringify(path.join(LIB, 'bin', 'herdr-swarm.mjs'))});
   const [appHome, id] = process.argv.slice(1);
   const exec = async (file, args) => ({ code: file === 'git' ? 128 : 0, stdout: args[0] === 'ls' ? '{"terminals":[]}' : '{}', stderr: '' });
-  const srv = createServer({ appHome, exec, platform: 'linux', watchdogMs: 0, earlyPassMs: [], env: { HOME: appHome, HC_TERMINAL_ID: 't1' } });
+  const env = { HOME: appHome, get HC_TERMINAL_ID() { return process.env.AS ?? 't1'; } };
+  const srv = createServer({ appHome, exec, platform: 'linux', watchdogMs: 0, earlyPassMs: [], env });
   const call = (tool, args) => srv.callTool(tool, { swarm_id: id, ...args });
 `;
+const from = (name) => `process.env.AS = store.readMembers(appHome, id).members.${name}.terminal;`;
 const run = (s, body) => {
   const kid = spawn(process.execPath, ['--input-type=module', '-e', `${child}\n${body}\nprocess.exit(0);`, s.appHome, s.id], { stdio: ['ignore', 'pipe', 'pipe'] });
   kid.err = '';
@@ -734,7 +779,7 @@ test('lock: a quest cannot become a small job while its plan is being approved',
 test('lock: a report cannot go out on a result that has just been taken back', async () => {
   const s = await setup().approve();
   await s.prove();
-  const { ends, err } = await between(s, 'board.jsonl', `await call('swarm_post', { from: 'check', to: ['coordinator'], kind: 'review', text: 'NOT VERIFIED 1234567 step 1: it hangs' });`, `await call('swarm_report', { text: 'x' });`);
+  const { ends, err } = await between(s, 'board.jsonl', `${from('check')} await call('swarm_post', { from: 'check', to: ['coordinator'], kind: 'review', text: 'NOT VERIFIED 1234567 step 1: it hangs' });`, `await call('swarm_report', { text: 'x' });`);
   assert.deepEqual(ends, [0, 1], err);
   assert.equal(s.plan().stage, 'forge');
 });
@@ -743,7 +788,16 @@ test('lock: a test result given just as the plan is approved is saved as one', a
   const s = await setup().start();
   await s.check('check', { provider: 'claude' });
   await s.call('swarm_propose');
-  const { ends, err } = await between(s, 'plan.json', `await srv.approve(id);`, `await call('swarm_post', { from: 'check', to: ['coordinator'], kind: 'done', text: 'VERIFIED 1234567 step 1' });`);
+  const { ends, err } = await between(s, 'plan.json', `await srv.approve(id);`, `${from('check')} await call('swarm_post', { from: 'check', to: ['coordinator'], kind: 'done', text: 'VERIFIED 1234567 step 1' });`);
   assert.deepEqual(ends, [0, 0], err);
   assert.equal(s.posts().at(-1).verdict?.step, '1');
+});
+
+test('lock: a report that began before the approval does not go out without the results', async () => {
+  const s = await setup().start();
+  await s.call('swarm_propose');
+  const { ends, err } = await between(s, 'plan.json', `await srv.approve(id);`, `await call('swarm_report', { text: 'x' });`);
+  assert.deepEqual(ends, [0, 1], err);
+  assert.match(err, /approved while|no result/);
+  assert.equal(s.plan().stage, 'forge');
 });

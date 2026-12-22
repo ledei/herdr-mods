@@ -1443,6 +1443,7 @@ export function createServer({
     const member = person ? null : membersData.members?.[from];
     const tested = newRules(plan) && member ? parseVerdict(args.text)?.commit : null;
     const commit = tested ? await findCommit(plan, membersData.members, tested) : null; // asks git, so before the lock
+    const seat = member && newRules(plan) && env.HC_TERMINAL_ID ? seatIn(swarmId, env.HC_TERMINAL_ID) : null; // asks ps
     const entry = withSwarmLock(appHome, swarmId, () => {
       const { plan } = loadGatePlan(swarmId);
       let result = {};
@@ -1450,6 +1451,7 @@ export function createServer({
         const steps = [...planFileSteps(plan), ...(plan.building ?? [])];
         const approved = readPosts(appHome, swarmId).findLast((p) => p.kind === 'approved')?.seq ?? 0;
         result = takeVerdict(member, args, { told: member.briefSeq > approved, commit, steps: [...new Set(steps.map((s) => s.id))], ownStep: member.step ? stepFor(planFileSteps(plan), { step: member.step })?.id : null });
+        if (result.verdict && seat && seat !== from) throw new Error(`Not posted: only @${from} gives its own test result, and this terminal belongs to @${seat}.`);
         note = result.note ?? null;
       }
       const agent = beforeApproval(plan) && Boolean(membersData.members?.[from]);
@@ -1845,7 +1847,7 @@ export function createServer({
 
   // Throws when a building step has no result that counts for the final code. Steps 6 and later add their own checks here.
   function testedNow(plan, posts, { sha, changed }) {
-    const { failures, lines, stopped } = reportResults(stepsToProve(plan, readText(plan.planFile)), posts, decisionsOf(posts).stopped, (post, step) => changed.get(`${post.seq}/${step.id}`));
+    const { failures, lines, stopped } = reportResults(stepsToProve(plan, readText(plan.planFile)), posts, decisionsOf(posts).stopped, sha, (post, step) => changed.get(`${post.seq}/${step.id}`));
     if (failures.length) {
       throw new Error(`Not reported yet: every building step needs a tester's VERIFIED for the code as it is at ${sha ? `the final commit ${sha.slice(0, 7)}` : 'the end'}.\n${failures.join('\n')}\nLet a tester check it again on that commit. Is the final commit not checked out in ${plan.cwd}? Pass it as commit. Does a step stay unfinished? Record it: swarm_decide with kind "stopped", its step, why, and what is needed; the report then opens with it.`);
     }
@@ -1864,6 +1866,7 @@ export function createServer({
       if (stage !== 'forge') throw new Error(`swarm_report is for a running quest (stage forge); this one is at ${stage}.`);
       keepFinishLine(plan, readText(plan.planFile));
       const posts = readPosts(appHome, id);
+      if (newRules(plan) && plan.building && !facts) throw new Error('The plan was approved while the report was being made: report again.');
       const tested = facts && testedNow(plan, posts, facts);
       // The post first: if it cannot be saved the quest stays in the forge, so it can be reported again.
       const entry = appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: reportText(String(args.text), plan, posts, tested), channel: 'general', kind: 'report' });

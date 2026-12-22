@@ -55,56 +55,70 @@ export async function changedFiles(git, { from, to, owns, cwd, top }) {
   return diff.code === 0 ? diff.stdout.split('\0').filter(Boolean) : null;
 }
 
-const results = (posts, step) => posts.filter((p) => p.verdict?.step === step);
 const at = (p) => `${p.verdict.result} at ${p.verdict.commit.slice(0, 7)} by @${p.from} (#${p.seq})`;
+
+/**
+ * What the testers say about one step, or the whole quest, without those who built it: { last, against }. `against` is
+ * another tester who still says no to the very commit of the last result; that one has to be answered first.
+ */
+function resultOf(posts, id, owners) {
+  const all = posts.filter((p) => p.verdict?.step === id && !owners.includes(p.from));
+  const last = all.at(-1);
+  const against = all.findLast((p, i) => p.verdict.commit === last.verdict.commit && p.verdict.result !== 'VERIFIED' && !all.slice(i + 1).some((q) => q.from === p.from));
+  return { last, against };
+}
+
+const buildersOf = (building) => building.flatMap((s) => s.owners);
 
 /** The results a report rests on, so the ones whose changed files have to be known: [{ post, step }]. */
 export function resultsToCompare(building, posts) {
-  const whole = results(posts, 'whole').at(-1);
-  return building.flatMap((step) => [results(posts, step.id).findLast((p) => p.from !== step.owner.toLowerCase()), whole].filter(Boolean).map((post) => ({ post, step })));
+  const whole = resultOf(posts, 'whole', buildersOf(building)).last;
+  return building.flatMap((step) => [resultOf(posts, step.id, step.owners).last, whole].filter(Boolean).map((post) => ({ post, step })));
 }
 
 /**
- * Whether the report may go out: { failures, lines, stopped }. A building step needs a VERIFIED by someone else than its
- * owner for the code as it is at the end, or a later VERIFIED for the whole quest, or it was stopped with a reason.
- * `changed(post, step)` gives the changed files (see changedFiles); undefined means that nobody looked yet.
- * `stops` are the "stopped" decisions; `stopped` are those that still hold.
+ * Whether the report may go out: { failures, lines, stopped }. A building step needs a VERIFIED by someone who does not
+ * own it, for the code as it is at the end, or a later VERIFIED for the whole quest, or it was stopped with a reason.
+ * `final` is the final commit, null without git. `changed(post, step)` gives the changed files (see changedFiles);
+ * undefined means that nobody looked yet. `stops` are the "stopped" decisions; `stopped` are those that still hold.
  */
-export function reportResults(building, posts, stops, changed) {
+export function reportResults(building, posts, stops, final, changed) {
   const failures = [];
   const lines = [];
   const open = new Set(stops.map((d) => d.step));
   const stopFor = (id, seq) => stops.findLast((d) => (d.step === id || d.step === 'whole') && d.seq > seq);
-  const why = (post, step) => {
-    if (post.verdict.result !== 'VERIFIED') return `${at(post)}, which is no pass`;
-    if (!post.verdict.repo) return null;
-    const files = changed(post, step);
-    if (files === undefined) throw new Error(`A new test result (#${post.seq}) came in while the report was being made: read it, then report again.`);
-    if (files === null) return `${at(post)}, but git cannot compare that commit with the final one`;
-    return files.length ? `${at(post)}, but that is older code: ${files.slice(0, 5).join(', ')}${files.length > 5 ? ` and ${files.length - 5} more` : ''} changed since` : null;
+  const why = ({ last, against }, step) => {
+    if (against || last.verdict.result !== 'VERIFIED') return `${at(against ?? last)}, which is no pass`;
+    if (!last.verdict.repo) return final ? `${at(last)}, but git never checked that commit` : null;
+    const files = changed(last, step);
+    if (files === undefined) throw new Error(`A new test result (#${last.seq}) came in while the report was being made: read it, then report again.`);
+    if (files === null) return `${at(last)}, but git cannot compare that commit with the final one`;
+    return files.length ? `${at(last)}, but that is older code: ${files.slice(0, 5).join(', ')}${files.length > 5 ? ` and ${files.length - 5} more` : ''} changed since` : null;
   };
-  const whole = results(posts, 'whole').at(-1);
+  const whole = resultOf(posts, 'whole', buildersOf(building));
   for (const step of building) {
     const label = `step ${step.id} (${step.name})`;
-    const own = results(posts, step.id).filter((p) => p.from !== step.owner.toLowerCase());
-    const last = own.at(-1);
-    // Another tester who still says no to this very commit has to be answered first.
-    const against = last && own.filter((p, i) => p.verdict.commit === last.verdict.commit && p.verdict.result !== 'VERIFIED' && !own.slice(i + 1).some((q) => q.from === p.from)).at(-1);
-    const problem = last ? (against ? `${at(against)}, which is no pass` : why(last, step)) : 'no result by a tester';
+    const own = resultOf(posts, step.id, step.owners);
+    const problem = own.last ? why(own, step) : 'no result by a tester';
     // One tester of everything covers a step that passed on its own before, and the only step of a small quest.
-    const covered = whole && !against && (last ? last.verdict.result === 'VERIFIED' && whole.seq > last.seq : building.length === 1) && !why(whole, step);
-    const stop = stopFor(step.id, last?.seq ?? 0);
-    if (!problem || covered) { lines.push(`- ${label}: ${at(problem ? whole : last)}${(problem ? whole : last).verdict.repo ? '' : ', not checked by git'}`); open.delete(step.id); }
-    else if (stop) lines.push(`- ${label}: stopped (#${stop.seq}). ${problem}`);
+    const mayCover = own.last ? !own.against && own.last.verdict.result === 'VERIFIED' && whole.last?.seq > own.last.seq : building.length === 1;
+    const covered = problem && whole.last && mayCover && !why(whole, step);
+    const stop = stopFor(step.id, own.last?.seq ?? 0);
+    if (!problem || covered) {
+      const by = covered ? whole.last : own.last;
+      lines.push(`- ${label}: ${at(by)}${by.verdict.repo ? '' : ', not checked by git'}`);
+      open.delete(step.id);
+    } else if (stop) lines.push(`- ${label}: stopped (#${stop.seq}). ${problem}`);
     else failures.push(`- ${label}: ${problem}`);
   }
-  if (!whole) lines.push('- whole quest: nobody checked the finish line on the final commit');
+  if (!whole.last) lines.push('- whole quest: nobody checked the finish line on the final commit');
   else {
-    const old = whole.verdict.result === 'VERIFIED' && building.map((step) => why(whole, step)).find(Boolean);
-    const stop = stopFor('whole', whole.seq);
-    if (whole.verdict.result !== 'VERIFIED' && !stop) failures.push(`- whole quest: ${at(whole)}, which is no pass`);
-    else lines.push(`- whole quest: ${old || at(whole)}`);
-    if (whole.verdict.result === 'VERIFIED' && !old && !stop) open.delete('whole');
+    const no = whole.against ?? (whole.last.verdict.result === 'VERIFIED' ? null : whole.last);
+    const stop = stopFor('whole', whole.last.seq);
+    const problem = no ? `${at(no)}, which is no pass` : building.map((step) => why(whole, step)).find(Boolean);
+    if (no && !stop) failures.push(`- whole quest: ${problem}`);
+    else lines.push(`- whole quest: ${problem ?? at(whole.last)}`);
+    if (!problem && !stop) open.delete('whole');
   }
   return { failures, lines, stopped: stops.filter((d, i) => open.has(d.step) && !stops.slice(i + 1).some((later) => later.step === d.step)) };
 }
