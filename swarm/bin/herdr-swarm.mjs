@@ -4303,6 +4303,7 @@ export function createServer({
           if (earlierDone.length) selected.earlierDone = earlierDone;
           const hallView = await hallNow(chosenId, selected.members);
           if (hallView) selected.hallView = hallView;
+          mark('hall');
           const planSteps = planStepsOf(plan, membersData.members, board);
           if (planSteps) {
             selected.planSteps = planSteps;

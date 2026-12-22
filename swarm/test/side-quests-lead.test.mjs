@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { updateMembers } from '../lib/store.mjs';
 import { GROWN, inShell, running, setup, sqBy, standIns, THREE_STEPS, timed, TWO, until } from './fake/side-run.mjs';
 
 // ---- Who may change the lists, and with what ----
@@ -374,4 +375,31 @@ test('a builder\'s work that is not merged: the next step says merge first, and 
   assert.doesNotMatch((await s.side('next', {}, 'housec')).next.text, /merge/i);
   await a.check('check-1', '1');
   assert.equal(s.lists().tasks[0].lanes.checker.state, 'done');
+});
+
+test('a refresh of the panel with side quests and 12 agents: each chat is asked once, all at the same time, and one answer gives the Hall and the row what they need', async () => {
+  const s = await running();
+  const names = Array.from({ length: 12 }, (_, i) => `a-${i}`);
+  names.forEach((name) => s.terminal(`t-${name}`));
+  updateMembers(s.appHome, s.id, (m) => { names.forEach((name, i) => { m.members[name] = { name, role: 'tester', provider: 'codex', workspace: 'reviewer', step: i < 6 ? '1' : '3', status: 'working', chatId: `c-${name}`, terminal: `t-${name}` }; }); });
+  s.end('a-11', 'stopped_by_restart');
+  let [now, most] = [0, 0];
+  const state = { 'c-a-0': { dialog: { id: 'd', method: 'permission', title: 'May I?' } }, 'c-a-1': { rateLimit: { message: 'made up limit' } }, 'c-a-2': { model: { name: 'M' }, thinking: 'high' } };
+  s.hooks['host inspect'] = async (args) => {
+    most = Math.max(most, ++now);
+    await new Promise((r) => setTimeout(r, 150));
+    now--;
+    const said = state[args[args.indexOf('--chat') + 1]];
+    return said ? { code: 0, stdout: JSON.stringify({ state: said }), stderr: '' } : { code: 1, stdout: '', stderr: 'no host' };
+  };
+  s.calls.length = 0;
+  const { members, hallView, stall } = (await s.srv.runStudioSnapshot({ swarm_id: s.id })).selected;
+  const asked = s.calls.filter(([, what]) => what === 'inspect').map((c) => c[c.indexOf('--chat') + 1]);
+  const chats = Object.values(s.members()).map((m) => m.chatId);
+  assert.deepEqual(asked.toSorted(), chats.toSorted(), 'the 12 and the two side coordinators, each once');
+  assert.equal(most, chats.length);
+  assert.deepEqual([members['a-0'].dialog.title, members['a-1'].rateLimited, members['a-2'].liveModel, members['a-2'].liveEffort], ['May I?', true, 'M', 'high']);
+  assert.equal(members['a-11'].live.reason, 'stopped_by_restart');
+  assert.deepEqual(stall?.stopped, ['a-11']);
+  assert.deepEqual(hallView.sideQuests.map((q) => [q.working, q.needs]), [[6, ['a-0']], [5, undefined]], 'not the one that is gone');
 });
