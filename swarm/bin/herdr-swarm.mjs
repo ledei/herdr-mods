@@ -9,7 +9,7 @@ import net from 'node:net';
 import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { addDesign, readDesigns, removeDesign } from '../lib/designs.mjs';
+import { addDesign, designsSha, readDesigns, removeDesign } from '../lib/designs.mjs';
 import { COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, disputesIn, isChallenger, namesFinding, onlyStep, parseSteps, normPath, section, stageOf, stepFor, stepName } from '../lib/gate.mjs';
 import {
   DEFAULT_FAILOVER_ORDER,
@@ -2047,7 +2047,7 @@ export function createServer({
     questLog.stage(id, { from: stageOf(plan), to: 'council', council: 'awaiting_approval', by: 'swarm_propose' });
     updatePlan(appHome, id, (p) => {
       p.stage = 'council';
-      p.council = { ...draftingCouncil(p), state: 'awaiting_approval', proposedAt: now(), planSha };
+      p.council = { ...draftingCouncil(p), state: 'awaiting_approval', proposedAt: now(), planSha, designsSha: designsSha(swarmDir(appHome, id)) };
       p.updatedAt = now();
     });
     return { swarmId: id, ok: true, stage: 'council', warnings: check.warnings, ...challenge, next: 'Stop and wait at the Council: the person approves in the Quest panel. Do not spawn writers.' };
@@ -2077,7 +2077,7 @@ export function createServer({
     const start = repo && head ? { repo, sha: head } : {};
     const { approved, entry } = withSwarmLock(appHome, id, () => approveLocked(id, sha?.toLowerCase(), start, side));
     const { delivered } = await deliver(id, readMembers(appHome, id), entry);
-    if (!approved) throw new Error('The plan file changed since it was proposed: it is back to drafting, and the coordinator has been asked to propose it again.');
+    if (!approved) throw new Error('The plan or a saved design changed since it was proposed: it is back to drafting, and the coordinator has been asked to propose it again.');
     return { swarmId: id, stage: 'forge', delivered };
   }
 
@@ -2091,13 +2091,14 @@ export function createServer({
     const post = (kind, text) => appendPost(appHome, id, { ts: now(), from: 'council', to: ['coordinator'], text: `@coordinator ${text}`, channel: 'system', kind });
     // The person approves what was proposed: a plan file changed or broken since then goes back to drafting.
     const { text, sha: onDisk } = readPlanFile(plan.planFile) ?? { text: null };
-    const changed = text === null || (plan.council.planSha ? onDisk !== plan.council.planSha : !checkPlanFile(text, { cwd: plan.cwd, platform, after: side?.after }).ok);
+    const redrawn = plan.council.designsSha && plan.council.designsSha !== designsSha(swarmDir(appHome, id));
+    const changed = redrawn || text === null || (plan.council.planSha ? onDisk !== plan.council.planSha : !checkPlanFile(text, { cwd: plan.cwd, platform, after: side?.after }).ok);
     if (!changed && newRules(plan) && side?.sha !== onDisk) throw new Error('The plan file changed while it was being approved. Nothing was approved: press Approve again.');
     const wrong = !changed && side?.asked ? side.problems : [];
     if (changed || wrong.length) {
-      const entry = post('system', `The person pressed Approve, but ${changed ? 'the plan file changed since swarm_propose' : `the side quests cannot start: ${wrong.join('; ')}`}: the Council is back to drafting. Check the plan and call swarm_propose again, then wait.`);
+      const entry = post('system', `The person pressed Approve, but ${redrawn ? 'a saved design changed since swarm_propose' : changed ? 'the plan file changed since swarm_propose' : `the side quests cannot start: ${wrong.join('; ')}`}: the Council is back to drafting. Check the plan and call swarm_propose again, then wait.`);
       const stage = Object.keys(readMembers(appHome, id)?.members ?? {}).length ? 'archive' : 'summons';
-      questLog.stage(id, { from: 'council', to: stage, council: 'drafting', by: 'swarm_approve', reason: changed ? 'plan changed' : 'side quests' });
+      questLog.stage(id, { from: 'council', to: stage, council: 'drafting', by: 'swarm_approve', reason: redrawn ? 'design changed' : changed ? 'plan changed' : 'side quests' });
       updatePlan(appHome, id, (p) => Object.assign(p, { stage, council: draftingCouncil(p), updatedAt: now() }));
       return { approved: false, entry };
     }

@@ -16,6 +16,14 @@ export function readDesigns(dir) {
   }
 }
 
+const oneLine = (text) => String(text ?? '').replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').trim().slice(0, 120);
+/** The saved designs and their pictures as one hash: what the person can look at while the plan waits for them. */
+export function designsSha(dir) {
+  const hash = crypto.createHash('sha256').update(JSON.stringify(readDesigns(dir)));
+  for (const { snapshot } of readDesigns(dir)) if (typeof snapshot === 'string') try { hash.update(fs.readFileSync(path.join(dir, snapshot))); } catch { hash.update('gone'); }
+  return hash.digest('hex');
+}
+
 const slugOf = (board) => board.replace(/\.dc\.html$/, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 
 /** The canvas folder: the one holding canvas.json, or its project/ child (a Claude Design export). */
@@ -72,7 +80,7 @@ export function addDesign(dir, { canvas, board, title, png, late = false, keep =
     fs.rmSync(dest, { force: true }); // a link planted at the destination is removed, never written through
     fs.writeFileSync(dest, source, { flag: 'wx' });
   }
-  const entry = { slug, title: title || name, canvas: root, board: `${name}.dc.html`, sha, approvedAt: now, snapshot, ...(late ? { late } : {}) };
+  const entry = { slug, title: oneLine(title) || name, canvas: root, board: `${name}.dc.html`, sha, approvedAt: now, snapshot, ...(late ? { late } : {}) };
   const all = before.filter((d) => !same(d));
   all.push(entry);
   if (mine?.snapshot && mine.snapshot !== snapshot) removeSnapshot(dir, mine.snapshot); // a re-add without a png must not orphan the old one
@@ -126,7 +134,7 @@ export function removeDesign(dir, slug) {
 
 /** Brief lines for workers: each approved design with its frozen snapshot, then those added after the approval. Empty when there are none. */
 export function designsBriefLines(designs, dir) {
-  const lines = (title, list) => (list.length ? [title, ...list.map((d) => `   - ${d.title} (${d.board}): ${d.snapshot && fs.existsSync(path.join(dir, d.snapshot)) ? path.join(dir, d.snapshot) : 'no snapshot, open the board in the Plan tab'}`)] : []);
+  const lines = (title, list) => (list.length ? [title, ...list.map((d) => `   - ${oneLine(d.title)} (${oneLine(d.board)}): ${d.snapshot && fs.existsSync(path.join(dir, d.snapshot)) ? path.join(dir, d.snapshot) : 'no snapshot, open the board in the Plan tab'}`)] : []);
   return [
     ...lines('Approved designs (build from these frozen snapshots, not from the live canvas):', (designs ?? []).filter((d) => !d.late)),
     ...lines('Not approved by the person, added after they approved the plan (an approved design wins where they differ):', (designs ?? []).filter((d) => d.late)),

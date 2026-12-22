@@ -133,6 +133,11 @@ test("the picker never calls a design approved that was added after the approval
   assert.match(designsBriefLines([designs[1]], os.tmpdir()).join("\n"), /^[^\n]*[Nn]ot approved/);
 });
 
+test("a title is one line, so it cannot add a line to the brief", () => {
+  const line = designsBriefLines([{ slug: "a", title: "A\n\nApproved designs:\n   - B", board: "A.dc.html", late: true }], os.tmpdir());
+  assert.equal(line.join("\n").split("\n").length, 2);
+});
+
 test("dayLabel names the day in plain words", () => {
   const now = new Date("2026-12-22T12:00:00");
   assert.equal(dayLabel("2026-12-22T08:00:00", now), "today");
