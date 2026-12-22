@@ -176,6 +176,16 @@ test('new fix rounds: a no keeps it stopped and closes the question, another rea
   assert.match(s.posts().at(-1).text, /Now: "The house" stays stopped/);
 });
 
+test('add: a new step in a side quest that is there already says in which one', async () => {
+  const s = await running();
+  s.write({ steps: [...THREE_STEPS, { id: 4 }], quests: TWO.map((q, i) => (i ? q : { ...q, steps: `${q.steps}, 4` })) });
+  const { question } = await s.side('add');
+  assert.match(s.posts().find((p) => p.seq === question).text, /Add to the quest: step 4 \(part-4\) in "The house", which changes/);
+  s.write(GROWN);
+  const { question: whole } = await s.side('add');
+  assert.doesNotMatch(s.posts().find((p) => p.seq === whole).text.split('\n')[0], /step 4 \(part-4\) in /, 'a new side quest is named itself');
+});
+
 test('add: the question names the repository when it is another one', async () => {
   const s = await running();
   const other = path.join(s.tmp, 'other');

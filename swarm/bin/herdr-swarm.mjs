@@ -3879,10 +3879,11 @@ export function createServer({
           const old = plan.agents?.[name];
           if (!agents[name] || (old && JSON.stringify(old) !== JSON.stringify(agents[name]))) throw new Error(old ? `Nothing was added. @${name} is in the plan they approved as ${old.role}: give the new coordinator another name.` : `Nothing was added. The line of @${name} in "## Agents" is not readable.`);
         }
+        const inOld = (quest) => (news.quests.some((q) => q.id === quest) ? '' : ` in "${lists.quests.find((q) => q.id === quest).name}"`);
         const what = [
           ...news.quests.map((q) => `the side quest "${q.name}"`),
-          ...news.tasks.map((t) => `step ${t.id} (${t.name}), which changes ${t.owns.map(where).join(', ') || 'no files'}`),
-          ...news.cases.map((c) => `the case "${c.text}"${news.quests.some((q) => q.id === c.quest) ? '' : ` in "${lists.quests.find((q) => q.id === c.quest).name}"`}`),
+          ...news.tasks.map((t) => `step ${t.id} (${t.name})${inOld(t.quest)}, which changes ${t.owns.map(where).join(', ') || 'no files'}`),
+          ...news.cases.map((c) => `the case "${c.text}"${inOld(c.quest)}`),
         ].join('; ');
         if (!answer) {
           if (asked?.adds === facts.sha) return { lists: s, question: asked.seq };
