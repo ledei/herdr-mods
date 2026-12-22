@@ -20,6 +20,7 @@ const CHECK_NAMES = Object.values(CHECKS).flatMap((c) => Object.keys(c));
 const rank = (level) => LEVELS.indexOf(level);
 const list = (x) => (Array.isArray(x) ? x : []);
 const isText = (x) => typeof x === 'string' && x.trim() !== '';
+const isNone = (value) => /^none\.?$/i.test(value);
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 /** Agents' text on one line of ours: no line breaks, backticks, hidden characters or secrets, and at most `max` long. */
@@ -41,8 +42,7 @@ function bare(text) {
 // ---- The plan's "## Proof" and "## Eval" sections ----
 
 const FORMAL_FORM = '"- Formal: <one rule>. Tool: TLA+, Alloy or Lean. Why: <reason>. Cost: <extra time or quota>"';
-const TOOLS = { 'tla+': 'TLA+', tla: 'TLA+', alloy: 'Alloy', lean: 'Lean', 'lean 4': 'Lean' };
-const isNone = (value) => /^none\.?$/i.test(value);
+const TOOLS = new Map([['tla+', 'TLA+'], ['tla', 'TLA+'], ['alloy', 'Alloy'], ['lean', 'Lean'], ['lean 4', 'Lean']]);
 const MAX_POINTS = 40;
 const MAX_POINT_CHARS = 500;
 
@@ -71,12 +71,13 @@ function planSections(text) {
   return { ...found, doubled };
 }
 
-/** The areas in a list, and the words that are none of them. */
+/** The areas in a list, and the words that are none of them. "none" says nothing. */
 function readAreas(words) {
   const areas = new Set();
   const unknown = [];
   for (const word of words) {
     const said = String(word).split('(')[0].trim().toLowerCase();
+    if (isNone(said)) continue;
     if (AREAS.includes(said)) areas.add(said);
     else unknown.push(flat(word, 60) || 'nothing');
   }
@@ -87,7 +88,7 @@ function readFormal(value) {
   const [rule, ...rest] = value.split(/\b(tool|why|cost)\s*:/i);
   const part = {};
   for (let i = 0; i < rest.length; i += 2) part[rest[i].toLowerCase()] ??= bare(rest[i + 1]).replace(/[.;,]$/, '');
-  const formal = { rule: flat(bare(rule).replace(/[.;,]$/, '')), tool: TOOLS[part.tool?.toLowerCase()], why: flat(part.why), cost: flat(part.cost) };
+  const formal = { rule: flat(bare(rule).replace(/[.;,]$/, '')), tool: TOOLS.get(part.tool?.toLowerCase()), why: flat(part.why), cost: flat(part.cost) };
   const missing = [!formal.rule && 'the rule', !formal.tool && 'Tool (TLA+, Alloy or Lean)', !formal.why && 'Why', !formal.cost && 'Cost'].filter(Boolean);
   return { formal, missing };
 }
@@ -128,7 +129,6 @@ export function readProofPlan(text) {
       plan.level = LEVELS.find((l) => l.toLowerCase() === said) ?? null;
       if (!plan.level) problems.push(`"${flat(value, 60)}" is no level: write "- Level: " and Quick, Standard, Strict or Formal`);
     } else if (key === 'touches') {
-      if (isNone(value)) continue;
       const { areas, unknown } = readAreas(value.split(/[,;]/));
       plan.touches = [...areas, ...unknown];
       if (unknown.length) problems.push(`"- Touches:" has ${unknown.slice(0, 5).map((u) => `"${u}"`).join(', ')}: use only ${AREAS.join(', ')}, or none`);
@@ -336,16 +336,18 @@ export function readProof(input, { by, logBytes } = {}) {
   const text = (key, max) => (isText(input?.[key]) ? redactSecrets(input[key].trim()).slice(0, max) : undefined);
   if (isText(input?.command) && input.command.trim().length > MAX_COMMAND) throw new Error(`The command is over ${MAX_COMMAND} characters. Put it in a script and give the command that runs it.`);
   if (input?.check != null && !CHECK_NAMES.includes(input.check)) throw new Error(`check "${flat(input.check, 60)}" is none of ${CHECK_NAMES.join(', ')}.`);
+  if (input?.red === true && input.check != null) throw new Error('A red proof is a test that failed before the change. It cannot also be a check: leave check out, or send the run that passed.');
   const proof = {
     what: text('what', 300),
     command: text('command', MAX_COMMAND),
     output: isText(input?.output) ? tail(input.output) : undefined,
     log: text('log', MAX_PATH),
     logBytes,
-    exit: input?.exit,
+    exit: Number.isInteger(input?.exit) ? input.exit : undefined,
     commit: text('commit', 100),
     by: isText(by) ? by.trim() : undefined,
     check: input?.check ?? undefined,
+    rule: text('rule', 300),
     red: input?.red === true ? true : undefined,
   };
   return Object.fromEntries(Object.entries(proof).filter(([, v]) => v !== undefined));
@@ -404,6 +406,9 @@ export function stepVerdict({ result, proofs, ...facts } = {}) {
   if (result !== 'VERIFIED') missing.push(result ? `the result is ${flat(result, 60)}` : 'nobody has tested it');
   if (!greens.length) missing.push('no proof that it works: no command, no output and no commit');
   greens.forEach((p, i) => missing.push(...lacksOf(p, known).map((l) => (greens.length > 1 ? `proof ${i + 1}: ${l}` : l))));
+  if (isCommit(known.head) && reds.some((p) => p.exit !== 0 && isCommit(p.commit) && !staleness(p.commit, known))) {
+    missing.push('a test marked as failing first fails on the final code too: fix it, or run it on the commit before the change');
+  }
   const redLacks = reds.map((p) => lacksOf(p, known));
   const gaps = [];
   if (!reds.length) gaps.push('no test was shown that failed before the change');
@@ -458,6 +463,15 @@ function proofLine(label, p) {
   return `- ${label}: \`${flat(p.command)}\` gave "${flat(last)}" on ${short(p.commit)}${Number.isInteger(p.post) ? ` (#${p.post})` : ''}`;
 }
 
+const sameRule = (a, b) => flat(a).toLowerCase() === flat(b).toLowerCase();
+
+/** The checks a level asks for, its own and those below it; a model is asked for once per approved rule. */
+function checksFor({ level, formal }) {
+  const checks = LEVELS.slice(0, rank(level) + 1).flatMap((l) => Object.entries(CHECKS[l])).map(([check, name]) => ({ check, name }));
+  if (!formal.length) return checks;
+  return checks.flatMap((c) => (c.check === 'model' ? formal.map(({ rule }) => ({ check: 'model', name: `a formal model of "${flat(rule)}"`, rule })) : [c]));
+}
+
 /**
  * The report's part about proof, built only from what was saved, so nothing is called working without a command, its
  * output and a commit: { level, proven, notProven, text }.
@@ -477,17 +491,17 @@ export function evidenceReport({ level = proofLevel(), steps = [], points = [], 
     for (const lack of [...missing, ...gaps]) notProven.push(`- ${label}: ${lack}`);
   }
 
-  for (const checks of LEVELS.slice(0, rank(level.level) + 1).map((l) => CHECKS[l])) {
-    for (const [check, name] of Object.entries(checks)) {
-      const given = list(proofs).filter((p) => p?.check === check).map((p) => ({ p, lacks: lacksOf(p, facts) }));
-      const good = given.filter((g) => !g.lacks.length);
-      proven.push(...good.map(({ p }) => proofLine(`${name[0].toUpperCase()}${name.slice(1)}${p.what ? `, ${flat(p.what)}` : ''}`, p)));
-      const enough = check === 'model' ? Math.max(1, level.formal.length) : 1;
-      if (good.length >= enough) continue;
-      const bad = given.find((g) => g.lacks.length);
-      const why = flat(list(skipped).find((s) => s?.check === check)?.why);
-      notProven.push(`- Not run: ${name}. ${bad ? `Its proof does not count: ${bad.lacks.join('; ')}` : `Why: ${why || 'no reason given'}`}`);
-    }
+  for (const { check, name, rule } of checksFor(level)) {
+    const given = list(proofs).filter((p) => p?.check === check && !p.red && (!rule || sameRule(p.rule, rule)));
+    const lacks = given.map((p) => lacksOf(p, facts));
+    const good = given.filter((p, i) => !lacks[i].length);
+    // A run that fails on the final code is told, also when another run of the same check passed.
+    const failing = given.filter((p) => Number.isInteger(p.exit) && p.exit !== 0 && !staleness(p.commit, facts));
+    proven.push(...good.map((p) => proofLine(`${name[0].toUpperCase()}${name.slice(1)}${p.what ? `, ${flat(p.what)}` : ''}`, p)));
+    notProven.push(...failing.map((p) => `- Failed: ${name}. \`${flat(p.command)}\` ended with exit code ${p.exit} on ${short(p.commit)}`));
+    if (good.length || failing.length) continue;
+    const why = flat(list(skipped).find((s) => s?.check === check)?.why);
+    notProven.push(`- Not run: ${name}. ${given.length ? `Its proof does not count: ${lacks[0].join('; ')}` : `Why: ${why || 'no reason given'}`}`);
   }
 
   const { passed, missing, failed } = judge(points, answers, facts);

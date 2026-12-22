@@ -34,7 +34,7 @@ Each level also does everything above it in this table. The word in brackets is 
 | Quick | up to 40 lines in 3 files, or only documents, and nothing sensitive | the failing test first; the tests nearby (`nearby`); one tester, who also answers the eval; everything again on the final commit (`final`) |
 | Standard | most quests | a fresh reviewer (`review`); edge cases (`edges`); the real app (`app`); breaking the code on purpose to see the tests notice (`break`); a judge of its own for the eval |
 | Strict | anything in **Touches**, sensitive files, or over 800 lines or 25 files | a challenge by several models (`challenge`); a security review (`security`); stress tests with many random cases (`stress`) |
-| Formal | the approved plan names the rule | one model per approved rule (`model`), and nothing else gets a model |
+| Formal | the approved plan names the rule | one model per approved rule (`model`, with the rule's exact words in `rule`), and nothing else gets a model |
 
 If a check does not fit the work, skip it and say why. The report lists it under "Not proven" with your reason.
 
@@ -48,7 +48,7 @@ If a check does not fit the work, skip it and say why. The report lists it under
 - `commit`: the commit it ran on.
 - `what`: in a few words, what it shows.
 
-For a review, `command` is the diff you read (`git diff <base>..<head>`) and `output` is what you found.
+For a review, `command` is the diff you read (`git diff <base>..<head>`) and `output` is what you found. `exit` is 0 only when you found nothing that has to be fixed first, otherwise 1.
 
 **Builder:** write the test first and run it before your change. Send that run with `red: true` and the exit code it failed with. Then send the passing run. Your own passing run never verifies your step.
 

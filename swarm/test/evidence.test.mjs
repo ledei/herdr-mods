@@ -109,6 +109,8 @@ test('level: an area typed wrongly counts as risky', () => {
   assert.match(plan.problems.join('\n'), /savd data.*saved data, sign-in, payments, privacy, same time/s);
   assert.equal(levelOf({ plan, change: change(file('src/a.ts')) }), 'Strict');
   assert.equal(levelOf({ change: { ...change(file('src/a.ts')), touches: 'payments' } }), 'Strict');
+  for (const touches of ['none', ['none'], ['None.'], []]) assert.equal(levelOf({ change: { ...change(file('src/a.ts')), touches } }), 'Quick', JSON.stringify(touches));
+  assert.equal(levelOf({ change: { ...change(file('src/a.ts')), touches: ['none', 'saved data'] } }), 'Strict', 'none beside an area does not take it away');
   assert.deepEqual(planWith('Level: Quick', `Touches: ${AREAS.join(', ')}`).touches, AREAS);
 });
 
@@ -140,6 +142,11 @@ test('formal: asking for the level without a rule, or with a part missing, gives
   assert.match(half.problems.join('\n'), /Tool.*TLA\+, Alloy or Lean/s);
   assert.match(half.problems.join('\n'), /Cost/);
   assert.deepEqual(planWith('Level: Quick', 'Touches: none', 'Formal: none').problems, []);
+  for (const tool of ['constructor', '__proto__', 'toString']) {
+    const plan = planWith('Level: Strict', 'Touches: none', `Formal: a rule. Tool: ${tool}. Why: order. Cost: an hour`);
+    assert.match(plan.problems.join('\n'), /Tool/, tool);
+    assert.equal(levelOf({ plan, approved: true }), 'Strict', tool);
+  }
 });
 
 test('formal: a rule Warden would model makes the work Strict and is told, with the reason', () => {
@@ -246,6 +253,7 @@ test('proof: what is saved is short, has no secrets, and keeps the end of the ou
   assert.ok(!saved.command.includes('hunter2'));
   assert.ok(saved.output.length < 2100 && saved.output.endsWith('12 pass, 0 fail'));
   assert.equal(readProof(proof({ exit: 0 }), { by: 'checker' }).exit, 0);
+  for (const exit of ['0', 'x'.repeat(1e6), {}, 1.5, null]) assert.ok(!('exit' in readProof(proof({ exit }), { by: 'c' })));
   const cutKey = readProof(proof({ output: `-----BEGIN RSA PRIVATE KEY-----\n${'QUJD\n'.repeat(900)}-----END RSA PRIVATE KEY-----\n3 pass` }), { by: 'c' }).output;
   assert.ok(!cutKey.includes('QUJD') && cutKey.endsWith('3 pass'));
   const cutToken = readProof(proof({ output: `Bearer ${'k'.repeat(3000)} 3 pass` }), { by: 'c' }).output;
@@ -279,12 +287,17 @@ test('step: the test that failed first is asked for, and may be the builder\'s o
   assert.deepEqual(stepVerdict({ result: 'VERIFIED', proofs: [red, proof()], ...ctx() }), { verified: true, missing: [], gaps: [] });
   assert.match(stepVerdict({ result: 'VERIFIED', proofs: [proof()], ...ctx() }).gaps.join('\n'), /failed before/);
   assert.match(stepVerdict({ result: 'VERIFIED', proofs: [{ ...red, exit: 0 }, proof()], ...ctx() }).gaps.join('\n'), /did not fail/);
+  for (const c of [{}, { changed: { [OLD]: [] } }]) {
+    const still = stepVerdict({ result: 'VERIFIED', proofs: [{ ...red, commit: c.changed ? OLD : HEAD }, proof()], ...ctx(c) });
+    assert.equal(still.verified, false, 'a test that fails on the final code cannot be called the one that failed first');
+    assert.match(still.missing.join('\n'), /fails on the final/);
+  }
   assert.equal(stepVerdict({ result: 'VERIFIED', proofs: [red], ...ctx() }).verified, false, 'a red test alone proves nothing works');
 });
 
 test('report: the level, a proof for each thing that works, what was not proven, and the missing models', () => {
   const steps = [
-    { id: '1', title: 'core', result: 'VERIFIED', proofs: [proof({ red: true, exit: 1, by: 'engine' }), proof({ post: 12 })], builders: ['engine'] },
+    { id: '1', title: 'core', result: 'VERIFIED', proofs: [proof({ red: true, exit: 1, by: 'engine', commit: OLD }), proof({ post: 12 })], builders: ['engine'] },
     { id: '2', title: 'panel', result: 'VERIFIED', proofs: [], builders: ['house'] },
   ];
   const level = proofLevel({ change: { ...change(file('a.ts')), touches: ['same time'] } });
@@ -311,6 +324,28 @@ test('report: text from agents cannot add lines or headings of its own', () => {
   const got = evidenceReport({ level: proofLevel(), steps: [{ id: '1', title: nasty, result: 'VERIFIED', proofs: [proof({ command: nasty, output: nasty, what: nasty })], builders: ['engine'] }], points: [], answers: [], builders: ['engine'], proofs: [proof({ what: nasty, check: 'nearby' })], head: HEAD, changed: {} });
   assert.deepEqual(got.text.split('\n').filter((l) => /^(## Needs|- press)/.test(l)), []);
   assert.doesNotThrow(() => evidenceReport());
+});
+
+test('report: a check is not done while a run of it fails, and a test meant to fail is no check', () => {
+  const strict = { level: 'Strict', why: [], formal: [], notModelled: [] };
+  const run = (...proofs) => evidenceReport({ level: strict, proofs, ...ctx() });
+  const red = run(proof({ check: 'security', red: true, exit: 1 }));
+  assert.doesNotMatch(red.proven.join('\n'), /security/i);
+  assert.match(red.notProven.join('\n'), /Not run: a security review/);
+  assert.throws(() => readProof(proof({ check: 'security', red: true, exit: 1 }), { by: 'c' }), /red.*check/);
+  const both = run(proof({ check: 'stress', command: 'node stress.mjs' }), proof({ check: 'stress', command: 'node stress.mjs 9', exit: 1 }));
+  assert.match(both.notProven.join('\n'), /Failed: stress tests.*node stress\.mjs 9.*exit code 1/);
+  assert.doesNotMatch(run(proof({ check: 'stress' }), proof({ check: 'stress', exit: 1, commit: OLD })).notProven.join('\n'), /stress/, 'one that failed on older code was fixed since');
+});
+
+test('report: each approved rule needs its own model', () => {
+  const rule = (name) => ({ rule: name, tool: 'TLA+', why: 'order', cost: 'an hour' });
+  const level = { level: 'Formal', why: [], formal: [rule('no approval is lost'), rule('a pause holds')], notModelled: [] };
+  const model = (name) => readProof(proof({ check: 'model', rule: name }), { by: 'checker' });
+  const open = (...names) => evidenceReport({ level, proofs: names.map(model), ...ctx() }).notProven.filter((l) => /formal model/.test(l)).join('\n');
+  assert.match(open('no approval is lost', 'No approval is lost'), /^- Not run: a formal model of "a pause holds"[^\n]*$/);
+  assert.match(open('something else', undefined), /no approval is lost.*a pause holds/s);
+  assert.equal(open('no approval is lost', ' A pause  holds'), '');
 });
 
 test('levels: each asks for all the one below does, and more', () => {
