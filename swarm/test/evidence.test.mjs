@@ -671,7 +671,7 @@ test('quest: a step that changed no files built nothing, whoever owns it, and th
   await s.verify(s.git('rev-parse', 'HEAD'));
   await assert.rejects(s.call('swarm_report', { text: 'x' }), (e) => /runs at Quick/.test(e.message) && !/nearby/.test(e.message));
   const report = await s.report();
-  assert.match(report, /Level: Quick[^]*Not proven:[^]*Step 1 \(core\): it changed no files/);
+  assert.match(report, /Level: Quick[^]*Not proven:[^]*Step 1 \(core\): it changed no files that git can see/);
   assert.doesNotMatch(report, /failed before the change|the tests nearby/, 'nobody has to make those up');
   // Beside a step that did build, and where git cannot see the files of a step.
   const two = await quest({ text: text.replace('## Done when', '### Step 2: panel\n- owner: ui\n- owns: src/panel/\n- done: x\n\n## Done when').replace('- check (', '- ui (builder): claude opus high, because it builds\n- check (') }).approve();
@@ -693,45 +693,116 @@ async function above(owns) {
   return { s, app };
 }
 
-for (const owns of ['app/db/', 'app/', './']) test(`quest: in a folder above the repositories, what changed in one is read when a step owns ${owns}`, async () => {
-  const { s, app } = await above(owns);
-  await s.verify(app.commit({ 'db/1.sql': 'drop table users;\n' }));
-  const text = await s.report();
-  assert.match(text, /Level: Strict[^\n]*db\/1\.sql/);
-  assert.ok(/Changes read for the level: (.*)/.exec(text)[1].includes(app.dir), text);
-});
+const YES = { proofs: [PASS], touches: ['none'], answers: [{ n: 1, answer: 'yes', seen: 'I opened the list' }] };
 
-test('quest: a repository in a folder without git that git cannot read is Strict, and one that did not change is not', async () => {
-  const { s, app } = await above('./');
-  const other = otherRepo(s, 'repo/deep/down/other');
-  await s.verify(app.head());
-  assert.match(await s.report(), /Level: Standard. Why: the list of changed files is empty[^]*Changes read for the level: none/, 'nobody can say that nothing changed there, and an untouched neighbour is not listed');
+for (const owns of ['app/db/', 'app/']) test(`quest: in a folder above the repositories, the ones the plan names are read, tested and no others (${owns})`, async () => {
+  const { s, app } = await above(owns);
+  const other = otherRepo(s, 'repo/other');
+  await s.add('judge', JUDGE);
+  await s.add('core-dev');
+  const pass = async (c) => { await s.verify(c); await s.post('judge', `VERIFIED ${c} whole quest`, YES); return s.call('swarm_report', { text: 'x' }).then(() => s.posts().at(-1).text); };
+  let text = await pass(app.commit({ 'db/a.txt': 'x\n' }));
+  assert.match(text, /Level: Quick/);
   await s.srv.personPost(s.id, 'go on');
   other.commit({ 'db/1.sql': 'drop table users;\n' });
-  fs.rmSync(path.join(other.dir, '.git/HEAD'));
-  const text = await s.report();
-  assert.match(text, /Level: Strict[^\n]*could not be read/);
-  assert.match(text, /Not found or not readable[^\n]*deep\/down\/other/);
-  const t = await above('app/db/');
-  await t.s.verify(t.app.head());
-  fs.rmSync(path.join(t.app.dir, '.git/HEAD'));
-  await assert.rejects(t.s.report(), /git did not answer/);
-  assert.match(await t.s.report(), /Level: Strict[^\n]*could not be read/, 'a repository around the files that git cannot open is not "no git"');
+  text = await s.call('swarm_report', { text: 'x' }).then(() => s.posts().at(-1).text);
+  assert.match(text, /Level: Quick/, 'somebody else works there');
+  assert.equal(/Changes read for the level: (.*)/.exec(text)[1].includes(other.dir), false);
+  assert.match(text, /A change in any other repository is not seen/);
+  await s.srv.personPost(s.id, 'go on');
+  const late = app.commit({ 'db/1.sql': 'drop table users;\n' });
+  await assert.rejects(s.report(), /step 1 \(core\)[^\n]*older code: db\/1\.sql changed since/);
+  await s.verify(late);
+  text = await s.report();
+  assert.match(text, /Level: Strict[^\n]*db\/1\.sql/);
+  assert.match(needsYou(text), /finish line was not checked on the final code[^]*Skipped: everything again/, 'the whole and the judge are held against the same repository');
 });
 
-test('quest: a builder in a folder above the repositories may have changed any of them, so one the plan does not name is read when it changed', async () => {
-  const { s, app } = await above('app/db/');
-  const [touched, untouched] = ['touched', 'untouched'].map((name) => otherRepo(s, `repo/${name}`));
-  await s.add('core-dev');
-  await s.verify(app.commit({ 'db/a.txt': 'x\n' }));
-  assert.match(await s.report(), /Level: Quick/);
-  await s.srv.personPost(s.id, 'go on');
-  touched.commit({ 'db/1.sql': 'drop table users;\n' });
+test('quest: a plan that owns a folder above the repositories says which, and one without any passes as a folder without git', async () => {
+  const s = quest({ text: QUEST.replace('src/core/', './') });
+  fs.rmSync(path.join(s.cwd, '.git'), { recursive: true });
+  for (const name of ['app', 'other', 'group/deep']) otherRepo(s, `repo/${name}`);
+  await s.start();
+  assert.match(await s.failures(), /Step 1 \(core\) owns \.\/, a folder without git with repositories in it: say which one: app\/, other\/$/m);
+  s.write(QUEST.replace('src/core/', 'app/, group/'));
+  assert.match(await s.failures(), /owns group\/[^\n]*say which one: group\/deep\//);
+  for (const owns of ['app/', 'app/db/, notes/', 'not/there/yet/']) { s.write(QUEST.replace('src/core/', owns)); assert.equal(await s.failures(), '', owns); }
+  // Two levels down is not looked for, so the report claims nothing about it.
+  fs.rmSync(path.join(s.cwd, 'app'), { recursive: true });
+  fs.rmSync(path.join(s.cwd, 'other'), { recursive: true });
+  s.write(QUEST.replace('src/core/', './'));
+  assert.equal(await s.failures(), '');
+  await s.srv.approve(s.id);
+  await s.add('check');
+  await s.post('check', 'VERIFIED step 1', { proofs: [PASS], touches: ['none'] });
   const text = await s.report();
-  assert.match(text, /Level: Strict[^\n]*db\/1\.sql/);
-  const read = /Changes read for the level: (.*)/.exec(text)[1];
-  assert.deepEqual([app, touched, untouched].map((r) => read.includes(`${r.dir} `)), [true, true, false], read);
+  assert.match(needsYou(text), /no repository was found for these files, so this result was not checked/);
+  assert.doesNotMatch(text, /has no git|is no git|lie in a git/);
+  const inside = await quest({ text: QUEST.replace('src/core/', './') }).start();
+  otherRepo(inside, 'repo/vendor');
+  assert.equal(await inside.failures(), '', 'a folder with git is the repository');
 });
+
+test('quest: a commit a builder made in a repository the plan does not name is told as not tested, and asks for nothing more', async () => {
+  const s = quest();
+  const other = otherRepo(s);
+  await s.approve();
+  await s.add('check');
+  await s.add('core-dev');
+  const base = other.head();
+  updateMembers(s.appHome, s.id, (m) => { m.members['core-two'] = { ...m.members['core-dev'], name: 'core-two', terminal: 't99', workspace: 'worktree', repoRoot: other.dir, worktreePath: other.dir, branch: 'main', baseSha: base }; });
+  await s.verify(s.commit({ 'src/core/a.js': '1' }));
+  assert.doesNotMatch(await s.report(), /Not tested/, 'nothing was committed there');
+  await s.srv.personPost(s.id, 'go on');
+  const c = other.commit({ 'db/1.sql': 'drop table users;\n' });
+  await assert.rejects(s.verify(c, {}, 'whole quest'), /Test it there and name a commit of that one/, 'nor does a test there count');
+  const line = (text) => needsYou(text).split('\n').filter((l) => l.includes('Not tested'));
+  let text = await s.report();
+  assert.deepEqual(line(text), [`- Not tested: @core-two has commit ${c.slice(0, 7)} in ${other.dir}, a repository the plan does not name.`]);
+  assert.match(text, /Level: Quick/);
+  // The same from a post.
+  await s.srv.personPost(s.id, 'go on');
+  updateMembers(s.appHome, s.id, (m) => { m.members['core-two'].baseSha = c; });
+  await s.post('core-dev', 'I also changed the other one', { proofs: [{ ...PASS, commit: c }] });
+  assert.match(line(await s.report()).join(), new RegExp(`@core-dev has commit ${c.slice(0, 7)} in ${other.dir}`));
+});
+
+test('quest: git that is silent about the folder the quest runs in is told, also when the steps own files elsewhere', async () => {
+  const s = quest({ text: QUEST.replace('src/core/', '../other/db/') });
+  const other = otherRepo(s);
+  await s.approve();
+  await s.add('check');
+  await s.verify(other.commit({ 'db/a.txt': '1' }));
+  s.gitFails = (args) => args[1] === s.cwd;
+  await assert.rejects(s.report(), /git did not answer/);
+  assert.match(await s.report(), /Level: Strict[^\n]*could not be read/);
+});
+
+test('quest: two commits in one post are one line for the step, each run and each point', async () => {
+  const { s, both } = await twoRepos();
+  const text = both.text;
+  const works = text.slice(text.indexOf('Works, with its proof:'), text.indexOf('Not proven:')).split('\n');
+  for (const [name, start] of [['step', '- Step 1'], ['run', '- Everything again'], ['point', '- Point 1']]) {
+    const mine = works.filter((l) => l.startsWith(start));
+    assert.equal(mine.length, 1, `${name}: ${works.join('\n')}`);
+    for (const c of both.commits) assert.ok(mine[0].includes(c.slice(0, 7)), mine[0]);
+  }
+  assert.ok(s);
+});
+
+/** One post by each for both repositories. */
+async function twoRepos() {
+  const s = quest({ text: QUEST.replace('src/core/', 'src/core/, ../other/db/') });
+  const other = otherRepo(s);
+  await s.approve();
+  await s.add('check');
+  await s.add('judge', JUDGE);
+  const commits = [s.commit({ 'src/core/a.js': '1' }), other.commit({ 'db/a.txt': '1' })];
+  await s.post('check', `VERIFIED ${commits.join(', ')} step 1`, { proofs: [PASS], touches: ['none'] });
+  await s.post('judge', `VERIFIED ${commits.join(', ')} whole quest`, YES);
+  await s.call('swarm_report', { text: 'x' });
+  return { s, both: { commits, text: s.posts().at(-1).text } };
+}
 
 test('quest: "approved under the old rules" stands only in the report of a quest the person approved', async () => {
   const s = quest();
@@ -750,6 +821,7 @@ test('quest: a step whose files git cannot see is not taken for one that changed
   const text = await s.report();
   assert.match(text, /Level: Standard. Why: the list of changed files is empty/);
   assert.ok(/Changes read for the level: (.*)/.exec(text)[1].includes(app.dir), 'the plan names it, so the report does too');
+  assert.doesNotMatch(text, /changed no files/, 'nobody can see that');
 });
 
 test('quest: a report sent before anything is built raises no level', async () => {
@@ -769,9 +841,9 @@ test('quest: a report sent before anything is built raises no level', async () =
 test('level: which calls and files are about saved data', () => {
   const file = (path, ...lines) => ({ path, adds: lines.length, dels: 0, diff: `diff --git a/${path} b/${path}\n@@ -0,0 +1,9 @@\n${lines.map((l) => `+${l}`).join('\n')}\n` });
   const levelOf = (...files) => proofLevel({ plan: { level: 'Quick', touches: [] }, approved: true, change: { files, touches: [], gated: [] } }).level;
-  for (const line of ['await this.userRepository.delete(id);', 'orderRepository.update(x)', 'repo.delete(1)', 'dbClient.update(x)', 'prisma.user.update(x)', "client.from('users').update(x)"]) assert.equal(levelOf(file('src/a.ts', line)), 'Strict', line);
-  for (const line of ['client.update(x)', 'await client.messages.update(x)', 'httpClient.update(x)', 'apiClient.delete(x)', 'queryClient.update(x)', 'report.update(x)']) assert.equal(levelOf(file('src/a.ts', line)), 'Quick', line);
-  for (const from of ["import { Client } from 'pg';", "const { MongoClient } = require('mongodb');", "import { PrismaClient } from '@prisma/client';"]) assert.equal(levelOf(file('src/a.ts', from, 'await client.users.update(x);')), 'Strict', from);
+  for (const line of ['await this.userRepository.delete(id);', 'orderRepository.update(x)', 'repo.delete(1)', 'dbClient.update(x)', 'prisma.user.update(x)', "client.from('users').update(x)", 'await client.user.updateMany(x)', 'client.db(a).collection(b).updateOne(x)', 'client.updateOne(x)', 'users.updateMany(x)', 'users.deleteMany(x)']) assert.equal(levelOf(file('src/a.ts', line)), 'Strict', line);
+  for (const line of ['client.update(x)', 'httpClient.update(x)', 'apiClient.delete(x)', 'queryClient.update(x)', 'report.update(x)']) assert.equal(levelOf(file('src/a.ts', line)), 'Quick', line);
+  for (const from of ["import { Client } from 'pg';", "const { MongoClient } = require('mongodb');", "import { PrismaClient } from '@prisma/client';"]) assert.equal(levelOf(file('src/a.ts', from, 'await client.update(x);')), 'Strict', from);
   for (const name of ['.env.example', 'app/.env.sample', '.env.local.template']) assert.equal(levelOf(file(name, 'PORT=1')), 'Quick', name);
   for (const name of ['.env', 'app/.env.local', '.env.production', '.env.example.local']) assert.equal(levelOf(file(name, 'PORT=1')), 'Strict', name);
 });
@@ -983,7 +1055,7 @@ test('quest: without git, and with a stopped quest, the report still goes out an
   await s.post('check', 'the tests nearby', { kind: 'review', proofs: [{ ...PASS, check: 'nearby' }] });
   await s.verify('1234567');
   const text = await s.report({ skipped: SKIPPED.filter((x) => x.check !== 'nearby') });
-  assert.match(text, /Level: Standard[^]*Step 1 \(core\): `npm test` gave "5 pass, 0 fail"[^]*The tests nearby, the suite: `npm test` gave "5 pass, 0 fail" on no commit[^]*Not proven:[^]*no git/);
+  assert.match(text, /Level: Standard[^]*Step 1 \(core\): `npm test` gave "5 pass, 0 fail"[^]*The tests nearby, the suite: `npm test` gave "5 pass, 0 fail" on no commit[^]*Not proven:[^]*No commit: no repository was found/);
   const t = await quest().approve();
   await t.call('swarm_decide', { kind: 'stopped', step: 'whole', why: 'the idea does not work', what: 'a new plan' });
   await t.call('swarm_report', { text: 'x' });
@@ -1000,7 +1072,7 @@ test('quest: git that does not answer is not the same as a folder without git', 
   const text = await s.report();
   assert.match(needsYou(text), /^## Needs you\n- Git did not answer, also at the second try\./);
   assert.match(text, /- final commit: not known, git did not answer\n/);
-  assert.doesNotMatch(text, /this folder has no git|Works, with its proof:\n- Step/);
+  assert.doesNotMatch(text, /no repository was found|Works, with its proof:\n- Step/);
 });
 
 const needsYou = (text) => text.slice(0, text.indexOf('\n\n## Finish line'));
