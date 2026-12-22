@@ -133,24 +133,25 @@ function resultOf(posts, id, owners, { gone = () => false, older = () => false }
   return { last, against: noes.findLast((p) => !gone(p)), left: noes.filter(gone) };
 }
 
-/** Pairs [a, b] of commits where a passed and b failed the same thing, so that somebody has to ask git which came first. */
+/** Pairs [a, b] of commits where a passed and b failed the same thing, so that somebody has to ask git which came first. `repo` is null when git never showed one of them. */
 export function commitsToOrder(posts) {
   const results = posts.filter((p) => p.verdict?.commit);
   return results.filter((p) => p.verdict.result === 'VERIFIED').flatMap((a) => results
-    .filter((b) => b.verdict.result === 'NOT VERIFIED' && b.verdict.step === a.verdict.step && (b.verdict.repo === a.verdict.repo || !b.verdict.repo) && b.verdict.commit !== a.verdict.commit)
-    .map((b) => ({ repo: b.verdict.repo, a: a.verdict.commit, b: b.verdict.commit })));
+    .filter((b) => b.verdict.result === 'NOT VERIFIED' && b.verdict.step === a.verdict.step && (b.verdict.repo === a.verdict.repo || !b.verdict.repo || !a.verdict.repo) && b.verdict.commit !== a.verdict.commit)
+    .map((b) => ({ repo: a.verdict.repo && b.verdict.repo, a: a.verdict.commit, b: b.verdict.commit })));
 }
 
-/** The posts that can speak about a repository, null for no repository: those about it, and those whose commit git never showed. */
-const about = (posts, repo) => posts.filter((p) => !p.verdict?.repo || p.verdict.repo === repo);
+/** The posts that can speak about a repository, null for no repository: those about it, and those whose commit git never showed, unless it can only be in another one. */
+const about = (posts, repo) => posts.filter(({ verdict: v }) => (v?.repo ? v.repo === repo : !v?.unsure || v.unsure.includes(repo)));
 
 /**
  * The repositories a step needs a result in, [null] when its paths lie in none. Those are where its paths lead now, and
  * each other one where a tester said no or whose result cannot be held against anything any more: neither goes away with a path.
  */
 function reposToPass(step, posts, { repos, silent }) {
+  const unsure = silent(step.id);
   const homes = repos(step.id);
-  const others = posts.filter(({ from, verdict: v }) => v?.step === step.id && v.repo && !homes.includes(v.repo) && !step.owners.includes(from) && (silent || v.gone || v.result === 'NOT VERIFIED')).map((p) => p.verdict.repo);
+  const others = posts.filter(({ from, verdict: v }) => v?.step === step.id && v.repo && !homes.includes(v.repo) && !step.owners.includes(from) && (unsure || v.gone || v.result === 'NOT VERIFIED')).map((p) => p.verdict.repo);
   const all = [...new Set([...homes, ...others])];
   return all.length ? all : [null];
 }
@@ -178,7 +179,9 @@ export function resultsToCompare(building, posts, facts) {
  * `needs` is what the person has to know first. `facts` has what resultOf asks for, and `loose(post)`: the files that no
  * step owns and that changed after that result, null when git cannot compare; `lineSince`: the post that changed the
  * finish line, if one did; `repos(id)` and `bare(id)`: the repositories of a step or "whole", and its paths that lie in
- * none; `here`: the repository of the quest's folder; `silent`: git does not answer and the report goes out all the same.
+ * none; `here`: the repository of the quest's folder. When git does not answer and the report goes out all the same,
+ * `silent(id)` is true for a step with such a path and `quiet(repo)` for such a repository; `unsure` on a verdict lists
+ * the repositories that did not say whether they have its commit. Only what git left open there is let through.
  */
 export function reportResults(building, posts, stops, changed, facts) {
   const failures = [];
@@ -190,15 +193,15 @@ export function reportResults(building, posts, stops, changed, facts) {
   const loose = (post) => (post.verdict.repo ? facts.loose(post) ?? null : []);
   const some = (files) => `${files.slice(0, 5).join(', ')}${files.length > 5 ? ` and ${files.length - 5} more` : ''}`;
   const stopFor = (id, seq) => stops.findLast((d) => (d.step === id || d.step === 'whole') && d.seq > seq);
-  const why = ({ last, against }, step) => {
-    const { repo, gone } = last.verdict;
+  const why = ({ last, against }, step, unit = null) => {
+    const { repo, gone, unsure } = last.verdict;
     if (against) return `${at(against)}, which is no pass. It stays until @${against.from} passes it, a newer commit is passed, or @${against.from} has left the quest and another tester passes it`;
     if (last.verdict.result !== 'VERIFIED') return `${at(last)}, which is no pass`;
-    if (!repo) return !facts.silent && facts.repos(last.verdict.step).length ? `${at(last)}, but git never checked that commit` : null;
+    if (!repo) return !unsure?.includes(unit) && (unit || facts.repos(last.verdict.step).length) ? `${at(last)}, but git never checked that commit` : null;
     if (gone) return `${at(last)}, but ${repo} was moved or deleted, or has lost that commit. Moved? Add its new path to the step's owns in the plan file`;
     const files = changed(last, step);
-    if (files === undefined) throw new Error(`A new test result (#${last.seq}) came in while the report was being made: read it, then report again.`);
-    if (files === null) return facts.silent ? null : `${at(last)}, but git cannot compare that commit with the final one`;
+    if (files === undefined && !facts.quiet(repo)) throw new Error(`A new test result (#${last.seq}) came in while the report was being made: read it, then report again.`);
+    if (!files) return facts.quiet(repo) ? null : `${at(last)}, but git cannot compare that commit with the final one`;
     return files.length ? `${at(last)}, but that is older code: ${some(files)} changed since` : null;
   };
   const both = ({ left }) => left.map((p) => `. @${p.from} said ${p.verdict.result}${p.verdict.commit ? ` at ${p.verdict.commit.slice(0, 7)}` : ''} (#${p.seq}) and has left the quest`).join('');
@@ -209,26 +212,26 @@ export function reportResults(building, posts, stops, changed, facts) {
   const passIn = (repo) => passes.find((p) => p.verdict.repo === repo);
 
   const strays = new Map(); // repository -> files that no step owns, changed since a step was tested; null among them: git cannot say
-  const noRepo = ({ commit }) => (facts.silent ? ', and git did not answer' : commit ? ', but git did not check that commit: this folder has no git' : ', no commit: this folder has no git');
+  const noRepo = ({ commit, unsure }) => (unsure ? ', and git did not answer' : commit ? ', but git did not check that commit: this folder has no git' : ', no commit: this folder has no git');
   for (const step of building) {
     const units = reposToPass(step, posts, facts);
     const results = units.map((unit) => {
       const label = `step ${step.id} (${step.name})${unit && (units.length > 1 || unit !== facts.here) ? ` in ${unit}` : ''}`;
       const own = resultOf(about(posts, unit), step.id, step.owners, facts);
-      const problem = own.last ? why(own, step) : 'no result by a tester';
+      const problem = own.last ? why(own, step, unit) : 'no result by a tester';
       // One tester of everything covers a step that passed on its own before, never one that nobody tested or that failed.
       const mayCover = own.last && !own.against && own.last.verdict.result === 'VERIFIED';
       const cover = mayCover ? passIn(own.last.verdict.repo) : null;
-      const covered = problem && cover && cover.seq > own.last.seq && !why({ last: cover }, step);
+      const covered = problem && cover && cover.seq > own.last.seq && !why({ last: cover }, step, unit);
       const stop = stopFor(step.id, own.last?.seq ?? 0);
       if (!problem || covered) {
         const by = covered ? cover : own.last;
-        const { repo, commit } = own.last.verdict;
+        const { repo, commit, unsure } = own.last.verdict;
         if (repo) strays.set(repo, new Set([...(strays.get(repo) ?? []), ...(loose(own.last) ?? [null])]));
         // Never as if the step itself was tested at the later commit.
         if (covered) lines.push(`- ${label}: ${problem}. The whole quest was tested later, at ${by.verdict.commit?.slice(0, 7) ?? 'no commit'} by @${by.from} (#${by.seq})${both(own)}`);
         else lines.push(`- ${label}: ${at(by)}${repo ? '' : noRepo(by.verdict)}${both(own)}`);
-        if (!repo && commit && !facts.silent) unseen.push(`- Git did not check ${commit.slice(0, 7)}, the commit @${own.last.from} tested for step ${step.id}: none of its files lie in a git repository, so nobody can see whether they changed since.`);
+        if (!repo && commit && !unsure) unseen.push(`- Git did not check ${commit.slice(0, 7)}, the commit @${own.last.from} tested for step ${step.id}: none of its files lie in a git repository, so nobody can see whether they changed since.`);
         return by;
       }
       if (stop) lines.push(`- ${label}: stopped (#${stop.seq}). ${problem}`);
@@ -249,11 +252,11 @@ export function reportResults(building, posts, stops, changed, facts) {
     const strayed = (last) => {
       const since = loose(last);
       if (since?.length) return `${at(last)}, but that is older code: ${some(since)} changed since`;
-      return since || facts.silent ? null : `${at(last)}, but git cannot compare that commit with the final one`;
+      return since || facts.quiet(last.verdict.repo) ? null : `${at(last)}, but git cannot compare that commit with the final one`;
     };
     const wholeFor = (step) => reposToPass(step, posts, facts).filter(Boolean).map((repo) => {
       const last = repo === whole.last.verdict.repo ? whole.last : passIn(repo);
-      return last ? why({ last }, step) ?? strayed(last) : facts.silent ? null : `${at(whole.last)}, but nobody tested it at a commit of ${repo}`;
+      return last ? why({ last }, step) ?? strayed(last) : `${at(whole.last)}, but nobody tested it at a commit of ${repo}`;
     }).find(Boolean);
     const problem = no ? why(no) : building.map(wholeFor).find(Boolean) ?? strayed(whole.last);
     if (no && !wholeStop) failures.push(`- whole quest: ${problem}`);
@@ -265,7 +268,7 @@ export function reportResults(building, posts, stops, changed, facts) {
     const since = passIn(repo) ? loose(passIn(repo)) : null;
     // Whatever changed before the whole quest passed was tested with it.
     const left = since ? [...files].filter((f) => (f === null ? since.length : since.includes(f))) : [...files];
-    if (!left.length || (facts.silent && left.every((f) => f === null))) continue;
+    if (!left.length || (facts.quiet(repo) && left.every((f) => f === null))) continue;
     const line = left.includes(null) ? `- git cannot say which files that no step owns changed in ${repo} after the steps were tested`
       : `- ${some(left)} changed after the steps were tested${strays.size > 1 ? ` (in ${repo})` : ''}, and no step owns ${left.length > 1 ? 'them' : 'it'}`;
     if (wholeStop) lines.push(line);

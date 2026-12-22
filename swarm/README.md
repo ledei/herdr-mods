@@ -46,7 +46,7 @@ This installs:
 |---|---|---|---|
 | Finish line | `finishLine.text`, frozen at approval from "## Done when" | `swarm_propose` (missing), `swarm_plan` and `swarm_report` (changed). `swarm_decide` with `finish_line` and the person's own "#N yes" changes it | `lib/pipeline.mjs` |
 | Decisions | board posts of kind `decision` with a `decision` object (`made`, `ask`, `answered`, `stopped`) | `swarm_decide`; `swarm_report` lists them all; `swarm_read` returns them as `decisions` | `lib/decisions.mjs` |
-| Test results | `verdict: {result, commit, step, repo}` on a tester's post; `building` (steps, frozen at approval) | `swarm_post` (form, commit known to git), `swarm_report` (every building step VERIFIED, its files unchanged up to the final commit, or stopped; files no step owns unchanged since a VERIFIED of the whole; nothing uncommitted or on a newer branch) | `lib/verdicts.mjs` |
+| Test results | `verdict: {result, commit, step, repo}` on a tester's post; `building` (steps, frozen at approval) | `swarm_post` (form, commit known to git in a repository of that step), `swarm_report` (every building step VERIFIED in each repository its files lie in, those unchanged up to the final commit there, or stopped; files no step owns unchanged since a VERIFIED of the whole; nothing uncommitted or on a newer branch) | `lib/verdicts.mjs`, `lib/repos.mjs` |
 | Proof and eval | `proof` (what "## Proof" and "## Eval" say) and `proofLevel`, frozen at approval, the level only ever raised (`proofRise` says from what and why); `evidence: {step, proofs, touches, gated, answers}` on a post | `swarm_propose` (form, level too low), `swarm_plan` and `swarm_report` (points changed), `swarm_post` (a VERIFIED needs command, output, exit 0, commit and `touches`; a model only for an approved rule; from the sender's own terminal), `swarm_report` (a check of the level, or a judge's point, with neither proof nor reason) | `lib/evidence.mjs` |
 | Approved designs | `designs.json` | `swarm_propose` | `lib/pipeline.mjs` |
 | Small job | `smallJob: true` (`false` once taken back) | `swarm_plan`, `swarm_add` (one researcher), `swarm_propose` (one building step) | `lib/pipeline.mjs` |
@@ -59,7 +59,10 @@ This installs:
 - What was approved is kept a second time in `approved.json`: `rules` and `smallJob` from the start, and every field `frozenAtApproval` returns (named in `approvedFields`). `updatePlan` writes both files. When an older session saved `plan.json` without them, `readPlan` puts them back and says so in `putBack`, which the panel gets and the report prints.
 - The effort levels in `lib/agents.mjs` are copied from `herdr-chat/host/providers`; a test fails when they differ.
 - Quota numbers older than an hour, failed or missing are "not shown" and stop nothing.
-- In a folder without git a test result needs no commit, and the report says "no commit: this folder has no git". Git that does not answer is not the same: then nothing is saved or reported until it does.
+- A step is tested in the repositories its `owns` lead to, wherever the quest itself runs (`readRepos`): links and `..` followed, a worktree counted as its repository. A whole-quest result may also name a commit of a repository the workers' worktrees are of.
+- Only a step whose paths lie in no repository needs no commit, and only then the report says "this folder has no git". A commit git did not show is kept as the tester wrote it, with `repo: null`, and looked up again at the report.
+- Git that does not answer is not "no git": the report is refused once, and goes out at the second try with that as the first line under "Needs you".
+- A quest approved by an engine that saved no `building` is reported without these checks, and the report says so.
 - Like the approval gate, this stops mistakes. It does not stop an agent that edits the files itself or hides which terminal it runs in.
 
 ## Saving: one lock per quest

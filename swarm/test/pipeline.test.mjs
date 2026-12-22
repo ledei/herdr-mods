@@ -40,7 +40,7 @@ function setup({ git = false, chat = {} } = {}) {
     if (file === 'agy' && args[0] === 'models') return s.agyModels ? ok(s.agyModels) : { code: 1, stdout: '', stderr: '' };
     if (file === 'memory_pressure') return ok('System-wide memory free percentage: 65%\n');
     if (file === 'git') {
-      if (s.gitDown?.(args.slice(2))) return { code: 124, stdout: '', stderr: '' }; // the time limit
+      if (s.gitDown?.(args.slice(2), args[1])) return { code: 124, stdout: '', stderr: '' }; // the time limit
       if (!git) return { code: 128, stdout: '', stderr: 'not a git repository' };
       try { return ok(execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })); } catch (e) {
         if (opts.allowFail) return { code: e.status, stdout: String(e.stdout), stderr: String(e.stderr) };
@@ -1398,6 +1398,51 @@ test('report: a quest the older engine approved goes out, and says that no test 
   fs.rmSync(path.join(old.appHome, 'data/herdr-swarm', old.id, 'approved.json'), { force: true });
   await old.call('swarm_report', { text: 'Built.' });
   assert.match(old.posts().at(-1).text, /approved under the old rules/);
+});
+
+test('repositories: a result without a commit is no pass for a repository that is gone, nor while git was silent an answer to a "no"', async () => {
+  const { s, b, report, say } = await owning('../other/lib/', (s) => { repo(s).commit({ x: '1' }); return { b: beside(s, 'other') }; });
+  await say(`VERIFIED ${b.first} step 1`);
+  fs.renameSync(b.cwd, path.join(s.tmp, 'away'));
+  await say('VERIFIED step 1');
+  await assert.rejects(report(STRICT), /step 1 \(core\) in .*other: VERIFIED by @check .*git never checked that commit/);
+  fs.renameSync(path.join(s.tmp, 'away'), b.cwd);
+  await say(`NOT VERIFIED ${b.first} step 1: it hangs`);
+  await s.check('check-two');
+  s.gitDown = () => true;
+  await s.post('check-two', 'VERIFIED abcdef1234 step 1');
+  for (let i = 0; i < 2; i++) await assert.rejects(report(STRICT), i ? /NOT VERIFIED at .*@check / : /git did not answer/);
+});
+
+test('repositories: git that is silent in one excuses nothing in another', async () => {
+  const { s, a, b, report, say } = await owning('src/core/, ../other/lib/', (s) => ({ a: repo(s), b: beside(s, 'other') }));
+  const c = a.commit({ 'src/core/a.js': '1' });
+  s.gitDown = () => true;
+  await say('VERIFIED abcdef1234 step 1');
+  s.gitDown = (args, dir) => dir === b.cwd;
+  await assert.rejects(report(STRICT), /git did not answer/);
+  await assert.rejects(report(STRICT), (e) => e.message.includes(`step 1 (core) in ${s.cwd}: no result by a tester`) && !e.message.includes(`(core) in ${b.cwd}:`));
+  s.gitDown = null;
+  await say(`VERIFIED ${c} step 1`);
+  await say(`VERIFIED ${b.first} step 1`);
+  s.gitDown = (args, dir) => dir === b.cwd && args[0] === 'status';
+  await assert.rejects(report(STRICT), /git did not say whether there are uncommitted changes.*other/);
+  s.gitDown = (args, dir) => dir === b.cwd;
+  await assert.rejects(report(STRICT), /git did not answer/);
+  assert.match(await report(STRICT), /^## Needs you\n- Git did not answer/);
+});
+
+test('repositories: newer work is looked for with the paths of every checkout', async () => {
+  const { s, w, report, say, b } = await owning('../other/lib/, ../tree/docs/', (s) => {
+    repo(s).commit({ x: '1' });
+    const b = beside(s, 'other', { 'lib/b.js': '1', 'docs/d.md': '1' });
+    b.git('worktree', 'add', '-q', '-b', 'work', path.join(s.tmp, 'tree'));
+    return { b, w: repo({ cwd: path.join(s.tmp, 'tree') }) };
+  });
+  await say(`VERIFIED ${b.first} step 1`);
+  await report();
+  w.commit({ 'docs/d.md': '2' });
+  await assert.rejects(report(), /branch work has newer changes/);
 });
 
 test('panel: who said done before the newest 120 posts comes with the 20 latest posts of each member, not thousands', async () => {
