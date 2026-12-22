@@ -1848,8 +1848,9 @@ export function createServer({
       git = true;
       const hit = await gitIn(dir)(['rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`]);
       if (hit.code === 0) return { git, sha: hit.stdout.trim(), repo: top.stdout.trim() };
+      if (hit.code !== 1 && hit.code !== 128) return { git: null, sha: null, repo: null }; // no answer, not "no such commit"
     }
-    if (git === null && (await exec('which', ['git'], { timeout: 3000, allowFail: true })).code !== 0) git = false;
+    if (git === null && (await exec('which', ['git'], { timeout: 3000, allowFail: true })).code === 1) git = false;
     return { git, sha: null, repo: null };
   }
 

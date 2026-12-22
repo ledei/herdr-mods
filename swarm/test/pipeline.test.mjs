@@ -974,6 +974,8 @@ test('results: git that does not answer is no folder without git, and no proof t
   await down(is('for-each-ref'), () => report(), /git did not say.*newer/);
   commit({ 'README.md': '2' });
   await down((args) => args[0] === 'diff' && args.at(-1) === '--', () => report(), /README|git cannot|git did not/);
+  await down((args) => args.includes('--verify'), () => report(), /[Gg]it did not answer.*again/);
+  await down((args) => args.includes('--verify'), () => s.post('check', `VERIFIED ${c} step 1`), /git did not answer.*again/);
   assert.ok(!s.posts().some((p) => p.kind === 'report'));
   const none = await setup().approve();
   await none.check();
@@ -1005,8 +1007,12 @@ test('results: a file no step owns belongs to its repository: a VERIFIED of the 
   await s.post('check', `VERIFIED ${there2} whole quest`);
   await report();
 
-  commit({ 'src/core/a.js': '2' });
   await s.srv.personPost(s.id, 'go on');
+  await s.post('check', `NOT VERIFIED ${c2} whole quest: it hangs`);
+  await s.post('check', `VERIFIED ${there2} whole quest`);
+  await assert.rejects(report(), new RegExp(`whole quest: NOT VERIFIED at ${c2}`), 'a pass there takes no "no" back here');
+  await s.post('check', `VERIFIED ${c2} whole quest`);
+  commit({ 'src/core/a.js': '2' });
   await s.post('check', `VERIFIED ${there2} whole quest`);
   await assert.rejects(report(), /step 1 \(core\).*older code.*src\/core\/a\.js/, 'nor about a step');
 });

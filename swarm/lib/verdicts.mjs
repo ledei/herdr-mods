@@ -166,7 +166,8 @@ export function reportResults(building, posts, stops, final, changed, facts = {}
   const both = ({ left }) => left.map((p) => `. @${p.from} said ${p.verdict.result}${p.verdict.commit ? ` at ${p.verdict.commit.slice(0, 7)}` : ''} (#${p.seq}) and has left the quest`).join('');
   const whole = resultOf(posts, 'whole', buildersOf(building), facts);
   const wholeStop = stopFor('whole', whole.last?.seq ?? 0);
-  const passes = wholeByRepo(building, posts, facts).filter((w) => !w.against && w.last?.verdict.result === 'VERIFIED').map((w) => w.last);
+  const wholes = wholeByRepo(building, posts, facts);
+  const passes = wholes.filter((w) => !w.against && w.last?.verdict.result === 'VERIFIED').map((w) => w.last);
   const passIn = (repo) => passes.find((p) => p.verdict.repo === repo);
   const repos = new Map(); // step id -> the repository it was tested in
   const strays = new Map(); // repository -> files that no step owns, changed since a step was tested; null among them: git cannot say
@@ -194,14 +195,15 @@ export function reportResults(building, posts, stops, final, changed, facts = {}
   let unchecked = 'nobody tested the whole quest';
   if (!whole.last) lines.push('- whole quest: nobody checked the finish line on the final commit');
   else {
-    const no = whole.against ?? (whole.last.verdict.result === 'VERIFIED' ? null : whole.last);
+    // A pass in one repository takes no "no" back in another.
+    const no = [whole, ...wholes.filter((w) => w.last?.verdict.repo)].find((w) => w.against || w.last.verdict.result !== 'VERIFIED');
     const since = loose(whole.last);
     const wholeFor = (step) => {
       const repo = repos.get(step.id) ?? whole.last.verdict.repo;
       const last = repo === whole.last.verdict.repo ? whole.last : passIn(repo);
       return last ? why({ last }, step) : `${at(whole.last)}, but nobody tested it at a commit of ${repo}`;
     };
-    const problem = no ? why(whole) : building.map(wholeFor).find(Boolean) ?? (since?.length ? `${at(whole.last)}, but that is older code: ${some(since)} changed since` : since ? null : `${at(whole.last)}, but git cannot compare that commit with the final one`);
+    const problem = no ? why(no) : building.map(wholeFor).find(Boolean) ?? (since?.length ? `${at(whole.last)}, but that is older code: ${some(since)} changed since` : since ? null : `${at(whole.last)}, but git cannot compare that commit with the final one`);
     if (no && !wholeStop) failures.push(`- whole quest: ${problem}`);
     else lines.push(`- whole quest: ${problem ?? at(whole.last)}${both(whole)}`);
     if (!problem && !wholeStop) open.delete('whole');
