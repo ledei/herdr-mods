@@ -673,7 +673,7 @@ function otherRepo(s, name = 'other') {
   const commit = (files) => { for (const [f, body] of Object.entries(files)) fs.writeFileSync(path.join(dir, f), body); git('add', '-A'); git('commit', '-qm', 'c'); return git('rev-parse', 'HEAD'); };
   commit({ r: '1' });
   date = {};
-  return { dir, commit };
+  return { dir, commit, head: () => git('rev-parse', 'HEAD') };
 }
 
 test('quest: the report names the repositories it read, also one only the plan names, and one it cannot find is Strict', async () => {
@@ -684,8 +684,9 @@ test('quest: the report names the repositories it read, also one only the plan n
     await s.approve();
     await s.add('core-dev');
     await s.add('check');
-    after?.(o);
+    const there = after?.(o) ?? o?.head();
     await s.verify(s.commit({ 'src/core/a.js': '1' }));
+    if (there) await s.verify(there);
     return { s, o, report: await s.report() };
   };
   const { s, o, report } = await run(otherRepo, (o) => o.commit({ 'db/1.txt': 'x\n', 'db/1.sql': 'drop table users;\n' }));
@@ -703,7 +704,11 @@ test('quest: the report names the repositories it read, also one only the plan n
   await t.verify(c);
   assert.deepEqual([t.posts().at(-1).verdict.commit, t.posts().at(-1).verdict.repo], [c, there.dir]);
   await assert.rejects(t.verify('abcdef1234'), /git does not know the commit/);
-  assert.match(await t.report(), new RegExp(`Step 1 \\(core\\): [^\\n]*${c.slice(0, 7)}`));
+  await assert.rejects(t.report(), (e) => e.message.includes(`step 1 (core) in ${t.cwd}: no result by a tester`));
+  const here = t.git('rev-parse', 'HEAD');
+  await t.verify(here);
+  const both = await t.report();
+  for (const commit of [c, here]) assert.match(both, new RegExp(`- Step 1 \\(core\\): [^\\n]*${commit.slice(0, 7)}`), 'the proof of each');
   there.commit({ 'db/1.txt': 'y\n' });
   await t.srv.personPost(t.id, 'go on');
   await assert.rejects(t.report(), /older code: db\/1\.txt changed since/);
@@ -877,9 +882,11 @@ test('quest: git that does not answer is not the same as a folder without git', 
   await s.add('check');
   await s.verify(s.commit({ 'src/core/a.js': '1' }));
   s.gitDown = true;
-  await assert.rejects(s.post('check', 'VERIFIED 1234567 step 1', { proofs: [{ ...PASS, commit: 'not a commit' }], touches: ['none'] }), /git did not answer/);
-  await assert.rejects(s.post('check', 'x', { kind: 'review', proofs: [{ ...PASS, commit: '1234567' }] }), /git did not answer/);
-  const text = await s.report().catch((e) => e.message);
+  await assert.rejects(s.post('check', 'VERIFIED 1234567 step 1', { proofs: [{ ...PASS, commit: 'not a commit' }], touches: ['none'] }), /no commit: give the hash/);
+  await assert.rejects(s.report(), /git did not answer/);
+  const text = await s.report();
+  assert.match(needsYou(text), /^## Needs you\n- Git did not answer, also at the second try\./);
+  assert.match(text, /- final commit: not known, git did not answer\n/);
   assert.doesNotMatch(text, /this folder has no git|Works, with its proof:\n- Step/);
 });
 
