@@ -3204,7 +3204,7 @@ export function createServer({
   }
 
   /**
-   * The side quests and the quota limit of the plan file as it is now: { sha, text, agents, asked, quests, limit, roots, problems, after }.
+   * The side quests and the quota limit of the plan file as it is now: { sha, text, asked, quests, limit, roots, problems, after }.
    * `asked` says that the plan has side quests, `quests` is null when it has none or git could not be read, `roots` are the repositories they work in, `after` is for checkPlanFile.
    */
   async function sideFacts(plan) {
@@ -3217,7 +3217,7 @@ export function createServer({
     const limit = sq.readQuotaLimit(text);
     if (limit) problems.push(...limit.problems, ...sq.limitProblems(limit, providersInUse({ agents }, {})));
     const building = buildingSteps(steps, agents).map((s) => s.id);
-    const facts = { sha, text, agents, asked: false, quests: null, limit, roots: [], problems };
+    const facts = { sha, text, asked: false, quests: null, limit, roots: [], problems };
     const cwd = path.resolve(plan.cwd || process.cwd());
     const home = env.HOME || os.homedir();
     if (!sq.readSideQuests(text, { repos: [cwd] })) {
@@ -3723,6 +3723,15 @@ export function createServer({
         const where = (o) => (o.repo === s.repos[0] ? o.path || 'the whole repository' : path.join(o.repo, o.path));
         const news = { quests: lists.quests.slice(s.quests.length), tasks: lists.tasks.slice(s.tasks.length), cases: lists.cases.slice(s.cases.length) };
         const { parts, also } = sq.additionOf(lists, news, { approved: readText(swarmPaths(appHome, id).approvedPlan), text: facts.text });
+        // Who coordinates something new starts as its line says, the very line the person sees in the question.
+        const agents = {};
+        for (const { coordinator: name } of news.quests.filter((q) => q.coordinator)) {
+          const shown = parts.filter((p) => p.key === `agent ${name}`).flatMap((p) => p.text.split('\n')).filter((l) => /^[-*] /.test(l));
+          if (shown.length !== 1) throw new Error(`Nothing was added. @${name} has ${shown.length} lines in "## Agents": keep one.`);
+          agents[name] = parseAgents(`## Agents\n${shown[0]}`).agents[name];
+          const old = plan.agents?.[name];
+          if (!agents[name] || (old && JSON.stringify(old) !== JSON.stringify(agents[name]))) throw new Error(old ? `Nothing was added. @${name} is in the plan they approved as ${old.role}: give the new coordinator another name.` : `Nothing was added. The line of @${name} in "## Agents" is not readable.`);
+        }
         const what = [
           ...news.quests.map((q) => `the side quest "${q.name}"`),
           ...news.tasks.map((t) => `step ${t.id} (${t.name}), which changes ${t.owns.map(where).join(', ') || 'no files'}`),
@@ -3733,8 +3742,6 @@ export function createServer({
           return { lists: s, question: postDecision(id, { kind: 'ask', what: `Add to the quest: ${what}?`, why: 'it is not in the plan you approved', default: 'it stays out', adds: facts.sha, text: parts.map((p) => p.text).join('\n\n'), also }, lead).seq };
         }
         postDecision(id, { ...answer, what: `added ${what}` }, lead);
-        // Who coordinates something new starts as its line says: the person saw that too.
-        const agents = Object.fromEntries(news.quests.filter((q) => q.coordinator).map((q) => [q.coordinator, facts.agents[q.coordinator]]));
         if (Object.keys(agents).length) updatePlan(appHome, id, (p) => { p.agents = { ...p.agents, ...agents }; });
         const additions = [...(s.additions ?? []), { question: asked.seq, post: answer.person_post, at: now(), asked: posts.find((p) => p.seq === asked.seq).text, parts }];
         const roots = lists.repos.map((repo, i) => s.roots[i] ?? facts.roots[facts.quests.repos.indexOf(repo)]);

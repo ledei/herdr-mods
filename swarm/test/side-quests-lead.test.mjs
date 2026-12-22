@@ -104,6 +104,19 @@ test('add: what else changed in the plan file is named, stays not approved, and 
   assert.doesNotMatch(added, /delete the database|ship it|no tests needed|looks fine/);
 });
 
+test('add: a new coordinator starts as the line says that the person saw, and never takes the name of an approved agent', async () => {
+  const s = await running();
+  const before = s.plan().agents;
+  s.write(GROWN);
+  const text = readIn('/', s.planFile);
+  s.write(`${text}`.replace('- extrac (coordinator): claude opus high', '- extrac (coordinator): claude sonnet low, because it is cheap\n- **Extrac** (coordinator): claude opus high'));
+  await assert.rejects(s.side('add'), /@extrac has 2 lines in "## Agents"/);
+  s.write(text.replaceAll('extrac', 'check').replace('- check (verifier): claude opus high, because it finds what others miss\n', ''));
+  await assert.rejects(s.side('add'), /@check is in the plan they approved as verifier/);
+  assert.equal(s.posts().filter((p) => p.decision).length, 0, 'nothing was asked');
+  assert.deepEqual(s.plan().agents, before);
+});
+
 test('add: with nothing else changed the question says nothing about other changes, and a new case is named with its side quest', async () => {
   const s = await running();
   const approved = readIn('/', s.planFile);
