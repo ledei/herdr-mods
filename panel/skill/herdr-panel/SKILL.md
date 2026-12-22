@@ -1,6 +1,6 @@
 ---
 name: herdr-panel
-description: Open Herdr's side panel for the person you are working with, and drive their panel tabs during a quest. Use whenever they ask to see, open or show Atelier, the Quest panel (a swarm), the Browser, PRs, the Simulator, Files or Changes, when your own work produced something that belongs there (a quest you just started, a design canvas, a web page, a pull request), when a quest task needs you to use a tab the person is looking at, when a browser, simulator or Atelier tool answers "Paused", and when you need a picture of the panel as the person sees it.
+description: Open Herdr's side panel for the person you are working with, and drive their panel tabs during a quest. Use whenever they ask to see, open or show Atelier, the Quest panel (a swarm), the Browser, PRs, the Simulator, Files or Changes, when your own work produced something that belongs there (a quest you just started, a design canvas, a web page, a pull request), when a quest task needs you to use a tab the person is looking at, when a browser, simulator or Atelier tool answers "Paused", when you need a picture of the panel as the person sees it, and when you want to draw on it to point something out.
 ---
 
 # Open a Herdr side panel
@@ -53,7 +53,7 @@ This holds for every agent, in a quest or not, in your own tabs too. The pause c
 - **After Continue** you get a message if you were refused or stuck. Read the page, screen or canvas again with that panel's own tools before you act: your first action may be refused until you do, and `herdr-panel shot` does not count.
 - A check that was running when the pause came has no result: run it again from the start.
 
-Reading and screenshots work during a pause.
+Reading and screenshots work during a pause (in Atelier: `atelier_shot` with `runner: "headless"`).
 
 ## See the panel as the person sees it
 
@@ -63,5 +63,14 @@ Reading and screenshots work during a pause.
 
 It prints the `path` of a PNG of the side panel with the Browser, Simulator or Atelier page in place; `herdr-app shot` leaves that page out. Use it to check what the person sees: the bar above the page, how the page fits, which tab is open. To read or test the page itself, use that panel's own tools.
 
-- Read `missing` first: it says what the picture leaves out, such as a Browser tab the person has not shared. Say so instead of guessing what was there.
+- Read `missing` first: it says what the picture leaves out, such as a Browser tab the person has not shared. The Quest panel is often covered, because it can list such tabs. Say so instead of guessing what was there.
 - `--window` takes the whole Herdr window, the person's other chats included. Use it only when the side panel is not enough.
+
+## Point something out on the page
+
+`browser_mark`, `simulator_mark` and `atelier_mark` draw a `box`, `circle`, `arrow` or `label` over the page for 30 seconds. Use them to show the person which part you mean, not as evidence.
+
+- Mark by `ref` (Browser) or `id` (Atelier) when you can: the mark then follows the element. The Simulator takes only numbers from its screenshot, and any action there removes the marks: act first, draw last.
+- `browser_mark` draws on your own tab unless you drive the person's (`take browser`). Drawing opens nothing: the person sees a mark only while they look at that tab, so open or take it first.
+- Marks also go when the person steps in, so your message must make sense without them. `clear: true` removes only yours.
+- To see your marks, use `herdr-panel shot`. `browser_screenshot`, `simulator_screenshot` and `atelier_shot` without `view: true` leave them out.
