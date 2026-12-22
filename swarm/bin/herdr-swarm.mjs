@@ -1963,6 +1963,7 @@ export function createServer({
       const { commit, step, repo } = post.verdict;
       const saved = repo ? await repos.named(repo) : {};
       const found = [];
+      if (saved.silent) quiet.add(repo);
       const unsure = saved.silent ? [repo] : !repo && repos.of(step).silent ? [null] : [];
       for (const at of commit ? new Set([...repos.of(step).repos, saved.repo].filter(Boolean)) : []) {
         const sha = await repos.has(at, commit);

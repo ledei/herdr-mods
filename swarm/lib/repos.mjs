@@ -38,7 +38,7 @@ export async function readRepos({ git, noGit, cwd, steps, roots = [], known = []
   const look = async (dir) => {
     const { code, stdout } = await git(dir)(['rev-parse', '--show-toplevel', '--git-common-dir', '--show-prefix']);
     if (code === 0) {
-      const [top, common, prefix = ''] = stdout.split('\n');
+      const [top, common = '', prefix = ''] = stdout.split('\n');
       return { top, common: real(path.resolve(dir, common)), prefix };
     }
     if (known.some((top) => fs.existsSync(top) && within(dir, top))) return { silent: true };
