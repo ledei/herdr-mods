@@ -46,10 +46,11 @@ import {
   writeMembers,
   writePlan,
 } from '../lib/store.mjs';
-import { EFFORTS, startAs } from '../lib/agents.mjs';
+import { EFFORTS, isChecker, startAs } from '../lib/agents.mjs';
 import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecision } from '../lib/decisions.mjs';
 import { clock, quotaOf, readUsage, usedUp } from '../lib/quota.mjs';
-import { RULES, checkSmallJob, frozenAtApproval, keepFinishLine, newRules, pipelineFailures } from '../lib/pipeline.mjs';
+import { VERDICT_RULE, changedFiles, parseVerdict, reportResults, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
+import { RULES, checkSmallJob, frozenAtApproval, keepFinishLine, newRules, pipelineFailures, stepsToProve } from '../lib/pipeline.mjs';
 import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
 
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
@@ -1270,6 +1271,7 @@ export function createServer({
       logPath,
       designs: readDesigns(paths.dir),
       questDir: paths.dir,
+      verdictRule: newRules(plan) && !beforeApproval(plan) && isChecker(role) ? VERDICT_RULE : '',
     });
     const initialPrompt = args.nested_swarm && provider === 'agy' ? `/swarm ${briefEnvelope}` : briefEnvelope;
 
@@ -1438,8 +1440,17 @@ export function createServer({
       mentions = ['coordinator', ...(mentions.length ? named : everyone)];
     }
     let note = null;
+    const member = person ? null : membersData.members?.[from];
+    const tested = newRules(plan) && member ? parseVerdict(args.text)?.commit : null;
+    const commit = tested ? await findCommit(plan, membersData.members, tested) : null; // asks git, so before the lock
     const entry = withSwarmLock(appHome, swarmId, () => {
       const { plan } = loadGatePlan(swarmId);
+      let result = {};
+      if (member && newRules(plan) && !beforeApproval(plan)) {
+        const steps = [...planFileSteps(plan), ...(plan.building ?? [])];
+        result = takeVerdict(member, args, { commit, steps: [...new Set(steps.map((s) => s.id))], ownStep: member.step ? stepFor(planFileSteps(plan), { step: member.step })?.id : null });
+        note = result.note ?? null;
+      }
       const agent = beforeApproval(plan) && Boolean(membersData.members?.[from]);
       if (agent) note = councilPost(plan, membersData.members, { from, to: mentions, text: args.text, kind: args.kind });
       // The person writing at the Keep sends the quest back to the Forge; their approval stays.
@@ -1451,7 +1462,8 @@ export function createServer({
         to: mentions,
         text: String(args.text),
         channel: args.channel || 'general',
-        kind: args.kind || 'message',
+        kind: result.kind || args.kind || 'message',
+        ...(result.verdict ? { verdict: result.verdict } : {}),
         ...(args.screenshot ? { screenshot: args.screenshot } : {}),
         ...(person ? { as_person: true } : {}),
       });
@@ -1757,6 +1769,13 @@ export function createServer({
     const decision = readDecision(args);
     const entry = withSwarmLock(appHome, id, () => {
       const { plan } = loadGatePlan(id);
+      const steps = planFileSteps(plan);
+      if (decision.kind === 'stopped' && steps.length) {
+        const whole = /^(the )?whole( quest)?$/i.test(decision.step);
+        const step = whole ? null : stepFor([...steps, ...(plan.building ?? []).map((s) => ({ ...s, title: s.name }))], { step: decision.step });
+        if (!whole && !step) throw new Error(`step "${decision.step}" is not in the plan: give the number of the step that stopped (${steps.map((s) => s.id).join(', ')}), or "whole".`);
+        decision.step = whole ? 'whole' : step.id;
+      }
       if (decision.finish_line) {
         if (!plan.finishLine) throw new Error(newRules(plan) ? 'There is no approved finish line yet: before approval, change "## Done when" in the plan itself.' : 'This quest is older than the finish line rule: ask without finish_line.');
         decision.was = plan.finishLine.text;
@@ -1775,30 +1794,78 @@ export function createServer({
   const postDecision = (id, decision) => appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: (seq) => decisionText(decision, seq), channel: 'general', kind: 'decision', decision });
 
   // The report as the person reads it: what needs them, the coordinator's text, then every decision made for them.
-  function reportText(text, plan, posts) {
-    const { needsYou, decided, answered } = decisionBlocks(posts, { switches: newRules(plan) });
+  function reportText(text, plan, posts, tested) {
+    const { needsYou, decided, answered } = decisionBlocks(posts, { switches: newRules(plan), ...(tested ? { stopped: tested.stopped } : {}) });
     if (!newRules(plan) && !needsYou.length && !decided.length && !answered.length) return text;
     const block = (title, lines) => [`## ${title}`, ...lines].join('\n');
     return [
       block('Needs you', needsYou.length ? needsYou : ['- Nothing.']),
       ...(plan.finishLine ? [block('Finish line', [plan.finishLine.text])] : []),
+      ...(tested ? [block('Tested', tested.lines)] : []),
       text,
       ...(answered.length ? [block('You answered', answered)] : []),
       ...(decided.length ? [block('Decided for you', decided)] : []),
     ].join('\n\n');
   }
 
+  const gitIn = (dir) => (args) => exec('git', ['-C', dir, ...args], { timeout: 20000, allowFail: true });
+
+  /** A commit named by an agent, looked up in the quest's repositories: { git: false } without one, else { git, sha, repo }; sha is null when no repository has it. */
+  async function findCommit(plan, members, ref) {
+    const dirs = [...new Set([plan.cwd || process.cwd(), ...Object.values(members ?? {}).map((m) => m.repoRoot)])].filter(Boolean);
+    let git = false;
+    for (const dir of dirs) {
+      const top = await gitIn(dir)(['rev-parse', '--show-toplevel']);
+      if (top.code !== 0) continue;
+      git = true;
+      const hit = await gitIn(dir)(['rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`]);
+      if (hit.code === 0) return { git, sha: hit.stdout.trim(), repo: top.stdout.trim() };
+    }
+    return { git, sha: null, repo: null };
+  }
+
+  // For every test result the report rests on: the files of its step that changed up to the final commit.
+  async function codeSince(plan, final) {
+    const { members } = readMembers(appHome, plan.id);
+    const end = await findCommit(plan, members, final || 'HEAD');
+    if (final !== null && !end.sha) throw new Error(`commit "${final}" is not a commit in this quest's repository. Leave it out to use the one that is checked out in ${plan.cwd}.`);
+    const real = (dir) => { try { return fs.realpathSync(dir); } catch { return dir; } };
+    const ends = new Map([[end.repo, end.sha]]);
+    const changed = new Map();
+    for (const { post, step } of resultsToCompare(stepsToProve(plan, readText(plan.planFile)), readPosts(appHome, plan.id))) {
+      const { repo, commit } = post.verdict;
+      if (!repo) continue;
+      const git = gitIn(repo);
+      if (!ends.has(repo)) ends.set(repo, (await git(['rev-parse', 'HEAD'])).stdout.trim());
+      changed.set(`${post.seq}/${step.id}`, await changedFiles(git, { from: commit, to: ends.get(repo), owns: step.owns, cwd: real(plan.cwd || process.cwd()), top: repo }));
+    }
+    return { sha: end.sha, changed };
+  }
+
+  // Throws when a building step has no result that counts for the final code. Steps 6 and later add their own checks here.
+  function testedNow(plan, posts, { sha, changed }) {
+    const { failures, lines, stopped } = reportResults(stepsToProve(plan, readText(plan.planFile)), posts, decisionsOf(posts).stopped, (post, step) => changed.get(`${post.seq}/${step.id}`));
+    if (failures.length) {
+      throw new Error(`Not reported yet: every building step needs a tester's VERIFIED for the code as it is at ${sha ? `the final commit ${sha.slice(0, 7)}` : 'the end'}.\n${failures.join('\n')}\nLet a tester check it again on that commit. Is the final commit not checked out in ${plan.cwd}? Pass it as commit. Does a step stay unfinished? Record it: swarm_decide with kind "stopped", its step, why, and what is needed; the report then opens with it.`);
+    }
+    return { stopped, lines: [`- final commit: ${sha ? sha.slice(0, 7) : 'not known, this is no git repository'}`, ...lines] };
+  }
+
   // The coordinator's report: forge to keep. The quest then pauses for the person.
-  function runSwarmReport(args) {
-    const { id } = loadGatePlan(args.swarm_id);
+  async function runSwarmReport(args) {
+    const { id, plan: before } = loadGatePlan(args.swarm_id);
     requireCoordinator(id, 'swarm_report', 'post your result on the board for @coordinator instead.');
+    const final = args.commit === undefined ? null : String(args.commit).trim();
+    const facts = newRules(before) && before.building ? await codeSince(before, final) : null; // asks git, so before the lock
     const entry = withSwarmLock(appHome, id, () => {
       const { plan } = loadGatePlan(id);
       const stage = stageOf(plan);
       if (stage !== 'forge') throw new Error(`swarm_report is for a running quest (stage forge); this one is at ${stage}.`);
       keepFinishLine(plan, readText(plan.planFile));
+      const posts = readPosts(appHome, id);
+      const tested = facts && testedNow(plan, posts, facts);
       // The post first: if it cannot be saved the quest stays in the forge, so it can be reported again.
-      const entry = appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: reportText(String(args.text), plan, readPosts(appHome, id)), channel: 'general', kind: 'report' });
+      const entry = appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: reportText(String(args.text), plan, posts, tested), channel: 'general', kind: 'report' });
       questLog.stage(id, { from: 'forge', to: 'keep', by: 'swarm_report' });
       updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'keep', updatedAt: now() }));
       return entry;
@@ -2301,7 +2368,8 @@ export function createServer({
       desc: 'Coordinator only, once every step is verified (or stopped with a reason): moves the quest from the Forge to the Keep and posts the report (what was built, the proof, the verifier verdict, anything stopped or left open). The quest then pauses for the person.',
       props: {
         swarm_id: { type: 'string', description: 'Target swarm id.' },
-        text: { type: 'string', description: 'The report.' },
+        text: { type: 'string', description: 'The report: what was built and its proof. What needs the person, the finish line, the test results and the decisions are added by themselves.' },
+        commit: { type: 'string', description: 'The final commit or branch, when it is not the one checked out in the quest\'s folder.' },
       },
       required: ['swarm_id', 'text'],
       run: (args) => runSwarmReport(args),

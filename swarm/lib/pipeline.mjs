@@ -1,7 +1,7 @@
 // The pipeline rules a plan has to follow, on top of gate.mjs. Each group has its own file; this one has the plan's
 // sections, the finish line and the approved designs.
 import { agentFailures, buildingSteps, parseAgents } from './agents.mjs';
-import { FENCE, beforeApproval, parseSteps, section } from './gate.mjs';
+import { FENCE, beforeApproval, parseSteps, section, stepName } from './gate.mjs';
 
 /** Written as `plan.rules` when a gated quest is created. A quest without it is older than these rules and finishes by the old ones. */
 export const RULES = 1;
@@ -79,9 +79,17 @@ export function checkSmallJob(plan, small, readers) {
 const PLAN_CHECKS = [finishLineFailures, agentFailures, smallJobFailures, designFailures];
 export const pipelineFailures = (text, context) => PLAN_CHECKS.flatMap((check) => check(text, context));
 
+const buildingIn = (text, agents) => buildingSteps(parseSteps(text), agents).map((s) => ({ id: s.id, name: stepName(s), owner: s.owner, owns: s.owns }));
+
+/** The building steps the report has to answer for: those in the plan file now, and any approved one taken out of it since. */
+export function stepsToProve(plan, text) {
+  const now = text ? buildingIn(text, plan.agents) : [];
+  return [...(plan.building ?? []).filter((old) => !now.some((s) => s.id === old.id)), ...now].sort((a, b) => a.id - b.id);
+}
+
 /** What the person approves with the plan and nobody edits afterwards, as fields of plan.json. `text` is the approved plan. */
 export function frozenAtApproval(text) {
   const line = finishLineOf(text);
   const team = parseAgents(text);
-  return { ...(line ? { finishLine: { text: line } } : {}), ...(team ? { size: team.size, agents: team.agents } : {}) };
+  return { ...(line ? { finishLine: { text: line } } : {}), ...(team ? { size: team.size, agents: team.agents, building: buildingIn(text, team.agents) } : {}) };
 }

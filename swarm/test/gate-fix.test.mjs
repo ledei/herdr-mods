@@ -314,7 +314,10 @@ test('the approve command: --sha, wrong options and the terminal it runs in', as
 for (const what of ['approve', 'report']) {
   test(`${what}: when its post cannot be saved nothing is, and doing it again sends the post`, async () => {
     const s = await proposed();
-    if (what === 'report') await s.srv.approve(s.id);
+    if (what === 'report') {
+      await s.srv.approve(s.id);
+      await s.srv.callTool('swarm_decide', { swarm_id: s.id, kind: 'stopped', step: 'whole', why: 'this test has no tester', what: 'one' });
+    }
     const act = () => (what === 'approve' ? s.srv.approve(s.id) : s.srv.callTool('swarm_report', { swarm_id: s.id, text: 'built' }));
     const stage = s.plan(s.id).stage;
     const real = fs.appendFileSync;

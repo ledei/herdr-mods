@@ -171,6 +171,7 @@ test('swarm_report moves forge to keep; a post from the person moves it back, ap
   await h.reviewer(swarmId);
   await h.srv.callTool('swarm_propose', { swarm_id: swarmId });
   await h.srv.approve(swarmId);
+  await h.srv.callTool('swarm_decide', { swarm_id: swarmId, kind: 'stopped', step: 'whole', why: 'this test has no tester', what: 'one' });
   const r = await h.srv.callTool('swarm_report', { swarm_id: swarmId, text: 'Built X. Proof: tests pass.' });
   assert.equal(r.stage, 'keep');
   assert.equal(h.plan(swarmId).stage, 'keep');

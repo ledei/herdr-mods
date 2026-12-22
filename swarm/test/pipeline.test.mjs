@@ -81,6 +81,7 @@ function setup({ git = false, chat = {} } = {}) {
   s.add = (name, args = {}) => s.call('swarm_add', { name, workspace: 'split', brief: 'b', task: 't', ...args });
   s.check = (name = 'check', args = {}) => s.add(name, { workspace: 'reviewer', ...args });
   s.post = (from, text, kind = 'done', args = {}) => s.call('swarm_post', { from, to: ['coordinator'], text, kind, ...args });
+  s.prove = async () => { await s.check(); for (const n of [1, 2]) await s.post('check', `VERIFIED 1234567 step ${n}`); };
   s.failures = async (text) => { if (text) write(text); return ((await s.call('swarm_propose')).failures ?? []).join('\n'); };
   s.plan = () => readPlan(appHome, s.id);
   s.members = () => readMembers(appHome, s.id).members;
@@ -212,6 +213,7 @@ test('finish line: after approval no plan file, edit or report can carry another
 
 test('finish line: it changes only when the person names the question, and the report shows both lines and their words', async () => {
   const s = await setup().approve();
+  await s.prove();
   const { seq } = await s.call('swarm_decide', { ...ASK, what: 'Allow 3 failures?', finish_line: '- `npm test` ends with at most 3 failures' });
   assert.match(s.posts().at(-1).text, /ends with 0 failures[^]*at most 3 failures/, 'the question shows the old and the new line');
   const answer = (args) => s.call('swarm_decide', { kind: 'answered', what: 'using it', answers: seq, person_post: s.posts().findLast((p) => p.as_person).seq, ...args });
@@ -484,6 +486,131 @@ test('small job: changing it on a proposed plan takes the plan back, and an olde
   await assert.rejects(s.make(s.members().map.terminal).callTool('swarm_plan', { swarm_id: s.id, title: 'Q', small_job: false }), /coordinator only/);
 });
 
+// ---- Test results ----
+
+/** A real repository in the quest's folder; `commit({ file: text })` returns the short hash. */
+function repo(s) {
+  const git = (...a) => execFileSync('git', ['-C', s.cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  git('init', '-q', '-b', 'main');
+  const commit = (files) => {
+    for (const [f, text] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(s.cwd, f)), { recursive: true }); fs.writeFileSync(path.join(s.cwd, f), text); }
+    git('add', '-A');
+    git('commit', '-qm', 'x');
+    return git('rev-parse', '--short', 'HEAD');
+  };
+  return { git, commit };
+}
+
+test('results: a tester answers VERIFIED, NOT VERIFIED or INCONCLUSIVE with commit and step, in the words testers use', async () => {
+  const s = setup({ git: true });
+  const { commit } = repo(s);
+  const c = commit({ 'src/core/a.js': '1', 'src/ui/b.js': '1' });
+  await s.approve();
+  const brief = (await s.check(), s.sent.find((m) => /Assignment for @check/.test(m.text)).text);
+  assert.match(brief, /VERIFIED <commit> step <number>/);
+  assert.match(brief, /INCONCLUSIVE/);
+  for (const [text, result, step] of [
+    [`VERIFIED ${c} (step 2, fix round 1 checked as diff). No new findings.`, 'VERIFIED', '2'],
+    [`@coordinator NOT VERIFIED: step 1 at ${c}, tested with the layout`, 'NOT VERIFIED', '1'],
+    [`**VERIFIED**: step 1 at ${c} (merge). Three small things are left`, 'VERIFIED', '1'],
+    [`INCONCLUSIVE ${c} step 1: the simulator would not start`, 'INCONCLUSIVE', '1'],
+    [`verified ${c} whole quest`, 'VERIFIED', 'whole'],
+  ]) {
+    await s.post('check', text, 'review');
+    const { verdict } = s.posts().at(-1);
+    assert.deepEqual([verdict.result, verdict.step, verdict.commit.startsWith(c), verdict.commit.length], [result, step, true, 40], text);
+  }
+  const shape = /VERIFIED <commit> step <number>/;
+  for (const text of ['All good, tests pass.', `VERIFIED step 1`, `VERIFIED ${c}`, `VERIFIED ${c} step 9`, 'VERIFIED 0123456789 step 1', `Looks fine. VERIFIED ${c} step 1`]) {
+    await assert.rejects(s.post('check', text), shape, text);
+  }
+  await s.post('check', 'a question about step 1', 'message');
+  const r = await s.post('check', `INCONCLUSIVE ${c} step 1: no device`);
+  assert.equal(s.posts().at(-1).kind, 'review', 'only a pass ends the step');
+  assert.match(r.note, /not a pass/);
+  await s.add('core-dev');
+  await s.post('core-dev', `VERIFIED ${c} step 1`);
+  assert.equal(s.posts().at(-1).verdict, undefined, 'a builder does not check itself');
+});
+
+test('results: the report waits until every building step is VERIFIED for the code as it is at the end', async () => {
+  const s = setup({ git: true });
+  const { commit, git } = repo(s);
+  const c1 = commit({ 'src/core/a.js': '1', 'src/ui/b.js': '1' });
+  await s.approve();
+  await s.check();
+  const report = (args) => s.call('swarm_report', { text: 'Built.', ...args });
+  const say = (text) => s.post('check', text, 'review');
+  await assert.rejects(report(), /step 1 \(core\): no result.*step 2 \(ui\): no result.*"stopped"/s);
+  await say(`VERIFIED ${c1} step 1`);
+  await say(`INCONCLUSIVE ${c1} step 2: no screen`);
+  await assert.rejects(report(), (e) => /step 2 \(ui\): INCONCLUSIVE/.test(e.message) && !/step 1/.test(e.message));
+  await say(`VERIFIED ${c1} step 2`);
+  const c2 = commit({ 'src/core/a.js': '2', 'docs/x.md': 'x' });
+  await assert.rejects(report(), (e) => /step 1 \(core\).*older code.*src\/core\/a\.js/s.test(e.message) && !/step 2/.test(e.message));
+  assert.match((await report({ commit: c1 }).then(() => s.posts().at(-1).text)), new RegExp(`## Tested\\n.*${c1}[^]*step 1 \\(core\\): VERIFIED`), 'the coordinator names the final commit when it is not checked out');
+  await s.srv.personPost(s.id, 'go on');
+  await say(`VERIFIED ${c2} whole quest`);
+  await report();
+  assert.match(s.posts().at(-1).text, /whole quest: VERIFIED/i);
+  await s.srv.personPost(s.id, 'go on');
+  commit({ 'src/ui/b.js': '3' });
+  await s.call('swarm_decide', { kind: 'stopped', step: '2', why: 'two rounds fixed nothing', what: 'a real phone' });
+  await report();
+  assert.match(s.posts().at(-1).text, /^## Needs you\n- Stopped: step 2.*two rounds fixed nothing.*a real phone/);
+  await s.srv.personPost(s.id, 'go on');
+  await say(`VERIFIED ${git('rev-parse', 'HEAD')} step 2`);
+  await report();
+  assert.match(s.posts().at(-1).text, /^## Needs you\n- Nothing/, 'a step that passed later is not stopped any more');
+  await s.srv.personPost(s.id, 'go on');
+  await assert.rejects(report({ commit: '--output=x' }), /commit/);
+});
+
+test('results: two testers that disagree on one commit are no pass, and a step taken out of the plan file still counts', async () => {
+  const s = setup({ git: true });
+  const c = repo(s).commit({ 'src/core/a.js': '1' });
+  await s.approve();
+  for (const n of ['check', 'check-two']) await s.check(n);
+  await s.post('check-two', `NOT VERIFIED ${c} step 1: it loses posts`, 'review');
+  await s.post('check', `VERIFIED ${c} step 1`);
+  await s.post('check', `VERIFIED ${c} step 2`);
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /step 1 \(core\): NOT VERIFIED .*@check-two/);
+  s.write(PLAN.replace(step(1, 'core', 'core-dev', 'src/core/'), ''));
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /step 1 \(core\)/);
+  await s.post('check-two', `VERIFIED ${c} step 1, I was wrong`);
+  await s.call('swarm_report', { text: 'x' });
+});
+
+test('results: a step whose files git does not know is compared as a whole, and without git the report says so', async () => {
+  const s = setup({ git: true });
+  const { commit } = repo(s);
+  const c = commit({ 'README.md': '1' });
+  s.write(ONE.replace('src/core/', 'nothing, read only'));
+  await s.approve();
+  await s.check();
+  await s.post('check', `VERIFIED ${c} step 1`);
+  commit({ 'README.md': '2' });
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /README\.md/);
+  const none = await setup().approve();
+  await none.check();
+  for (const n of [1, 2]) await none.post('check', `VERIFIED 1234567 step ${n}`);
+  await none.call('swarm_report', { text: 'x' });
+  assert.match(none.posts().at(-1).text, /not checked by git/);
+});
+
+test('results: before approval, and on a quest without these rules, reviewers post and the coordinator reports as before', async () => {
+  const s = await setup().start();
+  await s.check('map', { role: 'reviewer', provider: 'claude' });
+  await s.post('map', 'found three things');
+  assert.equal(s.posts().at(-1).kind, 'done');
+  const old = await setup().approve();
+  old.edit((p) => { delete p.rules; });
+  await old.check();
+  await old.post('check', 'all good');
+  await old.call('swarm_report', { text: 'Built.' });
+  assert.equal(old.plan().stage, 'keep');
+});
+
 // ---- The lock: the check still holds at the write ----
 
 const LIB = path.resolve(import.meta.dirname, '..');
@@ -555,6 +682,7 @@ test('lock: a plan file with another finish line cannot slip in while the plan i
 
 test('lock: the finish line a report shows is the one the quest ends with', async () => {
   const s = await setup().approve();
+  await s.prove();
   const { seq } = await s.call('swarm_decide', { ...ASK, finish_line: '- `true`' });
   await s.srv.personPost(s.id, `#${seq} yes`);
   const answer = `await call('swarm_decide', { kind: 'answered', what: 'go', answers: ${seq}, person_post: ${seq + 1} });`;
@@ -578,4 +706,21 @@ test('lock: a plan with two building steps cannot be proposed while the quest is
   assert.deepEqual(ends, [0, 0], `the proposal was accepted ${err}`);
   assert.deepEqual([s.plan().smallJob, s.plan().council.state], [true, 'drafting'], err);
   assert.equal(s.plan().council.proposedAt, undefined);
+});
+
+test('lock: a report cannot go out on a result that has just been taken back', async () => {
+  const s = await setup().approve();
+  await s.prove();
+  const { ends, err } = await between(s, 'board.jsonl', `await call('swarm_post', { from: 'check', to: ['coordinator'], kind: 'review', text: 'NOT VERIFIED 1234567 step 1: it hangs' });`, `await call('swarm_report', { text: 'x' });`);
+  assert.deepEqual(ends, [0, 1], err);
+  assert.equal(s.plan().stage, 'forge');
+});
+
+test('lock: a tester that ends just as the plan is approved has to give a test result', async () => {
+  const s = await setup().start();
+  await s.check('check', { provider: 'claude' });
+  await s.call('swarm_propose');
+  const { ends, err } = await between(s, 'plan.json', `await srv.approve(id);`, `await call('swarm_post', { from: 'check', to: ['coordinator'], kind: 'done', text: 'looks fine' });`);
+  assert.deepEqual(ends, [0, 1], err);
+  assert.match(err, /Not posted/);
 });
