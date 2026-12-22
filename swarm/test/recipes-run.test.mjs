@@ -333,6 +333,7 @@ test('challenge: asked for below Strict too when other code depends on the work,
   await assert.rejects(report(s), /a challenge by several models, since other code depends on it \(challenge\)\. Nobody ran it/);
   await report(s, { skipped: [{ check: 'challenge', why: 'no quota for a second model' }] });
   assert.match(last(s), /a challenge by several models.*no quota for a second model/);
+  assert.match(last(s), /^## Needs you\n- 2 of the 3 checks that Quick and the plan's recipe ask for passed\./, 'counted with those of the level');
   const t = await built(planOf(NORMAL));
   await report(t);
   assert.doesNotMatch(last(t), /challenge/i);
