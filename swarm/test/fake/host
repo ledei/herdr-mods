@@ -1,0 +1,10 @@
+#!/bin/sh
+# A made-up herdr-chat-host: remembers the effort each chat was set to.
+chat=; level=
+for a in "$@"; do
+  [ "$last" = --chat ] && chat="$a"
+  case "$a" in '{"level":'*) level="${a#*:\"}"; level="${level%%\"*}" ;; esac
+  last="$a"
+done
+[ -n "$level" ] && echo "$level" > "$HC_DIR/effort-$chat"
+printf '{"state":{"phase":"idle","thinking":"%s"}}\n' "$(cat "$HC_DIR/effort-$chat" 2>/dev/null || echo medium)"

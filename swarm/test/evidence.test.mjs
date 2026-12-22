@@ -664,9 +664,49 @@ test('quest: git that does not answer is not the same as a folder without git', 
   await s.add('check');
   await s.verify(s.commit({ 'src/core/a.js': '1' }));
   s.gitDown = true;
-  await assert.rejects(s.post('check', 'VERIFIED 1234567 step 1', { proofs: [{ ...PASS, commit: 'not a commit' }], touches: ['none'] }), /no commit/);
+  await assert.rejects(s.post('check', 'VERIFIED 1234567 step 1', { proofs: [{ ...PASS, commit: 'not a commit' }], touches: ['none'] }), /git did not answer/);
+  await assert.rejects(s.post('check', 'x', { kind: 'review', proofs: [{ ...PASS, commit: '1234567' }] }), /git did not answer/);
   const text = await s.report().catch((e) => e.message);
   assert.doesNotMatch(text, /this folder has no git|Works, with its proof:\n- Step/);
+});
+
+test('quest: what was left out with a reason opens the report as not proven, and nothing does when all of it ran', async () => {
+  const s = await quest().approve();
+  await s.add('check');
+  const c = s.commit({ 'src/core/a.js': '1' });
+  await s.verify(c);
+  const top = (text) => text.slice(0, text.indexOf('## Tested'));
+  assert.match(top(await s.report()), /^## Needs you\n[^]*\n\n## Finish line\n.*\n\n## Not proven\n- the tests nearby. Skipped: made-up quest\n- everything again on the final commit. Skipped: made-up quest\n\n$/);
+  await s.srv.personPost(s.id, 'go on');
+  await s.post('check', 'x', { kind: 'review', proofs: [{ ...PASS, check: 'nearby', commit: c, exit: 1 }] });
+  assert.match(top(await s.report()), /- the tests nearby. It failed, and was left: made-up quest\n/);
+  await s.srv.personPost(s.id, 'go on');
+  await s.post('check', 'x', { kind: 'review', proofs: [{ ...PASS, check: 'nearby', commit: c }] });
+  await s.verify(c, {}, 'whole quest');
+  assert.doesNotMatch(await s.report(), /## Not proven/);
+});
+
+test('quest: an older session cannot take the proof plan, the level or the start away, and a raised level stays raised', async () => {
+  const s = await quest().approve();
+  await s.add('check');
+  await s.verify(s.commit({ 'src/core/a.js': 'let a;\n' }), { touches: ['saved data'] });
+  await s.report();
+  const { proof, start } = s.plan();
+  const file = path.join(s.appHome, 'data/herdr-swarm', s.id, 'plan.json');
+  const old = JSON.parse(fs.readFileSync(file, 'utf8'));
+  for (const k of ['proof', 'start']) delete old[k];
+  fs.writeFileSync(file, JSON.stringify({ ...old, proofLevel: 'Quick' }));
+  assert.deepEqual([s.plan().proof, s.plan().start, s.plan().proofLevel], [proof, start, 'Strict']);
+  assert.match(s.plan().putBack.text, /proof and judging points, proof level, commit at the approval/);
+});
+
+test('quest: a step covered by a test of the whole says so with its proof', async () => {
+  const s = await quest().approve();
+  await s.add('check');
+  await s.verify(s.commit({ 'src/core/a.js': '1' }));
+  const c = s.commit({ 'src/core/a.js': '2' });
+  await s.verify(c, {}, 'whole quest');
+  assert.match(await s.report(), new RegExp(`- Step 1 \\(core, tested again only with the whole quest\\): .npm test. gave "5 pass, 0 fail" on ${c.slice(0, 7)}`));
 });
 
 test('diff: each file gets its own changed lines, names with spaces and renames too, and a mismatch gives none', () => {
@@ -695,6 +735,7 @@ test('quest: a check whose proof is old, failed or by a builder needs a new run 
   const report = () => s.report({ skipped: [{ check: 'final', why: 'x' }] });
   await nearby('check', c1);
   const c2 = s.commit({ 'docs/x.md': '1' });
+  await s.verify(c2, {}, 'whole quest');
   await assert.rejects(report(), /tests nearby \(nearby\)[^]*docs\/x\.md changed since/);
   await nearby('core-dev', c2);
   await assert.rejects(report(), /@core-dev built this/);

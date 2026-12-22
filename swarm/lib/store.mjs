@@ -3,6 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { approvedPart, putBack } from './approved.mjs';
 import { designsBriefLines } from './designs.mjs';
 
 export const SWARM_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -115,8 +116,11 @@ export function swarmPaths(appHome, swarmId) {
   return {
     dir,
     plan: path.join(dir, 'plan.json'),
+    approved: path.join(dir, 'approved.json'),
     members: path.join(dir, 'members.json'),
     board: path.join(dir, 'board.jsonl'),
+    run: path.join(dir, 'run.json'),
+    sideQuests: path.join(dir, 'side-quests.json'),
     logsDir: path.join(dir, 'logs'),
     worktreesDir: path.join(dir, 'worktrees'),
   };
@@ -234,14 +238,39 @@ function changed(appHome, swarmId) {
   held.get(path.join(swarmBaseDir(appHome), '.locks', swarmId)).changed = true;
 }
 
+/** approved.json, null when there is none or it cannot be read: the next change of the plan writes it anew. */
+function readApproved(file) {
+  try { return readJson(file, null); } catch { return null; }
+}
+
+/** The plan as it is on disk. What was approved and an older session lost is put back first, on disk too. */
 export function readPlan(appHome, swarmId) {
-  return readJson(swarmPaths(appHome, swarmId).plan, null);
+  const p = swarmPaths(appHome, swarmId);
+  const look = () => {
+    const plan = readJson(p.plan, null);
+    return { plan, whole: plan && putBack(plan, readApproved(p.approved), fs.statSync(p.plan, { throwIfNoEntry: false })?.mtimeMs ?? null) };
+  };
+  const { plan, whole } = look();
+  if (!whole) return plan;
+  // Looked at again under the lock: a change writes two files, and this may have been read between them.
+  try {
+    return withSwarmLock(appHome, swarmId, () => {
+      const again = look();
+      if (again.whole) writePlan(appHome, swarmId, again.whole);
+      return again.whole ?? again.plan;
+    });
+  } catch { return whole; }
 }
 
 /** Replaces the whole file: for a new quest only. Change an existing plan with updatePlan. */
 export function writePlan(appHome, swarmId, plan) {
   withSwarmLock(appHome, swarmId, () => {
-    writeJson(swarmPaths(appHome, swarmId).plan, plan);
+    const p = swarmPaths(appHome, swarmId);
+    const approved = approvedPart(plan);
+    // Before plan.json: stopped between the two, the next read finishes the change.
+    if (!approved) fs.rmSync(p.approved, { force: true });
+    else if (JSON.stringify(readApproved(p.approved)) !== JSON.stringify(approved)) writeJson(p.approved, approved);
+    writeJson(p.plan, plan);
     changed(appHome, swarmId);
   });
 }
@@ -278,6 +307,40 @@ export function writeMembers(appHome, swarmId, members) {
 export function updateMembers(appHome, swarmId, change) {
   return update(readMembers, writeMembers, appHome, swarmId, change);
 }
+
+// ---- run.json: how the quest runs right now, for every quest ----
+// A file of its own, because a session started before Herdr was updated saves plan.json without fields it does not know,
+// and a pause must not end that way. { pause, limit, runs, starting, held, told }: `pause` as in side-quests.mjs, `limit` the
+// approved quota limit, `runs` the agents started since the approval, `starting` those being started now
+// ({ <name>: { at, counts } }), `held` the wake-ups that wait for Resume ([{ seq, to }]), `told` the next step each
+// coordinator was last woken for.
+const NEW_RUN = () => ({ pause: null, limit: null, runs: 0, starting: {}, held: [], told: {} });
+
+const mustExist = (appHome, swarmId) => { if (!fs.existsSync(swarmPaths(appHome, swarmId).plan)) throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`); };
+/** A saved file that has to be readable: a damaged one must never look like "nothing saved". */
+function readWhole(file, what) {
+  try { return readJson(file, null); } catch (e) { throw new Error(`${what} cannot be read (${file}: ${e.message}). Start nobody and put the file back from a copy.`); }
+}
+
+export const readRun = (appHome, swarmId) => ({ ...NEW_RUN(), ...readWhole(swarmPaths(appHome, swarmId).run, 'How the quest is paused') });
+/** The way to change run.json: like updatePlan. */
+export const updateRun = (appHome, swarmId, change) => withSwarmLock(appHome, swarmId, () => {
+  mustExist(appHome, swarmId);
+  const run = readRun(appHome, swarmId);
+  if (change(run) !== false) writeJson(swarmPaths(appHome, swarmId).run, run);
+  return run;
+});
+
+/** The saved lists of a quest with side quests, null for any other quest. `plan.sideQuests` was approved, so a lost file is an error, not "none". */
+export function readLists(appHome, swarmId, plan = readPlan(appHome, swarmId)) {
+  if (!plan?.sideQuests) return null;
+  const file = swarmPaths(appHome, swarmId).sideQuests;
+  return readWhole(file, 'The saved side quests') ?? (() => { throw new Error(`The saved side quests are gone (${file}). Start nobody and put the file back from a copy.`); })();
+}
+export const writeLists = (appHome, swarmId, lists) => withSwarmLock(appHome, swarmId, () => {
+  mustExist(appHome, swarmId);
+  writeJson(swarmPaths(appHome, swarmId).sideQuests, lists);
+});
 
 export function readPosts(appHome, swarmId, { since = 0, seqs = null, limit = null } = {}) {
   const file = swarmPaths(appHome, swarmId).board;
@@ -635,6 +698,7 @@ export function buildWorkerBrief({
   questDir = '',
   verdictRule = '',
   proofRule = '',
+  lead = null,
 }) {
   const ownershipRule =
     workspace === 'reviewer' || role === 'reviewer' || role === 'verifier'
@@ -655,8 +719,9 @@ export function buildWorkerBrief({
     '2. Context hygiene: write verbose command/build logs to `' + logPath + '` instead of flooding the board.',
     '3. Team communication (via herdr-swarm MCP):',
     `   - Call swarm_read(swarm_id="${swarmId}", reader="${name}") to catch up on board messages.`,
-    `   - When done, blocked, or handing off to a teammate (e.g. @verifier or @coordinator), call swarm_post(swarm_id="${swarmId}", from="${name}", text="...") citing TOUCHED files, proof commands run, and any blockers.`,
+    `   - When done, blocked, or handing off to a teammate (e.g. @verifier or @${lead ?? 'coordinator'}), call swarm_post(swarm_id="${swarmId}", from="${name}", text="...") citing TOUCHED files, proof commands run, and any blockers.`,
     `   - Your final post when finished MUST use kind="done" (swarm_post(..., kind="done")): the plan marks your step complete only from that. Use kind="blocked" when you cannot continue.`,
+    ...(lead ? [`   - Your coordinator is @${lead}: report to and ask @${lead}, not @coordinator.`] : []),
     ...(verdictRule ? [`   - Your test result: ${verdictRule}.`] : []),
     ...(proofRule ? [`   - Your proof: ${proofRule}.`] : []),
     '   - @mentions wake targets automatically via hc send (0 tokens while idle); do not sleep/poll in a loop.',

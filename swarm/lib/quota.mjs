@@ -38,6 +38,12 @@ function counts(window, provider, model) {
   return true;
 }
 
+/** quotaOf with only the windows that count for one of these models. */
+export function shownFor(usage, provider, models, now) {
+  const quota = quotaOf(usage, provider, now);
+  return quota.shown ? { ...quota, windows: quota.windows.filter((w) => models.some((m) => counts(w, provider, m))) } : quota;
+}
+
 /** When this provider and model can go on, if the provider shows that their quota is used up: { until, text }. Else null. */
 export function usedUp(usage, provider, model, now) {
   const full = (quotaOf(usage, provider, now).windows ?? []).filter((w) => w.usedPercent >= 100 && w.resetsAt > now && counts(w, provider, model));

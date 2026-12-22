@@ -22,12 +22,12 @@ export function readDecision(args) {
   return { kind: args.kind, ...extra, ...Object.fromEntries(Object.keys(needs).map((k) => [k, typeof args[k] === 'number' ? args[k] : String(args[k]).trim()])) };
 }
 
-/** All decisions on the board: { made, open, answered, stopped }, each entry { seq, ts, ...decision }. An answered question carries its `question`. */
+/** All decisions on the board: { made, open, answered, stopped }, each entry { seq, ts, ...decision }. An answered question carries its `question`. A question with `adds` is about everything the plan file has new, so the last one stands for the earlier ones. */
 export function decisionsOf(posts) {
   const all = posts.filter((p) => p.kind === 'decision' && p.decision).map((p) => ({ seq: p.seq, ts: p.ts, ...p.decision }));
   const of = (kind) => all.filter((d) => d.kind === kind);
   const answered = of('answered').map((d) => ({ ...d, question: all.find((q) => q.seq === d.answers) }));
-  return { made: of('made'), open: of('ask').filter((q) => !answered.some((a) => a.answers === q.seq)), answered, stopped: of('stopped') };
+  return { made: of('made'), open: of('ask').filter((q) => !answered.some((a) => a.answers === q.seq) && !(q.adds && of('ask').some((n) => n.adds && n.seq > q.seq))), answered, stopped: of('stopped') };
 }
 
 /** The open question `d` answers. Throws unless the person has written since it was asked. */
@@ -37,21 +37,21 @@ export function answeredQuestion(d, posts) {
   const reply = posts.find((p) => p.seq === d.person_post);
   if (!reply?.as_person) throw new Error(`#${d.person_post} is not a post by the person. Only they answer #${question.seq}; until then its default holds: ${question.default}`);
   if (reply.seq < question.seq) throw new Error(`#${reply.seq} was written before #${question.seq} was asked. Wait for an answer that comes after it.`);
-  if (!question.finish_line) return { question, reply };
-  // Another finish line is the person's own yes or no, in their words, not the coordinator's reading of them; their latest one counts.
+  if (!question.finish_line && !question.adds) return { question, reply };
+  // Another finish line, or more than was approved, is the person's own yes or no, in their words, not the coordinator's reading of them; their latest one counts.
   const answer = new RegExp(`#${question.seq}[\\s:,.*]{1,5}(yes|no|ja|nej)(?![\\p{L}\\p{N}])`, 'giu');
   const saidIn = (p) => new Set([...p.text.matchAll(answer)].map((m) => /^[yj]/i.test(m[1])));
   const last = posts.findLast((p) => p.as_person && p.seq > question.seq && saidIn(p).size);
   if (last && last.seq !== reply.seq) throw new Error(`The person's latest answer to #${question.seq} is #${last.seq}: use that one.`);
   const said = saidIn(reply);
-  if (said.size !== 1) throw new Error(`#${reply.seq} does not answer it. A new finish line needs the person's own answer: ask them to write "#${question.seq} yes" or "#${question.seq} no".`);
+  if (said.size !== 1) throw new Error(`#${reply.seq} does not answer it. ${question.adds ? 'Something new' : 'A new finish line'} needs the person's own answer: ask them to write "#${question.seq} yes" or "#${question.seq} no".`);
   return { question, reply, approved: [...said][0] };
 }
 
 /** The board post for a decision; `seq` is the number it gets. */
 export function decisionText(d, seq) {
   if (d.kind === 'made') return `Decided: ${d.what}\nWhy: ${d.why}\nEvidence: ${d.evidence}\nUndo: ${d.undo}`;
-  if (d.kind === 'ask') return `Question for you: ${d.what}\nWhy it is yours: ${d.why}\n${d.finish_line ? `Finish line you approved:\n${d.was}\nNew finish line:\n${d.finish_line}\n` : ''}Until you answer: ${d.default}\nThe work goes on around it. To answer, write ${d.finish_line ? `"#${seq} yes" or "#${seq} no"` : `#${seq} and what you want`} in the Quest panel.`;
+  if (d.kind === 'ask') return `Question for you: ${d.what}\nWhy it is yours: ${d.why}\n${d.finish_line ? `Finish line you approved:\n${d.was}\nNew finish line:\n${d.finish_line}\n` : ''}Until you answer: ${d.default}\nThe work goes on around it. To answer, write ${d.finish_line || d.adds ? `"#${seq} yes" or "#${seq} no"` : `#${seq} and what you want`} in the Quest panel.`;
   if (d.kind === 'answered') return `You answered #${d.answers} in #${d.person_post}. Now: ${d.what}`;
   return `Stopped ${/^\d+$/.test(d.step) ? `step ${d.step}` : d.step}: ${d.why}\nNeeded: ${d.what}`;
 }
@@ -66,7 +66,8 @@ export function decisionBlocks(posts, { stopped = decisionsOf(posts).stopped, sw
     ],
     decided: [
       ...made.map((d) => `- #${d.seq} ${flat(d.what)} Why: ${flat(d.why)}. Evidence: ${flat(d.evidence)}. Undo: ${flat(d.undo)}`),
-      ...(switches ? posts.filter((p) => p.kind === 'switched') : []).map((p) => `- #${p.seq} ${flat(p.text)}. Undo: swarm_switch back`),
+      // One that left the approved plan is a decision already.
+      ...(switches ? posts.filter((p) => p.kind === 'switched' && !made.some((d) => d.switched === p.seq)) : []).map((p) => `- #${p.seq} ${flat(p.text)}. Undo: swarm_switch back`),
     ],
     answered: answered.map(({ question: q, ...d }) => [
       `- #${d.answers} ${flat(q?.what)}`,

@@ -27,7 +27,7 @@ const mocks = {
   "gpui-base": `const m = () => globalThis.__mk("x"); export const h_flex = () => globalThis.__mk("h_flex"); export const v_flex = () => globalThis.__mk("v_flex");
     export const ScrollHandle = { new: () => ({}) }; export const TextView = { markdown: m }; export const Popover = { new: m };
     export const InputState = { new: () => ({ value: () => "", set_value() {}, on() {} }) }; export const Input = { new: m };`,
-  herdr: `const no = () => {}; export const appHome = () => "/h"; export const home = () => "/h"; export const window = () => ({ visible: true });
+  herdr: `const no = () => {}; export const appHome = () => "/h"; export const home = () => "/h"; export const window = () => ({ visible: true }); export const settings = () => ({ zoom: 1 });
     export const checking = () => false; export const closeOverlay = no; export const exec = async () => ({ code: 0, stdout: "{}", stderr: "" });
     export const focused = () => ({ terminal: "t1" }); export const agents = () => []; export const nextCommand = () => new Promise(no);
     export const notify = no; export const openOverlay = no; export const run = no; export const readTextFile = async () => null; export const writeTextFile = async () => null;

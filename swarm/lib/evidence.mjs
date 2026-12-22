@@ -568,12 +568,13 @@ function checksFor({ level, formal }) {
 
 /**
  * The report's part about proof, built only from what was saved, so nothing is called working without a command, its
- * output and a commit: { level, proven, notProven, unexplained, text }.
+ * output and a commit: { level, proven, notProven, unexplained, left, text }.
  * - `level` is proofLevel's answer for the final change.
  * - `steps` are { id, title, result, proofs, builders, changed }; a proof may carry `post`, its number on the board.
  * - `proofs` are those of the whole quest, each with the `check` it is for; `skipped` says { check, why }.
  * - `testers` are those who tested a step: above Quick the judge should be someone else.
- * `unexplained` are the checks of this level that have no proof that counts and no reason: the report waits for those.
+ * `unexplained` are the checks of this level that have no proof that counts and no reason: the report waits for those. `left` are those
+ * with a reason: the report opens with them.
  */
 export function evidenceReport({ level = proofLevel(), steps = [], points = [], answers = [], proofs = [], skipped = [], testers = [], builders, head, changed, git } = {}) {
   const facts = factsOf({ builders, head, changed, git });
@@ -582,6 +583,7 @@ export function evidenceReport({ level = proofLevel(), steps = [], points = [], 
   const proven = [];
   const notProven = [];
   const unexplained = [];
+  const left = [];
 
   for (const step of list(steps)) {
     const label = `Step ${flat(step.id, 20)} (${flat(step.title, 100)})`;
@@ -601,7 +603,8 @@ export function evidenceReport({ level = proofLevel(), steps = [], points = [], 
     notProven.push(...failing.map((p) => `- Failed: ${name}. \`${flat(p.command)}\` ended with exit code ${p.exit} on ${onCommit(p.commit)}${why ? `. Why it is left: ${why}` : ''}`));
     if (good.length) continue;
     const lack = given.length ? `Its proof does not count: ${lacks.at(-1).join('; ')}` : '';
-    if (!why) unexplained.push(`- ${name} (${check}). ${lack || 'Nobody ran it'}`);
+    if (why) left.push(`- ${name}. ${failing.length ? 'It failed, and was left' : 'Skipped'}: ${why}`);
+    else unexplained.push(`- ${name} (${check}). ${lack || 'Nobody ran it'}`);
     if (!failing.length) notProven.push(`- Not run: ${name}. ${[lack, (why || !lack) && `Why: ${why || 'no reason given'}`].filter(Boolean).join('. ')}`);
   }
 
@@ -621,5 +624,5 @@ export function evidenceReport({ level = proofLevel(), steps = [], points = [], 
     block('Works, with its proof:', proven),
     block('Not proven:', notProven),
   ].join('\n\n');
-  return { level: level.level, proven, notProven, unexplained, text };
+  return { level: level.level, proven, notProven, unexplained, left, text };
 }

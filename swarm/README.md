@@ -21,11 +21,13 @@ This installs:
 2. `swarm_list`: lists active or historical swarms in `$HERDR_APP_HOME/data/herdr-swarm/`.
 3. `swarm_plan`: creates or updates `plan.json` and `members.json` (including optional `failover` chain and `auto_failover`).
 4. `swarm_add`: picks an installed provider automatically when `provider: "auto"` (or omitted), creates isolated git worktrees (when `workspace: "worktree"`), launches clickable `herdr-chat-subagent` terminals via `hc run --bg --json`, and posts the public brief. Optional `worktree_root`, `setup` (command run in the new worktree before the worker wakes; failure posts a blocked note and skips the wake) and `base` (fetches, then branches from that ref; `baseSha` goes in `members.json`) can be set on `swarm_plan` and overridden per worker. Each worktree gets a row in `~/.nova/worktrees.md` (override with `NOVA_WORKTREES_FILE`), marked `merged` or removed on `swarm_kill`.
+   In a quest with side quests also `step` and `lane` (builder, checker, researcher, prover).
 5. `swarm_post`: appends `#seq` posts to `board.jsonl` and wakes `@mentioned` workers or `@coordinator` via `hc send`.
 6. `swarm_read`: returns board messages (`since`/`seqs`), live `hc ls` worker states, worker `rateLimit` status + failover suggestions, and 0-token stall diagnostics.
 7. `swarm_switch`: switches a worker, group, or `"all"` (with optional `only_provider`) onto another provider/model in-place via `herdr-chat-host op switch_provider`, preserving the terminal tab, git worktree, bypass permissions, and redacted conversation checkpoint.
 8. `swarm_council`, `swarm_propose`, `swarm_decide`, `swarm_report`: the gate calls below.
-9. `swarm_kill`: refuses to discard uncommitted edits or unmerged commits unless `force: true`, then closes `hc` terminals and removes merged worktrees.
+9. `swarm_kill`: refuses to discard uncommitted edits or unmerged commits unless `force: true`, then closes `hc` terminals and removes merged worktrees. With `name: "all"` it first copies the quest to the project's notes (see Closing).
+10. `swarm_side_quest`: for the coordinators of a quest with side quests: the next step from the saved lists, and what they record there.
 
 ## Approval gate
 
@@ -46,19 +48,40 @@ This installs:
 |---|---|---|---|
 | Finish line | `finishLine.text`, frozen at approval from "## Done when" | `swarm_propose` (missing), `swarm_plan` and `swarm_report` (changed). `swarm_decide` with `finish_line` and the person's own "#N yes" changes it | `lib/pipeline.mjs` |
 | Decisions | board posts of kind `decision` with a `decision` object (`made`, `ask`, `answered`, `stopped`) | `swarm_decide`; `swarm_report` lists them all; `swarm_read` returns them as `decisions` | `lib/decisions.mjs` |
-| Test results | `verdict: {result, commit, step, repo}` on a tester's post; `building` (steps, frozen at approval) | `swarm_post` (form, commit known to git), `swarm_report` (every building step VERIFIED, its files unchanged up to the final commit, or stopped) | `lib/verdicts.mjs` |
+| Test results | `verdict: {result, commit, step, repo}` on a tester's post; `building` (steps, frozen at approval) | `swarm_post` (form, commit known to git), `swarm_report` (every building step VERIFIED, its files unchanged up to the final commit, or stopped; files no step owns unchanged since a VERIFIED of the whole; nothing uncommitted or on a newer branch) | `lib/verdicts.mjs` |
 | Proof and eval | `proof` (what "## Proof" and "## Eval" say) and `proofLevel`, frozen at approval, the level only ever raised; `evidence: {step, proofs, touches, gated, answers}` on a post | `swarm_propose` (form, level too low), `swarm_plan` and `swarm_report` (points changed), `swarm_post` (a VERIFIED needs command, output, exit 0, commit and `touches`; a model only for an approved rule; from the sender's own terminal), `swarm_report` (a check of the level with neither proof nor reason) | `lib/evidence.mjs` |
 | Approved designs | `designs.json` | `swarm_propose` | `lib/pipeline.mjs` |
 | Small job | `smallJob: true` (`false` once taken back) | `swarm_plan`, `swarm_add` (one researcher), `swarm_propose` (one building step) | `lib/pipeline.mjs` |
-| Model and effort | `agents` and `size`, frozen at approval; `agentFailures`; `effort` in `members.json` | `swarm_propose` (form), `swarm_add` (the plan's values; the effort is set and read back before the brief is sent) | `lib/agents.mjs` |
+| Model and effort | `agents` and `size`, frozen at approval; `agentFailures`; `effort` in `members.json` | `swarm_propose` (form), `swarm_add` (the plan's values; the effort is set and read back before the brief is sent), `swarm_switch` (another model needs a reason and becomes a decision) | `lib/agents.mjs` |
 | Quota | `usage-limits.state` in `shared.json`, saved by the usage-limits panel | `swarm_add`; shown by `swarm_models` | `lib/quota.mjs` |
 
 - A new plan check is a function `(text, context) => [failure]` in `PLAN_CHECKS`; what approval freezes is in `frozenAtApproval`; what the report waits for is in `testedNow` in `bin/herdr-swarm.mjs`.
-- The level comes from the plan, what testers say and the real change: `git diff` from the commit at the approval (`start`), or an older one a worker's branch began at, to the final commit. Lines git cannot show make it Strict. `proofFacts` asks git before the lock, `testedNow` decides inside it. A quest approved without `proof` skips all of this.
+- The level comes from the plan, what testers say and the real change: `git diff` from the commit at the approval (`start`), or an older one a worker's branch began at, to the final commit. Lines git cannot show make it Strict. `proofFacts` asks git before the lock, `provenNow` decides inside it. A quest approved without `proof` skips all of this.
 - `install.sh swarm` installs every file under `skill/quest/` and removes one it installed before that is no longer there (listed in `.shipped`).
+- What was approved is kept a second time in `approved.json`: `rules` and `smallJob` from the start, and every field `frozenAtApproval` returns (named in `approvedFields`). `updatePlan` writes both files. When an older session saved `plan.json` without them, `readPlan` puts them back and says so in `putBack`, which the panel gets and the report prints.
+- The effort levels in `lib/agents.mjs` are copied from `herdr-chat/host/providers`; a test fails when they differ.
 - Quota numbers older than an hour, failed or missing are "not shown" and stop nothing.
-- Without a git repository a test result is saved and the report says "not checked by git".
+- In a folder without git a test result needs no commit, and the report says "no commit: this folder has no git". Git that does not answer is not the same: then nothing is saved or reported until it does.
 - Like the approval gate, this stops mistakes. It does not stop an agent that edits the files itself or hides which terminal it runs in.
+
+## Pause, limits and how many at once
+
+- `herdr-swarm pause|resume <swarm_id> [side quest]` is the person's (CLI only, refused in an agent's terminal like `approve`). It is saved in `run.json`: nobody new starts, whoever is at work finishes, posts to agents at rest are held and sent at Resume.
+- One gate for every start (`takePlace` and `confirmPlace`): at most 12 at work, coordinators not counted; not below 25% free memory; not when the quota is used up. It says which one it was.
+- "## Quota limit" in the plan (`- leave: 30%`, `- agent runs: 40`): the quest pauses itself there, says why and when the quota comes back, and waits for the person. `leave` counts where the provider shows its quota, `agent runs` where it does not.
+
+## Side quests
+
+Only for a plan with "## Side quests" (`skill/quest/side-quests.md`); every other quest skips all of this.
+
+- `lib/side-quests.mjs` holds the rules and is pure: no clock, files, git or processes. The engine saves its lists in `side-quests.json` (steps with their lanes, files, cases, the journey) and asks git before the lock, never inside it. When the lists changed in between, it asks again.
+- `swarm_propose` checks the section and `approve` saves the lists. `swarm_add` takes a step and a lane. `swarm_post` records what a builder changed and what a tester checked, only from a saved test result. `swarm_report` waits until every side quest is finished or stopped.
+- No orchestrator is needed to go on: `sideTick` gives back the places of agents that are gone, wakes a coordinator whose next step changed, and pauses at the quota limit. One process does it: the orchestrator's, or the first side coordinator's when it is gone.
+- The panel gets `selected.hallView` from `hallView`: `{ paused?, sideQuests, members }`, only `paused` in a quest without side quests, or `{ error }` in words when the lists cannot be read.
+
+## Closing
+
+`swarm_kill` with `name: "all"` and `archive-finished` first copy the approved plan, the last report, the decisions, the test results with their proofs and the side quests' lists, without secrets, logs or chats. They go to `~/.nova/home/projects/<project>/quests/<swarm_id>/`: the project is the row in the table of `projects/README.md` that names the repository. Without one they go to `$HERDR_APP_HOME/data/quest-records/<swarm_id>/`. Another copy that is there already stays, and this one goes beside it. The answer has `record: { dir, note? }`. When no place takes it, nobody is stopped and the error has `noRecord: true`; `withoutRecord: true` closes all the same and gives `notSaved`. Tests set `NOVA_PROJECTS_DIR`. `lib/closing.mjs` decides what is copied.
 
 ## Saving: one lock per quest
 
@@ -85,6 +108,8 @@ herdr-swarm list
 herdr-swarm status <swarm_id>
 herdr-swarm read <swarm_id> [since]
 herdr-swarm switch <swarm_id> <name|all> [provider|auto] [model]
+herdr-swarm pause <swarm_id> [side quest]
+herdr-swarm resume <swarm_id> [side quest]
 herdr-swarm logs [swarm_id] [--tail N] [--follow] [--json]
 herdr-swarm call --list
 herdr-swarm call swarm_plan '{"title":"Auth fix"}'

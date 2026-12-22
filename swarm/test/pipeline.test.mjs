@@ -5,8 +5,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createServer } from '../bin/herdr-swarm.mjs';
-import { readMembers, readPlan, readPosts, updatePlan } from '../lib/store.mjs';
+import { LEVELS } from '../lib/agents.mjs';
+import { readMembers, readPlan, readPosts, updateMembers, updatePlan } from '../lib/store.mjs';
 
 const step = (n, name, owner, owns, after) => `### Step ${n}: ${name}\n- owner: ${owner}\n- owns: ${owns}\n- done: tests pass\n${after ? `- after: ${after}\n` : ''}\n`;
 const DONE = '## Done when\n- `npm test` ends with 0 failures\n\n';
@@ -34,8 +36,10 @@ function setup({ git = false, chat = {} } = {}) {
   const exec = async (file, args, opts = {}) => {
     calls.push([path.basename(file), ...args]);
     if (file === 'which') return ok(`/bin/${args[0]}\n`);
+    if (file === 'agy' && args[0] === 'models') return s.agyModels ? ok(s.agyModels) : { code: 1, stdout: '', stderr: '' };
     if (file === 'memory_pressure') return ok('System-wide memory free percentage: 65%\n');
     if (file === 'git') {
+      if (s.gitDown?.(args.slice(2))) return { code: 124, stdout: '', stderr: '' }; // the time limit
       if (!git) return { code: 128, stdout: '', stderr: 'not a git repository' };
       try { return ok(execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })); } catch (e) {
         if (opts.allowFail) return { code: e.status, stdout: String(e.stdout), stderr: String(e.stderr) };
@@ -108,6 +112,7 @@ test('rules: a gated quest gets the new rules when it is created, and no later s
   assert.equal(s.plan().rules, 1);
   const tries = [{}, { plan_file: '' }, { approval: true }, { tasks: { a: 'b' }, failover: [] }, { coordinator_terminal: 't1' }];
   for (const args of tries) { await s.replan(args); assert.equal(s.plan().rules, 1, JSON.stringify(args)); }
+  for (const kind of ['decision', 'switched', ' Decision']) await assert.rejects(s.call('swarm_post', { from: 'coordinator', text: 'x', kind }), /reserved/, kind);
   await assert.rejects(s.replan({ approval: false }), /gated/);
   await assert.rejects(s.replan({ rules: 0 }), /Unknown argument/);
   await s.make('t9').callTool('swarm_plan', { swarm_id: s.id, title: 'Q', coordinator_terminal: 't9' });
@@ -123,6 +128,99 @@ test('rules: a quest made before them stays without, and swarm_plan keeps fields
   await s.replan({ failover: ['claude'] });
   await s.replan({ plan_file: '' });
   assert.equal(path.basename(s.plan().planFile), 'plan.md', 'a cleared plan_file does not come back');
+  for (const kind of ['decision', 'switched']) assert.ok((await s.call('swarm_post', { from: 'coordinator', text: 'x', kind })).seq, `${kind} is posted as before`);
+  for (const kind of ['approved', 'report']) await assert.rejects(s.call('swarm_post', { from: 'coordinator', text: 'x', kind }), /reserved/);
+});
+
+test('rules: a plan file with Windows line endings goes from propose to report, and its sha is that of the file on disk', async () => {
+  for (const start of ['', '\ufeff']) {
+    const s = setup();
+    const text = start + PLAN.replaceAll('\n', '\r\n');
+    s.write(text);
+    await s.start();
+    assert.equal(await s.failures(), '');
+    const sha = createHash('sha256').update(fs.readFileSync(s.planFile)).digest('hex');
+    assert.equal(s.plan().council.planSha, sha);
+    await s.srv.approve(s.id, { sha });
+    assert.equal(s.plan().finishLine.text, '- `npm test` ends with 0 failures');
+    assert.deepEqual(s.plan().building.map((b) => [b.id, b.name, b.owns]), [['1', 'core', ['src/core']], ['2', 'ui', ['src/ui']]]);
+    await s.prove();
+    await s.call('swarm_report', { text: 'x' });
+  }
+});
+
+/** plan.json as a session from before these rules saves it: without the fields it does not know, or with older ones. */
+const saveAsBefore = (s, change) => {
+  const file = path.join(s.appHome, 'data', 'herdr-swarm', s.id, 'plan.json');
+  const plan = JSON.parse(fs.readFileSync(file, 'utf8'));
+  change(plan);
+  fs.writeFileSync(file, JSON.stringify(plan));
+  return () => JSON.parse(fs.readFileSync(file, 'utf8'));
+};
+const FROZEN = ['rules', 'finishLine', 'size', 'agents', 'building'];
+
+test('approved values: an older session that saves the plan without them loses nothing, and the panel and the report say that it did', async () => {
+  const s = await setup().approve();
+  const approved = s.plan();
+  assert.equal(approved.putBack, undefined);
+  const onDisk = saveAsBefore(s, (p) => { for (const f of FROZEN) delete p[f]; p.updatedAt = 7; });
+  for (const f of FROZEN) assert.deepEqual(s.plan()[f], approved[f], f);
+  assert.deepEqual(onDisk().agents, approved.agents, 'also on disk, for whoever reads the file itself');
+  assert.equal(s.plan().updatedAt, 7, 'the rest of what it saved stays');
+  const selected = JSON.parse(JSON.stringify((await s.srv.runStudioSnapshot({ swarm_id: s.id })).selected));
+  assert.match(selected.plan.putBack.text, /older session.*finish line.*models/);
+  assert.deepEqual(selected.plan.putBack.fields, FROZEN);
+
+  saveAsBefore(s, (p) => { p.agents = [{ ...p.agents[0], model: 'haiku' }]; p.finishLine = { text: '- `true`' }; delete p.putBack; });
+  assert.deepEqual(s.plan().agents, approved.agents, 'what was approved wins over what plan.json says now');
+  assert.match(s.plan().finishLine.text, /0 failures/);
+  assert.deepEqual(s.plan().putBack.fields, FROZEN);
+  s.write(PLAN.replace(DONE, OTHER));
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /finish line/);
+  s.write(PLAN);
+  await s.prove();
+  await s.call('swarm_report', { text: 'x' });
+  assert.match(s.posts().at(-1).text, /older session/);
+});
+
+test('approved values: a change made by these rules is the approved one from then on, and before approval only the rules and the small job are kept', async () => {
+  const s = await setup().start({ small_job: true });
+  saveAsBefore(s, (p) => { delete p.rules; delete p.smallJob; });
+  assert.deepEqual([s.plan().rules, s.plan().smallJob], [1, true]);
+  await s.replan({ small_job: false });
+  saveAsBefore(s, (p) => { delete p.smallJob; });
+  assert.equal(s.plan().smallJob, false);
+  s.edit((p) => { p.stage = 'council'; p.finishLine = { text: '- `half an approval`' }; p.approvedFields = ['finishLine']; });
+  saveAsBefore(s, (p) => { delete p.finishLine; });
+  assert.equal(s.plan().finishLine, undefined, 'an approval that was stopped half way can be made again');
+  const u = await setup().approve();
+  u.edit((p) => { p.fromLater = { sha: 'a' }; p.approvedFields.push('fromLater'); });
+  saveAsBefore(u, (p) => { delete p.fromLater; delete p.approvedFields; });
+  assert.deepEqual(u.plan().fromLater, { sha: 'a' }, 'any field that is approved with the plan is kept');
+
+  const t = await setup().approve();
+  t.edit((p) => { p.finishLine = { text: '- `new`', changedBy: 9 }; });
+  assert.equal(t.plan().putBack, undefined);
+  saveAsBefore(t, (p) => { p.finishLine = { text: 'old' }; });
+  assert.equal(t.plan().finishLine.text, '- `new`');
+});
+
+test('approved values: a quest from before the rules gets no such file, and a file that is broken changes nothing', async () => {
+  const s = await setup().start();
+  const file = path.join(s.appHome, 'data', 'herdr-swarm', s.id, 'approved.json');
+  assert.ok(fs.existsSync(file));
+  s.edit((p) => { delete p.rules; });
+  assert.equal(s.plan().rules, undefined);
+  assert.ok(!fs.existsSync(file));
+  const t = await setup().approve();
+  const broken = path.join(t.appHome, 'data', 'herdr-swarm', t.id, 'approved.json');
+  for (const text of ['{"rules":1,', '[]', 'null', '7']) {
+    const before = t.plan();
+    fs.writeFileSync(broken, text);
+    assert.deepEqual(t.plan(), before, text);
+  }
+  t.edit((p) => { p.updatedAt = 8; });
+  assert.equal(JSON.parse(fs.readFileSync(broken, 'utf8')).size, 'medium', 'the next change writes it anew');
 });
 
 // ---- Decisions ----
@@ -234,10 +332,15 @@ test('finish line: it changes only when the person names the question, and the r
   await assert.rejects(answer({ approved: true }), /Unknown argument/, 'the coordinator does not say what the person meant');
   await s.srv.personPost(s.id, `#${seq}: Yes, three is ok`);
   assert.match(s.plan().finishLine.text, /0 failures/);
+  await s.post('check', 'VERIFIED 1234567 whole quest');
   await answer();
   assert.match(s.plan().finishLine.text, /at most 3/);
   await assert.rejects(s.call('swarm_report', { text: 'x' }), /finish line/, 'the plan file has to say the same');
   s.write(PLAN.replace(DONE, OTHER));
+  await s.call('swarm_report', { text: 'Built.' });
+  assert.match(s.posts().at(-1).text, /^## Needs you\n- The finish line was not checked on the final code: it changed in #\d+, after VERIFIED by @check/);
+  await s.srv.personPost(s.id, 'go on');
+  await s.post('check', 'VERIFIED 1234567 whole quest');
   await s.call('swarm_report', { text: 'Built.' });
   const { text } = s.posts().at(-1);
   assert.match(text, /^## Needs you\n- Nothing\.\n\n## Finish line\n- `npm test` ends with at most 3 failures/);
@@ -255,6 +358,20 @@ test('finish line: a "no" from the person leaves it, and one can only be asked f
   assert.match(s.plan().finishLine.text, /0 failures/);
 });
 
+test('finish line: a new one that the plan file could never repeat is refused with what to send; its own heading is dropped', async () => {
+  const s = await setup().approve();
+  await s.prove();
+  for (const bad of ['- `make check`\n## Also\n- `npm run e2e`', '### Step 9: more\n- `make check`', '- `make check`\n## Done when\n- `npm t`', '```\nmake check']) {
+    await assert.rejects(s.call('swarm_decide', { ...ASK, finish_line: bad }), /only the lines that go under "## Done when".*no headings/s, bad);
+  }
+  const { seq } = await s.call('swarm_decide', { ...ASK, finish_line: '## Done when\r\n- `make check` passes\r\n' });
+  await s.srv.personPost(s.id, `#${seq} yes`);
+  await s.call('swarm_decide', { kind: 'answered', what: 'go', answers: seq, person_post: seq + 1 });
+  assert.equal(s.plan().finishLine.text, '- `make check` passes');
+  s.write(PLAN.replace(DONE, '## Done when\n- `make check` passes\n\n'));
+  await s.call('swarm_report', { text: 'x' });
+});
+
 // ---- Approved designs ----
 
 test('designs: a plan that names an approved design nobody saved is refused, and passes once it is saved', async () => {
@@ -270,6 +387,10 @@ test('designs: a plan that names an approved design nobody saved is refused, and
   await s.srv.design(s.id, 'add', ['--canvas', canvas, '--board', 'Guild House']);
   assert.equal(await s.failures(section('- `Guild House.dc.html`: the hall')), '');
   assert.match(await s.failures(section('- `Guild House.dc.html` and `MyGuild House.dc.html`')), /MyGuild House\.dc\.html/);
+  for (const title of ['Approved design', 'Designs', 'designs:', 'Approved designs (two)']) {
+    assert.match(await s.failures(section('- `Never.dc.html`').replace('## Approved designs', `## ${title}`)), /Never\.dc\.html.*never saved/, title);
+  }
+  assert.equal(await s.failures(section('- `Never.dc.html`').replace('## Approved designs', '## Designs we turned down')), '');
   const t = Date.now();
   await s.failures(section('.dc.html '.repeat(20000)));
   assert.ok(Date.now() - t < 5000, 'a long section is not slow');
@@ -288,6 +409,33 @@ test('agents: the plan names each one with model, effort and reason, or it is re
   assert.match(await s.failures(PLAN.replace(', because it is routine work', '')), /- ui-dev \(builder\): claude sonnet medium/);
   assert.match(await s.failures(PLAN.replace('- check ', '- ui-dev ')), /@ui-dev twice/);
   assert.equal(await s.failures(PLAN), '');
+});
+
+test('agents: the plan says the real model and effort where the provider lists them, and no level it does not have', async () => {
+  const s = await setup().start();
+  const ui = (to) => s.failures(PLAN.replace('claude sonnet medium', to));
+  assert.match(await ui('claude sonnet default'), /@ui-dev.*effort.*low, medium, high, xhigh, max/);
+  assert.match(await ui('claude default medium'), /@ui-dev.*model.*opus, sonnet, haiku/);
+  assert.match(await ui('claude Default medium'), /@ui-dev.*model/);
+  assert.match(await ui('claude sonnet minimal'), /@ui-dev.*claude has no effort "minimal".*low, medium, high, xhigh, max/);
+  assert.match(await ui('agy gemini-x max'), /@ui-dev.*agy has no effort "max"/);
+  assert.equal(await ui('codex default default'), '', 'codex says its levels only once its model runs');
+  assert.equal(await ui('claude claude-opus-5-5 max'), '');
+
+  const lists = (models) => { s.agyModels = models; return ui('agy default high'); };
+  assert.equal(await lists(''), '', 'no list to be read: the plan goes through');
+  const t = await setup().start();
+  t.agyModels = 'gemini-4-neon-high\tGemini 4 Neon (High)\n';
+  assert.match(await t.failures(PLAN.replace('claude sonnet medium', 'agy default high')), /@ui-dev.*model.*gemini-4-neon-high/);
+});
+
+test('agents: the levels in the plan check are those of the chat host', async () => {
+  const host = (file) => fs.readFileSync(path.join(LIB, '..', 'herdr-chat', 'host', 'providers', file), 'utf8');
+  const list = (text, re) => JSON.parse(re.exec(text)[1]);
+  assert.deepEqual(LEVELS, {
+    claude: list(host('claude/adapter.ts'), /const EFFORT_LEVELS = (\[[^\]]*\])/),
+    agy: list(host('agy/profile.ts'), /thinkingLevels: (\[[^\]]*\])/),
+  });
 });
 
 test('agents: each one starts with exactly the model and effort of the approved plan, set before its brief is sent', async () => {
@@ -338,6 +486,13 @@ test('agents: when the effort cannot be set the agent is stopped, the board says
   await s.add('core-dev', { effort: 'medium', reason: 'high is not offered' });
   assert.match(s.posts().find((p) => p.decision).decision.what, /@core-dev.*claude opus medium.*claude opus high/);
   assert.equal(s.members()['core-dev'].effort, 'medium');
+
+  const chat = { levels: ['low'] };
+  const again = await setup({ chat }).approve();
+  await assert.rejects(again.add('core-dev'), /offers/);
+  chat.levels = undefined;
+  await again.add('core-dev');
+  assert.deepEqual(again.plan().agentFailures, {}, 'a good start as planned: the old failure is no reason to depart any more');
 });
 
 test('agents: a switch keeps the effort or says that it could not, and the report lists it', async () => {
@@ -371,8 +526,45 @@ test('agents: only the coordinator departs from the approved plan, and nobody ca
   await assert.rejects(as('swarm_add', { name: 'mine', provider: 'claude', model: 'opus', effort: 'max', reason: 'I want help' }), /coordinator only/);
   await assert.rejects(worker.callTool('swarm_switch', { swarm_id: s.id, name: 'ui-dev', provider: 'claude', model: 'opus' }), /coordinator only/);
   await assert.rejects(s.post('core-dev', 'Switched @x', 'switched'), /reserved/);
-  await s.call('swarm_switch', { name: 'ui-dev', provider: 'claude', model: 'opus' });
-  assert.match(s.posts().at(-1).text, /claude sonnet to claude opus.*no reason given/);
+  await assert.rejects(s.post('coordinator', 'x', 'switched'), /reserved/);
+});
+
+test('agents: a switch to another model than planned needs a reason and is a decision by itself; back to the plan needs none', async () => {
+  const s = await setup().approve();
+  await s.add('core-dev');
+  await s.add('ui-dev');
+  const made = () => s.posts().filter((p) => p.decision?.kind === 'made').map((p) => p.decision);
+  for (const other of [{ model: 'haiku' }, { provider: 'codex' }, { provider: 'claude', model: 'opus' }, { provider: 'auto' }, {}, { provider: 'codex', reason: ' ' }]) {
+    await assert.rejects(s.call('swarm_switch', { name: 'ui-dev', ...other }), /@ui-dev.*claude sonnet medium.*reason/s, JSON.stringify(other));
+  }
+  await assert.rejects(s.call('swarm_switch', { name: 'all', provider: 'claude', model: 'opus' }), /@ui-dev/);
+  assert.ok(!s.calls.some((c) => c.includes('switch_provider')), 'none of them, also not the one that would have been as planned');
+  await s.call('swarm_switch', { name: 'ui-dev', provider: 'claude', model: 'opus', reason: 'it needs more care' });
+  assert.equal(made().length, 1);
+  assert.match(made()[0].what, /@ui-dev from claude sonnet to claude opus/);
+  assert.equal(made()[0].why, 'it needs more care');
+  assert.match(made()[0].evidence, /approved plan.*claude sonnet medium/);
+  await s.call('swarm_switch', { name: 'ui-dev', provider: 'claude', model: 'sonnet' });
+  assert.equal(made().length, 1, 'back to what the person approved');
+  for (const n of [1, 2]) await s.call('swarm_decide', { kind: 'stopped', step: String(n), what: 'w', why: 'y' });
+  await s.call('swarm_report', { text: 'x' });
+  const { text } = s.posts().at(-1);
+  assert.equal(text.match(/ui-dev from claude sonnet to claude opus/g).length, 1, 'the report lists it once');
+  assert.match(text, /ui-dev from claude opus to claude sonnet/);
+  const old = await setup().start({ approval: false });
+  await old.add('w', { provider: 'claude' });
+  await old.call('swarm_switch', { name: 'w', provider: 'codex' });
+  assert.equal(old.posts().at(-1).kind, 'switched');
+});
+
+test('agents: when the watchdog moves an agent whose quota is used up, it gives the reason itself', async () => {
+  const s = setup({ chat: { rateLimit: { message: '5h limit reached' } } });
+  await s.approve({ auto_failover: true });
+  await s.add('core-dev');
+  await s.srv.runWatchdogTick({ swarmId: s.id });
+  const d = s.posts().find((p) => p.decision)?.decision;
+  assert.match(d.what, /@core-dev from claude opus to /);
+  assert.match(d.why, /5h limit reached/);
 });
 
 test('agents: a quest without these rules starts them as before', async () => {
@@ -533,8 +725,7 @@ test('results: a tester answers VERIFIED, NOT VERIFIED or INCONCLUSIVE with comm
   assert.equal(s.posts().at(-1).kind, 'review', 'only a pass ends the step');
   assert.match(r.note, /not a pass/);
   await s.add('core-dev');
-  await s.post('core-dev', `VERIFIED ${c} step 1`);
-  assert.equal(s.posts().at(-1).verdict, undefined, 'a builder does not check itself');
+  await assert.rejects(s.post('core-dev', `VERIFIED ${c} step 1`), /no tester/, 'a builder does not check itself');
 });
 
 test('results: the report waits until every building step is VERIFIED for the code as it is at the end', async () => {
@@ -565,7 +756,7 @@ test('results: the report waits until every building step is VERIFIED for the co
   await s.srv.personPost(s.id, 'go on');
   await say(`VERIFIED ${git('rev-parse', 'HEAD')} step 2`);
   await report();
-  assert.match(s.posts().at(-1).text, /^## Needs you\n- Nothing/, 'a step that passed later is not stopped any more');
+  assert.doesNotMatch(s.posts().at(-1).text, /Stopped/, 'a step that passed later is not stopped any more');
   await s.srv.personPost(s.id, 'go on');
   await assert.rejects(report({ commit: '--output=x' }), /commit/);
 });
@@ -599,7 +790,7 @@ test('results: a step whose files git does not know is compared as a whole, and 
   await none.check();
   for (const n of [1, 2]) await none.post('check', `VERIFIED 1234567 step ${n}`);
   await none.call('swarm_report', { text: 'x' });
-  assert.match(none.posts().at(-1).text, /not checked by git/);
+  assert.match(none.posts().at(-1).text, /no commit: this folder has no git/);
 });
 
 test('results: a test result counts only from the tester\'s own terminal', async () => {
@@ -621,8 +812,7 @@ test('results: editing the plan file after approval changes neither who built a 
   await s.check();
   await s.check('core-dev', { role: 'verifier' });
   s.write(ONE.replace('- owner: core-dev', '- owner: someone').replace('- owns: src/core/', '- owns: docs/'));
-  await s.post('core-dev', `VERIFIED ${c} step 1`);
-  await assert.rejects(s.call('swarm_report', { text: 'x' }), /no result by a tester/, 'the approved owner does not test its own step');
+  await assert.rejects(s.post('core-dev', `VERIFIED ${c} step 1`), /no tester/, 'the approved owner does not test its own step');
   await s.post('check', `VERIFIED ${c} step 1`);
   commit({ 'src/core/a.js': '2' });
   await assert.rejects(s.call('swarm_report', { text: 'x' }), /src\/core\/a\.js/, 'the approved files still count');
@@ -682,6 +872,283 @@ test('results: before approval, and on a quest without these rules, reviewers po
   assert.equal(old.plan().stage, 'keep');
 });
 
+test('results: in a folder without git a tester needs no commit, and the report says there is none', async () => {
+  const s = await setup().approve();
+  await s.check();
+  await s.post('check', 'VERIFIED step 1');
+  await s.post('check', 'VERIFIED 1234567 step 2');
+  assert.deepEqual(s.posts().filter((p) => p.verdict).map((p) => p.verdict.commit), [null, null], 'nobody can look up a number here, so none is kept');
+  await s.call('swarm_report', { text: 'x' });
+  assert.match(s.posts().at(-1).text, /step 1 \(core\): VERIFIED by @check \(#\d+\), no commit: this folder has no git\n.*step 2 \(ui\): VERIFIED by @check/);
+  const git = setup({ git: true });
+  repo(git).commit({ 'src/core/a.js': '1' });
+  await git.approve();
+  await git.check();
+  await assert.rejects(git.post('check', 'VERIFIED step 1'), /does not name the commit/);
+});
+
+test('results: the role in the plan counts, not the one given at the start, and what is not saved as a result is refused', async () => {
+  const s = await setup().approve();
+  await s.check('check', { role: 'security' });
+  assert.equal(s.members().check.role, 'verifier');
+  assert.match(s.sent.find((m) => /Assignment for @check/.test(m.text)).text, /INCONCLUSIVE/);
+  await s.post('check', 'VERIFIED step 1');
+  assert.equal(s.posts().at(-1).verdict.step, '1');
+  await s.check('core-dev-2', { role: 'verifier' });
+  assert.equal(s.members()['core-dev-2'].role, 'builder', 'a second builder is no tester');
+  const before = s.posts().length;
+  for (const [text, kind] of [['VERIFIED step 1', 'done'], ['NOT VERIFIED step 1: it hangs', 'message'], ['VERIFIED, all good', 'review']]) {
+    await assert.rejects(s.post('core-dev-2', text, kind), /@core-dev-2 is here as builder.*no tester.*other words/s, text);
+  }
+  await assert.rejects(s.post('check', 'VERIFIED, step to be named', 'message').then(() => s.post('check', 'VERIFIED step 9', 'message')), /step 9 is not in the plan/, 'a tester neither, whatever the kind');
+  assert.equal(s.posts().slice(before).filter((p) => p.verdict).length, 0);
+  assert.match((await s.srv.callTool('swarm_post', { swarm_id: s.id, from: 'coordinator', to: [], text: 'VERIFIED step 2' })).note, /not saved as a test result/);
+});
+
+test('results: a helper that is no tester and has no step signs off with a plain done, which is no pass', async () => {
+  const s = await setup().approve();
+  const helper = { provider: 'claude', model: 'haiku', effort: 'low', reason: 'find one file' };
+  await s.check('look', helper);
+  assert.doesNotMatch(s.sent.find((m) => /Assignment for @look/.test(m.text)).text, /INCONCLUSIVE/);
+  await s.post('look', 'It is in src/core/a.js.');
+  assert.deepEqual([s.posts().at(-1).kind, s.posts().at(-1).verdict], ['done', undefined]);
+  await assert.rejects(s.post('look', 'VERIFIED step 1'), /no tester/);
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /step 1 \(core\): no result by a tester/);
+  await s.check('extra', { ...helper, role: 'tester' });
+  await assert.rejects(s.post('extra', 'fine'), /a tester ends with a test result/);
+  await s.check('of-step', { ...helper, step: '1' });
+  await assert.rejects(s.post('of-step', 'fine'), /a tester ends with a test result/, 'one that checks a step is a tester');
+});
+
+test('results: a post that names two steps is refused, never saved for one of them', async () => {
+  const s = await setup().approve();
+  await s.check();
+  for (const what of ['steps 1 and 2', 'step 1 & 2', 'steps 1, 2', 'steps 1-2', 'step 1 and step 2', 'Step 1: ok, Step 2: ok', 'whole quest (steps 1 to 2)', 'step 2 and the whole quest']) {
+    await assert.rejects(s.post('check', `VERIFIED ${what}`), /one post for each/, what);
+  }
+  assert.equal(s.posts().some((p) => p.verdict), false);
+  for (const what of ['step 1, 3 small things are left', 'step 1 (fix round 2)', 'step 1 - 2 notes', 'steps 1']) {
+    await s.post('check', `VERIFIED ${what}`);
+    assert.equal(s.posts().at(-1).verdict.step, '1', what);
+  }
+});
+
+test('results: INCONCLUSIVE is cleared by any tester on that commit; NOT VERIFIED only by its tester, a newer commit, or another tester once it has left', async () => {
+  const s = setup({ git: true });
+  const { commit } = repo(s);
+  const c1 = commit({ 'src/core/a.js': '1' });
+  const c2 = commit({ 'docs/x.md': '1' });
+  s.write(ONE);
+  await s.approve();
+  for (const n of ['check', 'check-two']) await s.check(n);
+  const report = async () => { await s.call('swarm_report', { text: 'x' }); const { text } = s.posts().at(-1); await s.srv.personPost(s.id, 'go on'); return text; };
+  await s.post('check', `INCONCLUSIVE ${c1} step 1: no device`);
+  await s.post('check-two', `VERIFIED ${c1} step 1`);
+  await s.post('check-two', `VERIFIED ${c2} whole quest`);
+  assert.match(await report(), /step 1 \(core\): VERIFIED .*@check-two/);
+  await s.post('check', `INCONCLUSIVE ${c1} step 1: still no device`);
+  assert.match(await report(), /step 1 \(core\): VERIFIED .*@check-two/, 'also when it comes later');
+  await s.post('check-two', `INCONCLUSIVE ${c1} step 1: I looked at the wrong page`);
+  await assert.rejects(report(), /step 1 \(core\): INCONCLUSIVE/, 'a tester that takes its own result back clears nothing');
+
+  await s.post('check', `NOT VERIFIED ${c2} step 1: it hangs`);
+  await s.post('check-two', `VERIFIED ${c2} step 1`);
+  await assert.rejects(report(), /step 1 \(core\): NOT VERIFIED .*@check /);
+  await s.post('check', `INCONCLUSIVE ${c2} step 1: my device is gone`);
+  await s.post('check-two', `VERIFIED ${c2} step 1`);
+  await assert.rejects(report(), /step 1 \(core\): NOT VERIFIED .*@check /, 'not knowing any more takes no "no" back');
+  await s.post('check-two', `VERIFIED ${c1} step 1`);
+  await assert.rejects(report(), /step 1 \(core\): NOT VERIFIED .*@check /, 'an older commit is no answer to it');
+  await s.call('swarm_kill', { name: 'check', force: true });
+  assert.match(await report(), new RegExp(`step 1 \\(core\\): VERIFIED at ${c1}.*@check-two.*@check said NOT VERIFIED at ${c2}.*left the quest`), 'the report shows both');
+  await s.check('check');
+  await s.post('check', `NOT VERIFIED ${c2} step 1: still`);
+  await assert.rejects(report(), /NOT VERIFIED/);
+  const c3 = commit({ 'src/core/a.js': '3' });
+  await s.post('check-two', `VERIFIED ${c3} step 1`);
+  await s.post('check-two', `VERIFIED ${c3} whole quest`);
+  assert.match(await report(), new RegExp(`step 1 \\(core\\): VERIFIED at ${c3}`), 'a newer commit is');
+});
+
+test('results: a VERIFIED of the whole quest never stands in for a step nobody tested or that failed last, also in a quest of one step', async () => {
+  const s = setup({ git: true });
+  const { commit } = repo(s);
+  const c = commit({ 'src/core/a.js': '1', 'src/ui/b.js': '1' });
+  await s.approve();
+  await s.check();
+  await s.post('check', `VERIFIED ${c} step 1`);
+  await s.post('check', `VERIFIED ${c} whole quest`);
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), (e) => /step 2 \(ui\): no result by a tester/.test(e.message) && !/step 1/.test(e.message));
+  await s.post('check', `NOT VERIFIED ${c} step 2: it is blank`);
+  await s.post('check', `VERIFIED ${c} whole quest`);
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /step 2 \(ui\): NOT VERIFIED/);
+  const one = setup();
+  one.write(ONE);
+  await one.approve();
+  await one.check();
+  await one.post('check', 'VERIFIED whole quest');
+  await assert.rejects(one.call('swarm_report', { text: 'x' }), /step 1 \(core\): no result by a tester/);
+});
+
+test('results: when only the whole was tested again, the report says at which commit the step itself was', async () => {
+  const s = setup({ git: true });
+  const { commit } = repo(s);
+  const c1 = commit({ 'src/core/a.js': '1' });
+  s.write(ONE);
+  await s.approve();
+  await s.check();
+  await s.post('check', `VERIFIED ${c1} step 1`);
+  const c2 = commit({ 'src/core/a.js': '2' });
+  await s.post('check', `VERIFIED ${c2} whole quest`);
+  await s.call('swarm_report', { text: 'x' });
+  const line = s.posts().at(-1).text.split('\n').find((l) => l.includes('step 1 (core)'));
+  assert.match(line, new RegExp(`VERIFIED at ${c1} .*src/core/a\\.js changed since\\. The whole quest was tested later, at ${c2} by @check`));
+  assert.doesNotMatch(line, new RegExp(`VERIFIED at ${c2}`));
+});
+
+test('results: git that does not answer is no folder without git, and no proof that nothing changed', async () => {
+  const { s, c, commit, report } = await verified();
+  const down = async (what, ask, says) => {
+    s.gitDown = what;
+    await assert.rejects(ask(), says);
+    s.gitDown = null;
+  };
+  await down(() => true, () => s.post('check', 'VERIFIED step 1'), /does not name the commit/);
+  await down(() => true, () => s.post('check', `VERIFIED ${c} step 1`), /git did not answer.*again/);
+  await down(() => true, () => report(), /[Gg]it did not answer.*again/);
+  const is = (...words) => (args) => words.every((w) => args.includes(w));
+  await down(is('status'), () => report(), /git did not say.*uncommitted/);
+  await down(is('for-each-ref'), () => report(), /git did not say.*newer/);
+  commit({ 'README.md': '2' });
+  await down((args) => args[0] === 'diff' && args.at(-1) === '--', () => report(), /README|git cannot|git did not/);
+  await down((args) => args.includes('--verify'), () => report(), /[Gg]it did not answer.*again/);
+  await down((args) => args.includes('--verify'), () => s.post('check', `VERIFIED ${c} step 1`), /git did not answer.*again/);
+  assert.ok(!s.posts().some((p) => p.kind === 'report'));
+  const none = await setup().approve();
+  await none.check();
+  none.gitDown = () => true;
+  await assert.rejects(none.post('check', 'VERIFIED step 1'), /commit/, 'also when no worktree or commit was ever seen');
+});
+
+test('results: a file no step owns belongs to its repository: a VERIFIED of the whole in another one says nothing about it', async () => {
+  const s = setup({ git: true });
+  const { commit } = repo(s);
+  const c = commit({ 'src/core/a.js': '1' });
+  const other = path.join(s.tmp, 'other');
+  fs.mkdirSync(other);
+  const inOther = (...args) => execFileSync('git', ['-C', other, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' }).trim();
+  const commitThere = (text) => { fs.writeFileSync(path.join(other, 'README.md'), text); inOther('add', '-A'); inOther('commit', '-qm', text); return inOther('rev-parse', 'HEAD'); };
+  inOther('init', '-qb', 'main');
+  const there = commitThere('1');
+  s.write(ONE);
+  await s.approve();
+  await s.check();
+  updateMembers(s.appHome, s.id, (m) => { m.members.check.repoRoot = other; });
+  const report = () => s.call('swarm_report', { text: 'x' });
+  await s.post('check', `VERIFIED ${c} step 1`);
+  const c2 = commit({ 'README.md': '2' });
+  await s.post('check', `VERIFIED ${there} whole quest`);
+  await assert.rejects(report(), /README\.md.*no step owns/);
+  await s.post('check', `VERIFIED ${c2} whole quest`);
+  const there2 = commitThere('2');
+  await s.post('check', `VERIFIED ${there2} whole quest`);
+  await report();
+
+  await s.srv.personPost(s.id, 'go on');
+  await s.post('check', `NOT VERIFIED ${c2} whole quest: it hangs`);
+  await s.post('check', `VERIFIED ${there2} whole quest`);
+  await assert.rejects(report(), new RegExp(`whole quest: NOT VERIFIED at ${c2}`), 'a pass there takes no "no" back here');
+  await s.post('check', `VERIFIED ${c2} whole quest`);
+  commit({ 'src/core/a.js': '2' });
+  await s.post('check', `VERIFIED ${there2} whole quest`);
+  await assert.rejects(report(), /step 1 \(core\).*older code.*src\/core\/a\.js/, 'nor about a step');
+});
+
+/** A quest of one step in a real repository, verified at its first commit. */
+async function verified() {
+  const s = setup({ git: true });
+  const r = repo(s);
+  const c = r.commit({ 'src/core/a.js': '1', 'README.md': '1' });
+  s.write(ONE);
+  await s.approve();
+  await s.check();
+  await s.post('check', `VERIFIED ${c} step 1`);
+  const report = async (args) => { await s.call('swarm_report', { text: 'x', ...args }); const { text } = s.posts().at(-1); await s.srv.personPost(s.id, 'go on'); return text; };
+  return { s, ...r, c, report };
+}
+
+test('results: a changed file that no step owns needs a VERIFIED of the whole after it', async () => {
+  const { s, commit, report } = await verified();
+  const c2 = commit({ 'README.md': '2' });
+  await assert.rejects(report(), (e) => /README\.md.*no step owns.*whole quest/s.test(e.message) && !/step 1/.test(e.message));
+  await s.post('check', `VERIFIED ${c2} whole quest`);
+  await report();
+  commit({ 'README.md': '3' });
+  await assert.rejects(report(), /README\.md.*no step owns/);
+  await s.call('swarm_decide', { kind: 'stopped', step: 'whole', why: 'no time', what: 'one more look' });
+  assert.match(await report(), /^## Needs you\n- Stopped: whole/);
+});
+
+test('results: an uncommitted change in an owned file stops the report and is named; it can be left out, which the person reads', async () => {
+  const { s, git, report } = await verified();
+  fs.writeFileSync(path.join(s.cwd, 'README.md'), 'nobody owns this one');
+  await report();
+  fs.writeFileSync(path.join(s.cwd, 'src/core/a.js'), 'dirty');
+  fs.writeFileSync(path.join(s.cwd, 'src/core/new file.js'), 'new');
+  await assert.rejects(report(), /not committed: src\/core\/a\.js, src\/core\/new file\.js.*Pass.*commit/s);
+  assert.match(await report({ commit: git('rev-parse', 'HEAD') }), /^## Needs you\n[^#]*Not in the final commit: uncommitted changes in src\/core\/a\.js, src\/core\/new file\.js/);
+});
+
+test('results: a finish line nobody checked on the final code is the person\'s to know first', async () => {
+  const { s, c, commit, report } = await verified();
+  const needs = (text) => text.split('\n\n')[0];
+  assert.match(needs(await report()), /^## Needs you\n- The finish line was not checked on the final code: nobody tested the whole quest/);
+  await s.post('check', `VERIFIED ${c} whole quest`);
+  assert.equal(needs(await report()), '## Needs you\n- Nothing.');
+  await s.post('check', `VERIFIED ${commit({ 'src/core/a.js': '2' })} step 1`);
+  assert.match(needs(await report()), /finish line was not checked on the final code.*src\/core\/a\.js changed since/);
+});
+
+test('results: newer work on another branch is named, and the report asks which commit is the final one', async () => {
+  const { s, c, git, commit, report } = await verified();
+  git('checkout', '-qb', 'notes');
+  commit({ 'notes.md': 'no step owns this' });
+  git('checkout', '-q', 'main');
+  await report();
+  git('checkout', '-qb', 'feat');
+  const newer = commit({ 'src/core/a.js': '2' });
+  git('checkout', '-q', 'main');
+  await assert.rejects(report(), (e) => /branch feat has newer changes.*Pass it as commit/s.test(e.message) && !/notes/.test(e.message));
+  await assert.rejects(report({ commit: 'feat' }), /older code/);
+  assert.match(await report({ commit: c }), /^## Needs you\n[^#]*Not in the final commit: newer changes in this quest's files on branch feat/);
+  await s.post('check', `VERIFIED ${newer} step 1`);
+  await report({ commit: 'feat' });
+});
+
+test('results: a branch whose work was squashed into the final commit is not newer work', async () => {
+  const { s, git, commit, report } = await verified();
+  git('checkout', '-qb', 'feat');
+  await s.post('check', `VERIFIED ${commit({ 'src/core/a.js': '2', 'src/core/b.js': '1' })} step 1`);
+  git('checkout', '-q', 'main');
+  git('merge', '-q', '--squash', 'feat');
+  git('commit', '-qm', 'squashed');
+  assert.match(await report(), /step 1 \(core\): VERIFIED/, 'tested on the branch, and the same code is in');
+  git('checkout', '-q', 'feat');
+  commit({ 'src/core/b.js': '2' });
+  git('checkout', '-q', 'main');
+  await assert.rejects(report(), /branch feat has newer changes/, 'what came after it is');
+});
+
+test('panel: who said done before the newest 120 posts comes with the 20 latest posts of each member, not thousands', async () => {
+  const s = await setup().start();
+  await s.check('rd');
+  const board = path.join(s.appHome, 'data', 'herdr-swarm', s.id, 'board.jsonl');
+  const post = (i, text) => `${JSON.stringify({ seq: i, ts: i, from: 'rd', to: [], text, channel: 'general', kind: 'message' })}\n`;
+  fs.appendFileSync(board, Array.from({ length: 4000 }, (_, i) => post(i + 10, `part ${i} done`)).join('') + Array.from({ length: 130 }, (_, i) => post(i + 4010, 'x')).join(''));
+  const { earlierDone } = (await s.srv.runStudioSnapshot({ swarm_id: s.id })).selected;
+  assert.deepEqual(earlierDone.map((p) => p.text), Array.from({ length: 20 }, (_, i) => `part ${3980 + i} done`));
+});
+
 // ---- The skill ----
 
 test('skill: its plan template passes the check it describes, and it names every rule', async () => {
@@ -690,7 +1157,8 @@ test('skill: its plan template passes the check it describes, and it names every
   const s = await setup().start();
   const filled = template.replace('- `<Board>.dc.html`: <what it shows> (or "None")', 'None').replace('- owns: path/c/', '- owns: path/c/').replaceAll('<worker name>', 'dev').replaceAll('<tester name>', 'check');
   assert.equal(await s.failures(filled), '');
-  for (const rule of ['Done when', 'swarm_decide', 'INCONCLUSIVE', 'two fix rounds', 'last look', 'What needs|what needs', 'Approved designs', 'Picking up again', 'small_job', 'Ask early', 'quota', 'quest-lessons']) assert.match(skill, new RegExp(rule), rule);
+  for (const rule of ['Done when', 'swarm_decide', 'INCONCLUSIVE', 'two fix rounds', 'last look', 'What needs|what needs', 'Approved designs', 'Picking up again', 'small_job', 'Ask early', 'quota', 'quest-lessons',
+    'change "## Done when" in the plan file', 'counts only from a tester', 'covers a step', 'no step owns', 'uncommitted', 'reason.*recorded as your decision', 'older session']) assert.match(skill, new RegExp(rule), rule);
 });
 
 // ---- The lock: the check still holds at the write ----
@@ -773,6 +1241,14 @@ test('lock: the finish line a report shows is the one the quest ends with', asyn
   const { ends, err } = await between(s, 'board.jsonl', `await call('swarm_report', { text: 'x' });`, answer);
   assert.deepEqual(ends, [0, 1], err);
   assert.ok(s.posts().find((p) => p.kind === 'report').text.includes(s.plan().finishLine.text));
+});
+
+test('lock: whoever reads the plan while a new finish line is being saved does not take it for the work of an older session', async () => {
+  const s = await setup().approve();
+  const change = `store.updatePlan(appHome, id, (p) => { p.finishLine = { text: 'new' }; });`;
+  const { ends, err } = await between(s, 'plan.json', change, `if (store.readPlan(appHome, id).finishLine.text !== 'new') process.exit(3);`);
+  assert.deepEqual(ends, [0, 0], err);
+  assert.equal(s.plan().putBack, undefined);
 });
 
 test('lock: two agents refused for the same quota at once give one post', async () => {

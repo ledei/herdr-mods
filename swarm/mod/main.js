@@ -1,5 +1,6 @@
 // Swarm Studio: native GPUI Lo-fi pixel office and live multi-agent board for herdr-swarm.
 // Pure render(cx): all background refreshes run on timers or click handlers, never inside render.
+import { createHash } from "crypto";
 import { View, div, image, svg } from "gpui-kit";
 import { devlog } from "./devlog.js";
 import { renderTabs, tabCount } from "./tabs-view.js";
@@ -7,16 +8,20 @@ import { pickerModel, withExistingSnapshots } from "./designs-view.js";
 import { h_flex, v_flex, InputState, Input, ScrollHandle, Popover, TextView } from "gpui-base";
 import {
   agents, appHome, checking, closeOverlay, exec, focused, home, nextCommand,
-  notify, openOverlay, readTextFile, run, setShared, shared, spaces, terminals, theme, watchFolder, window, writeTextFile,
+  notify, openOverlay, readTextFile, run, setShared, settings, shared, spaces, terminals, theme, watchFolder, window, writeTextFile,
 } from "herdr";
 import {
-  STAGE_W, STAGE_H, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, nextQuestMap, providerMeta, questSummary, wrapUpHidden, wrapUpLines, wrapUpSeen,
+  STAGE_W, STAGE_H, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, gateOf, nextQuestMap, providerMeta, questSummary, wrapUpHidden, wrapUpLines, wrapUpSeen,
 } from "./view-state.js";
-import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, roomOf, roomData, cardTitle, ownerOf, tileXY, summonAt, wakesAt, SUMMON_SEC, TILE, HEAD_PT, BAR_PT } from "./hall.js";
-import { stepActors, poseOf, spritePath, sleepPath, spriteRect, startErrand, sayAtDesk, errandBlocked, lookAtViewer, isSeated, CHAR_ZY_OFFSET } from "./motion.js";
+import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, roomData, ownerOf, tileXY, summonAt, wakesAt, SUMMON_SEC, TILE, BAR_PT } from "./hall.js";
+import { NEED, signOf } from "./house.js";
+import { HousePeople, houseEls, peopleEls } from "./house-view.js";
+import { doing, labelRects } from "./labels.js";
+import { stepActors, poseOf, spriteRect, startErrand, sayAtDesk, errandBlocked, lookAtViewer, isSeated, CHAR_ZY_OFFSET } from "./motion.js";
+import { newHearth, stepHearth, hearthPlacements } from "./hearth.js";
 import {
   hideChat, showChat, isHidden, unreadCount, scrollMark, restoreIndex, previewOf, mentionQuery, mentionOptions, withoutMention,
-  wakeTarget, chipFilter, postText, bubbleOf, letterTargets,
+  wakeTarget, chipFilter, postText, bubbleOf,
 } from "./chat-state.js";
 
 const log = devlog("swarm");
@@ -28,6 +33,8 @@ const STALE_MS = 5000;
 const WATCH_COALESCE_MS = 300;
 const WATCH_RETRY_MS = 5000;
 const WATCH_EMPTY_MS = 1000;
+const PLAN_READ_MAX = 4000; // ms before a plan file that does not come counts as one that cannot be read
+const APPROVE_REST = 1000; // ms the Approve button rests after the plan on screen changed
 // worktrees/ (big), logs/ and hall.json change all the time and say nothing the panel shows.
 const watchNoise = (p, dir) => {
   const rel = String(p).startsWith(dir) ? String(p).slice(dir.length) : String(p);
@@ -37,6 +44,8 @@ const watchNoise = (p, dir) => {
 const WALK_MS = 50;
 const WALK_IDLE_MS = 250;
 const WALK_HIDDEN_MS = 1000;
+/** How long to wait before a draw that was cut off is tried again: twice as long each time, at most the normal poll. */
+const waitAfter = (cut, wait) => (cut ? Math.min(wait * 2, POLL_MS) : WALK_IDLE_MS);
 
 function hexAlpha(hex, a) {
   if (typeof hex !== "string" || !/^#[0-9a-fA-F]{3,8}$/.test(hex)) return hex;
@@ -50,16 +59,6 @@ function hexAlpha(hex, a) {
 
 const STEP_COLORS = { done: "#34d399", working: "#60a5fa", blocked: "#fbbf24" };
 function stepColor(status, p) { return STEP_COLORS[status] || "#2a3042"; }
-/** One line for the hall bar: what is happening now, else what comes next. */
-function currentStepText(progress, ended) {
-  if (ended) return "Quest ended";
-  const now = progress.steps.find((x) => x.status === "working") || progress.steps.find((x) => x.status === "blocked");
-  if (now) return `${now.status === "blocked" ? "Stuck" : "Now"}: ${now.title}`;
-  const next = progress.steps.find((x) => x.status === "pending");
-  if (next) return `Next: ${next.title}`;
-  return progress.totalCount ? "All steps done" : "Spawn workers or post a plan";
-}
-
 function activeSpaceCwd() {
   try {
     const sp = spaces().find((s) => s.active);
@@ -119,12 +118,26 @@ export default class SwarmStudio extends View {
     this.confirmKill = null;
     this.busyAction = null;
     this.approveError = null;
+    this.planNote = false; // "The plan was updated" shows by the Approve button
+    this.planUpdatedAt = 0;
+    this.planFor = this.planSeen = null; // the quest and the plan last shown
+    this.planWait = null; // the plan file that is loading: { id, path }
     this.lastError = null;
     this.widthPt = STAGE_W;
     this.polling = false;
     this.shownPeek = null;
     this.feedScroll = ScrollHandle.new();
     this.actors = new Map();
+    this.hearth = newHearth();
+    // The people in the Hall are a view of their own: a step redraws them, not the house or the rest of the panel.
+    this.people = cx?.new ? cx.new(HousePeople, { owner: this }) : null;
+    this.stillKey = ""; // the house on screen (houseFacts); null while it is drawn, so also when that was cut off
+    this.drawAt = 0;
+    this.drawWait = WALK_IDLE_MS;
+    this.peopleCut = false; // the same three for the people's own view
+    this.peopleAt = 0;
+    this.peopleWait = WALK_IDLE_MS;
+    this.said = new Set(); // the bubbles on screen
     this.hallMemo = newHallMemo();
     this.hallSnap = null;
     this.hallRooms = null;
@@ -161,6 +174,7 @@ export default class SwarmStudio extends View {
     this.newGoalInput.on("submit", (_e, cx) => this.submitNewSwarm(cx));
 
     if (checking()) return;
+    if (this.people) this.listenForPeople(cx);
     log("init", { loaded: LOADED });
     log.watchGaps(cx);
     this.refresh(cx);
@@ -188,6 +202,22 @@ export default class SwarmStudio extends View {
           this.refresh(cx);
           cx.notify();
         } catch (e) { log.error("command", e); }
+      }
+    });
+  }
+
+  /** Repaints the panel and the people in the Hall. */
+  paint(cx) {
+    cx.notify();
+    if (this.people) cx.notify(this.people);
+  }
+
+  /** A click on somebody happens in the people's view, which cannot repaint the panel itself: it wakes this loop, which can. */
+  listenForPeople(cx) {
+    cx.spawn(async (cx) => {
+      while (!this.closed) {
+        await new Promise((resolve) => { this.wakePanel = resolve; });
+        if (!this.closed) this.paint(cx);
       }
     });
   }
@@ -225,6 +255,7 @@ export default class SwarmStudio extends View {
     if (this.hallMemo.swarmId !== swarmId) {
       this.hallMemo = newHallMemo(swarmId);
       this.actors.clear();
+      this.hearth = newHearth();
       this.hallSnap = null;
       this.hallWarm = false;
       this.errandQueue = [];
@@ -237,15 +268,16 @@ export default class SwarmStudio extends View {
     }
     if (this.hallSnap !== this.snapshot || !this.hallRooms) {
       this.hallSnap = this.snapshot;
-      this.hallRooms = assignRooms(st.allNodes, this.hallMemo, { boardEmpty: !this.snapshot?.selected?.posts?.length, stage: st.readOnly ? null : this.snapshot?.selected?.plan?.stage || null, awaitingApproval: st.awaitingApproval });
+      this.hallRooms = assignRooms(st.hallNodes, this.hallMemo, { boardEmpty: !this.snapshot?.selected?.posts?.length, stage: st.readOnly ? null : this.snapshot?.selected?.plan?.stage || null, awaitingApproval: st.awaitingApproval,
+        smallJob: st.smallJob, stuck: st.hallNodes.filter((n) => n.trouble).map((n) => n.name) });
     }
     this.logHallRooms(swarmId);
-    // Chat folded away: the Hall takes the space (the stage may use about 70% of the panel instead of 42%).
+    // Chat folded away: the Hall shows more of the house (about 70% of the panel instead of 42%); no room moves.
     const folded = this.chatFolded(swarmId);
     const key = `${this.hallMemo.built.join(",")}|${Math.round(this.widthPt)}|${Math.round(this.heightPt || 0)}|${folded ? 1 : 0}`;
     if (key !== this.hallFitKey) {
       this.hallFitKey = key;
-      this.hallFit = fitStage(this.hallMemo.built, this.widthPt, folded && this.heightPt ? this.heightPt * (0.7 / 0.42) : this.heightPt);
+      this.hallFit = fitStage(this.hallMemo.built, this.widthPt, this.heightPt, { folded });
     }
     return { ...this.hallRooms, ...this.hallFit };
   }
@@ -267,7 +299,7 @@ export default class SwarmStudio extends View {
         try { if (txt) this.hallPending = { swarmId, data: JSON.parse(txt) }; } catch {}
         this.hallLoaded = swarmId;
         this.hallSnap = null;
-        cx.notify();
+        this.paint(cx);
       }).catch(() => { if (this.hallFileFor === swarmId) this.hallLoaded = swarmId; });
       return;
     }
@@ -281,20 +313,48 @@ export default class SwarmStudio extends View {
     });
   }
 
+  /** Where a plan's markdown file is, or null. */
+  planFilePath(plan) {
+    const raw = planFileOf(plan);
+    return raw && (raw.startsWith("~/") ? home() + raw.slice(1) : raw);
+  }
+
   /** Reads the plan's markdown file for the Plan tab; runs from the poll, never from render, and repaints only on a change. */
   syncPlanFile(plan, cx) {
-    const raw = planFileOf(plan);
-    const path = raw && (raw.startsWith("~/") ? home() + raw.slice(1) : raw);
-    if (!path) {
-      if (this.planPath) { this.planPath = this.planText = null; cx.notify(); }
-      return;
+    const path = this.planFilePath(plan), id = this.snapshot?.selected?.swarmId;
+    if (!path) return this.showPlan(null, null, cx);
+    const show = (text) => { if (this.snapshot?.selected?.swarmId === id) this.showPlan(path, text, cx); }; // else a late answer
+    if ((this.planFor !== id || this.planPath !== path) && (this.planWait?.id !== id || this.planWait.path !== path)) {
+      const wait = this.planWait = { id, path };
+      cx.timer.after(PLAN_READ_MAX, (cx) => { if (this.planWait === wait && this.snapshot?.selected?.swarmId === id) this.showPlan(path, null, cx); });
     }
-    readTextFile(path).then((txt) => {
-      if (path === this.planPath && txt === this.planText) return;
-      this.planPath = path;
-      this.planText = txt;
-      cx.notify();
-    }).catch(() => {});
+    readTextFile(path).then(show).catch(() => show(null));
+  }
+
+  /** True until the plan file of the quest on screen has been read, or could not be: Approve waits for that. */
+  planLoading() {
+    const sel = this.snapshot?.selected, path = this.planFilePath(sel?.plan);
+    return Boolean(path) && (this.planFor !== sel.swarmId || this.planPath !== path);
+  }
+
+  /**
+   * The plan text on screen (null: none, or it cannot be read). When the plan of this quest changes while it waits for
+   * approval, that shows by the button, which then rests for a second.
+   */
+  showPlan(path, text, cx) {
+    this.planWait = null;
+    const sel = this.snapshot?.selected, seen = `${path}|${text ?? sel?.plan?.council?.planSha}`;
+    if (sel?.swarmId === this.planFor && seen === this.planSeen) return;
+    this.planNote = sel?.swarmId === this.planFor && Boolean(sel) && !sel.readOnly && gateOf(sel.plan).awaiting;
+    this.planFor = sel?.swarmId;
+    this.planSeen = seen;
+    this.planPath = path;
+    this.planText = text;
+    if (this.planNote) {
+      this.planUpdatedAt = Date.now();
+      cx.timer.after(APPROVE_REST, (cx) => cx.notify());
+    }
+    cx.notify();
   }
 
   /** Reads the quest's designs.json for the Plan tab picker; from the poll, repaints only on a change. */
@@ -341,28 +401,35 @@ export default class SwarmStudio extends View {
     this.hallClock += dt;
     if (this.dirty) this.kick(cx);
     if (this.viewMode !== "studio" || !this.snapshot || checking()) return WALK_IDLE_MS;
-    const st = this.walkSnap === this.snapshot ? this.walkSt : buildStudioViewState(this.snapshot, this.uiOpts());
-    this.walkSnap = this.snapshot;
-    this.walkSt = st;
+    const st = this.viewState();
     if (st.empty) return WALK_IDLE_MS;
     const hall = this.hallState(st);
     this.queueErrands();
     const started = this.runErrands();
     // The first step after a swarm (re)loads places everyone; agents that join later walk in from the street.
     const onJoin = (name) => { if (name !== "coordinator") this.summon = { name, at: this.hallClock }; };
-    const moved = stepActors(this.actors, hall.placements, dt, { layout: hall.layout, walkIn: this.hallWarm, onJoin, instant: this.reduceMotion });
+    const lively = stepHearth(this.hearth, hall.placements, this.actors, dt, { reduced: this.reduceMotion });
+    const moved = stepActors(this.actors, hearthPlacements(this.hearth, hall.placements), dt, { layout: hall.layout, walkIn: this.hallWarm, onJoin, instant: this.reduceMotion });
     this.hallWarm = true;
     // The Keep's summon is drawn from the hall clock: repaint while it plays and once more when it ends.
     const summoning = Boolean(this.summon) && this.hallClock - this.summon.at < SUMMON_SEC;
     const ended = Boolean(this.summon) && !summoning;
     if (ended) this.summon = null;
-    if (moved || started || (summoning && !this.reduceMotion) || ended) cx.notify();
+    // Herdr stops a slow draw halfway (about 50 ms), and then the house on screen is still the old one: draw it again, moved
+    // or not, but later each time (waitAfter), or a busy Mac gets busier.
+    if (this.stillKey === null) { if (now - this.drawAt >= this.drawWait) this.paint(cx); }
+    else if (this.peopleCut ? now - this.peopleAt >= this.peopleWait
+      : moved || lively || started || (summoning && !this.reduceMotion) || ended || (this.people && this.peopleSt !== st)) {
+      // The house itself changes only when somebody arrives, leaves, starts or stops: then the whole panel repaints.
+      if (!this.people || this.houseFacts(st, hall, this.whoIsWhere(st, hall)).key !== this.stillKey) this.paint(cx);
+      else cx.notify(this.people);
+    }
     // A talk (bubble) is timed by this loop: keep the fast step while one is open or waiting.
     const talking = this.errandQueue.length > 0 || [...this.actors.values()].some((x) => x.errand || x.say);
     return moved || talking || (summoning && !this.reduceMotion) ? WALK_MS : WALK_IDLE_MS;
   }
 
-  /** New board posts become walks: the author goes over to the one they @mentioned (or to the table for @all). */
+  /** New board posts become walks: the author goes over to everyone they @mentioned (or to the table for @all). */
   queueErrands() {
     const sel = this.snapshot?.selected;
     if (!sel) return;
@@ -375,11 +442,12 @@ export default class SwarmStudio extends View {
       if (post.from === "user" || post.as_person || post.kind === "brief") continue;
       if (now - (post.ts || now) > 90000) continue;
       const to = Array.isArray(post.to) ? post.to : [];
-      const target = to.includes("all") ? "all" : to.find((t) => t !== post.from && this.actors.has(t));
-      if (target) this.errandQueue.push({ from: post.from, to: target, text: String(post.text || ""), at: now });
+      const names = to.filter((t) => t !== post.from && this.actors.has(t));
+      if (to.includes("all") || names.length) {
+        this.errandQueue.push({ from: post.from, to: to.includes("all") ? "all" : names, text: String(post.text || ""), at: now });
+      }
     }
     this.seenSeq = Math.max(this.seenSeq, top);
-    if (this.errandQueue.length > 6) this.errandQueue.splice(0, this.errandQueue.length - 6);
   }
 
   /** Starts the queued errands whose sender is free; returns true when one started (its bubble or walk needs a repaint). */
@@ -388,10 +456,14 @@ export default class SwarmStudio extends View {
     const now = Date.now();
     let started = false;
     this.errandQueue = this.errandQueue.filter((e) => {
-      if (now - e.at > 15000 || !this.actors.has(e.from)) return false;
-      if (errandBlocked(this.actors, e.from)) return true; // one talk at a time per sender: this post waits its turn
-      // Reduce motion skips the walk: the bubble shows at the sender's desk, no letter. So does a walk that cannot happen.
-      if (this.reduceMotion || !startErrand(this.actors, e.from, e.to, e.text)) sayAtDesk(this.actors, e.from, e.to, e.text);
+      if (!this.actors.has(e.from)) return false;
+      // Waited too long, or Reduce motion: no walk, said at the desk. False while the sender is out or talking: keep it.
+      if (this.reduceMotion || now - e.at > 35000) {
+        if (!sayAtDesk(this.actors, e.from, e.to, e.text)) return true;
+      } else {
+        if (errandBlocked(this.actors, e.from, e.to)) return true; // this post waits its turn
+        if (!startErrand(this.actors, e.from, e.to, e.text) && !sayAtDesk(this.actors, e.from, e.to, e.text)) return true;
+      }
       started = true;
       return false;
     });
@@ -616,11 +688,11 @@ export default class SwarmStudio extends View {
         if (res.code === 0 && res.stdout) {
           const parsed = JSON.parse(res.stdout);
           this.snapshot = parsed;
+          this.syncPlanFile(parsed?.selected?.plan, cx); // first: Approve waits for it
           this.logSteps(parsed?.selected);
           this.publishQuest(key, parsed?.selected, (parsed?.swarms || []).map((x) => x.swarmId));
           this.followFeed();
           this.syncHallFile(parsed?.selected?.swarmId, cx);
-          this.syncPlanFile(parsed?.selected?.plan, cx);
           this.syncDesigns(parsed?.selected?.swarmId, cx);
           this.watchSwarm(parsed?.selected?.swarmId || null, cx);
 
@@ -635,7 +707,7 @@ export default class SwarmStudio extends View {
       } finally {
         this.polling = false;
         this.lastRefreshAt = Date.now();
-        cx.notify();
+        this.paint(cx);
       }
     });
   }
@@ -731,7 +803,7 @@ export default class SwarmStudio extends View {
     this.focusedMember = this.filter === "all" ? null : this.filter;
     this.composerInput.set_value(withoutMention(this.composerInput.value()));
     this.mentionQ = null;
-    cx.notify();
+    this.paint(cx);
   }
 
   /** Every filter change goes through here: the chip and the list go together (a different filter drops the chip). */
@@ -750,7 +822,7 @@ export default class SwarmStudio extends View {
     this.chip = null;
     this.filter = "all";
     this.focusedMember = null;
-    cx.notify();
+    this.paint(cx);
   }
 
   /** Remembered per quest: read once, written when the fold changes (outside render). */
@@ -903,6 +975,17 @@ export default class SwarmStudio extends View {
     };
   }
 
+  /** The view state for the current snapshot and filter; the walk asks for it at every step. */
+  viewState() {
+    const key = `${this.replayMode}|${this.filter}|${this.focusedMember}`;
+    if (this.stSnap !== this.snapshot || this.stKey !== key) {
+      this.stSnap = this.snapshot;
+      this.stKey = key;
+      this.st = buildStudioViewState(this.snapshot, this.uiOpts());
+    }
+    return this.st;
+  }
+
   palette(t) {
     const bg = t.background ?? "#111218";
     const surface = t.popover ?? t.surface ?? bg;
@@ -957,7 +1040,7 @@ export default class SwarmStudio extends View {
         .text_size(10).text_color("#4d9cf6").child("Read-only")))
       .when(!st.empty, (el) => el.child(h_flex().gap(2).p(2).rounded(7).bg(p.surface).border_1().border_color(p.border)
         .child(this.pill("view-studio", "Studio", this.viewMode === "studio", p, (cx) => { this.viewMode = "studio"; cx.notify(); }, { small: true }))
-        .child(this.pill("view-plan", "Plan", this.viewMode === "plan", p, (cx) => { this.viewMode = "plan"; cx.notify(); }, { small: true }))
+        .child(this.pill("view-plan", "Plan", this.viewMode === "plan", p, (cx) => { this.viewMode = "plan"; this.planNote = false; cx.notify(); }, { small: true }))
         .child(this.pill("view-tabs", tabCount(st.swarmId, st.allNodes) ? `Tabs ${tabCount(st.swarmId, st.allNodes)}` : "Tabs", this.viewMode === "tabs", p, (cx) => { this.viewMode = "tabs"; cx.notify(); }, { small: true }))))
       .when(!st.empty && !st.readOnly, (el) => el.child(this.pill("hdr-spawn", "+ Bay", this.spawnOpen, p, (cx) => { this.spawnOpen = !this.spawnOpen; this.newSwarmOpen = false; cx.notify(); }, { small: true })))
       .child(this.pill("hdr-refresh", this.busyAction ? "…" : "↻", false, p, (cx) => this.refresh(cx), { small: true }));
@@ -1008,18 +1091,31 @@ export default class SwarmStudio extends View {
         .trigger(label).content(menu));
   }
 
-  /** Approval is CLI only: `herdr-swarm approve <id>` (not `call`). One press at a time (busyAction), the error stays in the banner. */
+  /** True for a second after the plan changed: a press meant for the old plan must not approve the new one. */
+  approveRests() {
+    return Date.now() - this.planUpdatedAt < APPROVE_REST;
+  }
+
+  /**
+   * Approval is CLI only: `herdr-swarm approve <id> --sha <sha256 of the plan text on screen>` (not `call`); the engine
+   * refuses when another plan was proposed since. It waits while the plan is loading; one that cannot be read leaves
+   * the sha of the plan that was proposed. One press at a time (busyAction), the error stays in the banner.
+   */
   approvePlan(st, cx) {
-    if (this.busyAction || !st.awaitingApproval) return;
+    if (this.busyAction || !st.awaitingApproval || this.planLoading() || this.approveRests()) return;
+    const plan = this.snapshot?.selected?.plan, shown = this.planText != null && this.planPath === this.planFilePath(plan);
+    const sha = shown ? createHash("sha256").update(this.planText).digest("hex") : plan?.council?.planSha;
     this.approveError = null;
-    this.runSwarmArgs(["approve", st.swarmId], "Approve plan", cx, () => notify({ title: "Plan approved", body: "The coordinator is starting the writers.", level: "success" }),
+    this.planNote = false;
+    this.runSwarmArgs(["approve", st.swarmId, ...(sha ? ["--sha", sha] : [])], "Approve plan", cx, () => notify({ title: "Plan approved", body: "The coordinator is starting the writers.", level: "success" }),
       (msg) => { this.approveError = String(msg).split("\n")[0]; });
   }
 
   /** The plan waits at the Council: approve here, ask for changes in the message box. Shown in the Studio and the Plan tab. */
   renderApprovalBanner(st, p) {
-    if (!st.awaitingApproval) { this.approveError = null; return null; }
-    const busy = this.busyAction === "Approve plan";
+    if (!st.awaitingApproval) { this.approveError = null; this.planNote = false; return null; }
+    const busy = this.busyAction === "Approve plan", loading = !busy && this.planLoading();
+    const words = busy ? ["Approving…", "Approving"] : loading ? ["Loading the plan…", "Loading the plan"] : ["Approve and run", "Approve and run"];
     const c = "#f5b86a";
     return v_flex().id("plan-approval").w_full().flex_none().px(10).py(7).gap(4)
       .bg(hexAlpha(c, 0.1)).border_b(1).border_color(hexAlpha(c, 0.4))
@@ -1027,9 +1123,12 @@ export default class SwarmStudio extends View {
         .child(div().w(6).h(6).rounded_full().flex_none().bg(c))
         .child(v_flex().flex_1().min_w(0).gap(1)
           .child(div().text_size(12).font_semibold().text_color(p.fg).child("Plan ready for your approval"))
-          .child(div().text_size(11).text_color(p.muted).child("Want something changed? Write it in the message box below and the Council will revise the plan.")))
-        .child(this.pill("approve-run", busy ? "Approving…" : "Approve and run", !busy, p, (cx) => this.approvePlan(st, cx), { color: "#34d399" })))
-      .when(Boolean(this.approveError), (el) => el.child(div().id("approve-error").text_size(11).text_color("#f87171").child(this.approveError)));
+          .child(div().text_size(11).text_color(p.muted).child(`Want something changed? Write it in the message box below and the ${st.smallJob ? "coordinator" : "Council"} will revise the plan.`)))
+        .when(this.planNote, (el) => el.child(div().id("plan-updated").flex_none().role("status").accessibility_label("The plan was updated")
+          .text_size(11).font_semibold().text_color(p.fg).child("The plan was updated")))
+        .child(this.pill("approve-run", words[0], !busy && !loading && !this.approveRests(), p, (cx) => this.approvePlan(st, cx), { color: "#34d399" })
+          .role("button").accessibility_label(words[1])))
+      .when(Boolean(this.approveError), (el) => el.child(div().id("approve-error").role("alert").accessibility_label(this.approveError || "").text_size(11).text_color("#f87171").child(this.approveError)));
   }
 
   renderAlert(st, p) {
@@ -1053,270 +1152,109 @@ export default class SwarmStudio extends View {
   }
 
   /**
-   * The guild hall bento in the old office slot: a bar (Plan, + Spawn, +N more) over room cards packed in build
-   * order, joined by streets. Cards draw base, furniture and agents depth-sorted by zY (Pixel Agents), then light.
-   * Agents on a street, bubbles and name tags are drawn at hall level so a card never clips them.
+   * Where each placed agent is drawn, in house art px: in a hallway, or on its tile (a settled agent takes its slot's
+   * nudge; a sleeper lies in the bed). `card` is null in a hallway; z orders back to front.
    */
-  renderStudioStage(st, p) {
-    const hall = this.hallState(st);
-    const L = hall.layout;
-    const s = L.scale;
-    const px = (v) => Math.round(v * s);
-    const stageW = px(L.width);
-    const byName = new Map(st.allNodes.map((n) => [n.name, n]));
-    const focusedName = st.focused?.name;
-    const perCard = new Map();
-    for (const [name, pl] of hall.placements) perCard.set(pl.card, [...(perCard.get(pl.card) || []), name]);
-
-    // Where each placed agent is drawn: on a street (hall art px) or in a card (card art px: the room's tile grid
-    // starts at its ox, oy; a settled agent takes its slot's nudge; a sleeper lies in the bed).
-    const who = [];
-    for (const [name, pl] of hall.placements) {
+  whoIsWhere(st, hall) {
+    const L = hall.layout, byName = new Map(st.hallNodes.map((n) => [n.name, n])), who = [];
+    for (const [name, pl] of hearthPlacements(this.hearth, hall.placements)) {
       const n = byName.get(name);
       if (!n) continue;
       const a = this.actors.get(name) || null;
       if (a?.street) {
         if (!a.street.d && !a.sx && !a.sy) continue; // not on its route yet
-        who.push({ n, a, pl, street: true, hx: a.sx, hy: a.sy, seated: false, pose: poseOf(a) });
+        who.push({ n, a, pl, card: null, hx: a.sx, hy: a.sy, z: a.sy, seated: false, pose: poseOf(a) });
         continue;
       }
-      const card = a?.card || pl.card;
-      const c = L.cards[card];
+      const card = a?.card || pl.card, c = L.cards[card];
       if (!c) continue;
-      const d = roomData(card);
+      const d = roomData(card), oy = c.y + c.head;
       const settled = !a || (a.state !== "walk" && a.card === pl.card && a.col === pl.col && a.row === pl.row);
       const pose = a ? poseOf(a) : { dir: pl.dir || "d", frame: pl.mode === "stand" ? 1 : 7, sleep: pl.mode === "sleep" };
       const t = a ? { x: d.ox + a.x, y: d.oy + a.y } : tileXY(card, pl.col, pl.row);
-      let lx = t.x + (settled ? pl.nx || 0 : 0), ly = t.y + (settled ? pl.ny || 0 : 0);
-      if (pose.sleep && d.life.sleep) { lx = d.life.sleep[0] + 16; ly = d.life.sleep[1] + 16; }
+      let x = t.x + (settled ? pl.nx || 0 : 0), y = t.y + (settled ? pl.ny || 0 : 0);
+      if (pose.sleep && d.life.sleep) { x = d.life.sleep[0] + 16; y = d.life.sleep[1] + 16; }
       const seated = !pose.sleep && (a ? isSeated(a) : pl.mode !== "stand");
-      who.push({ n, a, pl, card, lx, ly, hx: c.x + lx, hy: c.y + c.head + ly, seated, pose });
+      who.push({ n, a, pl, card, settled, hx: c.x + x, hy: oy + y, z: oy + (pose.sleep ? 1 : y + TILE / 2 + CHAR_ZY_OFFSET), seated, pose });
     }
+    return who;
+  }
 
-    const reduced = this.reduceMotion;
-    const clock = this.hallClock;
-    const summonAge = this.summon ? clock - this.summon.at : Infinity;
-    const sprite = (w, left, top) => div().id(`spr-${w.n.name}`).absolute().left(left).top(top).w(px(16)).h(px(32))
-      .when(w.n.status === "done", (e) => e.opacity(0.72))
-      // Idle at the Keep desk: a 1 px breath every 4 s (ForgeRooms idle); still with reduced motion.
-      .when(!reduced && w.n.isCoordinator && w.a?.state === "sit", (e) => e.loop("top", { from: top, to: top - Math.max(1, px(1)), period: 4000 }))
-      .child(image(spritePath(w.pl.char, w.pose.dir, w.pose.frame)).w(px(16)).h(px(32)));
-    // A lamp's warm glow: flickers (HallSim), steady with reduced motion.
-    const glowEl = (id, [x, y, w, h, color]) => div().id(id).absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).rounded_full()
-      .bg(hexAlpha(color, 0.22)).opacity(0.9)
-      .when(!reduced, (e) => e.loop("opacity", { from: 0.7, to: 1, period: 1700 + (id.length % 5) * 230 }));
+  /** What the still house shows for who is where: { rooms: { card: lights, screen and sign }, key (changes when any of it does) }. */
+  houseFacts(st, hall, who) {
+    const L = hall.layout, byName = new Map(st.hallNodes.map((n) => [n.name, n])), rooms = {};
+    const planRoom = hall.planReady ? (st.smallJob ? "keep" : "council") : null;
+    for (const id of Object.keys(L.cards)) {
+      const here = who.filter((w) => w.card === id), owner = byName.get(id === "keep" ? "coordinator" : ownerOf(id));
+      const home = here.find((w) => w.n === owner), asleep = Boolean(home?.pose.sleep);
+      rooms[id] = {
+        lit: here.length > 0,
+        code: home?.a?.state === "type" ? owner.providerMeta.color : null,
+        stopped: owner?.trouble || null,
+        dot: ownerOf(id) ? owner?.providerMeta.color || null : null,
+        sign: signOf(id, {
+          widthPt: Math.round(L.cards[id].w * L.scale), here: here.length, ownerHome: Boolean(home), asleep, done: owner?.status === "done",
+          wakes: asleep ? wakesAt(owner.rateLimit) : null,
+          need: id === planRoom ? "plan ready, needs you" : hall.needs.has(id) ? "needs you" : owner?.trouble || null,
+        }),
+      };
+    }
+    return { rooms, key: JSON.stringify(rooms) };
+  }
 
-    const cardEls = Object.entries(L.cards).map(([id, c]) => {
-      const room = roomOf(id);
-      const d = roomData(id);
-      const life = d.life || {};
-      const artW = px(d.w), artH = px(d.h);
-      const here = (perCard.get(id) || []).map((nm) => hall.placements.get(nm));
-      const layers = d.furn.map(([file, x, y, w, h, z]) => ({
-        z, el: image(`mods/swarm/assets/hall/${room}/${file}`).absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)),
-      }));
-      for (const w of who) {
-        if (w.street || w.card !== id) continue;
-        if (w.pose.sleep && life.sleep) {
-          // Asleep: the sprite on its side under the duvet (the front layer), breathing 1 px, z's drifting up.
-          const top = px(life.sleep[1]);
-          layers.push({ z: 1, el: div().id(`spr-${w.n.name}`).absolute().left(px(life.sleep[0])).top(top).w(px(32)).h(px(16))
-            .when(!reduced, (e) => e.loop("top", { from: top, to: top - Math.max(1, px(1)), period: 3000 }))
-            .child(image(sleepPath(w.pl.char)).w(px(32)).h(px(16))) });
-          continue;
-        }
-        const r = spriteRect(w.lx, w.ly, w.seated);
-        const z = w.ly + TILE / 2 + CHAR_ZY_OFFSET;
-        if (w.pl.ring) {
-          layers.push({ z: z - 0.01, el: div().absolute().left(px(w.lx - 7)).top(px(r.y + r.h - 3)).w(px(14)).h(px(5)).rounded_full()
-            .bg(hexAlpha("#f5b86a", 0.3)).border_1().border_color("#f5b86a") });
-        }
-        layers.push({ z, el: sprite(w, px(r.x), px(r.y)) });
-      }
-      layers.sort((a, b) => a.z - b.z);
-
-      // Room life (HallSim), drawn over the art. The monitor scrolls code in the provider's colour while its owner
-      // types; the Keep's monitor shows your message while you write, else standby with a slow pulse.
-      const fx = [];
-      const owner = here.find((x) => x.slot === "keep-1" || x.slot === "desk-1");
-      const ownerNode = owner && [...hall.placements.entries()].find(([, v]) => v === owner)?.[0];
-      const ownerActor = ownerNode && this.actors.get(ownerNode);
-      if (life.screen) {
-        const [sx, sy, sw, sh, bg] = life.screen;
-        const typing = ownerActor?.state === "type" && ownerActor.card === id;
-        const col = byName.get(ownerNode)?.providerMeta?.color || "#d9c08a";
-        const screen = div().id(`screen-${id}`).absolute().left(px(sx)).top(px(sy)).w(px(sw)).h(px(sh)).overflow_hidden().bg(bg);
-        if (id === "keep" && this.writing) {
-          // Write: your words as tiny bubbles on the Guildmaster's monitor, typing in two frames.
-          const on = reduced || Math.floor(clock / 0.4) % 2 === 0;
-          fx.push(screen.child(div().absolute().left(px(3)).top(px(2)).w(px(20)).h(px(4)).rounded(px(2)).bg("#f3e6c8"))
-            .child(div().absolute().left(px(26)).top(px(2)).w(px(on ? 14 : 9)).h(px(4)).rounded(px(2)).bg(hexAlpha("#f3e6c8", 0.6))));
-        } else if (typing) {
-          // A column of code lines that a native loop scrolls up and back (no repaints); still with reduced motion.
-          const W = [16, 6, 20, 10, 6, 14, 22, 8, 18, 12, 6, 16], X = [3, 1, 6, 3, 9, 1, 6, 3, 1, 9, 3, 6];
-          const lines = W.map((w, j) => div().absolute().left(px(X[j])).top(px(j * 3 + 1)).w(px(w)).h(px(2))
-            .bg(j % 4 === 0 ? col : j % 3 === 0 ? "#8fbf6a" : "#d9c08a"));
-          const top0 = 0, top1 = -px(36 - sh);
-          fx.push(screen.child(div().id(`code-${id}`).absolute().left(0).top(top0).w(px(sw)).h(px(36)).children(lines)
-            .when(!reduced, (e) => e.loop("top", { from: top0, to: top1, period: 8000 + (id.length % 4) * 700, easing: "linear" }))));
-        } else {
-          // Idle: standby with a soft amber dot and a slow pulse.
-          fx.push(screen.child(div().id(`standby-${id}`).absolute().left(px(sw / 2 - 1)).top(px(sh / 2 - 1)).w(px(2)).h(px(2)).rounded_full().bg("#f5b86a")
-            .when(!reduced, (e) => e.loop("opacity", { from: 0.35, to: 1, period: 3000 }))));
-        }
-      }
-      if (life.glow) fx.push(glowEl(`glow-${id}`, life.glow));
-      for (const [i, [x, y]] of (life.candles || []).entries()) fx.push(glowEl(`candle-${id}-${i}`, [x - 6, y - 6, 12, 12, "#ffcf70"]));
-      for (const [i, [x, y]] of (life.lamps || []).entries()) fx.push(glowEl(`lamp-${id}-${i}`, [x - 9, y - 7, 18, 14, "#ffe6a8"]));
-      for (const [i, [x, y, w, h]] of (life.mist || []).entries()) {
-        // Mist drifting slowly across the leaded windows (LoungeCouncil, 12 s).
-        const left = px(x + 2);
-        fx.push(div().id(`mist-${id}-${i}`).absolute().left(left).top(px(y + h / 2)).w(px(w - 8)).h(px(6)).rounded_full()
-          .bg(hexAlpha("#c8d8e8", 0.16)).when(!reduced, (e) => e.loop("left", { from: left, to: left + px(4), period: 12000 })));
-      }
-      if (life.scan) {
-        // The Warden lab's scan bar sweeps across the wall (HallSim: 20 px wide, x 20 to 104, ease in-out).
-        const [x, y, w, h, range] = life.scan;
-        fx.push(div().id(`scan-${id}`).absolute().left(px(x)).top(px(y)).w(px(w)).h(Math.max(1, px(h))).bg(hexAlpha("#7ff6ff", 0.6))
-          .when(!reduced, (e) => e.loop("left", { from: px(x), to: px(x + range), period: 3000 })));
-      }
-      const sleeper = who.find((w) => w.card === id && w.pose.sleep);
-      if (life.zz && sleeper) {
-        // Z's drift up and fade over the sleeper (native loops); with reduced motion they stay put.
-        const top = px(life.zz[1] - 12);
-        // One loop per element: the outer div drifts, the inner one fades.
-        fx.push(div().id(`zz-${id}`).absolute().left(px(life.zz[0])).top(top)
-          .when(!reduced, (e) => e.loop("top", { from: top, to: top - px(6), period: 2400 }))
-          .child(div().id(`zz-fade-${id}`).opacity(0.85).when(!reduced, (e) => e.loop("opacity", { from: 0.9, to: 0.15, period: 2400 }))
-            .text_size(Math.max(7, px(8))).font_bold().text_color("#cfd8ff").child("z z")));
-      }
-      const summon = id === "keep" && this.summon ? summonAt(summonAge, { reduced }) : null;
-      if (summon) {
-        // Summon, once per spawn (ForgeRooms): the monitor bar fills, a glow and a gold ring open around the chair,
-        // sparks rise, a messenger spark leaves by the door toward the Forge, and the card names the new worker.
-        const [cx0, cy0] = life.ring;
-        if (life.screen) {
-          const [sx, sy, sw, sh] = life.screen;
-          fx.push(div().absolute().left(px(sx + 2)).top(px(sy + sh - 3)).w(px((sw - 4) * summon.bar)).h(Math.max(1, px(2))).bg("#ffd98a"));
-        }
-        if (summon.glow) fx.push(div().absolute().left(px(cx0 - 28)).top(px(cy0 - 22)).w(px(56)).h(px(44)).rounded_full().bg(hexAlpha("#ffd98a", 0.25 * summon.glow)));
-        if (summon.ring) {
-          const r = 30 * summon.ring.scale;
-          fx.push(div().absolute().left(px(cx0 - r)).top(px(cy0 - r)).w(px(2 * r)).h(px(2 * r)).rounded_full()
-            .border_2().border_color("#ffd98a").opacity(summon.ring.opacity));
-        }
-        for (const k of summon.sparks) {
-          const x = cx0 - 12 + k.i * 8, y = cy0 - 8 - 26 * k.rise;
-          fx.push(div().absolute().left(px(x)).top(px(y)).w(px(2)).h(px(2)).bg("#fff1c2").opacity(k.opacity));
-        }
-        if (summon.messenger !== null) {
-          const x = cx0 + (d.doorX - cx0) * summon.messenger, y = cy0 + (d.h - 6 - cy0) * summon.messenger;
-          fx.push(div().absolute().left(px(x - 2)).top(px(y - 2)).w(px(4)).h(px(4)).rounded_full().bg("#ffd98a"));
-        }
-        fx.push(h_flex().absolute().left(0).top(px(4)).w(artW).justify_center().opacity(summon.card)
-          .child(div().px(6).py(1).rounded(4).bg("#0d1018dd").border_1().border_color(hexAlpha("#ffd98a", 0.6))
-            .text_size(9.5).font_semibold().text_color("#ffd98a").child(`${this.summon.name} summoned`)));
-      }
-      // The door mat where the room meets the street.
-      fx.push(div().absolute().left(px(d.doorX - 8)).top(px(d.h - 3)).w(px(16)).h(px(3)).bg("#6b4a2e"));
-
-      const [title, ownerName] = cardTitle(id);
-      const ownerMeta = ownerOf(id) ? byName.get(ownerOf(id))?.providerMeta : null;
-      const wakes = room === "cottage" && here.some((x) => x.mode === "sleep") ? wakesAt(byName.get(ownerName)?.rateLimit) : null;
-      const whoText = ownerName ? (wakes ? `${ownerName} · wakes ${wakes}` : ownerName) : here.length ? String(here.length) : "";
-      const head = h_flex().w_full().h(HEAD_PT).flex_none().px(6).gap(5).items_center().overflow_hidden()
-        .bg("#0e111a").border_b(1).border_color("#232a3a").text_size(10.5)
-        .child(div().flex_none().font_semibold().text_color("#e6e8ee").child(title))
-        .when(Boolean(ownerMeta), (el) => el.child(div().flex_none().w(6).h(6).rounded_full().bg(ownerMeta.color)))
-        .child(div().min_w(0).flex_1().truncate().text_color("#9aa5bd").child(whoText))
-        .when(hall.needs.has(id), (el) => el.child(div().flex_none().px(6).rounded_full().bg(hexAlpha("#f5b86a", 0.14))
-          .border_1().border_color(hexAlpha("#f5b86a", 0.55)).text_size(9.5).font_semibold().text_color("#f5b86a").child(id === "council" && hall.planReady ? "plan ready, needs you" : "needs you")));
-      // Magic Bento card: rounded 12, dark fill, an inset rim and a soft shadow; it slides when the hall re-packs.
-      return div().id(`hall-card-${id}`).absolute().left(px(c.x)).top(px(c.y)).w(artW).h(HEAD_PT + artH)
-        .when(!reduced, (e) => e.transition("left", { duration: 350, easing: "ease-out" }).transition("top", { duration: 350, easing: "ease-out" }))
-        .overflow_hidden().rounded(12).bg("#16141b").border_1().border_color(hexAlpha("#ffffff", 0.07)).shadow_lg()
-        .child(head)
-        .child(div().relative().w(artW).h(artH).overflow_hidden()
-          .child(image(`mods/swarm/assets/hall/${room}/base.png`).absolute().left(0).top(0).w(artW).h(artH))
-          .children(layers.map((l) => l.el))
-          .children(fx));
+  /** The people in the house: sprites, names, what they say, and a click area on each. Drawn by their own view (HousePeople). */
+  renderPeople() {
+    const layer = div().id("house-people").absolute().left(0).top(0).size_full();
+    const st = this.viewState();
+    this.peopleSt = null;
+    if (st.empty) { this.peopleSt = st; this.peopleCut = false; return layer; }
+    this.peopleWait = waitAfter(this.peopleCut, this.peopleWait);
+    this.peopleCut = true;
+    this.peopleAt = Date.now();
+    const hall = this.hallState(st), L = hall.layout, who = this.whoIsWhere(st, hall);
+    const picked = this.focusedMember || (this.filter !== "all" ? this.filter : null); // nobody until the person picks somebody
+    const names = who.filter((w) => w.n.name === picked || !(w.pose.sleep || (w.n.status === "done" && w.card === "hearth"))).map((w) => {
+      const { n, a, pl, card } = w, visitor = Boolean(card) && card !== pl.card, still = !a || a.state !== "walk";
+      const word = doing(n, card, { ring: pl.ring });
+      return {
+        name: n.isCoordinator ? "Coordinator" : n.name, key: n.name, color: n.providerMeta.color, card, visitor, settled: still, focused: n.name === picked,
+        // Somebody on the way, or visiting, shows the name alone, unless they need somebody.
+        status: NEED[word] || (w.settled && card) ? word : "", dir: w.settled ? pl.dir : w.pose.dir, hx: w.hx, hy: w.hy + (w.seated ? 6 : 0),
+      };
     });
+    // A new bubble is drawn unseen first and fades in with the next step.
+    const said = (w, talk) => `${w.n.name}|${talk.label}|${talk.text}`, seen = this.said;
+    const says = who.map((w) => ({ w, talk: bubbleOf(w.a) })).filter((x) => x.talk).map((x) => ({ ...x, fresh: !this.reduceMotion && !seen.has(said(x.w, x.talk)) }));
+    const summon = this.summon ? { fx: summonAt(this.hallClock - this.summon.at, { reduced: this.reduceMotion }), name: this.summon.name } : null;
+    const clicks = who.map((w) => ({ name: w.n.name, r: spriteRect(w.hx, w.hy, w.seated), press: (cx) => this.pressPerson(w.n, cx) }));
+    const drawn = layer.children(peopleEls(L, { who, guests: this.hearth.guests, tags: labelRects(L, names), says, summon, clicks, reduced: this.reduceMotion }));
+    this.said = new Set(says.map((x) => said(x.w, x.talk)));
+    this.peopleSt = says.some((x) => x.fresh) ? null : st; // only now are they on screen
+    this.peopleCut = false;
+    return drawn;
+  }
 
-    // Streets: the whole hall floor is cobble (8 px grid), the cards sit on it; the gate at the top right.
-    const tile = px(256);
-    const streetEls = [];
-    for (let y = 0; y < L.height; y += 256) for (let x = 0; x < L.width; x += 256) {
-      streetEls.push(image("mods/swarm/assets/street.png").absolute().left(px(x)).top(px(y)).w(tile).h(tile));
-    }
-    streetEls.push(div().id("hall-gate").absolute().left(px(L.gateX - 10)).top(0).w(px(20)).h(Math.max(2, px(4))).bg("#6b4a2e").border_1().border_color("#2a1a0e"));
-    const walkerEls = who.filter((w) => w.street).map((w) => { const r = spriteRect(w.hx, w.hy, false); return sprite(w, px(r.x), px(r.y)); });
+  /** The first click picks an agent (and turns them to you), the second opens their chat. */
+  pressPerson(n, cx) {
+    const again = this.focusedMember === n.name && this.filter === n.name;
+    this.setFilter(n.name);
+    this.confirmKill = null;
+    lookAtViewer(this.actors, n.name);
+    if (again && (n.terminal || n.conversationId)) this.openMemberChat(n, cx);
+    cx.notify();
+    this.wakePanel?.();
+  }
 
-    // Bubble above, name tag under the feet, both decoration only; the sprite box is the click target, so two
-    // neighbours never share one. Where agents sit closer than 64 pt the tag is a short name and the bubble shows
-    // only for the focused, travelling or stuck agent. The focused agent's labels draw last (on top).
-    const near = (w) => Math.min(Infinity, ...who.filter((o) => o !== w).map((o) => Math.hypot(o.hx - w.hx, o.hy - w.hy) * s));
-    const clampX = (cx_, wrapW) => Math.max(0, Math.min(stageW - wrapW, cx_ - Math.round(wrapW / 2)));
-    const labelEls = [];
-    const clickEls = [];
-    const letters = letterTargets(this.actors);
-    const order = [...who].sort((x, y) => (x.n.name === focusedName) - (y.n.name === focusedName) || x.hy - y.hy);
-    for (const w of order) {
-      const { n, a } = w;
-      const sel = focusedName === n.name;
-      const compact = near(w) < 64;
-      const r = spriteRect(w.hx, w.hy, w.seated);
-      const er = a?.errand;
-      const walking = a?.state === "walk";
-      const bubbleText = er
-        ? (er.phase === "talk" ? `→ ${er.label}` : er.phase === "go" ? `to ${er.label}` : "back to desk")
-        : walking ? (n.status === "done" ? "done" : "walking")
-        : (n.status === "working" || !n.lastAge ? n.bubble : `${n.bubble} · ${n.lastAge}`);
-      const talk = bubbleOf(a); // an errand in its talk phase, or the desk bubble when no walk is possible
-      const showBubble = !talk && (!compact || sel || Boolean(er) || n.status === "blocked" || n.status === "rate_limited");
-      const name = n.isCoordinator ? (compact ? "Coord" : "Coordinator") : compact && n.name.length > 7 ? `${n.name.slice(0, 6)}…` : compact ? n.name : n.displayName;
-      const wrapW = compact ? 64 : 120;
-      if (talk) {
-        // The speech bubble: paper over the sender, "→ @receiver" and the start of the post, for the talk time.
-        labelEls.push(h_flex().id(`say-${n.name}`).absolute().left(clampX(px(w.hx), 160)).top(px(r.y) - 34).w(160).justify_center()
-          .child(v_flex().max_w(160).px(6).py(3).gap(1).bg("#f6ead0").border_1().border_color(n.providerMeta.color)
-            .child(h_flex().gap(4).items_center()
-              .child(div().text_size(9.5).font_semibold().text_color("#3f2a1e").child(talk.label))
-              .child(div().text_size(8).font_semibold().text_color(n.providerMeta.color).child(n.providerMeta.short)))
-            .child(div().max_w(148).truncate().text_size(9).text_color("#5a4332").child(talk.text))));
-      } else if (showBubble) {
-        // Paper bubble (Atelier Variant E): cream paper, walnut border (amber when stuck)
-        labelEls.push(h_flex().absolute().left(clampX(px(w.hx), 140)).top(px(r.y) - 18).w(140).justify_center()
-          .when(n.status === "done", (el) => el.opacity(0.72))
-          .child(h_flex().h(16).px(5).gap(4).items_center()
-            .bg("#f6ead0").border_1().border_color(sel ? n.providerMeta.color : w.pl.ring ? "#b45309" : "#6e4a2f")
-            .child(div().w(5).h(5).rounded_full().bg(n.statusColor))
-            .child(div().text_size(9.5).font_semibold().text_color("#3f2a1e").child(bubbleText))
-            .child(div().text_size(8).font_semibold().text_color(n.providerMeta.color).child(n.providerMeta.short))));
-      }
-      if (letters.has(n.name)) {
-        // A small letter pops over the receiver while the sender talks; it bobs on a native loop (still with Reduce motion, which never gets here).
-        const top0 = px(r.y) - 6;
-        labelEls.push(div().id(`letter-${n.name}`).absolute().left(px(r.x + r.w) - 2).top(top0).w(14).h(10).flex().items_center().justify_center()
-          .bg("#f6ead0").border_1().border_color("#6e4a2f")
-          .when(!this.reduceMotion, (e) => e.loop("top", { from: top0, to: top0 - 3, period: 700 }))
-          .child(div().absolute().left(0).top(2).w_full().h(1).bg("#6e4a2f")));
-      }
-      labelEls.push(h_flex().absolute().left(clampX(px(w.hx), wrapW)).top(px(r.y + r.h) + 1).w(wrapW).justify_center()
-        .when(n.status === "done", (el) => el.opacity(0.72))
-        .child(h_flex().gap(3).items_center().px(4).py(1).rounded(4).bg(sel ? n.providerMeta.color : "#0d1018dd")
-          .text_size(compact ? 8.5 : 9.5).font_semibold().text_color(sel ? "#090b10" : "#e4e4e7")
-          .child(image(`mods/swarm/assets/icons/${n.providerMeta.id}.svg`).size(compact ? 9 : 11).flex_none())
-          .child(name)));
-      clickEls.push(div().id(`bay-${n.name}`).absolute().left(px(r.x)).top(px(r.y)).w(px(r.w)).h(px(r.h)).cursor_pointer()
-        .on_click((_e, cx) => {
-          const again = this.focusedMember === n.name && this.filter === n.name;
-          this.setFilter(n.name);
-          this.confirmKill = null;
-          lookAtViewer(this.actors, n.name);
-          if (again && (n.terminal || n.conversationId)) this.openMemberChat(n, cx);
-          cx.notify();
-        }));
-    }
+  /**
+   * The guild house (approved board GuildHouse) under a bar (Plan, + Spawn, +N more): the still house first, then the
+   * people, back to front, then their names and what they say.
+   */
+  renderStudioStage(st, p) {
+    const hall = this.hallState(st);
+    const L = hall.layout;
+    const stageW = Math.round(L.width * L.scale);
+    const { rooms, key } = this.houseFacts(st, hall, this.whoIsWhere(st, hall));
+    this.nextKey = key;
 
     // "+ Spawn" is a button in the bar (every smith gets its own room, so there is no free desk to put it on).
     const openSpawn = (_e, cx) => { this.spawnOpen = true; cx.notify(); };
@@ -1327,18 +1265,15 @@ export default class SwarmStudio extends View {
       .on_click(onClick).child(label);
     const bar = h_flex().id("hall-bar").w_full().h(BAR_PT).flex_none().px(8).gap(6).items_center()
       .child(div().flex_1().min_w(0).truncate().text_size(10).text_color("#8892a8")
-        .child(currentStepText(st.progress, st.ended)))
+        .child(st.now))
       .when(hall.overflow.length > 0, (el) => el.child(div().id("hall-overflow").h(16).px(6).flex().items_center().rounded(5)
         .bg("#0d1018dd").border_1().border_color(p.border).text_size(9.5).text_color("#cbd5e1").child(`+${hall.overflow.length} more`)))
       .when(!st.readOnly, (el) => el.child(barPill("hall-spawn", "+ Spawn", openSpawn)))
       .child(div().flex_none().w(150).child(this.renderPlanPopover(st, p, st.progress)));
 
-    const hallEl = div().id("studio-stage").relative().w(stageW).h(hall.hallH).flex_none().overflow_hidden().bg("#37312c")
-      .children(streetEls)
-      .children(cardEls)
-      .children(walkerEls)
-      .children(labelEls)
-      .children(clickEls);
+    const hallEl = div().id("studio-stage").relative().w(stageW).h(hall.hallH).flex_none().overflow_hidden().bg("#1c120b")
+      .children(houseEls(L, { rooms, writing: this.writing, reduced: this.reduceMotion }))
+      .child(this.people || this.renderPeople());
     const view = L.scroll
       ? div().id("hall-scroll").w(stageW).h(hall.viewH).overflow_y_scroll().child(hallEl)
       : div().id("hall-view").w(stageW).h(hall.viewH).overflow_hidden().child(hallEl);
@@ -1409,8 +1344,8 @@ export default class SwarmStudio extends View {
     const stageW = Math.max(300, Math.min(STAGE_W * 3, Math.round(this.widthPt)));
     const stageH = Math.round(STAGE_H * stageW / STAGE_W);
     const brief = this.planText == null ? planBriefMarkdown(st.goal, st.tasks) : "";
-    const note = this.planPath && this.planText == null ? `*Could not read ${this.planPath}; showing the quest brief.*\n\n` : "";
-    const body = this.planText != null || brief
+    const note = this.planPath && this.planText == null ? `*Could not read ${this.planPath}${brief ? "; showing the quest brief" : ""}.*\n\n` : "";
+    const body = this.planLoading() ? div().id("plan-loading").text_size(12).text_color(p.muted).child("Loading the plan…") : this.planText != null || note || brief
       ? TextView.markdown("plan-md", this.planText ?? note + brief).selectable()
       : div().id("plan-empty").text_size(12).text_color(p.muted).child("No plan yet.");
     const planName = this.planPath ? this.planPath.split("/").pop() : "plan.md";
@@ -1418,7 +1353,8 @@ export default class SwarmStudio extends View {
     const content = model.current.kind === "design" ? this.renderDesignDoc(st, p, model.current) : div().px(16).child(body);
     return v_flex().id("plan-stage-wrap").w_full().h(stageH).bg("#0c0e14").border_b(1).border_color(p.border)
       .child(this.renderDocPicker(st, p, model))
-      .child(div().id("plan-scroll").w_full().flex_1().min_h(0).overflow_y_scroll().py(4).child(content));
+      .child(div().id("plan-scroll").w_full().flex_1().min_h(0).overflow_y_scroll().py(4)
+        .on_scroll_wheel((_e, cx) => { if (this.planNote) { this.planNote = false; cx.notify(); } }).child(content));
   }
 
   renderPlanPopover(st, p, progress) {
@@ -1768,7 +1704,7 @@ export default class SwarmStudio extends View {
                   const tc = tn?.providerMeta?.color || "#8fb4ff";
                   return div().id(`post-${post.seq}-to-${ti}`).px(6).py(1).rounded(5).cursor_pointer()
                     .bg(hexAlpha(tc, 0.16)).text_size(11).text_color(tc)
-                    .on_click((_e, cx) => { this.setFilter(t); cx.notify(); })
+                    .on_click((_e, cx) => { this.setFilter(t); this.paint(cx); })
                     .child(`@${t}`);
                 })))))
             .child(div().text_size(13).text_color(hexAlpha(p.fg, 0.92)).child(body))
@@ -1892,6 +1828,10 @@ export default class SwarmStudio extends View {
 
   render(cx) {
     this.syncContext(cx);
+    this.drawWait = waitAfter(this.stillKey === null, this.drawWait);
+    this.stillKey = null;
+    this.nextKey = "";
+    this.drawAt = Date.now();
     const t = theme();
     const p = this.palette(t);
     const st = buildStudioViewState(this.snapshot, this.uiOpts());
@@ -1900,12 +1840,14 @@ export default class SwarmStudio extends View {
     const spawnDrawer = !st.empty ? this.renderSpawnDrawer(st, p) : null;
     const composer = !st.empty ? this.renderComposer(st, p) : null;
 
-    return v_flex().id("swarm-studio").size_full().min_h(0).bg(p.bg).text_color(p.fg)
-      .on_size_change((sz, cx) => {
+    const panel = v_flex().id("swarm-studio").size_full().min_h(0).bg(p.bg).text_color(p.fg)
+      .on_size_change((size, cx) => {
+        // Herdr reports window pixels; everything here is drawn in points, which the zoom scales.
+        const zoom = settings()?.zoom || 1, sz = { width: size.width / zoom, height: size.height / zoom };
         if (Math.abs(sz.width - this.widthPt) > 2 || Math.abs(sz.height - (this.heightPt || 0)) > 2) {
           this.widthPt = sz.width;
           this.heightPt = sz.height;
-          cx.notify();
+          this.paint(cx);
         }
       })
       .child(this.renderHeader(st, p))
@@ -1919,5 +1861,7 @@ export default class SwarmStudio extends View {
         .child(this.renderBoardFeed(st, p))
         .children(this.renderNeedsYou(st, p))
         .children(composer ? [composer] : []));
+    this.stillKey = this.nextKey; // only now is it on screen
+    return panel;
   }
 }

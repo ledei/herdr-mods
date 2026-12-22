@@ -1,0 +1,465 @@
+// Pause, the limits, the plan, the lanes and what posts record, as they run: the real engine and the real command line, with made-up terminals.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { updateMembers, updatePlan, writeLists } from '../lib/store.mjs';
+import { BIN, inShell, planText, proofAt, running, setup, standIns, THREE_STEPS, TWO, until } from './fake/side-run.mjs';
+
+// ---- Pause and Resume, for every quest ----
+
+test('pause and resume from the command line: a plain quest, twice, and what it prints', async () => {
+  const s = await setup().approve();
+  await s.add('build', { workspace: 'split', step: '1' });
+  s.status('build', 'working');
+  const first = await s.cli(['pause', s.id], inShell);
+  assert.deepEqual({ code: first.code, ok: first.ok, ...first.data, delivered: undefined }, { code: 0, ok: true, swarmId: s.id, sideQuest: null, paused: 'you', changed: true, delivered: undefined });
+  assert.match(s.sent('build'), /paused[\s\S]*finish the step/i, 'whoever is at work hears it');
+  assert.equal((await s.cli(['pause', s.id], inShell)).data.changed, false, 'pressing twice changes nothing');
+  assert.equal(s.posts().filter((p) => p.kind === 'paused').length, 1);
+  await assert.rejects(s.add('build-2', { workspace: 'split', step: '2' }), /not started: .*paused.*only the person/i);
+  assert.deepEqual(s.started(), ['build']);
+  const back = await s.cli(['resume', s.id], inShell);
+  assert.deepEqual([back.data.paused, back.data.changed], [null, true]);
+  await s.add('build-2', { workspace: 'split', step: '2' });
+  assert.deepEqual(s.started(), ['build', 'build-2']);
+});
+
+test('pause and resume are the person\'s: refused from the terminal of any agent of any quest, and no agent posts as if', async () => {
+  const s = await setup().approve();
+  await s.add('build', { workspace: 'split', step: '1' });
+  const t = s.members().build.terminal;
+  for (const cmd of ['pause', 'resume']) {
+    for (const HC_TERMINAL_ID of ['t1', t]) {
+      const r = await s.cli([cmd, s.id], { HC_TERMINAL_ID });
+      assert.equal(r.code, 1);
+      assert.match(r.error, /only the person pauses and resumes/i);
+    }
+  }
+  assert.equal(s.run().pause, null);
+  assert.equal(s.srv.TOOLS.some((x) => /pause|resume/.test(x.name)), false, 'and it is no tool');
+  for (const kind of ['paused', 'resumed', 'delivered']) await assert.rejects(s.post('build', 'x', { kind }), /reserved/);
+  assert.match((await s.cli(['pause', s.id, 'Trust'], inShell)).error, /has no side quests/);
+  assert.match((await s.cli(['resume', s.id, '--seen', 'me'], inShell)).error, /--seen/);
+  assert.match((await s.cli(['pause'], inShell)).error, /usage/);
+  assert.match((await s.cli(['pause', 'nope'], inShell)).error, /Unknown/);
+});
+
+test('during a pause a post is saved and wakes nobody at rest; Resume wakes them with it, once', async () => {
+  const s = await setup().approve();
+  await s.add('build', { workspace: 'split', step: '1' });
+  await s.add('build-2', { workspace: 'split', step: '2' });
+  await s.post('build-2', 'step 2 is built');
+  s.status('build', 'working');
+  await s.cli(['pause', s.id], inShell);
+  const before = s.sent('build-2');
+  const r = await s.post('build', 'please look at my change', { to: ['build-2'], kind: 'message' });
+  assert.equal(s.posts().at(-1).text, 'please look at my change');
+  assert.deepEqual(r.delivered, []);
+  assert.match(r.skipped[0].reason, /paused/);
+  assert.equal(s.sent('build-2'), before);
+  await s.call('swarm_post', { from: 'coordinator', to: ['build'], text: 'an answer for you', kind: 'message' });
+  assert.match(s.sent('build'), /an answer for you/, 'who is finishing a step gets its answers');
+  await s.srv.personPost(s.id, 'hello @build-2', { terminal: 't77' });
+  assert.match(s.sent('build-2'), /hello @build-2/, 'the person always gets through');
+  await s.cli(['resume', s.id], inShell);
+  assert.equal(s.sent('build-2').match(/please look at my change/g).length, 1);
+  assert.match(s.sent('coordinator'), /resumed/i);
+  assert.deepEqual(s.run().held, []);
+  await s.cli(['resume', s.id], inShell);
+  assert.equal(s.sent('build-2').match(/please look at my change/g).length, 1);
+});
+
+test('an agent that hides or changes its terminal id is still no person: its chat is a parent of the command', async () => {
+  const s = await setup().approve();
+  await s.add('build', { workspace: 'split', step: '1' });
+  const { terminal, chatId } = s.members().build;
+  const chats = path.join(s.appHome, 'data', 'herdr-chat', 'chats');
+  fs.mkdirSync(chats, { recursive: true });
+  fs.writeFileSync(path.join(chats, `${chatId}.json`), JSON.stringify({ v: 1, chat: chatId, terminal, pid: process.pid, startedAt: 1 }));
+  const srv = s.make(undefined, { hostCommandRe: /node/ });
+  for (const hidden of [undefined, 't999']) {
+    await assert.rejects(srv.pause(s.id, { terminal: hidden }), /only the person pauses and resumes/i);
+    await assert.rejects(srv.approve(s.id, { terminal: hidden }), /only the person approves/i);
+  }
+  assert.equal(s.run().pause, null);
+  const app = s.make(undefined, { hostCommandRe: /node/, parentCommand: () => '/Applications/Herdr.app/Contents/MacOS/Herdr\n' });
+  assert.equal((await app.pause(s.id)).paused, 'you', 'the button works, also when Herdr was opened from an agent');
+  updateMembers(s.appHome, s.id, (m) => { m.members.build.status = 'killed'; });
+  assert.equal((await srv.pause(s.id, { resume: true })).paused, null, 'a chat that is in no quest is the person\'s');
+  updateMembers(s.appHome, s.id, (m) => { m.members.build.status = 'working'; });
+  assert.equal((await s.make(undefined, { hostCommandRe: /node/, parentPids: () => [] }).pause(s.id)).paused, 'you', 'a Mac too busy to answer does not stop the person');
+});
+
+test('an agent whose setup failed gets its first brief after Resume, not during the pause', async () => {
+  const s = await setup().approve();
+  await s.add('build', { workspace: 'split', step: '1' });
+  updateMembers(s.appHome, s.id, (m) => { m.members.build.pendingPrompt = 'THE FIRST BRIEF'; });
+  await s.cli(['pause', s.id], inShell);
+  assert.doesNotMatch(s.sent('build'), /finish the step/i, 'it has no step to finish');
+  await s.call('swarm_post', { from: 'coordinator', to: ['build'], text: 'setup is fixed', kind: 'message' });
+  await s.srv.personPost(s.id, 'hello @build', { terminal: 't77' });
+  assert.match(s.sent('build'), /hello @build/);
+  assert.doesNotMatch(s.sent('build'), /THE FIRST BRIEF|setup is fixed/);
+  await s.cli(['resume', s.id], inShell);
+  assert.match(s.sent('build'), /THE FIRST BRIEF[\s\S]*setup is fixed/);
+  assert.equal(s.members().build.pendingPrompt, undefined);
+});
+
+test('a switch during a pause does not wake an agent at rest, and one at work goes on', async () => {
+  const s = await setup().approve();
+  await s.add('build', { workspace: 'split', step: '1' });
+  await s.add('build-2', { workspace: 'split', step: '2' });
+  await s.post('build-2', 'built');
+  s.status('build', 'working');
+  await s.cli(['pause', s.id], inShell);
+  const wakes = async (name) => {
+    const r = await s.call('swarm_switch', { name, provider: 'codex', reason: 'its limit' });
+    assert.equal(r.switched?.[0]?.name, name, JSON.stringify(r));
+    return [r.switched[0].continueNow, JSON.parse(s.calls.findLast((c) => c.includes('switch_provider')).at(-1)).continueNow];
+  };
+  assert.deepEqual(await wakes('build-2'), [false, false]);
+  assert.deepEqual(await wakes('build'), [true, true]);
+});
+
+test('a plan approved during a pause stays approved, and the coordinator hears it at Resume', async () => {
+  const s = await setup().start();
+  await s.call('swarm_propose');
+  await s.cli(['pause', s.id], inShell);
+  assert.equal((await s.cli(['approve', s.id], inShell)).data.stage, 'forge');
+  assert.doesNotMatch(s.sent('coordinator'), /approved the plan/);
+  await assert.rejects(s.add('build', { workspace: 'split', step: '1' }), /paused/);
+  await s.cli(['resume', s.id], inShell);
+  assert.match(s.sent('coordinator'), /approved the plan/);
+  await s.add('build', { workspace: 'split', step: '1' });
+});
+
+test('an older session that saves plan.json without knowing about Pause does not end one', async () => {
+  const s = await setup().approve();
+  await s.cli(['pause', s.id], inShell);
+  updatePlan(s.appHome, s.id, (p) => { for (const k of Object.keys(p)) if (!['id', 'title', 'stage', 'cwd', 'planFile'].includes(k)) delete p[k]; });
+  await assert.rejects(s.add('build', { workspace: 'split', step: '1' }), /paused/);
+});
+
+test('a damaged pause file starts nobody and says which file', async () => {
+  const s = await setup().approve();
+  fs.writeFileSync(path.join(s.appHome, 'data', 'herdr-swarm', s.id, 'run.json'), '{"pause":');
+  await assert.rejects(s.add('build', { workspace: 'split', step: '1' }), /cannot be read.*run\.json/);
+  assert.deepEqual(s.started(), []);
+});
+
+// ---- One gate for every start, with several real processes ----
+
+const addCli = (s, name, args = {}) => s.cli(['call', 'swarm_add', JSON.stringify({ swarm_id: s.id, name, brief: 'b', task: 't', workspace: 'split', step: '1', ...args })], { HC_TERMINAL_ID: 't1' });
+
+test('six starts at once in six processes never pass the most at once, and the same agent starts once', async () => {
+  const s = await setup().approve();
+  fs.writeFileSync(path.join(s.hcDir, 'slow'), '0.5');
+  const all = await Promise.all([1, 2, 3, 4].map((n) => addCli(s, `build-${n}`, { max_workers: 2 })).concat(addCli(s, 'build-1', { max_workers: 2 }), addCli(s, 'build-1', { max_workers: 2 })));
+  const ok = all.filter((r) => r.ok);
+  assert.equal(ok.length, 2, all.map((r) => r.error).join('\n'));
+  assert.equal(new Set(s.started()).size, s.started().length);
+  assert.equal(s.started().length, 2, 'nobody was started and stopped again');
+  for (const r of all.filter((x) => !x.ok)) assert.match(r.error, /2 is the most at once|being started already/);
+  assert.deepEqual([s.run().starting, s.run().runs], [{}, 2]);
+});
+
+test('Pause while an agent is being started: it is stopped before its brief, its worktree goes, and Resume starts it again', async () => {
+  const s = await setup().approve();
+  fs.writeFileSync(path.join(s.hcDir, 'slow'), '1.5');
+  const adding = addCli(s, 'build', { workspace: 'worktree' });
+  await until(() => s.run().starting.build, 'the start');
+  assert.equal((await s.cli(['pause', s.id], inShell)).data.paused, 'you');
+  const r = await adding;
+  assert.match(r.error, /not started: the person paused the quest while it was being started/);
+  assert.equal(s.members().build, undefined);
+  assert.equal(fs.readdirSync(s.hcDir).filter((f) => f.startsWith('sent-t') && f !== 'sent-t1').length, 0, 'it never got its brief');
+  assert.equal(s.git('worktree', 'list').split('\n').length, 1);
+  assert.deepEqual([s.run().starting, s.run().runs], [{}, 0]);
+  fs.rmSync(path.join(s.hcDir, 'slow'));
+  await s.cli(['resume', s.id], inShell);
+  assert.equal((await addCli(s, 'build', { workspace: 'worktree' })).ok, true);
+});
+
+test('Pause, posts and Resume at the same moment in several processes: every post is saved and wakes its reader once', async () => {
+  const s = await setup().approve();
+  await s.add('build', { workspace: 'split', step: '1' });
+  await s.add('build-2', { workspace: 'split', step: '2' });
+  for (const name of ['build', 'build-2']) await s.post(name, 'built');
+  const post = (n) => s.cli(['call', 'swarm_post', JSON.stringify({ swarm_id: s.id, from: 'build', to: ['build-2'], text: `news-${n}.` })], { HC_TERMINAL_ID: s.members().build.terminal });
+  const all = await Promise.all([post(1), s.cli(['pause', s.id], inShell), post(2), post(3), s.cli(['resume', s.id], inShell), post(4)]);
+  assert.deepEqual(all.map((r) => r.ok), all.map(() => true), JSON.stringify(all));
+  await s.cli(['pause', s.id], inShell);
+  await s.cli(['resume', s.id], inShell);
+  for (const n of [1, 2, 3, 4]) {
+    assert.equal(s.posts().filter((p) => p.text === `news-${n}.`).length, 1);
+    assert.equal(s.sent('build-2').split(`news-${n}.`).length - 1, 1, `news-${n}`);
+  }
+  assert.deepEqual([s.run().held, s.run().pause.you], [[], null]);
+});
+
+test('a start that fails on the way gives its place back', async () => {
+  const s = await setup().approve();
+  s.hooks['hc run'] = () => { throw new Error('hc is gone'); };
+  await assert.rejects(s.add('build', { workspace: 'split', step: '1' }), /hc is gone/);
+  delete s.hooks['hc run'];
+  s.hooks['git -C'] = (args) => { if (args.includes('worktree') && args.includes('add')) throw new Error('disk full'); };
+  await assert.rejects(s.add('build', { workspace: 'worktree', step: '1' }), /disk full/);
+  delete s.hooks['git -C'];
+  assert.deepEqual([s.run().starting, s.run().runs], [{}, 0]);
+  await s.add('build', { step: '1' });
+});
+
+test('how many work at once follows who is at work and the free memory, up to 12', async () => {
+  const s = await setup({}, { platform: 'darwin' }).approve();
+  updateMembers(s.appHome, s.id, (m) => { for (let i = 0; i < 12; i++) m.members[`old-${i}`] = { name: `old-${i}`, status: 'working', terminal: `t9${i}`, briefSeq: 0 }; });
+  for (let i = 0; i < 12; i++) s.terminal(`t9${i}`);
+  await assert.rejects(s.add('build', { workspace: 'split', step: '1' }), /12 agents are at work, and 12 is the most/);
+  await assert.rejects(s.add('build', { workspace: 'split', step: '1', max_workers: 40 }), /12 is the most/);
+  await s.post('old-3', 'built');
+  s.free = 24;
+  await assert.rejects(s.add('build', { workspace: 'split', step: '1' }), /memory_pressure free is 24%/);
+  s.free = 25;
+  await s.add('build', { workspace: 'split', step: '1' });
+  await assert.rejects(s.add('build-2', { workspace: 'split', step: '2' }), /12 is the most/);
+  s.die('old-5');
+  await s.add('build-2', { workspace: 'split', step: '2' });
+});
+
+// ---- The plan: what is asked before the person sees it, and what is saved when they approve ----
+
+const proposed = async (plan, change = (t) => t) => {
+  const s = setup();
+  s.write(change(planText(plan)));
+  await s.start();
+  return { s, r: await s.call('swarm_propose') };
+};
+
+test('propose: more than 5 building steps asks for side quests or the person\'s no; a smaller quest hears nothing of them', async () => {
+  const six = { steps: [1, 2, 3, 4, 5, 6].map((id) => ({ id })) };
+  assert.match((await proposed(six)).r.failures.join(), /6 building steps.*side quests/);
+  assert.equal((await proposed(six, (t) => `${t}\n## Side quests\n- none\n`)).r.ok, true);
+  const { s, r } = await proposed({ steps: six.steps.slice(1) });
+  assert.deepEqual([r.ok, /side quest/i.test(JSON.stringify(r))], [true, false]);
+  await s.srv.approve(s.id);
+  assert.deepEqual([s.lists(), s.plan().sideQuests, s.run().limit, fs.existsSync(path.join(s.appHome, 'data', 'herdr-swarm', s.id, 'side-quests.json'))], [null, undefined, null, false]);
+  assert.doesNotMatch(JSON.stringify([s.plan(), s.posts()]), /side.?quest/i);
+});
+
+test('propose: everything wrong with the side quests is told before the person sees the plan', async () => {
+  const bad = (plan, change) => proposed({ steps: THREE_STEPS, quests: TWO, ...plan }, change).then(({ r }) => (r.failures ?? []).join('\n'));
+  assert.equal(await bad(), '');
+  assert.match(await bad({ quests: [TWO[0], { ...TWO[1], steps: '7' }] }), /step 7, which is not in the plan/);
+  assert.match(await bad({}, (t) => t.replace(/^- trustc.*\n/m, '')), /@trustc coordinates "Trust".*"- trustc \(coordinator\): /);
+  assert.match(await bad({}, (t) => t.replace('trustc (coordinator)', 'trustc (verifier)')), /@trustc coordinates "Trust".*"- trustc \(coordinator\): /);
+  assert.match(await bad({ limit: 'leave: 30%' }), /claude does not show how much quota is left.*agent runs/);
+  assert.match(await bad({ limit: 'spend little' }), /not readable/);
+  assert.match(await bad({ steps: [...THREE_STEPS.slice(0, 2), { id: 3, owns: '/nowhere/x' }] }), /step 3 \(part-3\) changes \/nowhere\/x, which is in no git repository/);
+  assert.equal(await bad({ steps: [...THREE_STEPS.slice(0, 2), { id: 3, owns: 'src/p1/' }] }), '', 'the order of the side quests is the order of their steps');
+  const s = setup({ steps: THREE_STEPS, quests: TWO });
+  fs.rmSync(path.join(s.cwd, '.git'), { recursive: true });
+  await s.start();
+  assert.match((await s.call('swarm_propose')).failures.join(), /side quests need git/);
+});
+
+test('approve saves the lists, the level, the repos and the quota limit; the lists that are lost start nobody', async () => {
+  const s = setup();
+  const other = path.join(s.tmp, 'api');
+  fs.mkdirSync(other);
+  execFileSync('git', ['-C', other, 'init', '-q', '-b', 'main']);
+  const otherSha = s.commit(other, { 'a.js': '1\n' });
+  fs.mkdirSync(path.join(s.cwd, 'sub'));
+  fs.symlinkSync(s.cwd, path.join(s.tmp, 'link'));
+  s.write({ steps: [{ id: 1 }, { id: 2, owns: `${other}/src/`, after: 'Step 1' }, { id: 3, owns: `${s.tmp}/link/docs/` }], quests: TWO, level: 'Standard', limit: 'agent runs: 40' });
+  const sha = s.git('rev-parse', 'HEAD');
+  await s.approve({ cwd: path.join(s.cwd, 'sub') });
+  const lists = s.lists();
+  assert.deepEqual(lists.roots, [{ main: s.cwd, at: s.cwd, start: sha }, { main: other, at: other, start: otherSha }]);
+  assert.deepEqual(lists.repos, [s.cwd, other]);
+  assert.deepEqual(lists.tasks.map((t) => t.owns[0]), [{ repo: s.cwd, path: 'sub/src/p1' }, { repo: other, path: 'src' }, { repo: s.cwd, path: 'docs' }]);
+  assert.deepEqual([Object.keys(lists.tasks[0].lanes), lists.tasks[0].level], [['researcher', 'builder', 'checker', 'prover'], 'Standard']);
+  assert.deepEqual([s.run().limit, s.run().runs, s.plan().sideQuests], [{ leave: null, runs: 40 }, 0, true]);
+  const planJson = path.join(s.appHome, 'data', 'herdr-swarm', s.id, 'plan.json');
+  const { sideQuests, ...older } = JSON.parse(fs.readFileSync(planJson, 'utf8'));
+  fs.writeFileSync(planJson, JSON.stringify(older)); // as a session from before the update saves it
+  assert.equal(s.plan().sideQuests, true, 'an older session that drops it does not turn them off');
+  fs.rmSync(path.join(s.appHome, 'data', 'herdr-swarm', s.id, 'side-quests.json'));
+  await assert.rejects(s.add('housec', { workspace: 'inherit' }), /saved side quests are gone/);
+  assert.deepEqual(s.started(), []);
+});
+
+test('approve: a plan with side quests is never approved without its lists', async () => {
+  const s = setup({ steps: THREE_STEPS, quests: TWO });
+  await s.start();
+  assert.equal((await s.call('swarm_propose')).ok, true);
+  fs.renameSync(path.join(s.cwd, '.git'), path.join(s.cwd, 'git-is-away'));
+  await assert.rejects(s.srv.approve(s.id), /back to drafting/);
+  assert.match(s.posts().at(-1).text, /side quests cannot start: side quests need git/);
+  assert.deepEqual([s.plan().stage, s.plan().sideQuests], ['summons', undefined]);
+  fs.renameSync(path.join(s.cwd, 'git-is-away'), path.join(s.cwd, '.git'));
+  assert.equal((await s.call('swarm_propose')).ok, true);
+  let read = 0;
+  s.hooks['git -C'] = (args) => { if (args.includes('--git-common-dir') && !read++) s.write(planText({ steps: THREE_STEPS, quests: [TWO[0], { ...TWO[1], cases: ['another case'] }] })); };
+  await assert.rejects(s.srv.approve(s.id), /back to drafting/);
+  assert.equal(s.plan().sideQuests, undefined);
+});
+
+test('approve: a quest in a worktree has its files under the main folder, and its result in the worktree', async () => {
+  const s = setup();
+  const wt = path.join(s.tmp, 'wt');
+  s.git('worktree', 'add', '-q', '-b', 'quest', wt);
+  s.write({ steps: THREE_STEPS, quests: TWO });
+  await s.approve({ cwd: wt });
+  assert.deepEqual([s.lists().roots[0].main, s.lists().roots[0].at], [s.cwd, wt]);
+  assert.deepEqual(s.lists().tasks[0].owns, [{ repo: s.cwd, path: 'src/p1' }]);
+});
+
+// ---- Lanes: who may start whom, and when ----
+
+const terminalOf = (s, name) => JSON.parse(fs.readFileSync(path.join(s.hcDir, `${s.members()[name].terminal}.json`), 'utf8'));
+
+test('lanes: a side quest\'s own coordinator starts its agents in order, and nobody else does', async () => {
+  const s = await running();
+  assert.deepEqual([s.members().housec.role, s.members().housec.workspace], ['coordinator', 'inherit']);
+  assert.match(s.sent('housec'), /side quest s1 from start to finish[\s\S]*swarm_side_quest/);
+  const start = (name, args, by = 'housec') => s.add(name, { step: '1', ...args }, by);
+  await assert.rejects(start('build', { lane: 'builder' }, 'coordinator'), /"The house" is run by @housec/);
+  await assert.rejects(start('build', { lane: 'builder' }, 'trustc'), /"The house" is run by @housec/);
+  await assert.rejects(start('build', {}), /needs its builder now: pass lane: "builder"/);
+  await assert.rejects(start('check', { lane: 'checker' }), /builder comes first/);
+  await assert.rejects(start('build', { lane: 'builder', workspace: 'inherit' }), /its own worktree/);
+  await assert.rejects(s.add('build', { lane: 'builder', step: '2' }, 'housec'), /waits for step 1/);
+  await assert.rejects(s.add('build', { lane: 'builder', step: '3' }, 'trustc'), /waits for the side quest "The house"/);
+  await assert.rejects(s.add('build', { workspace: 'worktree' }), /step of a side quest: give its step and lane/);
+  await assert.rejects(s.add('read', {}, 'housec'), /which step/);
+  await start('build', { lane: 'builder' });
+  await assert.rejects(start('build-2', { lane: 'builder' }, 'build'), /only the coordinators start agents/i);
+  await assert.rejects(start('build-2', { lane: 'builder' }), /already has @build as its builder/);
+  assert.deepEqual([s.members().build.lane, s.members().build.step, s.members().build.startedBy], ['builder', '1', 'housec']);
+  assert.deepEqual([terminalOf(s, 'build').parent, terminalOf(s, 'build').outlive, terminalOf(s, 'housec').parent], [s.members().housec.terminal, true, 't1']);
+  assert.match(s.sent('build'), /Your coordinator is @housec/);
+  assert.deepEqual([s.run().starting, s.run().runs], [{}, 3]);
+  await s.add('read', { workspace: 'reviewer' }); // the orchestrator's own reader needs no lane
+});
+
+test('lanes: a start that fails or is paused on the way gives the lane back, and the side quest alone can be paused', async () => {
+  const s = await running();
+  const start = (name = 'build') => s.add(name, { step: '1', lane: 'builder' }, 'housec');
+  s.hooks['hc run'] = () => { throw new Error('hc is gone'); };
+  await assert.rejects(start(), /hc is gone/);
+  s.hooks['hc run'] = () => { sqPause(true); };
+  const sqPause = (on) => execFileSync(process.execPath, [BIN, on ? 'pause' : 'resume', s.id, 'The house'], { env: { ...s.env, ...inShell } });
+  await assert.rejects(start(), /not started: the person paused this side quest while it was being started/);
+  delete s.hooks['hc run'];
+  assert.equal(s.lists().tasks[0].begun, null);
+  await assert.rejects(start(), /paused this side quest/);
+  assert.equal(s.git('worktree', 'list').split('\n').length, 1);
+  sqPause(false);
+  s.hooks['hc send'] = (args) => { if (args[2].includes('do it, build')) throw new Error('cannot send'); };
+  await assert.rejects(start(), /cannot send/);
+  delete s.hooks['hc send'];
+  assert.equal(s.lists().tasks[0].lanes.builder.state, 'todo', 'without its brief nobody works there');
+  assert.equal(fs.readdirSync(s.hcDir).filter((f) => f.startsWith('t') && f.endsWith('.json')).length, 3);
+  await start();
+  assert.equal(s.lists().tasks[0].lanes.builder.state, 'running');
+});
+
+test('lanes: a coordinator whose chat is gone is started again under its own name', async () => {
+  const s = await running();
+  await assert.rejects(s.add('housec'), /already active/);
+  s.die('housec');
+  const { terminal } = s.members().housec;
+  await s.add('housec');
+  assert.notEqual(s.members().housec.terminal, terminal);
+});
+
+test('lanes: 12 places count the agents of the side quests and the others, and no coordinator', async () => {
+  const quests = [1, 2, 3, 4].map((n) => ({ name: `Q${n}`, coordinator: `c${n}`, steps: `${3 * n - 2}, ${3 * n - 1}, ${3 * n}` }));
+  const s = await running({ steps: Array.from({ length: 12 }, (_, i) => ({ id: i + 1 })), quests });
+  for (let i = 1; i <= 11; i++) await s.add(`build-${i}`, { step: `${i}`, lane: 'builder' }, `c${Math.ceil(i / 3)}`);
+  await s.add('read', { workspace: 'reviewer' });
+  await assert.rejects(s.add('build-12', { step: '12', lane: 'builder' }, 'c4'), /12 agents are at work/);
+  await s.post('read', 'read it');
+  await s.add('build-12', { step: '12', lane: 'builder' }, 'c4');
+  await assert.rejects(s.add('read-2', { workspace: 'reviewer' }), /12 agents are at work/);
+});
+
+// ---- Stand-in agents: they do what the script says, with real commits, and post what the lists need ----
+
+test('records: a builder\'s real change, a tester\'s check and the cases reach the lists; a side quest finishes only when nothing is missing', async () => {
+  const s = await running();
+  const a = standIns(s);
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  const { worktreePath, branch } = s.members().build;
+  fs.mkdirSync(path.join(worktreePath, 'src/p1'), { recursive: true });
+  fs.writeFileSync(path.join(worktreePath, 'src/p1/a.js'), '1\n');
+  await assert.rejects(s.post('build', 'built'), /Not posted: commit your work first. Not committed: src\/p1\/a\.js/);
+  const c1 = s.commit(worktreePath, { 'src/p1/a.js': '1\n', 'src/p1/b.js': '1\n' });
+  const posted = await s.post('build', 'built', { to: ['trustc'] });
+  assert.match(posted.note, /Recorded: 2 changed files/);
+  assert.match(s.sent('housec'), /built/, 'its own coordinator hears it, whoever it wrote to');
+  assert.deepEqual(s.lists().files.map((f) => [f.path, f.by, f.commits, f.quests]), [['src/p1/a.js', ['build'], [c1], ['s1']], ['src/p1/b.js', ['build'], [c1], ['s1']]]);
+  await a.merge(branch);
+  assert.equal((await s.side('next', {}, 'housec')).next.lane, 'checker');
+  await assert.rejects(s.side('finish', {}, 'housec'), /step 1 \(part-1\) still needs its checker[\s\S]*a\.js has not been checked[\s\S]*case "it works" has not been tested/);
+  await s.add('check', { step: '1', lane: 'checker' }, 'housec');
+  await assert.rejects(s.post('check', `VERIFIED ${s.lists().roots[0].start} step 1`, proofAt(s.lists().roots[0].start)), /older code/);
+  await a.check('check', '1');
+  assert.deepEqual(s.lists().files.map((f) => f.check?.by), ['check', 'check']);
+  assert.deepEqual(await a.lead('housec').then((x) => x.do), 'nothing');
+  assert.equal(s.lists().quests[0].locked.commit, a.head());
+  assert.equal(s.lists().cases[0].result, 'pass');
+});
+
+test('records: a check that fails sends the step back to the same builder, and only its new content counts', async () => {
+  const s = await running();
+  const a = standIns(s);
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  await a.build('build', { 'src/p1/a.js': '1\n', 'src/p1/b.js': '1\n' });
+  await a.merge(s.members().build.branch);
+  await s.add('check', { step: '1', lane: 'checker' }, 'housec');
+  const at = a.head();
+  await s.post('check', `NOT VERIFIED ${at} step 1: b is empty`, { kind: 'review' });
+  assert.deepEqual([s.lists().tasks[0].rounds, sq1(s)], [1, 'builder']);
+  assert.match(s.sent('housec'), /b is empty/);
+  const terminal = s.members().build.terminal;
+  await s.add('build', { step: '1', lane: 'builder', brief: 'b is empty: fill it' }, 'housec');
+  assert.equal(s.members().build.terminal, terminal, 'the same chat goes on');
+  assert.match(s.sent('build'), /b is empty: fill it/);
+  await a.build('build', { 'src/p1/b.js': '2\n' });
+  assert.deepEqual(s.lists().files.map((f) => f.commits.length), [1, 2]);
+  await a.merge(s.members().build.branch);
+  await s.add('check', { step: '1', lane: 'checker' }, 'housec');
+  await s.post('check', `INCONCLUSIVE ${a.head()} step 1`, { kind: 'review' });
+  assert.equal(sq1(s), 'checker', 'no result is no pass, and holds nobody up');
+  await s.add('check', { step: '1', lane: 'checker' }, 'housec');
+  await a.check('check', '1');
+  assert.equal(sq1(s), null);
+});
+const sq1 = (s, task = '1') => { const t = s.lists().tasks.find((x) => x.id === task); return ['researcher', 'builder', 'checker', 'prover'].find((l) => t.lanes[l] && t.lanes[l].state !== 'done') ?? null; };
+
+test('records: a change riskier than planned adds the missing lanes', async () => {
+  const s = await running();
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  s.commit(s.members().build.worktreePath, { 'src/p1/auth/login.js': 'export const password = (p) => p;\n' });
+  const { note } = await s.post('build', 'built');
+  assert.match(note, /The step is Strict now, because/);
+  assert.deepEqual(Object.keys(s.lists().tasks[0].lanes).sort(), ['builder', 'checker', 'prover', 'researcher']);
+});
+
+test('a post and a change to the lists get through however often others were quicker', async () => {
+  const s = await running();
+  await s.add('build-1', { step: '1', lane: 'builder' }, 'housec');
+  s.commit(s.members()['build-1'].worktreePath, { 'src/p1/a.js': 'x\n' });
+  /** Somebody else writes the lists while git is asked, this many times. */
+  const busy = (times) => { let n = 0; const end = () => n; s.hooks['git -C'] = (args) => { if (args.includes('HEAD') && n < times) { const lists = s.lists(); lists.tasks[2].seen = `${times}-${++n}`; writeLists(s.appHome, s.id, lists); } }; return end; };
+  const first = busy(44);
+  await s.post('build-1', 'built it');
+  assert.equal(first(), 44);
+  assert.equal(s.lists().tasks[0].lanes.builder.state, 'done');
+  s.git('merge', '-q', '--no-edit', s.members()['build-1'].branch);
+  const second = busy(44);
+  await s.side('change');
+  assert.equal(second(), 44);
+});

@@ -9,7 +9,7 @@ import { checkPlanFile } from '../lib/gate.mjs';
 
 const step = (n, name, owner, owns, done, after) =>
   `### Step ${n}: ${name}\n${owner ? `- owner: ${owner}\n` : ''}${owns ? `- owns: ${owns}\n` : ''}${done ? `- done: ${done}\n` : ''}${after ? `- after: ${after}\n` : ''}\n`;
-const GOOD = `# Plan\n\n## Goal\nx\n\n${step(1, 'core', 'core-dev', 'src/core/', 'tests pass')}${step(2, 'ui', 'ui-dev', 'src/ui/', 'screenshot ok')}\n## Done when\n- \`npm test\` ends with 0 failures\n\n## Agents\n- size: medium\n- core-dev (builder): claude opus default, because it is the riskiest part\n- ui-dev (builder): claude sonnet default, because it is routine work\n- check (verifier): claude opus default, because it has to find what others missed\n\n## Proof\n- Level: Quick\n- Touches: none\n\n## Eval\n1. It works.\n`;
+const GOOD = `# Plan\n\n## Goal\nx\n\n${step(1, 'core', 'core-dev', 'src/core/', 'tests pass')}${step(2, 'ui', 'ui-dev', 'src/ui/', 'screenshot ok')}\n## Done when\n- \`npm test\` ends with 0 failures\n\n## Agents\n- size: medium\n- core-dev (builder): claude opus high, because it is the riskiest part\n- ui-dev (builder): claude sonnet medium, because it is routine work\n- check (verifier): claude opus high, because it has to find what others missed\n\n## Proof\n- Level: Quick\n- Touches: none\n\n## Eval\n1. It works.\n`;
 
 async function setup() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-gate-'));
@@ -17,6 +17,7 @@ async function setup() {
   const sent = [];
   const live = new Map();
   let n = 10;
+  let thinking = null;
   const exec = async (file, args) => {
     if (file === 'which') return { code: 0, stdout: `/bin/${args[0]}\n`, stderr: '' };
     if (file === 'memory_pressure') return { code: 0, stdout: 'System-wide memory free percentage: 65%\n', stderr: '' };
@@ -31,6 +32,8 @@ async function setup() {
       if (args[0] === 'ls') return { code: 0, stdout: JSON.stringify({ terminals: [...live.values()] }), stderr: '' };
       return { code: 0, stdout: '', stderr: '' };
     }
+    if (args[0] === 'op' && args.includes('set_thinking')) thinking = JSON.parse(args.at(-1)).level;
+    if (args[0] === 'inspect') return { code: 0, stdout: JSON.stringify({ state: { phase: 'idle', thinking } }), stderr: '' };
     return { code: 0, stdout: '', stderr: '' };
   };
   const srv = createServer({ appHome, exec, platform: 'darwin', watchdogMs: 0, earlyPassMs: [], env: { ...process.env, HC_TERMINAL_ID: 't1' } });
@@ -54,10 +57,11 @@ test('checkPlanFile: owner, owns, done, overlap, after, parallel cap', () => {
   assert.match(r(overlap).failures.join('\n'), /src\/.*src\/ui\/app\.js|both own/);
   const ordered = `${step(1, 'a', 'x', 'src/', 'ok')}${step(2, 'b', 'y', 'src/ui/app.js', 'ok', 'Step 1')}`;
   assert.equal(r(ordered).ok, true);
-  const many = Array.from({ length: 6 }, (_, i) => step(i + 1, `s${i}`, `o${i}`, `p${i}/`, 'ok')).join('');
-  const m = r(many);
+  const many = (n) => Array.from({ length: n }, (_, i) => step(i + 1, `s${i}`, `o${i}`, `p${i}/`, 'ok')).join('');
+  const m = r(many(13));
   assert.equal(m.ok, true);
-  assert.match(m.warnings.join('\n'), /6 independent/);
+  assert.match(m.warnings.join('\n'), /13 independent steps but at most 12/);
+  assert.deepEqual(r(many(12)).warnings, []);
 });
 
 test('new plan starts in summons; approval:false and old plans run as forge', async () => {

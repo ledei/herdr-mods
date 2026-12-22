@@ -67,7 +67,8 @@ for (const name of fs.readdirSync(src).sort()) {
   const dest = path.join(assets, name);
   fs.mkdirSync(dest, { recursive: true });
   for (const f of fs.readdirSync(dest)) if (f.endsWith(".png")) fs.rmSync(path.join(dest, f));
-  const files = [render.base || "base.png", ...(render.light ? [render.light] : []), ...room.furn.map((f) => String(f[0]))];
+  // The room itself is baked into mod/assets/house by design/guild-house/bake.py; the mod draws only the furniture on its own.
+  const files = [...(render.light ? [render.light] : []), ...room.furn.map((f) => String(f[0]))];
   for (const f of files) {
     if (!fs.existsSync(path.join(dir, f))) throw new Error(`${name}: missing ${f}`);
     fs.copyFileSync(path.join(dir, f), path.join(dest, f));
