@@ -18,14 +18,16 @@ export function parseVerdict(text) {
 
 /**
  * What to save for a post by `member` on a quest under these rules: { verdict, kind, note }, all empty for a post that is
- * no test result. Throws when a tester ends without a readable one. `commit` is what git
+ * no test result. Throws when a tester ends without a readable one, and for one that could not be saved, by whoever: it is
+ * never dropped in silence. `commit` is what git
  * said: { git, sha, repo }. `told` is false for one briefed before the approval, whose brief did not have VERDICT_RULE.
  */
 export function takeVerdict(member, { text, kind }, { commit, steps, ownStep = null, told = true }) {
-  if (!isChecker(member.role) || member.workspace !== 'reviewer') return {};
   const said = parseVerdict(text);
-  const mustSay = told && (kind === 'done' || (kind === 'review' && said));
-  if (!mustSay && !(said?.commit && said.step)) return {};
+  const claims = said && (said.commit || said.step || kind === 'done' || kind === 'review');
+  const tester = isChecker(member.role) && member.workspace === 'reviewer';
+  if (claims && !tester) throw new Error(`Not posted: @${member.name} is here as ${member.role} (workspace ${member.workspace}), so it is no tester and this would not count as a test result. Start the post with other words, and leave the test result to a tester.`);
+  if (!claims && !(tester && told && kind === 'done')) return {};
   const refuse = (why) => new Error(`Not posted: ${why}. To give a test result, ${VERDICT_RULE}.`);
   if (!said) throw refuse('a tester ends with a test result');
   if (!said.commit && commit?.git !== false) throw refuse('it does not name the commit you tested');

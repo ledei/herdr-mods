@@ -1106,7 +1106,9 @@ export function createServer({
     if (beforeApproval(plan) && workspace !== 'reviewer') {
       throw new Error(`The plan is not approved yet (stage ${stageOf(plan)}), so only read-only researchers and reviewers can start: use workspace: "reviewer". Research first, write the plan, call swarm_propose, then wait at the Council for the person to approve. Writers start after approval.`);
     }
-    const role = String(args.role || (workspace === 'reviewer' ? 'verifier' : 'worker')).trim() || 'worker';
+    // The plan's line says what an agent is. One it does not name is a tester when it is started as one, or for a step; else it only reads.
+    const reads = start && !start.planned && !args.step ? 'researcher' : 'verifier';
+    const role = String((start?.planned && start.role) || args.role || (workspace === 'reviewer' ? reads : 'worker')).trim() || 'worker';
     if (beforeApproval(plan) && !READ_ROLES.has(role.toLowerCase())) {
       throw new Error(`The plan is not approved yet (stage ${stageOf(plan)}), so a "${role}" cannot start: before approval only role researcher, reviewer or verifier (workspace "reviewer") may run.`);
     }
@@ -1454,6 +1456,8 @@ export function createServer({
         result = takeVerdict(member, args, { told: member.briefSeq > approved, commit, steps: [...new Set(steps.map((s) => s.id))], ownStep: member.step ? stepFor(planFileSteps(plan), { step: member.step })?.id : null });
         if (result.verdict && seat !== from) throw new Error(`Not posted: only @${from} gives its own test result, from its own terminal, and this one (${env.HC_TERMINAL_ID}) ${seat ? `belongs to @${seat}` : 'belongs to nobody in this quest'}.`);
         note = result.note ?? null;
+      } else if (from === 'coordinator' && newRules(plan) && !beforeApproval(plan) && parseVerdict(args.text)?.step) {
+        note = 'Posted, but not saved as a test result: only a tester gives one, in its own post.';
       }
       const agent = beforeApproval(plan) && Boolean(membersData.members?.[from]);
       if (agent) note = councilPost(plan, membersData.members, { from, to: mentions, text: args.text, kind: args.kind });

@@ -561,8 +561,7 @@ test('results: a tester answers VERIFIED, NOT VERIFIED or INCONCLUSIVE with comm
   assert.equal(s.posts().at(-1).kind, 'review', 'only a pass ends the step');
   assert.match(r.note, /not a pass/);
   await s.add('core-dev');
-  await s.post('core-dev', `VERIFIED ${c} step 1`);
-  assert.equal(s.posts().at(-1).verdict, undefined, 'a builder does not check itself');
+  await assert.rejects(s.post('core-dev', `VERIFIED ${c} step 1`), /no tester/, 'a builder does not check itself');
 });
 
 test('results: the report waits until every building step is VERIFIED for the code as it is at the end', async () => {
@@ -649,8 +648,7 @@ test('results: editing the plan file after approval changes neither who built a 
   await s.check();
   await s.check('core-dev', { role: 'verifier' });
   s.write(ONE.replace('- owner: core-dev', '- owner: someone').replace('- owns: src/core/', '- owns: docs/'));
-  await s.post('core-dev', `VERIFIED ${c} step 1`);
-  await assert.rejects(s.call('swarm_report', { text: 'x' }), /no result by a tester/, 'the approved owner does not test its own step');
+  await assert.rejects(s.post('core-dev', `VERIFIED ${c} step 1`), /no tester/, 'the approved owner does not test its own step');
   await s.post('check', `VERIFIED ${c} step 1`);
   commit({ 'src/core/a.js': '2' });
   await assert.rejects(s.call('swarm_report', { text: 'x' }), /src\/core\/a\.js/, 'the approved files still count');
