@@ -769,6 +769,7 @@ export function createServer({
 
       if (opts.rateLimitOnly) continue;
       await sideTick(swarmId);
+      if (!plan?.sideQuests && stageOf(plan) === 'forge') await tellOfQuiet(swarmId, terminals).catch((e) => questLog.log('status', { swarmId, why: 'silent agents', error: e.message }));
       if (sq.pausedBy(readRun(appHome, swarmId).pause)) continue; // whoever rests now is not stuck
       const freshMembers = readMembers(appHome, swarmId);
       if (!freshMembers) continue;
@@ -3682,7 +3683,8 @@ export function createServer({
         const last = all.findLast((p) => p.from === a.name && p.seq > (m.briefSeq ?? 0));
         // It waits for somebody until they have written to it.
         const asks = Boolean(last) && (['blocked', 'review'].includes(last.kind) || (last.kind === 'message' && /\?(?![\w=&/])/.test(last.text))) && !all.some((p) => p.seq > last.seq && p.from !== 'watchdog' && p.to.includes(a.name));
-        const lead = at(members[lists.quests.find((q) => q.id === a.quest)?.coordinator]);
+        if (!lists && asks) continue; // an ordinary quest does not save who heard a question, and hears of an unread one as a stall
+        const lead = at(members[lists?.quests.find((q) => q.id === a.quest)?.coordinator]);
         const top = at(coordinator);
         // The same silence until it writes, is answered, has a new brief or terminal, or somebody else coordinates it. Short work ends none.
         const key = [m.terminal, m.briefSeq, last?.seq, asks, lead].join(' ');
@@ -3695,7 +3697,7 @@ export function createServer({
         if (!who) continue;
         Object.assign(now2, { at: now() }, who === 'lead' ? { n: before.n + 1 } : { up: true });
         const boss = who === 'lead' ? lists.quests.find((q) => q.id === a.quest).coordinator : 'coordinator';
-        const step = sq.workOf(lists, a.name)?.task ?? m.step;
+        const step = (lists && sq.workOf(lists, a.name)?.task) ?? m.step;
         const text = asks ? `@${a.name} waits for an answer. In #${last.seq} it wrote: "${last.text.slice(0, 300)}${last.text.length > 300 ? '…' : ''}" Answer it on the board.`
           : `@${a.name} rests without having posted a result${step ? ` for step ${step}` : ''}${who === 'top' && before.n ? `, and @${lists.quests.find((q) => q.id === a.quest).coordinator} did not get it going` : ''}. Read its chat (hc read ${m.terminal}), then tell it to go on, or stop it and start another.`;
         posts.push([a.name, appendPost(appHome, id, { ts: now(), from: 'watchdog', to: [boss], text: `@${boss} ${text}`, channel: 'system', kind: 'message' })]);
