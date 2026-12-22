@@ -386,6 +386,7 @@ test("Clear marks clears the tab's canvas once per press, in every tab that show
   v.pollOverlays(cx);
   v.pollOverlays(cx);
   assert.deepEqual(await cleared(), [["atelier:1", null], ["atelier:2", null]]);
+  assert.equal(sharedStore.get("panel.drive"), undefined, "a tab nobody drives");
   sharedStore.set("panel.clearMarks", { tab: "browser:1", at: 60 });
   v.pollOverlays(cx);
   sharedStore.set("panel.clearMarks", { tab: "atelier:2", at: 40 });

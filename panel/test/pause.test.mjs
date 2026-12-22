@@ -315,6 +315,18 @@ test("panelLine: marks are off until told; a drive with marks says so", () => {
   assert.equal(panelLine(driven(), TAB, { now: 5, marks: { [TAB]: true } }).marks, true);
 });
 
+test("panelLine: the quiet line says so too: an agent's own tab, and a canvas or device an agent uses without driving the tab", () => {
+  const agents = [{ tabId: OWN, terminal: "t23", agent: "claude" }], keys = { "atelier:3": CANVAS, simulator: SIM };
+  for (const [o, tab, key] of [[emptyOwners(), OWN, OWN], [O.used(emptyOwners(), { ...fe, key: CANVAS }, 50).owners, "atelier:3", CANVAS], [simUsed(fe), "simulator", SIM]]) {
+    const line = (o, marks) => panelLine(o, tab, { agents, keys, now: 60, marks });
+    assert.equal(line(o, { other: true }).mode, "own", tab);
+    assert.equal(line(o, { other: true }).marks, undefined, tab);
+    assert.equal(line(o, { [key]: true }).marks, true, tab);
+    const p = O.pause(o, { ...(key === OWN ? be : {}), key, why: "person", at: 60 }, { now: 60 }).owners;
+    assert.equal(line(p, { [key]: true }).marks, undefined, `${tab} paused`);
+  }
+});
+
 // ---- the gate and the CLI ----
 
 function home(owners) {
