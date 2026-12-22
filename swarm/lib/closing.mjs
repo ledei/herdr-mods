@@ -22,10 +22,10 @@ const clean = (text) => SECRET_PATTERNS.reduce((t, [secret, instead]) => t.repla
 
 const day = (ts) => (Number.isFinite(ts) ? new Date(ts).toISOString().slice(0, 10) : 'not known');
 
-/** { "<file>": "<text>" } to keep, or null when the plan was never approved or there is nothing to learn from. The same quest always gives the same text. */
+/** { "<file>": "<text>" } to keep, or null when nothing was approved or answered, or there is nothing to learn from. The same quest always gives the same text. */
 export function recordOf({ plan, posts, planText = null, lists = null }) {
-  if (beforeApproval(plan)) return null;
   const reports = posts.filter((p) => p.kind === 'report');
+  if (beforeApproval(plan) && !reports.some((p) => p.answer)) return null;
   const delivered = posts.filter((p) => p.kind === 'delivered');
   const decided = posts.filter((p) => (p.kind === 'decision' && p.decision) || p.kind === 'switched');
   const tested = posts.filter((p) => p.verdict || p.evidence?.proofs?.length || parseVerdict(p.text));

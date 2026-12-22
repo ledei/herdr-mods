@@ -27,7 +27,8 @@ const NOT_JUST_NONE = /^(?:none|nothing|nobody|no|not)\b(?!-)/i;
 const RENAME = 'or give your section another heading';
 const FAILS = 'the plan of a bug shows the command or the steps that make it fail: "- fails: <command or steps, and what goes wrong>", with longer steps indented or in a code block below it. Could it not be reproduced? Then "- not reproduced: <what was tried>"';
 const RIVALS = '"- rivals: <the choice>. Agents: <two or three names>. Judge: <name>. Why: <why it is hard to undo>. Cost: <extra quota>"';
-const NO_PLAN = 'a question has no plan to approve: post the answer with swarm_report. Does the person want it built? Call swarm_plan with recipe: "build" or "bug" first';
+/** Why a question is not proposed. */
+export const NO_PLAN = 'a question has no plan to approve: post the answer with swarm_report. Does the person want it built? Call swarm_plan with recipe: "build" or "bug" first';
 
 const NOTHING = { kind: null, dependsOn: null, fails: null, notReproduced: null, rivals: null };
 

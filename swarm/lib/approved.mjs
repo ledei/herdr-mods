@@ -1,10 +1,10 @@
 // What the person approved, kept a second time in the quest's approved.json. A session that was started before Herdr
 // was updated saves plan.json without the fields it does not know, or with its older copy of them; store.mjs then puts
-// them back from here. Rules and small job are kept from the start, `plan.approvedFields` names the rest at approval.
+// them back from here. Rules, small job and recipe are kept from the start, `plan.approvedFields` names the rest at approval.
 import { beforeApproval } from './gate.mjs';
 
-const FROM_START = ['rules', 'smallJob'];
-const WORDS = { smallJob: 'small job', finishLine: 'finish line', agents: 'models and efforts', building: 'steps', proof: 'proof and judging points', proofLevel: 'proof level', start: 'commit at the approval', sideQuests: 'side quests' };
+const FROM_START = ['rules', 'smallJob', 'recipe'];
+const WORDS = { smallJob: 'small job', recipe: 'recipe', finishLine: 'finish line', agents: 'models and efforts', building: 'steps', proof: 'proof and judging points', proofLevel: 'proof level', start: 'commit at the approval', sideQuests: 'side quests' };
 
 const pick = (from, fields) => Object.fromEntries(fields.filter((f) => from[f] !== undefined).map((f) => [f, from[f]]));
 

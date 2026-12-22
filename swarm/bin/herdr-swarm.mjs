@@ -57,6 +57,7 @@ import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecisi
 import { clock, quotaOf, readUsage, shownFor, usedUp } from '../lib/quota.mjs';
 import * as sq from '../lib/side-quests.mjs';
 import { VERDICT_RULE, changedFiles, commitsToOrder, notInFinal, ownedByNobody, parseVerdict, reportResults, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
+import { NO_PLAN, RECIPES, answerLacks, checkRecipe, startRefusal } from '../lib/recipes.mjs';
 import { AREAS, BUILDER_PROOF, CHECK_NAMES, PROOF_RULE, evidenceReport, gatherEvidence, onlyApprovedModels, proofLevel, readDiff, readEvidence, readProof, readSkipped } from '../lib/evidence.mjs';
 import { RULES, checkSmallJob, frozenAtApproval, keepEval, keepFinishLine, newRules, pipelineFailures, stepsToProve } from '../lib/pipeline.mjs';
 import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
@@ -925,14 +926,15 @@ export function createServer({
   // A new plan starts in the Summons (gate on) or straight in the forge (approval: false); an old plan keeps what it has.
   // approval: false is accepted only on a brand-new plan: once a quest was gated it stays gated (a re-plan resets the
   // Council to drafting, so "before the proposal" cannot be told apart from "after"). A new plan_file at the Council goes back to drafting.
-  function gateFields(existing, approval, { replanned = false, readers = false } = {}) {
+  // `asked`: it was a question and is not any more, so whatever stage that reached, nothing is approved yet.
+  function gateFields(existing, approval, { replanned = false, readers = false, asked = false } = {}) {
     const off = approval === undefined ? existing?.approval === false : approval === false;
     if (!existing) return off ? { approval: false, stage: 'forge' } : { stage: 'summons', council: { state: 'drafting' } };
     if (approval === false && existing.approval !== false && (existing.council || existing.stage)) {
       throw new Error(`approval cannot be switched off on a quest that started gated (stage ${existing.stage ?? 'unknown'}): only the person's approval in the Quest panel moves it on.`);
     }
     // While the Council still discusses (drafting) a new plan_file is just the draft: everyone stays at the table.
-    if (replanned && existing.stage === 'council' && existing.council?.state !== 'drafting') {
+    if ((replanned && existing.stage === 'council' && existing.council?.state !== 'drafting') || (asked && !beforeApproval(existing))) {
       return { stage: readers ? 'archive' : 'summons', council: draftingCouncil(existing) };
     }
     return { ...(existing.stage ? { stage: existing.stage } : {}), ...(existing.council ? { council: existing.council } : {}), ...(off ? { approval: false } : {}) };
@@ -980,6 +982,12 @@ export function createServer({
         if (existingPlan && refusal) throw refusal('Changing small_job', 'post to @coordinator on the board instead.');
         checkSmallJob(existingPlan ?? (args.approval === false ? {} : null), smallJob, readers);
       }
+      const wasRecipe = existingPlan?.recipe;
+      const recipe = args.recipe ?? wasRecipe;
+      if (recipe !== wasRecipe) {
+        if (existingPlan && refusal) throw refusal('Changing recipe', 'post to @coordinator on the board instead.');
+        checkRecipe(existingPlan ?? (args.approval === false ? {} : null), recipe, existingMembers);
+      }
       // Fields other tools wrote (rules, finishLine, agents, ...) stay; only what is set below changes.
       const { failover: _f, planFile: _p, approval: _a, coordinator: _c, coordinatorTerminal: _t, ...kept } = existingPlan ?? {};
       const gated = !existingPlan && args.approval !== false;
@@ -987,6 +995,7 @@ export function createServer({
         ...kept,
         ...(gated ? { rules: RULES } : {}),
         ...(smallJob !== undefined ? { smallJob } : {}),
+        ...(recipe !== undefined ? { recipe } : {}),
         id: swarmId,
         title: String(args.title),
         goal: {
@@ -1005,8 +1014,9 @@ export function createServer({
         createdAt: existingPlan?.createdAt ?? ts,
         updatedAt: ts,
         ...gateFields(existingPlan, args.approval, {
-          replanned: (planFile ?? null) !== (existingPlan?.planFile ?? null) || smallJob !== wasSmall,
+          replanned: (planFile ?? null) !== (existingPlan?.planFile ?? null) || smallJob !== wasSmall || recipe !== wasRecipe,
           readers: Object.keys(existingMembers?.members ?? {}).length > 0,
+          asked: wasRecipe === 'question' && recipe !== wasRecipe,
         }),
       };
       const coordTerminal = coordTerminalOf(existingMembers);
@@ -1149,6 +1159,8 @@ export function createServer({
     if (!VALID_WORKSPACES.has(workspace)) {
       throw new Error(`Invalid workspace "${workspace}": expected worktree, split, reviewer, or inherit`);
     }
+    const noWriter = startRefusal(plan, workspace);
+    if (noWriter) throw new Error(noWriter);
     if (beforeApproval(plan) && workspace !== 'reviewer') {
       throw new Error(`The plan is not approved yet (stage ${stageOf(plan)}), so only read-only researchers and reviewers can start: use workspace: "reviewer". Research first, write the plan, call swarm_propose, then wait at the Council for the person to approve. Writers start after approval.`);
     }
@@ -1554,8 +1566,9 @@ export function createServer({
       const agent = beforeApproval(plan) && Boolean(membersData.members?.[from]);
       if (agent) note = councilPost(plan, membersData.members, { from, to: mentions, text: args.text, kind: args.kind });
       // The person writing at the Keep sends the quest back to the Forge; their approval stays.
-      const reopened = person && stageOf(plan) === 'keep';
-      if (reopened) questLog.stage(swarmId, { from: 'keep', to: 'forge', by: 'person', author: from });
+      // A question has none: its researchers read on.
+      const reopened = person && stageOf(plan) === 'keep' ? (plan.recipe === 'question' ? 'archive' : 'forge') : null;
+      if (reopened) questLog.stage(swarmId, { from: 'keep', to: reopened, by: 'person', author: from });
       const entry = appendPost(appHome, swarmId, {
         ts: now(),
         from,
@@ -1571,7 +1584,7 @@ export function createServer({
 
       if (recorded) writeLists(appHome, swarmId, recorded.lists);
       markRead(swarmId, from, entry.seq, membersData);
-      updatePlan(appHome, swarmId, (p) => Object.assign(p, { updatedAt: entry.ts, ...(reopened ? { stage: 'forge' } : {}) }));
+      updatePlan(appHome, swarmId, (p) => Object.assign(p, { updatedAt: entry.ts, ...(reopened ? { stage: reopened } : {}) }));
       return entry;
     });
     if (entry === CHANGED) return CHANGED;
@@ -1749,6 +1762,8 @@ export function createServer({
     return { ...reply, delivered: posted.delivered, skipped: posted.skipped };
   }
 
+  const afterCouncil = (plan) => (plan.recipe === 'question' ? 'answer with swarm_report' : 'write the plan and call swarm_propose');
+
   // The decision behind swarm_council, under the lock. `wake` is who the opening goes to; without it nobody wakes.
   function seatCouncil(id, topic, dropped) {
     const { plan } = loadGatePlan(id);
@@ -1775,7 +1790,7 @@ export function createServer({
     if (seats.length < 2) {
       // A round that was going on is kept as it is: the one left out may come back to it.
       if (dropped.length) save({ council: { ...plan.council, round: old ? { ...old, without } : { seq: lastSeq, members: seats, without } } });
-      return { ...reply, needed: false, next: 'Fewer than two researchers, so nobody to discuss with: write the plan and call swarm_propose.' };
+      return { ...reply, needed: false, next: `Fewer than two researchers, so nobody to discuss with: ${afterCouncil(plan)}.` };
     }
 
     const goesOn = table.current && old?.members.length > 1;
@@ -1785,7 +1800,7 @@ export function createServer({
       if (dropped.length) save({ council: { ...plan.council, round: { ...old, without } } });
       const next = waitingFor.length
         ? 'Wait: end your turn, their sign-offs wake you. One that has stopped needs a post from you by name, or without: ["name"].'
-        : 'Everyone has signed off: settle what is still disputed, write the plan and call swarm_propose.';
+        : `Everyone has signed off: settle what is still disputed, ${afterCouncil(plan)}.`;
       return { ...reply, waitingFor, next: topic ? `The topic was not sent, because this round is still open: post it to them yourself, or call again once they have signed off. ${next}` : next };
     }
 
@@ -1804,7 +1819,7 @@ export function createServer({
       wake,
       disputes: table.disputes,
       findings: posts.filter((p) => seats.includes(p.from)).map((p) => p.seq),
-      next: 'End your turn: their sign-offs wake you. Then settle what is still disputed, write the plan and call swarm_propose.',
+      next: `End your turn: their sign-offs wake you. Then settle what is still disputed, ${afterCouncil(plan)}.`,
     };
   }
 
@@ -1827,6 +1842,7 @@ export function createServer({
   function proposeLocked(args, models, side) {
     const { id, plan } = loadGatePlan(args.swarm_id);
     if (plan.approval === false) throw new Error('This quest has approval switched off: nothing to propose.');
+    if (plan.recipe === 'question') throw new Error(`Nothing to propose: ${NO_PLAN}.`);
     if (!beforeApproval(plan)) throw new Error(`The plan is already approved (stage ${stageOf(plan)}): nothing to propose.`);
     const generated = path.join(swarmDir(appHome, id), 'plan.md');
     const failures = [];
@@ -2160,6 +2176,15 @@ export function createServer({
     return report;
   }
 
+  /** The report of a question: its answer, with what the researchers still dispute. Throws while something is missing; it has no plan, so nothing was approved, built or tested. */
+  function answerText(id, plan, text) {
+    if (stageOf(plan) === 'keep') throw new Error('This question is answered already. It opens again when the person writes, or when swarm_plan makes it a "build" or a "bug".');
+    const lacks = [...answerLacks(text), ...councilFailures(id, plan)];
+    if (lacks.length) throw new Error(`Not answered yet:\n${lacks.map((l) => `- ${l}`).join('\n')}`);
+    const disputes = Object.entries(councilNow(id, plan).disputes).flatMap(([name, open]) => open.map((what) => `- @${name}: ${what}`));
+    return disputes.length ? `${text}\n\n## Still disputed\n${disputes.join('\n')}` : text;
+  }
+
   // The coordinator's report: forge to keep. The quest then pauses for the person.
   async function runSwarmReport(args) {
     const { id, plan: before } = loadGatePlan(args.swarm_id);
@@ -2172,7 +2197,8 @@ export function createServer({
     const entry = withSwarmLock(appHome, id, () => {
       const { plan } = loadGatePlan(id);
       const stage = stageOf(plan);
-      if (stage !== 'forge') throw new Error(`swarm_report is for a running quest (stage forge); this one is at ${stage}.`);
+      const answer = plan.recipe === 'question' ? answerText(id, plan, String(args.text)) : null;
+      if (answer === null && stage !== 'forge') throw new Error(`swarm_report is for a running quest (stage forge); this one is at ${stage}.`);
       const unfinished = plan.sideQuests ? sideQuestsEnd(id, plan, changed) : [];
       for (const keep of [keepFinishLine, keepEval]) keep(plan, readText(plan.planFile));
       const posts = readPosts(appHome, id);
@@ -2181,8 +2207,8 @@ export function createServer({
       tested?.needs.unshift(...unfinished);
       const proven = facts && provenNow(plan, posts, tested, facts, skipped);
       // The post first: if it cannot be saved the quest stays in the forge, so it can be reported again.
-      const entry = appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: reportText(String(args.text), plan, posts, tested, proven), channel: 'general', kind: 'report' });
-      questLog.stage(id, { from: 'forge', to: 'keep', by: 'swarm_report' });
+      const entry = appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: reportText(answer ?? String(args.text), plan, posts, tested, proven), channel: 'general', kind: 'report', ...(answer === null ? {} : { answer: true }) });
+      questLog.stage(id, { from: stage, to: 'keep', by: 'swarm_report' });
       updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'keep', ...(proven ? { proofLevel: proven.level } : {}), updatedAt: now() }));
       return entry;
     });
@@ -3442,6 +3468,7 @@ export function createServer({
         threads: { type: 'array', description: 'Optional array of outcome-grouped progress threads.' },
         failover: { type: 'array', items: { type: 'string', enum: ['claude', 'agy', 'codex'] }, description: 'Preferred fallback provider chain on quota exhaustion.' },
         small_job: { type: 'boolean', description: 'true for a small job: one researcher, no Council, one building step, one tester. The person still approves. false takes it back: then at least two researchers and a Council are needed.' },
+        recipe: { type: 'string', enum: RECIPES, description: 'What kind of quest it is (recipes.md in the quest skill): "build", "bug" (fails first, then the cause, then the fix) or "question" (an answer: no plan to approve, and nobody can change a file). Name one in every new quest. A question can become a build or a bug at any time.' },
         auto_failover: { type: 'boolean', description: 'Automatically run swarm_switch when watchdog sees a worker hit rateLimit.' },
         coordinator_terminal: { type: 'string', description: 'Coordinator hc terminal id for callback wakeups (defaults to $HC_TERMINAL_ID). A new session that replaced the coordinator passes its own to take the seat.' },
         coordinator_provider: { type: 'string', description: 'Coordinator provider (claude, agy, codex).' },
@@ -3493,7 +3520,7 @@ export function createServer({
     },
     {
       name: 'swarm_report',
-      desc: 'Coordinator only, once every step is verified (or stopped with a reason): moves the quest from the Forge to the Keep and posts the report (what was built, the proof, the verifier verdict, anything stopped or left open). The quest then pauses for the person.',
+      desc: 'Coordinator only, once every step is verified (or stopped with a reason): moves the quest from the Forge to the Keep and posts the report (what was built, the proof, the verifier verdict, anything stopped or left open). The quest then pauses for the person. In a question it posts the answer: text with "## Answer", "## Sources" and "## Recommendation".',
       props: {
         swarm_id: { type: 'string', description: 'Target swarm id.' },
         text: { type: 'string', description: 'The report: what was built and its proof. What needs the person, the finish line, the test results and the decisions are added by themselves.' },
