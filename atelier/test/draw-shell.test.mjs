@@ -136,7 +136,30 @@ test("marks in the shell", { skip: !fs.existsSync(CHROME), timeout: 90000 }, asy
     await until(() => inBoard(`document.querySelector("button")?.textContent === "Tap"`).catch(() => false), "loaded again");
   });
 
-  await t.test("another agent's marks stay when one agent's go; the person's Clear and a pause take all", async () => {
+  await t.test("following an element changes nothing that the stuck rule reads", async () => {
+    const mark = async () => (await post("/__agent/cmd", { canvas: id, op: "mark", args: { board: M } })).result.mark;
+    await ev(`window.__atelierMarksClear()`);
+    const was = await mark();
+    assert.match(was, /^[0-9a-f]{16}$/);
+    await draw([box, { shape: "circle", id: DEEP }]);
+    await sleep(200);
+    assert.equal(await mark(), was);
+    await ev(`window.__atelierMarksClear()`);
+  });
+
+  await t.test("a mark on a board follows its size", async () => {
+    await draw([{ shape: "box", board: M }]);
+    await follows("the board", 0, 0, 390, 844);
+    const file = path.join(dir, "canvas.json"), was = fs.readFileSync(file, "utf8"), next = JSON.parse(was);
+    next.boards[M].h = 700;
+    fs.writeFileSync(file, JSON.stringify(next));
+    await follows("the smaller board", 0, 0, 390, 700);
+    fs.writeFileSync(file, was);
+    await follows("as it was", 0, 0, 390, 844);
+    await ev(`window.__atelierMarksClear()`);
+  });
+
+  await t.test("another agent's marks stay when one agent's go; the person's Clear takes all", async () => {
     await draw([box]);
     await draw([{ shape: "box", board: M }], "t8");
     await ev(`window.__atelierMarksClear(["t7"])`);

@@ -4,10 +4,10 @@ export function marksTools({ api, canvasOf, CANVAS }) {
   return {
     atelier_mark: {
       description: 'Draws boxes, circles, arrows and labels over the open canvas, for 30 s. '
-        + 'Use when you explain something and the user should see which part you mean. '
         + 'A mark on an id follows that element. A new call adds to what is there; each mark goes away by itself, and all of them when the user clears them, changes page or steps in. '
-        + 'Never saved: no board, file, board shot or recording gets them, and they take no clicks. '
-        + 'Returns {drawn, marks (yours and others\' on the canvas now), seconds, outOfView? (the numbers of marks the user cannot see now)}. Needs the Atelier panel open.',
+        + 'Never saved: no board, file, board shot or recording gets them, and they take no clicks. Needs the Atelier panel open. '
+        + 'Use when you explain something and the user should see which part you mean. '
+        + 'Returns {drawn, marks (yours and others\' on the canvas now), seconds, outOfView? (the numbers of marks the user cannot see now)}.',
       props: {
         canvas: CANVAS,
         marks: {

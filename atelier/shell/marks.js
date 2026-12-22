@@ -35,10 +35,10 @@ export function createMarks({ layer, boards, camera, page, only, tell }) {
     const a = area(m, b, s);
     if (!a) return null;
     if (m.x !== undefined) { const from = at(m.x, m.y); return [from, [clamp(from[0], a.l, a.r), clamp(from[1], a.t, a.b)]]; }
-    // Only what it points at is given: from beside its corner, on the side where the words have room.
+    // Only what it points at is given: from beside its corner, on the side where the words have room (clear of the toolbar).
     if (!m.side) {
       const { tx, ty } = camera.get(), { W, H } = camera.size(), left = a.l + tx, right = W - a.r - tx, up = a.t + ty, down = H - a.b - ty;
-      m.side = [right < 330 && left > right ? -1 : 1, down < 60 && up > down ? -1 : 1];
+      m.side = [right < 330 && left > right ? -1 : 1, down < 110 && up > down ? -1 : 1];
     }
     const [h, v] = m.side, tip = [(h > 0 ? a.r : a.l) + 4 * h, (v > 0 ? a.b : a.t) + 7 * v];
     return [[tip[0] + 74 * h, tip[1] + 32 * v], tip];
