@@ -542,6 +542,8 @@ test('challenge: a researcher that sends findings did not challenge the plan, no
   t.write(planOf(LINKED));
   assert.match((await t.call('swarm_propose')).challenge.so_far, /^Nobody looked/);
   assert.equal((await found(t, 'red', [])).note, undefined);
+  assert.match((await found(t, 'blue', [], 'INCONCLUSIVE: I could not open the files')).note, /does not count as a challenge of the plan: the post says INCONCLUSIVE/);
+  assert.match((await t.call('swarm_propose')).challenge.so_far, /^Only claude opus/);
   await found(t, 'blue', []);
   assert.match((await t.call('swarm_propose')).challenge.so_far, /^2 models looked/);
 });

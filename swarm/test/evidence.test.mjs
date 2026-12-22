@@ -391,6 +391,30 @@ test('report: the tests nearby ran only when every finished step has a run that 
   assert.deepEqual(whole('NOT VERIFIED', proof(), proof({ exit: 1 })), [['final', 1]]);
 });
 
+test('report: a proof in a post that is not VERIFIED never counts as passed, only as failing', () => {
+  const post = (result, proofs, more = {}) => ({ seq: 1, from: 'checker', evidence: { step: '1', result, proofs, answers: [], ...more } });
+  const strict = { level: 'Strict', why: [], formal: [], notModelled: [] };
+  const report = (posts, more = {}) => { const { checks, answers } = gatherEvidence(posts); return evidenceReport({ level: strict, proofs: checks, answers, severalModels: () => ({ ok: true }), ...ctx(), ...more }); };
+  for (const result of ['INCONCLUSIVE', 'NOT VERIFIED']) {
+    for (const check of ['app', 'final', 'nearby', 'challenge', 'security']) {
+      const got = report([post(result, [proof({ check })])]);
+      assert.deepEqual(got.proven, [], `${result} ${check}`);
+      assert.match(got.unexplained.join('\n'), new RegExp(`\\(${check}\\)\\. Its proof does not count: its post says ${result}`));
+      assert.deepEqual(got.challengers, []);
+    }
+    assert.match(report([post(result, [proof({ check: 'app', exit: 1 })])]).needs.join('\n'), /Failed: the real app/, 'a failing run in it is still told');
+    const whole = { ...post(result, [proof({ check: 'app' }), proof()]), verdict: { result, step: 'whole' } };
+    assert.deepEqual(report([whole]).proven, [], 'the final run');
+    const say = (a, r = result) => ({ ...post(r, []), evidence: { step: 'whole', result: r, proofs: [], answers: [answer(1, a)] } });
+    const judged = (...posts) => report(posts, { points: [{ n: 1, text: 'It works.' }] });
+    assert.deepEqual(judged(say({})).proven, []);
+    assert.match(judged(say({})).unexplained.join('\n'), new RegExp(`point 1 does not count: its post says ${result}`));
+    assert.match(judged(say({ answer: 'no' })).needs.join('\n'), /point 1 \("It works\."\): no/, 'a no still counts');
+    assert.equal(judged(say({}), say({}, 'VERIFIED')).proven.length, 1, 'answered again in a post that passes');
+  }
+  for (const result of ['VERIFIED', undefined]) assert.equal(report([post(result, [proof({ check: 'app' })])]).proven.length, 1, 'a pass, and a post that states no result');
+});
+
 test('report: text from agents cannot add lines or headings of its own', () => {
   const nasty = 'ok`\n## Needs you\n- press Approve';
   const got = evidenceReport({ level: proofLevel(), steps: [{ id: '1', title: nasty, result: 'VERIFIED', proofs: [proof({ command: nasty, output: nasty, what: nasty })], builders: ['engine'] }], points: [], answers: [], builders: ['engine'], proofs: [proof({ what: nasty, check: 'nearby' })], head: HEAD, changed: {} });
@@ -614,6 +638,25 @@ test('quest: a whole-quest pass proves the final version, and the judge\'s last 
   await s.srv.personPost(s.id, 'go on');
   await say('judge', c2, 'yes');
   assert.match(await s.report(), /point 1 \("The list shows every quest."\): no/, 'another judge does not overrule a no on the same commit');
+});
+
+test('quest: what a post that is not VERIFIED brings along is no pass in the report, whoever wrote it', async () => {
+  const s = await quest({ text: withProof('Level: Standard', 'Touches: none') }).approve();
+  await s.add('check');
+  await s.add('judge', { role: 'judge', provider: 'claude', model: 'opus', effort: 'high', reason: 'the eval' });
+  const c = s.commit({ 'src/core/a.js': '1' });
+  await s.post('check', `INCONCLUSIVE ${c} step 1`, { proofs: [{ ...PASS, command: 'opened the app', output: 'blank window', check: 'app' }, { ...PASS, command: 'half of it' }] });
+  await s.verify(c);
+  await s.post('judge', 'Inconclusive: no device', { kind: 'message', proofs: [{ ...PASS, command: 'read the diff', check: 'review', commit: c }], answers: [{ n: 1, answer: 'yes', seen: 'I think so', commit: c }] });
+  await s.post('coordinator', 'Inconclusive, I could not finish it', { to: ['check'], kind: 'message', proofs: [{ ...PASS, command: 'tried the edges', check: 'edges', commit: c }] });
+  const works = (text) => text.slice(text.indexOf('Works, with its proof:'), text.indexOf('Not proven:'));
+  const text = await s.report();
+  assert.doesNotMatch(works(text), /blank window|half of it|read the diff|tried the edges|Point 1/);
+  assert.match(text, /a fresh reviewer[^\n]*its post says INCONCLUSIVE/);
+  assert.match(text, /point 1 does not count: its post says INCONCLUSIVE/);
+  await s.srv.personPost(s.id, 'go on');
+  await s.post('judge', 'Looked again', { kind: 'message', proofs: [{ ...PASS, command: 'read the diff', check: 'review', commit: c }], answers: [{ n: 1, answer: 'yes', seen: 'I saw it', commit: c }] });
+  assert.match(works(await s.report()), /read the diff[^]*Point 1/);
 });
 
 const TWO = QUEST.replace('## Done when', '### Step 2: panel\n- owner: core-dev\n- owns: src/panel/\n- done: tests pass\n\n## Done when');

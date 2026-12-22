@@ -416,9 +416,12 @@ function notIndependent(by, { builders }) {
   return builders.has(nameOf(by)) ? `@${nameOf(by).slice(0, 60)} built this: someone else has to check it` : null;
 }
 
+/** A run or a yes in a post that says it is no pass counts for nothing, however well it reads (gatherEvidence sets `says`). */
+const noPass = (x) => (x.says && x.says !== 'VERIFIED' ? [`its post says ${flat(x.says, 60)}`] : []);
+
 function lacksOf(proof, facts) {
   const p = proof ?? {};
-  const lacks = [];
+  const lacks = noPass(p);
   if (!isText(p.command)) lacks.push('no command: give the exact command that was run or, for a look at a window or a picture, say in words what you opened and did');
   if (!isText(p.output)) {
     if (isText(p.log) && !Number.isInteger(p.logBytes)) lacks.push(`the log file ${flat(p.log, 120)} was not found in the quest's logs folder, so there is no output`);
@@ -517,13 +520,14 @@ export function readSkipped(skipped) {
   });
 }
 
-/** What counts from all posts: { touches, gated, checks, answers }. The passing run of a whole-quest result is the final check. `homes` maps "<commit> <repository>" as saved to where it is now: [{ commit, repo }], with the full hash. */
+/** What counts from all posts: { touches, gated, checks, answers }. `evidence.result` is what the post says of itself where it is no saved test result (resultSaid). The passing run of a whole-quest result is the final check. `homes` maps "<commit> <repository>" as saved to where it is now: [{ commit, repo }], with the full hash. */
 export function gatherEvidence(posts, homes = new Map()) {
   const having = posts.filter((p) => p.evidence);
   const placed = (x) => spots(x).flatMap((s) => (homes.get(`${s.commit} ${s.repo}`) ?? [s]).map(({ commit, repo }) => ({ ...s, commit, repo })));
   const all = (key) => having.flatMap((p) => list(p.evidence[key]));
+  const says = (p) => ({ says: p.verdict?.result ?? p.evidence.result });
   const checks = having.flatMap((p) => {
-    const runs = p.evidence.proofs.filter((x) => !x.red).flatMap((x) => placed({ ...x, post: p.seq }));
+    const runs = p.evidence.proofs.filter((x) => !x.red).flatMap((x) => placed({ ...x, post: p.seq, ...says(p) }));
     if (p.verdict?.step !== 'whole') return runs;
     // A pass is the final run also when the tester named other checks for all of it; another result only when the run failed.
     const passed = p.verdict.result === 'VERIFIED';
@@ -533,7 +537,7 @@ export function gatherEvidence(posts, homes = new Map()) {
   }).filter((x) => x.check);
   // Each judge's last word on a point in a repository; the newest one counts, unless another judge still says otherwise about that very commit.
   const last = new Map();
-  for (const a of all('answers').flatMap(placed)) {
+  for (const a of having.flatMap((p) => list(p.evidence.answers).map((x) => ({ ...x, ...says(p) }))).flatMap(placed)) {
     // Without a repository a "no" may be about any of them, so it takes back what that judge said of each, until they answer again.
     for (const [key, b] of last) if (b.n === a.n && b.by === a.by && (b.repo === a.repo || !b.repo || (!a.repo && !isYes(a)))) last.delete(key);
     last.set(JSON.stringify([a.n, a.by, a.repo]), a);
@@ -578,6 +582,7 @@ function judge(points, answers, facts, repos = []) {
       !isText(a.seen) && 'it does not say what the judge did and saw',
       staleness(a, facts),
       notIndependent(a.by, facts),
+      ...(said === 'yes' ? noPass(a) : []),
     ].filter(Boolean);
     if (lacks.length) missing.push(`point ${n} does not count${where}: ${lacks.join('; ')}`);
     else if (said === 'yes') passed.push({ n, text, seen: a.seen, commit: a.commit });

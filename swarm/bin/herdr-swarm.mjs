@@ -58,7 +58,7 @@ import { projectIn, recordOf, saveRecord } from '../lib/closing.mjs';
 import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecision } from '../lib/decisions.mjs';
 import { clock, quotaOf, readUsage, shownFor, usedUp } from '../lib/quota.mjs';
 import * as sq from '../lib/side-quests.mjs';
-import { VERDICT_RULE, changedFiles, commitsToOrder, notInFinal, ownedByNobody, parseVerdict, reportResults, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
+import { VERDICT_RULE, changedFiles, commitsToOrder, notInFinal, ownedByNobody, parseVerdict, reportResults, resultSaid, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
 import { FINDINGS_RULE, NO_PLAN, RECIPES, answerLacks, challengeReasons, challengeReport, checkRecipe, findingsText, modelsOf, notStarted, openFindings, pickModels, planChallenge, readFindings, readRecipe, rivalClash, rivalsReport, severalModels, startRefusal } from '../lib/recipes.mjs';
 import { AREAS, BUILDER_PROOF, spots, CHECK_NAMES, LEVELS, PROOF_RULE, SKIP_NAMES, evidenceReport, gatherEvidence, onlyApprovedModels, proofLevel, readDiff, readEvidence, readProof, readProofPlan, readSkipped } from '../lib/evidence.mjs';
 import { readRepos, standsAt, within } from '../lib/repos.mjs';
@@ -1674,14 +1674,14 @@ export function createServer({
         if (findings.found) {
           findings.step = result.verdict?.step ?? stepOfFindings(plan, reader, posts, from);
           findings.challenger = isChallenger(reader.role);
-          findings.plan = beforeApproval(plan) && hasOwnPlan(plan);
+          findings.plan = beforeApproval(plan) && hasOwnPlan(plan) && resultSaid(args.text) !== 'INCONCLUSIVE';
         }
       }
       if (plan.sideQuests && !person && from !== 'coordinator' && !recorded) note = [note, notCounted(readMembers(appHome, swarmId)?.members?.[from], from, args, () => fresh ?? readLists(appHome, swarmId, plan))].filter(Boolean).join(' ') || null;
       const agent = beforeApproval(plan) && Boolean(membersData.members?.[from]);
       if (agent) note = councilPost(plan, membersData.members, { from, to: mentions, text: args.text, kind: args.kind });
       if (plan.recipe && plan.recipe !== 'question' && findings?.found && beforeApproval(plan) && !(findings.challenger && findings.plan)) {
-        note = [note, `This does not count as a challenge of the plan: ${findings.challenger ? 'no plan_file is saved with swarm_plan yet, so look at the plan and send your findings when it is' : `@${from} is no challenger`}.`].filter(Boolean).join(' ');
+        note = [note, `This does not count as a challenge of the plan: ${!findings.challenger ? `@${from} is no challenger` : hasOwnPlan(plan) ? 'the post says INCONCLUSIVE' : 'no plan_file is saved with swarm_plan yet, so look at the plan and send your findings when it is'}.`].filter(Boolean).join(' ');
       }
       // The person writing at the Keep sends the quest back to the Forge; their approval stays.
       // A question has none: its researchers read on.
@@ -1695,7 +1695,7 @@ export function createServer({
         channel: args.channel || 'general',
         kind: result.kind || args.kind || 'message',
         ...(result.verdict ? { verdict: result.verdict } : {}),
-        ...(brought ? { evidence: { step: result.verdict?.step ?? stepOfMember(plan, membersData.members, readPosts(appHome, swarmId), from), ...brought.evidence } } : {}),
+        ...(brought ? { evidence: { step: result.verdict?.step ?? stepOfMember(plan, membersData.members, readPosts(appHome, swarmId), from), ...(resultSaid(args.text) ? { result: resultSaid(args.text) } : {}), ...brought.evidence } } : {}),
         ...(findings ? { findings } : {}),
         ...(args.screenshot ? { screenshot: args.screenshot } : {}),
         ...(person ? { as_person: true } : {}),

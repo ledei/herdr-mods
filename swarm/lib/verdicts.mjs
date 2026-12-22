@@ -30,6 +30,9 @@ export function parseVerdict(text) {
   return { result, commit: commits[0] ?? null, commits, unread, step: steps[0] ?? null, steps };
 }
 
+/** The result the first line of a post states, by whoever and also where it is no test result to save; null when it states none. */
+export const resultSaid = (text) => parseVerdict(text)?.result ?? /\b(?:NOT VERIFIED|INCONCLUSIVE)\b/.exec(firstLine(text))?.[0] ?? null;
+
 /**
  * What to save for a post by `member` on a quest under these rules: { verdict, kind, note }, all empty for a post that is
  * no test result. Throws when a tester ends without a readable one, and for one that could not be saved, by whoever: it is
