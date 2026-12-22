@@ -72,6 +72,8 @@ const clashes = (s) => {
   return at.flatMap((t, i) => at.slice(i + 1).filter((u) => t.owns.some((x) => u.owns.some((y) => same(x, y)))).map((u) => `${t.id} and ${u.id}`));
 };
 const atWork = (s) => s.lists().tasks.flatMap((t) => Object.values(t.lanes)).filter((l) => ['starting', 'running'].includes(l.state)).length;
+/** Whoever was being started when something changed is there, or is not. */
+const settled = async (s) => { await nap(400); await until(() => !Object.keys(s.run().starting).length, 'the last starts'); };
 const nap = (ms) => new Promise((r) => setTimeout(r, ms));
 
 test('4 side quests with 18 steps, all at the same time, run to the report', async () => {
@@ -85,11 +87,13 @@ test('4 side quests with 18 steps, all at the same time, run to the report', asy
   const wrong = [];
   let most = 0;
   a.seen = () => { wrong.push(...clashes(s)); most = Math.max(most, atWork(s)); };
+  // 13 steps are ready at the start: nobody finishes before every place is taken, so the 13th has to wait.
+  a.hold = () => until(() => most >= 12, 'twelve at once', 120_000);
   const starts = () => s.started().length;
   /** Nobody new while it lasts, whoever is at work finishes, and then it goes on. */
   const during = async (what, begin, end) => {
     await begin();
-    await nap(400); // who was being started just now
+    await settled(s);
     const before = starts();
     await nap(1200);
     if (starts() !== before) wrong.push(`${starts() - before} agents started while ${what}`);
@@ -105,7 +109,7 @@ test('4 side quests with 18 steps, all at the same time, run to the report', asy
   const [last] = await Promise.all([a.together(['coordinator', 'housec', 'trustc', 'tradec', 'roadsc']), trouble()]);
   assert.equal(last.coordinator.do, 'final');
   assert.deepEqual(wrong, []);
-  assert.ok(most > 4 && most <= 12, `${most} at once`);
+  assert.equal(most, 12);
   const lists = s.lists();
   assert.deepEqual(lists.quests.map((q) => Boolean(q.locked)), [true, true, true, true]);
   assert.deepEqual([lists.files.length, lists.files.filter((f) => !f.check || f.check.by === f.by[0]).length], [17, 0], 'every file is there and checked by somebody else');
@@ -129,7 +133,7 @@ test('the same with a process of its own for every call: three at once, a pause 
   const pause = (async () => {
     await until(() => s.started().length > 3, 'the first agents', 60_000);
     assert.equal((await s.cli(['pause', s.id], inShell)).ok, true);
-    await nap(300);
+    await settled(s);
     const before = s.started().length;
     await nap(1500);
     assert.equal(s.started().length, before, 'nobody starts during the pause');

@@ -190,10 +190,12 @@ export function standIns(s) {
   a.together = async (names) => {
     const REFUSED = /not started|paused|waits|at work|older code|changed after|already|needs its|free|still needs|not been/i;
     let over = false;
+    let broken = null; // an agent that could not do its work keeps its place for ever: say it at once
     const until = Date.now() + 240_000;
     const lead = async (name) => {
       const going = new Set();
       while (Date.now() < until) {
+        if (broken) throw broken;
         const { next } = await s.side('next', {}, name);
         if (next.do === 'final' || (!names.includes('coordinator') && s.lists().quests.every((q) => q.locked || q.stopped))) over = true;
         if (over && !going.size) return next;
@@ -201,15 +203,15 @@ export function standIns(s) {
           if (next.do === 'start') {
             const agent = await a.start(name, next);
             a.seen?.();
-            const job = a.work(agent, next).finally(() => going.delete(job));
-            job.catch(() => {});
+            const job = Promise.resolve(a.hold?.()).then(() => a.work(agent, next)).finally(() => going.delete(job));
+            job.catch((e) => { broken ??= new Error(`@${agent}, ${next.task} ${next.lane}: ${e.message}`); });
             going.add(job);
           } else if (next.do === 'coordinator') await s.add(s.lists().quests.find((q) => q.id === next.quest).coordinator, {}, name);
           else if (next.do === 'recheck') await a.cases(name, next.quest);
           else if (next.do === 'lock') await s.side('finish', { quest: next.quest }, name);
           else if (next.do === 'deliver') await s.side('deliver', { quest: next.quest, text: 'it works: 5 pass' }, name);
           else if (next.do === 'journey') await a.journey();
-          else if (going.size) await Promise.race(going);
+          else if (going.size) { await Promise.race([...going, new Promise((r) => setTimeout(r, 500))]).catch(() => {}); continue; }
           else { await new Promise((r) => setTimeout(r, 100)); continue; }
           a.log.push(`${name}: ${next.do} ${next.task ?? next.quest ?? ''} ${next.lane ?? ''}`);
         } catch (e) {

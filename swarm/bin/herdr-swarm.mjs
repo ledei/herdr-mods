@@ -69,6 +69,15 @@ const PERSON = 'user';
 const RESERVED_SENDERS = new Set([PERSON, 'person', 'you', 'council']);
 const RESERVED_KINDS = new Set(['approved', 'report', 'paused', 'resumed', 'delivered']);
 const CHANGED = Symbol('the lists changed meanwhile');
+/** Somebody else changed the lists while git was asked: again with what they say now. Twelve agents can post at once, so it goes by time, and never fewer than 20 tries. */
+async function untilUnchanged(once, refusal) {
+  const end = Date.now() + 45_000;
+  for (let i = 0; i < 20 || Date.now() < end; i++) {
+    const done = await once();
+    if (done !== CHANGED) return done;
+  }
+  throw new Error(refusal);
+}
 const AT_REST = new Set(['done', 'blocked', 'review']); // after a post of these kinds an agent waits
 const RULES_KINDS = new Set(['decision', 'switched']); // only on a quest with these rules: an older one goes on as it did
 // Before approval only read-only roles may start.
@@ -1470,12 +1479,7 @@ export function createServer({
   }
 
   async function runSwarmPost(args, how) {
-    // Somebody else changed the side quests' lists while git was asked: ask again with what they say now.
-    for (let i = 0; i < 20; i++) {
-      const done = await postOnce(args, how);
-      if (done !== CHANGED) return done;
-    }
-    throw new Error('Not posted: the lists of the side quests changed all the time. Post it again.');
+    return untilUnchanged(() => postOnce(args, how), 'Not posted: the lists of the side quests changed all the time. Post it again.');
   }
 
   async function postOnce(args, { person = false } = {}) {
@@ -3102,18 +3106,16 @@ export function createServer({
 
   /** Changes the lists with what git says about them: `gather(lists)` asks git, `act(lists, facts)` gives { lists, ... } under the lock. Again when they changed in between. */
   async function withLists(id, gather, act) {
-    for (let i = 0; i < 20; i++) {
+    return untilUnchanged(async () => {
       const before = readLists(appHome, id);
       const facts = await gather(before);
-      const out = withSwarmLock(appHome, id, () => {
+      return withSwarmLock(appHome, id, () => {
         if (JSON.stringify(readLists(appHome, id)) !== JSON.stringify(before)) return CHANGED;
         const { lists, ...rest } = act(before, facts);
         if (lists !== before) writeLists(appHome, id, lists);
         return rest;
       });
-      if (out !== CHANGED) return out;
-    }
-    throw new Error('The lists of the side quests changed all the time. Try again.');
+    }, 'The lists of the side quests changed all the time. Try again.');
   }
 
   const headOf = async (dir) => (await gitIn(dir)(['rev-parse', 'HEAD'])).stdout.trim();

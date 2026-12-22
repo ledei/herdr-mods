@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { updateMembers, updatePlan } from '../lib/store.mjs';
+import { updateMembers, updatePlan, writeLists } from '../lib/store.mjs';
 import { BIN, inShell, planText, proofAt, running, setup, standIns, THREE_STEPS, TWO, until } from './fake/side-run.mjs';
 
 // ---- Pause and Resume, for every quest ----
@@ -446,4 +446,20 @@ test('records: a change riskier than planned adds the missing lanes', async () =
   const { note } = await s.post('build', 'built');
   assert.match(note, /The step is Strict now, because/);
   assert.deepEqual(Object.keys(s.lists().tasks[0].lanes).sort(), ['builder', 'checker', 'prover', 'researcher']);
+});
+
+test('a post and a change to the lists get through however often others were quicker', async () => {
+  const s = await running();
+  await s.add('build-1', { step: '1', lane: 'builder' }, 'housec');
+  s.commit(s.members()['build-1'].worktreePath, { 'src/p1/a.js': 'x\n' });
+  /** Somebody else writes the lists while git is asked, this many times. */
+  const busy = (times) => { let n = 0; const end = () => n; s.hooks['git -C'] = (args) => { if (args.includes('HEAD') && n < times) { const lists = s.lists(); lists.tasks[2].seen = `${times}-${++n}`; writeLists(s.appHome, s.id, lists); } }; return end; };
+  const first = busy(44);
+  await s.post('build-1', 'built it');
+  assert.equal(first(), 44);
+  assert.equal(s.lists().tasks[0].lanes.builder.state, 'done');
+  s.git('merge', '-q', '--no-edit', s.members()['build-1'].branch);
+  const second = busy(44);
+  await s.side('change');
+  assert.equal(second(), 44);
 });
