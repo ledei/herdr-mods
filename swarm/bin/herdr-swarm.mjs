@@ -603,13 +603,13 @@ export function createServer({
     return !(readMembers(appHome, swarmId)?.coordinator?.terminal ?? readPlan(appHome, swarmId)?.coordinatorTerminal);
   }
 
-  const nobodyKnows = (what) => Object.assign(new Error(`${what}, and the engine cannot tell which agent is calling.`), { unknownCaller: true });
+  const nobodyKnows = (what, person = '') => Object.assign(new Error(`${what}, and the engine cannot tell which agent is calling.${person}`), { unknownCaller: true });
 
   /** null in the coordinator's terminal, else what makes the error. Asks ps, so call it before taking the lock. */
   function coordinatorOnly(id) {
     if (isCoordinatorProcess(id)) return null;
     const { me, unknown } = callerIn(id);
-    if (unknown) return (what) => nobodyKnows(`${what} is for the coordinators only`);
+    if (unknown) return (what) => nobodyKnows(`${what} is for the coordinators only`, ' Are you a person? Use the buttons in the Quest panel, or the coordinator\'s terminal inside Herdr.');
     const member = seatIn(id, me);
     return (what, instead) => new Error(`${what} is for the coordinator only: ${member ? instead
       : `this terminal (${me}) is not the coordinator's. If you replaced the coordinator, take its seat first: swarm_plan with swarm_id: "${id}", title: "${readPlan(appHome, id)?.title}" and coordinator_terminal: "${me}". Then try again.`}`);

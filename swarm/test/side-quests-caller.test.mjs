@@ -70,6 +70,7 @@ test('nobody can tell who calls: what is for coordinators is refused, with the c
   assert.ok((await call('swarm_read', {})).swarmId ?? true, 'reading is for everybody');
   const cli = await s.cli(['call', 'swarm_side_quest', JSON.stringify({ swarm_id: s.id, do: 'next' })]);
   assert.deepEqual([cli.ok, /herdr-swarm/.test(cli.error), /call swarm_side_quest/.test(cli.todo)], [false, false, true], 'the person reads no command');
+  assert.match(cli.error, /Are you a person\? Use the buttons in the Quest panel, or the coordinator's terminal inside Herdr\.$/, 'and what helps a person');
   assert.equal((await s.cli(['call', 'swarm_side_quest', JSON.stringify({ swarm_id: s.id, do: 'next' })], { HC_TERMINAL_ID: s.members().housec.terminal })).ok, true);
 });
 
