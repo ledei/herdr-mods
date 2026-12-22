@@ -9,34 +9,72 @@ export const MAX_PARALLEL = 5;
 export const stageOf = (plan) => plan?.stage ?? 'forge';
 export const beforeApproval = (plan) => ['summons', 'archive', 'council'].includes(stageOf(plan));
 
-/** Posts one agent may send to teammates in one Council round; the sign-off to the coordinator is always allowed. */
+/** Posts one agent may send to teammates in one Council round (or before one opens); the sign-off is always allowed. */
 export const COUNCIL_POSTS = 4;
+const QUOTE_WORDS = 3;
+const OWN_WORDS = 8;
+
+/** What counts as taking part, in the words agents read. namesFinding checks it. */
+export const NAMING_RULE = `write #<number> "<words quoted from that post>", at least ${QUOTE_WORDS} words of a teammate's finding, then your question, objection or addition in at least ${OWN_WORDS} words of your own, sent to that teammate`;
+
+const wordsOf = (text) => String(text).toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+
+/**
+ * True when `post` takes up a named finding: it gives the number of an earlier post by a teammate it is sent to, quotes
+ * words that really are in it, and adds words of its own. A script cannot judge whether the point is good; it can tell
+ * that one was made about something the teammate said, which "looks good" is not.
+ */
+export function namesFinding(post, posts, team) {
+  const text = String(post.text ?? '');
+  const parts = text.split(/["\u201c\u201d]/);
+  return [...text.matchAll(/#(\d+)/g)].some(([, number]) => posts.some((found) => {
+    if (found.seq !== Number(number) || found.seq >= (post.seq ?? Infinity)) return false;
+    if (found.from === post.from || !team.includes(found.from) || !post.to?.includes(found.from)) return false;
+    const source = ` ${wordsOf(found.text).join(' ')} `;
+    const isQuote = (part, i) => i > 0 && wordsOf(part).length >= QUOTE_WORDS && source.includes(` ${wordsOf(part).join(' ')} `);
+    const own = parts.filter((part, i) => !isQuote(part, i));
+    return own.length < parts.length && wordsOf(own.join(' ').replace(/[#@][\w-]+/g, ' ')).length >= OWN_WORDS;
+  }));
+}
+
+const disputeIn = (text) => /^[\s>*-]*disputed[\s*]*:[\s*]*(.+)$/im.exec(String(text ?? ''))?.[1] ?? '';
+const isNone = (text) => /^(none|nothing)\b|^no\W*$/i.test(text);
 
 /**
  * The Council round: the read-only agents discuss their findings with each other before the plan is proposed.
- * `plan.council.round` is { seq, members, without }: posts after `seq` belong to it, and `without` maps
- * each agent left out to the seq it was left out at. An agent is finished when it has
- * spoken to a teammate and its latest post is kind "done". Fewer than two seats need no round.
- * An agent whose brief is newer than either seq was spawned after it, so it counts as new even under a name used before.
+ * `plan.council.round` is { seq, members, without, cites }: posts after `seq` belong to it, and `without` maps
+ * each agent left out to the seq it was left out at. An agent is finished once it has taken up a teammate's finding
+ * (see namesFinding) and then signed off with kind "done"; nothing posted later undoes that. Fewer than two seats need
+ * no round. A round without `cites` was opened before that rule: any post to a teammate counts there.
+ * An agent whose spawn brief is newer than either seq counts as new, even under a name used before.
  */
 export function councilRound(plan, members, posts) {
   const round = plan?.council?.round ?? null;
-  const joined = (name) => posts.findLast((p) => p.channel === 'brief' && p.to?.includes(name))?.seq ?? 0;
+  // Members spawned before briefSeq was recorded are found by their brief on the board.
+  const joined = (name) => members?.[name]?.briefSeq
+    ?? posts.findLast((p) => p.channel === 'brief' && p.from === 'coordinator' && p.to?.includes(name))?.seq ?? 0;
   const inRound = (name) => Boolean(round?.members.includes(name) && joined(name) <= round.seq);
   const live = Object.keys(members ?? {}).filter((n) => members[n]?.status !== 'killed');
   const seats = live.filter((n) => !(joined(n) <= round?.without?.[n]));
   const by = (name, since) => posts.filter((p) => p.from === name && p.seq > since);
   const toTeam = (name) => by(name, round?.seq ?? 0).filter((p) => p.to?.some((t) => t !== name && round?.members.includes(t)));
+  const signOffs = (name) => by(name, round.seq).filter((p) => p.kind === 'done');
   const met = seats.every((n) => inRound(n));
   return {
     live,
     seats,
     needed: seats.length > 1,
     met,
+    // Nobody was spawned since the round opened, so it can go on.
+    current: Boolean(round) && seats.every((n) => joined(n) <= round.seq),
+    // Left out when it opened and back since: they can join it as it is.
+    returning: round ? seats.filter((n) => !inRound(n) && joined(n) <= round.seq) : [],
     unreported: seats.filter((n) => !by(n, joined(n)).some((p) => p.kind !== 'blocked')),
-    silent: met ? seats.filter((n) => !toTeam(n).length) : [],
-    unsigned: met ? seats.filter((n) => by(n, round.seq).at(-1)?.kind !== 'done') : [],
-    sentToTeam: (name) => toTeam(name).length,
+    silent: seats.filter((n) => inRound(n) && !toTeam(n).some((p) => !round.cites || namesFinding(p, posts, round.members))),
+    unsigned: seats.filter((n) => inRound(n) && !signOffs(n).length),
+    // Whose last word on it, in a sign-off, is that something is still disputed.
+    disputing: (round?.members ?? []).filter((n) => { const last = signOffs(n).map((p) => disputeIn(p.text)).findLast(Boolean); return last && !isNone(last); }),
+    sentToTeam: (name) => by(name, Math.max(round?.seq ?? 0, joined(name))).filter((p) => p.to?.some((t) => t !== name && members?.[t])).length,
   };
 }
 
@@ -112,15 +150,53 @@ export function normPath(p, { cwd = null, platform = process.platform, home = os
   return s;
 }
 
+/** The plan's "What the Council settled" section as one text per Agreed or Disputed point; null without the section. */
+function councilPoints(text) {
+  let points = null;
+  let level = 0;
+  let fence = null;
+  for (const line of String(text ?? '').split('\n')) {
+    const mark = FENCE.exec(line)?.[1];
+    if (mark) { if (!fence) fence = mark; else if (mark === fence) fence = null; continue; }
+    if (fence) continue;
+    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+    if (heading && /^what the council settled/i.test(heading[2])) { points ??= []; level = heading[1].length; continue; }
+    if (heading && heading[1].length <= level) level = 0;
+    if (!level) continue;
+    if (/^[\s>*-]*(agreed|disputed)[\s*]*:/i.test(line)) points.push(line);
+    else if (points.length) points[points.length - 1] += ` ${line}`;
+  }
+  return points;
+}
+
+function councilSectionFailures(text, { disputing = [] }) {
+  const points = councilPoints(text);
+  const shape = '"- Disputed: <question>. @name: <view>. @name: <view>. Settled as <choice>, because <evidence>."';
+  if (!points) return [`the plan has no "## What the Council settled" section: list what was agreed, and every dispute as ${shape}, or "- Disputed: none"`];
+  const disputes = points.map(disputeIn).filter(Boolean);
+  if (!disputes.length) return [`"What the Council settled" has no Disputed line: write ${shape}, or "- Disputed: none"`];
+  const real = disputes.filter((d) => !isNone(d));
+  const failures = [];
+  for (const d of real) {
+    const label = `the dispute "${d.trim().slice(0, 60)}"`;
+    if (new Set(d.match(/@[a-z0-9][\w-]*/gi)).size < 2) failures.push(`${label} does not show both sides: name who holds each view (@name: <view>)`);
+    if (!/\bsettled as\b.+\bbecause\b/is.test(d)) failures.push(`${label} does not say what you chose: end it with "Settled as <choice>, because <evidence>"`);
+  }
+  const missing = disputing.filter((n) => !real.some((d) => new RegExp(`@${n}(?![\\w-])`, 'i').test(d)));
+  if (missing.length) failures.push(`${missing.map((n) => `@${n}`).join(', ')} signed off with something still disputed, which the plan does not show: write ${shape}`);
+  return failures;
+}
+
 const overlaps = (a, b) => a === b || !a || !b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 
 // Returns { ok, failures, warnings }. Failures block the proposal; warnings are for the Council to raise.
-// opts.cwd and opts.platform steer path normalisation (see normPath).
+// opts.cwd and opts.platform steer path normalisation (see normPath). opts.council is { disputing } after a Council
+// round: the plan then has to show what was settled.
 export function checkPlanFile(text, opts = {}) {
-  const failures = [];
+  const failures = opts.council ? councilSectionFailures(text, opts.council) : [];
   const warnings = [];
   const steps = parseSteps(text);
-  if (!steps.length) return { ok: false, failures: ['no steps found: write each step as "### Step N: name" with owner, owns and done lines'], warnings };
+  if (!steps.length) return { ok: false, failures: [...failures, 'no steps found: write each step as "### Step N: name" with owner, owns and done lines'], warnings };
   const label = (s) => `Step ${s.id}${s.title ? ` (${s.title})` : ''}`;
   const ids = new Set();
   for (const s of steps) {

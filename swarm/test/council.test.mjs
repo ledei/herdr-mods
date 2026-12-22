@@ -5,9 +5,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createServer } from '../bin/herdr-swarm.mjs';
-import { readPlan, readPosts } from '../lib/store.mjs';
+import { checkPlanFile, namesFinding } from '../lib/gate.mjs';
+import { readMembers, readPlan, readPosts, updatePlan } from '../lib/store.mjs';
 
-const GOOD = '# Plan\n\n### Step 1: core\n- owner: core-dev\n- owns: src/core/\n- done: tests pass\n';
+const STEPS = '# Plan\n\n### Step 1: core\n- owner: core-dev\n- owns: src/core/\n- done: tests pass\n';
+const GOOD = `${STEPS}\n## What the Council settled\n- Agreed: one queue is enough (@map, @risk)\n- Disputed: none\n`;
 
 function setup() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-council-'));
@@ -42,12 +44,19 @@ function setup() {
     return id;
   };
   const add = (name) => call('swarm_add', { name, provider: 'claude', workspace: 'reviewer', role: 'researcher', brief: 'read', task: 'read' });
-  const say = (from, to, kind = 'message') => call('swarm_post', { from, to: [].concat(to), text: `${from} says`, kind });
+  const post = (from, to, text, kind = 'message', extra = {}) => call('swarm_post', { from, to: [].concat(to), text, kind, ...extra });
+  const say = (from, to, kind) => post(from, to, `${from} says the ${from} finding holds`, kind);
   const report = async (...names) => { for (const name of names) await say(name, 'coordinator', 'done'); };
-  return { tmp, sent, make, planFile, call, start, add, say, report, plan: () => readPlan(appHome, id), posts: () => readPosts(appHome, id) };
+  const posts = () => readPosts(appHome, id);
+  /** `from` takes up what `to` found: names the post, quotes it, and adds its own point. */
+  const argue = (from, to) => {
+    const found = posts().findLast((p) => p.from === to && p.text.includes(`the ${to} finding holds`));
+    return post(from, to, `#${found.seq} "the ${to} finding holds" only for new quests, because old ones have no stage field at all.`);
+  };
+  return { tmp, appHome, sent, live, srv, make, planFile, call, start, add, say, post, argue, report, posts, plan: () => readPlan(appHome, id), member: (n) => readMembers(appHome, id).members[n], edit: (f) => updatePlan(appHome, id, f) };
 }
 
-const discuss = async (s, a, b) => { await s.say(a, b); await s.say(b, a); await s.report(a, b); };
+const discuss = async (s, a, b) => { await s.argue(a, b); await s.argue(b, a); await s.report(a, b); };
 
 test('separate reports to the coordinator are not enough: propose asks for a Council round', async () => {
   const s = setup();
@@ -81,11 +90,11 @@ test('propose waits until each one has spoken to a teammate and signed off', asy
   await s.start(['map', 'risk']);
   await s.report('map', 'risk');
   await s.call('swarm_council');
-  await s.report('map', 'risk');
+  await assert.rejects(s.report('map'), /teammate/, 'signing off without talking is refused while the agent is awake');
   const quiet = await s.call('swarm_propose');
-  assert.match(quiet.failures.join('\n'), /@map.*@risk.*teammate/s, 'signing off without talking does not count');
-  await s.say('map', 'risk');
-  await s.say('risk', 'map');
+  assert.match(quiet.failures.join('\n'), /@map.*@risk.*teammate/s);
+  await s.argue('map', 'risk');
+  await s.argue('risk', 'map');
   await s.report('map');
   const open = (await s.call('swarm_propose')).failures.join('\n');
   assert.match(open, /@risk/);
@@ -142,7 +151,7 @@ test('calling again during a round reports who is missing and wakes nobody; with
   await s.start(['map', 'risk']);
   await s.report('map', 'risk');
   await s.call('swarm_council');
-  await s.say('map', 'risk');
+  await s.argue('map', 'risk');
   await s.report('map');
   s.sent.length = 0;
   const count = s.posts().length;
@@ -158,11 +167,11 @@ test('the round is bounded: four posts to teammates each, then only the sign-off
   await s.start(['map', 'risk']);
   await s.report('map', 'risk');
   await s.call('swarm_council');
-  for (let i = 0; i < 4; i++) await s.say('map', 'risk');
-  await assert.rejects(s.say('map', 'risk'), /kind="done"/);
+  for (let i = 0; i < 4; i++) await s.argue('map', 'risk');
+  await assert.rejects(s.argue('map', 'risk'), /kind="done"/);
   await assert.rejects(s.say('map', 'all'), /kind="done"/);
   await s.report('map');
-  await s.say('risk', 'map');
+  await s.argue('risk', 'map');
 });
 
 test('only the coordinator opens the Council, and only before approval', async () => {
@@ -199,8 +208,8 @@ test('dropping one mid round keeps what the others already said to it; a new top
   await s.start(['map', 'risk', 'ux']);
   await s.report('map', 'risk', 'ux');
   await s.call('swarm_council');
-  await s.say('map', 'ux');
-  await s.say('risk', 'map');
+  await s.argue('map', 'ux');
+  await s.argue('risk', 'map');
   await s.report('map', 'risk');
   assert.deepEqual((await s.call('swarm_council', { without: ['ux'] })).waitingFor, []);
   assert.equal((await s.call('swarm_propose')).ok, true);
@@ -222,4 +231,200 @@ test('a researcher that joins after a finished round and dies can be left out; s
   await s.call('swarm_kill', { name: 'ux' });
   await s.add('ux');
   assert.match((await s.call('swarm_propose')).failures.join('\n'), /swarm_council/);
+});
+
+test('a late post after the proposal undoes nothing, and a new topic still wakes everyone', async () => {
+  const s = setup();
+  await s.start(['map', 'risk']);
+  await s.report('map', 'risk');
+  await s.call('swarm_council');
+  await discuss(s, 'map', 'risk');
+  assert.equal((await s.call('swarm_propose')).ok, true);
+  await s.say('map', 'risk');
+  fs.appendFileSync(s.planFile, '\nA small edit.\n');
+  assert.equal((await s.call('swarm_propose')).ok, true, 'the finished round stays finished');
+  await s.say('risk', 'map');
+  s.sent.length = 0;
+  const r = await s.call('swarm_council', { topic: 'the person wants it offline too' });
+  assert.deepEqual(r.waitingFor, ['map', 'risk']);
+  assert.deepEqual(s.sent.map((x) => x.to), ['t11', 't12']);
+  assert.match(s.sent[0].text, /offline too/);
+  assert.equal(s.plan().council.state, 'drafting');
+  await assert.rejects(s.srv.approve(r.swarmId), /not awaiting approval/);
+});
+
+test('a topic given while they still talk is not dropped in silence', async () => {
+  const s = setup();
+  await s.start(['map', 'risk']);
+  await s.report('map', 'risk');
+  await s.call('swarm_council');
+  const r = await s.call('swarm_council', { topic: 'offline too' });
+  assert.match(r.next, /topic was not sent/i);
+  assert.deepEqual(r.waitingFor, ['map', 'risk']);
+});
+
+test('a sign-off always reaches the coordinator, also when it is sent to a teammate only', async () => {
+  const s = setup();
+  await s.start(['map', 'risk']);
+  await s.report('map', 'risk');
+  await s.call('swarm_council');
+  await s.argue('map', 'risk');
+  s.sent.length = 0;
+  await s.say('map', 'risk', 'done');
+  assert.deepEqual(s.sent.map((x) => x.to).sort(), ['t1', 't12']);
+  assert.deepEqual((await s.call('swarm_council')).waitingFor, ['risk']);
+});
+
+test('a researcher left out and then switched to a working provider sits down again; the others keep what they said', async () => {
+  const s = setup();
+  await s.start(['map', 'risk', 'ux']);
+  await s.report('map', 'risk', 'ux');
+  await s.call('swarm_council', { without: ['ux'] });
+  await discuss(s, 'map', 'risk');
+  s.live.get('t13').labels['herdr-chat.chat'] = 'c-ux';
+  assert.equal((await s.call('swarm_switch', { name: 'ux', provider: 'agy' })).switched.length, 1);
+  assert.match((await s.call('swarm_propose')).failures.join('\n'), /@ux.*swarm_council/);
+  s.sent.length = 0;
+  const r = await s.call('swarm_council');
+  assert.deepEqual(r.members, ['map', 'risk', 'ux']);
+  assert.deepEqual(r.waitingFor, ['ux'], 'map and risk do not start over');
+  assert.deepEqual(s.sent.map((x) => x.to), ['t13'], 'only the one that is back wakes');
+  await s.argue('ux', 'map');
+  await s.report('ux');
+  assert.equal((await s.call('swarm_propose')).ok, true);
+});
+
+test('one dropped in the middle of a round and switched is waited for again', async () => {
+  const s = setup();
+  await s.start(['map', 'risk', 'ux']);
+  await s.report('map', 'risk', 'ux');
+  await s.call('swarm_council');
+  await discuss(s, 'map', 'risk');
+  await s.call('swarm_council', { without: ['ux'] });
+  s.live.get('t13').labels['herdr-chat.chat'] = 'c-ux';
+  await s.call('swarm_switch', { name: 'ux', provider: 'agy' });
+  assert.deepEqual((await s.call('swarm_council')).waitingFor, ['ux']);
+});
+
+test('the four-post cap holds for everyone before approval: before a round, for late joiners, and towards them', async () => {
+  const s = setup();
+  await s.start(['map', 'risk']);
+  await s.report('map', 'risk');
+  for (let i = 0; i < 4; i++) await s.say('risk', 'map');
+  await assert.rejects(s.say('risk', 'map'), /4 .*posts/, 'before the round');
+  await s.call('swarm_council');
+  await discuss(s, 'map', 'risk');
+  await s.add('ux');
+  for (let i = 0; i < 4; i++) await s.say('ux', 'map');
+  await assert.rejects(s.say('ux', 'map'), /4 .*posts/, 'a late joiner');
+  for (let i = 0; i < 3; i++) await s.say('map', 'ux');
+  await assert.rejects(s.say('map', 'ux'), /4 .*posts/, 'towards a late joiner');
+  await s.report('ux');
+  await s.say('coordinator', ['map', 'risk', 'ux']);
+});
+
+test('a post on the brief channel does not make anyone a newcomer', async () => {
+  const s = setup();
+  await s.start(['map', 'risk']);
+  await s.report('map', 'risk');
+  await s.call('swarm_council');
+  await discuss(s, 'map', 'risk');
+  for (const from of ['map', 'coordinator']) await s.post(from, ['risk'], 'a short brief', 'brief', { channel: 'brief' });
+  assert.equal((await s.call('swarm_propose')).ok, true);
+  s.edit(() => {});
+  const { briefSeq } = s.member('risk');
+  assert.equal(s.posts().find((p) => p.seq === briefSeq).kind, 'brief');
+});
+
+test('namesFinding: number, quoted words and a point of its own; praise does not count', () => {
+  const finding = { seq: 8, from: 'risk', to: ['coordinator'], text: 'HIGH: `kill` writes back a stale plan.json, so an approval is lost.' };
+  const post = (text, to = ['risk']) => namesFinding({ seq: 12, from: 'map', to, text }, [finding, { ...finding, seq: 9, from: 'map' }, { ...finding, seq: 20 }], ['map', 'risk']);
+  const own = 'also hits switch, at line 1804, so fix both in one place.';
+  assert.equal(post(`#8 "writes back a stale plan.json" ${own}`), true);
+  assert.equal(post(`#8 \u201cKill writes back\u201d: which of the two processes reads first here, and did you run it?`), true);
+  for (const [why, text, to] of [
+    ['praise', 'Looks good to me!'],
+    ['praise with a number', 'I read #8 and it all looks good to me, I agree with every single word of it.'],
+    ['praise with a quote', '@risk #8 "writes back a stale plan.json" looks good to me'],
+    ['words that are not in the finding', `#8 "the plan is fine" ${own}`],
+    ['a quote with no number', `"writes back a stale plan.json" ${own}`],
+    ['its own finding', `#9 "writes back a stale plan.json" ${own}`],
+    ['a number that does not exist', `#77 "writes back a stale plan.json" ${own}`],
+    ['not sent to the one who found it', `#8 "writes back a stale plan.json" ${own}`, ['coordinator']],
+  ]) assert.equal(post(text, to), false, why);
+});
+
+test('"looks good" does not count as discussing; the agent is told at once, also after its four posts', async () => {
+  const s = setup();
+  await s.start(['map', 'risk']);
+  await s.report('map', 'risk');
+  await s.call('swarm_council');
+  assert.match(s.sent.at(-1).text, /#<number> "<words/, 'the opening says how');
+  const r = await s.post('map', 'risk', 'Looks good to me, I agree.');
+  assert.match(r.note, /does not count/);
+  for (let i = 0; i < 3; i++) await s.post('map', 'risk', 'Still looks good.');
+  await assert.rejects(s.report('map'), /quote/);
+  await assert.rejects(s.post('map', 'risk', 'Looks good again.'), /quote/);
+  assert.equal((await s.argue('map', 'risk')).note, undefined, 'the one that counts gets through');
+  await s.report('map');
+  assert.deepEqual((await s.call('swarm_council')).waitingFor, ['risk']);
+});
+
+test('after a Council the plan has to say what was settled, with both sides and a choice for every dispute', async () => {
+  const s = setup();
+  await s.start(['map', 'risk']);
+  await s.report('map', 'risk');
+  await s.call('swarm_council');
+  await s.argue('map', 'risk');
+  await s.argue('risk', 'map');
+  await s.report('map');
+  await s.post('risk', 'coordinator', 'Agreed on the queue.\nDisputed: whether a lock is needed, with @map', 'done');
+  await s.post('risk', 'coordinator', 'Answered @map on the queue.', 'done'); // says nothing about the dispute, so it stands
+  const propose = async (section) => { fs.writeFileSync(s.planFile, `${STEPS}\n${section}`); return s.call('swarm_propose'); };
+  assert.match((await propose('')).failures.join('\n'), /What the Council settled/);
+  assert.match((await propose('## What the Council settled\n- Agreed: one queue\n')).failures.join('\n'), /Disputed/);
+  assert.match((await propose('## What the Council settled\n- Disputed: none\n')).failures.join('\n'), /@risk/);
+  assert.match((await propose('## What the Council settled\n- Disputed: a lock. @risk: yes. Settled as yes, because it lost posts.\n')).failures.join('\n'), /both sides/);
+  assert.match((await propose('## What the Council settled\n- Disputed: a lock. @risk: yes. @map: no.\n')).failures.join('\n'), /Settled as/);
+  const r = await propose('## What the Council settled\n- Agreed: one queue\n- **Disputed:** a lock.\n  - @risk: yes, 11 posts were lost\n  - @map: no, re-reading is enough\n  - Settled as yes, because the loss was reproduced\n');
+  assert.deepEqual(r.failures, undefined);
+  assert.equal(r.ok, true);
+});
+
+test('checkPlanFile asks for the Council section only when told there was a Council', () => {
+  assert.equal(checkPlanFile(STEPS).ok, true);
+  assert.equal(checkPlanFile(STEPS, { council: { disputing: [] } }).ok, false);
+  assert.equal(checkPlanFile(GOOD, { council: { disputing: [] } }).ok, true);
+  const fenced = `${STEPS}\n\`\`\`md\n## What the Council settled\n- Disputed: none\n\`\`\`\n`;
+  assert.equal(checkPlanFile(fenced, { council: { disputing: [] } }).ok, false, 'an example in a code block is no section');
+});
+
+test('a round opened before these rules is finished by the old ones', async () => {
+  const s = setup();
+  await s.start(['map', 'risk']);
+  await s.report('map', 'risk');
+  await s.call('swarm_council');
+  s.edit((p) => { delete p.council.round.cites; });
+  fs.writeFileSync(s.planFile, STEPS);
+  await s.say('map', 'risk');
+  await s.say('risk', 'map');
+  await s.report('map', 'risk');
+  assert.equal((await s.call('swarm_propose')).ok, true);
+  assert.equal((await s.srv.approve(s.plan().id)).stage, 'forge');
+});
+
+test('after the proposal a topic opens a new round, also while one that came back still owes its sign-off', async () => {
+  const s = setup();
+  await s.start(['map', 'risk', 'ux']);
+  await s.report('map', 'risk', 'ux');
+  await s.call('swarm_council');
+  await discuss(s, 'map', 'risk');
+  await s.call('swarm_council', { without: ['ux'] });
+  assert.equal((await s.call('swarm_propose')).ok, true);
+  s.live.get('t13').labels['herdr-chat.chat'] = 'c-ux';
+  await s.call('swarm_switch', { name: 'ux', provider: 'agy' });
+  assert.equal(s.plan().council.state, 'awaiting_approval', 'the switch does not take the proposal back');
+  s.sent.length = 0;
+  assert.deepEqual((await s.call('swarm_council', { topic: 'offline too' })).waitingFor, ['map', 'risk', 'ux']);
+  assert.equal(s.sent.length, 3);
 });

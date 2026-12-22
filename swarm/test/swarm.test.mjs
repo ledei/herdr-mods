@@ -1010,6 +1010,33 @@ for (const verb of ['switch', 'kill']) {
   });
 }
 
+test('an approval and its post are saved also when the coordinator cannot be woken', async () => {
+  let down = false;
+  const q = await questAtCouncil(['w1'], async () => { if (down) throw new Error('hc is gone'); });
+  try {
+    q.propose();
+    down = true;
+    await q.srv.approve(q.id).catch(() => {});
+    assert.equal(q.plan().council.state, 'approved');
+    assert.deepEqual(q.posts().filter((p) => p.kind === 'approved').map((p) => p.to), [['coordinator']]);
+  } finally { q.cleanup(); }
+});
+
+test('stopping everyone keeps the quest when an agent joined meanwhile, and removes it whole otherwise', async () => {
+  let join = null;
+  const q = await questAtCouncil(['w1'], async (file, args) => { if (file === 'hc' && args[0] === 'kill') join?.(); });
+  try {
+    join = () => updateMembers(q.appHome, q.id, (m) => { m.members.late = { name: 'late', status: 'working' }; });
+    const kept = await q.srv.callTool('swarm_kill', { swarm_id: q.id, name: 'all' });
+    assert.equal(kept.removed, undefined);
+    assert.equal(kept.remainingActive, 1);
+    assert.equal(readMembers(q.appHome, q.id).members.late.status, 'working');
+    join = null;
+    assert.equal((await q.srv.callTool('swarm_kill', { swarm_id: q.id, name: 'all' })).removed, true);
+    assert.deepEqual(fs.readdirSync(path.join(q.appHome, 'data', 'herdr-swarm')).sort(), ['.locks', 'index.json']);
+  } finally { q.cleanup(); }
+});
+
 test('an approval racing posts, reads, a re-plan and a second propose is never undone', async () => {
   const q = await questAtCouncil(['w1', 'w2']);
   try {

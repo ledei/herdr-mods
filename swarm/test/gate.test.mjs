@@ -130,11 +130,12 @@ test('a researcher in council sends the quest back to archive, then propose agai
   assert.equal(h.plan(swarmId).stage, 'archive');
   assert.equal(h.plan(swarmId).council.state, 'drafting');
   // Two researchers now, so they discuss their findings before the next proposal.
-  const post = (from, to, kind) => h.srv.callTool('swarm_post', { swarm_id: swarmId, from, to: [to], text: 'finding', kind });
-  for (const n of ['rd', 'rd2']) await post(n, 'coordinator', 'done');
+  const post = async (from, to, kind, text = 'the queue is written twice') => (await h.srv.callTool('swarm_post', { swarm_id: swarmId, from, to: [to], text, kind })).seq;
+  const found = {};
+  for (const n of ['rd', 'rd2']) found[n] = await post(n, 'coordinator', 'done');
   await h.srv.callTool('swarm_council', { swarm_id: swarmId });
-  await post('rd', 'rd2', 'message');
-  await post('rd2', 'rd', 'message');
+  for (const [from, to] of [['rd', 'rd2'], ['rd2', 'rd']]) await post(from, to, 'message', `#${found[to]} "queue is written twice" only when two processes start at the same moment, I ran it.`);
+  fs.appendFileSync(h.planFile, '\n## What the Council settled\n- Disputed: none\n');
   for (const n of ['rd', 'rd2']) await post(n, 'coordinator', 'done');
   assert.equal((await h.srv.callTool('swarm_propose', { swarm_id: swarmId })).ok, true);
   assert.equal(h.plan(swarmId).council.state, 'awaiting_approval');

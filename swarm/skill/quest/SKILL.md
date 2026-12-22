@@ -43,10 +43,14 @@ The person writes loosely. Say the goal back in one line (post it, or put it in 
 ### 3. Council: discuss, write the plan, propose it
 
 1. Read the findings (`swarm_read`). Note where they contradict each other, what none of them covers, and which choices the plan hangs on.
-2. With two or more researchers, call `swarm_council(swarm_id, topic="<those conflicts and open choices>")` and end your turn. It seats everyone at the Council with each other's findings. They dispute, confirm and answer each other by name, then sign off to you with kind `done`. `swarm_propose` refuses until each has spoken to a teammate and signed off.
-   - Each sign-off wakes you. Call `swarm_council` again to see who is missing; it wakes nobody. End your turn while someone is.
-   - Leave out a researcher that has stopped or is out of quota with `without: ["name"]`.
-   - Settle what is still disputed yourself, on the evidence. A choice that is the person's goes under Open decisions. If the talk opened something new, call `swarm_council` with a new `topic` for one more round.
+2. With two or more researchers, call `swarm_council(swarm_id, topic="<those conflicts and open choices>")` and end your turn. It seats everyone at the Council with each other's findings. They dispute, confirm and answer each other by name, then sign off to you with kind `done`. `swarm_propose` refuses until each has done both.
+   - **What counts as discussing.** Each researcher takes up at least one named finding of a teammate, in a post to that teammate: `#<number> "<words quoted from that post>"` (3 words or more), then its question, objection or addition in 8 words or more of its own. Example: `#8 "writes back a stale plan.json": does switch do the same? I read line 1804 and it looks identical.` "Looks good" does not count. A sign-off before that is refused, and the agent is told what is missing. The script checks the number, the quote and the length. Whether the point is any good is for you to judge.
+   - Each may send 4 posts to teammates. This also holds before the round and for researchers that join later. Sign-offs do not count towards it.
+   - A sign-off stays valid: posts that come later, also after `swarm_propose`, undo nothing.
+   - Each sign-off wakes you. Call `swarm_council` again to see who is missing; it wakes nobody. End your turn while someone is. One that has stopped needs a post from you by name.
+   - Leave out a researcher that has stopped or is out of quota with `without: ["name"]`. Once `swarm_switch` has moved it to a working provider it has its seat back: call `swarm_council` again to wake it. The others keep what they said.
+   - Settle what is still disputed yourself, on the evidence. When they still disagree after their 4 posts each, the plan shows both sides and your choice (see **What the Council settled** in the template). A choice that is the person's goes under Open decisions.
+   - If the talk opened something new, call `swarm_council` with a new `topic` for one more round, once this one is finished or the plan was proposed. During a round a topic is not sent, and the reply says so.
    - One researcher has nobody to discuss with: question its findings yourself on the board, then go on.
 3. Write the plan from what the Council agreed, not from one report. Fill in **What the Council settled**. Write it as a real `.md` file in the template below. Pass it to `swarm_plan` as `plan_file` (call `swarm_plan` again with the same swarm; the generated `plan.md` does not count). Also pass `tasks` (`{ "<worker>": "short step title" }`, under 60 characters) and `threads` (the outcomes the quest is for). Fix anything the reply lists under `warnings`.
 4. Call `swarm_propose(swarm_id)`. It runs the plan check. If it returns `ok: false`, read `failures`, fix the plan file, and propose again. Nothing changed on a failure.
@@ -124,7 +128,7 @@ Which steps run in parallel, which wait, and why.
 
 ## What the Council settled
 - Agreed: <finding the plan rests on> (@name, @name)
-- Disputed: <the two views>. Settled as <choice>, because <evidence>.
+- Disputed: <question>. @name: <view>. @name: <view>. Settled as <choice>, because <evidence>.
 
 ## Risks
 - <risk>: <how a step guards against it>
@@ -136,6 +140,7 @@ Which steps run in parallel, which wait, and why.
 Rules the check enforces:
 - Every step has an owner, at least one `owns` path (comma separated) and a `done` line.
 - Two steps whose `owns` overlap (the same path, or one inside the other) need an `after` between them, directly or through other steps. `after` takes a step number (`Step 1`), an owner, or a step title.
+- After a Council, **What the Council settled** has a `Disputed:` line for every dispute, with both sides by `@name` and `Settled as <choice>, because <evidence>`, or `- Disputed: none`. "None" is refused while a sign-off still has something in its own `Disputed:` line. Without a Council (one researcher) the section is optional.
 - More than 5 steps with no `after` is a warning: the Council asks the person to confirm the order. At most 5 workers run at once.
 - Write headings as `### Step N: name`. Do not use other fields or reorder the lines inside a step.
 
@@ -153,8 +158,11 @@ Report in one post (@coordinator, kind done), under 300 words:
 - How to verify: the commands and checks that prove the change works.
 Cite file paths and line numbers. Say what you did not check.
 Put long output in logs/<name>.log.
-After the reports the Council meets: you get the other researchers' findings. Discuss them with
-your teammates by name, answer what they ask you, then sign off with one more kind done post.
+After the reports the Council meets: you get the other researchers' findings. Take up at least one
+of them in a post to the teammate who found it: #<post number> "<words quoted from it>", then your
+question, objection or addition (8 words or more; "looks good" does not count). Answer what they
+ask you. Then sign off with one more kind done post that ends with "Disputed: <what, with @name,
+and your view>" or "Disputed: none".
 ```
 
 ## Worker contract
