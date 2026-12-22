@@ -190,7 +190,9 @@ test('quota limit by agent runs: at the limit the quest pauses itself and says w
   const s = await running({ limit: 'agent runs: 3' });
   const a = standIns(s);
   await s.add('build', { step: '1', lane: 'builder' }, 'housec');
-  assert.deepEqual([s.run().runs, s.run().pause], [3, null], 'the last run it may have is no reason to stop');
+  s.srv.touchWatchdog(s.id);
+  await s.srv.runWatchdogTick();
+  assert.deepEqual([s.run().runs, sqBy(s)], [3, null], 'the last run it may have is no reason to stop');
   await a.build('build', { 'src/p1/a.js': '1\n' });
   assert.equal(sqBy(s), 'quota', 'now it needs a checker, and has no run left');
   assert.match(s.posts().map((p) => p.text).join('\n'), /paused[\s\S]*used the 3 agent runs the plan allows/i);
