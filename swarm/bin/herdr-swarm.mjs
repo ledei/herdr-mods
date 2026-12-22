@@ -49,7 +49,7 @@ import {
 import { EFFORTS, startAs } from '../lib/agents.mjs';
 import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecision } from '../lib/decisions.mjs';
 import { clock, quotaOf, readUsage, usedUp } from '../lib/quota.mjs';
-import { RULES, frozenAtApproval, keepFinishLine, newRules, pipelineFailures } from '../lib/pipeline.mjs';
+import { RULES, checkSmallJob, frozenAtApproval, keepFinishLine, newRules, pipelineFailures } from '../lib/pipeline.mjs';
 import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
 
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
@@ -933,12 +933,20 @@ export function createServer({
         if (coordTerminalOf(existingMembers) !== (existingMembers?.coordinator?.terminal ?? null)) throw refusal('Changing coordinator_terminal', 'post to @coordinator on the board instead.');
       }
       if (args.plan_file !== undefined) keepFinishLine(existingPlan ?? {}, planFile ? readText(planFile) ?? '' : '');
+      const readers = Object.values(existingMembers?.members ?? {}).filter((m) => m.status !== 'killed').length;
+      const wasSmall = existingPlan?.smallJob;
+      const smallJob = args.small_job === undefined || args.small_job === Boolean(wasSmall) ? wasSmall : args.small_job;
+      if (smallJob !== wasSmall) {
+        if (existingPlan && refusal) throw refusal('Changing small_job', 'post to @coordinator on the board instead.');
+        checkSmallJob(existingPlan ?? (args.approval === false ? {} : null), smallJob, readers);
+      }
       // Fields other tools wrote (rules, finishLine, agents, ...) stay; only what is set below changes.
       const { failover: _f, planFile: _p, approval: _a, coordinator: _c, coordinatorTerminal: _t, ...kept } = existingPlan ?? {};
       const gated = !existingPlan && args.approval !== false;
       const plan = {
         ...kept,
         ...(gated ? { rules: RULES } : {}),
+        ...(smallJob !== undefined ? { smallJob } : {}),
         id: swarmId,
         title: String(args.title),
         goal: {
@@ -957,7 +965,7 @@ export function createServer({
         createdAt: existingPlan?.createdAt ?? ts,
         updatedAt: ts,
         ...gateFields(existingPlan, args.approval, {
-          replanned: (planFile ?? null) !== (existingPlan?.planFile ?? null),
+          replanned: (planFile ?? null) !== (existingPlan?.planFile ?? null) || smallJob !== wasSmall,
           readers: Object.keys(existingMembers?.members ?? {}).length > 0,
         }),
       };
@@ -1104,6 +1112,9 @@ export function createServer({
     const existingMember = membersData.members?.[name];
     if (existingMember && existingMember.status !== 'killed') {
       throw new Error(`Worker "@${name}" is already active in swarm "${swarmId}"`);
+    }
+    if (plan.smallJob && beforeApproval(plan) && Object.values(membersData.members ?? {}).some((m) => m.status !== 'killed')) {
+      throw new Error('A small job has one researcher, and it is here already. Does it need more? Then it is no small job: call swarm_plan with small_job: false, add them and let the Council meet.');
     }
     const stepArg = args.step != null && String(args.step).trim() ? String(args.step).trim() : null;
     const planSteps = planFileSteps(plan);
@@ -1655,7 +1666,7 @@ export function createServer({
     const round = plan.council?.round;
     const council = (round?.cites && round.members.length > 1) || Object.keys(disputes).length ? { disputes } : null;
     const check = text ? checkPlanFile(text, { cwd: plan.cwd, platform, council }) : { failures: [], warnings: [] };
-    if (text && newRules(plan)) failures.push(...pipelineFailures(text, { questId: id, designs: readDesigns(swarmDir(appHome, id)) }));
+    if (text && newRules(plan)) failures.push(...pipelineFailures(text, { plan, questId: id, designs: readDesigns(swarmDir(appHome, id)) }));
     failures.push(...check.failures, ...councilFailures(id, plan));
     questLog.propose(id, { ok: !failures.length, failures, warnings: check.warnings, planFile: plan.planFile });
     if (failures.length) return { swarmId: id, ok: false, failures, warnings: check.warnings, stage: stageOf(plan) };
@@ -2235,6 +2246,7 @@ export function createServer({
         tasks: { type: 'object', description: 'Optional map of member name to task summary.' },
         threads: { type: 'array', description: 'Optional array of outcome-grouped progress threads.' },
         failover: { type: 'array', items: { type: 'string', enum: ['claude', 'agy', 'codex'] }, description: 'Preferred fallback provider chain on quota exhaustion.' },
+        small_job: { type: 'boolean', description: 'true for a small job: one researcher, no Council, one building step, one tester. The person still approves. false takes it back: then at least two researchers and a Council are needed.' },
         auto_failover: { type: 'boolean', description: 'Automatically run swarm_switch when watchdog sees a worker hit rateLimit.' },
         coordinator_terminal: { type: 'string', description: 'Coordinator hc terminal id for callback wakeups (defaults to $HC_TERMINAL_ID). A new session that replaced the coordinator passes its own to take the seat.' },
         coordinator_provider: { type: 'string', description: 'Coordinator provider (claude, agy, codex).' },

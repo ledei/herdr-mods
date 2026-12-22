@@ -1,7 +1,7 @@
 // The pipeline rules a plan has to follow, on top of gate.mjs. Each group has its own file; this one has the plan's
 // sections, the finish line and the approved designs.
-import { agentFailures, parseAgents } from './agents.mjs';
-import { FENCE, section } from './gate.mjs';
+import { agentFailures, buildingSteps, parseAgents } from './agents.mjs';
+import { FENCE, beforeApproval, parseSteps, section } from './gate.mjs';
 
 /** Written as `plan.rules` when a gated quest is created. A quest without it is older than these rules and finishes by the old ones. */
 export const RULES = 1;
@@ -55,8 +55,28 @@ function designFailures(text, { questId, designs = [] }) {
   return [...new Set(unsaved)].slice(0, 5).map((board) => `the plan names the approved design "${board}", which was never saved with this quest. When the person has approved it, run: ${save}`);
 }
 
+/** A small job: one researcher, no Council, one builder, one tester. `plan.smallJob` is true, or false when it was one before. */
+function smallJobFailures(text, { plan = {} }) {
+  const team = parseAgents(text);
+  if (!team) return [];
+  const building = buildingSteps(parseSteps(text), team.agents);
+  if (plan.smallJob) {
+    if (building.length > 1) return [`a small job has one building step, and this plan has ${building.length} (${building.map((s) => `step ${s.id}`).join(', ')}). Call swarm_plan with small_job: false, add at least one more researcher, let the Council meet with swarm_council, then propose again`];
+    return team.size === 'small' ? [] : ['this quest is a small job, so "## Agents" has to say "- size: small". Bigger than that? Call swarm_plan with small_job: false'];
+  }
+  if (plan.smallJob === false && !(plan.council?.round?.members.length > 1)) return ['this was a small job and is not any more: at least two researchers have to look at it and meet. Add one with swarm_add, then call swarm_council'];
+  return team.size === 'small' ? ['"## Agents" says "- size: small". Is it a small job (one researcher, no Council, one building step)? Then call swarm_plan with small_job: true; else write medium or large'] : [];
+}
+
+/** Throws when a quest cannot be made a small job, or stop being one. `readers` is how many agents are on it. */
+export function checkSmallJob(plan, small, readers) {
+  if (plan && !newRules(plan)) throw new Error('small_job is for quests with a plan the person approves, made after this rule: this one is older, or has its approval switched off.');
+  if (plan && !beforeApproval(plan)) throw new Error('The plan is approved: whether it is a small job cannot change any more.');
+  if (small && readers > 1) throw new Error(`A small job has one researcher and no Council, and this quest has ${readers} researchers. Keep it a full quest, or stop the others first.`);
+}
+
 /** Every check a plan has to pass under these rules. A new group of rules adds its own function here. */
-const PLAN_CHECKS = [finishLineFailures, agentFailures, designFailures];
+const PLAN_CHECKS = [finishLineFailures, agentFailures, smallJobFailures, designFailures];
 export const pipelineFailures = (text, context) => PLAN_CHECKS.flatMap((check) => check(text, context));
 
 /** What the person approves with the plan and nobody edits afterwards, as fields of plan.json. `text` is the approved plan. */

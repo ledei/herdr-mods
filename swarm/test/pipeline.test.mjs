@@ -440,6 +440,50 @@ test('quota: when an agent hits its limit, the coordinator is told when it can g
   assert.match(s.posts().find((p) => p.from === 'watchdog').text, /can go on 20\d\d-\d\d-\d\d \d\d:\d\d/);
 });
 
+// ---- Small jobs ----
+
+const SMALL = ONE.replace('size: medium', 'size: small');
+const CHECKED = `${SMALL}### Step 2: test\n- owner: check\n- owns: test/\n- done: VERIFIED\n`;
+
+test('small job: saved as smallJob in plan.json, and proposed with one researcher and no Council', async () => {
+  const s = await setup().start({ small_job: true });
+  assert.equal(s.plan().smallJob, true);
+  assert.equal((await setup().start()).plan().smallJob, undefined);
+  await s.check('map', { role: 'researcher', provider: 'claude' });
+  assert.equal(await s.failures(CHECKED), '', 'a step that only checks is no building step');
+  await s.srv.approve(s.id);
+  assert.deepEqual([s.plan().smallJob, s.plan().size, s.plan().stage], [true, 'small', 'forge']);
+  await assert.rejects(s.replan({ small_job: false }), /approved/);
+});
+
+test('small job: refused with more than one building step; then more researchers join and the Council has to meet', async () => {
+  const s = await setup().start({ small_job: true });
+  await s.check('map', { role: 'researcher', provider: 'claude' });
+  await assert.rejects(s.check('risk', { role: 'researcher', provider: 'claude' }), /small job has one researcher.*small_job: false/s);
+  const two = PLAN.replace('size: medium', 'size: small');
+  assert.match(await s.failures(two), /small job has one building step, and this plan has 2.*small_job: false.*Council/s);
+  assert.match(await s.failures(two.replace('ui-dev (builder)', 'ui-dev (verifier)')), /^$/, 'the plan says who builds');
+  assert.match(await s.failures(ONE), /size: small/);
+  await s.replan({ small_job: false });
+  assert.equal(s.plan().smallJob, false);
+  assert.match(await s.failures(PLAN), /was a small job.*researchers.*swarm_council/s);
+  await s.check('risk', { role: 'researcher', provider: 'claude' });
+  await assert.rejects(s.replan({ small_job: true }), /2 researchers/);
+  assert.match(await setup().start().then((t) => t.failures(SMALL)), /small_job: true/);
+});
+
+test('small job: changing it on a proposed plan takes the plan back, and an older quest cannot be made one', async () => {
+  const s = await setup().start();
+  assert.equal(await s.failures(ONE), '');
+  await s.replan({ small_job: true });
+  assert.equal(s.plan().council.state, 'drafting');
+  await assert.rejects(s.srv.approve(s.id), /not awaiting approval/);
+  const old = await setup().start({ approval: false });
+  await assert.rejects(old.replan({ small_job: true }), /older|switched off/);
+  await s.check('map', { role: 'researcher', provider: 'claude' });
+  await assert.rejects(s.make(s.members().map.terminal).callTool('swarm_plan', { swarm_id: s.id, title: 'Q', small_job: false }), /coordinator only/);
+});
+
 // ---- The lock: the check still holds at the write ----
 
 const LIB = path.resolve(import.meta.dirname, '..');
@@ -526,4 +570,12 @@ test('lock: two agents refused for the same quota at once give one post', async 
   const { ends, err } = await between(s, 'board.jsonl', add('core-dev'), add('ui-dev'));
   assert.deepEqual(ends, [0, 0], err);
   assert.equal(s.posts().filter((p) => p.kind === 'rate-limit').length, 1);
+});
+
+test('lock: a plan with two building steps cannot be proposed while the quest is being made a small job', async () => {
+  const s = await setup().start();
+  const { ends, err } = await between(s, 'plan.json', `await call('swarm_plan', { title: 'Q', small_job: true });`, `const r = await call('swarm_propose'); if (r.ok) process.exit(1);`);
+  assert.deepEqual(ends, [0, 0], `the proposal was accepted ${err}`);
+  assert.deepEqual([s.plan().smallJob, s.plan().council.state], [true, 'drafting'], err);
+  assert.equal(s.plan().council.proposedAt, undefined);
 });
