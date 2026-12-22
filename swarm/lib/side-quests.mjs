@@ -1063,14 +1063,25 @@ export function nextStep(state, { who = null, ...now }) {
 
 // ---- What the Hall shows ----
 
+function housesOf(state, agents, stepOf) {
+  const at = Object.fromEntries(agents.map((a) => [a.name, a.quest]));
+  for (const [name, step] of Object.entries(stepOf)) {
+    const t = state.tasks.find((x) => x.id === step);
+    if (t) at[name] = t.quest;
+  }
+  const direct = state.quests.filter((q) => q.direct).map((q) => q.id);
+  return Object.fromEntries(Object.entries(at).filter(([, quest]) => !direct.includes(quest)));
+}
+
 /**
  * The object swarm/mod/side-view.js reads: { paused?, sideQuests: [{ id, name, state, working?, needs?, waitsFor?,
- * reason?, steps?, paused? }] }. What is not known is left out. `live` are the names of the agents whose terminal is
+ * reason?, steps?, paused? }], members: { name: side quest } }, only `paused?` without side quests. What is not known is left out. `live` are the names of the agents whose terminal is
  * alive, `needs` those who wait for the person, and `alsoBusy` agents at work outside the side quests. The rest is
  * schedule's `now`: with it, `reason` also says why nobody works in a side quest that is not finished.
- * A task without a house has no tab.
+ * `stepOf` gives the step each agent was last started for, which is newer than the lists.
+ * A task without a house has no tab, and its agents are in the main hall, as is everyone else who is not in `members`.
  */
-export function hallView(state, { pause: saved = null, live = null, needs = [], alsoBusy = [], ...now } = {}) {
+export function hallView(state, { pause: saved = null, live = null, needs = [], alsoBusy = [], stepOf = {}, ...now } = {}) {
   const plan = state ? schedule(state, { ...now, pause: null }) : null; // a pause has its own words
   const agents = state ? agentsOf(state) : [];
   const busy = agents.filter((a) => a.busy && live?.includes(a.name));
@@ -1078,7 +1089,7 @@ export function hallView(state, { pause: saved = null, live = null, needs = [], 
   const whole = pausedBy(saved);
   return {
     ...(whole ? { paused: shownPause(whole, [...alsoBusy, ...busy.map((a) => a.name)], whole === 'quota' ? saved.quota.until : null) } : {}),
-    sideQuests: (state?.quests ?? []).filter((q) => !q.direct).map((q) => {
+    ...(state ? { sideQuests: state.quests.filter((q) => !q.direct).map((q) => {
       const mine = tasksOf(state, q);
       const working = busy.filter((a) => a.quest === q.id).map((a) => a.name);
       const asking = needs.filter((name) => agents.some((a) => a.name === name && a.quest === q.id));
@@ -1098,6 +1109,6 @@ export function hallView(state, { pause: saved = null, live = null, needs = [], 
         ...(mine.length ? { steps: { done: mine.length - open.length, total: mine.length } } : {}),
         ...(saved?.sideQuests[q.id] ? { paused: shownPause('you', working) } : {}),
       };
-    }),
+    }), members: housesOf(state, agents, stepOf) } : {}),
   };
 }

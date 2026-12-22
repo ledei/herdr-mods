@@ -657,9 +657,9 @@ test('orchestrator gone: a coordinator only takes over when it has nothing to do
 
 test('hall: exactly the fields side-view reads, and what is not known is left out', () => {
   let s = go(begin(), '1', 'builder', 'b1');
-  assert.deepEqual(sq.hallView(null, {}), { sideQuests: [] });
+  assert.deepEqual(sq.hallView(null, {}), {}, 'a quest without side quests hears nothing of them');
   assert.deepEqual(sq.hallView(s, {}), { sideQuests: [
-    { id: 's1', name: 'The house', state: 'working', steps: { done: 0, total: 2 } }, { id: 's2', name: 'Trust', state: 'waiting', steps: { done: 0, total: 2 } }] });
+    { id: 's1', name: 'The house', state: 'working', steps: { done: 0, total: 2 } }, { id: 's2', name: 'Trust', state: 'waiting', steps: { done: 0, total: 2 } }], members: { b1: 's1', house: 's1', trust: 's2' } });
   const pause = sq.pause(sq.pause(null, { ...YOU, sideQuest: 's1' }), YOU);
   const v = sq.hallView(s, { live: ['b1'], needs: ['b1', 'trust', 'stranger'], pause });
   assert.deepEqual(v.paused, { by: 'you', finishing: ['b1'] });
@@ -674,9 +674,17 @@ test('hall: exactly the fields side-view reads, and what is not known is left ou
   assert.equal(ordered.sideQuests[1].waitsFor, 's1');
 });
 
+test('hall: who belongs to which side quest, also when they are finished; the newest one counts', () => {
+  const s = go(begin(), '1', 'builder', 'b1');
+  const members = (stepOf) => sq.hallView(s, { stepOf }).members;
+  assert.deepEqual(members({ b1: '1', tries: '3', helper: null, stranger: '99' }), { b1: 's1', tries: 's2', house: 's1', trust: 's2' });
+  assert.equal(members({ b1: '3' }).b1, 's2', 'the same name again in another side quest');
+});
+
 test('hall: a task without a house has no tab, and a list of only such tasks shows none', () => {
   const list = begin(STEPS.slice(0, 3), [1, 2, 3].map((n) => ({ name: `T${n}`, steps: `${n}` })), { kind: 'separate tasks', journey: '' });
   assert.deepEqual(sq.hallView(list, { live: [] }).sideQuests, []);
+  assert.deepEqual(sq.hallView(go(list, '1', 'builder', 'b1'), { stepOf: { b1: '1' } }).members, {}, 'its agents are in the main hall');
 });
 
 // ---- Post 125: a finished side quest is one that works now ----

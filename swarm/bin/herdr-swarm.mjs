@@ -52,6 +52,7 @@ import {
   writePlan,
 } from '../lib/store.mjs';
 import { EFFORTS, buildingSteps, isChecker, leavesPlan, parseAgents, startAs } from '../lib/agents.mjs';
+import { projectIn, recordOf, saveRecord } from '../lib/closing.mjs';
 import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecision } from '../lib/decisions.mjs';
 import { clock, quotaOf, readUsage, shownFor, usedUp } from '../lib/quota.mjs';
 import * as sq from '../lib/side-quests.mjs';
@@ -2163,7 +2164,7 @@ export function createServer({
     const skipped = readSkipped(args.skipped);
     const facts = newRules(before) && before.building ? await codeSince(before, final) : null; // asks git, so before the lock
     if (facts && before.proof) facts.proof = await proofFacts(before, facts);
-    const changed = before.sideQuests ? await changedNow(id, readLists(appHome, id, before)) : null;
+    const changed = before.sideQuests ? await changedNow(id, readLists(appHome, id, before), facts?.sha ? { main: (await repoOf(facts.repo))?.main, sha: facts.sha } : null) : null;
     const entry = withSwarmLock(appHome, id, () => {
       const { plan } = loadGatePlan(id);
       const stage = stageOf(plan);
@@ -2485,6 +2486,30 @@ export function createServer({
     return { swarmId, switched, skipped };
   }
 
+  /** Where the notes of the quest's project are: { dir }, or { why } there are none. */
+  async function projectNotes(plan) {
+    // Tests must point NOVA_PROJECTS_DIR at a temp folder; never write the real notes from a test run.
+    const base = env.NOVA_PROJECTS_DIR || (process.env.NODE_TEST_CONTEXT ? null : path.join(env.HOME || os.homedir(), '.nova', 'home', 'projects'));
+    const table = base && readText(path.join(base, 'README.md'));
+    if (!table) return { why: 'there are no project notes on this Mac' };
+    const cwd = path.resolve(plan.cwd || process.cwd());
+    const repo = path.basename((await repoOf(cwd))?.main ?? cwd);
+    const project = projectIn(table, repo);
+    return project ? { dir: path.join(base, project) } : { why: `there is no project in ${path.join(base, 'README.md')} for ${repo}` };
+  }
+
+  /** Copies what the quest learned out of its folder, before that goes: { dir, note }, or null when there is nothing to copy. Throws when no place takes it. */
+  async function keepRecord(id) {
+    const { dir, why } = await projectNotes(readPlan(appHome, id));
+    return withSwarmLock(appHome, id, () => {
+      const plan = readPlan(appHome, id);
+      const files = recordOf({ plan, posts: readPosts(appHome, id), planText: plan.planFile ? readText(plan.planFile) : null, lists: readText(swarmPaths(appHome, id).sideQuests) });
+      if (!files) return null;
+      const spare = { base: path.join(appHome, 'data', 'quest-records'), note: why };
+      try { return saveRecord([...(dir ? [{ base: path.join(dir, 'quests') }] : []), spare], id, files); } catch (e) { throw Object.assign(new Error(`${Object.keys(files).join(', ')} could not be saved: ${e.message}`), { record: true }); }
+    });
+  }
+
   async function runSwarmKill(args) {
     const swarmId = assertValidSwarmId(args.swarm_id);
     const targetArg = stripAt(args.name);
@@ -2529,6 +2554,16 @@ export function createServer({
             }
           }
         }
+      }
+    }
+
+    // Closing deletes the quest's folder, so what it learned is copied first.
+    let record = null;
+    let notSaved = null;
+    if (targetArg === 'all') {
+      try { record = await keepRecord(swarmId); } catch (e) {
+        if (!force) throw new Error(`Not closed: ${e.message}. Nobody was stopped. Make one of these folders writable and close it again, or close it with force: true and lose them.`);
+        notSaved = e.message;
       }
     }
 
@@ -2616,7 +2651,7 @@ export function createServer({
     }
 
     questLog.log('kill', { swarmId, target: targetArg, killed, failed, kept, remainingActive: remaining.length, removed: completed });
-    return { swarmId, killed, ...(failed.length ? { failed } : {}), remainingActive: remaining.length, ...(completed ? { removed: true } : {}), ...(targetArg === 'all' && kept.length ? { removed: false, kept } : {}) };
+    return { swarmId, killed, ...(failed.length ? { failed } : {}), remainingActive: remaining.length, ...(completed ? { removed: true } : {}), ...(record ? { record } : {}), ...(notSaved ? { notSaved } : {}), ...(targetArg === 'all' && kept.length ? { removed: false, kept } : {}) };
   }
 
   // ---- How the quest runs now: Pause, the quota limit, and a place for every agent that starts ----
@@ -3078,12 +3113,12 @@ export function createServer({
   const headOf = async (dir) => (await gitIn(dir)(['rev-parse', 'HEAD'])).stdout.trim();
   const buildersIn = (id, lists, quest, root) => Object.values(readMembers(appHome, id)?.members ?? {}).filter((m) => m?.lane === 'builder' && m.repoRoot === root.at && lists.tasks.some((t) => t.id === m.step && t.quest === quest.id));
 
-  /** What notOnLists in side-quests.mjs asks for: the real change of the quest in each repository, up to what is checked out there now. */
-  async function changedNow(id, lists) {
+  /** What notOnLists in side-quests.mjs asks for: the real change of the quest in each repository, up to what is checked out there now, or to the `final` commit { main, sha } of one of them. */
+  async function changedNow(id, lists, final = null) {
     const changed = [];
     for (const root of lists.roots) {
       const git = gitIn(root.at);
-      const end = await headOf(root.at);
+      const end = final?.main === root.main ? final.sha : await headOf(root.at);
       const files = await differ(git, root.start, end);
       if (!files) return null;
       const since = {};
@@ -3174,6 +3209,7 @@ export function createServer({
     const posts = readPosts(appHome, id);
     const post = posts.find((p) => p.seq === Number(seq));
     if (!post?.as_person || post.seq < (posts.findLast((p) => p.kind === 'approved')?.seq ?? 0)) throw new Error(`${what} needs the person's own word: give the number of their post as person_post. Until then the rest goes on.`);
+    if (!/[\p{L}\p{N}]/u.test(post.text.replace(/#\d+[\s:,.*]{0,5}(yes|no|ja|nej)(?![\p{L}\p{N}])/giu, ''))) throw new Error(`#${post.seq} only answers a question. ${what} needs what they found, in a post of its own.`);
     if (lists.yes?.includes(post.seq)) throw new Error(`#${post.seq} was already used for something else, and one yes is for one thing. Ask again.`);
     return [...(lists.yes ?? []), post.seq];
   }
@@ -3247,16 +3283,17 @@ export function createServer({
           answer.approved = answeredQuestion(answer, posts).approved;
           if (!answer.approved) {
             postDecision(id, { ...answer, what: 'it stays out' }, lead);
-            return { lists: s, added: null };
+            return { lists: { ...s, yes: [...(s.yes ?? []), answer.person_post] }, added: null };
           }
           if (facts?.sha !== asked.adds) throw new Error(`The plan file changed after #${asked.seq} was asked, so their yes is not about what it says now. Put it back, or ask again: do "add" without person_post.`);
         }
         if (!facts?.quests || facts.problems.length) throw new Error(`Nothing was added. In the plan file: ${facts?.problems.join('; ') || 'there are no side quests'}.`);
         const lists = sq.grow(s, facts.quests, { level: plan.proofLevel });
+        const where = (o) => (o.repo === s.repos[0] ? o.path || 'the whole repository' : path.join(o.repo, o.path));
         const news = { quests: lists.quests.slice(s.quests.length), tasks: lists.tasks.slice(s.tasks.length), cases: lists.cases.slice(s.cases.length) };
         const what = [
           ...news.quests.map((q) => `the side quest "${q.name}"`),
-          ...news.tasks.map((t) => `step ${t.id} (${t.name}), which changes ${t.owns.map((o) => o.path || 'the whole repository').join(', ') || 'no files'}`),
+          ...news.tasks.map((t) => `step ${t.id} (${t.name}), which changes ${t.owns.map(where).join(', ') || 'no files'}`),
           ...news.cases.map((c) => `the case "${c.text}"`),
         ].join('; ');
         if (!answer) {
@@ -3695,6 +3732,25 @@ export function createServer({
     return [...said.values()].flat();
   }
 
+  /** `selected.hallView`: what the Hall shows of side quests and Pause (hallView in side-quests.mjs), { error } in words for the person, or null when there is neither. */
+  async function hallNow(id, members) {
+    try {
+      const lists = readLists(appHome, id);
+      if (!lists && !sq.pausedBy(readRun(appHome, id).pause)) return null;
+      const terminals = await listHcTerminals();
+      const rows = Object.entries(members).filter(([, m]) => m && m.status !== 'killed');
+      return sq.hallView(lists, {
+        ...nowOf(id, { terminals, free: lists ? await freeMemory() : null }),
+        live: aliveIn(id, terminals),
+        needs: rows.filter(([, m]) => m.dialog || m.liveStatus === 'blocked').map(([name]) => name),
+        alsoBusy: agentsNow(id, terminals).filter((a) => a.quest === null && a.busy).map((a) => a.name),
+        stepOf: Object.fromEntries(Object.entries(members).filter(([, m]) => m?.step).map(([name, m]) => [name, m.step])),
+      });
+    } catch {
+      return { error: 'The saved lists of the side quests cannot be read, so they are not shown here. No work is lost: ask the coordinator to repair the lists.' };
+    }
+  }
+
   async function runStudioSnapshot(args = {}) {
     const provs = await detectAvailableProviders();
     const availableProviders = ['claude', 'agy', 'codex'].filter((p) => provs[p]?.available);
@@ -3792,6 +3848,8 @@ export function createServer({
           const board = readPosts(appHome, chosenId);
           const earlierDone = doneBefore(board, selected.posts[0]?.seq ?? Infinity, membersData.members);
           if (earlierDone.length) selected.earlierDone = earlierDone;
+          const hallView = await hallNow(chosenId, selected.members);
+          if (hallView) selected.hallView = hallView;
           const planSteps = planStepsOf(plan, membersData.members, board);
           if (planSteps) {
             selected.planSteps = planSteps;
@@ -3828,6 +3886,7 @@ export function createServer({
     approve: runSwarmApprove,
     pause: runPause,
     personPost: runPersonPost,
+    keepRecord,
     design: runSwarmDesign,
     runWatchdogTick,
     touchWatchdog,
@@ -3976,13 +4035,18 @@ async function runCli(argv) {
       const base = path.join(path.resolve(appHome), 'data', 'herdr-swarm');
       const archive = path.join(base, 'archive');
       const moved = [];
+      const records = [];
+      const left = [];
+      const srv = createServer();
       for (const s of listSwarms(appHome, {})) {
         if (s.activeCount > 0 || s.totalCount === 0) continue;
+        try { records.push((await srv.keepRecord(s.swarmId))?.dir ?? null); } catch (e) { left.push(`${s.swarmId} stays: ${e.message}`); continue; }
         fs.mkdirSync(archive, { recursive: true });
         withSwarmLock(appHome, s.swarmId, () => fs.renameSync(path.join(base, s.swarmId), path.join(archive, s.swarmId)));
         moved.push(s.swarmId);
       }
-      console.log(JSON.stringify({ ok: true, data: { archived: moved } }));
+      if (left.length) throw new Error(left.join('\n'));
+      console.log(JSON.stringify({ ok: true, data: { archived: moved, records } }));
       return 0;
     } catch (e) {
       console.log(JSON.stringify({ ok: false, error: e.message }));

@@ -679,6 +679,58 @@ test('what the person finds opens a side quest with new fix rounds, once for eac
   await assert.rejects(s.side('reopen', { why: 'again', person_post: seq }, 'housec'), /already used/);
 });
 
+test('add: the question names the repository when it is another one', async () => {
+  const s = await running();
+  const other = path.join(s.tmp, 'other');
+  fs.mkdirSync(other);
+  execFileSync('git', ['-C', other, 'init', '-q']);
+  s.commit(other, { 'a.txt': '1\n' });
+  s.write({ ...GROWN, steps: [...THREE_STEPS, { id: 4, owns: `${other}/src/` }] });
+  const { question } = await s.side('add');
+  assert.ok(s.posts().find((p) => p.seq === question).text.includes(`step 4 (part-4), which changes ${other}/src`));
+});
+
+test('an answer to a question is no finding, and no post counts for two things', async () => {
+  const s = await running();
+  const say = async (text) => (await s.srv.personPost(s.id, text, { terminal: 't77' })).seq;
+  s.write(GROWN);
+  const { question } = await s.side('add');
+  const no = await say(`#${question} no.`);
+  await s.side('stop', { why: 'stuck' }, 'housec');
+  const reopen = (person_post) => s.side('reopen', { why: 'x', person_post }, 'housec');
+  await assert.rejects(reopen(no), /only answers a question/);
+  const both = await say(`#${question} no, and the door sticks`);
+  await s.side('add', { person_post: both });
+  await assert.rejects(reopen(both), /already used/);
+  await reopen(await say('the door sticks'));
+  assert.equal(s.lists().quests[0].stopped, null);
+});
+
+const snapshot = async (s) => (await s.srv.runStudioSnapshot({ swarm_id: s.id })).selected;
+test('the Hall gets what it shows: the side quests, who belongs to which, the pause, and words when the lists cannot be read', async () => {
+  const s = await running();
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  await s.add('check-2', { workspace: 'reviewer' });
+  const { hallView } = await snapshot(s);
+  assert.deepEqual(hallView.sideQuests.map((q) => [q.id, q.name, q.state]), [['s1', 'The house', 'working'], ['s2', 'Trust', 'waiting']]);
+  assert.deepEqual(hallView.members, { build: 's1', housec: 's1', trustc: 's2' });
+  await s.srv.pause(s.id, { terminal: 't77' });
+  assert.equal((await snapshot(s)).hallView.paused.by, 'you');
+  fs.writeFileSync(path.join(s.appHome, 'data/herdr-swarm', s.id, 'side-quests.json'), '{"half');
+  const broken = await snapshot(s);
+  assert.deepEqual(Object.keys(broken.hallView), ['error']);
+  assert.match(broken.hallView.error, /side quests cannot be read/);
+  assert.ok(broken.members.build, 'the rest of the panel stays');
+});
+
+test('the Hall of a quest without side quests has the field only while it is paused', async () => {
+  const s = await setup().approve();
+  assert.equal('hallView' in (await snapshot(s)), false);
+  await s.srv.pause(s.id, { terminal: 't77' });
+  const { hallView } = await snapshot(s);
+  assert.deepEqual([Object.keys(hallView), hallView.paused.by], [['paused'], 'you']);
+});
+
 test('a coordinator changes only its own side quest; it may look at every one', async () => {
   const s = await running();
   const before = JSON.stringify(s.lists());
@@ -755,6 +807,9 @@ test('a change to a checked file opens its side quest again, wherever it was mad
   const s = await running();
   const a = standIns(s);
   assert.equal((await a.all()).coordinator.do, 'final');
+  const ahead = s.commit(s.cwd, { 'src/p1/a.js': 'not checked out\n' });
+  s.git('reset', '-q', '--hard', 'HEAD~1');
+  await assert.rejects(s.call('swarm_report', { text: 'x', commit: ahead }), /src\/p1\/a\.js changed after it was checked/, 'the named commit is held against the lists, not what is checked out');
   s.commit(s.cwd, { 'src/p1/a.js': 'changed behind their back\n' });
   await assert.rejects(s.call('swarm_report', { text: 'x' }), /src\/p1\/a\.js changed after it was checked/);
   const { recorded } = await s.side('change');
