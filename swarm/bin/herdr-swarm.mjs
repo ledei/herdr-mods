@@ -85,6 +85,12 @@ async function untilUnchanged(once, refusal) {
   }
   throw new Error(refusal);
 }
+// What a version from before these does not follow. It cannot be changed, but it does show the board, up to 320 characters of a post.
+const OLDER = {
+  pause: 'An older Herdr does not know Pause: it can start agents anyway.',
+  sideQuests: 'An older Herdr does not keep side quests apart or follow their order.',
+  limit: 'An older Herdr does not stop at the quota limit.',
+};
 const TELL_AGAIN_MS = 30 * 60_000;
 const MOST_TOLD = 2; // times somebody hears one and the same thing
 const QUIET_MS = 3 * 60_000; // so long an agent rests before it counts as silent
@@ -2003,7 +2009,7 @@ export function createServer({
     // One is there already when an earlier press was stopped before it saved the plan.
     writeAtomic(swarmPaths(appHome, id).approvedPlan, text);
     const entry = readPosts(appHome, id).findLast((p) => p.kind === 'approved')
-      ?? post('approved', 'The person approved the plan. Spawn the writers and verifiers now and run to the report without asking.');
+      ?? post('approved', `The person approved the plan. Spawn the writers and verifiers now and run to the report without asking.${forOlder(id, ...(side?.quests ? ['sideQuests'] : []), ...(side?.limit ? ['limit'] : []))}`);
     questLog.approve(id, { by: 'person', proposedAt: plan.council?.proposedAt });
     questLog.stage(id, { from: 'council', to: 'forge', council: 'approved', by: 'swarm_approve' });
     updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'forge', council: { ...p.council, state: 'approved', approvedAt: now() }, ...frozen, ...(newRules(plan) ? { approvedFields: Object.keys(frozen) } : {}), updatedAt: now() }));
@@ -3033,9 +3039,15 @@ export function createServer({
       run.pause = sq.quotaPause(run.pause, { over, runs: run.runs, at: now() });
       said = run.pause.quota;
     });
-    if (said) appendPost(appHome, id, { ts: now(), from: 'watchdog', to: [], text: `The quest paused itself at its quota limit: ${said.why}. ${said.until ? `The quota comes back ${clock(said.until)}. ` : ''}Whoever is at work finishes its step. Only the person resumes, in the Quest panel.`, channel: 'system', kind: 'paused' });
+    if (said) appendPost(appHome, id, { ts: now(), from: 'watchdog', to: [], text: `The quest paused itself at its quota limit: ${said.why}. ${said.until ? `The quota comes back ${clock(said.until)}. ` : ''}Whoever is at work finishes its step. Only the person resumes, in the Quest panel.${forOlder(id, 'pause')}`, channel: 'system', kind: 'paused' });
     return true;
   }
+
+  /** The sentences of OLDER for a post that is written anyway: each once in a quest, so only those its board does not have yet. */
+  const forOlder = (id, ...things) => {
+    const posts = readPosts(appHome, id);
+    return things.filter((thing) => !posts.some((p) => p.text?.includes(OLDER[thing]))).map((thing) => ` ${OLDER[thing]}`).join('');
+  };
 
   const pauseWords = (pause, quest) => (sq.pausedBy(pause, quest) === 'quota' ? `the quest is paused at its quota limit (${pause.quota.why})` : `the person paused ${pause.you ? 'the quest' : 'this side quest'}`);
 
@@ -3177,7 +3189,7 @@ export function createServer({
       const agents = agentsNow(id, terminals, { anyway: !quest }).filter((a) => !quest || a.quest === quest.id);
       const leads = [...(quest && !quest.direct ? [] : [['coordinator', coordinator]]), ...agents.filter((a) => a.coordinator).map((a) => [a.name, members[a.name]])].filter(([, m]) => m && m.status !== 'killed');
       const what = quest ? `the side quest "${quest.name}"` : 'the quest';
-      const text = !resume ? `The person paused ${what}. Are you at work? Finish the step you are in, save it as a local commit, post your result with kind "done", then rest. Start nobody. Only the person resumes.`
+      const text = !resume ? `The person paused ${what}. Are you at work? Finish the step you are in, save it as a local commit, post your result with kind "done", then rest. Start nobody. Only the person resumes.${forOlder(id, 'pause')}`
         : paused ? `The person resumed ${what}, and ${pauseWords(pause, quest?.id ?? null)}: it still rests.`
           : `The person resumed ${what}. It goes on from the same place${readPlan(appHome, id).sideQuests ? ': ask for your next step (swarm_side_quest, do "next")' : ''}.`;
       const to = !resume ? [...agents.filter((a) => a.busy).map((a) => a.name), ...leads.filter(([, m]) => live[m.terminal]?.status === 'working').map(([name]) => name)] : paused ? [] : leads.map(([name]) => name);

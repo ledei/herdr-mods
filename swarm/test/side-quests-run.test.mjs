@@ -26,6 +26,45 @@ test('pause and resume from the command line: a plain quest, twice, and what it 
   assert.deepEqual(s.started(), ['build', 'build-2']);
 });
 
+/** The board's posts that say what an older Herdr does not follow, as [kind of the post, thing]. Each is one sentence that says it by itself. */
+const older = (s) => s.posts().flatMap((p) => p.text.split(/(?<=[.!?])\s+/).filter((l) => /older Herdr/.test(l)).map((l) => {
+  assert.match(l, /^An older Herdr does not/);
+  assert.ok(p.text.length <= 320, `an older panel cuts it off: ${p.text.length}`);
+  return [p.kind, /know Pause/.exec(l) ? 'pause' : /side quests/.exec(l) ? 'side quests' : /quota limit/.exec(l) ? 'limit' : l];
+}));
+const allSent = (s) => ['coordinator', ...Object.keys(s.members())].map((name) => s.sent(name)).join('\n');
+
+test('going back to an older Herdr: the board says once what that version does not follow, in posts that are written anyway, and nobody is woken by it', async () => {
+  const s = await setup({ steps: THREE_STEPS, quests: TWO, limit: 'agent runs: 9' }).approve();
+  assert.deepEqual(older(s), [['approved', 'side quests'], ['approved', 'limit']]);
+  assert.equal(s.sent('coordinator').match(/approved the plan/g).length, 1);
+  for (const q of ['housec', 'trustc']) await s.add(q);
+  const [posts, sent] = [s.posts().length, allSent(s)];
+  await s.cli(['pause', s.id], inShell);
+  assert.deepEqual(older(s).slice(2), [['paused', 'pause']]);
+  assert.deepEqual([s.posts().length, s.posts().at(-1).to, allSent(s)], [posts + 1, [], sent], 'one post as before, for nobody, and nothing was sent');
+  await s.cli(['resume', s.id], inShell);
+  await s.cli(['pause', s.id], inShell);
+  await s.cli(['resume', s.id], inShell);
+  await s.cli(['pause', s.id, 'Trust'], inShell);
+  assert.equal(older(s).length, 3, 'once in a quest, not at every pause');
+});
+
+test('going back to an older Herdr: a quest that pauses itself at its limit says it too, and a quest without any of this says nothing until it is paused', async () => {
+  const s = await running({ limit: 'agent runs: 2' });
+  const sent = allSent(s);
+  await assert.rejects(s.add('build', { step: '1', lane: 'builder' }, 'housec'), /quota limit/);
+  assert.deepEqual([older(s), s.posts().at(-1).to, allSent(s)], [[['approved', 'side quests'], ['approved', 'limit'], ['paused', 'pause']], [], sent]);
+  await s.cli(['pause', s.id], inShell);
+  assert.equal(older(s).length, 3);
+  const plain = await setup().approve();
+  await plain.add('build', { workspace: 'split', step: '1' });
+  assert.deepEqual(older(plain), []);
+  assert.match(plain.posts().find((p) => p.kind === 'approved').text, /run to the report without asking\.$/);
+  await plain.cli(['pause', plain.id], inShell);
+  assert.deepEqual(older(plain), [['paused', 'pause']]);
+});
+
 test('pause and resume are the person\'s: refused from the terminal of any agent of any quest, and no agent posts as if', async () => {
   const s = await setup().approve();
   await s.add('build', { workspace: 'split', step: '1' });
