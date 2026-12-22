@@ -650,14 +650,15 @@ export default class SwarmStudio extends View {
     if (!swarmId || checking() || this.watchLive) return;
     const gen = this.watchGen;
     const dir = `${appHome()}/data/herdr-swarm/${swarmId}`;
+    // Up before the loop starts: however the loop ends, at once included, its finally has the last word.
+    this.watchLive = true;
     cx.spawn(async (cx) => {
       try {
         while (this.watchGen === gen) {
+          // Down while the loop does its own work: a cut there ends it without its finally, and the tick starts it again.
+          this.watchLive = false;
           const w = watchFolder(dir);
           this.watch = w;
-          // watchLive is up only while the loop waits: a cut anywhere else ends the loop without its finally, and the tick
-          // starts it again.
-          this.watchLive = false;
           if (this.kickOnArm) { this.kick(cx); this.kickOnArm = false; }
           this.watchLive = true;
           let paths;
@@ -683,7 +684,6 @@ export default class SwarmStudio extends View {
         if (this.watchGen === gen) this.watchLive = false;
       }
     });
-    this.watchLive = true;
   }
 
   stopWatch() {

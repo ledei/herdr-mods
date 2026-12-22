@@ -548,3 +548,17 @@ test("a stopped step reads as stopped, never done, and the plan can still be com
     assert.deepEqual(barOf(many).parts.map((p) => p.id), ["qp-part-done", "qp-part-stopped", "qp-part-pending"]);
   } finally { hooks.deregister(); }
 });
+
+test("a plan that may end with a failed check says so and keeps the count honest", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    const q = quest(["done", "done", "done", "pending"]);
+    q.steps[3].failed = true;
+    globalThis.__shared["swarm.quest"] = { [KEY]: { ...q, planDone: true, complete: true } };
+    const el = view.render(cx);
+    assert.match(textOf(el), /Plan ended/);
+    assert.match(textOf(el), /3\/4 steps done, 1 check failed/);
+    assert.doesNotMatch(textOf(el), /4\/4|✓/);
+    assert.ok(byId(el, "qp-complete"));
+  } finally { hooks.deregister(); }
+});

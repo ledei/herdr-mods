@@ -284,6 +284,9 @@ const everDone = (selected, name) => hasDonePost(everSaid(selected, name), name)
 const everReviewed = (selected, name) => everSaid(selected, name).some((p) => p?.from === name && p.kind === "review");
 const isClosed = (m) => m?.live?.state === "finished";
 
+// Somebody is at it: in a terminal that is still there, working, or waiting for the person or a limit. Handed in or not.
+const atWork = (m) => Boolean(m) && !isGone(m) && !isClosed(m) && ["working", "blocked", "rate_limited"].includes(normalizeStatus(m));
+
 /**
  * The nodes as the Hall places them: a closed chat neither types nor sits at the Council table; it waits in its own room,
  * or at the Hearth when it had finished. `trouble` says who can't go on. Every other list keeps allNodes as it is.
@@ -468,8 +471,10 @@ export function deriveProgress(selected, workerNodes = []) {
   const cantGoOn = (name) => Boolean(members[name] && troubleOf(selected, name, members[name]));
   let steps;
   let extra;
+  let busy = workerNodes.some((w) => !w.isCoordinator && atWork(members[w.name]));
+  const failedOf = (name) => Boolean(members[name]) && notPassed(posts, name, members[name]);
   const planSteps = Array.isArray(selected?.planSteps) ? selected.planSteps : [];
-  if (planSteps.length) ({ steps, extra } = planStepProgress(selected, planSteps));
+  if (planSteps.length) ({ steps, extra, busy } = planStepProgress(selected, planSteps));
   else if (tasks.length) {
     steps = tasks.map((t, i) => {
       if (typeof t === "string") {
@@ -494,6 +499,7 @@ export function deriveProgress(selected, workerNodes = []) {
         owner: ownerName,
         status,
         ...(via ? { via } : {}),
+        ...(status !== "done" && failedOf(ownerName) ? { failed: true } : {}),
       };
     });
   } else {
@@ -508,6 +514,7 @@ export function deriveProgress(selected, workerNodes = []) {
           : finished(w.name) || (w.status === "done" && !notPassed(posts, w.name, w))
             ? "done"
             : "pending",
+      ...(failedOf(w.name) ? { failed: true } : {}),
     }));
   }
 
@@ -515,7 +522,7 @@ export function deriveProgress(selected, workerNodes = []) {
   const doneCount = steps.filter((s) => s.status === "done").length;
   const workingCount = steps.filter((s) => s.status === "working").length;
   const pct = totalCount === 0 ? 0 : Math.round(((doneCount + workingCount * 0.35) / totalCount) * 100);
-  return { steps, doneCount, totalCount, workingCount, pct: Math.min(100, pct), ...(extra ? { extra } : {}) };
+  return { steps, doneCount, totalCount, workingCount, pct: Math.min(100, pct), busy, ...(extra ? { extra } : {}) };
 }
 
 /**
@@ -558,6 +565,7 @@ function planStepProgress(selected, planSteps) {
       done: done || reviewed,
       viaReview: reviewed,
       trouble: trouble && !reviewed,
+      atWork: atWork(m),
       // Its terminal ended with work in hand, however that happened: nobody is at that part, and it is not done.
       died: why === "crashed" && /^(working|starting|blocked|error)$/.test(m.live.status || m.status),
     };
@@ -578,12 +586,14 @@ function planStepProgress(selected, planSteps) {
       return posts.some((p) => p.seq > seq && [p.to].flat().includes(w) && here(p.text) && (p.kind === "brief" || working));
     });
   };
+  let busy = false;
   const steps = planSteps.map((s, i) => {
     const workers = Array.isArray(s.workers) ? s.workers : [];
     const names = workers.filter((w) => members[w]);
     const testers = names.filter((w) => isChecker(members[w])), builders = names.filter((w) => !isChecker(members[w]));
     const { pass, noAt } = stepResult(said, members, s.id ?? i + 1, builders, testers);
     const states = names.map((w) => stateOf(w, builders.includes(w) ? noAt : undefined));
+    busy ||= states.some((x) => x.atWork);
     const unchecked = Boolean(selected?.plan?.rules) && pass === null && builders.length > 0 && testers.length > 0;
     const was = states.some((x) => x.blocked) ? "blocked"
       : states.some((x) => x.working && !x.trouble) ? "working"
@@ -598,25 +608,50 @@ function planStepProgress(selected, planSteps) {
     const status = stopHolds(String(s.id ?? i + 1)) || (was !== "done" && stopHolds("whole")) ? "stopped" : was;
     const via = status === "done" && states.filter((x) => x.done).every((x) => x.viaReview) ? "review" : null;
     const owner = names.find((w, j) => states[j].working && !states[j].trouble) || (status === "blocked" && names.find((w, j) => states[j].trouble)) || workers[workers.length - 1] || null;
-    return { id: `step-${s.id ?? i + 1}`, title: s.title || `Step ${s.id ?? i + 1}`, owner, status, ...(via ? { via } : {}) };
+    // Held by its check alone: it failed, or the work is handed in and none came. In an older quest that holds nobody.
+    const held = status !== "done" && status !== "stopped";
+    const failed = held && pass === false, handedIn = held && builders.length > 0 && builders.every((w) => states[names.indexOf(w)].done);
+    return { id: `step-${s.id ?? i + 1}`, title: s.title || `Step ${s.id ?? i + 1}`, owner, status, ...(via ? { via } : {}), ...(failed ? { failed } : {}), ...(handedIn ? { handedIn } : {}) };
   });
   const inStep = new Set(planSteps.flatMap((s) => (Array.isArray(s.workers) ? s.workers : [])));
   const others = Object.keys(members).filter((n) => !inStep.has(n));
-  if (!others.length) return { steps };
-  const running = others.filter((n) => { const x = stateOf(n); return x && (x.working || x.blocked); }).length;
-  return { steps, extra: { label: beforeApprovalStage(selected?.plan) ? "Research" : "Fix work", total: others.length, running } };
+  if (!others.length) return { steps, busy };
+  const states = others.map((n) => stateOf(n)).filter(Boolean);
+  const running = states.filter((x) => x.working || x.blocked).length;
+  return { steps, busy: busy || states.some((x) => x.atWork), extra: { label: beforeApprovalStage(selected?.plan) ? "Research" : "Fix work", total: others.length, running } };
 }
 
 const beforeApprovalStage = (plan) => ["summons", "archive", "council"].includes(plan?.stage);
 
 /**
- * The "Everyone is done" card's rows, or null while a crew member is not done yet. Each row: the member, its landing
- * state ("no worktree", "uncommitted changes", "N unmerged commits", "merged") and `ok` when nothing is left to merge.
+ * Whether nothing in the plan holds the quest open. Never with somebody at work. With the report in (the Keep) no step
+ * holds: the engine let it out, and refuses to throw away unmerged work. Before that every step is done or stopped, and in
+ * an older quest (no plan.rules) a failed or missing check does not hold either. A step that does not hold still shows as
+ * it is.
+ */
+function planOver(selected, { steps, busy }) {
+  if (!steps.length || busy) return false;
+  if (gateOf(selected.plan).stage === "keep") return true;
+  return steps.every((s) => (s.status === "done" && s.via !== "review") || s.status === "stopped" || (!selected.plan?.rules && (s.failed || s.handedIn)));
+}
+
+// A question has an answer to accept at the Keep, not work: the recipe says so, or only readers took part and there is no plan.
+function offersEnd(selected, progress) {
+  const took = Object.values(selected.members ?? {});
+  const question = selected.plan?.recipe === "question"
+    || (!selected.plan?.recipe && !selected.planSteps?.length && took.length > 0 && took.every((m) => m.workspace === "reviewer"));
+  return planOver(selected, progress) && (!question || gateOf(selected.plan).stage === "keep");
+}
+
+/**
+ * The "Everyone is done" card's rows, or null while the quest cannot be ended (offersEnd: the pill's Complete quest asks
+ * the same). Each row: the member, its landing state ("no worktree", "uncommitted changes", "N unmerged commits",
+ * "merged") and `ok` when nothing is left to merge.
  */
 export function wrapUpLines(selected, workerNodes = []) {
   if (!selected || selected.readOnly) return null;
   const crew = workerNodes.filter((n) => !n.isCoordinator);
-  if (!crew.length || crew.some((n) => n.status !== "done")) return null;
+  if (!crew.length || gateOf(selected.plan).awaiting || !offersEnd(selected, deriveProgress(selected, workerNodes))) return null;
   return crew.map((n) => {
     const l = n.landing;
     const ok = !l || (!l.dirty && (l.ahead === 0 || l.merged));
@@ -652,7 +687,8 @@ export function gateOf(plan) {
  */
 export function questSummary(selected, workerNodes = [], chatTerminals = []) {
   if (!selected?.swarmId || selected.readOnly) return null;
-  const { steps, doneCount, totalCount, extra } = deriveProgress(selected, workerNodes);
+  const progress = deriveProgress(selected, workerNodes);
+  const { steps, doneCount, totalCount, extra } = progress;
   const coordTerm = selected.coordinatorTerminal || selected.plan?.coordinator?.terminal || null;
   // A plan waiting for the person shows in the pill even before it has steps.
   if (gateOf(selected.plan).awaiting) {
@@ -667,27 +703,21 @@ export function questSummary(selected, workerNodes = [], chatTerminals = []) {
     };
   }
   if (!totalCount) return null;
-  // A stopped step is not done, and holds nothing.
   const allShownDone = steps.every((s) => s.status === "done" || s.status === "stopped");
   const viaReview = steps.some((s) => s.via === "review");
-  // Fix work still running holds the plan open, or Complete quest would be offered mid fix round.
   // At the Keep the coordinator has handed in the report, so a step a reviewer finished counts as done.
   const atKeep = gateOf(selected.plan).stage === "keep";
-  const planDone = allShownDone && (!viaReview || atKeep) && !extra?.running;
+  const planDone = planOver(selected, progress);
   const coordTerminal = selected.coordinatorTerminal || selected.plan?.coordinator?.terminal || null;
-  // A question has an answer to accept, not work: the recipe says so, or only readers took part and there is no plan.
-  const took = Object.values(selected.members ?? {});
-  const question = selected.plan?.recipe === "question"
-    || (!selected.plan?.recipe && !selected.planSteps?.length && took.length > 0 && took.every((m) => m.workspace === "reviewer"));
   return {
     swarmId: selected.swarmId,
     title: selected.plan?.title || selected.swarmId,
-    steps: steps.map((s) => ({ id: s.id, title: s.title, owner: s.owner, status: s.status })),
+    steps: steps.map((s) => ({ id: s.id, title: s.title, owner: s.owner, status: s.status, ...(s.failed ? { failed: true } : {}) })),
     doneCount,
     totalCount,
     planDone,
     reviewPending: allShownDone && viaReview && !atKeep,
-    complete: planDone && (!question || atKeep) && Boolean(coordTerminal) && chatTerminals.includes(coordTerminal),
+    complete: offersEnd(selected, progress) && Boolean(coordTerminal) && chatTerminals.includes(coordTerminal),
     ...(extra ? { extra } : {}),
     ...(gateOf(selected.plan).stage === "keep" ? { keep: true } : {}),
     ...(selected.planSteps?.length ? { fromPlan: true } : {}),

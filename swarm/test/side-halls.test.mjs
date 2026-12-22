@@ -1622,7 +1622,7 @@ test("a step stopped by swarm_decide reads as stopped and holds nothing, until i
   for (const rules of [1, 0]) for (const posts of [[built, no, stop(4)], [built, stop(4)], [stop(4)]]) {
     assert.deepEqual(read(posts, { rules }), { steps: ["stopped"], done: 0, now: "Stopped: Part 1", complete: true }, `rules ${rules}, ${posts.length} posts`);
   }
-  const beside = read([built, no, stop(4)], { planSteps: two });
+  const beside = read([built, no, stop(4)], { planSteps: two, stage: "forge" }); // with the report in, no step holds
   assert.deepEqual([beside.steps, beside.now, beside.complete], [["stopped", "pending"], "Next: Part 2", false], "an open step beside it still holds");
 
   // Only swarm_decide: not words that say so, and not an agent that was merely ended.
@@ -1631,7 +1631,7 @@ test("a step stopped by swarm_decide reads as stopped and holds nothing, until i
 
   // Taken up again: briefed, at work, or a new result. An answer to the stop alone is not that.
   const again = (over) => ({ members: { b1: who("b1", "worker", over) } });
-  const briefed = read([built, no, stop(4)], again({ briefSeq: 6 }));
+  const briefed = read([built, no, stop(4)], { ...again({ briefSeq: 6 }), stage: "forge" });
   assert.deepEqual([briefed.steps, briefed.complete], [["pending"], false], "a new brief");
   assert.deepEqual(read([built, no, stop(4)], again({ live: { state: "live", status: "working" } })).steps, ["working"], "at work");
   assert.deepEqual(read([built, no, stop(4), at(5, "t1", "review", "VERIFIED def5678 step 1")]).steps, ["done"], "a later pass");
@@ -1692,3 +1692,52 @@ test("a step taken up again reads as open also when the stop and the new start a
   assert.equal(read({ briefSeq: 6 }, { shared: true })[0], "stopped");
   assert.deepEqual(read({}, { earlierDone: [{ from: "t9", kind: "review", text: "VERIFIED def5678 step 1" }] }), ["stopped"]);
 });
+
+test("when a quest can be ended: one rule for Complete quest in the pill and the Everyone is done card", async () => {
+  const { buildStudioViewState, questSummary, assignBays, wrapUpLines } = await import("../mod/view-state.js");
+  const IDLE = { state: "live", status: "idle" };
+  const who = (name, role, over = {}) => ({ name, role, provider: "claude", workspace: role === "worker" ? "worktree" : "reviewer", terminal: `t-${name}`, status: "working", briefSeq: 1, live: IDLE, ...over });
+  const at = (seq, from, kind, text = "It is in.", over = {}) => ({ seq, ts: seq, from, to: ["coordinator"], kind, text, ...over });
+  const read = (posts, { rules, stage = "forge", members = {}, plan = {}, planSteps = [{ id: 1, title: "Part 1", workers: ["b1", "t1"] }] } = {}) => {
+    const selected = { swarmId: "q1", plan: { title: "Q", stage, coordinator: { terminal: "c" }, ...(rules ? { rules } : {}), ...plan }, coordinatorTerminal: "c",
+      members: { b1: who("b1", "worker"), t1: who("t1", "verifier"), ...members }, posts, planSteps };
+    const view = buildStudioViewState({ selected }, {}, 1), pill = questSummary(selected, assignBays(selected).workers, ["c"]);
+    assert.equal(Boolean(wrapUpLines(selected, view.workers)), Boolean(pill?.complete), "the card and the pill agree");
+    return { offers: Boolean(pill?.complete), steps: view.progress.steps.map((s) => s.status), failed: pill.steps.filter((s) => s.failed).length };
+  };
+  const built = at(2, "b1", "done"), no = at(3, "t1", "review", "NOT VERIFIED abc1234 step 1");
+
+  // An agent that waits for the person, or is held by a limit, is at work; one whose terminal closed is not.
+  for (const over of [{ live: { state: "live", status: "blocked" } }, { rateLimit: { provider: "claude" } }, { live: { state: "live", status: "working" }, briefSeq: 9 }]) {
+    assert.equal(read([built, no], { stage: "keep", members: { fixer: who("fixer", "worker", over) } }).offers, false, JSON.stringify(over));
+  }
+  assert.deepEqual(read([built, no], { stage: "keep" }), { offers: true, steps: ["pending"], failed: 1 });
+  assert.equal(read([built, no]).offers, true, "older quest, failed check");
+  assert.equal(read([built, no], { rules: 1 }).offers, false, "new rules, before the report");
+  // A builder that never handed in is not a failed check.
+  assert.equal(read([], { members: { b1: who("b1", "worker", { live: { state: "finished", status: null } }) } }).offers, false);
+  // A stopped step: the way out under the new rules.
+  const stop = at(4, "coordinator", "decision", "Stopped step 1.", { decision: { kind: "stopped", step: 1 } });
+  assert.deepEqual(read([built, no, stop], { rules: 1 }), { offers: true, steps: ["stopped"], failed: 0 });
+  // No step list in the plan: the steps are the agents', and the same rule holds.
+  assert.equal(read([built], { planSteps: [] }).offers, false, "the tester's own step has nothing handed in");
+  assert.equal(read([built, no], { planSteps: [] }).offers, true, "older quest, failed check");
+  assert.equal(read([built, no], { planSteps: [], stage: "keep" }).offers, true);
+  assert.equal(read([built, at(3, "t1", "done")], { planSteps: [] }).offers, true);
+  // A question is accepted at the Keep, not before.
+  assert.equal(read([built, at(3, "t1", "done")], { plan: { recipe: "question" } }).offers, false);
+  assert.equal(read([built, at(3, "t1", "done")], { plan: { recipe: "question" }, stage: "keep" }).offers, true);
+});
+
+test("a board watch that fails at once is not counted as listening", () => panel(async (open) => {
+  const p = open();
+  try {
+    globalThis.__watch = () => { throw new Error("no watcher"); };
+    p.view.stopWatch();
+    p.view.watchFor = "q1";
+    let ran;
+    p.view.startWatch({ ...p.cx, spawn: (f) => { ran = f(p.cx); } });
+    await ran.catch(() => {});
+    assert.equal(p.view.watchLive, false, "so the refresh starts it again");
+  } finally { delete globalThis.__watch; }
+}));

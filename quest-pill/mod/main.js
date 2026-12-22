@@ -212,12 +212,14 @@ export default class QuestPill extends View {
     }
 
     if (q.planDone) {
-      // A stopped step ends the plan without being done: no tick, and the count says how many.
-      const stopped = q.steps.filter((s) => s.status === "stopped").length;
-      const pill = this.shell().id("quest-pill").child(div().text_size(12).text_color(stopped ? t.muted : t.done).child(stopped ? "–" : "✓"))
-        .child(div().text_size(12).font_semibold().text_color(t.foreground).child(q.keep ? REVIEW : stopped ? "Plan ended" : "Plan complete"))
+      // A plan can end with steps that are not done (stopped, a failed check, the report): no tick, and the count says so.
+      const all = q.doneCount === total, stopped = q.steps.filter((s) => s.status === "stopped").length;
+      const failed = q.steps.filter((s) => s.failed && s.status !== "stopped").length;
+      const count = [`${q.doneCount}/${total} steps done`, ...(failed ? [`${failed} check${failed === 1 ? "" : "s"} failed`] : []), ...(stopped ? [`${stopped} stopped`] : [])];
+      const pill = this.shell().id("quest-pill").child(div().text_size(12).text_color(all ? t.done : t.muted).child(all ? "✓" : "–"))
+        .child(div().text_size(12).font_semibold().text_color(t.foreground).child(q.keep ? REVIEW : all ? "Plan complete" : "Plan ended"))
         .child(div().min_w(0).max_w(260).truncate().text_size(11.5).text_color(t.muted)
-          .child(`${stopped ? `${q.doneCount}/${total} steps done, ${stopped} stopped` : `${total}/${total} steps`} · ${q.title}`));
+          .child(`${all ? `${total}/${total} steps` : count.join(", ")} · ${q.title}`));
       if (q.complete) {
         const off = this.busyBy[id] || this.blockedBy[id];
         pill.child(h_flex().id("qp-complete").h(BUTTON_H).px(14).rounded(BUTTON_R).items_center().flex_none()
