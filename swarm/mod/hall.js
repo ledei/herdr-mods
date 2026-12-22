@@ -147,11 +147,13 @@ export function memoToJson(memo) {
 }
 
 /** A card id this build can draw (an old hall.json may hold "summons", "forge1", "archive" and the like). */
-const known = (c) => typeof c === "string" && Boolean(HALL[roomOf(c)]) && (c.includes(":") ? Boolean(ownerOf(c)) : ["keep", "council", "hearth"].includes(c));
+const SHARED = ["keep", "council", "hearth"];
+const known = (c) => typeof c === "string" && (SHARED.includes(c) || (Object.hasOwn(HALL, roomOf(c)) && !SHARED.includes(roomOf(c)) && Boolean(ownerOf(c))));
 
 /**
  * Puts a saved hall back under a fresh memo: saved rooms first (only ones that exist), then any built since. An agent
- * has one room of each kind: the first one stays (reloads used to give a smith a second Forge).
+ * has one room of each kind: the first one stays (reloads used to give a smith a second Forge). Entries of a damaged
+ * file are skipped; false when it holds no hall at all.
  */
 export function mergeMemo(memo, data) {
   if (!data || data.v !== 1 || !Array.isArray(data.built)) return false;
@@ -161,8 +163,10 @@ export function mergeMemo(memo, data) {
     if (!rooms.has(k)) rooms.set(k, c);
   }
   memo.built = [...rooms.values()];
-  for (const [name, seat] of Array.isArray(data.seats) ? data.seats : []) {
-    if (typeof name === "string" && seat && memo.built.includes(seat.card) && !memo.seats.has(name)) memo.seats.set(name, { card: seat.card, slot: String(seat.slot) });
+  for (const entry of Array.isArray(data.seats) ? data.seats : []) {
+    const [name, seat] = Array.isArray(entry) ? entry : [];
+    if (typeof name !== "string" || typeof seat?.slot !== "string" || !memo.built.includes(seat.card) || memo.seats.has(name)) continue;
+    memo.seats.set(name, { card: seat.card, slot: seat.slot });
   }
   return true;
 }
@@ -312,7 +316,8 @@ export function layoutHall(built, panelW, maxH) {
     const { w } = roomData(id);
     let p = pct, row = rowFor(w, p);
     while (p > min && (row < 0 || !fits(Math.max(ends.length, row + 1), p))) row = rowFor(w, --p);
-    while (row < 0) row = rowFor(w, --p);
+    while (row < 0 && p > 1) row = rowFor(w, --p);
+    if (row < 0) row = ends.length; // no scale fits it (a broken width): a row of its own, never an endless search
     pct = p;
     if (row === ends.length) ends.push(rowStart(row));
     places[id] = { x: ends[row], w, row };

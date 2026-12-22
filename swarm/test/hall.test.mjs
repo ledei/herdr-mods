@@ -3,6 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { spawnSync } from "node:child_process";
 import { buildStudioViewState } from "../mod/view-state.js";
 import { HALL } from "../mod/hall-data.js";
 import {
@@ -493,6 +494,58 @@ test("a saved room wins over one built before the file was read", () => {
   const r = assignRooms(nodes, memo);
   assert.deepEqual(r.built, ["keep", "smith-1:a", "study-reader:r", "smith-2:b", "hearth"]);
   assert.deepEqual(["a", "b", "r"].map((n) => r.placements.get(n).card), ["smith-1:a", "smith-2:b", "study-reader:r"]);
+});
+
+/** Runs code on hall.js in its own process, so a layout that never ends fails the test instead of hanging it. */
+function runApart(code) {
+  const at = (f) => JSON.stringify(new URL(`../mod/${f}`, import.meta.url).href);
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", `import * as hall from ${at("hall.js")}; import { HALL } from ${at("hall-data.js")}; ${code}`], { timeout: 5000, encoding: "utf8" });
+  assert.equal(r.error?.code, undefined, "it ends");
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+}
+
+test("a saved room named like a built-in property is no room, and the layout still ends", () => {
+  const bad = ["toString:x", "constructor:x", "__proto__:x", "hasOwnProperty:x", "valueOf"];
+  const out = runApart(`const memo = hall.newHallMemo("s1");
+    hall.mergeMemo(memo, { v: 1, built: ["keep", ...${JSON.stringify(bad)}, "smith-1:a"], seats: [["a", { card: "toString:x", slot: "desk-1" }]] });
+    hall.fitStage(memo.built, 650, 900);
+    console.log(JSON.stringify([memo.built, memo.seats.size]));`);
+  assert.deepEqual(out, [["keep", "smith-1:a"], 0]);
+});
+
+test("the layout ends for any room width, and other rooms keep a real place", () => {
+  const out = runApart(`const out = [];
+    for (const w of [0, -50, 1e4, 1e9, Infinity, NaN, undefined, "wide"]) for (const W of [0, 120, 650, 1700, NaN]) {
+      HALL.odd = { ...HALL.keep, w };
+      const L = hall.layoutHall(["keep", "odd:x", "smith-1:a"], W, 381);
+      out.push(L.scale > 0 && L.cards.keep.x === 16 && L.cards["odd:x"] !== undefined);
+    }
+    console.log(JSON.stringify(out));`);
+  assert.equal(out.length, 40);
+  assert.ok(out.every(Boolean));
+});
+
+test("a damaged hall.json never throws: bad entries are skipped, good ones kept", () => {
+  for (const data of [null, undefined, 5, "x", true, [], {}, { v: 1 }, { v: 1, built: "keep" }, { v: 1, built: { 0: "keep" } }, { v: 1, built: null, seats: [] }, { v: "1", built: ["keep"] }]) {
+    const memo = newHallMemo("s1");
+    assert.equal(mergeMemo(memo, data), false, JSON.stringify(data));
+    assert.deepEqual([memo.built, memo.seats.size], [[], 0]);
+  }
+  const good = ["a", { card: "smith-1:a", slot: "desk-1" }];
+  const built = [null, 5, "keep", {}, ["keep"], true, "", ":", "smith-1:", "keep:x", "nowhere:x", "smith-1:a"];
+  for (const seats of [undefined, null, 5, "ab", {}, { a: 1 }]) {
+    const memo = newHallMemo("s1");
+    assert.equal(mergeMemo(memo, { v: 1, built, seats }), true);
+    assert.deepEqual([memo.built, memo.seats.size], [["keep", "smith-1:a"], 0], JSON.stringify(seats));
+  }
+  const bad = [null, 5, "ab", true, {}, [], ["b"], ["b", null], ["b", 5], [null, { card: "keep", slot: "keep-1" }], ["b", { card: null, slot: "x" }], ["b", { card: "keep" }], ["b", { card: "keep", slot: { toString: 1 } }], ["b", { card: ["keep"], slot: "keep-1" }]];
+  for (const seats of [...bad.map((x) => [x, good]), [...bad, good]]) {
+    const memo = newHallMemo("s1");
+    assert.equal(mergeMemo(memo, { v: 1, built, seats }), true);
+    assert.deepEqual([...memo.seats], [good], JSON.stringify(seats));
+    assert.equal(assignRooms(nodesOf({ a: { role: "builder" } }), memo).placements.get("a").card, "smith-1:a");
+  }
 });
 
 test("a saved quest without a Hearth gets one, and no room it has moves", () => {
