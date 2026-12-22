@@ -54,7 +54,7 @@ const MAYBE_MEDIA = /!\[|!$|<(?=[a-z]{0,6}$|(?:img|image|picture|source|video|au
 function link(alt: string, src: string): string {
   const label = (!/\]\(/.test(alt) && unescape(alt).trim() || nameOf(src)).replace(/[\\[\]|*_`!&~]/g, "\\$&").replace(/</g, "&lt;");
   if (/^data:/i.test(src)) return label;
-  const to = src.replace(/[<>`]/g, encodeURIComponent).replace(/\\/g, "\\\\");
+  const to = src.replace(/[<>`|!]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`).replace(/\\/g, "\\\\");
   return `[${label}](${/[\s()]/.test(to) ? `<${to}>` : to})`;
 }
 
@@ -154,7 +154,7 @@ export function splitImages(lines: ProseLine[], live: boolean, room = MAX_PICTUR
   let paraStop = -1;
   let open = false; // nothing after this is surely code: an HTML comment or the like has started, which runs past blank lines
   let codeTo = -1; // the end of code that isn't surely code: its pictures on this computer stay text, its web ones are links
-  let doubt = -1; // where this paragraph last had what can change how a view pairs backticks: a link, HTML, a `\\`, a `|`, code over two lines
+  let doubt = -1; // where this paragraph last had what can change how a view pairs backticks: a link, HTML, a `\\`, a `|`, code over two lines, a web address (it may take a backtick in)
   while (i < s.length) {
     while (line + 1 < lines.length && i >= starts[line + 1]!) line++;
     const cur = lines[line]!;
@@ -180,7 +180,7 @@ export function splitImages(lines: ProseLine[], live: boolean, room = MAX_PICTUR
       last = i = tag + 1;
       continue;
     }
-    if (/[\\[\]|]/.test(c)) doubt = i;
+    if (/[\\[\]|]/.test(c) || s.startsWith("://", i) || /^www\./i.test(s.slice(i, i + 4))) doubt = i;
     if (c === "\\") {
       i += 2;
       continue;
@@ -201,8 +201,8 @@ export function splitImages(lines: ProseLine[], live: boolean, room = MAX_PICTUR
     if (c === "`") {
       const run = /^`+/.exec(s.slice(i, paraStop))![0].length;
       const close = closing(s, i + run, paraStop, run);
-      // In doubt, or in a web address, a view may pair the backticks another way: then no web image in it may stay.
-      const sure = !open && !(doubt >= 0 && !/\n[ \t]*\n/.test(s.slice(doubt, i))) && !/(?:\w:\/\/|www\.)\S*$/i.test(s.slice(Math.max(0, i - 200), i));
+      // In doubt a view may pair the backticks another way: then no web image in it may stay.
+      const sure = !open && !(doubt >= 0 && !/\n[ \t]*\n/.test(s.slice(doubt, i)));
       if (i < codeTo) i += run; // the end of code that isn't surely code
       else if (close >= 0 && sure && !/[\n|]/.test(s.slice(i, close))) i = close + run;
       else if (close < 0 && live && paraStop === s.length) {
