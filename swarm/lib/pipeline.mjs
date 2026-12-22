@@ -3,6 +3,7 @@
 import { agentFailures, buildingSteps, parseAgents } from './agents.mjs';
 import { evalChanges, proofLevel, readProofPlan } from './evidence.mjs';
 import { FENCE, beforeApproval, parseSteps, section, stepName } from './gate.mjs';
+import { readRecipe, recipeFailures } from './recipes.mjs';
 
 /** Written as `plan.rules` when a gated quest is created. A quest without it is older than these rules and finishes by the old ones. */
 export const RULES = 1;
@@ -99,7 +100,7 @@ export function checkSmallJob(plan, small, readers) {
 }
 
 /** Every check a plan has to pass under these rules. A new group of rules adds its own function here. */
-const PLAN_CHECKS = [finishLineFailures, agentFailures, smallJobFailures, designFailures, proofFailures];
+const PLAN_CHECKS = [finishLineFailures, agentFailures, smallJobFailures, designFailures, proofFailures, recipeFailures];
 export const pipelineFailures = (text, context) => PLAN_CHECKS.flatMap((check) => check(text, context));
 
 const buildingIn = (text, agents) => buildingSteps(parseSteps(text), agents).map((s) => ({ id: s.id, name: stepName(s), owners: [s.owner.toLowerCase()], owns: s.owns }));
@@ -119,5 +120,10 @@ export function stepsToProve(plan, text) {
 export function frozenAtApproval(text) {
   const line = finishLineOf(text);
   const team = parseAgents(text);
-  return { ...(line ? { finishLine: { text: line } } : {}), ...(team ? { size: team.size, agents: team.agents, building: buildingIn(text, team.agents) } : {}), ...frozenProof(text) };
+  const { problems, ...recipePlan } = readRecipe(text) ?? {};
+  const building = team ? buildingIn(text, team.agents) : [];
+  // Every rival builds the one step they share, so none of them can test it.
+  const rivals = recipePlan.rivals?.agents ?? [];
+  for (const step of building) if (step.owners.some((o) => rivals.includes(o))) step.owners = [...new Set([...step.owners, ...rivals])];
+  return { ...(line ? { finishLine: { text: line } } : {}), ...(team ? { size: team.size, agents: team.agents, building } : {}), ...frozenProof(text), ...(problems ? { recipePlan } : {}) };
 }

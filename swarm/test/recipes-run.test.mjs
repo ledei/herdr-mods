@@ -133,3 +133,51 @@ test('question: its answer is copied when it closes, also after the person opene
   const s = await question();
   assert.equal((await s.call('swarm_kill', { name: 'all' })).record ?? null, null, 'nothing was answered, so nothing is kept');
 });
+
+// ---- The plan ----
+
+const DEPENDS = '- others depend on: the board format that the app reads';
+/** A plan that passes, with this "## Recipe" and these extra agents. */
+const planOf = (lines, { agents = [], ...more } = {}) => planText({ steps: [{ id: 1 }], ...more })
+  .replace('## Agents\n', `## Recipe\n${lines.join('\n')}\n\n## Agents\n${agents.map((a) => `- ${a}\n`).join('')}`);
+const NORMAL = ['- kind: build', '- others depend on: none'];
+const LINKED = ['- kind: build', DEPENDS];
+const STRICT = planOf(NORMAL).replace('- Level: Quick\n- Touches: none', '- Level: Strict\n- Touches: payments');
+
+test('plan: a bug says how it fails, or it is not proposed; what the plan says about its recipe is kept with the approval', async () => {
+  const s = await setup().start({ recipe: 'bug' });
+  assert.match((await s.call('swarm_propose')).failures.join(), /started as "bug", and the plan has no "## Recipe" section/);
+  s.write(planOf(['- kind: bug', '- others depend on: none']));
+  assert.match((await s.call('swarm_propose')).failures.join(), /make it fail/);
+  s.write(planOf(['- kind: bug', '- others depend on: none', '- fails: `npm test` saves twice']));
+  assert.equal((await s.call('swarm_propose')).ok, true);
+  await s.srv.approve(s.id);
+  assert.equal(s.plan().recipePlan.fails, '`npm test` saves twice');
+  assert.deepEqual(approvedFile(s).recipePlan, s.plan().recipePlan);
+});
+
+test('plan: why it needs a challenge is in the answer to swarm_propose, also when the plan is refused', async () => {
+  const proposed = async (text) => { const s = await setup(text).start(); return s.call('swarm_propose'); };
+  assert.deepEqual((await proposed(planOf(LINKED))).challenge.why, ['other code depends on it: the board format that the app reads']);
+  assert.match((await proposed(STRICT)).challenge.why.join(), /payments|money/);
+  const refused = await proposed(planOf(LINKED).replace('- done: tests pass', ''));
+  assert.deepEqual([refused.ok, refused.challenge.why.length], [false, 1]);
+  assert.ok(!('challenge' in await proposed(planOf(NORMAL))));
+});
+
+test('no recipe: the plan is proposed, approved and saved as before, also when it is Strict', async () => {
+  const s = await setup(planText().replace('- Level: Quick\n- Touches: none', '- Level: Strict\n- Touches: payments')).start();
+  const r = await s.call('swarm_propose');
+  assert.deepEqual(Object.keys(r).sort(), ['next', 'ok', 'stage', 'swarmId', 'warnings']);
+  await s.srv.approve(s.id);
+  assert.deepEqual(s.plan().approvedFields, ['finishLine', 'size', 'agents', 'building', 'proof', 'proofLevel', 'start']);
+  assert.deepEqual(s.plan().building[0].owners, ['build']);
+});
+
+const RIVALS = [...NORMAL, '- rivals: how posts are stored. Agents: red, blue. Judge: umpire. Why: every quest reads the format. Cost: about three times one builder'];
+const TEAM = { agents: ['red (builder): claude opus high, because it is the hard part', 'blue (builder): claude sonnet high, because it sees it another way', 'umpire (judge): claude haiku high, because it made none of them'], steps: [{ id: 1, owner: 'red' }] };
+
+test('plan: everyone who makes a version counts as a builder of that step', async () => {
+  const s = await setup(planOf(RIVALS, TEAM)).approve();
+  assert.deepEqual(s.plan().building.map((b) => b.owners), [['red', 'blue']]);
+});

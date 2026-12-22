@@ -57,8 +57,8 @@ import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecisi
 import { clock, quotaOf, readUsage, shownFor, usedUp } from '../lib/quota.mjs';
 import * as sq from '../lib/side-quests.mjs';
 import { VERDICT_RULE, changedFiles, commitsToOrder, notInFinal, ownedByNobody, parseVerdict, reportResults, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
-import { NO_PLAN, RECIPES, answerLacks, checkRecipe, startRefusal } from '../lib/recipes.mjs';
-import { AREAS, BUILDER_PROOF, CHECK_NAMES, PROOF_RULE, evidenceReport, gatherEvidence, onlyApprovedModels, proofLevel, readDiff, readEvidence, readProof, readSkipped } from '../lib/evidence.mjs';
+import { NO_PLAN, RECIPES, answerLacks, challengeReasons, checkRecipe, readRecipe, startRefusal } from '../lib/recipes.mjs';
+import { AREAS, BUILDER_PROOF, CHECK_NAMES, PROOF_RULE, evidenceReport, gatherEvidence, onlyApprovedModels, proofLevel, readDiff, readEvidence, readProof, readProofPlan, readSkipped } from '../lib/evidence.mjs';
 import { RULES, checkSmallJob, frozenAtApproval, keepEval, keepFinishLine, newRules, pipelineFailures, stepsToProve } from '../lib/pipeline.mjs';
 import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
 
@@ -1839,6 +1839,13 @@ export function createServer({
     return Object.fromEntries(['claude', 'agy', 'codex'].map((p) => [p, (all[p] ?? []).map((m) => m.id).filter((m) => m !== 'default')]));
   }
 
+  /** For swarm_propose's answer: why several models have to challenge this work. Nothing for a plan that names no recipe. */
+  function challengeOf(text) {
+    const recipe = readRecipe(text);
+    const why = recipe ? challengeReasons({ level: proofLevel({ plan: readProofPlan(text), owns: parseSteps(text).flatMap((s) => s.owns) }), recipe }) : [];
+    return why.length ? { challenge: { why } } : {};
+  }
+
   function proposeLocked(args, models, side) {
     const { id, plan } = loadGatePlan(args.swarm_id);
     if (plan.approval === false) throw new Error('This quest has approval switched off: nothing to propose.');
@@ -1863,14 +1870,15 @@ export function createServer({
     if (text && newRules(plan)) failures.push(...pipelineFailures(text, { plan, questId: id, designs: readDesigns(swarmDir(appHome, id)), models }));
     failures.push(...check.failures, ...(side?.problems ?? []), ...councilFailures(id, plan));
     questLog.propose(id, { ok: !failures.length, failures, warnings: check.warnings, planFile: plan.planFile });
-    if (failures.length) return { swarmId: id, ok: false, failures, warnings: check.warnings, stage: stageOf(plan) };
+    const challenge = challengeOf(text);
+    if (failures.length) return { swarmId: id, ok: false, failures, warnings: check.warnings, ...challenge, stage: stageOf(plan) };
     questLog.stage(id, { from: stageOf(plan), to: 'council', council: 'awaiting_approval', by: 'swarm_propose' });
     updatePlan(appHome, id, (p) => {
       p.stage = 'council';
       p.council = { ...draftingCouncil(p), state: 'awaiting_approval', proposedAt: now(), planSha };
       p.updatedAt = now();
     });
-    return { swarmId: id, ok: true, stage: 'council', warnings: check.warnings, next: 'Stop and wait at the Council: the person approves in the Quest panel. Do not spawn writers.' };
+    return { swarmId: id, ok: true, stage: 'council', warnings: check.warnings, ...challenge, next: 'Stop and wait at the Council: the person approves in the Quest panel. Do not spawn writers.' };
   }
 
   // An agent, in any quest, does not approve, pause, nor post as the person. It is known by its terminal, and by its chat among the parents of
