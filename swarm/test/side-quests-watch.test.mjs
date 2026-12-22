@@ -345,6 +345,24 @@ test('a commit that is gone from git: the answer says so and what to do, and doi
   await a.check('check-9', '1');
 });
 
+test('recording a file as it is there: a builder\'s work that nobody merged yet stays the newest, also when a commit after it is gone', async () => {
+  for (const after of [[], ['a'.repeat(40), 'b'.repeat(40)]]) {
+    const s = await running();
+    const a = standIns(s);
+    await s.side('change', { files: ['src/p1/a.js'], step: '1' }, 'housec'); // the list has what is checked out now
+    await s.add('build-1', { step: '1', lane: 'builder' }, 'housec');
+    await a.build('build-1', { 'src/p1/a.js': 'x\n' });
+    const lists = s.lists();
+    const [here, built] = lists.files[0].commits;
+    assert.equal(here, a.head());
+    lists.files[0].commits.push(...after);
+    writeLists(s.appHome, s.id, lists);
+    await s.side('change', { files: ['src/p1/a.js'] }, 'housec');
+    assert.deepEqual(s.lists().files[0].commits, [here, built], 'only what is gone is taken out');
+    await assert.rejects(s.add('check-1', { step: '1', lane: 'checker' }, 'housec').then(() => a.check('check-1', '1')), /not merged into the main working tree yet/);
+  }
+});
+
 test('git that fails after a change was saved: the answer says so, and an earlier builder\'s branch is never forgotten', async () => {
   const s = await running();
   const a = standIns(s);

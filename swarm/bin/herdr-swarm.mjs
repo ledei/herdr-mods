@@ -3369,12 +3369,21 @@ export function createServer({
     return behind;
   }
 
+  const isGoneIn = async (git, sha) => (await git(['rev-parse', '--verify', '--quiet', '--end-of-options', `${sha}^{commit}`])).code === 1;
+  /** The newest commits of these rows that git does not have any more, back to the first one it has. */
+  async function goneFrom(git, rows) {
+    const gone = new Map();
+    for (const f of rows) for (const sha of [...f.commits].reverse()) {
+      if (!gone.has(sha)) gone.set(sha, await isGoneIn(git, sha));
+      if (!gone.get(sha)) break;
+    }
+    return [...gone].filter(([, is]) => is).map(([sha]) => sha);
+  }
   /** Why git could not compare these rows of the list, when trying again does not help: their newest commit is gone. Else null. */
   async function goneIn(lists, git, rows) {
     for (const f of rows) {
       const sha = f.commits.at(-1);
-      const { code } = await git(['rev-parse', '--verify', '--quiet', '--end-of-options', `${sha}^{commit}`]);
-      if (code !== 1) continue;
+      if (!await isGoneIn(git, sha)) continue;
       const i = lists.repos.indexOf(f.repo);
       return `the commit ${sha.slice(0, 7)} with the newest ${f.path} does not exist in git any more. The coordinator of its side quest looks whether the main working tree has that work, brings it back if not, and then records it as it is there: swarm_side_quest with do "change" and files ["${f.path}"]${i > 0 ? `, repo "${lists.roots[i].main}"` : ''}.`;
     }
@@ -3862,7 +3871,8 @@ export function createServer({
       const ref = String(commit ?? 'HEAD');
       const sha = (await gitIn(root.at)(['rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`])).stdout.trim();
       if (!sha) throw new Error(`git does not know the commit ${ref} in ${root.at}.`);
-      return { changes: [{ task, quest: quest?.id ?? null, commit: sha, repo: root.main, files: [files].flat().map(String), newest: true }], unmerged: [] };
+      const gone = await goneFrom(gitIn(root.at), lists.files.filter((f) => f.repo === lists.repos[lists.roots.findIndex((r) => r.main === root.main)]));
+      return { changes: [{ task, quest: quest?.id ?? null, commit: sha, repo: root.main, files: [files].flat().map(String), gone }], unmerged: [] };
     }
     const changed = await changedNow(id, lists);
     if (!changed) throw new Error('git did not answer: ask again in a moment.');
