@@ -401,7 +401,7 @@ export function rivalClash(plan, members, now, { approved, apart = false }) {
   if (!rivals) return calledRival && plan.recipe ? rivalsRefusal(null) : null; // without a recipe the word means nothing
   if (!partOf(plan, now.name)) return calledRival ? `the approved plan names ${rivals.agents.join(', ')} as the rivals, and nobody else` : null;
   const { made, agents } = playing(plan, members, now);
-  const same = apart && partOf(plan, now.name) !== rivals.judge && made.find((r) => r.name !== now.name && sameModel(r, { ...now, model: now.model ?? 'default' }));
+  const same = apart && made.find((r) => r.name !== now.name && sameModel(r, { ...now, model: now.model ?? 'default' }));
   return rivalsRefusal(plan.recipePlan, { approved, agents }) ?? judgeProblem({ name: rivals.judge, ...agents[rivals.judge] }, made)
     ?? (same ? `@${same.name} made a version on ${shown(same)} already, and rivals should not think alike` : null);
 }

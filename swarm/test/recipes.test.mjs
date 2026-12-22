@@ -501,7 +501,7 @@ test('findings: what does not fit the form is refused with the right form, never
   refused([{ ...good, security: false }], as, /answer 1 has "security", which nobody would read.*\{ same, outcome, why, checked \}/s);
   refused([{ ...good, reason: 'x' }], as, /"reason"/);
   refused([{ ...good, same: [3.1] }], as, /numbers as text/);
-  refused([{ ...good, same: '3.1' }], as, /numbers as text/);
+  for (const same of ['3.1', []]) refused([{ ...good, same }], as, /numbers as text/);
   for (const key of ['why', 'checked']) for (const value of ['no', '', 7, 'y'.repeat(301)]) refused([{ ...good, [key]: value }], as, new RegExp(`answer 1: ${key}`));
   refused([good, { same: ['3.2', '#3.1'], outcome: 'dismissed', why: 'old news' }], as, /#3\.1 is in two of your answers/);
   const { lines } = weighFindings(gatherFindings([...posts, { seq: 9, findings: readFindings([{ ...good, why: 'fixed in abc1234' }], as) }]).findings);
@@ -554,6 +554,8 @@ test('challenge: the plan and the finished code each have their own line, and a 
   assert.match(both.lines[0], /^- The plan: 2 models looked/);
   assert.match(challengeReport([red, approved, blue], { plan, code: [code[0]] }).lines[1], /^- The finished code: Only claude opus looked.*@blue \(codex default\) sent findings without a proof that counts\./);
   assert.match(challengeReport([approved], { plan }).needs[0], /Nobody looked/);
+  assert.deepEqual(challengeReport([approved], { code }).lines, ['- The finished code: 2 models looked for what is wrong: claude opus, codex default.'], 'a proof without findings says no more than that');
+  assert.deepEqual(challengeReport([red, approved]).lines, ['- The plan: Only claude opus looked for what is wrong, so this is no second opinion.', '- They found nothing.'], 'whoever read only the plan is not named with the code');
   for (const calm of [{ proofLevel: 'Quick', recipePlan: { dependsOn: null } }, { proofLevel: 'Strict', proofRise: { from: 'Quick' }, recipePlan: { dependsOn: null } }, { proofLevel: 'Strict' }]) assert.equal(challengeReport([approved], { plan: calm }), null, JSON.stringify(calm));
   assert.equal(challengeReport([approved], { plan: { proofLevel: 'Strict', recipePlan: { dependsOn: null } } }).needs.length, 1);
 });
@@ -599,7 +601,7 @@ test('rivals: whoever made a version counts for the judge, also one that has end
   assert.equal(rivalClash(RIVAL_PLAN, { blue: on('blue', 'sonnet') }, on('red', 'sonnet'), ok), null);
   assert.match(rivalClash(RIVAL_PLAN, { blue: on('blue', 'sonnet') }, on('red', 'sonnet'), { ...ok, apart: true }), /@blue made a version on claude sonnet already/);
   assert.equal(rivalClash(RIVAL_PLAN, { red: on('red', 'opus'), blue: on('blue', 'sonnet') }, on('red', 'opus'), { ...ok, apart: true }), null, 'its own model is no other rival\'s');
-  assert.equal(rivalClash(RIVAL_PLAN, { red: on('red', 'haiku') }, on('red', 'opus'), ok), null, 'an agent that switches leaves its old model');
+  assert.equal(rivalClash(RIVAL_PLAN, { red: on('red', 'haiku'), judge: on('judge', 'haiku') }, on('red', 'opus'), ok), null, 'an agent that switches leaves its old model, and so ends a clash');
 });
 
 test('rivals: the report tells what really ran, and what the person approved and did not get stands apart', () => {
