@@ -154,6 +154,56 @@ test('during a pause a post is saved and wakes nobody at rest; Resume wakes them
   assert.equal(s.sent('build-2').match(/please look at my change/g).length, 1);
 });
 
+test('an agent that hides or changes its terminal id is still no person: its chat is a parent of the command', async () => {
+  const s = await setup().approve();
+  await s.add('build', { workspace: 'split', step: '1' });
+  const { terminal, chatId } = s.members().build;
+  const chats = path.join(s.appHome, 'data', 'herdr-chat', 'chats');
+  fs.mkdirSync(chats, { recursive: true });
+  fs.writeFileSync(path.join(chats, `${chatId}.json`), JSON.stringify({ v: 1, chat: chatId, terminal, pid: process.pid, startedAt: 1 }));
+  const srv = s.make(undefined, { hostCommandRe: /node/ });
+  for (const hidden of [undefined, 't999']) {
+    await assert.rejects(srv.pause(s.id, { terminal: hidden }), /only the person pauses and resumes/i);
+    await assert.rejects(srv.approve(s.id, { terminal: hidden }), /only the person approves/i);
+  }
+  assert.equal(s.run().pause, null);
+  const app = s.make(undefined, { hostCommandRe: /node/, parentCommand: () => '/Applications/Herdr.app/Contents/MacOS/Herdr\n' });
+  assert.equal((await app.pause(s.id)).paused, 'you', 'the button works, also when Herdr was opened from an agent');
+  updateMembers(s.appHome, s.id, (m) => { m.members.build.status = 'killed'; });
+  assert.equal((await srv.pause(s.id, { resume: true })).paused, null, 'a chat that is in no quest is the person\'s');
+});
+
+test('an agent whose setup failed gets its first brief after Resume, not during the pause', async () => {
+  const s = await setup().approve();
+  await s.add('build', { workspace: 'split', step: '1' });
+  updateMembers(s.appHome, s.id, (m) => { m.members.build.pendingPrompt = 'THE FIRST BRIEF'; });
+  await s.cli(['pause', s.id], inShell);
+  assert.doesNotMatch(s.sent('build'), /finish the step/i, 'it has no step to finish');
+  await s.call('swarm_post', { from: 'coordinator', to: ['build'], text: 'setup is fixed', kind: 'message' });
+  await s.srv.personPost(s.id, 'hello @build', { terminal: 't77' });
+  assert.match(s.sent('build'), /hello @build/);
+  assert.doesNotMatch(s.sent('build'), /THE FIRST BRIEF|setup is fixed/);
+  await s.cli(['resume', s.id], inShell);
+  assert.match(s.sent('build'), /THE FIRST BRIEF[\s\S]*setup is fixed/);
+  assert.equal(s.members().build.pendingPrompt, undefined);
+});
+
+test('a switch during a pause does not wake an agent at rest, and one at work goes on', async () => {
+  const s = await setup().approve();
+  await s.add('build', { workspace: 'split', step: '1' });
+  await s.add('build-2', { workspace: 'split', step: '2' });
+  await s.post('build-2', 'built');
+  s.status('build', 'working');
+  await s.cli(['pause', s.id], inShell);
+  const wakes = async (name) => {
+    const r = await s.call('swarm_switch', { name, provider: 'codex', reason: 'its limit' });
+    assert.equal(r.switched?.[0]?.name, name, JSON.stringify(r));
+    return [r.switched[0].continueNow, JSON.parse(s.calls.findLast((c) => c.includes('switch_provider')).at(-1)).continueNow];
+  };
+  assert.deepEqual(await wakes('build-2'), [false, false]);
+  assert.deepEqual(await wakes('build'), [true, true]);
+});
+
 test('a plan approved during a pause stays approved, and the coordinator hears it at Resume', async () => {
   const s = await setup().start();
   await s.call('swarm_propose');

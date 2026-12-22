@@ -124,6 +124,12 @@ export function createServer({
   earlyPassMs = [25_000, 60_000],
   hostCommandRe = /herdr-chat/,
   parentCommand = () => spawnSync('ps', ['-o', 'comm=', '-p', String(process.ppid)], { encoding: 'utf8', timeout: 3000 }).stdout,
+  parentPids = () => {
+    const parent = new Map((spawnSync('ps', ['-axo', 'pid=,ppid='], { encoding: 'utf8', timeout: 3000 }).stdout ?? '').split('\n').map((l) => l.trim().split(/\s+/).map(Number)));
+    const up = [];
+    for (let pid = process.pid; pid > 1 && !up.includes(pid); pid = parent.get(pid)) up.push(pid);
+    return up;
+  },
   now = () => Date.now(),
 } = {}) {
   const questLog = createQuestLog({ appHome, env, now });
@@ -1610,7 +1616,7 @@ export function createServer({
         skipped.push({ target, reason: 'no terminal address' });
         continue;
       }
-      if (rec.pendingPrompt) {
+      if (rec.pendingPrompt && !sq.pausedBy(readRun(appHome, swarmId).pause)) { // its first step starts after Resume
         const first = await exec('hc', ['send', rec.terminal, rec.pendingPrompt], { timeout: 10000, allowFail: true });
         if (first.code === 0) {
           patchRecord(swarmId, target, { pendingPrompt: undefined, setupError: undefined, status: 'working' }, rec);
@@ -1792,14 +1798,17 @@ export function createServer({
     return { swarmId: id, ok: true, stage: 'council', warnings: check.warnings, next: 'Stop and wait at the Council: the person approves in the Quest panel. Do not spawn writers.' };
   }
 
-  // An agent's terminal, in any quest, does not approve, nor post as the person. The person's button always may: the app starts this command itself,
-  // also when Herdr was opened from an agent's terminal and passes that terminal's id on.
+  // An agent, in any quest, does not approve, pause, nor post as the person. It is known by its terminal, and by its chat among the parents of
+  // this command when the terminal's id is missing or another one. The person's button always may: the app starts this command itself, also when
+  // Herdr was opened from an agent's terminal and passes that terminal's id on.
   function refuseAgent(terminal, only = 'Only the person approves a plan', instead = 'wait for the approval instead') {
-    if (!terminal) return;
-    const mine = chatIdentity({ terminal });
-    const quest = listSwarms(appHome).find((s) => seatIn(s.swarmId, terminal, mine));
-    if (!quest || /\/Herdr\.app\/Contents\/MacOS\/|(^|\/)herdr-app$/.test(String(parentCommand() ?? '').trim())) return;
-    throw new Error(`${only}, in the Quest panel. This terminal (${terminal}) belongs to @${seatIn(quest.swarmId, terminal, mine)} of quest "${quest.swarmId}": ${instead}.`);
+    const pids = parentPids();
+    const callers = [...(terminal ? [[terminal, chatIdentity({ terminal })]] : []),
+      ...readChatRegistry().filter((r) => pids.includes(r.pid) && pidAlive(r.pid)).map((r) => [r.terminal, { chatId: r.chatId, ...(r.sessionFile ? { sessionFile: r.sessionFile } : {}) }])];
+    const seats = callers.length ? listSwarms(appHome).flatMap((s) => callers.map(([at, mine]) => ({ at, id: s.swarmId, name: seatIn(s.swarmId, at, mine) }))) : [];
+    const seat = seats.find((x) => x.name);
+    if (!seat || /\/Herdr\.app\/Contents\/MacOS\/|(^|\/)herdr-app$/.test(String(parentCommand() ?? '').trim())) return;
+    throw new Error(`${only}, in the Quest panel. This terminal (${seat.at}) belongs to @${seat.name} of quest "${seat.id}": ${instead}.`);
   }
 
   // CLI only (not a tool): the person's approval, from the Quest panel. `sha` is the sha256 of the plan text the person is
@@ -2213,7 +2222,8 @@ export function createServer({
       return { swarmId, switched, skipped };
     }
 
-    const liveMap = liveMapFrom(await listHcTerminals());
+    const terminals = await listHcTerminals();
+    const liveMap = liveMapFrom(terminals);
     const hostBin = resolveHostBin();
     const stateDir = chatStateDir();
     let availableProviders = null;
@@ -2290,9 +2300,11 @@ export function createServer({
         await exec(hostBin, ['inspect', '--chat', chatId, '--state-dir', stateDir, '--wait', 'phase=idle', '--timeout', '15'], { timeout: 20000, allowFail: true });
       }
 
+      // During a pause the model changes, and an agent at rest stays at rest.
+      const goesOn = continueNow && !withSwarmLock(appHome, swarmId, () => sq.holdsWake(readRun(appHome, swarmId).pause, agentsNow(swarmId, terminals), { to: wName }));
       const switchPayload = {
         provider: targetProvider,
-        continueNow,
+        continueNow: goesOn,
         ...(args.model ? { model: String(args.model) } : {}),
         ...(m.effort ? { thinking: m.effort } : {}),
       };
@@ -2360,7 +2372,7 @@ export function createServer({
         to: targetProvider,
         model: m.model,
         ...(m.effort ? { effort: runs } : {}),
-        continueNow,
+        continueNow: goesOn,
         checkpointPrepared: Boolean(parsed?.checkpointPrepared),
         seq: post.seq,
       });
@@ -2531,6 +2543,7 @@ export function createServer({
 
   /** Whether a member is at work: its terminal says so, or it has not said yet that it is finished or waits. */
   function isAtWork(m, live, posts) {
+    if (m.pendingPrompt) return false; // it never got its brief
     if (live && !isLiveTerm(live[m.terminal])) return false;
     if (['working', 'blocked', 'starting'].includes(live?.[m.terminal]?.status)) return true;
     return !posts.some((p) => p.from === m.name && p.seq > (m.briefSeq ?? 0) && AT_REST.has(p.kind));
@@ -2543,7 +2556,7 @@ export function createServer({
     const others = Object.entries(readMembers(appHome, id)?.members ?? {}).filter(([name, m]) => m && m.status !== 'killed' && !known.some((a) => a.name === name));
     const posts = others.length ? readPosts(appHome, id) : [];
     const live = terminals.length ? liveMapFrom(terminals) : null;
-    return [...known, ...others.map(([name, m]) => ({ name, quest: null, busy: isAtWork({ ...m, name }, live, posts) }))];
+    return [...known, ...others.map(([name, m]) => ({ name, quest: null, busy: isAtWork({ ...m, name }, live, posts), ...(m.pendingPrompt ? { waits: true } : {}) }))];
   }
 
   /** What the providers this quest uses show of their quota, only the windows that count for its models. */
@@ -2561,7 +2574,7 @@ export function createServer({
     return {
       pause: run.pause,
       approved: !beforeApproval(plan),
-      others: agentsNow(id, terminals).filter((a) => a.quest === null && a.busy && a.name !== except && !run.starting[a.name]).length + starting.filter(([, s]) => s.counts).length,
+      others: agentsNow(id, terminals).filter((a) => a.quest === null && (a.busy || a.waits) && a.name !== except && !run.starting[a.name]).length + starting.filter(([, s]) => s.counts).length,
       starting: starting.filter(([, s]) => !s.confirmed).length,
       memory: { free },
       quota: sq.checkQuota(run.limit, { providers: providersInUse(plan, readMembers(appHome, id)?.members, extra), runs: run.runs, at: now(), pause: run.pause }),
