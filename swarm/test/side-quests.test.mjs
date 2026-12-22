@@ -748,6 +748,16 @@ test('newest content: whoever turns out to have made a change did not check or t
   assert.throws(() => testCase(go(begin(), '1', 'builder', 'b1'), 's1.1', 'pass', { by: 'b1' }), /@b1 built step 1/, 'also when nothing was recorded');
 });
 
+test('newest content: a builder does not check its own file, also when nobody knows who made the change', () => {
+  const built = end(go(begin(), '1', 'builder', 'b1'), '1', 'builder', 'b1');
+  const check = (s, by, file) => () => sq.recordCheck(s, { by, commit: 'c1', repo: REPO, files: [file], behind: [] });
+  const planned = sq.recordChange(built, { by: null, commit: 'c1', repo: REPO, files: ['src/p1/a.js'] });
+  assert.throws(check(planned, 'b1', 'src/p1/a.js'), /@b1 built step 1/);
+  const outside = sq.recordChange(built, { task: '1', by: null, commit: 'c1', repo: REPO, files: ['README.md'] });
+  assert.throws(check(outside, 'b1', 'README.md'), /@b1 built step 1/);
+  assert.equal(check(planned, 'k1', 'src/p1/a.js')().files[0].check.by, 'k1');
+});
+
 test('git: a side quest is not finished or delivered with work that nobody recorded', () => {
   const quests = [{ name: 'A', steps: '1' }, { name: 'B', coordinator: 'b', steps: '2, 3, 4' }];
   const s = testCase(finishStep(begin(STEPS, quests, { kind: 'separate tasks', journey: '' }), '1'), 's1.1', 'pass');

@@ -607,7 +607,8 @@ export function recordCheck(state, { by, commit, repo, files, behind }) {
   const s = open(state);
   const at = needCommit(commit);
   const rows = files.map((file) => rowOf(s, placeIn(s, repo, file)) ?? fail(`${file} is not on the list of changed files.`));
-  mustBeSomebodyElse(rows, by);
+  // Who made a change is not always recorded: the builders of the steps these files belong to do not count either.
+  mustBeSomebodyElse(rows, by, s.tasks.filter((t) => rows.some((f) => f.tasks.includes(t.id) || t.owns.some((o) => within(placeOfFile(s, f), o)))));
   mustBeCurrent(s, rows, at, behind);
   for (const row of rows) row.check = { by, commit: at };
   return s;
