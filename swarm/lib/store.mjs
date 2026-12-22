@@ -3,6 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { approvedPart, putBack } from './approved.mjs';
 import { designsBriefLines } from './designs.mjs';
 
 export const SWARM_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -115,6 +116,7 @@ export function swarmPaths(appHome, swarmId) {
   return {
     dir,
     plan: path.join(dir, 'plan.json'),
+    approved: path.join(dir, 'approved.json'),
     members: path.join(dir, 'members.json'),
     board: path.join(dir, 'board.jsonl'),
     logsDir: path.join(dir, 'logs'),
@@ -234,14 +236,39 @@ function changed(appHome, swarmId) {
   held.get(path.join(swarmBaseDir(appHome), '.locks', swarmId)).changed = true;
 }
 
+/** approved.json, null when there is none or it cannot be read: the next change of the plan writes it anew. */
+function readApproved(file) {
+  try { return readJson(file, null); } catch { return null; }
+}
+
+/** The plan as it is on disk. What was approved and an older session lost is put back first, on disk too. */
 export function readPlan(appHome, swarmId) {
-  return readJson(swarmPaths(appHome, swarmId).plan, null);
+  const p = swarmPaths(appHome, swarmId);
+  const look = () => {
+    const plan = readJson(p.plan, null);
+    return { plan, whole: plan && putBack(plan, readApproved(p.approved), fs.statSync(p.plan, { throwIfNoEntry: false })?.mtimeMs ?? null) };
+  };
+  const { plan, whole } = look();
+  if (!whole) return plan;
+  // Looked at again under the lock: a change writes two files, and this may have been read between them.
+  try {
+    return withSwarmLock(appHome, swarmId, () => {
+      const again = look();
+      if (again.whole) writePlan(appHome, swarmId, again.whole);
+      return again.whole ?? again.plan;
+    });
+  } catch { return whole; }
 }
 
 /** Replaces the whole file: for a new quest only. Change an existing plan with updatePlan. */
 export function writePlan(appHome, swarmId, plan) {
   withSwarmLock(appHome, swarmId, () => {
-    writeJson(swarmPaths(appHome, swarmId).plan, plan);
+    const p = swarmPaths(appHome, swarmId);
+    const approved = approvedPart(plan);
+    // Before plan.json: stopped between the two, the next read finishes the change.
+    if (!approved) fs.rmSync(p.approved, { force: true });
+    else if (JSON.stringify(readApproved(p.approved)) !== JSON.stringify(approved)) writeJson(p.approved, approved);
+    writeJson(p.plan, plan);
     changed(appHome, swarmId);
   });
 }
@@ -312,6 +339,7 @@ function endsMidLine(file) {
   return text !== '' && !text.endsWith('\n');
 }
 
+/** Numbers and saves a post. `text` may be a function of its number, for a post that names itself. */
 export function appendPost(appHome, swarmId, entryInput) {
   const p = swarmPaths(appHome, swarmId);
   return withSwarmLock(appHome, swarmId, () => {
@@ -319,16 +347,20 @@ export function appendPost(appHome, swarmId, entryInput) {
     if (!fs.existsSync(p.dir)) throw new Error(`Unknown swarm_id "${swarmId}": the quest was removed`);
     ensureDir(p.logsDir);
     const lastSeq = readPosts(appHome, swarmId).reduce((max, post) => Math.max(max, Number(post.seq) || 0), 0);
+    const seq = lastSeq + 1;
     const entry = {
-      seq: lastSeq + 1,
+      seq,
       ts: entryInput.ts ?? Date.now(),
       from: entryInput.from,
       to: Array.isArray(entryInput.to) ? entryInput.to : [],
-      text: String(entryInput.text ?? ''),
+      text: String((typeof entryInput.text === 'function' ? entryInput.text(seq) : entryInput.text) ?? ''),
       channel: entryInput.channel || 'general',
       kind: entryInput.kind || 'message',
       ...(entryInput.screenshot ? { screenshot: entryInput.screenshot } : {}),
       ...(entryInput.as_person ? { as_person: true } : {}),
+      ...(entryInput.decision ? { decision: entryInput.decision } : {}),
+      ...(entryInput.verdict ? { verdict: entryInput.verdict } : {}),
+      ...(entryInput.evidence ? { evidence: entryInput.evidence } : {}),
     };
     // A writer that died or ran out of disk mid-line left no newline: start on a new line, or both posts are unreadable.
     fs.appendFileSync(p.board, `${endsMidLine(p.board) ? '\n' : ''}${JSON.stringify(entry)}\n`, { mode: 0o600 });
@@ -628,6 +660,8 @@ export function buildWorkerBrief({
   logPath,
   designs = [],
   questDir = '',
+  verdictRule = '',
+  proofRule = '',
 }) {
   const ownershipRule =
     workspace === 'reviewer' || role === 'reviewer' || role === 'verifier'
@@ -650,6 +684,8 @@ export function buildWorkerBrief({
     `   - Call swarm_read(swarm_id="${swarmId}", reader="${name}") to catch up on board messages.`,
     `   - When done, blocked, or handing off to a teammate (e.g. @verifier or @coordinator), call swarm_post(swarm_id="${swarmId}", from="${name}", text="...") citing TOUCHED files, proof commands run, and any blockers.`,
     `   - Your final post when finished MUST use kind="done" (swarm_post(..., kind="done")): the plan marks your step complete only from that. Use kind="blocked" when you cannot continue.`,
+    ...(verdictRule ? [`   - Your test result: ${verdictRule}.`] : []),
+    ...(proofRule ? [`   - Your proof: ${proofRule}.`] : []),
     '   - @mentions wake targets automatically via hc send (0 tokens while idle); do not sleep/poll in a loop.',
     '4. Never stop or restart shared servers, databases, or simulators you did not start.',
     '5. Side panel: to act on the page the person is looking at, run `herdr-panel take browser|simulator --why "<what you check>"` first (a banner names you; they can take it back); otherwise use your own tab (`herdr-panel open browser --new`). Reviewers and verifiers never use Atelier: read the approved designs in the Plan tab.',

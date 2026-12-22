@@ -233,8 +233,37 @@ if [ "$name" = swarm ]; then
   echo "Installed swarm MCP + CLI: $home/bin/herdr-swarm (Node: $node)"
 
   if [ -z "${HERDR_SKIP_SKILLS:-}" ] && [ "$home" = "$HOME/.config/herdr-app" ] && [ -f "$src/skill/quest/SKILL.md" ]; then
-    mkdir -p "$HOME/.agents/skills/quest"
-    cp "$src/skill/quest/SKILL.md" "$HOME/.agents/skills/quest/SKILL.md"
+    skill="$HOME/.agents/skills/quest"
+    # Whether $skill/$1 is a place of our own: not reached through a link, which could lead to the person's own files.
+    own_place() {
+      p=$1
+      while :; do
+        if [ -L "$skill/$p" ]; then echo "Left $skill/$1 as it is: ${p##*/} is a link."; return 1; fi
+        case $p in */*) p=${p%/*} ;; *) return 0 ;; esac
+      done
+    }
+    if [ -L "$skill" ]; then
+      echo "Left $skill as it is: it is a link to $(readlink "$skill"). The /quest skill was not updated."
+    else
+      mkdir -p "$skill"
+      # .shipped lists the files this installer put here: one that is no longer in the repo goes, the person's own stay.
+      ours=$(cd "$src/skill/quest" && find . -type f ! -name '.*' | sed 's|^\./||' | sort)
+      if [ -f "$skill/.shipped" ] && [ ! -L "$skill/.shipped" ]; then
+        while IFS= read -r f || [ -n "$f" ]; do
+          case "/$f/" in //*|*/../*) continue ;; esac
+          if [ -f "$src/skill/quest/$f" ]; then continue; fi
+          if own_place "$f" && [ -f "$skill/$f" ]; then rm -f "$skill/$f"; fi
+        done < "$skill/.shipped"
+      fi
+      printf '%s\n' "$ours" | while IFS= read -r f; do
+        own_place "$f" || continue
+        if [ -d "$skill/$f" ]; then echo "Left $skill/$f as it is: it is a folder."; continue; fi
+        if [ -e "$skill/$f" ] && ! cmp -s "$src/skill/quest/$f" "$skill/$f"; then echo "Replaced $skill/$f (it differed from this version)."; fi
+        mkdir -p "$(dirname "$skill/$f")"
+        cp -f "$src/skill/quest/$f" "$skill/$f"
+      done
+      if own_place .shipped; then printf '%s\n' "$ours" > "$skill/.shipped"; fi
+    fi
     for target_skills in "$HOME/.claude/skills" "$HOME/.codex/skills"; do
       if [ -d "$target_skills" ] && [ ! -d "$target_skills/quest" -o -L "$target_skills/quest" ]; then
         ln -sfn ../../.agents/skills/quest "$target_skills/quest"
@@ -243,7 +272,7 @@ if [ "$name" = swarm ]; then
       if [ -L "$target_skills/team" ] && [ "$(readlink "$target_skills/team")" = "../../.agents/skills/team" ]; then rm "$target_skills/team"; fi
     done
     rm -rf "$HOME/.agents/skills/team"
-    echo "Installed /quest skill in ~/.agents/skills/quest (and linked for Claude/Codex)"
+    [ -L "$skill" ] || echo "Installed /quest skill in ~/.agents/skills/quest (and linked for Claude/Codex)"
   fi
 fi
 

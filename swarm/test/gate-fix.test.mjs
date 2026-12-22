@@ -14,7 +14,7 @@ import { hideChat, postText, unreadCount } from '../mod/chat-state.js';
 const BIN = path.resolve(import.meta.dirname, '..', 'bin', 'herdr-swarm.mjs');
 const step = (n, name, owner, owns, done, after) =>
   `### Step ${n}: ${name}\n${owner ? `- owner: ${owner}\n` : ''}${owns ? `- owns: ${owns}\n` : ''}${done ? `- done: ${done}\n` : ''}${after ? `- after: ${after}\n` : ''}\n`;
-const GOOD = `# Plan\n\n${step(1, 'core', 'core-dev', 'src/core/', 'tests pass')}${step(2, 'ui', 'ui-dev', 'src/ui/', 'ok')}`;
+const GOOD = `# Plan\n\n${step(1, 'core', 'core-dev', 'src/core/', 'tests pass')}${step(2, 'ui', 'ui-dev', 'src/ui/', 'ok')}\n## Done when\n- \`npm test\` ends with 0 failures\n\n## Agents\n- size: medium\n- core-dev (builder): claude opus high, because it is the riskiest part\n- ui-dev (builder): claude sonnet medium, because it is routine work\n- check (verifier): claude opus high, because it has to find what others missed\n\n## Proof\n- Level: Quick\n- Touches: none\n\n## Eval\n1. It works.\n`;
 
 function setup() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-gatefix-'));
@@ -105,7 +105,7 @@ test('G1: changing plan_file while awaiting approval sends the Council back to d
   assert.equal(s.plan(id).council.state, 'drafting');
   assert.notEqual(s.plan(id).stage, 'council');
   await assert.rejects(s.srv.approve(id), /not awaiting approval/);
-  assert.equal((await s.srv.callTool('swarm_propose', { swarm_id: id })).ok, false);
+  assert.match((await s.srv.callTool('swarm_propose', { swarm_id: id })).failures.join('\n'), /both own/);
 });
 
 test('G1: the plan file edited in place after the proposal is refused at approval', async () => {
@@ -224,7 +224,7 @@ test('approve with the sha of another plan than the proposed one is refused and 
   const s = await proposed();
   const seen = shaOf(s.planFile);
   assert.equal(seen, s.plan(s.id).council.planSha);
-  fs.appendFileSync(s.planFile, step(3, 'late', 'z', 'docs/', 'd'));
+  fs.appendFileSync(s.planFile, step(3, 'late', 'ui-dev', 'docs/', 'd'));
   assert.equal((await s.srv.callTool('swarm_propose', { swarm_id: s.id })).ok, true);
   const before = [s.plan(s.id), s.posts(s.id).length];
   await assert.rejects(s.srv.approve(s.id, { sha: seen }), /changed after you opened it.*Approve again/s);
@@ -270,6 +270,16 @@ test('approve from a terminal that belongs to an agent of any quest is refused; 
   await assert.rejects(shell.approve(u.id, { terminal: 't11' }), /only the person approves/i);
 });
 
+test('a post as the person from an agent\'s terminal is refused; from the app or the person\'s own shell it is not', async () => {
+  const s = await proposed();
+  for (const terminal of ['t1', 't11']) await assert.rejects(s.srv.personPost(s.id, '#3 yes', { terminal }), /only the person posts as the person/i, terminal);
+  assert.equal(s.posts(s.id).some((p) => p.as_person), false);
+  await s.srv.personPost(s.id, 'mine', { terminal: 't77' });
+  const app = createServer({ appHome: s.appHome, exec: async () => ({ code: 0, stdout: '{}', stderr: '' }), watchdogMs: 0, env: {}, parentCommand: () => '/Applications/Herdr.app/Contents/MacOS/Herdr\n' });
+  await app.personPost(s.id, 'from the panel', { terminal: 't11' });
+  assert.equal(s.posts(s.id).filter((p) => p.as_person).length, 2);
+});
+
 test('approve finds an agent that moved to another terminal by its chat', async () => {
   const s = await proposed();
   const chats = path.join(s.appHome, 'data', 'herdr-chat', 'chats');
@@ -304,7 +314,10 @@ test('the approve command: --sha, wrong options and the terminal it runs in', as
 for (const what of ['approve', 'report']) {
   test(`${what}: when its post cannot be saved nothing is, and doing it again sends the post`, async () => {
     const s = await proposed();
-    if (what === 'report') await s.srv.approve(s.id);
+    if (what === 'report') {
+      await s.srv.approve(s.id);
+      await s.srv.callTool('swarm_decide', { swarm_id: s.id, kind: 'stopped', step: 'whole', why: 'this test has no tester', what: 'one' });
+    }
     const act = () => (what === 'approve' ? s.srv.approve(s.id) : s.srv.callTool('swarm_report', { swarm_id: s.id, text: 'built' }));
     const stage = s.plan(s.id).stage;
     const real = fs.appendFileSync;

@@ -10,7 +10,7 @@ import { parseQuestLine } from '../lib/questlog.mjs';
 
 const SWARM_BIN = path.resolve(import.meta.dirname, '..', 'bin', 'herdr-swarm.mjs');
 const step = (n, name, owner, owns, done) => `### Step ${n}: ${name}\n${owner ? `- owner: ${owner}\n` : ''}${owns ? `- owns: ${owns}\n` : ''}${done ? `- done: ${done}\n` : ''}\n`;
-const GOOD = `# Plan\n\n## Goal\nx\n\n${step(1, 'core', 'core-dev', 'src/core/', 'tests pass')}${step(2, 'ui', 'ui-dev', 'src/ui/', 'screenshot ok')}`;
+const GOOD = `# Plan\n\n## Goal\nx\n\n${step(1, 'core', 'core-dev', 'src/core/', 'tests pass')}${step(2, 'ui', 'ui-dev', 'src/ui/', 'screenshot ok')}\n## Done when\n- \`npm test\` ends with 0 failures\n\n## Agents\n- size: medium\n- core-dev (builder): claude opus high, because it is the riskiest part\n- ui-dev (builder): claude sonnet medium, because it is routine work\n- check (verifier): claude opus high, because it has to find what others missed\n\n## Proof\n- Level: Quick\n- Touches: none\n\n## Eval\n1. It works.\n`;
 
 async function setup() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'questlog-gate-'));
@@ -64,6 +64,7 @@ test('plan, spawn, propose with findings, approve, report, person change: each l
   assert.equal(h.rows('propose')[1].ok, true);
   await h.srv.approve(swarmId);
   assert.equal(h.rows('approve')[0].swarmId, swarmId);
+  await h.srv.callTool('swarm_decide', { swarm_id: swarmId, kind: 'stopped', step: 'whole', why: 'this test has no tester', what: 'one' });
   await h.srv.callTool('swarm_report', { swarm_id: swarmId, text: 'done' });
   await h.srv.personPost(swarmId, 'change');
   assert.deepEqual(h.rows('stage').map((r) => `${r.from}>${r.to}`), ['summons>archive', 'archive>council', 'council>forge', 'forge>keep', 'keep>forge']);
