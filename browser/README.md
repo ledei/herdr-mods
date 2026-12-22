@@ -61,8 +61,12 @@ The native view is a separate window over a hole the panel leaves, as in [ios-si
   page while it is open.
 - A window of another app that covers a whole edge strip of the page trims the page; a window over a corner
   or the middle sits above it.
-- The native view has its own cookie store, kept between runs. Sign-ins copied from Chrome land there, and
-  every agent's tab group shares it.
+- The native view has its own cookie store, kept between runs. Sign-ins copied from Chrome land there. Each
+  agent's tab group gets its own cookie jar, kept until the group closes or the helper exits. A new jar starts with
+  a copy of your cookies for every site except `localhost`, `127.0.0.1` and `*.localhost`, so agents keep your
+  other sign-ins, but a localhost login (the same cookie names on every port) is per agent and never touches yours.
+- Click or type in a tab an agent is using (its own, or yours while it drives) and the agent stops in that tab until you
+  press Continue in the line above the toolbar. Scrolling and moving the pointer don't stop it.
 - Docked only: floating windows and panes inside tabs are not supported.
 
 ## How it works

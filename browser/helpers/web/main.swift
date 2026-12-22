@@ -16,6 +16,9 @@ final class HerdrApp: NSApplication {
       if e.type == .keyDown { k.unused() }
       return
     }
+    // Before the page gets it: from here on no agent acts there. Keys are noticed in installKeys, which runs inside super.
+    if [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(e.type), let t = current, e.window === t.web.window, !pickingOn(t),
+       e.window?.contentView?.hitTest(e.locationInWindow)?.isDescendant(of: t.web) == true { stepIn(t) }
     super.sendEvent(e)
   }
 }
@@ -44,7 +47,7 @@ final class OverlayWindow: NSWindow {
   override var canBecomeKey: Bool { true }
   override var canBecomeMain: Bool { false }
   override func sendEvent(_ e: NSEvent) {
-    if e.type == .leftMouseDown || e.type == .rightMouseDown { NSApp.activate(ignoringOtherApps: true) }
+    if e.type == .leftMouseDown || e.type == .rightMouseDown, !testInput { NSApp.activate(ignoringOtherApps: true) }
     super.sendEvent(e)
   }
   override func noResponder(for s: Selector) {} // no beep
@@ -130,6 +133,7 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
     let on = viewport != nil
     web.evaluateJavaScript("window.__herdrSetTouch && window.__herdrSetTouch(\(on ? "true" : "false"))", completionHandler: nil)
   }
+  var looked = ms(Date()) // when an agent last read this page (or was told to): see `pausedReason`
   var pick: (xml: String, summary: String, url: String, at: Date)? // the user's last pick here, until the page changes
   // The url of the document on screen. `web.url` runs ahead of it while a load is pending (the old page stays painted).
   var committedURL: URL?
@@ -144,7 +148,7 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
     self.num = num
     self.group = group
     agent = group.agent
-    web = HerdrWebView(frame: NSRect(origin: .zero, size: stageSize), configuration: group.agent ? agentConfig : config)
+    web = HerdrWebView(frame: NSRect(origin: .zero, size: stageSize), configuration: group.agent ? group.agentConfig! : config)
     super.init()
     web.navigationDelegate = self
     web.uiDelegate = self
@@ -670,8 +674,19 @@ let pickHandler = PickHandler()
 
 // MARK: state
 
-let store: WKWebsiteDataStore = ephemeral ? .nonPersistent() : .default() // sign-ins persist between runs
-func makeConfig(agent: Bool) -> WKWebViewConfiguration {
+let store: WKWebsiteDataStore = ephemeral ? .nonPersistent() : .default() // the user's; sign-ins persist between runs
+// Each agent group gets its own non-persistent store, so a localhost login (same cookie names on every port) is per agent.
+// Non-persistent, not forIdentifier: nothing to clean up, and it is seeded from the user's store each time.
+func isLocalCookie(_ c: HTTPCookie) -> Bool {
+  let d = c.domain.lowercased().drop { $0 == "." }
+  return d == "localhost" || d == "127.0.0.1" || d == "::1" || d.hasSuffix(".localhost")
+}
+func copyOtherCookies(_ cookies: [HTTPCookie], to s: WKWebsiteDataStore, _ done: @escaping () -> Void = {}) {
+  let g = DispatchGroup()
+  for c in cookies where !isLocalCookie(c) { g.enter(); s.httpCookieStore.setCookie(c) { g.leave() } }
+  g.notify(queue: .main, execute: done)
+}
+func makeConfig(agent: Bool, store: WKWebsiteDataStore) -> WKWebViewConfiguration {
   let c = WKWebViewConfiguration()
   c.websiteDataStore = store
   c.preferences.isElementFullscreenEnabled = true
@@ -684,8 +699,7 @@ func makeConfig(agent: Bool) -> WKWebViewConfiguration {
   }
   return c
 }
-let config = makeConfig(agent: false)
-let agentConfig = makeConfig(agent: true)
+let config = makeConfig(agent: false, store: store)
 
 final class Group {
   let id: String // "user", or an agent's "t:<terminal>" | "n:<name>"
@@ -698,9 +712,21 @@ final class Group {
   var inflight = 0
   var running = false
   var queue: [Job] = []
-  init(_ id: String) { self.id = id }
+  let agentConfig: WKWebViewConfiguration? // an agent group's own jar; popups get the opener's configuration, so they share it
+  let store: WKWebsiteDataStore?
+  init(_ id: String) {
+    self.id = id
+    if id == "user" { store = nil; agentConfig = nil; return }
+    let s = WKWebsiteDataStore.nonPersistent()
+    store = s
+    agentConfig = makeConfig(agent: true, store: s)
+    seedJar(s)
+  }
   var agent: Bool { id != "user" }
   var busy: Bool { inflight > 0 || !queue.isEmpty || Date().timeIntervalSince(lastDone) < 20 }
+}
+func seedJar(_ s: WKWebsiteDataStore) { // the person's other sign-ins; localhost ones stay per agent
+  store.httpCookieStore.getAllCookies { copyOtherCookies($0, to: s) }
 }
 var groups: [String: Group] = ["user": Group("user")]
 var shownGroup = "user"
@@ -928,6 +954,7 @@ func activate(_ t: Tab) {
 func closeTab(_ t: Tab) {
   guard let g = t.group, let i = g.tabs.firstIndex(where: { $0 === t }) else { return }
   let pid = webPid(t.web)
+  stepped[pauseKey(t)] = nil // closing the tab ends our own stop there
   g.tabs.remove(at: i)
   tabsById.removeValue(forKey: t.id)
   t.web.stopLoading(); t.web.removeFromSuperview()
@@ -956,9 +983,10 @@ func closeGroup(_ g: Group) {
 func attached(_ g: Group) -> Bool { conns.contains { $0.open && $0.role == "agent" && $0.group == g.id } }
 
 // The agent group to close next (evict_pick): one nobody is attached to and idle for 30 min; else, while more than
-// `keep` agent groups exist, the one idle longest, unattached ones first. Never the user's, the shown one or a busy one.
+// `keep` agent groups exist, the one idle longest, unattached ones first. Never the user's, the shown one, a busy one or
+// one with a paused tab: its agent waits for the person.
 func evictPick(keep: Int) -> Group? {
-  let free = groups.values.filter { $0.agent && $0.id != shownGroup && $0.inflight == 0 && $0.queue.isEmpty }
+  let free = groups.values.filter { $0.agent && $0.id != shownGroup && $0.inflight == 0 && $0.queue.isEmpty && !$0.tabs.contains { pausedNow($0) != nil } }
   func oldest(_ att: Bool) -> Group? { free.filter { attached($0) == att }.min { $0.used < $1.used } }
   if let g = oldest(false), Date().timeIntervalSince(g.used) >= 30 * 60 { return g }
   if groups.values.filter({ $0.agent }).count <= keep { return nil }
@@ -1018,7 +1046,7 @@ func resizeStage(_ w: Double, _ h: Double) {
 
 func groupsEvent() -> [String: Any] {
   let agents = groups.values.filter { $0.agent }.sorted { $0.used > $1.used }
-  return ["ev": "groups", "shown": shownGroup, "view": viewEvent(), "groups": ([groups["user"]!] + agents).map { g -> [String: Any] in
+  return ["ev": "groups", "helper": helperId, "shown": shownGroup, "view": viewEvent(), "groups": ([groups["user"]!] + agents).map { g -> [String: Any] in
     ["id": g.id, "owner": g.agent ? "agent" : "user", "name": g.name ?? NSNull(), "terminal": g.terminal ?? NSNull(), "busy": g.agent && g.busy,
      "tabs": g.tabs.map { ["id": $0.id, "num": $0.num, "title": $0.web.title ?? "", "url": $0.web.url?.absoluteString ?? "", "active": $0 === g.active] }]
   }]
@@ -1330,6 +1358,7 @@ func importCookies(_ c: Conn, _ m: [String: Any]) {
     imported += 1
     group.enter()
     store.httpCookieStore.setCookie(cookie) { group.leave() }
+    for g in groups.values { if let s = g.store { copyOtherCookies([cookie], to: s) } }
   }
   group.notify(queue: .main) { c.send(["ev": "cookies", "imported": imported, "skipped": skipped]); current?.web.reload() }
 }
@@ -1338,6 +1367,8 @@ func panelOp(_ c: Conn, _ m: [String: Any]) {
   guard let op = m["op"] as? String else { return }
   let id = m["id"] as? String
   let target = id.flatMap { tabsById[$0] } ?? current
+  // The mod marks what the person pressed in its toolbar or address bar; a link's or an agent's page has no mark.
+  if m["person"] as? Bool == true, let t = target, ["go", "back", "forward", "reload", "reloadHard"].contains(op) { stepIn(t) }
   switch op {
   case "rect":
     reopened()
@@ -1402,6 +1433,7 @@ func panelOp(_ c: Conn, _ m: [String: Any]) {
     if let t = target, t.group?.id == "user" { t.viewUntil = nil; t.viewHost = nil; sendGroups(force: true) }
   case "viewStart" where ephemeral: // tests only: what a pick does, since a test cannot make a trusted click
     if let t = target, t.group?.id == "user" { startView(t, secs: (m["secs"] as? NSNumber)?.doubleValue ?? viewSecs); sendGroups(force: true) }
+  case "personInput" where ephemeral: personInput(m) // tests only: the person's click or key
   case "quit": closePanel()
   default: break
   }
@@ -1474,18 +1506,20 @@ func installMenu() {
 func installKeys() {
   NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
     let f = e.modifierFlags
-    guard e.window === win, f.contains(.command), !f.contains(.control), !f.contains(.option) else { return e }
+    // The person typed in the page. Not the panel's own shortcuts below (tabs, the address bar): they leave the page alone.
+    func typed() { if let t = current, e.window === t.web.window, !(pickingOn(t) && e.keyCode == 0x35) { stepIn(t) } } // Escape ends a pick
+    guard e.window === win, f.contains(.command), !f.contains(.control), !f.contains(.option) else { typed(); return e }
     let k = e.charactersIgnoringModifiers?.lowercased() ?? ""
     switch k {
-    case "r": if f.contains(.shift) { current?.web.reloadFromOrigin() } else { current?.web.reload() }; return nil
+    case "r": typed(); if f.contains(.shift) { current?.web.reloadFromOrigin() } else { current?.web.reload() }; return nil
     case "m" where f.contains(.shift): toPanels(["ev": "key", "name": "toggledevice"], legacy: true); return nil
-    case "[": current?.web.goBack(); return nil
-    case "]": current?.web.goForward(); return nil
+    case "[": typed(); current?.web.goBack(); return nil
+    case "]": typed(); current?.web.goForward(); return nil
     case "l": toPanels(["ev": "key", "name": "focusurl"], legacy: true); activateHerdr(); return nil
     case "t": toPanels(["ev": "key", "name": "newtab"], legacy: true); activateHerdr(); return nil
     case "w": toPanels(["ev": "key", "name": "closetab"], legacy: true); return nil
     case "1", "2", "3", "4", "5", "6", "7", "8", "9": toPanels(["ev": "key", "name": "selecttab", "n": Int(k) ?? 1], legacy: true); return nil
-    default: return e
+    default: typed(); return e
     }
   }
 }

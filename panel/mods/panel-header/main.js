@@ -79,9 +79,10 @@ export default class PanelHeader extends View {
     try {
       const r = await exec("/bin/ls", ["-1", dir]);
       for (const name of freshAsks(r.stdout.split("\n"), this.seenAsks, this.askStart - PAUSE_GRACE_MS)) {
-        this.seenAsks.add(name);
         try {
-          const req = await this.trusted(JSON.parse((await readTextFile(`${dir}/${name}`)) ?? ""));
+          const text = await readTextFile(`${dir}/${name}`); // a failed read throws: not seen, so the next scan reads it again
+          this.seenAsks.add(name);
+          const req = await this.trusted(JSON.parse(text ?? ""));
           if (req && (PAUSE_OPS.has(req.op) || Number(name.slice(0, 14)) >= this.askStart)) this.queue.push(req);
         } catch (e) { log.error("ask-file", e); }
       }
@@ -163,7 +164,7 @@ export default class PanelHeader extends View {
   ownerOp(req, s) {
     if (PAUSE_OPS.has(req.op)) {
       const name = req.name ?? (req.by ? terminals().find((x) => x.address === req.by)?.program?.name : undefined);
-      const r = applyOp(this.owners, { ...req, name }, { keys: this.keys, now: Date.now() });
+      const r = applyOp(this.owners, { ...req, name }, { keys: this.keys, now: Date.now(), helper: shared("browser.tabs")?.helper });
       if (r.owners !== this.owners) { this.setOwners(follow(r.owners, terminals())); this.logEvents(r.events); }
       return true;
     }

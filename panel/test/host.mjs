@@ -37,7 +37,7 @@ const MODS = {
     export const window = () => ({ visible: true }); export const appHome = () => h.home;
     export const hc = async (args) => { h.hc.push(args); return { code: 0, stdout: "", stderr: "" }; };
     export const watchFolder = () => new Promise(() => {});
-    export const readTextFile = async (f) => (f in h.files ? h.files[f] : null); export const writeTextFile = async (f, t) => { h.files[f] = t; };
+    export const readTextFile = async (f) => { if (h.unreadable?.has(f)) throw new Error("EIO"); return (f in h.files ? h.files[f] : null); }; export const writeTextFile = async (f, t) => { h.files[f] = t; };
     export const exec = async (cmd, args) => ({ code: 0, stderr: "", stdout: cmd === "/bin/ls" ? [...new Set(Object.keys(h.files).filter((f) => f.startsWith(args[1] + "/")).map((f) => f.slice(args[1].length + 1).split("/")[0]))].join("\\n") : "" });`,
 };
 const LIB = new URL("../lib/", import.meta.url);

@@ -43,7 +43,8 @@ Anything this file does not fix is up to the implementer. If an implementer has 
 ```
 herdr-web --herdr-pid <pid> --port-file <path> [--ephemeral]
 ```
-- `--ephemeral` makes every tab use `WKWebsiteDataStore.nonPersistent()`; without it, tabs use `.default()`, as in v1.
+- `--ephemeral` makes the user's tabs use `WKWebsiteDataStore.nonPersistent()`; without it, they use `.default()`, as in v1.
+- Every agent group has its own `nonPersistent()` store (lives until the group closes or the helper exits). When it is created it gets a copy of the user's cookies except `localhost`, `127.0.0.1`, `::1` and `*.localhost`, and a Chrome sign-in import also writes its non-localhost cookies to every live agent store. Popups keep the opener's store.
 - Tests always pass `--ephemeral`.
 
 ### Discovery (Rust, `native.rs`)
@@ -103,6 +104,7 @@ Rules for the agent hello:
 | `rect` `lease` `hide` `theme` `tab` `select` `close` `go` `back` `forward` `reload` `reloadHard` `stop` `pick` | yes | no | no |
 | `show` `quit` (new) | yes | no | no |
 | `viewEnd` `viewStart` (§8) | yes | no | no |
+| `personInput` (§10, tests only) | yes | no | no |
 | `cookies` | yes (today's `send_native` does it) | no | yes |
 | `req` | ignored | yes | no |
 
@@ -289,8 +291,8 @@ How Swift turns a key object into an NSEvent:
 - **Groups.** There are at most 8 agent groups. Before a 9th is created, Swift closes groups following `evict_pick`:
   - first a group that no agent connection is attached to and that has been idle for at least 30 min;
   - else, while there are more than 7 groups, the one idle longest, with unattached groups before attached ones;
-  - never the user group, the shown group, or a group with a request in flight. If every group is protected, the count may go over 8.
-- **Idle.** Once a minute, `tick` also closes any unattached group that has been idle for 30 min.
+  - never the user group, the shown group, a group with a request in flight, or a group with a paused tab (§10). If every group is protected, the count may go over 8.
+- **Idle.** Once a minute, `tick` also closes any unattached group that has been idle for 30 min, except one with a paused tab.
 - **Closing a group.** Its tabs close. Its `select_element` waiters get `this browser was closed`. Panels get a `groups` event.
 - **What counts.** A group's `used` time is set when each request starts and ends. "Attached" means an open agent connection whose hello named that group.
 
@@ -312,7 +314,7 @@ These are Swift-internal rules, but agents depend on them.
 ### `groups` event
 It is sent to v2 panels and, once after hello, to the cookie CLI.
 ```
-{"ev":"groups","shown":"user","view":{"on":false,"until":null},"groups":[
+{"ev":"groups","helper":"9f2c…","shown":"user","view":{"on":false,"until":null},"groups":[
   {"id":"user","owner":"user","name":null,"terminal":null,"busy":false,
    "tabs":[{"id":"t1","num":1,"title":"…","url":"…","active":true}]},
   {"id":"t:w3p2","owner":"agent","name":"claude-code","terminal":"w3p2","busy":true,
@@ -322,6 +324,7 @@ It is sent to v2 panels and, once after hello, to the cookie CLI.
 - `busy` means a request is in flight, or one finished less than 20 s ago.
 - `active` marks the group's own active tab.
 - `view` says whether agents see the shown user tab through a session, and until when (§8).
+- `helper` is a random id of this run of herdr-web (§10).
 - The event is sent:
   - right after hello and after `show`;
   - otherwise when anything in it changes: the groups, a name, `busy`, the tabs, their order, the active tab, a url or title, or `shown`.
@@ -345,7 +348,7 @@ Fields that are new in v2 are marked **new**; everything else is as in v1.
 | `tab` | `id?`, `url`, `group?` **new** (default `"user"`) | Without `id` (**new**): opens a tab in `group` (any group, `"user"` included), and Swift assigns its id `"a<num>"`. An unknown group gets an `error` event `no group <group>`. With an `id` that is unknown: opens that tab in `group`, which is what the v1 user tabs do. With a known `id`: selects it. The tab becomes its group's active tab, and the view swaps if the group is shown. `url` `"about:blank"` loads the themed blank page; for user tabs any other url goes through Swift's `normalize()` (as in v1); agent-group tabs follow the agent-tab policy (§5). |
 | `select` | `id` | Makes it its group's active tab. Never changes `shown`. |
 | `close` | `id` | Closes the tab. If it was the last tab of an agent group, a new blank tab opens in its place. The user group may be left empty. |
-| `go` `back` `forward` `reload` `reloadHard` `stop` `pick` | `id` (falls back to `current`, as in v1) | As in v1, on a tab in any group. `pick` is covered in §6. (v1's `js` op is gone: no panel sent it, and it ran any code in any tab.) |
+| `go` `back` `forward` `reload` `reloadHard` `stop` `pick` | `id` (falls back to `current`, as in v1), `person?` (§10; not on `stop` and `pick`) | As in v1, on a tab in any group. `pick` is covered in §6. (v1's `js` op is gone: no panel sent it, and it ran any code in any tab.) |
 | `rect` `lease` `hide` `theme` | as in v1 | As in v1. `rect` also records the stage size. `hide` makes `win` invisible as described under Hosting, without ordering it out. |
 | `cookies` | `cookies:[CDP-style]` | As in v1. The reply `{"ev":"cookies","imported":n,"skipped":n}` goes to the requester only. Swift then reloads `current`. |
 | `show` **new** | `group` | see above |
@@ -491,3 +494,37 @@ In a quest, an agent may drive the tab the person is looking at: `herdr-panel ta
 - **Cursor.** While a driven request runs, and for 3 s after the last one, the page shows the agent's named cursor: a native view over the WKWebView (pointer in the provider colour, the name beside it), not in the DOM, never hit by clicks, not in snapshots. A click moves it to the point clicked.
 - Clicks scale CSS px by `pageZoom` (a user tab in mobile view is zoomed; agent tabs never are).
 - User tabs keep the user-tab navigation policy (not §5's agent-tab policy) while driven.
+
+## 10. The pause (the person steps in)
+
+When the person clicks or types in a tab an agent uses, every agent is stopped in that tab until the person presses Continue. The rules, the map and the request files are `panel/lib/owners.js`, "the pause"; this section says what herdr-web does. It enforces the pause itself, so it holds for every door (MCP, `call`, a driven tab, an own tab, an explicit `tab`) and for tool servers started before it existed.
+
+**Stepping in.** Swift counts, in the shown tab:
+- a mouse button going down on the page (`HerdrApp.sendEvent`). Not scrolling or moving, not a click while Select is on in that tab, not the area around a mobile-view page, where its frame is dragged;
+- a key going down in the page (`installKeys`, which runs inside `sendEvent`), cmd-R, cmd-[ and cmd-] included. Not the panel's own shortcuts (cmd-L, cmd-T, cmd-W, cmd-1 to 9, cmd-shift-M), nor the Escape that ends a pick;
+- `go`, `back`, `forward`, `reload` or `reloadHard` with `"person": true`: the mod sets it for the person's toolbar, address bar and shortcuts, never for a page opened from a link or for an agent.
+
+An agent's own input never counts: its clicks go to the view directly, and its unused keys stop at `HerdrApp` (§5).
+
+**Which tabs.** An agent's own tab (key `browser-agent:<group>:<tab id>`), when its group has a terminal; and a user tab (key: its id, `browser:<n>`) that the map lists with an agent as driver. In any other tab nothing happens.
+
+**The report.** Swift stops the agent at once in memory and writes one request file `{op: "pause", key, why: "person", at, terminal?, helper?}` in `data/panel/ask/` (`terminal` and `helper` for an own tab only). Another click while the tab is paused reports nothing new.
+
+**Is it paused?** Swift reads `data/panel/owners.json` for each action, so Continue counts from the next action:
+- `paused[key]` is in the map: yes. For an own tab only when its `helper` is this run's id: tab ids start again in the next run. A user tab's pause survives a restart of herdr-web this way.
+- Else Swift's own stop counts, with no time limit, until the map answers it: with `paused[key]`, or with `cleared[key]` at or after it.
+- A missing or broken map changes nothing: the last good one counts.
+
+**No answer yet.** Every 2 s Swift files the report again, with the same `at` in the body and a new time in the file name, and after it the refusals so far; refusals missing from the map when it shows the pause are filed once more. It keeps the last 10 of these files. A header that never answers leaves the agent stopped, with no Continue: closing the tab, or hiding the panel, ends it.
+
+**Refused while paused:** `navigate`, `click`, `type`, `key`, `form_input`, `scroll`, `javascript`, `tabs` with `close` of that tab, `tabs` with `new` or with `select` of another tab while the panel shows that tab (the person would see, and type in, another page), and `select_element` while the panel shows that tab. The answer comes at once and is owners.js `isPaused`'s text. It is checked when a queued request starts, again just before a click by `ref` and before a script runs, and between the keys of a `key` request; that answer says `<i> of <n> keys were pressed, the rest were not.` in place of `Nothing was done.` Everything that reads or waits still works. A script already running is not stopped.
+
+**Refusals** are reported, once per pause and agent and again only as above, as `{op: "refused", key, at, terminal}`, so that Continue wakes the agent.
+
+**After the pause** the first action there is refused once with `The pause on this tab is over, and the page may have changed. Nothing was done: read the page again (browser_read_page) before you act.`, unless the agent read the page since (`ax`, `screenshot` or `get_page_text`).
+
+**Known limits.** Text that arrives with no key going down (dictation, the emoji picker) and going back or forward with a swipe do not pause.
+
+**For panel-header** the mod publishes shared `browser.tabs` `{helper, own}`: the `groups` event's `helper`, and the key of every agent tab in all groups.
+
+**Tests.** `{"op":"personInput","type":"down"|"up"|"move"|"key","x"?,"y"?,"key"?,"mods"?}` sends the app one event as if the person made it, in process, without activating it. `x` and `y` are points from the window's top left; `mods` are §3.2's bits. Swift ignores it unless it runs with `--ephemeral`.
