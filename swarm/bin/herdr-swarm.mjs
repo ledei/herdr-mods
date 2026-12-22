@@ -46,6 +46,7 @@ import {
   writeMembers,
   writePlan,
 } from '../lib/store.mjs';
+import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecision } from '../lib/decisions.mjs';
 import { RULES, newRules } from '../lib/pipeline.mjs';
 import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
 
@@ -53,7 +54,7 @@ const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 // The person's posts are from "user" (as on native boards); agents may not use these senders or kinds.
 const PERSON = 'user';
 const RESERVED_SENDERS = new Set([PERSON, 'person', 'you', 'council']);
-const RESERVED_KINDS = new Set(['approved', 'report']);
+const RESERVED_KINDS = new Set(['approved', 'report', 'decision']);
 // Before approval only read-only roles may start.
 const READ_ROLES = new Set(['researcher', 'reviewer', 'verifier']);
 const sha256 = (text) => createHash('sha256').update(String(text)).digest('hex');
@@ -1315,7 +1316,7 @@ export function createServer({
     const from = stripAt(args.from).toLowerCase();
     if (RESERVED_SENDERS.has(from)) throw new Error(`from "${from}" is reserved: the person posts from the Quest panel and the Council only on approval, never through swarm_post.`);
     const kind = String(args.kind ?? '').trim().toLowerCase(); // " Report" is the kind "report": check and store one spelling
-    if (RESERVED_KINDS.has(kind)) throw new Error(`kind "${kind}" is reserved for the Council's approval and swarm_report.`);
+    if (RESERVED_KINDS.has(kind)) throw new Error(`kind "${kind}" is reserved for the Council's approval, swarm_report and swarm_decide.`);
     return runSwarmPost({ ...args, kind: kind || undefined });
   }
 
@@ -1658,6 +1659,33 @@ export function createServer({
     throw new Error('usage: herdr-swarm design <swarm_id> add|remove ...');
   }
 
+  // The coordinator records a choice it made, a question for the person, their answer, or a step it stopped.
+  function runSwarmDecide(args) {
+    const { id } = loadGatePlan(args.swarm_id);
+    requireCoordinator(id, 'swarm_decide', 'post it to @coordinator on the board instead.');
+    const decision = readDecision(args);
+    const entry = withSwarmLock(appHome, id, () => {
+      if (decision.kind === 'answered') answeredQuestion(decision, readPosts(appHome, id));
+      return postDecision(id, decision);
+    });
+    return { swarmId: id, seq: entry.seq, open: decisionsOf(readPosts(appHome, id)).open.map((q) => q.seq) };
+  }
+
+  const postDecision = (id, decision) => appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: (seq) => decisionText(decision, seq), channel: 'general', kind: 'decision', decision });
+
+  // The report as the person reads it: what needs them, the coordinator's text, then every decision made for them.
+  function reportText(text, posts) {
+    const { needsYou, decided, answered } = decisionBlocks(posts);
+    if (!needsYou.length && !decided.length && !answered.length) return text;
+    const block = (title, lines) => [`## ${title}`, ...lines].join('\n');
+    return [
+      block('Needs you', needsYou.length ? needsYou : ['- Nothing.']),
+      text,
+      ...(answered.length ? [block('You answered', answered)] : []),
+      ...(decided.length ? [block('Decided for you', decided)] : []),
+    ].join('\n\n');
+  }
+
   // The coordinator's report: forge to keep. The quest then pauses for the person.
   function runSwarmReport(args) {
     const { id } = loadGatePlan(args.swarm_id);
@@ -1666,7 +1694,7 @@ export function createServer({
       const stage = stageOf(loadGatePlan(id).plan);
       if (stage !== 'forge') throw new Error(`swarm_report is for a running quest (stage forge); this one is at ${stage}.`);
       // The post first: if it cannot be saved the quest stays in the forge, so it can be reported again.
-      const entry = appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: String(args.text), channel: 'general', kind: 'report' });
+      const entry = appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: reportText(String(args.text), readPosts(appHome, id)), channel: 'general', kind: 'report' });
       questLog.stage(id, { from: 'forge', to: 'keep', by: 'swarm_report' });
       updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'keep', updatedAt: now() }));
       return entry;
@@ -1759,7 +1787,7 @@ export function createServer({
       swarmId,
       latestSeq,
       posts,
-      ...(args.status !== false ? { plan, coordinator: membersData.coordinator, members: membersStatus, stall } : {}),
+      ...(args.status !== false ? { plan, coordinator: membersData.coordinator, members: membersStatus, stall, decisions: decisionsOf(allPosts) } : {}),
     };
   }
 
@@ -2138,6 +2166,24 @@ export function createServer({
       props: { swarm_id: { type: 'string', description: 'Target swarm id.' } },
       required: ['swarm_id'],
       run: (args) => runSwarmPropose(args),
+    },
+    {
+      name: 'swarm_decide',
+      desc: 'Coordinator only: record a choice on the board. kind "made": you chose something yourself (what, why, evidence, undo). "ask": a choice that is the person\'s; the work goes on with the default (what, why, default). "answered": they answered (answers, person_post, what). "stopped": a step that cannot be finished (step, why, what is needed). swarm_report lists them all by itself.',
+      props: {
+        swarm_id: { type: 'string', description: 'Target swarm id.' },
+        kind: { type: 'string', enum: ['made', 'ask', 'answered', 'stopped'], description: 'What is recorded.' },
+        what: { type: 'string', description: 'The choice, the question, what you do now, or what a stopped step needs.' },
+        why: { type: 'string', description: 'Why you chose it, why it is the person\'s, or why the step stopped.' },
+        evidence: { type: 'string', description: 'made: what it rests on (file and line, command, post number).' },
+        undo: { type: 'string', description: 'made: how to undo it.' },
+        default: { type: 'string', description: 'ask: what you do until they answer.' },
+        answers: { type: 'integer', minimum: 1, description: 'answered: the number of the question.' },
+        person_post: { type: 'integer', minimum: 1, description: 'answered: the number of the person\'s post.' },
+        step: { type: 'string', description: 'stopped: the step\'s number, or "whole".' },
+      },
+      required: ['swarm_id', 'kind'],
+      run: (args) => runSwarmDecide(args),
     },
     {
       name: 'swarm_report',

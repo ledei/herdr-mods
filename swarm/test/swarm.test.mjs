@@ -481,7 +481,7 @@ test('MCP lifecycle, worktree safety guard, 0-token watchdog, and nested /swarm 
     const tools = await srv.handleJsonRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
     assert.deepEqual(
       tools.result.tools.map((t) => t.name),
-      ['swarm_models', 'swarm_list', 'swarm_plan', 'swarm_council', 'swarm_propose', 'swarm_report', 'swarm_add', 'swarm_post', 'swarm_read', 'swarm_switch', 'swarm_kill'],
+      ['swarm_models', 'swarm_list', 'swarm_plan', 'swarm_council', 'swarm_propose', 'swarm_decide', 'swarm_report', 'swarm_add', 'swarm_post', 'swarm_read', 'swarm_switch', 'swarm_kill'],
     );
 
     // 1. swarm_plan
@@ -602,7 +602,7 @@ test('herdr-swarm stdio MCP responds cleanly to initialize + tools/list + call',
     assert.equal(r.status, 0, r.stderr);
     const lines = r.stdout.trim().split('\n').map((l) => JSON.parse(l));
     assert.equal(lines.length, 3);
-    assert.equal(lines[1].result.tools.length, 11);
+    assert.equal(lines[1].result.tools.length, 12);
     assert.deepEqual(JSON.parse(lines[2].result.content[0].text), { swarms: [] });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

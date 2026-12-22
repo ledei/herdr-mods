@@ -312,6 +312,7 @@ function endsMidLine(file) {
   return text !== '' && !text.endsWith('\n');
 }
 
+/** Numbers and saves a post. `text` may be a function of its number, for a post that names itself. */
 export function appendPost(appHome, swarmId, entryInput) {
   const p = swarmPaths(appHome, swarmId);
   return withSwarmLock(appHome, swarmId, () => {
@@ -319,16 +320,18 @@ export function appendPost(appHome, swarmId, entryInput) {
     if (!fs.existsSync(p.dir)) throw new Error(`Unknown swarm_id "${swarmId}": the quest was removed`);
     ensureDir(p.logsDir);
     const lastSeq = readPosts(appHome, swarmId).reduce((max, post) => Math.max(max, Number(post.seq) || 0), 0);
+    const seq = lastSeq + 1;
     const entry = {
-      seq: lastSeq + 1,
+      seq,
       ts: entryInput.ts ?? Date.now(),
       from: entryInput.from,
       to: Array.isArray(entryInput.to) ? entryInput.to : [],
-      text: String(entryInput.text ?? ''),
+      text: String((typeof entryInput.text === 'function' ? entryInput.text(seq) : entryInput.text) ?? ''),
       channel: entryInput.channel || 'general',
       kind: entryInput.kind || 'message',
       ...(entryInput.screenshot ? { screenshot: entryInput.screenshot } : {}),
       ...(entryInput.as_person ? { as_person: true } : {}),
+      ...(entryInput.decision ? { decision: entryInput.decision } : {}),
     };
     // A writer that died or ran out of disk mid-line left no newline: start on a new line, or both posts are unreadable.
     fs.appendFileSync(p.board, `${endsMidLine(p.board) ? '\n' : ''}${JSON.stringify(entry)}\n`, { mode: 0o600 });

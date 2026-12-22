@@ -111,3 +111,121 @@ test('rules: a quest made before them stays without, and swarm_plan keeps fields
   await s.replan({ plan_file: '' });
   assert.equal(path.basename(s.plan().planFile), 'plan.md', 'a cleared plan_file does not come back');
 });
+
+// ---- Decisions ----
+
+const MADE = { kind: 'made', what: 'One queue, not two', why: 'two can overtake each other', evidence: 'src/core/queue.mjs:40', undo: 'git revert abc1234' };
+const ASK = { kind: 'ask', what: 'Push the branch?', why: 'it is an outward action', default: 'it stays local' };
+
+test('decisions: one with a part missing is refused by name, and only the coordinator records them', async () => {
+  const s = await setup().start();
+  for (const part of ['what', 'why', 'evidence', 'undo']) await assert.rejects(s.call('swarm_decide', { ...MADE, [part]: ' ' }), new RegExp(part));
+  await assert.rejects(s.call('swarm_decide', { ...ASK, default: undefined }), /default/);
+  await assert.rejects(s.call('swarm_decide', { ...MADE, kind: 'other' }), /made, ask, answered or stopped/);
+  assert.equal(s.posts().length, 0);
+  await s.add('map', { workspace: 'reviewer', role: 'researcher', provider: 'claude' });
+  await assert.rejects(s.post('map', 'x', 'decision'), /reserved/);
+  await assert.rejects(s.make(s.members().map.terminal).callTool('swarm_decide', { swarm_id: s.id, ...MADE }), /coordinator only/);
+  const r = await s.call('swarm_decide', MADE);
+  const post = s.posts().at(-1);
+  assert.equal(post.seq, r.seq);
+  assert.equal(post.kind, 'decision');
+  for (const part of ['what', 'why', 'evidence', 'undo']) assert.ok(post.text.includes(MADE[part]), part);
+});
+
+test('decisions: a question stays open until the person has posted after it', async () => {
+  const s = await setup().start();
+  await s.srv.personPost(s.id, 'hello');
+  const before = s.posts().at(-1).seq;
+  const { seq } = await s.call('swarm_decide', ASK);
+  assert.match(s.posts().at(-1).text, new RegExp(`#${seq}\\b`), 'the post tells the person which number to answer');
+  const answer = (person_post, answers = seq) => s.call('swarm_decide', { kind: 'answered', what: 'pushing', answers, person_post });
+  await assert.rejects(answer(before), /after/);
+  await s.call('swarm_post', { from: 'coordinator', to: [], text: 'yes' });
+  await assert.rejects(answer(s.posts().at(-1).seq), /not a post by the person/);
+  assert.deepEqual((await s.call('swarm_read')).decisions.open.map((d) => d.seq), [seq]);
+  await s.srv.personPost(s.id, 'yes, push it');
+  const yes = s.posts().at(-1).seq;
+  await assert.rejects(answer(yes, before), /no open question/);
+  await answer(yes);
+  assert.deepEqual((await s.call('swarm_read')).decisions.open, []);
+  await assert.rejects(answer(yes), /no open question/);
+});
+
+test('decisions: the report opens with what needs the person and lists every decision with its undo, whatever the coordinator wrote', async () => {
+  const s = await setup().start({ approval: false });
+  const made = [];
+  for (let i = 0; i < 30; i++) made.push((await s.call('swarm_decide', { ...MADE, what: `choice ${i}` })).seq);
+  const { seq } = await s.call('swarm_decide', ASK);
+  for (let i = 0; i < 130; i++) await s.call('swarm_post', { from: 'coordinator', to: [], text: `note ${i}` });
+  await s.call('swarm_report', { text: 'Built the queue.' });
+  const { text } = s.posts().at(-1);
+  assert.ok(text.startsWith('## Needs you'), text.slice(0, 80));
+  assert.match(text, new RegExp(`#${seq} Push the branch\\?.*it stays local`));
+  assert.ok(text.indexOf('Built the queue.') < text.indexOf('## Decided for you'));
+  for (const [i, n] of made.entries()) assert.match(text, new RegExp(`#${n} choice ${i}\\b.*git revert abc1234`));
+});
+
+test('decisions: a report without any is what the coordinator wrote, as before', async () => {
+  const s = await setup().start({ approval: false });
+  await s.call('swarm_report', { text: 'Built X.' });
+  assert.equal(s.posts().at(-1).text, 'Built X.');
+});
+
+// ---- The lock: the check still holds at the write ----
+
+const LIB = path.resolve(import.meta.dirname, '..');
+const child = `
+  import fs from 'node:fs';
+  import path from 'node:path';
+  const store = await import(${JSON.stringify(path.join(LIB, 'lib', 'store.mjs'))});
+  const { createServer } = await import(${JSON.stringify(path.join(LIB, 'bin', 'herdr-swarm.mjs'))});
+  const [appHome, id] = process.argv.slice(1);
+  const exec = async (file, args) => ({ code: file === 'git' ? 128 : 0, stdout: args[0] === 'ls' ? '{"terminals":[]}' : '{}', stderr: '' });
+  const srv = createServer({ appHome, exec, platform: 'linux', watchdogMs: 0, earlyPassMs: [], env: { HOME: appHome, HC_TERMINAL_ID: 't1' } });
+  const call = (tool, args) => srv.callTool(tool, { swarm_id: id, ...args });
+`;
+const run = (s, body) => {
+  const kid = spawn(process.execPath, ['--input-type=module', '-e', `${child}\n${body}\nprocess.exit(0);`, s.appHome, s.id], { stdio: ['ignore', 'pipe', 'pipe'] });
+  kid.err = '';
+  kid.stderr.on('data', (d) => { kid.err += d; });
+  kid.ended = new Promise((resolve) => kid.once('exit', resolve));
+  return kid;
+};
+
+/**
+ * Runs `first` in one process and holds it at its first write to `file`, so between its check and its write; then runs
+ * `second` in another. The first goes on when the second has ended, or after 3 s: with the lock the second waits for it.
+ */
+async function between(s, file, first, second) {
+  const done = path.join(s.tmp, 'second-ended');
+  fs.rmSync(done, { force: true });
+  const hold = `let armed = true;
+    const nap = new Int32Array(new SharedArrayBuffer(4));
+    for (const name of ['renameSync', 'appendFileSync']) {
+      const real = fs[name];
+      fs[name] = function (...a) {
+        if (armed && a.some((x) => typeof x === 'string' && x.endsWith(${JSON.stringify(`/${file}`)}))) {
+          armed = false;
+          fs.writeSync(1, 'held\\n');
+          for (let t = Date.now(); !fs.existsSync(${JSON.stringify(done)}) && Date.now() - t < 3000;) Atomics.wait(nap, 0, 0, 10);
+        }
+        return real.apply(this, a);
+      };
+    }`;
+  const a = run(s, `${hold}\n${first}`);
+  await new Promise((resolve) => { a.stdout.on('data', (d) => String(d).includes('held') && resolve()); a.once('exit', resolve); });
+  const b = run(s, second);
+  const endB = b.ended.then((code) => { fs.writeFileSync(done, ''); return code; });
+  return { ends: await Promise.all([a.ended, endB]), err: a.err + b.err };
+}
+
+test('lock: two answers to one question at once give one answer', async () => {
+  const s = await setup().start();
+  const { seq } = await s.call('swarm_decide', ASK);
+  await s.srv.personPost(s.id, 'yes');
+  const answer = `await call('swarm_decide', { kind: 'answered', what: 'go', answers: ${seq}, person_post: ${seq + 1} });`;
+  const { ends, err } = await between(s, 'board.jsonl', answer, answer);
+  assert.deepEqual(ends.sort(), [0, 1], err);
+  assert.equal(s.posts().filter((p) => p.decision?.kind === 'answered').length, 1);
+});
