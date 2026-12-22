@@ -88,6 +88,7 @@ async function untilUnchanged(once, refusal) {
 }
 const WATCH_MS = 10 * 60_000; // so long nobody has looked after a quest with side quests: another coordinator's process does
 const AT_REST = new Set(['done', 'blocked', 'review']); // after a post of these kinds an agent waits
+const UNDER_WAY = { MERGE_HEAD: 'merge', 'rebase-merge': 'rebase', 'rebase-apply': 'rebase', CHERRY_PICK_HEAD: 'cherry-pick', REVERT_HEAD: 'revert', sequencer: 'cherry-pick or revert' }; // git's own files -> what they mean
 const RUN_FIELDS = { setup: 'setup', cwd: 'cwd', worktree_root: 'worktreeRoot', base: 'base', auto_failover: 'autoFailover' }; // what the engine runs and where: swarm_plan's name -> the plan's
 const RULES_KINDS = new Set(['decision', 'switched']); // only on a quest with these rules: an older one goes on as it did
 // Before approval only read-only roles may start.
@@ -324,7 +325,7 @@ export function createServer({
     return value;
   }
 
-  // Merges a worker's branch into the repo's current branch. A failed merge is aborted, never left half done.
+  // Merges a worker's branch into the repo's current branch. A failed merge is aborted, never left half done. What somebody else has under way there is not touched.
   async function mergeWorker(swarmIdRaw, nameRaw) {
     const swarmId = assertValidSwarmId(swarmIdRaw);
     const name = stripAt(nameRaw);
@@ -333,11 +334,21 @@ export function createServer({
     const land = await workerLanding(m);
     if (land?.dirty) throw new Error(`@${name} has uncommitted changes in its worktree; commit them first`);
     if (land && land.merged) throw new Error(`@${name}'s work is already merged`);
+    const at = async (file) => {
+      const { code, stdout } = await gitIn(m.repoRoot)(['rev-parse', '--git-path', file]);
+      if (code !== 0) throw new Error(`Not merged: git did not say whether something else is under way in ${m.repoRoot}. Try again.`);
+      return path.resolve(m.repoRoot, stdout.trim());
+    };
+    const mergeHead = await at('MERGE_HEAD');
+    for (const [file, what] of Object.entries(UNDER_WAY)) {
+      if (fs.existsSync(await at(file))) throw new Error(`Not merged: a ${what} is already under way in ${m.repoRoot}. Finish or undo that one first; it was left as it is.`);
+    }
     const r = await exec('git', ['-C', m.repoRoot, 'merge', '--no-ff', '--no-edit', m.branch], { timeout: 60000, allowFail: true });
     landingCache.delete(m.worktreePath);
     if (r.code !== 0) {
-      await exec('git', ['-C', m.repoRoot, 'merge', '--abort'], { timeout: 10000, allowFail: true });
-      throw new Error(`Merge of ${m.branch} failed and was undone: ${(r.stderr || r.stdout).trim().split('\n').slice(-2).join(' ')}`);
+      const begun = fs.existsSync(mergeHead); // there was none before, so it is this one
+      if (begun) await exec('git', ['-C', m.repoRoot, 'merge', '--abort'], { timeout: 10000, allowFail: true });
+      throw new Error(`Merge of ${m.branch} failed${begun ? ' and was undone' : ', nothing was changed'}: ${(r.stderr || r.stdout).trim().split('\n').slice(-2).join(' ')}`);
     }
     return { merged: m.branch };
   }
