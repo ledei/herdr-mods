@@ -68,14 +68,28 @@ export async function changedFiles(git, { from, to, owns, cwd, top }) {
 const at = (p) => `${p.verdict.result}${p.verdict.commit ? ` at ${p.verdict.commit.slice(0, 7)}` : ''} by @${p.from} (#${p.seq})`;
 
 /**
- * What the testers say about one step, or the whole quest, without those who built it: { last, against }. `against` is
- * another tester who still says no to the very commit of the last result; that one has to be answered first.
+ * What the testers say about one step, or the whole quest, without those who built it: { last, against, left }. A tester's
+ * latest word on a commit counts, and an INCONCLUSIVE no longer does once anyone passed that commit. `against` is another
+ * tester who said no to the commit of the last result or a newer one; that one has to be answered first. `left` are those
+ * who did and are no longer in the quest: another tester's pass is then enough. `gone(post)` says whether its author is,
+ * `older(a, b)` whether commit a comes before b.
  */
-function resultOf(posts, id, owners) {
-  const all = posts.filter((p) => p.verdict?.step === id && !owners.includes(p.from));
+function resultOf(posts, id, owners, { gone = () => false, older = () => false } = {}) {
+  const said = posts.filter((p) => p.verdict?.step === id && !owners.includes(p.from));
+  const words = said.filter((p, i) => !said.slice(i + 1).some((q) => q.from === p.from && q.verdict.commit === p.verdict.commit));
+  const all = words.filter((p) => p.verdict.result !== 'INCONCLUSIVE' || !words.some((q) => q.verdict.result === 'VERIFIED' && q.verdict.commit === p.verdict.commit));
   const last = all.at(-1);
-  const against = all.findLast((p, i) => p.verdict.commit === last.verdict.commit && p.verdict.result !== 'VERIFIED' && !all.slice(i + 1).some((q) => q.from === p.from));
-  return { last, against };
+  const noes = all.filter((p, i) => p !== last && p.verdict.result === 'NOT VERIFIED' && !all.slice(i + 1).some((q) => q.from === p.from)
+    && (p.verdict.commit === last.verdict.commit || older(last.verdict.commit, p.verdict.commit)));
+  return { last, against: noes.findLast((p) => !gone(p)), left: noes.filter(gone) };
+}
+
+/** Pairs [a, b] of commits where a passed and b failed the same thing, so that somebody has to ask git which came first. */
+export function commitsToOrder(posts) {
+  const results = posts.filter((p) => p.verdict?.commit);
+  return results.filter((p) => p.verdict.result === 'VERIFIED').flatMap((a) => results
+    .filter((b) => b.verdict.result === 'NOT VERIFIED' && b.verdict.step === a.verdict.step && b.verdict.repo === a.verdict.repo && b.verdict.commit !== a.verdict.commit)
+    .map((b) => ({ repo: a.verdict.repo, a: a.verdict.commit, b: b.verdict.commit })));
 }
 
 const buildersOf = (building) => building.flatMap((s) => s.owners);
@@ -91,32 +105,37 @@ export function resultsToCompare(building, posts) {
  * own it, for the code as it is at the end, or a later VERIFIED for the whole quest, or it was stopped with a reason.
  * `final` is the final commit, null without git. `changed(post, step)` gives the changed files (see changedFiles);
  * undefined means that nobody looked yet. `stops` are the "stopped" decisions; `stopped` are those that still hold.
+ * `facts` has what resultOf asks for.
  */
-export function reportResults(building, posts, stops, final, changed) {
+export function reportResults(building, posts, stops, final, changed, facts = {}) {
   const failures = [];
   const lines = [];
   const open = new Set(stops.map((d) => d.step));
   const stopFor = (id, seq) => stops.findLast((d) => (d.step === id || d.step === 'whole') && d.seq > seq);
   const why = ({ last, against }, step) => {
-    if (against || last.verdict.result !== 'VERIFIED') return `${at(against ?? last)}, which is no pass`;
+    if (against) return `${at(against)}, which is no pass. It stays until @${against.from} passes it, a newer commit is passed, or @${against.from} has left the quest and another tester passes it`;
+    if (last.verdict.result !== 'VERIFIED') return `${at(last)}, which is no pass`;
     if (!last.verdict.repo) return final ? `${at(last)}, but git never checked that commit` : null;
     const files = changed(last, step);
     if (files === undefined) throw new Error(`A new test result (#${last.seq}) came in while the report was being made: read it, then report again.`);
     if (files === null) return `${at(last)}, but git cannot compare that commit with the final one`;
     return files.length ? `${at(last)}, but that is older code: ${files.slice(0, 5).join(', ')}${files.length > 5 ? ` and ${files.length - 5} more` : ''} changed since` : null;
   };
-  const whole = resultOf(posts, 'whole', buildersOf(building));
+  const both = ({ left }) => left.map((p) => `. @${p.from} said ${p.verdict.result}${p.verdict.commit ? ` at ${p.verdict.commit.slice(0, 7)}` : ''} (#${p.seq}) and has left the quest`).join('');
+  const whole = resultOf(posts, 'whole', buildersOf(building), facts);
   for (const step of building) {
     const label = `step ${step.id} (${step.name})`;
-    const own = resultOf(posts, step.id, step.owners);
+    const own = resultOf(posts, step.id, step.owners, facts);
     const problem = own.last ? why(own, step) : 'no result by a tester';
-    // One tester of everything covers a step that passed on its own before, and the only step of a small quest.
-    const mayCover = own.last ? !own.against && own.last.verdict.result === 'VERIFIED' && whole.last?.seq > own.last.seq : building.length === 1;
+    // One tester of everything covers a step that passed on its own before, never one that nobody tested or that failed.
+    const mayCover = own.last && !own.against && own.last.verdict.result === 'VERIFIED' && whole.last?.seq > own.last.seq;
     const covered = problem && whole.last && mayCover && !why(whole, step);
     const stop = stopFor(step.id, own.last?.seq ?? 0);
     if (!problem || covered) {
       const by = covered ? whole.last : own.last;
-      lines.push(`- ${label}: ${at(by)}${by.verdict.repo ? '' : ', no commit: this folder has no git'}`);
+      // Never as if the step itself was tested at the later commit.
+      if (covered) lines.push(`- ${label}: ${problem}. The whole quest was tested later, at ${by.verdict.commit?.slice(0, 7) ?? 'no commit'} by @${by.from} (#${by.seq})${both(own)}`);
+      else lines.push(`- ${label}: ${at(by)}${by.verdict.repo ? '' : ', no commit: this folder has no git'}${both(own)}`);
       open.delete(step.id);
     } else if (stop) lines.push(`- ${label}: stopped (#${stop.seq}). ${problem}`);
     else failures.push(`- ${label}: ${problem}`);
@@ -125,9 +144,9 @@ export function reportResults(building, posts, stops, final, changed) {
   else {
     const no = whole.against ?? (whole.last.verdict.result === 'VERIFIED' ? null : whole.last);
     const stop = stopFor('whole', whole.last.seq);
-    const problem = no ? `${at(no)}, which is no pass` : building.map((step) => why(whole, step)).find(Boolean);
+    const problem = no ? why(whole) : building.map((step) => why(whole, step)).find(Boolean);
     if (no && !stop) failures.push(`- whole quest: ${problem}`);
-    else lines.push(`- whole quest: ${problem ?? at(whole.last)}`);
+    else lines.push(`- whole quest: ${problem ?? at(whole.last)}${both(whole)}`);
     if (!problem && !stop) open.delete('whole');
   }
   return { failures, lines, stopped: stops.filter((d, i) => open.has(d.step) && !stops.slice(i + 1).some((later) => later.step === d.step)) };

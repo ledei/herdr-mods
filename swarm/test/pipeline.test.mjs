@@ -769,6 +769,76 @@ test('results: a post that names two steps is refused, never saved for one of th
   }
 });
 
+test('results: INCONCLUSIVE is cleared by any tester on that commit; NOT VERIFIED only by its tester, a newer commit, or another tester once it has left', async () => {
+  const s = setup({ git: true });
+  const { commit } = repo(s);
+  const c1 = commit({ 'src/core/a.js': '1' });
+  const c2 = commit({ 'docs/x.md': '1' });
+  s.write(ONE);
+  await s.approve();
+  for (const n of ['check', 'check-two']) await s.check(n);
+  const report = async () => { await s.call('swarm_report', { text: 'x' }); const { text } = s.posts().at(-1); await s.srv.personPost(s.id, 'go on'); return text; };
+  await s.post('check', `INCONCLUSIVE ${c1} step 1: no device`);
+  await s.post('check-two', `VERIFIED ${c1} step 1`);
+  await s.post('check-two', `VERIFIED ${c2} whole quest`);
+  assert.match(await report(), /step 1 \(core\): VERIFIED .*@check-two/);
+  await s.post('check', `INCONCLUSIVE ${c1} step 1: still no device`);
+  assert.match(await report(), /step 1 \(core\): VERIFIED .*@check-two/, 'also when it comes later');
+  await s.post('check-two', `INCONCLUSIVE ${c1} step 1: I looked at the wrong page`);
+  await assert.rejects(report(), /step 1 \(core\): INCONCLUSIVE/, 'a tester that takes its own result back clears nothing');
+
+  await s.post('check', `NOT VERIFIED ${c2} step 1: it hangs`);
+  await s.post('check-two', `VERIFIED ${c2} step 1`);
+  await assert.rejects(report(), /step 1 \(core\): NOT VERIFIED .*@check /);
+  await s.post('check-two', `VERIFIED ${c1} step 1`);
+  await assert.rejects(report(), /step 1 \(core\): NOT VERIFIED .*@check /, 'an older commit is no answer to it');
+  await s.call('swarm_kill', { name: 'check', force: true });
+  assert.match(await report(), new RegExp(`step 1 \\(core\\): VERIFIED at ${c1}.*@check-two.*@check said NOT VERIFIED at ${c2}.*left the quest`), 'the report shows both');
+  await s.check('check');
+  await s.post('check', `NOT VERIFIED ${c2} step 1: still`);
+  await assert.rejects(report(), /NOT VERIFIED/);
+  const c3 = commit({ 'src/core/a.js': '3' });
+  await s.post('check-two', `VERIFIED ${c3} step 1`);
+  await s.post('check-two', `VERIFIED ${c3} whole quest`);
+  assert.match(await report(), new RegExp(`step 1 \\(core\\): VERIFIED at ${c3}`), 'a newer commit is');
+});
+
+test('results: a VERIFIED of the whole quest never stands in for a step nobody tested or that failed last, also in a quest of one step', async () => {
+  const s = setup({ git: true });
+  const { commit } = repo(s);
+  const c = commit({ 'src/core/a.js': '1', 'src/ui/b.js': '1' });
+  await s.approve();
+  await s.check();
+  await s.post('check', `VERIFIED ${c} step 1`);
+  await s.post('check', `VERIFIED ${c} whole quest`);
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), (e) => /step 2 \(ui\): no result by a tester/.test(e.message) && !/step 1/.test(e.message));
+  await s.post('check', `NOT VERIFIED ${c} step 2: it is blank`);
+  await s.post('check', `VERIFIED ${c} whole quest`);
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /step 2 \(ui\): NOT VERIFIED/);
+  const one = setup();
+  one.write(ONE);
+  await one.approve();
+  await one.check();
+  await one.post('check', 'VERIFIED whole quest');
+  await assert.rejects(one.call('swarm_report', { text: 'x' }), /step 1 \(core\): no result by a tester/);
+});
+
+test('results: when only the whole was tested again, the report says at which commit the step itself was', async () => {
+  const s = setup({ git: true });
+  const { commit } = repo(s);
+  const c1 = commit({ 'src/core/a.js': '1' });
+  s.write(ONE);
+  await s.approve();
+  await s.check();
+  await s.post('check', `VERIFIED ${c1} step 1`);
+  const c2 = commit({ 'src/core/a.js': '2' });
+  await s.post('check', `VERIFIED ${c2} whole quest`);
+  await s.call('swarm_report', { text: 'x' });
+  const line = s.posts().at(-1).text.split('\n').find((l) => l.includes('step 1 (core)'));
+  assert.match(line, new RegExp(`VERIFIED at ${c1} .*src/core/a\\.js changed since\\. The whole quest was tested later, at ${c2} by @check`));
+  assert.doesNotMatch(line, new RegExp(`VERIFIED at ${c2}`));
+});
+
 // ---- The skill ----
 
 test('skill: its plan template passes the check it describes, and it names every rule', async () => {

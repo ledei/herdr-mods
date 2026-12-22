@@ -49,7 +49,7 @@ import {
 import { EFFORTS, isChecker, startAs } from '../lib/agents.mjs';
 import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecision } from '../lib/decisions.mjs';
 import { clock, quotaOf, readUsage, usedUp } from '../lib/quota.mjs';
-import { VERDICT_RULE, changedFiles, parseVerdict, reportResults, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
+import { VERDICT_RULE, changedFiles, commitsToOrder, parseVerdict, reportResults, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
 import { RULES, checkSmallJob, frozenAtApproval, keepFinishLine, newRules, pipelineFailures, stepsToProve } from '../lib/pipeline.mjs';
 import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
 
@@ -1860,12 +1860,22 @@ export function createServer({
       const files = [await since(step.owns), step.addedOwns?.length ? await since(step.addedOwns) : []];
       changed.set(`${post.seq}/${step.id}`, files.includes(null) ? null : [...new Set(files.flat())]);
     }
-    return { sha: end.sha, changed };
+    const older = new Set();
+    for (const { repo, a, b } of commitsToOrder(readPosts(appHome, plan.id))) {
+      if ((await gitIn(repo)(['merge-base', '--is-ancestor', a, b])).code === 0) older.add(`${a} ${b}`);
+    }
+    return { sha: end.sha, changed, older };
+  }
+
+  // Whether the author of a post has left the quest since: stopped, or another agent has its name now.
+  function hasLeft(id) {
+    const { members } = readMembers(appHome, id);
+    return ({ from, seq }) => !members[from] || members[from].status === 'killed' || members[from].briefSeq > seq;
   }
 
   // Throws when a building step has no result that counts for the final code. Steps 6 and later add their own checks here.
-  function testedNow(plan, posts, { sha, changed }) {
-    const { failures, lines, stopped } = reportResults(stepsToProve(plan, readText(plan.planFile)), posts, decisionsOf(posts).stopped, sha, (post, step) => changed.get(`${post.seq}/${step.id}`));
+  function testedNow(plan, posts, { sha, changed, older }) {
+    const { failures, lines, stopped } = reportResults(stepsToProve(plan, readText(plan.planFile)), posts, decisionsOf(posts).stopped, sha, (post, step) => changed.get(`${post.seq}/${step.id}`), { gone: hasLeft(plan.id), older: (a, b) => older.has(`${a} ${b}`) });
     if (failures.length) {
       throw new Error(`Not reported yet: every building step needs a tester's VERIFIED for the code as it is at ${sha ? `the final commit ${sha.slice(0, 7)}` : 'the end'}.\n${failures.join('\n')}\nLet a tester check it again on that commit. Is the final commit not checked out in ${plan.cwd}? Pass it as commit. Does a step stay unfinished? Record it: swarm_decide with kind "stopped", its step, why, and what is needed; the report then opens with it.`);
     }
