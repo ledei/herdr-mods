@@ -41,7 +41,7 @@ Each level also does everything above it in this table. The word in brackets is 
 
 Whoever runs one of these sends it as a proof with that `check`. Two need no name: the runs a tester passes a step with count as `nearby`, and those of a `VERIFIED <commit> whole quest` as `final`.
 
-When the plan's "## Recipe" says that others depend on the work, `challenge` also runs below Strict. It passes only when two agents on two models each gave a proof that counts. How to challenge and answer findings: [recipes.md](recipes.md).
+When the plan's "## Recipe" says that others depend on the work, `challenge` also runs below Strict. It passes only when two challengers on two models each gave a proof that counts; without a recipe, any two who built nothing. How to challenge and answer findings: [recipes.md](recipes.md).
 
 If a check does not fit the work, skip it and say why: `skipped: [{ check, why }]` in `swarm_report`. When no judge answered every point, that needs a reason too: `check: "eval"`. Give the true reason: the person reads each one first, under "Needs you", and it is written down as a decision you made. A check with neither proof nor reason holds the report back.
 

@@ -526,7 +526,7 @@ test('findings: a brief gives a finding a step only when it names one and no oth
   assert.equal(of('Read it', 'step 12'), '12');
   assert.equal(of('Read it', 'the reader'), '2');
   assert.equal(of('Look at step 2', '2'), '2');
-  for (const brief of ['STEP 1 and STEP 2', 'steps 1 and 2', 'steps 1, 2 and 12', 'Steps 1-2', 'step 2 after the format', 'step 2 and all steps before it', 'step 2, then the whole quest', 'STEP 9', 'Read it', '']) assert.equal(of(brief), null, brief);
+  for (const brief of ['STEP 1 and STEP 2', 'steps 1 and 2', 'steps 1, 2 and 12', 'Steps 1-2', 'steps 1 through 12', 'step 1 through 2', 'steps 1 2', 'step 2 after the format', 'step 2 and all steps before it', 'step 2, then the whole quest', 'STEP 9', 'Read it', '']) assert.equal(of(brief), null, brief);
   assert.equal(of('what step 1 left', '2'), null);
   assert.equal(of('Read it', '9'), null);
 });
@@ -710,5 +710,5 @@ test('skill pages: every rule of the quest is still on one of them, however shor
   assert.match(page('side-quests'), /delivered while a finding that holds back the report has no answer names it/);
   // What steps 6 and 7 say about proof, when the work is in more than one repository too.
   const evidence = page('evidence');
-  for (const rule of ['stays up', 'those the steps\' `owns` lie in, and no other', 'changed no files', 'cover each repository', '<commit>, <commit> whole quest', '`check: "eval"`', 'decision you made', 'also runs below Strict', '`output: ""`', 'look at a window', 'opens with them', 'how many of the level', 'only reads tests nothing', 'everything runs again on the final commit', 'only while its worktree\'s branch still has that commit', 'or when the agent whose proof it is has its own folder in that repository', 'Do not move the quest\'s folder with `swarm_plan` after the approval', 'name the repository in the plan and propose it again']) assert.match(evidence, new RegExp(rule), rule);
+  for (const rule of ['stays up', 'those the steps\' `owns` lie in, and no other', 'changed no files', 'cover each repository', '<commit>, <commit> whole quest', '`check: "eval"`', 'decision you made', 'also runs below Strict', '`output: ""`', 'look at a window', 'opens with them', 'how many of the level', 'only reads tests nothing', 'everything runs again on the final commit', 'two challengers on two models', 'only while its worktree\'s branch still has that commit', 'or when the agent whose proof it is has its own folder in that repository', 'Do not move the quest\'s folder with `swarm_plan` after the approval', 'name the repository in the plan and propose it again']) assert.match(evidence, new RegExp(rule), rule);
 });

@@ -191,8 +191,8 @@ export function stepFor(steps, { step, brief } = {}) {
 export function onlyStep(steps, { step, brief } = {}) {
   const words = (text) => ` ${String(text ?? '').toLowerCase().replace(/[^\p{L}\p{N}-]+/gu, ' ').trim()} `;
   const said = words(brief);
-  if (/ (?:all|both|each|every)(?: the)? steps? | whole quest /.test(said)) return null;
-  const numbers = [...String(brief ?? '').matchAll(/\bsteps?\s+(\d+(?:(?:\s*(?:,|&|\+|\/|-|–|to\b|and\b|or\b))+\s*(?:steps?\s+)?\d+)*)/gi)].flatMap((m) => m[1].match(/\d+/g));
+  if (/ (?:all|both|each|every)(?: the)? steps? | steps \d| whole quest /.test(said)) return null;
+  const numbers = [...String(brief ?? '').matchAll(/\bstep\s+(\d+(?:(?:\s*(?:,|&|\+|\/|-|–|to\b|through\b|and\b|or\b))+\s*(?:step\s+)?\d+)*)/gi)].flatMap((m) => m[1].match(/\d+/g));
   const named = steps.filter((s) => words(stepName(s)).trim() && said.includes(words(stepName(s)))).map((s) => s.id);
   const own = step != null && String(step).trim() ? [stepFor(steps, { step })?.id ?? null] : [];
   const [only, ...more] = new Set([...own, ...numbers, ...named]);
