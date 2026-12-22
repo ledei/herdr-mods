@@ -382,3 +382,15 @@ test('models: the quota of Antigravity for other makers counts for every model o
   for (const model of ['claude-fable-5-high', 'codex-large', 'claude-opus-5-5-high', 'gpt-oss-120b']) assert.ok(usedUp(usage, 'agy', model, Date.now()), model);
   for (const model of ['gemini-4-neon-high', null, undefined]) assert.equal(usedUp(usage, 'agy', model, Date.now()), null, String(model));
 });
+
+test('challenge: a challenger hears how to send what it found, signs off with it, and never works in a place to write or gives a test result', async () => {
+  const s = await built(planOf(LINKED, CHALLENGERS));
+  await assert.rejects(s.add('red'), /challenger only reads.*workspace: "reviewer"/);
+  await s.add('red', { workspace: 'reviewer' });
+  const brief = s.sent('red');
+  assert.match(brief, /Your findings: send findings: \[\{ what, security, shown \}\]/);
+  assert.doesNotMatch(brief, /Your test result|test failing before your change/);
+  await s.post('red', 'I read all of it', { findings: [] });
+  assert.equal(s.posts().at(-1).kind, 'done');
+  await assert.rejects(s.post('red', `VERIFIED ${s.git('rev-parse', 'HEAD')} step 1`, { proofs: [s.proof()], touches: ['none'] }), /no tester/);
+});

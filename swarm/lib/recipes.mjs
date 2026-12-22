@@ -165,6 +165,9 @@ export const answerLacks = (text) => [
 
 // ---- Challenge ----
 
+/** How a challenger sends what it found, in the words agents read. */
+export const FINDINGS_RULE = 'send findings: [{ what, security, shown }] with swarm_post, one entry for each thing that is wrong: what it is and where, security: true for a security problem, and in shown the command or steps that make it fail, so try to make it fail. [] says that you found nothing. After the approval also send proofs with check: "challenge". You give no test result'
+
 /**
  * Why several models have to challenge the plan and the finished code; empty when they do not. `level` is proofLevel's
  * answer, so what counts as sensitive is decided there and only there. `recipe` is readRecipe's, null for a plan without
