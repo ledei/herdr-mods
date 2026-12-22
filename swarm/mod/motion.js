@@ -4,12 +4,16 @@
 // (hall.js routeBetween, recomputed every frame from the current layout) and in by the other door.
 // Pure, so it is testable without a GUI. Card positions are art px on the room's own tile grid (16 per tile, drawn from
 // the room's ox, oy: hall.js tileXY); street positions are hall art px.
-import { TILE, findPath, isWalkable, slotOf, routeBetween, pointAlong } from "./hall.js";
+import { TILE, findPath, isWalkable, slotOf, roomOf, roomData, routeBetween, routeLength, pointAlong } from "./hall.js";
 
 // Constants from pixel-agents constants.ts. Walk speed is 48 px/s on 16 px tiles = 3 tiles/s.
 export const WALK_TILES_PER_SEC = 3;
 /** Streets are long: agents hurry along them. */
 export const STREET_PX_PER_SEC = 150;
+/** An errand's walk, one way, takes at most this long: a longer one is walked faster from its first step to its last. */
+export const ERRAND_MAX_SEC = 11.5;
+/** But never faster than this: above it a walking frame is shorter than a 50 ms tick and gets skipped. */
+export const ERRAND_MAX_PACE = 3;
 export const WALK_FRAME_DURATION_SEC = 0.15;
 export const TYPE_FRAME_DURATION_SEC = 0.3;
 /** Frame order inside a direction row of the sheet: walk1-3, type1-2, read1-2, seated. */
@@ -21,6 +25,12 @@ export const STAND_FRAME = 1;
 export const SITTING_OFFSET_PX = 6;
 export const CHAR_ZY_OFFSET = 0.5;
 export const ERRAND_TALK_SEC = 2.6;
+/** A visitor whose receiver is still away waits this long on arrival, then says it anyway, so nobody waits for ever. */
+export const ERRAND_WAIT_SEC = 20;
+/** The most walking one step does, so a long tick (an idle one, before the first step) never makes a jump. */
+export const MAX_WALK_STEP_SEC = 0.1;
+/** Where visitors stand, per the approved board: at the Forge door, at the Keep's sides. [col, row, facing]. */
+const VISIT_SPOTS = { smith: [[3, 7, "u"]], keep: [[4, 5, "r"], [10, 5, "l"], [12, 7, "l"]] };
 
 export { TILE };
 export const tileCenter = (col, row) => ({ x: col * TILE + TILE / 2, y: row * TILE + TILE / 2 });
@@ -48,8 +58,27 @@ function createActor(name, p, walkIn) {
 /** Where the agent is headed: its errand spot while on an errand, else its placement. */
 const goalOf = (a, p) => (a.errand && a.errand.phase !== "back" ? a.errand.spot : p);
 
+/** How many times today's speed this actor walks at: 1, or more on a long errand. */
+const paceOf = (a) => a.errand?.pace || 1;
+
+/** The steps follow the pace, so the feet do not slide. */
 function walkFrame(a) {
-  if (a.frameTimer >= WALK_FRAME_DURATION_SEC) { a.frameTimer -= WALK_FRAME_DURATION_SEC; a.frame = (a.frame + 1) % 4; }
+  const sec = WALK_FRAME_DURATION_SEC / paceOf(a);
+  // One frame a tick at most, and no backlog from standing still: none is skipped.
+  if (a.frameTimer >= sec) { a.frameTimer = Math.min(a.frameTimer - sec, sec); a.frame = (a.frame + 1) % 4; }
+}
+
+/** The pace that gets `a` from where it stands to `g` within ERRAND_MAX_SEC. */
+function errandPace(a, g, layout) {
+  const tiles = (card, from, to) => findPath(card, from.col, from.row, to.col, to.row, to).length;
+  let sec;
+  if (a.card === g.card) sec = tiles(a.card, a, g) / WALK_TILES_PER_SEC;
+  else {
+    const out = slotOf(a.card, "door"), into = slotOf(g.card, "door"), way = routeBetween(layout, a.card, g.card);
+    if (!out || !into || !way) return 1;
+    sec = (tiles(a.card, a, out) + tiles(g.card, into, g)) / WALK_TILES_PER_SEC + routeLength(way) / STREET_PX_PER_SEC;
+  }
+  return Math.min(ERRAND_MAX_PACE, Math.max(1, sec / ERRAND_MAX_SEC));
 }
 
 function snap(a) { const c = tileCenter(a.col, a.row); a.x = c.x; a.y = c.y; }
@@ -61,26 +90,84 @@ function legEnd(a, g) {
   return d ? { col: d.col, row: d.row } : { col: g.col, row: g.row };
 }
 
-function stepAlongPath(a, dt) {
+/**
+ * Walks `dt` seconds along the path: what is left of a tile goes into the next one in the same step, so steps are even.
+ * Stops on the tile where the goal turns out to have moved (`stale`). Returns false while between the same two tiles.
+ */
+function stepAlongPath(a, dt, stale) {
+  a.moveProgress += WALK_TILES_PER_SEC * paceOf(a) * dt;
+  let reached = false;
+  while (a.path.length && a.moveProgress >= 1) {
+    const next = a.path.shift();
+    a.dir = dirBetween(a.col, a.row, next.col, next.row);
+    a.col = next.col; a.row = next.row; a.moveProgress -= 1; reached = true;
+    if (a.path.length && stale()) { a.path = []; }
+  }
+  snap(a);
   const next = a.path[0];
+  if (!next) { a.moveProgress = 0; return reached; }
   a.dir = dirBetween(a.col, a.row, next.col, next.row);
-  a.moveProgress += WALK_TILES_PER_SEC * dt;
-  const from = tileCenter(a.col, a.row), to = tileCenter(next.col, next.row);
-  const t = Math.min(a.moveProgress, 1);
-  a.x = from.x + (to.x - from.x) * t;
-  a.y = from.y + (to.y - from.y) * t;
-  if (a.moveProgress >= 1) {
-    a.col = next.col; a.row = next.row; a.x = to.x; a.y = to.y;
-    a.path.shift(); a.moveProgress = 0;
+  const to = tileCenter(next.col, next.row);
+  a.x += (to.x - a.x) * a.moveProgress;
+  a.y += (to.y - a.y) * a.moveProgress;
+  return reached;
+}
+
+/** Where an actor belongs (its latest placement, kept by stepActors) and whether it is away from there. */
+const seatOf = (a) => a.goal || a;
+const isAway = (a) => Boolean(a.street || a.errand || a.card !== seatOf(a).card || a.col !== seatOf(a).col || a.row !== seatOf(a).row);
+const tileKey = (s) => `${s.card}:${s.col},${s.row}`;
+
+/** A tile from which `a` can talk to `listener` at its place, not taken by another visitor or bystander. */
+function visitSpot(actors, a, listener) {
+  const seat = seatOf(listener);
+  const taken = new Set();
+  for (const x of actors.values()) {
+    if (x === a) continue;
+    if (x.errand) taken.add(tileKey(x.errand.spot)); else taken.add(tileKey(seatOf(x)));
+  }
+  return talkSpot(seat.card, seat, taken) || talkSpot(seat.card, seat);
+}
+
+/**
+ * Points the errand at the next receiver that is in the hall. Those who are not go on `missed`, to be named at the
+ * desk. False when there is none left. The pace is the caller's: a new walk from a standstill, or the same one.
+ */
+function nextStop(actors, a, errand) {
+  while (errand.rest.length) {
+    const name = errand.rest.shift();
+    const l = actors.get(name);
+    if (!l) { errand.missed?.push(name); continue; }
+    const spot = l !== a && seatOf(l).card && visitSpot(actors, a, l);
+    if (!spot) continue;
+    Object.assign(errand, { phase: "go", spot, seat: tileKey(seatOf(l)), listener: name, label: `@${name}`, timer: 0, waited: 0, arrived: false });
     return true;
   }
   return false;
 }
 
-function finishErrand(a, actors) {
-  const l = a.errand?.listener && actors.get(a.errand.listener);
-  if (l) l.faceTarget = null;
-  a.errand = null;
+/** From a standstill: the next walk gets its own pace. */
+const newWalk = (errand) => { errand.pace = 0; errand.arrived = false; };
+/** Nobody left to visit: walk home. */
+const headHome = (errand) => { errand.phase = "back"; errand.listener = null; };
+
+/** How far two hallway routes from the same door run together, in px. */
+function sharedLength(p, q) {
+  let len = 0;
+  for (let i = 1; i < p.length && i < q.length; i++) {
+    const [ax, ay] = p[i - 1], dx = p[i][0] - ax, dy = p[i][1] - ay, ex = q[i][0] - q[i - 1][0], ey = q[i][1] - q[i - 1][1];
+    if (Math.sign(dx) !== Math.sign(ex) || Math.sign(dy) !== Math.sign(ey)) break;
+    len += Math.min(Math.abs(dx) + Math.abs(dy), Math.abs(ex) + Math.abs(ey));
+    if (p[i][0] !== q[i][0] || p[i][1] !== q[i][1]) break;
+  }
+  return len;
+}
+const OPPOSITE = { l: "r", r: "l", u: "d", d: "u" };
+
+/** Puts an actor straight back on its placement: its errand's way there is gone. */
+function goHome(a, p) {
+  a.errand = null; a.street = null; a.path = []; a.card = p.card; a.col = p.col; a.row = p.row; snap(a);
+  a.state = stateFor(p.mode); a.frame = 0; a.dir = p.dir || a.dir;
 }
 
 /** One frame for one actor. `p` is its placement, `layout` the hall layout (for streets). */
@@ -88,16 +175,58 @@ export function updateActor(a, p, dt, layout, actors = new Map()) {
   a.frameTimer += dt;
   if (a.faceTimer > 0) a.faceTimer -= dt;
   if (a.say && (a.say.timer -= dt) <= 0) a.say = null;
+  const e = a.errand;
+  const walk = Math.min(dt, MAX_WALK_STEP_SEC);
+  // A room on the way went away (a quest ended it, or the saved hall replaced it): be at the placement, never freeze.
+  // While the placement's own room is not laid out yet, wait.
+  const gone = (card) => Boolean(card && layout?.cards && !layout.cards[card]);
+  if (!gone(p.card) && (gone(a.card) || gone(a.street?.from) || gone(a.street?.to) || (e && e.phase !== "back" && gone(e.spot.card)))) { goHome(a, p); return; }
+  if (e && e.listener && e.phase === "go") {
+    const l = actors.get(e.listener);
+    if (!l) {
+      // Gone for good: on to the next one, or home. Never on to an empty room.
+      e.missed.push(e.listener);
+      if (e.arrived) newWalk(e);
+      if (!nextStop(actors, a, e)) headHome(e);
+      if (a.street) a.street.turn = goalOf(a, p).card;
+    } else if (tileKey(seatOf(l)) !== e.seat) {
+      // Only moved: go there instead. From a standstill that is a new walk; on the way, the pace stays.
+      const spot = visitSpot(actors, a, l);
+      if (spot) {
+        if (e.arrived) newWalk(e);
+        e.spot = spot; e.seat = tileKey(seatOf(l));
+        if (a.street) a.street.turn = spot.card;
+      }
+    }
+  }
   const g = goalOf(a, p);
+  // Set once, as each walk starts: no change of pace on the way.
+  if (a.errand && a.errand.phase !== "talk" && !a.errand.pace && a.card) a.errand.pace = errandPace(a, g, layout);
 
   if (a.street) {
-    const pts = routeBetween(layout, a.street.from, a.street.to);
+    const way = a.street;
+    let pts = routeBetween(layout, way.from, way.to);
     if (!pts) return; // the room is not laid out yet: wait where they are
     walkFrame(a);
-    a.street.d += STREET_PX_PER_SEC * dt;
-    const pos = pointAlong(pts, a.street.d);
+    const step = STREET_PX_PER_SEC * paceOf(a) * walk;
+    if (way.turn && way.turn !== way.to) {
+      // Heading somewhere else now: back to where the two ways part (all the way, if home is where it came from).
+      const other = way.turn !== way.from && routeBetween(layout, way.from, way.turn);
+      const split = other ? sharedLength(pts, other) : 0;
+      if (way.d > split) {
+        way.d = Math.max(split, way.d - step);
+        const pos = pointAlong(pts, way.d);
+        a.sx = pos.x; a.sy = pos.y; a.dir = OPPOSITE[pos.dir];
+        if (way.d > 0 || other) return;
+      }
+      if (other) { way.to = way.turn; pts = other; }
+      else way.to = way.from; // at its door again
+    }
+    delete way.turn;
+    way.d += step;
+    const pos = pointAlong(pts, way.d);
     a.sx = pos.x; a.sy = pos.y; a.dir = pos.dir;
-    if (!pos.end) return;
+    if (!pos.end && way.to !== way.from) return;
     // In by the door; the next frame walks to the slot.
     const door = slotOf(a.street.to, "door");
     a.card = a.street.to; a.col = door.col; a.row = door.row; snap(a);
@@ -108,13 +237,14 @@ export function updateActor(a, p, dt, layout, actors = new Map()) {
   if (a.state === "walk") {
     walkFrame(a);
     if (a.path.length) {
-      const reached = stepAlongPath(a, dt);
-      if (!reached) return;
       // On every tile: drop the path when the goal moved, the next frame plans a new one.
-      const end = legEnd(a, goalOf(a, p));
-      const last = a.path[a.path.length - 1];
-      if (a.path.length && (last.col !== end.col || last.row !== end.row)) { a.path = []; a.state = "idle"; return; }
-      if (a.path.length) return;
+      let moved = false;
+      const reached = stepAlongPath(a, walk, () => {
+        const end = legEnd(a, goalOf(a, p)), last = a.path[a.path.length - 1];
+        return (moved = last.col !== end.col || last.row !== end.row);
+      });
+      if (!reached || a.path.length) return;
+      if (moved) { a.state = "idle"; return; }
     }
     a.state = "idle"; a.frame = 0; a.frameTimer = 0;
   }
@@ -143,9 +273,21 @@ export function updateActor(a, p, dt, layout, actors = new Map()) {
   }
   // On the goal tile.
   if (a.errand) {
-    if (a.errand.phase === "go") { a.errand.phase = "talk"; a.errand.timer = ERRAND_TALK_SEC; }
-    else if (a.errand.phase === "talk") { a.errand.timer -= dt; if (a.errand.timer <= 0) a.errand.phase = "back"; }
-    else finishErrand(a, actors);
+    const l = a.errand.listener && actors.get(a.errand.listener);
+    if (a.errand.phase === "go") {
+      a.errand.arrived = true;
+      // The receiver is still away: stand at their place and wait for them.
+      if (l && isAway(l) && a.errand.waited < ERRAND_WAIT_SEC) a.errand.waited += dt;
+      else { a.errand.phase = "talk"; a.errand.timer = ERRAND_TALK_SEC; }
+    } else if (a.errand.phase === "talk") {
+      a.errand.timer -= dt;
+      if (a.errand.timer <= 0) { newWalk(a.errand); if (!nextStop(actors, a, a.errand)) headHome(a.errand); }
+    } else {
+      // Home. Whoever left before hearing it is named over the desk.
+      const { missed, text } = a.errand;
+      a.errand = null;
+      if (missed.length) sayAtDesk(actors, a.name, missed, text);
+    }
   }
   const st = a.errand ? "idle" : stateFor(g.mode);
   if (a.state !== st) { a.state = st; a.frame = 0; a.frameTimer = 0; }
@@ -153,47 +295,58 @@ export function updateActor(a, p, dt, layout, actors = new Map()) {
   if (a.state === "type" && a.frameTimer >= TYPE_FRAME_DURATION_SEC) { a.frameTimer -= TYPE_FRAME_DURATION_SEC; a.frame = (a.frame + 1) % 2; }
 }
 
-/** The free tile next to a seat in its card from which to talk to whoever sits there: nearest, in front preferred. */
-export function talkSpot(card, seat) {
+/**
+ * Where to stand to talk to whoever sits at `seat`: the board's spot for this kind of room when it is free, else the
+ * free tile nearest to it (to the seat in rooms the board has none for), in front preferred. Never a blocked tile, the
+ * doorway, or a tile from which the sprite would cover the one at the desk.
+ */
+export function talkSpot(card, seat, taken = null) {
+  // At the Council table the board's standing places are in the room's own slots: the nearest one first.
+  const far = ([c, r]) => Math.abs(c - seat.col) + Math.abs(r - seat.row);
+  const board = roomOf(card) === "council"
+    ? Object.values(roomData(card).slots).filter((s) => s[3] === "stand").sort((a, b) => far(a) - far(b))
+    : VISIT_SPOTS[roomOf(card).split("-")[0]] ?? [];
+  const free = (c, r) => isWalkable(card, c, r) && !taken?.has(`${card}:${c},${r}`);
+  const at = (col, row, dir) => ({ card, col, row, dir: dir || dirBetween(col, row, seat.col, seat.row), mode: "stand" });
+  for (const [c, r, dir] of board) if (free(c, r)) return at(c, r, dir);
+  const door = slotOf(card, "door");
+  const near = board.length ? { col: board[0][0], row: board[0][1] } : seat;
   let best = null;
   for (let r = seat.row - 3; r <= seat.row + 3; r++) {
     for (let c = seat.col - 3; c <= seat.col + 3; c++) {
-      if (!isWalkable(card, c, r)) continue;
-      const d = Math.abs(c - seat.col) + Math.abs(r - seat.row);
-      if (d === 0) continue;
-      const score = d * 10 + (r < seat.row ? 4 : 0) + Math.abs(c - seat.col);
+      if (!free(c, r) || (door && c === door.col && r === door.row) || (c === seat.col && r - seat.row >= -1 && r - seat.row <= 2)) continue;
+      const score = (Math.abs(c - near.col) + Math.abs(r - near.row)) * 10 + (r < seat.row ? 4 : 0) + Math.abs(c - seat.col);
       if (!best || score < best.score) best = { col: c, row: r, score };
     }
   }
-  if (!best) return null;
-  return { card, col: best.col, row: best.row, dir: dirBetween(best.col, best.row, seat.col, seat.row), mode: "stand" };
+  return best && at(best.col, best.row);
 }
 
 /**
- * `from` posted to `to` ("all" for a broadcast): the author walks over (through the streets when the other agent
- * is in another room), says it, and walks back. A broadcast from the coordinator goes to the door of the busiest
- * other room; from anyone else, to the coordinator. Returns true when an errand started.
+ * `from` posted to `to` (a name, a list of names, or "all"): the author walks over (through the hallways when the other
+ * agent is in another room), says it, and walks back. Several receivers are visited in turn on one walk. The walk aims at
+ * the receiver's place, also while they are away from it. A broadcast from the coordinator goes to the door of the
+ * busiest other room; from anyone else, to the coordinator. Returns true when an errand started.
  */
 export function startErrand(actors, from, to, text = "") {
   const a = actors.get(from);
   if (!a || a.errand || a.street || a.say) return false;
-  let listener = null;
-  let spot = null;
-  if (to === "all" && from === "coordinator") {
+  const names = [to].flat();
+  if (names.includes("all") && from === "coordinator") {
     const count = new Map();
     for (const x of actors.values()) if (x !== a && x.card && x.card !== a.card) count.set(x.card, (count.get(x.card) || 0) + 1);
     const card = [...count.entries()].sort((p, q) => q[1] - p[1])[0]?.[0];
     const enter = card && slotOf(card, "enter");
     if (!enter) return false;
-    spot = { card, col: enter.col, row: enter.row, dir: "u", mode: "stand" };
-  } else {
-    listener = actors.get(to === "all" ? "coordinator" : to);
-    if (!listener || listener === a || !listener.card || listener.street) return false;
-    spot = talkSpot(listener.card, listener);
-    if (!spot) return false;
+    const spot = { card, col: enter.col, row: enter.row, dir: "u", mode: "stand" };
+    a.errand = { phase: "go", to: "all", label: "@all", text, spot, pace: 0, timer: 0, waited: 0, listener: null, rest: [], missed: [] };
+    return true;
   }
-  a.errand = { phase: "go", to, label: to === "all" ? "@all" : `@${to}`, text, spot, timer: 0, listener: listener?.name ?? null };
-  if (listener && !listener.errand) listener.faceTarget = { dir: dirBetween(listener.col, listener.row, spot.col, spot.row) };
+  const errand = { to, text, pace: 0, rest: names.includes("all") ? ["coordinator"] : [...names] };
+  if (!nextStop(actors, a, errand)) return false;
+  errand.missed = [];
+  if (names.includes("all")) errand.label = "@all";
+  a.errand = errand;
   return true;
 }
 
@@ -201,14 +354,21 @@ export function startErrand(actors, from, to, text = "") {
 export function sayAtDesk(actors, from, to, text = "") {
   const a = actors.get(from);
   if (!a || a.errand || a.say) return false;
-  a.say = { label: to === "all" ? "@all" : `@${to}`, text, timer: ERRAND_TALK_SEC };
+  a.say = { label: [to].flat().map((name) => `@${name}`).join(" "), text, timer: ERRAND_TALK_SEC };
   return true;
 }
 
-/** Whether an errand from `from` to `to` could start now: the sender is free and the receiver has a room to walk to. */
-export function errandBlocked(actors, from) {
+/**
+ * Whether a message from `from` should wait: the sender is out, talking, or being talked to, or (when `to` is given)
+ * every receiver in the hall is away from its place. A receiver who is not in the hall is no reason to wait.
+ */
+export function errandBlocked(actors, from, to = null) {
   const a = actors.get(from);
-  return !a || Boolean(a.errand || a.street || a.say);
+  if (!a || a.errand || a.street || a.say) return true;
+  if ([...actors.values()].some((x) => x.errand?.phase === "talk" && x.errand.listener === from)) return true;
+  const names = to === null ? [] : [to].flat().map((n) => (n === "all" ? "coordinator" : n));
+  const present = names.filter((n) => n !== from).map((n) => actors.get(n)).filter(Boolean);
+  return present.length > 0 && present.every(isAway);
 }
 
 /** Turn an agent toward the viewer (a click): it faces the camera for a moment unless it is walking. */
@@ -242,11 +402,25 @@ export function stepActors(actors, placements, dt, opts = {}) {
     if (opts.instant && (a.street || a.errand || a.card !== p.card || a.col !== p.col || a.row !== p.row)) {
       a = createActor(name, p, false); actors.set(name, a); changed = true;
     }
+    a.goal = p;
     const before = sig(a);
     updateActor(a, p, dt, opts.layout, actors);
     if (sig(a) !== before) changed = true;
   }
   for (const k of [...actors.keys()]) if (!placements.has(k)) { actors.delete(k); changed = true; }
+  // Whoever is being walked to, or talked to, turns to their visitor; the first one wins.
+  const facing = new Map();
+  for (const x of actors.values()) {
+    const e = x.errand, l = e?.listener && e.phase !== "back" && actors.get(e.listener);
+    if (!l || facing.has(l)) continue;
+    const s = seatOf(l);
+    facing.set(l, { dir: dirBetween(s.col, s.row, e.spot.col, e.spot.row) });
+  }
+  for (const a of actors.values()) {
+    const next = facing.get(a) || null;
+    if (next?.dir !== a.faceTarget?.dir) changed = true;
+    a.faceTarget = next;
+  }
   return changed;
 }
 
