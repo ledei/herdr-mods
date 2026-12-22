@@ -47,7 +47,7 @@ import {
   writePlan,
 } from '../lib/store.mjs';
 import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecision } from '../lib/decisions.mjs';
-import { RULES, newRules } from '../lib/pipeline.mjs';
+import { RULES, frozenAtApproval, keepFinishLine, newRules, pipelineFailures } from '../lib/pipeline.mjs';
 import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
 
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
@@ -913,6 +913,7 @@ export function createServer({
         if (planFile !== (existingPlan.planFile ?? null)) throw refusal('Changing plan_file', 'send your change to @coordinator on the board instead.');
         if (coordTerminalOf(existingMembers) !== (existingMembers?.coordinator?.terminal ?? null)) throw refusal('Changing coordinator_terminal', 'post to @coordinator on the board instead.');
       }
+      if (args.plan_file !== undefined) keepFinishLine(existingPlan ?? {}, planFile ? readText(planFile) ?? '' : '');
       // Fields other tools wrote (rules, finishLine, agents, ...) stay; only what is set below changes.
       const { failover: _f, planFile: _p, approval: _a, coordinator: _c, coordinatorTerminal: _t, ...kept } = existingPlan ?? {};
       const gated = !existingPlan && args.approval !== false;
@@ -1445,6 +1446,8 @@ export function createServer({
     return { delivered, skipped };
   }
 
+  const readText = (file) => { try { return fs.readFileSync(file, 'utf8'); } catch { return null; } };
+
   function loadGatePlan(swarmId) {
     const id = assertValidSwarmId(swarmId);
     const plan = readPlan(appHome, id);
@@ -1576,6 +1579,7 @@ export function createServer({
     const round = plan.council?.round;
     const council = (round?.cites && round.members.length > 1) || Object.keys(disputes).length ? { disputes } : null;
     const check = text ? checkPlanFile(text, { cwd: plan.cwd, platform, council }) : { failures: [], warnings: [] };
+    if (text && newRules(plan)) failures.push(...pipelineFailures(text, { questId: id }));
     failures.push(...check.failures, ...councilFailures(id, plan));
     questLog.propose(id, { ok: !failures.length, failures, warnings: check.warnings, planFile: plan.planFile });
     if (failures.length) return { swarmId: id, ok: false, failures, warnings: check.warnings, stage: stageOf(plan) };
@@ -1619,8 +1623,7 @@ export function createServer({
     }
     const post = (kind, text) => appendPost(appHome, id, { ts: now(), from: 'council', to: ['coordinator'], text: `@coordinator ${text}`, channel: 'system', kind });
     // The person approves what was proposed: a plan file changed or broken since then goes back to drafting.
-    let text = null;
-    try { text = fs.readFileSync(plan.planFile, 'utf8'); } catch {}
+    const text = readText(plan.planFile);
     const changed = text === null || (plan.council.planSha ? sha256(text) !== plan.council.planSha : !checkPlanFile(text, { cwd: plan.cwd, platform }).ok);
     if (changed) {
       const entry = post('system', 'The person pressed Approve, but the plan file changed since swarm_propose: the Council is back to drafting. Check the plan and call swarm_propose again, then wait.');
@@ -1636,7 +1639,7 @@ export function createServer({
       ?? post('approved', 'The person approved the plan. Spawn the writers and verifiers now and run to the report without asking.');
     questLog.approve(id, { by: 'person', proposedAt: plan.council?.proposedAt });
     questLog.stage(id, { from: 'council', to: 'forge', council: 'approved', by: 'swarm_approve' });
-    updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'forge', council: { ...p.council, state: 'approved', approvedAt: now() }, updatedAt: now() }));
+    updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'forge', council: { ...p.council, state: 'approved', approvedAt: now() }, ...(newRules(p) ? frozenAtApproval(text) : {}), updatedAt: now() }));
     return { approved: true, entry };
   }
 
@@ -1665,8 +1668,17 @@ export function createServer({
     requireCoordinator(id, 'swarm_decide', 'post it to @coordinator on the board instead.');
     const decision = readDecision(args);
     const entry = withSwarmLock(appHome, id, () => {
-      if (decision.kind === 'answered') answeredQuestion(decision, readPosts(appHome, id));
-      return postDecision(id, decision);
+      const { plan } = loadGatePlan(id);
+      if (decision.finish_line) {
+        if (!plan.finishLine) throw new Error(newRules(plan) ? 'There is no approved finish line yet: before approval, change "## Done when" in the plan itself.' : 'This quest is older than the finish line rule: ask without finish_line.');
+        decision.was = plan.finishLine.text;
+      }
+      const { question } = decision.kind === 'answered' ? answeredQuestion(decision, readPosts(appHome, id)) : {};
+      const changes = question?.finish_line && decision.approved;
+      if (changes && stageOf(plan) !== 'forge') throw new Error(`The finish line changes only while the quest runs (stage forge); this one is at ${stageOf(plan)}.`);
+      const entry = postDecision(id, decision);
+      if (changes) updatePlan(appHome, id, (p) => Object.assign(p, { finishLine: { text: question.finish_line, changedBy: entry.seq }, updatedAt: now() }));
+      return entry;
     });
     return { swarmId: id, seq: entry.seq, open: decisionsOf(readPosts(appHome, id)).open.map((q) => q.seq) };
   }
@@ -1674,12 +1686,13 @@ export function createServer({
   const postDecision = (id, decision) => appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: (seq) => decisionText(decision, seq), channel: 'general', kind: 'decision', decision });
 
   // The report as the person reads it: what needs them, the coordinator's text, then every decision made for them.
-  function reportText(text, posts) {
+  function reportText(text, plan, posts) {
     const { needsYou, decided, answered } = decisionBlocks(posts);
-    if (!needsYou.length && !decided.length && !answered.length) return text;
+    if (!newRules(plan) && !needsYou.length && !decided.length && !answered.length) return text;
     const block = (title, lines) => [`## ${title}`, ...lines].join('\n');
     return [
       block('Needs you', needsYou.length ? needsYou : ['- Nothing.']),
+      ...(plan.finishLine ? [block('Finish line', [plan.finishLine.text])] : []),
       text,
       ...(answered.length ? [block('You answered', answered)] : []),
       ...(decided.length ? [block('Decided for you', decided)] : []),
@@ -1691,10 +1704,12 @@ export function createServer({
     const { id } = loadGatePlan(args.swarm_id);
     requireCoordinator(id, 'swarm_report', 'post your result on the board for @coordinator instead.');
     const entry = withSwarmLock(appHome, id, () => {
-      const stage = stageOf(loadGatePlan(id).plan);
+      const { plan } = loadGatePlan(id);
+      const stage = stageOf(plan);
       if (stage !== 'forge') throw new Error(`swarm_report is for a running quest (stage forge); this one is at ${stage}.`);
+      keepFinishLine(plan, readText(plan.planFile));
       // The post first: if it cannot be saved the quest stays in the forge, so it can be reported again.
-      const entry = appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: reportText(String(args.text), readPosts(appHome, id)), channel: 'general', kind: 'report' });
+      const entry = appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: reportText(String(args.text), plan, readPosts(appHome, id)), channel: 'general', kind: 'report' });
       questLog.stage(id, { from: 'forge', to: 'keep', by: 'swarm_report' });
       updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'keep', updatedAt: now() }));
       return entry;
@@ -2181,6 +2196,8 @@ export function createServer({
         answers: { type: 'integer', minimum: 1, description: 'answered: the number of the question.' },
         person_post: { type: 'integer', minimum: 1, description: 'answered: the number of the person\'s post.' },
         step: { type: 'string', description: 'stopped: the step\'s number, or "whole".' },
+        finish_line: { type: 'string', description: 'ask, only to change the approved finish line: the whole new "Done when" text.' },
+        approved: { type: 'boolean', description: 'answered, for a question with finish_line: did the person say yes?' },
       },
       required: ['swarm_id', 'kind'],
       run: (args) => runSwarmDecide(args),

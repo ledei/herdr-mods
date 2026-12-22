@@ -1,6 +1,8 @@
 // The record of decisions: board posts of kind "decision" that only swarm_decide writes, each with a `decision` object.
 // The report is built from them, so no choice made for the person can be left out of it.
 
+import { readFinishLine } from './pipeline.mjs';
+
 const NEEDS = {
   made: { what: 'what you chose', why: 'why', evidence: 'what it rests on (file and line, command, post number)', undo: 'how to undo it' },
   ask: { what: 'the question', why: 'why it is the person\'s to answer', default: 'what you do until they answer' },
@@ -16,7 +18,10 @@ export function readDecision(args) {
   if (!needs) throw new Error(`kind "${args.kind}" is not one of made, ask, answered or stopped.`);
   const missing = Object.keys(needs).filter((k) => !flat(args[k]));
   if (missing.length) throw new Error(`Not recorded. A decision of kind "${args.kind}" also needs ${missing.map((k) => `${k} (${needs[k]})`).join(', ')}.`);
-  return { kind: args.kind, ...Object.fromEntries(Object.keys(needs).map((k) => [k, typeof args[k] === 'number' ? args[k] : String(args[k]).trim()])) };
+  // Only a question can carry another finish line, and only its answer says yes or no to it.
+  const extra = args.kind === 'ask' && flat(args.finish_line) ? { finish_line: readFinishLine(args.finish_line) }
+    : args.kind === 'answered' && typeof args.approved === 'boolean' ? { approved: args.approved } : {};
+  return { kind: args.kind, ...extra, ...Object.fromEntries(Object.keys(needs).map((k) => [k, typeof args[k] === 'number' ? args[k] : String(args[k]).trim()])) };
 }
 
 /** All decisions on the board: { made, open, answered, stopped }, each entry { seq, ts, ...decision }. An answered question carries its `question`. */
@@ -34,13 +39,17 @@ export function answeredQuestion(d, posts) {
   const reply = posts.find((p) => p.seq === d.person_post);
   if (!reply?.as_person) throw new Error(`#${d.person_post} is not a post by the person. Only they answer #${question.seq}; until then its default holds: ${question.default}`);
   if (reply.seq < question.seq) throw new Error(`#${reply.seq} was written before #${question.seq} was asked. Wait for an answer that comes after it.`);
+  if (question.finish_line) {
+    if (!new RegExp(`#${question.seq}(?!\\d)`).test(reply.text)) throw new Error(`#${reply.seq} does not name #${question.seq}. A new finish line needs the person's answer to that question: ask them to write #${question.seq} and yes or no.`);
+    if (typeof d.approved !== 'boolean') throw new Error(`Say what the person answered to the new finish line in #${reply.seq}: approved true or false.`);
+  }
   return { question, reply };
 }
 
 /** The board post for a decision; `seq` is the number it gets. */
 export function decisionText(d, seq) {
   if (d.kind === 'made') return `Decided: ${d.what}\nWhy: ${d.why}\nEvidence: ${d.evidence}\nUndo: ${d.undo}`;
-  if (d.kind === 'ask') return `Question for you: ${d.what}\nWhy it is yours: ${d.why}\nUntil you answer: ${d.default}\nThe work goes on around it. To answer, write #${seq} and what you want in the Quest panel.`;
+  if (d.kind === 'ask') return `Question for you: ${d.what}\nWhy it is yours: ${d.why}\n${d.finish_line ? `Finish line you approved:\n${d.was}\nNew finish line:\n${d.finish_line}\n` : ''}Until you answer: ${d.default}\nThe work goes on around it. To answer, write #${seq} and what you want in the Quest panel.`;
   if (d.kind === 'answered') return `You answered #${d.answers} in #${d.person_post}. Now: ${d.what}`;
   return `Stopped ${/^\d+$/.test(d.step) ? `step ${d.step}` : d.step}: ${d.why}\nNeeded: ${d.what}`;
 }
@@ -54,6 +63,10 @@ export function decisionBlocks(posts, { stopped = decisionsOf(posts).stopped } =
       ...stopped.map((d) => `- Stopped: ${/^\d+$/.test(d.step) ? `step ${d.step}` : flat(d.step)} (#${d.seq}). ${flat(d.why)}. Needed: ${flat(d.what)}`),
     ],
     decided: made.map((d) => `- #${d.seq} ${flat(d.what)} Why: ${flat(d.why)}. Evidence: ${flat(d.evidence)}. Undo: ${flat(d.undo)}`),
-    answered: answered.map((d) => `- #${d.answers} ${flat(d.question?.what)} You answered in #${d.person_post}. ${flat(d.what)}`),
+    answered: answered.map(({ question: q, ...d }) => [
+      `- #${d.answers} ${flat(q?.what)}`,
+      ...(q?.finish_line ? [`Finish line ${d.approved ? 'changed' : 'kept'}. Before: ${flat(q.was)} Asked for: ${flat(q.finish_line)}`] : []),
+      `You wrote in #${d.person_post}: "${flat(posts.find((p) => p.seq === d.person_post)?.text)}". ${flat(d.what)}`,
+    ].join(' ')),
   };
 }

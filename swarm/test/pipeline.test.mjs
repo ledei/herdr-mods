@@ -172,6 +172,67 @@ test('decisions: a report without any is what the coordinator wrote, as before',
   assert.equal(s.posts().at(-1).text, 'Built X.');
 });
 
+// ---- The finish line ----
+
+const OTHER = DONE.replace('0 failures', 'at most 3 failures');
+
+test('finish line: a plan without one, or with one no command can prove, is refused with the exact form', async () => {
+  const s = await setup().start();
+  assert.match(await s.failures(PLAN.replace(DONE, '')), /no "## Done when" section.*## Done when\n- `<command>`/s);
+  assert.match(await s.failures(PLAN.replace(DONE, '## Done when\nIt works.\n\n')), /"## Done when" names no command.*`<command>`/s);
+  assert.match(await s.failures(PLAN.replace(DONE, `\`\`\`\n${DONE}\`\`\`\n`)), /no "## Done when" section/, 'one inside a code block is an example');
+  assert.equal(await s.failures(PLAN.replace(DONE, '## Done when\n```sh\nnpm test\n```\n\n')), '');
+});
+
+test('finish line: after approval no plan file, edit or report can carry another one', async () => {
+  const s = await setup().approve();
+  assert.equal(s.plan().finishLine.text, '- `npm test` ends with 0 failures');
+  const other = path.join(s.tmp, 'other.md');
+  fs.writeFileSync(other, PLAN.replace(DONE, OTHER));
+  const refused = (e) => /finish line/.test(e.message) && e.message.includes('ends with 0 failures') && /finish_line/.test(e.message);
+  await assert.rejects(s.replan({ plan_file: other }), refused);
+  await assert.rejects(s.replan({ plan_file: '' }), refused);
+  assert.equal(s.plan().planFile, s.planFile);
+  fs.writeFileSync(other, `${PLAN.replaceAll('\n', '  \r\n')}### Step 3: more\n`);
+  await s.replan({ plan_file: other });
+  s.write(PLAN.replace(DONE, OTHER));
+  await s.replan({ plan_file: s.planFile }).then(() => assert.fail('taken'), (e) => assert.ok(refused(e), e.message));
+  fs.writeFileSync(other, PLAN.replace(DONE, OTHER));
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), refused);
+  assert.equal(s.plan().stage, 'forge');
+});
+
+test('finish line: it changes only when the person names the question, and the report shows both lines and their words', async () => {
+  const s = await setup().approve();
+  const { seq } = await s.call('swarm_decide', { ...ASK, what: 'Allow 3 failures?', finish_line: '- `npm test` ends with at most 3 failures' });
+  assert.match(s.posts().at(-1).text, /ends with 0 failures[^]*at most 3 failures/, 'the question shows the old and the new line');
+  const answer = (args) => s.call('swarm_decide', { kind: 'answered', what: 'using it', answers: seq, person_post: s.posts().findLast((p) => p.as_person).seq, ...args });
+  await s.srv.personPost(s.id, 'nice work');
+  await assert.rejects(answer({ approved: true }), new RegExp(`does not name #${seq}`));
+  await s.srv.personPost(s.id, `#${seq} fine, three is ok`);
+  await assert.rejects(answer(), /approved/);
+  assert.match(s.plan().finishLine.text, /0 failures/);
+  await answer({ approved: true });
+  assert.match(s.plan().finishLine.text, /at most 3/);
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /finish line/, 'the plan file has to say the same');
+  s.write(PLAN.replace(DONE, OTHER));
+  await s.call('swarm_report', { text: 'Built.' });
+  const { text } = s.posts().at(-1);
+  assert.match(text, /^## Needs you\n- Nothing\.\n\n## Finish line\n- `npm test` ends with at most 3 failures/);
+  assert.match(text, /0 failures[^]*fine, three is ok/);
+});
+
+test('finish line: a "no" from the person leaves it, and one can only be asked for once there is one', async () => {
+  const early = await setup().start();
+  await assert.rejects(early.call('swarm_decide', { ...ASK, finish_line: '- `true`' }), /before approval/);
+  const s = await setup().approve();
+  await assert.rejects(s.call('swarm_decide', { ...ASK, finish_line: 'it works' }), /command/);
+  const { seq } = await s.call('swarm_decide', { ...ASK, finish_line: '- `true`' });
+  await s.srv.personPost(s.id, `#${seq} no`);
+  await s.call('swarm_decide', { kind: 'answered', what: 'it stays', answers: seq, person_post: seq + 1, approved: false });
+  assert.match(s.plan().finishLine.text, /0 failures/);
+});
+
 // ---- The lock: the check still holds at the write ----
 
 const LIB = path.resolve(import.meta.dirname, '..');
@@ -228,4 +289,25 @@ test('lock: two answers to one question at once give one answer', async () => {
   const { ends, err } = await between(s, 'board.jsonl', answer, answer);
   assert.deepEqual(ends.sort(), [0, 1], err);
   assert.equal(s.posts().filter((p) => p.decision?.kind === 'answered').length, 1);
+});
+
+test('lock: a plan file with another finish line cannot slip in while the plan is being approved', async () => {
+  const s = await setup().start();
+  await s.call('swarm_propose');
+  const other = path.join(s.tmp, 'other.md');
+  fs.writeFileSync(other, PLAN.replace(DONE, OTHER));
+  const { ends, err } = await between(s, 'plan.json', `await srv.approve(id);`, `await call('swarm_plan', { title: 'Q', plan_file: ${JSON.stringify(other)} });`);
+  assert.deepEqual(ends, [0, 1], err);
+  assert.equal(s.plan().planFile, s.planFile);
+  assert.match(s.plan().finishLine.text, /0 failures/);
+});
+
+test('lock: the finish line a report shows is the one the quest ends with', async () => {
+  const s = await setup().approve();
+  const { seq } = await s.call('swarm_decide', { ...ASK, finish_line: '- `true`' });
+  await s.srv.personPost(s.id, `#${seq} yes`);
+  const answer = `await call('swarm_decide', { kind: 'answered', what: 'go', answers: ${seq}, person_post: ${seq + 1}, approved: true });`;
+  const { ends, err } = await between(s, 'board.jsonl', `await call('swarm_report', { text: 'x' });`, answer);
+  assert.deepEqual(ends, [0, 1], err);
+  assert.ok(s.posts().find((p) => p.kind === 'report').text.includes(s.plan().finishLine.text));
 });
