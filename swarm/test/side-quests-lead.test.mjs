@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { decisionsOf } from '../lib/decisions.mjs';
 import { updateMembers } from '../lib/store.mjs';
 import { GROWN, inShell, running, setup, sqBy, standIns, THREE_STEPS, timed, TWO, until } from './fake/side-run.mjs';
 
@@ -133,16 +134,46 @@ test('add: with nothing else changed the question says nothing about other chang
   }
 });
 
-test('what the person finds opens a side quest with new fix rounds, once for each of their posts, and they see that it did', async () => {
+test('new fix rounds need the person\'s yes to that very question: nothing else they write opens a side quest', async () => {
   const s = await running();
+  const say = async (text) => (await s.srv.personPost(s.id, text, { terminal: 't77' })).seq;
+  const reopen = (args) => s.side('reopen', args, 'housec');
+  const stopped = () => s.lists().quests[0].stopped?.why ?? null;
   await s.side('stop', { why: 'stuck' }, 'housec');
-  await assert.rejects(s.side('reopen', { why: 'try again' }, 'housec'), /needs the person's own/);
-  const { seq } = await s.srv.personPost(s.id, 'the house has no door', { terminal: 't77' });
-  await s.side('reopen', { why: 'no door', person_post: seq }, 'housec');
-  assert.equal(s.lists().quests[0].stopped, null);
-  assert.match(s.posts().at(-1).text, new RegExp(`Decided: "The house" is open again[\\s\\S]*no door[\\s\\S]*#${seq}`));
+  const before = await say('No. Leave it stopped.');
+  await assert.rejects(reopen({ why: 'try again', person_post: before }), /no open question about new fix rounds for "The house"[\s\S]*without person_post/);
+  await assert.rejects(reopen({ why: 'no door', step: '3' }), /Step 3 is not in "The house"/);
+  const { question } = await reopen({ why: 'no door' });
+  assert.match(s.posts().find((p) => p.seq === question).text, new RegExp(`Question for you: .*"The house" again, with new fix rounds[\\s\\S]*no door[\\s\\S]*it stays stopped[\\s\\S]*"#${question} yes" or "#${question} no"`));
+  assert.equal((await reopen({ why: 'no door' })).question, question, 'it is asked once');
+  await assert.rejects(reopen({ person_post: before }), /before #/);
+  for (const text of ['go on', `#${question} what does it cost?`, `#${question + 100} yes`]) await assert.rejects(reopen({ person_post: await say(text) }), new RegExp(`does not answer it[\\s\\S]*"#${question} yes"`), text);
+  assert.equal(stopped(), 'stuck');
+  const yes = await say(`#${question} yes`);
+  await assert.rejects(s.call('swarm_decide', { kind: 'answered', what: 'go on', answers: question, person_post: yes }), /do "reopen" and this person_post/);
+  // Another side quest cannot take that yes.
+  await s.side('stop', { why: 'no key' }, 'trustc');
+  await assert.rejects(s.side('reopen', { why: 'x', person_post: yes }, 'trustc'), /no open question about new fix rounds for "Trust"/);
+  await reopen({ person_post: yes });
+  assert.deepEqual([stopped(), s.lists().quests[0].reopened.why], [null, 'no door']);
+  assert.match(s.posts().at(-1).text, new RegExp(`You answered #${question} in #${yes}\\. Now: "The house" is open again, with new fix rounds`));
+  await s.side('stop', { why: 'stuck again' }, 'housec');
+  await assert.rejects(reopen({ person_post: yes }), /no open question/, 'one yes is for one time');
+});
+
+test('new fix rounds: a no keeps it stopped and closes the question, another reason is another question, and a finished one asks too', async () => {
+  const s = await running();
+  const say = async (text) => (await s.srv.personPost(s.id, text, { terminal: 't77' })).seq;
+  const reopen = (args) => s.side('reopen', args, 'housec');
+  const open = () => decisionsOf(s.posts()).open.map((q) => q.seq);
+  const { question: whole } = await reopen({ why: 'the door sticks', fix: true });
+  assert.match(s.posts().find((p) => p.seq === whole).text, /Until you answer: it stays as it is/);
   await s.side('stop', { why: 'stuck' }, 'housec');
-  await assert.rejects(s.side('reopen', { why: 'again', person_post: seq }, 'housec'), /already used/);
+  const { question } = await reopen({ why: 'no window' });
+  assert.deepEqual(open(), [question], 'the last question stands for the earlier one');
+  await reopen({ person_post: await say(`#${question} no`) });
+  assert.deepEqual([s.lists().quests[0].stopped.why, open()], ['stuck', []]);
+  assert.match(s.posts().at(-1).text, /Now: "The house" stays stopped/);
 });
 
 test('add: the question names the repository when it is another one', async () => {
@@ -156,20 +187,19 @@ test('add: the question names the repository when it is another one', async () =
   assert.ok(s.posts().find((p) => p.seq === question).text.includes(`step 4 (part-4), which changes ${other}/src`));
 });
 
-test('an answer to a question is no finding, and no post counts for two things', async () => {
+test('an answer to one question answers no other, and one post can answer two', async () => {
   const s = await running();
   const say = async (text) => (await s.srv.personPost(s.id, text, { terminal: 't77' })).seq;
   s.write(GROWN);
-  const { question } = await s.side('add');
-  const no = await say(`#${question} no.`);
   await s.side('stop', { why: 'stuck' }, 'housec');
-  const reopen = (person_post) => s.side('reopen', { why: 'x', person_post }, 'housec');
-  await assert.rejects(reopen(no), /only answers a question/);
-  const both = await say(`#${question} no, and the door sticks`);
+  const { question: add } = await s.side('add');
+  const { question: again } = await s.side('reopen', { why: 'the door sticks' }, 'housec');
+  const no = await say(`#${add} no, and the door sticks`);
+  await assert.rejects(s.side('reopen', { person_post: no }, 'housec'), /does not answer it/);
+  const both = await say(`#${add} no. #${again} yes`);
   await s.side('add', { person_post: both });
-  await assert.rejects(reopen(both), /already used/);
-  await reopen(await say('the door sticks'));
-  assert.equal(s.lists().quests[0].stopped, null);
+  await s.side('reopen', { person_post: both }, 'housec');
+  assert.deepEqual([s.lists().quests.length, s.lists().quests[0].stopped], [2, null]);
 });
 
 const snapshot = async (s) => (await s.srv.runStudioSnapshot({ swarm_id: s.id })).selected;
@@ -217,8 +247,9 @@ test('a side quest that stops again is reported with its last reason', async () 
   await report();
   await report();
   assert.equal(stops().length, 1, 'the same stop is told once');
-  const { seq } = await s.srv.personPost(s.id, 'here is the key', { terminal: 't77' });
-  await s.side('reopen', { why: 'there is a key', person_post: seq }, 'trustc');
+  const { question } = await s.side('reopen', { why: 'there is a key' }, 'trustc');
+  const { seq } = await s.srv.personPost(s.id, `#${question} yes, here is the key`, { terminal: 't77' });
+  await s.side('reopen', { person_post: seq }, 'trustc');
   await s.side('stop', { why: 'the key is wrong' }, 'trustc');
   const said = await report();
   assert.match(stops().at(-1), /the key is wrong/, said);

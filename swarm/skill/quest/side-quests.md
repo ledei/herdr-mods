@@ -18,7 +18,7 @@ Every coordinator works with `swarm_side_quest(swarm_id, do=...)`. In a session 
 | `case` | a case you found on the way | `text` |
 | `raise` | a higher level for a step | `step`, `level` |
 | `stop` | it cannot go on | `why` |
-| `reopen` | check it again; with `fix: true` build it again | `why`, `step`; with `fix` also `person_post` |
+| `reopen` | check it again; with `fix: true`, or when it stopped, ask the person for new fix rounds, then open it | `why`, `step`; the second time only `person_post` |
 | `add` | ask the person about what is new in the plan file, then add it | the second time `person_post` |
 
 `quest` is your own when you leave it out. You change only your own; the orchestrator and one-step tasks are the exception. Every answer ends with your next step.
@@ -106,7 +106,7 @@ You run it from start to finish: details, builders, tests, fixes, proof. The per
 5. **The posts record it.** A builder commits its work and ends with `kind: "done"`: its real change goes on the list. A tester ends with its test result, with `proofs`: the files count as checked at that commit, and its `cases` (`[{ id, result, why }]`, ids from `show`) get their result. A pass needs a proof that passed at that commit. Did the side quest change files in more than one repository? Then the tester names a commit of each: `VERIFIED <commit>, <commit> step 2`.
    **Merge before the check:** you merge your builders' branches into the main working tree, one at a time, and never while another coordinator is merging: look at `git status` first. The checker tests what is merged.
    A case you find on the way goes on the list too. The script compares the lists with git before anything finishes. When it names a change that nobody recorded, as after a builder that died, record it and have it checked.
-6. **When a check or a case fails,** the tester says what does not work. The step goes back to a builder by itself, also when the side quest was finished already. Never record a pass to get on. A step is fixed at most twice. After that the side quest stops with the reason: the ones that build on it wait, and the others go on. Only what the person finds or decides gives a step new fixes (`reopen` with `fix: true` and the number of their post).
+6. **When a check or a case fails,** the tester says what does not work. The step goes back to a builder by itself, also when the side quest was finished already. Never record a pass to get on. A step is fixed at most twice. After that the side quest stops with the reason: the ones that build on it wait, and the others go on. Only the person gives new fixes: `reopen` with `fix: true` asks them, also when they told you themselves what is wrong, and their "#N yes" to that question opens it (`person_post`). Any other message is no yes.
 7. **Finish it** when nothing is missing. If one of its files changes or one of its cases fails later, it opens again by itself.
 8. **Then ask for the next step once more.** When another side quest is ready and has no coordinator, or a one-step task is ready, the script tells you to start it. The same when your side quest stopped, or waits for one that has lost its coordinator.
 

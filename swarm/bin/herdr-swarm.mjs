@@ -2075,6 +2075,7 @@ export function createServer({
       }
       const { question, approved } = decision.kind === 'answered' ? answeredQuestion(decision, readPosts(appHome, id)) : {};
       if (question?.adds && approved) throw new Error('They said yes: add it with swarm_side_quest, do "add" and this person_post.');
+      if (question?.reopens && approved) throw new Error('They said yes: open it with swarm_side_quest, do "reopen" and this person_post.');
       if (approved !== undefined) decision.approved = approved;
       const changes = approved === true;
       if (changes && stageOf(plan) !== 'forge') throw new Error(`The finish line changes only while the quest runs (stage forge); this one is at ${stageOf(plan)}.`);
@@ -3762,15 +3763,8 @@ export function createServer({
     } catch (e) { failed(e); }
   }
 
-  /** What the person wrote since the approval, in one of their posts. Each counts once. */
-  function yesOf(id, lists, seq, what) {
-    const posts = readPosts(appHome, id);
-    const post = posts.find((p) => p.seq === Number(seq));
-    if (!post?.as_person || post.seq < (posts.findLast((p) => p.kind === 'approved')?.seq ?? 0)) throw new Error(`${what} needs the person's own word: give the number of their post as person_post. Until then the rest goes on.`);
-    if (!/[\p{L}\p{N}]/u.test(post.text.replace(/#\d+[\s:,.*]{0,5}(yes|no|ja|nej)(?![\p{L}\p{N}])/giu, ''))) throw new Error(`#${post.seq} only answers a question. ${what} needs what they found, in a post of its own.`);
-    if (lists.yes?.includes(post.seq)) throw new Error(`#${post.seq} was already used for something else, and one yes is for one thing. Ask again.`);
-    return [...(lists.yes ?? []), post.seq];
-  }
+  /** The open question about new fix rounds for this side quest. */
+  const reopensOf = (id, quest) => decisionsOf(readPosts(appHome, id)).open.find((q) => q.reopens?.quest === quest.id);
 
   // The coordinators' own tool: the next step from the saved lists, and everything they record there.
   async function runSideQuest(args) {
@@ -3823,14 +3817,25 @@ export function createServer({
       need('quest', 'why');
       answer = await change((s) => ({ lists: sq.stopSideQuest(s, { quest: quest.id, why: String(args.why) }) }));
     } else if (what === 'reopen') {
-      need('quest', 'why');
-      // Only what the person finds or decides gives new fix rounds, or starts again what stopped.
+      need('quest', ...(args.person_post == null ? ['why'] : []));
+      // New fix rounds, and starting again what stopped, take the person's yes to that very question.
       answer = await change((s) => {
-        const fix = args.fix === true || Boolean(s.quests.find((q) => q.id === quest.id).stopped);
-        const yes = fix ? yesOf(id, s, args.person_post, 'A new fix') : s.yes;
-        const lists = { ...sq.reopen(s, { quest: quest.id, why: String(args.why), task: args.step == null ? null : String(args.step), fix }), ...(yes ? { yes } : {}) };
-        // What they wrote is in their own words, so they see what it was taken for.
-        if (fix) postDecision(id, { kind: 'made', what: `"${quest.name}" is open again, with new fix rounds`, why: String(args.why), evidence: `your post #${args.person_post}`, undo: 'swarm_side_quest with do "stop"' }, lead);
+        const { stopped } = s.quests.find((q) => q.id === quest.id);
+        const task = args.step == null ? null : String(args.step);
+        if (args.person_post == null) {
+          const about = { quest: quest.id, why: String(args.why), task };
+          const lists = sq.reopen(s, { ...about, fix: args.fix === true || Boolean(stopped) }); // refuses here what a yes could not open
+          if (args.fix !== true && !stopped) return { lists };
+          const asked = reopensOf(id, quest);
+          if (JSON.stringify(asked?.reopens) === JSON.stringify(about)) return { lists: s, question: asked.seq };
+          return { lists: s, question: postDecision(id, { kind: 'ask', what: `Open "${quest.name}" again, with new fix rounds?`, why: `its fix rounds are limited, and only you give new ones. What would be fixed: ${about.why}`, default: stopped ? 'it stays stopped' : 'it stays as it is', reopens: about }, lead).seq };
+        }
+        const asked = reopensOf(id, quest);
+        if (!asked) throw new Error(`There is no open question about new fix rounds for "${quest.name}". Ask the person first: do "reopen" with why, without person_post.`);
+        const answer = { kind: 'answered', answers: asked.seq, person_post: Number(args.person_post) };
+        answer.approved = answeredQuestion(answer, readPosts(appHome, id)).approved;
+        const lists = answer.approved ? sq.reopen(s, { ...asked.reopens, fix: true }) : s;
+        postDecision(id, { ...answer, what: `"${quest.name}" ${answer.approved ? 'is open again, with new fix rounds' : stopped ? 'stays stopped' : 'stays as it is'}` }, lead);
         return { lists };
       });
     } else if (what === 'add') {
@@ -3843,7 +3848,7 @@ export function createServer({
           answer.approved = answeredQuestion(answer, posts).approved;
           if (!answer.approved) {
             postDecision(id, { ...answer, what: 'it stays out' }, lead);
-            return { lists: { ...s, yes: [...(s.yes ?? []), answer.person_post] }, added: null };
+            return { lists: s, added: null };
           }
           if (facts?.sha !== asked.adds) throw new Error(`The plan file changed after #${asked.seq} was asked, so their yes is not about what it says now. Put it back, or ask again: do "add" without person_post.`);
         }
@@ -3874,7 +3879,7 @@ export function createServer({
         if (Object.keys(agents).length) updatePlan(appHome, id, (p) => { p.agents = { ...p.agents, ...agents }; });
         const additions = [...(s.additions ?? []), { question: asked.seq, post: answer.person_post, at: now(), asked: posts.find((p) => p.seq === asked.seq).text, parts }];
         const roots = lists.repos.map((repo, i) => s.roots[i] ?? facts.roots[facts.quests.repos.indexOf(repo)]);
-        return { lists: { ...lists, roots, additions, yes: [...(s.yes ?? []), answer.person_post] }, added: { quests: news.quests.map((q) => q.id), steps: news.tasks.map((t) => t.id) } };
+        return { lists: { ...lists, roots, additions }, added: { quests: news.quests.map((q) => q.id), steps: news.tasks.map((t) => t.id) } };
       }, () => sideFacts(plan));
     } else throw new Error('do is one of next, finish, deliver, change, case, raise, stop, reopen, add or show.');
     questLog.log('side quest', { swarmId: id, do: what, by: lead, quest: quest?.id ?? null });
@@ -4174,7 +4179,7 @@ export function createServer({
       desc: 'Only for coordinators in a quest with side quests (side-quests.md in the quest skill). do "next" says what to do now, from the saved lists alone.',
       props: {
         swarm_id: { type: 'string', description: 'Target swarm id.' },
-        do: { type: 'string', enum: ['next', 'finish', 'deliver', 'change', 'case', 'raise', 'stop', 'reopen', 'add', 'show'], description: 'next: your next step. finish: lock a side quest, refused with everything that is missing. deliver: give the person the report of a finished separate task (text). change: record changed files; without files, all that git knows and the lists do not. case: a new case (text). raise: a higher level for a step. stop: it cannot go on (why). reopen: check it again, or with fix build it again. add: what the plan file has new: the first call asks the person, the second, with person_post, adds it. show: the lists.' },
+        do: { type: 'string', enum: ['next', 'finish', 'deliver', 'change', 'case', 'raise', 'stop', 'reopen', 'add', 'show'], description: 'next: your next step. finish: lock a side quest, refused with everything that is missing. deliver: give the person the report of a finished separate task (text). change: record changed files; without files, all that git knows and the lists do not. case: a new case (text). raise: a higher level for a step. stop: it cannot go on (why). reopen: check it again, or with fix build it again: that asks the person first, and a second call with person_post opens it. add: what the plan file has new: the first call asks the person, the second, with person_post, adds it. show: the lists.' },
         quest: { type: 'string', description: 'The side quest, by id (s1) or name. Default: your own.' },
         step: { type: 'string', description: 'The step\'s number.' },
         text: { type: 'string', description: 'For case: what has to work. For deliver: the proof and the report.' },
@@ -4183,8 +4188,8 @@ export function createServer({
         files: { type: 'array', items: { type: 'string' }, description: 'For change: paths as git lists them.' },
         repo: { type: 'string', description: 'For change with files: a folder in their repository. Default: the quest\'s own.' },
         commit: { type: 'string', description: 'For change with files: the commit they changed in. Default: the newest.' },
-        fix: { type: 'boolean', description: 'For reopen: build it again, with new fix rounds. Needs person_post.' },
-        person_post: { type: 'integer', description: 'The number of the person\'s own post: for reopen what they found, for add their "#N yes" or "#N no". A post counts once.' },
+        fix: { type: 'boolean', description: 'For reopen: build it again, with new fix rounds, when the person says yes. What stopped always needs that.' },
+        person_post: { type: 'integer', description: 'The number of the person\'s own post: for add and reopen, their "#N yes" or "#N no" to the question that was asked.' },
       },
       required: ['swarm_id', 'do'],
       run: (args) => runSideQuest(args),
