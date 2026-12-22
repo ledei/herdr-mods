@@ -49,7 +49,7 @@ import {
 import { EFFORTS, isChecker, startAs } from '../lib/agents.mjs';
 import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecision } from '../lib/decisions.mjs';
 import { clock, quotaOf, readUsage, usedUp } from '../lib/quota.mjs';
-import { VERDICT_RULE, changedFiles, commitsToOrder, parseVerdict, reportResults, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
+import { VERDICT_RULE, changedFiles, commitsToOrder, notInHead, ownedByNobody, parseVerdict, reportResults, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
 import { RULES, checkSmallJob, frozenAtApproval, keepFinishLine, newRules, pipelineFailures, stepsToProve } from '../lib/pipeline.mjs';
 import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
 
@@ -1815,9 +1815,10 @@ export function createServer({
   function reportText(text, plan, posts, tested) {
     const { needsYou, decided, answered } = decisionBlocks(posts, { switches: newRules(plan), ...(tested ? { stopped: tested.stopped } : {}) });
     if (!newRules(plan) && !needsYou.length && !decided.length && !answered.length) return text;
+    const needs = [...needsYou, ...(tested?.needs ?? [])];
     const block = (title, lines) => [`## ${title}`, ...lines].join('\n');
     return [
-      block('Needs you', needsYou.length ? needsYou : ['- Nothing.']),
+      block('Needs you', needs.length ? needs : ['- Nothing.']),
       ...(plan.finishLine ? [block('Finish line', [plan.finishLine.text])] : []),
       ...(tested ? [block('Tested', tested.lines)] : []),
       text,
@@ -1850,7 +1851,10 @@ export function createServer({
     const real = (dir) => { try { return fs.realpathSync(dir); } catch { return dir; } };
     const ends = new Map([[end.repo, end.sha]]);
     const changed = new Map();
-    for (const { post, step } of resultsToCompare(stepsToProve(plan, readText(plan.planFile)), readPosts(appHome, plan.id))) {
+    const loose = new Map();
+    const building = stepsToProve(plan, readText(plan.planFile));
+    const cwd = real(plan.cwd || process.cwd());
+    for (const { post, step } of resultsToCompare(building, readPosts(appHome, plan.id))) {
       const { repo, commit } = post.verdict;
       if (!repo) continue;
       const git = gitIn(repo);
@@ -1859,12 +1863,17 @@ export function createServer({
       // Apart, so an added path cannot switch off the whole-repository comparison of the approved ones.
       const files = [await since(step.owns), step.addedOwns?.length ? await since(step.addedOwns) : []];
       changed.set(`${post.seq}/${step.id}`, files.includes(null) ? null : [...new Set(files.flat())]);
+      if (!loose.has(post.seq)) loose.set(post.seq, ownedByNobody((await since([])) ?? [], building, { cwd, top: repo }));
     }
+    const head = end.repo ? (await gitIn(end.repo)(['rev-parse', 'HEAD'])).stdout.trim() : null;
+    const tested = [...new Set(resultsToCompare(building, readPosts(appHome, plan.id)).map(({ post }) => post.verdict).filter((v) => v.repo === end.repo && v.commit).map((v) => v.commit))];
+    // Only what is checked out can say something about the final commit.
+    const outside = end.sha && end.sha === head ? await notInHead(gitIn(end.repo), building, tested, { cwd, top: end.repo }) : { dirty: [], ahead: [] };
     const older = new Set();
     for (const { repo, a, b } of commitsToOrder(readPosts(appHome, plan.id))) {
       if ((await gitIn(repo)(['merge-base', '--is-ancestor', a, b])).code === 0) older.add(`${a} ${b}`);
     }
-    return { sha: end.sha, changed, older };
+    return { sha: end.sha, changed, older, loose, outside: { ...outside, named: final !== null } };
   }
 
   // Whether the author of a post has left the quest since: stopped, or another agent has its name now.
@@ -1874,12 +1883,17 @@ export function createServer({
   }
 
   // Throws when a building step has no result that counts for the final code. Steps 6 and later add their own checks here.
-  function testedNow(plan, posts, { sha, changed, older }) {
-    const { failures, lines, stopped } = reportResults(stepsToProve(plan, readText(plan.planFile)), posts, decisionsOf(posts).stopped, sha, (post, step) => changed.get(`${post.seq}/${step.id}`), { gone: hasLeft(plan.id), older: (a, b) => older.has(`${a} ${b}`) });
+  function testedNow(plan, posts, { sha, changed, older, loose, outside: { dirty, ahead, named } }) {
+    const { failures, lines, stopped, needs } = reportResults(stepsToProve(plan, readText(plan.planFile)), posts, decisionsOf(posts).stopped, sha, (post, step) => changed.get(`${post.seq}/${step.id}`), { gone: hasLeft(plan.id), older: (a, b) => older.has(`${a} ${b}`), loose: (post) => loose.get(post.seq), lineSince: plan.finishLine?.changedBy });
+    const files = `${dirty.slice(0, 5).join(', ')}${dirty.length > 5 ? ` and ${dirty.length - 5} more` : ''}`;
+    // Naming the final commit says that what is not in it is left out; the person reads that.
+    if (dirty.length && named) needs.push(`- Not in the final commit: uncommitted changes in ${files}.`);
+    else if (dirty.length) failures.push(`- not committed: ${files}. Commit it and let a tester check it. Is it no part of this quest? Pass ${sha.slice(0, 7)} as commit, and the report says that it is left out`);
+    if (ahead.length && !named) failures.push(`- branch ${ahead.slice(0, 5).join(', ')} has newer changes in this quest's files that are not in what is checked out in ${plan.cwd} (${sha.slice(0, 7)}). Which commit is the final one? Pass it as commit`);
     if (failures.length) {
       throw new Error(`Not reported yet: every building step needs a tester's VERIFIED for the code as it is at ${sha ? `the final commit ${sha.slice(0, 7)}` : 'the end'}.\n${failures.join('\n')}\nLet a tester check it again on that commit. Is the final commit not checked out in ${plan.cwd}? Pass it as commit. Does a step stay unfinished? Record it: swarm_decide with kind "stopped", its step, why, and what is needed; the report then opens with it.`);
     }
-    return { stopped, lines: [`- final commit: ${sha ? sha.slice(0, 7) : 'not known, this is no git repository'}`, ...lines] };
+    return { stopped, needs, lines: [`- final commit: ${sha ? sha.slice(0, 7) : 'not known, this is no git repository'}`, ...lines] };
   }
 
   // The coordinator's report: forge to keep. The quest then pauses for the person.

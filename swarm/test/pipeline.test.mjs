@@ -248,10 +248,15 @@ test('finish line: it changes only when the person names the question, and the r
   await assert.rejects(answer({ approved: true }), /Unknown argument/, 'the coordinator does not say what the person meant');
   await s.srv.personPost(s.id, `#${seq}: Yes, three is ok`);
   assert.match(s.plan().finishLine.text, /0 failures/);
+  await s.post('check', 'VERIFIED 1234567 whole quest');
   await answer();
   assert.match(s.plan().finishLine.text, /at most 3/);
   await assert.rejects(s.call('swarm_report', { text: 'x' }), /finish line/, 'the plan file has to say the same');
   s.write(PLAN.replace(DONE, OTHER));
+  await s.call('swarm_report', { text: 'Built.' });
+  assert.match(s.posts().at(-1).text, /^## Needs you\n- The finish line was not checked on the final code: it changed in #\d+, after VERIFIED by @check/);
+  await s.srv.personPost(s.id, 'go on');
+  await s.post('check', 'VERIFIED 1234567 whole quest');
   await s.call('swarm_report', { text: 'Built.' });
   const { text } = s.posts().at(-1);
   assert.match(text, /^## Needs you\n- Nothing\.\n\n## Finish line\n- `npm test` ends with at most 3 failures/);
@@ -592,7 +597,7 @@ test('results: the report waits until every building step is VERIFIED for the co
   await s.srv.personPost(s.id, 'go on');
   await say(`VERIFIED ${git('rev-parse', 'HEAD')} step 2`);
   await report();
-  assert.match(s.posts().at(-1).text, /^## Needs you\n- Nothing/, 'a step that passed later is not stopped any more');
+  assert.doesNotMatch(s.posts().at(-1).text, /Stopped/, 'a step that passed later is not stopped any more');
   await s.srv.personPost(s.id, 'go on');
   await assert.rejects(report({ commit: '--output=x' }), /commit/);
 });
@@ -790,6 +795,9 @@ test('results: INCONCLUSIVE is cleared by any tester on that commit; NOT VERIFIE
   await s.post('check', `NOT VERIFIED ${c2} step 1: it hangs`);
   await s.post('check-two', `VERIFIED ${c2} step 1`);
   await assert.rejects(report(), /step 1 \(core\): NOT VERIFIED .*@check /);
+  await s.post('check', `INCONCLUSIVE ${c2} step 1: my device is gone`);
+  await s.post('check-two', `VERIFIED ${c2} step 1`);
+  await assert.rejects(report(), /step 1 \(core\): NOT VERIFIED .*@check /, 'not knowing any more takes no "no" back');
   await s.post('check-two', `VERIFIED ${c1} step 1`);
   await assert.rejects(report(), /step 1 \(core\): NOT VERIFIED .*@check /, 'an older commit is no answer to it');
   await s.call('swarm_kill', { name: 'check', force: true });
@@ -837,6 +845,67 @@ test('results: when only the whole was tested again, the report says at which co
   const line = s.posts().at(-1).text.split('\n').find((l) => l.includes('step 1 (core)'));
   assert.match(line, new RegExp(`VERIFIED at ${c1} .*src/core/a\\.js changed since\\. The whole quest was tested later, at ${c2} by @check`));
   assert.doesNotMatch(line, new RegExp(`VERIFIED at ${c2}`));
+});
+
+/** A quest of one step in a real repository, verified at its first commit. */
+async function verified() {
+  const s = setup({ git: true });
+  const r = repo(s);
+  const c = r.commit({ 'src/core/a.js': '1', 'README.md': '1' });
+  s.write(ONE);
+  await s.approve();
+  await s.check();
+  await s.post('check', `VERIFIED ${c} step 1`);
+  const report = async (args) => { await s.call('swarm_report', { text: 'x', ...args }); const { text } = s.posts().at(-1); await s.srv.personPost(s.id, 'go on'); return text; };
+  return { s, ...r, c, report };
+}
+
+test('results: a changed file that no step owns needs a VERIFIED of the whole after it', async () => {
+  const { s, commit, report } = await verified();
+  const c2 = commit({ 'README.md': '2' });
+  await assert.rejects(report(), (e) => /README\.md.*no step owns.*whole quest/s.test(e.message) && !/step 1/.test(e.message));
+  await s.post('check', `VERIFIED ${c2} whole quest`);
+  await report();
+  commit({ 'README.md': '3' });
+  await assert.rejects(report(), /README\.md.*no step owns/);
+  await s.call('swarm_decide', { kind: 'stopped', step: 'whole', why: 'no time', what: 'one more look' });
+  assert.match(await report(), /^## Needs you\n- Stopped: whole/);
+});
+
+test('results: an uncommitted change in an owned file stops the report and is named; it can be left out, which the person reads', async () => {
+  const { s, git, report } = await verified();
+  fs.writeFileSync(path.join(s.cwd, 'README.md'), 'nobody owns this one');
+  await report();
+  fs.writeFileSync(path.join(s.cwd, 'src/core/a.js'), 'dirty');
+  fs.writeFileSync(path.join(s.cwd, 'src/core/new file.js'), 'new');
+  await assert.rejects(report(), /not committed: src\/core\/a\.js, src\/core\/new file\.js.*Pass.*commit/s);
+  assert.match(await report({ commit: git('rev-parse', 'HEAD') }), /^## Needs you\n[^#]*Not in the final commit: uncommitted changes in src\/core\/a\.js, src\/core\/new file\.js/);
+});
+
+test('results: a finish line nobody checked on the final code is the person\'s to know first', async () => {
+  const { s, c, commit, report } = await verified();
+  const needs = (text) => text.split('\n\n')[0];
+  assert.match(needs(await report()), /^## Needs you\n- The finish line was not checked on the final code: nobody tested the whole quest/);
+  await s.post('check', `VERIFIED ${c} whole quest`);
+  assert.equal(needs(await report()), '## Needs you\n- Nothing.');
+  await s.post('check', `VERIFIED ${commit({ 'src/core/a.js': '2' })} step 1`);
+  assert.match(needs(await report()), /finish line was not checked on the final code.*src\/core\/a\.js changed since/);
+});
+
+test('results: newer work on another branch is named, and the report asks which commit is the final one', async () => {
+  const { s, c, git, commit, report } = await verified();
+  git('checkout', '-qb', 'notes');
+  commit({ 'notes.md': 'no step owns this' });
+  git('checkout', '-q', 'main');
+  await report();
+  git('checkout', '-qb', 'feat');
+  const newer = commit({ 'src/core/a.js': '2' });
+  git('checkout', '-q', 'main');
+  await assert.rejects(report(), (e) => /branch feat has newer changes.*Pass it as commit/s.test(e.message) && !/notes/.test(e.message));
+  await assert.rejects(report({ commit: 'feat' }), /older code/);
+  await report({ commit: c });
+  await s.post('check', `VERIFIED ${newer} step 1`);
+  await report({ commit: 'feat' });
 });
 
 // ---- The skill ----
