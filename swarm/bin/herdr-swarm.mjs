@@ -46,13 +46,18 @@ import {
   writeMembers,
   writePlan,
 } from '../lib/store.mjs';
+import { EFFORTS, isChecker, startAs } from '../lib/agents.mjs';
+import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecision } from '../lib/decisions.mjs';
+import { clock, quotaOf, readUsage, usedUp } from '../lib/quota.mjs';
+import { VERDICT_RULE, changedFiles, parseVerdict, reportResults, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
+import { RULES, checkSmallJob, frozenAtApproval, keepFinishLine, newRules, pipelineFailures, stepsToProve } from '../lib/pipeline.mjs';
 import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
 
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 // The person's posts are from "user" (as on native boards); agents may not use these senders or kinds.
 const PERSON = 'user';
 const RESERVED_SENDERS = new Set([PERSON, 'person', 'you', 'council']);
-const RESERVED_KINDS = new Set(['approved', 'report']);
+const RESERVED_KINDS = new Set(['approved', 'report', 'decision', 'switched']);
 // Before approval only read-only roles may start.
 const READ_ROLES = new Set(['researcher', 'reviewer', 'verifier']);
 const sha256 = (text) => createHash('sha256').update(String(text)).digest('hex');
@@ -171,6 +176,19 @@ export function createServer({
       }
     }
     return providers;
+  }
+
+  // Why the quota stops a provider and model now, on a quest that follows the quota rule: { until, text } or null.
+  const quotaStop = (plan) => {
+    const usage = newRules(plan) ? readUsage(appHome) : null;
+    return (provider, model) => usedUp(usage, provider, model, now());
+  };
+
+  // The installed providers something may be moved to by itself: not one whose quota is used up.
+  async function openProviders(plan) {
+    const providers = await detectAvailableProviders();
+    const stopped = quotaStop(plan);
+    return ['claude', 'agy', 'codex'].filter((p) => providers[p]?.available && !stopped(p, null));
   }
 
   async function listHcTerminals() {
@@ -501,13 +519,16 @@ export function createServer({
     try { fs.writeFileSync(alertedFile(swarmId), JSON.stringify(Object.fromEntries(meta.rateLimitAlerted))); } catch {}
   }
 
-  /** Whose terminal `me` is in this quest: 'coordinator', an active member's name, or null. A re-hosted chat is found by its session or chat id. */
+  /**
+   * Whose terminal `me` is in this quest: 'coordinator', an active member's name, or null. The chat living there decides
+   * (its session or chat id); the recorded terminal number only when no record knows that chat, because numbers are reused.
+   */
   function seatIn(swarmId, me, mine = chatIdentity({ terminal: me })) {
     const { coordinator, members } = readMembers(appHome, swarmId) ?? {};
-    if (coordinator?.terminal === me) return 'coordinator';
-    const isMe = (rec) => rec?.terminal === me || Boolean((mine.sessionFile && mine.sessionFile === rec?.sessionFile) || (mine.chatId && mine.chatId === rec?.chatId));
-    const member = Object.keys(members ?? {}).find((n) => members[n]?.status !== 'killed' && isMe(members[n]));
-    return member ?? (isMe(coordinator) ? 'coordinator' : null);
+    const seats = [['coordinator', coordinator], ...Object.entries(members ?? {}).filter(([, m]) => m?.status !== 'killed')];
+    const sameChat = (rec) => (mine.sessionFile && mine.sessionFile === rec?.sessionFile) || (mine.chatId && mine.chatId === rec?.chatId);
+    const seat = seats.find(([, rec]) => sameChat(rec)) ?? seats.find(([, rec]) => rec?.terminal === me);
+    return seat?.[0] ?? null;
   }
 
   // Runs in the coordinator's own terminal. Also true without HC_TERMINAL_ID (the panel, a script, tests) and for a quest
@@ -594,8 +615,7 @@ export function createServer({
         if (meta.rateLimitAlerted?.get(wName) === rlKey) continue;
         questLog.log('status', { swarmId, name: wName, why: 'rate limited', provider: m.provider, reason: rl.message });
 
-        const providers = await detectAvailableProviders();
-        const availableProviders = ['claude', 'agy', 'codex'].filter((p) => providers[p]?.available);
+        const availableProviders = await openProviders(plan);
         const nextProvider = pickFallbackProvider({
           currentProvider: m.provider,
           availableProviders,
@@ -618,9 +638,10 @@ export function createServer({
         const freshMembers = readMembers(appHome, swarmId);
         const coordRes = await resolveCoordinatorTerminal(swarmId, { membersData: freshMembers ?? membersData, terminals });
         const coordTerm = coordRes.terminal;
+        const returns = usedUp(readUsage(appHome), m.provider, m.model, now())?.until;
         const text = autoSwitched
           ? `@coordinator [auto-failover] @${wName} hit ${autoSwitched.from} quota and seamlessly switched to ${autoSwitched.to} (same worktree & context, continuing now).`
-          : `@coordinator [rate-limit] @${wName} hit ${m.provider} quota (${rl.message || 'rate limited'}). Switch with swarm_switch(swarm_id="${swarmId}", name="${wName}", provider="${nextProvider || 'claude'}").`;
+          : `@coordinator [rate-limit] @${wName} hit ${m.provider} quota (${rl.message || 'rate limited'}). Switch with swarm_switch(swarm_id="${swarmId}", name="${wName}", provider="${nextProvider || 'claude'}").${returns ? ` Without a switch it can go on ${clock(returns)}.` : ''}`;
 
         const entry = appendPost(appHome, swarmId, {
           ts: now(),
@@ -710,6 +731,7 @@ export function createServer({
       providers,
       defaultFailover: DEFAULT_FAILOVER_ORDER,
       agy: agyModels,
+      quota: Object.fromEntries(['claude', 'agy', 'codex'].map((p) => [p, quotaOf(readUsage(appHome), p, now())])),
       claude: [
         { id: 'opus', displayName: 'Claude Opus (default)', provider: 'claude', tier: 'orchestrator' },
         { id: 'sonnet', displayName: 'Claude Sonnet', provider: 'claude', tier: 'fast' },
@@ -911,7 +933,21 @@ export function createServer({
         if (planFile !== (existingPlan.planFile ?? null)) throw refusal('Changing plan_file', 'send your change to @coordinator on the board instead.');
         if (coordTerminalOf(existingMembers) !== (existingMembers?.coordinator?.terminal ?? null)) throw refusal('Changing coordinator_terminal', 'post to @coordinator on the board instead.');
       }
+      if (args.plan_file !== undefined) keepFinishLine(existingPlan ?? {}, planFile ? readText(planFile) ?? '' : '');
+      const readers = Object.values(existingMembers?.members ?? {}).filter((m) => m.status !== 'killed').length;
+      const wasSmall = existingPlan?.smallJob;
+      const smallJob = args.small_job === undefined || args.small_job === Boolean(wasSmall) ? wasSmall : args.small_job;
+      if (smallJob !== wasSmall) {
+        if (existingPlan && refusal) throw refusal('Changing small_job', 'post to @coordinator on the board instead.');
+        checkSmallJob(existingPlan ?? (args.approval === false ? {} : null), smallJob, readers);
+      }
+      // Fields other tools wrote (rules, finishLine, agents, ...) stay; only what is set below changes.
+      const { failover: _f, planFile: _p, approval: _a, coordinator: _c, coordinatorTerminal: _t, ...kept } = existingPlan ?? {};
+      const gated = !existingPlan && args.approval !== false;
       const plan = {
+        ...kept,
+        ...(gated ? { rules: RULES } : {}),
+        ...(smallJob !== undefined ? { smallJob } : {}),
         id: swarmId,
         title: String(args.title),
         goal: {
@@ -930,7 +966,7 @@ export function createServer({
         createdAt: existingPlan?.createdAt ?? ts,
         updatedAt: ts,
         ...gateFields(existingPlan, args.approval, {
-          replanned: (planFile ?? null) !== (existingPlan?.planFile ?? null),
+          replanned: (planFile ?? null) !== (existingPlan?.planFile ?? null) || smallJob !== wasSmall,
           readers: Object.keys(existingMembers?.members ?? {}).length > 0,
         }),
       };
@@ -988,6 +1024,41 @@ export function createServer({
     };
   }
 
+  /** The effort a chat runs now, null when it does not say. */
+  async function effortOf(chatId) {
+    const r = await exec(resolveHostBin(), ['inspect', '--chat', chatId, '--state-dir', chatStateDir(), '--timeout', '5'], { timeout: 10000, allowFail: true });
+    return r.code === 0 ? parseJsonSafe(r.stdout)?.state?.thinking ?? null : null;
+  }
+
+  /** Sets a chat's effort and reads it back. Throws when the chat does not take it. */
+  async function setEffort(chatId, effort) {
+    if (!chatId) throw new Error(`effort ${effort} could not be set: the agent has no chat id`);
+    const host = (args, opts) => exec(resolveHostBin(), [args[0], '--chat', chatId, '--state-dir', chatStateDir(), ...args.slice(1)], { allowFail: true, ...opts });
+    const ready = await host(['inspect', '--wait', 'phase=idle', '--timeout', '30'], { timeout: 35000 });
+    const levels = ready.code === 0 ? parseJsonSafe(ready.stdout)?.state?.capabilities?.thinkingLevels : null;
+    if (Array.isArray(levels) && !levels.includes(effort)) throw new Error(`effort ${effort} could not be set: this model offers ${levels.join(', ') || 'no levels'}`);
+    const set = await host(['op', 'set_thinking', JSON.stringify({ level: effort })], { timeout: 20000 });
+    if (set.code !== 0) throw new Error(`effort ${effort} could not be set: ${(set.stderr || set.stdout || `exit ${set.code}`).trim().slice(0, 300)}`);
+    const runs = await effortOf(chatId);
+    if (runs !== effort) throw new Error(`effort ${effort} could not be set: the chat runs ${runs ?? 'an unknown effort'}`);
+  }
+
+  // An agent whose provider has no quota left does not start. The board says once until when, so the quest can go on from there.
+  function quotaRefusal(swarmId, name, why) {
+    const text = `Waiting: ${why}. The quest keeps its place. Start the agents that need it after that, or use another provider with a reason.`;
+    withSwarmLock(appHome, swarmId, () => {
+      if (!readPosts(appHome, swarmId).some((p) => p.kind === 'rate-limit' && p.text === text)) appendPost(appHome, swarmId, { ts: now(), from: 'coordinator', to: [], text, channel: 'system', kind: 'rate-limit' });
+    });
+    return new Error(`@${name} was not started: ${why}. Wait until then, use another provider, or start it anyway: both need a reason, which is recorded as your decision.`);
+  }
+
+  // An agent that could not start as planned: said on the board, and remembered, because only then may it start differently.
+  function startFailed(swarmId, name, start, err) {
+    const why = `${start.provider} ${start.model} ${start.effort} did not start: ${err.message}`;
+    if (start.planned) updatePlan(appHome, swarmId, (p) => { p.agentFailures = { ...p.agentFailures, [start.planned]: why }; });
+    appendPost(appHome, swarmId, { ts: now(), from: 'coordinator', to: ['coordinator'], text: `@coordinator @${name} did not start. ${why}`, channel: 'system', kind: 'blocked' });
+  }
+
   async function runSwarmAdd(args) {
     const swarmId = assertValidSwarmId(args.swarm_id);
     const name = validateName(stripAt(args.name));
@@ -997,24 +1068,37 @@ export function createServer({
       throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`);
     }
     const membersBefore = structuredClone(membersData);
+    // Once the plan is approved it says what each agent starts with.
+    const start = !beforeApproval(plan) && plan.agents ? startAs(plan, name, args, quotaStop(plan)) : null;
+    if (start) args = { ...args, provider: start.provider, model: start.model, effort: start.effort };
+    const model = args.model && args.model !== 'default' ? args.model : null;
+    const effort = args.effort && args.effort !== 'default' ? args.effort : null;
     const fallbackProviders = validateProviderList(args.fallback_providers, 'fallback_providers');
     let provider = String(args.provider ?? 'auto').trim() || 'auto';
     if (provider === 'auto') {
-      const providers = await detectAvailableProviders();
-      const availableProviders = ['claude', 'agy', 'codex'].filter((p) => providers[p]?.available);
+      const open = await openProviders(plan);
       const coordPref = membersData.coordinator?.provider;
       let resolved = '';
-      if (coordPref && providers[coordPref]?.available) resolved = coordPref;
-      else if (Array.isArray(fallbackProviders)) resolved = fallbackProviders.find((p) => providers[p]?.available) ?? '';
-      else if (Array.isArray(plan.failover)) resolved = plan.failover.find((p) => providers[p]?.available) ?? '';
-      if (!resolved) resolved = availableProviders[0] ?? '';
+      if (coordPref && open.includes(coordPref)) resolved = coordPref;
+      else if (Array.isArray(fallbackProviders)) resolved = fallbackProviders.find((p) => open.includes(p)) ?? '';
+      else if (Array.isArray(plan.failover)) resolved = plan.failover.find((p) => open.includes(p)) ?? '';
+      if (!resolved) resolved = open[0] ?? '';
       if (!resolved) {
-        throw new Error('No installed provider found (probed claude, agy, codex). Pass provider explicitly or check CLI install.');
+        const full = ['claude', 'agy', 'codex'].map((p) => quotaStop(plan)(p, null)?.text).filter(Boolean);
+        throw new Error(`No installed provider found${full.length ? ' with quota left' : ''} (probed claude, agy, codex). ${full.length ? `Now ${full.join('; ')}.` : 'Pass provider explicitly or check CLI install.'}`);
       }
       provider = resolved;
     } else if (!VALID_PROVIDERS.has(provider)) {
       throw new Error(`Unsupported provider "${provider}": expected auto, claude, agy, or codex`);
     }
+    const stop = quotaStop(plan)(provider, model);
+    let decision = start?.decision ?? null;
+    if (stop) {
+      const reason = String(args.reason ?? '').trim();
+      if (!reason) throw quotaRefusal(swarmId, name, stop.text);
+      decision = { what: `Started @${name} on ${provider} although its quota shows as used up`, why: reason, ...decision, evidence: [decision?.evidence, stop.text].filter(Boolean).join('; ') };
+    }
+    if (decision) requireCoordinator(swarmId, 'Starting an agent in another way than the approved plan says', 'ask @coordinator on the board instead.');
     const workspace = args.workspace || 'worktree';
     if (!VALID_WORKSPACES.has(workspace)) {
       throw new Error(`Invalid workspace "${workspace}": expected worktree, split, reviewer, or inherit`);
@@ -1029,6 +1113,9 @@ export function createServer({
     const existingMember = membersData.members?.[name];
     if (existingMember && existingMember.status !== 'killed') {
       throw new Error(`Worker "@${name}" is already active in swarm "${swarmId}"`);
+    }
+    if (plan.smallJob && beforeApproval(plan) && Object.values(membersData.members ?? {}).some((m) => m.status !== 'killed')) {
+      throw new Error('A small job has one researcher, and it is here already. Does it need more? Then it is no small job: call swarm_plan with small_job: false, add them and let the Council meet.');
     }
     const stepArg = args.step != null && String(args.step).trim() ? String(args.step).trim() : null;
     const planSteps = planFileSteps(plan);
@@ -1091,7 +1178,7 @@ export function createServer({
 
     const launch = buildSubagentLaunch({
       provider,
-      model: args.model || null,
+      model,
       bypass: Boolean(args.bypass),
       subagentBin: resolveSubagentBin(),
       cwd: targetCwd,
@@ -1158,6 +1245,7 @@ export function createServer({
         }
         await exec('hc', ['send', term, launch.postReadyCommand], { timeout: 10000 });
       }
+      if (effort) await setEffort(chatId, effort);
     } catch (err) {
       if (term) await exec('hc', ['kill', term], { allowFail: true });
       if (worktreeInfo) {
@@ -1165,9 +1253,11 @@ export function createServer({
         await exec('git', ['-C', worktreeInfo.repoRoot, 'worktree', 'remove', '--force', worktreeInfo.worktreePath], { allowFail: true });
         await exec('git', ['-C', worktreeInfo.repoRoot, 'branch', '-D', worktreeInfo.branch], { allowFail: true });
       }
+      if (start) startFailed(swarmId, name, start, err);
       throw err;
     }
 
+    if (decision) postDecision(swarmId, { kind: 'made', ...decision, undo: `swarm_kill ${name}` });
     const logPath = path.join(paths.logsDir, `${name}.log`);
     const briefEnvelope = buildWorkerBrief({
       swarmId,
@@ -1181,6 +1271,7 @@ export function createServer({
       logPath,
       designs: readDesigns(paths.dir),
       questDir: paths.dir,
+      verdictRule: newRules(plan) && !beforeApproval(plan) && isChecker(role) ? VERDICT_RULE : '',
     });
     const initialPrompt = args.nested_swarm && provider === 'agy' ? `/swarm ${briefEnvelope}` : briefEnvelope;
 
@@ -1226,7 +1317,8 @@ export function createServer({
       name,
       role,
       provider,
-      model: args.model || null,
+      model,
+      ...(effort ? { effort } : {}),
       workspace,
       ...(stepArg ? { step: stepArg } : {}),
       bypass: Boolean(args.bypass),
@@ -1282,13 +1374,14 @@ export function createServer({
       }
     }
 
-    questLog.log('spawn', { swarmId, name, role, provider, model: args.model || null, workspace, terminal: term, worktree: worktreeInfo?.worktreePath ?? null, branch: worktreeInfo?.branch ?? null, baseSha: worktreeInfo?.baseSha ?? null, setup: setupCmd ? (setupFailure ? { ok: false, error: setupFailure } : { ok: true }) : 'none', stage: stageOf(freshPlan) });
+    questLog.log('spawn', { swarmId, name, role, provider, model, effort, workspace, terminal: term, worktree: worktreeInfo?.worktreePath ?? null, branch: worktreeInfo?.branch ?? null, baseSha: worktreeInfo?.baseSha ?? null, setup: setupCmd ? (setupFailure ? { ok: false, error: setupFailure } : { ok: true }) : 'none', stage: stageOf(freshPlan) });
     return {
       swarmId,
       name,
       role,
       provider,
-      model: args.model || null,
+      model,
+      effort,
       workspace,
       terminal: term,
       chatId,
@@ -1309,13 +1402,14 @@ export function createServer({
     const from = stripAt(args.from).toLowerCase();
     if (RESERVED_SENDERS.has(from)) throw new Error(`from "${from}" is reserved: the person posts from the Quest panel and the Council only on approval, never through swarm_post.`);
     const kind = String(args.kind ?? '').trim().toLowerCase(); // " Report" is the kind "report": check and store one spelling
-    if (RESERVED_KINDS.has(kind)) throw new Error(`kind "${kind}" is reserved for the Council's approval and swarm_report.`);
+    if (RESERVED_KINDS.has(kind)) throw new Error(`kind "${kind}" is reserved for the Council's approval, swarm_report, swarm_decide and swarm_switch.`);
     return runSwarmPost({ ...args, kind: kind || undefined });
   }
 
   // The person's message from the Quest panel (CLI only, not a tool): stored as the person, always wakes the coordinator,
   // plus the agents it names, or everyone when it names none.
-  function runPersonPost(swarmId, text) {
+  async function runPersonPost(swarmId, text, { terminal } = {}) {
+    refuseAgent(terminal, 'Only the person posts as the person', 'use swarm_post instead');
     return runSwarmPost({ swarm_id: swarmId, from: PERSON, text }, { person: true });
   }
 
@@ -1346,8 +1440,20 @@ export function createServer({
       mentions = ['coordinator', ...(mentions.length ? named : everyone)];
     }
     let note = null;
+    const member = person ? null : membersData.members?.[from];
+    const tested = newRules(plan) && member ? parseVerdict(args.text)?.commit : null;
+    const commit = tested ? await findCommit(plan, membersData.members, tested) : null; // asks git, so before the lock
+    const seat = member && newRules(plan) && env.HC_TERMINAL_ID ? seatIn(swarmId, env.HC_TERMINAL_ID) : from; // asks ps
     const entry = withSwarmLock(appHome, swarmId, () => {
       const { plan } = loadGatePlan(swarmId);
+      let result = {};
+      if (member && newRules(plan) && !beforeApproval(plan)) {
+        const steps = [...planFileSteps(plan), ...(plan.building ?? [])];
+        const approved = readPosts(appHome, swarmId).findLast((p) => p.kind === 'approved')?.seq ?? 0;
+        result = takeVerdict(member, args, { told: member.briefSeq > approved, commit, steps: [...new Set(steps.map((s) => s.id))], ownStep: member.step ? stepFor(planFileSteps(plan), { step: member.step })?.id : null });
+        if (result.verdict && seat !== from) throw new Error(`Not posted: only @${from} gives its own test result, from its own terminal, and this one (${env.HC_TERMINAL_ID}) ${seat ? `belongs to @${seat}` : 'belongs to nobody in this quest'}.`);
+        note = result.note ?? null;
+      }
       const agent = beforeApproval(plan) && Boolean(membersData.members?.[from]);
       if (agent) note = councilPost(plan, membersData.members, { from, to: mentions, text: args.text, kind: args.kind });
       // The person writing at the Keep sends the quest back to the Forge; their approval stays.
@@ -1359,7 +1465,8 @@ export function createServer({
         to: mentions,
         text: String(args.text),
         channel: args.channel || 'general',
-        kind: args.kind || 'message',
+        kind: result.kind || args.kind || 'message',
+        ...(result.verdict ? { verdict: result.verdict } : {}),
         ...(args.screenshot ? { screenshot: args.screenshot } : {}),
         ...(person ? { as_person: true } : {}),
       });
@@ -1375,7 +1482,7 @@ export function createServer({
    * An agent's post before approval, checked while its author is awake to act on it: at most COUNCIL_POSTS to teammates
    * (agents wake each other, so without a cap two of them could talk all night), and in a round no sign-off before it has
    * taken up a teammate's finding. A sign-off always goes to the coordinator too, or nobody would wake to go on.
-   * Returns a note for the author when the post is saved but does not count as taking part.
+   * Returns a note for the author: what a sign-off was saved as, or that a post does not count as taking part.
    */
   function councilPost(plan, members, post) {
     const posts = readPosts(appHome, plan.id);
@@ -1389,7 +1496,8 @@ export function createServer({
     if (post.kind === 'done' && silent && !counts) {
       throw new Error(`Not signed off: you have not discussed a teammate's finding yet. Now ${howTo}. Then sign off again.`);
     }
-    const open = seated && round.cites && post.kind === 'done' ? disputesIn(post.text) : [];
+    const signsOff = seated && round.cites && post.kind === 'done';
+    const open = signsOff ? disputesIn(post.text) : [];
     if (!open) throw new Error(`Not signed off: say what is still disputed on ${DISPUTED_RULE}. Then sign off again.`);
     if (seated && post.kind === 'done' && !post.to.includes('coordinator')) post.to.push('coordinator');
     if (toTeam && !counts && c.sentToTeam(post.from) >= COUNCIL_POSTS) {
@@ -1397,7 +1505,9 @@ export function createServer({
         ? `None of them took up a finding, so one more is allowed if it does: ${NAMING_RULE}.`
         : 'Sign off now: swarm_post with kind="done" and to=["coordinator"], saying what is agreed, the steps you recommend, and what is still disputed on ' + DISPUTED_RULE + '.'}`);
     }
-    if (open.length) return `Signed off, with this still disputed: "${open.join('"; "')}". If nothing is, sign off again with exactly "Disputed: none".`;
+    // What was saved, read back to its author: only they know whether that is what they meant.
+    if (open.length) return `Signed off, saved as still disputed: "${open.join('"; "')}". If nothing is, sign off again with exactly "Disputed: none".`;
+    if (signsOff) return 'Signed off, saved as: no disputes. If you do still dispute something, sign off again with it on the Disputed line itself.';
     return silent && toTeam && !counts ? `Sent, but it does not count as discussing yet. To sign off, ${howTo}.` : null;
   }
 
@@ -1437,6 +1547,8 @@ export function createServer({
 
     return { delivered, skipped };
   }
+
+  const readText = (file) => { try { return fs.readFileSync(file, 'utf8'); } catch { return null; } };
 
   function loadGatePlan(swarmId) {
     const id = assertValidSwarmId(swarmId);
@@ -1569,6 +1681,7 @@ export function createServer({
     const round = plan.council?.round;
     const council = (round?.cites && round.members.length > 1) || Object.keys(disputes).length ? { disputes } : null;
     const check = text ? checkPlanFile(text, { cwd: plan.cwd, platform, council }) : { failures: [], warnings: [] };
+    if (text && newRules(plan)) failures.push(...pipelineFailures(text, { plan, questId: id, designs: readDesigns(swarmDir(appHome, id)) }));
     failures.push(...check.failures, ...councilFailures(id, plan));
     questLog.propose(id, { ok: !failures.length, failures, warnings: check.warnings, planFile: plan.planFile });
     if (failures.length) return { swarmId: id, ok: false, failures, warnings: check.warnings, stage: stageOf(plan) };
@@ -1581,14 +1694,14 @@ export function createServer({
     return { swarmId: id, ok: true, stage: 'council', warnings: check.warnings, next: 'Stop and wait at the Council: the person approves in the Quest panel. Do not spawn writers.' };
   }
 
-  // An agent's terminal, in any quest, does not approve. The person's button always may: the app starts this command itself,
+  // An agent's terminal, in any quest, does not approve, nor post as the person. The person's button always may: the app starts this command itself,
   // also when Herdr was opened from an agent's terminal and passes that terminal's id on.
-  function refuseAgentApproval(terminal) {
+  function refuseAgent(terminal, only = 'Only the person approves a plan', instead = 'wait for the approval instead') {
     if (!terminal) return;
     const mine = chatIdentity({ terminal });
     const quest = listSwarms(appHome).find((s) => seatIn(s.swarmId, terminal, mine));
     if (!quest || /\/Herdr\.app\/Contents\/MacOS\/|(^|\/)herdr-app$/.test(String(parentCommand() ?? '').trim())) return;
-    throw new Error(`Only the person approves a plan, in the Quest panel. This terminal (${terminal}) belongs to @${seatIn(quest.swarmId, terminal, mine)} of quest "${quest.swarmId}": wait for the approval instead.`);
+    throw new Error(`${only}, in the Quest panel. This terminal (${terminal}) belongs to @${seatIn(quest.swarmId, terminal, mine)} of quest "${quest.swarmId}": ${instead}.`);
   }
 
   // CLI only (not a tool): the person's approval, from the Quest panel. `sha` is the sha256 of the plan text the person is
@@ -1596,7 +1709,7 @@ export function createServer({
   async function runSwarmApprove(swarmId, { sha, terminal } = {}) {
     const id = assertValidSwarmId(swarmId);
     if (sha !== undefined && !/^[0-9a-f]{64}$/i.test(sha)) throw new Error('--sha takes the sha256 of the plan text on screen (64 hex characters); leave it out when it is not known.');
-    refuseAgentApproval(terminal);
+    refuseAgent(terminal);
     const { approved, entry } = withSwarmLock(appHome, id, () => approveLocked(id, sha?.toLowerCase()));
     const { delivered } = await deliver(id, readMembers(appHome, id), entry);
     if (!approved) throw new Error('The plan file changed since it was proposed: it is back to drafting, and the coordinator has been asked to propose it again.');
@@ -1612,8 +1725,7 @@ export function createServer({
     }
     const post = (kind, text) => appendPost(appHome, id, { ts: now(), from: 'council', to: ['coordinator'], text: `@coordinator ${text}`, channel: 'system', kind });
     // The person approves what was proposed: a plan file changed or broken since then goes back to drafting.
-    let text = null;
-    try { text = fs.readFileSync(plan.planFile, 'utf8'); } catch {}
+    const text = readText(plan.planFile);
     const changed = text === null || (plan.council.planSha ? sha256(text) !== plan.council.planSha : !checkPlanFile(text, { cwd: plan.cwd, platform }).ok);
     if (changed) {
       const entry = post('system', 'The person pressed Approve, but the plan file changed since swarm_propose: the Council is back to drafting. Check the plan and call swarm_propose again, then wait.');
@@ -1624,12 +1736,13 @@ export function createServer({
     }
     // Checked after that, or someone reading an edited plan nobody proposed would be refused for ever.
     if (sha && sha !== sha256(text)) throw new Error('The plan changed after you opened it. Nothing was approved: read the new version, then press Approve again.');
+    const frozen = newRules(plan) ? frozenAtApproval(text) : {};
     // One is there already when an earlier press was stopped before it saved the plan.
     const entry = readPosts(appHome, id).findLast((p) => p.kind === 'approved')
       ?? post('approved', 'The person approved the plan. Spawn the writers and verifiers now and run to the report without asking.');
     questLog.approve(id, { by: 'person', proposedAt: plan.council?.proposedAt });
     questLog.stage(id, { from: 'council', to: 'forge', council: 'approved', by: 'swarm_approve' });
-    updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'forge', council: { ...p.council, state: 'approved', approvedAt: now() }, updatedAt: now() }));
+    updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'forge', council: { ...p.council, state: 'approved', approvedAt: now() }, ...frozen, updatedAt: now() }));
     return { approved: true, entry };
   }
 
@@ -1652,15 +1765,114 @@ export function createServer({
     throw new Error('usage: herdr-swarm design <swarm_id> add|remove ...');
   }
 
-  // The coordinator's report: forge to keep. The quest then pauses for the person.
-  function runSwarmReport(args) {
+  // The coordinator records a choice it made, a question for the person, their answer, or a step it stopped.
+  function runSwarmDecide(args) {
     const { id } = loadGatePlan(args.swarm_id);
-    requireCoordinator(id, 'swarm_report', 'post your result on the board for @coordinator instead.');
+    requireCoordinator(id, 'swarm_decide', 'post it to @coordinator on the board instead.');
+    const decision = readDecision(args);
     const entry = withSwarmLock(appHome, id, () => {
-      const stage = stageOf(loadGatePlan(id).plan);
+      const { plan } = loadGatePlan(id);
+      const steps = planFileSteps(plan);
+      if (decision.kind === 'stopped' && steps.length) {
+        const whole = /^(the )?whole( quest)?$/i.test(decision.step);
+        const step = whole ? null : stepFor([...steps, ...(plan.building ?? []).map((s) => ({ ...s, title: s.name }))], { step: decision.step });
+        if (!whole && !step) throw new Error(`step "${decision.step}" is not in the plan: give the number of the step that stopped (${steps.map((s) => s.id).join(', ')}), or "whole".`);
+        decision.step = whole ? 'whole' : step.id;
+      }
+      if (decision.finish_line) {
+        if (!plan.finishLine) throw new Error(newRules(plan) ? 'There is no approved finish line yet: before approval, change "## Done when" in the plan itself.' : 'This quest is older than the finish line rule: ask without finish_line.');
+        decision.was = plan.finishLine.text;
+      }
+      const { question, approved } = decision.kind === 'answered' ? answeredQuestion(decision, readPosts(appHome, id)) : {};
+      if (approved !== undefined) decision.approved = approved;
+      const changes = approved === true;
+      if (changes && stageOf(plan) !== 'forge') throw new Error(`The finish line changes only while the quest runs (stage forge); this one is at ${stageOf(plan)}.`);
+      const entry = postDecision(id, decision);
+      if (changes) updatePlan(appHome, id, (p) => Object.assign(p, { finishLine: { text: question.finish_line, changedBy: entry.seq }, updatedAt: now() }));
+      return entry;
+    });
+    return { swarmId: id, seq: entry.seq, open: decisionsOf(readPosts(appHome, id)).open.map((q) => q.seq) };
+  }
+
+  const postDecision = (id, decision) => appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: (seq) => decisionText(decision, seq), channel: 'general', kind: 'decision', decision });
+
+  // The report as the person reads it: what needs them, the coordinator's text, then every decision made for them.
+  function reportText(text, plan, posts, tested) {
+    const { needsYou, decided, answered } = decisionBlocks(posts, { switches: newRules(plan), ...(tested ? { stopped: tested.stopped } : {}) });
+    if (!newRules(plan) && !needsYou.length && !decided.length && !answered.length) return text;
+    const block = (title, lines) => [`## ${title}`, ...lines].join('\n');
+    return [
+      block('Needs you', needsYou.length ? needsYou : ['- Nothing.']),
+      ...(plan.finishLine ? [block('Finish line', [plan.finishLine.text])] : []),
+      ...(tested ? [block('Tested', tested.lines)] : []),
+      text,
+      ...(answered.length ? [block('You answered', answered)] : []),
+      ...(decided.length ? [block('Decided for you', decided)] : []),
+    ].join('\n\n');
+  }
+
+  const gitIn = (dir) => (args) => exec('git', ['-C', dir, ...args], { timeout: 20000, allowFail: true });
+
+  /** A commit named by an agent, looked up in the quest's repositories: { git: false } without one, else { git, sha, repo }; sha is null when no repository has it. */
+  async function findCommit(plan, members, ref) {
+    const dirs = [...new Set([plan.cwd || process.cwd(), ...Object.values(members ?? {}).map((m) => m.repoRoot)])].filter(Boolean);
+    let git = false;
+    for (const dir of dirs) {
+      const top = await gitIn(dir)(['rev-parse', '--show-toplevel']);
+      if (top.code !== 0) continue;
+      git = true;
+      const hit = await gitIn(dir)(['rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`]);
+      if (hit.code === 0) return { git, sha: hit.stdout.trim(), repo: top.stdout.trim() };
+    }
+    return { git, sha: null, repo: null };
+  }
+
+  // For every test result the report rests on: the files of its step that changed up to the final commit.
+  async function codeSince(plan, final) {
+    const { members } = readMembers(appHome, plan.id);
+    const end = await findCommit(plan, members, final || 'HEAD');
+    if (final !== null && !end.sha) throw new Error(`commit "${final}" is not a commit in this quest's repository. Leave it out to use the one that is checked out in ${plan.cwd}.`);
+    const real = (dir) => { try { return fs.realpathSync(dir); } catch { return dir; } };
+    const ends = new Map([[end.repo, end.sha]]);
+    const changed = new Map();
+    for (const { post, step } of resultsToCompare(stepsToProve(plan, readText(plan.planFile)), readPosts(appHome, plan.id))) {
+      const { repo, commit } = post.verdict;
+      if (!repo) continue;
+      const git = gitIn(repo);
+      if (!ends.has(repo)) ends.set(repo, (await git(['rev-parse', 'HEAD'])).stdout.trim());
+      const since = (owns) => changedFiles(git, { from: commit, to: ends.get(repo), owns, cwd: real(plan.cwd || process.cwd()), top: repo });
+      // Apart, so an added path cannot switch off the whole-repository comparison of the approved ones.
+      const files = [await since(step.owns), step.addedOwns?.length ? await since(step.addedOwns) : []];
+      changed.set(`${post.seq}/${step.id}`, files.includes(null) ? null : [...new Set(files.flat())]);
+    }
+    return { sha: end.sha, changed };
+  }
+
+  // Throws when a building step has no result that counts for the final code. Steps 6 and later add their own checks here.
+  function testedNow(plan, posts, { sha, changed }) {
+    const { failures, lines, stopped } = reportResults(stepsToProve(plan, readText(plan.planFile)), posts, decisionsOf(posts).stopped, sha, (post, step) => changed.get(`${post.seq}/${step.id}`));
+    if (failures.length) {
+      throw new Error(`Not reported yet: every building step needs a tester's VERIFIED for the code as it is at ${sha ? `the final commit ${sha.slice(0, 7)}` : 'the end'}.\n${failures.join('\n')}\nLet a tester check it again on that commit. Is the final commit not checked out in ${plan.cwd}? Pass it as commit. Does a step stay unfinished? Record it: swarm_decide with kind "stopped", its step, why, and what is needed; the report then opens with it.`);
+    }
+    return { stopped, lines: [`- final commit: ${sha ? sha.slice(0, 7) : 'not known, this is no git repository'}`, ...lines] };
+  }
+
+  // The coordinator's report: forge to keep. The quest then pauses for the person.
+  async function runSwarmReport(args) {
+    const { id, plan: before } = loadGatePlan(args.swarm_id);
+    requireCoordinator(id, 'swarm_report', 'post your result on the board for @coordinator instead.');
+    const final = args.commit === undefined ? null : String(args.commit).trim();
+    const facts = newRules(before) && before.building ? await codeSince(before, final) : null; // asks git, so before the lock
+    const entry = withSwarmLock(appHome, id, () => {
+      const { plan } = loadGatePlan(id);
+      const stage = stageOf(plan);
       if (stage !== 'forge') throw new Error(`swarm_report is for a running quest (stage forge); this one is at ${stage}.`);
+      keepFinishLine(plan, readText(plan.planFile));
+      const posts = readPosts(appHome, id);
+      if (newRules(plan) && plan.building && !facts) throw new Error('The plan was approved while the report was being made: report again.');
+      const tested = facts && testedNow(plan, posts, facts);
       // The post first: if it cannot be saved the quest stays in the forge, so it can be reported again.
-      const entry = appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: String(args.text), channel: 'general', kind: 'report' });
+      const entry = appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: reportText(String(args.text), plan, posts, tested), channel: 'general', kind: 'report' });
       questLog.stage(id, { from: 'forge', to: 'keep', by: 'swarm_report' });
       updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'keep', updatedAt: now() }));
       return entry;
@@ -1705,8 +1917,7 @@ export function createServer({
           }
         }
       }
-      const providers = await detectAvailableProviders();
-      const availableProviders = ['claude', 'agy', 'codex'].filter((p) => providers[p]?.available);
+      const availableProviders = await openProviders(plan);
       const modelInfo = {};
       const landings = {};
       await Promise.all(Object.entries(membersData.members ?? {}).map(async ([name, m]) => {
@@ -1753,7 +1964,7 @@ export function createServer({
       swarmId,
       latestSeq,
       posts,
-      ...(args.status !== false ? { plan, coordinator: membersData.coordinator, members: membersStatus, stall } : {}),
+      ...(args.status !== false ? { plan, coordinator: membersData.coordinator, members: membersStatus, stall, decisions: decisionsOf(allPosts) } : {}),
     };
   }
 
@@ -1776,6 +1987,8 @@ export function createServer({
       throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`);
     }
 
+    if (plan.agents) requireCoordinator(swarmId, 'swarm_switch', 'ask @coordinator on the board instead.');
+
     const membersBefore = structuredClone(membersData);
     const unfiltered = resolveSwitchTargets(membersData.members, targetArg, null);
     if (targetArg !== 'all' && unfiltered.length === 0) {
@@ -1795,8 +2008,7 @@ export function createServer({
     let availableProviders = null;
     const ensureAvailable = async () => {
       if (availableProviders) return availableProviders;
-      const providers = await detectAvailableProviders();
-      availableProviders = ['claude', 'agy', 'codex'].filter((p) => providers[p]?.available);
+      availableProviders = await openProviders(plan);
       return availableProviders;
     };
 
@@ -1823,6 +2035,7 @@ export function createServer({
       }
       const m = membersData.members[wName];
       const prevProvider = m.provider;
+      const prevModel = m.model;
       let targetProvider;
       if (requestedProvider && requestedProvider !== 'auto') {
         targetProvider = requestedProvider;
@@ -1860,6 +2073,7 @@ export function createServer({
         provider: targetProvider,
         continueNow,
         ...(args.model ? { model: String(args.model) } : {}),
+        ...(m.effort ? { thinking: m.effort } : {}),
       };
       if (m.bypass) {
         const mode = bypassModeFor(targetProvider);
@@ -1881,6 +2095,7 @@ export function createServer({
         await exec('hc', ['label', m.terminal, `herdr-chat.provider=${targetProvider}`], { timeout: 5000, allowFail: true });
       }
 
+      const runs = m.effort ? await effortOf(chatId) : null;
       const switchedAt = now();
       m.provider = targetProvider;
       if (args.model) m.model = String(args.model);
@@ -1901,7 +2116,8 @@ export function createServer({
 
       watchedSwarms.get(swarmId)?.rateLimitAlerted?.delete(wName);
 
-      const postText = `Switched @${wName} from ${prevProvider} to ${targetProvider} (same worktree & context preserved)${reason ? `: ${reason}` : ''}`;
+      const withModel = (provider, model) => (plan.agents && model ? `${provider} ${model}` : provider);
+      const postText = `Switched @${wName} from ${withModel(prevProvider, prevModel)} to ${withModel(targetProvider, m.model)} (same worktree & context preserved)${reason ? `: ${reason}` : plan.agents ? ', no reason given' : ''}${runs !== (m.effort ?? null) ? `. It runs ${runs ?? 'an unknown effort'}, not ${m.effort} as before` : ''}`;
       const post = appendPost(appHome, swarmId, {
         ts: switchedAt,
         from: 'coordinator',
@@ -1918,6 +2134,7 @@ export function createServer({
         from: prevProvider,
         to: targetProvider,
         model: m.model,
+        ...(m.effort ? { effort: runs } : {}),
         continueNow,
         checkpointPrepared: Boolean(parsed?.checkpointPrepared),
         seq: post.seq,
@@ -2103,6 +2320,7 @@ export function createServer({
         tasks: { type: 'object', description: 'Optional map of member name to task summary.' },
         threads: { type: 'array', description: 'Optional array of outcome-grouped progress threads.' },
         failover: { type: 'array', items: { type: 'string', enum: ['claude', 'agy', 'codex'] }, description: 'Preferred fallback provider chain on quota exhaustion.' },
+        small_job: { type: 'boolean', description: 'true for a small job: one researcher, no Council, one building step, one tester. The person still approves. false takes it back: then at least two researchers and a Council are needed.' },
         auto_failover: { type: 'boolean', description: 'Automatically run swarm_switch when watchdog sees a worker hit rateLimit.' },
         coordinator_terminal: { type: 'string', description: 'Coordinator hc terminal id for callback wakeups (defaults to $HC_TERMINAL_ID). A new session that replaced the coordinator passes its own to take the seat.' },
         coordinator_provider: { type: 'string', description: 'Coordinator provider (claude, agy, codex).' },
@@ -2134,11 +2352,31 @@ export function createServer({
       run: (args) => runSwarmPropose(args),
     },
     {
+      name: 'swarm_decide',
+      desc: 'Coordinator only: record a choice on the board. kind "made": you chose something yourself (what, why, evidence, undo). "ask": a choice that is the person\'s; the work goes on with the default (what, why, default). "answered": they answered (answers, person_post, what). "stopped": a step that cannot be finished (step, why, what is needed). swarm_report lists them all by itself.',
+      props: {
+        swarm_id: { type: 'string', description: 'Target swarm id.' },
+        kind: { type: 'string', enum: ['made', 'ask', 'answered', 'stopped'], description: 'What is recorded.' },
+        what: { type: 'string', description: 'The choice, the question, what you do now, or what a stopped step needs.' },
+        why: { type: 'string', description: 'Why you chose it, why it is the person\'s, or why the step stopped.' },
+        evidence: { type: 'string', description: 'made: what it rests on (file and line, command, post number).' },
+        undo: { type: 'string', description: 'made: how to undo it.' },
+        default: { type: 'string', description: 'ask: what you do until they answer.' },
+        answers: { type: 'integer', minimum: 1, description: 'answered: the number of the question.' },
+        person_post: { type: 'integer', minimum: 1, description: 'answered: the number of the person\'s post.' },
+        step: { type: 'string', description: 'stopped: the step\'s number, or "whole".' },
+        finish_line: { type: 'string', description: 'ask, only to change the approved finish line: the whole new "Done when" text.' },
+      },
+      required: ['swarm_id', 'kind'],
+      run: (args) => runSwarmDecide(args),
+    },
+    {
       name: 'swarm_report',
       desc: 'Coordinator only, once every step is verified (or stopped with a reason): moves the quest from the Forge to the Keep and posts the report (what was built, the proof, the verifier verdict, anything stopped or left open). The quest then pauses for the person.',
       props: {
         swarm_id: { type: 'string', description: 'Target swarm id.' },
-        text: { type: 'string', description: 'The report.' },
+        text: { type: 'string', description: 'The report: what was built and its proof. What needs the person, the finish line, the test results and the decisions are added by themselves.' },
+        commit: { type: 'string', description: 'The final commit or branch, when it is not the one checked out in the quest\'s folder.' },
       },
       required: ['swarm_id', 'text'],
       run: (args) => runSwarmReport(args),
@@ -2155,7 +2393,9 @@ export function createServer({
         step: { type: 'string', description: 'The plan file step this worker does: its number ("3") or name. Without it the brief\'s first "STEP N" or "(name)" decides; a worker with no step (a fix round, a helper) shows as fix work, not as a step.' },
         task: { type: 'string', description: 'Short step title for the Quest panel (under about 60 characters). Without it, and without a swarm_plan tasks entry, one is derived from the brief.' },
         role: { type: 'string', description: 'Worker role label (worker, verifier, reviewer, researcher, docs, security). Before approval only researcher, reviewer or verifier.' },
-        model: { type: 'string', description: 'Optional model id from swarm_models.' },
+        model: { type: 'string', description: 'Model id from swarm_models. After approval the plan\'s "Agents" line decides provider, model and effort: leave them out.' },
+        effort: { type: 'string', enum: [...EFFORTS, 'default'], description: 'How hard it thinks. Set before the brief is sent, or the agent does not start.' },
+        reason: { type: 'string', description: 'Why you start an agent the approved plan does not name, or one that could not start as planned. Recorded as your decision.' },
         workspace: { type: 'string', enum: ['worktree', 'split', 'reviewer', 'inherit'], description: 'Workspace isolation mode (default worktree).' },
         allow: { type: 'array', items: { type: 'string' }, description: 'File allowlist when workspace is split.' },
         bypass: { type: 'boolean', description: 'Skip interactive permission prompts inside the worker session.' },
@@ -2308,6 +2548,21 @@ export function createServer({
     watchdogTimer = null;
   }
 
+  // Who reported done before post `first`, as { from, kind, text }: each member's latest post of kind done, else those that
+  // say so in words. The panel shows a member that finished long ago as finished; view-state.js decides (everDone).
+  function doneBefore(board, first, members = {}) {
+    const said = new Map();
+    for (const p of board) {
+      if (!(p.seq < first) || p.kind === 'brief' || !Object.hasOwn(members, p.from)) continue;
+      const text = String(p.text ?? '').slice(0, 200);
+      const post = { from: p.from, kind: p.kind, text };
+      const before = said.get(p.from) ?? [];
+      if (p.kind === 'done') said.set(p.from, [post]);
+      else if (before[0]?.kind !== 'done' && /\b(done|finished|VERIFIED)\b/i.test(text)) said.set(p.from, [...before, post]);
+    }
+    return [...said.values()].flat();
+  }
+
   async function runStudioSnapshot(args = {}) {
     const provs = await detectAvailableProviders();
     const availableProviders = ['claude', 'agy', 'codex'].filter((p) => provs[p]?.available);
@@ -2403,6 +2658,8 @@ export function createServer({
             failoverSuggestions: readRes.status?.failoverSuggestions ?? [],
           };
           const board = readPosts(appHome, chosenId);
+          const earlierDone = doneBefore(board, selected.posts[0]?.seq ?? Infinity, membersData.members);
+          if (earlierDone.length) selected.earlierDone = earlierDone;
           const planSteps = planStepsOf(plan, membersData.members, board);
           if (planSteps) {
             selected.planSteps = planSteps;
@@ -2516,7 +2773,7 @@ async function runCli(argv) {
     try {
       const text = argv.slice(2).join(' ').trim();
       if (!argv[1] || !text) throw new Error('usage: herdr-swarm post-person <swarm_id> <text>');
-      const r = await srv.personPost(argv[1], text);
+      const r = await srv.personPost(argv[1], text, { terminal: process.env.HC_TERMINAL_ID });
       console.log(JSON.stringify({ ok: true, data: { seq: r.seq, mentions: r.mentions, delivered: r.delivered } }));
       return 0;
     } catch (e) {

@@ -27,14 +27,18 @@ const wordsOf = (text) => String(text).toLowerCase().match(/[\p{L}\p{N}]+/gu) ??
 export function namesFinding(post, posts, team) {
   const text = String(post.text ?? '');
   const parts = text.split(/["\u201c\u201d]/);
-  return [...text.matchAll(/#(\d+)/g)].some(([, number]) => posts.some((found) => {
-    if (found.seq !== Number(number) || found.seq >= (post.seq ?? Infinity)) return false;
+  const quotes = parts.map(wordsOf).map((words, i) => (i > 0 && words.length >= QUOTE_WORDS ? ` ${words.join(' ')} ` : null));
+  // Every number and every quote once: this runs for each post of the round while the quest is locked.
+  const numbers = new Set([...text.matchAll(/#(\d+)/g)].map(([, number]) => Number(number)));
+  return posts.some((found) => {
+    if (!numbers.has(found.seq) || found.seq >= (post.seq ?? Infinity)) return false;
     if (found.from === post.from || !team.includes(found.from) || !post.to?.includes(found.from)) return false;
     const source = ` ${wordsOf(found.text).join(' ')} `;
-    const isQuote = (part, i) => i > 0 && wordsOf(part).length >= QUOTE_WORDS && source.includes(` ${wordsOf(part).join(' ')} `);
-    const own = parts.filter((part, i) => !isQuote(part, i));
-    return own.length < parts.length && wordsOf(own.join(' ').replace(/[#@][\w-]+/g, ' ')).length >= OWN_WORDS;
-  }));
+    const real = new Set([...new Set(quotes)].filter((q) => q && source.includes(q)));
+    if (!real.size) return false;
+    const own = parts.filter((_, i) => !real.has(quotes[i]));
+    return wordsOf(own.join(' ').replace(/[#@][\w-]+/g, ' ')).length >= OWN_WORDS;
+  });
 }
 
 /** How a sign-off says what is still open, in the words agents read. disputesIn checks it. */
@@ -114,7 +118,24 @@ const FIELD = /^\s*(?:[-*]\s*)?\**\s*(owner|owns|done check|done|after)\s*\**\s*
 const clean = (s) => String(s).toLowerCase().replace(/^step\s*/, '').replace(/[`*]/g, '').trim();
 const dir = (p) => p.replace(/\/\*\*?$|\/+$/g, '');
 const unquote = (s) => s.replace(/^(["'`])(.*)\1$/, '$2').trim();
-const FENCE = /^\s*(```|~~~)/;
+export const FENCE = /^\s*(```|~~~)/;
+
+/** The text under every heading of the plan that starts with `title`, without trailing spaces; null when there is none. Code blocks belong to it, headings inside them do not count. */
+export function section(text, title) {
+  let found = null;
+  let level = 0;
+  let fence = null;
+  for (const raw of String(text ?? '').split('\n')) {
+    const line = raw.trimEnd();
+    const mark = FENCE.exec(line)?.[1];
+    const heading = fence || mark ? null : /^(#{1,6})\s+(.*)$/.exec(line);
+    if (mark) { if (!fence) fence = mark; else if (mark === fence) fence = null; }
+    if (heading && heading[2].toLowerCase().startsWith(title.toLowerCase())) { found ??= []; level = heading[1].length; continue; }
+    if (heading && (heading[1].length <= level || HEAD.test(line))) level = 0; // a step is never part of the section above it
+    if (level) found.push(line);
+  }
+  return found && found.join('\n').trim();
+}
 
 export function parseSteps(text) {
   const steps = [];

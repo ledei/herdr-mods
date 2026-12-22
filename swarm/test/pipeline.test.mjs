@@ -1,0 +1,816 @@
+// The pipeline rules: finish line, decisions, verdicts, designs, small jobs, model and effort, quota.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync, spawn } from 'node:child_process';
+import { createServer } from '../bin/herdr-swarm.mjs';
+import { readMembers, readPlan, readPosts, updatePlan } from '../lib/store.mjs';
+
+const step = (n, name, owner, owns, after) => `### Step ${n}: ${name}\n- owner: ${owner}\n- owns: ${owns}\n- done: tests pass\n${after ? `- after: ${after}\n` : ''}\n`;
+const DONE = '## Done when\n- `npm test` ends with 0 failures\n\n';
+const AGENTS = '## Agents\n- size: medium\n- core-dev (builder): claude opus high, because the lock is easy to get wrong\n- ui-dev (builder): claude sonnet medium, because it is routine work\n- check (verifier): claude opus high, because it has to find what others missed\n\n';
+const STEPS = step(1, 'core', 'core-dev', 'src/core/') + step(2, 'ui', 'ui-dev', 'src/ui/');
+const PLAN = `# Plan\n\n${STEPS}${DONE}${AGENTS}`;
+const ONE = `# Plan\n\n${step(1, 'core', 'core-dev', 'src/core/')}${DONE}${AGENTS.replace(/- ui-dev.*\n/, '')}`;
+
+/** A quest in a temporary home with made-up terminals and chats. `git: true` runs the real git; else there is no repo. */
+function setup({ git = false, chat = {} } = {}) {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-pipe-')));
+  const appHome = path.join(tmp, 'app');
+  const cwd = path.join(tmp, 'repo');
+  fs.mkdirSync(cwd);
+  const sent = [];
+  const calls = [];
+  const live = new Map();
+  const efforts = new Map();
+  let n = 10;
+  const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
+  const exec = async (file, args, opts = {}) => {
+    calls.push([path.basename(file), ...args]);
+    if (file === 'which') return ok(`/bin/${args[0]}\n`);
+    if (file === 'memory_pressure') return ok('System-wide memory free percentage: 65%\n');
+    if (file === 'git') {
+      if (!git) return { code: 128, stdout: '', stderr: 'not a git repository' };
+      try { return ok(execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })); } catch (e) {
+        if (opts.allowFail) return { code: e.status, stdout: String(e.stdout), stderr: String(e.stderr) };
+        throw e;
+      }
+    }
+    if (file === 'hc') {
+      if (args[0] === 'run') {
+        const a = `t${++n}`;
+        live.set(a, { address: a, state: 'live', status: 'idle', labels: { 'herdr-chat.chat': `c-${a}` } });
+        return ok(JSON.stringify({ address: a }));
+      }
+      if (args[0] === 'kill') live.delete(args[1]);
+      if (args[0] === 'send') sent.push({ to: args[1], text: args[2] });
+      if (args[0] === 'get') return live.has(args[1]) ? ok(JSON.stringify(live.get(args[1]))) : { code: 1, stdout: '', stderr: '' };
+      if (args[0] === 'ls') return ok(JSON.stringify({ terminals: [...live.values()] }));
+      return ok();
+    }
+    // The chat host: `chat` says what this one accepts.
+    const id = args[args.indexOf('--chat') + 1];
+    if (args[0] === 'op' && args.includes('set_thinking')) {
+      const { level } = JSON.parse(args.at(-1));
+      if (chat.refuse) return { code: 1, stdout: '', stderr: `herdr-chat-host: ${chat.refuse}\n` };
+      if (!chat.ignore) efforts.set(id, level);
+      return ok('{}');
+    }
+    if (args[0] === 'op' && args.includes('switch_provider')) efforts.set(id, chat.ignore ? 'medium' : JSON.parse(args.at(-1)).thinking);
+    if (args[0] === 'inspect') return ok(JSON.stringify({ state: { phase: 'idle', ...(chat.rateLimit ? { rateLimit: chat.rateLimit } : {}), thinking: efforts.get(id) ?? 'medium', capabilities: { thinkingLevels: chat.levels ?? ['low', 'medium', 'high', 'xhigh', 'max'] } } }));
+    return ok('{}');
+  };
+  const make = (terminal) => createServer({ appHome, exec, platform: 'linux', watchdogMs: 0, earlyPassMs: [], env: { ...process.env, HC_TERMINAL_ID: terminal, NOVA_WORKTREES_FILE: path.join(tmp, 'wt.md') } });
+  const srv = make('t1');
+  const planFile = path.join(tmp, 'my-plan.md');
+  const write = (text) => fs.writeFileSync(planFile, text);
+  write(PLAN);
+  const s = { tmp, appHome, cwd, sent, calls, live, srv, make, planFile, write };
+  s.call = (tool, args = {}) => srv.callTool(tool, { swarm_id: s.id, ...args });
+  s.start = async (args = {}) => { s.id = (await srv.callTool('swarm_plan', { title: 'Q', cwd, coordinator_terminal: 't1', plan_file: planFile, ...args })).swarmId; return s; };
+  s.approve = async (args = {}) => {
+    await s.start(args);
+    const r = await s.call('swarm_propose');
+    assert.deepEqual(r.failures ?? [], []);
+    await srv.approve(s.id);
+    return s;
+  };
+  s.replan = (args) => s.call('swarm_plan', { title: 'Q', ...args });
+  s.add = (name, args = {}) => s.call('swarm_add', { name, workspace: 'split', brief: 'b', task: 't', ...args });
+  s.check = (name = 'check', args = {}) => s.add(name, { workspace: 'reviewer', ...args });
+  s.post = (from, text, kind = 'done', args = {}) => make(s.members()[from]?.terminal ?? 't1').callTool('swarm_post', { swarm_id: s.id, from, to: ['coordinator'], text, kind, ...args });
+  s.prove = async () => { await s.check(); for (const n of [1, 2]) await s.post('check', `VERIFIED 1234567 step ${n}`); };
+  s.failures = async (text) => { if (text) write(text); return ((await s.call('swarm_propose')).failures ?? []).join('\n'); };
+  s.plan = () => readPlan(appHome, s.id);
+  s.members = () => readMembers(appHome, s.id).members;
+  s.posts = () => readPosts(appHome, s.id);
+  // What the usage panel saved: { provider: [[window id, percent used, hours until it resets]] }.
+  s.quota = (all, { ageMin = 1, status = 'ok' } = {}) => {
+    const sec = Date.now() / 1000;
+    const bucket = (windows) => ({ installed: true, report: { status, observedAt: sec - ageMin * 60, windows: windows.map(([id, percent, hours]) => ({ id, short: id, long: id, percent, resetsAt: sec + hours * 3600 })) } });
+    fs.mkdirSync(appHome, { recursive: true });
+    fs.writeFileSync(path.join(appHome, 'shared.json'), JSON.stringify({ 'usage-limits.state': Object.fromEntries(Object.entries(all).map(([k, w]) => [k, bucket(w)])) }));
+  };
+  s.edit = (f) => updatePlan(appHome, s.id, f);
+  return s;
+}
+
+// ---- Which quests follow these rules ----
+
+test('rules: a gated quest gets the new rules when it is created, and no later swarm_plan call takes them away', async () => {
+  const s = await setup().start();
+  assert.equal(s.plan().rules, 1);
+  const tries = [{}, { plan_file: '' }, { approval: true }, { tasks: { a: 'b' }, failover: [] }, { coordinator_terminal: 't1' }];
+  for (const args of tries) { await s.replan(args); assert.equal(s.plan().rules, 1, JSON.stringify(args)); }
+  await assert.rejects(s.replan({ approval: false }), /gated/);
+  await assert.rejects(s.replan({ rules: 0 }), /Unknown argument/);
+  await s.make('t9').callTool('swarm_plan', { swarm_id: s.id, title: 'Q', coordinator_terminal: 't9' });
+  assert.equal(s.plan().rules, 1, 'a new session that takes the seat keeps them');
+});
+
+test('rules: a quest made before them stays without, and swarm_plan keeps fields it does not know', async () => {
+  const s = await setup().start();
+  s.edit((p) => { delete p.rules; p.fromLater = { a: 1 }; });
+  await s.replan({ goal_line: 'x' });
+  assert.equal(s.plan().rules, undefined);
+  assert.deepEqual(s.plan().fromLater, { a: 1 });
+  await s.replan({ failover: ['claude'] });
+  await s.replan({ plan_file: '' });
+  assert.equal(path.basename(s.plan().planFile), 'plan.md', 'a cleared plan_file does not come back');
+});
+
+// ---- Decisions ----
+
+const MADE = { kind: 'made', what: 'One queue, not two', why: 'two can overtake each other', evidence: 'src/core/queue.mjs:40', undo: 'git revert abc1234' };
+const ASK = { kind: 'ask', what: 'Push the branch?', why: 'it is an outward action', default: 'it stays local' };
+
+test('decisions: one with a part missing is refused by name, and only the coordinator records them', async () => {
+  const s = await setup().start();
+  for (const part of ['what', 'why', 'evidence', 'undo']) await assert.rejects(s.call('swarm_decide', { ...MADE, [part]: ' ' }), new RegExp(part));
+  await assert.rejects(s.call('swarm_decide', { ...ASK, default: undefined }), /default/);
+  await assert.rejects(s.call('swarm_decide', { ...MADE, kind: 'other' }), /made, ask, answered or stopped/);
+  assert.equal(s.posts().length, 0);
+  await s.add('map', { workspace: 'reviewer', role: 'researcher', provider: 'claude' });
+  await assert.rejects(s.post('map', 'x', 'decision'), /reserved/);
+  await assert.rejects(s.make(s.members().map.terminal).callTool('swarm_decide', { swarm_id: s.id, ...MADE }), /coordinator only/);
+  const r = await s.call('swarm_decide', MADE);
+  const post = s.posts().at(-1);
+  assert.equal(post.seq, r.seq);
+  assert.equal(post.kind, 'decision');
+  for (const part of ['what', 'why', 'evidence', 'undo']) assert.ok(post.text.includes(MADE[part]), part);
+});
+
+test('decisions: a question stays open until the person has posted after it', async () => {
+  const s = await setup().start();
+  await s.srv.personPost(s.id, 'hello');
+  const before = s.posts().at(-1).seq;
+  const { seq } = await s.call('swarm_decide', ASK);
+  assert.match(s.posts().at(-1).text, new RegExp(`#${seq}\\b`), 'the post tells the person which number to answer');
+  const answer = (person_post, answers = seq) => s.call('swarm_decide', { kind: 'answered', what: 'pushing', answers, person_post });
+  await assert.rejects(answer(before), /after/);
+  await s.call('swarm_post', { from: 'coordinator', to: [], text: 'yes' });
+  await assert.rejects(answer(s.posts().at(-1).seq), /not a post by the person/);
+  assert.deepEqual((await s.call('swarm_read')).decisions.open.map((d) => d.seq), [seq]);
+  await s.srv.personPost(s.id, 'yes, push it');
+  const yes = s.posts().at(-1).seq;
+  await assert.rejects(answer(yes, before), /no open question/);
+  await answer(yes);
+  assert.deepEqual((await s.call('swarm_read')).decisions.open, []);
+  await assert.rejects(answer(yes), /no open question/);
+});
+
+test('decisions: the report opens with what needs the person and lists every decision with its undo, whatever the coordinator wrote', async () => {
+  const s = await setup().start({ approval: false });
+  const made = [];
+  for (let i = 0; i < 30; i++) made.push((await s.call('swarm_decide', { ...MADE, what: `choice ${i}` })).seq);
+  const { seq } = await s.call('swarm_decide', ASK);
+  for (let i = 0; i < 130; i++) await s.call('swarm_post', { from: 'coordinator', to: [], text: `note ${i}` });
+  await s.call('swarm_report', { text: 'Built the queue.' });
+  const { text } = s.posts().at(-1);
+  assert.ok(text.startsWith('## Needs you'), text.slice(0, 80));
+  assert.match(text, new RegExp(`#${seq} Push the branch\\?.*it stays local`));
+  assert.ok(text.indexOf('Built the queue.') < text.indexOf('## Decided for you'));
+  for (const [i, n] of made.entries()) assert.match(text, new RegExp(`#${n} choice ${i}\\b.*git revert abc1234`));
+});
+
+test('decisions: a report without any is what the coordinator wrote, as before', async () => {
+  const s = await setup().start({ approval: false });
+  await s.call('swarm_report', { text: 'Built X.' });
+  assert.equal(s.posts().at(-1).text, 'Built X.');
+});
+
+// ---- The finish line ----
+
+const OTHER = DONE.replace('0 failures', 'at most 3 failures');
+
+test('finish line: a plan without one, or with one no command can prove, is refused with the exact form', async () => {
+  const s = await setup().start();
+  assert.match(await s.failures(PLAN.replace(DONE, '')), /no "## Done when" section.*## Done when\n- `<command>`/s);
+  assert.match(await s.failures(PLAN.replace(DONE, '## Done when\nIt works.\n\n')), /"## Done when" names no command.*`<command>`/s);
+  assert.match(await s.failures(PLAN.replace(DONE, `\`\`\`\n${DONE}\`\`\`\n`)), /no "## Done when" section/, 'one inside a code block is an example');
+  assert.equal(await s.failures(PLAN.replace(DONE, '## Done when\n```sh\nnpm test\n```\n\n')), '');
+});
+
+test('finish line: after approval no plan file, edit or report can carry another one', async () => {
+  const s = await setup().approve();
+  assert.equal(s.plan().finishLine.text, '- `npm test` ends with 0 failures');
+  const other = path.join(s.tmp, 'other.md');
+  fs.writeFileSync(other, PLAN.replace(DONE, OTHER));
+  const refused = (e) => /finish line/.test(e.message) && e.message.includes('ends with 0 failures') && /finish_line/.test(e.message);
+  await assert.rejects(s.replan({ plan_file: other }), refused);
+  await assert.rejects(s.replan({ plan_file: '' }), refused);
+  assert.equal(s.plan().planFile, s.planFile);
+  fs.writeFileSync(other, `${PLAN.replaceAll('\n', '  \r\n')}### Step 3: more\n`);
+  await s.replan({ plan_file: other });
+  s.write(PLAN.replace(DONE, OTHER));
+  await s.replan({ plan_file: s.planFile }).then(() => assert.fail('taken'), (e) => assert.ok(refused(e), e.message));
+  fs.writeFileSync(other, PLAN.replace(DONE, OTHER));
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), refused);
+  assert.equal(s.plan().stage, 'forge');
+});
+
+test('finish line: it changes only when the person names the question, and the report shows both lines and their words', async () => {
+  const s = await setup().approve();
+  await s.prove();
+  const { seq } = await s.call('swarm_decide', { ...ASK, what: 'Allow 3 failures?', finish_line: '- `npm test` ends with at most 3 failures' });
+  assert.match(s.posts().at(-1).text, /ends with 0 failures[^]*at most 3 failures/, 'the question shows the old and the new line');
+  const answer = (args) => s.call('swarm_decide', { kind: 'answered', what: 'using it', answers: seq, person_post: s.posts().findLast((p) => p.as_person).seq, ...args });
+  await s.srv.personPost(s.id, 'nice work');
+  await assert.rejects(answer(), new RegExp(`#${seq} yes`));
+  for (const unclear of [`#${seq} hm, why?`, `#${seq}0 yes`, `#${seq} yes, or wait: #${seq} no`]) {
+    await s.srv.personPost(s.id, unclear);
+    await assert.rejects(answer(), new RegExp(`#${seq} yes`), unclear);
+  }
+  await s.srv.personPost(s.id, `#${seq} yes`);
+  const first = s.posts().at(-1).seq;
+  await s.srv.personPost(s.id, `#${seq} no, wait`);
+  await assert.rejects(answer({ person_post: first }), new RegExp(`#${first + 1}`), 'a later answer replaces it');
+  await assert.rejects(answer({ approved: true }), /Unknown argument/, 'the coordinator does not say what the person meant');
+  await s.srv.personPost(s.id, `#${seq}: Yes, three is ok`);
+  assert.match(s.plan().finishLine.text, /0 failures/);
+  await answer();
+  assert.match(s.plan().finishLine.text, /at most 3/);
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /finish line/, 'the plan file has to say the same');
+  s.write(PLAN.replace(DONE, OTHER));
+  await s.call('swarm_report', { text: 'Built.' });
+  const { text } = s.posts().at(-1);
+  assert.match(text, /^## Needs you\n- Nothing\.\n\n## Finish line\n- `npm test` ends with at most 3 failures/);
+  assert.match(text, /0 failures[^]*Yes, three is ok/);
+});
+
+test('finish line: a "no" from the person leaves it, and one can only be asked for once there is one', async () => {
+  const early = await setup().start();
+  await assert.rejects(early.call('swarm_decide', { ...ASK, finish_line: '- `true`' }), /before approval/);
+  const s = await setup().approve();
+  await assert.rejects(s.call('swarm_decide', { ...ASK, finish_line: 'it works' }), /command/);
+  const { seq } = await s.call('swarm_decide', { ...ASK, finish_line: '- `true`' });
+  await s.srv.personPost(s.id, `#${seq} no`);
+  await s.call('swarm_decide', { kind: 'answered', what: 'it stays', answers: seq, person_post: seq + 1 });
+  assert.match(s.plan().finishLine.text, /0 failures/);
+});
+
+// ---- Approved designs ----
+
+test('designs: a plan that names an approved design nobody saved is refused, and passes once it is saved', async () => {
+  const s = await setup().start();
+  const section = (body) => PLAN.replace(DONE, `${DONE}## Approved designs\n${body}\n\n`);
+  assert.match(await s.failures(section('- `Guild House.dc.html`: the hall')), /Guild House\.dc\.html.*never saved.*herdr-swarm design .* add --canvas/s);
+  assert.match(await s.failures(section('The hall as we drew it.')), /## Approved designs\n- `<Board>\.dc\.html`/);
+  assert.equal(await s.failures(section('None.')), '');
+  const canvas = path.join(s.tmp, 'canvas');
+  fs.mkdirSync(canvas);
+  fs.writeFileSync(path.join(canvas, 'canvas.json'), '{}');
+  fs.writeFileSync(path.join(canvas, 'Guild House.dc.html'), 'x');
+  await s.srv.design(s.id, 'add', ['--canvas', canvas, '--board', 'Guild House']);
+  assert.equal(await s.failures(section('- `Guild House.dc.html`: the hall')), '');
+  assert.match(await s.failures(section('- `Guild House.dc.html` and `MyGuild House.dc.html`')), /MyGuild House\.dc\.html/);
+  const t = Date.now();
+  await s.failures(section('.dc.html '.repeat(20000)));
+  assert.ok(Date.now() - t < 5000, 'a long section is not slow');
+});
+
+// ---- Model and effort per agent ----
+
+test('agents: the plan names each one with model, effort and reason, or it is refused with the exact form', async () => {
+  const s = await setup().start();
+  const line = (re) => PLAN.replace(re, '');
+  assert.match(await s.failures(PLAN.replace(AGENTS, '')), /no "## Agents" section.*## Agents\n- size: medium\n- <name> \(<role>\): <provider> <model> <effort>, because <reason>/s);
+  assert.match(await s.failures(line(/- size.*\n/)), /size: small, medium or large/);
+  assert.match(await s.failures(line(/- ui-dev \(.*\n/)), /@ui-dev owns step 2/);
+  assert.match(await s.failures(line(/- check .*\n/)), /nobody who checks/);
+  assert.match(await s.failures(PLAN.replace('sonnet medium', 'sonnet')), /"- ui-dev \(builder\): claude sonnet, because/);
+  assert.match(await s.failures(PLAN.replace(', because it is routine work', '')), /- ui-dev \(builder\): claude sonnet medium/);
+  assert.match(await s.failures(PLAN.replace('- check ', '- ui-dev ')), /@ui-dev twice/);
+  assert.equal(await s.failures(PLAN), '');
+});
+
+test('agents: each one starts with exactly the model and effort of the approved plan, set before its brief is sent', async () => {
+  const s = await setup().approve();
+  s.write(PLAN.replaceAll('opus', 'haiku'));
+  const r = await s.add('core-dev');
+  assert.deepEqual([r.provider, r.model, r.effort], ['claude', 'opus', 'high']);
+  const run = s.calls.find((c) => c[0] === 'hc' && c[1] === 'run' && c.includes('core-dev'));
+  assert.equal(run[run.indexOf('--model') + 1], 'opus');
+  const set = s.calls.findIndex((c) => c.includes('set_thinking'));
+  assert.deepEqual(JSON.parse(s.calls[set].at(-1)), { level: 'high' });
+  assert.ok(set < s.calls.findIndex((c) => c[1] === 'send' && c[2] === r.terminal));
+  assert.equal(s.members()['core-dev'].effort, 'high');
+  for (const other of [{ model: 'haiku' }, { effort: 'low' }, { provider: 'codex' }]) {
+    await assert.rejects(s.add('ui-dev', other), (e) => e.message.includes('claude sonnet medium'), JSON.stringify(other));
+  }
+  assert.deepEqual([(await s.add('ui-dev-fix')).model, s.members()['ui-dev-fix'].effort], ['sonnet', 'medium'], 'a second agent for the same work');
+  await assert.rejects(s.add('check'), /workspace: "reviewer"/);
+  assert.equal((await s.check()).effort, 'high');
+});
+
+test('agents: one the plan does not name needs all of it, and is recorded as a decision', async () => {
+  const s = await setup().approve();
+  const all = { provider: 'claude', model: 'haiku', effort: 'low', reason: 'the docs were forgotten' };
+  for (const k of Object.keys(all)) await assert.rejects(s.add('docs', { ...all, [k]: undefined }), new RegExp(k), k);
+  assert.equal(s.calls.filter((c) => c[1] === 'run').length, 0);
+  await s.add('docs', all);
+  const d = s.posts().find((p) => p.decision).decision;
+  assert.equal(d.kind, 'made');
+  assert.match(d.what, /@docs.*claude haiku low/);
+  assert.equal(d.why, all.reason);
+});
+
+test('agents: when the effort cannot be set the agent is stopped, the board says so, and only then may another be used', async () => {
+  for (const [chat, why] of [[{ refuse: 'no such level' }, /no such level/], [{ ignore: true }, /runs medium/], [{ levels: ['low', 'medium'] }, /offers low, medium/]]) {
+    const s = await setup({ chat }).approve();
+    await assert.rejects(s.add('core-dev'), why);
+    assert.equal(s.live.size, 0);
+    assert.equal(s.members()['core-dev'], undefined);
+    assert.equal(s.sent.filter((m) => /core-dev/.test(m.text)).length, 0, 'no brief went out');
+    const post = s.posts().at(-1);
+    assert.equal(post.kind, 'blocked');
+    assert.match(post.text, /@core-dev did not start.*high/s);
+    await assert.rejects(s.add('core-dev', { effort: 'medium' }), /reason/);
+  }
+  const s = await setup({ chat: { levels: ['low', 'medium'] } }).approve();
+  await assert.rejects(s.add('core-dev'), /offers/);
+  await s.add('core-dev', { effort: 'medium', reason: 'high is not offered' });
+  assert.match(s.posts().find((p) => p.decision).decision.what, /@core-dev.*claude opus medium.*claude opus high/);
+  assert.equal(s.members()['core-dev'].effort, 'medium');
+});
+
+test('agents: a switch keeps the effort or says that it could not, and the report lists it', async () => {
+  const chat = {};
+  const s = await setup({ chat }).approve();
+  await s.add('core-dev');
+  await s.call('swarm_switch', { name: 'core-dev', provider: 'codex', reason: 'quota' });
+  const op = s.calls.find((c) => c.includes('switch_provider'));
+  assert.equal(JSON.parse(op.at(-1)).thinking, 'high');
+  assert.equal(s.members()['core-dev'].effort, 'high');
+  chat.ignore = true;
+  const r = await s.call('swarm_switch', { name: 'core-dev', provider: 'claude', reason: 'codex was slow' });
+  assert.equal(r.switched[0].effort, 'medium');
+  assert.equal(s.members()['core-dev'].effort, 'high', 'what it should run is kept');
+  assert.match(s.posts().at(-1).text, /runs medium, not high/);
+  for (const n of [1, 2]) await s.call('swarm_decide', { kind: 'stopped', step: String(n), what: 'w', why: 'y' });
+  await s.call('swarm_report', { text: 'x' });
+  assert.match(s.posts().at(-1).text, /## Decided for you[^]*core-dev from claude opus to codex[^]*quota[^]*Undo: swarm_switch[^]*runs medium, not high/);
+  const odd = await setup({ chat: { ignore: true } }).start({ approval: false });
+  await odd.add('w', { provider: 'claude' });
+  await odd.call('swarm_switch', { name: 'w', provider: 'codex' });
+  assert.equal(JSON.parse(odd.calls.find((c) => c.includes('switch_provider')).at(-1)).thinking, undefined);
+});
+
+test('agents: only the coordinator departs from the approved plan, and nobody can post a switch that did not happen', async () => {
+  const s = await setup().approve();
+  await s.add('core-dev');
+  await s.add('ui-dev');
+  const worker = s.make(s.members()['core-dev'].terminal);
+  const as = (tool, args) => worker.callTool(tool, { swarm_id: s.id, brief: 'b', task: 't', workspace: 'split', ...args });
+  await assert.rejects(as('swarm_add', { name: 'mine', provider: 'claude', model: 'opus', effort: 'max', reason: 'I want help' }), /coordinator only/);
+  await assert.rejects(worker.callTool('swarm_switch', { swarm_id: s.id, name: 'ui-dev', provider: 'claude', model: 'opus' }), /coordinator only/);
+  await assert.rejects(s.post('core-dev', 'Switched @x', 'switched'), /reserved/);
+  await s.call('swarm_switch', { name: 'ui-dev', provider: 'claude', model: 'opus' });
+  assert.match(s.posts().at(-1).text, /claude sonnet to claude opus.*no reason given/);
+});
+
+test('agents: a quest without these rules starts them as before', async () => {
+  const s = await setup().start({ approval: false });
+  const r = await s.add('w', { provider: 'claude' });
+  assert.equal(r.model, null);
+  assert.equal(s.calls.some((c) => c.includes('set_thinking')), false);
+  await s.add('v', { provider: 'claude', model: 'opus', effort: 'low' });
+  assert.equal(s.members().v.effort, 'low');
+});
+
+// ---- Quota ----
+
+test('quota: an agent does not start on a provider that shows its quota is used up; the board says once when it returns', async () => {
+  const s = await setup().approve();
+  s.quota({ claude: [['weekly_all', 100, 48]], codex: [['codex:primary', 20, 48]] });
+  for (let i = 0; i < 2; i++) await assert.rejects(s.add('core-dev'), /claude.*used up.*20\d\d-\d\d-\d\d \d\d:\d\d/s);
+  assert.equal(s.calls.some((c) => c[1] === 'run'), false);
+  assert.equal(s.posts().filter((p) => p.kind === 'rate-limit' && /20\d\d-/.test(p.text)).length, 1);
+  await assert.rejects(s.add('core-dev', { provider: 'codex', model: 'default' }), /reason/);
+  await s.add('core-dev', { provider: 'codex', model: 'default', reason: 'claude is used up' });
+  const d = s.posts().find((p) => p.decision).decision;
+  assert.match(d.what, /codex default high, not claude opus high/);
+  assert.match(d.evidence, /used up/);
+  await s.add('ui-dev', { reason: 'extra usage is paid for' });
+  assert.match(s.posts().filter((p) => p.decision).at(-1).decision.what, /@ui-dev.*claude.*used up/, 'the person may have paid for more, so it can go on, but not in silence');
+});
+
+test('quota: no number is made up: missing, broken, old, failed or already reset means not shown, and the agent starts', async () => {
+  const full = { claude: [['weekly_all', 100, 48]] };
+  for (const [what, write] of Object.entries({
+    missing: () => {},
+    broken: (s) => fs.writeFileSync(path.join(s.appHome, 'shared.json'), '{"usage-limits.state": {"claude": {"report": {"windows": "x'),
+    odd: (s) => fs.writeFileSync(path.join(s.appHome, 'shared.json'), '{"usage-limits.state": {"claude": {"report": {"status": "ok", "observedAt": 9e12, "windows": [null, 5]}}}}'),
+    old: (s) => s.quota(full, { ageMin: 90 }),
+    failed: (s) => s.quota(full, { status: 'error' }),
+    reset: (s) => s.quota({ claude: [['weekly_all', 100, -1]] }),
+  })) {
+    const s = await setup().approve();
+    write(s);
+    if (what !== 'reset') assert.equal((await s.srv.callTool('swarm_models', {})).quota.claude.shown, false, what);
+    await s.add('core-dev');
+  }
+  const s = await setup().start();
+  s.quota({ claude: [['weekly_all', 71, 48]] });
+  const { quota } = await s.srv.callTool('swarm_models', {});
+  assert.equal(quota.claude.windows[0].usedPercent, 71);
+  assert.equal(quota.codex.shown, false);
+});
+
+test('quota: a limit for one model stops only that model, and "auto" goes past a provider that is used up', async () => {
+  const s = await setup().approve();
+  s.quota({ claude: [['weekly_all', 10, 48], ['weekly_scoped:Opus', 100, 48]] });
+  await assert.rejects(s.add('core-dev'), /used up/);
+  await s.add('ui-dev');
+  const t = await setup().start();
+  t.quota({ claude: [['weekly_all', 100, 48]], antigravity: [['gemini-weekly', 100, 48], ['3p-weekly', 5, 48]] });
+  assert.equal((await t.check('map', { role: 'researcher', provider: undefined })).provider, 'codex');
+  const old = await setup().start({ approval: false });
+  old.quota({ claude: [['weekly_all', 100, 48]] });
+  assert.equal((await old.add('w', { provider: 'claude' })).provider, 'claude', 'a quest without these rules goes on as before');
+});
+
+test('quota: when an agent hits its limit, the coordinator is told when it can go on', async () => {
+  const chat = {};
+  const s = await setup({ chat }).approve();
+  await s.add('core-dev');
+  s.quota({ claude: [['weekly_all', 100, 48]] });
+  chat.rateLimit = { message: 'limit reached' };
+  await s.srv.runWatchdogTick({ swarmId: s.id });
+  assert.match(s.posts().find((p) => p.from === 'watchdog').text, /can go on 20\d\d-\d\d-\d\d \d\d:\d\d/);
+});
+
+// ---- Small jobs ----
+
+const SMALL = ONE.replace('size: medium', 'size: small');
+const CHECKED = `${SMALL}### Step 2: test\n- owner: check\n- owns: test/\n- done: VERIFIED\n`;
+
+test('small job: saved as smallJob in plan.json, and proposed with one researcher and no Council', async () => {
+  const s = await setup().start({ small_job: true });
+  assert.equal(s.plan().smallJob, true);
+  assert.equal((await setup().start()).plan().smallJob, undefined);
+  await s.check('map', { role: 'researcher', provider: 'claude' });
+  assert.equal(await s.failures(CHECKED), '', 'a step that only checks is no building step');
+  await s.srv.approve(s.id);
+  assert.deepEqual([s.plan().smallJob, s.plan().size, s.plan().stage], [true, 'small', 'forge']);
+  await assert.rejects(s.replan({ small_job: false }), /approved/);
+});
+
+test('small job: refused with more than one building step; then more researchers join and the Council has to meet', async () => {
+  const s = await setup().start({ small_job: true });
+  await s.check('map', { role: 'researcher', provider: 'claude' });
+  await assert.rejects(s.check('risk', { role: 'researcher', provider: 'claude' }), /small job has one researcher.*small_job: false/s);
+  const two = PLAN.replace('size: medium', 'size: small');
+  assert.match(await s.failures(two), /small job has one building step, and this plan has 2.*small_job: false.*Council/s);
+  assert.match(await s.failures(two.replace('ui-dev (builder)', 'ui-dev (verifier)')), /^$/, 'the plan says who builds');
+  assert.match(await s.failures(ONE), /size: small/);
+  await s.replan({ small_job: false });
+  assert.equal(s.plan().smallJob, false);
+  assert.match(await s.failures(PLAN), /was a small job.*researchers.*swarm_council/s);
+  await s.check('risk', { role: 'researcher', provider: 'claude' });
+  await assert.rejects(s.replan({ small_job: true }), /2 researchers/);
+  assert.match(await setup().start().then((t) => t.failures(SMALL)), /small_job: true/);
+});
+
+test('small job: changing it on a proposed plan takes the plan back, and an older quest cannot be made one', async () => {
+  const s = await setup().start();
+  assert.equal(await s.failures(ONE), '');
+  await s.replan({ small_job: true });
+  assert.equal(s.plan().council.state, 'drafting');
+  await assert.rejects(s.srv.approve(s.id), /not awaiting approval/);
+  const old = await setup().start({ approval: false });
+  await assert.rejects(old.replan({ small_job: true }), /older|switched off/);
+  await s.check('map', { role: 'researcher', provider: 'claude' });
+  await assert.rejects(s.make(s.members().map.terminal).callTool('swarm_plan', { swarm_id: s.id, title: 'Q', small_job: false }), /coordinator only/);
+});
+
+// ---- Test results ----
+
+/** A real repository in the quest's folder; `commit({ file: text })` returns the short hash. */
+function repo(s) {
+  const git = (...a) => execFileSync('git', ['-C', s.cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  git('init', '-q', '-b', 'main');
+  const commit = (files) => {
+    for (const [f, text] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(s.cwd, f)), { recursive: true }); fs.writeFileSync(path.join(s.cwd, f), text); }
+    git('add', '-A');
+    git('commit', '-qm', 'x');
+    return git('rev-parse', '--short', 'HEAD');
+  };
+  return { git, commit };
+}
+
+test('results: a tester answers VERIFIED, NOT VERIFIED or INCONCLUSIVE with commit and step, in the words testers use', async () => {
+  const s = setup({ git: true });
+  const { commit } = repo(s);
+  const c = commit({ 'src/core/a.js': '1', 'src/ui/b.js': '1' });
+  await s.approve();
+  const brief = (await s.check(), s.sent.find((m) => /Assignment for @check/.test(m.text)).text);
+  assert.match(brief, /VERIFIED <commit> step <number>/);
+  assert.match(brief, /INCONCLUSIVE/);
+  for (const [text, result, step] of [
+    [`VERIFIED ${c} (step 2, fix round 1 checked as diff). No new findings.`, 'VERIFIED', '2'],
+    [`@coordinator NOT VERIFIED: step 1 at ${c}, tested with the layout`, 'NOT VERIFIED', '1'],
+    [`**VERIFIED**: step 1 at ${c} (merge). Three small things are left`, 'VERIFIED', '1'],
+    [`INCONCLUSIVE ${c} step 1: the simulator would not start`, 'INCONCLUSIVE', '1'],
+    [`verified ${c} whole quest`, 'VERIFIED', 'whole'],
+  ]) {
+    await s.post('check', text, 'review');
+    const { verdict } = s.posts().at(-1);
+    assert.deepEqual([verdict.result, verdict.step, verdict.commit.startsWith(c), verdict.commit.length], [result, step, true, 40], text);
+  }
+  const shape = /VERIFIED <commit> step <number>/;
+  for (const text of ['All good, tests pass.', `VERIFIED step 1`, `VERIFIED ${c}`, `VERIFIED ${c} step 9`, 'VERIFIED 0123456789 step 1', `Looks fine. VERIFIED ${c} step 1`]) {
+    await assert.rejects(s.post('check', text), shape, text);
+  }
+  await s.post('check', 'a question about step 1', 'message');
+  const r = await s.post('check', `INCONCLUSIVE ${c} step 1: no device`);
+  assert.equal(s.posts().at(-1).kind, 'review', 'only a pass ends the step');
+  assert.match(r.note, /not a pass/);
+  await s.add('core-dev');
+  await s.post('core-dev', `VERIFIED ${c} step 1`);
+  assert.equal(s.posts().at(-1).verdict, undefined, 'a builder does not check itself');
+});
+
+test('results: the report waits until every building step is VERIFIED for the code as it is at the end', async () => {
+  const s = setup({ git: true });
+  const { commit, git } = repo(s);
+  const c1 = commit({ 'src/core/a.js': '1', 'src/ui/b.js': '1' });
+  await s.approve();
+  await s.check();
+  const report = (args) => s.call('swarm_report', { text: 'Built.', ...args });
+  const say = (text) => s.post('check', text, 'review');
+  await assert.rejects(report(), /step 1 \(core\): no result.*step 2 \(ui\): no result.*"stopped"/s);
+  await say(`VERIFIED ${c1} step 1`);
+  await say(`INCONCLUSIVE ${c1} step 2: no screen`);
+  await assert.rejects(report(), (e) => /step 2 \(ui\): INCONCLUSIVE/.test(e.message) && !/step 1/.test(e.message));
+  await say(`VERIFIED ${c1} step 2`);
+  const c2 = commit({ 'src/core/a.js': '2', 'docs/x.md': 'x' });
+  await assert.rejects(report(), (e) => /step 1 \(core\).*older code.*src\/core\/a\.js/s.test(e.message) && !/step 2/.test(e.message));
+  assert.match((await report({ commit: c1 }).then(() => s.posts().at(-1).text)), new RegExp(`## Tested\\n.*${c1}[^]*step 1 \\(core\\): VERIFIED`), 'the coordinator names the final commit when it is not checked out');
+  await s.srv.personPost(s.id, 'go on');
+  await say(`VERIFIED ${c2} whole quest`);
+  await report();
+  assert.match(s.posts().at(-1).text, /whole quest: VERIFIED/i);
+  await s.srv.personPost(s.id, 'go on');
+  commit({ 'src/ui/b.js': '3' });
+  await s.call('swarm_decide', { kind: 'stopped', step: '2', why: 'two rounds fixed nothing', what: 'a real phone' });
+  await report();
+  assert.match(s.posts().at(-1).text, /^## Needs you\n- Stopped: step 2.*two rounds fixed nothing.*a real phone/);
+  await s.srv.personPost(s.id, 'go on');
+  await say(`VERIFIED ${git('rev-parse', 'HEAD')} step 2`);
+  await report();
+  assert.match(s.posts().at(-1).text, /^## Needs you\n- Nothing/, 'a step that passed later is not stopped any more');
+  await s.srv.personPost(s.id, 'go on');
+  await assert.rejects(report({ commit: '--output=x' }), /commit/);
+});
+
+test('results: two testers that disagree on one commit are no pass, and a step taken out of the plan file still counts', async () => {
+  const s = setup({ git: true });
+  const c = repo(s).commit({ 'src/core/a.js': '1' });
+  await s.approve();
+  for (const n of ['check', 'check-two']) await s.check(n);
+  await s.post('check-two', `NOT VERIFIED ${c} step 1: it loses posts`, 'review');
+  await s.post('check', `VERIFIED ${c} step 1`);
+  await s.post('check', `VERIFIED ${c} step 2`);
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /step 1 \(core\): NOT VERIFIED .*@check-two/);
+  s.write(PLAN.replace(step(1, 'core', 'core-dev', 'src/core/'), ''));
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /step 1 \(core\)/);
+  await s.post('check-two', `VERIFIED ${c} step 1, I was wrong`);
+  await s.call('swarm_report', { text: 'x' });
+});
+
+test('results: a step whose files git does not know is compared as a whole, and without git the report says so', async () => {
+  const s = setup({ git: true });
+  const { commit } = repo(s);
+  const c = commit({ 'README.md': '1' });
+  s.write(ONE.replace('src/core/', 'nothing, read only'));
+  await s.approve();
+  await s.check();
+  await s.post('check', `VERIFIED ${c} step 1`);
+  commit({ 'README.md': '2' });
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /README\.md/);
+  const none = await setup().approve();
+  await none.check();
+  for (const n of [1, 2]) await none.post('check', `VERIFIED 1234567 step ${n}`);
+  await none.call('swarm_report', { text: 'x' });
+  assert.match(none.posts().at(-1).text, /not checked by git/);
+});
+
+test('results: a test result counts only from the tester\'s own terminal', async () => {
+  const s = await setup().approve();
+  await s.check();
+  await s.add('core-dev');
+  const as = (terminal) => s.make(terminal).callTool('swarm_post', { swarm_id: s.id, from: 'check', text: 'VERIFIED 1234567 step 1', kind: 'done' });
+  for (const terminal of [s.members()['core-dev'].terminal, 't1', 't99']) await assert.rejects(as(terminal), /only @check/i, terminal);
+  await as(s.members().check.terminal);
+  assert.equal(s.posts().at(-1).verdict.step, '1');
+});
+
+test('results: editing the plan file after approval changes neither who built a step nor which files count', async () => {
+  const s = setup({ git: true });
+  const { commit } = repo(s);
+  const c = commit({ 'src/core/a.js': '1', 'docs/x.md': '1' });
+  s.write(ONE);
+  await s.approve();
+  await s.check();
+  await s.check('core-dev', { role: 'verifier' });
+  s.write(ONE.replace('- owner: core-dev', '- owner: someone').replace('- owns: src/core/', '- owns: docs/'));
+  await s.post('core-dev', `VERIFIED ${c} step 1`);
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /no result by a tester/, 'the approved owner does not test its own step');
+  await s.post('check', `VERIFIED ${c} step 1`);
+  commit({ 'src/core/a.js': '2' });
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /src\/core\/a\.js/, 'the approved files still count');
+});
+
+test('results: a path added after approval does not narrow a step that is compared as a whole', async () => {
+  const s = setup({ git: true });
+  const { commit } = repo(s);
+  const c = commit({ 'README.md': '1', 'docs/x.md': '1' });
+  s.write(ONE.replace('src/core/', 'nothing, read only'));
+  await s.approve();
+  await s.check();
+  await s.post('check', `VERIFIED ${c} step 1`);
+  s.write(ONE.replace('src/core/', 'docs/'));
+  commit({ 'README.md': '2', 'docs/x.md': '2' });
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /README\.md/);
+});
+
+test('results: testers that disagree on the whole quest are no pass, and neither is a result git never saw', async () => {
+  const s = setup({ git: true });
+  s.write(ONE);
+  await s.approve();
+  for (const n of ['check', 'check-two']) await s.check(n);
+  await s.post('check', 'VERIFIED 1234567 step 1');
+  const c = repo(s).commit({ 'src/core/a.js': '1' });
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /git never checked/);
+  await s.post('check-two', `NOT VERIFIED ${c} whole quest: it crashes`);
+  await s.post('check', `VERIFIED ${c} whole quest`);
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /whole quest: NOT VERIFIED .*@check-two/);
+  await s.post('check', `VERIFIED ${c} step 1`);
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /whole quest: NOT VERIFIED/);
+  await s.post('check-two', `VERIFIED ${c} whole quest`);
+  await s.call('swarm_report', { text: 'x' });
+});
+
+test('results: a researcher from before the approval was never told the form, so it can still sign off; its test result counts', async () => {
+  const s = await setup().start();
+  await s.check('check', { provider: 'claude' });
+  assert.equal(await s.failures(), '');
+  await s.srv.approve(s.id);
+  await s.post('check', 'found nothing more');
+  assert.deepEqual([s.posts().at(-1).kind, s.posts().at(-1).verdict], ['done', undefined]);
+  await s.post('check', 'NOT VERIFIED 1234567 step 1');
+  assert.deepEqual([s.posts().at(-1).kind, s.posts().at(-1).verdict.result], ['review', 'NOT VERIFIED']);
+});
+
+test('results: before approval, and on a quest without these rules, reviewers post and the coordinator reports as before', async () => {
+  const s = await setup().start();
+  await s.check('map', { role: 'reviewer', provider: 'claude' });
+  await s.post('map', 'found three things');
+  assert.equal(s.posts().at(-1).kind, 'done');
+  const old = await setup().approve();
+  old.edit((p) => { delete p.rules; });
+  await old.check();
+  await old.post('check', 'all good');
+  await old.call('swarm_report', { text: 'Built.' });
+  assert.equal(old.plan().stage, 'keep');
+});
+
+// ---- The skill ----
+
+test('skill: its plan template passes the check it describes, and it names every rule', async () => {
+  const skill = fs.readFileSync(path.join(LIB, 'skill', 'quest', 'SKILL.md'), 'utf8');
+  const template = /```md\n([^]*?)\n```/.exec(skill)[1];
+  const s = await setup().start();
+  const filled = template.replace('- `<Board>.dc.html`: <what it shows> (or "None")', 'None').replace('- owns: path/c/', '- owns: path/c/').replaceAll('<worker name>', 'dev').replaceAll('<tester name>', 'check');
+  assert.equal(await s.failures(filled), '');
+  for (const rule of ['Done when', 'swarm_decide', 'INCONCLUSIVE', 'two fix rounds', 'last look', 'What needs|what needs', 'Approved designs', 'Picking up again', 'small_job', 'Ask early', 'quota', 'quest-lessons']) assert.match(skill, new RegExp(rule), rule);
+});
+
+// ---- The lock: the check still holds at the write ----
+
+const LIB = path.resolve(import.meta.dirname, '..');
+const child = `
+  import fs from 'node:fs';
+  import path from 'node:path';
+  const store = await import(${JSON.stringify(path.join(LIB, 'lib', 'store.mjs'))});
+  const { createServer } = await import(${JSON.stringify(path.join(LIB, 'bin', 'herdr-swarm.mjs'))});
+  const [appHome, id] = process.argv.slice(1);
+  const exec = async (file, args) => ({ code: file === 'git' ? 128 : 0, stdout: args[0] === 'ls' ? '{"terminals":[]}' : '{}', stderr: '' });
+  const env = { HOME: appHome, get HC_TERMINAL_ID() { return process.env.AS ?? 't1'; } };
+  const srv = createServer({ appHome, exec, platform: 'linux', watchdogMs: 0, earlyPassMs: [], env });
+  const call = (tool, args) => srv.callTool(tool, { swarm_id: id, ...args });
+`;
+const from = (name) => `process.env.AS = store.readMembers(appHome, id).members.${name}.terminal;`;
+const run = (s, body) => {
+  const kid = spawn(process.execPath, ['--input-type=module', '-e', `${child}\n${body}\nprocess.exit(0);`, s.appHome, s.id], { stdio: ['ignore', 'pipe', 'pipe'] });
+  kid.err = '';
+  kid.stderr.on('data', (d) => { kid.err += d; });
+  kid.ended = new Promise((resolve) => kid.once('exit', resolve));
+  return kid;
+};
+
+/**
+ * Runs `first` in one process and holds it at its first write to `file`, so between its check and its write; then runs
+ * `second` in another. The first goes on when the second has ended, or after 3 s: with the lock the second waits for it.
+ */
+async function between(s, file, first, second) {
+  const done = path.join(s.tmp, 'second-ended');
+  fs.rmSync(done, { force: true });
+  const hold = `let armed = true;
+    const nap = new Int32Array(new SharedArrayBuffer(4));
+    for (const name of ['renameSync', 'appendFileSync']) {
+      const real = fs[name];
+      fs[name] = function (...a) {
+        if (armed && a.some((x) => typeof x === 'string' && x.endsWith(${JSON.stringify(`/${file}`)}))) {
+          armed = false;
+          fs.writeSync(1, 'held\\n');
+          for (let t = Date.now(); !fs.existsSync(${JSON.stringify(done)}) && Date.now() - t < 3000;) Atomics.wait(nap, 0, 0, 10);
+        }
+        return real.apply(this, a);
+      };
+    }`;
+  const a = run(s, `${hold}\n${first}`);
+  await new Promise((resolve) => { a.stdout.on('data', (d) => String(d).includes('held') && resolve()); a.once('exit', resolve); });
+  const b = run(s, second);
+  const endB = b.ended.then((code) => { fs.writeFileSync(done, ''); return code; });
+  return { ends: await Promise.all([a.ended, endB]), err: a.err + b.err };
+}
+
+test('lock: two answers to one question at once give one answer', async () => {
+  const s = await setup().start();
+  const { seq } = await s.call('swarm_decide', ASK);
+  await s.srv.personPost(s.id, 'yes');
+  const answer = `await call('swarm_decide', { kind: 'answered', what: 'go', answers: ${seq}, person_post: ${seq + 1} });`;
+  const { ends, err } = await between(s, 'board.jsonl', answer, answer);
+  assert.deepEqual(ends.sort(), [0, 1], err);
+  assert.equal(s.posts().filter((p) => p.decision?.kind === 'answered').length, 1);
+});
+
+test('lock: a plan file with another finish line cannot slip in while the plan is being approved', async () => {
+  const s = await setup().start();
+  await s.call('swarm_propose');
+  const other = path.join(s.tmp, 'other.md');
+  fs.writeFileSync(other, PLAN.replace(DONE, OTHER));
+  const { ends, err } = await between(s, 'plan.json', `await srv.approve(id);`, `await call('swarm_plan', { title: 'Q', plan_file: ${JSON.stringify(other)} });`);
+  assert.deepEqual(ends, [0, 1], err);
+  assert.equal(s.plan().planFile, s.planFile);
+  assert.match(s.plan().finishLine.text, /0 failures/);
+});
+
+test('lock: the finish line a report shows is the one the quest ends with', async () => {
+  const s = await setup().approve();
+  await s.prove();
+  const { seq } = await s.call('swarm_decide', { ...ASK, finish_line: '- `true`' });
+  await s.srv.personPost(s.id, `#${seq} yes`);
+  const answer = `await call('swarm_decide', { kind: 'answered', what: 'go', answers: ${seq}, person_post: ${seq + 1} });`;
+  const { ends, err } = await between(s, 'board.jsonl', `await call('swarm_report', { text: 'x' });`, answer);
+  assert.deepEqual(ends, [0, 1], err);
+  assert.ok(s.posts().find((p) => p.kind === 'report').text.includes(s.plan().finishLine.text));
+});
+
+test('lock: two agents refused for the same quota at once give one post', async () => {
+  const s = await setup().approve();
+  s.quota({ claude: [['weekly_all', 100, 48]] });
+  const add = (name) => `await call('swarm_add', { name: '${name}', workspace: 'split', brief: 'b' }).catch((e) => { if (!/used up/.test(e.message)) throw e; });`;
+  const { ends, err } = await between(s, 'board.jsonl', add('core-dev'), add('ui-dev'));
+  assert.deepEqual(ends, [0, 0], err);
+  assert.equal(s.posts().filter((p) => p.kind === 'rate-limit').length, 1);
+});
+
+test('lock: a quest cannot become a small job while its plan is being approved', async () => {
+  const s = await setup().start();
+  await s.call('swarm_propose');
+  const { ends, err } = await between(s, 'plan.json', `await srv.approve(id);`, `await call('swarm_plan', { title: 'Q', small_job: true });`);
+  assert.deepEqual(ends, [0, 1], err);
+  assert.match(err, /The plan is approved/);
+  assert.deepEqual([s.plan().smallJob, s.plan().stage], [undefined, 'forge']);
+});
+
+test('lock: a report cannot go out on a result that has just been taken back', async () => {
+  const s = await setup().approve();
+  await s.prove();
+  const { ends, err } = await between(s, 'board.jsonl', `${from('check')} await call('swarm_post', { from: 'check', to: ['coordinator'], kind: 'review', text: 'NOT VERIFIED 1234567 step 1: it hangs' });`, `await call('swarm_report', { text: 'x' });`);
+  assert.deepEqual(ends, [0, 1], err);
+  assert.equal(s.plan().stage, 'forge');
+});
+
+test('lock: a test result given just as the plan is approved is saved as one', async () => {
+  const s = await setup().start();
+  await s.check('check', { provider: 'claude' });
+  await s.call('swarm_propose');
+  const { ends, err } = await between(s, 'plan.json', `await srv.approve(id);`, `${from('check')} await call('swarm_post', { from: 'check', to: ['coordinator'], kind: 'done', text: 'VERIFIED 1234567 step 1' });`);
+  assert.deepEqual(ends, [0, 0], err);
+  assert.equal(s.posts().at(-1).verdict?.step, '1');
+});
+
+test('lock: a report that began before the approval does not go out without the results', async () => {
+  const s = await setup().start();
+  await s.call('swarm_propose');
+  const { ends, err } = await between(s, 'plan.json', `await srv.approve(id);`, `await call('swarm_report', { text: 'x' });`);
+  assert.deepEqual(ends, [0, 1], err);
+  assert.match(err, /approved while|no result/);
+  assert.equal(s.plan().stage, 'forge');
+});

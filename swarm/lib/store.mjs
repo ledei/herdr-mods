@@ -312,6 +312,7 @@ function endsMidLine(file) {
   return text !== '' && !text.endsWith('\n');
 }
 
+/** Numbers and saves a post. `text` may be a function of its number, for a post that names itself. */
 export function appendPost(appHome, swarmId, entryInput) {
   const p = swarmPaths(appHome, swarmId);
   return withSwarmLock(appHome, swarmId, () => {
@@ -319,16 +320,19 @@ export function appendPost(appHome, swarmId, entryInput) {
     if (!fs.existsSync(p.dir)) throw new Error(`Unknown swarm_id "${swarmId}": the quest was removed`);
     ensureDir(p.logsDir);
     const lastSeq = readPosts(appHome, swarmId).reduce((max, post) => Math.max(max, Number(post.seq) || 0), 0);
+    const seq = lastSeq + 1;
     const entry = {
-      seq: lastSeq + 1,
+      seq,
       ts: entryInput.ts ?? Date.now(),
       from: entryInput.from,
       to: Array.isArray(entryInput.to) ? entryInput.to : [],
-      text: String(entryInput.text ?? ''),
+      text: String((typeof entryInput.text === 'function' ? entryInput.text(seq) : entryInput.text) ?? ''),
       channel: entryInput.channel || 'general',
       kind: entryInput.kind || 'message',
       ...(entryInput.screenshot ? { screenshot: entryInput.screenshot } : {}),
       ...(entryInput.as_person ? { as_person: true } : {}),
+      ...(entryInput.decision ? { decision: entryInput.decision } : {}),
+      ...(entryInput.verdict ? { verdict: entryInput.verdict } : {}),
     };
     // A writer that died or ran out of disk mid-line left no newline: start on a new line, or both posts are unreadable.
     fs.appendFileSync(p.board, `${endsMidLine(p.board) ? '\n' : ''}${JSON.stringify(entry)}\n`, { mode: 0o600 });
@@ -628,6 +632,7 @@ export function buildWorkerBrief({
   logPath,
   designs = [],
   questDir = '',
+  verdictRule = '',
 }) {
   const ownershipRule =
     workspace === 'reviewer' || role === 'reviewer' || role === 'verifier'
@@ -650,6 +655,7 @@ export function buildWorkerBrief({
     `   - Call swarm_read(swarm_id="${swarmId}", reader="${name}") to catch up on board messages.`,
     `   - When done, blocked, or handing off to a teammate (e.g. @verifier or @coordinator), call swarm_post(swarm_id="${swarmId}", from="${name}", text="...") citing TOUCHED files, proof commands run, and any blockers.`,
     `   - Your final post when finished MUST use kind="done" (swarm_post(..., kind="done")): the plan marks your step complete only from that. Use kind="blocked" when you cannot continue.`,
+    ...(verdictRule ? [`   - Your test result: ${verdictRule}.`] : []),
     '   - @mentions wake targets automatically via hc send (0 tokens while idle); do not sleep/poll in a loop.',
     '4. Never stop or restart shared servers, databases, or simulators you did not start.',
     '5. Side panel: to act on the page the person is looking at, run `herdr-panel take browser|simulator --why "<what you check>"` first (a banner names you; they can take it back); otherwise use your own tab (`herdr-panel open browser --new`). Reviewers and verifiers never use Atelier: read the approved designs in the Plan tab.',

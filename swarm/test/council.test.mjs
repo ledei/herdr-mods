@@ -10,7 +10,7 @@ import { readMembers, readPlan, readPosts, updatePlan } from '../lib/store.mjs';
 
 const { checkPlanFile, namesFinding } = gate;
 
-const STEPS = '# Plan\n\n### Step 1: core\n- owner: core-dev\n- owns: src/core/\n- done: tests pass\n';
+const STEPS = '# Plan\n\n### Step 1: core\n- owner: core-dev\n- owns: src/core/\n- done: tests pass\n\n## Done when\n- `npm test` ends with 0 failures\n\n## Agents\n- size: medium\n- core-dev (builder): claude opus default, because it is the riskiest part\n- check (verifier): claude opus default, because it has to find what others missed\n';
 const GOOD = `${STEPS}\n## What the Council settled\n- Agreed: one queue is enough (@map, @risk)\n- Disputed: none\n`;
 
 function setup() {
@@ -457,6 +457,21 @@ test('disputesIn: only a line that starts with Disputed: counts, and only a bare
   assert.deepEqual(gate.disputesIn('Disputed:\n- a lock, with @map'), ['a lock, with @map'], 'written under it as a list');
 });
 
+test('namesFinding stays fast on a post with very many references: it runs while the quest is locked', () => {
+  const posts = Array.from({ length: 200 }, (_, i) => ({ seq: i + 1, from: i % 2 ? 'risk' : 'map', to: ['coordinator'], text: `finding ${i} ${'some words about the queue '.repeat(40)}` }));
+  const counts = (text) => namesFinding({ seq: 500, from: 'map', to: ['risk'], text }, posts, ['map', 'risk']);
+  for (const [name, one] of Object.entries({ 'one post': () => '#2 "not in there at all" ', 'every post': (i) => `#${(i % 200) + 1} "not in there at all" ` })) {
+    const refs = (n) => Array.from({ length: n }, (_, i) => one(i)).join('');
+    // Ten times the text may take about ten times the work, never a hundred. Processor time, and the best of up to five
+    // runs, because the Mac may be busy.
+    const cost = (text) => { const c0 = process.cpuUsage(); assert.equal(counts(text), false); const c = process.cpuUsage(c0); return (c.user + c.system) / 1000; };
+    let [few, many] = [Infinity, Infinity];
+    for (let run = 0; run < 5 && !(many < 40 * Math.max(few, 1)); run++) [few, many] = [Math.min(few, cost(refs(100))), Math.min(many, cost(refs(1000)))];
+    assert.ok(many < 40 * Math.max(few, 1), `${name}: ${few.toFixed(1)} ms for 100 references, ${many.toFixed(1)} ms for 1,000`);
+    assert.equal(counts(`${refs(1000)} #2 "words about the queue" but only when two processes write at once`), true);
+  }
+});
+
 test('disputesIn stays fast on long odd text: it runs while the quest is locked', () => {
   const n = 30_000;
   for (const [name, text] of Object.entries({
@@ -486,7 +501,7 @@ test('"none, except ..." is a dispute, and its author is told at once how to say
   assert.match(r.note, /disputed.*"Disputed: none"/i);
   await s.report('risk');
   assert.match((await s.call('swarm_propose')).failures.join('\n'), /@map.*none, except @risk on the lock/s);
-  assert.equal((await s.post('map', 'coordinator', 'Disputed: none', 'done')).note, undefined);
+  assert.match((await s.post('map', 'coordinator', 'Disputed: none\nThe lock is still wrong though.', 'done')).note, /saved as: no disputes.*sign off again/i, 'it sees what was saved, whatever else it wrote');
   assert.equal((await s.call('swarm_propose')).ok, true, 'withdrawn by its author');
 });
 

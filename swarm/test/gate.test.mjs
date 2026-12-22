@@ -9,7 +9,7 @@ import { checkPlanFile } from '../lib/gate.mjs';
 
 const step = (n, name, owner, owns, done, after) =>
   `### Step ${n}: ${name}\n${owner ? `- owner: ${owner}\n` : ''}${owns ? `- owns: ${owns}\n` : ''}${done ? `- done: ${done}\n` : ''}${after ? `- after: ${after}\n` : ''}\n`;
-const GOOD = `# Plan\n\n## Goal\nx\n\n${step(1, 'core', 'core-dev', 'src/core/', 'tests pass')}${step(2, 'ui', 'ui-dev', 'src/ui/', 'screenshot ok')}`;
+const GOOD = `# Plan\n\n## Goal\nx\n\n${step(1, 'core', 'core-dev', 'src/core/', 'tests pass')}${step(2, 'ui', 'ui-dev', 'src/ui/', 'screenshot ok')}\n## Done when\n- \`npm test\` ends with 0 failures\n\n## Agents\n- size: medium\n- core-dev (builder): claude opus default, because it is the riskiest part\n- ui-dev (builder): claude sonnet default, because it is routine work\n- check (verifier): claude opus default, because it has to find what others missed\n`;
 
 async function setup() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-gate-'));
@@ -110,6 +110,7 @@ test('swarm_propose runs the plan check and moves archive to council', async () 
   await h.start({ swarm_id: swarmId, plan_file: h.planFile });
   const overlap = await h.srv.callTool('swarm_propose', { swarm_id: swarmId });
   assert.equal(overlap.ok, false);
+  assert.match(overlap.failures.join('\n'), /both own/);
   assert.equal(h.plan(swarmId).stage, 'archive');
   fs.writeFileSync(h.planFile, GOOD);
   const ok = await h.srv.callTool('swarm_propose', { swarm_id: swarmId });
@@ -159,8 +160,8 @@ test('swarm_approve: CLI only, only from awaiting_approval, once; wakes the coor
   assert.deepEqual(post.to, ['coordinator']);
   assert.ok(h.sent.some((s) => s[0] === 't1' && /approved/i.test(s[1])));
   await assert.rejects(h.srv.approve(swarmId), /not awaiting/i);
-  const w = await h.srv.callTool('swarm_add', { swarm_id: swarmId, name: 'wr', provider: 'claude', workspace: 'split', brief: 'build' });
-  assert.equal(w.name, 'wr');
+  const w = await h.srv.callTool('swarm_add', { swarm_id: swarmId, name: 'core-dev', provider: 'claude', workspace: 'split', brief: 'build' });
+  assert.equal(w.name, 'core-dev');
 });
 
 test('swarm_report moves forge to keep; a post from the person moves it back, approval kept', async () => {
@@ -170,6 +171,7 @@ test('swarm_report moves forge to keep; a post from the person moves it back, ap
   await h.reviewer(swarmId);
   await h.srv.callTool('swarm_propose', { swarm_id: swarmId });
   await h.srv.approve(swarmId);
+  await h.srv.callTool('swarm_decide', { swarm_id: swarmId, kind: 'stopped', step: 'whole', why: 'this test has no tester', what: 'one' });
   const r = await h.srv.callTool('swarm_report', { swarm_id: swarmId, text: 'Built X. Proof: tests pass.' });
   assert.equal(r.stage, 'keep');
   assert.equal(h.plan(swarmId).stage, 'keep');
