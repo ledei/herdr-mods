@@ -397,7 +397,7 @@ at = until(stop_at, 2)
 a = asks("pause")
 check("pause-click", at and t <= at <= ms() and load(os.path.join(sim_dir, "stops.json"))["pid"] == helper.pid and len(a) == 1
       and a[0][1] == {"op": "pause", "key": KEY, "why": "person", "at": at} and a[0][0].startswith(f"{at:014d}-"), f"stop {at} asks {a}")
-modes = [os.stat(f).st_mode & 0o777 for f in (os.path.join(sim_dir, "stops.json"), *(os.path.join(panel_dir, "ask", n) for n, _ in a))]
+modes = [os.stat(f).st_mode & 0o777 for f in (os.path.join(sim_dir, "stops.json"), *(os.path.join(panel_dir, "ask", n) for n, _ in a)) if os.path.exists(f)]
 check("pause-files-0600", len(modes) == 2 and set(modes) == {0o600}, f"{[oct(m) for m in modes]}")
 inject(*click)
 again = until(lambda: len(asks("pause")) >= 2, 4)
