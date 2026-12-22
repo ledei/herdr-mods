@@ -242,8 +242,8 @@ const SHAPE = {
   cases: { id: isText, text: isText },
 };
 /** The saved state itself, or an error that names the field: half a file must never look like a finished quest. */
-function whole(state) {
-  const bad = (what) => fail(`The saved side quests are damaged: ${what}. Start nobody and put the file back from a copy.`);
+export function whole(state) {
+  const bad = (what) => { throw damaged(`The saved side quests are damaged: ${what}.`); };
   if (!isObject(state)) bad('there is no list');
   if (!['goal', 'tasks'].includes(state.kind)) bad('"kind" is missing');
   if (!Number.isFinite(state.seq)) bad('"seq" is missing');
@@ -268,6 +268,8 @@ const taskOf = (state, id) => state.tasks.find((t) => t.id === String(id)) ?? fa
 const tasksOf = (state, quest) => state.tasks.filter((t) => t.quest === quest.id);
 const filesOf = (state, quest) => state.files.filter((f) => f.quests.includes(quest.id));
 function fail(why) { throw new Error(why); }
+/** The error for a saved file that is gone or damaged: words for the person, and in `todo` what an agent does. */
+export const damaged = (what) => Object.assign(new Error(`${what} Nobody is started until it is repaired. No work is lost.`), { todo: 'Start nobody and put the file back from a copy.' });
 
 const label = (t) => `step ${t.id} (${t.name})`;
 const isBusy = (lane) => lane?.state === 'starting' || lane?.state === 'running';
@@ -856,7 +858,7 @@ const noPause = () => ({ you: null, quota: null, sideQuests: {}, passed: [], run
 
 /** Who paused this side quest, itself or with the whole quest: "you", "quota" or null. Without an id: the whole quest. */
 export function pausedBy(pause, id = null) {
-  if (pause && !isObject(pause.sideQuests)) fail('The saved pause is damaged: "sideQuests" is missing. Start nobody and put the file back from a copy.');
+  if (pause && !isObject(pause.sideQuests)) throw damaged('The saved pause is damaged: "sideQuests" is missing.');
   if (pause?.quota) return 'quota';
   return pause?.you || (id !== null && pause?.sideQuests[id]) ? 'you' : null;
 }

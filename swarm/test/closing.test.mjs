@@ -16,6 +16,7 @@ const TABLE = '# Lessons Router\n\n| Workflow | Index | Lessons |\n|---|---|---|
 /** A quest at the end of its work, in a temporary home. `projects`: the table of the project notes, null for no notes at all. */
 async function quest({ projects = TABLE, plan = '# Plan\n\nThe key is ' + KEY + '\n', learned = true, env = {} } = {}) {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'closing-')));
+  process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
   const q = { tmp, appHome: path.join(tmp, 'app'), cwd: path.join(tmp, 'repo'), notes: path.join(tmp, 'notes'), planFile: path.join(tmp, 'plan.md') };
   for (const dir of [q.appHome, q.cwd]) fs.mkdirSync(dir);
   execFileSync('git', ['-C', q.cwd, 'init', '-q']);
@@ -115,7 +116,7 @@ test('the project folder cannot be written: the fallback takes it; when both fai
   assert.equal(r.record.dir, saved.back);
   assert.match(r.record.note, /shop.*could not be written/s);
   fs.writeFileSync(path.join(q.appHome, 'data/quest-records'), 'a file in the way');
-  for (const args of [{}, { force: true }]) await assert.rejects(q.close(args), (e) => e.noRecord === true && /Not closed: [\s\S]*could not be saved[\s\S]*Nobody was stopped[\s\S]*withoutRecord/.test(e.message));
+  for (const args of [{}, { force: true }]) await assert.rejects(q.close(args), (e) => e.noRecord === true && /Not closed: [\s\S]*could not be saved[\s\S]*Nobody was stopped/.test(e.message) && !/withoutRecord/.test(e.message) && /withoutRecord: true/.test(e.todo));
   assert.equal(q.open(), true);
   assert.deepEqual(q.killed, []);
   const forced = await q.close({ withoutRecord: true });

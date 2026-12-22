@@ -16,7 +16,8 @@ const AGENTS = '## Agents\n- size: medium\n- core-dev (builder): claude opus hig
 const PROOF = '## Proof\n- Level: Quick\n- Touches: none\n\n## Eval\n1. It works.\n\n';
 // What a tester's VERIFIED needs, and the checks this made-up quest leaves out.
 const PROVEN = { proofs: [{ command: 'npm test', output: '5 pass, 0 fail', exit: 0 }], touches: ['none'] };
-const SKIPPED = { skipped: ['nearby', 'final', 'review', 'edges', 'app', 'break'].map((check) => ({ check, why: 'made-up quest' })) };
+const ALL_PROVEN = { proofs: [undefined, 'review', 'edges', 'app', 'break'].map((check) => ({ ...PROVEN.proofs[0], check })), touches: ['none'], answers: [{ n: 1, answer: 'yes', seen: 'I looked at it' }] };
+const SKIPPED = { skipped: ['nearby', 'final', 'review', 'edges', 'app', 'break', 'eval'].map((check) => ({ check, why: 'made-up quest' })) };
 const STEPS = step(1, 'core', 'core-dev', 'src/core/') + step(2, 'ui', 'ui-dev', 'src/ui/');
 const PLAN = `# Plan\n\n${STEPS}${DONE}${AGENTS}${PROOF}`;
 const ONE = `# Plan\n\n${step(1, 'core', 'core-dev', 'src/core/')}${DONE}${AGENTS.replace(/- ui-dev.*\n/, '')}${PROOF}`;
@@ -39,7 +40,7 @@ function setup({ git = false, chat = {} } = {}) {
     if (file === 'agy' && args[0] === 'models') return s.agyModels ? ok(s.agyModels) : { code: 1, stdout: '', stderr: '' };
     if (file === 'memory_pressure') return ok('System-wide memory free percentage: 65%\n');
     if (file === 'git') {
-      if (s.gitDown?.(args.slice(2))) return { code: 124, stdout: '', stderr: '' }; // the time limit
+      if (s.gitDown?.(args.slice(2), args[1])) return { code: 124, stdout: '', stderr: '' }; // the time limit
       if (!git) return { code: 128, stdout: '', stderr: 'not a git repository' };
       try { return ok(execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })); } catch (e) {
         if (opts.allowFail) return { code: e.status, stdout: String(e.stdout), stderr: String(e.stderr) };
@@ -89,7 +90,7 @@ function setup({ git = false, chat = {} } = {}) {
   s.add = (name, args = {}) => s.call('swarm_add', { name, workspace: 'split', brief: 'b', task: 't', ...args });
   s.check = (name = 'check', args = {}) => s.add(name, { workspace: 'reviewer', ...args });
   s.post = (from, text, kind = 'done', args = {}) => make(s.members()[from]?.terminal ?? 't1').callTool('swarm_post', { swarm_id: s.id, from, to: ['coordinator'], text, kind, ...(/^\W*VERIFIED/i.test(text) && s.plan().proof ? PROVEN : {}), ...args });
-  s.prove = async () => { await s.check(); for (const n of [1, 2]) await s.post('check', `VERIFIED 1234567 step ${n}`); };
+  s.prove = async () => { await s.check(); for (const n of [1, 2]) await s.post('check', `VERIFIED step ${n}`); };
   s.failures = async (text) => { if (text) write(text); return ((await s.call('swarm_propose')).failures ?? []).join('\n'); };
   s.plan = () => readPlan(appHome, s.id);
   s.members = () => readMembers(appHome, s.id).members;
@@ -332,15 +333,15 @@ test('finish line: it changes only when the person names the question, and the r
   await assert.rejects(answer({ approved: true }), /Unknown argument/, 'the coordinator does not say what the person meant');
   await s.srv.personPost(s.id, `#${seq}: Yes, three is ok`);
   assert.match(s.plan().finishLine.text, /0 failures/);
-  await s.post('check', 'VERIFIED 1234567 whole quest');
+  await s.post('check', 'VERIFIED whole quest');
   await answer();
   assert.match(s.plan().finishLine.text, /at most 3/);
   await assert.rejects(s.call('swarm_report', { text: 'x' }), /finish line/, 'the plan file has to say the same');
   s.write(PLAN.replace(DONE, OTHER));
   await s.call('swarm_report', { text: 'Built.' });
-  assert.match(s.posts().at(-1).text, /^## Needs you\n- The finish line was not checked on the final code: it changed in #\d+, after VERIFIED by @check/);
+  assert.match(s.posts().at(-1).text, /^## Needs you\n- \d of the \d [^\n]*\n- The finish line was not checked on the final code: it changed in #\d+, after VERIFIED by @check/);
   await s.srv.personPost(s.id, 'go on');
-  await s.post('check', 'VERIFIED 1234567 whole quest');
+  await s.post('check', 'VERIFIED whole quest', 'done', ALL_PROVEN);
   await s.call('swarm_report', { text: 'Built.' });
   const { text } = s.posts().at(-1);
   assert.match(text, /^## Needs you\n- Nothing\.\n\n## Finish line\n- `npm test` ends with at most 3 failures/);
@@ -391,6 +392,9 @@ test('designs: a plan that names an approved design nobody saved is refused, and
     assert.match(await s.failures(section('- `Never.dc.html`').replace('## Approved designs', `## ${title}`)), /Never\.dc\.html.*never saved/, title);
   }
   assert.equal(await s.failures(section('- `Never.dc.html`').replace('## Approved designs', '## Designs we turned down')), '');
+  const under = (body) => s.failures(section(body).replace('## Approved designs', '## Designs'));
+  assert.equal(await under('We keep the look of the hall as it is.'), '', 'prose is no list of designs');
+  for (const body of ['See Guild Hall.html.', 'The one in hall.png']) assert.match(await under(body), /names no board/, body);
   const t = Date.now();
   await s.failures(section('.dc.html '.repeat(20000)));
   assert.ok(Date.now() - t < 5000, 'a long section is not slow');
@@ -752,7 +756,7 @@ test('results: the report waits until every building step is VERIFIED for the co
   commit({ 'src/ui/b.js': '3' });
   await s.call('swarm_decide', { kind: 'stopped', step: '2', why: 'two rounds fixed nothing', what: 'a real phone' });
   await report();
-  assert.match(s.posts().at(-1).text, /^## Needs you\n- Stopped: step 2.*two rounds fixed nothing.*a real phone/);
+  assert.match(s.posts().at(-1).text, /^## Needs you\n- \d of the \d [^\n]*\n- Stopped: step 2.*two rounds fixed nothing.*a real phone/);
   await s.srv.personPost(s.id, 'go on');
   await say(`VERIFIED ${git('rev-parse', 'HEAD')} step 2`);
   await report();
@@ -790,7 +794,7 @@ test('results: a step whose files git does not know is compared as a whole, and 
   await none.check();
   for (const n of [1, 2]) await none.post('check', `VERIFIED 1234567 step ${n}`);
   await none.call('swarm_report', { text: 'x' });
-  assert.match(none.posts().at(-1).text, /no commit: this folder has no git/);
+  assert.match(none.posts().at(-1).text, /step 1 \(core\): VERIFIED at 1234567 by @check \(#\d+\), but git did not check that commit: this folder has no git\n/);
 });
 
 test('results: a test result counts only from the tester\'s own terminal', async () => {
@@ -877,14 +881,24 @@ test('results: in a folder without git a tester needs no commit, and the report 
   await s.check();
   await s.post('check', 'VERIFIED step 1');
   await s.post('check', 'VERIFIED 1234567 step 2');
-  assert.deepEqual(s.posts().filter((p) => p.verdict).map((p) => p.verdict.commit), [null, null], 'nobody can look up a number here, so none is kept');
+  assert.deepEqual(s.posts().filter((p) => p.verdict).map((p) => [p.verdict.commit, p.verdict.repo]), [[null, null], ['1234567', null]], 'kept as the tester wrote it');
   await s.call('swarm_report', { text: 'x' });
-  assert.match(s.posts().at(-1).text, /step 1 \(core\): VERIFIED by @check \(#\d+\), no commit: this folder has no git\n.*step 2 \(ui\): VERIFIED by @check/);
+  assert.match(s.posts().at(-1).text, /step 1 \(core\): VERIFIED by @check \(#\d+\), no commit: this folder has no git\n.*step 2 \(ui\): VERIFIED at 1234567 by @check \(#\d+\), but git did not check that commit/);
+  assert.match(s.posts().at(-1).text, /^## Needs you\n[^#]*- Git did not check 1234567, the commit @check tested for step 2/);
   const git = setup({ git: true });
   repo(git).commit({ 'src/core/a.js': '1' });
   await git.approve();
   await git.check();
   await assert.rejects(git.post('check', 'VERIFIED step 1'), /does not name the commit/);
+});
+
+test('results: a commit without any digit is one where a commit stands, and a word is none elsewhere', async () => {
+  const s = await setup().approve();
+  await s.check();
+  for (const [text, commit] of [['VERIFIED abcdefa step 1', 'abcdefa'], ['NOT VERIFIED: `fedcbaf` step 1', 'fedcbaf'], ['VERIFIED step 1 at commit abcdefa', 'abcdefa'], ['VERIFIED step 1, the defaced page is back', null], ['VERIFIED abcdefa step 1, was broken at 1234567', 'abcdefa']]) {
+    await s.post('check', text, 'review');
+    assert.equal(s.posts().at(-1).verdict.commit, commit, text);
+  }
 });
 
 test('results: the role in the plan counts, not the one given at the start, and what is not saved as a result is refused', async () => {
@@ -1014,16 +1028,29 @@ test('results: git that does not answer is no folder without git, and no proof t
     s.gitDown = null;
   };
   await down(() => true, () => s.post('check', 'VERIFIED step 1'), /does not name the commit/);
-  await down(() => true, () => s.post('check', `VERIFIED ${c} step 1`), /git did not answer.*again/);
   await down(() => true, () => report(), /[Gg]it did not answer.*again/);
   const is = (...words) => (args) => words.every((w) => args.includes(w));
   await down(is('status'), () => report(), /git did not say.*uncommitted/);
   await down(is('for-each-ref'), () => report(), /git did not say.*newer/);
   commit({ 'README.md': '2' });
   await down((args) => args[0] === 'diff' && args.at(-1) === '--', () => report(), /README|git cannot|git did not/);
+  await assert.rejects(report(), /README/, 'git answers again, so the next silence is a first one');
   await down((args) => args.includes('--verify'), () => report(), /[Gg]it did not answer.*again/);
-  await down((args) => args.includes('--verify'), () => s.post('check', `VERIFIED ${c} step 1`), /git did not answer.*again/);
   assert.ok(!s.posts().some((p) => p.kind === 'report'));
+  // A result given meanwhile is kept as it was written, and looked up when the quest is reported.
+  for (const what of [() => true, (args) => args.includes('--verify')]) {
+    s.gitDown = what;
+    assert.match((await s.post('check', `VERIFIED ${c} step 1`)).note, /Git did not answer.*looked up/);
+    assert.deepEqual([s.posts().at(-1).verdict.commit, s.posts().at(-1).verdict.repo], [c, null]);
+    await s.post('check', 'VERIFIED abcdef1234 whole quest');
+    s.gitDown = null;
+  }
+  await assert.rejects(report(), (e) => /README/.test(e.message) && !/step 1/.test(e.message), 'the result is good, and README.md changed after it');
+  await s.post('check', `VERIFIED abcdef1234 step 1`).catch((e) => assert.match(e.message, /git does not know/));
+  s.gitDown = () => true;
+  await s.post('check', 'VERIFIED abcdef1234 step 1');
+  s.gitDown = null;
+  await assert.rejects(report(), /step 1 \(core\): VERIFIED at abcdef1.*git never checked that commit/);
   const none = await setup().approve();
   await none.check();
   none.gitDown = () => true;
@@ -1086,7 +1113,7 @@ test('results: a changed file that no step owns needs a VERIFIED of the whole af
   commit({ 'README.md': '3' });
   await assert.rejects(report(), /README\.md.*no step owns/);
   await s.call('swarm_decide', { kind: 'stopped', step: 'whole', why: 'no time', what: 'one more look' });
-  assert.match(await report(), /^## Needs you\n- Stopped: whole/);
+  assert.match(await report(), /^## Needs you\n- \d of the \d [^\n]*\n- Stopped: whole/);
 });
 
 test('results: an uncommitted change in an owned file stops the report and is named; it can be left out, which the person reads', async () => {
@@ -1102,8 +1129,8 @@ test('results: an uncommitted change in an owned file stops the report and is na
 test('results: a finish line nobody checked on the final code is the person\'s to know first', async () => {
   const { s, c, commit, report } = await verified();
   const needs = (text) => text.split('\n\n')[0];
-  assert.match(needs(await report()), /^## Needs you\n- The finish line was not checked on the final code: nobody tested the whole quest/);
-  await s.post('check', `VERIFIED ${c} whole quest`);
+  assert.match(needs(await report()), /^## Needs you\n- \d of the \d [^\n]*\n- The finish line was not checked on the final code: nobody tested the whole quest/);
+  await s.post('check', `VERIFIED ${c} whole quest`, 'done', ALL_PROVEN);
   assert.equal(needs(await report()), '## Needs you\n- Nothing.');
   await s.post('check', `VERIFIED ${commit({ 'src/core/a.js': '2' })} step 1`);
   assert.match(needs(await report()), /finish line was not checked on the final code.*src\/core\/a\.js changed since/);
@@ -1137,6 +1164,365 @@ test('results: a branch whose work was squashed into the final commit is not new
   commit({ 'src/core/b.js': '2' });
   git('checkout', '-q', 'main');
   await assert.rejects(report(), /branch feat has newer changes/, 'what came after it is');
+});
+
+/** Another repository in the quest's temporary home, with one commit. */
+function beside(s, name, files = { 'lib/b.js': '1', 'README.md': '1' }) {
+  const cwd = path.join(s.tmp, name);
+  fs.mkdirSync(cwd, { recursive: true });
+  const r = repo({ cwd });
+  return { cwd, ...r, first: r.commit(files) };
+}
+
+/** A path no repository has makes the change unreadable, so Strict: its checks are left out too. */
+const STRICT = { skipped: [...SKIPPED.skipped, ...['challenge', 'security', 'stress'].map((check) => ({ check, why: 'made-up quest' }))] };
+
+/** A quest whose steps own `owns`, approved, with a tester. `make(s)` first makes the repositories. */
+async function owning(owns, make) {
+  const s = setup({ git: true });
+  const made = make(s);
+  s.write(ONE.replace('src/core/', owns));
+  await s.approve();
+  await s.check();
+  const report = async (args) => { await s.call('swarm_report', { text: 'x', ...args }); const { text } = s.posts().at(-1); await s.srv.personPost(s.id, 'go on'); return text; };
+  return { s, ...made, report, say: (text, args) => s.post('check', text, 'review', args) };
+}
+
+test('repositories: a step is tested where its files lie, and a commit of another repository is refused by name', async () => {
+  const { s, a, b, report, say } = await owning('../other/lib/', (s) => ({ a: repo(s).commit({ 'src/x.js': '1' }), b: beside(s, 'other') }));
+  await assert.rejects(say(`VERIFIED ${a} step 1`), (e) => e.message.includes(`the commit ${a} is in ${s.cwd}, and the files of step 1 lie in ${b.cwd}. Test it there`));
+  await assert.rejects(say('VERIFIED abcdef1234 step 1'), /git does not know the commit abcdef1234/);
+  await say(`VERIFIED ${b.first} step 1`);
+  assert.equal(s.posts().at(-1).verdict.repo, b.cwd);
+  assert.match(await report(), new RegExp(`- final commit: ${b.first} in ${b.cwd}\n- step 1 \\(core\\) in ${b.cwd}: VERIFIED at ${b.first} by @check`));
+
+  fs.writeFileSync(path.join(b.cwd, 'lib/b.js'), 'dirty');
+  await assert.rejects(report(), (e) => e.message.includes(`not committed in ${b.cwd}: lib/b.js`));
+  assert.match(await report({ commit: b.first }), /^## Needs you\n[^#]*Not in the final commit in .*other: uncommitted changes in lib\/b\.js/);
+  b.commit({});
+  await assert.rejects(report(), /older code: lib\/b\.js changed since/);
+  await say(`VERIFIED ${b.git('rev-parse', 'HEAD')} step 1`);
+  b.git('checkout', '-qb', 'feat');
+  const newer = b.commit({ 'lib/b.js': '3' });
+  b.git('checkout', '-q', 'main');
+  await assert.rejects(report(), (e) => e.message.includes(`branch feat has newer changes`) && e.message.includes(`checked out in ${b.cwd}`));
+  await say(`VERIFIED ${newer} step 1`);
+  await report({ commit: 'feat' });
+  // What an older engine saved: a commit of the quest's own repository says nothing about these files.
+  const old = await owning('../other/lib/', (s) => ({ a: repo(s).commit({ 'src/x.js': '1' }), b: beside(s, 'other') }));
+  await old.say(`VERIFIED ${old.b.first} step 1`);
+  const file = path.join(old.s.appHome, 'data/herdr-swarm', old.s.id, 'board.jsonl');
+  const post = old.s.posts().at(-1);
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replaceAll(post.verdict.commit, execFileSync('git', ['-C', old.s.cwd, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()).replace(`"repo":"${old.b.cwd}"`, `"repo":"${old.s.cwd}"`));
+  assert.equal(old.s.posts().at(-1).verdict.repo, old.s.cwd);
+  await assert.rejects(old.report(), /step 1 \(core\) in .*other: no result by a tester/);
+});
+
+test('repositories: a step with files in two needs a result in each, and the report says what was tested where', async () => {
+  const { s, a, b, report, say } = await owning('src/core/, ../other/lib/', (s) => ({ a: { ...repo(s), cwd: s.cwd }, b: beside(s, 'other') }));
+  const c = a.commit({ 'src/core/a.js': '1' });
+  assert.match((await say(`VERIFIED ${c} step 1`)).note, new RegExp(`Saved for ${s.cwd}\\. The files of step 1 also lie in ${b.cwd}`));
+  await assert.rejects(report(), (e) => e.message.includes(`step 1 (core) in ${b.cwd}: no result by a tester`) && !e.message.includes(`(core) in ${s.cwd}:`));
+  await say(`NOT VERIFIED ${b.first} step 1: it hangs`);
+  await say(`VERIFIED ${c} step 1`);
+  await assert.rejects(report(), new RegExp(`in ${b.cwd}: NOT VERIFIED at ${b.first}`), 'a pass in one takes no "no" back in the other');
+  await say(`VERIFIED ${b.first} step 1`);
+  const text = await report();
+  for (const [commit, dir] of [[c, s.cwd], [b.first, b.cwd]]) {
+    assert.ok(text.includes(`- final commit: ${commit} in ${dir}\n`), text);
+    assert.match(text, new RegExp(`- step 1 \\(core\\) in ${dir}: VERIFIED at ${commit} by @check`));
+  }
+  a.commit({ 'src/core/a.js': '2' });
+  b.commit({ 'lib/b.js': '2' });
+  await assert.rejects(report(), (e) => /src\/core\/a\.js changed since/.test(e.message) && /lib\/b\.js changed since/.test(e.message));
+  assert.match(await report({ commit: `${c}, ${b.first}` }), new RegExp(`final commit: ${c} in ${s.cwd}\n- final commit: ${b.first} in ${b.cwd}`));
+  await assert.rejects(report({ commit: `${c}, main` }), /names two commits of/);
+  b.git('reset', '-q', '--hard', b.first);
+  await say(`VERIFIED ${a.git('rev-parse', 'HEAD')} step 1`);
+  await say(`VERIFIED ${a.git('rev-parse', 'HEAD')} whole quest`);
+  assert.match(await report(), new RegExp(`^## Needs you\n- \\d of the \\d [^\n]*\n- The finish line was not checked on the final code: .*nobody tested it at a commit of ${b.cwd}`));
+  b.commit({ 'README.md': '2' });
+  await assert.rejects(report(), /README\.md changed after the steps were tested \(in .*other\).*no step owns it/);
+  s.write(ONE.replace('src/core/', 'src/core/, ../other/lib/, ../nowhere/notes/'));
+  await say(`VERIFIED ${b.git('rev-parse', 'HEAD')} whole quest`);
+  assert.match(await report(STRICT), /step 1 \(core\): no git repository has \.\.\/nowhere\/notes, so nothing shows which version of it was tested/);
+});
+
+test('repositories: a quest in a folder above them is held against their commits, and "no git" is not said', async () => {
+  const { s, one, two, report, say } = await owning('repoA/lib/, repoB/lib/', (s) => ({ one: beside(s, 'repo/repoA', { 'lib/a.js': '1' }), two: beside(s, 'repo/repoB') }));
+  await assert.rejects(say('VERIFIED step 1'), /does not name the commit/);
+  await say(`VERIFIED ${one.first} step 1`);
+  await say(`VERIFIED ${two.first} step 1`);
+  assert.deepEqual(s.posts().slice(-2).map((p) => p.verdict.repo), [one.cwd, two.cwd]);
+  assert.doesNotMatch(await report(), /no git/);
+  one.commit({ 'lib/a.js': '2' });
+  await assert.rejects(report(), /step 1 \(core\) in .*repoA: VERIFIED at .*older code: lib\/a\.js changed since/);
+  await say(`VERIFIED ${one.git('rev-parse', 'HEAD')} step 1`);
+  fs.writeFileSync(path.join(two.cwd, 'lib/new.js'), 'x');
+  await assert.rejects(report(), (e) => e.message.includes(`not committed in ${two.cwd}: lib/new.js`));
+  fs.rmSync(path.join(two.cwd, 'lib/new.js'));
+  // The proofs too: a final run on a commit before the last change is no final run.
+  await say(`VERIFIED ${two.first} whole quest`, ALL_PROVEN);
+  await say(`VERIFIED ${one.git('rev-parse', 'HEAD')} whole quest`, ALL_PROVEN);
+  const skipped = SKIPPED.skipped.filter((x) => x.check !== 'final');
+  await report({ skipped });
+  await say(`VERIFIED ${one.commit({ 'lib/a.js': '3' })} step 1`);
+  await say(`VERIFIED ${two.commit({ 'lib/b.js': '3' })} step 1`);
+  await assert.rejects(report({ skipped }), /\(final\)[^\n]*changed since/);
+});
+
+test('repositories: links, ".." and worktrees lead to the repository they belong to', async () => {
+  const linked = await owning('src/linked/, src/../../other/README.md', (s) => {
+    const b = beside(s, 'other');
+    const a = repo(s);
+    fs.mkdirSync(path.join(s.cwd, 'src'));
+    fs.symlinkSync(path.join(b.cwd, 'lib'), path.join(s.cwd, 'src/linked'));
+    return { b, a: a.commit({ 'x.js': '1' }) };
+  });
+  await assert.rejects(linked.say(`VERIFIED ${linked.a} step 1`), /lie in .*other\. Test it there/);
+  await linked.say(`VERIFIED ${linked.b.first} step 1`);
+  await linked.report();
+  fs.writeFileSync(path.join(linked.b.cwd, 'lib/b.js'), 'dirty');
+  await assert.rejects(linked.report(), /not committed in .*other: lib\/b\.js/, 'through the link');
+
+  // Work on a branch in a worktree of the other repository: one repository, whichever folder a path or a tester names.
+  const tree = (s, b) => { b.git('worktree', 'add', '-q', '-b', 'work', path.join(s.tmp, 'tree')); return { ...repo({ cwd: path.join(s.tmp, 'tree') }), cwd: path.join(s.tmp, 'tree') }; };
+  const beyond = await owning('../other/lib/', (s) => { repo(s).commit({ x: '1' }); const b = beside(s, 'other'); return { b, w: tree(s, b) }; });
+  const c = beyond.w.commit({ 'lib/b.js': '2' });
+  await beyond.say(`VERIFIED ${c} step 1`);
+  assert.equal(beyond.s.posts().at(-1).verdict.repo, beyond.b.cwd);
+  await assert.rejects(beyond.report(), /older code|branch work has newer changes/, 'it is not merged yet');
+  await beyond.report({ commit: c });
+  beyond.b.git('merge', '-q', '--ff-only', 'work');
+  await beyond.report();
+
+  const inside = await owning('../tree/lib/', (s) => { repo(s).commit({ x: '1' }); const b = beside(s, 'other'); return { b, w: tree(s, b) }; });
+  await inside.say(`VERIFIED ${inside.w.commit({ 'lib/b.js': '2' })} step 1`);
+  await inside.say(`VERIFIED ${inside.w.git('rev-parse', 'HEAD')} whole quest`);
+  assert.doesNotMatch(await inside.report(), /nobody tested/);
+  fs.writeFileSync(path.join(inside.w.cwd, 'lib/b.js'), 'dirty');
+  await assert.rejects(inside.report(), /not committed in .*tree: lib\/b\.js/);
+
+  const s = setup({ git: true });
+  const b = beside(s, 'main-checkout', { 'src/core/a.js': '1' });
+  fs.rmdirSync(s.cwd);
+  b.git('worktree', 'add', '-q', '-b', 'quest', s.cwd);
+  s.write(ONE);
+  await s.approve();
+  await s.check();
+  await s.post('check', `VERIFIED ${repo(s).commit({ 'src/core/a.js': '2' })} step 1`);
+  assert.equal(s.posts().at(-1).verdict.repo, s.cwd);
+  await s.call('swarm_report', { text: 'x' });
+});
+
+test('repositories: one that was moved is found by its new path, and one that is gone is no pass and no folder without git', async () => {
+  const { s, b, report, say } = await owning('../other/lib/', (s) => { repo(s).commit({ x: '1' }); return { b: beside(s, 'other') }; });
+  await say(`VERIFIED ${b.first} step 1`);
+  const moved = path.join(s.tmp, 'moved');
+  fs.renameSync(b.cwd, moved);
+  await assert.rejects(report(), /step 1 \(core\) in .*other: VERIFIED at .*moved or deleted.*new path/);
+  s.write(ONE.replace('src/core/', '../moved/lib/'));
+  assert.match(await report(STRICT), new RegExp(`step 1 \\(core\\) in ${moved}: VERIFIED at ${b.first}`));
+  await say(`NOT VERIFIED ${b.first} step 1: it hangs`);
+  fs.rmSync(moved, { recursive: true });
+  await assert.rejects(report(), /NOT VERIFIED/);
+  await s.call('swarm_decide', { kind: 'stopped', step: '1', why: 'the repository was deleted', what: 'where the code is now' });
+  assert.match(await report(STRICT), /^## Needs you\n- \d of the \d [^\n]*\n- Stopped: step 1/);
+});
+
+test('results: whoever owns a step gives no result that counts for it, also when the plan file made them its owner after they tested it', async () => {
+  const { s, c, report } = await verified();
+  await report();
+  s.write(ONE.replace('- owner: core-dev', '- owner: check'));
+  await assert.rejects(report(), /step 1 \(core\): no result by a tester/);
+  await s.check('check-two');
+  await s.post('check-two', `VERIFIED ${c} step 1`);
+  await report();
+});
+
+test('results: a "no" that does not open the post is refused with the form, never saved without one', async () => {
+  const { s, c, commit } = await verified();
+  const c2 = commit({ 'docs/x.md': '1' });
+  for (const [text, kind] of [['Still NOT VERIFIED step 2', 'review'], [`Fix round 2: NOT VERIFIED ${c} step 1`, 'message'], ['Step 1 is INCONCLUSIVE, no device', 'review'], ['NOT VERIFIED, it hangs', 'message']]) {
+    await assert.rejects(s.post('check', text, kind), /NOT VERIFIED <commit> step <number>/, text);
+  }
+  await s.post('check', `VERIFIED ${c2} step 1 (was NOT VERIFIED at ${c})`);
+  assert.equal(s.posts().at(-1).verdict.result, 'VERIFIED');
+  await s.post('check', 'I have not verified step 1 yet.\nIt was NOT VERIFIED before.', 'message');
+  await s.add('core-dev');
+  await s.post('core-dev', 'Fixed what was NOT VERIFIED in step 1', 'message');
+});
+
+test('results: a file no step owns that changed after the whole test needs a final run on the newest code, or a reason the person reads first', async () => {
+  const { s, c, commit } = await verified();
+  const without = SKIPPED.skipped.filter((x) => x.check !== 'final');
+  const report = async (skipped) => { await s.call('swarm_report', { text: 'x', skipped }); const { text } = s.posts().at(-1); await s.srv.personPost(s.id, 'go on'); return text.split('\n\n')[0]; };
+  await s.post('check', `VERIFIED ${c} whole quest`);
+  await report(without);
+  const c2 = commit({ 'README.md': '2' });
+  await s.post('check', `VERIFIED ${c2} step 1`);
+  await assert.rejects(report(without), /\(final\)[^\n]*README\.md changed since: run it again/);
+  assert.match(await report([...without, { check: 'final', why: 'only a typo changed' }]), /^## Needs you\n- \d of the \d [^\n]*\n[^]*finish line was not checked on the final code[^]*everything again on the final commit\.[^\n]* Why: only a typo changed/);
+  await s.post('check', `VERIFIED ${c2} whole quest`);
+  assert.doesNotMatch(await report(without), /final/);
+});
+
+test('agents: a tester the plan does not name, started as something else, is told how to be one', async () => {
+  const s = await setup().approve();
+  await s.check('extra', { provider: 'claude', model: 'opus', effort: 'high', reason: 'one more pair of eyes', role: 'helper' });
+  await assert.rejects(s.post('extra', 'VERIFIED step 1'), /no tester.*start it again with role "tester" and workspace "reviewer"/s);
+});
+
+test('agents: a model without effort levels stands in the plan with "none", and one that has them does not start that way', async () => {
+  const chat = { levels: [] };
+  const s = setup({ chat });
+  s.write(PLAN.replace('claude sonnet medium', 'claude haiku none'));
+  await s.approve();
+  await s.add('ui-dev');
+  assert.equal(s.members()['ui-dev'].model, 'haiku');
+  await assert.rejects(s.add('core-dev'), /offers no levels.*effort "default".*reason/s);
+  await s.add('core-dev', { effort: 'default', reason: 'it has no levels' });
+  await s.call('swarm_switch', { name: 'ui-dev', provider: 'codex', reason: 'quota' });
+  await s.call('swarm_switch', { name: 'ui-dev', provider: 'claude', reason: 'codex was slow' });
+  assert.equal(s.members()['ui-dev'].provider, 'claude', 'without a level it can be moved too');
+  await s.add('extra', { provider: 'claude', model: 'haiku', effort: 'none', reason: 'one more' });
+  const t = setup();
+  t.write(PLAN.replace('claude sonnet medium', 'claude sonnet none'));
+  await t.approve();
+  await assert.rejects(t.add('ui-dev'), /the plan says that this model has no effort levels, and it offers low, medium, high, xhigh, max/);
+  await t.add('ui-dev', { effort: 'medium', reason: 'the plan forgot it' });
+  assert.match(t.posts().findLast((p) => p.decision).decision.what, /@ui-dev with claude sonnet medium/);
+});
+
+test('report: a quest the older engine approved goes out, and says that no test result was asked for', async () => {
+  const s = await setup().approve();
+  // The older engine saves none of what is approved with the plan; the newer one made the quest.
+  s.edit((p) => { for (const key of [...p.approvedFields, 'approvedFields']) delete p[key]; });
+  fs.rmSync(path.join(s.appHome, 'data/herdr-swarm', s.id, 'approved.json'), { force: true });
+  assert.equal(s.plan().building, undefined);
+  await s.check('check', { provider: 'claude' });
+  await s.post('check', 'VERIFIED step 1');
+  await s.call('swarm_report', { text: 'Built.' });
+  assert.match(s.posts().at(-1).text, /^## Needs you\n- This plan was approved under the old rules, so [^\n]*\n\nBuilt\.$/);
+  const old = await setup().approve();
+  old.edit((p) => { for (const key of [...p.approvedFields, 'approvedFields', 'rules']) delete p[key]; });
+  fs.rmSync(path.join(old.appHome, 'data/herdr-swarm', old.id, 'approved.json'), { force: true });
+  await old.call('swarm_report', { text: 'Built.' });
+  assert.match(old.posts().at(-1).text, /approved under the old rules/);
+});
+
+test('repositories: a result without a commit is no pass for a repository that is gone, nor while git was silent an answer to a "no"', async () => {
+  const { s, b, report, say } = await owning('../other/lib/', (s) => { repo(s).commit({ x: '1' }); return { b: beside(s, 'other') }; });
+  await say(`VERIFIED ${b.first} step 1`);
+  fs.renameSync(b.cwd, path.join(s.tmp, 'away'));
+  await say('VERIFIED step 1');
+  await assert.rejects(report(STRICT), /step 1 \(core\) in .*other: VERIFIED by @check .*git never checked that commit/);
+  fs.renameSync(path.join(s.tmp, 'away'), b.cwd);
+  await say(`NOT VERIFIED ${b.first} step 1: it hangs`);
+  await s.check('check-two');
+  s.gitDown = () => true;
+  await s.post('check-two', 'VERIFIED abcdef1234 step 1');
+  for (let i = 0; i < 2; i++) await assert.rejects(report(STRICT), i ? /NOT VERIFIED at .*@check / : /git did not answer/);
+});
+
+test('repositories: a judge\'s "no" that names no repository is never lost behind an earlier "yes"', async () => {
+  const without = { skipped: SKIPPED.skipped.filter((x) => x.check !== 'eval') };
+  const yes = { answers: [{ n: 1, answer: 'yes', seen: 'it works' }] };
+  const no = { answers: [{ n: 1, answer: 'no', seen: 'it hangs' }] };
+  const { s, a, report, say } = await owning('src/core/', (s) => { const a = repo(s); return { a, first: a.commit({ 'src/core/a.js': '1' }) }; });
+  const c = a.git('rev-parse', 'HEAD');
+  await say(`VERIFIED ${c} step 1`);
+  await say(`Looked at ${c}`, { answers: [{ ...yes.answers[0], commit: c }] });
+  await report(without);
+  await say('Looked again', no);
+  await assert.rejects(report(without), /point 1[^\n]*@check said "no"[^\n]*commit/);
+  await say('And again', { answers: [{ ...yes.answers[0], commit: c }] });
+  await report(without);
+  // Saved while git was silent: looked up at the report, so it is told as what it is.
+  s.gitDown = () => true;
+  await say('Once more', { answers: [{ ...no.answers[0], commit: c }] });
+  s.gitDown = null;
+  assert.equal(s.posts().at(-1).evidence.answers[0].repo, undefined);
+  assert.match((await report(without)).split('\n\n')[0], /The judge: point 1 \("It works\."\): no\. it hangs/);
+  await say('Fixed', { answers: [{ ...yes.answers[0], commit: c }] });
+  assert.doesNotMatch((await report(without)).split('\n\n')[0], /The judge/);
+});
+
+test('repositories: a "no" saved with a short hash while git was silent stands beside another judge\'s "yes" on that commit', async () => {
+  const without = { skipped: SKIPPED.skipped.filter((x) => x.check !== 'eval') };
+  const { s, a, report, say } = await owning('src/core/', (s) => { const a = repo(s); a.commit({ 'src/core/a.js': '1' }); return { a }; });
+  const c = a.git('rev-parse', 'HEAD');
+  await s.check('judge', { provider: 'claude', model: 'opus', effort: 'high', reason: 'a second judge' });
+  await say(`VERIFIED ${c} step 1`);
+  s.gitDown = () => true;
+  await say('Looked', { answers: [{ n: 1, answer: 'no', seen: 'it hangs', commit: c.slice(0, 8) }] });
+  s.gitDown = null;
+  await s.post('judge', 'Looked', 'review', { answers: [{ n: 1, answer: 'yes', seen: 'it works', commit: c }] });
+  assert.match((await report(without)).split('\n\n')[0], /The judge: point 1 \("It works\."\): no\. it hangs/);
+});
+
+test('repositories: one whose change git did not show is one the whole quest is in', async () => {
+  const { s, a, b, report, say } = await owning('../other/lib/', (s) => { const a = repo(s); a.commit({ 'src/x.js': '1' }); return { a, b: beside(s, 'other') }; });
+  a.commit({ 'src/x.js': '2' });
+  const end = b.commit({ 'lib/b.js': '2' });
+  await say(`VERIFIED ${end} step 1`);
+  await say(`VERIFIED ${end} whole quest`, ALL_PROVEN);
+  s.gitDown = (args, dir) => dir === s.cwd && args[0] === 'diff' && args.includes('--numstat');
+  const without = { skipped: STRICT.skipped.filter((x) => x.check !== 'final') };
+  await assert.rejects(report(without), (e) => /\(final\)/.test(e.message) && e.message.includes(`Nothing counts for ${s.cwd}`));
+});
+
+test('repositories: git that is silent in one excuses nothing in another', async () => {
+  const { s, a, b, report, say } = await owning('src/core/, ../other/lib/', (s) => ({ a: repo(s), b: beside(s, 'other') }));
+  const c = a.commit({ 'src/core/a.js': '1' });
+  s.gitDown = () => true;
+  await say('VERIFIED abcdef1234 step 1');
+  s.gitDown = (args, dir) => dir === b.cwd;
+  await assert.rejects(report(STRICT), /git did not answer/);
+  await assert.rejects(report(STRICT), (e) => e.message.includes(`step 1 (core) in ${s.cwd}: no result by a tester`) && !e.message.includes(`(core) in ${b.cwd}:`));
+  s.gitDown = null;
+  await say(`VERIFIED ${c} step 1`);
+  await say(`VERIFIED ${b.first} step 1`);
+  s.gitDown = (args, dir) => dir === b.cwd && args[0] === 'status';
+  await assert.rejects(report(STRICT), /git did not say whether there are uncommitted changes.*other/);
+  s.gitDown = (args, dir) => dir === b.cwd;
+  await assert.rejects(report(STRICT), /git did not answer/);
+  assert.match(await report(STRICT), /^## Needs you\n- Git did not answer/);
+});
+
+test('repositories: git that is silent about two of them counts a result only for the one it is in', async () => {
+  const { s, b, report, say } = await owning('../other/lib/, ../third/lib/', (s) => { repo(s).commit({ x: '1' }); beside(s, 'third'); return { b: beside(s, 'other') }; });
+  await say(`VERIFIED ${b.first} step 1`);
+  s.gitDown = () => true;
+  await assert.rejects(report(STRICT), /git did not answer, so/);
+  await assert.rejects(report(STRICT), /where git did not answer: no result by a tester/);
+});
+
+test('repositories: a path git says nothing about needs its own result, and a "no" given meanwhile stays', async () => {
+  const { s, a, report, say } = await owning('src/core/, ../other/lib/', (s) => ({ a: repo(s), b: beside(s, 'other') }));
+  const c = a.commit({ 'src/core/a.js': '1' });
+  await say(`VERIFIED ${c} step 1`);
+  s.gitDown = (args, dir) => dir.startsWith(path.join(s.tmp, 'other'));
+  const refused = (why) => assert.rejects(report(STRICT), (e) => (/git did not answer, so/.test(e.message) ? false : why.test(e.message)));
+  await assert.rejects(report(STRICT), /git did not answer/);
+  await refused(/step 1 \(core\) where git did not answer: no result by a tester/);
+  await say('NOT VERIFIED abcdef1234 step 1: it hangs');
+  await refused(/step 1 \(core\) where git did not answer: NOT VERIFIED at abcdef1/);
+  await say('VERIFIED abcdef1234 step 1');
+  assert.match(await report(STRICT), /^## Needs you\n- Git did not answer[^]*step 1 \(core\) where git did not answer: VERIFIED at abcdef1 by @check \(#\d+\), and git did not answer/);
+});
+
+test('repositories: newer work is looked for with the paths of every checkout', async () => {
+  const { s, w, report, say, b } = await owning('../other/lib/, ../tree/docs/', (s) => {
+    repo(s).commit({ x: '1' });
+    const b = beside(s, 'other', { 'lib/b.js': '1', 'docs/d.md': '1' });
+    b.git('worktree', 'add', '-q', '-b', 'work', path.join(s.tmp, 'tree'));
+    return { b, w: repo({ cwd: path.join(s.tmp, 'tree') }) };
+  });
+  await say(`VERIFIED ${b.first} step 1`);
+  await report();
+  w.commit({ 'docs/d.md': '2' });
+  await assert.rejects(report(), /branch work has newer changes/);
 });
 
 test('panel: who said done before the newest 120 posts comes with the 20 latest posts of each member, not thousands', async () => {
