@@ -140,9 +140,9 @@ export function createPauses({ appHome, shellAlive, mark, files }) {
   /** An agent's try comes: says whether it may run (false: it did the same before, to no avail). board: a step's, live. */
   async function tryComes(L, id, by, act, board) {
     const k = `${by} ${id}`, was = tries.get(k), is = await look(id, [...new Set([...Object.keys(was?.boards ?? {}), ...(board ? [board] : [])])]);
-    const still = Boolean(was) && same(was, is), t = L.tryBegin(was, act, still);
+    const still = Boolean(was) && same(was, is), t = L.tryBegin(was, act, still, owners.cleared?.[pauseKey(id)]);
     if (!still) is.boards = board ? { [board]: is.boards[board] } : {};
-    tries.set(k, { ...t.tries, ...is });
+    tries.set(k, { ...t.tries, ...is, at: Date.now() });
     return !t.again;
   }
   /** It ran. Resolves the text for the agent when it was the third in a row that changed nothing: the canvas is paused. */

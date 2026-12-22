@@ -67,6 +67,9 @@ The native view is a separate window over a hole the panel leaves, as in [ios-si
   other sign-ins, but a localhost login (the same cookie names on every port) is per agent and never touches yours.
 - Click or type in a tab an agent is using (its own, or yours while it drives) and the agent stops in that tab until you
   press Continue in the line above the toolbar. Scrolling and moving the pointer don't stop it.
+- When three things an agent does in a row change nothing (clicks, keys, scrolls, typing, scripts, page loads), its tab
+  pauses by itself. The line above the toolbar says what it tried, and Continue lets it go on. It looks at the page again
+  first, and an action that did nothing before runs only once more.
 - Docked only: floating windows and panes inside tabs are not supported.
 
 ## How it works

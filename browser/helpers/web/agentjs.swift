@@ -228,6 +228,50 @@ if (!globalThis.__herdr) globalThis.__herdr = (() => {
     }
     return { scrollX: window.scrollX, scrollY: window.scrollY };
   };
+  // A hash that stays the same while nothing on the page changed, for a stuck agent (agent.swift, tryComes). In it: every
+  // element and its text, also in open shadow roots and same-origin frames, field values, focus and caret, scroll, media,
+  // address, cookies, storage, and requests that ended. Null when the page shows what cannot be read here: a canvas, a
+  // plugin, a cross-origin frame, an empty custom element (a closed shadow root), or is very large.
+  H.mark = () => {
+    const parts = [], active = deepActive().el;
+    let left = 30000;
+    const get = (f) => { try { return f(); } catch (e) { return null; } };
+    const visit = (root) => {
+      const doc = root.ownerDocument || root, v = doc.defaultView, sel = doc.getSelection && doc.getSelection();
+      parts.push(root.documentElement ? root.documentElement.outerHTML : root.innerHTML);
+      const els = Array.from(root.querySelectorAll('*')), at = (n) => (n ? els.indexOf(elOf(n)) : -1);
+      if ((left -= els.length) < 0) return false;
+      if (root === doc) {
+        const seen = v.performance.getEntriesByType('resource').length;
+        if (seen >= 250) return false; // the browser lists no more
+        parts.push(v.location.href, v.scrollX, v.scrollY, v.history.length, seen, get(() => doc.cookie), get(() => JSON.stringify(v.localStorage)), get(() => JSON.stringify(v.sessionStorage)));
+        if (sel) parts.push(at(sel.anchorNode), sel.anchorOffset, at(sel.focusNode), sel.focusOffset);
+      }
+      for (let i = 0; i < els.length; i++) {
+        const el = els[i], t = el.localName;
+        if (el === active) parts.push('focus', i, get(() => el.selectionStart), get(() => el.selectionEnd));
+        if (el.scrollTop || el.scrollLeft) parts.push(i, el.scrollTop, el.scrollLeft);
+        if (t === 'input' || t === 'textarea' || t === 'select') parts.push(i, el.value, el.checked, el.indeterminate, el.selectedOptions && Array.from(el.selectedOptions, (o) => o.index).join());
+        else if (t === 'video' || t === 'audio') parts.push(i, el.currentTime, el.paused, el.volume, el.muted);
+        else if (t === 'canvas' || t === 'object' || t === 'embed') { if (box(el)) return false; }
+        else if (t === 'iframe' || t === 'frame') {
+          const d = get(() => el.contentDocument);
+          if (d ? !visit(d) : box(el)) return false;
+        }
+        if (el.popover && get(() => el.matches(':popover-open'))) parts.push(i, 'open');
+        if (el.shadowRoot) { if (!visit(el.shadowRoot)) return false; }
+        else if (t.includes('-') && !el.childNodes.length && box(el)) return false;
+      }
+      return true;
+    };
+    if (!visit(document)) return { mark: null };
+    const s = JSON.stringify(parts); // cyrb53, as crypto.subtle is missing on http pages
+    let a = 0xdeadbeef, b = 0x41c6ce57;
+    for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); a = Math.imul(a ^ c, 2654435761); b = Math.imul(b ^ c, 1597334677); }
+    a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+    b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+    return { mark: s.length + '-' + (b >>> 0).toString(36) + (a >>> 0).toString(36) };
+  };
   H.text = () => ({ title: document.title, url: location.href, text: document.body ? document.body.innerText : '' });
   return H;
 })();
@@ -286,6 +330,7 @@ let hooksScript = #"""
   }
   addEventListener('error', (e) => { if (e instanceof ErrorEvent) log('exception', e.error ? str(e.error) : e.message, e.filename ? e.filename + ':' + e.lineno : ''); }, true);
   addEventListener('unhandledrejection', (e) => log('exception', 'Uncaught (in promise) ' + str(e.reason)));
+  const sent = () => { try { post({ k: 's' }); } catch (e) {} }; // a request starts: see agent.swift, tryComes
   const net = (method, url, status, type, failed) => { try { post({ k: 'n', method, url: String(url).slice(0, 2048), status, type, failed }); } catch (e) {} };
   const abs = (u) => { try { return new URL(u, location.href).href; } catch (e) { return String(u); } };
   const of = window.fetch;
@@ -295,6 +340,7 @@ let hooksScript = #"""
       method = String((init && init.method) || (input && typeof input === 'object' && input.method) || 'GET').toUpperCase();
       url = abs(input && typeof input === 'object' && input.url ? input.url : input);
     } catch (e) {}
+    sent();
     const p = of.apply(this, arguments);
     p.then((r) => net(method, r.url || url, r.status, 'fetch', null), (e) => net(method, url, null, 'fetch', String((e && e.message) || e)));
     return p;
@@ -302,6 +348,7 @@ let hooksScript = #"""
   const X = XMLHttpRequest.prototype, oo = X.open, os = X.send, info = new WeakMap();
   X.open = function (m, u) { info.set(this, { method: String(m).toUpperCase(), url: abs(u) }); return oo.apply(this, arguments); };
   X.send = function () {
+    sent();
     const i = info.get(this);
     if (i) {
       let failed = null;
@@ -310,6 +357,7 @@ let hooksScript = #"""
     }
     return os.apply(this, arguments);
   };
+  for (const [o, k] of [[Navigator.prototype, 'sendBeacon'], [WebSocket.prototype, 'send']]) { const f = o[k]; o[k] = function () { sent(); return f.apply(this, arguments); }; }
   try {
     new PerformanceObserver((l) => {
       for (const e of l.getEntries()) if (e.initiatorType !== 'fetch' && e.initiatorType !== 'xmlhttprequest') net(null, e.name, null, e.initiatorType, null);

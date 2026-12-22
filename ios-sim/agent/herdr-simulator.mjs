@@ -108,15 +108,16 @@ const SETTLE_MS = 1500;
 
 /** Runs one action, counted. Throws instead when it did the same before to no avail, or when it is the third in a row that
  *  changed nothing: then the device is paused. Only for an agent that Continue can wake, and with a side panel. */
-async function counted(op, a, d, fn) {
+async function counted(op, a, d, fn, early) {
   const rules = terminal ? await panelRules() : null, key = `simulator:${d.id}`;
   if (!rules?.tryBegin || !rules.readOwners(appHome)) return fn(d);
   if (unseen(op, a)) { keepIn('tries', key, null); return fn(d); }
-  const mark = await markOf(d), was = readJson(lookedFile())?.tries?.[key];
+  const mark = await (early ?? markOf(d)), was = readJson(lookedFile())?.tries?.[key];
   await pauseCheck(d); // reading the screen took a moment
   const { device: _, out: __, ...args } = a;
   const act = crypto.createHash('sha256').update(JSON.stringify([op, Object.entries(args).map(([k, v]) => [k, String(v)]).sort()])).digest('hex').slice(0, 16);
-  const { tries, again } = rules.tryBegin(was, act, mark !== null && was?.mark === mark);
+  const { tries, again } = rules.tryBegin(was, act, mark !== null && was?.mark === mark, rules.readOwners(appHome)?.cleared?.[key]);
+  tries.at = Date.now();
   keepIn('tries', key, { ...tries, mark });
   if (again) throw new Error(rules.TRY_ELSE);
   await fn(d);
@@ -128,7 +129,7 @@ async function counted(op, a, d, fn) {
     }
   }
   const r = rules.tryRan(tries, act, WORDS[op]);
-  keepIn('tries', key, { ...r.tries, mark });
+  keepIn('tries', key, { ...r.tries, mark, at: tries.at });
   if (!r.tried) return;
   keepIn('stuck', key, { at: Date.now(), tried: r.tried });
   reportStuck(rules, key);
@@ -294,7 +295,13 @@ function tidy(v) {
 
 // Without `out` (always over MCP) the shot goes in a private temp folder that render() removes again.
 const shotPath = (a) => a.out ? path.resolve(a.out) : path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-simulator-')), 'shot.png');
-const act = async (op, a, fn) => { const d = await resolve(a.device); await counted(op, a, d, fn); return { ok: true, device: d.id, platform: d.platform }; };
+const act = async (op, a, fn) => {
+  // The screen is read while the devices are listed, so counting takes next to no time when the device is named by its UDID.
+  const early = terminal && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(a.device) ? markOf({ platform: 'ios', id: a.device.toUpperCase() }) : null;
+  const d = await resolve(a.device);
+  await counted(op, a, d, fn, early);
+  return { ok: true, device: d.id, platform: d.platform };
+};
 
 const TOOLS = [
   { name: 'simulator_list', op: 'list', props: {},

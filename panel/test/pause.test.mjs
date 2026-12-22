@@ -411,6 +411,12 @@ test("stuck: after Continue each of the tried actions runs once more, then only 
   assert.equal(go("a", "click"), "ran");
 });
 
+test("stuck: a pause that ended since starts the count again, but keeps what may run only once more", () => {
+  const two = O.tryRan(O.tryRan(undefined, "a", "click").tries, "a", "click").tries, no = { run: [], once: ["b"], no: ["a"] };
+  const begin = (t, cleared) => O.tryBegin({ ...t, at: 100 }, "a", true, cleared);
+  assert.deepEqual([begin(two, 99).tries.run.length, begin(two, 101).tries.run.length, begin(no, 101).again], [2, 0, true]);
+});
+
 test("stuck: a door knows before the third try's answer that it must wait for a slow change", () => {
   const one = O.tryRan(undefined, "a", "click").tries, two = O.tryRan(one, "a", "click").tries, three = O.tryRan(two, "a", "click").tries;
   assert.deepEqual([O.tryLast(undefined, "a"), O.tryLast(one, "a"), O.tryLast(two, "a"), O.tryLast(three, "a")], [false, false, true, false]);

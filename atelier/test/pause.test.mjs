@@ -199,8 +199,9 @@ test("many refused agents never push the pause itself out of the request files",
   await A.agent("board", move(a.id, 1));
   await A.stepIn(a.id);
   for (let i = 0; i < 12; i++) await A.agent("board", move(a.id, 2), `t2${i}`);
-  assert.equal(A.panel.asks("pause").length, 1);
-  assert.equal(A.panel.asks("refused").length, 12);
+  // Unanswered requests are filed again every 2 s, the same ones: count what they name, not the files.
+  assert.equal(new Set(A.panel.asks("pause").map((r) => r.at)).size, 1);
+  assert.equal(new Set(A.panel.asks("refused").map((r) => r.terminal)).size, 12);
 });
 
 test("Continue before atelierd saw who was refused: that agent is still asked to look again", async (t) => {

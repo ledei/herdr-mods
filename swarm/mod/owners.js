@@ -184,11 +184,12 @@ export function isPaused(o, key) {
 // string. The Browser's copy is in agent.swift; keep them the same.
 const TRIES = 3;
 export const TRY_ELSE = "You did exactly this before and it changed nothing, again. Nothing was done. Try something else: another element, another way, or read again what is there. This action works again once something has changed.";
-/** An action comes. same: true only when nothing changed since the last one came; not known counts as changed.
- *  again: do not run it, answer TRY_ELSE. */
-export function tryBegin(tries, act, same) {
-  const t = same === true && tries ? tries : { run: [], once: [], no: [] };
-  return { tries: t, again: t.no.includes(act) };
+/** An action comes. same: true only when nothing changed since the last one came; not known counts as changed. cleared: when
+ *  the key's last pause ended; after tries.at (the door's: when the last one came) the count starts again, as the person may
+ *  have fixed something. again: do not run it, answer TRY_ELSE. */
+export function tryBegin(tries, act, same, cleared = 0) {
+  const { run, once, no } = same === true && tries ? tries : { run: [], once: [], no: [] };
+  return { tries: { run: cleared > tries?.at ? [] : run, once, no }, again: no.includes(act) };
 }
 /** Would this action, if it changes nothing, pause? Then the door waits a moment for a slow change first. */
 export const tryLast = (t, act) => t?.run.length === TRIES - 1 && !t.once.includes(act);
