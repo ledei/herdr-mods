@@ -170,7 +170,16 @@ test("an agent's own tab: paused through its helper, dropped when a new browser 
   file({ op: "pause", key: OWN, why: "person", terminal: "t99", helper: "h1" });
   await h.look_(2);
   assert.ok(map().paused[OWN]);
+  file({ op: "pause", key: OWN, why: "person", terminal: "t99", helper: "forged" });
+  await h.look_(2);
+  assert.equal(map().paused[OWN].helper, "h1", "a made-up helper does not end it");
   host.shared["browser.tabs"] = { titles: {}, agents: [], helper: "h2", own: [OWN] };
+  file({ op: "pause", key: OWN, why: "person", terminal: "t99", helper: "h2" });
+  h.tick({ notify() {}, spawn() {} }); // the old pause is dropped before the new click's file is read
+  assert.deepEqual(h.owners.paused, {});
+  await h.look_(2);
+  assert.equal(map().paused[OWN].helper, "h2");
+  host.shared["browser.tabs"] = { titles: {}, agents: [], helper: "h3", own: [OWN] };
   await h.look_();
   assert.deepEqual(map().paused, {});
 });

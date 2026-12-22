@@ -15,6 +15,7 @@ const be = { by: "t23", name: "be-api", provider: "claude", role: "worker", ques
 const TAB = "browser:1", SIM = "simulator:UDID-1", OWN = "browser-agent:mcp:9:a1", CANVAS = "atelier:0123456789ab";
 const driven = () => take(emptyOwners(), { ...fe, tabId: TAB, kind: "browser" }, 1).owners;
 const paused = (o = driven(), req = {}, now = 100) => O.pause(o, { key: TAB, why: "person", at: now, ...req }, { now }).owners;
+const sweepOwn = (o, helper, now) => O.sweep(o, { open: new Set(), helper, agentTabs: [OWN] }, now).owners;
 const simUsed = (...who) => who.reduce((o, w) => O.used(o, { ...w, key: SIM }, 50).owners, emptyOwners());
 
 // ---- what a pause holds ----
@@ -160,8 +161,20 @@ test("the same pause filed again changes nothing: not while paused, not after Co
 
 test("an own tab's pause from a new browser helper takes the place of an earlier run's", () => {
   const was = O.pause(emptyOwners(), { ...be, key: OWN, why: "person", at: 10, helper: "h1" }, { now: 10 }).owners;
-  const o = O.pause(was, { ...fe, key: OWN, why: "person", at: 20, helper: "h2" }, { now: 30 }).owners;
+  const req = { ...fe, key: OWN, why: "person", at: 20, helper: "h2" };
+  const o = O.pause(was, req, { now: 30, helper: "h2" }).owners;
   assert.deepEqual([o.paused[OWN].at, o.paused[OWN].helper, o.paused[OWN].held.map((h) => h.by)], [20, "h2", ["t21"]]);
+  // Only the browser helper that runs now may do that: any other report leaves the pause in place.
+  for (const helper of ["h1", undefined, "h3"]) {
+    const p = O.pause(was, req, { now: 30, helper }).owners.paused[OWN];
+    assert.deepEqual([p.at, p.helper], [10, "h1"], `live helper ${helper}`);
+  }
+  assert.equal(O.pause(emptyOwners(), req, { now: 30, helper: "h3" }).owners.paused, undefined, "nor is it recorded: ending it would end a real stop");
+  // Dropping the earlier run's pause does not end a click in the new run that the header has not read yet.
+  const swept = sweepOwn(was, "h2", 25);
+  assert.equal(swept.paused[OWN], undefined);
+  assert.equal(O.pause(swept, req, { now: 30, helper: "h2" }).owners.paused[OWN].at, 20);
+  assert.equal(O.pause(swept, { ...be, key: OWN, why: "person", at: 10, helper: "h1" }, { now: 30, helper: "h2" }).owners, swept, "the old one, read late");
 });
 
 test("refused: an agent the pause did not name is held too; without a pause, or from before it, nothing changes", () => {

@@ -177,20 +177,22 @@ export function isPaused(o, key) {
   return { ok: false, reason: `${why} Nothing was done. Do not retry and do not work around it: end your turn and wait until the person presses Continue (you get a message). Then read the ${page} again before you act${p.why === "stuck" ? ", and try something else" : "; it may have changed"}.` };
 }
 
-/** A pause is reported. req: {key, why, at, by?, tried?, helper?}; ctx: {now, keys?: {[panel tab]: key}}. Holds the agent
+/** A pause is reported. req: {key, why, at, by?, tried?, helper?}; ctx: {now, keys?: {[panel tab]: key}, helper?: the
+ *  browser helper that runs now: another's report is dropped, and its own replaces a pause of an earlier run}. Holds the agent
  *  it names, the driver or owner of that tab, and everyone who used the device or canvas lately; nobody: no pause, and
  *  cleared says so to the helper that waits for an answer. While paused, a new report only adds who else is held. One
  *  from before the key's last pause ended is old news. */
-export function pause(o, req, { now, keys = {} }) {
+export function pause(o, req, { now, keys = {}, helper }) {
   const same = { owners: o, events: [] };
   const key = req?.key, at = Math.min(Number.isFinite(req?.at) ? req.at : now, now);
   if (typeof key !== "string" || !PAUSE_KEY.test(key) || at <= (o.cleared?.[key] ?? -1)) return same;
+  if (helper && req.helper && req.helper !== helper) return same; // not the browser that runs now; that one files again
   const on = Object.entries(o.tabs ?? {}).filter(([id, e]) => id !== "simulator" && (keys[id] ?? id) === key && e.driver !== "user").map(([, e]) => e);
   // One Simulator panel, many devices: its driver is on this one unless it lately used only another.
   const sim = kindOf(key) === "simulator" && o.tabs?.simulator?.mode === "driving-yours" ? o.tabs.simulator : null;
   const uses = (k) => recent(o, k, now).some((u) => u.by === sim.driver);
   if (sim && (uses(key) || !Object.keys(o.uses ?? {}).some((k) => k.startsWith("simulator:") && uses(k)))) on.push(sim);
-  const was = pauseOf(o, key), cur = was?.helper && req.helper && was.helper !== req.helper ? null : was; // an earlier run's tab of that id
+  const was = pauseOf(o, key), cur = helper && req.helper && was?.helper && was.helper !== helper ? null : was; // an earlier run's tab of that id
   const held = [...(cur?.held ?? [])];
   for (const w of [...(req.by ? [req] : []), ...on.map((e) => ({ ...e, ...e.agent, by: e.driver })), ...recent(o, key, now)]) {
     if (!held.some((h) => h.by === w.by)) held.push(whoOf(w));
@@ -227,12 +229,12 @@ export function refused(o, req) {
 const keptCleared = (o, now) => Object.fromEntries(Object.entries(o.cleared ?? {}).filter(([, at]) => now - at < DAY_MS));
 
 /** Lets go of the held agents that pred(key, held, pause) picks; a pause that holds nobody any more is over. */
-function letGo(o, now, type, pred) {
+function letGo(o, now, type, pred, endedAt = () => now) {
   const paused = {}, over = {}, events = [];
   for (const [key, p] of Object.entries(o.paused ?? {})) {
     const held = p.held.filter((h) => !pred(key, h, p));
     if (held.length) paused[key] = held.length === p.held.length ? p : { ...p, held };
-    else over[key] = now;
+    else over[key] = endedAt(key, p);
     for (const h of p.held) if (!held.includes(h)) events.push(pauseEvent(type, key, p, h, now));
   }
   if (!events.length) return { owners: o, events };
@@ -260,13 +262,15 @@ export function sweep(o, { open, closed = [], keys = {}, helper, agentTabs, gone
     const r = release(cur, id, e.driver, now);
     cur = r.owners; events = events.concat(r.events);
   }
+  const earlier = (key, p) => isAgentTabId(key) && Boolean(helper && p.helper) && p.helper !== helper;
   const shut = (key, p) => {
-    if (isAgentTabId(key)) return helper && p.helper && p.helper !== helper ? true : Array.isArray(agentTabs) && !agentTabs.includes(key);
+    if (isAgentTabId(key)) return earlier(key, p) || Array.isArray(agentTabs) && !agentTabs.includes(key);
     if (p.kind === "browser") return !open.has(key);
     if (p.kind === "simulator") return closed.includes("simulator");
     return closed.some((id) => keys[id] === key) && ![...open].some((id) => keys[id] === key);
   };
-  const r = letGo(cur, now, "unpause", (key, h, p) => gone.includes(h.by) || shut(key, p));
+  const r = letGo(cur, now, "unpause", (key, h, p) => gone.includes(h.by) || shut(key, p),
+    (key, p) => (earlier(key, p) ? p.at : now)); // a click in the new run's tab of that id is not over
   return { owners: r.owners, events: events.concat(r.events) };
 }
 
@@ -396,7 +400,7 @@ export function trustedAsk(req, who, questTitle) {
 }
 
 /** One ask that is about ownership: {op: "take"|"release"|"takeback"|"allow"|"pause"|"used"|"refused", ...}. ctx:
- *  {tabOf(kind) -> the tab the person is on for that kind, labelOf(tabId), now, keys?: {[panel tab]: pause key}}. Returns {owners, events, refused?}; null for any other op. */
+ *  {tabOf(kind) -> the tab the person is on for that kind, labelOf(tabId), now, keys?: {[panel tab]: pause key}, helper?}. Returns {owners, events, refused?}; null for any other op. */
 export function applyOp(o, req, ctx) {
   const keyOf = (id) => ctx.keys?.[id] ?? id;
   const tabId = (id) => (String(id).includes(":") ? id : ctx.tabOf(id) ?? id);

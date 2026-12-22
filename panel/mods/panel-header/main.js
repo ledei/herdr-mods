@@ -164,7 +164,7 @@ export default class PanelHeader extends View {
   ownerOp(req, s) {
     if (PAUSE_OPS.has(req.op)) {
       const name = req.name ?? (req.by ? terminals().find((x) => x.address === req.by)?.program?.name : undefined);
-      const r = applyOp(this.owners, { ...req, name }, { keys: this.keys, now: Date.now() });
+      const r = applyOp(this.owners, { ...req, name }, { keys: this.keys, now: Date.now(), helper: shared("browser.tabs")?.helper });
       if (r.owners !== this.owners) { this.setOwners(follow(r.owners, terminals())); this.logEvents(r.events); }
       return true;
     }
