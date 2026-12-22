@@ -1448,6 +1448,19 @@ test('repositories: a judge\'s "no" that names no repository is never lost behin
   assert.doesNotMatch((await report(without)).split('\n\n')[0], /The judge/);
 });
 
+test('repositories: a "no" saved with a short hash while git was silent stands beside another judge\'s "yes" on that commit', async () => {
+  const without = { skipped: SKIPPED.skipped.filter((x) => x.check !== 'eval') };
+  const { s, a, report, say } = await owning('src/core/', (s) => { const a = repo(s); a.commit({ 'src/core/a.js': '1' }); return { a }; });
+  const c = a.git('rev-parse', 'HEAD');
+  await s.check('judge', { provider: 'claude', model: 'opus', effort: 'high', reason: 'a second judge' });
+  await say(`VERIFIED ${c} step 1`);
+  s.gitDown = () => true;
+  await say('Looked', { answers: [{ n: 1, answer: 'no', seen: 'it hangs', commit: c.slice(0, 8) }] });
+  s.gitDown = null;
+  await s.post('judge', 'Looked', 'review', { answers: [{ n: 1, answer: 'yes', seen: 'it works', commit: c }] });
+  assert.match((await report(without)).split('\n\n')[0], /The judge: point 1 \("It works\."\): no\. it hangs/);
+});
+
 test('repositories: one whose change git did not show is one the whole quest is in', async () => {
   const { s, a, b, report, say } = await owning('../other/lib/', (s) => { const a = repo(s); a.commit({ 'src/x.js': '1' }); return { a, b: beside(s, 'other') }; });
   a.commit({ 'src/x.js': '2' });

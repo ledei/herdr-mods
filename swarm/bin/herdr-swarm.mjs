@@ -2059,13 +2059,16 @@ export function createServer({
   async function proofFacts(plan, { here, ends, repos }) {
     const { members } = readMembers(appHome, plan.id);
     const posts = readPosts(appHome, plan.id);
-    const homes = new Map(); // "<commit> <repository>" as saved -> the repositories it is in now; one saved while git was silent has none yet
+    const homes = new Map(); // "<commit> <repository>" as saved -> where it is now, [{ commit, repo }]; one saved while git was silent has no repository and maybe a short hash
     for (const { commit, repo } of posts.flatMap((p) => [...(p.evidence?.proofs ?? []), ...(p.evidence?.answers ?? [])]).flatMap(spots)) {
       const key = `${commit} ${repo}`;
       if (homes.has(key)) continue;
-      const found = repo ? [(await repos.named(repo)).repo] : [];
-      if (!repo && /^[0-9a-f]{7,64}$/i.test(commit)) for (const at of ends.keys()) if (await repos.has(at, commit)) found.push(at);
-      homes.set(key, found.some(Boolean) ? found : [repo]);
+      const found = repo ? [{ commit, repo: (await repos.named(repo)).repo ?? repo }] : [];
+      for (const at of !repo && /^[0-9a-f]{7,64}$/i.test(commit) ? ends.keys() : []) {
+        const sha = await repos.has(at, commit);
+        if (sha) found.push({ commit: sha, repo: at });
+      }
+      homes.set(key, found.length ? found : [{ commit, repo }]);
     }
     const { checks, answers } = gatherEvidence(posts, homes);
     const since = new Map(); // "<commit> <repository>" -> its final commit and the files that changed

@@ -512,10 +512,10 @@ export function readSkipped(skipped) {
   });
 }
 
-/** What counts from all posts: { touches, gated, checks, answers }. The passing run of a whole-quest result is the final check. `homes` maps "<commit> <repository>" as saved to the repositories it is in now. */
+/** What counts from all posts: { touches, gated, checks, answers }. The passing run of a whole-quest result is the final check. `homes` maps "<commit> <repository>" as saved to where it is now: [{ commit, repo }], with the full hash. */
 export function gatherEvidence(posts, homes = new Map()) {
   const having = posts.filter((p) => p.evidence);
-  const placed = (x) => spots(x).flatMap((s) => (homes.get(`${s.commit} ${s.repo}`) ?? [s.repo]).map((repo) => ({ ...s, repo })));
+  const placed = (x) => spots(x).flatMap((s) => (homes.get(`${s.commit} ${s.repo}`) ?? [s]).map(({ commit, repo }) => ({ ...s, commit, repo })));
   const all = (key) => having.flatMap((p) => list(p.evidence[key]));
   const checks = having.flatMap((p) => {
     const runs = p.evidence.proofs.filter((x) => !x.red).flatMap((x) => placed({ ...x, post: p.seq }));
