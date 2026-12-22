@@ -619,6 +619,8 @@ c.send({"op": "rotate", "dir": "left"})
 r = c.wait("rotation", 12, after=t)
 check("rotate-left-back-upright", r and r["value"] == "upright", f"{r}")
 # Turned from outside the panel, as an app or another program does.
+answer(cleared={KEY: ms()})  # the key above paused the agents: nothing could be drawn
+until(lambda: stop_at() is None, 4)
 cleared_by("a-turn-from-elsewhere", lambda: subprocess.run([binary, "rotate", "--device", udid, "landscapeLeft"], capture_output=True))
 t = time.time()
 subprocess.run([binary, "rotate", "--device", udid, "portrait"], capture_output=True)
@@ -627,9 +629,6 @@ check("turned-back-upright", r)
 
 # MARK: visibility
 
-raw(marks=[BOX], by="t8", key=KEY)
-answer(cleared={KEY: ms()})
-until(lambda: stop_at() is None, 4)
 check("marks-drawn-again", raw(marks=[BOX]).get("marks") == 1)
 marked_at = time.time()
 leasing.clear()
