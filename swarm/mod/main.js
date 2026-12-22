@@ -625,12 +625,17 @@ export default class SwarmStudio extends View {
           this.watchSwarm(parsed?.selected?.swarmId || null, cx);
 
           this.lastError = null;
+          if (this.refreshFails > 1) log("refresh recovered", { failures: this.refreshFails, forMs: Date.now() - this.refreshFailedAt });
+          this.refreshFails = 0;
         } else if (res.stderr) {
           this.lastError = res.stderr.trim().split("\n")[0];
         }
       } catch (e) {
         const msg = e?.message || "Could not load swarm status";
-        if (msg !== this.lastError) log.error("refresh", e); // not every poll
+        // Not every poll: the count is written once it works again.
+        this.refreshFails = (this.refreshFails || 0) + 1;
+        if (this.refreshFails === 1) this.refreshFailedAt = Date.now();
+        if (msg !== this.lastError) log.error("refresh", e);
         this.lastError = msg;
       } finally {
         this.polling = false;
