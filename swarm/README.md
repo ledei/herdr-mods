@@ -70,6 +70,7 @@ This installs:
 ## Pause, limits and how many at once
 
 - `herdr-swarm pause|resume <swarm_id> [side quest]` is the person's (CLI only, refused in an agent's terminal like `approve`). It is saved in `run.json`: nobody new starts, whoever is at work finishes, posts to agents at rest are held and sent at Resume.
+- `swarm_kill` with `name: "all"` is refused while an agent is really being started (`starting` in `run.json`, and the process that starts it still runs); `force: true` closes all the same. A start that finds its quest closed ends the terminal it made, removes its worktree and says so.
 - An older version does not know Pause, side quests or the quota limit, and cannot be changed. It does show the board, so the first `paused` post of a quest and its `approved` post say in a sentence each what an older Herdr does not follow (`OLDER` in `bin/herdr-swarm.mjs`): once in a quest, in posts that are written anyway, for the same agents as before.
 - One gate for every start (`takePlace` and `confirmPlace`): at most 12 at work, coordinators not counted; not below 25% free memory; not when the quota is used up. It says which one it was.
 - "## Quota limit" in the plan (`- leave: 30%`, `- agent runs: 40`): the quest pauses itself there, says why and when the quota comes back, and waits for the person. `leave` counts where the provider shows its quota, `agent runs` where it does not.

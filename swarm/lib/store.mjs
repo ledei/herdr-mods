@@ -314,7 +314,7 @@ export function updateMembers(appHome, swarmId, change) {
 // A file of its own, because a session started before Herdr was updated saves plan.json without fields it does not know,
 // and a pause must not end that way. { pause, limit, runs, starting, held, told }: `pause` as in side-quests.mjs, `limit` the
 // approved quota limit, `runs` the agents started since the approval, `starting` those being started now
-// ({ <name>: { at, counts } }), `held` the wake-ups that wait for Resume ([{ seq, to }]), `told` the next step each
+// ({ <name>: { at, pid, counts } }, `pid` the process that starts it), `held` the wake-ups that wait for Resume ([{ seq, to }]), `told` the next step each
 // coordinator was last woken for.
 const NEW_RUN = () => ({ pause: null, limit: null, runs: 0, starting: {}, held: [], told: {} });
 

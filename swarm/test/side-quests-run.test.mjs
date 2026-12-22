@@ -3,8 +3,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { updateMembers, updatePlan, writeLists } from '../lib/store.mjs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { updateMembers, updatePlan, updateRun, writeLists } from '../lib/store.mjs';
 import { BIN, inShell, planText, proofAt, PROVEN, running, setup, standIns, THREE_STEPS, TWO, until } from './fake/side-run.mjs';
 
 // ---- Pause and Resume, for every quest ----
@@ -234,6 +234,67 @@ for (const [what, make, args, by] of [
     if (args.lane) assert.equal(s.lists().tasks[0].lanes.builder.agent, 'build', 'the first one keeps its step');
   });
 }
+
+// ---- Complete quest while an agent is being started: two processes ----
+
+const closeCli = (s, args = {}) => s.cli(['call', 'swarm_kill', JSON.stringify({ swarm_id: s.id, name: 'all', ...args })], { HC_TERMINAL_ID: 't1' });
+/** A quest with one agent at rest, and a second that is being started and has come as far as `when` says. */
+async function startsWhile(slow, when) {
+  const s = await setup().approve();
+  await s.add('read', { workspace: 'split', step: '2' });
+  fs.writeFileSync(path.join(s.hcDir, slow), '2.5');
+  const start = addCli(s, 'build', { workspace: 'worktree' });
+  await until(() => when(s.run().starting.build), 'the start');
+  return { s, start };
+}
+
+for (const [where, slow, when] of [
+  ['before it has a terminal', 'slow', (x) => x],
+  ['when it is at its brief', 'slow-send', (x) => x?.confirmed],
+]) {
+  test(`a quest closed with force while an agent is being started, ${where}: the start ends its terminal and says so`, async () => {
+    const { s, start } = await startsWhile(slow, when);
+    if (slow === 'slow') await until(() => s.git('branch', '--list', `swarm/${s.id}-build`), 'its branch');
+    const closed = await closeCli(s, { force: true });
+    assert.equal(closed.ok, true, closed.error);
+    const r = await start;
+    assert.equal(r.ok, false, 'it never says that it started');
+    assert.match(r.error, /@build was not started: the quest was closed while it was being started.*terminal/);
+    assert.deepEqual([s.started(), liveOf(s, 'build'), liveOf(s, 'read')], [['read', 'build'], [], []], 'no terminal that no list knows');
+    assert.deepEqual([fs.existsSync(path.join(s.appHome, 'data', 'herdr-swarm', s.id)), s.git('branch', '--list', 'swarm/*'), s.git('worktree', 'list').split('\n').length], [false, '', 1]);
+  });
+}
+
+test('a quest is not closed while an agent is being started: nobody is stopped, and a moment later it closes', async () => {
+  const { s, start } = await startsWhile('slow', (x) => x);
+  const no = await closeCli(s);
+  assert.equal(no.ok, false);
+  assert.match(no.error, /Not closed: @build is being started\. Nobody was stopped\. Try again in a moment\./);
+  assert.equal(s.members().read.status, 'working');
+  assert.equal((await start).ok, true);
+  const yes = await closeCli(s);
+  assert.equal(yes.ok, true, yes.error);
+  assert.deepEqual([liveOf(s, 'build'), liveOf(s, 'read')], [[], []]);
+});
+
+test('closing a quest: a start that died is no reason to wait, and one that begins in the middle keeps the quest', async () => {
+  const s = await setup().approve();
+  await s.add('read', { workspace: 'split', step: '2' });
+  const ended = spawnSync(process.execPath, ['-e', '']).pid;
+  const starting = (pid) => updateRun(s.appHome, s.id, (r) => { r.starting = { build: { at: Date.now(), counts: true, ...(pid ? { pid } : {}) } }; });
+  starting(ended);
+  s.hooks['hc kill'] = () => { starting(process.pid); };
+  await assert.rejects(s.call('swarm_kill', { name: 'all' }), /Not closed yet: @build is being started\. Everybody else was stopped\. Try again in a moment\./);
+  assert.ok(s.plan(), 'the quest is still there for the one that comes');
+  starting(null); // saved by an older version, which did not say who starts it
+  await s.call('swarm_kill', { name: 'all' });
+  assert.equal(s.plan(), null);
+  const damaged = await setup().approve();
+  await damaged.add('read', { workspace: 'split', step: '2' });
+  fs.writeFileSync(path.join(damaged.appHome, 'data', 'herdr-swarm', damaged.id, 'run.json'), '{');
+  await damaged.call('swarm_kill', { name: 'all' });
+  assert.equal(damaged.plan(), null, 'a damaged file keeps no quest open');
+});
 
 test('a name that was stopped can be used again', async () => {
   const s = await setup().approve();

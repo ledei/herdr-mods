@@ -1166,7 +1166,12 @@ export function createServer({
   // Whatever goes wrong on the way, the place that was reserved for the agent is free again.
   async function runSwarmAdd(args) {
     const place = { id: assertValidSwarmId(args.swarm_id), name: validateName(stripAt(args.name)), taken: null };
-    try { return await startAgent(args, place); } catch (e) { givePlaceBack(place, { failed: true }); throw e; }
+    try { return await startAgent(args, place); } catch (e) {
+      givePlaceBack(place, { failed: true });
+      if (!place.undo || !isGone(place.id)) throw e;
+      await place.undo(); // closed in the middle: nobody else knows this terminal
+      throw new Error(`@${place.name} was not started: the quest was closed while it was being started, so its terminal was ended.`);
+    }
   }
 
   async function startAgent(args, place) {
@@ -1319,7 +1324,7 @@ export function createServer({
 
     let term = null;
     let chatId = null;
-    const undoStart = async () => {
+    const undoStart = place.undo = async () => {
       if (term) await exec('hc', ['kill', term], { allowFail: true });
       if (!worktreeInfo) return;
       updateWorktreeRow(worktreeInfo.worktreePath, null);
@@ -1475,6 +1480,7 @@ export function createServer({
     }
     delete membersBefore.members?.[name]; // a new agent: its whole record, whatever was saved about the one before it
     commitMembersDiff(swarmId, membersBefore, membersData);
+    if (isGone(swarmId)) throw new Error('the quest was closed'); // runSwarmAdd ends the terminal
     givePlaceBack(place);
 
     // The plan too may have changed during the spawn: patch this task into a fresh copy.
@@ -2833,6 +2839,11 @@ export function createServer({
     const others = lead && lead !== 'coordinator' ? (targetArg === 'all' ? Object.keys(membersData.members) : targets).filter((n) => membersData.members[n].startedBy !== lead) : [];
     if (others.length) throw new Error(`@${others.join(', @')} ${others.length > 1 ? 'are' : 'is'} not in your side quest: ask @coordinator on the board instead.`);
 
+    // Closing deletes the folder, and an agent that is being started would run on without a quest. `force` closes all the same.
+    const comes = () => (targetArg === 'all' && !force ? startingNow(swarmId) : []);
+    const waitFor = (names) => `@${names.join(', @')} ${names.length > 1 ? 'are' : 'is'} being started.`;
+    if (comes().length) throw new Error(`Not closed: ${waitFor(comes())} Nobody was stopped. Try again in a moment.`);
+
     // Safety guard before terminating any worker with an isolated worktree
     if (!force) {
       for (const name of targets) {
@@ -2947,9 +2958,10 @@ export function createServer({
     const dir = swarmDir(appHome, swarmId);
     const trash = path.join(path.dirname(dir), `.removed-${swarmId}-${process.pid}`);
     // Out of the way in one move while nobody can write to it; a member added meanwhile keeps the quest.
+    let late = [];
     const completed = targetArg === 'all' && !failed.length && !kept.length && Object.keys(membersData.members ?? {}).length > 0
       && withSwarmLock(appHome, swarmId, () => {
-        if (!fs.existsSync(dir) || activeIn(readMembers(appHome, swarmId)).length) return false;
+        if (!fs.existsSync(dir) || activeIn(readMembers(appHome, swarmId)).length || (late = comes()).length) return false;
         fs.renameSync(dir, trash);
         return true;
       });
@@ -2959,6 +2971,7 @@ export function createServer({
     }
 
     questLog.log('kill', { swarmId, target: targetArg, killed, failed, kept, remainingActive: remaining.length, removed: completed });
+    if (late.length) throw new Error(`Not closed yet: ${waitFor(late)} Everybody else was stopped. Try again in a moment.`);
     return { swarmId, killed, ...(failed.length ? { failed } : {}), remainingActive: remaining.length, ...(completed ? { removed: true } : {}), ...(record ? { record } : {}), ...(notSaved ? { notSaved } : {}), ...(targetArg === 'all' && kept.length ? { removed: false, kept } : {}) };
   }
 
@@ -2968,6 +2981,14 @@ export function createServer({
   // Longer than the slowest start: nobody is judged as gone, and no place given back, before that.
   const startMs = () => 600_000 + setupMs();
   const isFresh = (at) => now() - at <= startMs();
+  const processRuns = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+  const isGone = (id) => !fs.existsSync(swarmPaths(appHome, id).plan);
+  /** Who is really being started now: the process that does it still runs. A file that cannot be read keeps no quest open. */
+  function startingNow(id) {
+    let starting = {};
+    try { starting = readRun(appHome, id).starting; } catch {}
+    return Object.entries(starting).filter(([, s]) => s.pid && isFresh(s.at) && processRuns(s.pid)).map(([name]) => name);
+  }
 
   /** The percentage of memory that is free, null when it is not known. */
   async function freeMemory() {
@@ -3082,7 +3103,7 @@ export function createServer({
         try { writeLists(appHome, id, sq.claim(lists, { task, lane, agent: name, at: now() }, { ...facts, noQuota: (t, l) => (t === task ? null : facts.noQuota(t, l)) })); } catch (e) { refuse(e.message); }
       }
       // The lists count those with a lane, and nobody counts a coordinator.
-      updateRun(appHome, id, (r) => { r.starting[name] = { at: now(), counts: !place.seat?.lane && !place.seat?.leads }; });
+      updateRun(appHome, id, (r) => { r.starting[name] = { at: now(), pid: process.pid, counts: !place.seat?.lane && !place.seat?.leads }; });
       place.taken = {};
     });
   }
