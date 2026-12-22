@@ -554,6 +554,47 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     view.render(cx);
     assert.ok(renderedIds.has("hall-card-study-reviewer:rev") && renderedIds.has("spr-rev") && renderedIds.has("bay-rev"), "a reviewer gets its own study");
     assert.equal(view.summon?.name, "rev", "the Keep plays its summon for the newcomer");
+    // The people are a view of their own: a step redraws only them, and the panel (with the house) only when somebody
+    // enters or leaves a room. A message to several goes to all of them, and none is dropped when many report at once.
+    {
+      const saved = view.snapshot, seen = [], people = { kid: true };
+      const cx2 = { ...cx, notify: (target) => seen.push(target ?? "panel") };
+      const crew = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`m${i}`, { name: `m${i}`, role: "builder", provider: "codex", workspace: "worktree", terminal: `t2${i}`, status: "working" }]));
+      const sel = { ...saved.selected, members: { ...saved.selected.members, ...crew } };
+      view.summon = null;
+      view.hallWarm = false;
+      view.snapshot = { ...saved, selected: sel };
+      const step = () => { view.lastWalk = Date.now() - 50; view.walk(cx2); };
+      step();
+      view.render(cx);
+      view.people = people;
+      const posts = Object.keys(crew).map((from, i) => ({ seq: 100 + i, ts: Date.now(), from, to: i ? ["coordinator"] : ["m1", "m2"], text: "Ready", kind: "message" }));
+      view.snapshot = { ...saved, selected: { ...sel, posts: [...sel.posts, ...posts] } };
+      const queued = [];
+      const run = view.runErrands;
+      view.runErrands = () => { queued.push(...view.errandQueue); view.runErrands = run; return run.call(view); };
+      step();
+      assert.equal(queued.length, 8, "eight reports at once, eight messages");
+      assert.deepEqual(queued[0].to, ["m1", "m2"], "every receiver is kept");
+      seen.length = 0;
+      let rooms = 0;
+      for (let i = 0; i < 60; i++) {
+        const before = view.stillKey;
+        step();
+        const facts = view.houseFacts(view.viewState(), view.hallState(view.viewState()), view.whoIsWhere(view.viewState(), view.hallState(view.viewState())));
+        if (facts.key !== before) { rooms++; view.stillKey = facts.key; } // the panel's own render would note it
+      }
+      const panel = seen.filter((x) => x === "panel").length, only = seen.filter((x) => x === people).length;
+      assert.ok(rooms > 0 && panel === rooms, `the panel repaints ${panel} times for ${rooms} changes in the house`);
+      assert.ok(only >= 50, `the people move without it (${only} times)`);
+      view.people = null;
+      view.actors.clear();
+      view.errandQueue = [];
+      view.snapshot = saved;
+      view.hallWarm = false;
+      view.walk(cx);
+      view.summon = { name: "rev", at: view.hallClock };
+    }
     // Reduce motion: the summon's end state stays until its time is up, then one repaint clears it.
     view.reduceMotion = true;
     view.hallClock = view.summon.at + 3;

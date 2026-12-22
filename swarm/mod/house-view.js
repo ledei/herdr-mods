@@ -1,23 +1,23 @@
-// Draws the guild house: the still pieces from house.js, then what changes only with who is where (lights, screens, signs).
-import { div, image } from "gpui-kit";
-import { h_flex } from "gpui-base";
+// Draws the guild house. houseEls: the still pieces from house.js and what changes only with who is where (lights,
+// screens, signs). peopleEls: everybody in it, in a view of their own, so a step never redraws the house.
+import { View, div, image } from "gpui-kit";
+import { h_flex, v_flex } from "gpui-base";
 import { roomOf, roomData, HALLWAY, HEAD_PT } from "./hall.js";
-import { boxAt, housePieces } from "./house.js";
+import { boxAt, frontOf, housePieces, NEED, SIGN } from "./house.js";
+import { cut, sayRect, TAG } from "./labels.js";
+import { spritePath, sleepPath, spriteRect } from "./motion.js";
 
 const ART = "mods/swarm/assets/house";
-/** Sign and trouble colours (the board's), readable on the beam. */
-export const NEED = { "needs you": "#f5b86a", stuck: "#f2dc7d", crashed: "#ff9d94" };
-export const SIGN = { title: "#f0e4cc", who: "#bfae94" };
 const STOPPED = { stuck: "#2b2410", crashed: "#1c0b0d" };
 /** One screen of code, art px: the lines' widths and indents. */
 const CODE_W = [16, 6, 20, 10, 6, 14, 22, 8, 18, 12, 6, 16], CODE_X = [3, 1, 6, 3, 9, 1, 6, 3, 1, 9, 3, 6];
 
-export const placed = (el, b) => el.absolute().left(b.left).top(b.top).w(b.width).h(b.height);
+const placed = (el, b) => el.absolute().left(b.left).top(b.top).w(b.width).h(b.height);
 /**
  * A baked picture in box b. Herdr rounds a box to whole screen pixels and then fits the picture inside it, centred: on a
  * long picture half a pixel of height moves its ends by 30 points. So the long side alone decides: the other gets 2 pt spare.
  */
-export function art(file, { left, top, width, height }) {
+function art(file, { left, top, width, height }) {
   const wide = width > height;
   return placed(image(`${ART}/${file}.png`), wide ? { left, top: top - 2, width, height: height + 4 } : { left: left - 2, top, width: width + 4, height });
 }
@@ -83,7 +83,7 @@ function signEl(id, b, { sign, dot }) {
  * The Keep's summon, once per spawn (ForgeRooms): the monitor bar fills, a glow and a gold ring open around the chair,
  * sparks rise, a messenger spark leaves by the door, and a card names the new worker. `fx` is hall.js's summonAt().
  */
-export function summonEls(c, s, fx, name) {
+function summonEls(c, s, fx, name) {
   const { life, doorX, w, h } = roomData("keep"), [cx, cy] = life.ring, [sx, sy, sw, sh] = life.screen, els = [];
   const at = (x, y, bw, bh) => boxAt(s, c.x + x, c.y + c.head + y, bw, bh);
   els.push(placed(div(), at(sx + 2, sy + sh - 3, (sw - 4) * fx.bar, 2)).bg("#ffd98a"));
@@ -98,4 +98,74 @@ export function summonEls(c, s, fx, name) {
   els.push(h_flex().absolute().left(b.left).top(b.top).w(b.width).justify_center().opacity(fx.card)
     .child(div().px(6).py(1).rounded(4).bg("#0d1018dd").border_1().border_color("#ffd98a99").text_size(9.5).font_semibold().text_color("#ffd98a").child(`${name} summoned`)));
   return els;
+}
+
+/** Everybody in the house. The panel (owner) knows who they are; it calls cx.notify() on this view when they move. */
+export class HousePeople extends View {
+  init(props) { this.owner = props.owner; }
+  render() { return this.owner.renderPeople(); }
+}
+
+/** A guest's drink, from the board: held at the side, or at the mouth for a sip (art px from the feet and the top of the head). */
+const HELD = { l: -9, r: 4, u: 5, d: 3 }, MOUTH = { l: -8, r: 3, u: 3, d: -2 };
+
+/** The people back to front, each with the furniture that stands in front of them; then names, talk and click areas. */
+export function peopleEls(L, { who, guests, tags, says, summon, clicks, reduced }) {
+  const s = L.scale, px = (v) => Math.round(v * s), at = (x, y, w, h) => boxAt(s, x, y, w, h), els = [], top = [];
+  for (const w of [...who].sort((a, b) => a.z - b.z)) {
+    const { n, pl, pose, card } = w, c = card && L.cards[card], oy = c && c.y + c.head;
+    const r = pose.sleep ? { x: w.hx - 16, y: w.hy - 16, w: 32, h: 16 } : spriteRect(w.hx, w.hy, w.seated), b = at(r.x, r.y, r.w, r.h);
+    const guest = card === "hearth" && w.a?.card === "hearth" && guests.get(n.name), sip = Boolean(guest?.sip);
+    const drink = guest ? [art(`drink-${guest.drink}`, at(w.hx + (sip ? MOUTH : HELD)[pose.dir], r.y + (sip ? 13 : 19), 6, 7))] : [];
+    const behind = sip && pose.dir === "u"; // facing the bar, the drink is behind the head
+    if (behind) els.push(...drink);
+    els.push(placed(div().id(`spr-${n.name}`), b).when(n.trouble === "crashed", (e) => e.opacity(0.45))
+      .when(!reduced && Boolean(pose.sleep), (e) => e.loop("top", { from: b.top, to: b.top - Math.max(1, px(1)), period: 3000 })) // breathing, 1 px
+      .child(image(pose.sleep ? sleepPath(pl.char) : spritePath(pl.char, pose.dir, pose.frame)).w(b.width).h(b.height)));
+    if (!behind) els.push(...drink);
+    if (guest?.talk && guest.speaks) top.push(art("talk", at(w.hx - 6, r.y - 5, 13, 10)));
+    if (!c) continue;
+    const room = roomOf(card);
+    for (const [file, x, y, fw, fh] of frontOf(room, w.z - oy, { x: r.x - c.x, y: r.y - oy, w: r.w, h: r.h })) {
+      const f = at(c.x + x, oy + y, fw, fh);
+      els.push(placed(div(), b).overflow_hidden().child(placed(image(`mods/swarm/assets/hall/${room}/${file}`), { ...f, left: f.left - b.left, top: f.top - b.top })));
+    }
+    const zz = pose.sleep && roomData(card).life.zz;
+    if (zz) {
+      // Z's drift up and fade over the sleeper (native loops, one per element); with reduced motion they stay put.
+      const y = px(oy + zz[1] - 12);
+      top.push(div().id(`zz-${card}`).absolute().left(px(c.x + zz[0])).top(y)
+        .when(!reduced, (e) => e.loop("top", { from: y, to: y - px(6), period: 2400 }))
+        .child(div().id(`zz-fade-${card}`).opacity(0.85).when(!reduced, (e) => e.loop("opacity", { from: 0.9, to: 0.15, period: 2400 }))
+          .text_size(Math.max(7, px(8))).font_bold().text_color("#cfd8ff").child("z z")));
+    }
+  }
+  if (summon?.fx) top.push(...summonEls(L.cards.keep, s, summon.fx, summon.name));
+  return [
+    ...els, ...top, ...tags.map(tagEl),
+    ...says.map(({ w, talk }) => sayEl(sayRect(L, { hx: w.hx, hy: w.hy + (w.seated ? 6 : 0) }, tags.find((t) => t.key === w.n.name)), w.n.name, talk)),
+    ...clicks.map(({ name, r, press }) => placed(div().id(`bay-${name}`), at(r.x, r.y, r.w, r.h)).cursor_pointer().on_click((_e, cx) => press(cx))),
+  ];
+}
+
+/** A name and what they are doing; the one you picked is filled with their colour. */
+function tagEl(t) {
+  const fg = t.focused ? TAG.picked : TAG.name, line = (h) => h_flex().h(h).justify_center().items_center().overflow_hidden();
+  const name = [
+    ...(t.dot ? [div().flex_none().w(5).h(5).rounded_full().bg(t.focused ? TAG.picked : t.color)] : []),
+    div().min_w(0).truncate().font_semibold().text_color(fg).child(t.text),
+  ];
+  const status = () => div().flex_none().font_medium().text_color(t.focused ? TAG.picked : NEED[t.status] || TAG.status).child(t.status);
+  const el = placed(v_flex().id(`tag-${t.key}`), t).justify_center().overflow_hidden().rounded(4).bg(t.focused ? t.color : TAG.bg).text_size(TAG.pt);
+  if (t.two) return el.child(line(11).gap(3).children(name)).child(line(11).child(status()));
+  return el.child(line(12).gap(5).children(t.status ? [...name, status()] : name));
+}
+
+/** What somebody says, above their head for a few seconds: to whom, then the start of it. */
+function sayEl(b, name, talk) {
+  const to = talk.label.replace(/^→ /, ""), room = b.width - 18;
+  return placed(v_flex().id(`say-${name}`), b).justify_end().items_center()
+    .child(v_flex().max_w(b.width).px(8).py(4).rounded(8).bg(TAG.say.bg).border_1().border_color(TAG.say.border).shadow_md().text_size(10.5).line_height("14px")
+      .child(div().font_semibold().text_color(TAG.say.to).child(to))
+      .child(div().max_w(room).text_color(TAG.say.text).child(cut(talk.text, room * 1.8, 10.5))));
 }

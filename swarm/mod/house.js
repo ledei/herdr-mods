@@ -9,6 +9,10 @@ const LONG = 2048; // length of the long pictures, art px
 /** A room's picture also holds both pillars and their shadow: this much left and right of the room. */
 const OVER_L = 12, OVER_R = 16;
 
+/** Sign and trouble colours (the board's), readable on the beam. */
+export const NEED = { "needs you": "#f5b86a", stuck: "#f2dc7d", crashed: "#ff9d94" };
+export const SIGN = { title: "#f0e4cc", who: "#bfae94" };
+
 /** Art px to whole points. Each edge is rounded on its own, so neighbours always share one. */
 export function boxAt(s, x, y, w, h) {
   const left = Math.round(x * s), top = Math.round(y * s);
