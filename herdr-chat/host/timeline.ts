@@ -46,7 +46,9 @@ export type DiffLine = { kind: "hunk" | "add" | "del" | "ctx" | "meta"; old?: nu
 export type Block =
   | { type: "markdown"; text: string }
   | { type: "code"; lang: string | null; code: string; open: boolean; lines?: Span[][] }
-  | { type: "mermaid"; source: string; open: boolean; svg?: string; ascii?: Span[][]; error?: string };
+  | { type: "mermaid"; source: string; open: boolean; svg?: string; ascii?: Span[][]; error?: string }
+  /** `text`: a link that stands for it. `path`, `size`: the host's checked copy; else `error`, or neither while the reply streams. */
+  | { type: "image"; text: string; alt: string; name: string; path?: string; size?: ImageSize; error?: string };
 export type Usage = { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number | null };
 export type AssistantItem = Nested & {
   id: string; kind: "assistant"; ts: number; text: string; streaming: boolean; stopReason?: StopReason; error?: string; autonomous?: true;

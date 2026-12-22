@@ -240,6 +240,7 @@ type Item =
 // v2: assistant text split into render blocks by the host (fences in the order they appear).
 type Block =
   | { type: "markdown"; text: string }
+  | { type: "image"; … }                  // v3.15 (below)
   | { type: "code"; lang: string | null; code: string; open: boolean;   // open: fence not closed yet (streaming)
       lines?: Span[][] }                                                // syntax highlighted, one Span[] per line (≤ 2000 lines)
   | { type: "mermaid"; source: string; open: boolean;
@@ -857,3 +858,30 @@ the registry's token, so this holds against the agent's tools, not against code 
   this holds against what the agent sends and the messages it writes, not against code that reads that file. The timeline drops only the last block of a user message, running to its very end, whose `S` matches its
   text, so nothing the agent or a message (an `hc send` from another agent) writes can hide other text from the person.
 - `write` needs `--rev`, the rev the agent read (the tail's or `herdr-chat pin`'s).
+
+## v3.15: pictures in an answer (additive)
+
+A Markdown image in an assistant message is a block of its own, where the agent wrote it:
+
+```ts
+| { type: "image"; alt: string; name: string; // name: the file's, for the fallback
+    text: string;                             // a Markdown link to the source: what a mod from before v3.15 draws
+    path?: string; size?: { w: number; h: number }; // the host's copy, when it can be shown
+    error?: string }                          // else why not ("file not found", …)
+```
+
+- **The host** (host/mdimages.ts finds them, host/pictures.ts checks and copies) takes an absolute path, `~/`,
+  `file://`, or one relative to the chat's folder; spaces are fine. Syntax inside code stays text. In a table the cell
+  gets a link and the picture follows the table. A half-written image is held back while the answer streams.
+- **Never the web:** an `http(s)` picture becomes a link, and nothing is requested. `data:`, other schemes and
+  network paths (`//host`, `/net/`) aren't read.
+- **The answer is untrusted:** only a regular file whose content is a PNG, JPEG, WebP or GIF, within the limits below.
+- **Kept:** the copy goes to `<stateDir>/pictures/`, so a reopened chat shows it when the original has changed or gone.
+  Nothing removes these copies yet.
+- **The mod** draws `path` (click: enlarge), else `name` and `error`. An older host sends Markdown, which a v3.15 mod
+  draws as before; an older mod draws `text`.
+
+| what | limit |
+|---|---|
+| a file | 20 MB, 16384 px a side, 120 M pixels over all frames |
+| pictures in one message | 20 (the rest are links) |

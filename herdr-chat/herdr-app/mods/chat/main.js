@@ -3109,7 +3109,9 @@ export default class HerdrChat extends View {
         if (what.startsWith("enlarge:")) {
           const [, id, k] = what.split(":");
           const it = this.store.get(id);
-          const svg = it?.blocks?.[Number(k)]?.svg;
+          const b = it?.blocks?.[Number(k)];
+          if (b?.type === "image") { if (b.path) this.enlarge(b.path, b.size ?? null, cx); break; }
+          const svg = b?.svg;
           const img = svg ?? it?.images?.[Number(k)] ?? it?.imagePaths?.[Number(k)];
           if (img) this.enlarge(img, svg ? this.svgSize(svg) : it.imageSizes?.[Number(k)] ?? null, cx);
           break;
@@ -3595,7 +3597,7 @@ export default class HerdrChat extends View {
       widgetsOpen: this.prefs.widgetsOpen, themeSent: Boolean(this.themeSent), themeOk: this.themeOk ?? null,
       enlarged: this.enlarged ?? null, svgHover: this.svgHover ?? null, svgSizes: Object.fromEntries(this.svgSizes),
       heightsSeen: this.timeline.heightsSeen?.dump() ?? null, thumbsSeen: this.thumbsSeen?.dump() ?? null,
-      blocks: this.store.items.filter((it) => it.kind === "assistant" && it.blocks?.length).map((it) => ({ id: it.id, types: it.blocks.map((b) => b.type + (b.open ? "*" : "")) })),
+      blocks: this.store.items.filter((it) => it.kind === "assistant" && it.blocks?.length).map((it) => ({ id: it.id, types: it.blocks.map((b) => b.type + (b.open ? "*" : "") + (b.type === "image" && b.error ? "!" : "")) })),
       renderError: this.renderError ?? null,
       settings: { font_family: settings()?.font_family ?? null, font: settings()?.font ?? null, dark: settings()?.dark ?? null },
     };
