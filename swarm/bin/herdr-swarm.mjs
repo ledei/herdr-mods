@@ -57,7 +57,7 @@ import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecisi
 import { clock, quotaOf, readUsage, shownFor, usedUp } from '../lib/quota.mjs';
 import * as sq from '../lib/side-quests.mjs';
 import { VERDICT_RULE, changedFiles, commitsToOrder, notInFinal, ownedByNobody, parseVerdict, reportResults, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
-import { NO_PLAN, RECIPES, answerLacks, challengeReasons, challengeReport, checkRecipe, findingsText, readFindings, readRecipe, startRefusal } from '../lib/recipes.mjs';
+import { NO_PLAN, RECIPES, answerLacks, challengeReasons, challengeReport, checkRecipe, findingsText, pickModels, readFindings, readRecipe, rivalClash, rivalsReport, startRefusal } from '../lib/recipes.mjs';
 import { AREAS, BUILDER_PROOF, CHECK_NAMES, PROOF_RULE, evidenceReport, gatherEvidence, onlyApprovedModels, proofLevel, readDiff, readEvidence, readProof, readProofPlan, readSkipped } from '../lib/evidence.mjs';
 import { RULES, checkSmallJob, frozenAtApproval, keepEval, keepFinishLine, newRules, pipelineFailures, stepsToProve } from '../lib/pipeline.mjs';
 import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
@@ -748,7 +748,19 @@ export function createServer({
     return alerts;
   }
 
-  async function runSwarmModels() {
+  // Why a provider and model cannot run now, also on a quest without rules: its quota, or it did not start in this quest.
+  function modelStop(failed = {}) {
+    const usage = readUsage(appHome);
+    return (provider, model) => {
+      const why = failed[`${provider} ${model}`] ?? failed[`${provider} default`];
+      return usedUp(usage, provider, model, now()) ?? (why ? { text: `${provider} ${model} did not start: ${why}` } : null);
+    };
+  }
+
+  async function runSwarmModels({ swarm_id, count = 2, not = [] } = {}) {
+    const failed = swarm_id === undefined ? {} : loadGatePlan(swarm_id).plan.failedStarts;
+    if (!Number.isInteger(count) || count < 1 || count > 3) throw new Error('count is how many different models you need: 1, 2 or 3.');
+    if (!Array.isArray(not) || not.some((m) => !m?.provider || !m.model)) throw new Error('not is a list of { provider, model }.');
     const providers = await detectAvailableProviders();
     let agyRes = { code: 1, stdout: '' };
     try {
@@ -763,7 +775,7 @@ export function createServer({
     const coordAgy = pickFirst(['gemini-pro-orchestrator', 'gemini-4-carbon-high', 'gemini-4-neon-high']);
     const workerAgy = pickFirst(['gemini-4-neon-high', 'gemini-4-hydrogen-high', 'gemini-4-neon-medium']);
     const verifierAgy = pickFirst(['gemini-4-carbon-high', 'claude-opus-5-5-high']);
-    return {
+    const answer = {
       agyAvailable,
       availableProviders,
       providers,
@@ -796,6 +808,7 @@ export function createServer({
         },
       },
     };
+    return { ...answer, different: pickModels(answer, { count, not, usedUp: modelStop(failed) }) };
   }
 
   function runSwarmList(args) {
@@ -1173,6 +1186,8 @@ export function createServer({
     if (beforeApproval(plan) && !READ_ROLES.has(role.toLowerCase())) {
       throw new Error(`The plan is not approved yet (stage ${stageOf(plan)}), so a "${role}" cannot start: before approval only role researcher, reviewer, verifier or challenger (workspace "reviewer") may run.`);
     }
+    const clash = rivalClash(plan, membersData.members, { name, role, provider, model }, { approved: !beforeApproval(plan) });
+    if (clash) throw new Error(`@${name} was not started: ${clash}.`);
     const existingMember = membersData.members?.[name];
     const terminals = await listHcTerminals();
     if (existingMember && existingMember.status !== 'killed') {
@@ -1263,6 +1278,7 @@ export function createServer({
     if (seat) hcArgs.push('--outlive-parent'); // when a coordinator stops, the others go on
     hcArgs.push('--', ...launch.argv);
 
+    const ran = `${provider} ${model ?? 'default'}`;
     let term = null;
     let chatId = null;
     const undoStart = async () => {
@@ -1315,8 +1331,10 @@ export function createServer({
     } catch (err) {
       await undoStart();
       if (start) startFailed(swarmId, name, start, err);
+      if (plan.recipe) updatePlan(appHome, swarmId, (p) => { p.failedStarts = { ...p.failedStarts, [ran]: err.message.slice(0, 300) }; });
       throw err;
     }
+    if (plan.failedStarts?.[ran]) updatePlan(appHome, swarmId, (p) => { delete p.failedStarts?.[ran]; });
 
     if (decision) postDecision(swarmId, { kind: 'made', ...decision, undo: `swarm_kill ${name}` }, seat?.lead);
     // It starts as planned after all, so an earlier failure is no reason any more to start it in another way.
@@ -2006,7 +2024,7 @@ export function createServer({
   const postDecision = (id, decision, from = 'coordinator') => appendPost(appHome, id, { ts: now(), from, to: [], text: (seq) => decisionText(decision, seq), channel: 'general', kind: 'decision', decision });
 
   // The report as the person reads it: what needs them, the coordinator's text, then every decision made for them.
-  function reportText(text, plan, posts, tested, proven, challenge) {
+  function reportText(text, plan, posts, tested, proven, challenge, rivals) {
     const { needsYou, decided, answered } = decisionBlocks(posts, { switches: newRules(plan), ...(tested ? { stopped: tested.stopped } : {}) });
     if (!newRules(plan) && !needsYou.length && !decided.length && !answered.length) return text;
     const needs = [...needsYou, ...(tested?.needs ?? [])];
@@ -2018,6 +2036,7 @@ export function createServer({
       ...(tested ? [block('Tested', tested.lines)] : []),
       ...(proven ? [proven.text] : []),
       ...(challenge ? [block('Challenge', challenge.lines)] : []),
+      ...(rivals ? [block('Rivals', rivals)] : []),
       text,
       ...(answered.length ? [block('You answered', answered)] : []),
       ...(decided.length ? [block('Decided for you', decided)] : []),
@@ -2236,7 +2255,7 @@ export function createServer({
       const proven = facts && provenNow(plan, posts, tested, facts, skipped);
       const challenge = newRules(plan) ? challengeNow(posts, tested?.stopped ?? decisionsOf(posts).stopped) : null;
       // The post first: if it cannot be saved the quest stays in the forge, so it can be reported again.
-      const entry = appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: reportText(answer ?? String(args.text), plan, posts, tested, proven, challenge), channel: 'general', kind: 'report', ...(answer === null ? {} : { answer: true }) });
+      const entry = appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: reportText(answer ?? String(args.text), plan, posts, tested, proven, challenge, rivalsReport(plan, readMembers(appHome, id).members)), channel: 'general', kind: 'report', ...(answer === null ? {} : { answer: true }) });
       questLog.stage(id, { from: stage, to: 'keep', by: 'swarm_report' });
       updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'keep', ...(proven ? { proofLevel: proven.level } : {}), updatedAt: now() }));
       return entry;
@@ -2433,6 +2452,12 @@ export function createServer({
 
       if (targetProvider === prevProvider && !args.model) {
         skipped.push({ name: wName, reason: `already on ${targetProvider}` });
+        continue;
+      }
+
+      const clash = rivalClash(plan, membersData.members, { ...m, name: wName, provider: targetProvider, model: args.model ?? null }, { approved: !beforeApproval(plan) });
+      if (clash) {
+        skipped.push({ name: wName, reason: clash });
         continue;
       }
 
@@ -3469,10 +3494,14 @@ export function createServer({
   const TOOLS = [
     {
       name: 'swarm_models',
-      desc: 'List available providers/models across Claude, Antigravity (agy), and Codex with installation status and failover recommendations.',
-      props: {},
+      desc: 'List available providers/models across Claude, Antigravity (agy), and Codex with installation status and failover recommendations. `different` names models that do not think alike, for a challenge, rivals or a judge.',
+      props: {
+        swarm_id: { type: 'string', description: 'Your quest: a model that did not start in it is then not picked in `different`.' },
+        count: { type: 'integer', minimum: 1, maximum: 3, description: 'How many different models you need (default 2).' },
+        not: { type: 'array', items: { type: 'object', properties: { provider: { type: 'string' }, model: { type: 'string' } }, required: ['provider', 'model'] }, description: 'Models to stay away from: those of the rivals, when you pick their judge.' },
+      },
       required: [],
-      run: () => runSwarmModels(),
+      run: (args) => runSwarmModels(args),
     },
     {
       name: 'swarm_list',

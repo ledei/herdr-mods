@@ -298,3 +298,77 @@ test('challenge: asked for below Strict too when other code depends on the work,
   await report(t);
   assert.doesNotMatch(last(t), /challenge/i);
 });
+
+// ---- Rivals, and which models ----
+
+/** What the usage panel saved: these providers have nothing left. */
+const usedUpNow = (s, ...providers) => {
+  const sec = Date.now() / 1000;
+  const bucket = (percent) => ({ installed: true, report: { status: 'ok', observedAt: sec - 60, windows: [{ id: 'week', short: 'week', long: 'week', percent, resetsAt: sec + 3600 }] } });
+  fs.writeFileSync(path.join(s.appHome, 'shared.json'), JSON.stringify({ 'usage-limits.state': Object.fromEntries(['claude', 'codex', 'antigravity'].map((p) => [p, bucket(providers.includes(p) ? 100 : 10)])) }));
+};
+const CHALLENGERS = { agents: ['red (challenger): claude opus high, because it finds what others miss', 'blue (challenger): claude sonnet high, because it sees it another way'] };
+
+test('models: with only Claude left, two different Claude models are picked, and the report says that they share a maker', async () => {
+  const s = await built(planOf(LINKED, CHALLENGERS));
+  usedUpNow(s, 'codex', 'antigravity');
+  const { different } = await s.call('swarm_models');
+  assert.deepEqual(different.picks, [{ provider: 'claude', model: 'opus' }, { provider: 'claude', model: 'sonnet' }]);
+  assert.match(different.note, /same maker/);
+  await s.add('red', { workspace: 'reviewer' });
+  await s.add('blue', { workspace: 'reviewer' });
+  await s.post('red', 'I read the change', { kind: 'review', proofs: [s.proof('challenge')], findings: [] });
+  await s.post('blue', 'I read it too', { kind: 'review', proofs: [s.proof('challenge')], findings: [] });
+  await report(s);
+  assert.match(last(s), /## Challenge\n- 2 models looked for what is wrong: claude opus and claude sonnet come from the same maker \(Claude\), and models from one maker tend to miss the same things\.\n- They found nothing\./);
+});
+
+test('models: one that did not start in this quest is not picked again until it starts', async () => {
+  const s = await setup(planOf(LINKED)).start({ recipe: 'build' });
+  usedUpNow(s, 'codex', 'antigravity');
+  s.hooks['hc run'] = () => { throw new Error('opus is not answering'); };
+  await assert.rejects(challenger(s, 'red', 'opus'), /not answering/);
+  s.hooks = {};
+  const picks = async (args = {}) => (await s.call('swarm_models', args)).different.picks.map((p) => p.model);
+  assert.deepEqual(await picks(), ['sonnet', 'haiku']);
+  assert.match((await s.call('swarm_models', { count: 3 })).different.problem, /2 of 3.*opus did not start: .*not answering/s);
+  assert.deepEqual(await picks({ count: 1, not: [{ provider: 'claude', model: 'sonnet' }] }), ['haiku'], 'the judge is on none of the rivals\' models');
+  await challenger(s, 'red', 'opus');
+  assert.deepEqual(await picks(), ['opus', 'sonnet']);
+});
+
+test('rivals: the judge never runs on the model of a rival, not at the start and not after a switch', async () => {
+  const s = await setup(planOf(RIVALS, TEAM)).approve();
+  await s.add('red', { step: '1' });
+  await s.add('blue', { step: '1' });
+  usedUpNow(s, 'claude');
+  await assert.rejects(s.add('umpire', { workspace: 'reviewer', model: 'opus', reason: 'haiku has no quota' }), /judge has to be on another model.*claude opus/);
+  assert.deepEqual(s.started(), ['red', 'blue']);
+  usedUpNow(s);
+  await s.add('umpire', { workspace: 'reviewer' });
+  const to = async (name, model) => s.call('swarm_switch', { name, model, reason: 'it is slow' });
+  const clash = await to('umpire', 'sonnet');
+  assert.deepEqual(clash.switched, []);
+  assert.match(clash.skipped[0].reason, /judge has to be on another model/);
+  assert.match((await to('blue', 'haiku')).skipped[0].reason, /judge has to be on another model/, 'nor a rival onto the judge\'s');
+  assert.equal(s.members().umpire.model, 'haiku');
+  await assert.rejects(s.add('green', { role: 'rival', step: '1', provider: 'claude', model: 'fable', effort: 'high', reason: 'one more' }), /names red, blue/);
+  const t = await setup(planOf(NORMAL)).approve();
+  await assert.rejects(t.add('green', { role: 'rival', step: '1', provider: 'claude', model: 'fable', effort: 'high', reason: 'one more' }), /names no rivals/);
+});
+
+test('rivals: none of them can test the step, and the report says who made a version, who judged and whether they share a maker', async () => {
+  const s = await setup(planOf(RIVALS, TEAM)).approve();
+  await s.add('red', { step: '1' });
+  await s.add('blue', { step: '1' });
+  await s.add('umpire', { workspace: 'reviewer' });
+  s.commit(s.cwd, { 'src/p1/a.js': 'a\n' });
+  await s.add('check', { workspace: 'reviewer' });
+  const at = s.git('rev-parse', 'HEAD');
+  const proof = { command: 'npm test', output: '5 pass, 0 fail', exit: 0, commit: at };
+  await assert.rejects(s.post('blue', `VERIFIED ${at} step 1`, { proofs: [proof], touches: ['none'] }), /no tester/);
+  await s.post('check', `VERIFIED ${at} step 1`, { proofs: [proof], touches: ['none'] });
+  await s.post('check', `VERIFIED ${at} whole quest`, { proofs: [proof, { ...proof, check: 'nearby' }], touches: ['none'], answers: [{ n: 1, answer: 'yes', seen: 'I ran it' }] });
+  await report(s);
+  assert.match(last(s), /## Rivals\n- @red \(claude opus\) and @blue \(claude sonnet\) each made their own version of "how posts are stored"\. @umpire \(claude haiku\) judged them\. claude opus, claude sonnet and claude haiku come from the same maker/);
+});

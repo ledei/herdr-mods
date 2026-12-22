@@ -300,6 +300,39 @@ export function rivalsRefusal(recipe, { approved = false, agents = {} } = {}) {
   return rivalProblems(recipe.rivals, agents)[0] ?? null;
 }
 
+/** The part of the rivals' plan this agent has, by its own name or as "<name>-<more>"; undefined when it has none. */
+const partOf = (rivals, name) => [...rivals.agents, rivals.judge].find((n) => name === n || name.startsWith(`${n}-`));
+
+/** Everyone who has a part, with the model it is on now: the newest agent of each, else the plan's line. */
+function playing({ recipePlan: { rivals }, agents }, members, now = {}) {
+  const on = {};
+  for (const m of [...Object.values(members ?? {}), now]) {
+    const part = m.name && partOf(rivals, m.name);
+    if (part) on[part] = { provider: m.provider, model: m.model ?? 'default' };
+  }
+  return { on, agents: Object.fromEntries([...rivals.agents, rivals.judge].map((n) => [n, { ...agents?.[n], ...on[n] }])) };
+}
+
+/** Why this agent ({ name, role, provider, model }) may not run so in this quest because of its rivals, or null. */
+export function rivalClash(plan, members, now, { approved }) {
+  const rivals = plan.recipePlan?.rivals;
+  const calledRival = /^rival\b/i.test(now.role ?? '');
+  if (!rivals) return calledRival ? rivalsRefusal(null) : null;
+  if (!partOf(rivals, now.name)) return calledRival ? `the approved plan names ${rivals.agents.join(', ')} as the rivals, and nobody else` : null;
+  return rivalsRefusal(plan.recipePlan, { approved, agents: playing(plan, members, now).agents });
+}
+
+/** The report's lines about the rivals, from the agents that really ran; null when the plan names none. */
+export function rivalsReport(plan, members) {
+  const rivals = plan.recipePlan?.rivals;
+  if (!rivals) return null;
+  const { on } = playing(plan, members);
+  const made = rivals.agents.filter((n) => on[n]);
+  const who = (n) => `@${n} (${shown(on[n])})`;
+  if (made.length < 2) return [`- The plan names rivals for "${line(rivals.choice)}", and ${made.length ? `only ${who(made[0])} made a version` : 'none of them made a version'}.`];
+  return [`- ${made.map(who).join(' and ')} each made their own version of "${line(rivals.choice)}". ${on[rivals.judge] ? `${who(rivals.judge)} judged them.` : 'No judge looked at them.'} ${sharedMaker(Object.values(on))}`.trim()];
+}
+
 // ---- Which models ----
 
 const shown = ({ provider, model }) => `${provider} ${model}`;
