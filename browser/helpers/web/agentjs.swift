@@ -242,7 +242,7 @@ if (!globalThis.__herdr) globalThis.__herdr = (() => {
   };
   // Marks on the page (marks.swift). `place`: where each of A.marks is, without scrolling to it; `follow`: these ids are the
   // marks from now on. While there are any, one look per frame posts what moved; nothing runs when there are none.
-  let marks = new Map(), placed = new Map(), looking = false;
+  let marks = new Map(), placed = new Map(), frame = 0;
   const up = (el) => el.assignedSlot || el.parentElement || el.getRootNode().host || null;
   // An element's place, and whether some of it shows in the scrollers and frames it is in. Null once it is gone.
   const where = (n) => {
@@ -272,7 +272,7 @@ if (!globalThis.__herdr) globalThis.__herdr = (() => {
     let el = atPoint(Math.min(Math.max(x, 0), innerWidth - 1), Math.min(Math.max(y, 0), innerHeight - 1));
     for (let r; el && el.shadowRoot && (r = el.shadowRoot.elementFromPoint(x - offset(el.ownerDocument)[0], y - offset(el.ownerDocument)[1])) && r !== el;) el = r;
     for (; el; el = up(el) || (el.ownerDocument.defaultView && el.ownerDocument.defaultView.frameElement)) all.push(el);
-    return () => all.map((e) => (e.isConnected ? e.scrollLeft + ' ' + e.scrollTop : '')).join() + innerWidth + location.pathname + location.search;
+    return () => all.map((e) => (e.isConnected ? e.scrollLeft + ' ' + e.scrollTop : '')).join() + innerWidth + location.pathname + location.search + location.hash;
   };
   const look = () => {
     const news = [];
@@ -284,8 +284,7 @@ if (!globalThis.__herdr) globalThis.__herdr = (() => {
       if (!b || !m.ref) { marks.delete(id); news.push({ id, gone: true }); } else news.push({ id, ...b });
     }
     if (news.length) webkit.messageHandlers.herdrMarks.postMessage(news);
-    looking = marks.size > 0;
-    if (looking) requestAnimationFrame(look);
+    frame = marks.size ? requestAnimationFrame(look) : 0;
   };
   H.place = (A) => {
     placed = new Map();
@@ -303,7 +302,8 @@ if (!globalThis.__herdr) globalThis.__herdr = (() => {
   };
   H.follow = (A) => {
     marks = new Map(A.ids.map((id) => [id, marks.get(id) || placed.get(id)]).filter((e) => e[1])); // `placed` stays: a sweep may come before its marks are named here
-    if (marks.size && !looking) { looking = true; requestAnimationFrame(look); }
+    cancelAnimationFrame(frame); // asked for anew at each draw: the page may have cancelled it
+    frame = marks.size ? requestAnimationFrame(look) : 0;
     return {};
   };
   // A hash that stays the same while nothing on the page changed, for a stuck agent (agent.swift, tryComes). In it: every

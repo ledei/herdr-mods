@@ -1171,7 +1171,21 @@ async fn mark_checks(home: &Path, base: &str, a: &mut Agent, b: &mut Agent, c: &
     let (ok, was) = me.marks_until(&tab, |m| m.len() == 1 && near(&rect_of(&m[0])[..1], &[20.0])).await;
     b.js("history.pushState(0, '', '?next'); 1").await;
     let (ok2, was2) = me.marks_until(&tab, |m| m.is_empty()).await;
-    c.check("[b] marks: at x,y one goes when what is under it scrolls, or the address changes", ok && ok2, format!("{was} | {was2}"));
+    draw(b, json!([{"shape": "box", "x": 20, "y": 130, "width": 50, "height": 50}])).await;
+    b.js("location.hash = '#/two'; 1").await;
+    let (ok3, was3) = me.marks_until(&tab, |m| m.is_empty()).await;
+    c.check("[b] marks: at x,y one goes when what is under it scrolls, or the address changes, also only its hash", ok && ok2 && ok3, format!("{was} | {was2} | {was3}"));
+
+    // A page that cancels every animation frame stops the following only until the next draw.
+    let r = refs(b).await;
+    draw(b, json!([{"shape": "box", "ref": r("Target")}])).await;
+    b.js("for (let i = 0; i < 1e5; i++) cancelAnimationFrame(i); 1").await;
+    let res = draw(b, json!([{"shape": "box", "ref": r("Target")}, {"shape": "box", "x": 20, "y": 130, "width": 50, "height": 50}])).await;
+    b.js("scrollTo(0, 70); 1").await;
+    let (ok, was) = me.marks_until(&tab, |m| m.len() == 2 && m.iter().all(|x| near(&rect_of(x), &[200.0, 80.0, 120.0, 40.0]))).await;
+    c.check("[b] marks: after a page cancelled every animation frame, a new draw makes them follow again", res.ok && ok, format!("{} | {was}", res.text));
+    b.tool("browser_mark", json!({"clear": true})).await;
+    b.js("scrollTo(0, 0); 1").await;
 
     // Resize (a hidden tab takes the panel's size) and the mobile view's zoom.
     let r = refs(b).await;
