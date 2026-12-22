@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 import { png } from '../android/emulator.mjs';
+import { emptyOwners, applyOp, trustedAsk, freshAsks, resume, isPaused, setAllow, take, takeBack } from '../../panel/lib/owners.js';
 
 const CLI = path.join(import.meta.dirname, 'herdr-simulator.mjs');
 const IOS = '11111111-2222-3333-4444-555555555555';
@@ -48,6 +49,7 @@ esac
   fs.writeFileSync(path.join(home, '.android/avd/phone.ini'), `path=${avd}\n`);
   fs.writeFileSync(path.join(avd, 'config.ini'), 'avd.ini.displayname = Test Droid\nimage.sysdir.1 = system-images/android-35/google_apis/arm64-v8a/\n');
   const env = { ...process.env, HOME: home, HERDR_APP_HOME: app, ANDROID_HOME: sdk, ANDROID_SDK_ROOT: '', ANDROID_AVD_HOME: '', TMPDIR: dir('tmp') };
+  delete env.HC_TERMINAL_ID; // the test's own agent terminal is not the fake agent's
   const log = (f) => { try { return fs.readFileSync(path.join(root, f), 'utf8').trim().split('\n'); } catch { return []; } };
   return { root, app, env, sim: () => log('sim.log'), adb: () => log('adb.log') };
 }
@@ -288,4 +290,157 @@ test('call door: one tool call, {ok, data|error}, with the screen-content note o
   assert.equal(JSON.parse(r.stdout).ok, false);
   r = await cli(w, ['call', 'simulator_tap', '[1]']);
   assert.equal(r.code, 2);
+});
+
+// ---- the pause (panel/lib/owners.js, "the pause") ----
+
+const KEY = `simulator:${IOS}`, KEY2 = 'simulator:emulator-5560';
+const as = (w, terminal) => ({ ...w, env: { ...w.env, HC_TERMINAL_ID: terminal } });
+const acted = (w) => [...w.sim(), ...w.adb()].filter((l) => /^(tap|swipe|type|button|open-url|launch|boot|shutdown)|input|monkey|am start|emu kill/.test(l));
+
+// panel-header's part, with its real rules: reads the request files (not those from before `since`), writes the map.
+function header(w, since = 0) {
+  const file = path.join(w.app, 'data/panel/owners.json'), dir = path.join(w.app, 'data/panel/ask'), seen = new Set();
+  const h = { owners: emptyOwners(), dir,
+    asks: () => { try { return fs.readdirSync(dir).filter((n) => n.endsWith('.json')).sort().map((n) => JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8'))); } catch { return []; } },
+    save: (o = h.owners) => { h.owners = o; fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(o)); },
+    read: () => {
+      for (const n of fs.existsSync(dir) ? freshAsks(fs.readdirSync(dir), seen, since) : []) {
+        seen.add(n);
+        const req = trustedAsk(JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8')), null);
+        if (req) h.owners = applyOp(h.owners, req, { now: Date.now(), tabOf: (k) => k, labelOf: (id) => id })?.owners ?? h.owners;
+      }
+      h.save();
+    },
+    pause: (key = KEY) => h.save(applyOp(h.owners, { op: 'pause', key, why: 'person', at: Date.now(), by: 't0' }, { now: Date.now() }).owners),
+    go: (key = KEY) => { const r = resume(h.owners, { [key]: h.owners.paused[key].at }, Date.now()); h.save(r.owners); return r.wake.map((x) => x.by); } };
+  h.save();
+  return h;
+}
+// The overlay's own stop, as Overlay.swift writes it.
+function stop(w, key, { at = Date.now(), pid = process.pid, age = 0 } = {}) {
+  const file = path.join(w.app, 'data/ios-sim/stops.json'), t = (Date.now() - age) / 1000;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ pid, stops: { [key]: at } }));
+  fs.utimesSync(file, t, t);
+  return at;
+}
+const PAUSED = /^(?:herdr-simulator: )?Paused: the person stepped in on this device\. Nothing was done\./;
+
+test('pause: MCP, call and the command line refuse to act on the paused device, with or without a terminal; reading and another device work', async (t) => {
+  const w = world(), h = header(w);
+  h.pause();
+  const before = acted(w).length;
+  for (const v of [w, as(w, 't7')]) {
+    const s = mcp(v);
+    t.after(() => s.child.kill());
+    const ask = (name, args) => s.ask('tools/call', { name, arguments: args });
+    for (const [name, args] of [['simulator_tap', { x: 1, y: 1 }], ['simulator_swipe', { x1: 1, y1: 1, x2: 2, y2: 2 }], ['simulator_type', { text: 'a' }], ['simulator_key', { name: 'home' }],
+      ['simulator_open_url', { url: 'https://example.com' }], ['simulator_launch', { app: 'a.b' }], ['simulator_boot', {}], ['simulator_shutdown', { force: true }]]) {
+      const r = (await ask(name, { device: 'Test Phone', ...args })).result;
+      assert.equal(r.isError, true, name);
+      assert.equal(r.content[0].text, isPaused(h.owners, KEY).reason, name);
+    }
+    for (const [name, args] of [['simulator_list', {}], ['simulator_view', {}], ['simulator_screenshot', { device: IOS }], ['simulator_describe', { device: IOS }]]) {
+      assert.equal((await ask(name, args)).result.isError, undefined, name);
+    }
+    s.child.stdin.end();
+    const c = await cli(v, ['call', 'simulator_tap', JSON.stringify({ device: IOS, x: 1, y: 1 })]);
+    assert.equal(c.code, 1);
+    assert.match(JSON.parse(c.stdout).error, PAUSED);
+    const l = await cli(v, ['tap', '--device', IOS, '1', '1']);
+    assert.equal(l.code, 1);
+    assert.match(l.stderr, PAUSED);
+  }
+  assert.equal(acted(w).length, before, 'nothing reached the device');
+  assert.equal((await cli(w, ['tap', '--device', 'phone', '1', '1'])).code, 0, 'another device keeps working');
+  h.pause(KEY2);
+  assert.match((await cli(w, ['shutdown', 'phone', '--force'])).stderr, PAUSED, 'Android by its serial');
+});
+
+test('Take back and drives off refuse the command line and call too; an agent in no quest passes', async () => {
+  const w = world(), h = header(w), q = path.join(w.app, 'data/herdr-swarm/gate');
+  fs.mkdirSync(q, { recursive: true });
+  fs.writeFileSync(path.join(q, 'members.json'), JSON.stringify({ members: { dev: { name: 'dev', role: 'worker', terminal: 't21' } } }));
+  const driven = take(emptyOwners(), { by: 't21', name: 'dev', quest: 'gate', tabId: 'simulator', kind: 'simulator' }, 1).owners;
+  for (const [owners, re] of [[takeBack(driven, 'simulator', 2).owners, /took this tab back/], [setAllow(emptyOwners(), 'gate', false), /turned off agent drives/]]) {
+    h.save(owners);
+    assert.match((await cli(as(w, 't21'), ['tap', '--device', IOS, '1', '1'])).stderr, re);
+    assert.match(JSON.parse((await cli(as(w, 't21'), ['call', 'tap', JSON.stringify({ device: IOS, x: 1, y: 1 })])).stdout).error, re);
+    assert.equal((await cli(as(w, 't21'), ['describe', '--device', IOS])).code, 0, 'reading');
+    assert.equal((await cli(as(w, 't50'), ['tap', '--device', IOS, '1', '1'])).code, 0);
+  }
+});
+
+test('pause: an action files that the agent uses the device, so a click holds it; a refusal is filed once, and Continue wakes it', async () => {
+  const w = as(world(), 't7'), h = header(w);
+  assert.equal((await cli(w, ['tap', '--device', IOS, '1', '1'])).code, 0);
+  h.read();
+  assert.equal(h.owners.uses[KEY].t7.by, 't7');
+  h.save(applyOp(h.owners, { op: 'pause', key: KEY, why: 'person', at: Date.now() }, { now: Date.now() }).owners);
+  assert.deepEqual(h.owners.paused[KEY].held.map((x) => x.by), ['t7']);
+  await cli(w, ['tap', '--device', IOS, '1', '1']);
+  h.read();
+  await cli(w, ['tap', '--device', IOS, '1', '1']);
+  assert.equal(h.asks().filter((a) => a.op === 'refused').length, 1);
+  assert.deepEqual(h.go(), ['t7']);
+});
+
+test('pause: after Continue the first action asks the agent to look again, unless it did; an agent new to the device is not asked', async () => {
+  const w = as(world(), 't7'), h = header(w), tap = (v = w) => cli(v, ['tap', '--device', IOS, '1', '1']);
+  const again = /The pause on this device is over, and the screen may have changed\. Nothing was done/;
+  assert.equal((await tap()).code, 0);
+  h.pause(); h.go();
+  const n = acted(w).length;
+  assert.match((await tap()).stderr, again);
+  assert.equal(acted(w).length, n);
+  assert.equal((await tap()).code, 0, 'asked once');
+  h.pause(); h.go();
+  assert.equal((await cli(w, ['screenshot', '--device', IOS])).code, 0);
+  assert.equal((await tap()).code, 0, 'it looked');
+  h.pause();
+  await cli(w, ['describe', '--device', IOS]);
+  h.go();
+  assert.match((await tap()).stderr, again, 'a look during the pause does not count');
+  assert.equal((await tap(as(w, 't8'))).code, 0, 'new here');
+});
+
+test('the overlay\'s own stop refuses before the header answers, however long, and the answer ends it', async () => {
+  const w = as(world(), 't7'), h = header(w), tap = (d = IOS) => cli(w, ['tap', '--device', d, '1', '1']);
+  const helper = spawn(path.join(w.app, 'bin/herdr-sim'), ['overlay'], { env: w.env, stdio: 'ignore', detached: true });
+  try {
+    const at = stop(w, KEY, { at: Date.now() - 3600000, pid: helper.pid, age: 3600000 });
+    assert.match((await tap()).stderr, PAUSED);
+    assert.equal((await tap('phone')).code, 0, 'another device');
+    fs.writeFileSync(path.join(w.app, 'data/panel/owners.json'), '{'); // a broken map answers nothing
+    assert.match((await tap()).stderr, PAUSED);
+    h.save({ ...emptyOwners(), cleared: { [KEY]: at - 1 } });
+    assert.match((await tap()).stderr, PAUSED, 'an earlier pause\'s end');
+    h.save({ ...emptyOwners(), cleared: { [KEY]: at } });
+    assert.equal((await tap()).code, 0);
+  } finally { process.kill(-helper.pid); }
+});
+
+test('a stop left by an overlay that ended counts for a minute, not for ever', async () => {
+  const w = world(), tap = () => cli(w, ['tap', '--device', IOS, '1', '1']);
+  header(w);
+  const dead = spawn('/usr/bin/true');
+  await new Promise((r) => dead.on('exit', r));
+  stop(w, KEY, { pid: dead.pid, age: 30000 });
+  assert.match((await tap()).stderr, PAUSED);
+  stop(w, KEY, { pid: dead.pid, age: 61000 });
+  assert.equal((await tap()).code, 0);
+  stop(w, KEY, { pid: process.pid, age: 61000 }); // the pid is another program's now
+  assert.equal((await tap()).code, 0);
+});
+
+test('an agent refused by the overlay\'s stop is held and woken, also when the header answered that report with nobody to hold', async () => {
+  const w = as(world(), 't7'), h = header(w), tap = () => cli(w, ['tap', '--device', IOS, '1', '1']);
+  const at = stop(w, KEY);
+  await tap(); await tap();
+  assert.deepEqual(h.asks().map((a) => [a.op, a.key, a.terminal]), [['pause', KEY, 't7'], ['refused', KEY, 't7']], 'once per stop and agent');
+  h.save({ ...h.owners, cleared: { [KEY]: at } });
+  h.read();
+  assert.deepEqual(h.owners.paused[KEY].held, [{ by: 't7', refused: true }]);
+  assert.deepEqual(h.go(), ['t7']);
 });

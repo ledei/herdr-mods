@@ -280,6 +280,7 @@ export default class IosSim extends View {
       this.closedSeen = closed;
       if (inPanel(layout(), this.id())) { this.close(); this.shownBefore = false; this.attached = null; }
     }
+    this.publishKey();
     this.watchOverlays(cx);
     if (this.visible() && this.rendered) this.send({ op: "lease", tag: this.tag });
     this.rendered = false;
@@ -293,6 +294,15 @@ export default class IosSim extends View {
       if (w) this.refresh(cx);
     }
     if (this.visible()) cx.notify(); // draws again only if shown: that is what the next lease checks
+  }
+
+  /** The device this panel tab shows, for the pause (panel/lib/owners.js): the bar and its Continue are that device's. Only
+   *  from a connected copy: another one's pick may be old. A shut-down emulator has no serial: it keeps the key it had. */
+  publishKey() {
+    const d = this.device(), id = this.id();
+    if (!this.sock || !d || !inPanel(layout(), id)) return;
+    if (d.serial || !android(d) || this.keyed?.udid !== d.udid) this.keyed = { udid: d.udid, key: `simulator:${android(d) ? d.serial ?? d.avd : d.udid}` };
+    if (shared("simulator.tabs")?.keys?.[id] !== this.keyed.key) setShared("simulator.tabs", { keys: { [id]: this.keyed.key } });
   }
 
   usageLimitsOpen() {

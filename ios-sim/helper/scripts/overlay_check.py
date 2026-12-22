@@ -85,12 +85,63 @@ threading.Thread(target=srv.serve_forever, daemon=True).start()
 subprocess.run(["xcrun", "simctl", "openurl", udid, f"http://127.0.0.1:{srv.server_address[1]}/"], check=True)
 
 tmp = tempfile.mkdtemp()
-fifo, portfile = os.path.join(tmp, "input"), os.path.join(tmp, "port")
+# A stand-in for <home>/data: the helper's folder, and panel-header's map and request files beside it.
+sim_dir, panel_dir = os.path.join(tmp, "ios-sim"), os.path.join(tmp, "panel")
+os.makedirs(sim_dir)
+os.makedirs(panel_dir)
+fifo, portfile = os.path.join(tmp, "input"), os.path.join(sim_dir, "port")
 os.mkfifo(fifo)
+KEY = f"simulator:{udid}"
+
+
+def ms():
+    return int(time.time() * 1000)
+
+
+def load(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def asks(op, folder=panel_dir):
+    """The request files of this op, oldest first: (name, content)."""
+    d = os.path.join(folder, "ask")
+    names = sorted(n for n in (os.listdir(d) if os.path.isdir(d) else []) if n.endswith(".json") and n[0] != ".")
+    return [(n, r) for n, r in ((n, load(os.path.join(d, n))) for n in names) if r and r["op"] == op]
+
+
+def answer(**m):
+    """panel-header's map: by default agent t7 uses the device."""
+    f = os.path.join(panel_dir, "owners.json")
+    with open(f + ".tmp", "w") as o:
+        json.dump({"tabs": {}, "quests": {}, "uses": {KEY: {"t7": {"at": ms(), "by": "t7"}}}, **m}, o)
+    os.rename(f + ".tmp", f)
+
+
+def stop_at(folder=sim_dir):
+    return ((load(os.path.join(folder, "stops.json")) or {}).get("stops") or {}).get(KEY)
+
+
 helper = subprocess.Popen([binary, "overlay", "--herdr-pid", str(hpid), "--port-file", portfile],
                           env={**os.environ, "HERDR_SIM_TEST_INPUT": fifo}, stderr=open(os.path.join(out, "helper.log"), "w"))
 # A second helper nobody connects to: it must leave after 10 s.
-idle_file = os.path.join(tmp, "idle-port")
+# It finds the stop of a helper that ended half a minute ago, unanswered: it must take it over.
+idle_dir = os.path.join(tmp, "idle", "ios-sim")
+os.makedirs(idle_dir)
+idle_file = os.path.join(idle_dir, "port")
+
+
+def left_stop(folder, age):
+    f, t = os.path.join(folder, "stops.json"), time.time() - age
+    with open(f, "w") as o:
+        json.dump({"pid": 1, "stops": {KEY: 5}}, o)
+    os.utime(f, (t, t))
+
+
+left_stop(idle_dir, 30)
 idle = subprocess.Popen([binary, "overlay", "--herdr-pid", str(hpid), "--port-file", idle_file], stderr=subprocess.DEVNULL)
 idle_t0, idle_exit = time.time(), []
 threading.Thread(target=lambda: (idle.wait(), idle_exit.append(time.time())), daemon=True).start()
@@ -298,6 +349,15 @@ bx, by, _ = to_panel(196, 100 + offset)  # page body above the input: the page b
 inject(f"down {bx:.2f} {by:.2f}", f"up {bx:.2f} {by:.2f}")
 time.sleep(1)
 
+# MARK: the pause (panel/lib/owners.js): the person steps in on a device an agent uses
+
+check("pause-nobody-uses-it", stop_at() is None and not asks("pause"))
+answer()
+px, py, k = to_panel(196, 500)
+inject(f"move {px:.2f} {py:.2f}", f"scroll {px:.2f} {py:.2f} 0 0 began", f"scroll {px:.2f} {py:.2f} 0 -30 changed", f"scroll {px:.2f} {py:.2f} 0 0 ended", gap=0.03)
+time.sleep(0.5)
+check("pause-not-by-scroll-or-move", stop_at() is None and not asks("pause"))
+
 # MARK: annotate
 
 # Web content is not in the accessibility tree: aim at Safari's address field, found the way describe sees it.
@@ -325,6 +385,67 @@ check("annotate-pick", pk and len(pk["frame"]) == 4 and img and os.path.getsize(
 pid_panel = panel()[0]["id"]
 subprocess.run(["screencapture", "-x", "-o", "-l", str(pid_panel), os.path.join(out, "annotate.png")])
 c.send({"op": "annotate", "on": False})
+check("pause-not-by-annotate", pk and stop_at() is None and not asks("pause"))
+
+# MARK: the pause, by click, key, text and button
+
+px, py, _ = to_panel(196, 500)
+click = [f"down {px:.2f} {py:.2f}", f"up {px:.2f} {py:.2f}"]
+t = ms()
+inject(*click)
+at = until(stop_at, 2)
+a = asks("pause")
+check("pause-click", at and t <= at <= ms() and load(os.path.join(sim_dir, "stops.json"))["pid"] == helper.pid and len(a) == 1
+      and a[0][1] == {"op": "pause", "key": KEY, "why": "person", "at": at} and a[0][0].startswith(f"{at:014d}-"), f"stop {at} asks {a}")
+modes = [os.stat(f).st_mode & 0o777 for f in (os.path.join(sim_dir, "stops.json"), *(os.path.join(panel_dir, "ask", n) for n, _ in a))]
+check("pause-files-0600", len(modes) == 2 and set(modes) == {0o600}, f"{[oct(m) for m in modes]}")
+inject(*click)
+again = until(lambda: len(asks("pause")) >= 2, 4)
+a = asks("pause")
+check("pause-filed-again-until-answered", again and stop_at() == at and {r["at"] for _, r in a} == {at} and a[-1][0] >= f"{at + 1000:014d}", f"{a}")
+marker = os.path.join(sim_dir, "refused-1.json")
+with open(marker, "w") as f:
+    json.dump({"key": KEY, "at": at, "terminal": "t7"}, f)
+told = until(lambda: asks("refused"), 4)
+check("pause-refusals-filed-after-it", told and told[0][1]["terminal"] == "t7" and any(r.get("terminal") == "t7" and n < told[0][0] for n, r in asks("pause")), f"{told}")
+held = {"kind": "simulator", "why": "person", "at": at, "held": [{"by": "t7"}]}
+seen = {n for n, _ in asks("refused")}
+answer(paused={KEY: held})
+until(lambda: not os.path.exists(marker), 4)
+late = [n for n, _ in asks("refused") if n not in seen]
+n = len(asks("pause"))
+time.sleep(2.3)
+check("pause-answered", len(late) == 1 and not os.path.exists(marker) and len(asks("pause")) == n and stop_at() == at, f"refusals {late}")
+answer(cleared={KEY: ms()})
+check("pause-ended", until(lambda: stop_at() is None, 4) and not asks("pause"))
+
+for name, does in [("click", lambda: inject(*click)), ("key", lambda: c.send({"op": "key", "code": 225, "down": True})), ("text", lambda: c.send({"op": "text", "text": "a"})),
+                   ("button", lambda: c.send({"op": "button", "name": "volumeUp", "phase": "down"}))]:
+    was = stop_at()
+    answer(cleared={KEY: ms()})  # Continue; the next step-in counts at once
+    time.sleep(0.01)
+    does()
+    check(f"pause-again-by-{name}", until(lambda: stop_at() not in (None, was), 1.5))
+answer(cleared={KEY: ms()})
+until(lambda: stop_at() is None, 4)
+c.send({"op": "key", "code": 225, "down": False})
+c.send({"op": "button", "name": "volumeUp", "phase": "up"})
+time.sleep(0.5)
+check("pause-not-by-letting-go", stop_at() is None)
+drive = {"simulator": {"kind": "simulator", "mode": "driving-yours", "driver": "t9"}}
+answer(uses={"simulator:other": {"t9": {"at": ms(), "by": "t9"}}}, tabs=drive)
+inject(*click)
+time.sleep(0.5)
+check("pause-not-a-driver-on-another-device", stop_at() is None)
+answer(uses={KEY: {"t7": {"at": ms() - 300000, "by": "t7"}}})
+inject(*click)
+time.sleep(0.5)
+check("pause-not-after-five-minutes", stop_at() is None)
+answer(uses={}, tabs=drive)
+inject(*click)
+check("pause-the-driver", until(stop_at, 1.5))
+answer(cleared={KEY: ms()})
+until(lambda: stop_at() is None, 4)
 
 # MARK: rotate
 
@@ -332,6 +453,8 @@ t = time.time()
 c.send({"op": "rotate", "dir": "right"})
 r = c.wait("rotation", 12, after=t)
 check("rotate-right", r and r["value"] == "clockwise", f"{r}")
+at = stop_at()
+check("pause-again-by-rotate", at)
 time.sleep(1)
 shot, dev = os.path.join(out, "panel-landscape.png"), os.path.join(out, "device-landscape.png")
 subprocess.run(["screencapture", "-x", "-o", "-l", str(pid_panel), shot])
@@ -394,7 +517,10 @@ pings = [t for t, e in c.events if e.get("ev") == "ping"]
 gaps = [b - a for a, b in zip(pings, pings[1:])]
 check("ping-every-5s", len(pings) >= 2 and all(4.5 <= g <= 5.5 for g in gaps), f"{len(pings)} pings, gaps {[round(g, 2) for g in gaps]}")
 
-q_file = os.path.join(tmp, "q-port")
+q_dir = os.path.join(tmp, "q", "ios-sim")
+os.makedirs(q_dir)
+left_stop(q_dir, 61)
+q_file = os.path.join(q_dir, "port")
 q = subprocess.Popen([binary, "overlay", "--herdr-pid", str(hpid), "--port-file", q_file], stderr=subprocess.DEVNULL)
 until(lambda: os.path.exists(q_file), 5)
 qs = socket.create_connection(("127.0.0.1", int(open(q_file).read().split()[0])))
@@ -404,10 +530,13 @@ try:
 except subprocess.TimeoutExpired:
     q.kill()
 check("quit-exits", q.returncode == 0)
+check("pause-old-stop-dropped", not os.path.exists(os.path.join(q_dir, "stops.json")) and not asks("pause", os.path.join(tmp, "q", "panel")))
 
 until(lambda: idle_exit, max(0, 14 - (time.time() - idle_t0)), 0.1)
 idle_dt = (idle_exit[0] if idle_exit else time.time()) - idle_t0
 check("exits-after-10s-without-client", idle.returncode == 0 and 10 <= idle_dt <= 13, f"{idle_dt:.1f} s")
+left, took = load(os.path.join(idle_dir, "stops.json")) or {}, asks("pause", os.path.join(tmp, "idle", "panel"))
+check("pause-stop-taken-over", left.get("pid") == idle.pid and left.get("stops") == {KEY: 5} and took and took[0][1]["at"] == 5, f"{left} {len(took)} reports")
 
 # The minimize genie: the window's bounds animate. Its first ~200 ms (width grows, origin kept) look like a live
 # resize from the right edge, and the panel follows it; once the origin moves too, the panel must be gone.
@@ -440,6 +569,7 @@ try:
     helper.wait(3)
 except subprocess.TimeoutExpired:
     helper.kill()
+check("pause-outlives-the-helper", stop_at() == at, f"{stop_at()} want {at}")
 check("exits-when-herdr-dies", helper.returncode == 0, f"after {time.time() - t:.2f} s")
 
 srv.shutdown()
