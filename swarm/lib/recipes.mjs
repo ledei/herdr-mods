@@ -339,7 +339,7 @@ export function challengeReport(posts, { plan = {}, code = [], why = '', stopped
   return {
     lines: [
       ...(early.length ? [`- The plan: ${onPlan.text}`] : []),
-      ...(code.length || rest.length ? [`- The finished code: ${severalModels(code).text}${unproven.length ? ` ${unproven.join(', ')} sent findings without a proof that counts.` : ''}`] : []),
+      ...(code.length || rest.length ? [`- The finished code: ${[code.length && severalModels(code).text, unproven.length && `${unproven.join(', ')} sent findings without a proof that counts.`].filter(Boolean).join(' ')}`] : []),
       ...(findings.length ? [...lines, ...left] : by.length ? ['- They found nothing.'] : []),
     ],
     needs,
@@ -394,14 +394,16 @@ function playing(plan, members, now = {}) {
   return { on, made, agents: Object.fromEntries([...rivals.agents, rivals.judge].map((n) => [n, { ...agents?.[n], ...on[n] }])) };
 }
 
-/** Why this agent ({ name, role, provider, model }) may not run so in this quest because of its rivals, or null. */
-export function rivalClash(plan, members, now, { approved }) {
+/** Why this agent ({ name, role, provider, model }) may not run so in this quest because of its rivals, or null. `apart` also keeps a rival off the models of the others, for when nobody chose the model. */
+export function rivalClash(plan, members, now, { approved, apart = false }) {
   const rivals = plan.recipePlan?.rivals;
   const calledRival = /^rival\b/i.test(now.role ?? '');
   if (!rivals) return calledRival && plan.recipe ? rivalsRefusal(null) : null; // without a recipe the word means nothing
   if (!partOf(plan, now.name)) return calledRival ? `the approved plan names ${rivals.agents.join(', ')} as the rivals, and nobody else` : null;
   const { made, agents } = playing(plan, members, now);
-  return rivalsRefusal(plan.recipePlan, { approved, agents }) ?? judgeProblem({ name: rivals.judge, ...agents[rivals.judge] }, made);
+  const same = apart && partOf(plan, now.name) !== rivals.judge && made.find((r) => r.name !== now.name && sameModel(r, { ...now, model: now.model ?? 'default' }));
+  return rivalsRefusal(plan.recipePlan, { approved, agents }) ?? judgeProblem({ name: rivals.judge, ...agents[rivals.judge] }, made)
+    ?? (same ? `@${same.name} made a version on ${shown(same)} already, and rivals should not think alike` : null);
 }
 
 /** What the report says about the rivals, from the agents that really ran: { lines, needs }, null when the plan names none. `needs` is what the person approved and did not get. */

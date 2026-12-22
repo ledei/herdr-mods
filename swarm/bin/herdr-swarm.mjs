@@ -2732,7 +2732,7 @@ export function createServer({
       }
 
       let model = args.model ? String(args.model) : null;
-      const clashOf = (to) => rivalClash(plan, membersData.members, { ...m, name: wName, ...to }, { approved: !beforeApproval(plan) });
+      const clashOf = (to) => rivalClash(plan, membersData.members, { ...m, name: wName, ...to }, { approved: !beforeApproval(plan), apart: !args.model });
       const clash = clashOf({ provider: targetProvider, model });
       if (clash) {
         // Nobody named a model, so one that breaks no rule is as good; else whoever asked hears which there are.
@@ -3342,7 +3342,7 @@ export function createServer({
     }
     const lead = leadHere(plan.id, lists);
     if (!lead) throw new Error('In a quest with side quests only the coordinators start agents: ask yours on the board.');
-    if (lead !== 'coordinator' && plan.recipe && isChallenger(args.role ?? plan.agents?.[plannedName(plan, name)]?.role ?? '')) {
+    if (lead !== 'coordinator' && plan.recipe && isChallenger(((plan.agents && plan.agents[plannedName(plan, name)]?.role) || args.role) ?? '')) { // the plan's role first, as when it starts
       throw notStarted(name, 'only the orchestrator starts challengers', 'Tell @coordinator on the board what should be looked at.');
     }
     const led = lists.quests.find((q) => q.coordinator === name);

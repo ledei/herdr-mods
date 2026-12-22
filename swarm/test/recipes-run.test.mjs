@@ -349,7 +349,7 @@ test('challenge: an unanswered finding that blocks nothing is told, and a later 
   await answer(s, { same: [`${seq}.2`], outcome: 'dismissed', why: 'it runs once a day' });
   await answer(s, { same: [`${seq}.2`], outcome: 'acted on' });
   await report(s);
-  assert.match(last(s), /- The finished code: Nobody looked for what is wrong\. @red \(claude opus\) sent findings without a proof that counts\./);
+  assert.match(last(s), /- The finished code: @red \(claude opus\) sent findings without a proof that counts\./);
   assert.match(last(s), new RegExp(`Not answered, found by 1 model: A name is unclear \\(#${seq}\\.1\\)`));
   assert.match(last(s), /Acted on, found by 1 model: Too slow/);
   assert.doesNotMatch(last(s), /once a day/);
@@ -415,7 +415,7 @@ const TASKS = planOf(LINKED, { ...CHALLENGERS_OF_ONE, steps: [{ id: 1 }, { id: 2
 test('side quests: only the orchestrator starts challengers and answers findings, and a side coordinator hears that in plain words', async () => {
   const s = await setup(TASKS).approve({ recipe: 'build' });
   await s.add('ac');
-  for (const args of [{ role: 'challenger' }, {}]) {
+  for (const args of [{ role: 'challenger' }, {}, { role: 'verifier' }, { role: '' }]) {
     await assert.rejects(s.add('red', { workspace: 'reviewer', ...args }, 'ac'), (e) => {
       assert.match(e.message, /@red was not started: only the orchestrator starts challengers\./);
       assert.match(e.todo, /@coordinator on the board/);
@@ -482,6 +482,18 @@ test('challenge: which model looked comes from the list of agents at that moment
   assert.equal((await s.call('swarm_switch', { name: 'blue', model: 'sonnet', reason: 'it is slow' })).switched.length, 1);
   await assert.rejects(report(s), /Only claude opus looked/, 'what blue wrote, it wrote on opus');
   await s.post('blue', 'I read it again', { kind: 'review', proofs: [s.proof('challenge')] });
+  await report(s);
+  assert.match(last(s), /- The finished code: 2 models looked for what is wrong: claude opus and claude sonnet/);
+});
+
+test('challenge: an older proof, saved without its model, counts with the one its agent has', async () => {
+  const s = await built(planOf(LINKED));
+  await challenged(s, 'red', 'opus');
+  await challenged(s, 'blue', 'sonnet');
+  const board = path.join(s.appHome, 'data/herdr-swarm', s.id, 'board.jsonl');
+  const old = fs.readFileSync(board, 'utf8');
+  fs.writeFileSync(board, old.replace(/,"on":\{[^}]*\}/g, ''));
+  assert.ok(!s.posts().some((p) => p.evidence?.proofs.some((x) => x.on)) && old.includes('"on":'));
   await report(s);
   assert.match(last(s), /- The finished code: 2 models looked for what is wrong: claude opus and claude sonnet/);
 });
@@ -616,6 +628,9 @@ const judged = async (args = {}, more = []) => {
   return s;
 };
 
+/** From here on every agent says that its quota is used up. */
+const limited = (s) => { s.hooks['host inspect'] = () => ({ code: 0, stdout: JSON.stringify({ state: { rateLimit: { message: '5h limit reached' } } }), stderr: '' }); };
+
 test('rivals: at a rate limit without a model named, one is chosen that breaks no rule; else the refusal says which work', async () => {
   const s = await judged();
   const to = (args) => s.call('swarm_switch', { name: 'umpire', reason: 'its quota is used up', ...args });
@@ -636,13 +651,14 @@ test('rivals: at a rate limit without a model named, one is chosen that breaks n
   await w.call('swarm_switch', { name: 'red', provider: 'auto', reason: 'its quota is used up' });
   assert.deepEqual([w.members().red.provider, w.members().red.model], ['codex', null], 'the next provider when the first one breaks a rule');
   assert.ok(!('model' in JSON.parse(w.calls.find((c) => c.includes('switch_provider')).at(-1))), 'default is no name of a model');
+  const x = await judged();
+  assert.equal((await x.call('swarm_switch', { name: 'red', provider: 'claude', model: 'sonnet', reason: 'I want it' })).switched.length, 1, 'whoever names a model may name that of another rival');
   const v = await judged();
   usedUpNow(v, 'claude');
   assert.match((await v.call('swarm_switch', { name: 'umpire', provider: 'claude', reason: 'x' })).skipped[0].reason, /No other model that can run now fits/, 'one without quota is none');
 });
 
 test('rivals: the watchdog switches the judge to a model that breaks no rule, or says to the coordinator why it did not', async () => {
-  const limited = (s) => { s.hooks['host inspect'] = () => ({ code: 0, stdout: JSON.stringify({ state: { rateLimit: { message: '5h limit reached' } } }), stderr: '' }); };
   const s = await judged({ auto_failover: true });
   await s.call('swarm_kill', { name: 'red' });
   await s.call('swarm_kill', { name: 'blue' });
@@ -659,6 +675,22 @@ test('rivals: the watchdog switches the judge to a model that breaks no rule, or
   assert.match(said.text, /It was not switched by itself: the judge has to be on another model.*No other model that can run now fits/);
   assert.doesNotMatch(said.text, /Switch with/, 'nothing is suggested that would be refused');
   assert.match(t.sent('coordinator'), /not switched by itself/);
+});
+
+test('rivals: a switch that the watchdog could not make names one that works, or what went wrong', async () => {
+  const s = await judged({ auto_failover: true });
+  for (const name of ['blue', 'umpire']) await s.call('swarm_kill', { name });
+  limited(s);
+  await s.srv.runWatchdogTick({ swarmId: s.id });
+  assert.equal(s.members().red.model, 'opus');
+  const { text } = s.posts().find((p) => p.kind === 'rate-limit');
+  assert.match(text, /It was not switched by itself: .*both on codex default\. These work: claude haiku\. Switch with swarm_switch\(.*provider="claude", model="haiku", reason=/);
+  const t = await judged({ auto_failover: true });
+  for (const name of ['red', 'blue']) await t.call('swarm_kill', { name });
+  limited(t);
+  t.hooks['host op'] = () => { throw new Error('the host is gone'); };
+  await t.srv.runWatchdogTick({ swarmId: t.id });
+  assert.match(t.posts().find((p) => p.kind === 'rate-limit').text, /It was not switched by itself: the host is gone\. Switch with/);
 });
 
 test('rivals: none of them can test the step, and the report says who made a version, who judged and whether they share a maker', async () => {

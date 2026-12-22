@@ -596,6 +596,9 @@ test('rivals: whoever made a version counts for the judge, also one that has end
   const ended = { ...on('red', 'opus'), status: 'killed' };
   assert.match(rivalClash({ ...RIVAL_PLAN, agents: { ...RIVAL_PLAN.agents, red: { ...RIVAL_PLAN.agents.red, model: 'fable' } } }, { red: ended }, on('judge', 'opus'), ok), /@red.*claude opus/);
   assert.match(rivalClash(RIVAL_PLAN, { red: ended, 'red-2': on('red-2', 'haiku') }, on('judge', 'opus'), ok), /@judge and @red are both on claude opus/);
+  assert.equal(rivalClash(RIVAL_PLAN, { blue: on('blue', 'sonnet') }, on('red', 'sonnet'), ok), null);
+  assert.match(rivalClash(RIVAL_PLAN, { blue: on('blue', 'sonnet') }, on('red', 'sonnet'), { ...ok, apart: true }), /@blue made a version on claude sonnet already/);
+  assert.equal(rivalClash(RIVAL_PLAN, { red: on('red', 'opus'), blue: on('blue', 'sonnet') }, on('red', 'opus'), { ...ok, apart: true }), null, 'its own model is no other rival\'s');
   assert.equal(rivalClash(RIVAL_PLAN, { red: on('red', 'haiku') }, on('red', 'opus'), ok), null, 'an agent that switches leaves its old model');
 });
 
