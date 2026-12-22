@@ -34,8 +34,9 @@ export const ROOMS = {
     title: "Keep", base: "guild-office.png", w: 256, ox: 8, oy: 14,
     layers: [["keep-furn-0.png", 4, 104, 16, 32, 137], ["keep-furn-2.png", 236, 104, 16, 32, 137],
       [DESK[0], 96, 74, DESK[1], DESK[2], 118], [CHAIR[0], 116, 103, CHAIR[1], CHAIR[2], 135]],
-    // Wall, sofa corner, plants by the window, desk, bar stools, floor plants.
-    walls: [[0, 0, 256, 66], [0, 66, 46, 34], [56, 62, 20, 18], [184, 62, 18, 18], [96, 74, 64, 44], [212, 70, 44, 32], [0, 104, 24, 34], [232, 104, 24, 34]],
+    // Wall, the floor behind the desk (whoever stands there has their name over the screen), sofa corner, plants by the
+    // window, desk, bar stools, floor plants.
+    walls: [[0, 0, 256, 66], [72, 62, 112, 16], [0, 66, 46, 34], [56, 62, 20, 18], [184, 62, 18, 18], [96, 74, 64, 44], [212, 70, 44, 32], [0, 104, 24, 34], [232, 104, 24, 34]],
     spots: { "keep-1": [128, 118, "u", "seat"], "stand-1": [80, 102, "r", "stand"], "stand-2": [176, 102, "l", "stand"], "stand-3": [160, 134, "l", "stand"] },
     door: [104, 150], enter: [104, 134],
     // Monitor screen over the desk art, desk lamp glow, the summon ring around the chair.
@@ -92,6 +93,7 @@ export const ROOMS = {
       "council-1": [72, 78, "d", "seat"], "council-2": [104, 78, "d", "seat"], "council-3": [136, 78, "d", "seat"],
       "council-4": [72, 110, "u", "seat"], "council-5": [104, 110, "u", "seat"], "council-6": [136, 110, "u", "seat"],
       "stand-1": [40, 70, "r", "stand"], "stand-2": [168, 70, "l", "stand"], "stand-3": [56, 134, "u", "stand"], "stand-4": [152, 134, "u", "stand"],
+      "stand-5": [12, 94, "r", "stand"], "stand-6": [196, 94, "l", "stand"],
     },
     door: [104, 142], enter: [104, 126],
     life: { candles: [[104, 44], [72, 80], [136, 80], [38, 98], [170, 98]], mist: [[28, 20, 24, 30], [92, 20, 24, 30], [156, 20, 24, 30]] },

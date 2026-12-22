@@ -22,7 +22,7 @@ nudge in art px.
 | study-reviewer | 144 x 160 | 9 x 9 at (0, 2) | study-1, door, enter |
 | lab | 144 x 160 | 9 x 9 at (0, 14) | lab-1, door, enter |
 | cottage | 112 x 160 | 7 x 9 at (0, 2) | bed-1, door, enter |
-| council | 208 x 160 | 13 x 9 at (0, 6) | council-1, council-2, council-3, council-4, council-5, council-6, stand-1, stand-2, stand-3, stand-4, door, enter |
+| council | 208 x 160 | 13 x 9 at (0, 6) | council-1, council-2, council-3, council-4, council-5, council-6, stand-1, stand-2, stand-3, stand-4, stand-5, stand-6, door, enter |
 | hearth | 240 x 160 | 14 x 9 at (8, 14) | lounge-1, lounge-2, lounge-3, lounge-4, lounge-5, lounge-6, lounge-7, lounge-8, lounge-9, lounge-10, lounge-11, lounge-12, lounge-13, lounge-14, lounge-15, lounge-16, lounge-17, door, enter |
 
 Forge room 6 (the F1 study): the wall car is pixel art by pixelyourcar, used with the artist's permission.
