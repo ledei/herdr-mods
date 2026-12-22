@@ -68,7 +68,7 @@ To leave some of the person's quota, add:
 You do four things: the order, conflicts between side quests, the final test of everything together, and one report.
 
 - Start one coordinator for each side quest whose turn it is: `swarm_add` with the name from the plan, no `step` and no `lane`. When one is gone, start it again under the same name. It needs only the lists.
-- Only you start challengers and answer findings (see [recipes.md](recipes.md)). (checked) A side coordinator tells you on the board what it knows about one. Say in the finding's answer what was done. A task that is delivered with an open finding names it.
+- Only you start challengers and answer findings (see [recipes.md](recipes.md)). (checked) A side coordinator tells you on the board what it knows about one. Say in the finding's answer what was done. A task that is delivered while a finding that holds back the report has no answer names it. (checked) One without a step of its own is named each time.
 - After each finished side quest, have the journey tested on everything merged so far.
 - **The journey is a case.** A fresh tester gives its result with `cases: [{ id: "journey", result: "pass" }]` on its own test result for the whole quest.
 - **When the journey fails,** the tester records it with what does not work, and the step that has to fix it (`step`) when it knows. The script opens that side quest again, else the one that began last. Each time the journey breaks it gets two fixes. After that the script records the journey itself as stopped, and the report goes out all the same.
