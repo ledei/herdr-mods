@@ -501,7 +501,7 @@ test('"none, except ..." is a dispute, and its author is told at once how to say
   assert.match(r.note, /disputed.*"Disputed: none"/i);
   await s.report('risk');
   assert.match((await s.call('swarm_propose')).failures.join('\n'), /@map.*none, except @risk on the lock/s);
-  assert.equal((await s.post('map', 'coordinator', 'Disputed: none', 'done')).note, undefined);
+  assert.match((await s.post('map', 'coordinator', 'Disputed: none\nThe lock is still wrong though.', 'done')).note, /saved as: no disputes.*sign off again/i, 'it sees what was saved, whatever else it wrote');
   assert.equal((await s.call('swarm_propose')).ok, true, 'withdrawn by its author');
 });
 
