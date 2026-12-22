@@ -532,7 +532,7 @@ test('skill page: its examples pass the checks it describes', () => {
   assert.deepEqual(recipeFailures(filled(example), { plan: { recipe: 'bug' } }), []);
   assert.match(recipeFailures(example).join(), /make it fail/, 'the template itself is no answer');
   assert.deepEqual(answerLacks(filled(answer)), []);
-  assert.match(page, /one `by` list/);
+  assert.match(page, /all their numbers in one `same` list/);
   assert.match(page, /Rivals build/);
   assert.match(page, /Other text goes above the first field/);
   assert.match(page, /not proven against the original fault/);

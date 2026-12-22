@@ -1899,6 +1899,7 @@ export function createServer({
     if (text && newRules(plan)) failures.push(...pipelineFailures(text, { plan, questId: id, designs: readDesigns(swarmDir(appHome, id)), models }));
     failures.push(...check.failures, ...(side?.problems ?? []), ...councilFailures(id, plan));
     questLog.propose(id, { ok: !failures.length, failures, warnings: check.warnings, planFile: plan.planFile });
+    if (side?.asked && readRecipe(text)?.rivals) failures.push('rivals do not work in a quest with side quests, where each step has one builder at a time: drop the rivals line, or decide that choice in a quest of its own first');
     const challenge = challengeOf(text);
     if (failures.length) return { swarmId: id, ok: false, failures, warnings: check.warnings, ...challenge, stage: stageOf(plan) };
     questLog.stage(id, { from: stageOf(plan), to: 'council', council: 'awaiting_approval', by: 'swarm_propose' });

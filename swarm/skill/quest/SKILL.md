@@ -36,12 +36,14 @@ Stay in orchestration mode: plan, spawn workers, review diffs and proof, merge. 
 
 The person writes loosely. Say the goal back in one line (post it, or put it in `goal_line`). Do not ask questions yet. Research comes first. Read the lines earlier quests left in this project's notes (`quest-lessons.md`, see step 5) if there are any.
 
+**Pick the recipe** and say which one in that line: `build`, `bug` (something goes wrong) or `question` (how, why or whether; an answer, and nobody changes a file). Read [recipes.md](recipes.md), and pass `recipe` to `swarm_plan` in every new quest. The person can change it. A question has no plan and no approval: after the research and the Council, post the answer with `swarm_report`. (checked)
+
 **Small job?** One thing to build, one place, nothing risky: pass `small_job: true` to `swarm_plan`. Then it is one researcher, no Council, one builder, one tester, and the person still approves. (checked) A plan with more than one building step is refused: pass `small_job: false`, add researchers and hold the Council.
 
 ### 2. Archive: research (`swarm_models`, `swarm_plan`, `swarm_add`)
 
 1. Call `swarm_models` to see which providers (`claude`, `agy`, `codex`) are installed and what is left of their quota. "Not shown" means unknown: say so, never guess a number.
-2. Call `swarm_plan` with `title`, `goal_line`, `cwd`, and the plan fields. A new plan starts at `summons` and opens the Quest panel. Save the `swarmId`. Optional: `failover` (e.g. `["claude", "codex"]`) with `auto_failover: true`; `worktree_root`, `setup`, `base` (see below).
+2. Call `swarm_plan` with `title`, `recipe`, `goal_line`, `cwd`, and the plan fields. A new plan starts at `summons` and opens the Quest panel. Save the `swarmId`. Optional: `failover` (e.g. `["claude", "codex"]`) with `auto_failover: true`; `worktree_root`, `setup`, `base` (see below).
 3. Spawn one to three researchers with `swarm_add`, `workspace: "reviewer"`, role `reviewer`. Before approval `swarm_add` takes only read-only agents and refuses writers. The first researcher moves the quest to `archive`. Give each a different angle (brief template below). Then end your turn. They post findings and wake you. Wait until every one has reported.
 
 **Ask early.** After the research and before the Council, stop once and ask the person at most three questions about taste or scope, each with the answer you suggest. For visual work also show a sketch. Skip it on a small job unless something is unclear. A design is drawn and approved now, before the plan is proposed, and saved with `herdr-swarm design <swarm_id> add --canvas <folder> --board <name>`. (checked)
@@ -61,7 +63,7 @@ The person writes loosely. Say the goal back in one line (post it, or put it in 
    - If the talk opened something new, call `swarm_council` with a new `topic` for one more round, once this one is finished or the plan was proposed. During a round a topic is not sent, and the reply says so.
    - One researcher has nobody to discuss with: question its findings yourself on the board, then go on.
 3. Write the plan from what the Council agreed, not from one report. Fill in **What the Council settled**. Read [evidence.md](evidence.md) and fill in **Proof** (what the work touches, and so how hard it is proven) and **Eval** (the points a judge answers at the end). (checked) More than 5 building steps, or too much for one agent to read? Read [side-quests.md](side-quests.md) and suggest side quests in the plan. (checked) Write it as a real `.md` file in the template below. Pass it to `swarm_plan` as `plan_file` (call `swarm_plan` again with the same swarm; the generated `plan.md` does not count). Also pass `tasks` (`{ "<worker>": "short step title" }`, under 60 characters) and `threads` (the outcomes the quest is for). Fix anything the reply lists under `warnings`.
-4. Call `swarm_propose(swarm_id)`. It runs the plan check. If it returns `ok: false`, read `failures`, fix the plan file, and propose again. Nothing changed on a failure.
+4. Fill in **Recipe**. Strict, or does other code depend on the work? Then two or three challengers on different models look for what is wrong in the plan first, and in the finished code later ([recipes.md](recipes.md)). Call `swarm_propose(swarm_id)`. It runs the plan check, and `challenge` in its answer says why a challenge is needed. If it returns `ok: false`, read `failures`, fix the plan file, and propose again. Nothing changed on a failure.
 5. On `ok: true` the quest is at the Council, awaiting approval. **Stop. Wait.** Spawn no writer. Never run `herdr-swarm approve`: only the person approves, in the Quest panel (**Approve and run** or **Approve plan** in the pill). It is refused in an agent's terminal.
 6. Relay `warnings` to the person only through the plan's open decisions (for example, more than 5 independent steps). The person reads them there.
 
@@ -138,6 +140,10 @@ One or two sentences: what the person gets.
 ## Approved designs
 - `<Board>.dc.html`: <what it shows> (or "None")
 
+## Recipe
+- kind: build
+- others depend on: none
+
 ## Steps
 
 ### Step 1: <name>
@@ -187,6 +193,7 @@ Rules the check enforces:
 - After a Council, **What the Council settled** has a `Disputed:` line for every dispute, with both sides by `@name` and `Settled as <choice>, because <evidence>`, or `- Disputed: none`. "None" is refused while a dispute is open, and so is "none, except ...". Without a Council (one researcher) the section is optional.
 - More than 5 steps with no `after` is a warning: the Council asks the person to confirm the order. More than 5 building steps need a **Side quests** section, or `- none` in it when the person said no.
 - **Done when** names at least one command. **Agents** has the size (small, medium or large; small only with `small_job`) and a line for every step's owner and at least one tester, verifier, reviewer or judge: provider, model, effort (low, medium, high, xhigh, and for claude max) and a reason. `default` is only for a provider that lists none, as codex. Every board under **Approved designs** is saved with the quest.
+- **Recipe** has the kind the quest was started with and what other code depends on the work, or `none`. A bug also says how it fails (`- fails:`), or that it was `- not reproduced:` and what was tried. Rivals run only when a line there names them. See [recipes.md](recipes.md).
 - **Proof** says what the work touches (`saved data`, `sign-in`, `payments`, `privacy`, `same time`, or `none`). Any of them makes the level Strict, and a lower level than the work needs is refused. **Eval** has at least one numbered point. See [evidence.md](evidence.md).
 - Write headings as `### Step N: name`. Do not use other fields or reorder the lines inside a step.
 

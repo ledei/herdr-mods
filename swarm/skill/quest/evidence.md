@@ -38,6 +38,8 @@ Each level also does everything above it in this table. The word in brackets is 
 
 Whoever runs one of these sends it as a proof with that `check`. The passing run of a `VERIFIED <commit> whole quest` counts as `final`.
 
+When the plan's "## Recipe" says that others depend on the work, `challenge` also runs below Strict. How to challenge and answer findings: [recipes.md](recipes.md).
+
 If a check does not fit the work, skip it and say why: `skipped: [{ check, why }]` in `swarm_report`. The report shows it near the top under "Not proven", with your reason. A check with no proof and no reason holds the report back.
 
 ## A proof

@@ -394,3 +394,9 @@ test('challenge: a challenger hears how to send what it found, signs off with it
   assert.equal(s.posts().at(-1).kind, 'done');
   await assert.rejects(s.post('red', `VERIFIED ${s.git('rev-parse', 'HEAD')} step 1`, { proofs: [s.proof()], touches: ['none'] }), /no tester/);
 });
+
+test('rivals: a plan with side quests cannot have them, since a step there has one builder at a time', async () => {
+  const quests = [{ name: 'The house', coordinator: 'housec', steps: '1' }, { name: 'Trust', coordinator: 'trustc', steps: '2' }];
+  const s = await setup(planOf(RIVALS, { agents: TEAM.agents, steps: [{ id: 1, owner: 'red' }, { id: 2 }], quests })).start();
+  assert.deepEqual((await s.call('swarm_propose')).failures.map((f) => f.slice(0, 49)), ['rivals do not work in a quest with side quests, w']);
+});
