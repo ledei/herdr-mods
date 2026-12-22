@@ -27,14 +27,18 @@ const wordsOf = (text) => String(text).toLowerCase().match(/[\p{L}\p{N}]+/gu) ??
 export function namesFinding(post, posts, team) {
   const text = String(post.text ?? '');
   const parts = text.split(/["\u201c\u201d]/);
-  return [...text.matchAll(/#(\d+)/g)].some(([, number]) => posts.some((found) => {
-    if (found.seq !== Number(number) || found.seq >= (post.seq ?? Infinity)) return false;
+  const quotes = parts.map(wordsOf).map((words, i) => (i > 0 && words.length >= QUOTE_WORDS ? ` ${words.join(' ')} ` : null));
+  // Every number and every quote once: this runs for each post of the round while the quest is locked.
+  const numbers = new Set([...text.matchAll(/#(\d+)/g)].map(([, number]) => Number(number)));
+  return posts.some((found) => {
+    if (!numbers.has(found.seq) || found.seq >= (post.seq ?? Infinity)) return false;
     if (found.from === post.from || !team.includes(found.from) || !post.to?.includes(found.from)) return false;
     const source = ` ${wordsOf(found.text).join(' ')} `;
-    const isQuote = (part, i) => i > 0 && wordsOf(part).length >= QUOTE_WORDS && source.includes(` ${wordsOf(part).join(' ')} `);
-    const own = parts.filter((part, i) => !isQuote(part, i));
-    return own.length < parts.length && wordsOf(own.join(' ').replace(/[#@][\w-]+/g, ' ')).length >= OWN_WORDS;
-  }));
+    const real = new Set([...new Set(quotes)].filter((q) => q && source.includes(q)));
+    if (!real.size) return false;
+    const own = parts.filter((_, i) => !real.has(quotes[i]));
+    return wordsOf(own.join(' ').replace(/[#@][\w-]+/g, ' ')).length >= OWN_WORDS;
+  });
 }
 
 /** How a sign-off says what is still open, in the words agents read. disputesIn checks it. */
