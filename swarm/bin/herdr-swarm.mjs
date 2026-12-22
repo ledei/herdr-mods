@@ -2886,7 +2886,7 @@ export function createServer({
     }
 
     // Closing deletes the quest's folder, and with it every worktree in there, also one that no agent has any more.
-    const left = targetArg === 'all' ? await leftWorktrees(swarmId, plan, membersData.members) : [];
+    const left = targetArg === 'all' ? (await leftWorktrees(swarmId, plan, membersData.members)).filter((w) => w.inside) : [];
     const losing = force ? [] : left.filter((w) => w.lost);
     if (losing.length) {
       throw Object.assign(new Error(`Not closed: ${losing.map((w) => `an earlier worktree of @${w.name} is still there, and ${w.lost}`).join('; ')}. Nobody was stopped.`), {
@@ -2963,9 +2963,12 @@ export function createServer({
     }
 
     for (const w of left.filter((x) => x.main)) {
-      for (const dir of ['logs', 'shots']) if (!(await gitIn(w.at)(['ls-files', '--', dir])).stdout.trim()) fs.rmSync(path.join(w.at, dir), { recursive: true, force: true });
+      for (const dir of ['logs', 'shots']) {
+        const tracked = await gitIn(w.at)(['ls-files', '--', dir]);
+        if (tracked.code === 0 && !tracked.stdout.trim()) fs.rmSync(path.join(w.at, dir), { recursive: true, force: true });
+      }
       const gone = await gitIn(w.main)(['worktree', 'remove', ...(force ? ['--force'] : []), w.at]);
-      if (gone.code === 0 && w.branch?.startsWith(`swarm/${swarmId}-`)) await gitIn(w.main)(['branch', force ? '-D' : '-d', w.branch]);
+      if (gone.code === 0 && w.ownBranch) await gitIn(w.main)(['branch', force ? '-D' : '-d', w.branch]);
       updateWorktreeRow(w.at, force ? null : 'merged');
     }
 
@@ -3955,8 +3958,9 @@ export function createServer({
   const realOf = (p) => { try { return fs.realpathSync.native(p); } catch { return p; } };
   /**
    * Worktrees this quest made that no agent in its list has any more, because another one took the name:
-   * [{ name, at, branch, main, lost }]. `lost` says what would be gone with it, null when all of it is merged.
-   * Found on the disk and in git, so also those of an earlier version count.
+   * [{ name, at, inside, branch, ownBranch, main, lost }]. `lost` says what would be gone with it, null when all of it is merged.
+   * Found on the disk and in git, so also those of an earlier version count. Only `inside`, in the quest's own folder, is it
+   * certain that the quest made it: closing looks at those alone, and a branch goes only when it has its folder's name.
    */
   async function leftWorktrees(id, plan, members) {
     const own = realOf(swarmPaths(appHome, id).worktreesDir);
@@ -3990,7 +3994,10 @@ export function createServer({
         if (only.code !== 0) lost = 'git cannot say whether its work is saved';
         else if (n) lost = `it has ${n} commit${n === 1 ? '' : 's'} that ${n === 1 ? 'is' : 'are'} not merged`;
       }
-      left.push({ name, at, branch, main: repo?.main ?? null, lost });
+      const plain = (n) => n.replace(/-[a-z0-9]{4}$/, '');
+      const folder = path.basename(at);
+      const ownBranch = branch === `swarm/${id}-${called}` && [called, plain(called)].some((n) => n === folder || n === plain(folder));
+      left.push({ name, at, inside: path.dirname(at) === own, branch, ownBranch, main: repo?.main ?? null, lost });
     }
     return left;
   }

@@ -414,6 +414,21 @@ test('closing with force throws away what the quest made, and never a branch tha
   assert.deepEqual([fs.existsSync(old), s.git('log', '-1', '--format=%s', 'my-idea')], [false, 'only here']);
 });
 
+test('closing a quest touches no folder outside its own: not the person\'s checkout on one of its branches, not a worktree of a quest whose id begins the same', async () => {
+  for (const force of [false, true]) {
+    const s = await running();
+    await s.add('build-1', { step: '1', lane: 'builder' }, 'housec');
+    const other = path.join(s.tmp, 'other-worktree');
+    s.git('worktree', 'add', '-q', '-b', `swarm/${s.id}-fix-1b2c-build`, other);
+    s.git('checkout', '-q', '-b', `swarm/${s.id}-look`);
+    for (const dir of [s.cwd, other]) { fs.mkdirSync(path.join(dir, 'logs'), { recursive: true }); fs.writeFileSync(path.join(dir, 'logs/mine.log'), 'mine\n'); }
+    await s.call('swarm_kill', { name: 'all', force });
+    assert.equal(s.plan(), null);
+    assert.deepEqual([s.cwd, other].map((dir) => fs.existsSync(path.join(dir, 'logs/mine.log'))), [true, true], `force: ${force}`);
+    assert.equal(s.git('branch', '--list', 'swarm/*').split('\n').length, 2);
+  }
+});
+
 test('a worktree that git cannot read is not deleted either', async () => {
   const { s, old } = await replaced({ 'one.js': '1\n' });
   fs.rmSync(path.join(old, '.git'));
