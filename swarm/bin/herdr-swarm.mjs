@@ -503,13 +503,16 @@ export function createServer({
     try { fs.writeFileSync(alertedFile(swarmId), JSON.stringify(Object.fromEntries(meta.rateLimitAlerted))); } catch {}
   }
 
-  /** Whose terminal `me` is in this quest: 'coordinator', an active member's name, or null. A re-hosted chat is found by its session or chat id. */
+  /**
+   * Whose terminal `me` is in this quest: 'coordinator', an active member's name, or null. The chat living there decides
+   * (its session or chat id); the recorded terminal number only when no record knows that chat, because numbers are reused.
+   */
   function seatIn(swarmId, me, mine = chatIdentity({ terminal: me })) {
     const { coordinator, members } = readMembers(appHome, swarmId) ?? {};
-    if (coordinator?.terminal === me) return 'coordinator';
-    const isMe = (rec) => rec?.terminal === me || Boolean((mine.sessionFile && mine.sessionFile === rec?.sessionFile) || (mine.chatId && mine.chatId === rec?.chatId));
-    const member = Object.keys(members ?? {}).find((n) => members[n]?.status !== 'killed' && isMe(members[n]));
-    return member ?? (isMe(coordinator) ? 'coordinator' : null);
+    const seats = [['coordinator', coordinator], ...Object.entries(members ?? {}).filter(([, m]) => m?.status !== 'killed')];
+    const sameChat = (rec) => (mine.sessionFile && mine.sessionFile === rec?.sessionFile) || (mine.chatId && mine.chatId === rec?.chatId);
+    const seat = seats.find(([, rec]) => sameChat(rec)) ?? seats.find(([, rec]) => rec?.terminal === me);
+    return seat?.[0] ?? null;
   }
 
   // Runs in the coordinator's own terminal. Also true without HC_TERMINAL_ID (the panel, a script, tests) and for a quest
@@ -1383,7 +1386,7 @@ export function createServer({
    * An agent's post before approval, checked while its author is awake to act on it: at most COUNCIL_POSTS to teammates
    * (agents wake each other, so without a cap two of them could talk all night), and in a round no sign-off before it has
    * taken up a teammate's finding. A sign-off always goes to the coordinator too, or nobody would wake to go on.
-   * Returns a note for the author when the post is saved but does not count as taking part.
+   * Returns a note for the author: what a sign-off was saved as, or that a post does not count as taking part.
    */
   function councilPost(plan, members, post) {
     const posts = readPosts(appHome, plan.id);
@@ -1397,7 +1400,8 @@ export function createServer({
     if (post.kind === 'done' && silent && !counts) {
       throw new Error(`Not signed off: you have not discussed a teammate's finding yet. Now ${howTo}. Then sign off again.`);
     }
-    const open = seated && round.cites && post.kind === 'done' ? disputesIn(post.text) : [];
+    const signsOff = seated && round.cites && post.kind === 'done';
+    const open = signsOff ? disputesIn(post.text) : [];
     if (!open) throw new Error(`Not signed off: say what is still disputed on ${DISPUTED_RULE}. Then sign off again.`);
     if (seated && post.kind === 'done' && !post.to.includes('coordinator')) post.to.push('coordinator');
     if (toTeam && !counts && c.sentToTeam(post.from) >= COUNCIL_POSTS) {
@@ -1405,7 +1409,9 @@ export function createServer({
         ? `None of them took up a finding, so one more is allowed if it does: ${NAMING_RULE}.`
         : 'Sign off now: swarm_post with kind="done" and to=["coordinator"], saying what is agreed, the steps you recommend, and what is still disputed on ' + DISPUTED_RULE + '.'}`);
     }
-    if (open.length) return `Signed off, with this still disputed: "${open.join('"; "')}". If nothing is, sign off again with exactly "Disputed: none".`;
+    // What was saved, read back to its author: only they know whether that is what they meant.
+    if (open.length) return `Signed off, saved as still disputed: "${open.join('"; "')}". If nothing is, sign off again with exactly "Disputed: none".`;
+    if (signsOff) return 'Signed off, saved as: no disputes. If you do still dispute something, sign off again with it on the Disputed line itself.';
     return silent && toTeam && !counts ? `Sent, but it does not count as discussing yet. To sign off, ${howTo}.` : null;
   }
 
