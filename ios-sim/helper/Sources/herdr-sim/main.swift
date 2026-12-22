@@ -2,6 +2,7 @@
 // Lifecycle (list/boot/shutdown/launch/open-url) shells out to simctl; screenshot/input/describe use FBSimulatorControl.
 // shortcut: hand-rolled argument parsing (flags may appear anywhere before `--`), no swift-argument-parser.
 import AppKit
+import CryptoKit
 import FBControlCore
 import FBSimulatorAX
 import FBSimulatorControl
@@ -17,6 +18,7 @@ Device = UDID or name. --device is required for commands that act on a device; s
   list [--json]                         devices: name, udid, runtime, state
   boot <device> | shutdown <device>
   screenshot [--device D] <out.png>     prints path and point size
+  mark --device <udid>                  a hash of the screen without the status bar: the same while nothing on it changes
   tap [--device D] <x> <y>
   swipe [--device D] <x1> <y1> <x2> <y2> [--duration s]
   button [--device D] home|lock|siri|side|volumeUp|volumeDown
@@ -188,6 +190,17 @@ func screenshot(_ sim: Simulator, _ path: String) async throws -> String {
   return "\(path) \(Int(p.w))x\(Int(p.h)) points (\(cg.width)x\(cg.height) pixels, scale \(Int(p.scale)))"
 }
 
+/// A hash of the screen's pixels, to tell whether an action changed anything. Without the status bar: its clock, battery and
+/// signal change by themselves. Its height is not in the screen info: 62 pt covers every iPhone with a notch or island,
+/// 32 pt an iPad, 20 pt the rest; a phone on its side shows none.
+func mark(_ sim: Simulator) async throws -> String {
+  let cg = try await screenImage(sim), scale = try pointSize(sim).scale
+  let (w, h) = (Double(cg.width) / scale, Double(cg.height) / scale)
+  let bar = min(w, h) >= 700 ? 32.0 : w > h ? 0 : h > 750 ? 62 : 20
+  guard let px = cg.dataProvider?.data as Data? else { throw Fail(msg: "could not read the screen") }
+  return SHA256.hash(data: px.dropFirst(Int(bar * scale) * cg.bytesPerRow)).map { String(format: "%02x", $0) }.joined()
+}
+
 /// The smallest accessibility element under a point (in on-screen points), skipping the app itself.
 /// Where the front app's tree has nothing there but the app (Safari's web content is not in it),
 /// the deepest element a hit test finds. With `imagePath`, also writes that element's pixels there as a PNG.
@@ -318,6 +331,7 @@ do {
     if device == nil && !["screenshot", "describe"].contains(cmd) {
       fail("\(cmd) acts on a device: pass --device <udid or name> (see herdr-sim list)")
     }
+    if cmd == "mark" { print(try await mark(try connect(device!))); break }  // by UDID: listing the devices takes longer than the hash
     let d = try resolve(device, needBooted: true)
     switch cmd {
     case "screenshot":

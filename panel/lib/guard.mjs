@@ -35,13 +35,14 @@ export function gate(appHome, kind, { terminal, own = false, tabId } = {}) {
   } catch (e) { return { ok: false, reason: `The side panel's ownership check failed (${e?.message ?? e}); no drive of the person's tab.` }; }
 }
 
-/** One file per request in data/panel/ask/ (so two agents' asks never overwrite each other): written whole, then renamed. */
-export function writeAskFile(appHome, req) {
+/** One file per request in data/panel/ask/ (so two agents' asks never overwrite each other): written whole, then renamed.
+ *  filed: the time in the file name. A report filed again keeps its `at` and needs a new one, or the header takes it for old. */
+export function writeAskFile(appHome, req, filed = req.at ?? Date.now()) {
   const dir = path.join(appHome, "data", "panel", "ask");
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   try { fs.chmodSync(dir, 0o700); } catch {}
   const rand = crypto.randomBytes(4).toString("hex");
-  const target = path.join(dir, askFileName(req.at ?? Date.now(), rand));
+  const target = path.join(dir, askFileName(filed, rand));
   const tmp = path.join(dir, `.${rand}.${process.pid}.tmp`);
   fs.writeFileSync(tmp, JSON.stringify(req, null, 2) + "\n", { mode: 0o600, flag: "wx" });
   fs.renameSync(tmp, target);

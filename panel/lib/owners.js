@@ -177,6 +177,33 @@ export function isPaused(o, key) {
   return { ok: false, reason: `${why} Nothing was done. Do not retry and do not work around it: end your turn and wait until the person presses Continue (you get a message). Then read the ${page} again before you act${p.why === "stuck" ? ", and try something else" : "; it may have changed"}.` };
 }
 
+// ---- stuck: three tries in a row that change nothing ----
+// A try is an action meant to change something, that ran. Each door compares what it can see when the next action comes
+// (so a slow change counts) and keeps one `tries` per agent and key: {run: [[word, act], ...] since the last change, once:
+// acts that may run once more after Continue, no: acts that did and changed nothing again}. act: tool and arguments, as one
+// string. The Browser's copy is in agent.swift; keep them the same.
+const TRIES = 3;
+export const TRY_ELSE = "You did exactly this before and it changed nothing, again. Nothing was done. Try something else: another element, another way, or read again what is there. This action works again once something has changed.";
+/** An action comes. same: true only when nothing changed since the last one came; not known counts as changed.
+ *  again: do not run it, answer TRY_ELSE. */
+export function tryBegin(tries, act, same) {
+  const t = same === true && tries ? tries : { run: [], once: [], no: [] };
+  return { tries: t, again: t.no.includes(act) };
+}
+/** Would this action, if it changes nothing, pause? Then the door waits a moment for a slow change first. */
+export const tryLast = (t, act) => t?.run.length === TRIES - 1 && !t.once.includes(act);
+/** It ran and nothing changed yet. tried: pause as stuck, with this text. */
+export function tryRan(t, act, word) {
+  const { run, once, no } = t ?? { run: [], once: [], no: [] };
+  if (once.includes(act)) return { tries: { run, once: once.filter((a) => a !== act), no: [...no, act] } };
+  const all = [...run, [word, act]];
+  if (all.length < TRIES) return { tries: { run: all, once, no } };
+  const one = all.every(([w]) => w === word) ? word : "action";
+  return { tries: { run: [], once: [...new Set([...once, ...no, ...all.map(([, a]) => a)])], no: [] }, tried: `${TRIES} ${one}${/(?:s|ch)$/.test(one) ? "es" : "s"}` };
+}
+/** The answer of the call that made it stuck: it did run. */
+export const stuckText = (kind, tried) => isPaused({ paused: { x: { kind, why: "stuck", tried } } }, "x").reason.replace("Nothing was done.", "The last one ran too.");
+
 /** A pause is reported. req: {key, why, at, by?, tried?, helper?}; ctx: {now, keys?: {[panel tab]: key}, helper?: the
  *  browser helper that runs now: another's report is dropped, and its own replaces a pause of an earlier run}. Holds the agent
  *  it names, the driver or owner of that tab, and everyone who used the device or canvas lately; nobody: no pause, and

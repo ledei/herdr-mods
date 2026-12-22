@@ -70,7 +70,7 @@ export function createPauses({ appHome, shellAlive }) {
   // at names the pause and stays; the file name needs a new time each time, or panel-header takes it for an old one.
   function file(L, s, req) {
     try {
-      s.files[0].push(L.writeAskFile(appHome, { at: Date.now() + (req.op === 'refused' ? 1 : 0), toJSON: () => req }));
+      s.files[0].push(L.writeAskFile(appHome, req, Date.now() + (req.op === 'refused' ? 1 : 0)));
     } catch { /* filed again; the stop stands */ }
   }
   function report(L, id, s) {
