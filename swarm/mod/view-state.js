@@ -573,6 +573,8 @@ function planStepProgress(selected, planSteps) {
     return said.some(tested) || names.some((w) => {
       const m = members[w], working = !isGone(m) && normalizeStatus(m) === "working";
       if (stepsOf(w) === 1) return m.briefSeq > seq || working;
+      // A brief older than the posts window is not sent along: at work under one that cannot be read, the step is held.
+      if (working && m.briefSeq > seq && !posts.some((p) => p.seq === m.briefSeq)) return true;
       return posts.some((p) => p.seq > seq && [p.to].flat().includes(w) && here(p.text) && (p.kind === "brief" || working));
     });
   };

@@ -1666,3 +1666,29 @@ test("the panel's plan list says Stopped for a stopped step, with no tick", () =
   assert.ok(!said.includes("Done") && !said.includes("✓"));
   assert.ok(paints.includes("#71717a"), "its part of the bar is the stopped grey, not the waiting one");
 }));
+
+test("a step taken up again reads as open also when the stop and the new start are older than the posts window", async () => {
+  const { buildStudioViewState } = await import("../mod/view-state.js");
+  const who = (name, role, over = {}) => ({ name, role, provider: "claude", workspace: role === "worker" ? "worktree" : "reviewer", terminal: `t-${name}`, status: "working", briefSeq: 1, live: { state: "live", status: "done" }, ...over });
+  const at = (seq, from, kind, text = "It is in.", over = {}) => ({ seq, ts: seq, from, to: ["coordinator"], kind, text, ...over });
+  const stop = at(4, "coordinator", "decision", "Stopped step 1: left out.", { decision: { kind: "stopped", step: 1 } });
+  const built = at(2, "b1", "done"), no = at(3, "t1", "review", "NOT VERIFIED abc1234 step 1");
+  const later = at(200, "coordinator", "message", "Something else.");
+  // What the engine sends: the last 120 posts, and before them the step workers' posts and the stops. Never an old brief.
+  const read = (b1, { old = [], shared = false, earlierDone } = {}) => {
+    const planSteps = [{ id: 1, title: "Part 1", workers: ["b1", "t1"] }, ...(shared ? [{ id: 2, title: "Part 2", workers: ["b1", "t2"] }] : [])];
+    const selected = { swarmId: "q1", plan: { title: "Q", stage: "forge", rules: 1 }, members: { b1: who("b1", "worker", b1), t1: who("t1", "verifier"), ...(shared ? { t2: who("t2", "verifier") } : {}) },
+      planSteps, earlierPosts: [built, no, stop, ...old], posts: [later], ...(earlierDone ? { earlierDone } : {}) };
+    return buildStudioViewState({ selected }, {}, 1).progress.steps.map((s) => s.status);
+  };
+  const busy = { state: "live", status: "working" };
+  assert.deepEqual(read({}), ["stopped"], "not taken up");
+  assert.deepEqual(read({ briefSeq: 6 }), ["pending"], "briefed again, the brief not sent along");
+  assert.deepEqual(read({ briefSeq: 6, live: busy }), ["working"]);
+  assert.deepEqual(read({}, { old: [at(8, "t1", "review", "VERIFIED def5678 step 1")] }), ["done"], "a result of its own tester");
+  assert.equal(read({ briefSeq: 6, live: busy }, { shared: true })[0], "working", "several steps, at work under a brief that cannot be read: held");
+  // Limits. An idle agent with several steps: nothing says which step the old brief was for. A result from a tester
+  // outside the step comes without its number.
+  assert.equal(read({ briefSeq: 6 }, { shared: true })[0], "stopped");
+  assert.deepEqual(read({}, { earlierDone: [{ from: "t9", kind: "review", text: "VERIFIED def5678 step 1" }] }), ["stopped"]);
+});
