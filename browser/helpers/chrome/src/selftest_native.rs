@@ -433,6 +433,7 @@ async fn body(web: &Path, home: &Path, started: &mut Started, c: &mut Checks) ->
     drive(&mut a, &base, c).await;
     drive(&mut b, &base, c).await;
     isolation(&mut a, &mut b, c).await;
+    cookie_jar(&mut a, &mut b, &base, c).await;
     urls(&mut a, &base, c).await;
     js_once(&mut a, &base, c).await;
     tab_limit(&mut a, c).await;
@@ -646,6 +647,16 @@ async fn isolation(a: &mut Agent, b: &mut Agent, c: &mut Checks) {
     let ra = a.tool("browser_console", json!({"pattern": "iso-log-"})).await;
     let rb = b.tool("browser_console", json!({"pattern": "iso-log-"})).await;
     c.check("isolation: console is per tab", ra.text.contains("iso-log-a") && rb.ok && !rb.text.contains("iso-log-a"), format!("{} | {}", ra.text, rb.text));
+}
+
+/// Each agent group has its own cookie jar: a cookie one writes on 127.0.0.1 is not sent to the other.
+async fn cookie_jar(a: &mut Agent, b: &mut Agent, base: &str, c: &mut Checks) {
+    for (ag, q) in [(&mut *a, "?a"), (&mut *b, "?b")] {
+        ag.tool("browser_navigate", json!({"url": format!("{base}/{q}")})).await; // a ends where `urls` expects it
+    }
+    let va = a.js("(document.cookie = 'jar=a; path=/', document.cookie)").await;
+    let vb = b.js("document.cookie").await;
+    c.check("cookie jar: an agent's cookie is its own", va == json!("jar=a") && vb == json!(""), format!("{va} {vb}"));
 }
 
 /// Agents open http, https, about:blank and data: only, in Rust and again in herdr-web.

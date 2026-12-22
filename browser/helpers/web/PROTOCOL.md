@@ -43,7 +43,8 @@ Anything this file does not fix is up to the implementer. If an implementer has 
 ```
 herdr-web --herdr-pid <pid> --port-file <path> [--ephemeral]
 ```
-- `--ephemeral` makes every tab use `WKWebsiteDataStore.nonPersistent()`; without it, tabs use `.default()`, as in v1.
+- `--ephemeral` makes the user's tabs use `WKWebsiteDataStore.nonPersistent()`; without it, they use `.default()`, as in v1.
+- Every agent group has its own `nonPersistent()` store (lives until the group closes or the helper exits). When it is created it gets a copy of the user's cookies except `localhost`, `127.0.0.1`, `::1` and `*.localhost`, and a Chrome sign-in import also writes its non-localhost cookies to every live agent store. Popups keep the opener's store.
 - Tests always pass `--ephemeral`.
 
 ### Discovery (Rust, `native.rs`)
