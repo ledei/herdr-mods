@@ -37,7 +37,7 @@ test("a place that cannot be told is null, never a guess", () => {
 });
 
 const REF = "0123456789abcdef";
-let n = 0;
+let n = 0, last;
 async function answer({ req = { op: "place", ref: REF }, hidden = false, active = "browser", tab = "browser:1" } = {}) {
   Object.assign(host, { home: "/h", files: {}, hc: [], runs: [], terminals: [], stored: { owners: JSON.stringify(emptyOwners()), tabs: JSON.stringify({ seq: 5, closed: [], tabs: { s1: { open: ["browser:1", "browser:2", "browser:3", "atelier:1"], active: tab, last: {} } } }) },
     shared: { "browser.tabs": { titles: { "browser:1": "Secret page", "browser:2": "Browser", "browser:3": "Other secret" }, agents: [{ tabId: "browser-agent:t:t9:a1", title: "Agent page" }] } },
@@ -47,6 +47,7 @@ async function answer({ req = { op: "place", ref: REF }, hidden = false, active 
   const h = new PanelHeader(), cx = { notify() {}, spawn: (f) => { void f(cx); }, timer: { every() {} } };
   h.init({}, cx);
   h.width = 300; h.height = 36;
+  last = h;
   const before = JSON.stringify(host.shared["panel.owners"] ?? null);
   host.files[`/h/data/panel/ask/${askFileName(Date.now(), `p${++n}`)}`] = JSON.stringify({ at: Date.now(), ...req });
   await h.scanAsks();
@@ -59,11 +60,35 @@ async function answer({ req = { op: "place", ref: REF }, hidden = false, active 
 test("panel-header answers with the place, the tab, and which Browser tabs have their title in the header", async () => {
   const [[file, text], ...rest] = await answer();
   assert.deepEqual([file, rest], [`/h/data/panel/place/${REF}.json`, []]);
-  assert.deepEqual(JSON.parse(text), { shown: true, panel: "browser", tab: "browser:1", rect: { x: 700, y: 0, w: 300, h: 700 }, header: 36, vw: 1000, vh: 700, titled: ["browser:1", "browser:3", "browser-agent:t:t9:a1"], herdr: null });
+  const { changed } = JSON.parse(text);
+  assert.deepEqual(JSON.parse(text), { shown: true, panel: "browser", tab: "browser:1", rect: { x: 700, y: 0, w: 300, h: 700 }, header: 36, vw: 1000, vh: 700, titled: ["browser:1", "browser:3", "browser-agent:t:t9:a1"], rows: ["browser-agent:t:t9:a1"], herdr: null, changed });
+  assert.ok(changed > 0 && changed <= Date.now());
   assert.doesNotMatch(text, /secret|page/i, "never a title");
 });
 
 test("a closed panel is said to be closed; a name that is not ours is not answered", async () => {
   assert.equal(JSON.parse((await answer({ hidden: true }))[0][1]).shown, false);
   for (const ref of ["../../x", "", undefined, `${REF}0`, REF.toUpperCase()]) assert.deepEqual(await answer({ req: { op: "place", ref } }), []);
+});
+
+test("the time of the last change: a tab, a panel or the shown state that changed and came back is seen; nothing else is", async () => {
+  const changed = async () => { const [[, t]] = [await ask()]; return JSON.parse(t).changed; };
+  const ask = async () => { host.files[`/h/data/panel/ask/${askFileName(Date.now(), `q${++n}`)}`] = JSON.stringify({ op: "place", ref: REF, at: Date.now() }); await last.scanAsks(); return Object.entries(host.files).find(([f]) => f.startsWith("/h/data/panel/place/")); };
+  await answer();
+  const cx = { notify() {} }, pause = () => new Promise((r) => setTimeout(r, 3));
+  const e = last.mem.tabs.s1, body = host.layout.children[1].children[0], panel = host.layout.children[1];
+  let was = await changed();
+  await pause(); last.render(cx); assert.equal(await changed(), was, "nothing changed");
+  for (const [what, there, back] of [["tab", () => { e.active = "browser:3"; }, () => { e.active = "browser:1"; }], ["panel", () => { body.active = "prs"; }, () => { body.active = "browser"; }], ["shown", () => { panel.hidden = true; }, () => { panel.hidden = false; }]]) {
+    await pause(); there(); last.render(cx); back(); last.render(cx);
+    const now = await changed(); assert.ok(now > was, what); was = now;
+  }
+});
+
+test("rows: the Browser tabs the Quest panel's Tabs view can name, in use, earlier, or an agent's own", async () => {
+  await answer();
+  last.owners = { ...emptyOwners(), tabs: { "browser:2": { kind: "browser", label: "x" }, simulator: { kind: "simulator" } }, earlier: [{ tab: "browser:3", kind: "browser", label: "y" }] };
+  host.files[`/h/data/panel/ask/${askFileName(Date.now(), `r${++n}`)}`] = JSON.stringify({ op: "place", ref: REF, at: Date.now() });
+  await last.scanAsks();
+  assert.deepEqual(JSON.parse(host.files[`/h/data/panel/place/${REF}.json`]).rows, ["browser:2", "browser:3", "browser-agent:t:t9:a1"]);
 });

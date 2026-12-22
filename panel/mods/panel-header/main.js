@@ -96,23 +96,33 @@ export default class PanelHeader extends View {
   }
 
   // `herdr-panel shot` asks where the panel is and what it shows now: answered in data/panel/place/<ref>.json, which it
-  // deletes. No page's title or address is in it. `titled`: the Browser tabs whose title the header draws.
+  // deletes. No page's title or address is in it. `titled`: the Browser tabs whose title the header draws. `rows`: those the
+  // Quest panel's Tabs view can name. `changed`: when any of this was last different.
   async answerPlace(ref) {
     if (!/^[0-9a-f]{16}$/.test(ref ?? "")) return;
-    const { tree, s } = this.look(), entry = this.mem.tabs?.[s.space], web = shared("browser.tabs") ?? {};
-    const active = (s.session && entry?.sessions?.[s.session]?.active) || entry?.active;
-    const zoom = settings().zoom ?? 1;
-    let vp = null;
-    try { vp = globalThis.window.viewport_size(); } catch {}
-    const answer = {
-      shown: Boolean(s.ok && s.shown), panel: s.active ?? null, tab: active && panelOf(active) === s.active ? active : s.active ?? null,
-      rect: panelRect(tree, this.width, vp, zoom), header: this.height, vw: vp?.width, vh: vp?.height,
-      titled: s.ids?.includes("browser") ? [...(entry?.open ?? []).filter((id) => web.titles?.[id] && web.titles[id] !== "Browser"), ...(web.agents ?? []).map((a) => a.tabId)].filter((id) => panelOf(id) === "browser") : [],
-      herdr: Number((await exec("/bin/sh", ["-c", "echo $PPID"])).stdout) || null,
-    };
+    const herdr = Number((await exec("/bin/sh", ["-c", "echo $PPID"])).stdout) || null;
     const dir = `${appHome()}/data/panel/place`;
     await exec("/bin/mkdir", ["-p", "-m", "700", dir]);
-    await writeTextFile(`${dir}/${ref}.json`, JSON.stringify(answer), null);
+    const now = this.notePlace();
+    await writeTextFile(`${dir}/${ref}.json`, JSON.stringify({ ...now, herdr, changed: this.placeChanged }), null);
+  }
+
+  // Also run by each render and tick, so that a tab shown for a moment between two answers is noticed.
+  notePlace() {
+    const { tree, s } = this.look(), entry = this.mem.tabs?.[s.space], web = shared("browser.tabs") ?? {}, agents = web.agents ?? [];
+    const active = (s.session && entry?.sessions?.[s.session]?.active) || entry?.active;
+    let vp = null;
+    try { vp = globalThis.window.viewport_size(); } catch {}
+    const isBrowser = (id) => panelOf(id) === "browser";
+    const now = {
+      shown: Boolean(s.ok && s.shown), panel: s.active ?? null, tab: active && panelOf(active) === s.active ? active : s.active ?? null,
+      rect: panelRect(tree, this.width, vp, settings().zoom ?? 1), header: this.height, vw: vp?.width, vh: vp?.height,
+      titled: s.ids?.includes("browser") ? [...(entry?.open ?? []).filter((id) => web.titles?.[id] && web.titles[id] !== "Browser"), ...agents.map((a) => a.tabId)].filter(isBrowser) : [],
+      rows: [...Object.keys(this.owners?.tabs ?? {}), ...(this.owners?.earlier ?? []).map((e) => e.tab), ...agents.map((a) => a.tabId)].filter(isBrowser),
+    };
+    const key = JSON.stringify([s.space, s.session, now]);
+    if (key !== this.placeKey) { this.placeKey = key; this.placeChanged = Date.now(); }
+    return now;
   }
 
   // A request file is anyone's: it may ask for a panel, take or release, never allow or takeback (the person's own
@@ -321,6 +331,7 @@ export default class PanelHeader extends View {
   }
 
   tick(cx) {
+    this.notePlace();
     const { tree, s } = this.look();
     if (!s.ok) return;
     const agents = shared("browser.tabs")?.agents ?? [];
@@ -473,6 +484,7 @@ export default class PanelHeader extends View {
   }
 
   render(cx) {
+    this.notePlace();
     const t = theme();
     const { s } = this.look();
     const list = PANELS.filter((p) => s.ids.includes(p.id));

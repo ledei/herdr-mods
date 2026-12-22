@@ -546,15 +546,24 @@ func selectElement(_ g: Group, _ j: Job) {
 
 /// Where the page is, for `herdr-panel shot`, in points from the top left of Herdr's window: `page` the web view (inset in
 /// mobile view), `clip` our window, the part of it on screen, `bg` its colour around the page, `herdr` Herdr's window, `tab`
-/// which tab it is, as the panel names it. Nil while the page is not on screen; a hidden tab has none.
+/// which tab it is, as the panel names it, `changed` when the panel last showed something else (ms). Nil while the page is not on screen; a hidden tab has none.
 func pagePlace(_ t: Tab) -> [String: Any]? {
   guard winShown, t.web.window === win, let h = herdrWindow()?.bounds, let c = win.contentView else { return nil }
   let screenH = NSScreen.screens.first?.frame.height ?? 0
+  noteShown()
   func box(_ r: NSRect) -> [String: Double] {
     let s = win.convertToScreen(c.convert(r, to: nil))
     return ["x": s.minX - h.minX, "y": screenH - s.maxY - h.minY, "w": s.width, "h": s.height]
   }
-  return ["page": box(t.web.frame), "clip": box(c.bounds), "bg": hexOf(win.backgroundColor), "tab": pauseKey(t), "herdr": ["w": h.width, "h": h.height]]
+  return ["page": box(t.web.frame), "clip": box(c.bounds), "bg": hexOf(win.backgroundColor), "tab": pauseKey(t), "changed": shownChanged, "herdr": ["w": h.width, "h": h.height]]
+}
+
+/// When what the panel shows, or whether agents may see it, last changed: another tab, page or address, or the sharing. A page
+/// shown for a moment between two views leaves its mark here; `herdr-panel shot` compares.
+var shownChanged = ms(Date()), shownKey = ""
+func noteShown() {
+  let key = [shownGroup, current?.id ?? "", current?.web.url?.absoluteString ?? "", current?.committedURL?.absoluteString ?? "", current.map(userVisible) == true ? "1" : ""].joined(separator: "\n")
+  if key != shownKey { shownKey = key; shownChanged = ms(Date()) }
 }
 
 var viewing = 0 // in flight: a closing panel waits for them too
