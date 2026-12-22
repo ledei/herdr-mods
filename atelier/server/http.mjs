@@ -32,9 +32,9 @@ export function sendFile(res, file) {
 }
 
 
-// JSON body, at most MAX_BODY bytes (413 beyond).
+// JSON body, at most MAX_BODY bytes (413 beyond). Read once: the pause's gate reads it before the route does.
 export function readJson(req) {
-  return new Promise((resolve, reject) => {
+  return req.json ??= new Promise((resolve, reject) => {
     let size = 0; const chunks = [];
     req.on('data', (c) => {
       size += c.length;

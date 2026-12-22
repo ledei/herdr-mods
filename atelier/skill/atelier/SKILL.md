@@ -69,6 +69,8 @@ meant (`atelier_resolve` them before editing).
   `ok` and the `digest.screen` buttons and text against the screen you expect next.
 - A step refused as `covered by …` means the user could not tap it either: that is a finding, not something to work
   around. `settled: false` means the board was still moving: `atelier_wait`, then go on.
+- "Paused: the person stepped in on this canvas" means stop: no retry, no writing the board files by hand instead. End
+  your turn and wait for the message that they pressed Continue, then look at the canvas again before you act.
 - `atelier_state` `reset` starts the flow over with the current Tweaks; `get` shows what the flow remembers.
 - `atelier_props` to set a scenario or start before `atelier_play` (`get` lists the keys, `set` previews live);
   `persist` writes a new default only when the user wants one.

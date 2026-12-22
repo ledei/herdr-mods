@@ -19,8 +19,11 @@ import { t9Tools } from './tools/t9.mjs';
 import t10Tools from './tools/t10.mjs';
 import { t11Tools } from './tools/t11.mjs';
 import { t12Tools } from './tools/t12.mjs';
+import { panelLib, pauseKey, touches } from '../server/pause.mjs';
+import { canvasId } from '../server/canvas.mjs';
 
-const HOME = process.env.ATELIER_HOME || path.join(process.env.HERDR_APP_HOME || path.join(os.homedir(), '.config', 'herdr-app'), 'data', 'atelier');
+const APP_HOME = process.env.HERDR_APP_HOME || path.join(os.homedir(), '.config', 'herdr-app');
+const HOME = process.env.ATELIER_HOME || path.join(APP_HOME, 'data', 'atelier');
 const PORT_FILE = path.join(HOME, 'run', 'atelierd.json');
 const LITE = process.argv.includes('--lite');
 const NOT_RUNNING = 'Atelier is not running. Open the Atelier panel in herdr.';
@@ -56,14 +59,18 @@ class ToolError extends Error {}
 // Missing guard or map never blocks.
 async function panelGate() {
   if (!process.env.HC_TERMINAL_ID) return;
-  const appHome = process.env.HERDR_APP_HOME || path.join(os.homedir(), '.config', 'herdr-app');
-  for (const rel of ['../../lib/guard.mjs', '../../panel/lib/guard.mjs']) {
-    let drive;
-    try { ({ drive } = await import(new URL(rel, import.meta.url))); } catch { continue; }
-    const g = drive(appHome, 'atelier', { terminal: process.env.HC_TERMINAL_ID });
-    if (!g.ok) throw new ToolError(g.reason);
-    return;
-  }
+  const g = (await panelLib())?.drive(APP_HOME, 'atelier', { terminal: process.env.HC_TERMINAL_ID });
+  if (g && !g.ok) throw new ToolError(g.reason);
+}
+
+// The person stepped in on this canvas: no change and no live action there, for any agent. atelierd refuses them too
+// (server/pause.mjs), and decides alone on a shot or recording that names no runner. Files "used" and "refused".
+async function pauseCheck(p, body) {
+  if (!body?.canvas || !touches(p, body, false)) return;
+  let id = body.canvas;
+  if (path.isAbsolute(id)) try { id = canvasId(fs.realpathSync(id)); } catch { return; } // atelierd says what is wrong
+  const g = (await panelLib())?.pauseGate(APP_HOME, pauseKey(id), { terminal: process.env.HC_TERMINAL_ID });
+  if (g && !g.ok) throw new ToolError(g.reason);
 }
 
 // ---- atelierd ----
@@ -96,6 +103,7 @@ async function start() {
 }
 
 async function api(method, p, body) {
+  await pauseCheck(p, body);
   try { return await callOnce(method, p, body); } catch (e) {
     if (!e.notRunning || process.env.ATELIER_NO_SPAWN === '1') throw e;
     await start();
@@ -111,7 +119,7 @@ function callOnce(method, p, body) {
     const req = http.request({
       host: u.hostname, port: u.port, method, path: p, timeout: 65000,
       agent: false, // a kept-alive socket the server is just closing would fail the call as "not running"
-      headers: { host: u.host, authorization: `Bearer ${pf.token}`, ...(data ? { 'content-type': 'application/json' } : {}) },
+      headers: { host: u.host, authorization: `Bearer ${pf.token}`, ...(process.env.HC_TERMINAL_ID ? { 'x-herdr-terminal': process.env.HC_TERMINAL_ID } : {}), ...(data ? { 'content-type': 'application/json' } : {}) },
     }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));

@@ -19,6 +19,7 @@ import { writeScope } from './scope.mjs';
 import { mountProps } from './props.mjs';
 import { mountRecord } from './record.mjs';
 import { mountMarkup } from './markup.mjs';
+import { createPauses } from './pause.mjs';
 import path from 'node:path';
 
 const SHELL_GRACE = 3000; // a shell that dropped its stream this recently counts as open (it is reconnecting)
@@ -46,6 +47,7 @@ export function createApi({ registry, token, origins }) {
 
   const shells = (id) => [...clients].filter((k) => k.role === 'shell' && (!id || !k.canvas || k.canvas === id));
   const shellAlive = (id) => shells(id).length > 0;
+  const pauses = createPauses({ appHome: path.dirname(path.dirname(path.dirname(registry.file))), shellAlive });
   const comments = mountComments({ registry, broadcast, shellAlive });
   // T9 variant groups and versions, T10 element edits, T11 Tweaks: each answers its own routes, as comments does.
   const mounted = [comments, mountGroups({ registry, broadcast, shellAlive }), mountEdit({ registry }), mountProps({ registry, ask: (b) => ask(b), shellAlive, broadcast }),
@@ -179,12 +181,13 @@ export function createApi({ registry, token, origins }) {
     if (p === '/__agent/cmd') return cmd(req, res, b).then(() => null);
     if (p === '/__agent/result') { result(res, b); return null; }
     const c = canvasOf(b.canvas);
+    if (p === '/__atelier/stepin') return { stopped: await pauses.stepIn(c.id) }; // the person clicked or typed on the canvas
     if (p === '/__agent/context/taken') { // atelier-hook printed these tray items into a prompt: the shell drops them
       const ids = (Array.isArray(b.ids) ? b.ids : []).filter((x) => typeof x === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(x)).slice(0, 8);
       registry.emit('event', { type: 'context-taken', canvas: c.id, ids });
       return { ok: true, ids };
     }
-    if (Object.hasOwn(PLAY, p)) return player[PLAY[p]](c, b); // not under the canvas lock: they write nothing it guards, and take seconds
+    if (Object.hasOwn(PLAY, p)) return player[PLAY[p]](c, b, req.step); // not under the canvas lock: they write nothing it guards, and take seconds
     const posts = {
       '/__agent/comments': () => side.createComment(c, b),
       '/__agent/reply': () => side.replyComment(c, b),
@@ -206,6 +209,15 @@ export function createApi({ registry, token, origins }) {
     return Object.hasOwn(posts, p) ? c.locked(posts[p]) : undefined; // writes run one at a time per canvas
   }
 
+  // Agents wait while the person has stepped in. The shell marks its requests (shell/api.js): the person's own go through.
+  async function gate(req, url) {
+    if (!url.pathname.startsWith('/__agent/') || req.headers['x-atelier-shell']) return;
+    const b = req.method === 'POST' ? await readJson(req) : {}, ref = b.canvas ?? url.searchParams.get('canvas');
+    // A command that names no canvas goes to every open one.
+    const ids = ref ? [registry.get(ref)?.id] : url.pathname === '/__agent/cmd' ? shells().map((k) => k.canvas) : [];
+    for (const id of new Set(ids.filter(Boolean))) req.step = await pauses.gate(id, req.headers['x-herdr-terminal'] || null, req.method, url.pathname, b);
+  }
+
   async function handle(req, res, url) {
     const p = url.pathname;
     if (!p.startsWith('/__atelier/') && !p.startsWith('/__agent/')) return sendJson(res, 404, { error: 'not found' });
@@ -215,8 +227,9 @@ export function createApi({ registry, token, origins }) {
     if (!tokenOk(bearer, token)) return sendJson(res, 401, { error: 'token required' });
     busy++;
     res.once('close', () => { busy--; lastUsed = Date.now(); });
-    if (mounted.some((m) => m(req, res, url))) return;
     try {
+      await gate(req, url);
+      if (mounted.some((m) => m(req, res, url))) return;
       const out = await route(req, res, url);
       if (out === undefined) sendJson(res, 404, { error: 'no such route' });
       else if (out !== null) sendJson(res, 200, out);
@@ -231,6 +244,7 @@ export function createApi({ registry, token, origins }) {
   handle.busy = () => busy > 0;
   handle.close = () => {
     comments.close();
+    pauses.close();
     const gone = thumbs.close();
     clearInterval(heartbeat);
     registry.off('event', broadcast);

@@ -12,6 +12,7 @@ import { init as initVariants } from './variants.js';
 import { init as initCapture } from './capture.js';
 import { createWarmTooltips } from './tooltip.js';
 import { createPagePicker } from './pages.js';
+import { watchPerson } from './stepin.js';
 
 const $ = (id) => document.getElementById(id);
 const view = $('view'), layer = $('layer');
@@ -517,6 +518,10 @@ addEventListener('keydown', (e) => {
   else if (e.key === 'l' || e.key === 'L') toggleDrawer('layers', e.shiftKey && innerWidth >= 900);
   else if (e.key === 'i' || e.key === 'I') toggleDrawer('inspector', e.shiftKey && innerWidth >= 900);
   else if (e.key === '!' && e.shiftKey && !full) fitPage(true);
+});
+watchPerson({
+  state: () => ({ marking: document.body.classList.contains('marking') || Boolean(capture?.isPicking()), undo: moves.length > 0 && !drag }),
+  stepIn: async () => { if (boards) await api.json('POST', '/__atelier/stepin', { canvas: canvas.id }); },
 });
 const pagePicker = createPagePicker({
   button: $('pages'),

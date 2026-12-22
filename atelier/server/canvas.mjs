@@ -106,6 +106,7 @@ export class Canvas extends EventEmitter {
 }
 
 // canvasId = the first 12 hex chars of sha256(real folder path): stable across restarts.
+export const canvasId = (real) => sha256(real).slice(0, 12);
 export class Registry extends EventEmitter {
   constructor(home) {
     super();
@@ -120,7 +121,7 @@ export class Registry extends EventEmitter {
     if (typeof dir !== 'string' || !path.isAbsolute(dir) || dir.length > 4096) fail(400, 'path must be an absolute folder path');
     let real; try { real = fs.realpathSync(dir); } catch { fail(404, 'no such folder'); }
     if (!fs.statSync(real).isDirectory() || !fs.existsSync(path.join(real, 'canvas.json'))) fail(404, 'no canvas.json in that folder');
-    const id = sha256(real).slice(0, 12);
+    const id = canvasId(real);
     if (this.known[id] !== real) {
       this.known[id] = real;
       fs.mkdirSync(path.dirname(this.file), { recursive: true });

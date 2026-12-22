@@ -126,7 +126,6 @@ export default class Atelier extends View {
     cx.spawn(async (cx) => {
       this.chatModInstalled = Boolean(await readText(`${appHome()}/mods/chat/mod.json`));
       this.settings = { recent: [], ...(await readSettings().catch(() => ({}))) };
-      this.publishTitles();
       this.tellAgent();
       cx.notify();
       this.run(cx);
@@ -163,11 +162,15 @@ export default class Atelier extends View {
     try { localStorage.setItem("atelier.canvases", JSON.stringify(this.savedCanvases)); } catch {}
   }
 
+  // atelier.tabs {titles, keys}: the header's tab names, and which canvas each tab shows (its pause key, panel/lib/owners.js).
+  // Only a connected copy knows; another copy of this mod would overwrite it with nothing.
   publishTitles() {
-    const titles = {};
+    if (!this.sock) return;
+    const titles = {}, keys = {};
     for (const [id, p] of Object.entries(this.savedCanvases)) if (p) titles[id] = canvasName(p);
     for (const [id, t] of this.tabs) if (t.canvas?.path) titles[id] = canvasName(t.canvas.path);
-    const next = { titles };
+    for (const [id, t] of this.tabs) if (t.canvas?.id) keys[id] = `atelier:${t.canvas.id}`;
+    const next = { titles, keys };
     const key = JSON.stringify(next);
     if (key !== this.lastPublishedTabs) {
       this.lastPublishedTabs = key;
@@ -235,6 +238,7 @@ export default class Atelier extends View {
     log("page view connected");
     let why = "the helper closed it";
     const ended = new Promise((resolve) => { this.end = (reason) => { if (reason) why = reason; resolve(); }; });
+    this.lastPublishedTabs = ""; // another copy may have published meanwhile
     this.publishTitles();
     this.syncPanelTabs(cx);
     (async () => {
