@@ -105,6 +105,12 @@ export class Canvas extends EventEmitter {
   }
 }
 
+/** A folder's one path, however it is spelled: links resolved, letter case and accents as on disk, without macOS's second
+ *  name for the data volume. A canvas's id, and so its pause, comes from it. Throws when there is no such folder. */
+export function realDir(dir) {
+  const real = fs.realpathSync.native(dir), short = real.replace(/^\/System\/Volumes\/Data(?=\/)/, '');
+  try { const a = fs.statSync(real), b = fs.statSync(short); return a.dev === b.dev && a.ino === b.ino ? short : real; } catch { return real; }
+}
 // canvasId = the first 12 hex chars of sha256(real folder path): stable across restarts.
 export const canvasId = (real) => sha256(real).slice(0, 12);
 export class Registry extends EventEmitter {
@@ -119,7 +125,7 @@ export class Registry extends EventEmitter {
   // dir: absolute path of the folder that holds canvas.json.
   add(dir) {
     if (typeof dir !== 'string' || !path.isAbsolute(dir) || dir.length > 4096) fail(400, 'path must be an absolute folder path');
-    let real; try { real = fs.realpathSync(dir); } catch { fail(404, 'no such folder'); }
+    let real; try { real = realDir(dir); } catch { fail(404, 'no such folder'); }
     if (!fs.statSync(real).isDirectory() || !fs.existsSync(path.join(real, 'canvas.json'))) fail(404, 'no canvas.json in that folder');
     const id = canvasId(real);
     if (this.known[id] !== real) {
@@ -138,6 +144,7 @@ export class Registry extends EventEmitter {
     if (c) return c;
     const dir = Object.hasOwn(this.known, ref) ? this.known[ref] : null;
     if (!dir || !fs.existsSync(path.join(dir, 'canvas.json'))) return null;
+    if (canvasId(realDir(dir)) !== ref) return this.add(dir); // filed under another spelling by an earlier version
     c = new Canvas(dir, ref);
     c.on('file', (ev) => this.emit('event', ev));
     this.open.set(ref, c);

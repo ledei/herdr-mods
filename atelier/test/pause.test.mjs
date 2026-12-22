@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { start } from "../server/atelierd.mjs";
 import { canvasId } from "../server/canvas.mjs";
@@ -174,6 +175,42 @@ test("no way around the check between steps, or past the canvas the request acts
   await A.agent("board", move(a.id, 1), "t9");
   await A.stepIn(a.id);
   assert.equal((await A.agent(`cmd?canvas=${b.id}`, { op: "play", args: { board: "Main.dc.html", steps: FIVE.slice(0, 1) } })).status, 423);
+});
+
+test("one folder is one canvas, however its path is spelled", { skip: process.platform !== "darwin" }, async (t) => {
+  const A = await setup(t), name = "M\u00e5la", a = await A.open(name), low = path.join(A.home, "m\u00e5la"), up = path.join(A.home, "M\u00c5LA");
+  assert.equal(a.id, crypto.createHash("sha256").update(a.dir).digest("hex").slice(0, 12), "a known canvas keeps its id");
+  const link = path.join(A.home, "link");
+  fs.symlinkSync(a.dir, link);
+  const spelled = [low, `${up}/`, link, path.join(A.home, name.normalize("NFD")), `/System/Volumes/Data${a.dir}`];
+  for (const p of spelled) assert.equal((await A.agent("board", { ...move(a.id, 1), canvas: p })).status, 200, p);
+  assert.deepEqual(Object.keys(A.d.registry.known), [a.id]);
+  const old = crypto.createHash("sha256").update(low).digest("hex").slice(0, 12); // filed by an earlier version
+  A.d.registry.known[old] = low;
+  await A.stepIn(a.id);
+  A.panel.read();
+  for (const p of [...spelled, old]) assert.equal((await A.agent("board", { ...move(a.id, 2), canvas: p })).status, 423, p);
+  const env = { HERDR_APP_HOME: A.home, ATELIER_HOME: path.join(A.home, "none"), HOME: A.home, HC_TERMINAL_ID: "t7" }; // no atelierd: the MCP server's own check
+  for (const text of await Promise.all(spelled.map((p) => tool(env, "atelier_board", { ...move(a.id, 2), canvas: p })))) assert.match(text, /^Paused/);
+});
+
+test("many refused agents never push the pause itself out of the request files", async (t) => {
+  const A = await setup(t), a = await A.open("a");
+  await A.agent("board", move(a.id, 1));
+  await A.stepIn(a.id);
+  for (let i = 0; i < 12; i++) await A.agent("board", move(a.id, 2), `t2${i}`);
+  assert.equal(A.panel.asks("pause").length, 1);
+  assert.equal(A.panel.asks("refused").length, 12);
+});
+
+test("Continue before atelierd saw who was refused: that agent is still asked to look again", async (t) => {
+  const A = await setup(t), a = await A.open("a");
+  await A.agent("board", move(a.id, 1));
+  await A.stepIn(a.id);
+  A.panel.read(); // t8 is refused by its MCP server alone, which reads the map itself
+  A.panel.press(a.key);
+  assert.match((await A.agent("board", move(a.id, 2), "t8")).error, /is over/);
+  assert.equal((await A.agent("board", move(a.id, 2), "t8")).status, 200);
 });
 
 test("with no agent using the canvas, a click pauses nothing and files nothing", async (t) => {

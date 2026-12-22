@@ -20,7 +20,7 @@ import t10Tools from './tools/t10.mjs';
 import { t11Tools } from './tools/t11.mjs';
 import { t12Tools } from './tools/t12.mjs';
 import { panelLib, pauseKey, touches } from '../server/pause.mjs';
-import { canvasId } from '../server/canvas.mjs';
+import { canvasId, realDir } from '../server/canvas.mjs';
 
 const APP_HOME = process.env.HERDR_APP_HOME || path.join(os.homedir(), '.config', 'herdr-app');
 const HOME = process.env.ATELIER_HOME || path.join(APP_HOME, 'data', 'atelier');
@@ -68,7 +68,7 @@ async function panelGate() {
 async function pauseCheck(p, body) {
   if (!body?.canvas || !touches(p, body, false)) return;
   let id = body.canvas;
-  if (path.isAbsolute(id)) try { id = canvasId(fs.realpathSync(id)); } catch { return; } // atelierd says what is wrong
+  if (path.isAbsolute(id)) try { id = canvasId(realDir(id)); } catch { return; } // atelierd says what is wrong
   const g = (await panelLib())?.pauseGate(APP_HOME, pauseKey(id), { terminal: process.env.HC_TERMINAL_ID });
   if (g && !g.ok) throw new ToolError(g.reason);
 }

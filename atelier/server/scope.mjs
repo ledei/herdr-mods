@@ -6,7 +6,7 @@
 // (as comment anchors are) to the version being checked.
 import fs from 'node:fs';
 import path from 'node:path';
-import { sha256, FILE_RE } from './canvas.mjs';
+import { sha256, FILE_RE, realDir } from './canvas.mjs';
 import { versions, versionPath } from './versions.mjs';
 import { tidmap, parseId, idFor } from './tidmap.mjs';
 
@@ -232,9 +232,9 @@ const readScope = (dir) => { try { return JSON.parse(fs.readFileSync(path.join(d
  *  → {locked:false} (not a board of an open canvas, or no scope), or {locked:true, canvas, file, shellAlive, ok,
  *  outside, before (the version from before the write), sha (the file now)}. Only canvases already open are looked at. */
 export function written(registry, p, shellAlive) {
-  let real; try { real = fs.realpathSync(String(p)); } catch { return { locked: false }; }
-  const file = path.basename(real);
-  const c = [...registry.open.values()].find((x) => x.dir === path.dirname(real));
+  let real; try { real = fs.realpathSync.native(String(p)); } catch { return { locked: false }; }
+  const file = path.basename(real), dir = realDir(path.dirname(real));
+  const c = [...registry.open.values()].find((x) => x.dir === dir);
   if (!c || !FILE_RE.test(file)) return { locked: false };
   const scope = readScope(c.dir);
   if (!scope) return { locked: false };

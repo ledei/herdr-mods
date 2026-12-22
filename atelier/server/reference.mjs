@@ -278,9 +278,10 @@ atelier_play clicks through a board on the panel and waits after each step until
 atelier_state and atelier_shot then tell you where it ended and what it looks like, and atelier_logs what went wrong.
 
 ## When the user steps in
-When the user selects, moves, edits or plays a board while you use the canvas, it is paused for every agent: tools that
-change it or act in the live view answer "Paused: the person stepped in on this canvas" and do nothing, and a play or
-recording stops before its next step and says how many steps ran. Do not retry, and do not go on by writing the board
+When the user moves, edits or plays a board while you use the canvas, it is paused for every agent. Selecting or
+commenting never pauses it: that is the user showing you what they mean. Tools that change the canvas or act in the
+live view then answer "Paused: the person stepped in on this canvas" and do nothing, and a play or recording stops
+before its next step and says how many steps ran. Do not retry, and do not go on by writing the board
 files yourself: nothing can stop such a write, so that is on you. End your turn; a message comes when they press Continue.
 Then look again (atelier_shot, atelier_tree or atelier_canvas) before you change anything; the first change without a
 look is refused once. Meanwhile you can still read (atelier_view, atelier_canvas, atelier_tree, atelier_resolve,

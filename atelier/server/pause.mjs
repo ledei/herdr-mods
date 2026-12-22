@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const AGAIN = 2000, KEEP = 10; // an unanswered pause is filed again this often; only the newest KEEP of those files stay
+const AGAIN = 2000, KEEP = 10; // an unanswered pause is filed again this often; the files of the last KEEP times stay
 const OVER = 'The pause on this canvas is over, and the person may have changed it. Nothing was done. First look at it again (atelier_shot, atelier_tree or atelier_canvas), then go on.';
 export const pauseKey = (id) => `atelier:${id}`;
 
@@ -38,20 +38,22 @@ const looks = (m, p, b) => (m === 'GET' ? ['canvas', 'tree', 'resolve'].some((r)
 /** appHome: the folder with data/panel/; shellAlive(id): the canvas is open. */
 export function createPauses({ appHome, shellAlive }) {
   const lib = panelLib();
-  const stops = new Map(); // canvas id → {at, seen, over, look, refused, files, gone, timer}
+  // canvas id → {at, seen, over (when), look (who waited), looked (since it is over, or was asked to), refused, files, gone, timer}
+  const stops = new Map();
   const acted = new Map(); // canvas id → Map(terminal → when it last changed or drove the canvas through here)
   let owners = null; // the last good map: a missing or broken one ends no pause
 
   const readMap = (L) => (owners = L.readOwners(appHome) ?? owners);
 
   function stop(id, at, look = []) {
-    const s = { at, seen: false, over: false, look: new Set([...(stops.get(id)?.look ?? []), ...look]), refused: new Map(), files: [], gone: 0 };
+    const was = stops.get(id), waited = [...(was?.look ?? [])].filter((t) => !was.looked.has(t));
+    const s = { at, seen: false, over: 0, look: new Set([...waited, ...look]), looked: new Set(), refused: new Map(), files: [[]], gone: 0 };
     s.timer = setInterval(() => lib.then((L) => tick(L, id, s)), AGAIN);
     s.timer.unref();
     stops.set(id, s);
     return s;
   }
-  const end = (s) => { s.over = true; clearInterval(s.timer); };
+  const end = (s) => { s.over = Date.now(); clearInterval(s.timer); };
 
   // The canvas's stop as the map has it now; null when there is none.
   function now(L, id) {
@@ -68,14 +70,15 @@ export function createPauses({ appHome, shellAlive }) {
   // at names the pause and stays; the file name needs a new time each time, or panel-header takes it for an old one.
   function file(L, s, req) {
     try {
-      s.files.push(L.writeAskFile(appHome, { at: Date.now() + (req.op === 'refused' ? 1 : 0), toJSON: () => req }));
-      for (const f of s.files.splice(0, s.files.length - KEEP)) fs.rmSync(f, { force: true });
+      s.files[0].push(L.writeAskFile(appHome, { at: Date.now() + (req.op === 'refused' ? 1 : 0), toJSON: () => req }));
     } catch { /* filed again; the stop stands */ }
   }
   function report(L, id, s) {
     const key = pauseKey(id);
+    s.files.unshift([]);
     file(L, s, { op: 'pause', key, why: 'person', at: s.at, ...(s.terminal ? { terminal: s.terminal } : {}) });
     for (const [terminal, at] of s.refused) file(L, s, { op: 'refused', key, at, terminal });
+    for (const f of s.files.splice(KEEP).flat()) fs.rmSync(f, { force: true });
   }
   function tick(L, id, s) {
     now(L, id);
@@ -106,7 +109,11 @@ export function createPauses({ appHome, shellAlive }) {
   function refusal(L, id, terminal) {
     const s = now(L, id), key = pauseKey(id);
     if (!s) return null;
-    if (s.over) return s.look.delete(terminal) ? OVER : null;
+    if (s.over) { // who waited is asked once to look; just after it, everyone: a refusal by an MCP server alone may not be known here
+      if (!terminal || s.looked.has(terminal) || !(s.look.has(terminal) || Date.now() - s.over < L.USE_MS)) return null;
+      s.looked.add(terminal);
+      return OVER;
+    }
     const p = owners?.paused?.[key];
     if (p) L.pauseGate(appHome, key, { terminal }); // files "refused", once per pause
     else if (terminal && !s.refused.has(terminal)) {
@@ -123,7 +130,7 @@ export function createPauses({ appHome, shellAlive }) {
   async function gate(id, terminal, method, p, b) {
     const L = await lib;
     if (!L || !readMap(L)) return undefined;
-    if (looks(method, p, b) && now(L, id)?.over) stops.get(id).look.delete(terminal);
+    if (looks(method, p, b) && now(L, id)?.over) stops.get(id).looked.add(terminal);
     if (method !== 'POST' || !touches(p, b, shellAlive(id))) return undefined;
     const why = refusal(L, id, terminal);
     if (why) refuse(why);

@@ -6,7 +6,7 @@
 //   parent → frame {__atelier:'req', id, op, args}     frame → parent {__atelier:'res', id, result} | {…, error}
 //   frame → parent {__atelier:'event', type:'__dc_booted', rootName, mounted} and {…, type:'__dc_render_errors', errors}
 //   frame → parent {__atelier:'esc'} on an Escape keydown (no other key)
-//   frame → parent {__atelier:'person'} on the person's own press or key (shell/stepin.js); an agent's step is untrusted
+//   frame → parent {__atelier:'person'} on the person's own press or key; the shell counts it while playing (shell/stepin.js). An agent's step is untrusted
 // Ids use Claude's grammar (view-state.md): "<File>.dc.html#<tid>:<path>[@k]", path from the runtime's annotated
 // template (never from rendered child indices), @k the k-th rendered repeat of a template element inside sc-for.
 // An element inside a <dc-import> is reported as the importing file's dc-import element.
