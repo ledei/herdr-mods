@@ -3,7 +3,7 @@ Usage: python3 -I overlay_check.py <herdr-sim> <overlay_host binary> <udid> [evi
 Serves a test page, opens it in the simulator's Safari, and reads the touches it reports back.
 Input reaches the panel only through the HERDR_SIM_TEST_INPUT hook (no real mouse or keyboard).
 Prints PASS/FAIL lines; exit status = failures."""
-import http.server, json, os, socket, subprocess, sys, tempfile, threading, time
+import base64, http.server, json, os, socket, struct, subprocess, sys, tempfile, threading, time
 from urllib.parse import parse_qs, urlparse
 
 binary, hostbin, udid = sys.argv[1:4]
@@ -447,14 +447,161 @@ check("pause-the-driver", until(stop_at, 1.5))
 answer(cleared={KEY: ms()})
 until(lambda: stop_at() is None, 4)
 
+# MARK: marks: what an agent draws, through the real herdr-simulator, whose home this is
+
+home = os.path.join(tmp, "home")
+os.makedirs(os.path.join(home, "bin"))
+os.symlink(tmp, os.path.join(home, "data"))
+with open(os.path.join(home, "bin", "herdr-sim"), "w", opener=lambda p, f: os.open(p, f, 0o755)) as f:
+    f.write(f"#!/bin/sh\nexec '{os.path.abspath(binary)}' \"$@\"\n")  # its frameworks are beside the real one
+AGENT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../agent/herdr-simulator.mjs")
+STROKE, LABEL = (0x1D, 0x7F, 0x57), (0x34, 0xC7, 0x8B)
+BOX = {"shape": "box", "x": 96, "y": 400, "width": 200, "height": 60}
+
+
+def agent(*a):
+    p = subprocess.run(["node", AGENT, *a], capture_output=True, text=True, env={**os.environ, "HERDR_APP_HOME": home, "HC_TERMINAL_ID": "t7"})
+    return p.returncode, (p.stdout + p.stderr).strip()
+
+
+def draw(*marks):
+    return agent("mark", "--device", udid, json.dumps(marks))
+
+
+def raw(**m):
+    """One marks line past herdr-simulator's own checks: what the helper itself says."""
+    ref = f"r{time.time()}"
+    c.send({"op": "marks", "ref": ref, "key": KEY, "by": "t7", "quests": ["gate"], **m})
+    return c.wait("marked", 3, pred=lambda e: e["ref"] == ref) or {}
+
+
+def count():
+    return next((e["count"] for _, e in reversed(c.events) if e.get("ev") == "marks"), 0)
+
+
+def cleared_by(name, does):
+    drawn = raw(marks=[BOX]).get("marks") == 1 and until(lambda: count() == 1, 2)
+    does()
+    check(f"marks-cleared-by-{name}", drawn and until(lambda: count() == 0, 3), f"{drawn} {count()} left")
+
+
+def pixels(png, color):
+    """Where a picture has this colour: (how many pixels, left, top, right, bottom)."""
+    bmp = png + ".bmp"
+    subprocess.run(["sips", "-s", "format", "bmp", png, "--out", bmp], capture_output=True)
+    b = open(bmp, "rb").read()
+    start, (iw, ih), bpp = struct.unpack_from("<I", b, 10)[0], struct.unpack_from("<ii", b, 18), struct.unpack_from("<H", b, 28)[0] // 8
+    row, xs, ys, n = (iw * bpp + 3) // 4 * 4, [], [], 0
+    for y in range(abs(ih)):
+        o = start + (y if ih < 0 else ih - 1 - y) * row
+        line = b[o:o + iw * bpp]
+        hit = [x for x in range(iw) if abs(line[x * bpp] - color[2]) < 9 and abs(line[x * bpp + 1] - color[1]) < 9 and abs(line[x * bpp + 2] - color[0]) < 9]
+        if hit:
+            n += len(hit); xs += [hit[0], hit[-1]]; ys.append(y)
+    return (n, min(xs), min(ys), max(xs) + 1, max(ys) + 1) if n else (0,)
+
+
+def picture(name):
+    """The panel's picture for herdr-panel shot, and its pixels per point."""
+    t = time.time()
+    c.send({"op": "view", "ref": name})
+    v = c.wait("view", 5, after=t) or {}
+    f = os.path.join(out, name + ".png")
+    with open(f, "wb") as o:
+        o.write(base64.b64decode(v.get("png", "")))
+    return f, struct.unpack(">I", open(f, "rb").read(20)[16:20])[0] / v["place"]["page"]["w"]
+
+
+def box_at(name, m, turned=False):
+    """The drawn box lies 8 points round the place the agent named."""
+    f, scale = picture(name)
+    got = pixels(f, STROKE)
+    x, y, k = to_panel(m["x"], m["y"], turned)
+    want = [x - 8, y - 8, x + m["width"] * k + 8, y + m["height"] * k + 8]
+    return len(got) == 5 and near([v / scale for v in got[1:]], want, 2), f"{[round(v / scale, 1) for v in got[1:]]} want {[round(v, 1) for v in want]}"
+
+
+answer(uses={})  # nobody to pause: these clicks only touch
+empty = picture("marks-none")[0]
+code, said = draw(BOX, {"shape": "arrow", "x": 290, "y": 590, "x2": 215, "y2": 475, "text": "The export starts here"},
+                  {"shape": "circle", "x": 40, "y": 640, "width": 60, "height": 60, "text": "A circle with a longer text beside it, over two lines"}, {"shape": "label", "x": 20, "y": 330, "text": "Step 1 ✓"})
+e = c.wait("marks", 3)
+check("marks-drawn", code == 0 and e == {"ev": "marks", "key": KEY, "count": 4, "by": ["t7"]} and stop_at() is None, f"{said} {e}")
+f, _ = picture("marks")
+dev = os.path.join(out, "device-marks.png")
+subprocess.run([binary, "screenshot", "--device", udid, dev], stdout=subprocess.DEVNULL)
+n = [pixels(p, col)[0] for p in (f, empty, dev) for col in (STROKE, LABEL)]
+check("marks-in-the-panel-picture-only", n[0] > 500 and n[1] > 2000 and n[2:] == [0, 0, 0, 0], f"{n}")
+time.sleep(0.6)
+hits.clear()
+px, py, _ = to_panel(196, 430)
+inject(f"move {px:.2f} {py:.2f}")
+time.sleep(0.2)
+check("marks-stay-while-the-pointer-moves", count() == 4)
+inject(f"down {px:.2f} {py:.2f}", f"up {px:.2f} {py:.2f}")
+until(lambda: touches("touchend"), 4)
+s = touches("touchstart")
+check("marks-let-a-click-through-and-go", s and abs(float(s[0]["x"]) - 196) <= 2 and abs(float(s[0]["y"]) + offset - 430) <= 2 and count() == 0, f"{s[:1]}")
+
+raw(marks=[BOX])
+check("marks-in-place", *box_at("marks-place", BOX))
+hcmd("frame 160 150 650 600")
+time.sleep(0.4)
+PH = panel()[0]["bounds"][3]
+check("marks-placed-again-on-resize", *box_at("marks-resized", BOX))
+hcmd("frame 160 150 650 760")
+time.sleep(0.4)
+PH = panel()[0]["bounds"][3]
+c.send({"op": "marks", "clear": True})
+until(lambda: count() == 0, 2)
+
+px, py, _ = to_panel(196, 500)
+cleared_by("clear-marks", lambda: c.send({"op": "marks", "clear": True}))
+cleared_by("an-ended-agent", lambda: c.send({"op": "marks", "clear": True, "from": "t7"}))
+cleared_by("a-trackpad-scroll", lambda: inject(f"scroll {px:.2f} {py:.2f} 0 0 began", f"scroll {px:.2f} {py:.2f} 0 -30 changed", f"scroll {px:.2f} {py:.2f} 0 0 ended", gap=0.03))
+cleared_by("a-mouse-wheel", lambda: inject(f"scroll {px:.2f} {py:.2f} 0 -3 wheel"))
+cleared_by("a-key", lambda: c.send({"op": "key", "code": 225, "down": True}))
+c.send({"op": "key", "code": 225, "down": False})
+cleared_by("an-agents-tap", lambda: agent("tap", "--device", udid, "196", "500"))
+GATE = {"allow": True, "taken": {"t7|simulator": {"kind": "simulator", "at": 1}}}
+cleared_by("take-back", lambda: answer(uses={}, quests={"gate": GATE}))
+r = raw(marks=[BOX])
+check("marks-refused-after-take-back", "Nothing was drawn" in r.get("error", "") and count() == 0, f"{r}")
+answer(uses={})
+cleared_by("drives-off", lambda: answer(uses={}, quests={"gate": {"allow": False}}))
+answer(uses={})
+cleared_by("a-pause", lambda: answer(uses={}, paused={KEY: held}))
+r = raw(marks=[BOX])
+check("marks-refused-while-paused", "Nothing was drawn" in r.get("error", "") and count() == 0, f"{r}")
+code, said = draw(BOX)
+check("marks-a-paused-agent-is-told", code == 1 and "Paused: the person stepped in" in said, said)
+answer(uses={})
+raw(marks=[BOX], by="t8")
+c.send({"op": "marks", "clear": True, "from": "t7"})
+r = [raw(marks=[BOX] * 19), raw(marks=[BOX]), raw(marks=[{**BOX, "x": 5000}], by="t9"), raw(marks=[BOX], key="simulator:other")]
+check("marks-at-most-20-and-only-on-this-screen", r[0].get("marks") == 20 and "at most 20" in r[1].get("error", "") and count() == 20
+      and "does not show this device" in r[3].get("error", ""), f"{r}")
+c.send({"op": "marks", "clear": True})
+r = raw(marks=[BOX, {**BOX, "x": 5000}])
+check("marks-outside-the-screen", "mark 2 is outside the screen" in r.get("error", "") and until(lambda: count() == 0, 2), f"{r}")
+raw(marks=[BOX])
+
 # MARK: rotate
 
 t = time.time()
 c.send({"op": "rotate", "dir": "right"})
 r = c.wait("rotation", 12, after=t)
 check("rotate-right", r and r["value"] == "clockwise", f"{r}")
-at = stop_at()
-check("pause-again-by-rotate", at)
+check("marks-cleared-by-rotate", count() == 0)
+WIDE = {"shape": "box", "x": 500, "y": 150, "width": 120, "height": 60}
+raw(marks=[WIDE])
+check("marks-in-place-turned", *box_at("marks-turned", WIDE, turned=True))
+c.send({"op": "marks", "clear": True})
+answer(cleared={KEY: ms()})
+c.send({"op": "key", "code": 225, "down": True})  # the stop the end of this run looks for
+c.send({"op": "key", "code": 225, "down": False})
+at = until(stop_at, 2)
+check("pause-again-by-key-turned", at)
 time.sleep(1)
 shot, dev = os.path.join(out, "panel-landscape.png"), os.path.join(out, "device-landscape.png")
 subprocess.run(["screencapture", "-x", "-o", "-l", str(pid_panel), shot])
@@ -474,6 +621,11 @@ check("rotate-left-back-upright", r and r["value"] == "upright", f"{r}")
 
 # MARK: visibility
 
+raw(marks=[BOX], by="t8", key=KEY)
+answer(cleared={KEY: ms()})
+until(lambda: stop_at() is None, 4)
+check("marks-drawn-again", raw(marks=[BOX]).get("marks") == 1)
+marked_at = time.time()
 leasing.clear()
 t = time.time()
 gone = until(lambda: panel()[0] is None, 2, 0.01)
@@ -486,6 +638,13 @@ leasing.clear()
 time.sleep(6)
 leasing.set()
 check("lease-alone-shows-again-after-6s", until(lambda: panel()[0] is not None, 1))
+time.sleep(max(0, marked_at + 29 - time.time()))
+kept = count()
+until(lambda: count() == 0, 4)
+check("marks-go-after-30s", kept == 1 and count() == 0 and 29.5 <= time.time() - marked_at <= 32, f"{kept} at 29 s, {count()} after {time.time() - marked_at:.1f} s")
+c.send({"op": "key", "code": 225, "down": True})
+c.send({"op": "key", "code": 225, "down": False})
+at = until(stop_at, 2)
 # A drag cut off by a hide: the mouse-up never reaches the panel, so the helper lifts the finger itself.
 time.sleep(0.6)
 hits.clear()
@@ -500,6 +659,8 @@ c.send({"op": "hide", "tag": "a"})
 t = time.time()
 gone = until(lambda: panel()[0] is None, 1, 0.005)
 check("hide-is-immediate", gone and time.time() - t < 0.15, f"{(time.time() - t) * 1000:.0f} ms")
+r = raw(marks=[BOX])
+check("marks-refused-while-hidden", "does not show this device" in r.get("error", ""), f"{r}")
 edges()
 until(lambda: panel()[0] is not None, 1)
 hcmd("hide")

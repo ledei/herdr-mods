@@ -10,6 +10,7 @@ const HERDR = `
 const env = globalThis.__simTestEnv, none = () => null;
 export const theme = () => ({}), checking = () => false, props = () => ({}), appHome = () => "/nowhere", settings = () => ({ zoom: 1 }), panes = () => [];
 export const layout = () => (env.panel ? { id: "panel", type: "column", children: [{ id: "panel-body", type: "stack", active: "simulator", children: [{ id: "simulator", type: "block", content: { mod: "ios-sim" } }] }] } : { id: "sim", type: "block", content: { mod: "ios-sim" } });
+export const terminals = () => env.terminals ?? [];
 export const run = none, focused = none, notify = none, nextCommand = none, window = none;
 export const exec = async () => ({ code: 0, stdout: "", stderr: "" }), readTextFile = async () => null;
 export const shared = (k) => env.shared[k], setShared = (k, v) => { env.shared[k] = v; env.sets++; };

@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import net from 'node:net';
 import { spawn, execFile } from 'node:child_process';
 import { png } from '../android/emulator.mjs';
 import { emptyOwners, applyOp, trustedAsk, freshAsks, resume, isPaused, setAllow, take, takeBack } from '../../panel/lib/owners.js';
@@ -243,7 +244,7 @@ test('MCP: handshake, tools/list, a screenshot and a tap round trip, then exit w
   const { result: { tools } } = await s.ask('tools/list');
   assert.deepEqual(tools.map((t) => t.name), ['simulator_list', 'simulator_view', 'simulator_boot', 'simulator_shutdown',
     'simulator_screenshot', 'simulator_tap', 'simulator_swipe', 'simulator_type', 'simulator_key', 'simulator_describe',
-    'simulator_open_url', 'simulator_launch']);
+    'simulator_open_url', 'simulator_launch', 'simulator_mark']);
   for (const t of tools) {
     assert.equal(t.inputSchema.type, 'object');
     for (const r of t.inputSchema.required ?? []) assert.ok(t.inputSchema.properties[r], `${t.name} ${r}`);
@@ -340,7 +341,7 @@ test('pause: MCP, call and the command line refuse to act on the paused device, 
     t.after(() => s.child.kill());
     const ask = (name, args) => s.ask('tools/call', { name, arguments: args });
     for (const [name, args] of [['simulator_tap', { x: 1, y: 1 }], ['simulator_swipe', { x1: 1, y1: 1, x2: 2, y2: 2 }], ['simulator_type', { text: 'a' }], ['simulator_key', { name: 'home' }],
-      ['simulator_open_url', { url: 'https://example.com' }], ['simulator_launch', { app: 'a.b' }], ['simulator_boot', {}], ['simulator_shutdown', { force: true }]]) {
+      ['simulator_open_url', { url: 'https://example.com' }], ['simulator_launch', { app: 'a.b' }], ['simulator_mark', { clear: true }], ['simulator_boot', {}], ['simulator_shutdown', { force: true }]]) {
       const r = (await ask(name, { device: 'Test Phone', ...args })).result;
       assert.equal(r.isError, true, name);
       assert.equal(r.content[0].text, isPaused(h.owners, KEY).reason, name);
@@ -589,4 +590,137 @@ test('stuck: Android compares the screen without its status bar', async () => {
   assert.match((await tap()).stderr, STUCK);
   h.read();
   assert.equal(h.owners.paused[KEY2].tried, '3 taps');
+});
+
+// ---- marks: drawn by the panel's overlay, in another process ----
+
+// The overlay: takes the hello, keeps the marks ops it gets, answers each as `answer` says.
+async function overlay(w, t, shown = { platform: 'ios', device: IOS, name: 'Test Phone', at: 1, view: true, marks: true }, answer = (m) => ({ marks: m.marks?.length ?? 0 })) {
+  const got = [], dir = path.join(w.app, 'data/ios-sim');
+  const srv = net.createServer((s) => {
+    let buf = '', authed = false;
+    s.on('error', () => {}).on('data', (b) => {
+      buf += b;
+      for (let i; (i = buf.indexOf('\n')) >= 0;) {
+        const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1);
+        if (m.op === 'hello') { authed = m.token === 'secret'; s.write('{"ev":"ping"}\n'); continue; }
+        if (!authed) return s.destroy();
+        got.push({ ...m, after: acted(w).length });
+        s.write(JSON.stringify({ ev: 'marked', ref: m.ref, ...answer(m) }) + '\n');
+      }
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  t.after(() => srv.close());
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'port'), `${srv.address().port}\nsecret\n`);
+  fs.writeFileSync(path.join(dir, 'shown.json'), JSON.stringify(shown));
+  return got;
+}
+const BOX = { shape: 'box', x: 10, y: 20, width: 30, height: 40 }, ARROW = { shape: 'arrow', x: 1, y: 2, x2: 3, y2: 4, text: 'Here' };
+const markWith = (w, args) => cli(w, ['call', 'simulator_mark', JSON.stringify({ device: IOS, ...args })]).then((r) => JSON.parse(r.stdout));
+
+test('mark: every door draws on the device the panel shows, in screenshot units; Android in device px', async (t) => {
+  const w = as(world(), 't7'), got = await overlay(w, t);
+  header(w);
+  assert.deepEqual(await markWith(w, { marks: [BOX, ARROW] }), { ok: true, data: { ok: true, device: IOS, platform: 'ios', marks: 2 } });
+  const { ref, after, ...op } = got[0];
+  assert.deepEqual(op, { op: 'marks', key: KEY, by: 't7', quests: [], marks: [BOX, ARROW] });
+  assert.equal((await cli(w, ['mark', '--device', IOS, JSON.stringify([BOX])])).stdout, `mark ok: ${IOS}\n`);
+  assert.deepEqual(got[1].marks, [BOX]);
+  assert.equal((await cli(w, ['mark', '--device', IOS, '--clear'])).code, 0);
+  assert.equal(got[2].clear, true);
+  const s = mcp(w);
+  t.after(() => s.child.kill());
+  assert.equal((await s.ask('tools/call', { name: 'simulator_mark', arguments: { device: IOS, marks: [{ shape: 'label', x: 5, y: 6, text: 'a\nb\u001b\u202e c' }] } })).result.isError, undefined);
+  assert.deepEqual(got[3].marks, [{ shape: 'label', x: 5, y: 6, text: 'a b c' }], 'plain text, one line');
+  const droid = await overlay(w, t, { platform: 'android', device: 'android:phone', serial: 'emulator-5560', name: 'phone', at: 1, marks: true });
+  assert.equal((await cli(w, ['mark', '--device', 'phone', JSON.stringify([BOX, ARROW])])).code, 0);
+  assert.deepEqual([droid[0].key, droid[0].marks], [KEY2, [{ shape: 'box', x: 20, y: 40, width: 60, height: 80 }, { shape: 'arrow', x: 2, y: 4, x2: 6, y2: 8, text: 'Here' }]]);
+});
+
+test('mark: a device the panel does not show, or an older panel, is said plainly and nothing is sent', async (t) => {
+  const w = world(), draw = () => markWith(w, { marks: [BOX] });
+  header(w);
+  assert.match((await draw()).error, /The Simulator panel does not show this device now.*Nothing was drawn/);
+  let got = await overlay(w, t, { platform: 'ios', device: IOS2, name: 'Other Phone', at: 1, marks: true });
+  assert.match((await draw()).error, /does not show this device now/);
+  got = await overlay(w, t, { platform: 'ios', device: IOS, name: 'Test Phone', at: 1, view: true });
+  assert.match((await draw()).error, /older build.*Nothing was drawn/);
+  assert.deepEqual(got, []);
+  await overlay(w, t, undefined, () => ({ error: 'the overlay says no' }));
+  assert.equal((await draw()).error, 'the overlay says no');
+  fs.writeFileSync(path.join(w.app, 'data/ios-sim/port'), '1\nsecret\n'); // a helper that was killed
+  assert.match((await draw()).error, /did not answer/);
+});
+
+test('mark: wrong marks are refused with a plain message, before anything is sent', async (t) => {
+  const w = world(), got = await overlay(w, t);
+  header(w);
+  for (const [args, re] of [
+    [{}, /marks .*or clear/], [{ marks: [BOX], clear: true }, /marks .*or clear/], [{ marks: [] }, /marks .*or clear/], [{ marks: 'box' }, /marks .*or clear/],
+    [{ marks: Array(21).fill(BOX) }, /at most 20/],
+    [{ marks: [BOX, { ...BOX, shape: 'star' }] }, /mark 2: shape must be box, circle, arrow or label/],
+    [{ marks: [null] }, /mark 1/],
+    [{ marks: [{ shape: 'box', x: 1, y: 1 }] }, /mark 1: width must be a number/],
+    [{ marks: [{ shape: 'arrow', x: 1, y: 1 }] }, /mark 1: x2 must be a number/],
+    [{ marks: [{ shape: 'label', x: 1, y: 1 }] }, /mark 1: text must be/],
+    [{ marks: [{ ...BOX, text: 'x'.repeat(81) }] }, /mark 1: text is 81 characters; at most 80/],
+    [{ marks: [{ ...BOX, ref: 'e1' }] }, /mark 1: unknown argument ref/],
+  ]) assert.match((await markWith(w, args)).error, re, JSON.stringify(args).slice(0, 80));
+  assert.deepEqual(got, []);
+  assert.equal((await cli(w, ['mark', '--device', IOS, 'not json'])).code, 2);
+  assert.equal((await cli(w, ['mark', '--device', IOS])).code, 2);
+});
+
+test('mark: a paused agent, one taken back from and drives off draw nothing, also when it happens while the device is read; the refusal wakes it', async (t) => {
+  const w = as(world(), 't21'), got = await overlay(w, t), h = header(w), q = path.join(w.app, 'data/herdr-swarm/gate');
+  fs.mkdirSync(q, { recursive: true });
+  fs.writeFileSync(path.join(q, 'members.json'), JSON.stringify({ members: { dev: { name: 'dev', role: 'worker', terminal: 't21' } } }));
+  const driven = take(emptyOwners(), { by: 't21', name: 'dev', quest: 'gate', tabId: 'simulator', kind: 'simulator' }, 1).owners;
+  const back = takeBack(driven, 'simulator', 2).owners;
+  const paused = applyOp(driven, { op: 'pause', key: KEY, why: 'person', at: Date.now(), by: 't21' }, { now: Date.now() }).owners;
+  for (const [owners, re] of [[back, /took this tab back/], [setAllow(driven, 'gate', false), /turned off agent drives/], [paused, PAUSED]]) {
+    h.save(owners);
+    assert.match((await markWith(w, { marks: [BOX] })).error, re);
+    h.save(driven);
+    fs.writeFileSync(path.join(w.root, 'slowlist'), ''); // the devices take 0.7 s to list
+    const r = markWith(w, { marks: [BOX] }), n = w.sim().length;
+    for (const end = Date.now() + 15000; w.sim().length === n && Date.now() < end;) await new Promise((ok) => setTimeout(ok, 20));
+    h.save(owners);
+    assert.match((await r).error, re, 'while listing');
+    fs.rmSync(path.join(w.root, 'slowlist'));
+  }
+  assert.deepEqual(got, []);
+  h.save(driven);
+  await overlay(w, t, undefined, () => { h.save(paused); return { error: 'Nothing was drawn: stopped.' }; });
+  assert.match((await markWith(w, { marks: [BOX] })).error, PAUSED, 'the overlay saw it first: the same words as any action');
+  h.read();
+  assert.equal(h.owners.paused[KEY].held[0].refused, true);
+});
+
+test('mark: an action takes the marks away right before it runs; a refused one does not, and no overlay stops no action', async (t) => {
+  const w = as(world(), 't7'), got = await overlay(w, t), h = header(w);
+  for (const [i, args] of [['tap', '--device', IOS, '1', '1'], ['swipe', '--device', IOS, '1', '1', '2', '2'], ['type', '--device', IOS, 'a'], ['key', '--device', IOS, 'home']].entries()) {
+    assert.equal((await cli(w, args)).code, 0);
+    assert.equal(got.length, i + 1, args[0]);
+    assert.deepEqual([got[i].op, got[i].key, got[i].clear, got[i].after], ['marks', KEY, true, i], args[0]);
+  }
+  await cli(w, ['tap', '--device', 'phone', '1', '1']);
+  assert.equal(got.length, 4, 'another device');
+  h.pause();
+  await cli(w, ['tap', '--device', IOS, '1', '1']);
+  assert.equal(got.length, 4, 'refused');
+  h.go();
+  await cli(w, ['screenshot', '--device', IOS]);
+  fs.writeFileSync(path.join(w.app, 'data/ios-sim/port'), '1\nsecret\n');
+  assert.equal((await cli(w, ['tap', '--device', IOS, '1', '1'])).code, 0);
+});
+
+test('mark: drawing is no try for the stuck rule: it neither counts nor resets', async (t) => {
+  const w = as(world(), 't7');
+  await overlay(w, t); header(w); screen(w, 'same');
+  for (let i = 0; i < 4; i++) assert.equal((await markWith(w, { marks: [BOX] })).ok, true);
+  for (const x of [1, 2]) { assert.equal((await tapAt(w, x)).code, 0); assert.equal((await markWith(w, { marks: [BOX] })).ok, true); }
+  assert.match((await tapAt(w, 3)).stderr, STUCK);
 });

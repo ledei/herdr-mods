@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import net from 'node:net';
 import crypto from 'node:crypto';
 import readline from 'node:readline';
 import { execFile } from 'node:child_process';
@@ -178,6 +179,69 @@ async function pauseCheck(d) {
   }
 }
 
+// ---- marks: what an agent draws over the device in the Simulator panel ----
+
+const SHAPES = ['box', 'circle', 'arrow', 'label'], MARKS_MAX = 20, TEXT_MAX = 80;
+const HIDDEN = 'The Simulator panel does not show this device now (it is closed, or shows something else), so there is nowhere to draw. Nothing was drawn.';
+
+/** The overlay that shows this device now: what it wrote to shown.json, else null. */
+function shownOn(key) {
+  const o = readJson(path.join(stopDir(), 'shown.json'));
+  return o && `simulator:${o.serial ?? o.device}` === key ? o : null;
+}
+
+/** One `marks` line to the overlay (Overlay.swift) and its answer; null when it gives none in time. */
+function overlaySay(msg, ms) {
+  let port, token;
+  try { [port, token] = fs.readFileSync(path.join(stopDir(), 'port'), 'utf8').split('\n'); } catch { return Promise.resolve(null); }
+  return new Promise((resolve) => {
+    const s = net.connect(Number(port), '127.0.0.1'), ref = crypto.randomUUID();
+    const end = (v) => { clearTimeout(timer); s.destroy(); resolve(v); }, timer = setTimeout(end, ms, null);
+    s.on('error', () => end(null)).on('close', () => end(null));
+    s.on('connect', () => s.write([{ op: 'hello', token }, { op: 'marks', ref, ...msg }].map((l) => JSON.stringify(l) + '\n').join('')));
+    readline.createInterface({ input: s }).on('line', (l) => { let m = null; try { m = JSON.parse(l); } catch { return; } if (m.ev === 'marked' && m.ref === ref) end(m); }).on('error', () => {});
+  });
+}
+
+/** The marks as the overlay takes them: checked, their text plain and on one line. */
+function marksOf(a) {
+  if ((a.clear === true) === (a.marks !== undefined) || (a.marks !== undefined && !(Array.isArray(a.marks) && a.marks.length))) throw new Error('give marks (a list with at least one mark) or clear: true');
+  if (a.marks?.length > MARKS_MAX) throw new Error(`at most ${MARKS_MAX} marks on a device. Nothing was drawn.`);
+  return a.marks?.map((m, i) => {
+    try {
+      if (!m || typeof m !== 'object' || Array.isArray(m)) throw new Error('must be an object');
+      if (!SHAPES.includes(m.shape)) throw new Error('shape must be box, circle, arrow or label');
+      const keys = ['x', 'y', ...(m.shape === 'arrow' ? ['x2', 'y2'] : m.shape === 'label' ? [] : ['width', 'height'])];
+      for (const k of Object.keys(m)) if (!['shape', 'text', ...keys].includes(k)) throw new Error(`unknown argument ${k} for ${m.shape}`);
+      const out = { shape: m.shape, ...Object.fromEntries(keys.map((k) => [k, num(m, k)])) };
+      if (m.text === undefined && m.shape !== 'label') return out;
+      const text = str(m, 'text', null, 'non-empty text').replace(/[\u202a-\u202e\u2066-\u2069]/g, '').replace(/[\s\u0000-\u001f\u007f-\u009f]+/g, ' ').trim();
+      if (!text) throw new Error('text must be non-empty text');
+      if ([...text].length > TEXT_MAX) throw new Error(`text is ${[...text].length} characters; at most ${TEXT_MAX}`);
+      return { ...out, text };
+    } catch (e) { throw new Error(`mark ${i + 1}: ${e.message}. Nothing was drawn.`); }
+  });
+}
+
+async function mark(a) {
+  const marks = marksOf(a), d = await resolve(deviceArg(a)), key = `simulator:${d.id}`;
+  const k = d.platform === 'android' && marks ? await dpScale(d.dev) : 1;
+  const quests = (terminal && (await panelRules())?.identify(appHome, terminal)?.quests) || [];
+  const may = async () => { await panelGate(); await pauseCheck(d); };
+  await may(); // listing the devices took a moment
+  const on = shownOn(key);
+  if (!on) throw new Error(HIDDEN);
+  if (!on.marks) throw new Error('The Simulator panel runs an older build that cannot draw marks: close and open the panel again after installing. Nothing was drawn.');
+  const px = marks?.map((m) => Object.fromEntries(Object.entries(m).map(([n, v]) => [n, typeof v === 'number' ? v * k : v])));
+  const r = await overlaySay({ key, by: terminal ?? null, quests, ...(px ? { marks: px } : { clear: true }) }, 5000);
+  if (!r) throw new Error('The Simulator panel did not answer, so the marks may not show. Look with herdr-panel shot.');
+  if (r.error) { await may(); throw new Error(r.error); } // a pause or a Take back it saw first is answered as for any action
+  return { ok: true, device: d.id, platform: d.platform, marks: r.marks };
+}
+
+/** The screen is about to change under the marks, and they cannot follow it: they go first. Never stops the action. */
+const unmark = async (d) => { const key = `simulator:${d.id}`; if (shownOn(key)?.marks) await overlaySay({ key, clear: true }, 1000); };
+
 // ---- devices ----
 
 const runtimeName = (id) => { const i = id.indexOf('-'); return i < 0 ? id : `${id.slice(0, i)} ${id.slice(i + 1).replace(/-/g, '.')}`; };
@@ -303,7 +367,7 @@ const act = async (op, a, fn) => {
   const early = id ? markOf({ platform: 'ios', id }) : null;
   const d = await resolve(a.device);
   if (terminal && d.platform === 'ios' && d.id !== id) keepIn('ids', a.device, d.id);
-  await counted(op, a, d, fn, d.id === id ? early : null);
+  await counted(op, a, d, async (d) => { await unmark(d); return fn(d); }, d.id === id ? early : null);
   return { ok: true, device: d.id, platform: d.platform };
 };
 
@@ -408,6 +472,16 @@ const TOOLS = [
       const app = str(a, 'app', /^\S+$/, 'a bundle id, package name or .app path without spaces');
       return act('launch', a, (d) => (d.platform === 'ios' ? sim(['launch', '--device', d.id, '--', app], { timeout: 120000 }) : emu.launch(d.dev, app)));
     } },
+  { name: 'simulator_mark', op: 'mark', props: { device,
+    marks: { type: 'array', minItems: 1, maxItems: MARKS_MAX, description: 'What to draw, added to what is there.', items: { type: 'object', additionalProperties: false, required: ['shape', 'x', 'y'], properties: {
+      shape: { type: 'string', enum: SHAPES },
+      x: xy('Left edge (box, circle, label) or start (arrow)'), y: xy('Top edge or start'),
+      width: xy('Box and circle: width'), height: xy('Box and circle: height'),
+      x2: xy('Arrow: where its head points, x'), y2: xy('Arrow: where its head points, y'),
+      text: { type: 'string', maxLength: TEXT_MAX, description: 'Plain text, at most 80 characters: what a label says; with another shape, a label beside it (an arrow: at its start).' } } } },
+    clear: { type: 'boolean', description: 'true, without marks: remove all marks on the device.' } }, required: ['device'],
+    desc: `Draw over the device in the user's Simulator panel, to show them something: a box or circle around it, an arrow to it, a label. Only on the device the panel shows (simulator_view). A mark lets every touch through, and goes away after 30 seconds, at the next touch by the user or an action by an agent, and when the device turns: act first, draw last. At most ${MARKS_MAX} on a device. simulator_screenshot does not show marks; \`herdr-panel shot\` does. ${COORDS}`,
+    run: mark },
 ];
 const tool = (name) => TOOLS.find((t) => t.name === name || t.op === name || t.name === `simulator_${name}`);
 
@@ -514,6 +588,10 @@ Errors: one line on stderr, exit 1 (2: usage).
   describe [--device D]                  elements on screen, frames in the same units
   open-url --device D <url>
   launch --device D <bundle id | .app | package>
+  mark --device D '<json list>'          draw over the device in the Simulator panel, for 30 seconds or until the next touch:
+                                         [{"shape":"box|circle","x":..,"y":..,"width":..,"height":..,"text":".."},
+                                         {"shape":"arrow","x":..,"y":..,"x2":..,"y2":..}, {"shape":"label","x":..,"y":..,"text":".."}]
+  mark --device D --clear                remove all marks on it
 
   mcp                                    MCP server over stdio (tools simulator_*)
   call <tool> ['<json>']                 one MCP tool call; prints {ok, data|error}. call --list lists them.
@@ -524,12 +602,13 @@ Register the MCP server with Claude Code:
 `;
 
 async function main(argv) {
-  let json = false, force = false, dev;
+  let json = false, force = false, clear = false, dev;
   const pos = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--json') json = true;
     else if (a === '--force') force = true;
+    else if (a === '--clear' && pos[0] === 'mark') clear = true; // elsewhere it is text
     else if (a === '--device' || a === '--app-home') {
       if (argv[i + 1] === undefined) throw new Usage(`${a} needs a value`);
       if (a === '--device') dev = argv[++i]; else appHome = path.resolve(argv[++i]);
@@ -570,6 +649,11 @@ async function main(argv) {
     describe: () => withDev({}),
     'open-url': () => (want(1, 'open-url --device D <url>'), withDev({ url: pos[0] })),
     launch: () => (want(1, 'launch --device D <app>'), withDev({ app: pos[0] })),
+    mark: () => {
+      if (clear) return withDev({ clear });
+      want(1, "mark --device D '<json list>' | mark --device D --clear");
+      try { return withDev({ marks: JSON.parse(pos[0]) }); } catch { throw new Usage(`marks must be a JSON list, got: ${pos[0]}`); }
+    },
   }[cmd];
   if (!spec) throw new Usage(`unknown command '${cmd}'; see --help`);
   const t = tool(cmd);
