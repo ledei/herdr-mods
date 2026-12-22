@@ -773,6 +773,10 @@ export function createServer({
         coordinatorLastReadSeq: freshMembers.coordinator?.lastReadSeq ?? 0,
       });
       if (!diag || meta.lastAlertSeq >= latestSeq) continue;
+      // Who stopped is said once for each terminal: the coordinator may go on without that agent.
+      const ended = diag.stopped.map((n) => `${n}/${freshMembers.members[n].terminal}`);
+      if (!diag.unaddressedSeqs.length && !Object.keys(diag.unreadMentions).length && ended.every((e) => meta.endedTold?.has(e))) continue;
+      meta.endedTold = new Set([...(meta.endedTold ?? []), ...ended]);
 
       const again = plan?.sideQuests ? 'Ask for the next step (swarm_side_quest with do="next"): it says whom to start again, under the same name.' : 'To go on: commit and merge what is left in its worktree, stop it with swarm_kill, then start it again with swarm_add.';
       const text = `@${boss} [stall] ${diag.reason}${diag.stopped.length ? `. ${again}` : ''}`;

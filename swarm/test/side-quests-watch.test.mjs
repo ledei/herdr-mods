@@ -273,8 +273,14 @@ test('after a restart of the Mac the alert names who stopped and says how to sta
   assert.equal(alerts().length, 1);
   assert.match(alerts()[0], /@build stopped[\s\S]*swarm_kill[\s\S]*swarm_add/);
   assert.doesNotMatch(alerts()[0], /idle|Nudge/);
+  await s.post('coordinator', 'I go on without it', { kind: 'message', to: [] });
   await s.srv.runWatchdogTick();
-  assert.equal(alerts().length, 1);
+  assert.equal(alerts().length, 1, 'said once, not after every new post');
+  await s.call('swarm_kill', { name: 'build', force: true });
+  await s.add('build', { step: '1' });
+  s.end('build', 'exited');
+  await s.srv.runWatchdogTick();
+  assert.equal(alerts().length, 2, 'it was started again and is gone again');
   const q = await timed();
   await q.add('build-1', { step: '1', lane: 'builder' }, 'housec');
   q.end('build-1', 'stopped_by_restart');
