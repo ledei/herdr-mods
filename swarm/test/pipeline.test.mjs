@@ -108,6 +108,7 @@ test('rules: a gated quest gets the new rules when it is created, and no later s
   assert.equal(s.plan().rules, 1);
   const tries = [{}, { plan_file: '' }, { approval: true }, { tasks: { a: 'b' }, failover: [] }, { coordinator_terminal: 't1' }];
   for (const args of tries) { await s.replan(args); assert.equal(s.plan().rules, 1, JSON.stringify(args)); }
+  for (const kind of ['decision', 'switched', ' Decision']) await assert.rejects(s.call('swarm_post', { from: 'coordinator', text: 'x', kind }), /reserved/, kind);
   await assert.rejects(s.replan({ approval: false }), /gated/);
   await assert.rejects(s.replan({ rules: 0 }), /Unknown argument/);
   await s.make('t9').callTool('swarm_plan', { swarm_id: s.id, title: 'Q', coordinator_terminal: 't9' });
@@ -123,6 +124,8 @@ test('rules: a quest made before them stays without, and swarm_plan keeps fields
   await s.replan({ failover: ['claude'] });
   await s.replan({ plan_file: '' });
   assert.equal(path.basename(s.plan().planFile), 'plan.md', 'a cleared plan_file does not come back');
+  for (const kind of ['decision', 'switched']) assert.ok((await s.call('swarm_post', { from: 'coordinator', text: 'x', kind })).seq, `${kind} is posted as before`);
+  for (const kind of ['approved', 'report']) await assert.rejects(s.call('swarm_post', { from: 'coordinator', text: 'x', kind }), /reserved/);
 });
 
 test('rules: a plan file with Windows line endings goes from propose to report, and its sha is that of the file on disk', async () => {
@@ -380,6 +383,10 @@ test('designs: a plan that names an approved design nobody saved is refused, and
   await s.srv.design(s.id, 'add', ['--canvas', canvas, '--board', 'Guild House']);
   assert.equal(await s.failures(section('- `Guild House.dc.html`: the hall')), '');
   assert.match(await s.failures(section('- `Guild House.dc.html` and `MyGuild House.dc.html`')), /MyGuild House\.dc\.html/);
+  for (const title of ['Approved design', 'Designs', 'designs:', 'Approved designs (two)']) {
+    assert.match(await s.failures(section('- `Never.dc.html`').replace('## Approved designs', `## ${title}`)), /Never\.dc\.html.*never saved/, title);
+  }
+  assert.equal(await s.failures(section('- `Never.dc.html`').replace('## Approved designs', '## Designs we turned down')), '');
   const t = Date.now();
   await s.failures(section('.dc.html '.repeat(20000)));
   assert.ok(Date.now() - t < 5000, 'a long section is not slow');
@@ -475,6 +482,13 @@ test('agents: when the effort cannot be set the agent is stopped, the board says
   await s.add('core-dev', { effort: 'medium', reason: 'high is not offered' });
   assert.match(s.posts().find((p) => p.decision).decision.what, /@core-dev.*claude opus medium.*claude opus high/);
   assert.equal(s.members()['core-dev'].effort, 'medium');
+
+  const chat = { levels: ['low'] };
+  const again = await setup({ chat }).approve();
+  await assert.rejects(again.add('core-dev'), /offers/);
+  chat.levels = undefined;
+  await again.add('core-dev');
+  assert.deepEqual(again.plan().agentFailures, {}, 'a good start as planned: the old failure is no reason to depart any more');
 });
 
 test('agents: a switch keeps the effort or says that it could not, and the report lists it', async () => {
@@ -1105,6 +1119,16 @@ test('results: newer work on another branch is named, and the report asks which 
   assert.match(await report({ commit: c }), /^## Needs you\n[^#]*Not in the final commit: newer changes in this quest's files on branch feat/);
   await s.post('check', `VERIFIED ${newer} step 1`);
   await report({ commit: 'feat' });
+});
+
+test('panel: who said done before the newest 120 posts comes with the 20 latest posts of each member, not thousands', async () => {
+  const s = await setup().start();
+  await s.check('rd');
+  const board = path.join(s.appHome, 'data', 'herdr-swarm', s.id, 'board.jsonl');
+  const post = (i, text) => `${JSON.stringify({ seq: i, ts: i, from: 'rd', to: [], text, channel: 'general', kind: 'message' })}\n`;
+  fs.appendFileSync(board, Array.from({ length: 4000 }, (_, i) => post(i + 10, `part ${i} done`)).join('') + Array.from({ length: 130 }, (_, i) => post(i + 4010, 'x')).join(''));
+  const { earlierDone } = (await s.srv.runStudioSnapshot({ swarm_id: s.id })).selected;
+  assert.deepEqual(earlierDone.map((p) => p.text), Array.from({ length: 20 }, (_, i) => `part ${3980 + i} done`));
 });
 
 // ---- The skill ----

@@ -35,6 +35,7 @@ import {
   nativeAgyConversation,
   readPlan,
   readPosts,
+  SWARM_ID_RE,
   resolveSwitchTargets,
   stripAt,
   swarmDir,
@@ -57,7 +58,8 @@ const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 // The person's posts are from "user" (as on native boards); agents may not use these senders or kinds.
 const PERSON = 'user';
 const RESERVED_SENDERS = new Set([PERSON, 'person', 'you', 'council']);
-const RESERVED_KINDS = new Set(['approved', 'report', 'decision', 'switched']);
+const RESERVED_KINDS = new Set(['approved', 'report']);
+const RULES_KINDS = new Set(['decision', 'switched']); // only on a quest with these rules: an older one goes on as it did
 // Before approval only read-only roles may start.
 const READ_ROLES = new Set(['researcher', 'reviewer', 'verifier']);
 const sha256 = (text) => createHash('sha256').update(String(text)).digest('hex');
@@ -1261,6 +1263,8 @@ export function createServer({
     }
 
     if (decision) postDecision(swarmId, { kind: 'made', ...decision, undo: `swarm_kill ${name}` });
+    // It starts as planned after all, so an earlier failure is no reason any more to start it in another way.
+    else if (start?.planned && plan.agentFailures?.[start.planned]) updatePlan(appHome, swarmId, (p) => { delete p.agentFailures?.[start.planned]; });
     const logPath = path.join(paths.logsDir, `${name}.log`);
     const briefEnvelope = buildWorkerBrief({
       swarmId,
@@ -1405,7 +1409,7 @@ export function createServer({
     const from = stripAt(args.from).toLowerCase();
     if (RESERVED_SENDERS.has(from)) throw new Error(`from "${from}" is reserved: the person posts from the Quest panel and the Council only on approval, never through swarm_post.`);
     const kind = String(args.kind ?? '').trim().toLowerCase(); // " Report" is the kind "report": check and store one spelling
-    if (RESERVED_KINDS.has(kind)) throw new Error(`kind "${kind}" is reserved for the Council's approval, swarm_report, swarm_decide and swarm_switch.`);
+    if (RESERVED_KINDS.has(kind) || (RULES_KINDS.has(kind) && SWARM_ID_RE.test(args.swarm_id) && newRules(readPlan(appHome, args.swarm_id)))) throw new Error(`kind "${kind}" is reserved for the Council's approval, swarm_report, swarm_decide and swarm_switch.`);
     return runSwarmPost({ ...args, kind: kind || undefined });
   }
 
@@ -2636,7 +2640,7 @@ export function createServer({
       const post = { from: p.from, kind: p.kind, text };
       const before = said.get(p.from) ?? [];
       if (p.kind === 'done') said.set(p.from, [post]);
-      else if (before[0]?.kind !== 'done' && /\b(done|finished|VERIFIED)\b/i.test(text)) said.set(p.from, [...before, post]);
+      else if (before[0]?.kind !== 'done' && /\b(done|finished|VERIFIED)\b/i.test(text)) said.set(p.from, [...before, post].slice(-20));
     }
     return [...said.values()].flat();
   }

@@ -41,7 +41,8 @@ export function keepFinishLine(plan, text) {
 }
 
 function designFailures(text, { questId, designs = [] }) {
-  const body = section(text, 'Approved designs');
+  // "Approved design" and "Designs" are the same section, written another way.
+  const body = section(text.replace(/^(#{1,6})[ \t]+designs:?[ \t]*$/gim, '$1 Approved designs'), 'Approved design');
   if (!body || /^[\s*_-]*none\b.{0,40}$/i.test(body)) return [];
   const save = `herdr-swarm design ${questId} add --canvas <folder> --board <name>`;
   const lower = body.toLowerCase();
