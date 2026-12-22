@@ -127,6 +127,7 @@ export function createPauses({ appHome, shellAlive }) {
     if (method !== 'POST' || !touches(p, b, shellAlive(id))) return undefined;
     const why = refusal(L, id, terminal);
     if (why) refuse(why);
+    const began = stops.get(id); // a later one, over again by the next step, still ends this call
     if (terminal) {
       if (!acted.has(id)) acted.set(id, new Map());
       const m = acted.get(id);
@@ -135,7 +136,7 @@ export function createPauses({ appHome, shellAlive }) {
       L.pauseGate(appHome, pauseKey(id), { terminal }); // files "used"
     }
     return (ran, all, steps) => {
-      const stopped = refusal(L, id, terminal);
+      const stopped = refusal(L, id, terminal) ?? (stops.get(id) === began ? null : OVER);
       if (stopped) refuse(stopped.replace('Nothing was done.', ran < all ? `${ran} of ${all} steps ran, the rest did not.` : 'The steps ran, the screenshot was not taken.'), { steps });
     };
   }

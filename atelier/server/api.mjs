@@ -212,7 +212,8 @@ export function createApi({ registry, token, origins }) {
   // Agents wait while the person has stepped in. The shell marks its requests (shell/api.js): the person's own go through.
   async function gate(req, url) {
     if (!url.pathname.startsWith('/__agent/') || req.headers['x-atelier-shell']) return;
-    const b = req.method === 'POST' ? await readJson(req) : {}, ref = b.canvas ?? url.searchParams.get('canvas');
+    const b = req.method === 'POST' ? await readJson(req) : {}, ref = req.method === 'POST' ? b.canvas : url.searchParams.get('canvas'); // as the routes read it
+    if (url.pathname === '/__agent/cmd' && b.op === 'play' && b.args?.steps?.length > 1) fail(400, 'one step at a time here; /__agent/play takes a list');
     // A command that names no canvas goes to every open one.
     const ids = ref ? [registry.get(ref)?.id] : url.pathname === '/__agent/cmd' ? shells().map((k) => k.canvas) : [];
     for (const id of new Set(ids.filter(Boolean))) req.step = await pauses.gate(id, req.headers['x-herdr-terminal'] || null, req.method, url.pathname, b);

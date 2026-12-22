@@ -162,6 +162,20 @@ test("Continue during a play does not let its old steps go on", async (t) => {
   assert.match(r.error, /The pause on this canvas is over.*1 of 5 steps ran/);
 });
 
+test("no way around the check between steps, or past the canvas the request acts on", async (t) => {
+  const A = await setup(t), a = await A.open("a"), b = await A.open("b"), shell = await A.shell(a.id);
+  const many = await A.agent("cmd", { canvas: a.id, op: "play", args: { board: "Main.dc.html", steps: FIVE } });
+  assert.deepEqual([many.status, shell.ops], [400, []], "several steps in one command would run on");
+  // A tool server from before the pause names no terminal: its play still ends with a pause that came and went.
+  await A.agent("board", move(a.id, 1));
+  shell.on = async (op) => { if (op === "wait") { await A.stepIn(a.id); A.panel.read(); A.panel.press(a.key); } };
+  assert.match((await A.agent("play", { canvas: a.id, board: "Main.dc.html", steps: FIVE }, null)).error, /is over.*1 of 5 steps ran/);
+  shell.on = () => {};
+  await A.agent("board", move(a.id, 1), "t9");
+  await A.stepIn(a.id);
+  assert.equal((await A.agent(`cmd?canvas=${b.id}`, { op: "play", args: { board: "Main.dc.html", steps: FIVE.slice(0, 1) } })).status, 423);
+});
+
 test("with no agent using the canvas, a click pauses nothing and files nothing", async (t) => {
   const A = await setup(t), a = await A.open("a"), b = await A.open("b"), c = await A.open("c");
   await A.look(`canvas?canvas=${a.id}`); // reading is no use
