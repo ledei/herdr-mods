@@ -85,6 +85,9 @@ async function untilUnchanged(once, refusal) {
   }
   throw new Error(refusal);
 }
+const TELL_AGAIN_MS = 30 * 60_000;
+const MOST_TOLD = 2; // times somebody hears one and the same thing
+const QUIET_MS = 3 * 60_000; // so long an agent rests before it counts as silent
 const WATCH_MS = 10 * 60_000; // so long nobody has looked after a quest with side quests: another coordinator's process does
 const AT_REST = new Set(['done', 'blocked', 'review']); // after a post of these kinds an agent waits
 const RULES_KINDS = new Set(['decision', 'switched']); // only on a quest with these rules: an older one goes on as it did
@@ -765,31 +768,33 @@ export function createServer({
         posts,
         coordinatorLastReadSeq: freshMembers.coordinator?.lastReadSeq ?? 0,
       });
-      if (!diag || meta.lastAlertSeq >= latestSeq) continue;
-      // Who stopped is said once for each terminal: the coordinator may go on without that agent.
-      const ended = diag.stopped.map((n) => `${n}/${freshMembers.members[n].terminal}`);
-      if (!diag.unaddressedSeqs.length && !Object.keys(diag.unreadMentions).length && ended.every((e) => meta.endedTold?.has(e))) continue;
-      meta.endedTold = new Set([...(meta.endedTold ?? []), ...ended]);
-
-      const again = plan?.sideQuests ? 'Ask for the next step (swarm_side_quest with do="next"): it says whom to start again, under the same name.' : 'To go on: commit and merge what is left in its worktree, stop it with swarm_kill, then start it again with swarm_add.';
-      const text = `@${boss} [stall] ${diag.reason}${diag.stopped.length ? `. ${again}` : ''}`;
-      const entry = appendPost(appHome, swarmId, {
-        ts: now(),
-        from: 'watchdog',
-        to: [boss],
-        text,
-        channel: 'system',
-        kind: 'stall',
-      });
-      meta.lastAlertSeq = entry.seq;
-      questLog.log('status', { swarmId, why: 'stall', reason: diag.reason });
+      if (!diag) continue;
       const coordRes = boss === 'coordinator' ? await resolveCoordinatorTerminal(swarmId, { membersData: freshMembers, terminals }) : freshMembers.members[boss];
       const coordTerm = coordRes.terminal;
+      // Each thing is said once, whatever is posted after it and whichever process looks; once more only when it did not arrive.
+      const own = new Set(posts.filter((p) => p.from === 'watchdog').map((p) => p.seq));
+      const items = [
+        ...diag.stopped.map((n) => `ended ${n} ${freshMembers.members[n].terminal}`),
+        ...diag.unaddressedSeqs.filter((seq) => !own.has(seq)).map((seq) => `post ${seq}`),
+        ...Object.entries(diag.unreadMentions).flatMap(([n, seqs]) => seqs.filter((seq) => !own.has(seq)).map((seq) => `unread ${n} ${seq}`)),
+      ];
+      const entry = withSwarmLock(appHome, swarmId, () => {
+        const before = readRun(appHome, swarmId).told.stall;
+        const fresh = before?.by !== coordTerm || items.some((i) => !before.items.includes(i));
+        if (!items.length || (fresh ? meta.lastAlertSeq >= latestSeq : before.arrived || before.n >= MOST_TOLD || now() - before.at < TELL_AGAIN_MS)) return null;
+        updateRun(appHome, swarmId, (r) => { r.told.stall = { by: coordTerm, items, at: now(), n: fresh ? 1 : before.n + 1, arrived: false }; });
+        const again = plan?.sideQuests ? 'Ask for the next step (swarm_side_quest with do="next"): it says whom to start again, under the same name.' : 'To go on: commit and merge what is left in its worktree, stop it with swarm_kill, then start it again with swarm_add.';
+        return appendPost(appHome, swarmId, { ts: now(), from: 'watchdog', to: [boss], text: `@${boss} [stall] ${diag.reason}${diag.stopped.length ? `. ${again}` : ''}`, channel: 'system', kind: 'stall' });
+      });
+      if (!entry) continue;
+      meta.lastAlertSeq = entry.seq;
+      questLog.log('status', { swarmId, why: 'stall', reason: diag.reason });
       let delivered = false;
       if (coordTerm) {
-        const envelope = `<swarm id="${swarmId}" seq="#${entry.seq}" from="@watchdog" kind="stall">\n${text}\n</swarm>`;
+        const envelope = `<swarm id="${swarmId}" seq="#${entry.seq}" from="@watchdog" kind="stall">\n${entry.text}\n</swarm>`;
         const r = await exec('hc', ['send', coordTerm, envelope], { timeout: 10000, allowFail: true });
         delivered = r.code === 0;
+        if (delivered) updateRun(appHome, swarmId, (r) => { if (r.told.stall) r.told.stall.arrived = true; });
       }
       alerts.push({ swarmId, seq: entry.seq, delivered, ...(coordRes.unresolved ? { unresolved: coordRes.reason } : {}), ...diag });
     }
@@ -1769,6 +1774,8 @@ export function createServer({
       }
     }
 
+    // Whether somebody has heard an agent's question, for tellOfQuiet.
+    if (delivered.length && membersData.members?.[from] && readPlan(appHome, swarmId)?.sideQuests) updateRun(appHome, swarmId, (r) => { r.told[`heard/${from}`] = { seq: entry.seq }; });
     return { delivered, skipped };
   }
 
@@ -3553,38 +3560,58 @@ export function createServer({
     ...Object.entries(readRun(appHome, id).starting).filter(([, s]) => isFresh(s.at)).map(([name]) => name),
   ];
 
-  const TELL_AGAIN_MS = 30 * 60_000;
-  const QUIET_MS = 3 * 60_000;
-  /** Tells the coordinator of its side quest about an agent that rests but never said how its step ended: its turn is over, and it will not go on by itself. */
+  /**
+   * Who hears it now, for one and the same reason: `lead` at most twice, half an hour apart, then the orchestrator once,
+   * then nobody. `lead` and `top` are the terminals they can be reached at, or null. Null when nobody does now.
+   */
+  function whoHears({ at, n, up }, { lead, top }) {
+    if (at !== null && now() - at < TELL_AGAIN_MS) return null;
+    if (lead && n < MOST_TOLD && !up) return 'lead';
+    return top && !up ? 'top' : null;
+  }
+
+  /** Tells about an agent that rests but never said how its step ended, because it will not go on by itself, and about one whose question reached nobody. */
   async function tellOfQuiet(id, terminals) {
     if (!terminals.length) return;
     const live = liveMapFrom(terminals);
+    const at = (rec) => (rec && rec.status !== 'killed' && isLiveTerm(live[rec.terminal]) ? rec.terminal : null);
     const says = withSwarmLock(appHome, id, () => {
       const lists = readLists(appHome, id);
       const { coordinator, members } = readMembers(appHome, id);
       const run = readRun(appHome, id);
+      const all = readPosts(appHome, id);
       const quiet = {};
       const posts = [];
       for (const a of agentsNow(id, terminals)) {
         const m = members[a.name];
         const t = m && live[m.terminal];
-        if (!a.busy || !isLiveTerm(t) || ['working', 'starting', 'blocked'].includes(t.status) || sq.pausedBy(run.pause, a.quest)) continue;
-        const key = `quiet/${a.name}`;
-        const before = run.told[key]?.brief === (m.briefSeq ?? null) ? run.told[key] : { brief: m.briefSeq ?? null, since: now(), at: null };
-        quiet[key] = before;
-        if (now() - before.since < QUIET_MS || (before.at !== null && now() - before.at < TELL_AGAIN_MS)) continue;
-        const own = lists.quests.find((q) => q.id === a.quest)?.coordinator;
-        const boss = own && members[own]?.status !== 'killed' && isLiveTerm(live[members[own]?.terminal]) ? own : 'coordinator';
-        if (boss === 'coordinator' && !isLiveTerm(live[coordinator?.terminal])) continue;
-        quiet[key] = { ...before, at: now() };
+        if (!a.busy || !isLiveTerm(t)) continue;
+        const last = all.findLast((p) => p.from === a.name && p.seq > (m.briefSeq ?? 0));
+        // It waits for somebody until they have written to it.
+        const asks = Boolean(last) && (['blocked', 'review'].includes(last.kind) || (last.kind === 'message' && /\?(?![\w=&/])/.test(last.text))) && !all.some((p) => p.seq > last.seq && p.from !== 'watchdog' && p.to.includes(a.name));
+        const lead = at(members[lists.quests.find((q) => q.id === a.quest)?.coordinator]);
+        const top = at(coordinator);
+        // The same silence until it writes, is answered, has a new brief or terminal, or somebody else coordinates it. Short work ends none.
+        const key = [m.terminal, m.briefSeq, last?.seq, asks, lead].join(' ');
+        const saved = run.told[`quiet/${a.name}`];
+        const before = saved?.key === key ? saved : { key, since: null, at: null, n: 0, up: false };
+        const rests = !['working', 'starting', 'blocked'].includes(t.status) && !sq.pausedBy(run.pause, a.quest);
+        const now2 = quiet[`quiet/${a.name}`] = { ...before, since: rests ? before.since ?? now() : null };
+        if (!rests || now() - now2.since < QUIET_MS || (asks && (before.arrived || run.told[`heard/${a.name}`]?.seq === last.seq))) continue;
+        const who = whoHears(before, { lead, top });
+        if (!who) continue;
+        Object.assign(now2, { at: now() }, who === 'lead' ? { n: before.n + 1 } : { up: true });
+        const boss = who === 'lead' ? lists.quests.find((q) => q.id === a.quest).coordinator : 'coordinator';
         const step = sq.workOf(lists, a.name)?.task ?? m.step;
-        posts.push([key, appendPost(appHome, id, { ts: now(), from: 'watchdog', to: [boss], text: `@${boss} @${a.name} rests without having posted a result${step ? ` for step ${step}` : ''}. Read its chat (hc read ${m.terminal}), then tell it to go on, or stop it and start another.`, channel: 'system', kind: 'message' })]);
+        const text = asks ? `@${a.name} waits for an answer. In #${last.seq} it wrote: "${last.text.slice(0, 300)}${last.text.length > 300 ? '…' : ''}" Answer it on the board.`
+          : `@${a.name} rests without having posted a result${step ? ` for step ${step}` : ''}${who === 'top' && before.n ? `, and @${lists.quests.find((q) => q.id === a.quest).coordinator} did not get it going` : ''}. Read its chat (hc read ${m.terminal}), then tell it to go on, or stop it and start another.`;
+        posts.push([a.name, appendPost(appHome, id, { ts: now(), from: 'watchdog', to: [boss], text: `@${boss} ${text}`, channel: 'system', kind: 'message' })]);
       }
-      const old = Object.fromEntries(Object.entries(run.told).filter(([key]) => key.startsWith('quiet/')));
-      if (JSON.stringify(old) !== JSON.stringify(quiet)) updateRun(appHome, id, (r) => { r.told = { ...Object.fromEntries(Object.entries(r.told).filter(([key]) => !key.startsWith('quiet/'))), ...quiet }; });
+      const others = (told) => Object.fromEntries(Object.entries(told).filter(([key]) => !key.startsWith('quiet/')));
+      if (JSON.stringify({ ...others(run.told), ...quiet }) !== JSON.stringify(run.told)) updateRun(appHome, id, (r) => { r.told = { ...others(r.told), ...quiet }; });
       return posts;
     });
-    for (const [key, entry] of says) if (!(await deliver(id, readMembers(appHome, id), entry)).delivered.length) updateRun(appHome, id, (r) => { if (r.told[key]) r.told[key].at = null; });
+    for (const [name, entry] of says) if ((await deliver(id, readMembers(appHome, id), entry)).delivered.length) updateRun(appHome, id, (r) => { if (r.told[`quiet/${name}`]) r.told[`quiet/${name}`].arrived = true; });
   }
 
   /**
@@ -3620,14 +3647,27 @@ export function createServer({
         const step = await nextFor(id, who, { terminals, free });
         const others = who !== null && step.quest && step.quest !== who && awake(coordinator); // the orchestrator does that one
         const wakes = !others && !['wait', 'rest', 'nothing', 'stopped'].includes(step.do);
-        const key = [step.do, step.quest, step.task, step.lane].filter(Boolean).join('/');
+        if (!wakes) {
+          // When this wait is over (memory, quota), it hears so at once; the count goes on.
+          if (readRun(appHome, id).told[name]?.at) updateRun(appHome, id, (r) => { if (r.told[name]) r.told[name].at = null; });
+          continue;
+        }
         const say = withSwarmLock(appHome, id, () => {
-          const before = readRun(appHome, id).told[name];
-          if (before?.key === key && (!wakes || now() - before.at < TELL_AGAIN_MS)) return null;
-          updateRun(appHome, id, (r) => { r.told[name] = { key, at: now() }; });
-          return wakes && !told.includes(name) ? appendPost(appHome, id, { ts: now(), from: 'watchdog', to: [name], text: `@${name} Your next step: ${step.text}`, channel: 'system', kind: 'message' }) : null;
+          // The same step until its side quest changes (a post that counts, a start, an agent that is gone) or it has another terminal.
+          const lists = readLists(appHome, id);
+          const about = who === null ? lists : [lists.quests.find((q) => q.id === who), lists.tasks.filter((t) => t.quest === who), lists.cases.filter((c) => c.quest === who)];
+          const key = [step.do, step.quest, step.task, step.lane, rec.terminal, sha256(JSON.stringify(about)).slice(0, 12)].filter(Boolean).join(' ');
+          const saved = readRun(appHome, id).told[name];
+          const before = saved?.key === key ? saved : { key, at: null, n: 0, up: false };
+          const awakeNow = told.includes(name);
+          const hears = awakeNow ? null : whoHears(before, { lead: rec.terminal, top: who !== null && awake(coordinator) ? coordinator.terminal : null });
+          if (!awakeNow && !hears) return null;
+          updateRun(appHome, id, (r) => { r.told[name] = { ...before, at: now(), ...(hears === 'lead' ? { n: before.n + 1 } : hears ? { up: true } : {}) }; });
+          if (!hears) return null;
+          const [to, text] = hears === 'lead' ? [name, `Your next step: ${step.text}`] : ['coordinator', `@${name} was told twice and has not taken its next step: ${step.text}\nRead its chat (hc read ${rec.terminal}), then tell it to go on, or stop it and start it again under the same name.`];
+          return appendPost(appHome, id, { ts: now(), from: 'watchdog', to: [to], text: `@${to} ${text}`, channel: 'system', kind: 'message' });
         });
-        if (say && !(await deliver(id, readMembers(appHome, id), say)).delivered.length) updateRun(appHome, id, (r) => { delete r.told[name]; });
+        if (say) await deliver(id, readMembers(appHome, id), say);
       }
       await tellOfQuiet(id, terminals);
     } catch (e) { questLog.log('status', { swarmId: id, why: 'side quests', error: e.message }); }
