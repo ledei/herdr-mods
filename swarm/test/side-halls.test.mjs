@@ -540,7 +540,7 @@ const MOCKS = {
     export const Button = { new: (id) => globalThis.__el("button").id(id) }; export const Popover = { new: (id) => globalThis.__el("popover").id(id) };
     export const InputState = { new: () => ({ value: () => "", set_value() {}, on() {} }) }; export const Input = { new: x("input") };`,
   herdr: `const no = () => {}; export const appHome = () => "/h"; export const home = () => "/h"; export const window = () => ({ visible: true }); export const settings = () => ({ zoom: 1 });
-    export const checking = () => false; export const closeOverlay = no; export const exec = async (cmd, args) => { globalThis.__ran.push(args); return globalThis.__answer; };
+    export const checking = () => false; export const closeOverlay = no; export const exec = async (cmd, args) => { if (globalThis.__exec) return globalThis.__exec(cmd, args); globalThis.__ran.push(args); return globalThis.__answer; };
     export const focused = () => ({ terminal: "t1" }); export const agents = () => []; export const nextCommand = () => globalThis.__command?.() ?? new Promise(no);
     export const notify = (n) => { globalThis.__toasts.push(n); }; export const openOverlay = no; export const run = no; export const readTextFile = async () => null; export const writeTextFile = async (f, t) => { (globalThis.__wrote ||= []).push([f, t]); };
     export const shared = (k) => globalThis.__shared[k] ?? null; export const setShared = (k, v) => { globalThis.__shared[k] = v; return null; };
@@ -1740,4 +1740,234 @@ test("a board watch that fails at once is not counted as listening", () => panel
     await ran.catch(() => {});
     assert.equal(p.view.watchLive, false, "so the refresh starts it again");
   } finally { delete globalThis.__watch; }
+}));
+
+// Post 294: "Yes, stop it" sent force and threw work away without a word. The panel's own stop, against a real engine
+// (ENGINE=<checkout> picks which) and real git.
+async function stopQuest() {
+  const fs = await import("node:fs"), os = await import("node:os"), path = await import("node:path");
+  const { execFileSync } = await import("node:child_process");
+  const engine = process.env.ENGINE ?? new URL("../..", import.meta.url).pathname;
+  const { createServer } = await import(path.join(engine, "swarm/bin/herdr-swarm.mjs"));
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "swarm-stop-"))), repo = path.join(tmp, "repo");
+  const git = (cwd, ...args) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const run = (file, args) => {
+    try { return { code: 0, stdout: execFileSync(file, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }), stderr: "" }; } catch (e) { return { code: e.status ?? 1, stdout: e.stdout ?? "", stderr: e.stderr ?? String(e) }; }
+  };
+  fs.mkdirSync(repo);
+  git(repo, "init", "-q", "-b", "main");
+  git(repo, "config", "user.email", "t@t");
+  git(repo, "config", "user.name", "t");
+  fs.writeFileSync(path.join(repo, "a.txt"), "one\n");
+  git(repo, "add", "a.txt");
+  git(repo, "commit", "-qm", "start");
+  let n = 10, q = null;
+  const live = new Map();
+  const exec = async (file, args) => {
+    if (file === "git") return q?.engineGit === "silent" ? { code: 128, stdout: "", stderr: "fatal: git does not answer" } : run(file, args);
+    if (file === "which") return { code: 0, stdout: `/bin/${args[0]}\n`, stderr: "" };
+    if (file === "memory_pressure") return { code: 0, stdout: "System-wide memory free percentage: 65%\n", stderr: "" };
+    if (file === "hc" && args[0] === "run") { const a = `t${++n}`; live.set(a, { address: a, state: "live", status: "idle", labels: { "herdr-chat.chat": `c-${a}` } }); return { code: 0, stdout: JSON.stringify({ address: a }), stderr: "" }; }
+    if (file === "hc" && args[0] === "get") { const t = live.get(args[1]); return t ? { code: 0, stdout: JSON.stringify(t), stderr: "" } : { code: 1, stdout: "", stderr: "" }; }
+    if (file === "hc" && args[0] === "ls") return { code: 0, stdout: JSON.stringify({ terminals: [...live.values()] }), stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const srv = createServer({ appHome: path.join(tmp, "app"), exec, platform: "darwin", watchdogMs: 0, earlyPassMs: [], env: { ...process.env, HC_TERMINAL_ID: "t1", HERDR_SWARM_NO_PANEL: "1" } });
+  const { swarmId } = await srv.callTool("swarm_plan", { title: "Q", cwd: repo, coordinator_terminal: "t1", approval: false });
+  for (const [name, workspace] of [["dirty", "worktree"], ["ahead", "worktree"], ["both", "worktree"], ["merged", "worktree"], ["clean", "worktree"], ["reader", "reviewer"]]) await srv.callTool("swarm_add", { swarm_id: swarmId, name, provider: "claude", workspace, allow: ["x"], brief: "do", task: "do" });
+  const members = async () => (await srv.runStudioSnapshot({ swarm_id: swarmId })).selected.members;
+  const at = await members();
+  q = { fs, path, git, repo, swarmId, at, members, sent: [], engineGit: null, broken: false };
+  q.answer = async (cmd, args) => {
+    if (args[0] === "studio") return { code: 0, stdout: JSON.stringify(await srv.runStudioSnapshot({ swarm_id: swarmId })), stderr: "" };
+    if (args[0] !== "call" || args[1] !== "swarm_kill") return { code: 0, stdout: '{"ok":true,"data":{}}', stderr: "" };
+    const payload = JSON.parse(args[2]);
+    q.sent.push(payload);
+    if (q.broken) return { code: 1, stdout: "Segmentation fault", stderr: "" };
+    try { return { code: 0, stdout: JSON.stringify({ ok: true, data: await srv.callTool(args[1], payload) }), stderr: "" }; } catch (e) { return { code: 1, stdout: JSON.stringify({ ok: false, error: e.message }), stderr: "" }; }
+  };
+  q.commit = (name, file, subject) => { const wt = q.at[name].worktreePath; fs.writeFileSync(path.join(wt, file), `${subject}\n`); git(wt, "add", file); git(wt, "commit", "-qm", subject); };
+  q.gone = async (name) => (await members())[name].status === "killed";
+  q.forced = () => q.sent.filter((s) => s.force).map((s) => s.name);
+  q.done = () => fs.rmSync(tmp, { recursive: true, force: true });
+  return q;
+}
+
+// The Actions menu as drawn. A press gets its own cx that dies with the handler, and each task a fresh one, as in Herdr.
+function stopMenu(view, swarmId, drawn = null) {
+  const jobs = [];
+  const task = () => ({ notify() {}, spawn: (f) => jobs.push(f) });
+  const inside = (node) => [...node.children, ...node.calls.flatMap((c) => c.slice(1))];
+  const find = (x, hit) => (x?.__node ? (hit(x.__node) ? x.__node : inside(x.__node).reduce((found, c) => found ?? find(c, hit), null)) : null);
+  const said = (x, out = []) => { if (typeof x === "string") out.push(x); else if (x?.__node) inside(x.__node).forEach((c) => said(c, out)); return out; };
+  const colors = new Proxy({}, { get: () => "#000000" });
+  const draw = (name = view.filter) => drawn ? drawn() : view.renderFilterBar({ swarmId, swarms: [], availableProviders: [], members: [], allNodes: [], workers: [], posts: [], progress: { steps: [], doneCount: 0, totalCount: 0 },
+    focused: { name, displayName: `@${name}`, canKill: true, canSwitch: false, status: "idle", statusColor: "#000", providerMeta: { id: "claude", label: "Claude", color: "#000" }, provider: "claude" } }, colors);
+  const settle = async () => { while (jobs.length) await jobs.shift()(task()); };
+  const has = (id) => Boolean(find(draw(), (n) => n.id === id));
+  const click = (id) => {
+    const node = find(draw(), (n) => n.id === id);
+    assert.ok(node, `no ${id}: ${said(draw()).join(" | ")}`);
+    let dead = false;
+    const use = (f) => (...a) => { assert.equal(dead, false, "the press's cx was kept and used later"); return f(...a); };
+    const cx = task();
+    node.handlers.click({}, { notify: use(cx.notify), spawn: use(cx.spawn) });
+    dead = true;
+  };
+  const press = async (id) => { click(id); await settle(); };
+  // The menu opens and closes by its own handler; the quest picker is a popover too.
+  const toggle = (shown) => find(draw(), (n) => n.id === "actions-popover").calls.find((c) => c[0] === "on_open_change")[1](shown, task());
+  const open = async (name) => { view.filter = name; toggle(true); };
+  const close = () => toggle(false);
+  const stop = async (name) => { await open(name); close(); await open(name); await press("act-kill"); await press("act-kill-confirm"); };
+  return { has, click, press, settle, open, close, stop, words: () => said(draw()).join(" | ") };
+}
+
+test("Stop agent never throws work away without saying so, and only the second choice forces", () => panel(async (make) => {
+  const q = await stopQuest();
+  globalThis.__exec = q.answer;
+  try {
+    const { view } = make(), menu = stopMenu(view, q.swarmId);
+    view.refresh = () => { view.snapshot = { selected: { swarmId: q.swarmId, members: q.at } }; };
+    view.refresh();
+    assert.ok(q.at.dirty.worktreePath, "a builder has a worktree");
+    assert.equal(q.at.reader.worktreePath ?? null, null, "a reader has none");
+
+    // Nothing to lose: stopped as before, with no second question.
+    q.commit("merged", "m.txt", "merged work");
+    q.git(q.repo, "merge", "-q", "--no-ff", "-m", "take it", q.at.merged.branch);
+    for (const name of ["clean", "reader", "merged"]) {
+      await menu.stop(name);
+      assert.equal(await q.gone(name), true, `${name} is stopped: ${menu.words()}`);
+      assert.equal(view.actionsMenuOpen, false, `${name}: the menu closes`);
+    }
+    assert.deepEqual(q.forced(), []);
+
+    // What the person is told before they can say yes to losing it.
+    const ALL = /If you stop it, all its uncommitted changes and every commit that is not merged are lost\./;
+
+    // A file that was never committed.
+    const note = q.path.join(q.at.dirty.worktreePath, "note with space.txt");
+    q.fs.writeFileSync(note, "mine\n");
+    await menu.stop("dirty");
+    assert.equal(await q.gone("dirty"), false, "nothing is stopped");
+    assert.equal(q.fs.existsSync(note), true);
+    assert.match(menu.words(), /@dirty was not stopped: it has uncommitted changes/);
+    assert.match(menu.words(), ALL);
+    await menu.press("act-kill-keep");
+    assert.deepEqual([await q.gone("dirty"), q.forced(), menu.has("act-kill-lose")], [false, [], false], "kept");
+
+    // One more file after the question: the engine's words are the same, and the yes was for all of them.
+    await menu.stop("dirty");
+    q.fs.writeFileSync(q.path.join(q.at.dirty.worktreePath, "later.txt"), "later\n");
+    let from = q.sent.length;
+    await menu.press("act-kill-lose");
+    assert.deepEqual([await q.gone("dirty"), q.fs.existsSync(note)], [true, false]);
+    assert.deepEqual(q.sent.slice(from).map((s) => [s.name, Boolean(s.force)]), [["dirty", false], ["dirty", true]], "looks once more, then forces");
+    assert.equal(view.actionsMenuOpen, false);
+
+    // A commit nobody merged. Closing the menu, or picking another agent, takes the question back.
+    q.commit("ahead", "b.txt", "the second thing");
+    await menu.stop("ahead");
+    assert.match(menu.words(), /@ahead was not stopped: it has 1 unmerged commit /);
+    assert.match(menu.words(), ALL);
+    menu.close();
+    await menu.open("ahead");
+    assert.equal(menu.has("act-kill-lose"), false, "closed: asked no more");
+    await menu.stop("ahead");
+    assert.equal(menu.has("act-kill-lose"), true);
+    view.setFilter("both");
+    assert.equal(menu.has("act-kill-lose"), false, "another agent: not their question");
+    // Said yes, then another agent picked before the engine answered: nobody is forced.
+    await menu.stop("ahead");
+    from = q.sent.length;
+    menu.click("act-kill-lose");
+    view.setFilter("both");
+    await menu.settle();
+    assert.deepEqual(q.sent.slice(from).map((s) => [s.name, Boolean(s.force)]), [["ahead", false]]);
+    assert.deepEqual([await q.gone("ahead"), await q.gone("both")], [false, false]);
+
+    // A file and a commit: the engine names only the file, and the words cover both. Its words change: it asks again.
+    q.commit("both", "c.txt", "kept commit");
+    q.fs.writeFileSync(q.path.join(q.at.both.worktreePath, "d.txt"), "draft\n");
+    await menu.stop("both");
+    assert.match(menu.words(), /@both was not stopped: it has uncommitted changes/);
+    assert.match(menu.words(), ALL);
+    q.commit("both", "d.txt", "draft done");
+    await menu.press("act-kill-lose");
+    assert.match(menu.words(), /2 unmerged commits/, "another reason");
+    q.commit("both", "e.txt", "one more");
+    await menu.press("act-kill-lose");
+    assert.match(menu.words(), /3 unmerged commits/, "another number and hash");
+    assert.deepEqual([await q.gone("both"), q.forced()], [false, ["dirty"]]);
+    await menu.press("act-kill-lose");
+    assert.deepEqual([await q.gone("both"), q.forced()], [true, ["dirty", "both"]]);
+
+    // The answer comes after the person closed the menu: nothing is asked, the words are said.
+    await menu.open("ahead");
+    await menu.press("act-kill");
+    view.lastError = null;
+    menu.click("act-kill-confirm");
+    menu.close();
+    await menu.settle();
+    await menu.open("ahead");
+    assert.equal(menu.has("act-kill-lose"), false);
+    assert.match(view.lastError, /unmerged commit/);
+
+    // An answer that cannot be read: its own words, and no way to force.
+    q.broken = true;
+    await menu.stop("ahead");
+    assert.equal(menu.has("act-kill-lose"), false);
+    assert.equal(view.lastError, "exit 1");
+    assert.equal(await q.gone("ahead"), false);
+    q.broken = false;
+
+    // A git that does not answer: the engine stops the agent and keeps its worktree and branch. No force, nothing lost.
+    q.engineGit = "silent";
+    await menu.stop("ahead");
+    q.engineGit = null;
+    assert.equal(menu.has("act-kill-lose"), false);
+    assert.equal(q.fs.existsSync(q.path.join(q.at.ahead.worktreePath, "b.txt")), true);
+    assert.match(q.git(q.repo, "branch", "--list", q.at.ahead.branch), /ahead/);
+    assert.deepEqual(q.forced(), ["dirty", "both"]);
+  } finally { delete globalThis.__exec; q.done(); }
+}));
+
+test("a stop refused for another reason shows those words and offers no way to lose work", () => panel(async (make) => {
+  const { view } = make(), menu = stopMenu(view, "q1");
+  view.refresh = () => {};
+  const stops = () => globalThis.__ran.filter((a) => a[0] === "call" && a[1] === "swarm_kill").map((a) => JSON.parse(a[2]));
+  for (const words of ["Not closed: @x is being started.", "Could not lock the quest. Try again.", "members.json of this quest cannot be read."]) {
+    globalThis.__answer = answer({ ok: false, error: words });
+    await menu.stop("b1");
+    assert.equal(menu.has("act-kill-lose"), false, words);
+    assert.equal(view.lastError, words);
+  }
+  assert.equal(stops().length, 3);
+  assert.ok(stops().every((s) => !s.force));
+}));
+
+test("the question is in the drawn panel, from the engine's own snapshot, and a refresh leaves it up", () => panel(async (make) => {
+  const q = await stopQuest();
+  globalThis.__exec = q.answer;
+  try {
+    const { view, cx } = make(), jobs = [];
+    const menu = stopMenu(view, q.swarmId, () => view.render(cx));
+    // Only the poll itself is run: what it starts in turn (the folder watch) never ends.
+    const refresh = async () => { view.polling = false; view.refresh({ ...cx, spawn: (f) => jobs.push(f) }); await jobs.shift()({ ...cx, spawn() {} }); jobs.length = 0; };
+    await refresh();
+    assert.equal(view.snapshot?.selected?.swarmId, q.swarmId);
+    q.fs.writeFileSync(q.path.join(q.at.dirty.worktreePath, "x.txt"), "x\n");
+    for (const name of ["dirty", "reader"]) {
+      await menu.open(name);
+      assert.equal(menu.has("act-kill"), true, `${name} has Stop agent: ${menu.words()}`);
+    }
+    await menu.open("dirty");
+    await menu.press("act-kill");
+    await menu.press("act-kill-confirm");
+    await refresh();
+    assert.equal(menu.has("act-kill-lose"), true, menu.words());
+    assert.match(menu.words(), /If you stop it, all its uncommitted changes and every commit that is not merged are lost\./);
+    assert.deepEqual(q.forced(), []);
+  } finally { delete globalThis.__exec; q.done(); }
 }));

@@ -124,6 +124,7 @@ export default class SwarmStudio extends View {
     this.spawnProvider = "auto";
     this.spawnWorkspace = "worktree";
     this.confirmKill = null;
+    this.stopAsk = null; // the engine's refusal to stop an agent with unsaved work, while the person reads it
     this.busyAction = null;
     this.approveError = null;
     this.planNote = false; // "The plan was updated" shows by the Approve button
@@ -886,16 +887,19 @@ export default class SwarmStudio extends View {
     this.busyAction = label;
     cx.notify();
     cx.spawn(async (cx) => {
+      let answered = false;
       try {
         const res = await exec(this.swarmBin(), args, { timeout: 65000 });
+        answered = true;
         this.busyAction = null; // before the work on the answer, as for the poll
         let parsed = null;
         try { parsed = JSON.parse(res.stdout); } catch {}
         if (res.code !== 0 || parsed?.ok === false) {
           const msg = parsed?.error || res.stderr?.trim() || `exit ${res.code}`;
-          notify({ title: `Quest: ${label} failed`, body: msg, level: "warning" });
           this.lastError = msg;
-          if (onFail) onFail(msg, parsed);
+          // true: onFail has put the words on screen itself
+          if (onFail?.(msg, parsed, cx) === true) this.lastError = null;
+          else notify({ title: `Quest: ${label} failed`, body: msg, level: "warning" });
         } else {
           this.lastError = null;
           if (onDone) onDone(parsed?.data ?? parsed);
@@ -904,7 +908,7 @@ export default class SwarmStudio extends View {
         log.error(`action:${label}`, e);
         notify({ title: `Quest: ${label} failed`, body: e?.message || String(e), level: "warning" });
       } finally {
-        this.busyAction = null;
+        if (!answered) this.busyAction = null; // else it may be a call that onFail started
         cx.notify();
         this.refresh(cx);
       }
@@ -1117,19 +1121,32 @@ export default class SwarmStudio extends View {
     );
   }
 
-  killWorker(swarmId, name, cx) {
-    this.runSwarmCall(
+  /**
+   * Stop one agent. The engine refuses when that would lose work; only a yes to its own words sends `force`, after
+   * asking once more without it: `agreed` is the refusal the person said yes to. Other words mean they are asked again.
+   */
+  killWorker(swarmId, name, cx, agreed = null) {
+    const send = (force, cx, onFail) => this.runSwarmCall(
       "swarm_kill",
-      { swarm_id: swarmId, name, force: true },
+      { swarm_id: swarmId, name, ...(force ? { force: true } : {}) },
       `Kill @${name}`,
       cx,
       () => {
-        this.confirmKill = null;
+        if (this.confirmKill === name) { this.confirmKill = null; this.actionsMenuOpen = false; }
         if (this.focusedMember === name) this.focusedMember = null;
         if (this.filter === name) this.filter = "all";
         notify({ title: `Stopped @${name}`, level: "info" });
       },
+      onFail,
     );
+    send(false, cx, (msg, _parsed, cx) => {
+      // Still looking at this agent's question: menu not closed, no other agent picked.
+      const looking = this.actionsMenuOpen && this.confirmKill === name && this.filter === name;
+      if (!looking || !msg.startsWith(`@${name} was not stopped: it has `)) return false;
+      if (msg === agreed) send(true, cx);
+      else this.stopAsk = { swarmId, name, msg };
+      return true;
+    });
   }
 
   uiOpts() {
@@ -1761,11 +1778,23 @@ export default class SwarmStudio extends View {
       return mrow(`hand-${id}`, image(`mods/swarm/assets/icons/${pm.id}.svg`).size(14).flex_none(), pm.label, here ? "✓" : "", here ? p.dim : p.fg,
         (cx) => { if (!here) { this.switchWorker(st.swarmId, f.name, id, cx); } closeMenu(cx); }, here);
     }) : [];
-    const stopRows = !f.canKill ? [] : isConfirming
+    const refused = isConfirming && this.stopAsk?.swarmId === st.swarmId && this.stopAsk.name === f.name ? this.stopAsk.msg : null;
+    const mtext = (t, color) => div().w_full().px(8).py(2).text_size(11.5).text_color(color).child(t);
+    const keep = (id, label) => mrow(id, null, label, "", p.muted, (cx) => { this.confirmKill = null; cx.notify(); });
+    const stopRows = !f.canKill ? [] : refused
+      ? [mtext(refused, p.fg),
+         mtext("If you stop it, all its uncommitted changes and every commit that is not merged are lost.", p.fg),
+         keep("act-kill-keep", "Keep the agent"),
+         mrow("act-kill-lose", null, "Stop it and lose that work", "", "#f87171", (cx) => {
+           if (this.busyAction) return;
+           this.stopAsk = null;
+           this.killWorker(st.swarmId, f.name, cx, refused);
+         })]
+      : isConfirming
       ? [mlabel(`Stop ${f.displayName}?`),
-         mrow("act-kill-confirm", null, "Yes, stop it", "", "#f87171", (cx) => { this.killWorker(st.swarmId, f.name, cx); closeMenu(cx); }),
-         mrow("act-kill-cancel", null, "Cancel", "", p.muted, (cx) => { this.confirmKill = null; cx.notify(); })]
-      : [mrow("act-kill", null, "Stop agent", "", "#f87171", (cx) => { this.confirmKill = f.name; cx.notify(); })];
+         mrow("act-kill-confirm", null, this.busyAction === `Kill @${f.name}` ? "Stopping…" : "Yes, stop it", "", "#f87171", (cx) => this.killWorker(st.swarmId, f.name, cx)),
+         keep("act-kill-cancel", "Cancel")]
+      : [mrow("act-kill", null, "Stop agent", "", "#f87171", (cx) => { this.stopAsk = null; this.confirmKill = f.name; cx.notify(); })];
     const actionsMenu = v_flex().id("actions-menu").w(250).p(4).gap(1).rounded(8).bg(p.surface).border_1().border_color(p.border).shadow_lg()
       .children(f.canFocusChat ? [mrow("act-chat", null, "Open chat", "", p.fg, (cx) => { this.openMemberChat(f, cx); closeMenu(cx); })] : [])
       .children(f.status === "done" && !f.isCoordinator ? [
