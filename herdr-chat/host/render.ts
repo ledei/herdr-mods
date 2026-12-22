@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { splitBlocks, type RawBlock } from "./blocks.ts";
+import { lineBreaks, splitBlocks, type RawBlock } from "./blocks.ts";
 import { highlight, langForPath, plainLines, warmHighlight, MAX_LINES } from "./highlight.ts";
 import { renderMermaid, warmMermaid, DEFAULT_THEME } from "./mermaid.ts";
 import type { Theme } from "./mermaid.ts";
@@ -296,7 +296,7 @@ export class Renderer {
     const key = `${b.end}\0${b.src}`;
     let p = seen.get(key);
     if (!p) {
-      p = this.pictures?.get(b.src, item.text.replace(/\r\n/g, "\n").slice(0, b.end), item.ts, this.past.has(item)) ?? { error: "can't be shown here" };
+      p = this.pictures?.get(b.src, lineBreaks(item.text).slice(0, b.end), item.ts, this.past.has(item)) ?? { error: "can't be shown here" };
       // Not there yet: the agent may still be writing it. The end of the reply decides.
       if ("error" in p && item.streaming) return block;
       seen.set(key, p);

@@ -2,8 +2,8 @@
 // and the images, in order. Pure text work: what a path points at is pictures.ts's to check.
 // A web image is never an image here: it becomes a link in the prose, so nothing loads it.
 
-/** One line of prose. `code`: an indented code block's. `col`: the content column of the list item it is in, else -1. */
-export type ProseLine = { text: string; code: boolean; col: number };
+/** One line of prose. `code`: an indented code block's; `sure`: whatever Markdown view reads it. `col`: the content column of the list item it is in, else -1. */
+export type ProseLine = { text: string; code: boolean; sure: boolean; col: number };
 /** `end`: where the image's syntax ends, counted from the start of the prose. `text`: a link that stands for it, for a mod that can't draw it. */
 export type ProsePart = { type: "markdown"; text: string } | { type: "image"; src: string; alt: string; name: string; text: string; end: number };
 
@@ -15,8 +15,9 @@ const TITLE = String.raw`(?:\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'))?\s*`;
 const DEST_ANGLE = new RegExp(String.raw`^\(\s*<([^<>\n]*)>${TITLE}\)`);
 const DEST_PLAIN = new RegExp(String.raw`^\(\s*([^\s<()][^\s()]*)${TITLE}\)`);
 const TITLE_END = new RegExp(String.raw`\s+(?:"[^"]*"|'[^']*')$`);
-// What a paragraph can't run past: a blank line, a list item, a heading, a table row.
-const PARA_END = /\n(?=[ \t]*(?:\n|$|[-*+] |\d{1,9}[.)] |#{1,6} |\|))/g;
+// What a paragraph can't run past: a blank line, a list item, a heading or its underline, a rule, a quote, HTML, a table row.
+// Too early is safe (a code span reads as text, so its web images are links), too late isn't.
+const PARA_END = /\n(?=[ \t]*(?:\n|$|[-*+](?:\s|$)|\d{1,9}[.)](?:\s|$)|#{1,6}(?:\s|$)|=+[ \t]*(?:\n|$)|-+[ \t]*(?:\n|$)|(?:[*_-][ \t]*){3,}(?:\n|$)|[>|<]))/g;
 /** The longest alt text and path read: past it, it's text. */
 const MAX_ALT = 1000;
 const MAX_PATH = 4096;
@@ -34,6 +35,7 @@ export function nameOf(src: string): string {
   try {
     name = decodeURIComponent(name);
   } catch {}
+  name = name.replace(/[\s\p{C}]+/gu, " ").trim();
   return name.length > 80 ? `${name.slice(0, 40)}…${name.slice(-30)}` : name;
 }
 
@@ -43,13 +45,21 @@ export function nameOf(src: string): string {
  * Code is left as written: people copy it.
  */
 const HTML_MEDIA = /^<(?=(?:img|image|picture|source|video|audio|iframe|object|embed)\b)/i;
-const inert = (s: string) => s.replace(/!\[/g, "!\\[").replace(/<(?=[a-z])/gi, "\\<");
+
+/** An image with nothing in it that a view could read as another one. */
+const PLAIN_IMAGE = /^!\[[^[\]<&`\\]*\]\([^\s<&()`\\]*\)$/;
+/** The start of a picture, or what may become one when more text comes. */
+const MAYBE_MEDIA = /!\[|!$|<(?=[a-z]{0,6}$|(?:img|image|picture|source|video|audio|iframe|object|embed)\b)/i;
 
 function link(alt: string, src: string): string {
-  const label = alt.trim() && !/\]\(/.test(alt) ? inert(alt.trim()) : nameOf(src).replace(/[\\[\]|*_`<]/g, "\\$&");
+  const label = (!/\]\(/.test(alt) && unescape(alt).trim() || nameOf(src)).replace(/[\\[\]|*_`!&~]/g, "\\$&").replace(/</g, "&lt;");
   if (/^data:/i.test(src)) return label;
-  return `[${label}](${/[\s()<>]/.test(src) ? `<${src.replace(/[<>]/g, encodeURIComponent)}>` : src})`;
+  const to = src.replace(/[<>`]/g, encodeURIComponent).replace(/\\/g, "\\\\");
+  return `[${label}](${/[\s()]/.test(to) ? `<${to}>` : to})`;
 }
+
+/** `md` with `link` after it: a `!` right before a link would make it an image again. */
+const join = (md: string, link: string) => (/(?:^|[^\\])(?:\\\\)*!$/.test(md) ? `${md.slice(0, -1)}\\!` : md) + link;
 
 type Found = { src: string; alt: string; end: number };
 
@@ -142,6 +152,9 @@ export function splitImages(lines: ProseLine[], live: boolean, room = MAX_PICTUR
   let line = 0;
   let i = 0;
   let paraStop = -1;
+  let open = false; // nothing after this is surely code: an HTML comment or the like has started, which runs past blank lines
+  let codeTo = -1; // the end of code that isn't surely code: its pictures on this computer stay text, its web ones are links
+  let doubt = -1; // where this paragraph last had what can change how a view pairs backticks: a link, HTML, a `\\`, a `|`, code over two lines
   while (i < s.length) {
     while (line + 1 < lines.length && i >= starts[line + 1]!) line++;
     const cur = lines[line]!;
@@ -154,18 +167,27 @@ export function splitImages(lines: ProseLine[], live: boolean, room = MAX_PICTUR
       below = [];
     }
     if (cur.code) {
-      i = starts[line]! + cur.text.length + 1;
-      continue;
+      codeTo = starts[line]! + cur.text.length;
+      if (cur.sure && !open) {
+        i = codeTo + 1;
+        continue;
+      }
     }
     const c = s[i]!;
+    const tag = c === "\\" ? i + 1 : i;
+    if (s[tag] === "<" && HTML_MEDIA.test(s.slice(tag, tag + 12))) {
+      md += s.slice(last, i) + "&lt;"; // (not a backslash: inside an HTML block that escapes nothing)
+      last = i = tag + 1;
+      continue;
+    }
+    if (/[\\[\]|]/.test(c)) doubt = i;
     if (c === "\\") {
       i += 2;
       continue;
     }
-    if (c === "<" && HTML_MEDIA.test(s.slice(i, i + 12))) {
-      md += s.slice(last, i) + "\\";
-      last = i++;
-      continue;
+    if (c === "<" && /[a-z!/?]/i.test(s[i + 1] ?? "")) {
+      doubt = i;
+      open ||= /^<(?:[!?]|(?:pre|script|style|textarea)\b)/i.test(s.slice(i, i + 10));
     }
     if (c !== "`" && c !== "!" && c !== "[") {
       i++;
@@ -179,8 +201,23 @@ export function splitImages(lines: ProseLine[], live: boolean, room = MAX_PICTUR
     if (c === "`") {
       const run = /^`+/.exec(s.slice(i, paraStop))![0].length;
       const close = closing(s, i + run, paraStop, run);
-      if (close >= 0) i = close + run;
-      else i = live && paraStop === s.length ? s.length : i + run; // still being written: what follows may be code
+      // In doubt, or in a web address, a view may pair the backticks another way: then no web image in it may stay.
+      const sure = !open && !(doubt >= 0 && !/\n[ \t]*\n/.test(s.slice(doubt, i))) && !/(?:\w:\/\/|www\.)\S*$/i.test(s.slice(Math.max(0, i - 200), i));
+      if (i < codeTo) i += run; // the end of code that isn't surely code
+      else if (close >= 0 && sure && !/[\n|]/.test(s.slice(i, close))) i = close + run;
+      else if (close < 0 && live && paraStop === s.length) {
+        // Still being written: what follows may be code. From what could be a picture on, it waits for the rest.
+        const held = s.slice(i).search(MAYBE_MEDIA);
+        if (held >= 0) {
+          md += s.slice(last, i + held);
+          last = s.length;
+        }
+        i = s.length;
+      } else {
+        doubt = i;
+        if (close >= 0) codeTo = close + run;
+        i += run;
+      }
       continue;
     }
     const linked = c === "[" && s.startsWith("![", i + 1);
@@ -226,30 +263,37 @@ export function splitImages(lines: ProseLine[], live: boolean, room = MAX_PICTUR
       continue;
     }
     const { src, alt, end } = img;
+    if (i < codeTo && !/^(?:https?:|file:|\/\/)/i.test(src)) {
+      if (PLAIN_IMAGE.test(s.slice(i, end))) i = end;
+      else leave();
+      continue;
+    }
     md += s.slice(last, i);
     last = i = end;
     if (WEB.test(src)) {
-      md += link(alt, href || src);
+      md = join(md, link(alt, href || src));
       continue;
     }
     if (left <= 0) {
-      md += link(alt, src);
+      md = join(md, link(alt, src));
       continue;
     }
     left--;
     const part: ProsePart = { type: "image", src, alt: unescape(alt).replace(/\s+/g, " ").trim(), name: nameOf(src), text: link(alt, src), end };
     const elsewhere = href && href !== src ? link("", href) : "";
     if (inTable[line]) {
-      md += elsewhere || link(alt, src);
+      md = join(md, elsewhere || link(alt, src));
       below.push(part);
       continue;
     }
     // `**![a](b)**`: the emphasis was around the image only.
-    const open = /(?:^|\s)(\*{1,3}|_{1,3})$/.exec(md)?.[1] ?? "";
-    const close = open && s.startsWith(open, end) ? open : "";
+    const mark = /(?:^|\s)(\*{1,3}|_{1,3})$/.exec(md)?.[1] ?? "";
+    const close = mark && s.startsWith(mark, end) ? mark : "";
     if (close) md = md.slice(0, -close.length);
     flush(true);
     out.push(part);
+    // What followed the image on its line starts a block now, and may read as a list there.
+    if (!/^[ \t]*(?:\n|$)/.test(s.slice(end))) open = true;
     after = { col: cur.col, quote: /^[ \t]*(?:>[ \t]?)+/.exec(cur.text)?.[0] ?? "", close };
     if (elsewhere) md = close + elsewhere;
   }
