@@ -333,6 +333,7 @@ export function appendPost(appHome, swarmId, entryInput) {
       ...(entryInput.as_person ? { as_person: true } : {}),
       ...(entryInput.decision ? { decision: entryInput.decision } : {}),
       ...(entryInput.verdict ? { verdict: entryInput.verdict } : {}),
+      ...(entryInput.evidence ? { evidence: entryInput.evidence } : {}),
     };
     // A writer that died or ran out of disk mid-line left no newline: start on a new line, or both posts are unreadable.
     fs.appendFileSync(p.board, `${endsMidLine(p.board) ? '\n' : ''}${JSON.stringify(entry)}\n`, { mode: 0o600 });
@@ -633,6 +634,7 @@ export function buildWorkerBrief({
   designs = [],
   questDir = '',
   verdictRule = '',
+  proofRule = '',
 }) {
   const ownershipRule =
     workspace === 'reviewer' || role === 'reviewer' || role === 'verifier'
@@ -656,6 +658,7 @@ export function buildWorkerBrief({
     `   - When done, blocked, or handing off to a teammate (e.g. @verifier or @coordinator), call swarm_post(swarm_id="${swarmId}", from="${name}", text="...") citing TOUCHED files, proof commands run, and any blockers.`,
     `   - Your final post when finished MUST use kind="done" (swarm_post(..., kind="done")): the plan marks your step complete only from that. Use kind="blocked" when you cannot continue.`,
     ...(verdictRule ? [`   - Your test result: ${verdictRule}.`] : []),
+    ...(proofRule ? [`   - Your proof: ${proofRule}.`] : []),
     '   - @mentions wake targets automatically via hc send (0 tokens while idle); do not sleep/poll in a loop.',
     '4. Never stop or restart shared servers, databases, or simulators you did not start.',
     '5. Side panel: to act on the page the person is looking at, run `herdr-panel take browser|simulator --why "<what you check>"` first (a banner names you; they can take it back); otherwise use your own tab (`herdr-panel open browser --new`). Reviewers and verifiers never use Atelier: read the approved designs in the Plan tab.',

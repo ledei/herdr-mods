@@ -10,7 +10,7 @@ import { readMembers, readPlan, readPosts, updatePlan } from '../lib/store.mjs';
 
 const { checkPlanFile, namesFinding } = gate;
 
-const STEPS = '# Plan\n\n### Step 1: core\n- owner: core-dev\n- owns: src/core/\n- done: tests pass\n\n## Done when\n- `npm test` ends with 0 failures\n\n## Agents\n- size: medium\n- core-dev (builder): claude opus default, because it is the riskiest part\n- check (verifier): claude opus default, because it has to find what others missed\n';
+const STEPS = '# Plan\n\n### Step 1: core\n- owner: core-dev\n- owns: src/core/\n- done: tests pass\n\n## Done when\n- `npm test` ends with 0 failures\n\n## Agents\n- size: medium\n- core-dev (builder): claude opus default, because it is the riskiest part\n- check (verifier): claude opus default, because it has to find what others missed\n\n## Proof\n- Level: Quick\n- Touches: none\n\n## Eval\n1. It works.\n';
 const GOOD = `${STEPS}\n## What the Council settled\n- Agreed: one queue is enough (@map, @risk)\n- Disputed: none\n`;
 
 function setup() {

@@ -233,8 +233,21 @@ if [ "$name" = swarm ]; then
   echo "Installed swarm MCP + CLI: $home/bin/herdr-swarm (Node: $node)"
 
   if [ -z "${HERDR_SKIP_SKILLS:-}" ] && [ "$home" = "$HOME/.config/herdr-app" ] && [ -f "$src/skill/quest/SKILL.md" ]; then
-    mkdir -p "$HOME/.agents/skills/quest"
-    cp "$src/skill/quest/SKILL.md" "$HOME/.agents/skills/quest/SKILL.md"
+    skill="$HOME/.agents/skills/quest"
+    mkdir -p "$skill"
+    # .shipped lists the files this installer put here: one that is no longer in the repo goes, the person's own stay.
+    ours=$(cd "$src/skill/quest" && find . -type f ! -name '.*' | sed 's|^\./||' | sort)
+    if [ -f "$skill/.shipped" ]; then
+      while IFS= read -r f; do
+        case "/$f/" in //*|*/../*) continue ;; esac
+        [ -f "$src/skill/quest/$f" ] || rm -f "$skill/$f"
+      done < "$skill/.shipped"
+    fi
+    printf '%s\n' "$ours" | while IFS= read -r f; do
+      mkdir -p "$(dirname "$skill/$f")"
+      cp "$src/skill/quest/$f" "$skill/$f"
+    done
+    printf '%s\n' "$ours" > "$skill/.shipped"
     for target_skills in "$HOME/.claude/skills" "$HOME/.codex/skills"; do
       if [ -d "$target_skills" ] && [ ! -d "$target_skills/quest" -o -L "$target_skills/quest" ]; then
         ln -sfn ../../.agents/skills/quest "$target_skills/quest"

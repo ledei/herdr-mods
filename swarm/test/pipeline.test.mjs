@@ -11,9 +11,13 @@ import { readMembers, readPlan, readPosts, updatePlan } from '../lib/store.mjs';
 const step = (n, name, owner, owns, after) => `### Step ${n}: ${name}\n- owner: ${owner}\n- owns: ${owns}\n- done: tests pass\n${after ? `- after: ${after}\n` : ''}\n`;
 const DONE = '## Done when\n- `npm test` ends with 0 failures\n\n';
 const AGENTS = '## Agents\n- size: medium\n- core-dev (builder): claude opus high, because the lock is easy to get wrong\n- ui-dev (builder): claude sonnet medium, because it is routine work\n- check (verifier): claude opus high, because it has to find what others missed\n\n';
+const PROOF = '## Proof\n- Level: Quick\n- Touches: none\n\n## Eval\n1. It works.\n\n';
+// What a tester's VERIFIED needs, and the checks this made-up quest leaves out.
+const PROVEN = { proofs: [{ command: 'npm test', output: '5 pass, 0 fail', exit: 0 }], touches: ['none'] };
+const SKIPPED = { skipped: ['nearby', 'final', 'review', 'edges', 'app', 'break'].map((check) => ({ check, why: 'made-up quest' })) };
 const STEPS = step(1, 'core', 'core-dev', 'src/core/') + step(2, 'ui', 'ui-dev', 'src/ui/');
-const PLAN = `# Plan\n\n${STEPS}${DONE}${AGENTS}`;
-const ONE = `# Plan\n\n${step(1, 'core', 'core-dev', 'src/core/')}${DONE}${AGENTS.replace(/- ui-dev.*\n/, '')}`;
+const PLAN = `# Plan\n\n${STEPS}${DONE}${AGENTS}${PROOF}`;
+const ONE = `# Plan\n\n${step(1, 'core', 'core-dev', 'src/core/')}${DONE}${AGENTS.replace(/- ui-dev.*\n/, '')}${PROOF}`;
 
 /** A quest in a temporary home with made-up terminals and chats. `git: true` runs the real git; else there is no repo. */
 function setup({ git = false, chat = {} } = {}) {
@@ -68,7 +72,7 @@ function setup({ git = false, chat = {} } = {}) {
   const write = (text) => fs.writeFileSync(planFile, text);
   write(PLAN);
   const s = { tmp, appHome, cwd, sent, calls, live, srv, make, planFile, write };
-  s.call = (tool, args = {}) => srv.callTool(tool, { swarm_id: s.id, ...args });
+  s.call = (tool, args = {}) => srv.callTool(tool, { swarm_id: s.id, ...(tool === 'swarm_report' ? SKIPPED : {}), ...args });
   s.start = async (args = {}) => { s.id = (await srv.callTool('swarm_plan', { title: 'Q', cwd, coordinator_terminal: 't1', plan_file: planFile, ...args })).swarmId; return s; };
   s.approve = async (args = {}) => {
     await s.start(args);
@@ -80,7 +84,7 @@ function setup({ git = false, chat = {} } = {}) {
   s.replan = (args) => s.call('swarm_plan', { title: 'Q', ...args });
   s.add = (name, args = {}) => s.call('swarm_add', { name, workspace: 'split', brief: 'b', task: 't', ...args });
   s.check = (name = 'check', args = {}) => s.add(name, { workspace: 'reviewer', ...args });
-  s.post = (from, text, kind = 'done', args = {}) => make(s.members()[from]?.terminal ?? 't1').callTool('swarm_post', { swarm_id: s.id, from, to: ['coordinator'], text, kind, ...args });
+  s.post = (from, text, kind = 'done', args = {}) => make(s.members()[from]?.terminal ?? 't1').callTool('swarm_post', { swarm_id: s.id, from, to: ['coordinator'], text, kind, ...(/^\W*VERIFIED/i.test(text) && s.plan().proof ? PROVEN : {}), ...args });
   s.prove = async () => { await s.check(); for (const n of [1, 2]) await s.post('check', `VERIFIED 1234567 step ${n}`); };
   s.failures = async (text) => { if (text) write(text); return ((await s.call('swarm_propose')).failures ?? []).join('\n'); };
   s.plan = () => readPlan(appHome, s.id);
@@ -602,7 +606,7 @@ test('results: a test result counts only from the tester\'s own terminal', async
   const s = await setup().approve();
   await s.check();
   await s.add('core-dev');
-  const as = (terminal) => s.make(terminal).callTool('swarm_post', { swarm_id: s.id, from: 'check', text: 'VERIFIED 1234567 step 1', kind: 'done' });
+  const as = (terminal) => s.make(terminal).callTool('swarm_post', { swarm_id: s.id, from: 'check', text: 'VERIFIED 1234567 step 1', kind: 'done', ...PROVEN });
   for (const terminal of [s.members()['core-dev'].terminal, 't1', 't99']) await assert.rejects(as(terminal), /only @check/i, terminal);
   await as(s.members().check.terminal);
   assert.equal(s.posts().at(-1).verdict.step, '1');
@@ -701,7 +705,7 @@ const child = `
   const exec = async (file, args) => ({ code: file === 'git' ? 128 : 0, stdout: args[0] === 'ls' ? '{"terminals":[]}' : '{}', stderr: '' });
   const env = { HOME: appHome, get HC_TERMINAL_ID() { return process.env.AS ?? 't1'; } };
   const srv = createServer({ appHome, exec, platform: 'linux', watchdogMs: 0, earlyPassMs: [], env });
-  const call = (tool, args) => srv.callTool(tool, { swarm_id: id, ...args });
+  const call = (tool, args) => srv.callTool(tool, { swarm_id: id, ...(tool === 'swarm_report' ? ${JSON.stringify(SKIPPED)} : {}), ...(/^VERIFIED/.test(args.text) ? ${JSON.stringify(PROVEN)} : {}), ...args });
 `;
 const from = (name) => `process.env.AS = store.readMembers(appHome, id).members.${name}.terminal;`;
 const run = (s, body) => {

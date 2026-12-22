@@ -47,12 +47,15 @@ This installs:
 | Finish line | `finishLine.text`, frozen at approval from "## Done when" | `swarm_propose` (missing), `swarm_plan` and `swarm_report` (changed). `swarm_decide` with `finish_line` and the person's own "#N yes" changes it | `lib/pipeline.mjs` |
 | Decisions | board posts of kind `decision` with a `decision` object (`made`, `ask`, `answered`, `stopped`) | `swarm_decide`; `swarm_report` lists them all; `swarm_read` returns them as `decisions` | `lib/decisions.mjs` |
 | Test results | `verdict: {result, commit, step, repo}` on a tester's post; `building` (steps, frozen at approval) | `swarm_post` (form, commit known to git), `swarm_report` (every building step VERIFIED, its files unchanged up to the final commit, or stopped) | `lib/verdicts.mjs` |
+| Proof and eval | `proof` (what "## Proof" and "## Eval" say) and `proofLevel`, frozen at approval, the level only ever raised; `evidence: {step, proofs, touches, gated, answers}` on a post | `swarm_propose` (form, level too low), `swarm_plan` and `swarm_report` (points changed), `swarm_post` (a VERIFIED needs command, output, exit 0, commit and `touches`; a model only for an approved rule; from the sender's own terminal), `swarm_report` (a check of the level with neither proof nor reason) | `lib/evidence.mjs` |
 | Approved designs | `designs.json` | `swarm_propose` | `lib/pipeline.mjs` |
 | Small job | `smallJob: true` (`false` once taken back) | `swarm_plan`, `swarm_add` (one researcher), `swarm_propose` (one building step) | `lib/pipeline.mjs` |
 | Model and effort | `agents` and `size`, frozen at approval; `agentFailures`; `effort` in `members.json` | `swarm_propose` (form), `swarm_add` (the plan's values; the effort is set and read back before the brief is sent) | `lib/agents.mjs` |
 | Quota | `usage-limits.state` in `shared.json`, saved by the usage-limits panel | `swarm_add`; shown by `swarm_models` | `lib/quota.mjs` |
 
 - A new plan check is a function `(text, context) => [failure]` in `PLAN_CHECKS`; what approval freezes is in `frozenAtApproval`; what the report waits for is in `testedNow` in `bin/herdr-swarm.mjs`.
+- The level comes from the plan, what testers say and the real change: `git diff` from before the approval and every worker's branch to the final commit. `proofFacts` asks git before the lock, `testedNow` decides inside it. A quest approved without `proof` skips all of this.
+- `install.sh swarm` installs every file under `skill/quest/` and removes one it installed before that is no longer there (listed in `.shipped`).
 - Quota numbers older than an hour, failed or missing are "not shown" and stop nothing.
 - Without a git repository a test result is saved and the report says "not checked by git".
 - Like the approval gate, this stops mistakes. It does not stop an agent that edits the files itself or hides which terminal it runs in.

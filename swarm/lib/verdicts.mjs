@@ -1,6 +1,7 @@
 // Test results: what a tester's post says, which files changed since the commit it was for, and whether the report may go out.
 import path from 'node:path';
 import { isChecker } from './agents.mjs';
+import { PROOF_RULE, passLacks } from './evidence.mjs';
 import { normPath } from './gate.mjs';
 
 /** How a tester answers, in the words agents read. parseVerdict checks it. */
@@ -19,9 +20,10 @@ export function parseVerdict(text) {
 /**
  * What to save for a post by `member` on a quest under these rules: { verdict, kind, note }, all empty for a post that is
  * no test result. Throws when a tester ends without a readable one. `commit` is what git
- * said: { git, sha, repo }. `told` is false for one briefed before the approval, whose brief did not have VERDICT_RULE.
+ * said: { git, sha, repo }. `evidence` is what the post brings along on a quest whose approved plan asks for proof, null
+ * on an older one. `told` is false for one briefed before the approval, whose brief did not have VERDICT_RULE.
  */
-export function takeVerdict(member, { text, kind }, { commit, steps, ownStep = null, told = true }) {
+export function takeVerdict(member, { text, kind }, { commit, steps, ownStep = null, told = true, evidence = null }) {
   if (!isChecker(member.role) || member.workspace !== 'reviewer') return {};
   const said = parseVerdict(text);
   const mustSay = told && (kind === 'done' || (kind === 'review' && said));
@@ -34,6 +36,8 @@ export function takeVerdict(member, { text, kind }, { commit, steps, ownStep = n
   if (step !== 'whole' && !steps.includes(step)) throw refuse(`step ${step} is not in the plan (${steps.join(', ')})`);
   if (commit?.git && !commit.sha) throw refuse(`git does not know the commit ${said.commit}`);
   const pass = said.result === 'VERIFIED';
+  const lacks = pass && evidence ? passLacks(commit?.sha ?? said.commit, evidence) : [];
+  if (lacks.length) throw new Error(`Not posted: this VERIFIED does not count yet: ${lacks.join('; ')}. ${PROOF_RULE}.`);
   return {
     verdict: { result: said.result, commit: commit?.sha ?? said.commit, step, repo: commit?.repo ?? null },
     ...(pass || kind !== 'done' ? {} : { kind: 'review' }),
@@ -77,14 +81,16 @@ export function resultsToCompare(building, posts) {
 }
 
 /**
- * Whether the report may go out: { failures, lines, stopped }. A building step needs a VERIFIED by someone who does not
+ * Whether the report may go out: { failures, lines, stopped, passed }. A building step needs a VERIFIED by someone who does not
  * own it, for the code as it is at the end, or a later VERIFIED for the whole quest, or it was stopped with a reason.
  * `final` is the final commit, null without git. `changed(post, step)` gives the changed files (see changedFiles);
- * undefined means that nobody looked yet. `stops` are the "stopped" decisions; `stopped` are those that still hold.
+ * undefined means that nobody looked yet. `stops` are the "stopped" decisions; `stopped` are those that still hold, and
+ * `passed` has the result each step passed with, by step id.
  */
 export function reportResults(building, posts, stops, final, changed) {
   const failures = [];
   const lines = [];
+  const passed = new Map();
   const open = new Set(stops.map((d) => d.step));
   const stopFor = (id, seq) => stops.findLast((d) => (d.step === id || d.step === 'whole') && d.seq > seq);
   const why = ({ last, against }, step) => {
@@ -107,6 +113,7 @@ export function reportResults(building, posts, stops, final, changed) {
     if (!problem || covered) {
       const by = covered ? whole.last : own.last;
       lines.push(`- ${label}: ${at(by)}${by.verdict.repo ? '' : ', not checked by git'}`);
+      passed.set(step.id, by);
       open.delete(step.id);
     } else if (stop) lines.push(`- ${label}: stopped (#${stop.seq}). ${problem}`);
     else failures.push(`- ${label}: ${problem}`);
@@ -120,5 +127,5 @@ export function reportResults(building, posts, stops, final, changed) {
     else lines.push(`- whole quest: ${problem ?? at(whole.last)}`);
     if (!problem && !stop) open.delete('whole');
   }
-  return { failures, lines, stopped: stops.filter((d, i) => open.has(d.step) && !stops.slice(i + 1).some((later) => later.step === d.step)) };
+  return { failures, lines, passed, stopped: stops.filter((d, i) => open.has(d.step) && !stops.slice(i + 1).some((later) => later.step === d.step)) };
 }

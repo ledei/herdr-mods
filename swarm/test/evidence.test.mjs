@@ -1,7 +1,13 @@
 // Proof that grows with the risk: the level, what a proof must hold, the judge's points, and what the report says.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AREAS, CHECKS, LEVELS, checkEval, evalChanges, evidenceReport, missingProof, proofLevel, readProof, readProofPlan, stepVerdict } from '../lib/evidence.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync, spawn } from 'node:child_process';
+import { createServer } from '../bin/herdr-swarm.mjs';
+import { readMembers, readPlan, readPosts, updatePlan } from '../lib/store.mjs';
+import { AREAS, CHECKS, LEVELS, checkEval, evalChanges, evidenceReport, missingProof, proofLevel, readDiff, readProof, readProofPlan, stepVerdict } from '../lib/evidence.mjs';
 
 const HEAD = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
 const OLD = 'b1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
@@ -383,4 +389,270 @@ test('speed: every function is linear on long text, long lines and long lists', 
   linear('points', (n) => { const p = many(n, (i) => ({ n: i, text: `t${i}` })); evalChanges(p, [...p].reverse()); checkEval({ points: p, answers: p.map((x) => answer(x.n)), ...ctx({ builders: many(n, (i) => `b${i}`) }) }); });
   linear('proofs', (n) => stepVerdict({ result: 'VERIFIED', proofs: many(n, () => proof()), ...ctx({ builders: many(n, (i) => `b${i}`) }) }));
   linear('rules', (n) => proofLevel({ change: { ...change(file('a.ts')), gated: many(n, (i) => `rule ${i}`), touches: many(n, (i) => `area ${i}`) } }));
+});
+
+// ---- In a quest ----
+
+const QUEST = `# Plan
+
+### Step 1: core
+- owner: core-dev
+- owns: src/core/
+- done: tests pass
+
+## Done when
+- \`npm test\` ends with 0 failures
+
+## Agents
+- size: medium
+- core-dev (builder): claude opus high, because the lock is easy to get wrong
+- check (verifier): claude opus high, because it has to find what others missed
+
+## Proof
+- Level: Quick
+- Touches: none
+
+## Eval
+1. The list shows every quest.
+`;
+const withProof = (...lines) => QUEST.replace('- Level: Quick\n- Touches: none', lines.map((l) => `- ${l}`).join('\n'));
+const SKIPPED = Object.values(CHECKS).flatMap((c) => Object.keys(c)).map((check) => ({ check, why: 'made-up quest' }));
+const PASS = { what: 'the suite', command: 'npm test', output: '5 pass, 0 fail', exit: 0 };
+
+/** A quest in a temporary home, with made-up terminals and the real git in a temporary repository. */
+function quest({ git = true, text = QUEST } = {}) {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-proof-')));
+  const appHome = path.join(tmp, 'app');
+  const cwd = path.join(tmp, 'repo');
+  fs.mkdirSync(cwd);
+  const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
+  const live = new Map();
+  const sent = [];
+  const exec = async (file, args) => {
+    if (file === 'git') {
+      if (!git) return { code: 128, stdout: '', stderr: '' };
+      try { return ok(execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })); } catch (e) { return { code: e.status, stdout: String(e.stdout), stderr: String(e.stderr) }; }
+    }
+    if (file === 'which') return ok(`/bin/${args[0]}\n`);
+    if (file === 'memory_pressure') return ok('System-wide memory free percentage: 65%\n');
+    if (file === 'hc' && args[0] === 'run') {
+      const address = `t${live.size + 11}`;
+      live.set(address, { address, state: 'live', status: 'idle', labels: { 'herdr-chat.chat': `c-${address}` } });
+      return ok(JSON.stringify({ address }));
+    }
+    if (file === 'hc' && args[0] === 'send') sent.push(args[2]);
+    if (file === 'hc' && args[0] === 'get') return live.has(args[1]) ? ok(JSON.stringify(live.get(args[1]))) : { code: 1, stdout: '', stderr: '' };
+    if (file === 'hc' && args[0] === 'ls') return ok(JSON.stringify({ terminals: [...live.values()] }));
+    if (args[0] === 'inspect') return ok(JSON.stringify({ state: { phase: 'idle', thinking: 'high', capabilities: { thinkingLevels: ['high'] } } }));
+    return ok('{}');
+  };
+  const make = (terminal) => createServer({ appHome, exec, platform: 'linux', watchdogMs: 0, earlyPassMs: [], env: { ...process.env, HC_TERMINAL_ID: terminal, NOVA_WORKTREES_FILE: path.join(tmp, 'wt.md') } });
+  const srv = make('t1');
+  const planFile = path.join(tmp, 'my-plan.md');
+  fs.writeFileSync(planFile, text);
+  const s = { tmp, appHome, cwd, srv, make, planFile, sent };
+  s.git = (...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
+  s.commit = (files, date) => {
+    for (const [name, body] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(cwd, name)), { recursive: true }); fs.writeFileSync(path.join(cwd, name), body); }
+    s.git('add', '-A');
+    execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'c'], { env: { ...process.env, ...(date ? { GIT_COMMITTER_DATE: date } : {}) } });
+    return s.git('rev-parse', 'HEAD');
+  };
+  if (git) { s.git('init', '-q', '-b', 'main'); s.commit({ 'README.md': '1' }, '2020-01-01T00:00:00Z'); }
+  s.call = (tool, args = {}) => srv.callTool(tool, { swarm_id: s.id, ...args });
+  s.start = async () => { s.id = (await srv.callTool('swarm_plan', { title: 'Q', cwd, coordinator_terminal: 't1', plan_file: planFile })).swarmId; return s; };
+  s.failures = async () => ((await s.call('swarm_propose')).failures ?? []).join('\n');
+  s.approve = async () => { await s.start(); assert.equal(await s.failures(), ''); await srv.approve(s.id); return s; };
+  s.add = (name, args = {}) => s.call('swarm_add', { name, workspace: name.startsWith('core') ? 'split' : 'reviewer', brief: 'STEP 1', task: 't', ...args });
+  s.members = () => readMembers(appHome, s.id).members;
+  s.post = (from, text, args = {}) => make(from === 'coordinator' ? 't1' : s.members()[from].terminal).callTool('swarm_post', { swarm_id: s.id, from, to: ['coordinator'], text, kind: 'done', ...args });
+  s.verify = (commit, args = {}, what = 'step 1') => s.post('check', `VERIFIED ${commit} ${what}`, { proofs: [PASS], touches: ['none'], ...args });
+  s.report = (args = {}) => s.call('swarm_report', { text: 'Built.', skipped: SKIPPED, ...args }).then(() => s.posts().at(-1).text);
+  s.plan = () => readPlan(appHome, s.id);
+  s.posts = () => readPosts(appHome, s.id);
+  s.edit = (f) => updatePlan(appHome, s.id, f);
+  s.write = (t) => fs.writeFileSync(planFile, t);
+  return s;
+}
+
+test('quest: a plan is proposed only with what it touches, points to judge and a level that is high enough', async () => {
+  const s = await quest({ text: QUEST.slice(0, QUEST.indexOf('## Proof')) }).start();
+  assert.match(await s.failures(), /"- Touches: "[^]*"## Eval"/);
+  s.write(withProof('Level: Standard', 'Touches: saved data'));
+  assert.match(await s.failures(), /needs Strict.*never lowered/);
+  s.write(QUEST.replace('src/core/', 'src/auth/'));
+  assert.match(await s.failures(), /needs Strict/);
+  s.write(withProof('Level: Strict', 'Touches: saved data'));
+  assert.equal(await s.failures(), '');
+  await s.srv.approve(s.id);
+  assert.deepEqual([s.plan().proofLevel, s.plan().proof.touches, s.plan().proof.points.length], ['Strict', ['saved data'], 1]);
+});
+
+test('quest: a VERIFIED without a command, its output, a pass, a commit and what it touches is not saved', async () => {
+  const s = await quest().approve();
+  const c = s.commit({ 'src/core/a.js': '1' });
+  await s.add('check');
+  assert.match(s.sent.at(-1), /proofs: \[/, 'the tester is told');
+  for (const [args, why] of [
+    [{ proofs: undefined }, /no proof/], [{ proofs: [] }, /no proof/], [{ touches: undefined }, /touches/], [{ touches: [] }, /touches/], [{ touches: ['stuff'] }, /stuff/],
+    [{ proofs: [{ ...PASS, command: '' }] }, /no command/], [{ proofs: [{ ...PASS, output: '' }] }, /no output/],
+    [{ proofs: [{ ...PASS, exit: 1 }] }, /did not pass/], [{ proofs: [{ ...PASS, exit: undefined }] }, /exit code/],
+    [{ proofs: [{ ...PASS, commit: s.git('rev-parse', 'HEAD~1') }] }, /older commit/], [{ proofs: [{ ...PASS, commit: 'abcdef1234' }] }, /git does not know/],
+    [{ proofs: 'npm test' }, /list/], [{ proofs: Array(21).fill(PASS) }, /20/], [{ proofs: [null] }, /command/],
+    [{ proofs: [{ ...PASS, output: '', log: '/etc/hosts' }] }, /not found/], [{ proofs: [{ ...PASS, output: '', log: '../board.jsonl' }] }, /not found/],
+    [{ answers: [{ n: 1, answer: 'no', seen: 'empty list' }] }, /point 1/],
+  ]) await assert.rejects(s.verify(c, args), (e) => why.test(e.message) && s.posts().every((p) => !p.verdict), JSON.stringify(args));
+  await s.post('check', `INCONCLUSIVE ${c} step 1: no device`);
+  await s.post('check', `NOT VERIFIED ${c} step 1: it hangs`, { proofs: [{ ...PASS, exit: 1 }] });
+  assert.equal(s.posts().at(-1).evidence.proofs[0].exit, 1, 'a failing run is worth saving');
+  fs.writeFileSync(path.join(s.appHome, 'data/herdr-swarm', s.id, 'logs/check.log'), 'long output');
+  await s.verify(c, { proofs: [{ ...PASS, output: undefined, log: 'check.log' }] });
+  const { evidence } = s.posts().at(-1);
+  assert.deepEqual([evidence.step, evidence.touches, evidence.proofs[0].commit, evidence.proofs[0].logBytes, evidence.proofs[0].by], ['1', ['none'], c, 11, 'check']);
+});
+
+test('quest: the report shows each proof with its command, output and commit, and what was not proven', async () => {
+  const s = await quest().approve();
+  await s.add('core-dev');
+  await s.add('check');
+  const base = s.git('rev-parse', 'HEAD');
+  const c = s.commit({ 'src/core/a.js': '1' });
+  await s.post('core-dev', 'TOUCHED: src/core/a.js', { proofs: [{ ...PASS, red: true, exit: 1, output: '1 fail', commit: base }] });
+  await s.verify(c);
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /Not run: the tests nearby[^]*everything again on the final commit[^]*skipped/);
+  assert.equal(s.plan().stage, 'forge');
+  await assert.rejects(s.report({ skipped: [{ check: 'nearby', why: ' ' }] }), /why/);
+  await assert.rejects(s.report({ skipped: [{ check: 'other', why: 'x' }] }), /none of nearby/);
+  const text = await s.report({ skipped: [{ check: 'nearby', why: 'the suite has them all' }, { check: 'final', why: 'one commit only' }] });
+  assert.match(text, /Level: Quick/);
+  assert.match(text, new RegExp(`Works, with its proof:\\n- Step 1 \\(core\\): \`npm test\` gave "5 pass, 0 fail" on ${c.slice(0, 7)} \\(#\\d+\\)`));
+  assert.match(text, /Not run: the tests nearby. Why: the suite has them all/);
+  assert.match(text, /point 1 has no answer/);
+  assert.doesNotMatch(text, /failed before the change/, 'the builder showed it');
+});
+
+test('quest: a whole-quest pass proves the final version, and the judge\'s last word counts', async () => {
+  const s = await quest().approve();
+  for (const n of ['check', 'judge']) await s.add(n, n === 'judge' ? { role: 'verifier', provider: 'claude', model: 'opus', effort: 'high', reason: 'the eval' } : {});
+  const c1 = s.commit({ 'src/core/a.js': '1' });
+  await s.verify(c1);
+  const say = (from, commit, answer) => s.post(from, 'the eval', { kind: 'review', answers: [{ n: 1, answer, seen: 'I opened the list', commit }] });
+  await say('judge', c1, 'no');
+  const c2 = s.commit({ 'docs/x.md': '1' });
+  await s.verify(c2, {}, 'whole quest');
+  await say('judge', c2, 'yes');
+  const text = await s.report();
+  assert.match(text, new RegExp(`Everything again on the final commit[^\\n]*on ${c2.slice(0, 7)}`));
+  assert.match(text, new RegExp(`Point 1, The list shows every quest. The judge on ${c2.slice(0, 7)}`));
+  await s.srv.personPost(s.id, 'go on');
+  await say('check', c2, 'no');
+  assert.match(await s.report(), /point 1 \("The list shows every quest."\): no/);
+  await s.srv.personPost(s.id, 'go on');
+  await say('judge', c2, 'yes');
+  assert.match(await s.report(), /point 1 \("The list shows every quest."\): no/, 'another judge does not overrule a no on the same commit');
+});
+
+test('quest: the level follows the real change, the tester and the plan, and never comes down', async () => {
+  const levelFor = async (files, args = {}) => {
+    const s = await quest().approve();
+    await s.add('check');
+    await s.verify(s.commit(files), args);
+    const text = await s.report();
+    return [/Level: (\w+)/.exec(text)[1], s.plan().proofLevel];
+  };
+  assert.deepEqual(await levelFor({ 'src/core/a.js': 'let a;\n' }), ['Quick', 'Quick']);
+  assert.deepEqual(await levelFor({ 'src/core/a.js': 'let a;\n' }, { touches: ['saved data'] }), ['Strict', 'Strict'], 'the tester says so');
+  assert.deepEqual(await levelFor({ 'src/core/a.js': 'let a;\n' }, { gated: ['two approvals never both win'] }), ['Strict', 'Strict']);
+  assert.deepEqual(await levelFor({ 'src/core/a.js': 'fs.writeFileSync(f, x);\n' }), ['Strict', 'Strict'], 'the change says so');
+  assert.deepEqual(await levelFor({ 'src/core/a.js': 'let a;\n'.repeat(50) }), ['Standard', 'Standard']);
+
+  const s = await quest().approve();
+  await s.add('check');
+  s.commit({ 'src/core/a.js': 'fs.writeFileSync(f, x);\n' });
+  await s.verify(s.commit({ 'src/core/b.js': 'let a;\n' }));
+  await assert.rejects(s.report({ skipped: SKIPPED.filter((x) => x.check !== 'security') }), /Strict[^]*security review/);
+  await s.report();
+  await s.srv.personPost(s.id, 'go on');
+  await s.verify(s.commit({ 'src/core/a.js': 'let a;\n' }));
+  assert.match(await s.report(), /Level: Strict/, 'once Strict, always Strict');
+  s.write(QUEST.replace('Level: Quick', 'Level: Quick, really'));
+  assert.equal(s.plan().proof.level, 'Quick', 'the file is not read again');
+});
+
+test('quest: the judge\'s points cannot change after the approval', async () => {
+  const s = await quest().approve();
+  await s.add('check');
+  await s.verify(s.commit({ 'src/core/a.js': '1' }));
+  s.write(QUEST.replace('every quest', 'some quests'));
+  await assert.rejects(s.report(), /"## Eval"[^]*point 1 was "The list shows every quest."/);
+  const other = path.join(s.tmp, 'other.md');
+  fs.writeFileSync(other, `${QUEST}2. One more.\n`);
+  await assert.rejects(s.call('swarm_plan', { title: 'Q', plan_file: other }), /point 2/);
+  s.write(QUEST);
+  await s.report();
+});
+
+test('quest: a formal model counts only for a rule the approved plan names', async () => {
+  const model = (rule) => ({ proofs: [{ ...PASS, check: 'model', rule }] });
+  const none = await quest().approve();
+  await none.add('check');
+  assert.doesNotMatch(none.sent.join('\n'), /TLA|Alloy|Lean/, 'no brief asks for one');
+  const c = none.commit({ 'src/core/a.js': '1' });
+  await assert.rejects(none.verify(c, model('two approvals never both win')), /approved plan/);
+  await none.verify(c, { gated: ['two approvals never both win'] });
+  assert.match(await none.report(), /Level: Strict[^]*No formal model: Warden would normally ask/);
+  const s = await quest({ text: withProof('Level: Strict', 'Touches: same time', `Formal: ${FORMAL}`) }).approve();
+  await s.add('check');
+  const d = s.commit({ 'src/core/a.js': '1' });
+  await assert.rejects(s.verify(d, model('another rule')), /approved plan/);
+  await s.verify(d, model('Two approvals never both win'));
+  assert.match(await s.report(), /Level: Formal[^]*A formal model of "two approvals never both win"/);
+});
+
+test('quest: proofs come only from the sender\'s own terminal, and only on a quest whose approved plan has them', async () => {
+  const s = await quest().approve();
+  await s.add('core-dev');
+  await s.add('check');
+  const c = s.commit({ 'src/core/a.js': '1' });
+  const as = (terminal, from) => s.make(terminal).callTool('swarm_post', { swarm_id: s.id, from, text: 'x', proofs: [{ ...PASS, commit: c }] });
+  await assert.rejects(as(s.members()['core-dev'].terminal, 'check'), /only @check/i);
+  await assert.rejects(as(s.members().check.terminal, 'coordinator'), /only @coordinator/i);
+  await as('t1', 'coordinator');
+  assert.equal(s.posts().at(-1).evidence.proofs[0].by, 'coordinator');
+  // Approved before these rules, or older than all of them: everything as it was.
+  for (const drop of [['proof', 'proofLevel'], ['proof', 'proofLevel', 'rules']]) {
+    const old = await quest().approve();
+    old.edit((p) => { for (const k of drop) delete p[k]; });
+    await old.add('check');
+    const e = old.commit({ 'src/core/a.js': '1' });
+    await assert.rejects(old.verify(e), /without proofs/);
+    await old.post('check', `VERIFIED ${e} step 1`);
+    old.write(QUEST.replace('every quest', 'some quests'));
+    await old.call('swarm_report', { text: 'Built.' });
+    assert.doesNotMatch(old.posts().at(-1).text, /How it was proven/);
+  }
+});
+
+test('quest: without git, and with a stopped quest, the report still goes out and says so', async () => {
+  const s = await quest({ git: false }).approve();
+  await s.add('check');
+  await s.verify('1234567');
+  assert.match(await s.report(), /Level: Standard[^]*the final commit is not known/);
+  const t = await quest().approve();
+  await t.call('swarm_decide', { kind: 'stopped', step: 'whole', why: 'the idea does not work', what: 'a new plan' });
+  await t.call('swarm_report', { text: 'x' });
+  assert.match(t.posts().at(-1).text, /Stopped[^]*Not proven:[^]*Step 1 \(core\)/);
+});
+
+test('diff: each file gets its own changed lines, names with spaces and renames too, and a mismatch gives none', () => {
+  const s = quest();
+  const a = s.commit({ 'old name.js': 'let a;\n'.repeat(9), 'b.js': '1\n' });
+  s.git('mv', 'old name.js', 'new name.js');
+  const b = s.commit({ 'new name.js': 'let a;\n'.repeat(9) + 'x\n', 'b.js': 'diff --git a/x b/x\n', 'å.bin': '\0\x01' });
+  const [stat, patch] = [['--numstat', '-z'], ['-p']].map((o) => execFileSync('git', ['-C', s.cwd, 'diff', '-M', ...o, a, b], { encoding: 'utf8' }));
+  const files = readDiff(stat, patch);
+  assert.deepEqual(files.map((f) => [f.from, f.path, f.adds, f.dels]), [[undefined, 'b.js', 1, 1], ['old name.js', 'new name.js', 1, 0], [undefined, 'å.bin', null, null]]);
+  assert.match(files[1].diff, /^diff --git[^]*\+x\n$/);
+  assert.ok(readDiff(stat, patch.slice(0, 40)).every((f) => f.diff === undefined));
+  assert.deepEqual(readDiff('', ''), []);
 });

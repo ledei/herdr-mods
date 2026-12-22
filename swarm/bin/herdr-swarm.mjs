@@ -50,7 +50,8 @@ import { EFFORTS, isChecker, startAs } from '../lib/agents.mjs';
 import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecision } from '../lib/decisions.mjs';
 import { clock, quotaOf, readUsage, usedUp } from '../lib/quota.mjs';
 import { VERDICT_RULE, changedFiles, parseVerdict, reportResults, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
-import { RULES, checkSmallJob, frozenAtApproval, keepFinishLine, newRules, pipelineFailures, stepsToProve } from '../lib/pipeline.mjs';
+import { AREAS, BUILDER_PROOF, CHECK_NAMES, PROOF_RULE, evidenceReport, gatherEvidence, onlyApprovedModels, proofLevel, readDiff, readEvidence, readProof, readSkipped } from '../lib/evidence.mjs';
+import { RULES, checkSmallJob, frozenAtApproval, keepEval, keepFinishLine, newRules, pipelineFailures, stepsToProve } from '../lib/pipeline.mjs';
 import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
 
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
@@ -854,6 +855,8 @@ export function createServer({
     return out;
   }
 
+  const stepOfMember = (plan, members, board, name) => planStepsOf(plan, members, board)?.find((s) => s.workers.includes(name))?.id ?? null;
+
   function writeGeneratedPlanFile(file, plan) {
     const tasks = Object.entries(plan.tasks ?? {});
     const threads = Array.isArray(plan.threads) ? plan.threads : [];
@@ -933,7 +936,7 @@ export function createServer({
         if (planFile !== (existingPlan.planFile ?? null)) throw refusal('Changing plan_file', 'send your change to @coordinator on the board instead.');
         if (coordTerminalOf(existingMembers) !== (existingMembers?.coordinator?.terminal ?? null)) throw refusal('Changing coordinator_terminal', 'post to @coordinator on the board instead.');
       }
-      if (args.plan_file !== undefined) keepFinishLine(existingPlan ?? {}, planFile ? readText(planFile) ?? '' : '');
+      if (args.plan_file !== undefined) for (const keep of [keepFinishLine, keepEval]) keep(existingPlan ?? {}, planFile ? readText(planFile) ?? '' : '');
       const readers = Object.values(existingMembers?.members ?? {}).filter((m) => m.status !== 'killed').length;
       const wasSmall = existingPlan?.smallJob;
       const smallJob = args.small_job === undefined || args.small_job === Boolean(wasSmall) ? wasSmall : args.small_job;
@@ -1272,6 +1275,7 @@ export function createServer({
       designs: readDesigns(paths.dir),
       questDir: paths.dir,
       verdictRule: newRules(plan) && !beforeApproval(plan) && isChecker(role) ? VERDICT_RULE : '',
+      proofRule: !plan.proof ? '' : isChecker(role) ? PROOF_RULE : BUILDER_PROOF,
     });
     const initialPrompt = args.nested_swarm && provider === 'agy' ? `/swarm ${briefEnvelope}` : briefEnvelope;
 
@@ -1443,16 +1447,25 @@ export function createServer({
     const member = person ? null : membersData.members?.[from];
     const tested = newRules(plan) && member ? parseVerdict(args.text)?.commit : null;
     const commit = tested ? await findCommit(plan, membersData.members, tested) : null; // asks git, so before the lock
-    const seat = member && newRules(plan) && env.HC_TERMINAL_ID ? seatIn(swarmId, env.HC_TERMINAL_ID) : from; // asks ps
+    const brought = person ? null : await bringEvidence(plan, membersData.members, args, { from, commit, said: tested }); // git and files, so before the lock
+    const seat = (member || brought) && newRules(plan) && env.HC_TERMINAL_ID ? seatIn(swarmId, env.HC_TERMINAL_ID) : from; // asks ps
     const entry = withSwarmLock(appHome, swarmId, () => {
       const { plan } = loadGatePlan(swarmId);
       let result = {};
+      const ownTerminal = (what) => {
+        if (seat !== from) throw new Error(`Not posted: only @${from} gives its own ${what}, from its own terminal, and this one (${env.HC_TERMINAL_ID}) ${seat ? `belongs to @${seat}` : 'belongs to nobody in this quest'}.`);
+      };
+      if (brought && !plan.proof) throw new Error('Not posted: this quest has no approved "## Proof" section, so post it without proofs, touches, gated and answers, and write the commands in the text.');
       if (member && newRules(plan) && !beforeApproval(plan)) {
         const steps = [...planFileSteps(plan), ...(plan.building ?? [])];
         const approved = readPosts(appHome, swarmId).findLast((p) => p.kind === 'approved')?.seq ?? 0;
-        result = takeVerdict(member, args, { told: member.briefSeq > approved, commit, steps: [...new Set(steps.map((s) => s.id))], ownStep: member.step ? stepFor(planFileSteps(plan), { step: member.step })?.id : null });
-        if (result.verdict && seat !== from) throw new Error(`Not posted: only @${from} gives its own test result, from its own terminal, and this one (${env.HC_TERMINAL_ID}) ${seat ? `belongs to @${seat}` : 'belongs to nobody in this quest'}.`);
+        result = takeVerdict(member, args, { told: member.briefSeq > approved, commit, steps: [...new Set(steps.map((s) => s.id))], ownStep: member.step ? stepFor(planFileSteps(plan), { step: member.step })?.id : null, evidence: plan.proof ? brought ?? {} : null });
+        if (result.verdict) ownTerminal('test result');
         note = result.note ?? null;
+      }
+      if (brought) {
+        ownTerminal('proof');
+        onlyApprovedModels(brought.proofs, plan.proof);
       }
       const agent = beforeApproval(plan) && Boolean(membersData.members?.[from]);
       if (agent) note = councilPost(plan, membersData.members, { from, to: mentions, text: args.text, kind: args.kind });
@@ -1467,6 +1480,7 @@ export function createServer({
         channel: args.channel || 'general',
         kind: result.kind || args.kind || 'message',
         ...(result.verdict ? { verdict: result.verdict } : {}),
+        ...(brought ? { evidence: { step: result.verdict?.step ?? stepOfMember(plan, membersData.members, readPosts(appHome, swarmId), from), ...brought } } : {}),
         ...(args.screenshot ? { screenshot: args.screenshot } : {}),
         ...(person ? { as_person: true } : {}),
       });
@@ -1476,6 +1490,40 @@ export function createServer({
       return entry;
     });
     return { swarmId, seq: entry.seq, from, mentions, ...(note ? { note } : {}), ...(await deliver(swarmId, membersData, entry)) };
+  }
+
+  /** What a post brings along as proof, with what only this side can know: full commits, the log's size and the sender. null when it brings nothing. */
+  async function bringEvidence(plan, members, args, { from, commit, said }) {
+    const given = readEvidence(args);
+    if (!given) return null;
+    const known = new Map(commit ? [[said, commit]] : []);
+    const full = async (ref) => {
+      const name = typeof ref === 'string' ? ref.trim().toLowerCase() : '';
+      if (!/^[0-9a-f]{7,64}$/.test(name)) return { commit: ref };
+      if (!known.has(name)) known.set(name, await findCommit(plan, members, name));
+      const { git, sha, repo } = known.get(name);
+      if (git && !sha && name !== said) throw new Error(`Not posted: git does not know the commit ${name}.`); // takeVerdict refuses the one it names itself
+      return { commit: sha ?? name, ...(repo ? { repo } : {}) };
+    };
+    const proofs = [];
+    for (const p of given.proofs) {
+      const at = await full(p?.commit ?? (p?.red ? undefined : said));
+      proofs.push({ ...readProof({ ...p, commit: at.commit }, { by: from, logBytes: logSize(plan.id, p?.log) }), ...(at.repo ? { repo: at.repo } : {}) });
+    }
+    const answers = [];
+    for (const a of given.answers) answers.push({ ...a, ...(await full(a.commit ?? said)), by: from });
+    return { ...given, proofs, answers };
+  }
+
+  /** The size of a log an agent names, undefined for one outside this quest's logs folder. */
+  function logSize(id, file) {
+    if (typeof file !== 'string' || !file.trim()) return undefined;
+    try {
+      const dir = fs.realpathSync(swarmPaths(appHome, id).logsDir);
+      const real = fs.realpathSync(path.resolve(dir, file.trim()));
+      const stat = fs.statSync(real);
+      return real.startsWith(dir + path.sep) && stat.isFile() ? stat.size : undefined;
+    } catch { return undefined; }
   }
 
   /**
@@ -1805,6 +1853,7 @@ export function createServer({
       block('Needs you', needsYou.length ? needsYou : ['- Nothing.']),
       ...(plan.finishLine ? [block('Finish line', [plan.finishLine.text])] : []),
       ...(tested ? [block('Tested', tested.lines)] : []),
+      ...(tested?.proof ? [tested.proof.text] : []),
       text,
       ...(answered.length ? [block('You answered', answered)] : []),
       ...(decided.length ? [block('Decided for you', decided)] : []),
@@ -1845,16 +1894,76 @@ export function createServer({
       const files = [await since(step.owns), step.addedOwns?.length ? await since(step.addedOwns) : []];
       changed.set(`${post.seq}/${step.id}`, files.includes(null) ? null : [...new Set(files.flat())]);
     }
-    return { sha: end.sha, changed };
+    return { sha: end.sha, repo: end.repo, ends, changed };
   }
 
-  // Throws when a building step has no result that counts for the final code. Steps 6 and later add their own checks here.
-  function testedNow(plan, posts, { sha, changed }) {
-    const { failures, lines, stopped } = reportResults(stepsToProve(plan, readText(plan.planFile)), posts, decisionsOf(posts).stopped, sha, (post, step) => changed.get(`${post.seq}/${step.id}`));
+  // What the proof part of the report needs from git: the real change since the quest began, and for each proof about the
+  // whole quest and each of the judge's answers, the files that changed after it.
+  async function proofFacts(plan, { repo, ends }) {
+    const { members } = readMembers(appHome, plan.id);
+    const { checks, answers } = gatherEvidence(readPosts(appHome, plan.id));
+    const changed = {};
+    for (const { commit, repo: at } of [...checks, ...answers]) {
+      if (!at || !ends.has(at) || changed[commit] !== undefined) continue;
+      changed[commit] = await changedFiles(gitIn(at), { from: commit, to: ends.get(at), owns: [], cwd: at, top: at });
+    }
+    const files = [];
+    for (const [at, end] of repo ? ends : []) {
+      const git = gitIn(at);
+      const start = await startOf(git, end, Object.values(members ?? {}).filter((m) => m?.repoRoot === at).map((m) => m.baseSha), plan.council?.approvedAt);
+      const diff = (...how) => git(['diff', '-M', '--no-ext-diff', '--no-textconv', '--no-color', ...how, start, end, '--']);
+      const [stat, patch] = start ? [await diff('--numstat', '-z'), await diff('-p')] : [];
+      if (stat?.code === 0) files.push(...readDiff(stat.stdout, patch.code === 0 ? patch.stdout : ''));
+    }
+    return { changed, files };
+  }
+
+  // Where the quest's change begins: before every worker's branch and the approval. Too early only counts more as changed.
+  async function startOf(git, end, branched, approvedAt) {
+    const before = Number.isFinite(approvedAt) ? (await git(['rev-list', '-1', '--first-parent', `--before=${new Date(approvedAt - 1000).toISOString()}`, end])).stdout.trim() : '';
+    const from = [...new Set([before, ...branched])].filter(Boolean);
+    const found = from.length ? await git(['merge-base', '--octopus', end, ...from]) : await git(['hash-object', '-t', 'tree', '/dev/null']); // all of it is new
+    return found.code === 0 ? found.stdout.trim() : null;
+  }
+
+  // Throws when a building step has no result that counts for the final code, or a check the level asks for has neither a
+  // proof nor a reason. The one place that decides whether the report may go out: later steps add their own checks here.
+  function testedNow(plan, posts, { sha, changed, proof }, skipped) {
+    const building = stepsToProve(plan, readText(plan.planFile));
+    const filesOf = (post, step) => changed.get(`${post.seq}/${step.id}`);
+    const { failures, lines, stopped, passed } = reportResults(building, posts, decisionsOf(posts).stopped, sha, filesOf);
     if (failures.length) {
       throw new Error(`Not reported yet: every building step needs a tester's VERIFIED for the code as it is at ${sha ? `the final commit ${sha.slice(0, 7)}` : 'the end'}.\n${failures.join('\n')}\nLet a tester check it again on that commit. Is the final commit not checked out in ${plan.cwd}? Pass it as commit. Does a step stay unfinished? Record it: swarm_decide with kind "stopped", its step, why, and what is needed; the report then opens with it.`);
     }
-    return { stopped, lines: [`- final commit: ${sha ? sha.slice(0, 7) : 'not known, this is no git repository'}`, ...lines] };
+    const tested = { stopped, lines: [`- final commit: ${sha ? sha.slice(0, 7) : 'not known, this is no git repository'}`, ...lines] };
+    if (!plan.proof) return tested;
+
+    const { touches, gated, checks, answers } = gatherEvidence(posts);
+    const { members } = readMembers(appHome, plan.id);
+    const writers = Object.keys(members ?? {}).filter((name) => !isChecker(members[name].role)).map((name) => ({ name, step: stepOfMember(plan, members, posts, name) }));
+    const steps = building.map((step) => {
+      const post = passed.get(step.id);
+      const reds = posts.filter((p) => p.evidence?.step === step.id).flatMap((p) => p.evidence.proofs.filter((x) => x.red).map((x) => ({ ...x, post: p.seq })));
+      return {
+        id: step.id,
+        title: step.name,
+        result: post?.verdict.result ?? 'stopped',
+        proofs: [...(post?.evidence?.proofs ?? []).filter((x) => !x.red).map((x) => ({ ...x, post: post.seq })), ...reds],
+        builders: [...step.owners, ...writers.filter((w) => w.step === step.id).map((w) => w.name)],
+        changed: post ? { [post.verdict.commit]: filesOf(post, step) } : {},
+      };
+    });
+    const level = proofLevel({ plan: plan.proof, approved: true, change: { files: proof.files, touches, gated }, saved: plan.proofLevel });
+    const report = evidenceReport({
+      level, steps, points: plan.proof.points, answers, proofs: checks, skipped,
+      testers: [...passed.values()].filter((p) => p.verdict.step !== 'whole').map((p) => p.from),
+      builders: [...building.flatMap((s) => s.owners), ...writers.map((w) => w.name)],
+      head: sha, changed: proof.changed,
+    });
+    if (report.unexplained.length && !stopped.some((d) => d.step === 'whole')) {
+      throw new Error(`Not reported yet: this quest runs at ${level.level} (${level.why.slice(0, 3).join('; ')}), and these checks have no proof and no reason.\n${report.unexplained.join('\n')}\nLet someone who did not build it run them and post the proof with that check. Does one not fit this work? Pass skipped: [{ check, why }]; the person reads the reason in the report.`);
+    }
+    return { ...tested, proof: report };
   }
 
   // The coordinator's report: forge to keep. The quest then pauses for the person.
@@ -1862,19 +1971,21 @@ export function createServer({
     const { id, plan: before } = loadGatePlan(args.swarm_id);
     requireCoordinator(id, 'swarm_report', 'post your result on the board for @coordinator instead.');
     const final = args.commit === undefined ? null : String(args.commit).trim();
+    const skipped = readSkipped(args.skipped);
     const facts = newRules(before) && before.building ? await codeSince(before, final) : null; // asks git, so before the lock
+    if (facts && before.proof) facts.proof = await proofFacts(before, facts);
     const entry = withSwarmLock(appHome, id, () => {
       const { plan } = loadGatePlan(id);
       const stage = stageOf(plan);
       if (stage !== 'forge') throw new Error(`swarm_report is for a running quest (stage forge); this one is at ${stage}.`);
-      keepFinishLine(plan, readText(plan.planFile));
+      for (const keep of [keepFinishLine, keepEval]) keep(plan, readText(plan.planFile));
       const posts = readPosts(appHome, id);
       if (newRules(plan) && plan.building && !facts) throw new Error('The plan was approved while the report was being made: report again.');
-      const tested = facts && testedNow(plan, posts, facts);
+      const tested = facts && testedNow(plan, posts, facts, skipped);
       // The post first: if it cannot be saved the quest stays in the forge, so it can be reported again.
       const entry = appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: reportText(String(args.text), plan, posts, tested), channel: 'general', kind: 'report' });
       questLog.stage(id, { from: 'forge', to: 'keep', by: 'swarm_report' });
-      updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'keep', updatedAt: now() }));
+      updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'keep', ...(tested?.proof ? { proofLevel: tested.proof.level } : {}), updatedAt: now() }));
       return entry;
     });
     return { swarmId: id, stage: 'keep', seq: entry.seq };
@@ -2377,6 +2488,7 @@ export function createServer({
         swarm_id: { type: 'string', description: 'Target swarm id.' },
         text: { type: 'string', description: 'The report: what was built and its proof. What needs the person, the finish line, the test results and the decisions are added by themselves.' },
         commit: { type: 'string', description: 'The final commit or branch, when it is not the one checked out in the quest\'s folder.' },
+        skipped: { type: 'array', maxItems: 20, items: { type: 'object', properties: { check: { type: 'string', enum: CHECK_NAMES }, why: { type: 'string' } }, required: ['check', 'why'] }, description: 'Checks this level asks for that nobody ran, each with why it does not fit this work. The person reads the reason.' },
       },
       required: ['swarm_id', 'text'],
       run: (args) => runSwarmReport(args),
@@ -2420,6 +2532,34 @@ export function createServer({
         kind: { type: 'string', description: 'Optional post kind (message, brief, review, done, blocked, stall).' },
         to: { type: 'array', items: { type: 'string' }, description: 'Optional explicit recipients. When given, @mentions in the body are not parsed.' },
         screenshot: { type: 'string', description: 'Optional absolute image path or screenshot caption.' },
+        proofs: {
+          type: 'array',
+          maxItems: 20,
+          description: 'What you ran yourself. A tester\'s VERIFIED needs at least one that passed.',
+          items: {
+            type: 'object',
+            properties: {
+              what: { type: 'string', description: 'What it shows, in a few words.' },
+              command: { type: 'string', description: 'Exactly what was run.' },
+              output: { type: 'string', description: 'What it printed, with the result at the end.' },
+              log: { type: 'string', description: 'Instead of output: a file in this quest\'s logs folder.' },
+              exit: { type: 'integer', description: 'The number it ended with: 0 is a pass.' },
+              commit: { type: 'string', description: 'The commit it ran on. Default: the one your test result names.' },
+              red: { type: 'boolean', description: 'true for the new test failing before the change.' },
+              check: { type: 'string', enum: CHECK_NAMES, description: 'The check of the quest\'s level it is for (evidence.md).' },
+              rule: { type: 'string', description: 'With check "model": the approved rule, word for word.' },
+            },
+            required: ['command', 'exit'],
+          },
+        },
+        touches: { type: 'array', items: { type: 'string', enum: [...AREAS, 'none'] }, description: 'Tester: what the change really touches, or ["none"].' },
+        gated: { type: 'array', items: { type: 'string' }, description: 'Rules in the change that Warden would ask a formal model for. None starts by itself.' },
+        answers: {
+          type: 'array',
+          maxItems: 40,
+          description: 'Judge: one answer for each point of "## Eval".',
+          items: { type: 'object', properties: { n: { type: 'integer' }, answer: { type: 'string', enum: ['yes', 'no', 'unclear'] }, seen: { type: 'string', description: 'What you did and what you saw.' }, commit: { type: 'string', description: 'The commit you used. Default: the one your test result names.' } }, required: ['n', 'answer', 'seen'] },
+        },
       },
       required: ['swarm_id', 'from', 'text'],
       run: (args) => runAgentPost(args),

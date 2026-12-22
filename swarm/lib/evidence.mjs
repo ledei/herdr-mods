@@ -15,7 +15,7 @@ export const CHECKS = {
   Strict: { challenge: 'a challenge by several models', security: 'a security review', stress: 'stress tests with many random cases' },
   Formal: { model: 'a formal model of each approved rule' },
 };
-const CHECK_NAMES = Object.values(CHECKS).flatMap((c) => Object.keys(c));
+export const CHECK_NAMES = Object.values(CHECKS).flatMap((c) => Object.keys(c));
 
 const rank = (level) => LEVELS.indexOf(level);
 const list = (x) => (Array.isArray(x) ? x : []);
@@ -38,6 +38,10 @@ function bare(text) {
   while (to > from && mark(text[to - 1])) to--;
   return text.slice(from, to);
 }
+
+/** What a tester adds to a VERIFIED, and a builder to the post that ends a step, in the words agents read. */
+export const PROOF_RULE = `A VERIFIED also needs proofs: [{ what, command, output (or log: a file in the quest's logs folder), exit, commit }] of what you ran yourself on that commit, and touches: what the change really touches, any of ${AREAS.map((a) => `"${a}"`).join(', ')}, or "none". Without them it is refused`;
+export const BUILDER_PROOF = 'put proofs: [{ what, command, output (or log: a file in the quest\'s logs folder), exit, commit }] in your last swarm_post: first the new test failing before your change, with red: true, then the run that passes. They do not verify your step: a tester runs them again';
 
 // ---- The plan's "## Proof" and "## Eval" sections ----
 
@@ -312,6 +316,22 @@ export function proofLevel({ plan = null, approved = false, owns = [], change = 
   return { level, why: reasons.filter(([l]) => l === level).map(([, because]) => because), problems, formal, notModelled };
 }
 
+/** The changed files as proofLevel reads them, from `git diff --numstat -z -M` and `git diff -M` of the same two commits. */
+export function readDiff(numstat, patch) {
+  const files = [];
+  const parts = numstat.split('\0');
+  for (let i = 0; i < parts.length; i++) {
+    const [adds, dels, name] = parts[i].split('\t', 2).concat(parts[i].split('\t').slice(2).join('\t'));
+    if (dels === undefined || !/^(\d+|-)$/.test(adds)) continue;
+    const count = (n) => (/^\d+$/.test(n) ? Number(n) : null);
+    files.push({ ...(name ? { path: name } : { from: parts[++i], path: parts[++i] }), adds: count(adds), dels: count(dels) });
+  }
+  // A changed line starts with +, - or a space, so this can only be the head of the next file.
+  const diffs = patch.split('\ndiff --git ').map((d, i) => (i ? `diff --git ${d}` : `${d}`));
+  // Numbers that differ mean that one of the two was cut off: then no file's lines count as read.
+  return diffs.length === files.length ? files.map((f, i) => ({ ...f, diff: `${diffs[i].trimEnd()}\n` })) : files;
+}
+
 // ---- One proof, and whether a step is verified ----
 
 const COMMIT = /^[0-9a-f]{7,64}$/i;
@@ -416,6 +436,71 @@ export function stepVerdict({ result, proofs, ...facts } = {}) {
   return { verified: !missing.length, missing, gaps };
 }
 
+// ---- What a post brings along ----
+
+const MAX_PROOFS = 20;
+
+/** The proofs, touches, gated rules and answers in a post, still as the agent wrote them; null when there are none. Throws on what cannot be read. */
+export function readEvidence({ proofs, touches, gated, answers } = {}) {
+  if ([proofs, touches, gated, answers].every((x) => x == null)) return null;
+  const many = (name, value, max) => {
+    if (value == null) return [];
+    if (!Array.isArray(value)) throw new Error(`Not posted: ${name} has to be a list.`);
+    if (value.length > max) throw new Error(`Not posted: ${name} has ${value.length} entries, at most ${max}. Put the ones that matter in this post.`);
+    return value;
+  };
+  const said = many('touches', touches, 20);
+  const { areas, unknown } = readAreas(said);
+  if (unknown.length) throw new Error(`Not posted: touches has ${unknown.slice(0, 5).map((u) => `"${u}"`).join(', ')}: use only ${AREAS.join(', ')}, or none.`);
+  return {
+    proofs: many('proofs', proofs, MAX_PROOFS),
+    ...(said.length ? { touches: areas.length ? areas : ['none'] } : {}),
+    gated: many('gated', gated, 20).map((rule) => flat(rule)).filter(Boolean),
+    answers: many('answers', answers, MAX_POINTS).map((a) => ({ n: a?.n, answer: flat(a?.answer, 60), seen: flat(a?.seen, 500), commit: a?.commit })),
+  };
+}
+
+/** Why a tester's VERIFIED on `commit` cannot be saved; empty when it can. Who may test is decided elsewhere (takeVerdict, reportResults). */
+export function passLacks(commit, { proofs, touches, answers } = {}) {
+  const { missing } = stepVerdict({ result: 'VERIFIED', proofs, builders: ['whoever built it'], head: commit });
+  const no = list(answers).filter((a) => a.answer.toLowerCase() !== 'yes');
+  return [
+    ...missing,
+    ...(list(touches).length ? [] : ['touches is missing: say what the change touches, or "none"']),
+    ...no.map((a) => `you answered point ${flat(a.n, 20)} with "${a.answer}", so this is no pass`),
+  ];
+}
+
+/** Throws for a formal model of a rule that the approved plan does not name: none runs without the person's yes. */
+export function onlyApprovedModels(proofs, plan) {
+  const odd = list(proofs).find((p) => p.check === 'model' && !list(plan?.formal).some((f) => sameRule(f.rule, p.rule)));
+  if (odd) throw new Error(`Not posted: a formal model runs only for a rule that the approved plan names, and "${flat(odd.rule) || 'no rule'}" is not one. Leave this proof out and give the rule in gated, so the report says that no model ran.`);
+}
+
+/** The checks the coordinator leaves out, each with its reason. Throws when one cannot be read. */
+export function readSkipped(skipped) {
+  if (skipped == null) return [];
+  if (!Array.isArray(skipped)) throw new Error('skipped has to be a list of { check, why }.');
+  return skipped.map((s) => {
+    if (!CHECK_NAMES.includes(s?.check)) throw new Error(`skipped: "${flat(s?.check, 60)}" is none of ${CHECK_NAMES.join(', ')}.`);
+    if (!flat(s.why)) throw new Error(`skipped: "${s.check}" has no why. The person reads it in the report.`);
+    return { check: s.check, why: flat(s.why) };
+  });
+}
+
+/** What counts from all posts: { touches, gated, checks, answers }. The passing run of a whole-quest result is the final check. */
+export function gatherEvidence(posts) {
+  const having = posts.filter((p) => p.evidence);
+  const all = (key) => having.flatMap((p) => list(p.evidence[key]));
+  const checks = having.flatMap((p) => p.evidence.proofs.filter((x) => !x.red).map((x) => ({ ...x, post: p.seq, check: x.check ?? (p.evidence.step === 'whole' ? 'final' : undefined) }))).filter((x) => x.check);
+  // Each judge's last word on a point; the newest one counts, unless another judge still says otherwise about that very commit.
+  const last = new Map();
+  for (const a of all('answers')) { const key = JSON.stringify([a.n, a.by]); last.delete(key); last.set(key, a); }
+  const byPoint = Map.groupBy(last.values(), (a) => a.n);
+  const answers = [...byPoint.values()].map((given) => given.find((a) => a.commit === given.at(-1).commit && a.answer.toLowerCase() !== 'yes') ?? given.at(-1));
+  return { touches: all('touches'), gated: all('gated'), checks, answers };
+}
+
 // ---- The eval ----
 
 const ANSWERS = ['yes', 'no', 'unclear'];
@@ -474,15 +559,18 @@ function checksFor({ level, formal }) {
 
 /**
  * The report's part about proof, built only from what was saved, so nothing is called working without a command, its
- * output and a commit: { level, proven, notProven, text }.
+ * output and a commit: { level, proven, notProven, unexplained, text }.
  * - `level` is proofLevel's answer for the final change.
  * - `steps` are { id, title, result, proofs, builders, changed }; a proof may carry `post`, its number on the board.
  * - `proofs` are those of the whole quest, each with the `check` it is for; `skipped` says { check, why }.
+ * - `testers` are those who tested a step: above Quick the judge should be someone else.
+ * `unexplained` are the checks of this level that have no proof at all and no reason: the report waits for those.
  */
-export function evidenceReport({ level = proofLevel(), steps = [], points = [], answers = [], proofs = [], skipped = [], builders, head, changed } = {}) {
+export function evidenceReport({ level = proofLevel(), steps = [], points = [], answers = [], proofs = [], skipped = [], testers = [], builders, head, changed } = {}) {
   const facts = factsOf({ builders, head, changed });
   const proven = [];
   const notProven = [];
+  const unexplained = [];
 
   for (const step of list(steps)) {
     const label = `Step ${flat(step.id, 20)} (${flat(step.title, 100)})`;
@@ -501,11 +589,15 @@ export function evidenceReport({ level = proofLevel(), steps = [], points = [], 
     notProven.push(...failing.map((p) => `- Failed: ${name}. \`${flat(p.command)}\` ended with exit code ${p.exit} on ${short(p.commit)}`));
     if (good.length || failing.length) continue;
     const why = flat(list(skipped).find((s) => s?.check === check)?.why);
-    notProven.push(`- Not run: ${name}. ${given.length ? `Its proof does not count: ${lacks[0].join('; ')}` : `Why: ${why || 'no reason given'}`}`);
+    if (!given.length && !why) unexplained.push(`- Not run: ${name} (${check})`);
+    notProven.push(`- Not run: ${name}. ${given.length ? `Its proof does not count: ${lacks.at(-1).join('; ')}` : `Why: ${why || 'no reason given'}`}`);
   }
 
   const { passed, missing, failed } = judge(points, answers, facts);
   for (const p of passed) proven.push(`- Point ${p.n}, ${flat(p.text)} The judge on ${short(p.commit)}: ${flat(p.seen)}`);
+  const known = new Set(list(testers).map(nameOf));
+  const tired = [...new Set(list(answers).map((a) => nameOf(a?.by)).filter((by) => known.has(by)))];
+  if (tired.length && level.level !== 'Quick') notProven.push(`- The judge: ${tired.map((by) => `@${flat(by, 60)}`).join(', ')} also tested a step, so nobody new looked at the whole`);
   for (const line of [...failed, ...missing]) notProven.push(`- The judge: ${line}`);
   for (const { rule, why } of level.notModelled) notProven.push(`- No formal model: Warden would normally ask for one of "${flat(rule)}", because ${flat(why)}. None was approved, so none ran.`);
 
@@ -515,5 +607,5 @@ export function evidenceReport({ level = proofLevel(), steps = [], points = [], 
     block('Works, with its proof:', proven),
     block('Not proven:', notProven),
   ].join('\n\n');
-  return { level: level.level, proven, notProven, text };
+  return { level: level.level, proven, notProven, unexplained, text };
 }

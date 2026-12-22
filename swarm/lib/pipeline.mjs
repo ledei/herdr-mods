@@ -1,6 +1,7 @@
 // The pipeline rules a plan has to follow, on top of gate.mjs. Each group has its own file; this one has the plan's
 // sections, the finish line and the approved designs.
 import { agentFailures, buildingSteps, parseAgents } from './agents.mjs';
+import { evalChanges, proofLevel, readProofPlan } from './evidence.mjs';
 import { FENCE, beforeApproval, parseSteps, section, stepName } from './gate.mjs';
 
 /** Written as `plan.rules` when a gated quest is created. A quest without it is older than these rules and finishes by the old ones. */
@@ -36,6 +37,25 @@ export function readFinishLine(text) {
 export function keepFinishLine(plan, text) {
   if (!plan.finishLine || text === null || finishLineOf(text) === plan.finishLine.text) return;
   throw new Error(`The finish line was approved with the plan and only the person can change it. "## Done when" in the plan file has to say exactly:\n${plan.finishLine.text}\nTo change it, ask: swarm_decide with kind "ask" and finish_line "<the new text>".`);
+}
+
+/** Throws when the plan file has other points for the judge than the approved ones. `text` as in keepFinishLine. */
+export function keepEval(plan, text) {
+  const changes = plan.proof && text !== null ? evalChanges(plan.proof.points, readProofPlan(text).points) : [];
+  if (changes.length) throw new Error(`The points in "## Eval" were approved with the plan, before anything was built, and stay as they are: ${changes.slice(0, 5).join('; ')}. Put them back in the plan file. Is a point wrong? Ask the person with swarm_decide, and say it in the report.`);
+}
+
+const ownsOf = (text) => parseSteps(text).flatMap((s) => s.owns);
+
+function proofFailures(text) {
+  const proof = readProofPlan(text);
+  return [...proof.problems, ...proofLevel({ plan: proof, owns: ownsOf(text) }).problems];
+}
+
+/** The approved proof plan and its level. Nothing for a plan proposed before these rules: that quest goes on without them. */
+function frozenProof(text) {
+  const proof = readProofPlan(text);
+  return proof.problems.length ? {} : { proof, proofLevel: proofLevel({ plan: proof, approved: true, owns: ownsOf(text) }).level };
 }
 
 function designFailures(text, { questId, designs = [] }) {
@@ -76,7 +96,7 @@ export function checkSmallJob(plan, small, readers) {
 }
 
 /** Every check a plan has to pass under these rules. A new group of rules adds its own function here. */
-const PLAN_CHECKS = [finishLineFailures, agentFailures, smallJobFailures, designFailures];
+const PLAN_CHECKS = [finishLineFailures, agentFailures, smallJobFailures, designFailures, proofFailures];
 export const pipelineFailures = (text, context) => PLAN_CHECKS.flatMap((check) => check(text, context));
 
 const buildingIn = (text, agents) => buildingSteps(parseSteps(text), agents).map((s) => ({ id: s.id, name: stepName(s), owners: [s.owner.toLowerCase()], owns: s.owns }));
@@ -96,5 +116,5 @@ export function stepsToProve(plan, text) {
 export function frozenAtApproval(text) {
   const line = finishLineOf(text);
   const team = parseAgents(text);
-  return { ...(line ? { finishLine: { text: line } } : {}), ...(team ? { size: team.size, agents: team.agents, building: buildingIn(text, team.agents) } : {}) };
+  return { ...(line ? { finishLine: { text: line } } : {}), ...(team ? { size: team.size, agents: team.agents, building: buildingIn(text, team.agents) } : {}), ...frozenProof(text) };
 }
