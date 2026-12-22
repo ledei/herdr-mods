@@ -1077,13 +1077,13 @@ private func frameOf(_ el: [String: Any]) -> CGRect? {
     let mine = stream
     do {
       let d = Device(try connect(u))
-      let att = try await d.sim.framebuffer.connect().attach()
+      let att = try await d.sim.framebuffer.connect().attach(), turn = try? await turned(d.sim)
       guard stream == mine else { att.cancel(); return }  // detached or attached again meanwhile
       d.attachment = att
       let p = try pointSize(d.sim)
       udid = u
       hid = HIDQueue(d) { [weak self] in self?.error($0) }
-      rotation = (try? att.initialConfiguration?.activeGeometry()).map { "\($0.rotation)" } ?? "upright"
+      rotation = turn.map { "\($0)" } ?? "upright"
       asked = nil
       view.points = CGSize(width: p.w, height: p.h)
       view.turns = max(0, rotations.firstIndex(of: rotation) ?? 0)

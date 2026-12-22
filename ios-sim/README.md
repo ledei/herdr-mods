@@ -150,6 +150,7 @@ herdr-simulator call simulator_describe '{"device":"Pixel_9"}'
 - **Devices**: an iOS UDID or name, an adb serial or an AVD name (or the panel's `android:<avd>`). A name two devices
   share is refused with the list. Commands that act need a device; `screenshot` and `describe` default to the only
   booted one.
+- **screenshot** is upright on a turned iPhone too, in the numbers `describe`, `tap`, `swipe` and `mark` use.
 - **view** says which device the Simulator panel shows, and adds a screenshot when it is booted. It reads
   `<home>/data/ios-sim/shown.json`, which the helper writes when it attaches a device and removes when it detaches or
   exits, so a closed or hidden panel shows none. For the panel as the person sees it, turned and fitted, use
