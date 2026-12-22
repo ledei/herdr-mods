@@ -552,8 +552,8 @@ test('what the panel shows is in words for a person; what an agent should do is 
   assert.deepEqual([/1 unmerged commit /.test(ahead.error), agentWords.test(ahead.error), /force: true/.test(ahead.todo)], [true, false, true]);
 });
 
-test('a quest over two repositories runs to its report, which names the final commit of each', async () => {
-  const { s, a, head, checked } = await inTwoRepos();
+for (const [what, plan] of [['', {}], [', also when a step changed files outside its own', { owns: () => 'src/p1/' }]]) test(`a quest over two repositories runs to its report, which names the final commit of each${what}`, async () => {
+  const { s, a, head, checked } = await inTwoRepos(plan);
   // Everybody who tests step 1, step 2 or the whole names both commits; step 3 lies in one.
   const post = s.post;
   s.post = (from, text, args = {}) => {
