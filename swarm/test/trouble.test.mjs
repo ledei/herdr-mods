@@ -135,6 +135,12 @@ test("a tester's result that is no pass never finishes a step; a clean review st
   assert.equal(step([said("VERIFIED"), said("NOT VERIFIED")]), "open", "it broke later");
   assert.equal(step([{ text: "NOT VERIFIED: two findings" }, { text: "Both are fixed, ok-to-merge" }], "reviewer"), "done");
   assert.equal(step([said("NOT VERIFIED", "3"), said("VERIFIED", "4")]), "open", "another step's pass does not cover it");
+  // Older posts say the step in their first line, or not at all: a newer result replaces them too.
+  assert.equal(step([{ text: "@coordinator NOT VERIFIED 0500c00 step 5. Two ways to get stuck.\nstep 7 is fine" }, said("VERIFIED", "5")]), "done");
+  assert.equal(step([{ text: "NOT VERIFIED 0500c00 step 5" }, said("VERIFIED", "4")]), "open");
+  assert.equal(step([{ text: "NOT VERIFIED the whole quest at 0500c00" }, said("VERIFIED", "whole")]), "done");
+  assert.equal(step([{ text: "NOT VERIFIED: it crashes" }, said("VERIFIED", "5")]), "done");
+  assert.equal(step([{ text: "NOT VERIFIED 0500c00 step 5" }, { text: "VERIFIED, all fixed" }]), "done", "without a step it speaks for all they tested");
   // Only testers give results: a builder's done post is one, whatever it starts with.
   assert.equal(step([{ kind: "done", text: "Not verified on Windows, the rest works" }], "builder"), "done");
 });

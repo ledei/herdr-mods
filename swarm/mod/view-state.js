@@ -162,13 +162,25 @@ function saysDone(p, name) {
 }
 
 const isTester = (m) => /^(verifier|tester|reviewer|judge)\b/i.test(String(m?.role || "").trim());
-/** A test result: `verdict` on the post (lib/verdicts.mjs), else how the text opens, as older posts have only that. */
-const resultOf = (p) => p.verdict?.result
-  ?? /^(?:[\s*_`>#]|@[a-z0-9-]+[:,]?)*(NOT VERIFIED|VERIFIED|INCONCLUSIVE)\b/i.exec(String(p.text || "").slice(0, 400))?.[1].toUpperCase() ?? null;
-/** A tester whose last word on some step was no pass: whatever else they posted, their step is not finished. A review without a result is a pass. */
+/** A test result, { result, step }: `verdict` on the post (lib/verdicts.mjs), else how the text opens, as older posts have only that; null for none. */
+function resultOf(p) {
+  if (p.verdict?.result) return p.verdict;
+  const line = String(p.text || "").trimStart().split("\n", 1)[0].slice(0, 400);
+  const result = /^(?:[\s*_`>#]|@[a-z0-9-]+[:,]?)*(NOT VERIFIED|VERIFIED|INCONCLUSIVE)\b/i.exec(line)?.[1].toUpperCase();
+  return result ? { result, step: /\bsteps? +(\d{1,3})\b/i.exec(line)?.[1] ?? (/\bwhole quest\b/i.test(line) ? "whole" : null) } : null;
+}
+/**
+ * A tester whose last word on some step was no pass: whatever else they posted, their step is not finished. A review
+ * without a result is a pass; one that names no step speaks for all they tested, until they name one.
+ */
 function notPassed(posts, name, m) {
   const last = new Map();
-  if (isTester(m)) for (const p of posts) if (p?.from === name && (resultOf(p) || p.kind === "review")) last.set(p.verdict?.step ?? "", resultOf(p) ?? "VERIFIED");
+  if (isTester(m)) for (const p of posts) {
+    const said = p?.from === name && (resultOf(p) ?? (p.kind === "review" ? { result: "VERIFIED" } : null));
+    if (!said) continue;
+    if (said.step) last.delete(""); else last.clear();
+    last.set(said.step ?? "", said.result);
+  }
   return [...last.values()].some((result) => result !== "VERIFIED");
 }
 

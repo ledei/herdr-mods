@@ -78,7 +78,7 @@ export function cut(text, max, pt = 9.5) {
     if (kept && Math.ceil((w + charWidth("…")) * pt) > max) break;
     kept += c;
   }
-  return `${kept}…`;
+  return `${kept.trimEnd()}…`;
 }
 
 /** The space inside a sign, and inside its trouble pill, left and right: less in a narrow room. */
