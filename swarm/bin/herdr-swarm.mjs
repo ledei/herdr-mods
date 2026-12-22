@@ -52,7 +52,7 @@ import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecisi
 import { clock, quotaOf, readUsage, usedUp } from '../lib/quota.mjs';
 import { VERDICT_RULE, changedFiles, commitsToOrder, notInFinal, ownedByNobody, parseVerdict, reportResults, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
 import { AREAS, BUILDER_PROOF, spots, CHECK_NAMES, LEVELS, PROOF_RULE, SKIP_NAMES, evidenceReport, gatherEvidence, onlyApprovedModels, proofLevel, readDiff, readEvidence, readProof, readSkipped } from '../lib/evidence.mjs';
-import { readRepos, standsAt } from '../lib/repos.mjs';
+import { readRepos, standsAt, within } from '../lib/repos.mjs';
 import { RULES, checkSmallJob, frozenAtApproval, keepEval, keepFinishLine, newRules, pipelineFailures, stepsToProve } from '../lib/pipeline.mjs';
 import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
 
@@ -1904,7 +1904,13 @@ export function createServer({
     // Approved by an engine from before the rules, or by an older one that took the place of this one for a while.
     const oldRules = plan.council?.approvedAt && !plan.building ? ['- This plan was approved under the old rules, so this report did not wait for a test result of each step. What was tested is in the text below.'] : [];
     if (!newRules(plan) && ![...needsYou, ...decided, ...answered, ...oldRules].length) return text;
-    const needs = [...needsYou, ...oldRules, ...(tested?.needs ?? []), ...(proven?.needs ?? [])];
+    const needs = [...(tested?.silence ?? []), ...(proven?.count ?? []), ...needsYou, ...oldRules, ...(tested?.needs ?? []), ...(proven?.needs ?? [])];
+    // A report that went out without some checks says why on one line for each.
+    const spread = (line) => {
+      const { seq, decision: d } = posts.find((p) => p.decision?.left && line.startsWith(`- #${p.seq} `)) ?? {};
+      if (!d) return line;
+      return [`- #${seq} Reported at ${d.level} without ${d.left.length} of its checks. Why, for each:`, ...d.left.map((l) => `  - ${l.name}: ${l.why}`), `  Evidence: ${d.evidence}. Undo: ${d.undo}.`].join('\n');
+    };
     const block = (title, lines) => [`## ${title}`, ...lines].join('\n');
     return [
       block('Needs you', needs.length ? needs : ['- Nothing.']),
@@ -1913,7 +1919,7 @@ export function createServer({
       ...(proven ? [proven.text] : []),
       text,
       ...(answered.length ? [block('You answered', answered)] : []),
-      ...(decided.length ? [block('Decided for you', decided)] : []),
+      ...(decided.length ? [block('Decided for you', decided.map(spread))] : []),
       ...(plan.putBack ? [block('Put back', [`- ${plan.putBack.text}`])] : []),
     ].join('\n\n');
   }
@@ -2079,15 +2085,29 @@ export function createServer({
     const all = new Map(ends);
     const unread = [];
     const cwd = standsAt(plan.cwd || process.cwd(), '.').dir;
+    const below = new Set();
     for (const { name, dir } of placesOf(plan, members)) {
       const top = await gitIn(dir)(['rev-parse', '--show-toplevel']);
       // A quest in a folder without git has nothing to read there.
-      if (top.code !== 0 && (here || top.code !== 128 || (dir !== cwd && !dir.startsWith(cwd + path.sep)))) unread.push(name);
-      else if (top.code !== 0) continue;
-      else {
+      if (top.code !== 0 && (here || top.code !== 128 || !within(dir, cwd))) unread.push(name);
+      else if (top.code !== 0) {
+        // But a repository in it is part of what the plan names, and one around it that git cannot open is no "no git".
+        for (let at = dir; at !== cwd; at = path.dirname(at)) if (fs.existsSync(path.join(at, '.git'))) below.add(at);
+        if (fs.existsSync(path.join(cwd, '.git'))) below.add(cwd);
+        const { found, all: seen } = reposIn(dir);
+        if (!seen) unread.push(name);
+        for (const inner of found) below.add(inner);
+      } else {
         const at = (await repos.named(top.stdout.trim())).repo ?? top.stdout.trim();
         if (!all.has(at)) all.set(at, (await gitIn(dir)(['rev-parse', 'HEAD'])).stdout.trim());
       }
+    }
+    const neighbours = new Set();
+    for (const dir of below) {
+      const at = (await repos.named(dir)).repo;
+      const head = at && await gitIn(at)(['rev-parse', 'HEAD']);
+      if (head?.code !== 0) unread.push(dir);
+      else if (!all.has(at)) { all.set(at, head.stdout.trim()); neighbours.add(at); }
     }
     const files = [];
     const read = [];
@@ -2098,10 +2118,25 @@ export function createServer({
       const [stat, patch] = start ? [await diff('--numstat', '-z'), await diff('-p')] : [];
       if (stat?.code !== 0 || patch.code !== 0) { unread.push(at); continue; }
       const here = readDiff(stat.stdout, patch.stdout);
-      files.push(...here);
+      if (neighbours.has(at) && !here.length) continue; // nobody touched it, and the plan does not name it
+      files.push(...here.map((f) => ({ ...f, repo: at })));
       read.push({ repo: at, from: start, to: end, changed: here.length > 0 });
     }
     return { homes, since, files, read, unread: [...new Set(unread)] };
+  }
+
+  /** The repositories inside a folder that is in none: { found, all }. `all` is false when it was too much to look through. */
+  function reposIn(dir) {
+    const found = [];
+    const folders = [dir];
+    for (let i = 0; i < folders.length; i++) {
+      if (i >= 5000) return { found, all: false };
+      let entries;
+      try { entries = fs.readdirSync(folders[i], { withFileTypes: true }); } catch { return { found, all: false }; }
+      if (entries.some((e) => e.name === '.git')) found.push(folders[i]);
+      else folders.push(...entries.filter((e) => e.isDirectory() && e.name !== 'node_modules').map((e) => path.join(folders[i], e.name)));
+    }
+    return { found, all: true };
   }
 
   // The folder each worker changed files in; of a worktree, the repository it is of.
@@ -2140,7 +2175,7 @@ export function createServer({
       repos: (id) => repos.of(id).repos, bare: (id) => repos.of(id).bare, cover, here, silent: (id) => repos.of(id).silent, quiet: (repo) => quiet.has(repo),
     });
     const shown = cover.filter((repo) => ends.has(repo));
-    if (silent) needs.unshift('- Git did not answer, also at the second try. The results below are what the testers said: nobody could check that the tested code is still the code at the end, or that all of it is committed.');
+    const silence = silent ? ['- Git did not answer, also at the second try. The results below are what the testers said: nobody could check that the tested code is still the code at the end, or that all of it is committed.'] : [];
     for (const { repo, top, sha, dirty, ahead, unknown, named } of outside) {
       const where = shown.length > 1 || top !== here ? ` in ${top}` : '';
       const files = `${dirty.slice(0, 5).join(', ')}${dirty.length > 5 ? ` and ${dirty.length - 5} more` : ''}`;
@@ -2156,23 +2191,26 @@ export function createServer({
       throw new Error(`Not reported yet: every building step needs a tester's VERIFIED for the code as it is at ${final.length ? `the final commit ${final.join(' and ')}` : 'the end'}.\n${failures.join('\n')}\nLet a tester check it again on that commit. Is the final commit not the one checked out there? Pass it as commit${final.length > 1 ? ', one for each repository with a comma between them' : ''}. Does a step stay unfinished? Record it: swarm_decide with kind "stopped", its step, why, and what is needed; the report then opens with it.`);
     }
     const none = silent ? 'not known, git did not answer' : 'not known, this is no git repository';
-    return { stopped, passed, needs, lines: [...(final.length ? final : [none]).map((commit) => `- final commit: ${commit}`), ...lines] };
+    return { stopped, passed, silence, needs, lines: [...(final.length ? final : [none]).map((commit) => `- final commit: ${commit}`), ...lines] };
   }
 
   /**
    * The level for the change as it is now, and whether nothing was to be built. A level that rose is saved at once, so it
-   * stays also when this report is refused, with what it was and why. One that only git's silence raised is not kept.
+   * stays also when this report is refused, with what it was and why. One that only git's silence or an empty list raised
+   * is not kept: the work may still come.
    * null for a quest whose approved plan has no "## Proof".
    */
-  function levelNow(plan, posts, { proof }) {
+  function levelNow(plan, posts, { proof, repos }) {
     if (!plan.proof) return null;
     if (!proof) throw new Error('The plan changed while the report was being made: report again.');
     const { files, read, unread } = proof;
     const { touches, gated } = gatherEvidence(posts);
-    const nothing = !stepsToProve(plan, readText(plan.planFile)).length && read.length > 0 && !files.length && !unread.length;
+    // What git shows decides this, not who owns a step. A path it cannot see may hold anything.
+    const seen = stepsToProve(plan, readText(plan.planFile)).every((s) => !repos.of(s.id).bare.length);
+    const nothing = seen && read.length > 0 && !files.length && !unread.length;
     const at = (change) => proofLevel({ plan: plan.proof, approved: true, change: { files, touches, gated, ...change }, saved: plan.proofLevel });
     const level = at({ unread, nothing });
-    const sure = unread.length ? at({ nothing: nothing || !files.length }) : level;
+    const sure = at({ nothing: !files.length });
     const rose = (p) => LEVELS.indexOf(sure.level) > LEVELS.indexOf(p.proofLevel);
     if (rose(plan)) {
       updatePlan(appHome, plan.id, (p) => (rose(p) ? Object.assign(p, { proofRise: { from: p.proofRise?.from ?? p.proofLevel, why: sure.why.slice(0, 3) }, proofLevel: sure.level, updatedAt: now() }) : p));
@@ -2195,11 +2233,16 @@ export function createServer({
     const writers = Object.keys(members ?? {}).filter((name) => members[name].workspace !== 'reviewer').map((name) => ({ name, step: stepOfMember(plan, members, posts, name) }));
     const steps = building.map((step) => {
       const by = passed.get(step.id) ?? []; // one for each repository its paths lie in
-      const { repos: homes, silent } = repos.of(step.id);
+      const { repos: homes, silent, bare } = repos.of(step.id);
       const files = by.flatMap(({ seq, verdict: { commit, named, repo } }) => [commit, named].map((name) => [name, changed.get(`${seq}/${step.id}/${repo}`)]));
+      const places = [...step.owns, ...(step.addedOwns ?? [])];
+      const mine = (at) => proof.files.filter((f) => f.repo === at).flatMap((f) => [f.path, f.from].filter(Boolean));
+      const idle = homes.length > 0 && !silent.length && !bare.length && !proof.unread.length
+        && homes.every((at) => proof.read.some((r) => r.repo === at) && ownedByNobody(mine(at), repos.paths(at, places)).length === mine(at).length);
       const reds = posts.filter((p) => p.evidence?.step === step.id).flatMap((p) => p.evidence.proofs.filter((x) => x.red).map((x) => ({ ...x, post: p.seq })));
       return {
         id: step.id,
+        idle,
         title: by.some((p) => p.verdict.step === 'whole') ? `${step.name}, tested again only with the whole quest` : step.name,
         result: by[0]?.verdict.result ?? 'stopped',
         proofs: [...by.flatMap((post) => (post.evidence?.proofs ?? []).filter((x) => !x.red).map((x) => ({ ...x, post: post.seq }))), ...reds],
@@ -2226,6 +2269,8 @@ export function createServer({
   /** What a report went out without, as one decision made for the person. */
   const leftOut = ({ level, left }) => ({
     kind: 'made',
+    level,
+    left,
     what: `Reported at ${level} without ${left.map((l) => l.name).join(', ')}.`,
     why: left.map((l) => `${l.name}: ${l.why}`).join('; '),
     evidence: 'the reasons in skipped, given with swarm_report',

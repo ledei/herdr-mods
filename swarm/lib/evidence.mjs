@@ -195,12 +195,15 @@ const LARGE = { lines: 800, files: 25 };
 const ALSO_SENSITIVE = /(^|[/._-])(login|logout|sign-?in|signup|oauth|privacy|checkout|database)([/._-]|$)/i;
 // Files without lines of their own. Any other file whose lines git does not show could be hiding code.
 const MEDIA = /\.(png|jpe?g|gif|webp|avif|ico|icns|heic|pdf|mp[34]|m4a|wav|mov|webm|woff2?|ttf|otf)$/i;
-const DATA_FILE = /\.(sql|db|sqlite3?)$|(^|\/)\.gitattributes$|(^|\/)\.env(\.[^/]*)?$|(^|\/)(requirements[^/]*\.txt|pyproject\.toml|cargo\.toml|go\.mod|gemfile|podfile)$/i;
+const DATA_FILE = /\.(sql|db|sqlite3?)$|(^|\/)\.gitattributes$|(^|\/)\.env(?!(?:\.[^/]*)?\.(?:example|sample|template|dist)$)(\.[^/]*)?$|(^|\/)(requirements[^/]*\.txt|pyproject\.toml|cargo\.toml|go\.mod|gemfile|podfile)$/i;
 // No path says that code saves data or takes a lock, so changed lines are read too. Finding nothing proves nothing.
 const IN_CODE = {
-  'saved data': /\b(?:(?:writeFile|appendFile|copyFile|unlink|rename|truncate|rm)Sync|writeFile|appendFile|writeTextFile|createWriteStream|unlink|SaveChanges(?:Async)?|localStorage|indexedDB|AsyncStorage|UserDefaults|SharedPreferences)\b|\b(?:insert\s+into|delete\s+from|(?:create|alter|drop)\s+table|update\s+[\w."[\]]{1,100}\s+set)\b|(?<!\w)_?(?:db|tx|client|_context|database|dbContext|prisma|knex|supabase|firestore|repo|repository)(?:\??\.\w{1,40}(?:\([^()]{0,80}\))?){0,3}\??\.(?:update|delete)(?:One|Many)?\(/i,
+  'saved data': /\b(?:(?:writeFile|appendFile|copyFile|unlink|rename|truncate|rm)Sync|writeFile|appendFile|writeTextFile|createWriteStream|unlink|SaveChanges(?:Async)?|localStorage|indexedDB|AsyncStorage|UserDefaults|SharedPreferences)\b|\b(?:insert\s+into|delete\s+from|(?:create|alter|drop)\s+table|update\s+[\w."[\]]{1,100}\s+set)\b|(?<!\w)_?(?:db|tx|_context|database|dbContext|prisma|knex|supabase|firestore|repo|\w{0,40}repository|(?:db|pg|sql|mysql|mongo|prisma|supabase)client)(?:\??\.\w{1,40}(?:\([^()]{0,80}\))?){0,3}\??\.(?:update|delete)(?:One|Many)?\(|(?<!\w)_?client(?:\??\.\w{1,40}(?:\([^()]{0,80}\))?){0,3}\??\.delete(?:One|Many)?\(/i,
   'same time': /\b(?:mutex|semaphore|atomics|interlocked|flock|beginTransaction|with\w{0,40}lock)\b/i,
 };
+// Many things are called `client`, and `update` on one means saved data only when the shown lines of its file name a database.
+const CLIENT_UPDATE = /(?<!\w)_?client(?:\??\.\w{1,40}(?:\([^()]{0,80}\))?){0,3}\??\.update(?:One|Many)?\(/i;
+const DATABASE = /(?<![a-z])(?:pg|postgres(?:ql)?|mysql2?|mariadb|sqlite3?|mssql|mongo(?:db|client|ose)?|prisma(?:client)?|supabase|firestore|redis|dynamodb|cassandra|typeorm|sequelize|knex|drizzle)(?![a-z])|(?<!\w)client\??\.from\(/i;
 const MAX_PATH = 1000;
 
 function readPath(raw) {
@@ -220,7 +223,8 @@ function areasInDiff(file) {
   const start = lines.findIndex((l) => l.startsWith('@@'));
   if (start < 0) return null;
   const changed = lines.slice(start).filter((l) => l[0] === '+' || l[0] === '-');
-  return Object.keys(IN_CODE).filter((area) => changed.some((l) => IN_CODE[area].test(l)));
+  const ofDatabase = changed.some((l) => CLIENT_UPDATE.test(l)) && DATABASE.test(file.diff);
+  return Object.keys(IN_CODE).filter((area) => (area === 'saved data' && ofDatabase) || changed.some((l) => IN_CODE[area].test(l)));
 }
 
 const inWords = (area) => (area === 'same time' ? 'things that happen at the same time' : area);
@@ -435,8 +439,8 @@ function lacksOf(proof, facts) {
  */
 export const missingProof = (proof, facts) => lacksOf(proof, factsOf(facts));
 
-/** Whether a step may count as VERIFIED: { verified, missing, gaps }. `gaps` do not stop it; the report tells them. */
-export function stepVerdict({ result, proofs, ...facts } = {}) {
+/** Whether a step may count as VERIFIED: { verified, missing, gaps }. `gaps` do not stop it; the report tells them. `idle` is a step that changed no files: no test can have failed before it. */
+export function stepVerdict({ result, proofs, idle = false, ...facts } = {}) {
   const known = factsOf(facts);
   const reds = list(proofs).filter((p) => p?.red);
   const greens = list(proofs).filter((p) => !p?.red);
@@ -449,7 +453,8 @@ export function stepVerdict({ result, proofs, ...facts } = {}) {
   }
   const redLacks = reds.map((p) => lacksOf(p, known));
   const gaps = [];
-  if (!reds.length) gaps.push('no test was shown that failed before the change');
+  if (idle) gaps.push('it changed no files');
+  else if (!reds.length) gaps.push('no test was shown that failed before the change');
   else if (redLacks.every((l) => l.length)) gaps.push(`the test that should have failed first does not count: ${redLacks[0].join('; ')}`);
   return { verified: !missing.length, missing, gaps };
 }
@@ -617,16 +622,17 @@ function checksFor({ level, formal }, nothing) {
 
 /**
  * The report's part about proof, built only from what was saved, so nothing is called working without a command, its
- * output and a commit: { level, proven, notProven, unexplained, needs, left, text }.
+ * output and a commit: { level, proven, notProven, unexplained, count, needs, left, text }.
  * - `level` is proofLevel's answer for the final change, `rise` is { from, why } when it went up after the approval.
  * - `sources` are the repositories the level was read from: { read: [{ repo, from, to }], unread: [names] }.
- * - `steps` are { id, title, result, proofs, builders, changed }; a proof may carry `post`, its number on the board.
+ * - `steps` are { id, title, result, proofs, builders, changed, idle }; a proof may carry `post`, its number on the board.
  * - `proofs` are those of the whole quest, each with the `check` it is for; `skipped` says { check, why }.
  * - `testers` are those who tested a step: above Quick the judge should be someone else.
  * - `nothing` says that nothing was to be built and nothing changed.
  * `unexplained` are the checks of this level, and the judge's points, that have no proof that counts and no reason: the
- * report waits for those. `needs` are the lines the person reads first: what failed, what the judge did not say yes to,
- * what was left out and how much passed. `left` are those left out with a reason, { name, why }.
+ * report waits for those. `count` is the line the report opens with, how much passed; empty when all did. `needs` are the
+ * lines the person reads first: what failed, what the judge did not say yes to and what was left out. `text` does not
+ * repeat them. `left` are those left out with a reason, { name, why }.
  */
 export function evidenceReport({ level = proofLevel(), rise = null, sources = null, steps = [], points = [], answers = [], proofs = [], skipped = [], testers = [], repos = [], builders, head, changed, git, nothing = false } = {}) {
   const facts = factsOf({ builders, head, changed, git });
@@ -665,7 +671,6 @@ export function evidenceReport({ level = proofLevel(), rise = null, sources = nu
     if (done && !failing.length) passes++;
     const why = whyLeft(check);
     const failed = failing.map((p) => `- Failed: ${name}. \`${flat(p.command)}\` ended with exit code ${p.exit} on ${onCommit(p.commit)}${isText(p.output) ? `: "${resultLine(p.output)}"` : ''}${why ? `. Why it is left: ${why}` : ''}`);
-    notProven.push(...failed);
     failures.push(...failed);
     if (done) continue;
     const old = open.length ? lacks.filter((l, i) => l.length && open.includes(given[i].repo)).at(-1) : null;
@@ -673,8 +678,7 @@ export function evidenceReport({ level = proofLevel(), rise = null, sources = nu
     if (why) left.push({ name: `${name}${failing.length ? ' (it failed)' : ''}`, why });
     else unexplained.push(`- ${name} (${check}). ${lack || 'Nobody ran it'}`);
     if (failing.length) continue;
-    skips.push(why ? `- Skipped: ${name}. Why: ${why}` : `- Not run: ${name}. ${lack || 'Why: no reason given'}`);
-    notProven.push(`- Not run: ${name}. ${[lack, (why || !lack) && `Why: ${why || 'no reason given'}`].filter(Boolean).join('. ')}`);
+    skips.push(`- ${why ? 'Skipped' : 'Not run'}: ${name}. ${[lack, (why || !lack) && `Why: ${why || 'no reason given'}`].filter(Boolean).join('. ')}`);
   }
 
   const { passed, missing, failed } = judge(points, answers, fresh, list(repos));
@@ -682,7 +686,6 @@ export function evidenceReport({ level = proofLevel(), rise = null, sources = nu
   const known = new Set(list(testers).map(nameOf));
   const tired = [...new Set(list(answers).map((a) => nameOf(a?.by)).filter((by) => known.has(by)))];
   if (tired.length && level.level !== 'Quick') notProven.push(`- The judge: ${tired.map((by) => `@${flat(by, 60)}`).join(', ')} also tested a step, so nobody new looked at the whole`);
-  for (const line of [...failed, ...missing]) notProven.push(`- The judge: ${line}`);
   const unjudged = whyLeft('eval');
   if (missing.length && unjudged) left.push({ name: 'the judge\'s answer to some or all points', why: unjudged });
   else if (missing.length) unexplained.push(`- the judge's answers (eval). ${missing.join('; ')}`);
@@ -692,6 +695,9 @@ export function evidenceReport({ level = proofLevel(), rise = null, sources = nu
   if (facts.noGit) notProven.push('- No commit: this folder has no git, so nothing shows that the files are still the ones that were tested');
 
   const count = passes < checks.length ? [`- ${passes} of the ${plural(checks.length, 'check')} that ${level.level} asks for passed. "How it was proven" below has the details.`] : [];
+  // Each of these is said once, at the top of the report.
+  const told = [...failures, ...judged, ...skips];
+  const above = told.length ? [`- ${notProven.length ? 'Also' : 'Not proven are'} the ${plural(told.length, 'line')} about checks and the judge under "Needs you" at the top.`] : [];
   const block = (title, lines) => `${title}\n${(lines.length ? lines : ['- Nothing.']).join('\n')}`;
   const text = [
     [
@@ -701,9 +707,9 @@ export function evidenceReport({ level = proofLevel(), rise = null, sources = nu
       ...(sources ? readFrom(sources) : []),
     ].join('\n'),
     block('Works, with its proof:', proven),
-    block('Not proven:', notProven),
+    block('Not proven:', [...notProven, ...above]),
   ].join('\n\n');
-  return { level: level.level, proven, notProven, unexplained, needs: [...failures, ...judged, ...skips, ...count], left, text };
+  return { level: level.level, proven, notProven: [...notProven, ...told], unexplained, count, needs: told, left, text };
 }
 
 /** Where the level comes from, and what it had to take on trust. */

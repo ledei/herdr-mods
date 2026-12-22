@@ -339,7 +339,7 @@ test('finish line: it changes only when the person names the question, and the r
   await assert.rejects(s.call('swarm_report', { text: 'x' }), /finish line/, 'the plan file has to say the same');
   s.write(PLAN.replace(DONE, OTHER));
   await s.call('swarm_report', { text: 'Built.' });
-  assert.match(s.posts().at(-1).text, /^## Needs you\n- The finish line was not checked on the final code: it changed in #\d+, after VERIFIED by @check/);
+  assert.match(s.posts().at(-1).text, /^## Needs you\n- \d of the \d [^\n]*\n- The finish line was not checked on the final code: it changed in #\d+, after VERIFIED by @check/);
   await s.srv.personPost(s.id, 'go on');
   await s.post('check', 'VERIFIED whole quest', 'done', ALL_PROVEN);
   await s.call('swarm_report', { text: 'Built.' });
@@ -756,7 +756,7 @@ test('results: the report waits until every building step is VERIFIED for the co
   commit({ 'src/ui/b.js': '3' });
   await s.call('swarm_decide', { kind: 'stopped', step: '2', why: 'two rounds fixed nothing', what: 'a real phone' });
   await report();
-  assert.match(s.posts().at(-1).text, /^## Needs you\n- Stopped: step 2.*two rounds fixed nothing.*a real phone/);
+  assert.match(s.posts().at(-1).text, /^## Needs you\n- \d of the \d [^\n]*\n- Stopped: step 2.*two rounds fixed nothing.*a real phone/);
   await s.srv.personPost(s.id, 'go on');
   await say(`VERIFIED ${git('rev-parse', 'HEAD')} step 2`);
   await report();
@@ -1113,7 +1113,7 @@ test('results: a changed file that no step owns needs a VERIFIED of the whole af
   commit({ 'README.md': '3' });
   await assert.rejects(report(), /README\.md.*no step owns/);
   await s.call('swarm_decide', { kind: 'stopped', step: 'whole', why: 'no time', what: 'one more look' });
-  assert.match(await report(), /^## Needs you\n- Stopped: whole/);
+  assert.match(await report(), /^## Needs you\n- \d of the \d [^\n]*\n- Stopped: whole/);
 });
 
 test('results: an uncommitted change in an owned file stops the report and is named; it can be left out, which the person reads', async () => {
@@ -1129,7 +1129,7 @@ test('results: an uncommitted change in an owned file stops the report and is na
 test('results: a finish line nobody checked on the final code is the person\'s to know first', async () => {
   const { s, c, commit, report } = await verified();
   const needs = (text) => text.split('\n\n')[0];
-  assert.match(needs(await report()), /^## Needs you\n- The finish line was not checked on the final code: nobody tested the whole quest/);
+  assert.match(needs(await report()), /^## Needs you\n- \d of the \d [^\n]*\n- The finish line was not checked on the final code: nobody tested the whole quest/);
   await s.post('check', `VERIFIED ${c} whole quest`, 'done', ALL_PROVEN);
   assert.equal(needs(await report()), '## Needs you\n- Nothing.');
   await s.post('check', `VERIFIED ${commit({ 'src/core/a.js': '2' })} step 1`);
@@ -1240,7 +1240,7 @@ test('repositories: a step with files in two needs a result in each, and the rep
   b.git('reset', '-q', '--hard', b.first);
   await say(`VERIFIED ${a.git('rev-parse', 'HEAD')} step 1`);
   await say(`VERIFIED ${a.git('rev-parse', 'HEAD')} whole quest`);
-  assert.match(await report(), new RegExp(`^## Needs you\n- The finish line was not checked on the final code: .*nobody tested it at a commit of ${b.cwd}`));
+  assert.match(await report(), new RegExp(`^## Needs you\n- \\d of the \\d [^\n]*\n- The finish line was not checked on the final code: .*nobody tested it at a commit of ${b.cwd}`));
   b.commit({ 'README.md': '2' });
   await assert.rejects(report(), /README\.md changed after the steps were tested \(in .*other\).*no step owns it/);
   s.write(ONE.replace('src/core/', 'src/core/, ../other/lib/, ../nowhere/notes/'));
@@ -1327,7 +1327,7 @@ test('repositories: one that was moved is found by its new path, and one that is
   fs.rmSync(moved, { recursive: true });
   await assert.rejects(report(), /NOT VERIFIED/);
   await s.call('swarm_decide', { kind: 'stopped', step: '1', why: 'the repository was deleted', what: 'where the code is now' });
-  assert.match(await report(STRICT), /^## Needs you\n- Stopped: step 1/);
+  assert.match(await report(STRICT), /^## Needs you\n- \d of the \d [^\n]*\n- Stopped: step 1/);
 });
 
 test('results: whoever owns a step gives no result that counts for it, also when the plan file made them its owner after they tested it', async () => {
@@ -1362,7 +1362,7 @@ test('results: a file no step owns that changed after the whole test needs a fin
   const c2 = commit({ 'README.md': '2' });
   await s.post('check', `VERIFIED ${c2} step 1`);
   await assert.rejects(report(without), /\(final\)[^\n]*README\.md changed since: run it again/);
-  assert.match(await report([...without, { check: 'final', why: 'only a typo changed' }]), /^## Needs you\n[^]*finish line was not checked on the final code[^]*everything again on the final commit\. Why: only a typo changed/);
+  assert.match(await report([...without, { check: 'final', why: 'only a typo changed' }]), /^## Needs you\n- \d of the \d [^\n]*\n[^]*finish line was not checked on the final code[^]*everything again on the final commit\.[^\n]* Why: only a typo changed/);
   await s.post('check', `VERIFIED ${c2} whole quest`);
   assert.doesNotMatch(await report(without), /final/);
 });
@@ -1409,6 +1409,10 @@ test('report: a quest the older engine approved goes out, and says that no test 
   fs.rmSync(path.join(old.appHome, 'data/herdr-swarm', old.id, 'approved.json'), { force: true });
   await old.call('swarm_report', { text: 'Built.' });
   assert.match(old.posts().at(-1).text, /approved under the old rules/);
+  const off = setup();
+  await off.start({ approval: false });
+  await off.call('swarm_report', { text: 'Built.' });
+  assert.equal(off.posts().at(-1).text, 'Built.', 'nobody approved that one');
 });
 
 test('repositories: a result without a commit is no pass for a repository that is gone, nor while git was silent an answer to a "no"', async () => {
