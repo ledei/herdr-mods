@@ -15,6 +15,8 @@ export const CHECKS = {
   Strict: { challenge: 'a challenge by several models', security: 'a security review', stress: 'stress tests with many random cases' },
   Formal: { model: 'a formal model of each approved rule' },
 };
+/** Checks that are somebody's opinion of the work, not a command's. */
+const OPINIONS = ['review', 'challenge', 'security'];
 export const CHECK_NAMES = Object.values(CHECKS).flatMap((c) => Object.keys(c));
 
 const rank = (level) => LEVELS.indexOf(level);
@@ -186,7 +188,9 @@ const LARGE = { lines: 800, files: 25 };
 // Added to Warden's list, and only ever raising the level: words the quest plan names, and files that are data or
 // dependencies whatever their ending says.
 const ALSO_SENSITIVE = /(^|[/._-])(login|logout|sign-?in|signup|oauth|privacy|checkout|database)([/._-]|$)/i;
-const DATA_FILE = /\.(sql|db|sqlite3?)$|(^|\/)(requirements[^/]*\.txt|pyproject\.toml|cargo\.toml|go\.mod|gemfile|podfile)$/i;
+// Files without lines of their own. Any other file whose lines git does not show could be hiding code.
+const MEDIA = /\.(png|jpe?g|gif|webp|avif|ico|icns|heic|pdf|mp[34]|m4a|wav|mov|webm|woff2?|ttf|otf)$/i;
+const DATA_FILE = /\.(sql|db|sqlite3?)$|(^|\/)\.gitattributes$|(^|\/)(requirements[^/]*\.txt|pyproject\.toml|cargo\.toml|go\.mod|gemfile|podfile)$/i;
 // No path says that code saves data or takes a lock, so changed lines are read too. Finding nothing proves nothing.
 const IN_CODE = {
   'saved data': /\b(?:(?:writeFile|appendFile|copyFile|unlink|rename|truncate|rm)Sync|writeFile|appendFile|writeTextFile|createWriteStream|unlink|SaveChanges(?:Async)?|localStorage|indexedDB|AsyncStorage|UserDefaults|SharedPreferences|setShared)\b|\b(?:insert\s+into|delete\s+from|(?:create|alter|drop)\s+table|update\s+[\w."[\]]{1,100}\s+set)\b/i,
@@ -230,8 +234,7 @@ function readChange(files) {
     const read = paths.map(readPath);
     const name = flat(paths[0], 120) || 'a file without a name';
     const counts = [file?.adds, file?.dels];
-    const counted = counts.every((n) => Number.isInteger(n) && n >= 0);
-    if (counted) lines += counts[0] + counts[1];
+    if (counts.every((n) => Number.isInteger(n) && n >= 0)) lines += counts[0] + counts[1];
     else unsure = true;
     if (read.some((p) => p.odd)) { reasons.push(['Strict', `${name} has a name that cannot be judged`]); docsOnly = false; continue; }
     if (read.some((p) => p.sensitive)) anySensitive = true;
@@ -240,8 +243,8 @@ function readChange(files) {
     docsOnly = false;
     if (read.every((p) => p.docs || p.exempt)) continue;
     const found = areasInDiff(file);
-    if (!found && counted) reasons.push(['Strict', `the changed lines of ${name} could not be read`]);
-    else if (!found) unsure = true; // a picture or another file without lines
+    if (!found && paths.every((p) => MEDIA.test(p))) unsure = true;
+    else if (!found) reasons.push(['Strict', `the changed lines of ${name} could not be read`]);
     for (const area of found ?? []) { areas.add(area); reasons.push(['Strict', `${name} has changed lines about ${inWords(area)}`]); }
   }
   const size = `${plural(lines, 'line')} in ${plural(files.length, 'file')}`;
@@ -375,11 +378,12 @@ export function readProof(input, { by, logBytes } = {}) {
   return Object.fromEntries(Object.entries(proof).filter(([, v]) => v !== undefined));
 }
 
-/** The facts every proof is held against, read once. */
-const factsOf = ({ builders, head, changed } = {}) => ({ builders: new Set(list(builders).map(nameOf).filter(Boolean)), head, changed: changed ?? {} });
+/** The facts every proof is held against, read once. `git: false` says that the folder has none, so there no commit is asked for. */
+const factsOf = ({ builders, head, changed, git } = {}) => ({ noGit: git === false, builders: new Set(list(builders).map(nameOf).filter(Boolean)), head, changed: changed ?? {} });
 
 /** Why something tested on `commit` does not speak for the final commit, or null. */
-function staleness(commit, { head, changed }) {
+function staleness(commit, { head, changed, noGit }) {
+  if (noGit) return null;
   if (!isCommit(commit)) return 'no commit: give the hash it ran on, 7 characters or more';
   if (!isCommit(head)) return 'the final commit is not known, so nothing can be held against it';
   const [a, b] = [commit.toLowerCase(), head.toLowerCase()];
@@ -408,7 +412,7 @@ function lacksOf(proof, facts) {
   }
   if (!Number.isInteger(p.exit)) lacks.push('no exit code: give the number the command ended with, 0 when it passed');
   else if (p.red ? p.exit === 0 : p.exit !== 0) lacks.push(p.red ? 'it ended with exit code 0, so it did not fail' : `it ended with exit code ${p.exit}, so it did not pass`);
-  if (p.red) return isCommit(p.commit) ? lacks : [...lacks, 'no commit: give the hash it failed on'];
+  if (p.red) return isCommit(p.commit) || facts.noGit ? lacks : [...lacks, 'no commit: give the hash it failed on'];
   return [...lacks, staleness(p.commit, facts), notIndependent(p.by, facts)].filter(Boolean);
 }
 
@@ -463,9 +467,9 @@ export function readEvidence({ proofs, touches, gated, answers } = {}) {
   };
 }
 
-/** Why a tester's VERIFIED on `commit` cannot be saved; empty when it can. Who may test is decided elsewhere (takeVerdict, reportResults). */
-export function passLacks(commit, { proofs, touches, answers } = {}) {
-  const { missing } = stepVerdict({ result: 'VERIFIED', proofs, builders: ['whoever built it'], head: commit });
+/** Why a tester's VERIFIED on `commit` cannot be saved; empty when it can. `git: false` for a folder without git. Who may test is decided elsewhere (takeVerdict, reportResults). */
+export function passLacks(commit, { proofs, touches, answers, git } = {}) {
+  const { missing } = stepVerdict({ result: 'VERIFIED', proofs, builders: ['whoever built it'], head: commit, git });
   const no = list(answers).filter((a) => a.answer.toLowerCase() !== 'yes');
   return [
     ...missing,
@@ -546,9 +550,11 @@ export function checkEval({ points, answers, ...facts } = {}) {
 
 // ---- The report ----
 
+const onCommit = (commit) => (isCommit(commit) ? short(commit) : 'no commit');
+
 function proofLine(label, p) {
   const last = isText(p.output) ? p.output.trimEnd().split('\n').at(-1) : `see ${p.log}`;
-  return `- ${label}: \`${flat(p.command)}\` gave "${flat(last)}" on ${short(p.commit)}${Number.isInteger(p.post) ? ` (#${p.post})` : ''}`;
+  return `- ${label}: \`${flat(p.command)}\` gave "${flat(last)}" on ${onCommit(p.commit)}${Number.isInteger(p.post) ? ` (#${p.post})` : ''}`;
 }
 
 const sameRule = (a, b) => flat(a).toLowerCase() === flat(b).toLowerCase();
@@ -569,42 +575,45 @@ function checksFor({ level, formal }) {
  * - `testers` are those who tested a step: above Quick the judge should be someone else.
  * `unexplained` are the checks of this level that have no proof that counts and no reason: the report waits for those.
  */
-export function evidenceReport({ level = proofLevel(), steps = [], points = [], answers = [], proofs = [], skipped = [], testers = [], builders, head, changed } = {}) {
-  const facts = factsOf({ builders, head, changed });
+export function evidenceReport({ level = proofLevel(), steps = [], points = [], answers = [], proofs = [], skipped = [], testers = [], builders, head, changed, git } = {}) {
+  const facts = factsOf({ builders, head, changed, git });
+  // The coordinator may run commands again, but it led the work, so it neither reviews nor judges it.
+  const fresh = factsOf({ builders: [...list(builders), 'coordinator'], head, changed, git });
   const proven = [];
   const notProven = [];
   const unexplained = [];
 
   for (const step of list(steps)) {
     const label = `Step ${flat(step.id, 20)} (${flat(step.title, 100)})`;
-    const { verified, missing, gaps } = stepVerdict({ head, changed, ...step });
+    const { verified, missing, gaps } = stepVerdict({ head, changed, git, ...step });
     if (verified) proven.push(...step.proofs.filter((p) => !p.red).map((p) => proofLine(label, p)));
     for (const lack of [...missing, ...gaps]) notProven.push(`- ${label}: ${lack}`);
   }
 
   for (const { check, name, rule } of checksFor(level)) {
     const given = list(proofs).filter((p) => p?.check === check && !p.red && (!rule || sameRule(p.rule, rule)));
-    const lacks = given.map((p) => lacksOf(p, facts));
+    const lacks = given.map((p) => lacksOf(p, OPINIONS.includes(check) ? fresh : facts));
     const good = given.filter((p, i) => !lacks[i].length);
     // A run that fails on the final code is told, also when another run of the same check passed.
     const failing = given.filter((p) => Number.isInteger(p.exit) && p.exit !== 0 && !staleness(p.commit, facts));
     proven.push(...good.map((p) => proofLine(`${name[0].toUpperCase()}${name.slice(1)}${p.what ? `, ${flat(p.what)}` : ''}`, p)));
     const why = flat(list(skipped).find((s) => s?.check === check)?.why);
-    notProven.push(...failing.map((p) => `- Failed: ${name}. \`${flat(p.command)}\` ended with exit code ${p.exit} on ${short(p.commit)}${why ? `. Why it is left: ${why}` : ''}`));
+    notProven.push(...failing.map((p) => `- Failed: ${name}. \`${flat(p.command)}\` ended with exit code ${p.exit} on ${onCommit(p.commit)}${why ? `. Why it is left: ${why}` : ''}`));
     if (good.length) continue;
     const lack = given.length ? `Its proof does not count: ${lacks.at(-1).join('; ')}` : '';
-    // Without git no proof can be held against a final commit, so there one that was given is enough to go on.
-    if (!why && !(lack && !isCommit(head))) unexplained.push(`- ${name} (${check}). ${lack || 'Nobody ran it'}`);
+    if (!why) unexplained.push(`- ${name} (${check}). ${lack || 'Nobody ran it'}`);
     if (!failing.length) notProven.push(`- Not run: ${name}. ${[lack, (why || !lack) && `Why: ${why || 'no reason given'}`].filter(Boolean).join('. ')}`);
   }
 
-  const { passed, missing, failed } = judge(points, answers, factsOf({ builders: [...list(builders), 'coordinator'], head, changed }));
-  for (const p of passed) proven.push(`- Point ${p.n}, ${flat(p.text)} The judge on ${short(p.commit)}: ${flat(p.seen)}`);
+  const { passed, missing, failed } = judge(points, answers, fresh);
+  for (const p of passed) proven.push(`- Point ${p.n}, ${flat(p.text)} The judge on ${onCommit(p.commit)}: ${flat(p.seen)}`);
   const known = new Set(list(testers).map(nameOf));
   const tired = [...new Set(list(answers).map((a) => nameOf(a?.by)).filter((by) => known.has(by)))];
   if (tired.length && level.level !== 'Quick') notProven.push(`- The judge: ${tired.map((by) => `@${flat(by, 60)}`).join(', ')} also tested a step, so nobody new looked at the whole`);
   for (const line of [...failed, ...missing]) notProven.push(`- The judge: ${line}`);
   for (const { rule, why } of level.notModelled) notProven.push(`- No formal model: Warden would normally ask for one of "${flat(rule)}", because ${flat(why)}. None was approved, so none ran.`);
+
+  if (facts.noGit) notProven.push('- No commit: this folder has no git, so nothing shows that the files are still the ones that were tested');
 
   const block = (title, lines) => `${title}\n${(lines.length ? lines : ['- Nothing.']).join('\n')}`;
   const text = [

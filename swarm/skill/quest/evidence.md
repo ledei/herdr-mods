@@ -47,7 +47,7 @@ If a check does not fit the work, skip it and say why: `skipped: [{ check, why }
 - `command`: exactly what was run, so that someone else can run it again. Over 1,000 characters: put it in a script.
 - `output`: what it printed, with the result at the end. Or `log`: a file in the quest's `logs` folder.
 - `exit`: the number the command ended with. Only 0 is a pass, so a script that expects a failure ends with 0 when it saw that failure.
-- `commit`: the commit it ran on. Without it, the one your test result names.
+- `commit`: the commit it ran on. Without it, the one your test result names. A folder without git has none: leave it out, the rest is still needed.
 - `what`: in a few words, what it shows.
 
 For a review, `command` is the diff you read (`git diff <base>..<head>`) and `output` is what you found. `exit` is 0 only when you found nothing that has to be fixed first, otherwise 1.

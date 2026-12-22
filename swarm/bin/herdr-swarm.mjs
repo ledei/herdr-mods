@@ -1459,14 +1459,14 @@ export function createServer({
       if (member && newRules(plan) && !beforeApproval(plan)) {
         const steps = [...planFileSteps(plan), ...(plan.building ?? [])];
         const approved = readPosts(appHome, swarmId).findLast((p) => p.kind === 'approved')?.seq ?? 0;
-        result = takeVerdict(member, args, { told: member.briefSeq > approved, commit, steps: [...new Set(steps.map((s) => s.id))], ownStep: member.step ? stepFor(planFileSteps(plan), { step: member.step })?.id : null, evidence: plan.proof ? brought ?? {} : null });
+        result = takeVerdict(member, args, { told: member.briefSeq > approved, commit, steps: [...new Set(steps.map((s) => s.id))], ownStep: member.step ? stepFor(planFileSteps(plan), { step: member.step })?.id : null, evidence: plan.proof ? { ...brought?.evidence, git: brought?.git } : null });
         if (result.verdict) ownTerminal('test result');
         note = result.note ?? null;
       }
       if (brought) {
         if (!member && from !== 'coordinator') throw new Error(`Not posted: @${from} is nobody in this quest, so its proof cannot count.`);
         ownTerminal('proof');
-        onlyApprovedModels(brought.proofs, plan.proof);
+        onlyApprovedModels(brought.evidence.proofs, plan.proof);
       }
       const agent = beforeApproval(plan) && Boolean(membersData.members?.[from]);
       if (agent) note = councilPost(plan, membersData.members, { from, to: mentions, text: args.text, kind: args.kind });
@@ -1481,7 +1481,7 @@ export function createServer({
         channel: args.channel || 'general',
         kind: result.kind || args.kind || 'message',
         ...(result.verdict ? { verdict: result.verdict } : {}),
-        ...(brought ? { evidence: { step: result.verdict?.step ?? stepOfMember(plan, membersData.members, readPosts(appHome, swarmId), from), ...brought } } : {}),
+        ...(brought ? { evidence: { step: result.verdict?.step ?? stepOfMember(plan, membersData.members, readPosts(appHome, swarmId), from), ...brought.evidence } } : {}),
         ...(args.screenshot ? { screenshot: args.screenshot } : {}),
         ...(person ? { as_person: true } : {}),
       });
@@ -1513,7 +1513,8 @@ export function createServer({
     }
     const answers = [];
     for (const a of given.answers) answers.push({ ...a, ...(await full(a.commit ?? said)), by: from });
-    return { ...given, proofs, answers };
+    const git = (known.size ? [...known.values()][0] : await findCommit(plan, members, 'HEAD')).git;
+    return { evidence: { ...given, proofs, answers }, git };
   }
 
   /** The size of a log an agent names, undefined for one outside this quest's logs folder. */
@@ -1896,7 +1897,7 @@ export function createServer({
       const files = [await since(step.owns), step.addedOwns?.length ? await since(step.addedOwns) : []];
       changed.set(`${post.seq}/${step.id}`, files.includes(null) ? null : [...new Set(files.flat())]);
     }
-    return { sha: end.sha, repo: end.repo, ends, changed };
+    return { sha: end.sha, repo: end.repo, git: end.git, ends, changed };
   }
 
   // What the proof part of the report needs from git: the real change since the quest began, and for each proof about the
@@ -1935,7 +1936,7 @@ export function createServer({
 
   // Throws when a building step has no result that counts for the final code, or a check the level asks for has neither a
   // proof nor a reason. The one place that decides whether the report may go out: later steps add their own checks here.
-  function testedNow(plan, posts, { sha, changed, proof }, skipped) {
+  function testedNow(plan, posts, { sha, git, changed, proof }, skipped) {
     const building = stepsToProve(plan, readText(plan.planFile));
     const filesOf = (post, step) => changed.get(`${post.seq}/${step.id}`);
     const { failures, lines, stopped, passed } = reportResults(building, posts, decisionsOf(posts).stopped, sha, filesOf);
@@ -1965,7 +1966,7 @@ export function createServer({
       level, steps, points: plan.proof.points, answers, proofs: checks, skipped,
       testers: [...passed.values()].filter((p) => p.verdict.step !== 'whole').map((p) => p.from),
       builders: [...building.flatMap((s) => s.owners), ...writers.map((w) => w.name)],
-      head: sha, changed: proof.changed,
+      head: sha, changed: proof.changed, git,
     });
     if (report.unexplained.length && !stopped.some((d) => d.step === 'whole')) {
       throw new Error(`Not reported yet: this quest runs at ${level.level} (${level.why.slice(0, 3).join('; ')}), and these checks have no proof and no reason.\n${report.unexplained.join('\n')}\nLet someone who did not build it run them and post the proof with that check. Does one not fit this work? Pass skipped: [{ check, why }]; the person reads the reason in the report.`);

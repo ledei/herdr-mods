@@ -64,8 +64,11 @@ test('level: a file name that only looks harmless does not make the work Quick',
 test('level: renames count with both names, deleted files count, and what cannot be read is never Quick', () => {
   assert.equal(ofPath('docs/old.md', { status: 'renamed', from: 'src/auth/roles.ts' }), 'Strict');
   assert.equal(ofPath('src/permissions.ts', { status: 'deleted', adds: 0, dels: 9 }), 'Strict');
-  for (const more of [{ adds: undefined }, { adds: -5 }, { adds: '3' }, { adds: NaN }, { dels: null }]) assert.equal(ofPath('src/a.ts', { ...more, diff: undefined }), 'Standard', JSON.stringify(more));
-  assert.equal(ofPath('src/a.ts', { diff: undefined }), 'Strict', 'it has changed lines that nobody could read');
+  for (const more of [{ adds: undefined }, { adds: -5 }, { adds: '3' }, { adds: NaN }, { dels: null }, {}]) {
+    assert.equal(ofPath('src/a.ts', { ...more, diff: undefined }), 'Strict', `it has lines that nobody could read: ${JSON.stringify(more)}`);
+    assert.equal(ofPath('art/a.png', { adds: null, dels: null, ...more, diff: undefined }), 'Standard', 'a picture has none');
+  }
+  assert.equal(ofPath('.gitattributes'), 'Strict', 'it can hide lines');
   for (const c of [change(), {}, { files: 'src/a.ts' }]) assert.equal(levelOf({ change: c }), 'Standard');
   for (const f of [null, 'src/a.ts', {}, { path: '' }, { path: 7 }]) assert.equal(levelOf({ change: { files: [f] } }), 'Strict', JSON.stringify(f));
   assert.equal(levelOf(), 'Standard');
@@ -291,6 +294,13 @@ test('step: VERIFIED needs a command, its output and a commit, from someone who 
   assert.equal(run({ proofs: [proof({ by: 'engine' })] }).verified, false);
   assert.equal(run({ proofs: [proof({ commit: OLD })] }).verified, false);
   for (const result of ['NOT VERIFIED', 'INCONCLUSIVE', 'verified-ish', undefined]) assert.equal(run({ result }).verified, false, String(result));
+});
+
+test('step: a folder without git needs the command and its output, and no commit', () => {
+  const facts = { result: 'VERIFIED', builders: ['dev'], git: false };
+  assert.equal(stepVerdict({ ...facts, proofs: [proof({ commit: undefined })] }).verified, true);
+  for (const more of [{ command: '' }, { output: '' }, { exit: 1 }, { by: 'dev' }]) assert.equal(stepVerdict({ ...facts, proofs: [proof({ commit: undefined, ...more })] }).verified, false, JSON.stringify(more));
+  for (const git of [true, undefined, null]) assert.equal(stepVerdict({ ...facts, git, proofs: [proof({ commit: undefined })] }).verified, false, 'only when git is known to be missing');
 });
 
 test('step: the test that failed first is asked for, and may be the builder\'s own from an older commit', () => {
@@ -637,8 +647,11 @@ test('quest: proofs come only from the sender\'s own terminal, and only on a que
 test('quest: without git, and with a stopped quest, the report still goes out and says so', async () => {
   const s = await quest({ git: false }).approve();
   await s.add('check');
+  for (const proofs of [[], [{ ...PASS, command: '' }], [{ ...PASS, output: '' }], [{ ...PASS, exit: 1 }]]) await assert.rejects(s.verify('1234567', { proofs }), /does not count/, 'command and output are needed there too');
+  await s.post('check', 'the tests nearby', { kind: 'review', proofs: [{ ...PASS, check: 'nearby' }] });
   await s.verify('1234567');
-  assert.match(await s.report(), /Level: Standard[^]*the final commit is not known/);
+  const text = await s.report({ skipped: SKIPPED.filter((x) => x.check !== 'nearby') });
+  assert.match(text, /Level: Standard[^]*Step 1 \(core\): `npm test` gave "5 pass, 0 fail"[^]*The tests nearby, the suite: `npm test` gave "5 pass, 0 fail" on no commit[^]*Not proven:[^]*no git/);
   const t = await quest().approve();
   await t.call('swarm_decide', { kind: 'stopped', step: 'whole', why: 'the idea does not work', what: 'a new plan' });
   await t.call('swarm_report', { text: 'x' });
@@ -657,7 +670,7 @@ test('diff: each file gets its own changed lines, names with spaces and renames 
   const cut = readDiff(stat, patch.slice(0, 40));
   assert.ok(cut.every((f) => f.diff === undefined));
   assert.equal(levelOf({ change: { files: cut } }), 'Strict', 'lines nobody could read');
-  assert.equal(levelOf({ change: { files: [files[2]] } }), 'Standard', 'a picture has no lines');
+  assert.equal(levelOf({ change: { files: [files[2]] } }), 'Strict', 'a file with hidden lines');
   assert.deepEqual(readDiff('', ''), []);
 });
 
@@ -696,6 +709,10 @@ test('quest: the judge is new to the work: no builder, no coordinator, and above
   }
   await answer('check');
   assert.match(await s.report(), /@check also tested a step/);
+  await s.srv.personPost(s.id, 'go on');
+  for (const check of ['review', 'nearby']) await s.post('coordinator', 'a check', { kind: 'message', proofs: [{ ...PASS, what: undefined, check, commit: c }] });
+  const text = await s.report();
+  assert.match(text, /Works[^]*The tests nearby: `npm test`[^]*Not proven[^]*a fresh reviewer. Its proof does not count: @coordinator led/, 'it can run tests again, not review its own quest');
   await assert.rejects(s.make(undefined).callTool('swarm_post', { swarm_id: s.id, from: 'ghost', text: 'x', touches: ['none'] }), /nobody in this quest/);
 });
 
