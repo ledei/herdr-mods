@@ -1321,7 +1321,7 @@ export default class SwarmStudio extends View {
       const { n, a, pl, card } = w, visitor = Boolean(card) && (card !== pl.card || Boolean(n.visiting)), still = !a || a.state !== "walk";
       const word = doing(n, card, { ring: pl.ring });
       return {
-        name: n.title ?? (n.isCoordinator || n.desk ? "Coordinator" : n.name), key: n.name, color: n.providerMeta.color, card, visitor, settled: still, focused: n.name === picked,
+        name: n.title ?? (n.isCoordinator || n.desk ? "Coordinator" : n.name), key: n.name, color: n.providerMeta.color, card, slot: pl.slot, visitor, settled: still, focused: n.name === picked,
         // Somebody on the way, or visiting, shows the name alone, unless they need somebody.
         status: NEED[word] || (w.settled && card) ? word : "", dir: w.settled ? pl.dir : w.pose.dir, hx: w.hx, hy: w.hy + (w.seated ? 6 : 0),
       };

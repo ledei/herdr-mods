@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { HALL } from "../mod/hall-data.js";
 import { findPath, isWalkable, slotOf, roomData, assignRooms, newHallMemo, mergeMemo, fitStage } from "../mod/hall.js";
 import { frontOf } from "../mod/house.js";
-import { doing } from "../mod/labels.js";
+import { doing, labelRects } from "../mod/labels.js";
 import {
   MAP_KEEP, VISITOR_SLOTS, TAB_COLORS, sideView, screens, pauseControl, orchestratorSlot, houses,
 } from "../mod/side-view.js";
@@ -496,6 +496,16 @@ test("the words under each desk", () => {
   assert.equal(doing(node("coordinator"), "orchestrator"), "overseeing");
   assert.equal(doing(node("trust", { role: "coordinator", desk: true }), "keep"), "coordinating");
   assert.equal(doing(node("coordinator"), "keep"), "coordinating");
+});
+
+test("under its desk the orchestrator's name keeps to the desk's side of the room, in two lines when that is narrow", () => {
+  const { layout: L } = fitStage(["orchestrator", "hearth"], 650, 500), card = L.cards.orchestrator, wide = card.w * L.scale;
+  const [hx, hy] = [card.x + card.w / 4, card.y + card.h / 2];
+  const tag = (slot) => labelRects(L, [{ name: "Orchestrator", key: "coordinator", card: "orchestrator", slot, status: "overseeing", settled: true, hx, hy }])[0];
+  const desk = tag("keep-1");
+  assert.ok(desk.two && desk.width <= wide * 0.42 + 2, `${desk.width} of ${wide}`);
+  assert.deepEqual([desk.text, desk.status], ["Orchestrator", "overseeing"], "both still said in full");
+  assert.equal(tag("map-1").two, false, "at the map it has the whole room");
 });
 
 // ---- the panel ----
