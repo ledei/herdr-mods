@@ -10,7 +10,7 @@ const SIZES = ['small', 'medium', 'large'];
 export const isChecker = (role) => /^(verifier|tester|reviewer|judge)\b/i.test(String(role ?? '').trim());
 
 const SHAPE = '## Agents\n- size: medium\n- <name> (<role>): <provider> <model> <effort>, because <reason>';
-const HOW = `write one line for each agent:\n${SHAPE}\nsize: small, medium or large; provider: claude, agy or codex; model: the real one (swarm_models lists them); effort: ${Object.entries(LEVELS).map(([p, levels]) => `${p} ${levels.join(', ')}`).join('; ')}; "default" only where the provider lists none, as codex. At least one agent has a role that checks: verifier, tester, reviewer or judge`;
+const HOW = `write one line for each agent:\n${SHAPE}\nsize: small, medium or large; provider: claude, agy or codex; model: the real one (swarm_models lists them); effort: ${Object.entries(LEVELS).map(([p, levels]) => `${p} ${levels.join(', ')}`).join('; ')}; "default" only where the provider lists none, as codex; "none" for a model that has no levels. At least one agent has a role that checks: verifier, tester, reviewer or judge`;
 const AGENT = /^([a-z0-9][a-z0-9-]*) *\(([^()]{1,60})\) *: *(claude|agy|codex) +(\S+) +(\S+?),? +because +(\S.*)$/i;
 
 /** { size, agents: { name: { role, provider, model, effort, reason } }, odd: [line], twice: [name] } of a plan; null without the section. */
@@ -25,7 +25,7 @@ export function parseAgents(text) {
     if (SIZES.includes(size)) { found.size = size; continue; }
     const [, name, role, provider, model, effort, reason] = AGENT.exec(item) ?? [];
     const level = effort?.toLowerCase();
-    if (!name || !(level === 'default' || EFFORTS.includes(level))) { found.odd.push(line); continue; }
+    if (!name || !(['default', 'none'].includes(level) || EFFORTS.includes(level))) { found.odd.push(line); continue; }
     const key = name.toLowerCase();
     if (Object.hasOwn(found.agents, key)) found.twice.push(key);
     found.agents[key] = { role: role.trim(), provider: provider.toLowerCase(), model: model.toLowerCase() === 'default' ? 'default' : model, effort: level, reason };
@@ -48,7 +48,8 @@ export function agentFailures(text, { models = {} } = {}) {
   }
   for (const [name, { provider, model, effort }] of Object.entries(plan.agents)) {
     const levels = LEVELS[provider];
-    if (levels && !levels.includes(effort)) failures.push(`@${name}: ${effort === 'default' ? 'the person has to see which effort it runs with' : `${provider} has no effort "${effort}"`}. Write one of ${levels.join(', ')}`);
+    // Only the running model tells whether it has levels, so "none" is held against it when the agent starts.
+    if (effort !== 'none' && levels && !levels.includes(effort)) failures.push(`@${name}: ${effort === 'default' ? 'the person has to see which effort it runs with' : `${provider} has no effort "${effort}"`}. Write one of ${levels.join(', ')}`);
     if (model === 'default' && models[provider]?.length) failures.push(`@${name}: the person has to see which model it runs with. Write one of ${models[provider].join(', ')}`);
   }
   if (!Object.values(plan.agents).some((a) => isChecker(a.role))) failures.push('"## Agents" has nobody who checks the work');

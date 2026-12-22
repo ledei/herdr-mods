@@ -1037,13 +1037,17 @@ export function createServer({
     return r.code === 0 ? parseJsonSafe(r.stdout)?.state?.thinking ?? null : null;
   }
 
-  /** Sets a chat's effort and reads it back. Throws when the chat does not take it. */
+  /** Sets a chat's effort and reads it back. Throws when the chat does not take it. "none" sets nothing: then the model may not have any level. */
   async function setEffort(chatId, effort) {
     if (!chatId) throw new Error(`effort ${effort} could not be set: the agent has no chat id`);
     const host = (args, opts) => exec(resolveHostBin(), [args[0], '--chat', chatId, '--state-dir', chatStateDir(), ...args.slice(1)], { allowFail: true, ...opts });
     const ready = await host(['inspect', '--wait', 'phase=idle', '--timeout', '30'], { timeout: 35000 });
     const levels = ready.code === 0 ? parseJsonSafe(ready.stdout)?.state?.capabilities?.thinkingLevels : null;
-    if (Array.isArray(levels) && !levels.includes(effort)) throw new Error(`effort ${effort} could not be set: this model offers ${levels.join(', ') || 'no levels'}`);
+    if (effort === 'none') {
+      if (Array.isArray(levels) && levels.length) throw new Error(`the plan says that this model has no effort levels, and it offers ${levels.join(', ')}`);
+      return;
+    }
+    if (Array.isArray(levels) && !levels.includes(effort)) throw new Error(`effort ${effort} could not be set: this model offers ${levels.join(', ') || 'no levels, so start it with effort "default" and say why in reason'}`);
     const set = await host(['op', 'set_thinking', JSON.stringify({ level: effort })], { timeout: 20000 });
     if (set.code !== 0) throw new Error(`effort ${effort} could not be set: ${(set.stderr || set.stdout || `exit ${set.code}`).trim().slice(0, 300)}`);
     const runs = await effortOf(chatId);
@@ -1079,7 +1083,7 @@ export function createServer({
     const start = !beforeApproval(plan) && plan.agents ? startAs(plan, name, args, quotaStop(plan)) : null;
     if (start) args = { ...args, provider: start.provider, model: start.model, effort: start.effort };
     const model = args.model && args.model !== 'default' ? args.model : null;
-    const effort = args.effort && args.effort !== 'default' ? args.effort : null;
+    const effort = args.effort && !['default', 'none'].includes(args.effort) ? args.effort : null;
     const fallbackProviders = validateProviderList(args.fallback_providers, 'fallback_providers');
     let provider = String(args.provider ?? 'auto').trim() || 'auto';
     if (provider === 'auto') {
@@ -1254,7 +1258,7 @@ export function createServer({
         }
         await exec('hc', ['send', term, launch.postReadyCommand], { timeout: 10000 });
       }
-      if (effort) await setEffort(chatId, effort);
+      if (effort ?? start?.effort === 'none') await setEffort(chatId, effort ?? 'none');
     } catch (err) {
       if (term) await exec('hc', ['kill', term], { allowFail: true });
       if (worktreeInfo) {
@@ -1887,8 +1891,10 @@ export function createServer({
   // The report as the person reads it: what needs them, the coordinator's text, then every decision made for them.
   function reportText(text, plan, posts, tested, proven) {
     const { needsYou, decided, answered } = decisionBlocks(posts, { switches: newRules(plan), ...(tested ? { stopped: tested.stopped } : {}) });
-    if (!newRules(plan) && !needsYou.length && !decided.length && !answered.length) return text;
-    const needs = [...needsYou, ...(tested?.needs ?? []), ...(proven?.needs ?? [])];
+    // Approved by an engine from before the rules, or by an older one that took the place of this one for a while.
+    const oldRules = plan.council?.approvedAt && !plan.building ? ['- This plan was approved under the old rules, so this report did not wait for a test result of each step. What was tested is in the text below.'] : [];
+    if (!newRules(plan) && ![...needsYou, ...decided, ...answered, ...oldRules].length) return text;
+    const needs = [...needsYou, ...oldRules, ...(tested?.needs ?? []), ...(proven?.needs ?? [])];
     const block = (title, lines) => [`## ${title}`, ...lines].join('\n');
     return [
       block('Needs you', needs.length ? needs : ['- Nothing.']),

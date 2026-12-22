@@ -392,6 +392,9 @@ test('designs: a plan that names an approved design nobody saved is refused, and
     assert.match(await s.failures(section('- `Never.dc.html`').replace('## Approved designs', `## ${title}`)), /Never\.dc\.html.*never saved/, title);
   }
   assert.equal(await s.failures(section('- `Never.dc.html`').replace('## Approved designs', '## Designs we turned down')), '');
+  const under = (body) => s.failures(section(body).replace('## Approved designs', '## Designs'));
+  assert.equal(await under('We keep the look of the hall as it is.'), '', 'prose is no list of designs');
+  for (const body of ['See Guild Hall.html.', 'The one in hall.png']) assert.match(await under(body), /names no board/, body);
   const t = Date.now();
   await s.failures(section('.dc.html '.repeat(20000)));
   assert.ok(Date.now() - t < 5000, 'a long section is not slow');
@@ -1318,6 +1321,83 @@ test('repositories: one that was moved is found by its new path, and one that is
   await assert.rejects(report(), /NOT VERIFIED/);
   await s.call('swarm_decide', { kind: 'stopped', step: '1', why: 'the repository was deleted', what: 'where the code is now' });
   assert.match(await report(STRICT), /^## Needs you\n- Stopped: step 1/);
+});
+
+test('results: whoever owns a step gives no result that counts for it, also when the plan file made them its owner after they tested it', async () => {
+  const { s, c, report } = await verified();
+  await report();
+  s.write(ONE.replace('- owner: core-dev', '- owner: check'));
+  await assert.rejects(report(), /step 1 \(core\): no result by a tester/);
+  await s.check('check-two');
+  await s.post('check-two', `VERIFIED ${c} step 1`);
+  await report();
+});
+
+test('results: a "no" that does not open the post is refused with the form, never saved without one', async () => {
+  const { s, c, commit } = await verified();
+  const c2 = commit({ 'docs/x.md': '1' });
+  for (const [text, kind] of [['Still NOT VERIFIED step 2', 'review'], [`Fix round 2: NOT VERIFIED ${c} step 1`, 'message'], ['Step 1 is INCONCLUSIVE, no device', 'review'], ['NOT VERIFIED, it hangs', 'message']]) {
+    await assert.rejects(s.post('check', text, kind), /NOT VERIFIED <commit> step <number>/, text);
+  }
+  await s.post('check', `VERIFIED ${c2} step 1 (was NOT VERIFIED at ${c})`);
+  assert.equal(s.posts().at(-1).verdict.result, 'VERIFIED');
+  await s.post('check', 'I have not verified step 1 yet.\nIt was NOT VERIFIED before.', 'message');
+  await s.add('core-dev');
+  await s.post('core-dev', 'Fixed what was NOT VERIFIED in step 1', 'message');
+});
+
+test('results: a file no step owns that changed after the whole test needs a final run on the newest code, or a reason the person reads first', async () => {
+  const { s, c, commit } = await verified();
+  const without = SKIPPED.skipped.filter((x) => x.check !== 'final');
+  const report = async (skipped) => { await s.call('swarm_report', { text: 'x', skipped }); const { text } = s.posts().at(-1); await s.srv.personPost(s.id, 'go on'); return text.split('\n\n')[0]; };
+  await s.post('check', `VERIFIED ${c} whole quest`);
+  await report(without);
+  const c2 = commit({ 'README.md': '2' });
+  await s.post('check', `VERIFIED ${c2} step 1`);
+  await assert.rejects(report(without), /\(final\)[^\n]*README\.md changed since: run it again/);
+  assert.match(await report([...without, { check: 'final', why: 'only a typo changed' }]), /^## Needs you\n[^]*finish line was not checked on the final code[^]*everything again on the final commit\. Why: only a typo changed/);
+  await s.post('check', `VERIFIED ${c2} whole quest`);
+  assert.doesNotMatch(await report(without), /final/);
+});
+
+test('agents: a tester the plan does not name, started as something else, is told how to be one', async () => {
+  const s = await setup().approve();
+  await s.check('extra', { provider: 'claude', model: 'opus', effort: 'high', reason: 'one more pair of eyes', role: 'helper' });
+  await assert.rejects(s.post('extra', 'VERIFIED step 1'), /no tester.*start it again with role "tester" and workspace "reviewer"/s);
+});
+
+test('agents: a model without effort levels stands in the plan with "none", and one that has them does not start that way', async () => {
+  const chat = { levels: [] };
+  const s = setup({ chat });
+  s.write(PLAN.replace('claude sonnet medium', 'claude haiku none'));
+  await s.approve();
+  await s.add('ui-dev');
+  assert.equal(s.members()['ui-dev'].model, 'haiku');
+  await assert.rejects(s.add('core-dev'), /offers no levels.*effort "default".*reason/s);
+  await s.add('core-dev', { effort: 'default', reason: 'it has no levels' });
+  const t = setup();
+  t.write(PLAN.replace('claude sonnet medium', 'claude sonnet none'));
+  await t.approve();
+  await assert.rejects(t.add('ui-dev'), /the plan says that this model has no effort levels, and it offers low, medium, high, xhigh, max/);
+  await t.add('ui-dev', { effort: 'medium', reason: 'the plan forgot it' });
+  assert.match(t.posts().findLast((p) => p.decision).decision.what, /@ui-dev with claude sonnet medium/);
+});
+
+test('report: a quest the older engine approved goes out, and says that no test result was asked for', async () => {
+  const s = await setup().approve();
+  // The older engine saves none of what is approved with the plan; the newer one made the quest.
+  s.edit((p) => { for (const key of [...p.approvedFields, 'approvedFields']) delete p[key]; });
+  fs.rmSync(path.join(s.appHome, 'data/herdr-swarm', s.id, 'approved.json'), { force: true });
+  assert.equal(s.plan().building, undefined);
+  await s.check('check', { provider: 'claude' });
+  await s.post('check', 'VERIFIED step 1');
+  await s.call('swarm_report', { text: 'Built.' });
+  assert.match(s.posts().at(-1).text, /^## Needs you\n- This plan was approved under the old rules, so [^\n]*\n\nBuilt\.$/);
+  const old = await setup().approve();
+  old.edit((p) => { for (const key of [...p.approvedFields, 'approvedFields', 'rules']) delete p[key]; });
+  fs.rmSync(path.join(old.appHome, 'data/herdr-swarm', old.id, 'approved.json'), { force: true });
+  await old.call('swarm_report', { text: 'Built.' });
+  assert.match(old.posts().at(-1).text, /approved under the old rules/);
 });
 
 test('panel: who said done before the newest 120 posts comes with the 20 latest posts of each member, not thousands', async () => {

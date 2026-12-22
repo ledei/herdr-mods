@@ -12,9 +12,11 @@ function stepsIn(line) {
   return [...new Set([...lists.flatMap((m) => m[1].match(/\d+/g)), ...(/\bwhole quest\b/i.test(line) ? ['whole'] : [])])];
 }
 
+const firstLine = (text) => String(text ?? '').trimStart().split('\n', 1)[0].slice(0, 400);
+
 /** { result, commit, step, steps } from the first line of a post, each null when it is not there (`steps`: every one it names); null when it is no test result. */
 export function parseVerdict(text) {
-  const line = String(text ?? '').trimStart().split('\n', 1)[0].slice(0, 400).replace(/^(?:[\s*_`>#]|@[a-z0-9-]+[:,]?)+/i, '');
+  const line = firstLine(text).replace(/^(?:[\s*_`>#]|@[a-z0-9-]+[:,]?)+/i, '');
   const result = /^(NOT VERIFIED|VERIFIED|INCONCLUSIVE)\b/i.exec(line)?.[1].toUpperCase();
   if (!result) return null;
   const commit = line.match(/\b[0-9a-f]{7,40}\b/gi)?.find((hash) => /\d/.test(hash))?.toLowerCase() ?? null;
@@ -34,9 +36,11 @@ export function takeVerdict(member, { text, kind }, { commit, steps, ownStep = n
   const said = parseVerdict(text);
   const claims = said && (said.commit || said.step || kind === 'done' || kind === 'review');
   const tester = isChecker(member.role) && member.workspace === 'reviewer';
-  if (claims && !tester) throw new Error(`Not posted: @${member.name} is here as ${member.role} (workspace ${member.workspace}), so it is no tester and this would not count as a test result. Start the post with other words, and leave the test result to a tester.`);
-  if (!claims && !(tester && told && kind === 'done')) return {};
+  if (claims && !tester) throw new Error(`Not posted: @${member.name} is here as ${member.role} (workspace ${member.workspace}), so it is no tester and this would not count as a test result. Start the post with other words, and leave the test result to a tester. Was it started to test? Then stop it and start it again with role "tester" and workspace "reviewer".`);
   const refuse = (why) => new Error(`Not posted: ${why}. To give a test result, ${VERDICT_RULE}.`);
+  // Read as a "no" by whoever reads it, and saved as nothing: that would be lost in silence.
+  if (tester && told && !claims && /\b(?:NOT VERIFIED|INCONCLUSIVE)\b/.test(firstLine(text))) throw refuse(said ? 'it names no step and no commit' : 'its first line has a test result in it, but does not start with it');
+  if (!claims && !(tester && told && kind === 'done')) return {};
   if (!said) throw refuse('a tester ends with a test result');
   if (said.steps.length > 1) throw refuse(`its first line names ${said.steps.map((s) => (s === 'whole' ? 'the whole quest' : `step ${s}`)).join(' and ')}, and a result is for one. Send one post for each`);
   if (!said.commit && commit?.git !== false) throw refuse('it does not name the commit you tested');
