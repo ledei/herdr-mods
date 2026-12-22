@@ -24,7 +24,7 @@ This installs:
 5. `swarm_post`: appends `#seq` posts to `board.jsonl` and wakes `@mentioned` workers or `@coordinator` via `hc send`.
 6. `swarm_read`: returns board messages (`since`/`seqs`), live `hc ls` worker states, worker `rateLimit` status + failover suggestions, and 0-token stall diagnostics.
 7. `swarm_switch`: switches a worker, group, or `"all"` (with optional `only_provider`) onto another provider/model in-place via `herdr-chat-host op switch_provider`, preserving the terminal tab, git worktree, bypass permissions, and redacted conversation checkpoint.
-8. `swarm_council`, `swarm_propose`, `swarm_report`: the gate calls below.
+8. `swarm_council`, `swarm_propose`, `swarm_decide`, `swarm_report`: the gate calls below.
 9. `swarm_kill`: refuses to discard uncommitted edits or unmerged commits unless `force: true`, then closes `hc` terminals and removes merged worktrees.
 
 ## Approval gate
@@ -36,7 +36,26 @@ This installs:
 - `swarm_propose` (coordinator only, like changing `plan_file` or `coordinator_terminal` with `swarm_plan`) runs the plan check on `plan_file` and, if it passes, moves to `council` / `awaiting_approval`. The file must be a real plan (not the generated `plan.md`) with steps written as `### Step N: name` and the lines `owner:`, `owns:` (comma separated paths), `done:` and optionally `after:` (a step number, owner or title). Steps whose `owns` overlap need an `after` between them. After a Council the plan also needs "What the Council settled" with `Disputed: none`, or each dispute with both sides and the choice. More than 5 independent steps is reported as a warning for the Council to ask about. Failures come back as `{ok: false, failures}` and change nothing.
 - `herdr-swarm approve <swarm_id> [--sha <sha256>]` (CLI only, never an MCP tool; the Quest panel runs it) refuses unless the Council is `awaiting_approval`, then posts `@coordinator` and sets `approved`, `stage: forge`. `--sha` is the sha256 of the plan text on the person's screen: when another plan was proposed since, it refuses and changes nothing. A plan file edited after the proposal goes back to drafting, with or without it.
 - Who is who is read from `HC_TERMINAL_ID`. A new session that replaced the coordinator takes its seat with `swarm_plan` and `coordinator_terminal` set to its own terminal; a member of the quest cannot. `approve` refuses in the terminal of any quest's coordinator or active member, unless the Herdr app itself started the command. Without `HC_TERMINAL_ID` nothing is refused, so this stops mistakes, not an agent that hides who it is.
-- `swarm_report` (coordinator, only in `forge`) posts the report and moves to `keep`. What the person types in the Quest panel goes through `herdr-swarm post-person` (CLI only, not an MCP tool): it is stored from `user` with `as_person`, always wakes the coordinator (plus the agents it names, or everyone), and at `keep` moves back to `forge`; the approval stays. Agents cannot post from `user` or `council`, use kind `approved` or `report`, or call `swarm_report` unless they are the coordinator.
+- `swarm_report` (coordinator, only in `forge`) posts the report and moves to `keep`. What the person types in the Quest panel goes through `herdr-swarm post-person` (CLI only, not an MCP tool; refused in an agent's terminal, like `approve`): it is stored from `user` with `as_person`, always wakes the coordinator (plus the agents it names, or everyone), and at `keep` moves back to `forge`; the approval stays. Agents cannot post from `user` or `council`, use kind `approved`, `report`, `decision` or `switched`, or call `swarm_report` unless they are the coordinator.
+
+## Pipeline rules
+
+`swarm_plan` writes `rules: 1` into `plan.json` when it creates a gated quest. Only those quests follow the rules below. No tool call adds or removes it, and a quest without it finishes by the older rules. Everything new in `plan.json` is optional.
+
+| Rule | Data | Checked by | File |
+|---|---|---|---|
+| Finish line | `finishLine.text`, frozen at approval from "## Done when" | `swarm_propose` (missing), `swarm_plan` and `swarm_report` (changed). `swarm_decide` with `finish_line` and the person's own "#N yes" changes it | `lib/pipeline.mjs` |
+| Decisions | board posts of kind `decision` with a `decision` object (`made`, `ask`, `answered`, `stopped`) | `swarm_decide`; `swarm_report` lists them all; `swarm_read` returns them as `decisions` | `lib/decisions.mjs` |
+| Test results | `verdict: {result, commit, step, repo}` on a tester's post; `building` (steps, frozen at approval) | `swarm_post` (form, commit known to git), `swarm_report` (every building step VERIFIED, its files unchanged up to the final commit, or stopped) | `lib/verdicts.mjs` |
+| Approved designs | `designs.json` | `swarm_propose` | `lib/pipeline.mjs` |
+| Small job | `smallJob: true` (`false` once taken back) | `swarm_plan`, `swarm_add` (one researcher), `swarm_propose` (one building step) | `lib/pipeline.mjs` |
+| Model and effort | `agents` and `size`, frozen at approval; `agentFailures`; `effort` in `members.json` | `swarm_propose` (form), `swarm_add` (the plan's values; the effort is set and read back before the brief is sent) | `lib/agents.mjs` |
+| Quota | `usage-limits.state` in `shared.json`, saved by the usage-limits panel | `swarm_add`; shown by `swarm_models` | `lib/quota.mjs` |
+
+- A new plan check is a function `(text, context) => [failure]` in `PLAN_CHECKS`; what approval freezes is in `frozenAtApproval`; what the report waits for is in `testedNow` in `bin/herdr-swarm.mjs`.
+- Quota numbers older than an hour, failed or missing are "not shown" and stop nothing.
+- Without a git repository a test result is saved and the report says "not checked by git".
+- Like the approval gate, this stops mistakes. It does not stop an agent that edits the files itself or hides which terminal it runs in.
 
 ## Saving: one lock per quest
 

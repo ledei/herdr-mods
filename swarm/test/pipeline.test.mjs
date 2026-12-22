@@ -611,6 +611,17 @@ test('results: before approval, and on a quest without these rules, reviewers po
   assert.equal(old.plan().stage, 'keep');
 });
 
+// ---- The skill ----
+
+test('skill: its plan template passes the check it describes, and it names every rule', async () => {
+  const skill = fs.readFileSync(path.join(LIB, 'skill', 'quest', 'SKILL.md'), 'utf8');
+  const template = /```md\n([^]*?)\n```/.exec(skill)[1];
+  const s = await setup().start();
+  const filled = template.replace('- `<Board>.dc.html`: <what it shows> (or "None")', 'None').replace('- owns: path/c/', '- owns: path/c/').replaceAll('<worker name>', 'dev').replaceAll('<tester name>', 'check');
+  assert.equal(await s.failures(filled), '');
+  for (const rule of ['Done when', 'swarm_decide', 'INCONCLUSIVE', 'two fix rounds', 'last look', 'What needs|what needs', 'Approved designs', 'Picking up again', 'small_job', 'Ask early', 'quota', 'quest-lessons']) assert.match(skill, new RegExp(rule), rule);
+});
+
 // ---- The lock: the check still holds at the write ----
 
 const LIB = path.resolve(import.meta.dirname, '..');
