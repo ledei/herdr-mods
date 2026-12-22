@@ -341,6 +341,25 @@ test('damaged lists in a paused quest: the pause still shows, and Pause and Resu
   assert.equal((await s.cli(['pause', s.id, 'Trust'], inShell)).ok, true);
 });
 
+test('damaged lists while one side quest is paused: a post to its agents waits, the person gets through, and it goes out after repair and Resume', async () => {
+  const s = await stepOneDone();
+  await s.add('check-1', { step: '1', workspace: 'reviewer' }, 'housec');
+  await s.post('check-1', 'I stop here', { kind: 'blocked' });
+  await s.srv.pause(s.id, { terminal: 't77', sideQuest: 'The house' });
+  const file = path.join(s.appHome, 'data/herdr-swarm', s.id, 'side-quests.json');
+  const good = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, '{"half');
+  await s.post('coordinator', 'question-one', { to: ['check-1'], kind: 'message' });
+  assert.doesNotMatch(s.sent('check-1'), /question-one/);
+  assert.equal(s.run().held.length, 1);
+  await s.srv.personPost(s.id, '@check-1 hello');
+  assert.match(s.sent('check-1'), /hello/);
+  fs.writeFileSync(file, good);
+  await s.srv.pause(s.id, { terminal: 't77', sideQuest: 'The house', resume: true });
+  assert.match(s.sent('check-1'), /question-one/);
+  assert.deepEqual(s.run().held, []);
+});
+
 test('a builder\'s work that is not merged: the next step says merge first, and a tester hears why its result does not count', async () => {
   const s = await running();
   const a = standIns(s);

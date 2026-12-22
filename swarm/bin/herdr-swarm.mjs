@@ -2918,12 +2918,13 @@ export function createServer({
    */
   function agentsNow(id, terminals, { anyway = false } = {}) {
     let lists = null;
-    try { lists = readLists(appHome, id); } catch (e) { if (!anyway) throw e; }
+    let unknown = false;
+    try { lists = readLists(appHome, id); } catch (e) { if (!anyway) throw e; unknown = true; }
     const posts = readPosts(appHome, id);
     const live = terminals.length ? liveMapFrom(terminals) : null;
     return sq.everybody(lists, Object.entries(readMembers(appHome, id)?.members ?? {}).filter(([, m]) => m).map(([name, m]) => {
       const here = m.status !== 'killed';
-      return { name, step: m.step, lane: m.lane, coordinator: m.role === 'coordinator', busy: here && isAtWork({ ...m, name }, live, posts), typing: here && live?.[m.terminal]?.status === 'working', waits: here && Boolean(m.pendingPrompt) };
+      return { name, step: m.step, lane: m.lane, ...(unknown ? { unknown, coordinator: m.role === 'coordinator' } : {}), busy: here && isAtWork({ ...m, name }, live, posts), typing: here && live?.[m.terminal]?.status === 'working', waits: here && Boolean(m.pendingPrompt) };
     }));
   }
 

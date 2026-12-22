@@ -15,7 +15,7 @@ function stepsIn(line) {
 
 const firstLine = (text) => String(text ?? '').trimStart().split('\n', 1)[0].slice(0, 400);
 
-/** { result, commit, commits, step, steps } from the first line of a post, commit and step null when they are not there (`commits` and `steps`: every one it names); null when it is no test result. */
+/** { result, commit, commits, unread, step, steps } from the first line of a post, commit and step null when they are not there (`commits` and `steps`: every one it names, `unread`: other commits on that line, which count for nothing); null when it is no test result. */
 export function parseVerdict(text) {
   const line = firstLine(text).replace(/^(?:[\s*_`>#]|@[a-z0-9-]+[:,]?)+/i, '');
   const result = /^(NOT VERIFIED|VERIFIED|INCONCLUSIVE)\b/i.exec(line)?.[1].toUpperCase();
@@ -25,8 +25,9 @@ export function parseVerdict(text) {
   const listed = hashes(/^(?:NOT VERIFIED|VERIFIED|INCONCLUSIVE)[\s:*`]+([0-9a-f]{7,40}\b(?:[`*]*(?: *[,&+] *| +and +)[`*]*[0-9a-f]{7,40}\b)*)/i.exec(line)?.[1]);
   const other = hashes(line).find((hash) => /\d/.test(hash)) ?? /\b(?:at|commit)[ `]+([0-9a-f]{7,40})\b/i.exec(line)?.[1];
   const commits = [...new Set((listed.length ? listed : [other]).filter(Boolean).map((hash) => hash.toLowerCase()))];
+  const unread = [...new Set(hashes(line).map((hash) => hash.toLowerCase()))].filter((hash) => /\d/.test(hash) && !commits.some((c) => c.startsWith(hash) || hash.startsWith(c)));
   const steps = stepsIn(line);
-  return { result, commit: commits[0] ?? null, commits, step: steps[0] ?? null, steps };
+  return { result, commit: commits[0] ?? null, commits, unread, step: steps[0] ?? null, steps };
 }
 
 /**
@@ -46,7 +47,7 @@ export function takeVerdict(member, { text, kind }, { commits = [], needed = [],
   if (claims && !tester) throw new Error(`Not posted: @${member.name} is here as ${member.role} (workspace ${member.workspace}), so it is no tester and this would not count as a test result. Start the post with other words, and leave the test result to a tester. Was it started to test? Then stop it and start it again with role "tester" and workspace "reviewer".`);
   const refuse = (why) => new Error(`Not posted: ${why}. To give a test result, ${VERDICT_RULE}.`);
   // Read as a "no" by whoever reads it, and saved as nothing: that would be lost in silence.
-  if (tester && told && !claims && /\b(?:NOT VERIFIED|INCONCLUSIVE)\b/.test(firstLine(text))) throw refuse(said ? 'it names no step and no commit' : 'its first line has a test result in it, but does not start with it');
+  if (tester && told && !claims && /\b(?:NOT VERIFIED|INCONCLUSIVE)\b/.test(firstLine(text))) throw new Error(`${refuse(said ? 'it names no step and no commit' : 'its first line has a test result in it, but does not start with it').message} Not a result? Write it without those words in capitals.`);
   if (!claims && !(tester && told && kind === 'done')) return {};
   if (!said) throw refuse('a tester ends with a test result');
   if (said.steps.length > 1) throw refuse(`its first line names ${said.steps.map((s) => (s === 'whole' ? 'the whole quest' : `step ${s}`)).join(' and ')}, and a result is for one. Send one post for each`);
@@ -68,6 +69,7 @@ export function takeVerdict(member, { text, kind }, { commits = [], needed = [],
   const rest = pass && named.length ? needed.filter((r) => !named.includes(r)) : [];
   const notes = [
     ...(pass ? [] : [`Saved: ${said.result} is not a pass, so ${step === 'whole' ? 'the quest' : `step ${step}`} stays open. Test the fix on its new commit and post again.`]),
+    ...(said.unread.length ? [`Not counted as tested: ${said.unread.join(' and ')}. More than one commit goes right after the result, with commas: "${said.result} <commit>, <commit> ${step === 'whole' ? 'whole quest' : `step ${step}`}". Did you test ${said.unread.length > 1 ? 'those' : 'that one'} too? Post it again so.`] : []),
     ...(rest.length ? [`Saved for ${named.join(' and ')}. The files of ${what} also lie in ${rest.join(' and ')}: that needs a result at a commit there too.`] : []),
     ...(commits.some((c) => c.git === null) ? ['Git did not answer, so the commit is saved as you wrote it and looked up when the coordinator reports.'] : []),
   ];

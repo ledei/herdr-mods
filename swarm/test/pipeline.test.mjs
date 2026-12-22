@@ -901,6 +901,37 @@ test('results: a commit without any digit is one where a commit stands, and a wo
   }
 });
 
+test('results: a second commit that is not read is named in the answer, with how to write it', async () => {
+  const s = await setup().approve();
+  await s.check();
+  const [a, b, c] = ['1234567', 'abcdef8', '9abcdef'];
+  for (const [text, commits, left] of [
+    [`VERIFIED ${a} ${b} step 1`, [a], [b]], [`VERIFIED ${a}; ${b} step 1`, [a], [b]], [`VERIFIED ${a}/${b} step 1`, [a], [b]],
+    [`VERIFIED ${a} (app), ${b} (other) step 1`, [a], [b]], [`VERIFIED whole quest: ${a}, ${b}`, [a], [b]], [`VERIFIED ${a}, ${b} step 1, not ${c}`, [a, b], [c]],
+    [`NOT VERIFIED ${a} ${b} step 1: it hangs`, [a], [b]], [`INCONCLUSIVE ${a} ${b} ${c} step 1`, [a], [b, c]],
+  ]) {
+    const { note } = await s.post('check', text, 'review');
+    const { verdict } = s.posts().at(-1);
+    assert.deepEqual([verdict.commit, ...(verdict.also ?? []).map((x) => x.commit)], commits, text);
+    assert.match(note ?? '', new RegExp(`Not counted as tested: ${left.join(' and ')}\\.`), text);
+    assert.match(note, new RegExp(`"${verdict.result} <commit>, <commit> ${verdict.step === 'whole' ? 'whole quest' : 'step 1'}"`), text);
+  }
+  for (const text of [`VERIFIED ${a}, ${b} step 1`, `VERIFIED ${a} step 1`, `VERIFIED ${a} step 1, the same as ${a}abc`, `VERIFIED step 1 at ${a}, the defaced page is back`]) {
+    assert.doesNotMatch((await s.post('check', text)).note ?? '', /Not counted/, text);
+  }
+});
+
+test('results: a tester whose question is taken for a result hears how to send it', async () => {
+  const s = await setup().approve();
+  await s.check();
+  for (const text of ['Question: is the NOT VERIFIED still open?', 'INCONCLUSIVE or not?']) {
+    await assert.rejects(s.post('check', text, 'message'), /Not a result\? Write it without those words in capitals\./, text);
+    await s.post('check', text.replace('NOT VERIFIED', 'not verified').replace('INCONCLUSIVE', 'Inconclusive'), 'message');
+    assert.equal(s.posts().at(-1).verdict, undefined);
+  }
+  await assert.rejects(s.post('check', 'All good.'), (e) => /a tester ends with a test result/.test(e.message) && !/capitals/.test(e.message));
+});
+
 test('results: the role in the plan counts, not the one given at the start, and what is not saved as a result is refused', async () => {
   const s = await setup().approve();
   await s.check('check', { role: 'security' });

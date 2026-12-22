@@ -515,6 +515,16 @@ test('pause: a post wakes only those who may still work; the person always gets 
   assert.equal(sq.holdsWake(null, agents, { to: 'k1' }), false);
 });
 
+test('pause: with lists that cannot be read, a paused side quest wakes nobody but by the person', () => {
+  const agents = sq.everybody(null, [{ name: 'b1', busy: true, unknown: true }, { name: 'k1', unknown: true }, { name: 'house', coordinator: true, unknown: true }]);
+  const holds = (pause, to, extra = {}) => sq.holdsWake(pause, agents, { to, ...extra });
+  const one = sq.pause(null, { ...YOU, sideQuest: 's1' });
+  assert.deepEqual(['b1', 'k1', 'house', 'coordinator'].map((n) => holds(one, n)), [false, true, true, false], 'whoever finishes a step gets answers, and the orchestrator is in no side quest');
+  assert.equal(holds(one, 'k1', { fromPerson: true }), false);
+  assert.equal(holds(sq.resume(one, { ...YOU, sideQuest: 's1' }), 'k1'), false, 'nothing is paused any more');
+  assert.equal(holds(null, 'k1'), false);
+});
+
 test('restart: an agent that is gone gives its step back with what was done, one being started gets time', () => {
   let s = go(finishStep(begin(), '1'), '2', 'builder', 'b2');
   s = claim(s, { task: '3', lane: 'builder', agent: 'b3', at: 1000 });

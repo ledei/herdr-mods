@@ -914,18 +914,19 @@ export function agentsOf(state) {
 
 /**
  * Everybody of the quest, each once: { name, quest, busy, coordinator?, typing?, extra?, waits? }. Pause, the limit and the
- * Hall all count from this list. `members` are { name, step, lane, coordinator, busy, typing, waits }. The lists know who
+ * Hall all count from this list. `members` are { name, step, lane, busy, typing, waits }, and { coordinator, unknown } when
+ * the lists cannot be read: then only its role says who coordinates, and nobody's side quest is known. The lists know who
  * has a lane; anyone else is `extra`: whoever tries the cases of a side quest belongs to it by the step it was started for,
  * a tester of the whole to none. `typing` is a coordinator at work, who takes no place but may still be finishing.
  */
 export function everybody(state, members) {
   const all = new Map((state ? agentsOf(state) : []).map((a) => [a.name, a]));
-  for (const { name, step, lane, coordinator, busy = false, typing = false, waits = false } of members) {
+  for (const { name, step, lane, coordinator, unknown, busy = false, typing = false, waits = false } of members) {
     const known = all.get(name);
     const quest = state?.tasks.find((t) => t.id === step)?.quest ?? known?.quest ?? null; // the newest start counts
-    if (known?.coordinator || (!state && coordinator)) all.set(name, { name, quest: known?.quest ?? null, busy: false, coordinator: true, typing });
+    if (known?.coordinator || (!state && coordinator)) all.set(name, { name, quest: known?.quest ?? null, busy: false, coordinator: true, typing, ...(unknown ? { unknown } : {}) });
     else if (known && (lane || known.busy)) all.set(name, { ...known, quest });
-    else all.set(name, { name, quest, busy, extra: true, ...(waits ? { waits } : {}) });
+    else all.set(name, { name, quest, busy, extra: true, ...(waits ? { waits } : {}), ...(unknown ? { unknown } : {}) });
   }
   return [...all.values()];
 }
@@ -933,11 +934,12 @@ export function everybody(state, members) {
 /**
  * Whether a post waits instead of waking `to`. The post itself is always saved, so Resume wakes everyone who has unread
  * ones. Whoever is finishing a step gets answers, a coordinator is awake as long as somebody in its side quest is, and
- * the person always gets through.
+ * the person always gets through. An agent whose side quest is not known may be in the paused one, so its posts wait too.
  */
 export function holdsWake(saved, agents, { to, fromPerson = false }) {
   const a = agents.find((x) => x.name === to);
-  if (fromPerson || !pausedBy(saved, a?.quest ?? null) || a?.busy) return false;
+  if (fromPerson || a?.busy) return false;
+  if (!pausedBy(saved, a?.quest ?? null)) return Boolean(a?.unknown && Object.keys(saved?.sideQuests ?? {}).length);
   const boss = !a || a.coordinator;
   return !(boss && agents.some((x) => x.busy && (!a || x.quest === a.quest)));
 }

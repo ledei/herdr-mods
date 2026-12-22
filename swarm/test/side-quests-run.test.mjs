@@ -211,6 +211,13 @@ test('a start that fails on the way gives its place back', async () => {
   await s.add('build', { step: '1' });
 });
 
+test('without side quests nobody is left out of the 12 at work, whatever role an agent was started with', async () => {
+  const s = await setup().approve();
+  updateMembers(s.appHome, s.id, (m) => { for (let i = 0; i < 12; i++) m.members[`old-${i}`] = { name: `old-${i}`, role: 'coordinator', status: 'working', terminal: `t9${i}`, briefSeq: 0 }; });
+  for (let i = 0; i < 12; i++) s.terminal(`t9${i}`);
+  await assert.rejects(s.add('build', { workspace: 'split', step: '1' }), /12 agents are at work, and 12 is the most/);
+});
+
 test('how many work at once follows who is at work and the free memory, up to 12', async () => {
   const s = await setup({}, { platform: 'darwin' }).approve();
   updateMembers(s.appHome, s.id, (m) => { for (let i = 0; i < 12; i++) m.members[`old-${i}`] = { name: `old-${i}`, status: 'working', terminal: `t9${i}`, briefSeq: 0 }; });
