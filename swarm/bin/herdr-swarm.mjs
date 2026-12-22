@@ -4538,6 +4538,10 @@ export function createServer({
             failoverSuggestions: readRes.status?.failoverSuggestions ?? [],
           };
           const board = readPosts(appHome, chosenId);
+          // A question waits for the person however many posts came after it. Beside the posts: what counts from the first of them must not see it.
+          const waiting = new Set(decisionsOf(board).open.map((q) => q.seq));
+          const openQuestions = board.filter((p) => waiting.has(p.seq) && p.seq < (selected.posts[0]?.seq ?? Infinity));
+          if (openQuestions.length) selected.openQuestions = openQuestions;
           const earlierDone = doneBefore(board, selected.posts[0]?.seq ?? Infinity, membersData.members);
           if (earlierDone.length) selected.earlierDone = earlierDone;
           const hallView = await hallNow(chosenId, selected.members);

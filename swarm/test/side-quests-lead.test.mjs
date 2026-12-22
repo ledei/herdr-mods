@@ -238,6 +238,22 @@ test('a step that was stopped stays stopped for the panel, also when more posts 
   assert.deepEqual((selected.earlierPosts ?? []).filter((p) => p.decision).map((p) => [p.seq, p.decision.kind, p.decision.step]), [[seq, 'stopped', '1']]);
 });
 
+test('a question that still waits for the person reaches the panel, however many posts came after it', async () => {
+  const s = await setup().approve();
+  const ask = async (what) => (await s.call('swarm_decide', { kind: 'ask', what, why: 'it is yours', default: 'we wait' })).seq;
+  const many = () => { for (let i = 0; i < 130; i++) appendPost(s.appHome, s.id, { ts: Date.now(), from: 'coordinator', to: [], text: `note ${i}`, channel: 'general', kind: 'message' }); };
+  const [waits, answered] = [await ask('Blue or green?'), await ask('Round or square?')];
+  await s.call('swarm_decide', { kind: 'answered', what: 'square', answers: answered, person_post: (await s.srv.personPost(s.id, `#${answered} square`, { terminal: 't77' })).seq });
+  assert.equal('openQuestions' in (await snapshot(s)), false, 'it is among the posts the panel gets');
+  many();
+  await ask('Big or small?');
+  const { posts, openQuestions } = await snapshot(s);
+  assert.deepEqual(openQuestions, s.posts().filter((p) => p.seq === waits), 'only what is open, and not what the posts have');
+  assert.ok(posts[0].seq > waits && !posts.some((p) => p.seq === waits), 'and never among the posts');
+  await s.call('swarm_decide', { kind: 'answered', what: 'blue', answers: waits, person_post: (await s.srv.personPost(s.id, `#${waits} blue`, { terminal: 't77' })).seq });
+  assert.equal('openQuestions' in (await snapshot(s)), false);
+});
+
 test('the Hall of a quest without side quests has the field only while it is paused', async () => {
   const s = await setup().approve();
   assert.equal('hallView' in (await snapshot(s)), false);
