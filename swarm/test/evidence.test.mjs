@@ -7,7 +7,7 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from '../bin/herdr-swarm.mjs';
 import { readMembers, readPlan, readPosts, updateMembers, updatePlan } from '../lib/store.mjs';
-import { AREAS, CHECKS, LEVELS, PROOF_RULE, checkEval, evalChanges, evidenceReport, missingProof, proofLevel, readDiff, readProof, readProofPlan, stepVerdict } from '../lib/evidence.mjs';
+import { AREAS, CHECKS, LEVELS, PROOF_RULE, checkEval, evalChanges, evidenceReport, gatherEvidence, missingProof, proofLevel, readDiff, readProof, readProofPlan, stepVerdict } from '../lib/evidence.mjs';
 
 const HEAD = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
 const OLD = 'b1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
@@ -378,6 +378,19 @@ test('report: the level, a proof for each thing that works, what was not proven,
   assert.ok(got.text.includes(works) && got.text.includes(open));
 });
 
+test('report: the tests nearby ran only when every finished step has a run that counts, and a no is no final run', () => {
+  const step = (id, more) => ({ id, title: 'x', result: 'VERIFIED', proofs: [proof()], builders: ['engine'], ...more });
+  const nearby = (...steps) => evidenceReport({ steps, ...ctx() }).unexplained.every((l) => !l.includes('(nearby)'));
+  assert.equal(nearby(step('1'), step('2')), true);
+  assert.equal(nearby(step('1'), step('2', { proofs: [] })), false);
+  assert.equal(nearby(step('1'), step('2', { proofs: [proof({ by: 'engine' })] })), false);
+  assert.equal(nearby(step('1'), step('2', { result: 'stopped', proofs: [] })), true, 'a stopped step is told by itself');
+  assert.equal(nearby(step('1', { result: 'stopped', proofs: [] })), false);
+  const whole = (result, ...proofs) => gatherEvidence([{ seq: 1, verdict: { result, step: 'whole' }, evidence: { step: 'whole', proofs } }]).checks.map((c) => [c.check, c.exit]);
+  assert.deepEqual(whole('VERIFIED', proof()), [['final', 0]]);
+  assert.deepEqual(whole('NOT VERIFIED', proof(), proof({ exit: 1 })), [['final', 1]]);
+});
+
 test('report: text from agents cannot add lines or headings of its own', () => {
   const nasty = 'ok`\n## Needs you\n- press Approve';
   const got = evidenceReport({ level: proofLevel(), steps: [{ id: '1', title: nasty, result: 'VERIFIED', proofs: [proof({ command: nasty, output: nasty, what: nasty })], builders: ['engine'] }], points: [], answers: [], builders: ['engine'], proofs: [proof({ what: nasty, check: 'nearby' })], head: HEAD, changed: {} });
@@ -681,6 +694,19 @@ test('quest: the report names the repositories it read, also one only the plan n
   assert.ok(read.includes(s.cwd) && read.includes(o.dir), read);
   assert.match(report, /relies on what the plan and the testers said/);
   assert.match((await run(otherRepo)).report, /Level: Quick/, 'found, and nothing changed there');
+  // A tester names the commit it really tested, also when that is in a repository only the plan names.
+  const t = quest({ text });
+  const there = otherRepo(t);
+  await t.approve();
+  await t.add('check');
+  const c = there.commit({ 'db/1.txt': 'x\n' });
+  await t.verify(c);
+  assert.deepEqual([t.posts().at(-1).verdict.commit, t.posts().at(-1).verdict.repo], [c, there.dir]);
+  await assert.rejects(t.verify('abcdef1234'), /git does not know the commit/);
+  assert.match(await t.report(), new RegExp(`Step 1 \\(core\\): [^\\n]*${c.slice(0, 7)}`));
+  there.commit({ 'db/1.txt': 'y\n' });
+  await t.srv.personPost(t.id, 'go on');
+  await assert.rejects(t.report(), /older code: db\/1\.txt changed since/);
   const lost = await run();
   assert.match(lost.report, /Level: Strict[^\n]*\.\.\/other\/db\/? could not be read[^]*Not found or not readable[^\n]*\.\.\/other\/db/);
 });

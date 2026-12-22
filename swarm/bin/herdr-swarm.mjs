@@ -1907,6 +1907,8 @@ export function createServer({
   /** A commit named by an agent, looked up in the quest's repositories: { git: false } without one, { git: null } when git did not answer, else { git, sha, repo }; sha is null when no repository has it. */
   async function findCommit(plan, members, ref, timeout) {
     const dirs = [...new Set([plan.cwd || process.cwd(), ...Object.values(members ?? {}).map((m) => m.repoRoot)])].filter(Boolean);
+    // A step may be in a repository that only its paths name; one without git there says nothing about this quest's folder.
+    if (/^[0-9a-f]{7,64}$/i.test(ref)) dirs.push(...placesOf(plan, members, true).map((p) => p.dir).filter((dir) => !dirs.includes(dir)));
     let git = false;
     for (const dir of dirs) {
       const top = await gitIn(dir, timeout)(['rev-parse', '--show-toplevel']);
