@@ -20,6 +20,12 @@ function width(ws: string): number {
   return n;
 }
 
+/** Every line break Markdown knows, a lone CR too, as `\n`. */
+export const lineBreaks = (s: string) => s.replace(/\r\n?/g, "\n");
+
+/** Blank as Markdown sees it: a no-break space is text. */
+const blank = (line: string) => /^[ \t]*$/.test(line);
+
 /** Removes up to `n` columns of leading whitespace. */
 function dedent(line: string, n: number): string {
   let col = 0;
@@ -51,6 +57,8 @@ export function splitBlocks(text: string, streaming: boolean): RawBlock[] {
   let fence: { char: string; len: number; indent: number; lang: string | null; lines: string[] } | null = null;
   // List context: the content column of the current list item, so an indented fence inside it counts.
   let listCol = -1;
+  // A list or footnote came before: what is indented may be its text, so it isn't surely code.
+  let nested = false;
 
   const flushMd = (atEnd: boolean) => {
     for (const p of splitImages(md, atEnd && streaming, room)) {
@@ -74,7 +82,7 @@ export function splitBlocks(text: string, streaming: boolean): RawBlock[] {
     fence = null;
   };
 
-  for (const line of text.split(/\r?\n/)) {
+  for (const line of lineBreaks(text).split("\n")) {
     const start = at;
     at += line.length + 1;
     if (fence) {
@@ -103,11 +111,13 @@ export function splitBlocks(text: string, streaming: boolean): RawBlock[] {
     const li = LIST_RE.exec(line);
     // Indented code: four columns past where text would start, after a blank line or more of it.
     const prev = md.at(-1);
-    const code = Boolean(line.trim()) && width(/^[ \t]*/.exec(line)![0]) >= Math.max(0, listCol) + 4 && (!prev || !prev.text.trim() || prev.code);
+    const code = !blank(line) && width(/^[ \t]*/.exec(line)![0]) >= Math.max(0, listCol) + 4 && (!prev || blank(prev.text) || prev.code);
+    nested ||= Boolean(li) || /^[ \t]*\[\^/.test(line);
     if (li) listCol = width(li[1]!) + li[2]!.length + Math.max(1, width(li[3]!));
-    else if (line.trim() && width(/^[ \t]*/.exec(line)![0]) === 0) listCol = -1;
+    // (Not right after a line of text: that only continues the item's paragraph.)
+    else if (!blank(line) && width(/^[ \t]*/.exec(line)![0]) === 0 && (!prev || blank(prev.text))) listCol = -1;
     if (!md.length) mdStart = start;
-    md.push({ text: line, code, col: listCol });
+    md.push({ text: line, code, sure: !nested, col: listCol });
   }
   if (fence) emitFence(streaming);
   flushMd(true);

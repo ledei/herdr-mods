@@ -57,7 +57,7 @@ test("a web picture is a link in the text, never an image", () => {
 
 test("no other way to name a web picture is left for the view to load", () => {
   const web = "http://x.example/a.png";
-  const text = (s: string) => splitImages(s.split("\n").map((t) => ({ text: t, code: false, col: -1 })), false).map((p) => p.text).join("\n");
+  const text = (s: string) => splitImages(s.split("\n").map((t) => ({ text: t, code: false, sure: false, col: -1 })), false).map((p) => p.text).join("\n");
   for (const s of [`![a][r]\n\n[r]: ${web}`, `![r][]\n\n[r]: ${web}`, `![r]\n\n[r]: ${web}`, `Hi <img src="${web}">`, `<IMG src=${web}>`, `<picture><source srcset="${web}"></picture>`, `[![a][r]](/tmp/b.png)\n\n[r]: ${web}`,
     `![![a][r]](/tmp/b.png)\n\n[r]: ${web}`, "![".repeat(3000) + `a](${web})`]) {
     const out = text(s);
@@ -66,6 +66,54 @@ test("no other way to name a web picture is left for the view to load", () => {
   }
   for (const code of ["`![a][r]` and `<img>`", "`Vec<u8>` and `git checkout <branch>`"]) assert.equal(text(code), code, "code is copied as written");
   assert.equal(text("a < b, x <y and wow!"), "a < b, x <y and wow!");
+});
+
+test("a web picture can't hide where a view reads the text another way", () => {
+  // Each of these left a picture in the text for a CommonMark parser (commonmark, micromark) to load.
+  for (const md of [
+    "!![a](http://e/x)",
+    "`a\n> ![x](http://e/x)`",
+    "`a\n---\n![x](http://e/x)`",
+    "`a\n-\t![x](http://e/x)`",
+    "# `a\n![x](http://e/x) `",
+    "- a\nlazy\n\n    ![x](http://e/x)",
+    "http://e/x` ![x](http://e/x)`",
+    "<```](\n|-|`<div>```![a`b](http://e/x) ",
+    "<div>\\<img src=\"http://e/x\">",
+    "a | b\n-|-\n`c | ![x](http://e/x)`",
+    "`a\n![q ![x](http://e/x)](b.png)`",
+    "`a\r\r![x](http://e/x)`",
+    "a\n\u00a0\n    ![x](http://e/x)",
+    "- - a\n\n      ![x](http://e/x)",
+    "[^1]: a\n\n    ![x](http://e/x)\n\nb[^1]",
+    "![l](/a.png)- 1. a\n\n      ![x](http://e/x)",
+    `http://e/${"a".repeat(300)}\` ![x](http://e/x)\``,
+    "a | b\n-|-\n![q](http://e/|![x](http://e/x)) | c",
+    "a | b\n-|-\n![q](<http://e/|![x](http://e/x)>) | c",
+    "[a](b \"`\") `![x](http://e/x)`",
+    "[a](<b`>) `![x](http://e/x)`",
+    "<!-- a\n\n    <img src=\"http://e/x\">",
+  ]) {
+    const left = show(md).join("\n");
+    assert.ok(!/(?<!\\)!\[[^\]]*\]\(http|<img/.test(left), `${JSON.stringify(md)} -> ${JSON.stringify(left)}`);
+  }
+  assert.deepEqual(show("![`](http://e/a) `![x](http://e/x)`"), ["[\\`](http://e/a) `![x](http://e/x)`"], "the label's backtick can't pair with the code's");
+  assert.ok(!show("![](http://e/a%0A%0Ab)").join().includes("\n"), "a name can't bring a line break");
+  assert.deepEqual(show("[a](b) `![c](c.png)` and ![l](l.png) `d`"), ["[a](b) `![c](c.png)` and", "img:l.png|l", "`d`"], "a local one in code after a link is code");
+  assert.deepEqual(show("Text\n\n    ![x](http://e/x)"), ["Text\n\n    ![x](http://e/x)"], "indented code stays as written");
+  assert.deepEqual(show("Wow!![a](http://e/x)"), ["Wow\\![a](http://e/x)"]);
+  assert.deepEqual(show("Use `<img src=\"http://e/x\">` or `![x](http://e/x)`"), ["Use `<img src=\"http://e/x\">` or `![x](http://e/x)`"], "plain code stays as written");
+});
+
+test("while code is being written, a picture in it waits for the code to end", () => {
+  for (const md of ["Use `![x](http://e/x)` here", "Use `<img src=\"http://e/x\">` here", "``a\n![x](http://e/x)``"]) {
+    for (let n = 1; n < md.length; n++) {
+      if (md.slice(0, n).replace(/^[^`]*(`+)[^`]*\1/, "").length < n) continue; // the code has ended
+      assert.ok(!/!\[|<img/.test(show(md.slice(0, n), true).join("\n")), JSON.stringify(md.slice(0, n)));
+    }
+  }
+  assert.deepEqual(show("Use `![x](http://e/x)` here", true), ["Use `![x](http://e/x)` here"]);
+  assert.deepEqual(show("Use `npm run <x", true), ["Use `npm run "]);
 });
 
 test("lists, quotes, headings and tables around an image keep their text", () => {
