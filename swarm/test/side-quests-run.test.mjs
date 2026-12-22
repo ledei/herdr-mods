@@ -476,3 +476,291 @@ test('lanes: 12 places count the agents of the side quests and the others, and n
   await s.add('build-12', { step: '12', lane: 'builder' }, 'c4');
   await assert.rejects(s.add('read-2', { workspace: 'reviewer' }), /12 agents are at work/);
 });
+
+// ---- Stand-in agents: they do what the script says, with real commits, and post what the lists need ----
+
+const proofAt = (commit) => ({ proofs: [{ command: 'npm test', output: '5 pass, 0 fail', exit: 0, commit }], touches: ['none'] });
+function standIns(s) {
+  const a = { n: 0, log: [], most: 0, failing: {}, merging: Promise.resolve() };
+  a.head = () => s.git('rev-parse', 'HEAD');
+  const busy = () => { a.most = Math.max(a.most, s.lists().tasks.filter((t) => Object.values(t.lanes).some((l) => ['starting', 'running'].includes(l.state))).length); };
+  /** One git command at a time in the main working tree, as the skill says. */
+  a.merge = (branch) => { a.merging = a.merging.then(() => s.git('merge', '-q', '--no-edit', branch)); return a.merging; };
+  a.build = async (name, files) => {
+    const m = s.members()[name];
+    s.commit(m.worktreePath, files);
+    return s.post(name, 'built it', { to: ['coordinator'] });
+  };
+  a.check = (name, step, more = {}) => { const at = a.head(); return s.post(name, `VERIFIED ${at} step ${step}`, { ...proofAt(at), ...more }); };
+  a.name = (kind) => `${kind}-${++a.n}`;
+  /** One step through one lane. */
+  a.lane = async (lead, { task, lane }) => {
+    const name = a.name({ builder: 'build', researcher: 'read' }[lane] ?? 'check');
+    await s.add(name, { step: task, lane }, lead);
+    busy();
+    if (lane === 'researcher') return s.post(name, 'read all of it');
+    if (lane === 'builder') { await a.build(name, { [`src/p${task}/a.js`]: `${name}\n` }); return a.merge(s.members()[name].branch); }
+    return a.check(name, task);
+  };
+  /** Somebody who built nothing tries what still needs a result. */
+  a.cases = async (lead, quest) => {
+    const name = a.name('check');
+    const step = s.lists().tasks.findLast((t) => t.quest === quest);
+    await s.add(name, { step: step.id }, lead);
+    const cases = s.lists().cases.filter((c) => c.quest === quest && (!c.result || c.old || c.result === 'fail')).map((c) => ({ id: c.id, result: a.failing[c.id]?.shift() ? 'fail' : 'pass', why: 'it does not work' }));
+    await a.check(name, step.id, { cases });
+    await s.call('swarm_kill', { name }, lead);
+  };
+  a.journey = async () => {
+    const name = a.name('check');
+    await s.add(name, { workspace: 'reviewer' });
+    const at = a.head();
+    await s.post(name, `VERIFIED ${at} whole quest`, { ...proofAt(at), cases: [{ id: 'journey', result: 'pass' }] });
+    await s.call('swarm_kill', { name });
+  };
+  /** The fresh tester of the finish line, then the report. */
+  a.report = async (text = 'all of it') => {
+    const name = a.name('check');
+    await s.add(name, { workspace: 'reviewer' });
+    const at = a.head();
+    const [proof] = proofAt(at).proofs;
+    await s.post(name, `VERIFIED ${at} whole quest`, { ...proofAt(at), proofs: [proof, { ...proof, check: 'nearby' }], answers: [{ n: 1, answer: 'yes', seen: 'I ran it' }] });
+    const r = await s.call('swarm_report', { text });
+    return s.posts().find((p) => p.seq === r.seq).text;
+  };
+  /** Does what the script says for this coordinator until it has to wait; returns that last step. */
+  a.lead = async (lead) => {
+    for (let i = 0; i < 100; i++) {
+      const { next } = await s.side('next', {}, lead);
+      a.log.push(`${lead}: ${next.do}${next.task ? ` ${next.task} ${next.lane ?? ''}` : ''}`);
+      if (next.do === 'start') await a.lane(lead, next);
+      else if (next.do === 'recheck') await a.cases(lead, next.quest);
+      else if (next.do === 'lock') await s.side('finish', { quest: next.quest }, lead);
+      else if (next.do === 'coordinator') await s.add(s.lists().quests.find((q) => q.id === next.quest).coordinator, {}, lead);
+      else if (next.do === 'journey') await a.journey();
+      else if (next.do === 'deliver') await s.side('deliver', { quest: next.quest, text: 'it works: 5 pass' }, lead);
+      else return next;
+    }
+    throw new Error(`${lead} never comes to rest:\n${a.log.slice(-20).join('\n')}`);
+  };
+  /** Every coordinator that is alive in turn, until nobody has anything to do. */
+  a.all = async (names = () => ['coordinator', ...s.lists().quests.map((q) => q.coordinator).filter((n) => s.members()[n] && s.members()[n].status !== 'killed')]) => {
+    for (let i = 0; i < 50; i++) {
+      const before = JSON.stringify(s.lists());
+      const last = [];
+      for (const name of names()) last.push([name, await a.lead(name)]);
+      if (JSON.stringify(s.lists()) === before) return Object.fromEntries(last);
+    }
+    throw new Error('they never come to rest');
+  };
+  return a;
+}
+
+test('records: a builder\'s real change, a tester\'s check and the cases reach the lists; a side quest finishes only when nothing is missing', async () => {
+  const s = await running();
+  const a = standIns(s);
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  const { worktreePath, branch } = s.members().build;
+  fs.mkdirSync(path.join(worktreePath, 'src/p1'), { recursive: true });
+  fs.writeFileSync(path.join(worktreePath, 'src/p1/a.js'), '1\n');
+  await assert.rejects(s.post('build', 'built'), /Not posted: commit your work first. Not committed: src\/p1\/a\.js/);
+  const c1 = s.commit(worktreePath, { 'src/p1/a.js': '1\n', 'src/p1/b.js': '1\n' });
+  const posted = await s.post('build', 'built', { to: ['trustc'] });
+  assert.match(posted.note, /Recorded: 2 changed files/);
+  assert.match(s.sent('housec'), /built/, 'its own coordinator hears it, whoever it wrote to');
+  assert.deepEqual(s.lists().files.map((f) => [f.path, f.by, f.commits, f.quests]), [['src/p1/a.js', ['build'], [c1], ['s1']], ['src/p1/b.js', ['build'], [c1], ['s1']]]);
+  await a.merge(branch);
+  assert.equal((await s.side('next', {}, 'housec')).next.lane, 'checker');
+  await assert.rejects(s.side('finish', {}, 'housec'), /step 1 \(part-1\) still needs its checker[\s\S]*a\.js has not been checked[\s\S]*case "it works" has not been tested/);
+  await s.add('check', { step: '1', lane: 'checker' }, 'housec');
+  await assert.rejects(s.post('check', `VERIFIED ${s.lists().roots[0].start} step 1`, proofAt(s.lists().roots[0].start)), /older code/);
+  await a.check('check', '1');
+  assert.deepEqual(s.lists().files.map((f) => f.check?.by), ['check', 'check']);
+  assert.deepEqual(await a.lead('housec').then((x) => x.do), 'nothing');
+  assert.equal(s.lists().quests[0].locked.commit, a.head());
+  assert.equal(s.lists().cases[0].result, 'pass');
+});
+
+test('records: a check that fails sends the step back to the same builder, and only its new content counts', async () => {
+  const s = await running();
+  const a = standIns(s);
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  await a.build('build', { 'src/p1/a.js': '1\n', 'src/p1/b.js': '1\n' });
+  await a.merge(s.members().build.branch);
+  await s.add('check', { step: '1', lane: 'checker' }, 'housec');
+  const at = a.head();
+  await s.post('check', `NOT VERIFIED ${at} step 1: b is empty`, { kind: 'review' });
+  assert.deepEqual([s.lists().tasks[0].rounds, sq1(s)], [1, 'builder']);
+  assert.match(s.sent('housec'), /b is empty/);
+  const terminal = s.members().build.terminal;
+  await s.add('build', { step: '1', lane: 'builder', brief: 'b is empty: fill it' }, 'housec');
+  assert.equal(s.members().build.terminal, terminal, 'the same chat goes on');
+  assert.match(s.sent('build'), /b is empty: fill it/);
+  await a.build('build', { 'src/p1/b.js': '2\n' });
+  assert.deepEqual(s.lists().files.map((f) => f.commits.length), [1, 2]);
+  await a.merge(s.members().build.branch);
+  await s.add('check', { step: '1', lane: 'checker' }, 'housec');
+  await s.post('check', `INCONCLUSIVE ${a.head()} step 1`, { kind: 'review' });
+  assert.equal(sq1(s), 'checker', 'no result is no pass, and holds nobody up');
+  await s.add('check', { step: '1', lane: 'checker' }, 'housec');
+  await a.check('check', '1');
+  assert.equal(sq1(s), null);
+});
+const sq1 = (s, task = '1') => { const t = s.lists().tasks.find((x) => x.id === task); return ['researcher', 'builder', 'checker', 'prover'].find((l) => t.lanes[l] && t.lanes[l].state !== 'done') ?? null; };
+
+test('records: a change riskier than planned adds the missing lanes', async () => {
+  const s = await running();
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  s.commit(s.members().build.worktreePath, { 'src/p1/auth/login.js': 'export const password = (p) => p;\n' });
+  const { note } = await s.post('build', 'built');
+  assert.match(note, /The step is Strict now, because/);
+  assert.deepEqual(Object.keys(s.lists().tasks[0].lanes).sort(), ['builder', 'checker', 'prover', 'researcher']);
+});
+
+// ---- Who may change the lists, and with what ----
+
+const GROWN = { steps: [...THREE_STEPS, { id: 4 }], quests: [...TWO, { name: 'Extra', coordinator: 'extrac', steps: '4' }] };
+
+test('only a saved test result reaches the lists: "VERIFIED" in passing, without a commit or a proof, checks nothing', async () => {
+  const s = await running();
+  const a = standIns(s);
+  await a.lane('housec', { task: '1', lane: 'builder' });
+  await s.add('check', { step: '1', lane: 'checker' }, 'housec');
+  const before = JSON.stringify(s.lists());
+  for (const name of ['check', 'build-1']) await s.post(name, 'VERIFIED so far, more to come', { kind: 'message' });
+  assert.equal(JSON.stringify(s.lists()), before);
+  await assert.rejects(s.post('check', 'VERIFIED so far', { kind: 'message', cases: [{ id: 's1.1', result: 'fail' }] }), /Not posted: cases/);
+  assert.equal(JSON.stringify(s.lists()), before);
+});
+
+test('add: the person is asked about exactly what the plan file has new, and only "#N yes" to that question adds it', async () => {
+  const s = await running();
+  const person = async (text) => (await s.srv.personPost(s.id, text, { terminal: 't77' })).seq;
+  s.write(GROWN);
+  const early = await person('yes, good work');
+  const { question } = await s.side('add');
+  const asked = s.posts().find((p) => p.seq === question);
+  assert.match(asked.text, /Question for you: [\s\S]*"Extra"[\s\S]*step 4 \(part-4\)[\s\S]*"it works"[\s\S]*write "#\d+ yes" or "#\d+ no"/);
+  assert.equal(s.lists().quests.length, 2, 'nothing yet');
+  assert.equal((await s.side('next', {}, 'housec')).next.do, 'start', 'and the rest goes on');
+  assert.equal((await s.side('add')).question, question, 'asked once');
+  await assert.rejects(s.side('add', { person_post: early }), /written before/);
+  await assert.rejects(s.side('add', { person_post: await person('how is it going?') }), /does not answer/);
+  const yes = await person(`#${question} yes`);
+  await assert.rejects(s.call('swarm_decide', { kind: 'answered', what: 'x', answers: question, person_post: yes }), /swarm_side_quest/);
+  s.write({ ...GROWN, steps: [...THREE_STEPS, { id: 4, owns: 'src/' }] });
+  await assert.rejects(s.side('add', { person_post: yes }), /changed after/);
+  assert.equal(s.lists().quests.length, 2);
+  s.write(GROWN);
+  assert.deepEqual((await s.side('add', { person_post: yes })).added, { quests: ['s3'], steps: ['4'] });
+  await assert.rejects(s.side('add', { person_post: yes }), /nothing new|no open question/i);
+  assert.equal(s.lists().quests.length, 3);
+});
+
+test('add: a no adds nothing and closes the question', async () => {
+  const s = await running();
+  s.write(GROWN);
+  const { question } = await s.side('add');
+  const { seq } = await s.srv.personPost(s.id, `#${question} no`, { terminal: 't77' });
+  assert.equal((await s.side('add', { person_post: seq })).added, null);
+  assert.equal(s.lists().quests.length, 2);
+  assert.equal(s.posts().filter((p) => p.decision?.kind === 'answered').length, 1);
+});
+
+test('what the person finds opens a side quest with new fix rounds, once for each of their posts, and they see that it did', async () => {
+  const s = await running();
+  await s.side('stop', { why: 'stuck' }, 'housec');
+  await assert.rejects(s.side('reopen', { why: 'try again' }, 'housec'), /needs the person's own/);
+  const { seq } = await s.srv.personPost(s.id, 'the house has no door', { terminal: 't77' });
+  await s.side('reopen', { why: 'no door', person_post: seq }, 'housec');
+  assert.equal(s.lists().quests[0].stopped, null);
+  assert.match(s.posts().at(-1).text, new RegExp(`Decided: "The house" is open again[\\s\\S]*no door[\\s\\S]*#${seq}`));
+  await s.side('stop', { why: 'stuck' }, 'housec');
+  await assert.rejects(s.side('reopen', { why: 'again', person_post: seq }, 'housec'), /already used/);
+});
+
+test('a coordinator changes only its own side quest; it may look at every one', async () => {
+  const s = await running();
+  const before = JSON.stringify(s.lists());
+  for (const [what, args] of [['finish'], ['deliver', { text: 'done' }], ['case', { text: 'more' }], ['stop', { why: 'x' }], ['reopen', { why: 'x' }], ['change']]) {
+    await assert.rejects(s.side(what, { quest: 's1', ...args }, 'trustc'), /is run by @housec/, what);
+  }
+  for (const [what, args] of [['raise', { level: 'Strict' }], ['change', { files: ['readme.md'] }]]) await assert.rejects(s.side(what, { step: '1', ...args }, 'trustc'), /Step 1 is not in "Trust"/, what);
+  assert.equal(JSON.stringify(s.lists()), before);
+  assert.equal((await s.side('show', { quest: 's1' }, 'trustc')).sideQuests[0].id, 's1');
+});
+
+test('a side quest that stops again is reported with its last reason', async () => {
+  const s = await running();
+  await s.side('stop', { why: 'no door' }, 'housec');
+  await s.side('stop', { why: 'no key' }, 'trustc');
+  const stops = () => s.posts().filter((p) => p.decision?.kind === 'stopped' && p.decision.step === '3').map((p) => p.decision.why);
+  const report = () => s.call('swarm_report', { text: 'x' }).catch((e) => e.message);
+  await report();
+  await report();
+  assert.equal(stops().length, 1, 'the same stop is told once');
+  const { seq } = await s.srv.personPost(s.id, 'here is the key', { terminal: 't77' });
+  await s.side('reopen', { why: 'there is a key', person_post: seq }, 'trustc');
+  await s.side('stop', { why: 'the key is wrong' }, 'trustc');
+  const said = await report();
+  assert.match(stops().at(-1), /the key is wrong/, said);
+});
+
+// ---- Whole quests, from the approval to the report ----
+
+test('one goal: everything runs to the report, and what stopped is under "Needs you"', async () => {
+  const s = await running({ quests: [...TWO, { name: 'Extra', coordinator: 'extrac', steps: '4' }], steps: [...THREE_STEPS, { id: 4 }] });
+  const a = standIns(s);
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /every side quest has to be finished or stopped/);
+  await s.side('stop', { why: 'the service it needs is gone' }, 'extrac');
+  const last = await a.all();
+  assert.equal(last.coordinator.do, 'final', a.log.join('\n'));
+  const text = await a.report();
+  const needs = text.split('\n\n')[0];
+  assert.match(needs, /^## Needs you\n[\s\S]*The side quest "Extra" is not finished: the service it needs is gone/);
+  assert.match(needs, /Stopped: step 4 .*the service it needs is gone/);
+  assert.equal(s.plan().stage, 'keep');
+  assert.equal(s.posts().filter((p) => p.decision?.kind === 'stopped').length, 1);
+});
+
+test('separate tasks: two are delivered while the third is stuck, and a one-step task has no coordinator', async () => {
+  const s = setup({ steps: [{ id: 1 }, { id: 2 }, { id: 3 }], kind: 'separate tasks', quests: [{ name: 'A', steps: '1' }, { name: 'B', steps: '2' }, { name: 'C', steps: '3' }] });
+  await s.approve();
+  const a = standIns(s);
+  a.failing['s2.1'] = [1, 1, 1];
+  const last = await a.all();
+  assert.deepEqual(s.lists().quests.map((q) => [Boolean(q.locked), Boolean(q.delivered), Boolean(q.stopped)]), [[true, true, false], [false, false, true], [true, true, false]], a.log.join('\n'));
+  assert.equal(s.posts().filter((p) => p.kind === 'delivered').length, 2);
+  assert.equal(last.coordinator.do, 'final');
+  assert.match(await a.report(), /The side quest "B" is not finished: .*still fails after 2 fix rounds/);
+});
+
+test('the orchestrator is gone: the side quests finish their own work, start the next coordinator, and a fresh one with an empty chat goes on', async () => {
+  const s = await setup({ steps: THREE_STEPS, quests: TWO }).approve();
+  const a = standIns(s);
+  await s.add('housec');
+  s.die('coordinator');
+  assert.equal((await a.lead('housec')).do, 'nothing');
+  assert.ok(s.members().trustc, 'the first side quest started the coordinator of the next');
+  assert.equal((await a.lead('trustc')).do, 'nothing');
+  assert.deepEqual(s.lists().quests.map((q) => Boolean(q.locked)), [true, true]);
+  s.terminal('t50');
+  const fresh = s.make('t50');
+  await fresh.callTool('swarm_plan', { swarm_id: s.id, title: 'Q', coordinator_terminal: 't50' });
+  const { next } = await fresh.callTool('swarm_side_quest', { swarm_id: s.id, do: 'next' });
+  assert.equal(next.do, 'journey');
+});
+
+test('a change to a checked file opens its side quest again, wherever it was made, and the end waits for it', async () => {
+  const s = await running();
+  const a = standIns(s);
+  assert.equal((await a.all()).coordinator.do, 'final');
+  s.commit(s.cwd, { 'src/p1/a.js': 'changed behind their back\n' });
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /src\/p1\/a\.js changed after it was checked/);
+  const { recorded } = await s.side('change');
+  assert.deepEqual(recorded, ['src/p1/a.js']);
+  assert.deepEqual(s.lists().quests.map((q) => Boolean(q.locked)), [false, true], 'only that one');
+  assert.match(s.sent('housec'), /Your next step: Start a checker/);
+  assert.equal((await a.all()).coordinator.do, 'final', a.log.slice(-15).join('\n'));
+  await a.report();
+});

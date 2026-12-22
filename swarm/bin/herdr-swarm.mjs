@@ -1539,7 +1539,9 @@ export function createServer({
         ownTerminal('proof');
         onlyApprovedModels(brought.evidence.proofs, plan.proof);
       }
-      const recorded = records?.apply(lists) ?? null;
+      // The lists take what a tester says only when it was saved as a test result, with its commit and its proof.
+      if (args.cases && !result.verdict) throw new Error('Not posted: cases belong to a test result, and this post is none. Name the commit you tested and the step.');
+      const recorded = records && (!said || result.verdict) ? records.apply(lists) : null;
       if (recorded) {
         if (seat !== from) ownTerminal('work');
         note = [note, recorded.note].filter(Boolean).join(' ') || null;
@@ -1952,6 +1954,7 @@ export function createServer({
         decision.was = plan.finishLine.text;
       }
       const { question, approved } = decision.kind === 'answered' ? answeredQuestion(decision, readPosts(appHome, id)) : {};
+      if (question?.adds && approved) throw new Error('They said yes: add it with swarm_side_quest, do "add" and this person_post.');
       if (approved !== undefined) decision.approved = approved;
       const changes = approved === true;
       if (changes && stageOf(plan) !== 'forge') throw new Error(`The finish line changes only while the quest runs (stage forge); this one is at ${stageOf(plan)}.`);
@@ -1981,6 +1984,24 @@ export function createServer({
       ...(decided.length ? [block('Decided for you', decided)] : []),
       ...(plan.putBack ? [block('Put back', [`- ${plan.putBack.text}`])] : []),
     ].join('\n\n');
+  }
+
+  /**
+   * Throws while a side quest is neither finished nor stopped. For what stopped it records each step that has no result as
+   * stopped, once, and returns the lines for "Needs you".
+   */
+  function sideQuestsEnd(id, plan, changed) {
+    const lists = readLists(appHome, id, plan);
+    const end = sq.mayFinish(lists, { changed });
+    if (!end.ok) throw new Error(`Not reported yet: every side quest has to be finished or stopped.\n${end.missing.map((l) => `- ${l}`).join('\n')}\nAsk what comes next: swarm_side_quest with do "next".`);
+    const told = decisionsOf(readPosts(appHome, id)).stopped;
+    for (const { id: quest, name, why } of end.stopped) {
+      const reason = `its side quest "${name}" stopped: ${why}`;
+      for (const t of lists.tasks.filter((x) => x.quest === quest && sq.openLane(lists, x.id) && told.findLast((d) => d.step === x.id)?.why !== reason)) {
+        postDecision(id, { kind: 'stopped', step: t.id, what: `your word on "${name}": what to change, or to leave it out`, why: reason });
+      }
+    }
+    return end.stopped.map(({ id: quest, name, why }) => `- ${quest === 'journey' ? `The journey "${name}" does not work` : `The side quest "${name}" is not finished`}: ${why}.`);
   }
 
   const gitIn = (dir) => (args) => exec('git', ['-C', dir, ...args], { timeout: 20000, allowFail: true });
@@ -2142,14 +2163,17 @@ export function createServer({
     const skipped = readSkipped(args.skipped);
     const facts = newRules(before) && before.building ? await codeSince(before, final) : null; // asks git, so before the lock
     if (facts && before.proof) facts.proof = await proofFacts(before, facts);
+    const changed = before.sideQuests ? await changedNow(id, readLists(appHome, id, before)) : null;
     const entry = withSwarmLock(appHome, id, () => {
       const { plan } = loadGatePlan(id);
       const stage = stageOf(plan);
       if (stage !== 'forge') throw new Error(`swarm_report is for a running quest (stage forge); this one is at ${stage}.`);
+      const unfinished = plan.sideQuests ? sideQuestsEnd(id, plan, changed) : [];
       for (const keep of [keepFinishLine, keepEval]) keep(plan, readText(plan.planFile));
       const posts = readPosts(appHome, id);
       if (newRules(plan) && plan.building && !facts) throw new Error('The plan was approved while the report was being made: report again.');
       const tested = facts && testedNow(plan, posts, facts);
+      tested?.needs.unshift(...unfinished);
       const proven = facts && provenNow(plan, posts, tested, facts, skipped);
       // The post first: if it cannot be saved the quest stays in the forge, so it can be reported again.
       const entry = appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: reportText(String(args.text), plan, posts, tested, proven), channel: 'general', kind: 'report' });
@@ -3145,11 +3169,11 @@ export function createServer({
     } catch (e) { questLog.log('status', { swarmId: id, why: 'side quests', error: e.message }); }
   }
 
-  /** The person's own yes in one of their posts since the approval. Each counts once. */
+  /** What the person wrote since the approval, in one of their posts. Each counts once. */
   function yesOf(id, lists, seq, what) {
     const posts = readPosts(appHome, id);
     const post = posts.find((p) => p.seq === Number(seq));
-    if (!post?.as_person || post.seq < (posts.findLast((p) => p.kind === 'approved')?.seq ?? 0)) throw new Error(`${what} needs the person's own yes: give the number of their post as person_post. Until then the rest goes on.`);
+    if (!post?.as_person || post.seq < (posts.findLast((p) => p.kind === 'approved')?.seq ?? 0)) throw new Error(`${what} needs the person's own word: give the number of their post as person_post. Until then the rest goes on.`);
     if (lists.yes?.includes(post.seq)) throw new Error(`#${post.seq} was already used for something else, and one yes is for one thing. Ask again.`);
     return [...(lists.yes ?? []), post.seq];
   }
@@ -3165,7 +3189,10 @@ export function createServer({
     const quest = args.quest == null ? own : sideQuestOf(first, args.quest);
     const what = String(args.do ?? '').trim();
     const need = (...fields) => { for (const f of fields) if (f === 'quest' ? !quest : args[f] == null || String(args[f]).trim() === '') throw new Error(`do "${what}" also needs ${f}.`); };
-    if (own && quest && quest.id !== own.id && !quest.direct && ['finish', 'raise', 'stop', 'reopen'].includes(what)) throw new Error(`"${quest.name}" is run by @${quest.coordinator}: tell them on the board.`);
+    if (own && !['next', 'show'].includes(what)) {
+      if (quest.id !== own.id && !quest.direct) throw new Error(`"${quest.name}" is run by @${quest.coordinator}: tell them on the board.`);
+      if (args.step != null && first.tasks.find((t) => t.id === String(args.step))?.quest !== quest.id) throw new Error(`Step ${args.step} is not in "${quest.name}".`);
+    }
     const change = (act, gather = async () => null) => withLists(id, gather, act);
     let answer = {};
     if (what === 'show') return { swarmId: id, ...showLists(id, first, quest) };
@@ -3195,7 +3222,6 @@ export function createServer({
       answer = await change((s) => ({ lists: sq.addCase(s, { quest: quest.id, text: String(args.text) }) }));
     } else if (what === 'raise') {
       need('step', 'level');
-      if (own && first.tasks.find((t) => t.id === String(args.step))?.quest !== own.id) throw new Error(`Step ${args.step} is not in "${own.name}".`);
       answer = await change((s) => ({ lists: sq.raiseLevel(s, { task: String(args.step), level: String(args.level) }) }));
     } else if (what === 'stop') {
       need('quest', 'why');
@@ -3206,15 +3232,40 @@ export function createServer({
       answer = await change((s) => {
         const fix = args.fix === true || Boolean(s.quests.find((q) => q.id === quest.id).stopped);
         const yes = fix ? yesOf(id, s, args.person_post, 'A new fix') : s.yes;
-        return { lists: { ...sq.reopen(s, { quest: quest.id, why: String(args.why), task: args.step == null ? null : String(args.step), fix }), ...(yes ? { yes } : {}) } };
+        const lists = { ...sq.reopen(s, { quest: quest.id, why: String(args.why), task: args.step == null ? null : String(args.step), fix }), ...(yes ? { yes } : {}) };
+        // What they wrote is in their own words, so they see what it was taken for.
+        if (fix) postDecision(id, { kind: 'made', what: `"${quest.name}" is open again, with new fix rounds`, why: String(args.why), evidence: `your post #${args.person_post}`, undo: 'swarm_side_quest with do "stop"' }, lead);
+        return { lists };
       });
     } else if (what === 'add') {
       answer = await change((s, facts) => {
-        const yes = yesOf(id, s, args.person_post, 'A new side quest, step or case');
+        const posts = readPosts(appHome, id);
+        const asked = decisionsOf(posts).open.find((q) => q.adds);
+        const answer = args.person_post == null ? null : { kind: 'answered', answers: asked?.seq, person_post: Number(args.person_post) };
+        if (answer) {
+          if (!asked) throw new Error('There is no open question about something new. Ask first: do "add" without person_post.');
+          answer.approved = answeredQuestion(answer, posts).approved;
+          if (!answer.approved) {
+            postDecision(id, { ...answer, what: 'it stays out' }, lead);
+            return { lists: s, added: null };
+          }
+          if (facts?.sha !== asked.adds) throw new Error(`The plan file changed after #${asked.seq} was asked, so their yes is not about what it says now. Put it back, or ask again: do "add" without person_post.`);
+        }
         if (!facts?.quests || facts.problems.length) throw new Error(`Nothing was added. In the plan file: ${facts?.problems.join('; ') || 'there are no side quests'}.`);
         const lists = sq.grow(s, facts.quests, { level: plan.proofLevel });
+        const news = { quests: lists.quests.slice(s.quests.length), tasks: lists.tasks.slice(s.tasks.length), cases: lists.cases.slice(s.cases.length) };
+        const what = [
+          ...news.quests.map((q) => `the side quest "${q.name}"`),
+          ...news.tasks.map((t) => `step ${t.id} (${t.name}), which changes ${t.owns.map((o) => o.path || 'the whole repository').join(', ') || 'no files'}`),
+          ...news.cases.map((c) => `the case "${c.text}"`),
+        ].join('; ');
+        if (!answer) {
+          if (asked?.adds === facts.sha) return { lists: s, question: asked.seq };
+          return { lists: s, question: postDecision(id, { kind: 'ask', what: `Add to the quest: ${what}?`, why: 'it is not in the plan you approved', default: 'it stays out', adds: facts.sha }, lead).seq };
+        }
+        postDecision(id, { ...answer, what: `added ${what}` }, lead);
         const roots = lists.repos.map((repo, i) => s.roots[i] ?? facts.roots[facts.quests.repos.indexOf(repo)]);
-        return { lists: { ...lists, roots, yes }, added: { quests: lists.quests.slice(s.quests.length).map((q) => q.id), steps: lists.tasks.slice(s.tasks.length).map((t) => t.id) } };
+        return { lists: { ...lists, roots, yes: [...(s.yes ?? []), answer.person_post] }, added: { quests: news.quests.map((q) => q.id), steps: news.tasks.map((t) => t.id) } };
       }, () => sideFacts(plan));
     } else throw new Error('do is one of next, finish, deliver, change, case, raise, stop, reopen, add or show.');
     questLog.log('side quest', { swarmId: id, do: what, by: lead, quest: quest?.id ?? null });
@@ -3441,7 +3492,7 @@ export function createServer({
       desc: 'Only for coordinators in a quest with side quests (side-quests.md in the quest skill). do "next" says what to do now, from the saved lists alone.',
       props: {
         swarm_id: { type: 'string', description: 'Target swarm id.' },
-        do: { type: 'string', enum: ['next', 'finish', 'deliver', 'change', 'case', 'raise', 'stop', 'reopen', 'add', 'show'], description: 'next: your next step. finish: lock a side quest, refused with everything that is missing. deliver: give the person the report of a finished separate task (text). change: record changed files; without files, all that git knows and the lists do not. case: a new case (text). raise: a higher level for a step. stop: it cannot go on (why). reopen: check it again, or with fix build it again. add: what the plan file has new, after the person\'s yes. show: the lists.' },
+        do: { type: 'string', enum: ['next', 'finish', 'deliver', 'change', 'case', 'raise', 'stop', 'reopen', 'add', 'show'], description: 'next: your next step. finish: lock a side quest, refused with everything that is missing. deliver: give the person the report of a finished separate task (text). change: record changed files; without files, all that git knows and the lists do not. case: a new case (text). raise: a higher level for a step. stop: it cannot go on (why). reopen: check it again, or with fix build it again. add: what the plan file has new: the first call asks the person, the second, with person_post, adds it. show: the lists.' },
         quest: { type: 'string', description: 'The side quest, by id (s1) or name. Default: your own.' },
         step: { type: 'string', description: 'The step\'s number.' },
         text: { type: 'string', description: 'For case: what has to work. For deliver: the proof and the report.' },
@@ -3451,7 +3502,7 @@ export function createServer({
         repo: { type: 'string', description: 'For change with files: a folder in their repository. Default: the quest\'s own.' },
         commit: { type: 'string', description: 'For change with files: the commit they changed in. Default: the newest.' },
         fix: { type: 'boolean', description: 'For reopen: build it again, with new fix rounds. Needs person_post.' },
-        person_post: { type: 'integer', description: 'The number of the post where the person said yes. One yes is for one thing.' },
+        person_post: { type: 'integer', description: 'The number of the person\'s own post: for reopen what they found, for add their "#N yes" or "#N no". A post counts once.' },
       },
       required: ['swarm_id', 'do'],
       run: (args) => runSideQuest(args),
