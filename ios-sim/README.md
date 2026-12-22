@@ -181,7 +181,7 @@ herdr-simulator call simulator_describe '{"device":"Pixel_9"}'
 - **Marks**: `simulator_mark` draws over the device in the Simulator panel, to show the person something. `marks` is a list
   of `{shape: "box" | "circle", x, y, width, height, text?}`, `{shape: "arrow", x, y, x2, y2, text?}` (from x,y to its head at
   x2,y2) and `{shape: "label", x, y, text}` (x,y is its top left), in the screenshot's coordinates. A new call adds to what is
-  there; `clear: true` instead of `marks` removes all marks on the device. From a terminal:
+  there; `clear: true` instead of `marks` removes the marks you drew; the bar's Clear marks removes all. From a terminal:
   `herdr-simulator mark --device D '[{"shape":"box","x":20,"y":300,"width":120,"height":44,"text":"Here"}]'` and
   `herdr-simulator mark --device D --clear`.
   - At most 20 marks on a device and 80 characters of plain text each. More is refused, and nothing is drawn.

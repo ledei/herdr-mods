@@ -50,10 +50,11 @@ async function panelRules() {
   return null;
 }
 
-/** A drive the person took back, or turned off for the quest, is refused. No terminal or no quest: never blocks. */
-async function panelGate() {
+/** A drive the person took back, or turned off for the quest, is refused. No terminal or no quest: never blocks. The rules'
+ *  advice, an own tab, is no way out for a drawing: that is refused there too. */
+async function panelGate(drawing = false) {
   const g = terminal ? (await panelRules())?.drive(appHome, 'simulator', { terminal }) : null;
-  if (g && !g.ok) throw new Error(g.reason);
+  if (g && !g.ok) throw new Error(drawing ? `${g.reason.split('. ')[0]}. You cannot draw on a device now; say it in your message instead. Nothing was drawn.` : g.reason);
 }
 
 // The overlay's own stop: {pid, stops: {[key]: at}}, written the moment the person steps in, before panel-header's map
@@ -213,7 +214,7 @@ function marksOf(a) {
       if (!SHAPES.includes(m.shape)) throw new Error('shape must be box, circle, arrow or label');
       const keys = ['x', 'y', ...(m.shape === 'arrow' ? ['x2', 'y2'] : m.shape === 'label' ? [] : ['width', 'height'])];
       for (const k of Object.keys(m)) if (!['shape', 'text', ...keys].includes(k)) throw new Error(`unknown argument ${k} for ${m.shape}`);
-      const out = { shape: m.shape, ...Object.fromEntries(keys.map((k) => [k, num(m, k)])) };
+      const out = { shape: m.shape, ...Object.fromEntries(keys.map((k) => [k, num(m, k, { max: 1e5 })])) };
       if (m.text === undefined && m.shape !== 'label') return out;
       const text = str(m, 'text', null, 'non-empty text').replace(/[\u202a-\u202e\u2066-\u2069]/g, '').replace(/[\s\u0000-\u001f\u007f-\u009f]+/g, ' ').trim();
       if (!text) throw new Error('text must be non-empty text');
@@ -227,14 +228,15 @@ async function mark(a) {
   const marks = marksOf(a), d = await resolve(deviceArg(a)), key = `simulator:${d.id}`;
   const k = d.platform === 'android' && marks ? await dpScale(d.dev) : 1;
   const quests = (terminal && (await panelRules())?.identify(appHome, terminal)?.quests) || [];
-  const may = async () => { await panelGate(); await pauseCheck(d); };
+  const may = async () => { await panelGate(true); await pauseCheck(d); };
   await may(); // listing the devices took a moment
   const on = shownOn(key);
+  if (!marks && !on?.marks) return { ok: true, device: d.id, platform: d.platform, marks: 0 }; // marks go when the panel leaves the device
   if (!on) throw new Error(HIDDEN);
   if (!on.marks) throw new Error('The Simulator panel runs an older build that cannot draw marks: close and open the panel again after installing. Nothing was drawn.');
   const px = marks?.map((m) => Object.fromEntries(Object.entries(m).map(([n, v]) => [n, typeof v === 'number' ? v * k : v])));
-  const r = await overlaySay({ key, by: terminal ?? null, quests, ...(px ? { marks: px } : { clear: true }) }, 5000);
-  if (!r) throw new Error('The Simulator panel did not answer, so the marks may not show. Look with herdr-panel shot.');
+  const r = await overlaySay({ key, by: terminal ?? null, quests, ...(px ? { marks: px } : { clear: true, from: terminal ?? null }) }, 5000);
+  if (!r) throw new Error(`The Simulator panel did not answer, so ${marks ? 'the marks may not show' : 'your marks may be there still'}. Look with herdr-panel shot.`);
   if (r.error) { await may(); throw new Error(r.error); } // a pause or a Take back it saw first is answered as for any action
   return { ok: true, device: d.id, platform: d.platform, marks: r.marks };
 }
@@ -485,7 +487,7 @@ const TOOLS = [
       width: xy('Box and circle: width'), height: xy('Box and circle: height'),
       x2: xy('Arrow: where its head points, x'), y2: xy('Arrow: where its head points, y'),
       text: { type: 'string', maxLength: TEXT_MAX, description: 'Plain text, at most 80 characters: what a label says; with another shape, a label beside it (an arrow: at its start).' } } } },
-    clear: { type: 'boolean', description: 'true, without marks: remove all marks on the device.' } }, required: ['device'],
+    clear: { type: 'boolean', description: 'true, without marks: remove the marks you drew. Answers how many are left there, other agents\' ones.' } }, required: ['device'],
     desc: `Draw over the device in the user's Simulator panel, to show them something: a box or circle around it, an arrow to it, a label. Only on the device the panel shows (simulator_view). A mark lets every touch through, and goes away after 30 seconds, at the next touch by the user or an action by an agent, and when the device turns: act first, draw last. At most ${MARKS_MAX} on a device. simulator_screenshot does not show marks; \`herdr-panel shot\` does. ${COORDS}`,
     run: mark },
 ];
@@ -535,7 +537,7 @@ async function callTool(t, args, mcp = false) {
     if (typeof seen === 'string') look(`simulator:${seen}`, at);
     return v;
   }
-  await panelGate();
+  await panelGate(t.op === 'mark');
   return t.run(args); // the pause: resolve()
 }
 
@@ -669,6 +671,7 @@ async function main(argv) {
   else if (cmd === 'screenshot') console.log(`${v.path} ${v.width}x${v.height} ${v.unit}`);
   else if (cmd === 'view') console.log(viewText(v) + (v.screenshot ? `\n${v.screenshot.path}` : ''));
   else if (cmd === 'describe') console.log(`${NOTE}\n${describeText(v)}`);
+  else if (cmd === 'mark') console.log(`mark ok: ${v.device}, marks there now: ${v.marks}`);
   else console.log(`${cmd} ${v.already ? `skipped: ${v.device} is already ${v.already}` : `ok: ${v.device}`}`);
   return 0;
 }

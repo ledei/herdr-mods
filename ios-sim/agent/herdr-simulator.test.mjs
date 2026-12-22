@@ -626,10 +626,10 @@ test('mark: every door draws on the device the panel shows, in screenshot units;
   assert.deepEqual(await markWith(w, { marks: [BOX, ARROW] }), { ok: true, data: { ok: true, device: IOS, platform: 'ios', marks: 2 } });
   const { ref, after, ...op } = got[0];
   assert.deepEqual(op, { op: 'marks', key: KEY, by: 't7', quests: [], marks: [BOX, ARROW] });
-  assert.equal((await cli(w, ['mark', '--device', IOS, JSON.stringify([BOX])])).stdout, `mark ok: ${IOS}\n`);
+  assert.equal((await cli(w, ['mark', '--device', IOS, JSON.stringify([BOX])])).stdout, `mark ok: ${IOS}, marks there now: 1\n`);
   assert.deepEqual(got[1].marks, [BOX]);
   assert.equal((await cli(w, ['mark', '--device', IOS, '--clear'])).code, 0);
-  assert.equal(got[2].clear, true);
+  assert.deepEqual([got[2].clear, got[2].from], [true, 't7'], 'its own marks only');
   const s = mcp(w);
   t.after(() => s.child.kill());
   assert.equal((await s.ask('tools/call', { name: 'simulator_mark', arguments: { device: IOS, marks: [{ shape: 'label', x: 5, y: 6, text: 'a\nb\u001b\u202e c' }] } })).result.isError, undefined);
@@ -654,6 +654,20 @@ test('mark: a device the panel does not show, or an older panel, is said plainly
   assert.match((await draw()).error, /did not answer/);
 });
 
+test('mark: clear with nothing to clear says there are no marks: panel closed, another device, an older panel', async (t) => {
+  const w = world(), clear = () => markWith(w, { clear: true }), none = { ok: true, data: { ok: true, device: IOS, platform: 'ios', marks: 0 } };
+  header(w);
+  assert.deepEqual(await clear(), none);
+  for (const shown of [{ platform: 'ios', device: IOS2, name: 'Other Phone', at: 1, marks: true }, { platform: 'ios', device: IOS, name: 'Test Phone', at: 1, view: true }]) {
+    const got = await overlay(w, t, shown);
+    assert.deepEqual(await clear(), none);
+    assert.deepEqual(got, []);
+  }
+  await overlay(w, t);
+  fs.writeFileSync(path.join(w.app, 'data/ios-sim/port'), '1\nsecret\n');
+  assert.match((await clear()).error, /did not answer, so your marks may be there still/);
+});
+
 test('mark: wrong marks are refused with a plain message, before anything is sent', async (t) => {
   const w = world(), got = await overlay(w, t);
   header(w);
@@ -667,6 +681,7 @@ test('mark: wrong marks are refused with a plain message, before anything is sen
     [{ marks: [{ shape: 'label', x: 1, y: 1 }] }, /mark 1: text must be/],
     [{ marks: [{ ...BOX, text: 'x'.repeat(81) }] }, /mark 1: text is 81 characters; at most 80/],
     [{ marks: [{ ...BOX, ref: 'e1' }] }, /mark 1: unknown argument ref/],
+    [{ marks: [{ ...BOX, width: 1e308 }] }, /mark 1: width must be a number >= 0 and <= 100000\. Nothing was drawn/],
   ]) assert.match((await markWith(w, args)).error, re, JSON.stringify(args).slice(0, 80));
   assert.deepEqual(got, []);
   assert.equal((await cli(w, ['mark', '--device', IOS, 'not json'])).code, 2);
@@ -680,7 +695,8 @@ test('mark: a paused agent, one taken back from and drives off draw nothing, als
   const driven = take(emptyOwners(), { by: 't21', name: 'dev', quest: 'gate', tabId: 'simulator', kind: 'simulator' }, 1).owners;
   const back = takeBack(driven, 'simulator', 2).owners;
   const paused = applyOp(driven, { op: 'pause', key: KEY, why: 'person', at: Date.now(), by: 't21' }, { now: Date.now() }).owners;
-  for (const [owners, re] of [[back, /took this tab back/], [setAllow(driven, 'gate', false), /turned off agent drives/], [paused, PAUSED]]) {
+  for (const [owners, re] of [[back, /^The person took this tab back\. You cannot draw on a device now; say it in your message instead\. Nothing was drawn\.$/],
+    [setAllow(driven, 'gate', false), /^The person turned off agent drives for this quest\. You cannot draw on a device now; say it in your message instead\. Nothing was drawn\.$/], [paused, PAUSED]]) {
     h.save(owners);
     assert.match((await markWith(w, { marks: [BOX] })).error, re);
     h.save(driven);
