@@ -698,6 +698,7 @@ export function buildWorkerBrief({
   questDir = '',
   verdictRule = '',
   proofRule = '',
+  lead = null,
 }) {
   const ownershipRule =
     workspace === 'reviewer' || role === 'reviewer' || role === 'verifier'
@@ -718,8 +719,9 @@ export function buildWorkerBrief({
     '2. Context hygiene: write verbose command/build logs to `' + logPath + '` instead of flooding the board.',
     '3. Team communication (via herdr-swarm MCP):',
     `   - Call swarm_read(swarm_id="${swarmId}", reader="${name}") to catch up on board messages.`,
-    `   - When done, blocked, or handing off to a teammate (e.g. @verifier or @coordinator), call swarm_post(swarm_id="${swarmId}", from="${name}", text="...") citing TOUCHED files, proof commands run, and any blockers.`,
+    `   - When done, blocked, or handing off to a teammate (e.g. @verifier or @${lead ?? 'coordinator'}), call swarm_post(swarm_id="${swarmId}", from="${name}", text="...") citing TOUCHED files, proof commands run, and any blockers.`,
     `   - Your final post when finished MUST use kind="done" (swarm_post(..., kind="done")): the plan marks your step complete only from that. Use kind="blocked" when you cannot continue.`,
+    ...(lead ? [`   - Your coordinator is @${lead}: report to and ask @${lead}, not @coordinator.`] : []),
     ...(verdictRule ? [`   - Your test result: ${verdictRule}.`] : []),
     ...(proofRule ? [`   - Your proof: ${proofRule}.`] : []),
     '   - @mentions wake targets automatically via hc send (0 tokens while idle); do not sleep/poll in a loop.',

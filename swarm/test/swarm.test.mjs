@@ -602,7 +602,7 @@ test('herdr-swarm stdio MCP responds cleanly to initialize + tools/list + call',
     assert.equal(r.status, 0, r.stderr);
     const lines = r.stdout.trim().split('\n').map((l) => JSON.parse(l));
     assert.equal(lines.length, 3);
-    assert.equal(lines[1].result.tools.length, 12);
+    assert.equal(lines[1].result.tools.length, 13);
     assert.deepEqual(JSON.parse(lines[2].result.content[0].text), { swarms: [] });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

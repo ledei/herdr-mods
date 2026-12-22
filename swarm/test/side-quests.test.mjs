@@ -1302,6 +1302,47 @@ test('lists: a separate task that is finished has not reached the person until i
   assert.match(mayFinish(s, { changed: [] }).missing.join('\n'), /"A" is finished, and the person has not got its report/);
 });
 
+test('an agent that leaves gives its place back at once, and nobody else\'s', () => {
+  let s = go(begin(), '1', 'builder', 'b1');
+  assert.deepEqual(sq.workOf(s, 'b1'), { task: '1', lane: 'builder' });
+  assert.equal(sq.workOf(s, 'nobody'), null);
+  s = sq.leave(s, { agent: 'b1' });
+  assert.deepEqual([sq.workOf(s, 'b1'), sq.openLane(s, '1'), s.tasks[0].lanes.builder.lost], [null, 'builder', 'b1']);
+  assert.match(nextStep(s, { who: 's1' }).text, /@b1 went away in the middle/);
+  const starting = claim(begin(), { task: '1', lane: 'builder', agent: 'b1', at: 1 });
+  assert.deepEqual(sq.leave(starting, { agent: 'b2' }), starting);
+  assert.equal(sq.leave(starting, { agent: 'b1' }).tasks[0].begun, null, 'one that never began holds no files');
+  assert.equal(sq.openLane(finishStep(begin(), '1'), '1'), null);
+});
+
+test('the files a result about a step is about: its own, and those of its side quest that no step has', () => {
+  let s = finishStep(begin(), '1');
+  s = sq.recordChange(s, { quest: 's1', commit: 'c', repo: REPO, files: ['notes.md'] });
+  s = sq.recordChange(s, { commit: 'c', repo: REPO, files: ['src/p2/x.js', 'loose.md'] });
+  assert.deepEqual(sq.filesOfStep(s, '1').map((f) => f.path), ['src/p1/a.js', 'notes.md']);
+  assert.deepEqual(sq.filesOfStep(s, '2').map((f) => f.path), ['notes.md', 'src/p2/x.js']);
+});
+
+test('a side quest or a step the person said yes to is added while the rest goes on', () => {
+  const now = go(finishQuest(begin(), 's1'), '3', 'builder', 'b3');
+  const steps = [...STEPS, { id: 5, owns: 'src/p5/' }, { id: 6, owns: 'src/p6/' }];
+  const planOf = (quests, all = steps, more = {}) => read(planText(all, sideText(quests, more)));
+  const wide = [{ ...TWO[0], steps: '1, 2, 5', cases: [...(TWO[0].cases ?? ['it works']), 'and this'] }, TWO[1], { name: 'New', coordinator: 'newc', steps: '6', after: 'The house' }];
+  const s = sq.grow(now, planOf(wide), { level: 'Standard' });
+  assert.deepEqual(s.quests.map((q) => [q.id, Boolean(q.locked), q.after.join()]), [['s1', false, ''], ['s2', false, now.quests[1].after.join()], ['s3', false, 's1']]);
+  assert.match(s.quests[0].reopened.why, /step 5/);
+  assert.deepEqual(s.tasks.map((t) => t.id), ['1', '2', '3', '4', '5', '6']);
+  assert.deepEqual([Object.keys(s.tasks[5].lanes).length, s.tasks[4].begun, s.tasks[5].begun], [4, null, null]);
+  assert.deepEqual(s.tasks.find((t) => t.id === '3'), now.tasks.find((t) => t.id === '3'), 'who is at work goes on');
+  assert.deepEqual(s.cases.filter((c) => c.text === 'and this').map((c) => [c.id, c.quest]), [[`s1.${now.cases.filter((c) => c.quest === 's1').length + 1}`, 's1']]);
+  assert.ok(startsOf(s).includes('5:researcher'));
+  assert.throws(() => sq.grow(now, planOf(TWO, STEPS), { level: 'Quick' }), /nothing new/);
+  assert.throws(() => sq.grow(now, planOf([TWO[0], { ...TWO[1], steps: '3' }, { name: 'New', coordinator: 'newc', steps: '4, 5, 6' }]), { level: 'Quick' }), /step 4 .*"Trust"/);
+  assert.throws(() => sq.grow(now, planOf([{ name: 'New', coordinator: 'newc', steps: '5, 6' }, ...TWO]), { level: 'Quick' }), /first and as they are/);
+  assert.throws(() => sq.grow(now, planOf(wide, steps, { kind: 'separate tasks', journey: '' }), { level: 'Quick' }), /kind/);
+  assert.throws(() => sq.grow(now, planOf([{ ...TWO[0], steps: '9' }, TWO[1]]), { level: 'Quick' }), /not right yet/);
+});
+
 test('random quests: they keep every rule at every step and come to an end', () => {
   const seen = Object.fromEntries(['shared', 'full', 'pausedMidStep', 'pausedStart', 'reopened', 'crashed', 'failed', 'recheck', 'unasked', 'finished', 'stopped',
     'unrecorded', 'recordedLate', 'lateFail', 'caseFailed', 'journeyFailed', 'journeyStopped', 'journeyStep', 'journeyCause', 'ghost', 'takenOut'].map((what) => [what, 0]));

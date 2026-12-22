@@ -375,6 +375,22 @@ test('approve saves the lists, the level, the repos and the quota limit; the lis
   assert.deepEqual(s.started(), []);
 });
 
+test('approve: a plan with side quests is never approved without its lists', async () => {
+  const s = setup({ steps: THREE_STEPS, quests: TWO });
+  await s.start();
+  assert.equal((await s.call('swarm_propose')).ok, true);
+  fs.renameSync(path.join(s.cwd, '.git'), path.join(s.cwd, 'git-is-away'));
+  await assert.rejects(s.srv.approve(s.id), /back to drafting/);
+  assert.match(s.posts().at(-1).text, /side quests cannot start: side quests need git/);
+  assert.deepEqual([s.plan().stage, s.plan().sideQuests], ['summons', undefined]);
+  fs.renameSync(path.join(s.cwd, 'git-is-away'), path.join(s.cwd, '.git'));
+  assert.equal((await s.call('swarm_propose')).ok, true);
+  let read = 0;
+  s.hooks['git -C'] = (args) => { if (args.includes('--git-common-dir') && !read++) s.write(planText({ steps: THREE_STEPS, quests: [TWO[0], { ...TWO[1], cases: ['another case'] }] })); };
+  await assert.rejects(s.srv.approve(s.id), /back to drafting/);
+  assert.equal(s.plan().sideQuests, undefined);
+});
+
 test('approve: a quest in a worktree has its files under the main folder, and its result in the worktree', async () => {
   const s = setup();
   const wt = path.join(s.tmp, 'wt');
@@ -383,4 +399,80 @@ test('approve: a quest in a worktree has its files under the main folder, and it
   await s.approve({ cwd: wt });
   assert.deepEqual([s.lists().roots[0].main, s.lists().roots[0].at], [s.cwd, wt]);
   assert.deepEqual(s.lists().tasks[0].owns, [{ repo: s.cwd, path: 'src/p1' }]);
+});
+
+// ---- Lanes: who may start whom, and when ----
+
+/** An approved quest with two side quests, and the coordinator of each at work. */
+async function running(plan = {}, opts) {
+  const s = await setup({ steps: THREE_STEPS, quests: TWO, ...plan }, opts).approve();
+  for (const q of s.lists().quests.filter((x) => x.coordinator)) await s.add(q.coordinator);
+  return s;
+}
+const terminalOf = (s, name) => JSON.parse(fs.readFileSync(path.join(s.hcDir, `${s.members()[name].terminal}.json`), 'utf8'));
+
+test('lanes: a side quest\'s own coordinator starts its agents in order, and nobody else does', async () => {
+  const s = await running();
+  assert.deepEqual([s.members().housec.role, s.members().housec.workspace], ['coordinator', 'inherit']);
+  assert.match(s.sent('housec'), /side quest s1 from start to finish[\s\S]*swarm_side_quest/);
+  const start = (name, args, by = 'housec') => s.add(name, { step: '1', ...args }, by);
+  await assert.rejects(start('build', { lane: 'builder' }, 'coordinator'), /"The house" is run by @housec/);
+  await assert.rejects(start('build', { lane: 'builder' }, 'trustc'), /"The house" is run by @housec/);
+  await assert.rejects(start('build', {}), /needs its builder now: pass lane: "builder"/);
+  await assert.rejects(start('check', { lane: 'checker' }), /builder comes first/);
+  await assert.rejects(start('build', { lane: 'builder', workspace: 'inherit' }), /its own worktree/);
+  await assert.rejects(s.add('build', { lane: 'builder', step: '2' }, 'housec'), /waits for step 1/);
+  await assert.rejects(s.add('build', { lane: 'builder', step: '3' }, 'trustc'), /waits for the side quest "The house"/);
+  await assert.rejects(s.add('build', { workspace: 'worktree' }), /step of a side quest: give its step and lane/);
+  await assert.rejects(s.add('read', {}, 'housec'), /which step/);
+  await start('build', { lane: 'builder' });
+  await assert.rejects(start('build-2', { lane: 'builder' }, 'build'), /only the coordinators start agents/i);
+  await assert.rejects(start('build-2', { lane: 'builder' }), /already has @build as its builder/);
+  assert.deepEqual([s.members().build.lane, s.members().build.step, s.members().build.startedBy], ['builder', '1', 'housec']);
+  assert.deepEqual([terminalOf(s, 'build').parent, terminalOf(s, 'build').outlive, terminalOf(s, 'housec').parent], [s.members().housec.terminal, true, 't1']);
+  assert.match(s.sent('build'), /Your coordinator is @housec/);
+  assert.deepEqual([s.run().starting, s.run().runs], [{}, 3]);
+  await s.add('read', { workspace: 'reviewer' }); // the orchestrator's own reader needs no lane
+});
+
+test('lanes: a start that fails or is paused on the way gives the lane back, and the side quest alone can be paused', async () => {
+  const s = await running();
+  const start = (name = 'build') => s.add(name, { step: '1', lane: 'builder' }, 'housec');
+  s.hooks['hc run'] = () => { throw new Error('hc is gone'); };
+  await assert.rejects(start(), /hc is gone/);
+  s.hooks['hc run'] = () => { sqPause(true); };
+  const sqPause = (on) => execFileSync(process.execPath, [BIN, on ? 'pause' : 'resume', s.id, 'The house'], { env: { ...s.env, ...inShell } });
+  await assert.rejects(start(), /not started: the person paused this side quest while it was being started/);
+  delete s.hooks['hc run'];
+  assert.equal(s.lists().tasks[0].begun, null);
+  await assert.rejects(start(), /paused this side quest/);
+  assert.equal(s.git('worktree', 'list').split('\n').length, 1);
+  sqPause(false);
+  s.hooks['hc send'] = (args) => { if (args[2].includes('do it, build')) throw new Error('cannot send'); };
+  await assert.rejects(start(), /cannot send/);
+  delete s.hooks['hc send'];
+  assert.equal(s.lists().tasks[0].lanes.builder.state, 'todo', 'without its brief nobody works there');
+  assert.equal(fs.readdirSync(s.hcDir).filter((f) => f.startsWith('t') && f.endsWith('.json')).length, 3);
+  await start();
+  assert.equal(s.lists().tasks[0].lanes.builder.state, 'running');
+});
+
+test('lanes: a coordinator whose chat is gone is started again under its own name', async () => {
+  const s = await running();
+  await assert.rejects(s.add('housec'), /already active/);
+  s.die('housec');
+  const { terminal } = s.members().housec;
+  await s.add('housec');
+  assert.notEqual(s.members().housec.terminal, terminal);
+});
+
+test('lanes: 12 places count the agents of the side quests and the others, and no coordinator', async () => {
+  const quests = [1, 2, 3, 4].map((n) => ({ name: `Q${n}`, coordinator: `c${n}`, steps: `${3 * n - 2}, ${3 * n - 1}, ${3 * n}` }));
+  const s = await running({ steps: Array.from({ length: 12 }, (_, i) => ({ id: i + 1 })), quests });
+  for (let i = 1; i <= 11; i++) await s.add(`build-${i}`, { step: `${i}`, lane: 'builder' }, `c${Math.ceil(i / 3)}`);
+  await s.add('read', { workspace: 'reviewer' });
+  await assert.rejects(s.add('build-12', { step: '12', lane: 'builder' }, 'c4'), /12 agents are at work/);
+  await s.post('read', 'read it');
+  await s.add('build-12', { step: '12', lane: 'builder' }, 'c4');
+  await assert.rejects(s.add('read-2', { workspace: 'reviewer' }), /12 agents are at work/);
 });

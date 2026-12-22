@@ -209,6 +209,31 @@ export function newSideQuests(plan, { level }) {
 }
 const newCase = (id, quest, text) => ({ id, quest, text, result: null, commit: null, by: null, why: null, old: false, rounds: 0, stopped: null });
 
+/**
+ * Adds what the person said yes to: side quests at the end of the list, steps and cases, from readSideQuests' object of the
+ * plan as it is now. What is there stays as it is and goes on.
+ */
+export function grow(state, plan, { level }) {
+  const s = open(state);
+  if (plan.kind && plan.kind !== s.kind) fail('The kind of the side quests was approved and stays.');
+  const fresh = newSideQuests(plan, { level });
+  if (!s.quests.every((q, i) => plan.quests[i]?.name === q.name && (plan.quests[i].coordinator ?? null) === (q.coordinator ?? null))) fail(`Keep the approved side quests first and as they are: ${inWords(s.quests.map((q) => `"${q.name}"`))}. New ones come after them.`);
+  for (const t of s.tasks) if (plan.tasks.find((x) => x.id === t.id)?.quest !== t.quest) fail(`${label(t)} belongs to "${questOf(s, t.quest).name}" and stays there.`);
+  const quests = fresh.quests.slice(s.quests.length);
+  const tasks = fresh.tasks.filter((t) => !s.tasks.some((x) => x.id === t.id));
+  const cases = fresh.cases.filter((c) => c.quest !== null && !s.cases.some((x) => x.quest === c.quest && x.text === c.text));
+  if (!tasks.length && !cases.length) fail('There is nothing new in the plan file: add the side quest, the step or the case there first.');
+  add(s.repos, ...plan.repos);
+  s.quests.push(...quests);
+  s.tasks.push(...tasks);
+  for (const c of cases) s.cases.push(newCase(`${c.quest}.${s.cases.filter((x) => x.quest === c.quest).length + 1}`, c.quest, c.text));
+  for (const q of s.quests.filter((x) => x.locked)) {
+    const news = [...tasks.filter((t) => t.quest === q.id).map(label), ...cases.filter((c) => c.quest === q.id).map((c) => `the case "${flat(c.text)}"`)];
+    if (news.length) openAgain(s, q, null, `the person added ${inWords(news)}`);
+  }
+  return s;
+}
+
 const isObject = (x) => Boolean(x) && typeof x === 'object' && !Array.isArray(x);
 const SHAPE = {
   quests: { id: isText, name: isText, after: Array.isArray },
@@ -487,6 +512,27 @@ export function recover(state, { live, at, startMs }) {
   return { state: s, stop };
 }
 
+/** What this agent is at work on, { task, lane }, or null. */
+export function workOf(state, agent) {
+  const t = whole(state).tasks.find((x) => x.lanes[busyLane(x)]?.agent === agent);
+  return t ? { task: t.id, lane: busyLane(t) } : null;
+}
+/** How many agents have a place in a side quest now, also those being started. */
+export const placesTaken = (state) => whole(state).tasks.filter(busyLane).length;
+/** The lane a step needs next, null when it needs nobody any more. */
+export const openLane = (state, task) => nextLane(taskOf(whole(state), task)) ?? null;
+
+/** This agent was stopped or never got its brief: its place is free again, and the work it saved stays. */
+export function leave(state, { agent }) {
+  const work = workOf(state, agent);
+  if (!work) return state;
+  const s = open(state);
+  const t = taskOf(s, work.task);
+  if (t.lanes[work.lane].state === 'running') t.lanes[work.lane] = { ...emptyLane(), lost: agent };
+  else giveBack(s, t, work.lane);
+  return s;
+}
+
 /** The real change is riskier than planned: adds the lanes that are missing and asks for the checks again. Never lowers. */
 export function raiseLevel(state, { task, level }) {
   if (!LEVELS.includes(level)) fail(`"${level}" is no level: use ${LEVELS.join(', ')}.`);
@@ -604,6 +650,19 @@ function mustBeSomebodyElse(rows, by, tasks = []) {
   const built = tasks.find((t) => t.hands[by] === 'builder');
   if (built) fail(`@${by} built ${label(built)}: somebody else has to test it.`);
 }
+
+/** The files a tester's result about a step is about: those it has or changed, and those of its side quest that no step has. */
+export function filesOfStep(state, id) {
+  const t = taskOf(whole(state), id);
+  const has = (x, f) => f.tasks.includes(x.id) || x.owns.some((o) => within(placeOfFile(state, f), o));
+  return state.files.filter((f) => has(t, f) || (f.quests.includes(t.quest) && !state.tasks.some((x) => has(x, f))));
+}
+
+/** The side quests whose plan has this file, as ids. */
+export const plannedBy = (state, repo, file) => {
+  const place = placeIn(whole(state), repo, file);
+  return [...new Set(state.tasks.filter((t) => t.owns.some((o) => within(place, o))).map((t) => t.quest))];
+};
 
 /** Somebody read these files at this commit and found nothing left to fix. */
 export function recordCheck(state, { by, commit, repo, files, behind }) {

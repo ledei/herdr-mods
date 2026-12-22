@@ -67,6 +67,7 @@ const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const PERSON = 'user';
 const RESERVED_SENDERS = new Set([PERSON, 'person', 'you', 'council']);
 const RESERVED_KINDS = new Set(['approved', 'report', 'paused', 'resumed', 'delivered']);
+const CHANGED = Symbol('the lists changed meanwhile');
 const AT_REST = new Set(['done', 'blocked', 'review']); // after a post of these kinds an agent waits
 const RULES_KINDS = new Set(['decision', 'switched']); // only on a quest with these rules: an older one goes on as it did
 // Before approval only read-only roles may start.
@@ -612,6 +613,9 @@ export function createServer({
         watchedSwarms.delete(swarmId);
         continue;
       }
+      // One process looks after a quest: the coordinator's, and in one with side quests the first of theirs when it is gone.
+      const boss = plan?.sideQuests && !isLiveTerm(liveMap[membersData.coordinator?.terminal]) ? readLists(appHome, swarmId, plan).quests.map((q) => q.coordinator).find((n) => n && membersData.members[n]?.status !== 'killed' && isLiveTerm(liveMap[membersData.members[n]?.terminal])) ?? 'coordinator' : 'coordinator';
+      if (plan?.sideQuests && env.HC_TERMINAL_ID && leadHere(swarmId) !== boss) continue;
       await rebindMembers(swarmId, membersData, terminals);
       const activeEntries = Object.entries(membersData.members ?? {}).filter(([, m]) => m && m.status !== 'killed');
       if (!activeEntries.length) {
@@ -657,17 +661,17 @@ export function createServer({
         }
 
         const freshMembers = readMembers(appHome, swarmId);
-        const coordRes = await resolveCoordinatorTerminal(swarmId, { membersData: freshMembers ?? membersData, terminals });
+        const coordRes = boss === 'coordinator' ? await resolveCoordinatorTerminal(swarmId, { membersData: freshMembers ?? membersData, terminals }) : membersData.members[boss];
         const coordTerm = coordRes.terminal;
         const returns = usedUp(readUsage(appHome), m.provider, m.model, now())?.until;
         const text = autoSwitched
-          ? `@coordinator [auto-failover] @${wName} hit ${autoSwitched.from} quota and seamlessly switched to ${autoSwitched.to} (same worktree & context, continuing now).`
-          : `@coordinator [rate-limit] @${wName} hit ${m.provider} quota (${rl.message || 'rate limited'}). Switch with swarm_switch(swarm_id="${swarmId}", name="${wName}", provider="${nextProvider || 'claude'}"${plan?.agents ? ', reason="its quota is used up"' : ''}).${returns ? ` Without a switch it can go on ${clock(returns)}.` : ''}`;
+          ? `@${boss} [auto-failover] @${wName} hit ${autoSwitched.from} quota and seamlessly switched to ${autoSwitched.to} (same worktree & context, continuing now).`
+          : `@${boss} [rate-limit] @${wName} hit ${m.provider} quota (${rl.message || 'rate limited'}). Switch with swarm_switch(swarm_id="${swarmId}", name="${wName}", provider="${nextProvider || 'claude'}"${plan?.agents ? ', reason="its quota is used up"' : ''}).${returns ? ` Without a switch it can go on ${clock(returns)}.` : ''}`;
 
         const entry = appendPost(appHome, swarmId, {
           ts: now(),
           from: 'watchdog',
-          to: ['coordinator'],
+          to: [boss],
           text,
           channel: 'system',
           kind: 'rate-limit',
@@ -694,6 +698,8 @@ export function createServer({
       }
 
       if (opts.rateLimitOnly) continue;
+      await sideTick(swarmId);
+      if (sq.pausedBy(readRun(appHome, swarmId).pause)) continue; // whoever rests now is not stuck
       const freshMembers = readMembers(appHome, swarmId);
       if (!freshMembers) continue;
       const posts = readPosts(appHome, swarmId);
@@ -706,18 +712,18 @@ export function createServer({
       });
       if (!diag || meta.lastAlertSeq >= latestSeq) continue;
 
-      const text = `@coordinator [stall] ${diag.reason}`;
+      const text = `@${boss} [stall] ${diag.reason}`;
       const entry = appendPost(appHome, swarmId, {
         ts: now(),
         from: 'watchdog',
-        to: ['coordinator'],
+        to: [boss],
         text,
         channel: 'system',
         kind: 'stall',
       });
       meta.lastAlertSeq = entry.seq;
       questLog.log('status', { swarmId, why: 'stall', reason: diag.reason });
-      const coordRes = await resolveCoordinatorTerminal(swarmId, { membersData: freshMembers, terminals });
+      const coordRes = boss === 'coordinator' ? await resolveCoordinatorTerminal(swarmId, { membersData: freshMembers, terminals }) : freshMembers.members[boss];
       const coordTerm = coordRes.terminal;
       let delivered = false;
       if (coordTerm) {
@@ -1085,7 +1091,7 @@ export function createServer({
   // Whatever goes wrong on the way, the place that was reserved for the agent is free again.
   async function runSwarmAdd(args) {
     const place = { id: assertValidSwarmId(args.swarm_id), name: validateName(stripAt(args.name)), taken: null };
-    try { return await startAgent(args, place); } catch (e) { givePlaceBack(place); throw e; }
+    try { return await startAgent(args, place); } catch (e) { givePlaceBack(place, { failed: true }); throw e; }
   }
 
   async function startAgent(args, place) {
@@ -1096,6 +1102,8 @@ export function createServer({
       throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`);
     }
     const membersBefore = structuredClone(membersData);
+    const seat = place.seat = seatFor(plan, name, args);
+    if (seat) args = { ...args, workspace: args.workspace || (seat.leads ? 'inherit' : seat.lane === 'builder' ? 'worktree' : 'reviewer'), ...(seat.task ? { step: seat.task } : {}) };
     // Once the plan is approved it says what each agent starts with.
     const start = !beforeApproval(plan) && plan.agents ? startAs(plan, name, args, quotaStop(plan)) : null;
     if (start) args = { ...args, provider: start.provider, model: start.model, effort: start.effort };
@@ -1126,7 +1134,7 @@ export function createServer({
       if (!reason) throw quotaRefusal(swarmId, name, stop.text);
       decision = { what: `Started @${name} on ${provider} although its quota shows as used up`, why: reason, ...decision, evidence: [decision?.evidence, stop.text].filter(Boolean).join('; ') };
     }
-    if (decision) requireCoordinator(swarmId, 'Starting an agent in another way than the approved plan says', 'ask @coordinator on the board instead.');
+    if (decision && !seat) requireCoordinator(swarmId, 'Starting an agent in another way than the approved plan says', 'ask @coordinator on the board instead.');
     const workspace = args.workspace || 'worktree';
     if (!VALID_WORKSPACES.has(workspace)) {
       throw new Error(`Invalid workspace "${workspace}": expected worktree, split, reviewer, or inherit`);
@@ -1136,13 +1144,19 @@ export function createServer({
     }
     // The plan's line says what an agent is. One it does not name is a tester when it is started as one, or for a step; else it only reads.
     const reads = start && !start.planned && !args.step ? 'researcher' : 'verifier';
-    const role = String((start?.planned && start.role) || args.role || (workspace === 'reviewer' ? reads : 'worker')).trim() || 'worker';
+    let role = String((start?.planned && start.role) || args.role || (workspace === 'reviewer' ? reads : 'worker')).trim() || 'worker';
+    if (seat?.leads) role = 'coordinator';
+    else if (seat?.lane === 'researcher') role = 'researcher';
+    else if (['checker', 'prover'].includes(seat?.lane) && !isChecker(role)) role = 'verifier';
     if (beforeApproval(plan) && !READ_ROLES.has(role.toLowerCase())) {
       throw new Error(`The plan is not approved yet (stage ${stageOf(plan)}), so a "${role}" cannot start: before approval only role researcher, reviewer or verifier (workspace "reviewer") may run.`);
     }
     const existingMember = membersData.members?.[name];
+    const terminals = await listHcTerminals();
     if (existingMember && existingMember.status !== 'killed') {
-      throw new Error(`Worker "@${name}" is already active in swarm "${swarmId}"`);
+      const gone = terminals.length > 0 && !isLiveTerm(liveMapFrom(terminals)[existingMember.terminal]);
+      if (seat?.lane && !gone && existingMember.lane === seat.lane && existingMember.step === seat.task) return wakeAgain(args, place, existingMember, terminals, plan);
+      if (!seat || !gone) throw new Error(`Worker "@${name}" is already active in swarm "${swarmId}"`);
     }
     if (plan.smallJob && beforeApproval(plan) && Object.values(membersData.members ?? {}).some((m) => m.status !== 'killed')) {
       throw new Error('A small job has one researcher, and it is here already. Does it need more? Then it is no small job: call swarm_plan with small_job: false, add them and let the Council meet.');
@@ -1154,7 +1168,7 @@ export function createServer({
     }
 
     takePlace(place, {
-      terminals: await listHcTerminals(),
+      terminals,
       free: args.ignore_memory_guard && !plan.sideQuests ? null : await freeMemory(),
       most: Number.isInteger(args.max_workers) && args.max_workers > 0 ? args.max_workers : sq.MAX_AGENTS,
       provider,
@@ -1163,14 +1177,15 @@ export function createServer({
 
     const paths = swarmPaths(appHome, swarmId);
     fs.mkdirSync(paths.logsDir, { recursive: true, mode: 0o700 });
-    const baseCwd = plan.cwd || process.cwd();
+    const baseCwd = seat?.at ?? (plan.cwd || process.cwd());
     let targetCwd = baseCwd;
     let worktreeInfo = null;
 
     if (workspace === 'worktree') {
       const top = await exec('git', ['-C', baseCwd, 'rev-parse', '--show-toplevel'], { timeout: 10000 });
       const repoRoot = top.stdout.trim();
-      const baseRef = String(args.base ?? plan.base ?? '').trim();
+      // In a side quest a step builds on what is merged so far, and on what an earlier builder of it left.
+      const baseRef = String(args.base ?? (seat ? await leftBranch(membersData.members, seat.task, repoRoot) : plan.base) ?? '').trim();
       if (baseRef.startsWith('-')) throw new Error(`Invalid base "${baseRef}": must not start with "-"`);
       if (baseRef) {
         const remotes = (await exec('git', ['-C', repoRoot, 'remote'], { timeout: 10000, allowFail: true })).stdout.split('\n').map((r) => r.trim()).filter(Boolean);
@@ -1221,9 +1236,9 @@ export function createServer({
       '--label',
       `herdr-swarm.member=${name}`,
     ];
-    if (membersData.coordinator?.terminal) {
-      hcArgs.push('--parent', membersData.coordinator.terminal);
-    }
+    const parent = (seat && seat.lead !== 'coordinator' && env.HC_TERMINAL_ID) || membersData.coordinator?.terminal;
+    if (parent) hcArgs.push('--parent', parent);
+    if (seat) hcArgs.push('--outlive-parent'); // when a coordinator stops, the others go on
     hcArgs.push('--', ...launch.argv);
 
     let term = null;
@@ -1281,7 +1296,7 @@ export function createServer({
       throw err;
     }
 
-    if (decision) postDecision(swarmId, { kind: 'made', ...decision, undo: `swarm_kill ${name}` });
+    if (decision) postDecision(swarmId, { kind: 'made', ...decision, undo: `swarm_kill ${name}` }, seat?.lead);
     // It starts as planned after all, so an earlier failure is no reason any more to start it in another way.
     else if (start?.planned && plan.agentFailures?.[start.planned]) updatePlan(appHome, swarmId, (p) => { delete p.agentFailures?.[start.planned]; });
     const logPath = path.join(paths.logsDir, `${name}.log`);
@@ -1292,19 +1307,20 @@ export function createServer({
       workspace,
       cwd: targetCwd,
       allow: args.allow ?? [],
-      brief: String(args.brief),
+      brief: seat?.leads ? `${String(args.brief)}\n\n${leadBrief(swarmId, seat.quest)}` : String(args.brief),
+      lead: seat && seat.lead !== 'coordinator' ? seat.lead : null,
       coordinatorTerminal: membersData.coordinator?.terminal ?? null,
       logPath,
       designs: readDesigns(paths.dir),
       questDir: paths.dir,
       verdictRule: newRules(plan) && !beforeApproval(plan) && isChecker(role) ? VERDICT_RULE : '',
-      proofRule: !plan.proof ? '' : isChecker(role) ? PROOF_RULE : BUILDER_PROOF,
+      proofRule: !plan.proof || seat?.leads || seat?.lane === 'researcher' ? '' : isChecker(role) ? PROOF_RULE : BUILDER_PROOF,
     });
     const initialPrompt = args.nested_swarm && provider === 'agy' ? `/swarm ${briefEnvelope}` : briefEnvelope;
 
     const entry = appendPost(appHome, swarmId, {
       ts: now(),
-      from: 'coordinator',
+      from: seat?.lead ?? 'coordinator',
       to: [name],
       text: `@${name} [${role}] ${String(args.brief)}`,
       channel: 'brief',
@@ -1320,6 +1336,8 @@ export function createServer({
       if (res.code !== 0) {
         const timedOut = Date.now() - t0 >= capMs - 50;
         const tail = `${res.stderr}\n${res.stdout}`.trim().split('\n').slice(-5).join('\n');
+        // An agent that waits with its first brief would hold a place in a side quest: it is started again when the cause is gone.
+        if (seat) { await undoStart(); throw new Error(`@${name} was not started: setup \`${setupCmd}\` ${timedOut ? 'took too long' : `failed (exit ${res.code})`}\n${tail}`); }
         setupFailure = `setup \`${setupCmd}\` ${timedOut ? `timed out after ${Math.round(capMs / 1000)}s` : `failed (exit ${res.code})`} in ${targetCwd}\n${tail}`;
         appendPost(appHome, swarmId, {
           ts: now(),
@@ -1337,7 +1355,9 @@ export function createServer({
       await undoStart();
       throw new Error(`@${name} was not started: ${refused}`);
     }
-    if (!setupFailure) await exec('hc', ['send', term, initialPrompt], { timeout: 10000 });
+    if (!setupFailure) {
+      try { await exec('hc', ['send', term, initialPrompt], { timeout: 10000 }); } catch (e) { if (seat) await undoStart(); throw e; }
+    }
 
     // The chat registry may appear a moment after spawn: look a few times, the watchdog backfills later otherwise.
     let workerIdentity = chatIdentity({ chatId, terminal: term });
@@ -1354,6 +1374,7 @@ export function createServer({
       ...(effort ? { effort } : {}),
       workspace,
       ...(stepArg ? { step: stepArg } : {}),
+      ...(seat ? { startedBy: seat.lead, ...(seat.lane ? { lane: seat.lane } : {}) } : {}),
       bypass: Boolean(args.bypass),
       fallbackProviders,
       terminal: term,
@@ -1447,7 +1468,16 @@ export function createServer({
     return runSwarmPost({ swarm_id: swarmId, from: PERSON, text }, { person: true });
   }
 
-  async function runSwarmPost(args, { person = false } = {}) {
+  async function runSwarmPost(args, how) {
+    // Somebody else changed the side quests' lists while git was asked: ask again with what they say now.
+    for (let i = 0; i < 20; i++) {
+      const done = await postOnce(args, how);
+      if (done !== CHANGED) return done;
+    }
+    throw new Error('Not posted: the lists of the side quests changed all the time. Post it again.');
+  }
+
+  async function postOnce(args, { person = false } = {}) {
     if (String(args.swarm_id || '').startsWith('agy:')) {
       throw new Error('Native agy swarms take posts from the Studio panel only, not through swarm_post.');
     }
@@ -1482,8 +1512,14 @@ export function createServer({
     const commit = said && { ...found, git, silent: git && !found.git };
     const brought = person ? null : await bringEvidence(plan, membersData.members, args, { from, commit, said: tested }); // git and files, so before the lock
     const seat = (member || brought) && newRules(plan) && env.HC_TERMINAL_ID ? seatIn(swarmId, env.HC_TERMINAL_ID) : from; // asks ps
+    const lists = member ? readLists(appHome, swarmId, plan) : null;
+    const records = lists ? await recordsOf(plan, lists, membersData.members, member, args, { said, commit, proofs: brought?.evidence.proofs ?? [] }) : null; // asks git
+    if (args.cases && !records?.cases) throw new Error('Not posted: cases are for a tester\'s own result in a quest with side quests. Start the post with your test result.');
+    // Whoever runs its side quest hears it, also when the agent only wrote to somebody else.
+    if (lists && member.startedBy && (said || AT_REST.has(args.kind)) && !mentions.includes(member.startedBy)) mentions.push(member.startedBy);
     const entry = withSwarmLock(appHome, swarmId, () => {
       const { plan } = loadGatePlan(swarmId);
+      if (lists && JSON.stringify(readLists(appHome, swarmId, plan)) !== JSON.stringify(lists)) return CHANGED;
       let result = {};
       const ownTerminal = (what) => {
         if (seat !== from) throw new Error(`Not posted: only @${from} gives its own ${what}, from its own terminal, and this one (${env.HC_TERMINAL_ID}) ${seat ? `belongs to @${seat}` : 'belongs to nobody in this quest'}.`);
@@ -1503,6 +1539,11 @@ export function createServer({
         ownTerminal('proof');
         onlyApprovedModels(brought.evidence.proofs, plan.proof);
       }
+      const recorded = records?.apply(lists) ?? null;
+      if (recorded) {
+        if (seat !== from) ownTerminal('work');
+        note = [note, recorded.note].filter(Boolean).join(' ') || null;
+      }
       const agent = beforeApproval(plan) && Boolean(membersData.members?.[from]);
       if (agent) note = councilPost(plan, membersData.members, { from, to: mentions, text: args.text, kind: args.kind });
       // The person writing at the Keep sends the quest back to the Forge; their approval stays.
@@ -1521,11 +1562,15 @@ export function createServer({
         ...(person ? { as_person: true } : {}),
       });
 
+      if (recorded) writeLists(appHome, swarmId, recorded.lists);
       markRead(swarmId, from, entry.seq, membersData);
       updatePlan(appHome, swarmId, (p) => Object.assign(p, { updatedAt: entry.ts, ...(reopened ? { stage: 'forge' } : {}) }));
       return entry;
     });
-    return { swarmId, seq: entry.seq, from, mentions, ...(note ? { note } : {}), ...(await deliver(swarmId, membersData, entry)) };
+    if (entry === CHANGED) return CHANGED;
+    const sent = await deliver(swarmId, membersData, entry);
+    if (lists) await sideTick(swarmId, { told: sent.delivered.map((d) => d.target) });
+    return { swarmId, seq: entry.seq, from, mentions, ...(note ? { note } : {}), ...sent };
   }
 
   /** What a post brings along as proof, with what only this side can know: full commits, the log's size and the sender. null when it brings nothing. */
@@ -1845,7 +1890,8 @@ export function createServer({
     // The person approves what was proposed: a plan file changed or broken since then goes back to drafting.
     const { text, sha: onDisk } = readPlanFile(plan.planFile) ?? { text: null };
     const changed = text === null || (plan.council.planSha ? onDisk !== plan.council.planSha : !checkPlanFile(text, { cwd: plan.cwd, platform, after: side?.after }).ok);
-    const wrong = !changed && side?.quests ? side.problems : [];
+    if (!changed && newRules(plan) && side?.sha !== onDisk) throw new Error('The plan file changed while it was being approved. Nothing was approved: press Approve again.');
+    const wrong = !changed && side?.asked ? side.problems : [];
     if (changed || wrong.length) {
       const entry = post('system', `The person pressed Approve, but ${changed ? 'the plan file changed since swarm_propose' : `the side quests cannot start: ${wrong.join('; ')}`}: the Council is back to drafting. Check the plan and call swarm_propose again, then wait.`);
       const stage = Object.keys(readMembers(appHome, id)?.members ?? {}).length ? 'archive' : 'summons';
@@ -1890,7 +1936,7 @@ export function createServer({
   // The coordinator records a choice it made, a question for the person, their answer, or a step it stopped.
   function runSwarmDecide(args) {
     const { id } = loadGatePlan(args.swarm_id);
-    requireCoordinator(id, 'swarm_decide', 'post it to @coordinator on the board instead.');
+    const lead = (['made', 'ask'].includes(args.kind) ? requireLead : requireCoordinator)(id, 'swarm_decide', 'post it to @coordinator on the board instead.') ?? 'coordinator';
     const decision = readDecision(args);
     const entry = withSwarmLock(appHome, id, () => {
       const { plan } = loadGatePlan(id);
@@ -1909,14 +1955,14 @@ export function createServer({
       if (approved !== undefined) decision.approved = approved;
       const changes = approved === true;
       if (changes && stageOf(plan) !== 'forge') throw new Error(`The finish line changes only while the quest runs (stage forge); this one is at ${stageOf(plan)}.`);
-      const entry = postDecision(id, decision);
+      const entry = postDecision(id, decision, lead);
       if (changes) updatePlan(appHome, id, (p) => Object.assign(p, { finishLine: { text: question.finish_line, changedBy: entry.seq }, updatedAt: now() }));
       return entry;
     });
     return { swarmId: id, seq: entry.seq, open: decisionsOf(readPosts(appHome, id)).open.map((q) => q.seq) };
   }
 
-  const postDecision = (id, decision) => appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: (seq) => decisionText(decision, seq), channel: 'general', kind: 'decision', decision });
+  const postDecision = (id, decision, from = 'coordinator') => appendPost(appHome, id, { ts: now(), from, to: [], text: (seq) => decisionText(decision, seq), channel: 'general', kind: 'decision', decision });
 
   // The report as the person reads it: what needs them, the coordinator's text, then every decision made for them.
   function reportText(text, plan, posts, tested, proven) {
@@ -2221,7 +2267,7 @@ export function createServer({
       throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`);
     }
 
-    if (plan.agents) requireCoordinator(swarmId, 'swarm_switch', 'ask @coordinator on the board instead.');
+    const lead = plan.agents ? requireLead(swarmId, 'swarm_switch', 'ask @coordinator on the board instead.') : 'coordinator';
 
     const membersBefore = structuredClone(membersData);
     const unfiltered = resolveSwitchTargets(membersData.members, targetArg, null);
@@ -2229,6 +2275,9 @@ export function createServer({
       throw new Error(`Unknown or inactive worker "@${targetArg}" in swarm "${swarmId}"`);
     }
     const targets = onlyProvider ? resolveSwitchTargets(membersData.members, targetArg, onlyProvider) : unfiltered;
+
+    const others = lead === 'coordinator' ? [] : targets.filter((n) => membersData.members[n].startedBy !== lead);
+    if (others.length) throw new Error(`@${others.join(', @')} ${others.length > 1 ? 'are' : 'is'} not in your side quest: ask @coordinator on the board instead.`);
 
     const switched = [];
     const skipped = [];
@@ -2490,6 +2539,7 @@ export function createServer({
           m.killedAt = now();
           continue;
         }
+        if (m.lane) m.headSha = await headOf(m.worktreePath); // its branch goes, and what it changed still counts
         const wtArgs = ['-C', m.repoRoot, 'worktree', 'remove', ...(force ? ['--force'] : []), m.worktreePath];
         await exec('git', wtArgs, { timeout: 15000, allowFail: true });
         let merged = false;
@@ -2514,6 +2564,10 @@ export function createServer({
 
     commitMembersDiff(swarmId, membersBefore, membersData);
     updatePlan(appHome, swarmId, (fresh) => { fresh.updatedAt = now(); });
+    if (plan.sideQuests && targetArg !== 'all') {
+      for (const { name } of [...killed, ...failed]) leaveLane(swarmId, name);
+      await sideTick(swarmId, { told: [leadHere(swarmId) ?? 'coordinator'] });
+    }
 
     const activeIn = (data) => Object.values(data?.members ?? {}).filter((m) => m && m.status !== 'killed');
     const remaining = activeIn(readMembers(appHome, swarmId));
@@ -2591,6 +2645,10 @@ export function createServer({
       others: agentsNow(id, terminals).filter((a) => a.quest === null && (a.busy || a.waits) && a.name !== except && !run.starting[a.name]).length + starting.filter(([, s]) => s.counts).length,
       starting: starting.filter(([, s]) => !s.confirmed).length,
       memory: { free },
+      noQuota: (task, lane) => {
+        const owner = lane === 'builder' && plan.agents?.[plan.building?.find((s) => s.id === task)?.owners[0]];
+        return (owner && quotaStop(plan)(owner.provider, owner.model)?.text) || null;
+      },
       quota: sq.checkQuota(run.limit, { providers: providersInUse(plan, readMembers(appHome, id)?.members, extra), runs: run.runs, at: now(), pause: run.pause }),
     };
   }
@@ -2622,14 +2680,21 @@ export function createServer({
       const run = readRun(appHome, id);
       if (run.starting[name] && isFresh(run.starting[name].at)) refuse('it is being started already.');
       const facts = nowOf(id, { terminals, free, extra: [{ provider, model }] });
-      if (sq.pausedBy(facts.pause, place.sideQuest)) refuse(`${pauseWords(facts.pause, place.sideQuest)}. Only the person resumes, in the Quest panel.`);
+      const lists = place.seat ? readLists(appHome, id) : null;
+      if (sq.pausedBy(facts.pause, place.seat?.quest)) refuse(`${pauseWords(facts.pause, place.seat?.quest)}. Only the person resumes, in the Quest panel.`);
       if (pauseAtLimit(id, facts.quota, { wanted: true })) refuse(`${pauseWords(readRun(appHome, id).pause)}. Only the person resumes, in the Quest panel.`);
-      const atWork = facts.others;
-      if (atWork >= Math.min(most, sq.MAX_AGENTS)) refuse(`${atWork} agents are at work, and ${Math.min(most, sq.MAX_AGENTS)} is the most at once. Wait until one has finished.`);
+      const atWork = facts.others + (lists ? sq.placesTaken(lists) : 0);
+      if (!place.seat?.leads && atWork >= Math.min(most, sq.MAX_AGENTS)) refuse(`${atWork} agents are at work, and ${Math.min(most, sq.MAX_AGENTS)} is the most at once. Wait until one has finished.`);
       if (free !== null && free < sq.MIN_FREE_MEMORY) refuse(`macOS memory_pressure free is ${free}%, and a new agent needs ${sq.MIN_FREE_MEMORY}%. Wait, or stop an agent that is finished.`);
       if (facts.quota.wait) refuse(`${facts.quota.wait}.`);
       if (facts.quota.left !== null && facts.quota.left <= facts.starting) refuse('the last agent runs the plan allows go to agents that are being started now.');
-      updateRun(appHome, id, (r) => { r.starting[name] = { at: now(), counts: true }; });
+      if (place.seat?.lane) {
+        const { task, lane } = place.seat;
+        // Its own provider was looked at when it was chosen; the plan's line may be about another one.
+        try { writeLists(appHome, id, sq.claim(lists, { task, lane, agent: name, at: now() }, { ...facts, noQuota: (t, l) => (t === task ? null : facts.noQuota(t, l)) })); } catch (e) { refuse(e.message); }
+      }
+      // The lists count those with a lane, and nobody counts a coordinator.
+      updateRun(appHome, id, (r) => { r.starting[name] = { at: now(), counts: !place.seat?.lane && !place.seat?.leads }; });
       place.taken = {};
     });
   }
@@ -2638,20 +2703,37 @@ export function createServer({
   function confirmPlace(place) {
     const { id, name } = place;
     return withSwarmLock(appHome, id, () => {
-      const { pause, quota } = nowOf(id, { terminals: [], free: null, except: name });
-      const why = sq.pausedBy(pause, place.sideQuest) ? `${pauseWords(pause, place.sideQuest)} while it was being started.` : pauseAtLimit(id, quota, { wanted: true }) ? `${pauseWords(readRun(appHome, id).pause)}.` : null;
+      const { pause, quota, approved } = nowOf(id, { terminals: [], free: null, except: name });
+      const quest = place.seat?.quest;
+      const why = sq.pausedBy(pause, quest) ? `${pauseWords(pause, quest)} while it was being started.` : pauseAtLimit(id, quota, { wanted: true }) ? `${pauseWords(readRun(appHome, id).pause)}.` : null;
       if (why) return why; // runSwarmAdd gives the place back
+      if (place.seat?.lane) {
+        const { state, go, why } = sq.confirm(readLists(appHome, id), { ...place.seat, agent: name }, { approved, pause, quota });
+        if (!go) return why;
+        writeLists(appHome, id, state);
+      }
       // It stays under "starting" until it is saved as a member, so it is counted all the time.
       updateRun(appHome, id, (r) => { r.starting[name] = { ...r.starting[name], confirmed: true }; r.runs++; });
       return null;
     });
   }
 
-  function givePlaceBack(place) {
+  /** The start is over. `failed`: nobody works there, so the lane is free again too. */
+  function givePlaceBack(place, { failed = false } = {}) {
     if (!place.taken) return;
     place.taken = null;
-    try { updateRun(appHome, place.id, (r) => { delete r.starting[place.name]; }); } catch {} // the quest was removed meanwhile
+    try {
+      updateRun(appHome, place.id, (r) => { delete r.starting[place.name]; });
+      if (failed && place.seat?.lane) leaveLane(place.id, place.name);
+    } catch {} // the quest was removed meanwhile
   }
+
+  /** This agent is gone or never began: its step goes on with the next one. */
+  const leaveLane = (id, name) => withSwarmLock(appHome, id, () => {
+    const lists = readLists(appHome, id);
+    const after = lists && sq.leave(lists, { agent: name });
+    if (after && after !== lists) writeLists(appHome, id, after);
+  });
 
   /** Whether this wake-up waits for Resume. Decided under one lock with Pause and Resume, so none is lost between them. */
   function waitsForResume(id, entry, target, terminals) {
@@ -2727,6 +2809,7 @@ export function createServer({
     questLog.log(resume ? 'resume' : 'pause', result.answer);
     const { delivered = [] } = result.entry ? await deliver(id, readMembers(appHome, id), result.entry) : {};
     if (resume) await sendHeld(id);
+    if (resume) await sideTick(id, { told: delivered.map((d) => d.target) });
     return { ...result.answer, delivered };
   }
 
@@ -2751,8 +2834,8 @@ export function createServer({
   }
 
   /**
-   * The side quests and the quota limit of the plan file as it is now: { sha, quests, limit, roots, problems, after }.
-   * `quests` is null without side quests, `roots` are the repositories they work in, `after` is for checkPlanFile.
+   * The side quests and the quota limit of the plan file as it is now: { sha, asked, quests, limit, roots, problems, after }.
+   * `asked` says that the plan has side quests, `quests` is null when it has none or git could not be read, `roots` are the repositories they work in, `after` is for checkPlanFile.
    */
   async function sideFacts(plan) {
     const file = newRules(plan) && plan.planFile ? readPlanFile(plan.planFile) : null;
@@ -2764,13 +2847,14 @@ export function createServer({
     const limit = sq.readQuotaLimit(text);
     if (limit) problems.push(...limit.problems, ...sq.limitProblems(limit, providersInUse({ agents }, {})));
     const building = buildingSteps(steps, agents).map((s) => s.id);
-    const facts = { sha, quests: null, limit, roots: [], problems };
+    const facts = { sha, asked: false, quests: null, limit, roots: [], problems };
     const cwd = path.resolve(plan.cwd || process.cwd());
     const home = env.HOME || os.homedir();
     if (!sq.readSideQuests(text, { repos: [cwd] })) {
       const ask = plan.smallJob ? null : sq.suggestSideQuests({ building: building.length, answered: section(text, 'Side quests') !== null });
       return ask ? { ...facts, problems: [...problems, ask] } : facts;
     }
+    facts.asked = true;
     const placeOf = (owned) => { const p = normPath(owned, { platform, home }); return onDisk(path.isAbsolute(p) ? p : path.join(cwd, p)); };
     const looked = new Set();
     for (const { dir } of [onDisk(cwd), ...steps.flatMap((s) => s.owns).map(placeOf)]) {
@@ -2795,6 +2879,441 @@ export function createServer({
     const after = (id) => quests.quests.filter((q) => questOf(id)?.after.includes(q.id)).flatMap((q) => q.steps).filter((x) => steps.some((s) => s.id === x));
     return { ...facts, quests, problems, after };
   }
+
+  /** Who runs the quest from this terminal: "coordinator" (the orchestrator), the name of a side quest's coordinator, or null for any other agent. */
+  function leadHere(id, lists = readLists(appHome, id)) {
+    if (isCoordinatorProcess(id)) return 'coordinator';
+    const seat = seatIn(id, env.HC_TERMINAL_ID);
+    return lists?.quests.some((q) => q.coordinator === seat) ? seat : null;
+  }
+  /** requireCoordinator, and in a quest with side quests their coordinators may too. Returns who it is. */
+  function requireLead(id, what, instead) {
+    const lead = leadHere(id);
+    if (!lead) requireCoordinator(id, what, instead);
+    return lead ?? 'coordinator';
+  }
+
+  /**
+   * What an agent of a quest with side quests is started for: { lead, quest, leads?, task?, lane?, at? }. `lead` starts it,
+   * `quest` is its side quest (null for one of the orchestrator's own), `leads` says that it is the coordinator of that side
+   * quest, `at` is the checkout of the step's repository. null in any other quest. Throws when it may not be started so.
+   */
+  function seatFor(plan, name, args) {
+    const lists = readLists(appHome, plan.id, plan);
+    if (!lists) {
+      if (args.lane) throw new Error('lane is for a quest with side quests: leave it out.');
+      return null;
+    }
+    const lead = leadHere(plan.id, lists);
+    if (!lead) throw new Error('In a quest with side quests only the coordinators start agents: ask yours on the board.');
+    const led = lists.quests.find((q) => q.coordinator === name);
+    if (led) return { lead, quest: led.id, leads: true };
+    const reads = !args.workspace || args.workspace === 'reviewer';
+    const step = args.step == null ? null : stepFor(planFileSteps(plan), { step: String(args.step).trim() })?.id ?? String(args.step).trim();
+    const task = lists.tasks.find((t) => t.id === step);
+    if (!task) {
+      if (args.lane) throw new Error(`Step ${step ?? '(none given)'} is in no side quest, so it has no lanes.`);
+      if (lead !== 'coordinator') throw new Error(`Say which step of your side quest @${name} is for: step and lane.`);
+      if (!reads) throw new Error('Whatever builds something is a step of a side quest: give its step and lane. Without them only a tester or a reader starts (workspace "reviewer").');
+      return { lead, quest: null };
+    }
+    const quest = lists.quests.find((q) => q.id === task.quest);
+    if (!quest.direct && lead !== quest.coordinator) throw new Error(`"${quest.name}" is run by @${quest.coordinator}, who starts its agents. Is nobody there? Start @${quest.coordinator}.`);
+    const { at } = lists.roots[Math.max(0, lists.repos.indexOf(task.owns[0]?.repo))];
+    const next = sq.openLane(lists, task.id);
+    if (!args.lane) {
+      if (next) throw new Error(`Step ${task.id} (${task.name}) needs its ${next} now: pass lane: "${next}".`);
+      if (!reads) throw new Error(`Step ${task.id} (${task.name}) has been through its lanes. Only somebody who checks something again can start for it (workspace "reviewer").`);
+      return { lead, quest: quest.id, at, step: task.id };
+    }
+    if (args.lane === 'builder' ? args.workspace && args.workspace !== 'worktree' : !reads) throw new Error(`A ${args.lane} works in ${args.lane === 'builder' ? 'its own worktree: leave workspace out' : 'workspace "reviewer": it changes nothing'}.`);
+    return { lead, quest: quest.id, task: task.id, lane: args.lane, at };
+  }
+
+  // ---- What the lists get to know from a post ----
+
+  const namesIn = (out) => (out.code === 0 ? out.stdout.split('\0').filter(Boolean) : null);
+  /** The files that differ between two commits, null when git cannot say. */
+  const differ = async (git, a, b) => (a === b ? [] : namesIn(await git(['diff', '--name-only', '--no-renames', '--no-ext-diff', '-z', '--end-of-options', a, b])));
+  /** The repository of the lists that a folder belongs to: { repo, main, at, start }, or null. */
+  async function rootOf(lists, dir) {
+    const found = dir && await repoOf(dir);
+    const i = found ? lists.roots.findIndex((r) => r.main === found.main) : -1;
+    return i < 0 ? null : { repo: lists.repos[i], ...lists.roots[i] };
+  }
+  /** Of these rows of the list, the files whose newest content is not what `commit` has; null when git cannot say. */
+  async function behindOf(git, rows, commit) {
+    const behind = [];
+    for (const last of new Set(rows.map((f) => f.commits.at(-1)))) {
+      const files = await differ(git, commit, last);
+      if (!files) return null;
+      const there = new Set(files.map((f) => f.normalize('NFC').toLowerCase()));
+      behind.push(...rows.filter((f) => f.commits.at(-1) === last && there.has(f.path.normalize('NFC').toLowerCase())).map((f) => f.path));
+    }
+    return behind;
+  }
+
+  /** What a builder made: its commit and the files in it with content the lists do not have yet. Throws when it is not committed. */
+  async function builtBy(plan, lists, member) {
+    const git = gitIn(member.worktreePath);
+    const status = await git(['status', '--porcelain', '--untracked-files=all']);
+    const dirty = status.stdout.split('\n').filter((l) => l.trim() && !/^\?\? (logs|shots)\//.test(l)).map((l) => l.slice(3));
+    if (status.code !== 0) throw new Error('Not posted: git did not answer, so nobody knows what you changed. Post it again in a moment.');
+    if (dirty.length) throw new Error(`Not posted: commit your work first. Not committed: ${dirty.slice(0, 5).join(', ')}${dirty.length > 5 ? ` and ${dirty.length - 5} more` : ''}.`);
+    const root = await rootOf(lists, member.worktreePath);
+    const head = (await git(['rev-parse', 'HEAD'])).stdout.trim();
+    const from = root && (await git(['merge-base', head, (await gitIn(root.at)(['rev-parse', 'HEAD'])).stdout.trim()])).stdout.trim();
+    const files = from && await differ(git, from, head);
+    if (!files) throw new Error('Not posted: git cannot compare your work with the main working tree. Post it again in a moment.');
+    const mine = lists.files.filter((f) => f.repo === root.repo && files.some((x) => x.normalize('NFC').toLowerCase() === f.path.normalize('NFC').toLowerCase()));
+    const behind = await behindOf(git, mine, head);
+    const known = new Set(mine.filter((f) => !behind?.includes(f.path)).map((f) => f.path.normalize('NFC').toLowerCase()));
+    const diff = (how) => git(['diff', '-M', '--no-ext-diff', '--no-textconv', '--no-color', ...how, from, head, '--']);
+    const [stat, patch] = [await diff(['--numstat', '-z']), await diff(['-p'])];
+    const { level, why } = proofLevel({ plan: plan.proof, approved: true, change: { files: stat.code === 0 ? readDiff(stat.stdout, patch.code === 0 ? patch.stdout : '') : [{}] }, saved: plan.proofLevel });
+    return { root, head, files: files.filter((f) => !known.has(f.normalize('NFC').toLowerCase())), level, why: why[0] };
+  }
+
+  /**
+   * What a member's post says to the lists: { apply, cases }, null when it says nothing. `apply(lists)` gives { lists, note }
+   * and throws when the post cannot count. What git knows is asked here, before the lock.
+   */
+  async function recordsOf(plan, lists, members, member, args, { said, commit, proofs }) {
+    const by = member.name;
+    const work = sq.workOf(lists, by);
+    if (!said) {
+      if (args.kind !== 'done' || !work || !['researcher', 'builder'].includes(work.lane)) return null;
+      const end = (s) => sq.endLane(s, { ...work, agent: by, result: 'pass' });
+      if (work.lane === 'researcher') return { apply: (s) => ({ lists: end(s) }) };
+      const { root, head, files, level, why } = await builtBy(plan, lists, member);
+      return { apply: (s) => {
+        const before = s.tasks.find((t) => t.id === work.task).level;
+        const after = sq.raiseLevel(end(files.length ? sq.recordChange(s, { task: work.task, by, commit: head, repo: root.main, files }) : s), { task: work.task, level });
+        const raised = after.tasks.find((t) => t.id === work.task).level !== before;
+        return { lists: after, note: `Recorded: ${files.length} changed file${files.length === 1 ? '' : 's'} at ${head.slice(0, 7)}.${raised ? ` The step is ${level} now, because ${why}.` : ''}` };
+      } };
+    }
+    const step = said.step ?? (member.step ? stepFor(planFileSteps(plan), { step: member.step })?.id : null);
+    const task = lists.tasks.find((t) => t.id === step);
+    const given = Array.isArray(args.cases) ? args.cases : [];
+    const root = commit.sha ? await rootOf(lists, commit.repo) : null;
+    if ((!task && !given.length) || (args.cases && !given.length)) return null;
+    if (!root) return commit.sha ? null : { cases: true, apply: () => { throw new Error('Not posted: name the commit you tested, so the lists can say what the result is about.'); } };
+    const git = gitIn(root.at);
+    const behind = (rows) => behindOf(git, rows.filter((f) => f.repo === root.repo), commit.sha);
+    const pass = said.result === 'VERIFIED';
+    const rows = task && pass ? sq.filesOfStep(lists, step).filter((f) => f.repo === root.repo) : [];
+    const old = rows.length ? await behind(rows) : [];
+    const cases = [];
+    for (const c of given) {
+      const about = lists.cases.find((x) => x.id === c.id);
+      const result = String(c.result ?? '').toLowerCase();
+      if (result === 'pass' && !proofs.some((p) => !p.red && p.exit === 0 && p.commit === commit.sha)) throw new Error(`Not posted: the case ${c.id} needs a proof that passed at ${commit.sha.slice(0, 7)}. Add it to proofs.`);
+      // The journey is about everything merged so far, a case about what its side quest changed.
+      const since = !about || about.quest === null ? await differ(git, commit.sha, (await git(['rev-parse', 'HEAD'])).stdout.trim()) : await behind(lists.files.filter((f) => f.quests.includes(about.quest)));
+      cases.push({ id: String(c.id), result, commit: commit.sha, by, behind: since, why: c.why ?? '', task: c.step == null ? null : String(c.step), cause: c.cause ?? null });
+    }
+    const first = String(args.text).trim().split('\n')[0];
+    return { cases: true, apply: (s) => {
+      let after = s;
+      let note = null;
+      try {
+        if (rows.length) after = sq.recordCheck(after, { by, commit: commit.sha, repo: root.main, files: rows.map((f) => f.path), behind: old });
+        for (const c of cases) after = sq.recordCase(after, c);
+        if (task && work?.task === step && said.result === 'INCONCLUSIVE') {
+          after = sq.leave(after, { agent: by });
+          note = `Nobody has the ${work.lane} lane of step ${step} now: it still needs a result.`;
+        } else if (task && work?.task === step) after = sq.endLane(after, { ...work, agent: by, result: pass ? 'pass' : 'fail', why: first });
+        else if (task && said.result === 'NOT VERIFIED' && !sq.openLane(after, step) && !after.quests.find((q) => q.id === task.quest).stopped) {
+          after = sq.reopen(after, { quest: task.quest, task: step, why: `@${by}: ${first}` });
+          note = `Step ${step} is open again: a checker looks at it, and what fails goes back to a builder.`;
+        }
+      } catch (e) { throw new Error(`Not posted: ${e.message}`); }
+      return { lists: after, note };
+    } };
+  }
+
+  // ---- The lists against git, the next step, and what keeps the side quests going ----
+
+  /** Changes the lists with what git says about them: `gather(lists)` asks git, `act(lists, facts)` gives { lists, ... } under the lock. Again when they changed in between. */
+  async function withLists(id, gather, act) {
+    for (let i = 0; i < 20; i++) {
+      const before = readLists(appHome, id);
+      const facts = await gather(before);
+      const out = withSwarmLock(appHome, id, () => {
+        if (JSON.stringify(readLists(appHome, id)) !== JSON.stringify(before)) return CHANGED;
+        const { lists, ...rest } = act(before, facts);
+        if (lists !== before) writeLists(appHome, id, lists);
+        return rest;
+      });
+      if (out !== CHANGED) return out;
+    }
+    throw new Error('The lists of the side quests changed all the time. Try again.');
+  }
+
+  const headOf = async (dir) => (await gitIn(dir)(['rev-parse', 'HEAD'])).stdout.trim();
+  const buildersIn = (id, lists, quest, root) => Object.values(readMembers(appHome, id)?.members ?? {}).filter((m) => m?.lane === 'builder' && m.repoRoot === root.at && lists.tasks.some((t) => t.id === m.step && t.quest === quest.id));
+
+  /** What notOnLists in side-quests.mjs asks for: the real change of the quest in each repository, up to what is checked out there now. */
+  async function changedNow(id, lists) {
+    const changed = [];
+    for (const root of lists.roots) {
+      const git = gitIn(root.at);
+      const end = await headOf(root.at);
+      const files = await differ(git, root.start, end);
+      if (!files) return null;
+      const since = {};
+      for (const commit of sq.commitsToCompare(lists)) {
+        const later = await differ(git, commit, end);
+        if (later) since[commit] = later;
+      }
+      const ranges = {};
+      for (const quest of lists.quests) {
+        ranges[quest.id] = [];
+        for (const m of buildersIn(id, lists, quest, root)) {
+          const log = (ref) => git(['log', '--no-merges', '--no-renames', '--name-only', '--format=', '-z', '--end-of-options', `${m.baseSha}..${ref}`]);
+          const files = namesIn(await log(`refs/heads/${m.branch}`)) ?? (m.headSha ? namesIn(await log(m.headSha)) : null) ?? [];
+          ranges[quest.id].push(...files.map((f) => f.trim()).filter(Boolean));
+        }
+      }
+      changed.push({ repo: root.main, files, since, ranges });
+    }
+    return changed;
+  }
+
+  /** The next step for a side quest's coordinator (`who` is its id) or the orchestrator (null). */
+  async function nextFor(id, who, { terminals, free }) {
+    const lists = readLists(appHome, id);
+    const facts = { ...nowOf(id, { terminals, free }), live: aliveIn(id, terminals), who };
+    const step = sq.nextStep(lists, { ...facts, changed: null });
+    return step.do === 'recheck' ? sq.nextStep(lists, { ...facts, changed: await changedNow(id, lists) }) : step; // git is only asked when it matters
+  }
+  /** Everybody of this quest who is awake or rests, and those being started. An empty `terminals` means that hc did not answer: then nobody counts as gone. */
+  function aliveIn(id, terminals) {
+    const live = liveMapFrom(terminals);
+    const { members } = readMembers(appHome, id);
+    return [...new Set([
+      ...Object.entries(members ?? {}).filter(([, m]) => m && m.status !== 'killed' && (!terminals.length || isLiveTerm(live[m.terminal]))).map(([name]) => name),
+      ...Object.entries(readRun(appHome, id).starting).filter(([, s]) => isFresh(s.at)).map(([name]) => name),
+      ...terminals.filter((t) => isLiveTerm(t) && t.labels?.['herdr-swarm'] === id && members?.[t.labels['herdr-swarm.member']]?.status !== 'killed').map((t) => t.labels['herdr-swarm.member']).filter(Boolean),
+    ])];
+  }
+
+  const TELL_AGAIN_MS = 30 * 60_000;
+  /**
+   * Keeps a quest with side quests going, from whichever process looks, so it needs no orchestrator: gives back the places
+   * of agents that are gone, pauses at the quota limit, sends what waited, and wakes each coordinator at rest whose next
+   * step is another one now. `told` are those who are awake or just heard something.
+   */
+  async function sideTick(id, { told = [] } = {}) {
+    try {
+      const plan = readPlan(appHome, id);
+      if (!plan?.sideQuests || stageOf(plan) !== 'forge') return;
+      const at = now();
+      const terminals = await listHcTerminals();
+      const stop = !terminals.length ? [] : withSwarmLock(appHome, id, () => {
+        const lists = readLists(appHome, id);
+        const { state, stop } = sq.recover(lists, { live: aliveIn(id, terminals), at, startMs: startMs() });
+        if (JSON.stringify(state) !== JSON.stringify(lists)) writeLists(appHome, id, state);
+        return stop;
+      });
+      for (const t of terminals) if (t.labels?.['herdr-swarm'] === id && stop.includes(t.labels['herdr-swarm.member'])) await exec('hc', ['kill', t.address], { allowFail: true });
+      const free = await freeMemory();
+      withSwarmLock(appHome, id, () => {
+        const facts = nowOf(id, { terminals, free });
+        pauseAtLimit(id, facts.quota, { wanted: sq.schedule(readLists(appHome, id), facts).wait.some((w) => w.code === 'quota') });
+      });
+      await sendHeld(id);
+      const { coordinator, members } = readMembers(appHome, id);
+      const live = liveMapFrom(terminals);
+      const awake = (m) => m && m.status !== 'killed' && isLiveTerm(live[m.terminal]);
+      const leads = [['coordinator', null, coordinator], ...readLists(appHome, id).quests.filter((q) => q.coordinator).map((q) => [q.coordinator, q.id, members[q.coordinator]])];
+      for (const [name, who, rec] of leads) {
+        if (!awake(rec) || (!told.includes(name) && ['working', 'starting'].includes(live[rec.terminal]?.status))) continue;
+        const step = await nextFor(id, who, { terminals, free });
+        const others = who !== null && step.quest && step.quest !== who && awake(coordinator); // the orchestrator does that one
+        const wakes = !others && !['wait', 'rest', 'nothing', 'stopped'].includes(step.do);
+        const key = [step.do, step.quest, step.task, step.lane].filter(Boolean).join('/');
+        const say = withSwarmLock(appHome, id, () => {
+          const before = readRun(appHome, id).told[name];
+          if (before?.key === key && (!wakes || now() - before.at < TELL_AGAIN_MS)) return null;
+          updateRun(appHome, id, (r) => { r.told[name] = { key, at: now() }; });
+          return wakes && !told.includes(name) ? appendPost(appHome, id, { ts: now(), from: 'watchdog', to: [name], text: `@${name} Your next step: ${step.text}`, channel: 'system', kind: 'message' }) : null;
+        });
+        if (say && !(await deliver(id, readMembers(appHome, id), say)).delivered.length) updateRun(appHome, id, (r) => { delete r.told[name]; });
+      }
+    } catch (e) { questLog.log('status', { swarmId: id, why: 'side quests', error: e.message }); }
+  }
+
+  /** The person's own yes in one of their posts since the approval. Each counts once. */
+  function yesOf(id, lists, seq, what) {
+    const posts = readPosts(appHome, id);
+    const post = posts.find((p) => p.seq === Number(seq));
+    if (!post?.as_person || post.seq < (posts.findLast((p) => p.kind === 'approved')?.seq ?? 0)) throw new Error(`${what} needs the person's own yes: give the number of their post as person_post. Until then the rest goes on.`);
+    if (lists.yes?.includes(post.seq)) throw new Error(`#${post.seq} was already used for something else, and one yes is for one thing. Ask again.`);
+    return [...(lists.yes ?? []), post.seq];
+  }
+
+  // The coordinators' own tool: the next step from the saved lists, and everything they record there.
+  async function runSideQuest(args) {
+    const { id, plan } = loadGatePlan(args.swarm_id);
+    const first = readLists(appHome, id, plan);
+    if (!first) throw new Error('This quest has no side quests.');
+    const lead = requireLead(id, 'swarm_side_quest', 'ask your coordinator on the board instead.');
+    touchWatchdog(id);
+    const own = first.quests.find((q) => q.coordinator === lead) ?? null;
+    const quest = args.quest == null ? own : sideQuestOf(first, args.quest);
+    const what = String(args.do ?? '').trim();
+    const need = (...fields) => { for (const f of fields) if (f === 'quest' ? !quest : args[f] == null || String(args[f]).trim() === '') throw new Error(`do "${what}" also needs ${f}.`); };
+    if (own && quest && quest.id !== own.id && !quest.direct && ['finish', 'raise', 'stop', 'reopen'].includes(what)) throw new Error(`"${quest.name}" is run by @${quest.coordinator}: tell them on the board.`);
+    const change = (act, gather = async () => null) => withLists(id, gather, act);
+    let answer = {};
+    if (what === 'show') return { swarmId: id, ...showLists(id, first, quest) };
+    if (what === 'next') { /* below, for everyone */ }
+    else if (what === 'finish') {
+      need('quest');
+      answer = await change((s, { changed, commit, unmerged }) => {
+        try { return { lists: sq.lock(s, { quest: quest.id, commit, changed }), finished: quest.id, commit }; } catch (e) {
+          throw new Error(`${e.message}${unmerged.length ? `\nNot merged into the main working tree yet: ${unmerged.join(', ')}. Merge first, then ask again.` : ''}`);
+        }
+      }, async (s) => ({ changed: await changedNow(id, s), commit: await headOf(s.roots[0].at), unmerged: await unmergedIn(id, s, quest) }));
+    } else if (what === 'deliver') {
+      need('quest', 'text');
+      answer = await change((s, changed) => {
+        sq.deliver(s, { quest: quest.id, post: 0, changed });
+        const { seq } = appendPost(appHome, id, { ts: now(), from: lead, to: [], text: `"${quest.name}" is finished.\n${String(args.text).trim()}`, channel: 'general', kind: 'delivered' });
+        return { lists: sq.deliver(s, { quest: quest.id, post: seq, changed }), delivered: quest.id, seq };
+      }, (s) => changedNow(id, s));
+    } else if (what === 'change') {
+      answer = await change((s, found) => {
+        let lists = s;
+        for (const c of found.changes) lists = sq.recordChange(lists, c);
+        return { lists, recorded: found.changes.flatMap((c) => c.files), ...(found.unmerged.length ? { unmerged: found.unmerged } : {}) };
+      }, (s) => changesToRecord(id, s, quest, args));
+    } else if (what === 'case') {
+      need('quest', 'text');
+      answer = await change((s) => ({ lists: sq.addCase(s, { quest: quest.id, text: String(args.text) }) }));
+    } else if (what === 'raise') {
+      need('step', 'level');
+      if (own && first.tasks.find((t) => t.id === String(args.step))?.quest !== own.id) throw new Error(`Step ${args.step} is not in "${own.name}".`);
+      answer = await change((s) => ({ lists: sq.raiseLevel(s, { task: String(args.step), level: String(args.level) }) }));
+    } else if (what === 'stop') {
+      need('quest', 'why');
+      answer = await change((s) => ({ lists: sq.stopSideQuest(s, { quest: quest.id, why: String(args.why) }) }));
+    } else if (what === 'reopen') {
+      need('quest', 'why');
+      // Only what the person finds or decides gives new fix rounds, or starts again what stopped.
+      answer = await change((s) => {
+        const fix = args.fix === true || Boolean(s.quests.find((q) => q.id === quest.id).stopped);
+        const yes = fix ? yesOf(id, s, args.person_post, 'A new fix') : s.yes;
+        return { lists: { ...sq.reopen(s, { quest: quest.id, why: String(args.why), task: args.step == null ? null : String(args.step), fix }), ...(yes ? { yes } : {}) } };
+      });
+    } else if (what === 'add') {
+      answer = await change((s, facts) => {
+        const yes = yesOf(id, s, args.person_post, 'A new side quest, step or case');
+        if (!facts?.quests || facts.problems.length) throw new Error(`Nothing was added. In the plan file: ${facts?.problems.join('; ') || 'there are no side quests'}.`);
+        const lists = sq.grow(s, facts.quests, { level: plan.proofLevel });
+        const roots = lists.repos.map((repo, i) => s.roots[i] ?? facts.roots[facts.quests.repos.indexOf(repo)]);
+        return { lists: { ...lists, roots, yes }, added: { quests: lists.quests.slice(s.quests.length).map((q) => q.id), steps: lists.tasks.slice(s.tasks.length).map((t) => t.id) } };
+      }, () => sideFacts(plan));
+    } else throw new Error('do is one of next, finish, deliver, change, case, raise, stop, reopen, add or show.');
+    questLog.log('side quest', { swarmId: id, do: what, by: lead, quest: quest?.id ?? null });
+    await sideTick(id, { told: [lead] });
+    const next = await nextFor(id, own?.id ?? null, { terminals: await listHcTerminals(), free: await freeMemory() });
+    return { swarmId: id, ...answer, next };
+  }
+
+  /** Builders of this side quest whose work is not in the main working tree yet. */
+  async function unmergedIn(id, lists, quest) {
+    const left = [];
+    for (const root of lists.roots) for (const m of buildersIn(id, lists, quest, root)) {
+      if ((await gitIn(root.at)(['merge-base', '--is-ancestor', `refs/heads/${m.branch}`, 'HEAD'])).code === 1) left.push(`${m.branch} (@${m.name})`);
+    }
+    return left;
+  }
+
+  /** For do "change": the files named, or everything git knows and the lists do not. Nobody knows who made those, so no builder of the step checks them. */
+  async function changesToRecord(id, lists, quest, { files, repo, step, commit }) {
+    const task = step == null ? null : String(step);
+    if (files != null) {
+      const root = repo ? await rootOf(lists, path.resolve(expandHome(String(repo)))) : { ...lists.roots[0] };
+      if (!root) throw new Error(`${repo} is in none of this quest's repositories (${lists.roots.map((r) => r.main).join(', ')}).`);
+      const ref = String(commit ?? 'HEAD');
+      const sha = (await gitIn(root.at)(['rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`])).stdout.trim();
+      if (!sha) throw new Error(`git does not know the commit ${ref} in ${root.at}.`);
+      return { changes: [{ task, quest: quest?.id ?? null, commit: sha, repo: root.main, files: [files].flat().map(String) }], unmerged: [] };
+    }
+    const changed = await changedNow(id, lists);
+    if (!changed) throw new Error('git did not answer: ask again in a moment.');
+    const changes = [];
+    const waits = new Set();
+    for (const [i, c] of changed.entries()) {
+      const git = gitIn(lists.roots[i].at);
+      const head = await headOf(lists.roots[i].at);
+      const same = (f) => (x) => x.normalize('NFC').toLowerCase() === f.normalize('NFC').toLowerCase();
+      const rows = lists.files.filter((f) => f.repo === lists.repos[i]);
+      const elsewhere = quest ? lists.quests.filter((q) => q.id !== quest.id).flatMap((q) => c.ranges[q.id]) : [];
+      const planned = [];
+      const loose = [];
+      for (const file of c.files) {
+        const row = rows.find((f) => same(file)(f.path));
+        if (row) {
+          const last = row.commits.at(-1);
+          if ((await behindOf(git, [row], head))?.length === 0) continue;
+          // What the list has is newer than the main working tree as long as it is not merged.
+          if ((await git(['merge-base', '--is-ancestor', last, head])).code !== 0) { waits.add(row.path); continue; }
+        }
+        if (sq.plannedBy(lists, c.repo, file).length || row?.quests.length) planned.push(file);
+        else if (!elsewhere.some(same(file))) loose.push(file);
+      }
+      if (planned.length) changes.push({ commit: head, repo: c.repo, files: planned });
+      if (loose.length) changes.push({ commit: head, repo: c.repo, files: loose, quest: quest?.id ?? null });
+    }
+    return { changes, unmerged: [...waits] };
+  }
+
+  /** The lists as a coordinator reads them. */
+  function showLists(id, lists, quest) {
+    const { pause } = readRun(appHome, id);
+    const mine = (x) => !quest || x === quest.id;
+    return {
+      kind: lists.kind,
+      paused: sq.pausedBy(pause, quest?.id ?? null),
+      sideQuests: lists.quests.filter((q) => mine(q.id)).map((q) => ({ id: q.id, name: q.name, ...(q.coordinator ? { coordinator: q.coordinator } : {}), after: q.after, finished: q.locked?.commit ?? null, ...(q.stopped ? { stopped: q.stopped.why } : {}), missing: sq.missing(lists, q.id) })),
+      steps: lists.tasks.filter((t) => mine(t.quest)).map((t) => ({ step: t.id, name: t.name, quest: t.quest, level: t.level, lanes: Object.fromEntries(Object.entries(t.lanes).map(([lane, l]) => [lane, l.agent ? `${l.state} @${l.agent}` : l.state])) })),
+      files: lists.files.filter((f) => !quest || f.quests.includes(quest.id)).map((f) => ({ file: f.path, ...(lists.repos.length > 1 ? { repo: f.repo } : {}), quests: f.quests, commit: f.commits.at(-1), by: f.by, checked: f.check ? `${f.check.commit} by @${f.check.by}` : null })),
+      cases: lists.cases.filter((c) => c.quest === null || mine(c.quest)).map((c) => ({ id: c.id, text: c.text, result: c.result, ...(c.old ? { old: true } : {}), ...(c.commit ? { commit: c.commit, by: c.by } : {}), ...(c.why ? { why: c.why } : {}) })),
+    };
+  }
+
+  /** The branch an earlier builder of this step left unmerged, or undefined. */
+  async function leftBranch(members, task, repoRoot) {
+    const left = Object.values(members ?? {}).filter((m) => m?.lane === 'builder' && m.step === task && m.branch).sort((a, b) => b.addedAt - a.addedAt);
+    for (const { branch } of left) if ((await gitIn(repoRoot)(['merge-base', '--is-ancestor', `refs/heads/${branch}`, 'HEAD'])).code === 1) return branch;
+    return undefined;
+  }
+
+  /** Somebody who had this lane of this step before, and rests: it gets the next round in the chat and worktree it has. */
+  async function wakeAgain(args, place, member, terminals, plan) {
+    const { id, name, seat } = place;
+    takePlace(place, { terminals, free: await freeMemory(), most: sq.MAX_AGENTS, provider: member.provider, model: member.model });
+    const refused = confirmPlace(place);
+    if (refused) throw new Error(`@${name} was not started: ${refused}`);
+    const text = `@${name} [${member.role}] ${String(args.brief)}`;
+    const entry = appendPost(appHome, id, { ts: now(), from: seat.lead, to: [name], text, channel: 'brief', kind: 'brief' });
+    await exec('hc', ['send', member.terminal, `<swarm id="${id}" seq="#${entry.seq}" from="@${seat.lead}">\n${text}\nWork where you did before (${member.cwd}). End with kind="done" as in your first brief.\n</swarm>`], { timeout: 10000 });
+    patchRecord(id, name, { briefSeq: entry.seq, status: 'working', startedBy: seat.lead });
+    givePlaceBack(place);
+    touchWatchdog(id);
+    questLog.log('spawn', { swarmId: id, name, again: true, lane: seat.lane, step: seat.task, stage: stageOf(plan) });
+    return { swarmId: id, name, again: true, role: member.role, terminal: member.terminal, cwd: member.cwd, branch: member.branch ?? null, seq: entry.seq };
+  }
+
+  const leadBrief = (id, quest) => [
+    `You run the side quest ${quest} from start to finish. First read side-quests.md in the quest skill, "The coordinator of a side quest" (~/.agents/skills/quest/side-quests.md or ~/.claude/skills/quest/side-quests.md).`,
+    `Your next step comes from the saved lists, at any time and with an empty chat: swarm_side_quest(swarm_id="${id}", do="next"). Not loaded? Run: ~/.config/herdr-app/bin/herdr-swarm call swarm_side_quest '{"swarm_id":"${id}","do":"next"}'`,
+    'You build nothing yourself. Merge the branches of your own builders into the main working tree, one at a time, before you ask to finish.',
+  ].join('\n');
 
   const TOOLS = [
     {
@@ -2902,6 +3421,7 @@ export function createServer({
         role: { type: 'string', description: 'Worker role label (worker, verifier, reviewer, researcher, docs, security). Before approval only researcher, reviewer or verifier.' },
         model: { type: 'string', description: 'Model id from swarm_models. After approval the plan\'s "Agents" line decides provider, model and effort: leave them out.' },
         effort: { type: 'string', enum: [...EFFORTS, 'default'], description: 'How hard it thinks. Set before the brief is sent, or the agent does not start.' },
+        lane: { type: 'string', enum: sq.LANES, description: 'Only in a quest with side quests: what this agent does for its step. The lanes go in this order, each with its own agent.' },
         reason: { type: 'string', description: 'Why you start an agent the approved plan does not name, or one that could not start as planned. Recorded as your decision.' },
         workspace: { type: 'string', enum: ['worktree', 'split', 'reviewer', 'inherit'], description: 'Workspace isolation mode (default worktree).' },
         allow: { type: 'array', items: { type: 'string' }, description: 'File allowlist when workspace is split.' },
@@ -2915,6 +3435,26 @@ export function createServer({
       },
       required: ['swarm_id', 'name', 'brief'],
       run: (args) => runSwarmAdd(args),
+    },
+    {
+      name: 'swarm_side_quest',
+      desc: 'Only for coordinators in a quest with side quests (side-quests.md in the quest skill). do "next" says what to do now, from the saved lists alone.',
+      props: {
+        swarm_id: { type: 'string', description: 'Target swarm id.' },
+        do: { type: 'string', enum: ['next', 'finish', 'deliver', 'change', 'case', 'raise', 'stop', 'reopen', 'add', 'show'], description: 'next: your next step. finish: lock a side quest, refused with everything that is missing. deliver: give the person the report of a finished separate task (text). change: record changed files; without files, all that git knows and the lists do not. case: a new case (text). raise: a higher level for a step. stop: it cannot go on (why). reopen: check it again, or with fix build it again. add: what the plan file has new, after the person\'s yes. show: the lists.' },
+        quest: { type: 'string', description: 'The side quest, by id (s1) or name. Default: your own.' },
+        step: { type: 'string', description: 'The step\'s number.' },
+        text: { type: 'string', description: 'For case: what has to work. For deliver: the proof and the report.' },
+        why: { type: 'string', description: 'For stop and reopen.' },
+        level: { type: 'string', enum: ['Quick', 'Standard', 'Strict', 'Formal'], description: 'For raise.' },
+        files: { type: 'array', items: { type: 'string' }, description: 'For change: paths as git lists them.' },
+        repo: { type: 'string', description: 'For change with files: a folder in their repository. Default: the quest\'s own.' },
+        commit: { type: 'string', description: 'For change with files: the commit they changed in. Default: the newest.' },
+        fix: { type: 'boolean', description: 'For reopen: build it again, with new fix rounds. Needs person_post.' },
+        person_post: { type: 'integer', description: 'The number of the post where the person said yes. One yes is for one thing.' },
+      },
+      required: ['swarm_id', 'do'],
+      run: (args) => runSideQuest(args),
     },
     {
       name: 'swarm_post',
@@ -2949,6 +3489,12 @@ export function createServer({
         },
         touches: { type: 'array', items: { type: 'string', enum: [...AREAS, 'none'] }, description: 'Tester: what the change really touches, or ["none"].' },
         gated: { type: 'array', items: { type: 'string' }, description: 'Rules in the change that Warden would ask a formal model for. None starts by itself.' },
+        cases: {
+          type: 'array',
+          maxItems: 40,
+          description: 'Tester, in a quest with side quests: the cases you tried at the commit you name, and "journey". A pass needs a proof that passed there.',
+          items: { type: 'object', properties: { id: { type: 'string', description: 'As in swarm_side_quest do "show": s1.2, or journey.' }, result: { type: 'string', enum: ['pass', 'fail'] }, why: { type: 'string', description: 'What does not work.' }, step: { type: 'string', description: 'The step that has to fix it, when you know.' }, cause: { type: 'string', description: 'Only for the journey: the side quest that stopped and is why it fails.' } }, required: ['id', 'result'] },
+        },
         answers: {
           type: 'array',
           maxItems: 40,
