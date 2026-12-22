@@ -1887,8 +1887,8 @@ export function createServer({
     const block = (title, lines) => [`## ${title}`, ...lines].join('\n');
     return [
       block('Needs you', needs.length ? needs : ['- Nothing.']),
-      ...(proven?.left.length ? [block('Not proven', proven.left)] : []),
       ...(plan.finishLine ? [block('Finish line', [plan.finishLine.text])] : []),
+      ...(proven?.left.length ? [block('Not proven', proven.left)] : []),
       ...(tested ? [block('Tested', tested.lines)] : []),
       ...(proven ? [proven.text] : []),
       text,

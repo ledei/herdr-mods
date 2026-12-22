@@ -675,8 +675,8 @@ test('quest: what was left out with a reason opens the report as not proven, and
   await s.add('check');
   const c = s.commit({ 'src/core/a.js': '1' });
   await s.verify(c);
-  const top = (text) => text.slice(0, text.indexOf('## Finish line'));
-  assert.match(top(await s.report()), /^## Needs you\n[^]*\n\n## Not proven\n- the tests nearby. Skipped: made-up quest\n- everything again on the final commit. Skipped: made-up quest\n\n$/);
+  const top = (text) => text.slice(0, text.indexOf('## Tested'));
+  assert.match(top(await s.report()), /^## Needs you\n[^]*\n\n## Finish line\n.*\n\n## Not proven\n- the tests nearby. Skipped: made-up quest\n- everything again on the final commit. Skipped: made-up quest\n\n$/);
   await s.srv.personPost(s.id, 'go on');
   await s.post('check', 'x', { kind: 'review', proofs: [{ ...PASS, check: 'nearby', commit: c, exit: 1 }] });
   assert.match(top(await s.report()), /- the tests nearby. It failed, and was left: made-up quest\n/);
