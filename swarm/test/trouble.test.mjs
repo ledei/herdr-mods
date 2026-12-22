@@ -157,6 +157,12 @@ test("a tester's result that is no pass never finishes a step; a clean review st
   assert.equal(step([{ text: "NOT VERIFIED the whole quest at 0500c00" }, said("VERIFIED", "whole")]), "done");
   assert.equal(step([{ text: "NOT VERIFIED: it crashes" }, said("VERIFIED", "5")]), "done");
   assert.equal(step([{ text: "NOT VERIFIED 0500c00 step 5" }, { text: "VERIFIED, all fixed" }]), "done", "without a step it speaks for all they tested");
+  // A first line of mentions, commits or steps is read at once (it froze the panel when a name could also be read as a commit).
+  for (const part of ["@aaaaaaa", "@aaaaaaaa", "@aaaaaaaa,", "@abc-abcdef1 ", "abcdef1 ", "abcdef1-", "step 1 ", "@step 12 "]) {
+    const t = performance.now();
+    step([{ text: part.repeat(400 / part.length) }]);
+    assert.ok(performance.now() - t < 1000, part);
+  }
   // Only testers give results: a builder's done post is one, whatever it starts with.
   assert.equal(step([{ kind: "done", text: "Not verified on Windows, the rest works" }], "builder"), "done");
 });

@@ -172,7 +172,7 @@ const isTester = (m) => /^(verifier|tester|reviewer|judge)\b/i.test(String(m?.ro
 function resultOf(p) {
   if (p.verdict?.result) return p.verdict;
   const line = String(p.text || "").trimStart().split("\n", 1)[0].slice(0, 400);
-  const opens = /^(?:[\s*_`>#]|@[a-z0-9-]+[:,]?|(?:[0-9a-f]{7,40}|step +\d{1,3})\b[:,]?)*(NOT VERIFIED|VERIFIED|INCONCLUSIVE)\b/i.exec(line)?.[1];
+  const opens = /^(?:[\s*_`>#]|@[a-z0-9-]+(?![a-z0-9-])[:,]?|(?:[0-9a-f]{7,40}|step +\d{1,3})\b[:,]?)*(NOT VERIFIED|VERIFIED|INCONCLUSIVE)\b/i.exec(line)?.[1];
   const result = opens === "VERIFIED" || /^[ni]/i.test(opens ?? "") ? opens.toUpperCase()
     : p.kind === "review" || p.kind === "done" ? /\b(NOT VERIFIED|INCONCLUSIVE)\b/.exec(line)?.[1] : null;
   return result ? { result, step: /\bsteps? +(\d{1,3})\b/i.exec(line)?.[1] ?? (/\bwhole quest\b/i.test(line) ? "whole" : null) } : null;
