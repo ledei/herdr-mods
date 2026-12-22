@@ -627,7 +627,7 @@ test('results: a step whose files git does not know is compared as a whole, and 
   await none.check();
   for (const n of [1, 2]) await none.post('check', `VERIFIED 1234567 step ${n}`);
   await none.call('swarm_report', { text: 'x' });
-  assert.match(none.posts().at(-1).text, /not checked by git/);
+  assert.match(none.posts().at(-1).text, /no commit: this folder has no git/);
 });
 
 test('results: a test result counts only from the tester\'s own terminal', async () => {
@@ -708,6 +708,67 @@ test('results: before approval, and on a quest without these rules, reviewers po
   await old.post('check', 'all good');
   await old.call('swarm_report', { text: 'Built.' });
   assert.equal(old.plan().stage, 'keep');
+});
+
+test('results: in a folder without git a tester needs no commit, and the report says there is none', async () => {
+  const s = await setup().approve();
+  await s.check();
+  await s.post('check', 'VERIFIED step 1');
+  await s.post('check', 'VERIFIED 1234567 step 2');
+  assert.deepEqual(s.posts().filter((p) => p.verdict).map((p) => p.verdict.commit), [null, null], 'nobody can look up a number here, so none is kept');
+  await s.call('swarm_report', { text: 'x' });
+  assert.match(s.posts().at(-1).text, /step 1 \(core\): VERIFIED by @check \(#\d+\), no commit: this folder has no git\n.*step 2 \(ui\): VERIFIED by @check/);
+  const git = setup({ git: true });
+  repo(git).commit({ 'src/core/a.js': '1' });
+  await git.approve();
+  await git.check();
+  await assert.rejects(git.post('check', 'VERIFIED step 1'), /does not name the commit/);
+});
+
+test('results: the role in the plan counts, not the one given at the start, and what is not saved as a result is refused', async () => {
+  const s = await setup().approve();
+  await s.check('check', { role: 'security' });
+  assert.equal(s.members().check.role, 'verifier');
+  assert.match(s.sent.find((m) => /Assignment for @check/.test(m.text)).text, /INCONCLUSIVE/);
+  await s.post('check', 'VERIFIED step 1');
+  assert.equal(s.posts().at(-1).verdict.step, '1');
+  await s.check('core-dev-2', { role: 'verifier' });
+  assert.equal(s.members()['core-dev-2'].role, 'builder', 'a second builder is no tester');
+  const before = s.posts().length;
+  for (const [text, kind] of [['VERIFIED step 1', 'done'], ['NOT VERIFIED step 1: it hangs', 'message'], ['VERIFIED, all good', 'review']]) {
+    await assert.rejects(s.post('core-dev-2', text, kind), /@core-dev-2 is here as builder.*no tester.*other words/s, text);
+  }
+  await assert.rejects(s.post('check', 'VERIFIED, step to be named', 'message').then(() => s.post('check', 'VERIFIED step 9', 'message')), /step 9 is not in the plan/, 'a tester neither, whatever the kind');
+  assert.equal(s.posts().slice(before).filter((p) => p.verdict).length, 0);
+  assert.match((await s.srv.callTool('swarm_post', { swarm_id: s.id, from: 'coordinator', to: [], text: 'VERIFIED step 2' })).note, /not saved as a test result/);
+});
+
+test('results: a helper that is no tester and has no step signs off with a plain done, which is no pass', async () => {
+  const s = await setup().approve();
+  const helper = { provider: 'claude', model: 'haiku', effort: 'low', reason: 'find one file' };
+  await s.check('look', helper);
+  assert.doesNotMatch(s.sent.find((m) => /Assignment for @look/.test(m.text)).text, /INCONCLUSIVE/);
+  await s.post('look', 'It is in src/core/a.js.');
+  assert.deepEqual([s.posts().at(-1).kind, s.posts().at(-1).verdict], ['done', undefined]);
+  await assert.rejects(s.post('look', 'VERIFIED step 1'), /no tester/);
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /step 1 \(core\): no result by a tester/);
+  await s.check('extra', { ...helper, role: 'tester' });
+  await assert.rejects(s.post('extra', 'fine'), /a tester ends with a test result/);
+  await s.check('of-step', { ...helper, step: '1' });
+  await assert.rejects(s.post('of-step', 'fine'), /a tester ends with a test result/, 'one that checks a step is a tester');
+});
+
+test('results: a post that names two steps is refused, never saved for one of them', async () => {
+  const s = await setup().approve();
+  await s.check();
+  for (const what of ['steps 1 and 2', 'step 1 & 2', 'steps 1, 2', 'steps 1-2', 'step 1 and step 2', 'Step 1: ok, Step 2: ok', 'whole quest (steps 1 to 2)', 'step 2 and the whole quest']) {
+    await assert.rejects(s.post('check', `VERIFIED ${what}`), /one post for each/, what);
+  }
+  assert.equal(s.posts().some((p) => p.verdict), false);
+  for (const what of ['step 1, 3 small things are left', 'step 1 (fix round 2)', 'step 1 - 2 notes', 'steps 1']) {
+    await s.post('check', `VERIFIED ${what}`);
+    assert.equal(s.posts().at(-1).verdict.step, '1', what);
+  }
 });
 
 // ---- The skill ----

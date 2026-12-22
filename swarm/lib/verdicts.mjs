@@ -4,7 +4,7 @@ import { isChecker } from './agents.mjs';
 import { normPath } from './gate.mjs';
 
 /** How a tester answers, in the words agents read. parseVerdict checks it. */
-export const VERDICT_RULE = 'start the post with "VERIFIED <commit> step <number>", "NOT VERIFIED <commit> step <number>" or "INCONCLUSIVE <commit> step <number>", one post for each step. INCONCLUSIVE is for what you could not test: it is not a pass. For the finish line of everything together write "whole quest" instead of the step';
+export const VERDICT_RULE = 'start the post with "VERIFIED <commit> step <number>", "NOT VERIFIED <commit> step <number>" or "INCONCLUSIVE <commit> step <number>", one post for each step (leave the commit out when the folder has no git). INCONCLUSIVE is for what you could not test: it is not a pass. For the finish line of everything together write "whole quest" instead of the step';
 
 /** { result, commit, step } from the first line of a post, each null when it is not there; null when it is no test result. */
 export function parseVerdict(text) {
@@ -28,14 +28,15 @@ export function takeVerdict(member, { text, kind }, { commit, steps, ownStep = n
   if (!mustSay && !(said?.commit && said.step)) return {};
   const refuse = (why) => new Error(`Not posted: ${why}. To give a test result, ${VERDICT_RULE}.`);
   if (!said) throw refuse('a tester ends with a test result');
-  if (!said.commit) throw refuse('it does not name the commit you tested');
+  if (!said.commit && commit?.git !== false) throw refuse('it does not name the commit you tested');
   const step = said.step ?? ownStep;
   if (!step) throw refuse('it does not name the step');
   if (step !== 'whole' && !steps.includes(step)) throw refuse(`step ${step} is not in the plan (${steps.join(', ')})`);
   if (commit?.git && !commit.sha) throw refuse(`git does not know the commit ${said.commit}`);
   const pass = said.result === 'VERIFIED';
   return {
-    verdict: { result: said.result, commit: commit?.sha ?? said.commit, step, repo: commit?.repo ?? null },
+    // Without git nobody can look a commit up, so none is kept.
+    verdict: { result: said.result, commit: commit?.git === false ? null : commit?.sha ?? said.commit, step, repo: commit?.repo ?? null },
     ...(pass || kind !== 'done' ? {} : { kind: 'review' }),
     ...(pass ? {} : { note: `Saved: ${said.result} is not a pass, so ${step === 'whole' ? 'the quest' : `step ${step}`} stays open. Test the fix on its new commit and post again.` }),
   };
@@ -55,7 +56,7 @@ export async function changedFiles(git, { from, to, owns, cwd, top }) {
   return diff.code === 0 ? diff.stdout.split('\0').filter(Boolean) : null;
 }
 
-const at = (p) => `${p.verdict.result} at ${p.verdict.commit.slice(0, 7)} by @${p.from} (#${p.seq})`;
+const at = (p) => `${p.verdict.result}${p.verdict.commit ? ` at ${p.verdict.commit.slice(0, 7)}` : ''} by @${p.from} (#${p.seq})`;
 
 /**
  * What the testers say about one step, or the whole quest, without those who built it: { last, against }. `against` is
@@ -106,7 +107,7 @@ export function reportResults(building, posts, stops, final, changed) {
     const stop = stopFor(step.id, own.last?.seq ?? 0);
     if (!problem || covered) {
       const by = covered ? whole.last : own.last;
-      lines.push(`- ${label}: ${at(by)}${by.verdict.repo ? '' : ', not checked by git'}`);
+      lines.push(`- ${label}: ${at(by)}${by.verdict.repo ? '' : ', no commit: this folder has no git'}`);
       open.delete(step.id);
     } else if (stop) lines.push(`- ${label}: stopped (#${stop.seq}). ${problem}`);
     else failures.push(`- ${label}: ${problem}`);

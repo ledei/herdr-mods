@@ -1441,8 +1441,9 @@ export function createServer({
     }
     let note = null;
     const member = person ? null : membersData.members?.[from];
-    const tested = newRules(plan) && member ? parseVerdict(args.text)?.commit : null;
-    const commit = tested ? await findCommit(plan, membersData.members, tested) : null; // asks git, so before the lock
+    const said = newRules(plan) && member ? parseVerdict(args.text) : null;
+    const tested = said?.commit ?? null;
+    const commit = said ? await findCommit(plan, membersData.members, tested ?? 'HEAD') : null; // asks git, so before the lock
     const seat = member && newRules(plan) && env.HC_TERMINAL_ID ? seatIn(swarmId, env.HC_TERMINAL_ID) : from; // asks ps
     const entry = withSwarmLock(appHome, swarmId, () => {
       const { plan } = loadGatePlan(swarmId);
