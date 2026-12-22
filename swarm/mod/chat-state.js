@@ -81,12 +81,6 @@ export function bubbleOf(a) {
   if (a?.say && a.say.timer > 0) return { label: `→ ${a.say.label}`, text: clip(a.say.text), pop: false };
   return null;
 }
-/** The names under a letter pop: the listener of every errand in its talk phase. */
-export function letterTargets(actors) {
-  const out = new Set();
-  for (const a of actors.values()) if (a.errand?.phase === "talk" && a.errand.listener) out.add(a.errand.listener);
-  return out;
-}
 function clip(text, max = 60) {
   const t = String(text || "").replace(/\s+/g, " ").trim();
   return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;

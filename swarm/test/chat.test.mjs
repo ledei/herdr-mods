@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   hideChat, showChat, isHidden, unreadCount, scrollMark, restoreIndex, previewOf, mentionQuery, mentionOptions, withoutMention,
-  wakeTarget, chipFilter, postText, bubbleOf, letterTargets,
+  wakeTarget, chipFilter, postText, bubbleOf,
 } from "../mod/chat-state.js";
 import { filterBoardPosts } from "../mod/view-state.js";
 import { stepActors, startErrand, sayAtDesk, errandBlocked, ERRAND_TALK_SEC } from "../mod/motion.js";
@@ -89,7 +89,7 @@ test("only a real member mention counts: an email, a quoted or code name, or a l
 const LAYOUT = layoutHall(["keep", "smith-1:a", "study-reader:r"], 650, 400);
 const place = (card, slot, mode = "type") => { const s = slotOf(card, slot); return { card, slot, col: s.col, row: s.row, dir: s.dir, mode, char: 0 }; };
 
-test("a bubble shows exactly while the errand talks (with the start of the post) and a letter pops over the receiver", () => {
+test("a bubble shows exactly while the errand talks (with the start of the post)", () => {
   const actors = new Map();
   const pl = new Map([["coordinator", place("keep", "keep-1")], ["b", place("study-reader:r", "study-1")]]);
   const step = () => stepActors(actors, pl, 0.05, { layout: LAYOUT });
@@ -106,15 +106,15 @@ test("a bubble shows exactly while the errand talks (with the start of the post)
       assert.equal(bub.label, "→ @b");
       assert.equal(bub.text, "please review the plan");
       assert.equal(bub.pop, true);
-      assert.ok(letterTargets(actors).has("b"), "letter over the receiver");
       seen++;
     } else {
-      if (bub || letterTargets(actors).size) outside++;
+      if (bub) outside++;
     }
   }
   assert.equal(outside, 0, "no bubble on the walk out, the walk back or afterwards");
   assert.ok(seen > 0);
-  assert.ok(Math.abs(talkSteps * 0.05 - ERRAND_TALK_SEC) < 0.3, "about the 2.6 s talk");
+  assert.equal(ERRAND_TALK_SEC, 3.5, "as long as on the board");
+  assert.ok(Math.abs(talkSteps * 0.05 - ERRAND_TALK_SEC) < 0.3, "about the talk time");
 });
 
 test("no walk possible or Reduce motion: the bubble shows at the sender's desk, no pop, and closes after the talk time", () => {
@@ -125,7 +125,6 @@ test("no walk possible or Reduce motion: the bubble shows at the sender's desk, 
   assert.equal(sayAtDesk(actors, "a", "ghost", "hello there"), true);
   const a = actors.get("a");
   assert.deepEqual(bubbleOf(a), { label: "→ @ghost", text: "hello there", pop: false });
-  assert.equal(letterTargets(actors).size, 0);
   for (let t = 0; t < ERRAND_TALK_SEC + 0.2; t += 0.05) stepActors(actors, pl, 0.05, { layout: LAYOUT, instant: true });
   assert.equal(bubbleOf(a), null, "closed");
   assert.equal(sayAtDesk(actors, "ghost", "a", "x"), false);

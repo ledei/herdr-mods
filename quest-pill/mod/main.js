@@ -105,7 +105,7 @@ export default class QuestPill extends View {
     });
   }
 
-  /** Approval is CLI only (`herdr-swarm approve`), never `call`. Same busy/error bookkeeping as complete(). */
+  /** Approval is CLI only (`herdr-swarm approve`, with the sha of the plan that waits), never `call`. Same busy/error bookkeeping as complete(). */
   approve(q, cx) {
     const id = q.swarmId;
     if (this.busyBy[id] || !q.awaitingApproval || !q.canApprove) return;
@@ -114,7 +114,7 @@ export default class QuestPill extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const res = await exec(`${appHome()}/bin/herdr-swarm`, ["approve", id], { timeout: 30000 });
+        const res = await exec(`${appHome()}/bin/herdr-swarm`, ["approve", id, ...(q.planSha ? ["--sha", q.planSha] : [])], { timeout: 30000 });
         let parsed = null;
         try { parsed = JSON.parse(res.stdout); } catch {}
         if (res.code !== 0 || parsed?.ok === false) this.errorBy[id] = errorLine(res);
