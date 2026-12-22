@@ -1382,6 +1382,10 @@ test('agents: a model without effort levels stands in the plan with "none", and 
   assert.equal(s.members()['ui-dev'].model, 'haiku');
   await assert.rejects(s.add('core-dev'), /offers no levels.*effort "default".*reason/s);
   await s.add('core-dev', { effort: 'default', reason: 'it has no levels' });
+  await s.call('swarm_switch', { name: 'ui-dev', provider: 'codex', reason: 'quota' });
+  await s.call('swarm_switch', { name: 'ui-dev', provider: 'claude', reason: 'codex was slow' });
+  assert.equal(s.members()['ui-dev'].provider, 'claude', 'without a level it can be moved too');
+  await s.add('extra', { provider: 'claude', model: 'haiku', effort: 'none', reason: 'one more' });
   const t = setup();
   t.write(PLAN.replace('claude sonnet medium', 'claude sonnet none'));
   await t.approve();
@@ -1419,6 +1423,40 @@ test('repositories: a result without a commit is no pass for a repository that i
   s.gitDown = () => true;
   await s.post('check-two', 'VERIFIED abcdef1234 step 1');
   for (let i = 0; i < 2; i++) await assert.rejects(report(STRICT), i ? /NOT VERIFIED at .*@check / : /git did not answer/);
+});
+
+test('repositories: a judge\'s "no" that names no repository is never lost behind an earlier "yes"', async () => {
+  const without = { skipped: SKIPPED.skipped.filter((x) => x.check !== 'eval') };
+  const yes = { answers: [{ n: 1, answer: 'yes', seen: 'it works' }] };
+  const no = { answers: [{ n: 1, answer: 'no', seen: 'it hangs' }] };
+  const { s, a, report, say } = await owning('src/core/', (s) => { const a = repo(s); return { a, first: a.commit({ 'src/core/a.js': '1' }) }; });
+  const c = a.git('rev-parse', 'HEAD');
+  await say(`VERIFIED ${c} step 1`);
+  await say(`Looked at ${c}`, { answers: [{ ...yes.answers[0], commit: c }] });
+  await report(without);
+  await say('Looked again', no);
+  await assert.rejects(report(without), /point 1[^\n]*@check said "no"[^\n]*commit/);
+  await say('And again', { answers: [{ ...yes.answers[0], commit: c }] });
+  await report(without);
+  // Saved while git was silent: looked up at the report, so it is told as what it is.
+  s.gitDown = () => true;
+  await say('Once more', { answers: [{ ...no.answers[0], commit: c }] });
+  s.gitDown = null;
+  assert.equal(s.posts().at(-1).evidence.answers[0].repo, undefined);
+  assert.match((await report(without)).split('\n\n')[0], /The judge: point 1 \("It works\."\): no\. it hangs/);
+  await say('Fixed', { answers: [{ ...yes.answers[0], commit: c }] });
+  assert.doesNotMatch((await report(without)).split('\n\n')[0], /The judge/);
+});
+
+test('repositories: one whose change git did not show is one the whole quest is in', async () => {
+  const { s, a, b, report, say } = await owning('../other/lib/', (s) => { const a = repo(s); a.commit({ 'src/x.js': '1' }); return { a, b: beside(s, 'other') }; });
+  a.commit({ 'src/x.js': '2' });
+  const end = b.commit({ 'lib/b.js': '2' });
+  await say(`VERIFIED ${end} step 1`);
+  await say(`VERIFIED ${end} whole quest`, ALL_PROVEN);
+  s.gitDown = (args, dir) => dir === s.cwd && args[0] === 'diff' && args.includes('--numstat');
+  const without = { skipped: STRICT.skipped.filter((x) => x.check !== 'final') };
+  await assert.rejects(report(without), (e) => /\(final\)/.test(e.message) && e.message.includes(`Nothing counts for ${s.cwd}`));
 });
 
 test('repositories: git that is silent in one excuses nothing in another', async () => {

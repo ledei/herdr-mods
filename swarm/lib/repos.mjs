@@ -68,9 +68,16 @@ export async function readRepos({ git, noGit, cwd, steps, roots = [], known = []
     const silent = [...mine, ...(whole && !mine.length ? [{ ...own, dir: home }] : [])].filter((p) => p.silent).map((p) => p.dir);
     return { repos: [...first.values()].filter((r) => repos.has(r)), silent, bare: mine.filter((p) => !p.repo && !p.silent).map((p) => p.place) };
   };
+  const looked = new Map();
+  const mute = new Set(); // did not answer once: not asked again in this reading, each time would cost the full time limit
   const has = async (repo, ref) => {
+    const key = `${ref} ${repo}`;
+    if (looked.has(key)) return looked.get(key);
+    if (mute.has(repo)) return undefined;
     const { code, stdout } = await git(repo)(['rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`]);
-    return code === 0 ? stdout.trim() : code === 1 || code === 128 ? null : undefined;
+    if (code !== 0 && code !== 1 && code !== 128) { mute.add(repo); return undefined; }
+    looked.set(key, code === 0 ? stdout.trim() : null);
+    return looked.get(key);
   };
   return {
     cwd: here,

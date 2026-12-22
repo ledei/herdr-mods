@@ -512,12 +512,13 @@ export function readSkipped(skipped) {
   });
 }
 
-/** What counts from all posts: { touches, gated, checks, answers }. The passing run of a whole-quest result is the final check. */
-export function gatherEvidence(posts) {
+/** What counts from all posts: { touches, gated, checks, answers }. The passing run of a whole-quest result is the final check. `homes` maps "<commit> <repository>" as saved to the repositories it is in now. */
+export function gatherEvidence(posts, homes = new Map()) {
   const having = posts.filter((p) => p.evidence);
+  const placed = (x) => spots(x).flatMap((s) => (homes.get(`${s.commit} ${s.repo}`) ?? [s.repo]).map((repo) => ({ ...s, repo })));
   const all = (key) => having.flatMap((p) => list(p.evidence[key]));
   const checks = having.flatMap((p) => {
-    const runs = p.evidence.proofs.filter((x) => !x.red).flatMap((x) => spots({ ...x, post: p.seq }));
+    const runs = p.evidence.proofs.filter((x) => !x.red).flatMap((x) => placed({ ...x, post: p.seq }));
     if (p.verdict?.step !== 'whole') return runs;
     // A pass is the final run also when the tester named other checks for all of it; another result only when the run failed.
     const passed = p.verdict.result === 'VERIFIED';
@@ -527,15 +528,20 @@ export function gatherEvidence(posts) {
   }).filter((x) => x.check);
   // Each judge's last word on a point in a repository; the newest one counts, unless another judge still says otherwise about that very commit.
   const last = new Map();
-  for (const a of all('answers').flatMap(spots)) { const key = JSON.stringify([a.n, a.by, a.repo]); last.delete(key); last.set(key, a); }
+  for (const a of all('answers').flatMap(placed)) {
+    // Without a repository a "no" may be about any of them, so it takes back what that judge said of each, until they answer again.
+    for (const [key, b] of last) if (b.n === a.n && b.by === a.by && (b.repo === a.repo || !b.repo || (!a.repo && !isYes(a)))) last.delete(key);
+    last.set(JSON.stringify([a.n, a.by, a.repo]), a);
+  }
   const byPoint = Map.groupBy(last.values(), (a) => JSON.stringify([a.n, a.repo]));
-  const answers = [...byPoint.values()].map((given) => given.find((a) => a.commit === given.at(-1).commit && a.answer.toLowerCase() !== 'yes') ?? given.at(-1));
+  const answers = [...byPoint.values()].map((given) => given.find((a) => a.commit === given.at(-1).commit && !isYes(a)) ?? given.at(-1));
   return { touches: all('touches'), gated: all('gated'), checks, answers };
 }
 
 // ---- The eval ----
 
 const ANSWERS = ['yes', 'no', 'unclear'];
+const isYes = (a) => String(a.answer ?? '').trim().toLowerCase() === 'yes';
 
 /** `repos` are the repositories the work is in: a yes in one says nothing about another. Empty: answers are not told apart. */
 function judge(points, answers, facts, repos = []) {
@@ -550,6 +556,12 @@ function judge(points, answers, facts, repos = []) {
   if (!numbers.size) missing.push('there are no approved points to judge');
   const failed = [];
   const passed = [];
+  // Anything but a yes counts also where no repository of this work can be told from it.
+  for (const { n, text } of repos.length ? list(points) : []) for (const a of given.get(n) ?? []) {
+    if (isYes(a) || repos.includes(a.repo)) continue;
+    if (a.repo) failed.push(`point ${n} ("${flat(text)}"): ${flat(a.answer, 60)}, in ${flat(a.repo)}. ${flat(a.seen)}`);
+    else missing.push(`point ${n}: @${flat(a.by, 60)} said "${flat(a.answer, 60)}" without a commit that git knows, so nobody can say of which code. Answer it again with the commit`);
+  }
   for (const { n, text } of list(points)) for (const repo of repos.length ? repos : [null]) {
     const [a, second] = (given.get(n) ?? []).filter((x) => !repo || x.repo === repo);
     const where = repos.length > 1 ? ` for ${flat(repo)}` : '';

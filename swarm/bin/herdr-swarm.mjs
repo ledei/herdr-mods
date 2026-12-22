@@ -2058,12 +2058,20 @@ export function createServer({
   // whole quest and each of the judge's answers, the files that changed after it.
   async function proofFacts(plan, { here, ends, repos }) {
     const { members } = readMembers(appHome, plan.id);
-    const { checks, answers } = gatherEvidence(readPosts(appHome, plan.id));
-    const since = new Map(); // "<commit> <repository>" as saved -> that repository, its final commit and the files that changed
+    const posts = readPosts(appHome, plan.id);
+    const homes = new Map(); // "<commit> <repository>" as saved -> the repositories it is in now; one saved while git was silent has none yet
+    for (const { commit, repo } of posts.flatMap((p) => [...(p.evidence?.proofs ?? []), ...(p.evidence?.answers ?? [])]).flatMap(spots)) {
+      const key = `${commit} ${repo}`;
+      if (homes.has(key)) continue;
+      const found = repo ? [(await repos.named(repo)).repo] : [];
+      if (!repo && /^[0-9a-f]{7,64}$/i.test(commit)) for (const at of ends.keys()) if (await repos.has(at, commit)) found.push(at);
+      homes.set(key, found.some(Boolean) ? found : [repo]);
+    }
+    const { checks, answers } = gatherEvidence(posts, homes);
+    const since = new Map(); // "<commit> <repository>" -> its final commit and the files that changed
     for (const { commit, repo } of [...checks, ...answers]) {
-      const { repo: at } = repo ? await repos.named(repo) : {};
-      if (!ends.has(at) || since.has(`${commit} ${repo}`)) continue;
-      since.set(`${commit} ${repo}`, { repo: at, head: ends.get(at), since: await changedFiles(gitIn(at), { from: commit, to: ends.get(at), paths: [] }) });
+      if (!ends.has(repo) || since.has(`${commit} ${repo}`)) continue;
+      since.set(`${commit} ${repo}`, { head: ends.get(repo), since: await changedFiles(gitIn(repo), { from: commit, to: ends.get(repo), paths: [] }) });
     }
     const all = new Map(ends);
     const unread = [];
@@ -2090,7 +2098,7 @@ export function createServer({
       files.push(...here);
       read.push({ repo: at, from: start, to: end, changed: here.length > 0 });
     }
-    return { since, files, read, unread: [...new Set(unread)] };
+    return { homes, since, files, read, unread: [...new Set(unread)] };
   }
 
   // The folder each worker changed files in; of a worktree, the repository it is of.
@@ -2179,7 +2187,7 @@ export function createServer({
     const sha = ends.get(cover[0]) ?? ends.get(repos.cwd) ?? null;
     const held = (x) => ({ ...x, ...proof.since.get(`${x.commit} ${x.repo}`) });
     const building = stepsToProve(plan, readText(plan.planFile));
-    const { checks, answers } = gatherEvidence(posts);
+    const { checks, answers } = gatherEvidence(posts, proof.homes);
     const { members } = readMembers(appHome, plan.id);
     const writers = Object.keys(members ?? {}).filter((name) => members[name].workspace !== 'reviewer').map((name) => ({ name, step: stepOfMember(plan, members, posts, name) }));
     const steps = building.map((step) => {
@@ -2230,8 +2238,9 @@ export function createServer({
     const facts = newRules(before) && before.building ? await codeSince(before, final) : null; // asks git, so before the lock
     if (facts && before.proof) {
       facts.proof = await proofFacts(before, facts);
-      // The whole quest is also in each repository that changed since the approval, whoever owns its files.
-      facts.cover = [...facts.ends.keys()].filter((repo) => facts.cover.includes(repo) || facts.proof.read.some((r) => r.repo === repo && r.changed));
+      // The whole quest is also in each repository that changed since the approval, whoever owns its files, or that git did not show.
+      const { read, unread } = facts.proof;
+      facts.cover = [...facts.ends.keys()].filter((repo) => facts.cover.includes(repo) || unread.includes(repo) || read.some((r) => r.repo === repo && r.changed));
     }
     const late = ({ seq }) => { throw new Error(`A new test result (#${seq}) came in while the report was being made: read it, then report again.`); };
     const entry = withSwarmLock(appHome, id, () => {
@@ -2789,7 +2798,7 @@ export function createServer({
         task: { type: 'string', description: 'Short step title for the Quest panel (under about 60 characters). Without it, and without a swarm_plan tasks entry, one is derived from the brief.' },
         role: { type: 'string', description: 'Worker role label (worker, verifier, reviewer, researcher, docs, security). Before approval only researcher, reviewer or verifier.' },
         model: { type: 'string', description: 'Model id from swarm_models. After approval the plan\'s "Agents" line decides provider, model and effort: leave them out.' },
-        effort: { type: 'string', enum: [...EFFORTS, 'default'], description: 'How hard it thinks. Set before the brief is sent, or the agent does not start.' },
+        effort: { type: 'string', enum: [...EFFORTS, 'default', 'none'], description: 'How hard it thinks. Set before the brief is sent, or the agent does not start.' },
         reason: { type: 'string', description: 'Why you start an agent the approved plan does not name, or one that could not start as planned. Recorded as your decision.' },
         workspace: { type: 'string', enum: ['worktree', 'split', 'reviewer', 'inherit'], description: 'Workspace isolation mode (default worktree).' },
         allow: { type: 'array', items: { type: 'string' }, description: 'File allowlist when workspace is split.' },
