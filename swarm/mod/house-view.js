@@ -5,7 +5,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { settings } from "herdr";
 import { roomOf, roomData, HALLWAY, HEAD_PT } from "./hall.js";
 import { boxAt, frontOf, housePieces, NEED, SIGN, signPad } from "./house.js";
-import { cut, sayRect, TAG } from "./labels.js";
+import { sayRects, TAG } from "./labels.js";
 import { spritePath, sleepPath, spriteRect } from "./motion.js";
 
 const ART = "mods/swarm/assets/house";
@@ -148,10 +148,13 @@ export function peopleEls(L, { who, guests, tags, says, summon, clicks, reduced 
           .text_size(Math.max(7, px(8))).font_bold().text_color("#cfd8ff").child("z z"))));
     }
   }
+  // Names that walk past do not push a bubble about; those of everybody in a room do.
+  const still = new Set(who.filter((w) => w.card && w.a?.state !== "walk").map((w) => w.n.name));
   if (summon?.fx) top.push(...summonEls(L.cards.keep, s, summon.fx, summon.name));
   return [
     ...els, ...top, ...tags.map(tagEl),
-    ...says.map(({ w, talk }) => sayEl(sayRect(L, { hx: w.hx, hy: w.hy + (w.seated ? 6 : 0) }, tags.find((t) => t.key === w.n.name)), w.n.name, talk)),
+    ...sayRects(L, says.map(({ w, talk }) => ({ p: { hx: w.hx, hy: w.hy + (w.seated ? 6 : 0) }, to: talk.label.replace(/^→ /, ""), text: talk.text })), tags.filter((t) => still.has(t.key)))
+      .map((r, i) => sayEl(r, says[i], reduced)),
     ...clicks.map(({ name, r, press }) => placed(div().id(`bay-${name}`), at(r.x, r.y, r.w, r.h)).cursor_pointer().on_click((_e, cx) => press(cx))),
   ];
 }
@@ -169,11 +172,10 @@ function tagEl(t) {
   return el.child(line(12).gap(5).children(t.status ? [...name, status()] : name));
 }
 
-/** What somebody says, above their head for a few seconds: to whom, then the start of it. */
-function sayEl(b, name, talk) {
-  const to = talk.label.replace(/^→ /, ""), room = b.width - 18;
-  return placed(v_flex().id(`say-${name}`), b).justify_end().items_center()
-    .child(v_flex().max_w(b.width).px(8).py(4).rounded(8).bg(TAG.say.bg).border_1().border_color(TAG.say.border).shadow_md().text_size(10.5).line_height("14px")
-      .child(div().font_semibold().text_color(TAG.say.to).child(to))
-      .child(div().max_w(room).text_color(TAG.say.text).child(cut(talk.text, room * 1.8, 10.5))));
+/** What somebody says, on one line above their head for a few seconds: to whom, then the start of it. `fresh`: not drawn before, so it can fade in. */
+function sayEl(r, { w, fresh }, reduced) {
+  return placed(h_flex().id(`say-${w.n.name}`), r).justify_center().items_center().overflow_hidden().rounded(8).bg(TAG.say.bg).border_1().border_color(TAG.say.border).shadow_md().text_size(10.5).line_height("14px").gap(4)
+    .opacity(fresh ? 0 : 1).when(!reduced, (e) => e.transition("opacity", { duration: 180, easing: "ease-out" }))
+    .child(div().flex_none().font_semibold().text_color(TAG.say.to).child(r.to))
+    .child(div().min_w(0).truncate().text_color(TAG.say.text).child(r.text));
 }

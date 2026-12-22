@@ -62,10 +62,23 @@ export function housePieces(L) {
 export const frontOf = (room, z, b) => roomData(room).furn.filter(([, x, y, w, h, fz]) => fz > z && x < b.x + b.w && b.x < x + w && y < b.y + b.h && b.y < y + h);
 
 /** Width of a word in points: Geist semibold's letter widths in five groups, a little generous. */
+const charWidth = (c) => (/[!'(),.:;Iijl|[\]]/.test(c) ? 0.3 : /[ \-1frt"*]/.test(c) ? 0.42 : /[@MWmw%…]/.test(c) ? 0.92 : /[A-Z0]/.test(c) ? 0.72 : 0.6);
 export function textWidth(text, pt = 9.5) {
   let w = 0;
-  for (const c of String(text)) w += /[!'(),.:;Iijl|[\]]/.test(c) ? 0.3 : /[ \-1frt"*]/.test(c) ? 0.42 : /[@MWmw%…]/.test(c) ? 0.92 : /[A-Z0]/.test(c) ? 0.72 : 0.6;
+  for (const c of String(text)) w += charWidth(c);
   return Math.ceil(w * pt);
+}
+
+/** The text, cut with an ellipsis to `max` points (at least one letter stays). */
+export function cut(text, max, pt = 9.5) {
+  if (textWidth(text, pt) <= max) return text;
+  let w = 0, kept = "";
+  for (const c of text) {
+    w += charWidth(c);
+    if (kept && Math.ceil((w + charWidth("…")) * pt) > max) break;
+    kept += c;
+  }
+  return `${kept}…`;
 }
 
 /** The space inside a sign, and inside its trouble pill, left and right: less in a narrow room. */

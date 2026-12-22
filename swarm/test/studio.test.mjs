@@ -211,7 +211,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
         if (prop === "on_scroll_wheel") return (fn) => { target.handlers.wheel = fn; return proxy; };
         if (prop === "loop") return (what, o) => { (globalThis.__testLoops ??= []).push({ id: target.id, what, ...o }); return proxy; };
         if (prop === "hover") return () => proxy;
-        return () => proxy;
+        return (...args) => { (target.ops ??= {})[prop] = args; return proxy; };
       },
     });
     return proxy;
@@ -755,6 +755,21 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
             view.render(cx); view.renderPeople();
             assert.equal(step(300), "", "drawn: done");
           }
+          // What somebody says fades in once (the board's 180 ms), on one line; with reduced motion it is simply there.
+          const bubble = () => findNode(view.renderPeople(), "say-w1"), talk = (text) => { view.actors.get("w1").say = { label: "@rev", text, timer: 3 }; };
+          view.reduceMotion = false;
+          talk("@rev Ready to check");
+          assert.deepEqual(bubble().ops.opacity, [0], "first drawn unseen");
+          assert.match(step(50), /people/, "and then again at once");
+          const shown = bubble();
+          assert.deepEqual([shown.ops.opacity, shown.ops.transition], [[1], ["opacity", { duration: 180, easing: "ease-out" }]]);
+          assert.deepEqual([shown.kind, shown.children.map((c) => c.__node.children[0])], ["h_flex", ["@rev", "Ready to check"]], "one line: to whom, and the words without their name again");
+          view.reduceMotion = true;
+          view.actors.get("w1").say = null; view.renderPeople();
+          talk("@rev Ready to check");
+          assert.deepEqual([bubble().ops.opacity, bubble().ops.transition], [[1], undefined]);
+          view.actors.get("w1").say = null; view.renderPeople(); step(300);
+
           globalThis.__testMakeEl = (kind, x) => { if (kind === "image") throw new Error("interrupted"); return make(kind, x); };
           view.snapshot = { ...view.snapshot };
           assert.throws(() => view.renderPeople(), /interrupted/);

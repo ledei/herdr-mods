@@ -24,7 +24,7 @@ export const STAND_FRAME = 1;
 /** PA draws a seated character this many sprite pixels lower, and sorts it at zY = y + tile/2 + 0.5. */
 export const SITTING_OFFSET_PX = 6;
 export const CHAR_ZY_OFFSET = 0.5;
-export const ERRAND_TALK_SEC = 2.6;
+export const ERRAND_TALK_SEC = 3.5; // as on the approved board
 /** A visitor whose receiver is still away waits this long on arrival, then says it anyway, so nobody waits for ever. */
 export const ERRAND_WAIT_SEC = 20;
 /** The most walking one step does, so a long tick (an idle one, before the first step) never makes a jump. */

@@ -129,6 +129,7 @@ export default class SwarmStudio extends View {
     this.people = cx?.new ? cx.new(HousePeople, { owner: this }) : null;
     this.stillKey = ""; // the house on screen (houseFacts); null while it is drawn, so also when that was cut off
     this.drawAt = 0;
+    this.said = new Set(); // the bubbles on screen
     this.hallMemo = newHallMemo();
     this.hallSnap = null;
     this.hallRooms = null;
@@ -1185,6 +1186,7 @@ export default class SwarmStudio extends View {
   renderPeople() {
     const layer = div().id("house-people").absolute().left(0).top(0).size_full();
     const st = this.viewState();
+    this.peopleSt = null;
     if (st.empty) { this.peopleSt = st; return layer; }
     const hall = this.hallState(st), L = hall.layout, who = this.whoIsWhere(st, hall);
     const picked = this.focusedMember || (this.filter !== "all" ? this.filter : null); // nobody until the person picks somebody
@@ -1197,11 +1199,14 @@ export default class SwarmStudio extends View {
         status: NEED[word] || (w.settled && card) ? word : "", dir: w.settled ? pl.dir : w.pose.dir, hx: w.hx, hy: w.hy + (w.seated ? 6 : 0),
       };
     });
-    const says = who.map((w) => ({ w, talk: bubbleOf(w.a) })).filter((x) => x.talk);
+    // A new bubble is drawn unseen first and fades in with the next step.
+    const said = (w, talk) => `${w.n.name}|${talk.label}|${talk.text}`, seen = this.said;
+    const says = who.map((w) => ({ w, talk: bubbleOf(w.a) })).filter((x) => x.talk).map((x) => ({ ...x, fresh: !this.reduceMotion && !seen.has(said(x.w, x.talk)) }));
     const summon = this.summon ? { fx: summonAt(this.hallClock - this.summon.at, { reduced: this.reduceMotion }), name: this.summon.name } : null;
     const clicks = who.map((w) => ({ name: w.n.name, r: spriteRect(w.hx, w.hy, w.seated), press: (cx) => this.pressPerson(w.n, cx) }));
     const drawn = layer.children(peopleEls(L, { who, guests: this.hearth.guests, tags: labelRects(L, names), says, summon, clicks, reduced: this.reduceMotion }));
-    this.peopleSt = st; // only now are they on screen
+    this.said = new Set(says.map((x) => said(x.w, x.talk)));
+    this.peopleSt = says.some((x) => x.fresh) ? null : st; // only now are they on screen
     return drawn;
   }
 

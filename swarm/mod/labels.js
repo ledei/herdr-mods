@@ -2,8 +2,8 @@
 // so the test (labels.test.mjs) checks what is shown. A name never covers a Keep or Forge screen or another name: when
 // there is no room, the later one is left out until there is.
 import { roomData } from "./hall.js";
-import { boxAt, NEED, textWidth } from "./house.js";
-export { textWidth };
+import { boxAt, cut, NEED, textWidth } from "./house.js";
+export { cut, textWidth };
 
 /** The board's name tag and speech bubble. */
 export const TAG = { pt: 9.5, bg: "#0d1018dd", name: "#e4e4e7", status: "#b9c4da", picked: "#090b10", say: { bg: "#f6ead0", text: "#2a1a10", to: "#7a2434", border: "#6e4a2f" } };
@@ -13,14 +13,6 @@ const TWO_LINES = 200;
 /** Shorter than this a name says nothing; then it waits for room instead. */
 const MIN_NAME = 34;
 const HEAD_ART = 32; // a person is 32 art px tall
-
-/** The text, cut with an ellipsis to `max` points. */
-export function cut(text, max, pt = TAG.pt) {
-  if (textWidth(text, pt) <= max) return text;
-  const s = [...text];
-  while (s.length > 1 && textWidth(`${s.join("")}…`, pt) > max) s.pop();
-  return `${s.join("")}…`;
-}
 
 /** One word for what an agent does, by the room it does it in. `ring`: it waits for the person. */
 export function doing(n, card, { ring = false } = {}) {
@@ -81,9 +73,36 @@ export function labelRects(L, people) {
   return out;
 }
 
-/** The place for what p says: above the head, and above p's own name when that is there. The bubble hangs on its bottom edge. */
-export function sayRect(L, p, tag) {
-  const s = L.scale, stageW = Math.round(L.width * s), width = Math.min(190, stageW), height = 54;
-  const head = Math.round((p.hy - HEAD_ART + 2) * s), bottom = Math.max(height, tag && tag.top < head ? Math.min(head, tag.top - 2) : head);
-  return { left: Math.max(0, Math.min(stageW - width, Math.round(p.hx * s - width / 2))), top: bottom - height, width, height };
+/** The board's bubble: one line of 14 pt, at most 190 wide. LEAST is the shortest its words may get, HIGHER how far up it may go. */
+const SAY = { pt: 10.5, height: 24, max: 190, pad: 9 }, LEAST = 30, HIGHER = 72;
+/** Where it may hang, as parts of its width from the middle: the speaker's head stays under it. */
+const ALONG = [0, 0.15, -0.15, 0.3, -0.3, 0.42, -0.42];
+
+/**
+ * What people say, one line each: [{ to, text, left, top, width, height }]. says: [{ p (hx, hy: the feet), to, text }],
+ * names: what they must not cover (labelRects). A bubble hangs over the head. Where a name, a screen or another bubble is
+ * in the way it first moves along, then says less, and only then goes higher. When too many talk at once in a small room,
+ * bubbles may cover each other, never a name or a screen.
+ */
+export function sayRects(L, says, names) {
+  const s = L.scale, stageW = Math.round(L.width * s), still = [...Object.keys(L.cards).map((c) => screenRect(L, c)).filter(Boolean), ...names], out = [];
+  for (const { p, to, text } of says) {
+    const who = cut(to, 90, SAY.pt), whoW = textWidth(who, SAY.pt), said = text.replace(/^(@[\w-]+[\s,:]+)+(?=\S)/, "");
+    const bottom = Math.max(40, Math.round((p.hy - HEAD_ART + 2) * s)), most = SAY.max - 2 * SAY.pad - textWidth(`${who} `, SAY.pt);
+    const lines = []; // from all its words to the fewest
+    for (let room = most; ; room = Math.max(LEAST, room - 16)) {
+      const words = cut(said, room, SAY.pt);
+      if (words !== lines.at(-1)?.words) lines.push({ words, width: Math.min(stageW, whoW + textWidth(` ${words}`, SAY.pt) + 2 * SAY.pad) });
+      if (room <= LEAST) break;
+    }
+    const free = (taken) => {
+      for (let up = 0; up <= Math.min(HIGHER, bottom - SAY.height); up += 6) for (const { words, width } of lines) for (const d of ALONG) {
+        const left = Math.max(0, Math.min(stageW - width, Math.round(p.hx * s + (d - 0.5) * width))), r = { to: who, text: words, left, top: bottom - SAY.height - up, width, height: SAY.height };
+        if (!taken.some((t) => hits(r, t))) return r;
+      }
+      return null;
+    };
+    out.push(free([...still, ...out]) || free(still) || free([]));
+  }
+  return out;
 }

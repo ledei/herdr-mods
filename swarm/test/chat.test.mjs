@@ -114,7 +114,8 @@ test("a bubble shows exactly while the errand talks (with the start of the post)
   }
   assert.equal(outside, 0, "no bubble on the walk out, the walk back or afterwards");
   assert.ok(seen > 0);
-  assert.ok(Math.abs(talkSteps * 0.05 - ERRAND_TALK_SEC) < 0.3, "about the 2.6 s talk");
+  assert.equal(ERRAND_TALK_SEC, 3.5, "as long as on the board");
+  assert.ok(Math.abs(talkSteps * 0.05 - ERRAND_TALK_SEC) < 0.3, "about the talk time");
 });
 
 test("no walk possible or Reduce motion: the bubble shows at the sender's desk, no pop, and closes after the talk time", () => {

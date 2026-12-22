@@ -6,8 +6,9 @@ import fs from "node:fs";
 import zlib from "node:zlib";
 import { HALL } from "../mod/hall-data.js";
 import { fitStage, layoutHall, isWalkable, roomOf, routeBetween, pointAlong, routeLength, slotOf, tileXY } from "../mod/hall.js";
-import { labelRects, screenRect, doing, textWidth, sayRect, TAG } from "../mod/labels.js";
+import { labelRects, screenRect, doing, textWidth, sayRects, TAG } from "../mod/labels.js";
 import { SIGN, NEED } from "../mod/house.js";
+import { talkSpot } from "../mod/motion.js";
 
 const KINDS = Object.keys(HALL).map((k) => (["keep", "council", "hearth"].includes(k) ? k : `${k}:agent-with-a-name`));
 const at = (s) => { // every kind of room in one long row, at exactly this scale
@@ -117,14 +118,48 @@ test("doing: one word for what an agent does", () => {
   assert.equal(doing(n({ status: "done" }), "hearth"), "done");
 });
 
-test("what somebody says stays inside the house and above the head", () => {
-  for (const s of [0.55, 1, 2]) {
-    const L = at(s);
-    for (const card of KINDS.filter(seatOf)) {
-      const p = on(L, card, seatOf(card)), r = sayRect(L, p, null);
-      assert.ok(r.left >= 0 && r.left + r.width <= Math.round(L.width * s) && r.top >= 0, `${card} at ${s}`);
+const LONG = "The gate is green, ready to check when you have time. I ran the full suite twice and it passed both times.";
+test("what somebody says: to whom and the words on one line, above the head, clear of every name and screen, from every visiting place; two at once stay apart at the house's own size", () => {
+  let talks = 0, words = 0;
+  for (const s of [0.55, 0.57, 0.7, 1, 1.41, 2]) {
+    const L = at(s), W = Math.round(L.width * s);
+    for (const card of KINDS.filter(seatOf)) for (const from of ["qa", "windows-player", "migrate-legacy-approval-columns"]) for (const listener of ["ui", "windows-player", "migrate-legacy-approval-columns"]) for (const text of ["ready", LONG]) {
+      const seat = slotOf(card, seatOf(card)), host = on(L, card, seatOf(card), { name: listener });
+      const taken = new Set([`${card}:${seat.col},${seat.row}`]);
+      // Up to three visitors at once, each at the next free place; and the owner at the desk answers.
+      const people = [host];
+      for (let i = 0; i < 3; i++) {
+        const v = talkSpot(card, seat, taken);
+        if (!v) break;
+        taken.add(`${card}:${v.col},${v.row}`);
+        const t = tileXY(card, v.col, v.row);
+        people.push({ name: `${from}${i || ""}`, status: "", card, dir: v.dir, visitor: true, settled: true, ...feet(L, card, t.x, t.y, false) });
+      }
+      const names = labelRects(L, people), said = sayRects(L, people.map((p) => ({ p, to: p === host ? `@${from}` : `@${listener}`, text })), names);
+      assert.equal(said.length, people.length);
+      for (const [i, r] of said.entries()) {
+        const note = `${people[i].name} to ${r.to} in ${card} at ${s}: ${JSON.stringify(r)}`;
+        assert.ok(r.height === 24 && r.width <= 190 && r.left >= 0 && r.left + r.width <= W && r.top >= 0, `one line, inside the house: ${note}`);
+        assert.ok(textWidth(r.to, 10.5) + textWidth(` ${r.text}`, 10.5) + 18 <= r.width, `it fits: ${note}`);
+        assert.ok(r.top + r.height <= Math.max(40, Math.round((people[i].hy - 30) * s)), `above the head: ${note}`);
+        assert.ok(!screens(L).some((m) => hit(r, m)), `over a screen: ${note}`);
+        for (const n of names) assert.ok(!hit(r, n), `over the name ${n.name}: ${note}`);
+        if (s >= 1 && i < 2) for (const o of said.slice(0, i)) assert.ok(!hit(r, o), `over what somebody else says: ${note}`);
+        talks++;
+        if (r.text.replace("…", "").length >= 3) words++;
+      }
     }
   }
+  assert.ok(talks > 1000, `${talks} talks`);
+  assert.equal(words, talks, "always the start of what they say");
+});
+
+test("with room around, a talk hangs centred over the speaker, as wide as its words", () => {
+  const L = at(1), p = on(L, "council", "council-2"), [r] = sayRects(L, [{ p, to: "@ui", text: "ready to check" }], []);
+  assert.equal(r.text, "ready to check");
+  assert.equal(r.width, textWidth("@ui", 10.5) + textWidth(" ready to check", 10.5) + 18);
+  assert.ok(Math.abs(r.left + r.width / 2 - p.hx) <= 1);
+  assert.equal(r.top + r.height, Math.round(p.hy - 30));
 });
 
 test("a long name is cut to its room, a short one is not", () => {
