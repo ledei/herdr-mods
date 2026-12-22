@@ -62,10 +62,10 @@ const repoFailures = (text, { plan = {} }) => parseSteps(text).flatMap((s) => s.
   return inside.length ? [`Step ${s.id} (${stepName(s)}) owns ${place}/, a folder without git with repositories in it: say which one: ${inside.slice(0, 10).join(', ')}`] : [];
 }));
 
-/** Whether the person reads `command` in the plan as it is: in backticks, or alone on its line or lines. Inside a sentence nobody can tell where it ends. */
+/** Whether the person reads `command` in the plan as it is: in backticks, or alone on its line or lines. Inside a sentence nobody can tell where it ends, and a comment or a link's address is not shown. */
 function shows(text, command) {
   const tidy = (t) => t.split('\n').map((l) => l.trim()).join('\n');
-  const seen = `\n${tidy(text.replace(/<!--[^]*?(?:-->|$)/g, ''))}\n`;
+  const seen = `\n${tidy(text.replace(/<!--[^]*?(?:-->|$)/g, '').replace(/^[ \t]*\[[^\]\n]*\]:.*$/gm, ''))}\n`;
   const want = tidy(command);
   return ['\n', '`', '` '].some((mark) => seen.includes(`${mark}${want}${[...mark].reverse().join('')}`));
 }

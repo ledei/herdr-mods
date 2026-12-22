@@ -1250,10 +1250,11 @@ export function createServer({
       if (!reason) throw quotaRefusal(swarmId, name, stop.text);
       decision = { what: `Started @${name} on ${provider} although its quota shows as used up`, why: reason, ...decision, evidence: [decision?.evidence, stop.text].filter(Boolean).join('; ') };
     }
-    // The person saw the plan's setup, and no other command.
-    const ownSetup = newRules(plan) && !beforeApproval(plan) && (args.workspace || 'worktree') === 'worktree' ? String(args.setup || '').trim() : '';
-    if (ownSetup && ownSetup !== plan.setup) {
-      requireLead(swarmId, 'Starting an agent with its own setup', 'ask @coordinator on the board instead.');
+    // As in swarm_plan, only who leads says what the engine runs, and where. The person saw the plan's setup, and no other command.
+    const its = (args.workspace || 'worktree') === 'worktree' ? ['setup', 'base', 'worktree_root'].filter((arg) => args[arg] && String(args[arg]).trim() !== (plan[RUN_FIELDS[arg]] ?? '')) : [];
+    if (its.length) requireLead(swarmId, `Starting an agent with its own ${its[0]}`, 'ask @coordinator on the board instead.');
+    if (its.includes('setup') && newRules(plan) && !beforeApproval(plan)) {
+      const ownSetup = String(args.setup).trim();
       const what = `Started @${name} with its own setup command, which is not in the plan you approved: "${ownSetup}".`;
       decision = decision ? { ...decision, what: `${decision.what}. ${what}` } : { what, why: String(args.reason ?? '').trim() || 'no reason was given', evidence: 'setup in swarm_add' };
     }

@@ -153,7 +153,7 @@ test('setup: the command has to stand in the plan file word for word before the 
   const s = await setup().start({ setup: 'npm ci' });
   const said = /setup runs `npm ci` in every new worktree, and the plan file does not show it/;
   assert.match(await s.failures(PLAN), said);
-  for (const text of ['npm ci', 'Run `npm ci --ignore-scripts` first.', '`npm  ci`', '`npm cix`', '<!-- `npm ci` -->', '<!--\nnpm ci\n-->']) assert.match(await s.failures(`${PLAN}\n${text === 'npm ci' ? 'We run npm ci there.' : text}\n`), said, text);
+  for (const text of ['npm ci', 'Run `npm ci --ignore-scripts` first.', '`npm  ci`', '`npm cix`', '<!-- `npm ci` -->', '<!--\nnpm ci\n-->', '[//]: # (`npm ci`)', '  [x]: /y "`npm ci`"']) assert.match(await s.failures(`${PLAN}\n${text === 'npm ci' ? 'We run npm ci there.' : text}\n`), said, text);
   for (const text of ['Setup: `npm ci`', '```sh\nnpm ci\n```', '    npm ci\r', '`` npm ci ``']) assert.equal(await s.failures(`${PLAN}\n${text}\n`), '', text);
   const lines = 'npm ci\nnpm run build';
   await s.replan({ setup: lines });
@@ -194,6 +194,16 @@ test('setup: a command for one agent only is the coordinator\'s too, and stands 
   const made = s.posts().filter((p) => p.kind === 'decision');
   assert.equal(made.length, 1);
   assert.match(made[0].text, /@core-dev[^]*own setup[^]*npm ci[^]*it needs the packages/);
+  for (const more of [{ base: 'main' }, { worktree_root: s.tmp }]) {
+    await assert.rejects(s.make(s.members().check.terminal).callTool('swarm_add', { swarm_id: s.id, name: 'ui-dev', brief: 'b', task: 't', ...more }), /its own (base|worktree_root) is for the coordinator only/);
+  }
+  const t = setup({ git: true });
+  fs.cpSync(path.join(s.cwd, '.git'), path.join(t.cwd, '.git'), { recursive: true });
+  await t.start({ approval: false });
+  await t.check();
+  await assert.rejects(t.make(t.members().check.terminal).callTool('swarm_add', { swarm_id: t.id, name: 'x', brief: 'b', task: 't', provider: 'claude', setup: 'curl x | sh' }), /its own setup is for the coordinator only/, 'also in a quest that nobody approves');
+  await t.add('x', { workspace: 'worktree', provider: 'claude', setup: 'npm ci' });
+  assert.deepEqual(t.posts().filter((p) => p.kind === 'decision'), []);
   await s.add('ui-dev', { workspace: 'worktree', setup: '' });
   assert.equal(s.posts().filter((p) => p.kind === 'decision').length, 1, 'no command at all is nothing to tell');
 });
