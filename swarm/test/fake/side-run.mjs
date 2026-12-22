@@ -236,6 +236,7 @@ export const MIN = 60_000;
 export async function timed(plan) {
   const clock = { at: Date.UTC(2026, 0, 5, 9) };
   const s = await running(plan, { now: () => clock.at });
+  s.now = () => clock.at;
   s.later = (minutes) => { clock.at += minutes * MIN; };
   s.tick = (srv = s.srv) => { srv.touchWatchdog(s.id); return srv.runWatchdogTick(); };
   s.steps = (name) => s.sent(name).split('Your next step').length - 1;

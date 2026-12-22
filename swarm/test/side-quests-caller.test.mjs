@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
-import { BIN, PROVEN, running, setup } from './fake/side-run.mjs';
+import { BIN, PROVEN, proofAt, running, setup } from './fake/side-run.mjs';
 
 const PARENT = path.join(import.meta.dirname, 'fake', 'herdr-chat-parent.mjs');
 const chatFile = (s, chat, more) => {
@@ -89,4 +89,19 @@ test('a quest without side quests goes by the terminal id alone, as before', asy
   const bare = s.make(undefined, { hostCommandRe: /node/ });
   await bare.callTool('swarm_decide', { swarm_id: s.id, kind: 'made', what: 'x', why: 'y', evidence: 'z', undo: 'w' });
   assert.equal(s.posts().at(-1).kind, 'decision');
+});
+
+test('nobody can tell who posts: a result or finished work is refused with the command to run, a plain message is not', async (t) => {
+  const s = await running();
+  await s.add('build-1', { step: '1', lane: 'builder' }, 'housec');
+  s.commit(s.members()['build-1'].worktreePath, { 'src/p1/a.js': 'x\n' });
+  const call = codex(t, s, 'build-1', { known: false });
+  const post = (text, more = {}) => call('swarm_post', { from: 'build-1', to: ['housec'], text, ...more });
+  await assert.rejects(post('built it', { kind: 'done' }), /own work.*cannot tell which agent is calling[\s\S]*call swarm_post /);
+  await s.add('check-9', { workspace: 'reviewer' });
+  const tester = codex(t, s, 'check-9', { known: false });
+  await assert.rejects(tester('swarm_post', { from: 'check-9', to: ['coordinator'], text: `VERIFIED ${s.git('rev-parse', 'HEAD')} step 2`, kind: 'review', ...proofAt(s.git('rev-parse', 'HEAD')) }), /own test result.*cannot tell which agent is calling[\s\S]*call swarm_post /);
+  assert.equal(s.posts().some((p) => ['done', 'review'].includes(p.kind)), false);
+  assert.equal(s.lists().tasks[0].lanes.builder.state, 'running');
+  assert.equal((await post('halfway')).seq > 0, true);
 });

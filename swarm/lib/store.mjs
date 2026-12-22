@@ -118,6 +118,7 @@ export function swarmPaths(appHome, swarmId) {
     dir,
     plan: path.join(dir, 'plan.json'),
     approved: path.join(dir, 'approved.json'),
+    approvedPlan: path.join(dir, 'approved-plan.md'), // the plan's text as the person approved it
     members: path.join(dir, 'members.json'),
     board: path.join(dir, 'board.jsonl'),
     run: path.join(dir, 'run.json'),

@@ -496,9 +496,10 @@ function fixFailedCase(s, quest, task = null) {
 /**
  * After a restart, or when agents went away: { state, stop }. Whoever is not in `live` gives the place back, and the work
  * it saved stays. An agent that is alive but never got its brief gives it back too, and is in `stop`: stop it. `at` is the
- * time when `live` was read, and nobody is judged in the first `startMs` after their place was reserved.
+ * time when `live` was read, and nobody is judged in the first `startMs` after their place was reserved. `known` are the
+ * agents the quest has saved: one that runs and is not among them was cut off while it was started, so it goes too.
  */
-export function recover(state, { live, at, startMs }) {
+export function recover(state, { live, known = null, at, startMs }) {
   if (!Array.isArray(live) || !Number.isFinite(at) || !Number.isFinite(startMs)) fail('Say who is alive (`live`), when that was read (`at`) and how long a start may take (`startMs`).');
   const s = open(state);
   const stop = [];
@@ -506,7 +507,7 @@ export function recover(state, { live, at, startMs }) {
     const lane = busyLane(t);
     const { state: was, agent, at: since } = t.lanes[lane];
     const alive = live.includes(agent);
-    if (at - since <= startMs || (alive && was === 'running')) continue;
+    if (at - since <= startMs || (alive && was === 'running' && (known ?? live).includes(agent))) continue;
     if (alive) stop.push(agent);
     if (was === 'running') t.lanes[lane] = { ...emptyLane(), lost: agent };
     else giveBack(s, t, lane);

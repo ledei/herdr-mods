@@ -116,10 +116,12 @@ test('the project folder cannot be written: the fallback takes it; when both fai
   assert.equal(r.record.dir, saved.back);
   assert.match(r.record.note, /shop.*could not be written/s);
   fs.writeFileSync(path.join(q.appHome, 'data/quest-records'), 'a file in the way');
-  for (const args of [{}, { force: true }]) await assert.rejects(q.close(args), (e) => e.noRecord === true && /Not closed: [\s\S]*could not be saved[\s\S]*Nobody was stopped/.test(e.message) && /without saving loses its plan, report, decisions and test results for good/.test(e.message) && !/withoutRecord|EEXIST|ENOTDIR/.test(e.message) && /withoutRecord: true/.test(e.todo));
+  for (const args of [{}, { force: true }]) await assert.rejects(q.close(args), (e) => e.noRecord === true && /Not closed: [\s\S]*could not be saved[\s\S]*Nobody was stopped/.test(e.message) && /without saving loses its plan, report, decisions and test results for good/.test(e.message) && !/withoutRecord|EEXIST|ENOTDIR/.test(e.message) && /withoutRecord: true/.test(e.todo)
+    && /the notes of the project shop could not be written: .*Herdr's own folder could not be written/.test(e.message) && !/\/\w/.test(e.message) && e.todo.includes(path.join(q.notes, 'shop')) && e.todo.includes(path.join(q.appHome, 'data/quest-records')), 'the person reads places, an agent the paths');
   assert.equal(q.open(), true);
   assert.deepEqual(q.killed, []);
   const forced = await q.close({ withoutRecord: true });
+  assert.doesNotMatch(forced.notSaved, /\/\w/);
   assert.equal(forced.removed, true);
   assert.match(forced.notSaved, /report\.md[\s\S]*plan\.md/);
   assert.equal(forced.record, undefined);
@@ -131,7 +133,7 @@ test('an existing copy is never overwritten without a word: the same one is used
   fs.writeFileSync(path.join(q.saved, 'report.md'), 'mine');
   const r = await q.close();
   assert.equal(r.record.dir, `${q.saved}-2`);
-  assert.match(r.record.note, /already/);
+  assert.match(r.record.note, /the notes of the project shop already had another copy/);
   assert.equal(fs.readFileSync(path.join(q.saved, 'report.md'), 'utf8'), 'mine');
   const files = all(r.record.dir);
   assert.equal(saveRecord([{ base: path.dirname(q.saved) }], q.id, files).dir, r.record.dir, 'pressed twice is one copy');
