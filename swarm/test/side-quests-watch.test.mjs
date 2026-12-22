@@ -150,6 +150,31 @@ test('a night in which nobody answers: the side coordinator twice, the orchestra
   assert.match(idle.posts().at(-1).text, /^@coordinator @housec was told twice[^]*step 1/);
 });
 
+test('a next step that comes back after something happened in between is told again, from the beginning', async () => {
+  const s = await timed();
+  const told = (name, words) => s.posts().filter((p) => p.to[0] === name && p.text.includes(words)).length;
+  const words = 'Your next step: Start';
+  await night(s);
+  assert.equal(told('housec', words), 2);
+  await s.add('build-1', { step: '1', lane: 'builder' }, 'housec');
+  s.status('build-1', 'working');
+  s.later(5);
+  await s.tick();
+  await s.call('swarm_kill', { name: 'build-1' }, 'housec');
+  const again = await night(s);
+  assert.equal(told('housec', words), 4, JSON.stringify(again));
+  assert.equal(told('coordinator', '@housec was told twice'), 2);
+});
+
+test('the watchdog\'s own posts are nothing to be told about: a question that nobody answers is one alert', async () => {
+  const s = await withBuilder();
+  s.hooks['hc send'] = () => ({ code: 1, stdout: '', stderr: 'no' }); // housec does not hear it now
+  await s.post('build-1', 'Which colour should it be?', { to: ['housec'], kind: 'message' });
+  const got = await night(s, { deaf: (name) => name === 'housec' });
+  assert.ok(s.posts().some((p) => p.from === 'watchdog' && p.kind === 'message' && /Which colour should it be\?/.test(p.text)), 'its own post has the question in it');
+  assert.equal(got.stalls, 1, s.posts().map((p) => `${p.kind} ${p.to}: ${p.text}`).join('\n'));
+});
+
 test('a step that had to wait for memory is told again as soon as it can go on, but not each time the memory comes and goes', async () => {
   const clock = { at: Date.UTC(2026, 0, 5, 9) };
   const s = await running({}, { platform: 'darwin', now: () => clock.at });
