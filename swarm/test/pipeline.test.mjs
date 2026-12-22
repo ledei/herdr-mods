@@ -59,7 +59,7 @@ function setup({ git = false, chat = {} } = {}) {
       return ok('{}');
     }
     if (args[0] === 'op' && args.includes('switch_provider')) efforts.set(id, chat.ignore ? 'medium' : JSON.parse(args.at(-1)).thinking);
-    if (args[0] === 'inspect') return ok(JSON.stringify({ state: { phase: 'idle', thinking: efforts.get(id) ?? 'medium', capabilities: { thinkingLevels: chat.levels ?? ['low', 'medium', 'high', 'xhigh', 'max'] } } }));
+    if (args[0] === 'inspect') return ok(JSON.stringify({ state: { phase: 'idle', ...(chat.rateLimit ? { rateLimit: chat.rateLimit } : {}), thinking: efforts.get(id) ?? 'medium', capabilities: { thinkingLevels: chat.levels ?? ['low', 'medium', 'high', 'xhigh', 'max'] } } }));
     return ok('{}');
   };
   const make = (terminal) => createServer({ appHome, exec, platform: 'linux', watchdogMs: 0, earlyPassMs: [], env: { ...process.env, HC_TERMINAL_ID: terminal, NOVA_WORKTREES_FILE: path.join(tmp, 'wt.md') } });
@@ -85,6 +85,13 @@ function setup({ git = false, chat = {} } = {}) {
   s.plan = () => readPlan(appHome, s.id);
   s.members = () => readMembers(appHome, s.id).members;
   s.posts = () => readPosts(appHome, s.id);
+  // What the usage panel saved: { provider: [[window id, percent used, hours until it resets]] }.
+  s.quota = (all, { ageMin = 1, status = 'ok' } = {}) => {
+    const sec = Date.now() / 1000;
+    const bucket = (windows) => ({ installed: true, report: { status, observedAt: sec - ageMin * 60, windows: windows.map(([id, percent, hours]) => ({ id, short: id, long: id, percent, resetsAt: sec + hours * 3600 })) } });
+    fs.mkdirSync(appHome, { recursive: true });
+    fs.writeFileSync(path.join(appHome, 'shared.json'), JSON.stringify({ 'usage-limits.state': Object.fromEntries(Object.entries(all).map(([k, w]) => [k, bucket(w)])) }));
+  };
   s.edit = (f) => updatePlan(appHome, s.id, f);
   return s;
 }
@@ -342,11 +349,24 @@ test('agents: a switch keeps the effort or says that it could not, and the repor
   assert.match(s.posts().at(-1).text, /runs medium, not high/);
   for (const n of [1, 2]) await s.call('swarm_decide', { kind: 'stopped', step: String(n), what: 'w', why: 'y' });
   await s.call('swarm_report', { text: 'x' });
-  assert.match(s.posts().at(-1).text, /## Decided for you[^]*core-dev from claude to codex[^]*quota[^]*Undo: swarm_switch[^]*runs medium, not high/);
+  assert.match(s.posts().at(-1).text, /## Decided for you[^]*core-dev from claude opus to codex[^]*quota[^]*Undo: swarm_switch[^]*runs medium, not high/);
   const odd = await setup({ chat: { ignore: true } }).start({ approval: false });
   await odd.add('w', { provider: 'claude' });
   await odd.call('swarm_switch', { name: 'w', provider: 'codex' });
   assert.equal(JSON.parse(odd.calls.find((c) => c.includes('switch_provider')).at(-1)).thinking, undefined);
+});
+
+test('agents: only the coordinator departs from the approved plan, and nobody can post a switch that did not happen', async () => {
+  const s = await setup().approve();
+  await s.add('core-dev');
+  await s.add('ui-dev');
+  const worker = s.make(s.members()['core-dev'].terminal);
+  const as = (tool, args) => worker.callTool(tool, { swarm_id: s.id, brief: 'b', task: 't', workspace: 'split', ...args });
+  await assert.rejects(as('swarm_add', { name: 'mine', provider: 'claude', model: 'opus', effort: 'max', reason: 'I want help' }), /coordinator only/);
+  await assert.rejects(worker.callTool('swarm_switch', { swarm_id: s.id, name: 'ui-dev', provider: 'claude', model: 'opus' }), /coordinator only/);
+  await assert.rejects(s.post('core-dev', 'Switched @x', 'switched'), /reserved/);
+  await s.call('swarm_switch', { name: 'ui-dev', provider: 'claude', model: 'opus' });
+  assert.match(s.posts().at(-1).text, /claude sonnet to claude opus.*no reason given/);
 });
 
 test('agents: a quest without these rules starts them as before', async () => {
@@ -356,6 +376,68 @@ test('agents: a quest without these rules starts them as before', async () => {
   assert.equal(s.calls.some((c) => c.includes('set_thinking')), false);
   await s.add('v', { provider: 'claude', model: 'opus', effort: 'low' });
   assert.equal(s.members().v.effort, 'low');
+});
+
+// ---- Quota ----
+
+test('quota: an agent does not start on a provider that shows its quota is used up; the board says once when it returns', async () => {
+  const s = await setup().approve();
+  s.quota({ claude: [['weekly_all', 100, 48]], codex: [['codex:primary', 20, 48]] });
+  for (let i = 0; i < 2; i++) await assert.rejects(s.add('core-dev'), /claude.*used up.*20\d\d-\d\d-\d\d \d\d:\d\d/s);
+  assert.equal(s.calls.some((c) => c[1] === 'run'), false);
+  assert.equal(s.posts().filter((p) => p.kind === 'rate-limit' && /20\d\d-/.test(p.text)).length, 1);
+  await assert.rejects(s.add('core-dev', { provider: 'codex', model: 'default' }), /reason/);
+  await s.add('core-dev', { provider: 'codex', model: 'default', reason: 'claude is used up' });
+  const d = s.posts().find((p) => p.decision).decision;
+  assert.match(d.what, /codex default high, not claude opus high/);
+  assert.match(d.evidence, /used up/);
+  await s.add('ui-dev', { reason: 'extra usage is paid for' });
+  assert.match(s.posts().filter((p) => p.decision).at(-1).decision.what, /@ui-dev.*claude.*used up/, 'the person may have paid for more, so it can go on, but not in silence');
+});
+
+test('quota: no number is made up: missing, broken, old, failed or already reset means not shown, and the agent starts', async () => {
+  const full = { claude: [['weekly_all', 100, 48]] };
+  for (const [what, write] of Object.entries({
+    missing: () => {},
+    broken: (s) => fs.writeFileSync(path.join(s.appHome, 'shared.json'), '{"usage-limits.state": {"claude": {"report": {"windows": "x'),
+    odd: (s) => fs.writeFileSync(path.join(s.appHome, 'shared.json'), '{"usage-limits.state": {"claude": {"report": {"status": "ok", "observedAt": 9e12, "windows": [null, 5]}}}}'),
+    old: (s) => s.quota(full, { ageMin: 90 }),
+    failed: (s) => s.quota(full, { status: 'error' }),
+    reset: (s) => s.quota({ claude: [['weekly_all', 100, -1]] }),
+  })) {
+    const s = await setup().approve();
+    write(s);
+    if (what !== 'reset') assert.equal((await s.srv.callTool('swarm_models', {})).quota.claude.shown, false, what);
+    await s.add('core-dev');
+  }
+  const s = await setup().start();
+  s.quota({ claude: [['weekly_all', 71, 48]] });
+  const { quota } = await s.srv.callTool('swarm_models', {});
+  assert.equal(quota.claude.windows[0].usedPercent, 71);
+  assert.equal(quota.codex.shown, false);
+});
+
+test('quota: a limit for one model stops only that model, and "auto" goes past a provider that is used up', async () => {
+  const s = await setup().approve();
+  s.quota({ claude: [['weekly_all', 10, 48], ['weekly_scoped:Opus', 100, 48]] });
+  await assert.rejects(s.add('core-dev'), /used up/);
+  await s.add('ui-dev');
+  const t = await setup().start();
+  t.quota({ claude: [['weekly_all', 100, 48]], antigravity: [['gemini-weekly', 100, 48], ['3p-weekly', 5, 48]] });
+  assert.equal((await t.check('map', { role: 'researcher', provider: undefined })).provider, 'codex');
+  const old = await setup().start({ approval: false });
+  old.quota({ claude: [['weekly_all', 100, 48]] });
+  assert.equal((await old.add('w', { provider: 'claude' })).provider, 'claude', 'a quest without these rules goes on as before');
+});
+
+test('quota: when an agent hits its limit, the coordinator is told when it can go on', async () => {
+  const chat = {};
+  const s = await setup({ chat }).approve();
+  await s.add('core-dev');
+  s.quota({ claude: [['weekly_all', 100, 48]] });
+  chat.rateLimit = { message: 'limit reached' };
+  await s.srv.runWatchdogTick({ swarmId: s.id });
+  assert.match(s.posts().find((p) => p.from === 'watchdog').text, /can go on 20\d\d-\d\d-\d\d \d\d:\d\d/);
 });
 
 // ---- The lock: the check still holds at the write ----
@@ -435,4 +517,13 @@ test('lock: the finish line a report shows is the one the quest ends with', asyn
   const { ends, err } = await between(s, 'board.jsonl', `await call('swarm_report', { text: 'x' });`, answer);
   assert.deepEqual(ends, [0, 1], err);
   assert.ok(s.posts().find((p) => p.kind === 'report').text.includes(s.plan().finishLine.text));
+});
+
+test('lock: two agents refused for the same quota at once give one post', async () => {
+  const s = await setup().approve();
+  s.quota({ claude: [['weekly_all', 100, 48]] });
+  const add = (name) => `await call('swarm_add', { name: '${name}', workspace: 'split', brief: 'b' }).catch((e) => { if (!/used up/.test(e.message)) throw e; });`;
+  const { ends, err } = await between(s, 'board.jsonl', add('core-dev'), add('ui-dev'));
+  assert.deepEqual(ends, [0, 0], err);
+  assert.equal(s.posts().filter((p) => p.kind === 'rate-limit').length, 1);
 });

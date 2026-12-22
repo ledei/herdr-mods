@@ -48,6 +48,7 @@ import {
 } from '../lib/store.mjs';
 import { EFFORTS, startAs } from '../lib/agents.mjs';
 import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecision } from '../lib/decisions.mjs';
+import { clock, quotaOf, readUsage, usedUp } from '../lib/quota.mjs';
 import { RULES, frozenAtApproval, keepFinishLine, newRules, pipelineFailures } from '../lib/pipeline.mjs';
 import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
 
@@ -55,7 +56,7 @@ const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 // The person's posts are from "user" (as on native boards); agents may not use these senders or kinds.
 const PERSON = 'user';
 const RESERVED_SENDERS = new Set([PERSON, 'person', 'you', 'council']);
-const RESERVED_KINDS = new Set(['approved', 'report', 'decision']);
+const RESERVED_KINDS = new Set(['approved', 'report', 'decision', 'switched']);
 // Before approval only read-only roles may start.
 const READ_ROLES = new Set(['researcher', 'reviewer', 'verifier']);
 const sha256 = (text) => createHash('sha256').update(String(text)).digest('hex');
@@ -174,6 +175,19 @@ export function createServer({
       }
     }
     return providers;
+  }
+
+  // Why the quota stops a provider and model now, on a quest that follows the quota rule: { until, text } or null.
+  const quotaStop = (plan) => {
+    const usage = newRules(plan) ? readUsage(appHome) : null;
+    return (provider, model) => usedUp(usage, provider, model, now());
+  };
+
+  // The installed providers something may be moved to by itself: not one whose quota is used up.
+  async function openProviders(plan) {
+    const providers = await detectAvailableProviders();
+    const stopped = quotaStop(plan);
+    return ['claude', 'agy', 'codex'].filter((p) => providers[p]?.available && !stopped(p, null));
   }
 
   async function listHcTerminals() {
@@ -600,8 +614,7 @@ export function createServer({
         if (meta.rateLimitAlerted?.get(wName) === rlKey) continue;
         questLog.log('status', { swarmId, name: wName, why: 'rate limited', provider: m.provider, reason: rl.message });
 
-        const providers = await detectAvailableProviders();
-        const availableProviders = ['claude', 'agy', 'codex'].filter((p) => providers[p]?.available);
+        const availableProviders = await openProviders(plan);
         const nextProvider = pickFallbackProvider({
           currentProvider: m.provider,
           availableProviders,
@@ -624,9 +637,10 @@ export function createServer({
         const freshMembers = readMembers(appHome, swarmId);
         const coordRes = await resolveCoordinatorTerminal(swarmId, { membersData: freshMembers ?? membersData, terminals });
         const coordTerm = coordRes.terminal;
+        const returns = usedUp(readUsage(appHome), m.provider, m.model, now())?.until;
         const text = autoSwitched
           ? `@coordinator [auto-failover] @${wName} hit ${autoSwitched.from} quota and seamlessly switched to ${autoSwitched.to} (same worktree & context, continuing now).`
-          : `@coordinator [rate-limit] @${wName} hit ${m.provider} quota (${rl.message || 'rate limited'}). Switch with swarm_switch(swarm_id="${swarmId}", name="${wName}", provider="${nextProvider || 'claude'}").`;
+          : `@coordinator [rate-limit] @${wName} hit ${m.provider} quota (${rl.message || 'rate limited'}). Switch with swarm_switch(swarm_id="${swarmId}", name="${wName}", provider="${nextProvider || 'claude'}").${returns ? ` Without a switch it can go on ${clock(returns)}.` : ''}`;
 
         const entry = appendPost(appHome, swarmId, {
           ts: now(),
@@ -716,6 +730,7 @@ export function createServer({
       providers,
       defaultFailover: DEFAULT_FAILOVER_ORDER,
       agy: agyModels,
+      quota: Object.fromEntries(['claude', 'agy', 'codex'].map((p) => [p, quotaOf(readUsage(appHome), p, now())])),
       claude: [
         { id: 'opus', displayName: 'Claude Opus (default)', provider: 'claude', tier: 'orchestrator' },
         { id: 'sonnet', displayName: 'Claude Sonnet', provider: 'claude', tier: 'fast' },
@@ -1019,6 +1034,15 @@ export function createServer({
     if (runs !== effort) throw new Error(`effort ${effort} could not be set: the chat runs ${runs ?? 'an unknown effort'}`);
   }
 
+  // An agent whose provider has no quota left does not start. The board says once until when, so the quest can go on from there.
+  function quotaRefusal(swarmId, name, why) {
+    const text = `Waiting: ${why}. The quest keeps its place. Start the agents that need it after that, or use another provider with a reason.`;
+    withSwarmLock(appHome, swarmId, () => {
+      if (!readPosts(appHome, swarmId).some((p) => p.kind === 'rate-limit' && p.text === text)) appendPost(appHome, swarmId, { ts: now(), from: 'coordinator', to: [], text, channel: 'system', kind: 'rate-limit' });
+    });
+    return new Error(`@${name} was not started: ${why}. Wait until then, use another provider, or start it anyway: both need a reason, which is recorded as your decision.`);
+  }
+
   // An agent that could not start as planned: said on the board, and remembered, because only then may it start differently.
   function startFailed(swarmId, name, start, err) {
     const why = `${start.provider} ${start.model} ${start.effort} did not start: ${err.message}`;
@@ -1036,28 +1060,36 @@ export function createServer({
     }
     const membersBefore = structuredClone(membersData);
     // Once the plan is approved it says what each agent starts with.
-    const start = !beforeApproval(plan) && plan.agents ? startAs(plan, name, args) : null;
+    const start = !beforeApproval(plan) && plan.agents ? startAs(plan, name, args, quotaStop(plan)) : null;
     if (start) args = { ...args, provider: start.provider, model: start.model, effort: start.effort };
     const model = args.model && args.model !== 'default' ? args.model : null;
     const effort = args.effort && args.effort !== 'default' ? args.effort : null;
     const fallbackProviders = validateProviderList(args.fallback_providers, 'fallback_providers');
     let provider = String(args.provider ?? 'auto').trim() || 'auto';
     if (provider === 'auto') {
-      const providers = await detectAvailableProviders();
-      const availableProviders = ['claude', 'agy', 'codex'].filter((p) => providers[p]?.available);
+      const open = await openProviders(plan);
       const coordPref = membersData.coordinator?.provider;
       let resolved = '';
-      if (coordPref && providers[coordPref]?.available) resolved = coordPref;
-      else if (Array.isArray(fallbackProviders)) resolved = fallbackProviders.find((p) => providers[p]?.available) ?? '';
-      else if (Array.isArray(plan.failover)) resolved = plan.failover.find((p) => providers[p]?.available) ?? '';
-      if (!resolved) resolved = availableProviders[0] ?? '';
+      if (coordPref && open.includes(coordPref)) resolved = coordPref;
+      else if (Array.isArray(fallbackProviders)) resolved = fallbackProviders.find((p) => open.includes(p)) ?? '';
+      else if (Array.isArray(plan.failover)) resolved = plan.failover.find((p) => open.includes(p)) ?? '';
+      if (!resolved) resolved = open[0] ?? '';
       if (!resolved) {
-        throw new Error('No installed provider found (probed claude, agy, codex). Pass provider explicitly or check CLI install.');
+        const full = ['claude', 'agy', 'codex'].map((p) => quotaStop(plan)(p, null)?.text).filter(Boolean);
+        throw new Error(`No installed provider found${full.length ? ' with quota left' : ''} (probed claude, agy, codex). ${full.length ? `Now ${full.join('; ')}.` : 'Pass provider explicitly or check CLI install.'}`);
       }
       provider = resolved;
     } else if (!VALID_PROVIDERS.has(provider)) {
       throw new Error(`Unsupported provider "${provider}": expected auto, claude, agy, or codex`);
     }
+    const stop = quotaStop(plan)(provider, model);
+    let decision = start?.decision ?? null;
+    if (stop) {
+      const reason = String(args.reason ?? '').trim();
+      if (!reason) throw quotaRefusal(swarmId, name, stop.text);
+      decision = { what: `Started @${name} on ${provider} although its quota shows as used up`, why: reason, ...decision, evidence: [decision?.evidence, stop.text].filter(Boolean).join('; ') };
+    }
+    if (decision) requireCoordinator(swarmId, 'Starting an agent in another way than the approved plan says', 'ask @coordinator on the board instead.');
     const workspace = args.workspace || 'worktree';
     if (!VALID_WORKSPACES.has(workspace)) {
       throw new Error(`Invalid workspace "${workspace}": expected worktree, split, reviewer, or inherit`);
@@ -1213,7 +1245,7 @@ export function createServer({
       throw err;
     }
 
-    if (start?.decision) postDecision(swarmId, { kind: 'made', ...start.decision, undo: `swarm_kill ${name}` });
+    if (decision) postDecision(swarmId, { kind: 'made', ...decision, undo: `swarm_kill ${name}` });
     const logPath = path.join(paths.logsDir, `${name}.log`);
     const briefEnvelope = buildWorkerBrief({
       swarmId,
@@ -1357,7 +1389,7 @@ export function createServer({
     const from = stripAt(args.from).toLowerCase();
     if (RESERVED_SENDERS.has(from)) throw new Error(`from "${from}" is reserved: the person posts from the Quest panel and the Council only on approval, never through swarm_post.`);
     const kind = String(args.kind ?? '').trim().toLowerCase(); // " Report" is the kind "report": check and store one spelling
-    if (RESERVED_KINDS.has(kind)) throw new Error(`kind "${kind}" is reserved for the Council's approval, swarm_report and swarm_decide.`);
+    if (RESERVED_KINDS.has(kind)) throw new Error(`kind "${kind}" is reserved for the Council's approval, swarm_report, swarm_decide and swarm_switch.`);
     return runSwarmPost({ ...args, kind: kind || undefined });
   }
 
@@ -1800,8 +1832,7 @@ export function createServer({
           }
         }
       }
-      const providers = await detectAvailableProviders();
-      const availableProviders = ['claude', 'agy', 'codex'].filter((p) => providers[p]?.available);
+      const availableProviders = await openProviders(plan);
       const modelInfo = {};
       const landings = {};
       await Promise.all(Object.entries(membersData.members ?? {}).map(async ([name, m]) => {
@@ -1871,6 +1902,8 @@ export function createServer({
       throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`);
     }
 
+    if (plan.agents) requireCoordinator(swarmId, 'swarm_switch', 'ask @coordinator on the board instead.');
+
     const membersBefore = structuredClone(membersData);
     const unfiltered = resolveSwitchTargets(membersData.members, targetArg, null);
     if (targetArg !== 'all' && unfiltered.length === 0) {
@@ -1890,8 +1923,7 @@ export function createServer({
     let availableProviders = null;
     const ensureAvailable = async () => {
       if (availableProviders) return availableProviders;
-      const providers = await detectAvailableProviders();
-      availableProviders = ['claude', 'agy', 'codex'].filter((p) => providers[p]?.available);
+      availableProviders = await openProviders(plan);
       return availableProviders;
     };
 
@@ -1918,6 +1950,7 @@ export function createServer({
       }
       const m = membersData.members[wName];
       const prevProvider = m.provider;
+      const prevModel = m.model;
       let targetProvider;
       if (requestedProvider && requestedProvider !== 'auto') {
         targetProvider = requestedProvider;
@@ -1998,7 +2031,8 @@ export function createServer({
 
       watchedSwarms.get(swarmId)?.rateLimitAlerted?.delete(wName);
 
-      const postText = `Switched @${wName} from ${prevProvider} to ${targetProvider} (same worktree & context preserved)${reason ? `: ${reason}` : ''}${runs !== (m.effort ?? null) ? `. It runs ${runs ?? 'an unknown effort'}, not ${m.effort} as before` : ''}`;
+      const withModel = (provider, model) => (plan.agents && model ? `${provider} ${model}` : provider);
+      const postText = `Switched @${wName} from ${withModel(prevProvider, prevModel)} to ${withModel(targetProvider, m.model)} (same worktree & context preserved)${reason ? `: ${reason}` : plan.agents ? ', no reason given' : ''}${runs !== (m.effort ?? null) ? `. It runs ${runs ?? 'an unknown effort'}, not ${m.effort} as before` : ''}`;
       const post = appendPost(appHome, swarmId, {
         ts: switchedAt,
         from: 'coordinator',

@@ -52,9 +52,9 @@ const shown = (a) => `${a.provider} ${a.model} ${a.effort}`;
 /**
  * What an agent starts with once the plan is approved: { provider, model, effort, role, planned, decision }. The plan's
  * own line counts, also for "<name>-<more>" (a second one for the same work). `decision` is what to record when the plan
- * does not say it. Throws when `args` asks for something else than the plan, or leaves out what the plan does not say.
+ * does not say it, `usedUp(provider, model)` says why a quota stops one. Throws when `args` asks for something else than the plan, or leaves out what the plan does not say.
  */
-export function startAs(plan, name, args) {
+export function startAs(plan, name, args, usedUp = () => null) {
   const planned = Object.keys(plan.agents).filter((n) => name === n || name.startsWith(`${n}-`)).sort((a, b) => b.length - a.length)[0];
   const line = planned && plan.agents[planned];
   const provider = args.provider && args.provider !== 'auto' ? args.provider : undefined;
@@ -64,7 +64,7 @@ export function startAs(plan, name, args) {
     if (isChecker(line.role) && args.workspace !== 'reviewer') throw new Error(`The approved plan has @${planned} to check the work (${line.role}), so it cannot build: use workspace: "reviewer".`);
     const wanted = { ...line, ...Object.fromEntries(Object.entries(asked).filter(([, v]) => v !== undefined)) };
     if (shown(wanted) === shown(line)) return { ...line, planned };
-    const failed = plan.agentFailures?.[planned];
+    const failed = plan.agentFailures?.[planned] ?? usedUp(line.provider, line.model)?.text;
     if (!failed) throw new Error(`The approved plan starts @${planned} with ${shown(line)}. Leave provider, model and effort out, or give exactly those.`);
     if (!reason) throw new Error(`@${planned} could not start with ${shown(line)} (${failed}). To use ${shown(wanted)} instead, say why in reason: it is recorded as your decision.`);
     return { ...wanted, planned, decision: { what: `Started @${name} with ${shown(wanted)}, not ${shown(line)} as planned`, why: reason, evidence: failed } };
