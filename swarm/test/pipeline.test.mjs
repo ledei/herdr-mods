@@ -139,6 +139,80 @@ test('rules: a plan file with Windows line endings goes from propose to report, 
   }
 });
 
+/** plan.json as a session from before these rules saves it: without the fields it does not know, or with older ones. */
+const saveAsBefore = (s, change) => {
+  const file = path.join(s.appHome, 'data', 'herdr-swarm', s.id, 'plan.json');
+  const plan = JSON.parse(fs.readFileSync(file, 'utf8'));
+  change(plan);
+  fs.writeFileSync(file, JSON.stringify(plan));
+  return () => JSON.parse(fs.readFileSync(file, 'utf8'));
+};
+const FROZEN = ['rules', 'finishLine', 'size', 'agents', 'building'];
+
+test('approved values: an older session that saves the plan without them loses nothing, and the panel and the report say that it did', async () => {
+  const s = await setup().approve();
+  const approved = s.plan();
+  assert.equal(approved.putBack, undefined);
+  const onDisk = saveAsBefore(s, (p) => { for (const f of FROZEN) delete p[f]; p.updatedAt = 7; });
+  for (const f of FROZEN) assert.deepEqual(s.plan()[f], approved[f], f);
+  assert.deepEqual(onDisk().agents, approved.agents, 'also on disk, for whoever reads the file itself');
+  assert.equal(s.plan().updatedAt, 7, 'the rest of what it saved stays');
+  const selected = JSON.parse(JSON.stringify((await s.srv.runStudioSnapshot({ swarm_id: s.id })).selected));
+  assert.match(selected.plan.putBack.text, /older session.*finish line.*models/);
+  assert.deepEqual(selected.plan.putBack.fields, FROZEN);
+
+  saveAsBefore(s, (p) => { p.agents = [{ ...p.agents[0], model: 'haiku' }]; p.finishLine = { text: '- `true`' }; delete p.putBack; });
+  assert.deepEqual(s.plan().agents, approved.agents, 'what was approved wins over what plan.json says now');
+  assert.match(s.plan().finishLine.text, /0 failures/);
+  assert.deepEqual(s.plan().putBack.fields, FROZEN);
+  s.write(PLAN.replace(DONE, OTHER));
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /finish line/);
+  s.write(PLAN);
+  await s.prove();
+  await s.call('swarm_report', { text: 'x' });
+  assert.match(s.posts().at(-1).text, /older session/);
+});
+
+test('approved values: a change made by these rules is the approved one from then on, and before approval only the rules and the small job are kept', async () => {
+  const s = await setup().start({ small_job: true });
+  saveAsBefore(s, (p) => { delete p.rules; delete p.smallJob; });
+  assert.deepEqual([s.plan().rules, s.plan().smallJob], [1, true]);
+  await s.replan({ small_job: false });
+  saveAsBefore(s, (p) => { delete p.smallJob; });
+  assert.equal(s.plan().smallJob, false);
+  s.edit((p) => { p.stage = 'council'; p.finishLine = { text: '- `half an approval`' }; p.approvedFields = ['finishLine']; });
+  saveAsBefore(s, (p) => { delete p.finishLine; });
+  assert.equal(s.plan().finishLine, undefined, 'an approval that was stopped half way can be made again');
+  const u = await setup().approve();
+  u.edit((p) => { p.fromLater = { sha: 'a' }; p.approvedFields.push('fromLater'); });
+  saveAsBefore(u, (p) => { delete p.fromLater; delete p.approvedFields; });
+  assert.deepEqual(u.plan().fromLater, { sha: 'a' }, 'any field that is approved with the plan is kept');
+
+  const t = await setup().approve();
+  t.edit((p) => { p.finishLine = { text: '- `new`', changedBy: 9 }; });
+  assert.equal(t.plan().putBack, undefined);
+  saveAsBefore(t, (p) => { p.finishLine = { text: 'old' }; });
+  assert.equal(t.plan().finishLine.text, '- `new`');
+});
+
+test('approved values: a quest from before the rules gets no such file, and a file that is broken changes nothing', async () => {
+  const s = await setup().start();
+  const file = path.join(s.appHome, 'data', 'herdr-swarm', s.id, 'approved.json');
+  assert.ok(fs.existsSync(file));
+  s.edit((p) => { delete p.rules; });
+  assert.equal(s.plan().rules, undefined);
+  assert.ok(!fs.existsSync(file));
+  const t = await setup().approve();
+  const broken = path.join(t.appHome, 'data', 'herdr-swarm', t.id, 'approved.json');
+  for (const text of ['{"rules":1,', '[]', 'null', '7']) {
+    const before = t.plan();
+    fs.writeFileSync(broken, text);
+    assert.deepEqual(t.plan(), before, text);
+  }
+  t.edit((p) => { p.updatedAt = 8; });
+  assert.equal(JSON.parse(fs.readFileSync(broken, 'utf8')).size, 'medium', 'the next change writes it anew');
+});
+
 // ---- Decisions ----
 
 const MADE = { kind: 'made', what: 'One queue, not two', why: 'two can overtake each other', evidence: 'src/core/queue.mjs:40', undo: 'git revert abc1234' };
@@ -999,6 +1073,14 @@ test('lock: the finish line a report shows is the one the quest ends with', asyn
   const { ends, err } = await between(s, 'board.jsonl', `await call('swarm_report', { text: 'x' });`, answer);
   assert.deepEqual(ends, [0, 1], err);
   assert.ok(s.posts().find((p) => p.kind === 'report').text.includes(s.plan().finishLine.text));
+});
+
+test('lock: whoever reads the plan while a new finish line is being saved does not take it for the work of an older session', async () => {
+  const s = await setup().approve();
+  const change = `store.updatePlan(appHome, id, (p) => { p.finishLine = { text: 'new' }; });`;
+  const { ends, err } = await between(s, 'plan.json', change, `if (store.readPlan(appHome, id).finishLine.text !== 'new') process.exit(3);`);
+  assert.deepEqual(ends, [0, 0], err);
+  assert.equal(s.plan().putBack, undefined);
 });
 
 test('lock: two agents refused for the same quota at once give one post', async () => {

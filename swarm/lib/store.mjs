@@ -3,6 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { approvedPart, putBack } from './approved.mjs';
 import { designsBriefLines } from './designs.mjs';
 
 export const SWARM_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -115,6 +116,7 @@ export function swarmPaths(appHome, swarmId) {
   return {
     dir,
     plan: path.join(dir, 'plan.json'),
+    approved: path.join(dir, 'approved.json'),
     members: path.join(dir, 'members.json'),
     board: path.join(dir, 'board.jsonl'),
     logsDir: path.join(dir, 'logs'),
@@ -234,14 +236,39 @@ function changed(appHome, swarmId) {
   held.get(path.join(swarmBaseDir(appHome), '.locks', swarmId)).changed = true;
 }
 
+/** approved.json, null when there is none or it cannot be read: the next change of the plan writes it anew. */
+function readApproved(file) {
+  try { return readJson(file, null); } catch { return null; }
+}
+
+/** The plan as it is on disk. What was approved and an older session lost is put back first, on disk too. */
 export function readPlan(appHome, swarmId) {
-  return readJson(swarmPaths(appHome, swarmId).plan, null);
+  const p = swarmPaths(appHome, swarmId);
+  const look = () => {
+    const plan = readJson(p.plan, null);
+    return { plan, whole: plan && putBack(plan, readApproved(p.approved), fs.statSync(p.plan, { throwIfNoEntry: false })?.mtimeMs ?? null) };
+  };
+  const { plan, whole } = look();
+  if (!whole) return plan;
+  // Looked at again under the lock: a change writes two files, and this may have been read between them.
+  try {
+    return withSwarmLock(appHome, swarmId, () => {
+      const again = look();
+      if (again.whole) writePlan(appHome, swarmId, again.whole);
+      return again.whole ?? again.plan;
+    });
+  } catch { return whole; }
 }
 
 /** Replaces the whole file: for a new quest only. Change an existing plan with updatePlan. */
 export function writePlan(appHome, swarmId, plan) {
   withSwarmLock(appHome, swarmId, () => {
-    writeJson(swarmPaths(appHome, swarmId).plan, plan);
+    const p = swarmPaths(appHome, swarmId);
+    const approved = approvedPart(plan);
+    // Before plan.json: stopped between the two, the next read finishes the change.
+    if (!approved) fs.rmSync(p.approved, { force: true });
+    else if (JSON.stringify(readApproved(p.approved)) !== JSON.stringify(approved)) writeJson(p.approved, approved);
+    writeJson(p.plan, plan);
     changed(appHome, swarmId);
   });
 }
