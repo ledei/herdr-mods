@@ -286,6 +286,13 @@ test("a change shortly before Herdr's drawing: it waits, as the drawn address ba
   }
 });
 
+test("a time of change in the future (a clock that was set back) counts as just changed", async () => {
+  const s = home({ at: { changed: Date.now() + 3600000 } }); await shared(s); const t = Date.now();
+  assert.deepEqual(ok(await s.shot()).missing, []);
+  const waited = fs.statSync(path.join(s.h, "shots")).birthtimeMs - t;
+  assert.ok(waited >= 1000 && waited < 5000, `${waited} ms`);
+});
+
 test("the Quest panel with rows of others' Browser tabs: its body is covered, as a row has the tab's title", async () => {
   const s = home({ at: { panel: "swarm", tab: "swarm", titled: [], rows: ["browser:1"] } });
   const r = ok(await s.shot());

@@ -85,6 +85,17 @@ test("the time of the last change: a tab, a panel or the shown state that change
   }
 });
 
+test("the time of the last change always moves on, also within a millisecond or when the clock was set back", async () => {
+  await answer();
+  const real = Date.now, e = last.mem.tabs.s1, body = host.layout.children[1].children[0], fixed = last.placeChanged - 60000;
+  try {
+    Date.now = () => fixed;
+    const seen = [last.placeChanged];
+    for (const p of ["prs", "browser", "prs"]) { body.active = p; last.notePlace(); seen.push(last.placeChanged); }
+    assert.ok(e && seen.every((x, i) => !i || x > seen[i - 1]), seen.join());
+  } finally { Date.now = real; }
+});
+
 test("rows: the Browser tabs the Quest panel's Tabs view can name, in use, earlier, or an agent's own", async () => {
   await answer();
   last.owners = { ...emptyOwners(), tabs: { "browser:2": { kind: "browser", label: "x" }, simulator: { kind: "simulator" } }, earlier: [{ tab: "browser:3", kind: "browser", label: "y" }] };

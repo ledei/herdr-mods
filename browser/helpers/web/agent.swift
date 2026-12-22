@@ -563,7 +563,7 @@ func pagePlace(_ t: Tab) -> [String: Any]? {
 var shownChanged = ms(Date()), shownKey = ""
 func noteShown() {
   let key = [shownGroup, current?.id ?? "", current?.web.url?.absoluteString ?? "", current?.committedURL?.absoluteString ?? "", current.map(userVisible) == true ? "1" : ""].joined(separator: "\n")
-  if key != shownKey { shownKey = key; shownChanged = ms(Date()) }
+  if key != shownKey { shownKey = key; shownChanged = max(ms(Date()), shownChanged + 1) }
 }
 
 var viewing = 0 // in flight: a closing panel waits for them too

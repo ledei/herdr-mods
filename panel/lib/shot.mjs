@@ -159,7 +159,8 @@ async function take(appHome, { window, terminal, env, left, work, last }) {
   const look = async () => (may.ok ? helper?.(appHome, at, terminal, left(6000)) : { why: may.reason });
   const before = await look();
   // `changed`, from both: when the panel last showed something else. So a switch away and back is seen (they are compared
-  // below), and right after one Herdr may still draw the other tab's title and address: wait that out.
+  // below), and right after one Herdr may still draw the other tab's title and address: wait that out. A time in the future
+  // (the clock was set back) counts as just now.
   const calm = Math.max(at.changed, before?.place?.changed ?? 0) + SETTLE - Date.now();
   if (calm > 0) await sleep(left(Math.min(calm, SETTLE)));
   const base = path.join(work, "base.png");

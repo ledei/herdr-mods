@@ -121,7 +121,7 @@ export default class PanelHeader extends View {
       rows: [...Object.keys(this.owners?.tabs ?? {}), ...(this.owners?.earlier ?? []).map((e) => e.tab), ...agents.map((a) => a.tabId)].filter(isBrowser),
     };
     const key = JSON.stringify([s.space, s.session, now]);
-    if (key !== this.placeKey) { this.placeKey = key; this.placeChanged = Date.now(); }
+    if (key !== this.placeKey) { this.placeKey = key; this.placeChanged = Math.max(Date.now(), (this.placeChanged ?? 0) + 1); }
     return now;
   }
 
