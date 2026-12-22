@@ -275,7 +275,7 @@ test("stages place the coordinator and researchers: Keep desk while researching,
   assert.equal(cardOf(c, "coordinator"), "council");
   assert.equal(cardOf(c, "read1"), "council");
   assert.equal(cardOf(c, "read2"), "council");
-  assert.equal(cardOf(c, "ver"), "lab:ver", "verifiers stay in their lab");
+  assert.equal(cardOf(c, "ver"), "council", "a verifier that helps plan sits with the others");
   assert.equal(cardOf(c, "smith"), "smith-1:smith");
   assert.equal(c.planReady, true);
   assert.equal(c.placements.get("coordinator").ring, true, "the ring marks who waits on the person");
@@ -287,6 +287,24 @@ test("stages place the coordinator and researchers: Keep desk while researching,
   assert.equal(cardOf(f, "coordinator"), "keep");
   assert.equal(cardOf(f, "read1"), "study-reader:read1", "researchers go back to their studies after approval");
   assert.ok(memo.built.includes("council"), "a built card stays");
+});
+
+test("a researcher that has reported stays at the Council table until the plan is approved, then rests at the Hearth", () => {
+  const nodes = nodesOf({ map: { role: "researcher", workspace: "reviewer" }, risk: { role: "verifier", workspace: "reviewer" }, left: { role: "researcher", workspace: "reviewer" } })
+    .map((n) => (n.isCoordinator ? n : { ...n, status: "done", gone: n.name === "left" }));
+  const memo = newHallMemo("a");
+  const cards = (opts) => { const r = assignRooms(nodes, memo, opts); return ["coordinator", "map", "risk", "left"].map((n) => r.placements.get(n).card); };
+  assert.deepEqual(cards({ stage: "council" }), ["council", "council", "council", "hearth"], "discussing; a closed chat does not sit at the table");
+  assert.deepEqual(cards({ stage: "council", awaitingApproval: true }), ["council", "council", "council", "hearth"]);
+  assert.deepEqual(cards({ stage: "forge" }), ["keep", "hearth", "hearth", "hearth"]);
+});
+
+test("a full Council sends reported researchers to the Hearth, not to an empty study", () => {
+  const many = nodesOf(Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`r${i}`, { role: "researcher", workspace: "reviewer" }])))
+    .map((n) => (n.isCoordinator ? n : { ...n, status: "done" }));
+  const cards = [...assignRooms(many, newHallMemo("a"), { stage: "council" }).placements.values()].map((p) => p.card);
+  assert.equal(cards.filter((c) => c === "council").length, 6);
+  assert.equal(cards.filter((c) => c === "hearth").length, 3);
 });
 
 test("more researchers than Council seats keep their study", () => {

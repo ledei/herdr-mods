@@ -10,7 +10,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { addDesign, readDesigns, removeDesign } from '../lib/designs.mjs';
-import { beforeApproval, checkPlanFile, parseSteps, stageOf, stepFor, stepName } from '../lib/gate.mjs';
+import { COUNCIL_POSTS, beforeApproval, checkPlanFile, councilRound, parseSteps, stageOf, stepFor, stepName } from '../lib/gate.mjs';
 import {
   DEFAULT_FAILOVER_ORDER,
   VALID_PROVIDERS,
@@ -816,6 +816,9 @@ export function createServer({
     }
   }
 
+  // Back to drafting, keeping the Council round: a changed plan file does not undo the discussion behind it.
+  const draftingCouncil = (plan) => ({ state: 'drafting', ...(plan.council?.round ? { round: plan.council.round } : {}) });
+
   // A new plan starts in the Summons (gate on) or straight in the forge (approval: false); an old plan keeps what it has.
   // approval: false is accepted only on a brand-new plan: once a quest was gated it stays gated (a re-plan resets the
   // Council to drafting, so "before the proposal" cannot be told apart from "after"). A new plan_file at the Council goes back to drafting.
@@ -825,7 +828,10 @@ export function createServer({
     if (approval === false && existing.approval !== false && (existing.council || existing.stage)) {
       throw new Error(`approval cannot be switched off on a quest that started gated (stage ${existing.stage ?? 'unknown'}): only the person's approval in the Quest panel moves it on.`);
     }
-    if (replanned && existing.stage === 'council') return { stage: readers ? 'archive' : 'summons', council: { state: 'drafting' } };
+    // While the Council still discusses (drafting) a new plan_file is just the draft: everyone stays at the table.
+    if (replanned && existing.stage === 'council' && existing.council?.state !== 'drafting') {
+      return { stage: readers ? 'archive' : 'summons', council: draftingCouncil(existing) };
+    }
     return { ...(existing.stage ? { stage: existing.stage } : {}), ...(existing.council ? { council: existing.council } : {}), ...(off ? { approval: false } : {}) };
   }
 
@@ -1282,6 +1288,11 @@ export function createServer({
       const everyone = Object.keys(membersData.members ?? {}).filter((k) => membersData.members[k]?.status !== 'killed');
       mentions = ['coordinator', ...(mentions.length ? named : everyone)];
     }
+    // A Council round is bounded: agents wake each other, so without a cap two of them could talk all night.
+    const seated = !person && beforeApproval(plan) && plan.council?.round?.members.includes(from) ? plan.council.round.members : [];
+    if (mentions.some((n) => n !== from && seated.includes(n)) && councilRound(plan, membersData.members, readPosts(appHome, swarmId)).sentToTeam(from) >= COUNCIL_POSTS) {
+      throw new Error(`You have used your ${COUNCIL_POSTS} Council posts to teammates. Sign off now: swarm_post with kind="done" and to=["coordinator"], saying what is agreed, what is still disputed and the steps you recommend.`);
+    }
     // The person writing at the Keep sends the quest back to the Forge; their approval stays.
     if (person && stageOf(plan) === 'keep') {
       plan.stage = 'forge';
@@ -1359,6 +1370,78 @@ export function createServer({
     return { id, plan };
   }
 
+  const names = (list) => list.map((n) => `@${n}`).join(', ');
+
+  // What still keeps the researchers' discussion from being finished, for swarm_propose.
+  function councilFailures(id, plan) {
+    const c = councilRound(plan, readMembers(appHome, id)?.members, readPosts(appHome, id));
+    if (!c.needed) return [];
+    const cli = `(not loaded? run: ~/.config/herdr-app/bin/herdr-swarm call swarm_council '{"swarm_id":"${id}"}')`;
+    if (!c.met) return [`The researchers (${names(c.seats)}) have not discussed their findings with each other: call swarm_council ${cli}, wait for their sign-offs, then settle the plan. Pass without: ["name"] for one that cannot take part.`];
+    const drop = 'or leave out one that cannot answer with swarm_council without: ["name"]';
+    return [
+      ...(c.silent.length ? [`Council: ${names(c.silent)} has not answered a teammate yet. Wait for it, ${drop}.`] : []),
+      ...(c.unsigned.length ? [`Council: ${names(c.unsigned)} has not signed off (latest post kind "done"). Wait for it, ${drop}.`] : []),
+    ];
+  }
+
+  // Opens the Council: every live researcher sits down with the others' findings and discusses them, before the plan is
+  // proposed. Called again during a round it only says who is missing (or drops `without`); a finished round starts over
+  // only with a new `topic`.
+  async function runSwarmCouncil(args) {
+    const { id, plan } = loadGatePlan(args.swarm_id);
+    if (!isCoordinatorProcess(id)) throw new Error('swarm_council is for the coordinator only: post to your teammates on the board instead.');
+    if (plan.approval === false || !beforeApproval(plan)) throw new Error(`The Council meets before the person approves the plan; this quest is at ${stageOf(plan)}.`);
+    const { members } = readMembers(appHome, id);
+    const posts = readPosts(appHome, id);
+    const topic = String(args.topic ?? '').trim();
+    const dropped = (Array.isArray(args.without) ? args.without : []).map((n) => stripAt(n).toLowerCase());
+    const before = councilRound(plan, members, posts);
+    const unknown = dropped.filter((n) => !before.live.includes(n));
+    if (unknown.length) throw new Error(`without names ${names(unknown)}, who is not an active member of this quest.`);
+
+    const old = plan.council?.round;
+    const lastSeq = posts.at(-1)?.seq ?? 0;
+    const without = { ...old?.without, ...Object.fromEntries(dropped.map((n) => [n, lastSeq])) };
+    const seats = before.seats.filter((n) => !dropped.includes(n));
+    const save = (patch) => {
+      Object.assign(plan, patch, { updatedAt: now() });
+      writePlan(appHome, id, plan);
+      questLog.log('council', { swarmId: id, round: plan.council.round, topic });
+    };
+    if (seats.length < 2) {
+      if (dropped.length) save({ council: { ...plan.council, round: { seq: lastSeq, members: seats, without } } });
+      return { swarmId: id, needed: false, stage: stageOf(plan), members: seats, next: 'Fewer than two researchers, so nobody to discuss with: write the plan and call swarm_propose.' };
+    }
+
+    if (old && councilRound(plan, Object.fromEntries(seats.map((n) => [n, members[n]])), posts).met) {
+      if (dropped.length) save({ council: { ...plan.council, round: { ...old, without } } });
+      const cur = councilRound(plan, members, posts);
+      const waitingFor = [...new Set([...cur.silent, ...cur.unsigned])];
+      if (waitingFor.length || !topic) {
+        return { swarmId: id, needed: true, stage: stageOf(plan), members: seats, waitingFor, next: waitingFor.length ? 'Wait: end your turn, their sign-offs wake you.' : 'Everyone has signed off: settle what is still disputed, write the plan and call swarm_propose.' };
+      }
+    }
+
+    const unreported = before.unreported.filter((n) => seats.includes(n));
+    if (unreported.length) throw new Error(`${names(unreported)} has not reported yet. Wait for the findings, or pass without: ["name"] for one that cannot take part.`);
+    if (stageOf(plan) !== 'council' || plan.council?.state !== 'drafting') questLog.stage(id, { from: stageOf(plan), to: 'council', council: 'drafting', by: 'swarm_council' });
+    save({ stage: 'council', council: { state: 'drafting', round: { seq: lastSeq, members: seats, without } } });
+
+    const findings = posts.filter((p) => seats.includes(p.from)).map((p) => p.seq);
+    const text = [
+      `The Council meets: ${names(seats)}. Discuss your findings with each other, so the plan rests on what you agree on.`,
+      ...(topic ? [`To settle: ${topic}`] : []),
+      `1. Read the others' findings: swarm_read(swarm_id="${id}", seqs=[${findings.join(', ')}], reader="<you>").`,
+      '2. Post to the teammates concerned by name (to=["name"], not the coordinator): what you dispute and the evidence (file and line), what their finding changes in yours, what is missing, and which steps and order you would plan. If you agree, say what you checked.',
+      '3. When a teammate challenges you, check it and answer them. Change your mind only for evidence.',
+      `4. Sign off with kind="done" to ["coordinator"]: what you agree on, what is still disputed, and the steps you recommend. If someone asks you more after that, answer and sign off again.`,
+      `Read only. At most ${COUNCIL_POSTS} posts to teammates each.`,
+    ].join('\n');
+    const posted = await runSwarmPost({ swarm_id: id, from: 'council', to: seats, text });
+    return { swarmId: id, needed: true, stage: 'council', members: seats, waitingFor: seats, delivered: posted.delivered, skipped: posted.skipped, next: 'End your turn: their sign-offs wake you. Then settle what is still disputed, write the plan and call swarm_propose.' };
+  }
+
   // The coordinator proposes the plan: the plan check runs, then the Council waits for the person.
   function runSwarmPropose(args) {
     const { id, plan } = loadGatePlan(args.swarm_id);
@@ -1372,12 +1455,12 @@ export function createServer({
       try { text = fs.readFileSync(plan.planFile, 'utf8'); } catch { failures.push(`plan_file ${plan.planFile} cannot be read`); }
     }
     const check = text ? checkPlanFile(text, { cwd: plan.cwd, platform }) : { failures: [], warnings: [] };
-    failures.push(...check.failures);
+    failures.push(...check.failures, ...councilFailures(id, plan));
     questLog.propose(id, { ok: !failures.length, failures, warnings: check.warnings, planFile: plan.planFile });
     if (failures.length) return { swarmId: id, ok: false, failures, warnings: check.warnings, stage: stageOf(plan) };
     questLog.stage(id, { from: stageOf(plan), to: 'council', council: 'awaiting_approval', by: 'swarm_propose' });
     plan.stage = 'council';
-    plan.council = { state: 'awaiting_approval', proposedAt: now(), planSha: sha256(text) };
+    plan.council = { ...draftingCouncil(plan), state: 'awaiting_approval', proposedAt: now(), planSha: sha256(text) };
     plan.updatedAt = now();
     writePlan(appHome, id, plan);
     return { swarmId: id, ok: true, stage: 'council', warnings: check.warnings, next: 'Stop and wait at the Council: the person approves in the Quest panel. Do not spawn writers.' };
@@ -1397,7 +1480,7 @@ export function createServer({
       const readers = Object.keys(readMembers(appHome, id)?.members ?? {}).length > 0;
       questLog.stage(id, { from: 'council', to: readers ? 'archive' : 'summons', council: 'drafting', by: 'swarm_approve', reason: 'plan changed' });
       plan.stage = readers ? 'archive' : 'summons';
-      plan.council = { state: 'drafting' };
+      plan.council = draftingCouncil(plan);
       plan.updatedAt = now();
       writePlan(appHome, id, plan);
       await runSwarmPost({ swarm_id: id, from: 'council', to: ['coordinator'], channel: 'system', kind: 'system', text: '@coordinator The person pressed Approve, but the plan file changed since swarm_propose: the Council is back to drafting. Check the plan and call swarm_propose again, then wait.' });
@@ -1888,8 +1971,19 @@ export function createServer({
       run: (args) => runSwarmPlan(args),
     },
     {
+      name: 'swarm_council',
+      desc: 'Coordinator only, before approval, once the researchers have reported: opens the Council. Every researcher gets the others\' findings and discusses them with its teammates by name, then signs off to you; swarm_propose refuses until they have. End your turn after calling it. Called again during the round it wakes nobody and says who is missing. Fewer than two researchers need no Council.',
+      props: {
+        swarm_id: { type: 'string', description: 'Target swarm id.' },
+        topic: { type: 'string', description: 'Optional: the conflicts or open questions between the findings to settle. After a finished round, a topic opens another one.' },
+        without: { type: 'array', items: { type: 'string' }, description: 'Optional: names of researchers that cannot take part (stopped, out of quota).' },
+      },
+      required: ['swarm_id'],
+      run: (args) => runSwarmCouncil(args),
+    },
+    {
       name: 'swarm_propose',
-      desc: 'Put the finished plan on the Council table. Runs the plan check (a real plan_file; every step has an owner, owns and a done check; steps that own the same path are ordered with after). On success the quest moves to the Council and waits for the person to approve: stop and wait, spawn no writers. Failures come back as a list; nothing changes.',
+      desc: 'Put the finished plan on the Council table. With two or more researchers, their swarm_council discussion must be finished first. Runs the plan check (a real plan_file; every step has an owner, owns and a done check; steps that own the same path are ordered with after). On success the quest moves to the Council and waits for the person to approve: stop and wait, spawn no writers. Failures come back as a list; nothing changes.',
       props: { swarm_id: { type: 'string', description: 'Target swarm id.' } },
       required: ['swarm_id'],
       run: (args) => runSwarmPropose(args),

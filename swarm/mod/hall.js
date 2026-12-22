@@ -186,9 +186,11 @@ export function assignRooms(nodes, memo, opts = {}) {
   const fallback = new Map();
   for (const n of list) {
     let home = homeRoom(n);
-    // The Council plans in the open: the coordinator and every researcher gather at its table until the plan is approved.
-    if (stage === "council" && (n.isCoordinator || home === "archive")) { fallback.set(n.name, home); home = "council"; }
-    if (n.status === "done") groups.hearth.push(n);
+    // The Council plans in the open: the coordinator and every read-only agent gather at its table until the plan is
+    // approved, also those that have posted "done" (a report or a sign-off). One whose chat is closed does not.
+    const meets = stage === "council" && !n.gone && (n.isCoordinator || home === "archive" || n.workspace === "reviewer");
+    if (meets) { fallback.set(n.name, n.status === "done" ? "hearth" : home); home = "council"; }
+    if (n.status === "done" && !meets) groups.hearth.push(n);
     else if (n.status === "rate_limited" && !n.isCoordinator) { groups.pods.push(n); fallback.set(n.name, home); }
     else if (n.status === "blocked" && !n.isCoordinator) { groups.council.push(n); fallback.set(n.name, home); }
     else groups[home].push(n);
@@ -246,12 +248,12 @@ export function assignRooms(nodes, memo, opts = {}) {
   };
 
   const lost = (n) => overflow.push(n.name);
-  fill("keep", groups.keep, lost);
-  fill("hearth", groups.hearth, lost);
   // Blocked on the person's decision, or gathered to plan: the Council holds six; the rest keep their own room.
   const councilless = [];
   fill("council", groups.council, (n) => councilless.push(n));
   for (const n of councilless) groups[fallback.get(n.name) || "forge"].push(n);
+  fill("keep", groups.keep, lost);
+  fill("hearth", groups.hearth, lost);
   for (const n of groups.pods) own(n, "pods");
   for (const n of groups.archive) own(n, "archive");
   for (const n of groups.watch) own(n, "watch");

@@ -129,6 +129,13 @@ test('a researcher in council sends the quest back to archive, then propose agai
   await h.reviewer(swarmId, 'rd2');
   assert.equal(h.plan(swarmId).stage, 'archive');
   assert.equal(h.plan(swarmId).council.state, 'drafting');
+  // Two researchers now, so they discuss their findings before the next proposal.
+  const post = (from, to, kind) => h.srv.callTool('swarm_post', { swarm_id: swarmId, from, to: [to], text: 'finding', kind });
+  for (const n of ['rd', 'rd2']) await post(n, 'coordinator', 'done');
+  await h.srv.callTool('swarm_council', { swarm_id: swarmId });
+  await post('rd', 'rd2', 'message');
+  await post('rd2', 'rd', 'message');
+  for (const n of ['rd', 'rd2']) await post(n, 'coordinator', 'done');
   assert.equal((await h.srv.callTool('swarm_propose', { swarm_id: swarmId })).ok, true);
   assert.equal(h.plan(swarmId).council.state, 'awaiting_approval');
 });

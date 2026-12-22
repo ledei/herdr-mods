@@ -9,6 +9,37 @@ export const MAX_PARALLEL = 5;
 export const stageOf = (plan) => plan?.stage ?? 'forge';
 export const beforeApproval = (plan) => ['summons', 'archive', 'council'].includes(stageOf(plan));
 
+/** Posts one agent may send to teammates in one Council round; the sign-off to the coordinator is always allowed. */
+export const COUNCIL_POSTS = 4;
+
+/**
+ * The Council round: the read-only agents discuss their findings with each other before the plan is proposed.
+ * `plan.council.round` is { seq, members, without }: posts after `seq` belong to it, and `without` maps
+ * each agent left out to the seq it was left out at. An agent is finished when it has
+ * spoken to a teammate and its latest post is kind "done". Fewer than two seats need no round.
+ * An agent whose brief is newer than either seq was spawned after it, so it counts as new even under a name used before.
+ */
+export function councilRound(plan, members, posts) {
+  const round = plan?.council?.round ?? null;
+  const joined = (name) => posts.findLast((p) => p.channel === 'brief' && p.to?.includes(name))?.seq ?? 0;
+  const inRound = (name) => Boolean(round?.members.includes(name) && joined(name) <= round.seq);
+  const live = Object.keys(members ?? {}).filter((n) => members[n]?.status !== 'killed');
+  const seats = live.filter((n) => !(joined(n) <= round?.without?.[n]));
+  const by = (name, since) => posts.filter((p) => p.from === name && p.seq > since);
+  const toTeam = (name) => by(name, round?.seq ?? 0).filter((p) => p.to?.some((t) => t !== name && round?.members.includes(t)));
+  const met = seats.every((n) => inRound(n));
+  return {
+    live,
+    seats,
+    needed: seats.length > 1,
+    met,
+    unreported: seats.filter((n) => !by(n, joined(n)).some((p) => p.kind !== 'blocked')),
+    silent: met ? seats.filter((n) => !toTeam(n).length) : [],
+    unsigned: met ? seats.filter((n) => by(n, round.seq).at(-1)?.kind !== 'done') : [],
+    sentToTeam: (name) => toTeam(name).length,
+  };
+}
+
 const HEAD = /^#{2,4}\s+(?:step\s*)?(\d+)\s*[.):\-]?\s*(.*)$/i;
 const FIELD = /^\s*(?:[-*]\s*)?\**\s*(owner|owns|done check|done|after)\s*\**\s*:\s*\**\s*(.*?)\s*$/i;
 const clean = (s) => String(s).toLowerCase().replace(/^step\s*/, '').replace(/[`*]/g, '').trim();

@@ -7,7 +7,7 @@ description: Run a Quest: coordinate a cross-provider team (Swarm) of live click
 
 Run a multi-agent Swarm, gated by the person's approval of a plan, from **Claude Code**, **Antigravity (`agy`)**, or **Codex** where every worker runs as a real clickable chat tab in Herdr, sleeps at 0 tokens when idle, and wakes via `hc send` when `@mentioned` on the shared board.
 
-**Tool transport:** Call the `herdr-swarm` MCP tools (`swarm_models`, `swarm_plan`, `swarm_add`, `swarm_propose`, `swarm_report`, `swarm_post`, `swarm_read`, `swarm_switch`, `swarm_kill`) when loaded. If an already-running session does not have the `herdr-swarm` MCP tools loaded yet, call the exact same tools through the CLI instead with zero restart:
+**Tool transport:** Call the `herdr-swarm` MCP tools (`swarm_models`, `swarm_plan`, `swarm_add`, `swarm_council`, `swarm_propose`, `swarm_report`, `swarm_post`, `swarm_read`, `swarm_switch`, `swarm_kill`) when loaded. If an already-running session does not have the `herdr-swarm` MCP tools loaded yet, call the exact same tools through the CLI instead with zero restart:
 ```sh
 ~/.config/herdr-app/bin/herdr-swarm call <tool> '<json>'
 ```
@@ -20,7 +20,7 @@ A quest moves through rooms. The stage lives in `plan.json`; the Quest panel sho
 |---|---|---|
 | `summons` | Keep | Restate the request in one line. |
 | `archive` | Archive | Read-only researchers read and report. No writer exists. |
-| `council` | Council | Write the plan, `swarm_propose`, then **stop and wait**. |
+| `council` | Council | `swarm_council`: the researchers discuss their findings with each other. Then write the plan, `swarm_propose`, and **stop and wait**. |
 | `forge` | Forge, Watch | After approval: writers and verifiers build. You run to the report. |
 | `keep` | Keep | `swarm_report` is posted. The quest pauses for the person. |
 
@@ -38,19 +38,24 @@ The person writes loosely. Say the goal back in one line (post it, or put it in 
 
 1. Call `swarm_models` to see which providers (`claude`, `agy`, `codex`) are installed.
 2. Call `swarm_plan` with `title`, `goal_line`, `cwd`, and the plan fields. A new plan starts at `summons` and opens the Quest panel. Save the `swarmId`. Optional: `failover` (e.g. `["claude", "codex"]`) with `auto_failover: true`; `worktree_root`, `setup`, `base` (see below).
-3. Spawn one to three researchers with `swarm_add`, `workspace: "reviewer"`, role `reviewer`. Before approval `swarm_add` takes only read-only agents and refuses writers. The first researcher moves the quest to `archive`. Give each a different angle (brief template below). Then end your turn. They post findings and wake you.
+3. Spawn one to three researchers with `swarm_add`, `workspace: "reviewer"`, role `reviewer`. Before approval `swarm_add` takes only read-only agents and refuses writers. The first researcher moves the quest to `archive`. Give each a different angle (brief template below). Then end your turn. They post findings and wake you. Wait until every one has reported.
 
-### 3. Council: write the plan and propose it
+### 3. Council: discuss, write the plan, propose it
 
-1. Read the findings (`swarm_read`).
-2. Write the plan as a real `.md` file in the template below. Pass it to `swarm_plan` as `plan_file` (call `swarm_plan` again with the same swarm; the generated `plan.md` does not count). Also pass `tasks` (`{ "<worker>": "short step title" }`, under 60 characters) and `threads` (the outcomes the quest is for). Fix anything the reply lists under `warnings`.
-3. Call `swarm_propose(swarm_id)`. It runs the plan check. If it returns `ok: false`, read `failures`, fix the plan file, and propose again. Nothing changed on a failure.
-4. On `ok: true` the quest is at the Council, awaiting approval. **Stop. Wait.** Spawn no writer. Never run `swarm_approve` or `herdr-swarm approve`: only the person approves, in the Quest panel (**Approve and run** or **Approve plan** in the pill).
-5. Relay `warnings` to the person only through the plan's open decisions (for example, more than 5 independent steps). The Council asks its one round of questions there.
+1. Read the findings (`swarm_read`). Note where they contradict each other, what none of them covers, and which choices the plan hangs on.
+2. With two or more researchers, call `swarm_council(swarm_id, topic="<those conflicts and open choices>")` and end your turn. It seats everyone at the Council with each other's findings. They dispute, confirm and answer each other by name, then sign off to you with kind `done`. `swarm_propose` refuses until each has spoken to a teammate and signed off.
+   - Each sign-off wakes you. Call `swarm_council` again to see who is missing; it wakes nobody. End your turn while someone is.
+   - Leave out a researcher that has stopped or is out of quota with `without: ["name"]`.
+   - Settle what is still disputed yourself, on the evidence. A choice that is the person's goes under Open decisions. If the talk opened something new, call `swarm_council` with a new `topic` for one more round.
+   - One researcher has nobody to discuss with: question its findings yourself on the board, then go on.
+3. Write the plan from what the Council agreed, not from one report. Fill in **What the Council settled**. Write it as a real `.md` file in the template below. Pass it to `swarm_plan` as `plan_file` (call `swarm_plan` again with the same swarm; the generated `plan.md` does not count). Also pass `tasks` (`{ "<worker>": "short step title" }`, under 60 characters) and `threads` (the outcomes the quest is for). Fix anything the reply lists under `warnings`.
+4. Call `swarm_propose(swarm_id)`. It runs the plan check. If it returns `ok: false`, read `failures`, fix the plan file, and propose again. Nothing changed on a failure.
+5. On `ok: true` the quest is at the Council, awaiting approval. **Stop. Wait.** Spawn no writer. Never run `swarm_approve` or `herdr-swarm approve`: only the person approves, in the Quest panel (**Approve and run** or **Approve plan** in the pill).
+6. Relay `warnings` to the person only through the plan's open decisions (for example, more than 5 independent steps). The Council asks its one round of questions there.
 
 **Before approval, the person may answer or ask for changes** in the message box. Handle it like this:
 - If you can answer from what you know, edit the plan file and call `swarm_propose` again.
-- If it needs more reading, spawn researchers again (`workspace: "reviewer"`). That moves the quest back to `archive` and the Council to `drafting`. Read the findings, update the plan, `swarm_propose` again, and wait again.
+- If it needs more reading, spawn researchers again (`workspace: "reviewer"`). That moves the quest back to `archive` and the Council to `drafting`. Read the findings, call `swarm_council` again (a new researcher has to join the discussion), update the plan, `swarm_propose` again, and wait again.
 - Repeat until the person approves. These are the only times the quest asks the person anything.
 - Any edit to the plan file after `swarm_propose` needs a new `swarm_propose`: Approve refuses a plan that changed since it was proposed and sends it back to drafting (you are woken to propose again). Changing `plan_file` in `swarm_plan` does the same. `approval: false` is refused on any quest that started gated, proposed or not.
 
@@ -117,6 +122,10 @@ One or two sentences: what the person gets.
 ## Order
 Which steps run in parallel, which wait, and why.
 
+## What the Council settled
+- Agreed: <finding the plan rests on> (@name, @name)
+- Disputed: <the two views>. Settled as <choice>, because <evidence>.
+
 ## Risks
 - <risk>: <how a step guards against it>
 
@@ -144,6 +153,8 @@ Report in one post (@coordinator, kind done), under 300 words:
 - How to verify: the commands and checks that prove the change works.
 Cite file paths and line numbers. Say what you did not check.
 Put long output in logs/<name>.log.
+After the reports the Council meets: you get the other researchers' findings. Discuss them with
+your teammates by name, answer what they ask you, then sign off with one more kind done post.
 ```
 
 ## Worker contract
