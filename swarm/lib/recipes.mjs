@@ -3,7 +3,7 @@
 // gets nothing from here. What only a coordinator can judge is in skill/quest/recipes.md.
 import { isChecker, parseAgents } from './agents.mjs';
 import { LEVELS } from './evidence.mjs';
-import { FENCE, beforeApproval, parseSteps, section } from './gate.mjs';
+import { FENCE, beforeApproval, section } from './gate.mjs';
 import { redactSecrets } from './redact.mjs';
 
 export const RECIPES = ['build', 'bug', 'question'];
@@ -12,16 +12,19 @@ const list = (x) => (Array.isArray(x) ? x : []);
 const bare = (text) => String(text ?? '').replace(/[`*]/g, '').trim();
 /** Agents' text on one line of ours, without secrets. */
 const line = (text) => redactSecrets(String(text ?? '').slice(0, 2000)).replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').trim().slice(0, 300);
-const isNone = (text) => /^none\.?$/i.test(bare(text));
+/** A value for the tests below: without marks, quotes, brackets and the closing full stop. What is saved keeps them. */
+const plain = (text) => bare(text).replace(/["'“”‘’«»()[\]{}_]/g, '').trim().replace(/\.$/, '');
+const isNone = (text) => /^none$/i.test(plain(text));
 /** Whether a field says something: not left empty, not only the template's "<...>", not a word that says nothing. */
-const says = (text) => !/^(?:(?:none|no|yes|unknown|tbd|todo|n\/a|[-?])?\.?|(?:<[^>]*>[\s.:]*)+)$/i.test(bare(text));
+const says = (text) => !/^(?:(?:none|no|yes|unknown|tbd|todo|n\/a|[-–—?])?|(?:<[^>]*>[\s.:]*)+)$/i.test(plain(text));
 
 // ---- The plan's "## Recipe" section ----
 
 const FIELD = /^(?:[-*+]\s+)?[*`]*(kind|others depend on|fails|not reproduced|rivals)[*`]*\s*:[*`]*\s*(.*)$/i;
 const ITEM = /^(?:[-*+]|\d+[.)])\s/;
-const TITLE = /^(?:(\d+)[.):]*\s+)?(?:the\s+)?recipes?\s*(?:[:(#].*)?$/i; // nothing but the word
+const TITLE = /^(?:\d+[.):]*\s+)?(?:the\s+)?recipes?\s*(?:[:(#].*)?$/i; // nothing but the word
 const NOT_JUST_NONE = /^(?:none|nothing|nobody|no|not)\b(?!-)/i;
+const RENAME = 'or give your section another heading';
 const FAILS = 'the plan of a bug shows the command or the steps that make it fail: "- fails: <command or steps, and what goes wrong>", with longer steps indented or in a code block below it. Could it not be reproduced? Then "- not reproduced: <what was tried>"';
 const RIVALS = '"- rivals: <the choice>. Agents: <two or three names>. Judge: <name>. Why: <why it is hard to undo>. Cost: <extra quota>"';
 const NO_PLAN = 'a question has no plan to approve: post the answer with swarm_report. Does the person want it built? Call swarm_plan with recipe: "build" or "bug" first';
@@ -41,26 +44,33 @@ function readRivals(value) {
   return { rivals };
 }
 
-/** The headings that name a recipe, however they are written, without steps that are called that. */
-function recipeHeadings(text) {
-  const steps = parseSteps(text).filter((s) => s.owner);
+const BREAK = '\0';
+
+/**
+ * The sections about a recipe that hold one of our fields, and `odd`: the title of one that section() does not find as
+ * "Recipe". A project may be about recipes, so a section without our fields is ordinary text.
+ */
+function recipeSections(text) {
+  const hasField = (body) => body.split('\n').some((l) => FIELD.test(l.trim()));
+  const titles = [];
   let fence = null;
-  return text.split('\n').flatMap((raw) => {
+  // section() joins all that start with "Recipe", so each gets a line that shows where it begins.
+  const marked = text.split('\n').flatMap((raw) => {
     const mark = FENCE.exec(raw)?.[1];
     if (mark) { if (!fence) fence = mark; else if (mark === fence) fence = null; }
     const title = fence ? null : /^#{1,6}\s+(.*)$/.exec(raw.trimEnd())?.[1];
-    const named = title && TITLE.exec(title.replace(/[*_`]/g, '').trim());
-    return named && !steps.some((s) => s.id === named[1]) ? [title] : [];
-  });
+    if (title && /^recipe/i.test(title)) return [raw, BREAK];
+    if (title && TITLE.test(title.replace(/[*_`]/g, '').trim())) titles.push(title);
+    return [raw];
+  }).join('\n');
+  return { bodies: (section(marked, 'Recipe') ?? '').split(BREAK).filter(hasField), odd: titles.find((title) => hasField(section(text, title) ?? '')) };
 }
 
-/** The fields of the section as written, and what is wrong with its lines. Only indented lines and code blocks go on with a field. */
-function readFields(body) {
-  const said = {};
+/** The fields of one section as written, added to `said`, and what is wrong with its lines. Only indented lines and code blocks go on with a field. */
+function readFields(body, said) {
   const problems = [];
   let field = null;
   let fence = null;
-  let above = ''; // the line before this one
   const more = (text) => { if (field) said[field] += `\n${text}`; };
   for (const raw of body.split('\n')) {
     const text = raw.trim();
@@ -77,13 +87,12 @@ function readFields(body) {
       if (Object.hasOwn(said, field)) problems.push(`"## Recipe" has ${field} twice: keep one`);
       said[field] = value;
     } else if (text) {
-      if (ITEM.test(raw)) problems.push(`"${line(raw)}" in "## Recipe" is not readable: use kind, others depend on, fails, not reproduced or rivals, and indent the steps under fails. Every heading that starts with "Recipe" is read as this section`);
-      else if (field && above && !text.startsWith('#')) problems.push(`"${line(raw)}" in "## Recipe" comes right below ${field}: indent it if it belongs to it, or leave an empty line above it`);
+      if (ITEM.test(raw)) problems.push(`"${line(raw)}" in "## Recipe" is not readable: use kind, others depend on, fails, not reproduced or rivals, and indent the steps under fails, ${RENAME}`);
+      else if (field && !text.startsWith('#')) problems.push(`"${line(raw)}" in "## Recipe" comes after ${field} and would be lost: indent it if it belongs to ${field}, else put it above the first field`);
       field = null;
     }
-    above = text;
   }
-  return { said, problems };
+  return problems;
 }
 
 /**
@@ -91,18 +100,17 @@ function readFields(body) {
  * not speak of one. Save it at the approval: that copy is what counts afterwards.
  */
 export function readRecipe(text) {
-  const plan = String(text ?? '');
-  const headings = recipeHeadings(plan);
-  const { said, problems } = readFields(section(plan, 'Recipe') ?? '');
-  const odd = headings.find((title) => !/^recipe/i.test(title)); // section() does not find this one
-  if (odd !== undefined) return { ...NOTHING, problems: [`"## ${line(odd)}" cannot be read as the plan's recipe: write the heading as "## Recipe"`] };
-  if (!headings.length && !Object.keys(said).length) return null; // "Recipes and rival models" over ordinary text
+  const { bodies, odd } = recipeSections(String(text ?? ''));
+  if (odd !== undefined) return { ...NOTHING, problems: [`"## ${line(odd)}" cannot be read as the plan's recipe: write the heading as "## Recipe", ${RENAME}`] };
+  if (!bodies.length) return null;
+  const said = {};
+  const problems = bodies.flatMap((body) => readFields(body, said));
   const given = (key) => (says(said[key]) ? said[key].trim() : null);
   const depends = given('others depend on');
-  const unclear = depends && NOT_JUST_NONE.test(bare(depends));
+  const unclear = depends && NOT_JUST_NONE.test(plain(depends));
   const kind = bare(said.kind).toLowerCase();
   const recipe = { ...NOTHING, kind: RECIPES.includes(kind) ? kind : null, dependsOn: unclear ? null : depends, fails: given('fails'), notReproduced: given('not reproduced'), problems };
-  if (!recipe.kind) problems.push(`${kind ? `"${line(kind)}" is no recipe` : '"## Recipe" names none'}: write "- kind: " and ${RECIPES.join(', ')}`);
+  if (!recipe.kind) problems.push(`${kind ? `"${line(kind)}" is no recipe` : '"## Recipe" names none'}: write "- kind: " and ${RECIPES.join(', ')}, ${RENAME}`);
   if (unclear) problems.push(`"- others depend on: ${line(depends)}" can mean two things: write only "none", or what relies on it`);
   else if (!recipe.dependsOn && !isNone(said['others depend on'])) problems.push('"## Recipe" does not say what else relies on the work: write "- others depend on: <the format, API or command that other code uses>", or none');
   if (recipe.kind === 'bug') {
@@ -122,7 +130,7 @@ export function recipeFailures(text, { plan = {} } = {}) {
   const recipe = readRecipe(text);
   const started = plan.recipe;
   if (started === 'question' || recipe?.kind === 'question') return [NO_PLAN];
-  if (!recipe) return started ? [`this quest was started as "${started}", and the plan has no "## Recipe" section: add it with "- kind: ${started}"`] : [];
+  if (!recipe) return started ? [`this quest was started as "${started}", and the plan has no "## Recipe" section that can be read: write that heading with "- kind: ${started}" below it`] : [];
   const agents = recipe.rivals && parseAgents(text)?.agents;
   return [
     ...recipe.problems,

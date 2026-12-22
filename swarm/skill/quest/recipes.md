@@ -28,7 +28,7 @@ On a `build` or a `bug` you can add two things: a **challenge** and **rivals**.
 - **fails** or **not reproduced:** only for a bug, see below.
 - **rivals:** only when you suggest them, see below.
 
-Each field starts at the beginning of a line. Longer text goes below it, indented or in a code block. Every heading that starts with "Recipe" is read as this section, so give other text another heading.
+Each field starts at the beginning of a line. Longer text goes below it, indented or in a code block. Other text goes above the first field. A section of your own about recipes, in a cooking app for example, is fine as long as none of its lines starts with one of these field names.
 
 ## Bug
 

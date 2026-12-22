@@ -63,12 +63,26 @@ test('recipe: a heading that looks like one and cannot be read is said, never pa
   for (const heading of ['## 4. Recipe', '## 4) Recipe:', '## The recipe', '## **Recipe**', '## _Recipes_']) {
     const failures = recipeFailures(`# Title\n\n${heading}\n- kind: bug\n\n${AGENTS}`);
     assert.equal(failures.length, 1, heading);
-    assert.match(failures[0], /write the heading as "## Recipe"/, heading);
+    assert.match(failures[0], /write the heading as "## Recipe", or give your section another heading/, heading);
   }
-  assert.match(recipeFailures(`## Recipe\nWe follow the one for bugs.\n\n${AGENTS}`).join(), /names none/);
   assert.match(recipeFailures(`## Recipe\n\`\`\`\n- kind: build\n- others depend on: none\n\`\`\`\n\n${AGENTS}`).join(), /names none/);
   assert.deepEqual(recipeFailures(`## Steps\n\n### 4. Recipe\n- owner: red\n- owns: src/recipe/\n- done: it shows\n\n${AGENTS}`), [], 'a step may be called that');
   assert.deepEqual(recipeFailures(`\`\`\`md\n## 4. Recipe\n\`\`\`\n${AGENTS}`), []);
+});
+
+test('recipe: a project about recipes may use the word, over anything but our fields', () => {
+  const LIST = '- pancakes\n- soup: with salt\n\n```\nflour\n```\n\nMore of them later.\n';
+  for (const heading of ['## Recipe', '## Recipes', '## Recipe: how a dish is saved', '## 3. Recipes', '## The recipe', '## **Recipes**', '# Recipe app']) {
+    const text = `${heading}\n${LIST}`;
+    assert.equal(readRecipe(`${text}\n${AGENTS}`), null, heading);
+    assert.deepEqual(recipeFailures(`${text}\n${AGENTS}`), [], heading);
+    // Beside a real one, before it and after it.
+    for (const both of [`${text}\n${plan('- kind: build', '- others depend on: none')}`, `${plan('- kind: build', '- others depend on: none')}\n${text}`]) assert.deepEqual(recipeFailures(both, { plan: { recipe: 'build' } }), [], heading);
+    assert.match(recipeFailures(`${text}\n${AGENTS}`, { plan: { recipe: 'bug' } }).join(), /no "## Recipe" section that can be read/, heading);
+  }
+  assert.deepEqual(recipeFailures(`# Recipe app\n\n## Goal\n- export a dish\n\n${plan('- kind: build', '- others depend on: none').replace('# Title', '')}`), [], 'the title of the plan');
+  assert.match(recipeFailures(`## Recipes\n- kind: the sort of dish\n\n${AGENTS}`)[0], /or give your section another heading/);
+  assert.match(failuresOf('- kind: build', '- others depend on: none', '- rivls: a').join(), /or give your section another heading/);
 });
 
 test('recipe: only indented lines and code blocks go on with a field', () => {
@@ -77,15 +91,31 @@ test('recipe: only indented lines and code blocks go on with a field', () => {
   assert.match(failuresOf(...BUG, '- fails:', '', '#### Notes', 'It is an old one.').join(), FAILS);
   assert.match(failuresOf(...BUG, '- fails:', '', 'Notes', '  - from the person').join(), FAILS);
   assert.deepEqual(failuresOf(...BUG, '- fails:', '```sh', 'npm test', '```'), []);
-  assert.equal(readRecipe(plan(...BUG, '- fails:', '', '  1. open the panel', '', '  2. press Approve', '', 'Seen since May.')).fails, '1. open the panel\n2. press Approve');
-  assert.deepEqual(failuresOf(...BUG, '- fails: `npm test`', '', 'Seen since May.'), []);
-  // A line right below without an indent: Markdown shows it as part of the field, so it is not dropped in silence.
+  assert.equal(readRecipe(plan(...BUG, '- fails:', '', '  1. open the panel', '', '  2. press Approve')).fails, '1. open the panel\n2. press Approve');
+  // Text without an indent, right below or after an empty line, is never dropped in silence.
+  assert.match(failuresOf(...BUG, '- fails: run this:', '', '`npm test`').join(), /"`npm test`".*fails.*indent/);
+  assert.match(failuresOf('- kind: build', '- others depend on: none', '', 'Except the board format.').join(), /"Except the board format\.".*others depend on.*indent/);
+  assert.doesNotMatch(failuresOf(...BUG, '- fails: run this:', '', '`npm test`').join(), /empty line/);
+  assert.deepEqual(failuresOf('We fix it at the root.', '', ...BUG, '- fails: `npm test`'), [], 'above the fields it is an introduction');
   assert.match(failuresOf(...BUG, '- fails: open the panel and', 'press Approve twice').join(), /"press Approve twice".*indent/);
   assert.match(failuresOf(...BUG, '- fails:', '1. open the panel').join(), /indent/);
 });
 
+test('recipe: a code block belongs only to the field right above it, in the same section', () => {
+  const FAILS = /command or the steps that make it fail/;
+  const block = ['```', 'npm test', '```'];
+  assert.deepEqual(failuresOf(...BUG, '- fails:', '', ...block), []);
+  assert.equal(readRecipe(plan(...BUG, '- fails:', '```sh', '# recipe import', 'npm test', '```')).fails, '# recipe import\nnpm test', 'a comment in it is no heading');
+  assert.deepEqual(failuresOf(...BUG, '- fails: `x`', '', '#### Notes', 'Old.'), [], 'text under a heading of its own');
+  assert.match(failuresOf(...BUG, '- fails:', '', '## Recipe notes', ...block).join(), FAILS);
+  assert.match(failuresOf(...BUG, '- fails:', '', '## Recipe notes', '- others depend on: none', ...block).join(), FAILS);
+  assert.match(failuresOf(...BUG, '- fails:', '', '#### Notes', ...block).join(), FAILS);
+  assert.doesNotMatch(failuresOf(...BUG, '- fails: `x`', '## Recipe notes', 'Old.').join(), /Old/);
+});
+
 test('recipe: an indented field is refused, not swallowed by the one above it', () => {
   assert.match(failuresOf('- kind: build', '- others depend on: none', `  ${RIVALS}`).join(), /rivals.*start of the line/);
+  assert.match(recipeFailures(`## Recipe\n\n  - kind: bug\n\n  - rivals: x\n\n${AGENTS}`).join(), /start of the line/, 'also when all of them are');
   assert.match(failuresOf('- kind: bug', '  others depend on: none', '- fails: `x`').join(), /others depend on.*start of the line/);
 });
 
@@ -95,8 +125,16 @@ test('recipe: "none" with more behind it is refused, not guessed', () => {
     assert.equal(recipe.dependsOn, null, value);
     assert.match(recipe.problems.join(), /write only "none", or what relies on it/, value);
   }
-  for (const value of ['None.', '`none`', '**none**']) assert.deepEqual(failuresOf('- kind: build', `- others depend on: ${value}`), [], value);
+  for (const value of ['-', '–', '—', '"-"', '']) assert.match(failuresOf('- kind: build', `- others depend on: ${value}`).join(), /write "- others depend on: <the format/, value);
+  for (const value of ['"none" (checked)', '_nothing_']) assert.match(failuresOf('- kind: build', `- others depend on: ${value}`).join(), /write only "none"/, value);
+  for (const value of ['None.', '`none`', '**none**', '"none"', "'none'", '“none”.', '(none)', '[none]', '_none_', '"none."']) assert.deepEqual(failuresOf('- kind: build', `- others depend on: ${value}`), [], value);
   assert.equal(readRecipe(plan('- kind: build', '- others depend on: no-op.js, which every page loads')).dependsOn, 'no-op.js, which every page loads');
+});
+
+test('recipe: quotes and brackets make no word say more', () => {
+  for (const value of ['"none"', '(tbd)', '_unknown_', '—']) assert.match(failuresOf(...BUG, `- fails: ${value}`).join(), /command or the steps that make it fail/, value);
+  assert.equal(readRecipe(plan('- kind: build', '- others depend on: "board.jsonl" (its format).')).dependsOn, '"board.jsonl" (its format).', 'what is saved stays as written');
+  assert.deepEqual(failuresOf('- kind: build', '- others depend on: none', '- rivals: "none"'), []);
 });
 
 test('recipe: a word that is none, a line nobody can read and a missing answer are refused', () => {
@@ -415,6 +453,7 @@ test('skill page: its examples pass the checks it describes', () => {
   assert.deepEqual(answerLacks(filled(answer)), []);
   assert.match(page, /one `by` list/);
   assert.match(page, /Rivals build/);
+  assert.match(page, /Other text goes above the first field/);
   assert.match(page, /not proven against the original fault/);
   const rivals = filled(/`(- rivals: .*)`/.exec(page)[1]).replace('Judge: something real', 'Judge: judge');
   assert.deepEqual(failuresOf('- kind: build', '- others depend on: none', rivals), []);
