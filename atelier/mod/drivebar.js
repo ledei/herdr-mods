@@ -3,7 +3,7 @@
 // at the top of their block, above their toolbar, and start their native page view below it (driveHeight).
 //   drive: 40 px bar, provider dot, "<agent> is driving this tab", "Quest: <title> · <why>", Take back. With `marks` (the
 //          agent has drawn on the page) also Clear marks.
-//   own:   34 px quiet line, "<agent>'s own tab. Your tabs are untouched."
+//   own:   34 px quiet line, "<agent>'s own tab. Your tabs are untouched." With `marks` also Clear marks.
 //          Either one with `paused` {key, at} (StepIn.dc.html): a pause sign for the dot, and Continue. The mode, so the
 //          height, stays: the page must not move under the pointer that just clicked it.
 //   back:  34 px line after Take back, "Yours again. <agent> carries on in its own tab.", fading out.
@@ -40,6 +40,8 @@ const pauseSign = (t) => h_flex().w(10).h(12).flex_none().items_center().justify
 // Its own shared slot, by pause: panel.ask holds one ask, and the next one would overwrite a Continue nobody read yet.
 const resume = (d, t) => button("panel-drive-continue", "Continue", "Let the agent go on here", t, true,
   () => setShared("panel.continue", { ...shared("panel.continue"), [d.paused.key]: d.paused.at }));
+const clearMarks = (d, t) => button("panel-drive-clear-marks", "Clear marks", "Remove what the agent drew on the page", t, false,
+  () => setShared("panel.clearMarks", { tab: d.tab, at: Date.now() }));
 
 const dot = (color) => div().size(6).flex_none().rounded(3).bg(color);
 
@@ -55,8 +57,7 @@ export function driveBar(d, t, { check } = {}) {
       .child(v_flex().flex_1().min_w(0)
         .child(div().text_size(12).font_semibold().text_color(t.foreground).truncate().child(d.text))
         .child(div().text_size(11).text_color(t.muted).truncate().child(d.sub ?? "")))
-      .when(Boolean(d.marks) && !d.paused, (el) => el.child(button("panel-drive-clear-marks", "Clear marks", "Remove what the agent drew on the page", t, false,
-        () => setShared("panel.clearMarks", { tab: d.tab, at: Date.now() }))))
+      .when(Boolean(d.marks) && !d.paused, (el) => el.child(clearMarks(d, t)))
       .child(button("panel-drive-takeback", "Take back", "End the drive now; the agent carries on in its own tab", t, !d.paused,
         () => setShared("panel.ask", { op: "takeback", id: d.tab, at: Date.now() })))
       .when(Boolean(d.paused), (el) => el.child(resume(d, t)));
@@ -64,6 +65,7 @@ export function driveBar(d, t, { check } = {}) {
   const line = h_flex().id(`panel-line-${d.mode}`).w_full().h(LINE_H).flex_none().px(12).gap(8).items_center()
     .border_b_1().border_color(t.border).text_size(12).text_color(t.muted);
   if (d.mode === "own" && d.paused) return line.pr(6).child(pauseSign(t)).child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(d.text)).child(resume(d, t));
+  if (d.mode === "own" && d.marks) return line.pr(6).child(dot(color)).child(div().flex_1().min_w(0).truncate().child(d.text)).child(clearMarks(d, t));
   if (d.mode === "own") return line.child(dot(color)).child(div().min_w(0).truncate().child(d.text));
   // Fades as it goes (panel-header sets `fading` shortly before it ends): opacity only, so reduced motion is the same.
   return line.opacity(d.fading ? 0 : 1).transition("opacity", { duration: 500, easing: "ease-out" })

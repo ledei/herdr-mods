@@ -13,6 +13,7 @@ import { init as initCapture } from './capture.js';
 import { createWarmTooltips } from './tooltip.js';
 import { createPagePicker } from './pages.js';
 import { watchPerson } from './stepin.js';
+import { createMarks } from './marks.js';
 
 const $ = (id) => document.getElementById(id);
 const view = $('view'), layer = $('layer');
@@ -33,6 +34,7 @@ const setState = (state, title, sub = '') => {
 let canvas = null, summary = null, boards = null, camera = null, comments = null, scope = null;
 let layers = null, inspector = null, tweaks = null; // T10 layers and inspector, T11 Tweaks (Play)
 let variants = null; // T9: variant groups, prop variants, compare, the Versions panel
+let marks = null; // what agents draw to show the person something (atelier_mark)
 let capture = null; // T12: marked screenshots, recordings, elements: the tray that goes with the next prompt
 let page; // undefined until the first page is shown; null on a canvas without pages
 const cams = new Map(); // page → camera, so a page comes back where it was left
@@ -76,7 +78,7 @@ function queueView() {
 function outline() {
   for (const n of layer.querySelectorAll('.elsel')) n.remove();
   for (const b of boards.shown()) { b.el.classList.toggle('sel', sel.boards.has(b.file) && !sel.el); b.lbl.classList.toggle('sel', sel.boards.has(b.file)); }
-  comments?.draw(); scope?.draw(); variants?.draw();
+  comments?.draw(); scope?.draw(); variants?.draw(); marks?.draw();
   for (const e of sel.els.values()) {
     const b = boards.get(e.board);
     if (!b || b.page !== page || !e.bbox || e.covered || tool === 'none') continue;
@@ -420,6 +422,7 @@ function playBoard(b, whole) {
   full = { b, cam: camera.get(), asked: viewMode !== 'full' };
   document.body.classList.add('playfull');
   b.el.classList.add('solo');
+  marks.draw();
   hide(true);
   camera.hold(true);
   fitSolo();
@@ -438,6 +441,7 @@ function leaveFull() {
   full = null;
   document.body.classList.remove('playfull');
   b.el?.classList.remove('solo');
+  marks.draw();
   hide(false);
   camera.hold(false);
   camera.set(cam);
@@ -540,6 +544,7 @@ function showPage(pid, focus) {
   if (page !== undefined) cams.set(page, camera.get());
   pagePicker.setOpen(false);
   closeMenu(false);
+  if (pid !== page) marks.clear();
   page = pid;
   Object.assign(sel, { boards: new Set(), ids: [], labels: new Map(), el: null });
   outline(); // clears the ring on the page that goes
@@ -565,6 +570,7 @@ async function onEvent(ev) {
   if (ev.type === 'cmd') return command(ev);
   if (ev.type === 'props') return tweaks.refresh(ev.board); // an agent's atelier_props set or reset
   if (ev.type === 'thumb') return ev.error ? boards.thumbFailed(ev.file) : boards.thumbReady(ev.file);
+  if (ev.type === 'marks-clear') return marks.clear(ev.by); // a pause, a Take back, drives off
   if (ev.type === 'comments') return comments.reload();
   if (ev.type === 'context-taken') return capture.taken(Array.isArray(ev.ids) ? ev.ids : []); // the hook put them in a prompt
   if (ev.type !== 'file') return;
@@ -580,6 +586,7 @@ async function command(ev) {
   const { board, ...args } = ev.args && typeof ev.args === 'object' ? ev.args : {};
   let out;
   try {
+    if (ev.op === 'draw') { out = { id: ev.id, result: await marks.add(args) }; return; }
     const b = typeof board === 'string' ? boards.get(board) : null;
     if (!b) throw new Error(board ? `no board ${board} on this canvas` : 'args.board is required');
     const ms = Number.isFinite(ev.ms) ? Math.min(Math.max(ev.ms, 1), 60000) : 15000; // the server stops waiting after ms
@@ -587,8 +594,7 @@ async function command(ev) {
     out = { id: ev.id, result: r && typeof r === 'object' && !Array.isArray(r) ? { ...r, runner: RUNNER } : r };
     if (['play', 'state', 'wait'].includes(ev.op)) refreshOutline(b); // an agent's steps change the board under the outline
     if (ev.op === 'wait' && board === played.board && typeof r?.settled === 'boolean' && played.settled !== r.settled) { played.settled = r.settled; queueView(); }
-  } catch (e) { out = { id: ev.id, error: String(e.message || e) }; }
-  api.json('POST', '/__agent/result', out).catch(() => {});
+  } catch (e) { out = { id: ev.id, error: String(e.message || e) }; } finally { api.json('POST', '/__agent/result', out).catch(() => {}); }
 }
 // ---------- live shots ----------
 // atelier_shot on the live board: wait in the board until it is still, then a native snapshot of its rect on screen.
@@ -600,7 +606,7 @@ window.__atelierShot = (ref, r) => { const done = shots.get(ref); shots.delete(r
 // keepTitles: the group frames and variant titles stay, their Keep / New variant bars go (a view shot's canvas
 // content; a board shot drops them all).
 function hideChrome(keepTitles = false) {
-  const hide = [$('toolbar'), $('tb-more'), $('pages'), $('pages-pop'), $('zoom'), $('errcard'), layer.querySelector('.elsel'), ...document.querySelectorAll(`.wt-shell, .marks, .cpanel, .ctoast, .lpanel, .ipanel, .tweaks, ${keepTitles ? '.vbar, ' : '.vmarks, '}.vpanel, .cap-tray, .cap-toast`)].filter(Boolean);
+  const hide = [$('toolbar'), $('tb-more'), $('pages'), $('pages-pop'), $('zoom'), $('errcard'), marks.root, layer.querySelector('.elsel'), ...document.querySelectorAll(`.wt-shell, .marks, .cpanel, .ctoast, .lpanel, .ipanel, .tweaks, ${keepTitles ? '.vbar, ' : '.vmarks, '}.vpanel, .cap-tray, .cap-toast`)].filter(Boolean);
   for (const n of hide) n.style.visibility = 'hidden';
   return hide;
 }
@@ -729,7 +735,7 @@ async function main() {
 
   camera = createCamera(view, layer, {
     onMove: () => closeMenu(false), // the menu would stay where the pill was
-    onZoom: (s) => { $('zoom').textContent = `${Math.round(s * 100)}%`; boards.zoomed(s); },
+    onZoom: (s) => { $('zoom').textContent = `${Math.round(s * 100)}%`; boards.zoomed(s); marks?.draw(); },
     onSettle: () => { boards.budget(keep); boards.wantThumbs(); tweaks?.retarget(); playCheck(); queueView(); },
   });
   boards = createBoards({
@@ -737,6 +743,8 @@ async function main() {
     onChange: (kind, b, e) => {
       if (kind === 'esc') esc();
       if (kind === 'play') playPill(b, e);
+      if (kind === 'follow') marks.moved(b, e);
+      if (kind === 'swapped' || kind === 'live') marks.follow(b);
       if (kind === 'errors') { if (sel.boards.has(b.file)) errorCard(b); queueView(); }
       if (kind === 'swapped' || (kind === 'live' && b.booted)) { refreshOutline(b); comments.refresh(b); scope.refresh(b); layers.refresh(b.file); inspector.refresh(b.file); }
       if (kind === 'live' && b.booted) tweaks.live(b); // its Tweaks and motion come back to a frame that loaded again
@@ -745,6 +753,9 @@ async function main() {
     },
   });
   const shown = () => page;
+  marks = createMarks({ layer, boards, camera, page: shown, only: () => full?.b ?? null, tell: (by) => post({ type: 'marks', by }) });
+  marks.draw(); // a page that loads again has none: the mod hears it
+  window.__atelierMarksClear = marks.clear; // the mod: the person's Clear marks, or by: agents that ended
   comments = createComments({ layer, canvas: canvas.id, boards, camera, page: shown,
     focus: (file) => { const b = boards.get(file); if (b && b.page !== page) showPage(b.page, file); },
     onChange: (kind) => { if (kind === 'tool') setTool('comment'); else { badge(); queueView(); } } });

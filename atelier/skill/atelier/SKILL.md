@@ -84,6 +84,9 @@ meant (`atelier_resolve` them before editing).
   px, from `atelier_canvas` positions) for one part in detail; their view comes back after. `chrome: false` drops the
   toolbar and panels. Needs the panel open and herdr on screen. `atelier_canvas` `layoutIssues` lists overlapping
   boards and group frames and spread variant groups: report them, and move boards only when the user asks.
+- To show the user which part you mean: `atelier_mark` with `marks: [{shape: "box", id, text: "This one"}]` (also `circle`,
+  `arrow`, `label`) draws over their canvas for 30 seconds. A few marks beside a message that explains them, never as part of
+  the design. Not open, on another page or paused: it says so and draws nothing.
 - Motion, a transition, a tap that jumps: `atelier_record` (2-10 s, `steps` run while it films). Open `filmstrip.png`, read
   `events.json` (clicks with the element hit, state keys changed, animations started and finished, errors, at `t` ms).
 - `atelier_logs` with `since` from before your change: console errors, render errors and missing files are yours to

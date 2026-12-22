@@ -277,6 +277,16 @@ moves to \`.atelier/versions/deleted/\`; atelier_board op "add" with its content
 atelier_play clicks through a board on the panel and waits after each step until it is still; atelier_wait,
 atelier_state and atelier_shot then tell you where it ended and what it looks like, and atelier_logs what went wrong.
 
+## Showing the user something
+atelier_mark draws over the canvas the user is looking at: marks is a list of {shape: "box", "circle", "arrow" or "label",
+id (an element, which the mark follows) or board, x, y, width, height (an arrow: x, y where it starts, x2, y2 where its head
+is), text}. A board alone marks the whole board. An arrow with only an id starts beside the element. Text is plain, at most
+80 characters; at most 20 marks on a canvas. Each goes after 30 seconds, so draw when you send the message about it, and
+say in the message what you marked. outOfView lists the marks (1 is the first) the user cannot see now. clear: true takes your
+own away. It needs the panel open on that page, and it is refused while the canvas is paused, after the user took
+the Atelier tab back, and with agent drives off: then say it in a message. No board, file or board shot gets the
+marks. Never use them to change a design.
+
 ## When the user steps in
 When the user moves, edits or plays a board while you use the canvas, it is paused for every agent. Selecting or
 commenting never pauses it: that is the user showing you what they mean. Tools that change the canvas or act in the
@@ -292,7 +302,7 @@ End your turn in the same way. After Continue, look again and try something else
 refused after that until something changes. An edit that saves the same text counts as changing nothing.
 
 ## Live and source
-Tools that need the panel (selector or text lookup, live layers, atelier_play, atelier_wait, atelier_state) say so when
+Tools that need the panel (selector or text lookup, live layers, atelier_mark, atelier_play, atelier_wait, atelier_state) say so when
 it is closed. Ids, the source tree, comments, boards and versions work with the panel closed, as long as Atelier is
 running, and so do atelier_shot runner "headless" (it replays steps from the start state) and atelier_logs.
 `;

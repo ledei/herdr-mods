@@ -20,6 +20,7 @@ import { mountProps } from './props.mjs';
 import { mountRecord } from './record.mjs';
 import { mountMarkup } from './markup.mjs';
 import { createPauses } from './pause.mjs';
+import { mountMarks } from './marks.mjs';
 import path from 'node:path';
 
 const SHELL_GRACE = 3000; // a shell that dropped its stream this recently counts as open (it is reconnecting)
@@ -27,7 +28,7 @@ const tokenOk = (got, token) => typeof got === 'string' && got.length === token.
 
 export function createApi({ registry, token, origins }) {
   const clients = new Set(); // {res, role, canvas}
-  const pending = new Map(); // cmd id → {res, timer}
+  const pending = new Map(); // cmd id → {res, timer, ids: Map(cmd id → the shell asked, or null for any), lost?}
   let lastView = null, shellGone = 0, busy = 0, lastUsed = Date.now();
   // Home is where the registry lives (<home>/canvases.json); the boards origin is known once both listeners are up.
   const thumbs = createThumbs({ home: path.dirname(registry.file), boards: () => origins.boards, emit: (ev) => registry.emit('event', ev) });
@@ -37,8 +38,9 @@ export function createApi({ registry, token, origins }) {
   const player = createPlay({ ask: (b) => ask(b), shellAlive: (id) => shellAlive(id), thumbs, helperShots });
   const PLAY = { '/__agent/play': 'play', '/__agent/wait': 'wait', '/__agent/state': 'state', '/__agent/logs': 'logs', '/__agent/shot': 'shot' };
 
+  const sse = (ev) => `data: ${JSON.stringify(ev)}\n\n`;
   const broadcast = (ev) => {
-    const msg = `data: ${JSON.stringify(ev)}\n\n`;
+    const msg = sse(ev);
     for (const k of clients) if ((ev.type !== 'cmd' || k.role === 'shell') && (!k.canvas || !ev.canvas || k.canvas === ev.canvas)) k.res.write(msg);
   };
   registry.on('event', broadcast);
@@ -47,12 +49,13 @@ export function createApi({ registry, token, origins }) {
 
   const shells = (id) => [...clients].filter((k) => k.role === 'shell' && (!id || !k.canvas || k.canvas === id));
   const shellAlive = (id) => shells(id).length > 0;
-  const pauses = createPauses({ appHome: path.dirname(path.dirname(path.dirname(registry.file))), shellAlive,
+  const pauses = createPauses({ appHome: path.dirname(path.dirname(path.dirname(registry.file))), shellAlive, onStop: (id) => marks.stopped(id),
     mark: async (id, board) => { try { return (await ask({ canvas: id, op: 'mark', args: { board }, timeoutMs: 500 })).body.result.mark ?? null; } catch { return null; } },
     files: (id) => { const { dir } = registry.get(id), h = crypto.createHash('sha256'); for (const f of fs.readdirSync(dir).sort()) if (f === 'canvas.json' || f.endsWith('.dc.html')) h.update(`${f}\0`).update(fs.readFileSync(path.join(dir, f))); return h.digest('hex'); } });
   const comments = mountComments({ registry, broadcast, shellAlive });
+  const marks = mountMarks({ registry, ask: (b) => ask(b), shellAlive, broadcast, pauses });
   // T9 variant groups and versions, T10 element edits, T11 Tweaks: each answers its own routes, as comments does.
-  const mounted = [comments, mountGroups({ registry, broadcast, shellAlive }), mountEdit({ registry }), mountProps({ registry, ask: (b) => ask(b), shellAlive, broadcast }),
+  const mounted = [comments, marks, mountGroups({ registry, broadcast, shellAlive }), mountEdit({ registry }), mountProps({ registry, ask: (b) => ask(b), shellAlive, broadcast }),
     mountRecord({ registry, ask: (b) => ask(b), shellAlive, thumbs, helperShots }), mountMarkup({ registry, ask: (b) => ask(b), shellAlive, thumbs, player })]; // T12
 
   const canvasOf = (ref) => registry.get(ref) || fail(404, 'unknown canvas: open it first with POST /__atelier/open {path}');
@@ -62,7 +65,24 @@ export function createApi({ registry, token, origins }) {
     res.write('retry: 1000\n\n');
     const k = { res, role: url.searchParams.get('role') === 'shell' ? 'shell' : 'viewer', canvas: url.searchParams.get('canvas') || null };
     clients.add(k);
-    req.on('close', () => { clients.delete(k); lastUsed = Date.now(); if (k.role === 'shell') shellGone = Date.now(); });
+    req.on('close', () => {
+      clients.delete(k); lastUsed = Date.now();
+      if (k.role !== 'shell') return;
+      shellGone = Date.now();
+      for (const [id, p] of [...pending]) if (p.ids.get(id) === k) { p.lost = true; without(id, p, 'the view closed before it answered'); }
+    });
+  }
+
+  function settle(p, status, body) {
+    clearTimeout(p.timer);
+    for (const id of p.ids.keys()) pending.delete(id);
+    sendJson(p.res, status, body);
+  }
+  /** One view did not do it: the call fails when no other is left. 504 when one never said, so it may have done it. */
+  function without(id, p, error) {
+    if (p.ids.size === 1) return settle(p, p.lost ? 504 : 502, { id, error });
+    p.ids.delete(id);
+    pending.delete(id);
   }
 
   // Agent → shell: queued as an SSE event; resolves with the shell's POST /__agent/result, 504 on timeout.
@@ -76,10 +96,15 @@ export function createApi({ registry, token, origins }) {
     }
     const id = crypto.randomUUID();
     const ms = Math.min(Math.max(Number.isFinite(b.timeoutMs) ? b.timeoutMs : 15000, 1), 60000);
-    const timer = setTimeout(() => { pending.delete(id); sendJson(res, 504, { error: 'timeout', id }); }, ms);
-    pending.set(id, { res, timer });
-    res.on('close', () => { if (pending.get(id)?.res === res && !res.writableEnded) { clearTimeout(timer); pending.delete(id); } });
-    broadcast({ type: 'cmd', id, canvas: c?.id ?? null, op: b.op, args: b.args ?? null, ms });
+    // The first answer counts. A draw goes to each view under its own id: one on another page refuses, and another may draw.
+    const ids = b.op === 'draw' ? new Map(shells(c?.id).map((k) => [crypto.randomUUID(), k])) : new Map([[id, null]]);
+    const p = { res, ids, timer: setTimeout(() => settle(p, 504, { error: 'timeout', id }), ms) };
+    for (const i of ids.keys()) pending.set(i, p);
+    res.on('close', () => { if (!res.writableEnded) { clearTimeout(p.timer); for (const i of ids.keys()) pending.delete(i); } });
+    for (const [i, k] of ids) {
+      const ev = { type: 'cmd', id: i, canvas: c?.id ?? null, op: b.op, args: b.args ?? null, ms };
+      if (k) k.res.write(sse(ev)); else broadcast(ev);
+    }
   }
 
   // cmd() for routes that need the answer: resolves {status, body} with what cmd() would have sent (409 no shell, 504 timeout).
@@ -125,10 +150,8 @@ export function createApi({ registry, token, origins }) {
   function result(res, b) {
     const p = pending.get(b.id);
     if (!p) return sendJson(res, 404, { error: 'no pending command with that id' });
-    clearTimeout(p.timer);
-    pending.delete(b.id);
-    if (b.error !== undefined) sendJson(p.res, 502, { id: b.id, error: String(b.error).slice(0, 2000) });
-    else sendJson(p.res, 200, { id: b.id, result: b.result ?? null });
+    if (b.error !== undefined) without(b.id, p, String(b.error).slice(0, 2000));
+    else settle(p, 200, { id: b.id, result: b.result ?? null });
     sendJson(res, 200, { ok: true });
   }
 
@@ -216,6 +239,7 @@ export function createApi({ registry, token, origins }) {
     if (!url.pathname.startsWith('/__agent/') || req.headers['x-atelier-shell']) return;
     const b = req.method === 'POST' ? await readJson(req) : {}, ref = req.method === 'POST' ? b.canvas : url.searchParams.get('canvas'); // as the routes read it
     if (url.pathname === '/__agent/cmd' && b.op === 'play' && b.args?.steps?.length > 1) fail(400, 'one step at a time here; /__agent/play takes a list');
+    if (url.pathname === '/__agent/cmd' && b.op === 'draw') fail(400, 'draw with /__agent/marks, which checks the marks');
     // A command that names no canvas goes to every open one.
     const ids = ref ? [registry.get(ref)?.id] : url.pathname === '/__agent/cmd' ? shells().map((k) => k.canvas) : [];
     for (const id of new Set(ids.filter(Boolean))) req.step = await pauses.gate(id, req.headers['x-herdr-terminal'] || null, req.method, url.pathname, b);
@@ -259,12 +283,12 @@ export function createApi({ registry, token, origins }) {
   handle.close = () => {
     comments.close();
     pauses.close();
+    marks.close();
     const gone = thumbs.close();
     clearInterval(heartbeat);
     registry.off('event', broadcast);
     for (const k of clients) k.res.end();
-    for (const { res, timer } of pending.values()) { clearTimeout(timer); sendJson(res, 503, { error: 'atelierd stopped' }); }
-    pending.clear();
+    for (const p of new Set(pending.values())) settle(p, 503, { error: 'atelierd stopped' });
     return gone;
   };
   return handle;
