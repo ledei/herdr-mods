@@ -104,7 +104,8 @@ export default class PanelHeader extends View {
     const dir = `${appHome()}/data/panel/place`;
     await exec("/bin/mkdir", ["-p", "-m", "700", dir]);
     const now = this.notePlace();
-    await writeTextFile(`${dir}/${ref}.json`, JSON.stringify({ ...now, herdr, changed: this.placeChanged }), null);
+    this.shareChanged();
+    await writeTextFile(`${dir}/${ref}.json`, JSON.stringify({ ...now, herdr, changed: this.lastChanged() }), null);
   }
 
   // Also run by each render and tick, so that a tab shown for a moment between two answers is noticed.
@@ -120,10 +121,14 @@ export default class PanelHeader extends View {
       titled: s.ids?.includes("browser") ? [...(entry?.open ?? []).filter((id) => web.titles?.[id] && web.titles[id] !== "Browser"), ...agents.map((a) => a.tabId)].filter(isBrowser) : [],
       rows: [...Object.keys(this.owners?.tabs ?? {}), ...(this.owners?.earlier ?? []).map((e) => e.tab), ...agents.map((a) => a.tabId)].filter(isBrowser),
     };
-    const key = JSON.stringify([s.space, s.session, now]);
-    if (key !== this.placeKey) { this.placeKey = key; this.placeChanged = Math.max(Date.now(), (this.placeChanged ?? 0) + 1); }
+    const { rect, header, vw, vh, ...what } = now, key = JSON.stringify([s.space, s.session, what]); // not the sizes: a resize would write on every step
+    if (key !== this.placeKey) { this.placeKey = key; this.placeChanged = Math.max(Date.now(), this.lastChanged() + 1); }
     return now;
   }
+
+  // One time for every copy of this mod: each raises it only when what it saw itself changed (written from tick, not render).
+  lastChanged() { return Math.max(this.placeChanged ?? 0, shared("panel.changed") ?? 0); }
+  shareChanged() { if (this.placeChanged > (shared("panel.changed") ?? 0)) setShared("panel.changed", this.placeChanged); }
 
   // A request file is anyone's: it may ask for a panel, take or release, never allow or takeback (the person's own
   // buttons). Who it is (name, role, every quest it is in) is read from the quests' members.json for its terminal
@@ -332,6 +337,7 @@ export default class PanelHeader extends View {
 
   tick(cx) {
     this.notePlace();
+    this.shareChanged();
     const { tree, s } = this.look();
     if (!s.ok) return;
     const agents = shared("browser.tabs")?.agents ?? [];

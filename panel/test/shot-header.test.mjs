@@ -96,6 +96,24 @@ test("the time of the last change always moves on, also within a millisecond or 
   } finally { Date.now = real; }
 });
 
+test("several copies of the header give one time; a change any of them saw counts; at rest and on a resize nothing is written", async () => {
+  await answer();
+  const one = last, two = new PanelHeader(), cx = { notify() {}, spawn: (f) => { void f(cx); }, timer: { every() {} } };
+  await new Promise((r) => setTimeout(r, 5));
+  two.init({}, cx); two.width = 300; two.height = 36;
+  const ask = async (h) => { host.files[`/h/data/panel/ask/${askFileName(Date.now(), `c${++n}`)}`] = JSON.stringify({ op: "place", ref: REF, at: Date.now() }); await h.scanAsks(); return JSON.parse(host.files[`/h/data/panel/place/${REF}.json`]).changed; };
+  one.tick(cx); two.tick(cx); one.tick(cx);
+  const was = await ask(one);
+  assert.equal(await ask(two), was);
+  const body = host.layout.children[1].children[0];
+  body.active = "prs"; two.render(cx); body.active = "browser"; two.render(cx); two.tick(cx); // only one copy drew it
+  const now = await ask(one);
+  assert.ok(now > was); assert.equal(await ask(two), now);
+  const at = host.shared["panel.changed"];
+  for (const w of [310, 320]) { one.width = w; one.tick(cx); two.tick(cx); }
+  assert.equal(host.shared["panel.changed"], at);
+});
+
 test("rows: the Browser tabs the Quest panel's Tabs view can name, in use, earlier, or an agent's own", async () => {
   await answer();
   last.owners = { ...emptyOwners(), tabs: { "browser:2": { kind: "browser", label: "x" }, simulator: { kind: "simulator" } }, earlier: [{ tab: "browser:3", kind: "browser", label: "y" }] };
