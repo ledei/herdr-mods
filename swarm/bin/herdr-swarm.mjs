@@ -520,11 +520,18 @@ export function createServer({
     return !(readMembers(appHome, swarmId)?.coordinator?.terminal ?? readPlan(appHome, swarmId)?.coordinatorTerminal);
   }
 
-  function requireCoordinator(id, what, instead) {
-    if (isCoordinatorProcess(id)) return;
+  /** null in the coordinator's terminal, else what makes the error. Asks ps, so call it before taking the lock. */
+  function coordinatorOnly(id) {
+    if (isCoordinatorProcess(id)) return null;
     const me = env.HC_TERMINAL_ID;
-    throw new Error(`${what} is for the coordinator only: ${seatIn(id, me) ? instead
+    const member = seatIn(id, me);
+    return (what, instead) => new Error(`${what} is for the coordinator only: ${member ? instead
       : `this terminal (${me}) is not the coordinator's. If you replaced the coordinator, take its seat first: swarm_plan with swarm_id: "${id}", title: "${readPlan(appHome, id)?.title}" and coordinator_terminal: "${me}". Then try again.`}`);
+  }
+
+  function requireCoordinator(id, what, instead) {
+    const refusal = coordinatorOnly(id);
+    if (refusal) throw refusal(what, instead);
   }
 
   function touchWatchdog(swarmId) {
@@ -880,7 +887,7 @@ export function createServer({
     const identity = chatIdentity({ terminal: coordTerminalOf(readMembers(appHome, swarmId)) }); // asks ps, so before the lock
     // Any other chat but a member of this quest may take the coordinator's seat, for itself: that is how a new session replaces it.
     const me = env.HC_TERMINAL_ID;
-    const mayPlan = isCoordinatorProcess(swarmId) || (args.coordinator_terminal === me && !seatIn(swarmId, me));
+    const refusal = args.coordinator_terminal === me && !seatIn(swarmId, me) ? null : coordinatorOnly(swarmId);
     const { existingPlan, plan, membersData, paths, generatedPlanFile, coordTerminal } = withSwarmLock(appHome, swarmId, () => {
       const existingPlan = readPlan(appHome, swarmId);
       const existingMembers = readMembers(appHome, swarmId);
@@ -900,9 +907,9 @@ export function createServer({
         args.plan_file !== undefined
           ? String(args.plan_file || '').trim() ? path.resolve(expandHome(String(args.plan_file).trim())) : null
           : existingPlan?.planFile ?? null;
-      if (existingPlan && !mayPlan) {
-        if (planFile !== (existingPlan.planFile ?? null)) requireCoordinator(swarmId, 'Changing plan_file', 'send your change to @coordinator on the board instead.');
-        if (coordTerminalOf(existingMembers) !== (existingMembers?.coordinator?.terminal ?? null)) requireCoordinator(swarmId, 'Changing coordinator_terminal', 'post to @coordinator on the board instead.');
+      if (existingPlan && refusal) {
+        if (planFile !== (existingPlan.planFile ?? null)) throw refusal('Changing plan_file', 'send your change to @coordinator on the board instead.');
+        if (coordTerminalOf(existingMembers) !== (existingMembers?.coordinator?.terminal ?? null)) throw refusal('Changing coordinator_terminal', 'post to @coordinator on the board instead.');
       }
       const plan = {
         id: swarmId,
@@ -1558,8 +1565,9 @@ export function createServer({
     else {
       try { text = fs.readFileSync(plan.planFile, 'utf8'); } catch { failures.push(`plan_file ${plan.planFile} cannot be read`); }
     }
-    const { needed, disputes } = councilNow(id, plan);
-    const council = (needed && plan.council?.round?.cites) || Object.keys(disputes).length ? { disputes } : null;
+    const { disputes } = councilNow(id, plan);
+    const round = plan.council?.round;
+    const council = (round?.cites && round.members.length > 1) || Object.keys(disputes).length ? { disputes } : null;
     const check = text ? checkPlanFile(text, { cwd: plan.cwd, platform, council }) : { failures: [], warnings: [] };
     failures.push(...check.failures, ...councilFailures(id, plan));
     questLog.propose(id, { ok: !failures.length, failures, warnings: check.warnings, planFile: plan.planFile });

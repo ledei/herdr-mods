@@ -393,6 +393,21 @@ test('after a Council the plan has to say what was settled, with both sides and 
   assert.equal(r.ok, true);
 });
 
+test('after a finished Council the section is asked for also when one researcher has been stopped or left out since', async () => {
+  for (const drop of [(s) => s.call('swarm_kill', { name: 'risk' }), (s) => s.call('swarm_council', { without: ['risk'] })]) {
+    const s = setup();
+    await s.start(['map', 'risk']);
+    await s.report('map', 'risk');
+    await s.call('swarm_council');
+    await discuss(s, 'map', 'risk');
+    await drop(s);
+    fs.writeFileSync(s.planFile, STEPS);
+    assert.match((await s.call('swarm_propose')).failures?.join('\n') ?? 'accepted', /What the Council settled/);
+    fs.writeFileSync(s.planFile, GOOD);
+    assert.equal((await s.call('swarm_propose')).ok, true);
+  }
+});
+
 test('checkPlanFile asks for the Council section only when told there was a Council', () => {
   assert.equal(checkPlanFile(STEPS).ok, true);
   assert.equal(checkPlanFile(STEPS, { council: {} }).ok, false);
@@ -440,6 +455,18 @@ test('disputesIn: only a line that starts with Disputed: counts, and only a bare
   assert.deepEqual(gate.disputesIn('Disputed: none\nDisputed: a lock'), ['a lock'], 'any real one counts, whatever the order');
   assert.deepEqual(gate.disputesIn('Disputed: a lock\nDisputed: none'), ['a lock']);
   assert.deepEqual(gate.disputesIn('Disputed:\n- a lock, with @map'), ['a lock, with @map'], 'written under it as a list');
+});
+
+test('disputesIn stays fast on long odd text: it runs while the quest is locked', () => {
+  const n = 30_000;
+  for (const [name, text] of Object.entries({
+    'empty lines': '\n'.repeat(n), stars: '*'.repeat(n), underscores: `${'_'.repeat(n)}x`, digits: '1'.repeat(n), 'spaces after it': `Disputed: a${' '.repeat(n)}b`,
+    'stars after it': `Disputed: ${'*'.repeat(n)}b`, 'list signs': '- '.repeat(n), 'numbered lines': '1. *\n'.repeat(n), 'many Disputed lines': 'Disputed:\n'.repeat(n),
+  })) {
+    const t0 = performance.now();
+    gate.disputesIn(text);
+    assert.ok(performance.now() - t0 < 250, `${name}: ${Math.round(performance.now() - t0)} ms`);
+  }
 });
 
 test('a sign-off without a Disputed line is refused with the exact form, and nothing is saved', async () => {

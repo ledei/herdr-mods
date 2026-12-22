@@ -40,17 +40,24 @@ export function namesFinding(post, posts, team) {
 /** How a sign-off says what is still open, in the words agents read. disputesIn checks it. */
 export const DISPUTED_RULE = 'a line of its own that starts with "Disputed:". Write "Disputed: none", or "Disputed: <what, with @name, and your view>"';
 
-const DISPUTED = /^[\s>*+_\u2022-]*(?:\d+[.)]\s*)?[*_]*disputed[ \t*_]*:[ \t*_]*(?:\r?\n\s*[>*-]\s+)?(\S.*)$/gim;
+// Line by line and with simple patterns: agents write this text, and it is read while the quest is locked.
+const DISPUTED = /^[\s>*+_\u2022-]*(?:\d+[.)][\s*_]*)?disputed[ \t*_]*:(.*)$/i;
+const undress = (text) => text.replace(/^[\s*_]+/, '').trim();
 const bare = (text) => text.replace(/^[\s*_`"'()[\]\u201c\u201d]+|[\s*_`"'()[\].!\u201c\u201d]+$/g, '');
-const isNone = (text) => /^(none|nothing|no|n\/?a|[-\u2013\u2014]+)$/i.test(bare(text));
+const isNone = (text) => text.length < 40 && /^(none|nothing|no|n\/?a|[-\u2013\u2014]+)$/i.test(bare(text));
 
 /**
  * What a text says is still disputed: null without a "Disputed:" line, [] when every such line says none, else the rest
- * of each line that does not. Only a bare "none" is none: "none, except the lock" is a dispute.
+ * of each line that does not (or the list line under it). Only a bare "none" is none: "none, except the lock" is a dispute.
  */
 export function disputesIn(text) {
-  const lines = [...String(text ?? '').matchAll(DISPUTED)].map((m) => m[1].trim()).filter((l) => /[^\s*_]/.test(l));
-  return lines.length ? lines.filter((l) => !isNone(l)) : null;
+  const lines = String(text ?? '').split('\n');
+  const said = lines.map((line, i) => {
+    const rest = DISPUTED.exec(line.trimEnd())?.[1];
+    if (rest === undefined) return '';
+    return undress(rest) || undress(/^\s*[>*-]\s+(.*)$/.exec(lines[i + 1] ?? '')?.[1] ?? '');
+  }).filter(Boolean);
+  return said.length ? said.filter((l) => !isNone(l)) : null;
 }
 
 /**
