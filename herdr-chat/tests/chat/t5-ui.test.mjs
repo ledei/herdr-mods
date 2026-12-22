@@ -273,7 +273,7 @@ const STUB_EXPORTS = {
     export const SliderThumb = { new: () => globalThis.__makeEl() };
   `,
   "gpui-fps": `export const fps_monitor = () => globalThis.__makeEl();`,
-  "websocket": `export class WebSocket {}`,
+  "websocket": `export class WebSocket { static connect(...a) { return globalThis.__wsConnect(...a); } }`,
   "herdr": `
     export const agents = () => [];
     export const appHome = () => globalThis.__herdrHooks.appHome();
@@ -3758,5 +3758,60 @@ test("host task budget: sweepOrphans, render redirectFocus, and close() prevent 
     mockPanes = prevPanes;
     mockSpaces = prevSpaces;
     mockTerminals = prevTerminals;
+  }
+});
+
+test("a chat stopped while it is still on screen connects to its host again when it is drawn", async () => {
+  const prevRead = mockReadTextFile;
+  const prevWatch = mockWatchFolder;
+  mockWatchFolder = () => Object.assign(new Promise(() => {}), { cancel() {} });
+  let open = 0;
+  globalThis.__wsConnect = async () => {
+    open++;
+    let end;
+    const ended = new Promise((_, no) => { end = () => no(new Error("closed")); });
+    ended.catch(() => {});
+    const out = [JSON.stringify({ t: "welcome", v: 1 })];
+    return {
+      write: async () => {},
+      read: () => (out.length ? Promise.resolve(out.shift()) : ended),
+      close: async () => { open--; end(); },
+    };
+  };
+  mockReadTextFile = async (p) => (/chats\/.*\.json$/.test(p) ? JSON.stringify({ chat: "c-unknown", port: 1, wsPort: 2, pid: 3, token: "t" }) : null);
+  const now = Date.now;
+  const cx = {
+    ...makeCx(),
+    focus_handle: () => ({ focus() {}, is_focused: () => false }),
+    spawn(fn) { Promise.resolve().then(() => fn(cx)).catch(() => {}); return { cancel() {} }; },
+    timer: { every: () => ({ cancel() {} }), after: () => ({ cancel() {} }) },
+  };
+  const settle = () => new Promise((r) => setTimeout(r, 40));
+  const v = new HerdrChat();
+  try {
+    v.init({}, cx);
+    v.renderChat = () => makeElement();
+    await settle();
+    assert.equal(v.conn.status, "connected");
+    assert.equal(open, 1);
+
+    v.stopTasks();
+    v.render(cx);
+    await settle();
+    assert.equal(open, 0, "a view going away is not started again by its last frame");
+
+    Date.now = () => now() + 5000;
+    v.render(cx);
+    v.render(cx);
+    await settle();
+    assert.equal(open, 1, "the chat on screen has one link to its host again");
+    assert.equal(v.conn.status, "connected");
+    assert.equal(v.conn.autoStart, false, "it attaches; it never starts a second host by itself");
+  } finally {
+    Date.now = now;
+    v.close();
+    mockReadTextFile = prevRead;
+    mockWatchFolder = prevWatch;
+    delete globalThis.__wsConnect;
   }
 });

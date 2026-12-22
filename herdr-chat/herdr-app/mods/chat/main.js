@@ -132,6 +132,7 @@ export async function detectMissingTools({ provider, appHomeDir, homeDir, readTe
   return { needed: missing.length > 0, missing, installed, provider, configPath, hasSetupScript };
 }
 
+const REVIVE_MS = 1000;
 const LIVE_VIEWS = Symbol.for("herdr-chat.views");
 const VIEW_BUILDS = Symbol.for("herdr-chat.viewBuilds");
 const VIEW_BUILD = (globalThis[VIEW_BUILDS] = (globalThis[VIEW_BUILDS] ?? 0) + 1);
@@ -272,21 +273,8 @@ export default class HerdrChat extends View {
     this.placeFrom = null; // "doc" | "guess" (no document to read)
     this.hide = null; // the host's pane in the layout document: {terminal, pane, hidden, …} (keepHostHidden)
     this.fallback = null; // {terminal, reason, at}: the hidden flag can't be written, the pane is 0 px instead
-    this.debug = new Debug(cx, this.peekMode ? `${this.chat}.peek` : this.chat, () => this.dump(), () => {
-      this.timeline.trace(this.debug);
-      this.thumbsSeen = this.debug.trace();
-    });
+    this.openDebug(cx);
     if (!this.peekMode) this.lookupPlace(cx);
-    // Chat-scoped shortcuts (shortcuts.js): defaults, then the person's keys.json; then the
-    // chat's bindings in the app's keymap, kept there when Herdr rebuilds it (keymap.js).
-    this._keysInitTask = cx.spawn(async (cx) => {
-      await loadShortcuts();
-      if (this.closed) return;
-      this._stopKeys = keepKeys(cx);
-      this.keysReady = true;
-      this.debug.mark();
-      cx.notify();
-    });
     this.composer = new Composer(cx, {
       placeholder: `Message ${PROVIDER_NAMES[this.provider ?? DEFAULT_PROVIDER] ?? "the agent"}…`,
       onChange: (cx) => { this.markTyping(); this.updateMenu(cx); this.debug.mark(); cx.notify(); },
@@ -326,6 +314,33 @@ export default class HerdrChat extends View {
       this.debug.mark();
       cx.notify();
     });
+    this.startTasks(cx);
+    this.composer.focus();
+    this.bootFocusTimer = cx.timer.after(400, () => { if (!this.closed) this.composer.focus(); });
+    this.checkToolsOnBoot(cx);
+    // The right-click menu's Open as a chat tab (chat-menu): straight on to the tab.
+    if (this.peekMode && p.then === "tab") this.openAsTab(cx);
+  }
+
+  openDebug(cx) {
+    this.debug = new Debug(cx, this.peekMode ? `${this.chat}.peek` : this.chat, () => this.dump(), () => {
+      this.timeline.trace(this.debug);
+      this.thumbsSeen = this.debug.trace();
+    });
+  }
+
+  // What runs while the chat is open; stopTasks ends it, revive starts it again.
+  startTasks(cx) {
+    // Chat-scoped shortcuts (shortcuts.js): defaults, then the person's keys.json; then the
+    // chat's bindings in the app's keymap, kept there when Herdr rebuilds it (keymap.js).
+    this._keysInitTask = cx.spawn(async (cx) => {
+      await loadShortcuts();
+      if (this.closed) return;
+      this._stopKeys = keepKeys(cx);
+      this.keysReady = true;
+      this.debug.mark();
+      cx.notify();
+    });
     this.conn.start(cx);
     this.commands(cx);
     // Data, not animation: where the host pane is, a TUI that finished, a
@@ -335,11 +350,27 @@ export default class HerdrChat extends View {
     // steps are tried every 100 ms, not at the tick's 400, for FAST_MS after the chat opens or a new host
     // appears (then the tick goes on alone). Its own quiet and app-read waits still hold.
     this.armFastHide(cx);
-    this.composer.focus();
-    this.bootFocusTimer = cx.timer.after(400, () => { if (!this.closed) this.composer.focus(); });
-    this.checkToolsOnBoot(cx);
-    // The right-click menu's Open as a chat tab (chat-menu): straight on to the tab.
-    if (this.peekMode && p.then === "tab") this.openAsTab(cx);
+  }
+
+  // A stopped view that is drawn again is still the person's chat (seen on macOS, 22 Dec 2026: the chat stayed on
+  // screen as "connected" with no link, and every send failed until Herdr restarted). So it starts again. Not within
+  // REVIVE_MS of the stop: Herdr may draw a view that is going away once more.
+  revive(cx) {
+    if (!this.closed || Date.now() - this.closedAt < REVIVE_MS) return;
+    chatlog("view revived", { chat: this.chat, stoppedFor: Date.now() - this.closedAt });
+    this.closed = false;
+    try {
+      (globalThis[LIVE_VIEWS] ??= new Set()).add(this);
+      owners.set(this.uid, this);
+      this.conn = this.conn.renew();
+      this.openDebug(cx);
+      this.startTasks(cx);
+      chatFlush(cx);
+    } catch (e) {
+      // The view's build was replaced: its tasks can't start, and the new build draws the chat.
+      chatlog.error("view revive", e);
+      this.stopTasks();
+    }
   }
 
   armFastHide(cx) {
@@ -3369,6 +3400,9 @@ export default class HerdrChat extends View {
     if (this.viewer) { this.viewer.close?.(); return; }
     if (this.termbar) { this.termbar.dispose?.(); return; }
     this.closed = true;
+    this.closedAt = Date.now();
+    chatlog("view stopped", { chat: this.chat, by: String(new Error().stack).slice(0, 400) });
+    chatlog.flush?.(true);
     this.tickTimer?.cancel?.();
     this.tickTimer = null;
     this.fastTimer?.cancel?.();
@@ -3952,6 +3986,7 @@ export default class HerdrChat extends View {
   render(cx) {
     if (this.viewer) return this.viewer.render(cx);
     if (this.termbar) return this.termbar.render(cx);
+    this.revive(cx);
     // The host's hidden pane took the focus (agent.focus, the agents list, cmd-]): a
     // focus change re-renders, so give it back now, not on the next tick.
     const fp = focused()?.pane;
