@@ -187,9 +187,11 @@ function visit(layout, from, to, dt = 0.05) {
   let talked = false, prev = null, walked = 0;
   for (let t = 0; t < 600 && s.errand; t += dt) {
     step();
-    // One way, there or back, takes about 12 s at the most.
+    // One way, there or back, takes about 12 s at the most; only a walk held at the top pace of 3 may take longer.
     walked = s.errand && s.errand.phase !== "talk" ? walked + dt : 0;
-    if (walked > 12.2) return `one way takes over 12 s (${s.errand.phase})`;
+    const pace = s.errand?.pace ?? 0;
+    if (pace > 3) return `faster than 3 times (${pace})`;
+    if (walked > (pace === 3 ? 16 : 12.2)) return `one way takes ${walked.toFixed(1)} s (${s.errand.phase})`;
     if (s.card && s.state === "walk") {
       const own = [home, seat].some((q) => q.card === s.card && q.col === s.col && q.row === s.row);
       if (!own && !isWalkable(s.card, s.col, s.row)) return `walked through furniture at ${s.card} ${s.col},${s.row}`;
@@ -208,7 +210,7 @@ function visit(layout, from, to, dt = 0.05) {
 }
 
 for (const n of [3, 15, 40]) {
-  test(`a message is walked over and back between every pair of ${n} rooms, each way within 12 s, at 650, 900 and 1700`, () => {
+  test(`a message is walked over and back between every pair of ${n} rooms, each way within 12 s or at the top pace, at 650, 900 and 1700`, () => {
     const ids = roomsOf(n);
     assert.equal(ids.length, n);
     const bad = [];
@@ -408,7 +410,7 @@ test("a long walk is brisk at one pace from door to door, and its steps keep up;
       const pace = mean(full(l.street)) / (150 * 0.01);
       // What the way needs: its length at today's speeds, over the longest a walk may take.
       const sec = routeLength(routeBetween(layout, "keep", brisk ? ids.at(-1) : "smith-1:builder")) / 150;
-      assert.ok(brisk ? sec > 11.5 && pace >= sec / 11.5 - 0.01 && pace <= (sec + 6) / 11.5 : Math.abs(pace - 1) < 0.01, `pace ${pace} for ${sec} s of hallway`);
+      assert.ok(brisk ? sec > 11.5 && pace >= Math.min(3, sec / 11.5) - 0.01 && pace <= Math.min(3, (sec + 6) / 11.5) + 0.01 : Math.abs(pace - 1) < 0.01, `pace ${pace} for ${sec} s of hallway`);
       assert.ok(full(l.street).length > l.street.length * 0.8, "one pace for the whole walk");
       // The feet: one frame per 0.15 s at today's pace, faster by the same factor when hurrying (no sliding).
       assert.ok(Math.abs(mean(l.frames) - 0.15 / pace) < 0.012, `frame ${mean(l.frames)} at pace ${pace}`);
@@ -421,4 +423,30 @@ test("walks that are not errands keep their calm pace however far they go", () =
   const pl = new Map([["s", place("keep", "keep-1")]]);
   const legs = gait(layout, pl, "s", () => pl.set("s", place(ids.at(-1), seatOf(ids.at(-1)))));
   assert.ok(Math.abs(mean(full(legs[0].street)) - 1.5) < 0.01);
+});
+
+test("the longest walks are held at 3 times today's pace, so every step frame is drawn", () => {
+  const ids = roomsOf(40), layout = layoutHall(ids, 500, Infinity);
+  let worst = null;
+  for (const to of ids.slice(1)) {
+    const way = routeLength(routeBetween(layout, "keep", to));
+    if (!worst || way > worst.way) worst = { to, way };
+  }
+  assert.ok(worst.way / 150 > 3 * 11.5, `${worst.way} px needs more than 3 times`);
+  const actors = new Map();
+  const pl = new Map([["s", place("keep", "keep-1")], ["r", place(worst.to, seatOf(worst.to))]]);
+  stepActors(actors, pl, 0.05, { layout });
+  assert.ok(startErrand(actors, "s", "r"));
+  const s = actors.get("s"), moved = new Set();
+  let prev = null, street = false;
+  for (let t = 0; t < 60 && s.errand?.phase !== "talk"; t += 0.05) {
+    stepActors(actors, pl, 0.05, { layout });
+    // Going out of a door or in by one starts the step cycle over: compare only within a room or a hallway.
+    if (s.state !== "walk" || Boolean(s.street) !== street) { prev = null; street = Boolean(s.street); }
+    if (s.state !== "walk" || s.errand?.phase !== "go") continue;
+    assert.equal(s.errand.pace, 3);
+    if (prev !== null) moved.add((s.frame - prev + 4) % 4);
+    prev = s.frame;
+  }
+  assert.ok(!moved.has(2) && !moved.has(3), `frames skipped: ${[...moved]}`);
 });

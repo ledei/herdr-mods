@@ -12,6 +12,8 @@ export const WALK_TILES_PER_SEC = 3;
 export const STREET_PX_PER_SEC = 150;
 /** An errand's walk, one way, takes at most this long: a longer one is walked faster from its first step to its last. */
 export const ERRAND_MAX_SEC = 11.5;
+/** But never faster than this: above it a walking frame is shorter than a 50 ms tick and gets skipped. */
+export const ERRAND_MAX_PACE = 3;
 export const WALK_FRAME_DURATION_SEC = 0.15;
 export const TYPE_FRAME_DURATION_SEC = 0.3;
 /** Frame order inside a direction row of the sheet: walk1-3, type1-2, read1-2, seated. */
@@ -58,7 +60,8 @@ const paceOf = (a) => a.errand?.pace || 1;
 /** The steps follow the pace, so the feet do not slide. */
 function walkFrame(a) {
   const sec = WALK_FRAME_DURATION_SEC / paceOf(a);
-  while (a.frameTimer >= sec) { a.frameTimer -= sec; a.frame = (a.frame + 1) % 4; }
+  // One frame a tick at most, and no backlog from standing still: none is skipped.
+  if (a.frameTimer >= sec) { a.frameTimer = Math.min(a.frameTimer - sec, sec); a.frame = (a.frame + 1) % 4; }
 }
 
 /** The pace that gets `a` from where it stands to `g` within ERRAND_MAX_SEC. */
@@ -71,7 +74,7 @@ function errandPace(a, g, layout) {
     if (!out || !into || !way) return 1;
     sec = (tiles(a.card, a, out) + tiles(g.card, into, g)) / WALK_TILES_PER_SEC + routeLength(way) / STREET_PX_PER_SEC;
   }
-  return Math.max(1, sec / ERRAND_MAX_SEC);
+  return Math.min(ERRAND_MAX_PACE, Math.max(1, sec / ERRAND_MAX_SEC));
 }
 
 function snap(a) { const c = tileCenter(a.col, a.row); a.x = c.x; a.y = c.y; }
