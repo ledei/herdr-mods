@@ -222,7 +222,8 @@ export function assignRooms(nodes, memo, opts = {}) {
   const seatsIn = (card, prefix) => numbered(roomOf(card), prefix).map((slot) => ({ card, slot, ...slotOf(card, slot) }));
   const candidates = {
     keep: [...seatsIn("keep", "keep"), ...seatsIn("keep", "stand")],
-    council: [...seatsIn("council", "council"), ...seatsIn("council", "stand")],
+    // The first people at the table sit apart (the board), so their names have room.
+    council: [...[1, 3, 4, 6, 2, 5].map((i) => seatsIn("council", "council")[i - 1]), ...seatsIn("council", "stand")],
     hearth: seatsIn("hearth", "lounge"),
   };
 
