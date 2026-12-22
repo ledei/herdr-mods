@@ -270,6 +270,16 @@ test('approve from a terminal that belongs to an agent of any quest is refused; 
   await assert.rejects(shell.approve(u.id, { terminal: 't11' }), /only the person approves/i);
 });
 
+test('a post as the person from an agent\'s terminal is refused; from the app or the person\'s own shell it is not', async () => {
+  const s = await proposed();
+  for (const terminal of ['t1', 't11']) await assert.rejects(s.srv.personPost(s.id, '#3 yes', { terminal }), /only the person posts as the person/i, terminal);
+  assert.equal(s.posts(s.id).some((p) => p.as_person), false);
+  await s.srv.personPost(s.id, 'mine', { terminal: 't77' });
+  const app = createServer({ appHome: s.appHome, exec: async () => ({ code: 0, stdout: '{}', stderr: '' }), watchdogMs: 0, env: {}, parentCommand: () => '/Applications/Herdr.app/Contents/MacOS/Herdr\n' });
+  await app.personPost(s.id, 'from the panel', { terminal: 't11' });
+  assert.equal(s.posts(s.id).filter((p) => p.as_person).length, 2);
+});
+
 test('approve finds an agent that moved to another terminal by its chat', async () => {
   const s = await proposed();
   const chats = path.join(s.appHome, 'data', 'herdr-chat', 'chats');

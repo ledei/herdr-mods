@@ -1326,7 +1326,8 @@ export function createServer({
 
   // The person's message from the Quest panel (CLI only, not a tool): stored as the person, always wakes the coordinator,
   // plus the agents it names, or everyone when it names none.
-  function runPersonPost(swarmId, text) {
+  async function runPersonPost(swarmId, text, { terminal } = {}) {
+    refuseAgent(terminal, 'Only the person posts as the person', 'use swarm_post instead');
     return runSwarmPost({ swarm_id: swarmId, from: PERSON, text }, { person: true });
   }
 
@@ -1598,14 +1599,14 @@ export function createServer({
     return { swarmId: id, ok: true, stage: 'council', warnings: check.warnings, next: 'Stop and wait at the Council: the person approves in the Quest panel. Do not spawn writers.' };
   }
 
-  // An agent's terminal, in any quest, does not approve. The person's button always may: the app starts this command itself,
+  // An agent's terminal, in any quest, does not approve, nor post as the person. The person's button always may: the app starts this command itself,
   // also when Herdr was opened from an agent's terminal and passes that terminal's id on.
-  function refuseAgentApproval(terminal) {
+  function refuseAgent(terminal, only = 'Only the person approves a plan', instead = 'wait for the approval instead') {
     if (!terminal) return;
     const mine = chatIdentity({ terminal });
     const quest = listSwarms(appHome).find((s) => seatIn(s.swarmId, terminal, mine));
     if (!quest || /\/Herdr\.app\/Contents\/MacOS\/|(^|\/)herdr-app$/.test(String(parentCommand() ?? '').trim())) return;
-    throw new Error(`Only the person approves a plan, in the Quest panel. This terminal (${terminal}) belongs to @${seatIn(quest.swarmId, terminal, mine)} of quest "${quest.swarmId}": wait for the approval instead.`);
+    throw new Error(`${only}, in the Quest panel. This terminal (${terminal}) belongs to @${seatIn(quest.swarmId, terminal, mine)} of quest "${quest.swarmId}": ${instead}.`);
   }
 
   // CLI only (not a tool): the person's approval, from the Quest panel. `sha` is the sha256 of the plan text the person is
@@ -1613,7 +1614,7 @@ export function createServer({
   async function runSwarmApprove(swarmId, { sha, terminal } = {}) {
     const id = assertValidSwarmId(swarmId);
     if (sha !== undefined && !/^[0-9a-f]{64}$/i.test(sha)) throw new Error('--sha takes the sha256 of the plan text on screen (64 hex characters); leave it out when it is not known.');
-    refuseAgentApproval(terminal);
+    refuseAgent(terminal);
     const { approved, entry } = withSwarmLock(appHome, id, () => approveLocked(id, sha?.toLowerCase()));
     const { delivered } = await deliver(id, readMembers(appHome, id), entry);
     if (!approved) throw new Error('The plan file changed since it was proposed: it is back to drafting, and the coordinator has been asked to propose it again.');
@@ -1679,8 +1680,9 @@ export function createServer({
         if (!plan.finishLine) throw new Error(newRules(plan) ? 'There is no approved finish line yet: before approval, change "## Done when" in the plan itself.' : 'This quest is older than the finish line rule: ask without finish_line.');
         decision.was = plan.finishLine.text;
       }
-      const { question } = decision.kind === 'answered' ? answeredQuestion(decision, readPosts(appHome, id)) : {};
-      const changes = question?.finish_line && decision.approved;
+      const { question, approved } = decision.kind === 'answered' ? answeredQuestion(decision, readPosts(appHome, id)) : {};
+      if (approved !== undefined) decision.approved = approved;
+      const changes = approved === true;
       if (changes && stageOf(plan) !== 'forge') throw new Error(`The finish line changes only while the quest runs (stage forge); this one is at ${stageOf(plan)}.`);
       const entry = postDecision(id, decision);
       if (changes) updatePlan(appHome, id, (p) => Object.assign(p, { finishLine: { text: question.finish_line, changedBy: entry.seq }, updatedAt: now() }));
@@ -2203,7 +2205,6 @@ export function createServer({
         person_post: { type: 'integer', minimum: 1, description: 'answered: the number of the person\'s post.' },
         step: { type: 'string', description: 'stopped: the step\'s number, or "whole".' },
         finish_line: { type: 'string', description: 'ask, only to change the approved finish line: the whole new "Done when" text.' },
-        approved: { type: 'boolean', description: 'answered, for a question with finish_line: did the person say yes?' },
       },
       required: ['swarm_id', 'kind'],
       run: (args) => runSwarmDecide(args),
@@ -2591,7 +2592,7 @@ async function runCli(argv) {
     try {
       const text = argv.slice(2).join(' ').trim();
       if (!argv[1] || !text) throw new Error('usage: herdr-swarm post-person <swarm_id> <text>');
-      const r = await srv.personPost(argv[1], text);
+      const r = await srv.personPost(argv[1], text, { terminal: process.env.HC_TERMINAL_ID });
       console.log(JSON.stringify({ ok: true, data: { seq: r.seq, mentions: r.mentions, delivered: r.delivered } }));
       return 0;
     } catch (e) {

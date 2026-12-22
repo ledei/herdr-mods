@@ -208,18 +208,22 @@ test('finish line: it changes only when the person names the question, and the r
   assert.match(s.posts().at(-1).text, /ends with 0 failures[^]*at most 3 failures/, 'the question shows the old and the new line');
   const answer = (args) => s.call('swarm_decide', { kind: 'answered', what: 'using it', answers: seq, person_post: s.posts().findLast((p) => p.as_person).seq, ...args });
   await s.srv.personPost(s.id, 'nice work');
-  await assert.rejects(answer({ approved: true }), new RegExp(`does not name #${seq}`));
-  await s.srv.personPost(s.id, `#${seq} fine, three is ok`);
-  await assert.rejects(answer(), /approved/);
+  await assert.rejects(answer(), new RegExp(`#${seq} yes`));
+  for (const unclear of [`#${seq} hm, why?`, `#${seq}0 yes`, `#${seq} yes, or wait: #${seq} no`]) {
+    await s.srv.personPost(s.id, unclear);
+    await assert.rejects(answer(), new RegExp(`#${seq} yes`), unclear);
+  }
+  await assert.rejects(answer({ approved: true }), /Unknown argument/, 'the coordinator does not say what the person meant');
+  await s.srv.personPost(s.id, `#${seq}: Yes, three is ok`);
   assert.match(s.plan().finishLine.text, /0 failures/);
-  await answer({ approved: true });
+  await answer();
   assert.match(s.plan().finishLine.text, /at most 3/);
   await assert.rejects(s.call('swarm_report', { text: 'x' }), /finish line/, 'the plan file has to say the same');
   s.write(PLAN.replace(DONE, OTHER));
   await s.call('swarm_report', { text: 'Built.' });
   const { text } = s.posts().at(-1);
   assert.match(text, /^## Needs you\n- Nothing\.\n\n## Finish line\n- `npm test` ends with at most 3 failures/);
-  assert.match(text, /0 failures[^]*fine, three is ok/);
+  assert.match(text, /0 failures[^]*Yes, three is ok/);
 });
 
 test('finish line: a "no" from the person leaves it, and one can only be asked for once there is one', async () => {
@@ -229,7 +233,7 @@ test('finish line: a "no" from the person leaves it, and one can only be asked f
   await assert.rejects(s.call('swarm_decide', { ...ASK, finish_line: 'it works' }), /command/);
   const { seq } = await s.call('swarm_decide', { ...ASK, finish_line: '- `true`' });
   await s.srv.personPost(s.id, `#${seq} no`);
-  await s.call('swarm_decide', { kind: 'answered', what: 'it stays', answers: seq, person_post: seq + 1, approved: false });
+  await s.call('swarm_decide', { kind: 'answered', what: 'it stays', answers: seq, person_post: seq + 1 });
   assert.match(s.plan().finishLine.text, /0 failures/);
 });
 
@@ -326,7 +330,7 @@ test('lock: the finish line a report shows is the one the quest ends with', asyn
   const s = await setup().approve();
   const { seq } = await s.call('swarm_decide', { ...ASK, finish_line: '- `true`' });
   await s.srv.personPost(s.id, `#${seq} yes`);
-  const answer = `await call('swarm_decide', { kind: 'answered', what: 'go', answers: ${seq}, person_post: ${seq + 1}, approved: true });`;
+  const answer = `await call('swarm_decide', { kind: 'answered', what: 'go', answers: ${seq}, person_post: ${seq + 1} });`;
   const { ends, err } = await between(s, 'board.jsonl', `await call('swarm_report', { text: 'x' });`, answer);
   assert.deepEqual(ends, [0, 1], err);
   assert.ok(s.posts().find((p) => p.kind === 'report').text.includes(s.plan().finishLine.text));

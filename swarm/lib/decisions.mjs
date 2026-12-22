@@ -18,9 +18,7 @@ export function readDecision(args) {
   if (!needs) throw new Error(`kind "${args.kind}" is not one of made, ask, answered or stopped.`);
   const missing = Object.keys(needs).filter((k) => !flat(args[k]));
   if (missing.length) throw new Error(`Not recorded. A decision of kind "${args.kind}" also needs ${missing.map((k) => `${k} (${needs[k]})`).join(', ')}.`);
-  // Only a question can carry another finish line, and only its answer says yes or no to it.
-  const extra = args.kind === 'ask' && flat(args.finish_line) ? { finish_line: readFinishLine(args.finish_line) }
-    : args.kind === 'answered' && typeof args.approved === 'boolean' ? { approved: args.approved } : {};
+  const extra = args.kind === 'ask' && flat(args.finish_line) ? { finish_line: readFinishLine(args.finish_line) } : {};
   return { kind: args.kind, ...extra, ...Object.fromEntries(Object.keys(needs).map((k) => [k, typeof args[k] === 'number' ? args[k] : String(args[k]).trim()])) };
 }
 
@@ -39,17 +37,17 @@ export function answeredQuestion(d, posts) {
   const reply = posts.find((p) => p.seq === d.person_post);
   if (!reply?.as_person) throw new Error(`#${d.person_post} is not a post by the person. Only they answer #${question.seq}; until then its default holds: ${question.default}`);
   if (reply.seq < question.seq) throw new Error(`#${reply.seq} was written before #${question.seq} was asked. Wait for an answer that comes after it.`);
-  if (question.finish_line) {
-    if (!new RegExp(`#${question.seq}(?!\\d)`).test(reply.text)) throw new Error(`#${reply.seq} does not name #${question.seq}. A new finish line needs the person's answer to that question: ask them to write #${question.seq} and yes or no.`);
-    if (typeof d.approved !== 'boolean') throw new Error(`Say what the person answered to the new finish line in #${reply.seq}: approved true or false.`);
-  }
-  return { question, reply };
+  if (!question.finish_line) return { question, reply };
+  // Another finish line is the person's own yes or no, in their words, not the coordinator's reading of them.
+  const said = new Set([...reply.text.matchAll(new RegExp(`#${question.seq}[\\s:,.*]{1,5}(yes|no|ja|nej)(?![\\p{L}\\p{N}])`, 'giu'))].map((m) => /^[yj]/i.test(m[1])));
+  if (said.size !== 1) throw new Error(`#${reply.seq} does not answer it. A new finish line needs the person's own answer: ask them to write "#${question.seq} yes" or "#${question.seq} no".`);
+  return { question, reply, approved: [...said][0] };
 }
 
 /** The board post for a decision; `seq` is the number it gets. */
 export function decisionText(d, seq) {
   if (d.kind === 'made') return `Decided: ${d.what}\nWhy: ${d.why}\nEvidence: ${d.evidence}\nUndo: ${d.undo}`;
-  if (d.kind === 'ask') return `Question for you: ${d.what}\nWhy it is yours: ${d.why}\n${d.finish_line ? `Finish line you approved:\n${d.was}\nNew finish line:\n${d.finish_line}\n` : ''}Until you answer: ${d.default}\nThe work goes on around it. To answer, write #${seq} and what you want in the Quest panel.`;
+  if (d.kind === 'ask') return `Question for you: ${d.what}\nWhy it is yours: ${d.why}\n${d.finish_line ? `Finish line you approved:\n${d.was}\nNew finish line:\n${d.finish_line}\n` : ''}Until you answer: ${d.default}\nThe work goes on around it. To answer, write ${d.finish_line ? `"#${seq} yes" or "#${seq} no"` : `#${seq} and what you want`} in the Quest panel.`;
   if (d.kind === 'answered') return `You answered #${d.answers} in #${d.person_post}. Now: ${d.what}`;
   return `Stopped ${/^\d+$/.test(d.step) ? `step ${d.step}` : d.step}: ${d.why}\nNeeded: ${d.what}`;
 }
