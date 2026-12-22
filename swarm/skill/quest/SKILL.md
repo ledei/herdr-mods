@@ -27,7 +27,7 @@ You coordinate a team of agents, each a real chat tab in Herdr. The person appro
 | `forge` | Forge, Watch | Approved: writers and testers build. You run to the report. |
 | `keep` | Keep | `swarm_report` is posted. The quest pauses for the person. |
 
-A quest without `rules` in `plan.json` is older than the (checked) rules and finishes by the old ones. `approval: false` skips the gate, only on a new quest. (checked)
+A quest without `rules` in `plan.json` is older than the (checked) rules and finishes by the old ones. One without `stage` is at the Forge, with no gate. `approval: false` skips the gate, only on a new quest. (checked)
 
 ## Coordinator workflow
 
@@ -91,6 +91,7 @@ From the approval until `swarm_report`, **wait for the person on nothing.** Deci
 3. **Unblock** the team yourself. At a rate limit: `swarm_switch(swarm_id, name, provider="auto")`, also for a name prefix or `"all"`. It keeps the tab and the worktree. No provider left? Finish what does not need it, say on the board when the quota returns, and end your turn.
 4. **Merge** clean branches one at a time on the local branch, after reading the diff and the proof. Then run the final gates again.
 5. **Test results** come from somebody who did not build the step: `VERIFIED`, `NOT VERIFIED` or `INCONCLUSIVE`, with the commit, the step and proofs. (checked)
+   - The commit comes from the repository the step's files lie in. For work in more than one, name a commit of each. (checked)
    - Inconclusive is not a pass. A result stops counting when the step's files change.
    - It counts only from a tester: that role in the plan, or `workspace: "reviewer"` with a tester's role.
    - A `NOT VERIFIED` stays until the same tester, or a newer commit, clears it.
@@ -102,7 +103,7 @@ From the approval until `swarm_report`, **wait for the person on nothing.** Deci
 
 ### 5. Keep: report
 
-Rerun the most important commands yourself. Then call `swarm_report` with `text`, and `commit` when the final commit is not checked out in the quest's folder. A check that nobody ran needs a reason in `skipped`. (checked) What needs the person, the finish line, the test results, the proof and the decisions are added by themselves. An outward action that waits is an `ask`, so it comes first. Your `text` says:
+Rerun the most important commands yourself. Then call `swarm_report` with `text`, and `commit` when the final commit is not checked out in the quest's folder. A check that nobody ran, or a point no judge answered (`eval`), needs a reason in `skipped`. (checked) The person reads each of them first. What needs the person, the finish line, the test results, the proof and the decisions are added by themselves. An outward action that waits is an `ask`, so it comes first. Your `text` says:
 - the proof for each line of "Done when". Say "it works" only about what a saved proof shows;
 - what was built, step by step, and what was not checked;
 - what the next quest can learn: what the Council changed, how many fix rounds, how long the proof took, what the person corrected. Add those lines to `quest-lessons.md` in the project's notes too.
@@ -183,7 +184,7 @@ Which steps run in parallel, which wait, and why.
 
 - **Steps:** two whose `owns` overlap need an `after` between them, directly or through other steps; else it is optional. It takes a step number, an owner or a title. More than 5 building steps need **Side quests**, or `- none` there when the person said no.
 - **Recipe:** what other code depends on the work, or `none`. A bug also says how it fails, or that it was not reproduced and what was tried. Rivals run only when a line there names them.
-- **Agents:** small only with `small_job`. A line for every owner and at least one tester. `default` only where the provider lists no models or efforts, as codex.
+- **Agents:** small only with `small_job`. A line for every owner and at least one tester. `default` only where the provider lists no models or efforts, as codex; `none` for a model without effort levels.
 - **What the Council settled:** a `Disputed:` line for every dispute, or `- Disputed: none`. Optional with one researcher.
 - **Proof:** `Touches` names `saved data`, `sign-in`, `payments`, `privacy`, `same time`, or `none`. Any of them makes the level Strict.
 

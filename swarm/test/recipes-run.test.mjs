@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { usedUp } from '../lib/quota.mjs';
 import { updatePlan } from '../lib/store.mjs';
 import { planText, setup } from './fake/side-run.mjs';
@@ -55,6 +56,18 @@ test('question: nobody gets a place to write in, at any stage, and there is no p
   const build = await setup().approve();
   await build.add('build', { step: '1' });
   assert.deepEqual(build.started(), ['build'], 'any other quest builds as before');
+});
+
+test('refused in words for the person, who can start an agent in the panel too; what an agent does about it is apart', async () => {
+  const forPerson = (words, todo) => (e) => {
+    assert.match(e.message, words);
+    assert.doesNotMatch(e.message, /workspace|recipe:|swarm_/);
+    assert.match(e.todo, todo);
+    return true;
+  };
+  await assert.rejects((await question()).add('dev'), forPerson(/@dev was not started: this quest is a question, so no agent can change files\./, /workspace: "reviewer"[^]*swarm_plan with recipe: "build"/));
+  const s = await setup(planOf(LINKED, CHALLENGERS)).approve({ recipe: 'build' });
+  await assert.rejects(s.add('red'), forPerson(/@red was not started: it looks for what is wrong, so it only reads\./, /workspace: "reviewer"/));
 });
 
 test('question: ends at the Keep with an answer that has its sources and a recommendation', async () => {
@@ -328,6 +341,33 @@ test('challenge: asked for below Strict too when other code depends on the work,
   assert.equal(asked.match(/\(challenge\)/g).length, 1, 'Strict asks for it already');
 });
 
+test('challenge: in two repositories a finding counts once, a proof may be about either, and a refused report saves no decision', async () => {
+  const s = setup(planOf(LINKED, { steps: [{ id: 1, owns: 'src/p1/, ../other/db/' }] }));
+  const other = path.join(s.tmp, 'other');
+  fs.mkdirSync(other);
+  execFileSync('git', ['-C', other, 'init', '-q', '-b', 'main']);
+  s.commit(other, { 'db/r': '1' });
+  await s.approve({ recipe: 'build' });
+  const [a, b] = [s.commit(s.cwd, { 'src/p1/a.js': 'a\n' }), s.commit(other, { 'db/r': '2' })];
+  await s.add('check', { workspace: 'reviewer' });
+  await challenger(s, 'red', 'sonnet', { effort: 'high', reason: 'it challenges the code' });
+  const proof = { command: 'npm test', output: '5 pass, 0 fail', exit: 0 };
+  await s.post('check', `VERIFIED ${a}, ${b} step 1`, { proofs: [proof], touches: ['none'] });
+  await s.post('red', 'I read both', { kind: 'review', proofs: [{ ...proof, commit: b, check: 'challenge' }], findings: [] });
+  // The last look at the whole: one post, one commit of each, and something it found.
+  const { seq } = await s.post('check', `VERIFIED ${a}, ${b} whole quest`, { proofs: [proof, { ...proof, check: 'nearby' }], touches: ['none'], findings: [{ what: 'The key is readable', security: true }] });
+  const decisions = () => s.posts().filter((p) => p.kind === 'decision').length;
+  const before = decisions();
+  await assert.rejects(report(s, { skipped: [{ check: 'eval', why: 'nobody was there to judge' }] }), (e) => e.message.match(new RegExp(`#${seq}\\.1`, 'g')).length === 1);
+  assert.equal(decisions(), before);
+  await answer(s, { same: [`${seq}.1`], outcome: 'dismissed', why: 'it is the public one', checked: 'read keys.js:4' });
+  await report(s, { skipped: [{ check: 'eval', why: 'nobody was there to judge' }] });
+  assert.equal(decisions(), before + 1);
+  assert.equal(last(s).match(/The key is readable/g).length, 1);
+  assert.match(last(s), /Dismissed, found by 1 model, security: The key is readable/);
+  assert.match(last(s), /## Challenge\n- 2 models looked/);
+});
+
 // ---- Rivals, and which models ----
 
 /** What the usage panel saved: these providers have nothing left. */
@@ -417,8 +457,8 @@ test('models: the quota of Antigravity for other makers counts for every model o
 
 test('challenge: a challenger hears how to send what it found, signs off with it, and never works in a place to write or gives a test result', async () => {
   const s = await built(planOf(LINKED, CHALLENGERS));
-  await assert.rejects(s.add('red'), /challenger only reads.*workspace: "reviewer"/);
-  await assert.rejects(s.add('third', { role: 'Challenger of the code', provider: 'claude', model: 'haiku', effort: 'high', reason: 'one more' }), /challenger only reads/);
+  await assert.rejects(s.add('red'), /it only reads/);
+  await assert.rejects(s.add('third', { role: 'Challenger of the code', provider: 'claude', model: 'haiku', effort: 'high', reason: 'one more' }), /it only reads/);
   const old = await setup().start({ approval: false });
   await old.add('red', { role: 'challenger', workspace: 'split' });
   assert.deepEqual(old.started(), ['red'], 'a quest from before these rules goes on as it was');

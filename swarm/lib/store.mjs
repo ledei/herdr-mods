@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { approvedPart, putBack } from './approved.mjs';
 import { designsBriefLines } from './designs.mjs';
+import { damaged, whole } from './side-quests.mjs';
 
 export const SWARM_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 export const MEMBER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
@@ -319,7 +320,7 @@ const NEW_RUN = () => ({ pause: null, limit: null, runs: 0, starting: {}, held: 
 const mustExist = (appHome, swarmId) => { if (!fs.existsSync(swarmPaths(appHome, swarmId).plan)) throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`); };
 /** A saved file that has to be readable: a damaged one must never look like "nothing saved". */
 function readWhole(file, what) {
-  try { return readJson(file, null); } catch (e) { throw new Error(`${what} cannot be read (${file}: ${e.message}). Start nobody and put the file back from a copy.`); }
+  try { return readJson(file, null); } catch (e) { throw damaged(`${what} cannot be read (${file}: ${e.message}).`); }
 }
 
 export const readRun = (appHome, swarmId) => ({ ...NEW_RUN(), ...readWhole(swarmPaths(appHome, swarmId).run, 'How the quest is paused') });
@@ -335,7 +336,9 @@ export const updateRun = (appHome, swarmId, change) => withSwarmLock(appHome, sw
 export function readLists(appHome, swarmId, plan = readPlan(appHome, swarmId)) {
   if (!plan?.sideQuests) return null;
   const file = swarmPaths(appHome, swarmId).sideQuests;
-  return readWhole(file, 'The saved side quests') ?? (() => { throw new Error(`The saved side quests are gone (${file}). Start nobody and put the file back from a copy.`); })();
+  const lists = readWhole(file, 'The saved side quests');
+  if (lists === null) throw damaged(`The saved side quests are gone (${file}).`);
+  return whole(lists);
 }
 export const writeLists = (appHome, swarmId, lists) => withSwarmLock(appHome, swarmId, () => {
   mustExist(appHome, swarmId);

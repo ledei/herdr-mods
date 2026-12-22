@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { updateMembers, updatePlan, writeLists } from '../lib/store.mjs';
-import { BIN, inShell, planText, proofAt, running, setup, standIns, THREE_STEPS, TWO, until } from './fake/side-run.mjs';
+import { BIN, inShell, planText, proofAt, PROVEN, running, setup, standIns, THREE_STEPS, TWO, until } from './fake/side-run.mjs';
 
 // ---- Pause and Resume, for every quest ----
 
@@ -462,4 +462,108 @@ test('a post and a change to the lists get through however often others were qui
   const second = busy(44);
   await s.side('change');
   assert.equal(second(), 44);
+});
+
+/** A quest whose first step has files in two repositories, both built and on the lists. */
+async function inTwoRepos({ owns = (other) => `src/p1/, ${other}/src/` } = {}) {
+  const s = setup();
+  const other = path.join(s.tmp, 'api');
+  fs.mkdirSync(other);
+  execFileSync('git', ['-C', other, 'init', '-q', '-b', 'main']);
+  s.commit(other, { 'readme.md': '1\n' });
+  s.write({ steps: [{ id: 1, owns: owns(other) }, { id: 2, owns: `${other}/docs/` }, { id: 3 }], quests: TWO });
+  await s.approve();
+  for (const q of s.lists().quests) await s.add(q.coordinator);
+  const a = standIns(s);
+  await a.lane('housec', { task: '1', lane: 'builder' });
+  s.commit(other, { 'src/b.js': 'b\n' });
+  await s.side('change', { files: ['src/b.js'], repo: other, step: '1' }, 'housec');
+  const head = () => execFileSync('git', ['-C', other, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const checked = () => s.lists().files.map((f) => [f.path, f.check?.commit ?? null]);
+  const proofs = (...commits) => ({ proofs: commits.map((commit) => ({ ...PROVEN.proofs[0], commit })), touches: ['none'] });
+  return { s, a, other, head, checked, proofs };
+}
+
+test('a test result names a commit in each repository its files are in, and each file counts as checked at its own', async () => {
+  const { s, a, other, head, checked, proofs } = await inTwoRepos();
+  await s.add('check-1', { step: '1', lane: 'checker' }, 'housec');
+  await assert.rejects(s.post('check-1', `VERIFIED ${a.head()} step 1`, proofs(a.head())), (e) => /step 1 also changed files in /.test(e.message) && e.message.includes(other));
+  assert.deepEqual([checked().map(([, at]) => at), s.lists().tasks[0].lanes.checker.state], [[null, null], 'running'], 'nothing is half saved');
+  await s.post('check-1', `VERIFIED ${a.head()}, ${head()} step 1`, proofs(undefined));
+  assert.deepEqual(checked(), [['src/p1/a.js', a.head()], ['src/b.js', head()]]);
+  assert.equal(s.lists().tasks[0].lanes.checker.state, 'done');
+});
+
+test('a result for older code in one of the repositories is refused', async () => {
+  const { s, a, other, head, checked, proofs } = await inTwoRepos();
+  const old = head();
+  s.commit(other, { 'src/b.js': 'newer\n' });
+  await s.side('change', { files: ['src/b.js'], repo: other, step: '1' }, 'housec');
+  await s.add('check-1', { step: '1', lane: 'checker' }, 'housec');
+  await assert.rejects(s.post('check-1', `VERIFIED ${a.head()}, ${old} step 1`, proofs(undefined)), /older code: src\/b\.js changed/);
+  assert.deepEqual(checked().map(([, at]) => at), [null, null]);
+});
+
+test('a case, the journey and a file outside the step\'s own repository are tested where their files are', async () => {
+  const { s, a, other, head, checked, proofs } = await inTwoRepos({ owns: () => 'src/p1/' });
+  await s.add('check-1', { step: '1', lane: 'checker' }, 'housec');
+  const say = `VERIFIED ${a.head()} step 1`;
+  const cases = [{ id: s.lists().cases.find((c) => c.quest === 's1').id, result: 'pass' }];
+  await assert.rejects(s.post('check-1', say, { ...proofs(a.head()), cases }), (e) => e.message.includes(other));
+  await s.post('check-1', say.replace(' step', `, ${head()} step`), { ...proofs(undefined), cases });
+  assert.deepEqual(checked().map(([, at]) => at), [a.head(), head()]);
+  assert.equal(s.lists().cases.find((c) => c.id === cases[0].id).result, 'pass');
+  await s.add('check-2', { workspace: 'reviewer' });
+  const journey = { cases: [{ id: 'journey', result: 'pass' }] };
+  await assert.rejects(s.post('check-2', `VERIFIED ${a.head()} whole quest`, { ...proofs(a.head()), ...journey }), (e) => e.message.includes(other));
+  await s.post('check-2', `VERIFIED ${a.head()}, ${head()} whole quest`, { ...proofs(undefined), ...journey });
+  assert.equal(s.lists().cases.find((c) => c.id === 'journey').result, 'pass');
+});
+
+test('git that does not answer: a result for the lists is refused for now, not kept half', async () => {
+  const { s, a, proofs } = await inTwoRepos();
+  await s.add('check-1', { step: '1', lane: 'checker' }, 'housec');
+  const at = a.head();
+  s.hooks['git -C'] = (args) => { if (args.includes('--show-prefix')) return { code: 124, stdout: '', stderr: '' }; };
+  await assert.rejects(s.post('check-1', `VERIFIED ${at} step 1`, proofs(undefined)), /Not posted: git did not answer, so nobody knows which code/);
+  delete s.hooks['git -C'];
+  assert.equal(s.lists().tasks[0].lanes.checker.state, 'running');
+});
+
+test('what the panel shows is in words for a person; what an agent should do is a field of its own', async () => {
+  const s = await running();
+  const agentWords = /Start nobody|withoutRecord|force: true|--seen|swarm_/;
+  const lists = path.join(s.appHome, 'data', 'herdr-swarm', s.id, 'side-quests.json');
+  const good = fs.readFileSync(lists, 'utf8');
+  for (const [text, words] of [['{"half', /cannot be read/], ['{}', /are damaged/]]) {
+    fs.writeFileSync(lists, text);
+    const r = await s.cli(['pause', s.id, 'Trust'], inShell);
+    assert.deepEqual([r.ok, words.test(r.error), agentWords.test(r.error), r.todo], [false, true, false, 'Start nobody and put the file back from a copy.'], r.error);
+  }
+  await assert.rejects(s.side('next', {}, 'housec'), (e) => /damaged/.test(e.message) && /Start nobody/.test(e.todo));
+  fs.writeFileSync(lists, good);
+  await s.add('build-1', { step: '1', lane: 'builder' }, 'housec');
+  fs.writeFileSync(path.join(s.members()['build-1'].worktreePath, 'x.js'), 'x');
+  const closing = () => s.cli(['call', 'swarm_kill', JSON.stringify({ swarm_id: s.id, name: 'all' })], { HC_TERMINAL_ID: 't1' });
+  const dirty = await closing();
+  assert.deepEqual([/uncommitted changes/.test(dirty.error), agentWords.test(dirty.error), /force: true/.test(dirty.todo)], [true, false, true]);
+  s.commit(s.members()['build-1'].worktreePath, { 'x.js': 'x' });
+  const ahead = await closing();
+  assert.deepEqual([/1 unmerged commit /.test(ahead.error), agentWords.test(ahead.error), /force: true/.test(ahead.todo)], [true, false, true]);
+});
+
+for (const [what, plan] of [['', {}], [', also when a step changed files outside its own', { owns: () => 'src/p1/' }]]) test(`a quest over two repositories runs to its report, which names the final commit of each${what}`, async () => {
+  const { s, a, head, checked } = await inTwoRepos(plan);
+  // Everybody who tests step 1, step 2 or the whole names both commits; step 3 lies in one.
+  const post = s.post;
+  s.post = (from, text, args = {}) => {
+    const both = /^VERIFIED \w+ (step [12]|whole quest)/.test(text);
+    return post(from, both ? text.replace(/^VERIFIED \w+/, (m) => `${m}, ${head()}`) : text, both ? { ...args, proofs: args.proofs.map(({ commit, ...p }) => p) } : args);
+  };
+  const rest = await a.all();
+  assert.equal(rest.coordinator.do, 'final', a.log.slice(-12).join('\n'));
+  assert.deepEqual([checked().length, checked().filter(([, at]) => !at).length], [4, 0], 'every file, in both repositories, is checked');
+  const text = await a.report();
+  assert.match(text, /^## Needs you\n- Nothing\./, text);
+  assert.ok(text.includes(head().slice(0, 7)) && text.includes(a.head().slice(0, 7)), text);
 });

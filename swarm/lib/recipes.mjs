@@ -150,9 +150,12 @@ export function checkRecipe(plan, recipe, file) {
 
 // ---- Question ----
 
+/** The error for an agent that cannot start: words for the person, and in `todo` what an agent does. */
+export const notStarted = (name, why, todo) => Object.assign(new Error(`@${name} was not started: ${why}.`), { todo });
+
 /** Why an agent cannot start in this workspace, or null. In a question nobody writes, whatever the stage and the approval. */
-export const startRefusal = (plan, workspace) => (plan?.recipe === 'question' && workspace !== 'reviewer'
-  ? 'This quest is a question, so no agent can change files: use workspace: "reviewer". Does the person want it built? Call swarm_plan with recipe: "build" or "bug"; it then needs a plan and their approval.'
+export const startRefusal = (plan, workspace, name) => (plan?.recipe === 'question' && workspace !== 'reviewer'
+  ? notStarted(name, 'this quest is a question, so no agent can change files', 'Use workspace: "reviewer". Does the person want it built? Call swarm_plan with recipe: "build" or "bug"; it then needs a plan and their approval.')
   : null);
 
 /** What the answer to a question lacks before it can be posted, in plain words; empty when it is complete. */

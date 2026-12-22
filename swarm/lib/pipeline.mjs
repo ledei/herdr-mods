@@ -62,7 +62,7 @@ function frozenProof(text) {
 }
 
 function designFailures(text, { questId, designs = [] }) {
-  // "Approved design" and "Designs" are the same section, written another way.
+  // "Approved design" and "Designs" are the same section, written another way. Under "Designs" a plan may also just talk.
   const body = section(text.replace(/^(#{1,6})[ \t]+designs:?[ \t]*$/gim, '$1 Approved designs'), 'Approved design');
   if (!body || /^[\s*_-]*none\b.{0,40}$/i.test(body)) return [];
   const save = `herdr-swarm design ${questId} add --canvas <folder> --board <name>`;
@@ -75,6 +75,7 @@ function designFailures(text, { questId, designs = [] }) {
     const saved = designs.some(({ board }) => upTo.endsWith(String(board).toLowerCase()) && !/[\w-]/.test(upTo.at(-String(board).length - 1) ?? ''));
     if (!saved) unsaved.push(body.slice(Math.max(0, end - 60), end).split(/[`"'*()/,;:\n]/).at(-1).trim() + '.dc.html');
   }
+  if (!named && section(text, 'Approved design') === null && !/\.(?:html?|png|jpe?g|svg|pdf|fig)\b/i.test(body)) return [];
   if (!named) return [`"## Approved designs" names no board. Write one line for each, or "None":\n## Approved designs\n- \`<Board>.dc.html\`: <what it shows>\nand save it: ${save}`];
   return [...new Set(unsaved)].slice(0, 5).map((board) => `the plan names the approved design "${board}", which was never saved with this quest. When the person has approved it, run: ${save}`);
 }
@@ -103,14 +104,16 @@ export function checkSmallJob(plan, small, readers) {
 const PLAN_CHECKS = [finishLineFailures, agentFailures, smallJobFailures, designFailures, proofFailures, recipeFailures];
 export const pipelineFailures = (text, context) => PLAN_CHECKS.flatMap((check) => check(text, context));
 
-const buildingIn = (text, agents) => buildingSteps(parseSteps(text), agents).map((s) => ({ id: s.id, name: stepName(s), owners: [s.owner.toLowerCase()], owns: s.owns }));
+const asBuilding = (s) => ({ id: s.id, name: stepName(s), owners: [s.owner.toLowerCase()], owns: s.owns });
+const buildingIn = (text, agents) => buildingSteps(parseSteps(text), agents).map(asBuilding);
 
 /** The building steps the report has to answer for: the approved ones, and any added to the plan file since. An edit there adds owners and paths to an approved step, and takes none away. */
 export function stepsToProve(plan, text) {
   const now = text ? buildingIn(text, plan.agents) : [];
   const approved = plan.building ?? [];
+  const file = text ? parseSteps(text).map(asBuilding) : []; // a tester who owns the step now is its owner too
   const both = approved.map((step) => {
-    const edited = now.find((s) => s.id === step.id);
+    const edited = file.find((s) => s.id === step.id);
     return edited ? { ...step, owners: [...step.owners, ...edited.owners], addedOwns: edited.owns.filter((p) => !step.owns.includes(p)) } : step;
   });
   return [...both, ...now.filter((s) => !approved.some((old) => old.id === s.id))].sort((a, b) => a.id - b.id);

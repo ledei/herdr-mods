@@ -29,6 +29,7 @@ export function planText({ steps = [{ id: 1 }, { id: 2 }], quests = null, kind =
  */
 export function setup(plan = {}, { platform = 'linux', now = undefined } = {}) {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'side-run-')));
+  process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
   const s = { tmp, appHome: path.join(tmp, 'app'), cwd: path.join(tmp, 'repo'), hcDir: path.join(tmp, 'hc'), planFile: path.join(tmp, 'plan-of-the-quest.md'), free: 80 };
   for (const dir of [s.appHome, s.cwd, s.hcDir]) fs.mkdirSync(dir);
   s.git = (...args) => execFileSync('git', ['-C', s.cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -46,7 +47,8 @@ export function setup(plan = {}, { platform = 'linux', now = undefined } = {}) {
   s.calls = [];
   const exec = async (file, args, opts) => {
     s.calls.push([path.basename(file), ...args]);
-    await s.hooks[`${path.basename(file)} ${args[0]}`]?.(args);
+    const instead = await s.hooks[`${path.basename(file)} ${args[0]}`]?.(args); // what a hook returns is the answer
+    if (instead) return instead;
     if (file === 'which') return { code: 0, stdout: `/bin/${args[0]}\n`, stderr: '' };
     if (file === 'memory_pressure') return { code: 0, stdout: `System-wide memory free percentage: ${s.free}%\n`, stderr: '' };
     return run(file, args, opts);
@@ -105,11 +107,11 @@ export async function running(plan = {}, opts) {
 }
 export const proofAt = (commit) => ({ proofs: [{ command: 'npm test', output: '5 pass, 0 fail', exit: 0, commit }], touches: ['none'] });
 export function standIns(s) {
-  const a = { n: 0, log: [], refused: [], most: 0, failing: {}, merging: Promise.resolve() };
+  const a = { merged: {}, n: 0, log: [], refused: [], most: 0, failing: {}, merging: Promise.resolve() };
   a.head = () => s.git('rev-parse', 'HEAD');
   const busy = () => { a.most = Math.max(a.most, s.lists().tasks.filter((t) => Object.values(t.lanes).some((l) => ['starting', 'running'].includes(l.state))).length); };
   /** One git command at a time in the main working tree, as the skill says. */
-  a.merge = (branch) => { a.merging = a.merging.then(() => s.git('merge', '-q', '--no-edit', branch)); return a.merging; };
+  a.merge = (branch, repo = s.cwd) => { a.merging = a.merging.then(() => s.git('-C', repo, 'merge', '-q', '--no-edit', branch)); return a.merging; };
   a.build = async (name, files) => {
     const m = s.members()[name];
     s.commit(m.worktreePath, files);
@@ -127,7 +129,8 @@ export function standIns(s) {
   };
   a.work = async (name, { task, lane }) => {
     if (lane === 'researcher') return s.post(name, 'read all of it');
-    if (lane === 'builder') { await a.build(name, { [a.fileOf(task)]: `${name}\n` }); return a.merge(s.members()[name].branch); }
+    if (lane === 'builder') return a.merged[task] = a.build(name, { [a.fileOf(task)]: `${name}\n` }).then(() => a.merge(s.members()[name].branch, s.members()[name].repoRoot));
+    await a.merged[task]; // who tests waits for the merge, as the skill says
     return a.check(name, task);
   };
   a.fileOf = (task) => `src/p${task}/a.js`;

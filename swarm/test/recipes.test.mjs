@@ -190,7 +190,7 @@ test('bug: a plan with neither, with an empty one or with both is refused', () =
 test('question: nobody gets a workspace to write in, at any stage', () => {
   for (const stage of ['summons', 'archive', 'council', 'forge', 'keep', undefined]) {
     const quest = { recipe: 'question', stage };
-    for (const workspace of ['worktree', 'split', 'inherit', undefined, '']) assert.match(startRefusal(quest, workspace), /question/, `${stage} ${workspace}`);
+    for (const workspace of ['worktree', 'split', 'inherit', undefined, '']) assert.match(startRefusal(quest, workspace).message, /question/, `${stage} ${workspace}`);
     assert.equal(startRefusal(quest, 'reviewer'), null);
   }
   for (const recipe of [undefined, 'build', 'bug']) assert.equal(startRefusal({ recipe }, 'worktree'), null);
@@ -552,11 +552,14 @@ test('skill pages: every rule of the quest is still on one of them, however shor
     'only the person approves', 'needs a new `swarm_propose`', 'choice that is the person\'s goes under Open decisions', '`warnings` goes under Open decisions', 'wait for the person on nothing', '#<number> yes', 'proven three times', 'can go up, never down', 'No formal model', 'provider or model',
     'at most two fix rounds|At most two fix rounds', 'Never loosen or delete a test', 'built and tested none of it', 'uses the result as the person would', 'never the builders\' reports', 'not told it is a test', 'No `git push`, no pull request, no merge into main',
     '12 at work', 'Only the person resumes', 'when the quota returns', 'one at a time', 'Rerun the most important commands', 'only about what a saved proof shows', 'what the person corrected', 'approval stays',
-    'Only after the person completes the quest', 'record\\.dir', 'withoutRecord', 'more than 5 building steps, or too much for one agent', 'More than 5 building steps need', 'Rivals run only']) assert.match(skill, new RegExp(rule), rule);
+    'Only after the person completes the quest', 'record\\.dir', 'withoutRecord', 'repository the step\'s files lie in', 'commit of each', 'point no judge answered', 'reads each of them first', '`none` for a model without effort levels', 'without `stage` is at the Forge', 'more than 5 building steps, or too much for one agent', 'More than 5 building steps need', 'Rivals run only']) assert.match(skill, new RegExp(rule), rule);
   // The plan's rules about recipes and rival models.
   const recipes = page('recipes');
   for (const rule of ['make it fail first', 'prove it wrong', 'not reproduced', 'commits the test that fails before', 'The same steps again', 'two or more researchers the Council meets', '## Sources', '## Recommendation', 'nobody changes a file',
     'its own plan and approval|a plan and a yes', 'different models get the same task', 'on the plan, after the Council and before', 'on the finished code', 'saved data, sign-in, payments and privacy', 'A small job skips it unless', 'several models found comes first',
     'only when someone can show it failing', 'security problem is always checked', 'acted on, or dismissed|"acted on"', 'hard to undo', 'judge made none of the versions', 'on a model that none of the rivals has', 'several times as much', 'good ideas from the others',
-    'Different makers first', 'as far as quota lasts', 'different models of that maker', 'the report says so']) assert.match(recipes, new RegExp(rule), rule);
+    'Different makers first', 'as far as quota lasts', 'different models of that maker', 'the report says so', 'read in each of them']) assert.match(recipes, new RegExp(rule), rule);
+  // What steps 6 and 7 say about proof, when the work is in more than one repository too.
+  const evidence = page('evidence');
+  for (const rule of ['stays up', 'Other repositories', 'changed no files', 'cover each repository', '<commit>, <commit> whole quest', '`check: "eval"`', 'decision you made', 'also runs below Strict', '`output: ""`', 'look at a window', 'opens with them', 'how many of the level', 'only reads tests nothing', 'everything runs again on the final commit']) assert.match(evidence, new RegExp(rule), rule);
 });
