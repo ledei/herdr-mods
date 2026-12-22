@@ -25,9 +25,11 @@ export function finishLineFailures(text) {
   return hasCommand(line) ? [] : [`"## Done when" names no command: ${NEEDS_LINE}`];
 }
 
-/** A finish line someone proposes in place of the approved one, tidied like the one in the plan. Throws without a command. */
+/** A finish line someone proposes in place of the approved one, tidied like the one in the plan. Throws without a command, or when the plan file could not say it. */
 export function readFinishLine(text) {
-  const line = String(text).split('\n').map((l) => l.trimEnd()).join('\n').trim();
+  const line = String(text).split('\n').map((l) => l.trimEnd()).join('\n').trim().replace(/^#{1,6} +done when:?\n/i, '').trim();
+  // Read back as the plan file is, with a section after it: a heading or an open code block inside would never match again.
+  if (finishLineOf(`## Done when\n${line}\n## After\n`) !== line) throw new Error('finish_line has to be only the lines that go under "## Done when": no headings, and every code block closed. Send the whole new text again, as: - `<command>` <what it has to show>');
   if (!hasCommand(line)) throw new Error(`finish_line names no command in backticks, so nothing would prove it. Write it as in the plan: - \`<command>\` <what it has to show>`);
   return line;
 }

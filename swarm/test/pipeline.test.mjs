@@ -269,6 +269,20 @@ test('finish line: a "no" from the person leaves it, and one can only be asked f
   assert.match(s.plan().finishLine.text, /0 failures/);
 });
 
+test('finish line: a new one that the plan file could never repeat is refused with what to send; its own heading is dropped', async () => {
+  const s = await setup().approve();
+  await s.prove();
+  for (const bad of ['- `make check`\n## Also\n- `npm run e2e`', '### Step 9: more\n- `make check`', '- `make check`\n## Done when\n- `npm t`', '```\nmake check']) {
+    await assert.rejects(s.call('swarm_decide', { ...ASK, finish_line: bad }), /only the lines that go under "## Done when".*no headings/s, bad);
+  }
+  const { seq } = await s.call('swarm_decide', { ...ASK, finish_line: '## Done when\r\n- `make check` passes\r\n' });
+  await s.srv.personPost(s.id, `#${seq} yes`);
+  await s.call('swarm_decide', { kind: 'answered', what: 'go', answers: seq, person_post: seq + 1 });
+  assert.equal(s.plan().finishLine.text, '- `make check` passes');
+  s.write(PLAN.replace(DONE, '## Done when\n- `make check` passes\n\n'));
+  await s.call('swarm_report', { text: 'x' });
+});
+
 // ---- Approved designs ----
 
 test('designs: a plan that names an approved design nobody saved is refused, and passes once it is saved', async () => {
