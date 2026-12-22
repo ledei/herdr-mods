@@ -105,3 +105,17 @@ test('nobody can tell who posts: a result or finished work is refused with the c
   assert.equal(s.lists().tasks[0].lanes.builder.state, 'running');
   assert.equal((await post('halfway')).seq > 0, true);
 });
+
+test('findings: only the terminal of who sends them, and one that nobody can tell is refused with the command to run', async (t) => {
+  const s = await running();
+  await s.add('check-9', { workspace: 'reviewer' });
+  const findings = [{ what: 'A lost post in src/p1/a.js', shown: 'it is gone' }];
+  const post = (call, more = {}) => call('swarm_post', { from: 'check-9', to: ['coordinator'], text: 'read it', findings, ...more });
+  await assert.rejects(post(codex(t, s, 'check-9', { known: false })), /own findings.*cannot tell which agent is calling[\s\S]*call swarm_post /);
+  await assert.rejects(post(codex(t, s, 'housec')), /own findings, from its own terminal, and this one .* belongs to @housec/);
+  assert.equal(s.posts().some((p) => p.findings), false);
+  const { seq } = await post(codex(t, s, 'check-9'));
+  assert.equal(s.posts().find((p) => p.seq === seq).findings.found.length, 1);
+  // The answer too, or anybody could let a finding go in the name of the coordinator.
+  await assert.rejects(codex(t, s, 'check-9', { known: false })('swarm_post', { from: 'coordinator', to: ['check-9'], text: 'no', findings: [{ same: [`${seq}.1`], outcome: 'dismissed', why: 'x', checked: 'y' }] }), /own findings.*cannot tell which agent is calling/);
+});
