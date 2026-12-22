@@ -23,7 +23,7 @@ The side panel beside the chat holds Atelier, Quest, Browser, PRs, Simulator, Fi
 - It targets the space of this chat (`$HC_TERMINAL_ID`, set for every Herdr terminal), and never the tab the person happens to be looking at. Pass `--terminal t12` to target another chat's space.
 - It answers `{"ok":true,...}` at once; Herdr shows the panel within a few seconds. It does nothing when the panel is not in the person's layout.
 - `--new` opens another Atelier or Browser tab instead of reusing the open one.
-- To confirm what is on screen, use `herdr-panel shot` (below).
+- `herdr-app status` says what is open; `herdr-panel shot` (below) shows it, page included.
 
 Open the panel without being asked when you start a quest (`/quest` does it for you), create or change a design canvas, or open a page for the person to look at. Do not open panels for your own checks: use the Browser and Atelier tools for that.
 
@@ -71,6 +71,6 @@ It prints the `path` of a PNG of the side panel with the Browser, Simulator or A
 `browser_mark`, `simulator_mark` and `atelier_mark` draw a `box`, `circle`, `arrow` or `label` over the page for 30 seconds. Use them to show the person which part you mean, not as evidence.
 
 - Mark by `ref` (Browser) or `id` (Atelier) when you can: the mark then follows the element. The Simulator takes only numbers from its screenshot, and any action there removes the marks: act first, draw last.
-- `browser_mark` draws on your own tab unless you drive the person's (`take browser`). Drawing opens nothing: the person sees a mark only while they look at that tab, so open or take it first.
+- `browser_mark` draws on your own tab unless you drive the person's (`take browser`). It draws there even when the panel shows something else, and does not say so: make sure the person has that tab in front first.
 - Marks also go when the person steps in, so your message must make sense without them. `clear: true` removes only yours.
 - To see your marks, use `herdr-panel shot`. `browser_screenshot`, `simulator_screenshot` and `atelier_shot` without `view: true` leave them out.
