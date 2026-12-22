@@ -233,6 +233,7 @@ test('a side quest\'s coordinator stops and switches only the agents it started,
   assert.equal(s.posts().at(-1).from, 'trustc');
   await assert.rejects(s.call('swarm_decide', { kind: 'stopped', step: '1', what: 'x', why: 'y' }, 'trustc'), /@coordinator/);
   await assert.rejects(s.call('swarm_report', { text: 'x' }, 'trustc'), /@coordinator/);
+  for (const tool of ['swarm_council', 'swarm_propose']) await assert.rejects(s.call(tool, {}, 'trustc'), /coordinator only|@coordinator/, `one Council, and only the orchestrator opens it: ${tool}`);
 });
 
 test('case, raise, change by name, and show: what a coordinator adds holds up its side quest until it is done', async () => {

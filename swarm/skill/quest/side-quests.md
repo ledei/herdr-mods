@@ -4,6 +4,25 @@ Read this when a plan has more than 5 building steps, when the change is too muc
 
 It stays one quest with one approval. Inside it are 2 to 5 side quests, and each runs itself.
 
+## The tool
+
+Every coordinator works with `swarm_side_quest(swarm_id, do=...)`. In a session that does not have it: `~/.config/herdr-app/bin/herdr-swarm call swarm_side_quest '{"swarm_id":"<id>","do":"next"}'`.
+
+| `do` | For | Also give |
+|---|---|---|
+| `next` | your next step, from the saved lists | |
+| `show` | the lists: steps, files, cases, what is missing | `quest` for one |
+| `finish` | lock a side quest; refused with everything that is missing | |
+| `deliver` | give the person a finished separate task | `text`: proof and report |
+| `change` | record changes nobody posted: all that git knows, or `files` | `step`, `repo`, `commit` |
+| `case` | a case you found on the way | `text` |
+| `raise` | a higher level for a step | `step`, `level` |
+| `stop` | it cannot go on | `why` |
+| `reopen` | check it again; with `fix: true` build it again | `why`, `step`; with `fix` also `person_post` |
+| `add` | ask the person about what is new in the plan file, then add it | the second time `person_post` |
+
+`quest` is your own when you leave it out. You change only your own; the orchestrator and one-step tasks are the exception. Every answer ends with your next step.
+
 ## In the plan (main coordinator)
 
 Suggest side quests in the plan. The person may say no: then write `- none` under the heading and go on as usual.
@@ -48,17 +67,18 @@ To leave some of the person's quota, add:
 
 You do four things: the order, conflicts between side quests, the final test of everything together, and one report.
 
-- Start one coordinator for each side quest whose turn it is. When one is gone, start a new one. It needs only the lists.
+- Start one coordinator for each side quest whose turn it is: `swarm_add` with the name from the plan, no `step` and no `lane`. When one is gone, start it again under the same name. It needs only the lists.
 - After each finished side quest, have the journey tested on everything merged so far.
-- **When the journey fails,** record it with what does not work, and the step that has to fix it when the tester knows. The script opens that side quest again, else the one that began last. Each time the journey breaks it gets two fixes. After that the script records the journey itself as stopped, and the report goes out all the same.
-- **When it fails while a side quest is stopped,** the tester has to say which: the finished step that has to fix it (`task`), or the side quest that stopped (`cause`). Only with `cause` is it final.
+- **The journey is a case.** A fresh tester gives its result with `cases: [{ id: "journey", result: "pass" }]` on its own test result for the whole quest.
+- **When the journey fails,** the tester records it with what does not work, and the step that has to fix it (`step`) when it knows. The script opens that side quest again, else the one that began last. Each time the journey breaks it gets two fixes. After that the script records the journey itself as stopped, and the report goes out all the same.
+- **When it fails while a side quest is stopped,** the tester has to say which: the finished step that has to fix it (`step`), or the side quest that stopped (`cause`). Only with `cause` is it final.
 - **When a side quest stopped,** its unchecked work may not stay in the result unseen. Take it out, or let somebody who did not build it check it. Both are fine; choose what is best for the person.
 - With `separate tasks`: give the person the proof and report of each one as soon as it is finished.
 - When two side quests want different things, decide, and record the decision.
 - At the end, have a fresh tester check the finish line on the final commit. Then report, with one guide: what to try in each side quest, what should happen, and where to say what is wrong.
 - Everything that stopped stands under "Needs you" in the report: what does not work, why, and what is needed.
 - What the person finds afterwards opens that side quest only, with a fix. The others stay finished.
-- Before the quest closes, copy the lists (changed files, cases and what stopped) to where the quest's records are kept. Nothing on them may be lost with the quest folder.
+- Closing copies the plan, the report, the decisions, the test results and these lists to the project's notes by itself. When that copy fails the quest stays open and says why.
 
 Nothing stops in the middle for the person: they can open the proof of a finished side quest at any time, and do not have to.
 
@@ -68,8 +88,8 @@ You do **not** start builders in a side quest, review their steps, or pass messa
 
 You run it from start to finish: details, builders, tests, fixes, proof. The person can talk to you directly.
 
-1. **Ask the script for the next step.** It answers from the saved lists, so you can take over at any time with an empty chat. Do not trust your memory, or an old chat, over the lists.
-2. **Plan the details at the Council** in the main hall, with the other coordinators. There is no Council or Hearth in your house.
+1. **Ask for the next step** (`do: "next"`). It answers from the saved lists, so you can take over at any time with an empty chat. Do not trust your memory, or an old chat, over the lists.
+2. **Plan the details with the other coordinators,** on the board. The one Council and the one Hearth are in the main hall; there is none in your house.
 3. **Give each step its lanes,** in this order, each a different agent:
 
    | Lane | Does | Quick | Standard, Strict |
@@ -79,10 +99,14 @@ You run it from start to finish: details, builders, tests, fixes, proof. The per
    | checker | built none of it; reads the change and tests the cases | yes | yes |
    | prover | breaks it on purpose to see the tests notice, and saves the proof | | yes |
 
-   When the real change is riskier than planned, raise the level. The script adds the missing lanes and asks for the check again.
+   Start each with `swarm_add` and its `step` and `lane`; name and model come from the plan, `<name>-2` is a second one. For a fix use the same builder's name again: it goes on in the same chat and worktree.
+
+   When the real change is riskier than planned, the level goes up by itself; `raise` does it by hand. The script adds the missing lanes and asks for the check again.
 4. **Start only what the script allows.** It says why a step waits: another step has the files, memory or quota is low, 12 agents are at work, or the person paused. Tell nobody to work around it.
-5. **Record as you go:** every changed file with its commit, who checked it and at which commit, and every case with its result and commit. A case you find on the way goes on the list too. The script compares the lists with git before anything finishes. When it names a change that nobody recorded, as after a builder that died, record it and have it checked.
-6. **When a check or a case fails,** record it with what does not work. The step goes back to a builder by itself, also when the side quest was finished already. Never record a pass to get on. A step is fixed at most twice. After that the side quest stops with the reason: the ones that build on it wait, and the others go on. Only what the person finds or decides gives a step new fixes (open it again with a fix).
+5. **The posts record it.** A builder commits its work and ends with `kind: "done"`: its real change goes on the list. A tester ends with its test result, with `proofs`: the files count as checked at that commit, and its `cases` (`[{ id, result, why }]`, ids from `show`) get their result. A pass needs a proof that passed at that commit.
+   **Merge before the check:** you merge your builders' branches into the main working tree, one at a time, and never while another coordinator is merging: look at `git status` first. The checker tests what is merged.
+   A case you find on the way goes on the list too. The script compares the lists with git before anything finishes. When it names a change that nobody recorded, as after a builder that died, record it and have it checked.
+6. **When a check or a case fails,** the tester says what does not work. The step goes back to a builder by itself, also when the side quest was finished already. Never record a pass to get on. A step is fixed at most twice. After that the side quest stops with the reason: the ones that build on it wait, and the others go on. Only what the person finds or decides gives a step new fixes (`reopen` with `fix: true` and the number of their post).
 7. **Finish it** when nothing is missing. If one of its files changes or one of its cases fails later, it opens again by itself.
 8. **Then ask for the next step once more.** When another side quest is ready and has no coordinator, or a one-step task is ready, the script tells you to start it. The same when your side quest stopped, or waits for one that has lost its coordinator.
 
@@ -93,7 +117,7 @@ An agent that is stuck asks you, and stays in your house. One that needs the per
 - Straight to each other by `@name` on the board, not through the orchestrator.
 - Say it before you change a file another side quest has: what, why, and at which commit.
 - To `@coordinator` (the orchestrator): when your side quest is finished, when it stops, and when you two cannot agree.
-- A new idea is not work yet. Put it on the Ideas list. A new side quest or step needs the person's yes for that one, and the rest keeps running.
+- A new idea is not work yet. Record it with `swarm_decide` (`kind: "ask"`); that is the Ideas list, and it stands in the report. To add a side quest, step or case: write it in the plan file after what is there, one idea at a time, and call `do: "add"`. The person is asked about exactly that. After their "#<number> yes" call it again with `person_post`. Do not change the plan file in between. The rest keeps running.
 
 ## Pause
 
