@@ -284,7 +284,7 @@ test("council: a plan awaiting approval shows in the coordinator chat with Appro
     assert.match(textOf(view.render(cx)), /Approving…/);
     await flush();
     assert.equal(globalThis.__exec.length, 1, "no double press");
-    assert.deepEqual(globalThis.__exec[0], ["/h/bin/herdr-swarm", ["approve", "q1"], { timeout: 30000 }]);
+    assert.deepEqual(globalThis.__exec[0], ["/h/bin/herdr-swarm", ["approve", "q1"], { timeout: 30000 }], "no sha known: neither the flag nor an empty value");
     // refused: first error line, button back
     globalThis.__reply = { code: 1, stdout: JSON.stringify({ ok: false, error: "Council is not awaiting approval\nmore" }), stderr: "" };
     byId(view.render(cx), "qp-approve").handlers.click({}, cx);
@@ -299,6 +299,11 @@ test("council: a plan awaiting approval shows in the coordinator chat with Appro
     assert.equal(byId(el, "qp-approve"), null);
     view.approve({ ...waiting, canApprove: false }, cx);
     assert.equal(globalThis.__exec.length, 2, "approve() itself refuses without canApprove");
+    // The plan's sha goes along, so a plan proposed since is not approved unseen.
+    globalThis.__shared["swarm.quest"] = { [KEY]: { ...waiting, planSha: "ab12" } };
+    byId(view.render(cx), "qp-approve").handlers.click({}, cx);
+    await flush();
+    assert.deepEqual(globalThis.__exec.at(-1)[1], ["approve", "q1", "--sha", "ab12"]);
   } finally { hooks.deregister(); }
 });
 

@@ -152,6 +152,19 @@ test("out of quota: the agent walks to its cottage and lies down asleep", () => 
   assert.deepEqual(poseOf(a), { dir: "d", frame: 0, sleep: true });
 });
 
+test("reduced motion: whoever types holds one still frame, so nothing is drawn again while nobody moves", () => {
+  for (const instant of [true, false]) {
+    const actors = new Map(), pl = new Map([["a", { ...place("smith-1:a", "desk-1"), mode: "type" }]]), poses = new Set();
+    const step = (dt) => stepActors(actors, pl, dt, { layout: LAYOUT, instant });
+    step(0.05); step(0.05);
+    assert.equal(actors.get("a").state, "type");
+    let changes = 0;
+    for (let t = 0; t < 60; t += 0.25) { if (step(0.25)) changes++; poses.add(poseOf(actors.get("a")).frame); }
+    if (instant) assert.deepEqual([changes, [...poses]], [0, [3]]);
+    else assert.ok(changes > 50 && poses.size === 2, "without it the hands move");
+  }
+});
+
 test("reduced motion: nobody walks; a joiner and a mover are simply in place, the joiner still announced", () => {
   const actors = new Map();
   stepActors(actors, new Map([["a", place("smith-1:a", "desk-1")]]), 0.05, { layout: LAYOUT, instant: true });

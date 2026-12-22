@@ -1,6 +1,7 @@
 // Swarm Studio unit tests: pure view-state, index.json sync, native agy fallback, studio snapshot, and GPUI render invariants.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -206,12 +207,18 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
         };
         if (prop === "when") return (cond, fn) => (cond ? fn(proxy) : proxy);
         if (prop === "on_click") return (fn) => { target.handlers.click = fn; return proxy; };
-        if (prop === "hover" || prop === "on_size_change") return () => proxy;
-        return () => proxy;
+        if (prop === "on_size_change") return (fn) => { target.handlers.size = fn; return proxy; };
+        if (prop === "on_scroll_wheel") return (fn) => { target.handlers.wheel = fn; return proxy; };
+        if (prop === "loop") return (what, o) => { (globalThis.__testLoops ??= []).push({ id: target.id, what, ...o }); return proxy; };
+        if (prop === "hover") return () => proxy;
+        return (...args) => { (target.ops ??= {})[prop] = args; return proxy; };
       },
     });
     return proxy;
   }
+
+  const findNode = (el, id) => { let hit = null; const go = (e) => { const n = e?.__node; if (!n || hit) return; if (n.id === id) hit = n; n.children.forEach(go); }; go(el); return hit; };
+  const imagesIn = (el) => { const out = []; const go = (e) => { const n = e?.__node ?? e; if (n?.kind === "image") out.push(n.text); n?.children?.forEach(go); }; go(el); return out; };
 
   let currentTheme = { background: "#111218", foreground: "#f4f4f5", muted: "#a1a1aa", border: "#2a2d3a" };
   let notifyCount = 0;
@@ -263,6 +270,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     export const spaces = () => [{ id: "s1", active: true, folder: "/tmp/repo" }];
     export const terminals = () => [{ address: "t2", labels: { "herdr-chat.chat": "c-2", "herdr-chat.provider": "codex" } }];
     export const theme = () => globalThis.__testTheme;
+    export const settings = () => ({ zoom: globalThis.__testZoom ?? 1 });
     export const watchFolder = (dir) => {
       const w = { dir, cancelled: false };
       w.cancel = () => { w.cancelled = true; w.done = true; w.res?.([]); };
@@ -511,6 +519,24 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     assert.ok(renderedIds.has("screen-keep") && renderedIds.has("hall-gate"), "the Keep monitor and the street gate are drawn");
     assert.ok(renderedIds.has("hall-bar") && renderedIds.has("plan-popover") && renderedIds.has("hall-spawn"), "+ Spawn sits in the bar (every smith has its own room)");
 
+    // Herdr reports the panel in window pixels; the Hall is laid out in points, so a zoomed window must not make it too narrow or too wide.
+    globalThis.__testZoom = 0.5;
+    liveTree.__node.handlers.size({ width: 850, height: 1050 }, cx);
+    assert.deepEqual([view.widthPt, view.heightPt], [1700, 2100], "points, not window pixels");
+    globalThis.__testZoom = 1;
+    // Folding the chat shows more of the house; no room moves and nothing changes size.
+    {
+      const st = buildStudioViewState(view.snapshot, view.uiOpts()), folded = view.chatFolded;
+      view.widthPt = 650;
+      view.heightPt = 900;
+      view.chatFolded = () => false;
+      const open = view.hallState(st);
+      view.chatFolded = () => true;
+      const shut = view.hallState(st);
+      assert.deepEqual([shut.layout.scale, shut.layout.cards], [open.layout.scale, open.layout.cards], "rooms stay where they are when the chat folds");
+      view.chatFolded = folded;
+    }
+
     // The walk timer places the team; a worker who joins later walks in along the street and is drawn there.
     view.widthPt = 650;
     view.heightPt = 900;
@@ -534,6 +560,47 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     view.render(cx);
     assert.ok(renderedIds.has("hall-card-study-reviewer:rev") && renderedIds.has("spr-rev") && renderedIds.has("bay-rev"), "a reviewer gets its own study");
     assert.equal(view.summon?.name, "rev", "the Keep plays its summon for the newcomer");
+    // The people are a view of their own: a step redraws only them, and the panel (with the house) only when somebody
+    // enters or leaves a room. A message to several goes to all of them, and none is dropped when many report at once.
+    {
+      const saved = view.snapshot, seen = [], people = { kid: true };
+      const cx2 = { ...cx, notify: (target) => seen.push(target ?? "panel") };
+      const crew = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`m${i}`, { name: `m${i}`, role: "builder", provider: "codex", workspace: "worktree", terminal: `t2${i}`, status: "working" }]));
+      const sel = { ...saved.selected, members: { ...saved.selected.members, ...crew } };
+      view.summon = null;
+      view.hallWarm = false;
+      view.snapshot = { ...saved, selected: sel };
+      const step = () => { view.lastWalk = Date.now() - 50; view.walk(cx2); };
+      step();
+      view.render(cx);
+      view.people = people;
+      const posts = Object.keys(crew).map((from, i) => ({ seq: 100 + i, ts: Date.now(), from, to: i ? ["coordinator"] : ["m1", "m2"], text: "Ready", kind: "message" }));
+      view.snapshot = { ...saved, selected: { ...sel, posts: [...sel.posts, ...posts] } };
+      const queued = [];
+      const run = view.runErrands;
+      view.runErrands = () => { queued.push(...view.errandQueue); view.runErrands = run; return run.call(view); };
+      step();
+      assert.equal(queued.length, 8, "eight reports at once, eight messages");
+      assert.deepEqual(queued[0].to, ["m1", "m2"], "every receiver is kept");
+      seen.length = 0;
+      let rooms = 0;
+      for (let i = 0; i < 60; i++) {
+        const before = view.stillKey;
+        step();
+        const facts = view.houseFacts(view.viewState(), view.hallState(view.viewState()), view.whoIsWhere(view.viewState(), view.hallState(view.viewState())));
+        if (facts.key !== before) { rooms++; view.stillKey = facts.key; } // the panel's own render would note it
+      }
+      const panel = seen.filter((x) => x === "panel").length, only = seen.filter((x) => x === people).length;
+      assert.ok(rooms > 0 && panel === rooms, `the panel repaints ${panel} times for ${rooms} changes in the house`);
+      assert.ok(only >= 50, `the people move without it (${only} times)`);
+      view.people = null;
+      view.actors.clear();
+      view.errandQueue = [];
+      view.snapshot = saved;
+      view.hallWarm = false;
+      view.walk(cx);
+      view.summon = { name: "rev", at: view.hallClock };
+    }
     // Reduce motion: the summon's end state stays until its time is up, then one repaint clears it.
     view.reduceMotion = true;
     view.hallClock = view.summon.at + 3;
@@ -550,6 +617,16 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     renderedIds.clear();
     view.render(cx);
     assert.ok(renderedIds.has("hall-card-cottage:rev") && renderedIds.has("zz-cottage:rev") && renderedIds.has("spr-rev"), "the sleeper lies in its cottage under drifting z's");
+    // Herdr draws a loop's px in window pixels, the zoom left out: in a zoomed window they follow the zoom, and a loop only
+    // moves something from where it stands (or the sleeper lands a row below the bed).
+    view.reduceMotion = false;
+    const loopsAt = (zoom) => { globalThis.__testZoom = zoom; globalThis.__testLoops = []; view.render(cx); view.renderPeople(); return globalThis.__testLoops.filter((l) => l.what !== "opacity"); };
+    const one = loopsAt(1), half = loopsAt(0.5);
+    globalThis.__testZoom = 1;
+    assert.ok(one.some((l) => l.id?.startsWith("zz-")) && one.some((l) => l.id === "breath-rev") && one.some((l) => l.id?.startsWith("code-")), JSON.stringify(one.map((l) => l.id)));
+    assert.deepEqual(half.map((l) => [l.id, l.from, l.to]), one.map((l) => [l.id, l.from / 2, l.to / 2]));
+    for (const l of one) if (l.what === "top") assert.equal(l.from, 0, l.id);
+    view.reduceMotion = true;
     view.reduceMotion = false;
 
     // Plan tab: the goal's .md file is read on the poll and shown as markdown
@@ -592,7 +669,6 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
 
     // Council: the plan waits for approval. Banner in the Studio and the Plan tab; Approve runs the CLI `approve`, not `call`.
     {
-      const findNode = (el, id) => { let hit = null; const go = (e) => { const n = e?.__node; if (!n || hit) return; if (n.id === id) hit = n; n.children.forEach(go); }; go(el); return hit; };
       const savedSnap = view.snapshot;
       const gate = (stage, council) => {
         view.snapshot = { ok: true, availableProviders: ["claude"], swarms: [{ swarmId: "s-live", title: "Live Team" }], selected: {
@@ -634,6 +710,242 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
       gate("forge", { state: "approved", approvedAt: 2 });
       renderedIds.clear(); view.render(cx);
       assert.ok(!renderedIds.has("plan-approval") && !view.approveError, "approved: banner and error gone");
+
+      // Who can't go on shows on their own screen, and a small job's plan waits in the Keep: no Council is built.
+      const hallOf = (swarmId, w1, plan = {}, posts = []) => {
+        gate(plan.stage || "forge", plan.council || { state: "approved" });
+        const sel = view.snapshot.selected;
+        view.snapshot.selected = { ...sel, swarmId, plan: { ...sel.plan, ...plan }, members: { w1: { ...sel.members.w1, ...w1 } }, posts };
+        renderedIds.clear();
+        return view.render(cx);
+      };
+      const screenOf = (tree) => imagesIn(findNode(tree, [...renderedIds].find((id) => /^screen-smith-\d:w1$/.test(id)))).map((f) => f.split("/").pop());
+      const idle = { status: "waiting", live: { state: "live", status: "idle" } };
+      assert.deepEqual(screenOf(hallOf("s-marks", idle)), [], "nothing wrong: no mark");
+      assert.deepEqual(screenOf(hallOf("s-marks", idle, {}, [{ seq: 1, ts: 1, from: "w1", to: ["coordinator"], kind: "blocked", text: "Which folder?" }])), ["mark-stuck.png"]);
+      assert.deepEqual(screenOf(hallOf("s-marks", { status: "working", live: { state: "finished", reason: "exited" } })), ["mark-crashed.png"]);
+      const signText = (tree, id) => { const out = []; const go = (n) => (typeof n === "string" ? out.push(n) : (n?.__node ?? n)?.children?.forEach(go)); go(findNode(tree, id)); return out.join(" "); };
+      const asks = { stage: "council", council: { state: "awaiting_approval", proposedAt: 1 } };
+      const small = hallOf("s-small", idle, { ...asks, smallJob: true });
+      assert.ok(!renderedIds.has("hall-card-council"), "a small job has no Council room");
+      assert.match(signText(small, "sign-keep"), /needs you/);
+      const full = hallOf("s-full", idle, asks);
+      assert.match(signText(full, "sign-council"), /needs you/);
+
+      // Herdr stops a slow draw halfway. Then the house on screen is still the old one: draw it again soon, moved or not.
+      {
+        const make = globalThis.__testMakeEl, seen = [], cx2 = { ...cx, notify: (target) => seen.push(target ?? "panel") }, realNow = Date.now;
+        let clock = realNow();
+        Date.now = () => clock;
+        const step = (ms) => { clock += ms; seen.length = 0; view.walk(cx2); return seen.join(" "); };
+        const people = { toString: () => "people" };
+        try {
+          view.reduceMotion = true;
+          view.viewMode = "studio";
+          hallOf("s-cut", idle);
+          view.people = people;
+          step(300); view.renderPeople();
+          assert.equal(step(300), "", "all drawn and nobody moves: nothing is drawn again");
+          for (const part of ["screen-keep", "swarm-composer"]) { // cut off in the house, and after it
+            globalThis.__testMakeEl = (...a) => { const el = make(...a), n = el.__node; return new Proxy(el, { get: (t, k) => (k === "id" ? (v) => { if (v === part) throw new Error("interrupted"); return t.id(v); } : t[k]) }); };
+            assert.throws(() => view.render(cx), /interrupted/, part);
+            globalThis.__testMakeEl = make;
+            assert.equal(step(100), "", "not sooner than a quarter of a second, or a busy Mac gets busier");
+            assert.equal(step(200), "panel people", part);
+            view.render(cx); view.renderPeople();
+            assert.equal(step(300), "", "drawn: done");
+          }
+          // Each try that fails waits twice as long as the one before, at most as long as the normal poll; a draw that works starts over.
+          const cutAt = (kind, f) => { globalThis.__testMakeEl = (k, x) => { if (k === kind) throw new Error("interrupted"); return make(k, x); }; try { assert.throws(f, /interrupted/); } finally { globalThis.__testMakeEl = make; } };
+          const waits = (kind, draw, hit) => [1, 2, 3, 4, 5, 6].map(() => { cutAt(kind, draw); let ms = 0; do ms += 50; while (!hit.test(step(50)) && ms < 9000); return ms; });
+          const drawPeople = () => { view.snapshot = { ...view.snapshot }; view.renderPeople(); };
+          for (const again of ["first", "after one that worked"]) {
+            assert.deepEqual(waits("image", () => view.render(cx), /panel/), [250, 500, 1000, 1800, 1800, 1800], `the house, ${again}`);
+            view.render(cx); drawPeople();
+            assert.deepEqual(waits("image", drawPeople, /people/), [250, 500, 1000, 1800, 1800, 1800], `the people, ${again}`);
+            drawPeople();
+            assert.equal(step(300), "", "drawn: done");
+          }
+          // What somebody says fades in once (the board's 180 ms), on one line; with reduced motion it is simply there.
+          const bubble = () => findNode(view.renderPeople(), "say-w1"), talk = (text) => { view.actors.get("w1").say = { label: "@rev", text, timer: 3 }; };
+          view.reduceMotion = false;
+          talk("@rev Ready to check");
+          assert.deepEqual(bubble().ops.opacity, [0], "first drawn unseen");
+          assert.match(step(50), /people/, "and then again at once");
+          const shown = bubble();
+          assert.deepEqual([shown.ops.opacity, shown.ops.transition], [[1], ["opacity", { duration: 180, easing: "ease-out" }]]);
+          assert.deepEqual([shown.kind, shown.children.map((c) => c.__node.children[0])], ["h_flex", ["@rev", "Ready to check"]], "one line: to whom, and the words without their name again");
+          view.reduceMotion = true;
+          view.actors.get("w1").say = null; view.renderPeople();
+          talk("@rev Ready to check");
+          assert.deepEqual([bubble().ops.opacity, bubble().ops.transition], [[1], undefined]);
+          view.actors.get("w1").say = null; view.renderPeople(); step(300);
+
+          globalThis.__testMakeEl = (kind, x) => { if (kind === "image") throw new Error("interrupted"); return make(kind, x); };
+          view.snapshot = { ...view.snapshot };
+          assert.throws(() => view.renderPeople(), /interrupted/);
+          globalThis.__testMakeEl = make;
+          step(300);
+          assert.match(step(300), /people/, "the same for the people's own view");
+        } finally {
+          Date.now = realNow;
+          globalThis.__testMakeEl = make;
+          view.people = null;
+          view.reduceMotion = false;
+        }
+      }
+
+      // Approve sends the sha of the plan text on screen, so the engine refuses a plan that changed since.
+      const sha = (t) => createHash("sha256").update(t).digest("hex"), realNow = Date.now, PLAN = { planFile: "/tmp/q/plan.md" };
+      let clock = realNow();
+      Date.now = () => clock;
+      const wait = () => new Promise((r) => setTimeout(r, 10));
+      const waiting = (more = {}) => { gate("council", { state: "awaiting_approval", proposedAt: 1, planSha: sha("proposed"), ...more }); view.snapshot.selected.plan.planFile = PLAN.planFile; };
+      const show = async (text, plan = PLAN) => { globalThis.__testPlanText = text; view.syncPlanFile(plan, cx); await wait(); };
+      // (The poll after a press reads this stand-in's empty quest: put the plan back.)
+      const press = async () => { const { planPath, planText, planFor, planSeen } = view; execCalls.length = 0; findNode(view.render(cx), "approve-run").handlers.click({}, cx); await wait(); waiting(); Object.assign(view, { planPath, planText, planFor, planSeen }); return execCalls.filter(([, a]) => a[0] === "approve").map(([, a]) => a); };
+      const note = () => findNode(view.render(cx), "plan-updated");
+      try {
+        waiting();
+        await show("# Another quest", { planFile: "/tmp/other/plan.md" });
+        assert.deepEqual(await press(), [], "a plan of another quest is not what is approved here: Approve waits for this one");
+        for (const text of ["# Plan", "\ufeff# Plan\r\n- one\r\n"]) {
+          view.planFor = null; // as after another quest was shown
+          await show(text);
+          assert.equal(note(), null, "a plan shown for the first time is not an update");
+          assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha(text)]], JSON.stringify(text));
+        }
+        // It changes while it waits: a note by the button, and for a second a press does nothing.
+        const armed = timers.after.calls.length;
+        await show("# Plan 2");
+        assert.deepEqual(note().children, ["The plan was updated"]);
+        assert.deepEqual(await press(), [], "a press meant for the old plan approves nothing");
+        assert.ok(note(), "and the note stays");
+        assert.equal(timers.after.calls.length, armed + 1, "one repaint when the button works again, no ticking");
+        clock += 1100;
+        assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("# Plan 2")]]);
+        assert.equal(note(), null, "gone after the press");
+        // Opening the plan, or scrolling it, takes the note away; the button still waits its second.
+        await show("# Plan 3");
+        findNode(view.render(cx), "view-plan").handlers.click({}, cx);
+        assert.equal(note(), null);
+        assert.deepEqual(await press(), []);
+        await show("# Plan 4");
+        findNode(view.render(cx), "plan-scroll").handlers.wheel({}, cx);
+        assert.equal(note(), null);
+        view.viewMode = "studio";
+        clock += 1100;
+        // The engine saw a newer plan first: its words, the new plan, and the button still there.
+        globalThis.__testExecFail = { code: 1, stdout: JSON.stringify({ ok: false, error: "The plan changed after you opened it. Nothing was approved: read the new version, then press Approve again." }), stderr: "" };
+        await press();
+        delete globalThis.__testExecFail;
+        await show("# Plan 5");
+        const refused = view.render(cx);
+        assert.match(findNode(refused, "approve-error").children[0], /^The plan changed after you opened it/);
+        assert.ok(findNode(refused, "approve-run"));
+        clock += 1100;
+        assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("# Plan 5")]]);
+        // A file that cannot be read shows no old text and approves what was proposed.
+        const { promise, reject } = Promise.withResolvers();
+        globalThis.__testPlanText = promise;
+        view.syncPlanFile(PLAN, cx);
+        reject(new Error("not UTF-8"));
+        await wait();
+        clock += 1100;
+        assert.equal(view.planText, null);
+        assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("proposed")]]);
+        // Still unreadable, and another plan is proposed: that is an update too.
+        assert.equal(note(), null);
+        waiting({ planSha: sha("proposed again") });
+        const again = Promise.reject(new Error("not UTF-8"));
+        again.catch(() => {});
+        globalThis.__testPlanText = again;
+        view.syncPlanFile(PLAN, cx);
+        await wait();
+        assert.ok(note(), "a new plan that cannot be shown still says so");
+        assert.equal((view.approvePlan({ ...view.viewState(), awaitingApproval: true }, cx), view.busyAction), null, "and the button rests");
+        // Another file for the same quest is an update; a late answer about the quest shown before is dropped.
+        await show("# Plan 6", { planFile: "/tmp/q/plan-2.md" });
+        assert.ok(note());
+        const late = Promise.withResolvers();
+        globalThis.__testPlanText = late.promise;
+        view.syncPlanFile({ planFile: "/tmp/other/plan.md" }, cx);
+        view.snapshot = { ...view.snapshot, selected: { ...view.snapshot.selected, swarmId: "s-next" } };
+        late.resolve("# Late");
+        await wait();
+        assert.equal(view.planText, "# Plan 6");
+        clock += 1100;
+        waiting({ planSha: null });
+        view.planPath = PLAN.planFile;
+        view.planText = null; // it could not be read
+        execCalls.length = 0;
+        findNode(view.render(cx), "approve-run").handlers.click({}, cx);
+        await wait();
+        assert.deepEqual(execCalls.find(([, a]) => a[0] === "approve")[1], ["approve", "s-live"], "no sha known: neither the flag nor an empty value");
+        // While the plan is still loading Approve waits, in words too; loading always ends.
+        const button = () => { const n = findNode(view.render(cx), "approve-run"); return [n.children[0], n.ops.accessibility_label[0]]; };
+        const planBody = () => { view.viewMode = "plan"; const tree = view.render(cx); view.viewMode = "studio"; return findNode(tree, "plan-md")?.ops.text[0] ?? findNode(tree, "plan-loading")?.children[0]; };
+        const READY = ["Approve and run", "Approve and run"], LOADING = ["Loading the plan…", "Loading the plan"];
+        const start = (file) => { // the quest comes on screen, its plan is being read
+          waiting();
+          view.planFor = "s-before"; view.planText = "# The quest before"; view.planPath = file ?? PLAN.planFile;
+          const read = Promise.withResolvers(), n = timers.after.calls.length;
+          globalThis.__testPlanText = read.promise;
+          view.syncPlanFile(PLAN, cx);
+          return { ...read, giveUp: () => timers.after.calls.slice(n).filter((t) => t.ms >= 2000 && t.ms <= 5000).forEach((t) => t.fn(cx)) };
+        };
+        clock += 5000;
+        for (const file of [undefined, "/tmp/before/plan.md"]) { // two quests may even share the file
+          const read = start(file);
+          assert.deepEqual(button(), LOADING);
+          assert.equal(planBody(), "Loading the plan…", "not the plan of the quest before");
+          assert.deepEqual(await press(), [], "nothing is approved unseen");
+          read.resolve("# This quest");
+          await wait();
+          assert.deepEqual([button(), planBody()], [READY, "# This quest"]);
+          assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("# This quest")]]);
+          read.giveUp();
+          assert.equal(view.planText, "# This quest", "the time limit is only for a plan that did not come");
+        }
+        start().reject(new Error("not UTF-8"));
+        await wait();
+        assert.deepEqual(button(), READY, "a plan that cannot be shown can still be approved");
+        assert.match(planBody(), /^\*Could not read/);
+        const hung = start();
+        view.syncPlanFile(PLAN, cx); // the next poll
+        assert.deepEqual(button(), LOADING);
+        hung.giveUp();
+        assert.deepEqual(button(), READY, "a read that hangs counts as failed");
+        assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("proposed")]]);
+        hung.resolve("# Late but here");
+        await wait();
+        assert.deepEqual([planBody(), Boolean(note())], ["# Late but here", true], "it came after all: shown, with the note and the rest");
+        assert.deepEqual(await press(), []);
+        clock += 1100;
+        assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("# Late but here")]]);
+        const left = start(), gone = left.giveUp;
+        view.snapshot = { ...view.snapshot, selected: { ...view.snapshot.selected, swarmId: "s-next" } };
+        view.planFor = "s-next"; view.planText = "# Next";
+        gone();
+        assert.equal(view.planText, "# Next", "a time limit of the quest before changes nothing here");
+        // A quest without a plan file has nothing to load.
+        waiting();
+        delete view.snapshot.selected.plan.planFile;
+        view.planFor = "s-before";
+        assert.deepEqual(button(), READY);
+
+        // A small job has no Council to revise its plan.
+        const words = () => { const out = []; const go = (n) => (typeof n === "string" ? out.push(n) : (n?.__node ?? n)?.children?.forEach(go)); go(findNode(view.render(cx), "plan-approval")); return out.join(" "); };
+        waiting();
+        assert.match(words(), /the Council will revise the plan/);
+        view.snapshot = { ...view.snapshot, selected: { ...view.snapshot.selected, plan: { ...view.snapshot.selected.plan, smallJob: true } } };
+        assert.match(words(), /the coordinator will revise the plan/);
+      } finally {
+        Date.now = realNow;
+        delete globalThis.__testPlanText;
+        view.planPath = view.planText = view.approveError = null;
+        view.viewMode = "studio";
+      }
       view.snapshot = savedSnap;
     }
 
@@ -736,7 +1048,7 @@ test("plan progress: a message that opens '@coordinator <name> done' finishes th
     { seq: 3, from: "c", kind: "blocked", text: "@coordinator c done? need a decision", ts: 3 },
   ];
   const sel = { plan: { tasks: [{ title: "A", owner: "a" }, { title: "B", owner: "b" }, { title: "C", owner: "c" }] }, members, posts };
-  assert.deepEqual(deriveProgress(sel, assignBays(sel).workers).steps.map((s) => s.status), ["done", "pending", "pending"]);
+  assert.deepEqual(deriveProgress(sel, assignBays(sel).workers).steps.map((s) => s.status), ["done", "pending", "blocked"], "a last word of kind blocked needs attention");
 });
 
 test("proof link parses PR URL and head sha; codex null model shows default", () => {
@@ -865,6 +1177,8 @@ test("gateOf and questSummary: the pill sees a plan awaiting approval, even befo
   const mine = questSummary(sel, [], ["t1"]);
   assert.deepEqual([mine.awaitingApproval, mine.canApprove, mine.totalCount], [true, true, 0]);
   assert.equal(questSummary(sel, [], ["t9"]).canApprove, false);
+  assert.equal(mine.planSha, null, "no plan sha recorded");
+  assert.equal(questSummary({ ...sel, plan: { ...sel.plan, council: { state: "awaiting_approval", planSha: "ab" } } }, [], ["t1"]).planSha, "ab", "the pill approves the proposed plan");
   const st = build({ availableProviders: [], swarms: [], selected: sel });
   assert.deepEqual([st.stage, st.awaitingApproval], ["council", true]);
   assert.equal(build({ availableProviders: [], swarms: [], selected: { ...sel, readOnly: true } }).awaitingApproval, false);

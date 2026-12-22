@@ -15,7 +15,7 @@ Pure Python (stdlib only); each script writes its PNGs next to itself, 1 art px 
 | `warden-lab.py` | `warden-lab.png`, `warden-lab-front.png` (144 x 160) |
 | `quota-cottage.py` | `quota-cottage*.png` (112 x 128) and `quota-cottage-160.png`, `quota-cottage-front-160.png` |
 | `sleep-sprites.py` | `mod/assets/sprites/c<n>-sleep.png` (the sleeper, eyes closed, on its side) |
-| `street.py` | `mod/assets/street.png` (cobble streets) |
+| `street.py` | `street.png` (cobble streets, no longer drawn by the Hall) |
 | `preview.py` | `design/guild-hall-bento/<room>/preview.png` (each room with its grid, blocked tiles and an agent on every slot) |
 
 Every Hall room is 160 art px tall. Shorter art keeps its look: `pixlib.grow` keeps the rows above the front wall
