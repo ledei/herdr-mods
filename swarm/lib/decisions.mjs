@@ -48,10 +48,14 @@ export function answeredQuestion(d, posts) {
   return { question, reply, approved: [...said][0] };
 }
 
+/** What else changed in the plan file when something was added: said, because the yes is not about that. */
+const alsoText = (d) => (d.also === null ? 'The plan you approved is not saved any more, so nobody can say what else changed in the plan file. Only the text above is part of this question; the rest stays not approved.'
+  : d.also?.length ? `The plan file also changed: ${d.also.map((t) => `"${t}"`).join(', ')}. That is not part of this question, and it stays not approved.` : '');
+
 /** The board post for a decision; `seq` is the number it gets. */
 export function decisionText(d, seq) {
   if (d.kind === 'made') return `Decided: ${d.what}\nWhy: ${d.why}\nEvidence: ${d.evidence}\nUndo: ${d.undo}`;
-  if (d.kind === 'ask') return `Question for you: ${d.what}\nWhy it is yours: ${d.why}\n${d.finish_line ? `Finish line you approved:\n${d.was}\nNew finish line:\n${d.finish_line}\n` : ''}Until you answer: ${d.default}\nThe work goes on around it. To answer, write ${d.finish_line || d.adds ? `"#${seq} yes" or "#${seq} no"` : `#${seq} and what you want`} in the Quest panel.`;
+  if (d.kind === 'ask') return `Question for you: ${d.what}\nWhy it is yours: ${d.why}\n${d.finish_line ? `Finish line you approved:\n${d.was}\nNew finish line:\n${d.finish_line}\n` : ''}${d.text ? `This is what is added, word for word:\n\n${d.text}\n\n` : ''}${alsoText(d) && `${alsoText(d)}\n`}Until you answer: ${d.default}\nThe work goes on around it. To answer, write ${d.finish_line || d.adds ? `"#${seq} yes" or "#${seq} no"` : `#${seq} and what you want`} in the Quest panel.`;
   if (d.kind === 'answered') return `You answered #${d.answers} in #${d.person_post}. Now: ${d.what}`;
   return `Stopped ${/^\d+$/.test(d.step) ? `step ${d.step}` : d.step}: ${d.why}\nNeeded: ${d.what}`;
 }
@@ -61,7 +65,7 @@ export function decisionBlocks(posts, { stopped = decisionsOf(posts).stopped, sw
   const { made, open, answered } = decisionsOf(posts);
   return {
     needsYou: [
-      ...open.map((q) => `- #${q.seq} ${flat(q.what)} Why it is yours: ${flat(q.why)}. Until you answer: ${flat(q.default)}`),
+      ...open.map((q) => `- #${q.seq} ${flat(q.what)} Why it is yours: ${flat(q.why)}. ${alsoText(q) && `${alsoText(q)} `}Until you answer: ${flat(q.default)}`),
       ...stopped.map((d) => `- Stopped: ${/^\d+$/.test(d.step) ? `step ${d.step}` : flat(d.step)} (#${d.seq}). ${flat(d.why)}. Needed: ${flat(d.what)}`),
     ],
     decided: [
@@ -72,6 +76,7 @@ export function decisionBlocks(posts, { stopped = decisionsOf(posts).stopped, sw
     answered: answered.map(({ question: q, ...d }) => [
       `- #${d.answers} ${flat(q?.what)}`,
       ...(q?.finish_line ? [`Finish line ${d.approved ? 'changed' : 'kept'}. Before: ${flat(q.was)} Asked for: ${flat(q.finish_line)}`] : []),
+      ...(alsoText(q ?? {}) ? [alsoText(q)] : []),
       `You wrote in #${d.person_post}: "${flat(posts.find((p) => p.seq === d.person_post)?.text)}". ${flat(d.what)}`,
     ].join(' ')),
   };

@@ -117,7 +117,7 @@ An agent that is stuck asks you, and stays in your house. One that needs the per
 - Straight to each other by `@name` on the board, not through the orchestrator.
 - Say it before you change a file another side quest has: what, why, and at which commit.
 - To `@coordinator` (the orchestrator): when your side quest is finished, when it stops, and when you two cannot agree.
-- A new idea is not work yet. Record it with `swarm_decide` (`kind: "ask"`); that is the Ideas list, and it stands in the report. To add a side quest, step or case: write it in the plan file after what is there, one idea at a time, and call `do: "add"`. The person is asked about exactly that. After their "#<number> yes" call it again with `person_post`. Do not change the plan file in between. The rest keeps running.
+- A new idea is not work yet. Record it with `swarm_decide` (`kind: "ask"`); that is the Ideas list, and it stands in the report. To add a side quest, step or case: write it in the plan file after what is there, one idea at a time, and call `do: "add"`. The person is asked about exactly that, word for word. Anything else you changed in the plan file is named in the question by its heading, and stays not approved. After their "#<number> yes" call it again with `person_post`. Do not change the plan file in between. The rest keeps running.
 
 ## Pause
 

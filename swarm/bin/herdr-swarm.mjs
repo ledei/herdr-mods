@@ -2777,6 +2777,9 @@ export function createServer({
     return project ? { dir: path.join(base, project), project } : { why: `there is no project in the project notes for ${repo}` };
   }
 
+  /** What the person said yes to after the approval. Lists that cannot be read are kept as they are, and never stop the closing. */
+  const additionsIn = (id) => { try { return readLists(appHome, id)?.additions ?? []; } catch { return []; } };
+
   /** Copies what the quest learned out of its folder, before that goes: { dir, note }, or null when there is nothing to copy. Throws when no place takes it. */
   async function keepRecord(id) {
     const { dir, project, why } = await projectNotes(readPlan(appHome, id));
@@ -2785,7 +2788,7 @@ export function createServer({
       const file = plan.planFile ? readPlanFile(plan.planFile) : null;
       const approvedText = readText(swarmPaths(appHome, id).approvedPlan);
       const changed = Boolean(file) && (approvedText === null ? Boolean(plan.council?.planSha) && plan.council.planSha !== file.sha : approvedText !== file.text);
-      const files = recordOf({ plan, posts: readPosts(appHome, id), planText: file?.text ?? null, approvedText, changed, lists: readText(swarmPaths(appHome, id).sideQuests) });
+      const files = recordOf({ plan, posts: readPosts(appHome, id), planText: file?.text ?? null, approvedText, changed, additions: additionsIn(id), lists: readText(swarmPaths(appHome, id).sideQuests) });
       if (!files) return null;
       const spare = { base: path.join(appHome, 'data', 'quest-records'), name: "Herdr's own folder", note: why };
       try { return saveRecord([...(dir ? [{ base: path.join(dir, 'quests'), name: `the notes of the project ${project}` }] : []), spare], id, files); } catch (e) { throw Object.assign(new Error(`${Object.keys(files).join(', ')} could not be saved: ${e.message}`), { noRecord: true, todo: e.todo }); }
@@ -3201,7 +3204,7 @@ export function createServer({
   }
 
   /**
-   * The side quests and the quota limit of the plan file as it is now: { sha, asked, quests, limit, roots, problems, after }.
+   * The side quests and the quota limit of the plan file as it is now: { sha, text, agents, asked, quests, limit, roots, problems, after }.
    * `asked` says that the plan has side quests, `quests` is null when it has none or git could not be read, `roots` are the repositories they work in, `after` is for checkPlanFile.
    */
   async function sideFacts(plan) {
@@ -3214,7 +3217,7 @@ export function createServer({
     const limit = sq.readQuotaLimit(text);
     if (limit) problems.push(...limit.problems, ...sq.limitProblems(limit, providersInUse({ agents }, {})));
     const building = buildingSteps(steps, agents).map((s) => s.id);
-    const facts = { sha, asked: false, quests: null, limit, roots: [], problems };
+    const facts = { sha, text, agents, asked: false, quests: null, limit, roots: [], problems };
     const cwd = path.resolve(plan.cwd || process.cwd());
     const home = env.HOME || os.homedir();
     if (!sq.readSideQuests(text, { repos: [cwd] })) {
@@ -3719,20 +3722,23 @@ export function createServer({
         const lists = sq.grow(s, facts.quests, { level: plan.proofLevel });
         const where = (o) => (o.repo === s.repos[0] ? o.path || 'the whole repository' : path.join(o.repo, o.path));
         const news = { quests: lists.quests.slice(s.quests.length), tasks: lists.tasks.slice(s.tasks.length), cases: lists.cases.slice(s.cases.length) };
+        const { parts, also } = sq.additionOf(lists, news, { approved: readText(swarmPaths(appHome, id).approvedPlan), text: facts.text });
         const what = [
           ...news.quests.map((q) => `the side quest "${q.name}"`),
           ...news.tasks.map((t) => `step ${t.id} (${t.name}), which changes ${t.owns.map(where).join(', ') || 'no files'}`),
-          ...news.cases.map((c) => `the case "${c.text}"`),
+          ...news.cases.map((c) => `the case "${c.text}"${news.quests.some((q) => q.id === c.quest) ? '' : ` in "${lists.quests.find((q) => q.id === c.quest).name}"`}`),
         ].join('; ');
         if (!answer) {
           if (asked?.adds === facts.sha) return { lists: s, question: asked.seq };
-          return { lists: s, question: postDecision(id, { kind: 'ask', what: `Add to the quest: ${what}?`, why: 'it is not in the plan you approved', default: 'it stays out', adds: facts.sha }, lead).seq };
+          return { lists: s, question: postDecision(id, { kind: 'ask', what: `Add to the quest: ${what}?`, why: 'it is not in the plan you approved', default: 'it stays out', adds: facts.sha, text: parts.map((p) => p.text).join('\n\n'), also }, lead).seq };
         }
         postDecision(id, { ...answer, what: `added ${what}` }, lead);
-        const file = readPlanFile(plan.planFile);
-        if (file?.sha === facts.sha) writeAtomic(swarmPaths(appHome, id).approvedPlan, file.text);
+        // Who coordinates something new starts as its line says: the person saw that too.
+        const agents = Object.fromEntries(news.quests.filter((q) => q.coordinator).map((q) => [q.coordinator, facts.agents[q.coordinator]]));
+        if (Object.keys(agents).length) updatePlan(appHome, id, (p) => { p.agents = { ...p.agents, ...agents }; });
+        const additions = [...(s.additions ?? []), { question: asked.seq, post: answer.person_post, at: now(), asked: posts.find((p) => p.seq === asked.seq).text, parts }];
         const roots = lists.repos.map((repo, i) => s.roots[i] ?? facts.roots[facts.quests.repos.indexOf(repo)]);
-        return { lists: { ...lists, roots, yes: [...(s.yes ?? []), answer.person_post] }, added: { quests: news.quests.map((q) => q.id), steps: news.tasks.map((t) => t.id) } };
+        return { lists: { ...lists, roots, additions, yes: [...(s.yes ?? []), answer.person_post] }, added: { quests: news.quests.map((q) => q.id), steps: news.tasks.map((t) => t.id) } };
       }, () => sideFacts(plan));
     } else throw new Error('do is one of next, finish, deliver, change, case, raise, stop, reopen, add or show.');
     questLog.log('side quest', { swarmId: id, do: what, by: lead, quest: quest?.id ?? null });

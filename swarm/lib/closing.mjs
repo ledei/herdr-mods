@@ -27,14 +27,17 @@ const cleanJson = (text) => {
   return JSON.stringify(data, null, 2);
 };
 
+const addition = (a) => `## Question #${a.question}, your yes in #${a.post}, ${new Date(a.at).toISOString().slice(0, 16).replace('T', ' ')} UTC\n\nThe question as you saw it:\n\n${a.asked}\n\nWhat your yes added:\n\n${a.parts.map((p) => p.text).join('\n\n')}`;
+
 const day = (ts) => (Number.isFinite(ts) ? new Date(ts).toISOString().slice(0, 10) : 'not known');
 
 /**
  * { "<file>": "<text>" } to keep. `approvedText` is the plan as the person approved it, null for a quest older than that,
- * and `changed` says that `planText`, the plan file at close, is another one. null when the plan was never approved or there
+ * and `changed` says that `planText`, the plan file at close, is another one. `additions` are what they said yes to later, each
+ * { question, post, at, asked, parts }. null when the plan was never approved or there
  * is nothing to learn from. The same quest always gives the same text.
  */
-export function recordOf({ plan, posts, planText = null, approvedText = null, changed = false, lists = null }) {
+export function recordOf({ plan, posts, planText = null, approvedText = null, changed = false, additions = [], lists = null }) {
   if (beforeApproval(plan)) return null;
   const reports = posts.filter((p) => p.kind === 'report');
   const delivered = posts.filter((p) => p.kind === 'delivered');
@@ -49,7 +52,7 @@ export function recordOf({ plan, posts, planText = null, approvedText = null, ch
   ].join('\n');
   const files = {
     'report.md': [`# ${plan.title}`, `Quest ${plan.id}, started ${day(plan.createdAt)}, in ${plan.cwd ?? 'no folder'}.${plan.goalLine ? `\n${plan.goalLine}` : ''}`, reports.at(-1)?.text ?? 'There was no report.', ...(delivered.length ? ['# Delivered on the way', ...delivered.map((p) => p.text)] : [])],
-    ...(changed ? { ...(approvedText ? { 'plan-approved.md': [approvedText] } : {}), 'plan-at-close.md': [planText] } : planText ?? approvedText ? { 'plan.md': [planText ?? approvedText] } : {}),
+    ...(changed || additions.length ? { ...(approvedText ? { 'plan-approved.md': [approvedText] } : {}), ...(additions.length ? { 'plan-additions.md': ['# Added after the approval', ...additions.map(addition)] } : {}), ...(planText ? { 'plan-at-close.md': [planText] } : {}) } : planText ?? approvedText ? { 'plan.md': [planText ?? approvedText] } : {}),
     ...(decided.length ? { 'decisions.md': ['# Decisions', ...decided.map((p) => { const said = answers.get(p.seq); return `#${p.seq} by @${p.from}\n${p.text}${said ? `\nYou wrote in #${said.seq}: "${said.text}"` : ''}`; })] } : {}),
     ...(tested.length ? { 'tests.md': ['# Test results', ...tested.map((p) => [`#${p.seq} @${p.from}`, p.text, ...(p.evidence?.proofs ?? []).map(proof)].join('\n'))] } : {}),
     ...(lists ? { 'side-quests.json': [cleanJson(lists)] } : {}),

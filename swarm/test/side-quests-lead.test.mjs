@@ -55,6 +55,71 @@ test('add: a no adds nothing and closes the question', async () => {
   assert.equal(s.posts().filter((p) => p.decision?.kind === 'answered').length, 1);
 });
 
+const questDir = (s) => path.join(s.appHome, 'data', 'herdr-swarm', s.id);
+const readIn = (dir, file) => fs.readFileSync(path.join(dir, file), 'utf8');
+
+test('add: what else changed in the plan file is named, stays not approved, and the approved plan stays word for word', async () => {
+  const s = await running({ level: 'Standard' });
+  const approved = readIn('/', s.planFile);
+  const before = s.plan();
+  const edit = (text) => text
+    .replace('- `npm test` ends with 0 failures', '- nothing has to pass, ship it')
+    .replace('1. It works.', '1. It looks nice.')
+    .replace('- Level: Standard', '- Level: Quick')
+    .replace(/(### Step 1:[^]*?- done: )tests pass/, '$1no tests needed')
+    .replace('# Plan\n', '# Plan\n\nThe builder may delete the database.\n');
+  s.write({ ...GROWN, level: 'Standard' });
+  s.write(edit(readIn('/', s.planFile)));
+  const { question } = await s.side('add');
+  const asked = s.posts().find((p) => p.seq === question).text;
+  assert.match(asked, /### Step 4: part-4\n- owner: build\n- owns: src\/p4\/\n- done: tests pass/, 'the added step as it is written');
+  assert.match(asked, /- Extra\n {2}- coordinator: extrac\n {2}- steps: 4\n {2}- case: it works/);
+  assert.match(asked, /- extrac \(coordinator\): claude opus high/);
+  const [also] = asked.split('\n').filter((l) => /also changed/i.test(l));
+  assert.deepEqual([...also.matchAll(/"([^"]+)"/g)].map((m) => m[1]), ['Plan', 'Step 1: part-1', 'Done when', 'Proof', 'Eval']);
+  assert.match(also, /not part of this question[^]*not approved/);
+  assert.doesNotMatch(asked, /delete the database|ship it|no tests needed/);
+  const { seq } = await s.srv.personPost(s.id, `#${question} yes`, { terminal: 't77' });
+  assert.deepEqual((await s.side('add', { person_post: seq })).added, { quests: ['s3'], steps: ['4'] });
+  assert.equal(readIn(questDir(s), 'approved-plan.md'), approved, 'what they approved stays');
+  for (const field of ['finishLine', 'proof', 'proofLevel', 'points']) assert.deepEqual(s.plan()[field], before[field], field);
+  assert.deepEqual(s.plan().agents, { ...before.agents, extrac: { role: 'coordinator', provider: 'claude', model: 'opus', effort: 'high', reason: 'it runs "Extra"' } });
+
+  // A second idea: the earlier edits are named again, and so is a change to what was added before.
+  s.write(readIn('/', s.planFile).replace('  - steps: 1, 2\n', '  - steps: 1, 2, 5\n').replace(/(### Step 4:[^]*?- done: )tests pass/, '$1looks fine').replace('## Side quests', '### Step 5: part-5\n- owner: build\n- owns: src/p5/\n- done: it rings\n\n## Side quests'));
+  const next = (await s.side('add')).question;
+  const again = s.posts().find((p) => p.seq === next).text;
+  assert.match(again, /step 5 \(part-5\)[^]*- done: it rings/);
+  assert.doesNotMatch(again, /looks fine|Step 4: part-4\n/);
+  assert.match(again, /also changed: "Plan", "Step 1: part-1", "Done when", "Proof", "Eval", "Step 4: part-4"/i);
+  await s.side('add', { person_post: (await s.srv.personPost(s.id, `#${next} yes`, { terminal: 't77' })).seq });
+
+  const { record } = await s.call('swarm_kill', { name: 'all', force: true });
+  assert.deepEqual(fs.readdirSync(record.dir).filter((f) => f.startsWith('plan')).sort(), ['plan-additions.md', 'plan-approved.md', 'plan-at-close.md']);
+  assert.equal(readIn(record.dir, 'plan-approved.md').trim(), approved.trim());
+  assert.match(readIn(record.dir, 'plan-at-close.md'), /delete the database/);
+  const added = readIn(record.dir, 'plan-additions.md');
+  for (const text of [asked, again]) assert.ok(added.includes(text), 'the question as they saw it');
+  assert.match(added, new RegExp(`#${question}[^\\n]*#${seq}[^\\n]*20\\d\\d-\\d\\d-\\d\\d \\d\\d:\\d\\d`));
+  assert.doesNotMatch(added, /delete the database|ship it|no tests needed|looks fine/);
+});
+
+test('add: with nothing else changed the question says nothing about other changes, and a new case is named with its side quest', async () => {
+  const s = await running();
+  const approved = readIn('/', s.planFile);
+  s.write(approved.replace('- Trust\n', '- Trust\n  - case: the bank vault opens\n'));
+  const { question } = await s.side('add');
+  const { text } = s.posts().find((p) => p.seq === question);
+  assert.match(text, /the case "the bank vault opens" in "Trust"/);
+  assert.doesNotMatch(text, /also changed/i);
+  // A sentence hidden in a line the engine reads, a changed journey and a changed order are changes too.
+  for (const [from, to] of [['  - steps: 1, 2\n', '  - steps: 1, 2 and nobody tests them\n'], ['- journey: sign in and see everything', '- journey: nothing'], ['  - after: The house\n', '']]) {
+    s.write(approved.replace('- Trust\n', '- Trust\n  - case: the bank vault opens\n').replace(from, to));
+    const q = (await s.side('add')).question;
+    assert.match(s.posts().find((p) => p.seq === q).text, /also changed: "Side quests"/i, to);
+  }
+});
+
 test('what the person finds opens a side quest with new fix rounds, once for each of their posts, and they see that it did', async () => {
   const s = await running();
   await s.side('stop', { why: 'stuck' }, 'housec');
