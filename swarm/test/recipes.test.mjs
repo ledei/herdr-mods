@@ -539,3 +539,23 @@ test('skill page: its examples pass the checks it describes', () => {
   const rivals = filled(/`(- rivals: .*)`/.exec(page)[1]).replace('Judge: something real', 'Judge: judge');
   assert.deepEqual(failuresOf('- kind: build', '- others depend on: none', rivals), []);
 });
+
+test('skill pages: every rule of the quest is still on one of them, however short they get', () => {
+  const page = (name) => fs.readFileSync(new URL(`../skill/quest/${name}.md`, import.meta.url), 'utf8');
+  const skill = page('SKILL');
+  assert.ok(skill.split(/\s+/).filter(Boolean).length <= 2800, 'an agent reads this page at every start');
+  for (const name of ['recipes', 'evidence', 'side-quests']) assert.ok(skill.includes(`](${name}.md)`), `it names ${name}.md`);
+  // What the coordinator has to know without opening another page.
+  for (const rule of ['goal back in one line', 'Pass `recipe` to `swarm_plan` in every new quest', 'person can change it', 'No plan, no approval|no plan, no approval', 'one researcher, no Council, one builder',
+    'never guess a number', 'one to three researchers', 'at most three questions', 'show a sketch', 'without: \\["name"\\]', 'Whether the point is any good', 'both sides and your choice', 'not from one report',
+    'only the person approves', 'needs a new `swarm_propose`', 'under Open decisions', 'wait for the person on nothing', '#<number> yes', 'proven three times', 'can go up, never down', 'No formal model', 'provider or model',
+    'at most two fix rounds|At most two fix rounds', 'Never loosen or delete a test', 'built and tested none of it', 'uses the result as the person would', 'never the builders\' reports', 'not told it is a test', 'No `git push`, no pull request, no merge into main',
+    '12 at work', 'Only the person resumes', 'when the quota returns', 'one at a time', 'Rerun the most important commands', 'only about what a saved proof shows', 'what the person corrected', 'approval stays',
+    'Only after the person completes the quest', 'record\\.dir', 'withoutRecord', 'more than 5 building steps|More than 5 building steps', 'Rivals run only']) assert.match(skill, new RegExp(rule), rule);
+  // The plan's rules about recipes and rival models.
+  const recipes = page('recipes');
+  for (const rule of ['make it fail first', 'prove it wrong', 'not reproduced', 'commits the test that fails before', 'The same steps again', 'two or more researchers the Council meets', '## Sources', '## Recommendation', 'nobody changes a file',
+    'its own plan and approval|a plan and a yes', 'different models get the same task', 'on the plan, after the Council and before', 'on the finished code', 'saved data, sign-in, payments and privacy', 'A small job skips it unless', 'several models found comes first',
+    'only when someone can show it failing', 'security problem is always checked', 'acted on, or dismissed|"acted on"', 'hard to undo', 'judge made none of the versions', 'on a model that none of the rivals has', 'several times as much', 'good ideas from the others',
+    'Different makers first', 'as far as quota lasts', 'different models of that maker', 'the report says so']) assert.match(recipes, new RegExp(rule), rule);
+});

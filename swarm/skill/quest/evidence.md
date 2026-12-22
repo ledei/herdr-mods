@@ -56,7 +56,7 @@ For a review, `command` is the diff you read (`git diff <base>..<head>`) and `ou
 
 **Builder:** write the test first and run it before your change. Send that run with `red: true` and the exit code it failed with. Then send the passing run. Your own passing run never verifies your step.
 
-**Tester:** you built none of it. Run the commands yourself, on the commit you name. Do not copy the builder's output. If a file of the step changes after your commit, your result stops counting and you run it again. A `VERIFIED` without a passing proof is refused. It also needs `touches`: read the changed code and name what it really touches (the areas above), or `["none"]`. If you or the plan names an area, the quest is Strict. Put a rule that Warden would model in `gated`; never start a model for it yourself. If you could not run something, the result is INCONCLUSIVE, which is not a pass.
+**Tester:** you built none of it. Run the commands yourself, on the commit you name. Do not copy the builder's output. If a file of the step changes after your commit, your result stops counting and you run it again. A `VERIFIED` without a passing proof is refused. It also needs `touches`: read the changed code and name what it really touches (the areas above), or `["none"]`. If you or the plan names an area, the quest is Strict. Put a rule that Warden would model in `gated`; never start a model for it yourself. If you could not run something, the result is INCONCLUSIVE, which is not a pass. A helper that only reads tests nothing: it signs off with a plain `done`.
 
 ## The eval
 
