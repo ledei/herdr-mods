@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildWorkerBrief, swarmEnvelope } from '../lib/store.mjs';
-import { setup } from './fake/side-run.mjs';
+import { inShell, running, setup } from './fake/side-run.mjs';
 
 // ---- "Merge its work" ----
 
@@ -82,4 +82,36 @@ test('messages: text in a post, a brief, a design or a reminder cannot open or c
 test('messages: every envelope the engine sends is made in one place', () => {
   const bin = fs.readFileSync(new URL('../bin/herdr-swarm.mjs', import.meta.url), 'utf8');
   assert.deepEqual(bin.match(/[`'"n]<\/?swarm[ >]/g), null);
+});
+
+// ---- swarm_kill ----
+
+test('stop: in a quest without side quests only the coordinator or the person stops agents and closes it', async () => {
+  const s = await setup({ steps: [{ id: 1 }] }).approve();
+  await s.add('read', { workspace: 'reviewer' });
+  await s.add('build', { step: '1' });
+  const { worktreePath } = s.members().build;
+  s.commit(worktreePath, { 'src/p1/a.js': 'x\n' });
+  for (const args of [{ name: 'all', force: true, withoutRecord: true }, { name: 'build', force: true }, { name: 'build' }, { name: 'read' }]) {
+    await assert.rejects(s.call('swarm_kill', args, 'read'), /Only the coordinator of this quest or the person stops agents.*ask @coordinator/, JSON.stringify(args));
+  }
+  const other = await setup({ steps: [{ id: 1 }] }, {}).approve();
+  assert.ok(fs.existsSync(worktreePath) && Object.values(s.members()).every((m) => m.status !== 'killed'));
+  assert.equal(other.members().build, undefined);
+  await s.call('swarm_kill', { name: 'read' });
+  assert.equal(s.members().read.status, 'killed');
+  const shell = s.make(inShell.HC_TERMINAL_ID);
+  await shell.callTool('swarm_kill', { swarm_id: s.id, name: 'build', force: true });
+  assert.equal(s.members().build.status, 'killed', 'the person, in their own terminal');
+});
+
+test('stop: without a terminal id as before, and from the app also with the id of the agent it was opened from', async () => {
+  const s = await setup({ steps: [{ id: 1 }] }).approve();
+  for (const name of ['read', 'read-2']) await s.add(name, { workspace: 'reviewer' });
+  const id = s.members().read.terminal;
+  await s.make(undefined).callTool('swarm_kill', { swarm_id: s.id, name: 'read-2' });
+  await s.make(id, { parentCommand: () => '/Applications/Herdr.app/Contents/MacOS/herdr-app' }).callTool('swarm_kill', { swarm_id: s.id, name: 'read' });
+  assert.deepEqual(Object.values(s.members()).map((m) => m.status), ['killed', 'killed']);
+  const r = await running();
+  await assert.rejects(r.call('swarm_kill', { name: 'trustc' }, 'housec'), /not in your side quest/, 'side quests keep their own rule');
 });

@@ -3004,6 +3004,7 @@ export function createServer({
 
     const membersBefore = structuredClone(membersData);
     const lead = plan.sideQuests ? requireLead(swarmId, 'swarm_kill', 'ask @coordinator on the board instead.') : null;
+    if (!lead && !isCoordinatorProcess(swarmId)) refuseAgent(env.HC_TERMINAL_ID, 'Only the coordinator of this quest or the person stops agents', 'ask @coordinator on the board instead');
     const targets =
       targetArg === 'all'
         ? Object.keys(membersData.members ?? {}).filter((n) => membersData.members[n]?.status !== 'killed')
