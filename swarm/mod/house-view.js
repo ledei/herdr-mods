@@ -2,6 +2,7 @@
 // screens, signs). peopleEls: everybody in it, in a view of their own, so a step never redraws the house.
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
+import { settings } from "herdr";
 import { roomOf, roomData, HALLWAY, HEAD_PT } from "./hall.js";
 import { boxAt, frontOf, housePieces, NEED, SIGN, signPad } from "./house.js";
 import { cut, sayRect, TAG } from "./labels.js";
@@ -11,6 +12,12 @@ const ART = "mods/swarm/assets/house";
 const STOPPED = { stuck: "#2b2410", crashed: "#1c0b0d" };
 /** One screen of code, art px: the lines' widths and indents. */
 const CODE_W = [16, 6, 20, 10, 6, 14, 22, 8, 18, 12, 6, 16], CODE_X = [3, 1, 6, 3, 9, 1, 6, 3, 1, 9, 3, 6];
+
+/**
+ * A native loop over a size or place in points. Herdr draws a loop's px without the zoom, so it is counted in here; and a
+ * loop only moves something from where it stands (from 0), so a mistake there can never throw it across the house.
+ */
+const loopPt = (el, what, { from, to, ...rest }) => { const zoom = settings()?.zoom || 1; return el.loop(what, { from: from * zoom, to: to * zoom, ...rest }); };
 
 const placed = (el, b) => el.absolute().left(b.left).top(b.top).w(b.width).h(b.height);
 /**
@@ -58,14 +65,14 @@ function screenEl(id, [x, y, w, h, bg], c, s, room, { writing, reduced }) {
   if (id === "keep" && writing) {
     return el.child(div().absolute().left(px(3)).top(px(2)).w(px(20)).h(px(4)).rounded(px(2)).bg("#f3e6c8"))
       .child(div().id("keep-writes").absolute().left(px(26)).top(px(2)).w(px(14)).h(px(4)).rounded(px(2)).bg("#f3e6c899")
-        .when(!reduced, (e) => e.loop("width", { from: px(9), to: px(14), period: 800 })));
+        .when(!reduced, (e) => loopPt(e, "width", { from: px(9), to: px(14), period: 800 })));
   }
   if (!room.code) return el;
   // A column of code that a native loop scrolls (no repaints of ours); still with reduced motion.
   return el.child(div().id(`code-${id}`).absolute().left(0).top(0).w(b.width).h(px(36))
     .children(CODE_W.map((cw, j) => div().absolute().left(px(CODE_X[j])).top(px(j * 3 + 1)).w(px(cw)).h(Math.max(1, px(2)))
       .bg(j % 4 === 0 ? room.code : j % 3 === 0 ? "#8fbf6a" : "#d9c08a")))
-    .when(!reduced, (e) => e.loop("top", { from: 0, to: b.height - px(36), period: 8000 + (id.length % 4) * 700, easing: "linear" })));
+    .when(!reduced, (e) => loopPt(e, "top", { from: 0, to: b.height - px(36), period: 8000 + (id.length % 4) * 700, easing: "linear" })));
 }
 
 /** The room's words on the beam above it. */
@@ -120,8 +127,10 @@ export function peopleEls(L, { who, guests, tags, says, summon, clicks, reduced 
     const behind = sip && pose.dir === "u"; // facing the bar, the drink is behind the head
     if (behind) els.push(...drink);
     els.push(placed(div().id(`spr-${n.name}`), b).when(n.trouble === "crashed", (e) => e.opacity(0.45))
-      .when(!reduced && Boolean(pose.sleep), (e) => e.loop("top", { from: b.top, to: b.top - Math.max(1, px(1)), period: 3000 })) // breathing, 1 px
-      .child(image(pose.sleep ? sleepPath(pl.char) : spritePath(pl.char, pose.dir, pose.frame)).w(b.width).h(b.height)));
+      .child(pose.sleep
+        ? placed(div().id(`breath-${n.name}`), { ...b, left: 0, top: 0 }).when(!reduced, (e) => loopPt(e, "top", { from: 0, to: -Math.max(1, px(1)), period: 3000 })) // breathing, 1 px
+          .child(image(sleepPath(pl.char)).w(b.width).h(b.height))
+        : image(spritePath(pl.char, pose.dir, pose.frame)).w(b.width).h(b.height)));
     if (!behind) els.push(...drink);
     if (guest?.talk && guest.speaks) top.push(art("talk", at(w.hx - 6, r.y - 5, 13, 10)));
     if (!c) continue;
@@ -133,11 +142,10 @@ export function peopleEls(L, { who, guests, tags, says, summon, clicks, reduced 
     const zz = pose.sleep && roomData(card).life.zz;
     if (zz) {
       // Z's drift up and fade over the sleeper (native loops, one per element); with reduced motion they stay put.
-      const y = px(oy + zz[1] - 12);
-      top.push(div().id(`zz-${card}`).absolute().left(px(c.x + zz[0])).top(y)
-        .when(!reduced, (e) => e.loop("top", { from: y, to: y - px(6), period: 2400 }))
+      top.push(div().absolute().left(px(c.x + zz[0])).top(px(oy + zz[1] - 12)).w(40).h(14).child(div().id(`zz-${card}`).absolute().left(0).top(0)
+        .when(!reduced, (e) => loopPt(e, "top", { from: 0, to: -px(6), period: 2400 }))
         .child(div().id(`zz-fade-${card}`).opacity(0.85).when(!reduced, (e) => e.loop("opacity", { from: 0.9, to: 0.15, period: 2400 }))
-          .text_size(Math.max(7, px(8))).font_bold().text_color("#cfd8ff").child("z z")));
+          .text_size(Math.max(7, px(8))).font_bold().text_color("#cfd8ff").child("z z"))));
     }
   }
   if (summon?.fx) top.push(...summonEls(L.cards.keep, s, summon.fx, summon.name));

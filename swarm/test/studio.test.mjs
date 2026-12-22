@@ -209,6 +209,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
         if (prop === "on_click") return (fn) => { target.handlers.click = fn; return proxy; };
         if (prop === "on_size_change") return (fn) => { target.handlers.size = fn; return proxy; };
         if (prop === "on_scroll_wheel") return (fn) => { target.handlers.wheel = fn; return proxy; };
+        if (prop === "loop") return (what, o) => { (globalThis.__testLoops ??= []).push({ id: target.id, what, ...o }); return proxy; };
         if (prop === "hover") return () => proxy;
         return () => proxy;
       },
@@ -613,6 +614,16 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     renderedIds.clear();
     view.render(cx);
     assert.ok(renderedIds.has("hall-card-cottage:rev") && renderedIds.has("zz-cottage:rev") && renderedIds.has("spr-rev"), "the sleeper lies in its cottage under drifting z's");
+    // Herdr draws a loop's px in window pixels, the zoom left out: in a zoomed window they follow the zoom, and a loop only
+    // moves something from where it stands (or the sleeper lands a row below the bed).
+    view.reduceMotion = false;
+    const loopsAt = (zoom) => { globalThis.__testZoom = zoom; globalThis.__testLoops = []; view.render(cx); view.renderPeople(); return globalThis.__testLoops.filter((l) => l.what !== "opacity"); };
+    const one = loopsAt(1), half = loopsAt(0.5);
+    globalThis.__testZoom = 1;
+    assert.ok(one.some((l) => l.id?.startsWith("zz-")) && one.some((l) => l.id === "breath-rev") && one.some((l) => l.id?.startsWith("code-")), JSON.stringify(one.map((l) => l.id)));
+    assert.deepEqual(half.map((l) => [l.id, l.from, l.to]), one.map((l) => [l.id, l.from / 2, l.to / 2]));
+    for (const l of one) if (l.what === "top") assert.equal(l.from, 0, l.id);
+    view.reduceMotion = true;
     view.reduceMotion = false;
 
     // Plan tab: the goal's .md file is read on the poll and shown as markdown
