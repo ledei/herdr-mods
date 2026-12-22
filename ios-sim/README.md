@@ -162,6 +162,21 @@ herdr-simulator call simulator_describe '{"device":"Pixel_9"}'
   refused gets a message when the person presses Continue. The first action after that is refused once more with
   `The pause on this device is over, and the screen may have changed. ...`, unless you took a screenshot or a `describe`
   since. A tap, swipe or text already on its way when the person steps in is finished.
+- **When an agent is stuck**: three actions in a row (tap, swipe, type, key, open-url, launch) that ran and changed
+  nothing pause that device by themselves. The third call answers with an error, `Paused as stuck: 3 taps, and nothing
+  changed. The last one ran too. ...` (`3 actions` for a mix), and the panel shows it above the toolbar. End your turn; you
+  get a message when the person presses Continue. Then look at the screen again. The same action may run once more; if it
+  changes nothing again, it is refused with `You did exactly this before and it changed nothing, again. ... Try something
+  else` until something changes. Counted per agent and device, over MCP, `call` and the command line together. Reading,
+  refused and failed actions don't count.
+  - What is compared: the screen's pixels without the status bar (`herdr-sim mark`; on Android a raw screenshot without
+    its top 6%), before each action, so a slow change counts. After a third try it waits 2.5 s and compares once: a list
+    that only bounces at its end did not change. A message that comes and goes within that time is not seen there. Swipes
+    sent back to back hide a stuck agent: the next reading still sees the last bounce (up to about 2 s on a busy Mac).
+  - A Take back or drives turned off during that wait is the answer (`... The last action ran.`); nothing is paused.
+  - What the screen doesn't show (a request, a saved value, a sound) is not seen: such an action counts as a try. Always
+    a change: `volumeUp`, `volumeDown`, `siri`, `lock`, `side`, `power`, installing an `.app`, and a screen that cannot be
+    read. A screen that moves by itself (a video, a blinking caret) hides a stuck agent.
 - **Take back and drives turned off** (the side panel's Quest Tabs) refuse the same actions, also on the command line.
 - The pause is about consent, not security: `herdr-sim`, `herdr-android`, `xcrun simctl` and `adb` don't check it. An
   agent should use `herdr-simulator`. After the person shuts down a paused emulator, an agent can boot it again (it has

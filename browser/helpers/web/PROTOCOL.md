@@ -495,7 +495,7 @@ In a quest, an agent may drive the tab the person is looking at: `herdr-panel ta
 - Clicks scale CSS px by `pageZoom` (a user tab in mobile view is zoomed; agent tabs never are).
 - User tabs keep the user-tab navigation policy (not §5's agent-tab policy) while driven.
 
-## 10. The pause (the person steps in)
+## 10. The pause (the person steps in, or an agent is stuck)
 
 When the person clicks or types in a tab an agent uses, every agent is stopped in that tab until the person presses Continue. The rules, the map and the request files are `panel/lib/owners.js`, "the pause"; this section says what herdr-web does. It enforces the pause itself, so it holds for every door (MCP, `call`, a driven tab, an own tab, an explicit `tab`) and for tool servers started before it existed.
 
@@ -523,8 +523,18 @@ An agent's own input never counts: its clicks go to the view directly, and its u
 
 **After the pause** the first action there is refused once with `The pause on this tab is over, and the page may have changed. Nothing was done: read the page again (browser_read_page) before you act.`, unless the agent read the page since (`ax`, `screenshot` or `get_page_text`).
 
+**Stuck.** herdr-web also pauses by itself: when three actions in a row (`navigate`, `click`, `type`, `form_input`, `key`, `scroll`, `javascript`) by the same agent on the same tab ran and changed nothing. The rule is owners.js `tryBegin`/`tryRan`; `Tries` in `agent.swift` is its copy.
+- Before each of these actions Swift compares the page with how it was before the last one, so a slow change counts. A failed or refused action, reading and waiting neither count nor reset the count. After the third it waits up to 1 s for a slow change (click, key, type, form_input and javascript already hold their answer for 300 ms of that), then answers that call with an error, `Paused as stuck: 3 clicks, and nothing changed. The last one ran too. ...` (`3 actions` for a mix), and reports `why: "stuck"`, `tried` and `terminal` (and `helper` for an own tab), with the agent's refusal after it.
+- After Continue the same action (same tool and arguments) runs once more. If it changes nothing again it is refused with `You did exactly this before and it changed nothing, again. Nothing was done. Try something else: ...` until something changes, with no new pause.
+- Compared (`H.mark`, in the private world; only a hash leaves the page): the HTML of the document, open shadow roots and same-origin frames, which elements show, their place and size (a menu CSS `:hover` opens), field values, focus, a selection, the caret where text can be typed (a click on plain text moves a caret nobody sees: no change), scroll, media position, address, history length, cookies, storage, ended requests, in an own tab also console lines and requests as they start (fetch, XHR, sendBeacon, WebSocket messages), the agent's number of tabs, and that a page wrote the clipboard (only that it did, never what). For `navigate` its own requests don't count, only the page they brought: the same page loaded three times is stuck.
+- Always a change, because it cannot be told: a page that loads or does not answer in 300 ms, a visible canvas, plugin, cross-origin frame or empty custom element, more than 30000 elements, 250 or more requests listed; and a script that returned a value.
+- `form_input` with the value the field already holds (its answer says `same: true`) neither counts nor resets.
+- A Take back or Off during that last wait is the answer (`... The last action ran.`), and nothing is paused.
+- Limits: what only an animation shows is not seen, nor a `:hover` that changes only a colour, transform or clip-path. In the person's tab a request still under way is not seen either (its page gets no hooks), so three quick clicks there that only start slow requests count as stuck. So does the same address loaded three times. A page that changes by itself hides a stuck agent. So does an element that blinks hard (opacity or visibility on and off). A copy in another tab also starts the count again.
+- Not counted: an agent with no terminal, and while there is no map: nobody could press Continue.
+
 **Known limits.** Text that arrives with no key going down (dictation, the emoji picker) and going back or forward with a swipe do not pause.
 
-**For panel-header** the mod publishes shared `browser.tabs` `{helper, own}`: the `groups` event's `helper`, and the key of every agent tab in all groups.
+**For panel-header** the mod publishes shared `browser.tabs` `{helper, own}`: the `groups` event's `helper`, and the key of every agent tab in all groups. It takes both back when its helper is gone, so that the pauses of a helper an agent starts while the panel is hidden are recorded.
 
 **Tests.** `{"op":"personInput","type":"down"|"up"|"move"|"key","x"?,"y"?,"key"?,"mods"?}` sends the app one event as if the person made it, in process, without activating it. `x` and `y` are points from the window's top left; `mods` are §3.2's bits. Swift ignores it unless it runs with `--ephemeral`.

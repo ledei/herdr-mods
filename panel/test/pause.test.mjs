@@ -365,3 +365,76 @@ test("Take back holds for a chat whose host restarts: its new terminal may not d
   assert.deepEqual(Object.keys(o.quests.gate.taken), [`t30|${TAB}`]);
   assert.equal(take(O.setAllow(o, "gate", true), { ...now, tabId: TAB, kind: "browser" }, 9).refused, undefined);
 });
+
+// ---- stuck: three tries in a row that change nothing ----
+
+// One agent on one key, as a door runs it: seen(n) is what the comparison says before action n (true: nothing changed).
+function door() {
+  let s;
+  return (act, word, same = true) => {
+    const b = O.tryBegin(s, act, same);
+    s = b.tries;
+    if (b.again) return "again";
+    const r = O.tryRan(s, act, word);
+    s = r.tries;
+    return r.tried ?? "ran";
+  };
+}
+
+test("stuck: three tries in a row that change nothing pause, and the text names them; a mix says actions", () => {
+  for (const [words, tried] of [[["click", "click", "click"], "3 clicks"], [["click", "scroll", "click"], "3 actions"], [["key press", "key press", "key press"], "3 key presses"],
+    [["app launch", "app launch", "app launch"], "3 app launches"], [["text input", "text input", "text input"], "3 text inputs"], [["edit", "step", "step"], "3 actions"]]) {
+    const go = door();
+    assert.deepEqual(words.map((w, i) => go(`a${i}`, w)), ["ran", "ran", tried]);
+    const o = O.pause(emptyOwners(), { ...fe, key: SIM, why: "stuck", at: 1, tried }, { now: 1 }).owners;
+    assert.equal(o.paused[SIM].tried, tried, "the interface takes it");
+  }
+});
+
+test("stuck: any change in between starts again; what cannot be told counts as a change", () => {
+  for (const same of [false, null, "unknown"]) {
+    const go = door();
+    assert.deepEqual([go("a", "click"), go("a", "click"), go("a", "click", same), go("a", "click"), go("a", "click")], ["ran", "ran", "ran", "ran", "3 clicks"]);
+  }
+  const scroll = door();
+  for (let i = 0; i < 4; i++) assert.equal(scroll("s", "scroll", false), "ran");
+});
+
+test("stuck: after Continue each of the tried actions runs once more, then only that one is refused; three others pause again", () => {
+  const go = door();
+  go("a", "click"); go("b", "click"); assert.equal(go("a", "click"), "3 clicks");
+  assert.deepEqual([go("a", "click"), go("a", "click"), go("a", "click")], ["ran", "again", "again"]);
+  assert.deepEqual([go("b", "click"), go("b", "click")], ["ran", "again"]);
+  assert.deepEqual([go("c", "scroll"), go("d", "script"), go("a", "click"), go("e", "click")], ["ran", "ran", "again", "3 actions"]);
+  assert.deepEqual([go("a", "click"), go("a", "click")], ["ran", "again"], "the person may have fixed it: once more after each Continue");
+  assert.equal(go("a", "click", false), "ran", "something changed: nothing is held against it");
+  assert.equal(go("a", "click"), "ran");
+});
+
+test("stuck: a pause that ended since starts the count again, but keeps what may run only once more", () => {
+  const two = O.tryRan(O.tryRan(undefined, "a", "click").tries, "a", "click").tries, no = { run: [], once: ["b"], no: ["a"] };
+  const begin = (t, cleared) => O.tryBegin({ ...t, at: 100 }, "a", true, cleared);
+  assert.deepEqual([begin(two, 99).tries.run.length, begin(two, 101).tries.run.length, begin(no, 101).again], [2, 0, true]);
+});
+
+test("stuck: a door knows before the third try's answer that it must wait for a slow change", () => {
+  const one = O.tryRan(undefined, "a", "click").tries, two = O.tryRan(one, "a", "click").tries, three = O.tryRan(two, "a", "click").tries;
+  assert.deepEqual([O.tryLast(undefined, "a"), O.tryLast(one, "a"), O.tryLast(two, "a"), O.tryLast(three, "a")], [false, false, true, false]);
+});
+
+test("stuck: the third call says that it ran and what to do; the same action again says to try something else", () => {
+  const text = O.stuckText("simulator", "3 taps");
+  assert.match(text, /^Paused as stuck: 3 taps, and nothing changed\. The last one ran too\. Do not retry/);
+  assert.doesNotMatch(text, /Nothing was done/);
+  assert.match(O.TRY_ELSE, /try something else/i);
+  assert.doesNotMatch(O.TRY_ELSE, /Paused|Continue/);
+});
+
+test("writeAskFile: a report filed again keeps its at and gets a new file time", () => {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), "ask-")), req = { op: "pause", key: SIM, why: "stuck", at: 5 };
+  const file = G.writeAskFile(h, req, 9000);
+  assert.match(path.basename(file), /^00000000009000-/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), req);
+  assert.match(path.basename(G.writeAskFile(h, req)), /^00000000000005-/);
+  fs.rmSync(h, { recursive: true });
+});

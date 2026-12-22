@@ -47,7 +47,9 @@ export function createApi({ registry, token, origins }) {
 
   const shells = (id) => [...clients].filter((k) => k.role === 'shell' && (!id || !k.canvas || k.canvas === id));
   const shellAlive = (id) => shells(id).length > 0;
-  const pauses = createPauses({ appHome: path.dirname(path.dirname(path.dirname(registry.file))), shellAlive });
+  const pauses = createPauses({ appHome: path.dirname(path.dirname(path.dirname(registry.file))), shellAlive,
+    mark: async (id, board) => { try { return (await ask({ canvas: id, op: 'mark', args: { board }, timeoutMs: 500 })).body.result.mark ?? null; } catch { return null; } },
+    files: (id) => { const { dir } = registry.get(id), h = crypto.createHash('sha256'); for (const f of fs.readdirSync(dir).sort()) if (f === 'canvas.json' || f.endsWith('.dc.html')) h.update(`${f}\0`).update(fs.readFileSync(path.join(dir, f))); return h.digest('hex'); } });
   const comments = mountComments({ registry, broadcast, shellAlive });
   // T9 variant groups and versions, T10 element edits, T11 Tweaks: each answers its own routes, as comments does.
   const mounted = [comments, mountGroups({ registry, broadcast, shellAlive }), mountEdit({ registry }), mountProps({ registry, ask: (b) => ask(b), shellAlive, broadcast }),
@@ -218,6 +220,16 @@ export function createApi({ registry, token, origins }) {
     const ids = ref ? [registry.get(ref)?.id] : url.pathname === '/__agent/cmd' ? shells().map((k) => k.canvas) : [];
     for (const id of new Set(ids.filter(Boolean))) req.step = await pauses.gate(id, req.headers['x-herdr-terminal'] || null, req.method, url.pathname, b);
   }
+  // An agent's edit answers through here: once it has run it is counted, and when it makes the agent stuck, done throws
+  // and the agent gets that, with the edit's own answer.
+  const counted = (res, done) => ({
+    on: res.on.bind(res), writeHead(status, h) { this.status = status; this.h = h; },
+    end(text) {
+      this.headersSent = this.writableEnded = true;
+      const out = JSON.parse(text);
+      (this.status === 200 ? done(out) : Promise.resolve()).then(() => { res.writeHead(this.status, this.h); res.end(text); }, (e) => sendJson(res, e.status || 500, { ...e.extra, error: e.message }));
+    },
+  });
 
   async function handle(req, res, url) {
     const p = url.pathname;
@@ -230,6 +242,7 @@ export function createApi({ registry, token, origins }) {
     res.once('close', () => { busy--; lastUsed = Date.now(); });
     try {
       await gate(req, url);
+      if (req.step?.done) res = counted(res, req.step.done);
       if (mounted.some((m) => m(req, res, url))) return;
       const out = await route(req, res, url);
       if (out === undefined) sendJson(res, 404, { error: 'no such route' });

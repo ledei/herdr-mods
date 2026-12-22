@@ -18,7 +18,7 @@ export async function panelLib() {
 }
 
 const READS = ['wait', 'logs', 'result', 'context/taken', 'scope/check', 'scope/written'];
-const READ_OPS = ['tree', 'find', 'at', 'bbox', 'digest', 'status', 'logs', 'events', 'wait'];
+const READ_OPS = ['tree', 'find', 'at', 'bbox', 'digest', 'status', 'logs', 'events', 'wait', 'mark'];
 /** Does this POST to /__agent/* change the canvas or act in the live view? A new route does until it is listed here.
  *  live: what a shot or recording with no runner uses; both hide the toolbar under the person's hand. */
 export function touches(p, b, live) {
@@ -35,12 +35,20 @@ export function touches(p, b, live) {
 const looks = (m, p, b) => (m === 'GET' ? ['canvas', 'tree', 'resolve'].some((r) => p === `/__agent/${r}`)
   : (p === '/__agent/shot' && !b.steps) || ((p === '/__agent/state' || p === '/__agent/props') && !touches(p, b)));
 
-/** appHome: the folder with data/panel/; shellAlive(id): the canvas is open. */
-export function createPauses({ appHome, shellAlive }) {
+// Stuck (owners.js): an agent's tries here are its live steps, and its edits of the files. Every other change (a comment, a
+// variant, a Tweak, a restore) starts the count again; pictures and recordings without steps, and failures, do neither.
+const EDITS = ['edit', 'write', 'board'].map((r) => `/__agent/${r}`), PICTURES = ['/__agent/shot', '/__agent/record'];
+// A slow answer to the third try. Each step has waited for 300 ms of quiet by then; a prototype's own mock delay is under 1 s.
+const SETTLE = 1000;
+
+/** appHome: the folder with data/panel/; shellAlive(id): the canvas is open; mark(id, board) → what the live board looks like
+ *  now (bridge.js op mark), null when it cannot tell; files(id) → a hash of canvas.json and the boards' files. */
+export function createPauses({ appHome, shellAlive, mark, files }) {
   const lib = panelLib();
   // canvas id → {at, seen, over (when), look (who waited), looked (since it is over, or was asked to), refused, files, gone, timer}
   const stops = new Map();
   const acted = new Map(); // canvas id → Map(terminal → when it last changed or drove the canvas through here)
+  const tries = new Map(); // "<terminal> <canvas id>" → {run, once, no, files, boards: {board: mark}}, as they were when its last try came
   let owners = null; // the last good map: a missing or broken one ends no pause
 
   const readMap = (L) => (owners = L.readOwners(appHome) ?? owners);
@@ -70,13 +78,13 @@ export function createPauses({ appHome, shellAlive }) {
   // at names the pause and stays; the file name needs a new time each time, or panel-header takes it for an old one.
   function file(L, s, req) {
     try {
-      s.files[0].push(L.writeAskFile(appHome, { at: Date.now() + (req.op === 'refused' ? 1 : 0), toJSON: () => req }));
+      s.files[0].push(L.writeAskFile(appHome, req, Date.now() + (req.op === 'refused' ? 1 : 0)));
     } catch { /* filed again; the stop stands */ }
   }
   function report(L, id, s) {
     const key = pauseKey(id);
     s.files.unshift([]);
-    file(L, s, { op: 'pause', key, why: 'person', at: s.at, ...(s.terminal ? { terminal: s.terminal } : {}) });
+    file(L, s, { op: 'pause', key, why: s.tried ? 'stuck' : 'person', ...(s.tried ? { tried: s.tried } : {}), at: s.at, ...(s.terminal ? { terminal: s.terminal } : {}) });
     for (const [terminal, at] of s.refused) file(L, s, { op: 'refused', key, at, terminal });
     for (const f of s.files.splice(KEEP).flat()) fs.rmSync(f, { force: true });
   }
@@ -121,12 +129,52 @@ export function createPauses({ appHome, shellAlive }) {
       file(L, s, { op: 'refused', key, at: s.refused.get(terminal), terminal });
     }
     if (terminal) s.look.add(terminal);
-    return L.isPaused({ paused: { [key]: p ?? { kind: 'atelier', why: 'person' } } }, key).reason;
+    return L.isPaused({ paused: { [key]: p ?? { kind: 'atelier', why: s.tried ? 'stuck' : 'person', tried: s.tried } } }, key).reason;
   }
   const refuse = (error, extra) => { throw Object.assign(new Error(error), { status: 423, extra }); };
 
-  /** Before an agent's request to /__agent/*: throws the refusal. Resolves the check for between live steps:
-   *  step(ran, all, results) throws when the canvas is paused, or was since the call began. */
+  // What the files and these boards look like now; a board that cannot say is null, which is never the same.
+  const look = async (id, boards) => ({ files: files(id), boards: Object.fromEntries(await Promise.all(boards.map(async (b) => [b, await mark(id, b)]))) });
+  const same = (was, is) => was.files === is.files && Object.entries(was.boards).every(([b, m]) => m !== null && m === is.boards[b]);
+
+  /** An agent's try comes: says whether it may run (false: it did the same before, to no avail). board: a step's, live. */
+  async function tryComes(L, id, by, act, board) {
+    const k = `${by} ${id}`, was = tries.get(k), is = await look(id, [...new Set([...Object.keys(was?.boards ?? {}), ...(board ? [board] : [])])]);
+    const still = Boolean(was) && same(was, is), t = L.tryBegin(was, act, still, owners.cleared?.[pauseKey(id)]);
+    if (!still) is.boards = board ? { [board]: is.boards[board] } : {};
+    tries.set(k, { ...t.tries, ...is, at: Date.now() });
+    return !t.again;
+  }
+  /** It ran. Resolves the text for the agent when it was the third in a row that changed nothing: the canvas is paused. */
+  async function tryRan(L, id, by, act, word) {
+    const k = `${by} ${id}`, t = tries.get(k);
+    if (!t) return null;
+    if (L.tryLast(t, act)) {
+      // A drive of the person's Atelier tab that they end meanwhile: that is the answer, and there is nothing to pause.
+      const denied = () => L.gate(appHome, 'atelier', { terminal: by }).reason;
+      const drove = Object.values(owners.tabs ?? {}).some((e) => e.driver === by && e.kind === 'atelier' && e.mode === 'driving-yours') && !denied();
+      for (const end = Date.now() + SETTLE; ; await new Promise((ok) => setTimeout(ok, 100))) {
+        if (!same(t, await look(id, Object.keys(t.boards)))) { tries.delete(k); return null; }
+        if (Date.now() >= end) break;
+      }
+      const no = drove && denied();
+      if (no) { tries.delete(k); return `${no} The last action ran.`; }
+    }
+    const r = L.tryRan(t, act, word);
+    tries.set(k, { ...t, ...r.tries });
+    const s = now(L, id);
+    if (!r.tried || (s && !s.over)) return null; // paused meanwhile: the next check says so
+    const mine = stop(id, Date.now(), [by]);
+    Object.assign(mine, { tried: r.tried, terminal: by });
+    mine.refused.set(by, mine.at); // so Continue wakes it
+    report(L, id, mine);
+    return L.stuckText('atelier', r.tried);
+  }
+
+  /** Before an agent's request to /__agent/*: throws the refusal. Resolves the checks around each live step:
+   *  step(ran, all, results, s) before step s, or before the screenshot after them, throws when the canvas is paused, was
+   *  since the call began, or s did nothing before; step.ran(ran, all, results, s) after s throws when the agent is stuck.
+   *  An edit, or one step by cmd, is one try: step.done(answer) after it, with what the agent would be told, does the same. */
   async function gate(id, terminal, method, p, b) {
     const L = await lib;
     if (!L || !readMap(L)) return undefined;
@@ -142,10 +190,35 @@ export function createPauses({ appHome, shellAlive }) {
       m.set(terminal, Date.now());
       L.pauseGate(appHome, pauseKey(id), { terminal }); // files "used"
     }
-    return (ran, all, steps) => {
+    const check = (ran, all, steps) => {
       const stopped = refusal(L, id, terminal) ?? (stops.get(id) === began ? null : OVER);
       if (stopped) refuse(stopped.replace('Nothing was done.', ran < all ? `${ran} of ${all} steps ran, the rest did not.` : 'The steps ran, the screenshot was not taken.'), { steps });
     };
+    const counts = terminal && shellAlive(id), one = p === '/__agent/cmd' ? b.op === 'play' : EDITS.includes(p); // closed: nobody could press Continue
+    const board = p === '/__agent/cmd' ? b.args?.board : b.board, { canvas: _, expectSha: __, timeoutMs: ___, ...what } = b;
+    const step = async (ran, all, steps, s) => {
+      check(ran, all, steps);
+      if (!s || !counts) return;
+      if (!await tryComes(L, id, terminal, JSON.stringify([board, s]), board)) refuse(ran ? L.TRY_ELSE.replace('Nothing was done.', `${ran} of ${all} steps ran, the rest did not.`) : L.TRY_ELSE, { steps });
+      check(ran, all, steps); // looking took a moment
+    };
+    step.ran = async (ran, all, steps, s) => {
+      const stuck = counts && await tryRan(L, id, terminal, JSON.stringify([board, s]), 'step');
+      if (stuck) refuse(ran < all ? stuck.replace(/The last (one ran too|action ran)\./, `${ran} of ${all} steps ran, the rest did not.`) : stuck, { steps });
+    };
+    if (!counts) return step;
+    if (one) {
+      const act = JSON.stringify([p, what]);
+      if (!await tryComes(L, id, terminal, act, p === '/__agent/cmd' ? board : null)) refuse(L.TRY_ELSE);
+      const stopped = refusal(L, id, terminal);
+      if (stopped) refuse(stopped);
+      step.done = async (answer) => {
+        if (answer.result?.steps?.some((x) => !x.ok)) return; // the step failed
+        const stuck = await tryRan(L, id, terminal, act, p === '/__agent/cmd' ? 'step' : 'edit');
+        if (stuck) refuse(stuck, answer);
+      };
+    } else if (!b.steps && !PICTURES.includes(p)) tries.delete(`${terminal} ${id}`);
+    return step;
   }
 
   return { stepIn, gate, close: () => { for (const s of stops.values()) clearInterval(s.timer); } };

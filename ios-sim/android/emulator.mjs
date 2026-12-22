@@ -5,6 +5,7 @@ import zlib from 'node:zlib';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 
 // ---- SDK, AVDs, running emulators ----
@@ -272,6 +273,20 @@ export async function screenshot(d) {
     const img = parseImage((await c.call('getScreenshot', imageFormat({})))[0]);
     return { png: png(img.width, img.height, img.data), width: img.width, height: img.height, via: 'grpc' };
   });
+}
+
+/** A hash of the screen's pixels, to tell whether an action changed anything, without the top 6%: the status bar's clock
+ *  and icons change by themselves. */
+export async function mark(d) {
+  let img;
+  if (d.grpc) img = await grpc(d, async (c) => parseImage((await c.call('getScreenshot', imageFormat({})))[0]));
+  else { // screencap's raw form: width, height, format (and a color space on newer ones), then RGBA
+    const b = await adb(d.serial, ['exec-out', 'screencap'], { encoding: 'buffer', timeout: 2000 });
+    const [width, height] = [b.readUInt32LE(0), b.readUInt32LE(4)], head = b.length - width * height * 4;
+    if (head !== 12 && head !== 16) throw new Error(`screencap on ${d.serial} returned no raw picture`);
+    img = { width, height, data: b.subarray(head) };
+  }
+  return crypto.createHash('sha256').update(img.data.subarray(Math.round(img.height * 0.06) * img.width * 4)).digest('hex');
 }
 
 export async function tap(d, x, y) {

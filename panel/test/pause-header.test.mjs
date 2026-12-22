@@ -184,6 +184,26 @@ test("an agent's own tab: paused through its helper, dropped when a new browser 
   assert.deepEqual(map().paused, {});
 });
 
+test("a new browser helper's stuck agent is paused and answered while the panel is hidden, also after a restart of Herdr", async () => {
+  const report = () => { file({ op: "pause", key: OWN, why: "stuck", tried: "3 clicks", terminal: "t99", helper: "h2" }); file({ op: "refused", key: OWN, terminal: "t99" }, Date.now() + 1); };
+  const holds = async (h) => {
+    report();
+    await h.look_(25); // through dropGone, which ends what an earlier helper left
+    assert.deepEqual([map().paused[OWN]?.helper, map().paused[OWN]?.tried, map().paused[OWN]?.held[0].refused], ["h2", "3 clicks", true]);
+    host.shared["browser.tabs"] = { titles: {}, agents: [], helper: "h2", own: [OWN] }; // the panel shows again
+    await h.look_(25);
+    assert.equal(map().paused[OWN]?.helper, "h2");
+  };
+  const h = start(emptyOwners());
+  host.shared["browser.tabs"] = { titles: {}, agents: [] }; // as the browser mod leaves it when h1 is gone
+  await holds(h);
+  start(emptyOwners());
+  host.shared["browser.tabs"] = { titles: { a: "A" }, agents: [], helper: "h1", own: [] }; // kept in shared.json from before
+  const again = start(emptyOwners(), { fresh: false });
+  assert.deepEqual(host.shared["browser.tabs"].titles, { a: "A" });
+  await holds(again);
+});
+
 test("an open --url on a paused tab is not run; Continue then wakes the agent that asked", async () => {
   const h = start(driven);
   file({ op: "pause", key: TAB, why: "person" });

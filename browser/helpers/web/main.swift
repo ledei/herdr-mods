@@ -133,6 +133,8 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
     let on = viewport != nil
     web.evaluateJavaScript("window.__herdrSetTouch && window.__herdrSetTouch(\(on ? "true" : "false"))", completionHandler: nil)
   }
+  var heard = 0 // console lines and requests so far, and `tries`, each agent's by terminal: see `tryComes`
+  var tries: [String: Tries] = [:]
   var looked = ms(Date()) // when an agent last read this page (or was told to): see `pausedReason`
   var pick: (xml: String, summary: String, url: String, at: Date)? // the user's last pick here, until the page changes
   // The url of the document on screen. `web.url` runs ahead of it while a load is pending (the old page stays painted).
@@ -189,7 +191,7 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
   // A same-document change: the URL moved and nothing loads, still 250 ms later. Right after load() the url KVO fires
   // with isLoading still false (seen with url nil), so the check waits for the load to start.
   func urlSettled() { if let w = navWait, !web.isLoading, let u = web.url, u != w.from { navDone(nil) } }
-  func record(_ ring: inout [[String: Any]], _ e: [String: Any]) { ring.append(e); if ring.count > 500 { ring.removeFirst(ring.count - 500) } }
+  func record(_ ring: inout [[String: Any]], _ e: [String: Any]) { heard += 1; ring.append(e); if ring.count > 500 { ring.removeFirst(ring.count - 500) } }
 
   // User tabs keep WebKit's own policy (it hands mailto: and the like to their apps); agent tabs get the ones below.
   override func responds(to s: Selector!) -> Bool {

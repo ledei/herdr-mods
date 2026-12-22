@@ -20,6 +20,7 @@ final class Job {
   var done = false
   var guarded = false
   var onDone: (() -> Void)?
+  var ran: (([String: Any], @escaping ([String: Any]) -> Void) -> Void)? // a try that ran: `tryRan` may change its answer
   init(conn: Conn, id: Any, tool: String, args: [String: Any]) { self.conn = conn; self.id = id; self.tool = tool; self.args = args }
   func reply(_ data: Any) { finish(["ok": true, "data": data]) }
   func fail(_ e: String) { finish(["ok": false, "error": oneLine(e)]) }
@@ -27,11 +28,12 @@ final class Job {
   private func finish(_ r: [String: Any]) {
     guard !done else { return }
     done = true
-    let send = { [self] in
+    let answer = { [self] (r: [String: Any]) in
       var m = r; m["ev"] = "res"; m["id"] = id
       conn.send(m)
       onDone?(); onDone = nil
     }
+    let send = { [self] in if r["ok"] as? Bool == true, let ran = ran { ran(r, answer) } else { answer(r) } }
     if guarded { clipEnd(send) } else { send() }
   }
 }
@@ -41,6 +43,7 @@ final class Job {
 var clipDepth = 0
 var clipSaved: [[(NSPasteboard.PasteboardType, Data)]] = []
 var clipCount = 0
+var clipWrites = 0 // how often a page wrote it: a copy counts as a change, see `markNow`
 func clipSave() {
   let pb = NSPasteboard.general
   clipSaved = (pb.pasteboardItems ?? []).map { it in it.types.compactMap { t in it.data(forType: t).map { (t, $0) } } }
@@ -51,6 +54,7 @@ func clipBegin() { if clipDepth == 0 { clipSave() }; clipDepth += 1 }
 func clipRestore() {
   let pb = NSPasteboard.general
   guard pb.changeCount != clipCount else { return }
+  clipWrites += 1
   pb.clearContents()
   let items = clipSaved.map { kept -> NSPasteboardItem in let it = NSPasteboardItem(); for (t, d) in kept { it.setData(d, forType: t) }; return it }
   if !items.isEmpty { pb.writeObjects(items) }
@@ -76,6 +80,7 @@ final class LogHandler: NSObject, WKScriptMessageHandler {
     guard let t = tabsById.values.first(where: { $0.web === m.webView }), let b = m.body as? [String: Any] else { return }
     // The page can post here too, so every field is checked; its entries are page data either way.
     func str(_ k: String) -> Any { (b[k] as? String).map { String($0.prefix(2048)) } ?? NSNull() }
+    if b["k"] as? String == "s" { t.heard += 1; return } // a request starts; the ring gets it when it ended
     if b["k"] as? String == "c" {
       let level = b["level"] as? String ?? ""
       t.record(&t.consoleRing, ["level": ["log", "info", "warn", "error", "debug", "exception"].contains(level) ? level : "log",
@@ -157,7 +162,14 @@ func run(_ g: Group, _ j: Job) {
     t = x
   }
   j.tab = t
-  if acts.contains(j.tool), let why = pausedReason(t, g) { j.fail(why); return }
+  if acts.contains(j.tool) {
+    if let why = pausedReason(t, g) { j.fail(why); return }
+    tryComes(t, g, j) { act(t, g, j) }
+  } else { act(t, g, j) }
+}
+
+func act(_ t: Tab, _ g: Group, _ j: Job) {
+  let a = j.args
   if ["ax", "screenshot", "get_page_text"].contains(j.tool) { t.looked = ms(Date()) }
   if a["drive"] != nil { cursorBegin(t, j) }
   if ["click", "key", "type", "form_input", "javascript"].contains(j.tool) { clipBegin(); j.guarded = true }
@@ -305,7 +317,7 @@ func click(_ t: Tab, _ j: Job) {
   let flags = modFlags((a["mods"] as? NSNumber)?.intValue ?? 0)
   let go: (Double, Double) -> Void = { x, y in
     guard !pickingOn(t) else { j.fail(pickRefused); return }
-    if let g = j.group, let why = pausedReason(t, g) { j.fail(why); return } // finding the ref took a moment
+    if let g = j.group, let why = stoppedReason(t, g, j) { j.fail(why); return } // finding the ref took a moment
     let w = t.web
     w.noMenuUntil = Date().addingTimeInterval(limit(j) + 0.5) // a hung page's barrier never ends: the menu must come back
     let z = max(0.1, w.pageZoom) // CSS px to view points: a user tab in mobile view is zoomed
@@ -392,7 +404,7 @@ func keys(_ t: Tab, _ j: Job) {
   func press(_ i: Int) {
     guard i < ks.count else { j.reply([String: Any]()); return }
     guard !pickingOn(t) else { j.fail(pickRefused); return }
-    if let g = j.group, let why = pausedReason(t, g) {
+    if let g = j.group, let why = stoppedReason(t, g, j) {
       j.fail(i == 0 ? why : why.replacingOccurrences(of: "Nothing was done.", with: "\(i) of \(ks.count) keys were pressed, the rest were not.")); return
     }
     let k = ks[i], w = t.web
@@ -427,7 +439,7 @@ func javascript(_ t: Tab, _ j: Job) {
   let probe = "return typeof (async function () { return (" + code + "\n) })"
   t.web.callAsyncJavaScript(probe, arguments: [:], in: nil, in: agentWorld) { r in
     guard live() else { return }
-    if let g = j.group, let why = pausedReason(t, g) { j.fail(why); return }
+    if let g = j.group, let why = stoppedReason(t, g, j) { j.fail(why); return }
     switch r {
     case .success: expression()
     case .failure(let e):
@@ -592,7 +604,7 @@ func pausedNow(_ t: Tab) -> Pause? {
     stepped[key]?.shown = true
     return Pause(at: (p["at"] as? NSNumber)?.intValue ?? 0, stuck: p["why"] as? String == "stuck", tried: p["tried"] as? String)
   }
-  if let s = stepped[key], !s.shown, clearedAt(o, key) < s.at { return Pause(at: s.at) }
+  if let s = stepped[key], !s.shown, clearedAt(o, key) < s.at { return Pause(at: s.at, stuck: s.ask["why"] as? String == "stuck", tried: s.ask["tried"] as? String) }
   stepped[key] = nil
   return nil
 }
@@ -631,6 +643,12 @@ func pausedReason(_ t: Tab, _ g: Group) -> String? {
   return "The pause on this tab is over, and the page may have changed. Nothing was done: read the page again (browser_read_page) before you act."
 }
 
+/// Why a request that waited a moment may not act any more: the person took the tab back, or paused it.
+func stoppedReason(_ t: Tab, _ g: Group, _ j: Job) -> String? {
+  if let id = j.args["drive"] as? String, !driveAllowed(g, id) { return driveRefused }
+  return pausedReason(t, g)
+}
+
 /// owners.js isPaused's text, word for word. The refusal is reported, once per pause and agent: then Continue wakes it.
 func refuse(_ p: Pause, _ t: Tab, _ g: Group) -> String {
   if let term = g.terminal, filedRefusals.insert("\(term)|\(pauseKey(t))|\(p.at)").inserted {
@@ -653,9 +671,93 @@ func stepIn(_ t: Tab) {
   } else {
     guard let e = (ownersMap()["tabs"] as? [String: Any])?[key] as? [String: Any], let d = e["driver"] as? String, d != "user" else { return }
   }
+  stop(t, key, at, ask)
+}
+/// Stops the agents on this tab now, and reports it until the map answers.
+func stop(_ t: Tab, _ key: String, _ at: Int, _ ask: [String: Any]) {
   stepped[key] = Stop(at: at, ask: ask)
   fileAsk(ask, at: at, filed: at)
   remind(t, key, at)
+}
+
+// MARK: stuck: three tries in a row that change nothing (owners.js tryBegin, tryRan and TRY_ELSE; keep them the same)
+
+/// One agent's tries on one tab since the last change. `run`: [word, act]; `once`: acts that may run once more after
+/// Continue; `no`: acts that did and changed nothing again. `mark`, `heard`, `at`: how the tab was when the last one came, and when.
+struct Tries { var run: [[String]] = []; var once: [String] = []; var no: [String] = []; var mark: String?; var heard = 0; var at = 0 }
+let tryWord = ["navigate": "page load", "click": "click", "type": "text input", "form_input": "text input", "key": "key press", "scroll": "scroll", "javascript": "script"]
+let tryElse = "You did exactly this before and it changed nothing, again. Nothing was done. Try something else: another element, another way, or read again what is there. This action works again once something has changed."
+/// A slow answer to the third try: a click on a local or near server is answered well within this. Its first 300 ms are clipEnd's.
+let settle = 1.0
+
+/// What the page looks like now (agentjs.swift H.mark), how many tabs its agent has and how many copies pages made; nil when that cannot be told: the
+/// page loads, hangs, or shows what a script cannot read.
+func markNow(_ t: Tab, _ done: @escaping (String?) -> Void) {
+  var once = false
+  let end = { (m: String?) in if !once { once = true; done(m) } }
+  guard !t.web.isLoading else { end(nil); return }
+  DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { end(nil) }
+  lib(t, "mark", [:]) { r in
+    if case .success(let o) = r, let m = o["mark"] as? String, !t.web.isLoading { end("\(m) \(t.group?.tabs.count ?? 0) \(clipWrites)") } else { end(nil) }
+  }
+}
+
+/// An agent's action comes: runs `go`, or refuses it when it did the same before to no avail. Only counted where Continue can
+/// wake the agent: it has a terminal, and panel-header keeps a map.
+func tryComes(_ t: Tab, _ g: Group, _ j: Job, _ go: @escaping () -> Void) {
+  guard let term = g.terminal, ownersMap()["tabs"] != nil else { go(); return }
+  markNow(t) { m in
+    guard !j.done else { return }
+    guard tabsById[t.id] === t else { j.fail("the tab was closed"); return }
+    if let why = stoppedReason(t, g, j) { j.fail(why); return } // looking took a moment
+    var s = t.tries[term] ?? Tries()
+    if m == nil || m != s.mark || t.heard != s.heard { s = Tries() }
+    if clearedAt(ownersMap(), pauseKey(t)) > s.at { s.run = [] } // the person may have fixed something
+    s.mark = m; s.heard = t.heard; s.at = ms(Date())
+    t.tries[term] = s
+    let args = j.args.filter { !["tab", "drive"].contains($0.key) }
+    let act = j.tool + String(decoding: (try? JSONSerialization.data(withJSONObject: args, options: [.sortedKeys])) ?? Data(), as: UTF8.self)
+    if s.no.contains(act) { j.fail(tryElse); return }
+    j.ran = { r, answer in tryRan(t, g, term, j, act, r, answer) }
+    go()
+  }
+}
+
+/// It ran and is about to be answered with `r`. When it is the third in a row that changed nothing, also after a moment for
+/// a slow change: the tab is paused, and that is the answer.
+func tryRan(_ t: Tab, _ g: Group, _ term: String, _ j: Job, _ act: String, _ r: [String: Any], _ answer: @escaping ([String: Any]) -> Void) {
+  let tool = j.tool
+  guard var s = t.tries[term], tabsById[t.id] === t else { answer(r); return }
+  if tool == "form_input", (r["data"] as? [String: Any])?["same"] as? Bool == true { answer(r); return } // the field held it already: no try
+  if tool == "javascript", let v = r["data"], !(v is NSNull) { t.tries[term] = nil; answer(r); return } // it told the agent something
+  if tool == "navigate" { s.heard = t.heard } // its own requests; the page they brought is compared
+  if s.once.contains(act) {
+    s.once.removeAll { $0 == act }; s.no.append(act)
+    t.tries[term] = s; answer(r); return
+  }
+  s.run.append([tryWord[tool] ?? "action", act])
+  t.tries[term] = s
+  guard s.run.count >= 3 else { answer(r); return }
+  let end = Date().addingTimeInterval(settle - 0.3)
+  func look() {
+    markNow(t) { m in
+      if let id = j.args["drive"] as? String, !driveAllowed(g, id) { // taken back meanwhile: nothing to pause
+        t.tries[term] = nil; answer(["ok": false, "error": driveRefused + ". The last action ran."]); return
+      }
+      guard m != nil, m == s.mark, t.heard == s.heard, tabsById[t.id] === t else { t.tries[term] = nil; answer(r); return }
+      if Date() < end { DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { look() }; return }
+      let word = Set(s.run.map { $0[0] }).count == 1 ? s.run[0][0] : "action"
+      let all = s.once + s.no + s.run.map { $0[1] }
+      s.once = all.enumerated().filter { all.firstIndex(of: $1) == $0 }.map { $1 }; s.no = []; s.run = []
+      t.tries[term] = s
+      guard pausedNow(t) == nil else { answer(r); return } // the person was faster
+      let tried = "3 \(word)\(word.hasSuffix("s") ? "es" : "s")", key = pauseKey(t), at = ms(Date())
+      stop(t, key, at, ["op": "pause", "key": key, "why": "stuck", "tried": tried, "terminal": term].merging(t.agent ? ["helper": helperId] : [:]) { $1 })
+      let why = refuse(Pause(at: at, stuck: true, tried: tried), t, g)
+      answer(["ok": false, "error": why.replacingOccurrences(of: "Nothing was done.", with: "The last one ran too.")])
+    }
+  }
+  look()
 }
 
 /// A request file for panel-header, as guard.mjs writeAskFile writes it. at: the report's own time; filed: the file name's.

@@ -380,6 +380,7 @@ export default class Browser extends View {
     await ended;
     if (this.nsock === s) this.nsock = null;
     try { await s.close?.(); } catch {}
+    this.forgetHelper();
     this.shown = false;
     if (this.stale) {
       // A helper whose hello has no `v` is an older build that can't show groups. Stop that one only (found by
@@ -530,6 +531,15 @@ export default class Browser extends View {
       this.lastPublishedTabs = key;
       setShared("browser.tabs", next);
     }
+  }
+
+  // Its helper is gone. An agent may start the next one while this panel is hidden: the old id would make panel-header drop
+  // that one's pauses unanswered. Not known is fine: it takes them, and ends none.
+  forgetHelper() {
+    const { helper, own, ...rest } = shared("browser.tabs") ?? {};
+    if (!helper || helper !== this.helper) return; // another copy is connected to the next one
+    this.lastPublishedTabs = "";
+    setShared("browser.tabs", rest);
   }
 
   // Keeps herdr-web synchronized with the single tab selected in panel-header ("panel.active").

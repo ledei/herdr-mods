@@ -287,6 +287,10 @@ Then look again (atelier_shot, atelier_tree or atelier_canvas) before you change
 look is refused once. Meanwhile you can still read (atelier_view, atelier_canvas, atelier_tree, atelier_resolve,
 atelier_comments, atelier_logs), take atelier_shot runner "headless", and work on another canvas.
 
+Three steps or edits in a row that change nothing pause the canvas too: "Paused as stuck: 3 steps, and nothing changed".
+End your turn in the same way. After Continue, look again and try something else; the same step may run once more, and is
+refused after that until something changes. An edit that saves the same text counts as changing nothing.
+
 ## Live and source
 Tools that need the panel (selector or text lookup, live layers, atelier_play, atelier_wait, atelier_state) say so when
 it is closed. Ids, the source tree, comments, boards and versions work with the panel closed, as long as Atelier is

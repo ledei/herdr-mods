@@ -72,6 +72,8 @@ meant (`atelier_resolve` them before editing).
 - "Paused: the person stepped in on this canvas" means the user changed or played something
   there (selecting alone never pauses): stop, no retry, no writing the board files by hand instead. End
   your turn and wait for the message that they pressed Continue, then look at the canvas again before you act.
+- "Paused as stuck: 3 steps, and nothing changed" means your last three steps or edits did nothing: end your turn in the same
+  way. After Continue look again and do something else; the same step runs once more, then it is refused until something changes.
 - `atelier_state` `reset` starts the flow over with the current Tweaks; `get` shows what the flow remembers.
 - `atelier_props` to set a scenario or start before `atelier_play` (`get` lists the keys, `set` previews live);
   `persist` writes a new default only when the user wants one.

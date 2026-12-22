@@ -150,12 +150,13 @@ function checkSteps(steps) {
 async function runSteps(exec, list, end, step) {
   const out = [];
   for (let i = 0; i < list.length; i++) {
-    step?.(i, list.length, out);
+    await step?.(i, list.length, out, list[i]);
     if (end - Date.now() < 300) { for (const s of list.slice(i)) out.push({ do: s.do, ok: false, run: false, error: 'not run: the recording ended first' }); break; }
     let r;
     try { r = (await exec('play', { steps: [list[i]] })).steps[0]; } catch (e) { r = { do: list[i].do, ok: false, error: String(e.message || e) }; }
     if (r.ok) { try { const w = await exec('wait', { timeoutMs: Math.min(Math.max(end - Date.now(), 300), 5000) }); r.settled = w.settled; } catch { /* the step ran */ } }
     out.push(r);
+    if (r.ok) await step?.ran(i + 1, list.length, out, list[i]);
     if (!r.ok) { for (const s of list.slice(i + 1)) out.push({ do: s.do, ok: false, run: false, error: 'not run: a step before it failed' }); break; }
   }
   return out;
@@ -192,7 +193,7 @@ export function createRecord({ thumbs, ask, shellAlive, helperShots }) {
     const list = Array.isArray(shot?.frames) ? shot.frames.slice(0, 100) : [];
     let pngs;
     try { pngs = list.map((f) => read(f, t0)); } finally { for (const f of list) if (REF.test(f?.ref ?? '')) fs.rmSync(path.join(helperShots, `${f.ref}.png`), { force: true }); }
-    if (played.status === 'rejected') throw played.reason; // the person stepped in
+    if (played.status === 'rejected') throw played.reason; // the person stepped in, or the agent is stuck
     const { events } = await exec('events', { since: t0 - 1 });
     return { runner: typeof shot?.runner === 'string' ? shot.runner.slice(0, 40) : 'live', t0, pngs, events, steps: played.value };
   }
