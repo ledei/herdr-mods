@@ -49,13 +49,27 @@ export function agentFailures(text) {
 
 const shown = (a) => `${a.provider} ${a.model} ${a.effort}`;
 
+/** The name whose line in the approved plan is about this agent: its own, or that of "<name>-<more>", a second one for the same work. */
+const plannedName = (plan, name) => Object.keys(plan.agents).filter((n) => name === n || name.startsWith(`${n}-`)).sort((a, b) => b.length - a.length)[0];
+
+/**
+ * What to say when a switch to `to` ({ provider, model }, null for "whichever is free") leaves what the plan says for this
+ * member, or what it runs now when the plan does not name it; null when it does not.
+ */
+export function leavesPlan(plan, member, to) {
+  const planned = plannedName(plan, member.name);
+  const line = planned ? plan.agents[planned] : { provider: member.provider, model: member.model ?? 'default', effort: member.effort ?? 'default' };
+  if (to && to.provider === line.provider && (to.model ?? 'default') === line.model) return null;
+  return `${planned ? 'the approved plan has' : 'it was started with'} ${shown(line)}`;
+}
+
 /**
  * What an agent starts with once the plan is approved: { provider, model, effort, role, planned, decision }. The plan's
  * own line counts, also for "<name>-<more>" (a second one for the same work). `decision` is what to record when the plan
  * does not say it, `usedUp(provider, model)` says why a quota stops one. Throws when `args` asks for something else than the plan, or leaves out what the plan does not say.
  */
 export function startAs(plan, name, args, usedUp = () => null) {
-  const planned = Object.keys(plan.agents).filter((n) => name === n || name.startsWith(`${n}-`)).sort((a, b) => b.length - a.length)[0];
+  const planned = plannedName(plan, name);
   const line = planned && plan.agents[planned];
   const provider = args.provider && args.provider !== 'auto' ? args.provider : undefined;
   const asked = { provider, model: args.model || undefined, effort: args.effort || undefined };

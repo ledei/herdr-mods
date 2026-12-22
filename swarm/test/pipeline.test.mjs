@@ -479,8 +479,45 @@ test('agents: only the coordinator departs from the approved plan, and nobody ca
   await assert.rejects(as('swarm_add', { name: 'mine', provider: 'claude', model: 'opus', effort: 'max', reason: 'I want help' }), /coordinator only/);
   await assert.rejects(worker.callTool('swarm_switch', { swarm_id: s.id, name: 'ui-dev', provider: 'claude', model: 'opus' }), /coordinator only/);
   await assert.rejects(s.post('core-dev', 'Switched @x', 'switched'), /reserved/);
-  await s.call('swarm_switch', { name: 'ui-dev', provider: 'claude', model: 'opus' });
-  assert.match(s.posts().at(-1).text, /claude sonnet to claude opus.*no reason given/);
+  await assert.rejects(s.post('coordinator', 'x', 'switched'), /reserved/);
+});
+
+test('agents: a switch to another model than planned needs a reason and is a decision by itself; back to the plan needs none', async () => {
+  const s = await setup().approve();
+  await s.add('core-dev');
+  await s.add('ui-dev');
+  const made = () => s.posts().filter((p) => p.decision?.kind === 'made').map((p) => p.decision);
+  for (const other of [{ model: 'haiku' }, { provider: 'codex' }, { provider: 'claude', model: 'opus' }, { provider: 'auto' }, {}, { provider: 'codex', reason: ' ' }]) {
+    await assert.rejects(s.call('swarm_switch', { name: 'ui-dev', ...other }), /@ui-dev.*claude sonnet medium.*reason/s, JSON.stringify(other));
+  }
+  await assert.rejects(s.call('swarm_switch', { name: 'all', provider: 'claude', model: 'opus' }), /@ui-dev/);
+  assert.ok(!s.calls.some((c) => c.includes('switch_provider')), 'none of them, also not the one that would have been as planned');
+  await s.call('swarm_switch', { name: 'ui-dev', provider: 'claude', model: 'opus', reason: 'it needs more care' });
+  assert.equal(made().length, 1);
+  assert.match(made()[0].what, /@ui-dev from claude sonnet to claude opus/);
+  assert.equal(made()[0].why, 'it needs more care');
+  assert.match(made()[0].evidence, /approved plan.*claude sonnet medium/);
+  await s.call('swarm_switch', { name: 'ui-dev', provider: 'claude', model: 'sonnet' });
+  assert.equal(made().length, 1, 'back to what the person approved');
+  for (const n of [1, 2]) await s.call('swarm_decide', { kind: 'stopped', step: String(n), what: 'w', why: 'y' });
+  await s.call('swarm_report', { text: 'x' });
+  const { text } = s.posts().at(-1);
+  assert.equal(text.match(/ui-dev from claude sonnet to claude opus/g).length, 1, 'the report lists it once');
+  assert.match(text, /ui-dev from claude opus to claude sonnet/);
+  const old = await setup().start({ approval: false });
+  await old.add('w', { provider: 'claude' });
+  await old.call('swarm_switch', { name: 'w', provider: 'codex' });
+  assert.equal(old.posts().at(-1).kind, 'switched');
+});
+
+test('agents: when the watchdog moves an agent whose quota is used up, it gives the reason itself', async () => {
+  const s = setup({ chat: { rateLimit: { message: '5h limit reached' } } });
+  await s.approve({ auto_failover: true });
+  await s.add('core-dev');
+  await s.srv.runWatchdogTick({ swarmId: s.id });
+  const d = s.posts().find((p) => p.decision)?.decision;
+  assert.match(d.what, /@core-dev from claude opus to /);
+  assert.match(d.why, /5h limit reached/);
 });
 
 test('agents: a quest without these rules starts them as before', async () => {

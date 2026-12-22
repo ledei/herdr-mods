@@ -46,7 +46,7 @@ import {
   writeMembers,
   writePlan,
 } from '../lib/store.mjs';
-import { EFFORTS, isChecker, startAs } from '../lib/agents.mjs';
+import { EFFORTS, isChecker, leavesPlan, startAs } from '../lib/agents.mjs';
 import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecision } from '../lib/decisions.mjs';
 import { clock, quotaOf, readUsage, usedUp } from '../lib/quota.mjs';
 import { VERDICT_RULE, changedFiles, commitsToOrder, notInFinal, ownedByNobody, parseVerdict, reportResults, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
@@ -641,7 +641,7 @@ export function createServer({
         const returns = usedUp(readUsage(appHome), m.provider, m.model, now())?.until;
         const text = autoSwitched
           ? `@coordinator [auto-failover] @${wName} hit ${autoSwitched.from} quota and seamlessly switched to ${autoSwitched.to} (same worktree & context, continuing now).`
-          : `@coordinator [rate-limit] @${wName} hit ${m.provider} quota (${rl.message || 'rate limited'}). Switch with swarm_switch(swarm_id="${swarmId}", name="${wName}", provider="${nextProvider || 'claude'}").${returns ? ` Without a switch it can go on ${clock(returns)}.` : ''}`;
+          : `@coordinator [rate-limit] @${wName} hit ${m.provider} quota (${rl.message || 'rate limited'}). Switch with swarm_switch(swarm_id="${swarmId}", name="${wName}", provider="${nextProvider || 'claude'}"${plan?.agents ? ', reason="its quota is used up"' : ''}).${returns ? ` Without a switch it can go on ${clock(returns)}.` : ''}`;
 
         const entry = appendPost(appHome, swarmId, {
           ts: now(),
@@ -2068,6 +2068,16 @@ export function createServer({
     const continueNow = args.continue_now !== false;
     const shouldAbort = Boolean(args.abort);
     const reason = args.reason ? String(args.reason).trim() : null;
+    // Before anyone is switched: with "all" either everyone may go or nobody does.
+    if (plan.agents && !reason) {
+      for (const wName of targets) {
+        const m = membersData.members[wName];
+        const provider = requestedProvider === 'auto' || !(requestedProvider || args.model) ? null : requestedProvider || m.provider;
+        if (provider === m.provider && !args.model) continue; // skipped below: it is there already
+        const left = leavesPlan(plan, { name: wName, ...m }, provider && { provider, model: args.model });
+        if (left) throw new Error(`Nobody was switched: for @${wName}, ${left}. To use another model, say why in reason: it is recorded as your decision.`);
+      }
+    }
 
     const mine = [];
     try {
@@ -2170,7 +2180,9 @@ export function createServer({
       watchedSwarms.get(swarmId)?.rateLimitAlerted?.delete(wName);
 
       const withModel = (provider, model) => (plan.agents && model ? `${provider} ${model}` : provider);
-      const postText = `Switched @${wName} from ${withModel(prevProvider, prevModel)} to ${withModel(targetProvider, m.model)} (same worktree & context preserved)${reason ? `: ${reason}` : plan.agents ? ', no reason given' : ''}${runs !== (m.effort ?? null) ? `. It runs ${runs ?? 'an unknown effort'}, not ${m.effort} as before` : ''}`;
+      const what = `Switched @${wName} from ${withModel(prevProvider, prevModel)} to ${withModel(targetProvider, m.model)} (same worktree & context preserved)`;
+      const effortLost = runs !== (m.effort ?? null) ? `. It runs ${runs ?? 'an unknown effort'}, not ${m.effort} as before` : '';
+      const postText = `${what}${reason ? `: ${reason}` : ''}${effortLost}`;
       const post = appendPost(appHome, swarmId, {
         ts: switchedAt,
         from: 'coordinator',
@@ -2179,6 +2191,8 @@ export function createServer({
         channel: 'system',
         kind: 'switched',
       });
+      const left = plan.agents && (leavesPlan(plan, { name: wName, ...m, provider: prevProvider, model: prevModel }, { provider: targetProvider, model: m.model }) ?? (effortLost && `the plan has ${m.effort}`));
+      if (left) postDecision(swarmId, { kind: 'made', what: `${what}${effortLost}`, why: reason ?? 'the provider did not take the effort', evidence: `#${post.seq}; ${left}`, undo: 'swarm_switch back', switched: post.seq });
 
       switched.push({
         name: wName,
@@ -2500,7 +2514,7 @@ export function createServer({
         provider: { type: 'string', enum: ['auto', 'claude', 'agy', 'codex'], description: 'Target provider (or "auto" to pick next installed fallback).' },
         only_provider: { type: 'string', enum: ['claude', 'agy', 'codex'], description: 'Only switch matched members currently running on this provider.' },
         model: { type: 'string', description: 'Optional target model override.' },
-        reason: { type: 'string', description: 'Optional reason recorded on the board and switch history.' },
+        reason: { type: 'string', description: 'Why, recorded on the board and in the switch history. Needed when the approved plan has another model for this worker: the switch is then recorded as your decision.' },
         continue_now: { type: 'boolean', description: 'Resume immediately with "Continue." after handoff checkpoint (default true).' },
         abort: { type: 'boolean', description: 'Abort an active busy turn and wait for idle before switching (default false).' },
       },
@@ -2774,7 +2788,7 @@ Usage:
   herdr-swarm list                     List swarms under $HERDR_APP_HOME
   herdr-swarm status <swarm_id>        Inspect swarm status, rate limits, and stall diagnostics
   herdr-swarm read <swarm_id> [since]  Read board posts since sequence number
-  herdr-swarm switch <swarm_id> <name|all> [provider|auto] [model]  Switch worker(s) seamlessly to another provider/model
+  herdr-swarm switch <swarm_id> <name|all> [provider|auto] [model] [reason]  Switch worker(s) seamlessly to another provider/model
   herdr-swarm logs [swarm_id] [--tail N] [--follow] [--json]  Show the local quest debug log (see swarm/README.md)
   herdr-swarm studio [swarm_id] [cwd]  Print combined JSON snapshot for the Swarm Studio UI
 `;
@@ -2970,12 +2984,13 @@ async function runCli(argv) {
     return 0;
   }
   if (cmd === 'switch') {
-    if (!argv[1] || !argv[2]) throw new Error('usage: herdr-swarm switch <swarm_id> <name|all> [provider|auto] [model]');
+    if (!argv[1] || !argv[2]) throw new Error('usage: herdr-swarm switch <swarm_id> <name|all> [provider|auto] [model] [reason]');
     const payload = {
       swarm_id: argv[1],
       name: argv[2],
       provider: argv[3] || 'auto',
       ...(argv[4] ? { model: argv[4] } : {}),
+      reason: argv[5] || 'Switched by hand, from the command line',
     };
     console.log(JSON.stringify(await srv.callTool('swarm_switch', payload), null, 2));
     return 0;
