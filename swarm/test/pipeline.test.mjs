@@ -1409,10 +1409,6 @@ test('report: a quest the older engine approved goes out, and says that no test 
   fs.rmSync(path.join(old.appHome, 'data/herdr-swarm', old.id, 'approved.json'), { force: true });
   await old.call('swarm_report', { text: 'Built.' });
   assert.match(old.posts().at(-1).text, /approved under the old rules/);
-  const off = setup();
-  await off.start({ approval: false });
-  await off.call('swarm_report', { text: 'Built.' });
-  assert.equal(off.posts().at(-1).text, 'Built.', 'nobody approved that one');
 });
 
 test('repositories: a result without a commit is no pass for a repository that is gone, nor while git was silent an answer to a "no"', async () => {

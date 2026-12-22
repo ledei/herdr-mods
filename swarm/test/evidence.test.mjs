@@ -719,6 +719,27 @@ test('quest: a repository in a folder without git that git cannot read is Strict
   assert.match(await t.s.report(), /Level: Strict[^\n]*could not be read/, 'a repository around the files that git cannot open is not "no git"');
 });
 
+test('quest: a builder in a folder above the repositories may have changed any of them, so one the plan does not name is read when it changed', async () => {
+  const { s, app } = await above('app/db/');
+  const [touched, untouched] = ['touched', 'untouched'].map((name) => otherRepo(s, `repo/${name}`));
+  await s.add('core-dev');
+  await s.verify(app.commit({ 'db/a.txt': 'x\n' }));
+  assert.match(await s.report(), /Level: Quick/);
+  await s.srv.personPost(s.id, 'go on');
+  touched.commit({ 'db/1.sql': 'drop table users;\n' });
+  const text = await s.report();
+  assert.match(text, /Level: Strict[^\n]*db\/1\.sql/);
+  const read = /Changes read for the level: (.*)/.exec(text)[1];
+  assert.deepEqual([app, touched, untouched].map((r) => read.includes(`${r.dir} `)), [true, true, false], read);
+});
+
+test('quest: "approved under the old rules" stands only in the report of a quest the person approved', async () => {
+  const s = quest();
+  s.id = (await s.srv.callTool('swarm_plan', { title: 'Q', cwd: s.cwd, coordinator_terminal: 't1', plan_file: s.planFile, approval: false })).swarmId;
+  await s.call('swarm_report', { text: 'Built.' });
+  assert.equal(s.posts().at(-1).text, 'Built.');
+});
+
 test('quest: a step whose files git cannot see is not taken for one that changed nothing', async () => {
   const s = quest({ text: QUEST.replace('src/core/', 'app/db/, notes/') });
   fs.rmSync(path.join(s.cwd, '.git'), { recursive: true });
