@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
+import { readMembers } from '../lib/store.mjs';
 import { BIN, PROVEN, proofAt, running, setup } from './fake/side-run.mjs';
 
 const PARENT = path.join(import.meta.dirname, 'fake', 'herdr-chat-parent.mjs');
@@ -104,4 +105,19 @@ test('nobody can tell who posts: a result or finished work is refused with the c
   assert.equal(s.posts().some((p) => ['done', 'review'].includes(p.kind)), false);
   assert.equal(s.lists().tasks[0].lanes.builder.state, 'running');
   assert.equal((await post('halfway')).seq > 0, true);
+});
+
+test('a new session that takes the coordinator\'s seat while an agent is being started keeps it, without the chat of the old one', async (t) => {
+  const s = await setup().approve();
+  const host = spawn(process.execPath, [PARENT, 'sleep', '60'], { env: s.env, stdio: ['pipe', 'ignore', 'ignore'] });
+  t.after(() => host.kill());
+  await new Promise((r) => host.once('spawn', r));
+  chatFile(s, 'c-old', { terminal: 't1', pid: host.pid, sessionFile: '/old.jsonl' });
+  s.terminal('t2');
+  let took = null;
+  s.hooks['hc send'] = async () => { took ??= await s.make('t2').callTool('swarm_plan', { swarm_id: s.id, title: 'Q', coordinator_terminal: 't2' }); };
+  await s.add('build', { workspace: 'split', step: '1' });
+  assert.ok(took, 'the seat was taken in the middle');
+  const { coordinator, members } = readMembers(s.appHome, s.id);
+  assert.deepEqual([coordinator.terminal, coordinator.chatId, coordinator.sessionFile, members.build.status], ['t2', undefined, undefined, 'working']);
 });

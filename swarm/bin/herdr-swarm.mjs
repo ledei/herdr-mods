@@ -433,8 +433,12 @@ export function createServer({
     return hit ? { chatId: hit.chatId, ...(hit.sessionFile ? { sessionFile: hit.sessionFile } : {}) } : {};
   }
 
+  // Two records of one agent: its terminal changes when its chat moves. Without one of them there is nothing to protect.
+  const sameAgent = (a, b) => !a || !b || a.terminal === b.terminal || Boolean(a.chatId && a.chatId === b.chatId);
+
   // Writes only what this process changed between `before` (a snapshot taken when it read members.json) and `after`
   // into a fresh members.json, so patches other processes made during our awaits survive. New members are inserted.
+  // A name that was given to another agent meanwhile keeps that agent's record: what we did was to the one before it.
   function commitMembersDiff(swarmId, before, after) {
     const apply = (dst, was, now2) => {
       for (const k of new Set([...Object.keys(was ?? {}), ...Object.keys(now2 ?? {})])) {
@@ -443,11 +447,11 @@ export function createServer({
       }
     };
     updateMembers(appHome, swarmId, (fresh) => {
-      if (after.coordinator) { fresh.coordinator ??= {}; apply(fresh.coordinator, before.coordinator, after.coordinator); }
+      if (after.coordinator && sameAgent(before.coordinator, fresh.coordinator)) { fresh.coordinator ??= {}; apply(fresh.coordinator, before.coordinator, after.coordinator); }
       fresh.members ??= {};
       for (const [n, rec] of Object.entries(after.members ?? {})) {
         if (!before.members?.[n] || !fresh.members[n]) fresh.members[n] = rec;
-        else apply(fresh.members[n], before.members[n], rec);
+        else if (sameAgent(before.members[n], fresh.members[n])) apply(fresh.members[n], before.members[n], rec);
       }
     });
   }
@@ -1212,6 +1216,7 @@ export function createServer({
       throw new Error(`The plan is not approved yet (stage ${stageOf(plan)}), so a "${role}" cannot start: before approval only role researcher, reviewer or verifier (workspace "reviewer") may run.`);
     }
     const existingMember = membersData.members?.[name];
+    place.before = whoIs(existingMember);
     const terminals = await listHcTerminals();
     if (existingMember && existingMember.status !== 'killed') {
       const gone = terminals.length > 0 && !isLiveTerm(liveMapFrom(terminals)[existingMember.terminal]);
@@ -1457,6 +1462,7 @@ export function createServer({
     if (membersData.coordinator?.terminal && !membersData.coordinator.sessionFile) {
       Object.assign(membersData.coordinator, chatIdentity({ terminal: membersData.coordinator.terminal }));
     }
+    delete membersBefore.members?.[name]; // a new agent: its whole record, whatever was saved about the one before it
     commitMembersDiff(swarmId, membersBefore, membersData);
     givePlaceBack(place);
 
@@ -2909,7 +2915,8 @@ export function createServer({
     commitMembersDiff(swarmId, membersBefore, membersData);
     updatePlan(appHome, swarmId, (fresh) => { fresh.updatedAt = now(); });
     if (plan.sideQuests && targetArg !== 'all') {
-      for (const { name } of [...killed, ...failed]) leaveLane(swarmId, name);
+      const left = readMembers(appHome, swarmId)?.members ?? {};
+      for (const { name } of [...killed, ...failed]) if (!whoIs(left[name])) leaveLane(swarmId, name); // else somebody new has the name, and works there
       await sideTick(swarmId, { told: [leadHere(swarmId) ?? 'coordinator'] });
     }
 
@@ -3022,13 +3029,22 @@ export function createServer({
 
   const pauseWords = (pause, quest) => (sq.pausedBy(pause, quest) === 'quota' ? `the quest is paused at its quota limit (${pause.quota.why})` : `the person paused ${pause.you ? 'the quest' : 'this side quest'}`);
 
-  /** Reserves a place for an agent before anything is started for it, or throws with why it has to wait. `place` keeps what was reserved. */
-  function takePlace(place, { terminals, free, most, provider, model }) {
+  /** The agent a name stands for now, and its last brief; null when nobody has the name. */
+  const whoIs = (m) => (m && m.status !== 'killed' ? `${m.terminal} #${m.briefSeq}` : null);
+
+  /**
+   * Reserves a place for an agent before anything is started for it, or throws with why it has to wait. `place` keeps what
+   * was reserved. `again`: the agent is there already and only gets its next brief.
+   */
+  function takePlace(place, { terminals, free, most, provider, model, again = false }) {
     const { id, name } = place;
     const refuse = (why) => { throw new Error(`@${name} was not started: ${why}`); };
     withSwarmLock(appHome, id, () => {
       const run = readRun(appHome, id);
       if (run.starting[name] && isFresh(run.starting[name].at)) refuse('it is being started already.');
+      // The caller looked before it waited for hc and the memory: another call may have been quicker.
+      const is = whoIs(readMembers(appHome, id)?.members?.[name]);
+      if (is !== place.before && (is || again)) refuse(is ? 'another call started it or gave it a brief in the meantime.' : 'it was stopped in the meantime. Start it again.');
       const facts = nowOf(id, { terminals, free, extra: [{ provider, model }] });
       const lists = place.seat ? readLists(appHome, id) : null;
       if (sq.pausedBy(facts.pause, place.seat?.quest)) refuse(`${pauseWords(facts.pause, place.seat?.quest)}. Only the person resumes, in the Quest panel.`);
@@ -3807,14 +3823,17 @@ export function createServer({
   /** Somebody who had this lane of this step before, and rests: it gets the next round in the chat and worktree it has. */
   async function wakeAgain(args, place, member, terminals, plan) {
     const { id, name, seat } = place;
-    takePlace(place, { terminals, free: await freeMemory(), most: sq.MAX_AGENTS, provider: member.provider, model: member.model });
+    takePlace(place, { terminals, free: await freeMemory(), most: sq.MAX_AGENTS, provider: member.provider, model: member.model, again: true });
     const text = `@${name} [${member.role}] ${String(args.brief)}`;
     let entry = null;
     // On the board before its lane runs: when this is cut off in between, there is a brief to read.
     const refused = confirmPlace(place, () => { entry = appendPost(appHome, id, { ts: now(), from: seat.lead, to: [name], text, channel: 'brief', kind: 'brief' }); });
     if (refused) throw new Error(`@${name} was not started: ${refused}`);
     await exec('hc', ['send', member.terminal, `<swarm id="${id}" seq="#${entry.seq}" from="@${seat.lead}">\n${text}\nWork where you did before (${member.cwd}). End with kind="done" as in your first brief.\n</swarm>`], { timeout: 10000 });
-    patchRecord(id, name, { briefSeq: entry.seq, status: 'working', startedBy: seat.lead });
+    withSwarmLock(appHome, id, () => {
+      const is = readMembers(appHome, id)?.members?.[name];
+      if (whoIs(is) && sameAgent(member, is)) patchRecord(id, name, { briefSeq: entry.seq, status: 'working', startedBy: seat.lead });
+    });
     givePlaceBack(place);
     touchWatchdog(id);
     questLog.log('spawn', { swarmId: id, name, again: true, lane: seat.lane, step: seat.task, stage: stageOf(plan) });

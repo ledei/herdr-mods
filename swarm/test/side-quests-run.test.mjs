@@ -165,6 +165,101 @@ test('six starts at once in six processes never pass the most at once, and the s
   assert.deepEqual([s.run().starting, s.run().runs], [{}, 2]);
 });
 
+/** Two calls that overlap: `late` has read the members and waits for the answer to `command` until `quick` is finished. */
+async function overlap(s, command, late, quick) {
+  let waits, go;
+  const waiting = new Promise((r) => { waits = r; });
+  const held = new Promise((r) => { go = r; });
+  s.hooks[command] = () => { delete s.hooks[command]; waits(); return held; };
+  const second = late().then((r) => ({ r }), (e) => ({ error: e.message }));
+  await Promise.race([waiting, second.then((x) => assert.fail(`it never asked ${command}: ${JSON.stringify(x)}`))]);
+  const first = await quick();
+  go();
+  return [first, await second];
+}
+const liveOf = (s, name) => fs.readdirSync(s.hcDir).filter((f) => f.endsWith('.json')).map((f) => JSON.parse(fs.readFileSync(path.join(s.hcDir, f)))).filter((x) => x.labels['herdr-swarm.member'] === name && x.state === 'live').map((x) => x.address);
+const briefs = (s, name) => s.posts().filter((p) => p.kind === 'brief' && p.to[0] === name).length;
+
+for (const [what, make, args, by] of [
+  ['without a lane', () => setup().approve(), { workspace: 'split', step: '1' }, 'coordinator'],
+  ['with a lane', () => running(), { step: '1', lane: 'builder' }, 'housec'],
+]) {
+  test(`an agent ${what} starts once when one call finishes while the other still looks around`, async () => {
+    const s = await make();
+    const add = () => s.add('build', args, by);
+    const [first, second] = await overlap(s, 'hc ls', add, add);
+    assert.match(second.error ?? 'it started too', /@build was not started: another call started it/);
+    assert.deepEqual(liveOf(s, 'build'), [first.terminal]);
+    assert.equal(s.members().build.terminal, first.terminal);
+    assert.deepEqual([s.started().filter((n) => n === 'build').length, briefs(s, 'build'), s.run().starting], [1, 1, {}]);
+    if (args.lane) assert.equal(s.lists().tasks[0].lanes.builder.agent, 'build', 'the first one keeps its step');
+  });
+}
+
+test('a name that was stopped can be used again', async () => {
+  const s = await setup().approve();
+  await s.add('build', { workspace: 'split', step: '1' });
+  await s.call('swarm_kill', { name: 'build' });
+  const again = await s.add('build', { workspace: 'split', step: '1' });
+  assert.deepEqual([liveOf(s, 'build'), s.members().build.terminal, s.members().build.status], [[again.terminal], again.terminal, 'working']);
+});
+
+test('an agent at rest gets its next brief once when two calls overlap', async () => {
+  const s = await running();
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  const add = () => s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  const [first, second] = await overlap(s, 'hc ls', add, add);
+  assert.equal(first.again, true);
+  assert.match(second.error ?? 'it got a second brief', /@build was not started: another call started it/);
+  assert.equal(briefs(s, 'build'), 2, 'the first brief and one more');
+});
+
+test('an agent that is stopped just before or while it gets its next brief stays stopped', async () => {
+  const s = await running({}, { platform: 'darwin' });
+  const add = (name) => s.add(name, { step: '1', lane: 'builder' }, 'housec');
+  const stop = (name) => s.call('swarm_kill', { name, force: true }, 'housec');
+  await add('build');
+  const [, before] = await overlap(s, 'memory_pressure undefined', () => add('build'), () => stop('build'));
+  assert.match(before.error ?? 'it got a brief', /@build was not started: it was stopped in the meantime/);
+  assert.deepEqual([briefs(s, 'build'), s.members().build.status, s.lists().tasks[0].lanes.builder.state], [1, 'killed', 'todo']);
+  await add('build-2');
+  await overlap(s, 'hc send', () => add('build-2'), () => stop('build-2'));
+  assert.equal(s.members()['build-2'].status, 'killed');
+});
+
+test('a side coordinator that stopped is replaced once when two calls overlap', async () => {
+  const s = await running();
+  s.end('housec', 'exited');
+  const [first, second] = await overlap(s, 'hc ls', () => s.add('housec'), () => s.add('housec'));
+  assert.match(second.error ?? 'it was replaced twice', /@housec was not started: another call started it/);
+  assert.deepEqual([liveOf(s, 'housec'), s.members().housec.terminal], [[first.terminal], first.terminal]);
+});
+
+test('a side coordinator that is replaced while somebody stops the old one stays in the list', async () => {
+  const s = await running();
+  s.end('housec', 'exited');
+  const [, fresh] = await overlap(s, 'hc ls', () => s.add('housec'), () => s.call('swarm_kill', { name: 'housec' }));
+  assert.deepEqual([s.members().housec.terminal, s.members().housec.status], [fresh.r.terminal, 'working'], 'stopped first, then replaced');
+  s.end('housec', 'exited');
+  const [newest] = await overlap(s, 'hc kill', () => s.call('swarm_kill', { name: 'housec' }), () => s.add('housec'));
+  assert.deepEqual([s.members().housec.terminal, s.members().housec.status], [newest.terminal, 'working'], 'replaced before the stop was saved');
+  const add = () => s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  await add();
+  s.end('build', 'exited');
+  const [builder] = await overlap(s, 'hc kill', () => s.call('swarm_kill', { name: 'build', force: true }, 'housec'), add);
+  assert.deepEqual([s.members().build.terminal, s.members().build.status, s.lists().tasks[0].lanes.builder.state], [builder.terminal, 'working', 'running'], 'a new builder keeps its step too');
+});
+
+test('a switch that ends after its agent was replaced changes nothing about the new one', async () => {
+  const s = await running();
+  const [fresh] = await overlap(s, 'host op', () => s.call('swarm_switch', { name: 'housec', provider: 'codex', reason: 'its limit' }), () => { s.end('housec', 'exited'); return s.add('housec'); });
+  const { terminal, provider, switchHistory } = s.members().housec;
+  assert.deepEqual([terminal, provider, switchHistory], [fresh.terminal, 'claude', []]);
+  const move = async () => updateMembers(s.appHome, s.id, (m) => { m.members.trustc.terminal = 't99'; });
+  await overlap(s, 'host op', () => s.call('swarm_switch', { name: 'trustc', provider: 'codex', reason: 'its limit' }), move);
+  assert.deepEqual([s.members().trustc.terminal, s.members().trustc.provider], ['t99', 'codex'], 'the same chat in another terminal was switched');
+});
+
 test('Pause while an agent is being started: it is stopped before its brief, its worktree goes, and Resume starts it again', async () => {
   const s = await setup().approve();
   fs.writeFileSync(path.join(s.hcDir, 'slow'), '1.5');
