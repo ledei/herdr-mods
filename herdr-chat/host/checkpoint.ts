@@ -137,7 +137,7 @@ function escapeAttr(text: string): string {
 }
 
 function safeXmlBody(text: string): string {
-  return text.replace(/<(\/?)(herdr-swarm-state|swarm-state|conversation-checkpoint|summary|git-status|transcript-path|recent-turns)(\b[^>]*)>/gi, "&lt;$1$2$3&gt;");
+  return text.replace(/<(\/?)(herdr-swarm-state|swarm-state|swarm|conversation-checkpoint|summary|git-status|transcript-path|recent-turns)(\b[^>]*)>/gi, "&lt;$1$2$3&gt;");
 }
 
 function readSwarmRoster(realDir: string): { title: string; roster: SwarmMemberSummary[]; activeCount: number } {

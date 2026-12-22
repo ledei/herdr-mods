@@ -613,7 +613,7 @@ export function readAgySwarmState(transcriptPath, { maxBoardMessages = 10 } = {}
 
 function neutralizeSwarmTags(text) {
   return String(text ?? "").replace(
-    /<(\/?)(swarm-state|conversation-checkpoint|cowork-brief|summary|recent-turns|git|sub-agents|full-transcript|goal|ownership|reply-channel)(\b[^>]*)>/gi,
+    /<(\/?)(swarm-state|swarm|conversation-checkpoint|cowork-brief|summary|recent-turns|git|sub-agents|full-transcript|goal|ownership|reply-channel)(\b[^>]*)>/gi,
     "&lt;$1$2$3&gt;",
   );
 }

@@ -19,6 +19,7 @@ import {
   assertValidSwarmId,
   buildSubagentLaunch,
   buildWorkerBrief,
+  swarmEnvelope,
   bypassModeFor,
   defaultAppHome,
   diagnoseStall,
@@ -758,7 +759,7 @@ export function createServer({
         saveAlerted(swarmId, meta);
         let delivered = false;
         if (coordTerm) {
-          const envelope = `<swarm id="${swarmId}" seq="#${entry.seq}" from="@watchdog" kind="rate-limit">\n${text}\n</swarm>`;
+          const envelope = swarmEnvelope({ id: swarmId, seq: entry.seq, from: 'watchdog', kind: 'rate-limit' }, text);
           const r = await exec('hc', ['send', coordTerm, envelope], { timeout: 10000, allowFail: true });
           delivered = r.code === 0;
         }
@@ -809,7 +810,7 @@ export function createServer({
       const coordTerm = coordRes.terminal;
       let delivered = false;
       if (coordTerm) {
-        const envelope = `<swarm id="${swarmId}" seq="#${entry.seq}" from="@watchdog" kind="stall">\n${text}\n</swarm>`;
+        const envelope = swarmEnvelope({ id: swarmId, seq: entry.seq, from: 'watchdog', kind: 'stall' }, text);
         const r = await exec('hc', ['send', coordTerm, envelope], { timeout: 10000, allowFail: true });
         delivered = r.code === 0;
       }
@@ -1847,7 +1848,7 @@ export function createServer({
     const targets = entry.to.filter((target) => target !== from);
     const delivered = [];
     const skipped = [];
-    const envelope = `<swarm id="${swarmId}" seq="#${entry.seq}" from="@${from}">\n${entry.text}\n</swarm>`;
+    const envelope = swarmEnvelope({ id: swarmId, seq: entry.seq, from }, entry.text);
     const terminals = targets.length ? await listHcTerminals() : [];
 
     for (const target of targets) {
@@ -4025,7 +4026,7 @@ export function createServer({
     // On the board before its lane runs: when this is cut off in between, there is a brief to read.
     const refused = confirmPlace(place, () => { entry = appendPost(appHome, id, { ts: now(), from: seat.lead, to: [name], text, channel: 'brief', kind: 'brief' }); });
     if (refused) throw new Error(`@${name} was not started: ${refused}`);
-    await exec('hc', ['send', member.terminal, `<swarm id="${id}" seq="#${entry.seq}" from="@${seat.lead}">\n${text}\nWork where you did before (${member.cwd}). End with kind="done" as in your first brief.\n</swarm>`], { timeout: 10000 });
+    await exec('hc', ['send', member.terminal, swarmEnvelope({ id, seq: entry.seq, from: seat.lead }, `${text}\nWork where you did before (${member.cwd}). End with kind="done" as in your first brief.`)], { timeout: 10000 });
     patchRecord(id, name, { briefSeq: entry.seq, status: 'working', startedBy: seat.lead });
     givePlaceBack(place);
     touchWatchdog(id);
