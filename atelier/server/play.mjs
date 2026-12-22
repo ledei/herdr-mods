@@ -49,12 +49,12 @@ export function createPlay({ ask, shellAlive, thumbs, helperShots }) {
 
   // Each step, then a wait until the board is still: the next step never lands mid-transition. Stops at the first
   // failure, at a board that does not settle, or when the call's time runs out; the rest come back as not run.
-  // step: pause.mjs's check before each live step; it throws when the person stepped in.
+  // step: pause.mjs's checks before and after each live step; they throw when the person stepped in or the agent is stuck.
   async function steps(exec, list, waitMs, step) {
     const t0 = Date.now(), out = [];
     const skip = (from, why) => { for (const s of list.slice(from)) out.push({ do: s.do, ok: false, run: false, error: `not run: ${why}` }); };
     for (let i = 0; i < list.length; i++) {
-      step?.(i, list.length, out);
+      await step?.(i, list.length, out, list[i]);
       const left = BUDGET - (Date.now() - t0);
       if (left < 300) { skip(i, 'the call ran out of time; send the rest in another call'); break; }
       const r = (await exec('play', { steps: [list[i]] })).steps[0];
@@ -63,6 +63,7 @@ export function createPlay({ ask, shellAlive, thumbs, helperShots }) {
         Object.assign(r, { settled: w.settled, ms: w.ms }, w.running.length ? { running: w.running } : {}, w.busy ? { busy: w.busy } : {});
       }
       out.push(r);
+      if (r.ok) await step?.ran(i + 1, list.length, out, list[i]);
       if (!r.ok) { skip(i + 1, 'a step before it failed'); break; }
       if (!r.settled) { skip(i + 1, `the board was still moving ${r.ms} ms after the step before; atelier_wait, then go on`); break; }
     }
@@ -136,7 +137,7 @@ export function createPlay({ ask, shellAlive, thumbs, helperShots }) {
     const L = live(c, file);
     const played = list.length ? await steps(L.exec, list, waitMs, step) : [];
     if (played.some((r) => !r.ok)) return { board: file, runner: L.runner(), ok: false, steps: played, path: null };
-    if (list.length) step?.(list.length, list.length, played);
+    if (list.length) await step?.(list.length, list.length, played);
     const ref = crypto.randomUUID();
     const r = await L.exec('shot', { ref, id: b.id, region, force, timeoutMs: waitMs }, waitMs + 20000);
     if (!r.settled && !force) notStill(r);

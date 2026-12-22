@@ -22,7 +22,9 @@
   // ---------- captured before the runtime loads ----------
   const log = { console: [], failedLoads: [] };
   const ring = []; // [{t, kind:'console'|'missing', text}], the last 200, for logs({since})
+  let heard = 0; // console lines and requests so far, for mark()
   const add = (list, t) => {
+    heard++;
     ring.push({ t: Date.now(), kind: list === log.failedLoads ? 'missing' : 'console', text: clip(t, 300) });
     if (ring.length > 200) ring.shift();
     if (list.length < 20) list.push(clip(t, 300));
@@ -36,6 +38,8 @@
     if (t && t !== window && (t.src || t.href)) add(log.failedLoads, t.src || t.href);
     else add(log.console, (e.message || 'Script error') + (e.filename ? ` (${e.filename.split('/').pop()}:${e.lineno})` : ''));
   }, true);
+  for (const k of ['log', 'info', 'debug']) { const c = console[k]; console[k] = (...a) => { heard++; return c.apply(console, a); }; }
+  for (const [o, k] of [[window, 'fetch'], [XMLHttpRequest.prototype, 'send'], [navigator, 'sendBeacon']]) { const f = o[k]; o[k] = function (...a) { heard++; return f.apply(this ?? o, a); }; }
   addEventListener('unhandledrejection', (e) => add(log.console, 'unhandledrejection: ' + str(e.reason)));
 
   // Tweaks' motion preview (op "motion"): an animation speed for every animation, and Reduce motion, which answers
@@ -499,6 +503,26 @@
       await booted;
       let stateSha = null; try { stateSha = await sha(stateJson(host().logic.state)); } catch { /* no logic state */ }
       return { stateSha, screen: screen() };
+    },
+    // {} → {mark}: a hash that stays the same while nothing on the board changed, for the pause of a stuck agent. The whole
+    // DOM, field values, focus and caret, scroll, media, the logic state, storage, console lines and requests. null when
+    // the board shows what cannot be read (a canvas, a frame, a plugin).
+    async mark() {
+      await booted;
+      const all = [...document.querySelectorAll('*')];
+      if (all.some((el) => /^(canvas|iframe|object|embed)$/.test(el.localName) && shown(el))) return { mark: null };
+      const f = document.activeElement, sel = getSelection(), at = (n) => (n ? all.indexOf(n.nodeType === 1 ? n : n.parentElement) : -1);
+      const store = (k) => { try { return JSON.stringify(window[k]); } catch { return ''; } };
+      let state = ''; try { state = stateJson(host().logic.state); } catch { /* no logic state */ }
+      const parts = [heard, location.href, document.documentElement.outerHTML, state, store('localStorage'), store('sessionStorage'), document.cookie,
+        at(f), f?.selectionStart, f?.selectionEnd, at(sel.anchorNode), sel.anchorOffset, at(sel.focusNode), sel.focusOffset, scrollX, scrollY];
+      all.forEach((el, i) => {
+        if (el.scrollTop || el.scrollLeft) parts.push(i, el.scrollTop, el.scrollLeft);
+        if ('value' in el || 'checked' in el) parts.push(i, el.value, el.checked, el.selectedIndex);
+        if (el instanceof HTMLMediaElement) parts.push(i, el.currentTime, el.paused, el.volume, el.muted);
+        if (el.popover && el.matches(':popover-open')) parts.push(i, 'open');
+      });
+      return { mark: await sha(JSON.stringify(parts)) };
     },
     // Tweaks. {} or {get:true} → {meta, values (in effect), changed (those not at the file's default), presets?};
     // {set:{key: value}}: a live preview merged with the earlier ones, nothing written; {reset:true}: the defaults again.

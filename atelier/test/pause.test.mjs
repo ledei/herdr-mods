@@ -57,9 +57,9 @@ async function setup(t) {
   const mine = { "x-atelier-shell": "1" };
   // The open canvas: answers atelierd's commands as the shell and a board's bridge do. on(op, args): before the answer.
   const shell = async (canvas) => {
-    const s = { ops: [], on: () => {}, stop: new AbortController() };
+    const s = { ops: [], on: () => {}, stop: new AbortController(), mark: undefined }; // mark: what the board says it looks like; none: an older bridge
     const r = await fetch(`${d.ui}/__atelier/events?role=shell&canvas=${canvas}`, { headers: { authorization: `Bearer ${d.token}` }, signal: s.stop.signal });
-    const say = { play: ({ steps }) => ({ ok: true, steps: steps.map((x) => ({ do: x.do, ok: true })) }), wait: () => ({ settled: true, ms: 1, running: [] }), logs: () => ({ now: 0, console: [] }), events: () => ({ now: Date.now(), events: [] }), frames: (a) => (a.check ? { ok: true } : { frames: [] }) };
+    const say = { mark: () => ({ mark: s.mark }), play: ({ steps }) => ({ ok: true, steps: steps.map((x) => ({ do: x.do, ok: true })) }), wait: () => ({ settled: true, ms: 1, running: [] }), logs: () => ({ now: 0, console: [] }), events: () => ({ now: Date.now(), events: [] }), frames: (a) => (a.check ? { ok: true } : { frames: [] }) };
     (async () => {
       let buf = "";
       for await (const c of r.body.pipeThrough(new TextDecoderStream())) {
@@ -303,4 +303,72 @@ test("Atelier MCP tells atelierd which agent calls", async (t) => {
   assert.deepEqual(A.panel.asks("refused").map((r) => r.terminal), ["t7"]);
 });
 
+
+// ---- stuck: three tries in a row that change nothing ----
+
+const step = (id, sel) => ({ canvas: id, board: "Main.dc.html", steps: [{ do: "click", selector: sel }] });
+const save1 = (a, content) => ({ canvas: a.id, file: "Main.dc.html", content, expectSha: crypto.createHash("sha256").update(fs.readFileSync(path.join(a.dir, "Main.dc.html"))).digest("hex") });
+const plays = (shell) => shell.ops.filter((x) => x === "play").length;
+
+test("stuck: three steps that change nothing pause the canvas, also inside one play; the bar says what it tried and Continue wakes the agent", async (t) => {
+  const A = await setup(t), a = await A.open("a"), shell = await A.shell(a.id);
+  shell.mark = "same";
+  const r = await A.agent("play", { canvas: a.id, board: "Main.dc.html", steps: FIVE });
+  assert.equal(r.status, 423);
+  assert.match(r.error, /^Paused as stuck: 3 steps, and nothing changed\. 3 of 5 steps ran, the rest did not\. Do not retry/);
+  assert.equal(r.steps.length, 3);
+  assert.equal(plays(shell), 3);
+  assert.match((await A.agent("board", move(a.id, 9))).error, /^Paused as stuck: 3 steps, and nothing changed\. Nothing was done\./, "before panel-header answers");
+  const p = A.panel.read().paused[a.key];
+  assert.deepEqual([p.why, p.tried, p.held], ["stuck", "3 steps", [{ by: "t7", refused: true }]]);
+  assert.deepEqual(A.panel.press(a.key).map((w) => w.by), ["t7"]);
+  assert.match((await A.agent("play", step(a.id, "div"))).error, /is over/, "asked to look again");
+  assert.equal((await A.agent("play", step(a.id, "div"))).status, 200, "the same step once more");
+  const again = await A.agent("play", step(a.id, "div"));
+  assert.equal(again.status, 423);
+  assert.match(again.error, /Nothing was done\. Try something else/);
+  assert.equal(plays(shell), 4);
+  assert.equal(A.panel.read().paused[a.key], undefined, "no new pause");
+  shell.mark = "changed";
+  assert.equal((await A.agent("play", step(a.id, "div"))).status, 200, "something changed");
+});
+
+test("stuck: steps that change something pass, also slowly; a board that cannot say, a failed step or another agent's steps never pause", async (t) => {
+  const run = async (name, each = () => {}, by = () => "t7") => {
+    const A = await setup(t), a = await A.open("a"), shell = await A.shell(a.id);
+    shell.mark = "same";
+    for (let i = 0; i < 4; i++) { await each(shell, i); assert.equal((await A.agent("play", step(a.id, "div"), by(i))).status, 200, name); }
+    assert.equal(A.panel.read().paused?.[a.key], undefined, name);
+  };
+  await Promise.all([
+    run("four scrolls", (s, i) => { s.mark = `at ${i}`; }),
+    run("slow", (s, i) => { if (i === 2) s.on = async (op) => { if (op === "wait") setTimeout(() => { s.mark = "late"; }, 300); }; }),
+    run("an older bridge", (s) => { s.mark = undefined; }),
+    run("two agents", undefined, (i) => `t${7 + i % 2}`),
+    run("no terminal", undefined, () => null)]);
+});
+
+test("stuck: edits that save the same text, moves that move nothing and steps count together; a real edit or another change starts again", async (t) => {
+  const A = await setup(t), a = await A.open("a"), shell = await A.shell(a.id);
+  shell.mark = "same";
+  const save = (content) => save1(a, content), same = BOARD;
+  const ok = async (p, b) => { const r = await A.agent(p, b); assert.equal(r.status, 200, r.error ?? p); };
+  await ok("board", move(a.id, 0)); // may rewrite canvas.json in its own form
+  await ok("write", save(BOARD.replace("Hi", "Ho")));
+  await ok("write", save(same)); // back to the first text: a change
+  assert.equal((await A.agent("write", { ...save(same), expectSha: "nope" })).status, 409, "a failed edit does not count");
+  await ok("write", save(same));
+  await ok("checkpoint", { canvas: a.id, label: "a" });
+  await ok("write", save(same));
+  await ok("play", step(a.id, "div"));
+  const r = await A.agent("write", save(same));
+  assert.equal(r.status, 423);
+  assert.match(r.error, /^Paused as stuck: 3 actions, and nothing changed\. The last one ran too\./);
+  assert.equal(typeof r.sha, "string", "with what the edit answered");
+});
+
+test("stuck: with Atelier closed nobody could press Continue, so edits are not counted", async (t) => {
+  const A = await setup(t), a = await A.open("a");
+  for (let i = 0; i < 5; i++) assert.equal((await A.agent("write", save1(a, BOARD))).status, 200);
+});
 });
