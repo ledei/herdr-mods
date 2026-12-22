@@ -688,8 +688,9 @@ export function stopSideQuest(state, { quest, why }) {
  * checked or tested before counts as old, and a finished side quest opens again. Telling it twice changes nothing.
  * `by` is null when nobody knows who made it, as for work an agent left behind.
  * Give only files whose content is new: a merge that brings in checked content under another commit is no change.
+ * With `newest` somebody says that this commit has the files as they are now, also when the list had it before.
  */
-export function recordChange(state, { task = null, quest = null, by = null, commit, repo, files }) {
+export function recordChange(state, { task = null, quest = null, by = null, commit, repo, files, newest = false }) {
   const s = open(state);
   const changer = task === null ? null : taskOf(s, task);
   const at = needCommit(commit);
@@ -699,6 +700,7 @@ export function recordChange(state, { task = null, quest = null, by = null, comm
     let row = rowOf(s, place);
     if (!row) s.files.push(row = { repo: place.repo, path: place.name, quests: [], tasks: [], by: [], commits: [], check: null });
     const owners = [...s.tasks.filter((t) => t === changer || t.owns.some((o) => within(place, o))).map((t) => t.quest), ...(quest === null ? [] : [questOf(s, quest).id])];
+    if (newest && row.commits.at(-1) !== at) row.commits = row.commits.filter((c) => c !== at);
     if (row.commits.includes(at) && owners.every((id) => row.quests.includes(id))) continue;
     news = true;
     add(row.quests, ...owners);

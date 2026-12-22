@@ -3336,6 +3336,18 @@ export function createServer({
     return behind;
   }
 
+  /** Why git could not compare these rows of the list, when trying again does not help: their newest commit is gone. Else null. */
+  async function goneIn(lists, git, rows) {
+    for (const f of rows) {
+      const sha = f.commits.at(-1);
+      const { code } = await git(['rev-parse', '--verify', '--quiet', '--end-of-options', `${sha}^{commit}`]);
+      if (code !== 1) continue;
+      const i = lists.repos.indexOf(f.repo);
+      return `the commit ${sha.slice(0, 7)} with the newest ${f.path} does not exist in git any more. The coordinator of its side quest looks whether the main working tree has that work, brings it back if not, and then records it as it is there: swarm_side_quest with do "change" and files ["${f.path}"]${i > 0 ? `, repo "${lists.roots[i].main}"` : ''}.`;
+    }
+    return null;
+  }
+
   /** Of these rows of the list, the files whose newest content is not in the main working tree yet, because nobody merged it. */
   async function notMerged(lists, rows) {
     const left = [];
@@ -3345,7 +3357,7 @@ export function createServer({
       const git = gitIn(root.at);
       const head = await headOf(root.at);
       const behind = await behindOf(git, mine, head);
-      if (!behind) throw new Error('git did not answer, so nobody knows whether everything is merged. Try again in a moment.');
+      if (!behind) throw new Error(await goneIn(lists, git, mine) ?? 'git did not answer, so nobody knows whether everything is merged. Try again in a moment.');
       for (const f of mine) {
         if (!behind.includes(f.path)) continue;
         const { code } = await git(['merge-base', '--is-ancestor', f.commits.at(-1), head]);
@@ -3375,7 +3387,7 @@ export function createServer({
     if (!files) throw new Error('Not posted: git cannot compare your work with the main working tree. Post it again in a moment.');
     const mine = rowsOf(lists, root, files);
     const behind = await behindOf(git, mine, head);
-    if (!behind) throw new Error('Not posted: git cannot compare your work with what the lists have. Post it again in a moment.');
+    if (!behind) throw new Error(`Not posted: ${await goneIn(lists, git, mine) ?? 'git cannot compare your work with what the lists have. Post it again in a moment.'}`);
     const known = new Set(mine.filter((f) => !behind.includes(f.path)).map((f) => f.path.normalize('NFC').toLowerCase()));
     const diff = (how) => git(['diff', '-M', '--no-ext-diff', '--no-textconv', '--no-color', ...how, from, head, '--']);
     const [stat, patch] = [await diff(['--numstat', '-z']), await diff(['-p'])];
@@ -3817,7 +3829,7 @@ export function createServer({
       const ref = String(commit ?? 'HEAD');
       const sha = (await gitIn(root.at)(['rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`])).stdout.trim();
       if (!sha) throw new Error(`git does not know the commit ${ref} in ${root.at}.`);
-      return { changes: [{ task, quest: quest?.id ?? null, commit: sha, repo: root.main, files: [files].flat().map(String) }], unmerged: [] };
+      return { changes: [{ task, quest: quest?.id ?? null, commit: sha, repo: root.main, files: [files].flat().map(String), newest: true }], unmerged: [] };
     }
     const changed = await changedNow(id, lists);
     if (!changed) throw new Error('git did not answer: ask again in a moment.');
@@ -3839,6 +3851,8 @@ export function createServer({
           // What the list has is newer than the main working tree as long as it is not merged.
           const { code } = await git(['merge-base', '--is-ancestor', last, head]);
           if (![0, 1, 128].includes(code)) throw new Error('git did not answer: ask again in a moment.');
+          const gone = code === 128 && await goneIn(lists, git, [row]);
+          if (gone) throw new Error(gone);
           if (code !== 0) { waits.add(row.path); continue; }
         }
         if (sq.plannedBy(lists, c.repo, file).length || row?.quests.length) planned.push(file);

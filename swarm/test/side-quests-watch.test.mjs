@@ -324,6 +324,27 @@ test('git that fails for one side quest: the other coordinators are woken all th
   assert.deepEqual(told(), [house + 1, trust + 1], 'its turn comes as soon as git answers');
 });
 
+test('a commit that is gone from git: the answer says so and what to do, and doing that helps', async () => {
+  const s = await running();
+  const a = standIns(s);
+  await a.lane('housec', { task: '1', lane: 'builder' });
+  const lists = s.lists();
+  lists.files[0].commits.push('a'.repeat(40));
+  writeLists(s.appHome, s.id, lists);
+  const words = /the commit aaaaaaa with the newest src\/p1\/a\.js does not exist in git any more[^]*do "change" and files \["src\/p1\/a\.js"\]/;
+  const says = (e) => { assert.match(e.message, words); assert.doesNotMatch(e.message, /in a moment/); return true; };
+  await assert.rejects(s.side('next', {}, 'housec'), says);
+  await assert.rejects(s.side('change', {}, 'housec'), says);
+  await s.add('check-8', { step: '1', lane: 'checker' }, 'housec');
+  await assert.rejects(a.check('check-8', '1'), says);
+  await s.call('swarm_kill', { name: 'check-8', force: true }, 'housec');
+  await s.side('change', { files: ['src/p1/a.js'] }, 'housec');
+  const { next } = await s.side('next', {}, 'housec');
+  assert.deepEqual([next.do, next.task, next.lane], ['start', '1', 'checker']);
+  await s.add('check-9', { step: '1', lane: 'checker' }, 'housec');
+  await a.check('check-9', '1');
+});
+
 test('git that fails after a change was saved: the answer says so, and an earlier builder\'s branch is never forgotten', async () => {
   const s = await running();
   const a = standIns(s);
