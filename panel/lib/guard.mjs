@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { check, whoAmong, askFileName, validOwners } from "./owners.js";
+import { check, whoAmong, askFileName, validOwners, isPaused, USE_MS } from "./owners.js";
 
 export const mirrorPath = (appHome) => path.join(appHome, "data", "panel", "owners.json");
 const readJson = (file) => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; } };
@@ -72,5 +72,23 @@ export function drive(appHome, kind, { terminal } = {}, now = Date.now()) {
       filed.set(key, now);
     }
   } catch { /* the drive is allowed; recording it is best effort */ }
+  return g;
+}
+
+/** The pause check (owners.js, "the pause"), for every door: MCP, `call` and the command line, in a quest or not. Call it
+ *  before each action on a key; {ok: false, reason} means do nothing and give the agent the reason. It also files what the
+ *  header needs: this agent uses that device or canvas (at most once a minute), or was refused (once per pause). No readable
+ *  map: nothing is known to be paused. */
+export function pauseGate(appHome, key, { terminal } = {}, now = Date.now()) {
+  const o = readOwners(appHome), g = isPaused(o, key);
+  const p = g.ok ? null : o.paused[key];
+  const known = p ? p.held.some((h) => h.by === terminal && h.refused) : /^browser/.test(key) || now - (o?.uses?.[key]?.[terminal]?.at ?? -Infinity) < USE_MS / 5;
+  const once = `${terminal}|${key}|${p?.at ?? "used"}`;
+  if (terminal && !known && !(now - (filed.get(once) ?? -Infinity) < REFILE_MS)) {
+    try {
+      writeAskFile(appHome, { op: p ? "refused" : "used", key, at: now, terminal });
+      filed.set(once, now);
+    } catch { /* reporting it is best effort; the answer stands */ }
+  }
   return g;
 }

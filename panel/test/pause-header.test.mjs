@@ -1,0 +1,141 @@
+// panel-header itself (the one writer of the map), run in node with a faked host: files in, map and `hc send` out.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { host } from "./host.mjs";
+import { emptyOwners, take, used, askFileName } from "../lib/owners.js";
+const { default: PanelHeader } = await import("../mods/panel-header/main.js");
+
+const TAB = "browser:1", SIM = "simulator:UDID-1", OWN = "browser-agent:g:a1";
+const fe = { by: "t21", name: "fe-dev", provider: "codex", role: "worker", quest: "gate" };
+const driven = take(emptyOwners(), { ...fe, tabId: TAB, kind: "browser" }, 1).owners;
+const live = (...a) => a.map((address) => ({ address, state: "live" }));
+const later = () => new Promise((r) => setTimeout(r, 5));
+let n = 0;
+
+function start(owners, { fresh = true, open = [TAB] } = {}) {
+  const at = "/h/data/herdr-swarm/gate/members.json";
+  if (fresh) Object.assign(host, { home: "/h", shared: {}, hc: [], runs: [], stored: { owners: JSON.stringify(owners), tabs: JSON.stringify({ seq: 5, closed: [], tabs: { s1: { open, active: open[0], last: {} } } }) },
+    files: { [at]: JSON.stringify({ coordinator: { terminal: "t1", name: "coordinator" }, members: { fe: { name: "fe-dev", role: "worker", provider: "codex", terminal: "t21" } } }) }, terminals: live("t1", "t21", "t99") });
+  host.spaces = [{ id: "s1", active: true, tabs: [{ id: "tab1", active: true }] }];
+  host.panes = [{ pane: "p1", tab: "tab1", terminal: "t21" }];
+  host.layout = { id: "root", children: [{ id: "panel", children: [{ id: "panel-body", active: "browser", children: ["browser", "atelier", "simulator", "prs"].map((id) => ({ id })) }] }] };
+  const h = new PanelHeader(), cx = { notify() {}, spawn: (f) => { void f(cx); }, timer: { every() {} } };
+  h.init({}, cx);
+  h.look_ = async (ticks = 1) => { await h.scanAsks(); await later(); for (let i = 0; i < ticks; i++) h.tick(cx); await later(); };
+  return h;
+}
+const file = (req, at = Date.now()) => { host.files[`/h/data/panel/ask/${askFileName(at, `a${++n}`)}`] = JSON.stringify({ at, ...req }); };
+const map = () => JSON.parse(host.files["/h/data/panel/owners.json"]);
+
+test("a helper's pause file, with no terminal, pauses the tab; the bar and the file mirror say so", async () => {
+  const h = start(driven);
+  file({ op: "pause", key: TAB, why: "person" });
+  await h.look_();
+  assert.equal(map().paused[TAB].why, "person");
+  assert.equal(host.shared["panel.drive"].text, "fe-dev is paused");
+  assert.equal(host.shared["panel.drive"].kind, "browser");
+});
+
+test("Continue from a request file, by both file routes, is dropped; the bar's own ends it", async () => {
+  const h = start(driven);
+  file({ op: "pause", key: TAB, why: "person" });
+  await h.look_();
+  const at = map().paused[TAB].at;
+  for (const op of ["continue", "resume"]) file({ op, id: TAB, key: TAB, terminal: "t21", "panel.continue": { [TAB]: at } });
+  host.files["/h/data/panel/ask.json"] = JSON.stringify({ op: "continue", id: TAB, key: TAB, at: Date.now() + 1000 });
+  await h.look_(8);
+  await h.look_(8);
+  assert.ok(map().paused[TAB]);
+  host.shared["panel.continue"] = { [TAB]: at };
+  host.shared["panel.ask"] = { op: "select", id: "prs", at: 42 }; // the same tick
+  await h.look_();
+  assert.deepEqual(map().paused, {});
+  assert.equal(host.shared["panel.continue"], null);
+  assert.deepEqual(host.hc, [], "nobody was refused: nobody is woken");
+});
+
+test("Continue wakes a refused agent with hc send, its arguments a list; never a terminal that is not live", async () => {
+  const h = start(used(emptyOwners(), { by: "t99", key: SIM }, Date.now()).owners, { open: ["simulator"] });
+  file({ op: "pause", key: SIM, why: "person" });
+  await h.look_();
+  file({ op: "refused", key: SIM, terminal: "t99" }, Date.now() + 1);
+  file({ op: "refused", key: SIM, terminal: "--force" }, Date.now() + 1);
+  await h.look_();
+  host.shared["panel.continue"] = { [SIM]: map().paused[SIM].at };
+  await h.look_();
+  assert.equal(host.hc.length, 1);
+  assert.deepEqual(host.hc[0].slice(0, 2), ["send", "t99"]);
+  assert.equal(host.hc[0].length, 3);
+});
+
+test("a reload or restart keeps the pause, reads a pause filed while it was down, and is no Continue", async () => {
+  let h = start(driven);
+  file({ op: "pause", key: TAB, why: "person" });
+  await h.look_();
+  host.terminals = [];
+  h = start(null, { fresh: false });
+  await h.look_(60);
+  assert.ok(map().paused[TAB]);
+  assert.deepEqual(host.hc, []);
+  // Filed just before the start: a pause counts, a take from then does not.
+  start(driven);
+  file({ op: "pause", key: TAB, why: "person" }, Date.now() - 3000);
+  file({ op: "take", id: "simulator", terminal: "t21" }, Date.now() - 3000);
+  h = start(null, { fresh: false });
+  await h.look_();
+  assert.ok(map().paused[TAB]);
+  assert.equal(map().tabs.simulator, undefined);
+});
+
+test("Take back, a closed tab, and an ended agent each end the pause", async () => {
+  const begin = async () => { const h = start(driven); file({ op: "pause", key: TAB, why: "person" }); await h.look_(); assert.ok(map().paused[TAB]); return h; };
+  let h = await begin();
+  host.shared["panel.ask"] = { op: "takeback", id: TAB, at: 7 };
+  await h.look_();
+  assert.deepEqual(map().paused, {});
+  h = await begin();
+  h.close_(TAB);
+  await h.look_();
+  assert.deepEqual(map().paused, {});
+  h = await begin();
+  host.terminals = [...live("t1"), { address: "t21", state: "finished" }];
+  await h.look_(25);
+  assert.deepEqual([map().paused, map().tabs], [{}, {}]);
+});
+
+test("a file cannot end a pause by closing the panel tab; the person can", async () => {
+  const h = start(used(emptyOwners(), { by: "t99", key: SIM }, Date.now()).owners, { open: ["simulator", TAB] });
+  host.layout.children[0].children[0].active = "simulator";
+  file({ op: "pause", key: SIM, why: "person" });
+  await h.look_();
+  file({ op: "close", id: "simulator", terminal: "t21" });
+  await h.look_(2);
+  assert.ok(map().paused[SIM]);
+  h.close_("simulator");
+  host.layout.children[0].children[0].active = "browser"; // the layout follows the header's command
+  await h.look_(2);
+  assert.deepEqual(map().paused, {});
+});
+
+test("an agent's own tab: paused through its helper, dropped when a new browser helper starts", async () => {
+  const h = start(emptyOwners());
+  host.shared["browser.tabs"] = { titles: {}, agents: [], helper: "h1", own: [OWN] };
+  file({ op: "pause", key: OWN, why: "person", terminal: "t99", helper: "h1" });
+  await h.look_(2);
+  assert.ok(map().paused[OWN]);
+  host.shared["browser.tabs"] = { titles: {}, agents: [], helper: "h2", own: [OWN] };
+  await h.look_();
+  assert.deepEqual(map().paused, {});
+});
+
+test("an open --url on a paused tab is not run; Continue then wakes the agent that asked", async () => {
+  const h = start(driven);
+  file({ op: "pause", key: TAB, why: "person" });
+  await h.look_();
+  file({ op: "open", id: "browser", url: "http://localhost:3000", terminal: "t21" });
+  await h.look_();
+  assert.equal(h.mem.openUrl, undefined);
+  host.shared["panel.continue"] = { [TAB]: map().paused[TAB].at };
+  await h.look_();
+  assert.deepEqual(host.hc.map((a) => a.slice(0, 2)), [["send", "t21"]]);
+});

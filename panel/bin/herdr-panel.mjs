@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { check, tabRows, emptyOwners } from "../lib/owners.js";
-import { identify, readOwners, writeAskFile } from "../lib/guard.mjs";
+import { identify, readOwners, writeAskFile, pauseGate } from "../lib/guard.mjs";
 
 const VALID_PANELS = new Set(["files", "changes", "browser", "atelier", "simulator", "prs", "swarm"]);
 // What an agent or a person is likely to type for a panel.
@@ -90,6 +90,11 @@ export function runCli(argv, env = process.env) {
       const parsed = parseArgs(argv, env);
       const who = parsed.req.terminal ? identify(parsed.appHome, parsed.req.terminal) : null; // an open by a quest agent says who
       const req = who ? { ...parsed.req, ...who } : parsed.req;
+      // It would navigate a tab where this agent is paused: wait. (--new opens another one.)
+      if (req.op === "open" && (req.url || req.canvas)) {
+        const held = Object.entries(readOwners(parsed.appHome)?.paused ?? {}).find(([k, p]) => k.startsWith(`${req.id}:`) && p.held.some((h) => h.by === req.terminal));
+        if (held) return fail(pauseGate(parsed.appHome, held[0], { terminal: req.terminal }).reason);
+      }
       const file = writeAskFile(parsed.appHome, req);
       // What the header will do (it decides again from members.json and the map): only an allowed take of a quest agent
       // navigates the person's tab; otherwise the page opens in a tab of the agent's own.

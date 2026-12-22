@@ -1,0 +1,298 @@
+// The pause: the person steps in, or an agent is stuck, and every agent waits until Continue. Pure rules, the gate every
+// tool door calls, and the CLI.   node --test panel/test/*.test.mjs
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import * as O from "../lib/owners.js";
+import * as G from "../lib/guard.mjs";
+import { runCli } from "../bin/herdr-panel.mjs";
+
+const { emptyOwners, take, release, takeBack, applyOp, openPlan, trustedAsk, panelLine } = O;
+const fe = { by: "t21", name: "fe-dev", provider: "codex", role: "worker", quest: "gate" };
+const be = { by: "t23", name: "be-api", provider: "claude", role: "worker", quest: "gate" };
+const TAB = "browser:1", SIM = "simulator:UDID-1", OWN = "browser-agent:mcp:9:a1", CANVAS = "atelier:0123456789ab";
+const driven = () => take(emptyOwners(), { ...fe, tabId: TAB, kind: "browser" }, 1).owners;
+const paused = (o = driven(), req = {}, now = 100) => O.pause(o, { key: TAB, why: "person", at: now, ...req }, { now }).owners;
+const simUsed = (...who) => who.reduce((o, w) => O.used(o, { ...w, key: SIM }, 50).owners, emptyOwners());
+
+// ---- what a pause holds ----
+
+test("pause: the agent that drives the tab is held, and the entry lies beside tabs", () => {
+  const r = O.pause(driven(), { key: TAB, why: "person", at: 90 }, { now: 100 });
+  assert.deepEqual(r.owners.paused, { [TAB]: { kind: "browser", why: "person", at: 90, held: [{ by: "t21", name: "fe-dev", provider: "codex", quest: "gate" }], drive: true } });
+  assert.deepEqual(r.owners.tabs, driven().tabs);
+  assert.deepEqual(r.events.map((e) => [e.type, e.tab, e.by]), [["pause", TAB, "t21"]]);
+});
+
+test("pause: a click where no agent works pauses nothing; a key we do not know is dropped", () => {
+  for (const key of [TAB, SIM, CANVAS]) assert.deepEqual(O.pause(emptyOwners(), { key, why: "person", at: 1 }, { now: 1 }), { owners: emptyOwners(), events: [] });
+  for (const key of ["prs", "__proto__", "simulator", "browser:x", "", undefined]) assert.deepEqual(O.pause(driven(), { ...fe, key, why: "stuck", at: 1 }, { now: 1 }).owners, driven());
+});
+
+test("pause: everyone who used the device lately waits, in a quest or not; an old use does not count", () => {
+  const o = O.used(simUsed(fe), { by: "t99", key: SIM }, 60).owners;
+  const p = O.pause(o, { key: SIM, why: "person", at: 70 }, { now: 70 }).owners.paused[SIM];
+  assert.deepEqual(p.held.map((h) => h.by), ["t21", "t99"]);
+  assert.equal(p.drive, undefined);
+  assert.deepEqual(O.pause(o, { key: SIM, why: "person", at: 70 + O.USE_MS }, { now: 70 + O.USE_MS }).owners.paused ?? {}, {});
+});
+
+test("pause: another device, tab or canvas keeps working; the paused one refuses everybody", () => {
+  const o = O.pause(simUsed(fe, be), { key: SIM, why: "person", at: 60 }, { now: 60 }).owners;
+  assert.equal(O.isPaused(o, SIM).ok, false);
+  assert.equal(O.isPaused(o, "simulator:UDID-2").ok, true);
+  assert.equal(O.isPaused(o, TAB).ok, true);
+  for (const bad of [null, {}, { paused: [] }, "x"]) assert.equal(O.isPaused(bad, SIM).ok, true);
+});
+
+test("the refusal says who stopped it, not to retry, to wait, and to read again after Continue", () => {
+  const person = O.isPaused(paused(), TAB).reason;
+  assert.match(person, /the person stepped in/i);
+  const stuck = O.isPaused(paused(driven(), { why: "stuck", tried: "3 clicks", by: "t21" }), TAB).reason;
+  assert.match(stuck, /stuck/i);
+  assert.match(stuck, /3 clicks/);
+  for (const text of [person, stuck]) for (const re of [/not retry/, /wait/i, /Continue/, /read .* again/i]) assert.match(text, re);
+});
+
+test("a second report keeps the first pause; it only adds who else is held", () => {
+  const first = paused();
+  assert.equal(O.pause(first, { key: TAB, why: "stuck", at: 120, tried: "x" }, { now: 120 }).owners, first);
+  const more = O.pause(first, { ...be, key: TAB, why: "stuck", at: 120 }, { now: 120 }).owners.paused[TAB];
+  assert.deepEqual([more.why, more.at, more.held.map((h) => h.by)], ["person", 100, ["t21", "t23"]]);
+});
+
+// ---- what does not end it ----
+
+test("release then take keeps the pause", () => {
+  let o = release(paused(), TAB, "t21", 200).owners;
+  assert.equal(o.tabs[TAB], undefined);
+  assert.equal(O.isPaused(o, TAB).ok, false);
+  o = take(o, { ...fe, tabId: TAB, kind: "browser" }, 300).owners;
+  assert.equal(o.tabs[TAB].mode, "driving-yours");
+  assert.equal(O.isPaused(o, TAB).ok, false);
+});
+
+test("a Continue from a request file is ignored, whoever sends it", () => {
+  for (const who of [null, fe]) for (const op of ["continue", "unpause"]) assert.equal(trustedAsk({ op, id: TAB, key: TAB, at: 100, terminal: "t21" }, who), null);
+  assert.equal(applyOp(paused(), { op: "continue", id: TAB, key: TAB, at: 100 }, { tabOf: () => TAB, labelOf: (x) => x, now: 200 }), null);
+});
+
+test("a request file may pause, also with no terminal and no quest; what it carries is cut to size", () => {
+  const t = trustedAsk({ op: "pause", key: SIM, why: "person", at: 5, by: "t1", name: "boss", tried: "x".repeat(500) }, null);
+  assert.deepEqual({ ...t, tried: t.tried.length }, { op: "pause", key: SIM, why: "person", at: 5, tried: 80, fromFile: true });
+  assert.equal(trustedAsk({ op: "used", key: SIM, terminal: "t99" }, null).by, "t99");
+  assert.equal(trustedAsk({ op: "used", key: SIM }, null), null, "a use needs a terminal");
+  assert.equal(trustedAsk({ op: "refused", key: SIM }, null), null);
+});
+
+test("a file that closes a paused panel tab is refused: closing would end the pause", () => {
+  const sim = O.pause(simUsed(fe), { key: SIM, why: "person", at: 60 }, { now: 60 }).owners;
+  assert.equal(O.closesPaused(sim, "simulator"), true);
+  assert.equal(O.closesPaused(paused(), TAB), true);
+  assert.equal(O.closesPaused(paused(), "browser:2"), false);
+  const canvas = O.pause(O.used(emptyOwners(), { ...fe, key: CANVAS }, 1).owners, { key: CANVAS, why: "person", at: 2 }, { now: 2 }).owners;
+  assert.equal(O.closesPaused(canvas, "atelier:3", { "atelier:3": CANVAS }), true);
+});
+
+test("an agent's open --url never navigates a paused tab: not the person's, not its own", () => {
+  const ctx = { tabOf: () => TAB, labelOf: (x) => x, now: 200, isOpen: () => true };
+  const open = { op: "open", id: "browser", url: "https://x.example", fromFile: true, ...fe };
+  const p = openPlan(paused(), open, ctx);
+  assert.equal(p.req, null);
+  assert.match(p.refused, /stepped in/);
+  let own = take(emptyOwners(), { by: "t99", tabId: "browser:2", kind: "browser", own: true }, 1).owners;
+  own = O.pause(own, { key: "browser:2", why: "person", at: 5 }, { now: 5 }).owners;
+  assert.equal(openPlan(own, { ...open, by: "t99", quest: undefined }, ctx).req, null);
+  assert.equal(openPlan(own, { ...open, op: "new", by: "t99", quest: undefined }, ctx).req.op, "new", "a new tab is not the paused one");
+});
+
+test("sweep: a restart keeps the pause: nothing known yet, or an empty terminal list, ends nothing", () => {
+  const o = O.pause(paused(), { ...be, key: OWN, helper: "h1", why: "person", at: 100 }, { now: 100 }).owners;
+  assert.equal(O.sweep(o, { open: new Set([TAB]) }, 200).owners, o);
+  assert.deepEqual(O.ended(["t21"], [], {}, 1e9), { gone: [], missing: {} });
+});
+
+// ---- what ends it ----
+
+test("Continue ends exactly the pause it was pressed for, and wakes only the agents that were refused", () => {
+  let o = O.pause(simUsed(fe, be), { key: SIM, why: "person", at: 60 }, { now: 60 }).owners;
+  o = O.refused(o, { ...be, key: SIM, at: 70 }).owners;
+  for (const at of [59, 61, "60", null]) assert.equal(O.resume(o, { [SIM]: at }, 80).owners, o, `a press for another pause (${at})`);
+  const r = O.resume(o, { [SIM]: 60 }, 80);
+  assert.deepEqual(r.owners.paused, {});
+  assert.equal(r.owners.cleared[SIM], 80);
+  assert.deepEqual(r.wake.map((w) => w.by), ["t23"]);
+  assert.match(r.wake[0].text, /Continue/);
+  assert.match(r.wake[0].text, /again/);
+  assert.deepEqual(r.events.map((e) => e.type), ["continue", "continue"]);
+  assert.deepEqual(O.resume(paused(), { [TAB]: 100 }, 200).wake, [], "nobody was refused: nobody is woken");
+});
+
+test("a report from before Continue, read late, does not pause again; a new click does", () => {
+  const o = O.resume(paused(), { [TAB]: 100 }, 200).owners;
+  assert.equal(O.pause(o, { key: TAB, why: "person", at: 150 }, { now: 210 }).owners, o);
+  assert.ok(O.pause(o, { key: TAB, why: "person", at: 201 }, { now: 210 }).owners.paused[TAB]);
+});
+
+test("refused: an agent the pause did not name is held too; without a pause, or from before it, nothing changes", () => {
+  const o = O.refused(paused(), { by: "t99", key: TAB, at: 150 }).owners;
+  assert.deepEqual(o.paused[TAB].held.map((h) => [h.by, Boolean(h.refused)]), [["t21", false], ["t99", true]]);
+  assert.equal(O.refused(o, { by: "t99", key: TAB, at: 160 }).owners, o);
+  const first = paused();
+  assert.equal(O.refused(first, { ...fe, key: TAB, at: 50 }).owners, first);
+  const none = driven();
+  assert.equal(O.refused(none, { ...fe, key: TAB, at: 50 }).owners, none);
+});
+
+test("Take back clears the pause, also when the agent had already released the tab", () => {
+  const back = takeBack(paused(), TAB, 200).owners;
+  assert.deepEqual(back.paused, {});
+  const released = takeBack(release(paused(), TAB, "t21", 150).owners, TAB, 200).owners;
+  assert.deepEqual(released.paused, {});
+  assert.equal(take(released, { ...fe, tabId: TAB, kind: "browser" }, 300).refused, O.DENY.takenBack);
+});
+
+test("Take back of the Simulator lets go of its driver only: another agent on the device still waits", () => {
+  let o = take(simUsed(fe, be), { ...fe, tabId: "simulator", kind: "simulator" }, 55).owners;
+  o = O.pause(o, { key: SIM, why: "person", at: 60 }, { now: 60 }).owners;
+  assert.equal(o.paused[SIM].drive, true);
+  assert.deepEqual(takeBack(o, "simulator", 70, SIM).owners.paused[SIM].held.map((h) => h.by), ["t23"]);
+});
+
+test("turning drives off for the quest clears the pauses of its drives; an agent's own tab stays paused", () => {
+  const ctx = { tabOf: () => TAB, labelOf: (x) => x, now: 200 };
+  const o = O.pause(paused(), { ...be, key: OWN, why: "person", at: 100 }, { now: 100 }).owners;
+  const off = applyOp(o, { op: "allow", quest: "gate", allow: false }, ctx).owners;
+  assert.deepEqual(Object.keys(off.paused), [OWN]);
+  const released = release(paused(), TAB, "t21", 150).owners;
+  assert.deepEqual(applyOp(released, { op: "allow", quest: "gate", allow: false }, ctx).owners.paused, {});
+  assert.deepEqual(Object.keys(applyOp(o, { op: "allow", quest: "other", allow: false }, ctx).owners.paused), [TAB, OWN]);
+});
+
+test("sweep: a closed tab ends its pause; closing the Simulator or a canvas's tab ends theirs", () => {
+  assert.deepEqual(O.sweep(paused(), { open: new Set() }, 200).owners.paused, {});
+  let o = O.pause(simUsed(fe), { key: SIM, why: "person", at: 60 }, { now: 60 }).owners;
+  o = O.pause(O.used(o, { ...fe, key: CANVAS }, 61).owners, { key: CANVAS, why: "person", at: 62 }, { now: 62 }).owners;
+  const keys = { "atelier:3": CANVAS, "atelier:4": CANVAS };
+  assert.deepEqual(Object.keys(O.sweep(o, { open: new Set(["atelier:3"]), closed: ["simulator"], keys }, 70).owners.paused), [CANVAS]);
+  assert.equal(O.sweep(o, { open: new Set(["simulator", "atelier:4"]), closed: ["atelier:3"], keys }, 70).owners, o, "another tab still shows the canvas");
+  assert.deepEqual(Object.keys(O.sweep(o, { open: new Set(["simulator"]), closed: ["atelier:3"], keys: { "atelier:3": CANVAS } }, 70).owners.paused), [SIM]);
+});
+
+test("sweep: an agent's own tab: gone from the browser's list, or a new browser helper, ends its pause", () => {
+  const o = O.pause(emptyOwners(), { ...be, key: OWN, helper: "h1", why: "person", at: 5 }, { now: 5 }).owners;
+  const open = new Set();
+  assert.equal(O.sweep(o, { open, helper: "h1", agentTabs: [OWN] }, 9).owners, o);
+  assert.deepEqual(O.sweep(o, { open, helper: "h1", agentTabs: [] }, 9).owners.paused, {});
+  assert.deepEqual(O.sweep(o, { open, helper: "h2", agentTabs: [OWN] }, 9).owners.paused, {}, "tab numbers started again: this a1 is another tab");
+});
+
+test("sweep: an ended agent lets go of its pause and its drive; another held agent still waits", () => {
+  const o = O.sweep(paused(), { open: new Set([TAB]), gone: ["t21"] }, 200).owners;
+  assert.deepEqual([o.paused, o.tabs], [{}, {}]);
+  const two = O.pause(simUsed(fe, be), { key: SIM, why: "person", at: 60 }, { now: 60 }).owners;
+  assert.deepEqual(O.sweep(two, { open: new Set(), gone: ["t21"] }, 70).owners.paused[SIM].held.map((h) => h.by), ["t23"]);
+});
+
+test("ended: a finished terminal at once; one that is only missing after 10 s with others listed", () => {
+  const live = { address: "t1", state: "live" };
+  assert.deepEqual(O.ended(["t21"], [live, { address: "t21", state: "finished" }], {}, 5).gone, ["t21"]);
+  const a = O.ended(["t21"], [live], {}, 1000);
+  assert.deepEqual(a, { gone: [], missing: { t21: 1000 } });
+  assert.deepEqual(O.ended(["t21"], [live], a.missing, 10999).gone, []);
+  assert.deepEqual(O.ended(["t21"], [live], a.missing, 11000).gone, ["t21"]);
+  assert.deepEqual(O.ended(["t21"], [live, { address: "t21", state: "live" }], a.missing, 12000), { gone: [], missing: {} });
+});
+
+// ---- the line above the page ----
+
+test("panelLine: paused and stuck on the person's tab, with the agent's name and what it tried", () => {
+  const d = panelLine(paused(), TAB, { now: 200 });
+  assert.deepEqual(d, { mode: "drive", tab: TAB, agent: "fe-dev", provider: "codex", text: "fe-dev is paused", sub: "You stepped in. It waits for you.", paused: { key: TAB, why: "person", at: 100 } });
+  const s = panelLine(paused(driven(), { ...fe, why: "stuck", tried: "3 clicks" }), TAB, { now: 200 });
+  assert.deepEqual([s.text, s.sub, s.paused.why], ["fe-dev is stuck", "3 clicks, nothing changed", "stuck"]);
+});
+
+test("panelLine: paused on the agent's own tab is one quiet line", () => {
+  const agents = [{ tabId: OWN, terminal: "t23", agent: "claude" }];
+  const o = O.pause(emptyOwners(), { by: "t23", key: OWN, why: "person", at: 5 }, { now: 5 }).owners;
+  const d = panelLine(o, OWN, { agents, names: { t23: { name: "be-api", provider: "claude" } }, now: 9 });
+  assert.deepEqual([d.mode, d.text, d.provider], ["own", "be-api is paused. It waits for you.", "claude"]);
+  const s = O.pause(emptyOwners(), { by: "t23", key: OWN, why: "stuck", tried: "3 clicks", at: 5 }, { now: 5 }).owners;
+  assert.equal(panelLine(s, OWN, { agents, now: 9 }).text, "claude is stuck: 3 clicks, nothing changed.");
+});
+
+test("panelLine: two held agents are both named", () => {
+  const o = O.pause(simUsed(fe, be), { key: SIM, why: "person", at: 60 }, { now: 60 }).owners;
+  const keys = { simulator: SIM };
+  assert.equal(panelLine(o, "simulator", { keys, now: 70 }).text, "fe-dev and be-api are paused. They wait for you.");
+  assert.equal(panelLine(o, "simulator", { keys: { simulator: "simulator:UDID-2" }, now: 70 }), null, "the panel shows another device");
+});
+
+test("the line's mode, so its height, is the same before and after a pause, on every kind of tab", () => {
+  const agents = [{ tabId: OWN, terminal: "t23", agent: "claude" }];
+  const cases = [
+    [driven(), TAB, {}, TAB],
+    [take(emptyOwners(), { ...fe, tabId: "browser:2", kind: "browser", own: true }, 1).owners, "browser:2", {}, "browser:2"],
+    [emptyOwners(), OWN, {}, OWN],
+    [simUsed({ by: "t99" }), "simulator", { simulator: SIM }, SIM],
+    [take(simUsed(fe), { ...fe, tabId: "simulator", kind: "simulator" }, 55).owners, "simulator", { simulator: SIM }, SIM],
+    [O.used(emptyOwners(), { ...fe, key: CANVAS }, 50).owners, "atelier:3", { "atelier:3": CANVAS }, CANVAS],
+  ];
+  for (const [o, tab, keys, key] of cases) {
+    const before = panelLine(o, tab, { agents, keys, now: 60 });
+    const p = O.pause(o, { ...(key === OWN ? be : {}), key, why: "person", at: 60 }, { now: 60 }).owners;
+    const after = panelLine(p, tab, { agents, keys, now: 60 });
+    assert.ok(before && after?.paused, tab);
+    assert.equal(after.mode, before.mode, tab);
+  }
+  const released = release(paused(), TAB, "t21", 150).owners;
+  assert.equal(panelLine(released, TAB, { now: 160 }).mode, "drive", "a release during the pause does not move the page");
+});
+
+test("panelLine: marks are off until told; a drive with marks says so", () => {
+  assert.equal(panelLine(driven(), TAB, { now: 5 }).marks, undefined);
+  assert.equal(panelLine(driven(), TAB, { now: 5, marks: { [TAB]: true } }).marks, true);
+});
+
+// ---- the gate and the CLI ----
+
+function home(owners) {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), "panel-pause-"));
+  fs.mkdirSync(path.join(h, "data", "panel"), { recursive: true });
+  if (owners) fs.writeFileSync(G.mirrorPath(h), JSON.stringify(owners));
+  return h;
+}
+const asks = (h) => { try { return fs.readdirSync(path.join(h, "data", "panel", "ask")).sort().map((n) => JSON.parse(fs.readFileSync(path.join(h, "data", "panel", "ask", n), "utf8"))); } catch { return []; } };
+
+test("pauseGate: refuses an agent in no quest too, and files one report so Continue can wake it", () => {
+  const h = home(O.pause(simUsed(fe), { key: SIM, why: "person", at: 60 }, { now: 60 }).owners);
+  for (let i = 0; i < 3; i++) assert.match(G.pauseGate(h, SIM, { terminal: "t99" }).reason, /stepped in/);
+  assert.deepEqual(asks(h).map((a) => [a.op, a.key, a.terminal]), [["refused", SIM, "t99"]]);
+  assert.equal(G.pauseGate(h, SIM, {}).ok, false, "no terminal: refused as well");
+  assert.equal(asks(h).length, 1);
+});
+
+test("pauseGate: a device nobody paused passes, and one use is filed so a click there knows who to hold", () => {
+  const h = home(emptyOwners());
+  assert.equal(G.pauseGate(h, SIM, { terminal: "t98" }).ok, true);
+  assert.equal(G.pauseGate(h, SIM, { terminal: "t98" }).ok, true);
+  assert.deepEqual(asks(h).map((a) => [a.op, a.key, a.terminal]), [["used", SIM, "t98"]]);
+  const listed = home(O.used(emptyOwners(), { by: "t97", key: SIM }, Date.now()).owners);
+  G.pauseGate(listed, SIM, { terminal: "t97" });
+  assert.deepEqual(asks(listed), [], "the map already lists it (a new process per command does not file again)");
+  const tab = home(emptyOwners());
+  G.pauseGate(tab, TAB, { terminal: "t98" });
+  assert.deepEqual(asks(tab), [], "a browser tab's agent is known already");
+  assert.equal(G.pauseGate(home(), SIM, {}).ok, true, "no map: nothing is known to be paused");
+});
+
+test("CLI: open --url is refused while the agent's tab is paused; --new still opens another", () => {
+  const h = home(paused());
+  const r = runCli(["open", "browser", "--url", "http://localhost:3000", "--home", h], { HC_TERMINAL_ID: "t21" });
+  assert.equal(r.code, 1);
+  assert.match(r.err, /stepped in/);
+  assert.equal(runCli(["open", "browser", "--new", "--url", "http://localhost:3000", "--home", h], { HC_TERMINAL_ID: "t21" }).code, 0);
+});
