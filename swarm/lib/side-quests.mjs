@@ -17,6 +17,7 @@ const copy = (saved) => JSON.parse(JSON.stringify(saved)); // it is saved as JSO
 const isText = (x) => typeof x === 'string' && x.trim() !== '';
 const flat = (text) => String(text ?? '').slice(0, 300).replace(/\s+/g, ' ').trim().replace(/\.$/, '');
 const add = (to, ...items) => { for (const x of items) if (!to.includes(x)) to.push(x); };
+const lines = (items) => items.map((l) => `- ${l}`).join('\n');
 const inWords = (items) => (items.length > 1 ? `${items.slice(0, -1).join(', ')} and ${items.at(-1)}` : items.join(''));
 
 // ---- Files: a place is a repo and a path inside it, since agents work in different worktrees of the same repo ----
@@ -25,13 +26,25 @@ const folds = (platform) => platform === 'darwin' || platform === 'win32';
 const spell = (p, fold) => (fold ? p.normalize('NFC').toLowerCase() : p);
 const rootOf = (repo, fold) => spell(String(repo), fold).replace(/\/+$/, '');
 
-/** Where an `owns` path of the plan is. `repos` are the main folders of the quest's repos, its own first. */
+/**
+ * Where an `owns` path of the plan is. `repos` are the main folders of the quest's repos, its own first. This code asks no
+ * disk, so it does not know links: the caller resolves them in `repos` before it asks, and in each task's `owns` after.
+ */
 function placeOf(owned, { repos, home, platform }) {
-  const roots = repos.map((r) => rootOf(r, folds(platform)));
-  const norm = normPath(owned, { platform, home });
+  const fold = folds(platform);
+  const roots = repos.map((r) => rootOf(r, fold));
+  const norm = spell(normPath(owned, { platform, home }), fold);
   const full = path.posix.isAbsolute(norm) ? norm : path.posix.join(roots[0], norm).replace(/\/+$/, '');
   const repo = roots.filter((r) => full === r || full.startsWith(`${r}/`)).sort((a, b) => b.length - a.length)[0];
   return repo === undefined ? { repo: '', path: full } : { repo, path: full.slice(repo.length + 1) };
+}
+/** Where a file is that git named: `name` as it is written, `path` as it is compared. */
+function placeIn(state, repo, file) {
+  const root = rootOf(repo, state.fold);
+  if (!state.repos.includes(root)) fail(`${repo} is no main folder of this quest. Use ${inWords(state.repos)}, also for work in a worktree.`);
+  const name = path.posix.normalize(String(file));
+  if (/^(\/|\.\.(\/|$)|[a-z]:)/i.test(name)) fail(`${file} has to be a path inside ${repo}, the way git lists it.`);
+  return { repo: root, name, path: spell(name, state.fold) };
 }
 const within = (inner, outer) => inner.repo === outer.repo && (outer.path === '' || inner.path === outer.path || inner.path.startsWith(`${outer.path}/`));
 const overlap = (a, b) => within(a, b) || within(b, a);
@@ -71,13 +84,14 @@ function reaches(next, from, to, seen = new Set()) {
 /**
  * The plan's "## Side quests" section: { kind, journey, quests, tasks, main, problems }; null for a quest without them.
  * `main` are the steps that stay with the orchestrator. `building` are the ids of the building steps (all when left out).
+ * Links are not followed, see placeOf.
  */
 export function readSideQuests(text, { repos, home = '', platform = 'darwin', building = null }) {
-  const lines = listUnder(text, 'side quests');
-  if (!lines || /^none\b/i.test(lines[0]?.text ?? '')) return null;
+  const found = listUnder(text, 'side quests');
+  if (!found || /^none\b/i.test(found[0]?.text ?? '')) return null;
   const problems = [];
-  const plan = { kind: null, journey: null, quests: [], tasks: [], main: [], fold: folds(platform), problems };
-  for (const { depth, text: line } of lines) {
+  const plan = { kind: null, journey: null, quests: [], tasks: [], main: [], fold: folds(platform), repos: repos.map((r) => rootOf(r, folds(platform))), problems };
+  for (const { depth, text: line } of found) {
     const { key, value } = keyOf(line);
     const quest = plan.quests.at(-1);
     if (!depth && key === 'kind') plan.kind = KINDS.get(value.toLowerCase()) ?? null;
@@ -174,9 +188,11 @@ const emptyLane = () => ({ state: 'todo', agent: null, at: null });
 
 /** The state to save when the plan is approved, from readSideQuests' object. */
 export function newSideQuests(plan, { level }) {
+  if (plan.problems.length) fail(`The side quests in the plan are not right yet:\n${lines(plan.problems)}`);
   return {
     kind: plan.kind,
     fold: plan.fold,
+    repos: plan.repos,
     seq: 0,
     quests: plan.quests.map(({ id, name, coordinator, direct, after }) => ({ id, name, coordinator, direct, after, turn: null, once: false, locked: null, reopened: null, stopped: null, delivered: null })),
     tasks: plan.tasks.map((t) => ({
@@ -190,7 +206,36 @@ export function newSideQuests(plan, { level }) {
     ],
   };
 }
-const newCase = (id, quest, text) => ({ id, quest, text, result: null, commit: null, by: null, old: false });
+const newCase = (id, quest, text) => ({ id, quest, text, result: null, commit: null, by: null, why: null, old: false, rounds: 0, stopped: null });
+
+const isObject = (x) => Boolean(x) && typeof x === 'object' && !Array.isArray(x);
+const SHAPE = {
+  quests: { id: isText, name: isText, after: Array.isArray },
+  tasks: { id: isText, quest: isText, owns: Array.isArray, after: Array.isArray, hands: isObject, lanes: isObject, rounds: Number.isFinite },
+  files: { repo: isText, path: isText, quests: Array.isArray, tasks: Array.isArray, by: Array.isArray, commits: Array.isArray },
+  cases: { id: isText, text: isText },
+};
+/** The saved state itself, or an error that names the field: half a file must never look like a finished quest. */
+function whole(state) {
+  const bad = (what) => fail(`The saved side quests are damaged: ${what}. Start nobody and put the file back from a copy.`);
+  if (!isObject(state)) bad('there is no list');
+  if (!['goal', 'tasks'].includes(state.kind)) bad('"kind" is missing');
+  if (!Number.isFinite(state.seq)) bad('"seq" is missing');
+  if (!Array.isArray(state.repos) || !state.repos.length) bad('"repos" is missing or empty');
+  for (const [name, fields] of Object.entries(SHAPE)) {
+    if (!Array.isArray(state[name])) bad(`"${name}" is missing`);
+    if (name !== 'files' && !state[name].length) bad(`"${name}" is empty`);
+    for (const [i, row] of state[name].entries()) {
+      for (const [field, fits] of Object.entries(fields)) if (!fits(row?.[field])) bad(`"${name}[${i}].${field}" is missing`);
+    }
+  }
+  for (const q of state.quests) {
+    for (const name of ['tasks', 'cases']) if (!state[name].some((x) => x.quest === q.id)) bad(`"${name}" has nothing for "${q.name}"`);
+  }
+  if (state.kind === 'goal' && !state.cases.some((c) => c.quest === null)) bad('"cases" has no journey');
+  return state;
+}
+const open = (state) => copy(whole(state));
 
 const questOf = (state, id) => state.quests.find((q) => q.id === id) ?? fail(`There is no side quest "${id}". There are ${inWords(state.quests.map((q) => `${q.id} (${q.name})`))}.`);
 const taskOf = (state, id) => state.tasks.find((t) => t.id === String(id)) ?? fail(`Step ${id} is in no side quest.`);
@@ -203,6 +248,8 @@ const isBusy = (lane) => lane?.state === 'starting' || lane?.state === 'running'
 const busyLane = (t) => LANES.find((l) => isBusy(t.lanes[l]));
 const nextLane = (t) => LANES.find((l) => t.lanes[l] && t.lanes[l].state !== 'done');
 const isFinished = (t) => !nextLane(t);
+/** A file as the lists show it: with its repo when that is not the quest's own. */
+const shown = (state, { repo, path: name }) => (repo === state.repos[0] ? name : `${name} (in ${repo})`);
 const placeOfFile = (state, f) => ({ repo: f.repo, path: spell(f.path, state.fold) });
 /** What a task holds: its paths in the plan, and every file it changed outside them. */
 const usesOf = (state, t) => [...t.owns, ...state.files.filter((f) => f.tasks.includes(t.id)).map((f) => placeOfFile(state, f))];
@@ -214,6 +261,7 @@ const needCommit = (commit) => (isText(commit) ? commit.trim() : fail('It does n
 /** The stopped side quest that keeps `quest` from going on, itself or one it builds on; null when there is none. */
 function stoppedBefore(state, quest) {
   if (quest.stopped) return quest;
+  if (tasksOf(state, quest).every((t) => t.begun !== null)) return null; // what it builds on was there when it began
   for (const id of quest.after) {
     const dep = questOf(state, id);
     const root = dep.stopped || !dep.once ? stoppedBefore(state, dep) : null;
@@ -274,33 +322,41 @@ function inTheWay(state, t, now) {
   return null;
 }
 
-/** Why there is no room for one more agent, or null. */
-function noRoom(state, t, { others = 0, memory = null, quota = null, noQuota = null, planned = 0 }) {
+/** Why there is no room for one more agent, or null. A place that is reserved will use an agent run too. */
+function noRoom(state, t, { others = 0, memory = null, quota = null, noQuota = null }) {
   const atWork = others + state.tasks.filter(busyLane).length;
+  const planned = state.tasks.filter((x) => x.lanes[busyLane(x)]?.state === 'starting').length;
   if (atWork >= MAX_AGENTS && atWork - planned < MAX_AGENTS) return { code: 'ceiling', why: `It waits because the free places go to steps before it: ${MAX_AGENTS} agents at once is the most.` };
   if (atWork >= MAX_AGENTS) return { code: 'ceiling', why: `It waits because ${atWork} agents are at work, and ${MAX_AGENTS} is the most at once.` };
   if (typeof memory?.free === 'number' && memory.free < MIN_FREE_MEMORY) return { code: 'memory', why: `It waits because only ${memory.free}% of the memory is free, and a new agent needs ${MIN_FREE_MEMORY}%.` };
-  const limit = quota?.over?.[0]?.why ?? quota?.wait ?? (typeof quota?.left === 'number' && quota.left <= planned ? (quota.left > 0 ? 'the last agent runs the plan allows go to steps before it' : 'the quota limit in the plan has no agent runs left') : null) ?? noQuota?.(t.id, nextLane(t));
+  const limit = spent(quota) ?? quota?.wait ?? (typeof quota?.left === 'number' && quota.left <= planned ? 'the last agent runs the plan allows go to steps before it' : null) ?? noQuota?.(t.id, nextLane(t));
   return limit ? { code: 'quota', why: `It waits because ${flat(limit)}.` } : null;
 }
+/** Why checkQuota's answer leaves no agent run at all, or null. */
+const spent = (quota) => quota?.over?.[0]?.why ?? (quota?.left <= 0 && quota.left !== null ? 'the quota limit in the plan has no agent runs left' : null);
+
+/** Left out by mistake, a pause would be broken without a word. */
+const needPause = (now) => (now?.pause === undefined ? fail('Say how the quest is paused: `pause` is the saved pause, or null when there is none.') : now);
 
 const whyNot = (state, t, now) => notReady(state, t, now) ?? inTheWay(state, t, now) ?? noRoom(state, t, now);
 
 /**
  * What may start now and why the rest waits: { start: [{ task, lane, quest }], wait: [{ task, quest, code, why, on }] }.
- * `now` is { approved, pause, others, memory: { free }, quota, noQuota }: `others` counts agents at work outside the side
- * quests (not the orchestrator and the coordinators), `quota` is checkQuota's answer, and `noQuota(task, lane)` says why
- * the provider of that agent has nothing left. Memory that is not known stops nobody.
+ * `now` is { pause, approved, others, memory: { free }, quota, noQuota }: `pause` is always given (null when there is
+ * none), `others` counts agents at work outside the side quests (not the orchestrator and the coordinators), `quota` is
+ * checkQuota's answer, and `noQuota(task, lane)` says why the provider of that agent has nothing left. Memory that is not
+ * known stops nobody.
  * When places are scarce the earlier steps are named first, but `claim` gives one to whoever comes: a coordinator that is
  * silent must not hold up the others.
  */
-export function schedule(state, now = {}) {
-  const s = { ...state, quests: copy(state.quests), tasks: copy(state.tasks) };
+export function schedule(state, now) {
+  needPause(now);
+  const s = { ...whole(state), quests: copy(state.quests), tasks: copy(state.tasks) };
   const start = [];
   const wait = [];
   const open = s.tasks.filter((t) => !isFinished(t) && !busyLane(t)).sort((a, b) => (isBefore(s, a, b) ? -1 : 1));
   for (const t of open) {
-    const no = whyNot(s, t, { ...now, planned: start.length });
+    const no = whyNot(s, t, now);
     if (no) { wait.push({ task: t.id, quest: t.quest, ...no }); continue; }
     start.push({ task: t.id, lane: nextLane(t), quest: t.quest });
     reserve(s, t, nextLane(t), { agent: null, at: null });
@@ -324,8 +380,10 @@ function giveBack(s, t, lane) {
 }
 
 /** Reserves a place for an agent before it is started. Do the check and the save under one lock; start the agent after it. */
-export function claim(state, { task, lane, agent, at }, now = {}) {
-  const s = copy(state);
+export function claim(state, { task, lane, agent, at }, now) {
+  needPause(now);
+  if (!Number.isFinite(at)) fail('Say when: `at` is the time now, so that the place of an agent that never starts is given back.');
+  const s = open(state);
   const t = taskOf(s, task);
   const mine = t.lanes[lane];
   if (isBusy(mine) && mine.agent === agent) return state;
@@ -344,18 +402,18 @@ export function claim(state, { task, lane, agent, at }, now = {}) {
 }
 
 /**
- * The agent runs: may it get its brief? { state, go, why }. When Pause or a stop came in while it was being started, its
- * place is free again and the agent, which has done nothing yet, has to be stopped.
+ * The agent runs: may it get its brief? { state, go, why }. When Pause, a stop or the quota limit came in while it was
+ * being started, its place is free again and the agent, which has done nothing yet, has to be stopped.
  */
-export function confirm(state, { task, lane, agent }, now = {}) {
-  const s = copy(state);
+export function confirm(state, { task, lane, agent }, now) {
+  const { approved, pause, quota } = needPause(now);
+  const s = open(state);
   const t = taskOf(s, task);
   if (t.lanes[lane]?.agent === agent && t.lanes[lane].state === 'running') return { state, go: true, why: null };
   if (t.lanes[lane]?.agent !== agent || t.lanes[lane].state !== 'starting') return { state, go: false, why: `No place is reserved for @${agent} in ${label(t)}.` };
-  const { approved, pause } = now;
   const quest = questOf(s, t.quest);
-  const no = approved === false || quest.stopped || pausedBy(pause, quest.id) ? notReady(s, t, { approved, pause }) : null;
-  if (no) { giveBack(s, t, lane); return { state: s, go: false, why: no.why }; }
+  const no = approved === false || quest.stopped || pausedBy(pause, quest.id) ? notReady(s, t, { approved, pause }).why : spent(quota) && `It waits because ${flat(spent(quota))}.`;
+  if (no) { giveBack(s, t, lane); return { state: s, go: false, why: no }; }
   t.lanes[lane].state = 'running';
   t.hands[agent] = lane;
   return { state: s, go: true, why: null };
@@ -363,51 +421,74 @@ export function confirm(state, { task, lane, agent }, now = {}) {
 
 /** The agent could not be started: its place is free again. */
 export function release(state, { task, lane, agent }) {
-  const s = copy(state);
+  const s = open(state);
   const t = taskOf(s, task);
   if (t.lanes[lane]?.state !== 'starting' || t.lanes[lane].agent !== agent) return state;
   giveBack(s, t, lane);
   return s;
 }
 
-/** An agent ended its lane: `pass`, or `fail` from a checker or prover. Also during a pause: finished work is always kept. */
+/**
+ * An agent ended its lane: `pass`, or `fail` from a checker or prover. Also during a pause: finished work is always kept.
+ * A case that failed on this code sends the step back too, however the lane ended.
+ */
 export function endLane(state, { task, lane, agent, result, why = '' }) {
-  const s = copy(state);
+  const s = open(state);
   const t = taskOf(s, task);
   const mine = t.lanes[lane];
   if (mine?.state === 'done' && mine.agent === agent) return state;
   if (mine?.state !== 'running' || mine.agent !== agent) fail(`@${agent} is not at work as the ${lane} of ${label(t)}.`);
   if (result === 'pass') {
     t.lanes[lane] = mine.again ? emptyLane() : { ...mine, state: 'done' };
+    fixFailedCase(s, questOf(s, t.quest));
     return s;
   }
   if (result !== 'fail' || !CHECKS.includes(lane)) fail(`The ${lane} ends with "pass"${CHECKS.includes(lane) ? ' or "fail"' : '. When it cannot go on, stop the side quest with a reason'}.`);
-  for (const l of ['builder', ...CHECKS]) if (t.lanes[l]) t.lanes[l] = emptyLane();
+  sendBack(s, t, why);
+  return s;
+}
+const toBuilder = (t) => { for (const l of ['builder', ...CHECKS]) if (t.lanes[l]) t.lanes[l] = emptyLane(); };
+/** Something failed: the builder and the checks again, and after FIX_ROUNDS of that the side quest stops. */
+function sendBack(s, t, why) {
+  toBuilder(t);
   t.rounds++;
   if (t.rounds > FIX_ROUNDS) questOf(s, t.quest).stopped = { why: `${label(t)} still fails after ${FIX_ROUNDS} fix rounds: ${flat(why) || 'no reason given'}` };
-  return s;
+}
+/** A failed case waits until every step is through its lanes: the steps to come may be what it needs. */
+function fixFailedCase(s, quest, task = null) {
+  const mine = tasksOf(s, quest);
+  const failed = s.cases.find((c) => c.quest === quest.id && c.result === 'fail' && !c.old);
+  if (!failed || quest.stopped || !mine.every(isFinished)) return;
+  const t = task ?? mine.at(-1);
+  openAgain(s, quest, t, caseLack(failed));
+  sendBack(s, t, caseLack(failed));
 }
 
 /**
- * After a restart, or when agents went away: whoever is not in `live` gives the place back, and the work it saved stays.
- * One that is still being started gets `startMs` before that. `at` is the time now.
+ * After a restart, or when agents went away: { state, stop }. Whoever is not in `live` gives the place back, and the work
+ * it saved stays. An agent that is alive but never got its brief gives it back too, and is in `stop`: stop it. `at` is the
+ * time when `live` was read, and nobody is judged in the first `startMs` after their place was reserved.
  */
 export function recover(state, { live, at, startMs }) {
-  const s = copy(state);
-  for (const t of s.tasks) {
+  if (!Array.isArray(live) || !Number.isFinite(at) || !Number.isFinite(startMs)) fail('Say who is alive (`live`), when that was read (`at`) and how long a start may take (`startMs`).');
+  const s = open(state);
+  const stop = [];
+  for (const t of s.tasks.filter(busyLane)) {
     const lane = busyLane(t);
-    if (!lane || live.includes(t.lanes[lane].agent)) continue;
     const { state: was, agent, at: since } = t.lanes[lane];
+    const alive = live.includes(agent);
+    if (at - since <= startMs || (alive && was === 'running')) continue;
+    if (alive) stop.push(agent);
     if (was === 'running') t.lanes[lane] = { ...emptyLane(), lost: agent };
-    else if (at - since > startMs) giveBack(s, t, lane);
+    else giveBack(s, t, lane);
   }
-  return s;
+  return { state: s, stop };
 }
 
 /** The real change is riskier than planned: adds the lanes that are missing and asks for the checks again. Never lowers. */
 export function raiseLevel(state, { task, level }) {
   if (!LEVELS.includes(level)) fail(`"${level}" is no level: use ${LEVELS.join(', ')}.`);
-  const s = copy(state);
+  const s = open(state);
   const t = taskOf(s, task);
   if (LEVELS.indexOf(level) <= LEVELS.indexOf(t.level)) return state;
   const quest = questOf(s, t.quest);
@@ -431,26 +512,28 @@ function checkAgain(t, lane) {
 function openAgain(s, quest, t, why) {
   if (t) t.begun = ++s.seq;
   if (quest.turn !== null) quest.turn = ++s.seq;
-  if (quest.locked) quest.reopened = { why: flat(why) };
+  quest.reopened = { why: flat(why) };
   quest.locked = null;
   quest.delivered = null;
 }
 
 /**
  * Opens a side quest again: what was found by the person, or a check that has to be done once more. `fix` also asks for
- * a builder and gives the step its fix rounds back.
+ * a builder and gives the steps their fix rounds back. It starts with `task`, else with the step that is not finished
+ * (the one that failed), else with the last one.
  */
 export function reopen(state, { quest: id, why, task = null, fix = false }) {
-  const s = copy(state);
+  const s = open(state);
   const quest = questOf(s, id);
   const mine = tasksOf(s, quest);
-  const t = task === null ? mine.findLast(isFinished) : mine.find((x) => x.id === String(task)) ?? fail(`Step ${task} is not in "${quest.name}".`);
-  if (t && isFinished(t)) {
-    for (const lane of fix ? ['builder', ...CHECKS] : CHECKS) if (t.lanes[lane]) t.lanes[lane] = emptyLane();
-    openAgain(s, quest, t, why);
-  } else openAgain(s, quest, null, why);
+  const named = task === null ? null : mine.find((x) => x.id === String(task)) ?? fail(`Step ${task} is not in "${quest.name}".`);
+  const first = named ?? mine.find((x) => !isFinished(x)) ?? mine.at(-1);
+  const t = isFinished(first) ? first : null; // one that is not finished gets its check anyway
+  if (t && fix) toBuilder(t);
+  else if (t) for (const lane of CHECKS) if (t.lanes[lane]) t.lanes[lane] = emptyLane();
+  openAgain(s, quest, t, why);
   if (fix) {
-    for (const x of t ? [t] : mine) x.rounds = 0;
+    for (const x of mine) x.rounds = 0;
     for (const c of s.cases) if (c.quest === quest.id && c.result) c.old = true;
   }
   quest.stopped = null;
@@ -460,8 +543,8 @@ export function reopen(state, { quest: id, why, task = null, fix = false }) {
 /** The side quest cannot go on. Agents at work finish their step; those that build on it wait, the others go on. */
 export function stopSideQuest(state, { quest, why }) {
   if (!isText(why)) fail('Say why it stops: the report shows it.');
-  const s = copy(state);
-  questOf(s, quest).stopped = { why: flat(why) };
+  const s = open(state);
+  Object.assign(questOf(s, quest), { stopped: { why: flat(why) }, locked: null });
   return s;
 }
 
@@ -469,27 +552,31 @@ export function stopSideQuest(state, { quest, why }) {
  * Files changed in a commit, as git says. `repo` is the main folder of the repo, also for work in a worktree. A file
  * belongs to every side quest that has it in its plan or changed it; `quest` gives one to a file nobody has. What was
  * checked or tested before counts as old, and a finished side quest opens again. Telling it twice changes nothing.
+ * `by` is null when nobody knows who made it, as for work an agent left behind.
  * Give only files whose content is new: a merge that brings in checked content under another commit is no change.
  */
-export function recordChange(state, { task = null, quest = null, by, commit, repo, files }) {
-  const s = copy(state);
+export function recordChange(state, { task = null, quest = null, by = null, commit, repo, files }) {
+  const s = open(state);
   const changer = task === null ? null : taskOf(s, task);
   const at = needCommit(commit);
   let news = false;
   for (const file of files) {
-    const place = { repo: rootOf(repo, s.fold), path: spell(path.posix.normalize(file), s.fold) };
-    let row = s.files.find((f) => within(placeOfFile(s, f), place) && within(place, placeOfFile(s, f)));
-    if (!row) s.files.push(row = { repo: place.repo, path: path.posix.normalize(file), quests: [], tasks: [], by: [], commits: [], check: null });
+    const place = placeIn(s, repo, file);
+    let row = rowOf(s, place);
+    if (!row) s.files.push(row = { repo: place.repo, path: place.name, quests: [], tasks: [], by: [], commits: [], check: null });
     const owners = [...s.tasks.filter((t) => t === changer || t.owns.some((o) => within(place, o))).map((t) => t.quest), ...(quest === null ? [] : [questOf(s, quest).id])];
     if (row.commits.includes(at) && owners.every((id) => row.quests.includes(id))) continue;
     news = true;
     add(row.quests, ...owners);
     if (changer) add(row.tasks, changer.id);
-    add(row.by, by);
+    if (isText(by)) add(row.by, by);
     add(row.commits, at);
-    if (row.check?.commit !== at) row.check = null;
-    for (const c of s.cases) if (c.result && c.commit !== at && (c.quest === null || row.quests.includes(c.quest))) c.old = true;
-    for (const q of row.quests.map((id) => questOf(s, id)).filter((x) => x.locked && !row.check)) {
+    const stands = (result) => result.commit === at && result.by !== by;
+    if (row.check && !stands(row.check)) row.check = null;
+    // The journey is about what is finished: the first work of a side quest reaches it when that one finishes.
+    const inJourney = !row.quests.length || row.quests.some((id) => questOf(s, id).once);
+    for (const c of s.cases) if (c.result && !stands(c) && (c.quest === null ? inJourney : row.quests.includes(c.quest))) c.old = true;
+    for (const q of row.quests.map((id) => questOf(s, id)).filter((x) => x.locked && missing(s, x.id).length)) {
       const mine = tasksOf(s, q);
       const t = mine.findLast((x) => x.owns.some((o) => within(place, o)) || row.tasks.includes(x.id)) ?? mine.at(-1);
       for (const lane of CHECKS) if (t.lanes[lane]) checkAgain(t, lane);
@@ -498,123 +585,194 @@ export function recordChange(state, { task = null, quest = null, by, commit, rep
   }
   return news ? s : state;
 }
+const rowOf = (state, place) => state.files.find((f) => f.repo === place.repo && spell(f.path, state.fold) === place.path);
 
 /** Throws when a result for `commit` says nothing about `rows` any more. `behind` are the files changed since, null when git cannot tell. */
 function mustBeCurrent(state, rows, commit, behind) {
   if (behind === null || behind === undefined) fail(`git cannot compare ${commit} with the newest commit, so nobody knows whether it still counts. Test the newest one.`);
   const since = new Set(behind.map((f) => spell(path.posix.normalize(f), state.fold)));
-  const old = rows.find((f) => f.commits.at(-1) !== commit && since.has(spell(f.path, state.fold)));
+  const old = rows.find((f) => since.has(spell(f.path, state.fold)));
   if (old) fail(`${commit} is older code: ${old.path} changed since. Test the newest commit.`);
 }
-function mustBeSomebodyElse(rows, by) {
+function mustBeSomebodyElse(rows, by, tasks = []) {
   if (!isText(by)) fail('It does not say who checked.');
   const own = rows.find((f) => f.by.includes(by));
   if (own) fail(`@${by} changed ${own.path}: somebody else has to check it.`);
+  const built = tasks.find((t) => t.hands[by] === 'builder');
+  if (built) fail(`@${by} built ${label(built)}: somebody else has to test it.`);
 }
 
 /** Somebody read these files at this commit and found nothing left to fix. */
 export function recordCheck(state, { by, commit, repo, files, behind }) {
-  const s = copy(state);
+  const s = open(state);
   const at = needCommit(commit);
-  const rows = files.map((file) => {
-    const place = { repo: rootOf(repo, s.fold), path: spell(path.posix.normalize(file), s.fold) };
-    return s.files.find((f) => f.repo === place.repo && placeOfFile(s, f).path === place.path) ?? fail(`${file} is not on the list of changed files.`);
-  });
+  const rows = files.map((file) => rowOf(s, placeIn(s, repo, file)) ?? fail(`${file} is not on the list of changed files.`));
   mustBeSomebodyElse(rows, by);
   mustBeCurrent(s, rows, at, behind);
   for (const row of rows) row.check = { by, commit: at };
   return s;
 }
 
-/** The result of one case: `pass` or `fail`, by somebody who built none of it. */
-export function recordCase(state, { id, result, commit, by, behind }) {
-  const s = copy(state);
+/**
+ * The result of one case: `pass` or `fail`, by somebody who built none of it. `why` says what does not work, and `task`
+ * which step has to fix it. A failed case opens its side quest for a fix. A failed journey opens the one that began last,
+ * at most FIX_ROUNDS times. When that is used up, or a side quest stopped and no step is named, the journey itself is
+ * recorded as stopped: the report may go out, and says what does not work.
+ */
+export function recordCase(state, { id, result, commit, by, behind, why = '', task = null }) {
+  const s = open(state);
   const c = s.cases.find((x) => x.id === id) ?? fail(`There is no case "${id}".`);
   if (result !== 'pass' && result !== 'fail') fail('A case ends with "pass" or "fail".');
   const at = needCommit(commit);
-  const rows = c.quest === null ? s.files : filesOf(s, questOf(s, c.quest));
-  mustBeSomebodyElse(rows, by);
+  const quest = c.quest === null ? null : questOf(s, c.quest);
+  const t = task === null ? null : taskOf(s, task);
+  if (t && quest && t.quest !== quest.id) fail(`${label(t)} is not in "${quest.name}".`);
+  if (t && !quest && !questOf(s, t.quest).locked) fail(`"${questOf(s, t.quest).name}" is not finished, so ${label(t)} is open already. Leave \`task\` out.`);
+  const rows = quest ? filesOf(s, quest) : s.files;
+  mustBeSomebodyElse(rows, by, quest ? tasksOf(s, quest) : s.tasks);
   mustBeCurrent(s, rows, at, behind);
-  Object.assign(c, { result, commit: at, by, old: false });
+  Object.assign(c, { result, commit: at, by, why: result === 'fail' ? flat(why) || 'no reason given' : null, old: false, stopped: null });
+  if (quest) fixFailedCase(s, quest, t);
+  else if (result === 'fail') fixJourney(s, c, t);
   return s;
+}
+function fixJourney(s, c, task) {
+  const gone = s.quests.find((q) => stoppedBefore(s, q) && !q.locked);
+  const last = s.quests.filter((q) => q.locked).sort((a, b) => a.turn - b.turn).at(-1);
+  const t = task ?? (gone || !last ? null : tasksOf(s, last).at(-1));
+  if (!t || c.rounds >= FIX_ROUNDS) {
+    c.stopped = { why: `${caseLack(c)}${gone ? `. "${gone.name}" stopped` : ''}${c.rounds ? `. ${c.rounds} fix rounds did not help` : ''}` };
+    return;
+  }
+  c.rounds++;
+  openAgain(s, questOf(s, t.quest), t, caseLack(c));
+  toBuilder(t);
 }
 
 /** A case found on the way. Cases are never taken off the list. */
 export function addCase(state, { quest: id, text }) {
   if (!isText(text)) fail('Say what has to work.');
-  const s = copy(state);
+  const s = open(state);
   const quest = questOf(s, id);
   s.cases.push(newCase(`${id}.${s.cases.filter((c) => c.quest === id).length + 1}`, id, flat(text)));
   return quest.locked ? reopen(s, { quest: id, why: `a new case: ${flat(text)}` }) : s;
 }
 
+const caseName = (c) => `the ${c.quest === null ? 'journey' : 'case'} "${flat(c.text)}"`;
 function caseLack(c) {
-  const name = c.quest === null ? `the journey "${flat(c.text)}"` : `the case "${flat(c.text)}"`;
+  const name = caseName(c);
   if (!c.result) return `${name} has not been tested`;
   if (c.old) return `${name} was tested on older code (${c.commit})`;
-  return c.result === 'fail' ? `${name} failed at ${c.commit}` : null;
+  return c.result === 'fail' && !c.stopped ? `${name} failed at ${c.commit}: ${c.why}` : null;
 }
 
 /** Everything a side quest still lacks before it is finished, one line each; empty when it may be locked. */
 export function missing(state, id) {
-  const quest = questOf(state, id);
+  const quest = questOf(whole(state), id);
   return [
     ...tasksOf(state, quest).filter((t) => !isFinished(t)).map((t) => `${label(t)} still needs its ${inWords(LANES.filter((l) => t.lanes[l] && t.lanes[l].state !== 'done'))}`),
-    ...filesOf(state, quest).filter((f) => !f.check).map((f) => `${f.path} has not been checked since it last changed`),
+    ...filesOf(state, quest).filter((f) => !f.check).map((f) => `${shown(state, f)} has not been checked since it last changed`),
     ...state.cases.filter((c) => c.quest === id).map(caseLack).filter(Boolean),
   ];
 }
 
-/** Finishes a side quest. Throws with everything that is missing. The most important journey has to be tested again. */
-export function lock(state, { quest: id, commit }) {
-  const s = copy(state);
+/** Every commit that something was checked or tested at. For each, git has to say which files changed since. */
+export function commitsToCompare(state) {
+  return [...new Set([...whole(state).files.map((f) => f.check?.commit), ...state.cases.map((c) => c.commit)].filter(Boolean))];
+}
+
+/**
+ * What git knows and the lists do not, for one side quest, or for everything when `id` is null; one line each, with what to
+ * do. `changed` is the real change, one entry for each repo: { repo, files, since }. `files` are the files changed from the
+ * first commit to the one that is finished, and `since` has, for each of commitsToCompare that this repo knows, the files
+ * changed from there to the same end: { <commit>: [file] }.
+ */
+function notOnLists(state, changed, id = null) {
+  if (!Array.isArray(changed)) return ['the changed files are not known: git has to list them from the first commit to the last'];
+  const lacks = [];
+  const repos = changed.map(({ repo, files, since = {} }) => ({
+    root: placeIn(state, repo, '.').repo,
+    files: files.map((file) => placeIn(state, repo, file)),
+    since: new Map(Object.entries(since).map(([commit, later]) => [commit, later.map((file) => placeIn(state, repo, file).path)])),
+  }));
+  const isMine = (questIds) => (id === null ? questIds.some((q) => questOf(state, q).locked) : questIds.includes(id));
+  for (const { files } of repos) {
+    for (const place of files.filter((f) => !rowOf(state, f))) {
+      const planned = state.tasks.filter((t) => t.owns.some((o) => within(place, o))).map((t) => t.quest);
+      if (id === null || !planned.length || planned.includes(id)) lacks.push(`${shown(state, { ...place, path: place.name })} changed, and no side quest has it on its list: record the change with its commit`);
+    }
+  }
+  for (const f of state.files.filter((x) => x.check)) {
+    const repo = repos.find((x) => x.root === f.repo);
+    const inResult = repo?.files.some((x) => x.path === spell(f.path, state.fold));
+    if (!isMine(f.quests) && !(id === null && inResult)) continue;
+    const later = repo?.since.get(f.check.commit);
+    if (!later) lacks.push(`git cannot compare ${f.check.commit} with the newest commit: check ${shown(state, f)} again there`);
+    else if (later.includes(spell(f.path, state.fold))) lacks.push(`${shown(state, f)} changed after it was checked at ${f.check.commit}: record that change, and if it is recorded check the file again`);
+  }
+  for (const c of state.cases.filter((x) => x.result && !x.old && (x.quest === null ? id === null : isMine([x.quest])))) {
+    const known = repos.filter((x) => x.since.has(c.commit));
+    const later = known.flatMap(({ root, since }) => since.get(c.commit).filter((p) => c.quest === null || rowOf(state, { repo: root, path: p })?.quests.includes(c.quest)));
+    if (!known.length || later.length) lacks.push(`${caseName(c)} was tested at ${c.commit}, and ${later[0] ? `${later[0]} changed since` : 'git cannot compare that with the newest commit'}: test it again`);
+  }
+  return lacks;
+}
+
+/** Finishes a side quest. Throws with everything that is missing, also what only git knows: `changed`, see notOnLists. */
+export function lock(state, { quest: id, commit, changed }) {
+  const s = open(state);
   const quest = questOf(s, id);
   if (quest.locked) return state;
   if (quest.stopped) fail(`"${quest.name}" stopped: ${flat(quest.stopped.why)}. Open it again first.`);
-  const lacks = missing(s, id);
-  if (lacks.length) fail(`"${quest.name}" is not finished:\n${lacks.map((l) => `- ${l}`).join('\n')}`);
+  const lacks = [...missing(s, id), ...notOnLists(s, changed, id)];
+  if (lacks.length) fail(`"${quest.name}" is not finished:\n${lines(lacks)}`);
   Object.assign(quest, { locked: { commit: needCommit(commit) }, once: true, reopened: null });
-  for (const c of s.cases) if (c.quest === null && c.result) c.old = true;
+  for (const c of s.cases) if (c.quest === null && c.result) c.old = true; // the journey is tested after each one
   return s;
 }
 
-/** The person got the proof and report of a finished separate task, in this board post. */
-export function deliver(state, { quest: id, post }) {
-  const s = copy(state);
+/** The person got the proof and report of a finished separate task, in this board post. `changed`: see notOnLists. */
+export function deliver(state, { quest: id, post, changed }) {
+  const s = open(state);
   const quest = questOf(s, id);
   if (!quest.locked) fail(`"${quest.name}" is not finished, so there is nothing to deliver.`);
+  const lacks = notOnLists(s, changed, id);
+  if (lacks.length) fail(`"${quest.name}" is not as it was when it was finished:\n${lines(lacks)}`);
   quest.delivered = { post };
   return s;
 }
 const undelivered = (state) => (state.kind === 'tasks' ? state.quests.filter((q) => q.locked && !q.delivered) : []);
 
 /**
- * Whether the quest may end: { ok, missing, stopped }. `changed` is the real change, first commit to last, as git says:
- * [{ repo, files }], or null when it is not known. Each file in it has to be on the list and checked, whoever made it.
+ * Whether the quest may end: { ok, missing, stopped }. `stopped` is what the report lists under "Needs you": side quests,
+ * and the journey (id "journey") when it does not work. `changed`: see notOnLists.
  */
 export function mayFinish(state, { changed }) {
   const lacks = [];
   const stopped = [];
-  for (const q of state.quests.filter((x) => !x.locked)) {
-    const root = stoppedBefore(state, q);
+  for (const q of whole(state).quests) {
+    const root = q.locked ? null : stoppedBefore(state, q);
     if (root) stopped.push({ id: q.id, name: q.name, why: root === q ? q.stopped.why : `it waits for "${root.name}", which stopped` });
-    else {
-      const own = missing(state, q.id);
-      lacks.push(...(own.length ? own : ['it is ready and has not been finished yet']).map((l) => `"${q.name}": ${l}`));
-    }
+    const own = root ? [] : missing(state, q.id);
+    if (!root && !q.locked && !own.length) own.push('it is ready and has not been finished yet');
+    lacks.push(...own.map((l) => `"${q.name}": ${l}`));
   }
   lacks.push(...undelivered(state).map((q) => `"${q.name}" is finished, and the person has not got its report`));
   for (const t of state.tasks.filter(busyLane)) lacks.push(`@${t.lanes[busyLane(t)].agent} is still at work on ${label(t)}`);
-  lacks.push(...state.files.filter((f) => !f.quests.length).map((f) => `${f.path} belongs to no side quest: give it to one`));
-  if (!changed) lacks.push('the changed files are not known: git has to list them from the first commit to the last');
+  lacks.push(...state.files.filter((f) => !f.quests.length).map((f) => `${shown(state, f)} belongs to no side quest: give it to one`));
+  lacks.push(...notOnLists(state, changed));
   for (const { repo, files } of list(changed)) {
     for (const file of files) {
-      const row = state.files.find((f) => f.repo === rootOf(repo, state.fold) && spell(f.path, state.fold) === spell(path.posix.normalize(file), state.fold));
-      if (!row) lacks.push(`${file} changed, and no side quest has it on its list`);
-      else if (!row.check && row.quests.length) lacks.push(`${file} has not been checked since it last changed`);
+      const row = rowOf(state, placeIn(state, repo, file));
+      if (row?.quests.length && !row.check && row.quests.every((id) => stopped.some((x) => x.id === id))) lacks.push(`${shown(state, row)} has not been checked since it last changed, and its side quest stopped: take that work out, or let somebody who did not build it check it`);
     }
   }
-  if (state.quests.some((q) => q.locked)) lacks.push(...state.cases.filter((c) => c.quest === null).map(caseLack).filter(Boolean));
+  if (state.quests.some((q) => q.locked)) {
+    for (const c of state.cases.filter((x) => x.quest === null)) {
+      if (caseLack(c)) lacks.push(caseLack(c));
+      else if (c.stopped) stopped.push({ id: c.id, name: c.text, why: c.stopped.why });
+    }
+  }
   return { ok: !lacks.length, missing: [...new Set(lacks)], stopped };
 }
 
@@ -626,40 +784,44 @@ const noPause = () => ({ you: null, quota: null, sideQuests: {}, passed: [], run
 
 /** Who paused this side quest, itself or with the whole quest: "you", "quota" or null. Without an id: the whole quest. */
 export function pausedBy(pause, id = null) {
+  if (pause && !isObject(pause.sideQuests)) fail('The saved pause is damaged: "sideQuests" is missing. Start nobody and put the file back from a copy.');
   if (pause?.quota) return 'quota';
   return pause?.you || (id !== null && pause?.sideQuests[id]) ? 'you' : null;
 }
+const savedPause = (saved) => { pausedBy(saved); return saved ? copy(saved) : noPause(); };
 const onlyThePerson = (by) => { if (by !== 'you') fail('Only the person pauses and resumes.'); };
 
 /** The person pauses the whole quest, or one side quest. `by` is the caller's own fact, never what an agent says. */
 export function pause(saved, { by, sideQuest = null, at }) {
   onlyThePerson(by);
-  const p = saved ? copy(saved) : noPause();
+  const p = savedPause(saved);
   if (sideQuest === null) p.you ??= { at };
   else p.sideQuests[sideQuest] ??= { at };
   return p;
 }
 
 /**
- * The person resumes what they see. `seen` is what their screen said, "you" or "quota": a quota pause that came in the
- * same moment stays, and shows itself next. After a quota pause what is left of that window is theirs to spend.
+ * The person resumes what they see. For the whole quest `seen` is what their screen said, "you" or "quota": a quota
+ * pause that came in the same moment stays, and shows itself next. After a quota pause what is left of that window is theirs to spend.
  */
-export function resume(saved, { by, sideQuest = null, seen = 'you' }) {
+export function resume(saved, { by, sideQuest = null, seen }) {
   onlyThePerson(by);
-  const p = saved ? copy(saved) : noPause();
+  const p = savedPause(saved);
   if (sideQuest !== null) { delete p.sideQuests[sideQuest]; return p; }
+  if (seen !== 'you' && seen !== 'quota') fail('Say which pause was on the screen: `seen` is "you" or "quota".');
   p.you = null;
   if (seen === 'quota' && p.quota) {
-    p.passed = [...p.passed.filter((x) => !p.quota.over.some((o) => o.key === x.key)), ...p.quota.over];
+    p.passed = [...list(p.passed).filter((x) => !p.quota.over.some((o) => o.key === x.key)), ...p.quota.over];
     if (p.quota.over.some((o) => o.key === 'runs')) p.runsFrom = p.quota.runs;
     p.quota = null;
   }
   return p;
 }
 
-/** The quest pauses itself at its quota limit. `over` is checkQuota's, `runs` the agent runs so far. */
+/** The quest pauses itself at its quota limit. `over` is checkQuota's (empty changes nothing), `runs` the agent runs so far. */
 export function quotaPause(saved, { over, runs, at }) {
-  const p = saved ? copy(saved) : noPause();
+  if (!over.length) return saved;
+  const p = savedPause(saved);
   const back = over.map((o) => o.until);
   p.quota ??= { at, why: over.map((o) => o.why).join('; '), until: back.every(Number.isFinite) ? Math.max(...back) : null, runs, over: over.map(({ key, until }) => ({ key, until })) };
   return p;
@@ -668,17 +830,13 @@ export function quotaPause(saved, { over, runs, at }) {
 /** Everybody the side quests know: { name, quest, busy } and the coordinators. */
 export function agentsOf(state) {
   const all = new Map();
-  for (const t of state.tasks) {
-    for (const lane of Object.values(t.lanes).filter((l) => l.agent)) {
-      const busy = lane.state === 'running';
-      if (busy || !all.has(lane.agent)) all.set(lane.agent, { name: lane.agent, quest: t.quest, busy });
-    }
+  const know = (name, quest, busy) => { if (busy || !all.has(name)) all.set(name, { name, quest, busy }); };
+  for (const t of whole(state).tasks) {
+    for (const lane of Object.values(t.lanes).filter((l) => l.agent)) know(lane.agent, t.quest, lane.state === 'running');
+    for (const name of Object.keys(t.hands)) know(name, t.quest, false); // also one whose lane was emptied for a fix
   }
   return [...all.values(), ...state.quests.filter((q) => q.coordinator).map((q) => ({ name: q.coordinator, quest: q.id, busy: false, coordinator: true }))];
 }
-
-/** Who is still finishing a step under this pause. `agents` is agentsOf's list, or the same made from the members. */
-export const finishing = (agents, saved) => agents.filter((a) => a.busy && pausedBy(saved, a.quest ?? null)).map((a) => a.name);
 
 /**
  * Whether a post waits instead of waking `to`. The post itself is always saved, so Resume wakes everyone who has unread
@@ -696,17 +854,17 @@ export function holdsWake(saved, agents, { to, fromPerson = false }) {
 
 /** The plan's "## Quota limit": { leave, runs, problems }, null without it. `leave` is a percentage, `runs` a number of agent runs. */
 export function readQuotaLimit(text) {
-  const lines = listUnder(text, 'quota limit');
-  if (!lines) return null;
+  const found = listUnder(text, 'quota limit');
+  if (!found) return null;
   const limit = { leave: null, runs: null, problems: [] };
-  for (const { text: line } of lines) {
+  for (const { text: line } of found) {
     const leave = /^leave\s*:\s*(\d{1,2})\s*%/i.exec(line)?.[1];
     const runs = /^agent runs\s*:\s*(\d{1,4})\b/i.exec(line)?.[1];
     if (Number(leave) > 0) limit.leave = Number(leave);
     else if (Number(runs) > 0) limit.runs = Number(runs);
     else limit.problems.push(`"${flat(line).slice(0, 80)}" in "## Quota limit" is not readable: write "- leave: 30%" (1 to 99), "- agent runs: 40", or both`);
   }
-  if (!lines.length) limit.problems.push('"## Quota limit" is empty: write "- leave: 30%" or "- agent runs: 40"');
+  if (!found.length) limit.problems.push('"## Quota limit" is empty: write "- leave: 30%" or "- agent runs: 40"');
   return limit;
 }
 
@@ -750,6 +908,8 @@ export function checkQuota(limit, { providers = {}, runs = 0, at, pause: saved =
 
 // ---- The next step, for a coordinator that knows nothing ----
 
+const recheck = (when, lacks) => ({ do: 'recheck', text: `${when}, and this is still missing. Record what is not recorded, and let somebody who built none of it check or test the rest. What fails opens a fix by itself:\n${lines(lacks)}` });
+
 /** What a side quest itself needs next. */
 function ownStep(state, quest, now) {
   const at = (step) => ({ quest: quest.id, ...step });
@@ -771,8 +931,8 @@ function ownStep(state, quest, now) {
   if (running.length) return at({ do: 'wait', text: `Wait for ${inWords(running)}.` });
   const waiting = plan.wait.find((x) => x.quest === quest.id);
   if (waiting) return at({ do: 'wait', task: waiting.task, on: waiting.on ?? null, text: `${label(taskOf(state, waiting.task))}: ${waiting.why}` });
-  const lacks = missing(state, quest.id);
-  if (lacks.length) return at({ do: 'recheck', text: `Every step has been through its lanes, and this is still missing. Record it, or open the last step for a new check:\n${lacks.map((l) => `- ${l}`).join('\n')}` });
+  const lacks = [...missing(state, quest.id), ...notOnLists(state, now.changed, quest.id)];
+  if (lacks.length) return at(recheck('Every step has been through its lanes', lacks));
   return at({ do: 'lock', text: `Nothing is missing in "${quest.name}": finish it.` });
 }
 
@@ -798,23 +958,35 @@ function sideStep(state, quest, now) {
 /**
  * The next step from the saved lists alone: { do, text, quest?, task?, lane? }. `who` is a side quest's id for its
  * coordinator, null for the orchestrator. `quest` in the answer can be another side quest: see sideStep. `now` is
- * schedule's, plus `live`: the names of the agents that are awake or resting.
+ * schedule's, plus `live`: the names of the agents that are awake or resting, and `changed`: see notOnLists. "final" is
+ * only the answer when mayFinish says yes.
  */
 export function nextStep(state, { who = null, ...now }) {
-  if (who !== null) return sideStep(state, questOf(state, who), now);
+  needPause(now);
+  if (who !== null) return sideStep(state, questOf(whole(state), who), now);
+  whole(state);
   if (now.approved === false) return { do: 'wait', text: 'Wait: the person has not approved the plan yet.' };
   if (pausedBy(now.pause)) return { do: 'rest', text: 'The whole quest is paused. Start nobody; only the person resumes.' };
   const coordinator = coordinatorStep(state, now);
   if (coordinator) return coordinator;
-  const journey = state.quests.some((q) => q.locked) && state.cases.filter((c) => c.quest === null).map(caseLack).find(Boolean);
+  const going = goingOn(state);
+  // One that opened again is being changed: the journey is tested when it is finished once more.
+  const journey = state.quests.some((q) => q.locked) && !going.some((q) => q.once) && state.cases.filter((c) => c.quest === null).map(caseLack).find(Boolean);
   if (journey) return { do: 'journey', text: `Test it on everything merged so far: ${journey}.` };
   const [ready] = undelivered(state);
-  if (ready) return { do: 'deliver', quest: ready.id, text: `"${ready.name}" is finished: give the person its proof and report now. They accept it by itself, whatever the others do.` };
+  if (ready) {
+    const lacks = notOnLists(state, now.changed, ready.id);
+    if (lacks.length) return { ...recheck(`"${ready.name}" was finished`, lacks), quest: ready.id };
+    return { do: 'deliver', quest: ready.id, text: `"${ready.name}" is finished: give the person its proof and report now. They accept it by itself, whatever the others do.` };
+  }
   const direct = directStep(state, now);
   if (direct) return direct;
-  const open = goingOn(state);
-  if (open.length) return { do: 'wait', text: `Nothing for you now. Not finished yet: ${inWords(open.map((q) => `"${q.name}"`))}.` };
-  return { do: 'final', text: 'Every side quest is finished or stopped. Have a fresh tester check the finish line on the final commit, then report.' };
+  if (going.length) return { do: 'wait', text: `Nothing for you now. Not finished yet: ${inWords(going.map((q) => `"${q.name}"`))}.` };
+  const working = state.tasks.filter(busyLane).map((t) => `@${t.lanes[busyLane(t)].agent}`);
+  if (working.length) return { do: 'wait', text: `Wait for ${inWords(working)}: they finish what they began.` };
+  const end = mayFinish(state, { changed: now.changed });
+  if (!end.ok) return recheck('Every side quest is finished or stopped', end.missing);
+  return { do: 'final', text: `Every side quest is finished or stopped. Have a fresh tester check the finish line on the final commit, then report.${end.stopped.length ? ` Under "Needs you":\n${lines(end.stopped.map((x) => `"${flat(x.name)}": ${flat(x.why)}`))}` : ''}` };
 }
 
 // ---- What the Hall shows ----
@@ -822,10 +994,12 @@ export function nextStep(state, { who = null, ...now }) {
 /**
  * The object swarm/mod/side-view.js reads: { paused?, sideQuests: [{ id, name, state, working?, needs?, waitsFor?,
  * reason?, steps?, paused? }] }. What is not known is left out. `live` are the names of the agents whose terminal is
- * alive, `needs` those who wait for the person, and `alsoBusy` agents at work outside the side quests.
+ * alive, `needs` those who wait for the person, and `alsoBusy` agents at work outside the side quests. The rest is
+ * schedule's `now`: with it, `reason` also says why nobody works in a side quest that is not finished.
  * A task without a house has no tab.
  */
-export function hallView(state, { pause: saved = null, live = null, needs = [], alsoBusy = [] } = {}) {
+export function hallView(state, { pause: saved = null, live = null, needs = [], alsoBusy = [], ...now } = {}) {
+  const plan = state ? schedule(state, { ...now, pause: null }) : null; // a pause has its own words
   const agents = state ? agentsOf(state) : [];
   const busy = agents.filter((a) => a.busy && live?.includes(a.name));
   const shownPause = (by, names, until) => ({ by, ...(live ? { finishing: names } : {}), ...(Number.isFinite(until) ? { until } : {}) });
@@ -837,10 +1011,10 @@ export function hallView(state, { pause: saved = null, live = null, needs = [], 
       const working = busy.filter((a) => a.quest === q.id).map((a) => a.name);
       const asking = needs.filter((name) => agents.some((a) => a.name === name && a.quest === q.id));
       const open = mine.filter((t) => !isFinished(t));
-      const idle = !mine.some(busyLane);
-      const blocks = open.map((t) => notReady(state, t, {}) ?? inTheWay(state, t, {}));
-      const waitsFor = idle && open.length && blocks.every((b) => b?.on) ? blocks[0].on : null;
-      const now = q.locked ? 'done' : q.stopped ? 'stopped' : asking.length ? 'needs' : waitsFor || q.turn === null ? 'waiting' : 'working';
+      const waits = mine.some(busyLane) || plan.start.some((x) => x.quest === q.id) ? [] : plan.wait.filter((x) => x.quest === q.id);
+      const waitsFor = waits.length && waits.every((x) => x.on) ? waits[0].on : null;
+      const now = q.locked ? 'done' : q.stopped ? 'stopped' : asking.length ? 'needs' : waits.length || q.turn === null ? 'waiting' : 'working';
+      const reason = { stopped: q.stopped?.why, waiting: waits[0]?.why, working: open.length ? null : missing(state, q.id)[0] }[now];
       return {
         id: q.id,
         name: q.name,
@@ -848,7 +1022,7 @@ export function hallView(state, { pause: saved = null, live = null, needs = [], 
         ...(live ? { working: working.length } : {}),
         ...(asking.length ? { needs: asking } : {}),
         ...(now === 'waiting' && waitsFor ? { waitsFor } : {}),
-        ...(now === 'stopped' ? { reason: q.stopped.why } : {}),
+        ...(reason ? { reason } : {}),
         ...(mine.length ? { steps: { done: mine.length - open.length, total: mine.length } } : {}),
         ...(saved?.sideQuests[q.id] ? { paused: shownPause('you', working) } : {}),
       };

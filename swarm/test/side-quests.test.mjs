@@ -33,9 +33,20 @@ function begin(steps = STEPS, quests = TWO, opts = {}) {
   assert.deepEqual(plan.problems, []);
   return sq.newSideQuests(plan, { level: opts.level ?? 'Quick' });
 }
+/** What git says when nothing was changed behind the lists: every listed file, and nothing newer than any result. */
+const git = (s, changed = [REPO, API].map((repo) => ({ repo, files: s.files.filter((f) => f.repo === repo).map((f) => f.path) }))) =>
+  changed?.map((c) => ({ since: Object.fromEntries(sq.commitsToCompare(s).map((commit) => [commit, []])), ...c })) ?? null;
+// The caller always says how the quest is paused and what git knows; here that is "not" and "nothing new" unless a test says it.
+const claim = (s, who, now) => sq.claim(s, who, { pause: null, ...now });
+const confirm = (s, who, now) => sq.confirm(s, who, { pause: null, ...now });
+const schedule = (s, now) => sq.schedule(s, { pause: null, ...now });
+const nextStep = (s, now) => sq.nextStep(s, { pause: null, changed: git(s), ...now });
+const lock = (s, what) => sq.lock(s, { changed: git(s), ...what });
+const deliver = (s, what) => sq.deliver(s, { changed: git(s), ...what });
+const mayFinish = (s, { changed }) => sq.mayFinish(s, { changed: git(s, changed) });
 const go = (state, task, lane, agent, now = {}) => {
-  const claimed = sq.claim(state, { task, lane, agent, at: 1 }, now);
-  const r = sq.confirm(claimed, { task, lane, agent }, now);
+  const claimed = claim(state, { task, lane, agent, at: 1 }, now);
+  const r = confirm(claimed, { task, lane, agent }, now);
   assert.equal(r.go, true, r.why);
   return r.state;
 };
@@ -53,10 +64,10 @@ function finishQuest(state, id, commit = `lock-${id}`) {
   let s = state;
   for (const t of s.tasks.filter((x) => x.quest === id)) s = finishStep(s, t.id);
   for (const c of s.cases.filter((x) => x.quest === id)) s = sq.recordCase(s, { id: c.id, result: 'pass', commit, by: 'tester', behind: [] });
-  return sq.lock(s, { quest: id, commit });
+  return lock(s, { quest: id, commit });
 }
-const whyOf = (state, task, now = {}) => sq.schedule(state, now).wait.find((w) => w.task === task)?.why ?? null;
-const startsOf = (state, now = {}) => sq.schedule(state, now).start.map((s) => `${s.task}:${s.lane}`);
+const whyOf = (state, task, now = {}) => schedule(state, now).wait.find((w) => w.task === task)?.why ?? null;
+const startsOf = (state, now = {}) => schedule(state, now).start.map((s) => `${s.task}:${s.lane}`);
 
 test('pure: the module reads no clock, files, process or random numbers', () => {
   const source = fs.readFileSync(new URL('../lib/side-quests.mjs', import.meta.url), 'utf8');
@@ -163,12 +174,12 @@ test('lanes: four for Standard and Strict, builder and checker for Quick, and an
 
 test('lanes: they run in order, each by its own agent', () => {
   let s = begin(undefined, undefined, { level: 'Standard' });
-  assert.throws(() => sq.claim(s, { task: '1', lane: 'builder', agent: 'a', at: 1 }), /researcher comes first/);
+  assert.throws(() => claim(s, { task: '1', lane: 'builder', agent: 'a', at: 1 }), /researcher comes first/);
   s = end(go(s, '1', 'researcher', 'a'), '1', 'researcher', 'a');
-  assert.throws(() => sq.claim(s, { task: '1', lane: 'builder', agent: 'a', at: 1 }), /@a .*researcher.*own agent/);
+  assert.throws(() => claim(s, { task: '1', lane: 'builder', agent: 'a', at: 1 }), /@a .*researcher.*own agent/);
   s = go(s, '1', 'builder', 'b');
-  assert.throws(() => sq.claim(s, { task: '3', lane: 'researcher', agent: 'b', at: 1 }), /@b is still at work on step 1/);
-  assert.throws(() => sq.claim(s, { task: '1', lane: 'builder', agent: 'c', at: 1 }), /@b/);
+  assert.throws(() => claim(s, { task: '3', lane: 'researcher', agent: 'b', at: 1 }), /@b is still at work on step 1/);
+  assert.throws(() => claim(s, { task: '1', lane: 'builder', agent: 'c', at: 1 }), /@b/);
 });
 
 test('lanes: a higher level adds the missing ones and asks for a new check; a lower one changes nothing', () => {
@@ -206,17 +217,17 @@ test('lanes: after two fix rounds the side quest stops with the reason', () => {
 
 test('lists: nothing finishes with a file or a case missing', () => {
   let s = begin();
-  assert.throws(() => sq.lock(s, { quest: 's1', commit: 'c' }), /step 1/);
+  assert.throws(() => lock(s, { quest: 's1', commit: 'c' }), /step 1/);
   s = finishStep(finishStep(s, '1'), '2');
-  assert.throws(() => sq.lock(s, { quest: 's1', commit: 'c' }), /case "it works" has not been tested/);
+  assert.throws(() => lock(s, { quest: 's1', commit: 'c' }), /case "it works" has not been tested/);
   const id = s.cases.find((c) => c.quest === 's1').id;
-  s = sq.recordCase(s, { id, result: 'fail', commit: 'c', by: 'tester', behind: [] });
-  assert.throws(() => sq.lock(s, { quest: 's1', commit: 'c' }), /"it works" failed/);
+  const failed = sq.recordCase(s, { id, result: 'fail', commit: 'c', by: 'tester', behind: [] });
+  assert.throws(() => lock(failed, { quest: 's1', commit: 'c' }), /"it works" failed/);
   s = sq.recordCase(s, { id, result: 'pass', commit: 'c', by: 'tester', behind: [] });
   const more = sq.recordChange(s, { task: '2', by: 'b2', commit: 'late', repo: REPO, files: ['src/p2/new.js'] });
-  assert.throws(() => sq.lock(more, { quest: 's1', commit: 'c' }), /src\/p2\/new\.js has not been checked/);
-  assert.throws(() => sq.lock(more, { quest: 's1', commit: 'c' }), /"it works" was tested on older code/);
-  assert.equal(sq.lock(s, { quest: 's1', commit: 'c' }).quests[0].locked.commit, 'c');
+  assert.throws(() => lock(more, { quest: 's1', commit: 'c' }), /src\/p2\/new\.js has not been checked/);
+  assert.throws(() => lock(more, { quest: 's1', commit: 'c' }), /"it works" was tested on older code/);
+  assert.equal(lock(s, { quest: 's1', commit: 'c' }).quests[0].locked.commit, 'c');
 });
 
 test('lists: a check is by somebody else and for the code as it is now', () => {
@@ -256,22 +267,22 @@ test('lists: a later change to a file opens the finished side quest it belongs t
 test('lists: the quest ends only when the real change is on the list and checked', () => {
   let s = finishQuest(finishQuest(begin(), 's1'), 's2');
   const changed = [{ repo: REPO, files: ['src/p1/a.js', 'src/p2/a.js', 'src/p3/a.js', 'src/p4/a.js'] }];
-  assert.match(sq.mayFinish(s, { changed }).missing.join('\n'), /journey/);
+  assert.match(mayFinish(s, { changed }).missing.join('\n'), /journey/);
   s = sq.recordCase(s, { id: 'journey', result: 'pass', commit: 'z', by: 'tester', behind: [] });
-  assert.deepEqual(sq.mayFinish(s, { changed }), { ok: true, missing: [], stopped: [] });
-  assert.match(sq.mayFinish(s, { changed: null }).missing.join('\n'), /changed files/);
-  assert.match(sq.mayFinish(s, { changed: [{ repo: REPO, files: ['README.md'] }] }).missing.join('\n'), /README\.md.*no side quest/);
-  assert.match(sq.mayFinish(s, { changed: [{ repo: API, files: ['src/p1/a.js'] }] }).missing.join('\n'), /src\/p1\/a\.js/, 'the same name in another repo is another file');
+  assert.deepEqual(mayFinish(s, { changed }), { ok: true, missing: [], stopped: [] });
+  assert.match(mayFinish(s, { changed: null }).missing.join('\n'), /changed files/);
+  assert.match(mayFinish(s, { changed: [{ repo: REPO, files: ['README.md'] }] }).missing.join('\n'), /README\.md.*no side quest/);
+  assert.match(mayFinish(s, { changed: [{ repo: API, files: ['src/p1/a.js'] }] }).missing.join('\n'), /src\/p1\/a\.js/, 'the same name in another repo is another file');
   const orphan = sq.recordChange(s, { by: 'merger', commit: 'm', repo: REPO, files: ['README.md'] });
-  assert.match(sq.mayFinish(orphan, { changed }).missing.join('\n'), /README\.md/);
+  assert.match(mayFinish(orphan, { changed }).missing.join('\n'), /README\.md/);
 });
 
 test('lists: every finished side quest asks for the journey again', () => {
   let s = finishQuest(begin(), 's1');
-  assert.equal(sq.nextStep(s, { who: null }).do, 'journey');
+  assert.equal(nextStep(s, { who: null }).do, 'journey');
   s = sq.recordCase(s, { id: 'journey', result: 'pass', commit: 'c', by: 'tester', behind: [] });
-  assert.notEqual(sq.nextStep(s, { who: null }).do, 'journey');
-  assert.equal(sq.nextStep(finishQuest(s, 's2'), { who: null }).do, 'journey');
+  assert.notEqual(nextStep(s, { who: null }).do, 'journey');
+  assert.equal(nextStep(finishQuest(s, 's2'), { who: null }).do, 'journey');
 });
 
 test('lists: a case found on the way joins the list, also in a finished side quest', () => {
@@ -285,14 +296,14 @@ test('lists: a case found on the way joins the list, also in a finished side que
 test('lists: work that a stopped side quest left in the result still has to be checked', () => {
   let s = sq.recordChange(go(begin(), '1', 'builder', 'b1'), { task: '1', by: 'b1', commit: 'c', repo: REPO, files: ['src/p1/a.js'] });
   s = sq.stopSideQuest(end(s, '1', 'builder', 'b1'), { quest: 's1', why: 'x' });
-  assert.match(sq.mayFinish(s, { changed: [{ repo: REPO, files: ['src/p1/a.js'] }] }).missing.join('\n'), /src\/p1\/a\.js has not been checked/);
-  assert.doesNotMatch(sq.mayFinish(s, { changed: [] }).missing.join('\n'), /a\.js/, 'work that was not merged is not in the result');
+  assert.match(mayFinish(s, { changed: [{ repo: REPO, files: ['src/p1/a.js'] }] }).missing.join('\n'), /src\/p1\/a\.js has not been checked/);
+  assert.doesNotMatch(mayFinish(s, { changed: [] }).missing.join('\n'), /a\.js/, 'work that was not merged is not in the result');
 });
 
 test('lists: finishing a side quest makes the journey old, also when it was tested just before', () => {
   let s = finishStep(finishStep(finishQuest(begin(), 's1'), '3'), '4');
   for (const id of ['s2.1', 'journey']) s = sq.recordCase(s, { id, result: 'pass', commit: 'c4', by: 'tester', behind: [] });
-  assert.match(sq.nextStep(sq.lock(s, { quest: 's2', commit: 'c4' }), { who: null }).text, /older code/);
+  assert.match(nextStep(lock(s, { quest: 's2', commit: 'c4' }), { who: null }).text, /older code/);
 });
 
 test('lists: on macOS another spelling of a path is the same file', () => {
@@ -324,7 +335,7 @@ test('schedule: tasks that share files take turns, and an older one that waits i
   // A builder that also changed a file outside its own paths holds that one too.
   s = sq.recordChange(go(s, '3', 'builder', 'b3'), { task: '3', by: 'b3', commit: 'c', repo: REPO, files: ['src/a/x.js'] });
   assert.match(whyOf(s, '1'), /same files as step 3 \(part 3\)/);
-  assert.throws(() => sq.claim(s, { task: '1', lane: 'builder', agent: 'b1', at: 1 }), /same files/);
+  assert.throws(() => claim(s, { task: '1', lane: 'builder', agent: 'b1', at: 1 }), /same files/);
 });
 
 test('schedule: within a side quest a file outside the plan makes two started steps take turns', () => {
@@ -361,7 +372,7 @@ test('schedule: a younger step does not pass an older one that waits for files, 
   assert.match(whyOf(end(passed, '1', 'builder', 'b1'), '2'), /same files as step [13]/);
   const alone = go(beginLoose(SHARED, THREE), '3', 'builder', 'b3', { noQuota: (task) => (task === '3' ? null : 'x') });
   assert.match(whyOf(alone, '2'), /same files as step (1|3)/);
-  assert.throws(() => sq.claim(alone, { task: '2', lane: 'builder', agent: 'b2', at: 1 }, { noQuota: (task) => (task === '1' ? 'x' : null) }), /same files as step 3/);
+  assert.throws(() => claim(alone, { task: '2', lane: 'builder', agent: 'b2', at: 1 }, { noQuota: (task) => (task === '1' ? 'x' : null) }), /same files as step 3/);
 });
 
 test('schedule: a side quest that cannot go on does not hold up one that shares its files', () => {
@@ -379,7 +390,7 @@ test('schedule: two side quests that share a file never run at once, also when o
   let s = begin(steps, [TWO[0], { ...TWO[1], after: 'The house' }]);
   s = finishStep(finishStep(s, '1', 'c1', 'src/s/x.js'), '2');
   s = sq.recordCase(s, { id: s.cases[0].id, result: 'pass', commit: 'c', by: 't', behind: [] });
-  s = go(sq.lock(s, { quest: 's1', commit: 'c' }), '3', 'builder', 'b3');
+  s = go(lock(s, { quest: 's1', commit: 'c' }), '3', 'builder', 'b3');
   s = sq.recordChange(s, { task: '3', by: 'b3', commit: 'c3', repo: REPO, files: ['src/s/x.js'] });
   assert.equal(s.quests[0].locked, null);
   assert.match(whyOf(s, '1'), /"Trust"|step 3/);
@@ -405,8 +416,8 @@ test('schedule: a free place goes to whoever comes for it, so a coordinator that
   const s = begin(steps, quests);
   assert.equal(whyOf(s, '14'), 'It waits because the free places go to steps before it: 12 agents at once is the most.');
   assert.match(whyOf(s, '3', { quota: { left: 2 } }), /last agent runs .* go to steps before it/);
-  assert.equal(sq.claim(s, { task: '14', lane: 'builder', agent: 'b14', at: 1 }).tasks[13].lanes.builder.state, 'starting');
-  assert.throws(() => sq.claim(s, { task: '14', lane: 'builder', agent: 'b14', at: 1 }, { others: 12 }), /12 agents are at work/);
+  assert.equal(claim(s, { task: '14', lane: 'builder', agent: 'b14', at: 1 }).tasks[13].lanes.builder.state, 'starting');
+  assert.throws(() => claim(s, { task: '14', lane: 'builder', agent: 'b14', at: 1 }, { others: 12 }), /12 agents are at work/);
 });
 
 test('schedule: low memory or quota starts nobody, unknown memory does not block', () => {
@@ -429,15 +440,15 @@ test('schedule: when a side quest stops, those that build on it wait and the oth
   assert.deepEqual(startsOf(s), ['3:builder', '4:builder']);
   assert.equal(whyOf(s, '2'), 'It waits for the side quest "A", which stopped: no login.');
   const done = sq.recordCase(finishQuest(s, 's3'), { id: 'journey', result: 'pass', commit: 'z', by: 't', behind: [] });
-  const r = sq.mayFinish(done, { changed: [{ repo: REPO, files: ['src/p3/a.js', 'src/p4/a.js'] }] });
+  const r = mayFinish(done, { changed: [{ repo: REPO, files: ['src/p3/a.js', 'src/p4/a.js'] }] });
   assert.equal(r.ok, true);
   assert.deepEqual(r.stopped.map((x) => x.name), ['A', 'B']);
-  assert.match(sq.mayFinish(done, { changed: [{ repo: REPO, files: ['src/p1/half.js'] }] }).missing.join(), /half\.js/, 'unchecked work of a stopped one is not let in');
+  assert.match(mayFinish(done, { changed: [{ repo: REPO, files: ['src/p1/half.js'] }] }).missing.join(), /half\.js/, 'unchecked work of a stopped one is not let in');
 });
 
 // ---- Pause ----
 
-const YOU = { by: 'you', at: 5 };
+const YOU = { by: 'you', at: 5, seen: 'you' };
 test('pause: only the person pauses and resumes, and pressing twice changes nothing', () => {
   const p = sq.pause(null, YOU);
   assert.deepEqual(sq.pause(p, { ...YOU, at: 9 }), p);
@@ -461,13 +472,13 @@ test('pause: a side quest paused inside a paused quest stays paused when the que
 test('pause: agents finish their step, their result is kept, and nobody new starts until Resume', () => {
   let s = go(begin(), '1', 'builder', 'b1');
   const pause = sq.pause(null, YOU);
-  assert.deepEqual(sq.schedule(s, { pause }).start, []);
+  assert.deepEqual(schedule(s, { pause }).start, []);
   assert.match(whyOf(s, '2', { pause }), /paused/);
-  assert.throws(() => sq.claim(s, { task: '2', lane: 'builder', agent: 'b2', at: 1 }, { pause }), /paused/);
-  assert.deepEqual(sq.finishing(sq.agentsOf(s), pause), ['b1']);
+  assert.throws(() => claim(s, { task: '2', lane: 'builder', agent: 'b2', at: 1 }, { pause }), /paused/);
+  assert.deepEqual(sq.hallView(s, { pause, live: ['b1'] }).paused.finishing, ['b1']);
   s = sq.recordChange(s, { task: '1', by: 'b1', commit: 'c1', repo: REPO, files: ['src/p1/a.js'] });
   s = end(s, '1', 'builder', 'b1');
-  assert.deepEqual(sq.finishing(sq.agentsOf(s), pause), []);
+  assert.deepEqual(sq.hallView(s, { pause, live: ['b1'] }).paused.finishing, []);
   assert.deepEqual(startsOf(s, { pause }), []);
   assert.equal(startsOf(s, { pause: sq.resume(pause, YOU) })[0], '1:checker', 'it goes on from the same place');
 });
@@ -479,8 +490,8 @@ test('pause: one side quest rests while the other works', () => {
 
 test('pause: an agent that was being started when Pause came is not woken, and its place is free again', () => {
   const before = begin();
-  const claimed = sq.claim(before, { task: '1', lane: 'builder', agent: 'b1', at: 1 });
-  const r = sq.confirm(claimed, { task: '1', lane: 'builder', agent: 'b1' }, { pause: sq.pause(null, YOU) });
+  const claimed = claim(before, { task: '1', lane: 'builder', agent: 'b1', at: 1 });
+  const r = confirm(claimed, { task: '1', lane: 'builder', agent: 'b1' }, { pause: sq.pause(null, YOU) });
   assert.equal(r.go, false);
   assert.match(r.why, /paused/);
   assert.deepEqual(r.state.tasks, before.tasks);
@@ -505,12 +516,12 @@ test('pause: a post wakes only those who may still work; the person always gets 
 
 test('restart: an agent that is gone gives its step back with what was done, one being started gets time', () => {
   let s = go(finishStep(begin(), '1'), '2', 'builder', 'b2');
-  s = sq.claim(s, { task: '3', lane: 'builder', agent: 'b3', at: 1000 });
+  s = claim(s, { task: '3', lane: 'builder', agent: 'b3', at: 1000 });
   const same = sq.recover(s, { live: ['b2'], at: 1500, startMs: 1000 });
-  assert.deepEqual(same, s);
-  const r = sq.recover(s, { live: [], at: 2001, startMs: 1000 });
+  assert.deepEqual(same, { state: s, stop: [] });
+  const { state: r } = sq.recover(s, { live: [], at: 2002, startMs: 1000 });
   assert.deepEqual(startsOf(r), ['2:builder', '3:builder', '4:builder']);
-  assert.match(sq.nextStep(r, { who: 's1' }).text, /step 2.*@b2/s);
+  assert.match(nextStep(r, { who: 's1' }).text, /step 2.*@b2/s);
   assert.equal(r.files.length, 1);
   assert.deepEqual(startsOf(r, { pause: sq.pause(null, YOU) }), []);
 });
@@ -568,7 +579,7 @@ test('quota: only the person resumes, that window is then theirs to spend, and t
 // ---- A fresh coordinator, and the Hall ----
 
 test('next step: a fresh coordinator gets it from the saved lists alone', () => {
-  const next = (s, opts = {}) => sq.nextStep(json(s), { who: 's1', ...opts });
+  const next = (s, opts = {}) => nextStep(json(s), { who: 's1', ...opts });
   let s = begin();
   assert.deepEqual([next(s).do, next(s).task, next(s).lane], ['start', '1', 'builder']);
   s = go(go(s, '1', 'builder', 'b1'), '2', 'builder', 'b2');
@@ -590,7 +601,7 @@ test('next step: a fresh coordinator gets it from the saved lists alone', () => 
 });
 
 test('next step: the orchestrator orders, replaces a lost coordinator and ends with one final test', () => {
-  const next = (s, opts = {}) => sq.nextStep(json(s), { who: null, ...opts });
+  const next = (s, opts = {}) => nextStep(json(s), { who: null, ...opts });
   const s = begin();
   assert.equal(next(s, { live: ['trust'] }).do, 'coordinator');
   assert.equal(next(s, { live: ['trust'] }).quest, 's1');
@@ -610,11 +621,11 @@ test('orchestrator gone: whoever has finished starts what became ready, and ever
   let agents = 0;
   for (let n = 0; n < 300 && s.quests.some((q) => !q.locked); n++) {
     s = json(s);
-    const awake = s.quests.filter((q) => live.includes(q.coordinator)).map((q) => sq.nextStep(s, { who: q.id, live }));
+    const awake = s.quests.filter((q) => live.includes(q.coordinator)).map((q) => nextStep(s, { who: q.id, live }));
     const step = awake.find((x) => !['wait', 'nothing'].includes(x.do));
     if (step?.do === 'coordinator') { live.push(s.quests.find((q) => q.id === step.quest).coordinator); continue; }
     if (step?.do === 'start') { s = go(s, step.task, step.lane, `w${++agents}`); continue; }
-    if (step?.do === 'lock') { s = sq.lock(s, { quest: step.quest, commit: 'c' }); continue; }
+    if (step?.do === 'lock') { s = lock(s, { quest: step.quest, commit: 'c' }); continue; }
     const t = s.tasks.find((x) => LANES.some((l) => x.lanes[l]?.state === 'running'));
     assert.ok(t, `nobody goes on: ${JSON.stringify(awake)}`);
     const lane = LANES.find((l) => t.lanes[l]?.state === 'running');
@@ -626,7 +637,7 @@ test('orchestrator gone: whoever has finished starts what became ready, and ever
 });
 
 test('orchestrator gone: a coordinator only takes over when it has nothing to do itself', () => {
-  const next = (s, opts = {}) => sq.nextStep(json(s), { who: 's1', live: ['house'], ...opts });
+  const next = (s, opts = {}) => nextStep(json(s), { who: 's1', live: ['house'], ...opts });
   assert.equal(next(begin()).do, 'start', 'its own work comes first');
   const done = finishQuest(begin(), 's1');
   assert.deepEqual([next(done).do, next(done).quest], ['coordinator', 's2']);
@@ -667,6 +678,264 @@ test('hall: a task without a house has no tab, and a list of only such tasks sho
   assert.deepEqual(sq.hallView(list, { live: [] }).sideQuests, []);
 });
 
+// ---- Post 125: a finished side quest is one that works now ----
+
+const both = (opts) => finishQuest(finishQuest(begin(undefined, undefined, opts), 's1'), 's2');
+const testCase = (s, id, result, more = {}) => sq.recordCase(s, { id, result, commit: 'late', by: 'tester', behind: [], ...more });
+/** Both finished and the journey tested: nothing is missing. */
+const complete = () => testCase(both(), 'journey', 'pass');
+const lockedOnes = (s) => s.quests.map((q) => Boolean(q.locked));
+/** The builder and the checker once more; `result` is what the checker says. */
+function fixRound(state, task, n, result = 'pass') {
+  let s = go(state, task, 'builder', `fix${n}`);
+  s = sq.recordChange(s, { task, by: `fix${n}`, commit: `fix${n}`, repo: REPO, files: [`src/p${task}/a.js`] });
+  s = go(end(s, task, 'builder', `fix${n}`), task, 'checker', `look${n}`);
+  if (result === 'pass') s = sq.recordCheck(s, { by: `look${n}`, commit: `fix${n}`, repo: REPO, files: [`src/p${task}/a.js`], behind: [] });
+  return end(s, task, 'checker', `look${n}`, { result, why: 'still wrong' });
+}
+
+test('failed case: it opens a finished side quest for a fix, and the quest may not end', () => {
+  assert.equal(mayFinish(complete(), { changed: undefined }).ok, true);
+  const s = testCase(complete(), 's1.1', 'fail', { why: 'twice on one day counts two' });
+  assert.deepEqual(lockedOnes(s), [false, true]);
+  assert.match(mayFinish(s, { changed: undefined }).missing.join('\n'), /"it works" failed at late: twice on one day/);
+  const step = nextStep(s, { who: 's1' });
+  assert.deepEqual([step.do, step.task, step.lane], ['start', '2', 'builder']);
+  assert.match(step.text, /"it works" failed at late: twice on one day/);
+  const named = testCase(complete(), 's1.1', 'fail', { task: '1' });
+  assert.deepEqual([nextStep(named, { who: 's1' }).task, nextStep(named, { who: 's1' }).lane], ['1', 'builder']);
+  const byHand = complete(); // a list where it stayed finished all the same
+  byHand.cases[0].result = 'fail';
+  assert.equal(mayFinish(byHand, { changed: undefined }).ok, false);
+  assert.throws(() => testCase(complete(), 's1.1', 'fail', { task: '3' }), /step 3 .* is not in "The house"/);
+});
+
+test('failed case: also when the checker ends its lane with "pass", but not before the last step is through', () => {
+  let s = go(end(go(finishStep(begin(), '1'), '2', 'builder', 'b2'), '2', 'builder', 'b2'), '2', 'checker', 'k2');
+  s = end(testCase(s, 's1.1', 'fail', { by: 'k2' }), '2', 'checker', 'k2');
+  assert.deepEqual([nextStep(s, { who: 's1' }).do, nextStep(s, { who: 's1' }).lane], ['start', 'builder']);
+  assert.equal(s.tasks[1].rounds, 1);
+  const early = testCase(finishStep(begin(), '1'), 's1.1', 'fail');
+  assert.deepEqual([nextStep(early, { who: 's1' }).task, early.tasks[0].rounds], ['2', 0], 'the step to come may be what it needs');
+});
+
+test('failed case: two fixes, then the side quest stops with the reason', () => {
+  let s = both();
+  for (let n = 1; n <= 2; n++) s = fixRound(testCase(s, 's1.1', 'fail'), '2', n);
+  assert.equal(s.quests[0].stopped, null);
+  s = testCase(s, 's1.1', 'fail', { why: 'midnight' });
+  assert.match(s.quests[0].stopped.why, /2 fix rounds.*midnight/);
+});
+
+test('outdated case: a check told before its change leaves no finished side quest behind', () => {
+  let s = sq.recordCheck(complete(), { by: 'x', commit: 'c9', repo: REPO, files: ['src/p1/a.js'], behind: [] });
+  s = sq.recordChange(s, { by: 'fixer', commit: 'c9', repo: REPO, files: ['src/p1/a.js'] });
+  assert.deepEqual(lockedOnes(s), [false, true]);
+  assert.equal(mayFinish(s, { changed: undefined }).ok, false);
+});
+
+test('newest content: a check at the last commit on the list is refused when git knows a newer one', () => {
+  const change = (s, commit) => sq.recordChange(s, { task: '1', by: 'b1', commit, repo: REPO, files: ['src/p1/a.js'] });
+  const s = change(change(begin(), 'new'), 'old'); // as git log tells them
+  assert.throws(() => sq.recordCheck(s, { by: 'x', commit: 'old', repo: REPO, files: ['src/p1/a.js'], behind: ['src/p1/a.js'] }), /older code/);
+});
+
+test('newest content: whoever turns out to have made a change did not check or test it', () => {
+  let s = sq.recordCheck(finishStep(begin(), '1'), { by: 'x', commit: 'c1', repo: REPO, files: ['src/p1/a.js'], behind: [] });
+  s = testCase(s, 's1.1', 'pass', { by: 'x', commit: 'c1' });
+  s = sq.recordChange(s, { by: 'x', commit: 'c1', repo: REPO, files: ['src/p2/x.js'] });
+  assert.equal(s.cases[0].old, true);
+  assert.throws(() => testCase(go(begin(), '1', 'builder', 'b1'), 's1.1', 'pass', { by: 'b1' }), /@b1 built step 1/, 'also when nothing was recorded');
+});
+
+test('git: a side quest is not finished or delivered with work that nobody recorded', () => {
+  const quests = [{ name: 'A', steps: '1' }, { name: 'B', coordinator: 'b', steps: '2, 3, 4' }];
+  const s = testCase(finishStep(begin(STEPS, quests, { kind: 'separate tasks', journey: '' }), '1'), 's1.1', 'pass');
+  const says = (files, since = {}) => git(s, [{ repo: REPO, files: ['src/p1/a.js', ...files] }]).map((c) => ({ ...c, since: { ...c.since, ...since } }));
+  const tryLock = (changed) => () => lock(s, { quest: 's1', commit: 'late', changed });
+  assert.throws(tryLock(null), /changed files are not known/);
+  assert.throws(tryLock(says(['src/p1/lost.js'])), /src\/p1\/lost\.js changed, and no side quest has it on its list: record/);
+  assert.throws(tryLock(says(['README.md'])), /README\.md changed/, 'it is in the plan of nobody, and in what is finished here');
+  assert.throws(tryLock(says([], { c1: ['src/p1/a.js'] })), /src\/p1\/a\.js changed after it was checked at c1/);
+  assert.throws(tryLock(says([], { c1: undefined }).map((c) => ({ ...c, since: { late: [] } }))), /git cannot compare c1/);
+  assert.throws(tryLock(says([], { late: ['src/p1/a.js'] })), /the case "it works" was tested at late, and src\/p1\/a\.js changed since/);
+  const done = tryLock(says(['src/p2/theirs.js'], { late: ['src/p2/theirs.js'] }))();
+  assert.ok(done.quests[0].locked, 'the work of another side quest is not its business');
+  assert.equal(nextStep(done, { changed: says(['src/p1/lost.js']) }).do, 'recheck');
+  assert.equal(nextStep(done).do, 'deliver');
+  assert.throws(() => deliver(done, { quest: 's1', post: 1, changed: says(['src/p1/lost.js']) }), /src\/p1\/lost\.js/);
+  assert.throws(() => deliver(done, { quest: 's1', post: 1, changed: null }), /not known/);
+  assert.ok(deliver(done, { quest: 's1', post: 1 }).quests[0].delivered);
+});
+
+test('git: the next step names unrecorded work, and recording it opens what it belongs to', () => {
+  const s = complete();
+  const changed = git(s).map((c) => (c.repo === REPO ? { ...c, files: [...c.files, 'src/p1/lost.js'] } : c));
+  const step = nextStep(s, { changed });
+  assert.deepEqual([step.do, /src\/p1\/lost\.js/.test(step.text)], ['recheck', true]);
+  const told = sq.recordChange(s, { commit: 'x', repo: REPO, files: ['src/p1/lost.js'] });
+  assert.deepEqual([lockedOnes(told), told.files.at(-1).by], [[false, true], []], 'nobody knows who made it');
+});
+
+test('journey: when it fails and nothing stopped, it opens a fix, at most twice, and is then reported as stopped', () => {
+  let s = testCase(both(), 'journey', 'fail', { why: 'the streak is empty' });
+  assert.deepEqual(lockedOnes(s), [true, false], 'the one that began last');
+  assert.match(nextStep(s, { who: 's2' }).text, /Start a builder for step 4.*the streak is empty/s);
+  assert.equal(s.tasks[3].rounds, 0, 'these rounds are the journey\'s own');
+  assert.notEqual(nextStep(s).do, 'journey', 'not while it is being fixed');
+  assert.deepEqual(lockedOnes(testCase(both(), 'journey', 'fail', { task: '1' })), [false, true]);
+  assert.throws(() => testCase(finishQuest(begin(), 's1'), 'journey', 'fail', { task: '3' }), /"Trust" is not finished/);
+  for (let n = 1; n <= 2; n++) {
+    s = lock(testCase(fixRound(s, '4', n), 's2.1', 'pass'), { quest: 's2', commit: 'late' });
+    assert.equal(nextStep(s).do, 'journey');
+    s = testCase(s, 'journey', 'fail', { why: 'the streak is empty' });
+  }
+  assert.deepEqual(lockedOnes(s), [true, true]);
+  const r = mayFinish(s, { changed: undefined });
+  assert.deepEqual([r.ok, r.stopped.map((x) => x.id)], [true, ['journey']]);
+  assert.match(r.stopped[0].why, /the streak is empty.*2 fix rounds did not help/);
+  assert.match(nextStep(s).text, /Needs you.*the streak is empty/s);
+  assert.deepEqual(mayFinish(testCase(s, 'journey', 'pass'), { changed: undefined }).stopped, []);
+});
+
+test('journey: when a side quest stopped and it cannot pass, the report goes out and says what does not work', () => {
+  let s = sq.stopSideQuest(finishQuest(begin(), 's2'), { quest: 's1', why: 'the API it needs does not exist' });
+  assert.equal(nextStep(s).do, 'journey');
+  s = testCase(s, 'journey', 'fail', { why: 'nobody can sign in' });
+  assert.deepEqual(lockedOnes(s), [false, true], 'what is finished stays finished');
+  const r = mayFinish(s, { changed: undefined });
+  assert.equal(r.ok, true);
+  assert.match(r.stopped.find((x) => x.id === 'journey').why, /nobody can sign in.*"The house" stopped/);
+  assert.equal(nextStep(s).do, 'final');
+  assert.match(nextStep(s).text, /the API it needs does not exist[\s\S]*nobody can sign in/);
+  const fix = testCase(sq.stopSideQuest(finishQuest(begin(), 's2'), { quest: 's1', why: 'x' }), 'journey', 'fail', { task: '4' });
+  assert.deepEqual(lockedOnes(fix), [false, false], 'a tester who sees that a finished step is wrong can still name it');
+});
+
+test('restart: an agent that lives but never got its brief gives its place back and is named, so it can be stopped', () => {
+  const s = claim(begin(), { task: '1', lane: 'builder', agent: 'ghost', at: 1000 });
+  const later = (live, at) => sq.recover(s, { live, at, startMs: 60000 });
+  assert.deepEqual(later(['ghost'], 61000), { state: s, stop: [] });
+  assert.deepEqual([startsOf(later(['ghost'], 61001).state)[0], later(['ghost'], 61001).stop], ['1:builder', ['ghost']]);
+  assert.deepEqual(later([], 61001).stop, []);
+  assert.equal(confirm(later(['ghost'], 61001).state, { task: '1', lane: 'builder', agent: 'ghost' }).go, false);
+  const running = confirm(s, { task: '1', lane: 'builder', agent: 'ghost' }).state;
+  assert.deepEqual(sq.recover(running, { live: [], at: 1500, startMs: 60000 }).state, running, 'the list of who is alive was read before it had started');
+});
+
+test('quota: the last agent run is given once, also when two were reserved before either had started', () => {
+  const quota = (runs) => sq.checkQuota({ leave: null, runs: 1 }, { runs, at: 1 });
+  const one = { task: '1', lane: 'builder', agent: 'g1' };
+  const two = { task: '2', lane: 'builder', agent: 'g2' };
+  const first = claim(begin(), { ...one, at: 1 }, { quota: quota(0) });
+  assert.throws(() => claim(first, { ...two, at: 1 }, { quota: quota(0) }), /last agent run/);
+  const reserved = claim(first, { ...two, at: 1 });
+  const went = confirm(reserved, one, { quota: quota(0) });
+  assert.equal(went.go, true);
+  const r = confirm(went.state, two, { quota: quota(1) });
+  assert.deepEqual([r.go, r.state.tasks[1].lanes.builder.state], [false, 'todo']);
+  assert.match(r.why, /1 agent runs/);
+});
+
+test('pause: a post does not wake a builder whose check just failed', () => {
+  const s = sq.endLane(go(end(go(begin(), '1', 'builder', 'b1'), '1', 'builder', 'b1'), '1', 'checker', 'k1'), { task: '1', lane: 'checker', agent: 'k1', result: 'fail' });
+  assert.equal(sq.holdsWake(sq.pause(null, { ...YOU, sideQuest: 's1' }), sq.agentsOf(s), { to: 'b1' }), true);
+});
+
+test('reopen: a fix starts with the step that failed, and gives the fix rounds back', () => {
+  let s = finishStep(begin(), '1');
+  for (let n = 1; n <= 3; n++) s = fixRound(s, '2', n, 'fail');
+  assert.ok(s.quests[0].stopped);
+  s = sq.reopen(s, { quest: 's1', why: 'try the other library', fix: true });
+  assert.deepEqual([nextStep(s, { who: 's1' }).task, nextStep(s, { who: 's1' }).lane, s.tasks[1].rounds], ['2', 'builder', 0]);
+  assert.match(nextStep(s, { who: 's1' }).text, /try the other library/);
+  assert.equal(s.tasks[0].lanes.builder.state, 'done');
+  assert.equal(fixRound(s, '2', 4, 'fail').quests[0].stopped, null);
+});
+
+test('stopped: unchecked work in the result has two honest ways out, and both end', () => {
+  let s = finishQuest(begin(), 's2');
+  s = end(sq.recordChange(go(s, '1', 'builder', 'b1'), { task: '1', by: 'b1', commit: 'half', repo: REPO, files: ['src/p1/half.js'] }), '1', 'builder', 'b1');
+  s = testCase(sq.stopSideQuest(s, { quest: 's1', why: 'no login' }), 'journey', 'pass');
+  const step = nextStep(s);
+  assert.equal(step.do, 'recheck');
+  assert.match(step.text, /src\/p1\/half\.js has not been checked.*its side quest stopped: take that work out, or let somebody who did not build it check it/);
+  assert.equal(nextStep(s, { changed: git(s, [{ repo: REPO, files: ['src/p3/a.js', 'src/p4/a.js'] }]) }).do, 'final');
+  const checked = sq.recordCheck(s, { by: 'fresh', commit: 'half', repo: REPO, files: ['src/p1/half.js'], behind: [] });
+  assert.equal(nextStep(checked).do, 'final');
+  const working = sq.stopSideQuest(go(testCase(finishQuest(begin(), 's2'), 'journey', 'pass'), '1', 'builder', 'b1'), { quest: 's1', why: 'x' });
+  assert.match(nextStep(working).text, /Wait for @b1/);
+});
+
+test('stopped: a finished side quest that is stopped is not finished any more', () => {
+  const s = sq.stopSideQuest(complete(), { quest: 's1', why: 'the person took it back' });
+  assert.deepEqual([lockedOnes(s), mayFinish(s, { changed: undefined }).stopped.map((x) => x.id)], [[false, true], ['s1']]);
+});
+
+test('files: two spellings of é are one file on macOS', () => {
+  const s = beginLoose([{ id: 1, owns: 'caf\u00e9.js' }, { id: 2, owns: 'cafe\u0301.js' }, { id: 3 }, { id: 4 }]);
+  assert.match(whyOf(s, '2'), /same files as step 1/);
+});
+
+test('wrong use: what is left out or cannot be right is refused in words', () => {
+  const s = begin();
+  const who = { task: '1', lane: 'builder', agent: 'a', at: 1 };
+  for (const call of [() => sq.schedule(s), () => sq.schedule(s, {}), () => sq.claim(s, who), () => sq.confirm(s, who, {}), () => sq.nextStep(s, { who: 's1' })]) assert.throws(call, /Say how the quest is paused/);
+  assert.throws(() => claim(s, { ...who, at: undefined }), /Say when/);
+  for (const gone of ['live', 'at', 'startMs']) assert.throws(() => sq.recover(s, { live: [], at: 1, startMs: 1, [gone]: undefined }), /Say who is alive/);
+  assert.equal(sq.quotaPause(null, { over: [], runs: 0, at: 1 }), null);
+  assert.throws(() => sq.resume(sq.pause(null, YOU), { by: 'you' }), /`seen`/);
+  assert.throws(() => sq.newSideQuests(read(planText(STEPS, sideText([TWO[0]]))), { level: 'Quick' }), /not right yet[\s\S]*2 to 5/);
+  const change = (repo, file) => () => sq.recordChange(complete(), { by: 'z', commit: 'c9', repo, files: [file] });
+  assert.throws(change('/w/worktrees/house', 'src/p1/a.js'), /no main folder of this quest.*\/w\/app/);
+  for (const file of [`${REPO}/src/p1/a.js`, '../x.js']) assert.throws(change(REPO, file), /has to be a path inside/);
+  assert.deepEqual(lockedOnes(change(`${REPO}/`, './src/p1/A.js')()), [false, true]);
+});
+
+test('damaged lists: the error names what is missing, and an empty list is never finished', () => {
+  const s = complete();
+  const say = (broken) => { try { mayFinish(broken, { changed: [] }); } catch (e) { return e.message; } return 'no error'; };
+  for (const name of ['kind', 'seq', 'repos', 'quests', 'tasks', 'files', 'cases']) {
+    const { [name]: gone, ...rest } = s;
+    for (const call of [() => sq.schedule(rest, { pause: null }), () => sq.nextStep(rest, { pause: null }), () => sq.claim(rest, { task: '1', lane: 'builder', agent: 'a', at: 1 }, { pause: null }), () => sq.mayFinish(rest, { changed: [] }), () => sq.hallView(rest)]) {
+      assert.throws(call, new RegExp(`damaged: "${name}"`), `${name}: ${gone && 'missing'}`);
+    }
+  }
+  for (const name of ['quests', 'tasks', 'cases']) assert.match(say({ ...s, [name]: [] }), new RegExp(`"${name}" is empty`));
+  assert.match(say({ ...s, tasks: [{ ...s.tasks[0], lanes: undefined }] }), /"tasks\[0\]\.lanes" is missing/);
+  assert.match(say({ ...s, tasks: s.tasks.slice(2) }), /"tasks" has nothing for "The house"/);
+  assert.match(say({ ...s, cases: s.cases.slice(0, 2) }), /no journey/);
+  assert.match(say(null), /damaged/);
+  assert.throws(() => sq.pausedBy({ you: null }, 's1'), /saved pause is damaged: "sideQuests"/);
+});
+
+test('release: an agent that could not be started leaves nothing behind, and a late or wrong one changes nothing', () => {
+  const s = begin();
+  const who = { task: '1', lane: 'builder', agent: 'a' };
+  const claimed = claim(s, { ...who, at: 1 });
+  const back = sq.release(claimed, who);
+  assert.deepEqual([back.tasks, back.quests], [s.tasks, s.quests], 'also the turn of its side quest');
+  assert.equal(sq.release(claimed, { ...who, agent: 'other' }), claimed);
+  const running = confirm(claimed, who).state;
+  assert.equal(sq.release(running, who), running);
+});
+
+test('lanes: a "done" that is told twice changes nothing', () => {
+  const s = end(go(begin(), '1', 'builder', 'b1'), '1', 'builder', 'b1');
+  assert.equal(end(s, '1', 'builder', 'b1'), s);
+});
+
+test('hall: when nobody can work in a side quest it says why', () => {
+  const of = (s, more) => { const { state, reason } = sq.hallView(s, { live: [], ...more }).sideQuests[0]; return [state, reason]; };
+  const low = { memory: { free: 5 } };
+  assert.deepEqual(of(begin(), low), ['waiting', 'It waits because only 5% of the memory is free, and a new agent needs 25%.']);
+  assert.deepEqual(of(begin()), ['waiting', undefined], 'it can start');
+  const begun = end(go(begin(), '1', 'builder', 'b1'), '1', 'builder', 'b1');
+  assert.deepEqual(of(begun, low), ['waiting', 'It waits because only 5% of the memory is free, and a new agent needs 25%.']);
+  assert.deepEqual(of(begun), ['working', undefined]);
+  assert.deepEqual(of(finishStep(finishStep(begin(), '1'), '2')), ['working', 'the case "it works" has not been tested']);
+});
+
 // ---- Whole quests, with stand-in agents ----
 
 /** mulberry32: the same seed gives the same quest. */
@@ -678,7 +947,24 @@ function randomFrom(seed) {
 const inside = (a, b) => a.repo === b.repo && (a.path === '' || b.path === '' || a.path === b.path || a.path.startsWith(`${b.path}/`) || b.path.startsWith(`${a.path}/`));
 const share = (a, b) => a.owns.some((x) => b.owns.some((y) => inside(x, y)));
 const busy = (t) => LANES.filter((l) => ['starting', 'running'].includes(t.lanes[l]?.state));
-const isDone = (state, id) => Boolean(state.quests.find((q) => q.id === id).locked);
+
+/** A git that knows every commit, also those nobody recorded. `at` counts commits; the newest is `c<at>`. */
+function fakeGit() {
+  const last = new Map(); // repo + path -> { repo, path, at, by } of its newest content
+  const taken = new Set(); // files whose work was taken out of the result again
+  const g = {
+    at: 0,
+    head: () => `c${g.at}`,
+    commit(files, by) { g.at++; for (const { repo, path } of files) { last.set(`${repo}:${path}`, { repo, path, at: g.at, by }); taken.delete(`${repo}:${path}`); } return g.head(); },
+    takeOut(file) { g.at++; const key = `${file.repo}:${file.path}`; last.set(key, { ...file, at: g.at, by: null }); taken.add(key); },
+    since: (commit, repo) => [...last.values()].filter((f) => f.repo === repo && f.at > Number(commit.slice(1))).map((f) => f.path),
+    behind: (commit) => [...last.values()].filter((f) => f.at > Number(commit.slice(1))).map((f) => f.path),
+    result: () => [...last].filter(([key]) => !taken.has(key)).map(([, f]) => f),
+    find: (path) => [...last.values()].find((f) => f.path === path),
+    changed: (s) => [REPO, API].map((repo) => ({ repo, files: g.result().filter((f) => f.repo === repo).map((f) => f.path), since: Object.fromEntries(sq.commitsToCompare(s).map((c) => [c, g.since(c, repo)])) })),
+  };
+  return g;
+}
 
 function randomPlan(r) {
   const places = ['src/a/', 'src/a/deep/', 'src/b/', 'lib/', `${API}/src/`, `${API}/src/x.js`, 'docs/', 'src/a/deep/f.js'];
@@ -716,18 +1002,23 @@ function readRandom(r) {
   }
 }
 
-/** Runs one quest with agents that start, work, fail, crash and are paused, and checks the rules after every event. */
+/**
+ * Runs one quest and checks the rules after every event. First with agents that start, work, fail, crash, forget to record
+ * and are paused. Then the trouble ends, and fresh coordinators do only what nextStep says: that has to reach the end.
+ */
 function run(seed, seen) {
   const r = randomFrom(seed);
   const plan = readRandom(r);
   let s = sq.newSideQuests(plan, { level: r.pick(['Quick', 'Standard', 'Strict']) });
   let pause = null;
-  let commit = 0;
+  const real = fakeGit();
+  const live = new Set();
+  const ghosts = new Set(); // alive, but their coordinator went away before they got a brief
   const stubborn = r.chance(0.3) ? r.pick(s.tasks).id : null; // no fix helps this step
   const forgetful = r.pick([0, 0, 0.5]); // a checker that says "pass" and tested no case
-  let calm = false; // the second half: no new trouble, so the quest has to reach its end
+  const brokenJourney = r.chance(0.2); // no fix helps the journey
+  let calm = false; // the second half
   let free = 60;
-  const real = new Map(); // what "git" says changed: repo + path -> [repo, path]
   const now = () => ({ pause, memory: { free } });
   const at = (n) => `seed ${seed}, event ${n}`;
   const alive = () => s.tasks.flatMap((t) => busy(t).map((lane) => ({ t, lane, agent: t.lanes[lane].agent })));
@@ -750,6 +1041,13 @@ function run(seed, seen) {
       assert.ok(s.tasks.filter((t) => t.quest === q.id).every((t) => LANES.every((l) => !t.lanes[l] || t.lanes[l].state === 'done')), `${at(n)}: ${q.id} finished with a lane open`);
       assert.ok(s.files.filter((f) => f.quests.includes(q.id)).every((f) => f.check && !f.by.includes(f.check.by)), `${at(n)}: ${q.id} finished with a file unchecked`);
       assert.ok(s.cases.filter((c) => c.quest === q.id).every((c) => c.result === 'pass' && !c.old), `${at(n)}: ${q.id} finished with a case untested`);
+      if (before.quests.find((x) => x.id === q.id).locked) continue;
+      // What git knows was on the lists when it finished.
+      for (const f of real.result()) {
+        const row = s.files.find((x) => x.repo === f.repo && x.path === f.path);
+        const planned = s.tasks.some((x) => x.quest === q.id && x.owns.some((o) => o.repo === f.repo && (f.path === o.path || f.path.startsWith(`${o.path}/`))));
+        if (planned || row?.quests.includes(q.id)) assert.ok(row?.check && Number(row.check.commit.slice(1)) >= f.at, `${at(n)}: ${q.id} finished, and nobody checked the newest ${f.path}`);
+      }
     }
     // Under a pause the agents at work can only become fewer, and nothing on the lists goes away.
     const wasBusy = new Set(before.tasks.flatMap((t) => busy(t).map((l) => `${t.id}:${l}`)));
@@ -757,7 +1055,7 @@ function run(seed, seen) {
       if (sq.pausedBy(pause, t.quest)) assert.ok(wasBusy.has(`${t.id}:${lane}`), `${at(n)}: step ${t.id} started during a pause`);
     }
     assert.ok(s.files.length >= before.files.length && s.cases.length >= before.cases.length, `${at(n)}: a list got shorter`);
-    const plan2 = sq.schedule(s, now());
+    const plan2 = schedule(s, now());
     const told = new Set([...plan2.start, ...plan2.wait].map((x) => x.task));
     for (const t of s.tasks) {
       const open = LANES.some((l) => t.lanes[l] && t.lanes[l].state !== 'done');
@@ -773,9 +1071,19 @@ function run(seed, seen) {
     }
   };
 
+  const fresh = () => `a${++names}`;
+  const test1 = (c, by, bad) => {
+    const journey = c.quest === null;
+    const fail = journey ? brokenJourney || r.chance(bad) : r.chance(bad);
+    if (fail) seen[journey ? 'journeyFailed' : 'caseFailed']++;
+    s = sq.recordCase(s, { id: c.id, result: fail ? 'fail' : 'pass', commit: real.head(), by, behind: [], why: 'x' });
+    if (s.cases.find((x) => x.id === c.id).stopped) seen.journeyStopped++;
+  };
+  const read1 = (f, by) => { s = sq.recordCheck(s, { by, commit: real.head(), repo: f.repo, files: [f.path], behind: [] }); };
+
   const work = ({ t, lane, agent }) => {
     if (t.lanes[lane].state === 'starting') {
-      const c = sq.confirm(s, { task: t.id, lane, agent }, now());
+      const c = confirm(s, { task: t.id, lane, agent }, now());
       s = c.state;
       if (!c.go) seen.pausedStart++;
       return;
@@ -783,93 +1091,155 @@ function run(seed, seen) {
     if (lane === 'builder') {
       const spots = t.owns.map((o) => ({ repo: o.repo, path: o.path.endsWith('.js') ? o.path : `${o.path}/f${r.int(3)}.js` }));
       if (!calm && r.chance(0.08)) { const other = r.pick(s.tasks).owns[0]; spots.push({ repo: other.repo, path: other.path.endsWith('.js') ? other.path : `${other.path}/f0.js` }); }
-      const c = `c${++commit}`;
-      for (const { repo, path } of spots) {
+      const c = real.commit(spots, agent);
+      if (!calm && r.chance(0.1)) seen.unrecorded++;
+      else {
         const lockedBefore = s.quests.filter((q) => q.locked).length;
-        s = sq.recordChange(s, { task: t.id, by: agent, commit: c, repo, files: [path] });
-        real.set(`${repo}:${path}`, [repo, path]);
+        for (const { repo, path } of spots) s = sq.recordChange(s, { task: t.id, by: agent, commit: c, repo, files: [path] });
         if (s.quests.filter((q) => q.locked).length < lockedBefore) seen.reopened++;
       }
     }
     if (lane === 'checker') {
       if (t.id === stubborn || (!calm && r.chance(0.15))) { seen.failed++; s = sq.endLane(s, { task: t.id, lane, agent, result: 'fail', why: 'x' }); return; }
       // The checker reads what is open in its side quest, on the newest commit.
-      for (const f of s.files.filter((x) => x.quests.includes(t.quest) && !x.check && !x.by.includes(agent))) s = sq.recordCheck(s, { by: agent, commit: `c${commit}`, repo: f.repo, files: [f.path], behind: [] });
-      if (!r.chance(forgetful)) for (const c of s.cases.filter((x) => x.quest === t.quest)) s = sq.recordCase(s, { id: c.id, result: 'pass', commit: `c${commit}`, by: agent, behind: [] });
+      for (const f of s.files.filter((x) => x.quests.includes(t.quest) && !x.check && !x.by.includes(agent))) read1(f, agent);
+      if (!r.chance(forgetful)) for (const c of s.cases.filter((x) => x.quest === t.quest)) test1(c, agent, 0.05);
     }
     s = sq.endLane(s, { task: t.id, lane, agent, result: 'pass' });
   };
 
+  /** Does what the text of a "recheck" says, line by line, with nothing but the text and git. */
+  const doLine = (line, quest) => {
+    const known = (path) => real.find(path) ?? assert.fail(`git does not know ${path}`);
+    const file = /^(?:"[^"]*": )?(\S+?\.js)(?: \(in \S+\))? /.exec(line)?.[1] ?? /check (\S+?\.js)(?: \(in \S+\))? again/.exec(line)?.[1];
+    const tested = /the (?:case|journey) "/.test(line);
+    if (tested) {
+      const c = s.cases.find((x) => line.includes(`"${x.text}"`) && (x.quest === null || !quest || x.quest === quest)) ?? assert.fail(line);
+      if (caseIsOpen(c)) test1(c, fresh(), 0.1);
+    } else if (/record (the|that) change|belongs to no side quest/.test(line)) {
+      const f = known(file);
+      const before = s;
+      s = sq.recordChange(s, { quest: quest ?? r.pick(s.quests).id, by: f.by, commit: `c${f.at}`, repo: f.repo, files: [f.path] });
+      if (s === before) read1(f, fresh());
+      seen.recordedLate++;
+    } else if (/its side quest stopped: take that work out, or/.test(line) && r.chance(0.5)) { real.takeOut(known(file)); seen.takenOut++; }
+    else if (/has not been checked|check \S+ (\(.*\) )?again/.test(line)) read1(known(file), fresh());
+    else assert.fail(`nothing to do with: ${line}`);
+  };
+  const caseIsOpen = (c) => !(c.result && !c.old && (c.result === 'pass' || c.stopped)) || real.behind(c.commit).length > 0;
+
+  /** One coordinator asks for the next step and does it: true when it did something, 'end' when the quest is over. */
+  const follow = (who, n) => {
+    const step = sq.nextStep(json(s), { who, ...now(), live: [...live], changed: real.changed(s) });
+    assert.ok(step.text, at(n));
+    if (step.do === 'coordinator') live.add(s.quests.find((q) => q.id === step.quest).coordinator);
+    else if (step.do === 'start') s = claim(s, { task: step.task, lane: step.lane, agent: fresh(), at: n }, now());
+    else if (step.do === 'lock') s = sq.lock(s, { quest: step.quest, commit: real.head(), changed: real.changed(s) });
+    else if (step.do === 'deliver') s = sq.deliver(s, { quest: step.quest, post: n, changed: real.changed(s) });
+    else if (step.do === 'journey') test1(s.cases.find((c) => c.quest === null), fresh(), 0.1);
+    else if (step.do === 'recheck') { seen.recheck++; doLine(r.pick(step.text.split('\n').slice(1)).slice(2), step.quest ?? null); }
+    else if (step.do === 'final') return 'end';
+    else { assert.ok(['wait', 'rest', 'nothing', 'stopped'].includes(step.do), `${at(n)}: ${step.do}`); return false; }
+    return true;
+  };
+  const actors = () => [null, ...s.quests.filter((q) => live.has(q.coordinator)).map((q) => q.id)].sort(() => r.next() - 0.5);
+
   let names = 0;
   let n = 0;
-  for (; n < 4000; n++) {
+  const TROUBLE = 250;
+  for (; n < TROUBLE; n++) {
     const before = s;
-    if (n === 250) calm = true;
-    if (calm) { pause = null; free = 60; }
     const dice = r.next();
-    if (!calm && dice < 0.04) {
+    if (dice < 0.04) {
       const sideQuest = r.chance(0.5) ? r.pick(s.quests).id : null;
       const on = sideQuest ? pause?.sideQuests[sideQuest] : pause?.you;
       if (!on && alive().length) seen.pausedMidStep++;
-      pause = on ? sq.resume(pause, { by: 'you', sideQuest }) : sq.pause(pause, { by: 'you', sideQuest, at: n });
-    } else if (!calm && dice < 0.06) {
+      pause = on ? sq.resume(pause, { ...YOU, sideQuest }) : sq.pause(pause, { by: 'you', sideQuest, at: n });
+    } else if (dice < 0.06) {
       const over = [{ key: 'claude:5h', why: 'w', until: null }];
       pause = pause?.quota ? sq.resume(pause, { by: 'you', seen: 'quota' }) : sq.quotaPause(pause, { over, runs: 1, at: n });
-    } else if (!calm && dice < 0.09) free = r.pick([10, 24, 25, 60]);
-    else if (!calm && dice < 0.12 && alive().length) {
+    } else if (dice < 0.09) free = r.pick([10, 24, 25, 60]);
+    else if (dice < 0.12 && alive().length) {
       // The Mac restarts: some agents are gone.
       seen.crashed++;
-      s = sq.recover(s, { live: alive().filter(() => r.chance(0.5)).map((a) => a.agent), at: n + 10, startMs: 1 });
-    } else if (!calm && dice < 0.13) s = sq.raiseLevel(s, { task: r.pick(s.tasks).id, level: 'Strict' });
+      const back = sq.recover(s, { live: alive().filter(({ agent }) => ghosts.has(agent) || r.chance(0.5)).map((a) => a.agent), at: n + 10, startMs: 1 });
+      s = back.state;
+      for (const agent of ghosts) assert.ok(back.stop.includes(agent), `${at(n)}: nobody stops @${agent}`);
+      ghosts.clear();
+      live.clear();
+    } else if (dice < 0.13) s = sq.raiseLevel(s, { task: r.pick(s.tasks).id, level: 'Strict' });
+    else if (dice < 0.15) {
+      const c = r.pick(s.cases.filter((x) => (x.quest ? isLocked(s, x.quest) : s.quests.some((q) => q.locked)))); // somebody tries what is finished
+      if (c?.quest) seen.lateFail++;
+      if (c) test1(c, fresh(), 1);
+    } else if (dice < 0.16) {
+      const a = r.pick(alive().filter((x) => x.t.lanes[x.lane].state === 'starting'));
+      if (a) { ghosts.add(a.agent); seen.ghost++; }
+    } else if (dice < 0.162) s = sq.stopSideQuest(s, { quest: r.pick(s.quests).id, why: 'no login' });
+    else if (dice < 0.165 && real.at) { const f = r.pick(real.result()); real.commit([f], 'stranger'); seen.unrecorded++; }
     else {
-      const starts = sq.schedule(s, now()).start;
-      const at12 = alive();
-      if (starts.length && (r.chance(0.6) || !at12.length)) {
-        const open = s.tasks.filter((t) => !busy(t).length && LANES.some((l) => t.lanes[l] && t.lanes[l].state !== 'done'));
-        const own = r.chance(0.2) && r.pick(open); // a coordinator that does not ask first
-        if (own) {
-          const lane = LANES.find((l) => own.lanes[l] && own.lanes[l].state !== 'done');
-          try { s = sq.claim(s, { task: own.id, lane, agent: `a${++names}`, at: n }, now()); seen.unasked++; } catch (e) { assert.match(e.message, /cannot start\. It waits/, at(n)); }
-          check(n, before);
-          continue;
-        }
-        const st = r.pick(starts);
-        s = sq.claim(s, { task: st.task, lane: st.lane, agent: `a${++names}`, at: n }, now());
-      } else if (at12.length) work(r.pick(at12));
-      else {
-        const next = s.quests.filter((q) => !q.locked && !q.stopped && !sq.pausedBy(pause, q.id)).map((q) => ({ q, step: sq.nextStep(json(s), { who: q.id, ...now() }) })).find(({ step }) => ['lock', 'recheck'].includes(step.do));
-        if (next?.step.do === 'lock') s = sq.lock(s, { quest: next.q.id, commit: `c${commit}` });
-        else if (next) { seen.recheck++; s = sq.reopen(s, { quest: next.q.id, why: 'not all of it was checked' }); }
-        else if (calm) break;
-      }
+      const open = s.tasks.filter((t) => !busy(t).length && LANES.some((l) => t.lanes[l] && t.lanes[l].state !== 'done'));
+      const own = r.chance(0.12) && r.pick(open); // a coordinator that does not ask first
+      const at12 = alive().filter((a) => !ghosts.has(a.agent));
+      if (own) {
+        const lane = LANES.find((l) => own.lanes[l] && own.lanes[l].state !== 'done');
+        try { s = claim(s, { task: own.id, lane, agent: fresh(), at: n }, now()); seen.unasked++; } catch (e) { assert.match(e.message, /cannot start\. It waits/, at(n)); }
+      } else if (!at12.length || r.chance(0.6)) { if (!actors().some((who) => follow(who, n)) && at12.length) work(r.pick(at12)); }
+      else work(r.pick(at12));
     }
     check(n, before);
   }
-  assert.ok(n < 4000, `seed ${seed}: the quest never came to rest`);
+
+  // Every obstacle goes away, and everybody starts with an empty chat.
+  calm = true;
+  pause = null;
+  free = 60;
+  live.clear();
+  s = sq.recover(s, { live: [], at: n + 10, startMs: 1 }).state;
+  let late = true; // somebody tries what is finished once more, and it does not work
+  for (let ended = false; !ended; n++) {
+    assert.ok(n < 4000, `seed ${seed}: following the next steps never ends`);
+    const before = s;
+    const working = alive();
+    const finished = late && r.chance(0.1) && r.pick(s.cases.filter((c) => c.quest && isLocked(s, c.quest)));
+    if (finished) { late = false; seen.lateFail++; test1(finished, fresh(), 1); }
+    else if (working.length && r.chance(0.5)) work(r.pick(working));
+    else {
+      const did = actors().map((who) => () => follow(who, n)).reduce((done, ask) => done || ask(), false);
+      if (did === 'end') ended = true;
+      else if (!did) { assert.ok(working.length, `seed ${seed}: nobody has a next step: ${JSON.stringify([null, ...s.quests.map((q) => q.id)].map((who) => nextStep(s, { who, ...now(), changed: real.changed(s) }).text))}`); work(r.pick(working)); }
+    }
+    check(n, before);
+  }
   if (s.tasks.some((a, i) => s.tasks.slice(i + 1).some((b) => share(a, b)))) seen.shared++;
+  const end = sq.mayFinish(s, { changed: real.changed(s) });
+  assert.equal(end.ok, true, `seed ${seed}: ${end.missing.join('\n')}`);
   for (const q of s.quests) {
     if (q.locked) { seen.finished++; continue; }
-    const wait = sq.schedule(s, now()).wait.filter((w) => w.quest === q.id);
-    assert.ok(q.stopped || wait.some((w) => /stopped/.test(w.why)), `seed ${seed}: ${q.id} never finished: ${JSON.stringify(sq.nextStep(s, { who: q.id }))}`);
     seen.stopped++;
+    assert.ok(end.stopped.some((x) => x.id === q.id && x.why), `seed ${seed}: ${q.id} did not finish, and the report does not say why`);
   }
-  if (s.kind === 'tasks') for (const q of s.quests.filter((x) => x.locked)) s = sq.deliver(s, { quest: q.id, post: 1 });
-  if (s.quests.some((q) => q.locked)) s = sq.recordCase(s, { id: 'journey', result: 'pass', commit: `c${commit}`, by: 'last', behind: [] });
-  const changed = [...real.values()].filter(([repo, path]) => s.files.find((f) => f.repo === repo && f.path === path)?.quests.some((id) => isDone(s, id))).map(([repo, path]) => ({ repo, files: [path] }));
-  const last = sq.mayFinish(s, { changed });
-  assert.equal(last.ok, true, `seed ${seed}: ${last.missing.join('\n')}`);
+  // Without the lists: everything in the result was read by somebody else after its last change.
+  for (const f of real.result()) {
+    const row = s.files.find((x) => x.repo === f.repo && x.path === f.path);
+    assert.ok(row?.check && Number(row.check.commit.slice(1)) >= f.at && row.check.by !== f.by, `seed ${seed}: nobody checked the newest ${f.path}`);
+  }
+  const journey = s.cases.find((c) => c.quest === null);
+  if (journey && s.quests.some((q) => q.locked)) assert.ok(journey.result === 'pass' || end.stopped.some((x) => x.id === 'journey'), `seed ${seed}: the journey fails and the report does not say it`);
 }
+const isLocked = (state, id) => Boolean(state.quests.find((q) => q.id === id).locked);
 
 // SEEDS=61-1000 runs other ones; several ranges can run side by side.
 const [FIRST, LAST] = (process.env.SEEDS ?? '1-60').split('-').map(Number);
 test('lists: a separate task that is finished has not reached the person until it is delivered', () => {
   const quests = [{ name: 'A', steps: '1' }, { name: 'B', coordinator: 'b', steps: '2, 3, 4' }];
   const s = finishQuest(finishQuest(begin(STEPS, quests, { kind: 'separate tasks', journey: '' }), 's1'), 's2');
-  assert.match(sq.mayFinish(s, { changed: [] }).missing.join('\n'), /"A" is finished, and the person has not got its report/);
+  assert.match(mayFinish(s, { changed: [] }).missing.join('\n'), /"A" is finished, and the person has not got its report/);
 });
 
 test('random quests: they keep every rule at every step and come to an end', () => {
-  const seen = { shared: 0, full: 0, pausedMidStep: 0, pausedStart: 0, reopened: 0, crashed: 0, failed: 0, recheck: 0, unasked: 0, finished: 0, stopped: 0 };
+  const seen = Object.fromEntries(['shared', 'full', 'pausedMidStep', 'pausedStart', 'reopened', 'crashed', 'failed', 'recheck', 'unasked', 'finished', 'stopped',
+    'unrecorded', 'recordedLate', 'lateFail', 'caseFailed', 'journeyFailed', 'journeyStopped', 'ghost', 'takenOut'].map((what) => [what, 0]));
   for (let seed = FIRST; seed <= LAST; seed++) run(seed, seen);
   // Without these the rules above would hold because nothing happened.
   for (const [what, times] of Object.entries(seen)) assert.ok(times >= 3, `too few runs had: ${what} (${JSON.stringify(seen)})`);
@@ -886,9 +1256,9 @@ test('a quest with 4 side quests and 18 steps runs to its end from the saved lis
   let files = [];
   for (let n = 0, agents = 0; n < 2000; n++) {
     s = json(s); // every turn is a fresh coordinator with an empty chat
-    const todo = s.quests.map((q) => ({ q, step: sq.nextStep(s, { who: q.id }) })).find(({ step }) => ['start', 'lock', 'recheck'].includes(step.do));
+    const todo = s.quests.map((q) => ({ q, step: nextStep(s, { who: q.id }) })).find(({ step }) => ['start', 'lock', 'recheck'].includes(step.do));
     if (todo?.step.do === 'start') { s = go(s, todo.step.task, todo.step.lane, `a${++agents}`); most = Math.max(most, sq.agentsOf(s).filter((a) => a.busy).length); continue; }
-    if (todo?.step.do === 'lock') { s = sq.lock(s, { quest: todo.q.id, commit: 'c' }); continue; }
+    if (todo?.step.do === 'lock') { s = lock(s, { quest: todo.q.id, commit: 'c' }); continue; }
     assert.notEqual(todo?.step.do, 'recheck');
     const t = s.tasks.find((x) => busy(x).length);
     if (!t) break;
@@ -901,10 +1271,10 @@ test('a quest with 4 side quests and 18 steps runs to its end from the saved lis
     }
     s = end(s, t.id, lane, agent);
   }
-  assert.equal(sq.nextStep(s, { who: null }).do, 'journey');
+  assert.equal(nextStep(s, { who: null }).do, 'journey');
   s = sq.recordCase(s, { id: 'journey', result: 'pass', commit: 'c', by: 'last', behind: [] });
-  assert.equal(sq.nextStep(s, { who: null }).do, 'final');
-  assert.deepEqual(sq.mayFinish(s, { changed: [{ repo: REPO, files }] }), { ok: true, missing: [], stopped: [] });
+  assert.equal(nextStep(s, { who: null }).do, 'final');
+  assert.deepEqual(mayFinish(s, { changed: [{ repo: REPO, files }] }), { ok: true, missing: [], stopped: [] });
   assert.equal(files.length, 18);
   assert.equal(most, 12);
 });
@@ -914,18 +1284,18 @@ test('a list of three separate tasks delivers two while the third is stuck', () 
   s = go(s, '4', 'builder', 'stuck');
   s = finishQuest(finishQuest(s, 's1'), 's2');
   for (const id of ['s1', 's2']) {
-    const step = sq.nextStep(json(s), { who: null });
+    const step = nextStep(json(s), { who: null });
     assert.deepEqual([step.do, step.quest], ['deliver', id], 'a fresh orchestrator sees which one the person has not got yet');
-    s = sq.deliver(s, { quest: id, post: 40 });
+    s = deliver(s, { quest: id, post: 40 });
   }
-  assert.throws(() => sq.deliver(s, { quest: 's3', post: 41 }), /"C" is not finished/);
-  assert.equal(sq.nextStep(s, { who: null }).do, 'wait');
+  assert.throws(() => deliver(s, { quest: 's3', post: 41 }), /"C" is not finished/);
+  assert.equal(nextStep(s, { who: null }).do, 'wait');
   const found = sq.reopen(s, { quest: 's1', why: 'the date is wrong', fix: true });
   assert.deepEqual(found.quests.map((q) => Boolean(q.locked && q.delivered)), [false, true, false], 'what the person finds opens that one only');
   const changed = [1, 2, 3].map((n) => ({ repo: REPO, files: [`src/p${n}/a.js`] }));
-  assert.equal(sq.mayFinish(s, { changed }).ok, false);
+  assert.equal(mayFinish(s, { changed }).ok, false);
   s = sq.stopSideQuest(s, { quest: 's3', why: 'it needs a login' });
-  assert.match(sq.mayFinish(s, { changed }).missing.join(), /@stuck is still at work/);
-  s = sq.recover(s, { live: [], at: 9, startMs: 1 });
-  assert.deepEqual(sq.mayFinish(s, { changed }), { ok: true, missing: [], stopped: [{ id: 's3', name: 'C', why: 'it needs a login' }] });
+  assert.match(mayFinish(s, { changed }).missing.join(), /@stuck is still at work/);
+  s = sq.recover(s, { live: [], at: 9, startMs: 1 }).state;
+  assert.deepEqual(mayFinish(s, { changed }), { ok: true, missing: [], stopped: [{ id: 's3', name: 'C', why: 'it needs a login' }] });
 });
