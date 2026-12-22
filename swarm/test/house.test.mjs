@@ -3,8 +3,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { HALL } from "../mod/hall-data.js";
-import { fitStage, roomData, roomOf, HEAD_PT } from "../mod/hall.js";
-import { housePieces, frontOf, signOf } from "../mod/house.js";
+import { fitStage, ownerOf, roomData, roomOf, HEAD_PT } from "../mod/hall.js";
+import { housePieces, frontOf, signOf, signWidth } from "../mod/house.js";
 
 const FIRST = ["keep", "hearth", "study-reader:r1", "study-reader:r2", "study-reader:r3", "council", "smith-1:a", "smith-2:b", "smith-3:c", "smith-4:d", "smith-5:e", "smith-6:f", "lab:v", "cottage:g", "study-reviewer:h"];
 const CYCLE = ["smith-1", "smith-2", "smith-3", "study-reviewer", "lab", "smith-4", "smith-5", "smith-6"];
@@ -74,17 +74,30 @@ test("frontOf: only the furniture in front of somebody, where it meets them", ()
   }
 });
 
+test("a sign in trouble always fits its beam: first the room's name gives way, then the long words", () => {
+  for (const id of ["keep", "council", "smith-1:perf", "lab:perf", "study-reader:perf"]) for (const s of [0.55, 0.6, 0.72, 0.9, 1, 1.41]) for (const need of ["stuck", "crashed", "needs you", "plan ready, needs you"]) {
+    // (Out of quota is not trouble, so a Cottage never shows a pill.)
+    if (need.startsWith("plan") && ownerOf(id)) continue; // the plan waits in the Council, or in the Keep
+    const widthPt = Math.round(roomData(id).w * s), sign = signOf(id, { widthPt, here: 1, ownerHome: true, need });
+    assert.ok(signWidth(sign, widthPt) <= widthPt, `${id} ${widthPt} pt: ${JSON.stringify(sign)} takes ${signWidth(sign, widthPt)}`);
+    assert.ok(need.endsWith(sign.need), "the words stay");
+  }
+  assert.equal(signOf("smith-1:perf", { widthPt: 128, ownerHome: true, need: "crashed" }).title, "Forge");
+  assert.equal(signOf("council", { widthPt: 208, need: "plan ready, needs you" }).need, "plan ready, needs you");
+});
+
 test("signOf: the room type when its worker's name is under the chair, else whose room it is; trouble always in words", () => {
   const forge = (o) => signOf("smith-1:perf", { widthPt: 70, ...o });
   assert.deepEqual(forge({ ownerHome: true }), { title: "Forge", who: "", need: null });
-  assert.deepEqual(forge({ done: true }), { title: "", who: "perf · done", need: null });
+  assert.deepEqual(forge({ done: true, widthPt: 90 }), { title: "", who: "perf · done", need: null });
   assert.deepEqual(forge({ widthPt: 200, ownerHome: true }), { title: "Forge", who: "perf", need: null });
-  assert.deepEqual(forge({ ownerHome: true, need: "stuck" }), { title: "Forge", who: "", need: "stuck" });
+  assert.deepEqual(forge({ ownerHome: true, need: "stuck" }), { title: "", who: "", need: "stuck" });
   assert.deepEqual(forge({ need: "crashed" }), { title: "", who: "", need: "crashed" });
   assert.deepEqual(forge({ widthPt: 200, need: "crashed" }), { title: "Forge", who: "perf", need: "crashed" });
   assert.deepEqual(signOf("council", { widthPt: 114, here: 3, need: "needs you" }), { title: "Council", who: "", need: "needs you" });
   assert.deepEqual(signOf("keep", { widthPt: 160, here: 1 }), { title: "Keep", who: "1", need: null });
   // A sleeper has no name tag, so a narrow Cottage says who sleeps there.
-  assert.deepEqual(signOf("cottage:fe-dev", { widthPt: 62, ownerHome: true, asleep: true, wakes: "14:20" }), { title: "", who: "fe-dev · wakes 14:20", need: null });
+  assert.deepEqual(signOf("cottage:fe-dev", { widthPt: 62, ownerHome: true, asleep: true, wakes: "14:20" }), { title: "", who: "fe-dev", need: null }, "no half words after the name");
+  assert.equal(signOf("cottage:fe-dev", { widthPt: 140, ownerHome: true, asleep: true, wakes: "14:20" }).who, "fe-dev · wakes 14:20");
   assert.equal(roomOf("cottage:fe-dev"), "cottage");
 });

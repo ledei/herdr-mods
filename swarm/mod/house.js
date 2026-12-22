@@ -61,16 +61,29 @@ export function housePieces(L) {
 /** The furniture [file, x, y, w, h, z] of a room that stands in front of depth z and meets box b (room art px). */
 export const frontOf = (room, z, b) => roomData(room).furn.filter(([, x, y, w, h, fz]) => fz > z && x < b.x + b.w && b.x < x + w && y < b.y + b.h && b.y < y + h);
 
+/** Width of a word in points: Geist semibold's letter widths in five groups, a little generous. */
+export function textWidth(text, pt = 9.5) {
+  let w = 0;
+  for (const c of String(text)) w += /[!'(),.:;Iijl|[\]]/.test(c) ? 0.3 : /[ \-1frt"*]/.test(c) ? 0.42 : /[@MWmw%…]/.test(c) ? 0.92 : /[A-Z0]/.test(c) ? 0.72 : 0.6;
+  return Math.ceil(w * pt);
+}
+
+/** The space inside a sign, and inside its trouble pill, left and right: less in a narrow room. */
+export const signPad = (widthPt) => (widthPt < 150 ? 4 : 6);
+/** How wide a sign with a trouble pill is, in points, as house-view.js draws it (a narrow one has no dot). */
+export const signWidth = ({ title, need }, widthPt) => 4 * signPad(widthPt) + 2 + (title ? textWidth(title, 10.5) + 5 : 0) + textWidth(need);
+
 /**
  * The words on the beam over a room. A narrow room has space for one of the two: the room type while its worker sits
  * there (the name is under the chair), else whose room it is. A sleeper has no name tag, so its Cottage says the name.
  */
 export function signOf(card, { widthPt, here = 0, ownerHome = false, asleep = false, done = false, wakes = null, need = null }) {
   const own = ownerOf(card), narrow = Boolean(own) && widthPt < 130, tagged = ownerHome && !asleep;
-  const who = own ? own + (wakes ? ` · wakes ${wakes}` : "") + (done ? " · done" : "") : here ? String(here) : "";
-  return {
-    title: !narrow || tagged ? roomData(card).title : "",
-    who: (need && widthPt < 150) || (narrow && tagged) ? "" : who,
-    need,
-  };
+  const more = (wakes ? ` · wakes ${wakes}` : "") + (done ? " · done" : "");
+  const who = own ? own + (narrow && textWidth(own + more, 10.5) > widthPt - 23 ? "" : more) : here ? String(here) : "";
+  const title = !narrow || tagged ? roomData(card).title : "";
+  // Who needs what comes first: in a narrow room its name gives way; "plan ready, needs you" becomes "needs you" at the least.
+  const short = need?.endsWith("needs you") ? "needs you" : need;
+  const fits = [{ title, need }, { title: "", need }, { title, need: short }].find((x) => !need || signWidth(x, widthPt) <= widthPt);
+  return { ...(fits || { title: "", need: short }), who: (need && widthPt < 150) || (narrow && tagged) ? "" : who };
 }

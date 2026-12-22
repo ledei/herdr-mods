@@ -3,7 +3,7 @@
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { roomOf, roomData, HALLWAY, HEAD_PT } from "./hall.js";
-import { boxAt, frontOf, housePieces, NEED, SIGN } from "./house.js";
+import { boxAt, frontOf, housePieces, NEED, SIGN, signPad } from "./house.js";
 import { cut, sayRect, TAG } from "./labels.js";
 import { spritePath, sleepPath, spriteRect } from "./motion.js";
 
@@ -70,12 +70,12 @@ function screenEl(id, [x, y, w, h, bg], c, s, room, { writing, reduced }) {
 
 /** The room's words on the beam above it. */
 function signEl(id, b, { sign, dot }) {
-  const c = NEED[sign.need] || NEED["needs you"];
-  return placed(h_flex().id(`sign-${id}`), b).h(HEAD_PT).px(6).gap(5).items_center().overflow_hidden().text_size(10.5)
+  const c = NEED[sign.need] || NEED["needs you"], pad = signPad(b.width);
+  return placed(h_flex().id(`sign-${id}`), b).h(HEAD_PT).px(pad).gap(5).items_center().overflow_hidden().text_size(10.5)
     .when(Boolean(sign.title), (e) => e.child(div().flex_none().font_semibold().text_color(SIGN.title).child(sign.title)))
-    .when(Boolean(dot), (e) => e.child(div().flex_none().w(6).h(6).rounded_full().bg(dot)))
+    .when(Boolean(dot) && !(sign.need && b.width < 150), (e) => e.child(div().flex_none().w(6).h(6).rounded_full().bg(dot)))
     .when(Boolean(sign.who), (e) => e.child(div().min_w(0).truncate().text_color(SIGN.who).child(sign.who)))
-    .when(Boolean(sign.need), (e) => e.child(div().flex_none().h(16).px(6).flex().items_center().rounded_full().bg(`${c}24`).border_1().border_color(`${c}8c`)
+    .when(Boolean(sign.need), (e) => e.child(div().flex_none().h(16).px(pad).flex().items_center().rounded_full().bg(`${c}24`).border_1().border_color(`${c}8c`)
       .text_size(9.5).font_semibold().text_color(c).child(sign.need)));
 }
 

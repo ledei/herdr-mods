@@ -263,8 +263,8 @@ export default class SwarmStudio extends View {
     }
     if (this.hallSnap !== this.snapshot || !this.hallRooms) {
       this.hallSnap = this.snapshot;
-      this.hallRooms = assignRooms(st.allNodes, this.hallMemo, { boardEmpty: !this.snapshot?.selected?.posts?.length, stage: st.readOnly ? null : this.snapshot?.selected?.plan?.stage || null, awaitingApproval: st.awaitingApproval,
-        smallJob: st.smallJob, stuck: st.allNodes.filter((n) => n.trouble).map((n) => n.name) });
+      this.hallRooms = assignRooms(st.hallNodes, this.hallMemo, { boardEmpty: !this.snapshot?.selected?.posts?.length, stage: st.readOnly ? null : this.snapshot?.selected?.plan?.stage || null, awaitingApproval: st.awaitingApproval,
+        smallJob: st.smallJob, stuck: st.hallNodes.filter((n) => n.trouble).map((n) => n.name) });
     }
     this.logHallRooms(swarmId);
     // Chat folded away: the Hall shows more of the house (about 70% of the panel instead of 42%); no room moves.
@@ -1103,7 +1103,7 @@ export default class SwarmStudio extends View {
    * nudge; a sleeper lies in the bed). `card` is null in a hallway; z orders back to front.
    */
   whoIsWhere(st, hall) {
-    const L = hall.layout, byName = new Map(st.allNodes.map((n) => [n.name, n])), who = [];
+    const L = hall.layout, byName = new Map(st.hallNodes.map((n) => [n.name, n])), who = [];
     for (const [name, pl] of hearthPlacements(this.hearth, hall.placements)) {
       const n = byName.get(name);
       if (!n) continue;
@@ -1129,7 +1129,7 @@ export default class SwarmStudio extends View {
 
   /** What the still house shows for who is where: { rooms: { card: lights, screen and sign }, key (changes when any of it does) }. */
   houseFacts(st, hall, who) {
-    const L = hall.layout, byName = new Map(st.allNodes.map((n) => [n.name, n])), rooms = {};
+    const L = hall.layout, byName = new Map(st.hallNodes.map((n) => [n.name, n])), rooms = {};
     const planRoom = hall.planReady ? (st.smallJob ? "keep" : "council") : null;
     for (const id of Object.keys(L.cards)) {
       const here = who.filter((w) => w.card === id), owner = byName.get(id === "keep" ? "coordinator" : ownerOf(id));

@@ -176,6 +176,35 @@ export function isGone(m) {
   return Boolean(m) && (m.status === "killed" || GONE_STATES.has(String(m.live?.state || "").toLowerCase()));
 }
 
+/**
+ * Why a member can't go on, for the Hall: "crashed" (its chat closed by itself with no done post; hc says "exited", and
+ * "killed" when somebody closed it), "stuck" (its last word was "blocked", or everybody waits while a message to it lies
+ * unread), else null. Waiting for the person and out of quota are states of their own.
+ */
+function troubleOf(selected, name, m) {
+  if (m.status === "killed" || m.rateLimit || hasDonePost(selected.posts, name)) return null;
+  if (isClosed(m)) return m.live.reason === "exited" ? "crashed" : null;
+  if (normalizeStatus(m) !== "waiting") return null;
+  const last = [...(selected.posts || [])].reverse().find((p) => p?.from === name);
+  return last?.kind === "blocked" || selected.stall?.unreadMentions?.[name]?.length ? "stuck" : null;
+}
+
+const isClosed = (m) => m?.live?.state === "finished";
+
+/**
+ * The nodes as the Hall places them: a closed chat neither types nor sits at the Council table; it waits in its own room,
+ * or at the Hearth when it had finished. `trouble` says who can't go on. Every other list keeps allNodes as it is.
+ */
+function hallNodesOf(selected, nodes) {
+  return nodes.map((n) => {
+    const m = n.isCoordinator ? null : selected.members?.[n.name];
+    if (!m) return { ...n, trouble: null };
+    const trouble = troubleOf(selected, n.name, m);
+    if (!isClosed(m) || n.status === "rate_limited") return { ...n, trouble };
+    return { ...n, trouble, gone: true, status: hasDonePost(selected.posts, n.name) ? "done" : "waiting" };
+  });
+}
+
 /** The Quest has ended when it has members and every one of them is gone. */
 export function questEnded(members) {
   const list = Object.values(members && typeof members === "object" ? members : {}).filter(Boolean);
@@ -628,6 +657,7 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
       coordinator: null,
       workers: [],
       allNodes: [],
+      hallNodes: [],
       emptyBays: STUDIO_BAYS.workers,
       overflowCount: 0,
       progress: { steps: [], doneCount: 0, totalCount: 0, workingCount: 0, pct: 0 },
@@ -707,7 +737,9 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
     source: selected.source || "herdr-swarm",
     swarms,
     availableProviders,
+    smallJob: Boolean(selected.plan?.smallJob),
     ...bays,
+    hallNodes: hallNodesOf(selected, bays.allNodes),
     progress,
     wires,
     posts,

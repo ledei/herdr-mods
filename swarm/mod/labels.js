@@ -2,7 +2,8 @@
 // so the test (labels.test.mjs) checks what is shown. A name never covers a Keep or Forge screen or another name: when
 // there is no room, the later one is left out until there is.
 import { roomData } from "./hall.js";
-import { boxAt, NEED } from "./house.js";
+import { boxAt, NEED, textWidth } from "./house.js";
+export { textWidth };
 
 /** The board's name tag and speech bubble. */
 export const TAG = { pt: 9.5, bg: "#0d1018dd", name: "#e4e4e7", status: "#b9c4da", picked: "#090b10", say: { bg: "#f6ead0", text: "#2a1a10", to: "#7a2434", border: "#6e4a2f" } };
@@ -13,12 +14,6 @@ const TWO_LINES = 200;
 const MIN_NAME = 34;
 const HEAD_ART = 32; // a person is 32 art px tall
 
-/** Width of a word in points: Geist semibold's letter widths in five groups, a little generous. */
-export function textWidth(text, pt = TAG.pt) {
-  let w = 0;
-  for (const c of String(text)) w += /[!'(),.:;Iijl|[\]]/.test(c) ? 0.3 : /[ \-1frt"*]/.test(c) ? 0.42 : /[@MWmw%…]/.test(c) ? 0.92 : /[A-Z0]/.test(c) ? 0.72 : 0.6;
-  return Math.ceil(w * pt);
-}
 /** The text, cut with an ellipsis to `max` points. */
 export function cut(text, max, pt = TAG.pt) {
   if (textWidth(text, pt) <= max) return text;
