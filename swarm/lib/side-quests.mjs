@@ -90,6 +90,7 @@ export function readSideQuests(text, { repos, home = '', platform = 'darwin', bu
     else problems.push(`"${flat(line).slice(0, 80)}" stands under "${quest?.name ?? 'nothing'}": a side quest never gets side quests of its own. Under each one only coordinator, steps, after and case are read`);
   }
   if (!plan.kind) problems.push('"## Side quests" needs "- kind: one goal" or "- kind: separate tasks"');
+  if (plan.kind === 'goal' && !plan.journey) problems.push('"## Side quests" needs "- journey: <the one thing that must always work>": it is tested again after each side quest');
   if (plan.quests.length < 2 || plan.quests.length > 5) problems.push(`the plan has ${plan.quests.length} side quests: make it 2 to 5, or leave the section out`);
 
   const steps = parseSteps(text);
@@ -177,7 +178,7 @@ export function newSideQuests(plan, { level }) {
     kind: plan.kind,
     fold: plan.fold,
     seq: 0,
-    quests: plan.quests.map(({ id, name, coordinator, direct, after }) => ({ id, name, coordinator, direct, after, turn: null, once: false, locked: null, reopened: null, stopped: null })),
+    quests: plan.quests.map(({ id, name, coordinator, direct, after }) => ({ id, name, coordinator, direct, after, turn: null, once: false, locked: null, reopened: null, stopped: null, delivered: null })),
     tasks: plan.tasks.map((t) => ({
       ...t, level: level ?? null, begun: null, rounds: 0, hands: {},
       lanes: Object.fromEntries(lanesFor(level, plan.quests.find((q) => q.id === t.quest)).map((lane) => [lane, emptyLane()])),
@@ -274,11 +275,12 @@ function inTheWay(state, t, now) {
 }
 
 /** Why there is no room for one more agent, or null. */
-function noRoom(state, t, { others = 0, memory = null, quota = null, noQuota = null }) {
+function noRoom(state, t, { others = 0, memory = null, quota = null, noQuota = null, planned = 0 }) {
   const atWork = others + state.tasks.filter(busyLane).length;
+  if (atWork >= MAX_AGENTS && atWork - planned < MAX_AGENTS) return { code: 'ceiling', why: `It waits because the free places go to steps before it: ${MAX_AGENTS} agents at once is the most.` };
   if (atWork >= MAX_AGENTS) return { code: 'ceiling', why: `It waits because ${atWork} agents are at work, and ${MAX_AGENTS} is the most at once.` };
   if (typeof memory?.free === 'number' && memory.free < MIN_FREE_MEMORY) return { code: 'memory', why: `It waits because only ${memory.free}% of the memory is free, and a new agent needs ${MIN_FREE_MEMORY}%.` };
-  const limit = quota?.over?.[0]?.why ?? quota?.wait ?? (typeof quota?.left === 'number' && quota.left <= 0 ? 'the quota limit in the plan has no agent runs left' : null) ?? noQuota?.(t.id, nextLane(t));
+  const limit = quota?.over?.[0]?.why ?? quota?.wait ?? (typeof quota?.left === 'number' && quota.left <= planned ? (quota.left > 0 ? 'the last agent runs the plan allows go to steps before it' : 'the quota limit in the plan has no agent runs left') : null) ?? noQuota?.(t.id, nextLane(t));
   return limit ? { code: 'quota', why: `It waits because ${flat(limit)}.` } : null;
 }
 
@@ -289,6 +291,8 @@ const whyNot = (state, t, now) => notReady(state, t, now) ?? inTheWay(state, t, 
  * `now` is { approved, pause, others, memory: { free }, quota, noQuota }: `others` counts agents at work outside the side
  * quests (not the orchestrator and the coordinators), `quota` is checkQuota's answer, and `noQuota(task, lane)` says why
  * the provider of that agent has nothing left. Memory that is not known stops nobody.
+ * When places are scarce the earlier steps are named first, but `claim` gives one to whoever comes: a coordinator that is
+ * silent must not hold up the others.
  */
 export function schedule(state, now = {}) {
   const s = { ...state, quests: copy(state.quests), tasks: copy(state.tasks) };
@@ -296,8 +300,7 @@ export function schedule(state, now = {}) {
   const wait = [];
   const open = s.tasks.filter((t) => !isFinished(t) && !busyLane(t)).sort((a, b) => (isBefore(s, a, b) ? -1 : 1));
   for (const t of open) {
-    const left = typeof now.quota?.left === 'number' ? now.quota.left - start.length : null;
-    const no = whyNot(s, t, left === null ? now : { ...now, quota: { ...now.quota, left } });
+    const no = whyNot(s, t, { ...now, planned: start.length });
     if (no) { wait.push({ task: t.id, quest: t.quest, ...no }); continue; }
     start.push({ task: t.id, lane: nextLane(t), quest: t.quest });
     reserve(s, t, nextLane(t), { agent: null, at: null });
@@ -430,6 +433,7 @@ function openAgain(s, quest, t, why) {
   if (quest.turn !== null) quest.turn = ++s.seq;
   if (quest.locked) quest.reopened = { why: flat(why) };
   quest.locked = null;
+  quest.delivered = null;
 }
 
 /**
@@ -465,6 +469,7 @@ export function stopSideQuest(state, { quest, why }) {
  * Files changed in a commit, as git says. `repo` is the main folder of the repo, also for work in a worktree. A file
  * belongs to every side quest that has it in its plan or changed it; `quest` gives one to a file nobody has. What was
  * checked or tested before counts as old, and a finished side quest opens again. Telling it twice changes nothing.
+ * Give only files whose content is new: a merge that brings in checked content under another commit is no change.
  */
 export function recordChange(state, { task = null, quest = null, by, commit, repo, files }) {
   const s = copy(state);
@@ -573,6 +578,16 @@ export function lock(state, { quest: id, commit }) {
   return s;
 }
 
+/** The person got the proof and report of a finished separate task, in this board post. */
+export function deliver(state, { quest: id, post }) {
+  const s = copy(state);
+  const quest = questOf(s, id);
+  if (!quest.locked) fail(`"${quest.name}" is not finished, so there is nothing to deliver.`);
+  quest.delivered = { post };
+  return s;
+}
+const undelivered = (state) => (state.kind === 'tasks' ? state.quests.filter((q) => q.locked && !q.delivered) : []);
+
 /**
  * Whether the quest may end: { ok, missing, stopped }. `changed` is the real change, first commit to last, as git says:
  * [{ repo, files }], or null when it is not known. Each file in it has to be on the list and checked, whoever made it.
@@ -583,8 +598,12 @@ export function mayFinish(state, { changed }) {
   for (const q of state.quests.filter((x) => !x.locked)) {
     const root = stoppedBefore(state, q);
     if (root) stopped.push({ id: q.id, name: q.name, why: root === q ? q.stopped.why : `it waits for "${root.name}", which stopped` });
-    else lacks.push(...missing(state, q.id).map((l) => `"${q.name}": ${l}`), ...(missing(state, q.id).length ? [] : [`"${q.name}" is ready and has not been finished yet`]));
+    else {
+      const own = missing(state, q.id);
+      lacks.push(...(own.length ? own : ['it is ready and has not been finished yet']).map((l) => `"${q.name}": ${l}`));
+    }
   }
+  lacks.push(...undelivered(state).map((q) => `"${q.name}" is finished, and the person has not got its report`));
   for (const t of state.tasks.filter(busyLane)) lacks.push(`@${t.lanes[busyLane(t)].agent} is still at work on ${label(t)}`);
   lacks.push(...state.files.filter((f) => !f.quests.length).map((f) => `${f.path} belongs to no side quest: give it to one`));
   if (!changed) lacks.push('the changed files are not known: git has to list them from the first commit to the last');
@@ -769,6 +788,8 @@ export function nextStep(state, { who = null, ...now }) {
   if (lost) return { do: 'coordinator', quest: lost.id, text: `"${lost.name}" has no coordinator at work: start @${lost.coordinator}, who gets the next step from the lists.` };
   const journey = state.quests.some((q) => q.locked) && state.cases.filter((c) => c.quest === null).map(caseLack).find(Boolean);
   if (journey) return { do: 'journey', text: `Test it on everything merged so far: ${journey}.` };
+  const [ready] = undelivered(state);
+  if (ready) return { do: 'deliver', quest: ready.id, text: `"${ready.name}" is finished: give the person its proof and report now. They accept it by itself, whatever the others do.` };
   const direct = open.filter((q) => q.direct).map((q) => sideStep(state, q, now)).find((x) => !['wait', 'rest'].includes(x.do));
   if (direct) return direct;
   if (open.length) return { do: 'wait', text: `Nothing for you now. Not finished yet: ${inWords(open.map((q) => `"${q.name}"`))}.` };

@@ -25,6 +25,7 @@ Suggest side quests in the plan. The person may say no: then write `- none` unde
 ```
 
 - **kind:** `one goal` when the person accepts everything together at the end. `separate tasks` when each is accepted by itself: a stuck one never holds up the others.
+- **journey:** required for `one goal`. It is tested again after each side quest.
 - **A side quest** is something the person can try by itself, in every repo it touches: "the daily check-in", not "the backend".
 - **steps:** every building step is in exactly one side quest. A final proof step that builds nothing can stay out: it is the orchestrator's.
 - **after:** put what the others build on first, and give the others an `after`. Side quests wait for each other as a whole. An `after` between two of their steps counts for the whole side quest.
@@ -49,10 +50,15 @@ You do four things: the order, conflicts between side quests, the final test of 
 
 - Start one coordinator for each side quest whose turn it is. When one is gone, start a new one. It needs only the lists.
 - After each finished side quest, have the journey tested on everything merged so far.
+- With `separate tasks`: give the person the proof and report of each one as soon as it is finished.
 - When two side quests want different things, decide, and record the decision.
 - At the end, have a fresh tester check the finish line on the final commit. Then report, with one guide: what to try in each side quest, what should happen, and where to say what is wrong.
 
-You do **not** start builders in a side quest, review their steps, or pass messages between coordinators. When you stop, the side quests carry on without you.
+- What the person finds afterwards opens that side quest only. The others stay finished.
+
+Nothing stops in the middle for the person: they can open the proof of a finished side quest at any time, and do not have to.
+
+You do **not** start builders in a side quest, review their steps, or pass messages between coordinators. When you stop, the side quests that have a coordinator carry on without you.
 
 ## The coordinator of a side quest
 
