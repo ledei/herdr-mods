@@ -103,7 +103,7 @@ export default class QuestPill extends View {
           if (parsed?.noRecord === true) {
             setShared(NOT_CLOSED, { swarmId: id, text: String(parsed.error) });
             const [terminal] = key.split(/[,|]/); // the chat the button was pressed in, not whichever is in front by now
-            exec(`${appHome()}/bin/herdr-panel`, ["open", "quest", "--terminal", terminal], { timeout: 8000 }).catch(() => {});
+            exec(`${appHome()}/bin/herdr-panel`, ["open", "quest", ...(terminal ? ["--terminal", terminal] : ["--active"])], { timeout: 8000 }).catch(() => {});
           } else this.forgetNotClosed(id);
         } else {
           // Reply ok but the data stayed: say why when the server did, and keep the button off.

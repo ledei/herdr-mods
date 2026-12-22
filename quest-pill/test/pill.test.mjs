@@ -27,7 +27,7 @@ const base = `export const h_flex = () => globalThis.__mk("h_flex"); export cons
 const herdr = `
   export const appHome = () => "/h";
   export const focused = () => ({ tab: "tb1" });
-  export const agents = () => [{ address: "t1", tab: "tb1" }];
+  export const agents = () => globalThis.__agents ?? [{ address: "t1", tab: "tb1" }];
   export const terminals = () => [{ address: "t1", cwd: "/repo" }];
   export const shared = (k) => globalThis.__shared[k];
   export const setShared = (k, v) => { globalThis.__shared[k] = v; };
@@ -409,4 +409,15 @@ test("any other refusal opens nothing and drops an older failed-copy card", asyn
     await press(view, cx);
     assert.equal(globalThis.__shared["swarm.notclosed"].swarmId, "other", "another quest's card stays");
   } finally { hooks.deregister(); }
+});
+
+test("with no agent terminal in the tab, the Quest panel opens where the person is", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    globalThis.__agents = [];
+    globalThis.__shared["swarm.quest"] = { "|": quest(["done"]) };
+    globalThis.__reply = reply(1, { ok: false, error: "Not closed: x", noRecord: true });
+    await press(view, cx);
+    assert.deepEqual(globalThis.__exec[1][1], ["open", "quest", "--active"]);
+  } finally { delete globalThis.__agents; hooks.deregister(); }
 });

@@ -726,7 +726,8 @@ test("panel: a coordinator that reports comes to the map, the orchestrator walks
     seen.visitor ||= Boolean(a);
     seen.atMap ||= boss().col === map.col && boss().row === map.row;
     seen.said ||= Boolean(a?.say);
-    for (const x of p.view.actors.values()) if (x.card === "orchestrator" && !x.street && x.state !== "walk") assert.ok(isWalkable("orchestrator", x.col, x.row) || x.name === "coordinator", `${x.name} stands in furniture`);
+    // Standing or on the way: a tile is free floor, or the desk's chair.
+    for (const x of p.view.actors.values()) if (x.card === "orchestrator" && !x.street) assert.ok(isWalkable("orchestrator", x.col, x.row) || (x.col === desk.col && x.row === desk.row), `${x.name} is in furniture at ${x.col},${x.row}`);
   }
   assert.deepEqual(seen, { atMap: true, said: true, visitor: true });
   assert.equal(p.view.actors.get("trust"), undefined, "gone back to its house");
@@ -742,4 +743,22 @@ test("panel: the screens move only while the orchestrator sits at its desk, and 
   p.view.reduceMotion = true;
   tree = p.step(2);
   assert.equal(loops(tree, "map-"), 0);
+}));
+
+test("panel: side quests arriving, growing and finishing move no other room, and the orchestrator does not leave by the gate", () => panel(async (open) => {
+  const p = open();
+  const places = (tree) => Object.fromEntries(rooms(tree).map((id) => [id, byId(tree, `hall-card-${id}`).calls.filter((c) => c[0] === "left" || c[0] === "top").map((c) => c.join(" ")).join(", ")]));
+  p.show(snap(undefined));
+  const before = places(p.step(2));
+  assert.ok(before.keep && Object.keys(before).length > 3 && Object.values(before).every(Boolean), JSON.stringify(before));
+  const same = (now, what) => { for (const [id, at] of Object.entries(before)) assert.equal(now[id === "keep" ? "orchestrator" : id], at, `${what}: ${id} moved`); };
+  p.show(snap(HALL_VIEW()));
+  const tree = p.step();
+  const boss = p.view.actors.get("coordinator"), desk = slotOf("orchestrator", "keep-1");
+  assert.deepEqual([boss.card, boss.col, boss.row, boss.street, boss.state !== "walk"], ["orchestrator", desk.col, desk.row, null, true], "it is simply at its desk");
+  same(places(tree), "with side quests");
+  const more = HALL_VIEW();
+  more.sideQuests = [{ ...more.sideQuests[0], state: "done", working: 0 }, more.sideQuests[1], { id: "s3", name: "Late", state: "working", working: 1 }];
+  p.show(snap(more));
+  same(places(p.step(3)), "one finished, one added");
 }));
