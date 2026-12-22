@@ -171,6 +171,8 @@ test('an agent that hides or changes its terminal id is still no person: its cha
   assert.equal((await app.pause(s.id)).paused, 'you', 'the button works, also when Herdr was opened from an agent');
   updateMembers(s.appHome, s.id, (m) => { m.members.build.status = 'killed'; });
   assert.equal((await srv.pause(s.id, { resume: true })).paused, null, 'a chat that is in no quest is the person\'s');
+  updateMembers(s.appHome, s.id, (m) => { m.members.build.status = 'working'; });
+  assert.equal((await s.make(undefined, { hostCommandRe: /node/, parentPids: () => [] }).pause(s.id)).paused, 'you', 'a Mac too busy to answer does not stop the person');
 });
 
 test('an agent whose setup failed gets its first brief after Resume, not during the pause', async () => {
@@ -307,4 +309,78 @@ test('how many work at once follows who is at work and the free memory, up to 12
   await assert.rejects(s.add('build-2', { workspace: 'split', step: '2' }), /12 is the most/);
   s.die('old-5');
   await s.add('build-2', { workspace: 'split', step: '2' });
+});
+
+// ---- The plan: what is asked before the person sees it, and what is saved when they approve ----
+
+const TWO = [{ name: 'The house', coordinator: 'housec', steps: '1, 2' }, { name: 'Trust', coordinator: 'trustc', steps: '3', after: 'The house' }];
+const THREE_STEPS = [{ id: 1 }, { id: 2, after: 'Step 1' }, { id: 3 }];
+const proposed = async (plan, change = (t) => t) => {
+  const s = setup();
+  s.write(change(planText(plan)));
+  await s.start();
+  return { s, r: await s.call('swarm_propose') };
+};
+
+test('propose: more than 5 building steps asks for side quests or the person\'s no; a smaller quest hears nothing of them', async () => {
+  const six = { steps: [1, 2, 3, 4, 5, 6].map((id) => ({ id })) };
+  assert.match((await proposed(six)).r.failures.join(), /6 building steps.*side quests/);
+  assert.equal((await proposed(six, (t) => `${t}\n## Side quests\n- none\n`)).r.ok, true);
+  const { s, r } = await proposed({ steps: six.steps.slice(1) });
+  assert.deepEqual([r.ok, /side quest/i.test(JSON.stringify(r))], [true, false]);
+  await s.srv.approve(s.id);
+  assert.deepEqual([s.lists(), s.plan().sideQuests, s.run().limit, fs.existsSync(path.join(s.appHome, 'data', 'herdr-swarm', s.id, 'side-quests.json'))], [null, undefined, null, false]);
+  assert.doesNotMatch(JSON.stringify([s.plan(), s.posts()]), /side.?quest/i);
+});
+
+test('propose: everything wrong with the side quests is told before the person sees the plan', async () => {
+  const bad = (plan, change) => proposed({ steps: THREE_STEPS, quests: TWO, ...plan }, change).then(({ r }) => (r.failures ?? []).join('\n'));
+  assert.equal(await bad(), '');
+  assert.match(await bad({ quests: [TWO[0], { ...TWO[1], steps: '7' }] }), /step 7, which is not in the plan/);
+  assert.match(await bad({}, (t) => t.replace(/^- trustc.*\n/m, '')), /@trustc coordinates "Trust".*"- trustc \(coordinator\): /);
+  assert.match(await bad({}, (t) => t.replace('trustc (coordinator)', 'trustc (verifier)')), /@trustc coordinates "Trust".*"- trustc \(coordinator\): /);
+  assert.match(await bad({ limit: 'leave: 30%' }), /claude does not show how much quota is left.*agent runs/);
+  assert.match(await bad({ limit: 'spend little' }), /not readable/);
+  assert.match(await bad({ steps: [...THREE_STEPS.slice(0, 2), { id: 3, owns: '/nowhere/x' }] }), /step 3 \(part-3\) changes \/nowhere\/x, which is in no git repository/);
+  assert.equal(await bad({ steps: [...THREE_STEPS.slice(0, 2), { id: 3, owns: 'src/p1/' }] }), '', 'the order of the side quests is the order of their steps');
+  const s = setup({ steps: THREE_STEPS, quests: TWO });
+  fs.rmSync(path.join(s.cwd, '.git'), { recursive: true });
+  await s.start();
+  assert.match((await s.call('swarm_propose')).failures.join(), /side quests need git/);
+});
+
+test('approve saves the lists, the level, the repos and the quota limit; the lists that are lost start nobody', async () => {
+  const s = setup();
+  const other = path.join(s.tmp, 'api');
+  fs.mkdirSync(other);
+  execFileSync('git', ['-C', other, 'init', '-q', '-b', 'main']);
+  const otherSha = s.commit(other, { 'a.js': '1\n' });
+  fs.mkdirSync(path.join(s.cwd, 'sub'));
+  fs.symlinkSync(s.cwd, path.join(s.tmp, 'link'));
+  s.write({ steps: [{ id: 1 }, { id: 2, owns: `${other}/src/`, after: 'Step 1' }, { id: 3, owns: `${s.tmp}/link/docs/` }], quests: TWO, level: 'Standard', limit: 'agent runs: 40' });
+  const sha = s.git('rev-parse', 'HEAD');
+  await s.approve({ cwd: path.join(s.cwd, 'sub') });
+  const lists = s.lists();
+  assert.deepEqual(lists.roots, [{ main: s.cwd, at: s.cwd, start: sha }, { main: other, at: other, start: otherSha }]);
+  assert.deepEqual(lists.repos, [s.cwd, other]);
+  assert.deepEqual(lists.tasks.map((t) => t.owns[0]), [{ repo: s.cwd, path: 'sub/src/p1' }, { repo: other, path: 'src' }, { repo: s.cwd, path: 'docs' }]);
+  assert.deepEqual([Object.keys(lists.tasks[0].lanes), lists.tasks[0].level], [['researcher', 'builder', 'checker', 'prover'], 'Standard']);
+  assert.deepEqual([s.run().limit, s.run().runs, s.plan().sideQuests], [{ leave: null, runs: 40 }, 0, true]);
+  const planJson = path.join(s.appHome, 'data', 'herdr-swarm', s.id, 'plan.json');
+  const { sideQuests, ...older } = JSON.parse(fs.readFileSync(planJson, 'utf8'));
+  fs.writeFileSync(planJson, JSON.stringify(older)); // as a session from before the update saves it
+  assert.equal(s.plan().sideQuests, true, 'an older session that drops it does not turn them off');
+  fs.rmSync(path.join(s.appHome, 'data', 'herdr-swarm', s.id, 'side-quests.json'));
+  await assert.rejects(s.add('housec', { workspace: 'inherit' }), /saved side quests are gone/);
+  assert.deepEqual(s.started(), []);
+});
+
+test('approve: a quest in a worktree has its files under the main folder, and its result in the worktree', async () => {
+  const s = setup();
+  const wt = path.join(s.tmp, 'wt');
+  s.git('worktree', 'add', '-q', '-b', 'quest', wt);
+  s.write({ steps: THREE_STEPS, quests: TWO });
+  await s.approve({ cwd: wt });
+  assert.deepEqual([s.lists().roots[0].main, s.lists().roots[0].at], [s.cwd, wt]);
+  assert.deepEqual(s.lists().tasks[0].owns, [{ repo: s.cwd, path: 'src/p1' }]);
 });

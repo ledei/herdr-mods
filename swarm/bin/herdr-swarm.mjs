@@ -10,7 +10,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { addDesign, readDesigns, removeDesign } from '../lib/designs.mjs';
-import { COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, disputesIn, namesFinding, parseSteps, stageOf, stepFor, stepName } from '../lib/gate.mjs';
+import { COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, disputesIn, namesFinding, parseSteps, normPath, section, stageOf, stepFor, stepName } from '../lib/gate.mjs';
 import {
   DEFAULT_FAILOVER_ORDER,
   VALID_PROVIDERS,
@@ -51,7 +51,7 @@ import {
   writeMembers,
   writePlan,
 } from '../lib/store.mjs';
-import { EFFORTS, isChecker, leavesPlan, parseAgents, startAs } from '../lib/agents.mjs';
+import { EFFORTS, buildingSteps, isChecker, leavesPlan, parseAgents, startAs } from '../lib/agents.mjs';
 import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecision } from '../lib/decisions.mjs';
 import { clock, quotaOf, readUsage, shownFor, usedUp } from '../lib/quota.mjs';
 import * as sq from '../lib/side-quests.mjs';
@@ -60,6 +60,8 @@ import { AREAS, BUILDER_PROOF, CHECK_NAMES, PROOF_RULE, evidenceReport, gatherEv
 import { RULES, checkSmallJob, frozenAtApproval, keepEval, keepFinishLine, newRules, pipelineFailures, stepsToProve } from '../lib/pipeline.mjs';
 import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
 
+// By its full path, so a changed PATH cannot answer instead.
+const PS = process.platform === 'win32' ? 'ps' : '/bin/ps';
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 // The person's posts are from "user" (as on native boards); agents may not use these senders or kinds.
 const PERSON = 'user';
@@ -123,9 +125,12 @@ export function createServer({
   watchdogMs = 180_000,
   earlyPassMs = [25_000, 60_000],
   hostCommandRe = /herdr-chat/,
-  parentCommand = () => spawnSync('ps', ['-o', 'comm=', '-p', String(process.ppid)], { encoding: 'utf8', timeout: 3000 }).stdout,
+  parentCommand = () => spawnSync(PS, ['-o', 'comm=', '-p', String(process.ppid)], { encoding: 'utf8', timeout: 3000 }).stdout,
+  // This process and all above it; empty when that cannot be read.
   parentPids = () => {
-    const parent = new Map((spawnSync('ps', ['-axo', 'pid=,ppid='], { encoding: 'utf8', timeout: 3000 }).stdout ?? '').split('\n').map((l) => l.trim().split(/\s+/).map(Number)));
+    const ps = spawnSync(PS, ['-axo', 'pid=,ppid='], { encoding: 'utf8', timeout: 10000 });
+    if (ps.status !== 0) return [];
+    const parent = new Map(ps.stdout.split('\n').map((l) => l.trim().split(/\s+/).map(Number)));
     const up = [];
     for (let pid = process.pid; pid > 1 && !up.includes(pid); pid = parent.get(pid)) up.push(pid);
     return up;
@@ -399,7 +404,7 @@ export function createServer({
     let ok = false;
     try {
       process.kill(pid, 0);
-      const ps = spawnSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8', timeout: 3000 });
+      const ps = spawnSync(PS, ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8', timeout: 3000 });
       ok = ps.status === 0 && hostCommandRe.test(ps.stdout || '');
     } catch {}
     hostPidCache.set(pid, { at: Date.now(), ok });
@@ -1755,7 +1760,8 @@ export function createServer({
   async function runSwarmPropose(args) {
     const { id } = loadGatePlan(args.swarm_id);
     requireCoordinator(id, 'swarm_propose', 'post what the plan should say to @coordinator instead.');
-    const propose = (models) => withSwarmLock(appHome, id, () => proposeLocked(args, models));
+    const side = await sideFacts(loadGatePlan(id).plan); // asks git, so before the lock
+    const propose = (models) => withSwarmLock(appHome, id, () => proposeLocked(args, models, side));
     const result = propose();
     return result.askModels ? propose(await listedModels()) : result; // asks agy, so outside the lock
   }
@@ -1766,7 +1772,7 @@ export function createServer({
     return Object.fromEntries(['claude', 'agy', 'codex'].map((p) => [p, (all[p] ?? []).map((m) => m.id).filter((m) => m !== 'default')]));
   }
 
-  function proposeLocked(args, models) {
+  function proposeLocked(args, models, side) {
     const { id, plan } = loadGatePlan(args.swarm_id);
     if (plan.approval === false) throw new Error('This quest has approval switched off: nothing to propose.');
     if (!beforeApproval(plan)) throw new Error(`The plan is already approved (stage ${stageOf(plan)}): nothing to propose.`);
@@ -1784,9 +1790,10 @@ export function createServer({
     const { disputes } = councilNow(id, plan);
     const round = plan.council?.round;
     const council = (round?.cites && round.members.length > 1) || Object.keys(disputes).length ? { disputes } : null;
-    const check = text ? checkPlanFile(text, { cwd: plan.cwd, platform, council }) : { failures: [], warnings: [] };
+    if (side && planSha && side.sha !== planSha) throw new Error('The plan file changed while it was being proposed: propose again.');
+    const check = text ? checkPlanFile(text, { cwd: plan.cwd, platform, council, after: side?.after }) : { failures: [], warnings: [] };
     if (text && newRules(plan)) failures.push(...pipelineFailures(text, { plan, questId: id, designs: readDesigns(swarmDir(appHome, id)), models }));
-    failures.push(...check.failures, ...councilFailures(id, plan));
+    failures.push(...check.failures, ...(side?.problems ?? []), ...councilFailures(id, plan));
     questLog.propose(id, { ok: !failures.length, failures, warnings: check.warnings, planFile: plan.planFile });
     if (failures.length) return { swarmId: id, ok: false, failures, warnings: check.warnings, stage: stageOf(plan) };
     questLog.stage(id, { from: stageOf(plan), to: 'council', council: 'awaiting_approval', by: 'swarm_propose' });
@@ -1802,11 +1809,12 @@ export function createServer({
   // this command when the terminal's id is missing or another one. The person's button always may: the app starts this command itself, also when
   // Herdr was opened from an agent's terminal and passes that terminal's id on.
   function refuseAgent(terminal, only = 'Only the person approves a plan', instead = 'wait for the approval instead') {
-    const pids = parentPids();
-    const callers = [...(terminal ? [[terminal, chatIdentity({ terminal })]] : []),
-      ...readChatRegistry().filter((r) => pids.includes(r.pid) && pidAlive(r.pid)).map((r) => [r.terminal, { chatId: r.chatId, ...(r.sessionFile ? { sessionFile: r.sessionFile } : {}) }])];
-    const seats = callers.length ? listSwarms(appHome).flatMap((s) => callers.map(([at, mine]) => ({ at, id: s.swarmId, name: seatIn(s.swarmId, at, mine) }))) : [];
-    const seat = seats.find((x) => x.name);
+    const quests = listSwarms(appHome);
+    const seatOf = (at, mine) => quests.map((s) => ({ at, id: s.swarmId, name: seatIn(s.swarmId, at, mine) })).find((x) => x.name);
+    const chats = readChatRegistry().map((r) => ({ pid: r.pid, seat: r.pid && seatOf(r.terminal, { chatId: r.chatId, sessionFile: r.sessionFile }) })).filter((c) => c.seat);
+    // A Mac that is too busy to answer here must not stop the person, so no answer refuses nobody.
+    const pids = chats.length ? parentPids() : [];
+    const seat = (terminal && seatOf(terminal, chatIdentity({ terminal }))) || chats.find((c) => pids.includes(c.pid) && pidAlive(c.pid))?.seat;
     if (!seat || /\/Herdr\.app\/Contents\/MacOS\/|(^|\/)herdr-app$/.test(String(parentCommand() ?? '').trim())) return;
     throw new Error(`${only}, in the Quest panel. This terminal (${seat.at}) belongs to @${seat.name} of quest "${seat.id}": ${instead}.`);
   }
@@ -1817,8 +1825,10 @@ export function createServer({
     const id = assertValidSwarmId(swarmId);
     if (sha !== undefined && !/^[0-9a-f]{64}$/i.test(sha)) throw new Error('--sha takes the sha256 of the plan text on screen (64 hex characters); leave it out when it is not known.');
     refuseAgent(terminal);
-    const start = await findCommit(readPlan(appHome, id) ?? {}, {}, 'HEAD').catch(() => ({})); // asks git, so before the lock; git never stops the person's approval
-    const { approved, entry } = withSwarmLock(appHome, id, () => approveLocked(id, sha?.toLowerCase(), start));
+    // Both ask git, so before the lock. Git never stops the person's approval of a plan without side quests.
+    const start = await findCommit(readPlan(appHome, id) ?? {}, {}, 'HEAD').catch(() => ({}));
+    const side = await sideFacts(readPlan(appHome, id) ?? {});
+    const { approved, entry } = withSwarmLock(appHome, id, () => approveLocked(id, sha?.toLowerCase(), start, side));
     const { delivered } = await deliver(id, readMembers(appHome, id), entry);
     if (!approved) throw new Error('The plan file changed since it was proposed: it is back to drafting, and the coordinator has been asked to propose it again.');
     return { swarmId: id, stage: 'forge', delivered };
@@ -1826,7 +1836,7 @@ export function createServer({
 
   // Decides and saves. The post goes first: if it cannot be saved the quest still waits, so pressing Approve again works.
   // Not approved when the plan file is no longer the proposed one: then the quest is back to drafting.
-  function approveLocked(swarmId, sha, start) {
+  function approveLocked(swarmId, sha, start, side) {
     const { id, plan } = loadGatePlan(swarmId);
     if (stageOf(plan) !== 'council' || plan.council?.state !== 'awaiting_approval') {
       throw new Error(`Council is not awaiting approval (stage ${stageOf(plan)}${plan.council?.state ? `, ${plan.council.state}` : ''}): nothing to approve.`);
@@ -1834,17 +1844,21 @@ export function createServer({
     const post = (kind, text) => appendPost(appHome, id, { ts: now(), from: 'council', to: ['coordinator'], text: `@coordinator ${text}`, channel: 'system', kind });
     // The person approves what was proposed: a plan file changed or broken since then goes back to drafting.
     const { text, sha: onDisk } = readPlanFile(plan.planFile) ?? { text: null };
-    const changed = text === null || (plan.council.planSha ? onDisk !== plan.council.planSha : !checkPlanFile(text, { cwd: plan.cwd, platform }).ok);
-    if (changed) {
-      const entry = post('system', 'The person pressed Approve, but the plan file changed since swarm_propose: the Council is back to drafting. Check the plan and call swarm_propose again, then wait.');
+    const changed = text === null || (plan.council.planSha ? onDisk !== plan.council.planSha : !checkPlanFile(text, { cwd: plan.cwd, platform, after: side?.after }).ok);
+    const wrong = !changed && side?.quests ? side.problems : [];
+    if (changed || wrong.length) {
+      const entry = post('system', `The person pressed Approve, but ${changed ? 'the plan file changed since swarm_propose' : `the side quests cannot start: ${wrong.join('; ')}`}: the Council is back to drafting. Check the plan and call swarm_propose again, then wait.`);
       const stage = Object.keys(readMembers(appHome, id)?.members ?? {}).length ? 'archive' : 'summons';
-      questLog.stage(id, { from: 'council', to: stage, council: 'drafting', by: 'swarm_approve', reason: 'plan changed' });
+      questLog.stage(id, { from: 'council', to: stage, council: 'drafting', by: 'swarm_approve', reason: changed ? 'plan changed' : 'side quests' });
       updatePlan(appHome, id, (p) => Object.assign(p, { stage, council: draftingCouncil(p), updatedAt: now() }));
       return { approved: false, entry };
     }
     // Checked after that, or someone reading an edited plan nobody proposed would be refused for ever.
     if (sha && sha !== onDisk) throw new Error('The plan changed after you opened it. Nothing was approved: read the new version, then press Approve again.');
-    const frozen = newRules(plan) ? { ...frozenAtApproval(text), ...(start.sha ? { start: { repo: start.repo, sha: start.sha } } : {}) } : {};
+    const frozen = newRules(plan) ? { ...frozenAtApproval(text), ...(start.sha ? { start: { repo: start.repo, sha: start.sha } } : {}), ...(side?.quests ? { sideQuests: true } : {}) } : {};
+    // The lists first: a quest that says it has side quests always has them.
+    if (side?.quests) writeLists(appHome, id, { ...sq.newSideQuests(side.quests, { level: frozen.proofLevel }), roots: side.roots });
+    if (side?.limit) updateRun(appHome, id, (r) => { r.limit = { leave: side.limit.leave, runs: side.limit.runs }; r.runs = 0; });
     // One is there already when an earlier press was stopped before it saved the plan.
     const entry = readPosts(appHome, id).findLast((p) => p.kind === 'approved')
       ?? post('approved', 'The person approved the plan. Spawn the writers and verifiers now and run to the report without asking.');
@@ -2714,6 +2728,72 @@ export function createServer({
     const { delivered = [] } = result.entry ? await deliver(id, readMembers(appHome, id), result.entry) : {};
     if (resume) await sendHeld(id);
     return { ...result.answer, delivered };
+  }
+
+  // ---- Side quests: what the disk and git say about the ones in the plan ----
+
+  /** The repository of a folder: `at` is the checkout it is in, `main` the main folder that all worktrees share. null outside git. */
+  async function repoOf(dir) {
+    const out = await gitIn(dir)(['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir']);
+    if (out.code !== 0) return null;
+    const [at, common] = out.stdout.trim().split('\n');
+    return { main: path.basename(common) === '.git' ? path.dirname(common) : at, at };
+  }
+
+  /** A path without links, also when its end is not there yet: { dir, full }, where `dir` is the nearest folder that exists. */
+  function onDisk(full) {
+    for (let d = full; ; d = path.dirname(d)) {
+      try {
+        const real = fs.realpathSync.native(d);
+        return { dir: fs.statSync(real).isDirectory() ? real : path.dirname(real), full: path.join(real, path.relative(d, full)) };
+      } catch { if (path.dirname(d) === d) return { dir: d, full }; }
+    }
+  }
+
+  /**
+   * The side quests and the quota limit of the plan file as it is now: { sha, quests, limit, roots, problems, after }.
+   * `quests` is null without side quests, `roots` are the repositories they work in, `after` is for checkPlanFile.
+   */
+  async function sideFacts(plan) {
+    const file = newRules(plan) && plan.planFile ? readPlanFile(plan.planFile) : null;
+    if (!file) return null;
+    const { text, sha } = file;
+    const problems = [];
+    const agents = parseAgents(text)?.agents ?? {};
+    const steps = parseSteps(text);
+    const limit = sq.readQuotaLimit(text);
+    if (limit) problems.push(...limit.problems, ...sq.limitProblems(limit, providersInUse({ agents }, {})));
+    const building = buildingSteps(steps, agents).map((s) => s.id);
+    const facts = { sha, quests: null, limit, roots: [], problems };
+    const cwd = path.resolve(plan.cwd || process.cwd());
+    const home = env.HOME || os.homedir();
+    if (!sq.readSideQuests(text, { repos: [cwd] })) {
+      const ask = plan.smallJob ? null : sq.suggestSideQuests({ building: building.length, answered: section(text, 'Side quests') !== null });
+      return ask ? { ...facts, problems: [...problems, ask] } : facts;
+    }
+    const placeOf = (owned) => { const p = normPath(owned, { platform, home }); return onDisk(path.isAbsolute(p) ? p : path.join(cwd, p)); };
+    const looked = new Set();
+    for (const { dir } of [onDisk(cwd), ...steps.flatMap((s) => s.owns).map(placeOf)]) {
+      if (looked.has(dir)) continue;
+      looked.add(dir);
+      const repo = await repoOf(dir);
+      if (repo && !facts.roots.some((r) => r.main === repo.main)) facts.roots.push({ ...repo, start: (await gitIn(repo.at)(['rev-parse', 'HEAD'])).stdout.trim() });
+      if (!facts.roots.length) return { ...facts, problems: [...problems, `side quests need git, to see what changed, and ${cwd} is in no git repository with a commit`] };
+    }
+    const real = (p) => {
+      const { full } = onDisk(p);
+      const root = facts.roots.find(({ at }) => full === at || full.startsWith(`${at}/`));
+      return root ? path.join(root.main, path.relative(root.at, full)) : full;
+    };
+    const quests = sq.readSideQuests(text, { repos: facts.roots.map((r) => r.main), cwd, real, home, platform, building });
+    problems.push(...quests.problems);
+    for (const t of quests.tasks) for (const o of t.owns.filter((x) => !x.repo)) problems.push(`step ${t.id} (${t.name}) changes ${o.path}, which is in no git repository: nobody could see what changed there`);
+    for (const q of quests.quests.filter((x) => x.coordinator)) {
+      if (!/^coordinator\b/i.test(agents[q.coordinator]?.role ?? '')) problems.push(`@${q.coordinator} coordinates "${q.name}" and needs its line in "## Agents": "- ${q.coordinator} (coordinator): <provider> <model> <effort>, because <reason>"`);
+    }
+    const questOf = (id) => quests.quests.find((q) => q.steps.includes(id));
+    const after = (id) => quests.quests.filter((q) => questOf(id)?.after.includes(q.id)).flatMap((q) => q.steps).filter((x) => steps.some((s) => s.id === x));
+    return { ...facts, quests, problems, after };
   }
 
   const TOOLS = [

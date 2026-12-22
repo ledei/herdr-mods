@@ -4,7 +4,7 @@
 import { beforeApproval } from './gate.mjs';
 
 const FROM_START = ['rules', 'smallJob'];
-const WORDS = { smallJob: 'small job', finishLine: 'finish line', agents: 'models and efforts', building: 'steps', proof: 'proof and judging points', proofLevel: 'proof level', start: 'commit at the approval' };
+const WORDS = { smallJob: 'small job', finishLine: 'finish line', agents: 'models and efforts', building: 'steps', proof: 'proof and judging points', proofLevel: 'proof level', start: 'commit at the approval', sideQuests: 'side quests' };
 
 const pick = (from, fields) => Object.fromEntries(fields.filter((f) => from[f] !== undefined).map((f) => [f, from[f]]));
 

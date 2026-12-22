@@ -27,14 +27,15 @@ const spell = (p, fold) => (fold ? p.normalize('NFC').toLowerCase() : p);
 const rootOf = (repo, fold) => spell(String(repo), fold).replace(/\/+$/, '');
 
 /**
- * Where an `owns` path of the plan is. `repos` are the main folders of the quest's repos, its own first. This code asks no
- * disk, so it does not know links: the caller resolves them in `repos` before it asks, and in each task's `owns` after.
+ * Where an `owns` path of the plan is. `repos` are the main folders of the quest's repos, its own first, and `cwd` is the
+ * folder the plan's paths start from. This code asks no disk, so `real` says where a path is: without links, and in the
+ * main folder of its repo when it is in a worktree.
  */
-function placeOf(owned, { repos, home, platform }) {
+function placeOf(owned, { repos, cwd = repos[0], home, platform, real = (p) => p }) {
   const fold = folds(platform);
   const roots = repos.map((r) => rootOf(r, fold));
   const norm = spell(normPath(owned, { platform, home }), fold);
-  const full = path.posix.isAbsolute(norm) ? norm : path.posix.join(roots[0], norm).replace(/\/+$/, '');
+  const full = spell(real(path.posix.isAbsolute(norm) ? norm : path.posix.join(cwd, norm)), fold).replace(/(.)\/+$/, '$1');
   const repo = roots.filter((r) => full === r || full.startsWith(`${r}/`)).sort((a, b) => b.length - a.length)[0];
   return repo === undefined ? { repo: '', path: full } : { repo, path: full.slice(repo.length + 1) };
 }
@@ -84,9 +85,9 @@ function reaches(next, from, to, seen = new Set()) {
 /**
  * The plan's "## Side quests" section: { kind, journey, quests, tasks, main, problems }; null for a quest without them.
  * `main` are the steps that stay with the orchestrator. `building` are the ids of the building steps (all when left out).
- * Links are not followed, see placeOf.
+ * For `cwd` and `real` see placeOf.
  */
-export function readSideQuests(text, { repos, home = '', platform = 'darwin', building = null }) {
+export function readSideQuests(text, { repos, cwd, real, home = '', platform = 'darwin', building = null }) {
   const found = listUnder(text, 'side quests');
   if (!found || /^none\b/i.test(found[0]?.text ?? '')) return null;
   const problems = [];
@@ -154,7 +155,7 @@ export function readSideQuests(text, { repos, home = '', platform = 'darwin', bu
       else if (there === q) add(after, other.id);
       else add(order.get(q.id), there.id); // side quests wait for each other as a whole, so none is left half done
     }
-    plan.tasks.push({ id: s.id, name: stepName(s), quest: q.id, owns: s.owns.map((p) => placeOf(p, { repos, home, platform })), after });
+    plan.tasks.push({ id: s.id, name: stepName(s), quest: q.id, owns: s.owns.map((p) => placeOf(p, { repos, cwd, real, home, platform })), after });
   }
   for (const q of plan.quests) q.after = order.get(q.id);
 
