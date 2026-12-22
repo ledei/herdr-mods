@@ -797,7 +797,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
       try {
         waiting();
         await show("# Another quest", { planFile: "/tmp/other/plan.md" });
-        assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("proposed")]], "a plan of another quest is not what is approved here");
+        assert.deepEqual(await press(), [], "a plan of another quest is not what is approved here: Approve waits for this one");
         for (const text of ["# Plan", "\ufeff# Plan\r\n- one\r\n"]) {
           view.planFor = null; // as after another quest was shown
           await show(text);
@@ -865,11 +865,64 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
         assert.equal(view.planText, "# Plan 6");
         clock += 1100;
         waiting({ planSha: null });
-        view.planPath = view.planText = null;
+        view.planPath = PLAN.planFile;
+        view.planText = null; // it could not be read
         execCalls.length = 0;
         findNode(view.render(cx), "approve-run").handlers.click({}, cx);
         await wait();
         assert.deepEqual(execCalls.find(([, a]) => a[0] === "approve")[1], ["approve", "s-live"], "no sha known: neither the flag nor an empty value");
+        // While the plan is still loading Approve waits, in words too; loading always ends.
+        const button = () => { const n = findNode(view.render(cx), "approve-run"); return [n.children[0], n.ops.accessibility_label[0]]; };
+        const planBody = () => { view.viewMode = "plan"; const tree = view.render(cx); view.viewMode = "studio"; return findNode(tree, "plan-md")?.ops.text[0] ?? findNode(tree, "plan-loading")?.children[0]; };
+        const READY = ["Approve and run", "Approve and run"], LOADING = ["Loading the plan…", "Loading the plan"];
+        const start = (file) => { // the quest comes on screen, its plan is being read
+          waiting();
+          view.planFor = "s-before"; view.planText = "# The quest before"; view.planPath = file ?? PLAN.planFile;
+          const read = Promise.withResolvers(), n = timers.after.calls.length;
+          globalThis.__testPlanText = read.promise;
+          view.syncPlanFile(PLAN, cx);
+          return { ...read, giveUp: () => timers.after.calls.slice(n).filter((t) => t.ms >= 2000 && t.ms <= 5000).forEach((t) => t.fn(cx)) };
+        };
+        clock += 5000;
+        for (const file of [undefined, "/tmp/before/plan.md"]) { // two quests may even share the file
+          const read = start(file);
+          assert.deepEqual(button(), LOADING);
+          assert.equal(planBody(), "Loading the plan…", "not the plan of the quest before");
+          assert.deepEqual(await press(), [], "nothing is approved unseen");
+          read.resolve("# This quest");
+          await wait();
+          assert.deepEqual([button(), planBody()], [READY, "# This quest"]);
+          assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("# This quest")]]);
+          read.giveUp();
+          assert.equal(view.planText, "# This quest", "the time limit is only for a plan that did not come");
+        }
+        start().reject(new Error("not UTF-8"));
+        await wait();
+        assert.deepEqual(button(), READY, "a plan that cannot be shown can still be approved");
+        assert.match(planBody(), /^\*Could not read/);
+        const hung = start();
+        view.syncPlanFile(PLAN, cx); // the next poll
+        assert.deepEqual(button(), LOADING);
+        hung.giveUp();
+        assert.deepEqual(button(), READY, "a read that hangs counts as failed");
+        assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("proposed")]]);
+        hung.resolve("# Late but here");
+        await wait();
+        assert.deepEqual([planBody(), Boolean(note())], ["# Late but here", true], "it came after all: shown, with the note and the rest");
+        assert.deepEqual(await press(), []);
+        clock += 1100;
+        assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("# Late but here")]]);
+        const left = start(), gone = left.giveUp;
+        view.snapshot = { ...view.snapshot, selected: { ...view.snapshot.selected, swarmId: "s-next" } };
+        view.planFor = "s-next"; view.planText = "# Next";
+        gone();
+        assert.equal(view.planText, "# Next", "a time limit of the quest before changes nothing here");
+        // A quest without a plan file has nothing to load.
+        waiting();
+        delete view.snapshot.selected.plan.planFile;
+        view.planFor = "s-before";
+        assert.deepEqual(button(), READY);
+
         // A small job has no Council to revise its plan.
         const words = () => { const out = []; const go = (n) => (typeof n === "string" ? out.push(n) : (n?.__node ?? n)?.children?.forEach(go)); go(findNode(view.render(cx), "plan-approval")); return out.join(" "); };
         waiting();
