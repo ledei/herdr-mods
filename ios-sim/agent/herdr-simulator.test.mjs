@@ -724,3 +724,10 @@ test('mark: drawing is no try for the stuck rule: it neither counts nor resets',
   for (const x of [1, 2]) { assert.equal((await tapAt(w, x)).code, 0); assert.equal((await markWith(w, { marks: [BOX] })).ok, true); }
   assert.match((await tapAt(w, 3)).stderr, STUCK);
 });
+
+test('mark: a pause or a Take back that comes while the marks are cleared still stops the action', async (t) => {
+  const w = as(world(), 't7'), h = header(w);
+  await overlay(w, t, undefined, () => { h.pause(); return { marks: 0 }; });
+  assert.match((await tapAt(w, 1)).stderr, PAUSED);
+  assert.equal(acted(w).length, 0);
+});

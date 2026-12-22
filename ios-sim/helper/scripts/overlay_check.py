@@ -618,6 +618,12 @@ t = time.time()
 c.send({"op": "rotate", "dir": "left"})
 r = c.wait("rotation", 12, after=t)
 check("rotate-left-back-upright", r and r["value"] == "upright", f"{r}")
+# Turned from outside the panel, as an app or another program does.
+cleared_by("a-turn-from-elsewhere", lambda: subprocess.run([binary, "rotate", "--device", udid, "landscapeLeft"], capture_output=True))
+t = time.time()
+subprocess.run([binary, "rotate", "--device", udid, "portrait"], capture_output=True)
+r = c.wait("rotation", 12, after=t, pred=lambda e: e["value"] == "upright")
+check("turned-back-upright", r)
 
 # MARK: visibility
 

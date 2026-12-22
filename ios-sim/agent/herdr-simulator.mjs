@@ -239,8 +239,14 @@ async function mark(a) {
   return { ok: true, device: d.id, platform: d.platform, marks: r.marks };
 }
 
-/** The screen is about to change under the marks, and they cannot follow it: they go first. Never stops the action. */
-const unmark = async (d) => { const key = `simulator:${d.id}`; if (shownOn(key)?.marks) await overlaySay({ key, clear: true }, 1000); };
+/** The screen is about to change under the marks, and they cannot follow it: they go first. True when the overlay was asked:
+ *  that is a wait, so the caller checks again that it may act. */
+async function unmark(d) {
+  const key = `simulator:${d.id}`;
+  if (!shownOn(key)?.marks) return false;
+  await overlaySay({ key, clear: true }, 1000);
+  return true;
+}
 
 // ---- devices ----
 
@@ -367,7 +373,7 @@ const act = async (op, a, fn) => {
   const early = id ? markOf({ platform: 'ios', id }) : null;
   const d = await resolve(a.device);
   if (terminal && d.platform === 'ios' && d.id !== id) keepIn('ids', a.device, d.id);
-  await counted(op, a, d, async (d) => { await unmark(d); return fn(d); }, d.id === id ? early : null);
+  await counted(op, a, d, async (d) => { if (await unmark(d)) { await panelGate(); await pauseCheck(d); } return fn(d); }, d.id === id ? early : null);
   return { ok: true, device: d.id, platform: d.platform };
 };
 
