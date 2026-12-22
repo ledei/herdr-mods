@@ -59,6 +59,7 @@ Text can use these placeholders: `{prompt}`, `{steers}` (the steers folded in so
   - `"task": { "lines": [...], "everyMs" }`: a long Bash.
     - It emits `task_started`, then answers `get_task_output` with the output so far, then `task_notification`.
   - `"durationMs"`: the tool takes this long.
+- `{ "server": { "name", "input", "result" } }`: a tool the API runs (`server_tool_use`), its `<name>_tool_result` in the same message; no `result`: never answered.
 - `{ "subagent": { "description", "type", "prompt", "steps": [{ "tool" … } | { "text" } | { "sleep": ms }], "report", "background" } }`: an `Agent` call with nested records (`parent_tool_use_id`), a subagent transcript, and a report.
   - Live, a nested tool result carries no `tool_use_result`, as the real CLI's don't. The transcript has `toolUseResult`.
   - `"background": true`: the call answers `async_launched` at once and the turn goes on. The nested steps run alongside it, and the turn's `result` waits for them.

@@ -243,7 +243,7 @@ export class Terminal {
         return null;
       case "tool":
         if (it.status === "pending" || it.status === "running") return null;
-        return `· ${it.title} ${it.status === "done" ? "✓" : "✗"}`;
+        return `· ${it.title} ${it.status === "done" ? "✓" : it.noResult ? "(no result)" : "✗"}`;
       case "notice":
         return `${it.level === "info" ? "·" : "!"} ${it.text}`;
       case "custom":

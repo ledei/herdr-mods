@@ -223,6 +223,7 @@ type Item =
   | { id; kind: "tool"; ts; toolCallId: string; name: string;
       title: string;              // one line: "$ ls -la", "Read src/x.ts:10-40", "Edit src/x.ts", "mcp figma · get_file"
       status: "pending" | "running" | "done" | "error";
+      noResult?: true;            // v3.16
       args: string;               // pretty JSON, bounded
       output: string;             // text output, bounded (tail kept); ANSI stripped
       outputTruncated: boolean;   // full text via op "tool_output"
@@ -873,7 +874,7 @@ A Markdown image in an assistant message is a block of its own, where the agent 
 - **The host** (host/mdimages.ts finds them, host/pictures.ts checks and copies) takes an absolute path, `~/`,
   `file://`, or one relative to the chat's folder; spaces are fine. Syntax inside code stays text. In a table the cell
   gets a link and the picture follows the table. A half-written image is held back while the answer streams.
-- **Never the web:** an `http(s)` picture becomes a link, and nothing is requested. `data:`, other schemes and
+- **Never the web:** an `http(s)` picture becomes a link, and nothing is requested.  Reference images and HTML media are escaped, so no view can load them either. `data:`, other schemes and
   network paths (`//host`, `/net/`) aren't read.
 - **The answer is untrusted:** only a regular file whose content is a PNG, JPEG, WebP or GIF, within the limits below.
 - **Kept:** the copy goes to `<stateDir>/pictures/`, so a reopened chat shows it when the original has changed or gone.
@@ -885,3 +886,13 @@ A Markdown image in an assistant message is a block of its own, where the agent 
 |---|---|
 | a file | 20 MB, 16384 px a side, 120 M pixels over all frames |
 | pictures in one message | 20 (the rest are links) |
+
+## v3.16: a call with no result (additive)
+
+`noResult: true` on a tool item, always with `status: "error"`: the call ended with no result (Stop, a crash, or the
+agent sent none), so the tool reported no error. The mod shows it grey and doesn't count it as failed; an older mod
+shows an error, as before. A result that comes late clears it.
+
+Claude's server tools (the advisor, web search, a connector's: `server_tool_use`, `mcp_tool_use`) are tool items like
+any other. Their result is a `*_tool_result` block in the assistant's own message. `encrypted_content` never leaves
+the adapter.
