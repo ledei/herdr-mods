@@ -2,10 +2,11 @@
 // Reads shared("swarm.quest"), published by the swarm mod, keyed by '<terminal>|<cwd>'. No timers except the 4 s "completed" hold.
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { agents, appHome, exec, focused, shared, terminals, theme } from "herdr";
+import { agents, appHome, exec, focused, notify, setShared, shared, terminals, theme } from "herdr";
 
 const COMPLETED_MS = 4000;
 const REVIEW = "Waiting for your review"; // the Keep stage: the work is in, the person reviews it
+const NOT_CLOSED = "swarm.notclosed"; // the Quest panel's card for a quest whose records could not be copied
 
 /** Same formula as swarm/mod/main.js context(): the chat in focus is every agent terminal in the focused tab. */
 export function chatKey() {
@@ -64,6 +65,10 @@ export default class QuestPill extends View {
     return q && q.swarmId !== this.hiddenSwarm ? q : null;
   }
 
+  forgetNotClosed(id) {
+    if (shared(NOT_CLOSED)?.swarmId === id) setShared(NOT_CLOSED, null);
+  }
+
   complete(q, cx) {
     const id = q.swarmId;
     if (this.busyBy[id] || this.blockedBy[id]) return;
@@ -78,6 +83,9 @@ export default class QuestPill extends View {
         try { parsed = JSON.parse(res.stdout); } catch {}
         const data = parsed?.data ?? parsed;
         if (res.code === 0 && parsed?.ok !== false && data?.removed) {
+          this.forgetNotClosed(id);
+          const record = data.record;
+          if (record?.dir) notify({ title: "Quest completed", level: "success", body: `Records saved in ${record.dir}${record.note ? ` (${record.note})` : ""}` });
           if (!this.closed) {
             this.done = { key, title: q.title };
             this.hiddenSwarm = id;
@@ -91,6 +99,12 @@ export default class QuestPill extends View {
           }
         } else if (res.code !== 0 || parsed?.ok === false) {
           this.errorBy[id] = errorLine(res);
+          // The records could not be copied. Only the Quest panel can close without them, so hand it the words and open it.
+          if (parsed?.noRecord === true) {
+            setShared(NOT_CLOSED, { swarmId: id, text: String(parsed.error) });
+            const [terminal] = key.split(/[,|]/); // the chat the button was pressed in, not whichever is in front by now
+            exec(`${appHome()}/bin/herdr-panel`, ["open", "quest", "--terminal", terminal], { timeout: 8000 }).catch(() => {});
+          } else this.forgetNotClosed(id);
         } else {
           // Reply ok but the data stayed: say why when the server did, and keep the button off.
           this.errorBy[id] = data?.failed?.[0]?.error ? firstLine(data.failed[0].error) : "Quest data was not removed";

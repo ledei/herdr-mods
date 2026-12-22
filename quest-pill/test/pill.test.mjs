@@ -30,6 +30,8 @@ const herdr = `
   export const agents = () => [{ address: "t1", tab: "tb1" }];
   export const terminals = () => [{ address: "t1", cwd: "/repo" }];
   export const shared = (k) => globalThis.__shared[k];
+  export const setShared = (k, v) => { globalThis.__shared[k] = v; };
+  export const notify = (n) => { globalThis.__notify.push(n); };
   export const theme = () => new Proxy({}, { get: (_, k) => "#" + String(k) });
   export const exec = async (c, a, o) => { globalThis.__exec.push([c, a, o]); return globalThis.__reply; };
 `;
@@ -48,6 +50,7 @@ const quest = (statuses) => ({
 async function setup() {
   globalThis.__mk = makeEl;
   globalThis.__exec = [];
+  globalThis.__notify = [];
   globalThis.__shared = {};
   const hooks = module.registerHooks({
     resolve(s, c, next) { return ["gpui-kit", "gpui-base", "herdr"].includes(s) ? { url: `test-mock:${s}`, shortCircuit: true } : next(s, c); },
@@ -348,5 +351,62 @@ test("plan steps: a long plan step title stays the title (no owner swap); runnin
     byId(el, "quest-pill").handlers.click({}, cx);
     el = view.render(cx);
     assert.match(textOf({ __node: byId(el, "qp-step-1") }), new RegExp(long));
+  } finally { hooks.deregister(); }
+});
+
+const reply = (code, body) => ({ code, stdout: JSON.stringify(body), stderr: "" });
+const press = async (view, cx) => { byId(view.render(cx), "qp-complete").handlers.click({}, cx); await flush(); };
+
+test("completing a quest says where its records were saved", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    globalThis.__shared["swarm.quest"] = { [KEY]: quest(["done"]) };
+    globalThis.__shared["swarm.notclosed"] = { swarmId: "q1", text: "Not closed: old words" };
+    globalThis.__reply = reply(0, { ok: true, data: { removed: true, record: { dir: "/notes/quests/q1", note: "in the app folder" } } });
+    await press(view, cx);
+    assert.deepEqual(globalThis.__notify, [{ title: "Quest completed", level: "success", body: "Records saved in /notes/quests/q1 (in the app folder)" }]);
+    assert.equal(globalThis.__shared["swarm.notclosed"], null, "the Quest panel's card goes with it");
+  } finally { hooks.deregister(); }
+});
+
+test("an engine that keeps no records adds no toast", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    globalThis.__shared["swarm.quest"] = { [KEY]: quest(["done"]) };
+    globalThis.__reply = reply(0, { ok: true, data: { removed: true } });
+    await press(view, cx);
+    assert.deepEqual(globalThis.__notify, []);
+  } finally { hooks.deregister(); }
+});
+
+test("a failed copy shows the words and opens the Quest panel, where Close without saving is; the pill has no such button", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    globalThis.__shared["swarm.quest"] = { [KEY]: quest(["done"]) };
+    const words = "Not closed: plan.md could not be saved: EACCES. Nobody was stopped.\nSecond line";
+    globalThis.__reply = reply(1, { ok: false, error: words, noRecord: true });
+    await press(view, cx);
+    const el = view.render(cx);
+    assert.equal(textOf({ __node: byId(el, "qp-error") }), words.split("\n")[0]);
+    assert.deepEqual(globalThis.__shared["swarm.notclosed"], { swarmId: "q1", text: words });
+    assert.deepEqual(globalThis.__exec[1], ["/h/bin/herdr-panel", ["open", "quest", "--terminal", "t1"], { timeout: 8000 }]);
+    assert.doesNotMatch(textOf(el), /without saving/i);
+    assert.doesNotMatch(JSON.stringify(globalThis.__exec), /withoutRecord|force/);
+    assert.ok(byId(el, "qp-complete").handlers.click, "Complete quest can be pressed again");
+  } finally { hooks.deregister(); }
+});
+
+test("any other refusal opens nothing and drops an older failed-copy card", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    globalThis.__shared["swarm.quest"] = { [KEY]: quest(["done"]) };
+    globalThis.__shared["swarm.notclosed"] = { swarmId: "q1", text: "Not closed: old words" };
+    globalThis.__reply = reply(1, { ok: false, error: "unmerged work in w1" });
+    await press(view, cx);
+    assert.equal(globalThis.__exec.length, 1);
+    assert.equal(globalThis.__shared["swarm.notclosed"], null);
+    globalThis.__shared["swarm.notclosed"] = { swarmId: "other", text: "another quest's" };
+    await press(view, cx);
+    assert.equal(globalThis.__shared["swarm.notclosed"].swarmId, "other", "another quest's card stays");
   } finally { hooks.deregister(); }
 });
