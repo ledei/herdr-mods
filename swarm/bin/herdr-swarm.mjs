@@ -2117,18 +2117,36 @@ export function createServer({
   }
 
   // CLI only (not a tool): record or drop an approved design for a quest. The person approves a design; the coordinator records it.
-  function runSwarmDesign(swarmId, action, rest) {
-    const { id } = loadGatePlan(swarmId);
+  // What the person approved with the plan stays as it is after that; one that comes later is saved beside it, and nobody approved it.
+  const runSwarmDesign = (swarmId, action, rest) => withSwarmLock(appHome, assertValidSwarmId(swarmId), () => designLocked(swarmId, action, rest));
+  function designLocked(swarmId, action, rest) {
+    const { id, plan } = loadGatePlan(swarmId);
     const dir = swarmDir(appHome, id);
+    const late = newRules(plan) && !beforeApproval(plan);
+    const keep = (saved) => {
+      if (late && saved) throw new Error(`The design "${saved.title}" (${saved.board}) ${saved.late ? 'was added after the approval, and the board says so' : 'was approved with the plan'}: nobody changes or removes it now. Is another version needed? Save it as a board with another name and add that one: the report then says that it was not approved.`);
+    };
     const opt = (flag) => { const i = rest.indexOf(flag); return i >= 0 ? rest[i + 1] : undefined; };
     if (action === 'add') {
       const canvas = opt('--canvas'), board = opt('--board');
       if (!canvas || !board) throw new Error('usage: herdr-swarm design <swarm_id> add --canvas <folder> --board <name> [--title <text>] [--png <file>]');
+      const design = addDesign(dir, { canvas: path.resolve(canvas), board, title: opt('--title'), png: opt('--png') ? path.resolve(opt('--png')) : undefined, late, keep });
       questLog.log('design', { swarmId: id, action: 'add', canvas, board, title: opt('--title') });
-      return { swarmId: id, design: addDesign(dir, { canvas: path.resolve(canvas), board, title: opt('--title'), png: opt('--png') ? path.resolve(opt('--png')) : undefined }) };
+      const { me } = late ? callerIn(id) : {};
+      if (late) {
+        postDecision(id, {
+          kind: 'made',
+          what: `Added the design "${design.title}" (${design.board}) after you approved the plan. You have not approved it.`,
+          why: 'somebody saved it while the quest ran, and that command asks for no reason',
+          evidence: design.snapshot ? path.join(dir, design.snapshot) : `${design.board} in ${design.canvas}, no picture was saved`,
+          undo: 'write in the Quest panel that nobody builds from it',
+        }, (me && seatIn(id, me)) || 'coordinator');
+      }
+      return { swarmId: id, design };
     }
     if (action === 'remove') {
       if (!rest[0]) throw new Error('usage: herdr-swarm design <swarm_id> remove <slug>');
+      keep(readDesigns(dir).find((d) => d.slug === rest[0]));
       questLog.log('design', { swarmId: id, action: 'remove', slug: rest[0] });
       return { swarmId: id, removed: removeDesign(dir, rest[0]).slug };
     }

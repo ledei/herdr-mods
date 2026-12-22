@@ -198,6 +198,72 @@ test('setup: a command for one agent only is the coordinator\'s too, and stands 
   assert.equal(s.posts().filter((p) => p.kind === 'decision').length, 1, 'no command at all is nothing to tell');
 });
 
+// ---- Designs after the approval ----
+
+const png = (words) => Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.from(words)]);
+/** A quest whose plan names one saved design, with `add` and `remove` as an agent or the coordinator runs them. */
+async function designed(args) {
+  const s = setup();
+  s.canvas = path.join(s.tmp, 'canvas');
+  fs.mkdirSync(s.canvas);
+  fs.writeFileSync(path.join(s.canvas, 'canvas.json'), '{}');
+  for (const board of ['Home', 'Later']) fs.writeFileSync(path.join(s.canvas, `${board}.dc.html`), board);
+  s.design = (board, words, by) => {
+    fs.writeFileSync(path.join(s.tmp, 'shot.png'), png(words));
+    return (by ? s.make(s.members()[by].terminal) : s.srv).design(s.id, 'add', ['--canvas', s.canvas, '--board', board, '--png', path.join(s.tmp, 'shot.png')]);
+  };
+  s.remove = (slug, by) => (by ? s.make(s.members()[by].terminal) : s.srv).design(s.id, 'remove', [slug]);
+  s.saved = () => { const dir = path.join(s.appHome, 'data/herdr-swarm', s.id); return [fs.readFileSync(path.join(dir, 'designs.json'), 'utf8'), ...fs.readdirSync(path.join(dir, 'designs')).sort().map((f) => `${f} ${fs.readFileSync(path.join(dir, 'designs', f)).subarray(8)}`)]; };
+  s.write(`${PLAN}## Approved designs\n- \`Home.dc.html\`: the start page\n`);
+  await s.start(args);
+  s.design('Home', 'a first try');
+  s.design('Home', 'what the person saw');
+  return s;
+}
+
+test('designs: after the approval nobody changes or removes a saved one, not the coordinator either', async () => {
+  const s = await designed();
+  assert.equal(await s.failures(), '');
+  await s.srv.approve(s.id);
+  await s.check();
+  const before = s.saved();
+  assert.match(before[1], /^home\.png what the person saw$/);
+  for (const by of [undefined, 'check']) {
+    assert.throws(() => s.design('Home', 'something else', by), /was approved with the plan[^]*another name/);
+    assert.throws(() => s.remove('home', by), /was approved with the plan/);
+  }
+  assert.throws(() => s.remove('gone'), /No approved design "gone"/);
+  assert.deepEqual(s.saved(), before);
+  s.design('Later', 'made on the way');
+  assert.throws(() => s.design('Later', 'swapped'), /was added after the approval[^]*another name/);
+  assert.throws(() => s.remove('later'), /was added after the approval/);
+  assert.match(s.saved().join(), /later\.png made on the way/);
+});
+
+test('designs: one that is added after the approval is posted, told to the builders and listed in the report as not approved', async () => {
+  const s = await designed();
+  await s.call('swarm_propose');
+  await s.srv.approve(s.id);
+  await s.check();
+  s.design('Later', 'made on the way', 'check');
+  const [post] = s.posts().filter((p) => p.kind === 'decision');
+  assert.equal(post.from, 'check');
+  assert.match(post.text, /"Later" \(Later\.dc\.html\)[^]*not approved/);
+  await s.add('core-dev');
+  const brief = s.sent.at(-1).text;
+  assert.match(brief, /Approved designs[^\n]*:\n[^\n]*Home\.dc\.html[^\n]*\n[^\n]*[Nn]ot approved[^\n]*:\n[^\n]*Later\.dc\.html/);
+  await s.post('check', 'VERIFIED step 1'); await s.post('check', 'VERIFIED step 2');
+  await s.call('swarm_report', { text: 'Built.' });
+  assert.match(s.posts().at(-1).text.split('## Decided for you')[1], /"Later" \(Later\.dc\.html\)[^\n]*not approved/);
+});
+
+test('designs: before the approval, and in a quest without one, they change as before', async () => {
+  const s = await designed({ approval: false });
+  assert.match(s.saved()[1], /what the person saw/);
+  s.remove('home');
+  assert.deepEqual(s.posts().filter((p) => p.kind === 'decision'), []);
+});
+
 // ---- Which quests follow these rules ----
 
 test('rules: a gated quest gets the new rules when it is created, and no later swarm_plan call takes them away', async () => {

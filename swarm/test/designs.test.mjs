@@ -125,6 +125,14 @@ test("the picker lists the plan plus every design, oldest first, and a missing s
   assert.equal(pickerModel({ planName: "plan.md", designs: [designs[0]], dir: "/q" }).summary, "plan.md \u00b7 1 design approved");
 });
 
+test("the picker never calls a design approved that was added after the approval", () => {
+  const designs = [{ slug: "a", title: "A", board: "A.dc.html", approvedAt: "2026-12-21T09:00:00Z" }, { slug: "b", title: "B", board: "B.dc.html", approvedAt: "2026-12-22T09:00:00Z", late: true }];
+  const m = pickerModel({ designs, selected: "b" });
+  assert.equal(m.summary, "plan.md \u00b7 1 design approved");
+  assert.deepEqual([m.current.badge, m.designs[1].day], ["Not approved", "not approved"]);
+  assert.match(designsBriefLines([designs[1]], os.tmpdir()).join("\n"), /^[^\n]*[Nn]ot approved/);
+});
+
 test("dayLabel names the day in plain words", () => {
   const now = new Date("2026-12-22T12:00:00");
   assert.equal(dayLabel("2026-12-22T08:00:00", now), "today");

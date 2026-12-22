@@ -1312,11 +1312,11 @@ export default class SwarmStudio extends View {
         div().text_size(12).text_color(p.accent).child(cur.kind === "plan" ? "\u2713" : ""), pickDoc(null)))
       .when(model.designs.length > 0, (el) => el
         .child(div().h(1).mx(4).my(4).bg(p.border))
-        .child(sec("Approved designs"))
+        .child(sec(model.designs.some((d) => d.late) ? "Designs" : "Approved designs"))
         .children(model.designs.map((d) => item(`doc-${d.slug}`, cur.kind === "design" && cur.design.slug === d.slug,
           box(d.thumb ? image(d.thumb).w(44).h(30) : div().text_size(10).text_color(p.dim).child("\u25a2")),
           d.title, `Atelier \u00b7 ${d.board.replace(/\.dc\.html$/, "")}`,
-          div().text_size(10.5).text_color("#34d399").child(d.day), pickDoc(d.slug)))));
+          div().text_size(10.5).text_color(d.late ? p.muted : "#34d399").child(d.day), pickDoc(d.slug)))));
     const picker = Popover.new("doc-menu-popover").anchor("top_left").open(this.docMenuOpen)
       .on_open_change((open, cx) => { this.docMenuOpen = open; cx.notify(); })
       .trigger(trigger).content(menu);
@@ -1335,7 +1335,7 @@ export default class SwarmStudio extends View {
     return v_flex().id("design-doc").w_full().gap(10)
       .child(div().mx(14).rounded(10).overflow_hidden().bg(p.bg).border_1().border_color(p.border).child(preview))
       .child(h_flex().px(14).gap(8).items_center()
-        .child(div().h(20).px(7).flex().items_center().rounded_full().bg(hexAlpha("#34d399", 0.12)).text_size(10.5).font_semibold().text_color("#34d399").child(cur.badge))
+        .child(div().h(20).px(7).flex().items_center().rounded_full().bg(hexAlpha(d.late ? p.muted : "#34d399", 0.12)).text_size(10.5).font_semibold().text_color(d.late ? p.muted : "#34d399").child(cur.badge))
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(p.muted).child(`${d.board.replace(/\.dc\.html$/, "")} \u00b7 version ${String(d.sha ?? "").slice(0, 7) || "unknown"}`))
         .child(this.pill("open-atelier", "Open in Atelier", false, p, () => this.openInAtelier(d), { small: true })));
   }
