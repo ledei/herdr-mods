@@ -221,6 +221,11 @@ keys and text, Home and Back.
   stays portrait, like the home screen, stays upright even when the device is turned, as on iOS.
 - Annotate works as on iOS. Element names come from `uiautomator`, so the first pick takes about 2 seconds; frames are
   in device pixels (`frame 200,559 353×71 px`).
+- Suspected fault, found by reading and not confirmed on an emulator: when the screen shows turned, an agent's `tap` and
+  `swipe` may land in the wrong place on an emulator with gRPC. `describe` gives numbers on the upright screen, but
+  `sendTouch` takes the unturned screen's pixels. `tap` and `swipe` (`android/emulator.mjs:292` and `:301`) pass theirs on
+  as they are; the panel's own clicks are converted (`unrotate`, `android/bridge.mjs:55`). `simulator_mark` uses the
+  upright numbers.
 - Images with 16 KB pages show "This Mac can't run this system image (16 KB pages)." and can't
   be picked.
 
