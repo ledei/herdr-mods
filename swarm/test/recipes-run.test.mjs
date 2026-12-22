@@ -92,13 +92,13 @@ test('question: two researchers meet at the Council first, and what they still d
 test('question: what the person writes at the Keep opens it again without letting anybody write, and it is answered again', async () => {
   const s = await question();
   s.srv = s.make('t1', { env: { ...s.env, HC_TERMINAL_ID: 't1', HERDR_QUEST_LOG: '1' } });
-  await reads(s, 'code');
   await s.call('swarm_report', { text: ANSWER });
   await s.srv.personPost(s.id, 'And on a phone?', { terminal: 't77' });
   assert.equal(s.plan().stage, 'archive');
   const moves = fs.readFileSync(s.srv.questLog.file, 'utf8').split('\n').filter((l) => / quest stage /.test(l)).map((l) => JSON.parse(l.slice(l.indexOf('{'))));
-  assert.deepEqual(moves.slice(-2).map((m) => [m.from, m.to]), [['archive', 'keep'], ['keep', 'archive']]);
+  assert.deepEqual(moves.slice(-2).map((m) => [m.from, m.to]), [['summons', 'keep'], ['keep', 'archive']]);
   await assert.rejects(s.add('dev'), /is a question/);
+  await reads(s, 'map');
   await s.call('swarm_report', { text: ANSWER.replace('twice', 'twice on a phone too') });
   assert.equal(s.plan().stage, 'keep');
   assert.match(last(s), /on a phone too/);
@@ -181,11 +181,23 @@ test('no recipe: the plan is proposed, approved and saved as before, also when i
   assert.ok(!('failedStarts' in s.plan()));
 });
 
+test('no recipe: the roles that recipes add mean nothing there, before and after the approval', async () => {
+  const s = await setup().start();
+  await assert.rejects(s.add('red', { role: 'challenger', workspace: 'reviewer' }), /before approval only role researcher, reviewer or verifier \(/);
+  const t = await setup().approve();
+  const own = { step: '1', provider: 'claude', model: 'opus', effort: 'high', reason: 'one more' };
+  await t.add('red', { role: 'challenger', workspace: 'split', ...own });
+  await t.add('green', { role: 'rival', workspace: 'split', ...own });
+  assert.deepEqual(t.started(), ['red', 'green']);
+  assert.doesNotMatch(t.sent('red'), /Your findings/);
+  assert.equal((await t.call('swarm_switch', { name: 'green', model: 'sonnet', reason: 'it is slow' })).switched.length, 1);
+});
+
 const RIVALS = [...NORMAL, '- rivals: how posts are stored. Agents: red, blue. Judge: umpire. Why: every quest reads the format. Cost: about three times one builder'];
 const TEAM = { agents: ['red (builder): claude opus high, because it is the hard part', 'blue (builder): claude sonnet high, because it sees it another way', 'umpire (judge): claude haiku high, because it made none of them'], steps: [{ id: 1, owner: 'red' }] };
 
 test('plan: everyone who makes a version counts as a builder of that step', async () => {
-  const s = await setup(planOf(RIVALS, TEAM)).approve();
+  const s = await setup(planOf(RIVALS, TEAM)).approve({ recipe: 'build' });
   assert.deepEqual(s.plan().building.map((b) => b.owners), [['red', 'blue']]);
   const two = await setup(planOf(RIVALS, { ...TEAM, steps: [{ id: 1, owner: 'red' }, { id: 2 }] })).approve();
   assert.deepEqual(two.plan().building.map((b) => b.owners), [['red', 'blue'], ['build']], 'and of no other step');
@@ -200,7 +212,7 @@ const report = (s, args = {}) => s.call('swarm_report', { text: 'all of it', ...
 
 /** An approved quest with everything built and tested on the final commit, up to its report. */
 async function built(text, { smallJob } = {}) {
-  const s = await setup(text).approve(smallJob ? { small_job: true } : {});
+  const s = await setup(text).approve({ recipe: 'build', ...(smallJob ? { small_job: true } : {}) });
   s.commit(s.cwd, { 'src/p1/a.js': 'a\n' });
   await s.add('check', { workspace: 'reviewer' });
   const at = s.git('rev-parse', 'HEAD');
@@ -212,7 +224,7 @@ async function built(text, { smallJob } = {}) {
 }
 
 test('challenge: the plan is challenged before the approval, without a seat at the Council, and also in a small job', async () => {
-  const s = await setup(planOf(LINKED)).start({ small_job: true });
+  const s = await setup(planOf(LINKED)).start({ recipe: 'build', small_job: true });
   await reads(s, 'map');
   await assert.rejects(reads(s, 'risk'), /small job has one researcher/);
   await challenger(s, 'red', 'opus');
@@ -221,19 +233,19 @@ test('challenge: the plan is challenged before the approval, without a seat at t
   s.write(planOf(LINKED).replace('size: large', 'size: small'));
   assert.deepEqual((await s.call('swarm_propose')).failures ?? [], []);
   assert.equal((await s.call('swarm_council')).needed, false);
-  const t = await setup().start();
+  const t = await setup().start({ recipe: 'build' });
   await reads(t, 'map');
   await challenger(t, 'red', 'opus');
   await replan(t, { small_job: true });
   assert.equal(t.plan().smallJob, true, 'it is no second researcher');
-  const u = await setup().start({ small_job: true });
+  const u = await setup().start({ recipe: 'build', small_job: true });
   await challenger(u, 'red', 'opus');
   await reads(u, 'map');
   assert.deepEqual(u.started(), ['red', 'map'], 'nor does it take the place of the first');
 });
 
 test('challenge: a finding carries the model that found it, from the list of agents, and a number to answer it by', async () => {
-  const s = await setup(planOf(LINKED)).start();
+  const s = await setup(planOf(LINKED)).start({ recipe: 'build' });
   await challenger(s, 'red', 'opus');
   await challenger(s, 'blue');
   const r = await found(s, 'red', [{ what: 'The lock is never freed', shown: '`node lock.js` hangs' }, { what: 'Two names for one thing' }]);
@@ -360,7 +372,7 @@ test('models: one that did not start in this quest is not picked again until it 
 });
 
 test('rivals: the judge never runs on the model of a rival, not at the start and not after a switch', async () => {
-  const s = await setup(planOf(RIVALS, TEAM)).approve();
+  const s = await setup(planOf(RIVALS, TEAM)).approve({ recipe: 'build' });
   await s.add('red', { step: '1' });
   await s.add('blue', { step: '1' });
   usedUpNow(s, 'claude');
@@ -375,12 +387,12 @@ test('rivals: the judge never runs on the model of a rival, not at the start and
   assert.match((await to('blue', 'haiku')).skipped[0].reason, /judge has to be on another model/, 'nor a rival onto the judge\'s');
   assert.equal(s.members().umpire.model, 'haiku');
   await assert.rejects(s.add('green', { role: 'rival', step: '1', provider: 'claude', model: 'fable', effort: 'high', reason: 'one more' }), /names red, blue/);
-  const t = await setup(planOf(NORMAL)).approve();
+  const t = await setup(planOf(NORMAL)).approve({ recipe: 'build' });
   await assert.rejects(t.add('green', { role: 'rival', step: '1', provider: 'claude', model: 'fable', effort: 'high', reason: 'one more' }), /names no rivals/);
 });
 
 test('rivals: none of them can test the step, and the report says who made a version, who judged and whether they share a maker', async () => {
-  const s = await setup(planOf(RIVALS, TEAM)).approve();
+  const s = await setup(planOf(RIVALS, TEAM)).approve({ recipe: 'build' });
   await s.add('red', { step: '1' });
   await s.add('blue', { step: '1' });
   await s.add('umpire', { workspace: 'reviewer' });
@@ -421,6 +433,6 @@ test('challenge: a challenger hears how to send what it found, signs off with it
 
 test('rivals: a plan with side quests cannot have them, since a step there has one builder at a time', async () => {
   const quests = [{ name: 'The house', coordinator: 'housec', steps: '1' }, { name: 'Trust', coordinator: 'trustc', steps: '2' }];
-  const s = await setup(planOf(RIVALS, { agents: TEAM.agents, steps: [{ id: 1, owner: 'red' }, { id: 2 }], quests })).start();
+  const s = await setup(planOf(RIVALS, { agents: TEAM.agents, steps: [{ id: 1, owner: 'red' }, { id: 2 }], quests })).start({ recipe: 'build' });
   assert.deepEqual((await s.call('swarm_propose')).failures.map((f) => f.slice(0, 49)), ['rivals do not work in a quest with side quests, w']);
 });

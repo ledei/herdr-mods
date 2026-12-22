@@ -510,7 +510,8 @@ test('rivals: everyone counts with the model they are on now, also a second one 
   assert.equal(rivalClash(RIVAL_PLAN, {}, on('tester', 'opus'), ok), null, 'whoever has no part may run on any model');
   assert.match(rivalClash(RIVAL_PLAN, {}, on('red', 'opus'), { approved: false }), /only after the person approved/);
   assert.match(rivalClash(RIVAL_PLAN, {}, { ...on('green', 'fable'), role: 'rival' }, ok), /names red, blue as the rivals/);
-  assert.match(rivalClash({}, {}, { ...on('green', 'fable'), role: 'rival' }, ok), /names no rivals/);
+  assert.match(rivalClash({ recipe: 'build' }, {}, { ...on('green', 'fable'), role: 'rival' }, ok), /names no rivals/);
+  assert.equal(rivalClash({}, {}, { ...on('green', 'fable'), role: 'rival' }, ok), null, 'without a recipe the word means nothing');
   assert.equal(rivalClash({}, {}, on('green', 'fable'), ok), null);
 });
 
@@ -548,10 +549,10 @@ test('skill pages: every rule of the quest is still on one of them, however shor
   // What the coordinator has to know without opening another page.
   for (const rule of ['goal back in one line', 'Pass `recipe` to `swarm_plan` in every new quest', 'person can change it', 'No plan, no approval|no plan, no approval', 'one researcher, no Council, one builder',
     'never guess a number', 'one to three researchers', 'at most three questions', 'show a sketch', 'without: \\["name"\\]', 'Whether the point is any good', 'both sides and your choice', 'not from one report',
-    'only the person approves', 'needs a new `swarm_propose`', 'under Open decisions', 'wait for the person on nothing', '#<number> yes', 'proven three times', 'can go up, never down', 'No formal model', 'provider or model',
+    'only the person approves', 'needs a new `swarm_propose`', 'choice that is the person\'s goes under Open decisions', '`warnings` goes under Open decisions', 'wait for the person on nothing', '#<number> yes', 'proven three times', 'can go up, never down', 'No formal model', 'provider or model',
     'at most two fix rounds|At most two fix rounds', 'Never loosen or delete a test', 'built and tested none of it', 'uses the result as the person would', 'never the builders\' reports', 'not told it is a test', 'No `git push`, no pull request, no merge into main',
     '12 at work', 'Only the person resumes', 'when the quota returns', 'one at a time', 'Rerun the most important commands', 'only about what a saved proof shows', 'what the person corrected', 'approval stays',
-    'Only after the person completes the quest', 'record\\.dir', 'withoutRecord', 'more than 5 building steps|More than 5 building steps', 'Rivals run only']) assert.match(skill, new RegExp(rule), rule);
+    'Only after the person completes the quest', 'record\\.dir', 'withoutRecord', 'more than 5 building steps, or too much for one agent', 'More than 5 building steps need', 'Rivals run only']) assert.match(skill, new RegExp(rule), rule);
   // The plan's rules about recipes and rival models.
   const recipes = page('recipes');
   for (const rule of ['make it fail first', 'prove it wrong', 'not reproduced', 'commits the test that fails before', 'The same steps again', 'two or more researchers the Council meets', '## Sources', '## Recommendation', 'nobody changes a file',

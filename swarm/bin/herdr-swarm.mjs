@@ -82,7 +82,7 @@ async function untilUnchanged(once, refusal) {
 const AT_REST = new Set(['done', 'blocked', 'review']); // after a post of these kinds an agent waits
 const RULES_KINDS = new Set(['decision', 'switched']); // only on a quest with these rules: an older one goes on as it did
 // Before approval only read-only roles may start.
-const READ_ROLES = new Set(['researcher', 'reviewer', 'verifier', 'challenger']);
+const READ_ROLES = new Set(['researcher', 'reviewer', 'verifier']);
 const sha256 = (text) => createHash('sha256').update(String(text)).digest('hex');
 const INSTRUCTIONS =
   'Cross-provider Swarm orchestrator over Herdr hc terminals. ' +
@@ -1183,10 +1183,11 @@ export function createServer({
     if (seat?.leads) role = 'coordinator';
     else if (seat?.lane === 'researcher') role = 'researcher';
     else if (['checker', 'prover'].includes(seat?.lane) && !isChecker(role)) role = 'verifier';
-    if (beforeApproval(plan) && !READ_ROLES.has(role.toLowerCase())) {
-      throw new Error(`The plan is not approved yet (stage ${stageOf(plan)}), so a "${role}" cannot start: before approval only role researcher, reviewer, verifier or challenger (workspace "reviewer") may run.`);
+    const challenges = Boolean(plan.recipe) && isChallenger(role); // without a recipe the word means nothing
+    if (beforeApproval(plan) && !challenges && !READ_ROLES.has(role.toLowerCase())) {
+      throw new Error(`The plan is not approved yet (stage ${stageOf(plan)}), so a "${role}" cannot start: before approval only role researcher, reviewer or verifier (workspace "reviewer") may run${plan.recipe ? ', and a challenger' : ''}.`);
     }
-    if (newRules(plan) && isChallenger(role) && workspace !== 'reviewer') throw new Error(`@${name} was not started: a challenger only reads: use workspace: "reviewer".`);
+    if (challenges && workspace !== 'reviewer') throw new Error(`@${name} was not started: a challenger only reads: use workspace: "reviewer".`);
     const clash = rivalClash(plan, membersData.members, { name, role, provider, model }, { approved: !beforeApproval(plan) });
     if (clash) throw new Error(`@${name} was not started: ${clash}.`);
     const existingMember = membersData.members?.[name];
@@ -1355,8 +1356,8 @@ export function createServer({
       designs: readDesigns(paths.dir),
       questDir: paths.dir,
       verdictRule: newRules(plan) && !beforeApproval(plan) && isChecker(role) ? VERDICT_RULE : '',
-      findingsRule: newRules(plan) && isChallenger(role) ? FINDINGS_RULE : '',
-      proofRule: !plan.proof || isChallenger(role) || seat?.leads || seat?.lane === 'researcher' ? '' : isChecker(role) ? PROOF_RULE : BUILDER_PROOF,
+      findingsRule: challenges ? FINDINGS_RULE : '',
+      proofRule: !plan.proof || challenges || seat?.leads || seat?.lane === 'researcher' ? '' : isChecker(role) ? PROOF_RULE : BUILDER_PROOF,
     });
     const initialPrompt = args.nested_swarm && provider === 'agy' ? `/swarm ${briefEnvelope}` : briefEnvelope;
 
@@ -3602,7 +3603,7 @@ export function createServer({
         brief: { type: 'string', description: 'Clear ownership, files/scope, and definition of done.' },
         step: { type: 'string', description: 'The plan file step this worker does: its number ("3") or name. Without it the brief\'s first "STEP N" or "(name)" decides; a worker with no step (a fix round, a helper) shows as fix work, not as a step.' },
         task: { type: 'string', description: 'Short step title for the Quest panel (under about 60 characters). Without it, and without a swarm_plan tasks entry, one is derived from the brief.' },
-        role: { type: 'string', description: 'Worker role label (worker, verifier, reviewer, researcher, docs, security). Before approval only researcher, reviewer, verifier or challenger, who looks for what is wrong in the finished plan and has no seat at the Council.' },
+        role: { type: 'string', description: 'Worker role label (worker, verifier, reviewer, researcher, docs, security). Before approval only researcher, reviewer or verifier, and in a quest with a recipe a challenger, who looks for what is wrong in the finished plan and has no seat at the Council.' },
         model: { type: 'string', description: 'Model id from swarm_models. After approval the plan\'s "Agents" line decides provider, model and effort: leave them out.' },
         effort: { type: 'string', enum: [...EFFORTS, 'default'], description: 'How hard it thinks. Set before the brief is sent, or the agent does not start.' },
         lane: { type: 'string', enum: sq.LANES, description: 'Only in a quest with side quests: what this agent does for its step. The lanes go in this order, each with its own agent.' },

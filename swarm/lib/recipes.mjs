@@ -316,7 +316,7 @@ function playing({ recipePlan: { rivals }, agents }, members, now = {}) {
 export function rivalClash(plan, members, now, { approved }) {
   const rivals = plan.recipePlan?.rivals;
   const calledRival = /^rival\b/i.test(now.role ?? '');
-  if (!rivals) return calledRival ? rivalsRefusal(null) : null;
+  if (!rivals) return calledRival && plan.recipe ? rivalsRefusal(null) : null; // without a recipe the word means nothing
   if (!partOf(rivals, now.name)) return calledRival ? `the approved plan names ${rivals.agents.join(', ')} as the rivals, and nobody else` : null;
   return rivalsRefusal(plan.recipePlan, { approved, agents: playing(plan, members, now).agents });
 }
