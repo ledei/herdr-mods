@@ -7,6 +7,7 @@ import {
   applyShiftEnter,
   exportMessage,
   findLineStartMarkers,
+  fitsRows,
   indentLines,
   nextLinePrefix,
   quoteBarRanges,
@@ -1990,6 +1991,39 @@ test("markdown & composer: quoteBarRanges spans full wrapped height and composer
   } finally {
     globalThis.__makeEl = orig;
   }
+});
+
+test("composer: once the text may scroll, a quote's bar is drawn in the text, not behind the field", () => {
+  assert.equal(fitsRows(Array(10).fill("a").join("\n"), 680, 10), true);
+  assert.equal(fitsRows(Array(11).fill("a").join("\n"), 680, 10), false);
+  assert.equal(fitsRows(`${"word ".repeat(60)}\n${Array(7).fill("a").join("\n")}`, 680, 10), false, "a line that wraps leaves room for a wrong guess");
+
+  const t = { background: "#111", foreground: "#eee", muted: "#888", dim: "#666", border: "#333", input: "#333", surface: "#181818", raised: "#222", solid: "#4af", solid_foreground: "#000", hover: "#222", accent: "#4af" };
+  const orig = globalThis.__makeEl;
+  const drawn = (text) => {
+    const ids = [];
+    globalThis.__makeEl = () => {
+      const el = new Proxy({}, {
+        get(_t, prop) {
+          if (prop === "then") return undefined;
+          if (prop === "id") return (x) => { ids.push(x); return el; };
+          if (prop === "when") return (cond, cb) => { if (cond && typeof cb === "function") cb(el); return el; };
+          return () => el;
+        },
+      });
+      return el;
+    };
+    try {
+      const c = new Composer(makeCx());
+      c.set(text);
+      c.view(t, { colW: 720, working: false, maxEffort: false, footer: divStub(), action() {} });
+    } finally {
+      globalThis.__makeEl = orig;
+    }
+    return ids.includes("composer-quote-bars");
+  };
+  assert.equal(drawn("> quote\n\na"), true);
+  assert.equal(drawn(`> quote\n${"a\n".repeat(12)}`), false);
 });
 
 test("cards: parseUserAnnotations summarizes Browser, Simulator, and Atelier payloads into collapsible user bubble cards", () => {

@@ -192,6 +192,21 @@ function countVisualLines(line, width) {
 }
 
 /**
+ * Whether `text` surely fits in `maxRows` rows. Widths are estimated, so every line that wraps, or nearly does,
+ * counts as one row more.
+ */
+export function fitsRows(text, contentWidth, maxRows) {
+  const width = Math.max(80, Number(contentWidth) || 680);
+  let rows = 0;
+  for (const line of String(text ?? "").split("\n")) {
+    const n = countVisualLines(line, width);
+    rows += n > 1 || measureWidth14_5(line) > width * 0.85 ? n + 1 : 1;
+    if (rows > maxRows) return false;
+  }
+  return true;
+}
+
+/**
  * Estimates visual row ranges and pixel vertical bar coordinates for contiguous
  * `> ` blockquote blocks inside the wrapping composer textarea.
  */
