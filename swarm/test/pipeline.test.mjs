@@ -598,6 +598,17 @@ test('results: a step whose files git does not know is compared as a whole, and 
   assert.match(none.posts().at(-1).text, /not checked by git/);
 });
 
+test('results: a researcher from before the approval was never told the form, so it can still sign off; its test result counts', async () => {
+  const s = await setup().start();
+  await s.check('check', { provider: 'claude' });
+  assert.equal(await s.failures(), '');
+  await s.srv.approve(s.id);
+  await s.post('check', 'found nothing more');
+  assert.deepEqual([s.posts().at(-1).kind, s.posts().at(-1).verdict], ['done', undefined]);
+  await s.post('check', 'NOT VERIFIED 1234567 step 1');
+  assert.deepEqual([s.posts().at(-1).kind, s.posts().at(-1).verdict.result], ['review', 'NOT VERIFIED']);
+});
+
 test('results: before approval, and on a quest without these rules, reviewers post and the coordinator reports as before', async () => {
   const s = await setup().start();
   await s.check('map', { role: 'reviewer', provider: 'claude' });
@@ -711,12 +722,13 @@ test('lock: two agents refused for the same quota at once give one post', async 
   assert.equal(s.posts().filter((p) => p.kind === 'rate-limit').length, 1);
 });
 
-test('lock: a plan with two building steps cannot be proposed while the quest is being made a small job', async () => {
+test('lock: a quest cannot become a small job while its plan is being approved', async () => {
   const s = await setup().start();
-  const { ends, err } = await between(s, 'plan.json', `await call('swarm_plan', { title: 'Q', small_job: true });`, `const r = await call('swarm_propose'); if (r.ok) process.exit(1);`);
-  assert.deepEqual(ends, [0, 0], `the proposal was accepted ${err}`);
-  assert.deepEqual([s.plan().smallJob, s.plan().council.state], [true, 'drafting'], err);
-  assert.equal(s.plan().council.proposedAt, undefined);
+  await s.call('swarm_propose');
+  const { ends, err } = await between(s, 'plan.json', `await srv.approve(id);`, `await call('swarm_plan', { title: 'Q', small_job: true });`);
+  assert.deepEqual(ends, [0, 1], err);
+  assert.match(err, /The plan is approved/);
+  assert.deepEqual([s.plan().smallJob, s.plan().stage], [undefined, 'forge']);
 });
 
 test('lock: a report cannot go out on a result that has just been taken back', async () => {
@@ -727,11 +739,11 @@ test('lock: a report cannot go out on a result that has just been taken back', a
   assert.equal(s.plan().stage, 'forge');
 });
 
-test('lock: a tester that ends just as the plan is approved has to give a test result', async () => {
+test('lock: a test result given just as the plan is approved is saved as one', async () => {
   const s = await setup().start();
   await s.check('check', { provider: 'claude' });
   await s.call('swarm_propose');
-  const { ends, err } = await between(s, 'plan.json', `await srv.approve(id);`, `await call('swarm_post', { from: 'check', to: ['coordinator'], kind: 'done', text: 'looks fine' });`);
-  assert.deepEqual(ends, [0, 1], err);
-  assert.match(err, /Not posted/);
+  const { ends, err } = await between(s, 'plan.json', `await srv.approve(id);`, `await call('swarm_post', { from: 'check', to: ['coordinator'], kind: 'done', text: 'VERIFIED 1234567 step 1' });`);
+  assert.deepEqual(ends, [0, 0], err);
+  assert.equal(s.posts().at(-1).verdict?.step, '1');
 });
