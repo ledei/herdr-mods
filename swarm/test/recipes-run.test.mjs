@@ -237,6 +237,7 @@ test('challenge: a finding carries the model that found it, from the list of age
   await assert.rejects(answer(s, { same: ['99.1'], outcome: 'acted on' }), /no finding #99\.1/);
   await assert.rejects(answer(s, { same: [`${r.seq}.1`], outcome: 'dismissed', why: 'it is fine' }), /shown failing.*checked/);
   await assert.rejects(answer(s, { same: [`${r.seq}.2`], outcome: 'later' }), /acted on or dismissed/);
+  await assert.rejects(s.call('swarm_post', { from: 'coordinator', text: 'x', findings: [{ same: [`${r.seq}.2`], outcome: 'acted on' }] }, 'blue'), /own terminal/, 'no agent answers in the coordinator\'s name');
   assert.equal(s.posts().length, before, 'nothing half is saved');
   const old = await setup().start({ approval: false });
   await reads(old, 'map');

@@ -1546,7 +1546,7 @@ export function createServer({
     const git = said && hasGit(plan, membersData.members, found.git);
     const commit = said && { ...found, git, silent: git && !found.git };
     const brought = person ? null : await bringEvidence(plan, membersData.members, args, { from, commit, said: tested }); // git and files, so before the lock
-    const seat = (member || brought) && newRules(plan) && env.HC_TERMINAL_ID ? seatIn(swarmId, env.HC_TERMINAL_ID) : from; // asks ps
+    const seat = (member || brought || args.findings !== undefined) && newRules(plan) && env.HC_TERMINAL_ID ? seatIn(swarmId, env.HC_TERMINAL_ID) : from; // asks ps
     const lists = member ? readLists(appHome, swarmId, plan) : null;
     const records = lists ? await recordsOf(plan, lists, membersData.members, member, args, { said, commit, proofs: brought?.evidence.proofs ?? [] }) : null; // asks git
     if (args.cases && !records?.cases) throw new Error('Not posted: cases are for a tester\'s own result in a quest with side quests. Start the post with your test result.');
