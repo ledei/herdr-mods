@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.join(HERE, '..', 'hall-rooms'))
 from pixlib import Canvas, load_png
 
 MOD = os.path.join(HERE, '..', '..', 'mod')
-ROOMS, OUT = os.path.join(MOD, 'assets', 'hall'), os.path.join(MOD, 'assets', 'house')
+ROOMS, OUT = os.path.join(HERE, '..', 'guild-hall-bento'), os.path.join(MOD, 'assets', 'house')
 HALL = json.loads(re.search(r'export const HALL = (\{.*\});', open(os.path.join(MOD, 'hall-data.js')).read()).group(1))
 _tiles = {}
 def tile(n):

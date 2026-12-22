@@ -13,7 +13,7 @@ import {
 import {
   STAGE_W, STAGE_H, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, gateOf, nextQuestMap, providerMeta, questSummary, wrapUpHidden, wrapUpLines, wrapUpSeen,
 } from "./view-state.js";
-import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, roomOf, roomData, ownerOf, tileXY, summonAt, wakesAt, SUMMON_SEC, TILE, BAR_PT } from "./hall.js";
+import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, roomData, ownerOf, tileXY, summonAt, wakesAt, SUMMON_SEC, TILE, BAR_PT } from "./hall.js";
 import { NEED, signOf } from "./house.js";
 import { HousePeople, houseEls, peopleEls } from "./house-view.js";
 import { doing, labelRects } from "./labels.js";

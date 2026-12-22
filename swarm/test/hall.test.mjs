@@ -110,7 +110,7 @@ test("rooms: every room is 160 art px tall at its approved width, the Summons an
   for (const [room, w] of Object.entries(widths)) {
     assert.equal(HALL[room].h, 160, room);
     assert.equal(HALL[room].w, w, room);
-    assert.ok(fs.existsSync(new URL(`../mod/assets/hall/${room}/base.png`, import.meta.url)), `${room} base art`);
+    assert.ok(fs.existsSync(new URL(`../mod/assets/house/room-${room}.png`, import.meta.url)), `${room}: the picture the Hall draws`);
     for (const [file] of HALL[room].furn) assert.ok(fs.existsSync(new URL(`../mod/assets/hall/${room}/${file}`, import.meta.url)), `${room} ${file}`);
   }
   assert.equal(HALL.hearth.doorX, 120, "the Hearth door is at x 120 (approved)");

@@ -39,11 +39,6 @@ export function kindOf(card) {
   if (room === "cottage") return "pods";
   return room;
 }
-/** Card header: [title, who]. */
-export function cardTitle(card) {
-  const d = roomData(card);
-  return [d?.title ?? roomOf(card), ownerOf(card) ?? ""];
-}
 const key = (c, r) => `${c},${r}`;
 
 const blockedCache = new Map();

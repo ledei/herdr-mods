@@ -22,7 +22,7 @@ export const STATUS_COLORS = {
   killed: "#52525b",
 };
 
-// Coordinates tuned to swarm-studio-dusk.png (490x294) matching Variant F Command-Pod layout.
+// Coordinates on the first Studio picture (490x294, no longer drawn) matching Variant F Command-Pod layout.
 export const STUDIO_BAYS = {
   coordinator: {
     slot: "coordinator",
