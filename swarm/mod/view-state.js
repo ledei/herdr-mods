@@ -213,8 +213,8 @@ export function isGone(m) {
 }
 
 /**
- * Why a member can't go on, for the Hall: "crashed" (its terminal ended with no done post, whatever hc's reason, a restart
- * of the Mac too; only "killed" means somebody closed it), "stuck" (its last word was "blocked", or everybody waits while a message to it lies
+ * Why a member can't go on, for the Hall: "crashed" (its terminal ended with no done or review since its last brief, whatever
+ * hc's reason, a restart of the Mac too; only "killed" means somebody closed it), "stuck" (its last word was "blocked", or everybody waits while a message to it lies
  * unread), else null. Waiting for the person and out of quota are states of their own.
  */
 function troubleOf(selected, name, m) {
@@ -226,12 +226,30 @@ function troubleOf(selected, name, m) {
 }
 
 /**
- * Also a done post older than the newest posts the panel gets: `earlierDone` has those of every member. It is a field of its
- * own because earlierPosts also decides which steps are finished and whether fix work still runs.
+ * The posts that still count for `name`, by the engine's rule for an agent whose terminal ended (diagnoseStall in
+ * lib/store.mjs): only what came after its last brief, so one that died in a second round has not finished. All of them count
+ * while its terminal lives, for one the coordinator retired (`killed`) and without `briefSeq` (an older engine).
+ * A post without a number is one of `earlierDone`, older than all of `posts`: a brief among those outdates it.
  */
-const everDone = (selected, name) => hasDonePost([...(selected.earlierDone || []), ...(selected.earlierPosts || []), ...(selected.posts || [])], name);
-/** A `review` is a finished job to the engine (diagnoseStall in lib/store.mjs): an agent that ended after one has not crashed. Of the older posts, `earlierDone` has only those that say done, finished or VERIFIED. */
-const everReviewed = (selected, name) => [...(selected.earlierDone || []), ...(selected.earlierPosts || []), ...(selected.posts || [])].some((p) => p?.from === name && p.kind === "review");
+function standing(selected, name, posts) {
+  const m = selected?.members?.[name];
+  if (!isClosed(m) || m.status === "killed" || !Number.isFinite(m.briefSeq)) return posts;
+  const first = selected.posts?.[0]?.seq ?? Infinity;
+  return posts.filter((p) => p?.from !== name || (Number.isFinite(p.seq) ? p.seq > m.briefSeq : m.briefSeq < first));
+}
+
+/**
+ * Also what is older than the newest posts the panel gets: a plan step's worker has all of that in `earlierPosts`, anybody
+ * else only what says done, finished or VERIFIED, in `earlierDone`. That is a field of its own because earlierPosts also
+ * decides which steps are finished and whether fix work still runs.
+ */
+const everSaid = (selected, name) => {
+  const own = (selected.earlierPosts || []).filter((p) => p?.from === name);
+  return standing(selected, name, [...(own.length ? own : selected.earlierDone || []), ...(selected.posts || [])]);
+};
+const everDone = (selected, name) => hasDonePost(everSaid(selected, name), name);
+/** A `review` is a finished job to the engine too. */
+const everReviewed = (selected, name) => everSaid(selected, name).some((p) => p?.from === name && p.kind === "review");
 const isClosed = (m) => m?.live?.state === "finished";
 
 /**
@@ -409,9 +427,12 @@ export function deriveProgress(selected, workerNodes = []) {
   const posts = Array.isArray(selected?.posts) ? selected.posts : [];
   // A reviewer or verifier reports with kind "review" and never posts "done": once idle after a review, its step is finished.
   const reviewedAndIdle = (member, name) => Boolean(member) && /^(reviewer|verifier)$/i.test(String(member.role || "")) && member.status !== "working"
-    && posts.some((p) => p?.from === name && p.kind === "review") && !notPassed(posts, name, member);
+    && standing(selected, name, posts).some((p) => p?.from === name && p.kind === "review") && !notPassed(posts, name, member);
   const members = selected?.members && typeof selected.members === "object" ? selected.members : {};
-  const finished = (name) => !notPassed(posts, name, members[name]) && (hasDonePost(posts, name) || Boolean(proofOf(posts, name)?.merged));
+  const finished = (name) => {
+    const own = standing(selected, name, posts);
+    return !notPassed(posts, name, members[name]) && (hasDonePost(own, name) || Boolean(proofOf(own, name)?.merged));
+  };
   const cantGoOn = (name) => Boolean(members[name] && troubleOf(selected, name, members[name]));
   let steps;
   let extra;
@@ -479,8 +500,9 @@ function planStepProgress(selected, planSteps) {
     if (!m) return null;
     const live = isGone(m) ? "gone" : normalizeStatus(m);
     const open = notPassed(posts, name, m), why = troubleOf(selected, name, m), trouble = Boolean(why);
-    const done = !open && (hasDonePost(posts, name) || Boolean(proofOf(posts, name)?.merged));
-    const reviewed = !done && !open && /^(reviewer|verifier)$/i.test(String(m.role || "")) && live !== "working" && posts.some((p) => p?.from === name && p.kind === "review");
+    const own = standing(selected, name, posts);
+    const done = !open && (hasDonePost(own, name) || Boolean(proofOf(own, name)?.merged));
+    const reviewed = !done && !open && /^(reviewer|verifier)$/i.test(String(m.role || "")) && live !== "working" && own.some((p) => p?.from === name && p.kind === "review");
     return {
       blocked: live === "blocked" || live === "rate_limited",
       working: live === "working" && !done,

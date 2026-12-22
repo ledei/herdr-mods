@@ -1254,3 +1254,58 @@ test("panel: a silent poll of another quest takes nothing from the last one", ()
   assert.equal(tabSays(await poll(snap(view1(), { members: heard })), "s1"), "Trust, needs you: t1");
   assert.equal(tabSays(await poll(other), "s1"), "Trust, 1 working");
 }));
+
+// ---- fault 3 of the final proof (post 241): a result counts only when it is newer than the agent's last brief ----
+
+/** What step, plan task, roster line, Hall, top line and pill say about agent `a`, whose terminal ended. */
+async function after(a, posts, more = {}) {
+  const { buildStudioViewState, questSummary, assignBays } = await import("../mod/view-state.js");
+  const m = { ...member("a", "builder"), status: "working", briefSeq: 9, live: { state: "finished", reason: "exited", status: null }, ...a };
+  const read = (extra) => {
+    const selected = { swarmId: "q", plan: { title: "Q", stage: "forge" }, members: { a: m }, posts, ...extra, ...more };
+    const view = buildStudioViewState({ selected }, {}, Date.now()), pill = questSummary(selected, assignBays(selected).workers, []), n = view.hallNodes.find((x) => x.name === "a");
+    assert.deepEqual(pill.steps.map((s) => s.status), view.progress.steps.map((s) => s.status), "the pill says the same");
+    return [n.trouble ?? "-", n.status === "done" ? "done" : "not done", view.progress.steps[0].status];
+  };
+  return { step: read({ planSteps: [{ id: 1, title: "Build it", workers: ["a"] }] }), task: read({ plan: { stage: "forge", tasks: [{ title: "Build it", owner: "a" }] } }), bare: read({}) };
+}
+const result = (kind, seq) => ({ ...(seq ? { seq } : {}), from: "a", kind, text: "That is all of it." });
+const note = (seq) => ({ seq, from: "coordinator", to: ["a"], kind: "message", text: "Again." });
+const lost = ["crashed", "not done", "blocked"];
+
+test("panel: an agent that died in its second round has not finished, one that died after its last result has", async () => {
+  for (const reason of ["exited", "stopped_by_restart"]) {
+    const live = { state: "finished", reason, status: null };
+    for (const kind of ["done", "review"]) {
+      const role = kind === "review" ? "verifier" : "builder";
+      const again = await after({ live, role }, [result(kind, 5), note(9)]);
+      assert.deepEqual([again.step, again.task, again.bare], [lost, lost, lost], `${kind}, ${reason}: briefed again, then gone`);
+      const last = await after({ live, role, briefSeq: 1 }, [result(kind, 5)]);
+      // A verifier with no plan at all is finished by the engine's proof, not by the review alone: as before.
+      assert.deepEqual([last.step, last.task], [["-", kind === "done" ? "done" : "not done", "done"], ["-", kind === "done" ? "done" : "not done", "done"]], `${kind}, ${reason}: finished, then gone`);
+      assert.equal(last.bare[0], "-");
+    }
+  }
+});
+
+test("panel: a member file that says waiting finishes nothing either, and a living agent is left as it was", async () => {
+  for (const [kind, role] of [["done", "builder"], ["review", "verifier"]]) {
+    assert.deepEqual((await after({ role, status: "waiting" }, [result(kind, 5), note(9)])).step, lost, `${kind}: no work in hand on file`);
+    assert.deepEqual((await after({ role, status: "waiting", live: { state: "live", status: "idle" } }, [result(kind, 5), note(9)])).step, ["-", kind === "done" ? "done" : "not done", "done"], `${kind}: alive`);
+  }
+});
+
+test("panel: without a brief, or closed by the coordinator, every result still counts", async () => {
+  assert.deepEqual((await after({ briefSeq: undefined }, [result("done", 5), note(9)])).step, ["-", "done", "done"], "an older engine");
+  assert.deepEqual((await after({ status: "killed" }, [result("done", 5), note(9)])).step.slice(0, 1), ["-"], "retired");
+  assert.equal((await after({ status: "killed" }, [result("done", 5), note(9)])).step[2], "done", "retired: its part stays done");
+});
+
+test("panel: a result older than the posts the panel gets is weighed against the brief too", async () => {
+  const posts = [note(100)], old = (seq) => ({ earlierPosts: [result("done", seq)], earlierDone: [result("done")] });
+  assert.deepEqual((await after({}, posts, old(5))).step, lost, "a step's worker: its older posts have their number");
+  assert.deepEqual((await after({}, posts, old(20))).step, ["-", "done", "done"]);
+  // Anybody else's is only in earlierDone, which has no number: all of it is older than the window.
+  assert.deepEqual((await after({ briefSeq: 150 }, posts, { earlierDone: [result("done")] })).bare, lost, "briefed inside the window");
+  assert.deepEqual((await after({}, posts, { earlierDone: [result("done")] })).bare[0], "-", "both older: not known, so as before");
+});
