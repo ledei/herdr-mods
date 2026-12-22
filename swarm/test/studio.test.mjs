@@ -706,14 +706,14 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
       const waiting = (more = {}) => { gate("council", { state: "awaiting_approval", proposedAt: 1, planSha: sha("proposed"), ...more }); view.snapshot.selected.plan.planFile = PLAN.planFile; };
       const show = async (text, plan = PLAN) => { globalThis.__testPlanText = text; view.syncPlanFile(plan, cx); await wait(); };
       // (The poll after a press reads this stand-in's empty quest: put the plan back.)
-      const press = async () => { const { planPath, planText } = view; execCalls.length = 0; findNode(view.render(cx), "approve-run").handlers.click({}, cx); await wait(); waiting(); Object.assign(view, { planPath, planText }); return execCalls.filter(([, a]) => a[0] === "approve").map(([, a]) => a); };
+      const press = async () => { const { planPath, planText, planFor, planSeen } = view; execCalls.length = 0; findNode(view.render(cx), "approve-run").handlers.click({}, cx); await wait(); waiting(); Object.assign(view, { planPath, planText, planFor, planSeen }); return execCalls.filter(([, a]) => a[0] === "approve").map(([, a]) => a); };
       const note = () => findNode(view.render(cx), "plan-updated");
       try {
         waiting();
         await show("# Another quest", { planFile: "/tmp/other/plan.md" });
         assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("proposed")]], "a plan of another quest is not what is approved here");
         for (const text of ["# Plan", "\ufeff# Plan\r\n- one\r\n"]) {
-          await show(null, {});
+          view.planFor = null; // as after another quest was shown
           await show(text);
           assert.equal(note(), null, "a plan shown for the first time is not an update");
           assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha(text)]], JSON.stringify(text));
@@ -757,7 +757,29 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
         clock += 1100;
         assert.equal(view.planText, null);
         assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("proposed")]]);
+        // Still unreadable, and another plan is proposed: that is an update too.
+        assert.equal(note(), null);
+        waiting({ planSha: sha("proposed again") });
+        const again = Promise.reject(new Error("not UTF-8"));
+        again.catch(() => {});
+        globalThis.__testPlanText = again;
+        view.syncPlanFile(PLAN, cx);
+        await wait();
+        assert.ok(note(), "a new plan that cannot be shown still says so");
+        assert.equal((view.approvePlan({ ...view.viewState(), awaitingApproval: true }, cx), view.busyAction), null, "and the button rests");
+        // Another file for the same quest is an update; a late answer about the quest shown before is dropped.
+        await show("# Plan 6", { planFile: "/tmp/q/plan-2.md" });
+        assert.ok(note());
+        const late = Promise.withResolvers();
+        globalThis.__testPlanText = late.promise;
+        view.syncPlanFile({ planFile: "/tmp/other/plan.md" }, cx);
+        view.snapshot = { ...view.snapshot, selected: { ...view.snapshot.selected, swarmId: "s-next" } };
+        late.resolve("# Late");
+        await wait();
+        assert.equal(view.planText, "# Plan 6");
+        clock += 1100;
         waiting({ planSha: null });
+        view.planPath = view.planText = null;
         execCalls.length = 0;
         findNode(view.render(cx), "approve-run").handlers.click({}, cx);
         await wait();

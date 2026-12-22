@@ -127,6 +127,7 @@ export default class SwarmStudio extends View {
     this.approveError = null;
     this.planNote = false; // "The plan was updated" shows by the Approve button
     this.planUpdatedAt = 0;
+    this.planFor = this.planSeen = null; // the quest and the plan last shown
     this.lastError = null;
     this.widthPt = STAGE_W;
     this.polling = false;
@@ -320,16 +321,22 @@ export default class SwarmStudio extends View {
 
   /** Reads the plan's markdown file for the Plan tab; runs from the poll, never from render, and repaints only on a change. */
   syncPlanFile(plan, cx) {
-    const path = this.planFilePath(plan);
+    const path = this.planFilePath(plan), id = this.snapshot?.selected?.swarmId;
     if (!path) return this.showPlan(null, null, cx);
-    readTextFile(path).then((txt) => this.showPlan(path, txt, cx)).catch(() => this.showPlan(path, null, cx));
+    const show = (text) => { if (this.snapshot?.selected?.swarmId === id) this.showPlan(path, text, cx); }; // else a late answer
+    readTextFile(path).then(show).catch(() => show(null));
   }
 
-  /** The plan text on screen. A change while the plan waits for approval says so by the button, which then rests for a second. */
+  /**
+   * The plan text on screen (null: none, or it cannot be read). When the plan of this quest changes while it waits for
+   * approval, that shows by the button, which then rests for a second.
+   */
   showPlan(path, text, cx) {
-    if (path === this.planPath && text === this.planText) return;
-    const sel = this.snapshot?.selected;
-    this.planNote = path === this.planPath && Boolean(sel) && !sel.readOnly && gateOf(sel.plan).awaiting;
+    const sel = this.snapshot?.selected, seen = `${path}|${text ?? sel?.plan?.council?.planSha}`;
+    if (sel?.swarmId === this.planFor && seen === this.planSeen) return;
+    this.planNote = sel?.swarmId === this.planFor && Boolean(sel) && !sel.readOnly && gateOf(sel.plan).awaiting;
+    this.planFor = sel?.swarmId;
+    this.planSeen = seen;
     this.planPath = path;
     this.planText = text;
     if (this.planNote) {
