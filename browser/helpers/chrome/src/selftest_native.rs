@@ -1313,10 +1313,13 @@ async fn stuck_checks(home: &Path, base: &str, a: &mut Agent, b: &mut Agent, c: 
     me.record(&key);
     me.go_on(&key);
     b.tool("browser_read_page", json!({})).await;
-    b.js("document.body.innerHTML = '<style>div{float:left;width:100px;height:100px}ul{display:none}div:hover ul{display:block}</style>' + '<div>menu<ul><li>item</ul></div>'.repeat(4); 1").await;
-    let mut out = vec![];
-    for x in [50, 150, 250, 350] { out.push(b.tool("browser_click", json!({"x": x, "y": 50})).await); }
-    c.check("[b] stuck: clicks that open one :hover menu after the other: not stuck", out.iter().all(|r| r.ok) && me.pauses() == 0, format!("{:?}", out.iter().map(|r| &r.text).collect::<Vec<_>>()));
+    for (how, shut, open) in [("display", "display:none", "display:block"), ("max-height", "max-height:0;overflow:hidden", "max-height:90px"), ("height", "height:0;overflow:hidden", "height:60px"), ("left", "position:absolute;left:-9999px", "left:0")] {
+        b.js(&format!("document.body.innerHTML = '<style>div{{float:left;position:relative;width:100px;height:100px}}ul{{{shut}}}div:hover ul{{{open}}}</style>' + '<div>menu<ul><li>item</ul></div>'.repeat(4); 1")).await;
+        let mut out = vec![];
+        for x in [50, 150, 250, 350] { out.push(b.tool("browser_click", json!({"x": x, "y": 10})).await); }
+        c.check(&format!("[b] stuck: clicks that open one :hover menu after the other, by {how}: not stuck"), out.iter().all(|r| r.ok) && me.pauses() == 0, format!("{:?}", out.iter().map(|r| &r.text).collect::<Vec<_>>()));
+        if me.pauses() > 0 { me.record(&key); me.go_on(&key); b.tool("browser_read_page", json!({})).await; }
+    }
 
     // Filling in what a field holds already neither counts nor resets; a field that takes nothing else counts.
     b.js("document.body.innerHTML = '<input id=f aria-label=field value=ab>'; 1").await;

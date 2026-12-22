@@ -236,7 +236,7 @@
   const NOTEXT = /^(button|submit|reset|image|checkbox|radio|file|range|color|hidden)$/;
   function press(o, kind) { // pointerdown, mousedown, (focus), pointerup, mouseup, click: what a real click or tap sends
     const t = o.hit, f = t.closest('input, textarea, [contenteditable=""], [contenteditable="true"]') ?? t.closest('label')?.control;
-    if (f && !f.disabled && !NOTEXT.test(f.type) && f.localName !== 'select') heard++; // into a text field: a change for mark(), as a step may not move the focus
+    if (f && !f.disabled && !f.readOnly && !NOTEXT.test(f.type) && f.localName !== 'select') heard++; // into a text field: a change for mark(), as a step may not move the focus
     t.dispatchEvent(new PointerEvent('pointerover', ptr(o, 'move', kind)));
     t.dispatchEvent(new PointerEvent('pointerdown', ptr(o, 'down', kind)));
     if (t.dispatchEvent(new MouseEvent('mousedown', mouse(o, 'down')))) t.closest(FOCUSABLE)?.focus({ preventScroll: true });

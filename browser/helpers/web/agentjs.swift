@@ -239,7 +239,7 @@ if (!globalThis.__herdr) globalThis.__herdr = (() => {
     return { scrollX: window.scrollX, scrollY: window.scrollY };
   };
   // A hash that stays the same while nothing on the page changed, for a stuck agent (agent.swift, tryComes). In it: every
-  // element and its text and whether it shows (a menu CSS :hover opens), also in open shadow roots and same-origin frames,
+  // element and its text, whether it shows and its place and size without transforms (a menu CSS :hover opens), also in open shadow roots and same-origin frames,
   // field values, focus, a selection, the caret where text can be typed (a click on plain text moves one too), scroll, media,
   // address, cookies, storage, and requests that ended. Null when the page shows what cannot be read here: a canvas, a
   // plugin, a cross-origin frame, an empty custom element (a closed shadow root), or is very large.
@@ -261,7 +261,7 @@ if (!globalThis.__herdr) globalThis.__herdr = (() => {
       }
       for (let i = 0; i < els.length; i++) {
         const el = els[i], t = el.localName;
-        if (el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) shows = Math.imul(shows, 31) + i | 0;
+        if (el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) for (const n of [i, el.offsetLeft, el.offsetTop, el.offsetWidth, el.offsetHeight]) shows = Math.imul(shows, 31) + n | 0;
         if (el === active) parts.push('focus', i, get(() => el.selectionStart), get(() => el.selectionEnd));
         if (el.scrollTop || el.scrollLeft) parts.push(i, el.scrollTop, el.scrollLeft);
         if (t === 'input' || t === 'textarea' || t === 'select') parts.push(i, el.value, el.checked, el.indeterminate, el.selectedOptions && Array.from(el.selectedOptions, (o) => o.index).join());

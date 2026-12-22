@@ -9,7 +9,7 @@ import { createThumbs } from "../server/thumbs.mjs";
 import { start } from "../server/atelierd.mjs";
 
 const CHROME = process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-const board = (extra = "") => `<!doctype html><html><head></head><body><x-dc></x-dc><div id="dc-root"><input id="i" value="ab"><label id="l"><span>Name</span><input></label><button id="b">B</button><div id="s" style="height:50px;overflow:auto"><div style="height:200px">x</div></div>${extra}</div>
+const board = (extra = "") => `<!doctype html><html><head></head><body><x-dc></x-dc><div id="dc-root"><input id="i" value="ab"><label id="l"><span>Name</span><input></label><input id="r" value="x" readonly><button id="b">B</button><div id="s" style="height:50px;overflow:auto"><div style="height:200px">x</div></div>${extra}</div>
 <script>window.__dcRootName = () => "Main"; window.__dcUpdate = () => {};</script></body></html>`;
 
 test("mark: the same while nothing changes; text, values, focus, caret, scroll, storage, a console line and a request change it; a canvas cannot be told", { skip: !fs.existsSync(CHROME) }, async (t) => {
@@ -38,9 +38,9 @@ test("mark: the same while nothing changes; text, values, focus, caret, scroll, 
       assert.equal(await mark(), now, `still after ${js}`);
       was = now;
     }
-    // A press into a text field counts even when the focus stays; one on a button or a checkbox does not.
+    // A press into a text field counts even when the focus stays; one on a button or a readonly field does not.
     const click = (selector) => evaluate(`window.__atelierBridgeOp('play', { steps: [{ do: 'click', selector: '${selector}' }] })`);
-    for (const [sel, counts] of [["#i", true], ["#l", true], ["#b", false]]) {
+    for (const [sel, counts] of [["#i", true], ["#l", true], ["#r", false], ["#b", false]]) {
       await click(sel);
       was = await mark();
       await click(sel);
