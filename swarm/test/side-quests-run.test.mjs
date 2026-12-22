@@ -296,6 +296,98 @@ test('closing a quest: a start that died is no reason to wait, and one that begi
   assert.equal(damaged.plan(), null, 'a damaged file keeps no quest open');
 });
 
+// ---- What a builder left that was replaced ----
+
+/** A builder that made `files` in its worktree, whose terminal ended, and that was replaced under the same name; `commit`: it had committed them. */
+async function replaced(files, { commit = false } = {}) {
+  const s = await running();
+  await s.add('build-1', { step: '1', lane: 'builder' }, 'housec');
+  const { worktreePath: old, branch } = s.members()['build-1'];
+  for (const [file, text] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(old, file)), { recursive: true }); fs.writeFileSync(path.join(old, file), text); }
+  if (commit) { s.git('-C', old, 'add', '-A'); s.git('-C', old, 'commit', '-qm', 'half of it'); }
+  s.die('build-1');
+  await s.add('build-1', { step: '1', lane: 'builder' }, 'housec');
+  assert.notEqual(s.members()['build-1'].worktreePath, old);
+  return { s, old, branch, brief: s.sent('build-1') };
+}
+
+test('a builder that is replaced leaves work that is not committed: the new one is told where, and closing refuses until somebody decides', async () => {
+  const { s, old, brief } = await replaced({ 'src/p1/work.js': 'two hours of work\n' });
+  assert.ok(brief.includes(old), 'the new one knows where the earlier work is');
+  assert.match(brief, /@build-1 .*not committed/);
+  const refused = await s.call('swarm_kill', { name: 'all' }).then(() => null, (e) => e);
+  assert.match(refused?.message ?? 'closed', /Not closed: .*@build-1.*uncommitted changes.*Nobody was stopped/);
+  assert.ok(refused.todo.includes(old));
+  assert.deepEqual([fs.readFileSync(path.join(old, 'src/p1/work.js'), 'utf8'), s.members().housec.status], ['two hours of work\n', 'working']);
+  const again = s.members()['build-1'].worktreePath;
+  await s.call('swarm_kill', { name: 'all', force: true });
+  assert.deepEqual([fs.existsSync(old), fs.existsSync(again), s.plan(), s.git('worktree', 'list').split('\n').length, s.git('branch', '--list', 'swarm/*')], [false, false, null, 1, '']);
+});
+
+test('a builder that was replaced twice: each of the earlier worktrees counts, and a third is told of both', async () => {
+  const { s, old } = await replaced({ 'one.js': '1\n' });
+  const second = s.members()['build-1'].worktreePath;
+  fs.writeFileSync(path.join(second, 'two.js'), '2\n');
+  s.die('build-1');
+  await s.add('build-1', { step: '1', lane: 'builder' }, 'housec');
+  for (const at of [old, second]) assert.ok(s.sent('build-1').includes(at), at);
+});
+
+test('what a replaced builder committed is no reason to refuse once it is merged; before that it is', async () => {
+  const { s, old, branch, brief } = await replaced({ 'src/p1/a.js': 'x\n' }, { commit: true });
+  assert.doesNotMatch(brief, /not committed/);
+  // The one after it starts from its branch, so throw that one away: then only the old worktree has the commit.
+  await s.call('swarm_kill', { name: 'build-1', force: true }, 'housec');
+  const refused = await s.call('swarm_kill', { name: 'all' }).then(() => null, (e) => e);
+  assert.match(refused?.message ?? 'closed', /Not closed: .*@build-1.*1 commit.*not merged.*Nobody was stopped/);
+  assert.ok(refused.todo.includes(old));
+  s.git('merge', '-q', '--no-edit', branch);
+  fs.mkdirSync(path.join(old, 'logs'), { recursive: true });
+  fs.writeFileSync(path.join(old, 'logs/build.log'), 'the quest\'s own folder is no work\n');
+  await s.call('swarm_kill', { name: 'all' });
+  assert.deepEqual([fs.existsSync(old), s.plan(), s.git('worktree', 'list').split('\n').length, s.git('branch', '--list', 'swarm/*')], [false, null, 1, '']);
+});
+
+for (const [what, make, args, by] of [['without side quests', () => setup().approve(), { workspace: 'worktree', step: '1' }, 'coordinator'], ['of a side quest', () => running(), { step: '1', lane: 'builder' }, 'housec']]) {
+  test(`a builder ${what} whose brief cannot be sent leaves nothing behind; one that had begun all the same keeps its worktree, and the error names it`, async () => {
+    const s = await make();
+    if (by === 'coordinator') await s.add('read', { workspace: 'reviewer' });
+    const fails = (first = () => {}) => { s.hooks['hc send'] = (a) => { if (!a[2].includes('do it, build')) return; delete s.hooks['hc send']; first(s.calls.findLast((c) => c.includes('worktree') && c.includes('add')).at(-2)); throw new Error('hc send timed out'); }; };
+    const start = () => s.add('build', args, by).then(() => null, (e) => e.message);
+    const there = () => [liveOf(s, 'build').length, s.members().build?.status, s.git('worktree', 'list').split('\n').length, s.git('branch', '--list', 'swarm/*')];
+    fails();
+    assert.match(await start(), /hc send timed out/);
+    assert.deepEqual(there(), [0, undefined, 1, '']);
+    let at;
+    for (const begins of [(dir) => fs.writeFileSync(path.join(dir, 'begun.js'), 'x\n'), (dir) => s.commit(dir, { 'begun.js': 'x\n' })]) {
+      fails((dir) => { at = dir; begins(dir); });
+      const said = await start();
+      assert.match(said, /hc send timed out[^]*work in its worktree[^]*still there/);
+      assert.ok(said.includes(at), said);
+      assert.deepEqual([fs.existsSync(path.join(at, 'begun.js')), ...there().slice(0, 2)], [true, 0, undefined]);
+      await assert.rejects(s.call('swarm_kill', { name: 'all' }), /Not closed: .*@build is still there/);
+    }
+    assert.equal(await start(), null);
+    assert.match(s.sent('build'), /@build worked on this before you and left changes that are not committed/);
+  });
+}
+
+test('closing with force throws away what the quest made, and never a branch that was there before', async () => {
+  const { s, old } = await replaced({ 'one.js': '1\n' });
+  s.git('branch', 'my-idea');
+  s.git('-C', old, 'checkout', '-q', 'my-idea');
+  s.git('-C', old, 'commit', '-q', '--allow-empty', '-m', 'only here');
+  await s.call('swarm_kill', { name: 'all', force: true });
+  assert.deepEqual([fs.existsSync(old), s.git('log', '-1', '--format=%s', 'my-idea')], [false, 'only here']);
+});
+
+test('a worktree that git cannot read is not deleted either', async () => {
+  const { s, old } = await replaced({ 'one.js': '1\n' });
+  fs.rmSync(path.join(old, '.git'));
+  await assert.rejects(s.call('swarm_kill', { name: 'all' }), /Not closed: .*@build-1.*git cannot say/);
+  assert.ok(fs.existsSync(path.join(old, 'one.js')));
+});
+
 test('a name that was stopped can be used again', async () => {
   const s = await setup().approve();
   await s.add('build', { workspace: 'split', step: '1' });

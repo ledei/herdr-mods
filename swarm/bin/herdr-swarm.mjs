@@ -1167,10 +1167,12 @@ export function createServer({
   async function runSwarmAdd(args) {
     const place = { id: assertValidSwarmId(args.swarm_id), name: validateName(stripAt(args.name)), taken: null };
     try { return await startAgent(args, place); } catch (e) {
+      // Until it is saved nobody else knows its terminal.
+      const kept = place.undo && await place.undo();
       givePlaceBack(place, { failed: true });
-      if (!place.undo || !isGone(place.id)) throw e;
-      await place.undo(); // closed in the middle: nobody else knows this terminal
-      throw new Error(`@${place.name} was not started: the quest was closed while it was being started, so its terminal was ended.`);
+      if (place.undo && isGone(place.id)) e.message = `@${place.name} was not started: the quest was closed while it was being started, so its terminal was ended.`;
+      if (kept) e.message += `\nIt was stopped, but there is work in its worktree already, so that is still there: ${kept}`;
+      throw e;
     }
   }
 
@@ -1248,6 +1250,7 @@ export function createServer({
       throw new Error(`step ${stepArg} is not in the plan file: use a step number or name from it (${planSteps.map((s) => `${s.id} ${stepName(s)}`).join(', ')})`);
     }
 
+    const leftHere = workspace === 'worktree' ? await leftBefore(swarmId, plan, membersData.members, name, seat?.task) : '';
     takePlace(place, {
       terminals,
       free: args.ignore_memory_guard && !plan.sideQuests ? null : await freeMemory(),
@@ -1324,13 +1327,22 @@ export function createServer({
 
     let term = null;
     let chatId = null;
-    const undoStart = place.undo = async () => {
+    let briefed = false;
+    let undone = null;
+    // Ends what this start made. A brief that seemed to fail may have arrived: then what it has made stays, and this gives the folder.
+    const undoStart = place.undo = () => undone ??= (async () => {
       if (term) await exec('hc', ['kill', term], { allowFail: true });
-      if (!worktreeInfo) return;
+      if (!worktreeInfo) return null;
+      if (briefed && fs.existsSync(worktreeInfo.worktreePath)) {
+        const git = gitIn(worktreeInfo.worktreePath);
+        const [status, head] = [await git(['status', '--porcelain']), await git(['rev-parse', 'HEAD'])];
+        if (status.code !== 0 || status.stdout.trim() || head.stdout.trim() !== worktreeInfo.baseSha) return worktreeInfo.worktreePath;
+      }
       updateWorktreeRow(worktreeInfo.worktreePath, null);
       await exec('git', ['-C', worktreeInfo.repoRoot, 'worktree', 'remove', '--force', worktreeInfo.worktreePath], { allowFail: true });
       await exec('git', ['-C', worktreeInfo.repoRoot, 'branch', '-D', worktreeInfo.branch], { allowFail: true });
-    };
+      return null;
+    })();
     try {
       const runRes = await exec('hc', hcArgs, { timeout: 15000 });
       const parsed = parseJsonSafe(runRes.stdout);
@@ -1388,7 +1400,7 @@ export function createServer({
       workspace,
       cwd: targetCwd,
       allow: args.allow ?? [],
-      brief: seat?.leads ? `${String(args.brief)}\n\n${leadBrief(swarmId, seat.quest)}` : String(args.brief),
+      brief: seat?.leads ? `${String(args.brief)}\n\n${leadBrief(swarmId, seat.quest)}` : `${args.brief}${leftHere}`,
       lead: seat && seat.lead !== 'coordinator' ? seat.lead : null,
       coordinatorTerminal: membersData.coordinator?.terminal ?? null,
       logPath,
@@ -1403,7 +1415,7 @@ export function createServer({
       ts: now(),
       from: seat?.lead ?? 'coordinator',
       to: [name],
-      text: `@${name} [${role}] ${String(args.brief)}`,
+      text: `@${name} [${role}] ${String(args.brief)}${leftHere}`,
       channel: 'brief',
       kind: 'brief',
     });
@@ -1418,7 +1430,7 @@ export function createServer({
         const timedOut = Date.now() - t0 >= capMs - 50;
         const tail = `${res.stderr}\n${res.stdout}`.trim().split('\n').slice(-5).join('\n');
         // An agent that waits with its first brief would hold a place in a side quest: it is started again when the cause is gone.
-        if (seat) { await undoStart(); throw new Error(`@${name} was not started: setup \`${setupCmd}\` ${timedOut ? 'took too long' : `failed (exit ${res.code})`}\n${tail}`); }
+        if (seat) throw new Error(`@${name} was not started: setup \`${setupCmd}\` ${timedOut ? 'took too long' : `failed (exit ${res.code})`}\n${tail}`);
         setupFailure = `setup \`${setupCmd}\` ${timedOut ? `timed out after ${Math.round(capMs / 1000)}s` : `failed (exit ${res.code})`} in ${targetCwd}\n${tail}`;
         appendPost(appHome, swarmId, {
           ts: now(),
@@ -1432,12 +1444,10 @@ export function createServer({
     }
     // Pause, the quota limit or a stop may have come in while it was being started: then it never gets its brief.
     const refused = confirmPlace(place);
-    if (refused) {
-      await undoStart();
-      throw new Error(`@${name} was not started: ${refused}`);
-    }
+    if (refused) throw new Error(`@${name} was not started: ${refused}`);
     if (!setupFailure) {
-      try { await exec('hc', ['send', term, initialPrompt], { timeout: 10000 }); } catch (e) { if (seat) await undoStart(); throw e; }
+      briefed = true;
+      await exec('hc', ['send', term, initialPrompt], { timeout: 10000 });
     }
 
     // The chat registry may appear a moment after spawn: look a few times, the watchdog backfills later otherwise.
@@ -1481,6 +1491,7 @@ export function createServer({
     delete membersBefore.members?.[name]; // a new agent: its whole record, whatever was saved about the one before it
     commitMembersDiff(swarmId, membersBefore, membersData);
     if (isGone(swarmId)) throw new Error('the quest was closed'); // runSwarmAdd ends the terminal
+    place.undo = null; // it is in the list now
     givePlaceBack(place);
 
     // The plan too may have changed during the spawn: patch this task into a fresh copy.
@@ -2871,6 +2882,15 @@ export function createServer({
       }
     }
 
+    // Closing deletes the quest's folder, and with it every worktree in there, also one that no agent has any more.
+    const left = targetArg === 'all' ? await leftWorktrees(swarmId, plan, membersData.members) : [];
+    const losing = force ? [] : left.filter((w) => w.lost);
+    if (losing.length) {
+      throw Object.assign(new Error(`Not closed: ${losing.map((w) => `an earlier worktree of @${w.name} is still there, and ${w.lost}`).join('; ')}. Nobody was stopped.`), {
+        todo: `Look what is in there: ${losing.map((w) => w.at).join(', ')}. Bring over what is good, commit and merge it, then remove the folder with git worktree remove --force. Or pass force: true to throw all of it away.`,
+      });
+    }
+
     // Closing deletes the quest's folder, so what it learned is copied first.
     let record = null;
     let notSaved = null;
@@ -2939,6 +2959,13 @@ export function createServer({
       killed.push({ name, terminal: m.terminal, branch: m.branch ?? null });
     }
 
+    for (const w of left.filter((x) => x.main)) {
+      for (const dir of ['logs', 'shots']) if (!(await gitIn(w.at)(['ls-files', '--', dir])).stdout.trim()) fs.rmSync(path.join(w.at, dir), { recursive: true, force: true });
+      const gone = await gitIn(w.main)(['worktree', 'remove', ...(force ? ['--force'] : []), w.at]);
+      if (gone.code === 0 && w.branch?.startsWith(`swarm/${swarmId}-`)) await gitIn(w.main)(['branch', force ? '-D' : '-d', w.branch]);
+      updateWorktreeRow(w.at, force ? null : 'merged');
+    }
+
     commitMembersDiff(swarmId, membersBefore, membersData);
     updatePlan(appHome, swarmId, (fresh) => { fresh.updatedAt = now(); });
     if (plan.sideQuests && targetArg !== 'all') {
@@ -2954,7 +2981,7 @@ export function createServer({
 
     // A quest that ended cleanly (every worker stopped, nothing kept back) is removed; a failed or partial kill keeps it.
     // Any member's worktree still on disk (kept after a failed artifact copy, even on an earlier press) also keeps it.
-    const kept = Object.values(membersData.members ?? {}).filter((m) => m?.worktreePath && fs.existsSync(m.worktreePath)).map((m) => m.worktreePath);
+    const kept = [...Object.values(membersData.members ?? {}).map((m) => m?.worktreePath), ...(force ? [] : left.map((w) => w.at))].filter((at) => at && fs.existsSync(at));
     const dir = swarmDir(appHome, swarmId);
     const trash = path.join(path.dirname(dir), `.removed-${swarmId}-${process.pid}`);
     // Out of the way in one move while nobody can write to it; a member added meanwhile keeps the quest.
@@ -3919,6 +3946,59 @@ export function createServer({
       files: lists.files.filter((f) => !quest || f.quests.includes(quest.id)).map((f) => ({ file: f.path, ...(lists.repos.length > 1 ? { repo: f.repo } : {}), quests: f.quests, commit: f.commits.at(-1), by: f.by, checked: f.check ? `${f.check.commit} by @${f.check.by}` : null })),
       cases: lists.cases.filter((c) => c.quest === null || mine(c.quest)).map((c) => ({ id: c.id, text: c.text, result: c.result, ...(c.old ? { old: true } : {}), ...(c.commit ? { commit: c.commit, by: c.by } : {}), ...(c.why ? { why: c.why } : {}) })),
     };
+  }
+
+  const isDirty = (stdout) => stdout.split('\n').some((l) => l.trim() && !/^\?\? (logs|shots)\/$/.test(l.trim()));
+  const realOf = (p) => { try { return fs.realpathSync.native(p); } catch { return p; } };
+  /**
+   * Worktrees this quest made that no agent in its list has any more, because another one took the name:
+   * [{ name, at, branch, main, lost }]. `lost` says what would be gone with it, null when all of it is merged.
+   * Found on the disk and in git, so also those of an earlier version count.
+   */
+  async function leftWorktrees(id, plan, members) {
+    const own = realOf(swarmPaths(appHome, id).worktreesDir);
+    const listed = new Set(Object.values(members ?? {}).map((m) => m?.worktreePath && realOf(m.worktreePath)));
+    const found = new Set();
+    try { for (const d of fs.readdirSync(own, { withFileTypes: true })) if (d.isDirectory() && fs.readdirSync(path.join(own, d.name)).length) found.add(path.join(own, d.name)); } catch {}
+    const repos = new Set([plan.cwd, ...Object.values(members ?? {}).map((m) => m?.repoRoot)].filter(Boolean));
+    try { for (const root of readLists(appHome, id, plan)?.roots ?? []) repos.add(root.at); } catch {}
+    for (const repo of repos) {
+      const { code, stdout } = await gitIn(repo)(['worktree', 'list', '--porcelain']);
+      for (const block of code === 0 ? stdout.split('\n\n') : []) {
+        const at = /^worktree (.*)$/m.exec(block)?.[1];
+        if (at && fs.existsSync(at) && block.includes(`\nbranch refs/heads/swarm/${id}-`)) found.add(realOf(at));
+      }
+    }
+    const left = [];
+    for (const at of found) if (!listed.has(at)) {
+      const git = gitIn(at);
+      const repo = await repoOf(at);
+      const branch = (await git(['symbolic-ref', '--short', '--quiet', 'HEAD'])).stdout.trim() || null;
+      const called = branch?.startsWith(`swarm/${id}-`) ? branch.slice(`swarm/${id}-`.length) : path.basename(at);
+      const name = [called, called.replace(/-[a-z0-9]{4}$/, '')].find((n) => members?.[n]) ?? called; // a second one of the same name has four more characters
+      const status = await git(['status', '--porcelain']);
+      let lost = null;
+      if (!repo || realOf(repo.at) !== at || status.code !== 0) lost = 'git cannot say whether its work is saved';
+      else if (isDirty(status.stdout)) lost = 'it has uncommitted changes';
+      else {
+        const head = await gitIn(repo.main)(['rev-parse', 'HEAD']);
+        const only = await git(['rev-list', '--count', 'HEAD', '--not', ...(head.code === 0 ? [head.stdout.trim()] : []), ...(branch ? [`--exclude=${branch}`] : []), '--branches', '--remotes']);
+        const n = Number(only.stdout.trim());
+        if (only.code !== 0) lost = 'git cannot say whether its work is saved';
+        else if (n) lost = `it has ${n} commit${n === 1 ? '' : 's'} that ${n === 1 ? 'is' : 'are'} not merged`;
+      }
+      left.push({ name, at, branch, main: repo?.main ?? null, lost });
+    }
+    return left;
+  }
+
+  /** What a new builder is told about work that others left on its step: only what is not committed, as it starts from their commits. */
+  async function leftBefore(id, plan, members, name, step) {
+    const mine = Object.values(members ?? {}).filter((m) => m?.worktreePath && (m.name === name || (step && m.lane === 'builder' && m.step === step)) && fs.existsSync(m.worktreePath));
+    const old = [];
+    for (const m of mine) if (isDirty((await gitIn(m.worktreePath)(['status', '--porcelain'])).stdout)) old.push({ name: m.name, at: m.worktreePath });
+    for (const w of await leftWorktrees(id, plan, members)) if (w.lost && (w.name === name || mine.some((m) => m.name === w.name)) && !/not merged$/.test(w.lost)) old.push(w);
+    return old.map((w) => `\n\n@${w.name} worked on this before you and left changes that are not committed, in ${w.at}. Read them first, and bring over what is good. Do not delete that folder.`).join('');
   }
 
   /** The branch an earlier builder of this step left unmerged, or undefined. */
