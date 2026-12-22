@@ -144,7 +144,7 @@ const VERB = {
 export function groupSummary(items) {
   const n = {};
   const paths = { edit: new Set(), write: new Set(), read: new Set() };
-  let thinking = 0, failed = false, declined = false, failedCount = 0, declinedCount = 0, running = false, start = Infinity, end = 0;
+  let thinking = 0, failed = false, declined = false, failedCount = 0, declinedCount = 0, noResultCount = 0, running = false, start = Infinity, end = 0;
   for (const it of items) {
     start = Math.min(start, it.ts ?? Infinity);
     end = Math.max(end, (it.ts ?? 0) + (it.durationMs ?? 0));
@@ -157,7 +157,8 @@ export function groupSummary(items) {
     const k = VERB[type] ? type : "generic";
     if (paths[k] && it.detail?.path) paths[k].add(it.detail.path);
     n[k] = (n[k] ?? 0) + 1;
-    if (it.status === "error") { failed = true; failedCount++; }
+    if (it.noResult) noResultCount++;
+    else if (it.status === "error") { failed = true; failedCount++; }
     if (it.status === "declined") { declined = true; declinedCount++; }
     if (it.status === "running" || it.status === "pending") running = true;
   }
@@ -177,6 +178,7 @@ export function groupSummary(items) {
     declined,
     failedCount,
     declinedCount,
+    noResultCount,
     running,
     startTs: start !== Infinity ? start : null,
     ms: end > start && start !== Infinity ? end - start : null,

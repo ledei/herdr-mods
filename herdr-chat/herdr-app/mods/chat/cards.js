@@ -661,6 +661,7 @@ function callChipBadge(status, iconName, t) {
   if (status === "error") {
     return tile.bg(alpha(danger, 0.16)).child(icon("x", 14).text_color(danger));
   }
+  if (status === "noResult") return tile.bg(alpha(t.muted, 0.13)).child(icon("circle", 13).text_color(t.muted));
   if (status === "declined") {
     return tile.bg(alpha(blocked, 0.16)).child(icon("ban", 13).text_color(blocked));
   }
@@ -681,6 +682,8 @@ export function tool(it, c) {
 
   const glyph = running
     ? icon(toolIcon(d), 12).text_color(colors.working).loop("opacity", { from: 0.55, to: 1, period: 1600, easing: "ease-in-out" })
+    : it.noResult
+      ? icon("circle", 11).text_color(t.muted)
     : it.status === "error"
       ? icon("x", 12).text_color(colors.danger)
       : it.status === "declined"
@@ -688,7 +691,7 @@ export function tool(it, c) {
         : icon("check", 11.5).text_color(colors.doneCol).opacity(0.75);
 
   const verbEl = div().flex_none().text_size(12.5).font_medium()
-    .text_color(running ? t.foreground : it.status === "error" ? colors.danger : t.muted)
+    .text_color(running ? t.foreground : it.status === "error" && !it.noResult ? colors.danger : t.muted)
     .when(running, (e) => e.loop("opacity", { from: 0.6, to: 1, period: 1600, easing: "ease-in-out" }))
     .child(parts.verb);
 
@@ -792,7 +795,7 @@ function group(r, c) {
   const open = c.groupOpen(r.id) ?? defaultOpen(r);
   const members = groupCards(r, open, c.children);
   const colors = callChipTheme(t);
-  const status = s.running ? "running" : s.failed ? "error" : s.declined ? "declined" : "done";
+  const status = s.running ? "running" : s.failed ? "error" : s.declined ? "declined" : s.noResultCount ? "noResult" : "done";
   const split = splitGroupSummary(s.text);
   const timeText = callChipTimeText(s.running, s.startTs, s.ms, c);
   const wash = callChipWash(r.id, status, s.startTs, c, colors);
@@ -807,6 +810,7 @@ function group(r, c) {
     .when(Boolean(split.rest), (e) => e.child(div().min_w(0).truncate().text_size(12).text_color(t.muted).child(split.rest)))
     .when(s.failedCount > 0, (e) => e.child(chip(`${s.failedCount} failed`, colors.danger, t)))
     .when(s.failedCount === 0 && s.declinedCount > 0, (e) => e.child(chip(`${s.declinedCount} declined`, colors.blocked, t)))
+    .when(status === "noResult", (e) => e.child(chip(`${s.noResultCount} no result`, t.muted, t)))
     .when(Boolean(timeText), (e) => e.child(div().flex_none().font_family(c.mono).text_size(11).text_color(s.running ? t.muted : t.dim).child(timeText)))
     .when(s.running, (e) => e.child(spinner(11, colors.working)))
     .child(icon(open ? "chevron-down" : "chevron-right", 11).flex_none().text_color(t.dim).opacity(0.65));
@@ -882,14 +886,14 @@ function agentCard(it, d, c) {
   const live = open ? [] : cardLive(it, c.children);
   const running = it.status === "running" || it.status === "pending";
   const colors = callChipTheme(t);
-  const wash = callChipWash(it.id, it.status, it.ts, c, colors);
+  const wash = callChipWash(it.id, it.noResult ? "noResult" : it.status, it.ts, c, colors);
   const timeText = callChipTimeText(running, it.ts, it.durationMs, c);
 
   const chipRow = h_flex().id(`agent-${it.id}`).relative().overflow_hidden().h(34).max_w_full().pl(4).pr(10).gap(6).items_center()
-    .rounded(10).border_1().border_color(callChipOuterBorder(it.status, colors)).bg(colors.surfaceBg).shadow_sm().cursor_pointer()
+    .rounded(10).border_1().border_color(callChipOuterBorder(it.noResult ? "noResult" : it.status, colors)).bg(colors.surfaceBg).shadow_sm().cursor_pointer()
     .hover((s) => s.bg(alpha(colors.hoverBg, 0.65))).on_click((_e, cx) => c.toggle(`kids:${it.id}`, cx))
     .when(Boolean(wash), (e) => e.child(wash))
-    .child(callChipBadge(it.status, "bot", t))
+    .child(callChipBadge(it.noResult ? "noResult" : it.status, "bot", t))
     .child(div().flex_none().text_size(12.5).font_medium().text_color(t.foreground).child("Agent"))
     .child(div().min_w(0).truncate().text_size(12).text_color(t.muted).child(d.description || it.title || it.name))
     .when(Boolean(d.agentType), (e) => e.child(chip(d.agentType, t.muted, t)))

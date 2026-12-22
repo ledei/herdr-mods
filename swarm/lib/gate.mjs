@@ -115,7 +115,7 @@ export function councilRound(plan, members, posts) {
   };
 }
 
-const HEAD = /^#{2,4}\s+(?:step\s*)?(\d+)\s*[.):\-]?\s*(.*)$/i;
+export const HEAD = /^#{2,4}\s+(?:step\s*)?(\d+)\s*[.):\-]?\s*(.*)$/i;
 const FIELD = /^\s*(?:[-*]\s*)?\**\s*(owner|owns|done check|done|after)\s*\**\s*:\s*\**\s*(.*?)\s*$/i;
 const clean = (s) => String(s).toLowerCase().replace(/^step\s*/, '').replace(/[`*]/g, '').trim();
 const dir = (p) => p.replace(/\/\*\*?$|\/+$/g, '');

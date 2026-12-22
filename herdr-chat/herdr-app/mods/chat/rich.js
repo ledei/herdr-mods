@@ -1,5 +1,5 @@
 // Rich content (visual-v2.md §3): an assistant message's blocks (markdown,
-// highlighted code cards, mermaid diagrams), diffs with a line-number
+// highlighted code cards, mermaid diagrams, pictures), diffs with a line-number
 // gutter, highlighted file excerpts and ANSI-colored command output.
 // The host splits and highlights (protocol.md v2 `Block`, `syn:` spans);
 // without blocks a message is one markdown block, as in v1.
@@ -7,7 +7,7 @@
 import { div, image } from "gpui-kit";
 import { appHome } from "herdr";
 import { v_flex, h_flex, TextView } from "gpui-base";
-import { alpha, codeLine, homeRel, icon, plural, spinner } from "./util.js";
+import { alpha, codeLine, fileChip, homeRel, icon, plural, spinner, thumbnail } from "./util.js";
 import { SPACE } from "./space.js";
 
 export const CODE_CAP = 30; // lines shown before "Show all N lines"
@@ -87,9 +87,26 @@ export function blocks(it, c) {
     let el;
     if (b.type === "code") el = (!b.open && c.codeView?.(key)) || codeCard(key, b.lang, b.code ?? "", b.lines, b.open, c);
     else if (b.type === "mermaid") el = mermaid(key, b, c);
+    else if (b.type === "image") el = picture(key, b, c, it.parent ? c.colW - 32 : c.colW);
     else el = c.codeView?.(key) || markdown(`md-${it.id}-${i}`, b.text, c.openLink);
     return div().pt(gap).child(el);
   }));
+}
+
+const PICTURE_H = 480; // the tallest a picture stands in a reply; a click enlarges
+
+// A picture in an answer: the host's checked copy, at its own size or as wide as the text, its alt text under it.
+// Without one: the file's name, and why it isn't shown once the host knows (while the answer streams it doesn't yet).
+function picture(key, b, c, maxW) {
+  const { w: pw, h: ph } = b.size ?? { w: maxW, h: (maxW * 10) / 16 };
+  const k = Math.min(1, maxW / pw, PICTURE_H / ph);
+  const el = b.path && thumbnail(`pic-${key}`, { path: b.path, size: b.size ?? null }, Math.max(1, Math.round(pw * k)), Math.max(1, Math.round(ph * k)), c);
+  if (!el) {
+    return h_flex().gap(8).items_center().child(fileChip(`pic-${key}`, b.name, c.t))
+      .when(Boolean(b.error), (e) => e.child(div().min_w(0).truncate().text_size(11.5).text_color(c.t.dim).child(b.error)));
+  }
+  return v_flex().gap(6).items_start().child(el)
+    .when(Boolean(b.alt), (e) => e.child(div().max_w(maxW).text_size(12).line_height("18px").text_color(c.t.muted).child(b.alt)));
 }
 
 function plainLines(code) {

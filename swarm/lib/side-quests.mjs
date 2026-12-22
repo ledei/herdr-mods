@@ -3,7 +3,7 @@
 // and what the Hall shows. Pure: the clock, free memory, quota, git's answers and who is alive come in as arguments.
 // Every function that changes the saved state returns a new one and throws, in words an agent can act on, when it may not.
 import path from 'node:path';
-import { MAX_PARALLEL, normPath, parseSteps, stepName } from './gate.mjs';
+import { FENCE, HEAD, MAX_PARALLEL, normPath, parseSteps, stepName } from './gate.mjs';
 
 export const MAX_AGENTS = MAX_PARALLEL;
 export const MIN_FREE_MEMORY = 25; // percent; the same as swarm_add's own guard
@@ -74,6 +74,7 @@ function listUnder(text, title) {
   return found;
 }
 
+const nameOf = (line) => line.replace(/[*`]/g, '').replace(/:$/, '').trim();
 const KINDS = new Map([['one goal', 'goal'], ['separate tasks', 'tasks']]);
 const keyOf = (text) => { const [, key, value] = /^([a-z]+)\s*:\s*(.*)$/i.exec(text) ?? []; return { key: key?.toLowerCase(), value: value?.trim() }; };
 
@@ -97,7 +98,7 @@ export function readSideQuests(text, { repos, cwd, real, home = '', platform = '
     const quest = plan.quests.at(-1);
     if (!depth && key === 'kind') plan.kind = KINDS.get(value.toLowerCase()) ?? null;
     else if (!depth && key === 'journey') plan.journey = value || null;
-    else if (!depth) plan.quests.push({ id: `s${plan.quests.length + 1}`, name: line.replace(/[*`]/g, '').replace(/:$/, '').trim(), coordinator: null, steps: [], after: [], cases: [], direct: false });
+    else if (!depth) plan.quests.push({ id: `s${plan.quests.length + 1}`, name: nameOf(line), coordinator: null, steps: [], after: [], cases: [], direct: false });
     else if (quest && key === 'coordinator') quest.coordinator = value.replace(/[`*@]/g, '').trim().toLowerCase() || null;
     else if (quest && key === 'steps') quest.steps = value.match(/\d+/g) ?? [];
     else if (quest && key === 'after') quest.after = value.split(/[,;]/).map((x) => x.trim()).filter(Boolean);
@@ -232,6 +233,87 @@ export function grow(state, plan, { level }) {
     if (news.length) openAgain(s, q, null, `the person added ${inWords(news)}`);
   }
   return s;
+}
+
+/** The plan file in pieces { title, step, lines }: one for each step and each other heading. The sections "Side quests" and "Agents" stay whole. */
+function piecesOf(text) {
+  const pieces = [{ title: 'the beginning', step: null, level: 0, lines: [] }];
+  let fence = null;
+  for (const line of String(text ?? '').split('\n').map((l) => l.trimEnd())) {
+    const mark = FENCE.exec(line)?.[1];
+    const level = fence || mark ? 0 : /^(#{1,6})\s/.exec(line)?.[1].length ?? 0;
+    if (mark) { if (!fence) fence = mark; else if (mark === fence) fence = null; }
+    const step = level ? HEAD.exec(line) : null;
+    const last = pieces.at(-1);
+    const inside = last.step ? level > 4 : /^(side quests|agents)/i.test(last.title) && level > last.level;
+    if (level && (step || !inside)) pieces.push({ title: step ? `Step ${step[1]}: ${step[2].trim()}` : line.replace(/^#+\s+/, ''), step: step?.[1] ?? null, level, lines: [line] });
+    else if (line.trim()) last.lines.push(line);
+  }
+  return pieces;
+}
+
+const questKey = (name) => `quest ${name}`;
+const stepKey = (id) => `step ${id}`;
+const caseKey = (quest, text) => `case ${quest}: ${text}`;
+const agentKey = (name) => `agent ${name}`;
+
+/** The plan file without what `added` (keys as above) names: { rest: Map of title and text, parts: [{ key, title, text }] }. */
+function takeOut(text, added) {
+  const rest = new Map();
+  const parts = [];
+  const keep = (title, line) => rest.set(title, `${rest.get(title) ?? ''}${line}\n`);
+  const take = (key, title, line) => {
+    const part = parts.find((p) => p.key === key);
+    if (part) part.text += `\n${line}`; else parts.push({ key, title, text: line });
+  };
+  for (const { title, step, lines: all } of piecesOf(text)) {
+    const side = /^side quests/i.test(title);
+    if (step && added.has(stepKey(step))) for (const l of all) take(stepKey(step), title, l);
+    else if (!side && !/^agents/i.test(title)) for (const l of all) keep(title, l);
+    else {
+      const items = [];
+      for (const line of all) {
+        const item = /^(\s*)[-*]\s+(.*)$/.exec(line);
+        if (item || !items.length || !items.at(-1).item || /^#/.test(line)) items.push({ item: Boolean(item), depth: item?.[1].replaceAll('\t', '  ').length ?? 0, text: (item?.[2] ?? line).trim(), raw: line });
+        else { items.at(-1).text += ` ${line.trim()}`; items.at(-1).raw += `\n${line}`; }
+      }
+      let quest = null;
+      for (const { item, depth, text: words, raw } of items) {
+        const { key, value } = keyOf(words);
+        if (!side) {
+          const agent = agentKey(/^[`*@]*([\w.-]+)/.exec(words)?.[1].toLowerCase());
+          if (item && added.has(agent)) take(agent, title, raw); else keep(title, raw);
+          continue;
+        }
+        if (item && !depth && !['kind', 'journey'].includes(key)) quest = nameOf(words);
+        else if (!item || !depth) quest = null;
+        if (quest !== null && added.has(questKey(quest))) take(questKey(quest), title, raw);
+        else if (depth && key === 'case' && added.has(caseKey(quest, value))) take(caseKey(quest, value), title, raw);
+        else if (depth && key === 'steps') keep(title, raw.replace(/[\s,;]*\b(\d+)\b/g, (all, id) => (added.has(stepKey(id)) ? '' : all)));
+        else keep(title, raw);
+      }
+    }
+  }
+  return { rest, parts };
+}
+
+/**
+ * What the person is asked about: { parts, also }. `parts` is the text of what is `news` ({ quests, tasks, cases }, from
+ * `state` after grow) and nothing else; `also` names the headings where the plan file `text` differs in another way from
+ * what they said yes to: the `approved` plan and the parts of `state.additions`. null: the approved plan is not there.
+ */
+export function additionOf(state, news, { approved, text }) {
+  const earlier = list(state.additions).flatMap((a) => a.parts);
+  const nameIn = (id) => questOf(state, id).name;
+  const now = [
+    ...news.quests.map((q) => questKey(q.name)), ...news.quests.filter((q) => q.coordinator).map((q) => agentKey(q.coordinator)),
+    ...news.tasks.map((t) => stepKey(t.id)), ...news.cases.map((c) => caseKey(nameIn(c.quest), c.text)),
+  ];
+  const { rest, parts } = takeOut(text, new Set([...earlier.map((p) => p.key), ...now]));
+  const was = takeOut(approved, new Set()).rest;
+  const also = new Set([...was.keys(), ...rest.keys()].filter((title) => was.get(title) !== rest.get(title)));
+  for (const p of earlier) if (parts.find((x) => x.key === p.key)?.text !== p.text) also.add(p.title);
+  return { parts: parts.filter((p) => now.includes(p.key)), also: approved === null ? null : [...also] };
 }
 
 const isObject = (x) => Boolean(x) && typeof x === 'object' && !Array.isArray(x);
@@ -606,8 +688,9 @@ export function stopSideQuest(state, { quest, why }) {
  * checked or tested before counts as old, and a finished side quest opens again. Telling it twice changes nothing.
  * `by` is null when nobody knows who made it, as for work an agent left behind.
  * Give only files whose content is new: a merge that brings in checked content under another commit is no change.
+ * `gone` are commits that git does not have any more: they are taken out of the rows of these files.
  */
-export function recordChange(state, { task = null, quest = null, by = null, commit, repo, files }) {
+export function recordChange(state, { task = null, quest = null, by = null, commit, repo, files, gone = [] }) {
   const s = open(state);
   const changer = task === null ? null : taskOf(s, task);
   const at = needCommit(commit);
@@ -617,7 +700,9 @@ export function recordChange(state, { task = null, quest = null, by = null, comm
     let row = rowOf(s, place);
     if (!row) s.files.push(row = { repo: place.repo, path: place.name, quests: [], tasks: [], by: [], commits: [], check: null });
     const owners = [...s.tasks.filter((t) => t === changer || t.owns.some((o) => within(place, o))).map((t) => t.quest), ...(quest === null ? [] : [questOf(s, quest).id])];
-    if (row.commits.includes(at) && owners.every((id) => row.quests.includes(id))) continue;
+    const lost = row.commits.some((c) => gone.includes(c));
+    row.commits = row.commits.filter((c) => !gone.includes(c));
+    if (!lost && row.commits.includes(at) && owners.every((id) => row.quests.includes(id))) continue;
     news = true;
     add(row.quests, ...owners);
     if (changer) add(row.tasks, changer.id);

@@ -249,7 +249,7 @@ function readApproved(file) {
 export function readPlan(appHome, swarmId) {
   const p = swarmPaths(appHome, swarmId);
   const look = () => {
-    const plan = readJson(p.plan, null);
+    const plan = readWhole(p.plan, `The saved plan of quest "${swarmId}"`);
     return { plan, whole: plan && putBack(plan, readApproved(p.approved), fs.statSync(p.plan, { throwIfNoEntry: false })?.mtimeMs ?? null) };
   };
   const { plan, whole } = look();
@@ -294,7 +294,7 @@ export function updatePlan(appHome, swarmId, change) {
 }
 
 export function readMembers(appHome, swarmId) {
-  return readJson(swarmPaths(appHome, swarmId).members, null);
+  return readWhole(swarmPaths(appHome, swarmId).members, `The list of agents of quest "${swarmId}"`);
 }
 
 /** Replaces the whole file: for a new quest only. Change existing members with updateMembers. */
@@ -314,7 +314,7 @@ export function updateMembers(appHome, swarmId, change) {
 // A file of its own, because a session started before Herdr was updated saves plan.json without fields it does not know,
 // and a pause must not end that way. { pause, limit, runs, starting, held, told }: `pause` as in side-quests.mjs, `limit` the
 // approved quota limit, `runs` the agents started since the approval, `starting` those being started now
-// ({ <name>: { at, counts } }), `held` the wake-ups that wait for Resume ([{ seq, to }]), `told` the next step each
+// ({ <name>: { at, pid, counts } }, `pid` the process that starts it), `held` the wake-ups that wait for Resume ([{ seq, to }]), `told` the next step each
 // coordinator was last woken for.
 const NEW_RUN = () => ({ pause: null, limit: null, runs: 0, starting: {}, held: [], told: {} });
 
@@ -411,6 +411,14 @@ export function appendPost(appHome, swarmId, entryInput) {
   });
 }
 
+/** The files of one quest, for whoever goes through all of them: `damaged` says in words what cannot be read, so that one quest stops nothing in the others. */
+export function lookAt(appHome, swarmId) {
+  const got = { plan: null, membersData: null };
+  try { got.plan = readPlan(appHome, swarmId); } catch (e) { got.damaged = e.message; }
+  try { got.membersData = readMembers(appHome, swarmId); } catch (e) { got.damaged ??= e.message; }
+  return got;
+}
+
 /** Writes a compact index.json so UI surfaces (herdr-chat strip) can read active swarms in one file read without spawning node. */
 export function syncIndex(appHome = defaultAppHome()) {
   const base = swarmBaseDir(appHome);
@@ -424,9 +432,8 @@ export function syncIndex(appHome = defaultAppHome()) {
   const swarms = [];
   for (const ent of entries) {
     if (!ent.isDirectory() || !SWARM_ID_RE.test(ent.name)) continue;
-    const plan = readPlan(appHome, ent.name);
-    const membersData = readMembers(appHome, ent.name);
-    if (!plan && !membersData) continue;
+    const { plan, membersData, damaged: broken } = lookAt(appHome, ent.name);
+    if (!plan && !membersData && !broken) continue;
     const members = membersData?.members ?? {};
     const memberList = Object.values(members).filter(Boolean);
     const active = memberList.filter((m) => m.status !== 'killed');
@@ -441,7 +448,8 @@ export function syncIndex(appHome = defaultAppHome()) {
     swarms.push({
       swarmId: ent.name,
       title: plan?.title || ent.name,
-      goal: plan?.goal || null,
+      goal: broken ?? (plan?.goal || null),
+      ...(broken ? { damaged: broken } : {}),
       cwd: plan?.cwd || null,
       coordinatorTerminal: membersData?.coordinator?.terminal || plan?.coordinator?.terminal || plan?.coordinatorTerminal || null,
       coordinatorProvider: coordProv,
@@ -560,9 +568,8 @@ export function listSwarms(appHome = defaultAppHome(), { cwd = null, activeOnly 
   const out = [];
   for (const ent of entries) {
     if (!ent.isDirectory() || !SWARM_ID_RE.test(ent.name)) continue;
-    const plan = readPlan(appHome, ent.name);
-    const membersData = readMembers(appHome, ent.name);
-    if (!plan && !membersData) continue;
+    const { plan, membersData, damaged: broken } = lookAt(appHome, ent.name);
+    if (!plan && !membersData && !broken) continue;
     const swarmCwd = plan?.cwd ? path.resolve(plan.cwd) : null;
     if (wantCwd && swarmCwd && swarmCwd !== wantCwd) continue;
     const members = membersData?.members ?? {};
@@ -572,7 +579,8 @@ export function listSwarms(appHome = defaultAppHome(), { cwd = null, activeOnly 
     out.push({
       swarmId: ent.name,
       title: plan?.title || ent.name,
-      goal: plan?.goal || null,
+      goal: broken ?? (plan?.goal || null),
+      ...(broken ? { damaged: broken } : {}),
       cwd: plan?.cwd || null,
       createdAt: plan?.createdAt ?? null,
       updatedAt: plan?.updatedAt ?? null,

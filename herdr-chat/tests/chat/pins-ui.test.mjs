@@ -43,7 +43,7 @@ class FakeTA {
 
 const STUBS = {
   "gpui-kit": "export const div = () => globalThis.__el(); export const svg = () => globalThis.__el(); export const image = () => globalThis.__el();",
-  "gpui-base": "export const v_flex = () => globalThis.__el(); export const h_flex = () => globalThis.__el(); export const TextareaState = globalThis.__TA; export const Textarea = { new: () => globalThis.__el() };",
+  "gpui-base": "export const v_flex = () => globalThis.__el(); export const h_flex = () => globalThis.__el(); export const TextareaState = globalThis.__TA; export const Scrollbar = { vertical: () => globalThis.__el() }; export const Textarea = { new: () => globalThis.__el() };",
   herdr: "export const appHome = () => '/tmp'; export const settings = () => ({});",
 };
 globalThis.__el = el;

@@ -90,6 +90,27 @@ export function toolEnded(b: Rec, name: string, tur: unknown, declined: boolean,
   };
 }
 
+/** A call to a tool: Claude Code's own, or one the API runs inside the answer (the advisor, web search, a connector). */
+export const isToolCall = (b: Rec): boolean => (b?.type === "tool_use" || b?.type === "server_tool_use" || b?.type === "mcp_tool_use") && b.id !== undefined;
+
+/**
+ * The result of a tool the API runs: a `<tool>_tool_result` block in the assistant's own message.
+ * Only the fields named here are ever read: some results carry `encrypted_content`, which is nobody's to see.
+ */
+export function serverToolEnded(b: Rec, name: string, parent?: string): EventOf<"tool_ended"> | null {
+  if (typeof b?.type !== "string" || !b.type.endsWith("_tool_result") || typeof b.tool_use_id !== "string") return null;
+  const c: Rec = b.content && typeof b.content === "object" && !Array.isArray(b.content) ? b.content : {};
+  const failed = b.is_error === true || typeof c.error_code === "string";
+  let output = textOf(b.content);
+  if (typeof c.error_code === "string") output = `Error: ${c.error_code}`;
+  else if (c.type === "advisor_redacted_result") output = "The answer is encrypted: only the agent can read it.";
+  else if (typeof c.text === "string") output = c.text;
+  else if (typeof c.stdout === "string" || typeof c.stderr === "string") output = [c.stdout, c.stderr].filter((x) => typeof x === "string" && x).join("\n");
+  else if (typeof c.url === "string") output = c.url;
+  else if (Array.isArray(b.content) && !output) output = b.content.filter((x: Rec) => typeof x?.url === "string").map((x: Rec) => `${typeof x.title === "string" ? x.title : ""}\n${x.url}`.trim()).join("\n\n");
+  return { type: "tool_ended", callId: b.tool_use_id, name, isError: failed, output, ...(parent ? { parent } : {}) };
+}
+
 export class ClaudeMapper {
   /** What we sent, by uuid (echo matching, the queue). */
   sent = new Map<string, Sent>();
@@ -119,6 +140,7 @@ export class ClaudeMapper {
 
   /** Records that ended a turn (`result`), for the adapter's settle fallback. */
   lastResultAt = 0;
+  private serverDone = new Set<string>(); // server tools whose result was sent: the stream and the record both carry it
   private plans = new ClaudePlans();
   private tasks = new ClaudeTasks();
 
@@ -292,7 +314,7 @@ export class ClaudeMapper {
           this.toolNames.set(cb.id, cb.name);
           return [{ type: "tool_call_start", index: e.index, callId: cb.id, name: cb.name }];
         }
-        return [];
+        return this.serverResult(cb);
       }
       case "content_block_delta": {
         const m = this.msg;
@@ -366,6 +388,13 @@ export class ClaudeMapper {
     ];
   }
 
+  private serverResult(b: Rec, parent?: string): NormalizedEvent[] {
+    const ev = serverToolEnded(b, this.toolNames.get(String(b?.tool_use_id)) ?? "tool", parent);
+    if (!ev || this.serverDone.has(ev.callId)) return [];
+    this.serverDone.add(ev.callId);
+    return [ev];
+  }
+
   private assistant(rec: Rec): NormalizedEvent[] {
     const m: Rec = rec.message ?? {};
     const blocks: Rec[] = Array.isArray(m.content) ? m.content : [];
@@ -377,7 +406,7 @@ export class ClaudeMapper {
         b.type === "text" && b.text ? { type: "text", text: b.text } : b.type === "thinking" && b.thinking ? { type: "thinking", text: b.thinking } : null,
       );
       if (content.some(Boolean)) out.push({ type: "assistant_end", content, parent });
-      for (const b of blocks) if (b.type === "tool_use") out.push(...this.toolCall(undefined, b, parent));
+      for (const b of blocks) out.push(...(isToolCall(b) ? this.toolCall(undefined, b, parent) : this.serverResult(b, parent)));
       return out;
     }
     if (m.model === "<synthetic>" || !this.msg || (this.msg.id && m.id && this.msg.id !== m.id)) {
@@ -403,14 +432,14 @@ export class ClaudeMapper {
         this.turnText = true;
         if (isError) this.turnError = true;
       }
-      for (const b of blocks) if (b.type === "tool_use") out.push(...this.toolCall(undefined, b));
+      for (const b of blocks) out.push(...(isToolCall(b) ? this.toolCall(undefined, b) : this.serverResult(b)));
       return out;
     }
     // Streaming: one record per finished block, for the block that's open.
     const out: NormalizedEvent[] = [];
     const msg = this.msg;
     for (const b of blocks) {
-      if (b.type === "tool_use") {
+      if (isToolCall(b)) {
         let index: number | undefined;
         for (const [i, x] of msg.blocks) if (x.kind === "tool" && x.callId === b.id) index = i;
         const x = index !== undefined ? msg.blocks.get(index) : undefined;
@@ -432,7 +461,7 @@ export class ClaudeMapper {
         x.ended = true;
         if (kind === "text") this.turnText = true;
         out.push({ type: "assistant_block_end", index, kind, text });
-      }
+      } else out.push(...this.serverResult(b));
     }
     if (typeof rec.error === "string") this.turnError = true;
     return out;

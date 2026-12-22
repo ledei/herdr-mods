@@ -17,7 +17,7 @@
 import { Background, PathBuilder, div } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea } from "gpui-base";
 import { alpha, baseName, fileChip, icon, spinner, thumbnail } from "./util.js";
-import { applyShiftEnter, exportMessage, findLineStartMarkers, hasLeadingIndent, indentLines, quoteBarRanges } from "./markdown.js";
+import { applyShiftEnter, exportMessage, findLineStartMarkers, fitsRows, hasLeadingIndent, indentLines, quoteBarRanges } from "./markdown.js";
 import { follow, mentionBadge } from "./menus.js";
 import { keyHint } from "./shortcuts.js";
 import { PLATFORM } from "./platform.js";
@@ -200,6 +200,9 @@ function maxEffortGlow(cx, active) {
     .children(steps.map((b, i) => div().id(`composer-glow-${i}`).absolute().left(0).right(0).bottom(0).h(b.h).rounded_b(19).bg(alpha(SPARK_HEX, b.a))));
 }
 
+/** The field grows to this many rows, then scrolls. */
+const MAX_ROWS = 10;
+
 export class Composer {
   // `skills()`: the chat's skill commands, [{command, name}] (main.js).
   // `onRemoveChip(chip)`: an image chip's ✕.
@@ -225,7 +228,7 @@ export class Composer {
   initTextarea(placeholder) {
     this.placeholder = placeholder ?? "Message…";
     this.ta = TextareaState.new({ placeholder: this.placeholder });
-    this.ta.set_auto_grow(1, 10);
+    this.ta.set_auto_grow(1, MAX_ROWS);
     this.ta.on("change", (_e, cx) => {
       if (this._syncing) return;
       const before = this.value;
@@ -755,11 +758,14 @@ export class Composer {
     const lineHeight = this._taMetrics?.lineHeight > 0 ? this._taMetrics.lineHeight : 21.5;
     const quoteBars = quoteBarRanges(this.value, contentWidth, lineHeight, { markdownTokens: this.markdownTokens });
     const hasQuotes = quoteBars.length > 0;
+    // The bars lie behind the field and can't follow its scroll (Herdr doesn't tell it): once it may scroll,
+    // each quote's own marker draws its bar, in the text.
+    const rail = hasQuotes && fitsRows(this.value, contentWidth, MAX_ROWS);
 
     let wrap = div().id("composer-box").relative().w_full().min_w(0).key_context(this.context());
     for (const a of ACTIONS) wrap = wrap.on_action(a, (_e, cx) => c.action(a, cx));
     if (PLATFORM.pasteChords.length) wrap = wrap.on_action("herdrchat_paste", (_e, cx) => this.pasteKey(cx));
-    if (hasQuotes) {
+    if (rail) {
       const barColor = t.muted ?? t.dim ?? t.foreground;
       wrap = wrap.child(
         div().id("composer-quote-bars").absolute().inset(0).overflow_hidden()
@@ -779,7 +785,7 @@ export class Composer {
         if (tok.line_height > 0 && tok.available_width > 0) {
           this._taMetrics = { lineHeight: tok.line_height, availableWidth: tok.available_width, colW };
         }
-        return inlineTokenEl(tok, t, { hasQuoteGutter: hasQuotes });
+        return inlineTokenEl(tok, t, { hasQuoteGutter: rail });
       })
       .on_token_click((ev, cx) => this.handleTokenClick(ev, cx)));
     const working = c.working;

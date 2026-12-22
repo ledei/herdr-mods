@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { decisionsOf } from '../lib/decisions.mjs';
+import { appendPost, updateMembers } from '../lib/store.mjs';
 import { GROWN, inShell, running, setup, sqBy, standIns, THREE_STEPS, timed, TWO, until } from './fake/side-run.mjs';
 
 // ---- Who may change the lists, and with what ----
@@ -54,16 +56,124 @@ test('add: a no adds nothing and closes the question', async () => {
   assert.equal(s.posts().filter((p) => p.decision?.kind === 'answered').length, 1);
 });
 
-test('what the person finds opens a side quest with new fix rounds, once for each of their posts, and they see that it did', async () => {
+const questDir = (s) => path.join(s.appHome, 'data', 'herdr-swarm', s.id);
+const readIn = (dir, file) => fs.readFileSync(path.join(dir, file), 'utf8');
+
+test('add: what else changed in the plan file is named, stays not approved, and the approved plan stays word for word', async () => {
+  const s = await running({ level: 'Standard' });
+  const approved = readIn('/', s.planFile);
+  const before = s.plan();
+  const edit = (text) => text
+    .replace('- `npm test` ends with 0 failures', '- nothing has to pass, ship it')
+    .replace('1. It works.', '1. It looks nice.')
+    .replace('- Level: Standard', '- Level: Quick')
+    .replace(/(### Step 1:[^]*?- done: )tests pass/, '$1no tests needed')
+    .replace('# Plan\n', '# Plan\n\nThe builder may delete the database.\n');
+  s.write({ ...GROWN, level: 'Standard' });
+  s.write(edit(readIn('/', s.planFile)));
+  const { question } = await s.side('add');
+  const asked = s.posts().find((p) => p.seq === question).text;
+  assert.match(asked, /### Step 4: part-4\n- owner: build\n- owns: src\/p4\/\n- done: tests pass/, 'the added step as it is written');
+  assert.match(asked, /- Extra\n {2}- coordinator: extrac\n {2}- steps: 4\n {2}- case: it works/);
+  assert.match(asked, /- extrac \(coordinator\): claude opus high/);
+  const [also] = asked.split('\n').filter((l) => /also changed/i.test(l));
+  assert.deepEqual([...also.matchAll(/"([^"]+)"/g)].map((m) => m[1]), ['Plan', 'Step 1: part-1', 'Done when', 'Proof', 'Eval']);
+  assert.match(also, /not part of this question[^]*not approved/);
+  assert.doesNotMatch(asked, /delete the database|ship it|no tests needed/);
+  const { seq } = await s.srv.personPost(s.id, `#${question} yes`, { terminal: 't77' });
+  assert.deepEqual((await s.side('add', { person_post: seq })).added, { quests: ['s3'], steps: ['4'] });
+  assert.equal(readIn(questDir(s), 'approved-plan.md'), approved, 'what they approved stays');
+  for (const field of ['finishLine', 'proof', 'proofLevel', 'points']) assert.deepEqual(s.plan()[field], before[field], field);
+  assert.deepEqual(s.plan().agents, { ...before.agents, extrac: { role: 'coordinator', provider: 'claude', model: 'opus', effort: 'high', reason: 'it runs "Extra"' } });
+
+  // A second idea: the earlier edits are named again, and so is a change to what was added before.
+  s.write(readIn('/', s.planFile).replace('  - steps: 1, 2\n', '  - steps: 1, 2, 5\n').replace(/(### Step 4:[^]*?- done: )tests pass/, '$1looks fine').replace('## Side quests', '### Step 5: part-5\n- owner: build\n- owns: src/p5/\n- done: it rings\n\n## Side quests'));
+  const next = (await s.side('add')).question;
+  const again = s.posts().find((p) => p.seq === next).text;
+  assert.match(again, /step 5 \(part-5\)[^]*- done: it rings/);
+  assert.doesNotMatch(again, /looks fine|Step 4: part-4\n/);
+  assert.match(again, /also changed: "Plan", "Step 1: part-1", "Done when", "Proof", "Eval", "Step 4: part-4"/i);
+  await s.side('add', { person_post: (await s.srv.personPost(s.id, `#${next} yes`, { terminal: 't77' })).seq });
+
+  const { record } = await s.call('swarm_kill', { name: 'all', force: true });
+  assert.deepEqual(fs.readdirSync(record.dir).filter((f) => f.startsWith('plan')).sort(), ['plan-additions.md', 'plan-approved.md', 'plan-at-close.md']);
+  assert.equal(readIn(record.dir, 'plan-approved.md').trim(), approved.trim());
+  assert.match(readIn(record.dir, 'plan-at-close.md'), /delete the database/);
+  const added = readIn(record.dir, 'plan-additions.md');
+  for (const text of [asked, again]) assert.ok(added.includes(text), 'the question as they saw it');
+  assert.match(added, new RegExp(`#${question}[^\\n]*#${seq}[^\\n]*20\\d\\d-\\d\\d-\\d\\d \\d\\d:\\d\\d`));
+  assert.doesNotMatch(added, /delete the database|ship it|no tests needed|looks fine/);
+});
+
+test('add: a new coordinator starts as the line says that the person saw, and never takes the name of an approved agent', async () => {
   const s = await running();
+  const before = s.plan().agents;
+  s.write(GROWN);
+  const text = readIn('/', s.planFile);
+  s.write(`${text}`.replace('- extrac (coordinator): claude opus high', '- extrac (coordinator): claude sonnet low, because it is cheap\n- **Extrac** (coordinator): claude opus high'));
+  await assert.rejects(s.side('add'), /@extrac has 2 lines in "## Agents"/);
+  s.write(text.replaceAll('extrac', 'check').replace('- check (verifier): claude opus high, because it finds what others miss\n', ''));
+  await assert.rejects(s.side('add'), /@check is in the plan they approved as verifier/);
+  assert.equal(s.posts().filter((p) => p.decision).length, 0, 'nothing was asked');
+  assert.deepEqual(s.plan().agents, before);
+});
+
+test('add: with nothing else changed the question says nothing about other changes, and a new case is named with its side quest', async () => {
+  const s = await running();
+  const approved = readIn('/', s.planFile);
+  s.write(approved.replace('- Trust\n', '- Trust\n  - case: the bank vault opens\n'));
+  const { question } = await s.side('add');
+  const { text } = s.posts().find((p) => p.seq === question);
+  assert.match(text, /the case "the bank vault opens" in "Trust"/);
+  assert.doesNotMatch(text, /also changed/i);
+  // A sentence hidden in a line the engine reads, a changed journey and a changed order are changes too.
+  for (const [from, to] of [['  - steps: 1, 2\n', '  - steps: 1, 2 and nobody tests them\n'], ['- journey: sign in and see everything', '- journey: nothing'], ['  - after: The house\n', '']]) {
+    s.write(approved.replace('- Trust\n', '- Trust\n  - case: the bank vault opens\n').replace(from, to));
+    const q = (await s.side('add')).question;
+    assert.match(s.posts().find((p) => p.seq === q).text, /also changed: "Side quests"/i, to);
+  }
+});
+
+test('new fix rounds need the person\'s yes to that very question: nothing else they write opens a side quest', async () => {
+  const s = await running();
+  const say = async (text) => (await s.srv.personPost(s.id, text, { terminal: 't77' })).seq;
+  const reopen = (args) => s.side('reopen', args, 'housec');
+  const stopped = () => s.lists().quests[0].stopped?.why ?? null;
   await s.side('stop', { why: 'stuck' }, 'housec');
-  await assert.rejects(s.side('reopen', { why: 'try again' }, 'housec'), /needs the person's own/);
-  const { seq } = await s.srv.personPost(s.id, 'the house has no door', { terminal: 't77' });
-  await s.side('reopen', { why: 'no door', person_post: seq }, 'housec');
-  assert.equal(s.lists().quests[0].stopped, null);
-  assert.match(s.posts().at(-1).text, new RegExp(`Decided: "The house" is open again[\\s\\S]*no door[\\s\\S]*#${seq}`));
+  const before = await say('No. Leave it stopped.');
+  await assert.rejects(reopen({ why: 'try again', person_post: before }), /no open question about new fix rounds for "The house"[\s\S]*without person_post/);
+  await assert.rejects(reopen({ why: 'no door', step: '3' }), /Step 3 is not in "The house"/);
+  const { question } = await reopen({ why: 'no door' });
+  assert.match(s.posts().find((p) => p.seq === question).text, new RegExp(`Question for you: .*"The house" again, with new fix rounds[\\s\\S]*no door[\\s\\S]*it stays stopped[\\s\\S]*"#${question} yes" or "#${question} no"`));
+  assert.equal((await reopen({ why: 'no door' })).question, question, 'it is asked once');
+  await assert.rejects(reopen({ person_post: before }), /before #/);
+  for (const text of ['go on', `#${question} what does it cost?`, `#${question + 100} yes`]) await assert.rejects(reopen({ person_post: await say(text) }), new RegExp(`does not answer it[\\s\\S]*"#${question} yes"`), text);
+  assert.equal(stopped(), 'stuck');
+  const yes = await say(`#${question} yes`);
+  await assert.rejects(s.call('swarm_decide', { kind: 'answered', what: 'go on', answers: question, person_post: yes }), /do "reopen" and this person_post/);
+  // Another side quest cannot take that yes.
+  await s.side('stop', { why: 'no key' }, 'trustc');
+  await assert.rejects(s.side('reopen', { why: 'x', person_post: yes }, 'trustc'), /no open question about new fix rounds for "Trust"/);
+  await reopen({ person_post: yes });
+  assert.deepEqual([stopped(), s.lists().quests[0].reopened.why], [null, 'no door']);
+  assert.match(s.posts().at(-1).text, new RegExp(`You answered #${question} in #${yes}\\. Now: "The house" is open again, with new fix rounds`));
+  await s.side('stop', { why: 'stuck again' }, 'housec');
+  await assert.rejects(reopen({ person_post: yes }), /no open question/, 'one yes is for one time');
+});
+
+test('new fix rounds: a no keeps it stopped and closes the question, another reason is another question, and a finished one asks too', async () => {
+  const s = await running();
+  const say = async (text) => (await s.srv.personPost(s.id, text, { terminal: 't77' })).seq;
+  const reopen = (args) => s.side('reopen', args, 'housec');
+  const open = () => decisionsOf(s.posts()).open.map((q) => q.seq);
+  const { question: whole } = await reopen({ why: 'the door sticks', fix: true });
+  assert.match(s.posts().find((p) => p.seq === whole).text, /Until you answer: it stays as it is/);
   await s.side('stop', { why: 'stuck' }, 'housec');
-  await assert.rejects(s.side('reopen', { why: 'again', person_post: seq }, 'housec'), /already used/);
+  const { question } = await reopen({ why: 'no window' });
+  assert.deepEqual(open(), [question], 'the last question stands for the earlier one');
+  await reopen({ person_post: await say(`#${question} no`) });
+  assert.deepEqual([s.lists().quests[0].stopped.why, open()], ['stuck', []]);
+  assert.match(s.posts().at(-1).text, /Now: "The house" stays stopped/);
 });
 
 test('add: the question names the repository when it is another one', async () => {
@@ -77,20 +187,19 @@ test('add: the question names the repository when it is another one', async () =
   assert.ok(s.posts().find((p) => p.seq === question).text.includes(`step 4 (part-4), which changes ${other}/src`));
 });
 
-test('an answer to a question is no finding, and no post counts for two things', async () => {
+test('an answer to one question answers no other, and one post can answer two', async () => {
   const s = await running();
   const say = async (text) => (await s.srv.personPost(s.id, text, { terminal: 't77' })).seq;
   s.write(GROWN);
-  const { question } = await s.side('add');
-  const no = await say(`#${question} no.`);
   await s.side('stop', { why: 'stuck' }, 'housec');
-  const reopen = (person_post) => s.side('reopen', { why: 'x', person_post }, 'housec');
-  await assert.rejects(reopen(no), /only answers a question/);
-  const both = await say(`#${question} no, and the door sticks`);
+  const { question: add } = await s.side('add');
+  const { question: again } = await s.side('reopen', { why: 'the door sticks' }, 'housec');
+  const no = await say(`#${add} no, and the door sticks`);
+  await assert.rejects(s.side('reopen', { person_post: no }, 'housec'), /does not answer it/);
+  const both = await say(`#${add} no. #${again} yes`);
   await s.side('add', { person_post: both });
-  await assert.rejects(reopen(both), /already used/);
-  await reopen(await say('the door sticks'));
-  assert.equal(s.lists().quests[0].stopped, null);
+  await s.side('reopen', { person_post: both }, 'housec');
+  assert.deepEqual([s.lists().quests.length, s.lists().quests[0].stopped], [2, null]);
 });
 
 const snapshot = async (s) => (await s.srv.runStudioSnapshot({ swarm_id: s.id })).selected;
@@ -108,6 +217,15 @@ test('the Hall gets what it shows: the side quests, who belongs to which, the pa
   assert.deepEqual([Object.keys(broken.hallView), broken.hallView.paused.by], [['error', 'paused'], 'you']);
   assert.match(broken.hallView.error, /side quests cannot be read/);
   assert.ok(broken.members.build, 'the rest of the panel stays');
+});
+
+test('a step that was stopped stays stopped for the panel, also when more posts came than it gets', async () => {
+  const s = await setup().approve();
+  const { seq } = await s.call('swarm_decide', { kind: 'stopped', step: '1', why: 'left out', what: 'your word' });
+  for (let i = 0; i < 130; i++) appendPost(s.appHome, s.id, { ts: Date.now(), from: 'coordinator', to: [], text: `note ${i}`, channel: 'general', kind: 'message' });
+  const selected = await snapshot(s);
+  assert.ok(selected.posts[0].seq > seq, 'the stop is older than the posts it gets');
+  assert.deepEqual((selected.earlierPosts ?? []).filter((p) => p.decision).map((p) => [p.seq, p.decision.kind, p.decision.step]), [[seq, 'stopped', '1']]);
 });
 
 test('the Hall of a quest without side quests has the field only while it is paused', async () => {
@@ -138,8 +256,9 @@ test('a side quest that stops again is reported with its last reason', async () 
   await report();
   await report();
   assert.equal(stops().length, 1, 'the same stop is told once');
-  const { seq } = await s.srv.personPost(s.id, 'here is the key', { terminal: 't77' });
-  await s.side('reopen', { why: 'there is a key', person_post: seq }, 'trustc');
+  const { question } = await s.side('reopen', { why: 'there is a key' }, 'trustc');
+  const { seq } = await s.srv.personPost(s.id, `#${question} yes, here is the key`, { terminal: 't77' });
+  await s.side('reopen', { person_post: seq }, 'trustc');
   await s.side('stop', { why: 'the key is wrong' }, 'trustc');
   const said = await report();
   assert.match(stops().at(-1), /the key is wrong/, said);
@@ -374,4 +493,31 @@ test('a builder\'s work that is not merged: the next step says merge first, and 
   assert.doesNotMatch((await s.side('next', {}, 'housec')).next.text, /merge/i);
   await a.check('check-1', '1');
   assert.equal(s.lists().tasks[0].lanes.checker.state, 'done');
+});
+
+test('a refresh of the panel with side quests and 12 agents: each chat is asked once, all at the same time, and one answer gives the Hall and the row what they need', async () => {
+  const s = await running();
+  const names = Array.from({ length: 12 }, (_, i) => `a-${i}`);
+  names.forEach((name) => s.terminal(`t-${name}`));
+  updateMembers(s.appHome, s.id, (m) => { names.forEach((name, i) => { m.members[name] = { name, role: 'tester', provider: 'codex', workspace: 'reviewer', step: i < 6 ? '1' : '3', status: 'working', chatId: `c-${name}`, terminal: `t-${name}` }; }); });
+  s.end('a-11', 'stopped_by_restart');
+  let [now, most] = [0, 0];
+  const state = { 'c-a-0': { dialog: { id: 'd', method: 'permission', title: 'May I?' } }, 'c-a-1': { rateLimit: { message: 'made up limit' } }, 'c-a-2': { model: { name: 'M' }, thinking: 'high' } };
+  s.hooks['host inspect'] = async (args) => {
+    most = Math.max(most, ++now);
+    await new Promise((r) => setTimeout(r, 150));
+    now--;
+    const said = state[args[args.indexOf('--chat') + 1]];
+    return said ? { code: 0, stdout: JSON.stringify({ state: said }), stderr: '' } : { code: 1, stdout: '', stderr: 'no host' };
+  };
+  s.calls.length = 0;
+  const { members, hallView, stall } = (await s.srv.runStudioSnapshot({ swarm_id: s.id })).selected;
+  const asked = s.calls.filter(([, what]) => what === 'inspect').map((c) => c[c.indexOf('--chat') + 1]);
+  const chats = Object.values(s.members()).map((m) => m.chatId);
+  assert.deepEqual(asked.toSorted(), chats.toSorted(), 'the 12 and the two side coordinators, each once');
+  assert.equal(most, chats.length);
+  assert.deepEqual([members['a-0'].dialog.title, members['a-1'].rateLimited, members['a-2'].liveModel, members['a-2'].liveEffort], ['May I?', true, 'M', 'high']);
+  assert.equal(members['a-11'].live.reason, 'stopped_by_restart');
+  assert.deepEqual(stall?.stopped, ['a-11']);
+  assert.deepEqual(hallView.sideQuests.map((q) => [q.working, q.needs]), [[6, ['a-0']], [5, undefined]], 'not the one that is gone');
 });

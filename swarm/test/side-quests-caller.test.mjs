@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
+import { readMembers } from '../lib/store.mjs';
 import { BIN, PROVEN, proofAt, running, setup } from './fake/side-run.mjs';
 
 const PARENT = path.join(import.meta.dirname, 'fake', 'herdr-chat-parent.mjs');
@@ -13,9 +14,9 @@ const chatFile = (s, chat, more) => {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, `${chat}.json`), JSON.stringify({ v: 1, chat, startedAt: 1, ...more }));
 };
-/** A swarm server as Codex starts it in the chat of `name`: no terminal id, its host above it. `known`: the chat is in the registry. */
-function codex(t, s, name, { known = true } = {}) {
-  const child = spawn(process.execPath, [PARENT, process.execPath, BIN, 'mcp'], { env: s.env, stdio: ['pipe', 'pipe', 'inherit'] });
+/** A swarm server as Codex starts it in the chat of `name`: no terminal id, its host above it. `known`: the chat is in the registry. `hosts`: a file that gets the pids of its host and of one more around that. */
+function codex(t, s, name, { known = true, hosts = null } = {}) {
+  const child = spawn(process.execPath, [...(hosts ? [PARENT, process.execPath] : []), PARENT, process.execPath, BIN, 'mcp'], { env: { ...s.env, ...(hosts ? { HOST_PIDS: hosts } : {}) }, stdio: ['pipe', 'pipe', 'inherit'] });
   t.after(() => child.stdin.end());
   const { terminal, chatId } = s.members()[name];
   if (known) chatFile(s, chatId, { terminal, pid: child.pid });
@@ -38,6 +39,19 @@ test('a side coordinator in Codex runs its side quest: its server finds the chat
   assert.equal(s.members()['build-1'].startedBy, 'housec');
   assert.equal(JSON.parse(fs.readFileSync(path.join(s.hcDir, `${s.members()['build-1'].terminal}.json`))).parent, s.members().housec.terminal, 'it is its child, as from any other coordinator');
   await assert.rejects(call('swarm_side_quest', { do: 'stop', quest: 'Trust', why: 'x' }), /run by @trustc/);
+});
+
+test('a chat inside another chat: the nearest one calls, also when the other started earlier or later', async (t) => {
+  const s = await running();
+  const hosts = path.join(s.appHome, 'hosts');
+  const call = codex(t, s, 'housec', { known: false, hosts });
+  await call('swarm_read'); // by now both hosts run
+  const [around, nearest] = fs.readFileSync(hosts, 'utf8').trim().split('\n').map(Number);
+  chatFile(s, s.members().housec.chatId, { terminal: s.members().housec.terminal, pid: nearest, startedAt: 5 });
+  for (const startedAt of [1, 9]) {
+    chatFile(s, s.members().trustc.chatId, { terminal: s.members().trustc.terminal, pid: around, startedAt });
+    await assert.rejects(call('swarm_side_quest', { do: 'stop', quest: 'Trust', why: 'x' }), /run by @trustc/, `housec asks, also around a chat that started at ${startedAt}`);
+  }
 });
 
 test('a builder in Codex is no coordinator, and its own post counts', async (t) => {
@@ -69,6 +83,7 @@ test('nobody can tell who calls: what is for coordinators is refused, with the c
   assert.ok((await call('swarm_read', {})).swarmId ?? true, 'reading is for everybody');
   const cli = await s.cli(['call', 'swarm_side_quest', JSON.stringify({ swarm_id: s.id, do: 'next' })]);
   assert.deepEqual([cli.ok, /herdr-swarm/.test(cli.error), /call swarm_side_quest/.test(cli.todo)], [false, false, true], 'the person reads no command');
+  assert.match(cli.error, /Are you a person\? Use the buttons in the Quest panel, or the coordinator's terminal inside Herdr\.$/, 'and what helps a person');
   assert.equal((await s.cli(['call', 'swarm_side_quest', JSON.stringify({ swarm_id: s.id, do: 'next' })], { HC_TERMINAL_ID: s.members().housec.terminal })).ok, true);
 });
 
@@ -118,4 +133,19 @@ test('findings: only the terminal of who sends them, and one that nobody can tel
   assert.equal(s.posts().find((p) => p.seq === seq).findings.found.length, 1);
   // The answer too, or anybody could let a finding go in the name of the coordinator.
   await assert.rejects(codex(t, s, 'check-9', { known: false })('swarm_post', { from: 'coordinator', to: ['check-9'], text: 'no', findings: [{ same: [`${seq}.1`], outcome: 'dismissed', why: 'x', checked: 'y' }] }), /own findings.*cannot tell which agent is calling/);
+});
+
+test('a new session that takes the coordinator\'s seat while an agent is being started keeps it, without the chat of the old one', async (t) => {
+  const s = await setup().approve();
+  const host = spawn(process.execPath, [PARENT, 'sleep', '60'], { env: s.env, stdio: ['pipe', 'ignore', 'ignore'] });
+  t.after(() => host.kill());
+  await new Promise((r) => host.once('spawn', r));
+  chatFile(s, 'c-old', { terminal: 't1', pid: host.pid, sessionFile: '/old.jsonl' });
+  s.terminal('t2');
+  let took = null;
+  s.hooks['hc send'] = async () => { took ??= await s.make('t2').callTool('swarm_plan', { swarm_id: s.id, title: 'Q', coordinator_terminal: 't2' }); };
+  await s.add('build', { workspace: 'split', step: '1' });
+  assert.ok(took, 'the seat was taken in the middle');
+  const { coordinator, members } = readMembers(s.appHome, s.id);
+  assert.deepEqual([coordinator.terminal, coordinator.chatId, coordinator.sessionFile, members.build.status], ['t2', undefined, undefined, 'working']);
 });

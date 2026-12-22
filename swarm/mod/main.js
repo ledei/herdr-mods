@@ -495,8 +495,9 @@ export default class SwarmStudio extends View {
 
   /** Watches the selected swarm's data folder: board, members and plan changes refresh the panel at once. */
   watchSwarm(swarmId, cx) {
-    if (checking() || swarmId === this.watchFor) return;
+    if (checking() || swarmId === this.watchFor || (swarmId && swarmId === this.watchGone)) return;
     this.stopWatch();
+    if (swarmId) this.watchGone = null;
     this.watchFor = swarmId;
     this.watchRetryAt = 0;
     this.startWatch(cx);
@@ -517,7 +518,10 @@ export default class SwarmStudio extends View {
           if (this.kickOnArm) { this.kickOnArm = false; this.kick(cx); }
           let paths;
           try { paths = await w; } catch (e) {
+            // The Quest was deleted: nothing to watch, and no error. The poll goes on and shows what is left.
+            const gone = (await readTextFile(`${dir}/plan.json`).catch(() => null)) === null;
             if (this.watchGen !== gen) return;
+            if (gone) { this.stopWatch(); this.watchGone = swarmId; return; }
             this.watch = null;
             this.watchRetryAt = Date.now() + WATCH_RETRY_MS;
             if (!this.watchFailLogged) { this.watchFailLogged = true; log.error("watch", e); }
@@ -694,15 +698,21 @@ export default class SwarmStudio extends View {
           this.followFeed();
           this.syncHallFile(parsed?.selected?.swarmId, cx);
           this.syncDesigns(parsed?.selected?.swarmId, cx);
-          this.watchSwarm(parsed?.selected?.swarmId || null, cx);
+          // Antigravity's own teams have no folder here: the poll alone (STALE_MS) keeps them fresh.
+          this.watchSwarm(parsed?.selected?.source === "agy-native" ? null : parsed?.selected?.swarmId || null, cx);
 
           this.lastError = null;
+          if (this.refreshFails > 1) log("refresh recovered", { failures: this.refreshFails, forMs: Date.now() - this.refreshFailedAt });
+          this.refreshFails = 0;
         } else if (res.stderr) {
           this.lastError = res.stderr.trim().split("\n")[0];
         }
       } catch (e) {
         const msg = e?.message || "Could not load swarm status";
-        if (msg !== this.lastError) log.error("refresh", e); // not every poll
+        // Not every poll: the count is written once it works again.
+        this.refreshFails = (this.refreshFails || 0) + 1;
+        if (this.refreshFails === 1) this.refreshFailedAt = Date.now();
+        if (msg !== this.lastError) log.error("refresh", e);
         this.lastError = msg;
       } finally {
         this.polling = false;

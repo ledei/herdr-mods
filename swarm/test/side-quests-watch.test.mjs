@@ -84,7 +84,7 @@ for (const reason of ['stopped_by_restart', 'holder_lost', 'exited', 'killed', '
 
 // ---- Rest without a word ----
 
-test('an agent that ends its turn without a post: its own coordinator hears which one, not at once, and again after half an hour', async () => {
+test('an agent that ends its turn without a post: its own coordinator hears which one, not at once, and once more after half an hour, then the orchestrator once', async () => {
   const s = await timed();
   await s.add('build-1', { step: '1', lane: 'builder' }, 'housec');
   const words = '@build-1 rests without';
@@ -109,10 +109,130 @@ test('an agent that ends its turn without a post: its own coordinator hears whic
   s.status('build-1', 'idle');
   s.later(1);
   await s.tick();
-  assert.equal(said(s, 'housec', words), 2, 'it worked again, so the time begins anew');
+  assert.equal(said(s, 'coordinator', words), 0, 'it only just rests again');
   s.later(4);
   await s.tick();
-  assert.equal(said(s, 'housec', words), 3);
+  assert.equal(said(s, 'housec', words), 2, 'work without a word does not start the count again');
+  assert.equal(said(s, 'coordinator', '@build-1 rests without having posted a result for step 1, and @housec'), 1);
+  for (let i = 0; i < 10; i++) { s.later(31); await s.tick(); }
+  assert.deepEqual([said(s, 'housec', words), said(s, 'coordinator', words)], [2, 1], 'then nobody');
+  await s.post('build-1', 'I go on with the second half', { kind: 'message', to: [] });
+  for (let i = 0; i < 2; i++) { s.later(4); await s.tick(); }
+  assert.equal(said(s, 'housec', words), 3, 'it said something, so this is another silence');
+});
+
+/** Eight hours with a look every ten minutes: { posts, stalls, woken: { <name>: times }, failed }. hc is asked without a process, so a night takes seconds. */
+async function night(s, { each = () => {}, deaf = () => false, by = [s.srv], hours = 8 } = {}) {
+  const names = { t1: 'coordinator', ...Object.fromEntries(Object.entries(s.members()).map(([name, m]) => [m.terminal, name])) };
+  const from = s.posts().length;
+  const got = { posts: 0, stalls: 0, woken: {}, failed: 0 };
+  s.hooks['hc ls'] = () => ({ code: 0, stderr: '', stdout: JSON.stringify({ terminals: fs.readdirSync(s.hcDir).filter((f) => f.endsWith('.json')).map((f) => JSON.parse(fs.readFileSync(path.join(s.hcDir, f)))) }) });
+  s.hooks['hc send'] = ([, to]) => {
+    if (deaf(names[to])) { got.failed++; return { code: 1, stdout: '', stderr: 'no' }; }
+    got.woken[names[to]] = (got.woken[names[to]] ?? 0) + 1;
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  for (let i = 0; i < hours * 6; i++) { s.later(10); each(i); for (const srv of by) await s.tick(srv); }
+  delete s.hooks['hc ls'];
+  delete s.hooks['hc send'];
+  const posts = s.posts().slice(from);
+  return { ...got, posts: posts.length, stalls: posts.filter((p) => p.kind === 'stall').length };
+}
+const withBuilder = async () => { const s = await timed(); await s.add('build-1', { step: '1', lane: 'builder' }, 'housec'); return s; };
+
+test('a night in which nobody answers: the side coordinator twice, the orchestrator once, then quiet', async () => {
+  assert.deepEqual(await night(await withBuilder()), { posts: 4, stalls: 1, woken: { coordinator: 2, housec: 2 }, failed: 0 });
+  const s = await withBuilder();
+  assert.deepEqual(await night(s, { each: (i) => s.status('build-1', i % 3 === 2 ? 'working' : 'idle') }), { posts: 4, stalls: 1, woken: { coordinator: 2, housec: 2 }, failed: 0 }, 'short work in between');
+  const idle = await timed();
+  const steps = await night(idle);
+  assert.deepEqual([steps.woken, steps.stalls], [{ housec: 2, coordinator: 1 }, 0], 'a side coordinator that does not take its next step');
+  assert.match(idle.posts().at(-1).text, /^@coordinator @housec was told twice[^]*step 1/);
+});
+
+test('a next step that comes back after something happened in between is told again, from the beginning', async () => {
+  const s = await timed();
+  const told = (name, words) => s.posts().filter((p) => p.to[0] === name && p.text.includes(words)).length;
+  const words = 'Your next step: Start';
+  await night(s);
+  assert.equal(told('housec', words), 2);
+  await s.add('build-1', { step: '1', lane: 'builder' }, 'housec');
+  s.status('build-1', 'working');
+  s.later(5);
+  await s.tick();
+  await s.call('swarm_kill', { name: 'build-1' }, 'housec');
+  const again = await night(s);
+  assert.equal(told('housec', words), 4, JSON.stringify(again));
+  assert.equal(told('coordinator', '@housec was told twice'), 2);
+});
+
+test('the watchdog\'s own posts are nothing to be told about: a question that nobody answers is one alert', async () => {
+  const s = await withBuilder();
+  s.hooks['hc send'] = () => ({ code: 1, stdout: '', stderr: 'no' }); // housec does not hear it now
+  await s.post('build-1', 'Which colour should it be?', { to: ['housec'], kind: 'message' });
+  const got = await night(s, { deaf: (name) => name === 'housec' });
+  assert.ok(s.posts().some((p) => p.from === 'watchdog' && p.kind === 'message' && /Which colour should it be\?/.test(p.text)), 'its own post has the question in it');
+  assert.equal(got.stalls, 1, s.posts().map((p) => `${p.kind} ${p.to}: ${p.text}`).join('\n'));
+});
+
+test('a step that had to wait for memory is told again as soon as it can go on, but not each time the memory comes and goes', async () => {
+  const clock = { at: Date.UTC(2026, 0, 5, 9) };
+  const s = await running({}, { platform: 'darwin', now: () => clock.at });
+  const look = async (free) => { s.free = free; clock.at += 5 * 60_000; s.srv.touchWatchdog(s.id); await s.srv.runWatchdogTick(); };
+  const words = 'Your next step: Start';
+  await look(80);
+  assert.equal(said(s, 'housec', words), 1);
+  await look(5);
+  assert.equal(said(s, 'housec', words), 1);
+  await look(80);
+  assert.equal(said(s, 'housec', words), 2, 'not only after half an hour');
+  for (let i = 0; i < 8; i++) { await look(5); await look(80); }
+  assert.deepEqual([said(s, 'housec', words), said(s, 'coordinator', '@housec was told twice')], [2, 1]);
+});
+
+test('a night in which somebody cannot be reached: tried a few times, then quiet', async () => {
+  const one = await night(await withBuilder(), { deaf: (name) => name === 'housec' });
+  assert.deepEqual(one, { posts: 4, stalls: 1, woken: { coordinator: 2 }, failed: 2 });
+  const all = await night(await withBuilder(), { deaf: () => true });
+  assert.ok(all.posts <= 5 && all.failed <= 5, JSON.stringify(all));
+});
+
+test('a last word that asks something is no silence: who has to answer hears it once, and after the answer silence counts again', async () => {
+  for (const [kind, text] of [['blocked', 'I cannot reach the server'], ['message', 'Shall I use the old names?'], ['review', 'look at my work']]) {
+    const heard = await withBuilder();
+    await heard.post('build-1', text, { kind, to: ['housec'] });
+    const reached = await night(heard, { hours: 3 });
+    assert.equal(reached.woken.housec, undefined, `${kind}: the post itself woke them`);
+    assert.ok(reached.posts <= 1, JSON.stringify(reached));
+    const alone = await withBuilder();
+    alone.hooks['hc send'] = () => ({ code: 1, stdout: '', stderr: 'no' });
+    await alone.post('build-1', text, { kind, to: ['housec'] });
+    assert.equal((await night(alone, { hours: 3 })).woken.housec, 1, `${kind}: the post itself did not arrive`);
+    assert.ok(alone.posts().some((p) => p.to[0] === 'housec' && p.text.includes('@build-1 waits for an answer') && p.text.includes(text)));
+  }
+  const s = await withBuilder();
+  await s.post('build-1', 'Shall I?', { kind: 'message', to: ['housec'] });
+  await s.post('housec', 'Go on', { kind: 'message', to: ['build-1'] });
+  assert.equal((await night(s)).woken.housec, 2, 'answered, and then nothing');
+});
+
+test('a night with ended terminals, or with two processes that both take over the watch: each thing is said once', async () => {
+  const s = await withBuilder();
+  s.end('build-1', 'exited');
+  const ended = await night(s);
+  assert.deepEqual([ended.stalls, ended.woken], [1, { coordinator: 2, housec: 2 }], 'the alert, and its coordinator\'s next step like any other');
+  const two = await withBuilder();
+  const by = ['housec', 'trustc'].map((name) => two.make(two.members()[name].terminal, { now: two.now }));
+  await two.tick();
+  assert.deepEqual(await night(two, { by }), { posts: 3, stalls: 0, woken: { coordinator: 1, housec: 2 }, failed: 0 });
+  assert.equal(two.posts().filter((p) => p.kind === 'stall').length, 1, 'the one before they took over');
+  const plain = await setup().approve();
+  await plain.add('build', { step: '1' });
+  await plain.post('build', 'I need a decision', { kind: 'blocked' });
+  plain.later = () => {};
+  plain.tick = (srv = plain.srv) => { srv.touchWatchdog(plain.id); return srv.runWatchdogTick(); };
+  const { stalls } = await night(plain, { by: [plain.srv, plain.make('t1')], each: (i) => { if (i % 5 === 3) plain.call('swarm_post', { from: 'coordinator', to: [], text: 'still here', kind: 'message' }); } });
+  assert.equal(stalls, 1, 'an ordinary quest: not again after every post, and not by each process');
 });
 
 test('rest without a word: nobody is woken during a pause, and with its coordinator gone the orchestrator hears it', async () => {
@@ -126,6 +246,28 @@ test('rest without a word: nobody is woken during a pause, and with its coordina
   s.die('housec');
   for (let i = 0; i < 2; i++) { await s.tick(); s.later(5); }
   assert.equal(said(s, 'coordinator', words), 1);
+});
+
+test('a quest without side quests: the coordinator hears once that an agent rests without a result, and nothing about one that said something or is paused', async () => {
+  let at = Date.now();
+  const s = await setup({}, { now: () => at }).approve();
+  for (const name of ['build', 'build-2', 'build-3']) await s.add(name, { workspace: 'split', step: '1' });
+  await s.post('build-2', 'I need a decision', { kind: 'blocked' });
+  await s.post('build-3', 'finished', { kind: 'done' });
+  const words = (name) => s.posts().filter((p) => p.from === 'watchdog' && p.text.includes(`@${name} rests without having posted a result`)).length;
+  const hours = async (n) => { for (let i = 0; i < n * 6; i++) { at += 10 * 60_000; s.srv.touchWatchdog(s.id); await s.srv.runWatchdogTick(); } };
+  s.status('build', 'working');
+  await hours(1);
+  assert.equal(words('build'), 0, 'it works');
+  for (const name of ['build', 'build-2', 'build-3']) s.status(name, 'idle');
+  await s.srv.pause(s.id, { terminal: 't77' });
+  await hours(1);
+  assert.equal(words('build'), 0, 'the person paused it');
+  await s.srv.pause(s.id, { terminal: 't77', resume: true });
+  await hours(8);
+  assert.deepEqual(['build', 'build-2', 'build-3'].map(words), [1, 0, 0]);
+  assert.equal(s.posts().filter((p) => /waits for an answer/.test(p.text)).length, 0, 'what an ordinary quest hears about questions stays as it was');
+  assert.ok(s.sent('coordinator').includes('@build rests without'), 'it wakes the coordinator');
 });
 
 // ---- The watch ----
@@ -208,6 +350,64 @@ test('git that fails is never "nothing changed": finish, change and the end refu
   await assert.rejects(a.report(), /changed files are not known|git (cannot|did not)/);
   delete s.hooks['git -C'];
   assert.equal((await s.side('next')).next.do, 'final');
+});
+
+test('git that fails for one side quest: the other coordinators are woken all the same, and silent agents are named', async () => {
+  // Two side quests that may both go on; the first one's next step needs an answer from git.
+  const s = await timed({ quests: [{ name: 'The house', coordinator: 'housec', steps: '1, 2' }, { name: 'Trust', coordinator: 'trustc', steps: '3' }] });
+  const a = standIns(s);
+  await a.lane('housec', { task: '1', lane: 'builder' });
+  s.commit(s.cwd, { 'other.md': 'x\n' }); // so git has to compare
+  await s.add('read-9', { workspace: 'reviewer' }); // the orchestrator's own, it never says a word
+  s.hooks['git -C'] = (args) => (args.includes('--name-only') ? { code: 124, stdout: '', stderr: '' } : undefined);
+  await assert.rejects(s.side('next', {}, 'housec'), /git did not answer/);
+  const told = () => ['housec', 'trustc'].map((name) => said(s, name, 'Your next step'));
+  const [house, trust] = told(); // when their steps were new
+  for (const minutes of [31, 4]) { s.later(minutes); await s.tick(); }
+  assert.deepEqual(told(), [house, trust + 1]);
+  assert.equal(said(s, 'coordinator', '@read-9 rests without'), 1);
+  delete s.hooks['git -C'];
+  await s.tick();
+  assert.deepEqual(told(), [house + 1, trust + 1], 'its turn comes as soon as git answers');
+});
+
+test('a commit that is gone from git: the answer says so and what to do, and doing that helps', async () => {
+  const s = await running();
+  const a = standIns(s);
+  await a.lane('housec', { task: '1', lane: 'builder' });
+  const lists = s.lists();
+  lists.files[0].commits.push('a'.repeat(40));
+  writeLists(s.appHome, s.id, lists);
+  const words = /the commit aaaaaaa with the newest src\/p1\/a\.js does not exist in git any more[^]*do "change" and files \["src\/p1\/a\.js"\]/;
+  const says = (e) => { assert.match(e.message, words); assert.doesNotMatch(e.message, /in a moment/); return true; };
+  await assert.rejects(s.side('next', {}, 'housec'), says);
+  await assert.rejects(s.side('change', {}, 'housec'), says);
+  await s.add('check-8', { step: '1', lane: 'checker' }, 'housec');
+  await assert.rejects(a.check('check-8', '1'), says);
+  await s.call('swarm_kill', { name: 'check-8', force: true }, 'housec');
+  await s.side('change', { files: ['src/p1/a.js'] }, 'housec');
+  const { next } = await s.side('next', {}, 'housec');
+  assert.deepEqual([next.do, next.task, next.lane], ['start', '1', 'checker']);
+  await s.add('check-9', { step: '1', lane: 'checker' }, 'housec');
+  await a.check('check-9', '1');
+});
+
+test('recording a file as it is there: a builder\'s work that nobody merged yet stays the newest, also when a commit after it is gone', async () => {
+  for (const after of [[], ['a'.repeat(40), 'b'.repeat(40)]]) {
+    const s = await running();
+    const a = standIns(s);
+    await s.side('change', { files: ['src/p1/a.js'], step: '1' }, 'housec'); // the list has what is checked out now
+    await s.add('build-1', { step: '1', lane: 'builder' }, 'housec');
+    await a.build('build-1', { 'src/p1/a.js': 'x\n' });
+    const lists = s.lists();
+    const [here, built] = lists.files[0].commits;
+    assert.equal(here, a.head());
+    lists.files[0].commits.push(...after);
+    writeLists(s.appHome, s.id, lists);
+    await s.side('change', { files: ['src/p1/a.js'] }, 'housec');
+    assert.deepEqual(s.lists().files[0].commits, [here, built], 'only what is gone is taken out');
+    await assert.rejects(s.add('check-1', { step: '1', lane: 'checker' }, 'housec').then(() => a.check('check-1', '1')), /not merged into the main working tree yet/);
+  }
 });
 
 test('git that fails after a change was saved: the answer says so, and an earlier builder\'s branch is never forgotten', async () => {

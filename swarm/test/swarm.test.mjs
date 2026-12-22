@@ -186,8 +186,14 @@ test('watchdog: only the coordinator process watches; an early pass after swarm_
     await worker.callTool('swarm_post', { swarm_id: plan.swarmId, from: 'cx', text: 'status' });
     await worker.callTool('swarm_read', { swarm_id: plan.swarmId, reader: 'cx' });
     assert.deepEqual(await worker.runWatchdogTick(), []);
+    const alerted = path.join(appHome, 'data', 'herdr-swarm', plan.swarmId, 'watchdog.json');
+    const before = fs.readFileSync(alerted, 'utf8');
+    fs.linkSync(alerted, `${alerted}.link`);
     await worker.callTool('swarm_read', { swarm_id: plan.swarmId, reader: 'coordinator' });
     assert.equal((await worker.runWatchdogTick()).some((a) => a.kind === 'rate-limit'), true);
+    // Replaced whole, never written over: whoever reads it in the middle, or after a crash, has the old one or the new one.
+    assert.match(fs.readFileSync(alerted, 'utf8'), /claude:usage limit again/);
+    assert.equal(fs.readFileSync(`${alerted}.link`, 'utf8'), before);
 
     // A worker process reading with no reader does not start a watchdog.
     rateLimit = { provider: 'claude', message: 'usage limit third' };

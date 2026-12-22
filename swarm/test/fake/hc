@@ -26,6 +26,6 @@ case "$cmd" in
     printf ']}\n' ;;
   get) cat "$D/$2.json" 2>/dev/null || exit 1 ;;
   kill) rm -f "$D/$2.json" ;;
-  send) printf '%s\n' "$3" >> "$D/sent-$2" ;;
+  send) [ -f "$D/slow-send" ] && sleep "$(cat "$D/slow-send")"; printf '%s\n' "$3" >> "$D/sent-$2" ;;
 esac
 exit 0
