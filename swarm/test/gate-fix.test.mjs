@@ -14,7 +14,7 @@ import { hideChat, postText, unreadCount } from '../mod/chat-state.js';
 const BIN = path.resolve(import.meta.dirname, '..', 'bin', 'herdr-swarm.mjs');
 const step = (n, name, owner, owns, done, after) =>
   `### Step ${n}: ${name}\n${owner ? `- owner: ${owner}\n` : ''}${owns ? `- owns: ${owns}\n` : ''}${done ? `- done: ${done}\n` : ''}${after ? `- after: ${after}\n` : ''}\n`;
-const GOOD = `# Plan\n\n${step(1, 'core', 'core-dev', 'src/core/', 'tests pass')}${step(2, 'ui', 'ui-dev', 'src/ui/', 'ok')}`;
+const GOOD = `# Plan\n\n${step(1, 'core', 'core-dev', 'src/core/', 'tests pass')}${step(2, 'ui', 'ui-dev', 'src/ui/', 'ok')}\n## Done when\n- \`npm test\` ends with 0 failures\n\n## Agents\n- size: medium\n- core-dev (builder): claude opus default, because it is the riskiest part\n- ui-dev (builder): claude sonnet default, because it is routine work\n- check (verifier): claude opus default, because it has to find what others missed\n`;
 
 function setup() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-gatefix-'));
@@ -105,7 +105,7 @@ test('G1: changing plan_file while awaiting approval sends the Council back to d
   assert.equal(s.plan(id).council.state, 'drafting');
   assert.notEqual(s.plan(id).stage, 'council');
   await assert.rejects(s.srv.approve(id), /not awaiting approval/);
-  assert.equal((await s.srv.callTool('swarm_propose', { swarm_id: id })).ok, false);
+  assert.match((await s.srv.callTool('swarm_propose', { swarm_id: id })).failures.join('\n'), /both own/);
 });
 
 test('G1: the plan file edited in place after the proposal is refused at approval', async () => {

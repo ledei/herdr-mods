@@ -9,7 +9,7 @@ import { checkPlanFile } from '../lib/gate.mjs';
 
 const step = (n, name, owner, owns, done, after) =>
   `### Step ${n}: ${name}\n${owner ? `- owner: ${owner}\n` : ''}${owns ? `- owns: ${owns}\n` : ''}${done ? `- done: ${done}\n` : ''}${after ? `- after: ${after}\n` : ''}\n`;
-const GOOD = `# Plan\n\n## Goal\nx\n\n${step(1, 'core', 'core-dev', 'src/core/', 'tests pass')}${step(2, 'ui', 'ui-dev', 'src/ui/', 'screenshot ok')}`;
+const GOOD = `# Plan\n\n## Goal\nx\n\n${step(1, 'core', 'core-dev', 'src/core/', 'tests pass')}${step(2, 'ui', 'ui-dev', 'src/ui/', 'screenshot ok')}\n## Done when\n- \`npm test\` ends with 0 failures\n\n## Agents\n- size: medium\n- core-dev (builder): claude opus default, because it is the riskiest part\n- ui-dev (builder): claude sonnet default, because it is routine work\n- check (verifier): claude opus default, because it has to find what others missed\n`;
 
 async function setup() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-gate-'));
@@ -110,6 +110,7 @@ test('swarm_propose runs the plan check and moves archive to council', async () 
   await h.start({ swarm_id: swarmId, plan_file: h.planFile });
   const overlap = await h.srv.callTool('swarm_propose', { swarm_id: swarmId });
   assert.equal(overlap.ok, false);
+  assert.match(overlap.failures.join('\n'), /both own/);
   assert.equal(h.plan(swarmId).stage, 'archive');
   fs.writeFileSync(h.planFile, GOOD);
   const ok = await h.srv.callTool('swarm_propose', { swarm_id: swarmId });
