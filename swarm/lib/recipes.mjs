@@ -1,0 +1,232 @@
+// The recipes a quest can follow: build, bug or question, and on top of the first two a challenge by several models and
+// rivals. Pure: the plan, the agents, the quota and the model list belong to the caller. A quest that names no recipe
+// gets nothing from here. What only a coordinator can judge is in skill/quest/recipes.md.
+import { isChecker, parseAgents } from './agents.mjs';
+import { beforeApproval, section } from './gate.mjs';
+import { redactSecrets } from './redact.mjs';
+
+export const RECIPES = ['build', 'bug', 'question'];
+
+const list = (x) => (Array.isArray(x) ? x : []);
+const bare = (text) => String(text ?? '').replace(/[`*]/g, '').trim();
+/** Agents' text on one line of ours, without secrets. */
+const line = (text) => redactSecrets(String(text ?? '').slice(0, 2000)).replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').trim().slice(0, 300);
+const isNone = (text) => /^none\.?$/i.test(bare(text));
+/** Whether a field says something: not left empty, not only the template's "<...>", not a word that says nothing. */
+const says = (text) => !/^(?:(?:none|no|yes|unknown|tbd|todo|n\/a|[-?])?\.?|(?:<[^>]*>[\s.:]*)+)$/i.test(bare(text));
+
+// ---- The plan's "## Recipe" section ----
+
+const FIELD = /^[-*]\s+[*`]*(kind|others depend on|fails|not reproduced|rivals)[*`]*\s*:[*`]*\s*(.*)$/i;
+const FAILS = 'the plan of a bug shows the command or the steps that make it fail: "- fails: <command or steps, and what goes wrong>". Could it not be reproduced? Then "- not reproduced: <what was tried>"';
+const RIVALS = '"- rivals: <the choice>. Agents: <two or three names>. Judge: <name>. Why: <why it is hard to undo>. Cost: <extra quota>"';
+const NO_PLAN = 'a question has no plan to approve: post the answer with swarm_report. Does the person want it built? Call swarm_plan with recipe: "build" or "bug" first';
+
+function readRivals(value) {
+  const [choice, ...rest] = value.split(/\b(agents|judge|why|cost)\s*:/i);
+  const part = {};
+  for (let i = 0; i < rest.length; i += 2) part[rest[i].toLowerCase()] ??= bare(rest[i + 1]).replace(/[.;,]$/, '');
+  const name = (x) => bare(x).replace(/^@/, '').toLowerCase();
+  const agents = [...new Set(String(part.agents ?? '').split(/,|\band\b/i).map(name).filter(Boolean))];
+  const rivals = { choice: bare(choice).replace(/[.;,]$/, ''), agents, judge: name(part.judge), why: part.why, cost: part.cost };
+  const missing = [!says(rivals.choice) && 'the choice', !agents.length && 'Agents', !rivals.judge && 'Judge', !says(rivals.why) && 'Why', !says(rivals.cost) && 'Cost'].filter(Boolean);
+  if (missing.length) return { problem: `the rivals line lacks ${missing.join(', ')}: write ${RIVALS}` };
+  if (agents.length < 2 || agents.length > 3) return { problem: `rivals are two or three different agents, and the plan names ${agents.length}` };
+  return { rivals };
+}
+
+/**
+ * What the plan says about its recipe: { kind, dependsOn, fails, notReproduced, rivals, problems }, or null without the
+ * section. Save it at the approval: that copy is what counts afterwards.
+ */
+export function readRecipe(text) {
+  // section() also takes headings that go on ("Recipes and rival models"): those are prose, so they are renamed first.
+  const body = section(String(text ?? '').replace(/^(#{1,6}[ \t]+)(?=recipe)(?!recipe[ \t\r]*$)/gim, '$1- '), 'Recipe');
+  if (body === null) return null;
+  const said = {};
+  const problems = [];
+  let field = null;
+  for (const raw of body.split('\n')) {
+    const [, key, value] = FIELD.exec(raw) ?? [];
+    if (key) {
+      field = key.toLowerCase();
+      if (Object.hasOwn(said, field)) problems.push(`"## Recipe" has ${field} twice: keep one`);
+      said[field] = value;
+    } else if (/^[-*]\s/.test(raw)) problems.push(`"${line(raw)}" in "## Recipe" is not readable: use kind, others depend on, fails, not reproduced or rivals, and indent the steps under fails`);
+    else if (field && raw.trim()) said[field] += `\n${raw.trim()}`;
+  }
+  const given = (key) => (says(said[key]) ? said[key].trim() : null);
+  const kind = bare(said.kind).toLowerCase();
+  const recipe = { kind: RECIPES.includes(kind) ? kind : null, dependsOn: given('others depend on'), fails: given('fails'), notReproduced: given('not reproduced'), rivals: null, problems };
+  if (!recipe.kind) problems.push(`${kind ? `"${line(kind)}" is no recipe` : '"## Recipe" names none'}: write "- kind: " and ${RECIPES.join(', ')}`);
+  if (!recipe.dependsOn && !isNone(said['others depend on'])) problems.push('"## Recipe" does not say what else relies on the work: write "- others depend on: <the format, API or command that other code uses>", or none');
+  if (recipe.kind === 'bug') {
+    if (recipe.fails && recipe.notReproduced) problems.push('the plan says both how the bug fails and that it could not be reproduced: keep the one that is true');
+    else if (!recipe.fails && !recipe.notReproduced) problems.push(FAILS);
+  }
+  if (said.rivals !== undefined && !isNone(said.rivals)) {
+    const { rivals, problem } = readRivals(said.rivals);
+    if (problem) problems.push(problem);
+    else recipe.rivals = rivals;
+  }
+  return recipe;
+}
+
+/** The plan check for recipes, shaped like the others in PLAN_CHECKS. `plan.recipe` is the one the quest was started with. */
+export function recipeFailures(text, { plan = {} } = {}) {
+  const recipe = readRecipe(text);
+  const started = plan.recipe;
+  if (started === 'question' || recipe?.kind === 'question') return [NO_PLAN];
+  if (!recipe) return started ? [`this quest was started as "${started}", and the plan has no "## Recipe" section: add it with "- kind: ${started}"`] : [];
+  const agents = recipe.rivals && parseAgents(text)?.agents;
+  return [
+    ...recipe.problems,
+    ...(started && recipe.kind && recipe.kind !== started ? [`this quest was started as "${started}" and the plan says "${recipe.kind}": change the plan, or call swarm_plan with recipe: "${recipe.kind}"`] : []),
+    ...(agents ? rivalProblems(recipe.rivals, agents) : []),
+  ];
+}
+
+/** Throws when a quest cannot get this recipe now. `plan` is null for a new quest. */
+export function checkRecipe(plan, recipe, members = {}) {
+  if (!RECIPES.includes(recipe)) throw new Error(`recipe "${line(recipe)}" is none of ${RECIPES.join(', ')}.`);
+  if (!plan) return;
+  if (!plan.rules) throw new Error('recipe is for quests with a plan the person approves, made after this rule: this one is older, or has its approval switched off.');
+  if (plan.recipe !== 'question' && !beforeApproval(plan)) throw new Error('The plan is approved: its recipe cannot change any more.');
+  const writers = Object.keys(members).filter((name) => members[name].status !== 'killed' && members[name].workspace !== 'reviewer');
+  if (recipe === 'question' && writers.length) throw new Error(`In a question nobody can change files, and ${writers.map((n) => `@${n}`).join(', ')} can. Stop them first.`);
+}
+
+// ---- Question ----
+
+/** Why an agent cannot start in this workspace, or null. In a question nobody writes, whatever the stage and the approval. */
+export const startRefusal = (plan, workspace) => (plan?.recipe === 'question' && workspace !== 'reviewer'
+  ? 'This quest is a question, so no agent can change files: use workspace: "reviewer". Does the person want it built? Call swarm_plan with recipe: "build" or "bug"; it then needs a plan and their approval.'
+  : null);
+
+/** What the answer to a question lacks before it can be posted, in plain words; empty when it is complete. */
+export const answerLacks = (text) => [
+  ['Answer', 'what you found, in a few sentences'],
+  ['Sources', 'one line for each file with its line, page, commit or command it rests on'],
+  ['Recommendation', 'what you would do, and why'],
+].filter(([title]) => !(section(text, title) ?? '').split('\n').some((l) => says(l.replace(/^\s*[-*]\s/, '')))).map(([title, what]) => `the answer has no "## ${title}": ${what}`);
+
+// ---- Challenge ----
+
+/**
+ * Why several models have to challenge the plan and the finished code; empty when they do not. `level` is proofLevel's
+ * answer, so what counts as sensitive is decided there and only there. `recipe` adds what the level does not know.
+ */
+export const challengeReasons = ({ level, recipe } = {}) => [
+  ...(['Strict', 'Formal'].includes(level?.level) ? level.why : []),
+  ...(recipe?.dependsOn ? [`other code depends on it: ${line(recipe.dependsOn)}`] : []),
+];
+
+/**
+ * The findings of a challenge, those of most models first: { problems, open, lines }. A finding is { what, by: [{ provider,
+ * model }], security, shown, outcome: "acted on" or "dismissed", why, checked }: `shown` is the command or steps that
+ * show it failing, `checked` how a dismissed one was tried. `open` are those without a valid outcome; `blocks` says
+ * whether the work waits for it. `lines` are for the report.
+ */
+export function weighFindings(findings) {
+  const read = list(findings).map((f) => {
+    const models = differentModels(list(f.by)).length;
+    const lacks = !models ? 'it does not say which model found it'
+      : !['acted on', 'dismissed'].includes(f.outcome) ? 'it has to be acted on or dismissed'
+        : f.outcome === 'acted on' ? null
+          : !line(f.why) ? 'it was dismissed without a why'
+            : (f.security || f.shown) && !line(f.checked) ? `${f.security ? 'a security problem is always checked' : 'it was shown failing'}, so say in checked what you ran or read that proves it wrong`
+              : null;
+    return { ...f, models, lacks, blocks: Boolean(f.security || f.shown || models > 1) };
+  }).sort((a, b) => b.models - a.models);
+  const open = read.filter((f) => f.lacks);
+  return {
+    open,
+    problems: open.map((f) => `"${line(f.what)}": ${f.lacks}`),
+    lines: read.filter((f) => !f.lacks).map((f) => `- ${f.outcome === 'dismissed' ? 'Dismissed' : 'Acted on'}, found by ${f.models} model${f.models === 1 ? '' : 's'}${f.security ? ', security' : ''}: ${line(f.what)}${f.outcome === 'dismissed' ? `. Why: ${line(f.why)}` : ''}${line(f.checked) ? `. Checked: ${line(f.checked)}` : ''}`),
+  };
+}
+
+// ---- Rivals ----
+
+/** Why this agent cannot judge the rivals, or null. Each is { name, provider, model }, as it runs now. */
+export function judgeProblem(judge, rivals) {
+  if (rivals.some((r) => r.name === judge.name)) return `@${judge.name} made one of them, so it cannot judge them`;
+  const same = rivals.find((r) => sameModel(r, judge));
+  return same ? `the judge has to be on another model than the rivals, and @${judge.name} and @${same.name} are both on ${shown(same)}` : null;
+}
+
+function rivalProblems({ agents: names, judge }, agents) {
+  const missing = [...names, judge].filter((name) => !Object.hasOwn(agents, name));
+  if (missing.length) return [`${missing.map((n) => `@${n}`).join(', ')} in the rivals line has no line in "## Agents"`];
+  const named = (name) => ({ ...agents[name], name });
+  const problem = judgeProblem(named(judge), names.map(named)) ?? (isChecker(agents[judge].role) ? null : `@${judge} judges the rivals, so its role in "## Agents" has to be judge`);
+  return problem ? [problem] : [];
+}
+
+/** Why no rivals may run now, or null. `recipe` is the saved one, `agents` who plays each part, with the model it is on now. */
+export function rivalsRefusal(recipe, { approved = false, agents = {} } = {}) {
+  if (!recipe?.rivals) return 'the plan names no rivals, and they run only when it does';
+  if (approved !== true) return 'rivals cost several times as much, so they run only after the person approved the plan that names them';
+  return rivalProblems(recipe.rivals, agents)[0] ?? null;
+}
+
+// ---- Which models ----
+
+const shown = ({ provider, model }) => `${provider} ${model}`;
+
+/** Who made a model. Antigravity also runs models of others. */
+export function makerOf({ provider, model }) {
+  if (/claude|opus|sonnet|haiku|fable/i.test(model)) return 'Claude';
+  if (/gpt|openai|codex/i.test(model)) return 'OpenAI';
+  return { claude: 'Claude', agy: 'Gemini', codex: 'OpenAI' }[provider] ?? String(provider);
+}
+
+/** Whether two agents think with the same model. Effort and version make no other one, and "default" can be any of its maker's. */
+export function sameModel(a, b) {
+  if (makerOf(a) !== makerOf(b)) return false;
+  const [x, y] = [a, b].map(({ model }) => {
+    const id = String(model ?? 'default').toLowerCase();
+    return /opus|sonnet|haiku|fable/.exec(id)?.[0] ?? id.replace(/-(minimal|low|medium|high|xhigh|max)$/, '');
+  });
+  return x === y || x === 'default' || y === 'default';
+}
+
+const differentModels = (team) => team.reduce((found, m) => (found.some((f) => sameModel(f, m)) ? found : [...found, m]), []);
+
+/** The report's sentence about models that share a maker, from the agents that really ran; '' when none do. */
+export function sharedMaker(team) {
+  const groups = [...Map.groupBy(team, makerOf)].filter(([, group]) => group.length > 1);
+  return groups.map(([maker, group]) => `${group.map(shown).join(', ').replace(/, (?=[^,]*$)/, ' and ')} come from the same maker (${maker}), and models from one maker tend to miss the same things.`).join(' ');
+}
+
+const TIERS = ['flagship', 'fast', 'lightweight'];
+const tierOf = (m) => (m.tier === 'orchestrator' ? 0 : TIERS.indexOf(m.tier));
+
+/**
+ * The models to use when they should not think alike: { picks: [{ provider, model }], problem, note }. A new maker comes
+ * first, as far as quota lasts, then another model of a maker that is in already; never the same one twice.
+ * - `models` is the answer of swarm_models, `usedUp(provider, model)` says why a quota stops one ({ text } or null).
+ * - `not` are models to stay away from: the rivals', when this picks their judge.
+ * `problem` says why there are fewer than `count`, `note` is sharedMaker's sentence.
+ */
+export function pickModels(models, { count = 2, usedUp = () => null, not = [] } = {}) {
+  const stopped = new Set();
+  const free = list(models.availableProviders).flatMap((provider) => list(models[provider])
+    .toSorted((a, b) => tierOf(a) - tierOf(b))
+    .map(({ id }) => ({ provider, model: id })))
+    .filter(({ provider, model }) => {
+      const stop = usedUp(provider, model);
+      if (stop) stopped.add(stop.text);
+      return !stop;
+    });
+  const picks = [];
+  while (picks.length < count) {
+    const taken = [...not, ...picks];
+    const other = free.filter((m) => !taken.some((t) => sameModel(t, m)));
+    const next = other.find((m) => !taken.some((t) => makerOf(t) === makerOf(m))) ?? other[0];
+    if (!next) break;
+    picks.push(next);
+  }
+  const problem = picks.length < count ? `only ${picks.length} of ${count} different models can run now: ${[...stopped].join('; ') || 'no other one is installed'}` : null;
+  return { picks, problem, note: sharedMaker(picks) };
+}

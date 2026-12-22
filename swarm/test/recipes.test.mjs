@@ -1,0 +1,326 @@
+// The recipes Build, Bug, Question, Challenge and Rivals, and which models they use.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { proofLevel, readProofPlan } from '../lib/evidence.mjs';
+import { checkPlanFile } from '../lib/gate.mjs';
+import { pipelineFailures } from '../lib/pipeline.mjs';
+import { answerLacks, challengeReasons, checkRecipe, judgeProblem, makerOf, pickModels, readRecipe, recipeFailures, rivalsRefusal, sameModel, sharedMaker, startRefusal, weighFindings } from '../lib/recipes.mjs';
+
+const AGENTS = `## Agents
+- size: medium
+- red (builder): claude opus high, because it is the hard part
+- blue (builder): claude sonnet high, because it sees it another way
+- judge (judge): codex default high, because it made none of them
+- tester (tester): claude sonnet medium, because it is routine
+`;
+const plan = (...lines) => `# Title\n\n## Recipe\n${lines.join('\n')}\n\n${AGENTS}`;
+const BUG = ['- kind: bug', '- others depend on: none'];
+const RIVALS = '- rivals: how posts are stored. Agents: red, blue. Judge: judge. Why: every quest reads the format. Cost: about three times one builder';
+const failuresOf = (...lines) => recipeFailures(plan(...lines), { plan: {} });
+
+// The prose of the plan that ordered these rules: its headings only look like the section.
+const PROSE = `# Quest Hall
+
+## Recipes and rival models
+The coordinator picks the recipe at the start.
+- **Bug.** First make the bug happen.
+- **Rivals.** For a choice that is hard to undo.
+
+## Recipe ideas
+- kind: bug
+`;
+
+// ---- Which recipe ----
+
+test('recipe: a plan without the section has none, and nothing is asked of it', () => {
+  for (const text of ['', null, AGENTS, PROSE, '```md\n## Recipe\n- kind: bug\n```']) {
+    assert.equal(readRecipe(text), null, String(text));
+    assert.deepEqual(recipeFailures(text, { plan: {} }), []);
+    assert.deepEqual(recipeFailures(text), []);
+  }
+});
+
+test('recipe: the plan names one, with what others depend on', () => {
+  const recipe = readRecipe(plan('- kind: Build', '- others depend on: the format of board.jsonl'));
+  assert.equal(recipe.kind, 'build');
+  assert.equal(recipe.dependsOn, 'the format of board.jsonl');
+  assert.deepEqual(recipe.problems, []);
+  assert.equal(readRecipe(plan('- **kind:** `build`', '- others depend on: none').replaceAll('\n', '\r\n')).dependsOn, null);
+  assert.equal(readRecipe(`${plan(...BUG, '- fails: `npm test`')}\n${PROSE}`).kind, 'bug', 'a heading that only looks alike changes nothing');
+});
+
+test('recipe: a word that is none, a line nobody can read and a missing answer are refused', () => {
+  assert.match(failuresOf('- kind: refactor', '- others depend on: none').join(), /"refactor" is no recipe/);
+  assert.match(failuresOf('- others depend on: none').join(), /kind/);
+  assert.match(failuresOf('- kind: build').join(), /others depend on/);
+  assert.match(failuresOf('- kind: build', '- others depend on: none', '- rivls: a. Agents: b').join(), /rivls/);
+  assert.match(failuresOf('- kind: build', '- kind: bug', '- others depend on: none').join(), /kind twice/);
+});
+
+test('recipe: the plan has to say the one the quest was started with', () => {
+  assert.deepEqual(recipeFailures(plan('- kind: build', '- others depend on: none'), { plan: { recipe: 'build' } }), []);
+  assert.match(recipeFailures(plan('- kind: build', '- others depend on: none'), { plan: { recipe: 'bug' } }).join(), /started as "bug"/);
+  assert.match(recipeFailures(AGENTS, { plan: { recipe: 'bug' } }).join(), /no "## Recipe" section/);
+});
+
+test('recipe: it is picked before the approval, and only on a quest with these rules', () => {
+  const quest = (more) => ({ rules: 1, stage: 'archive', ...more });
+  assert.doesNotThrow(() => checkRecipe(null, 'bug'));
+  assert.doesNotThrow(() => checkRecipe(quest(), 'bug'));
+  assert.throws(() => checkRecipe(null, 'rivals'), /none of build, bug, question/);
+  assert.throws(() => checkRecipe({ stage: 'archive' }, 'bug'), /older/);
+  assert.throws(() => checkRecipe(quest({ stage: 'forge' }), 'bug'), /approved/);
+});
+
+// ---- Bug ----
+
+test('bug: the plan shows how it fails, as a command or as steps', () => {
+  assert.deepEqual(failuresOf(...BUG, '- fails: `node --test x.test.mjs` ends with 1 failure'), []);
+  const steps = ['- fails:', '  1. open the panel', '  2. press Approve twice'];
+  assert.deepEqual(failuresOf(...BUG, ...steps), []);
+  assert.match(readRecipe(plan(...BUG, ...steps)).fails, /open the panel[\s\S]*press Approve twice/);
+});
+
+test('bug: or that it could not be reproduced, and what was tried', () => {
+  assert.deepEqual(failuresOf(...BUG, '- not reproduced: 200 runs of `npm test`, and by hand on two machines'), []);
+  assert.match(failuresOf(...BUG, '- not reproduced:').join(), /what was tried/);
+  assert.match(failuresOf(...BUG, '- not reproduced: yes').join(), /what was tried/);
+});
+
+test('bug: a plan with neither, with an empty one or with both is refused', () => {
+  for (const line of ['', '- fails:', '- fails: none', '- fails: unknown.', '- fails: <the command or steps>', '- fails: TBD', '- fails: ``']) {
+    assert.match(failuresOf(...BUG, line).join(), /command or the steps that make it fail/, line);
+  }
+  assert.match(failuresOf(...BUG, '- fails: `x`', '- not reproduced: ran it 20 times by hand').join(), /both/);
+  assert.deepEqual(failuresOf('- kind: build', '- others depend on: none'), [], 'only a bug needs it');
+});
+
+// ---- Question ----
+
+test('question: nobody gets a workspace to write in, at any stage', () => {
+  for (const stage of ['summons', 'archive', 'council', 'forge', 'keep', undefined]) {
+    const quest = { recipe: 'question', stage };
+    for (const workspace of ['worktree', 'split', 'inherit', undefined, '']) assert.match(startRefusal(quest, workspace), /question/, `${stage} ${workspace}`);
+    assert.equal(startRefusal(quest, 'reviewer'), null);
+  }
+  for (const recipe of [undefined, 'build', 'bug']) assert.equal(startRefusal({ recipe }, 'worktree'), null);
+  assert.equal(startRefusal(null, 'worktree'), null);
+});
+
+test('question: it has no plan to approve', () => {
+  assert.match(recipeFailures(AGENTS, { plan: { recipe: 'question' } }).join(), /no plan to approve/);
+  assert.match(failuresOf('- kind: question').join(), /no plan to approve/);
+});
+
+test('question: a quest where someone can write does not become one, and one that did becomes a normal quest at any time', () => {
+  const quest = { rules: 1, stage: 'archive' };
+  assert.throws(() => checkRecipe(quest, 'question', { ann: { workspace: 'worktree', status: 'active' }, bo: { workspace: 'reviewer' } }), /@ann/);
+  assert.doesNotThrow(() => checkRecipe(quest, 'question', { ann: { workspace: 'worktree', status: 'killed' }, bo: { workspace: 'reviewer' } }));
+  assert.doesNotThrow(() => checkRecipe({ rules: 1, stage: 'keep', recipe: 'question' }, 'build'), 'its plan was never approved, so nothing is taken back');
+});
+
+test('question: the answer has sources and a recommendation', () => {
+  const answer = '## Answer\nThe lock is a folder.\n\n## Sources\n- swarm/lib/store.mjs:120\n\n## Recommendation\nKeep it, because it works on every disk.\n';
+  assert.deepEqual(answerLacks(answer), []);
+  assert.equal(answerLacks('It is a folder.').length, 3);
+  assert.match(answerLacks(answer.replace('- swarm/lib/store.mjs:120', 'none')).join(), /Sources/);
+  assert.match(answerLacks(answer.replace('swarm/lib/store.mjs:120', 'none')).join(), /Sources/);
+  assert.match(answerLacks(answer.replace('swarm/lib/store.mjs:120', '<file and line>: <what it shows>')).join(), /Sources/);
+  assert.match(answerLacks(answer.replace('Keep it, because it works on every disk.', '')).join(), /Recommendation/);
+  assert.match(answerLacks(answer.replace('The lock is a folder.', '')).join(), /Answer/);
+});
+
+// ---- Challenge ----
+
+const levelOf = (touches, level = 'Standard') => proofLevel({ plan: readProofPlan(`## Proof\n- Level: ${level}\n- Touches: ${touches}\n\n## Eval\n1. It works.\n`) });
+
+test('challenge: needed for what the level already calls sensitive', () => {
+  for (const area of ['saved data', 'sign-in', 'payments', 'privacy']) assert.match(challengeReasons({ level: levelOf(area) }).join(), new RegExp(area));
+  assert.deepEqual(challengeReasons({ level: levelOf('none') }), []);
+  assert.deepEqual(challengeReasons({ level: levelOf('none', 'Quick') }), [], 'so a small job without any of them skips it');
+});
+
+test('challenge: needed when something else depends on the work, at any level', () => {
+  const recipe = readRecipe(plan('- kind: build', '- others depend on: the MCP tool names'));
+  assert.match(challengeReasons({ level: levelOf('none', 'Quick'), recipe }).join(), /the MCP tool names/);
+});
+
+test('challenge: it runs wherever the report asks for its proof', () => {
+  for (const level of ['Strict', 'Formal']) assert.ok(challengeReasons({ level: { level, why: ['a very large change'] } }).length);
+});
+
+// ---- Findings ----
+
+const opus = { provider: 'claude', model: 'opus' };
+const sonnet = { provider: 'claude', model: 'sonnet' };
+const gemini = { provider: 'agy', model: 'gemini-4-hydrogen-high' };
+const finding = (more) => ({ what: 'two writes can cross', by: [opus], ...more });
+const DISMISSED = { outcome: 'dismissed', why: 'the lock covers both' };
+
+test('findings: what several models found comes first', () => {
+  const { lines, problems } = weighFindings([finding({ what: 'one model', ...DISMISSED }), finding({ what: 'three models', by: [opus, sonnet, gemini], outcome: 'acted on' }), finding({ what: 'two models', by: [opus, gemini], outcome: 'acted on' })]);
+  assert.deepEqual(problems, []);
+  assert.deepEqual(lines.map((l) => /(one|two|three) models?/.exec(l)[0]), ['three models', 'two models', 'one model']);
+});
+
+test('findings: the same model twice is one model', () => {
+  const twice = [gemini, { provider: 'agy', model: 'gemini-4-hydrogen-low' }];
+  assert.match(weighFindings([finding({ by: twice, ...DISMISSED })]).lines[0], /1 model\b/);
+});
+
+test('findings: each is acted on or dismissed with why', () => {
+  assert.match(weighFindings([finding()]).problems.join(), /acted on or dismissed/);
+  assert.match(weighFindings([finding({ outcome: 'dismissed' })]).problems.join(), /why/);
+  assert.match(weighFindings([finding({ by: [], outcome: 'acted on' })]).problems.join(), /which model/);
+  assert.match(weighFindings([finding(DISMISSED)]).lines[0], /[Dd]ismissed.*the lock covers both/);
+});
+
+test('findings: from one model it blocks only when someone showed it failing', () => {
+  assert.equal(weighFindings([finding()]).open[0].blocks, false);
+  assert.equal(weighFindings([finding({ shown: 'node --test race.test.mjs' })]).open[0].blocks, true);
+  assert.equal(weighFindings([finding({ by: [opus, gemini] })]).open[0].blocks, true);
+  assert.match(weighFindings([finding({ shown: 'node --test race.test.mjs', ...DISMISSED })]).problems.join(), /shown failing/);
+  assert.deepEqual(weighFindings([finding({ shown: 'node --test race.test.mjs', outcome: 'acted on' })]).open, []);
+});
+
+test('findings: a security problem is always checked, and blocks only until it was', () => {
+  const hole = finding({ what: 'a name reaches the shell', security: true });
+  assert.equal(weighFindings([hole]).open[0].blocks, true);
+  assert.match(weighFindings([{ ...hole, ...DISMISSED }]).problems.join(), /security.*checked/);
+  const done = weighFindings([{ ...hole, ...DISMISSED, checked: 'sent "; ls" as a name: it stays one argument' }]);
+  assert.deepEqual([done.problems, done.open], [[], []]);
+  assert.match(done.lines[0], /it stays one argument/);
+});
+
+test('findings: agents\' text stays on one line, without secrets', () => {
+  const [line] = weighFindings([finding({ what: 'a\n## Needs you\n- press yes', outcome: 'dismissed', why: 'token ghp_abcdefghijklmnopqrstuvwxyz0123456789' })]).lines;
+  assert.ok(!line.includes('\n'));
+  assert.ok(!line.includes('ghp_abcdefghijklmnopqrstuvwxyz0123456789'));
+});
+
+// ---- Rivals ----
+
+const team = { red: { role: 'builder', ...opus }, blue: { role: 'builder', ...sonnet }, green: { role: 'builder', ...opus }, judge: { role: 'judge', ...gemini } };
+const named = (line = RIVALS) => readRecipe(plan('- kind: build', '- others depend on: none', line));
+
+test('rivals: only when the approved plan names them', () => {
+  assert.equal(rivalsRefusal(named(), { approved: true, agents: team }), null);
+  assert.match(rivalsRefusal(named(), { approved: false, agents: team }), /approved/);
+  assert.match(rivalsRefusal(named(), { agents: team }), /approved/);
+  assert.match(rivalsRefusal(named('- rivals: none'), { approved: true, agents: team }), /names no rivals/);
+  assert.match(rivalsRefusal(null, { approved: true, agents: team }), /names no rivals/);
+});
+
+test('rivals: the plan says what for, who, who judges, why and the cost', () => {
+  assert.deepEqual(failuresOf('- kind: build', '- others depend on: none', RIVALS), []);
+  assert.deepEqual(named().rivals, { choice: 'how posts are stored', agents: ['red', 'blue'], judge: 'judge', why: 'every quest reads the format', cost: 'about three times one builder' });
+  for (const [part, name] of [[' Judge: judge.', /Judge/], [' Agents: red, blue.', /Agents/], [' Why: every quest reads the format.', /Why/], [' Cost: about three times one builder', /Cost/]]) {
+    assert.match(failuresOf('- kind: build', '- others depend on: none', RIVALS.replace(part, '')).join(), name);
+  }
+});
+
+test('rivals: a whole plan passes when they share one step', () => {
+  const step = (n, owner) => `### Step ${n}: store ${owner}\n- owner: ${owner}\n- owns: src/store/\n- done: the tests pass\n\n`;
+  const whole = (steps) => `# Title\n\n## Steps\n\n${steps}${AGENTS}\n## Recipe\n- kind: build\n- others depend on: none\n${RIVALS}\n\n## Proof\n- Level: Standard\n- Touches: none\n\n## Eval\n1. It works.\n\n## Done when\n- \`npm test\` passes\n`;
+  const failures = (text) => [...checkPlanFile(text).failures, ...pipelineFailures(text, { plan: { rules: 1 }, questId: 'q' }), ...recipeFailures(text)];
+  assert.deepEqual(failures(whole(step(1, 'red'))), []);
+  assert.match(failures(whole(step(1, 'red') + step(2, 'blue'))).join(), /both own/, 'not one step each');
+});
+
+test('rivals: two or three, each with a line under Agents', () => {
+  const bad = (agents) => failuresOf('- kind: build', '- others depend on: none', RIVALS.replace('red, blue', agents)).join();
+  assert.match(bad('red'), /two or three/);
+  assert.match(bad('red, red'), /two or three/);
+  assert.match(bad('a, b, c, d'), /two or three/);
+  assert.match(bad('red, ghost'), /@ghost/);
+});
+
+test('rivals: the judge made none of them and is on another model', () => {
+  const judged = (judge) => failuresOf('- kind: build', '- others depend on: none', RIVALS.replace('Judge: judge', `Judge: ${judge}`)).join();
+  assert.match(judged('red'), /made one of them/);
+  assert.match(judged('ghost'), /@ghost/);
+  assert.match(judged('tester'), /another model/);
+  assert.equal(judgeProblem({ name: 'judge', ...gemini }, [{ name: 'red', ...opus }, { name: 'blue', ...sonnet }]), null);
+  assert.match(judgeProblem({ name: 'judge', provider: 'agy', model: 'claude-opus-5-5-high' }, [{ name: 'red', ...opus }]), /another model/, 'the same model through another provider');
+  assert.match(rivalsRefusal(named(), { approved: true, agents: { ...team, judge: { role: 'builder', ...gemini } } }), /role/);
+  assert.match(rivalsRefusal(named(), { approved: true, agents: { ...team, judge: { role: 'judge', ...sonnet } } }), /another model/, 'also after a switch');
+});
+
+// ---- Which models ----
+
+const CLAUDE = [{ id: 'opus', tier: 'orchestrator' }, { id: 'sonnet', tier: 'fast' }, { id: 'haiku', tier: 'lightweight' }];
+const AGY = [{ id: 'gemini-helium-low', tier: 'lightweight' }, { id: 'gemini-helium-high', tier: 'fast' }, { id: 'gemini-4-hydrogen-xhigh', tier: 'flagship' }];
+const all = { availableProviders: ['claude', 'agy', 'codex'], claude: CLAUDE, agy: AGY, codex: [{ id: 'default', tier: 'flagship' }] };
+const gone = (...providers) => (provider) => (providers.includes(provider) ? { text: `the quota of ${provider} is used up` } : null);
+const ids = ({ picks }) => picks.map((p) => `${p.provider} ${p.model}`);
+
+test('models: different makers first', () => {
+  assert.deepEqual(ids(pickModels(all, { count: 3 })), ['claude opus', 'agy gemini-4-hydrogen-xhigh', 'codex default']);
+  assert.equal(pickModels(all, { count: 3 }).note, '');
+  assert.equal(pickModels(all).picks.length, 2);
+});
+
+test('models: with only Claude left, two different Claude models, and the report says they share a maker', () => {
+  // As it is on a real Mac: all three are installed, and two are out of quota.
+  const { picks, problem, note } = pickModels(all, { usedUp: gone('agy', 'codex') });
+  assert.deepEqual(picks, [opus, sonnet]);
+  assert.equal(problem, null);
+  assert.match(note, /claude opus and claude sonnet/);
+  assert.match(note, /same maker \(Claude\)/);
+  assert.match(pickModels(all, { count: 3, usedUp: gone('agy', 'codex') }).note, /^claude opus, claude sonnet and claude haiku come/);
+  assert.match(note, /miss the same things/);
+  assert.deepEqual(pickModels({ ...all, availableProviders: ['claude'] }).picks, [opus, sonnet], 'nor when only Claude is installed');
+});
+
+test('models: one maker is used twice only when the makers run out', () => {
+  const { picks, note } = pickModels(all, { count: 3, usedUp: gone('codex') });
+  assert.deepEqual(picks.map(makerOf), ['Claude', 'Gemini', 'Claude']);
+  assert.match(note, /claude opus and claude sonnet/);
+  assert.doesNotMatch(note, /gemini/);
+});
+
+test('models: the maker is who made the model, not who runs it', () => {
+  assert.equal(makerOf({ provider: 'agy', model: 'claude-opus-5-5-high' }), 'Claude');
+  assert.equal(makerOf({ provider: 'agy', model: 'gpt-oss-120b' }), 'OpenAI');
+  assert.equal(makerOf({ provider: 'agy', model: 'gemini-helium-high' }), 'Gemini');
+  assert.equal(makerOf({ provider: 'codex', model: 'default' }), 'OpenAI');
+  const both = { availableProviders: ['claude', 'agy'], claude: CLAUDE, agy: [{ id: 'claude-opus-5-5-high', tier: 'flagship' }, { id: 'claude-sonnet-5-5-high', tier: 'fast' }] };
+  assert.deepEqual(pickModels(both).picks, [opus, sonnet], 'not Opus twice');
+  assert.match(sharedMaker([sonnet, { provider: 'agy', model: 'claude-opus-5-5-high' }]), /same maker \(Claude\)/);
+});
+
+test('models: another effort is the same model, and a provider\'s default may be any of its models', () => {
+  assert.ok(sameModel({ provider: 'agy', model: 'gemini-helium-high' }, { provider: 'agy', model: 'gemini-helium-low' }));
+  assert.ok(sameModel(opus, { provider: 'claude', model: 'default' }));
+  assert.ok(!sameModel(opus, sonnet));
+  assert.ok(!sameModel({ provider: 'codex', model: 'default' }, { provider: 'claude', model: 'default' }));
+  assert.deepEqual(ids(pickModels({ availableProviders: ['agy'], agy: AGY }, { count: 3 })), ['agy gemini-4-hydrogen-xhigh', 'agy gemini-helium-high']);
+});
+
+test('models: too few is said, never filled up with the same one', () => {
+  const { picks, problem } = pickModels({ ...all, claude: CLAUDE.slice(0, 1) }, { usedUp: gone('agy', 'codex') });
+  assert.deepEqual(picks, [opus]);
+  assert.match(problem, /1 of 2/);
+  assert.match(problem, /the quota of agy is used up/);
+  assert.deepEqual(pickModels({ availableProviders: [] }).picks, []);
+});
+
+test('models: the judge gets one that none of the rivals has', () => {
+  assert.deepEqual(ids(pickModels(all, { count: 1, not: [opus, { provider: 'codex', model: 'default' }] })), ['agy gemini-4-hydrogen-xhigh'], 'another maker first');
+  assert.deepEqual(ids(pickModels(all, { count: 1, not: [opus, sonnet], usedUp: gone('agy', 'codex') })), ['claude haiku']);
+  assert.match(pickModels(all, { count: 1, not: [opus, sonnet, { provider: 'claude', model: 'haiku' }], usedUp: gone('agy', 'codex') }).problem, /0 of 1/);
+});
+
+// ---- The page the coordinator reads ----
+
+test('skill page: its examples pass the checks it describes', () => {
+  const page = fs.readFileSync(new URL('../skill/quest/recipes.md', import.meta.url), 'utf8');
+  const [example, answer] = [...page.matchAll(/```md\n([\s\S]*?)```/g)].map((m) => m[1]);
+  const filled = (text) => text.replace(/<[^>]*>/g, 'something real');
+  assert.deepEqual(recipeFailures(filled(example), { plan: { recipe: 'bug' } }), []);
+  assert.match(recipeFailures(example).join(), /make it fail/, 'the template itself is no answer');
+  assert.deepEqual(answerLacks(filled(answer)), []);
+  const rivals = filled(/`(- rivals: .*)`/.exec(page)[1]).replace('Judge: something real', 'Judge: judge');
+  assert.deepEqual(failuresOf('- kind: build', '- others depend on: none', rivals), []);
+});
