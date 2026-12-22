@@ -18,13 +18,13 @@ const done = (n) => Array.from({ length: n }, (_, i) => ({ name: `g${i}`, status
 const hallOf = (n) => { const memo = newHallMemo("q"); return { memo, placements: assignRooms(done(n), memo).placements }; };
 
 /** Runs the Hearth and the actors for `seconds`, calling see() after every step. */
-function live(n, seconds, { seed = 1, reduced = false, see = () => {} } = {}) {
+function live(n, seconds, { seed = 1, reduced = false, dt = DT, see = () => {} } = {}) {
   const { memo, placements } = hallOf(n);
   const hearth = newHearth(), actors = new Map(), rnd = seeded(seed);
-  for (let t = 0; t < seconds; t += DT) {
-    const changed = stepHearth(hearth, placements, actors, DT, { reduced, rnd });
+  for (let t = 0; t < seconds; t += dt) {
+    const changed = stepHearth(hearth, placements, actors, dt, { reduced, rnd });
     const placed = hearthPlacements(hearth, placements);
-    const moved = stepActors(actors, placed, DT, { layout: LAYOUT, instant: reduced });
+    const moved = stepActors(actors, placed, dt, { layout: LAYOUT, instant: reduced });
     see({ t, changed, moved, hearth, placed, actors, placements, memo });
   }
   return { hearth, actors, placements, memo };
@@ -35,6 +35,7 @@ for (const n of [1, 5, 17]) {
     for (const seed of [1, 2, 3]) {
       const events = [], kinds = new Set();
       const chairs = new Map(); // name -> tiles of the chairs it has had, which it may step on
+      const last = new Map();
       let changes = 0;
       live(n, 900, { seed, see: ({ t, changed, hearth, placed, actors }) => {
         if (changed) changes++;
@@ -47,6 +48,10 @@ for (const n of [1, 5, 17]) {
           const p = placed.get(name);
           if (!chairs.has(name)) chairs.set(name, new Set());
           chairs.get(name).add(`${p.col},${p.row}`);
+          // Walking, never jumping: at most one tile per step.
+          const q = last.get(name);
+          if (q) assert.ok(Math.abs(a.x - q.x) + Math.abs(a.y - q.y) <= 16.01, `${name} jumped at ${t.toFixed(1)}`);
+          last.set(name, { x: a.x, y: a.y });
           if (a.state !== "walk") continue;
           walking++;
           assert.ok(chairs.get(name).has(`${a.col},${a.row}`) || isWalkable("hearth", a.col, a.row), `${name} through furniture at ${a.col},${a.row}`);
@@ -63,6 +68,13 @@ for (const n of [1, 5, 17]) {
   });
 }
 
+test("the longest step main.js takes (0.5 s) keeps the 8 to 10 second pace", () => {
+  const events = [];
+  live(17, 600, { dt: 0.5, see: ({ hearth }) => { if (hearth.event && events.at(-1) !== hearth.event) events.push(hearth.event); } });
+  const gaps = events.slice(1).map((e, i) => e.at - events[i].at);
+  assert.ok(gaps.length > 40 && Math.min(...gaps) >= 8 - 1e-6 && Math.max(...gaps) <= 10.5 + 1e-6, `gaps ${Math.min(...gaps)} to ${Math.max(...gaps)}`);
+});
+
 test("every guest has a drink, and a chat turns two neighbours to each other with one talking", () => {
   let chats = 0;
   live(5, 600, { see: ({ hearth, placed }) => {
@@ -77,18 +89,19 @@ test("every guest has a drink, and a chat turns two neighbours to each other wit
   assert.ok(chats > 0);
 });
 
-test("reduced motion: everyone sits still with a drink", () => {
+for (const n of [12, 17]) test(`reduced motion: ${n} guests stay still with a drink, seated while there are seats`, () => {
   let first = null, changes = 0;
-  const { hearth } = live(12, 120, { reduced: true, see: ({ t, changed, moved, placed, hearth }) => {
+  const { hearth } = live(n, 120, { reduced: true, see: ({ t, changed, moved, placed, hearth }) => {
     if (t > 0 && (changed || moved)) changes++;
     first ??= JSON.stringify([...placed]);
     assert.equal(JSON.stringify([...placed]), first);
     assert.equal(hearth.event, null);
-    for (const p of placed.values()) assert.equal(p.mode, "sit");
+    // The room has 12 seats; the 13th to 17th guest have a standing spot.
+    assert.equal([...placed.values()].filter((p) => p.mode === "sit").length, Math.min(n, 12));
     for (const g of hearth.guests.values()) assert.ok(g.drink && !g.sip && !g.talk);
   } });
   assert.equal(changes, 0);
-  assert.equal(hearth.guests.size, 12);
+  assert.equal(hearth.guests.size, n);
 });
 
 test("guests never rewrite the saved hall: hall.json and the placements stay as assignRooms made them", () => {
