@@ -170,7 +170,9 @@ herdr-simulator call simulator_describe '{"device":"Pixel_9"}'
   else` until something changes. Counted per agent and device, over MCP, `call` and the command line together. Reading,
   refused and failed actions don't count.
   - What is compared: the screen's pixels without the status bar (`herdr-sim mark`; on Android a raw screenshot without
-    its top 6%), before each action, so a slow change counts. After a third try it waits up to 1.5 s for one.
+    its top 6%), before each action, so a slow change counts. After a third try it waits 2.5 s and compares once: a list
+    that only bounces at its end did not change. A message that comes and goes within that time is not seen there.
+  - A Take back or drives turned off during that wait is the answer (`... The last action ran.`); nothing is paused.
   - What the screen doesn't show (a request, a saved value, a sound) is not seen: such an action counts as a try. Always
     a change: `volumeUp`, `volumeDown`, `siri`, `lock`, `side`, `power`, installing an `.app`, and a screen that cannot be
     read. A screen that moves by itself (a video, a blinking caret) hides a stuck agent.

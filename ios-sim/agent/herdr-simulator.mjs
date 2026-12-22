@@ -81,7 +81,8 @@ function reportRefusal(rules, key, at) {
 }
 
 // What this agent did last, one file per agent, as the command line is a process per action: {[key]: when it looked at that
-// device, tries: {[key]: {mark, run, once, no}} (stuck, below), stuck: {[key]: {at, tried, filed}} its own stop}.
+// device, tries: {[key]: {mark, run, once, no}} (stuck, below), stuck: {[key]: {at, tried, filed}} its own stop,
+// ids: {[name]: UDID} what a name last meant}.
 const lookedFile = () => path.join(appHome, 'data/herdr-simulator/looked', `${encodeURIComponent(terminal ?? 'none')}.json`);
 const look = (key, at) => keep({ [key]: at });
 const keepIn = (part, key, v) => keep({ [part]: { ...readJson(lookedFile())?.[part], [key]: v } });
@@ -103,8 +104,9 @@ function keep(patch) {
 const WORDS = { tap: 'tap', swipe: 'swipe', type: 'text input', key: 'key press', 'open-url': 'page load', launch: 'app launch' };
 const unseen = (op, a) => (op === 'key' && ['volumeUp', 'volumeDown', 'siri', 'lock', 'side', 'power'].includes(a.name)) || (op === 'launch' && /\.app\/?$/.test(a.app));
 const markOf = (d) => (d.platform === 'ios' ? sim(['mark', '--device', d.id], { timeout: 2000 }) : emu.mark(d.dev)).then((m) => m.trim() || null, () => null);
-// A slow answer to the third try: a push or a sheet takes about 0.5 s, a tap that waits for a local server about 1 s.
-const SETTLE_MS = 1500;
+// How long the third try may take to show something: a push or a sheet about 0.5 s, a tap that waits for a local server about
+// 1 s. The screen is compared once, after it: a list's bounce and scroll indicator are gone by then, also on a busy Mac.
+const SETTLE_MS = 2500;
 
 /** Runs one action, counted. Throws instead when it did the same before to no avail, or when it is the third in a row that
  *  changed nothing: then the device is paused. Only for an agent that Continue can wake, and with a side panel. */
@@ -113,7 +115,7 @@ async function counted(op, a, d, fn, early) {
   if (!rules?.tryBegin || !rules.readOwners(appHome)) return fn(d);
   if (unseen(op, a)) { keepIn('tries', key, null); return fn(d); }
   const mark = await (early ?? markOf(d)), was = readJson(lookedFile())?.tries?.[key];
-  await pauseCheck(d); // reading the screen took a moment
+  await panelGate(); await pauseCheck(d); // reading the screen took a moment
   const { device: _, out: __, ...args } = a;
   const act = crypto.createHash('sha256').update(JSON.stringify([op, Object.entries(args).map(([k, v]) => [k, String(v)]).sort()])).digest('hex').slice(0, 16);
   const { tries, again } = rules.tryBegin(was, act, mark !== null && was?.mark === mark, rules.readOwners(appHome)?.cleared?.[key]);
@@ -122,11 +124,10 @@ async function counted(op, a, d, fn, early) {
   if (again) throw new Error(rules.TRY_ELSE);
   await fn(d);
   if (rules.tryLast(tries, act)) {
-    for (const end = Date.now() + SETTLE_MS; ;) {
-      if (mark === null || await markOf(d) !== mark) return keepIn('tries', key, null);
-      if (Date.now() >= end) break;
-      await new Promise((ok) => setTimeout(ok, 100));
-    }
+    if (mark !== null) await new Promise((ok) => setTimeout(ok, SETTLE_MS));
+    const still = mark !== null && await markOf(d) === mark;
+    await panelGate().catch((e) => { keepIn('tries', key, null); throw new Error(`${e.message} The last action ran.`); }); // taken back meanwhile: nothing to pause
+    if (!still) return keepIn('tries', key, null);
   }
   const r = rules.tryRan(tries, act, WORDS[op]);
   keepIn('tries', key, { ...r.tries, mark, at: tries.at });
@@ -296,10 +297,13 @@ function tidy(v) {
 // Without `out` (always over MCP) the shot goes in a private temp folder that render() removes again.
 const shotPath = (a) => a.out ? path.resolve(a.out) : path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-simulator-')), 'shot.png');
 const act = async (op, a, fn) => {
-  // The screen is read while the devices are listed, so counting takes next to no time when the device is named by its UDID.
-  const early = terminal && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(a.device) ? markOf({ platform: 'ios', id: a.device.toUpperCase() }) : null;
+  // The screen is read while the devices are listed, so counting takes next to no time: of the iOS device with this UDID, or
+  // the one this name meant last time. Only a guess at what to read: d is acted on, and another device is read again.
+  const id = !terminal ? null : /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(a.device) ? a.device.toUpperCase() : readJson(lookedFile())?.ids?.[a.device];
+  const early = id ? markOf({ platform: 'ios', id }) : null;
   const d = await resolve(a.device);
-  await counted(op, a, d, fn, early);
+  if (terminal && d.platform === 'ios' && d.id !== id) keepIn('ids', a.device, d.id);
+  await counted(op, a, d, fn, d.id === id ? early : null);
   return { ok: true, device: d.id, platform: d.platform };
 };
 
