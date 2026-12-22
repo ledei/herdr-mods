@@ -95,6 +95,7 @@ const OLDER = {
 const TELL_AGAIN_MS = 30 * 60_000;
 const MOST_TOLD = 2; // times somebody hears one and the same thing
 const QUIET_MS = 3 * 60_000; // so long an agent rests before it counts as silent
+const WORKED_MS = 30 * 60_000; // so long it was at work before its next silence is a new one
 const WATCH_MS = 10 * 60_000; // so long nobody has looked after a quest with side quests: another coordinator's process does
 const AT_REST = new Set(['done', 'blocked', 'review']); // after a post of these kinds an agent waits
 const RULES_KINDS = new Set(['decision', 'switched']); // only on a quest with these rules: an older one goes on as it did
@@ -3686,13 +3687,18 @@ export function createServer({
         if (!lists && asks) continue; // an ordinary quest does not save who heard a question, and hears of an unread one as a stall
         const lead = at(members[lists?.quests.find((q) => q.id === a.quest)?.coordinator]);
         const top = at(coordinator);
-        // The same silence until it writes, is answered, has a new brief or terminal, or somebody else coordinates it. Short work ends none.
+        // The same silence until it writes, somebody writes to it, it has a new brief or terminal, somebody else coordinates it, or it was at work for half an hour. Short work ends none.
         const key = [m.terminal, m.briefSeq, last?.seq, asks, lead].join(' ');
+        const toIt = all.findLast((p) => p.to.includes(a.name) && ![a.name, 'watchdog'].includes(p.from));
+        const to = toIt?.seq ?? null;
         const saved = run.told[`quiet/${a.name}`];
-        const before = saved?.key === key ? saved : { key, since: null, at: null, n: 0, up: false };
+        const fresh = { key, to, since: null, work: null, at: null, n: 0, up: false };
+        const before = saved?.key !== key || (saved.work && now() - saved.work >= WORKED_MS) ? fresh
+          : saved.to !== to ? { ...saved, to, n: 0, up: false, arrived: false } // the times stay: "go on" to one that never moves brings an alert each half hour at most, and hides none
+          : saved;
         const rests = !['working', 'starting', 'blocked'].includes(t.status) && !sq.pausedBy(run.pause, a.quest);
-        const now2 = quiet[`quiet/${a.name}`] = { ...before, since: rests ? before.since ?? now() : null };
-        if (!rests || now() - now2.since < QUIET_MS || (asks && (before.arrived || run.told[`heard/${a.name}`]?.seq === last.seq))) continue;
+        const now2 = quiet[`quiet/${a.name}`] = { ...before, since: rests ? before.since ?? now() : null, work: t.status === 'working' ? before.work ?? now() : null };
+        if (!rests || now() - Math.max(now2.since, toIt?.ts ?? 0) < QUIET_MS || (asks && (before.arrived || run.told[`heard/${a.name}`]?.seq === last.seq))) continue;
         const who = whoHears(before, { lead, top });
         if (!who) continue;
         Object.assign(now2, { at: now() }, who === 'lead' ? { n: before.n + 1 } : { up: true });
