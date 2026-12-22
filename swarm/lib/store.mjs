@@ -307,10 +307,16 @@ export function readPosts(appHome, swarmId, { since = 0, seqs = null, limit = nu
   return out;
 }
 
+function endsMidLine(file) {
+  const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  return text !== '' && !text.endsWith('\n');
+}
+
 export function appendPost(appHome, swarmId, entryInput) {
   const p = swarmPaths(appHome, swarmId);
   return withSwarmLock(appHome, swarmId, () => {
-    ensureDir(p.dir);
+    // Removed while this process waited (swarm_kill "all"): a post must not bring back a folder with only a board in it.
+    if (!fs.existsSync(p.dir)) throw new Error(`Unknown swarm_id "${swarmId}": the quest was removed`);
     ensureDir(p.logsDir);
     const lastSeq = readPosts(appHome, swarmId).reduce((max, post) => Math.max(max, Number(post.seq) || 0), 0);
     const entry = {
@@ -324,7 +330,8 @@ export function appendPost(appHome, swarmId, entryInput) {
       ...(entryInput.screenshot ? { screenshot: entryInput.screenshot } : {}),
       ...(entryInput.as_person ? { as_person: true } : {}),
     };
-    fs.appendFileSync(p.board, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+    // A writer that died or ran out of disk mid-line left no newline: start on a new line, or both posts are unreadable.
+    fs.appendFileSync(p.board, `${endsMidLine(p.board) ? '\n' : ''}${JSON.stringify(entry)}\n`, { mode: 0o600 });
     changed(appHome, swarmId);
     return entry;
   });

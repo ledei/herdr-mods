@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
+  appendPost,
   buildSubagentLaunch,
   bypassModeFor,
   diagnoseStall,
@@ -874,7 +875,7 @@ const childCode = `
   const [appHome, id, who, n] = process.argv.slice(1);
   const calls = Number(n);
   const exec = async (file, args) => ({ code: 0, stdout: args[0] === 'ls' ? '{"terminals":[]}' : '{}', stderr: '' });
-  const srv = createServer({ appHome, exec, platform: 'linux', watchdogMs: 0, earlyPassMs: [], env: { HOME: appHome, HC_TERMINAL_ID: 'tx' } });
+  const srv = createServer({ appHome, exec, platform: 'linux', watchdogMs: 0, earlyPassMs: [], env: { HOME: appHome, HC_TERMINAL_ID: 't1' } });
   const start = async () => { process.stdout.write('ready\\n'); await new Promise((r) => process.stdin.once('data', r)); };
 `;
 
@@ -1049,6 +1050,102 @@ test('an approval racing posts, reads, a re-plan and a second propose is never u
       assert.equal(q.plan().stage, 'forge');
       assert.equal(q.plan().council.state, 'approved');
     }
+  } finally { q.cleanup(); }
+});
+
+/**
+ * Runs `first` in one process and holds it right after it has read `file`, so between its check and its write; then runs
+ * `second` in another. The first goes on when the second has ended, or after 4 s: with the lock the second waits for it.
+ */
+async function overlap(q, file, first, second) {
+  const done = path.join(q.tmp, 'second-ended');
+  const held = `const real = fs.readFileSync; let armed = true;
+    fs.readFileSync = function (...a) {
+      const out = real.apply(this, a);
+      if (armed && String(a[0]).endsWith(${JSON.stringify(file)})) {
+        armed = false;
+        fs.writeSync(1, 'held\\n');
+        const nap = new Int32Array(new SharedArrayBuffer(4));
+        for (let t = Date.now(); !fs.existsSync(${JSON.stringify(done)}) && Date.now() - t < 4000;) Atomics.wait(nap, 0, 0, 10);
+      }
+      return out;
+    };`;
+  const kid = spawn(process.execPath, ['--input-type=module', '-e', `${childCode}\n${held}\n${first}\nprocess.exit(0);`, q.appHome, q.id, 'first', '0'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const ended = new Promise((resolve) => kid.once('exit', resolve));
+  await new Promise((resolve) => { kid.stdout.on('data', (d) => String(d).includes('held') && resolve()); kid.once('exit', resolve); });
+  const other = race(q.appHome, q.id, [`await start(); ${second}`]).then(([r]) => { fs.writeFileSync(done, ''); return r.end; });
+  return Promise.all([ended, other]);
+}
+
+const approvedPosts = (q) => q.posts().filter((p) => p.kind === 'approved').length;
+
+test('lock: what approve, propose, a post and the Council decide still holds when they write, with another process in between', async (t) => {
+  const cases = {
+    'two approvals at once give one approved post': async () => {
+      const q = await questAtCouncil(['w1']);
+      q.propose();
+      const ends = await overlap(q, 'p.md', 'await srv.approve(id);', 'await srv.approve(id);');
+      assert.equal(approvedPosts(q), 1);
+      assert.deepEqual(ends.sort(), [0, 1], 'one of them is told there is nothing to approve');
+      return q;
+    },
+    'an approval during a second propose is not taken back': async () => {
+      const q = await questAtCouncil(['w1']);
+      q.propose();
+      assert.deepEqual(await overlap(q, 'p.md', `await srv.callTool('swarm_propose', { swarm_id: id });`, 'await srv.approve(id);'), [0, 0]);
+      assert.deepEqual([q.plan().stage, q.plan().council.state, approvedPosts(q)], ['forge', 'approved', 1]);
+      return q;
+    },
+    'two posts at once cannot pass the cap together': async () => {
+      const q = await questAtCouncil(['w1', 'w2']);
+      const post = `await srv.callTool('swarm_post', { swarm_id: id, from: 'w1', to: ['w2'], text: 'more' });`;
+      for (let i = 0; i < 3; i++) await q.srv.callTool('swarm_post', { swarm_id: q.id, from: 'w1', to: ['w2'], text: 'more' });
+      assert.deepEqual((await overlap(q, 'board.jsonl', post, post)).sort(), [0, 1]);
+      assert.equal(q.posts().filter((p) => p.from === 'w1').length, 4);
+      return q;
+    },
+    'two swarm_council calls at once open one round': async () => {
+      const q = await questAtCouncil(['w1', 'w2']);
+      for (const from of ['w1', 'w2']) await q.srv.callTool('swarm_post', { swarm_id: q.id, from, to: ['coordinator'], text: 'found it', kind: 'done' });
+      const call = `await srv.callTool('swarm_council', { swarm_id: id });`;
+      assert.deepEqual(await overlap(q, 'board.jsonl', call, call), [0, 0]);
+      assert.equal(q.posts().filter((p) => p.from === 'council').length, 1);
+      return q;
+    },
+  };
+  await Promise.all(Object.entries(cases).map(([name, run]) => t.test(name, async () => (await run()).cleanup())));
+});
+
+test('a quest removed while another process waits for it is not brought back as an empty folder', async () => {
+  for (const act of ['report', 'post', 'appendPost']) {
+    const q = await questAtCouncil(['w1']);
+    updatePlan(q.appHome, q.id, (p) => { p.stage = 'forge'; });
+    const base = path.join(q.appHome, 'data', 'herdr-swarm');
+    const real = fs.renameSync;
+    fs.renameSync = (from, to) => { // the moment it gets the lock
+      if (to === path.join(base, '.locks', q.id)) { fs.renameSync = real; real(path.join(base, q.id), path.join(q.tmp, 'gone')); }
+      return real(from, to);
+    };
+    try {
+      await assert.rejects(async () => {
+        if (act === 'report') await q.srv.callTool('swarm_report', { swarm_id: q.id, text: 'final' });
+        if (act === 'post') await q.srv.callTool('swarm_post', { swarm_id: q.id, from: 'w1', to: ['coordinator'], text: 'hi' });
+        if (act === 'appendPost') appendPost(q.appHome, q.id, { from: 'watchdog', to: [], text: '[stall]' });
+      }, /Unknown swarm_id/, act);
+      assert.equal(fs.existsSync(path.join(base, q.id)), false, act);
+    } finally { fs.renameSync = real; q.cleanup(); }
+  }
+});
+
+test('a board line cut in the middle of a write does not swallow the next post', async () => {
+  const q = await questAtCouncil(['w1']);
+  try {
+    const board = path.join(q.appHome, 'data', 'herdr-swarm', q.id, 'board.jsonl');
+    fs.appendFileSync(board, '{"seq":99,"from":"w1","text":"half');
+    const seqs = [];
+    for (const text of ['one', 'two']) seqs.push((await q.srv.callTool('swarm_post', { swarm_id: q.id, from: 'w1', to: ['coordinator'], text })).seq);
+    assert.deepEqual(q.posts().slice(-2).map((p) => [p.seq, p.text]), [[seqs[0], 'one'], [seqs[1], 'two']]);
+    assert.equal(fs.readFileSync(board, 'utf8').includes('\n\n'), false, 'no empty lines when nothing was cut');
   } finally { q.cleanup(); }
 });
 

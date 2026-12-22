@@ -5,8 +5,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createServer } from '../bin/herdr-swarm.mjs';
-import { checkPlanFile, namesFinding } from '../lib/gate.mjs';
+import * as gate from '../lib/gate.mjs';
 import { readMembers, readPlan, readPosts, updatePlan } from '../lib/store.mjs';
+
+const { checkPlanFile, namesFinding } = gate;
 
 const STEPS = '# Plan\n\n### Step 1: core\n- owner: core-dev\n- owns: src/core/\n- done: tests pass\n';
 const GOOD = `${STEPS}\n## What the Council settled\n- Agreed: one queue is enough (@map, @risk)\n- Disputed: none\n`;
@@ -45,7 +47,7 @@ function setup() {
   };
   const add = (name) => call('swarm_add', { name, provider: 'claude', workspace: 'reviewer', role: 'researcher', brief: 'read', task: 'read' });
   const post = (from, to, text, kind = 'message', extra = {}) => call('swarm_post', { from, to: [].concat(to), text, kind, ...extra });
-  const say = (from, to, kind) => post(from, to, `${from} says the ${from} finding holds`, kind);
+  const say = (from, to, kind) => post(from, to, `${from} says the ${from} finding holds${kind === 'done' ? '\nDisputed: none' : ''}`, kind);
   const report = async (...names) => { for (const name of names) await say(name, 'coordinator', 'done'); };
   const posts = () => readPosts(appHome, id);
   /** `from` takes up what `to` found: names the post, quotes it, and adds its own point. */
@@ -379,7 +381,7 @@ test('after a Council the plan has to say what was settled, with both sides and 
   await s.argue('risk', 'map');
   await s.report('map');
   await s.post('risk', 'coordinator', 'Agreed on the queue.\nDisputed: whether a lock is needed, with @map', 'done');
-  await s.post('risk', 'coordinator', 'Answered @map on the queue.', 'done'); // says nothing about the dispute, so it stands
+  await assert.rejects(s.post('risk', 'coordinator', 'Answered @map on the queue.', 'done'), /Disputed: none/); // says nothing about the dispute, so it stands
   const propose = async (section) => { fs.writeFileSync(s.planFile, `${STEPS}\n${section}`); return s.call('swarm_propose'); };
   assert.match((await propose('')).failures.join('\n'), /What the Council settled/);
   assert.match((await propose('## What the Council settled\n- Agreed: one queue\n')).failures.join('\n'), /Disputed/);
@@ -393,10 +395,10 @@ test('after a Council the plan has to say what was settled, with both sides and 
 
 test('checkPlanFile asks for the Council section only when told there was a Council', () => {
   assert.equal(checkPlanFile(STEPS).ok, true);
-  assert.equal(checkPlanFile(STEPS, { council: { disputing: [] } }).ok, false);
-  assert.equal(checkPlanFile(GOOD, { council: { disputing: [] } }).ok, true);
+  assert.equal(checkPlanFile(STEPS, { council: {} }).ok, false);
+  assert.equal(checkPlanFile(GOOD, { council: {} }).ok, true);
   const fenced = `${STEPS}\n\`\`\`md\n## What the Council settled\n- Disputed: none\n\`\`\`\n`;
-  assert.equal(checkPlanFile(fenced, { council: { disputing: [] } }).ok, false, 'an example in a code block is no section');
+  assert.equal(checkPlanFile(fenced, { council: {} }).ok, false, 'an example in a code block is no section');
 });
 
 test('a round opened before these rules is finished by the old ones', async () => {
@@ -411,6 +413,183 @@ test('a round opened before these rules is finished by the old ones', async () =
   await s.report('map', 'risk');
   assert.equal((await s.call('swarm_propose')).ok, true);
   assert.equal((await s.srv.approve(s.plan().id)).stage, 'forge');
+});
+
+// ---- Fix round 1 ----
+
+const switchTo = async (s, name, terminal) => {
+  s.live.get(terminal).labels['herdr-chat.chat'] = `c-${name}`;
+  assert.equal((await s.call('swarm_switch', { name, provider: 'agy' })).switched.length, 1);
+};
+const talked = async (names = ['map', 'risk']) => {
+  const s = setup();
+  await s.start(names);
+  await s.report(...names);
+  await s.call('swarm_council');
+  await s.argue('map', 'risk');
+  await s.argue('risk', 'map');
+  return s;
+};
+
+test('disputesIn: only a line that starts with Disputed: counts, and only a bare "none" means none', () => {
+  for (const text of ['all agreed', 'AGREED: x. Disputed: y', 'Still disputed: y', '## Disputed\n- y', 'Disputed:', 'Disputed: \n', '**Disputed:**', 'Disputed:\n\nAgreed: x']) assert.equal(gate.disputesIn(text), null, text);
+  for (const none of ['none', 'None.', 'n/a', 'N/A', '(none)', '-', '\u2013', '`none`', '"none"', 'nothing', 'no']) {
+    for (const line of [`Disputed: ${none}`, `ok\n- Disputed: ${none}`, `* **Disputed:** ${none}`, `**Disputed: ${none}**`, `1. Disputed: ${none}`, `> __Disputed__: ${none}`]) assert.deepEqual(gate.disputesIn(line), [], line);
+  }
+  for (const real of ['none, except @risk on the lock', 'none (but the lock is open)', 'nothing with @map, a lot with @risk', 'no lock', '?', 'n/a for me; @risk wants a lock']) assert.deepEqual(gate.disputesIn(`Agreed.\n- **Disputed:** ${real}`), [real], real);
+  assert.deepEqual(gate.disputesIn('Disputed: none\nDisputed: a lock'), ['a lock'], 'any real one counts, whatever the order');
+  assert.deepEqual(gate.disputesIn('Disputed: a lock\nDisputed: none'), ['a lock']);
+  assert.deepEqual(gate.disputesIn('Disputed:\n- a lock, with @map'), ['a lock, with @map'], 'written under it as a list');
+});
+
+test('a sign-off without a Disputed line is refused with the exact form, and nothing is saved', async () => {
+  const s = await talked();
+  const count = s.posts().length;
+  for (const text of ['Agreed on the queue.', 'AGREED: queue. Disputed: the lock', 'Still disputed: the lock', '## Disputed\n- the lock']) {
+    await assert.rejects(s.post('map', 'coordinator', text, 'done'), /line of its own.*"Disputed: none".*"Disputed: </s, text);
+  }
+  assert.equal(s.posts().length, count);
+  await s.post('map', 'coordinator', 'Agreed.\n- **Disputed:** (none)', 'done');
+  assert.deepEqual((await s.call('swarm_council')).waitingFor, ['risk']);
+});
+
+test('"none, except ..." is a dispute, and its author is told at once how to say there is none', async () => {
+  const s = await talked();
+  const r = await s.post('map', 'coordinator', 'Disputed: none, except @risk on the lock', 'done');
+  assert.match(r.note, /disputed.*"Disputed: none"/i);
+  await s.report('risk');
+  assert.match((await s.call('swarm_propose')).failures.join('\n'), /@map.*none, except @risk on the lock/s);
+  assert.equal((await s.post('map', 'coordinator', 'Disputed: none', 'done')).note, undefined);
+  assert.equal((await s.call('swarm_propose')).ok, true, 'withdrawn by its author');
+});
+
+const SETTLED = `${STEPS}\n## What the Council settled\n- Disputed: a lock. @risk: yes. @map: no. Settled as yes, because posts were lost.\n`;
+
+test('an open dispute survives a new topic round until its author withdraws it', async () => {
+  const s = await talked();
+  await s.report('map');
+  await s.post('risk', 'coordinator', 'Disputed: a lock is needed, with @map', 'done');
+  s.sent.length = 0;
+  await s.call('swarm_council', { topic: 'offline too' });
+  assert.match(s.sent[0].text, /@risk.*a lock is needed, with @map/s, 'the opening shows what is still open');
+  await discuss(s, 'map', 'risk');
+  assert.equal((await s.call('swarm_propose')).ok, true, 'risk withdrew it');
+  await s.post('risk', 'coordinator', 'Disputed: a lock is needed, with @map', 'done');
+  await s.call('swarm_council', { topic: 'one more', without: ['risk'] });
+  assert.match((await s.call('swarm_propose')).failures.join('\n'), /@risk.*a lock is needed/s, 'leaving it out does not settle it');
+  fs.writeFileSync(s.planFile, SETTLED);
+  assert.equal((await s.call('swarm_propose')).ok, true, 'the plan settles it');
+});
+
+test('an open dispute survives without in a round of two, before and after a new round', async () => {
+  const s = await talked();
+  await s.post('risk', 'coordinator', 'Disputed: a lock is needed, with @map', 'done');
+  await s.call('swarm_council', { without: ['risk'] });
+  assert.match((await s.call('swarm_propose')).failures.join('\n'), /@risk.*a lock is needed/s);
+  await s.add('ux');
+  await s.report('ux');
+  await s.call('swarm_council');
+  await discuss(s, 'map', 'ux');
+  assert.match((await s.call('swarm_propose')).failures.join('\n'), /@risk.*a lock is needed/s, 'a round without risk does not hide it');
+  fs.writeFileSync(s.planFile, SETTLED);
+  assert.equal((await s.call('swarm_propose')).ok, true);
+});
+
+test('in the plan, "- Disputed: none" followed by other text is still none; "none, except ..." is not', () => {
+  const plan = (text) => checkPlanFile(`${STEPS}\n## What the Council settled\n${text}`, { council: {} });
+  assert.equal(plan('- Agreed: x\n- Disputed: none\n\nThe rest was easy.\n\n## Risks\n- y').ok, true);
+  assert.equal(plan('- Disputed: n/a\n').ok, true);
+  assert.match(plan('- Disputed: none, except the lock\n').failures.join('\n'), /both sides/);
+});
+
+test('one dropped in the middle of a round and switched is woken alone; the others keep what they said', async () => {
+  const s = await talked(['map', 'risk', 'ux']);
+  await s.report('map', 'risk');
+  await s.call('swarm_council', { without: ['ux'] });
+  await switchTo(s, 'ux', 't13');
+  assert.match((await s.call('swarm_propose')).failures.join('\n'), /@ux is back.*swarm_council/);
+  s.sent.length = 0;
+  assert.deepEqual((await s.call('swarm_council')).waitingFor, ['ux']);
+  assert.deepEqual(s.sent.map((x) => x.to), ['t13']);
+  s.sent.length = 0;
+  assert.deepEqual((await s.call('swarm_council')).waitingFor, ['ux']);
+  assert.deepEqual(s.sent, [], 'woken once, not every time');
+  await s.argue('ux', 'map');
+  await s.report('ux');
+  assert.equal((await s.call('swarm_propose')).ok, true, 'map and risk did not sign again');
+});
+
+test('the same in a round of two: only the one that is back wakes, and the other keeps its sign-off', async () => {
+  const s = await talked();
+  await s.report('map');
+  await s.call('swarm_council', { without: ['risk'] });
+  await switchTo(s, 'risk', 't12');
+  s.sent.length = 0;
+  assert.deepEqual((await s.call('swarm_council')).waitingFor, ['risk']);
+  assert.deepEqual(s.sent.map((x) => x.to), ['t12']);
+  await s.report('risk');
+  assert.equal((await s.call('swarm_propose')).ok, true);
+});
+
+test('one that had finished before it was dropped is not woken again; one that signed off alone is', async () => {
+  const s = await talked();
+  await s.report('map', 'risk');
+  await s.call('swarm_council', { without: ['risk'] });
+  await switchTo(s, 'risk', 't12');
+  s.sent.length = 0;
+  assert.deepEqual((await s.call('swarm_council')).waitingFor, []);
+  assert.deepEqual(s.sent, []);
+  assert.equal((await s.call('swarm_propose')).ok, true);
+
+  const t = setup();
+  await t.start(['map', 'risk']);
+  await t.report('map', 'risk');
+  await t.call('swarm_council');
+  await t.call('swarm_council', { without: ['risk'] });
+  await t.report('map'); // nobody to talk to, so it may
+  await switchTo(t, 'risk', 't12');
+  t.sent.length = 0;
+  assert.deepEqual((await t.call('swarm_council')).waitingFor.sort(), ['map', 'risk']);
+  assert.deepEqual(t.sent.map((x) => x.to).sort(), ['t11', 't12'], 'map believes it is finished, so it has to be told');
+});
+
+test('only the coordinator proposes or changes plan_file; a member cannot take its seat either', async () => {
+  const s = await talked();
+  const id = s.plan().id;
+  await s.report('map', 'risk');
+  const other = path.join(s.tmp, 'other.md');
+  fs.writeFileSync(other, GOOD);
+  const map = s.make('t11');
+  await assert.rejects(map.callTool('swarm_propose', { swarm_id: id }), /coordinator only/);
+  await assert.rejects(map.callTool('swarm_plan', { swarm_id: id, title: 'Q', plan_file: other }), /coordinator only/);
+  await assert.rejects(map.callTool('swarm_plan', { swarm_id: id, title: 'Q', coordinator_terminal: 't11' }), /coordinator only/);
+  assert.equal(s.plan().council.state, 'drafting');
+  assert.equal(s.plan().planFile, s.planFile);
+  await map.callTool('swarm_plan', { swarm_id: id, title: 'Q', tasks: { map: 'read' } });
+  assert.equal(s.plan().tasks.map, 'read', 'the rest of the plan is still open to it');
+  s.edit(() => {});
+  const nobody = setup(); // a quest that never recorded a coordinator terminal
+  await nobody.start(['map'], { coordinator_terminal: '' });
+  await assert.rejects(nobody.make('t11').callTool('swarm_propose', { swarm_id: nobody.plan().id }), /coordinator only/);
+});
+
+test('a new session that replaced the coordinator is told how to take the seat, proposes, and is the one the approval wakes', async () => {
+  const s = await talked();
+  const id = s.plan().id;
+  await s.report('map', 'risk');
+  s.live.delete('t1');
+  s.live.set('t50', { address: 't50', state: 'live', status: 'idle', labels: {} });
+  const next = s.make('t50');
+  for (const [tool, args] of [['swarm_propose', {}], ['swarm_council', {}], ['swarm_plan', { title: 'Q', plan_file: '/x.md' }]]) {
+    await assert.rejects(next.callTool(tool, { swarm_id: id, ...args }), /swarm_plan.*coordinator_terminal: "t50"/s, tool);
+  }
+  await assert.rejects(next.callTool('swarm_plan', { swarm_id: id, title: 'Q', coordinator_terminal: 't77' }), /coordinator/, 'it can only seat itself');
+  await next.callTool('swarm_plan', { swarm_id: id, title: 'Q', coordinator_terminal: 't50', plan_file: s.planFile });
+  assert.equal((await next.callTool('swarm_propose', { swarm_id: id })).ok, true);
+  s.sent.length = 0;
+  await s.srv.approve(id);
+  assert.deepEqual(s.sent.map((x) => x.to), ['t50']);
+  await assert.rejects(s.srv.callTool('swarm_report', { swarm_id: id, text: 'r' }), /coordinator only/, 'the old one has left the seat');
 });
 
 test('after the proposal a topic opens a new round, also while one that came back still owes its sign-off', async () => {

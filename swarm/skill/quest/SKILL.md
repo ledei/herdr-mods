@@ -46,21 +46,24 @@ The person writes loosely. Say the goal back in one line (post it, or put it in 
 2. With two or more researchers, call `swarm_council(swarm_id, topic="<those conflicts and open choices>")` and end your turn. It seats everyone at the Council with each other's findings. They dispute, confirm and answer each other by name, then sign off to you with kind `done`. `swarm_propose` refuses until each has done both.
    - **What counts as discussing.** Each researcher takes up at least one named finding of a teammate, in a post to that teammate: `#<number> "<words quoted from that post>"` (3 words or more), then its question, objection or addition in 8 words or more of its own. Example: `#8 "writes back a stale plan.json": does switch do the same? I read line 1804 and it looks identical.` "Looks good" does not count. A sign-off before that is refused, and the agent is told what is missing. The script checks the number, the quote and the length. Whether the point is any good is for you to judge.
    - Each may send 4 posts to teammates. This also holds before the round and for researchers that join later. Sign-offs do not count towards it.
+   - A sign-off needs a line of its own that starts with `Disputed:`: `Disputed: none`, or `Disputed: <what, with @name, and the view>`. Without it the sign-off is refused. "None, except ..." is a dispute.
    - A sign-off stays valid: posts that come later, also after `swarm_propose`, undo nothing.
+   - A dispute stays open, also through a new topic and when you leave its author out, until its author signs off with `Disputed: none` or your plan settles it.
    - Each sign-off wakes you. Call `swarm_council` again to see who is missing; it wakes nobody. End your turn while someone is. One that has stopped needs a post from you by name.
-   - Leave out a researcher that has stopped or is out of quota with `without: ["name"]`. Once `swarm_switch` has moved it to a working provider it has its seat back: call `swarm_council` again to wake it. The others keep what they said.
+   - Leave out a researcher that has stopped or is out of quota with `without: ["name"]`. Once `swarm_switch` has moved it to a working provider it has its seat back: call `swarm_council` again. It wakes only that one (and anyone who signed off while there was nobody to talk to). The others keep what they said.
    - Settle what is still disputed yourself, on the evidence. When they still disagree after their 4 posts each, the plan shows both sides and your choice (see **What the Council settled** in the template). A choice that is the person's goes under Open decisions.
    - If the talk opened something new, call `swarm_council` with a new `topic` for one more round, once this one is finished or the plan was proposed. During a round a topic is not sent, and the reply says so.
    - One researcher has nobody to discuss with: question its findings yourself on the board, then go on.
 3. Write the plan from what the Council agreed, not from one report. Fill in **What the Council settled**. Write it as a real `.md` file in the template below. Pass it to `swarm_plan` as `plan_file` (call `swarm_plan` again with the same swarm; the generated `plan.md` does not count). Also pass `tasks` (`{ "<worker>": "short step title" }`, under 60 characters) and `threads` (the outcomes the quest is for). Fix anything the reply lists under `warnings`.
 4. Call `swarm_propose(swarm_id)`. It runs the plan check. If it returns `ok: false`, read `failures`, fix the plan file, and propose again. Nothing changed on a failure.
-5. On `ok: true` the quest is at the Council, awaiting approval. **Stop. Wait.** Spawn no writer. Never run `swarm_approve` or `herdr-swarm approve`: only the person approves, in the Quest panel (**Approve and run** or **Approve plan** in the pill).
+5. On `ok: true` the quest is at the Council, awaiting approval. **Stop. Wait.** Spawn no writer. Never run `herdr-swarm approve`: only the person approves, in the Quest panel (**Approve and run** or **Approve plan** in the pill). It is refused in an agent's terminal.
 6. Relay `warnings` to the person only through the plan's open decisions (for example, more than 5 independent steps). The Council asks its one round of questions there.
 
 **Before approval, the person may answer or ask for changes** in the message box. Handle it like this:
 - If you can answer from what you know, edit the plan file and call `swarm_propose` again.
 - If it needs more reading, spawn researchers again (`workspace: "reviewer"`). That moves the quest back to `archive` and the Council to `drafting`. Read the findings, call `swarm_council` again (a new researcher has to join the discussion), update the plan, `swarm_propose` again, and wait again.
 - Repeat until the person approves. These are the only times the quest asks the person anything.
+- Only the coordinator's terminal can call `swarm_propose` or change `plan_file`. Did you replace the coordinator in a new session? Take its seat first: `swarm_plan` with the `swarm_id`, its `title` and `coordinator_terminal: "$HC_TERMINAL_ID"`. The approval then wakes you.
 - Any edit to the plan file after `swarm_propose` needs a new `swarm_propose`: Approve refuses a plan that changed since it was proposed and sends it back to drafting (you are woken to propose again). Changing `plan_file` in `swarm_plan` does the same. `approval: false` is refused on any quest that started gated, proposed or not.
 
 ### 4. Forge: run to the report without asking
@@ -140,7 +143,7 @@ Which steps run in parallel, which wait, and why.
 Rules the check enforces:
 - Every step has an owner, at least one `owns` path (comma separated) and a `done` line.
 - Two steps whose `owns` overlap (the same path, or one inside the other) need an `after` between them, directly or through other steps. `after` takes a step number (`Step 1`), an owner, or a step title.
-- After a Council, **What the Council settled** has a `Disputed:` line for every dispute, with both sides by `@name` and `Settled as <choice>, because <evidence>`, or `- Disputed: none`. "None" is refused while a sign-off still has something in its own `Disputed:` line. Without a Council (one researcher) the section is optional.
+- After a Council, **What the Council settled** has a `Disputed:` line for every dispute, with both sides by `@name` and `Settled as <choice>, because <evidence>`, or `- Disputed: none`. "None" is refused while a dispute is open, and so is "none, except ...". Without a Council (one researcher) the section is optional.
 - More than 5 steps with no `after` is a warning: the Council asks the person to confirm the order. At most 5 workers run at once.
 - Write headings as `### Step N: name`. Do not use other fields or reorder the lines inside a step.
 
@@ -161,8 +164,8 @@ Put long output in logs/<name>.log.
 After the reports the Council meets: you get the other researchers' findings. Take up at least one
 of them in a post to the teammate who found it: #<post number> "<words quoted from it>", then your
 question, objection or addition (8 words or more; "looks good" does not count). Answer what they
-ask you. Then sign off with one more kind done post that ends with "Disputed: <what, with @name,
-and your view>" or "Disputed: none".
+ask you. Then sign off with one more kind done post. It needs a line of its own that is exactly
+"Disputed: none", or "Disputed: <what, with @name, and your view>".
 ```
 
 ## Worker contract

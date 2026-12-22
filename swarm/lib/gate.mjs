@@ -37,13 +37,27 @@ export function namesFinding(post, posts, team) {
   }));
 }
 
-const disputeIn = (text) => /^[\s>*-]*disputed[\s*]*:[\s*]*(.+)$/im.exec(String(text ?? ''))?.[1] ?? '';
-const isNone = (text) => /^(none|nothing)\b|^no\W*$/i.test(text);
+/** How a sign-off says what is still open, in the words agents read. disputesIn checks it. */
+export const DISPUTED_RULE = 'a line of its own that starts with "Disputed:". Write "Disputed: none", or "Disputed: <what, with @name, and your view>"';
+
+const DISPUTED = /^[\s>*+_\u2022-]*(?:\d+[.)]\s*)?[*_]*disputed[ \t*_]*:[ \t*_]*(?:\r?\n\s*[>*-]\s+)?(\S.*)$/gim;
+const bare = (text) => text.replace(/^[\s*_`"'()[\]\u201c\u201d]+|[\s*_`"'()[\].!\u201c\u201d]+$/g, '');
+const isNone = (text) => /^(none|nothing|no|n\/?a|[-\u2013\u2014]+)$/i.test(bare(text));
+
+/**
+ * What a text says is still disputed: null without a "Disputed:" line, [] when every such line says none, else the rest
+ * of each line that does not. Only a bare "none" is none: "none, except the lock" is a dispute.
+ */
+export function disputesIn(text) {
+  const lines = [...String(text ?? '').matchAll(DISPUTED)].map((m) => m[1].trim()).filter((l) => /[^\s*_]/.test(l));
+  return lines.length ? lines.filter((l) => !isNone(l)) : null;
+}
 
 /**
  * The Council round: the read-only agents discuss their findings with each other before the plan is proposed.
- * `plan.council.round` is { seq, members, without, cites }: posts after `seq` belong to it, and `without` maps
- * each agent left out to the seq it was left out at. An agent is finished once it has taken up a teammate's finding
+ * `plan.council.round` is { seq, members, without, back, cites, first }: posts after `seq` belong to it, `without` maps
+ * each agent left out to the seq it was left out at, `back` names those swarm_switch gave their seat back, and `first`
+ * is the seq the first round opened at: a dispute stays open across rounds until its author's latest sign-off drops it. An agent is finished once it has taken up a teammate's finding
  * (see namesFinding) and then signed off with kind "done"; nothing posted later undoes that. Fewer than two seats need
  * no round. A round without `cites` was opened before that rule: any post to a teammate counts there.
  * An agent whose spawn brief is newer than either seq counts as new, even under a name used before.
@@ -60,6 +74,16 @@ export function councilRound(plan, members, posts) {
   const toTeam = (name) => by(name, round?.seq ?? 0).filter((p) => p.to?.some((t) => t !== name && round?.members.includes(t)));
   const signOffs = (name) => by(name, round.seq).filter((p) => p.kind === 'done');
   const met = seats.every((n) => inRound(n));
+  const silent = seats.filter((n) => inRound(n) && !toTeam(n).some((p) => !round.cites || namesFinding(p, posts, round.members)));
+  const unsigned = seats.filter((n) => inRound(n) && !signOffs(n).length);
+  const owes = (n) => silent.includes(n) || unsigned.includes(n);
+  const first = round?.first ?? (round?.cites ? round.seq : Infinity);
+  const disputes = {};
+  for (const p of posts) {
+    const open = p.seq > first && p.kind === 'done' && p.from !== 'coordinator' ? disputesIn(p.text) : null;
+    if (open?.length) disputes[p.from] = open;
+    else if (open) delete disputes[p.from];
+  }
   return {
     live,
     seats,
@@ -67,13 +91,13 @@ export function councilRound(plan, members, posts) {
     met,
     // Nobody was spawned since the round opened, so it can go on.
     current: Boolean(round) && seats.every((n) => joined(n) <= round.seq),
-    // Left out when it opened and back since: they can join it as it is.
-    returning: round ? seats.filter((n) => !inRound(n) && joined(n) <= round.seq) : [],
+    // Left out and back since: they can join it as it is. One that had finished before it was left out owes nothing.
+    returning: round ? seats.filter((n) => (inRound(n) ? round.back?.includes(n) && owes(n) : joined(n) <= round.seq)) : [],
     unreported: seats.filter((n) => !by(n, joined(n)).some((p) => p.kind !== 'blocked')),
-    silent: seats.filter((n) => inRound(n) && !toTeam(n).some((p) => !round.cites || namesFinding(p, posts, round.members))),
-    unsigned: seats.filter((n) => inRound(n) && !signOffs(n).length),
-    // Whose last word on it, in a sign-off, is that something is still disputed.
-    disputing: (round?.members ?? []).filter((n) => { const last = signOffs(n).map((p) => disputeIn(p.text)).findLast(Boolean); return last && !isNone(last); }),
+    silent,
+    unsigned,
+    // What is still open, by who said so in their latest sign-off: { name: [dispute] }.
+    disputes,
     sentToTeam: (name) => by(name, Math.max(round?.seq ?? 0, joined(name))).filter((p) => p.to?.some((t) => t !== name && members?.[t])).length,
   };
 }
@@ -150,7 +174,7 @@ export function normPath(p, { cwd = null, platform = process.platform, home = os
   return s;
 }
 
-/** The plan's "What the Council settled" section as one text per Agreed or Disputed point; null without the section. */
+/** The plan's "What the Council settled" section as one text (its lines) per Agreed or Disputed point; null without the section. */
 function councilPoints(text) {
   let points = null;
   let level = 0;
@@ -164,33 +188,35 @@ function councilPoints(text) {
     if (heading && heading[1].length <= level) level = 0;
     if (!level) continue;
     if (/^[\s>*-]*(agreed|disputed)[\s*]*:/i.test(line)) points.push(line);
-    else if (points.length) points[points.length - 1] += ` ${line}`;
+    else if (points.length) points[points.length - 1] += `\n${line}`;
   }
   return points;
 }
 
-function councilSectionFailures(text, { disputing = [] }) {
+function councilSectionFailures(text, { disputes = {} }) {
   const points = councilPoints(text);
   const shape = '"- Disputed: <question>. @name: <view>. @name: <view>. Settled as <choice>, because <evidence>."';
   if (!points) return [`the plan has no "## What the Council settled" section: list what was agreed, and every dispute as ${shape}, or "- Disputed: none"`];
-  const disputes = points.map(disputeIn).filter(Boolean);
-  if (!disputes.length) return [`"What the Council settled" has no Disputed line: write ${shape}, or "- Disputed: none"`];
-  const real = disputes.filter((d) => !isNone(d));
+  const disputed = points.filter((p) => /^[\s>*-]*disputed/i.test(p));
+  if (!disputed.length) return [`"What the Council settled" has no Disputed line: write ${shape}, or "- Disputed: none"`];
+  const real = disputed.filter((p) => disputesIn(p)?.length !== 0);
   const failures = [];
   for (const d of real) {
-    const label = `the dispute "${d.trim().slice(0, 60)}"`;
-    if (new Set(d.match(/@[a-z0-9][\w-]*/gi)).size < 2) failures.push(`${label} does not show both sides: name who holds each view (@name: <view>)`);
+    const label = `the dispute "${(disputesIn(d)?.[0] ?? d).slice(0, 60)}"`;
+    if (new Set(d.match(/@[a-z0-9][\w-]*/gi)).size < 2) failures.push(`${label} does not show both sides: name who holds each view (@name: <view>), or write exactly "- Disputed: none" when nothing is`);
     if (!/\bsettled as\b.+\bbecause\b/is.test(d)) failures.push(`${label} does not say what you chose: end it with "Settled as <choice>, because <evidence>"`);
   }
-  const missing = disputing.filter((n) => !real.some((d) => new RegExp(`@${n}(?![\\w-])`, 'i').test(d)));
-  if (missing.length) failures.push(`${missing.map((n) => `@${n}`).join(', ')} signed off with something still disputed, which the plan does not show: write ${shape}`);
+  for (const [name, open] of Object.entries(disputes)) {
+    if (real.some((d) => new RegExp(`@${name}(?![\\w-])`, 'i').test(d))) continue;
+    failures.push(`@${name} signed off with this still disputed, and the plan does not show it: "${open.join('"; "')}". Write ${shape} It is open until @${name} signs off with "Disputed: none" or the plan settles it.`);
+  }
   return failures;
 }
 
 const overlaps = (a, b) => a === b || !a || !b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 
 // Returns { ok, failures, warnings }. Failures block the proposal; warnings are for the Council to raise.
-// opts.cwd and opts.platform steer path normalisation (see normPath). opts.council is { disputing } after a Council
+// opts.cwd and opts.platform steer path normalisation (see normPath). opts.council is { disputes } after a Council
 // round: the plan then has to show what was settled.
 export function checkPlanFile(text, opts = {}) {
   const failures = opts.council ? councilSectionFailures(text, opts.council) : [];
