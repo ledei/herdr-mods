@@ -221,6 +221,20 @@ test('a damaged file of one quest stops nothing in the others; that quest is nam
   }
 });
 
+test('an empty or damaged watchdog.json stops no tool', async () => {
+  const s = await setup().approve();
+  await s.add('read', { workspace: 'reviewer' });
+  const file = path.join(s.appHome, 'data', 'herdr-swarm', s.id, 'watchdog.json');
+  for (const text of ['', '{"re', 'null', '"text"', '7']) {
+    fs.writeFileSync(file, text);
+    const srv = s.make('t1'); // a process that has not looked at this quest yet
+    const post = await srv.callTool('swarm_post', { swarm_id: s.id, from: 'coordinator', to: ['read'], text: `after ${JSON.stringify(text)}` });
+    assert.ok(post.seq, text);
+    await srv.callTool('swarm_read', { swarm_id: s.id });
+    await srv.runWatchdogTick();
+  }
+});
+
 // ---- One gate for every start, with several real processes ----
 
 const addCli = (s, name, args = {}) => s.cli(['call', 'swarm_add', JSON.stringify({ swarm_id: s.id, name, brief: 'b', task: 't', workspace: 'split', step: '1', ...args })], { HC_TERMINAL_ID: 't1' });

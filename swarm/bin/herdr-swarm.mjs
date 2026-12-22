@@ -558,7 +558,13 @@ export function createServer({
   // The alerted keys survive an MCP restart: <swarm>/watchdog.json.
   const alertedFile = (swarmId) => path.join(swarmDir(appHome, swarmId), 'watchdog.json');
   function saveAlerted(swarmId, meta) {
-    try { fs.writeFileSync(alertedFile(swarmId), JSON.stringify(Object.fromEntries(meta.rateLimitAlerted))); } catch {}
+    try { writeAtomic(alertedFile(swarmId), JSON.stringify(Object.fromEntries(meta.rateLimitAlerted))); } catch {}
+  }
+  // It only keeps an alert from being said twice, so a damaged one counts as empty and stops nothing.
+  function readAlerted(swarmId) {
+    let saved = null;
+    try { saved = readJson(alertedFile(swarmId), null); } catch {}
+    return new Map(saved && typeof saved === 'object' ? Object.entries(saved) : []);
   }
 
   /**
@@ -629,8 +635,7 @@ export function createServer({
 
   function touchWatchdog(swarmId) {
     if (!watchedSwarms.has(swarmId)) {
-      const saved = readJson(alertedFile(swarmId), {});
-      watchedSwarms.set(swarmId, { lastAlertSeq: 0, rateLimitAlerted: new Map(Object.entries(saved ?? {})) });
+      watchedSwarms.set(swarmId, { lastAlertSeq: 0, rateLimitAlerted: readAlerted(swarmId) });
     }
     if (watchdogTimer || watchdogMs <= 0) return;
     watchdogTimer = setInterval(() => {
@@ -679,7 +684,7 @@ export function createServer({
       if (plan?.sideQuests && leadHere(swarmId) !== boss) {
         // Another coordinator's process steps in when nobody has looked for a while, whatever the reason.
         if (opts.rateLimitOnly || !leadHere(swarmId) || !takesWatch(swarmId, { late: true })) continue;
-        meta.rateLimitAlerted = new Map(Object.entries(readJson(alertedFile(swarmId), {}) ?? {})); // the other one said these already
+        meta.rateLimitAlerted = readAlerted(swarmId); // the other one said these already
       } else if (plan?.sideQuests && !opts.rateLimitOnly) takesWatch(swarmId);
       await rebindMembers(swarmId, membersData, terminals);
       const activeEntries = Object.entries(membersData.members ?? {}).filter(([, m]) => m && m.status !== 'killed');
