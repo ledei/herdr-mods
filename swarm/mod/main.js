@@ -7,12 +7,14 @@ import { pickerModel, withExistingSnapshots } from "./designs-view.js";
 import { h_flex, v_flex, InputState, Input, ScrollHandle, Popover, TextView } from "gpui-base";
 import {
   agents, appHome, checking, closeOverlay, exec, focused, home, nextCommand,
-  notify, openOverlay, readTextFile, run, setShared, shared, spaces, terminals, theme, watchFolder, window, writeTextFile,
+  notify, openOverlay, readTextFile, run, setShared, settings, shared, spaces, terminals, theme, watchFolder, window, writeTextFile,
 } from "herdr";
 import {
   STAGE_W, STAGE_H, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, nextQuestMap, providerMeta, questSummary, wrapUpHidden, wrapUpLines, wrapUpSeen,
 } from "./view-state.js";
-import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, roomOf, roomData, cardTitle, ownerOf, tileXY, summonAt, wakesAt, SUMMON_SEC, TILE, HEAD_PT, BAR_PT } from "./hall.js";
+import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, roomOf, roomData, ownerOf, tileXY, summonAt, wakesAt, SUMMON_SEC, TILE, BAR_PT } from "./hall.js";
+import { boxAt, frontOf, signOf } from "./house.js";
+import { houseEls, summonEls, placed } from "./house-view.js";
 import { stepActors, poseOf, spritePath, sleepPath, spriteRect, startErrand, sayAtDesk, errandBlocked, lookAtViewer, isSeated, CHAR_ZY_OFFSET } from "./motion.js";
 import {
   hideChat, showChat, isHidden, unreadCount, scrollMark, restoreIndex, previewOf, mentionQuery, mentionOptions, withoutMention,
@@ -240,12 +242,12 @@ export default class SwarmStudio extends View {
       this.hallRooms = assignRooms(st.allNodes, this.hallMemo, { boardEmpty: !this.snapshot?.selected?.posts?.length, stage: st.readOnly ? null : this.snapshot?.selected?.plan?.stage || null, awaitingApproval: st.awaitingApproval });
     }
     this.logHallRooms(swarmId);
-    // Chat folded away: the Hall takes the space (the stage may use about 70% of the panel instead of 42%).
+    // Chat folded away: the Hall shows more of the house (about 70% of the panel instead of 42%); no room moves.
     const folded = this.chatFolded(swarmId);
     const key = `${this.hallMemo.built.join(",")}|${Math.round(this.widthPt)}|${Math.round(this.heightPt || 0)}|${folded ? 1 : 0}`;
     if (key !== this.hallFitKey) {
       this.hallFitKey = key;
-      this.hallFit = fitStage(this.hallMemo.built, this.widthPt, folded && this.heightPt ? this.heightPt * (0.7 / 0.42) : this.heightPt);
+      this.hallFit = fitStage(this.hallMemo.built, this.widthPt, this.heightPt, { folded });
     }
     return { ...this.hallRooms, ...this.hallFit };
   }
@@ -1053,9 +1055,8 @@ export default class SwarmStudio extends View {
   }
 
   /**
-   * The guild hall bento in the old office slot: a bar (Plan, + Spawn, +N more) over room cards packed in build
-   * order, joined by streets. Cards draw base, furniture and agents depth-sorted by zY (Pixel Agents), then light.
-   * Agents on a street, bubbles and name tags are drawn at hall level so a card never clips them.
+   * The guild house (approved board GuildHouse) under a bar (Plan, + Spawn, +N more): the still house first, then the
+   * people, back to front, then their names and what they say.
    */
   renderStudioStage(st, p) {
     const hall = this.hallState(st);
@@ -1065,11 +1066,8 @@ export default class SwarmStudio extends View {
     const stageW = px(L.width);
     const byName = new Map(st.allNodes.map((n) => [n.name, n]));
     const focusedName = st.focused?.name;
-    const perCard = new Map();
-    for (const [name, pl] of hall.placements) perCard.set(pl.card, [...(perCard.get(pl.card) || []), name]);
-
-    // Where each placed agent is drawn: on a street (hall art px) or in a card (card art px: the room's tile grid
-    // starts at its ox, oy; a settled agent takes its slot's nudge; a sleeper lies in the bed).
+    // Where each placed agent is drawn, in hall art px: in a hallway, or on its tile (a settled agent takes its slot's
+    // nudge; a sleeper lies in the bed).
     const who = [];
     for (const [name, pl] of hall.placements) {
       const n = byName.get(name);
@@ -1077,7 +1075,7 @@ export default class SwarmStudio extends View {
       const a = this.actors.get(name) || null;
       if (a?.street) {
         if (!a.street.d && !a.sx && !a.sy) continue; // not on its route yet
-        who.push({ n, a, pl, street: true, hx: a.sx, hy: a.sy, seated: false, pose: poseOf(a) });
+        who.push({ n, a, pl, hx: a.sx, hy: a.sy, z: a.sy, seated: false, pose: poseOf(a) });
         continue;
       }
       const card = a?.card || pl.card;
@@ -1090,166 +1088,63 @@ export default class SwarmStudio extends View {
       let lx = t.x + (settled ? pl.nx || 0 : 0), ly = t.y + (settled ? pl.ny || 0 : 0);
       if (pose.sleep && d.life.sleep) { lx = d.life.sleep[0] + 16; ly = d.life.sleep[1] + 16; }
       const seated = !pose.sleep && (a ? isSeated(a) : pl.mode !== "stand");
-      who.push({ n, a, pl, card, lx, ly, hx: c.x + lx, hy: c.y + c.head + ly, seated, pose });
+      const oy = c.y + c.head;
+      who.push({ n, a, pl, card, c, lx, ly, hx: c.x + lx, hy: oy + ly, z: oy + (pose.sleep ? 1 : ly + TILE / 2 + CHAR_ZY_OFFSET), seated, pose });
     }
 
     const reduced = this.reduceMotion;
     const clock = this.hallClock;
-    const summonAge = this.summon ? clock - this.summon.at : Infinity;
-    const sprite = (w, left, top) => div().id(`spr-${w.n.name}`).absolute().left(left).top(top).w(px(16)).h(px(32))
-      .when(w.n.status === "done", (e) => e.opacity(0.72))
-      // Idle at the Keep desk: a 1 px breath every 4 s (ForgeRooms idle); still with reduced motion.
-      .when(!reduced && w.n.isCoordinator && w.a?.state === "sit", (e) => e.loop("top", { from: top, to: top - Math.max(1, px(1)), period: 4000 }))
-      .child(image(spritePath(w.pl.char, w.pose.dir, w.pose.frame)).w(px(16)).h(px(32)));
-    // A lamp's warm glow: flickers (HallSim), steady with reduced motion.
-    const glowEl = (id, [x, y, w, h, color]) => div().id(id).absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).rounded_full()
-      .bg(hexAlpha(color, 0.22)).opacity(0.9)
-      .when(!reduced, (e) => e.loop("opacity", { from: 0.7, to: 1, period: 1700 + (id.length % 5) * 230 }));
-
-    const cardEls = Object.entries(L.cards).map(([id, c]) => {
-      const room = roomOf(id);
-      const d = roomData(id);
-      const life = d.life || {};
-      const artW = px(d.w), artH = px(d.h);
-      const here = (perCard.get(id) || []).map((nm) => hall.placements.get(nm));
-      const layers = d.furn.map(([file, x, y, w, h, z]) => ({
-        z, el: image(`mods/swarm/assets/hall/${room}/${file}`).absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)),
-      }));
-      for (const w of who) {
-        if (w.street || w.card !== id) continue;
-        if (w.pose.sleep && life.sleep) {
-          // Asleep: the sprite on its side under the duvet (the front layer), breathing 1 px, z's drifting up.
-          const top = px(life.sleep[1]);
-          layers.push({ z: 1, el: div().id(`spr-${w.n.name}`).absolute().left(px(life.sleep[0])).top(top).w(px(32)).h(px(16))
-            .when(!reduced, (e) => e.loop("top", { from: top, to: top - Math.max(1, px(1)), period: 3000 }))
-            .child(image(sleepPath(w.pl.char)).w(px(32)).h(px(16))) });
-          continue;
-        }
-        const r = spriteRect(w.lx, w.ly, w.seated);
-        const z = w.ly + TILE / 2 + CHAR_ZY_OFFSET;
-        if (w.pl.ring) {
-          layers.push({ z: z - 0.01, el: div().absolute().left(px(w.lx - 7)).top(px(r.y + r.h - 3)).w(px(14)).h(px(5)).rounded_full()
-            .bg(hexAlpha("#f5b86a", 0.3)).border_1().border_color("#f5b86a") });
-        }
-        layers.push({ z, el: sprite(w, px(r.x), px(r.y)) });
-      }
-      layers.sort((a, b) => a.z - b.z);
-
-      // Room life (HallSim), drawn over the art. The monitor scrolls code in the provider's colour while its owner
-      // types; the Keep's monitor shows your message while you write, else standby with a slow pulse.
-      const fx = [];
-      const owner = here.find((x) => x.slot === "keep-1" || x.slot === "desk-1");
-      const ownerNode = owner && [...hall.placements.entries()].find(([, v]) => v === owner)?.[0];
-      const ownerActor = ownerNode && this.actors.get(ownerNode);
-      if (life.screen) {
-        const [sx, sy, sw, sh, bg] = life.screen;
-        const typing = ownerActor?.state === "type" && ownerActor.card === id;
-        const col = byName.get(ownerNode)?.providerMeta?.color || "#d9c08a";
-        const screen = div().id(`screen-${id}`).absolute().left(px(sx)).top(px(sy)).w(px(sw)).h(px(sh)).overflow_hidden().bg(bg);
-        if (id === "keep" && this.writing) {
-          // Write: your words as tiny bubbles on the Guildmaster's monitor, typing in two frames.
-          const on = reduced || Math.floor(clock / 0.4) % 2 === 0;
-          fx.push(screen.child(div().absolute().left(px(3)).top(px(2)).w(px(20)).h(px(4)).rounded(px(2)).bg("#f3e6c8"))
-            .child(div().absolute().left(px(26)).top(px(2)).w(px(on ? 14 : 9)).h(px(4)).rounded(px(2)).bg(hexAlpha("#f3e6c8", 0.6))));
-        } else if (typing) {
-          // A column of code lines that a native loop scrolls up and back (no repaints); still with reduced motion.
-          const W = [16, 6, 20, 10, 6, 14, 22, 8, 18, 12, 6, 16], X = [3, 1, 6, 3, 9, 1, 6, 3, 1, 9, 3, 6];
-          const lines = W.map((w, j) => div().absolute().left(px(X[j])).top(px(j * 3 + 1)).w(px(w)).h(px(2))
-            .bg(j % 4 === 0 ? col : j % 3 === 0 ? "#8fbf6a" : "#d9c08a"));
-          const top0 = 0, top1 = -px(36 - sh);
-          fx.push(screen.child(div().id(`code-${id}`).absolute().left(0).top(top0).w(px(sw)).h(px(36)).children(lines)
-            .when(!reduced, (e) => e.loop("top", { from: top0, to: top1, period: 8000 + (id.length % 4) * 700, easing: "linear" }))));
-        } else {
-          // Idle: standby with a soft amber dot and a slow pulse.
-          fx.push(screen.child(div().id(`standby-${id}`).absolute().left(px(sw / 2 - 1)).top(px(sh / 2 - 1)).w(px(2)).h(px(2)).rounded_full().bg("#f5b86a")
-            .when(!reduced, (e) => e.loop("opacity", { from: 0.35, to: 1, period: 3000 }))));
-        }
-      }
-      if (life.glow) fx.push(glowEl(`glow-${id}`, life.glow));
-      for (const [i, [x, y]] of (life.candles || []).entries()) fx.push(glowEl(`candle-${id}-${i}`, [x - 6, y - 6, 12, 12, "#ffcf70"]));
-      for (const [i, [x, y]] of (life.lamps || []).entries()) fx.push(glowEl(`lamp-${id}-${i}`, [x - 9, y - 7, 18, 14, "#ffe6a8"]));
-      for (const [i, [x, y, w, h]] of (life.mist || []).entries()) {
-        // Mist drifting slowly across the leaded windows (LoungeCouncil, 12 s).
-        const left = px(x + 2);
-        fx.push(div().id(`mist-${id}-${i}`).absolute().left(left).top(px(y + h / 2)).w(px(w - 8)).h(px(6)).rounded_full()
-          .bg(hexAlpha("#c8d8e8", 0.16)).when(!reduced, (e) => e.loop("left", { from: left, to: left + px(4), period: 12000 })));
-      }
-      if (life.scan) {
-        // The Warden lab's scan bar sweeps across the wall (HallSim: 20 px wide, x 20 to 104, ease in-out).
-        const [x, y, w, h, range] = life.scan;
-        fx.push(div().id(`scan-${id}`).absolute().left(px(x)).top(px(y)).w(px(w)).h(Math.max(1, px(h))).bg(hexAlpha("#7ff6ff", 0.6))
-          .when(!reduced, (e) => e.loop("left", { from: px(x), to: px(x + range), period: 3000 })));
-      }
-      const sleeper = who.find((w) => w.card === id && w.pose.sleep);
-      if (life.zz && sleeper) {
-        // Z's drift up and fade over the sleeper (native loops); with reduced motion they stay put.
-        const top = px(life.zz[1] - 12);
-        // One loop per element: the outer div drifts, the inner one fades.
-        fx.push(div().id(`zz-${id}`).absolute().left(px(life.zz[0])).top(top)
-          .when(!reduced, (e) => e.loop("top", { from: top, to: top - px(6), period: 2400 }))
-          .child(div().id(`zz-fade-${id}`).opacity(0.85).when(!reduced, (e) => e.loop("opacity", { from: 0.9, to: 0.15, period: 2400 }))
-            .text_size(Math.max(7, px(8))).font_bold().text_color("#cfd8ff").child("z z")));
-      }
-      const summon = id === "keep" && this.summon ? summonAt(summonAge, { reduced }) : null;
-      if (summon) {
-        // Summon, once per spawn (ForgeRooms): the monitor bar fills, a glow and a gold ring open around the chair,
-        // sparks rise, a messenger spark leaves by the door toward the Forge, and the card names the new worker.
-        const [cx0, cy0] = life.ring;
-        if (life.screen) {
-          const [sx, sy, sw, sh] = life.screen;
-          fx.push(div().absolute().left(px(sx + 2)).top(px(sy + sh - 3)).w(px((sw - 4) * summon.bar)).h(Math.max(1, px(2))).bg("#ffd98a"));
-        }
-        if (summon.glow) fx.push(div().absolute().left(px(cx0 - 28)).top(px(cy0 - 22)).w(px(56)).h(px(44)).rounded_full().bg(hexAlpha("#ffd98a", 0.25 * summon.glow)));
-        if (summon.ring) {
-          const r = 30 * summon.ring.scale;
-          fx.push(div().absolute().left(px(cx0 - r)).top(px(cy0 - r)).w(px(2 * r)).h(px(2 * r)).rounded_full()
-            .border_2().border_color("#ffd98a").opacity(summon.ring.opacity));
-        }
-        for (const k of summon.sparks) {
-          const x = cx0 - 12 + k.i * 8, y = cy0 - 8 - 26 * k.rise;
-          fx.push(div().absolute().left(px(x)).top(px(y)).w(px(2)).h(px(2)).bg("#fff1c2").opacity(k.opacity));
-        }
-        if (summon.messenger !== null) {
-          const x = cx0 + (d.doorX - cx0) * summon.messenger, y = cy0 + (d.h - 6 - cy0) * summon.messenger;
-          fx.push(div().absolute().left(px(x - 2)).top(px(y - 2)).w(px(4)).h(px(4)).rounded_full().bg("#ffd98a"));
-        }
-        fx.push(h_flex().absolute().left(0).top(px(4)).w(artW).justify_center().opacity(summon.card)
-          .child(div().px(6).py(1).rounded(4).bg("#0d1018dd").border_1().border_color(hexAlpha("#ffd98a", 0.6))
-            .text_size(9.5).font_semibold().text_color("#ffd98a").child(`${this.summon.name} summoned`)));
-      }
-      // The door mat where the room meets the street.
-      fx.push(div().absolute().left(px(d.doorX - 8)).top(px(d.h - 3)).w(px(16)).h(px(3)).bg("#6b4a2e"));
-
-      const [title, ownerName] = cardTitle(id);
-      const ownerMeta = ownerOf(id) ? byName.get(ownerOf(id))?.providerMeta : null;
-      const wakes = room === "cottage" && here.some((x) => x.mode === "sleep") ? wakesAt(byName.get(ownerName)?.rateLimit) : null;
-      const whoText = ownerName ? (wakes ? `${ownerName} · wakes ${wakes}` : ownerName) : here.length ? String(here.length) : "";
-      const head = h_flex().w_full().h(HEAD_PT).flex_none().px(6).gap(5).items_center().overflow_hidden()
-        .bg("#0e111a").border_b(1).border_color("#232a3a").text_size(10.5)
-        .child(div().flex_none().font_semibold().text_color("#e6e8ee").child(title))
-        .when(Boolean(ownerMeta), (el) => el.child(div().flex_none().w(6).h(6).rounded_full().bg(ownerMeta.color)))
-        .child(div().min_w(0).flex_1().truncate().text_color("#9aa5bd").child(whoText))
-        .when(hall.needs.has(id), (el) => el.child(div().flex_none().px(6).rounded_full().bg(hexAlpha("#f5b86a", 0.14))
-          .border_1().border_color(hexAlpha("#f5b86a", 0.55)).text_size(9.5).font_semibold().text_color("#f5b86a").child(id === "council" && hall.planReady ? "plan ready, needs you" : "needs you")));
-      // Magic Bento card: rounded 12, dark fill, an inset rim and a soft shadow; it slides when the hall re-packs.
-      return div().id(`hall-card-${id}`).absolute().left(px(c.x)).top(px(c.y)).w(artW).h(HEAD_PT + artH)
-        .when(!reduced, (e) => e.transition("left", { duration: 350, easing: "ease-out" }).transition("top", { duration: 350, easing: "ease-out" }))
-        .overflow_hidden().rounded(12).bg("#16141b").border_1().border_color(hexAlpha("#ffffff", 0.07)).shadow_lg()
-        .child(head)
-        .child(div().relative().w(artW).h(artH).overflow_hidden()
-          .child(image(`mods/swarm/assets/hall/${room}/base.png`).absolute().left(0).top(0).w(artW).h(artH))
-          .children(layers.map((l) => l.el))
-          .children(fx));
-    });
-
-    // Streets: the whole hall floor is cobble (8 px grid), the cards sit on it; the gate at the top right.
-    const tile = px(256);
-    const streetEls = [];
-    for (let y = 0; y < L.height; y += 256) for (let x = 0; x < L.width; x += 256) {
-      streetEls.push(image("mods/swarm/assets/street.png").absolute().left(px(x)).top(px(y)).w(tile).h(tile));
+    // The still house, with what follows from who is where: lights, screens and signs.
+    const rooms = {};
+    for (const id of Object.keys(L.cards)) {
+      const here = who.filter((w) => w.card === id), owner = byName.get(id === "keep" ? "coordinator" : ownerOf(id));
+      const home = here.find((w) => w.n === owner);
+      rooms[id] = {
+        lit: here.length > 0,
+        code: home?.a?.state === "type" ? owner.providerMeta.color : null,
+        stopped: null,
+        dot: ownerOf(id) ? owner?.providerMeta.color : null,
+        sign: signOf(id, {
+          widthPt: px(L.cards[id].w), here: here.length, ownerHome: Boolean(home), asleep: Boolean(home?.pose.sleep),
+          done: owner?.status === "done", wakes: home?.pose.sleep ? wakesAt(owner.rateLimit) : null,
+          need: hall.needs.has(id) ? (id === "council" && hall.planReady ? "plan ready, needs you" : "needs you") : null,
+        }),
+      };
     }
-    streetEls.push(div().id("hall-gate").absolute().left(px(L.gateX - 10)).top(0).w(px(20)).h(Math.max(2, px(4))).bg("#6b4a2e").border_1().border_color("#2a1a0e"));
-    const walkerEls = who.filter((w) => w.street).map((w) => { const r = spriteRect(w.hx, w.hy, false); return sprite(w, px(r.x), px(r.y)); });
+    const house = houseEls(L, { rooms, writing: this.writing, reduced });
+
+    // People, back to front, each with the furniture that stands in front of them.
+    const at = (x, y, w, h) => boxAt(s, x, y, w, h);
+    const peopleEls = [];
+    for (const w of [...who].sort((x, y) => x.z - y.z)) {
+      const r = w.pose.sleep ? { x: w.hx - 16, y: w.hy - 16, w: 32, h: 16 } : spriteRect(w.hx, w.hy, w.seated);
+      const b = at(r.x, r.y, r.w, r.h);
+      if (w.pl.ring && w.card) {
+        peopleEls.push(placed(div(), at(w.hx - 7, r.y + r.h - 3, 14, 5)).rounded_full().bg(hexAlpha("#f5b86a", 0.3)).border_1().border_color("#f5b86a"));
+      }
+      const breath = w.pose.sleep ? 3000 : w.n.isCoordinator && w.a?.state === "sit" ? 4000 : 0; // 1 px up and down
+      peopleEls.push(placed(div().id(`spr-${w.n.name}`), b)
+        .when(!reduced && breath > 0, (e) => e.loop("top", { from: b.top, to: b.top - Math.max(1, px(1)), period: breath }))
+        .child(image(w.pose.sleep ? sleepPath(w.pl.char) : spritePath(w.pl.char, w.pose.dir, w.pose.frame)).w(b.width).h(b.height)));
+      if (!w.card) continue;
+      const ox = w.c.x, oy = w.c.y + w.c.head, room = roomOf(w.card);
+      for (const [file, x, y, fw, fh] of frontOf(room, w.z - oy, { x: r.x - ox, y: r.y - oy, w: r.w, h: r.h })) {
+        const f = at(ox + x, oy + y, fw, fh);
+        peopleEls.push(placed(div(), b).overflow_hidden().child(placed(image(`mods/swarm/assets/hall/${room}/${file}`), { ...f, left: f.left - b.left, top: f.top - b.top })));
+      }
+    }
+    for (const w of who) {
+      const zz = w.pose.sleep && roomData(w.card).life.zz;
+      if (!zz) continue;
+      // Z's drift up and fade over the sleeper (native loops, one per element); with reduced motion they stay put.
+      const top = px(w.c.y + w.c.head + zz[1] - 12);
+      peopleEls.push(div().id(`zz-${w.card}`).absolute().left(px(w.c.x + zz[0])).top(top)
+        .when(!reduced, (e) => e.loop("top", { from: top, to: top - px(6), period: 2400 }))
+        .child(div().id(`zz-fade-${w.card}`).opacity(0.85).when(!reduced, (e) => e.loop("opacity", { from: 0.9, to: 0.15, period: 2400 }))
+          .text_size(Math.max(7, px(8))).font_bold().text_color("#cfd8ff").child("z z")));
+    }
+    const summon = this.summon ? summonAt(clock - this.summon.at, { reduced }) : null;
+    if (summon) peopleEls.push(...summonEls(L.cards.keep, s, summon, this.summon.name));
 
     // Bubble above, name tag under the feet, both decoration only; the sprite box is the click target, so two
     // neighbours never share one. Where agents sit closer than 64 pt the tag is a short name and the bubble shows
@@ -1333,10 +1228,9 @@ export default class SwarmStudio extends View {
       .when(!st.readOnly, (el) => el.child(barPill("hall-spawn", "+ Spawn", openSpawn)))
       .child(div().flex_none().w(150).child(this.renderPlanPopover(st, p, st.progress)));
 
-    const hallEl = div().id("studio-stage").relative().w(stageW).h(hall.hallH).flex_none().overflow_hidden().bg("#37312c")
-      .children(streetEls)
-      .children(cardEls)
-      .children(walkerEls)
+    const hallEl = div().id("studio-stage").relative().w(stageW).h(hall.hallH).flex_none().overflow_hidden().bg("#1c120b")
+      .children(house)
+      .children(peopleEls)
       .children(labelEls)
       .children(clickEls);
     const view = L.scroll
@@ -1901,7 +1795,9 @@ export default class SwarmStudio extends View {
     const composer = !st.empty ? this.renderComposer(st, p) : null;
 
     return v_flex().id("swarm-studio").size_full().min_h(0).bg(p.bg).text_color(p.fg)
-      .on_size_change((sz, cx) => {
+      .on_size_change((size, cx) => {
+        // Herdr reports window pixels; everything here is drawn in points, which the zoom scales.
+        const zoom = settings()?.zoom || 1, sz = { width: size.width / zoom, height: size.height / zoom };
         if (Math.abs(sz.width - this.widthPt) > 2 || Math.abs(sz.height - (this.heightPt || 0)) > 2) {
           this.widthPt = sz.width;
           this.heightPt = sz.height;

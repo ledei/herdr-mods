@@ -206,7 +206,8 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
         };
         if (prop === "when") return (cond, fn) => (cond ? fn(proxy) : proxy);
         if (prop === "on_click") return (fn) => { target.handlers.click = fn; return proxy; };
-        if (prop === "hover" || prop === "on_size_change") return () => proxy;
+        if (prop === "on_size_change") return (fn) => { target.handlers.size = fn; return proxy; };
+        if (prop === "hover") return () => proxy;
         return () => proxy;
       },
     });
@@ -263,6 +264,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     export const spaces = () => [{ id: "s1", active: true, folder: "/tmp/repo" }];
     export const terminals = () => [{ address: "t2", labels: { "herdr-chat.chat": "c-2", "herdr-chat.provider": "codex" } }];
     export const theme = () => globalThis.__testTheme;
+    export const settings = () => ({ zoom: globalThis.__testZoom ?? 1 });
     export const watchFolder = (dir) => {
       const w = { dir, cancelled: false };
       w.cancel = () => { w.cancelled = true; w.done = true; w.res?.([]); };
@@ -510,6 +512,24 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     assert.ok(renderedIds.has("hall-card-keep") && [...renderedIds].some((id) => /^hall-card-smith-\d:/.test(id)), "Keep and a Forge room are built");
     assert.ok(renderedIds.has("screen-keep") && renderedIds.has("hall-gate"), "the Keep monitor and the street gate are drawn");
     assert.ok(renderedIds.has("hall-bar") && renderedIds.has("plan-popover") && renderedIds.has("hall-spawn"), "+ Spawn sits in the bar (every smith has its own room)");
+
+    // Herdr reports the panel in window pixels; the Hall is laid out in points, so a zoomed window must not make it too narrow or too wide.
+    globalThis.__testZoom = 0.5;
+    liveTree.__node.handlers.size({ width: 850, height: 1050 }, cx);
+    assert.deepEqual([view.widthPt, view.heightPt], [1700, 2100], "points, not window pixels");
+    globalThis.__testZoom = 1;
+    // Folding the chat shows more of the house; no room moves and nothing changes size.
+    {
+      const st = buildStudioViewState(view.snapshot, view.uiOpts()), folded = view.chatFolded;
+      view.widthPt = 650;
+      view.heightPt = 900;
+      view.chatFolded = () => false;
+      const open = view.hallState(st);
+      view.chatFolded = () => true;
+      const shut = view.hallState(st);
+      assert.deepEqual([shut.layout.scale, shut.layout.cards], [open.layout.scale, open.layout.cards], "rooms stay where they are when the chat folds");
+      view.chatFolded = folded;
+    }
 
     // The walk timer places the team; a worker who joins later walks in along the street and is drawn there.
     view.widthPt = 650;
