@@ -51,6 +51,8 @@ export default class PanelHeader extends View {
     this.wakes = [];
     this.goneTicks = 0;
     if (checking()) return;
+    const { helper: _h, own: _o, ...web } = shared("browser.tabs") ?? {};
+    if (_h) setShared("browser.tabs", web); // kept from before a restart: that helper is gone, or the browser mod names it again at its next change
     log("init", { loaded: LOADED });
     log.watchGaps(cx);
     cx.timer.every(50, (cx) => this.tick(cx));

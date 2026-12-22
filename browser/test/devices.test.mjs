@@ -322,6 +322,18 @@ test("Browser copy with no connection never overwrites what the connected copy p
   assert.deepEqual(pub(), ["h2", ["browser-agent:t:t5:a3"]]);
 });
 
+test("Browser takes back the helper's id when its helper is gone, but not what another copy published", () => {
+  const { b, cx } = makeBrowser();
+  const helper = () => mockEnv.shared.get("browser.tabs").helper;
+  b.nativeEvent({ ev: "groups", helper: "h1", shown: "user", groups: [{ id: "user", owner: "user", tabs: [] }] }, cx);
+  mockEnv.shared.set("browser.tabs", { titles: {}, agents: [], helper: "h2", own: [] });
+  b.forgetHelper();
+  assert.equal(helper(), "h2");
+  mockEnv.shared.set("browser.tabs", { titles: { a: "A" }, agents: [], helper: "h1", own: ["x"] });
+  b.forgetHelper();
+  assert.deepEqual(mockEnv.shared.get("browser.tabs"), { titles: { a: "A" }, agents: [] });
+});
+
 test("Browser marks the person's own address bar and reload keys, never an agent's or a link's page", () => {
   const { b, cx, sent } = makeBrowser();
   b.navigate("example.com", cx);
