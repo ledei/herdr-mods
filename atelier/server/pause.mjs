@@ -150,10 +150,15 @@ export function createPauses({ appHome, shellAlive, mark, files }) {
     const k = `${by} ${id}`, t = tries.get(k);
     if (!t) return null;
     if (L.tryLast(t, act)) {
+      // A drive of the person's Atelier tab that they end meanwhile: that is the answer, and there is nothing to pause.
+      const denied = () => L.gate(appHome, 'atelier', { terminal: by }).reason;
+      const drove = Object.values(owners.tabs ?? {}).some((e) => e.driver === by && e.kind === 'atelier' && e.mode === 'driving-yours') && !denied();
       for (const end = Date.now() + SETTLE; ; await new Promise((ok) => setTimeout(ok, 100))) {
         if (!same(t, await look(id, Object.keys(t.boards)))) { tries.delete(k); return null; }
         if (Date.now() >= end) break;
       }
+      const no = drove && denied();
+      if (no) { tries.delete(k); return `${no} The last action ran.`; }
     }
     const r = L.tryRan(t, act, word);
     tries.set(k, { ...t, ...r.tries });

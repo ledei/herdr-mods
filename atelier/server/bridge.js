@@ -22,7 +22,7 @@
   // ---------- captured before the runtime loads ----------
   const log = { console: [], failedLoads: [] };
   const ring = []; // [{t, kind:'console'|'missing', text}], the last 200, for logs({since})
-  let heard = 0; // console lines and requests so far, for mark()
+  let heard = 0; // console lines, requests and presses into a text field so far, for mark()
   const add = (list, t) => {
     heard++;
     ring.push({ t: Date.now(), kind: list === log.failedLoads ? 'missing' : 'console', text: clip(t, 300) });
@@ -233,8 +233,10 @@
   const mouse = (o, type) => ({ bubbles: true, cancelable: true, composed: true, view: window, clientX: o.x, clientY: o.y, screenX: o.x, screenY: o.y, button: 0, buttons: type === 'down' ? 1 : 0, detail: 1 });
   const ptr = (o, type, kind) => ({ ...mouse(o, type), pointerId: 1, isPrimary: true, pointerType: kind, width: 1, height: 1, pressure: type === 'down' ? 0.5 : 0 });
   const FOCUSABLE = 'a[href], button, input, select, textarea, [tabindex], [contenteditable=""], [contenteditable="true"]';
+  const NOTEXT = /^(button|submit|reset|image|checkbox|radio|file|range|color|hidden)$/;
   function press(o, kind) { // pointerdown, mousedown, (focus), pointerup, mouseup, click: what a real click or tap sends
-    const t = o.hit;
+    const t = o.hit, f = t.closest('input, textarea, [contenteditable=""], [contenteditable="true"]') ?? t.closest('label')?.control;
+    if (f && !f.disabled && !NOTEXT.test(f.type) && f.localName !== 'select') heard++; // into a text field: a change for mark(), as a step may not move the focus
     t.dispatchEvent(new PointerEvent('pointerover', ptr(o, 'move', kind)));
     t.dispatchEvent(new PointerEvent('pointerdown', ptr(o, 'down', kind)));
     if (t.dispatchEvent(new MouseEvent('mousedown', mouse(o, 'down')))) t.closest(FOCUSABLE)?.focus({ preventScroll: true });
@@ -505,7 +507,7 @@
       return { stateSha, screen: screen() };
     },
     // {} → {mark}: a hash that stays the same while nothing on the board changed, for the pause of a stuck agent. The whole
-    // DOM, field values, focus and caret, scroll, media, the logic state, storage, console lines and requests. null when
+    // DOM, field values, focus and caret, scroll, media, the logic state, storage, console lines, requests, presses into text fields. null when
     // the board shows what cannot be read (a canvas, a frame, a plugin).
     async mark() {
       await booted;

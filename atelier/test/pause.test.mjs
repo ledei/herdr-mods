@@ -9,7 +9,7 @@ import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { start } from "../server/atelierd.mjs";
 import { canvasId } from "../server/canvas.mjs";
-import { emptyOwners, applyOp, trustedAsk, resume, USE_MS } from "../../panel/lib/owners.js";
+import { emptyOwners, applyOp, trustedAsk, resume, setAllow, take, takeBack, USE_MS } from "../../panel/lib/owners.js";
 
 const MCP = new URL("../bin/atelier-mcp.mjs", import.meta.url).pathname;
 const BOARD = '<!doctype html><html><head><script src="./support.js"></script></head><body><x-dc><div>Hi</div></x-dc></body></html>\n';
@@ -366,6 +366,23 @@ test("stuck: edits that save the same text, moves that move nothing and steps co
   assert.equal(r.status, 423);
   assert.match(r.error, /^Paused as stuck: 3 actions, and nothing changed\. The last one ran too\./);
   assert.equal(typeof r.sha, "string", "with what the edit answered");
+});
+
+test("stuck: a Take back or drives off after the third step is the answer, and nothing is paused", async (t) => {
+  const driven = take(emptyOwners(), { by: "t7", name: "dev", quest: "gate", tabId: "atelier:1", kind: "atelier" }, 1).owners;
+  await Promise.all([[takeBack(driven, "atelier:1", 2).owners, /took this tab back.* The last action ran\./], [setAllow(driven, "gate", false), /turned off agent drives.* The last action ran\./]].map(async ([owners, re]) => {
+    const A = await setup(t), a = await A.open("a"), shell = await A.shell(a.id), q = path.join(A.home, "data", "herdr-swarm", "gate");
+    fs.mkdirSync(q, { recursive: true });
+    fs.writeFileSync(path.join(q, "members.json"), JSON.stringify({ members: { dev: { name: "dev", role: "worker", terminal: "t7" } } }));
+    A.panel.set(() => driven);
+    shell.mark = "same";
+    for (let i = 0; i < 2; i++) assert.equal((await A.agent("play", step(a.id, "div"))).status, 200);
+    let waits = 0;
+    shell.on = async (op) => { if (op === "wait" && ++waits === 1) setTimeout(() => A.panel.set(() => owners), 300); };
+    assert.match((await A.agent("play", step(a.id, "div"))).error, re);
+    assert.equal(A.panel.read().paused?.[a.key], undefined);
+    assert.equal((await A.agent("play", step(a.id, "div"))).status, 200, "its own canvas: it goes on");
+  }));
 });
 
 test("stuck: with Atelier closed nobody could press Continue, so edits are not counted", async (t) => {

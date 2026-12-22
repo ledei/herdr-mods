@@ -81,5 +81,7 @@ it changes nothing again, that step is refused with "try something else" and the
 compares the board (its elements, text, field values, focus, caret, scroll, media, logic state, storage, console lines and
 requests: the bridge's `mark`) and the saved files. An edit that saves the same text changes nothing. A comment,
 a checkpoint, a variant, a Tweak or a restored version always counts as a change; so does a board that shows a canvas
-element, a frame or a plugin, which cannot be compared. Not seen: a style that only `:hover` or an animation shows, and sound.
+element, a frame or a plugin, which cannot be compared, and a press into a text field. Not seen: a style that only `:hover`
+or an animation shows, and sound. A mock that answers late (over a second after the third step) and shows no loading state counts as nothing changed.
+If the person takes back the Atelier tab the agent drives during that last wait, the agent is told so and nothing is paused.
 Pictures, reading, refused and failed steps don't count. Headless runs, and edits while Atelier is closed, are not counted.
