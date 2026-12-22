@@ -65,7 +65,7 @@ function hexAlpha(hex, a) {
 const NOT_CLOSED = "swarm.notclosed";
 const FRESH_MS = 90000; // a post older than this is no news, and the planning it was part of is over
 
-const STEP_COLORS = { done: "#34d399", working: "#60a5fa", blocked: "#fbbf24" };
+const STEP_COLORS = { done: "#34d399", working: "#60a5fa", blocked: "#fbbf24", stopped: "#71717a" };
 function stepColor(status, p) { return STEP_COLORS[status] || "#2a3042"; }
 function activeSpaceCwd() {
   try {
@@ -1611,17 +1611,17 @@ export default class SwarmStudio extends View {
       ? pr.steps.map((step, i) => {
           const col = stepColor(step.status, p);
           const owner = step.owner ? st.allNodes.find((n) => n.name === step.owner) : null;
-          const label = step.status === "done" ? "Done" : step.status === "working" ? "In progress" : step.status === "blocked" ? "Needs attention" : "Waiting";
+          const label = step.status === "done" ? "Done" : step.status === "working" ? "In progress" : step.status === "blocked" ? "Needs attention" : step.status === "stopped" ? "Stopped" : "Waiting";
           const mark = div().w(20).h(20).flex_none().rounded_full().flex().items_center().justify_center()
             .bg(step.status === "pending" ? p.bg : hexAlpha(col, 0.18)).border_1().border_color(step.status === "pending" ? hexAlpha(p.border, 0.9) : hexAlpha(col, 0.6))
             .text_size(11).font_semibold().text_color(col)
-            .child(step.status === "done" ? "✓" : step.status === "blocked" ? "!" : step.status === "working" ? "●" : String(i + 1));
+            .child(step.status === "done" ? "✓" : step.status === "blocked" ? "!" : step.status === "working" ? "●" : step.status === "stopped" ? "–" : String(i + 1));
           return h_flex().id(`step-${step.id}`).w_full().px(10).py(8).gap(10).items_center().rounded(10)
             .bg(step.status === "working" ? hexAlpha(col, 0.08) : p.bg).border_1().border_color(step.status === "working" ? hexAlpha(col, 0.3) : hexAlpha(p.border, 0.7))
             .child(mark)
             .child(v_flex().flex_1().min_w(0).gap(1)
-              .child(div().text_size(12.5).font_medium().text_color(step.status === "done" ? p.muted : p.fg).child(step.title))
-              .child(div().text_size(11).text_color(col === "#2a3042" ? p.dim : col).child(label)))
+              .child(div().text_size(12.5).font_medium().text_color(step.status === "done" || step.status === "stopped" ? p.muted : p.fg).child(step.title))
+              .child(div().text_size(11).text_color(step.status === "stopped" ? p.muted : col === "#2a3042" ? p.dim : col).child(label)))
             .when(Boolean(owner), (el) => el.child(h_flex().gap(5).items_center().px(7).py(3).rounded(8).bg(hexAlpha(owner.providerMeta.color, 0.12))
               .child(image(`mods/swarm/assets/icons/${owner.providerMeta.id}.svg`).size(12).flex_none())
               .child(div().text_size(11).text_color(owner.providerMeta.color).child(owner.displayName))))

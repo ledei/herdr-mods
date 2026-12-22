@@ -302,7 +302,7 @@ function hallNodesOf(selected, nodes) {
 function nowLine({ steps, totalCount }, hallNodes, ended) {
   if (ended) return "Quest ended";
   const crashed = new Set(hallNodes.filter((n) => n.trouble === "crashed").map((n) => n.name)), first = (status, test = () => true) => steps.find((s) => s.status === status && test(s))?.title;
-  const lines = [["Now", first("working")], ["Crashed", first("blocked", (s) => crashed.has(s.owner))], ["Stuck", first("blocked")], ["Next", first("pending")]];
+  const lines = [["Now", first("working")], ["Crashed", first("blocked", (s) => crashed.has(s.owner))], ["Stuck", first("blocked")], ["Next", first("pending")], ["Stopped", first("stopped")]];
   const hit = lines.find(([, title]) => title);
   return hit ? `${hit[0]}: ${hit[1]}` : totalCount ? "All steps done" : "Spawn workers or post a plan";
 }
@@ -527,6 +527,9 @@ export function deriveProgress(selected, workerNodes = []) {
  * posted before.
  * One that crashed or is stuck blocks its step too, unless a colleague works on it, or finished it while this one waited
  * (`via: "review"` when only a reviewer's review posts finish it). Workers with no step are `extra` (fix work), not steps.
+ * A step the coordinator stopped with a reason (swarm_decide) is `stopped`, never done, until it is taken up again after
+ * that: a result for it, or one of its agents briefed or at work. An agent with several steps says which by naming it
+ * ("step 3"). A stop of the whole quest leaves what was done as done.
  */
 function planStepProgress(selected, planSteps) {
   const members = selected?.members && typeof selected.members === "object" ? selected.members : {};
@@ -559,6 +562,20 @@ function planStepProgress(selected, planSteps) {
       died: why === "crashed" && /^(working|starting|blocked|error)$/.test(m.live.status || m.status),
     };
   };
+  const stops = posts.filter((p) => p?.kind === "decision" && p.decision?.kind === "stopped");
+  const stepsOf = (name) => planSteps.filter((s) => s.workers?.includes(name)).length;
+  const takenUp = (seq, id, names, builders) => {
+    const here = (text) => new RegExp(`\\bsteps? +${id}\\b`, "i").test(String(text ?? ""));
+    const tested = (p) => {
+      const result = p.seq > seq && !builders.includes(p.from) && isTester(members[p.from]) && resultOf(p);
+      return result && (result.step == null ? names.includes(p.from) : String(result.step) === String(id));
+    };
+    return said.some(tested) || names.some((w) => {
+      const m = members[w], working = !isGone(m) && normalizeStatus(m) === "working";
+      if (stepsOf(w) === 1) return m.briefSeq > seq || working;
+      return posts.some((p) => p.seq > seq && [p.to].flat().includes(w) && here(p.text) && (p.kind === "brief" || working));
+    });
+  };
   const steps = planSteps.map((s, i) => {
     const workers = Array.isArray(s.workers) ? s.workers : [];
     const names = workers.filter((w) => members[w]);
@@ -566,12 +583,17 @@ function planStepProgress(selected, planSteps) {
     const { pass, noAt } = stepResult(said, members, s.id ?? i + 1, builders, testers);
     const states = names.map((w) => stateOf(w, builders.includes(w) ? noAt : undefined));
     const unchecked = Boolean(selected?.plan?.rules) && pass === null && builders.length > 0 && testers.length > 0;
-    const status = states.some((x) => x.blocked) ? "blocked"
+    const was = states.some((x) => x.blocked) ? "blocked"
       : states.some((x) => x.working && !x.trouble) ? "working"
         : states.some((x) => x.working || x.died) ? "blocked" // it died at work
           : pass === true || (pass === null && !unchecked && states.some((x) => x.done)) ? "done"
             : states.some((x) => x.trouble) ? "blocked"
               : "pending";
+    const stopHolds = (which) => {
+      const stop = stops.findLast((p) => String(p.decision.step) === which);
+      return Boolean(stop) && !takenUp(stop.seq, s.id ?? i + 1, names, builders);
+    };
+    const status = stopHolds(String(s.id ?? i + 1)) || (was !== "done" && stopHolds("whole")) ? "stopped" : was;
     const via = status === "done" && states.filter((x) => x.done).every((x) => x.viaReview) ? "review" : null;
     const owner = names.find((w, j) => states[j].working && !states[j].trouble) || (status === "blocked" && names.find((w, j) => states[j].trouble)) || workers[workers.length - 1] || null;
     return { id: `step-${s.id ?? i + 1}`, title: s.title || `Step ${s.id ?? i + 1}`, owner, status, ...(via ? { via } : {}) };
@@ -643,7 +665,8 @@ export function questSummary(selected, workerNodes = [], chatTerminals = []) {
     };
   }
   if (!totalCount) return null;
-  const allShownDone = doneCount === totalCount;
+  // A stopped step is not done, and holds nothing.
+  const allShownDone = steps.every((s) => s.status === "done" || s.status === "stopped");
   const viaReview = steps.some((s) => s.via === "review");
   // Fix work still running holds the plan open, or Complete quest would be offered mid fix round.
   // At the Keep the coordinator has handed in the report, so a step a reviewer finished counts as done.

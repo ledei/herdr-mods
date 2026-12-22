@@ -1603,3 +1603,66 @@ test("a step is done by its newest test result, and not while somebody is at it"
   assert.equal(read([built, saved(3, "VERIFIED"), saved(4, "INCONCLUSIVE")]).status, "done", "a passed commit stays passed");
   assert.equal(read([built, saved(3, "NOT VERIFIED"), yes(4, "t1")]).status, "pending", "from somebody whose results are saved only a saved pass counts");
 });
+
+test("a step stopped by swarm_decide reads as stopped and holds nothing, until it is taken up again", async () => {
+  const { buildStudioViewState, questSummary, assignBays } = await import("../mod/view-state.js");
+  const who = (name, role, over = {}) => ({ name, role, provider: "claude", workspace: role === "worker" ? "worktree" : "reviewer", terminal: `t-${name}`, status: "working", briefSeq: 1, live: { state: "live", status: "done" }, ...over });
+  const at = (seq, from, kind, text = "It is in.", over = {}) => ({ seq, ts: seq, from, to: ["coordinator"], kind, text, ...over });
+  const stop = (seq, step = 1) => at(seq, "coordinator", "decision", `Stopped step ${step}: left out.`, { decision: { kind: "stopped", step, what: "your word", why: "left out" } });
+  const one = [{ id: 1, title: "Part 1", workers: ["b1", "t1"] }], two = [...one, { id: 2, title: "Part 2", workers: ["b2", "t2"] }];
+  const read = (posts, { rules = 1, members = {}, planSteps = one, stage = "keep" } = {}) => {
+    const selected = { swarmId: "q1", plan: { title: "Q", stage, coordinator: { terminal: "c" }, ...(rules ? { rules } : {}) }, coordinatorTerminal: "c",
+      members: { b1: who("b1", "worker"), t1: who("t1", "verifier"), ...(planSteps.length > 1 ? { b2: who("b2", "worker"), t2: who("t2", "verifier") } : {}), ...members }, posts, planSteps };
+    const view = buildStudioViewState({ selected }, {}, 1), pill = questSummary(selected, assignBays(selected).workers, ["c"]);
+    assert.deepEqual(pill.steps.map((s) => s.status), view.progress.steps.map((s) => s.status), "panel and pill agree");
+    return { steps: view.progress.steps.map((s) => s.status), done: view.progress.doneCount, now: view.now, complete: pill.complete };
+  };
+  const built = at(2, "b1", "done"), no = at(3, "t1", "review", "NOT VERIFIED abc1234 step 1");
+
+  for (const rules of [1, 0]) for (const posts of [[built, no, stop(4)], [built, stop(4)], [stop(4)]]) {
+    assert.deepEqual(read(posts, { rules }), { steps: ["stopped"], done: 0, now: "Stopped: Part 1", complete: true }, `rules ${rules}, ${posts.length} posts`);
+  }
+  const beside = read([built, no, stop(4)], { planSteps: two });
+  assert.deepEqual([beside.steps, beside.now, beside.complete], [["stopped", "pending"], "Next: Part 2", false], "an open step beside it still holds");
+
+  // Only swarm_decide: not words that say so, and not an agent that was merely ended.
+  assert.deepEqual(read([built, no, at(4, "coordinator", "decision", "Stopped step 1: left out.")]).steps, ["pending"]);
+  assert.deepEqual(read([built, no], { members: { b1: who("b1", "worker", { status: "killed" }) } }).steps, ["pending"]);
+
+  // Taken up again: briefed, at work, or a new result. An answer to the stop alone is not that.
+  const again = (over) => ({ members: { b1: who("b1", "worker", over) } });
+  const briefed = read([built, no, stop(4)], again({ briefSeq: 6 }));
+  assert.deepEqual([briefed.steps, briefed.complete], [["pending"], false], "a new brief");
+  assert.deepEqual(read([built, no, stop(4)], again({ live: { state: "live", status: "working" } })).steps, ["working"], "at work");
+  assert.deepEqual(read([built, no, stop(4), at(5, "t1", "review", "VERIFIED def5678 step 1")]).steps, ["done"], "a later pass");
+  assert.deepEqual(read([built, no, stop(4), at(5, "t1", "review", "NOT VERIFIED def5678 step 1")]).steps, ["pending"], "a later no");
+  assert.deepEqual(read([built, no, stop(4), at(5, "b1", "done", "I stopped there.")]).steps, ["stopped"], "handing over what there was");
+  assert.deepEqual(read([built, no, stop(4), at(6, "coordinator", "brief", "Step 1 again.", { to: ["b1"] }), stop(7)], again({ briefSeq: 6 })).steps, ["stopped"], "stopped a second time");
+
+  // One builder with several steps: a brief or work for another step leaves this one stopped.
+  const shared = [{ id: 1, title: "Part 1", workers: ["b1", "t1"] }, { id: 2, title: "Part 2", workers: ["b1", "t2"] }];
+  const next = (text) => read([built, no, stop(4), at(6, "coordinator", "brief", text, { to: ["b1"] })], { planSteps: shared, members: { t2: who("t2", "verifier"), b1: who("b1", "worker", { briefSeq: 6, live: { state: "live", status: "working" } }) } }).steps;
+  assert.deepEqual(next("Now step 2."), ["stopped", "working"]);
+  assert.equal(next("Take step 1 up again.")[0], "working");
+
+  // The whole quest stopped: what had passed stays done.
+  const whole = read([built, at(3, "t1", "review", "VERIFIED abc1234 step 1"), stop(4, "whole")], { planSteps: two });
+  assert.deepEqual([whole.steps, whole.done, whole.complete], [["done", "stopped"], 1, true]);
+});
+
+test("the panel's plan list says Stopped for a stopped step, with no tick", () => panel(async (open) => {
+  const { view } = open();
+  const colors = new Proxy({}, { get: () => "#000000" });
+  const tree = view.renderPlanPopover({ allNodes: [] }, colors, { steps: [{ id: "step-1", title: "Part 1", status: "stopped", owner: null }], doneCount: 0, totalCount: 1, pct: 0 });
+  const said = [], paints = [];
+  const dig = (x) => {
+    if (typeof x === "string") return void said.push(x);
+    if (!x?.__node) return;
+    x.__node.calls.forEach((c) => { if (c[0] === "bg") paints.push(c[1]); c.slice(1).forEach(dig); });
+    x.__node.children.forEach(dig);
+  };
+  dig(tree);
+  assert.ok(said.includes("Stopped"), said.join(" | "));
+  assert.ok(!said.includes("Done") && !said.includes("✓"));
+  assert.ok(paints.includes("#71717a"), "its part of the bar is the stopped grey, not the waiting one");
+}));

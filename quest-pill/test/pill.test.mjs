@@ -524,3 +524,27 @@ test("the step bar stays inside the pill at any number of steps", async () => {
     assert.deepEqual(barOf(at(steps(60, (i) => (i < 59 ? "done" : "pending")))).parts.map((p) => p.id), ["qp-part-done", "qp-part-pending"]);
   } finally { hooks.deregister(); }
 });
+
+test("a stopped step reads as stopped, never done, and the plan can still be completed", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    const at = (q) => { globalThis.__shared["swarm.quest"] = { [KEY]: q }; return view.render(cx); };
+    const ended = at({ ...quest(["done", "stopped"]), planDone: true, complete: true });
+    assert.match(textOf(ended), /Plan ended/);
+    assert.match(textOf(ended), /1\/2 steps done, 1 stopped/);
+    assert.doesNotMatch(textOf(ended), /2\/2|✓|Plan complete/);
+    assert.ok(byId(ended, "qp-complete"), "Complete quest is offered");
+
+    const open = quest(["done", "stopped", "pending"]);
+    let el = at(open);
+    assert.deepEqual(barOf(el).parts.map((p) => num(p, "bg")), ["#done", "#dim", "#raised"]);
+    byId(el, "quest-pill").handlers.click({}, cx);
+    el = view.render(cx);
+    const row = textOf({ __node: byId(el, "qp-step-1") });
+    assert.match(row, /Stopped/);
+    assert.doesNotMatch(row, /Done|✓/);
+    // Too many to tell apart: stopped is a part of its own.
+    const many = at(quest(Array.from({ length: 60 }, (_, i) => (i < 30 ? "done" : i < 40 ? "stopped" : "pending"))));
+    assert.deepEqual(barOf(many).parts.map((p) => p.id), ["qp-part-done", "qp-part-stopped", "qp-part-pending"]);
+  } finally { hooks.deregister(); }
+});

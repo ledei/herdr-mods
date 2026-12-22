@@ -43,7 +43,7 @@ const firstLine = (x) => String(x ?? "").split("\n")[0];
 // little above Geist's, and SPARE takes the error.
 const WAITING = "Waiting for reviewer";
 const SEG_W = 16, SEG_GAP = 3, THIN_GAP = 2, THIN_MIN = 3, PART_MIN = 4, TITLE_MIN = 56, ROW_GAP = 10, SPARE = 8;
-const STATES = [["done", "done"], ["working", "working"], ["blocked", "blocked"], ["pending", "raised"]]; // state, theme color
+const STATES = [["done", "done"], ["working", "working"], ["blocked", "blocked"], ["stopped", "dim"], ["pending", "raised"]]; // state, theme color
 
 function barRoom(label, count, waiting) {
   const others = [7, label.length * 6.4, TITLE_MIN, count.length * 6.6, 12, ...(waiting ? [WAITING.length * 5.9] : [])];
@@ -56,7 +56,7 @@ function stepBar(t, steps, room) {
   // In a chat narrower than the pill the title gives way first (flex_shrink below), then the bar, which never spills.
   const bar = h_flex().id("qp-bar").gap(gap).min_w(0).overflow_hidden();
   if (w >= THIN_MIN) {
-    return bar.children(steps.map((s, i) => div().id(`qp-seg-${i}`).w(w).h(4).rounded(Math.min(2, w / 2)).bg(s.status === "done" ? t.done : t.raised)));
+    return bar.children(steps.map((s, i) => div().id(`qp-seg-${i}`).w(w).h(4).rounded(Math.min(2, w / 2)).bg(s.status === "done" ? t.done : s.status === "stopped" ? t.dim : t.raised)));
   }
   const of = (s) => (STATES.some(([state]) => state === s.status) ? s.status : "pending");
   const parts = STATES.map(([state, color]) => ({ state, color, count: steps.filter((s) => of(s) === state).length })).filter((p) => p.count);
@@ -212,9 +212,12 @@ export default class QuestPill extends View {
     }
 
     if (q.planDone) {
-      const pill = this.shell().id("quest-pill").child(div().text_size(12).text_color(t.done).child("✓"))
-        .child(div().text_size(12).font_semibold().text_color(t.foreground).child(q.keep ? REVIEW : "Plan complete"))
-        .child(div().min_w(0).max_w(260).truncate().text_size(11.5).text_color(t.muted).child(`${total}/${total} steps · ${q.title}`));
+      // A stopped step ends the plan without being done: no tick, and the count says how many.
+      const stopped = q.steps.filter((s) => s.status === "stopped").length;
+      const pill = this.shell().id("quest-pill").child(div().text_size(12).text_color(stopped ? t.muted : t.done).child(stopped ? "–" : "✓"))
+        .child(div().text_size(12).font_semibold().text_color(t.foreground).child(q.keep ? REVIEW : stopped ? "Plan ended" : "Plan complete"))
+        .child(div().min_w(0).max_w(260).truncate().text_size(11.5).text_color(t.muted)
+          .child(`${stopped ? `${q.doneCount}/${total} steps done, ${stopped} stopped` : `${total}/${total} steps`} · ${q.title}`));
       if (q.complete) {
         const off = this.busyBy[id] || this.blockedBy[id];
         pill.child(h_flex().id("qp-complete").h(BUTTON_H).px(14).rounded(BUTTON_R).items_center().flex_none()
@@ -249,14 +252,15 @@ export default class QuestPill extends View {
         .children(q.steps.map((s, i) => {
           // A plan step's title is often the whole worker brief; the owner then names the row.
           const brief = !q.fromPlan && (!s.title || s.title.length > 44 || /[\/\n]/.test(s.title) || /^repo:/i.test(s.title));
-          const done = s.status === "done";
+          const done = s.status === "done", stopped = s.status === "stopped";
           return h_flex().id(`qp-step-${i}`).h(32).px(8).gap(9).items_center().text_size(12.5)
             .child(h_flex().w(16).h(16).flex_none().rounded(99).items_center().justify_center().text_size(10)
               .when(done, (c) => c.bg(t.done).text_color(t.solid_foreground).child("✓"))
-              .when(!done, (c) => c.border(1).border_color(t.border)))
-            .child(div().flex_1().min_w(0).truncate().text_color(done ? t.muted : t.foreground).child(brief ? (s.owner || s.title || "Step") : s.title))
+              .when(!done, (c) => c.border(1).border_color(t.border))
+              .when(stopped, (c) => c.text_color(t.muted).child("–")))
+            .child(div().flex_1().min_w(0).truncate().text_color(done || stopped ? t.muted : t.foreground).child(brief ? (s.owner || s.title || "Step") : s.title))
             .child(div().flex_none().text_size(11.5).text_color(t.dim).child(!brief && s.owner ? `@${s.owner}` : ""))
-            .child(div().flex_none().text_size(11).text_color(t.done).child(done ? "Done" : ""));
+            .child(div().flex_none().text_size(11).text_color(stopped ? t.muted : t.done).child(done ? "Done" : stopped ? "Stopped" : ""));
         }))
         // Workers outside the plan's steps (fix rounds, helpers): one quiet line, not counted in n of m.
         .when(Boolean(q.extra?.total), (l) => l.child(h_flex().id("qp-extra").h(28).px(8).items_center().text_size(11.5).text_color(t.dim)
