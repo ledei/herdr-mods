@@ -524,8 +524,8 @@ test('git that does not answer: a result for the lists is refused for now, not k
   const { s, a, proofs } = await inTwoRepos();
   await s.add('check-1', { step: '1', lane: 'checker' }, 'housec');
   const at = a.head();
-  s.hooks['git -C'] = (args) => { if (args.includes('--show-prefix')) throw new Error('timed out'); };
-  await assert.rejects(s.post('check-1', `VERIFIED ${at} step 1`, proofs(undefined)), /git did not answer|timed out/);
+  s.hooks['git -C'] = (args) => { if (args.includes('--show-prefix')) return { code: 124, stdout: '', stderr: '' }; };
+  await assert.rejects(s.post('check-1', `VERIFIED ${at} step 1`, proofs(undefined)), /Not posted: git did not answer, so nobody knows which code/);
   delete s.hooks['git -C'];
   assert.equal(s.lists().tasks[0].lanes.checker.state, 'running');
 });

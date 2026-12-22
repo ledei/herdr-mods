@@ -47,7 +47,8 @@ export function setup(plan = {}, { platform = 'linux', now = undefined } = {}) {
   s.calls = [];
   const exec = async (file, args, opts) => {
     s.calls.push([path.basename(file), ...args]);
-    await s.hooks[`${path.basename(file)} ${args[0]}`]?.(args);
+    const instead = await s.hooks[`${path.basename(file)} ${args[0]}`]?.(args); // what a hook returns is the answer
+    if (instead) return instead;
     if (file === 'which') return { code: 0, stdout: `/bin/${args[0]}\n`, stderr: '' };
     if (file === 'memory_pressure') return { code: 0, stdout: `System-wide memory free percentage: ${s.free}%\n`, stderr: '' };
     return run(file, args, opts);

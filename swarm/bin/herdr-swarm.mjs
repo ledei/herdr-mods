@@ -69,8 +69,6 @@ const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const PERSON = 'user';
 const RESERVED_SENDERS = new Set([PERSON, 'person', 'you', 'council']);
 const RESERVED_KINDS = new Set(['approved', 'report', 'paused', 'resumed', 'delivered']);
-/** The same problem in other words: what the panel and an agent should do about it comes along. */
-const reword = (e, message) => Object.assign(new Error(message), { ...(e.noRecord ? { noRecord: true } : {}), ...(e.todo ? { todo: e.todo } : {}) });
 /** An error as the command line prints it: `error` in words for the person, `todo` what an agent should do, `noRecord` for a copy that failed. */
 const failure = (e) => ({ ok: false, error: e.message, ...(e.noRecord ? { noRecord: true } : {}), ...(e.todo ? { todo: e.todo } : {}) });
 const CHANGED = Symbol('the lists changed meanwhile');
@@ -2830,7 +2828,7 @@ export function createServer({
     if (targetArg === 'all') {
       try { record = await keepRecord(swarmId); } catch (e) {
         // `force` is about uncommitted and unmerged work, never about this.
-        if (args.withoutRecord !== true) throw Object.assign(reword(e, `Not closed: ${e.message}. Nobody was stopped and nothing is lost. When one of these folders can be written to, close the quest again.`), e.noRecord ? { todo: 'Tell the person. Only when they say that these may be lost: close it with withoutRecord: true.' } : {});
+        if (args.withoutRecord !== true) throw Object.assign(new Error(`Not closed: ${e.message}. Nobody was stopped and nothing is lost. When one of these folders can be written to, close the quest again.`), e.noRecord ? { noRecord: true, todo: 'Tell the person. Only when they say that these may be lost: close it with withoutRecord: true.' } : {});
         notSaved = e.message;
       }
     }
@@ -3387,7 +3385,7 @@ export function createServer({
           after = sq.reopen(after, { quest: task.quest, task: step, why: `@${by}: ${first}` });
           note = `Step ${step} is open again: a checker looks at it, and what fails goes back to a builder.`;
         }
-      } catch (e) { throw reword(e, `Not posted: ${e.message}`); }
+      } catch (e) { throw new Error(`Not posted: ${e.message}`); }
       return { lists: after, note };
     } };
   }
@@ -3535,7 +3533,7 @@ export function createServer({
       need('quest');
       answer = await change((s, { changed, commit, unmerged }) => {
         try { return { lists: sq.lock(s, { quest: quest.id, commit, changed }), finished: quest.id, commit }; } catch (e) {
-          throw reword(e, `${e.message}${unmerged.length ? `\nNot merged into the main working tree yet: ${unmerged.join(', ')}. Merge first, then ask again.` : ''}`);
+          throw new Error(`${e.message}${unmerged.length ? `\nNot merged into the main working tree yet: ${unmerged.join(', ')}. Merge first, then ask again.` : ''}`);
         }
       }, async (s) => ({ changed: await changedNow(id, s), commit: await headOf(s.roots[0].at), unmerged: await unmergedIn(id, s, quest) }));
     } else if (what === 'deliver') {
@@ -4344,7 +4342,7 @@ async function runCli(argv) {
         withSwarmLock(appHome, s.swarmId, () => fs.renameSync(path.join(base, s.swarmId), path.join(archive, s.swarmId)));
         moved.push(s.swarmId);
       }
-      if (left.length) throw reword({ noRecord: left.some((e) => e.noRecord), todo: left.find((e) => e.todo)?.todo }, left.map((e) => e.message).join('\n'));
+      if (left.length) throw Object.assign(new Error(left.map((e) => e.message).join('\n')), { noRecord: left.some((e) => e.noRecord) });
       console.log(JSON.stringify({ ok: true, data: { archived: moved, records } }));
       return 0;
     } catch (e) {
