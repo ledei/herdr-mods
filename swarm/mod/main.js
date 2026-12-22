@@ -56,16 +56,6 @@ function hexAlpha(hex, a) {
 
 const STEP_COLORS = { done: "#34d399", working: "#60a5fa", blocked: "#fbbf24" };
 function stepColor(status, p) { return STEP_COLORS[status] || "#2a3042"; }
-/** One line for the hall bar: what is happening now, else what comes next. */
-function currentStepText(progress, ended) {
-  if (ended) return "Quest ended";
-  const now = progress.steps.find((x) => x.status === "working") || progress.steps.find((x) => x.status === "blocked");
-  if (now) return `${now.status === "blocked" ? "Stuck" : "Now"}: ${now.title}`;
-  const next = progress.steps.find((x) => x.status === "pending");
-  if (next) return `Next: ${next.title}`;
-  return progress.totalCount ? "All steps done" : "Spawn workers or post a plan";
-}
-
 function activeSpaceCwd() {
   try {
     const sp = spaces().find((s) => s.active);
@@ -1240,7 +1230,7 @@ export default class SwarmStudio extends View {
       .on_click(onClick).child(label);
     const bar = h_flex().id("hall-bar").w_full().h(BAR_PT).flex_none().px(8).gap(6).items_center()
       .child(div().flex_1().min_w(0).truncate().text_size(10).text_color("#8892a8")
-        .child(currentStepText(st.progress, st.ended)))
+        .child(st.now))
       .when(hall.overflow.length > 0, (el) => el.child(div().id("hall-overflow").h(16).px(6).flex().items_center().rounded(5)
         .bg("#0d1018dd").border_1().border_color(p.border).text_size(9.5).text_color("#cbd5e1").child(`+${hall.overflow.length} more`)))
       .when(!st.readOnly, (el) => el.child(barPill("hall-spawn", "+ Spawn", openSpawn)))

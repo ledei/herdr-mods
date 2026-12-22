@@ -182,13 +182,15 @@ export function isGone(m) {
  * unread), else null. Waiting for the person and out of quota are states of their own.
  */
 function troubleOf(selected, name, m) {
-  if (m.status === "killed" || m.rateLimit || hasDonePost(selected.posts, name)) return null;
+  if (m.status === "killed" || m.rateLimit || everDone(selected, name)) return null;
   if (isClosed(m)) return m.live.reason === "exited" ? "crashed" : null;
   if (normalizeStatus(m) !== "waiting") return null;
   const last = [...(selected.posts || [])].reverse().find((p) => p?.from === name);
   return last?.kind === "blocked" || selected.stall?.unreadMentions?.[name]?.length ? "stuck" : null;
 }
 
+/** Also a done post older than the newest posts the panel gets. */
+const everDone = (selected, name) => hasDonePost([...(selected.earlierPosts || []), ...(selected.posts || [])], name);
 const isClosed = (m) => m?.live?.state === "finished";
 
 /**
@@ -201,8 +203,21 @@ function hallNodesOf(selected, nodes) {
     if (!m) return { ...n, trouble: null };
     const trouble = troubleOf(selected, n.name, m);
     if (!isClosed(m) || n.status === "rate_limited") return { ...n, trouble };
-    return { ...n, trouble, gone: true, status: hasDonePost(selected.posts, n.name) ? "done" : "waiting" };
+    return { ...n, trouble, gone: true, status: everDone(selected, n.name) ? "done" : "waiting" };
   });
+}
+
+/** One line for the hall bar: what is happening now, else what comes next. A crashed agent is never the one at work, or next. */
+function nowLine(selected, hallNodes, ended) {
+  if (ended) return "Quest ended";
+  const crashed = new Set(hallNodes.filter((n) => n.trouble === "crashed").map((n) => n.name));
+  // Its last known state can still say "working": here it waits.
+  const members = Object.fromEntries(Object.entries(selected.members || {}).map(([name, m]) => [name, crashed.has(name) ? { ...m, status: "waiting", live: undefined } : m]));
+  const { steps, totalCount } = deriveProgress({ ...selected, members }, hallNodes.filter((n) => !n.isCoordinator));
+  const first = (test) => steps.find((s) => s.status !== "done" && test(s))?.title, died = (s) => crashed.has(s.owner);
+  const lines = [["Now", first((s) => s.status === "working" && !died(s))], ["Crashed", first(died)], ["Stuck", first((s) => s.status === "blocked")], ["Next", first((s) => s.status === "pending")]];
+  const hit = lines.find(([, title]) => title);
+  return hit ? `${hit[0]}: ${hit[1]}` : totalCount ? "All steps done" : "Spawn workers or post a plan";
 }
 
 /** The Quest has ended when it has members and every one of them is gone. */
@@ -672,6 +687,7 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
   }
 
   const bays = assignBays(selected);
+  const hallNodes = hallNodesOf(selected, bays.allNodes);
   const progress = deriveProgress(selected, bays.workers);
   const mode = ui.mode || "live";
   const filter = ui.filter || "all";
@@ -740,7 +756,8 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
     availableProviders,
     smallJob: Boolean(selected.plan?.smallJob),
     ...bays,
-    hallNodes: hallNodesOf(selected, bays.allNodes),
+    hallNodes,
+    now: nowLine(selected, hallNodes, questEnded(selected.members)),
     progress,
     wires,
     posts,
