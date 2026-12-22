@@ -551,7 +551,8 @@ test('challenge: it is one by several models only when two agents looked on two 
   const at = (name, model, provider = 'claude') => ({ name, provider, model });
   assert.deepEqual(severalModels([]), { ok: false, text: 'Nobody looked for what is wrong.' });
   assert.deepEqual(severalModels([at('red', 'opus')]), { ok: false, text: 'Only claude opus looked for what is wrong, so this is no second opinion.' });
-  assert.equal(severalModels([at('red', 'opus'), at('blue', 'opus')]).ok, false, 'the same model twice');
+  assert.deepEqual(severalModels([at('red', 'opus'), at('blue', 'opus')]), severalModels([at('red', 'opus')]), 'the same model twice');
+  assert.equal(severalModels([at('red', 'default')]).text, 'Only claude default looked for what is wrong, so this is no second opinion.');
   assert.equal(severalModels([at('red', 'opus'), at('blue', 'default')]).ok, false, 'default may be that very model');
   const one = severalModels([at('red', 'opus'), at('red', 'sonnet')]);
   assert.equal(one.ok, false);
