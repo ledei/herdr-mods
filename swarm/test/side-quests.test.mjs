@@ -35,10 +35,11 @@ function begin(steps = STEPS, quests = TWO, opts = {}) {
 }
 /** What git says when nothing was changed behind the lists: every listed file, and nothing newer than any result. */
 const git = (s, changed = [REPO, API].map((repo) => ({ repo, files: s.files.filter((f) => f.repo === repo).map((f) => f.path) }))) =>
-  changed?.map((c) => ({ since: Object.fromEntries(sq.commitsToCompare(s).map((commit) => [commit, []])), ...c })) ?? null;
+  changed && [...changed, ...[REPO, API].filter((repo) => !changed.some((c) => c.repo === repo)).map((repo) => ({ repo, files: [] }))]
+    .map((c) => ({ since: Object.fromEntries(sq.commitsToCompare(s).map((commit) => [commit, []])), ...c }));
 // The caller always says how the quest is paused and what git knows; here that is "not" and "nothing new" unless a test says it.
 const claim = (s, who, now) => sq.claim(s, who, { pause: null, ...now });
-const confirm = (s, who, now) => sq.confirm(s, who, { pause: null, ...now });
+const confirm = (s, who, now) => sq.confirm(s, who, { pause: null, quota: null, ...now });
 const schedule = (s, now) => sq.schedule(s, { pause: null, ...now });
 const nextStep = (s, now) => sq.nextStep(s, { pause: null, changed: git(s), ...now });
 const lock = (s, what) => sq.lock(s, { changed: git(s), ...what });
@@ -811,7 +812,10 @@ test('journey: when it fails and nothing stopped, it opens a fix, at most twice,
 test('journey: when a side quest stopped and it cannot pass, the report goes out and says what does not work', () => {
   let s = sq.stopSideQuest(finishQuest(begin(), 's2'), { quest: 's1', why: 'the API it needs does not exist' });
   assert.equal(nextStep(s).do, 'journey');
-  s = testCase(s, 'journey', 'fail', { why: 'nobody can sign in' });
+  assert.throws(() => testCase(s, 'journey', 'fail', { why: 'nobody can sign in' }), /"The house" stopped.*name the step.*`task`.*`cause` "s1"/, 'the script does not decide that by itself');
+  assert.throws(() => testCase(s, 'journey', 'fail', { cause: 's2' }), /"Trust" did not stop/);
+  assert.throws(() => testCase(s, 's2.1', 'fail', { cause: 's1' }), /only for the journey/);
+  s = testCase(s, 'journey', 'fail', { why: 'nobody can sign in', cause: 's1' });
   assert.deepEqual(lockedOnes(s), [false, true], 'what is finished stays finished');
   const r = mayFinish(s, { changed: undefined });
   assert.equal(r.ok, true);
@@ -850,6 +854,49 @@ test('quota: the last agent run is given once, also when two were reserved befor
 test('pause: a post does not wake a builder whose check just failed', () => {
   const s = sq.endLane(go(end(go(begin(), '1', 'builder', 'b1'), '1', 'builder', 'b1'), '1', 'checker', 'k1'), { task: '1', lane: 'checker', agent: 'k1', result: 'fail' });
   assert.equal(sq.holdsWake(sq.pause(null, { ...YOU, sideQuest: 's1' }), sq.agentsOf(s), { to: 'b1' }), true);
+});
+
+/** The journey fails, step 4 is fixed and its side quest finished again. */
+const journeyRound = (s, n) => lock(testCase(fixRound(testCase(s, 'journey', 'fail', { why: 'the streak is empty' }), '4', n), 's2.1', 'pass'), { quest: 's2', commit: 'late' });
+
+test('journey: a pass gives its two fixes back, so a much later failure is fixed too', () => {
+  let s = testCase(journeyRound(journeyRound(both(), 1), 2), 'journey', 'pass');
+  s = journeyRound(journeyRound(s, 3), 4);
+  assert.equal(s.cases.at(-1).stopped, null);
+  assert.equal(nextStep(s).do, 'journey');
+});
+
+test('journey: what the person opens for a fix gives it two new fixes', () => {
+  const final = testCase(journeyRound(journeyRound(both(), 1), 2), 'journey', 'fail', { why: 'the streak is empty' });
+  assert.ok(final.cases.at(-1).stopped);
+  let s = sq.reopen(final, { quest: 's2', why: 'I see it on my phone', fix: true });
+  assert.deepEqual([s.cases.at(-1).stopped, s.cases.at(-1).rounds], [null, 0]);
+  s = journeyRound(lock(testCase(fixRound(s, '4', 3), 's2.1', 'pass'), { quest: 's2', commit: 'late' }), 4);
+  assert.equal(s.cases.at(-1).stopped, null, 'one more failure is one more fix, not the end');
+  assert.ok(sq.reopen(final, { quest: 's2', why: 'checked again' }).cases.at(-1).stopped, 'only a fix does that');
+});
+
+test('git: a repo that is left out of what changed is not "nothing changed"', () => {
+  const s = both();
+  const ready = testCase(finishStep(finishStep(begin(), '1'), '2'), 's1.1', 'pass');
+  const only = (state) => git(state).filter((c) => c.repo === REPO);
+  assert.throws(() => sq.lock(ready, { quest: 's1', commit: 'late', changed: only(ready) }), /\/w\/api is missing/);
+  assert.match(sq.mayFinish(s, { changed: only(s) }).missing.join(), /\/w\/api is missing/);
+  assert.match(sq.nextStep(ready, { who: 's1', pause: null, changed: only(ready) }).text, /\/w\/api is missing/);
+  const tasks = finishQuest(begin(STEPS, [{ name: 'A', steps: '1' }, { name: 'B', coordinator: 'b', steps: '2, 3, 4' }], { kind: 'separate tasks', journey: '' }), 's1');
+  assert.throws(() => sq.deliver(tasks, { quest: 's1', post: 1, changed: only(tasks) }), /\/w\/api is missing/);
+});
+
+test('git: a file outside every plan holds up only the side quest that changed it, and the end of the quest', () => {
+  const ready = testCase(finishStep(finishStep(begin(), '1'), '2'), 's1.1', 'pass');
+  const changed = (ranges) => git(ready, [{ repo: REPO, files: ['src/p1/a.js', 'src/p2/a.js', 'README.md'], ranges }]);
+  assert.throws(() => lock(ready, { quest: 's1', commit: 'late', changed: changed({ s1: ['README.md'], s2: [] }) }), /README\.md changed/);
+  assert.throws(() => lock(ready, { quest: 's1', commit: 'late', changed: changed(undefined) }), /README\.md changed/, 'nobody said whose it is');
+  assert.throws(() => lock(ready, { quest: 's1', commit: 'late', changed: git(ready, [{ repo: REPO, files: ['src/p1/a.js', 'src/p2/a.js', 'src/p3/x.js'], ranges: { s1: ['src/p3/x.js'], s2: [] } }]) }), /src\/p3\/x\.js changed/, 'its own agent changed a file of another plan');
+  const s = lock(ready, { quest: 's1', commit: 'late', changed: changed({ s1: [], s2: ['README.md'] }) });
+  assert.ok(s.quests[0].locked);
+  assert.match(mayFinish(s, { changed: changed({ s1: [], s2: ['README.md'] }) }).missing.join('\n'), /README\.md changed, and no side quest has it/);
+  assert.match(mayFinish(s, { changed: changed({ s1: [], s2: [] }) }).missing.join('\n'), /README\.md changed/, 'also when nobody is known to have changed it');
 });
 
 test('reopen: a fix starts with the step that failed, and gives the fix rounds back', () => {
@@ -891,6 +938,7 @@ test('wrong use: what is left out or cannot be right is refused in words', () =>
   const s = begin();
   const who = { task: '1', lane: 'builder', agent: 'a', at: 1 };
   for (const call of [() => sq.schedule(s), () => sq.schedule(s, {}), () => sq.claim(s, who), () => sq.confirm(s, who, {}), () => sq.nextStep(s, { who: 's1' })]) assert.throws(call, /Say how the quest is paused/);
+  assert.throws(() => sq.confirm(s, who, { pause: null }), /Say what the quota is/);
   assert.throws(() => claim(s, { ...who, at: undefined }), /Say when/);
   for (const gone of ['live', 'at', 'startMs']) assert.throws(() => sq.recover(s, { live: [], at: 1, startMs: 1, [gone]: undefined }), /Say who is alive/);
   assert.equal(sq.quotaPause(null, { over: [], runs: 0, at: 1 }), null);
@@ -1086,7 +1134,14 @@ function run(seed, seen) {
     const journey = c.quest === null;
     const fail = journey ? brokenJourney || r.chance(bad) : r.chance(bad);
     if (fail) seen[journey ? 'journeyFailed' : 'caseFailed']++;
-    s = sq.recordCase(s, { id: c.id, result: fail ? 'fail' : 'pass', commit: real.head(), by, behind: [], why: 'x' });
+    const told = (more) => sq.recordCase(s, { id: c.id, result: fail ? 'fail' : 'pass', commit: real.head(), by, behind: [], why: 'x', ...more });
+    try { s = told(); } catch (e) {
+      // A part stopped: the tester has to say what it is, a step that is finished or the stopped part.
+      const cause = /`cause` "(s\d)"/.exec(e.message)?.[1] ?? assert.fail(e.stack);
+      const step = r.chance(0.5) && r.pick(s.tasks.filter((t) => isLocked(s, t.quest)));
+      seen[step ? 'journeyStep' : 'journeyCause']++;
+      s = told(step ? { task: step.id } : { cause });
+    }
     if (s.cases.find((x) => x.id === c.id).stopped) seen.journeyStopped++;
   };
   const read1 = (f, by) => { s = sq.recordCheck(s, { by, commit: real.head(), repo: f.repo, files: [f.path], behind: [] }); };
@@ -1249,7 +1304,7 @@ test('lists: a separate task that is finished has not reached the person until i
 
 test('random quests: they keep every rule at every step and come to an end', () => {
   const seen = Object.fromEntries(['shared', 'full', 'pausedMidStep', 'pausedStart', 'reopened', 'crashed', 'failed', 'recheck', 'unasked', 'finished', 'stopped',
-    'unrecorded', 'recordedLate', 'lateFail', 'caseFailed', 'journeyFailed', 'journeyStopped', 'ghost', 'takenOut'].map((what) => [what, 0]));
+    'unrecorded', 'recordedLate', 'lateFail', 'caseFailed', 'journeyFailed', 'journeyStopped', 'journeyStep', 'journeyCause', 'ghost', 'takenOut'].map((what) => [what, 0]));
   for (let seed = FIRST; seed <= LAST; seed++) run(seed, seen);
   // Without these the rules above would hold because nothing happened.
   for (const [what, times] of Object.entries(seen)) assert.ok(times >= 3, `too few runs had: ${what} (${JSON.stringify(seen)})`);

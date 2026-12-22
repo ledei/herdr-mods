@@ -50,7 +50,8 @@ You do four things: the order, conflicts between side quests, the final test of 
 
 - Start one coordinator for each side quest whose turn it is. When one is gone, start a new one. It needs only the lists.
 - After each finished side quest, have the journey tested on everything merged so far.
-- **When the journey fails,** record it with what does not work, and the step that has to fix it when the tester knows. The script opens that side quest again, else the one that began last. After two fixes, or when it cannot pass because a side quest stopped, the script records the journey itself as stopped. Then the report goes out all the same.
+- **When the journey fails,** record it with what does not work, and the step that has to fix it when the tester knows. The script opens that side quest again, else the one that began last. Each time the journey breaks it gets two fixes. After that the script records the journey itself as stopped, and the report goes out all the same.
+- **When it fails while a side quest is stopped,** the tester has to say which: the finished step that has to fix it (`task`), or the side quest that stopped (`cause`). Only with `cause` is it final.
 - **When a side quest stopped,** its unchecked work may not stay in the result unseen. Take it out, or let somebody who did not build it check it. Both are fine; choose what is best for the person.
 - With `separate tasks`: give the person the proof and report of each one as soon as it is finished.
 - When two side quests want different things, decide, and record the decision.

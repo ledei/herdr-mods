@@ -407,6 +407,7 @@ export function claim(state, { task, lane, agent, at }, now) {
  */
 export function confirm(state, { task, lane, agent }, now) {
   const { approved, pause, quota } = needPause(now);
+  if (quota === undefined) fail('Say what the quota is: `quota` is what checkQuota says, or null when the plan has no limit.');
   const s = open(state);
   const t = taskOf(s, task);
   if (t.lanes[lane]?.agent === agent && t.lanes[lane].state === 'running') return { state, go: true, why: null };
@@ -519,7 +520,7 @@ function openAgain(s, quest, t, why) {
 
 /**
  * Opens a side quest again: what was found by the person, or a check that has to be done once more. `fix` also asks for
- * a builder and gives the steps their fix rounds back. It starts with `task`, else with the step that is not finished
+ * a builder, and gives the steps and the journey their fix rounds back. It starts with `task`, else with the step that is not finished
  * (the one that failed), else with the last one.
  */
 export function reopen(state, { quest: id, why, task = null, fix = false }) {
@@ -534,7 +535,8 @@ export function reopen(state, { quest: id, why, task = null, fix = false }) {
   openAgain(s, quest, t, why);
   if (fix) {
     for (const x of mine) x.rounds = 0;
-    for (const c of s.cases) if (c.quest === quest.id && c.result) c.old = true;
+    for (const c of s.cases) if ([quest.id, null].includes(c.quest) && c.result) c.old = true;
+    for (const c of s.cases) if (c.quest === null) Object.assign(c, { rounds: 0, stopped: null });
   }
   quest.stopped = null;
   return s;
@@ -617,10 +619,11 @@ export function recordCheck(state, { by, commit, repo, files, behind }) {
 /**
  * The result of one case: `pass` or `fail`, by somebody who built none of it. `why` says what does not work, and `task`
  * which step has to fix it. A failed case opens its side quest for a fix. A failed journey opens the one that began last,
- * at most FIX_ROUNDS times. When that is used up, or a side quest stopped and no step is named, the journey itself is
- * recorded as stopped: the report may go out, and says what does not work.
+ * at most FIX_ROUNDS times until it passes again. When a side quest stopped, the tester has to say what it is: a finished
+ * step (`task`), or the side quest that stopped (`cause`). With `cause`, or when the rounds are used up, the journey itself
+ * is recorded as stopped: the report may go out, and says what does not work.
  */
-export function recordCase(state, { id, result, commit, by, behind, why = '', task = null }) {
+export function recordCase(state, { id, result, commit, by, behind, why = '', task = null, cause = null }) {
   const s = open(state);
   const c = s.cases.find((x) => x.id === id) ?? fail(`There is no case "${id}".`);
   if (result !== 'pass' && result !== 'fail') fail('A case ends with "pass" or "fail".');
@@ -628,23 +631,28 @@ export function recordCase(state, { id, result, commit, by, behind, why = '', ta
   const quest = c.quest === null ? null : questOf(s, c.quest);
   const t = task === null ? null : taskOf(s, task);
   if (t && quest && t.quest !== quest.id) fail(`${label(t)} is not in "${quest.name}".`);
+  if (cause !== null && quest) fail('`cause` is only for the journey.');
+  if (cause !== null && !stoppedBefore(s, questOf(s, cause))) fail(`"${questOf(s, cause).name}" did not stop, so it is not the cause.`);
   if (t && !quest && !questOf(s, t.quest).locked) fail(`"${questOf(s, t.quest).name}" is not finished, so ${label(t)} is open already. Leave \`task\` out.`);
   const rows = quest ? filesOf(s, quest) : s.files;
   mustBeSomebodyElse(rows, by, quest ? tasksOf(s, quest) : s.tasks);
   mustBeCurrent(s, rows, at, behind);
   Object.assign(c, { result, commit: at, by, why: result === 'fail' ? flat(why) || 'no reason given' : null, old: false, stopped: null });
   if (quest) fixFailedCase(s, quest, t);
-  else if (result === 'fail') fixJourney(s, c, t);
+  else if (result === 'fail') fixJourney(s, c, t, cause);
+  else c.rounds = 0;
   return s;
 }
-function fixJourney(s, c, task) {
-  const gone = s.quests.find((q) => stoppedBefore(s, q) && !q.locked);
+function fixJourney(s, c, task, cause) {
+  const gone = cause === null ? s.quests.find((q) => stoppedBefore(s, q) && !q.locked) : questOf(s, cause);
   const last = s.quests.filter((q) => q.locked).sort((a, b) => a.turn - b.turn).at(-1);
-  const t = task ?? (gone || !last ? null : tasksOf(s, last).at(-1));
-  if (!t || c.rounds >= FIX_ROUNDS) {
+  if (c.rounds >= FIX_ROUNDS || cause !== null) {
     c.stopped = { why: `${caseLack(c)}${gone ? `. "${gone.name}" stopped` : ''}${c.rounds ? `. ${c.rounds} fix rounds did not help` : ''}` };
     return;
   }
+  if (!task && gone) fail(`"${gone.name}" stopped, so nobody can tell from the lists what the journey needs. Record it again and name the step that has to fix it (\`task\`), or say that the side quest that stopped is the cause (\`cause\` "${gone.id}").`);
+  const t = task ?? (last && tasksOf(s, last).at(-1));
+  if (!t) return; // nothing is finished yet: the steps to come may be what it needs
   c.rounds++;
   openAgain(s, questOf(s, t.quest), t, caseLack(c));
   toBuilder(t);
@@ -684,23 +692,26 @@ export function commitsToCompare(state) {
 
 /**
  * What git knows and the lists do not, for one side quest, or for everything when `id` is null; one line each, with what to
- * do. `changed` is the real change, one entry for each repo: { repo, files, since }. `files` are the files changed from the
- * first commit to the one that is finished, and `since` has, for each of commitsToCompare that this repo knows, the files
- * changed from there to the same end: { <commit>: [file] }.
+ * do. `changed` is the real change, one entry for each repo: { repo, files, since, ranges }. `files` are the files changed
+ * from the first commit to the one that is finished, and `since` has, for each of commitsToCompare that this repo knows, the
+ * files changed from there to the same end: { <commit>: [file] }. `ranges` has the files changed on the branches of each side
+ * quest, { <id>: [file] }: a file that another one still has to record holds up only that one, and the end of the quest.
  */
 function notOnLists(state, changed, id = null) {
   if (!Array.isArray(changed)) return ['the changed files are not known: git has to list them from the first commit to the last'];
   const lacks = [];
-  const repos = changed.map(({ repo, files, since = {} }) => ({
+  const repos = changed.map(({ repo, files, since = {}, ranges = null }) => ({
     root: placeIn(state, repo, '.').repo,
     files: files.map((file) => placeIn(state, repo, file)),
+    mine: ranges && new Set(list(ranges[id]).map((file) => placeIn(state, repo, file).path)),
     since: new Map(Object.entries(since).map(([commit, later]) => [commit, later.map((file) => placeIn(state, repo, file).path)])),
   }));
   const isMine = (questIds) => (id === null ? questIds.some((q) => questOf(state, q).locked) : questIds.includes(id));
-  for (const { files } of repos) {
+  for (const repo of state.repos) if (!repos.some((x) => x.root === repo)) lacks.push(`${repo} is missing from the changed files: git has to list them there too`);
+  for (const { files, mine } of repos) {
     for (const place of files.filter((f) => !rowOf(state, f))) {
       const planned = state.tasks.filter((t) => t.owns.some((o) => within(place, o))).map((t) => t.quest);
-      if (id === null || !planned.length || planned.includes(id)) lacks.push(`${shown(state, { ...place, path: place.name })} changed, and no side quest has it on its list: record the change with its commit`);
+      if (id === null || planned.includes(id) || (mine ? mine.has(place.path) : !planned.length)) lacks.push(`${shown(state, { ...place, path: place.name })} changed, and no side quest has it on its list: record the change with its commit`);
     }
   }
   for (const f of state.files.filter((x) => x.check)) {
