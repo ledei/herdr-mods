@@ -306,6 +306,22 @@ test("Browser publishes the helper's id and every agent's tabs, in all chats, fo
   assert.deepEqual(pub.agents, []); // none of them is in the herdr tab in front
 });
 
+test("Browser copy with no connection never overwrites what the connected copy published", () => {
+  const { b: old, cx } = makeBrowser();
+  const { b: live, cx: cx2 } = makeBrowser();
+  const groups = (id) => [{ id: "user", owner: "user", tabs: [] }, { id: "t:t5", owner: "agent", terminal: "t5", tabs: [{ id, url: "", title: "", active: true }] }];
+  const pub = () => { const p = mockEnv.shared.get("browser.tabs"); return [p.helper, p.own]; };
+  old.nativeEvent({ ev: "groups", helper: "h1", shown: "user", groups: groups("a1") }, cx);
+  old.nsock = null; // its helper quit; the other copy is connected to the next one
+  live.nativeEvent({ ev: "groups", helper: "h2", shown: "user", groups: groups("a2") }, cx2);
+  old.lastPublishedTabs = ""; // what it would publish differs: another space, herdr tab or panes
+  old.publishTabs();
+  assert.deepEqual(pub(), ["h2", ["browser-agent:t:t5:a2"]]);
+  old.nsock = {}; // connected again: it publishes what the helper tells it
+  old.nativeEvent({ ev: "groups", helper: "h2", shown: "user", groups: groups("a3") }, cx);
+  assert.deepEqual(pub(), ["h2", ["browser-agent:t:t5:a3"]]);
+});
+
 test("Browser marks the person's own address bar and reload keys, never an agent's or a link's page", () => {
   const { b, cx, sent } = makeBrowser();
   b.navigate("example.com", cx);

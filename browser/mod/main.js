@@ -490,8 +490,9 @@ export default class Browser extends View {
   }
 
   // Publishes user tab titles and active-tab agent browser tabs for panel-header.
+  // Only while connected: an old helper's id would tell panel-header that a live pause is of an earlier run, and end it.
   publishTabs() {
-    if (!Array.isArray(this.groups)) return;
+    if (!this.nsock || !Array.isArray(this.groups)) return;
     const titles = {};
     let urlsDirty = false;
     for (const tab of this.groups.find((g) => g.id === "user")?.tabs ?? []) {
