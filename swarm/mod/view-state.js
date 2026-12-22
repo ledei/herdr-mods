@@ -112,8 +112,8 @@ export function normalizeStatus(member) {
   if (member.status === "killed") return "killed";
   if (member.rateLimit) return "rate_limited";
   const live = member.live?.status || member.status || "waiting";
-  // A chat somebody closed does nothing, whatever the member file still says. (One that closed by itself, "exited", died at it.)
-  const closed = isClosed(member) && member.live.reason !== "exited";
+  // A chat whose terminal ended does nothing, whatever the member file still says; troubleOf says whether it crashed.
+  const closed = isClosed(member);
   if (!closed && (live === "working" || live === "starting")) return "working";
   if (!closed && (live === "blocked" || live === "error")) return "blocked";
   if (live === "done" || live === "completed") return "done";
@@ -213,13 +213,13 @@ export function isGone(m) {
 }
 
 /**
- * Why a member can't go on, for the Hall: "crashed" (its chat closed by itself with no done post; hc says "exited", and
- * "killed" when somebody closed it), "stuck" (its last word was "blocked", or everybody waits while a message to it lies
+ * Why a member can't go on, for the Hall: "crashed" (its terminal ended with no done post, whatever hc's reason, a restart
+ * of the Mac too; only "killed" means somebody closed it), "stuck" (its last word was "blocked", or everybody waits while a message to it lies
  * unread), else null. Waiting for the person and out of quota are states of their own.
  */
 function troubleOf(selected, name, m) {
   if (m.status === "killed" || m.rateLimit || everDone(selected, name)) return null;
-  if (isClosed(m)) return m.live.reason === "exited" ? "crashed" : null;
+  if (isClosed(m)) return m.live.reason && m.live.reason !== "killed" ? "crashed" : null; // no reason: not known
   if (normalizeStatus(m) !== "waiting") return null;
   const last = [...(selected.posts || [])].reverse().find((p) => p?.from === name);
   return last?.kind === "blocked" || selected.stall?.unreadMentions?.[name]?.length ? "stuck" : null;
@@ -476,7 +476,7 @@ function planStepProgress(selected, planSteps) {
     const m = members[name];
     if (!m) return null;
     const live = isGone(m) ? "gone" : normalizeStatus(m);
-    const open = notPassed(posts, name, m), trouble = Boolean(troubleOf(selected, name, m));
+    const open = notPassed(posts, name, m), why = troubleOf(selected, name, m), trouble = Boolean(why);
     const done = !open && (hasDonePost(posts, name) || Boolean(proofOf(posts, name)?.merged));
     const reviewed = !done && !open && /^(reviewer|verifier)$/i.test(String(m.role || "")) && live !== "working" && posts.some((p) => p?.from === name && p.kind === "review");
     return {
@@ -485,6 +485,8 @@ function planStepProgress(selected, planSteps) {
       done: done || reviewed,
       viaReview: reviewed,
       trouble: trouble && !reviewed,
+      // Its terminal ended with work in hand, however that happened: nobody is at that part, and it is not done.
+      died: why === "crashed" && /^(working|starting|blocked|error)$/.test(m.live.status || m.status),
     };
   };
   const steps = planSteps.map((s, i) => {
@@ -492,7 +494,7 @@ function planStepProgress(selected, planSteps) {
     const names = workers.filter((w) => members[w]), states = names.map(stateOf);
     const status = states.some((x) => x.blocked) ? "blocked"
       : states.some((x) => x.working && !x.trouble) ? "working"
-        : states.some((x) => x.working) ? "blocked" // it died at work
+        : states.some((x) => x.working || x.died) ? "blocked" // it died at work
           : states.some((x) => x.done) ? "done"
             : states.some((x) => x.trouble) ? "blocked"
               : "pending";
@@ -574,6 +576,10 @@ export function questSummary(selected, workerNodes = [], chatTerminals = []) {
   const atKeep = gateOf(selected.plan).stage === "keep";
   const planDone = allShownDone && (!viaReview || atKeep) && !extra?.running;
   const coordTerminal = selected.coordinatorTerminal || selected.plan?.coordinator?.terminal || null;
+  // A question has an answer to accept, not work: the recipe says so, or only readers took part and there is no plan.
+  const took = Object.values(selected.members ?? {});
+  const question = selected.plan?.recipe === "question"
+    || (!selected.plan?.recipe && !selected.planSteps?.length && took.length > 0 && took.every((m) => m.workspace === "reviewer"));
   return {
     swarmId: selected.swarmId,
     title: selected.plan?.title || selected.swarmId,
@@ -582,7 +588,7 @@ export function questSummary(selected, workerNodes = [], chatTerminals = []) {
     totalCount,
     planDone,
     reviewPending: allShownDone && viaReview && !atKeep,
-    complete: planDone && Boolean(coordTerminal) && chatTerminals.includes(coordTerminal),
+    complete: planDone && (!question || atKeep) && Boolean(coordTerminal) && chatTerminals.includes(coordTerminal),
     ...(extra ? { extra } : {}),
     ...(gateOf(selected.plan).stage === "keep" ? { keep: true } : {}),
     ...(selected.planSteps?.length ? { fromPlan: true } : {}),
@@ -770,11 +776,14 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
       actionTarget: first ? { name: first.name, provider: first.suggestedProvider } : null,
     };
   } else if (selected.stall?.stalled) {
+    // A nudge reaches nobody whose terminal is gone (`stall.stopped`: the engine's own list of those).
+    const stopped = new Set(selected.stall.stopped ?? []);
+    const there = Object.entries(selected.members ?? {}).some(([name, m]) => m.status !== "killed" && !isClosed(m) && !isGone(m) && !stopped.has(name));
     alert = {
       kind: "stall",
       text: selected.stall.reason || "Swarm appears stalled.",
-      actionLabel: selected.readOnly ? null : "Nudge @all",
-      actionTarget: selected.readOnly ? null : { nudge: true },
+      actionLabel: selected.readOnly || !there ? null : "Nudge @all",
+      actionTarget: selected.readOnly || !there ? null : { nudge: true },
     };
   }
 

@@ -157,7 +157,8 @@ export default class SwarmStudio extends View {
     this.sideMemos = new Map();
     this.savedSides = {};
     this.reports = [];
-    this.meet = new Map(); // side coordinators planning at the Council: name -> when they last wrote to each other
+    this.silent = false; // the last poll had no word from hc
+    this.meet = new Map(); // side coordinators planning at the Council: name -> { at: their last post to each other, peers }
     this.seenNames = null;
     this.pauseError = null;
     this.notClosed = null;
@@ -520,9 +521,10 @@ export default class SwarmStudio extends View {
       if (now - (post.ts || now) > FRESH_MS) continue;
       const to = Array.isArray(post.to) ? post.to : [];
       // Side coordinators who write to each other plan at the Council (board SideQuests), and the post is said there.
-      const peers = this.leadsSideQuest(post.from) ? to.filter((t) => t !== post.from && this.leadsSideQuest(t)) : [];
+      const peers = !to.includes("coordinator") && this.leadsSideQuest(post.from) ? to.filter((t) => t !== post.from && this.leadsSideQuest(t)) : [];
       if (peers.length) {
-        for (const name of [post.from, ...peers]) this.meet.set(name, post.ts || now);
+        const together = [post.from, ...peers];
+        for (const name of together) this.meet.set(name, { at: post.ts || now, peers: new Set([...(this.meet.get(name)?.peers ?? []), ...together.filter((o) => o !== name)]) });
         if (!first && this.house === "main") this.errandQueue.push({ from: post.from, to: to.filter((t) => t !== post.from), text: String(post.text || ""), at: now, meet: true });
         continue;
       }
@@ -565,7 +567,7 @@ export default class SwarmStudio extends View {
 
   /** The planning is over for whoever has written nothing to another side coordinator for a while, once they have spoken. */
   endPlanning(now) {
-    for (const [name, at] of this.meet) {
+    for (const [name, { at }] of this.meet) {
       const a = this.actors.get(name);
       if (now - at > FRESH_MS && !a?.errand && !a?.say) this.meet.delete(name);
     }
@@ -813,6 +815,7 @@ export default class SwarmStudio extends View {
         const res = await exec(this.swarmBin(), args, { timeout: 8000 });
         if (res.code === 0 && res.stdout) {
           const parsed = JSON.parse(res.stdout);
+          this.keepLive(parsed);
           this.snapshot = parsed;
           this.syncPlanFile(parsed?.selected?.plan, cx); // first: Approve waits for it
           this.logSteps(parsed?.selected);
@@ -836,6 +839,14 @@ export default class SwarmStudio extends View {
         this.paint(cx);
       }
     });
+  }
+
+  /** hc answering nothing says nothing about anybody: the first such poll keeps what was known, the next shows what it has. */
+  keepLive(next) {
+    const members = next?.selected?.members, ran = Object.values(members ?? {}).filter((m) => m.terminal && m.status !== "killed");
+    const silent = ran.length > 0 && ran.every((m) => !m.live), last = this.snapshot?.selected;
+    if (silent && !this.silent && last?.swarmId === next.selected.swarmId) for (const [name, m] of Object.entries(members)) m.live ??= last.members?.[name]?.live;
+    this.silent = silent;
   }
 
   runSwarmCall(tool, payload, label, cx, onDone = null, onFail = null) {

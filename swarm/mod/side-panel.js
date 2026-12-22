@@ -23,6 +23,8 @@ export function tabRow({ main, tabs }, picked, pick) {
     return button(`side-tab-${id}`, `${t.name}, ${t.words}`, (cx) => pick(id, cx)).selected(on).tooltip(`${t.name}: ${t.words}`)
       .flex().flex_col().flex_1().min_w(0).max_w(230).min_h(44).px(10).py(6).gap(2).items_start().justify_center().rounded(8)
       .border_color(on ? EDGE : NONE).bg(on ? TAB_COLORS.picked : NONE).when(!on, (e) => e.hover((s) => s.bg(TAB_COLORS.hover)))
+      // Where the tabs are narrow, "needs you" takes room from the others before a name is cut.
+      .when(Boolean(t.tail), (e) => e.min_w(150))
       .child(div().w_full().truncate().text_size(12.5).font_semibold().text_color(on ? TAB_COLORS.pickedName : TAB_COLORS.name).child(name))
       .child(h_flex().w_full().min_w(0).gap(5).items_center()
         .child(div().flex_none().w(6).h(6).rounded_full().bg(t.dot))

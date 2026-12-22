@@ -353,7 +353,7 @@ test("the main tab says who needs you, as the board does", () => {
   assert.equal(v.tabs[0].dot, "#f5b86a");
   assert.equal(sideView(many(1)).main.ask, false);
   assert.equal(sideView(many(1)).main.dot, "#34d399");
-  assert.equal(sideView({ sideQuests: [quest({ state: "needs" }), quest({ id: "s2", state: "needs" })] }).main.words, "2 side quests need you");
+  assert.equal(sideView({ sideQuests: [quest({ state: "needs" }), quest({ id: "s2", state: "needs" })] }).main.words, "2 need you");
   assert.equal(sideView({ sideQuests: [quest({ state: "done" })] }).tabs[0].dot, "#34d399");
 });
 
@@ -1064,3 +1064,161 @@ test("panel: an old exchange seats nobody when the panel opens", () => panel((op
   assert.equal(cardOf(p, "trust"), null);
   assert.equal(p.view.meet.size, 0);
 }));
+
+// ---- fix round 2 ----
+
+const ended = (name, role, reason) => ({ ...member(name, role), live: { state: "finished", reason, status: null } });
+// The engine judges by the state, whatever the reason; only "killed" (somebody closed it) is no crash.
+const DIED = ["exited", "stopped_by_restart", "holder_lost", "spawn_failed", "a_reason_hc_adds_later"];
+const troubleIn = (p, name) => p.view.viewState().hallNodes.find((n) => n.name === name)?.trouble ?? null;
+
+test("panel: every ended terminal but a closed one counts as a crash, with and without side quests", () => panel((open) => {
+  for (const reason of [...DIED, "killed"]) {
+    const died = DIED.includes(reason), members = { ...TEAM(), t1: ended("t1", "worker", reason) };
+    const p = open();
+    assert.equal(tabSays(p.show(snap(view1(), { members })), "s1") === "Trust, crashed: t1", died, reason);
+    const plain = open();
+    plain.show(snap(null, { members }));
+    assert.equal(troubleIn(plain, "t1"), died ? "crashed" : null, `${reason} without side quests`);
+  }
+}));
+
+test("panel: Nudge @all is not offered when nobody it would reach is there", () => panel((open) => {
+  const stall = { stalled: true, reason: "All workers idle with unread mentions." };
+  const offered = (members, stopped) => {
+    const p = open(), s = snap(null, { members });
+    s.selected.stall = { ...stall, ...(stopped ? { stopped } : {}) };
+    p.show(s);
+    return p.view.viewState().alert.actionLabel;
+  };
+  const down = () => Object.fromEntries(Object.entries(TEAM()).map(([n, m]) => [n, ended(n, m.role, "stopped_by_restart")]));
+  assert.equal(offered(down()), null);
+  assert.equal(offered({ ...down(), t1: { ...TEAM().t1, status: "killed" } }), null);
+  assert.equal(offered({ ...down(), t1: TEAM().t1 }), "Nudge @all");
+  assert.equal(offered({ ...down(), t1: TEAM().t1 }, ["t1"]), null, "the engine says its terminal is gone");
+}));
+
+test("panel: a report that also names another side coordinator still goes to the map", () => panel((open) => {
+  const p = open();
+  posted(p, [post(1, "trust", ["coordinator", "tools"], "Trust is done")]);
+  p.step(2);
+  assert.equal(p.view.hallRooms.placements.get("coordinator").slot, "map-1");
+  assert.equal(p.view.meet.size, 0);
+}));
+
+/** Trust and Toolbox planning at the table, then the board as `after` says. Who of the two still sits there. */
+const planningThen = (open, after = {}, view = HALL_VIEW(), to = ["tools"]) => {
+  const p = open();
+  posted(p, [post(1, "trust", to)]);
+  p.step(30);
+  assert.deepEqual([cardOf(p, "trust"), cardOf(p, "tools")], ["council", "council"]);
+  p.show(snap(view, { members: { ...TEAM(), ...after }, posts: [post(1, "trust", to)] }));
+  p.step(30);
+  return ["trust", "tools"].filter((n) => cardOf(p, n) === "council");
+};
+
+test("panel: a side coordinator goes back when the one it plans with can't", () => panel((open) => {
+  const paused = () => { const v = HALL_VIEW(); v.sideQuests[1].paused = { by: "you", finishing: [] }; return v; };
+  const out = { ...member("tools", "coordinator"), rateLimit: { limited: true } };
+  for (const [what, after, view] of [["crashed", { tools: gone("tools", "coordinator") }], ["closed", { tools: { ...member("tools", "coordinator"), status: "killed" } }], ["out of quota", { tools: out }], ["paused", {}, paused()]]) {
+    assert.deepEqual(planningThen(open, after, view), [], what);
+  }
+  assert.deepEqual(planningThen(open, { tools: member("tools", "coordinator", "blocked") }), ["trust", "tools"], "needing you, it sits there too");
+  const owed = () => { const v = HALL_VIEW(); v.sideQuests[1].state = "needs"; v.sideQuests[1].needs = ["tools"]; return v; };
+  assert.deepEqual(planningThen(open, { tools: out }, owed()), ["trust", "tools"], "out of quota but waiting for you, it sits there too");
+}));
+
+test("panel: two of three go on planning when the third can't", () => panel((open) => {
+  const view = () => { const v = HALL_VIEW(); v.sideQuests.push({ id: "s3", name: "Proof", state: "working", working: 1 }); v.members.proofs = "s3"; return v; };
+  const members = { ...TEAM(), proofs: member("proofs", "coordinator") };
+  const p = open();
+  const posts = [post(1, "trust", ["tools", "proofs"])];
+  posted(p, posts, members, view());
+  p.step(30);
+  p.show(snap(view(), { members: { ...members, proofs: gone("proofs", "coordinator") }, posts }));
+  p.step(30);
+  assert.deepEqual(["trust", "tools", "proofs"].map((n) => cardOf(p, n)).filter((c) => c === "council").length, 2);
+}));
+
+test("panel: one poll without an answer from hc keeps needs you and crashed, the second shows what it knows", () => panel(async (open) => {
+  const p = open(), jobs = [], cx = { ...p.cx, spawn: (f) => jobs.push(f) };
+  const poll = async (data) => { globalThis.__answer = answer(data); p.view.spawnRefresh(cx, [], "t1|/x"); await jobs.pop()(cx); return p.view.render(cx); };
+  const live = (status) => ({ state: "live", status });
+  const heard = { ...TEAM(), t1: { ...member("t1", "worker"), live: live("blocked") }, o1: gone("o1", "worker") };
+  const silent = Object.fromEntries(Object.entries(heard).map(([n, { live: _, ...m }]) => [n, m]));
+  const says = (tree) => [tabSays(tree, "s1"), tabSays(tree, "s2")];
+  const known = ["Trust, needs you: t1", "Toolbox, crashed: o1"];
+  assert.deepEqual(says(await poll(snap(view1(), { members: heard }))), known);
+  assert.deepEqual(says(await poll(snap(view1(), { members: structuredClone(silent) }))), known, "first silent poll");
+  assert.doesNotMatch(says(await poll(snap(view1(), { members: structuredClone(silent) }))).join(), /needs you|crashed/, "second");
+  assert.deepEqual(says(await poll(snap(view1(), { members: heard }))), known);
+}));
+
+test("panel: the main tab counts people, as many as need you", () => panel((open) => {
+  const blocked = (name, role = "worker") => member(name, role, "blocked");
+  const view = () => { const v = view1(); v.members.t2 = "s1"; return v; };
+  const p = open();
+  p.show(snap(view(), { members: { ...TEAM(), t1: blocked("t1"), t2: blocked("t2"), scout: blocked("scout", "researcher") } }));
+  const tree = p.step(5);
+  assert.equal(tabSays(tree, "main"), "Main hall, 3 need you");
+  assert.equal(["t1", "t2", "scout"].filter((n) => cardOf(p, n) === "council").length, 3);
+}));
+
+test("panel: the main tab takes the room it needs before it shortens a name", () => panel((open) => {
+  const width = (members) => byId(open().show(snap(view1(), { members })), "side-tab-main").calls.filter((c) => c[0] === "min_w").at(-1)[1];
+  assert.equal(width({ ...TEAM(), t1: member("t1", "worker", "blocked") }), 150);
+  assert.equal(width(TEAM()), 0);
+}));
+
+test("panel: a coordinator finishes what it is saying before it leaves the table", () => panel((open) => clock(async (ahead) => {
+  const p = open();
+  posted(p, [post(1, "trust", ["tools"])]);
+  const speaking = () => { const a = p.view.actors.get("trust"); return Boolean(a?.errand || a?.say); };
+  for (let i = 0; i < 60 && !speaking(); i++) p.step();
+  assert.ok(speaking(), "speaking");
+  ahead(91);
+  p.step();
+  assert.ok(p.view.meet.has("trust"));
+  assert.equal(cardOf(p, "trust"), "council");
+})));
+
+test("panel: a planning post to somebody who never comes does not wait for ever", () => panel((open) => clock(async (ahead) => {
+  const p = open();
+  posted(p, [post(1, "trust", ["tools"])], { ...TEAM(), tools: gone("tools", "coordinator") });
+  p.step(2);
+  assert.equal(p.view.errandQueue.length, 1);
+  ahead(36);
+  p.step();
+  assert.equal(p.view.errandQueue.length, 0);
+})));
+
+test("panel: the orchestrator goes back when the reporting coordinator runs out of quota", () => panel((open) => {
+  const p = open(), posts = [post(1, "trust", ["coordinator"], "Trust is done")];
+  posted(p, posts);
+  p.step(2);
+  p.show(snap(HALL_VIEW(), { members: { ...TEAM(), trust: { ...member("trust", "coordinator"), rateLimit: { limited: true } } }, posts }));
+  p.step();
+  assert.equal(p.view.hallRooms.placements.get("coordinator").slot, "keep-1");
+}));
+
+test("a tab does not say needs you when nobody of its side quest sits at the Council", () => {
+  const v = sideView({ sideQuests: [quest({ state: "needs" })] }, { asking: [], crashed: [] });
+  assert.equal(v.tabs[0].ask, false);
+  assert.equal(v.main.ask, false);
+});
+
+test("whoever plans at the table says talking, also while waiting", () => {
+  assert.equal(doing({ meeting: true, status: "waiting" }, "council"), "talking");
+});
+
+test("panel: however an agent's terminal ended, its unfinished part is not done and it does not count as running", async () => {
+  const { buildStudioViewState, questSummary, assignBays } = await import("../mod/view-state.js");
+  const at = (name, role, reason) => ({ ...member(name, role), status: "working", live: { state: "finished", reason, status: null } });
+  const members = (reason) => ({ a: at("a", "builder", reason), b: { ...member("b", "builder"), live: { state: "live", status: "idle" } }, c: at("c", "builder", reason) });
+  for (const reason of DIED) {
+    const selected = { swarmId: "q", plan: { title: "Q", stage: "forge" }, members: members(reason), planSteps: [{ id: 1, title: "Build it", workers: ["a", "b"] }], posts: [{ seq: 1, from: "b", kind: "done", text: "Done." }] };
+    const view = buildStudioViewState({ selected }, {}, Date.now()), pill = questSummary(selected, assignBays(selected).workers, []);
+    assert.deepEqual([view.progress.steps[0].status, pill.steps[0].status, view.now], ["blocked", "blocked", "Crashed: Build it"], `${reason}: it died at work`);
+    assert.deepEqual([view.stats.working, view.progress.extra.running, pill.extra.running], [0, 0, 0], `${reason}: nobody dead is running`);
+  }
+});

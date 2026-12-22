@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import module from "node:module";
+import { questSummary, assignBays } from "../../swarm/mod/view-state.js";
 
 function makeEl(kind) {
   const node = { kind, id: null, children: [], handlers: {}, calls: [] };
@@ -420,4 +421,16 @@ test("with no agent terminal in the tab, the Quest panel opens where the person 
     await press(view, cx);
     assert.deepEqual(globalThis.__exec[1][1], ["open", "quest", "--active"]);
   } finally { delete globalThis.__agents; hooks.deregister(); }
+});
+
+test('Complete quest is offered for a question only once its report is out', () => {
+  const sel = ({ recipe, stage = 'forge', workspace = 'reviewer' }) => ({ swarmId: 's', coordinatorTerminal: 't1', plan: { stage, ...(recipe ? { recipe } : {}) },
+    members: { map: { status: 'killed', workspace }, risk: { status: 'killed', workspace: 'reviewer' } },
+    posts: [{ from: 'map', kind: 'done', text: 'read it' }, { from: 'risk', kind: 'done', text: 'read it' }] });
+  const offered = (over) => { const s = sel(over), q = questSummary(s, assignBays(s).workers, ['t1']); assert.equal(q.planDone, true); return q.complete; };
+  assert.equal(offered({ recipe: 'question' }), false);
+  assert.equal(offered({ recipe: 'question', stage: 'keep' }), true);
+  assert.equal(offered({ stage: 'archive' }), false, 'no plan file, only readers: a question');
+  assert.equal(offered({ workspace: 'worktree' }), true, 'somebody wrote: not a question');
+  assert.equal(offered({ recipe: 'build' }), true);
 });

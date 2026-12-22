@@ -128,10 +128,10 @@ export function sideView(input, opts = {}) {
   const total = listOf(input).length, more = total - n, pause = pauseControl(input.paused, opts);
   const running = `${total} side quest${total === 1 ? "" : "s"}${more ? `, ${more} not shown` : ""}`;
   const finishing = names(input.paused?.finishing).length > 0 || all.some((q) => q.finishing);
-  // Who waits for you in a side quest, and who of no side quest on show.
-  const theirs = all.filter(asks), ids = new Set(all.map((q) => q.id).filter(Boolean)), others = (opts.asking ?? []).filter((a) => !ids.has(a.quest));
-  const waiting = theirs.length + others.length, tail = waiting === 1 ? "needs you" : "need you";
-  const who = waiting === 1 ? cut(theirs[0]?.name ?? others[0].name) : others.length ? `${waiting}` : `${waiting} side quests`;
+  // The main tab counts people, as many as wait for you. One alone goes by its side quest's name, else by its own.
+  const askers = opts.asking ?? all.filter(asks).map((q) => ({ name: q.name, quest: q.id }));
+  const waiting = askers.length, tail = waiting === 1 ? "needs you" : "need you";
+  const who = waiting === 1 ? cut(all.find((q) => q.id && q.id === askers[0].quest)?.name ?? askers[0].name) : `${waiting}`;
   const ask = waiting ? `${who} ${tail}` : null;
   return {
     show: true,
@@ -176,7 +176,8 @@ export function screens(input, { seated = false, reduced = false, asking, crashe
 /**
  * view-state's hallNodes, split by house with `selected.hallView` (side quests, plus `members`: agent name to side quest
  * id). The main hall holds the orchestrator, everybody without a side quest, and whoever is done, waits for the person or
- * rests because of a pause, and the side coordinators named in `meeting` while they plan together; a side quest's house
+ * rests because of a pause, and the side coordinators in `meeting` (name -> { peers }) while they plan with somebody who
+ * can come; a side quest's house
  * holds the rest of its agents, its coordinator at the desk. Returns { main: [node], sides: { id: [node] }, asking,
  * crashed }, the last two [{ name, quest }]: who waits for the person and who crashed, `quest` null for no side quest.
  * Without side quests and without a pause `main` is `nodes` itself.
@@ -188,23 +189,30 @@ export function houses(nodes, view, { meeting } = {}) {
   if (!quests.size && !whole) return { main: nodes, sides: {}, asking, crashed };
   const questOf = (name) => (Object.hasOwn(members, name) && quests.has(members[name]) ? members[name] : null);
   const sides = Object.fromEntries([...quests.keys()].map((id) => [id, []])), main = [];
+  const factsOf = (n) => {
+    const id = questOf(n.name), quest = id === null ? null : quests.get(id), leads = quest !== null && n.role === "coordinator";
+    const asks = !n.trouble && (n.status === "blocked" || names(quest?.needs).includes(n.name));
+    const pause = knownPause(quest?.paused) ? quest.paused : whole;
+    // Paused: it rests once the pause no longer lists it (a side coordinator for its whole side quest). Unknown: it works on.
+    const finishing = Array.isArray(pause?.finishing) ? names(pause.finishing) : null;
+    const rests = finishing !== null && !asks && !n.trouble && n.status !== "done" && n.status !== "rate_limited"
+      && !finishing.some((x) => x === n.name || (leads && questOf(x) === id));
+    return { id, quest, leads, asks, rests, away: rests || Boolean(n.trouble) || Boolean(n.gone) || n.status === "rate_limited" };
+  };
+  const facts = new Map(nodes.filter((n) => !n.isCoordinator).map((n) => [n.name, factsOf(n)]));
+  // Somebody who waits for you sits at the table too; a partner who can't come leaves nobody to plan with.
+  const comes = (name) => Boolean(facts.get(name)) && (facts.get(name).asks || !facts.get(name).away);
   for (const n of nodes) {
     if (n.isCoordinator) {
       if (n.status === "blocked") asking.push({ name: "Orchestrator", quest: null });
       main.push(quests.size ? { ...n, title: "Orchestrator" } : n);
       continue;
     }
-    const id = questOf(n.name), quest = id === null ? null : quests.get(id), leads = quest !== null && n.role === "coordinator";
-    const asks = !n.trouble && (n.status === "blocked" || names(quest?.needs).includes(n.name));
-    const pause = knownPause(quest?.paused) ? quest.paused : whole;
-    // Finishing is what the data says; when it says nothing, nobody is moved. A coordinator waits for its side quest.
-    const finishing = Array.isArray(pause?.finishing) ? names(pause.finishing) : null;
-    const rests = finishing !== null && !asks && !n.trouble && n.status !== "done" && n.status !== "rate_limited"
-      && !finishing.some((x) => x === n.name || (leads && questOf(x) === id));
+    const { id, quest, leads, asks, rests, away } = facts.get(n.name);
     if (asks) asking.push({ name: n.name, quest: id });
     if (n.trouble === "crashed") crashed.push({ name: n.name, quest: id });
     // Waiting for you, a pause and whatever stops it keep an agent from the planning. There it goes by its side quest's name.
-    const plans = !asks && !rests && !n.trouble && !n.gone && n.status !== "rate_limited" && Boolean(meeting?.has(n.name));
+    const plans = !asks && !away && [...(meeting?.get(n.name)?.peers ?? [])].some(comes);
     const node = asks ? { ...n, status: "blocked" } : rests ? { ...n, resting: true } : plans ? { ...n, meeting: true, title: quest?.name } : n;
     if (id === null || asks || rests || plans || (n.status === "done" && !n.trouble)) main.push(node);
     else sides[id].push(leads ? { ...node, desk: true } : node);
