@@ -602,6 +602,47 @@ test('next step: the orchestrator orders, replaces a lost coordinator and ends w
   assert.deepEqual([next(list, { live: ['b'] }).do, next(list, { live: ['b'] }).task], ['start', '1'], 'a task without a coordinator is started from the main hall');
 });
 
+test('orchestrator gone: whoever has finished starts what became ready, and every side quest still ends', () => {
+  const quests = [{ name: 'A', coordinator: 'a', steps: '1, 2' }, { name: 'B', coordinator: 'b', steps: '3, 6', after: 'A' }, { name: 'C', coordinator: 'c', steps: '4, 7', after: 'B' }, { name: 'Typo', steps: '5', after: 'A' }];
+  let s = begin([1, 2, 3, 4, 5, 6, 7].map((id) => ({ id })), quests, { kind: 'separate tasks', journey: '' });
+  // It started one coordinator and stopped. From here only coordinators ask for the next step.
+  const live = ['a'];
+  let agents = 0;
+  for (let n = 0; n < 300 && s.quests.some((q) => !q.locked); n++) {
+    s = json(s);
+    const awake = s.quests.filter((q) => live.includes(q.coordinator)).map((q) => sq.nextStep(s, { who: q.id, live }));
+    const step = awake.find((x) => !['wait', 'nothing'].includes(x.do));
+    if (step?.do === 'coordinator') { live.push(s.quests.find((q) => q.id === step.quest).coordinator); continue; }
+    if (step?.do === 'start') { s = go(s, step.task, step.lane, `w${++agents}`); continue; }
+    if (step?.do === 'lock') { s = sq.lock(s, { quest: step.quest, commit: 'c' }); continue; }
+    const t = s.tasks.find((x) => LANES.some((l) => x.lanes[l]?.state === 'running'));
+    assert.ok(t, `nobody goes on: ${JSON.stringify(awake)}`);
+    const lane = LANES.find((l) => t.lanes[l]?.state === 'running');
+    if (lane === 'checker') for (const c of s.cases.filter((x) => x.quest === t.quest)) s = sq.recordCase(s, { id: c.id, result: 'pass', commit: 'c', by: t.lanes[lane].agent, behind: [] });
+    s = end(s, t.id, lane, t.lanes[lane].agent);
+  }
+  assert.deepEqual(s.quests.map((q) => Boolean(q.locked)), [true, true, true, true]);
+  assert.deepEqual(live, ['a', 'b', 'c']);
+});
+
+test('orchestrator gone: a coordinator only takes over when it has nothing to do itself', () => {
+  const next = (s, opts = {}) => sq.nextStep(json(s), { who: 's1', live: ['house'], ...opts });
+  assert.equal(next(begin()).do, 'start', 'its own work comes first');
+  const done = finishQuest(begin(), 's1');
+  assert.deepEqual([next(done).do, next(done).quest], ['coordinator', 's2']);
+  assert.match(next(done).text, /start @trust/);
+  assert.equal(next(done, { live: ['house', 'trust'] }).do, 'nothing');
+  assert.equal(next(done, { live: undefined }).do, 'nothing', 'who is awake is not known, so nobody is started twice');
+  assert.equal(next(done, { pause: sq.pause(null, YOU) }).do, 'nothing');
+  assert.equal(next(done, { pause: sq.pause(null, { ...YOU, sideQuest: 's2' }) }).do, 'nothing');
+  assert.equal(next(sq.stopSideQuest(begin(), { quest: 's1', why: 'x' })).do, 'coordinator', 'also when its own side quest stopped');
+  // The house waits for files that Trust holds, and Trust has lost its coordinator.
+  let s = sq.recordChange(go(begin(), '3', 'builder', 'b3'), { task: '3', by: 'b3', commit: 'c', repo: REPO, files: ['src/p1/x.js', 'src/p2/x.js'] });
+  assert.equal(next(s).do, 'coordinator');
+  s = go(go(begin(), '1', 'builder', 'b1'), '2', 'builder', 'b2');
+  assert.equal(next(s).do, 'wait', 'somebody works for it, so it stays with its own');
+});
+
 test('hall: exactly the fields side-view reads, and what is not known is left out', () => {
   let s = go(begin(), '1', 'builder', 'b1');
   assert.deepEqual(sq.hallView(null, {}), { sideQuests: [] });

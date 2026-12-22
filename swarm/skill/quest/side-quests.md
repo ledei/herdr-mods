@@ -58,7 +58,7 @@ You do four things: the order, conflicts between side quests, the final test of 
 
 Nothing stops in the middle for the person: they can open the proof of a finished side quest at any time, and do not have to.
 
-You do **not** start builders in a side quest, review their steps, or pass messages between coordinators. When you stop, the side quests that have a coordinator carry on without you.
+You do **not** start builders in a side quest, review their steps, or pass messages between coordinators. When you stop, the side quests carry on without you: a coordinator that has finished starts the next ones.
 
 ## The coordinator of a side quest
 
@@ -80,6 +80,7 @@ You run it from start to finish: details, builders, tests, fixes, proof. The per
 5. **Record as you go:** every changed file with its commit, who checked it and at which commit, and every case with its result and commit. A case you find on the way goes on the list too.
 6. **Fix at most twice per step.** After that the side quest stops with the reason. The ones that build on it wait, and the others go on.
 7. **Finish it** when nothing is missing. If one of its files changes later, by anyone, it opens again by itself and has to be checked again.
+8. **Then ask for the next step once more.** When another side quest is ready and has no coordinator, or a one-step task is ready, the script tells you to start it. The same when your side quest stopped, or waits for one that has lost its coordinator.
 
 An agent that is stuck asks you, and stays in your house. One that needs the person goes to the Council in the main hall.
 

@@ -750,7 +750,8 @@ export function checkQuota(limit, { providers = {}, runs = 0, at, pause: saved =
 
 // ---- The next step, for a coordinator that knows nothing ----
 
-function sideStep(state, quest, now) {
+/** What a side quest itself needs next. */
+function ownStep(state, quest, now) {
   const at = (step) => ({ quest: quest.id, ...step });
   const mine = tasksOf(state, quest);
   const running = mine.filter(busyLane).map((t) => `@${t.lanes[busyLane(t)].agent} (${busyLane(t)} of ${label(t)})`);
@@ -769,29 +770,49 @@ function sideStep(state, quest, now) {
   }
   if (running.length) return at({ do: 'wait', text: `Wait for ${inWords(running)}.` });
   const waiting = plan.wait.find((x) => x.quest === quest.id);
-  if (waiting) return at({ do: 'wait', task: waiting.task, text: `${label(taskOf(state, waiting.task))}: ${waiting.why}` });
+  if (waiting) return at({ do: 'wait', task: waiting.task, on: waiting.on ?? null, text: `${label(taskOf(state, waiting.task))}: ${waiting.why}` });
   const lacks = missing(state, quest.id);
   if (lacks.length) return at({ do: 'recheck', text: `Every step has been through its lanes, and this is still missing. Record it, or open the last step for a new check:\n${lacks.map((l) => `- ${l}`).join('\n')}` });
   return at({ do: 'lock', text: `Nothing is missing in "${quest.name}": finish it.` });
 }
 
+const goingOn = (state) => state.quests.filter((q) => !q.locked && !stoppedBefore(state, q));
+
+/** Starting the coordinator of a side quest whose turn it is and that has none, or null. Not known who is awake: null. */
+function coordinatorStep(state, now) {
+  if (!now.live) return null;
+  const q = goingOn(state).find((x) => x.coordinator && !now.live.includes(x.coordinator) && !pausedBy(now.pause, x.id) && x.after.every((id) => questOf(state, id).once));
+  return q ? { do: 'coordinator', quest: q.id, text: `"${q.name}" has no coordinator at work: start @${q.coordinator}, who gets the next step from the lists.` } : null;
+}
+
+/** What the one-step tasks need, which have no coordinator, or null. */
+const directStep = (state, now) => goingOn(state).filter((q) => q.direct).map((q) => ownStep(state, q, now)).find((x) => !['wait', 'rest'].includes(x.do)) ?? null;
+
+/** A coordinator with nothing to do itself starts what is ready, so nothing waits for an orchestrator that is gone. */
+function sideStep(state, quest, now) {
+  const own = ownStep(state, quest, now);
+  if (!['nothing', 'stopped'].includes(own.do) && !own.on) return own;
+  return coordinatorStep(state, now) ?? (now.live ? directStep(state, now) : null) ?? own;
+}
+
 /**
  * The next step from the saved lists alone: { do, text, quest?, task?, lane? }. `who` is a side quest's id for its
- * coordinator, null for the orchestrator. `now` is schedule's, plus `live`: the names of the agents that are awake or resting.
+ * coordinator, null for the orchestrator. `quest` in the answer can be another side quest: see sideStep. `now` is
+ * schedule's, plus `live`: the names of the agents that are awake or resting.
  */
 export function nextStep(state, { who = null, ...now }) {
   if (who !== null) return sideStep(state, questOf(state, who), now);
   if (now.approved === false) return { do: 'wait', text: 'Wait: the person has not approved the plan yet.' };
   if (pausedBy(now.pause)) return { do: 'rest', text: 'The whole quest is paused. Start nobody; only the person resumes.' };
-  const open = state.quests.filter((q) => !q.locked && !stoppedBefore(state, q));
-  const lost = now.live && open.find((q) => q.coordinator && !now.live.includes(q.coordinator) && !pausedBy(now.pause, q.id) && q.after.every((id) => questOf(state, id).once));
-  if (lost) return { do: 'coordinator', quest: lost.id, text: `"${lost.name}" has no coordinator at work: start @${lost.coordinator}, who gets the next step from the lists.` };
+  const coordinator = coordinatorStep(state, now);
+  if (coordinator) return coordinator;
   const journey = state.quests.some((q) => q.locked) && state.cases.filter((c) => c.quest === null).map(caseLack).find(Boolean);
   if (journey) return { do: 'journey', text: `Test it on everything merged so far: ${journey}.` };
   const [ready] = undelivered(state);
   if (ready) return { do: 'deliver', quest: ready.id, text: `"${ready.name}" is finished: give the person its proof and report now. They accept it by itself, whatever the others do.` };
-  const direct = open.filter((q) => q.direct).map((q) => sideStep(state, q, now)).find((x) => !['wait', 'rest'].includes(x.do));
+  const direct = directStep(state, now);
   if (direct) return direct;
+  const open = goingOn(state);
   if (open.length) return { do: 'wait', text: `Nothing for you now. Not finished yet: ${inWords(open.map((q) => `"${q.name}"`))}.` };
   return { do: 'final', text: 'Every side quest is finished or stopped. Have a fresh tester check the finish line on the final commit, then report.' };
 }
