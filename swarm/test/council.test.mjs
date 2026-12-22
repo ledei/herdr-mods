@@ -634,3 +634,12 @@ test('after the proposal a topic opens a new round, also while one that came bac
   assert.deepEqual((await s.call('swarm_council', { topic: 'offline too' })).waitingFor, ['map', 'risk', 'ux']);
   assert.equal(s.sent.length, 3);
 });
+
+test('swarm_read says why a member\'s terminal ended: closed by itself or by somebody', async () => {
+  const s = setup();
+  await s.start(['map', 'risk', 'ux']);
+  s.live.set('t11', { address: 't11', state: 'finished', reason: 'exited' });
+  s.live.set('t12', { address: 't12', state: 'finished', reason: 'killed' });
+  const { members } = await s.call('swarm_read');
+  assert.deepEqual(['map', 'risk', 'ux'].map((n) => members[n].live?.reason), ['exited', 'killed', undefined]);
+});

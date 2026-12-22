@@ -1730,7 +1730,7 @@ export function createServer({
           liveState: live?.state ?? (m.status === 'killed' ? 'killed' : 'unknown'),
           liveStatus: live?.status ?? m.status,
           turn: live?.turn ?? null,
-          live: live ? { status: live.status, state: live.state } : undefined,
+          live: live ? { status: live.status, state: live.state, reason: live.reason } : undefined,
           landing: landings[name] ?? null,
           chatId: modelInfo[name]?.chatId ?? null,
           dialog: modelInfo[name]?.dialog ?? null,
