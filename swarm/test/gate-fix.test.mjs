@@ -4,11 +4,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createServer } from '../bin/herdr-swarm.mjs';
-import { readPlan, readPosts } from '../lib/store.mjs';
+import { readMembers, readPlan, readPosts, updateMembers, updatePlan } from '../lib/store.mjs';
 import { checkPlanFile, parseSteps } from '../lib/gate.mjs';
 import { hideChat, postText, unreadCount } from '../mod/chat-state.js';
 
+const BIN = path.resolve(import.meta.dirname, '..', 'bin', 'herdr-swarm.mjs');
 const step = (n, name, owner, owns, done, after) =>
   `### Step ${n}: ${name}\n${owner ? `- owner: ${owner}\n` : ''}${owns ? `- owns: ${owns}\n` : ''}${done ? `- done: ${done}\n` : ''}${after ? `- after: ${after}\n` : ''}\n`;
 const GOOD = `# Plan\n\n${step(1, 'core', 'core-dev', 'src/core/', 'tests pass')}${step(2, 'ui', 'ui-dev', 'src/ui/', 'ok')}`;
@@ -204,4 +207,168 @@ test('G4 (r2): propose, re-plan with another plan_file, then approval:false is r
   assert.equal(s.plan(id).stage, 'archive');
   assert.notEqual(s.plan(id).approval, false);
   await assert.rejects(s.add(id, 'w1', 'worktree'), /approv/i);
+});
+
+// ---- Approve: which plan, and who may press ----
+
+const shaOf = (file) => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+const proposed = async () => {
+  const s = setup();
+  const { swarmId: id } = await s.start();
+  await s.add(id, 'map');
+  assert.equal((await s.srv.callTool('swarm_propose', { swarm_id: id })).ok, true);
+  return { ...s, id, planFile: s.plan(id).planFile };
+};
+
+test('approve with the sha of another plan than the proposed one is refused and changes nothing', async () => {
+  const s = await proposed();
+  const seen = shaOf(s.planFile);
+  assert.equal(seen, s.plan(s.id).council.planSha);
+  fs.appendFileSync(s.planFile, step(3, 'late', 'z', 'docs/', 'd'));
+  assert.equal((await s.srv.callTool('swarm_propose', { swarm_id: s.id })).ok, true);
+  const before = [s.plan(s.id), s.posts(s.id).length];
+  await assert.rejects(s.srv.approve(s.id, { sha: seen }), /changed after you opened it.*Approve again/s);
+  assert.deepEqual([s.plan(s.id), s.posts(s.id).length], before, 'still waiting for the person');
+  await assert.rejects(s.srv.approve(s.id, { sha: '' }), /--sha/);
+  await assert.rejects(s.srv.approve(s.id, { sha: 'undefined' }), /--sha/);
+  assert.equal((await s.srv.approve(s.id, { sha: shaOf(s.planFile).toUpperCase() })).stage, 'forge');
+});
+
+test('approve with a sha: a file edited after the proposal still goes back to the coordinator, so the person is not stuck', async () => {
+  const s = await proposed();
+  fs.appendFileSync(s.planFile, '\nedited, not proposed\n');
+  await assert.rejects(s.srv.approve(s.id, { sha: shaOf(s.planFile) }), /changed since it was proposed/);
+  assert.equal(s.plan(s.id).council.state, 'drafting');
+  assert.ok(s.sent.includes('t1'));
+});
+
+test('approve with a sha works for a plan proposed before planSha was recorded', async () => {
+  const s = await proposed();
+  updatePlan(s.appHome, s.id, (p) => { delete p.council.planSha; });
+  await assert.rejects(s.srv.approve(s.id, { sha: 'a'.repeat(64) }), /changed after you opened it/);
+  assert.equal((await s.srv.approve(s.id, { sha: shaOf(s.planFile) })).stage, 'forge');
+});
+
+test('approve from a terminal that belongs to an agent of any quest is refused; the app itself never is', async () => {
+  const s = await proposed();
+  const other = await s.start();
+  await s.add(other.swarmId, 'spy');
+  const spy = readMembers(s.appHome, other.swarmId).members.spy.terminal;
+  for (const terminal of ['t1', 't11', spy]) await assert.rejects(s.srv.approve(s.id, { terminal }), /only the person approves/i, terminal);
+  assert.equal(s.plan(s.id).council.state, 'awaiting_approval');
+  // An agent that was stopped has no terminal any more; its number may be the person's own shell by now.
+  updateMembers(s.appHome, other.swarmId, (m) => { m.members.spy.status = 'killed'; });
+  assert.equal((await s.srv.approve(s.id, { terminal: spy })).stage, 'forge');
+  for (const command of ['/Applications/Herdr.app/Contents/MacOS/Herdr\n', '/usr/bin/herdr-app\n']) {
+    const t = await proposed();
+    // Herdr was started from an agent's terminal, so its buttons carry that terminal's id.
+    const app = createServer({ appHome: t.appHome, exec: async () => ({ code: 0, stdout: '{}', stderr: '' }), watchdogMs: 0, env: {}, parentCommand: () => command });
+    assert.equal((await app.approve(t.id, { terminal: 't11' })).stage, 'forge');
+  }
+  const u = await proposed();
+  const shell = createServer({ appHome: u.appHome, exec: async () => ({ code: 0, stdout: '{}', stderr: '' }), watchdogMs: 0, env: {}, parentCommand: () => '/bin/zsh\n' });
+  await assert.rejects(shell.approve(u.id, { terminal: 't11' }), /only the person approves/i);
+});
+
+test('approve finds an agent that moved to another terminal by its chat', async () => {
+  const s = await proposed();
+  const chats = path.join(s.appHome, 'data', 'herdr-chat', 'chats');
+  fs.mkdirSync(chats, { recursive: true });
+  fs.writeFileSync(path.join(chats, 'c-t11.json'), JSON.stringify({ v: 1, chat: 'c-t11', terminal: 't90', pid: process.pid, startedAt: 1 }));
+  updateMembers(s.appHome, s.id, (m) => { m.members.map.chatId = 'c-t11'; });
+  const srv = createServer({ appHome: s.appHome, exec: async () => ({ code: 0, stdout: '{}', stderr: '' }), watchdogMs: 0, env: {}, hostCommandRe: /node/, parentCommand: () => '' });
+  await assert.rejects(srv.approve(s.id, { terminal: 't90' }), /only the person approves/i);
+});
+
+test('the approve command: --sha, wrong options and the terminal it runs in', async () => {
+  const s = await proposed();
+  const bin = path.join(s.tmp, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'hc'), '#!/bin/sh\necho \'{"terminals":[]}\'\n', { mode: 0o755 }); // never the real one
+  const cli = (args, env = {}) => new Promise((resolve) => {
+    execFile(process.execPath, [BIN, 'approve', ...args], { env: { HOME: s.tmp, PATH: `${bin}:/usr/bin:/bin`, HERDR_APP_HOME: s.appHome, ...env } }, (e, stdout) => resolve({ code: e?.code ?? 0, ...JSON.parse(stdout) }));
+  });
+  const sha = shaOf(s.planFile);
+  const bad = await Promise.all([
+    cli([s.id, '--sha', 'b'.repeat(64)]), cli([s.id, '--sha']), cli([s.id, '--sah', sha]), cli([s.id, '--sha', sha, 'x']),
+    cli([s.id, '--sha', sha], { HC_TERMINAL_ID: 't11' }), cli([s.id], { HC_TERMINAL_ID: 't1' }),
+  ]);
+  for (const [i, re] of [/changed after you opened/, /--sha/, /usage/, /usage/, /only the person approves/i, /only the person approves/i].entries()) {
+    assert.equal(bad[i].code, 1, String(i));
+    assert.match(bad[i].error, re, String(i));
+  }
+  assert.equal(s.plan(s.id).council.state, 'awaiting_approval');
+  assert.deepEqual(await cli([s.id, '--sha', sha]), { code: 0, ok: true, data: { swarmId: s.id, stage: 'forge', delivered: [{ target: 'coordinator', terminal: 't1' }] } });
+});
+
+for (const what of ['approve', 'report']) {
+  test(`${what}: when its post cannot be saved nothing is, and doing it again sends the post`, async () => {
+    const s = await proposed();
+    if (what === 'report') await s.srv.approve(s.id);
+    const act = () => (what === 'approve' ? s.srv.approve(s.id) : s.srv.callTool('swarm_report', { swarm_id: s.id, text: 'built' }));
+    const stage = s.plan(s.id).stage;
+    const real = fs.appendFileSync;
+    fs.appendFileSync = (file, ...rest) => {
+      if (!String(file).endsWith('board.jsonl')) return real(file, ...rest);
+      fs.appendFileSync = real;
+      throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+    };
+    try { await assert.rejects(act(), /ENOSPC/); } finally { fs.appendFileSync = real; }
+    assert.equal(s.plan(s.id).stage, stage, 'so the button is still there');
+    s.sent.length = 0;
+    assert.equal((await act()).stage, what === 'approve' ? 'forge' : 'keep');
+    assert.equal(s.posts(s.id).filter((p) => p.kind === (what === 'approve' ? 'approved' : 'report')).length, 1);
+    if (what === 'approve') assert.deepEqual(s.sent, ['t1']);
+  });
+}
+
+test('approve stopped between its post and the plan: pressing again finishes it with one post, and wakes the coordinator', async () => {
+  const s = await proposed();
+  const real = fs.renameSync;
+  fs.renameSync = (from, to) => { if (String(to).endsWith('plan.json')) throw new Error('stopped'); return real(from, to); };
+  try { await assert.rejects(s.srv.approve(s.id), /stopped/); } finally { fs.renameSync = real; }
+  s.sent.length = 0;
+  assert.equal((await s.srv.approve(s.id)).stage, 'forge');
+  assert.equal(s.posts(s.id).filter((p) => p.kind === 'approved').length, 1);
+  assert.deepEqual(s.sent, ['t1']);
+});
+
+test('reused terminal numbers: the chat decides who is coordinator and who is a member, not an old record', async () => {
+  const s = await proposed();
+  const chats = path.join(s.appHome, 'data', 'herdr-chat', 'chats');
+  fs.mkdirSync(chats, { recursive: true });
+  const host = (chat, terminal, sessionFile) => fs.writeFileSync(path.join(chats, `${chat}.json`), JSON.stringify({ v: 1, chat, terminal, sessionFile, pid: process.pid, startedAt: 1 }));
+  updateMembers(s.appHome, s.id, (m) => { Object.assign(m.coordinator, { terminal: 't1', chatId: 'c-t1', sessionFile: '/s/coord.jsonl' }); });
+  const at11 = () => createServer({ appHome: s.appHome, exec: async () => ({ code: 0, stdout: '{"terminals":[]}', stderr: '' }), platform: 'darwin', watchdogMs: 0, earlyPassMs: [], hostCommandRe: /node/, env: { HC_TERMINAL_ID: 't11' }, parentCommand: () => '' });
+  assert.equal(s.plan(s.id).stage, 'council');
+  host('c-other', 't11', '/s/map.jsonl');
+  await assert.rejects(at11().callTool('swarm_propose', { swarm_id: s.id }), /coordinator only/, 'the member itself');
+  fs.rmSync(path.join(chats, 'c-other.json'));
+  host('c-new', 't11', '/s/coord.jsonl'); // same session, new chat, and map's old number
+  assert.equal((await at11().callTool('swarm_propose', { swarm_id: s.id })).ok, true);
+  await assert.rejects(at11().approve(s.id, { terminal: 't11' }), /@coordinator/, 'still an agent, so it does not approve');
+  // The other way round: map's chat lives under the number the coordinator's record still holds.
+  fs.rmSync(path.join(chats, 'c-new.json'));
+  host('c-map', 't11', '/s/map.jsonl');
+  updateMembers(s.appHome, s.id, (m) => { m.coordinator.terminal = 't11'; Object.assign(m.members.map, { terminal: 't12', chatId: 'c-map' }); });
+  await assert.rejects(at11().callTool('swarm_propose', { swarm_id: s.id }), /coordinator only/);
+  await assert.rejects(at11().callTool('swarm_plan', { swarm_id: s.id, title: 'Q', coordinator_terminal: 't11', plan_file: '/other.md' }), /coordinator only/);
+  // And under a number another member's old record holds.
+  updateMembers(s.appHome, s.id, (m) => { m.coordinator.terminal = 't1'; m.members.old = { name: 'old', status: 'working', terminal: 't11', chatId: 'c-old' }; });
+  await assert.rejects(at11().callTool('swarm_propose', { swarm_id: s.id }), /coordinator only/);
+});
+
+test('a post is judged by the plan as it is when it is saved, not as it was before the lock', async () => {
+  const s = await proposed();
+  await s.add(s.id, 'risk');
+  const post = () => s.srv.callTool('swarm_post', { swarm_id: s.id, from: 'map', to: ['risk'], text: 'more' });
+  for (let i = 0; i < 4; i++) await post();
+  await assert.rejects(post(), /4 .*posts/, 'the cap before approval');
+  const lock = path.join(s.appHome, 'data', 'herdr-swarm', '.locks', s.id);
+  const real = fs.renameSync;
+  fs.renameSync = (from, to) => { // another process approves just before this one gets the lock
+    if (to === lock) { fs.renameSync = real; updatePlan(s.appHome, s.id, (p) => { p.stage = 'forge'; }); }
+    return real(from, to);
+  };
+  try { assert.ok((await post()).seq); } finally { fs.renameSync = real; }
 });
