@@ -46,6 +46,7 @@ import {
   writeMembers,
   writePlan,
 } from '../lib/store.mjs';
+import { RULES, newRules } from '../lib/pipeline.mjs';
 import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
 
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
@@ -911,7 +912,12 @@ export function createServer({
         if (planFile !== (existingPlan.planFile ?? null)) throw refusal('Changing plan_file', 'send your change to @coordinator on the board instead.');
         if (coordTerminalOf(existingMembers) !== (existingMembers?.coordinator?.terminal ?? null)) throw refusal('Changing coordinator_terminal', 'post to @coordinator on the board instead.');
       }
+      // Fields other tools wrote (rules, finishLine, agents, ...) stay; only what is set below changes.
+      const { failover: _f, planFile: _p, approval: _a, coordinator: _c, coordinatorTerminal: _t, ...kept } = existingPlan ?? {};
+      const gated = !existingPlan && args.approval !== false;
       const plan = {
+        ...kept,
+        ...(gated ? { rules: RULES } : {}),
         id: swarmId,
         title: String(args.title),
         goal: {
