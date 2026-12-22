@@ -603,7 +603,7 @@ test('results: a test result counts only from the tester\'s own terminal', async
   await s.check();
   await s.add('core-dev');
   const as = (terminal) => s.make(terminal).callTool('swarm_post', { swarm_id: s.id, from: 'check', text: 'VERIFIED 1234567 step 1', kind: 'done' });
-  for (const terminal of [s.members()['core-dev'].terminal, 't1']) await assert.rejects(as(terminal), /only @check/i, terminal);
+  for (const terminal of [s.members()['core-dev'].terminal, 't1', 't99']) await assert.rejects(as(terminal), /only @check/i, terminal);
   await as(s.members().check.terminal);
   assert.equal(s.posts().at(-1).verdict.step, '1');
 });
@@ -622,6 +622,19 @@ test('results: editing the plan file after approval changes neither who built a 
   await s.post('check', `VERIFIED ${c} step 1`);
   commit({ 'src/core/a.js': '2' });
   await assert.rejects(s.call('swarm_report', { text: 'x' }), /src\/core\/a\.js/, 'the approved files still count');
+});
+
+test('results: a path added after approval does not narrow a step that is compared as a whole', async () => {
+  const s = setup({ git: true });
+  const { commit } = repo(s);
+  const c = commit({ 'README.md': '1', 'docs/x.md': '1' });
+  s.write(ONE.replace('src/core/', 'nothing, read only'));
+  await s.approve();
+  await s.check();
+  await s.post('check', `VERIFIED ${c} step 1`);
+  s.write(ONE.replace('src/core/', 'docs/'));
+  commit({ 'README.md': '2', 'docs/x.md': '2' });
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /README\.md/);
 });
 
 test('results: testers that disagree on the whole quest are no pass, and neither is a result git never saw', async () => {

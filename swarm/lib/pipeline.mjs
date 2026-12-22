@@ -87,7 +87,7 @@ export function stepsToProve(plan, text) {
   const approved = plan.building ?? [];
   const both = approved.map((step) => {
     const edited = now.find((s) => s.id === step.id);
-    return edited ? { ...step, owners: [...step.owners, ...edited.owners], owns: [...step.owns, ...edited.owns] } : step;
+    return edited ? { ...step, owners: [...step.owners, ...edited.owners], addedOwns: edited.owns.filter((p) => !step.owns.includes(p)) } : step;
   });
   return [...both, ...now.filter((s) => !approved.some((old) => old.id === s.id))].sort((a, b) => a.id - b.id);
 }

@@ -1443,7 +1443,7 @@ export function createServer({
     const member = person ? null : membersData.members?.[from];
     const tested = newRules(plan) && member ? parseVerdict(args.text)?.commit : null;
     const commit = tested ? await findCommit(plan, membersData.members, tested) : null; // asks git, so before the lock
-    const seat = member && newRules(plan) && env.HC_TERMINAL_ID ? seatIn(swarmId, env.HC_TERMINAL_ID) : null; // asks ps
+    const seat = member && newRules(plan) && env.HC_TERMINAL_ID ? seatIn(swarmId, env.HC_TERMINAL_ID) : from; // asks ps
     const entry = withSwarmLock(appHome, swarmId, () => {
       const { plan } = loadGatePlan(swarmId);
       let result = {};
@@ -1451,7 +1451,7 @@ export function createServer({
         const steps = [...planFileSteps(plan), ...(plan.building ?? [])];
         const approved = readPosts(appHome, swarmId).findLast((p) => p.kind === 'approved')?.seq ?? 0;
         result = takeVerdict(member, args, { told: member.briefSeq > approved, commit, steps: [...new Set(steps.map((s) => s.id))], ownStep: member.step ? stepFor(planFileSteps(plan), { step: member.step })?.id : null });
-        if (result.verdict && seat && seat !== from) throw new Error(`Not posted: only @${from} gives its own test result, and this terminal belongs to @${seat}.`);
+        if (result.verdict && seat !== from) throw new Error(`Not posted: only @${from} gives its own test result, from its own terminal, and this one (${env.HC_TERMINAL_ID}) ${seat ? `belongs to @${seat}` : 'belongs to nobody in this quest'}.`);
         note = result.note ?? null;
       }
       const agent = beforeApproval(plan) && Boolean(membersData.members?.[from]);
@@ -1840,7 +1840,10 @@ export function createServer({
       if (!repo) continue;
       const git = gitIn(repo);
       if (!ends.has(repo)) ends.set(repo, (await git(['rev-parse', 'HEAD'])).stdout.trim());
-      changed.set(`${post.seq}/${step.id}`, await changedFiles(git, { from: commit, to: ends.get(repo), owns: step.owns, cwd: real(plan.cwd || process.cwd()), top: repo }));
+      const since = (owns) => changedFiles(git, { from: commit, to: ends.get(repo), owns, cwd: real(plan.cwd || process.cwd()), top: repo });
+      // Apart, so an added path cannot switch off the whole-repository comparison of the approved ones.
+      const files = [await since(step.owns), step.addedOwns?.length ? await since(step.addedOwns) : []];
+      changed.set(`${post.seq}/${step.id}`, files.includes(null) ? null : [...new Set(files.flat())]);
     }
     return { sha: end.sha, changed };
   }
