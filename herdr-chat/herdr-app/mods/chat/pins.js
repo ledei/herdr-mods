@@ -5,7 +5,7 @@
 // Rules without GPUI (when the tab shows, the marks) are in pinview.js.
 
 import { div } from "gpui-kit";
-import { v_flex, h_flex, TextareaState, Textarea } from "gpui-base";
+import { v_flex, h_flex, Scrollbar, TextareaState, Textarea } from "gpui-base";
 import { alpha, icon } from "./util.js";
 import { ago, markedLines, posterLine, tabShown, unseenCount } from "./pinview.js";
 
@@ -23,6 +23,12 @@ export function bindPinKeys(cx) {
     { keystroke: "escape", action: "herdrchat_pins_escape", context: "HerdrChatPins > Input" },
   ]);
 }
+
+// A list capped at `maxH` that scrolls, its bar beside it. Not overflow_y_scrollbar(): with only a
+// max height it takes its content's height, so it clips and never scrolls.
+const scrolls = (id, maxH, inner) => div().relative()
+  .child(div().id(id).max_h(maxH).overflow_y_scroll().child(inner))
+  .child(Scrollbar.vertical(id).absolute().inset_0());
 
 const hhmm = (ms) => {
   const d = new Date(ms);
@@ -234,9 +240,9 @@ export class PinCard {
     const body = p.poster.trim()
       ? v_flex().gap(1).children(lines.map((l, i) => this.line(t, posterLine(l), marked[i], i)))
       : div().text_color(t.dim).child("Nothing here yet. Click to write the goal, what was decided and what comes next.");
-    const poster = v_flex().id("pins-poster").max_h(Math.max(120, this.h - 260)).overflow_y_scrollbar()
-      .px(12).py(10).rounded(12).bg(t.background).border_1().border_color(t.border).text_size(12.5).line_height("19px")
-      .cursor_text().tooltip("Click to edit").on_click((_e, cx) => this.edit(cx)).child(body);
+    const poster = div().id("pins-poster").rounded(12).bg(t.background).border_1().border_color(t.border).overflow_hidden()
+      .text_size(12.5).line_height("19px").cursor_text().tooltip("Click to edit").on_click((_e, cx) => this.edit(cx))
+      .child(scrolls("pins-poster-scroll", Math.max(120, this.h - 260), div().px(12).py(10).child(body)));
     return v_flex().gap(12).child(poster).children([this.posterFoot(t, p, agent)].filter(Boolean));
   }
 
@@ -276,7 +282,7 @@ export class PinCard {
 
   messagesPane(t, p, agent) {
     if (!p.pins.length) return div().px(2).text_size(12).text_color(t.dim).child("Nothing pinned yet. Pin a message from its hover bar.");
-    const list = v_flex().id("pins-list").gap(8).max_h(Math.max(120, this.h - 230)).overflow_y_scrollbar().children(p.pins.map((pin) => {
+    const list = scrolls("pins-list", Math.max(120, this.h - 230), v_flex().gap(8).children(p.pins.map((pin) => {
       const byYou = pin.by === "you";
       const head = `${pin.author} · pinned by ${byYou ? "you" : agent}${pin.at ? ` · ${hhmm(pin.at)}` : ""}`;
       return v_flex().px(11).py(9).gap(4).rounded(12).bg(t.background).border_1().border_color(t.border)
@@ -290,7 +296,7 @@ export class PinCard {
         .child(div().id(`pins-go-${pin.id}`).text_size(12.5).line_height("19px").cursor_pointer().hover((s) => s.text_color(t.foreground))
           .tooltip("Scroll to this message").on_click((_e, cx) => this.v.revealMessage(pin, cx))
           .child(pin.text.length > 280 ? `${pin.text.slice(0, 279).trimEnd()}…` : pin.text));
-    }));
+    })));
     return v_flex().gap(10).child(list).child(div().text_size(11.5).text_color(t.dim).child("A click on a pin scrolls the chat to that message."));
   }
 }
