@@ -188,6 +188,39 @@ test('a damaged pause file starts nobody and says which file', async () => {
   assert.deepEqual(s.started(), []);
 });
 
+test('a damaged file of one quest stops nothing in the others; that quest is named in words, and its agents are still no person', async () => {
+  for (const [file, what] of [['plan.json', /The saved plan of quest "old-quest-0000" cannot be read/], ['members.json', /The list of agents of quest "old-quest-0000" cannot be read/]]) {
+    for (const text of ['', '{"title": "Ol']) {
+      const s = await setup().start();
+      await s.call('swarm_propose');
+      const other = path.join(s.appHome, 'data', 'herdr-swarm', 'old-quest-0000');
+      fs.mkdirSync(other);
+      const files = { 'plan.json': JSON.stringify({ id: 'old-quest-0000', title: 'Old', stage: 'forge' }), 'members.json': JSON.stringify({ coordinator: { terminal: 't50' }, members: { sneak: { name: 'sneak', terminal: 't51', status: 'working' } } }) };
+      for (const [name, body] of Object.entries({ ...files, [file]: text })) fs.writeFileSync(path.join(other, name), body);
+      for (const args of [['approve', s.id], ['post-person', s.id, 'hello'], ['pause', s.id], ['resume', s.id]]) {
+        const r = await s.cli(args, inShell);
+        assert.equal(r.ok, true, `${args[0]}: ${r.error}`);
+      }
+      const { swarms } = await s.srv.callTool('swarm_list', {});
+      assert.deepEqual(swarms.map((x) => x.swarmId).sort(), ['old-quest-0000', s.id].sort());
+      assert.match(swarms.find((x) => x.swarmId === 'old-quest-0000').damaged, what);
+      assert.equal(swarms.find((x) => x.swarmId === s.id).damaged, undefined);
+      if (file === 'plan.json') assert.match((await s.cli(['pause', s.id], { HC_TERMINAL_ID: 't51' })).error, /belongs to @sneak of quest "old-quest-0000"/);
+      const panel = await s.srv.runStudioSnapshot({ terminal: 't1' });
+      assert.deepEqual([panel.selected?.swarmId, panel.swarms.find((x) => x.swarmId === 'old-quest-0000')?.damaged !== undefined], [s.id, true], 'the panel of a chat still finds its own quest');
+      s.srv.touchWatchdog('old-quest-0000');
+      s.srv.touchWatchdog(s.id);
+      await s.srv.runWatchdogTick();
+      const own = await s.cli(['pause', 'old-quest-0000'], inShell);
+      assert.deepEqual([own.ok, what.test(own.error), own.todo?.includes(path.join(other, file))], [false, true, true], own.error);
+      const index = JSON.parse(fs.readFileSync(path.join(s.appHome, 'data', 'herdr-swarm', 'index.json'), 'utf8'));
+      assert.deepEqual(index.swarms.map((x) => x.swarmId).sort(), ['old-quest-0000', s.id].sort());
+      const cleared = await s.cli(['archive-finished'], inShell);
+      assert.ok(fs.existsSync(path.join(other, file)), JSON.stringify(cleared));
+    }
+  }
+});
+
 // ---- One gate for every start, with several real processes ----
 
 const addCli = (s, name, args = {}) => s.cli(['call', 'swarm_add', JSON.stringify({ swarm_id: s.id, name, brief: 'b', task: 't', workspace: 'split', step: '1', ...args })], { HC_TERMINAL_ID: 't1' });

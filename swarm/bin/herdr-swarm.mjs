@@ -24,6 +24,7 @@ import {
   diagnoseStall,
   generateSwarmId,
   listSwarms,
+  lookAt,
   parseAgyModels,
   parseMemoryPressure,
   parseMentions,
@@ -667,8 +668,8 @@ export function createServer({
     const alerts = [];
     for (const [swarmId, meta] of [...watchedSwarms.entries()]) {
       if (opts.swarmId && opts.swarmId !== swarmId) continue;
-      const plan = readPlan(appHome, swarmId);
-      const membersData = readMembers(appHome, swarmId);
+      const { plan, membersData, damaged } = lookAt(appHome, swarmId);
+      if (damaged) continue; // the others still count, and this one again once it can be read
       if (!membersData) {
         watchedSwarms.delete(swarmId);
         continue;
@@ -1974,7 +1975,9 @@ export function createServer({
   // Herdr was opened from an agent's terminal and passes that terminal's id on.
   function refuseAgent(terminal, only = 'Only the person approves a plan', instead = 'wait for the approval instead') {
     const quests = listSwarms(appHome);
-    const seatOf = (at, mine) => quests.map((s) => ({ at, id: s.swarmId, name: seatIn(s.swarmId, at, mine) })).find((x) => x.name);
+    // A quest whose agents cannot be read must not stop the person in another one.
+    const nameIn = (id, at, mine) => { try { return seatIn(id, at, mine); } catch { return null; } };
+    const seatOf = (at, mine) => quests.map((s) => ({ at, id: s.swarmId, name: nameIn(s.swarmId, at, mine) })).find((x) => x.name);
     // A Mac that is too busy to answer here must not stop the person, so no answer refuses nobody.
     const seat = (terminal && seatOf(terminal, chatIdentity({ terminal }))) || chatsAbove().map((r) => seatOf(r.terminal, { chatId: r.chatId, sessionFile: r.sessionFile })).find(Boolean);
     if (!seat || startedByApp()) return;
@@ -4444,8 +4447,7 @@ export function createServer({
     if (!chosenId && args.terminal) {
       const mine = new Set(String(args.terminal).split(',').filter(Boolean));
       const hit = herdrSwarms.find((s) => {
-        const plan = readPlan(appHome, s.swarmId);
-        const mem = readMembers(appHome, s.swarmId);
+        const { plan, membersData: mem } = lookAt(appHome, s.swarmId);
         return [plan?.coordinator?.terminal, mem?.coordinator?.terminal, ...Object.values(mem?.members ?? {}).map((m) => m?.terminal)].some((t) => t && mine.has(t));
       });
       chosenId = hit?.swarmId ?? null;
@@ -4457,7 +4459,7 @@ export function createServer({
         const same = (r) => r && ((r.sessionFile && sessions.has(r.sessionFile)) || (r.chatId && chats.has(r.chatId)));
         if (sessions.size || chats.size) {
           chosenId = herdrSwarms.find((s) => {
-            const mem = readMembers(appHome, s.swarmId);
+            const { membersData: mem } = lookAt(appHome, s.swarmId);
             return same(mem?.coordinator) || Object.values(mem?.members ?? {}).some(same);
           })?.swarmId ?? null;
         }
