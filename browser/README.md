@@ -57,9 +57,11 @@ a tab agents may not see, and gives up after 200 ms):
 ## Agents can point things out
 
 With `browser_mark` an agent draws a box, a circle, an arrow or a label on a page, in its own tab or in yours while it
-drives. The marks lie over the page: you click and scroll right through them, and they follow what they mark. Each goes
-away after 30 seconds. All of them go on a new page, when you step in, take the tab back or turn drives off, when the
-agent ends, and with **Clear marks** in the line above the toolbar. `herdr-panel shot` shows them; an agent's own `browser_screenshot` does not.
+drives. The marks lie over the page: you click and scroll right through them, and they follow what they mark. A mark on
+an element goes when the element goes, and stays through an address change within the page if the element is still
+there. Each goes away after 30 seconds. All of them go on a new page, when you step in, take the tab back or turn drives
+off, when the agent ends, and with **Clear marks** in the line above the toolbar. `herdr-panel shot` shows them; an
+agent's own `browser_screenshot` does not.
 
 ## Trade-offs
 

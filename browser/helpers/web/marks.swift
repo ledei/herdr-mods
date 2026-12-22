@@ -133,7 +133,9 @@ func drawMarks(_ t: Tab, _ g: Group, _ j: Job) {
     }
     setMarks(t, kept + new, by: g)
     let now = t.marks?.marks ?? []
-    j.reply(["marks": now.count, "offscreen": now.filter { t.marks?.inView($0) == false }.count])
+    var r: [String: Any] = ["marks": now.count, "offscreen": now.filter { t.marks?.inView($0) == false }.count, "shown": pagePlace(t) != nil]
+    if r["shown"] as? Bool == false { r["note"] = "The person does not see this tab now. Marks go away after \(Int(markSecs)) seconds." }
+    j.reply(r)
   }
 }
 

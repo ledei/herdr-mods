@@ -1089,7 +1089,7 @@ async fn mark_checks(home: &Path, base: &str, a: &mut Agent, b: &mut Agent, c: &
     let res = draw(b, json!([{"shape": "box", "ref": r("Target")}, {"shape": "arrow", "ref": r("Target"), "text": "Press me"}, {"shape": "label", "x": 400, "y": 300, "text": "<b>note</b>"}, {"shape": "circle", "ref": r("Far")}])).await;
     let (m, all) = me.marks(&tab, json!({})).await;
     let left = m.first().and_then(|x| x["left"].as_f64()).unwrap_or(0.0);
-    c.check("[b] marks: drawn where the element is; the reply counts them and the ones out of view", res.ok && res.json() == json!({"marks": 4, "offscreen": 1}) && m.len() == 4 && near(&rect_of(&m[0]), &[200.0, 150.0, 120.0, 40.0]) && near(&rect_of(&m[1]), &rect_of(&m[0])) && near(&rect_of(&m[2])[..2], &[400.0, 300.0]) && m.iter().all(|x| x["on"] == true), format!("{} | {}", res.text, json!(m)));
+    c.check("[b] marks: drawn where the element is; the reply counts them and the ones out of view, and says that nobody sees them (this test's Herdr has no window)", res.ok && res.json() == json!({"marks": 4, "offscreen": 1, "shown": false, "note": "The person does not see this tab now. Marks go away after 30 seconds."}) && m.len() == 4 && near(&rect_of(&m[0]), &[200.0, 150.0, 120.0, 40.0]) && near(&rect_of(&m[1]), &rect_of(&m[0])) && near(&rect_of(&m[2])[..2], &[400.0, 300.0]) && m.iter().all(|x| x["on"] == true), format!("{} | {}", res.text, json!(m)));
     c.check("marks: each stays 30 s", left > 25_000.0 && left <= 30_000.0, left);
 
     // The page and the tools that read it know nothing of them; the shot has them.
