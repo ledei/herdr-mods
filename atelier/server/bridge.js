@@ -6,6 +6,7 @@
 //   parent → frame {__atelier:'req', id, op, args}     frame → parent {__atelier:'res', id, result} | {…, error}
 //   frame → parent {__atelier:'event', type:'__dc_booted', rootName, mounted} and {…, type:'__dc_render_errors', errors}
 //   frame → parent {__atelier:'esc'} on an Escape keydown (no other key)
+//   frame → parent {__atelier:'person'} on the person's own press or key; the shell counts it while playing (shell/stepin.js). An agent's step is untrusted
 // Ids use Claude's grammar (view-state.md): "<File>.dc.html#<tid>:<path>[@k]", path from the runtime's annotated
 // template (never from rendered child indices), @k the k-th rendered repeat of a template element inside sc-for.
 // An element inside a <dc-import> is reported as the importing file's dc-import element.
@@ -137,6 +138,9 @@
   const post = (msg) => { if (UI && framed) window.parent.postMessage(msg, UI); };
   // Esc while a click in Play mode left the keys with this frame: the shell's own Esc (clear the selection, else out of full screen).
   addEventListener('keydown', (e) => { if (e.key === 'Escape' && e.isTrusted && !e.target?.closest?.('input, textarea, select, [contenteditable]')) post({ __atelier: 'esc' }); }, true);
+  const person = (e) => { if (e.isTrusted && (e.type === 'pointerdown' ? e.button === 0 : !['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Fn', 'Escape'].includes(e.key))) post({ __atelier: 'person' }); };
+  addEventListener('pointerdown', person, true);
+  addEventListener('keydown', person, true);
   const errorBoxes = () => [...document.querySelectorAll('.sc-logic-error, .sc-placeholder-error')].map((x) => clip(x.textContent, 300)).slice(0, 10);
   const renderErrors = () => [...new Set([...errorBoxes(), ...log.console.filter((t) => /\[dc-runtime\]|render error|compile FAILED/.test(t))])].slice(0, 10);
   let isBooted = false;

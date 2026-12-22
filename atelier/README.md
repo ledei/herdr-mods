@@ -69,3 +69,8 @@ Delete `<home>/mods/atelier`, the `atelier` block in your layouts' `panel-body`,
 The canvas is a native WebKit view in its own borderless window, kept over the panel, as in
 [ios-sim](../ios-sim/README.md): Herdr's menus and toasts draw under it where they overlap, and all canvas controls
 live inside the page.
+
+When you step in on a canvas an agent is using, every agent there stops until you press Continue. Stepping in is changing
+or operating something: moving a board or a layer, undoing a move, changing a value in Inspector or Tweaks, playing a
+board, Keep, Archive, New variant, Show live, restoring a version. Selecting, commenting, scrolling and looking through
+Layers, Inspector or Versions do not stop them. Atelier can only stop its own tools: a change an agent writes straight into a board file still lands.

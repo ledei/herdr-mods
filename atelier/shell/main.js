@@ -12,6 +12,7 @@ import { init as initVariants } from './variants.js';
 import { init as initCapture } from './capture.js';
 import { createWarmTooltips } from './tooltip.js';
 import { createPagePicker } from './pages.js';
+import { watchPerson } from './stepin.js';
 
 const $ = (id) => document.getElementById(id);
 const view = $('view'), layer = $('layer');
@@ -226,6 +227,7 @@ view.addEventListener('pointermove', (e) => {
   const m = drag.board;
   if (!m) return camera.pan(dx, dy);
   const at = world(e); // from the camera as it is now: a scroll during the drag carries the board along
+  if (!m.to) steppedIn();
   m.to = { x: Math.round(at.x + m.dx), y: Math.round(at.y + m.dy) };
   moveBoard(m.file, m.to);
 });
@@ -504,7 +506,7 @@ addEventListener('keydown', (e) => {
     e.preventDefault();
     const m = moves.pop(), b = boards.get(m.file);
     // Someone else moved it since: their place stays.
-    if (b?.x === m.to.x && b.y === m.to.y && moveBoard(m.file, m.from)) saveMove(m.file, m.from, m.to);
+    if (b?.x === m.to.x && b.y === m.to.y && moveBoard(m.file, m.from)) { steppedIn(); saveMove(m.file, m.from, m.to); }
   } else if (e.metaKey || e.ctrlKey || e.altKey) return;
   else if (e.key === 'v' || e.key === 'V') setTool(tool === 'select' ? 'none' : 'select');
   else if (e.key === 'C' && e.shiftKey) setTool(tool === 'comment' ? 'select' : 'comment');
@@ -517,6 +519,10 @@ addEventListener('keydown', (e) => {
   else if (e.key === 'l' || e.key === 'L') toggleDrawer('layers', e.shiftKey && innerWidth >= 900);
   else if (e.key === 'i' || e.key === 'I') toggleDrawer('inspector', e.shiftKey && innerWidth >= 900);
   else if (e.key === '!' && e.shiftKey && !full) fitPage(true);
+});
+const steppedIn = watchPerson({
+  playing: () => tool === 'none',
+  stepIn: async () => { if (boards) await api.json('POST', '/__atelier/stepin', { canvas: canvas.id }); },
 });
 const pagePicker = createPagePicker({
   button: $('pages'),

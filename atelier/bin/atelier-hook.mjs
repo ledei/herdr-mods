@@ -44,7 +44,7 @@ const clean = (v, max = 60) => {
 };
 const files = (v, n) => (Array.isArray(v) ? v.filter((f) => typeof f === 'string' && FILE_RE.test(f)).slice(0, n) : []);
 const ids = (v, n) => (Array.isArray(v) ? v.filter((f) => typeof f === 'string' && ID_RE.test(f)).slice(-n) : []);
-const real = (p) => { try { return fs.realpathSync(p); } catch { return null; } };
+const real = (p) => { try { return fs.realpathSync.native(p); } catch { return null; } };
 const inside = (p, dir) => Boolean(p && dir) && (p === dir || p.startsWith(dir.endsWith('/') ? dir : dir + '/'));
 
 function get(pf, p, ms, body) {

@@ -330,3 +330,17 @@ test("pollOverlays drives tab switch from timer, calls place(), and notifies", a
   assert.equal(tickCx.notifyCount >= 1, true);
   assert.ok(v.sock.sent.some((m) => m.op === "tab" && m.id === "atelier:31"));
 });
+
+test("publishTitles says which canvas each tab shows, only from a connected copy", () => {
+  const { v } = makeView();
+  v.savedCanvases = { "atelier:2": "/c/two" };
+  v.tabs = new Map([["atelier:1", { canvas: { path: "/c/one", id: "aaaaaaaaaaaa" } }], ["atelier:2", { canvas: null }]]);
+  v.lastPublishedTabs = "";
+  v.sock = null;
+  v.publishTitles();
+  assert.equal(sharedStore.get("atelier.tabs"), undefined);
+  v.sock = {};
+  v.publishTitles();
+  assert.deepEqual(sharedStore.get("atelier.tabs").keys, { "atelier:1": "atelier:aaaaaaaaaaaa" });
+  assert.deepEqual(Object.keys(sharedStore.get("atelier.tabs").titles).sort(), ["atelier:1", "atelier:2"]);
+});

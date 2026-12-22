@@ -8,8 +8,9 @@ let token = null;
 export const params = { canvas: hash.get('canvas') || null, board: hash.get('board') || null };
 export const setToken = (t) => { token = t; };
 
+// x-atelier-shell: the person's own request, which no pause stops (server/pause.mjs).
 const call = (method, path, body) => fetch(path, {
-  method, headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+  method, headers: { authorization: `Bearer ${token}`, 'x-atelier-shell': '1', ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
   body: body === undefined ? undefined : JSON.stringify(body),
 });
 
