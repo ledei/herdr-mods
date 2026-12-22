@@ -1527,3 +1527,47 @@ test("keys and marks of the poll are saved after what they stand for", async () 
     assert.notEqual(p.view.ctxKey, "t2|/y", "the chat switch is not marked done");
   });
 });
+
+// Fault 6: a step whose check failed showed as done, also while its builder repaired it.
+test("a step is done by its newest test result, and not while somebody is at it", async () => {
+  const { buildStudioViewState, questSummary, assignBays } = await import("../mod/view-state.js");
+  const who = (name, role, over = {}) => ({ name, role, provider: "claude", workspace: role === "worker" ? "worktree" : "reviewer", terminal: `t-${name}`, status: "working", briefSeq: 1, live: { state: "live", status: "idle" }, ...over });
+  const at = (seq, from, kind, text = "It is in.", over = {}) => ({ seq, ts: seq, from, to: ["coordinator"], kind, text, ...over });
+  const read = (posts, { rules = 1, members = {}, workers = ["b1", "t1", "t2"], more = {} } = {}) => {
+    const selected = { swarmId: "q1", plan: { title: "Q", stage: "forge", coordinator: { terminal: "c" }, ...(rules ? { rules } : {}) }, coordinatorTerminal: "c",
+      members: { b1: who("b1", "worker"), t1: who("t1", "verifier"), t2: who("t2", "tester"), ...members }, posts, planSteps: [{ id: 1, title: "Part 1", workers }], ...more };
+    const view = buildStudioViewState({ selected }, {}, 1), pill = questSummary(selected, assignBays(selected).workers, ["c"]);
+    assert.equal(pill.steps[0].status, view.progress.steps[0].status, "panel and pill agree");
+    assert.equal(pill.doneCount, view.progress.doneCount);
+    return { status: view.progress.steps[0].status, now: view.now, complete: pill.complete };
+  };
+  const built = at(2, "b1", "done"), no = at(3, "t1", "review", "NOT VERIFIED abc1234 step 1"), yes = (seq, from = "t2", text = "VERIFIED abc1234 step 1") => at(seq, from, "review", text);
+
+  const failed = read([built, no]);
+  assert.deepEqual([failed.status, failed.now, failed.complete], ["pending", "Next: Part 1", false], "a failed check with nobody at work");
+  assert.equal(read([built, no], { rules: 0 }).status, "pending", "on an older quest too");
+  assert.deepEqual(read([built, no, yes(4)]).status, "done", "another tester's later pass");
+  assert.equal(read([built, yes(3), at(4, "t1", "review", "NOT VERIFIED def5678 step 1")]).status, "pending", "a later no");
+
+  // Briefed again and at work: what was handed in before is not this work.
+  const fixing = { b1: who("b1", "worker", { briefSeq: 5, live: { state: "live", status: "working" } }) };
+  assert.equal(read([built, yes(4)], { members: fixing }).status, "working");
+  assert.equal(read([built, yes(4), at(6, "b1", "done")], { members: fixing }).status, "done", "handed in again");
+
+  // Under the new rules a step with a tester waits for a result; a stopped tester that said nothing gives none.
+  assert.equal(read([built]).status, "pending");
+  assert.equal(read([built], { members: { t1: who("t1", "verifier", { status: "killed" }) } }).status, "pending");
+  assert.equal(read([built], { rules: 0 }).status, "done", "an older quest as before");
+  assert.equal(read([built], { workers: ["b1"] }).status, "done", "a step without a tester as before");
+  assert.equal(read([at(2, "t1", "review", "Looked at it all.")], { workers: ["t1"] }).status, "done", "a step that only tests builds nothing to check");
+
+  // A result belongs to the step it names; one for the whole quest only takes a pass back.
+  assert.equal(read([built, yes(3, "t1", "VERIFIED abc1234 step 2")]).status, "pending");
+  assert.equal(read([built, yes(3, "t1", "VERIFIED abc1234 whole quest")]).status, "pending");
+  assert.equal(read([built, yes(3), at(4, "t1", "review", "NOT VERIFIED abc1234 whole quest")]).status, "pending");
+  assert.equal(read([built, at(4, "b1", "done")], { workers: ["b1"], members: { t9: who("t9", "verifier") }, more: { earlierDone: [yes(3, "t9")] } }).status, "done");
+  assert.equal(read([built, at(3, "t9", "review", "NOT VERIFIED abc1234 step 1")], { workers: ["b1"], members: { t9: who("t9", "verifier") } }).status, "pending", "a tester without a step");
+  const saved = (seq, result, commit = "abc1234") => at(seq, "t1", "review", `${result} ${commit} step 1`, { verdict: { result, commit, step: "1" } });
+  assert.equal(read([built, saved(3, "VERIFIED"), saved(4, "INCONCLUSIVE")]).status, "done", "a passed commit stays passed");
+  assert.equal(read([built, saved(3, "NOT VERIFIED"), yes(4, "t1")]).status, "pending", "from somebody whose results are saved only a saved pass counts");
+});
