@@ -410,7 +410,7 @@ test('challenge: what is found after the report is told to the person when it is
 });
 
 /** Side quests that are delivered one by one, with a challenger in the plan. */
-const TASKS = planOf(LINKED, { ...CHALLENGERS_OF_ONE, steps: [{ id: 1 }, { id: 2 }], kind: 'separate tasks', quests: [{ name: 'A', coordinator: 'ac', steps: '1' }, { name: 'B', steps: '2' }] });
+const TASKS = planOf(LINKED, { ...CHALLENGERS_OF_ONE, steps: [{ id: 1 }, { id: 2 }, { id: 3 }], kind: 'separate tasks', quests: [{ name: 'A', coordinator: 'ac', steps: '1, 3' }, { name: 'B', steps: '2' }] });
 
 test('side quests: only the orchestrator starts challengers and answers findings, and a side coordinator hears that in plain words', async () => {
   const s = await setup(TASKS).approve({ recipe: 'build' });
@@ -623,13 +623,19 @@ test('rivals: at a rate limit without a model named, one is chosen that breaks n
   const { switched } = await to({ provider: 'auto' });
   assert.equal(switched.length, 1);
   assert.deepEqual([s.members().umpire.provider, s.members().umpire.model], ['claude', 'haiku']);
-  assert.match(s.posts().findLast((p) => p.decision).decision.what, /@umpire from codex default to claude haiku/);
+  assert.match(s.posts().findLast((p) => p.decision).decision.what, /@umpire from codex to claude haiku/);
   const t = await judged();
   assert.equal((await t.call('swarm_switch', { name: 'umpire', provider: 'claude', reason: 'its quota is used up' })).switched.length, 1, 'a provider without a model too');
   assert.equal(t.members().umpire.model, 'haiku');
   const u = await judged({}, [['green', 'claude haiku']]);
   const none = (await u.call('swarm_switch', { name: 'umpire', provider: 'auto', reason: 'its quota is used up' })).skipped[0].reason;
   assert.match(none, /judge has to be on another model.*No other model that can run now fits/);
+  const w = await setup(planOf(RIVALS, { ...TEAM, agents: [...TEAM.agents.slice(0, 2), 'umpire (judge): agy default high, because it made none of them'] })).approve({ recipe: 'build' });
+  await w.add('red', { step: '1' });
+  await w.add('umpire', { workspace: 'reviewer' });
+  await w.call('swarm_switch', { name: 'red', provider: 'auto', reason: 'its quota is used up' });
+  assert.deepEqual([w.members().red.provider, w.members().red.model], ['codex', null], 'the next provider when the first one breaks a rule');
+  assert.ok(!('model' in JSON.parse(w.calls.find((c) => c.includes('switch_provider')).at(-1))), 'default is no name of a model');
   const v = await judged();
   usedUpNow(v, 'claude');
   assert.match((await v.call('swarm_switch', { name: 'umpire', provider: 'claude', reason: 'x' })).skipped[0].reason, /No other model that can run now fits/, 'one without quota is none');

@@ -62,18 +62,20 @@ What the person writes at the Keep opens the question again: read on and answer 
 Two or three challengers on different models get the same task: **find what is wrong.**
 
 - **When:** the quest is Strict (see [evidence.md](evidence.md)), or others depend on the work. That covers saved data, sign-in, payments and privacy. A small job skips it unless it has one of these.
-  The answer of `swarm_propose` says why under `challenge`. Did you not expect that reason, and has nobody challenged the plan? Then do it now and propose again.
+  The answer of `swarm_propose` says why under `challenge`. Did you not expect that reason, and has nobody challenged the plan? Then do it now and propose again. Under `so_far` it says who has looked.
 - **Twice:** on the plan, after the Council and before you call `swarm_propose`, and on the finished code. The second one is a proof with `check: "challenge"`, and the report asks for it. (checked)
+- **Several means two agents on two models,** for each of the two on its own. (checked) The model comes from the list of agents. Did only one look at the finished code? Get a second one, or give the reason in `skipped`; the report names the one that looked. A plan that only one or nobody challenged stands under "Needs you" as not done.
 - **Start them** with `swarm_add`, role `challenger`, `workspace: "reviewer"`, each on another model (see **Which models**). They have no seat at the Council, and a small job may have them too. For the finished code, give them a line under **Agents** in the plan, such as `red (challenger)`. Work in more than one repository is read in each of them.
 - **Give each** the plan or the diff, and what the person asked for. Do not give them each other's findings, or your own opinion.
-- **They send** `findings: [{ what, security, shown }]` with `swarm_post`; an empty list means that nothing is wrong. Each finding gets a number, such as #12.1, and the model of whoever sent it. (checked)
+- **They send** `findings: [{ what, security, shown }]` with `swarm_post`; an empty list means that nothing is wrong. Each finding gets a number, such as #12.1, and the model of whoever sent it. `security` is true or false, and `what` and `shown` have at most 300 characters. Any other key is refused, so nothing is lost. (checked)
 - **Merge first.** When several say the same thing, also in other words, answer them together: all their numbers in one `same` list. Answered apart, they count as found by one model each.
 - **Weigh what comes back:**
   - What several models found comes first.
   - A finding from one model is read too. It holds the work back only when someone can show it failing. So try to.
   - A security problem is always checked, also from one model. It is dismissed only with what you ran or read that proves it wrong.
 - **Answer every finding** with `swarm_post`: `findings: [{ same: ["12.1", "14.2"], outcome: "dismissed", why, checked }]`, or `outcome: "acted on"`. A later answer to the same number takes its place. The report lists them all, also those without an answer.
-- **What the report waits for:** an answer to every finding that is about security, was shown failing, or was found by several models. (checked) Can nobody answer it? Record `stopped` for `"whole"` with what is needed, and the report opens with it.
+- **What the report waits for:** an answer to every finding that is about security, was shown failing, or was found by several models. (checked) Can nobody answer it? Record `stopped` with what is needed, for the step it is about (the one the challenger was started for), or for `"whole"`. The report opens with it.
+- **After the report** a challenger can still send something. What is about security is told to the person in the quest at once, and all of it is in the copy at close.
 
 ## Rivals
 
@@ -81,8 +83,9 @@ Two or three agents each make their own version, and a judge picks. It costs sev
 
 `- rivals: <the choice>. Agents: red, blue. Judge: <name>. Why: <why it is hard to undo>. Cost: <extra quota>`
 
-- Every name also has a line under **Agents**. Rivals build, so none of them has a role that checks: tester, verifier, reviewer or judge. (checked) The judge made none of the versions, and is on a model that none of the rivals has. (checked) This also holds after a switch to another model.
+- Every name also has a line under **Agents**. Rivals build, so none of them has a role that checks: tester, verifier, reviewer or judge. (checked) The judge made none of the versions, and is on a model that none of the rivals has, also not one that has ended. (checked) This also holds after a switch to another model: name none, and one is chosen that fits.
 - The choice is **one step**, and its `owner` is one of the rivals. Start the others with that same `step`. A step for each is refused, since two steps cannot own the same files at once. (checked)
+- The person approves the plan with its rivals. So versions that nobody made, or that no judge looked at, stand under "Needs you" in the report.
 - Rivals work at the same time, each in its own worktree, on the same task, with the same finish line. They do not see each other's work.
 - Write what the judge scores in the plan, before anyone starts. Give the judge the versions without names or models.
 - Keep the best version whole. Then take over the good ideas from the others, one at a time, and test after each.

@@ -23,6 +23,8 @@ const NOT_JUST_NONE = /^(?:none|nothing|nobody|no|not)\b(?!-)/i;
 const RENAME = 'or give your section another heading';
 const FAILS = 'the plan of a bug shows the command or the steps that make it fail: "- fails: <command or steps, and what goes wrong>", with longer steps indented or in a code block below it. Could it not be reproduced? Then "- not reproduced: <what was tried>"';
 const RIVALS = '"- rivals: <the choice>. Agents: <two or three names>. Judge: <name>. Why: <why it is hard to undo>. Cost: <extra quota>"';
+/** What to do with a plan that says question in a quest that was not started as one. */
+const AS_QUESTION = 'the plan says that this is a question, and those have no plan: call swarm_plan with recipe: "question", then post the answer with swarm_report';
 /** Why a question is not proposed. */
 export const NO_PLAN = 'a question has no plan to approve: post the answer with swarm_report. Does the person want it built? Call swarm_plan with recipe: "build" or "bug" first';
 
@@ -132,7 +134,8 @@ export function readRecipe(text) {
 export function recipeFailures(text, { plan = {} } = {}) {
   const recipe = readRecipe(text);
   const started = plan.recipe;
-  if (started === 'question' || recipe?.kind === 'question') return [NO_PLAN];
+  if (started === 'question') return [NO_PLAN];
+  if (recipe?.kind === 'question') return [AS_QUESTION];
   if (!recipe) return started ? [`this quest was started as "${started}", and the plan has no "## Recipe" section that can be read: write that heading with "- kind: ${started}" below it`] : [];
   const agents = recipe.rivals && parseAgents(text)?.agents;
   return [
@@ -226,17 +229,17 @@ export function weighFindings(findings) {
 const MAX_FINDINGS = 40;
 
 /**
- * What the posts say about a challenge: { findings, by }. A post of a challenger has `findings: { by, found }`, and each
+ * What the posts say about a challenge: { findings, by }. A post of a challenger has `findings: { by, found, step }`, and each
  * of those is numbered "<post>.<place>"; one of the coordinator has `findings: { answers }`, and `same` in an answer are
  * the numbers it is about. The last answer to a number counts. `findings` is for weighFindings, `by` are those who looked: { name, provider, model, seq }.
  */
 export function gatherFindings(posts) {
   const having = posts.filter((p) => p.findings);
   const answerTo = new Map(having.flatMap((p) => list(p.findings.answers)).flatMap((a) => a.same.map((id) => [id, a])));
-  const found = having.flatMap(({ seq, findings: { by, found } }) => list(found).map((f, i) => ({ ...f, by, id: `${seq}.${i + 1}` })));
+  const found = having.flatMap(({ seq, findings: { by, found, step = null } }) => list(found).map((f, i) => ({ ...f, by, step, id: `${seq}.${i + 1}` })));
   const findings = [...Map.groupBy(found, (f) => answerTo.get(f.id) ?? f.id).values()].map((same) => {
     const { outcome, why, checked } = answerTo.get(same[0].id) ?? {};
-    return { ids: same.map((f) => f.id), what: same[0].what, by: same.map((f) => f.by), security: same.some((f) => f.security), shown: same.find((f) => f.shown)?.shown, outcome, why, checked };
+    return { ids: same.map((f) => f.id), what: same[0].what, by: same.map((f) => f.by), steps: same.map((f) => f.step), security: same.some((f) => f.security), shown: same.find((f) => f.shown)?.shown, outcome, why, checked };
   });
   return { findings, by: having.filter((p) => p.findings.by).map((p) => ({ name: p.from, ...p.findings.by, seq: p.seq })) };
 }
@@ -309,6 +312,9 @@ export function severalModels(team) {
   return { ok: true, text: `${models.length} models looked for what is wrong: ${[all, sharedMaker(models)].filter(Boolean).join(' ')}` };
 }
 
+/** The findings that block and have no valid answer, as problems, without those that `leave` lets go. The `steps` of one are those it is about, null where nobody knows. */
+export const openFindings = (posts, leave = () => false) => weighFindings(weighFindings(gatherFindings(posts).findings).open.filter((f) => f.blocks && !leave(f))).problems;
+
 const approvedAt = (posts) => posts.find((p) => p.kind === 'approved')?.seq ?? Infinity;
 /** Who looked at the plan so far, from the findings sent before the approval. */
 export const planChallenge = (posts) => severalModels(gatherFindings(posts).by.filter((m) => m.seq < approvedAt(posts)));
@@ -317,15 +323,16 @@ export const planChallenge = (posts) => severalModels(gatherFindings(posts).by.f
  * The report's part about the challenge, null when nobody looked and nobody had to: { lines, needs, blocking }.
  * - `plan` is the saved one: it says whether the plan itself had to be challenged before the approval.
  * - `code` are the agents whose proof on the finished code counts, as evidenceReport found them; `why` is the reason given for leaving the challenge out.
+ * - `stopped` are the steps that were stopped, or "whole": the report does not wait for what was found about those.
  * `needs` are for the top of the report, `blocking` the problems it waits for.
  */
-export function challengeReport(posts, { plan = {}, code = [], why = '' } = {}) {
+export function challengeReport(posts, { plan = {}, code = [], why = '', stopped = [] } = {}) {
   const { findings, by } = gatherFindings(posts);
   const onPlan = planChallenge(posts);
   const asked = plan.recipePlan && (plan.recipePlan.dependsOn || ['Strict', 'Formal'].includes(plan.proofRise?.from ?? plan.proofLevel));
   const needs = asked && !onPlan.ok ? [`- Not done: a challenge of the plan by several models, before you approved it. ${onPlan.text} Why: ${why || 'no reason given'}`] : [];
   if (!by.length && !code.length) return needs.length ? { lines: [], needs, blocking: [] } : null;
-  const { open, lines, left } = weighFindings(findings);
+  const { lines, left } = weighFindings(findings);
   const early = by.filter((m) => m.seq < approvedAt(posts));
   const rest = by.filter((m) => m.seq > approvedAt(posts) && !code.some((c) => c.name === m.name));
   const unproven = [...new Set(rest.map((m) => `@${m.name} (${shown(m)})`))];
@@ -336,7 +343,7 @@ export function challengeReport(posts, { plan = {}, code = [], why = '' } = {}) 
       ...(findings.length ? [...lines, ...left] : by.length ? ['- They found nothing.'] : []),
     ],
     needs,
-    blocking: weighFindings(open.filter((f) => f.blocks)).problems,
+    blocking: openFindings(posts, (f) => stopped.includes('whole') || f.steps.every((step) => stopped.includes(step))),
   };
 }
 
@@ -445,6 +452,11 @@ export function sharedMaker(team) {
 const TIERS = ['flagship', 'fast', 'lightweight'];
 const tierOf = (m) => (m.tier === 'orchestrator' ? 0 : TIERS.indexOf(m.tier));
 
+/** Every model in the answer of swarm_models as { provider, model }, the strongest of each provider first. */
+export const modelsOf = (models) => list(models.availableProviders).flatMap((provider) => list(models[provider])
+  .toSorted((a, b) => tierOf(a) - tierOf(b))
+  .map(({ id }) => ({ provider, model: id })));
+
 /**
  * The models to use when they should not think alike: { picks: [{ provider, model }], problem, note }. A new maker comes
  * first, as far as quota lasts, then another model of a maker that is in already; never the same one twice.
@@ -455,14 +467,11 @@ const tierOf = (m) => (m.tier === 'orchestrator' ? 0 : TIERS.indexOf(m.tier));
 export function pickModels(models, { count = 2, usedUp, not = [] } = {}) {
   if (typeof usedUp !== 'function') throw new TypeError('pickModels needs usedUp, or it would pick models without quota');
   const stopped = new Set();
-  const free = list(models.availableProviders).flatMap((provider) => list(models[provider])
-    .toSorted((a, b) => tierOf(a) - tierOf(b))
-    .map(({ id }) => ({ provider, model: id })))
-    .filter(({ provider, model }) => {
-      const stop = usedUp(provider, model);
-      if (stop) stopped.add(stop.text);
-      return !stop;
-    });
+  const free = modelsOf(models).filter(({ provider, model }) => {
+    const stop = usedUp(provider, model);
+    if (stop) stopped.add(stop.text);
+    return !stop;
+  });
   const picks = [];
   while (picks.length < count) {
     const taken = [...not, ...picks];

@@ -62,7 +62,7 @@ Say the goal back in one line. No questions yet: research comes first. Read what
    - Did the talk open something new? One more round with a new `topic`, once this one is finished.
    - Settle what is still disputed yourself, on the evidence: the plan shows both sides and your choice. A choice that is the person's goes under Open decisions.
    - One researcher has nobody to discuss with: question its findings yourself on the board.
-3. Write the plan from what the Council agreed, not from one report, as a real `.md` file in the template below. Pass it as `plan_file`, with `tasks` (`{ "<worker>": "short step title" }`) and `threads` (the outcomes). Fix what comes back under `warnings`.
+3. Write the plan from what the Council agreed, not from one report, as a real `.md` file in the template below. Pass it as `plan_file`, with `tasks` (`{ "<worker>": "short step title" }`) and `threads` (the outcomes). For **Proof** and **Eval**, read [evidence.md](evidence.md). More than 5 building steps, or too much for one agent to read? Suggest side quests ([side-quests.md](side-quests.md)). Fix what comes back under `warnings`.
 4. Is the work Strict, or does other code depend on it? Then challengers on different models look for what is wrong in the plan before the person sees it, and later in the finished code ([recipes.md](recipes.md)).
 5. `swarm_propose`. On `ok: false`, fix the `failures` and propose again. `challenge` says why the work needs a challenge. What the person should know of the `warnings` goes under Open decisions, where they read it.
 6. On `ok: true`: **Stop. Wait.** Start no writer. Never run `herdr-swarm approve`: only the person approves, in the Quest panel.
@@ -110,9 +110,11 @@ Rerun the most important commands yourself. Then call `swarm_report` with `text`
 
 It is refused while a step is neither VERIFIED on the final code nor stopped, files are uncommitted, a newer branch is left out, or a file that no step owns changed after the last test of the whole. (checked) "Put back" in it means that an older session saved the quest without what was approved: restart that session.
 
+Then stop. The person reviews.
+
 ### 6. Changes at the Keep
 
-What the person writes at the Keep moves the quest back to `forge`. The approval stays. Run to the next report the same way, until they press **Complete quest**.
+What the person writes at the Keep moves the quest back to `forge`. The approval stays. A question goes back to `archive`: read on and answer again. Run to the next report the same way, until they press **Complete quest**.
 
 ### 7. Clean up
 

@@ -51,13 +51,13 @@ import {
   writeMembers,
   writePlan,
 } from '../lib/store.mjs';
-import { EFFORTS, buildingSteps, isChecker, leavesPlan, parseAgents, startAs } from '../lib/agents.mjs';
+import { EFFORTS, buildingSteps, isChecker, leavesPlan, parseAgents, plannedName, startAs } from '../lib/agents.mjs';
 import { projectIn, recordOf, saveRecord } from '../lib/closing.mjs';
 import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecision } from '../lib/decisions.mjs';
 import { clock, quotaOf, readUsage, shownFor, usedUp } from '../lib/quota.mjs';
 import * as sq from '../lib/side-quests.mjs';
 import { VERDICT_RULE, changedFiles, commitsToOrder, notInFinal, ownedByNobody, parseVerdict, reportResults, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
-import { FINDINGS_RULE, NO_PLAN, RECIPES, answerLacks, challengeReasons, challengeReport, checkRecipe, findingsText, notStarted, pickModels, planChallenge, readFindings, readRecipe, rivalClash, rivalsReport, severalModels, startRefusal } from '../lib/recipes.mjs';
+import { FINDINGS_RULE, NO_PLAN, RECIPES, answerLacks, challengeReasons, challengeReport, checkRecipe, findingsText, modelsOf, notStarted, openFindings, pickModels, planChallenge, readFindings, readRecipe, rivalClash, rivalsReport, severalModels, startRefusal } from '../lib/recipes.mjs';
 import { AREAS, BUILDER_PROOF, spots, CHECK_NAMES, LEVELS, PROOF_RULE, SKIP_NAMES, evidenceReport, gatherEvidence, onlyApprovedModels, proofLevel, readDiff, readEvidence, readProof, readProofPlan, readSkipped } from '../lib/evidence.mjs';
 import { readRepos, standsAt, within } from '../lib/repos.mjs';
 import { RULES, checkSmallJob, frozenAtApproval, keepEval, keepFinishLine, newRules, pipelineFailures, stepsToProve } from '../lib/pipeline.mjs';
@@ -662,16 +662,18 @@ export function createServer({
         });
 
         let autoSwitched = null;
+        let refused = null;
         if (plan?.autoFailover && nextProvider) {
           const sw = await runSwarmSwitch({
             swarm_id: swarmId,
             name: wName,
-            provider: nextProvider,
+            provider: 'auto',
             reason: rl.message || `${m.provider} quota reached`,
             continue_now: true,
-          }).catch(() => null);
-          if (sw?.switched?.length) autoSwitched = sw.switched[0];
-          questLog.log('status', { swarmId, name: wName, why: 'failover', to: nextProvider, switched: autoSwitched });
+          }).catch((e) => ({ skipped: [{ reason: e.message }] }));
+          if (sw.switched?.length) autoSwitched = sw.switched[0];
+          else refused = sw.skipped[0] ?? null;
+          questLog.log('status', { swarmId, name: wName, why: 'failover', to: nextProvider, switched: autoSwitched, ...(refused ? { refused: refused.reason } : {}) });
         }
 
         const freshMembers = readMembers(appHome, swarmId);
@@ -680,7 +682,7 @@ export function createServer({
         const returns = usedUp(readUsage(appHome), m.provider, m.model, now())?.until;
         const text = autoSwitched
           ? `@${boss} [auto-failover] @${wName} hit ${autoSwitched.from} quota and seamlessly switched to ${autoSwitched.to} (same worktree & context, continuing now).`
-          : `@${boss} [rate-limit] @${wName} hit ${m.provider} quota (${rl.message || 'rate limited'}). Switch with swarm_switch(swarm_id="${swarmId}", name="${wName}", provider="${nextProvider || 'claude'}"${plan?.agents ? ', reason="its quota is used up"' : ''}).${returns ? ` Without a switch it can go on ${clock(returns)}.` : ''}`;
+          : `@${boss} [rate-limit] @${wName} hit ${m.provider} quota (${rl.message || 'rate limited'}).${refused ? ` It was not switched by itself: ${refused.reason.replace(/\.$/, '')}.` : ''}${refused?.works && !refused.works.length ? '' : ` Switch with swarm_switch(swarm_id="${swarmId}", name="${wName}", provider="${refused?.works?.[0].provider ?? (nextProvider || 'claude')}"${refused?.works ? `, model="${refused.works[0].model}"` : ''}${plan?.agents ? ', reason="its quota is used up"' : ''}).`}${returns ? ` Without a switch it can go on ${clock(returns)}.` : ''}`;
 
         const entry = appendPost(appHome, swarmId, {
           ts: now(),
@@ -763,7 +765,7 @@ export function createServer({
   async function runSwarmModels({ swarm_id, count = 2, not = [] } = {}) {
     const failed = swarm_id === undefined ? {} : loadGatePlan(swarm_id).plan.failedStarts;
     if (!Number.isInteger(count) || count < 1 || count > 3) throw new Error('count is how many different models you need: 1, 2 or 3.');
-    if (!Array.isArray(not) || not.some((m) => !m?.provider || !m.model)) throw new Error('not is a list of { provider, model }.');
+    if (!Array.isArray(not) || not.some((m) => !VALID_PROVIDERS.has(m?.provider) || m.provider === 'auto' || !m.model || Object.keys(m).length > 2)) throw new Error('not is a list of { provider, model }, with claude, agy or codex as provider.');
     const providers = await detectAvailableProviders();
     let agyRes = { code: 1, stdout: '' };
     try {
@@ -1191,6 +1193,9 @@ export function createServer({
     else if (seat?.lane === 'researcher') role = 'researcher';
     else if (['checker', 'prover'].includes(seat?.lane) && !isChecker(role)) role = 'verifier';
     const challenges = Boolean(plan.recipe) && isChallenger(role); // without a recipe the word means nothing
+    if (beforeApproval(plan) && newRules(plan) && !challenges && isChallenger(role)) {
+      throw notStarted(name, 'this quest was started without a recipe, and only a quest with one has challengers', `Call swarm_plan with swarm_id "${swarmId}", its title and recipe: "build" or "bug", and start it again.`);
+    }
     if (beforeApproval(plan) && !challenges && !READ_ROLES.has(role.toLowerCase())) {
       throw new Error(`The plan is not approved yet (stage ${stageOf(plan)}), so a "${role}" cannot start: before approval only role researcher, reviewer or verifier (workspace "reviewer") may run${plan.recipe ? ', and a challenger' : ''}.`);
     }
@@ -1598,10 +1603,13 @@ export function createServer({
       let findings = null;
       if (args.findings !== undefined) {
         if (!newRules(plan)) throw new Error('Not posted: findings are for quests made since these rules: write them in the text.');
+        if (lists?.quests.some((q) => q.coordinator === from)) throw new Error('Not posted: only the orchestrator answers findings. Tell @coordinator on the board what you know about them.');
         ownTerminal('findings');
         const reader = readMembers(appHome, swarmId).members?.[from];
         if (from !== 'coordinator' && reader?.workspace !== 'reviewer') throw new Error(`Not posted: findings come from somebody who only reads (workspace "reviewer"), and @${from} does not.`);
-        findings = readFindings(args.findings, { by: reader ? modelOf(reader) : null, posts: readPosts(appHome, swarmId) });
+        const posts = readPosts(appHome, swarmId);
+        findings = readFindings(args.findings, { by: reader ? modelOf(reader) : null, posts });
+        if (findings.found) findings.step = result.verdict?.step ?? stepOfMember(plan, membersData.members, posts, from);
       }
       const agent = beforeApproval(plan) && Boolean(membersData.members?.[from]);
       if (agent) note = councilPost(plan, membersData.members, { from, to: mentions, text: args.text, kind: args.kind });
@@ -1623,6 +1631,11 @@ export function createServer({
         ...(person ? { as_person: true } : {}),
       });
 
+      const grave = stageOf(plan) === 'keep' ? (findings?.found ?? []).flatMap((f, i) => (f.security ? [`${f.what} (#${entry.seq}.${i + 1})`] : [])) : [];
+      if (grave.length) {
+        const text = `Found after the report, by @${from} (${findings.by.provider} ${findings.by.model}), and about security: ${grave.join('; ')}. Nobody has answered it yet. Write here what you want done, and the quest goes on.`;
+        appendPost(appHome, swarmId, { ts: now(), from: 'council', to: [], text, channel: 'system', kind: 'system' });
+      }
       if (recorded) writeLists(appHome, swarmId, recorded.lists);
       markRead(swarmId, from, entry.seq, membersData);
       updatePlan(appHome, swarmId, (p) => Object.assign(p, { updatedAt: entry.ts, ...(reopened ? { stage: reopened } : {}) }));
@@ -1921,8 +1934,8 @@ export function createServer({
     const check = text ? checkPlanFile(text, { cwd: plan.cwd, platform, council, after: side?.after }) : { failures: [], warnings: [] };
     if (text && newRules(plan)) failures.push(...pipelineFailures(text, { plan, questId: id, designs: readDesigns(swarmDir(appHome, id)), models }));
     failures.push(...check.failures, ...(side?.problems ?? []), ...councilFailures(id, plan));
-    questLog.propose(id, { ok: !failures.length, failures, warnings: check.warnings, planFile: plan.planFile });
     if (side?.asked && readRecipe(text)?.rivals) failures.push('rivals do not work in a quest with side quests, where each step has one builder at a time: drop the rivals line, or decide that choice in a quest of its own first');
+    questLog.propose(id, { ok: !failures.length, failures, warnings: check.warnings, planFile: plan.planFile });
     const challenge = challengeOf(id, text);
     if (failures.length) return { swarmId: id, ok: false, failures, warnings: check.warnings, ...challenge, stage: stageOf(plan) };
     questLog.stage(id, { from: stageOf(plan), to: 'council', council: 'awaiting_approval', by: 'swarm_propose' });
@@ -2448,11 +2461,11 @@ export function createServer({
     return report;
   }
 
-  /** The report's part about the challenge. Throws while a finding that blocks has no answer, unless the whole quest was stopped. */
+  /** The report's part about the challenge. Throws while a finding that blocks has no answer, unless the step it is about or the whole quest was stopped. */
   function challengeNow(posts, stopped, { plan, code, why }) {
-    const challenge = challengeReport(posts, { plan, code, why });
-    if (challenge?.blocking.length && !stopped.some((d) => d.step === 'whole')) {
-      throw new Error(`Not reported yet: these findings have no answer.\n${challenge.blocking.map((p) => `- ${p}`).join('\n')}\nAnswer them with swarm_post: findings: [{ same: ["<number>"], outcome: "acted on" or "dismissed", why, checked }]. Cannot say? Record it: swarm_decide with kind "stopped" and step "whole"; the report then shows them as not answered.`);
+    const challenge = challengeReport(posts, { plan, code, why, stopped: stopped.map((d) => d.step) });
+    if (challenge?.blocking.length) {
+      throw new Error(`Not reported yet: these findings have no answer.\n${challenge.blocking.map((p) => `- ${p}`).join('\n')}\nAnswer them with swarm_post: findings: [{ same: ["<number>"], outcome: "acted on" or "dismissed", why, checked }]. Cannot say? Record it: swarm_decide with kind "stopped" and the step it is about, or "whole" when that is not known; the report then shows them as not answered.`);
     }
     return challenge;
   }
@@ -2718,10 +2731,21 @@ export function createServer({
         continue;
       }
 
-      const clash = rivalClash(plan, membersData.members, { ...m, name: wName, provider: targetProvider, model: args.model ?? null }, { approved: !beforeApproval(plan) });
+      let model = args.model ? String(args.model) : null;
+      const clashOf = (to) => rivalClash(plan, membersData.members, { ...m, name: wName, ...to }, { approved: !beforeApproval(plan) });
+      const clash = clashOf({ provider: targetProvider, model });
       if (clash) {
-        skipped.push({ name: wName, reason: clash });
-        continue;
+        // Nobody named a model, so one that breaks no rule is as good; else whoever asked hears which there are.
+        const stop = modelStop(plan.failedStarts);
+        const works = modelsOf(await runSwarmModels()).filter((to) => !stop(to.provider, to.model) && !(to.provider === prevProvider && to.model === (prevModel ?? 'default')) && !clashOf(to));
+        const allowed = works.filter((to) => (requestedProvider && requestedProvider !== 'auto' ? to.provider === targetProvider : to.provider !== prevProvider));
+        const fit = model ? null : allowed.find((to) => to.provider === targetProvider) ?? allowed[0];
+        if (!fit) {
+          skipped.push({ name: wName, reason: `${clash}. ${works.length ? `These work: ${works.map((to) => `${to.provider} ${to.model}`).join(', ')}` : 'No other model that can run now fits'}`, works });
+          continue;
+        }
+        targetProvider = fit.provider;
+        model = fit.model === 'default' ? null : fit.model;
       }
 
       const chatId = await resolveWorkerChatId(m, liveMap[m.terminal]);
@@ -2740,7 +2764,7 @@ export function createServer({
       const switchPayload = {
         provider: targetProvider,
         continueNow: goesOn,
-        ...(args.model ? { model: String(args.model) } : {}),
+        ...(model ? { model } : {}),
         ...(m.effort ? { thinking: m.effort } : {}),
       };
       if (m.bypass) {
@@ -2766,7 +2790,7 @@ export function createServer({
       const runs = m.effort ? await effortOf(chatId) : null;
       const switchedAt = now();
       m.provider = targetProvider;
-      if (args.model) m.model = String(args.model);
+      if (model) m.model = model;
       else if (targetProvider !== prevProvider) m.model = null;
       m.chatId = chatId;
       m.rateLimit = null;
@@ -2775,7 +2799,7 @@ export function createServer({
         {
           from: prevProvider,
           to: targetProvider,
-          model: args.model ? String(args.model) : null,
+          model,
           reason,
           at: switchedAt,
           checkpointPrepared: Boolean(parsed?.checkpointPrepared),
@@ -3318,6 +3342,9 @@ export function createServer({
     }
     const lead = leadHere(plan.id, lists);
     if (!lead) throw new Error('In a quest with side quests only the coordinators start agents: ask yours on the board.');
+    if (lead !== 'coordinator' && plan.recipe && isChallenger(args.role ?? plan.agents?.[plannedName(plan, name)]?.role ?? '')) {
+      throw notStarted(name, 'only the orchestrator starts challengers', 'Tell @coordinator on the board what should be looked at.');
+    }
     const led = lists.quests.find((q) => q.coordinator === name);
     if (led) return { lead, quest: led.id, leads: true };
     const reads = !args.workspace || args.workspace === 'reviewer';
@@ -3627,7 +3654,11 @@ export function createServer({
       need('quest', 'text');
       answer = await change((s, changed) => {
         sq.deliver(s, { quest: quest.id, post: 0, changed });
-        const { seq } = appendPost(appHome, id, { ts: now(), from: lead, to: [], text: `"${quest.name}" is finished.\n${String(args.text).trim()}`, channel: 'general', kind: 'delivered' });
+        // Whoever gets it should not take it for done while something found in it, or maybe in it, has no answer.
+        const others = new Set(s.tasks.filter((t) => t.quest !== quest.id).map((t) => t.id));
+        const open = openFindings(readPosts(appHome, id), (f) => f.steps.every((step) => others.has(step)));
+        const head = `"${quest.name}" is finished${open.length ? `, but these findings have no answer yet:\n${open.map((p) => `- ${p}`).join('\n')}` : '.'}`;
+        const { seq } = appendPost(appHome, id, { ts: now(), from: lead, to: [], text: `${head}\n${String(args.text).trim()}`, channel: 'general', kind: 'delivered' });
         return { lists: sq.deliver(s, { quest: quest.id, post: seq, changed }), delivered: quest.id, seq };
       }, (s) => changedNow(id, s));
     } else if (what === 'change') {
@@ -3966,8 +3997,8 @@ export function createServer({
         findings: {
           type: 'array',
           maxItems: 40,
-          description: 'About a challenge (recipes.md). Whoever only reads: what is wrong, one entry each, [] when nothing is. The coordinator: its answers.',
-          items: { type: 'object', properties: { what: { type: 'string', description: 'What is wrong, and where.' }, security: { type: 'boolean', description: 'true for a security problem.' }, shown: { type: 'string', description: 'The command or steps that show it failing.' }, same: { type: 'array', items: { type: 'string' }, description: 'Coordinator: the numbers of the findings this answers, all that say the same thing: ["12.1", "14.2"].' }, outcome: { type: 'string', enum: ['acted on', 'dismissed'], description: 'Coordinator.' }, why: { type: 'string', description: 'Coordinator: why it was dismissed.' }, checked: { type: 'string', description: 'Coordinator: what you ran or read that proves it wrong. Needed to dismiss a security problem or one that was shown failing.' } } },
+          description: 'About a challenge (recipes.md). Whoever only reads: what is wrong, one entry each, [] when nothing is: what, security, shown. The coordinator: its answers: same, outcome, why, checked. Any other key is refused.',
+          items: { type: 'object', properties: { what: { type: 'string', description: 'What is wrong, and where. At most 300 characters.' }, security: { type: 'boolean', description: 'true for a security problem.' }, shown: { type: 'string', description: 'The command or steps that show it failing.' }, same: { type: 'array', items: { type: 'string' }, description: 'Coordinator: the numbers of the findings this answers, all that say the same thing: ["12.1", "14.2"].' }, outcome: { type: 'string', enum: ['acted on', 'dismissed'], description: 'Coordinator.' }, why: { type: 'string', description: 'Coordinator: why it was dismissed, or what was done.' }, checked: { type: 'string', description: 'Coordinator: what you ran or read that proves it wrong. Needed to dismiss a security problem or one that was shown failing.' } } },
         },
         touches: { type: 'array', items: { type: 'string', enum: [...AREAS, 'none'] }, description: 'Tester: what the change really touches, or ["none"].' },
         gated: { type: 'array', items: { type: 'string' }, description: 'Rules in the change that Warden would ask a formal model for. None starts by itself.' },

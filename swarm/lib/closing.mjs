@@ -31,13 +31,14 @@ export function recordOf({ plan, posts, planText = null, lists = null }) {
   const tested = posts.filter((p) => p.verdict || p.evidence?.proofs?.length || parseVerdict(p.text));
   const approved = planText && posts.some((p) => p.kind === 'approved'); // a quest without a plan of its own has a file with only its title
   if (!approved && !lists && !reports.length && !delivered.length && !decided.length && !tested.length) return null;
+  const late = posts.filter((p) => p.findings && p.seq > (reports.at(-1)?.seq ?? 0));
   const answers = new Map(decisionsOf(posts).answered.map((d) => [d.seq, posts.find((p) => p.seq === d.person_post)]));
   const proof = (p) => [
     `- ${p.red ? 'Before the change: ' : ''}${p.check ? `${p.check}: ` : ''}${p.what ? `${p.what}: ` : ''}\`${p.command ?? 'no command'}\` ended with ${p.exit ?? 'no exit code'}${p.commit ? ` on ${p.commit}` : ''}`,
     ...(p.output ? [`  ${p.output.replace(/\n/g, '\n  ')}`] : []),
   ].join('\n');
   const files = {
-    'report.md': [`# ${plan.title}`, `Quest ${plan.id}, started ${day(plan.createdAt)}, in ${plan.cwd ?? 'no folder'}.${plan.goalLine ? `\n${plan.goalLine}` : ''}`, reports.at(-1)?.text ?? 'There was no report.', ...(delivered.length ? ['# Delivered on the way', ...delivered.map((p) => p.text)] : [])],
+    'report.md': [`# ${plan.title}`, `Quest ${plan.id}, started ${day(plan.createdAt)}, in ${plan.cwd ?? 'no folder'}.${plan.goalLine ? `\n${plan.goalLine}` : ''}`, reports.at(-1)?.text ?? 'There was no report.', ...(delivered.length ? ['# Delivered on the way', ...delivered.map((p) => p.text)] : []), ...(late.length ? [`# Found ${reports.length ? 'after the report' : 'on the way'}`, ...late.map((p) => `#${p.seq} by @${p.from}\n${p.text}`)] : [])],
     ...(planText ? { 'plan.md': [planText] } : {}),
     ...(decided.length ? { 'decisions.md': ['# Decisions', ...decided.map((p) => { const said = answers.get(p.seq); return `#${p.seq} by @${p.from}\n${p.text}${said ? `\nYou wrote in #${said.seq}: "${said.text}"` : ''}`; })] } : {}),
     ...(tested.length ? { 'tests.md': ['# Test results', ...tested.map((p) => [`#${p.seq} @${p.from}`, p.text, ...(p.evidence?.proofs ?? []).map(proof)].join('\n'))] } : {}),

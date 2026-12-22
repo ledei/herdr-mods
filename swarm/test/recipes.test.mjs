@@ -197,9 +197,11 @@ test('question: nobody gets a workspace to write in, at any stage', () => {
   assert.equal(startRefusal(null, 'worktree'), null);
 });
 
-test('question: it has no plan to approve', () => {
+test('question: it has no plan to approve, and a plan that says so in another quest gets the one way on', () => {
   assert.match(recipeFailures(AGENTS, { plan: { recipe: 'question' } }).join(), /no plan to approve/);
-  assert.match(failuresOf('- kind: question').join(), /no plan to approve/);
+  const said = failuresOf('- kind: question');
+  assert.equal(said.length, 1);
+  assert.match(said[0], /call swarm_plan with recipe: "question", then post the answer with swarm_report/);
 });
 
 test('question: a quest where someone can write does not become one, and one that did becomes a normal quest at any time', () => {
@@ -637,7 +639,7 @@ test('skill pages: every rule of the quest is still on one of them, however shor
     'never guess a number', 'one to three researchers', 'at most three questions', 'show a sketch', 'without: \\["name"\\]', 'Whether the point is any good', 'both sides and your choice', 'not from one report',
     'only the person approves', 'needs a new `swarm_propose`', 'choice that is the person\'s goes under Open decisions', '`warnings` goes under Open decisions', 'wait for the person on nothing', '#<number> yes', 'proven three times', 'can go up, never down', 'No formal model', 'provider or model',
     'at most two fix rounds|At most two fix rounds', 'Never loosen or delete a test', 'built and tested none of it', 'uses the result as the person would', 'never the builders\' reports', 'not told it is a test', 'No `git push`, no pull request, no merge into main',
-    '12 at work', 'Only the person resumes', 'when the quota returns', 'one at a time', 'Rerun the most important commands', 'only about what a saved proof shows', 'what the person corrected', 'approval stays', 'Then stop\\. The person reviews', 'back to `archive`', 'Is the work Strict[^]*\\[evidence\\.md\\]\\(evidence\\.md\\)[^]*### 4', '### 3[^]*\\[side-quests\\.md\\]\\(side-quests\\.md\\)[^]*### 4',
+    '12 at work', 'Only the person resumes', 'when the quota returns', 'one at a time', 'Rerun the most important commands', 'only about what a saved proof shows', 'what the person corrected', 'approval stays', 'Then stop\\. The person reviews', 'back to `archive`', '### 3[^]*\\[evidence\\.md\\]\\(evidence\\.md\\)[^]*### 4', '### 3[^]*\\[side-quests\\.md\\]\\(side-quests\\.md\\)[^]*### 4',
     'Only after the person completes the quest', 'record\\.dir', 'withoutRecord', 'repository the step\'s files lie in', 'commit of each', 'point no judge answered', 'reads each of them first', '`none` for a model without effort levels', 'without `stage` is at the Forge', 'more than 5 building steps, or too much for one agent', 'More than 5 building steps need', 'Rivals run only']) assert.match(skill, new RegExp(rule), rule);
   // The plan's rules about recipes and rival models.
   const recipes = page('recipes');
