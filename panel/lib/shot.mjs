@@ -93,14 +93,16 @@ const pageOf = {
     ], (r) => r.ev === "res" && r.id === 1, ms);
     if (!m) return { why: OLD };
     if (!m.ok) return /not pointed at this tab/.test(m.error) ? { why: NOT_SHARED } : { why: String(m.error), again: /loading|changed|moved/.test(m.error) };
-    return m.data?.place ? { png: m.data.data, place: m.data.place, url: m.data.url } : { why: OLD };
+    if (!m.data?.place) return { why: OLD };
+    // `view` allowed the tab it names; the title and address in Herdr's drawing are of the header's tab. They must be one.
+    return m.data.place.tab === at.tab ? { png: m.data.data, place: m.data.place, url: m.data.url } : { why: "it is changing to another tab", again: true };
   },
   async atelier(appHome, at, _terminal, ms) {
     const port = portOf(path.join(appHome, "data", "atelier-web"), at.herdr), ref = crypto.randomUUID();
     if (!port) return { why: "its helper is not running" };
     const m = await talk(port, (token) => [{ op: "hello", token }, { op: "view", ref }], (r) => r.op === "view" && r.ref === ref, ms);
     if (m?.popped) return { why: "it is popped out in a window of its own, so it is left out" };
-    return m?.png ? m : { why: m?.error ?? OLD, again: Boolean(m) };
+    return m?.png ? m : { why: m?.error ?? OLD, again: /moved/.test(m?.error) };
   },
   async simulator(appHome, _at, _terminal, ms) {
     const dir = path.join(appHome, "data", "ios-sim"), shown = readJson(path.join(dir, "shown.json")), ref = crypto.randomUUID();

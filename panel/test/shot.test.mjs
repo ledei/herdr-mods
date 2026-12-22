@@ -62,7 +62,7 @@ async function helper(s, dir, file, answer) {
 }
 // A page that is orange with a cyan square in its top left, so its place and its scale both show.
 const page = (w, h) => paint(w, h, [[0, 0, w, h, PAGE], [0, 0, w / 4, w / 4, CORNER]]).toString("base64");
-const spot = (s, box = AREA, more = {}) => ({ page: { ...box, y: box.y + s.bar }, herdr: { w: W, h: H + s.bar }, ...more });
+const spot = (s, box = AREA, more = {}) => ({ tab: s.at?.tab ?? "browser:1", page: { ...box, y: box.y + s.bar }, herdr: { w: W, h: H + s.bar }, ...more });
 const browser = (s, answer) => helper(s, "herdr-web", `port-${process.pid}`, (m, n) => ({ ev: "res", id: m.id, ...answer(m, n) }));
 const shared = (s) => browser(s, () => ({ ok: true, data: { data: page(400, 648), url: "http://localhost/", title: "x", place: spot(s) } }));
 const atelier = (s, answer) => helper(s, "atelier-web", `port-${process.pid}`, (m) => ({ op: "view", ref: m.ref, ...answer }));
@@ -133,6 +133,14 @@ test("the titles of other Browser tabs in the panel's header are covered; the ag
   assert.ok(ok(await t.shot()).png.has(TITLE) > 0);
   const u = home({ at: { panel: "prs", tab: "prs", titled: ["browser:1"] } });
   assert.equal(ok(await u.shot()).png.has(TITLE), 0, "also while another panel shows");
+});
+
+test("the page of another tab than the one the header shows: neither the page, nor that tab's title and address", async () => {
+  // The helper still shows the agent's own tab, which `view` always allows; the header is on a tab nobody shared.
+  const s = home(); await browser(s, () => ({ ok: true, data: { data: page(400, 648), url: "a", own: true, place: { ...spot(s), tab: "browser-agent:t:t9:a1" } } }));
+  const r = ok(await s.shot());
+  assert.match(r.missing[0], /changing to another tab/);
+  for (const c of [PAGE, TITLE, ADDRESS]) assert.equal(r.png.has(c), 0, c);
 });
 
 test("a hidden tab never appears: a helper that says its page is not on screen gives words instead", async () => {

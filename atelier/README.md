@@ -70,6 +70,9 @@ The canvas is a native WebKit view in its own borderless window, kept over the p
 [ios-sim](../ios-sim/README.md): Herdr's menus and toasts draw under it where they overlap, and all canvas controls
 live inside the page.
 
+`herdr-panel shot` puts the canvas, as the panel shows it, into its picture of the side panel. Popped out, it is left out and
+the picture says so. It only reads: it works while the canvas is paused and does not count as a step.
+
 When you step in on a canvas an agent is using, every agent there stops until you press Continue. Stepping in is changing
 or operating something: moving a board or a layer, undoing a move, changing a value in Inspector or Tweaks, playing a
 board, Keep, Archive, New variant, Show live, restoring a version. Selecting, commenting, scrolling and looking through

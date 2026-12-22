@@ -1,9 +1,11 @@
 // Where the side panel is, and what panel-header says of it to `herdr-panel shot`.   node --test panel/test/shot-header.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { host } from "./host.mjs";
 import { emptyOwners, askFileName } from "../lib/owners.js";
 import { panelRect } from "../lib/place.js";
+import { patch, copyOf } from "../layout.mjs";
 const { default: PanelHeader } = await import("../mods/panel-header/main.js");
 
 const VP = { width: 1000, height: 700 };
@@ -14,6 +16,15 @@ test("the panel's place: what is right of it, above and below it, with gaps, pad
   const tree = { type: "column", padding: [4, 6], gap: 2, children: [{ id: "bar", size: { px: 30 } }, { id: "gone", hidden: true }, { type: "row", gap: 8, children: [{ id: "a" }, { type: "column", children: [body()] }, { id: "rail", size: { px: 50 } }] }, { id: "foot", size: { px: 20 } }] };
   assert.deepEqual(panelRect(tree, 300, VP, 1), { x: 1000 - 6 - 58 - 300, y: 36, w: 300, h: 700 - 36 - 26 });
   assert.deepEqual(panelRect(tree, 300, VP, 2), { x: 1000 - 128 - 300, y: 72, w: 300, h: 700 - 72 - 52 });
+});
+
+test("in the layouts install.sh makes: under the tab bar, above the status row, left of the margin", () => {
+  const load = (f) => JSON.parse(fs.readFileSync(new URL(`fixtures/${f}.json`, import.meta.url), "utf8")), mods = ["browser", "atelier", "ios-sim", "prs", "usage-limits"];
+  const vp = { width: 1600, height: 1000 };
+  // Herdr's main: tab bar 46, the panel's own padding 1, bottom row 28, right margin 8.
+  assert.deepEqual(panelRect(patch(copyOf(load("main"), "main"), mods).tree, 368, vp, 1), { x: 1600 - 8 - 368, y: 47, w: 368, h: 1000 - 47 - 28 - 1 });
+  // A personal one: tab bar 42, padding 8 around the row, status 28.
+  assert.deepEqual(panelRect(patch(load("personal"), mods).tree, 368, vp, 1), { x: 1600 - 8 - 368, y: 50, w: 368, h: 1000 - 50 - 28 - 8 });
 });
 
 test("a place that cannot be told is null, never a guess", () => {
