@@ -61,6 +61,15 @@ test("Clear marks clears once, for this tab and only when it is new", () => {
   assert.deepEqual(clears(), []);
 });
 
+test("Clear marks goes by the tab: also when nobody drives it, or the drive is of another tab", () => {
+  for (const drive of [undefined, null, { mode: "own", tab: "simulator", marks: true }, { mode: "drive", tab: "browser:1" }]) {
+    const { clears } = copy();
+    env.shared["panel.drive"] = drive;
+    env.shared["panel.clearMarks"] = { tab: "simulator", at: 7 };
+    assert.deepEqual(clears(), [{ op: "marks", clear: true }], JSON.stringify(drive));
+  }
+});
+
 test("an agent that ended takes its marks with it: its terminal finished, went away or is a shell again", () => {
   const ends = { finished: [agent("t7", { state: "finished" }), agent("t8")], gone: [agent("t8")], shell: [agent("t7", { program: { name: "zsh", shell: true } }), agent("t8")] };
   for (const [name, after] of Object.entries(ends)) {
