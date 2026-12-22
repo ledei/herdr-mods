@@ -5,9 +5,9 @@
 // state.js and sizes.js are copied in by install.sh (panel/lib).
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, panes, openOverlay, theme, shared, setShared, layout, keys, run, checking, notify, readTextFile, writeTextFile, appHome, window, exec, watchFolder } from "herdr";
+import { spaces, panes, openOverlay, theme, shared, setShared, layout, keys, run, checking, notify, readTextFile, writeTextFile, appHome, window, exec, watchFolder, terminals, hc } from "herdr";
 import { PANELS, seen, record, ask, resolveTarget, offer, hint, migrateMem, panelOf, isAgentTab, activePayload, tabFor } from "./state.js";
-import { emptyOwners, applyOp, openPlan, take, release, freshAsks, memberNames, panelLine, trustedAsk, whoAmong, validOwners } from "./owners.js";
+import { emptyOwners, applyOp, openPlan, take, release, freshAsks, memberNames, panelLine, trustedAsk, whoAmong, validOwners, PAUSE_OPS, sweep, ended, follow, agentAt, agentsIn, resume, closesPaused } from "./owners.js";
 import { questLog, eventsCommand } from "./qlog.js";
 import { sizeCmds, withSizes } from "./sizes.js";
 import { devlog } from "./devlog.js";
@@ -17,6 +17,8 @@ const LOADED = new Date().toISOString(); // module code runs once per source ver
 const PROVIDER = { claude: "#d97757", agy: "#5b9cf6", codex: "#34c78b" };
 const OWNER_OPS = new Set(["take", "release", "takeback", "allow"]);
 const TYPING_MS = 3000;
+const WAKE_MS = 120000; // Continue while a chat's host restarts: its new terminal is woken when it comes, this long
+const PAUSE_GRACE_MS = 60000; // a pause filed while the header was reloading still counts
 
 const keyOf = (id) => hint(keys().find((k) => k.action === `mod.open:panel-${id}`)?.keys);
 
@@ -42,6 +44,12 @@ export default class PanelHeader extends View {
     this.names = {}; // terminal -> {name, provider} over the quests' members, for the own-tab line
     this.namesTicks = 0;
     this.lastDrive = "";
+    this.keys = {}; // panel tab -> the device or canvas it shows (owners.js, "the pause")
+    this.wasOpen = null; // the open tabs at the last look: null until the first, so a restart closes nothing
+    this.missing = {};
+    this.killed = new Set(); // terminals and chat ids of agents their quest stopped
+    this.wakes = [];
+    this.goneTicks = 0;
     if (checking()) return;
     log("init", { loaded: LOADED });
     log.watchGaps(cx);
@@ -70,11 +78,11 @@ export default class PanelHeader extends View {
     const dir = `${appHome()}/data/panel/ask`;
     try {
       const r = await exec("/bin/ls", ["-1", dir]);
-      for (const name of freshAsks(r.stdout.split("\n"), this.seenAsks, this.askStart)) {
+      for (const name of freshAsks(r.stdout.split("\n"), this.seenAsks, this.askStart - PAUSE_GRACE_MS)) {
         this.seenAsks.add(name);
         try {
           const req = await this.trusted(JSON.parse((await readTextFile(`${dir}/${name}`)) ?? ""));
-          if (req) this.queue.push(req);
+          if (req && (PAUSE_OPS.has(req.op) || Number(name.slice(0, 14)) >= this.askStart)) this.queue.push(req);
         } catch (e) { log.error("ask-file", e); }
       }
     } catch (e) { log.error("scan-asks", e); }
@@ -151,7 +159,14 @@ export default class PanelHeader extends View {
   }
 
   // take / release / takeback / allow. A refused take changes nothing (the CLI and the MCP gate already told the agent).
+  // pause / used / refused come from a helper or a tool door: no quest, no pane and maybe no terminal is needed.
   ownerOp(req, s) {
+    if (PAUSE_OPS.has(req.op)) {
+      const name = req.name ?? (req.by ? terminals().find((x) => x.address === req.by)?.program?.name : undefined);
+      const r = applyOp(this.owners, { ...req, name }, { keys: this.keys, now: Date.now() });
+      if (r.owners !== this.owners) { this.setOwners(follow(r.owners, terminals())); this.logEvents(r.events); }
+      return true;
+    }
     if (!OWNER_OPS.has(req.op)) return false;
     const t = req.terminal ? resolveTarget(req, spaces(), panes()) : { targetSpace: s.space, targetSession: s.session, invalid: false };
     if (t.invalid) return true;
@@ -159,7 +174,7 @@ export default class PanelHeader extends View {
     const ctx = {
       tabOf: (kind) => tabFor(this.mem, kind, t.targetSpace ?? s.space, t.targetSession ?? s.session),
       labelOf: (id) => titles[id] || PANELS.find((p) => p.id === panelOf(id))?.label || id,
-      now: Date.now(),
+      now: Date.now(), keys: this.keys,
     };
     const r = applyOp(this.owners, req, ctx);
     if (!r) return false;
@@ -168,9 +183,30 @@ export default class PanelHeader extends View {
     return true;
   }
 
+  // Continue, pressed in the bar (drivebar.js), in process only. An agent that was refused has ended its turn: wake it.
+  applyContinue() {
+    const pressed = shared("panel.continue");
+    if (!pressed) return;
+    setShared("panel.continue", null);
+    const r = resume(this.owners, pressed, Date.now());
+    if (r.owners === this.owners) return;
+    const chats = this.owners.chats ?? {};
+    this.setOwners(r.owners); this.logEvents(r.events);
+    for (const w of r.wake) this.wake({ ...w, chat: chats[w.by], until: Date.now() + WAKE_MS });
+  }
+
+  // Only a terminal known to run an agent: hc send types and presses Enter, which a plain shell would run.
+  wake(w) {
+    const to = agentAt(terminals(), w.by, w.chat)?.address;
+    if (!to && w.chat && Date.now() < w.until) { this.wakes.push(w); return; }
+    if (!to) { log("wake-skipped", { by: w.by }); return; }
+    hc(["send", to, w.text]).then((x) => { if (x.code) log("wake-failed", { by: to, code: x.code }); }).catch((e) => log.error("wake", e));
+  }
+
   isOpen(id) { return Object.values(this.mem.tabs ?? {}).some((e) => e?.open?.includes(id)); }
 
   // A closed tab ends its drive (no banner for a tab that is gone), and an agent's own panel tab that closed is forgotten.
+  // Both end a pause there, as do an ended agent and a new browser helper (owners.js sweep).
   dropGone() {
     const open = new Set(Object.values(this.mem.tabs ?? {}).flatMap((e) => e?.open ?? []));
     let o = this.owners, events = [];
@@ -179,7 +215,17 @@ export default class PanelHeader extends View {
       const r = release(o, id, e.driver, Date.now());
       o = r.owners; events = events.concat(r.events);
     }
-    if (events.length) { this.setOwners(o); this.logEvents(events); }
+    const now = Date.now(), web = shared("browser.tabs") ?? {};
+    let gone = [];
+    if (this.goneTicks++ % 20 === 0) {
+      for (const w of this.wakes.splice(0)) this.wake(w);
+      o = follow(o, terminals());
+      ({ gone, missing: this.missing } = ended(agentsIn(o), terminals(), this.missing, now, { chats: o.chats, killed: this.killed }));
+    }
+    const r = sweep(o, { open, closed: [...(this.wasOpen ?? [])].filter((id) => !open.has(id)), keys: this.keys, helper: web.helper, agentTabs: web.own, gone }, now);
+    this.wasOpen = open;
+    o = r.owners; events = events.concat(r.events);
+    if (o !== this.owners) { this.setOwners(o); this.logEvents(events); }
   }
 
   // Take and release events: the dev log, the quest-log hook (a no-op until step 4's logger sets it), and a local file the
@@ -199,8 +245,8 @@ export default class PanelHeader extends View {
     if (!(req.fromFile || req.by) || !(req.url || req.canvas)) return { req, own: false };
     const titles = { ...(shared("browser.tabs")?.titles ?? {}), ...(shared("atelier.tabs")?.titles ?? {}) };
     const space = target.targetSpace ?? s.space, session = target.targetSession ?? s.session;
-    const plan = openPlan(this.owners, req, { tabOf: (k) => tabFor(this.mem, k, space, session), labelOf: (id) => titles[id] || id, now: Date.now(), isOpen: (id) => Boolean(this.mem.tabs?.[space]?.open?.includes(id)) });
-    if (plan.events.length) { this.setOwners(plan.owners); this.logEvents(plan.events); }
+    const plan = openPlan(this.owners, req, { tabOf: (k) => tabFor(this.mem, k, space, session), labelOf: (id) => titles[id] || id, now: Date.now(), keys: this.keys, isOpen: (id) => Boolean(this.mem.tabs?.[space]?.open?.includes(id)) });
+    if (plan.owners !== this.owners) { this.setOwners(plan.owners); this.logEvents(plan.events); }
     if (plan.refused) log("open-own-tab", { by: req.by, why: plan.refused });
     return { req: plan.req, own: Boolean(plan.own) };
   }
@@ -255,6 +301,7 @@ export default class PanelHeader extends View {
     const was = this.mem.tabs, wasActive = this.mem.tabs?.[s.space]?.active;
     const r = record(this.mem, s);
     if (r.closed) setShared("panel.closed", Date.now());
+    this.keys = { ...this.keys, ...shared("simulator.tabs")?.keys, ...shared("atelier.tabs")?.keys };
     this.keep(r.mem);
     let acted = false;
     if (r.cmds?.length) {
@@ -264,10 +311,12 @@ export default class PanelHeader extends View {
     }
     const applyAsk = (req) => {
       if (this.ownerOp(req, s)) return;
+      if (req.fromFile && req.op === "close" && closesPaused(this.owners, req.id, this.keys)) { log("close-refused", { by: req.by, id: req.id, why: "paused" }); return; }
       const target = resolveTarget(req, spaces(), panes());
       if (target.invalid) return;
       const plan = this.driveOfOpen(req, target, s);
       req = plan.req;
+      if (!req) return; // the tab it would navigate is paused
       const scoped = target.targetSpace ? { ...req, targetSpace: target.targetSpace, targetSession: target.targetSession } : req;
       const q = ask(this.mem, scoped, { ...s, now: Date.now(), typing: this.typing() });
       if (plan.own && q.mem !== this.mem) this.recordOwn(req, q.mem);
@@ -286,6 +335,7 @@ export default class PanelHeader extends View {
       applyAsk(a);
     }
     while (this.queue.length) applyAsk(this.queue.shift());
+    this.applyContinue();
     if (++this.scanTicks % 40 === 0 && window()?.visible !== false) void this.scanAsks();
     if (++this.mirror.ticks % 20 === 0) void this.checkMirror();
     if (this.held.length && !this.typing()) {
@@ -330,7 +380,7 @@ export default class PanelHeader extends View {
       }
     }
     this.publish(s.space, agents, s.session);
-    if (Object.keys(this.owners.tabs ?? {}).length) this.dropGone();
+    this.dropGone();
     this.publishDrive(s, agents);
     if (++this.namesTicks % 200 === 1 && window()?.visible !== false) void this.readNames();
     const panels = offer(shared("workspace.panels"), s.ids);
@@ -346,7 +396,7 @@ export default class PanelHeader extends View {
     const activeId = (s.session && entry?.sessions?.[s.session]?.active) || entry?.active;
     const shown = !s.shown ? null : activeId && panelOf(activeId) === s.active ? activeId : s.active;
     const now = Date.now();
-    const d = panelLine(this.owners, shown, { agents, names: this.names, now });
+    const d = panelLine(this.owners, shown, { agents, names: this.names, now, keys: this.keys, marks: shared("panel.marks") ?? {} });
     const next = d ? { ...d, kind: panelOf(d.tab), fading: Boolean(d.until && now > d.until - 600) } : null;
     const key = JSON.stringify(next);
     if (key !== this.lastDrive) { this.lastDrive = key; setShared("panel.drive", next); }
@@ -364,6 +414,7 @@ export default class PanelHeader extends View {
         try { list.push(JSON.parse((await readTextFile(`${root}/${q}/members.json`)) ?? "")); } catch {}
       }
       this.names = memberNames(list);
+      this.killed = new Set(list.flatMap((m) => Object.values(m?.members ?? {})).filter((x) => x?.status === "killed").flatMap((x) => [x.terminal, x.chatId]).filter(Boolean));
     } catch (e) { log.error("names", e); }
     this.readingNames = false;
   }

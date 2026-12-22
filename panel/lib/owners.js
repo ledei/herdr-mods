@@ -9,7 +9,8 @@
 //                              mode: "own"|"driving-yours"|"watching", quest, agent: {name, provider, role}, since,
 //                              why?, questTitle?} },
 //            quests: { [quest]: { allow: boolean (default true), taken: { "<terminal>|<tabId>": {kind, at} } } },
-//            earlier: [{tab, kind, label, quest, agent, at, why: "taken back"|"released"}] }   (newest last, 20 kept)
+//            earlier: [{tab, kind, label, quest, agent, at, why: "taken back"|"released"}],   (newest last, 20 kept)
+//            paused, cleared, uses: see "the pause" below }
 
 export const DENY = {
   off: "The person turned off agent drives for this quest. Work in your own tab instead (herdr-panel open <panel> --new).",
@@ -104,8 +105,212 @@ function end(o, tabId, why, now, extra = {}) {
 
 /** The agent gives the tab back. Only the driver may. */
 export const release = (o, tabId, by, now) => (o.tabs?.[tabId]?.driver === by ? end(o, tabId, "released", now, { type: "release" }) : { owners: o, events: [] });
-/** The person presses Take back: the drive ends at once and that agent may not drive that tab again this quest. */
-export const takeBack = (o, tabId, now) => end(o, tabId, "taken back", now, { type: "take_back", taken: o.tabs?.[tabId]?.mode === "driving-yours" });
+/** The person presses Take back: the drive ends at once and that agent may not drive that tab again this quest. It ends
+ *  the tab's pause too (key: its pause key), also when the agent had released the tab while it was paused. On a device
+ *  or canvas only the driver is let go: another agent held there still waits. */
+export function takeBack(o, tabId, now, key = tabId) {
+  const e = o.tabs?.[tabId], p = pauseOf(o, key);
+  const r = end(o, tabId, "taken back", now, { type: "take_back", taken: e?.mode === "driving-yours" });
+  const hit = (k) => k === key || (Boolean(e) && tabId === "simulator" && k.startsWith("simulator:"));
+  const freed = letGo(r.owners, now, "take_back", (k, h) => hit(k) && (!e || k === tabId || h.by === e.driver));
+  let owners = freed.owners;
+  if (!e && p?.drive) for (const h of p.held) {
+    if (h.quest) owners = withQuest(owners, h.quest, { taken: { ...quest(owners, h.quest).taken, [`${h.by}|${tabId}`]: { kind: p.kind, at: now, ...(h.quests ? { quests: h.quests } : {}) } } });
+  }
+  return { owners, events: e ? r.events : freed.events };
+}
+
+// ---- the pause: the person stepped in, or an agent is stuck; every agent waits there until Continue ----
+//
+// owners.paused  = { [key]: {kind: "browser"|"simulator"|"atelier", why: "person"|"stuck", at, held: [{by, name?, provider?,
+//                    quest?, quests?, refused?}], tried?, helper?, drive?} }
+// owners.cleared = { [key]: at }    when the key's last pause ended (Continue, Take back, closed, ended); kept a day
+// owners.chats   = { [terminal]: chat id, or "" for no chat }    held agents, drivers and those taken back from, as last seen live
+// owners.uses    = { [key]: { [terminal]: {at, by, name?, provider?, quest?, quests?} } }   simulator and atelier, USE_MS
+//
+// key: "browser:<n>" (a panel tab) | "browser-agent:<group>:<web id>" (an agent's own tab) | "simulator:<udid or serial>" |
+//      "atelier:<canvas id>". It lies beside `tabs`, never in a tab's entry: take() builds a new entry.
+// held: who is named in the bar and may be woken. The pause itself refuses EVERY agent on that key, in a quest or not.
+//   refused: it tried to act while paused, so Continue wakes it. at: ms, the report's own time; it names the pause.
+//   tried: what a stuck agent did, "<1 to 99> <word>" and nothing else (the bar adds "nothing changed"), so no agent's own
+//   text reaches another agent or the bar. The words, one or many: click, tap, swipe, scroll, key press, text input, page
+//   load, app launch, script, edit, step; action for a mix. Any other text is dropped, the pause stays. helper: the browser helper's id, for
+//   its own tabs. drive: the person's tab was being driven (the 40 px bar with Take back, also after a release).
+//
+// Who may write it: panel-header only. Anyone may ASK it to, by a request file (guard.mjs writeAskFile, data/panel/ask/):
+//   {op: "pause", key, why, at, terminal?, tried?, helper?}  a helper or a stuck agent. It can only stop work. terminal:
+//       an agent to hold (needed for an own tab). Dropped when no agent uses that key.
+//   {op: "used" | "refused", key, at, terminal}  a tool door: this agent acted on that device or canvas, or was refused
+//       there (then Continue wakes it; terminal is required). guard.mjs pauseGate files both. A door that is not Node (the
+//       Browser's) files "refused" itself, once per pause and agent; a browser key needs no "used".
+//   The file: <14-digit ms>-<[a-z0-9]+>.json, JSON, 0600, written under a name starting with "." and then renamed.
+// Continue is the person's: only the bar sends it, in process, as shared "panel.continue" {[key]: the pause's at}. No file
+// op ends a pause. A restart or reload keeps it, also of a chat's host: the chat's new terminal takes its place (follow). A helper that also stops by itself, before the map shows the pause, does so
+// for at most 2 s; from then on the map decides, and cleared[key] >= its report's at means that pause is over.
+// Mods tell the header what their tabs show: shared "simulator.tabs" and "atelier.tabs" {keys: {[panel tab id]: key}}, and
+// "browser.tabs" {helper: id, own: [every agent tab id "browser-agent:...", in all chats]}.
+
+/** An agent uses a device or canvas until this long after its last action there; a click later pauses nobody, unless it
+ *  drives the tab. */
+export const USE_MS = 300000;
+const DAY_MS = 86400000, MISSING_MS = 10000;
+const TRIED = /^[1-9]\d? (?:(?:click|tap|swipe|scroll|text input|page load|script|edit|step|action)s?|key press(?:es)?|app launch(?:es)?)$/;
+const PAUSE_KEY = /^(?:browser:\d+|browser-agent:\S+:[^\s:]+|simulator:\S+|atelier:\S+)$/;
+const NOUN = { browser: ["tab", "page"], simulator: ["device", "screen"], atelier: ["canvas", "canvas"] };
+const kindOf = (id) => String(id ?? "").split(":")[0].replace(/^browser-agent$/, "browser");
+const pauseOf = (o, key) => (isObj(o?.paused) && Object.hasOwn(o.paused, key) ? o.paused[key] : null);
+const whoOf = (x) => Object.fromEntries(["by", "name", "provider", "quest", "quests"].filter((k) => x[k] != null).map((k) => [k, x[k]]));
+const recent = (o, key, now) => Object.values(o.uses?.[key] ?? {}).filter((u) => now - u.at < USE_MS);
+
+/** May an agent act on this key now? {ok: true} | {ok: false, reason}. The one refusal text, for every door. */
+export function isPaused(o, key) {
+  const p = pauseOf(o, key);
+  if (!p) return { ok: true };
+  const [thing, page] = NOUN[p.kind] ?? NOUN.browser;
+  const why = p.why === "stuck" ? `Paused as stuck: ${p.tried ? `${p.tried}, and nothing changed` : "the last actions changed nothing"}.` : `Paused: the person stepped in on this ${thing}.`;
+  return { ok: false, reason: `${why} Nothing was done. Do not retry and do not work around it: end your turn and wait until the person presses Continue (you get a message). Then read the ${page} again before you act${p.why === "stuck" ? ", and try something else" : "; it may have changed"}.` };
+}
+
+/** A pause is reported. req: {key, why, at, by?, tried?, helper?}; ctx: {now, keys?: {[panel tab]: key}}. Holds the agent
+ *  it names, the driver or owner of that tab, and everyone who used the device or canvas lately; nobody: no pause. While
+ *  paused, a new report only adds who else is held. One from before the key's last pause ended is old news. */
+export function pause(o, req, { now, keys = {} }) {
+  const same = { owners: o, events: [] };
+  const key = req?.key, at = Math.min(Number.isFinite(req?.at) ? req.at : now, now);
+  if (typeof key !== "string" || !PAUSE_KEY.test(key) || at <= (o.cleared?.[key] ?? -1)) return same;
+  const on = Object.entries(o.tabs ?? {}).filter(([id, e]) => id !== "simulator" && (keys[id] ?? id) === key && e.driver !== "user").map(([, e]) => e);
+  // One Simulator panel, many devices: its driver is on this one unless it lately used only another.
+  const sim = kindOf(key) === "simulator" && o.tabs?.simulator?.mode === "driving-yours" ? o.tabs.simulator : null;
+  const uses = (k) => recent(o, k, now).some((u) => u.by === sim.driver);
+  if (sim && (uses(key) || !Object.keys(o.uses ?? {}).some((k) => k.startsWith("simulator:") && uses(k)))) on.push(sim);
+  const cur = pauseOf(o, key), held = [...(cur?.held ?? [])];
+  for (const w of [...(req.by ? [req] : []), ...on.map((e) => ({ ...e, ...e.agent, by: e.driver })), ...recent(o, key, now)]) {
+    if (!held.some((h) => h.by === w.by)) held.push(whoOf(w));
+  }
+  if (held.length === (cur?.held.length ?? 0)) return same;
+  const drive = on.some((e) => e.mode === "driving-yours");
+  const next = cur ? { ...cur, held } : { kind: kindOf(key), why: req.why === "stuck" ? "stuck" : "person", at, held,
+    ...(typeof req.tried === "string" && TRIED.test(req.tried) ? { tried: req.tried } : {}), ...(req.helper ? { helper: req.helper } : {}), ...(drive ? { drive: true } : {}) };
+  return { owners: { ...o, paused: { ...o.paused, [key]: next } }, events: held.slice(cur?.held.length ?? 0).map((h) => pauseEvent("pause", key, next, h, now)) };
+}
+const pauseEvent = (type, key, p, h, now) => ({ type, tab: key, kind: p.kind, by: h.by, agent: h.name, quest: h.quest ?? null, why: p.why, at: now });
+
+/** An agent acted on a device or canvas: a click there now knows whom to hold. req: {key, by, name?, ...}. */
+export function used(o, req, now) {
+  if (typeof req.key !== "string" || !PAUSE_KEY.test(req.key) || !req.by) return { owners: o, events: [] };
+  const uses = {};
+  for (const k of Object.keys(o.uses ?? {})) {
+    const left = recent(o, k, now);
+    if (left.length) uses[k] = Object.fromEntries(left.map((u) => [u.by, u]));
+  }
+  return { owners: { ...o, uses: { ...uses, [req.key]: { ...uses[req.key], [req.by]: { at: now, ...whoOf(req) } } } }, events: [] };
+}
+
+/** An agent was refused by this pause: Continue wakes it. */
+export function refused(o, req) {
+  const p = pauseOf(o, req.key), was = p?.held.find((h) => h.by === req.by);
+  if (!p || !req.by || req.at < p.at || was?.refused) return { owners: o, events: [] };
+  const held = was ? p.held.map((h) => (h === was ? { ...h, refused: true } : h)) : [...p.held, { ...whoOf(req), refused: true }];
+  return { owners: { ...o, paused: { ...o.paused, [req.key]: { ...p, held } } }, events: [] };
+}
+
+/** Lets go of the held agents that pred(key, held, pause) picks; a pause that holds nobody any more is over. */
+function letGo(o, now, type, pred) {
+  const paused = {}, over = {}, events = [];
+  for (const [key, p] of Object.entries(o.paused ?? {})) {
+    const held = p.held.filter((h) => !pred(key, h, p));
+    if (held.length) paused[key] = held.length === p.held.length ? p : { ...p, held };
+    else over[key] = now;
+    for (const h of p.held) if (!held.includes(h)) events.push(pauseEvent(type, key, p, h, now));
+  }
+  if (!events.length) return { owners: o, events };
+  const cleared = Object.fromEntries(Object.entries(o.cleared ?? {}).filter(([, at]) => now - at < DAY_MS));
+  return { owners: { ...o, paused, cleared: { ...cleared, ...over } }, events };
+}
+
+/** The person pressed Continue. pressed: shared "panel.continue", {[key]: the at of the pause it was pressed for}, so a
+ *  press never ends a later pause. wake: [{by, text}], the held agents that were refused. */
+export function resume(o, pressed, now) {
+  const hit = (key, p) => isObj(pressed) && Object.hasOwn(pressed, key) && pressed[key] === p.at;
+  const wake = Object.entries(o.paused ?? {}).filter(([key, p]) => hit(key, p)).flatMap(([, p]) => p.held.filter((h) => h.refused).map((h) => {
+    const [thing, page] = NOUN[p.kind] ?? NOUN.browser;
+    return { by: h.by, text: `The person pressed Continue: you may act on the ${thing} again. Read the ${page} again first, it may have changed${p.why === "stuck" ? ", and try something else than before" : ""}.` };
+  }));
+  return { ...letGo(o, now, "continue", (key, _h, p) => hit(key, p)), wake };
+}
+
+/** What ended without a button. ctx: {open: Set of open panel tab ids, closed?: panel tab ids that closed since the last
+ *  look, keys?, helper?: the browser helper now, agentTabs?: every agent browser tab now, gone?: ended agents' terminals}.
+ *  What is not known (just after a restart) ends nothing. */
+export function sweep(o, { open, closed = [], keys = {}, helper, agentTabs, gone = [] }, now) {
+  let cur = o, events = [];
+  for (const [id, e] of Object.entries(o.tabs ?? {})) { // an ended agent drives nothing
+    if (e.mode !== "driving-yours" || !gone.includes(e.driver)) continue;
+    const r = release(cur, id, e.driver, now);
+    cur = r.owners; events = events.concat(r.events);
+  }
+  const shut = (key, p) => {
+    if (isAgentTabId(key)) return helper && p.helper && p.helper !== helper ? true : Array.isArray(agentTabs) && !agentTabs.includes(key);
+    if (p.kind === "browser") return !open.has(key);
+    if (p.kind === "simulator") return closed.includes("simulator");
+    return closed.some((id) => keys[id] === key) && ![...open].some((id) => keys[id] === key);
+  };
+  const r = letGo(cur, now, "unpause", (key, h, p) => gone.includes(h.by) || shut(key, p));
+  return { owners: r.owners, events: events.concat(r.events) };
+}
+
+const CHAT = "herdr-chat.chat";
+/** A live terminal known to run an agent now. `agent` in the list is any program's name ("zsh" too), so it says nothing. */
+const runsAgent = (t) => t?.state === "live" && Boolean(t.program) && !t.program.shell && Boolean(t.program.agent || t.labels?.[CHAT]);
+/** Where this agent runs now: its terminal, or its chat's new one after the chat's host restarted. Null when not known. */
+export const agentAt = (list, by, chat) => (list ?? []).find((t) => t?.address === by && runsAgent(t)) ?? (chat ? (list ?? []).find((t) => t?.labels?.[CHAT] === chat && runsAgent(t)) : null) ?? null;
+
+/** Drivers and held agents. */
+export const agentsIn = (o) => [...new Set([...Object.values(o.tabs ?? {}).filter((e) => e.mode === "driving-yours").map((e) => e.driver), ...Object.values(o.paused ?? {}).flatMap((p) => p.held.map((h) => h.by))])];
+
+/** Remembers which chat each of them is, and moves one whose chat runs in a new terminal there: it is the same agent. So
+ *  is one the person took a tab back from: a restart does not lift the Take back. */
+export function follow(o, list) {
+  const chats = {}, moved = {};
+  const back = Object.values(o.quests ?? {}).flatMap((q) => Object.keys(q?.taken ?? {})).map((k) => k.slice(0, k.indexOf("|")));
+  for (const by of new Set([...agentsIn(o), ...back])) {
+    const t = (list ?? []).find((x) => x?.address === by);
+    const chat = t?.labels?.[CHAT] ?? (t?.state === "live" ? o.chats?.[by] || "" : o.chats?.[by]);
+    const at = chat ? agentAt(list, by, chat)?.address ?? by : by;
+    if (at !== by) moved[by] = at;
+    if (chat !== undefined) chats[at] = chat;
+  }
+  if (!Object.keys(moved).length) return JSON.stringify(chats) === JSON.stringify(o.chats ?? {}) ? o : { ...o, chats };
+  const to = (by) => (Object.hasOwn(moved, by) ? moved[by] : by);
+  const each = (map, f) => Object.fromEntries(Object.entries(map ?? {}).map(([k, v]) => [k, f(v)]));
+  const held = (list) => list.reduce((out, h) => {
+    const was = out.find((x) => x.by === to(h.by));
+    if (was && h.refused) was.refused = true;
+    return was ? out : [...out, { ...h, by: to(h.by) }];
+  }, []);
+  const taken = (q) => ({ ...q, taken: Object.fromEntries(Object.entries(q?.taken ?? {}).map(([k, v]) => { const i = k.indexOf("|"); return [to(k.slice(0, i)) + k.slice(i), v]; })) });
+  return { ...o, chats, quests: each(o.quests, taken), tabs: each(o.tabs, (e) => ({ ...e, driver: to(e.driver), owner: to(e.owner) })), paused: each(o.paused, (p) => ({ ...p, held: held(p.held) })),
+    uses: each(o.uses, (u) => Object.fromEntries(Object.values(u).map((x) => [to(x.by), { ...x, by: to(x.by) }]))) };
+}
+
+/** Which of these agent terminals ended. list: terminals(). A finished one at once; one that is only missing after 10 s
+ *  while others are listed (an empty list is a core that is not there yet). missing: {[terminal]: since}, for the next look.
+ *  Only what is known to be gone: a terminal seen live as no chat (chats, from follow), or an agent its quest stopped
+ *  (killed: terminals and chat ids). A chat's host may be restarting: it stays, and the person can always Continue. */
+export function ended(bys, list, missing, now, { chats = {}, killed = new Set() } = {}) {
+  const gone = [], next = {}, any = (list ?? []).some((t) => t?.state === "live");
+  for (const by of new Set(bys)) {
+    const t = (list ?? []).find((x) => x?.address === by);
+    if (t ? t.state !== "finished" : !any) continue;
+    const since = t ? -Infinity : missing[by] ?? now;
+    if (now - since >= MISSING_MS && (chats[by] === "" || killed.has(by) || killed.has(chats[by]))) gone.push(by);
+    else next[by] = since;
+  }
+  return { gone, missing: next };
+}
+
+/** Would closing this panel tab end a pause? Then a request file may not close it: that would be a Continue. */
+export const closesPaused = (o, tabId, keys = {}) => Object.keys(o.paused ?? {}).some((k) => k === (keys[tabId] ?? tabId) || (tabId === "simulator" && k.startsWith("simulator:")));
 
 // ---- ask queue: one file per request, so two agents' asks never overwrite each other ----
 
@@ -160,7 +365,9 @@ export function whoAmong(list, terminal) {
 /** Ops a request FILE may carry. allow and takeback are the person's: only the header's own buttons and the Quest Tabs
  *  view (shared panel.ask, in process) may send them, so an agent cannot flip the switch or fake a Take back. */
 export const FILE_OWNER_OPS = new Set(["take", "release"]);
-const FILE_OPS = new Set(["open", "new", "select", "close", ...FILE_OWNER_OPS]);
+/** The pause's file ops (see "the pause"): a helper has no terminal and an agent may be in no quest. Never a continue. */
+export const PAUSE_OPS = new Set(["pause", "used", "refused"]);
+const FILE_OPS = new Set(["open", "new", "select", "close", ...FILE_OWNER_OPS, ...PAUSE_OPS]);
 
 /** A request FILE as the header acts on it: only known fields, `fromFile: true`, and identity from `who` (whoAmong over
  *  members.json for req.terminal), never from the file's own by/quest/role/name. take/release need a quest member; an
@@ -169,33 +376,39 @@ export function trustedAsk(req, who, questTitle) {
   if (!isObj(req) || !FILE_OPS.has(req.op)) return null;
   const str = (v, n = 4096) => (typeof v === "string" && v ? v.slice(0, n) : undefined);
   const base = { op: req.op, id: str(req.id, 200), at: typeof req.at === "number" ? req.at : undefined, terminal: str(req.terminal, 200), space: str(req.space, 200),
-    session: str(req.session, 200), url: str(req.url), canvas: str(req.canvas), why: str(req.why, 200), fromFile: true };
+    session: str(req.session, 200), url: str(req.url), canvas: str(req.canvas), why: str(req.why, 200),
+    ...(PAUSE_OPS.has(req.op) ? { key: str(req.key, 300), tried: str(req.tried, 80), helper: str(req.helper, 80) } : {}), fromFile: true };
   for (const k of Object.keys(base)) if (base[k] === undefined) delete base[k];
   if (who) return { ...base, ...who, ...(typeof questTitle === "string" ? { questTitle: questTitle.slice(0, 120) } : {}) };
-  if (FILE_OWNER_OPS.has(req.op)) return null;
+  if (FILE_OWNER_OPS.has(req.op) || (PAUSE_OPS.has(req.op) && req.op !== "pause" && !base.terminal)) return null;
   return base.terminal ? { ...base, by: base.terminal } : base;
 }
 
-/** One ask that is about ownership: {op: "take"|"release"|"takeback"|"allow", ...}. ctx: {tabOf(kind) -> the tab the
- *  person is on for that kind, labelOf(tabId), now}. Returns {owners, events, refused?}; null for any other op. */
+/** One ask that is about ownership: {op: "take"|"release"|"takeback"|"allow"|"pause"|"used"|"refused", ...}. ctx:
+ *  {tabOf(kind) -> the tab the person is on for that kind, labelOf(tabId), now, keys?: {[panel tab]: pause key}}. Returns {owners, events, refused?}; null for any other op. */
 export function applyOp(o, req, ctx) {
-  const kindOf = (id) => String(id ?? "").split(":")[0].replace(/^browser-agent$/, "browser");
+  const keyOf = (id) => ctx.keys?.[id] ?? id;
   const tabId = (id) => (String(id).includes(":") ? id : ctx.tabOf(id) ?? id);
   if (req.op === "take") {
     const id = tabId(req.id);
     return take(o, { ...req, tabId: id, kind: kindOf(id), label: ctx.labelOf(id) }, ctx.now); // the kind is the tab's, never the request's
   }
   if (req.op === "release") return release(o, tabId(req.id), req.by, ctx.now);
-  if (req.op === "takeback") return takeBack(o, req.id, ctx.now);
+  if (req.op === "takeback") return takeBack(o, req.id, ctx.now, keyOf(req.id));
+  if (req.op === "pause") return pause(o, req, ctx);
+  if (req.op === "used") return used(o, req, ctx.now);
+  if (req.op === "refused") return refused(o, req);
   if (req.op === "allow") {
     // Off ends the drives that are running (the agents move to their own tabs); on lets them drive again.
     let cur = o, events = [{ type: req.allow === false ? "deny_drives" : "allow_drives", quest: req.quest, at: ctx.now }];
     if (req.allow === false) {
       for (const [id, e] of Object.entries(o.tabs ?? {})) {
         if (e.mode !== "driving-yours" || !inQuest(e, req.quest)) continue;
-        const r = takeBack(cur, id, ctx.now);
+        const r = takeBack(cur, id, ctx.now, keyOf(id));
         cur = r.owners; events = events.concat(r.events);
       }
+      const r = letGo(cur, ctx.now, "unpause", (_k, h, p) => p.drive && inQuest(h, req.quest)); // released while paused
+      cur = r.owners; events = events.concat(r.events);
     }
     return { owners: setAllow(cur, req.quest, req.allow !== false), events };
   }
@@ -206,21 +419,25 @@ export function applyOp(o, req, ctx) {
  *  allowed take of a quest agent navigates the person's tab (recorded: banner, row, log). Anything else (no quest, an
  *  unknown terminal, Off, Take back) opens a tab of the agent's own: the one it already has while that is open
  *  (req.tab), else a new one. `own: true` asks the caller to record the new tab as that agent's own (it has a `by`).
- *  The person's own asks (in process: no fromFile, no agent `by`) pass through. ctx: {tabOf, labelOf, now, isOpen(tabId)}. */
+ *  The person's own asks (in process: no fromFile, no agent `by`) pass through. ctx: {tabOf, labelOf, now, isOpen(tabId),
+ *  keys?}. A paused tab is not navigated and nothing else opens instead: req is null, the agent waits. */
 export function openPlan(o, req, ctx) {
   const pass = { req, owners: o, events: [] };
+  const wait = (tab) => { const p = isPaused(o, ctx.keys?.[tab] ?? tab); return p.ok ? null : { req: null, owners: refused(o, { ...req, key: ctx.keys?.[tab] ?? tab, at: ctx.now }).owners, events: [], refused: p.reason }; };
   if (!(req.fromFile || req.by) || !["open", "new"].includes(req.op) || !(req.url || req.canvas) || !["browser", "atelier"].includes(req.id)) return pass;
-  let refused;
+  let deny;
   if (req.op === "open" && req.by && questsOf(req).length) {
     const tab = ctx.tabOf(req.id);
     const t = take(o, { ...req, tabId: tab, kind: req.id, label: ctx.labelOf(tab) }, ctx.now);
-    if (!t.refused && t.owners.tabs[tab]?.mode === "driving-yours") return { req, owners: t.owners, events: t.events };
-    refused = t.refused ?? "an agent's own tab";
+    if (!t.refused && t.owners.tabs[tab]?.mode === "driving-yours") return wait(tab) ?? { req, owners: t.owners, events: t.events };
+    deny = t.refused ?? "an agent's own tab";
   }
   const mine = req.by && validOwners(o) ? Object.entries(o.tabs).find(([id, e]) => e?.mode === "own" && e.owner === req.by && e.kind === req.id
     && !isAgentTabId(id) && ctx.isOpen?.(id)) : null;
-  const next = mine ? { ...req, op: "open", tab: mine[0] } : { ...req, op: "new" };
-  return { req: next, owners: o, events: [], own: Boolean(req.by) && !mine, ...(refused ? { refused } : {}) };
+  const own = mine ? wait(mine[0]) : null;
+  if (own && req.op === "open") return own; // --new opens another tab instead
+  const next = mine && !own ? { ...req, op: "open", tab: mine[0] } : { ...req, op: "new" };
+  return { req: next, owners: o, events: [], own: Boolean(req.by) && next.op === "new", ...(deny ? { refused: deny } : {}) };
 }
 
 // ---- where an agent's browser tools act, and what the panel says above the tab ----
@@ -244,14 +461,26 @@ export function browserRoute(o, who) {
 export const BACK_MS = 5000;
 
 /** The line the panel draws above the tab it shows (QuestTabs.dc.html states 1, 3, 4), or null.
- *  ctx: {agents: shared browser.tabs agents, names: {terminal: {name, provider}} from the quests' members, now}. */
-export function panelLine(o, tab, { agents = [], names = {}, now } = {}) {
+ *  ctx: {agents: shared browser.tabs agents, names: {terminal: {name, provider}} from the quests' members, now, keys:
+ *  {[panel tab]: pause key}, marks: {[key]: true} where an agent has drawn}. A pause (StepIn.dc.html) is the same line, of
+ *  the same mode and so the same height, with `paused` {key, why, at}. */
+export function panelLine(o, tab, { agents = [], names = {}, now, keys = {}, marks = {} } = {}) {
   if (!tab) return null;
-  const e = o?.tabs?.[tab];
+  const e = o?.tabs?.[tab], key = keys[tab] ?? tab, p = pauseOf(o, key);
+  const called = (h) => names[h.by]?.name ?? h.name ?? agents.find((x) => x.tabId === tab)?.agent ?? "An agent";
+  if (p) {
+    const all = p.held.map(called), stuck = p.why === "stuck", many = !stuck && all.length > 1;
+    const who = !many ? all[0] : all.length === 2 ? `${all[0]} and ${all[1]}` : `${all[0]} and ${all.length - 1} others`;
+    const head = `${who} ${many ? "are" : "is"} ${stuck ? "stuck" : "paused"}`, tried = p.tried ? `${p.tried}, nothing changed` : "Its last actions changed nothing";
+    const waits = many ? "They wait for you." : "It waits for you.";
+    const line = { tab, agent: all[0], provider: names[p.held[0].by]?.provider ?? p.held[0].provider ?? null, paused: { key, why: p.why, at: p.at } };
+    if (e?.mode === "driving-yours" || p.drive) return { mode: "drive", ...line, text: head, sub: stuck ? tried : `You stepped in. ${waits}` };
+    return { mode: "own", ...line, text: stuck ? `${head}: ${tried[0].toLowerCase()}${tried.slice(1)}.` : `${head}. ${waits}` };
+  }
   if (e?.mode === "driving-yours") {
     const name = e.agent?.name ?? e.driver;
     const sub = [`Quest: ${e.questTitle || e.quest || "none"}`, e.why].filter(Boolean).join(" · ");
-    return { mode: "drive", tab, agent: name, provider: e.agent?.provider ?? null, text: `${name} is driving this tab`, sub };
+    return { mode: "drive", tab, agent: name, provider: e.agent?.provider ?? null, text: `${name} is driving this tab`, sub, ...(marks[key] ? { marks: true } : {}) };
   }
   if (isAgentTabId(tab) || e?.mode === "own") {
     const a = agents.find((x) => x.tabId === tab);
@@ -265,6 +494,9 @@ export function panelLine(o, tab, { agents = [], names = {}, now } = {}) {
     const name = back.agent?.name ?? back.by;
     return { mode: "back", tab, agent: name, provider: back.agent?.provider ?? null, text: "Yours again.", sub: `${name} carries on in its own tab.`, until: back.at + BACK_MS };
   }
+  // An agent works on the device or canvas without driving the tab: said before a pause, so that one moves nothing.
+  const at = recent(o ?? {}, key, now)[0];
+  if (at) return { mode: "own", tab, agent: called(at), provider: names[at.by]?.provider ?? at.provider ?? null, text: `${called(at)} is using this ${NOUN[kindOf(key)][0]}.` };
   return null;
 }
 
