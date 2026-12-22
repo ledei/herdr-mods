@@ -5,7 +5,7 @@ import { sendJson, readJson } from './http.mjs';
 import { fail } from './canvas.mjs';
 import { parseId } from './tidmap.mjs';
 
-export const MAX = 20, MAX_TEXT = 80, SECONDS = 30;
+const MAX = 20, MAX_TEXT = 80, FAR = 100000, SECONDS = 30;
 const SHAPES = ['box', 'circle', 'arrow', 'label'], NUMS = ['x', 'y', 'width', 'height', 'x2', 'y2'], KEYS = ['shape', 'board', 'id', 'text', ...NUMS];
 const CLOSED = 'Atelier is not open on this canvas, so there is nobody to show it to. Nothing was drawn.';
 
@@ -15,10 +15,11 @@ function checkMark(c, m, i) {
   if (!m || typeof m !== 'object' || Array.isArray(m)) no('must be an object with shape');
   for (const k of Object.keys(m)) if (!KEYS.includes(k)) no(`has no ${k}; it takes ${KEYS.join(', ')}`);
   if (!SHAPES.includes(m.shape)) no(`shape must be one of ${SHAPES.join(', ')}`);
-  for (const k of NUMS) if (m[k] !== undefined && !Number.isFinite(m[k])) no(`${k} must be a number`);
+  for (const k of NUMS) if (m[k] !== undefined && !(Number.isFinite(m[k]) && Math.abs(m[k]) <= FAR)) no(`${k} must be a number within ${FAR} either way`);
   if (m.text !== undefined && typeof m.text !== 'string') no('text must be a string');
   const text = (m.text ?? '').replace(/\s+/g, ' ').trim();
-  if (text.length > MAX_TEXT) no(`text is ${text.length} characters, at most ${MAX_TEXT}`);
+  const long = [...text].length; // as the tool's maxLength counts: an emoji is not two
+  if (long > MAX_TEXT) no(`text is ${long} characters, at most ${MAX_TEXT}`);
   if (m.shape === 'label' && !text) no('a label needs text');
 
   const at = m.id === undefined ? null : parseId(m.id);
@@ -63,6 +64,7 @@ export function mountMarks({ registry, ask, shellAlive, broadcast, pauses }) {
     const shell = async (op, args) => {
       const r = await ask({ canvas: c.id, op, args, timeoutMs: 5000 });
       if (r.status === 409) fail(409, CLOSED);
+      if (r.status === 504 && op === 'draw') fail(504, args.clear ? 'Atelier did not answer, so your marks may be there still. Send clear again' : 'Atelier did not answer, so the marks may be there. Look with atelier_shot, view true, before you draw again');
       if (r.status !== 200) fail(r.status === 502 ? 400 : r.status, `${r.body?.error || 'the shell did not answer'}. Nothing was drawn`);
       return r.body.result;
     };

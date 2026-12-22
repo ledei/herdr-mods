@@ -224,9 +224,19 @@ export function createPauses({ appHome, shellAlive, onStop, mark, files }) {
     return step;
   }
 
-  /** Is the canvas paused now, and why may this terminal not drive it (a Take back, drives off)? For marks.mjs. */
+  /** Is the canvas paused now, and why may this terminal not draw on it? For marks.mjs. Drawing drives nothing, so of the
+   *  tabs the person took back only an Atelier one counts, and an own tab is no way around it. */
   const paused = async (id) => { const L = await lib, s = L && readMap(L) && now(L, id); return Boolean(s && !s.over); };
-  const denied = async (terminal) => (await lib)?.gate(appHome, 'atelier', { terminal }).reason ?? null;
+  const denied = async (terminal) => {
+    const L = await lib, who = L?.identify(appHome, terminal);
+    if (!who) return null;
+    let why;
+    try {
+      const o = L.readOwners(appHome), ours = (q) => ({ ...q, taken: Object.fromEntries(Object.entries(q.taken ?? {}).filter(([, t]) => t.kind === 'atelier')) });
+      why = L.check(o && { ...o, quests: Object.fromEntries(Object.entries(o.quests).map(([k, q]) => [k, ours(q)])) }, { ...who, kind: 'atelier' }).reason;
+    } catch { why = "The side panel's ownership check failed."; }
+    return why ? `${why.split('. ')[0].replace(/\.$/, '')}. You cannot draw on this canvas now; say it in a message instead. Nothing was drawn.` : null;
+  };
 
   return { stepIn, gate, paused, denied, close: () => { for (const s of stops.values()) clearInterval(s.timer); } };
 }

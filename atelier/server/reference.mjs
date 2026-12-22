@@ -283,8 +283,9 @@ id (an element, which the mark follows) or board, x, y, width, height (an arrow:
 is), text}. A board alone marks the whole board. An arrow with only an id starts beside the element. Text is plain, at most
 80 characters; at most 20 marks on a canvas. Each goes after 30 seconds, so draw when you send the message about it, and
 say in the message what you marked. outOfView lists the marks (1 is the first) the user cannot see now. clear: true takes your
-own away. It needs the panel open on that page, and it is refused while the canvas is paused, after the user took the tab
-back, and with agent drives off. No board, file or board shot gets the marks. Never use them to change a design.
+own away. It needs the panel open on that page, and it is refused while the canvas is paused, after the user took
+the Atelier tab back, and with agent drives off: then say it in a message. No board, file or board shot gets the
+marks. Never use them to change a design.
 
 ## When the user steps in
 When the user moves, edits or plays a board while you use the canvas, it is paused for every agent. Selecting or

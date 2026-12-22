@@ -117,10 +117,7 @@ export function createMarks({ layer, boards, camera, page, only, tell }) {
    *  person cannot see them. They are there before the first wait, so a clear that comes meanwhile takes them. */
   async function add({ by = null, marks, clear: away }) {
     if (away) { clear([by]); return { cleared: true, marks: list.length }; }
-    if (document.hidden) {
-      await new Promise((r) => setTimeout(r, 500)); // another window with this canvas may show it, and answers first
-      throw new Error('the canvas is not on screen, so the person would not see it');
-    }
+    if (document.hidden) throw new Error('the canvas is not on screen, so the person would not see it');
     const off = marks.find((m) => boards.get(m.board)?.page !== page());
     if (off) throw new Error(`${off.board} is not on the page the person has open`);
     if (list.length + marks.length > MAX) throw new Error(`at most ${MAX} marks on a canvas at a time, and ${list.length} are there now`);
