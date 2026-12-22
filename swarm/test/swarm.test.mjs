@@ -481,7 +481,7 @@ test('MCP lifecycle, worktree safety guard, 0-token watchdog, and nested /swarm 
     const tools = await srv.handleJsonRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
     assert.deepEqual(
       tools.result.tools.map((t) => t.name),
-      ['swarm_models', 'swarm_list', 'swarm_plan', 'swarm_council', 'swarm_propose', 'swarm_report', 'swarm_add', 'swarm_post', 'swarm_read', 'swarm_switch', 'swarm_kill'],
+      ['swarm_models', 'swarm_list', 'swarm_plan', 'swarm_council', 'swarm_propose', 'swarm_decide', 'swarm_report', 'swarm_add', 'swarm_side_quest', 'swarm_post', 'swarm_read', 'swarm_switch', 'swarm_kill'],
     );
 
     // 1. swarm_plan
@@ -602,7 +602,7 @@ test('herdr-swarm stdio MCP responds cleanly to initialize + tools/list + call',
     assert.equal(r.status, 0, r.stderr);
     const lines = r.stdout.trim().split('\n').map((l) => JSON.parse(l));
     assert.equal(lines.length, 3);
-    assert.equal(lines[1].result.tools.length, 11);
+    assert.equal(lines[1].result.tools.length, 13);
     assert.deepEqual(JSON.parse(lines[2].result.content[0].text), { swarms: [] });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -1056,13 +1056,14 @@ test('an approval racing posts, reads, a re-plan and a second propose is never u
 /**
  * Runs `first` in one process and holds it right after it has read `file`, so between its check and its write; then runs
  * `second` in another. The first goes on when the second has ended, or after 4 s: with the lock the second waits for it.
+ * `skip`: how often it reads `file` before it takes the lock.
  */
-async function overlap(q, file, first, second) {
+async function overlap(q, file, first, second, skip = 0) {
   const done = path.join(q.tmp, 'second-ended');
-  const held = `const real = fs.readFileSync; let armed = true;
+  const held = `const real = fs.readFileSync; let armed = true, skip = ${skip};
     fs.readFileSync = function (...a) {
       const out = real.apply(this, a);
-      if (armed && String(a[0]).endsWith(${JSON.stringify(file)})) {
+      if (armed && String(a[0]).endsWith(${JSON.stringify(file)}) && !skip--) {
         armed = false;
         fs.writeSync(1, 'held\\n');
         const nap = new Int32Array(new SharedArrayBuffer(4));
@@ -1084,7 +1085,7 @@ test('lock: what approve, propose, a post and the Council decide still holds whe
     'two approvals at once give one approved post': async () => {
       const q = await questAtCouncil(['w1']);
       q.propose();
-      const ends = await overlap(q, 'p.md', 'await srv.approve(id);', 'await srv.approve(id);');
+      const ends = await overlap(q, 'p.md', 'await srv.approve(id);', 'await srv.approve(id);', 1);
       assert.equal(approvedPosts(q), 1);
       assert.deepEqual(ends.sort(), [0, 1], 'one of them is told there is nothing to approve');
       return q;
@@ -1092,7 +1093,7 @@ test('lock: what approve, propose, a post and the Council decide still holds whe
     'an approval during a second propose is not taken back': async () => {
       const q = await questAtCouncil(['w1']);
       q.propose();
-      assert.deepEqual(await overlap(q, 'p.md', `await srv.callTool('swarm_propose', { swarm_id: id });`, 'await srv.approve(id);'), [0, 0]);
+      assert.deepEqual(await overlap(q, 'p.md', `await srv.callTool('swarm_propose', { swarm_id: id });`, 'await srv.approve(id);', 1), [0, 0]);
       assert.deepEqual([q.plan().stage, q.plan().council.state, approvedPosts(q)], ['forge', 'approved', 1]);
       return q;
     },

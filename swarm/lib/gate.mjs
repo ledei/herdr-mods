@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const STAGES = ['summons', 'archive', 'council', 'forge', 'keep'];
-export const MAX_PARALLEL = 5;
+export const MAX_PARALLEL = 12;
 
 // No stage means a quest that predates the gate: it runs as a forge.
 export const stageOf = (plan) => plan?.stage ?? 'forge';
@@ -118,7 +118,24 @@ const FIELD = /^\s*(?:[-*]\s*)?\**\s*(owner|owns|done check|done|after)\s*\**\s*
 const clean = (s) => String(s).toLowerCase().replace(/^step\s*/, '').replace(/[`*]/g, '').trim();
 const dir = (p) => p.replace(/\/\*\*?$|\/+$/g, '');
 const unquote = (s) => s.replace(/^(["'`])(.*)\1$/, '$2').trim();
-const FENCE = /^\s*(```|~~~)/;
+export const FENCE = /^\s*(```|~~~)/;
+
+/** The text under every heading of the plan that starts with `title`, without trailing spaces; null when there is none. Code blocks belong to it, headings inside them do not count. */
+export function section(text, title) {
+  let found = null;
+  let level = 0;
+  let fence = null;
+  for (const raw of String(text ?? '').split('\n')) {
+    const line = raw.trimEnd();
+    const mark = FENCE.exec(line)?.[1];
+    const heading = fence || mark ? null : /^(#{1,6})\s+(.*)$/.exec(line);
+    if (mark) { if (!fence) fence = mark; else if (mark === fence) fence = null; }
+    if (heading && heading[2].toLowerCase().startsWith(title.toLowerCase())) { found ??= []; level = heading[1].length; continue; }
+    if (heading && (heading[1].length <= level || HEAD.test(line))) level = 0; // a step is never part of the section above it
+    if (level) found.push(line);
+  }
+  return found && found.join('\n').trim();
+}
 
 export function parseSteps(text) {
   const steps = [];
@@ -228,7 +245,8 @@ const overlaps = (a, b) => a === b || !a || !b || a.startsWith(`${b}/`) || b.sta
 
 // Returns { ok, failures, warnings }. Failures block the proposal; warnings are for the Council to raise.
 // opts.cwd and opts.platform steer path normalisation (see normPath). opts.council is { disputes } after a Council
-// round: the plan then has to show what was settled.
+// round: the plan then has to show what was settled. opts.after(id) gives the steps that come before a step for another
+// reason than its own after line: the order of the side quests.
 export function checkPlanFile(text, opts = {}) {
   const failures = opts.council ? councilSectionFailures(text, opts.council) : [];
   const warnings = [];
@@ -249,6 +267,7 @@ export function checkPlanFile(text, opts = {}) {
   const find = (ref) => steps.find((s) => clean(ref) === s.id || clean(ref) === s.owner.toLowerCase() || clean(ref) === s.title.toLowerCase());
   const before = new Map(steps.map((s) => [s, new Set()]));
   for (const s of steps) {
+    for (const id of opts.after?.(s.id) ?? []) before.get(s).add(steps.find((t) => t.id === id));
     for (const ref of s.after) {
       const t = find(ref);
       if (!t) failures.push(`${label(s)} runs after "${ref}", which is not a step`);

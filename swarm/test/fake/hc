@@ -1,0 +1,31 @@
+#!/bin/sh
+# A made-up hc for tests that run the real command line in several processes. Every terminal is a file in $HC_DIR.
+D="$HC_DIR"
+cmd="$1"
+case "$cmd" in
+  run)
+    a="t$$"; member=; quest=; name=; parent=; free=false
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --name) name="$2"; shift ;;
+        --parent) parent="$2"; shift ;;
+        --outlive-parent) free=true ;;
+        --label) case "$2" in herdr-swarm.member=*) member="${2#*=}" ;; herdr-swarm=*) quest="${2#*=}" ;; esac; shift ;;
+        --) break ;;
+      esac
+      shift
+    done
+    [ -f "$D/slow" ] && sleep "$(cat "$D/slow")"
+    printf '{"address":"%s","state":"live","status":"idle","name":"%s","parent":"%s","outlive":%s,"labels":{"herdr-swarm":"%s","herdr-swarm.member":"%s","herdr-chat.chat":"c-%s"}}' "$a" "$name" "$parent" "$free" "$quest" "$member" "$a" > "$D/.$a"
+    mv "$D/.$a" "$D/$a.json"
+    echo "$member" >> "$D/started"
+    printf '{"address":"%s"}\n' "$a" ;;
+  ls)
+    printf '{"terminals":['; sep=
+    for f in "$D"/*.json; do [ -f "$f" ] && { text=$(cat "$f" 2>/dev/null) && [ -n "$text" ] && { printf '%s%s' "$sep" "$text"; sep=,; }; }; done
+    printf ']}\n' ;;
+  get) cat "$D/$2.json" 2>/dev/null || exit 1 ;;
+  kill) rm -f "$D/$2.json" ;;
+  send) printf '%s\n' "$3" >> "$D/sent-$2" ;;
+esac
+exit 0
