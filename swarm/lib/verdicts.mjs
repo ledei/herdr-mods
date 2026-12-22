@@ -76,7 +76,10 @@ export async function notInFinal(git, sha, steps, tested, where) {
   const newer = tested.length ? await git(['for-each-ref', '--no-merged', sha, ...tested.flatMap((c) => ['--contains', c]), '--sort=-committerdate', '--count=20', '--format=%(refname)', 'refs/heads']) : { code: 0, stdout: '' };
   let sure = newer.code === 0;
   for (const ref of newer.stdout.split('\n').filter(Boolean)) {
-    const { code } = await git(['diff', '--quiet', '--no-ext-diff', `${sha}...${ref}`, '--', ...specsOf(paths)]);
+    const since = await git(['diff', '--name-only', '--no-renames', '--no-ext-diff', '-z', `${sha}...${ref}`, '--', ...specsOf(paths)]);
+    const files = since.stdout.split('\0').filter(Boolean);
+    // Squashed or picked into the final commit, its files are the same there: then nothing is left out.
+    const { code } = since.code === 0 && files.length ? await git(['diff', '--quiet', '--no-ext-diff', sha, ref, '--', ...(files.length > 500 ? specsOf(paths) : files.map((f) => `:(top,literal)${f}`))]) : since;
     if (code === 1) found.ahead.push(ref.replace('refs/heads/', ''));
     else if (code !== 0) sure = false;
   }

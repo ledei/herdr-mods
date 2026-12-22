@@ -1121,6 +1121,20 @@ test('results: newer work on another branch is named, and the report asks which 
   await report({ commit: 'feat' });
 });
 
+test('results: a branch whose work was squashed into the final commit is not newer work', async () => {
+  const { s, git, commit, report } = await verified();
+  git('checkout', '-qb', 'feat');
+  await s.post('check', `VERIFIED ${commit({ 'src/core/a.js': '2', 'src/core/b.js': '1' })} step 1`);
+  git('checkout', '-q', 'main');
+  git('merge', '-q', '--squash', 'feat');
+  git('commit', '-qm', 'squashed');
+  assert.match(await report(), /step 1 \(core\): VERIFIED/, 'tested on the branch, and the same code is in');
+  git('checkout', '-q', 'feat');
+  commit({ 'src/core/b.js': '2' });
+  git('checkout', '-q', 'main');
+  await assert.rejects(report(), /branch feat has newer changes/, 'what came after it is');
+});
+
 test('panel: who said done before the newest 120 posts comes with the 20 latest posts of each member, not thousands', async () => {
   const s = await setup().start();
   await s.check('rd');
