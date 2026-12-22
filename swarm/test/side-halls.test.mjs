@@ -2003,3 +2003,22 @@ test("Show more on a question opens all of it", () => panel(async (make) => {
   view.expandedPosts.add(1);
   assert.equal(drawn().includes(long), true);
 }));
+
+// The snapshot carries the newest 120 posts; an older question still waiting comes beside them as openQuestions.
+test("an open question older than the snapshot's posts is first in the feed, by the same rules", async () => {
+  const { buildStudioViewState } = await import("../mod/view-state.js");
+  const ask = (seq, extra = {}) => ({ seq, from: "coordinator", kind: "decision", text: `Question for you: ${seq}?\n${"a row in order, ".repeat(80)}\nthe last words`, decision: { kind: "ask", ...extra } });
+  const all = [ask(1), ...Array.from({ length: 130 }, (_, i) => ({ seq: 2 + i, from: "build", text: `post ${2 + i}` }))];
+  const selected = { swarmId: "q1", members: { coordinator: {}, build: {} }, posts: all.slice(-120), openQuestions: [all[0]] };
+  const feed = (more = {}, filter = "all") => buildStudioViewState({ selected: { ...selected, ...more } }, { filter }).posts;
+  const rows = feed();
+  assert.deepEqual([rows[0].seq, rows[1].seq, rows.length], [1, 72, 61], "before the 60 newest rows");
+  assert.equal(rows[0].summary, all[0].text, "whole, with its lines");
+  assert.equal(feed({}, "build").some((r) => r.seq === 1), false, "not on another agent's view");
+  assert.equal(feed({}, "coordinator")[0].seq, 1);
+  // The yes is among the newest posts: the question is no longer waiting.
+  const answered = { seq: 132, from: "coordinator", kind: "decision", text: "You answered #1.", decision: { kind: "answered", answers: 1 } };
+  assert.equal(feed({ posts: [...selected.posts, answered] })[0].seq === 1, false);
+  // An older engine sends no field: as before.
+  assert.deepEqual(feed({ openQuestions: undefined }).map((r) => r.seq), all.slice(-60).map((p) => p.seq));
+});

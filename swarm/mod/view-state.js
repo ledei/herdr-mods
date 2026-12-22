@@ -811,8 +811,9 @@ export function classifyPost(post) {
   return { tag: "post", color: "#94a3b8" };
 }
 
-export function filterBoardPosts(posts = [], filter = "all", now = Date.now()) {
-  const list = Array.isArray(posts) ? posts : [];
+/** `open`: questions still waiting that are older than `posts`, as the snapshot sends them beside it. */
+export function filterBoardPosts(posts = [], filter = "all", now = Date.now(), open = []) {
+  const list = [...(Array.isArray(open) ? open : []), ...(Array.isArray(posts) ? posts : [])];
   const filtered = filter === "all"
     ? list
     : list.filter((p) => p.from === filter || (Array.isArray(p.to) && p.to.includes(filter)));
@@ -877,7 +878,7 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
   const mode = ui.mode || "live";
   const filter = ui.filter || "all";
   const wires = deriveRoutingWires(selected, bays.allNodes, mode);
-  const posts = filterBoardPosts(selected.posts, filter, now);
+  const posts = filterBoardPosts(selected.posts, filter, now, selected.openQuestions);
 
   // What each agent did last, for its bubble ("idle · 8h").
   for (const n of bays.allNodes) {
