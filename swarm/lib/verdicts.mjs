@@ -19,7 +19,9 @@ export function parseVerdict(text) {
   const line = firstLine(text).replace(/^(?:[\s*_`>#]|@[a-z0-9-]+[:,]?)+/i, '');
   const result = /^(NOT VERIFIED|VERIFIED|INCONCLUSIVE)\b/i.exec(line)?.[1].toUpperCase();
   if (!result) return null;
-  const commit = line.match(/\b[0-9a-f]{7,40}\b/gi)?.find((hash) => /\d/.test(hash))?.toLowerCase() ?? null;
+  // One short hash in a thousand has no digit: it is one where a commit stands, elsewhere it may be a word.
+  const commit = (/^(?:NOT VERIFIED|VERIFIED|INCONCLUSIVE)[\s:*`]+([0-9a-f]{7,40})\b/i.exec(line)?.[1] ?? line.match(/\b[0-9a-f]{7,40}\b/gi)?.find((hash) => /\d/.test(hash))
+    ?? /\b(?:at|commit)[ `]+([0-9a-f]{7,40})\b/i.exec(line)?.[1])?.toLowerCase() ?? null;
   const steps = stepsIn(line);
   return { result, commit, step: steps[0] ?? null, steps };
 }
@@ -147,13 +149,15 @@ const about = (posts, repo) => posts.filter(({ verdict: v }) => (v?.repo ? v.rep
 /**
  * The repositories a step needs a result in, [null] when its paths lie in none. Those are where its paths lead now, and
  * each other one where a tester said no or whose result cannot be held against anything any more: neither goes away with a path.
+ * A path git said nothing about stands as null too, unless it is known by an earlier result.
  */
 function reposToPass(step, posts, { repos, silent }) {
   const unsure = silent(step.id);
   const homes = repos(step.id);
   const others = posts.filter(({ from, verdict: v }) => v?.step === step.id && v.repo && !homes.includes(v.repo) && !step.owners.includes(from) && (unsure || v.gone || v.result === 'NOT VERIFIED')).map((p) => p.verdict.repo);
   const all = [...new Set([...homes, ...others])];
-  return all.length ? all : [null];
+  const open = unsure && (!others.length || posts.some(({ verdict: v }) => v?.step === step.id && v.unsure?.includes(null)));
+  return all.length && !open ? all : [...all, null];
 }
 
 const buildersOf = (building) => building.flatMap((s) => s.owners);
@@ -216,7 +220,7 @@ export function reportResults(building, posts, stops, changed, facts) {
   for (const step of building) {
     const units = reposToPass(step, posts, facts);
     const results = units.map((unit) => {
-      const label = `step ${step.id} (${step.name})${unit && (units.length > 1 || unit !== facts.here) ? ` in ${unit}` : ''}`;
+      const label = `step ${step.id} (${step.name})${unit && (units.length > 1 || unit !== facts.here) ? ` in ${unit}` : !unit && units.length > 1 ? ' where git did not answer' : ''}`;
       const own = resultOf(about(posts, unit), step.id, step.owners, facts);
       const problem = own.last ? why(own, step, unit) : 'no result by a tester';
       // One tester of everything covers a step that passed on its own before, never one that nobody tested or that failed.

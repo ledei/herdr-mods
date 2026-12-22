@@ -892,6 +892,15 @@ test('results: in a folder without git a tester needs no commit, and the report 
   await assert.rejects(git.post('check', 'VERIFIED step 1'), /does not name the commit/);
 });
 
+test('results: a commit without any digit is one where a commit stands, and a word is none elsewhere', async () => {
+  const s = await setup().approve();
+  await s.check();
+  for (const [text, commit] of [['VERIFIED abcdefa step 1', 'abcdefa'], ['NOT VERIFIED: `fedcbaf` step 1', 'fedcbaf'], ['VERIFIED step 1 at commit abcdefa', 'abcdefa'], ['VERIFIED step 1, the defaced page is back', null], ['VERIFIED abcdefa step 1, was broken at 1234567', 'abcdefa']]) {
+    await s.post('check', text, 'review');
+    assert.equal(s.posts().at(-1).verdict.commit, commit, text);
+  }
+});
+
 test('results: the role in the plan counts, not the one given at the start, and what is not saved as a result is refused', async () => {
   const s = await setup().approve();
   await s.check('check', { role: 'security' });
@@ -1430,6 +1439,20 @@ test('repositories: git that is silent in one excuses nothing in another', async
   s.gitDown = (args, dir) => dir === b.cwd;
   await assert.rejects(report(STRICT), /git did not answer/);
   assert.match(await report(STRICT), /^## Needs you\n- Git did not answer/);
+});
+
+test('repositories: a path git says nothing about needs its own result, and a "no" given meanwhile stays', async () => {
+  const { s, a, report, say } = await owning('src/core/, ../other/lib/', (s) => ({ a: repo(s), b: beside(s, 'other') }));
+  const c = a.commit({ 'src/core/a.js': '1' });
+  await say(`VERIFIED ${c} step 1`);
+  s.gitDown = (args, dir) => dir.startsWith(path.join(s.tmp, 'other'));
+  const refused = (why) => assert.rejects(report(STRICT), (e) => (/git did not answer, so/.test(e.message) ? false : why.test(e.message)));
+  await assert.rejects(report(STRICT), /git did not answer/);
+  await refused(/step 1 \(core\) where git did not answer: no result by a tester/);
+  await say('NOT VERIFIED abcdef1234 step 1: it hangs');
+  await refused(/step 1 \(core\) where git did not answer: NOT VERIFIED at abcdef1/);
+  await say('VERIFIED abcdef1234 step 1');
+  assert.match(await report(STRICT), /^## Needs you\n- Git did not answer[^]*step 1 \(core\) where git did not answer: VERIFIED at abcdef1 by @check \(#\d+\), and git did not answer/);
 });
 
 test('repositories: newer work is looked for with the paths of every checkout', async () => {
