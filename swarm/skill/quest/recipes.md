@@ -24,17 +24,19 @@ On a `build` or a `bug` you can add two things: a **challenge** and **rivals**.
 ```
 
 - **kind:** the recipe the quest was started with. (checked)
-- **others depend on:** the format, API, command or shared part that other code uses and this work changes. Look for the callers before you write `none`. Anything else here calls for a challenge.
+- **others depend on:** the format, API, command or shared part that other code uses and this work changes. Look for the callers first. Write only `none`, or what relies on it: any dependency here calls for a challenge.
 - **fails** or **not reproduced:** only for a bug, see below.
 - **rivals:** only when you suggest them, see below.
+
+Each field starts at the beginning of a line. Longer text goes below it, indented or in a code block. Every heading that starts with "Recipe" is read as this section, so give other text another heading.
 
 ## Bug
 
 1. **Make it happen.** Before anything else, find the command or the steps that make it fail, and run them. A researcher does this without changing files.
 2. **Find the cause.** Write down the possible explanations. Test each with something that can prove it wrong, and post what ruled it out. A fix for a guess is no fix.
 3. **Say it in the plan.** (checked) `- fails:` has the command, or the steps on indented lines below it, and what goes wrong. Could you not make it happen? Then `- not reproduced:` says what was tried, and the person decides if the work is still worth it.
-4. **The failing test first.** The builder commits the test that fails before the commit with the fix, and sends its run as a proof with `red: true`.
-5. **The same steps again.** The tester runs the steps from the plan on the fixed code, besides the tests.
+4. **The failing test first.** The builder commits the test that fails before the commit with the fix, and sends its run as a proof with `red: true`. Not reproduced? Then the test is for the cause you found, and fails before the fix in the same way.
+5. **The same steps again.** The tester runs the steps from the plan on the fixed code, besides the tests. Not reproduced? Then the tester runs what was tried, and your report says that the fix is not proven against the original fault.
 
 ## Question
 
@@ -62,6 +64,7 @@ Two or three reviewers on different models get the same task: **find what is wro
 - **When:** the quest is Strict (see [evidence.md](evidence.md)), or others depend on the work. That covers saved data, sign-in, payments and privacy. A small job skips it unless it has one of these.
 - **Twice:** on the plan, before you call `swarm_propose`, and on the finished code. The second one is the proof with `check: "challenge"`.
 - **Give each** the plan or the diff, and what the person asked for. Do not give them each other's findings, or your own opinion.
+- **Merge first.** The same finding from several reviewers becomes one, also when they word it differently, with everyone who found it in one `by` list: `[{ provider, model }]`. Two entries would count as two findings from one model each.
 - **Weigh what comes back:**
   - What several models found comes first.
   - A finding from one model is read too. It holds the work back only when someone can show it failing. So try to.
@@ -74,7 +77,7 @@ Two or three agents each make their own version, and a judge picks. It costs sev
 
 `- rivals: <the choice>. Agents: red, blue. Judge: <name>. Why: <why it is hard to undo>. Cost: <extra quota>`
 
-- Every name also has a line under **Agents**. The judge made none of the versions, and is on a model that none of the rivals has. (checked) This also holds after a switch to another model.
+- Every name also has a line under **Agents**. Rivals build, so none of them has a role that checks: tester, verifier, reviewer or judge. (checked) The judge made none of the versions, and is on a model that none of the rivals has. (checked) This also holds after a switch to another model.
 - The choice is **one step**, and its `owner` is one of the rivals. Start the others with that same `step`. A step for each is refused, since two steps cannot own the same files at once. (checked)
 - Rivals work at the same time, each in its own worktree, on the same task, with the same finish line. They do not see each other's work.
 - Write what the judge scores in the plan, before anyone starts. Give the judge the versions without names or models.

@@ -2,7 +2,8 @@
 // rivals. Pure: the plan, the agents, the quota and the model list belong to the caller. A quest that names no recipe
 // gets nothing from here. What only a coordinator can judge is in skill/quest/recipes.md.
 import { isChecker, parseAgents } from './agents.mjs';
-import { beforeApproval, section } from './gate.mjs';
+import { LEVELS } from './evidence.mjs';
+import { FENCE, beforeApproval, parseSteps, section } from './gate.mjs';
 import { redactSecrets } from './redact.mjs';
 
 export const RECIPES = ['build', 'bug', 'question'];
@@ -17,10 +18,15 @@ const says = (text) => !/^(?:(?:none|no|yes|unknown|tbd|todo|n\/a|[-?])?\.?|(?:<
 
 // ---- The plan's "## Recipe" section ----
 
-const FIELD = /^[-*]\s+[*`]*(kind|others depend on|fails|not reproduced|rivals)[*`]*\s*:[*`]*\s*(.*)$/i;
-const FAILS = 'the plan of a bug shows the command or the steps that make it fail: "- fails: <command or steps, and what goes wrong>". Could it not be reproduced? Then "- not reproduced: <what was tried>"';
+const FIELD = /^(?:[-*+]\s+)?[*`]*(kind|others depend on|fails|not reproduced|rivals)[*`]*\s*:[*`]*\s*(.*)$/i;
+const ITEM = /^(?:[-*+]|\d+[.)])\s/;
+const TITLE = /^(?:(\d+)[.):]*\s+)?(?:the\s+)?recipes?\s*(?:[:(#].*)?$/i; // nothing but the word
+const NOT_JUST_NONE = /^(?:none|nothing|nobody|no|not)\b(?!-)/i;
+const FAILS = 'the plan of a bug shows the command or the steps that make it fail: "- fails: <command or steps, and what goes wrong>", with longer steps indented or in a code block below it. Could it not be reproduced? Then "- not reproduced: <what was tried>"';
 const RIVALS = '"- rivals: <the choice>. Agents: <two or three names>. Judge: <name>. Why: <why it is hard to undo>. Cost: <extra quota>"';
 const NO_PLAN = 'a question has no plan to approve: post the answer with swarm_report. Does the person want it built? Call swarm_plan with recipe: "build" or "bug" first';
+
+const NOTHING = { kind: null, dependsOn: null, fails: null, notReproduced: null, rivals: null };
 
 function readRivals(value) {
   const [choice, ...rest] = value.split(/\b(agents|judge|why|cost)\s*:/i);
@@ -35,31 +41,70 @@ function readRivals(value) {
   return { rivals };
 }
 
-/**
- * What the plan says about its recipe: { kind, dependsOn, fails, notReproduced, rivals, problems }, or null without the
- * section. Save it at the approval: that copy is what counts afterwards.
- */
-export function readRecipe(text) {
-  // section() also takes headings that go on ("Recipes and rival models"): those are prose, so they are renamed first.
-  const body = section(String(text ?? '').replace(/^(#{1,6}[ \t]+)(?=recipe)(?!recipe[ \t\r]*$)/gim, '$1- '), 'Recipe');
-  if (body === null) return null;
+/** The headings that name a recipe, however they are written, without steps that are called that. */
+function recipeHeadings(text) {
+  const steps = parseSteps(text).filter((s) => s.owner);
+  let fence = null;
+  return text.split('\n').flatMap((raw) => {
+    const mark = FENCE.exec(raw)?.[1];
+    if (mark) { if (!fence) fence = mark; else if (mark === fence) fence = null; }
+    const title = fence ? null : /^#{1,6}\s+(.*)$/.exec(raw.trimEnd())?.[1];
+    const named = title && TITLE.exec(title.replace(/[*_`]/g, '').trim());
+    return named && !steps.some((s) => s.id === named[1]) ? [title] : [];
+  });
+}
+
+/** The fields of the section as written, and what is wrong with its lines. Only indented lines and code blocks go on with a field. */
+function readFields(body) {
   const said = {};
   const problems = [];
   let field = null;
+  let fence = null;
+  let above = ''; // the line before this one
+  const more = (text) => { if (field) said[field] += `\n${text}`; };
   for (const raw of body.split('\n')) {
-    const [, key, value] = FIELD.exec(raw) ?? [];
-    if (key) {
+    const text = raw.trim();
+    const mark = FENCE.exec(raw)?.[1];
+    if (mark && (!fence || mark === fence)) fence = fence ? null : mark;
+    else if (fence) more(text);
+    else if (/^\s+\S/.test(raw)) {
+      const inside = FIELD.exec(text)?.[1];
+      if (inside) problems.push(`"${line(text)}" in "## Recipe" is indented, so it belongs to the line above: put "- ${inside.toLowerCase()}:" at the start of the line`);
+      else more(text);
+    } else if (FIELD.test(raw)) {
+      const [, key, value] = FIELD.exec(raw);
       field = key.toLowerCase();
       if (Object.hasOwn(said, field)) problems.push(`"## Recipe" has ${field} twice: keep one`);
       said[field] = value;
-    } else if (/^[-*]\s/.test(raw)) problems.push(`"${line(raw)}" in "## Recipe" is not readable: use kind, others depend on, fails, not reproduced or rivals, and indent the steps under fails`);
-    else if (field && raw.trim()) said[field] += `\n${raw.trim()}`;
+    } else if (text) {
+      if (ITEM.test(raw)) problems.push(`"${line(raw)}" in "## Recipe" is not readable: use kind, others depend on, fails, not reproduced or rivals, and indent the steps under fails. Every heading that starts with "Recipe" is read as this section`);
+      else if (field && above && !text.startsWith('#')) problems.push(`"${line(raw)}" in "## Recipe" comes right below ${field}: indent it if it belongs to it, or leave an empty line above it`);
+      field = null;
+    }
+    above = text;
   }
+  return { said, problems };
+}
+
+/**
+ * What the plan says about its recipe: { kind, dependsOn, fails, notReproduced, rivals, problems }, or null when it does
+ * not speak of one. Save it at the approval: that copy is what counts afterwards.
+ */
+export function readRecipe(text) {
+  const plan = String(text ?? '');
+  const headings = recipeHeadings(plan);
+  const { said, problems } = readFields(section(plan, 'Recipe') ?? '');
+  const odd = headings.find((title) => !/^recipe/i.test(title)); // section() does not find this one
+  if (odd !== undefined) return { ...NOTHING, problems: [`"## ${line(odd)}" cannot be read as the plan's recipe: write the heading as "## Recipe"`] };
+  if (!headings.length && !Object.keys(said).length) return null; // "Recipes and rival models" over ordinary text
   const given = (key) => (says(said[key]) ? said[key].trim() : null);
+  const depends = given('others depend on');
+  const unclear = depends && NOT_JUST_NONE.test(bare(depends));
   const kind = bare(said.kind).toLowerCase();
-  const recipe = { kind: RECIPES.includes(kind) ? kind : null, dependsOn: given('others depend on'), fails: given('fails'), notReproduced: given('not reproduced'), rivals: null, problems };
+  const recipe = { ...NOTHING, kind: RECIPES.includes(kind) ? kind : null, dependsOn: unclear ? null : depends, fails: given('fails'), notReproduced: given('not reproduced'), problems };
   if (!recipe.kind) problems.push(`${kind ? `"${line(kind)}" is no recipe` : '"## Recipe" names none'}: write "- kind: " and ${RECIPES.join(', ')}`);
-  if (!recipe.dependsOn && !isNone(said['others depend on'])) problems.push('"## Recipe" does not say what else relies on the work: write "- others depend on: <the format, API or command that other code uses>", or none');
+  if (unclear) problems.push(`"- others depend on: ${line(depends)}" can mean two things: write only "none", or what relies on it`);
+  else if (!recipe.dependsOn && !isNone(said['others depend on'])) problems.push('"## Recipe" does not say what else relies on the work: write "- others depend on: <the format, API or command that other code uses>", or none');
   if (recipe.kind === 'bug') {
     if (recipe.fails && recipe.notReproduced) problems.push('the plan says both how the bug fails and that it could not be reproduced: keep the one that is true');
     else if (!recipe.fails && !recipe.notReproduced) problems.push(FAILS);
@@ -86,12 +131,14 @@ export function recipeFailures(text, { plan = {} } = {}) {
   ];
 }
 
-/** Throws when a quest cannot get this recipe now. `plan` is null for a new quest. */
-export function checkRecipe(plan, recipe, members = {}) {
+/** Throws when a quest cannot get this recipe now. `plan` is null for a new quest; else `file` is what readMembers gives. */
+export function checkRecipe(plan, recipe, file) {
   if (!RECIPES.includes(recipe)) throw new Error(`recipe "${line(recipe)}" is none of ${RECIPES.join(', ')}.`);
   if (!plan) return;
   if (!plan.rules) throw new Error('recipe is for quests with a plan the person approves, made after this rule: this one is older, or has its approval switched off.');
   if (plan.recipe !== 'question' && !beforeApproval(plan)) throw new Error('The plan is approved: its recipe cannot change any more.');
+  const members = file?.members;
+  if (!members) throw new TypeError('checkRecipe needs the answer of readMembers, to see who can change files');
   const writers = Object.keys(members).filter((name) => members[name].status !== 'killed' && members[name].workspace !== 'reviewer');
   if (recipe === 'question' && writers.length) throw new Error(`In a question nobody can change files, and ${writers.map((n) => `@${n}`).join(', ')} can. Stop them first.`);
 }
@@ -105,21 +152,27 @@ export const startRefusal = (plan, workspace) => (plan?.recipe === 'question' &&
 
 /** What the answer to a question lacks before it can be posted, in plain words; empty when it is complete. */
 export const answerLacks = (text) => [
-  ['Answer', 'what you found, in a few sentences'],
+  ['Answer', 'what you found, in a few sentences', true],
   ['Sources', 'one line for each file with its line, page, commit or command it rests on'],
-  ['Recommendation', 'what you would do, and why'],
-].filter(([title]) => !(section(text, title) ?? '').split('\n').some((l) => says(l.replace(/^\s*[-*]\s/, '')))).map(([title, what]) => `the answer has no "## ${title}": ${what}`);
+  ['Recommendation', 'what you would do, and why', true],
+].filter(([title, , yesNo]) => !(section(text, title) ?? '').split('\n').map((l) => l.replace(/^\s*[-*]\s/, ''))
+  .some((l) => says(l) || (yesNo && /^(?:yes|no)\.?$/i.test(bare(l))))).map(([title, what]) => `"## ${title}" is missing or says nothing: ${what}`);
 
 // ---- Challenge ----
 
 /**
  * Why several models have to challenge the plan and the finished code; empty when they do not. `level` is proofLevel's
- * answer, so what counts as sensitive is decided there and only there. `recipe` adds what the level does not know.
+ * answer, so what counts as sensitive is decided there and only there. `recipe` is readRecipe's, null for a plan without
+ * one. Throws on anything else, since an empty answer would then say that no challenge is needed.
  */
-export const challengeReasons = ({ level, recipe } = {}) => [
-  ...(['Strict', 'Formal'].includes(level?.level) ? level.why : []),
-  ...(recipe?.dependsOn ? [`other code depends on it: ${line(recipe.dependsOn)}`] : []),
-];
+export function challengeReasons({ level, recipe } = {}) {
+  if (!LEVELS.includes(level?.level) || !Array.isArray(level.why)) throw new TypeError('challengeReasons needs the whole answer of proofLevel as level');
+  if (recipe !== null && recipe?.dependsOn === undefined) throw new TypeError('challengeReasons needs the answer of readRecipe as recipe, or null');
+  return [
+    ...(['Strict', 'Formal'].includes(level.level) ? level.why : []),
+    ...(recipe?.dependsOn ? [`other code depends on it: ${line(recipe.dependsOn)}`] : []),
+  ];
+}
 
 /**
  * The findings of a challenge, those of most models first: { problems, open, lines }. A finding is { what, by: [{ provider,
@@ -129,20 +182,23 @@ export const challengeReasons = ({ level, recipe } = {}) => [
  */
 export function weighFindings(findings) {
   const read = list(findings).map((f) => {
-    const models = differentModels(list(f.by)).length;
-    const lacks = !models ? 'it does not say which model found it'
+    const by = list(f.by);
+    const known = by.filter((m) => line(m?.provider) && line(m?.model));
+    const models = differentModels(known).length;
+    const checked = says(line(f.checked)) ? line(f.checked) : '';
+    const lacks = !models || known.length < by.length ? 'it does not say which model found it: give provider and model of each'
       : !['acted on', 'dismissed'].includes(f.outcome) ? 'it has to be acted on or dismissed'
         : f.outcome === 'acted on' ? null
-          : !line(f.why) ? 'it was dismissed without a why'
-            : (f.security || f.shown) && !line(f.checked) ? `${f.security ? 'a security problem is always checked' : 'it was shown failing'}, so say in checked what you ran or read that proves it wrong`
+          : !says(line(f.why)) ? 'it was dismissed without a why'
+            : (f.security || f.shown) && !checked ? `${f.security ? 'a security problem is always checked' : 'it was shown failing'}, so say in checked what you ran or read that proves it wrong`
               : null;
-    return { ...f, models, lacks, blocks: Boolean(f.security || f.shown || models > 1) };
+    return { ...f, models, checked, lacks, blocks: Boolean(f.security || f.shown || models > 1) };
   }).sort((a, b) => b.models - a.models);
   const open = read.filter((f) => f.lacks);
   return {
     open,
     problems: open.map((f) => `"${line(f.what)}": ${f.lacks}`),
-    lines: read.filter((f) => !f.lacks).map((f) => `- ${f.outcome === 'dismissed' ? 'Dismissed' : 'Acted on'}, found by ${f.models} model${f.models === 1 ? '' : 's'}${f.security ? ', security' : ''}: ${line(f.what)}${f.outcome === 'dismissed' ? `. Why: ${line(f.why)}` : ''}${line(f.checked) ? `. Checked: ${line(f.checked)}` : ''}`),
+    lines: read.filter((f) => !f.lacks).map((f) => `- ${f.outcome === 'dismissed' ? 'Dismissed' : 'Acted on'}, found by ${f.models} model${f.models === 1 ? '' : 's'}${f.security ? ', security' : ''}: ${line(f.what)}${f.outcome === 'dismissed' ? `. Why: ${line(f.why)}` : ''}${f.checked ? `. Checked: ${f.checked}` : ''}`),
   };
 }
 
@@ -158,6 +214,8 @@ export function judgeProblem(judge, rivals) {
 function rivalProblems({ agents: names, judge }, agents) {
   const missing = [...names, judge].filter((name) => !Object.hasOwn(agents, name));
   if (missing.length) return [`${missing.map((n) => `@${n}`).join(', ')} in the rivals line has no line in "## Agents"`];
+  const checker = names.find((name) => isChecker(agents[name].role));
+  if (checker) return [`@${checker} is a ${agents[checker].role} in "## Agents", so it cannot build a version: rivals need a role such as builder`];
   const named = (name) => ({ ...agents[name], name });
   const problem = judgeProblem(named(judge), names.map(named)) ?? (isChecker(agents[judge].role) ? null : `@${judge} judges the rivals, so its role in "## Agents" has to be judge`);
   return problem ? [problem] : [];
@@ -207,9 +265,10 @@ const tierOf = (m) => (m.tier === 'orchestrator' ? 0 : TIERS.indexOf(m.tier));
  * first, as far as quota lasts, then another model of a maker that is in already; never the same one twice.
  * - `models` is the answer of swarm_models, `usedUp(provider, model)` says why a quota stops one ({ text } or null).
  * - `not` are models to stay away from: the rivals', when this picks their judge.
- * `problem` says why there are fewer than `count`, `note` is sharedMaker's sentence.
+ * `problem` says why there are fewer than `count`, `note` is sharedMaker's sentence about `not` and the picks together.
  */
-export function pickModels(models, { count = 2, usedUp = () => null, not = [] } = {}) {
+export function pickModels(models, { count = 2, usedUp, not = [] } = {}) {
+  if (typeof usedUp !== 'function') throw new TypeError('pickModels needs usedUp, or it would pick models without quota');
   const stopped = new Set();
   const free = list(models.availableProviders).flatMap((provider) => list(models[provider])
     .toSorted((a, b) => tierOf(a) - tierOf(b))
@@ -228,5 +287,5 @@ export function pickModels(models, { count = 2, usedUp = () => null, not = [] } 
     picks.push(next);
   }
   const problem = picks.length < count ? `only ${picks.length} of ${count} different models can run now: ${[...stopped].join('; ') || 'no other one is installed'}` : null;
-  return { picks, problem, note: sharedMaker(picks) };
+  return { picks, problem, note: sharedMaker([...not, ...picks]) };
 }
