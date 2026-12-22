@@ -3620,6 +3620,7 @@ export function createServer({
    * step is another one now. `told` are those who are awake or just heard something.
    */
   async function sideTick(id, { told = [] } = {}) {
+    const failed = (e) => questLog.log('status', { swarmId: id, why: 'side quests', error: e.message });
     try {
       const plan = readPlan(appHome, id);
       if (!plan?.sideQuests || stageOf(plan) !== 'forge') return;
@@ -3637,12 +3638,13 @@ export function createServer({
         const facts = nowOf(id, { terminals, free });
         pauseAtLimit(id, facts.quota, { wanted: sq.schedule(readLists(appHome, id), facts).wait.some((w) => w.code === 'quota') });
       });
-      await sendHeld(id);
+      await sendHeld(id).catch(failed);
       const { coordinator, members } = readMembers(appHome, id);
       const live = liveMapFrom(terminals);
       const awake = (m) => m && m.status !== 'killed' && isLiveTerm(live[m.terminal]);
       const leads = [['coordinator', null, coordinator], ...readLists(appHome, id).quests.filter((q) => q.coordinator).map((q) => [q.coordinator, q.id, members[q.coordinator]])];
-      for (const [name, who, rec] of leads) {
+      // One that git or a message fails for does not keep the others, or the look for silent agents, from their turn.
+      for (const [name, who, rec] of leads) try {
         if (!awake(rec) || (!told.includes(name) && ['working', 'starting'].includes(live[rec.terminal]?.status))) continue;
         const step = await nextFor(id, who, { terminals, free });
         const others = who !== null && step.quest && step.quest !== who && awake(coordinator); // the orchestrator does that one
@@ -3668,9 +3670,9 @@ export function createServer({
           return appendPost(appHome, id, { ts: now(), from: 'watchdog', to: [to], text: `@${to} ${text}`, channel: 'system', kind: 'message' });
         });
         if (say) await deliver(id, readMembers(appHome, id), say);
-      }
+      } catch (e) { failed(e); }
       await tellOfQuiet(id, terminals);
-    } catch (e) { questLog.log('status', { swarmId: id, why: 'side quests', error: e.message }); }
+    } catch (e) { failed(e); }
   }
 
   /** What the person wrote since the approval, in one of their posts. Each counts once. */

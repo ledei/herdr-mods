@@ -305,6 +305,25 @@ test('git that fails is never "nothing changed": finish, change and the end refu
   assert.equal((await s.side('next')).next.do, 'final');
 });
 
+test('git that fails for one side quest: the other coordinators are woken all the same, and silent agents are named', async () => {
+  // Two side quests that may both go on; the first one's next step needs an answer from git.
+  const s = await timed({ quests: [{ name: 'The house', coordinator: 'housec', steps: '1, 2' }, { name: 'Trust', coordinator: 'trustc', steps: '3' }] });
+  const a = standIns(s);
+  await a.lane('housec', { task: '1', lane: 'builder' });
+  s.commit(s.cwd, { 'other.md': 'x\n' }); // so git has to compare
+  await s.add('read-9', { workspace: 'reviewer' }); // the orchestrator's own, it never says a word
+  s.hooks['git -C'] = (args) => (args.includes('--name-only') ? { code: 124, stdout: '', stderr: '' } : undefined);
+  await assert.rejects(s.side('next', {}, 'housec'), /git did not answer/);
+  const told = () => ['housec', 'trustc'].map((name) => said(s, name, 'Your next step'));
+  const [house, trust] = told(); // when their steps were new
+  for (const minutes of [31, 4]) { s.later(minutes); await s.tick(); }
+  assert.deepEqual(told(), [house, trust + 1]);
+  assert.equal(said(s, 'coordinator', '@read-9 rests without'), 1);
+  delete s.hooks['git -C'];
+  await s.tick();
+  assert.deepEqual(told(), [house + 1, trust + 1], 'its turn comes as soon as git answers');
+});
+
 test('git that fails after a change was saved: the answer says so, and an earlier builder\'s branch is never forgotten', async () => {
   const s = await running();
   const a = standIns(s);
