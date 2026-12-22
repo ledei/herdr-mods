@@ -46,15 +46,17 @@ This installs:
 |---|---|---|---|
 | Finish line | `finishLine.text`, frozen at approval from "## Done when" | `swarm_propose` (missing), `swarm_plan` and `swarm_report` (changed). `swarm_decide` with `finish_line` and the person's own "#N yes" changes it | `lib/pipeline.mjs` |
 | Decisions | board posts of kind `decision` with a `decision` object (`made`, `ask`, `answered`, `stopped`) | `swarm_decide`; `swarm_report` lists them all; `swarm_read` returns them as `decisions` | `lib/decisions.mjs` |
-| Test results | `verdict: {result, commit, step, repo}` on a tester's post; `building` (steps, frozen at approval) | `swarm_post` (form, commit known to git), `swarm_report` (every building step VERIFIED, its files unchanged up to the final commit, or stopped) | `lib/verdicts.mjs` |
+| Test results | `verdict: {result, commit, step, repo}` on a tester's post; `building` (steps, frozen at approval) | `swarm_post` (form, commit known to git), `swarm_report` (every building step VERIFIED, its files unchanged up to the final commit, or stopped; files no step owns unchanged since a VERIFIED of the whole; nothing uncommitted or on a newer branch) | `lib/verdicts.mjs` |
 | Approved designs | `designs.json` | `swarm_propose` | `lib/pipeline.mjs` |
 | Small job | `smallJob: true` (`false` once taken back) | `swarm_plan`, `swarm_add` (one researcher), `swarm_propose` (one building step) | `lib/pipeline.mjs` |
-| Model and effort | `agents` and `size`, frozen at approval; `agentFailures`; `effort` in `members.json` | `swarm_propose` (form), `swarm_add` (the plan's values; the effort is set and read back before the brief is sent) | `lib/agents.mjs` |
+| Model and effort | `agents` and `size`, frozen at approval; `agentFailures`; `effort` in `members.json` | `swarm_propose` (form), `swarm_add` (the plan's values; the effort is set and read back before the brief is sent), `swarm_switch` (another model needs a reason and becomes a decision) | `lib/agents.mjs` |
 | Quota | `usage-limits.state` in `shared.json`, saved by the usage-limits panel | `swarm_add`; shown by `swarm_models` | `lib/quota.mjs` |
 
 - A new plan check is a function `(text, context) => [failure]` in `PLAN_CHECKS`; what approval freezes is in `frozenAtApproval`; what the report waits for is in `testedNow` in `bin/herdr-swarm.mjs`.
+- What was approved is kept a second time in `approved.json`: `rules` and `smallJob` from the start, and every field `frozenAtApproval` returns (named in `approvedFields`). `updatePlan` writes both files. When an older session saved `plan.json` without them, `readPlan` puts them back and says so in `putBack`, which the panel gets and the report prints.
+- The effort levels in `lib/agents.mjs` are copied from `herdr-chat/host/providers`; a test fails when they differ.
 - Quota numbers older than an hour, failed or missing are "not shown" and stop nothing.
-- Without a git repository a test result is saved and the report says "not checked by git".
+- In a folder without git a test result needs no commit, and the report says "no commit: this folder has no git". Git that does not answer is not the same: then nothing is saved or reported until it does.
 - Like the approval gate, this stops mistakes. It does not stop an agent that edits the files itself or hides which terminal it runs in.
 
 ## Saving: one lock per quest

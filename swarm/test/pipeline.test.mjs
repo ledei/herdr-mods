@@ -1139,7 +1139,8 @@ test('skill: its plan template passes the check it describes, and it names every
   const s = await setup().start();
   const filled = template.replace('- `<Board>.dc.html`: <what it shows> (or "None")', 'None').replace('- owns: path/c/', '- owns: path/c/').replaceAll('<worker name>', 'dev').replaceAll('<tester name>', 'check');
   assert.equal(await s.failures(filled), '');
-  for (const rule of ['Done when', 'swarm_decide', 'INCONCLUSIVE', 'two fix rounds', 'last look', 'What needs|what needs', 'Approved designs', 'Picking up again', 'small_job', 'Ask early', 'quota', 'quest-lessons']) assert.match(skill, new RegExp(rule), rule);
+  for (const rule of ['Done when', 'swarm_decide', 'INCONCLUSIVE', 'two fix rounds', 'last look', 'What needs|what needs', 'Approved designs', 'Picking up again', 'small_job', 'Ask early', 'quota', 'quest-lessons',
+    'change "## Done when" in the plan file', 'counts only from a tester', 'covers a step', 'no step owns', 'uncommitted', 'reason.*recorded as your decision', 'older session']) assert.match(skill, new RegExp(rule), rule);
 });
 
 // ---- The lock: the check still holds at the write ----
