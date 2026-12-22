@@ -189,7 +189,8 @@ export default class PanelHeader extends View {
     if (r.owners === this.owners) return;
     this.setOwners(r.owners); this.logEvents(r.events);
     for (const w of r.wake) {
-      if (!terminals().some((t) => t.address === w.by && t.state !== "finished")) continue;
+      // Only a live agent: hc send types and presses Enter, which a plain shell would run.
+      if (!terminals().some((t) => t.address === w.by && t.state !== "finished" && (t.agent || t.report))) { log("wake-skipped", { by: w.by }); continue; }
       hc(["send", w.by, w.text]).then((x) => { if (x.code) log("wake-failed", { by: w.by, code: x.code }); }).catch((e) => log.error("wake", e));
     }
   }

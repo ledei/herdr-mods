@@ -39,6 +39,12 @@ test("pause: everyone who used the device lately waits, in a quest or not; an ol
   assert.deepEqual(O.pause(o, { key: SIM, why: "person", at: 70 + O.USE_MS }, { now: 70 + O.USE_MS }).owners.paused ?? {}, {});
 });
 
+test("pause: the agent the bar names as driving the Simulator is held however long ago it tapped, unless it works on another device", () => {
+  const o = take(simUsed(fe), { ...fe, tabId: "simulator", kind: "simulator" }, 55).owners, late = 50 + 2 * O.USE_MS;
+  assert.deepEqual(O.pause(o, { key: SIM, why: "person", at: late }, { now: late }).owners.paused?.[SIM]?.held.map((h) => h.by), ["t21"]);
+  assert.equal(O.pause(o, { key: "simulator:UDID-2", why: "person", at: 60 }, { now: 60 }).owners, o, "it uses UDID-1 now");
+});
+
 test("pause: another device, tab or canvas keeps working; the paused one refuses everybody", () => {
   const o = O.pause(simUsed(fe, be), { key: SIM, why: "person", at: 60 }, { now: 60 }).owners;
   assert.equal(O.isPaused(o, SIM).ok, false);

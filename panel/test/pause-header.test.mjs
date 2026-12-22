@@ -8,7 +8,7 @@ const { default: PanelHeader } = await import("../mods/panel-header/main.js");
 const TAB = "browser:1", SIM = "simulator:UDID-1", OWN = "browser-agent:g:a1";
 const fe = { by: "t21", name: "fe-dev", provider: "codex", role: "worker", quest: "gate" };
 const driven = take(emptyOwners(), { ...fe, tabId: TAB, kind: "browser" }, 1).owners;
-const live = (...a) => a.map((address) => ({ address, state: "live" }));
+const live = (...a) => a.map((address) => ({ address, state: "live", agent: "claude" }));
 const later = () => new Promise((r) => setTimeout(r, 5));
 let n = 0;
 
@@ -54,12 +54,14 @@ test("Continue from a request file, by both file routes, is dropped; the bar's o
   assert.deepEqual(host.hc, [], "nobody was refused: nobody is woken");
 });
 
-test("Continue wakes a refused agent with hc send, its arguments a list; never a terminal that is not live", async () => {
+test("Continue wakes a refused agent with hc send, its arguments a list; never one that is not live, or a plain shell", async () => {
   const h = start(used(emptyOwners(), { by: "t99", key: SIM }, Date.now()).owners, { open: ["simulator"] });
   file({ op: "pause", key: SIM, why: "person" });
   await h.look_();
   file({ op: "refused", key: SIM, terminal: "t99" }, Date.now() + 1);
   file({ op: "refused", key: SIM, terminal: "--force" }, Date.now() + 1);
+  file({ op: "refused", key: SIM, terminal: "t50" }, Date.now() + 1);
+  host.terminals = [...host.terminals, { address: "t50", state: "live", status: "unknown" }];
   await h.look_();
   host.shared["panel.continue"] = { [SIM]: map().paused[SIM].at };
   await h.look_();

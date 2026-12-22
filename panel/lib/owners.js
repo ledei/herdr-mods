@@ -137,14 +137,18 @@ export function takeBack(o, tabId, now, key = tabId) {
 // Who may write it: panel-header only. Anyone may ASK it to, by a request file (guard.mjs writeAskFile, data/panel/ask/):
 //   {op: "pause", key, why, at, terminal?, tried?, helper?}  a helper or a stuck agent. It can only stop work. terminal:
 //       an agent to hold (needed for an own tab). Dropped when no agent uses that key.
-//   {op: "used" | "refused", key, at, terminal}  filed by guard.mjs pauseGate, never by hand.
+//   {op: "used" | "refused", key, at, terminal}  a tool door: this agent acted on that device or canvas, or was refused
+//       there (then Continue wakes it; terminal is required). guard.mjs pauseGate files both. A door that is not Node (the
+//       Browser's) files "refused" itself, once per pause and agent; a browser key needs no "used".
+//   The file: <14-digit ms>-<[a-z0-9]+>.json, JSON, 0600, written under a name starting with "." and then renamed.
 // Continue is the person's: only the bar sends it, in process, as shared "panel.continue" {[key]: the pause's at}. No file
 // op ends a pause. A restart or reload keeps it. A helper that also stops by itself, before the map shows the pause, does so
 // for at most 2 s; from then on the map decides, and cleared[key] >= its report's at means that pause is over.
 // Mods tell the header what their tabs show: shared "simulator.tabs" and "atelier.tabs" {keys: {[panel tab id]: key}}, and
 // "browser.tabs" {helper: id, own: [every agent tab id "browser-agent:...", in all chats]}.
 
-/** An agent uses a device or canvas until this long after its last action there. */
+/** An agent uses a device or canvas until this long after its last action there; a click later pauses nobody, unless it
+ *  drives the tab. */
 export const USE_MS = 300000;
 const DAY_MS = 86400000, MISSING_MS = 10000;
 const PAUSE_KEY = /^(?:browser:\d+|browser-agent:\S+:[^\s:]+|simulator:\S+|atelier:\S+)$/;
@@ -171,13 +175,16 @@ export function pause(o, req, { now, keys = {} }) {
   const key = req?.key, at = Math.min(Number.isFinite(req?.at) ? req.at : now, now);
   if (typeof key !== "string" || !PAUSE_KEY.test(key) || at <= (o.cleared?.[key] ?? -1)) return same;
   const on = Object.entries(o.tabs ?? {}).filter(([id, e]) => id !== "simulator" && (keys[id] ?? id) === key && e.driver !== "user").map(([, e]) => e);
+  // One Simulator panel, many devices: its driver is on this one unless it lately used only another.
+  const sim = kindOf(key) === "simulator" && o.tabs?.simulator?.mode === "driving-yours" ? o.tabs.simulator : null;
+  const uses = (k) => recent(o, k, now).some((u) => u.by === sim.driver);
+  if (sim && (uses(key) || !Object.keys(o.uses ?? {}).some((k) => k.startsWith("simulator:") && uses(k)))) on.push(sim);
   const cur = pauseOf(o, key), held = [...(cur?.held ?? [])];
   for (const w of [...(req.by ? [req] : []), ...on.map((e) => ({ ...e, ...e.agent, by: e.driver })), ...recent(o, key, now)]) {
     if (!held.some((h) => h.by === w.by)) held.push(whoOf(w));
   }
   if (held.length === (cur?.held.length ?? 0)) return same;
-  const sim = kindOf(key) === "simulator" ? o.tabs?.simulator : null;
-  const drive = [...on, ...(sim ? [sim] : [])].some((e) => e.mode === "driving-yours" && held.some((h) => h.by === e.driver));
+  const drive = on.some((e) => e.mode === "driving-yours");
   const next = cur ? { ...cur, held } : { kind: kindOf(key), why: req.why === "stuck" ? "stuck" : "person", at, held,
     ...(req.tried ? { tried: req.tried } : {}), ...(req.helper ? { helper: req.helper } : {}), ...(drive ? { drive: true } : {}) };
   return { owners: { ...o, paused: { ...o.paused, [key]: next } }, events: held.slice(cur?.held.length ?? 0).map((h) => pauseEvent("pause", key, next, h, now)) };
