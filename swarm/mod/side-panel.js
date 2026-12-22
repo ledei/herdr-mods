@@ -41,9 +41,9 @@ export function pauseLine({ words = [], control = null, error = null }) {
   const said = words.filter(Boolean);
   if (!said.length && !control && !error) return null;
   return div().id("pause-line").flex().flex_col().w_full().flex_none().px(8).py(5).gap(3).bg(TAB_COLORS.bg).border_b(1).border_color(TAB_COLORS.picked)
-    .child(h_flex().w_full().gap(8).items_center()
+    .when(Boolean(said.length || control), (line) => line.child(h_flex().w_full().gap(8).items_center()
       .child(div().id("pause-words").flex_1().min_w(0).role("status").accessibility_label(said.join(" ")).text_size(11).text_color(TAB_COLORS.name).child(said.join(" ")))
-      .when(Boolean(control), (e) => e.child(control)))
+      .when(Boolean(control), (e) => e.child(control))))
     .when(Boolean(error), (e) => e.child(div().id("pause-error").role("alert").accessibility_label(error || "").text_size(11).text_color("#f87171").child(error)));
 }
 

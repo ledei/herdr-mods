@@ -676,6 +676,7 @@ test("panel: a refused Pause shows the command's own words, and unreadable side 
   let tree = p.show(snap(undefined));
   tree = await p.press(tree, "hall-pause");
   assert.equal(label(byId(tree, "pause-error")), words);
+  assert.equal(byId(tree, "pause-words"), null, "no empty row above the words");
   globalThis.__answer = OK;
   tree = await p.press(tree, "hall-pause");
   assert.equal(byId(tree, "pause-error"), null, "the next press clears it");
