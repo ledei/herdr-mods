@@ -1579,7 +1579,7 @@ export function createServer({
     const round = plan.council?.round;
     const council = (round?.cites && round.members.length > 1) || Object.keys(disputes).length ? { disputes } : null;
     const check = text ? checkPlanFile(text, { cwd: plan.cwd, platform, council }) : { failures: [], warnings: [] };
-    if (text && newRules(plan)) failures.push(...pipelineFailures(text, { questId: id }));
+    if (text && newRules(plan)) failures.push(...pipelineFailures(text, { questId: id, designs: readDesigns(swarmDir(appHome, id)) }));
     failures.push(...check.failures, ...councilFailures(id, plan));
     questLog.propose(id, { ok: !failures.length, failures, warnings: check.warnings, planFile: plan.planFile });
     if (failures.length) return { swarmId: id, ok: false, failures, warnings: check.warnings, stage: stageOf(plan) };

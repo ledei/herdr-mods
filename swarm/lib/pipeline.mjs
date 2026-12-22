@@ -1,5 +1,5 @@
 // The pipeline rules a plan has to follow, on top of gate.mjs. Each group has its own file; this one has the plan's
-// sections and the finish line.
+// sections, the finish line and the approved designs.
 
 /** Written as `plan.rules` when a gated quest is created. A quest without it is older than these rules and finishes by the old ones. */
 export const RULES = 1;
@@ -55,8 +55,25 @@ export function keepFinishLine(plan, text) {
   throw new Error(`The finish line was approved with the plan and only the person can change it. "## Done when" in the plan file has to say exactly:\n${plan.finishLine.text}\nTo change it, ask: swarm_decide with kind "ask" and finish_line "<the new text>".`);
 }
 
+function designFailures(text, { questId, designs = [] }) {
+  const body = section(text, 'Approved designs');
+  if (!body || /^[\s*_-]*none\b.{0,40}$/i.test(body)) return [];
+  const save = `herdr-swarm design ${questId} add --canvas <folder> --board <name>`;
+  const lower = body.toLowerCase();
+  const unsaved = [];
+  let named = 0;
+  for (let end = lower.indexOf('.dc.html'); end >= 0; end = lower.indexOf('.dc.html', end + 1)) {
+    named++;
+    const upTo = lower.slice(Math.max(0, end - 200), end + '.dc.html'.length);
+    const saved = designs.some(({ board }) => upTo.endsWith(String(board).toLowerCase()) && !/[\w-]/.test(upTo.at(-String(board).length - 1) ?? ''));
+    if (!saved) unsaved.push(body.slice(Math.max(0, end - 60), end).split(/[`"'*()/,;:\n]/).at(-1).trim() + '.dc.html');
+  }
+  if (!named) return [`"## Approved designs" names no board. Write one line for each, or "None":\n## Approved designs\n- \`<Board>.dc.html\`: <what it shows>\nand save it: ${save}`];
+  return [...new Set(unsaved)].slice(0, 5).map((board) => `the plan names the approved design "${board}", which was never saved with this quest. When the person has approved it, run: ${save}`);
+}
+
 /** Every check a plan has to pass under these rules. A new group of rules adds its own function here. */
-const PLAN_CHECKS = [finishLineFailures];
+const PLAN_CHECKS = [finishLineFailures, designFailures];
 export const pipelineFailures = (text, context) => PLAN_CHECKS.flatMap((check) => check(text, context));
 
 /** What the person approves with the plan and nobody edits afterwards, as fields of plan.json. `text` is the approved plan. */

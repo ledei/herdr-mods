@@ -233,6 +233,26 @@ test('finish line: a "no" from the person leaves it, and one can only be asked f
   assert.match(s.plan().finishLine.text, /0 failures/);
 });
 
+// ---- Approved designs ----
+
+test('designs: a plan that names an approved design nobody saved is refused, and passes once it is saved', async () => {
+  const s = await setup().start();
+  const section = (body) => PLAN.replace(DONE, `${DONE}## Approved designs\n${body}\n\n`);
+  assert.match(await s.failures(section('- `Guild House.dc.html`: the hall')), /Guild House\.dc\.html.*never saved.*herdr-swarm design .* add --canvas/s);
+  assert.match(await s.failures(section('The hall as we drew it.')), /## Approved designs\n- `<Board>\.dc\.html`/);
+  assert.equal(await s.failures(section('None.')), '');
+  const canvas = path.join(s.tmp, 'canvas');
+  fs.mkdirSync(canvas);
+  fs.writeFileSync(path.join(canvas, 'canvas.json'), '{}');
+  fs.writeFileSync(path.join(canvas, 'Guild House.dc.html'), 'x');
+  await s.srv.design(s.id, 'add', ['--canvas', canvas, '--board', 'Guild House']);
+  assert.equal(await s.failures(section('- `Guild House.dc.html`: the hall')), '');
+  assert.match(await s.failures(section('- `Guild House.dc.html` and `MyGuild House.dc.html`')), /MyGuild House\.dc\.html/);
+  const t = Date.now();
+  await s.failures(section('.dc.html '.repeat(20000)));
+  assert.ok(Date.now() - t < 5000, 'a long section is not slow');
+});
+
 // ---- The lock: the check still holds at the write ----
 
 const LIB = path.resolve(import.meta.dirname, '..');
