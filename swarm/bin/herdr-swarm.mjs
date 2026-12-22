@@ -1759,7 +1759,7 @@ export function createServer({
     const id = assertValidSwarmId(swarmId);
     if (sha !== undefined && !/^[0-9a-f]{64}$/i.test(sha)) throw new Error('--sha takes the sha256 of the plan text on screen (64 hex characters); leave it out when it is not known.');
     refuseAgent(terminal);
-    const start = await findCommit(readPlan(appHome, id) ?? {}, {}, 'HEAD'); // asks git, so before the lock
+    const start = await findCommit(readPlan(appHome, id) ?? {}, {}, 'HEAD').catch(() => ({})); // asks git, so before the lock; git never stops the person's approval
     const { approved, entry } = withSwarmLock(appHome, id, () => approveLocked(id, sha?.toLowerCase(), start));
     const { delivered } = await deliver(id, readMembers(appHome, id), entry);
     if (!approved) throw new Error('The plan file changed since it was proposed: it is back to drafting, and the coordinator has been asked to propose it again.');
