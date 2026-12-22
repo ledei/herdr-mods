@@ -51,7 +51,7 @@ import { EFFORTS, isChecker, leavesPlan, parseAgents, startAs } from '../lib/age
 import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecision } from '../lib/decisions.mjs';
 import { clock, quotaOf, readUsage, usedUp } from '../lib/quota.mjs';
 import { VERDICT_RULE, changedFiles, commitsToOrder, notInFinal, ownedByNobody, parseVerdict, reportResults, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
-import { AREAS, BUILDER_PROOF, CHECK_NAMES, LEVELS, PROOF_RULE, SKIP_NAMES, evidenceReport, gatherEvidence, onlyApprovedModels, proofLevel, readDiff, readEvidence, readProof, readSkipped } from '../lib/evidence.mjs';
+import { AREAS, BUILDER_PROOF, spots, CHECK_NAMES, LEVELS, PROOF_RULE, SKIP_NAMES, evidenceReport, gatherEvidence, onlyApprovedModels, proofLevel, readDiff, readEvidence, readProof, readSkipped } from '../lib/evidence.mjs';
 import { readRepos, standsAt } from '../lib/repos.mjs';
 import { RULES, checkSmallJob, frozenAtApproval, keepEval, keepFinishLine, newRules, pipelineFailures, stepsToProve } from '../lib/pipeline.mjs';
 import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
@@ -1462,8 +1462,9 @@ export function createServer({
     const step = said?.step ?? ownStep ?? 'whole';
     // Git and files, so before the lock.
     const repos = said || (!person && readEvidence(args)) ? await reposOf(plan, membersData.members) : null;
-    const commit = said && await commitOf(repos, step, said.commit);
-    const brought = person ? null : await bringEvidence(plan, args, { from, repos, step, commit, said: said?.commit ?? null });
+    const commits = said ? await Promise.all((said.commits.length ? said.commits : [null]).map((name) => commitOf(repos, step, name))) : [];
+    const needed = !said ? [] : repos.building(step) ? repos.of(step).repos : repos.owned;
+    const brought = person ? null : await bringEvidence(plan, args, { from, repos, step, commits, said: said?.commits ?? [] });
     const seat = (member || brought) && newRules(plan) && env.HC_TERMINAL_ID ? seatIn(swarmId, env.HC_TERMINAL_ID) : from; // asks ps
     const entry = withSwarmLock(appHome, swarmId, () => {
       const { plan } = loadGatePlan(swarmId);
@@ -1475,7 +1476,7 @@ export function createServer({
       if (member && newRules(plan) && !beforeApproval(plan)) {
         const steps = [...planFileSteps(plan), ...(plan.building ?? [])];
         const approved = readPosts(appHome, swarmId).findLast((p) => p.kind === 'approved')?.seq ?? 0;
-        result = takeVerdict(member, args, { told: member.briefSeq > approved, commit, steps: [...new Set(steps.map((s) => s.id))], ownStep, evidence: plan.proof ? { ...brought?.evidence, git: brought?.git } : null });
+        result = takeVerdict(member, args, { told: member.briefSeq > approved, commits, needed, steps: [...new Set(steps.map((s) => s.id))], ownStep, evidence: plan.proof ? { ...brought?.evidence, git: brought?.git } : null });
         if (result.verdict) ownTerminal('test result');
         note = result.note ?? null;
       } else if (from === 'coordinator' && newRules(plan) && !beforeApproval(plan) && parseVerdict(args.text)?.step) {
@@ -1512,27 +1513,36 @@ export function createServer({
   }
 
   /** What a post brings along as proof, with what only this side can know: full commits, the log's size and the sender. null when it brings nothing. */
-  async function bringEvidence(plan, args, { from, repos, step, commit, said }) {
+  async function bringEvidence(plan, args, { from, repos, step, commits, said }) {
     const given = readEvidence(args);
     if (!given) return null;
-    const known = new Map(commit ? [[said, commit]] : []);
+    const known = new Map(said.map((name, i) => [name, commits[i]]));
     const full = async (ref) => {
       const name = typeof ref === 'string' ? ref.trim().toLowerCase() : '';
       if (!/^[0-9a-f]{7,64}$/.test(name)) return { commit: ref };
       if (!known.has(name)) known.set(name, await commitOf(repos, step, name));
       const { git, sha, repo, elsewhere, found } = known.get(name);
-      if (git && !sha && !elsewhere && name !== said) throw new Error(`Not posted: git does not know the commit ${name}.`); // takeVerdict refuses the one it names itself
+      if (git && !sha && !elsewhere && !said.includes(name)) throw new Error(`Not posted: git does not know the commit ${name}.`); // takeVerdict refuses the one it names itself
       return { commit: sha ?? found ?? name, ...(repo ?? elsewhere ? { repo: repo ?? elsewhere } : {}) };
+    };
+    // Without a commit of its own, a run or an answer is about each one its post names.
+    const about = async (x) => {
+      const names = x?.commit ?? (x?.red ? undefined : null);
+      const [first = {}, ...also] = names === null ? await Promise.all(said.map(full)) : [await full(names)];
+      return { first, also: also.length ? { also } : {} };
     };
     const proofs = [];
     for (const p of given.proofs) {
-      const at = await full(p?.commit ?? (p?.red ? undefined : said));
-      proofs.push({ ...readProof({ ...p, commit: at.commit }, { by: from, logBytes: logSize(plan.id, p?.log) }), ...(at.repo ? { repo: at.repo } : {}) });
+      const { first, also } = await about(p);
+      proofs.push({ ...readProof({ ...p, commit: first.commit }, { by: from, logBytes: logSize(plan.id, p?.log) }), ...(first.repo ? { repo: first.repo } : {}), ...also });
     }
     const answers = [];
-    for (const a of given.answers) answers.push({ ...a, ...(await full(a.commit ?? said)), by: from });
+    for (const a of given.answers) {
+      const { first, also } = await about(a);
+      answers.push({ ...a, ...first, ...also, by: from });
+    }
     const { repos: mine, silent } = repos.of(step);
-    return { evidence: { ...given, proofs, answers }, git: mine.length > 0 || silent };
+    return { evidence: { ...given, proofs, answers }, git: mine.length > 0 || silent.length > 0 };
   }
 
   /** The size of a log an agent names, undefined for one outside this quest's logs folder. */
@@ -1913,7 +1923,7 @@ export function createServer({
 
   /** The repositories the quest's work lies in, asked of git now (see readRepos). A repository it was ever seen in does not turn into "no git" when git fails. */
   function reposOf(plan, members) {
-    const roots = [...new Set(Object.values(members ?? {}).map((m) => m?.repoRoot).filter(Boolean))];
+    const worktreesOf = Object.values(members ?? {}).map((m) => m?.repoRoot);
     const seen = readPosts(appHome, plan.id).map((p) => p.verdict?.repo);
     let none; // only asked when git gave no answer
     return readRepos({
@@ -1921,8 +1931,8 @@ export function createServer({
       noGit: () => (none ??= exec('which', ['git'], { timeout: 3000, allowFail: true }).then((r) => r.code === 1)),
       cwd: plan.cwd || process.cwd(),
       steps: stepsToProve(plan, readText(plan.planFile)),
-      roots,
-      known: [...new Set([plan.start?.repo, ...roots, ...seen])].filter(Boolean),
+      roots: workedIn(members),
+      known: [...new Set([plan.start?.repo, ...worktreesOf, ...seen])].filter(Boolean),
     });
   }
 
@@ -1933,9 +1943,9 @@ export function createServer({
    */
   async function commitOf(repos, step, ref) {
     const { repos: mine, silent } = repos.of(step);
-    if (!mine.length) return { git: silent ? null : false, sha: null, repo: null, repos: mine };
+    if (!mine.length) return { git: silent.length ? null : false, sha: null, repo: null, repos: mine };
     const others = [...new Set([...repos.of('whole').repos, repos.cwd])].filter((r) => r && !mine.includes(r));
-    let sure = !silent;
+    let sure = !silent.length;
     for (const repo of ref ? [...mine, ...others] : []) {
       const sha = await repos.has(repo, ref);
       if (sha === undefined) sure = false;
@@ -1953,31 +1963,31 @@ export function createServer({
     const repos = await reposOf(plan, members);
     const whole = repos.of('whole');
     const quiet = new Set(); // repositories in which git did not answer
-    let unread = whole.silent; // a path or a commit for which it did not either
+    let unread = whole.silent.length > 0; // a path or a commit for which it did not either
 
     // One result counts in each repository that has its commit. One saved while git was silent is looked up now.
     const results = new Map();
     const posts = [];
-    for (const post of readPosts(appHome, plan.id)) {
-      if (!post.verdict) continue;
-      const { commit, step, repo } = post.verdict;
+    for (const [post, { commit, repo }] of readPosts(appHome, plan.id).flatMap((p) => (p.verdict ? spots(p.verdict).map((spot) => [p, spot]) : []))) {
+      const { also, ...verdict } = post.verdict;
+      const { step } = verdict;
       const saved = repo ? await repos.named(repo) : {};
       const found = [];
       if (saved.silent) quiet.add(repo);
-      const unsure = saved.silent ? [repo] : !repo && repos.of(step).silent ? [null] : [];
+      const unsure = saved.silent ? [repo] : !repo && repos.of(step).silent.length ? [null] : [];
       for (const at of commit ? new Set([...repos.of(step).repos, saved.repo].filter(Boolean)) : []) {
         const sha = await repos.has(at, commit);
         if (sha === undefined) unsure.push(at);
-        if (sha) found.push({ ...post, verdict: { ...post.verdict, commit: sha, repo: at, named: commit } });
+        if (sha) found.push({ ...post, verdict: { ...verdict, commit: sha, repo: at, named: commit } });
       }
       unread ||= unsure.length > 0;
-      const kept = found.length ? found : [{ ...post, verdict: { ...post.verdict, ...(unsure.length ? { unsure } : repo ? { gone: true } : {}) } }];
-      results.set(post.seq, kept);
+      const kept = found.length ? found : [{ ...post, verdict: { ...verdict, commit, repo, ...(unsure.length ? { unsure } : repo ? { gone: true } : {}) } }];
+      results.set(post.seq, [...(results.get(post.seq) ?? []), ...kept]);
       posts.push(...kept);
     }
 
     // The final commit of each repository: the one the coordinator names for it, else the one checked out there.
-    const all = [...new Set([...whole.repos, repos.cwd, ...posts.filter((p) => !p.verdict.gone).map((p) => p.verdict.repo)])].filter(Boolean);
+    const all = [...new Set([...whole.repos, ...posts.filter((p) => !p.verdict.gone).map((p) => p.verdict.repo)])].filter(Boolean);
     const folder = (repo) => repos.checkouts(repo)[0]?.top ?? repo;
     const ends = new Map();
     const names = final?.split(/[\s,]+/).filter(Boolean) ?? [];
@@ -2039,8 +2049,9 @@ export function createServer({
       silentReports.add(plan.id);
       throw new Error('Not reported yet: git did not answer, so nobody can say whether the tested code is the final code. Report again in a moment. Still no answer then? The report goes out and opens with that.');
     }
-    const shown = [...ends.keys()].filter((repo) => whole.repos.includes(repo) || compared.some(({ post }) => post.verdict.repo === repo));
-    return { sha: ends.get(shown[0]) ?? null, git: whole.repos.length > 0 || silent, here: repos.cwd, shown, ends, results, changed, older, loose, outside, silent, quiet, repos };
+    // A quest that builds nothing, or only outside git, is looked at in its own folder.
+    const cover = repos.owned.length ? repos.owned : building.length ? [] : [repos.cwd].filter(Boolean);
+    return { here: repos.cwd, cover, ends, results, changed, older, loose, outside, silent, quiet, repos };
   }
 
   // What the proof part of the report needs from git: the real change since the quest began, and for each proof about the
@@ -2048,11 +2059,11 @@ export function createServer({
   async function proofFacts(plan, { here, ends, repos }) {
     const { members } = readMembers(appHome, plan.id);
     const { checks, answers } = gatherEvidence(readPosts(appHome, plan.id));
-    const changed = {};
+    const since = new Map(); // "<commit> <repository>" as saved -> that repository, its final commit and the files that changed
     for (const { commit, repo } of [...checks, ...answers]) {
       const { repo: at } = repo ? await repos.named(repo) : {};
-      if (!ends.has(at) || changed[commit] !== undefined) continue;
-      changed[commit] = await changedFiles(gitIn(at), { from: commit, to: ends.get(at), paths: [] });
+      if (!ends.has(at) || since.has(`${commit} ${repo}`)) continue;
+      since.set(`${commit} ${repo}`, { repo: at, head: ends.get(at), since: await changedFiles(gitIn(at), { from: commit, to: ends.get(at), paths: [] }) });
     }
     const all = new Map(ends);
     const unread = [];
@@ -2062,7 +2073,10 @@ export function createServer({
       // A quest in a folder without git has nothing to read there.
       if (top.code !== 0 && (here || top.code !== 128 || (dir !== cwd && !dir.startsWith(cwd + path.sep)))) unread.push(name);
       else if (top.code !== 0) continue;
-      else if (!all.has(top.stdout.trim())) all.set(top.stdout.trim(), (await gitIn(dir)(['rev-parse', 'HEAD'])).stdout.trim());
+      else {
+        const at = (await repos.named(top.stdout.trim())).repo ?? top.stdout.trim();
+        if (!all.has(at)) all.set(at, (await gitIn(dir)(['rev-parse', 'HEAD'])).stdout.trim());
+      }
     }
     const files = [];
     const read = [];
@@ -2072,19 +2086,19 @@ export function createServer({
       const diff = (...how) => git(['diff', '-M', '--no-ext-diff', '--no-textconv', '--no-color', ...how, start, end, '--']);
       const [stat, patch] = start ? [await diff('--numstat', '-z'), await diff('-p')] : [];
       if (stat?.code !== 0 || patch.code !== 0) { unread.push(at); continue; }
-      files.push(...readDiff(stat.stdout, patch.stdout));
-      read.push({ repo: at, from: start, to: end });
+      const here = readDiff(stat.stdout, patch.stdout);
+      files.push(...here);
+      read.push({ repo: at, from: start, to: end, changed: here.length > 0 });
     }
-    return { changed, files, read, unread: [...new Set(unread)] };
+    return { since, files, read, unread: [...new Set(unread)] };
   }
+
+  // The folder each worker changed files in; of a worktree, the repository it is of.
+  const workedIn = (members) => [...new Set(Object.values(members ?? {}).map((m) => m?.repoRoot ?? (m?.workspace === 'reviewer' ? null : m?.cwd)).filter(Boolean))];
 
   /** The folders that say which repositories the quest may have changed besides its own: { name, dir }. The place a path names may not exist yet, so the nearest folder that does stands for it. */
   function placesOf(plan, members) {
-    const places = new Map();
-    for (const m of Object.values(members ?? {})) {
-      if (m?.repoRoot) places.set(m.repoRoot, m.repoRoot);
-      else if (m?.cwd && m.workspace !== 'reviewer') places.set(m.cwd, m.cwd);
-    }
+    const places = new Map(workedIn(members).map((dir) => [dir, dir]));
     for (const place of stepsToProve(plan, readText(plan.planFile)).flatMap((s) => [...s.owns, ...(s.addedOwns ?? [])])) {
       const { dir } = standsAt(plan.cwd || process.cwd(), place);
       if (!places.has(dir)) places.set(dir, place);
@@ -2109,11 +2123,12 @@ export function createServer({
   }
 
   // Throws when a building step has no result that counts for the final code. Steps 6 and later add their own checks here.
-  function testedNow(plan, posts, { sha, here, shown, ends, changed, older, loose, outside, silent, quiet, repos }) {
+  function testedNow(plan, posts, { here, cover, ends, changed, older, loose, outside, silent, quiet, repos }) {
     const { failures, lines, stopped, passed, needs } = reportResults(stepsToProve(plan, readText(plan.planFile)), posts, decisionsOf(posts).stopped, ({ seq, verdict }, step) => changed.get(`${seq}/${step.id}/${verdict.repo}`), {
       gone: hasLeft(plan.id), older: (a, b) => older.has(`${a} ${b}`), loose: ({ seq, verdict }) => loose.get(`${seq}/${verdict.repo}`), lineSince: plan.finishLine?.changedBy,
-      repos: (id) => repos.of(id).repos, bare: (id) => repos.of(id).bare, here, silent: (id) => repos.of(id).silent, quiet: (repo) => quiet.has(repo),
+      repos: (id) => repos.of(id).repos, bare: (id) => repos.of(id).bare, cover, here, silent: (id) => repos.of(id).silent, quiet: (repo) => quiet.has(repo),
     });
+    const shown = cover.filter((repo) => ends.has(repo));
     if (silent) needs.unshift('- Git did not answer, also at the second try. The results below are what the testers said: nobody could check that the tested code is still the code at the end, or that all of it is committed.');
     for (const { repo, top, sha, dirty, ahead, unknown, named } of outside) {
       const where = shown.length > 1 || top !== here ? ` in ${top}` : '';
@@ -2158,9 +2173,11 @@ export function createServer({
    * The report's part about proof, from the results testedNow let through. Throws when a check the level asks for has
    * neither a proof that counts nor a reason. `now` is levelNow's answer; without one there is nothing to say.
    */
-  function provenNow(plan, posts, now, { stopped, passed }, { sha, git, ends, changed, proof, repos }, skipped) {
+  function provenNow(plan, posts, now, { stopped, passed }, { cover, ends, changed, proof, repos, silent: unheard }, skipped) {
     if (!now) return null;
     const { level, nothing, rise } = now;
+    const sha = ends.get(cover[0]) ?? ends.get(repos.cwd) ?? null;
+    const held = (x) => ({ ...x, ...proof.since.get(`${x.commit} ${x.repo}`) });
     const building = stepsToProve(plan, readText(plan.planFile));
     const { checks, answers } = gatherEvidence(posts);
     const { members } = readMembers(appHome, plan.id);
@@ -2177,17 +2194,17 @@ export function createServer({
         proofs: [...by.flatMap((post) => (post.evidence?.proofs ?? []).filter((x) => !x.red).map((x) => ({ ...x, post: post.seq }))), ...reds],
         builders: [...step.owners, ...writers.filter((w) => w.step === step.id).map((w) => w.name)],
         head: ends.get(by[0]?.verdict.repo) ?? sha,
-        git: homes.length > 0 || silent,
+        git: homes.length > 0 || silent.length > 0,
         changed: Object.fromEntries(files.filter(([name]) => name)),
       };
     });
     // Where nothing was to be built, those who did the steps are the ones who cannot judge them.
     const doers = building.length ? building.flatMap((s) => s.owners) : planFileSteps(plan).map((s) => s.owner);
     const report = evidenceReport({
-      level, rise, nothing, sources: proof, steps, points: plan.proof.points, answers, proofs: checks, skipped,
+      level, rise, nothing, sources: proof, steps, points: plan.proof.points, answers: answers.map(held), proofs: checks.map(held), repos: cover, skipped,
       testers: [...passed.values()].flat().filter((p) => p.verdict.step !== 'whole').map((p) => p.from),
       builders: [...doers, ...writers.map((w) => w.name)],
-      head: sha, changed: proof.changed, git,
+      head: sha, git: cover.length > 0 || unheard,
     });
     if (report.unexplained.length && !stopped.some((d) => d.step === 'whole')) {
       throw new Error(`Not reported yet: this quest runs at ${level.level} (${level.why.slice(0, 3).join('; ')}), and these checks have no proof and no reason.\n${report.unexplained.join('\n')}\nLet someone who did not build it run them and post the proof with that check, or for eval the answers. Does one not fit this work? Pass skipped: [{ check, why }]; the person reads the reason in the report.`);
@@ -2211,7 +2228,11 @@ export function createServer({
     const final = args.commit === undefined ? null : String(args.commit).trim();
     const skipped = readSkipped(args.skipped);
     const facts = newRules(before) && before.building ? await codeSince(before, final) : null; // asks git, so before the lock
-    if (facts && before.proof) facts.proof = await proofFacts(before, facts);
+    if (facts && before.proof) {
+      facts.proof = await proofFacts(before, facts);
+      // The whole quest is also in each repository that changed since the approval, whoever owns its files.
+      facts.cover = [...facts.ends.keys()].filter((repo) => facts.cover.includes(repo) || facts.proof.read.some((r) => r.repo === repo && r.changed));
+    }
     const late = ({ seq }) => { throw new Error(`A new test result (#${seq}) came in while the report was being made: read it, then report again.`); };
     const entry = withSwarmLock(appHome, id, () => {
       const { plan } = loadGatePlan(id);

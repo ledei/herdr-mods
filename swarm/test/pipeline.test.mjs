@@ -1190,9 +1190,7 @@ async function owning(owns, make) {
 
 test('repositories: a step is tested where its files lie, and a commit of another repository is refused by name', async () => {
   const { s, a, b, report, say } = await owning('../other/lib/', (s) => ({ a: repo(s).commit({ 'src/x.js': '1' }), b: beside(s, 'other') }));
-  for (const what of ['step 1', 'whole quest']) {
-    await assert.rejects(say(`VERIFIED ${a} ${what}`), (e) => e.message.includes(`the commit ${a} is in ${s.cwd}, and the files of ${what === 'step 1' ? what : 'the whole quest'} lie in ${b.cwd}. Test it there`));
-  }
+  await assert.rejects(say(`VERIFIED ${a} step 1`), (e) => e.message.includes(`the commit ${a} is in ${s.cwd}, and the files of step 1 lie in ${b.cwd}. Test it there`));
   await assert.rejects(say('VERIFIED abcdef1234 step 1'), /git does not know the commit abcdef1234/);
   await say(`VERIFIED ${b.first} step 1`);
   assert.equal(s.posts().at(-1).verdict.repo, b.cwd);
@@ -1439,6 +1437,14 @@ test('repositories: git that is silent in one excuses nothing in another', async
   s.gitDown = (args, dir) => dir === b.cwd;
   await assert.rejects(report(STRICT), /git did not answer/);
   assert.match(await report(STRICT), /^## Needs you\n- Git did not answer/);
+});
+
+test('repositories: git that is silent about two of them counts a result only for the one it is in', async () => {
+  const { s, b, report, say } = await owning('../other/lib/, ../third/lib/', (s) => { repo(s).commit({ x: '1' }); beside(s, 'third'); return { b: beside(s, 'other') }; });
+  await say(`VERIFIED ${b.first} step 1`);
+  s.gitDown = () => true;
+  await assert.rejects(report(STRICT), /git did not answer, so/);
+  await assert.rejects(report(STRICT), /where git did not answer: no result by a tester/);
 });
 
 test('repositories: a path git says nothing about needs its own result, and a "no" given meanwhile stays', async () => {

@@ -951,6 +951,68 @@ test('quest: an older session cannot take the proof plan, the level or the start
   assert.match(s.plan().putBack.text, /proof and judging points, proof level, commit at the approval/);
 });
 
+/** A quest whose step owns files in its own repository and in another, both changed since the approval, with a tester and a judge. */
+async function inTwo(owns = 'src/core/, ../other/db/') {
+  const s = quest({ text: QUEST.replace('src/core/', owns) });
+  const other = otherRepo(s);
+  await s.approve();
+  await s.add('check');
+  await s.add('judge', JUDGE);
+  const yes = { answers: [{ n: 1, answer: 'yes', seen: 'saw it' }] };
+  return { s, other, yes, a: s.commit({ 'src/core/a.js': 'export const ok = () => true;\n' }), b: other.commit({ 'db/r': '2' }), judge: (commits, more = yes) => s.post('judge', `VERIFIED ${commits} whole quest`, { proofs: [PASS], touches: ['none'], ...more }) };
+}
+const without = (...checks) => SKIPPED.filter((x) => !checks.includes(x.check));
+
+test('quest: a whole-quest result, a final run and an answer in one repository say nothing about the other', async () => {
+  const { s, other, a, b, judge, yes } = await inTwo();
+  await assert.rejects(s.verify(b).then(() => judge(b)).then(() => s.report({ skipped: [] })), new RegExp(`step 1 \\(core\\) in ${s.cwd}: no result by a tester`));
+  await s.verify(a);
+  const open = without('final', 'eval');
+  await assert.rejects(s.report({ skipped: open }), (e) => e.message.includes(`Nothing counts for ${s.cwd}, where nobody ran it`) && e.message.includes(`point 1 has no answer for ${s.cwd}`));
+  const text = await s.report();
+  assert.match(needsYou(text), new RegExp(`finish line was not checked on the final code: nobody tested it at a commit of ${s.cwd}`));
+  assert.match(text, new RegExp(`- whole quest in ${s.cwd}: nobody tested it[^\\n]*\\n- whole quest in ${other.dir}: VERIFIED at ${b.slice(0, 7)}`));
+  await s.srv.personPost(s.id, 'go on');
+
+  // One post for both, one commit of each.
+  await judge(`${a}, ${b}`);
+  assert.deepEqual([s.posts().at(-1).verdict.repo, s.posts().at(-1).verdict.also], [s.cwd, [{ commit: b, repo: other.dir }]]);
+  const both = await s.report({ skipped: open });
+  assert.doesNotMatch(needsYou(both), /finish line|Skipped: everything again|judge/);
+  for (const c of [a, b]) assert.match(both, new RegExp(`Everything again on the final commit[^\\n]*on ${c.slice(0, 7)}`));
+  await s.srv.personPost(s.id, 'go on');
+
+  // What changes later makes only that part old, whichever of the two it is.
+  const a2 = s.commit({ 'src/core/a.js': 'throw new Error("broken");\n' });
+  await assert.rejects(s.report({ skipped: [] }), /older code: src\/core\/a\.js changed since/);
+  await s.verify(a2);
+  await assert.rejects(s.report({ skipped: open }), (e) => e.message.includes(`Nothing counts for ${s.cwd}: it ran on ${a.slice(0, 7)}, and src/core/a.js changed since: run it again on ${a2.slice(0, 7)}`) && e.message.includes(`point 1 does not count for ${s.cwd}`) && !e.message.includes(other.dir));
+  await judge(a2);
+  await s.report({ skipped: open });
+  await s.srv.personPost(s.id, 'go on');
+  await s.verify(other.commit({ 'db/r': '3' }));
+  await assert.rejects(s.report({ skipped: open }), (e) => e.message.includes(`Nothing counts for ${other.dir}: it ran on ${b.slice(0, 7)}, and db/r changed since`) && !e.message.includes(`counts for ${s.cwd}`));
+  await assert.rejects(judge(`${a2}, ${a}`), /names two commits of/);
+  const proofs = [{ ...PASS, commit: a2 }];
+  await assert.rejects(judge(`${a2}, ${other.head()}`, { ...yes, proofs }), new RegExp(`no proof ran on ${other.head().slice(0, 7)}`));
+});
+
+test('quest: a repository that changed since the approval is part of the whole quest, also when no step owns a file in it', async () => {
+  const { s, other, b, judge } = await inTwo('../other/db/');
+  await s.verify(b);
+  assert.match((await s.report({ skipped: SKIPPED })), new RegExp(`- final commit: [^\\n]*${s.cwd}?`));
+  await s.srv.personPost(s.id, 'go on');
+  await judge(b);
+  await assert.rejects(s.report({ skipped: without('final', 'eval') }), (e) => e.message.includes(`Nothing counts for ${s.cwd}`));
+  await judge(`${s.git('rev-parse', 'HEAD')}, ${b}`);
+  assert.doesNotMatch(needsYou(await s.report({ skipped: without('final', 'eval') })), /finish line|judge/);
+  await s.srv.personPost(s.id, 'go on');
+  const no = { answers: [{ n: 1, answer: 'no', seen: 'it is blank' }] };
+  await s.post('judge', `NOT VERIFIED ${b} whole quest`, { kind: 'review', ...no });
+  await s.post('judge', `VERIFIED ${s.git('rev-parse', 'HEAD')} whole quest`, { proofs: [PASS], touches: ['none'], answers: [{ n: 1, answer: 'yes', seen: 'saw it' }] });
+  await assert.rejects(s.report(), new RegExp(`whole quest: NOT VERIFIED at ${b.slice(0, 7)}`), 'a pass in one takes no "no" back in the other');
+});
+
 test('quest: a step covered by a test of the whole says so with its proof', async () => {
   const s = await quest().approve();
   await s.add('check');

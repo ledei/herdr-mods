@@ -387,14 +387,18 @@ export function readProof(input, { by, logBytes } = {}) {
 /** The facts every proof is held against, read once. `git: false` says that the folder has none, so there no commit is asked for. */
 const factsOf = ({ builders, head, changed, git } = {}) => ({ noGit: git === false, builders: new Set(list(builders).map(nameOf).filter(Boolean)), head, changed: changed ?? {} });
 
-/** Why something tested on `commit` does not speak for the final commit, or null. */
-function staleness(commit, { head, changed, noGit }) {
+/**
+ * Why something tested on a commit does not speak for the final commit, or null. A proof or answer held against its own
+ * repository has `head`, the final commit there, and `since`, the files that changed after it (see spots).
+ */
+function staleness({ commit, head: own, since: files }, { head: main, changed, noGit }) {
+  const head = own ?? main;
   if (noGit) return null;
   if (!isCommit(commit)) return 'no commit: give the hash it ran on, 7 characters or more';
   if (!isCommit(head)) return 'the final commit is not known, so nothing can be held against it';
   const [a, b] = [commit.toLowerCase(), head.toLowerCase()];
   if (a.startsWith(b) || b.startsWith(a)) return null;
-  const since = Object.hasOwn(changed, commit) ? changed[commit] : null;
+  const since = own ? files : Object.hasOwn(changed, commit) ? changed[commit] : null;
   if (Array.isArray(since) && !since.length) return null;
   const what = Array.isArray(since) ? `${since.slice(0, 3).map((f) => flat(f, 120)).join(', ')}${since.length > 3 ? ` and ${since.length - 3} more` : ''} changed since` : 'that is an older commit';
   return `it ran on ${short(commit)}, and ${what}: run it again on ${short(head)}`;
@@ -420,7 +424,7 @@ function lacksOf(proof, facts) {
   if (!Number.isInteger(p.exit)) lacks.push('no exit code: give the number the command ended with, 0 when it passed');
   else if (p.red ? p.exit === 0 : p.exit !== 0) lacks.push(p.red ? 'it ended with exit code 0, so it did not fail' : `it ended with exit code ${p.exit}, so it did not pass`);
   if (p.red) return isCommit(p.commit) || facts.noGit ? lacks : [...lacks, 'no commit: give the hash it failed on'];
-  return [...lacks, staleness(p.commit, facts), notIndependent(p.by, facts)].filter(Boolean);
+  return [...lacks, staleness(p, facts), notIndependent(p.by, facts)].filter(Boolean);
 }
 
 /**
@@ -440,7 +444,7 @@ export function stepVerdict({ result, proofs, ...facts } = {}) {
   if (result !== 'VERIFIED') missing.push(result ? `the result is ${flat(result, 60)}` : 'nobody has tested it');
   if (!greens.length) missing.push('no proof that it works: no command, no output and no commit');
   greens.forEach((p, i) => missing.push(...lacksOf(p, known).map((l) => (greens.length > 1 ? `proof ${i + 1}: ${l}` : l))));
-  if (isCommit(known.head) && reds.some((p) => p.exit !== 0 && isCommit(p.commit) && !staleness(p.commit, known))) {
+  if (isCommit(known.head) && reds.some((p) => p.exit !== 0 && isCommit(p.commit) && !staleness(p, known))) {
     missing.push('a test marked as failing first fails on the final code too: fix it, or run it on the commit before the change');
   }
   const redLacks = reds.map((p) => lacksOf(p, known));
@@ -474,12 +478,18 @@ export function readEvidence({ proofs, touches, gated, answers } = {}) {
   };
 }
 
-/** Why a tester's VERIFIED on `commit` cannot be saved; empty when it can. `git: false` for a folder without git. Who may test is decided elsewhere (takeVerdict, reportResults). */
-export function passLacks(commit, { proofs, touches, answers, git } = {}) {
-  const { missing } = stepVerdict({ result: 'VERIFIED', proofs, builders: ['whoever built it'], head: commit, git });
+/** A proof or an answer once for each commit it is about: one in each repository its post names. */
+export const spots = (x) => [{ commit: x.commit, repo: x.repo }, ...list(x.also)].map(({ commit, repo }) => ({ ...x, commit, repo }));
+
+/** Why a tester's VERIFIED on `commits` cannot be saved; empty when it can. `git: false` for a folder without git. Who may test is decided elsewhere (takeVerdict, reportResults). */
+export function passLacks(commits, { proofs, touches, answers, git } = {}) {
+  const on = (p, commit) => isText(p.commit) && (p.commit.startsWith(commit) || commit.startsWith(p.commit));
+  const { missing } = stepVerdict({ result: 'VERIFIED', proofs: list(proofs).map((p) => ({ ...p, head: commits.find((c) => on(p, c)) })), builders: ['whoever built it'], head: commits[0], git });
+  const bare = commits.length > 1 ? commits.filter((c) => !list(proofs).some((p) => !p.red && spots(p).some((x) => on(x, c)))) : [];
   const no = list(answers).filter((a) => a.answer.toLowerCase() !== 'yes');
   return [
     ...missing,
+    ...bare.map((c) => `no proof ran on ${short(c)}`),
     ...(list(touches).length ? [] : ['touches is missing: say what the change touches, or "none"']),
     ...no.map((a) => `you answered point ${flat(a.n, 20)} with "${a.answer}", so this is no pass`),
   ];
@@ -507,7 +517,7 @@ export function gatherEvidence(posts) {
   const having = posts.filter((p) => p.evidence);
   const all = (key) => having.flatMap((p) => list(p.evidence[key]));
   const checks = having.flatMap((p) => {
-    const runs = p.evidence.proofs.filter((x) => !x.red).map((x) => ({ ...x, post: p.seq }));
+    const runs = p.evidence.proofs.filter((x) => !x.red).flatMap((x) => spots({ ...x, post: p.seq }));
     if (p.verdict?.step !== 'whole') return runs;
     // A pass is the final run also when the tester named other checks for all of it; another result only when the run failed.
     const passed = p.verdict.result === 'VERIFIED';
@@ -515,10 +525,10 @@ export function gatherEvidence(posts) {
     const named = runs.filter((x) => x.check);
     return [...named, ...final, ...(passed && !final.length && !named.some((x) => x.check === 'final') ? named.map((x) => ({ ...x, check: 'final' })) : [])];
   }).filter((x) => x.check);
-  // Each judge's last word on a point; the newest one counts, unless another judge still says otherwise about that very commit.
+  // Each judge's last word on a point in a repository; the newest one counts, unless another judge still says otherwise about that very commit.
   const last = new Map();
-  for (const a of all('answers')) { const key = JSON.stringify([a.n, a.by]); last.delete(key); last.set(key, a); }
-  const byPoint = Map.groupBy(last.values(), (a) => a.n);
+  for (const a of all('answers').flatMap(spots)) { const key = JSON.stringify([a.n, a.by, a.repo]); last.delete(key); last.set(key, a); }
+  const byPoint = Map.groupBy(last.values(), (a) => JSON.stringify([a.n, a.repo]));
   const answers = [...byPoint.values()].map((given) => given.find((a) => a.commit === given.at(-1).commit && a.answer.toLowerCase() !== 'yes') ?? given.at(-1));
   return { touches: all('touches'), gated: all('gated'), checks, answers };
 }
@@ -527,30 +537,32 @@ export function gatherEvidence(posts) {
 
 const ANSWERS = ['yes', 'no', 'unclear'];
 
-function judge(points, answers, facts) {
+/** `repos` are the repositories the work is in: a yes in one says nothing about another. Empty: answers are not told apart. */
+function judge(points, answers, facts, repos = []) {
   const given = new Map();
   const numbers = new Set(list(points).map((p) => p.n));
   const missing = [];
   for (const a of list(answers)) {
     if (!a || typeof a !== 'object') continue;
     if (!numbers.has(a.n)) missing.push(`"${flat(a.n, 60)}" is not a point in the approved plan`);
-    else given.set(a.n, [...(given.get(a.n) ?? []).slice(0, 1), a]);
+    else given.set(a.n, [...(given.get(a.n) ?? []), a]);
   }
   if (!numbers.size) missing.push('there are no approved points to judge');
   const failed = [];
   const passed = [];
-  for (const { n, text } of list(points)) {
-    const [a, second] = given.get(n) ?? [];
-    if (!a) { missing.push(`point ${n} has no answer`); continue; }
-    if (second) { missing.push(`point ${n} has more than one answer`); continue; }
+  for (const { n, text } of list(points)) for (const repo of repos.length ? repos : [null]) {
+    const [a, second] = (given.get(n) ?? []).filter((x) => !repo || x.repo === repo);
+    const where = repos.length > 1 ? ` for ${flat(repo)}` : '';
+    if (!a) { missing.push(`point ${n} has no answer${where || (given.has(n) ? ` for ${flat(repo)}` : '')}`); continue; }
+    if (second) { missing.push(`point ${n} has more than one answer${where}`); continue; }
     const said = String(a.answer ?? '').trim().toLowerCase();
     const lacks = [
       !ANSWERS.includes(said) && 'the answer has to be yes, no or unclear',
       !isText(a.seen) && 'it does not say what the judge did and saw',
-      staleness(a.commit, facts),
+      staleness(a, facts),
       notIndependent(a.by, facts),
     ].filter(Boolean);
-    if (lacks.length) missing.push(`point ${n} does not count: ${lacks.join('; ')}`);
+    if (lacks.length) missing.push(`point ${n} does not count${where}: ${lacks.join('; ')}`);
     else if (said === 'yes') passed.push({ n, text, seen: a.seen, commit: a.commit });
     else failed.push(`point ${n} ("${flat(text)}"): ${said}. ${flat(a.seen)}`);
   }
@@ -604,7 +616,7 @@ function checksFor({ level, formal }, nothing) {
  * report waits for those. `needs` are the lines the person reads first: what failed, what the judge did not say yes to,
  * what was left out and how much passed. `left` are those left out with a reason, { name, why }.
  */
-export function evidenceReport({ level = proofLevel(), rise = null, sources = null, steps = [], points = [], answers = [], proofs = [], skipped = [], testers = [], builders, head, changed, git, nothing = false } = {}) {
+export function evidenceReport({ level = proofLevel(), rise = null, sources = null, steps = [], points = [], answers = [], proofs = [], skipped = [], testers = [], repos = [], builders, head, changed, git, nothing = false } = {}) {
   const facts = factsOf({ builders, head, changed, git });
   // The coordinator may run commands again, but it led the work, so it neither reviews nor judges it.
   const fresh = factsOf({ builders: [...list(builders), 'coordinator'], head, changed, git });
@@ -632,8 +644,10 @@ export function evidenceReport({ level = proofLevel(), rise = null, sources = nu
     const lacks = given.map((p) => lacksOf(p, OPINIONS.includes(check) ? fresh : facts));
     const good = given.filter((p, i) => !lacks[i].length);
     // A run that fails on the final code is told, also when another run of the same check passed.
-    const failing = given.filter((p) => Number.isInteger(p.exit) && p.exit !== 0 && !staleness(p.commit, facts));
-    const done = good.length > 0 || (check === 'nearby' && nearby);
+    const failing = given.filter((p) => Number.isInteger(p.exit) && p.exit !== 0 && !staleness(p, facts));
+    // The final run is of everything, so of each repository the work is in.
+    const open = check === 'final' && good.length ? repos.filter((repo) => !good.some((p) => p.repo === repo)) : [];
+    const done = (good.length > 0 && !open.length) || (check === 'nearby' && nearby);
     proven.push(...good.map((p) => proofLine(`${name[0].toUpperCase()}${name.slice(1)}${p.what ? `, ${flat(p.what)}` : ''}`, p)));
     if (done && !good.length) proven.push('- The tests nearby: a tester ran them for each step, see above');
     if (done && !failing.length) passes++;
@@ -642,7 +656,8 @@ export function evidenceReport({ level = proofLevel(), rise = null, sources = nu
     notProven.push(...failed);
     failures.push(...failed);
     if (done) continue;
-    const lack = given.length ? `Its proof does not count: ${lacks.at(-1).join('; ')}` : '';
+    const old = open.length ? lacks.filter((l, i) => l.length && open.includes(given[i].repo)).at(-1) : null;
+    const lack = open.length ? `Nothing counts for ${open.map((r) => flat(r)).join(', ')}${old ? `: ${old.join('; ')}` : ', where nobody ran it'}` : given.length ? `Its proof does not count: ${lacks.at(-1).join('; ')}` : '';
     if (why) left.push({ name: `${name}${failing.length ? ' (it failed)' : ''}`, why });
     else unexplained.push(`- ${name} (${check}). ${lack || 'Nobody ran it'}`);
     if (failing.length) continue;
@@ -650,7 +665,7 @@ export function evidenceReport({ level = proofLevel(), rise = null, sources = nu
     notProven.push(`- Not run: ${name}. ${[lack, (why || !lack) && `Why: ${why || 'no reason given'}`].filter(Boolean).join('. ')}`);
   }
 
-  const { passed, missing, failed } = judge(points, answers, fresh);
+  const { passed, missing, failed } = judge(points, answers, fresh, list(repos));
   for (const p of passed) proven.push(`- Point ${p.n}, ${flat(p.text)} The judge on ${onCommit(p.commit)}: ${flat(p.seen)}`);
   const known = new Set(list(testers).map(nameOf));
   const tired = [...new Set(list(answers).map((a) => nameOf(a?.by)).filter((by) => known.has(by)))];
