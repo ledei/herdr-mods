@@ -57,7 +57,7 @@ import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecisi
 import { clock, quotaOf, readUsage, shownFor, usedUp } from '../lib/quota.mjs';
 import * as sq from '../lib/side-quests.mjs';
 import { VERDICT_RULE, changedFiles, commitsToOrder, notInFinal, ownedByNobody, parseVerdict, reportResults, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
-import { FINDINGS_RULE, NO_PLAN, RECIPES, answerLacks, challengeReasons, challengeReport, checkRecipe, findingsText, notStarted, pickModels, readFindings, readRecipe, rivalClash, rivalsReport, startRefusal } from '../lib/recipes.mjs';
+import { FINDINGS_RULE, NO_PLAN, RECIPES, answerLacks, challengeReasons, challengeReport, checkRecipe, findingsText, notStarted, pickModels, planChallenge, readFindings, readRecipe, rivalClash, rivalsReport, severalModels, startRefusal } from '../lib/recipes.mjs';
 import { AREAS, BUILDER_PROOF, spots, CHECK_NAMES, LEVELS, PROOF_RULE, SKIP_NAMES, evidenceReport, gatherEvidence, onlyApprovedModels, proofLevel, readDiff, readEvidence, readProof, readProofPlan, readSkipped } from '../lib/evidence.mjs';
 import { readRepos, standsAt, within } from '../lib/repos.mjs';
 import { RULES, checkSmallJob, frozenAtApproval, keepEval, keepFinishLine, newRules, pipelineFailures, stepsToProve } from '../lib/pipeline.mjs';
@@ -1560,7 +1560,7 @@ export function createServer({
     const repos = lists && planned ? await withListed(planned, lists, step) : planned;
     const commits = said ? await Promise.all((said.commits.length ? said.commits : [null]).map((name) => commitOf(repos, step, name))) : [];
     const needed = !said ? [] : planned.building(step) ? planned.of(step).repos : planned.owned;
-    const brought = person ? null : await bringEvidence(plan, args, { from, repos, step, commits, said: said?.commits ?? [] });
+    const brought = person ? null : await bringEvidence(plan, args, { from, member, repos, step, commits, said: said?.commits ?? [] });
     const [seat] = once.seat ??= [(member || brought || args.findings !== undefined) && newRules(plan) && env.HC_TERMINAL_ID ? seatIn(swarmId, env.HC_TERMINAL_ID) : from]; // asks ps
     const records = lists ? await recordsOf(plan, lists, membersData.members, member, args, { said, commits, proofs: brought?.evidence.proofs ?? [] }) : null; // asks git
     if (args.cases && !records?.cases) throw new Error('Not posted: cases are for a tester\'s own result in a quest with side quests. Start the post with your test result.');
@@ -1601,7 +1601,7 @@ export function createServer({
         ownTerminal('findings');
         const reader = readMembers(appHome, swarmId).members?.[from];
         if (from !== 'coordinator' && reader?.workspace !== 'reviewer') throw new Error(`Not posted: findings come from somebody who only reads (workspace "reviewer"), and @${from} does not.`);
-        findings = readFindings(args.findings, { by: reader ? { provider: reader.provider, model: reader.model ?? 'default' } : null, posts: readPosts(appHome, swarmId) });
+        findings = readFindings(args.findings, { by: reader ? modelOf(reader) : null, posts: readPosts(appHome, swarmId) });
       }
       const agent = beforeApproval(plan) && Boolean(membersData.members?.[from]);
       if (agent) note = councilPost(plan, membersData.members, { from, to: mentions, text: args.text, kind: args.kind });
@@ -1634,8 +1634,10 @@ export function createServer({
     return { swarmId, seq: entry.seq, from, mentions, ...(note ? { note } : {}), ...sent };
   }
 
+  const modelOf = (m) => ({ provider: m.provider, model: m.model ?? 'default' });
+
   /** What a post brings along as proof, with what only this side can know: full commits, the log's size and the sender. null when it brings nothing. */
-  async function bringEvidence(plan, args, { from, repos, step, commits, said }) {
+  async function bringEvidence(plan, args, { from, member, repos, step, commits, said }) {
     const given = readEvidence(args);
     if (!given) return null;
     const known = new Map(said.map((name, i) => [name, commits[i]]));
@@ -1656,7 +1658,7 @@ export function createServer({
     const proofs = [];
     for (const p of given.proofs) {
       const { first, also } = await about(p);
-      proofs.push({ ...readProof({ ...p, commit: first.commit }, { by: from, logBytes: logSize(plan.id, p?.log) }), ...(first.repo ? { repo: first.repo } : {}), ...also });
+      proofs.push({ ...readProof({ ...p, commit: first.commit }, { by: from, logBytes: logSize(plan.id, p?.log) }), ...(first.repo ? { repo: first.repo } : {}), ...also, ...(p?.check === 'challenge' && member ? { on: modelOf(member) } : {}) });
     }
     const answers = [];
     for (const a of given.answers) {
@@ -1890,10 +1892,10 @@ export function createServer({
   }
 
   /** For swarm_propose's answer: why several models have to challenge this work. Nothing for a plan that names no recipe. */
-  function challengeOf(text) {
+  function challengeOf(id, text) {
     const recipe = readRecipe(text);
     const why = recipe ? challengeReasons({ level: proofLevel({ plan: readProofPlan(text), owns: parseSteps(text).flatMap((s) => s.owns) }), recipe }) : [];
-    return why.length ? { challenge: { why } } : {};
+    return why.length ? { challenge: { why, so_far: planChallenge(readPosts(appHome, id)).text } } : {};
   }
 
   function proposeLocked(args, models, side) {
@@ -1921,7 +1923,7 @@ export function createServer({
     failures.push(...check.failures, ...(side?.problems ?? []), ...councilFailures(id, plan));
     questLog.propose(id, { ok: !failures.length, failures, warnings: check.warnings, planFile: plan.planFile });
     if (side?.asked && readRecipe(text)?.rivals) failures.push('rivals do not work in a quest with side quests, where each step has one builder at a time: drop the rivals line, or decide that choice in a quest of its own first');
-    const challenge = challengeOf(text);
+    const challenge = challengeOf(id, text);
     if (failures.length) return { swarmId: id, ok: false, failures, warnings: check.warnings, ...challenge, stage: stageOf(plan) };
     questLog.stage(id, { from: stageOf(plan), to: 'council', council: 'awaiting_approval', by: 'swarm_propose' });
     updatePlan(appHome, id, (p) => {
@@ -2054,7 +2056,7 @@ export function createServer({
     // Approved by an engine from before the rules, or by an older one that took the place of this one for a while.
     const oldRules = plan.council?.approvedAt && !plan.building ? ['- This plan was approved under the old rules, so this report did not wait for a test result of each step. What was tested is in the text below.'] : [];
     if (!newRules(plan) && ![...needsYou, ...decided, ...answered, ...oldRules].length) return text;
-    const needs = [...(tested?.silence ?? []), ...(proven?.count ?? []), ...needsYou, ...oldRules, ...(tested?.needs ?? []), ...(proven?.needs ?? [])];
+    const needs = [...(tested?.silence ?? []), ...(proven?.count ?? []), ...needsYou, ...oldRules, ...(tested?.needs ?? []), ...(proven?.needs ?? []), ...(challenge?.needs ?? []), ...(rivals?.needs ?? [])];
     // A report that went out without some checks says why on one line for each.
     const spread = (line) => {
       const { seq, decision: d } = posts.find((p) => p.decision?.left && line.startsWith(`- #${p.seq} `)) ?? {};
@@ -2067,8 +2069,8 @@ export function createServer({
       ...(plan.finishLine ? [block('Finish line', [plan.finishLine.text])] : []),
       ...(tested ? [block('Tested', tested.lines)] : []),
       ...(proven ? [proven.text] : []),
-      ...(challenge ? [block('Challenge', challenge.lines)] : []),
-      ...(rivals ? [block('Rivals', rivals)] : []),
+      ...(challenge?.lines.length ? [block('Challenge', challenge.lines)] : []),
+      ...(rivals?.lines.length ? [block('Rivals', rivals.lines)] : []),
       text,
       ...(answered.length ? [block('You answered', answered)] : []),
       ...(decided.length ? [block('Decided for you', decided.map(spread))] : []),
@@ -2434,7 +2436,7 @@ export function createServer({
     // Where nothing was to be built, those who did the steps are the ones who cannot judge them.
     const doers = building.length ? building.flatMap((s) => s.owners) : planFileSteps(plan).map((s) => s.owner);
     const report = evidenceReport({
-      level, rise, nothing, sources: proof, steps, points: plan.proof.points, answers: answers.map(held), proofs: checks.map(held), repos: cover, skipped,
+      level, rise, nothing, sources: proof, steps, points: plan.proof.points, answers: answers.map(held), proofs: checks.map((p) => held({ ...p, ...(p.check === 'challenge' && !p.on && members?.[p.by] ? { on: modelOf(members[p.by]) } : {}) })), repos: cover, skipped, severalModels,
       also: plan.recipePlan?.dependsOn ? [{ check: 'challenge', name: 'a challenge by several models, since other code depends on it' }] : [],
       testers: [...passed.values()].flat().filter((p) => p.verdict.step !== 'whole').map((p) => p.from),
       builders: [...doers, ...writers.map((w) => w.name)],
@@ -2447,8 +2449,8 @@ export function createServer({
   }
 
   /** The report's part about the challenge. Throws while a finding that blocks has no answer, unless the whole quest was stopped. */
-  function challengeNow(posts, stopped) {
-    const challenge = challengeReport(posts);
+  function challengeNow(posts, stopped, { plan, code, why }) {
+    const challenge = challengeReport(posts, { plan, code, why });
     if (challenge?.blocking.length && !stopped.some((d) => d.step === 'whole')) {
       throw new Error(`Not reported yet: these findings have no answer.\n${challenge.blocking.map((p) => `- ${p}`).join('\n')}\nAnswer them with swarm_post: findings: [{ same: ["<number>"], outcome: "acted on" or "dismissed", why, checked }]. Cannot say? Record it: swarm_decide with kind "stopped" and step "whole"; the report then shows them as not answered.`);
     }
@@ -2508,7 +2510,7 @@ export function createServer({
       tested?.needs.unshift(...unfinished);
       const proven = facts && provenNow(plan, posts, level, tested, facts, skipped);
       // As they stand on the board: a result for two repositories is one post there. Before the decision below, so a refusal saves nothing.
-      const challenge = newRules(plan) ? challengeNow(readPosts(appHome, id), tested?.stopped ?? decisionsOf(posts).stopped) : null;
+      const challenge = newRules(plan) ? challengeNow(readPosts(appHome, id), tested?.stopped ?? decisionsOf(posts).stopped, { plan, code: proven?.challengers, why: skipped.find((x) => x.check === 'challenge')?.why }) : null;
       if (proven?.left.length) {
         const left = leftOut(proven);
         if (!decisionsOf(posts).made.some((d) => d.what === left.what && d.why === left.why)) postDecision(id, left);

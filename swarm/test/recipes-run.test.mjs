@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { usedUp } from '../lib/quota.mjs';
 import { updatePlan } from '../lib/store.mjs';
-import { planText, setup } from './fake/side-run.mjs';
+import { planText, setup, standIns } from './fake/side-run.mjs';
 
 const ANSWER = '## Answer\nIt saves twice, because the button has two listeners.\n\n## Sources\n- src/save.js:12: the second listener\n\n## Recommendation\nTake the second one away. I am sure of the cause.';
 const NO_FILE = { plan_file: '' }; // a question has no plan of its own
@@ -153,6 +153,7 @@ test('question: its answer is copied when it closes, also after the person opene
 
 // ---- The plan ----
 
+const CHALLENGERS_OF_ONE = { agents: ['red (challenger): claude opus high, because it finds what others miss'] };
 const DEPENDS = '- others depend on: the board format that the app reads';
 /** A plan that passes, with this "## Recipe" and these extra agents. */
 const planOf = (lines, { agents = [], ...more } = {}) => planText({ steps: [{ id: 1 }], ...more })
@@ -182,6 +183,31 @@ test('plan: why it needs a challenge is in the answer to swarm_propose, also whe
   assert.ok(!('challenge' in await proposed(planOf(NORMAL))));
 });
 
+test('plan: one that says "question" in a quest that was not started as one gets one answer, and that answer works', async () => {
+  const s = await setup(planOf(['- kind: question', '- others depend on: none'])).start();
+  const { failures } = await s.call('swarm_propose');
+  assert.equal(failures.length, 1);
+  assert.match(failures[0], /call swarm_plan with recipe: "question", then post the answer with swarm_report/);
+  assert.doesNotMatch(failures[0], /"build"|"bug"/);
+  await replan(s, { recipe: 'question' });
+  await s.call('swarm_report', { text: ANSWER });
+  assert.equal(s.plan().stage, 'keep');
+});
+
+test('plan: files that a step may change can call for a challenge, though the plan does not say what they touch', async () => {
+  const s = await setup(planOf(NORMAL, { steps: [{ id: 1, owns: 'src/auth/' }] })).start({ recipe: 'build' });
+  assert.match((await s.call('swarm_propose')).challenge.why.join(), /src\/auth/);
+});
+
+test('plan: the log says that a plan was refused also when only its rivals were wrong', async () => {
+  const quests = [{ name: 'The house', coordinator: 'housec', steps: '1' }, { name: 'Trust', coordinator: 'trustc', steps: '2' }];
+  const s = await setup(planOf(RIVALS, { agents: TEAM.agents, steps: [{ id: 1, owner: 'red' }, { id: 2 }], quests })).start({ recipe: 'build' });
+  s.srv = s.make('t1', { env: { ...s.env, HC_TERMINAL_ID: 't1', HERDR_QUEST_LOG: '1' } });
+  assert.equal((await s.call('swarm_propose')).ok, false);
+  const said = fs.readFileSync(s.srv.questLog.file, 'utf8').split('\n').filter((l) => / quest propose /.test(l)).map((l) => JSON.parse(l.slice(l.indexOf('{'))));
+  assert.deepEqual(said.map((l) => l.ok), [false]);
+});
+
 test('no recipe: the plan is proposed, approved and saved as before, also when it is Strict', async () => {
   const s = await setup(planText().replace('- Level: Quick\n- Touches: none', '- Level: Strict\n- Touches: payments')).start();
   const r = await s.call('swarm_propose');
@@ -196,7 +222,14 @@ test('no recipe: the plan is proposed, approved and saved as before, also when i
 
 test('no recipe: the roles that recipes add mean nothing there, before and after the approval', async () => {
   const s = await setup().start();
-  await assert.rejects(s.add('red', { role: 'challenger', workspace: 'reviewer' }), /before approval only role researcher, reviewer or verifier \(/);
+  await assert.rejects(s.add('red', { role: 'challenger', workspace: 'reviewer' }), (e) => {
+    assert.match(e.message, /@red was not started: this quest was started without a recipe, and only a quest with one has challengers\./);
+    assert.match(e.todo, new RegExp(`swarm_plan with swarm_id "${s.id}", its title and recipe: "build" or "bug"`));
+    return true;
+  });
+  await replan(s, { recipe: 'build' });
+  await s.add('red', { role: 'challenger', workspace: 'reviewer' });
+  assert.deepEqual(s.started(), ['red'], 'what the refusal says works');
   const t = await setup().approve();
   const own = { step: '1', provider: 'claude', model: 'opus', effort: 'high', reason: 'one more' };
   await t.add('red', { role: 'challenger', workspace: 'split', ...own });
@@ -220,12 +253,19 @@ test('plan: everyone who makes a version counts as a builder of that step', asyn
 
 const challenger = (s, name, model, args = {}) => s.add(name, { role: 'challenger', workspace: 'reviewer', provider: 'claude', model, ...args });
 const found = (s, name, findings, text = 'I read the plan') => s.post(name, text, { kind: 'review', findings });
+const looks = { effort: 'high', reason: 'it challenges the code' };
+/** A challenger whose proof on the finished code counts, with what it found. */
+const challenged = async (s, name, model, findings) => {
+  await challenger(s, name, model, looks);
+  return s.post(name, 'I read the change', { kind: 'review', proofs: [s.proof('challenge')], ...(findings ? { findings } : {}) });
+};
+const needs = (s) => /^## Needs you\n([^]*?)\n\n/.exec(last(s))[1];
 const answer = (s, ...findings) => s.call('swarm_post', { from: 'coordinator', to: [], text: 'what we do with them', findings });
 const report = (s, args = {}) => s.call('swarm_report', { text: 'all of it', ...args });
 
 /** An approved quest with everything built and tested on the final commit, up to its report. */
-async function built(text, { smallJob } = {}) {
-  const s = await setup(text).approve({ recipe: 'build', ...(smallJob ? { small_job: true } : {}) });
+async function built(text, { recipe = 'build' } = {}) {
+  const s = await setup(text).approve(recipe ? { recipe } : {});
   s.commit(s.cwd, { 'src/p1/a.js': 'a\n' });
   await s.add('check', { workspace: 'reviewer' });
   const at = s.git('rev-parse', 'HEAD');
@@ -287,10 +327,8 @@ test('challenge: a finding carries the model that found it, from the list of age
 
 test('challenge: the report shows what was acted on and what was dismissed with why, first what most models found', async () => {
   const s = await built(planOf(LINKED));
-  await challenger(s, 'red', 'opus', { effort: 'high', reason: 'it challenges the code' });
-  await challenger(s, 'blue', 'sonnet', { effort: 'high', reason: 'it challenges the code' });
-  const a = await s.post('red', 'I read the change', { kind: 'review', proofs: [s.proof('challenge')], findings: [{ what: 'A name is unclear' }, { what: 'The lock stays' }] });
-  const b = await found(s, 'blue', [{ what: 'Nobody frees the lock' }, { what: 'The key is readable', security: true }]);
+  const a = await challenged(s, 'red', 'opus', [{ what: 'A name is unclear' }, { what: 'The lock stays' }]);
+  const b = await challenged(s, 'blue', 'sonnet', [{ what: 'Nobody frees the lock' }, { what: 'The key is readable', security: true }]);
   await answer(s, { same: [`${a.seq}.1`], outcome: 'dismissed', why: 'the whole file uses it' });
   await assert.rejects(report(s), new RegExp(`Not reported yet[^]*#${b.seq}\\.2[^]*The key is readable`));
   await assert.rejects(report(s), (e) => !/lock/.test(e.message), 'one model without anything shown holds nothing back');
@@ -298,7 +336,7 @@ test('challenge: the report shows what was acted on and what was dismissed with 
   await report(s);
   const [, block] = /## Challenge\n([^]*?)(\n\n|$)/.exec(last(s));
   const lines = block.split('\n');
-  assert.match(lines[0], /^- 2 models looked for what is wrong: claude opus and claude sonnet come from the same maker \(Claude\)/);
+  assert.match(lines[0], /^- The finished code: 2 models looked for what is wrong: claude opus and claude sonnet come from the same maker \(Claude\)/);
   assert.match(lines[1], /Acted on, found by 2 models: The lock stays/);
   assert.match(block, /Dismissed, found by 1 model, security: The key is readable\. Why: it is the public one\. Checked: read keys\.js:4/);
   assert.match(block, /Dismissed, found by 1 model: A name is unclear\. Why: the whole file uses it/);
@@ -311,7 +349,7 @@ test('challenge: an unanswered finding that blocks nothing is told, and a later 
   await answer(s, { same: [`${seq}.2`], outcome: 'dismissed', why: 'it runs once a day' });
   await answer(s, { same: [`${seq}.2`], outcome: 'acted on' });
   await report(s);
-  assert.match(last(s), /Only claude opus looked for what is wrong/);
+  assert.match(last(s), /- The finished code: Nobody looked for what is wrong\. @red \(claude opus\) sent findings without a proof that counts\./);
   assert.match(last(s), new RegExp(`Not answered, found by 1 model: A name is unclear \\(#${seq}\\.1\\)`));
   assert.match(last(s), /Acted on, found by 1 model: Too slow/);
   assert.doesNotMatch(last(s), /once a day/);
@@ -328,6 +366,85 @@ test('challenge: a quest that stops with a finding that blocks still ends, and s
   assert.match(last(s), /Not answered, found by 1 model, security: The key is readable/);
 });
 
+test('challenge: a step that stopped lets out what was found about that step, and nothing else', async () => {
+  const s = await built(planOf(NORMAL, { steps: [{ id: 1 }, { id: 2 }] }));
+  await s.call('swarm_decide', { kind: 'stopped', step: '2', why: 'the service is gone', what: 'another service' });
+  await challenger(s, 'red', 'opus', { ...looks, step: '2' });
+  await found(s, 'red', [{ what: 'The key is readable', security: true }]);
+  await report(s);
+  assert.match(last(s), /Not answered, found by 1 model, security: The key is readable/);
+  for (const step of ['1', undefined]) {
+    const t = await built(planOf(NORMAL, { steps: [{ id: 1 }, { id: 2 }] }));
+    await t.call('swarm_decide', { kind: 'stopped', step: '2', why: 'the service is gone', what: 'another service' });
+    await challenger(t, 'red', 'opus', { ...looks, step });
+    await found(t, 'red', [{ what: 'The key is readable', security: true }]);
+    await assert.rejects(report(t), /these findings have no answer[^]*The key is readable[^]*the step it is about, or "whole"/, `step ${step}`);
+  }
+});
+
+test('challenge: a finding that blocks holds the report also in a quest without a recipe', async () => {
+  const s = await built(planText({ steps: [{ id: 1 }] }), { recipe: null });
+  await reads(s, 'rev', { role: 'reviewer', model: 'opus', ...looks });
+  const { seq } = await found(s, 'rev', [{ what: 'The key is readable', security: true }]);
+  await assert.rejects(report(s), /The key is readable/);
+  await answer(s, { same: [`${seq}.1`], outcome: 'acted on' });
+  await report(s);
+});
+
+test('challenge: what is found after the report is told to the person when it is about security, and all of it is kept', async () => {
+  const s = await built(planOf(NORMAL));
+  await challenged(s, 'red', 'opus', []);
+  await report(s);
+  await found(s, 'red', [{ what: 'A name is unclear' }]);
+  assert.equal(s.posts().at(-1).from, 'red', 'only security is told apart');
+  const { seq } = await found(s, 'red', [{ what: 'The key is readable', security: true, shown: '`cat key`' }, { what: 'Too slow' }]);
+  const told = s.posts().at(-1);
+  assert.deepEqual([told.kind, told.from], ['system', 'council']);
+  assert.match(told.text, new RegExp(`^Found after the report, by @red \\(claude opus\\), and about security: The key is readable \\(#${seq}\\.1\\)`));
+  assert.doesNotMatch(told.text, /Too slow/);
+  assert.equal(s.plan().stage, 'keep');
+  await answer(s, { same: [`${seq}.1`], outcome: 'dismissed', why: 'it is the public one', checked: 'read keys.js:4' });
+  const { record } = await s.call('swarm_kill', { name: 'all' });
+  const copy = fs.readFileSync(path.join(record.dir, 'report.md'), 'utf8');
+  assert.match(copy, /# Found after the report\n[^]*A name is unclear[^]*The key is readable[^]*read keys\.js:4/);
+});
+
+/** Side quests that are delivered one by one, with a challenger in the plan. */
+const TASKS = planOf(LINKED, { ...CHALLENGERS_OF_ONE, steps: [{ id: 1 }, { id: 2 }], kind: 'separate tasks', quests: [{ name: 'A', coordinator: 'ac', steps: '1' }, { name: 'B', steps: '2' }] });
+
+test('side quests: only the orchestrator starts challengers and answers findings, and a side coordinator hears that in plain words', async () => {
+  const s = await setup(TASKS).approve({ recipe: 'build' });
+  await s.add('ac');
+  for (const args of [{ role: 'challenger' }, {}]) {
+    await assert.rejects(s.add('red', { workspace: 'reviewer', ...args }, 'ac'), (e) => {
+      assert.match(e.message, /@red was not started: only the orchestrator starts challengers\./);
+      assert.match(e.todo, /@coordinator on the board/);
+      return true;
+    });
+  }
+  await s.add('red', { workspace: 'reviewer' });
+  const { seq } = await found(s, 'red', [{ what: 'The key is readable', security: true }]);
+  await assert.rejects(s.call('swarm_post', { from: 'ac', to: [], text: 'x', findings: [{ same: [`${seq}.1`], outcome: 'acted on' }] }, 'ac'), /Not posted: only the orchestrator answers findings\. Tell @coordinator on the board/);
+});
+
+test('side quests: a separate task is not delivered as if all were well while a finding that blocks has no answer', async () => {
+  const s = await setup(TASKS).approve({ recipe: 'build' });
+  const a = standIns(s);
+  const check = a.check;
+  a.check = (name, step, more = {}) => check(name, step, { ...more, ...(step === '2' && !a.told ? { findings: [{ what: a.told = 'The key is readable', security: true }] } : {}) });
+  await a.all();
+  const [first, second] = ['A', 'B'].map((name) => s.posts().find((p) => p.kind === 'delivered' && p.text.startsWith(`"${name}"`)).text);
+  assert.match(second, /^"B" is finished, but these findings have no answer yet:\n- #\d+\.1 "The key is readable": it has to be acted on or dismissed\n/);
+  assert.equal(first, '"A" is finished.\nit works: 5 pass', 'it is about the other one');
+  const t = await setup(TASKS).approve({ recipe: 'build' });
+  await t.add('red', { workspace: 'reviewer' });
+  const { seq } = await found(t, 'red', [{ what: 'The key is readable', security: true }, { what: 'A name' }]);
+  await standIns(t).all();
+  const both = t.posts().filter((p) => p.kind === 'delivered').map((p) => p.text);
+  assert.equal(both.length, 2);
+  for (const text of both) { assert.match(text, new RegExp(`#${seq}\\.1`), 'nobody knows which task it is about'); assert.doesNotMatch(text, /A name/); }
+});
+
 test('challenge: asked for below Strict too when other code depends on the work, and only then', async () => {
   const s = await built(planOf(LINKED));
   await assert.rejects(report(s), /a challenge by several models, since other code depends on it \(challenge\)\. Nobody ran it/);
@@ -342,6 +459,60 @@ test('challenge: asked for below Strict too when other code depends on the work,
   assert.equal(asked.match(/\(challenge\)/g).length, 1, 'Strict asks for it already');
 });
 
+test('challenge: one model is no challenge by several, so it is asked for or left out with a reason, and the report names that model', async () => {
+  const s = await built(planOf(LINKED));
+  await s.add('rev', { workspace: 'reviewer', provider: 'claude', model: 'opus', ...looks });
+  await s.post('rev', 'I read it', { kind: 'review', proofs: [s.proof('challenge')] });
+  await assert.rejects(report(s), /a challenge by several models, since other code depends on it \(challenge\)\. Only claude opus looked/);
+  await challenged(s, 'same', 'opus');
+  await assert.rejects(report(s), /Only claude opus looked/, 'a second agent on the same model');
+  await report(s, { skipped: [{ check: 'challenge', why: 'no quota for a second model' }] });
+  assert.match(needs(s), /- Skipped: a challenge by several models, since other code depends on it\. Only claude opus looked for what is wrong, so this is no second opinion\. Why: no quota for a second model/);
+  assert.match(last(s), /\n- A challenge by claude opus: `npm test`/);
+  assert.doesNotMatch(last(s), /\n- A challenge by several models/);
+});
+
+test('challenge: which model looked comes from the list of agents at that moment, not from the post', async () => {
+  const s = await built(planOf(LINKED));
+  await challenger(s, 'red', 'opus', looks);
+  await challenger(s, 'blue', 'opus', looks);
+  await s.post('red', 'I am codex', { kind: 'review', proofs: [{ ...s.proof('challenge'), on: { provider: 'codex', model: 'default' } }] });
+  await s.post('blue', 'I read it', { kind: 'review', proofs: [s.proof('challenge')] });
+  await assert.rejects(report(s), /Only claude opus looked/);
+  assert.equal((await s.call('swarm_switch', { name: 'blue', model: 'sonnet', reason: 'it is slow' })).switched.length, 1);
+  await assert.rejects(report(s), /Only claude opus looked/, 'what blue wrote, it wrote on opus');
+  await s.post('blue', 'I read it again', { kind: 'review', proofs: [s.proof('challenge')] });
+  await report(s);
+  assert.match(last(s), /- The finished code: 2 models looked for what is wrong: claude opus and claude sonnet/);
+});
+
+test('challenge: a Strict plan without a recipe needs two models as well, and a shared maker is named there too', async () => {
+  const s = await built(planText({ steps: [{ id: 1 }] }).replace('- Level: Quick\n- Touches: none', '- Level: Strict\n- Touches: payments'), { recipe: null });
+  const skipped = ['review', 'edges', 'app', 'break', 'security', 'stress'].map((check) => ({ check, why: 'made-up quest' }));
+  await challenged(s, 'red', 'opus');
+  await assert.rejects(report(s, { skipped }), /a challenge by several models \(challenge\)\. Only claude opus looked/);
+  await challenged(s, 'blue', 'sonnet');
+  await report(s, { skipped });
+  assert.match(last(s), /## Challenge\n- The finished code: 2 models looked for what is wrong: claude opus and claude sonnet come from the same maker/);
+  assert.doesNotMatch(last(s), /challenge of the plan/, 'nobody asks for that one without a recipe');
+});
+
+test('challenge: a plan that needed one says before the approval who has looked, and the report says first when it was not done', async () => {
+  const s = await setup(planOf(LINKED)).start({ recipe: 'build' });
+  assert.match((await s.call('swarm_propose')).challenge.so_far, /^Nobody looked/);
+  await challenger(s, 'red', 'opus');
+  await found(s, 'red', []);
+  assert.match((await s.call('swarm_propose')).challenge.so_far, /^Only claude opus looked/);
+  await challenger(s, 'blue', 'sonnet');
+  await found(s, 'blue', []);
+  assert.match((await s.call('swarm_propose')).challenge.so_far, /^2 models looked/);
+  const t = await built(planOf(LINKED));
+  await challenged(t, 'red', 'opus');
+  await challenged(t, 'blue', 'sonnet');
+  await report(t);
+  assert.match(needs(t), /- Not done: a challenge of the plan by several models, before you approved it\. Nobody looked for what is wrong\. Why: no reason given/);
+});
+
 test('challenge: in two repositories a finding counts once, a proof may be about either, and a refused report saves no decision', async () => {
   const s = setup(planOf(LINKED, { steps: [{ id: 1, owns: 'src/p1/, ../other/db/' }] }));
   const other = path.join(s.tmp, 'other');
@@ -351,10 +522,12 @@ test('challenge: in two repositories a finding counts once, a proof may be about
   await s.approve({ recipe: 'build' });
   const [a, b] = [s.commit(s.cwd, { 'src/p1/a.js': 'a\n' }), s.commit(other, { 'db/r': '2' })];
   await s.add('check', { workspace: 'reviewer' });
-  await challenger(s, 'red', 'sonnet', { effort: 'high', reason: 'it challenges the code' });
+  await challenger(s, 'red', 'sonnet', looks);
+  await challenger(s, 'blue', 'haiku', looks);
   const proof = { command: 'npm test', output: '5 pass, 0 fail', exit: 0 };
   await s.post('check', `VERIFIED ${a}, ${b} step 1`, { proofs: [proof], touches: ['none'] });
   await s.post('red', 'I read both', { kind: 'review', proofs: [{ ...proof, commit: b, check: 'challenge' }], findings: [] });
+  await s.post('blue', 'I read both too', { kind: 'review', proofs: [{ ...proof, commit: a, check: 'challenge' }], findings: [] });
   // The last look at the whole: one post, one commit of each, and something it found.
   const { seq } = await s.post('check', `VERIFIED ${a}, ${b} whole quest`, { proofs: [proof, { ...proof, check: 'nearby' }], touches: ['none'], findings: [{ what: 'The key is readable', security: true }] });
   const decisions = () => s.posts().filter((p) => p.kind === 'decision').length;
@@ -366,7 +539,7 @@ test('challenge: in two repositories a finding counts once, a proof may be about
   assert.equal(decisions(), before + 1);
   assert.equal(last(s).match(/The key is readable/g).length, 1);
   assert.match(last(s), /Dismissed, found by 1 model, security: The key is readable/);
-  assert.match(last(s), /## Challenge\n- 2 models looked/);
+  assert.match(last(s), /## Challenge\n- The finished code: 2 models looked/);
 });
 
 // ---- Rivals, and which models ----
@@ -390,7 +563,7 @@ test('models: with only Claude left, two different Claude models are picked, and
   await s.post('red', 'I read the change', { kind: 'review', proofs: [s.proof('challenge')], findings: [] });
   await s.post('blue', 'I read it too', { kind: 'review', proofs: [s.proof('challenge')], findings: [] });
   await report(s);
-  assert.match(last(s), /## Challenge\n- 2 models looked for what is wrong: claude opus and claude sonnet come from the same maker \(Claude\), and models from one maker tend to miss the same things\.\n- They found nothing\./);
+  assert.match(last(s), /## Challenge\n- The finished code: 2 models looked for what is wrong: claude opus and claude sonnet come from the same maker \(Claude\), and models from one maker tend to miss the same things\.\n- They found nothing\./);
 });
 
 test('models: one that did not start in this quest is not picked again until it starts', async () => {
@@ -432,6 +605,56 @@ test('rivals: the judge never runs on the model of a rival, not at the start and
   await assert.rejects(t.add('green', { role: 'rival', step: '1', provider: 'claude', model: 'fable', effort: 'high', reason: 'one more' }), /names no rivals/);
 });
 
+/** Rivals on Opus and Sonnet, and more when asked, with a judge on Codex whose quota is used up. */
+const judged = async (args = {}, more = []) => {
+  const names = ['red', 'blue', ...more.map(([name]) => name)];
+  const line = RIVALS[2].replace('red, blue', names.join(', '));
+  const s = await setup(planOf([...NORMAL, line], { ...TEAM, agents: [...TEAM.agents.slice(0, 2), ...more.map(([name, model]) => `${name} (builder): ${model} high, because x`), 'umpire (judge): codex default high, because it made none of them'] })).approve({ recipe: 'build', ...args });
+  for (const name of names) await s.add(name, { step: '1' });
+  await s.add('umpire', { workspace: 'reviewer' });
+  s.hooks['which agy'] = () => ({ code: 1, stdout: '', stderr: '' });
+  return s;
+};
+
+test('rivals: at a rate limit without a model named, one is chosen that breaks no rule; else the refusal says which work', async () => {
+  const s = await judged();
+  const to = (args) => s.call('swarm_switch', { name: 'umpire', reason: 'its quota is used up', ...args });
+  assert.match((await to({ provider: 'claude', model: 'opus' })).skipped[0].reason, /judge has to be on another model.*These work: claude haiku/);
+  const { switched } = await to({ provider: 'auto' });
+  assert.equal(switched.length, 1);
+  assert.deepEqual([s.members().umpire.provider, s.members().umpire.model], ['claude', 'haiku']);
+  assert.match(s.posts().findLast((p) => p.decision).decision.what, /@umpire from codex default to claude haiku/);
+  const t = await judged();
+  assert.equal((await t.call('swarm_switch', { name: 'umpire', provider: 'claude', reason: 'its quota is used up' })).switched.length, 1, 'a provider without a model too');
+  assert.equal(t.members().umpire.model, 'haiku');
+  const u = await judged({}, [['green', 'claude haiku']]);
+  const none = (await u.call('swarm_switch', { name: 'umpire', provider: 'auto', reason: 'its quota is used up' })).skipped[0].reason;
+  assert.match(none, /judge has to be on another model.*No other model that can run now fits/);
+  const v = await judged();
+  usedUpNow(v, 'claude');
+  assert.match((await v.call('swarm_switch', { name: 'umpire', provider: 'claude', reason: 'x' })).skipped[0].reason, /No other model that can run now fits/, 'one without quota is none');
+});
+
+test('rivals: the watchdog switches the judge to a model that breaks no rule, or says to the coordinator why it did not', async () => {
+  const limited = (s) => { s.hooks['host inspect'] = () => ({ code: 0, stdout: JSON.stringify({ state: { rateLimit: { message: '5h limit reached' } } }), stderr: '' }); };
+  const s = await judged({ auto_failover: true });
+  await s.call('swarm_kill', { name: 'red' });
+  await s.call('swarm_kill', { name: 'blue' });
+  limited(s);
+  await s.srv.runWatchdogTick({ swarmId: s.id });
+  assert.deepEqual([s.members().umpire.provider, s.members().umpire.model], ['claude', 'haiku']);
+  const t = await judged({ auto_failover: true }, [['green', 'claude haiku']]);
+  for (const name of ['red', 'blue', 'green']) await t.call('swarm_kill', { name });
+  limited(t);
+  await t.srv.runWatchdogTick({ swarmId: t.id });
+  assert.equal(t.members().umpire.provider, 'codex');
+  const said = t.posts().find((p) => p.kind === 'rate-limit');
+  assert.deepEqual(said.to, ['coordinator']);
+  assert.match(said.text, /It was not switched by itself: the judge has to be on another model.*No other model that can run now fits/);
+  assert.doesNotMatch(said.text, /Switch with/, 'nothing is suggested that would be refused');
+  assert.match(t.sent('coordinator'), /not switched by itself/);
+});
+
 test('rivals: none of them can test the step, and the report says who made a version, who judged and whether they share a maker', async () => {
   const s = await setup(planOf(RIVALS, TEAM)).approve({ recipe: 'build' });
   await s.add('red', { step: '1' });
@@ -446,6 +669,27 @@ test('rivals: none of them can test the step, and the report says who made a ver
   await s.post('check', `VERIFIED ${at} whole quest`, { proofs: [proof, { ...proof, check: 'nearby' }], touches: ['none'], answers: [{ n: 1, answer: 'yes', seen: 'I ran it' }] });
   await report(s);
   assert.match(last(s), /## Rivals\n- @red \(claude opus\) and @blue \(claude sonnet\) each made their own version of "how posts are stored"\. @umpire \(claude haiku\) judged them\. claude opus, claude sonnet and claude haiku come from the same maker/);
+});
+
+test('rivals: what the person approved and did not get stands under "Needs you"', async () => {
+  const s = await built(planOf(RIVALS, TEAM));
+  await report(s);
+  assert.match(needs(s), /- You approved rivals for "how posts are stored" \(red, blue\), but none of them made a version\./);
+  assert.doesNotMatch(last(s), /## Rivals/);
+  const t = await built(planOf(RIVALS, TEAM));
+  for (const name of ['red', 'blue']) await t.add(name, { step: '1' });
+  await report(t);
+  assert.match(needs(t), /no judge looked at the versions/);
+  assert.match(last(t), /## Rivals\n- @red \(claude opus\) and @blue/);
+});
+
+test('rivals: build and build-2 are two of them, so the judge gets neither model, also when one has ended', async () => {
+  const lines = [...NORMAL, '- rivals: the format. Agents: build, build-2. Judge: umpire. Why: all read it. Cost: twice'];
+  const s = await setup(planOf(lines, { agents: ['build-2 (builder): claude sonnet high, because it sees it another way', TEAM.agents[2]] })).approve({ recipe: 'build' });
+  for (const name of ['build', 'build-2']) await s.add(name, { step: '1' });
+  await s.add('umpire', { workspace: 'reviewer' });
+  await s.call('swarm_kill', { name: 'build' });
+  for (const model of ['opus', 'sonnet']) assert.match((await s.call('swarm_switch', { name: 'umpire', model, reason: 'it is slow' })).skipped[0]?.reason ?? '', new RegExp(`claude ${model}`), model);
 });
 
 test('models: the quota of Antigravity for other makers counts for every model of theirs, Fable and Codex too', () => {

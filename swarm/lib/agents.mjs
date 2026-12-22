@@ -59,7 +59,7 @@ export function agentFailures(text, { models = {} } = {}) {
 const shown = (a) => `${a.provider} ${a.model} ${a.effort}`;
 
 /** The name whose line in the approved plan is about this agent: its own, or that of "<name>-<more>", a second one for the same work. */
-const plannedName = (plan, name) => Object.keys(plan.agents).filter((n) => name === n || name.startsWith(`${n}-`)).sort((a, b) => b.length - a.length)[0];
+export const plannedName = (plan, name) => Object.keys(plan.agents).filter((n) => name === n || name.startsWith(`${n}-`)).sort((a, b) => b.length - a.length)[0];
 
 /**
  * What to say when a switch to `to` ({ provider, model }, null for "whichever is free") leaves what the plan says for this

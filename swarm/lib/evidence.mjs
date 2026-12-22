@@ -630,12 +630,13 @@ function checksFor({ level, formal }, nothing) {
  * - `testers` are those who tested a step: above Quick the judge should be someone else.
  * - `also` are checks this quest asks for besides those of its level, as { check, name }.
  * - `nothing` says that nothing was to be built and nothing changed.
+ * - `severalModels` says whether the challenges that count, each with the model it ran `on`, are by several: { ok, text }.
  * `unexplained` are the checks of this level, and the judge's points, that have no proof that counts and no reason: the
  * report waits for those. `count` is the line the report opens with, how much passed; empty when all did. `needs` are the
  * lines the person reads first: what failed, what the judge did not say yes to and what was left out. `text` does not
- * repeat them. `left` are those left out with a reason, { name, why }.
+ * repeat them. `left` are those left out with a reason, { name, why }. `challengers` are who gave the challenges that count.
  */
-export function evidenceReport({ level = proofLevel(), rise = null, sources = null, steps = [], points = [], answers = [], proofs = [], skipped = [], also = [], testers = [], repos = [], builders, head, changed, git, nothing = false } = {}) {
+export function evidenceReport({ level = proofLevel(), rise = null, sources = null, steps = [], points = [], answers = [], proofs = [], skipped = [], also = [], testers = [], repos = [], builders, head, changed, git, nothing = false, severalModels } = {}) {
   const facts = factsOf({ builders, head, changed, git });
   // The coordinator may run commands again, but it led the work, so it neither reviews nor judges it.
   const fresh = factsOf({ builders: [...list(builders), 'coordinator'], head, changed, git });
@@ -644,6 +645,7 @@ export function evidenceReport({ level = proofLevel(), rise = null, sources = nu
   const notProven = [];
   const unexplained = [];
   const left = [];
+  let challengers = [];
   const [failures, skips] = [[], []];
 
   const verdicts = list(steps).map((step) => ({ step, ...stepVerdict({ head, changed, git, ...step }) }));
@@ -668,8 +670,12 @@ export function evidenceReport({ level = proofLevel(), rise = null, sources = nu
     const failing = given.filter((p) => Number.isInteger(p.exit) && p.exit !== 0 && !staleness(p, facts));
     // The final run is of everything, so of each repository the work is in.
     const open = check === 'final' && good.length ? repos.filter((repo) => !good.some((p) => p.repo === repo)) : [];
-    const done = (good.length > 0 && !open.length) || (check === 'nearby' && nearby);
-    proven.push(...good.map((p) => proofLine(`${name[0].toUpperCase()}${name.slice(1)}${p.what ? `, ${flat(p.what)}` : ''}`, p)));
+    // One model that looked twice is no second opinion, so a challenge is done only when several did.
+    if (check === 'challenge') challengers = good.map((p) => ({ name: p.by, ...p.on }));
+    const several = challengers.length && check === 'challenge' ? severalModels(challengers) : { ok: true };
+    const done = (good.length > 0 && !open.length && several.ok) || (check === 'nearby' && nearby);
+    const label = (p) => (check === 'challenge' ? `A challenge by ${p.on ? `${p.on.provider} ${p.on.model}` : 'an unknown model'}` : `${name[0].toUpperCase()}${name.slice(1)}`);
+    proven.push(...good.map((p) => proofLine(`${label(p)}${p.what ? `, ${flat(p.what)}` : ''}`, p)));
     if (done && !good.length) proven.push('- The tests nearby: a tester ran them for each step, see above');
     if (done && !failing.length) passes++;
     const why = whyLeft(check);
@@ -677,7 +683,7 @@ export function evidenceReport({ level = proofLevel(), rise = null, sources = nu
     failures.push(...failed);
     if (done) continue;
     const old = open.length ? lacks.filter((l, i) => l.length && open.includes(given[i].repo)).at(-1) : null;
-    const lack = open.length ? `Nothing counts for ${open.map((r) => flat(r)).join(', ')}${old ? `: ${old.join('; ')}` : ', where nobody ran it'}` : given.length ? `Its proof does not count: ${lacks.at(-1).join('; ')}` : '';
+    const lack = !several.ok ? several.text.replace(/\.$/, '') : open.length ? `Nothing counts for ${open.map((r) => flat(r)).join(', ')}${old ? `: ${old.join('; ')}` : ', where nobody ran it'}` : given.length ? `Its proof does not count: ${lacks.at(-1).join('; ')}` : '';
     if (why) left.push({ name: `${name}${failing.length ? ' (it failed)' : ''}`, why });
     else unexplained.push(`- ${name} (${check}). ${lack || 'Nobody ran it'}`);
     if (failing.length) continue;
@@ -712,7 +718,7 @@ export function evidenceReport({ level = proofLevel(), rise = null, sources = nu
     block('Works, with its proof:', proven),
     block('Not proven:', [...notProven, ...above]),
   ].join('\n\n');
-  return { level: level.level, proven, notProven: [...notProven, ...told], unexplained, count, needs: told, left, text };
+  return { level: level.level, proven, notProven: [...notProven, ...told], unexplained, count, needs: told, left, challengers, text };
 }
 
 /** Where the level comes from, and what it had to take on trust. */

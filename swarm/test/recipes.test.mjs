@@ -6,7 +6,7 @@ import { parseAgents } from '../lib/agents.mjs';
 import { proofLevel, readProofPlan } from '../lib/evidence.mjs';
 import { checkPlanFile } from '../lib/gate.mjs';
 import { pipelineFailures } from '../lib/pipeline.mjs';
-import { answerLacks, challengeReasons, challengeReport, checkRecipe, findingsText, gatherFindings, judgeProblem, makerOf, pickModels, readFindings, readRecipe, recipeFailures, rivalClash, rivalsRefusal, rivalsReport, sameModel, sharedMaker, startRefusal, weighFindings } from '../lib/recipes.mjs';
+import { answerLacks, challengeReasons, challengeReport, checkRecipe, findingsText, gatherFindings, judgeProblem, makerOf, pickModels, readFindings, readRecipe, recipeFailures, rivalClash, rivalsRefusal, rivalsReport, sameModel, severalModels, sharedMaker, startRefusal, weighFindings } from '../lib/recipes.mjs';
 
 const AGENTS = `## Agents
 - size: medium
@@ -347,13 +347,12 @@ test('rivals: they build, so nobody who checks is one', () => {
   assert.match(failuresOf('- kind: build', '- others depend on: none', RIVALS.replace('red, blue', 'red, tester')).join(), /@tester.*cannot build/);
 });
 
-test('rivals: names may have an @, the choice cannot be left out, and the first Why and Cost count', () => {
+test('rivals: names may have an @, the choice cannot be left out, and a second Why or Cost is refused, not left out in silence', () => {
   const read = (line) => readRecipe(plan('- kind: build', '- others depend on: none', line));
   const at = read(RIVALS.replace('red, blue', '@red and @Blue').replace('Judge: judge', 'Judge: @judge')).rivals;
   assert.deepEqual([at.agents, at.judge], [['red', 'blue'], 'judge']);
   assert.match(read(RIVALS.replace('how posts are stored. ', '')).problems.join(), /lacks the choice/);
-  const twice = read(`${RIVALS}. Why: another. Cost: nothing`).rivals;
-  assert.deepEqual([twice.why, twice.cost], ['every quest reads the format', 'about three times one builder']);
+  for (const [key, more] of [['Why', 'another'], ['Cost', 'nothing']]) assert.match(read(`${RIVALS}. ${key}: ${more}`).problems.join(), new RegExp(`has ${key} twice`));
 });
 
 test('rivals: two or three, each with a line under Agents', () => {
@@ -449,7 +448,7 @@ const RED = { provider: 'claude', model: 'opus' };
 const BLUE = { provider: 'codex', model: 'default' };
 /** Posts as they are saved: what red and blue found, and the coordinator's answers, each in a post of its own. */
 const board = (red, blue, ...answers) => {
-  const posts = [{ seq: 3, findings: readFindings(red, { by: RED, posts: [] }) }, { seq: 5, findings: readFindings(blue, { by: BLUE, posts: [] }) }];
+  const posts = [{ seq: 3, from: 'red', findings: readFindings(red, { by: RED, posts: [] }) }, { seq: 5, from: 'blue', findings: readFindings(blue, { by: BLUE, posts: [] }) }];
   for (const a of answers) posts.push({ seq: posts.length + 5, findings: readFindings([a].flat(), { by: null, posts }) });
   return posts;
 };
@@ -473,7 +472,6 @@ test('findings: what cannot be read, or would not count, is refused at once', ()
   refused('x', by, /has to be a list/);
   refused(Array(41).fill({ what: 'x' }), by, /at most 40/);
   for (const f of [{}, null, { what: 'none' }]) refused([f], by, /finding 1 does not say what is wrong/);
-  assert.deepEqual(readFindings([{ what: 'x', security: 'maybe', shown: 'no' }], by).found, [{ what: 'x' }], 'only true is security, and "no" shows nothing');
   const posts = board([{ what: 'A', shown: '`x`' }], []);
   const as = { by: null, posts };
   refused([{ what: 'mine' }], as, /findings of others/);
@@ -485,15 +483,77 @@ test('findings: what cannot be read, or would not count, is refused at once', ()
   assert.equal(findingsText(posts[1].findings, 5), 'Findings: none');
 });
 
+test('findings: what does not fit the form is refused with the right form, never left out in silence', () => {
+  const by = { by: RED, posts: [] };
+  for (const security of ['true', 'maybe', 1, 'false']) refused([{ what: 'x', security }], by, /finding 1: security is true or false, not .*\{ what, security, shown \}/s);
+  assert.deepEqual(readFindings([{ what: 'x', security: false, shown: undefined }, { what: 'y', security: true }], by).found, [{ what: 'x' }, { what: 'y', security: true }]);
+  refused([{ what: 'x' }, { what: 'y', severity: 'high' }], by, /finding 2 has "severity", which nobody would read.*\{ what, security, shown \}/s);
+  refused([{ what: 'x', Security: true }], by, /"Security"/);
+  refused([{ what: 'x', same: ['3.1'], outcome: 'acted on' }], by, /"same", "outcome"/);
+  for (const shown of ['no', '', 'none', 3, ['npm test']]) refused([{ what: 'x', shown }], by, /finding 1: shown/);
+  refused([{ what: 'x'.repeat(301) }], by, /finding 1: what is over 300 characters/);
+  refused([{ what: 'x', shown: 'y'.repeat(301) }], by, /finding 1: shown is over 300/);
+  const posts = board([{ what: 'A' }, { what: 'B' }], []);
+  const as = { by: null, posts };
+  const good = { same: ['3.1'], outcome: 'acted on' };
+  refused([{ ...good, security: false }], as, /answer 1 has "security", which nobody would read.*\{ same, outcome, why, checked \}/s);
+  refused([{ ...good, reason: 'x' }], as, /"reason"/);
+  refused([{ ...good, same: [3.1] }], as, /numbers as text/);
+  refused([{ ...good, same: '3.1' }], as, /numbers as text/);
+  for (const key of ['why', 'checked']) for (const value of ['no', '', 7, 'y'.repeat(301)]) refused([{ ...good, [key]: value }], as, new RegExp(`answer 1: ${key}`));
+  refused([good, { same: ['3.2', '#3.1'], outcome: 'dismissed', why: 'old news' }], as, /#3\.1 is in two of your answers/);
+  const { lines } = weighFindings(gatherFindings([...posts, { seq: 9, findings: readFindings([{ ...good, why: 'fixed in abc1234' }], as) }]).findings);
+  assert.match(lines[0], /^- Acted on, found by 1 model: A\. Why: fixed in abc1234$/, 'what was said about it is in the report');
+});
+
+test('rivals line: a part or a name given twice is refused', () => {
+  const said = (line) => readRecipe(plan('- kind: build', '- others depend on: none', line)).problems.join();
+  assert.match(said('- rivals: x1. Agents: red, blue. Judge: a. Judge: b. Why: w1. Cost: c1'), /rivals line has Judge twice/);
+  assert.match(said('- rivals: x1. Agents: red, red, blue. Judge: a. Why: w1. Cost: c1'), /names @red twice/);
+});
+
 test('findings: the report waits only for those that block, and lists the others without an answer', () => {
   assert.equal(challengeReport([{ seq: 1 }]), null);
-  const { lines, blocking } = challengeReport(board([{ what: 'A name' }], [{ what: 'A key', security: true }]));
+  const team = [{ name: 'red', ...RED }, { name: 'blue', ...BLUE }];
+  const { lines, blocking } = challengeReport([{ seq: 1, kind: 'approved' }, ...board([{ what: 'A name' }], [{ what: 'A key', security: true }])], { code: team });
   assert.deepEqual(blocking, ['#5.1 "A key": it has to be acted on or dismissed']);
-  assert.match(lines[0], /^- 2 models looked for what is wrong: claude opus, codex default\.$/);
+  assert.equal(lines[0], '- The finished code: 2 models looked for what is wrong: claude opus, codex default.');
   assert.match(lines.join('\n'), /Not answered, found by 1 model: A name \(#3\.1\)/);
-  const alone = challengeReport([board([], [])[0]]).lines;
-  assert.match(alone[0], /Only claude opus/);
-  assert.equal(alone[1], '- They found nothing.');
+  assert.equal(challengeReport([board([], [])[0]], { code: [team[0]] }).lines.at(-1), '- They found nothing.');
+});
+
+test('challenge: it is one by several models only when two agents looked on two models', () => {
+  const at = (name, model, provider = 'claude') => ({ name, provider, model });
+  assert.deepEqual(severalModels([]), { ok: false, text: 'Nobody looked for what is wrong.' });
+  assert.deepEqual(severalModels([at('red', 'opus')]), { ok: false, text: 'Only claude opus looked for what is wrong, so this is no second opinion.' });
+  assert.equal(severalModels([at('red', 'opus'), at('blue', 'opus')]).ok, false, 'the same model twice');
+  assert.equal(severalModels([at('red', 'opus'), at('blue', 'default')]).ok, false, 'default may be that very model');
+  const one = severalModels([at('red', 'opus'), at('red', 'sonnet')]);
+  assert.equal(one.ok, false);
+  assert.match(one.text, /^Only @red looked for what is wrong, on claude opus and claude sonnet/, 'one agent that changed its model');
+  assert.equal(severalModels([at('red', 'opus'), { name: 'blue' }]).ok, false, 'a model nobody knows is no second one');
+  assert.deepEqual(severalModels([at('red', 'opus'), at('blue', 'default', 'codex')]), { ok: true, text: '2 models looked for what is wrong: claude opus, codex default.' });
+  assert.match(severalModels([at('red', 'opus'), at('blue', 'sonnet')]).text, /^2 models looked for what is wrong: claude opus and claude sonnet come from the same maker \(Claude\)/);
+  assert.match(severalModels([at('red', 'opus'), at('blue', 'sonnet'), at('green', 'default', 'codex')]).text, /^3 models looked for what is wrong: claude opus, claude sonnet, codex default\. claude opus and claude sonnet come from the same maker/, 'the third is named too');
+});
+
+test('challenge: the plan and the finished code each have their own line, and a plan that needed one and did not get it is told first', () => {
+  const plan = { proofLevel: 'Quick', recipePlan: { dependsOn: 'the format' } };
+  const approved = { seq: 4, kind: 'approved' };
+  const [red, blue] = board([], []);
+  const code = [{ name: 'red', ...RED }, { name: 'blue', ...BLUE }];
+  const one = challengeReport([red, approved, blue], { plan, code });
+  assert.match(one.lines[0], /^- The plan: Only claude opus looked/);
+  assert.match(one.lines[1], /^- The finished code: 2 models looked/);
+  assert.deepEqual(one.needs, ['- Not done: a challenge of the plan by several models, before you approved it. Only claude opus looked for what is wrong, so this is no second opinion. Why: no reason given']);
+  assert.match(challengeReport([red, approved], { plan, code, why: 'no quota left' }).needs[0], /Why: no quota left$/);
+  const both = challengeReport([red, { ...blue, seq: 3.5 }, approved], { plan, code });
+  assert.deepEqual(both.needs, []);
+  assert.match(both.lines[0], /^- The plan: 2 models looked/);
+  assert.match(challengeReport([red, approved, blue], { plan, code: [code[0]] }).lines[1], /^- The finished code: Only claude opus looked.*@blue \(codex default\) sent findings without a proof that counts\./);
+  assert.match(challengeReport([approved], { plan }).needs[0], /Nobody looked/);
+  for (const calm of [{ proofLevel: 'Quick', recipePlan: { dependsOn: null } }, { proofLevel: 'Strict', proofRise: { from: 'Quick' }, recipePlan: { dependsOn: null } }, { proofLevel: 'Strict' }]) assert.equal(challengeReport([approved], { plan: calm }), null, JSON.stringify(calm));
+  assert.equal(challengeReport([approved], { plan: { proofLevel: 'Strict', recipePlan: { dependsOn: null } } }).needs.length, 1);
 });
 
 // ---- Rivals in a running quest ----
@@ -515,13 +575,39 @@ test('rivals: everyone counts with the model they are on now, also a second one 
   assert.equal(rivalClash({}, {}, on('green', 'fable'), ok), null);
 });
 
-test('rivals: the report tells what really ran', () => {
+test('rivals: a name that the plan gives counts before "<name>-<more>", so build and build-2 are two of them', () => {
+  const named = (rivals, ...lines) => ({ recipePlan: readRecipe(plan(...BUG, '- fails: `x`', `- rivals: the format. Agents: ${rivals}. Judge: umpire. Why: all read it. Cost: twice`)), agents: parseAgents(`## Agents\n- size: medium\n${lines.map((l) => `- ${l}, because x\n`).join('')}`).agents });
+  const two = named('build, build-2', 'build (builder): claude opus high', 'build-2 (builder): claude sonnet high', 'umpire (judge): claude haiku high');
+  const both = { build: on('build', 'opus'), 'build-2': on('build-2', 'sonnet') };
+  const ok = { approved: true };
+  for (const model of ['opus', 'sonnet']) assert.match(rivalClash(two, both, on('umpire', model), ok), new RegExp(`claude ${model}`), model);
+  assert.equal(rivalClash(two, both, on('umpire', 'haiku'), ok), null);
+  assert.match(rivalClash(two, { ...both, 'build-2-b': on('build-2-b', 'fable') }, on('umpire', 'fable'), ok), /claude fable/, 'a second one like build-2');
+  assert.match(rivalsReport(two, both).lines[0], /@build \(claude opus\) and @build-2 \(claude sonnet\) each made/);
+  const other = named('build, blue', 'build (builder): claude opus high', 'blue (builder): claude sonnet high', 'build-2 (tester): claude haiku high', 'umpire (judge): codex default high');
+  assert.equal(rivalClash(other, {}, on('build-2', 'sonnet'), ok), null, 'the plan has it for something else');
+  assert.equal(rivalClash(other, { 'build-2': on('build-2', 'haiku') }, on('umpire', 'haiku'), ok), null);
+});
+
+test('rivals: whoever made a version counts for the judge, also one that has ended or was followed by another', () => {
+  const ok = { approved: true };
+  const ended = { ...on('red', 'opus'), status: 'killed' };
+  assert.match(rivalClash({ ...RIVAL_PLAN, agents: { ...RIVAL_PLAN.agents, red: { ...RIVAL_PLAN.agents.red, model: 'fable' } } }, { red: ended }, on('judge', 'opus'), ok), /@red.*claude opus/);
+  assert.match(rivalClash(RIVAL_PLAN, { red: ended, 'red-2': on('red-2', 'haiku') }, on('judge', 'opus'), ok), /@judge and @red are both on claude opus/);
+  assert.equal(rivalClash(RIVAL_PLAN, { red: on('red', 'haiku') }, on('red', 'opus'), ok), null, 'an agent that switches leaves its old model');
+});
+
+test('rivals: the report tells what really ran, and what the person approved and did not get stands apart', () => {
   assert.equal(rivalsReport({}, {}), null);
   const both = { red: on('red', 'opus'), blue: on('blue', 'sonnet') };
-  assert.match(rivalsReport(RIVAL_PLAN, both)[0], /@red \(claude opus\) and @blue \(claude sonnet\) each made.*"how posts are stored"\. No judge looked at them\. claude opus and claude sonnet come from the same maker/);
-  assert.match(rivalsReport(RIVAL_PLAN, { ...both, judge: on('judge', null, 'codex') })[0], /@judge \(codex default\) judged them/);
-  assert.match(rivalsReport(RIVAL_PLAN, { red: both.red })[0], /only @red \(claude opus\) made a version/);
-  assert.match(rivalsReport(RIVAL_PLAN, {})[0], /none of them/);
+  const all = rivalsReport(RIVAL_PLAN, { ...both, judge: on('judge', null, 'codex') });
+  assert.match(all.lines[0], /@red \(claude opus\) and @blue \(claude sonnet\) each made.*"how posts are stored"\. @judge \(codex default\) judged them\. claude opus and claude sonnet come from the same maker/);
+  assert.deepEqual(all.needs, []);
+  const alone = rivalsReport(RIVAL_PLAN, both);
+  assert.match(alone.lines[0], /each made/);
+  assert.match(alone.needs.join(), /^- You approved rivals for "how posts are stored", but no judge looked at the versions\./);
+  assert.deepEqual(rivalsReport(RIVAL_PLAN, { red: both.red }), { lines: [], needs: ['- You approved rivals for "how posts are stored" (red, blue), but only @red (claude opus) made a version.'] });
+  assert.match(rivalsReport(RIVAL_PLAN, {}).needs[0], /none of them made a version/);
 });
 
 // ---- The page the coordinator reads ----
@@ -551,14 +637,15 @@ test('skill pages: every rule of the quest is still on one of them, however shor
     'never guess a number', 'one to three researchers', 'at most three questions', 'show a sketch', 'without: \\["name"\\]', 'Whether the point is any good', 'both sides and your choice', 'not from one report',
     'only the person approves', 'needs a new `swarm_propose`', 'choice that is the person\'s goes under Open decisions', '`warnings` goes under Open decisions', 'wait for the person on nothing', '#<number> yes', 'proven three times', 'can go up, never down', 'No formal model', 'provider or model',
     'at most two fix rounds|At most two fix rounds', 'Never loosen or delete a test', 'built and tested none of it', 'uses the result as the person would', 'never the builders\' reports', 'not told it is a test', 'No `git push`, no pull request, no merge into main',
-    '12 at work', 'Only the person resumes', 'when the quota returns', 'one at a time', 'Rerun the most important commands', 'only about what a saved proof shows', 'what the person corrected', 'approval stays',
+    '12 at work', 'Only the person resumes', 'when the quota returns', 'one at a time', 'Rerun the most important commands', 'only about what a saved proof shows', 'what the person corrected', 'approval stays', 'Then stop\\. The person reviews', 'back to `archive`', 'Is the work Strict[^]*\\[evidence\\.md\\]\\(evidence\\.md\\)[^]*### 4', '### 3[^]*\\[side-quests\\.md\\]\\(side-quests\\.md\\)[^]*### 4',
     'Only after the person completes the quest', 'record\\.dir', 'withoutRecord', 'repository the step\'s files lie in', 'commit of each', 'point no judge answered', 'reads each of them first', '`none` for a model without effort levels', 'without `stage` is at the Forge', 'more than 5 building steps, or too much for one agent', 'More than 5 building steps need', 'Rivals run only']) assert.match(skill, new RegExp(rule), rule);
   // The plan's rules about recipes and rival models.
   const recipes = page('recipes');
   for (const rule of ['make it fail first', 'prove it wrong', 'not reproduced', 'commits the test that fails before', 'The same steps again', 'two or more researchers the Council meets', '## Sources', '## Recommendation', 'nobody changes a file',
     'its own plan and approval|a plan and a yes', 'different models get the same task', 'on the plan, after the Council and before', 'on the finished code', 'saved data, sign-in, payments and privacy', 'A small job skips it unless', 'several models found comes first',
     'only when someone can show it failing', 'security problem is always checked', 'acted on, or dismissed|"acted on"', 'hard to undo', 'judge made none of the versions', 'on a model that none of the rivals has', 'several times as much', 'good ideas from the others',
-    'Different makers first', 'as far as quota lasts', 'different models of that maker', 'the report says so', 'read in each of them']) assert.match(recipes, new RegExp(rule), rule);
+    'Different makers first', 'as far as quota lasts', 'different models of that maker', 'the report says so', 'read in each of them', 'two agents on two models', 'Any other key is refused', 'the step it is about', 'under "Needs you"']) assert.match(recipes, new RegExp(rule), rule);
+  assert.match(page('side-quests'), /Only you start challengers and answer findings/);
   // What steps 6 and 7 say about proof, when the work is in more than one repository too.
   const evidence = page('evidence');
   for (const rule of ['stays up', 'Other repositories', 'changed no files', 'cover each repository', '<commit>, <commit> whole quest', '`check: "eval"`', 'decision you made', 'also runs below Strict', '`output: ""`', 'look at a window', 'opens with them', 'how many of the level', 'only reads tests nothing', 'everything runs again on the final commit']) assert.match(evidence, new RegExp(rule), rule);

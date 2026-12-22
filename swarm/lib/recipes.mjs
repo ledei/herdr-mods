@@ -1,7 +1,7 @@
 // The recipes a quest can follow: build, bug or question, and on top of the first two a challenge by several models and
 // rivals. Pure: the plan, the agents, the quota and the model list belong to the caller. A quest that names no recipe
 // gets nothing from here. What only a coordinator can judge is in skill/quest/recipes.md.
-import { isChecker, parseAgents } from './agents.mjs';
+import { isChecker, parseAgents, plannedName } from './agents.mjs';
 import { LEVELS, bare, flat, list } from './evidence.mjs';
 import { FENCE, beforeApproval, section } from './gate.mjs';
 
@@ -31,9 +31,15 @@ const NOTHING = { kind: null, dependsOn: null, fails: null, notReproduced: null,
 function readRivals(value) {
   const [choice, ...rest] = value.split(/\b(agents|judge|why|cost)\s*:/i);
   const part = {};
-  for (let i = 0; i < rest.length; i += 2) part[rest[i].toLowerCase()] ??= bare(rest[i + 1]).replace(/[.;,]$/, '');
+  for (let i = 0; i < rest.length; i += 2) {
+    const key = rest[i].toLowerCase();
+    if (Object.hasOwn(part, key)) return { problem: `the rivals line has ${key[0].toUpperCase()}${key.slice(1)} twice: keep one` };
+    part[key] = bare(rest[i + 1]).replace(/[.;,]$/, '');
+  }
   const name = (x = '') => bare(x).replace(/^@/, '').toLowerCase();
-  const agents = [...new Set(String(part.agents ?? '').split(/,|\band\b/i).map(name).filter(Boolean))];
+  const agents = String(part.agents ?? '').split(/,|\band\b/i).map(name).filter(Boolean);
+  const twice = agents.find((n, i) => agents.indexOf(n) < i);
+  if (twice) return { problem: `the rivals line names @${twice} twice: rivals are two or three different agents` };
   const rivals = { choice: bare(choice).replace(/[.;,]$/, ''), agents, judge: name(part.judge), why: part.why, cost: part.cost };
   const missing = [!says(rivals.choice) && 'the choice', !agents.length && 'Agents', !rivals.judge && 'Judge', !says(rivals.why) && 'Why', !says(rivals.cost) && 'Cost'].filter(Boolean);
   if (missing.length) return { problem: `the rivals line lacks ${missing.join(', ')}: write ${RIVALS}` };
@@ -213,7 +219,7 @@ export function weighFindings(findings) {
     open,
     problems: open.map((f) => `${f.ids ? `${numbers(f.ids)} ` : ''}"${line(f.what)}": ${f.lacks}`),
     left: open.map((f) => `- Not answered, found by ${foundBy(f)}: ${line(f.what)}${f.ids ? ` (${numbers(f.ids)})` : ''}`),
-    lines: read.filter((f) => !f.lacks).map((f) => `- ${f.outcome === 'dismissed' ? 'Dismissed' : 'Acted on'}, found by ${foundBy(f)}: ${line(f.what)}${f.outcome === 'dismissed' ? `. Why: ${line(f.why)}` : ''}${f.checked ? `. Checked: ${f.checked}` : ''}`),
+    lines: read.filter((f) => !f.lacks).map((f) => `- ${f.outcome === 'dismissed' ? 'Dismissed' : 'Acted on'}, found by ${foundBy(f)}: ${line(f.what)}${f.why ? `. Why: ${line(f.why)}` : ''}${f.checked ? `. Checked: ${f.checked}` : ''}`),
   };
 }
 
@@ -222,7 +228,7 @@ const MAX_FINDINGS = 40;
 /**
  * What the posts say about a challenge: { findings, by }. A post of a challenger has `findings: { by, found }`, and each
  * of those is numbered "<post>.<place>"; one of the coordinator has `findings: { answers }`, and `same` in an answer are
- * the numbers it is about. The last answer to a number counts. `findings` is for weighFindings, `by` are the models that looked.
+ * the numbers it is about. The last answer to a number counts. `findings` is for weighFindings, `by` are those who looked: { name, provider, model, seq }.
  */
 export function gatherFindings(posts) {
   const having = posts.filter((p) => p.findings);
@@ -232,28 +238,52 @@ export function gatherFindings(posts) {
     const { outcome, why, checked } = answerTo.get(same[0].id) ?? {};
     return { ids: same.map((f) => f.id), what: same[0].what, by: same.map((f) => f.by), security: same.some((f) => f.security), shown: same.find((f) => f.shown)?.shown, outcome, why, checked };
   });
-  return { findings, by: having.map((p) => p.findings.by).filter(Boolean) };
+  return { findings, by: having.filter((p) => p.findings.by).map((p) => ({ name: p.from, ...p.findings.by, seq: p.seq })) };
 }
 
-/** The `findings` of a post as they are saved. `by` is the model of the challenger who sends them, null for the coordinator, who answers those in `posts`. Throws on what cannot be read or does not count. */
+const FINDING = { keys: ['what', 'security', 'shown'], form: 'Give each as { what, security, shown }: what is wrong and where, security: true for a security problem, and in shown the command or steps that make it fail. Leave out what does not apply' };
+const ANSWER = { keys: ['same', 'outcome', 'why', 'checked'], form: 'You answer the findings of others, each as { same, outcome, why, checked }: same: ["12.1", "14.2"] has the numbers of those that say the same thing, outcome is "acted on" or "dismissed", why says why, and checked what you ran or read. Leave out what does not apply' };
+const MAX_CHARS = 300;
+
+/** The `findings` of a post as they are saved. `by` is the model of the challenger who sends them, null for the coordinator, who answers those in `posts`. Throws on what cannot be read or does not count: nothing is left out in silence. */
 export function readFindings(given, { by, posts }) {
+  const { keys, form } = by ? FINDING : ANSWER;
   const refuse = (why) => new Error(`Not posted: ${why}.`);
   if (!Array.isArray(given)) throw refuse('findings has to be a list');
   if (given.length > MAX_FINDINGS) throw refuse(`findings has ${given.length} entries, at most ${MAX_FINDINGS}: put the ones that matter in this post`);
+  const entries = given.map((x) => (x && typeof x === 'object' && !Array.isArray(x) ? x : {}));
+  const said = entries.map((x, i) => {
+    const which = `${by ? 'finding' : 'answer'} ${i + 1}`;
+    const odd = Object.keys(x).filter((key) => !keys.includes(key));
+    if (odd.length) throw refuse(`${which} has ${odd.slice(0, 5).map((key) => `"${line(key)}"`).join(', ')}, which nobody would read. ${form}`);
+    /** The text of a field, undefined when it is not there. */
+    return (key) => {
+      if (x[key] == null) return undefined;
+      const text = typeof x[key] === 'string' ? flat(x[key], Infinity) : '';
+      if (!says(text)) throw refuse(`${which}: ${key} says nothing. ${form}`);
+      if (text.length > MAX_CHARS) throw refuse(`${which}: ${key} is over ${MAX_CHARS} characters. Say it shorter, and put the rest in the text of the post`);
+      return text;
+    };
+  });
+  const only = (fields) => Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined));
   if (by) {
-    return { by, found: given.map((f, i) => {
-      if (!says(line(f?.what))) throw refuse(`finding ${i + 1} does not say what is wrong: give it as what`);
-      return { what: line(f.what), ...(f.security === true ? { security: true } : {}), ...(says(line(f.shown)) ? { shown: line(f.shown) } : {}) };
+    return { by, found: entries.map(({ what, security }, i) => {
+      if (what == null || !says(line(what))) throw refuse(`finding ${i + 1} does not say what is wrong. ${form}`);
+      if (security != null && typeof security !== 'boolean') throw refuse(`finding ${i + 1}: security is true or false, not ${line(JSON.stringify(security))}. ${form}`);
+      return only({ what: said[i]('what'), security: security || undefined, shown: said[i]('shown') });
     }) };
   }
   const known = gatherFindings(posts).findings.flatMap((f) => f.ids);
-  const answers = given.map((a) => {
-    const same = [...new Set(list(a?.same).map((id) => String(id).replace(/^#/, '').trim()))];
-    if (!same.length) throw refuse('you answer the findings of others: give same (the numbers of those that say the same thing), outcome ("acted on" or "dismissed") and why');
+  const answers = entries.map(({ same: ids, outcome }, i) => {
+    if (!Array.isArray(ids) || !ids.length || ids.some((id) => typeof id !== 'string')) throw refuse(`answer ${i + 1}: same has to be a list with the numbers as text. ${form}`);
+    const same = [...new Set(ids.map((id) => id.trim().replace(/^#/, '')))];
     const odd = same.find((id) => !known.includes(id));
     if (odd !== undefined) throw refuse(`there is no finding #${line(odd)}. There ${known.length ? `are ${numbers(known)}` : 'are none yet'}`);
-    return { same, outcome: a.outcome, ...(a.why ? { why: line(a.why) } : {}), ...(a.checked ? { checked: line(a.checked) } : {}) };
+    return { same, outcome, ...only({ why: said[i]('why'), checked: said[i]('checked') }) };
   });
+  const all = answers.flatMap((a) => a.same);
+  const twice = all.find((id, i) => all.indexOf(id) < i);
+  if (twice) throw refuse(`#${twice} is in two of your answers: give each number one`);
   const now = gatherFindings([...posts, { findings: { answers } }]).findings.filter((f) => answers.some((a) => a.same.includes(f.ids[0])));
   const { problems } = weighFindings(now);
   if (problems.length) throw refuse(problems.join('; '));
@@ -265,15 +295,49 @@ export const findingsText = ({ found, answers }, seq) => (found
   ? `Findings:${found.length ? '' : ' none'}${found.map((f, i) => `\n- #${seq}.${i + 1}${f.security ? ' (security)' : ''}: ${f.what}${f.shown ? `. Shown: ${f.shown}` : ''}`).join('')}`
   : `Findings:${answers.map((a) => `\n- ${numbers(a.same)}: ${a.outcome}${a.why ? `. Why: ${a.why}` : ''}${a.checked ? `. Checked: ${a.checked}` : ''}`).join('')}`);
 
-/** The report's lines about the challenge, null when nobody looked: { lines, blocking }. `blocking` are the problems the report waits for. */
-export function challengeReport(posts) {
+/**
+ * Whether these agents ({ name, provider, model }, as they ran) are a challenge by several models: { ok, text }. That takes
+ * two agents on two models. One that nobody knows the model of is no second one.
+ */
+export function severalModels(team) {
+  const known = team.filter((m) => m?.provider && m.model);
+  const models = differentModels(known);
+  if (!models.length) return { ok: false, text: 'Nobody looked for what is wrong.' };
+  if (models.length === 1) return { ok: false, text: `Only ${shown(models[0])} looked for what is wrong, so this is no second opinion.` };
+  if (!known.some((a) => known.some((b) => b.name !== a.name && !sameModel(a, b)))) return { ok: false, text: `Only @${known[0].name} looked for what is wrong, on ${models.map(shown).join(' and ')}, so this is no second opinion.` };
+  const all = new Set(models.map(makerOf)).size > 1 ? `${models.map(shown).join(', ')}.` : '';
+  return { ok: true, text: `${models.length} models looked for what is wrong: ${[all, sharedMaker(models)].filter(Boolean).join(' ')}` };
+}
+
+const approvedAt = (posts) => posts.find((p) => p.kind === 'approved')?.seq ?? Infinity;
+/** Who looked at the plan so far, from the findings sent before the approval. */
+export const planChallenge = (posts) => severalModels(gatherFindings(posts).by.filter((m) => m.seq < approvedAt(posts)));
+
+/**
+ * The report's part about the challenge, null when nobody looked and nobody had to: { lines, needs, blocking }.
+ * - `plan` is the saved one: it says whether the plan itself had to be challenged before the approval.
+ * - `code` are the agents whose proof on the finished code counts, as evidenceReport found them; `why` is the reason given for leaving the challenge out.
+ * `needs` are for the top of the report, `blocking` the problems it waits for.
+ */
+export function challengeReport(posts, { plan = {}, code = [], why = '' } = {}) {
   const { findings, by } = gatherFindings(posts);
-  if (!by.length) return null;
+  const onPlan = planChallenge(posts);
+  const asked = plan.recipePlan && (plan.recipePlan.dependsOn || ['Strict', 'Formal'].includes(plan.proofRise?.from ?? plan.proofLevel));
+  const needs = asked && !onPlan.ok ? [`- Not done: a challenge of the plan by several models, before you approved it. ${onPlan.text} Why: ${why || 'no reason given'}`] : [];
+  if (!by.length && !code.length) return needs.length ? { lines: [], needs, blocking: [] } : null;
   const { open, lines, left } = weighFindings(findings);
-  const models = differentModels(by);
-  const who = models.length === 1 ? `Only ${shown(models[0])} looked for what is wrong, so this is no second opinion.`
-    : `${models.length} models looked for what is wrong: ${sharedMaker(models) || `${models.map(shown).join(', ')}.`}`;
-  return { lines: [`- ${who}`, ...(findings.length ? [...lines, ...left] : ['- They found nothing.'])], blocking: weighFindings(open.filter((f) => f.blocks)).problems };
+  const early = by.filter((m) => m.seq < approvedAt(posts));
+  const rest = by.filter((m) => m.seq > approvedAt(posts) && !code.some((c) => c.name === m.name));
+  const unproven = [...new Set(rest.map((m) => `@${m.name} (${shown(m)})`))];
+  return {
+    lines: [
+      ...(early.length ? [`- The plan: ${onPlan.text}`] : []),
+      ...(code.length || rest.length ? [`- The finished code: ${severalModels(code).text}${unproven.length ? ` ${unproven.join(', ')} sent findings without a proof that counts.` : ''}`] : []),
+      ...(findings.length ? [...lines, ...left] : by.length ? ['- They found nothing.'] : []),
+    ],
+    needs,
+    blocking: weighFindings(open.filter((f) => f.blocks)).problems,
+  };
 }
 
 // ---- Rivals ----
@@ -302,17 +366,25 @@ export function rivalsRefusal(recipe, { approved = false, agents = {} } = {}) {
   return rivalProblems(recipe.rivals, agents)[0] ?? null;
 }
 
-/** The part of the rivals' plan this agent has, by its own name or as "<name>-<more>"; undefined when it has none. */
-const partOf = (rivals, name) => [...rivals.agents, rivals.judge].find((n) => name === n || name.startsWith(`${n}-`));
+/** The part of the rivals' plan this agent has, by its own name or as "<name>-<more>" of a name the plan gives; undefined when it has none. */
+function partOf({ recipePlan: { rivals }, agents }, name) {
+  const parts = [...rivals.agents, rivals.judge];
+  const planned = plannedName({ agents: { ...Object.fromEntries(parts.map((n) => [n, null])), ...agents } }, name);
+  return parts.includes(planned) ? planned : undefined;
+}
 
-/** Everyone who has a part, with the model it is on now: the newest agent of each, else the plan's line. */
-function playing({ recipePlan: { rivals }, agents }, members, now = {}) {
+/** Everyone who has a part, with the model it is on now: the newest agent of each, else the plan's line. `made` are all agents that ran as a rival, also those that ended. */
+function playing(plan, members, now = {}) {
+  const { recipePlan: { rivals }, agents } = plan;
   const on = {};
-  for (const m of [...Object.values(members ?? {}), now]) {
-    const part = m.name && partOf(rivals, m.name);
-    if (part) on[part] = { provider: m.provider, model: m.model ?? 'default' };
+  const made = [];
+  for (const m of [...Object.values(members ?? {}).filter((x) => x.name !== now.name), now]) {
+    const part = m.name && partOf(plan, m.name);
+    if (!part) continue;
+    on[part] = { provider: m.provider, model: m.model ?? 'default' };
+    if (part !== rivals.judge) made.push({ name: m.name, ...on[part] });
   }
-  return { on, agents: Object.fromEntries([...rivals.agents, rivals.judge].map((n) => [n, { ...agents?.[n], ...on[n] }])) };
+  return { on, made, agents: Object.fromEntries([...rivals.agents, rivals.judge].map((n) => [n, { ...agents?.[n], ...on[n] }])) };
 }
 
 /** Why this agent ({ name, role, provider, model }) may not run so in this quest because of its rivals, or null. */
@@ -320,19 +392,25 @@ export function rivalClash(plan, members, now, { approved }) {
   const rivals = plan.recipePlan?.rivals;
   const calledRival = /^rival\b/i.test(now.role ?? '');
   if (!rivals) return calledRival && plan.recipe ? rivalsRefusal(null) : null; // without a recipe the word means nothing
-  if (!partOf(rivals, now.name)) return calledRival ? `the approved plan names ${rivals.agents.join(', ')} as the rivals, and nobody else` : null;
-  return rivalsRefusal(plan.recipePlan, { approved, agents: playing(plan, members, now).agents });
+  if (!partOf(plan, now.name)) return calledRival ? `the approved plan names ${rivals.agents.join(', ')} as the rivals, and nobody else` : null;
+  const { made, agents } = playing(plan, members, now);
+  return rivalsRefusal(plan.recipePlan, { approved, agents }) ?? judgeProblem({ name: rivals.judge, ...agents[rivals.judge] }, made);
 }
 
-/** The report's lines about the rivals, from the agents that really ran; null when the plan names none. */
+/** What the report says about the rivals, from the agents that really ran: { lines, needs }, null when the plan names none. `needs` is what the person approved and did not get. */
 export function rivalsReport(plan, members) {
   const rivals = plan.recipePlan?.rivals;
   if (!rivals) return null;
   const { on } = playing(plan, members);
   const made = rivals.agents.filter((n) => on[n]);
   const who = (n) => `@${n} (${shown(on[n])})`;
-  if (made.length < 2) return [`- The plan names rivals for "${line(rivals.choice)}", and ${made.length ? `only ${who(made[0])} made a version` : 'none of them made a version'}.`];
-  return [`- ${made.map(who).join(' and ')} each made their own version of "${line(rivals.choice)}". ${on[rivals.judge] ? `${who(rivals.judge)} judged them.` : 'No judge looked at them.'} ${sharedMaker(Object.values(on))}`.trim()];
+  const approved = `- You approved rivals for "${line(rivals.choice)}"`;
+  if (made.length < 2) return { lines: [], needs: [`${approved} (${rivals.agents.join(', ')}), but ${made.length ? `only ${who(made[0])}` : 'none of them'} made a version.`] };
+  const judged = on[rivals.judge] ? ` ${who(rivals.judge)} judged them.` : '';
+  return {
+    lines: [`- ${made.map(who).join(' and ')} each made their own version of "${line(rivals.choice)}".${judged} ${sharedMaker(Object.values(on))}`.trim()],
+    needs: judged ? [] : [`${approved}, but no judge looked at the versions.`],
+  };
 }
 
 // ---- Which models ----
