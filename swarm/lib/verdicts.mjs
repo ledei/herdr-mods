@@ -6,14 +6,20 @@ import { normPath } from './gate.mjs';
 /** How a tester answers, in the words agents read. parseVerdict checks it. */
 export const VERDICT_RULE = 'start the post with "VERIFIED <commit> step <number>", "NOT VERIFIED <commit> step <number>" or "INCONCLUSIVE <commit> step <number>", one post for each step (leave the commit out when the folder has no git). INCONCLUSIVE is for what you could not test: it is not a pass. For the finish line of everything together write "whole quest" instead of the step';
 
-/** { result, commit, step } from the first line of a post, each null when it is not there; null when it is no test result. */
+/** Every step a line names, "whole" for the whole quest: "step 1 and 2", "steps 1, 2", "steps 1-3". */
+function stepsIn(line) {
+  const lists = [...line.matchAll(/\bstep +(\d{1,3}(?: *(?:and|&|\+|\/) *\d{1,3})*)\b/gi), ...line.matchAll(/\bsteps +(\d{1,3}(?: *(?:and|to|&|\+|\/|,|-|\u2013) *\d{1,3})*)\b/gi)];
+  return [...new Set([...lists.flatMap((m) => m[1].match(/\d+/g)), ...(/\bwhole quest\b/i.test(line) ? ['whole'] : [])])];
+}
+
+/** { result, commit, step, steps } from the first line of a post, each null when it is not there (`steps`: every one it names); null when it is no test result. */
 export function parseVerdict(text) {
   const line = String(text ?? '').trimStart().split('\n', 1)[0].slice(0, 400).replace(/^(?:[\s*_`>#]|@[a-z0-9-]+[:,]?)+/i, '');
   const result = /^(NOT VERIFIED|VERIFIED|INCONCLUSIVE)\b/i.exec(line)?.[1].toUpperCase();
   if (!result) return null;
   const commit = line.match(/\b[0-9a-f]{7,40}\b/gi)?.find((hash) => /\d/.test(hash))?.toLowerCase() ?? null;
-  const step = /\bsteps? +(\d{1,3})\b/i.exec(line)?.[1] ?? (/\bwhole quest\b/i.test(line) ? 'whole' : null);
-  return { result, commit, step };
+  const steps = stepsIn(line);
+  return { result, commit, step: steps[0] ?? null, steps };
 }
 
 /**
@@ -30,6 +36,7 @@ export function takeVerdict(member, { text, kind }, { commit, steps, ownStep = n
   if (!claims && !(tester && told && kind === 'done')) return {};
   const refuse = (why) => new Error(`Not posted: ${why}. To give a test result, ${VERDICT_RULE}.`);
   if (!said) throw refuse('a tester ends with a test result');
+  if (said.steps.length > 1) throw refuse(`its first line names ${said.steps.map((s) => (s === 'whole' ? 'the whole quest' : `step ${s}`)).join(' and ')}, and a result is for one. Send one post for each`);
   if (!said.commit && commit?.git !== false) throw refuse('it does not name the commit you tested');
   const step = said.step ?? ownStep;
   if (!step) throw refuse('it does not name the step');
