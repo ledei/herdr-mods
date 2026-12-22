@@ -112,8 +112,10 @@ export function normalizeStatus(member) {
   if (member.status === "killed") return "killed";
   if (member.rateLimit) return "rate_limited";
   const live = member.live?.status || member.status || "waiting";
-  if (live === "working" || live === "starting") return "working";
-  if (live === "blocked" || live === "error") return "blocked";
+  // A chat somebody closed does nothing, whatever the member file still says. (One that closed by itself, "exited", died at it.)
+  const closed = isClosed(member) && member.live.reason !== "exited";
+  if (!closed && (live === "working" || live === "starting")) return "working";
+  if (!closed && (live === "blocked" || live === "error")) return "blocked";
   if (live === "done" || live === "completed") return "done";
   if (member.live && member.live.state && member.live.state !== "live") return "stopped";
   return "waiting";
@@ -162,26 +164,37 @@ function saysDone(p, name) {
 }
 
 const isTester = (m) => /^(verifier|tester|reviewer|judge)\b/i.test(String(m?.role || "").trim());
-/** A test result, { result, step }: `verdict` on the post (lib/verdicts.mjs), else how the text opens, as older posts have only that; null for none. */
+/**
+ * A test result, { result, step }: `verdict` on the post (lib/verdicts.mjs), else what the first line says, as older posts
+ * have only that; null for none. A pass opens the line, in capitals (a commit or "step 8" may come first); a report may
+ * say "NOT VERIFIED" further on.
+ */
 function resultOf(p) {
   if (p.verdict?.result) return p.verdict;
   const line = String(p.text || "").trimStart().split("\n", 1)[0].slice(0, 400);
-  const result = /^(?:[\s*_`>#]|@[a-z0-9-]+[:,]?)*(NOT VERIFIED|VERIFIED|INCONCLUSIVE)\b/i.exec(line)?.[1].toUpperCase();
+  const opens = /^(?:[\s*_`>#]|@[a-z0-9-]+[:,]?|(?:[0-9a-f]{7,40}|step +\d{1,3})\b[:,]?)*(NOT VERIFIED|VERIFIED|INCONCLUSIVE)\b/i.exec(line)?.[1];
+  const result = opens === "VERIFIED" || /^[ni]/i.test(opens ?? "") ? opens.toUpperCase()
+    : p.kind === "review" || p.kind === "done" ? /\b(NOT VERIFIED|INCONCLUSIVE)\b/.exec(line)?.[1] : null;
   return result ? { result, step: /\bsteps? +(\d{1,3})\b/i.exec(line)?.[1] ?? (/\bwhole quest\b/i.test(line) ? "whole" : null) } : null;
 }
 /**
- * A tester whose last word on some step was no pass: whatever else they posted, their step is not finished. A review
- * without a result is a pass; one that names no step speaks for all they tested, until they name one.
+ * A tester whose last word on some step was no pass: whatever else they posted, their step is not finished. Only a pass
+ * answers a "no", and from somebody whose results are saved (`verdict`) only a saved one. A pass that names no step speaks
+ * for all they tested.
  */
 function notPassed(posts, name, m) {
   const last = new Map();
+  let saves = false;
   if (isTester(m)) for (const p of posts) {
-    const said = p?.from === name && (resultOf(p) ?? (p.kind === "review" ? { result: "VERIFIED" } : null));
+    const said = p?.from === name ? resultOf(p) : null;
     if (!said) continue;
-    if (said.step) last.delete(""); else last.clear();
-    last.set(said.step ?? "", said.result);
+    const pass = said.result === "VERIFIED", saved = Boolean(p.verdict?.result);
+    saves ||= saved;
+    if (pass && saves && !saved) continue;
+    if (said.step) last.delete(""); else if (pass) last.clear();
+    last.set(said.step ?? "", pass);
   }
-  return [...last.values()].some((result) => result !== "VERIFIED");
+  return [...last.values()].includes(false);
 }
 
 /** A worker whose latest post is kind "done" and who is idle again has finished: the Hearth, not the desk. */
@@ -419,6 +432,7 @@ export function deriveProgress(selected, workerNodes = []) {
         else if (reviewedAndIdle(member, ownerName)) { status = "done"; via = "review"; }
       }
       if (status !== "done" && cantGoOn(ownerName)) status = "blocked";
+      else if (status === "working" && isClosed(members[ownerName])) status = "pending"; // the plan says so, but its chat is closed
       return {
         id: t.id || `step-${i}`,
         title: t.title || t.name || t.goal || `Step ${i + 1}`,

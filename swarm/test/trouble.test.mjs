@@ -133,7 +133,23 @@ test("a tester's result that is no pass never finishes a step; a clean review st
   // The last word on each step counts.
   assert.equal(step([said("NOT VERIFIED"), said("VERIFIED")]), "done", "fixed and tested again");
   assert.equal(step([said("VERIFIED"), said("NOT VERIFIED")]), "open", "it broke later");
-  assert.equal(step([{ text: "NOT VERIFIED: two findings" }, { text: "Both are fixed, ok-to-merge" }], "reviewer"), "done");
+  // Only a real pass answers a "no": saved with the post, or, where nothing was saved, a post that opens with VERIFIED.
+  const old = { text: "NOT VERIFIED: two findings" };
+  for (const no of [said("NOT VERIFIED", "2"), said("INCONCLUSIVE", "2"), old]) {
+    for (const p of [{ text: "The repro for finding 2 is in logs/check.log" }, { text: "Still NOT VERIFIED step 2" }, { text: "Second look: the crash is still there" }, { kind: "message", text: "@coordinator Verified the repro: it still fails" }, { text: "Both are fixed, ok-to-merge" }]) {
+      assert.equal(step([no, p]), "open", `${JSON.stringify(no)}, then ${JSON.stringify(p)}`);
+      assert.equal(step([no, p, said("VERIFIED", "2")]), "done", `and a real pass: ${JSON.stringify(p)}`);
+    }
+  }
+  for (const text of ["c440c75c: VERIFIED for this diff", "@coordinator @av1-decoder STEP 8 VERIFIED up to 6a344a68"]) assert.equal(step([old, { text }]), "done", `older posts have no saved result: ${text}`);
+  assert.equal(step([said("NOT VERIFIED", "2"), { text: "VERIFIED step 2" }]), "open", "one that saved a no saves its pass too");
+  assert.equal(step([said("NOT VERIFIED", "2"), { text: "Still NOT VERIFIED step 2" }, { text: "VERIFIED step 2" }]), "open", "also after a no that was not saved");
+  assert.equal(step([said("NOT VERIFIED", "2"), { text: "Still NOT VERIFIED" }, said("VERIFIED", "3")]), "open", "a no without a step hides no other");
+  // Real older posts say it further on in the line. One that opens with VERIFIED may name an earlier no.
+  for (const text of ["@coordinator @rules STEP 1 check, commit 6d21c26: NOT VERIFIED. One must-fix.", "@coordinator Checked 5b0ef96 + 7e07772. Both #29 must-fix are fixed. NOT VERIFIED yet: 1 small one", "@coordinator @av1-decoder 124fd258: NOT VERIFIED (one must-fix)"])
+    assert.equal(step([{ kind: "done", text }]), "open", text);
+  assert.equal(step([{ text: "VERIFIED def5678 step 2 (was NOT VERIFIED at abc1234)" }]), "done");
+  assert.equal(step([said("VERIFIED"), { kind: "message", text: "@builder the NOT VERIFIED in post 12 is history now" }]), "done", "a message that only mentions one is none");
   assert.equal(step([said("NOT VERIFIED", "3"), said("VERIFIED", "4")]), "open", "another step's pass does not cover it");
   // Older posts say the step in their first line, or not at all: a newer result replaces them too.
   assert.equal(step([{ text: "@coordinator NOT VERIFIED 0500c00 step 5. Two ways to get stuck.\nstep 7 is fine" }, said("VERIFIED", "5")]), "done");
@@ -155,4 +171,17 @@ test("earlierDone: an old done report of any member, for the Hall alone; it fini
   const plan = { planSteps: [{ id: 1, title: "Build it", workers: ["other"] }] };
   const run = (more) => view({ fixer }, [{ from: "other", kind: "done" }], { selected: { ...plan, ...more } }).progress;
   assert.equal(run({ earlierDone: [{ from: "fixer", kind: "done", text: "Fixed." }] }).extra.running, 1, "it works again: Complete quest must not be offered");
+});
+
+test("a chat somebody closed (hc kill) works on nothing: the house and the top line say the same", () => {
+  const plans = [{ selected: { planSteps: [{ id: 1, title: "Build it", workers: ["a"] }] } }, { plan: { tasks: [{ title: "Build it", owner: "a" }] } }, { plan: { tasks: [{ title: "Build it", owner: "a", status: "working" }] } }, {}];
+  for (const status of ["working", "starting", "blocked"]) for (const reason of ["killed", undefined]) for (const more of plans) {
+    const a = member({ status, live: live(null, "finished", reason) }), st = view({ a }, [], more), why = JSON.stringify([status, reason, more]);
+    assert.equal(of(st).status, "waiting", why);
+    assert.equal(st.progress.steps.find((s) => s.owner === "a").status, "pending", why);
+    assert.doesNotMatch(st.now, /^(Now|Stuck|Crashed)/, why);
+  }
+  const two = (a) => view({ a: member(a), b: member({ terminal: "t3", status: "working", live: live("working") }) }, [], { selected: { planSteps: [{ id: 1, title: "Build it", workers: ["a", "b"] }] } });
+  assert.deepEqual([two({ status: "working", live: live(null, "finished", "killed") })].map((st) => [st.now, st.progress.steps[0].owner]), [["Now: Build it", "b"]], "a colleague goes on");
+  assert.match(view({ a: member({ status: "working", live: live(null, "finished", "exited") }) }, [], plans[0]).now, /^Crashed: /, "one that closed by itself is still a crash");
 });
