@@ -75,6 +75,15 @@ test('closing copies the plan, the report, the decisions and the test results to
   assert.doesNotMatch(text, /just talk|the first report/);
 });
 
+test('a long plan is copied whole, and a secret at its end is still taken out', async () => {
+  const q = await quest({ plan: `# Plan\n\n${'a line of the plan\n'.repeat(5000)}\nThe key is ${KEY}\nthe last line\n` });
+  await q.close();
+  const text = all(q.saved)['plan.md'];
+  assert.equal(text.split('a line of the plan').length - 1, 5000);
+  assert.match(text, /REDACTED\]\nthe last line\n$/);
+  assert.doesNotMatch(text, /sk-ant-a1B2/);
+});
+
 test('side quests, what was delivered and what the person wrote as an answer are in the copy', async () => {
   const q = await quest();
   fs.writeFileSync(path.join(q.dir, 'side-quests.json'), '{"quests":[{"id":"s1"}]}');
@@ -97,7 +106,7 @@ test('no project folder, or no notes at all: the copy goes next to the app, and 
   }
 });
 
-test('the project folder cannot be written: the fallback takes it; when both fail the quest stays open with everyone at work, and force closes it and says what is lost', async () => {
+test('the project folder cannot be written: the fallback takes it; when both fail the quest stays open with everyone at work, and only withoutRecord closes it, and says what is lost', async () => {
   const q = await quest();
   fs.writeFileSync(path.join(q.notes, 'shop'), 'a file in the way');
   const saved = await quest();
@@ -106,10 +115,10 @@ test('the project folder cannot be written: the fallback takes it; when both fai
   assert.equal(r.record.dir, saved.back);
   assert.match(r.record.note, /shop.*could not be written/s);
   fs.writeFileSync(path.join(q.appHome, 'data/quest-records'), 'a file in the way');
-  await assert.rejects(q.close(), /Not closed: [\s\S]*could not be saved[\s\S]*Nobody was stopped[\s\S]*force/);
+  for (const args of [{}, { force: true }]) await assert.rejects(q.close(args), (e) => e.noRecord === true && /Not closed: [\s\S]*could not be saved[\s\S]*Nobody was stopped[\s\S]*withoutRecord/.test(e.message));
   assert.equal(q.open(), true);
   assert.deepEqual(q.killed, []);
-  const forced = await q.close({ force: true });
+  const forced = await q.close({ withoutRecord: true });
   assert.equal(forced.removed, true);
   assert.match(forced.notSaved, /report\.md[\s\S]*plan\.md/);
   assert.equal(forced.record, undefined);
@@ -156,7 +165,7 @@ test('Clear finished quests copies first too; what cannot be saved stays where i
   fs.writeFileSync(path.join(q.notes, 'shop'), 'x');
   fs.writeFileSync(path.join(q.appHome, 'data/quest-records'), 'x');
   const no = await cli();
-  assert.equal(no.ok, false);
+  assert.deepEqual([no.ok, no.noRecord], [false, true]);
   assert.match(no.error, new RegExp(`${q.id}[\\s\\S]*could not be saved`));
   assert.equal(q.open(), true);
   fs.rmSync(path.join(q.notes, 'shop'));
@@ -164,4 +173,26 @@ test('Clear finished quests copies first too; what cannot be saved stays where i
   assert.deepEqual([yes.ok, yes.data.archived, yes.data.records], [true, [q.id], [q.saved]]);
   assert.match(all(q.saved)['report.md'], /the last report/);
   assert.equal(q.open(), false);
+});
+
+test('unmerged work and a copy that fails are two things: each has its own way past it, and neither opens the other', async () => {
+  const q = await quest();
+  const git = (dir, ...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8', stdio: 'pipe' }).trim();
+  git(q.cwd, 'commit', '-q', '--allow-empty', '-m', 'start');
+  const tree = path.join(q.tmp, 'tree');
+  git(q.cwd, 'worktree', 'add', '-q', '-b', 'work', tree);
+  const file = path.join(q.dir, 'members.json');
+  const members = JSON.parse(fs.readFileSync(file, 'utf8'));
+  Object.assign(members.members.build, { workspace: 'worktree', worktreePath: tree, cwd: tree, branch: 'work', repoRoot: q.cwd, baseSha: git(q.cwd, 'rev-parse', 'HEAD') });
+  fs.writeFileSync(file, JSON.stringify(members));
+  fs.writeFileSync(path.join(tree, 'new.txt'), 'not committed');
+  fs.writeFileSync(path.join(q.notes, 'shop'), 'in the way');
+  fs.writeFileSync(path.join(q.appHome, 'data/quest-records'), 'in the way');
+  await assert.rejects(q.close({ withoutRecord: true }), (e) => !e.noRecord && /uncommitted changes/.test(e.message));
+  await assert.rejects(q.close({ force: true }), (e) => e.noRecord === true);
+  assert.deepEqual([q.open(), q.killed, fs.existsSync(path.join(tree, 'new.txt'))], [true, [], true]);
+  const cli = (args) => new Promise((resolve) => execFile(process.execPath, [BIN, 'call', 'swarm_kill', JSON.stringify({ swarm_id: q.id, name: 'all', ...args })], { env: q.env }, (e, stdout) => resolve(JSON.parse(stdout))));
+  assert.equal((await cli({ force: true })).noRecord, true, 'the panel reads the mark, not the words');
+  assert.equal('noRecord' in (await cli({ withoutRecord: true })), false);
+  assert.equal((await q.close({ force: true, withoutRecord: true })).removed, true);
 });

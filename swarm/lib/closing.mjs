@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { decisionsOf } from './decisions.mjs';
 import { beforeApproval } from './gate.mjs';
-import { redactSecrets } from './redact.mjs';
+import { SECRET_PATTERNS } from './redact.mjs';
 import { parseVerdict } from './verdicts.mjs';
 
 /** The project whose row in the table of ~/.nova/home/projects/README.md names the repository: "name (repo, other repo) | ...", or null. */
@@ -16,6 +16,9 @@ export function projectIn(table, repo) {
   }
   return null;
 }
+
+// redactSecrets cuts what is longer than a log line should be; here every line has to be kept.
+const clean = (text) => SECRET_PATTERNS.reduce((t, [secret, instead]) => t.replace(secret, instead), String(text));
 
 const day = (ts) => (Number.isFinite(ts) ? new Date(ts).toISOString().slice(0, 10) : 'not known');
 
@@ -40,7 +43,7 @@ export function recordOf({ plan, posts, planText = null, lists = null }) {
     ...(tested.length ? { 'tests.md': ['# Test results', ...tested.map((p) => [`#${p.seq} @${p.from}`, p.text, ...(p.evidence?.proofs ?? []).map(proof)].join('\n'))] } : {}),
     ...(lists ? { 'side-quests.json': [lists] } : {}),
   };
-  return Object.fromEntries(Object.entries(files).map(([name, parts]) => [name, `${redactSecrets(parts.join('\n\n')).trim()}\n`]));
+  return Object.fromEntries(Object.entries(files).map(([name, parts]) => [name, `${parts.map(clean).join('\n\n').trim()}\n`]));
 }
 
 const holds = (dir, files) => {

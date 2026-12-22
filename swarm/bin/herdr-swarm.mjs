@@ -2506,7 +2506,7 @@ export function createServer({
       const files = recordOf({ plan, posts: readPosts(appHome, id), planText: plan.planFile ? readText(plan.planFile) : null, lists: readText(swarmPaths(appHome, id).sideQuests) });
       if (!files) return null;
       const spare = { base: path.join(appHome, 'data', 'quest-records'), note: why };
-      try { return saveRecord([...(dir ? [{ base: path.join(dir, 'quests') }] : []), spare], id, files); } catch (e) { throw Object.assign(new Error(`${Object.keys(files).join(', ')} could not be saved: ${e.message}`), { record: true }); }
+      try { return saveRecord([...(dir ? [{ base: path.join(dir, 'quests') }] : []), spare], id, files); } catch (e) { throw Object.assign(new Error(`${Object.keys(files).join(', ')} could not be saved: ${e.message}`), { noRecord: true }); }
     });
   }
 
@@ -2521,6 +2521,7 @@ export function createServer({
     }
 
     const membersBefore = structuredClone(membersData);
+    const lead = plan.sideQuests ? leadHere(swarmId) : null;
     const targets =
       targetArg === 'all'
         ? Object.keys(membersData.members ?? {}).filter((n) => membersData.members[n]?.status !== 'killed')
@@ -2529,6 +2530,10 @@ export function createServer({
     if (targetArg !== 'all' && !membersData.members?.[targetArg]) {
       throw new Error(`Unknown member "@${targetArg}" in swarm "${swarmId}"`);
     }
+
+    // A side quest's coordinator tidies up after itself; the quest and everybody else's agents are not its own.
+    const others = lead && lead !== 'coordinator' ? (targetArg === 'all' ? Object.keys(membersData.members) : targets).filter((n) => membersData.members[n].startedBy !== lead) : [];
+    if (others.length) throw new Error(`@${others.join(', @')} ${others.length > 1 ? 'are' : 'is'} not in your side quest: ask @coordinator on the board instead.`);
 
     // Safety guard before terminating any worker with an isolated worktree
     if (!force) {
@@ -2562,7 +2567,8 @@ export function createServer({
     let notSaved = null;
     if (targetArg === 'all') {
       try { record = await keepRecord(swarmId); } catch (e) {
-        if (!force) throw new Error(`Not closed: ${e.message}. Nobody was stopped. Make one of these folders writable and close it again, or close it with force: true and lose them.`);
+        // `force` is about uncommitted and unmerged work, never about this.
+        if (args.withoutRecord !== true) throw Object.assign(new Error(`Not closed: ${e.message}. Nobody was stopped. Make one of these folders writable and close it again, or close it with withoutRecord: true and lose them.`), { noRecord: e.noRecord });
         notSaved = e.message;
       }
     }
@@ -3630,6 +3636,7 @@ export function createServer({
         swarm_id: { type: 'string', description: 'Target swarm id.' },
         name: { type: 'string', description: 'Worker name to stop, or "all".' },
         force: { type: 'boolean', description: 'Discard uncommitted/unmerged worktree state and kill anyway.' },
+        withoutRecord: { type: 'boolean', description: 'For "all", only when the person says so: close it although its plan, report, decisions and test results could not be copied to the project\'s notes. Uncommitted or unmerged work still refuses.' },
       },
       required: ['swarm_id', 'name'],
       run: (args) => runSwarmKill(args),
@@ -3948,7 +3955,7 @@ async function runCli(argv) {
       console.log(JSON.stringify({ ok: true, data }, null, 2));
       return 0;
     } catch (e) {
-      console.log(JSON.stringify({ ok: false, error: e.message }, null, 2));
+      console.log(JSON.stringify({ ok: false, error: e.message, ...(e.noRecord ? { noRecord: true } : {}) }, null, 2));
       return 1;
     }
   }
@@ -4040,16 +4047,16 @@ async function runCli(argv) {
       const srv = createServer();
       for (const s of listSwarms(appHome, {})) {
         if (s.activeCount > 0 || s.totalCount === 0) continue;
-        try { records.push((await srv.keepRecord(s.swarmId))?.dir ?? null); } catch (e) { left.push(`${s.swarmId} stays: ${e.message}`); continue; }
+        try { records.push((await srv.keepRecord(s.swarmId))?.dir ?? null); } catch (e) { left.push(e); e.message = `${s.swarmId} stays: ${e.message}`; continue; }
         fs.mkdirSync(archive, { recursive: true });
         withSwarmLock(appHome, s.swarmId, () => fs.renameSync(path.join(base, s.swarmId), path.join(archive, s.swarmId)));
         moved.push(s.swarmId);
       }
-      if (left.length) throw new Error(left.join('\n'));
+      if (left.length) throw Object.assign(new Error(left.map((e) => e.message).join('\n')), { noRecord: left.some((e) => e.noRecord) });
       console.log(JSON.stringify({ ok: true, data: { archived: moved, records } }));
       return 0;
     } catch (e) {
-      console.log(JSON.stringify({ ok: false, error: e.message }));
+      console.log(JSON.stringify({ ok: false, error: e.message, ...(e.noRecord ? { noRecord: true } : {}) }));
       return 1;
     }
   }

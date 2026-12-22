@@ -758,6 +758,126 @@ test('a side quest that stops again is reported with its last reason', async () 
   assert.match(stops().at(-1), /the key is wrong/, said);
 });
 
+// ---- What keeps the side quests going: the tick, and who may do what to whom ----
+
+const MIN = 60_000;
+/** A quest whose clock the test turns. */
+async function timed(plan) {
+  const clock = { at: Date.UTC(2026, 0, 5, 9) };
+  const s = await running(plan, { now: () => clock.at });
+  s.later = (minutes) => { clock.at += minutes * MIN; };
+  s.tick = (srv = s.srv) => { srv.touchWatchdog(s.id); return srv.runWatchdogTick(); };
+  s.steps = (name) => s.sent(name).split('Your next step').length - 1;
+  return s;
+}
+
+test('tick: an agent whose terminal is gone gives its lane back, and its coordinator is woken once, then again after half an hour', async () => {
+  const s = await timed();
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  await s.tick();
+  const before = s.steps('housec');
+  s.die('build');
+  await s.tick();
+  assert.equal(s.lists().tasks[0].lanes.builder.state, 'running', 'not in the first minutes: a chat may still be starting');
+  s.later(16);
+  await s.tick();
+  assert.equal(s.lists().tasks[0].lanes.builder.state, 'todo');
+  assert.equal(s.steps('housec'), before + 1);
+  assert.match(s.sent('housec'), /Your next step: Start a builder/);
+  await s.tick();
+  assert.equal(s.steps('housec'), before + 1, 'the same step wakes nobody again');
+  s.later(31);
+  await s.tick();
+  assert.equal(s.steps('housec'), before + 2, 'a wake that did nothing is repeated');
+  s.status('housec', 'working');
+  s.later(31);
+  await s.tick();
+  assert.equal(s.steps('housec'), before + 2, 'who is at work is left alone');
+});
+
+test('tick: when the orchestrator is gone the first side quest\'s coordinator looks after the quest, and only that one', async () => {
+  const s = await timed();
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  s.die('build');
+  s.later(16);
+  const [house, trust] = ['housec', 'trustc'].map((name) => s.make(s.members()[name].terminal));
+  await s.tick(house);
+  assert.equal(s.lists().tasks[0].lanes.builder.state, 'running', 'the orchestrator is there, so it does it');
+  s.die('coordinator');
+  await s.tick(trust);
+  assert.equal(s.lists().tasks[0].lanes.builder.state, 'running');
+  await s.tick(house);
+  assert.equal(s.lists().tasks[0].lanes.builder.state, 'todo');
+});
+
+test('quota limit by agent runs: at the limit the quest pauses itself and says why; what runs finishes, and only the person resumes', async () => {
+  const s = await running({ limit: 'agent runs: 3' });
+  const a = standIns(s);
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  assert.deepEqual([s.run().runs, s.run().pause], [3, null], 'the last run it may have is no reason to stop');
+  await a.build('build', { 'src/p1/a.js': '1\n' });
+  assert.equal(sqBy(s), 'quota', 'now it needs a checker, and has no run left');
+  assert.match(s.posts().map((p) => p.text).join('\n'), /paused[\s\S]*used the 3 agent runs the plan allows/i);
+  await a.merge(s.members().build.branch);
+  await assert.rejects(s.add('check', { step: '1', lane: 'checker' }, 'housec'), /paused[\s\S]*3 agent runs/);
+  assert.equal((await s.side('next', {}, 'housec')).next.do, 'rest');
+  await assert.rejects(s.as('housec').pause(s.id, { resume: true, terminal: s.members().housec.terminal }), /only the person/i);
+  await s.srv.pause(s.id, { resume: true, terminal: 't77' });
+  assert.equal(sqBy(s), null);
+  await a.lane('housec', { task: '1', lane: 'checker' });
+  assert.equal(s.lists().tasks[0].lanes.checker.state, 'done');
+});
+const sqBy = (s) => { const p = s.run().pause; return p?.quota ? 'quota' : p?.quest ? 'you' : null; };
+
+test('quota limit by what the provider shows: the tick pauses the quest when less is left than the plan keeps', async () => {
+  const s = setup({ steps: THREE_STEPS, quests: TWO, limit: 'leave: 30%' });
+  const shows = (percent) => fs.writeFileSync(path.join(s.appHome, 'shared.json'), JSON.stringify({ 'usage-limits.state': { claude: { report: { status: 'ok', observedAt: Date.now() / 1000, windows: [{ id: 'five_hour', name: '5 hours', percent, resetsAt: Date.now() / 1000 + 3600 }] } } } }));
+  shows(20);
+  await s.approve();
+  await s.add('housec');
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  shows(71);
+  s.srv.touchWatchdog(s.id);
+  await s.srv.runWatchdogTick();
+  assert.equal(sqBy(s), 'quota');
+  assert.match(s.posts().at(-1).text, /paused[\s\S]*claude[\s\S]*29%|71%/i);
+  await assert.rejects(s.add('trustc'), /paused/);
+  assert.equal(s.lists().tasks[0].lanes.builder.state, 'running', 'nobody is stopped');
+});
+
+test('a side quest\'s coordinator stops and switches only the agents it started, and records choices under its own name', async () => {
+  const s = await running();
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  for (const name of ['build', 'housec', 'all']) await assert.rejects(s.call('swarm_kill', { name, force: true }, 'trustc'), /not in your side quest/, name);
+  await assert.rejects(s.call('swarm_switch', { name: 'build', provider: 'codex', reason: 'x' }, 'trustc'), /not in your side quest/);
+  assert.equal(s.members().build.status === 'killed', false);
+  await s.call('swarm_kill', { name: 'build' }, 'housec');
+  assert.equal(s.lists().tasks[0].lanes.builder.state, 'todo', 'its lane is free again');
+  await s.call('swarm_decide', { kind: 'made', what: 'x', why: 'y', evidence: 'z', undo: 'u' }, 'trustc');
+  assert.equal(s.posts().at(-1).from, 'trustc');
+  await assert.rejects(s.call('swarm_decide', { kind: 'stopped', step: '1', what: 'x', why: 'y' }, 'trustc'), /@coordinator/);
+  await assert.rejects(s.call('swarm_report', { text: 'x' }, 'trustc'), /@coordinator/);
+});
+
+test('case, raise, change by name, and show: what a coordinator adds holds up its side quest until it is done', async () => {
+  const s = await running();
+  const a = standIns(s);
+  await a.lane('housec', { task: '1', lane: 'builder' });
+  await a.lane('housec', { task: '1', lane: 'checker' });
+  await s.side('case', { text: 'the door opens' }, 'housec');
+  await s.side('raise', { step: '2', level: 'Strict' }, 'housec');
+  await s.side('raise', { step: '2', level: 'Quick' }, 'housec'); // a level only goes up
+  const show = await s.side('show', {}, 'housec');
+  assert.deepEqual(show.cases.filter((c) => c.text !== 'sign in and see everything').map((c) => c.text), ['it works', 'the door opens']);
+  assert.equal(show.steps.find((t) => t.step === '2').level, 'Strict');
+  s.commit(s.cwd, { 'src/p1/a.js': 'by hand\n' });
+  assert.deepEqual((await s.side('change', { files: ['src/p1/a.js'], step: '1' }, 'housec')).recorded, ['src/p1/a.js']);
+  assert.match((await s.side('show', {}, 'housec')).sideQuests[0].missing.join('\n'), /a\.js[\s\S]*the door opens/);
+  await assert.rejects(s.side('change', { files: ['src/p1/a.js'], commit: '1234567' }, 'housec'), /git does not know/);
+  await assert.rejects(s.side('dance', {}, 'housec'), /do is one of/);
+  for (const name of ['build-1', 'check-2']) await assert.rejects(s.side('next', {}, name), /ask your coordinator/);
+});
+
 // ---- Whole quests, from the approval to the report ----
 
 test('one goal: everything runs to the report, and what stopped is under "Needs you"', async () => {
