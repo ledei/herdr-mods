@@ -573,10 +573,11 @@ function checksFor({ level, formal }) {
  * - `steps` are { id, title, result, proofs, builders, changed }; a proof may carry `post`, its number on the board.
  * - `proofs` are those of the whole quest, each with the `check` it is for; `skipped` says { check, why }.
  * - `testers` are those who tested a step: above Quick the judge should be someone else.
+ * - `also` are checks this quest asks for besides those of its level, as { check, name }.
  * `unexplained` are the checks of this level that have no proof that counts and no reason: the report waits for those. `left` are those
  * with a reason: the report opens with them.
  */
-export function evidenceReport({ level = proofLevel(), steps = [], points = [], answers = [], proofs = [], skipped = [], testers = [], builders, head, changed, git } = {}) {
+export function evidenceReport({ level = proofLevel(), steps = [], points = [], answers = [], proofs = [], skipped = [], also = [], testers = [], builders, head, changed, git } = {}) {
   const facts = factsOf({ builders, head, changed, git });
   // The coordinator may run commands again, but it led the work, so it neither reviews nor judges it.
   const fresh = factsOf({ builders: [...list(builders), 'coordinator'], head, changed, git });
@@ -592,7 +593,8 @@ export function evidenceReport({ level = proofLevel(), steps = [], points = [], 
     for (const lack of [...missing, ...gaps]) notProven.push(`- ${label}: ${lack}`);
   }
 
-  for (const { check, name, rule } of checksFor(level)) {
+  const asked = checksFor(level);
+  for (const { check, name, rule } of [...asked, ...also.filter((c) => !asked.some((a) => a.check === c.check))]) {
     const given = list(proofs).filter((p) => p?.check === check && !p.red && (!rule || sameRule(p.rule, rule)));
     const lacks = given.map((p) => lacksOf(p, OPINIONS.includes(check) ? fresh : facts));
     const good = given.filter((p, i) => !lacks[i].length);

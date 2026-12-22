@@ -7,7 +7,7 @@ export const LEVELS = { claude: ['low', 'medium', 'high', 'xhigh', 'max'], agy: 
 const SIZES = ['small', 'medium', 'large'];
 
 /** Roles that check what others built. A step owned by one of them is not a building step. */
-export const isChecker = (role) => /^(verifier|tester|reviewer|judge)\b/i.test(String(role ?? '').trim());
+export const isChecker = (role) => /^(verifier|tester|reviewer|judge|challenger)\b/i.test(String(role ?? '').trim());
 
 const SHAPE = '## Agents\n- size: medium\n- <name> (<role>): <provider> <model> <effort>, because <reason>';
 const HOW = `write one line for each agent:\n${SHAPE}\nsize: small, medium or large; provider: claude, agy or codex; model: the real one (swarm_models lists them); effort: ${Object.entries(LEVELS).map(([p, levels]) => `${p} ${levels.join(', ')}`).join('; ')}; "default" only where the provider lists none, as codex. At least one agent has a role that checks: verifier, tester, reviewer or judge`;

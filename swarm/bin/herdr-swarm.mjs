@@ -10,7 +10,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { addDesign, readDesigns, removeDesign } from '../lib/designs.mjs';
-import { COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, disputesIn, namesFinding, parseSteps, normPath, section, stageOf, stepFor, stepName } from '../lib/gate.mjs';
+import { COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, disputesIn, isChallenger, namesFinding, parseSteps, normPath, section, stageOf, stepFor, stepName } from '../lib/gate.mjs';
 import {
   DEFAULT_FAILOVER_ORDER,
   VALID_PROVIDERS,
@@ -57,7 +57,7 @@ import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecisi
 import { clock, quotaOf, readUsage, shownFor, usedUp } from '../lib/quota.mjs';
 import * as sq from '../lib/side-quests.mjs';
 import { VERDICT_RULE, changedFiles, commitsToOrder, notInFinal, ownedByNobody, parseVerdict, reportResults, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
-import { NO_PLAN, RECIPES, answerLacks, challengeReasons, checkRecipe, readRecipe, startRefusal } from '../lib/recipes.mjs';
+import { NO_PLAN, RECIPES, answerLacks, challengeReasons, challengeReport, checkRecipe, findingsText, readFindings, readRecipe, startRefusal } from '../lib/recipes.mjs';
 import { AREAS, BUILDER_PROOF, CHECK_NAMES, PROOF_RULE, evidenceReport, gatherEvidence, onlyApprovedModels, proofLevel, readDiff, readEvidence, readProof, readProofPlan, readSkipped } from '../lib/evidence.mjs';
 import { RULES, checkSmallJob, frozenAtApproval, keepEval, keepFinishLine, newRules, pipelineFailures, stepsToProve } from '../lib/pipeline.mjs';
 import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
@@ -82,7 +82,7 @@ async function untilUnchanged(once, refusal) {
 const AT_REST = new Set(['done', 'blocked', 'review']); // after a post of these kinds an agent waits
 const RULES_KINDS = new Set(['decision', 'switched']); // only on a quest with these rules: an older one goes on as it did
 // Before approval only read-only roles may start.
-const READ_ROLES = new Set(['researcher', 'reviewer', 'verifier']);
+const READ_ROLES = new Set(['researcher', 'reviewer', 'verifier', 'challenger']);
 const sha256 = (text) => createHash('sha256').update(String(text)).digest('hex');
 const INSTRUCTIONS =
   'Cross-provider Swarm orchestrator over Herdr hc terminals. ' +
@@ -975,7 +975,7 @@ export function createServer({
         if (coordTerminalOf(existingMembers) !== (existingMembers?.coordinator?.terminal ?? null)) throw refusal('Changing coordinator_terminal', 'post to @coordinator on the board instead.');
       }
       if (args.plan_file !== undefined) for (const keep of [keepFinishLine, keepEval]) keep(existingPlan ?? {}, planFile ? readText(planFile) ?? '' : '');
-      const readers = Object.values(existingMembers?.members ?? {}).filter((m) => m.status !== 'killed').length;
+      const readers = Object.values(existingMembers?.members ?? {}).filter((m) => m.status !== 'killed' && !isChallenger(m.role)).length;
       const wasSmall = existingPlan?.smallJob;
       const smallJob = args.small_job === undefined || args.small_job === Boolean(wasSmall) ? wasSmall : args.small_job;
       if (smallJob !== wasSmall) {
@@ -1171,7 +1171,7 @@ export function createServer({
     else if (seat?.lane === 'researcher') role = 'researcher';
     else if (['checker', 'prover'].includes(seat?.lane) && !isChecker(role)) role = 'verifier';
     if (beforeApproval(plan) && !READ_ROLES.has(role.toLowerCase())) {
-      throw new Error(`The plan is not approved yet (stage ${stageOf(plan)}), so a "${role}" cannot start: before approval only role researcher, reviewer or verifier (workspace "reviewer") may run.`);
+      throw new Error(`The plan is not approved yet (stage ${stageOf(plan)}), so a "${role}" cannot start: before approval only role researcher, reviewer, verifier or challenger (workspace "reviewer") may run.`);
     }
     const existingMember = membersData.members?.[name];
     const terminals = await listHcTerminals();
@@ -1180,7 +1180,7 @@ export function createServer({
       if (seat?.lane && !gone && existingMember.lane === seat.lane && existingMember.step === seat.task) return wakeAgain(args, place, existingMember, terminals, plan);
       if (!seat || !gone) throw new Error(`Worker "@${name}" is already active in swarm "${swarmId}"`);
     }
-    if (plan.smallJob && beforeApproval(plan) && Object.values(membersData.members ?? {}).some((m) => m.status !== 'killed')) {
+    if (plan.smallJob && beforeApproval(plan) && !isChallenger(role) && Object.values(membersData.members ?? {}).some((m) => m.status !== 'killed' && !isChallenger(m.role))) {
       throw new Error('A small job has one researcher, and it is here already. Does it need more? Then it is no small job: call swarm_plan with small_job: false, add them and let the Council meet.');
     }
     const stepArg = args.step != null && String(args.step).trim() ? String(args.step).trim() : null;
@@ -1563,6 +1563,14 @@ export function createServer({
         if (seat !== from) ownTerminal('work');
         note = [note, recorded.note].filter(Boolean).join(' ') || null;
       }
+      let findings = null;
+      if (args.findings !== undefined) {
+        if (!newRules(plan)) throw new Error('Not posted: findings are for quests made since these rules: write them in the text.');
+        ownTerminal('findings');
+        const reader = readMembers(appHome, swarmId).members?.[from];
+        if (from !== 'coordinator' && reader?.workspace !== 'reviewer') throw new Error(`Not posted: findings come from somebody who only reads (workspace "reviewer"), and @${from} does not.`);
+        findings = readFindings(args.findings, { by: reader ? { provider: reader.provider, model: reader.model ?? 'default' } : null, posts: readPosts(appHome, swarmId) });
+      }
       const agent = beforeApproval(plan) && Boolean(membersData.members?.[from]);
       if (agent) note = councilPost(plan, membersData.members, { from, to: mentions, text: args.text, kind: args.kind });
       // The person writing at the Keep sends the quest back to the Forge; their approval stays.
@@ -1573,11 +1581,12 @@ export function createServer({
         ts: now(),
         from,
         to: mentions,
-        text: String(args.text),
+        text: findings ? (seq) => `${args.text}\n\n${findingsText(findings, seq)}` : String(args.text),
         channel: args.channel || 'general',
         kind: result.kind || args.kind || 'message',
         ...(result.verdict ? { verdict: result.verdict } : {}),
         ...(brought ? { evidence: { step: result.verdict?.step ?? stepOfMember(plan, membersData.members, readPosts(appHome, swarmId), from), ...brought.evidence } } : {}),
+        ...(findings ? { findings } : {}),
         ...(args.screenshot ? { screenshot: args.screenshot } : {}),
         ...(person ? { as_person: true } : {}),
       });
@@ -1997,7 +2006,7 @@ export function createServer({
   const postDecision = (id, decision, from = 'coordinator') => appendPost(appHome, id, { ts: now(), from, to: [], text: (seq) => decisionText(decision, seq), channel: 'general', kind: 'decision', decision });
 
   // The report as the person reads it: what needs them, the coordinator's text, then every decision made for them.
-  function reportText(text, plan, posts, tested, proven) {
+  function reportText(text, plan, posts, tested, proven, challenge) {
     const { needsYou, decided, answered } = decisionBlocks(posts, { switches: newRules(plan), ...(tested ? { stopped: tested.stopped } : {}) });
     if (!newRules(plan) && !needsYou.length && !decided.length && !answered.length) return text;
     const needs = [...needsYou, ...(tested?.needs ?? [])];
@@ -2008,6 +2017,7 @@ export function createServer({
       ...(proven?.left.length ? [block('Not proven', proven.left)] : []),
       ...(tested ? [block('Tested', tested.lines)] : []),
       ...(proven ? [proven.text] : []),
+      ...(challenge ? [block('Challenge', challenge.lines)] : []),
       text,
       ...(answered.length ? [block('You answered', answered)] : []),
       ...(decided.length ? [block('Decided for you', decided)] : []),
@@ -2174,6 +2184,7 @@ export function createServer({
     const level = proofLevel({ plan: plan.proof, approved: true, change: { files: proof.files, touches, gated }, saved: plan.proofLevel });
     const report = evidenceReport({
       level, steps, points: plan.proof.points, answers, proofs: checks, skipped,
+      also: plan.recipePlan?.dependsOn ? [{ check: 'challenge', name: 'a challenge by several models, since other code depends on it' }] : [],
       testers: [...passed.values()].filter((p) => p.verdict.step !== 'whole').map((p) => p.from),
       builders: [...building.flatMap((s) => s.owners), ...writers.map((w) => w.name)],
       head: sha, changed: proof.changed, git: hasGit(plan, members, git),
@@ -2182,6 +2193,15 @@ export function createServer({
       throw new Error(`Not reported yet: this quest runs at ${level.level} (${level.why.slice(0, 3).join('; ')}), and these checks have no proof and no reason.\n${report.unexplained.join('\n')}\nLet someone who did not build it run them and post the proof with that check. Does one not fit this work? Pass skipped: [{ check, why }]; the person reads the reason in the report.`);
     }
     return report;
+  }
+
+  /** The report's part about the challenge. Throws while a finding that blocks has no answer, unless the whole quest was stopped. */
+  function challengeNow(posts, stopped) {
+    const challenge = challengeReport(posts);
+    if (challenge?.blocking.length && !stopped.some((d) => d.step === 'whole')) {
+      throw new Error(`Not reported yet: these findings have no answer.\n${challenge.blocking.map((p) => `- ${p}`).join('\n')}\nAnswer them with swarm_post: findings: [{ same: ["<number>"], outcome: "acted on" or "dismissed", why, checked }]. Cannot say? Record it: swarm_decide with kind "stopped" and step "whole"; the report then shows them as not answered.`);
+    }
+    return challenge;
   }
 
   /** The report of a question: its answer, with what the researchers still dispute. Throws while something is missing; it has no plan, so nothing was approved, built or tested. */
@@ -2214,8 +2234,9 @@ export function createServer({
       const tested = facts && testedNow(plan, posts, facts);
       tested?.needs.unshift(...unfinished);
       const proven = facts && provenNow(plan, posts, tested, facts, skipped);
+      const challenge = newRules(plan) ? challengeNow(posts, tested?.stopped ?? decisionsOf(posts).stopped) : null;
       // The post first: if it cannot be saved the quest stays in the forge, so it can be reported again.
-      const entry = appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: reportText(answer ?? String(args.text), plan, posts, tested, proven), channel: 'general', kind: 'report', ...(answer === null ? {} : { answer: true }) });
+      const entry = appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: reportText(answer ?? String(args.text), plan, posts, tested, proven, challenge), channel: 'general', kind: 'report', ...(answer === null ? {} : { answer: true }) });
       questLog.stage(id, { from: stage, to: 'keep', by: 'swarm_report' });
       updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'keep', ...(proven ? { proofLevel: proven.level } : {}), updatedAt: now() }));
       return entry;
@@ -3549,7 +3570,7 @@ export function createServer({
         brief: { type: 'string', description: 'Clear ownership, files/scope, and definition of done.' },
         step: { type: 'string', description: 'The plan file step this worker does: its number ("3") or name. Without it the brief\'s first "STEP N" or "(name)" decides; a worker with no step (a fix round, a helper) shows as fix work, not as a step.' },
         task: { type: 'string', description: 'Short step title for the Quest panel (under about 60 characters). Without it, and without a swarm_plan tasks entry, one is derived from the brief.' },
-        role: { type: 'string', description: 'Worker role label (worker, verifier, reviewer, researcher, docs, security). Before approval only researcher, reviewer or verifier.' },
+        role: { type: 'string', description: 'Worker role label (worker, verifier, reviewer, researcher, docs, security). Before approval only researcher, reviewer, verifier or challenger, who looks for what is wrong in the finished plan and has no seat at the Council.' },
         model: { type: 'string', description: 'Model id from swarm_models. After approval the plan\'s "Agents" line decides provider, model and effort: leave them out.' },
         effort: { type: 'string', enum: [...EFFORTS, 'default'], description: 'How hard it thinks. Set before the brief is sent, or the agent does not start.' },
         lane: { type: 'string', enum: sq.LANES, description: 'Only in a quest with side quests: what this agent does for its step. The lanes go in this order, each with its own agent.' },
@@ -3617,6 +3638,12 @@ export function createServer({
             },
             required: ['command', 'exit'],
           },
+        },
+        findings: {
+          type: 'array',
+          maxItems: 40,
+          description: 'About a challenge (recipes.md). Whoever only reads: what is wrong, one entry each, [] when nothing is. The coordinator: its answers.',
+          items: { type: 'object', properties: { what: { type: 'string', description: 'What is wrong, and where.' }, security: { type: 'boolean', description: 'true for a security problem.' }, shown: { type: 'string', description: 'The command or steps that show it failing.' }, same: { type: 'array', items: { type: 'string' }, description: 'Coordinator: the numbers of the findings this answers, all that say the same thing: ["12.1", "14.2"].' }, outcome: { type: 'string', enum: ['acted on', 'dismissed'], description: 'Coordinator.' }, why: { type: 'string', description: 'Coordinator: why it was dismissed.' }, checked: { type: 'string', description: 'Coordinator: what you ran or read that proves it wrong. Needed to dismiss a security problem or one that was shown failing.' } } },
         },
         touches: { type: 'array', items: { type: 'string', enum: [...AREAS, 'none'] }, description: 'Tester: what the change really touches, or ["none"].' },
         gated: { type: 'array', items: { type: 'string' }, description: 'Rules in the change that Warden would ask a formal model for. None starts by itself.' },

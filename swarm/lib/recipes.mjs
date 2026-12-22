@@ -183,11 +183,14 @@ export function challengeReasons({ level, recipe } = {}) {
   ];
 }
 
+const numbers = (ids) => ids.map((id) => `#${id}`).join(', ');
+const foundBy = (f) => `${f.models} model${f.models === 1 ? '' : 's'}${f.security ? ', security' : ''}`;
+
 /**
- * The findings of a challenge, those of most models first: { problems, open, lines }. A finding is { what, by: [{ provider,
+ * The findings of a challenge, those of most models first: { problems, open, left, lines }. A finding is { what, by: [{ provider,
  * model }], security, shown, outcome: "acted on" or "dismissed", why, checked }: `shown` is the command or steps that
  * show it failing, `checked` how a dismissed one was tried. `open` are those without a valid outcome; `blocks` says
- * whether the work waits for it. `lines` are for the report.
+ * whether the work waits for it. `lines` and `left`, the ones not answered, are for the report.
  */
 export function weighFindings(findings) {
   const read = list(findings).map((f) => {
@@ -206,9 +209,69 @@ export function weighFindings(findings) {
   const open = read.filter((f) => f.lacks);
   return {
     open,
-    problems: open.map((f) => `"${line(f.what)}": ${f.lacks}`),
-    lines: read.filter((f) => !f.lacks).map((f) => `- ${f.outcome === 'dismissed' ? 'Dismissed' : 'Acted on'}, found by ${f.models} model${f.models === 1 ? '' : 's'}${f.security ? ', security' : ''}: ${line(f.what)}${f.outcome === 'dismissed' ? `. Why: ${line(f.why)}` : ''}${f.checked ? `. Checked: ${f.checked}` : ''}`),
+    problems: open.map((f) => `${f.ids ? `${numbers(f.ids)} ` : ''}"${line(f.what)}": ${f.lacks}`),
+    left: open.map((f) => `- Not answered, found by ${foundBy(f)}: ${line(f.what)}${f.ids ? ` (${numbers(f.ids)})` : ''}`),
+    lines: read.filter((f) => !f.lacks).map((f) => `- ${f.outcome === 'dismissed' ? 'Dismissed' : 'Acted on'}, found by ${foundBy(f)}: ${line(f.what)}${f.outcome === 'dismissed' ? `. Why: ${line(f.why)}` : ''}${f.checked ? `. Checked: ${f.checked}` : ''}`),
   };
+}
+
+const MAX_FINDINGS = 40;
+
+/**
+ * What the posts say about a challenge: { findings, by }. A post of a challenger has `findings: { by, found }`, and each
+ * of those is numbered "<post>.<place>"; one of the coordinator has `findings: { answers }`, and `same` in an answer are
+ * the numbers it is about. The last answer to a number counts. `findings` is for weighFindings, `by` are the models that looked.
+ */
+export function gatherFindings(posts) {
+  const having = posts.filter((p) => p.findings);
+  const answerTo = new Map(having.flatMap((p) => list(p.findings.answers)).flatMap((a) => a.same.map((id) => [id, a])));
+  const found = having.flatMap(({ seq, findings: { by, found } }) => list(found).map((f, i) => ({ ...f, by, id: `${seq}.${i + 1}` })));
+  const findings = [...Map.groupBy(found, (f) => answerTo.get(f.id) ?? f.id).values()].map((same) => {
+    const { outcome, why, checked } = answerTo.get(same[0].id) ?? {};
+    return { ids: same.map((f) => f.id), what: same[0].what, by: same.map((f) => f.by), security: same.some((f) => f.security), shown: same.find((f) => f.shown)?.shown, outcome, why, checked };
+  });
+  return { findings, by: having.map((p) => p.findings.by).filter(Boolean) };
+}
+
+/** The `findings` of a post as they are saved. `by` is the model of the challenger who sends them, null for the coordinator, who answers those in `posts`. Throws on what cannot be read or does not count. */
+export function readFindings(given, { by, posts }) {
+  const refuse = (why) => new Error(`Not posted: ${why}.`);
+  if (!Array.isArray(given)) throw refuse('findings has to be a list');
+  if (given.length > MAX_FINDINGS) throw refuse(`findings has ${given.length} entries, at most ${MAX_FINDINGS}: put the ones that matter in this post`);
+  if (by) {
+    return { by, found: given.map((f, i) => {
+      if (!says(line(f?.what))) throw refuse(`finding ${i + 1} does not say what is wrong: give it as what`);
+      return { what: line(f.what), ...(f.security === true ? { security: true } : {}), ...(says(line(f.shown)) ? { shown: line(f.shown) } : {}) };
+    }) };
+  }
+  const known = gatherFindings(posts).findings.flatMap((f) => f.ids);
+  const answers = given.map((a) => {
+    const same = [...new Set(list(a?.same).map((id) => String(id).replace(/^#/, '').trim()))];
+    if (!same.length) throw refuse('you answer the findings of others: give same (the numbers of those that say the same thing), outcome ("acted on" or "dismissed") and why');
+    const odd = same.find((id) => !known.includes(id));
+    if (odd !== undefined) throw refuse(`there is no finding #${line(odd)}. There ${known.length ? `are ${numbers(known)}` : 'are none yet'}`);
+    return { same, outcome: a.outcome, ...(a.why ? { why: line(a.why) } : {}), ...(a.checked ? { checked: line(a.checked) } : {}) };
+  });
+  const now = gatherFindings([...posts, { findings: { answers } }]).findings.filter((f) => answers.some((a) => a.same.includes(f.ids[0])));
+  const { problems } = weighFindings(now);
+  if (problems.length) throw refuse(problems.join('; '));
+  return { answers };
+}
+
+/** The lines a post gets for its saved findings, so that whoever reads the board sees them with their numbers. */
+export const findingsText = ({ found, answers }, seq) => (found
+  ? `Findings: ${found.length ? '' : 'none'}${found.map((f, i) => `\n- #${seq}.${i + 1}${f.security ? ' (security)' : ''}: ${f.what}${f.shown ? `. Shown: ${f.shown}` : ''}`).join('')}`
+  : `Findings:${answers.map((a) => `\n- ${numbers(a.same)}: ${a.outcome}${a.why ? `. Why: ${a.why}` : ''}${a.checked ? `. Checked: ${a.checked}` : ''}`).join('')}`);
+
+/** The report's lines about the challenge, null when nobody looked: { lines, blocking }. `blocking` are the problems the report waits for. */
+export function challengeReport(posts) {
+  const { findings, by } = gatherFindings(posts);
+  if (!by.length) return null;
+  const { open, lines, left } = weighFindings(findings);
+  const models = differentModels(by);
+  const who = models.length === 1 ? `Only ${shown(models[0])} looked for what is wrong, so this is no second opinion.`
+    : `${models.length} models looked for what is wrong: ${sharedMaker(models) || `${models.map(shown).join(', ')}.`}`;
+  return { lines: [`- ${who}`, ...(findings.length ? [...lines, ...left] : ['- They found nothing.'])], blocking: weighFindings(open.filter((f) => f.blocks)).problems };
 }
 
 // ---- Rivals ----
