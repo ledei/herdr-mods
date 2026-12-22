@@ -297,7 +297,9 @@ export default class SwarmStudio extends View {
       // A coordinator that reports stands at the map for as long as that takes, unless it is in the main hall already.
       const from = side ? null : this.reports[0]?.name;
       const visitor = from && !nodes.some((n) => n.name === from) && st.hallNodes.find((n) => n.name === from);
-      if (visitor) nodes = [...nodes, { ...visitor, visiting: true }];
+      // At the map a coordinator goes by its side quest's name (board SideQuests).
+      const house = visitor && this.snapshot?.selected?.hallView?.members?.[visitor.name];
+      if (visitor) nodes = [...nodes, { ...visitor, visiting: true, title: this.snapshot.selected.hallView.sideQuests.find((q) => q.id === house)?.name }];
       const built = assignRooms(nodes, side ? this.sideMemo(this.house) : this.hallMemo, { boardEmpty: !this.snapshot?.selected?.posts?.length, stage: st.readOnly ? null : this.snapshot?.selected?.plan?.stage || null, awaitingApproval: st.awaitingApproval,
         smallJob: st.smallJob, stuck: nodes.filter((n) => n.trouble).map((n) => n.name),
         ...(side ? { side: true } : { keep: tabs.length ? "orchestrator" : "keep", reporting: Boolean(from) }) });
@@ -559,6 +561,9 @@ export default class SwarmStudio extends View {
     }
     if (report.said || !a || a.street || a.state === "walk" || boss?.state === "walk") return false;
     const beside = this.hallRooms?.nodes.find((n) => n.name === report.name)?.visiting;
+    // Idle is not there yet: in by the door they stand for a tick. At the map both speak from their own places.
+    const there = (x, name) => { const pl = this.hallRooms?.placements.get(name); return !pl || (x?.col === pl.col && x?.row === pl.row); };
+    if (beside && !(there(a, report.name) && there(boss, "coordinator"))) return false;
     // Beside the map already, it says it there; one that was in the hall walks over.
     report.said = Boolean((!beside && !this.reduceMotion && startErrand(this.actors, report.name, ["coordinator"], report.text)) || sayAtDesk(this.actors, report.name, ["coordinator"], report.text));
     return report.said;
@@ -1323,7 +1328,7 @@ export default class SwarmStudio extends View {
       return {
         name: n.title ?? (n.isCoordinator || n.desk ? "Coordinator" : n.name), key: n.name, color: n.providerMeta.color, card, slot: pl.slot, visitor, settled: still, focused: n.name === picked,
         // Somebody on the way, or visiting, shows the name alone, unless they need somebody.
-        status: NEED[word] || (w.settled && card) ? word : "", dir: w.settled ? pl.dir : w.pose.dir, hx: w.hx, hy: w.hy + (w.seated ? 6 : 0),
+        status: NEED[word] || (w.settled && card && !n.visiting) ? word : "", dir: w.settled ? pl.dir : w.pose.dir, hx: w.hx, hy: w.hy + (w.seated ? 6 : 0),
       };
     });
     // A new bubble is drawn unseen first and fades in with the next step.

@@ -729,17 +729,24 @@ test("panel: a coordinator that reports comes to the map, the orchestrator walks
   assert.deepEqual([boss().col, boss().row], [desk.col, desk.row]);
   p.view.queueErrands();
   p.show(snap(HALL_VIEW(), { posts: [{ seq: 1, ts: Date.now(), from: "trust", to: ["coordinator"], text: "Trust is done" }] }));
-  const seen = { atMap: false, said: false, visitor: false };
+  const seen = { atMap: false, said: false, visitor: false }, tags = new Set();
+  let spoke = null;
   for (let i = 0; i < 200; i++) {
     p.step();
     const a = p.view.actors.get("trust");
     seen.visitor ||= Boolean(a);
     seen.atMap ||= boss().col === map.col && boss().row === map.row;
     seen.said ||= Boolean(a?.say);
+    if (a?.say && !spoke) spoke = [a.col, a.row, boss().col, boss().row];
+    const tag = a && byId(p.view.renderPeople(), "tag-trust");
+    if (tag) tags.add(textOf(tag));
     // Standing or on the way: a tile is free floor, or the desk's chair.
     for (const x of p.view.actors.values()) if (x.card === "orchestrator" && !x.street) assert.ok(isWalkable("orchestrator", x.col, x.row) || (x.col === desk.col && x.row === desk.row), `${x.name} is in furniture at ${x.col},${x.row}`);
   }
   assert.deepEqual(seen, { atMap: true, said: true, visitor: true });
+  const stand = slotOf("orchestrator", "stand-1");
+  assert.deepEqual(spoke, [stand.col, stand.row, map.col, map.row], "it speaks once both stand at the map, not on the way");
+  assert.deepEqual([...tags], ["Trust"], "a visitor is named after its side quest, with no status (board SideQuests)");
   assert.equal(p.view.actors.get("trust"), undefined, "gone back to its house");
   assert.deepEqual([boss().col, boss().row], [desk.col, desk.row], "back at the desk");
 }));
@@ -771,4 +778,8 @@ test("panel: side quests arriving, growing and finishing move no other room, and
   more.sideQuests = [{ ...more.sideQuests[0], state: "done", working: 0 }, more.sideQuests[1], { id: "s3", name: "Late", state: "working", working: 1 }];
   p.show(snap(more));
   same(places(p.step(3)), "one finished, one added");
+  p.show(snap(undefined));
+  const back = places(p.step(2)), keep = slotOf("keep", "keep-1"), home = p.view.actors.get("coordinator");
+  for (const [id, at] of Object.entries(before)) assert.equal(back[id], at, `side quests gone: ${id} moved`);
+  assert.deepEqual([home.card, home.col, home.row, home.street], ["keep", keep.col, keep.row, null], "back at the Keep's desk");
 }));
