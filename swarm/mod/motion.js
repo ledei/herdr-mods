@@ -4,12 +4,14 @@
 // (hall.js routeBetween, recomputed every frame from the current layout) and in by the other door.
 // Pure, so it is testable without a GUI. Card positions are art px on the room's own tile grid (16 per tile, drawn from
 // the room's ox, oy: hall.js tileXY); street positions are hall art px.
-import { TILE, findPath, isWalkable, slotOf, routeBetween, pointAlong } from "./hall.js";
+import { TILE, findPath, isWalkable, slotOf, routeBetween, routeLength, pointAlong } from "./hall.js";
 
 // Constants from pixel-agents constants.ts. Walk speed is 48 px/s on 16 px tiles = 3 tiles/s.
 export const WALK_TILES_PER_SEC = 3;
 /** Streets are long: agents hurry along them. */
 export const STREET_PX_PER_SEC = 150;
+/** An errand's walk, one way, takes at most this long: a longer one is walked faster from its first step to its last. */
+export const ERRAND_MAX_SEC = 11.5;
 export const WALK_FRAME_DURATION_SEC = 0.15;
 export const TYPE_FRAME_DURATION_SEC = 0.3;
 /** Frame order inside a direction row of the sheet: walk1-3, type1-2, read1-2, seated. */
@@ -50,8 +52,26 @@ function createActor(name, p, walkIn) {
 /** Where the agent is headed: its errand spot while on an errand, else its placement. */
 const goalOf = (a, p) => (a.errand && a.errand.phase !== "back" ? a.errand.spot : p);
 
+/** How many times today's speed this actor walks at: 1, or more on a long errand. */
+const paceOf = (a) => a.errand?.pace || 1;
+
+/** The steps follow the pace, so the feet do not slide. */
 function walkFrame(a) {
-  if (a.frameTimer >= WALK_FRAME_DURATION_SEC) { a.frameTimer -= WALK_FRAME_DURATION_SEC; a.frame = (a.frame + 1) % 4; }
+  const sec = WALK_FRAME_DURATION_SEC / paceOf(a);
+  while (a.frameTimer >= sec) { a.frameTimer -= sec; a.frame = (a.frame + 1) % 4; }
+}
+
+/** The pace that gets `a` from where it stands to `g` within ERRAND_MAX_SEC. */
+function errandPace(a, g, layout) {
+  const tiles = (card, from, to) => findPath(card, from.col, from.row, to.col, to.row, to).length;
+  let sec;
+  if (a.card === g.card) sec = tiles(a.card, a, g) / WALK_TILES_PER_SEC;
+  else {
+    const out = slotOf(a.card, "door"), into = slotOf(g.card, "door"), way = routeBetween(layout, a.card, g.card);
+    if (!out || !into || !way) return 1;
+    sec = (tiles(a.card, a, out) + tiles(g.card, into, g)) / WALK_TILES_PER_SEC + routeLength(way) / STREET_PX_PER_SEC;
+  }
+  return Math.max(1, sec / ERRAND_MAX_SEC);
 }
 
 function snap(a) { const c = tileCenter(a.col, a.row); a.x = c.x; a.y = c.y; }
@@ -66,14 +86,14 @@ function legEnd(a, g) {
 function stepAlongPath(a, dt) {
   const next = a.path[0];
   a.dir = dirBetween(a.col, a.row, next.col, next.row);
-  a.moveProgress += WALK_TILES_PER_SEC * dt;
+  a.moveProgress += WALK_TILES_PER_SEC * paceOf(a) * dt;
   const from = tileCenter(a.col, a.row), to = tileCenter(next.col, next.row);
   const t = Math.min(a.moveProgress, 1);
   a.x = from.x + (to.x - from.x) * t;
   a.y = from.y + (to.y - from.y) * t;
   if (a.moveProgress >= 1) {
     a.col = next.col; a.row = next.row; a.x = to.x; a.y = to.y;
-    a.path.shift(); a.moveProgress = 0;
+    a.path.shift(); a.moveProgress = a.path.length ? a.moveProgress - 1 : 0;
     return true;
   }
   return false;
@@ -102,7 +122,7 @@ function nextStop(actors, a, errand) {
     const l = actors.get(name);
     const spot = l && l !== a && seatOf(l).card && visitSpot(actors, a, l);
     if (!spot) continue;
-    Object.assign(errand, { phase: "go", spot, seat: tileKey(seatOf(l)), listener: name, label: `@${name}`, timer: 0, waited: 0 });
+    Object.assign(errand, { phase: "go", pace: 0, spot, seat: tileKey(seatOf(l)), listener: name, label: `@${name}`, timer: 0, waited: 0 });
     return true;
   }
   return false;
@@ -128,20 +148,23 @@ export function updateActor(a, p, dt, layout, actors = new Map()) {
     // The receiver left the hall: turn back. It moved to another place: go there instead.
     if (e.listener && e.phase === "go") {
       const l = actors.get(e.listener);
-      if (!l) { if (!nextStop(actors, a, e)) e.phase = "back"; }
+      if (!l) { if (!nextStop(actors, a, e)) { e.phase = "back"; e.pace = 0; } }
       else if (tileKey(seatOf(l)) !== e.seat) {
         const spot = visitSpot(actors, a, l);
-        if (spot) { e.spot = spot; e.seat = tileKey(seatOf(l)); }
+        // Followed from a standstill it is a new walk; on the way, the pace stays.
+        if (spot) { e.spot = spot; e.seat = tileKey(seatOf(l)); if (a.state !== "walk") e.pace = 0; }
       }
     }
   }
   const g = goalOf(a, p);
+  // Set once, as each walk starts: no change of pace on the way.
+  if (a.errand && a.errand.phase !== "talk" && !a.errand.pace && a.card) a.errand.pace = errandPace(a, g, layout);
 
   if (a.street) {
     const pts = routeBetween(layout, a.street.from, a.street.to);
     if (!pts) return; // the room is not laid out yet: wait where they are
     walkFrame(a);
-    a.street.d += STREET_PX_PER_SEC * dt;
+    a.street.d += STREET_PX_PER_SEC * paceOf(a) * dt;
     const pos = pointAlong(pts, a.street.d);
     a.sx = pos.x; a.sy = pos.y; a.dir = pos.dir;
     if (!pos.end) return;
@@ -197,7 +220,7 @@ export function updateActor(a, p, dt, layout, actors = new Map()) {
       else { a.errand.phase = "talk"; a.errand.timer = ERRAND_TALK_SEC; }
     } else if (a.errand.phase === "talk") {
       a.errand.timer -= dt;
-      if (a.errand.timer <= 0 && !nextStop(actors, a, a.errand)) a.errand.phase = "back";
+      if (a.errand.timer <= 0 && !nextStop(actors, a, a.errand)) { a.errand.phase = "back"; a.errand.pace = 0; }
     } else a.errand = null;
   }
   const st = a.errand ? "idle" : stateFor(g.mode);

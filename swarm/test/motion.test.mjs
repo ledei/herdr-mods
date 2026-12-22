@@ -177,16 +177,19 @@ const roomsOf = (n) => {
 };
 
 /** Sends one errand from a room to a room and follows it until the sender is home. Returns what went wrong, or null. */
-function visit(layout, from, to, dt = 0.25) {
+function visit(layout, from, to, dt = 0.05) {
   const actors = new Map();
   const pl = new Map([["s", place(from, seatOf(from))], ["r", place(to, seatOf(to))]]);
   const step = () => stepActors(actors, pl, dt, { layout });
   step();
   if (!startErrand(actors, "s", "r", "found a problem")) return "did not start";
   const s = actors.get("s"), home = pl.get("s"), seat = pl.get("r");
-  let talked = false, prev = null;
+  let talked = false, prev = null, walked = 0;
   for (let t = 0; t < 600 && s.errand; t += dt) {
     step();
+    // One way, there or back, takes about 12 s at the most.
+    walked = s.errand && s.errand.phase !== "talk" ? walked + dt : 0;
+    if (walked > 12.2) return `one way takes over 12 s (${s.errand.phase})`;
     if (s.card && s.state === "walk") {
       const own = [home, seat].some((q) => q.card === s.card && q.col === s.col && q.row === s.row);
       if (!own && !isWalkable(s.card, s.col, s.row)) return `walked through furniture at ${s.card} ${s.col},${s.row}`;
@@ -205,15 +208,17 @@ function visit(layout, from, to, dt = 0.25) {
 }
 
 for (const n of [3, 15, 40]) {
-  test(`a message is walked over and back between every pair of ${n} rooms`, () => {
+  test(`a message is walked over and back between every pair of ${n} rooms, each way within 12 s, at 650, 900 and 1700`, () => {
     const ids = roomsOf(n);
-    const layout = layoutHall(ids, 1700, Infinity);
     assert.equal(ids.length, n);
     const bad = [];
-    for (const from of ids) for (const to of ids) {
-      if (from === to) continue;
-      const why = visit(layout, from, to);
-      if (why) bad.push(`${from} -> ${to}: ${why}`);
+    for (const width of [650, 900, 1700]) {
+      const layout = layoutHall(ids, width, Infinity);
+      for (const from of ids) for (const to of ids) {
+        if (from === to) continue;
+        const why = visit(layout, from, to);
+        if (why) bad.push(`${width}: ${from} -> ${to}: ${why}`);
+      }
     }
     assert.deepEqual(bad.slice(0, 5), [], `${bad.length} bad pairs`);
   });
@@ -364,4 +369,52 @@ test("a saved hall that drops an agent's room puts the agent at its placement", 
     stepActors(actors, new Map([["a", home]]), 0.05, { layout: without });
     assert.deepEqual([a.card, a.col, a.row, a.street], ["smith-2:a", home.col, home.row, null], when);
   }
+});
+
+/** The pace of each walking step of one actor: px moved in the hallway, and how long each walking frame is shown. */
+function gait(layout, placements, name, start, dt = 0.01) {
+  const actors = new Map();
+  const step = () => stepActors(actors, placements, dt, { layout });
+  step();
+  start(actors);
+  const a = actors.get(name), legs = [];
+  let leg = null, frame = null, since = 0, prev = null;
+  for (let t = 0; t < 120; t += dt) {
+    step();
+    const phase = a.errand?.phase ?? (a.state === "walk" ? "move" : null);
+    if (a.state !== "walk") { prev = null; continue; }
+    if (!leg || leg.phase !== phase) { leg = { phase, street: [], frames: [] }; legs.push(leg); frame = a.frame; since = 0; prev = null; }
+    since += dt;
+    if (a.frame !== frame) { leg.frames.push(since); frame = a.frame; since = 0; }
+    if (a.street && prev) leg.street.push(Math.abs(a.sx - prev[0]) + Math.abs(a.sy - prev[1]));
+    prev = a.street ? [a.sx, a.sy] : null;
+  }
+  return legs;
+}
+const mean = (list) => list.reduce((x, y) => x + y, 0) / list.length;
+/** Full steps only: a corner or the last step of a hallway is shorter. */
+const full = (street) => street.filter((d) => d > Math.max(...street) - 0.01);
+
+test("a long walk is brisk at one pace from door to door, and its steps keep up; a short one keeps today's pace", () => {
+  const ids = roomsOf(40), layout = layoutHall(ids, 650, Infinity);
+  const send = (from, to) => gait(layout, new Map([["s", place(from, seatOf(from))], ["r", place(to, seatOf(to))]]), "s",
+    (actors) => assert.ok(startErrand(actors, "s", "r")));
+  const long = send("keep", ids.at(-1)), short = send("keep", "smith-1:builder");
+  for (const [legs, brisk] of [[long, true], [short, false]]) {
+    assert.deepEqual(legs.map((l) => l.phase), ["go", "back"]);
+    for (const l of legs) {
+      const pace = mean(full(l.street)) / (150 * 0.01);
+      assert.ok(brisk ? pace > 1.5 : Math.abs(pace - 1) < 0.01, `pace ${pace}`);
+      assert.ok(full(l.street).length > l.street.length * 0.8, "one pace for the whole walk");
+      // The feet: one frame per 0.15 s at today's pace, faster by the same factor when hurrying (no sliding).
+      assert.ok(Math.abs(mean(l.frames) - 0.15 / pace) < 0.012, `frame ${mean(l.frames)} at pace ${pace}`);
+    }
+  }
+});
+
+test("walks that are not errands keep their calm pace however far they go", () => {
+  const ids = roomsOf(40), layout = layoutHall(ids, 650, Infinity);
+  const pl = new Map([["s", place("keep", "keep-1")]]);
+  const legs = gait(layout, pl, "s", () => pl.set("s", place(ids.at(-1), seatOf(ids.at(-1)))));
+  assert.ok(Math.abs(mean(full(legs[0].street)) - 1.5) < 0.01);
 });
