@@ -14,7 +14,7 @@ import { hideChat, postText, unreadCount } from '../mod/chat-state.js';
 const BIN = path.resolve(import.meta.dirname, '..', 'bin', 'herdr-swarm.mjs');
 const step = (n, name, owner, owns, done, after) =>
   `### Step ${n}: ${name}\n${owner ? `- owner: ${owner}\n` : ''}${owns ? `- owns: ${owns}\n` : ''}${done ? `- done: ${done}\n` : ''}${after ? `- after: ${after}\n` : ''}\n`;
-const GOOD = `# Plan\n\n${step(1, 'core', 'core-dev', 'src/core/', 'tests pass')}${step(2, 'ui', 'ui-dev', 'src/ui/', 'ok')}\n## Done when\n- \`npm test\` ends with 0 failures\n\n## Agents\n- size: medium\n- core-dev (builder): claude opus default, because it is the riskiest part\n- ui-dev (builder): claude sonnet default, because it is routine work\n- check (verifier): claude opus default, because it has to find what others missed\n\n## Proof\n- Level: Quick\n- Touches: none\n\n## Eval\n1. It works.\n`;
+const GOOD = `# Plan\n\n${step(1, 'core', 'core-dev', 'src/core/', 'tests pass')}${step(2, 'ui', 'ui-dev', 'src/ui/', 'ok')}\n## Done when\n- \`npm test\` ends with 0 failures\n\n## Agents\n- size: medium\n- core-dev (builder): claude opus high, because it is the riskiest part\n- ui-dev (builder): claude sonnet medium, because it is routine work\n- check (verifier): claude opus high, because it has to find what others missed\n\n## Proof\n- Level: Quick\n- Touches: none\n\n## Eval\n1. It works.\n`;
 
 function setup() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-gatefix-'));

@@ -81,7 +81,7 @@ The approval posts `@coordinator`. From that post until you call `swarm_report`,
 - `ask`: the choice is the person's (an outward action, money, taste). Give the default you go on with. When they answer: `answered`, with the numbers of the question and of their post.
 - `stopped`: a step that cannot be finished. Give the step, why, and what is needed.
 
-**The finish line is fixed.** "Done when" was approved with the plan. (checked) Only an `ask` with `finish_line` and the person's own "#<number> yes" changes it.
+**The finish line is fixed.** "Done when" was approved with the plan. (checked) Only an `ask` with `finish_line` and the person's own "#<number> yes" changes it. Then also change "## Done when" in the plan file to exactly the new text, or the report is refused.
 
 **Everything is proven three times:** each step, the whole, and the final version. [evidence.md](evidence.md) says how, and what runs at each level. The level can go up, never down, and the points under "Eval" stay as approved. (checked) No formal model (TLA+, Alloy, Lean) starts unless the approved plan names its rule. (checked)
 
@@ -90,9 +90,12 @@ The approval posts `@coordinator`. From that post until you call `swarm_report`,
    - For heavy Gemini-only fan-out in one worktree, spawn one `agy` worker with `nested_swarm: true`.
    - Repo setup, optional: `worktree_root` (set only if the user or repo names one, never guess), `setup` (command run in each new worktree before the worker wakes, e.g. `pnpm i`; a failure posts a blocked note and the worker stays asleep), `base` (ref the branches start from; `git fetch` runs first). `swarm_add` accepts the same three per worker. Each worktree is listed in `~/.nova/worktrees.md`.
 2. Wait event-driven. End your turn rather than polling `swarm_read`. Idle workers use 0 tokens and wake on `@name`, `@all`, `@coordinator` or `@group` (prefix matching `group-1`, `group-2`) via `swarm_post`.
-3. Unblock the team yourself. A blocked worker gets an answer from you or a teammate on the board. A worker or provider at its rate limit: `swarm_switch(swarm_id, name, provider="claude"|"auto")` (a name, a group prefix, or `"all"` with `only_provider`). It switches in place, same tab and worktree, with a redacted handoff. With `auto_failover: true` the watchdog does this for you. No provider left? The board says when the quota returns. The quest keeps its place: finish what does not need it, say on the board when it goes on, and end your turn.
+3. Unblock the team yourself. A blocked worker gets an answer from you or a teammate on the board. A worker or provider at its rate limit: `swarm_switch(swarm_id, name, provider="claude"|"auto")` (a name, a group prefix, or `"all"` with `only_provider`). To another model than the plan has it needs a `reason`, and is recorded as your decision. (checked) It switches in place, same tab and worktree, with a redacted handoff. With `auto_failover: true` the watchdog does this for you. No provider left? The board says when the quota returns. The quest keeps its place: finish what does not need it, say on the board when it goes on, and end your turn.
 4. Review each `TOUCHED:` post and proof. Choose between options yourself. Merge clean worktree branches one at a time on the local branch and re-run the final gates.
 5. **Test results.** A tester that did not build the step answers `VERIFIED`, `NOT VERIFIED` or `INCONCLUSIVE`, with the commit and the step. (checked) A `VERIFIED` also carries `proofs` (command, output, exit code, commit) and `touches` (what the change really touches), or it is refused. (checked) Inconclusive is not a pass, and a result no longer counts once the step's files change.
+   - A result counts only from a tester: the plan's line, or `workspace: "reviewer"` with a tester's role. A helper that only reads signs off with a plain `done`.
+   - A `NOT VERIFIED` stays until the same tester, or a newer commit, clears it.
+   - A `VERIFIED` of the whole quest covers a step that passed before and changed since, never one that nobody tested or that failed last. On a small job the one tester posts both.
 6. **Fixes end.** At most two fix rounds per step, and only one when a round fixes nothing. Then record the step as `stopped`, also when it needs the person (a missing login, say). The rest goes on. Never loosen or delete a test to get a pass.
 7. **A last look at the whole.** When everything is merged, start a fresh tester that built and tested none of it. It is the judge: give it what the person asked for, the approved design, the points and the commit, never the builders' reports or your summary. It uses the result as the person would, sends one of `answers` for each point, runs "Done when" on the final commit and answers `VERIFIED <commit> whole quest` with its `proofs`. A problem it finds is fixed, and then everything runs again on the new final commit.
    Does the quest change how agents behave? Then also give a real task to agents that are not told it is a test.
@@ -104,6 +107,8 @@ When every building step is VERIFIED on the final code, or stopped, call `swarm_
 - the proof for each line of "Done when": command and result. Say "it works" only about what a saved proof shows;
 - what was built, step by step, and what was not checked;
 - what the next quest can learn: what the Council changed, how many fix rounds, how long the proof took, what the person corrected. Add those lines to `quest-lessons.md` in the project's notes too.
+
+The report is refused, and says what to do, while files in the steps' paths are uncommitted, a newer branch is left out, or a file that no step owns changed after the last test of the whole. (checked) "Put back" at its end means that an older session saved the quest without what was approved: restart that session.
 
 Then stop. The person reviews.
 
@@ -180,7 +185,7 @@ Rules the check enforces:
 - Two steps whose `owns` overlap (the same path, or one inside the other) need an `after` between them, directly or through other steps. `after` takes a step number (`Step 1`), an owner, or a step title.
 - After a Council, **What the Council settled** has a `Disputed:` line for every dispute, with both sides by `@name` and `Settled as <choice>, because <evidence>`, or `- Disputed: none`. "None" is refused while a dispute is open, and so is "none, except ...". Without a Council (one researcher) the section is optional.
 - More than 5 steps with no `after` is a warning: the Council asks the person to confirm the order. At most 5 workers run at once.
-- **Done when** names at least one command. **Agents** has the size (small, medium or large; small only with `small_job`) and a line for every step's owner and at least one tester, verifier, reviewer or judge: provider, model, effort (minimal, low, medium, high, xhigh, max, or `default`) and a reason. Every board under **Approved designs** is saved with the quest.
+- **Done when** names at least one command. **Agents** has the size (small, medium or large; small only with `small_job`) and a line for every step's owner and at least one tester, verifier, reviewer or judge: provider, model, effort (low, medium, high, xhigh, and for claude max) and a reason. `default` is only for a provider that lists none, as codex. Every board under **Approved designs** is saved with the quest.
 - **Proof** says what the work touches (`saved data`, `sign-in`, `payments`, `privacy`, `same time`, or `none`). Any of them makes the level Strict, and a lower level than the work needs is refused. **Eval** has at least one numbered point. See [evidence.md](evidence.md).
 - Write headings as `### Step N: name`. Do not use other fields or reorder the lines inside a step.
 

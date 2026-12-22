@@ -35,6 +35,7 @@ import {
   nativeAgyConversation,
   readPlan,
   readPosts,
+  SWARM_ID_RE,
   resolveSwitchTargets,
   stripAt,
   swarmDir,
@@ -46,10 +47,10 @@ import {
   writeMembers,
   writePlan,
 } from '../lib/store.mjs';
-import { EFFORTS, isChecker, startAs } from '../lib/agents.mjs';
+import { EFFORTS, isChecker, leavesPlan, parseAgents, startAs } from '../lib/agents.mjs';
 import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecision } from '../lib/decisions.mjs';
 import { clock, quotaOf, readUsage, usedUp } from '../lib/quota.mjs';
-import { VERDICT_RULE, changedFiles, parseVerdict, reportResults, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
+import { VERDICT_RULE, changedFiles, commitsToOrder, notInFinal, ownedByNobody, parseVerdict, reportResults, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
 import { AREAS, BUILDER_PROOF, CHECK_NAMES, PROOF_RULE, evidenceReport, gatherEvidence, onlyApprovedModels, proofLevel, readDiff, readEvidence, readProof, readSkipped } from '../lib/evidence.mjs';
 import { RULES, checkSmallJob, frozenAtApproval, keepEval, keepFinishLine, newRules, pipelineFailures, stepsToProve } from '../lib/pipeline.mjs';
 import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
@@ -58,7 +59,8 @@ const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 // The person's posts are from "user" (as on native boards); agents may not use these senders or kinds.
 const PERSON = 'user';
 const RESERVED_SENDERS = new Set([PERSON, 'person', 'you', 'council']);
-const RESERVED_KINDS = new Set(['approved', 'report', 'decision', 'switched']);
+const RESERVED_KINDS = new Set(['approved', 'report']);
+const RULES_KINDS = new Set(['decision', 'switched']); // only on a quest with these rules: an older one goes on as it did
 // Before approval only read-only roles may start.
 const READ_ROLES = new Set(['researcher', 'reviewer', 'verifier']);
 const sha256 = (text) => createHash('sha256').update(String(text)).digest('hex');
@@ -82,7 +84,8 @@ function defaultExec(file, args, opts = {}) {
       },
       (err, stdout, stderr) => {
         const res = {
-          code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
+          // 124 stopped by the time limit, 127 never started, as in a shell: neither is an answer of the program, as 1 is.
+          code: err ? (typeof err.code === 'number' ? err.code : err.killed || err.signal ? 124 : 127) : 0,
           stdout: String(stdout ?? ''),
           stderr: String(stderr ?? ''),
         };
@@ -642,7 +645,7 @@ export function createServer({
         const returns = usedUp(readUsage(appHome), m.provider, m.model, now())?.until;
         const text = autoSwitched
           ? `@coordinator [auto-failover] @${wName} hit ${autoSwitched.from} quota and seamlessly switched to ${autoSwitched.to} (same worktree & context, continuing now).`
-          : `@coordinator [rate-limit] @${wName} hit ${m.provider} quota (${rl.message || 'rate limited'}). Switch with swarm_switch(swarm_id="${swarmId}", name="${wName}", provider="${nextProvider || 'claude'}").${returns ? ` Without a switch it can go on ${clock(returns)}.` : ''}`;
+          : `@coordinator [rate-limit] @${wName} hit ${m.provider} quota (${rl.message || 'rate limited'}). Switch with swarm_switch(swarm_id="${swarmId}", name="${wName}", provider="${nextProvider || 'claude'}"${plan?.agents ? ', reason="its quota is used up"' : ''}).${returns ? ` Without a switch it can go on ${clock(returns)}.` : ''}`;
 
         const entry = appendPost(appHome, swarmId, {
           ts: now(),
@@ -838,7 +841,7 @@ export function createServer({
   // The steps of the plan's markdown file ("### Step N: name" blocks); [] with no file, an unreadable one, or the generated plan.md.
   function planFileSteps(plan) {
     if (!plan?.planFile) return [];
-    try { return parseSteps(fs.readFileSync(plan.planFile, 'utf8')); } catch { return []; }
+    return parseSteps(readText(plan.planFile));
   }
 
   // The plan's steps for the Quest panel, each with the workers doing it (see stepFor), from every brief on the board.
@@ -1109,7 +1112,9 @@ export function createServer({
     if (beforeApproval(plan) && workspace !== 'reviewer') {
       throw new Error(`The plan is not approved yet (stage ${stageOf(plan)}), so only read-only researchers and reviewers can start: use workspace: "reviewer". Research first, write the plan, call swarm_propose, then wait at the Council for the person to approve. Writers start after approval.`);
     }
-    const role = String(args.role || (workspace === 'reviewer' ? 'verifier' : 'worker')).trim() || 'worker';
+    // The plan's line says what an agent is. One it does not name is a tester when it is started as one, or for a step; else it only reads.
+    const reads = start && !start.planned && !args.step ? 'researcher' : 'verifier';
+    const role = String((start?.planned && start.role) || args.role || (workspace === 'reviewer' ? reads : 'worker')).trim() || 'worker';
     if (beforeApproval(plan) && !READ_ROLES.has(role.toLowerCase())) {
       throw new Error(`The plan is not approved yet (stage ${stageOf(plan)}), so a "${role}" cannot start: before approval only role researcher, reviewer or verifier (workspace "reviewer") may run.`);
     }
@@ -1261,6 +1266,8 @@ export function createServer({
     }
 
     if (decision) postDecision(swarmId, { kind: 'made', ...decision, undo: `swarm_kill ${name}` });
+    // It starts as planned after all, so an earlier failure is no reason any more to start it in another way.
+    else if (start?.planned && plan.agentFailures?.[start.planned]) updatePlan(appHome, swarmId, (p) => { delete p.agentFailures?.[start.planned]; });
     const logPath = path.join(paths.logsDir, `${name}.log`);
     const briefEnvelope = buildWorkerBrief({
       swarmId,
@@ -1406,7 +1413,7 @@ export function createServer({
     const from = stripAt(args.from).toLowerCase();
     if (RESERVED_SENDERS.has(from)) throw new Error(`from "${from}" is reserved: the person posts from the Quest panel and the Council only on approval, never through swarm_post.`);
     const kind = String(args.kind ?? '').trim().toLowerCase(); // " Report" is the kind "report": check and store one spelling
-    if (RESERVED_KINDS.has(kind)) throw new Error(`kind "${kind}" is reserved for the Council's approval, swarm_report, swarm_decide and swarm_switch.`);
+    if (RESERVED_KINDS.has(kind) || (RULES_KINDS.has(kind) && SWARM_ID_RE.test(args.swarm_id) && newRules(readPlan(appHome, args.swarm_id)))) throw new Error(`kind "${kind}" is reserved for the Council's approval, swarm_report, swarm_decide and swarm_switch.`);
     return runSwarmPost({ ...args, kind: kind || undefined });
   }
 
@@ -1445,8 +1452,11 @@ export function createServer({
     }
     let note = null;
     const member = person ? null : membersData.members?.[from];
-    const tested = newRules(plan) && member ? parseVerdict(args.text)?.commit : null;
-    const commit = tested ? await findCommit(plan, membersData.members, tested) : null; // asks git, so before the lock
+    const said = newRules(plan) && member ? parseVerdict(args.text) : null;
+    const tested = said?.commit ?? null;
+    const found = said ? await findCommit(plan, membersData.members, tested ?? 'HEAD') : null; // asks git, so before the lock
+    const git = said && hasGit(plan, membersData.members, found.git);
+    const commit = said && { ...found, git, silent: git && !found.git };
     const brought = person ? null : await bringEvidence(plan, membersData.members, args, { from, commit, said: tested }); // git and files, so before the lock
     const seat = (member || brought) && newRules(plan) && env.HC_TERMINAL_ID ? seatIn(swarmId, env.HC_TERMINAL_ID) : from; // asks ps
     const entry = withSwarmLock(appHome, swarmId, () => {
@@ -1462,6 +1472,8 @@ export function createServer({
         result = takeVerdict(member, args, { told: member.briefSeq > approved, commit, steps: [...new Set(steps.map((s) => s.id))], ownStep: member.step ? stepFor(planFileSteps(plan), { step: member.step })?.id : null, evidence: plan.proof ? { ...brought?.evidence, git: brought?.git } : null });
         if (result.verdict) ownTerminal('test result');
         note = result.note ?? null;
+      } else if (from === 'coordinator' && newRules(plan) && !beforeApproval(plan) && parseVerdict(args.text)?.step) {
+        note = 'Posted, but not saved as a test result: only a tester gives one, in its own post.';
       }
       if (brought) {
         if (!member && from !== 'coordinator') throw new Error(`Not posted: @${from} is nobody in this quest, so its proof cannot count.`);
@@ -1503,7 +1515,8 @@ export function createServer({
       if (!/^[0-9a-f]{7,64}$/.test(name)) return { commit: ref };
       if (!known.has(name)) known.set(name, await findCommit(plan, members, name));
       const { git, sha, repo } = known.get(name);
-      if (git && !sha && name !== said) throw new Error(`Not posted: git does not know the commit ${name}.`); // takeVerdict refuses the one it names itself
+      if (!hasGit(plan, members, git)) return {}; // no git, so no commit either
+      if (!sha && name !== said) throw new Error(git ? `Not posted: git does not know the commit ${name}.` : 'Not posted: git did not answer, so post it again in a moment.'); // takeVerdict refuses the one it names itself
       return { commit: sha ?? name, ...(repo ? { repo } : {}) };
     };
     const proofs = [];
@@ -1516,9 +1529,6 @@ export function createServer({
     const git = (known.size ? [...known.values()][0] : await findCommit(plan, members, 'HEAD')).git;
     return { evidence: { ...given, proofs, answers }, git: hasGit(plan, members, git) };
   }
-
-  // A quest that has a commit or a worktree has git, also when git does not answer now: then its proofs still need a commit.
-  const hasGit = (plan, members, git) => git !== false || Boolean(plan.start) || Object.values(members ?? {}).some((m) => m?.repoRoot);
 
   /** The size of a log an agent names, undefined for one outside this quest's logs folder. */
   function logSize(id, file) {
@@ -1601,7 +1611,14 @@ export function createServer({
     return { delivered, skipped };
   }
 
-  const readText = (file) => { try { return fs.readFileSync(file, 'utf8'); } catch { return null; } };
+  /** A plan file as { text, sha }, null when it cannot be read: the text with plain line endings and no byte order mark, the sha of what is on disk. */
+  function readPlanFile(file) {
+    try {
+      const raw = fs.readFileSync(file, 'utf8');
+      return { text: raw.replace(/^\ufeff/, '').replace(/\r\n?/g, '\n'), sha: sha256(raw) };
+    } catch { return null; }
+  }
+  const readText = (file) => readPlanFile(file)?.text ?? null;
 
   function loadGatePlan(swarmId) {
     const id = assertValidSwarmId(swarmId);
@@ -1713,35 +1730,47 @@ export function createServer({
   }
 
   // The coordinator proposes the plan: the plan check runs, then the Council waits for the person.
-  function runSwarmPropose(args) {
+  async function runSwarmPropose(args) {
     const { id } = loadGatePlan(args.swarm_id);
     requireCoordinator(id, 'swarm_propose', 'post what the plan should say to @coordinator instead.');
-    return withSwarmLock(appHome, id, () => proposeLocked(args));
+    const propose = (models) => withSwarmLock(appHome, id, () => proposeLocked(args, models));
+    const result = propose();
+    return result.askModels ? propose(await listedModels()) : result; // asks agy, so outside the lock
   }
 
-  function proposeLocked(args) {
+  // The model names each provider lists, for a plan with "default" as a model; none for a provider that cannot be read.
+  async function listedModels() {
+    const all = await runSwarmModels().catch(() => ({}));
+    return Object.fromEntries(['claude', 'agy', 'codex'].map((p) => [p, (all[p] ?? []).map((m) => m.id).filter((m) => m !== 'default')]));
+  }
+
+  function proposeLocked(args, models) {
     const { id, plan } = loadGatePlan(args.swarm_id);
     if (plan.approval === false) throw new Error('This quest has approval switched off: nothing to propose.');
     if (!beforeApproval(plan)) throw new Error(`The plan is already approved (stage ${stageOf(plan)}): nothing to propose.`);
     const generated = path.join(swarmDir(appHome, id), 'plan.md');
     const failures = [];
     let text = '';
+    let planSha = null;
     if (!plan.planFile || plan.planFile === generated) failures.push('plan_file is not set to a real plan: write the plan as a .md file and pass it to swarm_plan as plan_file (the generated plan.md does not count)');
     else {
-      try { text = fs.readFileSync(plan.planFile, 'utf8'); } catch { failures.push(`plan_file ${plan.planFile} cannot be read`); }
+      const file = readPlanFile(plan.planFile);
+      if (file) ({ text, sha: planSha } = file);
+      else failures.push(`plan_file ${plan.planFile} cannot be read`);
     }
+    if (!models && newRules(plan) && Object.values(parseAgents(text)?.agents ?? {}).some((a) => a.model === 'default')) return { askModels: true };
     const { disputes } = councilNow(id, plan);
     const round = plan.council?.round;
     const council = (round?.cites && round.members.length > 1) || Object.keys(disputes).length ? { disputes } : null;
     const check = text ? checkPlanFile(text, { cwd: plan.cwd, platform, council }) : { failures: [], warnings: [] };
-    if (text && newRules(plan)) failures.push(...pipelineFailures(text, { plan, questId: id, designs: readDesigns(swarmDir(appHome, id)) }));
+    if (text && newRules(plan)) failures.push(...pipelineFailures(text, { plan, questId: id, designs: readDesigns(swarmDir(appHome, id)), models }));
     failures.push(...check.failures, ...councilFailures(id, plan));
     questLog.propose(id, { ok: !failures.length, failures, warnings: check.warnings, planFile: plan.planFile });
     if (failures.length) return { swarmId: id, ok: false, failures, warnings: check.warnings, stage: stageOf(plan) };
     questLog.stage(id, { from: stageOf(plan), to: 'council', council: 'awaiting_approval', by: 'swarm_propose' });
     updatePlan(appHome, id, (p) => {
       p.stage = 'council';
-      p.council = { ...draftingCouncil(p), state: 'awaiting_approval', proposedAt: now(), planSha: sha256(text) };
+      p.council = { ...draftingCouncil(p), state: 'awaiting_approval', proposedAt: now(), planSha };
       p.updatedAt = now();
     });
     return { swarmId: id, ok: true, stage: 'council', warnings: check.warnings, next: 'Stop and wait at the Council: the person approves in the Quest panel. Do not spawn writers.' };
@@ -1779,8 +1808,8 @@ export function createServer({
     }
     const post = (kind, text) => appendPost(appHome, id, { ts: now(), from: 'council', to: ['coordinator'], text: `@coordinator ${text}`, channel: 'system', kind });
     // The person approves what was proposed: a plan file changed or broken since then goes back to drafting.
-    const text = readText(plan.planFile);
-    const changed = text === null || (plan.council.planSha ? sha256(text) !== plan.council.planSha : !checkPlanFile(text, { cwd: plan.cwd, platform }).ok);
+    const { text, sha: onDisk } = readPlanFile(plan.planFile) ?? { text: null };
+    const changed = text === null || (plan.council.planSha ? onDisk !== plan.council.planSha : !checkPlanFile(text, { cwd: plan.cwd, platform }).ok);
     if (changed) {
       const entry = post('system', 'The person pressed Approve, but the plan file changed since swarm_propose: the Council is back to drafting. Check the plan and call swarm_propose again, then wait.');
       const stage = Object.keys(readMembers(appHome, id)?.members ?? {}).length ? 'archive' : 'summons';
@@ -1789,14 +1818,14 @@ export function createServer({
       return { approved: false, entry };
     }
     // Checked after that, or someone reading an edited plan nobody proposed would be refused for ever.
-    if (sha && sha !== sha256(text)) throw new Error('The plan changed after you opened it. Nothing was approved: read the new version, then press Approve again.');
-    const frozen = newRules(plan) ? frozenAtApproval(text) : {};
+    if (sha && sha !== onDisk) throw new Error('The plan changed after you opened it. Nothing was approved: read the new version, then press Approve again.');
+    const frozen = newRules(plan) ? { ...frozenAtApproval(text), ...(start.sha ? { start: { repo: start.repo, sha: start.sha } } : {}) } : {};
     // One is there already when an earlier press was stopped before it saved the plan.
     const entry = readPosts(appHome, id).findLast((p) => p.kind === 'approved')
       ?? post('approved', 'The person approved the plan. Spawn the writers and verifiers now and run to the report without asking.');
     questLog.approve(id, { by: 'person', proposedAt: plan.council?.proposedAt });
     questLog.stage(id, { from: 'council', to: 'forge', council: 'approved', by: 'swarm_approve' });
-    updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'forge', council: { ...p.council, state: 'approved', approvedAt: now() }, ...frozen, ...(start.sha ? { start: { repo: start.repo, sha: start.sha } } : {}), updatedAt: now() }));
+    updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'forge', council: { ...p.council, state: 'approved', approvedAt: now() }, ...frozen, ...(newRules(plan) ? { approvedFields: Object.keys(frozen) } : {}), updatedAt: now() }));
     return { approved: true, entry };
   }
 
@@ -1854,31 +1883,42 @@ export function createServer({
   function reportText(text, plan, posts, tested, proven) {
     const { needsYou, decided, answered } = decisionBlocks(posts, { switches: newRules(plan), ...(tested ? { stopped: tested.stopped } : {}) });
     if (!newRules(plan) && !needsYou.length && !decided.length && !answered.length) return text;
+    const needs = [...needsYou, ...(tested?.needs ?? [])];
     const block = (title, lines) => [`## ${title}`, ...lines].join('\n');
     return [
-      block('Needs you', needsYou.length ? needsYou : ['- Nothing.']),
+      block('Needs you', needs.length ? needs : ['- Nothing.']),
+      ...(proven?.left.length ? [block('Not proven', proven.left)] : []),
       ...(plan.finishLine ? [block('Finish line', [plan.finishLine.text])] : []),
       ...(tested ? [block('Tested', tested.lines)] : []),
       ...(proven ? [proven.text] : []),
       text,
       ...(answered.length ? [block('You answered', answered)] : []),
       ...(decided.length ? [block('Decided for you', decided)] : []),
+      ...(plan.putBack ? [block('Put back', [`- ${plan.putBack.text}`])] : []),
     ].join('\n\n');
   }
 
   const gitIn = (dir) => (args) => exec('git', ['-C', dir, ...args], { timeout: 20000, allowFail: true });
 
-  /** A commit named by an agent, looked up in the quest's repositories: { git: false } without one, else { git, sha, repo }; sha is null when no repository has it. */
+  // A quest that has a commit or a worktree has git, also when git does not answer now: then its proofs still need a commit.
+  const hasGit = (plan, members, git) => git !== false || Boolean(plan.start) || Object.values(members ?? {}).some((m) => m?.repoRoot);
+
+  /** A commit named by an agent, looked up in the quest's repositories: { git: false } without one, { git: null } when git did not answer, else { git, sha, repo }; sha is null when no repository has it. */
   async function findCommit(plan, members, ref) {
     const dirs = [...new Set([plan.cwd || process.cwd(), ...Object.values(members ?? {}).map((m) => m.repoRoot)])].filter(Boolean);
     let git = false;
     for (const dir of dirs) {
       const top = await gitIn(dir)(['rev-parse', '--show-toplevel']);
-      if (top.code !== 0) continue;
+      if (top.code !== 0) {
+        if (top.code !== 128) git ||= null; // 128 is git's own "not a repository"
+        continue;
+      }
       git = true;
       const hit = await gitIn(dir)(['rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`]);
       if (hit.code === 0) return { git, sha: hit.stdout.trim(), repo: top.stdout.trim() };
+      if (hit.code !== 1 && hit.code !== 128) return { git: null, sha: null, repo: null }; // no answer, not "no such commit"
     }
+    if (git === null && (await exec('which', ['git'], { timeout: 3000, allowFail: true })).code === 1) git = false;
     return { git, sha: null, repo: null };
   }
 
@@ -1886,11 +1926,15 @@ export function createServer({
   async function codeSince(plan, final) {
     const { members } = readMembers(appHome, plan.id);
     const end = await findCommit(plan, members, final || 'HEAD');
+    if (end.git === null) throw new Error('Not reported yet: git did not answer, so nobody can say whether the tested code is the final code. Report again in a moment.');
     if (final !== null && !end.sha) throw new Error(`commit "${final}" is not a commit in this quest's repository. Leave it out to use the one that is checked out in ${plan.cwd}.`);
     const real = (dir) => { try { return fs.realpathSync(dir); } catch { return dir; } };
     const ends = new Map([[end.repo, end.sha]]);
     const changed = new Map();
-    for (const { post, step } of resultsToCompare(stepsToProve(plan, readText(plan.planFile)), readPosts(appHome, plan.id))) {
+    const loose = new Map();
+    const building = stepsToProve(plan, readText(plan.planFile));
+    const cwd = real(plan.cwd || process.cwd());
+    for (const { post, step } of resultsToCompare(building, readPosts(appHome, plan.id))) {
       const { repo, commit } = post.verdict;
       if (!repo) continue;
       const git = gitIn(repo);
@@ -1899,8 +1943,18 @@ export function createServer({
       // Apart, so an added path cannot switch off the whole-repository comparison of the approved ones.
       const files = [await since(step.owns), step.addedOwns?.length ? await since(step.addedOwns) : []];
       changed.set(`${post.seq}/${step.id}`, files.includes(null) ? null : [...new Set(files.flat())]);
+      if (!loose.has(post.seq)) {
+        const all = await since([]);
+        loose.set(post.seq, all && ownedByNobody(all, building, { cwd, top: repo }));
+      }
     }
-    return { sha: end.sha, repo: end.repo, git: end.git, ends, changed };
+    const tested = [...new Set(resultsToCompare(building, readPosts(appHome, plan.id)).map(({ post }) => post.verdict).filter((v) => v.repo === end.repo && v.commit).map((v) => v.commit))];
+    const outside = end.sha ? await notInFinal(gitIn(end.repo), end.sha, building, tested, { cwd, top: end.repo }) : { dirty: [], ahead: [], unknown: [] };
+    const older = new Set();
+    for (const { repo, a, b } of commitsToOrder(readPosts(appHome, plan.id))) {
+      if ((await gitIn(repo)(['merge-base', '--is-ancestor', a, b])).code !== 1) older.add(`${a} ${b}`); // 1 is "no"; no answer takes no "no" back
+    }
+    return { sha: end.sha, repo: end.repo, git: end.git, ends, changed, older, loose, outside: { ...outside, named: final !== null } };
   }
 
   // What the proof part of the report needs from git: the real change since the quest began, and for each proof about the
@@ -1937,13 +1991,26 @@ export function createServer({
     return found.code === 0 ? found.stdout.trim() : null;
   }
 
+  // Whether the author of a post has left the quest since: stopped, or another agent has its name now.
+  function hasLeft(id) {
+    const { members } = readMembers(appHome, id);
+    return ({ from, seq }) => !members[from] || members[from].status === 'killed' || members[from].briefSeq > seq;
+  }
+
   // Throws when a building step has no result that counts for the final code. Steps 6 and later add their own checks here.
-  function testedNow(plan, posts, { sha, changed }) {
-    const { failures, lines, stopped, passed } = reportResults(stepsToProve(plan, readText(plan.planFile)), posts, decisionsOf(posts).stopped, sha, (post, step) => changed.get(`${post.seq}/${step.id}`));
+  function testedNow(plan, posts, { sha, changed, older, loose, outside: { dirty, ahead, unknown, named } }) {
+    const { failures, lines, stopped, passed, needs } = reportResults(stepsToProve(plan, readText(plan.planFile)), posts, decisionsOf(posts).stopped, sha, (post, step) => changed.get(`${post.seq}/${step.id}`), { gone: hasLeft(plan.id), older: (a, b) => older.has(`${a} ${b}`), loose: (post) => loose.get(post.seq), lineSince: plan.finishLine?.changedBy });
+    const files = `${dirty.slice(0, 5).join(', ')}${dirty.length > 5 ? ` and ${dirty.length - 5} more` : ''}`;
+    // Naming the final commit says that what is not in it is left out; the person reads that.
+    if (dirty.length && named) needs.push(`- Not in the final commit: uncommitted changes in ${files}.`);
+    else if (dirty.length) failures.push(`- not committed: ${files}. Commit it and let a tester check it. Is it no part of this quest? Pass ${sha.slice(0, 7)} as commit, and the report says that it is left out`);
+    for (const what of unknown) (named ? needs : failures).push(`- git did not say whether there are ${what} in this quest's files${named ? '; they would not be in the final commit.' : `: report again. Still no answer? Pass ${sha.slice(0, 7)} as commit, and the report says so`}`);
+    if (ahead.length && named) needs.push(`- Not in the final commit: newer changes in this quest's files on branch ${ahead.slice(0, 5).join(', ')}.`);
+    if (ahead.length && !named) failures.push(`- branch ${ahead.slice(0, 5).join(', ')} has newer changes in this quest's files that are not in what is checked out in ${plan.cwd} (${sha.slice(0, 7)}). Which commit is the final one? Pass it as commit`);
     if (failures.length) {
       throw new Error(`Not reported yet: every building step needs a tester's VERIFIED for the code as it is at ${sha ? `the final commit ${sha.slice(0, 7)}` : 'the end'}.\n${failures.join('\n')}\nLet a tester check it again on that commit. Is the final commit not checked out in ${plan.cwd}? Pass it as commit. Does a step stay unfinished? Record it: swarm_decide with kind "stopped", its step, why, and what is needed; the report then opens with it.`);
     }
-    return { stopped, passed, lines: [`- final commit: ${sha ? sha.slice(0, 7) : 'not known, this is no git repository'}`, ...lines] };
+    return { stopped, passed, needs, lines: [`- final commit: ${sha ? sha.slice(0, 7) : 'not known, this is no git repository'}`, ...lines] };
   }
 
   /**
@@ -1962,7 +2029,7 @@ export function createServer({
       const reds = posts.filter((p) => p.evidence?.step === step.id).flatMap((p) => p.evidence.proofs.filter((x) => x.red).map((x) => ({ ...x, post: p.seq })));
       return {
         id: step.id,
-        title: step.name,
+        title: post?.verdict.step === 'whole' ? `${step.name}, tested again only with the whole quest` : step.name,
         result: post?.verdict.result ?? 'stopped',
         proofs: [...(post?.evidence?.proofs ?? []).filter((x) => !x.red).map((x) => ({ ...x, post: post.seq })), ...reds],
         builders: [...step.owners, ...writers.filter((w) => w.step === step.id).map((w) => w.name)],
@@ -2143,6 +2210,16 @@ export function createServer({
     const continueNow = args.continue_now !== false;
     const shouldAbort = Boolean(args.abort);
     const reason = args.reason ? String(args.reason).trim() : null;
+    // Before anyone is switched: with "all" either everyone may go or nobody does.
+    if (plan.agents && !reason) {
+      for (const wName of targets) {
+        const m = membersData.members[wName];
+        const provider = requestedProvider === 'auto' || !(requestedProvider || args.model) ? null : requestedProvider || m.provider;
+        if (provider === m.provider && !args.model) continue; // skipped below: it is there already
+        const left = leavesPlan(plan, { name: wName, ...m }, provider && { provider, model: args.model });
+        if (left) throw new Error(`Nobody was switched: for @${wName}, ${left}. To use another model, say why in reason: it is recorded as your decision.`);
+      }
+    }
 
     const mine = [];
     try {
@@ -2245,7 +2322,9 @@ export function createServer({
       watchedSwarms.get(swarmId)?.rateLimitAlerted?.delete(wName);
 
       const withModel = (provider, model) => (plan.agents && model ? `${provider} ${model}` : provider);
-      const postText = `Switched @${wName} from ${withModel(prevProvider, prevModel)} to ${withModel(targetProvider, m.model)} (same worktree & context preserved)${reason ? `: ${reason}` : plan.agents ? ', no reason given' : ''}${runs !== (m.effort ?? null) ? `. It runs ${runs ?? 'an unknown effort'}, not ${m.effort} as before` : ''}`;
+      const what = `Switched @${wName} from ${withModel(prevProvider, prevModel)} to ${withModel(targetProvider, m.model)} (same worktree & context preserved)`;
+      const effortLost = runs !== (m.effort ?? null) ? `. It runs ${runs ?? 'an unknown effort'}, not ${m.effort} as before` : '';
+      const postText = `${what}${reason ? `: ${reason}` : ''}${effortLost}`;
       const post = appendPost(appHome, swarmId, {
         ts: switchedAt,
         from: 'coordinator',
@@ -2254,6 +2333,8 @@ export function createServer({
         channel: 'system',
         kind: 'switched',
       });
+      const left = plan.agents && (leavesPlan(plan, { name: wName, ...m, provider: prevProvider, model: prevModel }, { provider: targetProvider, model: m.model }) ?? (effortLost && `the plan has ${m.effort}`));
+      if (left) postDecision(swarmId, { kind: 'made', what: `${what}${effortLost}`, why: reason ?? 'the provider did not take the effort', evidence: `#${post.seq}; ${left}`, undo: 'swarm_switch back', switched: post.seq });
 
       switched.push({
         name: wName,
@@ -2604,7 +2685,7 @@ export function createServer({
         provider: { type: 'string', enum: ['auto', 'claude', 'agy', 'codex'], description: 'Target provider (or "auto" to pick next installed fallback).' },
         only_provider: { type: 'string', enum: ['claude', 'agy', 'codex'], description: 'Only switch matched members currently running on this provider.' },
         model: { type: 'string', description: 'Optional target model override.' },
-        reason: { type: 'string', description: 'Optional reason recorded on the board and switch history.' },
+        reason: { type: 'string', description: 'Why, recorded on the board and in the switch history. Needed when the approved plan has another model for this worker: the switch is then recorded as your decision.' },
         continue_now: { type: 'boolean', description: 'Resume immediately with "Continue." after handoff checkpoint (default true).' },
         abort: { type: 'boolean', description: 'Abort an active busy turn and wait for idle before switching (default false).' },
       },
@@ -2715,7 +2796,7 @@ export function createServer({
       const post = { from: p.from, kind: p.kind, text };
       const before = said.get(p.from) ?? [];
       if (p.kind === 'done') said.set(p.from, [post]);
-      else if (before[0]?.kind !== 'done' && /\b(done|finished|VERIFIED)\b/i.test(text)) said.set(p.from, [...before, post]);
+      else if (before[0]?.kind !== 'done' && /\b(done|finished|VERIFIED)\b/i.test(text)) said.set(p.from, [...before, post].slice(-20));
     }
     return [...said.values()].flat();
   }
@@ -2878,7 +2959,7 @@ Usage:
   herdr-swarm list                     List swarms under $HERDR_APP_HOME
   herdr-swarm status <swarm_id>        Inspect swarm status, rate limits, and stall diagnostics
   herdr-swarm read <swarm_id> [since]  Read board posts since sequence number
-  herdr-swarm switch <swarm_id> <name|all> [provider|auto] [model]  Switch worker(s) seamlessly to another provider/model
+  herdr-swarm switch <swarm_id> <name|all> [provider|auto] [model] [reason]  Switch worker(s) seamlessly to another provider/model
   herdr-swarm logs [swarm_id] [--tail N] [--follow] [--json]  Show the local quest debug log (see swarm/README.md)
   herdr-swarm studio [swarm_id] [cwd]  Print combined JSON snapshot for the Swarm Studio UI
 `;
@@ -3074,12 +3155,13 @@ async function runCli(argv) {
     return 0;
   }
   if (cmd === 'switch') {
-    if (!argv[1] || !argv[2]) throw new Error('usage: herdr-swarm switch <swarm_id> <name|all> [provider|auto] [model]');
+    if (!argv[1] || !argv[2]) throw new Error('usage: herdr-swarm switch <swarm_id> <name|all> [provider|auto] [model] [reason]');
     const payload = {
       swarm_id: argv[1],
       name: argv[2],
       provider: argv[3] || 'auto',
       ...(argv[4] ? { model: argv[4] } : {}),
+      reason: argv[5] || 'Switched by hand, from the command line',
     };
     console.log(JSON.stringify(await srv.callTool('swarm_switch', payload), null, 2));
     return 0;
