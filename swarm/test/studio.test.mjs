@@ -427,6 +427,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
       assert.equal(globalThis.__testWatches.length, wn + 1, "the tick re-arms");
       assert.ok(view.dirty || view.polling || globalThis.__testExecCalls.length > n1, "re-arming after an empty batch also refreshes");
       // A rejected watch clears the handle and retries from the tick after 5 s.
+      globalThis.__testPlanText = "{}"; // the Quest is there; only the watch fails
       view.watchSwarm("s-d", cx);
       globalThis.__testWatchReject = true;
       view.stopWatch();
@@ -442,6 +443,41 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
       view.watchRetryAt = 0;
       view.tick(cx);
       assert.equal(globalThis.__testWatches.length, wr + 1, "retry after 5 s");
+      delete globalThis.__testPlanText;
+      view.stopWatch();
+      // A deleted Quest: no error, no retry, and the poll still refreshes the panel.
+      view.watchFailLogged = false;
+      globalThis.__testWatchReject = true;
+      view.watchSwarm("s-gone", cx);
+      await flush();
+      delete globalThis.__testWatchReject;
+      const gone = globalThis.__testWatches.length;
+      assert.equal(view.watchFailLogged, false, "a deleted Quest's folder is no error");
+      view.watchRetryAt = 0;
+      view.polling = false;
+      view.lastRefreshAt = 0;
+      // Still named by a snapshot: not tried again.
+      globalThis.__testReply = JSON.stringify({ ok: true, swarms: [], selected: { swarmId: "s-gone", source: "herdr-swarm", members: {}, posts: [] } });
+      globalThis.__testWatchReject = true;
+      view.watchSwarm("s-gone", cx);
+      view.tick(cx);
+      await flush();
+      view.watchSwarm("s-gone", cx);
+      await flush();
+      delete globalThis.__testWatchReject;
+      assert.equal(globalThis.__testWatches.length, gone, "a folder that is gone is tried once");
+      view.polling = false;
+      view.lastRefreshAt = 0;
+      const nPoll = globalThis.__testExecCalls.length;
+      // Antigravity's own team: never watched, still polled.
+      globalThis.__testReply = JSON.stringify({ ok: true, swarms: [], selected: { swarmId: "agy:made-up", source: "agy-native", readOnly: true, plan: {}, members: {}, posts: [] } });
+      view.tick(cx);
+      await flush();
+      assert.equal(globalThis.__testExecCalls.length, nPoll + 1, "the poll goes on");
+      assert.equal(view.snapshot.selected.swarmId, "agy:made-up");
+      view.tick(cx);
+      await flush();
+      assert.equal(globalThis.__testWatches.length, gone, "nothing without a folder is watched");
       view.stopWatch();
       view.dirty = false;
       delete globalThis.__testReply;
