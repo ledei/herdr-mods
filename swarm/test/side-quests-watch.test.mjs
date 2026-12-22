@@ -265,6 +265,9 @@ test('closing keeps the plan the person approved; one that was changed since is 
 
 test('after a restart of the Mac the alert names who stopped and says how to start them again, with and without side quests', async () => {
   const s = await setup().approve();
+  await s.add('build-2', { step: '2' });
+  await s.post('build-2', 'finished'); // it stays, so the quest is watched all the time
+  await s.call('swarm_read', { reader: 'coordinator' });
   await s.add('build', { step: '1' });
   s.end('build', 'stopped_by_restart');
   s.srv.touchWatchdog(s.id);
@@ -279,8 +282,10 @@ test('after a restart of the Mac the alert names who stopped and says how to sta
   await s.call('swarm_kill', { name: 'build', force: true });
   await s.add('build', { step: '1' });
   s.end('build', 'exited');
+  await s.call('swarm_read', { reader: 'coordinator' }); // nothing else is left to tell
   await s.srv.runWatchdogTick();
   assert.equal(alerts().length, 2, 'it was started again and is gone again');
+  assert.doesNotMatch(alerts()[1], /unaddressed|unread/);
   const q = await timed();
   await q.add('build-1', { step: '1', lane: 'builder' }, 'housec');
   q.end('build-1', 'stopped_by_restart');
