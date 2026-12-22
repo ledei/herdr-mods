@@ -19,9 +19,11 @@ export function doing(n, card, { ring = false } = {}) {
   if (n.trouble) return n.trouble;
   if (ring) return "needs you";
   if (n.status === "done") return "done";
+  if (n.resting) return "paused";
+  if (card === "orchestrator" && n.isCoordinator) return "overseeing";
   if (n.status !== "working") return "waiting";
   if (card === "council") return "talking";
-  if (n.isCoordinator) return "coordinating";
+  if (n.isCoordinator || n.desk) return "coordinating";
   return /^lab/.test(card) ? "checking" : /^study/.test(card) ? "reading" : "working";
 }
 
@@ -33,7 +35,7 @@ export function screenRect(L, card) {
 
 const hits = (a, b) => a.left < b.left + b.width && b.left < a.left + a.width && a.top < b.top + b.height && b.top < a.top + a.height;
 /** On the far side of the Council table, or visiting the Keep: a name under the feet would cover the one in front. */
-const isAbove = (p) => (p.card === "council" && p.dir === "d") || (p.card === "keep" && Boolean(p.visitor));
+const isAbove = (p) => (p.card === "council" && p.dir === "d") || ((p.card === "keep" || p.card === "orchestrator") && Boolean(p.visitor));
 
 /**
  * The names to show: [{ name, key, color, focused, text, status, two, dot, left, top, width, height }]. people: { name,

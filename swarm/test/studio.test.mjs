@@ -235,6 +235,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     export const v_flex = () => globalThis.__testMakeEl("v_flex");
     export const ScrollHandle = { new: () => ({}) };
     export const TextView = { markdown: (id, md) => globalThis.__testMakeEl("textview").id(id).text(md) };
+    export const Button = { new: (id) => globalThis.__testMakeEl("button").id(id) };
     export const Popover = { new: (id) => globalThis.__testMakeEl("popover").id(id) };
     export const InputState = {
       new: (opts) => {

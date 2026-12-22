@@ -2,6 +2,10 @@
 // in rows (the approved GuildHouse board), and the hallways and the passage that join them.
 // Pure (no GPUI/Herdr imports) so it is unit-tested in Node. Units are art pixels (16 per tile) unless named *Pt.
 import { HALL } from "./hall-data.js";
+import { MAP_KEEP, VISITOR_SLOTS, orchestratorSlot } from "./side-view.js";
+
+/** Every room by name: the house's own, and the orchestrator's, which stands in the Keep's place when there are side quests. */
+const dataOf = (room) => (room === "orchestrator" ? MAP_KEEP : HALL[room]);
 
 export const TILE = 16;
 /** Card header strip (room name, who, "needs you"), in points at every scale so its text stays readable. */
@@ -29,7 +33,7 @@ export const SMITH_ROOMS = 6;
  */
 export const roomOf = (card) => String(card).split(":")[0];
 export const ownerOf = (card) => (String(card).includes(":") ? String(card).slice(String(card).indexOf(":") + 1) : null);
-export const roomData = (card) => HALL[roomOf(card)];
+export const roomData = (card) => dataOf(roomOf(card));
 /** What a card is for: keep, council, hearth, forge, archive, watch or pods. */
 export function kindOf(card) {
   const room = roomOf(card);
@@ -37,6 +41,7 @@ export function kindOf(card) {
   if (room.startsWith("study-")) return "archive";
   if (room === "lab") return "watch";
   if (room === "cottage") return "pods";
+  if (room === "orchestrator") return "keep";
   return room;
 }
 const key = (c, r) => `${c},${r}`;
@@ -47,7 +52,7 @@ export function blockedOf(card) {
   const room = roomOf(card);
   let s = blockedCache.get(room);
   if (!s) {
-    s = new Set((HALL[room]?.blocked ?? []).map(([c, r]) => key(c, r)));
+    s = new Set((dataOf(room)?.blocked ?? []).map(([c, r]) => key(c, r)));
     blockedCache.set(room, s);
   }
   return s;
@@ -73,7 +78,7 @@ export function tileXY(card, col, row) {
 
 /** Slot names of a room that start with `prefix-`, in number order (lounge-1, lounge-2, ...). */
 function numbered(room, prefix) {
-  return Object.keys(HALL[room]?.slots ?? {})
+  return Object.keys(dataOf(room)?.slots ?? {})
     .filter((k) => k.startsWith(`${prefix}-`) && /^\d+$/.test(k.slice(prefix.length + 1)))
     .sort((a, b) => Number(a.slice(prefix.length + 1)) - Number(b.slice(prefix.length + 1)));
 }
@@ -112,7 +117,7 @@ export function findPath(card, sc, sr, ec, er, own = null) {
 
 /** Which kind of room an agent works in, from its role, workspace and, without a role, its name (word starts, so "latest" is no test). A verifier wins over a reviewer. */
 export function homeRoom(n) {
-  if (n.isCoordinator) return "keep";
+  if (n.isCoordinator || n.desk) return "keep";
   // Role and workspace decide; the name is read only when no role is set (a writer named "tests" is still a writer).
   const text = n.role ? n.role : n.name || "";
   if (/\b(verif|warden|qa\b|test)/i.test(text)) return "watch";
@@ -142,7 +147,7 @@ export function memoToJson(memo) {
 }
 
 /** A card id this build can draw (an old hall.json may hold "summons", "forge1", "archive" and the like). */
-const SHARED = ["keep", "council", "hearth"];
+const SHARED = ["keep", "orchestrator", "council", "hearth"];
 const known = (c) => typeof c === "string" && (SHARED.includes(c) || (Object.hasOwn(HALL, roomOf(c)) && !SHARED.includes(roomOf(c)) && Boolean(ownerOf(c))));
 
 /**
@@ -184,6 +189,10 @@ function modeFor(status, kind) {
  *   researchers by stage; opts.awaitingApproval rings the Council. Optional: opts.smallJob (true: no Council, the plan
  *   waits in the Keep) and opts.stuck (names that can't go on but don't wait for the person, stuck or crashed: they keep
  *   their own room, without a ring).
+ * Side quests (side-view.js houses): opts.keep "orchestrator" puts the orchestrator's room where the Keep stands (same
+ *   size, so nothing else moves) and opts.reporting sends the orchestrator to its map; a node `visiting` stands there
+ *   before it, a node `resting` sits at the Hearth, a node `desk` sits at its own house's Keep. opts.side: a side quest's
+ *   house, which has no Council and no Hearth.
  */
 export function assignRooms(nodes, memo, opts = {}) {
   const list = Array.isArray(nodes) ? nodes : [];
@@ -195,28 +204,31 @@ export function assignRooms(nodes, memo, opts = {}) {
   const planReady = Boolean(opts.awaitingApproval);
   const smallJob = Boolean(opts.smallJob);
   const stuck = new Set(opts.stuck || []);
+  const side = Boolean(opts.side), keep = opts.keep === "orchestrator" ? "orchestrator" : "keep";
   const waitsForPerson = (n) => n.status === "blocked" && !stuck.has(n.name);
 
   // Who goes where, before seats: group name -> nodes.
-  const groups = { keep: [], archive: [], watch: [], forge: [], pods: [], hearth: [], council: [] };
+  const groups = { visit: [], keep: [], archive: [], watch: [], forge: [], pods: [], hearth: [], council: [] };
   const fallback = new Map();
   for (const n of list) {
-    const home = homeRoom(n), isStuck = stuck.has(n.name) && !n.isCoordinator, done = n.status === "done" && !isStuck;
+    const home = homeRoom(n), isStuck = stuck.has(n.name) && !n.isCoordinator, done = !side && !isStuck && (n.status === "done" || Boolean(n.resting));
     // The Council plans in the open: the coordinator and every read-only agent gather at its table until the plan is
     // approved, also those that have posted "done" (a report or a sign-off). One whose chat is closed does not.
-    const meets = stage === "council" && !smallJob && !n.gone && !isStuck && (n.isCoordinator || home === "archive" || n.workspace === "reviewer");
+    const meets = !side && stage === "council" && !smallJob && !n.gone && !n.resting && !isStuck && (n.isCoordinator || home === "archive" || n.workspace === "reviewer");
     fallback.set(n.name, done ? "hearth" : home);
-    if (n.status === "rate_limited" && !n.isCoordinator) groups.pods.push(n);
+    if (n.visiting) groups.visit.push(n);
+    else if (n.status === "rate_limited" && !n.isCoordinator) groups.pods.push(n);
     else if (meets) groups.council.push(n);
     else if (done) groups.hearth.push(n);
-    else if (waitsForPerson(n) && !n.isCoordinator && !smallJob) groups.council.push(n);
+    else if (waitsForPerson(n) && !n.isCoordinator && !smallJob && !side) groups.council.push(n);
     else groups[home].push(n);
   }
 
   // Shared rooms: candidate slots in the order they fill.
   const seatsIn = (card, prefix) => numbered(roomOf(card), prefix).map((slot) => ({ card, slot, ...slotOf(card, slot) }));
   const candidates = {
-    keep: [...seatsIn("keep", "keep"), ...seatsIn("keep", "stand")],
+    keep: [...seatsIn(keep, "keep"), ...seatsIn(keep, "stand")],
+    visit: keep === "orchestrator" ? VISITOR_SLOTS.map((slot) => ({ card: keep, slot, ...slotOf(keep, slot) })) : [],
     // The first people at the table sit apart (the board), so their names have room.
     council: [...[1, 3, 4, 6, 2, 5].map((i) => seatsIn("council", "council")[i - 1]), ...seatsIn("council", "stand")],
     hearth: seatsIn("hearth", "lounge"),
@@ -272,6 +284,7 @@ export function assignRooms(nodes, memo, opts = {}) {
   const table = groups.council.sort((a, b) => rank(a) - rank(b));
   for (const n of table.splice(candidates.council.length)) groups[fallback.get(n.name)].push(n);
   fill("council", table, lost);
+  fill("visit", groups.visit, lost);
   fill("keep", groups.keep, lost);
   fill("hearth", groups.hearth, lost);
   for (const n of groups.pods) own(n, "pods");
@@ -279,11 +292,19 @@ export function assignRooms(nodes, memo, opts = {}) {
   for (const n of groups.watch) own(n, "watch");
   for (const n of groups.forge) own(n, "forge");
 
+  // The coordinator reports: the orchestrator stands at the map. Its seat in the memo stays the desk.
+  const boss = opts.reporting && keep === "orchestrator" && list.find((n) => n.isCoordinator);
+  if (boss && placements.get(boss.name)?.card === keep) {
+    const slot = orchestratorSlot(true), { col, row, dir, nx, ny, kind } = slotOf(keep, slot);
+    placements.set(boss.name, { ...placements.get(boss.name), slot, col, row, dir, nx, ny, mode: modeFor(boss.status, kind) });
+  }
+
   // Build order: Keep and Hearth first (a saved hall without a Hearth gets it last, so no room moves), then rooms as they
-  // are first used, never removed.
-  for (const c of ["keep", "hearth", ...[...placements.values()].map((p) => p.card)]) if (!memo.built.includes(c)) memo.built.push(c);
+  // are first used, never removed. The orchestrator's room and the Keep take each other's place.
+  memo.built = memo.built.map((c) => (kindOf(c) === "keep" ? keep : c)).filter((c, i, all) => all.indexOf(c) === i);
+  for (const c of [keep, ...(side ? [] : ["hearth"]), ...[...placements.values()].map((p) => p.card)]) if (!memo.built.includes(c)) memo.built.push(c);
   for (const name of [...memo.seats.keys()]) if (!placements.has(name)) memo.seats.delete(name);
-  return { placements, overflow, freeDesk: null, needs, planReady: planReady && needs.has(smallJob ? "keep" : "council"), built: memo.built };
+  return { placements, overflow, freeDesk: null, needs, planReady: planReady && needs.has(smallJob ? keep : "council"), built: memo.built };
 }
 
 /**

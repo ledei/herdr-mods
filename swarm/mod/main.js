@@ -13,7 +13,9 @@ import {
 import {
   STAGE_W, STAGE_H, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, gateOf, nextQuestMap, providerMeta, questSummary, wrapUpHidden, wrapUpLines, wrapUpSeen,
 } from "./view-state.js";
-import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, roomData, ownerOf, tileXY, summonAt, wakesAt, SUMMON_SEC, TILE, BAR_PT } from "./hall.js";
+import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, roomData, ownerOf, kindOf, slotOf, tileXY, summonAt, wakesAt, SUMMON_SEC, TILE, BAR_PT } from "./hall.js";
+import { houses, sideView, screens, pauseControl } from "./side-view.js";
+import { tabRow, mapScreens, pauseLine, lineButton } from "./side-panel.js";
 import { NEED, signOf } from "./house.js";
 import { HousePeople, houseEls, peopleEls } from "./house-view.js";
 import { doing, labelRects } from "./labels.js";
@@ -56,6 +58,9 @@ function hexAlpha(hex, a) {
   const aa = Math.max(0, Math.min(255, Math.round(a * own * 255))).toString(16).padStart(2, "0");
   return `#${full}${aa}`;
 }
+
+/** A close that failed to copy the records: the quest pill writes it, so this panel can offer to close without them. */
+const NOT_CLOSED = "swarm.notclosed";
 
 const STEP_COLORS = { done: "#34d399", working: "#60a5fa", blocked: "#fbbf24" };
 function stepColor(status, p) { return STEP_COLORS[status] || "#2a3042"; }
@@ -144,6 +149,16 @@ export default class SwarmStudio extends View {
     this.hallFitKey = "";
     this.hallFit = null;
     this.hallWarm = false;
+    // Side quests: the house on screen ("main" or a side quest's id), each side house's rooms and seats, the reports
+    // waiting at the map, and what a Pause or a close said when it failed.
+    this.house = "main";
+    this.hallTurn = "";
+    this.sideMemos = new Map();
+    this.savedSides = {};
+    this.reports = [];
+    this.seenNames = null;
+    this.pauseError = null;
+    this.notClosed = null;
     // The Hall's clock (seconds) times the Keep's summon, played once per joining worker; other room life loops natively.
     this.hallClock = 0;
     this.summon = null;
@@ -254,6 +269,10 @@ export default class SwarmStudio extends View {
     const swarmId = st.swarmId || null;
     if (this.hallMemo.swarmId !== swarmId) {
       this.hallMemo = newHallMemo(swarmId);
+      this.enterHouse("main");
+      this.sideMemos = new Map();
+      this.savedSides = {};
+      this.seenNames = null;
       this.actors.clear();
       this.hearth = newHearth();
       this.hallSnap = null;
@@ -263,23 +282,65 @@ export default class SwarmStudio extends View {
     }
     if (this.hallPending && this.hallPending.swarmId === swarmId) {
       mergeMemo(this.hallMemo, this.hallPending.data);
+      this.savedSides = this.hallPending.data?.sides ?? {};
+      this.sideMemos = new Map();
       this.hallPending = null;
       this.hallRooms = null;
     }
-    if (this.hallSnap !== this.snapshot || !this.hallRooms) {
+    if (this.hallSnap !== this.snapshot || !this.hallRooms || this.hallTurn !== this.turnKey()) {
       this.hallSnap = this.snapshot;
-      this.hallRooms = assignRooms(st.hallNodes, this.hallMemo, { boardEmpty: !this.snapshot?.selected?.posts?.length, stage: st.readOnly ? null : this.snapshot?.selected?.plan?.stage || null, awaitingApproval: st.awaitingApproval,
-        smallJob: st.smallJob, stuck: st.hallNodes.filter((n) => n.trouble).map((n) => n.name) });
+      const split = houses(st.hallNodes, this.snapshot?.selected?.hallView), tabs = Object.keys(split.sides);
+      if (this.house !== "main" && !tabs.includes(this.house)) this.enterHouse("main");
+      this.hallTurn = this.turnKey();
+      const side = this.house !== "main";
+      let nodes = side ? split.sides[this.house] : split.main;
+      // A coordinator that reports stands at the map for as long as that takes, unless it is in the main hall already.
+      const from = side ? null : this.reports[0]?.name;
+      const visitor = from && !nodes.some((n) => n.name === from) && st.hallNodes.find((n) => n.name === from);
+      if (visitor) nodes = [...nodes, { ...visitor, visiting: true }];
+      const built = assignRooms(nodes, side ? this.sideMemo(this.house) : this.hallMemo, { boardEmpty: !this.snapshot?.selected?.posts?.length, stage: st.readOnly ? null : this.snapshot?.selected?.plan?.stage || null, awaitingApproval: st.awaitingApproval,
+        smallJob: st.smallJob, stuck: nodes.filter((n) => n.trouble).map((n) => n.name),
+        ...(side ? { side: true } : { keep: tabs.length ? "orchestrator" : "keep", reporting: Boolean(from) }) });
+      this.hallRooms = { ...built, nodes, tabs };
     }
     this.logHallRooms(swarmId);
     // Chat folded away: the Hall shows more of the house (about 70% of the panel instead of 42%); no room moves.
     const folded = this.chatFolded(swarmId);
-    const key = `${this.hallMemo.built.join(",")}|${Math.round(this.widthPt)}|${Math.round(this.heightPt || 0)}|${folded ? 1 : 0}`;
+    const memo = this.house === "main" ? this.hallMemo : this.sideMemo(this.house);
+    const key = `${this.house}|${memo.built.join(",")}|${Math.round(this.widthPt)}|${Math.round(this.heightPt || 0)}|${folded ? 1 : 0}`;
     if (key !== this.hallFitKey) {
       this.hallFitKey = key;
-      this.hallFit = fitStage(this.hallMemo.built, this.widthPt, this.heightPt, { folded });
+      this.hallFit = fitStage(memo.built, this.widthPt, this.heightPt, { folded });
     }
     return { ...this.hallRooms, ...this.hallFit };
+  }
+
+  turnKey() { return `${this.house}|${this.reports[0]?.name ?? ""}`; }
+
+  /** A side quest's house keeps its own rooms and seats, from hall.json when it was there. */
+  sideMemo(id) {
+    let memo = this.sideMemos.get(id);
+    if (!memo) {
+      memo = newHallMemo(this.hallMemo.swarmId);
+      mergeMemo(memo, this.savedSides[id]);
+      this.sideMemos.set(id, memo);
+    }
+    return memo;
+  }
+
+  /** Walks into another house: whoever is in it is already there, nobody walks in from the gate for it. */
+  enterHouse(id) {
+    this.reports = [];
+    this.pauseError = null;
+    if (id === this.house) return;
+    this.house = id;
+    this.actors.clear();
+    this.hearth = newHearth();
+    this.hallWarm = false;
+    this.hallRooms = null;
+    this.errandQueue = [];
+    this.summon = null;
+    this.said = new Set();
   }
 
   /**
@@ -304,7 +365,9 @@ export default class SwarmStudio extends View {
       return;
     }
     if (this.hallLoaded !== swarmId || this.hallMemo.swarmId !== swarmId || !this.hallMemo.built.length) return;
-    const json = JSON.stringify(memoToJson(this.hallMemo));
+    const sides = { ...this.savedSides };
+    for (const [id, memo] of this.sideMemos) if (memo.built.length) sides[id] = memoToJson(memo);
+    const json = JSON.stringify({ ...memoToJson(this.hallMemo), ...(Object.keys(sides).length ? { sides } : {}) });
     if (json === this.hallSaved) return;
     this.hallSaved = json;
     writeTextFile(file, json, this.hallDisk).then(() => { this.hallDisk = json; }).catch(() => {
@@ -407,10 +470,13 @@ export default class SwarmStudio extends View {
     this.queueErrands();
     const started = this.runErrands();
     // The first step after a swarm (re)loads places everyone; agents that join later walk in from the street.
-    const onJoin = (name) => { if (name !== "coordinator") this.summon = { name, at: this.hallClock }; };
+    // With several houses, somebody who comes from another house was not summoned: only a name never seen before was.
+    const seen = hall.tabs.length ? this.seenNames : null;
+    const onJoin = (name) => { if (name !== "coordinator" && !seen?.has(name)) this.summon = { name, at: this.hallClock }; };
     const lively = stepHearth(this.hearth, hall.placements, this.actors, dt, { reduced: this.reduceMotion });
     const moved = stepActors(this.actors, hearthPlacements(this.hearth, hall.placements), dt, { layout: hall.layout, walkIn: this.hallWarm, onJoin, instant: this.reduceMotion });
     this.hallWarm = true;
+    this.seenNames = new Set(st.hallNodes.map((n) => n.name));
     // The Keep's summon is drawn from the hall clock: repaint while it plays and once more when it ends.
     const summoning = Boolean(this.summon) && this.hallClock - this.summon.at < SUMMON_SEC;
     const ended = Boolean(this.summon) && !summoning;
@@ -425,7 +491,7 @@ export default class SwarmStudio extends View {
       else cx.notify(this.people);
     }
     // A talk (bubble) is timed by this loop: keep the fast step while one is open or waiting.
-    const talking = this.errandQueue.length > 0 || [...this.actors.values()].some((x) => x.errand || x.say);
+    const talking = this.errandQueue.length > 0 || this.reports.length > 0 || [...this.actors.values()].some((x) => x.errand || x.say);
     return moved || talking || (summoning && !this.reduceMotion) ? WALK_MS : WALK_IDLE_MS;
   }
 
@@ -442,6 +508,11 @@ export default class SwarmStudio extends View {
       if (post.from === "user" || post.as_person || post.kind === "brief") continue;
       if (now - (post.ts || now) > 90000) continue;
       const to = Array.isArray(post.to) ? post.to : [];
+      // A side quest's coordinator reports to the orchestrator: it comes to the map (runReport).
+      if (this.house === "main" && to.includes("coordinator") && this.leadsSideQuest(post.from)) {
+        this.reports.push({ name: post.from, text: String(post.text || ""), at: now, said: false });
+        continue;
+      }
       const names = to.filter((t) => t !== post.from && this.actors.has(t));
       if (to.includes("all") || names.length) {
         this.errandQueue.push({ from: post.from, to: to.includes("all") ? "all" : names, text: String(post.text || ""), at: now });
@@ -452,9 +523,10 @@ export default class SwarmStudio extends View {
 
   /** Starts the queued errands whose sender is free; returns true when one started (its bubble or walk needs a repaint). */
   runErrands() {
-    if (!this.errandQueue?.length) return false;
+    const reported = this.runReport();
+    if (!this.errandQueue?.length) return reported;
     const now = Date.now();
-    let started = false;
+    let started = reported;
     this.errandQueue = this.errandQueue.filter((e) => {
       if (!this.actors.has(e.from)) return false;
       // Waited too long, or Reduce motion: no walk, said at the desk. False while the sender is out or talking: keep it.
@@ -468,6 +540,28 @@ export default class SwarmStudio extends View {
       return false;
     });
     return started;
+  }
+
+  leadsSideQuest(name) {
+    const view = this.snapshot?.selected?.hallView;
+    return Boolean(view?.sideQuests?.length) && Object.hasOwn(view.members ?? {}, name) && this.snapshot.selected.members?.[name]?.role === "coordinator";
+  }
+
+  /** The first report: said once its coordinator and the orchestrator stand still, then both go back. True when it moved on. */
+  runReport() {
+    const report = this.reports[0];
+    if (!report) return false;
+    const a = this.actors.get(report.name), boss = this.actors.get("coordinator");
+    const late = Date.now() - report.at > 45000;
+    if (report.said ? !a || (!a.say && !a.errand) || late : late) {
+      this.reports.shift();
+      return true;
+    }
+    if (report.said || !a || a.street || a.state === "walk" || boss?.state === "walk") return false;
+    const beside = this.hallRooms?.nodes.find((n) => n.name === report.name)?.visiting;
+    // Beside the map already, it says it there; one that was in the hall walks over.
+    report.said = Boolean((!beside && !this.reduceMotion && startErrand(this.actors, report.name, ["coordinator"], report.text)) || sayAtDesk(this.actors, report.name, ["coordinator"], report.text));
+    return report.said;
   }
 
   swarmBin() {
@@ -712,8 +806,8 @@ export default class SwarmStudio extends View {
     });
   }
 
-  runSwarmCall(tool, payload, label, cx, onDone = null) {
-    this.runSwarmArgs(["call", tool, JSON.stringify(payload)], label, cx, onDone);
+  runSwarmCall(tool, payload, label, cx, onDone = null, onFail = null) {
+    this.runSwarmArgs(["call", tool, JSON.stringify(payload)], label, cx, onDone, onFail);
   }
 
   runSwarmArgs(args, label, cx, onDone = null, onFail = null) {
@@ -730,7 +824,7 @@ export default class SwarmStudio extends View {
           const msg = parsed?.error || res.stderr?.trim() || `exit ${res.code}`;
           notify({ title: `Quest: ${label} failed`, body: msg, level: "warning" });
           this.lastError = msg;
-          if (onFail) onFail(msg);
+          if (onFail) onFail(msg, parsed);
         } else {
           this.lastError = null;
           if (onDone) onDone(parsed?.data ?? parsed);
@@ -1156,7 +1250,7 @@ export default class SwarmStudio extends View {
    * nudge; a sleeper lies in the bed). `card` is null in a hallway; z orders back to front.
    */
   whoIsWhere(st, hall) {
-    const L = hall.layout, byName = new Map(st.hallNodes.map((n) => [n.name, n])), who = [];
+    const L = hall.layout, byName = new Map(hall.nodes.map((n) => [n.name, n])), who = [];
     for (const [name, pl] of hearthPlacements(this.hearth, hall.placements)) {
       const n = byName.get(name);
       if (!n) continue;
@@ -1182,10 +1276,11 @@ export default class SwarmStudio extends View {
 
   /** What the still house shows for who is where: { rooms: { card: lights, screen and sign }, key (changes when any of it does) }. */
   houseFacts(st, hall, who) {
-    const L = hall.layout, byName = new Map(st.hallNodes.map((n) => [n.name, n])), rooms = {};
+    const L = hall.layout, byName = new Map(hall.nodes.map((n) => [n.name, n])), rooms = {};
+    const desk = hall.nodes.find((n) => n.desk); // a side house's Keep is its coordinator's
     const planRoom = hall.planReady ? (st.smallJob ? "keep" : "council") : null;
     for (const id of Object.keys(L.cards)) {
-      const here = who.filter((w) => w.card === id), owner = byName.get(id === "keep" ? "coordinator" : ownerOf(id));
+      const here = who.filter((w) => w.card === id), owner = kindOf(id) === "keep" ? byName.get("coordinator") ?? desk : byName.get(ownerOf(id));
       const home = here.find((w) => w.n === owner), asleep = Boolean(home?.pose.sleep);
       rooms[id] = {
         lit: here.length > 0,
@@ -1199,7 +1294,16 @@ export default class SwarmStudio extends View {
         }),
       };
     }
+    if (rooms.orchestrator) rooms.orchestrator.map = this.mapArt();
     return { rooms, key: JSON.stringify(rooms) };
+  }
+
+  /** The castles on the map and what the large screens show; they move only while the orchestrator sits at its desk. */
+  mapArt() {
+    const view = this.snapshot?.selected?.hallView, a = this.actors.get("coordinator"), desk = slotOf("orchestrator", "keep-1");
+    const seated = Boolean(a) && a.card === "orchestrator" && !a.street && a.state !== "walk" && a.col === desk.col && a.row === desk.row;
+    const { graph, bars } = screens(view, { seated, reduced: this.reduceMotion });
+    return { castles: sideView(view).castles, graph, bars };
   }
 
   /** The people in the house: sprites, names, what they say, and a click area on each. Drawn by their own view (HousePeople). */
@@ -1214,10 +1318,10 @@ export default class SwarmStudio extends View {
     const hall = this.hallState(st), L = hall.layout, who = this.whoIsWhere(st, hall);
     const picked = this.focusedMember || (this.filter !== "all" ? this.filter : null); // nobody until the person picks somebody
     const names = who.filter((w) => w.n.name === picked || !(w.pose.sleep || (w.n.status === "done" && w.card === "hearth"))).map((w) => {
-      const { n, a, pl, card } = w, visitor = Boolean(card) && card !== pl.card, still = !a || a.state !== "walk";
+      const { n, a, pl, card } = w, visitor = Boolean(card) && (card !== pl.card || Boolean(n.visiting)), still = !a || a.state !== "walk";
       const word = doing(n, card, { ring: pl.ring });
       return {
-        name: n.isCoordinator ? "Coordinator" : n.name, key: n.name, color: n.providerMeta.color, card, visitor, settled: still, focused: n.name === picked,
+        name: n.title ?? (n.isCoordinator || n.desk ? "Coordinator" : n.name), key: n.name, color: n.providerMeta.color, card, visitor, settled: still, focused: n.name === picked,
         // Somebody on the way, or visiting, shows the name alone, unless they need somebody.
         status: NEED[word] || (w.settled && card) ? word : "", dir: w.settled ? pl.dir : w.pose.dir, hx: w.hx, hy: w.hy + (w.seated ? 6 : 0),
       };
@@ -1225,7 +1329,7 @@ export default class SwarmStudio extends View {
     // A new bubble is drawn unseen first and fades in with the next step.
     const said = (w, talk) => `${w.n.name}|${talk.label}|${talk.text}`, seen = this.said;
     const says = who.map((w) => ({ w, talk: bubbleOf(w.a) })).filter((x) => x.talk).map((x) => ({ ...x, fresh: !this.reduceMotion && !seen.has(said(x.w, x.talk)) }));
-    const summon = this.summon ? { fx: summonAt(this.hallClock - this.summon.at, { reduced: this.reduceMotion }), name: this.summon.name } : null;
+    const summon = this.summon && L.cards.keep ? { fx: summonAt(this.hallClock - this.summon.at, { reduced: this.reduceMotion }), name: this.summon.name } : null;
     const clicks = who.map((w) => ({ name: w.n.name, r: spriteRect(w.hx, w.hy, w.seated), press: (cx) => this.pressPerson(w.n, cx) }));
     const drawn = layer.children(peopleEls(L, { who, guests: this.hearth.guests, tags: labelRects(L, names), says, summon, clicks, reduced: this.reduceMotion }));
     this.said = new Set(says.map((x) => said(x.w, x.talk)));
@@ -1256,6 +1360,9 @@ export default class SwarmStudio extends View {
     const { rooms, key } = this.houseFacts(st, hall, this.whoIsWhere(st, hall));
     this.nextKey = key;
 
+    const view = this.snapshot?.selected?.hallView, sides = sideView(view);
+    const pause = this.pauseParts(st, view, sides);
+
     // "+ Spawn" is a button in the bar (every smith gets its own room, so there is no free desk to put it on).
     const openSpawn = (_e, cx) => { this.spawnOpen = true; cx.notify(); };
 
@@ -1268,19 +1375,86 @@ export default class SwarmStudio extends View {
         .child(st.now))
       .when(hall.overflow.length > 0, (el) => el.child(div().id("hall-overflow").h(16).px(6).flex().items_center().rounded(5)
         .bg("#0d1018dd").border_1().border_color(p.border).text_size(9.5).text_color("#cbd5e1").child(`+${hall.overflow.length} more`)))
+      .when(Boolean(pause.bar), (el) => el.child(pause.bar))
       .when(!st.readOnly, (el) => el.child(barPill("hall-spawn", "+ Spawn", openSpawn)))
       .child(div().flex_none().w(150).child(this.renderPlanPopover(st, p, st.progress)));
 
     const hallEl = div().id("studio-stage").relative().w(stageW).h(hall.hallH).flex_none().overflow_hidden().bg("#1c120b")
       .children(houseEls(L, { rooms, writing: this.writing, reduced: this.reduceMotion }))
+      .children(mapScreens(L, rooms.orchestrator?.map))
       .child(this.people || this.renderPeople());
-    const view = L.scroll
+    const stage = L.scroll
       ? div().id("hall-scroll").w(stageW).h(hall.viewH).overflow_y_scroll().child(hallEl)
       : div().id("hall-view").w(stageW).h(hall.viewH).overflow_hidden().child(hallEl);
 
     return v_flex().id("studio-stage-wrap").w_full().bg("#0a0c12").border_b(1).border_color(p.border)
       .child(bar)
-      .child(h_flex().w_full().justify_center().child(view));
+      .children(sides.show ? [tabRow(sides, this.house, (id, cx) => { this.enterHouse(id); this.paint(cx); this.wakePanel?.(); })] : [])
+      .children(pause.line ? [pause.line] : [])
+      .child(h_flex().w_full().justify_center().child(stage));
+  }
+
+  /**
+   * Pause and Resume: the whole quest's button for the bar, and the line under the tabs with the words and, in a side
+   * quest's house, that side quest's button. Only the person presses these (the command refuses an agent's terminal).
+   */
+  pauseParts(st, view, sides) {
+    const id = st.swarmId, live = !st.readOnly && !st.ended, whole = pauseControl(view?.paused);
+    const control = (key, button, name, args) => {
+      if (!live || !button) return null;
+      const label = `${button} ${name}`.trim(), busy = this.busyAction === label;
+      return lineButton(key, busy ? (button === "Pause" ? "Pausing…" : "Resuming…") : label, busy, (cx) => this.pauseQuest(args, label, cx));
+    };
+    const bar = control("hall-pause", whole.button, sides.show ? "all" : "",
+      whole.button === "Pause" ? ["pause", id] : ["resume", id, "--seen", view?.paused?.by]);
+    const tab = this.house === "main" ? null : sides.tabs.find((t) => t.id === this.house);
+    const words = tab ? [tab.reason, view?.paused && tab.pause.button === null && tab.pause.state !== "over" ? whole.words : tab.pause.words] : [view?.error, whole.words];
+    const own = tab && control("side-pause", tab.pause.button, tab.label, [tab.pause.button === "Pause" ? "pause" : "resume", id, tab.id]);
+    return { bar, line: pauseLine({ words, control: own, error: this.pauseError?.swarmId === id ? this.pauseError.text : null }) };
+  }
+
+  pauseQuest(args, label, cx) {
+    this.pauseError = null;
+    this.runSwarmArgs(args, label, cx, null, (msg) => {
+      this.pauseError = { swarmId: args[1], text: String(msg) };
+      this.lastError = null; // said in full under the button, not a second time in the alert
+    });
+  }
+
+  /**
+   * Stop everyone and remove the quest; its records are copied first. When that copy fails nobody is stopped, the words
+   * are kept for a card, and only then can the person close without the copy (`extra.withoutRecord`).
+   */
+  closeQuest(swarmId, extra, cx) {
+    this.runSwarmCall("swarm_kill", { swarm_id: swarmId, name: "all", ...extra }, "Wrap up", cx, (data) => {
+      this.forgetNotClosed(swarmId);
+      const said = data?.notSaved ? `Not saved: ${data.notSaved}` : data?.record?.dir ? `Records saved in ${data.record.dir}${data.record.note ? ` (${data.record.note})` : ""}` : null;
+      notify({ title: "Quest wrapped up", level: "success", ...(said ? { body: said } : {}) });
+    }, (msg, parsed) => {
+      if (parsed?.noRecord === true) this.notClosed = { swarmId, text: String(msg) };
+      else this.forgetNotClosed(swarmId);
+    });
+  }
+
+  forgetNotClosed(swarmId) {
+    if (this.notClosed?.swarmId === swarmId) this.notClosed = null;
+    if (shared(NOT_CLOSED)?.swarmId === swarmId) setShared(NOT_CLOSED, null);
+  }
+
+  /** The failed copy, from this panel or from the quest pill. "Close without saving" is never the first button. */
+  renderNotClosed(st, p, failed) {
+    return div().id("not-closed").w_full().flex_none().px(10).pt(6).child(
+      v_flex().w_full().px(10).py(8).gap(6).rounded(12).bg(p.card).border_1().border_color(hexAlpha("#f87171", 0.5)).shadow_sm()
+        .child(h_flex().gap(7).items_center()
+          .child(div().flex_1().text_size(12.5).font_semibold().text_color(p.fg).child("Not closed"))
+          .child(h_flex().id("not-closed-hide").size(21).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
+            .border_1().border_color(hexAlpha(p.border, 0.85)).bg(p.surface).text_color(p.muted)
+            .hover((h) => h.bg(p.raised).text_color(p.fg)).accessibility_label("Hide").tooltip("Hide")
+            .on_click((_e, cx) => { this.forgetNotClosed(st.swarmId); cx.notify(); }).child(svg("mods/swarm/assets/icons/close.svg").size(12).flex_none())))
+        .child(div().id("not-closed-words").role("alert").accessibility_label(failed.text).text_size(11.5).text_color(p.fg).child(failed.text))
+        .child(h_flex().gap(6).justify_end()
+          .child(this.pill("close-again", "Try again", true, p, (cx) => this.closeQuest(st.swarmId, {}, cx), { color: "#34d399" }))
+          .child(this.pill("close-without-saving", "Close without saving", false, p, (cx) => this.closeQuest(st.swarmId, { withoutRecord: true }, cx)))));
   }
 
   /** The Plan tab's document picker (design: QuestPlanDocs.dc.html): file icon, open doc, chevron, and "plan.md · N designs approved". */
@@ -1615,7 +1789,9 @@ export default class SwarmStudio extends View {
     // The person can hide it for this quest (shared state, so a reload keeps it) until a member joins or work turns unmerged.
     const lines = wrapUpLines(this.snapshot?.selected, st.workers);
     const hidden = shared(WRAP_HIDDEN) ?? {};
-    if (lines && !wrapUpHidden(hidden[st.swarmId], lines)) {
+    const failed = [this.notClosed, shared(NOT_CLOSED)].find((x) => x?.swarmId === st.swarmId && typeof x.text === "string");
+    if (failed) cards.push(this.renderNotClosed(st, p, failed));
+    else if (lines && !wrapUpHidden(hidden[st.swarmId], lines)) {
       const clean = lines.every((x) => x.ok);
       const hide = () => setShared(WRAP_HIDDEN, { ...(shared(WRAP_HIDDEN) ?? {}), [st.swarmId]: wrapUpSeen(lines) });
       cards.push(div().id("wrap-up").w_full().flex_none().px(10).pt(6).child(
@@ -1634,7 +1810,7 @@ export default class SwarmStudio extends View {
             .child(div().text_size(11.5).text_color(n.ok ? "#34d399" : "#fbbf24").child(n.state))))
           .child(h_flex().gap(6).justify_end()
             .child(this.pill("wrapup-stop", clean ? "Stop everyone and clean up" : "Stop everyone", true, p,
-              (cx) => this.runSwarmCall("swarm_kill", { swarm_id: st.swarmId, name: "all" }, "Wrap up", cx, () => notify({ title: "Quest wrapped up", level: "success" })), { color: "#34d399" })))));
+              (cx) => this.closeQuest(st.swarmId, {}, cx), { color: "#34d399" })))));
     }
     return cards;
   }
@@ -1840,6 +2016,7 @@ export default class SwarmStudio extends View {
     const spawnDrawer = !st.empty ? this.renderSpawnDrawer(st, p) : null;
     const composer = !st.empty ? this.renderComposer(st, p) : null;
 
+    const putBack = this.snapshot?.selected?.plan?.putBack?.text;
     const panel = v_flex().id("swarm-studio").size_full().min_h(0).bg(p.bg).text_color(p.fg)
       .on_size_change((size, cx) => {
         // Herdr reports window pixels; everything here is drawn in points, which the zoom scales.
@@ -1853,6 +2030,8 @@ export default class SwarmStudio extends View {
       .child(this.renderHeader(st, p))
       .children(alert ? [alert] : [])
       .children(approval ? [approval] : [])
+      .when(!st.empty && Boolean(putBack), (el) => el.child(div().id("plan-put-back").w_full().flex_none().px(10).py(4).role("status").accessibility_label(putBack || "")
+        .text_size(11).font_semibold().text_color(p.fg).child(putBack)))
       .when(st.empty, (el) => el.child(this.renderEmpty(st, p)))
       .when(!st.empty, (el) => el
         .child(this.viewMode === "plan" ? this.renderPlanStage(st, p) : this.viewMode === "tabs" ? renderTabs(st.swarmId, p, st.allNodes) : this.renderStudioStage(st, p))

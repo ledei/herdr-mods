@@ -1,9 +1,9 @@
-"""Bakes the approved orchestrator's room and castles (boards OrchestratorRoom and SideQuests) into
-swarm/mod/assets/orchestrator/, the way design/guild-house/bake.py bakes the house: the room is one picture with its
-furniture, pillars and shadows, in the Keep's format, and every art pixel is written 3 pixels wide. The furniture is also
-written on its own (to stand in front of people), and one castle per state. The pictures and scripts in room/, castles/,
-keep/ and tiles/ are the board's and the house's own, unchanged. Positions: MAP_KEEP in mod/side-view.js.
-Usage: python3 swarm/design/orchestrator/bake.py [out-dir]"""
+"""Bakes the approved orchestrator's room and castles (boards OrchestratorRoom and SideQuests) the way
+design/guild-house/bake.py bakes the house, and with its tiles: the room is one picture with its furniture, pillars and
+shadows in the Keep's format (mod/assets/house/room-orchestrator.png), every art pixel 3 pixels wide. The furniture is
+also written on its own (to stand in front of people), and one castle per state (mod/assets/hall/orchestrator/). The
+pictures and scripts in room/, castles/ and keep/ are the board's own, unchanged. Positions: MAP_KEEP in mod/side-view.js.
+Usage: python3 swarm/design/orchestrator/bake.py [out-dir, in place of mod/assets]"""
 import json, os, re, sys
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -11,13 +11,14 @@ sys.path.insert(0, os.path.join(HERE, '..', 'hall-rooms'))
 from pixlib import Canvas, load_png
 
 MOD = os.path.join(HERE, '..', '..', 'mod')
-OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(MOD, 'assets', 'orchestrator')
+ASSETS = sys.argv[1] if len(sys.argv) > 1 else os.path.join(MOD, 'assets')
+OUT, HOUSE = os.path.join(ASSETS, 'hall', 'orchestrator'), os.path.join(ASSETS, 'house')
 ROOM = json.loads(re.search(r'export const MAP_KEEP = (\{.*\});', open(os.path.join(MOD, 'side-view.js')).read()).group(1))
 LEFT, RIGHT, K, FRONT_H = 12, 16, 3, 6   # as the house bakes the Keep
 
 def art(name):
     return load_png(os.path.join(HERE, 'keep' if name.startswith('keep-') else 'room', name))
-def tile(n): return load_png(os.path.join(HERE, 'tiles', n + '.png'))
+def tile(n): return load_png(os.path.join(HERE, '..', 'guild-house', 'tiles', n + '.png'))
 
 def draw(c, src, x, y, k=1, w=None, h=None, sh=None):
     """src with its corner on (x, y), k canvas pixels per art pixel; w and h (art px) repeat or crop it; sh squeezes its height."""
@@ -44,9 +45,10 @@ def room():
     for x in (-8, w): at('post', x, 0, h=160)
     at('shade-left', w + 8, 0, h=160)
     for x in (-12, w - 4): at('bracket', x, 0)
-    c.save(os.path.join(OUT, 'room-orchestrator.png'))
+    c.save(os.path.join(HOUSE, 'room-orchestrator.png'))
 
 os.makedirs(OUT, exist_ok=True)
+os.makedirs(HOUSE, exist_ok=True)
 room()
 for f in sorted({f[0] for f in ROOM['furn']}): alone(art(f), f)
 for n in ('working-1', 'working-2', 'waiting', 'needs', 'done'): alone(load_png(os.path.join(HERE, 'castles', n + '.png')), n + '.png')

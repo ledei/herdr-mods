@@ -9,7 +9,7 @@
 //       working?: number,        agents working in it now
 //       needs?: [name],          who waits for the person
 //       waitsFor?: id,           the side quest it waits for
-//       reason?: string,         why it stopped
+//       reason?: string,         why it stopped, why it waits, or why nobody works in it
 //       steps?: { done, total },
 //       paused?: Pause } ] }
 //   Pause = { by: "you" | "quota", finishing?: [name], until?: ms }   finishing: still finishing their step ([] = nobody)
@@ -88,7 +88,7 @@ function wordsOf(q, all) {
   if (q.pause) return q.finishing ? "pausing" : "paused";
   if (q.state === "waiting") {
     const first = q.waitsFor && all.find((o) => o !== q && o.id === q.waitsFor && o.name !== "unknown");
-    return first ? `waits for ${cut(first.name)}` : "waiting";
+    return first ? `waits for ${cut(first.name)}` : q.reason ? `waiting: ${q.reason}` : "waiting";
   }
   return q.working === null ? "working" : `${q.working} working`;
 }
@@ -120,7 +120,7 @@ export function sideView(input, opts = {}) {
   return {
     show: true,
     main: { name: "Main hall", words: ask ?? (pause.state === "paused" ? (finishing ? "pausing" : "paused") : running), ask: Boolean(ask), dot: ask ? DOT.needs : DOT.done, pause },
-    tabs: all.map((q) => ({ id: q.id, name: q.name, label: cut(q.name), state: q.state, words: wordsOf(q, all), ask: q.state === "needs", dot: DOT[q.state], pause: pauseOf(q, input.paused, opts) })),
+    tabs: all.map((q) => ({ id: q.id, name: q.name, label: cut(q.name), state: q.state, words: wordsOf(q, all), reason: q.reason, ask: q.state === "needs", dot: DOT[q.state], pause: pauseOf(q, input.paused, opts) })),
     castles: all.map((q, i) => castle(q, i, n)),
   };
 }
@@ -152,4 +152,34 @@ export function screens(input, { seated = false, reduced = false } = {}) {
     if (active) put({ x: end, y: y - 1, w: 3, h: 3, blink: live });
   });
   return { code: { moves: live }, graph, bars };
+}
+
+// ---- who is in which house ----
+
+/**
+ * view-state's hallNodes, split by house with `selected.hallView` (side quests, plus `members`: agent name to side quest
+ * id). The main hall holds the orchestrator, everybody without a side quest, and whoever is done, waits for the person or
+ * rests because of a pause; a side quest's house holds the rest of its agents, its coordinator at the desk. Returns
+ * { main: [node], sides: { id: [node] } }. Without side quests and without a pause `main` is `nodes` itself.
+ */
+export function houses(nodes, view) {
+  const list = listOf(view), members = list.length && isObj(view.members) ? view.members : {};
+  const whole = knownPause(view?.paused) ? view.paused : null, quests = new Map(list.filter((q) => text(q?.id)).map((q) => [q.id, q]));
+  if (!quests.size && !whole) return { main: nodes, sides: {} };
+  const questOf = (name) => (Object.hasOwn(members, name) && quests.has(members[name]) ? members[name] : null);
+  const sides = Object.fromEntries([...quests.keys()].map((id) => [id, []])), main = [];
+  for (const n of nodes) {
+    if (n.isCoordinator) { main.push(quests.size ? { ...n, title: "Orchestrator" } : n); continue; }
+    const id = questOf(n.name), quest = id === null ? null : quests.get(id), leads = quest !== null && n.role === "coordinator";
+    const asks = !n.trouble && (n.status === "blocked" || names(quest?.needs).includes(n.name));
+    const pause = knownPause(quest?.paused) ? quest.paused : whole;
+    // Finishing is what the data says; when it says nothing, nobody is moved. A coordinator waits for its side quest.
+    const finishing = Array.isArray(pause?.finishing) ? names(pause.finishing) : null;
+    const rests = finishing !== null && !asks && !n.trouble && n.status !== "done" && n.status !== "rate_limited"
+      && !finishing.some((x) => x === n.name || (leads && questOf(x) === id));
+    const node = asks ? { ...n, status: "blocked" } : rests ? { ...n, resting: true } : n;
+    if (id === null || asks || rests || (n.status === "done" && !n.trouble)) main.push(node);
+    else sides[id].push(leads ? { ...node, desk: true } : node);
+  }
+  return { main, sides };
 }
