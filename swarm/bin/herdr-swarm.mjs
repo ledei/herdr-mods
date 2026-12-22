@@ -4537,10 +4537,10 @@ export function createServer({
           const planSteps = planStepsOf(plan, membersData.members, board);
           if (planSteps) {
             selected.planSteps = planSteps;
-            // Done proof older than the posts window still counts for a step.
+            // Done proof older than the posts window still counts for a step, and so does its stop.
             const first = selected.posts[0]?.seq ?? Infinity;
             const doers = new Set(planSteps.flatMap((s) => s.workers));
-            const earlier = board.filter((p) => p.seq < first && doers.has(p.from) && p.kind !== 'brief');
+            const earlier = board.filter((p) => p.seq < first && ((doers.has(p.from) && p.kind !== 'brief') || p.decision?.kind === 'stopped'));
             if (earlier.length) selected.earlierPosts = earlier;
           }
         } catch {

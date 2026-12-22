@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { decisionsOf } from '../lib/decisions.mjs';
-import { updateMembers } from '../lib/store.mjs';
+import { appendPost, updateMembers } from '../lib/store.mjs';
 import { GROWN, inShell, running, setup, sqBy, standIns, THREE_STEPS, timed, TWO, until } from './fake/side-run.mjs';
 
 // ---- Who may change the lists, and with what ----
@@ -217,6 +217,15 @@ test('the Hall gets what it shows: the side quests, who belongs to which, the pa
   assert.deepEqual([Object.keys(broken.hallView), broken.hallView.paused.by], [['error', 'paused'], 'you']);
   assert.match(broken.hallView.error, /side quests cannot be read/);
   assert.ok(broken.members.build, 'the rest of the panel stays');
+});
+
+test('a step that was stopped stays stopped for the panel, also when more posts came than it gets', async () => {
+  const s = await setup().approve();
+  const { seq } = await s.call('swarm_decide', { kind: 'stopped', step: '1', why: 'left out', what: 'your word' });
+  for (let i = 0; i < 130; i++) appendPost(s.appHome, s.id, { ts: Date.now(), from: 'coordinator', to: [], text: `note ${i}`, channel: 'general', kind: 'message' });
+  const selected = await snapshot(s);
+  assert.ok(selected.posts[0].seq > seq, 'the stop is older than the posts it gets');
+  assert.deepEqual((selected.earlierPosts ?? []).filter((p) => p.decision).map((p) => [p.seq, p.decision.kind, p.decision.step]), [[seq, 'stopped', '1']]);
 });
 
 test('the Hall of a quest without side quests has the field only while it is paused', async () => {
