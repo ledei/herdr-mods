@@ -23,7 +23,7 @@ export const orchestratorSlot = (reporting) => (reporting ? "map-1" : "keep-1");
 
 /** The board's tab colours. `words` and `ask` are the small line under a tab's name. */
 export const TAB_COLORS = { bg: "#0d1018", hover: "#151a26", picked: "#1c2232", name: "#c8cfdf", pickedName: "#ffffff", words: "#9aa5bd", ask: "#f5b86a" };
-const DOT = { working: "#60a5fa", needs: "#f5b04a", waiting: "#6b7488", done: "#3fbf80", stopped: "#6b7488", unknown: "#6b7488" };
+const DOT = { working: "#60a5fa", needs: "#f5b86a", waiting: "#6b7488", done: "#34d399", stopped: "#6b7488", unknown: "#6b7488" };
 /** Branch colours on the large screen (not for text). */
 const HUE = { working: "#5a9df5", needs: "#f5b04a", waiting: "#5d6675", done: "#3fbf80" };
 const STATES = ["working", "needs", "waiting", "done", "stopped"];
@@ -38,16 +38,18 @@ const cut = (s) => ([...s].length > 24 ? `${[...s].slice(0, 23).join("")}…` : 
 const knownPause = (p) => p?.by === "you" || p?.by === "quota";
 const listOf = (input) => (Array.isArray(input?.sideQuests) ? input.sideQuests : []);
 
-/** One side quest, checked. `still`: paused and nobody is finishing, so nothing new happens in it. */
+/** One side quest, checked. `still`: paused, and the data says nobody is at work in it. */
 function read(raw, wholePause) {
   const q = isObj(raw) ? raw : {}, needs = names(q.needs), working = count(q.working);
   let state = STATES.includes(q.state) ? q.state : "unknown";
   if (needs.length && (state === "working" || state === "waiting")) state = "needs";
   const over = state === "done" || state === "stopped", own = q.paused, any = own || wholePause;
   const pause = !over && knownPause(any) ? any : null;
-  const still = Boolean(pause) && (Array.isArray(pause.finishing) ? (own ? !pause.finishing.length : !pause.finishing.length || !working) : !(working > 0));
+  // Its own list of who is finishing decides; the whole quest's list may name agents from other side quests.
+  const still = Boolean(pause) && (pause === own && Array.isArray(own.finishing) ? !own.finishing.length : (Array.isArray(pause.finishing) && !pause.finishing.length) || working === 0);
+  const finishing = Boolean(pause) && !still && (working > 0 || (pause === own && names(own.finishing).length > 0));
   const done = count(q.steps?.done), total = count(q.steps?.total), steps = total > 0 && done !== null && done <= total ? { done, total } : null;
-  return { id: text(q.id), name: text(q.name) || "unknown", state, needs, working, steps, own, pause, over, still, waitsFor: text(q.waitsFor), reason: text(q.reason) };
+  return { id: text(q.id), name: text(q.name) || "unknown", state, needs, working, steps, own, pause, over, still, finishing, waitsFor: text(q.waitsFor), reason: text(q.reason) };
 }
 const quests = (input) => listOf(input).slice(0, MAX).map((q) => read(q, input.paused));
 /** The state a castle and a branch show: a stopped or paused-out one stands dark, like one that waits. */
@@ -61,6 +63,7 @@ function when(until, now) {
   const away = Math.round((day(d) - day(today)) / 86400000);
   if (away === 0) return `at ${time}`;
   if (away === 1) return `tomorrow at ${time}`;
+  if (away === -1) return `yesterday at ${time}`;
   return `${"Sun Mon Tue Wed Thu Fri Sat".split(" ")[d.getDay()]} ${d.getDate()} ${"Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ")[d.getMonth()]} at ${time}`;
 }
 
@@ -70,8 +73,8 @@ export function pauseControl(pause, { now = Date.now() } = {}) {
   if (pause.by !== "you" && pause.by !== "quota") return { state: "unknown", button: null, words: "Pause state unknown." };
   let why = "Paused by you.";
   if (pause.by === "quota") {
-    const back = when(pause.until, now);
-    why = `Paused at your quota limit. ${back ? `Quota comes back ${back}.` : "When the quota comes back is unknown."}`;
+    const back = when(pause.until, now), came = back && pause.until <= now ? "came" : "comes";
+    why = `Paused at your quota limit. ${back ? `Quota ${came} back ${back}.` : "When the quota comes back is unknown."}`;
   }
   const left = names(pause.finishing);
   const rest = !Array.isArray(pause.finishing) ? "What is still finishing is unknown." : left.length ? `Still finishing: ${some(left)}.` : "Nothing is still running.";
@@ -82,7 +85,7 @@ function wordsOf(q, all) {
   if (q.state === "needs") return q.needs.length ? `needs you: ${some(q.needs)}` : "needs you";
   if (q.state === "done" || q.state === "unknown") return q.state;
   if (q.state === "stopped") return q.reason ? `stopped: ${q.reason}` : "stopped";
-  if (q.pause) return q.still ? "paused" : "pausing";
+  if (q.pause) return q.finishing ? "pausing" : "paused";
   if (q.state === "waiting") {
     const first = q.waitsFor && all.find((o) => o !== q && o.id === q.waitsFor && o.name !== "unknown");
     return first ? `waits for ${cut(first.name)}` : "waiting";
@@ -111,16 +114,18 @@ export function sideView(input, opts = {}) {
   if (!n) return { show: false, main: null, tabs: [], castles: [] };
   const total = listOf(input).length, more = total - n, pause = pauseControl(input.paused, opts);
   const running = `${total} side quest${total === 1 ? "" : "s"}${more ? `, ${more} not shown` : ""}`;
-  const finishing = names(input.paused?.finishing).length || all.some((q) => q.pause && !q.still);
+  const finishing = names(input.paused?.finishing).length > 0 || all.some((q) => q.finishing);
+  const asking = all.filter((q) => q.state === "needs");
+  const ask = asking.length === 0 ? null : asking.length === 1 ? `${cut(asking[0].name)} needs you` : `${asking.length} side quests need you`;
   return {
     show: true,
-    main: { name: "Main hall", words: pause.state === "paused" ? (finishing ? "pausing" : "paused") : running, dot: DOT.done, pause },
+    main: { name: "Main hall", words: ask ?? (pause.state === "paused" ? (finishing ? "pausing" : "paused") : running), ask: Boolean(ask), dot: ask ? DOT.needs : DOT.done, pause },
     tabs: all.map((q) => ({ id: q.id, name: q.name, label: cut(q.name), state: q.state, words: wordsOf(q, all), ask: q.state === "needs", dot: DOT[q.state], pause: pauseOf(q, input.paused, opts) })),
     castles: all.map((q, i) => castle(q, i, n)),
   };
 }
 
-/** Finished steps out of the seven the screens have room for; full only when every step is. */
+/** Finished steps as lit blocks: one per step up to the seven the screens have room for, scaled above that; full only when every step is. */
 const lit = ({ done, total }) => (total <= BLOCKS ? done : Math.floor((done * BLOCKS) / total));
 
 /**
@@ -133,12 +138,12 @@ export function screens(input, { seated = false, reduced = false } = {}) {
   if (!n) return { code: { moves: false }, graph: [], bars: [] };
   const graph = [{ x: 29, y: 47, w: 72, h: 1, bg: "#d9a850" }, ...[29, 100].map((x) => ({ x: x - 1, y: 46, w: 3, h: 3, bg: "#ffdf98" }))], bars = [];
   all.forEach((q, i) => {
-    const st = shown(q), at = q.steps ? lit(q.steps) : 0, active = st === "working" && Boolean(q.steps) && q.steps.done < q.steps.total;
+    const st = shown(q), blocks = q.steps ? Math.min(q.steps.total, BLOCKS) : 0, at = q.steps ? lit(q.steps) : 0, active = st === "working" && Boolean(q.steps) && q.steps.done < q.steps.total;
     const h = n > 4 ? 1 : 2, row = 57 + i * (n > 4 ? 2 : n > 3 ? 2.75 : 3) + (n < 4 ? 1 : 0);
     bars.push({ x: 68, y: row, w: 2, h, bg: "#d9a850" });
-    if (q.steps) for (let k = 0; k < BLOCKS; k++) bars.push({ x: 72 + k * 4, y: row, w: 3, h, bg: k < at || (active && k === at) ? "#d9a850" : "#2c2618", blink: active && k === at && live });
+    for (let k = 0; k < blocks; k++) bars.push({ x: 72 + k * 4, y: row, w: 3, h, bg: k < at || (active && k === at) ? "#d9a850" : "#2c2618", blink: active && k === at && live });
     if (st === "unknown") return;
-    const gap = n > 4 ? 4.5 : n > 3 ? 5.5 : 7, y = Math.round(46 - gap * (n - i)) + 1, x = 34 + i * 3, end = x + 5 + (st === "done" ? BLOCKS : at) * 6;
+    const gap = n > 4 ? 4.5 : n > 3 ? 5.5 : 7, y = Math.round(46 - gap * (n - i)) + 1, x = 34 + i * 3, end = x + 5 + (st === "done" ? at || BLOCKS : at) * 6;
     const put = (b) => graph.push({ ...b, bg: HUE[st], quest: i });
     put({ x, y, w: 1, h: 47 - y });
     put({ x, y, w: Math.max(6, end - x), h: 1 });

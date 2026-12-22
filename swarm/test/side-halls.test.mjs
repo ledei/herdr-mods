@@ -105,7 +105,7 @@ test("1 to 5 side quests: a tab, a castle on the table and a row each, inside th
     assert.equal(v.show, true);
     assert.equal(v.tabs.length, n);
     assert.equal(v.castles.length, n);
-    assert.equal(v.main.words, n === 1 ? "1 side quest" : `${n} side quests`);
+    assert.equal(v.main.words, n === 1 ? "1 side quest" : "Quest 2 needs you"); // the second one asks, and the board's main tab says so
     assert.equal(s.bars.filter((b) => b.w === 2).length, n);
     for (const c of v.castles) assert.ok(c.x >= 126 && c.x + c.w <= 238, `castle at ${c.x}`);
     for (let i = 1; i < n; i++) assert.ok(v.castles[i].x >= v.castles[i - 1].x + 18, "castles apart");
@@ -275,7 +275,7 @@ test("a paused side quest keeps working until its agents finish, then stands sti
 
 // ---- readable ----
 
-test("tab and pause text is at least 4.5:1 on every background it can be on", () => {
+test("tab text, which the pause words use too, is at least 4.5:1 on every background it can be on", () => {
   const lum = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4))
     .reduce((s, c, i) => s + c * [0.2126, 0.7152, 0.0722][i], 0);
   const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
@@ -298,4 +298,54 @@ test("an odd pause of the whole quest changes nothing about a side quest and is 
 
 test("a side quest is never said to wait for itself", () => {
   assert.equal(words(quest({ state: "waiting", waitsFor: "s1" })), "waiting");
+});
+
+test("a side quest with fewer than seven steps is full when its steps are", () => {
+  const s = screens({ sideQuests: [quest({ state: "done", steps: { done: 4, total: 4 } })] }, WHO);
+  const blocks = s.bars.filter((b) => b.w === 3);
+  assert.equal(blocks.length, 4);
+  assert.ok(blocks.every((b) => b.bg === "#d9a850"));
+  const dots = s.graph.filter((b) => b.w === 3 && b.quest === 0), joins = s.graph.filter((b) => b.w === 1 && b.quest === 0);
+  assert.equal(joins[1].x, Math.max(...dots.map((d) => d.x)) + 1 + 5 - 0, "the line joins right after the last dot");
+  assert.equal(screens({ sideQuests: [quest({ state: "done", steps: undefined })] }, WHO).graph.filter((b) => b.w === 1 && b.quest === 0)[1].x, 34 + 5 + 7 * 6);
+});
+
+test("a pause stands a side quest still only when the data says nobody is at work", () => {
+  const of = (q, paused) => sideView({ paused, sideQuests: [quest(q)] }, { now });
+  for (const v of [of({ working: undefined, paused: { by: "you" } }), of({ working: undefined }, { by: "you" }), of({ working: undefined }, { by: "you", finishing: ["engine"] })])
+    assert.equal(v.castles[0].file, "working-1.png");
+  for (const v of [of({ working: 0, paused: { by: "you" } }), of({ paused: { by: "you", finishing: [] } }), of({ working: 0 }, { by: "you", finishing: ["engine"] }), of({}, { by: "you", finishing: [] })]) {
+    assert.equal(v.castles[0].file, "waiting.png");
+    assert.equal(v.tabs[0].words, "paused");
+  }
+  assert.equal(of({ working: undefined, paused: { by: "you" } }).tabs[0].words, "paused");
+  assert.equal(of({ paused: { by: "you" } }).tabs[0].words, "pausing");
+  assert.equal(of({ paused: { by: "you", finishing: ["engine"] } }).main.words, "1 side quest");
+  assert.equal(of({ working: undefined }, { by: "you" }).main.words, "paused");
+});
+
+test("a quota time that has passed is said in the past", () => {
+  const say = (until) => pauseControl({ by: "quota", until, finishing: [] }, { now }).words;
+  assert.equal(say(at(22, 8, 0)), "Paused at your quota limit. Quota came back at 08:00. Nothing is still running.");
+  assert.equal(say(at(21, 14, 20)), "Paused at your quota limit. Quota came back yesterday at 14:20. Nothing is still running.");
+  assert.equal(say(at(15, 14, 20)), "Paused at your quota limit. Quota came back Tue 15 Dec at 14:20. Nothing is still running.");
+});
+
+test("someone waiting for you turns a working or waiting side quest into one that needs you, not a finished one", () => {
+  for (const state of ["working", "waiting"]) {
+    const v = sideView({ sideQuests: [quest({ state, needs: ["engine"] })] });
+    assert.equal(v.tabs[0].state, "needs");
+    assert.equal(v.castles[0].file, "needs.png");
+  }
+  assert.equal(sideView({ sideQuests: [quest({ state: "done", needs: ["engine"] })] }).tabs[0].state, "done");
+});
+
+test("the main tab says who needs you, as the board does", () => {
+  const v = sideView({ sideQuests: [quest({ name: "Trust", state: "needs" }), quest({ id: "s2" })] });
+  assert.deepEqual([v.main.words, v.main.ask, v.main.dot], ["Trust needs you", true, "#f5b86a"]);
+  assert.equal(v.tabs[0].dot, "#f5b86a");
+  assert.equal(sideView(many(1)).main.ask, false);
+  assert.equal(sideView(many(1)).main.dot, "#34d399");
+  assert.equal(sideView({ sideQuests: [quest({ state: "needs" }), quest({ id: "s2", state: "needs" })] }).main.words, "2 side quests need you");
+  assert.equal(sideView({ sideQuests: [quest({ state: "done" })] }).tabs[0].dot, "#34d399");
 });
