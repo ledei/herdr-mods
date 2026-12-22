@@ -80,7 +80,7 @@ Only for a plan with "## Side quests" (`skill/quest/side-quests.md`); every othe
 - `lib/side-quests.mjs` holds the rules and is pure: no clock, files, git or processes. The engine saves its lists in `side-quests.json` (steps with their lanes, files, cases, the journey) and asks git before the lock, never inside it. When the lists changed in between, it asks again.
 - `swarm_propose` checks the section and `approve` saves the lists. `swarm_add` takes a step and a lane. `swarm_post` records what a builder changed and what a tester checked, only from a saved test result. `swarm_report` waits until every side quest is finished or stopped.
 - No orchestrator is needed to go on: `sideTick` gives back the places of agents that are gone, wakes a coordinator whose next step changed, and pauses at the quota limit. One process does it: the orchestrator's, or the first side coordinator's when it is gone.
-- The panel gets `selected.hallView` from `hallView`: `{ paused?, sideQuests, members }`, only `paused` in a quest without side quests, or `{ error }` in words when the lists cannot be read.
+- The panel gets `selected.hallView` from `hallView`: `{ paused?, sideQuests, members }`, only `paused` in a quest without side quests, or `{ error, paused? }` when the lists cannot be read, with the error in words.
 
 ## Closing
 
