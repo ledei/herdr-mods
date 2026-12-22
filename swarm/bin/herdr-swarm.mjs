@@ -837,7 +837,7 @@ export function createServer({
   // The steps of the plan's markdown file ("### Step N: name" blocks); [] with no file, an unreadable one, or the generated plan.md.
   function planFileSteps(plan) {
     if (!plan?.planFile) return [];
-    try { return parseSteps(fs.readFileSync(plan.planFile, 'utf8')); } catch { return []; }
+    return parseSteps(readText(plan.planFile));
   }
 
   // The plan's steps for the Quest panel, each with the workers doing it (see stepFor), from every brief on the board.
@@ -1548,7 +1548,14 @@ export function createServer({
     return { delivered, skipped };
   }
 
-  const readText = (file) => { try { return fs.readFileSync(file, 'utf8'); } catch { return null; } };
+  /** A plan file as { text, sha }, null when it cannot be read: the text with plain line endings and no byte order mark, the sha of what is on disk. */
+  function readPlanFile(file) {
+    try {
+      const raw = fs.readFileSync(file, 'utf8');
+      return { text: raw.replace(/^\ufeff/, '').replace(/\r\n?/g, '\n'), sha: sha256(raw) };
+    } catch { return null; }
+  }
+  const readText = (file) => readPlanFile(file)?.text ?? null;
 
   function loadGatePlan(swarmId) {
     const id = assertValidSwarmId(swarmId);
@@ -1673,9 +1680,12 @@ export function createServer({
     const generated = path.join(swarmDir(appHome, id), 'plan.md');
     const failures = [];
     let text = '';
+    let planSha = null;
     if (!plan.planFile || plan.planFile === generated) failures.push('plan_file is not set to a real plan: write the plan as a .md file and pass it to swarm_plan as plan_file (the generated plan.md does not count)');
     else {
-      try { text = fs.readFileSync(plan.planFile, 'utf8'); } catch { failures.push(`plan_file ${plan.planFile} cannot be read`); }
+      const file = readPlanFile(plan.planFile);
+      if (file) ({ text, sha: planSha } = file);
+      else failures.push(`plan_file ${plan.planFile} cannot be read`);
     }
     const { disputes } = councilNow(id, plan);
     const round = plan.council?.round;
@@ -1688,7 +1698,7 @@ export function createServer({
     questLog.stage(id, { from: stageOf(plan), to: 'council', council: 'awaiting_approval', by: 'swarm_propose' });
     updatePlan(appHome, id, (p) => {
       p.stage = 'council';
-      p.council = { ...draftingCouncil(p), state: 'awaiting_approval', proposedAt: now(), planSha: sha256(text) };
+      p.council = { ...draftingCouncil(p), state: 'awaiting_approval', proposedAt: now(), planSha };
       p.updatedAt = now();
     });
     return { swarmId: id, ok: true, stage: 'council', warnings: check.warnings, next: 'Stop and wait at the Council: the person approves in the Quest panel. Do not spawn writers.' };
@@ -1725,8 +1735,8 @@ export function createServer({
     }
     const post = (kind, text) => appendPost(appHome, id, { ts: now(), from: 'council', to: ['coordinator'], text: `@coordinator ${text}`, channel: 'system', kind });
     // The person approves what was proposed: a plan file changed or broken since then goes back to drafting.
-    const text = readText(plan.planFile);
-    const changed = text === null || (plan.council.planSha ? sha256(text) !== plan.council.planSha : !checkPlanFile(text, { cwd: plan.cwd, platform }).ok);
+    const { text, sha: onDisk } = readPlanFile(plan.planFile) ?? { text: null };
+    const changed = text === null || (plan.council.planSha ? onDisk !== plan.council.planSha : !checkPlanFile(text, { cwd: plan.cwd, platform }).ok);
     if (changed) {
       const entry = post('system', 'The person pressed Approve, but the plan file changed since swarm_propose: the Council is back to drafting. Check the plan and call swarm_propose again, then wait.');
       const stage = Object.keys(readMembers(appHome, id)?.members ?? {}).length ? 'archive' : 'summons';
@@ -1735,7 +1745,7 @@ export function createServer({
       return { approved: false, entry };
     }
     // Checked after that, or someone reading an edited plan nobody proposed would be refused for ever.
-    if (sha && sha !== sha256(text)) throw new Error('The plan changed after you opened it. Nothing was approved: read the new version, then press Approve again.');
+    if (sha && sha !== onDisk) throw new Error('The plan changed after you opened it. Nothing was approved: read the new version, then press Approve again.');
     const frozen = newRules(plan) ? frozenAtApproval(text) : {};
     // One is there already when an earlier press was stopped before it saved the plan.
     const entry = readPosts(appHome, id).findLast((p) => p.kind === 'approved')

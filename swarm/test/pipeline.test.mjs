@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createServer } from '../bin/herdr-swarm.mjs';
 import { readMembers, readPlan, readPosts, updatePlan } from '../lib/store.mjs';
 
@@ -119,6 +120,23 @@ test('rules: a quest made before them stays without, and swarm_plan keeps fields
   await s.replan({ failover: ['claude'] });
   await s.replan({ plan_file: '' });
   assert.equal(path.basename(s.plan().planFile), 'plan.md', 'a cleared plan_file does not come back');
+});
+
+test('rules: a plan file with Windows line endings goes from propose to report, and its sha is that of the file on disk', async () => {
+  for (const start of ['', '\ufeff']) {
+    const s = setup();
+    const text = start + PLAN.replaceAll('\n', '\r\n');
+    s.write(text);
+    await s.start();
+    assert.equal(await s.failures(), '');
+    const sha = createHash('sha256').update(fs.readFileSync(s.planFile)).digest('hex');
+    assert.equal(s.plan().council.planSha, sha);
+    await s.srv.approve(s.id, { sha });
+    assert.equal(s.plan().finishLine.text, '- `npm test` ends with 0 failures');
+    assert.deepEqual(s.plan().building.map((b) => [b.id, b.name, b.owns]), [['1', 'core', ['src/core']], ['2', 'ui', ['src/ui']]]);
+    await s.prove();
+    await s.call('swarm_report', { text: 'x' });
+  }
 });
 
 // ---- Decisions ----
