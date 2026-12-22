@@ -502,8 +502,8 @@ test('findings: what does not fit the form is refused with the right form, never
   });
   const posts = board([{ what: 'A' }, { what: 'B' }], []);
   const as = { by: null, posts };
-  refused([{ same: ['3.1'], outcome: 'dismissed', reason: 'x' }, { same: ['9.9'], outcome: 'acted on', why: 'y'.repeat(301) }], as, (e) => {
-    for (const fault of [/answer 1 has "reason"/, /answer 2: why is over 300/, /no finding #9\.9/]) assert.match(e.message, fault);
+  refused([{ same: ['3.1'], outcome: 'dismissed', reason: 'x' }, { same: ['9.9'], outcome: 'acted on', why: 'y'.repeat(301) }, { same: ['3.2'], outcome: 'later' }], as, (e) => {
+    for (const fault of [/answer 1 has "reason"/, /#3\.1 "A": it was dismissed without a why/, /#3\.2 "B": it has to be acted on or dismissed/, /answer 2: why is over 300/, /no finding #9\.9/]) assert.match(e.message, fault);
     return true;
   });
   for (const said of [/300 characters/, /true or false/, /no other key/]) assert.match(FINDINGS_RULE, said);

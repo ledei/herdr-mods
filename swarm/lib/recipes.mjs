@@ -286,12 +286,15 @@ export function readFindings(given, { by, posts }) {
     if (none.length) wrong.push(`there is no finding ${none.map((id) => `#${line(id)}`).join(', ')}. There ${known.length ? `are ${numbers(known)}` : 'are none yet'}`);
     return { same, outcome: x.outcome, ...only({ why: text(x, i, 'why'), checked: text(x, i, 'checked') }) };
   });
-  if (by && !wrong.length) return { by, found: read };
-  const all = read.flatMap((a) => a.same ?? []);
+  if (by) {
+    if (wrong.length) throw refuse(`${wrong.join('; ')}. ${form}`);
+    return { by, found: read };
+  }
+  const all = read.flatMap((a) => a.same);
   const twice = [...new Set(all.filter((id, i) => all.indexOf(id) < i))];
   if (twice.length) wrong.push(`${numbers(twice)} is in two of your answers: give each number one`);
-  if (wrong.length) throw refuse(`${wrong.join('; ')}. ${form}`);
   const { problems } = weighFindings(gatherFindings([...posts, { findings: { answers: read } }]).findings.filter((f) => all.includes(f.ids[0])));
+  if (wrong.length) throw refuse(`${[...wrong, ...problems].join('; ')}. ${form}`);
   if (problems.length) throw refuse(problems.join('; '));
   return { answers: read };
 }

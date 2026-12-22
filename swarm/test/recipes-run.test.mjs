@@ -472,6 +472,7 @@ test('challenge: asked for below Strict too when other code depends on the work,
   const both = await built(STRICT.replace('- others depend on: none', DEPENDS));
   const asked = await report(both).then(() => '', (e) => e.message);
   assert.equal(asked.match(/\(challenge\)/g).length, 1, 'Strict asks for it already');
+  assert.match(asked, /start a challenger on another model[^]*Let someone who did not build it run the others/);
 });
 
 test('challenge: one model is no challenge by several, so it is asked for or left out with a reason, and the report names that model', async () => {
@@ -535,7 +536,10 @@ test('challenge: a researcher that sends findings did not challenge the plan, no
   await challenger(t, 'red', 'opus');
   await challenger(t, 'blue', 'sonnet');
   assert.match((await found(t, 'red', [])).note, /does not count as a challenge of the plan: .*plan_file/);
+  t.write('\n');
   await replan(t, { plan_file: t.planFile });
+  assert.match((await found(t, 'red', [])).note, /plan_file/, 'nothing is written in it yet');
+  t.write(planOf(LINKED));
   assert.match((await t.call('swarm_propose')).challenge.so_far, /^Nobody looked/);
   assert.equal((await found(t, 'red', [])).note, undefined);
   await found(t, 'blue', []);
@@ -571,8 +575,9 @@ test('challenge: an older proof, saved without its model, counts with the one it
 test('challenge: a Strict plan without a recipe needs two models as well, and a shared maker is named there too', async () => {
   const s = await built(planText({ steps: [{ id: 1 }] }).replace('- Level: Quick\n- Touches: none', '- Level: Strict\n- Touches: payments'), { recipe: null });
   const skipped = ['review', 'edges', 'app', 'break', 'security', 'stress'].map((check) => ({ check, why: 'made-up quest' }));
-  await challenged(s, 'red', 'opus');
-  await assert.rejects(report(s, { skipped }), /a challenge by several models \(challenge\)\. Only claude opus looked/);
+  await reads(s, 'red', { role: 'reviewer', model: 'opus', ...looks });
+  await s.post('red', 'I read the change', { kind: 'review', proofs: [s.proof('challenge')] });
+  await assert.rejects(report(s, { skipped }), /a challenge by several models \(challenge\)\. Only claude opus looked[^]*Let someone who did not build it run them/);
   await challenged(s, 'blue', 'sonnet');
   await report(s, { skipped });
   assert.match(last(s), /## Challenge\n- The finished code: 2 models looked for what is wrong: claude opus and claude sonnet come from the same maker/);
