@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {
   stepActors, poseOf, startErrand, errandBlocked, lookAtViewer, talkSpot, spritePath, tileCenter, isSeated, spriteRect,
 } from "../mod/motion.js";
-import { layoutHall, slotOf, isWalkable, roomData } from "../mod/hall.js";
+import { layoutHall, slotOf, isWalkable, roomData, routeBetween, routeLength } from "../mod/hall.js";
 
 const at = (card, slot) => { const x = slotOf(card, slot); return [x.col, x.row]; };
 const LAYOUT = layoutHall(["keep", "smith-1:a", "smith-2:b", "study-reader:r", "hearth", "cottage:z"], 650, 400);
@@ -383,8 +383,9 @@ function gait(layout, placements, name, start, dt = 0.01) {
     step();
     const phase = a.errand?.phase ?? (a.state === "walk" ? "move" : null);
     if (a.state !== "walk") { prev = null; continue; }
-    if (!leg || leg.phase !== phase) { leg = { phase, street: [], frames: [] }; legs.push(leg); frame = a.frame; since = 0; prev = null; }
+    if (!leg || leg.phase !== phase) { leg = { phase, street: [], frames: [], paces: new Set() }; legs.push(leg); frame = a.frame; since = 0; prev = null; }
     since += dt;
+    if (a.errand?.pace) leg.paces.add(a.errand.pace);
     if (a.frame !== frame) { leg.frames.push(since); frame = a.frame; since = 0; }
     if (a.street && prev) leg.street.push(Math.abs(a.sx - prev[0]) + Math.abs(a.sy - prev[1]));
     prev = a.street ? [a.sx, a.sy] : null;
@@ -403,8 +404,11 @@ test("a long walk is brisk at one pace from door to door, and its steps keep up;
   for (const [legs, brisk] of [[long, true], [short, false]]) {
     assert.deepEqual(legs.map((l) => l.phase), ["go", "back"]);
     for (const l of legs) {
+      assert.equal(l.paces.size, 1, `one pace from door to door, rooms included: ${[...l.paces]}`);
       const pace = mean(full(l.street)) / (150 * 0.01);
-      assert.ok(brisk ? pace > 1.5 : Math.abs(pace - 1) < 0.01, `pace ${pace}`);
+      // What the way needs: its length at today's speeds, over the longest a walk may take.
+      const sec = routeLength(routeBetween(layout, "keep", brisk ? ids.at(-1) : "smith-1:builder")) / 150;
+      assert.ok(brisk ? sec > 11.5 && pace >= sec / 11.5 - 0.01 && pace <= (sec + 6) / 11.5 : Math.abs(pace - 1) < 0.01, `pace ${pace} for ${sec} s of hallway`);
       assert.ok(full(l.street).length > l.street.length * 0.8, "one pace for the whole walk");
       // The feet: one frame per 0.15 s at today's pace, faster by the same factor when hurrying (no sliding).
       assert.ok(Math.abs(mean(l.frames) - 0.15 / pace) < 0.012, `frame ${mean(l.frames)} at pace ${pace}`);
