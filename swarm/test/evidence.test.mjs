@@ -64,6 +64,7 @@ test('level: a file name that only looks harmless does not make the work Quick',
 test('level: renames count with both names, deleted files count, and what cannot be read is never Quick', () => {
   assert.equal(ofPath('docs/old.md', { status: 'renamed', from: 'src/auth/roles.ts' }), 'Strict');
   assert.equal(ofPath('src/permissions.ts', { status: 'deleted', adds: 0, dels: 9 }), 'Strict');
+  for (const more of [{ adds: undefined }, { adds: -5 }, { adds: '3' }, { adds: NaN }, { dels: null }]) assert.equal(ofPath('src/a.ts', more), 'Standard', JSON.stringify(more));
   for (const more of [{ adds: undefined }, { adds: -5 }, { adds: '3' }, { adds: NaN }, { dels: null }, {}]) {
     assert.equal(ofPath('src/a.ts', { ...more, diff: undefined }), 'Strict', `it has lines that nobody could read: ${JSON.stringify(more)}`);
     assert.equal(ofPath('art/a.png', { adds: null, dels: null, ...more, diff: undefined }), 'Standard', 'a picture has none');
@@ -441,7 +442,7 @@ function quest({ git = true, text = QUEST } = {}) {
   const sent = [];
   const exec = async (file, args) => {
     if (file === 'git') {
-      if (!git) return { code: 128, stdout: '', stderr: '' };
+      if (!git || s.gitDown) return { code: 128, stdout: '', stderr: '' };
       try { return ok(execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })); } catch (e) { return { code: e.status, stdout: String(e.stdout), stderr: String(e.stderr) }; }
     }
     if (file === 'which') return ok(`/bin/${args[0]}\n`);
@@ -658,6 +659,16 @@ test('quest: without git, and with a stopped quest, the report still goes out an
   assert.match(t.posts().at(-1).text, /Stopped[^]*Not proven:[^]*Step 1 \(core\)/);
 });
 
+test('quest: git that does not answer is not the same as a folder without git', async () => {
+  const s = await quest().approve();
+  await s.add('check');
+  await s.verify(s.commit({ 'src/core/a.js': '1' }));
+  s.gitDown = true;
+  await assert.rejects(s.post('check', 'VERIFIED 1234567 step 1', { proofs: [{ ...PASS, commit: 'not a commit' }], touches: ['none'] }), /no commit/);
+  const text = await s.report().catch((e) => e.message);
+  assert.doesNotMatch(text, /this folder has no git|Works, with its proof:\n- Step/);
+});
+
 test('diff: each file gets its own changed lines, names with spaces and renames too, and a mismatch gives none', () => {
   const s = quest();
   const a = s.commit({ 'old name.js': 'let a;\n'.repeat(9), 'b.js': '1\n' });
@@ -707,6 +718,10 @@ test('quest: the judge is new to the work: no builder, no coordinator, and above
     assert.match(await s.report(), new RegExp(`point 1 does not count: @${from} `), from);
     await s.srv.personPost(s.id, 'go on');
   }
+  await s.add('reader', { role: 'researcher', provider: 'claude', model: 'opus', effort: 'high', reason: 'the eval' });
+  await answer('reader');
+  assert.match(await s.report(), /The judge on/, 'someone who can only read built nothing');
+  await s.srv.personPost(s.id, 'go on');
   await answer('check');
   assert.match(await s.report(), /@check also tested a step/);
   await s.srv.personPost(s.id, 'go on');
@@ -731,6 +746,18 @@ test('quest: the change is counted from the approval, whatever date a commit has
 });
 
 // ---- The lock: the check still holds at the write ----
+
+test('lock: a proof plan that comes back while the report is being made asks for another try', async () => {
+  const s = await quest().approve();
+  await s.add('check');
+  await s.verify(s.commit({ 'src/core/a.js': '1' }));
+  const { proof } = s.plan();
+  s.edit((p) => { delete p.proof; });
+  const going = s.report();
+  s.edit((p) => { p.proof = proof; });
+  await assert.rejects(going, /report again/);
+  await s.report();
+});
 
 /** Holds `first` in its own process at its first write to `file` until `second`, in another, has ended or 3 s have passed. */
 async function between(s, file, first, second) {

@@ -1514,8 +1514,11 @@ export function createServer({
     const answers = [];
     for (const a of given.answers) answers.push({ ...a, ...(await full(a.commit ?? said)), by: from });
     const git = (known.size ? [...known.values()][0] : await findCommit(plan, members, 'HEAD')).git;
-    return { evidence: { ...given, proofs, answers }, git };
+    return { evidence: { ...given, proofs, answers }, git: hasGit(plan, members, git) };
   }
+
+  // A quest that has a commit or a worktree has git, also when git does not answer now: then its proofs still need a commit.
+  const hasGit = (plan, members, git) => git !== false || Boolean(plan.start) || Object.values(members ?? {}).some((m) => m?.repoRoot);
 
   /** The size of a log an agent names, undefined for one outside this quest's logs folder. */
   function logSize(id, file) {
@@ -1848,7 +1851,7 @@ export function createServer({
   const postDecision = (id, decision) => appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: (seq) => decisionText(decision, seq), channel: 'general', kind: 'decision', decision });
 
   // The report as the person reads it: what needs them, the coordinator's text, then every decision made for them.
-  function reportText(text, plan, posts, tested) {
+  function reportText(text, plan, posts, tested, proven) {
     const { needsYou, decided, answered } = decisionBlocks(posts, { switches: newRules(plan), ...(tested ? { stopped: tested.stopped } : {}) });
     if (!newRules(plan) && !needsYou.length && !decided.length && !answered.length) return text;
     const block = (title, lines) => [`## ${title}`, ...lines].join('\n');
@@ -1856,7 +1859,7 @@ export function createServer({
       block('Needs you', needsYou.length ? needsYou : ['- Nothing.']),
       ...(plan.finishLine ? [block('Finish line', [plan.finishLine.text])] : []),
       ...(tested ? [block('Tested', tested.lines)] : []),
-      ...(tested?.proof ? [tested.proof.text] : []),
+      ...(proven ? [proven.text] : []),
       text,
       ...(answered.length ? [block('You answered', answered)] : []),
       ...(decided.length ? [block('Decided for you', decided)] : []),
@@ -1934,21 +1937,26 @@ export function createServer({
     return found.code === 0 ? found.stdout.trim() : null;
   }
 
-  // Throws when a building step has no result that counts for the final code, or a check the level asks for has neither a
-  // proof nor a reason. The one place that decides whether the report may go out: later steps add their own checks here.
-  function testedNow(plan, posts, { sha, git, changed, proof }, skipped) {
-    const building = stepsToProve(plan, readText(plan.planFile));
-    const filesOf = (post, step) => changed.get(`${post.seq}/${step.id}`);
-    const { failures, lines, stopped, passed } = reportResults(building, posts, decisionsOf(posts).stopped, sha, filesOf);
+  // Throws when a building step has no result that counts for the final code. Steps 6 and later add their own checks here.
+  function testedNow(plan, posts, { sha, changed }) {
+    const { failures, lines, stopped, passed } = reportResults(stepsToProve(plan, readText(plan.planFile)), posts, decisionsOf(posts).stopped, sha, (post, step) => changed.get(`${post.seq}/${step.id}`));
     if (failures.length) {
       throw new Error(`Not reported yet: every building step needs a tester's VERIFIED for the code as it is at ${sha ? `the final commit ${sha.slice(0, 7)}` : 'the end'}.\n${failures.join('\n')}\nLet a tester check it again on that commit. Is the final commit not checked out in ${plan.cwd}? Pass it as commit. Does a step stay unfinished? Record it: swarm_decide with kind "stopped", its step, why, and what is needed; the report then opens with it.`);
     }
-    const tested = { stopped, lines: [`- final commit: ${sha ? sha.slice(0, 7) : 'not known, this is no git repository'}`, ...lines] };
-    if (!plan.proof) return tested;
+    return { stopped, passed, lines: [`- final commit: ${sha ? sha.slice(0, 7) : 'not known, this is no git repository'}`, ...lines] };
+  }
 
+  /**
+   * The report's part about proof, from the results testedNow let through. Throws when a check the level asks for has
+   * neither a proof that counts nor a reason. null for a quest whose approved plan has no "## Proof".
+   */
+  function provenNow(plan, posts, { stopped, passed }, { sha, git, changed, proof }, skipped) {
+    if (!plan.proof) return null;
+    if (!proof) throw new Error('The plan changed while the report was being made: report again.');
+    const building = stepsToProve(plan, readText(plan.planFile));
     const { touches, gated, checks, answers } = gatherEvidence(posts);
     const { members } = readMembers(appHome, plan.id);
-    const writers = Object.keys(members ?? {}).filter((name) => !isChecker(members[name].role) || members[name].workspace !== 'reviewer').map((name) => ({ name, step: stepOfMember(plan, members, posts, name) }));
+    const writers = Object.keys(members ?? {}).filter((name) => members[name].workspace !== 'reviewer').map((name) => ({ name, step: stepOfMember(plan, members, posts, name) }));
     const steps = building.map((step) => {
       const post = passed.get(step.id);
       const reds = posts.filter((p) => p.evidence?.step === step.id).flatMap((p) => p.evidence.proofs.filter((x) => x.red).map((x) => ({ ...x, post: p.seq })));
@@ -1958,7 +1966,7 @@ export function createServer({
         result: post?.verdict.result ?? 'stopped',
         proofs: [...(post?.evidence?.proofs ?? []).filter((x) => !x.red).map((x) => ({ ...x, post: post.seq })), ...reds],
         builders: [...step.owners, ...writers.filter((w) => w.step === step.id).map((w) => w.name)],
-        changed: post ? { [post.verdict.commit]: filesOf(post, step) } : {},
+        changed: post ? { [post.verdict.commit]: changed.get(`${post.seq}/${step.id}`) } : {},
       };
     });
     const level = proofLevel({ plan: plan.proof, approved: true, change: { files: proof.files, touches, gated }, saved: plan.proofLevel });
@@ -1966,12 +1974,12 @@ export function createServer({
       level, steps, points: plan.proof.points, answers, proofs: checks, skipped,
       testers: [...passed.values()].filter((p) => p.verdict.step !== 'whole').map((p) => p.from),
       builders: [...building.flatMap((s) => s.owners), ...writers.map((w) => w.name)],
-      head: sha, changed: proof.changed, git,
+      head: sha, changed: proof.changed, git: hasGit(plan, members, git),
     });
     if (report.unexplained.length && !stopped.some((d) => d.step === 'whole')) {
       throw new Error(`Not reported yet: this quest runs at ${level.level} (${level.why.slice(0, 3).join('; ')}), and these checks have no proof and no reason.\n${report.unexplained.join('\n')}\nLet someone who did not build it run them and post the proof with that check. Does one not fit this work? Pass skipped: [{ check, why }]; the person reads the reason in the report.`);
     }
-    return { ...tested, proof: report };
+    return report;
   }
 
   // The coordinator's report: forge to keep. The quest then pauses for the person.
@@ -1989,11 +1997,12 @@ export function createServer({
       for (const keep of [keepFinishLine, keepEval]) keep(plan, readText(plan.planFile));
       const posts = readPosts(appHome, id);
       if (newRules(plan) && plan.building && !facts) throw new Error('The plan was approved while the report was being made: report again.');
-      const tested = facts && testedNow(plan, posts, facts, skipped);
+      const tested = facts && testedNow(plan, posts, facts);
+      const proven = facts && provenNow(plan, posts, tested, facts, skipped);
       // The post first: if it cannot be saved the quest stays in the forge, so it can be reported again.
-      const entry = appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: reportText(String(args.text), plan, posts, tested), channel: 'general', kind: 'report' });
+      const entry = appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: reportText(String(args.text), plan, posts, tested, proven), channel: 'general', kind: 'report' });
       questLog.stage(id, { from: 'forge', to: 'keep', by: 'swarm_report' });
-      updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'keep', ...(tested?.proof ? { proofLevel: tested.proof.level } : {}), updatedAt: now() }));
+      updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'keep', ...(proven ? { proofLevel: proven.level } : {}), updatedAt: now() }));
       return entry;
     });
     return { swarmId: id, stage: 'keep', seq: entry.seq };
