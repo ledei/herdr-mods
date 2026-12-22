@@ -18,6 +18,7 @@ const HEAD_ART = 32; // a person is 32 art px tall
 export function doing(n, card, { ring = false } = {}) {
   if (n.trouble) return n.trouble;
   if (ring) return "needs you";
+  if (n.meeting && card === "council") return "talking";
   if (n.status === "done") return "done";
   if (n.resting) return "paused";
   if (card === "orchestrator" && n.isCoordinator) return "overseeing";

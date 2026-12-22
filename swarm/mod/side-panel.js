@@ -11,6 +11,11 @@ const FOCUS = "#7aa2f7", EDGE = "#384152", NONE = "#00000000";
 export const button = (id, label, onClick) =>
   Button.new(id).tab_index(0).cursor_pointer().border_1().focus((s) => s.border_color(FOCUS)).accessibility_label(label).on_click((_e, cx) => onClick(cx));
 
+/** A tab's small line. With a `tail` ("needs you") the words before it are what gets cut. */
+const said = ({ words, tail }) => (tail
+  ? h_flex().flex_1().min_w(0).gap(3).child(div().min_w(0).truncate().child(words.slice(0, -tail.length - 1))).child(div().flex_none().child(tail))
+  : div().flex_1().min_w(0).truncate().child(words));
+
 /** One tab for the main hall and one per side quest (sideView's `main` and `tabs`). `pick(id, cx)` walks into a house. */
 export function tabRow({ main, tabs }, picked, pick) {
   const tab = (id, name, t) => {
@@ -21,7 +26,7 @@ export function tabRow({ main, tabs }, picked, pick) {
       .child(div().w_full().truncate().text_size(12.5).font_semibold().text_color(on ? TAB_COLORS.pickedName : TAB_COLORS.name).child(name))
       .child(h_flex().w_full().min_w(0).gap(5).items_center()
         .child(div().flex_none().w(6).h(6).rounded_full().bg(t.dot))
-        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.ask ? TAB_COLORS.ask : TAB_COLORS.words).when(t.ask, (e) => e.font_semibold()).child(t.words)));
+        .child(said(t).text_size(11).text_color(t.ask ? TAB_COLORS.ask : TAB_COLORS.words).when(t.ask, (e) => e.font_semibold())));
   };
   return h_flex().id("side-tabs").w_full().flex_none().gap(4).p(6).bg(TAB_COLORS.bg).border_b(1).border_color(TAB_COLORS.picked)
     .child(tab("main", main.name, main))
@@ -38,7 +43,7 @@ export const lineButton = (id, label, busy, onClick) =>
  * Resume button, and the command's own error text below. Null when there is nothing to say and nothing to press.
  */
 export function pauseLine({ words = [], control = null, error = null }) {
-  const said = words.filter(Boolean);
+  const said = words.filter(Boolean).map((w) => (/[.!?…]$/.test(w) ? w : `${w}.`)); // each its own sentence
   if (!said.length && !control && !error) return null;
   return div().id("pause-line").flex().flex_col().w_full().flex_none().px(8).py(5).gap(3).bg(TAB_COLORS.bg).border_b(1).border_color(TAB_COLORS.picked)
     .when(Boolean(said.length || control), (line) => line.child(h_flex().w_full().gap(8).items_center()

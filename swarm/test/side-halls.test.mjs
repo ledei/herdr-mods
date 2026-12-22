@@ -100,7 +100,7 @@ test("no side quests shows nothing at all", () => {
     const v = sideView(input);
     assert.equal(v.show, false);
     assert.deepEqual([v.tabs, v.castles, v.main], [[], [], null]);
-    assert.deepEqual(screens(input, WHO), { code: { moves: false }, graph: [], bars: [] });
+    assert.deepEqual(screens(input, WHO), { graph: [], bars: [] });
   }
 });
 
@@ -216,7 +216,7 @@ test("long names are cut for the tab and kept whole beside it", () => {
 
 // ---- the screens move only while somebody sits there ----
 
-const moving = (s) => (s.code.moves ? 1 : 0) + [...s.graph, ...s.bars].filter((b) => b.blink).length;
+const moving = (s) => [...s.graph, ...s.bars].filter((b) => b.blink).length;
 
 test("nothing moves when nobody sits there, or with reduced motion, or when nothing is said", () => {
   assert.ok(moving(screens(many(3), WHO)) > 1);
@@ -541,7 +541,7 @@ const MOCKS = {
   herdr: `const no = () => {}; export const appHome = () => "/h"; export const home = () => "/h"; export const window = () => ({ visible: true }); export const settings = () => ({ zoom: 1 });
     export const checking = () => false; export const closeOverlay = no; export const exec = async (cmd, args) => { globalThis.__ran.push(args); return globalThis.__answer; };
     export const focused = () => ({ terminal: "t1" }); export const agents = () => []; export const nextCommand = () => new Promise(no);
-    export const notify = (n) => { globalThis.__toasts.push(n); }; export const openOverlay = no; export const run = no; export const readTextFile = async () => null; export const writeTextFile = async () => null;
+    export const notify = (n) => { globalThis.__toasts.push(n); }; export const openOverlay = no; export const run = no; export const readTextFile = async () => null; export const writeTextFile = async (f, t) => { (globalThis.__wrote ||= []).push([f, t]); };
     export const shared = (k) => globalThis.__shared[k] ?? null; export const setShared = (k, v) => { globalThis.__shared[k] = v; return null; };
     export const spaces = () => []; export const terminals = () => []; export const theme = () => ({}); export const watchFolder = () => new Promise(no);`,
 };
@@ -783,4 +783,284 @@ test("panel: side quests arriving, growing and finishing move no other room, and
   const back = places(p.step(2)), keep = slotOf("keep", "keep-1"), home = p.view.actors.get("coordinator");
   for (const [id, at] of Object.entries(before)) assert.equal(back[id], at, `side quests gone: ${id} moved`);
   assert.deepEqual([home.card, home.col, home.row, home.street], ["keep", keep.col, keep.row, null], "back at the Keep's desk");
+}));
+
+// ---- fix round 1 (check-side-halls, post 195) ----
+
+const gone = (name, role) => ({ ...member(name, role), live: { state: "finished", reason: "exited" } });
+const view1 = (s1 = {}, over = {}) => { const v = HALL_VIEW(over); Object.assign(v.sideQuests[0], s1); return v; };
+const tabSays = (tree, id) => label(byId(tree, `side-tab-${id}`));
+const cardOf = (p, name) => p.view.actors.get(name)?.card ?? null;
+const redDot = (tree, id) => all(byId(tree, `side-tab-${id}`)).some((n) => n.calls.some((c) => c[0] === "bg" && c[1] === "#f87171"));
+/** Runs the panel with a clock the test can push forward. */
+const clock = async (fn) => {
+  const real = Date.now;
+  let ahead = 0;
+  Date.now = () => real() + ahead;
+  try { await fn((sec) => { ahead += sec * 1000; }); } finally { Date.now = real; }
+};
+const post = (seq, from, to, text = "hello") => ({ seq, ts: Date.now(), from, to, text });
+/** A panel that has seen the board once, then gets these posts. */
+const posted = (p, posts, members = TEAM(), view = HALL_VIEW()) => {
+  p.show(snap(view, { members }));
+  p.step(2);
+  p.view.queueErrands();
+  p.show(snap(view, { members, posts }));
+};
+
+test("panel: the tabs say who needs you, from the same list that seats them at the Council", () => panel(async (open) => {
+  const cases = [
+    ["a finished side quest's agent", view1({ state: "done", working: 0 }), { ...TEAM(), t1: member("t1", "worker", "blocked") }, "t1", ["s1", "Trust, needs you: t1"], "Main hall, Trust needs you"],
+    ["an agent of no side quest", view1(), { ...TEAM(), scout: member("scout", "researcher", "blocked") }, "scout", null, "Main hall, scout needs you"],
+    ["live status error", view1(), { ...TEAM(), t1: { ...member("t1", "worker"), live: { state: "live", status: "error" } } }, "t1", ["s1", "Trust, needs you: t1"], "Main hall, Trust needs you"],
+    ["one of each", view1(), { ...TEAM(), scout: member("scout", "researcher", "blocked"), t1: member("t1", "worker", "blocked") }, "scout", ["s1", "Trust, needs you: t1"], "Main hall, 2 need you"],
+  ];
+  for (const [what, view, members, who, side, main] of cases) {
+    const p = open();
+    p.show(snap(view, { members }));
+    const tree = p.step(3);
+    assert.equal(cardOf(p, who), "council", `${what}: sits at the Council`);
+    if (side) assert.equal(tabSays(tree, side[0]), side[1], what);
+    assert.equal(tabSays(tree, "main"), main, what);
+  }
+}));
+
+test("panel: a crashed agent or side coordinator shows on its side quest's tab, in words", () => panel(async (open) => {
+  for (const [name, role] of [["t1", "worker"], ["trust", "coordinator"]]) {
+    const tree = open().show(snap(view1(), { members: { ...TEAM(), [name]: gone(name, role) } }));
+    assert.equal(tabSays(tree, "s1"), `Trust, crashed: ${name}`);
+    assert.ok(redDot(tree, "s1") && !redDot(tree, "s2"), "red on that tab only");
+  }
+}));
+
+test("a paused tab has no blue dot, and the reason and the pause words are two sentences", () => {
+  const v = sideView({ sideQuests: [quest({ paused: { by: "you", finishing: [] } })] });
+  assert.equal(v.tabs[0].dot, "#6b7488");
+});
+
+test("panel: the reason and the pause words are two sentences, and a hole in the list breaks nothing", () => panel(async (open) => {
+  const p = open();
+  const view = view1({ reason: "The last step has not been tested", paused: { by: "you", finishing: [] } });
+  let tree = p.show(snap(view));
+  tree = await p.press(tree, "side-tab-s1");
+  assert.match(textOf(byId(tree, "pause-line")), /has not been tested\. Paused by you\./);
+  const holed = HALL_VIEW();
+  holed.sideQuests = [null, ...holed.sideQuests];
+  const q = open();
+  posted(q, [post(1, "trust", ["coordinator"], "Trust is done")], TEAM(), holed);
+  q.step(5);
+  assert.ok(q.view.actors.get("trust"));
+}));
+
+test("panel: needs you is never cut off on the main tab, the name is", () => panel(async (open) => {
+  const long = "A side quest whose name goes on and on";
+  const tree = open().show(snap(view1({ name: long, state: "needs" }), { members: { ...TEAM(), t1: member("t1", "worker", "blocked") } }));
+  const parts = all(byId(tree, "side-tab-main"));
+  const tail = parts.find((n) => textOf(n) === "needs you" && n.calls.some((c) => c[0] === "flex_none"));
+  assert.ok(tail, "needs you stands alone and never shrinks");
+  assert.ok(parts.some((n) => textOf(n).endsWith("…") && n.calls.some((c) => c[0] === "truncate")), "the name is what gets cut");
+}));
+
+test("panel: the orchestrator goes back when the reporting coordinator closes or waits for you", () => panel(async (open) => {
+  for (const [what, members] of [["closed", { ...TEAM(), trust: gone("trust", "coordinator") }], ["waits for you", { ...TEAM(), trust: member("trust", "coordinator", "blocked") }]]) {
+    const p = open();
+    posted(p, [post(1, "trust", ["coordinator"], "Trust is done")]);
+    p.step(2);
+    const slot = () => p.view.hallRooms.placements.get("coordinator").slot;
+    assert.equal(slot(), "map-1", `${what}: first on the way to the map`);
+    p.show(snap(HALL_VIEW(), { members, posts: [post(1, "trust", ["coordinator"], "Trust is done")] }));
+    p.step();
+    assert.equal(slot(), "keep-1", what);
+  }
+}));
+
+test("panel: side coordinators who write to each other plan at the Council, then each goes back", () => panel((open) => clock(async (ahead) => {
+  const p = open();
+  posted(p, [post(1, "trust", ["tools"], "Can the Hall show it?")]);
+  let talked = false;
+  for (let i = 0; i < 300; i++) {
+    p.step();
+    const a = p.view.actors.get("trust");
+    talked ||= a?.card === "council" && Boolean(a.say || a.errand);
+  }
+  assert.deepEqual([cardOf(p, "trust"), cardOf(p, "tools")], ["council", "council"]);
+  assert.ok(talked, "it is said at the Council");
+  const tree = p.view.renderPeople();
+  assert.match(textOf(byId(tree, "tag-trust")), /Trust.*talking/, "by its side quest's name (board SideQuests)");
+  ahead(60);
+  p.step(3);
+  assert.equal(cardOf(p, "trust"), "council", "still within the exchange");
+  ahead(40);
+  p.step(5);
+  assert.deepEqual([cardOf(p, "trust"), cardOf(p, "tools")], [null, null], "90 s after the last post between them they are home");
+  p.show(snap(HALL_VIEW(), { posts: [post(1, "trust", ["tools"])] }));
+  const side = await p.press(p.view.render(p.cx), "side-tab-s1");
+  assert.ok(sprites(side).includes("trust"), "back in its own house");
+})));
+
+test("panel: during the planning its coordinator is not in its own house, and needing you wins", () => panel((open) => clock(async (ahead) => {
+  const p = open();
+  posted(p, [post(1, "trust", ["tools"])]);
+  p.step(3);
+  let tree = await p.press(p.view.render(p.cx), "side-tab-s1");
+  assert.ok(!sprites(tree).includes("trust") && sprites(tree).includes("t1"), sprites(tree).join(" "));
+  tree = await p.press(tree, "side-tab-main");
+  p.step(2);
+  assert.equal(cardOf(p, "trust"), "council", "still there after a look at its house");
+  p.show(snap(HALL_VIEW(), { members: { ...TEAM(), tools: member("tools", "coordinator", "blocked") }, posts: [post(1, "trust", ["tools"])] }));
+  ahead(120);
+  p.step(300);
+  assert.deepEqual([cardOf(p, "trust"), cardOf(p, "tools")], [null, "council"], "who needs you stays");
+  assert.match(textOf(byId(p.view.renderPeople(), "tag-tools")), /needs you/);
+})));
+
+test("panel: nothing but a post between side coordinators calls the planning", () => panel(async (open) => {
+  for (const [what, extra] of [
+    ["to a worker", post(1, "trust", ["t1"])],
+    ["from the orchestrator", post(1, "coordinator", ["trust"])],
+    ["a report", post(1, "trust", ["coordinator"])],
+    ["to all", post(1, "trust", ["all"])],
+    ["typed by the person", { ...post(1, "trust", ["tools"]), as_person: true }],
+    ["a worker to a coordinator", post(1, "t1", ["tools"])],
+  ]) {
+    const p = open();
+    posted(p, [extra]);
+    p.step(3);
+    assert.equal(cardOf(p, "tools"), null, what);
+  }
+}));
+
+test("panel: a paused quest with damaged lists shows both, and offers Resume", () => panel(async (open) => {
+  const p = open();
+  const tree = p.show(snap({ error: "The saved lists of the side quests cannot be read.", paused: { by: "you" } }));
+  assert.match(textOf(byId(tree, "pause-line")), /cannot be read\. Paused by you\./);
+  assert.equal(label(byId(tree, "hall-pause")), "Resume");
+  await p.press(tree, "hall-pause");
+  assert.deepEqual(globalThis.__ran.at(-1), ["resume", "q1", "--seen", "you"]);
+}));
+
+test("panel: a refused Close without saving keeps the card and shows the reason on it", () => panel(async (open) => {
+  for (const from of ["panel", "pill"]) {
+    globalThis.__shared = {};
+    const p = open(), quest = snap(undefined);
+    if (from === "pill") globalThis.__shared["swarm.notclosed"] = { swarmId: "q1", text: "Not closed: no folder takes the copy." };
+    let tree = p.show(quest);
+    if (from === "panel") {
+      globalThis.__answer = answer({ ok: false, error: "Not closed: no folder takes the copy.", noRecord: true });
+      p.view.closeQuest("q1", {}, p.cx);
+      p.view.notClosed = { swarmId: "q1", text: "Not closed: no folder takes the copy." };
+      p.view.busyAction = null;
+      tree = p.view.render(p.cx);
+    }
+    globalThis.__answer = answer({ ok: false, error: "@t1 was not stopped: it has uncommitted changes." });
+    tree = await p.press(tree, "close-without-saving");
+    assert.match(textOf(byId(tree, "not-closed")), /uncommitted changes/, `${from}: the reason stays on the card`);
+    assert.equal(byId(tree, "close-without-saving"), null, "without the mark there is no such button");
+    assert.ok(byId(tree, "close-again"));
+    globalThis.__answer = OK;
+    tree = p.show(quest);
+    assert.match(textOf(byId(tree, "not-closed")), /uncommitted changes/, "the next poll leaves it");
+    tree = await p.press(tree, "close-again");
+    assert.equal(byId(tree, "not-closed"), null, `${from}: gone once it closed`);
+  }
+}));
+
+test("no step blinks while nobody in that side quest works", () => {
+  assert.equal(screens({ sideQuests: [quest({ working: 0 })] }, WHO).bars.filter((b) => b.blink).length, 0);
+  assert.equal(screens({ sideQuests: [quest({ working: 0 })] }, WHO).graph.filter((b) => b.blink).length, 0);
+});
+
+test("panel: a newcomer to the main hall of a quest with side quests starts no summon nobody draws", () => panel(async (open) => {
+  const p = open();
+  p.show(snap(HALL_VIEW()));
+  p.step(2);
+  p.show(snap(HALL_VIEW(), { members: { ...TEAM(), late: member("late", "researcher") } }));
+  p.step();
+  assert.ok(p.view.actors.get("late"));
+  assert.equal(p.view.summon, null);
+}));
+
+test("a challenger counts as a tester: its no keeps its step open", async () => {
+  const { buildStudioViewState } = await import("../mod/view-state.js");
+  const steps = (role) => {
+    const s = snap(undefined, { members: { ch: member("ch", role, "waiting") }, posts: [{ seq: 1, from: "ch", kind: "review", text: "NOT VERIFIED step 1", ts: 1 }, { seq: 2, from: "ch", kind: "done", text: "done", ts: 2 }] });
+    s.selected.tasks = [{ id: "1", title: "Challenge", owner: "ch" }];
+    return buildStudioViewState(s, {}).progress.doneCount;
+  };
+  assert.deepEqual([steps("challenger"), steps("verifier"), steps("builder")], [0, 0, 1]);
+});
+
+// The six breaks the checker made that no test noticed.
+
+test("panel: a finished side quest has no Pause button, and a house whose side quest went away is left", () => panel(async (open) => {
+  const p = open();
+  let tree = p.show(snap(view1({ state: "done", working: 0 })));
+  tree = await p.press(tree, "side-tab-s1");
+  assert.equal(byId(tree, "side-pause"), null);
+  const view = HALL_VIEW();
+  view.sideQuests = view.sideQuests.slice(1);
+  tree = p.show(snap(view));
+  assert.equal(p.view.house, "main");
+  assert.ok(rooms(tree).includes("orchestrator"));
+}));
+
+test("panel: somebody who comes from another house is not summoned as new", () => panel(async (open) => {
+  const p = open(), waits = { ...TEAM(), t1: member("t1", "worker", "blocked") };
+  let tree = p.show(snap(HALL_VIEW(), { members: waits }));
+  p.step(2);
+  tree = await p.press(tree, "side-tab-s1");
+  p.step(2);
+  p.show(snap(HALL_VIEW()));
+  p.step(2);
+  assert.ok(p.view.actors.get("t1"), "it came home");
+  assert.equal(p.view.summon, null);
+}));
+
+test("panel: the hall is saved only when it changed, with each side house's rooms and seats", () => panel(async (open) => {
+  const p = open();
+  globalThis.__wrote = [];
+  let tree = p.show(snap(HALL_VIEW()));
+  p.view.hallFileFor = p.view.hallLoaded = "q1";
+  tree = await p.press(tree, "side-tab-s1");
+  p.view.enterHouse("main");
+  p.view.render(p.cx);
+  p.view.syncHallFile("q1", p.cx);
+  p.view.syncHallFile("q1", p.cx);
+  assert.equal(globalThis.__wrote.length, 1, "nothing changed, nothing written");
+  const saved = JSON.parse(globalThis.__wrote[0][1]);
+  assert.ok(saved.sides?.s1?.built?.includes("keep") && Object.keys(saved.sides.s1.seats ?? {}).length, globalThis.__wrote[0][1]);
+}));
+
+test("panel: a report nobody can give is dropped after 45 s", () => panel((open) => clock(async (ahead) => {
+  const p = open();
+  posted(p, [post(1, "trust", ["coordinator"])]);
+  p.view.queueErrands();
+  assert.equal(p.view.reports.length, 1);
+  p.view.actors.clear();
+  ahead(46);
+  assert.equal(p.view.runReport(), true);
+  assert.equal(p.view.reports.length, 0);
+})));
+
+test("tabs: a side coordinator still typing keeps its side quest pausing under a whole pause", () => {
+  // The engine counts workers in `working`; a typing side coordinator is only named in the pause's `finishing`.
+  const view = (finishing) => HALL_VIEW({ paused: { by: "you", finishing }, sideQuests: [{ id: "s1", name: "Trust", state: "working", working: 0 }, { id: "s2", name: "Toolbox", state: "waiting", working: 0 }] });
+  assert.deepEqual(sideView(view(["tools"])).tabs.map((t) => t.words), ["paused", "pausing"]);
+  assert.deepEqual(sideView(view([])).tabs.map((t) => t.words), ["paused", "paused"]);
+});
+
+test("panel: an exchange already going on when the panel opens seats the side coordinators at the Council", () => panel((open) => {
+  const p = open();
+  p.show(snap(HALL_VIEW(), { members: TEAM(), posts: [post(1, "trust", ["tools"])] }));
+  p.step(30);
+  assert.deepEqual([cardOf(p, "trust"), cardOf(p, "tools")], ["council", "council"]);
+  assert.equal(p.view.errandQueue.length, 0); // said before the panel looked: not said again
+}));
+
+test("panel: an old exchange seats nobody when the panel opens", () => panel((open) => {
+  const p = open();
+  p.show(snap(HALL_VIEW(), { members: TEAM(), posts: [{ ...post(1, "trust", ["tools"]), ts: Date.now() - 100000 }] }));
+  p.step(30);
+  assert.equal(cardOf(p, "trust"), null);
+  assert.equal(p.view.meet.size, 0);
 }));

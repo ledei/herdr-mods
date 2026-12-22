@@ -163,7 +163,7 @@ function saysDone(p, name) {
   return new RegExp(`^\\s*(@[\\w-]+\\s+)*(${who}\\s+)?(step\\s*\\d+\\s*(\\([^)]*\\)\\s*)?)?(done|finished)\\b`, "i").test(p.text || "");
 }
 
-const isTester = (m) => /^(verifier|tester|reviewer|judge)\b/i.test(String(m?.role || "").trim());
+const isTester = (m) => /^(verifier|tester|reviewer|judge|challenger)\b/i.test(String(m?.role || "").trim());
 /**
  * A test result, { result, step }: `verdict` on the post (lib/verdicts.mjs), else what the first line says, as older posts
  * have only that; null for none. A pass opens the line, in capitals (a commit or "step 8" may come first); a report may

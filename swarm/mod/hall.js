@@ -218,7 +218,7 @@ export function assignRooms(nodes, memo, opts = {}) {
     fallback.set(n.name, done ? "hearth" : home);
     if (n.visiting) groups.visit.push(n);
     else if (n.status === "rate_limited" && !n.isCoordinator) groups.pods.push(n);
-    else if (meets) groups.council.push(n);
+    else if (meets || (n.meeting && !side)) groups.council.push(n); // meeting: side coordinators plan together
     else if (done) groups.hearth.push(n);
     else if (waitsForPerson(n) && !n.isCoordinator && !smallJob && !side) groups.council.push(n);
     else groups[home].push(n);
