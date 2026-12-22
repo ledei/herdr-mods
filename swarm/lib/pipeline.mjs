@@ -62,6 +62,15 @@ const repoFailures = (text, { plan = {} }) => parseSteps(text).flatMap((s) => s.
   return inside.length ? [`Step ${s.id} (${stepName(s)}) owns ${place}/, a folder without git with repositories in it: say which one: ${inside.slice(0, 10).join(', ')}`] : [];
 }));
 
+/** Whether the person reads `command` in the plan as it is: in backticks, or alone on its line or lines. Inside a sentence nobody can tell where it ends. */
+function shows(text, command) {
+  const tidy = (t) => t.split('\n').map((l) => l.trim()).join('\n');
+  const seen = `\n${tidy(text.replace(/<!--[^]*?(?:-->|$)/g, ''))}\n`;
+  const want = tidy(command);
+  return ['\n', '`', '` '].some((mark) => seen.includes(`${mark}${want}${[...mark].reverse().join('')}`));
+}
+const setupFailures = (text, { plan = {} }) => (!plan.setup || shows(text, plan.setup) ? [] : [`setup runs \`${plan.setup}\` in every new worktree, and the plan file does not show it. Write it there word for word, in backticks or on a line of its own, so the person sees what they approve`]);
+
 /** The approved proof plan and its level. Nothing for a plan proposed before these rules: that quest goes on without them. */
 function frozenProof(text) {
   const proof = readProofPlan(text);
@@ -108,7 +117,7 @@ export function checkSmallJob(plan, small, readers) {
 }
 
 /** Every check a plan has to pass under these rules. A new group of rules adds its own function here. */
-const PLAN_CHECKS = [finishLineFailures, agentFailures, smallJobFailures, designFailures, proofFailures, repoFailures, recipeFailures];
+const PLAN_CHECKS = [finishLineFailures, agentFailures, smallJobFailures, designFailures, proofFailures, repoFailures, setupFailures, recipeFailures];
 export const pipelineFailures = (text, context) => PLAN_CHECKS.flatMap((check) => check(text, context));
 
 const asBuilding = (s) => ({ id: s.id, name: stepName(s), owners: [s.owner.toLowerCase()], owns: s.owns });

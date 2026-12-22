@@ -88,6 +88,7 @@ async function untilUnchanged(once, refusal) {
 }
 const WATCH_MS = 10 * 60_000; // so long nobody has looked after a quest with side quests: another coordinator's process does
 const AT_REST = new Set(['done', 'blocked', 'review']); // after a post of these kinds an agent waits
+const RUN_FIELDS = { setup: 'setup', cwd: 'cwd', worktree_root: 'worktreeRoot', base: 'base', auto_failover: 'autoFailover' }; // what the engine runs and where: swarm_plan's name -> the plan's
 const RULES_KINDS = new Set(['decision', 'switched']); // only on a quest with these rules: an older one goes on as it did
 // Before approval only read-only roles may start.
 const READ_ROLES = new Set(['researcher', 'reviewer', 'verifier']);
@@ -1048,6 +1049,15 @@ export function createServer({
         if (planFile !== (existingPlan.planFile ?? null)) throw refusal('Changing plan_file', 'send your change to @coordinator on the board instead.');
         if (coordTerminalOf(existingMembers) !== (existingMembers?.coordinator?.terminal ?? null)) throw refusal('Changing coordinator_terminal', 'post to @coordinator on the board instead.');
       }
+      const runs = {
+        autoFailover,
+        cwd: resolvedCwd,
+        worktreeRoot: args.worktree_root ? path.resolve(expandHome(String(args.worktree_root))) : existingPlan?.worktreeRoot ?? null,
+        setup: args.setup !== undefined ? String(args.setup || '').trim() || null : existingPlan?.setup ?? null,
+        base: args.base !== undefined ? String(args.base || '').trim() || null : existingPlan?.base ?? null,
+      };
+      const changed = existingPlan ? Object.entries(RUN_FIELDS).filter(([arg, key]) => args[arg] !== undefined && (runs[key] || null) !== (existingPlan[key] || null)) : [];
+      if (changed.length && refusal) throw refusal(`Changing ${changed[0][0]}`, 'post to @coordinator on the board instead.');
       if (args.plan_file !== undefined) for (const keep of [keepFinishLine, keepEval]) keep(existingPlan ?? {}, planFile ? readText(planFile) ?? '' : '');
       const readers = Object.values(existingMembers?.members ?? {}).filter((m) => m.status !== 'killed' && !isChallenger(m.role)).length;
       const wasSmall = existingPlan?.smallJob;
@@ -1080,15 +1090,11 @@ export function createServer({
         threads: Array.isArray(args.threads) ? args.threads : existingPlan?.threads ?? [],
         ...(failover ? { failover } : {}),
         ...(planFile ? { planFile } : {}),
-        autoFailover,
-        cwd: resolvedCwd,
-        worktreeRoot: args.worktree_root ? path.resolve(expandHome(String(args.worktree_root))) : existingPlan?.worktreeRoot ?? null,
-        setup: args.setup !== undefined ? String(args.setup || '').trim() || null : existingPlan?.setup ?? null,
-        base: args.base !== undefined ? String(args.base || '').trim() || null : existingPlan?.base ?? null,
+        ...runs,
         createdAt: existingPlan?.createdAt ?? ts,
         updatedAt: ts,
         ...gateFields(existingPlan, args.approval, {
-          replanned: (planFile ?? null) !== (existingPlan?.planFile ?? null) || smallJob !== wasSmall || recipe !== wasRecipe,
+          replanned: (planFile ?? null) !== (existingPlan?.planFile ?? null) || smallJob !== wasSmall || recipe !== wasRecipe || changed.length > 0,
           readers: Object.keys(existingMembers?.members ?? {}).length > 0,
           asked: wasRecipe === 'question' && recipe !== wasRecipe,
         }),
@@ -1128,6 +1134,16 @@ export function createServer({
       }
       writePlan(appHome, swarmId, plan);
       writeMembers(appHome, swarmId, membersData);
+      if (changed.length && newRules(existingPlan) && !beforeApproval(existingPlan) && existingPlan.recipe !== 'question') {
+        const said = (value) => (value === null || value === undefined || value === '' ? 'nothing' : `"${value}"`);
+        postDecision(swarmId, {
+          kind: 'made',
+          what: `Changed after you approved the plan: ${changed.map(([arg, key]) => `${arg} from ${said(existingPlan[key])} to ${said(plan[key])}`).join('; ')}.`,
+          why: 'the coordinator set it with swarm_plan, which asks for no reason',
+          evidence: 'the plan you approved has the first value, agents that start after this get the second',
+          undo: 'swarm_plan with the value it had',
+        });
+      }
       return { existingPlan, plan, membersData, paths, generatedPlanFile, coordTerminal };
     });
     if (existingPlan?.stage && existingPlan.stage !== plan.stage) questLog.stage(swarmId, { from: existingPlan.stage, to: plan.stage, council: plan.council?.state ?? null, by: 'swarm_plan' });
@@ -1233,6 +1249,13 @@ export function createServer({
       const reason = String(args.reason ?? '').trim();
       if (!reason) throw quotaRefusal(swarmId, name, stop.text);
       decision = { what: `Started @${name} on ${provider} although its quota shows as used up`, why: reason, ...decision, evidence: [decision?.evidence, stop.text].filter(Boolean).join('; ') };
+    }
+    // The person saw the plan's setup, and no other command.
+    const ownSetup = newRules(plan) && !beforeApproval(plan) && (args.workspace || 'worktree') === 'worktree' ? String(args.setup || '').trim() : '';
+    if (ownSetup && ownSetup !== plan.setup) {
+      requireLead(swarmId, 'Starting an agent with its own setup', 'ask @coordinator on the board instead.');
+      const what = `Started @${name} with its own setup command, which is not in the plan you approved: "${ownSetup}".`;
+      decision = decision ? { ...decision, what: `${decision.what}. ${what}` } : { what, why: String(args.reason ?? '').trim() || 'no reason was given', evidence: 'setup in swarm_add' };
     }
     if (decision && !seat) requireCoordinator(swarmId, 'Starting an agent in another way than the approved plan says', 'ask @coordinator on the board instead.');
     const workspace = args.workspace || 'worktree';
@@ -4026,7 +4049,7 @@ export function createServer({
         coordinator_provider: { type: 'string', description: 'Coordinator provider (claude, agy, codex).' },
         coordinator_model: { type: 'string', description: 'Coordinator model name.' },
         worktree_root: { type: 'string', description: 'Folder for worker worktrees (default: the swarm dir worktrees/). Only set when the user or repo names one; never guess.' },
-        setup: { type: 'string', description: 'Command run inside each new worktree before the worker wakes (e.g. "pnpm i"). On failure a blocked note is posted and the worker is not woken.' },
+        setup: { type: 'string', description: 'Command run inside each new worktree before the worker wakes (e.g. "pnpm i"). The plan file has to show it word for word, in backticks or on a line of its own, or swarm_propose refuses. Once the quest exists only the coordinator changes setup, cwd, base, worktree_root and auto_failover: after the proposal that sends the plan back to drafting, after the approval the report tells it. On failure a blocked note is posted and the worker is not woken.' },
         base: { type: 'string', description: 'Branch or ref new worktree branches start from (e.g. origin/main). `git fetch` runs first. Default: current HEAD.' },
         approval: { type: 'boolean', description: 'false skips the approval gate (writers may start at once); only on a new quest, a quest that started gated stays gated. Default: the plan starts in the Summons and needs the person\'s approval at the Council.' },
       },
@@ -4104,7 +4127,7 @@ export function createServer({
         max_workers: { type: 'integer', minimum: 1, maximum: 12, description: 'Fewer agents at work at once than the 12 that are the most. Leave it out: free memory, quota and ready work decide.' },
         ignore_memory_guard: { type: 'boolean', description: 'Bypass macOS memory_pressure >= 25% free safety guard.' },
         worktree_root: { type: 'string', description: 'Override the plan worktree_root for this worker.' },
-        setup: { type: 'string', description: 'Override the plan setup command for this worker ("" to skip).' },
+        setup: { type: 'string', description: 'Override the plan setup command for this worker ("" to skip). After the approval another command is recorded as your decision, with reason.' },
         base: { type: 'string', description: 'Override the plan base ref for this worker.' },
         nested_swarm: { type: 'boolean', description: 'Prefix initial prompt with /swarm at index 0 for agy workers to fan out internally.' },
       },

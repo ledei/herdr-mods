@@ -48,7 +48,7 @@ Say the goal back in one line. No questions yet: research comes first. Read what
 1. `swarm_models` shows which providers are installed and what is left of their quota. "Not shown" means unknown: say so, never guess a number.
 2. `swarm_plan` with `title`, `recipe`, `goal_line` and `cwd`. Save the `swarmId`. Optional:
    - `failover: ["claude", "codex"]` with `auto_failover: true` switches agents by itself when quota runs out.
-   - `setup`: a command run in each new worktree, such as `pnpm i`. `base`: the ref that branches start from. `worktree_root`: only when the person or the repo names one, never guess.
+   - `setup`: a command run in each new worktree, such as `pnpm i`. The plan file has to show it, in backticks or on its own line. (checked) `base`: the ref that branches start from. `worktree_root`: only when the person or the repo names one, never guess.
 3. Start one to three researchers with `swarm_add`, `workspace: "reviewer"`, role `reviewer`, each with another angle (template below). Then end your turn. They wake you. Wait until everyone has reported.
 
 **Ask early.** After the research and before the Council, stop once: at most three questions about taste or scope, each with the answer you suggest. For visual work also show a sketch. Skip it on a small job unless something is unclear. A design is drawn and approved now, and saved with `herdr-swarm design <swarm_id> add --canvas <folder> --board <name>`. (checked)
