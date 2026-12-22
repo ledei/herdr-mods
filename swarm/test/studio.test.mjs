@@ -1,6 +1,7 @@
 // Swarm Studio unit tests: pure view-state, index.json sync, native agy fallback, studio snapshot, and GPUI render invariants.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -207,6 +208,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
         if (prop === "when") return (cond, fn) => (cond ? fn(proxy) : proxy);
         if (prop === "on_click") return (fn) => { target.handlers.click = fn; return proxy; };
         if (prop === "on_size_change") return (fn) => { target.handlers.size = fn; return proxy; };
+        if (prop === "on_scroll_wheel") return (fn) => { target.handlers.wheel = fn; return proxy; };
         if (prop === "hover") return () => proxy;
         return () => proxy;
       },
@@ -695,6 +697,83 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
       gate("forge", { state: "approved", approvedAt: 2 });
       renderedIds.clear(); view.render(cx);
       assert.ok(!renderedIds.has("plan-approval") && !view.approveError, "approved: banner and error gone");
+
+      // Approve sends the sha of the plan text on screen, so the engine refuses a plan that changed since.
+      const sha = (t) => createHash("sha256").update(t).digest("hex"), realNow = Date.now, PLAN = { planFile: "/tmp/q/plan.md" };
+      let clock = realNow();
+      Date.now = () => clock;
+      const wait = () => new Promise((r) => setTimeout(r, 10));
+      const waiting = (more = {}) => { gate("council", { state: "awaiting_approval", proposedAt: 1, planSha: sha("proposed"), ...more }); view.snapshot.selected.plan.planFile = PLAN.planFile; };
+      const show = async (text, plan = PLAN) => { globalThis.__testPlanText = text; view.syncPlanFile(plan, cx); await wait(); };
+      // (The poll after a press reads this stand-in's empty quest: put the plan back.)
+      const press = async () => { const { planPath, planText } = view; execCalls.length = 0; findNode(view.render(cx), "approve-run").handlers.click({}, cx); await wait(); waiting(); Object.assign(view, { planPath, planText }); return execCalls.filter(([, a]) => a[0] === "approve").map(([, a]) => a); };
+      const note = () => findNode(view.render(cx), "plan-updated");
+      try {
+        waiting();
+        await show("# Another quest", { planFile: "/tmp/other/plan.md" });
+        assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("proposed")]], "a plan of another quest is not what is approved here");
+        for (const text of ["# Plan", "\ufeff# Plan\r\n- one\r\n"]) {
+          await show(null, {});
+          await show(text);
+          assert.equal(note(), null, "a plan shown for the first time is not an update");
+          assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha(text)]], JSON.stringify(text));
+        }
+        // It changes while it waits: a note by the button, and for a second a press does nothing.
+        const armed = timers.after.calls.length;
+        await show("# Plan 2");
+        assert.deepEqual(note().children, ["The plan was updated"]);
+        assert.deepEqual(await press(), [], "a press meant for the old plan approves nothing");
+        assert.ok(note(), "and the note stays");
+        assert.equal(timers.after.calls.length, armed + 1, "one repaint when the button works again, no ticking");
+        clock += 1100;
+        assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("# Plan 2")]]);
+        assert.equal(note(), null, "gone after the press");
+        // Opening the plan, or scrolling it, takes the note away; the button still waits its second.
+        await show("# Plan 3");
+        findNode(view.render(cx), "view-plan").handlers.click({}, cx);
+        assert.equal(note(), null);
+        assert.deepEqual(await press(), []);
+        await show("# Plan 4");
+        findNode(view.render(cx), "plan-scroll").handlers.wheel({}, cx);
+        assert.equal(note(), null);
+        view.viewMode = "studio";
+        clock += 1100;
+        // The engine saw a newer plan first: its words, the new plan, and the button still there.
+        globalThis.__testExecFail = { code: 1, stdout: JSON.stringify({ ok: false, error: "The plan changed after you opened it. Nothing was approved: read the new version, then press Approve again." }), stderr: "" };
+        await press();
+        delete globalThis.__testExecFail;
+        await show("# Plan 5");
+        const refused = view.render(cx);
+        assert.match(findNode(refused, "approve-error").children[0], /^The plan changed after you opened it/);
+        assert.ok(findNode(refused, "approve-run"));
+        clock += 1100;
+        assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("# Plan 5")]]);
+        // A file that cannot be read shows no old text and approves what was proposed.
+        const { promise, reject } = Promise.withResolvers();
+        globalThis.__testPlanText = promise;
+        view.syncPlanFile(PLAN, cx);
+        reject(new Error("not UTF-8"));
+        await wait();
+        clock += 1100;
+        assert.equal(view.planText, null);
+        assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("proposed")]]);
+        waiting({ planSha: null });
+        execCalls.length = 0;
+        findNode(view.render(cx), "approve-run").handlers.click({}, cx);
+        await wait();
+        assert.deepEqual(execCalls.find(([, a]) => a[0] === "approve")[1], ["approve", "s-live"], "no sha known: neither the flag nor an empty value");
+        // A small job has no Council to revise its plan.
+        const words = () => { const out = []; const go = (n) => (typeof n === "string" ? out.push(n) : (n?.__node ?? n)?.children?.forEach(go)); go(findNode(view.render(cx), "plan-approval")); return out.join(" "); };
+        waiting();
+        assert.match(words(), /the Council will revise the plan/);
+        view.snapshot = { ...view.snapshot, selected: { ...view.snapshot.selected, plan: { ...view.snapshot.selected.plan, smallJob: true } } };
+        assert.match(words(), /the coordinator will revise the plan/);
+      } finally {
+        Date.now = realNow;
+        delete globalThis.__testPlanText;
+        view.planPath = view.planText = view.approveError = null;
+        view.viewMode = "studio";
+      }
       view.snapshot = savedSnap;
     }
 
@@ -926,6 +1005,8 @@ test("gateOf and questSummary: the pill sees a plan awaiting approval, even befo
   const mine = questSummary(sel, [], ["t1"]);
   assert.deepEqual([mine.awaitingApproval, mine.canApprove, mine.totalCount], [true, true, 0]);
   assert.equal(questSummary(sel, [], ["t9"]).canApprove, false);
+  assert.equal(mine.planSha, null, "no plan sha recorded");
+  assert.equal(questSummary({ ...sel, plan: { ...sel.plan, council: { state: "awaiting_approval", planSha: "ab" } } }, [], ["t1"]).planSha, "ab", "the pill approves the proposed plan");
   const st = build({ availableProviders: [], swarms: [], selected: sel });
   assert.deepEqual([st.stage, st.awaitingApproval], ["council", true]);
   assert.equal(build({ availableProviders: [], swarms: [], selected: { ...sel, readOnly: true } }).awaitingApproval, false);

@@ -503,6 +503,7 @@ export function questSummary(selected, workerNodes = [], chatTerminals = []) {
       steps: steps.map((s) => ({ id: s.id, title: s.title, owner: s.owner, status: s.status })),
       doneCount, totalCount, planDone: false, reviewPending: false, complete: false,
       awaitingApproval: true,
+      planSha: selected.plan.council.planSha ?? null, // what Approve in the pill approves
       canApprove: Boolean(coordTerm) && chatTerminals.includes(coordTerm),
     };
   }
