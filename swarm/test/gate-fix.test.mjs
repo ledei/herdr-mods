@@ -332,3 +332,43 @@ test('approve stopped between its post and the plan: pressing again finishes it 
   assert.equal(s.posts(s.id).filter((p) => p.kind === 'approved').length, 1);
   assert.deepEqual(s.sent, ['t1']);
 });
+
+test('reused terminal numbers: the chat decides who is coordinator and who is a member, not an old record', async () => {
+  const s = await proposed();
+  const chats = path.join(s.appHome, 'data', 'herdr-chat', 'chats');
+  fs.mkdirSync(chats, { recursive: true });
+  const host = (chat, terminal, sessionFile) => fs.writeFileSync(path.join(chats, `${chat}.json`), JSON.stringify({ v: 1, chat, terminal, sessionFile, pid: process.pid, startedAt: 1 }));
+  updateMembers(s.appHome, s.id, (m) => { Object.assign(m.coordinator, { terminal: 't1', chatId: 'c-t1', sessionFile: '/s/coord.jsonl' }); });
+  const at11 = () => createServer({ appHome: s.appHome, exec: async () => ({ code: 0, stdout: '{"terminals":[]}', stderr: '' }), platform: 'darwin', watchdogMs: 0, earlyPassMs: [], hostCommandRe: /node/, env: { HC_TERMINAL_ID: 't11' }, parentCommand: () => '' });
+  assert.equal(s.plan(s.id).stage, 'council');
+  host('c-other', 't11', '/s/map.jsonl');
+  await assert.rejects(at11().callTool('swarm_propose', { swarm_id: s.id }), /coordinator only/, 'the member itself');
+  fs.rmSync(path.join(chats, 'c-other.json'));
+  host('c-new', 't11', '/s/coord.jsonl'); // same session, new chat, and map's old number
+  assert.equal((await at11().callTool('swarm_propose', { swarm_id: s.id })).ok, true);
+  await assert.rejects(at11().approve(s.id, { terminal: 't11' }), /@coordinator/, 'still an agent, so it does not approve');
+  // The other way round: map's chat lives under the number the coordinator's record still holds.
+  fs.rmSync(path.join(chats, 'c-new.json'));
+  host('c-map', 't11', '/s/map.jsonl');
+  updateMembers(s.appHome, s.id, (m) => { m.coordinator.terminal = 't11'; Object.assign(m.members.map, { terminal: 't12', chatId: 'c-map' }); });
+  await assert.rejects(at11().callTool('swarm_propose', { swarm_id: s.id }), /coordinator only/);
+  await assert.rejects(at11().callTool('swarm_plan', { swarm_id: s.id, title: 'Q', coordinator_terminal: 't11', plan_file: '/other.md' }), /coordinator only/);
+  // And under a number another member's old record holds.
+  updateMembers(s.appHome, s.id, (m) => { m.coordinator.terminal = 't1'; m.members.old = { name: 'old', status: 'working', terminal: 't11', chatId: 'c-old' }; });
+  await assert.rejects(at11().callTool('swarm_propose', { swarm_id: s.id }), /coordinator only/);
+});
+
+test('a post is judged by the plan as it is when it is saved, not as it was before the lock', async () => {
+  const s = await proposed();
+  await s.add(s.id, 'risk');
+  const post = () => s.srv.callTool('swarm_post', { swarm_id: s.id, from: 'map', to: ['risk'], text: 'more' });
+  for (let i = 0; i < 4; i++) await post();
+  await assert.rejects(post(), /4 .*posts/, 'the cap before approval');
+  const lock = path.join(s.appHome, 'data', 'herdr-swarm', '.locks', s.id);
+  const real = fs.renameSync;
+  fs.renameSync = (from, to) => { // another process approves just before this one gets the lock
+    if (to === lock) { fs.renameSync = real; updatePlan(s.appHome, s.id, (p) => { p.stage = 'forge'; }); }
+    return real(from, to);
+  };
+  try { assert.ok((await post()).seq); } finally { fs.renameSync = real; }
+});

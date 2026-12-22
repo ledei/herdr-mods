@@ -501,13 +501,16 @@ export function createServer({
     try { fs.writeFileSync(alertedFile(swarmId), JSON.stringify(Object.fromEntries(meta.rateLimitAlerted))); } catch {}
   }
 
-  /** Whose terminal `me` is in this quest: 'coordinator', an active member's name, or null. A re-hosted chat is found by its session or chat id. */
+  /**
+   * Whose terminal `me` is in this quest: 'coordinator', an active member's name, or null. The chat living there decides
+   * (its session or chat id); the recorded terminal number only when no record knows that chat, because numbers are reused.
+   */
   function seatIn(swarmId, me, mine = chatIdentity({ terminal: me })) {
     const { coordinator, members } = readMembers(appHome, swarmId) ?? {};
-    if (coordinator?.terminal === me) return 'coordinator';
-    const isMe = (rec) => rec?.terminal === me || Boolean((mine.sessionFile && mine.sessionFile === rec?.sessionFile) || (mine.chatId && mine.chatId === rec?.chatId));
-    const member = Object.keys(members ?? {}).find((n) => members[n]?.status !== 'killed' && isMe(members[n]));
-    return member ?? (isMe(coordinator) ? 'coordinator' : null);
+    const seats = [['coordinator', coordinator], ...Object.entries(members ?? {}).filter(([, m]) => m?.status !== 'killed')];
+    const sameChat = (rec) => (mine.sessionFile && mine.sessionFile === rec?.sessionFile) || (mine.chatId && mine.chatId === rec?.chatId);
+    const seat = seats.find(([, rec]) => sameChat(rec)) ?? seats.find(([, rec]) => rec?.terminal === me);
+    return seat?.[0] ?? null;
   }
 
   // Runs in the coordinator's own terminal. Also true without HC_TERMINAL_ID (the panel, a script, tests) and for a quest
