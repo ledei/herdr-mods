@@ -46,7 +46,7 @@ import {
   writeMembers,
   writePlan,
 } from '../lib/store.mjs';
-import { EFFORTS, isChecker, leavesPlan, startAs } from '../lib/agents.mjs';
+import { EFFORTS, isChecker, leavesPlan, parseAgents, startAs } from '../lib/agents.mjs';
 import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecision } from '../lib/decisions.mjs';
 import { clock, quotaOf, readUsage, usedUp } from '../lib/quota.mjs';
 import { VERDICT_RULE, changedFiles, commitsToOrder, notInFinal, ownedByNobody, parseVerdict, reportResults, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
@@ -81,7 +81,8 @@ function defaultExec(file, args, opts = {}) {
       },
       (err, stdout, stderr) => {
         const res = {
-          code: err ? (typeof err.code === 'number' ? err.code : err.killed ? 124 : 1) : 0, // 124: the time limit, as "timeout" does
+          // 124 stopped by the time limit, 127 never started, as in a shell: neither is an answer of the program, as 1 is.
+          code: err ? (typeof err.code === 'number' ? err.code : err.killed || err.signal ? 124 : 127) : 0,
           stdout: String(stdout ?? ''),
           stderr: String(stderr ?? ''),
         };
@@ -1674,13 +1675,21 @@ export function createServer({
   }
 
   // The coordinator proposes the plan: the plan check runs, then the Council waits for the person.
-  function runSwarmPropose(args) {
+  async function runSwarmPropose(args) {
     const { id } = loadGatePlan(args.swarm_id);
     requireCoordinator(id, 'swarm_propose', 'post what the plan should say to @coordinator instead.');
-    return withSwarmLock(appHome, id, () => proposeLocked(args));
+    const propose = (models) => withSwarmLock(appHome, id, () => proposeLocked(args, models));
+    const result = propose();
+    return result.askModels ? propose(await listedModels()) : result; // asks agy, so outside the lock
   }
 
-  function proposeLocked(args) {
+  // The model names each provider lists, for a plan with "default" as a model; none for a provider that cannot be read.
+  async function listedModels() {
+    const all = await runSwarmModels().catch(() => ({}));
+    return Object.fromEntries(['claude', 'agy', 'codex'].map((p) => [p, (all[p] ?? []).map((m) => m.id).filter((m) => m !== 'default')]));
+  }
+
+  function proposeLocked(args, models) {
     const { id, plan } = loadGatePlan(args.swarm_id);
     if (plan.approval === false) throw new Error('This quest has approval switched off: nothing to propose.');
     if (!beforeApproval(plan)) throw new Error(`The plan is already approved (stage ${stageOf(plan)}): nothing to propose.`);
@@ -1694,11 +1703,12 @@ export function createServer({
       if (file) ({ text, sha: planSha } = file);
       else failures.push(`plan_file ${plan.planFile} cannot be read`);
     }
+    if (!models && newRules(plan) && Object.values(parseAgents(text)?.agents ?? {}).some((a) => a.model === 'default')) return { askModels: true };
     const { disputes } = councilNow(id, plan);
     const round = plan.council?.round;
     const council = (round?.cites && round.members.length > 1) || Object.keys(disputes).length ? { disputes } : null;
     const check = text ? checkPlanFile(text, { cwd: plan.cwd, platform, council }) : { failures: [], warnings: [] };
-    if (text && newRules(plan)) failures.push(...pipelineFailures(text, { plan, questId: id, designs: readDesigns(swarmDir(appHome, id)) }));
+    if (text && newRules(plan)) failures.push(...pipelineFailures(text, { plan, questId: id, designs: readDesigns(swarmDir(appHome, id)), models }));
     failures.push(...check.failures, ...councilFailures(id, plan));
     questLog.propose(id, { ok: !failures.length, failures, warnings: check.warnings, planFile: plan.planFile });
     if (failures.length) return { swarmId: id, ok: false, failures, warnings: check.warnings, stage: stageOf(plan) };

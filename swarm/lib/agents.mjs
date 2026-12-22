@@ -2,13 +2,15 @@
 import { parseSteps, section } from './gate.mjs';
 
 export const EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+/** What each provider accepts, as in the chat host (herdr-chat/host/providers). Codex says it only once its model runs. */
+export const LEVELS = { claude: ['low', 'medium', 'high', 'xhigh', 'max'], agy: ['low', 'medium', 'high', 'xhigh'] };
 const SIZES = ['small', 'medium', 'large'];
 
 /** Roles that check what others built. A step owned by one of them is not a building step. */
 export const isChecker = (role) => /^(verifier|tester|reviewer|judge)\b/i.test(String(role ?? '').trim());
 
 const SHAPE = '## Agents\n- size: medium\n- <name> (<role>): <provider> <model> <effort>, because <reason>';
-const HOW = `write one line for each agent:\n${SHAPE}\nsize: small, medium or large; provider: claude, agy or codex; model and effort: "default" leaves the choice to the provider; effort: ${EFFORTS.join(', ')}. At least one agent has a role that checks: verifier, tester, reviewer or judge`;
+const HOW = `write one line for each agent:\n${SHAPE}\nsize: small, medium or large; provider: claude, agy or codex; model: the real one (swarm_models lists them); effort: ${Object.entries(LEVELS).map(([p, levels]) => `${p} ${levels.join(', ')}`).join('; ')}; "default" only where the provider lists none, as codex. At least one agent has a role that checks: verifier, tester, reviewer or judge`;
 const AGENT = /^([a-z0-9][a-z0-9-]*) *\(([^()]{1,60})\) *: *(claude|agy|codex) +(\S+) +(\S+?),? +because +(\S.*)$/i;
 
 /** { size, agents: { name: { role, provider, model, effort, reason } }, odd: [line], twice: [name] } of a plan; null without the section. */
@@ -26,7 +28,7 @@ export function parseAgents(text) {
     if (!name || !(level === 'default' || EFFORTS.includes(level))) { found.odd.push(line); continue; }
     const key = name.toLowerCase();
     if (Object.hasOwn(found.agents, key)) found.twice.push(key);
-    found.agents[key] = { role: role.trim(), provider: provider.toLowerCase(), model, effort: level, reason };
+    found.agents[key] = { role: role.trim(), provider: provider.toLowerCase(), model: model.toLowerCase() === 'default' ? 'default' : model, effort: level, reason };
   }
   return found;
 }
@@ -34,7 +36,8 @@ export function parseAgents(text) {
 /** The steps that build something: all but those owned by an agent the plan has for checking. */
 export const buildingSteps = (steps, agents) => steps.filter((s) => !isChecker(agents?.[s.owner.toLowerCase()]?.role));
 
-export function agentFailures(text) {
+/** `models` are the names each provider lists, { claude: ['opus', ...] }; a provider without a list may keep its "default". */
+export function agentFailures(text, { models = {} } = {}) {
   const plan = parseAgents(text);
   if (!plan) return [`the plan has no "## Agents" section: ${HOW}`];
   const failures = plan.odd.slice(0, 5).map((line) => `"${line.slice(0, 160)}" in "## Agents" is not readable`);
@@ -42,6 +45,11 @@ export function agentFailures(text) {
   for (const name of new Set(plan.twice)) failures.push(`"## Agents" has @${name} twice`);
   for (const s of parseSteps(text)) {
     if (s.owner && !Object.hasOwn(plan.agents, s.owner.toLowerCase())) failures.push(`@${s.owner} owns step ${s.id} but has no line in "## Agents"`);
+  }
+  for (const [name, { provider, model, effort }] of Object.entries(plan.agents)) {
+    const levels = LEVELS[provider];
+    if (levels && !levels.includes(effort)) failures.push(`@${name}: ${effort === 'default' ? 'the person has to see which effort it runs with' : `${provider} has no effort "${effort}"`}. Write one of ${levels.join(', ')}`);
+    if (model === 'default' && models[provider]?.length) failures.push(`@${name}: the person has to see which model it runs with. Write one of ${models[provider].join(', ')}`);
   }
   if (!Object.values(plan.agents).some((a) => isChecker(a.role))) failures.push('"## Agents" has nobody who checks the work');
   return failures.length ? [...failures.slice(0, -1), `${failures.at(-1)}. In "## Agents", ${HOW}`] : [];

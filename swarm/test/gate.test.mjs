@@ -9,7 +9,7 @@ import { checkPlanFile } from '../lib/gate.mjs';
 
 const step = (n, name, owner, owns, done, after) =>
   `### Step ${n}: ${name}\n${owner ? `- owner: ${owner}\n` : ''}${owns ? `- owns: ${owns}\n` : ''}${done ? `- done: ${done}\n` : ''}${after ? `- after: ${after}\n` : ''}\n`;
-const GOOD = `# Plan\n\n## Goal\nx\n\n${step(1, 'core', 'core-dev', 'src/core/', 'tests pass')}${step(2, 'ui', 'ui-dev', 'src/ui/', 'screenshot ok')}\n## Done when\n- \`npm test\` ends with 0 failures\n\n## Agents\n- size: medium\n- core-dev (builder): claude opus default, because it is the riskiest part\n- ui-dev (builder): claude sonnet default, because it is routine work\n- check (verifier): claude opus default, because it has to find what others missed\n`;
+const GOOD = `# Plan\n\n## Goal\nx\n\n${step(1, 'core', 'core-dev', 'src/core/', 'tests pass')}${step(2, 'ui', 'ui-dev', 'src/ui/', 'screenshot ok')}\n## Done when\n- \`npm test\` ends with 0 failures\n\n## Agents\n- size: medium\n- core-dev (builder): claude opus high, because it is the riskiest part\n- ui-dev (builder): claude sonnet medium, because it is routine work\n- check (verifier): claude opus high, because it has to find what others missed\n`;
 
 async function setup() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-gate-'));
@@ -17,6 +17,7 @@ async function setup() {
   const sent = [];
   const live = new Map();
   let n = 10;
+  let thinking = null;
   const exec = async (file, args) => {
     if (file === 'which') return { code: 0, stdout: `/bin/${args[0]}\n`, stderr: '' };
     if (file === 'memory_pressure') return { code: 0, stdout: 'System-wide memory free percentage: 65%\n', stderr: '' };
@@ -31,6 +32,8 @@ async function setup() {
       if (args[0] === 'ls') return { code: 0, stdout: JSON.stringify({ terminals: [...live.values()] }), stderr: '' };
       return { code: 0, stdout: '', stderr: '' };
     }
+    if (args[0] === 'op' && args.includes('set_thinking')) thinking = JSON.parse(args.at(-1)).level;
+    if (args[0] === 'inspect') return { code: 0, stdout: JSON.stringify({ state: { phase: 'idle', thinking } }), stderr: '' };
     return { code: 0, stdout: '', stderr: '' };
   };
   const srv = createServer({ appHome, exec, platform: 'darwin', watchdogMs: 0, earlyPassMs: [], env: { ...process.env, HC_TERMINAL_ID: 't1' } });

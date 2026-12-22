@@ -7,6 +7,7 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from '../bin/herdr-swarm.mjs';
+import { LEVELS } from '../lib/agents.mjs';
 import { readMembers, readPlan, readPosts, updateMembers, updatePlan } from '../lib/store.mjs';
 
 const step = (n, name, owner, owns, after) => `### Step ${n}: ${name}\n- owner: ${owner}\n- owns: ${owns}\n- done: tests pass\n${after ? `- after: ${after}\n` : ''}\n`;
@@ -31,6 +32,7 @@ function setup({ git = false, chat = {} } = {}) {
   const exec = async (file, args, opts = {}) => {
     calls.push([path.basename(file), ...args]);
     if (file === 'which') return ok(`/bin/${args[0]}\n`);
+    if (file === 'agy' && args[0] === 'models') return s.agyModels ? ok(s.agyModels) : { code: 1, stdout: '', stderr: '' };
     if (file === 'memory_pressure') return ok('System-wide memory free percentage: 65%\n');
     if (file === 'git') {
       if (s.gitDown?.(args.slice(2))) return { code: 124, stdout: '', stderr: '' }; // the time limit
@@ -396,6 +398,33 @@ test('agents: the plan names each one with model, effort and reason, or it is re
   assert.match(await s.failures(PLAN.replace(', because it is routine work', '')), /- ui-dev \(builder\): claude sonnet medium/);
   assert.match(await s.failures(PLAN.replace('- check ', '- ui-dev ')), /@ui-dev twice/);
   assert.equal(await s.failures(PLAN), '');
+});
+
+test('agents: the plan says the real model and effort where the provider lists them, and no level it does not have', async () => {
+  const s = await setup().start();
+  const ui = (to) => s.failures(PLAN.replace('claude sonnet medium', to));
+  assert.match(await ui('claude sonnet default'), /@ui-dev.*effort.*low, medium, high, xhigh, max/);
+  assert.match(await ui('claude default medium'), /@ui-dev.*model.*opus, sonnet, haiku/);
+  assert.match(await ui('claude Default medium'), /@ui-dev.*model/);
+  assert.match(await ui('claude sonnet minimal'), /@ui-dev.*claude has no effort "minimal".*low, medium, high, xhigh, max/);
+  assert.match(await ui('agy gemini-x max'), /@ui-dev.*agy has no effort "max"/);
+  assert.equal(await ui('codex default default'), '', 'codex says its levels only once its model runs');
+  assert.equal(await ui('claude claude-opus-5-5 max'), '');
+
+  const lists = (models) => { s.agyModels = models; return ui('agy default high'); };
+  assert.equal(await lists(''), '', 'no list to be read: the plan goes through');
+  const t = await setup().start();
+  t.agyModels = 'gemini-4-neon-high\tGemini 4 Neon (High)\n';
+  assert.match(await t.failures(PLAN.replace('claude sonnet medium', 'agy default high')), /@ui-dev.*model.*gemini-4-neon-high/);
+});
+
+test('agents: the levels in the plan check are those of the chat host', async () => {
+  const host = (file) => fs.readFileSync(path.join(LIB, '..', 'herdr-chat', 'host', 'providers', file), 'utf8');
+  const list = (text, re) => JSON.parse(re.exec(text)[1]);
+  assert.deepEqual(LEVELS, {
+    claude: list(host('claude/adapter.ts'), /const EFFORT_LEVELS = (\[[^\]]*\])/),
+    agy: list(host('agy/profile.ts'), /thinkingLevels: (\[[^\]]*\])/),
+  });
 });
 
 test('agents: each one starts with exactly the model and effort of the approved plan, set before its brief is sent', async () => {
