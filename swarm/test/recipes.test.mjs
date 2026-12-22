@@ -2,10 +2,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { parseAgents } from '../lib/agents.mjs';
 import { proofLevel, readProofPlan } from '../lib/evidence.mjs';
 import { checkPlanFile } from '../lib/gate.mjs';
 import { pipelineFailures } from '../lib/pipeline.mjs';
-import { answerLacks, challengeReasons, checkRecipe, judgeProblem, makerOf, pickModels, readRecipe, recipeFailures, rivalsRefusal, sameModel, sharedMaker, startRefusal, weighFindings } from '../lib/recipes.mjs';
+import { answerLacks, challengeReasons, challengeReport, checkRecipe, findingsText, gatherFindings, judgeProblem, makerOf, pickModels, readFindings, readRecipe, recipeFailures, rivalClash, rivalsRefusal, rivalsReport, sameModel, sharedMaker, startRefusal, weighFindings } from '../lib/recipes.mjs';
 
 const AGENTS = `## Agents
 - size: medium
@@ -93,7 +94,7 @@ test('recipe: only indented lines and code blocks go on with a field', () => {
   assert.deepEqual(failuresOf(...BUG, '- fails:', '```sh', 'npm test', '```'), []);
   assert.equal(readRecipe(plan(...BUG, '- fails:', '', '  1. open the panel', '', '  2. press Approve')).fails, '1. open the panel\n2. press Approve');
   // Text without an indent, right below or after an empty line, is never dropped in silence.
-  assert.match(failuresOf(...BUG, '- fails: run this:', '', '`npm test`').join(), /"`npm test`".*fails.*indent/);
+  assert.match(failuresOf(...BUG, '- fails: run this:', '', '`npm test`').join(), /"'npm test'".*fails.*indent/);
   assert.match(failuresOf('- kind: build', '- others depend on: none', '', 'Except the board format.').join(), /"Except the board format\.".*others depend on.*indent/);
   assert.doesNotMatch(failuresOf(...BUG, '- fails: run this:', '', '`npm test`').join(), /empty line/);
   assert.deepEqual(failuresOf('We fix it at the root.', '', ...BUG, '- fails: `npm test`'), [], 'above the fields it is an introduction');
@@ -440,6 +441,86 @@ test('models: the judge gets one that none of the rivals has', () => {
   assert.match(pickModels(all, { count: 1, not: [opus, sonnet], usedUp: gone('agy', 'codex') }).note, /claude opus, claude sonnet and claude haiku.*same maker/, 'the note is about the rivals and their judge together');
   assert.throws(() => pickModels(all), /needs usedUp/, 'the quota is never left out in silence');
   assert.match(pickModels(all, { count: 1, not: [opus, sonnet, { provider: 'claude', model: 'haiku' }], usedUp: gone('agy', 'codex') }).problem, /0 of 1/);
+});
+
+// ---- Findings on the board ----
+
+const RED = { provider: 'claude', model: 'opus' };
+const BLUE = { provider: 'codex', model: 'default' };
+/** Posts as they are saved: what red and blue found, and the coordinator's answers, each in a post of its own. */
+const board = (red, blue, ...answers) => {
+  const posts = [{ seq: 3, findings: readFindings(red, { by: RED, posts: [] }) }, { seq: 5, findings: readFindings(blue, { by: BLUE, posts: [] }) }];
+  for (const a of answers) posts.push({ seq: posts.length + 5, findings: readFindings([a].flat(), { by: null, posts }) });
+  return posts;
+};
+const refused = (given, how, message) => assert.throws(() => readFindings(given, how), message);
+
+test('findings: what several found is one when the answer says so, with everyone who found it and all that is known about it', () => {
+  const posts = board([{ what: 'The lock stays' }, { what: 'A name' }], [{ what: 'Nobody frees it', security: true, shown: '`node x` hangs' }], { same: ['3.1', '#5.1'], outcome: 'acted on' });
+  const [lock, name] = gatherFindings(posts).findings;
+  assert.deepEqual([lock.ids, lock.by, lock.security, lock.shown, lock.outcome], [['3.1', '5.1'], [RED, BLUE], true, "'node x' hangs", 'acted on']);
+  assert.deepEqual([name.ids, name.outcome], [['3.2'], undefined]);
+  assert.equal(gatherFindings(board([], [])).by.length, 2, 'finding nothing is an answer too');
+});
+
+test('findings: the last answer to a number counts, and the others keep theirs', () => {
+  const posts = board([{ what: 'A' }, { what: 'B' }], [], { same: ['3.1', '3.2'], outcome: 'dismissed', why: 'old news' }, { same: ['3.1'], outcome: 'acted on' });
+  assert.deepEqual(gatherFindings(posts).findings.map((f) => [f.ids, f.outcome]), [[['3.1'], 'acted on'], [['3.2'], 'dismissed']]);
+});
+
+test('findings: what cannot be read, or would not count, is refused at once', () => {
+  const by = { by: RED, posts: [] };
+  refused('x', by, /has to be a list/);
+  refused(Array(41).fill({ what: 'x' }), by, /at most 40/);
+  for (const f of [{}, null, { what: 'none' }]) refused([f], by, /finding 1 does not say what is wrong/);
+  assert.deepEqual(readFindings([{ what: 'x', security: 'maybe', shown: 'no' }], by).found, [{ what: 'x' }], 'only true is security, and "no" shows nothing');
+  const posts = board([{ what: 'A', shown: '`x`' }], []);
+  const as = { by: null, posts };
+  refused([{ what: 'mine' }], as, /findings of others/);
+  refused([{ same: ['4.1'], outcome: 'acted on' }], as, /no finding #4\.1\. There are #3\.1/);
+  refused([{ same: ['1.1'], outcome: 'acted on' }], { by: null, posts: [] }, /none yet/);
+  refused([{ same: ['3.1'], outcome: 'dismissed', why: 'fine' }], as, /#3\.1 "A": it was shown failing, so say in checked/);
+  assert.equal(findingsText(readFindings([{ same: ['3.1'], outcome: 'dismissed', why: 'fine', checked: 'ran x' }], as), 7), 'Findings:\n- #3.1: dismissed. Why: fine. Checked: ran x');
+  assert.equal(findingsText(posts[0].findings, 3), "Findings:\n- #3.1: A. Shown: 'x'");
+  assert.equal(findingsText(posts[1].findings, 5), 'Findings: none');
+});
+
+test('findings: the report waits only for those that block, and lists the others without an answer', () => {
+  assert.equal(challengeReport([{ seq: 1 }]), null);
+  const { lines, blocking } = challengeReport(board([{ what: 'A name' }], [{ what: 'A key', security: true }]));
+  assert.deepEqual(blocking, ['#5.1 "A key": it has to be acted on or dismissed']);
+  assert.match(lines[0], /^- 2 models looked for what is wrong: claude opus, codex default\.$/);
+  assert.match(lines.join('\n'), /Not answered, found by 1 model: A name \(#3\.1\)/);
+  const alone = challengeReport([board([], [])[0]]).lines;
+  assert.match(alone[0], /Only claude opus/);
+  assert.equal(alone[1], '- They found nothing.');
+});
+
+// ---- Rivals in a running quest ----
+
+const RIVAL_PLAN = { recipePlan: readRecipe(plan(...BUG, '- fails: `x`', RIVALS)), agents: parseAgents(AGENTS).agents };
+const on = (name, model, provider = 'claude') => ({ name, provider, model });
+
+test('rivals: everyone counts with the model they are on now, also a second one with the same part', () => {
+  const ok = { approved: true };
+  assert.equal(rivalClash(RIVAL_PLAN, {}, on('judge', 'default', 'codex'), ok), null);
+  assert.match(rivalClash(RIVAL_PLAN, {}, on('judge', 'opus'), ok), /another model.*claude opus/);
+  assert.match(rivalClash(RIVAL_PLAN, { red: on('red', 'haiku') }, on('judge', 'haiku'), ok), /claude haiku/);
+  assert.match(rivalClash(RIVAL_PLAN, { red: on('red', 'opus'), 'red-2': on('red-2', 'haiku') }, on('judge-2', 'haiku'), ok), /claude haiku/);
+  assert.equal(rivalClash(RIVAL_PLAN, {}, on('tester', 'opus'), ok), null, 'whoever has no part may run on any model');
+  assert.match(rivalClash(RIVAL_PLAN, {}, on('red', 'opus'), { approved: false }), /only after the person approved/);
+  assert.match(rivalClash(RIVAL_PLAN, {}, { ...on('green', 'fable'), role: 'rival' }, ok), /names red, blue as the rivals/);
+  assert.match(rivalClash({}, {}, { ...on('green', 'fable'), role: 'rival' }, ok), /names no rivals/);
+  assert.equal(rivalClash({}, {}, on('green', 'fable'), ok), null);
+});
+
+test('rivals: the report tells what really ran', () => {
+  assert.equal(rivalsReport({}, {}), null);
+  const both = { red: on('red', 'opus'), blue: on('blue', 'sonnet') };
+  assert.match(rivalsReport(RIVAL_PLAN, both)[0], /@red \(claude opus\) and @blue \(claude sonnet\) each made.*"how posts are stored"\. No judge looked at them\. claude opus and claude sonnet come from the same maker/);
+  assert.match(rivalsReport(RIVAL_PLAN, { ...both, judge: on('judge', null, 'codex') })[0], /@judge \(codex default\) judged them/);
+  assert.match(rivalsReport(RIVAL_PLAN, { red: both.red })[0], /only @red \(claude opus\) made a version/);
+  assert.match(rivalsReport(RIVAL_PLAN, {})[0], /none of them/);
 });
 
 // ---- The page the coordinator reads ----

@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { usedUp } from '../lib/quota.mjs';
 import { updatePlan } from '../lib/store.mjs';
 import { planText, setup } from './fake/side-run.mjs';
 
@@ -372,4 +373,12 @@ test('rivals: none of them can test the step, and the report says who made a ver
   await s.post('check', `VERIFIED ${at} whole quest`, { proofs: [proof, { ...proof, check: 'nearby' }], touches: ['none'], answers: [{ n: 1, answer: 'yes', seen: 'I ran it' }] });
   await report(s);
   assert.match(last(s), /## Rivals\n- @red \(claude opus\) and @blue \(claude sonnet\) each made their own version of "how posts are stored"\. @umpire \(claude haiku\) judged them\. claude opus, claude sonnet and claude haiku come from the same maker/);
+});
+
+test('models: the quota of Antigravity for other makers counts for every model of theirs, Fable and Codex too', () => {
+  const sec = Date.now() / 1000;
+  const window = (id, percent) => ({ id, short: id, long: id, percent, resetsAt: sec + 3600 });
+  const usage = { antigravity: { report: { status: 'ok', observedAt: sec, windows: [window('gemini-weekly', 5), window('3p-weekly', 100)] } } };
+  for (const model of ['claude-fable-5-high', 'codex-large', 'claude-opus-5-5-high', 'gpt-oss-120b']) assert.ok(usedUp(usage, 'agy', model, Date.now()), model);
+  for (const model of ['gemini-4-neon-high', null, undefined]) assert.equal(usedUp(usage, 'agy', model, Date.now()), null, String(model));
 });

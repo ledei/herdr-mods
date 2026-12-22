@@ -20,19 +20,19 @@ const OPINIONS = ['review', 'challenge', 'security'];
 export const CHECK_NAMES = Object.values(CHECKS).flatMap((c) => Object.keys(c));
 
 const rank = (level) => LEVELS.indexOf(level);
-const list = (x) => (Array.isArray(x) ? x : []);
+export const list = (x) => (Array.isArray(x) ? x : []);
 const isText = (x) => typeof x === 'string' && x.trim() !== '';
 const isNone = (value) => /^none\.?$/i.test(value);
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 /** Agents' text on one line of ours: no line breaks, backticks, hidden characters or secrets, and at most `max` long. */
-function flat(text, max = 200) {
+export function flat(text, max = 200) {
   const line = redactSecrets(String(text ?? '').slice(0, max * 4)).replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').replaceAll('`', "'").trim();
   return line.length > max ? `${line.slice(0, max)}…` : line;
 }
 
 /** `text` without spaces and Markdown marks at its ends. By hand, since a pattern for the end is slow on a long run of them. */
-function bare(text) {
+export function bare(text) {
   const mark = (c) => c === '*' || c === '_' || c === '`' || c.trim() === '';
   let from = 0;
   let to = text.length;

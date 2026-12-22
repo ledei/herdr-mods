@@ -2,18 +2,14 @@
 // rivals. Pure: the plan, the agents, the quota and the model list belong to the caller. A quest that names no recipe
 // gets nothing from here. What only a coordinator can judge is in skill/quest/recipes.md.
 import { isChecker, parseAgents } from './agents.mjs';
-import { LEVELS } from './evidence.mjs';
+import { LEVELS, bare, flat, list } from './evidence.mjs';
 import { FENCE, beforeApproval, section } from './gate.mjs';
-import { redactSecrets } from './redact.mjs';
 
 export const RECIPES = ['build', 'bug', 'question'];
 
-const list = (x) => (Array.isArray(x) ? x : []);
-const bare = (text) => String(text ?? '').replace(/[`*]/g, '').trim();
-/** Agents' text on one line of ours, without secrets. */
-const line = (text) => redactSecrets(String(text ?? '').slice(0, 2000)).replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').trim().slice(0, 300);
+const line = (text) => flat(text, 300);
 /** A value for the tests below: without marks, quotes, brackets and the closing full stop. What is saved keeps them. */
-const plain = (text) => bare(text).replace(/["'“”‘’«»()[\]{}_]/g, '').trim().replace(/\.$/, '');
+const plain = (text) => String(text ?? '').replace(/[`*"'“”‘’«»()[\]{}_]/g, '').trim().replace(/\.$/, '');
 const isNone = (text) => /^none$/i.test(plain(text));
 /** Whether a field says something: not left empty, not only the template's "<...>", not a word that says nothing. */
 const says = (text) => !/^(?:(?:none|no|yes|unknown|tbd|todo|n\/a|[-–—?])?|(?:<[^>]*>[\s.:]*)+)$/i.test(plain(text));
@@ -36,7 +32,7 @@ function readRivals(value) {
   const [choice, ...rest] = value.split(/\b(agents|judge|why|cost)\s*:/i);
   const part = {};
   for (let i = 0; i < rest.length; i += 2) part[rest[i].toLowerCase()] ??= bare(rest[i + 1]).replace(/[.;,]$/, '');
-  const name = (x) => bare(x).replace(/^@/, '').toLowerCase();
+  const name = (x = '') => bare(x).replace(/^@/, '').toLowerCase();
   const agents = [...new Set(String(part.agents ?? '').split(/,|\band\b/i).map(name).filter(Boolean))];
   const rivals = { choice: bare(choice).replace(/[.;,]$/, ''), agents, judge: name(part.judge), why: part.why, cost: part.cost };
   const missing = [!says(rivals.choice) && 'the choice', !agents.length && 'Agents', !rivals.judge && 'Judge', !says(rivals.why) && 'Why', !says(rivals.cost) && 'Cost'].filter(Boolean);
@@ -109,7 +105,7 @@ export function readRecipe(text) {
   const given = (key) => (says(said[key]) ? said[key].trim() : null);
   const depends = given('others depend on');
   const unclear = depends && NOT_JUST_NONE.test(plain(depends));
-  const kind = bare(said.kind).toLowerCase();
+  const kind = bare(said.kind ?? '').toLowerCase();
   const recipe = { ...NOTHING, kind: RECIPES.includes(kind) ? kind : null, dependsOn: unclear ? null : depends, fails: given('fails'), notReproduced: given('not reproduced'), problems };
   if (!recipe.kind) problems.push(`${kind ? `"${line(kind)}" is no recipe` : '"## Recipe" names none'}: write "- kind: " and ${RECIPES.join(', ')}, ${RENAME}`);
   if (unclear) problems.push(`"- others depend on: ${line(depends)}" can mean two things: write only "none", or what relies on it`);
@@ -260,7 +256,7 @@ export function readFindings(given, { by, posts }) {
 
 /** The lines a post gets for its saved findings, so that whoever reads the board sees them with their numbers. */
 export const findingsText = ({ found, answers }, seq) => (found
-  ? `Findings: ${found.length ? '' : 'none'}${found.map((f, i) => `\n- #${seq}.${i + 1}${f.security ? ' (security)' : ''}: ${f.what}${f.shown ? `. Shown: ${f.shown}` : ''}`).join('')}`
+  ? `Findings:${found.length ? '' : ' none'}${found.map((f, i) => `\n- #${seq}.${i + 1}${f.security ? ' (security)' : ''}: ${f.what}${f.shown ? `. Shown: ${f.shown}` : ''}`).join('')}`
   : `Findings:${answers.map((a) => `\n- ${numbers(a.same)}: ${a.outcome}${a.why ? `. Why: ${a.why}` : ''}${a.checked ? `. Checked: ${a.checked}` : ''}`).join('')}`);
 
 /** The report's lines about the challenge, null when nobody looked: { lines, blocking }. `blocking` are the problems the report waits for. */
