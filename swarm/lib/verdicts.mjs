@@ -1,7 +1,7 @@
 // Test results: what a tester's post says, which files changed since the commit it was for, and whether the report may go out.
 
 import { isChecker } from './agents.mjs';
-import { PROOF_RULE, passLacks } from './evidence.mjs';
+import { passLacks, proofRule } from './evidence.mjs';
 import { within } from './repos.mjs';
 
 /** How a tester answers, in the words agents read. parseVerdict checks it. */
@@ -40,9 +40,9 @@ export const resultSaid = (text) => parseVerdict(text)?.result ?? /\b(?:NOT VERI
  * repo, repos, elsewhere }, with git false when its paths lie in none and null when git did not answer; one entry without
  * sha when the post names none. `needed` are the repositories it needs a result in.
  * `evidence` is what the post brings along on a quest whose approved plan asks for proof,
- * null on an older one. `told` is false for one briefed before the approval, whose brief did not have VERDICT_RULE.
+ * null on an older one. `recipe` is the quest's. `told` is false for one briefed before the approval, whose brief did not have VERDICT_RULE.
  */
-export function takeVerdict(member, { text, kind }, { commits = [], needed = [], steps, ownStep = null, told = true, evidence = null }) {
+export function takeVerdict(member, { text, kind }, { commits = [], needed = [], steps, ownStep = null, told = true, recipe = null, evidence = null }) {
   const [commit] = commits;
   const said = parseVerdict(text);
   const claims = said && (said.commit || said.step || kind === 'done' || kind === 'review');
@@ -67,7 +67,7 @@ export function takeVerdict(member, { text, kind }, { commits = [], needed = [],
   const pass = said.result === 'VERIFIED';
   const spots = said.commits.map((name, i) => ({ commit: commits[i]?.sha ?? name, repo: commits[i]?.repo ?? null }));
   const lacks = pass && evidence ? passLacks(spots.map((s) => s.commit), evidence) : [];
-  if (lacks.length) throw new Error(`Not posted: this VERIFIED does not count yet: ${lacks.join('; ')}. ${PROOF_RULE}.`);
+  if (lacks.length) throw new Error(`Not posted: this VERIFIED does not count yet: ${lacks.join('; ')}. ${proofRule(recipe)}.`);
   const named = spots.map((s) => s.repo).filter(Boolean);
   const rest = pass && named.length ? needed.filter((r) => !named.includes(r)) : [];
   const notes = [

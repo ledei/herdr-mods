@@ -384,13 +384,29 @@ test('challenge: a step that stopped lets out what was found about that step, an
     await found(t, 'red', [{ what: 'The key is readable', security: true }]);
     await assert.rejects(report(t), /these findings have no answer[^]*The key is readable[^]*the step it is about, or "whole"/, `step ${step}`);
   }
-  for (const more of [{ brief: 'Read STEP 2 and STEP 1' }, { step: '2', brief: 'Look at step 2, and at what step 1 left' }, { step: '2', brief: 'Read it (part-1)' }]) {
+  // Only the step it was started with counts, never what its brief says.
+  const with2 = async (more) => {
     const t = await built(planOf(NORMAL, { steps: [{ id: 1 }, { id: 2 }] }));
     await t.call('swarm_decide', { kind: 'stopped', step: '2', why: 'the service is gone', what: 'another service' });
     await challenger(t, 'red', 'opus', { ...looks, ...more });
     await found(t, 'red', [{ what: 'The key is readable', security: true }]);
-    await assert.rejects(report(t), /these findings have no answer/, JSON.stringify(more));
-  }
+    return report(t);
+  };
+  for (const brief of ['Challenge the whole diff; step 2 has the risky part', 'Read STEP 2 and STEP 1', 'Read STEP 2', 'Read it (part-2)']) await assert.rejects(with2({ brief }), /these findings have no answer/, brief);
+  await with2({ step: '2', brief: 'Look at step 2, and at what step 1 left' });
+});
+
+test('challenge: with a recipe, only a challenger reads of the check "challenge"', async () => {
+  const s = await built(planOf(NORMAL));
+  await challenger(s, 'red', 'opus', looks);
+  assert.match(s.sent('red'), /check: "challenge"/);
+  const at = s.git('rev-parse', 'HEAD');
+  const lists = /another check of the level names it in check \(([^)]*)\)/;
+  assert.match(lists.exec(s.sent('check'))[1], /review, .*security/);
+  assert.doesNotMatch(s.sent('check'), /challenge/);
+  await assert.rejects(s.post('check', `VERIFIED ${at} step 1`), (e) => lists.test(e.message) && !/challenge/.test(e.message), 'nor in what refuses its result');
+  const old = await built(planText({ steps: [{ id: 1 }] }), { recipe: null });
+  assert.match(lists.exec(old.sent('check'))[1], /challenge/, 'without a recipe a tester gives it');
 });
 
 test('challenge: a finding that blocks holds the report also in a quest without a recipe', async () => {

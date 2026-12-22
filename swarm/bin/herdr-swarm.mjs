@@ -10,7 +10,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { addDesign, designsSha, readDesigns, removeDesign } from '../lib/designs.mjs';
-import { COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, disputesIn, isChallenger, namesFinding, onlyStep, parseSteps, normPath, section, stageOf, stepFor, stepName } from '../lib/gate.mjs';
+import { COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, disputesIn, isChallenger, namesFinding, parseSteps, normPath, section, stageOf, stepFor, stepName } from '../lib/gate.mjs';
 import {
   DEFAULT_FAILOVER_ORDER,
   VALID_PROVIDERS,
@@ -62,7 +62,7 @@ import { clock, quotaOf, readUsage, shownFor, usedUp } from '../lib/quota.mjs';
 import * as sq from '../lib/side-quests.mjs';
 import { VERDICT_RULE, changedFiles, commitsToOrder, notInFinal, ownedByNobody, parseVerdict, reportResults, resultSaid, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
 import { FINDINGS_RULE, NO_PLAN, RECIPES, answerLacks, challengeReasons, challengeReport, checkRecipe, findingsText, modelsOf, notStarted, openFindings, pickModels, planChallenge, readFindings, readRecipe, rivalClash, rivalsReport, severalModels, startRefusal } from '../lib/recipes.mjs';
-import { AREAS, BUILDER_PROOF, spots, CHECK_NAMES, LEVELS, PROOF_RULE, SKIP_NAMES, evidenceReport, gatherEvidence, onlyApprovedModels, proofLevel, readDiff, readEvidence, readProof, readProofPlan, readSkipped } from '../lib/evidence.mjs';
+import { AREAS, BUILDER_PROOF, spots, CHECK_NAMES, LEVELS, SKIP_NAMES, evidenceReport, gatherEvidence, onlyApprovedModels, proofLevel, proofRule, readDiff, readEvidence, readProof, readProofPlan, readSkipped } from '../lib/evidence.mjs';
 import { readRepos, standsAt, within } from '../lib/repos.mjs';
 import { RULES, checkSmallJob, frozenAtApproval, keepEval, keepFinishLine, newRules, pipelineFailures, stepsToProve } from '../lib/pipeline.mjs';
 import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
@@ -989,8 +989,6 @@ export function createServer({
   }
 
   const stepOfMember = (plan, members, board, name) => planStepsOf(plan, members, board)?.find((s) => s.workers.includes(name))?.id ?? null;
-  /** The one step that what this agent found is about, null when its brief names several or none. */
-  const stepOfFindings = (plan, member, board, name) => onlyStep(planFileSteps(plan), { step: member?.step, brief: board.findLast((p) => p.kind === 'brief' && p.to?.includes(name))?.text });
 
   function writeGeneratedPlanFile(file, plan) {
     const tasks = Object.entries(plan.tasks ?? {});
@@ -1492,7 +1490,7 @@ export function createServer({
       questDir: paths.dir,
       verdictRule: newRules(plan) && !beforeApproval(plan) && isChecker(role) ? VERDICT_RULE : '',
       findingsRule: challenges ? FINDINGS_RULE : '',
-      proofRule: !plan.proof || challenges || seat?.leads || seat?.lane === 'researcher' ? '' : isChecker(role) ? PROOF_RULE : BUILDER_PROOF,
+      proofRule: !plan.proof || challenges || seat?.leads || seat?.lane === 'researcher' ? '' : isChecker(role) ? proofRule(plan.recipe) : BUILDER_PROOF,
     });
     const initialPrompt = args.nested_swarm && provider === 'agy' ? `/swarm ${briefEnvelope}` : briefEnvelope;
 
@@ -1710,7 +1708,7 @@ export function createServer({
       if (member && newRules(plan) && !beforeApproval(plan)) {
         const steps = [...planFileSteps(plan), ...(plan.building ?? [])];
         const approved = readPosts(appHome, swarmId).findLast((p) => p.kind === 'approved')?.seq ?? 0;
-        result = takeVerdict(member, args, { told: member.briefSeq > approved, commits, needed, steps: [...new Set(steps.map((s) => s.id))], ownStep, evidence: plan.proof ? { ...brought?.evidence, git: brought?.git } : null });
+        result = takeVerdict(member, args, { told: member.briefSeq > approved, commits, needed, steps: [...new Set(steps.map((s) => s.id))], ownStep, recipe: plan.recipe, evidence: plan.proof ? { ...brought?.evidence, git: brought?.git } : null });
         if (result.verdict) ownTerminal('test result');
         note = result.note ?? null;
       } else if (from === 'coordinator' && newRules(plan) && !beforeApproval(plan) && parseVerdict(args.text)?.step) {
@@ -1738,7 +1736,7 @@ export function createServer({
         const posts = readPosts(appHome, swarmId);
         findings = readFindings(args.findings, { by: reader ? modelOf(reader) : null, posts });
         if (findings.found) {
-          findings.step = result.verdict?.step ?? stepOfFindings(plan, reader, posts, from);
+          findings.step = result.verdict?.step ?? ownStep; // never from the brief: one for the whole diff may name a step
           findings.challenger = isChallenger(reader.role);
           findings.plan = beforeApproval(plan) && hasOwnPlan(plan) && resultSaid(args.text) !== 'INCONCLUSIVE';
         }

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from '../bin/herdr-swarm.mjs';
 import { readMembers, readPlan, readPosts, updateMembers, updatePlan } from '../lib/store.mjs';
-import { AREAS, CHECKS, LEVELS, PROOF_RULE, checkEval, evalChanges, evidenceReport, gatherEvidence, missingProof, proofLevel, readDiff, readProof, readProofPlan, stepVerdict } from '../lib/evidence.mjs';
+import { AREAS, CHECKS, LEVELS, checkEval, evalChanges, evidenceReport, gatherEvidence, missingProof, proofLevel, proofRule, readDiff, readProof, readProofPlan, stepVerdict } from '../lib/evidence.mjs';
 
 const HEAD = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
 const OLD = 'b1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
@@ -274,7 +274,7 @@ test('proof: a command that prints nothing and ends with 0 passed, and the repor
   const look = readProof({ command: 'Opened the Quest panel and pressed Approve', output: 'The card turned green', log: 'panel.png', exit: 0, commit: HEAD }, { by: 'checker', logBytes: 900 });
   assert.match(report(look), /pressed Approve` gave "The card turned green" on a1b2c3d, see panel\.png/);
   assert.match(missingProof({ ...look, command: '' }, ctx()).join('\n'), /in words what you opened and did/);
-  assert.match(PROOF_RULE, /window or a picture/);
+  assert.match(proofRule(), /window or a picture/);
 });
 
 test('proof: one for an older commit counts only when nothing it covers has changed since', () => {

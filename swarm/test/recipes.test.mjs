@@ -518,19 +518,6 @@ test('findings: what does not fit the form is refused with the right form, never
   assert.match(lines[0], /^- Acted on, found by 1 model: A\. Why: fixed in abc1234$/, 'what was said about it is in the report');
 });
 
-test('findings: a brief gives a finding a step only when it names one and no other', async () => {
-  const { onlyStep } = await import('../lib/gate.mjs');
-  const steps = [{ id: '1', title: 'the format' }, { id: '2', title: 'the reader' }, { id: '12', title: 'pages' }];
-  const of = (brief, step) => onlyStep(steps, { brief, step });
-  for (const brief of ['Read STEP 2', 'step 2, twice: Step 2', 'Read it (the reader)', 'the reader, step 2']) assert.equal(of(brief), '2', brief);
-  assert.equal(of('Read it', 'step 12'), '12');
-  assert.equal(of('Read it', 'the reader'), '2');
-  assert.equal(of('Look at step 2', '2'), '2');
-  for (const brief of ['STEP 1 and STEP 2', 'steps 1 and 2', 'steps 1, 2 and 12', 'Steps 1-2', 'steps 1 through 12', 'step 1 through 2', 'steps 1 2', 'step 2 after the format', 'step 2 and all steps before it', 'step 2, then the whole quest', 'STEP 9', 'Read it', '']) assert.equal(of(brief), null, brief);
-  assert.equal(of('what step 1 left', '2'), null);
-  assert.equal(of('Read it', '9'), null);
-});
-
 test('rivals line: a part or a name given twice is refused', () => {
   const said = (line) => readRecipe(plan('- kind: build', '- others depend on: none', line)).problems.join();
   assert.match(said('- rivals: x1. Agents: red, blue. Judge: a. Judge: b. Why: w1. Cost: c1'), /rivals line has Judge twice/);

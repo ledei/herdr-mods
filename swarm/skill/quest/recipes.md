@@ -74,7 +74,7 @@ Two or three challengers on different models get the same task: **find what is w
   - A finding from one model is read too. It holds the work back only when someone can show it failing. So try to.
   - A security problem is always checked, also from one model. It is dismissed only with what you ran or read that proves it wrong.
 - **Answer every finding** with `swarm_post`: `findings: [{ same: ["12.1", "14.2"], outcome: "dismissed", why, checked }]`, or `outcome: "acted on"`. A later answer to the same number takes its place. The report lists them all, also those without an answer.
-- **What the report waits for:** an answer to every finding that is about security, was shown failing, or was found by several models. (checked) Can nobody answer it? Record `stopped` with what is needed, for the step it is about (the one the challenger was started for), or for `"whole"`. When its brief names several steps, only `"whole"` will do. (checked) The report opens with it.
+- **What the report waits for:** an answer to every finding that is about security, was shown failing, or was found by several models. (checked) Can nobody answer it? Record `stopped` with what is needed, for the step it is about (the `step` the challenger was started with), or for `"whole"`. Started without a `step`? Then only `"whole"` will do, whatever its brief says. (checked) The report opens with it.
 - **After the report** a challenger can still send something. What is about security is told to the person in the quest at once, and all of it is in the copy at close.
 
 ## Rivals
