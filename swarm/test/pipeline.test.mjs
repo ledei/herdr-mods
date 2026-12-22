@@ -58,6 +58,7 @@ function setup({ git = false, chat = {} } = {}) {
       if (!chat.ignore) efforts.set(id, level);
       return ok('{}');
     }
+    if (args[0] === 'op' && args.includes('switch_provider')) efforts.set(id, chat.ignore ? 'medium' : JSON.parse(args.at(-1)).thinking);
     if (args[0] === 'inspect') return ok(JSON.stringify({ state: { phase: 'idle', thinking: efforts.get(id) ?? 'medium', capabilities: { thinkingLevels: chat.levels ?? ['low', 'medium', 'high', 'xhigh', 'max'] } } }));
     return ok('{}');
   };
@@ -213,6 +214,10 @@ test('finish line: it changes only when the person names the question, and the r
     await s.srv.personPost(s.id, unclear);
     await assert.rejects(answer(), new RegExp(`#${seq} yes`), unclear);
   }
+  await s.srv.personPost(s.id, `#${seq} yes`);
+  const first = s.posts().at(-1).seq;
+  await s.srv.personPost(s.id, `#${seq} no, wait`);
+  await assert.rejects(answer({ person_post: first }), new RegExp(`#${first + 1}`), 'a later answer replaces it');
   await assert.rejects(answer({ approved: true }), /Unknown argument/, 'the coordinator does not say what the person meant');
   await s.srv.personPost(s.id, `#${seq}: Yes, three is ok`);
   assert.match(s.plan().finishLine.text, /0 failures/);
@@ -255,6 +260,102 @@ test('designs: a plan that names an approved design nobody saved is refused, and
   const t = Date.now();
   await s.failures(section('.dc.html '.repeat(20000)));
   assert.ok(Date.now() - t < 5000, 'a long section is not slow');
+});
+
+// ---- Model and effort per agent ----
+
+test('agents: the plan names each one with model, effort and reason, or it is refused with the exact form', async () => {
+  const s = await setup().start();
+  const line = (re) => PLAN.replace(re, '');
+  assert.match(await s.failures(PLAN.replace(AGENTS, '')), /no "## Agents" section.*## Agents\n- size: medium\n- <name> \(<role>\): <provider> <model> <effort>, because <reason>/s);
+  assert.match(await s.failures(line(/- size.*\n/)), /size: small, medium or large/);
+  assert.match(await s.failures(line(/- ui-dev \(.*\n/)), /@ui-dev owns step 2/);
+  assert.match(await s.failures(line(/- check .*\n/)), /nobody who checks/);
+  assert.match(await s.failures(PLAN.replace('sonnet medium', 'sonnet')), /"- ui-dev \(builder\): claude sonnet, because/);
+  assert.match(await s.failures(PLAN.replace(', because it is routine work', '')), /- ui-dev \(builder\): claude sonnet medium/);
+  assert.match(await s.failures(PLAN.replace('- check ', '- ui-dev ')), /@ui-dev twice/);
+  assert.equal(await s.failures(PLAN), '');
+});
+
+test('agents: each one starts with exactly the model and effort of the approved plan, set before its brief is sent', async () => {
+  const s = await setup().approve();
+  s.write(PLAN.replaceAll('opus', 'haiku'));
+  const r = await s.add('core-dev');
+  assert.deepEqual([r.provider, r.model, r.effort], ['claude', 'opus', 'high']);
+  const run = s.calls.find((c) => c[0] === 'hc' && c[1] === 'run' && c.includes('core-dev'));
+  assert.equal(run[run.indexOf('--model') + 1], 'opus');
+  const set = s.calls.findIndex((c) => c.includes('set_thinking'));
+  assert.deepEqual(JSON.parse(s.calls[set].at(-1)), { level: 'high' });
+  assert.ok(set < s.calls.findIndex((c) => c[1] === 'send' && c[2] === r.terminal));
+  assert.equal(s.members()['core-dev'].effort, 'high');
+  for (const other of [{ model: 'haiku' }, { effort: 'low' }, { provider: 'codex' }]) {
+    await assert.rejects(s.add('ui-dev', other), (e) => e.message.includes('claude sonnet medium'), JSON.stringify(other));
+  }
+  assert.deepEqual([(await s.add('ui-dev-fix')).model, s.members()['ui-dev-fix'].effort], ['sonnet', 'medium'], 'a second agent for the same work');
+  await assert.rejects(s.add('check'), /workspace: "reviewer"/);
+  assert.equal((await s.check()).effort, 'high');
+});
+
+test('agents: one the plan does not name needs all of it, and is recorded as a decision', async () => {
+  const s = await setup().approve();
+  const all = { provider: 'claude', model: 'haiku', effort: 'low', reason: 'the docs were forgotten' };
+  for (const k of Object.keys(all)) await assert.rejects(s.add('docs', { ...all, [k]: undefined }), new RegExp(k), k);
+  assert.equal(s.calls.filter((c) => c[1] === 'run').length, 0);
+  await s.add('docs', all);
+  const d = s.posts().find((p) => p.decision).decision;
+  assert.equal(d.kind, 'made');
+  assert.match(d.what, /@docs.*claude haiku low/);
+  assert.equal(d.why, all.reason);
+});
+
+test('agents: when the effort cannot be set the agent is stopped, the board says so, and only then may another be used', async () => {
+  for (const [chat, why] of [[{ refuse: 'no such level' }, /no such level/], [{ ignore: true }, /runs medium/], [{ levels: ['low', 'medium'] }, /offers low, medium/]]) {
+    const s = await setup({ chat }).approve();
+    await assert.rejects(s.add('core-dev'), why);
+    assert.equal(s.live.size, 0);
+    assert.equal(s.members()['core-dev'], undefined);
+    assert.equal(s.sent.filter((m) => /core-dev/.test(m.text)).length, 0, 'no brief went out');
+    const post = s.posts().at(-1);
+    assert.equal(post.kind, 'blocked');
+    assert.match(post.text, /@core-dev did not start.*high/s);
+    await assert.rejects(s.add('core-dev', { effort: 'medium' }), /reason/);
+  }
+  const s = await setup({ chat: { levels: ['low', 'medium'] } }).approve();
+  await assert.rejects(s.add('core-dev'), /offers/);
+  await s.add('core-dev', { effort: 'medium', reason: 'high is not offered' });
+  assert.match(s.posts().find((p) => p.decision).decision.what, /@core-dev.*claude opus medium.*claude opus high/);
+  assert.equal(s.members()['core-dev'].effort, 'medium');
+});
+
+test('agents: a switch keeps the effort or says that it could not, and the report lists it', async () => {
+  const chat = {};
+  const s = await setup({ chat }).approve();
+  await s.add('core-dev');
+  await s.call('swarm_switch', { name: 'core-dev', provider: 'codex', reason: 'quota' });
+  const op = s.calls.find((c) => c.includes('switch_provider'));
+  assert.equal(JSON.parse(op.at(-1)).thinking, 'high');
+  assert.equal(s.members()['core-dev'].effort, 'high');
+  chat.ignore = true;
+  const r = await s.call('swarm_switch', { name: 'core-dev', provider: 'claude', reason: 'codex was slow' });
+  assert.equal(r.switched[0].effort, 'medium');
+  assert.equal(s.members()['core-dev'].effort, 'high', 'what it should run is kept');
+  assert.match(s.posts().at(-1).text, /runs medium, not high/);
+  for (const n of [1, 2]) await s.call('swarm_decide', { kind: 'stopped', step: String(n), what: 'w', why: 'y' });
+  await s.call('swarm_report', { text: 'x' });
+  assert.match(s.posts().at(-1).text, /## Decided for you[^]*core-dev from claude to codex[^]*quota[^]*Undo: swarm_switch[^]*runs medium, not high/);
+  const odd = await setup({ chat: { ignore: true } }).start({ approval: false });
+  await odd.add('w', { provider: 'claude' });
+  await odd.call('swarm_switch', { name: 'w', provider: 'codex' });
+  assert.equal(JSON.parse(odd.calls.find((c) => c.includes('switch_provider')).at(-1)).thinking, undefined);
+});
+
+test('agents: a quest without these rules starts them as before', async () => {
+  const s = await setup().start({ approval: false });
+  const r = await s.add('w', { provider: 'claude' });
+  assert.equal(r.model, null);
+  assert.equal(s.calls.some((c) => c.includes('set_thinking')), false);
+  await s.add('v', { provider: 'claude', model: 'opus', effort: 'low' });
+  assert.equal(s.members().v.effort, 'low');
 });
 
 // ---- The lock: the check still holds at the write ----

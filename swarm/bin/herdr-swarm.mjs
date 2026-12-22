@@ -46,6 +46,7 @@ import {
   writeMembers,
   writePlan,
 } from '../lib/store.mjs';
+import { EFFORTS, startAs } from '../lib/agents.mjs';
 import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecision } from '../lib/decisions.mjs';
 import { RULES, frozenAtApproval, keepFinishLine, newRules, pipelineFailures } from '../lib/pipeline.mjs';
 import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
@@ -999,6 +1000,32 @@ export function createServer({
     };
   }
 
+  /** The effort a chat runs now, null when it does not say. */
+  async function effortOf(chatId) {
+    const r = await exec(resolveHostBin(), ['inspect', '--chat', chatId, '--state-dir', chatStateDir(), '--timeout', '5'], { timeout: 10000, allowFail: true });
+    return r.code === 0 ? parseJsonSafe(r.stdout)?.state?.thinking ?? null : null;
+  }
+
+  /** Sets a chat's effort and reads it back. Throws when the chat does not take it. */
+  async function setEffort(chatId, effort) {
+    if (!chatId) throw new Error(`effort ${effort} could not be set: the agent has no chat id`);
+    const host = (args, opts) => exec(resolveHostBin(), [args[0], '--chat', chatId, '--state-dir', chatStateDir(), ...args.slice(1)], { allowFail: true, ...opts });
+    const ready = await host(['inspect', '--wait', 'phase=idle', '--timeout', '30'], { timeout: 35000 });
+    const levels = ready.code === 0 ? parseJsonSafe(ready.stdout)?.state?.capabilities?.thinkingLevels : null;
+    if (Array.isArray(levels) && !levels.includes(effort)) throw new Error(`effort ${effort} could not be set: this model offers ${levels.join(', ') || 'no levels'}`);
+    const set = await host(['op', 'set_thinking', JSON.stringify({ level: effort })], { timeout: 20000 });
+    if (set.code !== 0) throw new Error(`effort ${effort} could not be set: ${(set.stderr || set.stdout || `exit ${set.code}`).trim().slice(0, 300)}`);
+    const runs = await effortOf(chatId);
+    if (runs !== effort) throw new Error(`effort ${effort} could not be set: the chat runs ${runs ?? 'an unknown effort'}`);
+  }
+
+  // An agent that could not start as planned: said on the board, and remembered, because only then may it start differently.
+  function startFailed(swarmId, name, start, err) {
+    const why = `${start.provider} ${start.model} ${start.effort} did not start: ${err.message}`;
+    if (start.planned) updatePlan(appHome, swarmId, (p) => { p.agentFailures = { ...p.agentFailures, [start.planned]: why }; });
+    appendPost(appHome, swarmId, { ts: now(), from: 'coordinator', to: ['coordinator'], text: `@coordinator @${name} did not start. ${why}`, channel: 'system', kind: 'blocked' });
+  }
+
   async function runSwarmAdd(args) {
     const swarmId = assertValidSwarmId(args.swarm_id);
     const name = validateName(stripAt(args.name));
@@ -1008,6 +1035,11 @@ export function createServer({
       throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`);
     }
     const membersBefore = structuredClone(membersData);
+    // Once the plan is approved it says what each agent starts with.
+    const start = !beforeApproval(plan) && plan.agents ? startAs(plan, name, args) : null;
+    if (start) args = { ...args, provider: start.provider, model: start.model, effort: start.effort };
+    const model = args.model && args.model !== 'default' ? args.model : null;
+    const effort = args.effort && args.effort !== 'default' ? args.effort : null;
     const fallbackProviders = validateProviderList(args.fallback_providers, 'fallback_providers');
     let provider = String(args.provider ?? 'auto').trim() || 'auto';
     if (provider === 'auto') {
@@ -1102,7 +1134,7 @@ export function createServer({
 
     const launch = buildSubagentLaunch({
       provider,
-      model: args.model || null,
+      model,
       bypass: Boolean(args.bypass),
       subagentBin: resolveSubagentBin(),
       cwd: targetCwd,
@@ -1169,6 +1201,7 @@ export function createServer({
         }
         await exec('hc', ['send', term, launch.postReadyCommand], { timeout: 10000 });
       }
+      if (effort) await setEffort(chatId, effort);
     } catch (err) {
       if (term) await exec('hc', ['kill', term], { allowFail: true });
       if (worktreeInfo) {
@@ -1176,9 +1209,11 @@ export function createServer({
         await exec('git', ['-C', worktreeInfo.repoRoot, 'worktree', 'remove', '--force', worktreeInfo.worktreePath], { allowFail: true });
         await exec('git', ['-C', worktreeInfo.repoRoot, 'branch', '-D', worktreeInfo.branch], { allowFail: true });
       }
+      if (start) startFailed(swarmId, name, start, err);
       throw err;
     }
 
+    if (start?.decision) postDecision(swarmId, { kind: 'made', ...start.decision, undo: `swarm_kill ${name}` });
     const logPath = path.join(paths.logsDir, `${name}.log`);
     const briefEnvelope = buildWorkerBrief({
       swarmId,
@@ -1237,7 +1272,8 @@ export function createServer({
       name,
       role,
       provider,
-      model: args.model || null,
+      model,
+      ...(effort ? { effort } : {}),
       workspace,
       ...(stepArg ? { step: stepArg } : {}),
       bypass: Boolean(args.bypass),
@@ -1293,13 +1329,14 @@ export function createServer({
       }
     }
 
-    questLog.log('spawn', { swarmId, name, role, provider, model: args.model || null, workspace, terminal: term, worktree: worktreeInfo?.worktreePath ?? null, branch: worktreeInfo?.branch ?? null, baseSha: worktreeInfo?.baseSha ?? null, setup: setupCmd ? (setupFailure ? { ok: false, error: setupFailure } : { ok: true }) : 'none', stage: stageOf(freshPlan) });
+    questLog.log('spawn', { swarmId, name, role, provider, model, effort, workspace, terminal: term, worktree: worktreeInfo?.worktreePath ?? null, branch: worktreeInfo?.branch ?? null, baseSha: worktreeInfo?.baseSha ?? null, setup: setupCmd ? (setupFailure ? { ok: false, error: setupFailure } : { ok: true }) : 'none', stage: stageOf(freshPlan) });
     return {
       swarmId,
       name,
       role,
       provider,
-      model: args.model || null,
+      model,
+      effort,
       workspace,
       terminal: term,
       chatId,
@@ -1641,12 +1678,13 @@ export function createServer({
     }
     // Checked after that, or someone reading an edited plan nobody proposed would be refused for ever.
     if (sha && sha !== sha256(text)) throw new Error('The plan changed after you opened it. Nothing was approved: read the new version, then press Approve again.');
+    const frozen = newRules(plan) ? frozenAtApproval(text) : {};
     // One is there already when an earlier press was stopped before it saved the plan.
     const entry = readPosts(appHome, id).findLast((p) => p.kind === 'approved')
       ?? post('approved', 'The person approved the plan. Spawn the writers and verifiers now and run to the report without asking.');
     questLog.approve(id, { by: 'person', proposedAt: plan.council?.proposedAt });
     questLog.stage(id, { from: 'council', to: 'forge', council: 'approved', by: 'swarm_approve' });
-    updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'forge', council: { ...p.council, state: 'approved', approvedAt: now() }, ...(newRules(p) ? frozenAtApproval(text) : {}), updatedAt: now() }));
+    updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'forge', council: { ...p.council, state: 'approved', approvedAt: now() }, ...frozen, updatedAt: now() }));
     return { approved: true, entry };
   }
 
@@ -1695,7 +1733,7 @@ export function createServer({
 
   // The report as the person reads it: what needs them, the coordinator's text, then every decision made for them.
   function reportText(text, plan, posts) {
-    const { needsYou, decided, answered } = decisionBlocks(posts);
+    const { needsYou, decided, answered } = decisionBlocks(posts, { switches: newRules(plan) });
     if (!newRules(plan) && !needsYou.length && !decided.length && !answered.length) return text;
     const block = (title, lines) => [`## ${title}`, ...lines].join('\n');
     return [
@@ -1917,6 +1955,7 @@ export function createServer({
         provider: targetProvider,
         continueNow,
         ...(args.model ? { model: String(args.model) } : {}),
+        ...(m.effort ? { thinking: m.effort } : {}),
       };
       if (m.bypass) {
         const mode = bypassModeFor(targetProvider);
@@ -1938,6 +1977,7 @@ export function createServer({
         await exec('hc', ['label', m.terminal, `herdr-chat.provider=${targetProvider}`], { timeout: 5000, allowFail: true });
       }
 
+      const runs = m.effort ? await effortOf(chatId) : null;
       const switchedAt = now();
       m.provider = targetProvider;
       if (args.model) m.model = String(args.model);
@@ -1958,7 +1998,7 @@ export function createServer({
 
       watchedSwarms.get(swarmId)?.rateLimitAlerted?.delete(wName);
 
-      const postText = `Switched @${wName} from ${prevProvider} to ${targetProvider} (same worktree & context preserved)${reason ? `: ${reason}` : ''}`;
+      const postText = `Switched @${wName} from ${prevProvider} to ${targetProvider} (same worktree & context preserved)${reason ? `: ${reason}` : ''}${runs !== (m.effort ?? null) ? `. It runs ${runs ?? 'an unknown effort'}, not ${m.effort} as before` : ''}`;
       const post = appendPost(appHome, swarmId, {
         ts: switchedAt,
         from: 'coordinator',
@@ -1975,6 +2015,7 @@ export function createServer({
         from: prevProvider,
         to: targetProvider,
         model: m.model,
+        ...(m.effort ? { effort: runs } : {}),
         continueNow,
         checkpointPrepared: Boolean(parsed?.checkpointPrepared),
         seq: post.seq,
@@ -2231,7 +2272,9 @@ export function createServer({
         step: { type: 'string', description: 'The plan file step this worker does: its number ("3") or name. Without it the brief\'s first "STEP N" or "(name)" decides; a worker with no step (a fix round, a helper) shows as fix work, not as a step.' },
         task: { type: 'string', description: 'Short step title for the Quest panel (under about 60 characters). Without it, and without a swarm_plan tasks entry, one is derived from the brief.' },
         role: { type: 'string', description: 'Worker role label (worker, verifier, reviewer, researcher, docs, security). Before approval only researcher, reviewer or verifier.' },
-        model: { type: 'string', description: 'Optional model id from swarm_models.' },
+        model: { type: 'string', description: 'Model id from swarm_models. After approval the plan\'s "Agents" line decides provider, model and effort: leave them out.' },
+        effort: { type: 'string', enum: [...EFFORTS, 'default'], description: 'How hard it thinks. Set before the brief is sent, or the agent does not start.' },
+        reason: { type: 'string', description: 'Why you start an agent the approved plan does not name, or one that could not start as planned. Recorded as your decision.' },
         workspace: { type: 'string', enum: ['worktree', 'split', 'reviewer', 'inherit'], description: 'Workspace isolation mode (default worktree).' },
         allow: { type: 'array', items: { type: 'string' }, description: 'File allowlist when workspace is split.' },
         bypass: { type: 'boolean', description: 'Skip interactive permission prompts inside the worker session.' },

@@ -160,8 +160,8 @@ test('swarm_approve: CLI only, only from awaiting_approval, once; wakes the coor
   assert.deepEqual(post.to, ['coordinator']);
   assert.ok(h.sent.some((s) => s[0] === 't1' && /approved/i.test(s[1])));
   await assert.rejects(h.srv.approve(swarmId), /not awaiting/i);
-  const w = await h.srv.callTool('swarm_add', { swarm_id: swarmId, name: 'wr', provider: 'claude', workspace: 'split', brief: 'build' });
-  assert.equal(w.name, 'wr');
+  const w = await h.srv.callTool('swarm_add', { swarm_id: swarmId, name: 'core-dev', provider: 'claude', workspace: 'split', brief: 'build' });
+  assert.equal(w.name, 'core-dev');
 });
 
 test('swarm_report moves forge to keep; a post from the person moves it back, approval kept', async () => {

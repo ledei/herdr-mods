@@ -224,7 +224,7 @@ test('approve with the sha of another plan than the proposed one is refused and 
   const s = await proposed();
   const seen = shaOf(s.planFile);
   assert.equal(seen, s.plan(s.id).council.planSha);
-  fs.appendFileSync(s.planFile, step(3, 'late', 'z', 'docs/', 'd'));
+  fs.appendFileSync(s.planFile, step(3, 'late', 'ui-dev', 'docs/', 'd'));
   assert.equal((await s.srv.callTool('swarm_propose', { swarm_id: s.id })).ok, true);
   const before = [s.plan(s.id), s.posts(s.id).length];
   await assert.rejects(s.srv.approve(s.id, { sha: seen }), /changed after you opened it.*Approve again/s);

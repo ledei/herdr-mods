@@ -38,8 +38,12 @@ export function answeredQuestion(d, posts) {
   if (!reply?.as_person) throw new Error(`#${d.person_post} is not a post by the person. Only they answer #${question.seq}; until then its default holds: ${question.default}`);
   if (reply.seq < question.seq) throw new Error(`#${reply.seq} was written before #${question.seq} was asked. Wait for an answer that comes after it.`);
   if (!question.finish_line) return { question, reply };
-  // Another finish line is the person's own yes or no, in their words, not the coordinator's reading of them.
-  const said = new Set([...reply.text.matchAll(new RegExp(`#${question.seq}[\\s:,.*]{1,5}(yes|no|ja|nej)(?![\\p{L}\\p{N}])`, 'giu'))].map((m) => /^[yj]/i.test(m[1])));
+  // Another finish line is the person's own yes or no, in their words, not the coordinator's reading of them; their latest one counts.
+  const answer = new RegExp(`#${question.seq}[\\s:,.*]{1,5}(yes|no|ja|nej)(?![\\p{L}\\p{N}])`, 'giu');
+  const saidIn = (p) => new Set([...p.text.matchAll(answer)].map((m) => /^[yj]/i.test(m[1])));
+  const last = posts.findLast((p) => p.as_person && p.seq > question.seq && saidIn(p).size);
+  if (last && last.seq !== reply.seq) throw new Error(`The person's latest answer to #${question.seq} is #${last.seq}: use that one.`);
+  const said = saidIn(reply);
   if (said.size !== 1) throw new Error(`#${reply.seq} does not answer it. A new finish line needs the person's own answer: ask them to write "#${question.seq} yes" or "#${question.seq} no".`);
   return { question, reply, approved: [...said][0] };
 }
@@ -53,14 +57,17 @@ export function decisionText(d, seq) {
 }
 
 /** The report's two lists: what needs the person, and what was decided for them. */
-export function decisionBlocks(posts, { stopped = decisionsOf(posts).stopped } = {}) {
+export function decisionBlocks(posts, { stopped = decisionsOf(posts).stopped, switches = false } = {}) {
   const { made, open, answered } = decisionsOf(posts);
   return {
     needsYou: [
       ...open.map((q) => `- #${q.seq} ${flat(q.what)} Why it is yours: ${flat(q.why)}. Until you answer: ${flat(q.default)}`),
       ...stopped.map((d) => `- Stopped: ${/^\d+$/.test(d.step) ? `step ${d.step}` : flat(d.step)} (#${d.seq}). ${flat(d.why)}. Needed: ${flat(d.what)}`),
     ],
-    decided: made.map((d) => `- #${d.seq} ${flat(d.what)} Why: ${flat(d.why)}. Evidence: ${flat(d.evidence)}. Undo: ${flat(d.undo)}`),
+    decided: [
+      ...made.map((d) => `- #${d.seq} ${flat(d.what)} Why: ${flat(d.why)}. Evidence: ${flat(d.evidence)}. Undo: ${flat(d.undo)}`),
+      ...(switches ? posts.filter((p) => p.kind === 'switched') : []).map((p) => `- #${p.seq} ${flat(p.text)}. Undo: swarm_switch back`),
+    ],
     answered: answered.map(({ question: q, ...d }) => [
       `- #${d.answers} ${flat(q?.what)}`,
       ...(q?.finish_line ? [`Finish line ${d.approved ? 'changed' : 'kept'}. Before: ${flat(q.was)} Asked for: ${flat(q.finish_line)}`] : []),
