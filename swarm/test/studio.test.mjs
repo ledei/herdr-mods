@@ -217,6 +217,9 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     return proxy;
   }
 
+  const findNode = (el, id) => { let hit = null; const go = (e) => { const n = e?.__node; if (!n || hit) return; if (n.id === id) hit = n; n.children.forEach(go); }; go(el); return hit; };
+  const imagesIn = (el) => { const out = []; const go = (e) => { const n = e?.__node ?? e; if (n?.kind === "image") out.push(n.text); n?.children?.forEach(go); }; go(el); return out; };
+
   let currentTheme = { background: "#111218", foreground: "#f4f4f5", muted: "#a1a1aa", border: "#2a2d3a" };
   let notifyCount = 0;
   let spawnCount = 0;
@@ -666,7 +669,6 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
 
     // Council: the plan waits for approval. Banner in the Studio and the Plan tab; Approve runs the CLI `approve`, not `call`.
     {
-      const findNode = (el, id) => { let hit = null; const go = (e) => { const n = e?.__node; if (!n || hit) return; if (n.id === id) hit = n; n.children.forEach(go); }; go(el); return hit; };
       const savedSnap = view.snapshot;
       const gate = (stage, council) => {
         view.snapshot = { ok: true, availableProviders: ["claude"], swarms: [{ swarmId: "s-live", title: "Live Team" }], selected: {
@@ -708,6 +710,64 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
       gate("forge", { state: "approved", approvedAt: 2 });
       renderedIds.clear(); view.render(cx);
       assert.ok(!renderedIds.has("plan-approval") && !view.approveError, "approved: banner and error gone");
+
+      // Who can't go on shows on their own screen, and a small job's plan waits in the Keep: no Council is built.
+      const hallOf = (swarmId, w1, plan = {}, posts = []) => {
+        gate(plan.stage || "forge", plan.council || { state: "approved" });
+        const sel = view.snapshot.selected;
+        view.snapshot.selected = { ...sel, swarmId, plan: { ...sel.plan, ...plan }, members: { w1: { ...sel.members.w1, ...w1 } }, posts };
+        renderedIds.clear();
+        return view.render(cx);
+      };
+      const screenOf = (tree) => imagesIn(findNode(tree, [...renderedIds].find((id) => /^screen-smith-\d:w1$/.test(id)))).map((f) => f.split("/").pop());
+      const idle = { status: "waiting", live: { state: "live", status: "idle" } };
+      assert.deepEqual(screenOf(hallOf("s-marks", idle)), [], "nothing wrong: no mark");
+      assert.deepEqual(screenOf(hallOf("s-marks", idle, {}, [{ seq: 1, ts: 1, from: "w1", to: ["coordinator"], kind: "blocked", text: "Which folder?" }])), ["mark-stuck.png"]);
+      assert.deepEqual(screenOf(hallOf("s-marks", { status: "working", live: { state: "finished", reason: "exited" } })), ["mark-crashed.png"]);
+      const signText = (tree, id) => { const out = []; const go = (n) => (typeof n === "string" ? out.push(n) : (n?.__node ?? n)?.children?.forEach(go)); go(findNode(tree, id)); return out.join(" "); };
+      const asks = { stage: "council", council: { state: "awaiting_approval", proposedAt: 1 } };
+      const small = hallOf("s-small", idle, { ...asks, smallJob: true });
+      assert.ok(!renderedIds.has("hall-card-council"), "a small job has no Council room");
+      assert.match(signText(small, "sign-keep"), /needs you/);
+      const full = hallOf("s-full", idle, asks);
+      assert.match(signText(full, "sign-council"), /needs you/);
+
+      // Herdr stops a slow draw halfway. Then the house on screen is still the old one: draw it again soon, moved or not.
+      {
+        const make = globalThis.__testMakeEl, seen = [], cx2 = { ...cx, notify: (target) => seen.push(target ?? "panel") }, realNow = Date.now;
+        let clock = realNow();
+        Date.now = () => clock;
+        const step = (ms) => { clock += ms; seen.length = 0; view.walk(cx2); return seen.join(" "); };
+        const people = { toString: () => "people" };
+        try {
+          view.reduceMotion = true;
+          view.viewMode = "studio";
+          hallOf("s-cut", idle);
+          view.people = people;
+          step(300); view.renderPeople();
+          assert.equal(step(300), "", "all drawn and nobody moves: nothing is drawn again");
+          for (const part of ["screen-keep", "swarm-composer"]) { // cut off in the house, and after it
+            globalThis.__testMakeEl = (...a) => { const el = make(...a), n = el.__node; return new Proxy(el, { get: (t, k) => (k === "id" ? (v) => { if (v === part) throw new Error("interrupted"); return t.id(v); } : t[k]) }); };
+            assert.throws(() => view.render(cx), /interrupted/, part);
+            globalThis.__testMakeEl = make;
+            assert.equal(step(100), "", "not sooner than a quarter of a second, or a busy Mac gets busier");
+            assert.equal(step(200), "panel people", part);
+            view.render(cx); view.renderPeople();
+            assert.equal(step(300), "", "drawn: done");
+          }
+          globalThis.__testMakeEl = (kind, x) => { if (kind === "image") throw new Error("interrupted"); return make(kind, x); };
+          view.snapshot = { ...view.snapshot };
+          assert.throws(() => view.renderPeople(), /interrupted/);
+          globalThis.__testMakeEl = make;
+          step(300);
+          assert.match(step(300), /people/, "the same for the people's own view");
+        } finally {
+          Date.now = realNow;
+          globalThis.__testMakeEl = make;
+          view.people = null;
+          view.reduceMotion = false;
+        }
+      }
 
       // Approve sends the sha of the plan text on screen, so the engine refuses a plan that changed since.
       const sha = (t) => createHash("sha256").update(t).digest("hex"), realNow = Date.now, PLAN = { planFile: "/tmp/q/plan.md" };

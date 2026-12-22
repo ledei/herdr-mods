@@ -127,7 +127,8 @@ export default class SwarmStudio extends View {
     this.hearth = newHearth();
     // The people in the Hall are a view of their own: a step redraws them, not the house or the rest of the panel.
     this.people = cx?.new ? cx.new(HousePeople, { owner: this }) : null;
-    this.stillKey = "";
+    this.stillKey = ""; // the house on screen (houseFacts); null while it is drawn, so also when that was cut off
+    this.drawAt = 0;
     this.hallMemo = newHallMemo();
     this.hallSnap = null;
     this.hallRooms = null;
@@ -394,7 +395,11 @@ export default class SwarmStudio extends View {
     const summoning = Boolean(this.summon) && this.hallClock - this.summon.at < SUMMON_SEC;
     const ended = Boolean(this.summon) && !summoning;
     if (ended) this.summon = null;
-    if (moved || lively || started || (summoning && !this.reduceMotion) || ended || (this.people && this.peopleSt !== st)) {
+    // Herdr stops a slow draw halfway (about 50 ms), and then the house on screen is still the old one: draw it again, moved
+    // or not, but at most four times a second, or a busy Mac gets busier.
+    const cut = this.stillKey === null;
+    if (cut) { if (now - this.drawAt >= WALK_IDLE_MS) this.paint(cx); }
+    else if (moved || lively || started || (summoning && !this.reduceMotion) || ended || (this.people && this.peopleSt !== st)) {
       // The house itself changes only when somebody arrives, leaves, starts or stops: then the whole panel repaints.
       if (!this.people || this.houseFacts(st, hall, this.whoIsWhere(st, hall)).key !== this.stillKey) this.paint(cx);
       else cx.notify(this.people);
@@ -1180,8 +1185,7 @@ export default class SwarmStudio extends View {
   renderPeople() {
     const layer = div().id("house-people").absolute().left(0).top(0).size_full();
     const st = this.viewState();
-    this.peopleSt = st;
-    if (st.empty) return layer;
+    if (st.empty) { this.peopleSt = st; return layer; }
     const hall = this.hallState(st), L = hall.layout, who = this.whoIsWhere(st, hall);
     const picked = this.focusedMember || (this.filter !== "all" ? this.filter : null); // nobody until the person picks somebody
     const names = who.filter((w) => w.n.name === picked || !(w.pose.sleep || (w.n.status === "done" && w.card === "hearth"))).map((w) => {
@@ -1196,7 +1200,9 @@ export default class SwarmStudio extends View {
     const says = who.map((w) => ({ w, talk: bubbleOf(w.a) })).filter((x) => x.talk);
     const summon = this.summon ? { fx: summonAt(this.hallClock - this.summon.at, { reduced: this.reduceMotion }), name: this.summon.name } : null;
     const clicks = who.map((w) => ({ name: w.n.name, r: spriteRect(w.hx, w.hy, w.seated), press: (cx) => this.pressPerson(w.n, cx) }));
-    return layer.children(peopleEls(L, { who, guests: this.hearth.guests, tags: labelRects(L, names), says, summon, clicks, reduced: this.reduceMotion }));
+    const drawn = layer.children(peopleEls(L, { who, guests: this.hearth.guests, tags: labelRects(L, names), says, summon, clicks, reduced: this.reduceMotion }));
+    this.peopleSt = st; // only now are they on screen
+    return drawn;
   }
 
   /** The first click picks an agent (and turns them to you), the second opens their chat. */
@@ -1219,7 +1225,7 @@ export default class SwarmStudio extends View {
     const L = hall.layout;
     const stageW = Math.round(L.width * L.scale);
     const { rooms, key } = this.houseFacts(st, hall, this.whoIsWhere(st, hall));
-    this.stillKey = key;
+    this.nextKey = key;
 
     // "+ Spawn" is a button in the bar (every smith gets its own room, so there is no free desk to put it on).
     const openSpawn = (_e, cx) => { this.spawnOpen = true; cx.notify(); };
@@ -1793,6 +1799,9 @@ export default class SwarmStudio extends View {
 
   render(cx) {
     this.syncContext(cx);
+    this.stillKey = null;
+    this.nextKey = "";
+    this.drawAt = Date.now();
     const t = theme();
     const p = this.palette(t);
     const st = buildStudioViewState(this.snapshot, this.uiOpts());
@@ -1801,7 +1810,7 @@ export default class SwarmStudio extends View {
     const spawnDrawer = !st.empty ? this.renderSpawnDrawer(st, p) : null;
     const composer = !st.empty ? this.renderComposer(st, p) : null;
 
-    return v_flex().id("swarm-studio").size_full().min_h(0).bg(p.bg).text_color(p.fg)
+    const panel = v_flex().id("swarm-studio").size_full().min_h(0).bg(p.bg).text_color(p.fg)
       .on_size_change((size, cx) => {
         // Herdr reports window pixels; everything here is drawn in points, which the zoom scales.
         const zoom = settings()?.zoom || 1, sz = { width: size.width / zoom, height: size.height / zoom };
@@ -1822,5 +1831,7 @@ export default class SwarmStudio extends View {
         .child(this.renderBoardFeed(st, p))
         .children(this.renderNeedsYou(st, p))
         .children(composer ? [composer] : []));
+    this.stillKey = this.nextKey; // only now is it on screen
+    return panel;
   }
 }
