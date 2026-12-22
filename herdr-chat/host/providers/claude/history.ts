@@ -6,7 +6,7 @@
 import { existsSync } from "node:fs";
 import { basename, join, dirname } from "node:path";
 import { readTranscript, promptText } from "./sessions.ts";
-import { imagesOf, textOf, toolEnded, usageOf } from "./mapper.ts";
+import { imagesOf, isToolCall, serverToolEnded, textOf, toolEnded, usageOf } from "./mapper.ts";
 import type { NormalizedEvent, AssistantBlock, StopReason } from "../types.ts";
 
 type Rec = Record<string, any>;
@@ -56,7 +56,7 @@ function emitAssistant(group: Rec[], ctx: Ctx, parent?: string): void {
   const content: (AssistantBlock | null)[] = blocks.map((b) => {
     if (b.type === "text") return b.text ? { type: "text", text: String(b.text) } : null;
     if (b.type === "thinking") return b.thinking ? { type: "thinking", text: String(b.thinking) } : null;
-    if (b.type === "tool_use") {
+    if (isToolCall(b)) {
       ctx.names.set(String(b.id), String(b.name ?? "tool"));
       return { type: "toolCall", callId: String(b.id), name: String(b.name ?? "tool"), args: b.input };
     }
@@ -69,7 +69,11 @@ function emitAssistant(group: Rec[], ctx: Ctx, parent?: string): void {
       const texts = c.map((b) => (b.type === "text" && b.text ? { type: "text" as const, text: String(b.text) } : b.type === "thinking" && b.thinking ? { type: "thinking" as const, text: String(b.thinking) } : null));
       if (texts.some(Boolean)) ctx.out.push({ type: "assistant_end", content: texts, ...p, ...(tsOf(r) ? { ts: tsOf(r) } : {}) });
       for (const b of c) {
-        if (b.type !== "tool_use") continue;
+        if (!isToolCall(b)) {
+          const ended = serverToolEnded(b, ctx.names.get(String(b.tool_use_id)) ?? "tool", parent);
+          if (ended) ctx.out.push({ ...ended, ...(tsOf(r) ? { ts: tsOf(r) } : {}) });
+          continue;
+        }
         ctx.names.set(String(b.id), String(b.name ?? "tool"));
         ctx.out.push({ type: "tool_call", callId: String(b.id), name: String(b.name ?? "tool"), args: b.input, ...p, ...(ts ? { ts } : {}) });
       }
@@ -84,7 +88,11 @@ function emitAssistant(group: Rec[], ctx: Ctx, parent?: string): void {
     type: "assistant_end", content, stopReason: isError ? "error" : stop, ...(isError ? { error: textOf(blocks) || String(first.error) } : {}),
     ...(usage ? { usage } : {}), ...(!synthetic && typeof m.model === "string" ? { model: m.model } : {}), ...(ts ? { ts } : {}),
   });
-  for (const b of blocks) if (b.type === "tool_use") ctx.out.push({ type: "tool_call", callId: String(b.id), name: String(b.name ?? "tool"), args: b.input, ...(ts ? { ts } : {}) });
+  for (const b of blocks) {
+    if (isToolCall(b)) ctx.out.push({ type: "tool_call", callId: String(b.id), name: String(b.name ?? "tool"), args: b.input, ...(ts ? { ts } : {}) });
+    const ended = serverToolEnded(b, ctx.names.get(String(b.tool_use_id)) ?? "tool");
+    if (ended) ctx.out.push({ ...ended, ...(ts ? { ts } : {}) });
+  }
 }
 
 function emitRecords(records: Rec[], ctx: Ctx, parent?: string): void {

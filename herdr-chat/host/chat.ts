@@ -28,6 +28,7 @@ import type { SessionList } from "./sessions.ts";
 import { loadImages } from "./clipboard.ts";
 import type { Attachments } from "./attachments.ts";
 import type { ImageFile } from "./imagesize.ts";
+import { Pictures } from "./pictures.ts";
 import { Renderer, diffLines, warmRender } from "./render.ts";
 import { presentTool, prettyArgs } from "./tools.ts";
 import { AgentError } from "./providers/types.ts";
@@ -271,7 +272,8 @@ export class Chat {
     this.adapter = opts.adapter;
     if (opts.stateDir) this.pins = new PinBoard(join(opts.stateDir, "pins", `${opts.chat}.json`));
     this.timeline = this.newTimeline();
-    this.render = new Renderer(opts.imageDir ?? null, (id) => this.timeline.rawOutput.get(id), opts.log);
+    this.render = new Renderer(opts.imageDir ?? null, (id) => this.timeline.rawOutput.get(id), opts.log,
+      opts.stateDir ? new Pictures(join(opts.stateDir, "pictures"), opts.cwd, opts.log) : null);
     this.files = new FileIndex(opts.cwd);
     this.catalog = new SessionCatalog(opts.adapter.sessions, opts.cwd, () => this.state.sessionFile);
     this.state = {
@@ -649,6 +651,7 @@ export class Chat {
   private loadHistory(events: NormalizedEvent[]): void {
     const t = this.newTimeline();
     t.load(this.historyWithSkills(events));
+    this.render.fromHistory(t.items);
     // Keep what arrived during startup (extension notices) after the history.
     const keep = this.timeline.items.filter((i) => i.kind === "notice");
     for (const it of keep) {
@@ -1635,6 +1638,7 @@ export class Chat {
     } catch {}
     const t = this.newTimeline();
     t.load(this.historyWithSkills(events));
+    this.render.fromHistory(t.items);
     // Extension statuses and widgets are UI state; they survive a session change like in the TUI.
     this.replaceTimeline(t);
     this.set({ usage: null, editorText: null, phase: "idle" });

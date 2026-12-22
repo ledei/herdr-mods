@@ -1,11 +1,15 @@
 // Assistant text → render blocks (protocol.md "Block"): CommonMark fenced code
-// (``` and ~~~, info strings, fences inside list items) split out of the prose.
-// Pure; highlighting and mermaid rendering are added by render.ts.
+// (``` and ~~~, info strings, fences inside list items) split out of the prose, and
+// the images in the prose (mdimages.ts). Pure; highlighting, mermaid rendering and
+// the images' files are added by render.ts.
+import { MAX_PICTURES, splitImages, type ProseLine } from "./mdimages.ts";
 
 export type RawBlock =
   | { type: "markdown"; text: string }
   | { type: "code"; lang: string | null; code: string; open: boolean }
-  | { type: "mermaid"; source: string; open: boolean };
+  | { type: "mermaid"; source: string; open: boolean }
+  /** `end`: where its syntax ends in the text (line breaks counted as one). `text`: a link that stands for it. */
+  | { type: "image"; src: string; alt: string; name: string; text: string; end: number };
 
 const OPEN_RE = /^([ \t]*)(`{3,}|~{3,})(.*)$/;
 const LIST_RE = /^([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+|$)/;
@@ -40,15 +44,26 @@ function langOf(info: string): string | null {
  */
 export function splitBlocks(text: string, streaming: boolean): RawBlock[] {
   const out: RawBlock[] = [];
-  let md: string[] = [];
+  let md: ProseLine[] = [];
+  let mdStart = 0; // where `md` starts in the text
+  let at = 0; // where the current line starts
+  let room = MAX_PICTURES;
   let fence: { char: string; len: number; indent: number; lang: string | null; lines: string[] } | null = null;
   // List context: the content column of the current list item, so an indented fence inside it counts.
   let listCol = -1;
 
-  const flushMd = () => {
-    while (md.length && !md[0]!.trim()) md.shift();
-    while (md.length && !md[md.length - 1]!.trim()) md.pop();
-    if (md.length) out.push({ type: "markdown", text: md.join("\n") });
+  const flushMd = (atEnd: boolean) => {
+    for (const p of splitImages(md, atEnd && streaming, room)) {
+      if (p.type === "image") {
+        room--;
+        out.push({ ...p, end: mdStart + p.end });
+        continue;
+      }
+      const lines = p.text.split("\n");
+      while (lines.length && !lines[0]!.trim()) lines.shift();
+      while (lines.length && !lines[lines.length - 1]!.trim()) lines.pop();
+      if (lines.length) out.push({ type: "markdown", text: lines.join("\n") });
+    }
     md = [];
   };
   const emitFence = (open: boolean) => {
@@ -60,6 +75,8 @@ export function splitBlocks(text: string, streaming: boolean): RawBlock[] {
   };
 
   for (const line of text.split(/\r?\n/)) {
+    const start = at;
+    at += line.length + 1;
     if (fence) {
       const f: { char: string; len: number; indent: number } = fence;
       const close = /^([ \t]*)(`+|~+)[ \t]*$/.exec(line);
@@ -78,17 +95,21 @@ export function splitBlocks(text: string, streaming: boolean): RawBlock[] {
       const valid = !(marker[0] === "`" && info.includes("`"));
       const placed = indent <= 3 || (listCol >= 0 && indent >= listCol && indent <= listCol + 3);
       if (valid && placed) {
-        flushMd();
+        flushMd(false);
         fence = { char: marker[0]!, len: marker.length, indent, lang: langOf(info), lines: [] };
         continue;
       }
     }
-    md.push(line);
     const li = LIST_RE.exec(line);
+    // Indented code: four columns past where text would start, after a blank line or more of it.
+    const prev = md.at(-1);
+    const code = Boolean(line.trim()) && width(/^[ \t]*/.exec(line)![0]) >= Math.max(0, listCol) + 4 && (!prev || !prev.text.trim() || prev.code);
     if (li) listCol = width(li[1]!) + li[2]!.length + Math.max(1, width(li[3]!));
     else if (line.trim() && width(/^[ \t]*/.exec(line)![0]) === 0) listCol = -1;
+    if (!md.length) mdStart = start;
+    md.push({ text: line, code, col: listCol });
   }
   if (fence) emitFence(streaming);
-  flushMd();
+  flushMd(true);
   return out;
 }

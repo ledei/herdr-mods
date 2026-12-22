@@ -6,12 +6,13 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { splitBlocks } from "./blocks.ts";
+import { splitBlocks, type RawBlock } from "./blocks.ts";
 import { highlight, langForPath, plainLines, warmHighlight, MAX_LINES } from "./highlight.ts";
 import { renderMermaid, warmMermaid, DEFAULT_THEME } from "./mermaid.ts";
 import type { Theme } from "./mermaid.ts";
 import { toSpans } from "./ansi.ts";
 import type { Span } from "./ansi.ts";
+import type { Picture, Pictures } from "./pictures.ts";
 import type { Item, AssistantItem, ToolItem, Block, DiffLine } from "./timeline.ts";
 
 /** Whether warmRender has loaded highlight.js and the mermaid renderer. Until then code is plain and diagrams ASCII, and nothing is cached. */
@@ -202,6 +203,10 @@ export class Renderer {
   private code = new Lru<Span[][]>(CACHE_MAX);
   private mermaid = new Lru<{ svg?: string; ascii?: Span[][]; error?: string }>(CACHE_MAX);
   private seen = new WeakMap<Item, Seen>();
+  /** Each reply's pictures, by where their syntax ends and what it names: read once, so a reply on screen never changes. */
+  private shown = new WeakMap<Item, Map<string, Picture>>();
+  private past = new WeakSet<Item>();
+  private pictures: Pictures | null;
   private dir: string | null;
   private raw: (itemId: string) => string | undefined;
   private log: (msg: string) => void;
@@ -209,8 +214,10 @@ export class Renderer {
   /**
    * @param dir where mermaid SVGs go (<stateDir>/images/<chat>); null: no SVGs, only ASCII art
    * @param raw a tool item's output with its ANSI escapes (the tail is enough)
+   * @param pictures reads and keeps the pictures in replies; null: none are drawn
    */
-  constructor(dir: string | null, raw: (itemId: string) => string | undefined = () => undefined, log: (msg: string) => void = () => {}) {
+  constructor(dir: string | null, raw: (itemId: string) => string | undefined = () => undefined, log: (msg: string) => void = () => {}, pictures: Pictures | null = null) {
+    this.pictures = pictures;
     this.dir = dir;
     this.raw = raw;
     this.log = log;
@@ -239,6 +246,11 @@ export class Renderer {
     return warm && this.seen.get(item)?.warm === false;
   }
 
+  /** These items come from the session's history: their pictures are the ones kept when they were written. */
+  fromHistory(items: Item[]): void {
+    for (const it of items) this.past.add(it);
+  }
+
   /** Brings an item's rich fields up to date (in place). Cheap when nothing changed. */
   prepare(item: Item): void {
     try {
@@ -255,6 +267,7 @@ export class Renderer {
     this.seen.set(item, { warm, text: item.text, streaming: item.streaming, theme: this.themeKey });
     item.blocks = splitBlocks(item.text, item.streaming).map((b): Block => {
       if (b.type === "markdown") return b;
+      if (b.type === "image") return this.picture(item, b);
       if (b.type === "code") {
         if (b.open) return { ...b, lines: highlight(b.code, b.lang, false).lines };
         const key = hash(b.lang ?? "", b.code);
@@ -274,6 +287,21 @@ export class Renderer {
       spans += b.lines.reduce((a, l) => a + l.length, 0);
       if (spans > MAX_SPANS) delete b.lines;
     }
+  }
+
+  private picture(item: AssistantItem, b: Extract<RawBlock, { type: "image" }>): Block {
+    const block = { type: "image" as const, text: b.text, alt: b.alt, name: b.name };
+    const seen = this.shown.get(item) ?? new Map<string, Picture>();
+    this.shown.set(item, seen);
+    const key = `${b.end}\0${b.src}`;
+    let p = seen.get(key);
+    if (!p) {
+      p = this.pictures?.get(b.src, item.text.replace(/\r\n/g, "\n").slice(0, b.end), item.ts, this.past.has(item)) ?? { error: "can't be shown here" };
+      // Not there yet: the agent may still be writing it. The end of the reply decides.
+      if ("error" in p && item.streaming) return block;
+      seen.set(key, p);
+    }
+    return "error" in p ? { ...block, error: p.error } : { ...block, path: p.path, ...(p.size ? { size: p.size } : {}) };
   }
 
   private renderMermaid(source: string): { svg?: string; ascii?: Span[][]; error?: string } {

@@ -154,10 +154,17 @@ export function createServer({
     for (let pid = process.pid; pid > 1 && !up.includes(pid); pid = parent.get(pid)) up.push(pid);
     return up;
   },
+  slowMs = 4000,
   now = () => Date.now(),
 } = {}) {
   const questLog = createQuestLog({ appHome, env, now });
-  const exec = questLog.wrapExec(execIn);
+  const loggedExec = questLog.wrapExec(execIn);
+  const inFlight = new Map(); // running command -> when it started, for a slow panel refresh's log line
+  const exec = async (file, args = [], opts = {}) => {
+    const key = {};
+    inFlight.set(key, { cmd: [path.basename(String(file)), ...args].join(' ').slice(0, 160), at: Date.now() });
+    try { return await loggedExec(file, args, opts); } finally { inFlight.delete(key); }
+  };
   // Every board post (watchdog alerts too) goes into the quest log.
   const appendPost = (home, swarmId, post) => {
     const entry = appendPostRaw(home, swarmId, post);
@@ -257,14 +264,11 @@ export function createServer({
     return detail?.labels?.['herdr-chat.chat'] ?? null;
   }
 
-  // The agent's own model and effort, read from its chat host (cached a few seconds).
-  const chatInfoCache = new Map();
-  async function inspectWorkerModel(m, live) {
+  // What a worker's chat host says now: the agent's own model and effort, an open dialog, a usage limit. A host
+  // that is gone takes up to 4 s to say nothing, so ask each worker once, and the workers side by side.
+  async function inspectWorker(m, live) {
     const chatId = await resolveWorkerChatId(m, live);
     if (!chatId) return null;
-    const hit = chatInfoCache.get(chatId);
-    if (hit && Date.now() - hit.at < (hit.info?.dialog ? 1500 : 15000)) return hit.info;
-    let info = null;
     try {
       const r = await exec(
         resolveHostBin(),
@@ -272,28 +276,34 @@ export function createServer({
         { timeout: 4000, allowFail: true },
       );
       const st = r.code === 0 ? parseJsonSafe(r.stdout)?.state : null;
-      if (st) {
-        const d = st.dialog;
-        info = {
-          chatId,
-          model: st.model?.name ?? st.model?.id ?? null,
-          effort: st.thinking ?? null,
-          dialog: d
-            ? {
-                id: d.id,
-                method: d.method,
-                title: d.title ?? '',
-                detail: d.tool?.title ?? d.message ?? '',
-                choices: d.method === 'permission' ? (d.choices ?? []).map((c) => ({ id: c.id, label: c.label, kind: c.kind })) : [],
-              }
-            : null,
-        };
-      }
+      if (!st) return null;
+      const d = st.dialog;
+      return {
+        chatId,
+        model: st.model?.name ?? st.model?.id ?? null,
+        effort: st.thinking ?? null,
+        dialog: d
+          ? {
+              id: d.id,
+              method: d.method,
+              title: d.title ?? '',
+              detail: d.tool?.title ?? d.message ?? '',
+              choices: d.method === 'permission' ? (d.choices ?? []).map((c) => ({ id: c.id, label: c.label, kind: c.kind })) : [],
+            }
+          : null,
+        rateLimit: live?.status === 'working' ? null : rateLimitOf(st),
+      };
     } catch {
-      info = null;
+      return null;
     }
-    chatInfoCache.set(chatId, { at: Date.now(), info });
-    return info;
+  }
+
+  // codex and the other providers surface a usage limit to the chat host as state.rateLimit.
+  const QUOTA_RE = /usage limit|quota|rate.?limit|try again at|resource_exhausted|\b429\b/i;
+  function rateLimitOf(st) {
+    if (st.rateLimit) return st.rateLimit;
+    const errText = String(st.error?.message ?? st.error ?? st.lastError?.message ?? st.lastError ?? '');
+    return errText && QUOTA_RE.test(errText) ? { kind: 'quota', message: errText } : null;
   }
 
   // Where a worktree worker's work stands: uncommitted, how many commits ahead, and whether they are in the repo's HEAD already.
@@ -348,7 +358,7 @@ export function createServer({
     return new Promise((resolve, reject) => {
       const sock = net.connect(reg.port, '127.0.0.1');
       let buf = '';
-      const done = (err, v) => { clearTimeout(timer); sock.destroy(); chatInfoCache.delete(chatId); err ? reject(err) : resolve(v); };
+      const done = (err, v) => { clearTimeout(timer); sock.destroy(); err ? reject(err) : resolve(v); };
       const timer = setTimeout(() => done(new Error('chat host did not answer')), 4000);
       sock.on('error', (e) => done(e));
       sock.on('connect', () => {
@@ -367,27 +377,6 @@ export function createServer({
         }
       });
     });
-  }
-
-  async function inspectWorkerRateLimit(m, live) {
-    const chatId = await resolveWorkerChatId(m, live);
-    // codex and the other providers surface a usage limit to the chat host as state.rateLimit.
-    const QUOTA_RE = /usage limit|quota|rate.?limit|try again at|resource_exhausted|\b429\b/i;
-    if (!chatId || live?.status === 'working') return null;
-    try {
-      const r = await exec(
-        resolveHostBin(),
-        ['inspect', '--chat', chatId, '--state-dir', chatStateDir(), '--timeout', '3'],
-        { timeout: 4000, allowFail: true },
-      );
-      if (r.code !== 0) return null;
-      const st = parseJsonSafe(r.stdout)?.state;
-      if (st?.rateLimit) return st.rateLimit;
-      const errText = String(st?.error?.message ?? st?.error ?? st?.lastError?.message ?? st?.lastError ?? '');
-      return errText && QUOTA_RE.test(errText) ? { kind: 'quota', message: errText } : null;
-    } catch {
-      return null;
-    }
   }
 
   function liveMapFrom(terminals) {
@@ -693,7 +682,7 @@ export function createServer({
           questLog.log('status', { swarmId, name: wName, provider: m.provider, member: m.status, hc: live?.status ?? 'gone', state: live?.state, from: lastStatus.get(`${swarmId}/${wName}`) });
           lastStatus.set(`${swarmId}/${wName}`, seen);
         }
-        const rl = await inspectWorkerRateLimit(m, live);
+        const rl = live?.status === 'working' ? null : (await inspectWorker(m, live))?.rateLimit;
         if (!rl) {
           if (meta.rateLimitAlerted?.delete(wName)) saveAlerted(swarmId, meta);
           continue;
@@ -2503,30 +2492,21 @@ export function createServer({
       const terminals = await listHcTerminals();
       const liveMap = liveMapFrom(terminals);
       membersStatus = {};
-      const rateLimits = {};
-      let anyRateLimited = false;
-      for (const [name, m] of Object.entries(membersData.members ?? {})) {
-        const live = m.terminal ? liveMap[m.terminal] : null;
-        if (m && m.status !== 'killed') {
-          const rl = await inspectWorkerRateLimit(m, live);
-          if (rl) {
-            rateLimits[name] = rl;
-            anyRateLimited = true;
-          }
-        }
-      }
       const availableProviders = await openProviders(plan);
       const modelInfo = {};
       const landings = {};
       await Promise.all(Object.entries(membersData.members ?? {}).map(async ([name, m]) => {
         if (!m) return;
         // A stopped worker's worktree can still hold unmerged work (the wrap-up card needs to know); a removed one costs nothing.
-        landings[name] = await workerLanding(m);
-        if (m.status !== 'killed') modelInfo[name] = await inspectWorkerModel(m, m.terminal ? liveMap[m.terminal] : null);
+        [landings[name], modelInfo[name]] = await Promise.all([
+          workerLanding(m),
+          m.status === 'killed' ? null : inspectWorker(m, m.terminal ? liveMap[m.terminal] : null),
+        ]);
       }));
+      const anyRateLimited = Object.values(modelInfo).some((x) => x?.rateLimit);
       for (const [name, m] of Object.entries(membersData.members ?? {})) {
         const live = m.terminal ? liveMap[m.terminal] : null;
-        const rl = rateLimits[name] ?? null;
+        const rl = modelInfo[name]?.rateLimit ?? null;
         const suggested = rl
           ? pickFallbackProvider({
               currentProvider: m.provider,
@@ -4202,15 +4182,35 @@ export function createServer({
     }
   }
 
+  // The panel stops this process at 8 s, so a line is written while it is still running: what it waits for, and how
+  // late this timer itself fired (a computer that stands still has nothing in flight to blame).
   async function runStudioSnapshot(args = {}) {
+    const t0 = Date.now();
+    const startedIn = Math.round(process.uptime() * 1000);
+    const phases = {};
+    const line = () => ({ ms: Date.now() - t0, startedIn, phases, waitingFor: [...inFlight.values()].map((x) => ({ cmd: x.cmd, ms: Date.now() - x.at })) });
+    const timer = setTimeout(() => questLog.log('studio.slow', { ...line(), late: Date.now() - t0 - slowMs }), slowMs);
+    timer.unref?.();
+    try {
+      return await studioSnapshot(args, (name) => { phases[name] = Date.now() - t0; });
+    } finally {
+      clearTimeout(timer);
+      if (Date.now() - t0 >= slowMs) questLog.log('studio.slow', { ...line(), done: true });
+    }
+  }
+
+  async function studioSnapshot(args, mark) {
     const provs = await detectAvailableProviders();
     const availableProviders = ['claude', 'agy', 'codex'].filter((p) => provs[p]?.available);
+    mark('providers');
     const herdrSwarms = listSwarms(appHome, {}).map((s) => ({
       ...s,
       source: 'herdr-swarm',
       readOnly: false,
     }));
+    mark('list');
     const nativeSwarms = readNativeAgySwarms({});
+    mark('native');
     const allSwarms = [
       ...herdrSwarms,
       ...nativeSwarms.map((n) => ({
@@ -4262,6 +4262,7 @@ export function createServer({
       chosenId = allSwarms.find((s) => s.activeCount > 0)?.swarmId ?? allSwarms[0]?.swarmId ?? null;
     }
 
+    mark('choose');
     let selected = null;
     if (chosenId) {
       const nativeHit = nativeSwarms.find((n) => n.swarmId === chosenId);
@@ -4281,6 +4282,7 @@ export function createServer({
       } else {
         try {
           const readRes = await runSwarmRead({ swarm_id: chosenId, since: 0, limit: 120, status: true });
+          mark('read');
           const plan = readPlan(appHome, chosenId) || {};
           const membersData = readMembers(appHome, chosenId) || { members: {} };
           selected = {

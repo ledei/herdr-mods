@@ -244,6 +244,18 @@ async function toolUseBlock(name, input) {
   out({ type: "stream_event", event: { type: "content_block_stop", index }, parent_tool_use_id: null, ...base() });
   return id;
 }
+// A tool the API runs: the call and its result (none: left out) are blocks of the same message.
+function serverTool({ name, input = {}, result }) {
+  const m = openMessage();
+  const id = `srvtoolu_fake${(++msgIndex).toString().padStart(4, "0")}`;
+  for (const block of [{ type: "server_tool_use", id, name, input }, ...(result ? [{ type: `${name}_tool_result`, tool_use_id: id, content: result }] : [])]) {
+    const index = m.index++;
+    out({ type: "stream_event", event: { type: "content_block_start", index, content_block: block }, parent_tool_use_id: null, ...base() });
+    assistantRecord(m, block);
+    m.blocks.push(block);
+    out({ type: "stream_event", event: { type: "content_block_stop", index }, parent_tool_use_id: null, ...base() });
+  }
+}
 // Live, a subagent's tool result carries no tool_use_result (tests/fixtures/claude/extra.jsonl:271); on disk it has toolUseResult.
 function toolResult(id, content, isError, tur, meta = {}, parent = null, agentFile = null) {
   const block = { tool_use_id: id, type: "tool_result", content, ...(isError ? { is_error: true } : {}) };
@@ -565,7 +577,8 @@ async function turnBody(first, ctx) {
         const t = fill(step.text, ctx);
         await streamBlock("text", t);
         ctx.lastText = t;
-      } else if (step.tool) await runTool(step, ctx);
+      } else if (step.server) serverTool(step.server);
+      else if (step.tool) await runTool(step, ctx);
       else if (step.subagent) await runSubagent(step, ctx);
       else if (step.question) await runQuestion(step, ctx);
       else if (step.plan) await runPlan(step);

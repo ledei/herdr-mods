@@ -46,7 +46,9 @@ export type DiffLine = { kind: "hunk" | "add" | "del" | "ctx" | "meta"; old?: nu
 export type Block =
   | { type: "markdown"; text: string }
   | { type: "code"; lang: string | null; code: string; open: boolean; lines?: Span[][] }
-  | { type: "mermaid"; source: string; open: boolean; svg?: string; ascii?: Span[][]; error?: string };
+  | { type: "mermaid"; source: string; open: boolean; svg?: string; ascii?: Span[][]; error?: string }
+  /** `text`: a link that stands for it. `path`, `size`: the host's checked copy; else `error`, or neither while the reply streams. */
+  | { type: "image"; text: string; alt: string; name: string; path?: string; size?: ImageSize; error?: string };
 export type Usage = { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number | null };
 export type AssistantItem = Nested & {
   id: string; kind: "assistant"; ts: number; text: string; streaming: boolean; stopReason?: StopReason; error?: string; autonomous?: true;
@@ -56,6 +58,8 @@ export type ThinkingItem = Nested & { id: string; kind: "thinking"; ts: number; 
 export type ToolItem = Nested & {
   id: string; kind: "tool"; ts: number; toolCallId: string; name: string; title: string;
   status: "pending" | "running" | "done" | "error" | "declined"; args: string; output: string; outputTruncated: boolean;
+  /** With status "error": the call ended with no result (stopped, a crash, none sent), so the tool reported no error. */
+  noResult?: true;
   durationMs?: number; imageFiles?: ImageFile[]; outputLines?: Span[][]; detail: ToolDetail;
 };
 export type NoticeItem = Nested & { id: string; kind: "notice"; ts: number; level: "info" | "warning" | "error"; source: "notify" | "retry" | "compaction" | "extension_error" | "host" | "queue" | "plan"; text: string; spans?: Span[] };
@@ -518,6 +522,7 @@ export class Timeline {
     if (ev.lostBytes) t.outputTruncated = true;
     if (!t.imageFiles && ev.images?.length) this.attachImages(t, ev.images);
     const ran = t.status !== "pending";
+    delete t.noResult;
     t.status = ev.declined ? "declined" : ev.isError ? "error" : "done";
     if (ev.durationMs !== undefined) t.durationMs = ev.durationMs;
     else if (ran) t.durationMs ??= Math.max(0, Date.now() - t.ts);
@@ -608,6 +613,7 @@ export class Timeline {
         this.dirty.add(it.id);
       } else if (it.kind === "tool" && (it.status === "pending" || it.status === "running")) {
         it.status = "error";
+        it.noResult = true;
         const note = reason === "exited" ? `${agent} exited before this tool finished.` : reason === "aborted" ? "Aborted." : "This tool did not report a result.";
         this.setToolOutput(it, (this.fullOutput.get(it.id) ?? it.output) + (it.output ? "\n" : "") + note);
         it.durationMs ??= Math.max(0, Date.now() - it.ts);
@@ -626,6 +632,7 @@ export class Timeline {
     for (const it of this.items) {
       if (it.kind === "tool" && it.status === "pending") {
         it.status = "error";
+        it.noResult = true;
         it.output = it.output || "No result was recorded.";
       }
     }
