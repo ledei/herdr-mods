@@ -1222,3 +1222,35 @@ test("panel: however an agent's terminal ended, its unfinished part is not done 
     assert.deepEqual([view.stats.working, view.progress.extra.running, pill.extra.running], [0, 0, 0], `${reason}: nobody dead is running`);
   }
 });
+
+// ---- after the last check (post 229) ----
+
+test("panel: a tester whose terminal ended after its review has not crashed, a builder without a post has", async () => {
+  const { buildStudioViewState, questSummary, assignBays } = await import("../mod/view-state.js");
+  const at = (name, role) => ({ ...member(name, role), status: "working", live: { state: "finished", reason: "stopped_by_restart", status: null } });
+  const read = (roles, posts, more = {}) => {
+    const members = Object.fromEntries(Object.entries(roles).map(([n, r]) => [n, at(n, r)]));
+    const selected = { swarmId: "q", plan: { title: "Q", stage: "forge" }, members, planSteps: [{ id: 1, title: "Build it", workers: Object.keys(roles) }], posts, ...more };
+    const view = buildStudioViewState({ selected }, {}, Date.now()), pill = questSummary(selected, assignBays(selected).workers, []);
+    return [view.progress.steps[0].status, pill.steps[0].status, view.hallNodes.filter((n) => n.trouble === "crashed").map((n) => n.name).join(" ")];
+  };
+  const no = { seq: 1, from: "first", kind: "review", text: "NOT VERIFIED: the save is lost." }, yes = { seq: 2, from: "second", kind: "review", text: "VERIFIED." };
+  const testers = { first: "verifier", second: "verifier" };
+  assert.deepEqual(read(testers, [no, yes]), ["done", "done", ""]);
+  // Older than the posts the panel gets: a step's workers in earlierPosts, anybody else's verdict in earlierDone.
+  assert.deepEqual(read(testers, [], { earlierPosts: [no, yes] })[2], "");
+  assert.deepEqual(read(testers, [], { earlierDone: [no, yes] })[2], "");
+  assert.deepEqual(read({ a: "builder" }, []), ["blocked", "blocked", "a"]);
+  assert.deepEqual(read({ a: "builder", first: "verifier" }, [no])[2], "a", "somebody else's review is not its own");
+  assert.deepEqual(read({ a: "builder", b: "builder" }, [{ seq: 1, from: "b", kind: "done", text: "Done." }]), ["blocked", "blocked", "a"], "beside a finished colleague");
+});
+
+test("panel: a silent poll of another quest takes nothing from the last one", () => panel(async (open) => {
+  const p = open(), jobs = [], cx = { ...p.cx, spawn: (f) => jobs.push(f) };
+  const poll = async (data) => { globalThis.__answer = answer(data); p.view.spawnRefresh(cx, [], "t1|/x"); await jobs.pop()(cx); return p.view.render(cx); };
+  const heard = { ...TEAM(), t1: { ...member("t1", "worker"), live: { state: "live", status: "blocked" } } };
+  const other = snap(view1(), { members: Object.fromEntries(Object.entries(TEAM()).map(([n, { live: _, ...m }]) => [n, m])) });
+  other.selected.swarmId = "another-quest";
+  assert.equal(tabSays(await poll(snap(view1(), { members: heard })), "s1"), "Trust, needs you: t1");
+  assert.equal(tabSays(await poll(other), "s1"), "Trust, 1 working");
+}));

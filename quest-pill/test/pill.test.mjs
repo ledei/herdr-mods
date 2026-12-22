@@ -434,3 +434,9 @@ test('Complete quest is offered for a question only once its report is out', () 
   assert.equal(offered({ workspace: 'worktree' }), true, 'somebody wrote: not a question');
   assert.equal(offered({ recipe: 'build' }), true);
 });
+
+test('a plan of only testers is work to accept, not a question', () => {
+  const selected = { swarmId: 's', coordinatorTerminal: 't1', plan: { stage: 'forge' }, planSteps: [{ id: 1, title: 'Check it', workers: ['map'] }],
+    members: { map: { status: 'killed', workspace: 'reviewer', role: 'verifier' } }, posts: [{ from: 'map', kind: 'done', text: 'VERIFIED.' }] };
+  assert.equal(questSummary(selected, assignBays(selected).workers, ['t1']).complete, true);
+});

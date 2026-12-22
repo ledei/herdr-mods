@@ -219,7 +219,7 @@ export function isGone(m) {
  */
 function troubleOf(selected, name, m) {
   if (m.status === "killed" || m.rateLimit || everDone(selected, name)) return null;
-  if (isClosed(m)) return m.live.reason && m.live.reason !== "killed" ? "crashed" : null; // no reason: not known
+  if (isClosed(m)) return m.live.reason && m.live.reason !== "killed" && !everReviewed(selected, name) ? "crashed" : null; // no reason: not known
   if (normalizeStatus(m) !== "waiting") return null;
   const last = [...(selected.posts || [])].reverse().find((p) => p?.from === name);
   return last?.kind === "blocked" || selected.stall?.unreadMentions?.[name]?.length ? "stuck" : null;
@@ -230,6 +230,8 @@ function troubleOf(selected, name, m) {
  * own because earlierPosts also decides which steps are finished and whether fix work still runs.
  */
 const everDone = (selected, name) => hasDonePost([...(selected.earlierDone || []), ...(selected.earlierPosts || []), ...(selected.posts || [])], name);
+/** A `review` is a finished job to the engine (diagnoseStall in lib/store.mjs): an agent that ended after one has not crashed. Of the older posts, `earlierDone` has only those that say done, finished or VERIFIED. */
+const everReviewed = (selected, name) => [...(selected.earlierDone || []), ...(selected.earlierPosts || []), ...(selected.posts || [])].some((p) => p?.from === name && p.kind === "review");
 const isClosed = (m) => m?.live?.state === "finished";
 
 /**
