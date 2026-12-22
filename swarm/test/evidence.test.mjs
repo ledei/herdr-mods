@@ -64,7 +64,8 @@ test('level: a file name that only looks harmless does not make the work Quick',
 test('level: renames count with both names, deleted files count, and what cannot be read is never Quick', () => {
   assert.equal(ofPath('docs/old.md', { status: 'renamed', from: 'src/auth/roles.ts' }), 'Strict');
   assert.equal(ofPath('src/permissions.ts', { status: 'deleted', adds: 0, dels: 9 }), 'Strict');
-  for (const more of [{ adds: undefined }, { adds: -5 }, { adds: '3' }, { adds: NaN }, { dels: null }, { diff: undefined }]) assert.equal(ofPath('src/a.ts', more), 'Standard', JSON.stringify(more));
+  for (const more of [{ adds: undefined }, { adds: -5 }, { adds: '3' }, { adds: NaN }, { dels: null }]) assert.equal(ofPath('src/a.ts', { ...more, diff: undefined }), 'Standard', JSON.stringify(more));
+  assert.equal(ofPath('src/a.ts', { diff: undefined }), 'Strict', 'it has changed lines that nobody could read');
   for (const c of [change(), {}, { files: 'src/a.ts' }]) assert.equal(levelOf({ change: c }), 'Standard');
   for (const f of [null, 'src/a.ts', {}, { path: '' }, { path: 7 }]) assert.equal(levelOf({ change: { files: [f] } }), 'Strict', JSON.stringify(f));
   assert.equal(levelOf(), 'Standard');
@@ -80,7 +81,7 @@ test('level: a change to saved data is never below Strict, whoever says so or wh
   assert.deepEqual(why, ['src/a.mjs has changed lines about things that happen at the same time', 'it is about saved data'], 'each reason once, in words a person reads');
   assert.equal(ofPath('src/helpers.mjs', { diff: '@@ -1 +1 @@\n-fs.unlinkSync(p)\n' }), 'Strict', 'a removed line counts');
   assert.equal(ofPath('src/helpers.mjs', { diff: '@@ -1 +1 @@\n fs.writeFileSync(p)\n+const a = 1;\n' }), 'Quick', 'an unchanged line does not');
-  assert.equal(ofPath('src/helpers.mjs', { diff: 'fs.writeFileSync(p)' }), 'Standard', 'a diff without a hunk is not read as harmless');
+  assert.equal(ofPath('src/helpers.mjs', { diff: 'fs.writeFileSync(p)' }), 'Strict', 'a diff without a hunk is not read as harmless');
 });
 
 test('level: it can be raised, never lowered', () => {
@@ -506,7 +507,7 @@ test('quest: a VERIFIED without a command, its output, a pass, a commit and what
   await s.post('check', `NOT VERIFIED ${c} step 1: it hangs`, { proofs: [{ ...PASS, exit: 1 }] });
   assert.equal(s.posts().at(-1).evidence.proofs[0].exit, 1, 'a failing run is worth saving');
   fs.writeFileSync(path.join(s.appHome, 'data/herdr-swarm', s.id, 'logs/check.log'), 'long output');
-  await s.verify(c, { proofs: [{ ...PASS, output: undefined, log: 'check.log' }] });
+  await s.verify(c, { proofs: [{ ...PASS, output: undefined, log: 'check.log', commit: c.slice(0, 8) }] });
   const { evidence } = s.posts().at(-1);
   assert.deepEqual([evidence.step, evidence.touches, evidence.proofs[0].commit, evidence.proofs[0].logBytes, evidence.proofs[0].by], ['1', ['none'], c, 11, 'check']);
 });
@@ -519,9 +520,9 @@ test('quest: the report shows each proof with its command, output and commit, an
   const c = s.commit({ 'src/core/a.js': '1' });
   await s.post('core-dev', 'TOUCHED: src/core/a.js', { proofs: [{ ...PASS, red: true, exit: 1, output: '1 fail', commit: base }] });
   await s.verify(c);
-  await assert.rejects(s.call('swarm_report', { text: 'x' }), /Not run: the tests nearby[^]*everything again on the final commit[^]*skipped/);
+  await assert.rejects(s.call('swarm_report', { text: 'x' }), /the tests nearby \(nearby\). Nobody ran it[^]*everything again on the final commit[^]*skipped/);
   assert.equal(s.plan().stage, 'forge');
-  await assert.rejects(s.report({ skipped: [{ check: 'nearby', why: ' ' }] }), /why/);
+  await assert.rejects(s.report({ skipped: [{ check: 'nearby', why: ' ' }] }), /has no why/);
   await assert.rejects(s.report({ skipped: [{ check: 'other', why: 'x' }] }), /none of nearby/);
   const text = await s.report({ skipped: [{ check: 'nearby', why: 'the suite has them all' }, { check: 'final', why: 'one commit only' }] });
   assert.match(text, /Level: Quick/);
@@ -653,6 +654,125 @@ test('diff: each file gets its own changed lines, names with spaces and renames 
   const files = readDiff(stat, patch);
   assert.deepEqual(files.map((f) => [f.from, f.path, f.adds, f.dels]), [[undefined, 'b.js', 1, 1], ['old name.js', 'new name.js', 1, 0], [undefined, 'å.bin', null, null]]);
   assert.match(files[1].diff, /^diff --git[^]*\+x\n$/);
-  assert.ok(readDiff(stat, patch.slice(0, 40)).every((f) => f.diff === undefined));
+  const cut = readDiff(stat, patch.slice(0, 40));
+  assert.ok(cut.every((f) => f.diff === undefined));
+  assert.equal(levelOf({ change: { files: cut } }), 'Strict', 'lines nobody could read');
+  assert.equal(levelOf({ change: { files: [files[2]] } }), 'Standard', 'a picture has no lines');
   assert.deepEqual(readDiff('', ''), []);
+});
+
+test('quest: a check whose proof is old, failed or by a builder needs a new run or a reason, like one nobody ran', async () => {
+  const s = await quest().approve();
+  await s.add('core-dev');
+  await s.add('check');
+  const c1 = s.commit({ 'src/core/a.js': '1' });
+  await s.verify(c1);
+  const nearby = (from, commit, exit = 0) => s.post(from, 'the tests nearby', { kind: 'review', proofs: [{ ...PASS, check: 'nearby', commit, exit }] });
+  const report = () => s.report({ skipped: [{ check: 'final', why: 'x' }] });
+  await nearby('check', c1);
+  const c2 = s.commit({ 'docs/x.md': '1' });
+  await assert.rejects(report(), /tests nearby \(nearby\)[^]*docs\/x\.md changed since/);
+  await nearby('core-dev', c2);
+  await assert.rejects(report(), /@core-dev built this/);
+  await nearby('check', c2, 1);
+  await assert.rejects(report(), /exit code 1/);
+  assert.match(await s.report(), /Failed: the tests nearby[^\n]*made-up quest/, 'with a reason it goes out, and says that it failed');
+  await s.srv.personPost(s.id, 'go on');
+  await nearby('check', c2);
+  await report();
+});
+
+test('quest: the judge is new to the work: no builder, no coordinator, and above Quick no tester of a step', async () => {
+  const s = await quest({ text: withProof('Level: Standard', 'Touches: none') }).approve();
+  await s.add('check');
+  await s.add('fixer', { role: 'verifier', workspace: 'split', provider: 'claude', model: 'opus', effort: 'high', reason: 'a fix' });
+  const c = s.commit({ 'src/core/a.js': '1' });
+  await s.verify(c);
+  const answer = (from) => s.post(from, 'the eval', { kind: 'message', answers: [{ n: 1, answer: 'yes', seen: 'I opened it', commit: c }] });
+  for (const from of ['coordinator', 'fixer']) {
+    await answer(from);
+    assert.match(await s.report(), new RegExp(`point 1 does not count: @${from} `), from);
+    await s.srv.personPost(s.id, 'go on');
+  }
+  await answer('check');
+  assert.match(await s.report(), /@check also tested a step/);
+  await assert.rejects(s.make(undefined).callTool('swarm_post', { swarm_id: s.id, from: 'ghost', text: 'x', touches: ['none'] }), /nobody in this quest/);
+});
+
+test('quest: the change is counted from the approval, whatever date a commit has, and a repository git cannot read is Strict', async () => {
+  const s = await quest().approve();
+  await s.add('check');
+  assert.equal(s.plan().start.sha, s.git('rev-parse', 'HEAD'));
+  s.commit({ 'src/core/a.js': 'fs.writeFileSync(f, x);\n' }, '2020-02-01T00:00:00Z');
+  await s.verify(s.commit({ 'src/core/b.js': 'let a;\n' }));
+  assert.match(await s.report(), /Level: Strict/);
+  const t = await quest().approve();
+  await t.add('check');
+  t.edit((p) => { p.start.sha = 'abcdef1234567890abcdef1234567890abcdef12'; });
+  await t.verify(t.commit({ 'src/core/a.js': 'let a;\n' }));
+  assert.match(await t.report(), /Level: Strict/);
+});
+
+// ---- The lock: the check still holds at the write ----
+
+/** Holds `first` in its own process at its first write to `file` until `second`, in another, has ended or 3 s have passed. */
+async function between(s, file, first, second) {
+  const at = (name) => JSON.stringify(path.resolve(import.meta.dirname, '..', name));
+  const done = path.join(s.tmp, 'second-ended');
+  const run = (body) => {
+    const kid = spawn(process.execPath, ['--input-type=module', '-e', `
+      import fs from 'node:fs';
+      const { createServer } = await import(${at('bin/herdr-swarm.mjs')});
+      const [appHome, id, terminal] = process.argv.slice(1);
+      const exec = async (file, args) => ({ code: file === 'git' ? 128 : 0, stdout: args[0] === 'ls' ? '{"terminals":[]}' : '{}', stderr: '' });
+      const as = (t) => createServer({ appHome, exec, platform: 'linux', watchdogMs: 0, earlyPassMs: [], env: { HOME: appHome, HC_TERMINAL_ID: t } });
+      const call = (t, tool, args) => as(t).callTool(tool, { swarm_id: id, ...args });
+      ${body}
+      process.exit(0);`, s.appHome, s.id, s.members().check?.terminal ?? 't1'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    kid.err = '';
+    kid.stderr.on('data', (d) => { kid.err += d; });
+    kid.ended = new Promise((resolve) => kid.once('exit', resolve));
+    return kid;
+  };
+  const a = run(`let armed = true;
+    const nap = new Int32Array(new SharedArrayBuffer(4));
+    for (const name of ['renameSync', 'appendFileSync']) {
+      const real = fs[name];
+      fs[name] = function (...a) {
+        if (armed && a.some((x) => typeof x === 'string' && x.endsWith(${JSON.stringify(`/${file}`)}))) {
+          armed = false;
+          fs.writeSync(1, 'held\\n');
+          for (let t = Date.now(); !fs.existsSync(${JSON.stringify(done)}) && Date.now() - t < 3000;) Atomics.wait(nap, 0, 0, 10);
+        }
+        return real.apply(this, a);
+      };
+    }
+    ${first}`);
+  await new Promise((resolve) => { a.stdout.on('data', (d) => String(d).includes('held') && resolve()); a.once('exit', resolve); });
+  const b = run(second);
+  const endB = b.ended.then((code) => { fs.writeFileSync(done, ''); return code; });
+  return { ends: await Promise.all([a.ended, endB]), err: a.err + b.err };
+}
+
+test('lock: other points for the judge cannot slip in while the plan is being approved', async () => {
+  const s = await quest({ git: false }).start();
+  assert.equal(await s.failures(), '');
+  const other = path.join(s.tmp, 'other.md');
+  fs.writeFileSync(other, QUEST.replace('every quest', 'some quests'));
+  const { ends, err } = await between(s, 'plan.json', `await as('t1').approve(id);`, `await call('t1', 'swarm_plan', { title: 'Q', plan_file: ${JSON.stringify(other)} });`);
+  assert.deepEqual(ends, [0, 1], err);
+  assert.equal(s.plan().planFile, s.planFile);
+  assert.match(s.plan().proof.points[0].text, /every quest/);
+});
+
+test('lock: a report cannot go out at a level that a tester has just raised', async () => {
+  const s = await quest({ git: false }).approve();
+  await s.add('check');
+  await s.verify('1234567');
+  const { ends, err } = await between(s, 'board.jsonl', `await call('t1', 'swarm_report', { text: 'x', skipped: ${JSON.stringify(SKIPPED)} });`,
+    `await call(terminal, 'swarm_post', { from: 'check', text: 'it writes plan.json', to: ['coordinator'], touches: ['saved data'] });`);
+  assert.deepEqual(ends, [0, 0], err);
+  const [report, raised] = [s.posts().find((p) => p.kind === 'report'), s.posts().find((p) => p.evidence?.touches?.[0] === 'saved data')];
+  assert.ok(report.seq < raised.seq, 'the report was already saved when the tester spoke');
+  assert.match(report.text, /Level: Standard/);
 });

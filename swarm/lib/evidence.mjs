@@ -230,7 +230,8 @@ function readChange(files) {
     const read = paths.map(readPath);
     const name = flat(paths[0], 120) || 'a file without a name';
     const counts = [file?.adds, file?.dels];
-    if (counts.every((n) => Number.isInteger(n) && n >= 0)) lines += counts[0] + counts[1];
+    const counted = counts.every((n) => Number.isInteger(n) && n >= 0);
+    if (counted) lines += counts[0] + counts[1];
     else unsure = true;
     if (read.some((p) => p.odd)) { reasons.push(['Strict', `${name} has a name that cannot be judged`]); docsOnly = false; continue; }
     if (read.some((p) => p.sensitive)) anySensitive = true;
@@ -239,7 +240,8 @@ function readChange(files) {
     docsOnly = false;
     if (read.every((p) => p.docs || p.exempt)) continue;
     const found = areasInDiff(file);
-    if (!found) unsure = true;
+    if (!found && counted) reasons.push(['Strict', `the changed lines of ${name} could not be read`]);
+    else if (!found) unsure = true; // a picture or another file without lines
     for (const area of found ?? []) { areas.add(area); reasons.push(['Strict', `${name} has changed lines about ${inWords(area)}`]); }
   }
   const size = `${plural(lines, 'line')} in ${plural(files.length, 'file')}`;
@@ -392,6 +394,7 @@ function staleness(commit, { head, changed }) {
 function notIndependent(by, { builders }) {
   if (!nameOf(by)) return 'it does not say who ran it';
   if (!builders.size) return 'it is not known who built this, so nobody can be held apart from them';
+  if (nameOf(by) === 'coordinator' && builders.has('coordinator')) return '@coordinator led this quest: someone else has to judge it';
   return builders.has(nameOf(by)) ? `@${nameOf(by).slice(0, 60)} built this: someone else has to check it` : null;
 }
 
@@ -564,7 +567,7 @@ function checksFor({ level, formal }) {
  * - `steps` are { id, title, result, proofs, builders, changed }; a proof may carry `post`, its number on the board.
  * - `proofs` are those of the whole quest, each with the `check` it is for; `skipped` says { check, why }.
  * - `testers` are those who tested a step: above Quick the judge should be someone else.
- * `unexplained` are the checks of this level that have no proof at all and no reason: the report waits for those.
+ * `unexplained` are the checks of this level that have no proof that counts and no reason: the report waits for those.
  */
 export function evidenceReport({ level = proofLevel(), steps = [], points = [], answers = [], proofs = [], skipped = [], testers = [], builders, head, changed } = {}) {
   const facts = factsOf({ builders, head, changed });
@@ -586,14 +589,16 @@ export function evidenceReport({ level = proofLevel(), steps = [], points = [], 
     // A run that fails on the final code is told, also when another run of the same check passed.
     const failing = given.filter((p) => Number.isInteger(p.exit) && p.exit !== 0 && !staleness(p.commit, facts));
     proven.push(...good.map((p) => proofLine(`${name[0].toUpperCase()}${name.slice(1)}${p.what ? `, ${flat(p.what)}` : ''}`, p)));
-    notProven.push(...failing.map((p) => `- Failed: ${name}. \`${flat(p.command)}\` ended with exit code ${p.exit} on ${short(p.commit)}`));
-    if (good.length || failing.length) continue;
     const why = flat(list(skipped).find((s) => s?.check === check)?.why);
-    if (!given.length && !why) unexplained.push(`- Not run: ${name} (${check})`);
-    notProven.push(`- Not run: ${name}. ${given.length ? `Its proof does not count: ${lacks.at(-1).join('; ')}` : `Why: ${why || 'no reason given'}`}`);
+    notProven.push(...failing.map((p) => `- Failed: ${name}. \`${flat(p.command)}\` ended with exit code ${p.exit} on ${short(p.commit)}${why ? `. Why it is left: ${why}` : ''}`));
+    if (good.length) continue;
+    const lack = given.length ? `Its proof does not count: ${lacks.at(-1).join('; ')}` : '';
+    // Without git no proof can be held against a final commit, so there one that was given is enough to go on.
+    if (!why && !(lack && !isCommit(head))) unexplained.push(`- ${name} (${check}). ${lack || 'Nobody ran it'}`);
+    if (!failing.length) notProven.push(`- Not run: ${name}. ${[lack, (why || !lack) && `Why: ${why || 'no reason given'}`].filter(Boolean).join('. ')}`);
   }
 
-  const { passed, missing, failed } = judge(points, answers, facts);
+  const { passed, missing, failed } = judge(points, answers, factsOf({ builders: [...list(builders), 'coordinator'], head, changed }));
   for (const p of passed) proven.push(`- Point ${p.n}, ${flat(p.text)} The judge on ${short(p.commit)}: ${flat(p.seen)}`);
   const known = new Set(list(testers).map(nameOf));
   const tired = [...new Set(list(answers).map((a) => nameOf(a?.by)).filter((by) => known.has(by)))];

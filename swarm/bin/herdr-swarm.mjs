@@ -1464,6 +1464,7 @@ export function createServer({
         note = result.note ?? null;
       }
       if (brought) {
+        if (!member && from !== 'coordinator') throw new Error(`Not posted: @${from} is nobody in this quest, so its proof cannot count.`);
         ownTerminal('proof');
         onlyApprovedModels(brought.proofs, plan.proof);
       }
@@ -1758,7 +1759,8 @@ export function createServer({
     const id = assertValidSwarmId(swarmId);
     if (sha !== undefined && !/^[0-9a-f]{64}$/i.test(sha)) throw new Error('--sha takes the sha256 of the plan text on screen (64 hex characters); leave it out when it is not known.');
     refuseAgent(terminal);
-    const { approved, entry } = withSwarmLock(appHome, id, () => approveLocked(id, sha?.toLowerCase()));
+    const start = await findCommit(readPlan(appHome, id) ?? {}, {}, 'HEAD'); // asks git, so before the lock
+    const { approved, entry } = withSwarmLock(appHome, id, () => approveLocked(id, sha?.toLowerCase(), start));
     const { delivered } = await deliver(id, readMembers(appHome, id), entry);
     if (!approved) throw new Error('The plan file changed since it was proposed: it is back to drafting, and the coordinator has been asked to propose it again.');
     return { swarmId: id, stage: 'forge', delivered };
@@ -1766,7 +1768,7 @@ export function createServer({
 
   // Decides and saves. The post goes first: if it cannot be saved the quest still waits, so pressing Approve again works.
   // Not approved when the plan file is no longer the proposed one: then the quest is back to drafting.
-  function approveLocked(swarmId, sha) {
+  function approveLocked(swarmId, sha, start) {
     const { id, plan } = loadGatePlan(swarmId);
     if (stageOf(plan) !== 'council' || plan.council?.state !== 'awaiting_approval') {
       throw new Error(`Council is not awaiting approval (stage ${stageOf(plan)}${plan.council?.state ? `, ${plan.council.state}` : ''}): nothing to approve.`);
@@ -1790,7 +1792,7 @@ export function createServer({
       ?? post('approved', 'The person approved the plan. Spawn the writers and verifiers now and run to the report without asking.');
     questLog.approve(id, { by: 'person', proposedAt: plan.council?.proposedAt });
     questLog.stage(id, { from: 'council', to: 'forge', council: 'approved', by: 'swarm_approve' });
-    updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'forge', council: { ...p.council, state: 'approved', approvedAt: now() }, ...frozen, updatedAt: now() }));
+    updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'forge', council: { ...p.council, state: 'approved', approvedAt: now() }, ...frozen, ...(start.sha ? { start: { repo: start.repo, sha: start.sha } } : {}), updatedAt: now() }));
     return { approved: true, entry };
   }
 
@@ -1908,19 +1910,24 @@ export function createServer({
       changed[commit] = await changedFiles(gitIn(at), { from: commit, to: ends.get(at), owns: [], cwd: at, top: at });
     }
     const files = [];
-    for (const [at, end] of repo ? ends : []) {
+    const all = new Map(repo ? ends : []);
+    for (const { repoRoot } of Object.values(members ?? {})) if (repoRoot && !all.has(repoRoot)) all.set(repoRoot, (await gitIn(repoRoot)(['rev-parse', 'HEAD'])).stdout.trim());
+    for (const [at, end] of all) {
       const git = gitIn(at);
-      const start = await startOf(git, end, Object.values(members ?? {}).filter((m) => m?.repoRoot === at).map((m) => m.baseSha), plan.council?.approvedAt);
+      const start = await startOf(git, end, plan, at, Object.values(members ?? {}).filter((m) => m?.repoRoot === at).map((m) => m.baseSha));
       const diff = (...how) => git(['diff', '-M', '--no-ext-diff', '--no-textconv', '--no-color', ...how, start, end, '--']);
       const [stat, patch] = start ? [await diff('--numstat', '-z'), await diff('-p')] : [];
-      if (stat?.code === 0) files.push(...readDiff(stat.stdout, patch.code === 0 ? patch.stdout : ''));
+      // A repository that cannot be read counts as a file without a name: that is Strict.
+      files.push(...(stat?.code === 0 ? readDiff(stat.stdout, patch.code === 0 ? patch.stdout : '') : [{}]));
     }
     return { changed, files };
   }
 
   // Where the quest's change begins: before every worker's branch and the approval. Too early only counts more as changed.
-  async function startOf(git, end, branched, approvedAt) {
-    const before = Number.isFinite(approvedAt) ? (await git(['rev-list', '-1', '--first-parent', `--before=${new Date(approvedAt - 1000).toISOString()}`, end])).stdout.trim() : '';
+  // The approval saved the commit of the quest's own repository; for another one the date has to do.
+  async function startOf(git, end, plan, at, branched) {
+    const approvedAt = plan.council?.approvedAt;
+    const before = plan.start?.repo === at ? plan.start.sha : Number.isFinite(approvedAt) ? (await git(['rev-list', '-1', '--first-parent', `--before=${new Date(approvedAt - 1000).toISOString()}`, end])).stdout.trim() : '';
     const from = [...new Set([before, ...branched])].filter(Boolean);
     const found = from.length ? await git(['merge-base', '--octopus', end, ...from]) : await git(['hash-object', '-t', 'tree', '/dev/null']); // all of it is new
     return found.code === 0 ? found.stdout.trim() : null;
@@ -1940,7 +1947,7 @@ export function createServer({
 
     const { touches, gated, checks, answers } = gatherEvidence(posts);
     const { members } = readMembers(appHome, plan.id);
-    const writers = Object.keys(members ?? {}).filter((name) => !isChecker(members[name].role)).map((name) => ({ name, step: stepOfMember(plan, members, posts, name) }));
+    const writers = Object.keys(members ?? {}).filter((name) => !isChecker(members[name].role) || members[name].workspace !== 'reviewer').map((name) => ({ name, step: stepOfMember(plan, members, posts, name) }));
     const steps = building.map((step) => {
       const post = passed.get(step.id);
       const reds = posts.filter((p) => p.evidence?.step === step.id).flatMap((p) => p.evidence.proofs.filter((x) => x.red).map((x) => ({ ...x, post: p.seq })));

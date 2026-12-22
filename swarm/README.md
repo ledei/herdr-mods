@@ -54,7 +54,7 @@ This installs:
 | Quota | `usage-limits.state` in `shared.json`, saved by the usage-limits panel | `swarm_add`; shown by `swarm_models` | `lib/quota.mjs` |
 
 - A new plan check is a function `(text, context) => [failure]` in `PLAN_CHECKS`; what approval freezes is in `frozenAtApproval`; what the report waits for is in `testedNow` in `bin/herdr-swarm.mjs`.
-- The level comes from the plan, what testers say and the real change: `git diff` from before the approval and every worker's branch to the final commit. `proofFacts` asks git before the lock, `testedNow` decides inside it. A quest approved without `proof` skips all of this.
+- The level comes from the plan, what testers say and the real change: `git diff` from the commit at the approval (`start`), or an older one a worker's branch began at, to the final commit. Lines git cannot show make it Strict. `proofFacts` asks git before the lock, `testedNow` decides inside it. A quest approved without `proof` skips all of this.
 - `install.sh swarm` installs every file under `skill/quest/` and removes one it installed before that is no longer there (listed in `.shipped`).
 - Quota numbers older than an hour, failed or missing are "not shown" and stop nothing.
 - Without a git repository a test result is saved and the report says "not checked by git".
