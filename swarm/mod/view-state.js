@@ -817,15 +817,21 @@ export function filterBoardPosts(posts = [], filter = "all", now = Date.now()) {
     ? list
     : list.filter((p) => p.from === filter || (Array.isArray(p.to) && p.to.includes(filter)));
   // Oldest first (like the Atelier board), the worker's one-off brief left out.
-  return filtered.filter((p) => (p.kind || "message") !== "brief").slice(-60).map((p) => {
+  const rows = filtered.filter((p) => (p.kind || "message") !== "brief");
+  // A question still waiting for the person stays, however much was written after it (decisionsOf's rule for "open").
+  const waits = (q) => q.decision?.kind === "ask" && !list.some((p) => (p.decision?.kind === "answered" && p.decision.answers === q.seq)
+    || (q.decision.adds && p.decision?.kind === "ask" && p.decision.adds && p.seq > q.seq));
+  return [...rows.slice(0, -60).filter(waits), ...rows.slice(-60)].map((p) => {
     const cls = classifyPost(p);
-    const body = String(p.text || "").replace(/\s+/g, " ").trim();
+    // The person says yes to a question, so it is never cut, and it keeps its lines.
+    const ask = p.decision?.kind === "ask";
+    const body = String(p.text || "").replace(ask ? /[^\S\n]+/g : /\s+/g, " ").trim();
     return {
       seq: p.seq,
       from: p.from || "coordinator",
       to: Array.isArray(p.to) ? p.to : [],
       text: body,
-      summary: body.length > 900 ? `${body.slice(0, 899).trimEnd()}…` : body,
+      summary: body.length > 900 && !ask ? `${body.slice(0, 899).trimEnd()}…` : body,
       age: formatRelativeAge(p.ts, now),
       tag: cls.tag,
       tagColor: cls.color,

@@ -1971,3 +1971,35 @@ test("the question is in the drawn panel, from the engine's own snapshot, and a 
     assert.deepEqual(q.forced(), []);
   } finally { delete globalThis.__exec; q.done(); }
 }));
+
+// Fault 1 of step 7: a yes approved text the panel had cut off.
+test("a question to the person is never cut, keeps its lines, and one still waiting does not scroll out", async () => {
+  const { filterBoardPosts } = await import("../mod/view-state.js");
+  const long = `Question for you: Add to the quest: step 4?\ndone: ${"a row in order, ".repeat(80)}\n\n  then the old list is deleted\nTo answer, write #1 yes`;
+  const ask = (seq, extra = {}) => ({ seq, from: "coordinator", kind: "decision", text: long, decision: { kind: "ask", ...extra } });
+  const said = (seq) => ({ seq, from: "build", text: `post ${seq}\n${"x ".repeat(600)}` });
+  const [q, plain] = filterBoardPosts([ask(1), said(2)]);
+  assert.ok(q.summary.length > 900);
+  assert.equal(q.summary, long.replace("\n\n  then", "\n\n then"), "whole, with its lines");
+  assert.equal(plain.summary.length <= 900 && !plain.summary.includes("\n"), true, "anything else is as before");
+
+  // 70 posts later: the open questions are still there, ahead of the 60 newest rows; answered and replaced ones are not.
+  const posts = [ask(1), ask(2), ask(3, { adds: "a" }), ask(4, { adds: "b" }), { seq: 5, from: "coordinator", kind: "decision", text: "You answered #2.", decision: { kind: "answered", answers: 2 } },
+    ...Array.from({ length: 70 }, (_, i) => said(10 + i))];
+  const rows = filterBoardPosts(posts);
+  assert.deepEqual(rows.slice(0, 3).map((r) => r.seq), [1, 4, 20]);
+  assert.equal(rows.length, 62);
+  assert.deepEqual(filterBoardPosts(posts, "build").map((r) => r.seq).slice(0, 2), [20, 21], "another agent's view is not theirs");
+});
+
+test("Show more on a question opens all of it", () => panel(async (make) => {
+  const { view } = make();
+  const long = `Question for you: add?\n${"a row in order, ".repeat(80)}\nthe last words`;
+  const { filterBoardPosts } = await import("../mod/view-state.js");
+  const posts = filterBoardPosts([{ seq: 1, from: "coordinator", kind: "decision", text: long, decision: { kind: "ask" } }]);
+  const colors = new Proxy({}, { get: () => "#000000" });
+  const drawn = () => textOf(view.renderBoardFeed({ swarmId: "q1", posts, allNodes: [] }, colors));
+  assert.equal(drawn().includes("the last words"), false);
+  view.expandedPosts.add(1);
+  assert.equal(drawn().includes(long), true);
+}));
