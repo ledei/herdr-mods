@@ -137,7 +137,7 @@ function nextStop(actors, a, errand) {
   while (errand.rest.length) {
     const name = errand.rest.shift();
     const l = actors.get(name);
-    if (!l) { errand.missed?.push(name); continue; }
+    if (!l) { errand.missed.push(name); continue; }
     const spot = l !== a && seatOf(l).card && visitSpot(actors, a, l);
     if (!spot) continue;
     Object.assign(errand, { phase: "go", spot, seat: tileKey(seatOf(l)), listener: name, label: `@${name}`, timer: 0, waited: 0, arrived: false });
@@ -342,9 +342,8 @@ export function startErrand(actors, from, to, text = "") {
     a.errand = { phase: "go", to: "all", label: "@all", text, spot, pace: 0, timer: 0, waited: 0, listener: null, rest: [], missed: [] };
     return true;
   }
-  const errand = { to, text, pace: 0, rest: names.includes("all") ? ["coordinator"] : [...names] };
+  const errand = { to, text, pace: 0, missed: [], rest: names.includes("all") ? ["coordinator"] : [...names] };
   if (!nextStop(actors, a, errand)) return false;
-  errand.missed = [];
   if (names.includes("all")) errand.label = "@all";
   a.errand = errand;
   return true;
