@@ -464,3 +464,53 @@ test("a task cut off after the answer leaves no button busy and no \"Quest compl
     assert.equal(during, false, "approve too");
   } finally { hooks.deregister(); }
 });
+
+// Fault 5: the bar ran out of the pill. The row is 480 px at most and only the title gives way (down to 56), so the bar
+// gets what the rest leaves. The text widths here were measured on a live frame and are not the pill's own estimates.
+const num = (n, name) => n.calls.find((c) => c[0] === name)?.[1];
+const barOf = (el) => {
+  let bar;
+  walk(el, (n) => { if (n.children.some((c) => /^qp-(seg|part)-/.test(c?.__node?.id))) bar = n; });
+  const parts = bar.children.map((c) => c.__node);
+  return { parts, width: parts.reduce((sum, p) => sum + num(p, "w"), 0) + (parts.length - 1) * num(bar, "gap"), gap: num(bar, "gap") };
+};
+const roomFor = (label, total, waiting) => 480 - 8 - 7 - label - 56 - `${total}/${total}`.length * 6.2 - 12 - 5 * 10 - (waiting ? 115 + 10 : 0);
+const steps = (n, of = () => "pending") => quest(Array.from({ length: n }, (_, i) => of(i)));
+
+test("the step bar stays inside the pill at any number of steps", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    const at = (q) => { globalThis.__shared["swarm.quest"] = { [KEY]: q }; return view.render(cx); };
+    const cases = [["Ongoing quest", 80, {}], ["with Waiting for reviewer", 80, { reviewPending: true }], ["Waiting for your review", 142, { keep: true }]];
+    for (const [name, label, extra] of cases) {
+      for (let n = 1; n <= 60; n++) {
+        const el = at({ ...steps(n), ...extra }), { width, parts } = barOf(el);
+        assert.ok(width <= roomFor(label, n, extra.reviewPending), `${name}, ${n} steps: ${width} px`);
+        assert.ok(parts.every((p) => num(p, "w") >= 3), `${name}, ${n} steps: too thin to see`);
+        assert.match(textOf(el), new RegExp(`\\b0/${n}\\b`), "the count stays in words");
+      }
+    }
+
+    // Few steps look as they did.
+    for (const n of [1, 5]) {
+      const { parts, gap } = barOf(at(steps(n)));
+      assert.equal(gap, 3);
+      assert.deepEqual(parts.map((p) => [p.id, num(p, "w"), num(p, "h"), num(p, "rounded")]), Array.from({ length: n }, (_, i) => [`qp-seg-${i}`, 16, 4, 2]));
+    }
+    // More of them: still one each, narrower.
+    for (const n of [15, 40]) {
+      const { parts } = barOf(at(steps(n, (i) => (i < 3 ? "done" : "pending"))));
+      assert.equal(parts.length, n);
+      assert.ok(num(parts[0], "w") < 16);
+      assert.equal(num(parts[0], "bg"), "#done");
+      assert.equal(num(parts[n - 1], "bg"), "#raised");
+    }
+    // Too many to tell apart: one bar in parts by state, in proportion, and only the states there are.
+    const state = (i) => (i < 30 ? "done" : i < 40 ? "working" : i < 41 ? "blocked" : "pending");
+    const { parts } = barOf(at(steps(60, state)));
+    assert.deepEqual(parts.map((p) => [p.id, num(p, "bg")]), [["qp-part-done", "#done"], ["qp-part-working", "#working"], ["qp-part-blocked", "#blocked"], ["qp-part-pending", "#raised"]]);
+    const [done, working, blocked, pending] = parts.map((p) => num(p, "w"));
+    assert.ok(done > pending && pending > working && working > blocked && blocked >= 4, `${[done, working, blocked, pending]}`);
+    assert.deepEqual(barOf(at(steps(60, (i) => (i < 59 ? "done" : "pending")))).parts.map((p) => p.id), ["qp-part-done", "qp-part-pending"]);
+  } finally { hooks.deregister(); }
+});

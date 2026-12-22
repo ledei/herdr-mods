@@ -38,6 +38,37 @@ const FRAME_GAP = 5, FRAME_PAD_V = 6, BUTTON_R = 99;
 const ROW_H = 26, BUTTON_H = ROW_H + 2 * (FRAME_PAD_V - FRAME_GAP), EDGE_PAD = FRAME_GAP - 1;
 const firstLine = (x) => String(x ?? "").split("\n")[0];
 
+// The step bar. The row is MAX_W at most and only the title gives way, so the bar gets what the rest leaves: the steps
+// narrow as there are more of them, and past THIN_MIN they become one bar in parts by state. Text widths are estimates a
+// little above Geist's, and SPARE takes the error.
+const WAITING = "Waiting for reviewer";
+const SEG_W = 16, SEG_GAP = 3, THIN_GAP = 2, THIN_MIN = 3, PART_MIN = 4, TITLE_MIN = 56, ROW_GAP = 10, SPARE = 8;
+const STATES = [["done", "done"], ["working", "working"], ["blocked", "blocked"], ["pending", "raised"]]; // state, theme color
+
+function barRoom(label, count, waiting) {
+  const others = [7, label.length * 6.4, TITLE_MIN, count.length * 6.6, 12, ...(waiting ? [WAITING.length * 5.9] : [])];
+  return Math.floor(MAX_W - 2 * EDGE_PAD - SPARE - others.reduce((sum, w) => sum + w + ROW_GAP, 0));
+}
+
+function stepBar(t, steps, room) {
+  const n = steps.length, fits = n * SEG_W + (n - 1) * SEG_GAP <= room;
+  const gap = fits ? SEG_GAP : THIN_GAP, w = fits ? SEG_W : Math.min(SEG_W, Math.floor((room - (n - 1) * gap) / n));
+  const bar = h_flex().id("qp-bar").gap(gap).flex_none();
+  if (w >= THIN_MIN) {
+    return bar.children(steps.map((s, i) => div().id(`qp-seg-${i}`).w(w).h(4).rounded(Math.min(2, w / 2)).bg(s.status === "done" ? t.done : t.raised)));
+  }
+  const of = (s) => (STATES.some(([state]) => state === s.status) ? s.status : "pending");
+  const parts = STATES.map(([state, color]) => ({ state, color, count: steps.filter((s) => of(s) === state).length })).filter((p) => p.count);
+  const free = room - (parts.length - 1) * gap - parts.length * PART_MIN;
+  let seen = 0, used = 0;
+  return bar.children(parts.map((p) => {
+    seen += p.count;
+    const end = Math.round((free * seen) / n), width = PART_MIN + end - used;
+    used = end;
+    return div().id(`qp-part-${p.state}`).w(width).h(4).rounded(2).bg(t[p.color]);
+  }));
+}
+
 export default class QuestPill extends View {
   init(_props, _cx) {
     // Everything per quest is keyed by swarmId, so one chat's error or open list never shows in another chat.
@@ -197,16 +228,16 @@ export default class QuestPill extends View {
     // No reduced-motion flag is exposed by herdr.d.ts, so the pulse is limited to the busy state.
     const dot = div().id("qp-dot").w(7).h(7).rounded(99).flex_none().bg(t.focus ?? t.accent)
       .when(working, (d) => d.loop("opacity", { from: 0.35, to: 1, period: 1200 }));
-    const bar = h_flex().gap(3).flex_none().children(q.steps.map((s, i) =>
-      div().id(`qp-seg-${i}`).w(16).h(4).rounded(2).bg(s.status === "done" ? t.done : t.raised)));
+    const label = q.keep ? REVIEW : "Ongoing quest", count = `${q.doneCount}/${total}`, waiting = q.reviewPending && !q.keep;
+    const bar = stepBar(t, q.steps, barRoom(label, count, waiting));
     const open = Boolean(this.openBy[id]);
     const head = this.shell().id("quest-pill").on_click((_e, cx) => { this.openBy[id] = !open; cx.notify(); })
       .child(dot)
-      .child(div().flex_none().text_size(12).font_semibold().text_color(t.foreground).child(q.keep ? REVIEW : "Ongoing quest"))
+      .child(div().flex_none().text_size(12).font_semibold().text_color(t.foreground).child(label))
       .child(title)
       .child(bar)
-      .child(div().flex_none().text_size(11).text_color(t.muted).child(`${q.doneCount}/${total}`))
-      .when(q.reviewPending && !q.keep, (h) => h.child(div().id("qp-waiting").flex_none().truncate().text_size(11.5).text_color(t.muted).child("Waiting for reviewer")))
+      .child(div().flex_none().text_size(11).text_color(t.muted).child(count))
+      .when(waiting, (h) => h.child(div().id("qp-waiting").flex_none().truncate().text_size(11.5).text_color(t.muted).child(WAITING)))
       .child(svg(`mods/quest-pill/chevron-${open ? "up" : "down"}.svg`).size(12).flex_none().text_color(t.muted));
     const col = v_flex().gap(6).child(head);
     if (open) {
