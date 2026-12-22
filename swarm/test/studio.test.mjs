@@ -755,6 +755,17 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
             view.render(cx); view.renderPeople();
             assert.equal(step(300), "", "drawn: done");
           }
+          // Each try that fails waits twice as long as the one before, at most as long as the normal poll; a draw that works starts over.
+          const cutAt = (kind, f) => { globalThis.__testMakeEl = (k, x) => { if (k === kind) throw new Error("interrupted"); return make(k, x); }; try { assert.throws(f, /interrupted/); } finally { globalThis.__testMakeEl = make; } };
+          const waits = (kind, draw, hit) => [1, 2, 3, 4, 5, 6].map(() => { cutAt(kind, draw); let ms = 0; do ms += 50; while (!hit.test(step(50)) && ms < 9000); return ms; });
+          const drawPeople = () => { view.snapshot = { ...view.snapshot }; view.renderPeople(); };
+          for (const again of ["first", "after one that worked"]) {
+            assert.deepEqual(waits("image", () => view.render(cx), /panel/), [250, 500, 1000, 1800, 1800, 1800], `the house, ${again}`);
+            view.render(cx); drawPeople();
+            assert.deepEqual(waits("image", drawPeople, /people/), [250, 500, 1000, 1800, 1800, 1800], `the people, ${again}`);
+            drawPeople();
+            assert.equal(step(300), "", "drawn: done");
+          }
           // What somebody says fades in once (the board's 180 ms), on one line; with reduced motion it is simply there.
           const bubble = () => findNode(view.renderPeople(), "say-w1"), talk = (text) => { view.actors.get("w1").say = { label: "@rev", text, timer: 3 }; };
           view.reduceMotion = false;

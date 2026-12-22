@@ -44,6 +44,8 @@ const watchNoise = (p, dir) => {
 const WALK_MS = 50;
 const WALK_IDLE_MS = 250;
 const WALK_HIDDEN_MS = 1000;
+/** How long to wait before a draw that was cut off is tried again: twice as long each time, at most the normal poll. */
+const waitAfter = (cut, wait) => (cut ? Math.min(wait * 2, POLL_MS) : WALK_IDLE_MS);
 
 function hexAlpha(hex, a) {
   if (typeof hex !== "string" || !/^#[0-9a-fA-F]{3,8}$/.test(hex)) return hex;
@@ -131,6 +133,10 @@ export default class SwarmStudio extends View {
     this.people = cx?.new ? cx.new(HousePeople, { owner: this }) : null;
     this.stillKey = ""; // the house on screen (houseFacts); null while it is drawn, so also when that was cut off
     this.drawAt = 0;
+    this.drawWait = WALK_IDLE_MS;
+    this.peopleCut = false; // the same three for the people's own view
+    this.peopleAt = 0;
+    this.peopleWait = WALK_IDLE_MS;
     this.said = new Set(); // the bubbles on screen
     this.hallMemo = newHallMemo();
     this.hallSnap = null;
@@ -410,10 +416,10 @@ export default class SwarmStudio extends View {
     const ended = Boolean(this.summon) && !summoning;
     if (ended) this.summon = null;
     // Herdr stops a slow draw halfway (about 50 ms), and then the house on screen is still the old one: draw it again, moved
-    // or not, but at most four times a second, or a busy Mac gets busier.
-    const cut = this.stillKey === null;
-    if (cut) { if (now - this.drawAt >= WALK_IDLE_MS) this.paint(cx); }
-    else if (moved || lively || started || (summoning && !this.reduceMotion) || ended || (this.people && this.peopleSt !== st)) {
+    // or not, but later each time (waitAfter), or a busy Mac gets busier.
+    if (this.stillKey === null) { if (now - this.drawAt >= this.drawWait) this.paint(cx); }
+    else if (this.peopleCut ? now - this.peopleAt >= this.peopleWait
+      : moved || lively || started || (summoning && !this.reduceMotion) || ended || (this.people && this.peopleSt !== st)) {
       // The house itself changes only when somebody arrives, leaves, starts or stops: then the whole panel repaints.
       if (!this.people || this.houseFacts(st, hall, this.whoIsWhere(st, hall)).key !== this.stillKey) this.paint(cx);
       else cx.notify(this.people);
@@ -1201,7 +1207,10 @@ export default class SwarmStudio extends View {
     const layer = div().id("house-people").absolute().left(0).top(0).size_full();
     const st = this.viewState();
     this.peopleSt = null;
-    if (st.empty) { this.peopleSt = st; return layer; }
+    if (st.empty) { this.peopleSt = st; this.peopleCut = false; return layer; }
+    this.peopleWait = waitAfter(this.peopleCut, this.peopleWait);
+    this.peopleCut = true;
+    this.peopleAt = Date.now();
     const hall = this.hallState(st), L = hall.layout, who = this.whoIsWhere(st, hall);
     const picked = this.focusedMember || (this.filter !== "all" ? this.filter : null); // nobody until the person picks somebody
     const names = who.filter((w) => w.n.name === picked || !(w.pose.sleep || (w.n.status === "done" && w.card === "hearth"))).map((w) => {
@@ -1221,6 +1230,7 @@ export default class SwarmStudio extends View {
     const drawn = layer.children(peopleEls(L, { who, guests: this.hearth.guests, tags: labelRects(L, names), says, summon, clicks, reduced: this.reduceMotion }));
     this.said = new Set(says.map((x) => said(x.w, x.talk)));
     this.peopleSt = says.some((x) => x.fresh) ? null : st; // only now are they on screen
+    this.peopleCut = false;
     return drawn;
   }
 
@@ -1818,6 +1828,7 @@ export default class SwarmStudio extends View {
 
   render(cx) {
     this.syncContext(cx);
+    this.drawWait = waitAfter(this.stillKey === null, this.drawWait);
     this.stillKey = null;
     this.nextKey = "";
     this.drawAt = Date.now();
