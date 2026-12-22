@@ -96,7 +96,7 @@ test("the time of the last change always moves on, also within a millisecond or 
   } finally { Date.now = real; }
 });
 
-test("several copies of the header give one time; a change any of them saw counts; at rest and on a resize nothing is written", async () => {
+test("several copies of the header give one time; a change any of them saw counts; at rest nothing is written, for a resize once at its end", async () => {
   await answer();
   const one = last, two = new PanelHeader(), cx = { notify() {}, spawn: (f) => { void f(cx); }, timer: { every() {} } };
   await new Promise((r) => setTimeout(r, 5));
@@ -110,8 +110,15 @@ test("several copies of the header give one time; a change any of them saw count
   const now = await ask(one);
   assert.ok(now > was); assert.equal(await ask(two), now);
   const at = host.shared["panel.changed"];
-  for (const w of [310, 320]) { one.width = w; one.tick(cx); two.tick(cx); }
-  assert.equal(host.shared["panel.changed"], at);
+  one.tick(cx); two.tick(cx);
+  assert.equal(host.shared["panel.changed"], at, "at rest");
+  for (const w of [310, 320, 300]) { one.width = two.width = w; one.tick(cx); two.tick(cx); }
+  assert.equal(host.shared["panel.changed"], at, "not on every step");
+  assert.ok(await ask(one) > now, "but a resize, also there and back, is a change at once: Herdr can still draw the old size");
+  await new Promise((r) => setTimeout(r, 250));
+  one.tick(cx); two.tick(cx); one.tick(cx);
+  const end = host.shared["panel.changed"];
+  assert.ok(end > at); assert.equal(await ask(one), end); assert.equal(await ask(two), end);
 });
 
 test("rows: the Browser tabs the Quest panel's Tabs view can name, in use, earlier, or an agent's own", async () => {

@@ -121,14 +121,18 @@ export default class PanelHeader extends View {
       titled: s.ids?.includes("browser") ? [...(entry?.open ?? []).filter((id) => web.titles?.[id] && web.titles[id] !== "Browser"), ...agents.map((a) => a.tabId)].filter(isBrowser) : [],
       rows: [...Object.keys(this.owners?.tabs ?? {}), ...(this.owners?.earlier ?? []).map((e) => e.tab), ...agents.map((a) => a.tabId)].filter(isBrowser),
     };
-    const { rect, header, vw, vh, ...what } = now, key = JSON.stringify([s.space, s.session, what]); // not the sizes: a resize would write on every step
-    if (key !== this.placeKey) { this.placeKey = key; this.placeChanged = Math.max(Date.now(), this.lastChanged() + 1); }
+    const { rect, header, vw, vh, ...what } = now, size = JSON.stringify([rect, header, vw, vh]), key = JSON.stringify([s.space, s.session, what]);
+    if (key !== this.placeKey || size !== this.placeSize) {
+      this.resizing = key === this.placeKey ? Date.now() : 0;
+      this.placeKey = key; this.placeSize = size; this.placeChanged = Math.max(Date.now(), this.lastChanged() + 1);
+    }
     return now;
   }
 
-  // One time for every copy of this mod: each raises it only when what it saw itself changed (written from tick, not render).
+  // One time for every copy of this mod: each raises it only when what it saw itself changed. Written from tick, not render,
+  // and for a resize when it is over: a write redraws every mod.
   lastChanged() { return Math.max(this.placeChanged ?? 0, shared("panel.changed") ?? 0); }
-  shareChanged() { if (this.placeChanged > (shared("panel.changed") ?? 0)) setShared("panel.changed", this.placeChanged); }
+  shareChanged() { if (Date.now() - (this.resizing ?? 0) > 200 && this.placeChanged > (shared("panel.changed") ?? 0)) setShared("panel.changed", this.placeChanged); }
 
   // A request file is anyone's: it may ask for a panel, take or release, never allow or takeback (the person's own
   // buttons). Who it is (name, role, every quest it is in) is read from the quests' members.json for its terminal
