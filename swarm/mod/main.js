@@ -32,6 +32,7 @@ const POLL_MS = 1800;
 const WRAP_HIDDEN = "swarm.wrapUpHidden"; // swarm id -> what a Hide of the "Everyone is done" card saw
 // Board changes arrive through a folder watch; the poll only refreshes when nothing has for this long.
 const STALE_MS = 5000;
+const POLL_GONE_MS = 20000; // hc is given 8 s: a poll older than this is not coming back
 const WATCH_COALESCE_MS = 300;
 const WATCH_RETRY_MS = 5000;
 const WATCH_EMPTY_MS = 1000;
@@ -244,8 +245,11 @@ export default class SwarmStudio extends View {
   scheduleWalk(cx, ms) {
     if (this.closed) return;
     this.walkTask = cx.timer.after(ms, (cx) => {
+      this.scheduleWalk(cx, ms); // the next step first: a walk that is cut off must not end the chain
       let next = WALK_IDLE_MS;
       try { next = this.walk(cx); } catch (e) { log.error("walk", e); }
+      if (next === ms || this.closed) return;
+      this.walkTask.cancel();
       this.scheduleWalk(cx, next);
     });
   }
@@ -258,8 +262,8 @@ export default class SwarmStudio extends View {
       const last = st.posts[st.posts.length - 1];
       const key = `${st.swarmId}|${this.filter}|${last ? last.seq : 0}`;
       if (key !== this.feedKey) {
-        this.feedKey = key;
         if (st.posts.length) this.feedScroll.scroll_to_item(st.posts.length - 1);
+        this.feedKey = key;
       }
     } catch {}
   }
@@ -270,8 +274,8 @@ export default class SwarmStudio extends View {
    */
   hallState(st) {
     const swarmId = st.swarmId || null;
+    // Herdr stops a script after about 50 ms, with no catch and no finally: whatever says "done" is saved after the work.
     if (this.hallMemo.swarmId !== swarmId) {
-      this.hallMemo = newHallMemo(swarmId);
       this.enterHouse("main");
       this.sideMemos = new Map();
       this.savedSides = {};
@@ -283,22 +287,22 @@ export default class SwarmStudio extends View {
       this.errandQueue = [];
       this.meet = new Map();
       this.chip = null; // a chip belongs to its quest
+      this.hallMemo = newHallMemo(swarmId);
     }
     if (this.hallPending && this.hallPending.swarmId === swarmId) {
       mergeMemo(this.hallMemo, this.hallPending.data);
       this.savedSides = this.hallPending.data?.sides ?? {};
       this.sideMemos = new Map();
-      this.hallPending = null;
       this.hallRooms = null;
+      this.hallPending = null;
     }
     if (this.hallSnap !== this.snapshot || !this.hallRooms || this.hallTurn !== this.turnKey()) {
-      this.hallSnap = this.snapshot;
       const split = houses(st.hallNodes, this.snapshot?.selected?.hallView, { meeting: this.meet }), tabs = Object.keys(split.sides);
       if (this.house !== "main" && !tabs.includes(this.house)) this.enterHouse("main");
       // The orchestrator goes to the map only while a coordinator is really there to report: not closed, not waiting for you.
       this.reports = this.reports.filter((r) => !split.asking.some((a) => a.name === r.name)
         && st.hallNodes.some((n) => n.name === r.name && !n.gone && !n.trouble && n.status !== "rate_limited"));
-      this.hallTurn = this.turnKey();
+      const turn = this.turnKey();
       const side = this.house !== "main";
       let nodes = side ? split.sides[this.house] : split.main;
       // A coordinator that reports stands at the map for as long as that takes, unless it is in the main hall already.
@@ -311,6 +315,8 @@ export default class SwarmStudio extends View {
         smallJob: st.smallJob, stuck: nodes.filter((n) => n.trouble).map((n) => n.name),
         ...(side ? { side: true } : { keep: tabs.length ? "orchestrator" : "keep", reporting: Boolean(from) }) });
       this.hallRooms = { ...built, nodes, tabs, asking: split.asking, crashed: split.crashed };
+      this.hallSnap = this.snapshot;
+      this.hallTurn = turn;
     }
     this.logHallRooms(swarmId);
     // Chat folded away: the Hall shows more of the house (about 70% of the panel instead of 42%); no room moves.
@@ -318,8 +324,8 @@ export default class SwarmStudio extends View {
     const memo = this.house === "main" ? this.hallMemo : this.sideMemo(this.house);
     const key = `${this.house}|${memo.built.join(",")}|${Math.round(this.widthPt)}|${Math.round(this.heightPt || 0)}|${folded ? 1 : 0}`;
     if (key !== this.hallFitKey) {
-      this.hallFitKey = key;
       this.hallFit = fitStage(memo.built, this.widthPt, this.heightPt, { folded });
+      this.hallFitKey = key;
     }
     return { ...this.hallRooms, ...this.hallFit };
   }
@@ -360,9 +366,6 @@ export default class SwarmStudio extends View {
     if (!swarmId || checking()) return;
     const file = `${appHome()}/data/herdr-swarm/${swarmId}/hall.json`;
     if (this.hallFileFor !== swarmId) {
-      this.hallFileFor = swarmId;
-      this.hallLoaded = null;
-      this.hallSaved = null;
       readTextFile(file).then((txt) => {
         if (this.hallFileFor !== swarmId) return;
         this.hallDisk = txt ?? null; // writeTextFile only replaces what it last saw
@@ -371,6 +374,9 @@ export default class SwarmStudio extends View {
         this.hallSnap = null;
         this.paint(cx);
       }).catch(() => { if (this.hallFileFor === swarmId) this.hallLoaded = swarmId; });
+      this.hallLoaded = null;
+      this.hallSaved = null;
+      this.hallFileFor = swarmId;
       return;
     }
     if (this.hallLoaded !== swarmId || this.hallMemo.swarmId !== swarmId || !this.hallMemo.built.length) return;
@@ -378,11 +384,11 @@ export default class SwarmStudio extends View {
     for (const [id, memo] of this.sideMemos) if (memo.built.length) sides[id] = memoToJson(memo);
     const json = JSON.stringify({ ...memoToJson(this.hallMemo), ...(Object.keys(sides).length ? { sides } : {}) });
     if (json === this.hallSaved) return;
-    this.hallSaved = json;
     writeTextFile(file, json, this.hallDisk).then(() => { this.hallDisk = json; }).catch(() => {
       this.hallSaved = null;
       readTextFile(file).then((t) => { this.hallDisk = t ?? null; }).catch(() => {});
     });
+    this.hallSaved = json;
   }
 
   /** Where a plan's markdown file is, or null. */
@@ -418,10 +424,10 @@ export default class SwarmStudio extends View {
     const sel = this.snapshot?.selected, seen = `${path}|${text ?? sel?.plan?.council?.planSha}`;
     if (sel?.swarmId === this.planFor && seen === this.planSeen) return;
     this.planNote = sel?.swarmId === this.planFor && Boolean(sel) && !sel.readOnly && gateOf(sel.plan).awaiting;
+    this.planText = text;
+    this.planPath = path;
     this.planFor = sel?.swarmId;
     this.planSeen = seen;
-    this.planPath = path;
-    this.planText = text;
     if (this.planNote) {
       this.planUpdatedAt = Date.now();
       cx.timer.after(APPROVE_REST, (cx) => cx.notify());
@@ -432,7 +438,7 @@ export default class SwarmStudio extends View {
   /** Reads the quest's designs.json for the Plan tab picker; from the poll, repaints only on a change. */
   syncDesigns(swarmId, cx) {
     if (!swarmId) return;
-    if (this.designsFor !== swarmId) { this.designsFor = swarmId; this.designs = []; this.designSel = null; this.docMenuOpen = false; }
+    if (this.designsFor !== swarmId) { this.designs = []; this.designSel = null; this.docMenuOpen = false; this.designsFor = swarmId; }
     readTextFile(`${appHome()}/data/herdr-swarm/${swarmId}/designs.json`).then((txt) => {
       if (this.designsFor !== swarmId) return;
       let list = [];
@@ -513,8 +519,7 @@ export default class SwarmStudio extends View {
     const top = posts.reduce((m, x) => Math.max(m, x.seq || 0), 0);
     // What was said before the panel first read the board is not said again; a planning under way still gathers.
     const first = this.seenFor !== sel.swarmId;
-    if (first) { this.seenFor = sel.swarmId; this.seenSeq = top; this.errandQueue = []; }
-    const now = Date.now();
+    const now = Date.now(), errands = [], reports = []; // kept after the reading: a cut one is read again
     for (const post of posts) {
       if (!first && (post.seq || 0) <= this.seenSeq) continue;
       if (post.from === "user" || post.as_person || post.kind === "brief") continue;
@@ -525,21 +530,25 @@ export default class SwarmStudio extends View {
       if (peers.length) {
         const together = [post.from, ...peers];
         for (const name of together) this.meet.set(name, { at: post.ts || now, peers: new Set([...(this.meet.get(name)?.peers ?? []), ...together.filter((o) => o !== name)]) });
-        if (!first && this.house === "main") this.errandQueue.push({ from: post.from, to: to.filter((t) => t !== post.from), text: String(post.text || ""), at: now, meet: true });
+        if (!first && this.house === "main") errands.push({ from: post.from, to: to.filter((t) => t !== post.from), text: String(post.text || ""), at: now, meet: true });
         continue;
       }
       if (first) continue;
       // A side quest's coordinator reports to the orchestrator: it comes to the map (runReport).
       if (this.house === "main" && to.includes("coordinator") && this.leadsSideQuest(post.from)) {
-        this.reports.push({ name: post.from, text: String(post.text || ""), at: now, said: false });
+        reports.push({ name: post.from, text: String(post.text || ""), at: now, said: false });
         continue;
       }
       const names = to.filter((t) => t !== post.from && this.actors.has(t));
       if (to.includes("all") || names.length) {
-        this.errandQueue.push({ from: post.from, to: to.includes("all") ? "all" : names, text: String(post.text || ""), at: now });
+        errands.push({ from: post.from, to: to.includes("all") ? "all" : names, text: String(post.text || ""), at: now });
       }
     }
-    this.seenSeq = Math.max(this.seenSeq, top);
+    if (first) this.errandQueue = [];
+    this.errandQueue.push(...errands);
+    this.reports.push(...reports);
+    this.seenSeq = first ? top : Math.max(this.seenSeq, top);
+    this.seenFor = sel.swarmId;
   }
 
   /** Starts the queued errands whose sender is free; returns true when one started (its bubble or walk needs a repaint). */
@@ -605,13 +614,14 @@ export default class SwarmStudio extends View {
   tick(cx) {
     const want = shared("swarm.focus");
     if (want?.swarmId && want.at !== this._lastFocusAt) {
-      this._lastFocusAt = want.at;
       // The note is shared by every panel: only the panel beside the chat that wrote it obeys.
       const mine = String(this.context().terminal || "").split(",");
-      if (!want.terminal || !mine.includes(want.terminal)) { this.refresh(cx); return; }
-      this.pinSwarm(want.swarmId);
-      this.filter = "all";
-      this.focusedMember = null;
+      if (want.terminal && mine.includes(want.terminal)) {
+        this.pinSwarm(want.swarmId);
+        this.filter = "all";
+        this.focusedMember = null;
+      }
+      this._lastFocusAt = want.at;
       this.refresh(cx);
       return;
     }
@@ -636,13 +646,16 @@ export default class SwarmStudio extends View {
     if (!swarmId || checking() || this.watchLive) return;
     const gen = this.watchGen;
     const dir = `${appHome()}/data/herdr-swarm/${swarmId}`;
-    this.watchLive = true;
     cx.spawn(async (cx) => {
       try {
         while (this.watchGen === gen) {
           const w = watchFolder(dir);
           this.watch = w;
-          if (this.kickOnArm) { this.kickOnArm = false; this.kick(cx); }
+          // watchLive is up only while the loop waits: a cut anywhere else ends the loop without its finally, and the tick
+          // starts it again.
+          this.watchLive = false;
+          if (this.kickOnArm) { this.kick(cx); this.kickOnArm = false; }
+          this.watchLive = true;
           let paths;
           try { paths = await w; } catch (e) {
             if (this.watchGen !== gen) return;
@@ -652,6 +665,7 @@ export default class SwarmStudio extends View {
             return;
           }
           if (this.watchGen !== gen) return;
+          this.watchLive = false;
           if (!paths || !paths.length) { // not our cancel: back off a moment before re-arming
             this.watch = null;
             this.watchRetryAt = Date.now() + WATCH_EMPTY_MS;
@@ -665,6 +679,7 @@ export default class SwarmStudio extends View {
         if (this.watchGen === gen) this.watchLive = false;
       }
     });
+    this.watchLive = true;
   }
 
   stopWatch() {
@@ -678,7 +693,7 @@ export default class SwarmStudio extends View {
 
   /** At most one refresh per WATCH_COALESCE_MS; a change during a poll or inside the window is picked up after it. */
   kick(cx) {
-    if (this.polling || Date.now() - (this.lastRefreshAt || 0) < WATCH_COALESCE_MS) { this.dirty = true; return; }
+    if (this.pollBusy() || Date.now() - (this.lastRefreshAt || 0) < WATCH_COALESCE_MS) { this.dirty = true; return; }
     this.dirty = false;
     this.refresh(cx);
   }
@@ -723,19 +738,24 @@ export default class SwarmStudio extends View {
     this.pinned = { id, key: `${c.terminal || ""}|${c.cwd || ""}` };
   }
 
+  /** A poll is under way. One that was cut off never says so, so none counts for longer than hc could take. */
+  pollBusy() {
+    return this.polling && Date.now() - (this.lastRefreshAt || 0) < POLL_GONE_MS;
+  }
+
   refresh(cx) {
-    if (this.polling || checking()) return;
+    if (this.pollBusy() || checking()) return;
     const c = this.context();
     const key = `${c.terminal || ""}|${c.cwd || ""}`;
     const prevKey = this.ctxKey;
     if (key !== this.ctxKey) {
       if (prevKey) log("context", { from: prevKey, to: key });
-      this.ctxKey = key;
       this.selectedSwarmId = this.pinned?.key === key ? this.pinned.id : this.knownSwarmFor(c.terminal);
       this.filter = "all";
       this.focusedMember = null;
       this.confirmKill = null;
       this.feedKey = "";
+      this.ctxKey = key;
     }
     this.polling = true;
     this.lastRefreshAt = Date.now();
@@ -757,7 +777,7 @@ export default class SwarmStudio extends View {
 
   /** Render noticed another chat: one refresh per change (ctxKey and polling are set before the spawn). */
   syncContext(cx) {
-    if (this.polling || checking()) return;
+    if (this.pollBusy() || checking()) return;
     const c = this.context();
     if (`${c.terminal || ""}|${c.cwd || ""}` === this.ctxKey) return;
     try { this.refresh(cx); } catch (e) { log.error("context-refresh", e); }
@@ -776,9 +796,9 @@ export default class SwarmStudio extends View {
       // Another panel copy owns this key's live entry (different quest): leave it, or the two would flip it every poll.
       if (summary && cur && cur.swarmId !== summary.swarmId && live.has(cur.swarmId) && this.wrote[key] !== cur.swarmId) return;
       const next = nextQuestMap(base, key, summary, live);
+      if (next) setShared("swarm.quest", next);
       this.questPublished = true;
       if (summary) this.wrote[key] = summary.swarmId; else delete this.wrote[key];
-      if (next) setShared("swarm.quest", next);
     } catch (e) { log.error("publish-quest", e); }
   }
 
@@ -813,6 +833,9 @@ export default class SwarmStudio extends View {
     cx.spawn(async (cx) => {
       try {
         const res = await exec(this.swarmBin(), args, { timeout: 8000 });
+        // Down before the work on the answer: a cut there runs no finally.
+        this.polling = false;
+        this.lastRefreshAt = Date.now();
         if (res.code === 0 && res.stdout) {
           const parsed = JSON.parse(res.stdout);
           this.keepLive(parsed);
@@ -861,6 +884,7 @@ export default class SwarmStudio extends View {
     cx.spawn(async (cx) => {
       try {
         const res = await exec(this.swarmBin(), args, { timeout: 65000 });
+        this.busyAction = null; // before the work on the answer, as for the poll
         let parsed = null;
         try { parsed = JSON.parse(res.stdout); } catch {}
         if (res.code !== 0 || parsed?.ok === false) {
@@ -965,13 +989,13 @@ export default class SwarmStudio extends View {
   /** Remembered per quest: read once, written when the fold changes (outside render). */
   loadChatBoxes(cx) {
     if (this.chatBoxesLoaded) return;
-    this.chatBoxesLoaded = true;
     const file = `${appHome()}/data/herdr-swarm/chat-ui.json`;
     readTextFile(file).then((txt) => {
       this.chatDisk = txt ?? null;
       try { if (txt) this.chatBoxes = { ...JSON.parse(txt), ...this.chatBoxes }; } catch {}
       cx.notify();
     }).catch(() => {});
+    this.chatBoxesLoaded = true;
   }
 
   saveChatBoxes() {
@@ -1116,9 +1140,9 @@ export default class SwarmStudio extends View {
   viewState() {
     const key = `${this.replayMode}|${this.filter}|${this.focusedMember}`;
     if (this.stSnap !== this.snapshot || this.stKey !== key) {
+      this.st = buildStudioViewState(this.snapshot, this.uiOpts());
       this.stSnap = this.snapshot;
       this.stKey = key;
-      this.st = buildStudioViewState(this.snapshot, this.uiOpts());
     }
     return this.st;
   }

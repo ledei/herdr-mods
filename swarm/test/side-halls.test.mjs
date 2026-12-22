@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { spawnSync } from "node:child_process";
+import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 import { HALL } from "../mod/hall-data.js";
 import { findPath, isWalkable, slotOf, roomData, assignRooms, newHallMemo, mergeMemo, fitStage } from "../mod/hall.js";
@@ -543,7 +544,7 @@ const MOCKS = {
     export const focused = () => ({ terminal: "t1" }); export const agents = () => []; export const nextCommand = () => new Promise(no);
     export const notify = (n) => { globalThis.__toasts.push(n); }; export const openOverlay = no; export const run = no; export const readTextFile = async () => null; export const writeTextFile = async (f, t) => { (globalThis.__wrote ||= []).push([f, t]); };
     export const shared = (k) => globalThis.__shared[k] ?? null; export const setShared = (k, v) => { globalThis.__shared[k] = v; return null; };
-    export const spaces = () => []; export const terminals = () => []; export const theme = () => ({}); export const watchFolder = () => new Promise(no);`,
+    export const spaces = () => []; export const terminals = () => []; export const theme = () => ({}); export const watchFolder = () => globalThis.__watch?.() ?? new Promise(no);`,
 };
 const OK = { code: 0, stdout: '{"ok":true,"data":{}}', stderr: "" };
 const answer = (data) => ({ code: data.ok === false ? 1 : 0, stdout: JSON.stringify(data), stderr: "" });
@@ -1308,4 +1309,221 @@ test("panel: a result older than the posts the panel gets is weighed against the
   // Anybody else's is only in earlierDone, which has no number: all of it is older than the window.
   assert.deepEqual((await after({ briefSeq: 150 }, posts, { earlierDone: [result("done")] })).bare, lost, "briefed inside the window");
   assert.deepEqual((await after({}, posts, { earlierDone: [result("done")] })).bare[0], "-", "both older: not known, so as before");
+});
+
+// Herdr stops a script after about 50 ms, and neither a catch nor a finally runs (probed with herdr-app check). A node
+// vm timeout cuts the same way. `cut` makes obj[name] the place where the time runs out, once, while run() runs.
+function cut(obj, name, run) {
+  const own = Object.getOwnPropertyDescriptor(obj, name), real = obj[name];
+  let hit = false;
+  const restore = () => { if (own) Object.defineProperty(obj, name, own); else delete obj[name]; };
+  const spin = () => { hit = true; restore(); for (;;); };
+  if (typeof real === "function") obj[name] = spin;
+  else Object.defineProperty(obj, name, { configurable: true, get: () => real, set: spin }); // a field: cut as it is written
+  try { vm.runInNewContext("run()", { run }, { timeout: 50 }); }
+  catch (e) { if (e.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw e; }
+  finally { if (!hit) restore(); }
+  assert.ok(hit, `nothing reached ${name}`);
+}
+/** A panel width that runs out of time where fitStage lays the house out. */
+function cutFit(view, run) {
+  const width = view.widthPt;
+  let hit = false;
+  view.widthPt = { valueOf() { if (!hit && new Error().stack.includes("layoutHall")) { hit = true; for (;;); } return width; } };
+  try { vm.runInNewContext("run()", { run }, { timeout: 50 }); }
+  catch (e) { if (e.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw e; }
+  finally { view.widthPt = width; }
+  assert.ok(hit, "fitStage was not reached");
+}
+const solo = () => ({ scout: member("scout", "researcher") });
+const house = (tree) => rooms(tree).sort();
+
+test("a cut layout is done again: the first one, and the one for agents who join", async () => {
+  await panel(async (open) => {
+    const whole = open();
+    whole.show(snap(null, { members: solo() }));
+    const before = house(whole.step(3));
+    whole.show(snap(null));
+    const after = house(whole.step(3));
+    assert.ok(after.length > before.length, "the joiners get rooms");
+
+    const first = open();
+    first.view.snapshot = snap(null, { members: solo() });
+    cutFit(first.view, () => first.view.render(first.cx));
+    assert.deepEqual(house(first.step(3)), before, "the first layout");
+
+    const joined = open();
+    joined.show(snap(null, { members: solo() }));
+    joined.step(3);
+    joined.view.snapshot = snap(null);
+    cutFit(joined.view, () => joined.view.render(joined.cx));
+    assert.deepEqual(house(joined.step(3)), after, "the layout for the joiners");
+  });
+});
+
+test("rooms half assigned at a cut are assigned again", async () => {
+  await panel(async (open) => {
+    const whole = open();
+    whole.show(snap(null, { members: solo() }));
+    whole.step(3);
+    whole.show(snap(null));
+    const after = house(whole.step(3));
+
+    const p = open();
+    p.show(snap(null, { members: solo() }));
+    p.step(3);
+    p.view.snapshot = snap(null);
+    let seats = 0;
+    const set = p.view.hallMemo.seats.set;
+    p.view.hallMemo.seats.set = function (...a) { if (++seats === 3) for (;;); return set.apply(this, a); };
+    try { vm.runInNewContext("run()", { run: () => p.view.render(p.cx) }, { timeout: 50 }); }
+    catch (e) { if (e.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw e; }
+    assert.ok(seats >= 3, "the cut was inside assignRooms");
+    assert.deepEqual(house(p.step(3)), after);
+  });
+});
+
+test("what is saved for a new quest, a new view or a first read is saved after the work", async () => {
+  await panel(async (open) => {
+    const p = open();
+    p.show(snap(null));
+    p.step(3);
+    p.view.chip = "t1";
+    const next = snap(null);
+    next.selected.swarmId = "q2";
+    p.view.snapshot = next;
+    cut(p.view.actors, "clear", () => p.view.render(p.cx));
+    p.view.render(p.cx);
+    assert.equal(p.view.chip, null, "the other quest's chip is dropped");
+
+    p.view.snapshot = snap(null);
+    cut(p.view, "uiOpts", () => p.view.viewState());
+    assert.equal(p.view.viewState().swarmId, "q1", "the view follows the snapshot");
+
+    const q = open();
+    const talk = [{ seq: 1, from: "trust", to: ["tools"], kind: "message", text: "same files?", ts: Date.now() }];
+    q.view.snapshot = snap(HALL_VIEW(), { posts: talk });
+    cut(q.view, "leadsSideQuest", () => q.view.queueErrands());
+    q.view.queueErrands();
+    assert.deepEqual([...q.view.meet.keys()].sort(), ["tools", "trust"], "the planning under way still gathers");
+  });
+});
+
+test("a walk step that is cut off still has a next one", async () => {
+  await panel(async (open) => {
+    const p = open(), armed = [];
+    p.cx.timer = { every: () => ({ cancel() {} }), after: (ms, fn) => { const t = { ms, fn, live: true, cancel() { t.live = false; } }; armed.push(t); return t; } };
+    p.view.scheduleWalk(p.cx, 50);
+    cut(p.view, "walk", () => armed[0].fn(p.cx));
+    assert.equal(armed.slice(1).filter((t) => t.live).length, 1, "one next step");
+
+    armed.length = 0;
+    p.view.walk = () => 50;
+    p.view.scheduleWalk(p.cx, 250);
+    armed[0].fn(p.cx);
+    assert.deepEqual(armed.slice(1).filter((t) => t.live).map((t) => t.ms), [50], "one next step, at the pace the walk asks for");
+    delete p.view.walk;
+  });
+});
+
+test("a poll or a button whose task was cut off does not stay busy", async () => {
+  await panel(async (open) => {
+    await clock(async (later) => {
+      // The task is gone without its finally: here its answer never comes.
+      const p = open(), jobs = [], cx = { ...p.cx, spawn: (f) => jobs.push(f) };
+      globalThis.__answer = new Promise(() => {});
+      p.view.polling = false; // init's own poll is not run here
+      p.view.refresh(cx);
+      void jobs.shift()(cx);
+      later(5);
+      p.view.refresh(cx);
+      assert.equal(jobs.length, 0, "one poll at a time");
+      later(30);
+      p.view.tick(cx);
+      assert.equal(jobs.length, 1, "it polls again");
+      p.view.dirty = false;
+      p.view.lastRefreshAt -= 1000;
+      p.view.polling = true;
+      p.view.lastRefreshAt -= 30000;
+      p.view.kick(cx);
+      assert.equal(jobs.length, 2, "a board change refreshes too");
+    });
+
+    // And the flag is down before the work on the answer starts, so a cut there leaves nothing up.
+    const p = open(), jobs = [], cx = { ...p.cx, spawn: (f) => jobs.push(f) };
+    globalThis.__answer = answer(snap(null));
+    let during;
+    p.view.keepLive = () => { during = p.view.polling; };
+    p.view.polling = false;
+    p.view.refresh(cx);
+    await jobs.shift()(cx);
+    assert.equal(during, false, "polling");
+    jobs.length = 0; // the board watch the poll started waits for ever
+    p.view.runSwarmArgs(["archive-finished"], "Clear", cx, () => { during = p.view.busyAction; });
+    await jobs.shift()(cx);
+    assert.equal(during, null, "busyAction");
+  });
+});
+
+test("a board watch cut off while it works is started again", async () => {
+  await panel(async (open) => {
+    let change;
+    globalThis.__watch = () => new Promise((resolve) => { change = resolve; });
+    try {
+      const p = open(), jobs = [], cx = { ...p.cx, spawn: (f) => jobs.push(f) };
+      p.view.watchSwarm("q1", cx);
+      void jobs.shift()(cx);
+      assert.equal(p.view.watchLive, true, "waiting");
+      let during;
+      p.view.kick = () => { during = p.view.watchLive; };
+      change(["/h/data/herdr-swarm/q1/board.jsonl"]);
+      await new Promise((r) => setImmediate(r));
+      assert.equal(during, false, "a cut here leaves a watch the tick starts again");
+      assert.equal(p.view.watchLive, true, "waiting again");
+    } finally { delete globalThis.__watch; }
+  });
+});
+
+test("keys and marks of the poll are saved after what they stand for", async () => {
+  await panel(async (open) => {
+    const p = open(), jobs = [], cx = { ...p.cx, spawn: (f) => jobs.push(f) };
+    p.view.snapshot = snap(null);
+
+    cut(p.view, "planText", () => p.view.showPlan("/p/plan.md", "the plan", cx));
+    p.view.showPlan("/p/plan.md", "the plan", cx);
+    assert.equal(p.view.planText, "the plan", "plan text");
+
+    cut(p.view, "designSel", () => p.view.syncDesigns("q1", cx));
+    p.view.designs = ["another quest's"];
+    p.view.syncDesigns("q1", cx);
+    assert.deepEqual(p.view.designs, [], "designs");
+
+    cut(p.view, "hallSaved", () => p.view.syncHallFile("q1", cx));
+    p.view.syncHallFile("q1", cx);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(p.view.hallLoaded, "q1", "the saved hall is read");
+
+    cut(p.view, "questPublished", () => p.view.publishQuest("t1|/x", p.view.snapshot.selected, ["q1"]));
+    assert.equal(globalThis.__shared["swarm.quest"]?.["t1|/x"]?.swarmId, "q1", "published before it is marked published");
+
+    p.view.feedKey = "";
+    let scrolled = 0;
+    p.view.feedScroll = { scroll_to_item() { scrolled++; } };
+    p.view.snapshot = snap(null, { posts: [{ seq: 4, from: "t1", to: ["all"], kind: "message", text: "hi", ts: 1 }] });
+    cut(p.view.feedScroll, "scroll_to_item", () => p.view.followFeed());
+    p.view.followFeed();
+    assert.equal(scrolled, 1, "the feed scrolls");
+
+    globalThis.__shared["swarm.focus"] = { swarmId: "q7", terminal: "t1", at: 1 };
+    p.view.context = () => ({ terminal: "t1", cwd: "/x" });
+    cut(p.view, "pinSwarm", () => p.view.tick(cx));
+    p.view.tick(cx);
+    assert.equal(p.view.selectedSwarmId, "q7", "the quest asked for is shown");
+
+    p.view.polling = false;
+    p.view.pinned = { id: "q9", key: "t2|/y" };
+    p.view.context = () => ({ terminal: "t2", cwd: "/y" });
+    cut(p.view, "knownSwarmFor", () => { p.view.pinned = null; p.view.refresh(cx); });
+    assert.notEqual(p.view.ctxKey, "t2|/y", "the chat switch is not marked done");
+  });
 });

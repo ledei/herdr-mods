@@ -79,6 +79,7 @@ export default class QuestPill extends View {
     cx.spawn(async (cx) => {
       try {
         const res = await exec(`${appHome()}/bin/herdr-swarm`, ["call", "swarm_kill", JSON.stringify({ swarm_id: id, name: "all" })], { timeout: 30000 });
+        this.busyBy[id] = false; // before the work on the answer: a task Herdr cuts off runs no finally
         let parsed = null;
         try { parsed = JSON.parse(res.stdout); } catch {}
         const data = parsed?.data ?? parsed;
@@ -87,8 +88,6 @@ export default class QuestPill extends View {
           const record = data.record;
           if (record?.dir) notify({ title: "Quest completed", level: "success", body: `Records saved in ${record.dir}${record.note ? ` (${record.note})` : ""}` });
           if (!this.closed) {
-            this.done = { key, title: q.title };
-            this.hiddenSwarm = id;
             this.hideTask?.cancel();
             this.hideTask = cx.timer.after(COMPLETED_MS, (cx) => {
               this.hideTask = null;
@@ -96,6 +95,9 @@ export default class QuestPill extends View {
               this.hiddenSwarm = null;
               cx.notify();
             });
+            // Set after the timer that takes it down again, so it cannot stay for ever.
+            this.done = { key, title: q.title };
+            this.hiddenSwarm = id;
           }
         } else if (res.code !== 0 || parsed?.ok === false) {
           this.errorBy[id] = errorLine(res);
@@ -129,6 +131,7 @@ export default class QuestPill extends View {
     cx.spawn(async (cx) => {
       try {
         const res = await exec(`${appHome()}/bin/herdr-swarm`, ["approve", id, ...(q.planSha ? ["--sha", q.planSha] : [])], { timeout: 30000 });
+        this.busyBy[id] = false;
         let parsed = null;
         try { parsed = JSON.parse(res.stdout); } catch {}
         if (res.code !== 0 || parsed?.ok === false) this.errorBy[id] = errorLine(res);

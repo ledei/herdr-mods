@@ -440,3 +440,27 @@ test('a plan of only testers is work to accept, not a question', () => {
     members: { map: { status: 'killed', workspace: 'reviewer', role: 'verifier' } }, posts: [{ from: 'map', kind: 'done', text: 'VERIFIED.' }] };
   assert.equal(questSummary(selected, assignBays(selected).workers, ['t1']).complete, true);
 });
+
+// Herdr cuts a slow script off with no catch and no finally, so nothing may wait for one to be undone.
+test("a task cut off after the answer leaves no button busy and no \"Quest completed\" that never ends", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    let atArm, busyAtArm;
+    const after = cx.timer.after;
+    cx.timer.after = (ms, fn) => { atArm = view.done; busyAtArm = view.busyBy.q1; return after(ms, fn); };
+    globalThis.__reply = { code: 0, stdout: JSON.stringify({ ok: true, data: { removed: true } }), stderr: "" };
+    view.complete(quest(["done"]), cx);
+    await flush();
+    assert.equal(atArm, null, "the timer that ends the state is armed before the state is set");
+    assert.equal(busyAtArm, false, "busy is down before the work on the answer");
+    assert.equal(view.done?.title, "Auth refactor");
+
+    let during;
+    const errors = view.errorBy;
+    view.errorBy = new Proxy(errors, { set(o, k, v) { during = view.busyBy[k]; o[k] = v; return true; } });
+    globalThis.__reply = { code: 1, stdout: "", stderr: "no" };
+    view.approve({ ...quest(["done"]), swarmId: "q2", awaitingApproval: true, canApprove: true }, cx);
+    await flush();
+    assert.equal(during, false, "approve too");
+  } finally { hooks.deregister(); }
+});
