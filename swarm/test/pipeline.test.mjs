@@ -7,7 +7,7 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from '../bin/herdr-swarm.mjs';
-import { readMembers, readPlan, readPosts, updatePlan } from '../lib/store.mjs';
+import { readMembers, readPlan, readPosts, updateMembers, updatePlan } from '../lib/store.mjs';
 
 const step = (n, name, owner, owns, after) => `### Step ${n}: ${name}\n- owner: ${owner}\n- owns: ${owns}\n- done: tests pass\n${after ? `- after: ${after}\n` : ''}\n`;
 const DONE = '## Done when\n- `npm test` ends with 0 failures\n\n';
@@ -33,6 +33,7 @@ function setup({ git = false, chat = {} } = {}) {
     if (file === 'which') return ok(`/bin/${args[0]}\n`);
     if (file === 'memory_pressure') return ok('System-wide memory free percentage: 65%\n');
     if (file === 'git') {
+      if (s.gitDown?.(args.slice(2))) return { code: 124, stdout: '', stderr: '' }; // the time limit
       if (!git) return { code: 128, stdout: '', stderr: 'not a git repository' };
       try { return ok(execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })); } catch (e) {
         if (opts.allowFail) return { code: e.status, stdout: String(e.stdout), stderr: String(e.stderr) };
@@ -921,6 +922,58 @@ test('results: when only the whole was tested again, the report says at which co
   assert.doesNotMatch(line, new RegExp(`VERIFIED at ${c2}`));
 });
 
+test('results: git that does not answer is no folder without git, and no proof that nothing changed', async () => {
+  const { s, c, commit, report } = await verified();
+  const down = async (what, ask, says) => {
+    s.gitDown = what;
+    await assert.rejects(ask(), says);
+    s.gitDown = null;
+  };
+  await down(() => true, () => s.post('check', 'VERIFIED step 1'), /does not name the commit/);
+  await down(() => true, () => s.post('check', `VERIFIED ${c} step 1`), /git did not answer.*again/);
+  await down(() => true, () => report(), /[Gg]it did not answer.*again/);
+  const is = (...words) => (args) => words.every((w) => args.includes(w));
+  await down(is('status'), () => report(), /git did not say.*uncommitted/);
+  await down(is('for-each-ref'), () => report(), /git did not say.*newer/);
+  commit({ 'README.md': '2' });
+  await down((args) => args[0] === 'diff' && args.at(-1) === '--', () => report(), /README|git cannot|git did not/);
+  assert.ok(!s.posts().some((p) => p.kind === 'report'));
+  const none = await setup().approve();
+  await none.check();
+  none.gitDown = () => true;
+  await assert.rejects(none.post('check', 'VERIFIED step 1'), /commit/, 'also when no worktree or commit was ever seen');
+});
+
+test('results: a file no step owns belongs to its repository: a VERIFIED of the whole in another one says nothing about it', async () => {
+  const s = setup({ git: true });
+  const { commit } = repo(s);
+  const c = commit({ 'src/core/a.js': '1' });
+  const other = path.join(s.tmp, 'other');
+  fs.mkdirSync(other);
+  const inOther = (...args) => execFileSync('git', ['-C', other, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' }).trim();
+  const commitThere = (text) => { fs.writeFileSync(path.join(other, 'README.md'), text); inOther('add', '-A'); inOther('commit', '-qm', text); return inOther('rev-parse', 'HEAD'); };
+  inOther('init', '-qb', 'main');
+  const there = commitThere('1');
+  s.write(ONE);
+  await s.approve();
+  await s.check();
+  updateMembers(s.appHome, s.id, (m) => { m.members.check.repoRoot = other; });
+  const report = () => s.call('swarm_report', { text: 'x' });
+  await s.post('check', `VERIFIED ${c} step 1`);
+  const c2 = commit({ 'README.md': '2' });
+  await s.post('check', `VERIFIED ${there} whole quest`);
+  await assert.rejects(report(), /README\.md.*no step owns/);
+  await s.post('check', `VERIFIED ${c2} whole quest`);
+  const there2 = commitThere('2');
+  await s.post('check', `VERIFIED ${there2} whole quest`);
+  await report();
+
+  commit({ 'src/core/a.js': '2' });
+  await s.srv.personPost(s.id, 'go on');
+  await s.post('check', `VERIFIED ${there2} whole quest`);
+  await assert.rejects(report(), /step 1 \(core\).*older code.*src\/core\/a\.js/, 'nor about a step');
+});
+
 /** A quest of one step in a real repository, verified at its first commit. */
 async function verified() {
   const s = setup({ git: true });
@@ -977,7 +1030,7 @@ test('results: newer work on another branch is named, and the report asks which 
   git('checkout', '-q', 'main');
   await assert.rejects(report(), (e) => /branch feat has newer changes.*Pass it as commit/s.test(e.message) && !/notes/.test(e.message));
   await assert.rejects(report({ commit: 'feat' }), /older code/);
-  await report({ commit: c });
+  assert.match(await report({ commit: c }), /^## Needs you\n[^#]*Not in the final commit: newer changes in this quest's files on branch feat/);
   await s.post('check', `VERIFIED ${newer} step 1`);
   await report({ commit: 'feat' });
 });

@@ -49,7 +49,7 @@ import {
 import { EFFORTS, isChecker, startAs } from '../lib/agents.mjs';
 import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecision } from '../lib/decisions.mjs';
 import { clock, quotaOf, readUsage, usedUp } from '../lib/quota.mjs';
-import { VERDICT_RULE, changedFiles, commitsToOrder, notInHead, ownedByNobody, parseVerdict, reportResults, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
+import { VERDICT_RULE, changedFiles, commitsToOrder, notInFinal, ownedByNobody, parseVerdict, reportResults, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
 import { RULES, checkSmallJob, frozenAtApproval, keepFinishLine, newRules, pipelineFailures, stepsToProve } from '../lib/pipeline.mjs';
 import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
 
@@ -81,7 +81,7 @@ function defaultExec(file, args, opts = {}) {
       },
       (err, stdout, stderr) => {
         const res = {
-          code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
+          code: err ? (typeof err.code === 'number' ? err.code : err.killed ? 124 : 1) : 0, // 124: the time limit, as "timeout" does
           stdout: String(stdout ?? ''),
           stderr: String(stderr ?? ''),
         };
@@ -1445,7 +1445,9 @@ export function createServer({
     const member = person ? null : membersData.members?.[from];
     const said = newRules(plan) && member ? parseVerdict(args.text) : null;
     const tested = said?.commit ?? null;
-    const commit = said ? await findCommit(plan, membersData.members, tested ?? 'HEAD') : null; // asks git, so before the lock
+    const found = said ? await findCommit(plan, membersData.members, tested ?? 'HEAD') : null; // asks git, so before the lock
+    const git = said && hasGit(plan, membersData.members, found.git);
+    const commit = said && { ...found, git, silent: git && !found.git };
     const seat = member && newRules(plan) && env.HC_TERMINAL_ID ? seatIn(swarmId, env.HC_TERMINAL_ID) : from; // asks ps
     const entry = withSwarmLock(appHome, swarmId, () => {
       const { plan } = loadGatePlan(swarmId);
@@ -1830,17 +1832,24 @@ export function createServer({
 
   const gitIn = (dir) => (args) => exec('git', ['-C', dir, ...args], { timeout: 20000, allowFail: true });
 
-  /** A commit named by an agent, looked up in the quest's repositories: { git: false } without one, else { git, sha, repo }; sha is null when no repository has it. */
+  // A quest that has a commit or a worktree has git, also when git does not answer now: then its proofs still need a commit.
+  const hasGit = (plan, members, git) => git !== false || Boolean(plan.start) || Object.values(members ?? {}).some((m) => m?.repoRoot);
+
+  /** A commit named by an agent, looked up in the quest's repositories: { git: false } without one, { git: null } when git did not answer, else { git, sha, repo }; sha is null when no repository has it. */
   async function findCommit(plan, members, ref) {
     const dirs = [...new Set([plan.cwd || process.cwd(), ...Object.values(members ?? {}).map((m) => m.repoRoot)])].filter(Boolean);
     let git = false;
     for (const dir of dirs) {
       const top = await gitIn(dir)(['rev-parse', '--show-toplevel']);
-      if (top.code !== 0) continue;
+      if (top.code !== 0) {
+        if (top.code !== 128) git ||= null; // 128 is git's own "not a repository"
+        continue;
+      }
       git = true;
       const hit = await gitIn(dir)(['rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`]);
       if (hit.code === 0) return { git, sha: hit.stdout.trim(), repo: top.stdout.trim() };
     }
+    if (git === null && (await exec('which', ['git'], { timeout: 3000, allowFail: true })).code !== 0) git = false;
     return { git, sha: null, repo: null };
   }
 
@@ -1848,6 +1857,7 @@ export function createServer({
   async function codeSince(plan, final) {
     const { members } = readMembers(appHome, plan.id);
     const end = await findCommit(plan, members, final || 'HEAD');
+    if (end.git === null) throw new Error('Not reported yet: git did not answer, so nobody can say whether the tested code is the final code. Report again in a moment.');
     if (final !== null && !end.sha) throw new Error(`commit "${final}" is not a commit in this quest's repository. Leave it out to use the one that is checked out in ${plan.cwd}.`);
     const real = (dir) => { try { return fs.realpathSync(dir); } catch { return dir; } };
     const ends = new Map([[end.repo, end.sha]]);
@@ -1864,15 +1874,16 @@ export function createServer({
       // Apart, so an added path cannot switch off the whole-repository comparison of the approved ones.
       const files = [await since(step.owns), step.addedOwns?.length ? await since(step.addedOwns) : []];
       changed.set(`${post.seq}/${step.id}`, files.includes(null) ? null : [...new Set(files.flat())]);
-      if (!loose.has(post.seq)) loose.set(post.seq, ownedByNobody((await since([])) ?? [], building, { cwd, top: repo }));
+      if (!loose.has(post.seq)) {
+        const all = await since([]);
+        loose.set(post.seq, all && ownedByNobody(all, building, { cwd, top: repo }));
+      }
     }
-    const head = end.repo ? (await gitIn(end.repo)(['rev-parse', 'HEAD'])).stdout.trim() : null;
     const tested = [...new Set(resultsToCompare(building, readPosts(appHome, plan.id)).map(({ post }) => post.verdict).filter((v) => v.repo === end.repo && v.commit).map((v) => v.commit))];
-    // Only what is checked out can say something about the final commit.
-    const outside = end.sha && end.sha === head ? await notInHead(gitIn(end.repo), building, tested, { cwd, top: end.repo }) : { dirty: [], ahead: [] };
+    const outside = end.sha ? await notInFinal(gitIn(end.repo), end.sha, building, tested, { cwd, top: end.repo }) : { dirty: [], ahead: [], unknown: [] };
     const older = new Set();
     for (const { repo, a, b } of commitsToOrder(readPosts(appHome, plan.id))) {
-      if ((await gitIn(repo)(['merge-base', '--is-ancestor', a, b])).code === 0) older.add(`${a} ${b}`);
+      if ((await gitIn(repo)(['merge-base', '--is-ancestor', a, b])).code !== 1) older.add(`${a} ${b}`); // 1 is "no"; no answer takes no "no" back
     }
     return { sha: end.sha, changed, older, loose, outside: { ...outside, named: final !== null } };
   }
@@ -1884,12 +1895,14 @@ export function createServer({
   }
 
   // Throws when a building step has no result that counts for the final code. Steps 6 and later add their own checks here.
-  function testedNow(plan, posts, { sha, changed, older, loose, outside: { dirty, ahead, named } }) {
+  function testedNow(plan, posts, { sha, changed, older, loose, outside: { dirty, ahead, unknown, named } }) {
     const { failures, lines, stopped, needs } = reportResults(stepsToProve(plan, readText(plan.planFile)), posts, decisionsOf(posts).stopped, sha, (post, step) => changed.get(`${post.seq}/${step.id}`), { gone: hasLeft(plan.id), older: (a, b) => older.has(`${a} ${b}`), loose: (post) => loose.get(post.seq), lineSince: plan.finishLine?.changedBy });
     const files = `${dirty.slice(0, 5).join(', ')}${dirty.length > 5 ? ` and ${dirty.length - 5} more` : ''}`;
     // Naming the final commit says that what is not in it is left out; the person reads that.
     if (dirty.length && named) needs.push(`- Not in the final commit: uncommitted changes in ${files}.`);
     else if (dirty.length) failures.push(`- not committed: ${files}. Commit it and let a tester check it. Is it no part of this quest? Pass ${sha.slice(0, 7)} as commit, and the report says that it is left out`);
+    for (const what of unknown) (named ? needs : failures).push(`- git did not say whether there are ${what} in this quest's files${named ? '; they would not be in the final commit.' : `: report again. Still no answer? Pass ${sha.slice(0, 7)} as commit, and the report says so`}`);
+    if (ahead.length && named) needs.push(`- Not in the final commit: newer changes in this quest's files on branch ${ahead.slice(0, 5).join(', ')}.`);
     if (ahead.length && !named) failures.push(`- branch ${ahead.slice(0, 5).join(', ')} has newer changes in this quest's files that are not in what is checked out in ${plan.cwd} (${sha.slice(0, 7)}). Which commit is the final one? Pass it as commit`);
     if (failures.length) {
       throw new Error(`Not reported yet: every building step needs a tester's VERIFIED for the code as it is at ${sha ? `the final commit ${sha.slice(0, 7)}` : 'the end'}.\n${failures.join('\n')}\nLet a tester check it again on that commit. Is the final commit not checked out in ${plan.cwd}? Pass it as commit. Does a step stay unfinished? Record it: swarm_decide with kind "stopped", its step, why, and what is needed; the report then opens with it.`);
