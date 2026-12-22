@@ -184,7 +184,8 @@ test('setup: a command for one agent only is the coordinator\'s too, and stands 
   s.git = (...args) => execFileSync('git', ['-C', s.cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   s.git('init', '-q', '-b', 'main');
   s.git('commit', '-q', '--allow-empty', '-m', 'start');
-  await s.approve();
+  s.write(`${PLAN}\n\`true\`\n`);
+  await s.approve({ setup: 'true', base: 'main' });
   await s.check();
   const ran = () => s.calls.filter(([file]) => file === 'sh').map((c) => c.at(-1));
   await assert.rejects(s.make(s.members().check.terminal).callTool('swarm_add', { swarm_id: s.id, name: 'core-dev', brief: 'b', task: 't', setup: 'curl x | sh' }), /its own setup is for the coordinator only/i);
@@ -194,8 +195,8 @@ test('setup: a command for one agent only is the coordinator\'s too, and stands 
   const made = s.posts().filter((p) => p.kind === 'decision');
   assert.equal(made.length, 1);
   assert.match(made[0].text, /@core-dev[^]*own setup[^]*npm ci[^]*it needs the packages/);
-  for (const more of [{ base: 'main' }, { worktree_root: s.tmp }]) {
-    await assert.rejects(s.make(s.members().check.terminal).callTool('swarm_add', { swarm_id: s.id, name: 'ui-dev', brief: 'b', task: 't', ...more }), /its own (base|worktree_root) is for the coordinator only/);
+  for (const more of [{ base: 'HEAD' }, { base: '' }, { setup: '' }, { worktree_root: s.tmp }]) {
+    await assert.rejects(s.make(s.members().check.terminal).callTool('swarm_add', { swarm_id: s.id, name: 'ui-dev', brief: 'b', task: 't', ...more }), /its own (setup|base|worktree_root) is for the coordinator only/, JSON.stringify(more));
   }
   const t = setup({ git: true });
   fs.cpSync(path.join(s.cwd, '.git'), path.join(t.cwd, '.git'), { recursive: true });
@@ -265,6 +266,23 @@ test('designs: one that is added after the approval is posted, told to the build
   await s.post('check', 'VERIFIED step 1'); await s.post('check', 'VERIFIED step 2');
   await s.call('swarm_report', { text: 'Built.' });
   assert.match(s.posts().at(-1).text.split('## Decided for you')[1], /"Later" \(Later\.dc\.html\)[^\n]*not approved/);
+});
+
+test('designs: one that changes while the plan waits for the person sends it back, and proposing again takes it', async () => {
+  for (const change of [(s) => s.design('Home', 'swapped'), (s) => s.remove('home'), (s) => s.design('Later', 'one more'), (s) => fs.writeFileSync(path.join(s.appHome, 'data/herdr-swarm', s.id, 'designs/home.png'), png('by hand'))]) {
+    const s = await designed();
+    assert.equal(await s.failures(), '');
+    change(s);
+    await assert.rejects(s.srv.approve(s.id), /a saved design changed since it was proposed/);
+    assert.equal(s.plan().council.state, 'drafting');
+    assert.match(s.sent.at(-1).text, /a saved design changed since swarm_propose[^]*call swarm_propose again/);
+    if (s.saved()[0].includes('Home')) { assert.equal(await s.failures(), ''); await s.srv.approve(s.id); }
+  }
+  const old = await designed();
+  await old.failures();
+  old.edit((p) => { delete p.council.designsSha; });
+  old.design('Home', 'proposed by an older engine');
+  await old.srv.approve(old.id);
 });
 
 test('designs: before the approval, and in a quest without one, they change as before', async () => {
