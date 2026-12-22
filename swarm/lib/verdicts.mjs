@@ -141,6 +141,8 @@ const wholeByRepo = (building, posts, facts) => [...new Set(posts.filter((p) => 
 /** The results a report rests on, so the ones whose changed files have to be known: [{ post, step }]. */
 export function resultsToCompare(building, posts) {
   const wholes = wholeByRepo(building, posts).map((w) => w.last);
+  // A quest that only answers a question has no building step, and its result for the whole is compared all the same.
+  if (!building.length) return wholes.filter(Boolean).map((post) => ({ post, step: { id: 'whole', owners: [], owns: [] } }));
   return building.flatMap((step) => [resultOf(posts, step.id, step.owners).last, ...wholes].filter(Boolean).map((post) => ({ post, step })));
 }
 

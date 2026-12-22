@@ -16,7 +16,8 @@ const AGENTS = '## Agents\n- size: medium\n- core-dev (builder): claude opus hig
 const PROOF = '## Proof\n- Level: Quick\n- Touches: none\n\n## Eval\n1. It works.\n\n';
 // What a tester's VERIFIED needs, and the checks this made-up quest leaves out.
 const PROVEN = { proofs: [{ command: 'npm test', output: '5 pass, 0 fail', exit: 0 }], touches: ['none'] };
-const SKIPPED = { skipped: ['nearby', 'final', 'review', 'edges', 'app', 'break'].map((check) => ({ check, why: 'made-up quest' })) };
+const ALL_PROVEN = { proofs: [undefined, 'review', 'edges', 'app', 'break'].map((check) => ({ ...PROVEN.proofs[0], check })), touches: ['none'], answers: [{ n: 1, answer: 'yes', seen: 'I looked at it' }] };
+const SKIPPED = { skipped: ['nearby', 'final', 'review', 'edges', 'app', 'break', 'eval'].map((check) => ({ check, why: 'made-up quest' })) };
 const STEPS = step(1, 'core', 'core-dev', 'src/core/') + step(2, 'ui', 'ui-dev', 'src/ui/');
 const PLAN = `# Plan\n\n${STEPS}${DONE}${AGENTS}${PROOF}`;
 const ONE = `# Plan\n\n${step(1, 'core', 'core-dev', 'src/core/')}${DONE}${AGENTS.replace(/- ui-dev.*\n/, '')}${PROOF}`;
@@ -340,7 +341,7 @@ test('finish line: it changes only when the person names the question, and the r
   await s.call('swarm_report', { text: 'Built.' });
   assert.match(s.posts().at(-1).text, /^## Needs you\n- The finish line was not checked on the final code: it changed in #\d+, after VERIFIED by @check/);
   await s.srv.personPost(s.id, 'go on');
-  await s.post('check', 'VERIFIED 1234567 whole quest');
+  await s.post('check', 'VERIFIED 1234567 whole quest', 'done', ALL_PROVEN);
   await s.call('swarm_report', { text: 'Built.' });
   const { text } = s.posts().at(-1);
   assert.match(text, /^## Needs you\n- Nothing\.\n\n## Finish line\n- `npm test` ends with at most 3 failures/);
@@ -1103,7 +1104,7 @@ test('results: a finish line nobody checked on the final code is the person\'s t
   const { s, c, commit, report } = await verified();
   const needs = (text) => text.split('\n\n')[0];
   assert.match(needs(await report()), /^## Needs you\n- The finish line was not checked on the final code: nobody tested the whole quest/);
-  await s.post('check', `VERIFIED ${c} whole quest`);
+  await s.post('check', `VERIFIED ${c} whole quest`, 'done', ALL_PROVEN);
   assert.equal(needs(await report()), '## Needs you\n- Nothing.');
   await s.post('check', `VERIFIED ${commit({ 'src/core/a.js': '2' })} step 1`);
   assert.match(needs(await report()), /finish line was not checked on the final code.*src\/core\/a\.js changed since/);
