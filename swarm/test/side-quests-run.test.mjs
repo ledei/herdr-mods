@@ -1,0 +1,260 @@
+// Side quests, Pause and the limits as they run: the real engine and the real command line, with made-up terminals.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile, execFileSync } from 'node:child_process';
+import { createServer } from '../bin/herdr-swarm.mjs';
+import { readLists, readMembers, readPlan, readPosts, readRun, updateMembers, updatePlan, updateRun, writeLists } from '../lib/store.mjs';
+
+const BIN = path.resolve(import.meta.dirname, '../bin/herdr-swarm.mjs');
+const FAKE = path.resolve(import.meta.dirname, 'fake');
+const PROVEN = { proofs: [{ command: 'npm test', output: '5 pass, 0 fail', exit: 0 }], touches: ['none'] };
+
+const stepText = ({ id, owner = 'build', owns = `src/p${id}/`, after }) => `### Step ${id}: part-${id}\n- owner: ${owner}\n- owns: ${owns}\n- done: tests pass\n${after ? `- after: ${after}\n` : ''}\n`;
+const AGENTS = ['size: large', 'build (builder): claude opus high, because it builds', 'check (verifier): claude opus high, because it finds what others miss', 'read (researcher): claude sonnet low, because it only reads'];
+/** A plan that passes the check. `quests`: [{ name, coordinator, steps, after, cases }]. */
+function planText({ steps = [{ id: 1 }, { id: 2 }], quests = null, kind = 'one goal', level = 'Quick', limit = null } = {}) {
+  const side = (q) => [`- ${q.name}`, q.coordinator && `  - coordinator: ${q.coordinator}`, `  - steps: ${q.steps}`, q.after && `  - after: ${q.after}`, ...(q.cases ?? ['it works']).map((c) => `  - case: ${c}`)].filter(Boolean).join('\n');
+  return ['# Plan', '',
+    steps.map(stepText).join(''),
+    ...(quests ? [`## Side quests\n- kind: ${kind}\n${kind === 'one goal' ? '- journey: sign in and see everything\n' : ''}${quests.map(side).join('\n')}\n`] : []),
+    ...(limit ? [`## Quota limit\n- ${limit}\n`] : []),
+    '## Done when\n- `npm test` ends with 0 failures\n',
+    `## Agents\n${[...AGENTS, ...(quests ?? []).filter((q) => q.coordinator).map((q) => `${q.coordinator} (coordinator): claude opus high, because it runs "${q.name}"`)].map((a) => `- ${a}`).join('\n')}\n`,
+    `## Proof\n- Level: ${level}\n- Touches: none\n\n## Eval\n1. It works.\n`].join('\n');
+}
+
+/**
+ * A quest in a temporary home with a real git repo. Inside this process `hc` is made up; `cli` runs the real command
+ * line in a process of its own, with the scripts in test/fake. Both see the same terminals: files in `hcDir`.
+ */
+function setup(plan = {}, { platform = 'linux', now = undefined } = {}) {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'side-run-')));
+  const s = { tmp, appHome: path.join(tmp, 'app'), cwd: path.join(tmp, 'repo'), hcDir: path.join(tmp, 'hc'), planFile: path.join(tmp, 'plan-of-the-quest.md'), free: 80 };
+  for (const dir of [s.appHome, s.cwd, s.hcDir]) fs.mkdirSync(dir);
+  s.git = (...args) => execFileSync('git', ['-C', s.cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  s.commit = (dir, files, message = 'work') => {
+    for (const [file, text] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true }); fs.writeFileSync(path.join(dir, file), text); }
+    execFileSync('git', ['-C', dir, 'add', '-A'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', 'commit', '-qm', message], { stdio: 'ignore' });
+    return execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  };
+  s.git('init', '-q', '-b', 'main');
+  s.commit(s.cwd, { 'readme.md': 'x\n' }, 'start');
+  s.env = { HOME: tmp, PATH: `${FAKE}:/usr/bin:/bin`, HC_DIR: s.hcDir, HERDR_APP_HOME: s.appHome, HERDR_CHAT_HOST: path.join(FAKE, 'host'), NOVA_WORKTREES_FILE: path.join(tmp, 'wt.md'), NOVA_PROJECTS_DIR: path.join(tmp, 'projects'), GIT_CONFIG_GLOBAL: '/dev/null', NODE_NO_WARNINGS: '1' };
+  const run = (file, args, opts = {}) => new Promise((resolve, reject) => execFile(file, args, { cwd: opts.cwd, env: { ...process.env, ...s.env }, maxBuffer: 1 << 26 }, (e, stdout, stderr) => (e && !opts.allowFail ? reject(new Error(stderr || e.message)) : resolve({ code: e ? e.code ?? 124 : 0, stdout, stderr }))));
+  s.hooks = {};
+  s.calls = [];
+  const exec = async (file, args, opts) => {
+    s.calls.push([path.basename(file), ...args]);
+    await s.hooks[`${path.basename(file)} ${args[0]}`]?.(args);
+    if (file === 'which') return { code: 0, stdout: `/bin/${args[0]}\n`, stderr: '' };
+    if (file === 'memory_pressure') return { code: 0, stdout: `System-wide memory free percentage: ${s.free}%\n`, stderr: '' };
+    return run(file, args, opts);
+  };
+  s.make = (terminal, more = {}) => createServer({ appHome: s.appHome, exec, platform, watchdogMs: 0, earlyPassMs: [], parentCommand: () => '', ...(now ? { now } : {}), env: { ...s.env, HC_TERMINAL_ID: terminal }, ...more });
+  s.terminal = (address, more = {}) => fs.writeFileSync(path.join(s.hcDir, `${address}.json`), JSON.stringify({ address, state: 'live', status: 'idle', labels: {}, ...more }));
+  s.status = (name, status) => { const file = path.join(s.hcDir, `${s.members()[name].terminal}.json`); fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file)), status })); };
+  s.die = (name) => fs.rmSync(path.join(s.hcDir, `${name === 'coordinator' ? 't1' : s.members()[name].terminal}.json`));
+  s.terminal('t1');
+  s.srv = s.make('t1');
+  s.write = (p) => fs.writeFileSync(s.planFile, typeof p === 'string' ? p : planText(p));
+  s.write(plan);
+  s.as = (name) => (name === 'coordinator' ? s.srv : s.make(s.members()[name].terminal));
+  s.call = (tool, args = {}, by = 'coordinator') => s.as(by).callTool(tool, { swarm_id: s.id, ...args });
+  s.side = (what, args = {}, by = 'coordinator') => s.call('swarm_side_quest', { do: what, ...args }, by);
+  s.start = async (args = {}) => { s.id = (await s.srv.callTool('swarm_plan', { title: 'Q', cwd: s.cwd, coordinator_terminal: 't1', plan_file: s.planFile, ...args })).swarmId; return s; };
+  s.approve = async (args) => {
+    await s.start(args);
+    const r = await s.call('swarm_propose');
+    assert.deepEqual(r.failures ?? [], []);
+    await s.srv.approve(s.id);
+    return s;
+  };
+  s.add = (name, args = {}, by) => s.call('swarm_add', { name, brief: `do it, ${name}`, task: 't', ...args }, by);
+  s.post = (from, text, args = {}) => s.call('swarm_post', { from, to: ['coordinator'], text, kind: 'done', ...args }, from);
+  s.cli = (args, env = {}) => new Promise((resolve) => execFile(process.execPath, [BIN, ...args], { env: { ...s.env, ...env } }, (e, stdout, stderr) => {
+    let out; try { out = JSON.parse(stdout); } catch { out = { ok: false, error: stderr || stdout }; }
+    resolve({ code: e?.code ?? 0, ...out });
+  }));
+  s.plan = () => readPlan(s.appHome, s.id);
+  s.members = () => readMembers(s.appHome, s.id).members;
+  s.posts = () => readPosts(s.appHome, s.id);
+  s.run = () => readRun(s.appHome, s.id);
+  s.lists = () => readLists(s.appHome, s.id);
+  s.sent = (name) => { const t = name === 'coordinator' ? 't1' : s.members()[name].terminal; try { return fs.readFileSync(path.join(s.hcDir, `sent-${t}`), 'utf8'); } catch { return ''; } };
+  s.started = () => { try { return fs.readFileSync(path.join(s.hcDir, 'started'), 'utf8').trim().split('\n'); } catch { return []; } };
+  return s;
+}
+const inShell = { HC_TERMINAL_ID: 't77' }; // the person's own terminal, which belongs to no quest
+
+// ---- Pause and Resume, for every quest ----
+
+test('pause and resume from the command line: a plain quest, twice, and what it prints', async () => {
+  const s = await setup().approve();
+  await s.add('build', { workspace: 'split', step: '1' });
+  s.status('build', 'working');
+  const first = await s.cli(['pause', s.id], inShell);
+  assert.deepEqual({ code: first.code, ok: first.ok, ...first.data, delivered: undefined }, { code: 0, ok: true, swarmId: s.id, sideQuest: null, paused: 'you', changed: true, delivered: undefined });
+  assert.match(s.sent('build'), /paused[\s\S]*finish the step/i, 'whoever is at work hears it');
+  assert.equal((await s.cli(['pause', s.id], inShell)).data.changed, false, 'pressing twice changes nothing');
+  assert.equal(s.posts().filter((p) => p.kind === 'paused').length, 1);
+  await assert.rejects(s.add('build-2', { workspace: 'split', step: '2' }), /not started: .*paused.*only the person/i);
+  assert.deepEqual(s.started(), ['build']);
+  const back = await s.cli(['resume', s.id], inShell);
+  assert.deepEqual([back.data.paused, back.data.changed], [null, true]);
+  await s.add('build-2', { workspace: 'split', step: '2' });
+  assert.deepEqual(s.started(), ['build', 'build-2']);
+});
+
+test('pause and resume are the person\'s: refused from the terminal of any agent of any quest, and no agent posts as if', async () => {
+  const s = await setup().approve();
+  await s.add('build', { workspace: 'split', step: '1' });
+  const t = s.members().build.terminal;
+  for (const cmd of ['pause', 'resume']) {
+    for (const HC_TERMINAL_ID of ['t1', t]) {
+      const r = await s.cli([cmd, s.id], { HC_TERMINAL_ID });
+      assert.equal(r.code, 1);
+      assert.match(r.error, /only the person pauses and resumes/i);
+    }
+  }
+  assert.equal(s.run().pause, null);
+  assert.equal(s.srv.TOOLS.some((x) => /pause|resume/.test(x.name)), false, 'and it is no tool');
+  for (const kind of ['paused', 'resumed', 'delivered']) await assert.rejects(s.post('build', 'x', { kind }), /reserved/);
+  assert.match((await s.cli(['pause', s.id, 'Trust'], inShell)).error, /has no side quests/);
+  assert.match((await s.cli(['resume', s.id, '--seen', 'me'], inShell)).error, /--seen/);
+  assert.match((await s.cli(['pause'], inShell)).error, /usage/);
+  assert.match((await s.cli(['pause', 'nope'], inShell)).error, /Unknown/);
+});
+
+test('during a pause a post is saved and wakes nobody at rest; Resume wakes them with it, once', async () => {
+  const s = await setup().approve();
+  await s.add('build', { workspace: 'split', step: '1' });
+  await s.add('build-2', { workspace: 'split', step: '2' });
+  await s.post('build-2', 'step 2 is built');
+  s.status('build', 'working');
+  await s.cli(['pause', s.id], inShell);
+  const before = s.sent('build-2');
+  const r = await s.post('build', 'please look at my change', { to: ['build-2'], kind: 'message' });
+  assert.equal(s.posts().at(-1).text, 'please look at my change');
+  assert.deepEqual(r.delivered, []);
+  assert.match(r.skipped[0].reason, /paused/);
+  assert.equal(s.sent('build-2'), before);
+  await s.call('swarm_post', { from: 'coordinator', to: ['build'], text: 'an answer for you', kind: 'message' });
+  assert.match(s.sent('build'), /an answer for you/, 'who is finishing a step gets its answers');
+  await s.srv.personPost(s.id, 'hello @build-2', { terminal: 't77' });
+  assert.match(s.sent('build-2'), /hello @build-2/, 'the person always gets through');
+  await s.cli(['resume', s.id], inShell);
+  assert.equal(s.sent('build-2').match(/please look at my change/g).length, 1);
+  assert.match(s.sent('coordinator'), /resumed/i);
+  assert.deepEqual(s.run().held, []);
+  await s.cli(['resume', s.id], inShell);
+  assert.equal(s.sent('build-2').match(/please look at my change/g).length, 1);
+});
+
+test('a plan approved during a pause stays approved, and the coordinator hears it at Resume', async () => {
+  const s = await setup().start();
+  await s.call('swarm_propose');
+  await s.cli(['pause', s.id], inShell);
+  assert.equal((await s.cli(['approve', s.id], inShell)).data.stage, 'forge');
+  assert.doesNotMatch(s.sent('coordinator'), /approved the plan/);
+  await assert.rejects(s.add('build', { workspace: 'split', step: '1' }), /paused/);
+  await s.cli(['resume', s.id], inShell);
+  assert.match(s.sent('coordinator'), /approved the plan/);
+  await s.add('build', { workspace: 'split', step: '1' });
+});
+
+test('an older session that saves plan.json without knowing about Pause does not end one', async () => {
+  const s = await setup().approve();
+  await s.cli(['pause', s.id], inShell);
+  updatePlan(s.appHome, s.id, (p) => { for (const k of Object.keys(p)) if (!['id', 'title', 'stage', 'cwd', 'planFile'].includes(k)) delete p[k]; });
+  await assert.rejects(s.add('build', { workspace: 'split', step: '1' }), /paused/);
+});
+
+test('a damaged pause file starts nobody and says which file', async () => {
+  const s = await setup().approve();
+  fs.writeFileSync(path.join(s.appHome, 'data', 'herdr-swarm', s.id, 'run.json'), '{"pause":');
+  await assert.rejects(s.add('build', { workspace: 'split', step: '1' }), /cannot be read.*run\.json/);
+  assert.deepEqual(s.started(), []);
+});
+
+// ---- One gate for every start, with several real processes ----
+
+const until = async (ready, what, ms = 20_000) => { for (const t = Date.now(); !ready(); await new Promise((r) => setTimeout(r, 20))) if (Date.now() - t > ms) throw new Error(`never: ${what}`); };
+const addCli = (s, name, args = {}) => s.cli(['call', 'swarm_add', JSON.stringify({ swarm_id: s.id, name, brief: 'b', task: 't', workspace: 'split', step: '1', ...args })], { HC_TERMINAL_ID: 't1' });
+
+test('six starts at once in six processes never pass the most at once, and the same agent starts once', async () => {
+  const s = await setup().approve();
+  fs.writeFileSync(path.join(s.hcDir, 'slow'), '0.5');
+  const all = await Promise.all([1, 2, 3, 4].map((n) => addCli(s, `build-${n}`, { max_workers: 2 })).concat(addCli(s, 'build-1', { max_workers: 2 }), addCli(s, 'build-1', { max_workers: 2 })));
+  const ok = all.filter((r) => r.ok);
+  assert.equal(ok.length, 2, all.map((r) => r.error).join('\n'));
+  assert.equal(new Set(s.started()).size, s.started().length);
+  assert.equal(s.started().length, 2, 'nobody was started and stopped again');
+  for (const r of all.filter((x) => !x.ok)) assert.match(r.error, /2 is the most at once|being started already/);
+  assert.deepEqual([s.run().starting, s.run().runs], [{}, 2]);
+});
+
+test('Pause while an agent is being started: it is stopped before its brief, its worktree goes, and Resume starts it again', async () => {
+  const s = await setup().approve();
+  fs.writeFileSync(path.join(s.hcDir, 'slow'), '1.5');
+  const adding = addCli(s, 'build', { workspace: 'worktree' });
+  await until(() => s.run().starting.build, 'the start');
+  assert.equal((await s.cli(['pause', s.id], inShell)).data.paused, 'you');
+  const r = await adding;
+  assert.match(r.error, /not started: the person paused the quest while it was being started/);
+  assert.equal(s.members().build, undefined);
+  assert.equal(fs.readdirSync(s.hcDir).filter((f) => f.startsWith('sent-t') && f !== 'sent-t1').length, 0, 'it never got its brief');
+  assert.equal(s.git('worktree', 'list').split('\n').length, 1);
+  assert.deepEqual([s.run().starting, s.run().runs], [{}, 0]);
+  fs.rmSync(path.join(s.hcDir, 'slow'));
+  await s.cli(['resume', s.id], inShell);
+  assert.equal((await addCli(s, 'build', { workspace: 'worktree' })).ok, true);
+});
+
+test('Pause, posts and Resume at the same moment in several processes: every post is saved and wakes its reader once', async () => {
+  const s = await setup().approve();
+  await s.add('build', { workspace: 'split', step: '1' });
+  await s.add('build-2', { workspace: 'split', step: '2' });
+  for (const name of ['build', 'build-2']) await s.post(name, 'built');
+  const post = (n) => s.cli(['call', 'swarm_post', JSON.stringify({ swarm_id: s.id, from: 'build', to: ['build-2'], text: `news-${n}.` })], { HC_TERMINAL_ID: s.members().build.terminal });
+  const all = await Promise.all([post(1), s.cli(['pause', s.id], inShell), post(2), post(3), s.cli(['resume', s.id], inShell), post(4)]);
+  assert.deepEqual(all.map((r) => r.ok), all.map(() => true), JSON.stringify(all));
+  await s.cli(['pause', s.id], inShell);
+  await s.cli(['resume', s.id], inShell);
+  for (const n of [1, 2, 3, 4]) {
+    assert.equal(s.posts().filter((p) => p.text === `news-${n}.`).length, 1);
+    assert.equal(s.sent('build-2').split(`news-${n}.`).length - 1, 1, `news-${n}`);
+  }
+  assert.deepEqual([s.run().held, s.run().pause.you], [[], null]);
+});
+
+test('a start that fails on the way gives its place back', async () => {
+  const s = await setup().approve();
+  s.hooks['hc run'] = () => { throw new Error('hc is gone'); };
+  await assert.rejects(s.add('build', { workspace: 'split', step: '1' }), /hc is gone/);
+  delete s.hooks['hc run'];
+  s.hooks['git -C'] = (args) => { if (args.includes('worktree') && args.includes('add')) throw new Error('disk full'); };
+  await assert.rejects(s.add('build', { workspace: 'worktree', step: '1' }), /disk full/);
+  delete s.hooks['git -C'];
+  assert.deepEqual([s.run().starting, s.run().runs], [{}, 0]);
+  await s.add('build', { step: '1' });
+});
+
+test('how many work at once follows who is at work and the free memory, up to 12', async () => {
+  const s = await setup({}, { platform: 'darwin' }).approve();
+  updateMembers(s.appHome, s.id, (m) => { for (let i = 0; i < 12; i++) m.members[`old-${i}`] = { name: `old-${i}`, status: 'working', terminal: `t9${i}`, briefSeq: 0 }; });
+  for (let i = 0; i < 12; i++) s.terminal(`t9${i}`);
+  await assert.rejects(s.add('build', { workspace: 'split', step: '1' }), /12 agents are at work, and 12 is the most/);
+  await assert.rejects(s.add('build', { workspace: 'split', step: '1', max_workers: 40 }), /12 is the most/);
+  await s.post('old-3', 'built');
+  s.free = 24;
+  await assert.rejects(s.add('build', { workspace: 'split', step: '1' }), /memory_pressure free is 24%/);
+  s.free = 25;
+  await s.add('build', { workspace: 'split', step: '1' });
+  await assert.rejects(s.add('build-2', { workspace: 'split', step: '2' }), /12 is the most/);
+  s.die('old-5');
+  await s.add('build-2', { workspace: 'split', step: '2' });
+});

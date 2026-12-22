@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const STAGES = ['summons', 'archive', 'council', 'forge', 'keep'];
-export const MAX_PARALLEL = 5;
+export const MAX_PARALLEL = 12;
 
 // No stage means a quest that predates the gate: it runs as a forge.
 export const stageOf = (plan) => plan?.stage ?? 'forge';

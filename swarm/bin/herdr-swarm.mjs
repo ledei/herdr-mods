@@ -29,12 +29,14 @@ import {
   parseMentions,
   pickFallbackProvider,
   readJson,
+  readLists,
   readMembers,
   readNativeAgySwarms,
   postNativeAgyBoard,
   nativeAgyConversation,
   readPlan,
   readPosts,
+  readRun,
   SWARM_ID_RE,
   resolveSwitchTargets,
   stripAt,
@@ -42,14 +44,17 @@ import {
   swarmPaths,
   updateMembers,
   updatePlan,
+  updateRun,
   validateName,
   withSwarmLock,
+  writeLists,
   writeMembers,
   writePlan,
 } from '../lib/store.mjs';
 import { EFFORTS, isChecker, leavesPlan, parseAgents, startAs } from '../lib/agents.mjs';
 import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecision } from '../lib/decisions.mjs';
-import { clock, quotaOf, readUsage, usedUp } from '../lib/quota.mjs';
+import { clock, quotaOf, readUsage, shownFor, usedUp } from '../lib/quota.mjs';
+import * as sq from '../lib/side-quests.mjs';
 import { VERDICT_RULE, changedFiles, commitsToOrder, notInFinal, ownedByNobody, parseVerdict, reportResults, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
 import { AREAS, BUILDER_PROOF, CHECK_NAMES, PROOF_RULE, evidenceReport, gatherEvidence, onlyApprovedModels, proofLevel, readDiff, readEvidence, readProof, readSkipped } from '../lib/evidence.mjs';
 import { RULES, checkSmallJob, frozenAtApproval, keepEval, keepFinishLine, newRules, pipelineFailures, stepsToProve } from '../lib/pipeline.mjs';
@@ -59,7 +64,8 @@ const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 // The person's posts are from "user" (as on native boards); agents may not use these senders or kinds.
 const PERSON = 'user';
 const RESERVED_SENDERS = new Set([PERSON, 'person', 'you', 'council']);
-const RESERVED_KINDS = new Set(['approved', 'report']);
+const RESERVED_KINDS = new Set(['approved', 'report', 'paused', 'resumed', 'delivered']);
+const AT_REST = new Set(['done', 'blocked', 'review']); // after a post of these kinds an agent waits
 const RULES_KINDS = new Set(['decision', 'switched']); // only on a quest with these rules: an older one goes on as it did
 // Before approval only read-only roles may start.
 const READ_ROLES = new Set(['researcher', 'reviewer', 'verifier']);
@@ -1065,9 +1071,14 @@ export function createServer({
     appendPost(appHome, swarmId, { ts: now(), from: 'coordinator', to: ['coordinator'], text: `@coordinator @${name} did not start. ${why}`, channel: 'system', kind: 'blocked' });
   }
 
+  // Whatever goes wrong on the way, the place that was reserved for the agent is free again.
   async function runSwarmAdd(args) {
-    const swarmId = assertValidSwarmId(args.swarm_id);
-    const name = validateName(stripAt(args.name));
+    const place = { id: assertValidSwarmId(args.swarm_id), name: validateName(stripAt(args.name)), taken: null };
+    try { return await startAgent(args, place); } catch (e) { givePlaceBack(place); throw e; }
+  }
+
+  async function startAgent(args, place) {
+    const { id: swarmId, name } = place;
     const plan = readPlan(appHome, swarmId);
     const membersData = readMembers(appHome, swarmId);
     if (!plan || !membersData) {
@@ -1131,21 +1142,13 @@ export function createServer({
       throw new Error(`step ${stepArg} is not in the plan file: use a step number or name from it (${planSteps.map((s) => `${s.id} ${stepName(s)}`).join(', ')})`);
     }
 
-    const maxWorkers = Number.isInteger(args.max_workers) && args.max_workers > 0 ? args.max_workers : 5;
-    const activeWorkers = Object.values(membersData.members ?? {}).filter((m) => m && m.status !== 'killed');
-    if (activeWorkers.length >= maxWorkers) {
-      throw new Error(`Active worker cap reached (${activeWorkers.length}/${maxWorkers}). Wait for or swarm_kill a worker, or pass a higher max_workers.`);
-    }
-
-    if (!args.ignore_memory_guard && platform === 'darwin') {
-      const mp = await exec('memory_pressure', [], { timeout: 5000, allowFail: true });
-      if (mp.code === 0) {
-        const freePct = parseMemoryPressure(mp.stdout);
-        if (freePct !== null && freePct < 25) {
-          throw new Error(`macOS memory_pressure free is ${freePct}% (< 25%). Wait before spawning or pass ignore_memory_guard: true.`);
-        }
-      }
-    }
+    takePlace(place, {
+      terminals: await listHcTerminals(),
+      free: args.ignore_memory_guard && !plan.sideQuests ? null : await freeMemory(),
+      most: Number.isInteger(args.max_workers) && args.max_workers > 0 ? args.max_workers : sq.MAX_AGENTS,
+      provider,
+      model,
+    });
 
     const paths = swarmPaths(appHome, swarmId);
     fs.mkdirSync(paths.logsDir, { recursive: true, mode: 0o700 });
@@ -1214,6 +1217,13 @@ export function createServer({
 
     let term = null;
     let chatId = null;
+    const undoStart = async () => {
+      if (term) await exec('hc', ['kill', term], { allowFail: true });
+      if (!worktreeInfo) return;
+      updateWorktreeRow(worktreeInfo.worktreePath, null);
+      await exec('git', ['-C', worktreeInfo.repoRoot, 'worktree', 'remove', '--force', worktreeInfo.worktreePath], { allowFail: true });
+      await exec('git', ['-C', worktreeInfo.repoRoot, 'branch', '-D', worktreeInfo.branch], { allowFail: true });
+    };
     try {
       const runRes = await exec('hc', hcArgs, { timeout: 15000 });
       const parsed = parseJsonSafe(runRes.stdout);
@@ -1255,12 +1265,7 @@ export function createServer({
       }
       if (effort) await setEffort(chatId, effort);
     } catch (err) {
-      if (term) await exec('hc', ['kill', term], { allowFail: true });
-      if (worktreeInfo) {
-        updateWorktreeRow(worktreeInfo.worktreePath, null);
-        await exec('git', ['-C', worktreeInfo.repoRoot, 'worktree', 'remove', '--force', worktreeInfo.worktreePath], { allowFail: true });
-        await exec('git', ['-C', worktreeInfo.repoRoot, 'branch', '-D', worktreeInfo.branch], { allowFail: true });
-      }
+      await undoStart();
       if (start) startFailed(swarmId, name, start, err);
       throw err;
     }
@@ -1298,7 +1303,7 @@ export function createServer({
     const setupCmd = args.setup !== undefined ? String(args.setup || '').trim() : plan.setup || '';
     let setupFailure = null;
     if (setupCmd && workspace === 'worktree') {
-      const capMs = Number(env.SWARM_SETUP_TIMEOUT_MS) > 0 ? Number(env.SWARM_SETUP_TIMEOUT_MS) : 300000;
+      const capMs = setupMs();
       const t0 = Date.now();
       const res = await exec('sh', ['-c', setupCmd], { cwd: targetCwd, timeout: capMs, allowFail: true });
       if (res.code !== 0) {
@@ -1314,6 +1319,12 @@ export function createServer({
           kind: 'blocked',
         });
       }
+    }
+    // Pause, the quota limit or a stop may have come in while it was being started: then it never gets its brief.
+    const refused = confirmPlace(place);
+    if (refused) {
+      await undoStart();
+      throw new Error(`@${name} was not started: ${refused}`);
     }
     if (!setupFailure) await exec('hc', ['send', term, initialPrompt], { timeout: 10000 });
 
@@ -1355,6 +1366,7 @@ export function createServer({
       Object.assign(membersData.coordinator, chatIdentity({ terminal: membersData.coordinator.terminal }));
     }
     commitMembersDiff(swarmId, membersBefore, membersData);
+    givePlaceBack(place);
 
     // The plan too may have changed during the spawn: patch this task into a fresh copy.
     let derivedTask = false;
@@ -1413,7 +1425,7 @@ export function createServer({
     const from = stripAt(args.from).toLowerCase();
     if (RESERVED_SENDERS.has(from)) throw new Error(`from "${from}" is reserved: the person posts from the Quest panel and the Council only on approval, never through swarm_post.`);
     const kind = String(args.kind ?? '').trim().toLowerCase(); // " Report" is the kind "report": check and store one spelling
-    if (RESERVED_KINDS.has(kind) || (RULES_KINDS.has(kind) && SWARM_ID_RE.test(args.swarm_id) && newRules(readPlan(appHome, args.swarm_id)))) throw new Error(`kind "${kind}" is reserved for the Council's approval, swarm_report, swarm_decide and swarm_switch.`);
+    if (RESERVED_KINDS.has(kind) || (RULES_KINDS.has(kind) && SWARM_ID_RE.test(args.swarm_id) && newRules(readPlan(appHome, args.swarm_id)))) throw new Error(`kind "${kind}" is reserved for the Council's approval, Pause and Resume, swarm_report, swarm_decide, swarm_side_quest and swarm_switch.`);
     return runSwarmPost({ ...args, kind: kind || undefined });
   }
 
@@ -1587,6 +1599,10 @@ export function createServer({
       const rec = target === 'coordinator' ? membersData.coordinator : membersData.members?.[target];
       if (!rec || rec.status === 'killed') {
         skipped.push({ target, reason: 'not active' });
+        continue;
+      }
+      if (waitsForResume(swarmId, entry, target, terminals)) {
+        skipped.push({ target, held: true, reason: 'paused: it is saved, and it wakes them when the person resumes' });
         continue;
       }
       const res = resolveRecordTerminal(swarmId, membersData, target, terminals);
@@ -2499,6 +2515,194 @@ export function createServer({
     return { swarmId, killed, ...(failed.length ? { failed } : {}), remainingActive: remaining.length, ...(completed ? { removed: true } : {}), ...(targetArg === 'all' && kept.length ? { removed: false, kept } : {}) };
   }
 
+  // ---- How the quest runs now: Pause, the quota limit, and a place for every agent that starts ----
+
+  const setupMs = () => (Number(env.SWARM_SETUP_TIMEOUT_MS) > 0 ? Number(env.SWARM_SETUP_TIMEOUT_MS) : 300_000);
+  // Longer than the slowest start: nobody is judged as gone, and no place given back, before that.
+  const startMs = () => 600_000 + setupMs();
+  const isFresh = (at) => now() - at <= startMs();
+
+  /** The percentage of memory that is free, null when it is not known. */
+  async function freeMemory() {
+    if (platform !== 'darwin') return null;
+    const mp = await exec('memory_pressure', [], { timeout: 5000, allowFail: true });
+    return mp.code === 0 ? parseMemoryPressure(mp.stdout) : null;
+  }
+
+  /** Whether a member is at work: its terminal says so, or it has not said yet that it is finished or waits. */
+  function isAtWork(m, live, posts) {
+    if (live && !isLiveTerm(live[m.terminal])) return false;
+    if (['working', 'blocked', 'starting'].includes(live?.[m.terminal]?.status)) return true;
+    return !posts.some((p) => p.from === m.name && p.seq > (m.briefSeq ?? 0) && AT_REST.has(p.kind));
+  }
+
+  /** Everybody Pause and the ceiling have to know, { name, quest, busy }: the agents of the side quests, and all other members (quest null). An empty `terminals` means hc could not be asked. */
+  function agentsNow(id, terminals) {
+    const lists = readLists(appHome, id);
+    const known = lists ? sq.agentsOf(lists) : [];
+    const others = Object.entries(readMembers(appHome, id)?.members ?? {}).filter(([name, m]) => m && m.status !== 'killed' && !known.some((a) => a.name === name));
+    const posts = others.length ? readPosts(appHome, id) : [];
+    const live = terminals.length ? liveMapFrom(terminals) : null;
+    return [...known, ...others.map(([name, m]) => ({ name, quest: null, busy: isAtWork({ ...m, name }, live, posts) }))];
+  }
+
+  /** What the providers this quest uses show of their quota, only the windows that count for its models. */
+  function providersInUse(plan, members, extra = []) {
+    const used = [...Object.values(plan.agents ?? {}), ...Object.values(members ?? {}).filter((m) => m && m.status !== 'killed'), ...extra].filter((a) => a.provider);
+    const usage = readUsage(appHome);
+    return Object.fromEntries([...new Set(used.map((a) => a.provider))].map((p) => [p, shownFor(usage, p, used.filter((a) => a.provider === p).map((a) => a.model), now())]));
+  }
+
+  /** What `schedule`, `claim` and the rest of side-quests.mjs ask for. Call it under the lock when something is decided with it. */
+  function nowOf(id, { terminals, free, except = null, extra }) {
+    const plan = readPlan(appHome, id);
+    const run = readRun(appHome, id);
+    const starting = Object.entries(run.starting).filter(([name, s]) => name !== except && isFresh(s.at));
+    return {
+      pause: run.pause,
+      approved: !beforeApproval(plan),
+      others: agentsNow(id, terminals).filter((a) => a.quest === null && a.busy && a.name !== except && !run.starting[a.name]).length + starting.filter(([, s]) => s.counts).length,
+      starting: starting.filter(([, s]) => !s.confirmed).length,
+      memory: { free },
+      quota: sq.checkQuota(run.limit, { providers: providersInUse(plan, readMembers(appHome, id)?.members, extra), runs: run.runs, at: now(), pause: run.pause }),
+    };
+  }
+
+  /**
+   * The quest pauses itself at its quota limit; true when it is paused there now. `wanted`: somebody needs a new agent.
+   * Without that, a used up number of agent runs stops nobody: the last one allowed may be the last one needed.
+   */
+  function pauseAtLimit(id, quota, { wanted = false } = {}) {
+    const over = quota.over.filter((o) => wanted || o.key !== 'runs');
+    if (!over.length) return false;
+    let said = null;
+    updateRun(appHome, id, (run) => {
+      if (run.pause?.quota) return false;
+      run.pause = sq.quotaPause(run.pause, { over, runs: run.runs, at: now() });
+      said = run.pause.quota;
+    });
+    if (said) appendPost(appHome, id, { ts: now(), from: 'watchdog', to: [], text: `The quest paused itself at its quota limit: ${said.why}. ${said.until ? `The quota comes back ${clock(said.until)}. ` : ''}Whoever is at work finishes its step. Only the person resumes, in the Quest panel.`, channel: 'system', kind: 'paused' });
+    return true;
+  }
+
+  const pauseWords = (pause, quest) => (sq.pausedBy(pause, quest) === 'quota' ? `the quest is paused at its quota limit (${pause.quota.why})` : `the person paused ${pause.you ? 'the quest' : 'this side quest'}`);
+
+  /** Reserves a place for an agent before anything is started for it, or throws with why it has to wait. `place` keeps what was reserved. */
+  function takePlace(place, { terminals, free, most, provider, model }) {
+    const { id, name } = place;
+    const refuse = (why) => { throw new Error(`@${name} was not started: ${why}`); };
+    withSwarmLock(appHome, id, () => {
+      const run = readRun(appHome, id);
+      if (run.starting[name] && isFresh(run.starting[name].at)) refuse('it is being started already.');
+      const facts = nowOf(id, { terminals, free, extra: [{ provider, model }] });
+      if (sq.pausedBy(facts.pause, place.sideQuest)) refuse(`${pauseWords(facts.pause, place.sideQuest)}. Only the person resumes, in the Quest panel.`);
+      if (pauseAtLimit(id, facts.quota, { wanted: true })) refuse(`${pauseWords(readRun(appHome, id).pause)}. Only the person resumes, in the Quest panel.`);
+      const atWork = facts.others;
+      if (atWork >= Math.min(most, sq.MAX_AGENTS)) refuse(`${atWork} agents are at work, and ${Math.min(most, sq.MAX_AGENTS)} is the most at once. Wait until one has finished.`);
+      if (free !== null && free < sq.MIN_FREE_MEMORY) refuse(`macOS memory_pressure free is ${free}%, and a new agent needs ${sq.MIN_FREE_MEMORY}%. Wait, or stop an agent that is finished.`);
+      if (facts.quota.wait) refuse(`${facts.quota.wait}.`);
+      if (facts.quota.left !== null && facts.quota.left <= facts.starting) refuse('the last agent runs the plan allows go to agents that are being started now.');
+      updateRun(appHome, id, (r) => { r.starting[name] = { at: now(), counts: true }; });
+      place.taken = {};
+    });
+  }
+
+  /** The agent runs: null when it may get its brief, else why not. Then its place is free again. */
+  function confirmPlace(place) {
+    const { id, name } = place;
+    return withSwarmLock(appHome, id, () => {
+      const { pause, quota } = nowOf(id, { terminals: [], free: null, except: name });
+      const why = sq.pausedBy(pause, place.sideQuest) ? `${pauseWords(pause, place.sideQuest)} while it was being started.` : pauseAtLimit(id, quota, { wanted: true }) ? `${pauseWords(readRun(appHome, id).pause)}.` : null;
+      if (why) return why; // runSwarmAdd gives the place back
+      // It stays under "starting" until it is saved as a member, so it is counted all the time.
+      updateRun(appHome, id, (r) => { r.starting[name] = { ...r.starting[name], confirmed: true }; r.runs++; });
+      return null;
+    });
+  }
+
+  function givePlaceBack(place) {
+    if (!place.taken) return;
+    place.taken = null;
+    try { updateRun(appHome, place.id, (r) => { delete r.starting[place.name]; }); } catch {} // the quest was removed meanwhile
+  }
+
+  /** Whether this wake-up waits for Resume. Decided under one lock with Pause and Resume, so none is lost between them. */
+  function waitsForResume(id, entry, target, terminals) {
+    if (entry.kind === 'paused' || entry.kind === 'resumed') return false;
+    return withSwarmLock(appHome, id, () => {
+      const { pause, held } = readRun(appHome, id);
+      if (!pause || !sq.holdsWake(pause, agentsNow(id, terminals), { to: target, fromPerson: entry.as_person === true })) return false;
+      if (!held.some((h) => h.seq === entry.seq && h.to === target)) updateRun(appHome, id, (r) => { r.held.push({ seq: entry.seq, to: target }); });
+      return true;
+    });
+  }
+
+  /** Sends the wake-ups whose pause is over. One that could not be sent goes back in line. */
+  async function sendHeld(id) {
+    if (!readRun(appHome, id).held.length) return;
+    const terminals = await listHcTerminals();
+    const same = (a) => (b) => a.seq === b.seq && a.to === b.to;
+    const due = withSwarmLock(appHome, id, () => {
+      const { pause, held } = readRun(appHome, id);
+      const agents = agentsNow(id, terminals);
+      const free = held.filter(({ to }) => !sq.holdsWake(pause, agents, { to }));
+      if (free.length) updateRun(appHome, id, (r) => { r.held = r.held.filter((h) => !free.some(same(h))); });
+      return free;
+    });
+    for (const entry of due.length ? readPosts(appHome, id, { seqs: [...new Set(due.map((h) => h.seq))] }) : []) {
+      const { skipped } = await deliver(id, readMembers(appHome, id), { ...entry, to: due.filter((h) => h.seq === entry.seq).map((h) => h.to) });
+      const failed = skipped.filter((x) => x.terminal && !x.unresolved).map((x) => ({ seq: entry.seq, to: x.target }));
+      if (failed.length) updateRun(appHome, id, (r) => { r.held.push(...failed.filter((h) => !r.held.some(same(h)))); });
+    }
+  }
+
+  /** The side quest a person or an agent means: its id or its name. */
+  function sideQuestOf(lists, ref) {
+    if (!lists) throw new Error('This quest has no side quests.');
+    const named = String(ref).trim().toLowerCase();
+    const hit = lists.quests.find((q) => q.id === named || q.name.toLowerCase() === named);
+    if (!hit) throw new Error(`There is no side quest "${ref}". There are ${lists.quests.map((q) => `${q.id} (${q.name})`).join(', ')}.`);
+    return hit;
+  }
+
+  // CLI only (not a tool): the person pauses or resumes the whole quest or one side quest, from the Quest panel.
+  // `seen` is the pause that was on their screen: one that came in the same moment stays.
+  async function runPause(swarmId, { sideQuest = null, seen, terminal, resume = false } = {}) {
+    const { id } = loadGatePlan(swarmId);
+    refuseAgent(terminal, 'Only the person pauses and resumes', 'post what you need to @coordinator instead');
+    if (seen !== undefined && seen !== 'you' && seen !== 'quota') throw new Error('--seen takes "you" or "quota": the pause that was on the screen.');
+    const terminals = await listHcTerminals();
+    const live = liveMapFrom(terminals);
+    const result = withSwarmLock(appHome, id, () => {
+      const { coordinator, members } = readMembers(appHome, id);
+      const quest = sideQuest === null ? null : sideQuestOf(readLists(appHome, id), sideQuest);
+      const before = readRun(appHome, id).pause;
+      const on = ['you', 'quota'].filter((k) => before?.[k]);
+      if (resume && !quest && !seen && on.length > 1) throw new Error('Both you and the quota limit paused this quest. Say which one ends: --seen you, or --seen quota.');
+      const which = seen ?? on[0] ?? 'you';
+      const was = Boolean(quest ? before?.sideQuests[quest.id] : resume ? before?.[which] : before?.you);
+      const { pause } = was === resume ? updateRun(appHome, id, (r) => {
+        r.pause = resume ? sq.resume(r.pause, { by: 'you', sideQuest: quest?.id ?? null, seen: which }) : sq.pause(r.pause, { by: 'you', sideQuest: quest?.id ?? null, at: now() });
+        r.told = {};
+      }) : { pause: before };
+      const paused = sq.pausedBy(pause, quest?.id ?? null);
+      const answer = { swarmId: id, sideQuest: quest?.id ?? null, paused, ...(paused === 'quota' && pause.quota.until ? { until: pause.quota.until } : {}), changed: was === resume };
+      if (was !== resume) return { answer };
+      const agents = agentsNow(id, terminals).filter((a) => !quest || a.quest === quest.id);
+      const leads = [...(quest && !quest.direct ? [] : [['coordinator', coordinator]]), ...agents.filter((a) => a.coordinator).map((a) => [a.name, members[a.name]])].filter(([, m]) => m && m.status !== 'killed');
+      const what = quest ? `the side quest "${quest.name}"` : 'the quest';
+      const text = !resume ? `The person paused ${what}. Are you at work? Finish the step you are in, save it as a local commit, post your result with kind "done", then rest. Start nobody. Only the person resumes.`
+        : paused ? `The person resumed ${what}, and ${pauseWords(pause, quest?.id ?? null)}: it still rests.`
+          : `The person resumed ${what}. It goes on from the same place${readPlan(appHome, id).sideQuests ? ': ask for your next step (swarm_side_quest, do "next")' : ''}.`;
+      const to = !resume ? [...agents.filter((a) => a.busy).map((a) => a.name), ...leads.filter(([, m]) => live[m.terminal]?.status === 'working').map(([name]) => name)] : paused ? [] : leads.map(([name]) => name);
+      return { answer, entry: appendPost(appHome, id, { ts: now(), from: 'watchdog', to: [...new Set(to)], text, channel: 'system', kind: resume ? 'resumed' : 'paused' }) };
+    });
+    questLog.log(resume ? 'resume' : 'pause', result.answer);
+    const { delivered = [] } = result.entry ? await deliver(id, readMembers(appHome, id), result.entry) : {};
+    if (resume) await sendHeld(id);
+    return { ...result.answer, delivered };
+  }
+
   const TOOLS = [
     {
       name: 'swarm_models',
@@ -2609,7 +2813,7 @@ export function createServer({
         workspace: { type: 'string', enum: ['worktree', 'split', 'reviewer', 'inherit'], description: 'Workspace isolation mode (default worktree).' },
         allow: { type: 'array', items: { type: 'string' }, description: 'File allowlist when workspace is split.' },
         bypass: { type: 'boolean', description: 'Skip interactive permission prompts inside the worker session.' },
-        max_workers: { type: 'integer', minimum: 1, maximum: 12, description: 'Concurrent non-killed worker cap (default 5).' },
+        max_workers: { type: 'integer', minimum: 1, maximum: 12, description: 'Fewer agents at work at once than the 12 that are the most. Leave it out: free memory, quota and ready work decide.' },
         ignore_memory_guard: { type: 'boolean', description: 'Bypass macOS memory_pressure >= 25% free safety guard.' },
         worktree_root: { type: 'string', description: 'Override the plan worktree_root for this worker.' },
         setup: { type: 'string', description: 'Override the plan setup command for this worker ("" to skip).' },
@@ -2932,6 +3136,7 @@ export function createServer({
     answerChatDialog,
     mergeWorker,
     approve: runSwarmApprove,
+    pause: runPause,
     personPost: runPersonPost,
     design: runSwarmDesign,
     runWatchdogTick,
@@ -2952,6 +3157,10 @@ Usage:
   herdr-swarm approve <swarm_id> [--sha <sha256>]
                                        Approve the plan waiting at the Council (the person only; not an MCP tool, refused in an
                                        agent's terminal). --sha: the plan text on screen, refused when another one was proposed since
+  herdr-swarm pause <swarm_id> [side quest]
+  herdr-swarm resume <swarm_id> [side quest] [--seen you|quota]
+                                       Pause or resume the whole quest, or one side quest by id or name (the person only; not an MCP
+                                       tool, refused in an agent's terminal). --seen: which pause was on the screen
   herdr-swarm post-person <swarm_id> <text>  Post what the person typed in the Quest panel (wakes the coordinator; not an MCP tool)
   herdr-swarm design <swarm_id> add --canvas <folder> --board <name> [--title <t>] [--png <file>]
                                        Record an approved design (frozen sha and snapshot); remove <slug> drops it (not an MCP tool)
@@ -3000,6 +3209,21 @@ async function runCli(argv) {
       const [, id, flag, sha = '', ...more] = argv;
       if (!id || (flag !== undefined && flag !== '--sha') || more.length) throw new Error('usage: herdr-swarm approve <swarm_id> [--sha <sha256 of the plan text on screen>]');
       console.log(JSON.stringify({ ok: true, data: await srv.approve(id, { terminal: process.env.HC_TERMINAL_ID, ...(flag ? { sha } : {}) }) }));
+      return 0;
+    } catch (e) {
+      console.log(JSON.stringify({ ok: false, error: e.message }));
+      return 1;
+    }
+  }
+  if (cmd === 'pause' || cmd === 'resume') {
+    // The Quest panel's Pause and Resume. Not an MCP tool: agents cannot pause or resume.
+    try {
+      const [, id, ...rest] = argv;
+      const at = rest.indexOf('--seen');
+      const [, seen = ''] = at < 0 ? [null, undefined] : rest.splice(at, 2);
+      const sideQuest = rest.join(' ').trim() || null;
+      if (!id || id.startsWith('--') || sideQuest?.startsWith('--') || (at >= 0 && cmd === 'pause')) throw new Error(`usage: herdr-swarm ${cmd} <swarm_id> [side quest]${cmd === 'resume' ? ' [--seen you|quota]' : ''}`);
+      console.log(JSON.stringify({ ok: true, data: await srv.pause(id, { sideQuest, resume: cmd === 'resume', ...(at >= 0 ? { seen } : {}), terminal: process.env.HC_TERMINAL_ID }) }));
       return 0;
     } catch (e) {
       console.log(JSON.stringify({ ok: false, error: e.message }));

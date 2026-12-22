@@ -3,9 +3,9 @@
 // and what the Hall shows. Pure: the clock, free memory, quota, git's answers and who is alive come in as arguments.
 // Every function that changes the saved state returns a new one and throws, in words an agent can act on, when it may not.
 import path from 'node:path';
-import { normPath, parseSteps, stepName } from './gate.mjs';
+import { MAX_PARALLEL, normPath, parseSteps, stepName } from './gate.mjs';
 
-export const MAX_AGENTS = 12;
+export const MAX_AGENTS = MAX_PARALLEL;
 export const MIN_FREE_MEMORY = 25; // percent; the same as swarm_add's own guard
 export const FIX_ROUNDS = 2;
 export const LANES = ['researcher', 'builder', 'checker', 'prover'];
