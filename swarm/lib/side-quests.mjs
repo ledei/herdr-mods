@@ -268,8 +268,8 @@ const taskOf = (state, id) => state.tasks.find((t) => t.id === String(id)) ?? fa
 const tasksOf = (state, quest) => state.tasks.filter((t) => t.quest === quest.id);
 const filesOf = (state, quest) => state.files.filter((f) => f.quests.includes(quest.id));
 function fail(why) { throw new Error(why); }
-/** The error for a saved file that is gone or damaged: words for the person, and in `todo` what an agent does. */
-export const damaged = (what) => Object.assign(new Error(`${what} Nobody is started until it is repaired. No work is lost.`), { todo: 'Start nobody and put the file back from a copy.' });
+/** The error for a saved file that is gone or damaged: words for the person, and in `todo` what an agent does, with what the system said. */
+export const damaged = (what, detail) => Object.assign(new Error(`${what} Nobody is started until that is repaired. No work is lost: ask the coordinator to repair it.`), { todo: `Start nobody and put the file back from a copy.${detail ? ` ${detail}` : ''}` });
 
 const label = (t) => `step ${t.id} (${t.name})`;
 const isBusy = (lane) => lane?.state === 'starting' || lane?.state === 'running';
@@ -913,6 +913,24 @@ export function agentsOf(state) {
 }
 
 /**
+ * Everybody of the quest, each once: { name, quest, busy, coordinator?, typing?, extra?, waits? }. Pause, the limit and the
+ * Hall all count from this list. `members` are { name, step, lane, coordinator, busy, typing, waits }. The lists know who
+ * has a lane; anyone else is `extra`: whoever tries the cases of a side quest belongs to it by the step it was started for,
+ * a tester of the whole to none. `typing` is a coordinator at work, who takes no place but may still be finishing.
+ */
+export function everybody(state, members) {
+  const all = new Map((state ? agentsOf(state) : []).map((a) => [a.name, a]));
+  for (const { name, step, lane, coordinator, busy = false, typing = false, waits = false } of members) {
+    const known = all.get(name);
+    const quest = state?.tasks.find((t) => t.id === step)?.quest ?? known?.quest ?? null; // the newest start counts
+    if (known?.coordinator || (!state && coordinator)) all.set(name, { name, quest: known?.quest ?? null, busy: false, coordinator: true, typing });
+    else if (known && (lane || known.busy)) all.set(name, { ...known, quest });
+    else all.set(name, { name, quest, busy, extra: true, ...(waits ? { waits } : {}) });
+  }
+  return [...all.values()];
+}
+
+/**
  * Whether a post waits instead of waking `to`. The post itself is always saved, so Resume wakes everyone who has unread
  * ones. Whoever is finishing a step gets answers, a coordinator is awake as long as somebody in its side quest is, and
  * the person always gets through.
@@ -1065,32 +1083,26 @@ export function nextStep(state, { who = null, ...now }) {
 
 // ---- What the Hall shows ----
 
-function housesOf(state, agents, stepOf) {
-  const at = Object.fromEntries(agents.map((a) => [a.name, a.quest]));
-  for (const [name, step] of Object.entries(stepOf)) {
-    const t = state.tasks.find((x) => x.id === step);
-    if (t) at[name] = t.quest;
-  }
+function housesOf(state, agents) {
   const direct = state.quests.filter((q) => q.direct).map((q) => q.id);
-  return Object.fromEntries(Object.entries(at).filter(([, quest]) => !direct.includes(quest)));
+  return Object.fromEntries(agents.filter((a) => a.quest !== null && !direct.includes(a.quest)).map((a) => [a.name, a.quest]));
 }
 
 /**
  * The object swarm/mod/side-view.js reads: { paused?, sideQuests: [{ id, name, state, working?, needs?, waitsFor?,
  * reason?, steps?, paused? }], members: { name: side quest } }, only `paused?` without side quests. What is not known is left out. `live` are the names of the agents whose terminal is
- * alive, `needs` those who wait for the person, and `alsoBusy` agents at work outside the side quests. The rest is
- * schedule's `now`: with it, `reason` also says why nobody works in a side quest that is not finished.
- * `stepOf` gives the step each agent was last started for, which is newer than the lists.
+ * alive, `needs` those who wait for the person, and `agents` is everybody's list. The rest is schedule's `now`: with it,
+ * `reason` also says why nobody works in a side quest that is not finished.
  * A task without a house has no tab, and its agents are in the main hall, as is everyone else who is not in `members`.
  */
-export function hallView(state, { pause: saved = null, live = null, needs = [], alsoBusy = [], stepOf = {}, ...now } = {}) {
+export function hallView(state, { agents = everybody(state, []), pause: saved = null, live = null, needs = [], ...now } = {}) {
   const plan = state ? schedule(state, { ...now, pause: null }) : null; // a pause has its own words
-  const agents = state ? agentsOf(state) : [];
   const busy = agents.filter((a) => a.busy && live?.includes(a.name));
+  const finishing = (mine) => agents.filter((a) => (busy.includes(a) || a.typing) && mine(a)).map((a) => a.name);
   const shownPause = (by, names, until) => ({ by, ...(live ? { finishing: names } : {}), ...(Number.isFinite(until) ? { until } : {}) });
   const whole = pausedBy(saved);
   return {
-    ...(whole ? { paused: shownPause(whole, [...alsoBusy, ...busy.map((a) => a.name)], whole === 'quota' ? saved.quota.until : null) } : {}),
+    ...(whole ? { paused: shownPause(whole, finishing(() => true), whole === 'quota' ? saved.quota.until : null) } : {}),
     ...(state ? { sideQuests: state.quests.filter((q) => !q.direct).map((q) => {
       const mine = tasksOf(state, q);
       const working = busy.filter((a) => a.quest === q.id).map((a) => a.name);
@@ -1109,8 +1121,8 @@ export function hallView(state, { pause: saved = null, live = null, needs = [], 
         ...(now === 'waiting' && waitsFor ? { waitsFor } : {}),
         ...(reason ? { reason } : {}),
         ...(mine.length ? { steps: { done: mine.length - open.length, total: mine.length } } : {}),
-        ...(saved?.sideQuests[q.id] ? { paused: shownPause('you', working) } : {}),
+        ...(saved?.sideQuests[q.id] ? { paused: shownPause('you', finishing((a) => a.quest === q.id)) } : {}),
       };
-    }), members: housesOf(state, agents, stepOf) } : {}),
+    }), members: housesOf(state, agents) } : {}),
   };
 }

@@ -2649,7 +2649,7 @@ export function createServer({
       }
 
       // During a pause the model changes, and an agent at rest stays at rest.
-      const goesOn = continueNow && !withSwarmLock(appHome, swarmId, () => sq.holdsWake(readRun(appHome, swarmId).pause, agentsNow(swarmId, terminals), { to: wName }));
+      const goesOn = continueNow && !withSwarmLock(appHome, swarmId, () => sq.holdsWake(readRun(appHome, swarmId).pause, agentsNow(swarmId, terminals, { anyway: true }), { to: wName }));
       const switchPayload = {
         provider: targetProvider,
         continueNow: goesOn,
@@ -2766,7 +2766,7 @@ export function createServer({
       const files = recordOf({ plan, posts: readPosts(appHome, id), planText: plan.planFile ? readText(plan.planFile) : null, lists: readText(swarmPaths(appHome, id).sideQuests) });
       if (!files) return null;
       const spare = { base: path.join(appHome, 'data', 'quest-records'), note: why };
-      try { return saveRecord([...(dir ? [{ base: path.join(dir, 'quests') }] : []), spare], id, files); } catch (e) { throw Object.assign(new Error(`${Object.keys(files).join(', ')} could not be saved: ${e.message}`), { noRecord: true }); }
+      try { return saveRecord([...(dir ? [{ base: path.join(dir, 'quests') }] : []), spare], id, files); } catch (e) { throw Object.assign(new Error(`${Object.keys(files).join(', ')} could not be saved: ${e.message}`), { noRecord: true, todo: e.todo }); }
     });
   }
 
@@ -2828,7 +2828,10 @@ export function createServer({
     if (targetArg === 'all') {
       try { record = await keepRecord(swarmId); } catch (e) {
         // `force` is about uncommitted and unmerged work, never about this.
-        if (args.withoutRecord !== true) throw Object.assign(new Error(`Not closed: ${e.message}. Nobody was stopped and nothing is lost. When one of these folders can be written to, close the quest again.`), e.noRecord ? { noRecord: true, todo: 'Tell the person. Only when they say that these may be lost: close it with withoutRecord: true.' } : {});
+        if (args.withoutRecord !== true) {
+          const [cost, todo] = e.noRecord ? [' Closing it without saving loses its plan, report, decisions and test results for good.', { noRecord: true, todo: `Tell the person. Only when they say that these may be lost: close it with withoutRecord: true. The system said: ${e.todo}` }] : ['', {}];
+          throw Object.assign(new Error(`Not closed: ${e.message}. Nobody was stopped and nothing is lost. When one of these folders can be written to, close the quest again.${cost}`), todo);
+        }
         notSaved = e.message;
       }
     }
@@ -2942,14 +2945,19 @@ export function createServer({
     return !posts.some((p) => p.from === m.name && p.seq > (m.briefSeq ?? 0) && AT_REST.has(p.kind));
   }
 
-  /** Everybody Pause and the ceiling have to know, { name, quest, busy }: the agents of the side quests, and all other members (quest null). An empty `terminals` means hc could not be asked. */
-  function agentsNow(id, terminals) {
-    const lists = readLists(appHome, id);
-    const known = lists ? sq.agentsOf(lists) : [];
-    const others = Object.entries(readMembers(appHome, id)?.members ?? {}).filter(([name, m]) => m && m.status !== 'killed' && !known.some((a) => a.name === name));
-    const posts = others.length ? readPosts(appHome, id) : [];
+  /**
+   * Everybody of the quest, for Pause, the limit and the Hall (everybody in side-quests.mjs). An empty `terminals` means hc
+   * could not be asked. `anyway`: also when the lists cannot be read, so the person can always pause, resume and be heard.
+   */
+  function agentsNow(id, terminals, { anyway = false } = {}) {
+    let lists = null;
+    try { lists = readLists(appHome, id); } catch (e) { if (!anyway) throw e; }
+    const posts = readPosts(appHome, id);
     const live = terminals.length ? liveMapFrom(terminals) : null;
-    return [...known, ...others.map(([name, m]) => ({ name, quest: null, busy: isAtWork({ ...m, name }, live, posts), ...(m.pendingPrompt ? { waits: true } : {}) }))];
+    return sq.everybody(lists, Object.entries(readMembers(appHome, id)?.members ?? {}).filter(([, m]) => m).map(([name, m]) => {
+      const here = m.status !== 'killed';
+      return { name, step: m.step, lane: m.lane, coordinator: m.role === 'coordinator', busy: here && isAtWork({ ...m, name }, live, posts), typing: here && live?.[m.terminal]?.status === 'working', waits: here && Boolean(m.pendingPrompt) };
+    }));
   }
 
   /** What the providers this quest uses show of their quota, only the windows that count for its models. */
@@ -2967,7 +2975,7 @@ export function createServer({
     return {
       pause: run.pause,
       approved: !beforeApproval(plan),
-      others: agentsNow(id, terminals).filter((a) => a.quest === null && (a.busy || a.waits) && a.name !== except && !run.starting[a.name]).length + starting.filter(([, s]) => s.counts).length,
+      others: agentsNow(id, terminals).filter((a) => a.extra && (a.busy || a.waits) && a.name !== except && !run.starting[a.name]).length + starting.filter(([, s]) => s.counts).length,
       starting: starting.filter(([, s]) => !s.confirmed).length,
       memory: { free },
       noQuota: (task, lane) => {
@@ -3065,7 +3073,7 @@ export function createServer({
     if (entry.kind === 'paused' || entry.kind === 'resumed') return false;
     return withSwarmLock(appHome, id, () => {
       const { pause, held } = readRun(appHome, id);
-      if (!pause || !sq.holdsWake(pause, agentsNow(id, terminals), { to: target, fromPerson: entry.as_person === true })) return false;
+      if (!pause || !sq.holdsWake(pause, agentsNow(id, terminals, { anyway: true }), { to: target, fromPerson: entry.as_person === true })) return false;
       if (!held.some((h) => h.seq === entry.seq && h.to === target)) updateRun(appHome, id, (r) => { r.held.push({ seq: entry.seq, to: target }); });
       return true;
     });
@@ -3078,7 +3086,7 @@ export function createServer({
     const same = (a) => (b) => a.seq === b.seq && a.to === b.to;
     const due = withSwarmLock(appHome, id, () => {
       const { pause, held } = readRun(appHome, id);
-      const agents = agentsNow(id, terminals);
+      const agents = agentsNow(id, terminals, { anyway: true });
       const free = held.filter(({ to }) => !sq.holdsWake(pause, agents, { to }));
       if (free.length) updateRun(appHome, id, (r) => { r.held = r.held.filter((h) => !free.some(same(h))); });
       return free;
@@ -3122,7 +3130,7 @@ export function createServer({
       const paused = sq.pausedBy(pause, quest?.id ?? null);
       const answer = { swarmId: id, sideQuest: quest?.id ?? null, paused, ...(paused === 'quota' && pause.quota.until ? { until: pause.quota.until } : {}), changed: was === resume };
       if (was !== resume) return { answer };
-      const agents = agentsNow(id, terminals).filter((a) => !quest || a.quest === quest.id);
+      const agents = agentsNow(id, terminals, { anyway: !quest }).filter((a) => !quest || a.quest === quest.id);
       const leads = [...(quest && !quest.direct ? [] : [['coordinator', coordinator]]), ...agents.filter((a) => a.coordinator).map((a) => [a.name, members[a.name]])].filter(([, m]) => m && m.status !== 'killed');
       const what = quest ? `the side quest "${quest.name}"` : 'the quest';
       const text = !resume ? `The person paused ${what}. Are you at work? Finish the step you are in, save it as a local commit, post your result with kind "done", then rest. Start nobody. Only the person resumes.`
@@ -3280,6 +3288,20 @@ export function createServer({
     return behind;
   }
 
+  /** Of these rows of the list, the files whose newest content is not in the main working tree yet, because nobody merged it. */
+  async function notMerged(lists, rows) {
+    const left = [];
+    for (const [i, root] of lists.roots.entries()) {
+      const mine = rows.filter((f) => f.repo === lists.repos[i]);
+      if (!mine.length) continue;
+      const git = gitIn(root.at);
+      const head = await headOf(root.at);
+      const behind = await behindOf(git, mine, head) ?? [];
+      for (const f of mine) if (behind.includes(f.path) && (await git(['merge-base', '--is-ancestor', f.commits.at(-1), head])).code === 1) left.push(f.path);
+    }
+    return left.length ? `${left[0]}${left.length > 1 ? ` and ${left.length - 1} more` : ''} ${left.length > 1 ? 'are' : 'is'} not merged into the main working tree yet` : null;
+  }
+
   /** What a builder made: its commit and the files in it with content the lists do not have yet. Throws when it is not committed. */
   async function builtBy(plan, lists, member) {
     const git = gitIn(member.worktreePath);
@@ -3351,6 +3373,9 @@ export function createServer({
       const mine = rows.filter((f) => f.repo === t.repo);
       if (mine.length) checks.push({ commit: t.commit, repo: t.main, files: mine.map((f) => f.path), behind: await behindOf(t.git, mine, t.commit) });
     }
+    // Not older code but work that nobody merged: testing the newest commit once more would not help.
+    const waits = await notMerged(lists, [...rows, ...lists.files.filter((f) => given.some((c) => f.quests.includes(lists.cases.find((x) => x.id === c.id)?.quest)))].filter((f) => tested.some((t) => t.repo === f.repo)));
+    if (waits) throw new Error(`Not posted: ${waits}, so what you tested does not have it. The coordinator who started you merges it; then test the new commit.`);
     const cases = [];
     for (const c of given) {
       const about = lists.cases.find((x) => x.id === c.id);
@@ -3441,7 +3466,9 @@ export function createServer({
     const lists = readLists(appHome, id);
     const facts = { ...nowOf(id, { terminals, free }), live: aliveIn(id, terminals), who };
     const step = sq.nextStep(lists, { ...facts, changed: null });
-    return step.do === 'recheck' ? sq.nextStep(lists, { ...facts, changed: await changedNow(id, lists) }) : step; // git is only asked when it matters
+    if (step.do === 'recheck') return sq.nextStep(lists, { ...facts, changed: await changedNow(id, lists) }); // git is only asked when it matters
+    const waits = step.do === 'start' && step.lane !== 'builder' && await notMerged(lists, lists.files.filter((f) => f.tasks.includes(step.task)));
+    return waits ? { ...step, text: `${waits}: merge its builder's branch first. ${step.text}` } : step;
   }
   /** Everybody of this quest who is awake or rests, and those being started. An empty `terminals` means that hc did not answer: then nobody counts as gone. */
   function aliveIn(id, terminals) {
@@ -4031,20 +4058,21 @@ export function createServer({
 
   /** `selected.hallView`: what the Hall shows of side quests and Pause (hallView in side-quests.mjs), { error } in words for the person, or null when there is neither. */
   async function hallNow(id, members) {
+    const terminals = await listHcTerminals();
+    const live = aliveIn(id, terminals);
     try {
       const lists = readLists(appHome, id);
       if (!lists && !sq.pausedBy(readRun(appHome, id).pause)) return null;
-      const terminals = await listHcTerminals();
-      const rows = Object.entries(members).filter(([, m]) => m && m.status !== 'killed');
       return sq.hallView(lists, {
         ...nowOf(id, { terminals, free: lists ? await freeMemory() : null }),
-        live: aliveIn(id, terminals),
-        needs: rows.filter(([, m]) => m.dialog || m.liveStatus === 'blocked').map(([name]) => name),
-        alsoBusy: agentsNow(id, terminals).filter((a) => a.quest === null && a.busy).map((a) => a.name),
-        stepOf: Object.fromEntries(Object.entries(members).filter(([, m]) => m?.step).map(([name, m]) => [name, m.step])),
+        agents: agentsNow(id, terminals),
+        live,
+        needs: Object.entries(members).filter(([, m]) => m && m.status !== 'killed' && (m.dialog || m.liveStatus === 'blocked')).map(([name]) => name),
       });
-    } catch {
-      return { error: 'The saved lists of the side quests cannot be read, so they are not shown here. No work is lost: ask the coordinator to repair the lists.' };
+    } catch (e) {
+      let shown = {}; // a pause is shown also when the lists cannot be
+      try { shown = sq.hallView(null, { pause: readRun(appHome, id).pause, agents: agentsNow(id, terminals, { anyway: true }), live }); } catch {}
+      return { error: e.todo ? e.message : 'The side quests cannot be shown just now. No work is lost.', ...shown };
     }
   }
 
@@ -4342,7 +4370,7 @@ async function runCli(argv) {
         withSwarmLock(appHome, s.swarmId, () => fs.renameSync(path.join(base, s.swarmId), path.join(archive, s.swarmId)));
         moved.push(s.swarmId);
       }
-      if (left.length) throw Object.assign(new Error(left.map((e) => e.message).join('\n')), { noRecord: left.some((e) => e.noRecord) });
+      if (left.length) throw Object.assign(new Error(left.map((e) => e.message).join('\n')), { noRecord: left.some((e) => e.noRecord), todo: left.map((e) => e.todo).filter(Boolean).join('\n') });
       console.log(JSON.stringify({ ok: true, data: { archived: moved, records } }));
       return 0;
     } catch (e) {

@@ -50,12 +50,15 @@ const holds = (dir, files) => {
   try { return fs.readdirSync(dir).length === Object.keys(files).length && Object.entries(files).every(([name, text]) => fs.readFileSync(path.join(dir, name), 'utf8') === text); } catch { return false; }
 };
 
+const WHY = { EACCES: 'it is locked', EPERM: 'it is locked', EROFS: 'it is locked', ENOSPC: 'the disk is full', EEXIST: 'a file is where the folder should be', ENOTDIR: 'a file is where the folder should be' };
+
 /**
  * Writes the files to `<base>/<id>` in the first of `places` ([{ base, note }]) that takes them: { dir, note }. A folder
  * with other content stays, and this copy goes beside it. Throws when no place takes them; never leaves half a copy.
  */
 export function saveRecord(places, id, files) {
   const failed = [];
+  const said = []; // what the system said, for an agent
   for (const { base, note } of places) {
     const fresh = path.join(base, `.${id}-${process.pid}`);
     try {
@@ -73,8 +76,9 @@ export function saveRecord(places, id, files) {
       }
     } catch (e) {
       try { fs.rmSync(fresh, { recursive: true, force: true }); } catch {}
-      failed.push(`${base} could not be written (${e.message})`);
+      failed.push(`${base} could not be written: ${WHY[e.code] ?? 'the Mac refused it'}`);
+      said.push(e.message);
     }
   }
-  throw new Error(failed.join('; '));
+  throw Object.assign(new Error(failed.join('; ')), { todo: said.join('; ') });
 }

@@ -320,7 +320,7 @@ const NEW_RUN = () => ({ pause: null, limit: null, runs: 0, starting: {}, held: 
 const mustExist = (appHome, swarmId) => { if (!fs.existsSync(swarmPaths(appHome, swarmId).plan)) throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`); };
 /** A saved file that has to be readable: a damaged one must never look like "nothing saved". */
 function readWhole(file, what) {
-  try { return readJson(file, null); } catch (e) { throw damaged(`${what} cannot be read (${file}: ${e.message}).`); }
+  try { return readJson(file, null); } catch (e) { throw damaged(`${what} cannot be read.`, `${file}: ${e.message}`); }
 }
 
 export const readRun = (appHome, swarmId) => ({ ...NEW_RUN(), ...readWhole(swarmPaths(appHome, swarmId).run, 'How the quest is paused') });
@@ -337,7 +337,7 @@ export function readLists(appHome, swarmId, plan = readPlan(appHome, swarmId)) {
   if (!plan?.sideQuests) return null;
   const file = swarmPaths(appHome, swarmId).sideQuests;
   const lists = readWhole(file, 'The saved side quests');
-  if (lists === null) throw damaged(`The saved side quests are gone (${file}).`);
+  if (lists === null) throw damaged('The saved side quests are gone.', file);
   return whole(lists);
 }
 export const writeLists = (appHome, swarmId, lists) => withSwarmLock(appHome, swarmId, () => {

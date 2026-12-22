@@ -145,7 +145,7 @@ test('an older session that saves plan.json without knowing about Pause does not
 test('a damaged pause file starts nobody and says which file', async () => {
   const s = await setup().approve();
   fs.writeFileSync(path.join(s.appHome, 'data', 'herdr-swarm', s.id, 'run.json'), '{"pause":');
-  await assert.rejects(s.add('build', { workspace: 'split', step: '1' }), /cannot be read.*run\.json/);
+  await assert.rejects(s.add('build', { workspace: 'split', step: '1' }), (e) => /How the quest is paused cannot be read/.test(e.message) && /run\.json/.test(e.todo));
   assert.deepEqual(s.started(), []);
 });
 
@@ -532,13 +532,13 @@ test('git that does not answer: a result for the lists is refused for now, not k
 
 test('what the panel shows is in words for a person; what an agent should do is a field of its own', async () => {
   const s = await running();
-  const agentWords = /Start nobody|withoutRecord|force: true|--seen|swarm_/;
+  const agentWords = /JSON|EEXIST|ENO|Start nobody|withoutRecord|force: true|--seen|swarm_/;
   const lists = path.join(s.appHome, 'data', 'herdr-swarm', s.id, 'side-quests.json');
   const good = fs.readFileSync(lists, 'utf8');
   for (const [text, words] of [['{"half', /cannot be read/], ['{}', /are damaged/]]) {
     fs.writeFileSync(lists, text);
     const r = await s.cli(['pause', s.id, 'Trust'], inShell);
-    assert.deepEqual([r.ok, words.test(r.error), agentWords.test(r.error), r.todo], [false, true, false, 'Start nobody and put the file back from a copy.'], r.error);
+    assert.deepEqual([r.ok, words.test(r.error), agentWords.test(r.error), /^Start nobody and put the file back from a copy\./.test(r.todo)], [false, true, false, true], r.error);
   }
   await assert.rejects(s.side('next', {}, 'housec'), (e) => /damaged/.test(e.message) && /Start nobody/.test(e.todo));
   fs.writeFileSync(lists, good);

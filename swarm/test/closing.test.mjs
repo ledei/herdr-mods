@@ -116,7 +116,7 @@ test('the project folder cannot be written: the fallback takes it; when both fai
   assert.equal(r.record.dir, saved.back);
   assert.match(r.record.note, /shop.*could not be written/s);
   fs.writeFileSync(path.join(q.appHome, 'data/quest-records'), 'a file in the way');
-  for (const args of [{}, { force: true }]) await assert.rejects(q.close(args), (e) => e.noRecord === true && /Not closed: [\s\S]*could not be saved[\s\S]*Nobody was stopped/.test(e.message) && !/withoutRecord/.test(e.message) && /withoutRecord: true/.test(e.todo));
+  for (const args of [{}, { force: true }]) await assert.rejects(q.close(args), (e) => e.noRecord === true && /Not closed: [\s\S]*could not be saved[\s\S]*Nobody was stopped/.test(e.message) && /without saving loses its plan, report, decisions and test results for good/.test(e.message) && !/withoutRecord|EEXIST|ENOTDIR/.test(e.message) && /withoutRecord: true/.test(e.todo));
   assert.equal(q.open(), true);
   assert.deepEqual(q.killed, []);
   const forced = await q.close({ withoutRecord: true });

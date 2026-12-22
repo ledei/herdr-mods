@@ -676,7 +676,7 @@ test('hall: exactly the fields side-view reads, and what is not known is left ou
 
 test('hall: who belongs to which side quest, also when they are finished; the newest one counts', () => {
   const s = go(begin(), '1', 'builder', 'b1');
-  const members = (stepOf) => sq.hallView(s, { stepOf }).members;
+  const members = (stepOf) => sq.hallView(s, { agents: sq.everybody(s, Object.entries(stepOf).map(([name, step]) => ({ name, step }))) }).members;
   assert.deepEqual(members({ b1: '1', tries: '3', helper: null, stranger: '99' }), { b1: 's1', tries: 's2', house: 's1', trust: 's2' });
   assert.equal(members({ b1: '3' }).b1, 's2', 'the same name again in another side quest');
 });
@@ -684,7 +684,7 @@ test('hall: who belongs to which side quest, also when they are finished; the ne
 test('hall: a task without a house has no tab, and a list of only such tasks shows none', () => {
   const list = begin(STEPS.slice(0, 3), [1, 2, 3].map((n) => ({ name: `T${n}`, steps: `${n}` })), { kind: 'separate tasks', journey: '' });
   assert.deepEqual(sq.hallView(list, { live: [] }).sideQuests, []);
-  assert.deepEqual(sq.hallView(go(list, '1', 'builder', 'b1'), { stepOf: { b1: '1' } }).members, {}, 'its agents are in the main hall');
+  assert.deepEqual(sq.hallView(go(list, '1', 'builder', 'b1'), {}).members, {}, 'its agents are in the main hall');
 });
 
 // ---- Post 125: a finished side quest is one that works now ----
