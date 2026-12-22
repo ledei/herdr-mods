@@ -189,8 +189,11 @@ function troubleOf(selected, name, m) {
   return last?.kind === "blocked" || selected.stall?.unreadMentions?.[name]?.length ? "stuck" : null;
 }
 
-/** Also a done post older than the newest posts the panel gets. */
-const everDone = (selected, name) => hasDonePost([...(selected.earlierPosts || []), ...(selected.posts || [])], name);
+/**
+ * Also a done post older than the newest posts the panel gets: `earlierDone` has those of every member. It is a field of its
+ * own because earlierPosts also decides which steps are finished and whether fix work still runs.
+ */
+const everDone = (selected, name) => hasDonePost([...(selected.earlierDone || []), ...(selected.earlierPosts || []), ...(selected.posts || [])], name);
 const isClosed = (m) => m?.live?.state === "finished";
 
 /**

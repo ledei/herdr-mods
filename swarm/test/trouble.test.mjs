@@ -83,3 +83,15 @@ test("the line at the top never names a crashed agent as working, or as next", (
   assert.equal(line({ a: { ...died, status: "killed" }, other: member({ status: "killed" }) }), "Quest ended");
   assert.equal(view({ a: died }).progress.steps.find((x) => x.owner === "a").status, "working", "the plan's own list is left as it is");
 });
+
+test("earlierDone: an old done report of any member, for the Hall alone; it finishes no step and hides no running work", () => {
+  const closed = member({ live: live(null, "finished", "exited") }), fixer = member({ terminal: "t3", status: "working", live: live("working") });
+  for (const p of [{ kind: "done", text: "Fixed." }, { kind: "message", text: "@coordinator a done: it works" }, { kind: "review", text: "VERIFIED, all good" }]) {
+    const st = view({ a: closed }, [{ from: "other" }], { selected: { earlierDone: [{ from: "a", ...p }] } });
+    assert.deepEqual([of(st).trouble, of(st).status], [null, "done"], JSON.stringify(p));
+  }
+  assert.equal(trouble({ live: live(null, "finished", "exited") }, [], { selected: { earlierDone: [{ from: "a", kind: "message", text: "Not done yet" }] } }), "crashed", "words that only mention it are no report");
+  const plan = { planSteps: [{ id: 1, title: "Build it", workers: ["other"] }] };
+  const run = (more) => view({ fixer }, [{ from: "other", kind: "done" }], { selected: { ...plan, ...more } }).progress;
+  assert.equal(run({ earlierDone: [{ from: "fixer", kind: "done", text: "Fixed." }] }).extra.running, 1, "it works again: Complete quest must not be offered");
+});
