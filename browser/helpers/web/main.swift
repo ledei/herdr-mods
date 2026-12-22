@@ -27,7 +27,8 @@ let app = HerdrApp.shared
 setvbuf(stdout, nil, _IOLBF, 0)
 let args = CommandLine.arguments
 func arg(_ name: String) -> String? { if let i = args.firstIndex(of: name), i + 1 < args.count { return args[i + 1] }; return nil }
-guard let herdrPid = arg("--herdr-pid").flatMap({ pid_t($0) }), let portFile = arg("--port-file") else {
+let herdrPid = arg("--herdr-pid").flatMap { pid_t($0) } ?? 0, portFile = arg("--port-file") ?? "" // globals, not guard bindings: agent.swift reaches them
+if herdrPid == 0 || portFile.isEmpty {
   FileHandle.standardError.write("usage: herdr-web --herdr-pid <pid> --port-file <path> [--ephemeral]\n".data(using: .utf8)!)
   exit(2)
 }
@@ -750,11 +751,11 @@ func hexColor(_ h: String) -> NSColor? {
   guard t.count >= 6, let v = UInt32(t.prefix(6), radix: 16) else { return nil }
   return NSColor(srgbRed: CGFloat((v >> 16) & 255) / 255, green: CGFloat((v >> 8) & 255) / 255, blue: CGFloat(v & 255) / 255, alpha: 1)
 }
-func blankHTML() -> String {
-  let c = themeBg.usingColorSpace(.sRGB) ?? themeBg
-  let hex = String(format: "#%02x%02x%02x", Int(c.redComponent * 255), Int(c.greenComponent * 255), Int(c.blueComponent * 255))
-  return "<html><body style=\"margin:0;background:\(hex)\"></body></html>"
+func hexOf(_ color: NSColor) -> String {
+  let c = color.usingColorSpace(.sRGB) ?? color
+  return String(format: "#%02x%02x%02x", Int(c.redComponent * 255), Int(c.greenComponent * 255), Int(c.blueComponent * 255))
 }
+func blankHTML() -> String { "<html><body style=\"margin:0;background:\(hexOf(themeBg))\"></body></html>" }
 func isDark(_ c: NSColor) -> Bool {
   let s = c.usingColorSpace(.sRGB) ?? c
   return 0.2126 * s.redComponent + 0.7152 * s.greenComponent + 0.0722 * s.blueComponent < 0.5
@@ -1330,7 +1331,7 @@ func hello(_ c: Conn, _ m: [String: Any]) {
     guard validGroup(g) else { c.send(["ev": "hello", "v": 2, "role": "agent", "error": "bad group"]); c.close(); return }
     c.role = "agent"; c.group = g
     c.name = m["name"] as? String ?? "cli"; c.terminal = m["terminal"] as? String
-    groups[g]?.name = c.name // the last name seen wins
+    if m["name"] is String { groups[g]?.name = c.name } // the last name seen wins; `herdr-panel shot` gives none
     c.send(["ev": "hello", "v": 2, "role": "agent", "group": g])
   case "cookies"? where v >= 2:
     c.role = "cookies"

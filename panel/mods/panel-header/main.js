@@ -5,11 +5,12 @@
 // state.js and sizes.js are copied in by install.sh (panel/lib).
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, panes, openOverlay, theme, shared, setShared, layout, keys, run, checking, notify, readTextFile, writeTextFile, appHome, window, exec, watchFolder, terminals, hc } from "herdr";
+import { spaces, panes, openOverlay, theme, shared, setShared, layout, keys, run, checking, notify, settings, readTextFile, writeTextFile, appHome, window, exec, watchFolder, terminals, hc } from "herdr";
 import { PANELS, seen, record, ask, resolveTarget, offer, hint, migrateMem, panelOf, isAgentTab, activePayload, tabFor } from "./state.js";
 import { emptyOwners, applyOp, openPlan, take, release, freshAsks, memberNames, panelLine, trustedAsk, whoAmong, validOwners, PAUSE_OPS, sweep, ended, follow, agentAt, agentsIn, resume, closesPaused } from "./owners.js";
 import { questLog, eventsCommand } from "./qlog.js";
 import { sizeCmds, withSizes } from "./sizes.js";
+import { panelRect } from "./place.js";
 import { devlog } from "./devlog.js";
 const log = devlog("panel-header");
 const LOADED = new Date().toISOString(); // module code runs once per source version: a new value means a reload
@@ -84,12 +85,34 @@ export default class PanelHeader extends View {
         try {
           const text = await readTextFile(`${dir}/${name}`); // a failed read throws: not seen, so the next scan reads it again
           this.seenAsks.add(name);
-          const req = await this.trusted(JSON.parse(text ?? ""));
+          const raw = JSON.parse(text ?? "");
+          if (raw?.op === "place") { await this.answerPlace(raw.ref); continue; }
+          const req = await this.trusted(raw);
           if (req && (PAUSE_OPS.has(req.op) || Number(name.slice(0, 14)) >= this.askStart)) this.queue.push(req);
         } catch (e) { log.error("ask-file", e); }
       }
     } catch (e) { log.error("scan-asks", e); }
     this.scanning = false;
+  }
+
+  // `herdr-panel shot` asks where the panel is and what it shows now: answered in data/panel/place/<ref>.json, which it
+  // deletes. No page's title or address is in it. `titled`: the Browser tabs whose title the header draws.
+  async answerPlace(ref) {
+    if (!/^[0-9a-f]{16}$/.test(ref ?? "")) return;
+    const { tree, s } = this.look(), entry = this.mem.tabs?.[s.space], web = shared("browser.tabs") ?? {};
+    const active = (s.session && entry?.sessions?.[s.session]?.active) || entry?.active;
+    const zoom = settings().zoom ?? 1;
+    let vp = null;
+    try { vp = globalThis.window.viewport_size(); } catch {}
+    const answer = {
+      shown: Boolean(s.ok && s.shown), panel: s.active ?? null, tab: active && panelOf(active) === s.active ? active : s.active ?? null,
+      rect: panelRect(tree, this.width, vp, zoom), header: this.height, vw: vp?.width, vh: vp?.height,
+      titled: s.ids?.includes("browser") ? [...(entry?.open ?? []).filter((id) => web.titles?.[id] && web.titles[id] !== "Browser"), ...(web.agents ?? []).map((a) => a.tabId)].filter((id) => panelOf(id) === "browser") : [],
+      herdr: Number((await exec("/bin/sh", ["-c", "echo $PPID"])).stdout) || null,
+    };
+    const dir = `${appHome()}/data/panel/place`;
+    await exec("/bin/mkdir", ["-p", "-m", "700", dir]);
+    await writeTextFile(`${dir}/${ref}.json`, JSON.stringify(answer), null);
   }
 
   // A request file is anyone's: it may ask for a panel, take or release, never allow or takeback (the person's own
@@ -507,7 +530,7 @@ export default class PanelHeader extends View {
     };
     const button = (id, icon, tip, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6)
       .text_color(t.muted).hover((st) => st.bg(t.hover).text_color(t.foreground)).tooltip(tip).child(svg(icon).size(14)).on_mouse_down("left", action);
-    return h_flex().id("panel-header").size_full().min_w(0).px(6).gap(2).items_center().bg(t.background).border_b(1).border_color(t.border)
+    return h_flex().id("panel-header").on_size_change((size) => { this.width = size.width; this.height = size.height; }).size_full().min_w(0).px(6).gap(2).items_center().bg(t.background).border_b(1).border_color(t.border)
       .child(h_flex().id("panel-tabs").min_w(0).gap(2).items_center().overflow_x_scrollbar().children(open.map(tab)))
       // The + menu opens under the button (a click event has no position: the press has its bounds).
       .when(menu.length > 0, (el) => el.child(button("panel-add", "mods/panel-header/plus.svg", "Add panel", (e) => {

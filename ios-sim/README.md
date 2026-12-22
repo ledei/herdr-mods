@@ -152,7 +152,8 @@ herdr-simulator call simulator_describe '{"device":"Pixel_9"}'
   booted one.
 - **view** says which device the Simulator panel shows, and adds a screenshot when it is booted. It reads
   `<home>/data/ios-sim/shown.json`, which the helper writes when it attaches a device and removes when it detaches or
-  exits, so a closed or hidden panel shows none.
+  exits, so a closed or hidden panel shows none. For the panel as the person sees it, turned and fitted, use
+  `herdr-panel shot`: it asks the helper (`view` in `Overlay.swift`) when shown.json says it can answer (`view: true`).
 - **shutdown** refuses a device started outside herdr-simulator unless `force` is set: an Android emulator without
   gRPC (Android Studio), or an iOS simulator that `herdr-simulator boot` did not start (Xcode, Simulator.app, the
   Simulator panel). It keeps the iOS ones it booted in `<home>/data/herdr-simulator/started.json`.

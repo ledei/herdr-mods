@@ -1,0 +1,58 @@
+// Where the side panel is, and what panel-header says of it to `herdr-panel shot`.   node --test panel/test/shot-header.test.mjs
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { host } from "./host.mjs";
+import { emptyOwners, askFileName } from "../lib/owners.js";
+import { panelRect } from "../lib/place.js";
+const { default: PanelHeader } = await import("../mods/panel-header/main.js");
+
+const VP = { width: 1000, height: 700 };
+const body = (more = {}) => ({ id: "panel-body", type: "stack", children: [{ id: "browser" }], ...more });
+
+test("the panel's place: what is right of it, above and below it, with gaps, padding and zoom", () => {
+  assert.deepEqual(panelRect({ type: "row", children: [{ id: "a" }, body()] }, 300, VP, 1), { x: 700, y: 0, w: 300, h: 700 });
+  const tree = { type: "column", padding: [4, 6], gap: 2, children: [{ id: "bar", size: { px: 30 } }, { id: "gone", hidden: true }, { type: "row", gap: 8, children: [{ id: "a" }, { type: "column", children: [body()] }, { id: "rail", size: { px: 50 } }] }, { id: "foot", size: { px: 20 } }] };
+  assert.deepEqual(panelRect(tree, 300, VP, 1), { x: 1000 - 6 - 58 - 300, y: 36, w: 300, h: 700 - 36 - 26 });
+  assert.deepEqual(panelRect(tree, 300, VP, 2), { x: 1000 - 128 - 300, y: 72, w: 300, h: 700 - 72 - 52 });
+});
+
+test("a place that cannot be told is null, never a guess", () => {
+  assert.equal(panelRect({ type: "row", children: [body(), { id: "b", size: { weight: 1 } }] }, 300, VP, 1), null);
+  assert.equal(panelRect({ type: "stack", children: [body()] }, 300, VP, 1), null);
+  assert.equal(panelRect({ type: "row", children: [body()] }, undefined, VP, 1), null);
+  assert.equal(panelRect({ type: "row", children: [body()] }, 300, null, 1), null);
+  assert.equal(panelRect({ type: "row", children: [{ id: "x" }] }, 300, VP, 1), null);
+  assert.equal(panelRect({ type: "row", children: [body()] }, 1200, VP, 1), null);
+});
+
+const REF = "0123456789abcdef";
+let n = 0;
+async function answer({ req = { op: "place", ref: REF }, hidden = false, active = "browser", tab = "browser:1" } = {}) {
+  Object.assign(host, { home: "/h", files: {}, hc: [], runs: [], terminals: [], stored: { owners: JSON.stringify(emptyOwners()), tabs: JSON.stringify({ seq: 5, closed: [], tabs: { s1: { open: ["browser:1", "browser:2", "browser:3", "atelier:1"], active: tab, last: {} } } }) },
+    shared: { "browser.tabs": { titles: { "browser:1": "Secret page", "browser:2": "Browser", "browser:3": "Other secret" }, agents: [{ tabId: "browser-agent:t:t9:a1", title: "Agent page" }] } },
+    spaces: [{ id: "s1", active: true, tabs: [{ id: "tab1", active: true }] }], panes: [{ pane: "p1", tab: "tab1", terminal: "t9" }],
+    layout: { id: "root", type: "row", children: [{ id: "work" }, { id: "panel", type: "column", hidden, children: [{ ...body(), active, children: ["browser", "atelier", "simulator", "prs"].map((id) => ({ id })) }] }] } });
+  globalThis.window = { viewport_size: () => VP };
+  const h = new PanelHeader(), cx = { notify() {}, spawn: (f) => { void f(cx); }, timer: { every() {} } };
+  h.init({}, cx);
+  h.width = 300; h.height = 36;
+  const before = JSON.stringify(host.shared["panel.owners"] ?? null);
+  host.files[`/h/data/panel/ask/${askFileName(Date.now(), `p${++n}`)}`] = JSON.stringify({ at: Date.now(), ...req });
+  await h.scanAsks();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(h.queue.length, 0, "not a take, a use or anything else for the map");
+  assert.equal(JSON.stringify(host.shared["panel.owners"] ?? null), before);
+  return Object.entries(host.files).filter(([f]) => f.startsWith("/h/data/panel/place/"));
+}
+
+test("panel-header answers with the place, the tab, and which Browser tabs have their title in the header", async () => {
+  const [[file, text], ...rest] = await answer();
+  assert.deepEqual([file, rest], [`/h/data/panel/place/${REF}.json`, []]);
+  assert.deepEqual(JSON.parse(text), { shown: true, panel: "browser", tab: "browser:1", rect: { x: 700, y: 0, w: 300, h: 700 }, header: 36, vw: 1000, vh: 700, titled: ["browser:1", "browser:3", "browser-agent:t:t9:a1"], herdr: null });
+  assert.doesNotMatch(text, /secret|page/i, "never a title");
+});
+
+test("a closed panel is said to be closed; a name that is not ours is not answered", async () => {
+  assert.equal(JSON.parse((await answer({ hidden: true }))[0][1]).shown, false);
+  for (const ref of ["../../x", "", undefined, `${REF}0`, REF.toUpperCase()]) assert.deepEqual(await answer({ req: { op: "place", ref } }), []);
+});

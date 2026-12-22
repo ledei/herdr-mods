@@ -267,15 +267,17 @@ func navigate(_ t: Tab, _ j: Job) {
   wait.nav = start()
 }
 
-func screenshot(_ t: Tab, _ j: Job, _ done: (([String: Any]) -> Void)? = nil) {
+/// One pixel per CSS px, or with `onScreen` as many as the page takes on the person's display. What lies over the page (the
+/// cursor) is not in it: a view of ours that should be, is drawn right after `img.draw`.
+func screenshot(_ t: Tab, _ j: Job, onScreen: Bool = false, _ done: (([String: Any]) -> Void)? = nil) {
   let w = t.web, b = w.bounds
   let cfg = WKSnapshotConfiguration()
   cfg.rect = b
-  let z = max(0.1, w.pageZoom)
+  let z = onScreen ? 1 / (w.window?.backingScaleFactor ?? 1) : max(0.1, w.pageZoom)
   let W = Int((b.width / z).rounded()), H = Int((b.height / z).rounded())
   cfg.snapshotWidth = NSNumber(value: Double(W))
   w.takeSnapshot(with: cfg) { img, err in
-    // Snapshots come at the screen's scale even with snapshotWidth: draw again at one pixel per CSS px.
+    // Snapshots come at the screen's scale even with snapshotWidth: draw again at the size wanted.
     guard let img = img, W > 0, H > 0, let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: W, pixelsHigh: H, bitsPerSample: 8, samplesPerPixel: 4,
                                                                     hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else {
       j.fail("screenshot failed: \(err?.localizedDescription ?? "no image")"); return
@@ -542,6 +544,19 @@ func selectElement(_ g: Group, _ j: Job) {
 
 // MARK: view (§8): what the user sees in the panel, on a tab the user pointed at. Read-only: no input, no script.
 
+/// Where the page is, for `herdr-panel shot`, in points from the top left of Herdr's window: `page` the web view (inset in
+/// mobile view), `clip` our window, the part of it on screen, `bg` its colour around the page, `herdr` Herdr's window. Nil
+/// while the page is not on screen; a hidden tab has none.
+func pagePlace(_ t: Tab) -> [String: Any]? {
+  guard winShown, t.web.window === win, let h = herdrWindow()?.bounds, let c = win.contentView else { return nil }
+  let screenH = NSScreen.screens.first?.frame.height ?? 0
+  func box(_ r: NSRect) -> [String: Double] {
+    let s = win.convertToScreen(c.convert(r, to: nil))
+    return ["x": s.minX - h.minX, "y": screenH - s.maxY - h.minY, "w": s.width, "h": s.height]
+  }
+  return ["page": box(t.web.frame), "clip": box(c.bounds), "bg": hexOf(win.backgroundColor), "herdr": ["w": h.width, "h": h.height]]
+}
+
 var viewing = 0 // in flight: a closing panel waits for them too
 func view(_ c: Conn, _ j: Job) {
   guard Date() < leaseUntil else { j.fail("view needs the herdr Browser panel open: it shows what the user sees there"); return }
@@ -557,14 +572,18 @@ func view(_ c: Conn, _ j: Job) {
       j.fail("the user has not pointed at this tab; ask them to pick something with Select in the Browser panel (it lets agents see that tab for 15 minutes)"); return
     }
   }
+  let placed = j.args["place"] as? Bool == true, at = placed ? pagePlace(cur) : nil
+  if placed && at == nil { j.fail("the page in the Browser panel is not on screen now"); return }
   viewing += 1
   j.onDone = { viewing -= 1 }
   DispatchQueue.main.asyncAfter(deadline: .now() + limit(j)) { if !j.done { timedOut(j) } }
   var extra: [String: Any] = ["url": url.absoluteString, "title": cur.web.title ?? "", "own": own]
   if let p = cur.pick { extra["pick"] = ["xml": p.xml, "url": p.url, "at": ms(p.at)] }
-  screenshot(cur, j) { d in
+  if let at = at { extra["place"] = at }
+  screenshot(cur, j, onScreen: placed) { d in
     // The panel moved on while the snapshot was taken: the picture may be of a page agents may no longer see.
     guard current === cur, loaded(cur) == url, own || userVisible(cur) else { j.fail("the page in the Browser panel changed; call view again"); return }
+    if placed, at! as NSDictionary != pagePlace(cur) as NSDictionary? { j.fail("the page in the Browser panel moved; call view again"); return }
     j.reply(d.merging(extra) { $1 })
   }
 }
