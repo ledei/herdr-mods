@@ -520,17 +520,18 @@ export function panelLine(o, tab, { agents = [], names = {}, now, keys = {}, mar
     if (e?.mode === "driving-yours" || p.drive) return { mode: "drive", ...line, text: head, sub: stuck ? tried : `You stepped in. ${waits}` };
     return { mode: "own", ...line, text: stuck ? `${head}: ${tried[0].toLowerCase()}${tried.slice(1)}.` : `${head}. ${waits}` };
   }
+  const drawn = marks[key] ? { marks: true } : {};
   if (e?.mode === "driving-yours") {
     const name = e.agent?.name ?? e.driver;
     const sub = [`Quest: ${e.questTitle || e.quest || "none"}`, e.why].filter(Boolean).join(" · ");
-    return { mode: "drive", tab, agent: name, provider: e.agent?.provider ?? null, text: `${name} is driving this tab`, sub, ...(marks[key] ? { marks: true } : {}) };
+    return { mode: "drive", tab, agent: name, provider: e.agent?.provider ?? null, text: `${name} is driving this tab`, sub, ...drawn };
   }
   if (isAgentTabId(tab) || e?.mode === "own") {
     const a = agents.find((x) => x.tabId === tab);
     if (!a && e?.mode !== "own") return null;
     const who = names[a?.terminal] ?? null;
     const name = who?.name ?? e?.agent?.name ?? a?.agent ?? "An agent";
-    return { mode: "own", tab, agent: name, provider: who?.provider ?? e?.agent?.provider ?? null, text: `${name}'s own tab. Your tabs are untouched.` };
+    return { mode: "own", tab, agent: name, provider: who?.provider ?? e?.agent?.provider ?? null, text: `${name}'s own tab. Your tabs are untouched.`, ...drawn };
   }
   const back = (o?.earlier ?? []).filter((x) => x.tab === tab).at(-1);
   if (back?.why === "taken back" && now - back.at < BACK_MS) {
@@ -539,7 +540,7 @@ export function panelLine(o, tab, { agents = [], names = {}, now, keys = {}, mar
   }
   // An agent works on the device or canvas without driving the tab: said before a pause, so that one moves nothing.
   const at = recent(o ?? {}, key, now)[0];
-  if (at) return { mode: "own", tab, agent: called(at), provider: names[at.by]?.provider ?? at.provider ?? null, text: `${called(at)} is using this ${NOUN[kindOf(key)][0]}.` };
+  if (at) return { mode: "own", tab, agent: called(at), provider: names[at.by]?.provider ?? at.provider ?? null, text: `${called(at)} is using this ${NOUN[kindOf(key)][0]}.`, ...drawn };
   return null;
 }
 

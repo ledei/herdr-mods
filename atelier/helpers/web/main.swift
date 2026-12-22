@@ -503,13 +503,20 @@ func view(_ c: NWConnection, _ m: [String: Any]) {
   }
   if popped { reply(["popped": true]); return }
   guard let at = pagePlace(), let t = current else { reply(["error": "the canvas is not on screen now"]); return }
-  let cfg = WKSnapshotConfiguration()
-  cfg.afterScreenUpdates = true
-  t.web.takeSnapshot(with: cfg) { img, _ in
-    guard let png = img?.tiffRepresentation.flatMap({ NSBitmapImageRep(data: $0) })?.representation(using: .png, properties: [:]) else { reply(["error": "the snapshot failed"]); return }
-    guard current === t, at as NSDictionary == pagePlace() as NSDictionary? else { reply(["error": "the canvas moved"]); return }
-    reply(["place": at, "png": png.base64EncodedString()])
+  var done = false
+  func once(_ fields: [String: Any]) { if !done { done = true; reply(fields) } }
+  // While WebKit counts the page as hidden (off screen, covered) a snapshot sometimes never came. A script first may wake it;
+  // the time limit below is what keeps the asker from waiting for nothing.
+  t.web.evaluateJavaScript("0") { _, _ in
+    let cfg = WKSnapshotConfiguration()
+    cfg.afterScreenUpdates = true
+    t.web.takeSnapshot(with: cfg) { img, _ in
+      guard let png = img?.tiffRepresentation.flatMap({ NSBitmapImageRep(data: $0) })?.representation(using: .png, properties: [:]) else { once(["error": "the snapshot failed"]); return }
+      guard current === t, at as NSDictionary == pagePlace() as NSDictionary? else { once(["error": "the canvas moved"]); return }
+      once(["place": at, "png": png.base64EncodedString()])
+    }
   }
+  DispatchQueue.main.asyncAfter(deadline: .now() + 3) { once(["error": "the canvas did not draw in 3 s"]) }
 }
 
 func handle(_ m: [String: Any], _ c: NWConnection) {

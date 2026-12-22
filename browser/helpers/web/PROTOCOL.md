@@ -475,7 +475,7 @@ Then it takes the screenshot as `screenshot` does and answers `{data, w, h, mime
 
 **`view {"place":true}`** is for `herdr-panel shot`, which puts the page into a picture of the side panel. The checks above come first, so it never says more than `view`. Then:
 - the PNG has the pixels the page takes on the person's display, not one per CSS px;
-- the answer adds `place`: `{"page":R,"clip":R,"bg":"#rrggbb","herdr":{"w":n,"h":n}}`, `R` = `{x, y, w, h}` in points from the top left of Herdr's window. `page` is the web view (inset in mobile view), `clip` the part of the panel `win` covers, `bg` the colour around the page, `herdr` the size of Herdr's window;
+- the answer adds `place`: `{"page":R,"clip":R,"bg":"#rrggbb","tab":T,"changed":ms,"herdr":{"w":n,"h":n}}`, `R` = `{x, y, w, h}` in points from the top left of Herdr's window. `page` is the web view (inset in mobile view), `clip` the part of the panel `win` covers, `bg` the colour around the page, `tab` the tab this is, as the panel names it (`browser:1`, `browser-agent:<group>:<id>`; when it is not the tab the panel's header shows, the caller must leave the page out and cover the title and address), `changed` when the shown tab, its address or its sharing last changed (two views with the same place but another `changed` had something else between them; the panel's address bar can be drawn a moment later than this), `herdr` the size of Herdr's window;
 - while `win` is hidden it fails with `the page in the Browser panel is not on screen now`; if the place changed during the snapshot, with `the page in the Browser panel moved; call view again`.
 An older helper ignores `place` and answers without it: the caller must then leave the page out.
 

@@ -140,7 +140,7 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
   var looked = ms(Date()) // when an agent last read this page (or was told to): see `pausedReason`
   var pick: (xml: String, summary: String, url: String, at: Date)? // the user's last pick here, until the page changes
   // The url of the document on screen. `web.url` runs ahead of it while a load is pending (the old page stays painted).
-  var committedURL: URL?
+  var committedURL: URL? { didSet { noteShown() } }
   // A same-document change (pushState, a hash) is committed once the back-forward list has it and nothing loads:
   // a back or forward navigation can move the list before its page commits.
   func noteCommitted() { if !web.isLoading, web.url == web.backForwardList.currentItem?.url { committedURL = web.url } }
@@ -186,7 +186,7 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
      "loading": web.isLoading, "canBack": web.canGoBack, "canForward": web.canGoForward, "active": group?.active === self,
      "scale": Int((web.pageZoom * 100).rounded())]
   }
-  func emit() { toPanels(event(), legacy: group?.agent == false) }
+  func emit() { noteShown(); toPanels(event(), legacy: group?.agent == false) }
   func navDone(_ failed: String?) { let w = navWait; navWait = nil; w?.done(failed) }
   // A delegate's end of a navigation ends the wait only when it is the wait's own navigation.
   func navEnded(_ n: WKNavigation?, _ failed: String?) { if let w = navWait, w.nav == nil || w.nav === n { navDone(failed) } }
@@ -1013,6 +1013,7 @@ func agentGroup(_ c: Conn) -> Group {
 // `current` goes into `win`, every other tab into `stage`. The view shown before stays under the new one for a moment:
 // a view that changes windows paints white until its next frame.
 func placeViews() {
+  noteShown()
   if let c = current {
     if c.web.superview !== win.contentView {
       c.web.removeFromSuperview()
@@ -1104,6 +1105,7 @@ func loaded(_ t: Tab) -> URL? { t.web.isLoading ? nil : committed(t) }
 func startView(_ t: Tab, secs: Double = viewSecs) {
   guard let h = siteHost(t.committedURL) else { return }
   t.viewHost = h; t.viewUntil = Date().addingTimeInterval(secs)
+  noteShown()
 }
 // The session's end, while it lives: not expired, the tab's page still on the same site, the panel open or hidden
 // for under viewGrace (Herdr hides the page under its palette and menus). `view` itself still needs a live lease.
@@ -1112,7 +1114,7 @@ func viewLive(_ t: Tab) -> Date? {
   return u
 }
 // Ends every session that stopped living: one that ended stays ended, even if the tab comes back to its site.
-func endViews() { for t in groups["user"]?.tabs ?? [] where t.viewUntil != nil && viewLive(t) == nil { t.viewUntil = nil; t.viewHost = nil } }
+func endViews() { for t in groups["user"]?.tabs ?? [] where t.viewUntil != nil && viewLive(t) == nil { t.viewUntil = nil; t.viewHost = nil; noteShown() } }
 // What agents may see of a user tab: a web page on a local host, or one with a live session.
 func userVisible(_ t: Tab) -> Bool {
   guard let h = siteHost(committed(t)) else { return false }
@@ -1439,7 +1441,7 @@ func panelOp(_ c: Conn, _ m: [String: Any]) {
   case "cookies": importCookies(c, m)
   case "show": show(m["group"] as? String ?? "user")
   case "viewEnd": // the user stopped agents seeing that tab (the address bar's chip)
-    if let t = target, t.group?.id == "user" { t.viewUntil = nil; t.viewHost = nil; sendGroups(force: true) }
+    if let t = target, t.group?.id == "user" { t.viewUntil = nil; t.viewHost = nil; noteShown(); sendGroups(force: true) }
   case "viewStart" where ephemeral: // tests only: what a pick does, since a test cannot make a trusted click
     if let t = target, t.group?.id == "user" { startView(t, secs: (m["secs"] as? NSNumber)?.doubleValue ?? viewSecs); sendGroups(force: true) }
   case "clearMarks": if let t = id.flatMap({ tabsById[$0] }) { setMarks(t, []); sendGroups(force: true) } // the bar's button, or its agent ended

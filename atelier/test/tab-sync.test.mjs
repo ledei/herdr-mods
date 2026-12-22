@@ -43,6 +43,7 @@ globalThis.__atelierHooks = {
   layout: () => mockLayout,
   run: () => {},
   agents: () => [],
+  terminals: () => [],
   spaces: () => [],
   panes: () => [],
   focused: () => null,
@@ -81,6 +82,7 @@ const STUBS = {
     export const readTextFile = (p) => globalThis.__atelierHooks.readTextFile(p);
     export const writeTextFile = (p, c) => globalThis.__atelierHooks.writeTextFile(p, c);
     export const agents = () => globalThis.__atelierHooks.agents();
+    export const terminals = () => globalThis.__atelierHooks.terminals();
     export const spaces = () => globalThis.__atelierHooks.spaces();
     export const panes = () => globalThis.__atelierHooks.panes();
     export const focused = () => globalThis.__atelierHooks.focused();
@@ -343,4 +345,68 @@ test("publishTitles says which canvas each tab shows, only from a connected copy
   v.publishTitles();
   assert.deepEqual(sharedStore.get("atelier.tabs").keys, { "atelier:1": "atelier:aaaaaaaaaaaa" });
   assert.deepEqual(Object.keys(sharedStore.get("atelier.tabs").titles).sort(), ["atelier:1", "atelier:2"]);
+});
+
+// ---- the marks agents draw (shell/marks.js): panel.marks, Clear marks, agents that ended ----
+
+function drawnView() {
+  const made = makeView({ act: { atelier: { tab: "atelier:1" }, closed: [] } }), { v, cx } = made;
+  v.tabs = new Map(["atelier:1", "atelier:2", "atelier:3"].map((id, i) => [id, { ...v.getTab("atelier:1"), id, created: true, canvas: { path: `/c/${i}`, id: i < 2 ? "same" : "other" }, marks: [] }]));
+  v.selectedHelperTab = "atelier:1";
+  const drew = (id, by) => v.event({ op: "shell", id, data: { type: "marks", by } }, cx);
+  const cleared = async () => { await v.q; const out = v.sock.sent.filter((m) => m.ref === "shell-marks").map((m) => [m.id, m.args.by]); v.sock.sent.length = 0; return out; };
+  return { ...made, drew, cleared, marks: () => sharedStore.get("panel.marks") };
+}
+
+test("panel.marks has a canvas while it has marks; the other panels' keys stay", () => {
+  const { v, cx, drew, marks } = drawnView();
+  sharedStore.set("panel.marks", { "browser:x": true, "atelier:old": true });
+  drew("atelier:1", ["t7"]);
+  assert.deepEqual(marks(), { "browser:x": true, "atelier:same": true }, "and one of an earlier session goes");
+  sharedStore.set("panel.marks", { ...marks(), "sim:y": true });
+  drew("atelier:3", ["t7", "t8"]);
+  assert.deepEqual(marks(), { "browser:x": true, "sim:y": true, "atelier:same": true, "atelier:other": true });
+  let writes = 0;
+  setSharedImpl = () => { writes++; };
+  drew("atelier:3", ["t8"]);
+  assert.equal(writes, 0, "nothing new to say");
+  setSharedImpl = null;
+  drew("atelier:1", []);
+  assert.deepEqual(marks(), { "browser:x": true, "sim:y": true, "atelier:other": true });
+  sharedStore.set("panel.active", { atelier: { tab: "atelier:1" }, closed: [{ kind: "atelier", id: "atelier:3", at: 5 }] });
+  v.syncPanelTabs(cx);
+  assert.deepEqual(marks(), { "browser:x": true, "sim:y": true }, "its tab closed");
+});
+
+test("Clear marks clears the tab's canvas once per press, in every tab that shows it", async () => {
+  const { v, cx, cleared } = drawnView();
+  v.pollOverlays(cx);
+  assert.deepEqual(await cleared(), []);
+  sharedStore.set("panel.clearMarks", { tab: "atelier:2", at: 50 });
+  v.pollOverlays(cx);
+  v.pollOverlays(cx);
+  assert.deepEqual(await cleared(), [["atelier:1", null], ["atelier:2", null]]);
+  assert.equal(sharedStore.get("panel.drive"), undefined, "a tab nobody drives");
+  sharedStore.set("panel.clearMarks", { tab: "browser:1", at: 60 });
+  v.pollOverlays(cx);
+  sharedStore.set("panel.clearMarks", { tab: "atelier:2", at: 40 });
+  v.pollOverlays(cx);
+  assert.deepEqual(await cleared(), [], "another panel's, and an old one");
+});
+
+test("the marks of an agent that ended go; with no list of terminals nothing does", async () => {
+  const { v, drew, cleared, marks } = drawnView(), H = globalThis.__atelierHooks;
+  drew("atelier:1", ["t7", "t8", "t9", ""]);
+  v.endedMarks();
+  assert.deepEqual(await cleared(), []);
+  H.terminals = () => [{ address: "t7", state: "live" }, { address: "t8", state: "finished" }];
+  v.endedMarks();
+  assert.deepEqual(await cleared(), [["atelier:1", ["t8", "t9"]]]);
+  v.endedMarks();
+  assert.deepEqual(await cleared(), [], "asked once");
+  H.terminals = () => [{ address: "t1", state: "live" }];
+  v.endedMarks();
+  assert.deepEqual(await cleared(), [["atelier:1", ["t7"]]]);
+  assert.deepEqual(marks(), { "atelier:same": true }, "an agent without a terminal still has one there");
+  H.terminals = () => [];
 });
