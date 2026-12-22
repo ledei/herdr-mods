@@ -178,7 +178,7 @@ export const answerLacks = (text) => [
 // ---- Challenge ----
 
 /** How a challenger sends what it found, in the words agents read. */
-export const FINDINGS_RULE = 'send findings: [{ what, security, shown }] with swarm_post, one entry for each thing that is wrong: what it is and where, security: true for a security problem, and in shown the command or steps that make it fail, so try to make it fail. [] says that you found nothing. After the approval also send proofs with check: "challenge". You give no test result'
+export const FINDINGS_RULE = 'send findings: [{ what, security, shown }] with swarm_post, one entry for each thing that is wrong: what it is and where, security: true for a security problem, and in shown the command or steps that make it fail, so try to make it fail. what and shown have at most 300 characters each, security is true or false, and there is no other key. [] says that you found nothing. After the approval also send proofs with check: "challenge". You give no test result'
 
 /**
  * Why several models have to challenge the plan and the finished code; empty when they do not. `level` is proofLevel's
@@ -229,9 +229,9 @@ export function weighFindings(findings) {
 const MAX_FINDINGS = 40;
 
 /**
- * What the posts say about a challenge: { findings, by }. A post of a challenger has `findings: { by, found, step }`, and each
- * of those is numbered "<post>.<place>"; one of the coordinator has `findings: { answers }`, and `same` in an answer are
- * the numbers it is about. The last answer to a number counts. `findings` is for weighFindings, `by` are those who looked: { name, provider, model, seq }.
+ * What the posts say about a challenge: { findings, by }. A post of whoever looked has `findings: { by, found, step }`, with
+ * `challenger` when that was its role and `plan` when there was a plan to challenge, and each of those is numbered "<post>.<place>"; one of the coordinator has `findings: { answers }`, and `same` in an answer are
+ * the numbers it is about. The last answer to a number counts. `findings` is for weighFindings, `by` are those who looked: { name, provider, model, seq, challenger, plan }.
  */
 export function gatherFindings(posts) {
   const having = posts.filter((p) => p.findings);
@@ -241,56 +241,59 @@ export function gatherFindings(posts) {
     const { outcome, why, checked } = answerTo.get(same[0].id) ?? {};
     return { ids: same.map((f) => f.id), what: same[0].what, by: same.map((f) => f.by), steps: same.map((f) => f.step), security: same.some((f) => f.security), shown: same.find((f) => f.shown)?.shown, outcome, why, checked };
   });
-  return { findings, by: having.filter((p) => p.findings.by).map((p) => ({ name: p.from, ...p.findings.by, seq: p.seq })) };
+  return { findings, by: having.filter((p) => p.findings.by).map(({ from, seq, findings: { by, challenger = false, plan = false } }) => ({ name: from, ...by, seq, challenger, plan })) };
 }
 
 const FINDING = { keys: ['what', 'security', 'shown'], form: 'Give each as { what, security, shown }: what is wrong and where, security: true for a security problem, and in shown the command or steps that make it fail. Leave out what does not apply' };
 const ANSWER = { keys: ['same', 'outcome', 'why', 'checked'], form: 'You answer the findings of others, each as { same, outcome, why, checked }: same: ["12.1", "14.2"] has the numbers of those that say the same thing, outcome is "acted on" or "dismissed", why says why, and checked what you ran or read. Leave out what does not apply' };
 const MAX_CHARS = 300;
 
-/** The `findings` of a post as they are saved. `by` is the model of the challenger who sends them, null for the coordinator, who answers those in `posts`. Throws on what cannot be read or does not count: nothing is left out in silence. */
+/**
+ * The `findings` of a post as they are saved. `by` is the model of the challenger who sends them, null for the coordinator,
+ * who answers those in `posts`. Throws on what cannot be read or does not count, with all that is wrong at once: nothing
+ * is left out in silence.
+ */
 export function readFindings(given, { by, posts }) {
   const { keys, form } = by ? FINDING : ANSWER;
   const refuse = (why) => new Error(`Not posted: ${why}.`);
   if (!Array.isArray(given)) throw refuse('findings has to be a list');
   if (given.length > MAX_FINDINGS) throw refuse(`findings has ${given.length} entries, at most ${MAX_FINDINGS}: put the ones that matter in this post`);
+  const wrong = [];
   const entries = given.map((x) => (x && typeof x === 'object' && !Array.isArray(x) ? x : {}));
-  const said = entries.map((x, i) => {
-    const which = `${by ? 'finding' : 'answer'} ${i + 1}`;
-    const odd = Object.keys(x).filter((key) => !keys.includes(key));
-    if (odd.length) throw refuse(`${which} has ${odd.slice(0, 5).map((key) => `"${line(key)}"`).join(', ')}, which nobody would read. ${form}`);
-    /** The text of a field, undefined when it is not there. */
-    return (key) => {
-      if (x[key] == null) return undefined;
-      const text = typeof x[key] === 'string' ? flat(x[key], Infinity) : '';
-      if (!says(text)) throw refuse(`${which}: ${key} says nothing. ${form}`);
-      if (text.length > MAX_CHARS) throw refuse(`${which}: ${key} is over ${MAX_CHARS} characters. Say it shorter, and put the rest in the text of the post`);
-      return text;
-    };
-  });
+  const which = (i) => `${by ? 'finding' : 'answer'} ${i + 1}`;
+  /** The text of a field, undefined when it is not there. */
+  const text = (x, i, key) => {
+    if (x[key] == null) return undefined;
+    const said = typeof x[key] === 'string' ? flat(x[key], Infinity) : '';
+    if (!says(said)) wrong.push(`${which(i)}: ${key} says nothing`);
+    else if (said.length > MAX_CHARS) wrong.push(`${which(i)}: ${key} is over ${MAX_CHARS} characters (${said.length}), so say it shorter and put the rest in the text of the post`);
+    return said;
+  };
   const only = (fields) => Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined));
-  if (by) {
-    return { by, found: entries.map(({ what, security }, i) => {
-      if (what == null || !says(line(what))) throw refuse(`finding ${i + 1} does not say what is wrong. ${form}`);
-      if (security != null && typeof security !== 'boolean') throw refuse(`finding ${i + 1}: security is true or false, not ${line(JSON.stringify(security))}. ${form}`);
-      return only({ what: said[i]('what'), security: security || undefined, shown: said[i]('shown') });
-    }) };
-  }
-  const known = gatherFindings(posts).findings.flatMap((f) => f.ids);
-  const answers = entries.map(({ same: ids, outcome }, i) => {
-    if (!Array.isArray(ids) || !ids.length || ids.some((id) => typeof id !== 'string')) throw refuse(`answer ${i + 1}: same has to be a list with the numbers as text. ${form}`);
-    const same = [...new Set(ids.map((id) => id.trim().replace(/^#/, '')))];
-    const odd = same.find((id) => !known.includes(id));
-    if (odd !== undefined) throw refuse(`there is no finding #${line(odd)}. There ${known.length ? `are ${numbers(known)}` : 'are none yet'}`);
-    return { same, outcome, ...only({ why: said[i]('why'), checked: said[i]('checked') }) };
+  const known = by ? [] : gatherFindings(posts).findings.flatMap((f) => f.ids);
+  const read = entries.map((x, i) => {
+    const odd = Object.keys(x).filter((key) => !keys.includes(key));
+    if (odd.length) wrong.push(`${which(i)} has ${odd.slice(0, 5).map((key) => `"${line(key)}"`).join(', ')}, which nobody would read`);
+    if (by) {
+      if (x.what == null || !says(line(x.what))) wrong.push(`${which(i)} does not say what is wrong`);
+      if (x.security != null && typeof x.security !== 'boolean') wrong.push(`${which(i)}: security is true or false, not ${line(JSON.stringify(x.security))}`);
+      return only({ what: says(line(x.what)) ? text(x, i, 'what') : undefined, security: x.security || undefined, shown: text(x, i, 'shown') });
+    }
+    const listed = Array.isArray(x.same) && x.same.length > 0 && x.same.every((id) => typeof id === 'string');
+    if (!listed) wrong.push(`${which(i)}: same has to be a list with the numbers as text`);
+    const same = listed ? [...new Set(x.same.map((id) => id.trim().replace(/^#/, '')))] : [];
+    const none = same.filter((id) => !known.includes(id));
+    if (none.length) wrong.push(`there is no finding ${none.map((id) => `#${line(id)}`).join(', ')}. There ${known.length ? `are ${numbers(known)}` : 'are none yet'}`);
+    return { same, outcome: x.outcome, ...only({ why: text(x, i, 'why'), checked: text(x, i, 'checked') }) };
   });
-  const all = answers.flatMap((a) => a.same);
-  const twice = all.find((id, i) => all.indexOf(id) < i);
-  if (twice) throw refuse(`#${twice} is in two of your answers: give each number one`);
-  const now = gatherFindings([...posts, { findings: { answers } }]).findings.filter((f) => answers.some((a) => a.same.includes(f.ids[0])));
-  const { problems } = weighFindings(now);
+  if (by && !wrong.length) return { by, found: read };
+  const all = read.flatMap((a) => a.same ?? []);
+  const twice = [...new Set(all.filter((id, i) => all.indexOf(id) < i))];
+  if (twice.length) wrong.push(`${numbers(twice)} is in two of your answers: give each number one`);
+  if (wrong.length) throw refuse(`${wrong.join('; ')}. ${form}`);
+  const { problems } = weighFindings(gatherFindings([...posts, { findings: { answers: read } }]).findings.filter((f) => all.includes(f.ids[0])));
   if (problems.length) throw refuse(problems.join('; '));
-  return { answers };
+  return { answers: read };
 }
 
 /** The lines a post gets for its saved findings, so that whoever reads the board sees them with their numbers. */
@@ -300,14 +303,20 @@ export const findingsText = ({ found, answers }, seq) => (found
 
 /**
  * Whether these agents ({ name, provider, model }, as they ran) are a challenge by several models: { ok, text }. That takes
- * two agents on two models. One that nobody knows the model of is no second one.
+ * two agents on two models. One that nobody knows the model of is no second one. Their order makes no difference.
  */
 export function severalModels(team) {
   const known = team.filter((m) => m?.provider && m.model);
   const models = differentModels(known);
   if (!models.length) return { ok: false, text: 'Nobody looked for what is wrong.' };
-  if (models.length === 1) return { ok: false, text: `Only ${shown(models[0])} looked for what is wrong, so this is no second opinion.` };
-  if (!known.some((a) => known.some((b) => b.name !== a.name && !sameModel(a, b)))) return { ok: false, text: `Only @${known[0].name} looked for what is wrong, on ${models.map(shown).join(' and ')}, so this is no second opinion.` };
+  if (!known.some((a) => known.some((b) => b.name !== a.name && !sameModel(a, b)))) {
+    // Those on "default" may be on one of these models, or not: whoever reads this has to know that they looked too.
+    const unsure = known.filter((m) => unnamed(m) && !models.includes(m));
+    const looked = `${unsure.length ? 'is known to have looked' : 'looked'} for what is wrong`;
+    const who = models.length === 1 ? `Only ${shown(models[0])} ${looked},` : `Only @${models[0].name} ${looked}${unsure.length ? '' : ','} on ${models.map(shown).join(' and ')},`;
+    const rest = unsure.length ? ` Nobody named the model of ${[...new Set(unsure.map((m) => `@${m.name} (${shown(m)})`))].join(', ')}, so it may be the same one.` : '';
+    return { ok: false, text: `${who} so this is no second opinion.${rest}` };
+  }
   const all = new Set(models.map(makerOf)).size > 1 ? `${models.map(shown).join(', ')}.` : '';
   return { ok: true, text: `${models.length} models looked for what is wrong: ${[all, sharedMaker(models)].filter(Boolean).join(' ')}` };
 }
@@ -316,31 +325,34 @@ export function severalModels(team) {
 export const openFindings = (posts, leave = () => false) => weighFindings(weighFindings(gatherFindings(posts).findings).open.filter((f) => f.blocks && !leave(f))).problems;
 
 const approvedAt = (posts) => posts.find((p) => p.kind === 'approved')?.seq ?? Infinity;
+/** Who looked, of `by` from gatherFindings. In a quest with a recipe that takes a challenger: whoever reads or tests may send findings too. */
+const lookers = (by, plan) => (plan.recipe ? by.filter((m) => m.challenger) : by);
 /** Who looked at the plan so far, from the findings sent before the approval. */
-export const planChallenge = (posts) => severalModels(gatherFindings(posts).by.filter((m) => m.seq < approvedAt(posts)));
+export const planChallenge = (posts, plan = {}) => severalModels(lookers(gatherFindings(posts).by, plan).filter((m) => m.seq < approvedAt(posts) && (m.plan || !plan.recipe)));
 
 /**
  * The report's part about the challenge, null when nobody looked and nobody had to: { lines, needs, blocking }.
  * - `plan` is the saved one: it says whether the plan itself had to be challenged before the approval.
- * - `code` are the agents whose proof on the finished code counts, as evidenceReport found them; `why` is the reason given for leaving the challenge out.
+ * - `code` are the agents whose proof on the finished code counts, as evidenceReport found them.
  * - `stopped` are the steps that were stopped, or "whole": the report does not wait for what was found about those.
  * `needs` are for the top of the report, `blocking` the problems it waits for.
  */
-export function challengeReport(posts, { plan = {}, code = [], why = '', stopped = [] } = {}) {
+export function challengeReport(posts, { plan = {}, code = [], stopped = [] } = {}) {
   const { findings, by } = gatherFindings(posts);
-  const onPlan = planChallenge(posts);
+  const looked = lookers(by, plan);
+  const onPlan = planChallenge(posts, plan);
   const asked = plan.recipePlan && (plan.recipePlan.dependsOn || ['Strict', 'Formal'].includes(plan.proofRise?.from ?? plan.proofLevel));
-  const needs = asked && !onPlan.ok ? [`- Not done: a challenge of the plan by several models, before you approved it. ${onPlan.text} Why: ${why || 'no reason given'}`] : [];
+  const needs = asked && !onPlan.ok ? [`- Not done: a challenge of the plan by several models, before you approved it. ${onPlan.text}`] : [];
   if (!by.length && !code.length) return needs.length ? { lines: [], needs, blocking: [] } : null;
   const { lines, left } = weighFindings(findings);
-  const early = by.filter((m) => m.seq < approvedAt(posts));
-  const rest = by.filter((m) => m.seq > approvedAt(posts) && !code.some((c) => c.name === m.name));
+  const early = looked.filter((m) => m.seq < approvedAt(posts));
+  const rest = looked.filter((m) => m.seq > approvedAt(posts) && !code.some((c) => c.name === m.name));
   const unproven = [...new Set(rest.map((m) => `@${m.name} (${shown(m)})`))];
   return {
     lines: [
       ...(early.length ? [`- The plan: ${onPlan.text}`] : []),
       ...(code.length || rest.length ? [`- The finished code: ${[code.length && severalModels(code).text, unproven.length && `${unproven.join(', ')} sent findings without a proof that counts.`].filter(Boolean).join(' ')}`] : []),
-      ...(findings.length ? [...lines, ...left] : by.length ? ['- They found nothing.'] : []),
+      ...(findings.length ? [...lines, ...left] : looked.length ? ['- They found nothing.'] : []),
     ],
     needs,
     blocking: openFindings(posts, (f) => stopped.includes('whole') || f.steps.every((step) => stopped.includes(step))),
@@ -443,7 +455,9 @@ export function sameModel(a, b) {
   return x === y || x === 'default' || y === 'default';
 }
 
-const differentModels = (team) => team.reduce((found, m) => (found.some((f) => sameModel(f, m)) ? found : [...found, m]), []);
+const unnamed = ({ model }) => String(model).toLowerCase() === 'default';
+/** One agent for each model. Those on "default" come last, as one can be any of its maker's: counted first, it would hide the others. */
+const differentModels = (team) => team.toSorted((a, b) => unnamed(a) - unnamed(b)).reduce((found, m) => (found.some((f) => sameModel(f, m)) ? found : [...found, m]), []);
 
 /** The report's sentence about models that share a maker, from the agents that really ran; '' when none do. */
 export function sharedMaker(team) {

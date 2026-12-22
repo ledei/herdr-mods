@@ -184,6 +184,21 @@ export function stepFor(steps, { step, brief } = {}) {
   return null;
 }
 
+/**
+ * The id of the step an agent is on, only when its `step` and its `brief` name that one and no other, else null. More
+ * careful than stepFor: whoever reads two steps may have found something in either.
+ */
+export function onlyStep(steps, { step, brief } = {}) {
+  const words = (text) => ` ${String(text ?? '').toLowerCase().replace(/[^\p{L}\p{N}-]+/gu, ' ').trim()} `;
+  const said = words(brief);
+  if (/ (?:all|both|each|every)(?: the)? steps? | whole quest /.test(said)) return null;
+  const numbers = [...String(brief ?? '').matchAll(/\bsteps?\s+(\d+(?:(?:\s*(?:,|&|\+|\/|-|–|to\b|and\b|or\b))+\s*(?:steps?\s+)?\d+)*)/gi)].flatMap((m) => m[1].match(/\d+/g));
+  const named = steps.filter((s) => words(stepName(s)).trim() && said.includes(words(stepName(s)))).map((s) => s.id);
+  const own = step != null && String(step).trim() ? [stepFor(steps, { step })?.id ?? null] : [];
+  const [only, ...more] = new Set([...own, ...numbers, ...named]);
+  return !more.length && steps.some((s) => s.id === only) ? only : null;
+}
+
 // One spelling per path, so the overlap check compares places, not text: a glob owns the folder before its first
 // wildcard, ~/ is the home folder, an absolute path inside cwd becomes relative, macOS paths compare without case,
 // surrounding quotes are dropped. "" is the whole repo.

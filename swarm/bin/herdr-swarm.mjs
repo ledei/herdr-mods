@@ -10,7 +10,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { addDesign, readDesigns, removeDesign } from '../lib/designs.mjs';
-import { COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, disputesIn, isChallenger, namesFinding, parseSteps, normPath, section, stageOf, stepFor, stepName } from '../lib/gate.mjs';
+import { COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, disputesIn, isChallenger, namesFinding, onlyStep, parseSteps, normPath, section, stageOf, stepFor, stepName } from '../lib/gate.mjs';
 import {
   DEFAULT_FAILOVER_ORDER,
   VALID_PROVIDERS,
@@ -965,6 +965,8 @@ export function createServer({
   }
 
   const stepOfMember = (plan, members, board, name) => planStepsOf(plan, members, board)?.find((s) => s.workers.includes(name))?.id ?? null;
+  /** The one step that what this agent found is about, null when its brief names several or none. */
+  const stepOfFindings = (plan, member, board, name) => onlyStep(planFileSteps(plan), { step: member?.step, brief: board.findLast((p) => p.kind === 'brief' && p.to?.includes(name))?.text });
 
   function writeGeneratedPlanFile(file, plan) {
     const tasks = Object.entries(plan.tasks ?? {});
@@ -1145,10 +1147,12 @@ export function createServer({
     };
   }
 
-  /** The effort a chat runs now, null when it does not say. */
-  async function effortOf(chatId) {
+  /** What a chat runs now: { effort, model }, each null when it does not say. */
+  async function runsNow(chatId) {
     const r = await exec(resolveHostBin(), ['inspect', '--chat', chatId, '--state-dir', chatStateDir(), '--timeout', '5'], { timeout: 10000, allowFail: true });
-    return r.code === 0 ? parseJsonSafe(r.stdout)?.state?.thinking ?? null : null;
+    const state = r.code === 0 ? parseJsonSafe(r.stdout)?.state : null;
+    const model = state?.model?.id;
+    return { effort: state?.thinking ?? null, model: typeof model === 'string' && model !== 'default' ? model : null };
   }
 
   /** Sets a chat's effort and reads it back. Throws when the chat does not take it. "none" sets nothing: then the model may not have any level. */
@@ -1164,7 +1168,7 @@ export function createServer({
     if (Array.isArray(levels) && !levels.includes(effort)) throw new Error(`effort ${effort} could not be set: this model offers ${levels.join(', ') || 'no levels, so start it with effort "default" and say why in reason'}`);
     const set = await host(['op', 'set_thinking', JSON.stringify({ level: effort })], { timeout: 20000 });
     if (set.code !== 0) throw new Error(`effort ${effort} could not be set: ${(set.stderr || set.stdout || `exit ${set.code}`).trim().slice(0, 300)}`);
-    const runs = await effortOf(chatId);
+    const { effort: runs } = await runsNow(chatId);
     if (runs !== effort) throw new Error(`effort ${effort} could not be set: the chat runs ${runs ?? 'an unknown effort'}`);
   }
 
@@ -1667,11 +1671,18 @@ export function createServer({
         if (from !== 'coordinator' && reader?.workspace !== 'reviewer') throw new Error(`Not posted: findings come from somebody who only reads (workspace "reviewer"), and @${from} does not.`);
         const posts = readPosts(appHome, swarmId);
         findings = readFindings(args.findings, { by: reader ? modelOf(reader) : null, posts });
-        if (findings.found) findings.step = result.verdict?.step ?? stepOfMember(plan, membersData.members, posts, from);
+        if (findings.found) {
+          findings.step = result.verdict?.step ?? stepOfFindings(plan, reader, posts, from);
+          findings.challenger = isChallenger(reader.role);
+          findings.plan = beforeApproval(plan) && hasOwnPlan(plan);
+        }
       }
       if (plan.sideQuests && !person && from !== 'coordinator' && !recorded) note = [note, notCounted(readMembers(appHome, swarmId)?.members?.[from], from, args, () => fresh ?? readLists(appHome, swarmId, plan))].filter(Boolean).join(' ') || null;
       const agent = beforeApproval(plan) && Boolean(membersData.members?.[from]);
       if (agent) note = councilPost(plan, membersData.members, { from, to: mentions, text: args.text, kind: args.kind });
+      if (plan.recipe && plan.recipe !== 'question' && findings?.found && beforeApproval(plan) && !(findings.challenger && findings.plan)) {
+        note = [note, `This does not count as a challenge of the plan: ${findings.challenger ? 'no plan_file is saved with swarm_plan yet, so look at the plan and send your findings when it is' : `@${from} is no challenger`}.`].filter(Boolean).join(' ');
+      }
       // The person writing at the Keep sends the quest back to the Forge; their approval stays.
       // A question has none: its researchers read on.
       const reopened = person && stageOf(plan) === 'keep' ? (plan.recipe === 'question' ? 'archive' : 'forge') : null;
@@ -1737,6 +1748,7 @@ export function createServer({
     };
     const proofs = [];
     for (const p of given.proofs) {
+      if (p?.check === 'challenge' && plan.recipe && !isChallenger(member?.role)) throw new Error('Not posted: only an agent with the role "challenger" can give a proof with check "challenge". Leave that check out: @coordinator starts the challengers.');
       const { first, also } = await about(p);
       proofs.push({ ...readProof({ ...p, commit: first.commit }, { by: from, logBytes: logSize(plan.id, p?.log) }), ...(first.repo ? { repo: first.repo } : {}), ...also, ...(p?.check === 'challenge' && member ? { on: modelOf(member) } : {}) });
     }
@@ -1975,8 +1987,11 @@ export function createServer({
   function challengeOf(id, text) {
     const recipe = readRecipe(text);
     const why = recipe ? challengeReasons({ level: proofLevel({ plan: readProofPlan(text), owns: parseSteps(text).flatMap((s) => s.owns) }), recipe }) : [];
-    return why.length ? { challenge: { why, so_far: planChallenge(readPosts(appHome, id)).text } } : {};
+    return why.length ? { challenge: { why, so_far: planChallenge(readPosts(appHome, id), readPlan(appHome, id)).text } } : {};
   }
+
+  /** Whether the coordinator has written a plan: the file the engine makes itself is none. */
+  const hasOwnPlan = (plan) => Boolean(plan.planFile && plan.planFile !== path.join(swarmDir(appHome, plan.id), 'plan.md') && readPlanFile(plan.planFile)?.text.trim());
 
   function proposeLocked(args, models, side) {
     const { id, plan } = loadGatePlan(args.swarm_id);
@@ -2489,14 +2504,19 @@ export function createServer({
       head: sha, git: cover.length > 0 || unheard,
     });
     if (report.unexplained.length && !stopped.some((d) => d.step === 'whole')) {
-      throw new Error(`Not reported yet: this quest runs at ${level.level} (${level.why.slice(0, 3).join('; ')}), and these checks have no proof and no reason.\n${report.unexplained.join('\n')}\nLet someone who did not build it run them and post the proof with that check, or for eval the answers. Does one not fit this work? Pass skipped: [{ check, why }]; the person reads the reason in the report.`);
+      const challenge = plan.recipe && report.unexplained.some((l) => l.includes('(challenge). '));
+      const how = [
+        challenge && 'For the challenge, start a challenger on another model, until two agents on two models have looked: swarm_add with role: "challenger" and workspace: "reviewer". It posts its proof with check: "challenge".',
+        report.unexplained.length > (challenge ? 1 : 0) && `Let someone who did not build it run ${challenge ? 'the others' : 'them'} and post the proof with that check, or for eval the answers.`,
+      ].filter(Boolean).join(' ');
+      throw new Error(`Not reported yet: this quest runs at ${level.level} (${level.why.slice(0, 3).join('; ')}), and these checks have no proof and no reason.\n${report.unexplained.join('\n')}\n${how} Does one not fit this work? Pass skipped: [{ check, why }]; the person reads the reason in the report.`);
     }
     return report;
   }
 
   /** The report's part about the challenge. Throws while a finding that blocks has no answer, unless the step it is about or the whole quest was stopped. */
-  function challengeNow(posts, stopped, { plan, code, why }) {
-    const challenge = challengeReport(posts, { plan, code, why, stopped: stopped.map((d) => d.step) });
+  function challengeNow(posts, stopped, { plan, code }) {
+    const challenge = challengeReport(posts, { plan, code, stopped: stopped.map((d) => d.step) });
     if (challenge?.blocking.length) {
       throw new Error(`Not reported yet: these findings have no answer.\n${challenge.blocking.map((p) => `- ${p}`).join('\n')}\nAnswer them with swarm_post: findings: [{ same: ["<number>"], outcome: "acted on" or "dismissed", why, checked }]. Cannot say? Record it: swarm_decide with kind "stopped" and the step it is about, or "whole" when that is not known; the report then shows them as not answered.`);
     }
@@ -2556,7 +2576,7 @@ export function createServer({
       tested?.needs.unshift(...unfinished);
       const proven = facts && provenNow(plan, posts, level, tested, facts, skipped);
       // As they stand on the board: a result for two repositories is one post there. Before the decision below, so a refusal saves nothing.
-      const challenge = newRules(plan) ? challengeNow(readPosts(appHome, id), tested?.stopped ?? decisionsOf(posts).stopped, { plan, code: proven?.challengers, why: skipped.find((x) => x.check === 'challenge')?.why }) : null;
+      const challenge = newRules(plan) ? challengeNow(readPosts(appHome, id), tested?.stopped ?? decisionsOf(posts).stopped, { plan, code: proven?.challengers }) : null;
       if (proven?.left.length) {
         const left = leftOut(proven);
         if (!decisionsOf(posts).made.some((d) => d.what === left.what && d.why === left.why)) postDecision(id, left);
@@ -2820,11 +2840,11 @@ export function createServer({
         await exec('hc', ['label', m.terminal, `herdr-chat.provider=${targetProvider}`], { timeout: 5000, allowFail: true });
       }
 
-      const runs = m.effort ? await effortOf(chatId) : null;
+      const chat = m.effort || !model ? await runsNow(chatId) : null;
+      const runs = m.effort ? chat.effort : null;
       const switchedAt = now();
       m.provider = targetProvider;
-      if (model) m.model = model;
-      else if (targetProvider !== prevProvider) m.model = null;
+      m.model = model ?? chat.model; // nobody named one: the chat may know which it is
       m.chatId = chatId;
       m.rateLimit = null;
       m.switchHistory = [
