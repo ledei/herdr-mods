@@ -190,6 +190,26 @@ test('git that fails is never "nothing changed": finish, change and the end refu
   assert.equal((await s.side('next')).next.do, 'final');
 });
 
+test('git that fails after a change was saved: the answer says so, and an earlier builder\'s branch is never forgotten', async () => {
+  const s = await running();
+  const a = standIns(s);
+  await a.lane('housec', { task: '1', lane: 'builder' });
+  const cases = s.lists().cases.length;
+  s.hooks['git -C'] = (args) => (args.includes('rev-parse') && s.lists().cases.length > cases ? { code: 124, stdout: '', stderr: '' } : undefined);
+  const { next } = await s.side('case', { text: 'one more', quest: 'The house' }, 'housec');
+  assert.equal(s.lists().cases.length, cases + 1);
+  assert.match(next.text, /"case" is saved, so do not send it again[\s\S]*git did not answer/);
+  await assert.rejects(s.side('next', {}, 'housec'), /git did not answer/);
+  delete s.hooks['git -C'];
+  await s.add('check-9', { step: '1', lane: 'checker' }, 'housec');
+  await s.post('check-9', `NOT VERIFIED ${a.head()} step 1: it breaks`, { kind: 'review' });
+  s.commit(s.members()['build-1'].worktreePath, { 'src/p1/a.js': 'half a fix\n' });
+  await s.call('swarm_kill', { name: 'build-1', force: true }, 'housec');
+  s.hooks['git -C'] = (args) => (args.includes('--is-ancestor') ? { code: 124, stdout: '', stderr: '' } : undefined);
+  await assert.rejects(s.add('build-2', { step: '1', lane: 'builder' }, 'housec'), /git did not answer/);
+  assert.equal(s.lists().tasks[0].lanes.builder.state, 'todo');
+});
+
 test('the quota limit is reached while an agent without a lane is being started: it never gets its brief', async () => {
   const s = await running({ limit: 'agent runs: 9' });
   s.hooks['hc run'] = () => { updateRun(s.appHome, s.id, (r) => { r.runs = 9; }); };

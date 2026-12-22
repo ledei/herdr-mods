@@ -3424,7 +3424,7 @@ export function createServer({
       if (mine.length) checks.push({ commit: t.commit, repo: t.main, files: mine.map((f) => f.path), behind: await behindOf(t.git, mine, t.commit) });
     }
     // Not older code but work that nobody merged: testing the newest commit once more would not help.
-    const waits = await notMerged(lists, [...rows, ...lists.files.filter((f) => given.some((c) => f.quests.includes(lists.cases.find((x) => x.id === c.id)?.quest)))].filter((f) => tested.some((t) => t.repo === f.repo)));
+    const waits = await notMerged(lists, [...rows, ...lists.files.filter((f) => given.some((c) => f.quests.includes(lists.cases.find((x) => x.id === c.id)?.quest)))].filter((f) => tested.some((t) => t.repo === f.repo))).catch((e) => { throw new Error(`Not posted: ${e.message}`); });
     if (waits) throw new Error(`Not posted: ${waits}, so what you tested does not have it. The coordinator who started you merges it; then test the new commit.`);
     const cases = [];
     for (const c of given) {
@@ -3736,7 +3736,10 @@ export function createServer({
     } else throw new Error('do is one of next, finish, deliver, change, case, raise, stop, reopen, add or show.');
     questLog.log('side quest', { swarmId: id, do: what, by: lead, quest: quest?.id ?? null });
     await sideTick(id, { told: [lead] });
-    const next = await nextFor(id, own?.id ?? null, { terminals: await listHcTerminals(), free: await freeMemory() });
+    const next = await nextFor(id, own?.id ?? null, { terminals: await listHcTerminals(), free: await freeMemory() }).catch((e) => {
+      if (what === 'next') throw e;
+      return { do: 'wait', text: `"${what}" is saved, so do not send it again. The next step is not known yet: ${e.message} Then use do "next".` };
+    });
     return { swarmId: id, ...answer, next };
   }
 
@@ -3778,7 +3781,9 @@ export function createServer({
           const last = row.commits.at(-1);
           if ((await behindOf(git, [row], head))?.length === 0) continue;
           // What the list has is newer than the main working tree as long as it is not merged.
-          if ((await git(['merge-base', '--is-ancestor', last, head])).code !== 0) { waits.add(row.path); continue; }
+          const { code } = await git(['merge-base', '--is-ancestor', last, head]);
+          if (![0, 1, 128].includes(code)) throw new Error('git did not answer: ask again in a moment.');
+          if (code !== 0) { waits.add(row.path); continue; }
         }
         if (sq.plannedBy(lists, c.repo, file).length || row?.quests.length) planned.push(file);
         else if (!elsewhere.some(same(file))) loose.push(file);
@@ -3806,7 +3811,11 @@ export function createServer({
   /** The branch an earlier builder of this step left unmerged, or undefined. */
   async function leftBranch(members, task, repoRoot) {
     const left = Object.values(members ?? {}).filter((m) => m?.lane === 'builder' && m.step === task && m.branch).sort((a, b) => b.addedAt - a.addedAt);
-    for (const { branch } of left) if ((await gitIn(repoRoot)(['merge-base', '--is-ancestor', `refs/heads/${branch}`, 'HEAD'])).code === 1) return branch;
+    for (const { branch } of left) {
+      const { code } = await gitIn(repoRoot)(['merge-base', '--is-ancestor', `refs/heads/${branch}`, 'HEAD']);
+      if (code === 1) return branch;
+      if (code !== 0 && code !== 128) throw new Error(`git did not answer, so nobody knows whether ${branch}, the earlier work on this step, is merged. Try again in a moment.`); // 128: the branch is gone
+    }
     return undefined;
   }
 
