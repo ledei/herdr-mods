@@ -164,7 +164,7 @@ test("every check is made again right before the width changes", async () => {
   }
 });
 
-test("a layout option or a limit that stops it is said, and no record is kept", async () => {
+test("12. a layout option or a limit that stops it is said, and no record is kept", async () => {
   const w = new World();
   w.pinned = "panel";
   const r = await w.size(900);
@@ -360,7 +360,8 @@ test("a layout that already had, by the person's hand, the number the agent chos
   const w = new World({ layouts: { a: tree(), b: tree({ panel: 900 }) }, shown: "b" });
   await w.go(200);
   w.show("a"); await w.size(900);
-  w.show("b"); await w.go(500);
+  w.show("b"); await w.go(1500);
+  assert.equal(w.file().owed.b, undefined, "nothing of an agent's is noted for it");
   await w.size("back"); await w.go(1000);
   assert.equal(w.drawn, 900);
   w.show("a"); await w.go(1000); assert.equal(w.drawn, 500);

@@ -47,19 +47,46 @@ def width():
     return round(r["w"]) if r else None
 
 
-def drag(by, middle=None):
-    """Drags the panel's left edge by `by` px with the mouse; `middle` runs while the button is down."""
-    x = place()["rect"]["x"] - max(1, round(between / 2))
-    move = lambda *s: sh("python3", f"{SRC}/tests/e2e/x11input.py", "sequence", json.dumps(s))
-    if not middle:
-        move(["move", x - 30, 400, x, 400, 6], ["sleep", 0.2], ["press"], ["move", x, 400, x + by, 400, 20], ["sleep", 0.3], ["lift"])
-    else:
-        p = subprocess.Popen(["python3", f"{SRC}/tests/e2e/x11input.py", "sequence", json.dumps([["move", x - 30, 400, x, 400, 6], ["sleep", 0.2], ["press"], ["move", x, 400, x + by // 2, 400, 60],
-                              ["sleep", 1.5], ["move", x + by // 2, 400, x + by, 400, 60], ["sleep", 0.3], ["lift"]])], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(0.8)
+def mouse(*steps):
+    return subprocess.Popen(["python3", f"{SRC}/tests/e2e/x11input.py", "sequence", json.dumps(steps)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def stop(why):
+    print("STOPPED:", why, flush=True)
+    sys.exit(1)
+
+
+grab = None  # where the mouse takes the edge, from the panel's left side: find_edge tries
+
+
+def drag(by, middle=None, must=True):
+    """Drags the panel's left edge by `by` px with the mouse, about 4 seconds without a rest; `middle` runs once the width has begun to change."""
+    was, x = width(), round(place()["rect"]["x"]) + grab
+    way = [x + round(by * i / 40) for i in range(41)]
+    p = mouse(["move", x - 30, 400, x, 400, 6], ["sleep", 0.2], ["press"],
+              *(s for a, b in zip(way, way[1:]) for s in (["move", a, 400, b, 400, 1], ["sleep", 0.1])), ["sleep", 0.3], ["lift"])
+    if middle:
+        while width() == was:
+            if p.poll() is not None:
+                stop("the drag missed the edge")
         middle()
-        p.wait()
+        if p.poll() is not None:
+            stop("the drag was over before the request was answered: this shows nothing")
+    if p.wait():
+        stop("the mouse could not be moved")
     time.sleep(1.5)
+    if must and width() == was:
+        stop("the drag missed the edge")
+    return width() != was
+
+
+def find_edge():
+    global grab
+    for grab in dict.fromkeys((-max(1, round(between / 2)), 0, -1, 1, -2, 2, -3, 3, -4)):
+        if drag(-40, must=False):
+            print("   the mouse takes the edge at", grab, "px from the panel", flush=True)
+            return
+    stop("the mouse finds no edge to drag")
 
 
 def check(what, ok, more=""):
@@ -98,6 +125,8 @@ def parent(n, i):
 
 
 row = parent(tree, "panel")  # the chat and the panel side by side
+if not row or not row.get("id"):
+    stop("this layout has no row with an id that holds the panel")
 gap = row.get("gap", 0)
 between = gap + (row.get("divider") or {}).get("width", 0)  # what the mouse can take hold of
 kids = node(tree, "panel-body")["children"]
@@ -125,6 +154,7 @@ room = 400 + width()
 print("   the chat and the panel share", room, "px, with", between, "px between them")
 do("layout.select", stack="panel-body", child="prs")
 time.sleep(1.5)
+find_edge()
 do("layout.resize", id="panel", px=400)
 time.sleep(1)
 here = do("tab.new", name="mine")["terminal"]
@@ -172,7 +202,7 @@ check("back after a restart: the dragged width", size("back", t=here).get("ok") 
 result = {}
 drag(80, middle=lambda: result.update(size(420, "--asked", t=here)))
 w2 = width()
-check("a request in the middle of a drag: the drag stays", "no" in result and w2 is not None and abs(w2 - (w - 80)) <= 6, (w2, w - 80))
+check("a request in the middle of a drag: the drag stays", "dragged" in result.get("no", "") and w2 is not None and abs(w2 - (w - 80)) <= 6, (w2, w - 80))
 
 size(450, "--asked", t=here)
 do("layout.select", stack="panel-body", child="atelier")
