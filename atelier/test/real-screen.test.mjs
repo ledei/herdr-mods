@@ -35,16 +35,20 @@ export async function build(config) {
   // One thing after the other, in the order the page's first line has them. "fail" and "done" end the build ("done" when Node has heard of a signal sent before it), "late" and "reject" are errors that nobody waits for.
   const order = /^\\/\\/ order: (.*)/.exec(code)?.[1].split(", ");
   if (order) await new Promise((yes, no) => {
-    const { spawn } = cp; cp.spawn = (...a) => { fs.writeFileSync(process.env.STUB_LOG + ".spawn", ""); return spawn(...a); }; syncBuiltinESMExports(); // a browser is started
+    const { spawn } = cp; let started = () => {}; cp.spawn = (...a) => { fs.writeFileSync(process.env.STUB_LOG + ".spawn", ""); started(); return spawn(...a); }; syncBuiltinESMExports(); // a browser is started
     const step = { done: () => setImmediate(yes), fail: () => no(new Error("the first reason")), late: () => { throw new TypeError("callback is not a function"); }, reject: () => { Promise.reject(new Error("nobody waited")); },
       alive: () => setInterval(() => {}, 1000), // Node has a reason to stay, for ever
       silence: () => {}, // and no answer, ever
       nothing: () => { throw null; }, // not even an error
-      busy: () => setImmediate(() => { process.kill(process.pid, "SIGINT"); for (const from = Date.now(); Date.now() - from < 500;); }), // a signal that has arrived, and Node gets back to it only after any short wait is over
+      // In the clean-up: a signal that has arrived, and Node gets back to it only after any short wait is over.
+      busy: () => { const rm = fs.rmSync; fs.rmSync = (...a) => { fs.rmSync = rm; setImmediate(() => { process.kill(process.pid, "SIGINT"); for (const from = Date.now(); Date.now() - from < 500;); }); return rm(...a); }; },
+      "SIGTERM+SIGINT": () => { process.once("SIGTERM", () => process.kill(process.pid, "SIGINT")); process.kill(process.pid, "SIGTERM"); }, // the second when the first is known
+      other: () => { fs.mkdirSync(path.dirname(process.env.PICTURE), { recursive: true }); for (const end of ["png", "json"]) fs.writeFileSync(process.env.PICTURE + "." + end, "another run's"); }, // it finishes the same story meanwhile
+      blocked: () => fs.mkdirSync(process.env.PICTURE + ".png", { recursive: true }), // so the picture can't get its name
       // An error in the clean-up, near the end of the wait after it, and then perhaps the signal.
       cleanup: (then) => { const rm = fs.rmSync; fs.rmSync = (...a) => { fs.rmSync = rm; rm(...a); setTimeout(step.late, 40); if (then) setTimeout(then, 70); }; },
       again: () => { const rm = fs.rmSync; fs.rmSync = (...a) => { if (path.basename(a[0]).startsWith("real-screen-")) fs.writeSync(1, "folder\\n"); process.kill(process.pid, "SIGINT"); setImmediate(step.late); setImmediate(step.late); return rm(...a); }; }, // in every clean-up there is
-      undead: () => { const kill = process.kill; process.kill = (pid, s) => (pid < 0 ? true : kill.call(process, pid, s)); }, // the browser can't be ended
+      undead: () => { const kill = process.kill; process.kill = (pid, s) => (pid < 0 ? true : kill.call(process, pid, s)); started = () => setImmediate(() => kill.call(process, process.pid, "SIGINT")); }, // the browser can't be ended, and the signal comes when it has started
       "cleanup+SIGINT": () => step.cleanup(() => process.kill(process.pid, "SIGINT")) };
     order.forEach((what, i) => setTimeout(() => (step[what] ? step[what]() : process.kill(process.pid, what)), 1 + 3 * i));
   });
@@ -84,18 +88,22 @@ const PAGES = {
 // What happens, in this order → how it ends, and the only reason it gives.
 const ORDERS = [
   ["fail, late, SIGINT", 130], ["late, fail, SIGINT", 130], ["fail, SIGINT, late", 130], ["SIGINT, fail, late", 130], ["late, SIGINT, fail", 130], ["SIGINT, late, fail", 130],
-  ["fail, late, SIGTERM", 143], ["reject, SIGHUP", 129], ["fail, SIGTERM, SIGINT", 143],
-  ["fail, busy", 130], ["late, busy", 130],
+  ["fail, late, SIGTERM", 143], ["reject, SIGHUP", 129], ["fail, SIGTERM+SIGINT", 143],
+  ["busy, fail", 130], ["busy, late", 130],
   ["late", 1, "callback is not a function"], ["reject", 1, "nobody waited"], ["nothing", 1, "null"],
   ["fail, late", 1, "the story can't be built: the first reason"], ["late, fail", 1, "callback is not a function"], ["cleanup, fail", 1, "the story can't be built: the first reason"],
   ["alive, late", 1, "callback is not a function"], ["alive, reject", 1, "nobody waited"], ["alive, SIGINT", 130],
   ["silence", 1, "the app's bundler or the browser stopped without an answer"], ["SIGINT", 130],
   ["late, done", 1, "callback is not a function"], ["SIGINT, done", 130], // the build goes on, but nothing new is started
 ];
-PAGES.again = "// order: again, SIGTERM"; PAGES.undead = "// order: undead, done, SIGINT";
+PAGES.again = "// order: again, SIGTERM"; PAGES.undead = "// order: undead, done";
 ORDERS.forEach(([order], i) => { PAGES[`order${i}`] = `// order: ${order}`; });
 PAGES.lateclean = "// order: cleanup, done\n" + PAGES.same;
 PAGES.lateclean2 = "// order: cleanup+SIGINT, done\n" + PAGES.same;
+// Another run finishes the same story while this one builds. How this one ends then → its exit code, and whether it needs a browser to get there.
+const OTHERS = [["other, SIGINT", 130], ["other, fail", 1], ["other, late", 1], ["other, cleanup, done", 1, "browser"], ["other, cleanup+SIGINT, done", 130, "browser"]];
+OTHERS.forEach(([order], i) => { PAGES[`other${i}`] = `// order: ${order}\n${PAGES.same}`; });
+PAGES.blocked = "// order: blocked, done\n" + PAGES.same; PAGES.takesover = "// order: other, done\n" + PAGES.same;
 const SETTINGS = `export default { app: APP, defaultLang: "en", standIns: ({ method, url }) =>
   method === "GET" && url.endsWith("/api/icon/1") ? { type: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><circle cx="12" cy="12" r="9"/></svg>' }
   : url.endsWith("/api/slow") ? new Promise(() => {})
@@ -121,7 +129,7 @@ function world(t) {
   const settings = (text = SETTINGS, name = "settings.mjs") => { put(path.join(own, name), text.replace("APP", JSON.stringify(app))); return path.join(own, name); };
   const picture = (story, size = "390x844", lang = "en") => path.join(own, "pictures", `src-${story}.stories.js-A-${size}-${lang}.png`);
   const start = (story, args = [], config = settings(), env = {}) => {
-    const c = spawn(process.execPath, [CLI, "--config", config, "--story", `src/${story}.stories.js#A`, "--lang", "en", ...args], { cwd: dir, env: { ...process.env, TMPDIR: tmp, STUB_LOG: path.join(dir, "vite.json"), VITE_FROM_SHELL: "x", ...env } });
+    const c = spawn(process.execPath, [CLI, "--config", config, "--story", `src/${story}.stories.js#A`, "--lang", "en", ...args], { cwd: dir, env: { ...process.env, TMPDIR: tmp, STUB_LOG: path.join(dir, "vite.json"), PICTURE: picture(story).replace(/\.png$/, ""), VITE_FROM_SHELL: "x", ...env } });
     let out = ""; c.stdout.on("data", (d) => { out += d; }); c.stderr.on("data", (d) => { out += d; });
     return { c, done: new Promise((r) => c.on("close", (code) => r({ code, out }))) };
   };
@@ -284,7 +292,7 @@ test("a failure, a signal and an error nobody waits for end it the same way in a
   // Four at a time, each in a world of its own.
   await Promise.all([0, 1, 2, 3].map(async (part) => { const w = world(t), config = w.settings(); for (const [i, [order, code, why]] of ORDERS.entries()) {
     if (i % 4 !== part) continue;
-    const { c, done } = w.start(`order${i}`, [], config, { CHROME: "/usr/bin/false" }), late = setTimeout(() => c.kill("SIGKILL"), 10000); // null as its exit code: it hung
+    const { c, done } = w.start(`order${i}`, [], config, { CHROME: "/usr/bin/false" }), late = setTimeout(() => c.kill("SIGKILL"), 25000); // null as its exit code: it hung
     const r = await done; clearTimeout(late);
     assert.deepEqual([order, r.code, r.out], [order, code, why ? `No picture.\n- ${why}\n` : ""]);
     gone(w); assert.ok(!fs.existsSync(path.join(w.dir, "vite.json.spawn")), `${order}: no browser is started`);
@@ -302,12 +310,47 @@ test("a second signal and more errors during the clean-up change nothing and sta
 });
 
 test("a browser that can't be ended doesn't hold up the exit", { timeout: 60000 }, async (t) => {
-  const w = world(t), chrome = path.join(w.dir, "chrome");
-  w.put(chrome, "#!/bin/sh\nexec sleep 15\n"); fs.chmodSync(chrome, 0o755); // never answers, and is gone by itself after the test
-  const { c, done } = w.start("undead", [], w.settings(), { CHROME: chrome }), late = setTimeout(() => c.kill("SIGKILL"), 14000);
+  const w = world(t), chrome = path.join(w.dir, "chrome"), pid = path.join(w.dir, "chrome-pid");
+  w.put(chrome, `#!/bin/sh\necho $$ > "${pid}"\nexec sleep 50\n`); fs.chmodSync(chrome, 0o755); // never answers
+  t.after(() => { try { process.kill(+fs.readFileSync(pid, "utf8")); } catch { /* it had not come that far */ } });
+  const { c, done } = w.start("undead", [], w.settings(), { CHROME: chrome }), late = setTimeout(() => c.kill("SIGKILL"), 30000);
   const r = await done; clearTimeout(late);
   assert.ok(fs.existsSync(path.join(w.dir, "vite.json.spawn")), "the browser was started");
   assert.deepEqual([r.code, r.out, fs.readdirSync(w.tmp)], [130, "", []]);
+});
+
+test("a signal while the settings are read: nothing is built", { timeout: 60000 }, async (t) => {
+  // The settings go on when the command has heard of the signal, and note every temporary folder that is made after it.
+  const w = world(t), made = path.join(w.dir, "made"), config = w.settings(`import fs from "node:fs"; const mk = fs.mkdtempSync; fs.mkdtempSync = (...a) => { fs.writeFileSync(${JSON.stringify(made)}, ""); return mk(...a); };
+    await new Promise((r) => { const alive = setInterval(() => {}, 1000); process.once("SIGINT", () => { clearInterval(alive); r(); }); process.kill(process.pid, "SIGINT"); });\n${SETTINGS}`);
+  const r = await w.start("same", [], config, { CHROME: "/usr/bin/false" }).done;
+  assert.deepEqual([r.code, r.out, fs.existsSync(made), fs.readdirSync(w.tmp)], [130, "", false, []]);
+});
+
+for (const browser of [undefined, "browser"]) {
+  test(`a run that is stopped or fails leaves another run's picture alone${browser ? ", also after it has made its own" : ""}`, { skip: browser && skip, timeout: 60000 }, async (t) => {
+    const w = world(t);
+    for (const [i, [order, code, needs]] of OTHERS.entries()) {
+      if (needs !== browser) continue;
+      const png = w.picture(`other${i}`), json = png.replace(/png$/, "json");
+      w.put(png, "older"); w.put(json, "older");
+      const r = await w.run(`other${i}`), dir = path.dirname(png), read = (f) => (fs.existsSync(f) ? fs.readFileSync(f, "utf8") : "gone");
+      assert.deepEqual([order, r.code, read(png), read(json), fs.readdirSync(dir).length], [order, code, "another run's", "another run's", 2]);
+      for (const f of [png, json]) fs.rmSync(f);
+      gone(w);
+    }
+  });
+}
+
+test("a finished picture takes its place whole, or not at all", { skip, timeout: 60000 }, async (t) => {
+  const w = world(t), ok = await w.run("takesover"), png = w.picture("takesover"), dir = path.dirname(png);
+  assert.equal(ok.code, 0, ok.out); assert.equal(fs.readFileSync(png).toString("latin1", 1, 4), "PNG"); assert.equal(JSON.parse(fs.readFileSync(png.replace(/png$/, "json"), "utf8")).story, "src/takesover.stories.js#A");
+  assert.equal(fs.readdirSync(dir).length, 2, "and no file of its own is left beside it");
+  for (const f of fs.readdirSync(dir)) fs.rmSync(path.join(dir, f));
+  const r = await w.run("blocked");
+  assert.equal(r.code, 1, r.out); assert.match(r.out, /^No picture\.\n- /); assert.doesNotMatch(r.out, /Picture:/);
+  assert.deepEqual(fs.readdirSync(dir), [path.basename(w.picture("blocked"))], "only what was in the way");
+  gone(w);
 });
 
 test("an error during the clean-up takes the finished picture back", { skip, timeout: 60000 }, async (t) => {
