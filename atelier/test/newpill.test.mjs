@@ -358,6 +358,27 @@ test("the New board pill", { skip: noChrome, timeout: 180000 }, async (t) => {
     await shows("back at the side when it is too short to reach it", (p) => p.x === 10);
   });
 
+  await each("an answer about the canvas that is overtaken by a newer one changes nothing: a board that is gone stays gone", async () => {
+    await v.ev(`window.__held = []; window.__fetch = window.fetch; window.fetch = async (url, o) => {
+      const r = await __fetch(url, o);
+      if (String(url).includes("/__atelier/canvas?")) { const boards = (await r.clone().json()).boards.map((b) => b.file); await new Promise((go) => __held.push({ far: boards.includes("Far.dc.html"), go })); }
+      return r; }`);
+    const held = (far) => until(() => v.ev(`__held.some((h) => h.far === ${far})`), `an answer ${far ? "with" : "without"} it is on its way`);
+    const comes = (far) => v.ev(`(async () => { for (const h of __held) if (h.far === ${far}) h.go(); await new Promise((r) => setTimeout(r, 100)); })()`);
+    const there = () => v.ev(`!!document.querySelector('.board[data-file="Far.dc.html"]')`);
+    try {
+      s.add({ "Far.dc.html": RIGHT }); await held(true); await comes(true);
+      assert.ok(await there(), "in order, it comes"); await shows("with its pill");
+      s.remove("Far.dc.html"); await held(false); await comes(false);
+      assert.ok(!(await there()), "and goes"); await gone("with its pill");
+      await v.ev("__held.length = 0");
+      s.add({ "Far.dc.html": RIGHT }); await held(true);
+      s.remove("Far.dc.html"); await held(false);
+      await comes(false); await comes(true);
+      assert.deepEqual([await there(), await pill()], [false, null], "the older answer comes last");
+    } finally { await v.ev("window.fetch = __fetch; for (const h of __held) h.go()"); s.remove("Far.dc.html"); }
+  });
+
   await each("in a window so low that a panel leaves no row free it waits, and shows when there is room again", async () => {
     await v.click('.lbl[data-file="Start.dc.html"] .t');
     await until(async () => (await chosen()) === "Start", "a board is selected, so Layers can open");

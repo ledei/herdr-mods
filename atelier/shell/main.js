@@ -762,8 +762,11 @@ async function liveView({ ref, fit, chrome, area }) {
   try { return await (fit || area ? turns.picture(area || boards.bounds(), take) : take()); } finally { shown(); }
 }
 // canvas.json changed (a board moved, added, removed): the page stays as it is, live boards keep running.
+let asked = 0, had = 0;
 async function reloadCanvas() {
-  summary = await api.json('GET', `/__atelier/canvas?canvas=${encodeURIComponent(canvas.id)}`);
+  const n = ++asked, now = await api.json('GET', `/__atelier/canvas?canvas=${encodeURIComponent(canvas.id)}`);
+  if (n < had) return; // a newer answer overtook this one: it would bring back a board that is gone
+  had = n; summary = now;
   const came = summary.boards.map((b) => b.file).filter((f) => f.endsWith('.dc.html') && !boards.get(f));
   boards.setBoards(summary.boards);
   const first = summary.pages?.[0]?.id ?? null;
