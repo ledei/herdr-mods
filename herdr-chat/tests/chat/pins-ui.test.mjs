@@ -229,59 +229,71 @@ test("pins ui: the card and its tab keep the wheel and the press from the chat u
   }
 });
 
-test("pins ui: a marking stays one side's after the release, until the next press on the other; a click gives both back", () => {
-  const { v, card } = view(state({ poster: "- [ ] one" }));
-  v.redrawText = () => {};
-  card.toggle(cx(), { key: true });
-  const at = (x, y, click_count = 1) => ({ position: { x, y }, click_count });
-  const pinMarkable = () => views(draw(card)[0]).every((x) => x.selectable);
-  const down = (e) => draw(card)[0].on.on_mouse_down(e, press().cx);
-  const downOutside = (e) => draw(card)[0].on.on_mouse_down_out(e, cx());
+/** A card with a box, and the pointer on it: `move` is one move of the pointer, `down`/`downOutside` a press. */
+function marking() {
+  const open = view(state({ poster: "# Goal\n**bold**\n- [ ] one\n```\ncode\n```" }));
+  const redraws = { n: 0 };
+  open.v.redrawText = () => { redraws.n++; };
+  open.card.toggle(cx(), { key: true });
+  const [CARD, TAB] = [0, 1];
+  return {
+    ...open, redraws, CARD, TAB,
+    // The card and its tab see a move over them first, the chat's root after them (main.js).
+    move: (on) => { if (on !== undefined) draw(open.card)[on].on.on_mouse_move({}, cx()); open.card.moved(cx()); },
+    down: (e = {}) => draw(open.card)[CARD].on.on_mouse_down(e, press().cx),
+    downOutside: (e = {}) => draw(open.card)[CARD].on.on_mouse_down_out(e, cx()),
+    pinText: () => [...new Set(views(draw(open.card)[CARD]).map((x) => x.selectable))],
+  };
+}
+const at = (x, y, click_count = 1) => ({ position: { x, y }, click_count });
 
-  down(at(975, 347));
-  card.release(cx(), at(1100, 447));
-  assert.equal(card.holds, true, "a drag in the card: the chat stays out, or its lines join the marking now");
-  down(at(975, 347));
-  card.release(cx(), at(975, 347));
-  assert.deepEqual([card.holds, pinMarkable()], [false, true], "a click gives both back");
-  down(at(975, 347, 2));
-  card.release(cx(), at(975, 347, 2));
-  assert.equal(card.holds, true, "a double click marks a word too");
-
-  downOutside(at(400, 300));
-  card.release(cx(), at(600, 420));
-  assert.deepEqual([card.holds, pinMarkable()], [false, false], "a drag from the chat: the card stays out");
-  downOutside(at(400, 300));
-  card.release(cx(), at(401, 301));
-  assert.equal(pinMarkable(), true, "a press outside, and both can be marked again");
-
-  down(at(975, 347));
-  card.release(cx(), at(1100, 447));
+test("pins ui: the chat's text is out of the marking while the pointer is on the card or its tab", () => {
+  const { card, redraws, move, down, pinText, CARD, TAB } = marking();
+  assert.equal(views(draw(card)[CARD]).length, 4, "heading, text, the box's text and the code are each markable text");
+  assert.deepEqual([card.holds, pinText()], [false, [true]]);
+  move(CARD);
+  assert.deepEqual([card.holds, pinText(), redraws.n], [true, [true], 1], "out before the press, or the drag takes the chat's lines");
+  move(CARD);
+  assert.equal(redraws.n, 1, "another move there redraws nothing");
+  move();
+  assert.deepEqual([card.holds, redraws.n], [false, 2], "the pointer left: back, with no press in between");
+  move(TAB);
+  assert.equal(card.holds, true, "the tab too");
+  move();
+  down();
+  assert.equal(card.holds, true, "a press with no move seen before it, too");
   card.close(cx());
-  assert.deepEqual([card.side, card.holds], [null, false], "Esc leaves nothing held");
+  assert.deepEqual([card.down, card.holds], [null, false], "Esc with the button down leaves nothing held");
 });
 
-test("pins ui: while the button is down only the side it went down in can be marked; a release with no marking gives both back", () => {
-  const { v, card } = view(state({ poster: "# Goal\n**bold**\n- [ ] one\n```\ncode\n```" }));
-  let redraws = 0;
-  v.redrawText = () => { redraws++; };
-  card.toggle(cx(), { key: true });
-  const pinText = () => [...new Set(views(draw(card)[0]).map((x) => x.selectable))];
-  const down = () => draw(card)[0].on.on_mouse_down({}, press().cx);
-  const downOutside = () => draw(card)[0].on.on_mouse_down_out({}, cx());
-  assert.equal(views(draw(card)[0]).length, 4, "heading, text, the box's text and the code are each markable text");
-  assert.deepEqual([card.holds, pinText()], [false, [true]], "at rest both can be marked: a press finds its text");
-  down();
-  assert.deepEqual([card.holds, pinText(), redraws], [true, [true], 1], "a drag in the card takes no chat line");
-  card.release(cx());
-  assert.deepEqual([card.holds, redraws], [false, 2], "released: the chat can be marked again");
-  downOutside();
-  assert.deepEqual([card.holds, pinText(), redraws], [false, [false], 2], "a drag from the chat takes no pin line");
-  card.release(cx());
-  assert.deepEqual(pinText(), [true]);
-  down();
-  card.close(cx());
-  assert.deepEqual([card.side, card.holds], [null, false], "Esc with the button down leaves nothing held");
+test("pins ui: a drag keeps what it started with; after one from the chat the card stays out until the pointer comes back", () => {
+  const { card, move, down, downOutside, pinText, CARD } = marking();
+  move(CARD);
+  down(at(975, 347));
+  move();
+  assert.equal(card.holds, true, "still down: the chat doesn't come into this marking");
+  card.release(cx(), at(700, 300));
+  assert.deepEqual([card.holds, pinText()], [false, [true]], "a drag right after, on either side, finds its text");
+
+  downOutside(at(400, 300));
+  assert.deepEqual(pinText(), [false], "a drag from the chat takes no pin line");
+  move(CARD);
+  assert.equal(card.holds, false, "still down: the chat stays in its own marking");
+  card.release(cx(), at(1100, 420));
+  assert.deepEqual([card.holds, pinText()], [false, [false]], "ended on the card: the card stays out of that marking");
+  move(CARD);
+  assert.deepEqual(pinText(), [false], "moving about on it changes nothing");
+  move();
+  move(CARD);
+  assert.deepEqual([card.holds, pinText()], [true, [true]], "onto the card again: its text can be marked");
+
+  move();
+  downOutside(at(400, 300));
+  card.release(cx(), at(401, 301));
+  assert.deepEqual(pinText(), [true], "a click outside left no marking");
+  downOutside(at(400, 300, 2));
+  card.release(cx(), at(400, 300, 2));
+  assert.deepEqual(pinText(), [false], "a double click marks a word");
 });
 
 test("pins ui: while the card holds the marking, the chat's text takes no part in it", () => {

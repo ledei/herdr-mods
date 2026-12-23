@@ -50,11 +50,12 @@ export function posterRows(poster) {
 // A line's text as Markdown that stays one line of text: no block of its own (`1.` or `#` in a box's text
 // stay as written), and outside code spans no raw HTML (what the person sees is what the agent reads; older
 // apps have no raw_html switch) and no pictures (nothing is loaded: the chat's own rule, mdimages.ts).
-const INLINE = /(\\[\s\S])|(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\2(?!`)|<|!(?=\[)/g;
+// In reading order: an escape, a code span, a backtick run nothing closes (taken whole), a `<`, a picture's `!`.
+const INLINE = /\\[\s\S]|(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|`+|<|!(?=\[)/g;
 const BLOCK = /^( {0,3})(?=#{1,6}(?:\s|$)|>|[-+*](?:\s|$)|```(?![^`]*`)|~~~|(?:[-*_] *){3,}$|=+\s*$|\[[^\]]*\]:)/;
 export function lineMarkdown(text) {
   if (/^(\t| {4})/.test(text)) return text; // an indented code block: already shown as written
-  return text.replace(INLINE, (m, escaped, ticks) => (escaped || ticks ? m : `\\${m}`))
+  return text.replace(INLINE, (m) => (m === "<" || m === "!" ? `\\${m}` : m))
     .replace(BLOCK, "$1\\")
     .replace(/^( {0,3}\d{1,9})(?=[.)](?:\s|$))/, "$1\\");
 }

@@ -2,8 +2,9 @@
 # Scene: the Pinned card over a long chat. The wheel on any part of the card or its tab scrolls the card,
 # never the chat under it, and a press on the card doesn't open the chat's row under it. A press on text
 # leaves it readable: it can be marked, and the copy holds only the card's text; a drag from the chat takes
-# none of it. A press on a box checks it. The Edit button opens the editor.
-#   tests/box/box scene <item> tests/box/scenes/pinned-scroll.sh --run after
+# none of it, and either side can be marked right after the other. A press on a box checks it. The Edit
+# button opens the editor.
+#   tests/box/box scene <item> tests/box/scenes/pinned-scroll.sh --run after --seconds 500
 # side: app
 set -euo pipefail
 app() { /opt/box/app.sh "$@"; }
@@ -12,7 +13,7 @@ until_() { for _ in $(seq "${2:-100}"); do eval "$1" && return 0; sleep 0.1; don
 OUT=/home/box/out
 SEEN=/tmp/pinned-seen # what `play` saw, for `check`
 op() { "$REPO/bin/herdr-chat-host" op --chat "$CHAT" --state-dir "$HERDR_APP_HOME/data/herdr-chat" "$@" >/dev/null; }
-poster() { jq -r .poster "$HERDR_APP_HOME/data/herdr-chat/pins/$(app dbg 'd["chat"]').json"; }
+poster() { jq -r .poster "$HERDR_APP_HOME/data/herdr-chat/pins/$(cat /tmp/pinned-chat).json"; }
 crop() { app shot "$OUT/$1.png" >/dev/null; convert "$OUT/$1.png" -crop "$2" +repage -format '%#' info:; }
 away() { app move 600 400 600 700 >/dev/null; sleep 0.5; }
 chat() { away; crop chat 480x440+290+130; } # left of the card and its tab
@@ -24,8 +25,8 @@ wheel() { # name x y notches: did the chat move under the card?
   app move 600 700 "$2" "$3" >/dev/null; sleep 0.4; app scroll "$2" "$3" "$4" >/dev/null; sleep 0.6
   [ "$before" = "$(chat)" ] || echo "the wheel over the $1 scrolls the chat under it" >>"$SEEN/fail"
 }
-# What a drag then copies, on one line.
-drag() { app clip set NOTHING >/dev/null; app drag "$@" >/dev/null; sleep 0.5; app key c Control_L >/dev/null; sleep 0.5; app clip get | tr '\n' ' '; }
+# What a drag then copies, on one line. The pointer arrives before it presses, as a hand does.
+drag() { app clip set NOTHING >/dev/null; app move "$1" "$2" "$1" "$2" >/dev/null; sleep 1.5; app drag "$@" >/dev/null; sleep 0.5; app key c Control_L >/dev/null; sleep 0.5; app clip get | tr '\n' ' '; }
 case ${1:?setup, play, check or crop} in
   setup)
     app chat tools pins >/dev/null
@@ -35,6 +36,7 @@ case ${1:?setup, play, check or crop} in
     for i in 1 2 3 4 5; do app type "look around $i"; app key Return; sleep 4; done
     until_ '[ "$(app dbg "d[\"phase\"]")" = idle ] && [ "$(app dbg "len(d[\"items\"])")" -gt 12 ]'
     until_ 'CHAT=$(app dbg "d[\"chat\"]"); [ -n "$CHAT" ]' # (the dump can read empty while it is written)
+    echo "$CHAT" >/tmp/pinned-chat
     op pin_poster "$(jq -n '{rev: 0, text: ("## Goal\n" + ([range(1; 61) | "- [ ] step number \(.) of the plan"] | join("\n")))}')"
     for i in $(seq 8); do op pin_message "$(jq -n --arg t "note number $i" '{text: $t}')"; done
     sleep 1
@@ -67,11 +69,11 @@ case ${1:?setup, play, check or crop} in
     mid; before=$(list reading); app click 1100 372 >/dev/null; sleep 0.8
     [ "$before" = "$(list pressed)" ] || echo "a press on the poster's text opens the editor" >>"$SEEN/fail"
 
-    echo "$(drag 975 347 1100 447)" >"$SEEN/card-drag"
+    echo "$(drag 975 357 1100 432)" >"$SEEN/card-drag"
     app shot "$OUT/marked.png" >/dev/null
-    app click 600 700 >/dev/null; sleep 0.8 # a press outside the card gives the chat its marking back
-    echo "$(drag 400 355 1100 410)" >"$SEEN/chat-into-card"
-    drag 975 347 1100 447 >/dev/null
+    echo "$(drag 400 355 700 389)" >"$SEEN/chat-drag" # right after: no press in between
+    echo "$(drag 975 357 1100 432)" >"$SEEN/card-again"
+    echo "$(drag 400 355 1100 432)" >"$SEEN/chat-into-card"
     app key Escape >/dev/null; sleep 0.8
     echo "$(drag 400 355 700 355)" >"$SEEN/chat-after"
 
@@ -91,11 +93,14 @@ case ${1:?setup, play, check or crop} in
     [ "$messages" != "$(list messages-down)" ] || echo "the pinned messages stay on the first ones when the wheel turns over them" >>"$SEEN/fail"
     ;;
   check)
-    grep -q "step number" "$SEEN/card-drag" || echo "the card's text can't be marked and copied" >>"$SEEN/fail"
-    [ -z "$(sed 's/step number [0-9]* of the plan//g' "$SEEN/card-drag" | tr -d ' ')" ] || echo "a marking in the card copies more than the card's text" >>"$SEEN/fail"
-    grep -q "listed the files" "$SEEN/chat-into-card" || echo "after a press outside the card the chat's text can't be marked" >>"$SEEN/fail"
-    grep -q "step number" "$SEEN/chat-into-card" && echo "a marking from the chat into the card copies the card's lines" >>"$SEEN/fail"
-    grep -q "listed the files" "$SEEN/chat-after" || echo "after Esc the chat's text can't be marked" >>"$SEEN/fail"
+    for f in card-drag card-again; do
+      grep -q "step number" "$SEEN/$f" || echo "$f: the card's text can't be marked and copied" >>"$SEEN/fail"
+      [ -z "$(sed 's/step number [0-9]* of the plan//g' "$SEEN/$f" | tr -d ' ')" ] || echo "$f: a marking in the card copies more than the card's text" >>"$SEEN/fail"
+    done
+    for f in chat-drag chat-into-card chat-after; do
+      grep -q "listed the files\|failed, as expected" "$SEEN/$f" || echo "$f: the chat's text can't be marked" >>"$SEEN/fail"
+      grep -q "step number" "$SEEN/$f" && echo "$f: a marking from the chat copies the card's lines" >>"$SEEN/fail"
+    done
     grep -q '^- \[x\] step number' "$SEEN/after-box" || echo "a press on a box doesn't check it" >>"$SEEN/fail"
     grep -q "EDITED" "$SEEN/after-edit" || echo "the Edit button doesn't open the editor" >>"$SEEN/fail"
     if [ -s "$SEEN/fail" ]; then sed 's/^/FAIL /' "$SEEN/fail"; exit 1; fi

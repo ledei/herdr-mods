@@ -16,7 +16,7 @@ export const LINE_H = 19;
 export const OUT_LINE_H = LINE_H - 1; // a tool's output (outputTail, codeview.js OutputView)
 
 // The kit's selection spans every selectable view on screen, so while the Pinned card has the marking
-// (pins.js markIn) the chat's text can't be marked. Each render that draws chat text says first (main.js, codeview.js).
+// (pins.js marking) the chat's text can't be marked. Each render that draws chat text says first (main.js, codeview.js).
 let chatText = true;
 export const holdChatText = (held) => { chatText = !held; };
 

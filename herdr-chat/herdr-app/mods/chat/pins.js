@@ -33,8 +33,9 @@ const scrolls = (id, maxH, inner) => div().relative()
 
 // The card and its tab lie over the chat: the wheel and a press on them stay with them, or the chat under
 // them scrolls and its rows open.
-const keeps = (el, onPress) => el.on_scroll_wheel((_e, cx) => cx.stop_propagation())
-  .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); onPress?.(e, cx); });
+const keeps = (el, onPress, onMove) => el.on_scroll_wheel((_e, cx) => cx.stop_propagation())
+  .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); onPress?.(e, cx); })
+  .on_mouse_move(onMove);
 
 const hhmm = (ms) => {
   const d = new Date(ms);
@@ -49,7 +50,11 @@ export class PinCard {
     this.tab = "poster";
     this.marks = []; // the agent's marked lines, taken when the card opened
     this.entering = false;
-    this.side = null; // which side can be marked alone: "card", "chat", or null for both (markIn)
+    this.under = false; // this move of the pointer is over the card or its tab (moved)
+    this.over = false; // the pointer is on one of them
+    this.down = null; // where the button is down: "card" or "chat"
+    this.chatOut = false; // the chat's text can't be marked (moved, markIn)
+    this.cardOut = false; // nor the card's
     this.presses = new Map(); // "<rev>:<line>" → {done, at}: a press on a box still on its way (press)
     this.last = Promise.resolve(); // the latest press: the next one goes after it
     this.ta = null; // the poster's editor while editing
@@ -88,32 +93,54 @@ export class PinCard {
     if (this.ta) this.done(cx);
     this.open = false;
     this.marks = [];
-    this.release(cx);
+    this.under = this.over = false; // no move is seen over a card that is gone
+    this.down = null;
+    this.marking(false, false, cx);
     cx.notify();
   }
 
-  // The kit's selection spans every selectable view on screen: a drag in the card would take the chat's lines
-  // under it, and one from the chat the card's. So only the side the button went down in can be marked. The
-  // other side would join a finished marking if it came back, so after a drag it stays out until it is pressed.
+  // The kit's selection spans every selectable view on screen, and a view joins a marking when it could be
+  // marked as the button went down. So the chat is out before a press on the card: while the pointer is on it.
+  // A drag from the chat takes the card out from the press until the pointer comes onto it again.
+  // The card and its tab see a move first, the chat's root after them (main.js). Not on_hover: after a drag
+  // in the card it can miss that the pointer left, and the next drag in the chat marks nothing.
+  moved(cx) {
+    const on = this.under;
+    this.under = false;
+    if (on === this.over) return;
+    this.over = on;
+    if (!this.down) this.marking(on, on ? false : this.cardOut, cx); // a drag keeps what it started with
+  }
+
   markIn(side, cx, e) {
+    this.down = side;
     this.from = e?.position;
-    if (this.side === side) return;
-    const held = this.holds;
-    this.side = side;
-    if (held !== this.holds) this.v.redrawText?.(cx); // the chat's cached text views (main.js)
-    cx.notify();
+    this.marking(side === "card" ? true : this.chatOut, side === "chat", cx);
   }
 
-  // The button came up. A drag or a double click left a marking; a click left none, and frees both sides.
+  // The button came up. A click outside the card left no marking: the card can be marked again.
   release(cx, e) {
+    if (!this.down) return;
     const [from, to] = [this.from, e?.position];
-    if (e?.click_count > 1 || (from && to && Math.hypot(to.x - from.x, to.y - from.y) > 4)) return;
-    this.markIn(null, cx);
+    const marked = e?.click_count > 1 || Boolean(from && to && Math.hypot(to.x - from.x, to.y - from.y) > 4);
+    const side = this.down;
+    this.down = null;
+    if (side === "chat") this.marking(marked ? false : this.over, marked, cx);
+    else this.marking(this.over, false, cx);
+  }
+
+  marking(chatOut, cardOut, cx) {
+    if (chatOut === this.chatOut && cardOut === this.cardOut) return;
+    const chatChanged = chatOut !== this.chatOut;
+    this.chatOut = chatOut;
+    this.cardOut = cardOut;
+    if (chatChanged) this.v.redrawText?.(cx); // the chat's cached text views (main.js)
+    cx.notify();
   }
 
   // The chat's own text is out of the marking (main.js, codeview.js: rich.js holdChatText).
   get holds() {
-    return this.side === "card";
+    return this.chatOut;
   }
 
   edit(cx) {
@@ -248,7 +275,7 @@ export class PinCard {
     const count = unseenCount(p);
     const cardTop = EDGE;
     const closedTop = Math.max(EDGE, Math.min(Math.round(this.h * 0.32), this.h - 120));
-    const tab = keeps(v_flex().id("pins-tab")).absolute().w(TAB_W).pt(10).pb(8).gap(8).items_center()
+    const tab = keeps(v_flex().id("pins-tab"), null, () => { this.under = true; }).absolute().w(TAB_W).pt(10).pb(8).gap(8).items_center()
       .bg(t.surface).border_1().border_r_0().border_color(t.border).rounded_l(14).cursor_pointer()
       .hover((s) => s.bg(t.hover))
       .tooltip(this.open ? "Close (Esc)" : count ? `Pinned: ${count} new from ${agent}` : "Pinned")
@@ -263,7 +290,7 @@ export class PinCard {
     const enter = this.entering;
     // Out of the tab: it slides in 8 px from the edge and fades (left: GPUI animates left, not right).
     const x = Math.max(TAB_W, this.w - EDGE - CARD_W);
-    const card = keeps(v_flex().id("pins-card"), (e, cx) => this.markIn("card", cx, e))
+    const card = keeps(v_flex().id("pins-card"), (e, cx) => this.markIn("card", cx, e), () => { this.under = true; })
       .on_mouse_down_out((e, cx) => this.markIn("chat", cx, e))
       .key_context("HerdrChatPins").absolute().top(cardTop)
       .left(enter ? x + 8 : x).w(CARD_W).max_h(Math.max(160, this.h - 2 * EDGE))
@@ -313,10 +340,10 @@ export class PinCard {
     return v_flex().gap(12).child(poster).child(this.posterFoot(t, p, agent));
   }
 
-  // One row's Markdown, markable unless the drag started in the chat. No raw HTML: lineMarkdown escapes it in a
+  // One row's Markdown, markable unless a drag started in the chat. No raw HTML: lineMarkdown escapes it in a
   // line (a fenced block shows it anyway); apps with the switch get that too.
   md(id, text, color) {
-    let view = prose(id, text, (url, cx) => this.v.openLink(url, cx), this.side !== "chat");
+    let view = prose(id, text, (url, cx) => this.v.openLink(url, cx), !this.cardOut);
     if (view.raw_html) view = view.raw_html(false);
     return div().flex_1().min_w(0).when(color, (e) => e.text_color(color)).child(color ? view.text_color(color) : view);
   }

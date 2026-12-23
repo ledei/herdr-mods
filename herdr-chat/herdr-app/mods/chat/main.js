@@ -1036,7 +1036,7 @@ export default class HerdrChat extends View {
 
   // ---- records ------------------------------------------------------------------
 
-  // The Pinned card took or gave back the marking (pins.js markIn): the cached text views draw again.
+  // The Pinned card took or gave back the marking (pins.js marking): the cached text views draw again.
   redrawText(cx) {
     for (const v of this.codeViews.values()) if (v.props.markdown != null) cx.notify(v.entity);
   }
@@ -4128,6 +4128,7 @@ export default class HerdrChat extends View {
     // The button came up (pins.js release). Newer apps report it anywhere in the window; older ones over the
     // chat, so after a release outside it the next one does.
     const release = (e, cx) => this.pinCard.release(cx, e);
+    root = root.on_mouse_move((_e, cx) => this.pinCard.moved(cx));
     root = root.on_window_mouse_up ? root.on_window_mouse_up("left", release) : root.on_mouse_up("left", release);
 
     if (empty) {

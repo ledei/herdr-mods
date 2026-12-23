@@ -218,6 +218,10 @@ test("mod: a line's Markdown keeps to its line, with no HTML and no pictures", (
   assert.equal(lineMarkdown("<b>x</b> and `<i>` <!-- hidden -->"), "\\<b>x\\</b> and `<i>` \\<!-- hidden -->");
   assert.equal(lineMarkdown("a ![pixel](https://example.com/p.png)"), "a \\![pixel](https://example.com/p.png)");
   assert.equal(lineMarkdown("already \\<escaped> `open <b>"), "already \\<escaped> `open \\<b>");
+  // An escaped backtick is text: the one right after it opens a code span, and what follows that span is outside.
+  assert.equal(lineMarkdown("\\``a` ![x](https://example.com/p.png) `b"), "\\``a` \\![x](https://example.com/p.png) `b");
+  assert.equal(lineMarkdown("\\``a` <img src=x> `b"), "\\``a` \\<img src=x> `b");
+  assert.equal(lineMarkdown("``a` ![x](u)"), "``a` \\![x](u)");
 });
 
 test("mod: the poster's rows keep their source line; a fenced block is one row", () => {
