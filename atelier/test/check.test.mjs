@@ -115,6 +115,22 @@ test("--widths tries the phone boards at those widths too", { skip, timeout: 120
   assertGone(r);
 });
 
+test("a board that can't be checked is listed by name, and no control code from the canvas reaches the terminal", { skip, timeout: 120000 }, async (t) => {
+  const root = folder(t), dir = path.join(root, "c");
+  // An escape sequence in a console line, in a button's label and in a board's name.
+  writeCanvas(dir, { A: page('<button style="width:30px;height:30px">go\u001b[2Jne\u009b\u202e</button>', { head: "<script>console.error('red \\u001b[31mnow\\u0007')</script>" }) });
+  const json = JSON.parse(fs.readFileSync(path.join(dir, "canvas.json"), "utf8"));
+  json.boards["Gone\u001b]0;x\u0007.dc.html"] = { x: 0, y: 0, w: 390, h: 844 };
+  fs.writeFileSync(path.join(dir, "canvas.json"), JSON.stringify(json));
+  const r = await run(root, [dir, "--out", path.join(root, "out")]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /Checked 1 of 2 boards/);
+  assert.match(r.stdout, /^not checked  Gone.*\.dc\.html: the file is missing$/m);
+  assert.match(r.stdout, /script error/);
+  assert.match(r.stdout, /small button/);
+  assert.deepEqual(r.stdout.match(/[^\P{Cc}\n]|\p{Bidi_Control}/gu), null, JSON.stringify(r.stdout));
+});
+
 test("it stops with one clear message: no runtime, a runtime that is named but missing, no React, --out in the canvas", { skip, timeout: 120000 }, async (t) => {
   const root = folder(t), dir = path.join(root, "c");
   writeCanvas(dir, { A: page("<p>a</p>") });

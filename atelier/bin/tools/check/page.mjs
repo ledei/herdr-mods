@@ -272,8 +272,9 @@ export function install() {
         document.head.append(free);
         const reason = parts.map((p) => behind(e, (p.left + p.right) / 2, (p.top + p.bottom) / 2)).find(Boolean);
         free.remove();
-        if (reason) unmeasured.push({ ...who(e), reason });
-        else out.push({ ...who(e), label: label(e), colour: t.colour, large: t.large, boxes: parts });
+        // A picture behind the text's box may still not reach its letters: two screenshots tell (see bare).
+        if (reason && reason !== 'over a picture') unmeasured.push({ ...who(e), reason });
+        else out.push({ ...who(e), label: label(e), colour: t.colour, large: t.large, boxes: parts, picture: !!reason });
       }
       pending = wait;
       if (out.length || unmeasured.length) { await frames(); return { texts: out, unmeasured }; }
@@ -286,6 +287,26 @@ export function install() {
     }
   }
 
+  // Takes every picture off the board, or puts them back.
+  let undo = [];
+  async function bare(on) {
+    for (const restore of undo) restore();
+    undo = [];
+    if (on) {
+      const off = document.createElement('style');
+      off.textContent = 'img, video, canvas, picture, svg image { visibility: hidden !important; } *::before, *::after { background-image: none !important; }';
+      document.head.append(off);
+      undo.push(() => off.remove());
+      for (const e of elements()) {
+        if (!style(e).backgroundImage.includes('url(')) continue;
+        const was = e.style.cssText;
+        e.style.setProperty('background-image', 'none', 'important');
+        undo.push(() => { e.style.cssText = was; });
+      }
+    }
+    await frames();
+  }
+
   // The names atelier_edit takes, and the imported board an element sits in.
   const ids = () => Promise.all(tagged.map(async (e, n) => {
     const [found] = await window.__atelierBridgeOp('find', { selector: `[data-check="${n}"]` });
@@ -293,7 +314,7 @@ export function install() {
     return { id: found?.id ?? null, imported: host && host !== window.__dcRootName?.() ? host : undefined };
   }));
 
-  window.__check = { look, textsForContrast, next, ids };
+  window.__check = { look, textsForContrast, next, bare, ids };
 }
 
 /** Waits until the board has stopped changing, then says how it started. */

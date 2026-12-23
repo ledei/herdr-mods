@@ -55,6 +55,7 @@ export const PLANTED = {
   Fade: page('<p style="background:linear-gradient(90deg,#000,#fff);color:#fff;width:300px">Words across a long fade here</p>'),
   Photo: page('<div style="position:relative;width:200px;height:80px"><img src="photo.png" style="position:absolute;width:200px;height:80px" alt=""><p style="position:relative;color:#fff">Over the photo</p></div>'),
   Chart: page('<svg width="300" height="80"><text x="10" y="40" font-size="14" fill="#aaa">Pale chart label</text></svg>'),
+  Beside: page('<div style="width:300px;height:80px;background:#fff url(photo.png) no-repeat right"><p style="margin:0;color:#a3a3a3">Faint next to the art</p></div>'),
   Cut: page('<div style="width:100px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Seventeen paper boats</div>'),
 };
 
@@ -75,6 +76,7 @@ export const EXPECTED = [
   ["contrast", ["Faint"], /needs 4\.5.*Pale words/],
   ["contrast", ["Fade"], /needs 4\.5.*Words across/],
   ["contrast", ["Chart"], /needs 4\.5.*Pale chart label/],
+  ["contrast", ["Beside"], /needs 4\.5.*Faint next to the art/],
   ["cut", ["Cut"], /Seventeen/],
 ];
 
@@ -97,6 +99,7 @@ export const CLEAN = {
   Overlay: page('<p>Plain words</p><div style="position:absolute;inset:0;pointer-events:none;background:linear-gradient(#fff0 80%,#fff)"></div>'),
   Veil: page('<img src="photo.png" style="position:absolute;width:390px;height:200px" alt=""><div style="position:relative;height:200px;background:linear-gradient(#fff,#eef)"><p style="margin:0">On a solid fade over a photo</p></div>'),
   Diagram: page('<svg width="300" height="120"><rect width="300" height="60" fill="#14315c"/><text x="10" y="35" fill="#fff">White on the dark bar</text><text x="10" y="90">Black <tspan fill="#222">and nearly black</tspan></text><g transform="scale(2)"><text x="5" y="55" font-size="13" fill="#888">Big on screen</text></g></svg>'),
+  Card: page('<div style="width:300px;height:80px;background:#fff url(photo.png) no-repeat right"><p style="margin:0">Dark next to the art</p></div>'),
   Art: page('<img src="shape.svg" width="40" height="40" alt=""><div style="width:60px;height:60px;background-image:url(photo.png)"></div><p>Below the art</p>'),
   List: page('<div style="height:760px;overflow:hidden">' + "<p>A row of the list</p>".repeat(30) + "</div>"),
   Desktop: page('<button style="width:28px;height:28px">ok</button>', { css: ".root{width:1280px;height:800px}" }),

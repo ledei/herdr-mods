@@ -13,7 +13,7 @@ import { decodePng } from '../../server/record.mjs';
 import { createThumbs } from '../../server/thumbs.mjs';
 import { sha256 } from '../../server/canvas.mjs';
 import { install, ready } from './check/page.mjs';
-import { contrast } from './check/pixels.mjs';
+import { contrast, same } from './check/pixels.mjs';
 import { errorText, group, hex, plain } from './check/report.mjs';
 import { sheet } from './check/overview.mjs';
 
@@ -35,6 +35,8 @@ loads React from cdn.jsdelivr.net.`;
 const WORKERS = 2;
 const REACT = /cdn\.jsdelivr\.net\/npm\/react(-dom)?@/;
 class Stop extends Error {}
+// A canvas's own names, labels and error texts are printed: none of them may steer the terminal.
+const safe = (line) => line.replace(/[\p{Cc}\u2028\u2029\p{Bidi_Control}]+/gu, ' ');
 
 function options(argv) {
   const o = { widths: [] };
@@ -121,7 +123,14 @@ async function board(thumbs, c, file, entry, width, shotTo) {
           if (!batch.texts.length && !batch.unmeasured.length) break;
           if (batch.texts.length) {
             const image = decodePng(await capture(full));
+            let without = null;
+            if (batch.texts.some((t) => t.picture)) {
+              await evaluate('window.__check.bare(true)');
+              without = decodePng(await capture(full));
+              await evaluate('window.__check.bare(false)');
+            }
             for (const t of batch.texts) {
+              if (t.picture && !same(image, without, t.boxes)) { unmeasured.push({ el: t.el, label: t.label, reason: 'over a picture' }); continue; }
               const worst = contrast(image, t.colour, t.boxes);
               if (worst && worst.ratio < (t.large ? 3 : 4.5)) faults.push({ kind: 'contrast', el: t.el, tag: t.tag, label: t.label, large: t.large, ratio: worst.ratio, value: worst.ratio, fg: hex(worst.fg), bg: hex(worst.bg) });
             }
@@ -253,7 +262,7 @@ async function main() {
       '',
       report,
       overview ? picture : `no overview picture: ${noOverview}`,
-    ].join('\n'));
+    ].map(safe).join('\n'));
   } finally {
     await clean();
   }
@@ -261,5 +270,5 @@ async function main() {
 
 // Ended outright: a Chrome that failed to start can leave its output open.
 main().then(() => process.stdout.write('', () => process.exit(0)), (e) => {
-  process.stderr.write(`check: ${e instanceof Stop ? e.message : e.stack}\n`, () => process.exit(1));
+  process.stderr.write(`check: ${e instanceof Stop ? safe(e.message) : e.stack.split('\n').map(safe).join('\n')}\n`, () => process.exit(1));
 });
