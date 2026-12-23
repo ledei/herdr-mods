@@ -56,9 +56,9 @@ Use it when what you show needs another width: a page at phone width, a wide boa
 
 - The panel keeps at least 280 and the chat 360. The answer's `width` is what is drawn; a `note` says when that is not what you asked for. With Atelier shown the chat's width changes and Atelier takes the rest.
 - It is refused, with the reason, when the person does not have your chat open, when the panel is hidden, and when you have no tab of your own (a helper, a worker in a quest): ask the agent whose tab it is. In a quest also after Take back, with agent drives off and during a pause. Do not retry: carry on at the width there is.
-- The person can always drag the edge, and that width is then their own. Outside a quest you are refused after that. Add `--asked` only when the person has asked you for a width since; it lifts this refusal and no other.
+- The person can always drag the edge, and that width is then their own. A request of yours that still waits or is on its way is then dropped, and outside a quest you are refused after that, also when you ran `size back` before. Add `--asked` only when the person has asked you for a width since; it lifts this refusal and no other.
 - It waits up to 10 seconds while the person types in a chat, `size back` too. Typing in a plain terminal cannot be seen from here, so do not change the width while the person works in one.
-- `size back` works from any chat, also after a restart or a drag (then there is nothing to put back). It corrects the layout on screen at once, and another layout that got your width when that one is next shown.
+- `size back` works from any chat, also after a restart or a drag (then there is nothing to put back). It corrects the layout on screen at once, and another layout that got your width when that one is next shown. When its `note` says that the width did not change, run it again later.
 
 ## When a tool answers "Paused"
 

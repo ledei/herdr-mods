@@ -614,6 +614,369 @@ test("with agents that put it back, every layout ends as if no agent had been th
   }
 });
 
+// ---- an agent's number is never the person's, whoever wrote it and wherever it shows ----
+
+test("a click on a panel just as an agent's change goes out: two layouts, and one with two requests", async () => {
+  for (const wait of [0, 50, 100, 150]) {
+    const w = new World({ layouts: two() });
+    await w.go(1000);
+    w.file_({ width: 685, terminal: "t5" }); await w.go(wait); w.pick("atelier"); await w.go(2000);
+    w.switchTo("b"); await w.go(1000); await w.size(725, { t: "t21" });
+    w.switchTo("a"); await w.go(1500); w.pick("prs"); await w.go(1500);
+    assert.deepEqual(w.file().barred, [], "nobody dragged");
+    await w.size("back"); await w.go(3000);
+    assert.ok([500, 368].includes(w.px("panel")), `${wait} ms: ${w.px("panel")}`);
+    w.switchTo("b"); await w.go(3000); assert.equal(w.px("panel"), 368);
+  }
+  for (const wait of [50, 100, 150]) for (const again of [50, 100, 200]) {
+    const w = new World({ layouts: { a: atelier(360) } });
+    await w.go(1500);
+    w.file_({ width: 811, terminal: "t5" }); await w.go(100); const ref = w.file_({ width: 549, terminal: "t5" }); await w.go(wait);
+    w.pick("prs"); await w.go(again); w.pick("atelier"); await w.go(20000);
+    assert.doesNotMatch(w.answer(ref)?.reason ?? "", /dragged/);
+    assert.deepEqual(w.file().barred, []);
+    await w.size("back"); await w.go(3000);
+    assert.equal(w.px("main"), 360, `${wait}, ${again}`);
+  }
+});
+
+test("a command that lands in the next layout: an agent's width, and the person's own on its way back, are not that layout's", async () => {
+  for (const what of [901, "back"]) {
+    const w = new World({ layouts: two(), late: 200 });
+    await w.go(500);
+    if (what === "back") await w.size(701);
+    const n = host.runs.length;
+    w.file_({ width: what, terminal: "t5" });
+    for (let i = 0; i < 20 && host.runs.length === n; i++) await w.tick();
+    w.queue.unshift({ at: w.now, name: "layout.switch", args: { name: "b" } }); // it was a moment earlier
+    await w.go(6000);
+    await w.size("back"); await w.go(1000);
+    assert.equal(w.px("panel"), 368, `b, ${what}`);
+    w.switchTo("a"); await w.go(6000);
+    assert.equal(w.px("panel"), 500, `a, ${what}`); assert.deepEqual(w.file().barred, []);
+  }
+});
+
+test("a layout never looked at before that has an agent's old number: it gets the person's", async () => {
+  const w = new World({ layouts: two() });
+  await w.go(1000); w.pick("atelier"); await w.go(1000); await w.size(479);
+  assert.equal(w.px("main"), 897);
+  w.layouts.b = atelier(897); // a click there, before anybody looked, brought it from the shared record
+  await w.size("back"); await w.go(60000);
+  w.switchTo("b"); await w.go(6000);
+  assert.equal(w.px("main"), 360);
+});
+
+test("a drag to the very number that the shared record has, right after a layout came: it stays", async () => {
+  for (const wait of [0, 50, 100, 300, 1200]) {
+    const w = new World({ layouts: { a: atelier(360), c: atelier(400) } });
+    await w.go(1000); await w.size(701); await w.size("back"); await w.go(5000);
+    w.show("c"); await w.go(wait); w.drag(360); await w.go(6000);
+    assert.equal(w.px("main"), 360, `${wait} ms`);
+    await w.size(901, { t: "t6" }); await w.size("back"); assert.equal(w.px("main"), 360, `${wait} ms, after back`);
+  }
+});
+
+test("a drag to a width that another layout has, while an agent's shows or right after back: it stays", async () => {
+  for (const after of ["agent", "back"]) {
+    const w = new World({ layouts: { a: tree({ panel: 594 }), b: tree({ panel: 368 }) } });
+    await w.go(1000); w.switchTo("b"); await w.go(3000);
+    await w.size(901); if (after === "back") await w.size("back");
+    w.drag(594); await w.go(6000);
+    assert.equal(w.px("panel"), 594, after);
+    await w.size("back"); await w.go(5000); assert.equal(w.px("panel"), 594, `${after}, then back`);
+  }
+});
+
+/** No drag at all: agents ask for odd widths only. After back, a layout whose panel always had a width of its own has that very
+ *  one. While Atelier is shown a panel has none: then it gets the app's one shared record, which another layout may have
+ *  written, with or without agents, and a click or the panel's own upkeep that lands in the next layout brings it there too. That is still a width of
+ *  the person's, never an agent's. */
+async function noDrag(seed) {
+  const refs = [], stopped = new Set(), r = rng(seed), pickOne = (list) => list[Math.floor(r() * list.length)], log = [];
+  const w = new World({ layouts: two(), copies: 1 + Math.floor(r() * 2), late: pickOne([10, 60, 200]) }), quick = r() < 0.7;
+  await w.go(1000);
+  const gaps = quick ? [0, 20, 50, 100, 100, 600] : [0, 50, 100, 600, 1500, 5000, 12000];
+  for (let i = 0; i < 24; i++) {
+    const what = pickOne(["ask", "ask", "ask", "panel", "panel", "panel", "layout", "back", "hide", "reload"]), x = r(), y = r(), gap = pickOne(gaps), moving = w.queue.some((c) => c.name === "layout.switch");
+    if (what === "ask") { refs.push(w.file_({ width: 281 + 2 * Math.floor(x * 350), terminal: y < 0.5 ? "t5" : "t6", asked: true })); }
+    else if (what === "back") { refs.push(w.file_({ width: "back" })); }
+    else if (what === "reload") w.start();
+    else if (moving) { /* the person sees the layout change first */ }
+    else if (what === "layout") w.switchTo(w.shown === "a" ? "b" : "a");
+    else w.pick(what === "hide" ? null : x < 0.5 ? "prs" : "atelier");
+    log.push(`${what} ${x.toFixed(3)} ${y.toFixed(3)} +${gap}`);
+    for (let t = 0; t < gap; t += 20) { await w.tick(Math.min(20, gap - t)); for (const x of host.shared["panel.width"]?.barred ?? []) stopped.add(x.terminal); }
+    log.push(`     ${w.shown}: chat ${w.px("main")} panel ${w.px("panel")} ${JSON.stringify(w.record())}`);
+  }
+  await w.go(20000);
+  const b = await w.size("back"), ends = {}, had = { ...w.none };
+  assert.equal(b?.ok, true, `seed ${seed}: back ${JSON.stringify(b)}`);
+  for (const l of ["a", "b"]) {
+    w.switchTo(l); await w.go(6000);
+    for (const p of ["prs", "atelier", "prs"]) { w.pick(p); await w.go(1500); ends[`${l} ${p}`] = p === "prs" ? w.px("panel") : w.px("main"); }
+  }
+  for (const x of host.shared["panel.width"]?.barred ?? []) stopped.add(x.terminal);
+  const told = refs.map((x) => JSON.stringify(w.answer(x) ?? "")).filter((x) => /dragg|null|undefined|NaN/.test(x));
+  return { ends, had, log, barred: [...stopped, ...told] };
+}
+
+test("no drag at all, in any order and 0 to 100 ms apart: after back each layout has the person's own width, and nobody is stopped", async () => {
+  const from = Number(process.env.FROM ?? 41000), n = Number(process.env.RUNS ?? 20), bad = [];
+  for (let seed = from; seed < from + n; seed++) {
+    const got = await noDrag(seed), theirs = { a: 500, b: 368 };
+    const wrong = Object.entries(got.ends).filter(([k, v]) => (k.endsWith("prs") ? !(got.had[`${k[0]} panel`] ? Object.values(theirs) : [theirs[k[0]]]).includes(v) : v !== 360));
+    if (wrong.length || got.barred.length) bad.push(`seed ${seed}: ${JSON.stringify(wrong)} stopped ${JSON.stringify(got.barred)}\n${process.env.SHOW ? got.log.join("\n") : ""}`);
+  }
+  assert.equal(bad.length, 0, `${bad.length} of ${n}\n${bad.slice(0, 3).join("\n")}`);
+});
+
+/** The same with drags of several values. Left out, as they are known limits: a drag while a command is on its way, and an
+ *  edge held still for more than 3 seconds. */
+test("with drags in between, 0 to 100 ms from the rest: a dragged width is the person's and stays it", async () => {
+  const from = Number(process.env.FROM ?? 52000), n = Number(process.env.RUNS ?? 20), bad = [];
+  for (let seed = from; seed < from + n; seed++) {
+    const r = rng(seed), pickOne = (list) => list[Math.floor(r() * list.length)], log = [];
+    const w = new World({ layouts: two(), copies: 1 + Math.floor(r() * 2), late: pickOne([10, 60]) });
+    let theirs = {}; // layout: {id, px, away}: the last drag there. The app's one shared record may replace it only after a visit to another layout
+    const check = (l) => { const t = theirs[l]; if (t && !(t.away && w.none[`${l} ${t.id}`]) && w.px(t.id) !== null && w.px(t.id) !== t.px) bad.push(`seed ${seed}: ${l} ${t.id} is ${w.px(t.id)}, dragged to ${t.px}\n${log.join("\n")}`); };
+    await w.go(1000);
+    for (let i = 0; i < 20; i++) {
+      const what = pickOne(["ask", "ask", "ask", "panel", "panel", "layout", "back", "reload", "drag", "drag", "drag"]), x = r(), moving = w.queue.some((c) => c.name === "layout.switch");
+      if (what === "ask") w.file_({ width: 281 + 2 * Math.floor(x * 350), terminal: r() < 0.5 ? "t5" : "t6", asked: true });
+      else if (what === "back") w.file_({ width: "back" });
+      else if (what === "reload") w.start();
+      else if (moving) { /* the person sees the layout change first */ }
+      else if (what === "layout") { w.switchTo(w.shown === "a" ? "b" : "a"); for (const t of Object.values(theirs)) t.away = true; }
+      else if (what === "panel") { w.pick(x < 0.5 ? "prs" : "atelier"); }
+      else {
+        for (let k = 0; k < 20 && w.queue.length; k++) await w.tick(20);
+        const id = w.px("main") === null ? "panel" : "main", to = 2 * (185 + Math.floor(x * 200));
+        for (const more of [24, 16, 8, 0]) { w.hand(w.drawn + 2); await w.tick(100); if (w.queue.length) break; w.drag(to + more); await w.tick(300); }
+        if (w.queue.length || w.px(id) !== to) { theirs = {}; log.push("(a command was on its way)"); } else { theirs[w.shown] = { id, px: to }; w.none[`${w.shown} ${id}`] = false; }
+      }
+      log.push(`${what} ${x.toFixed(3)} -> ${w.shown}: ${w.px("main")}/${w.px("panel")}`);
+      await w.go(pickOne([0, 20, 50, 100, 100, 600, 1500]));
+    }
+    await w.go(20000);
+    const b = await w.size("back");
+    if (b?.ok !== true) bad.push(`seed ${seed}: back ${JSON.stringify(b)}`);
+    if (theirs[w.shown] && !theirs[w.shown].away) for (const p of ["atelier", "prs"]) { w.pick(p); await w.go(1500); check(w.shown); }
+    for (const l of ["a", "b"]) {
+      w.switchTo(l); await w.go(6000); check(l);
+      for (const p of ["prs", "atelier", "prs"]) { w.pick(p); await w.go(1500); for (const id of ["main", "panel"]) if ((w.px(id) ?? 0) % 2) bad.push(`seed ${seed}: ${l}/${p} ${id} ${w.px(id)} is an agent's\n${log.join("\n")}`); }
+    }
+  }
+  assert.equal(bad.length, 0, `${bad.length} problems in ${n}\n${bad.slice(0, 2).join("\n")}`);
+});
+
+// ---- a file that is damaged or cannot be read ----
+
+/** No answer holds null, undefined or NaN, and it says whether it is ok. */
+const clean = (a, what) => { assert.ok(a && typeof a.ok === "boolean", `${what}: not answered`); assert.doesNotMatch(JSON.stringify(a), /null|undefined|NaN/, what); return a; };
+const saved = { v: 1, n: 1e15, owed: { a: { panel: { want: "agent", agent: 900, own: 500, at: 1 } } }, rec: { panel: { agent: 900, own: 500 } }, seen: { a: { chat: null, panel: 500 } }, by: [{ terminal: "t5", chat: "c5" }], barred: [], done: [], on: "a", dragAt: 0, sizes: { panel: 900 } };
+const entry = (more) => ({ owed: { a: { panel: { ...saved.owed.a.panel, ...more } } } });
+const DAMAGED = [{ barred: [null] }, { barred: "t5" }, { by: [null] }, { by: [{}, 3] }, { by: { terminal: "t5" } }, entry({ ours: 5 }), entry({ ours: [null, "x", {}] }), entry({ at: "now", tries: null, sent: {} }), entry({ who: null, from: null, ref: 5 }), entry({ agent: "900" }), entry({ from: 500, at: 1e18, who: { terminal: "t5" } }),
+  { seen: null }, { seen: { a: 5 } }, { seen: { a: { panel: "500" } } }, { rec: null }, { rec: { panel: 5 } }, { rec: { panel: { agent: 900 } } }, { done: null }, { done: [null, {}] }, { sizes: null }, { sizes: { panel: "wide", chat: null } }, { late: 7 }, { late: [null, { side: "panel" }] }, { book: [] }, { n: "x" }, { n: null }, { n: 1e300 }, { on: 5, dragAt: "x", dragOn: {} }, { dragAt: 1e18 }];
+
+test("a damaged file: the wrong part is dropped, the person's width and the other parts are kept, and every look goes on", async () => {
+  for (const patch of DAMAGED) for (const gone of [false, true]) {
+    const what = `${JSON.stringify(patch)}${gone ? ", nothing shared" : ""}`, w = new World();
+    await w.size(900);
+    host.files[FILE] = JSON.stringify({ ...saved, ...patch });
+    w.restart(gone ? {} : undefined); await w.go(1000);
+    for (const h of w.headers) h.queue.push({ op: "allow", quest: "gate", allow: false, at: w.now }); // the person's Off switch in the Tabs view
+    await w.go(1000);
+    assert.equal(w.headers[0].owners.quests.gate?.allow, false, `${what}: the Off switch`);
+    assert.equal(w.headers[0].widthBad, undefined, what);
+    clean(await w.size(), what);
+    assert.equal(clean(await w.size("back"), what).ok, true, what); assert.equal(w.drawn, 500, what);
+    assert.equal(clean(await w.size(700), what).ok, true, what);
+    w.drag(640); await w.go(4000);
+    assert.equal(clean(await w.size(700), what).ok, false, `${what}: the drag is a stop`); assert.equal(w.drawn, 640, what);
+  }
+});
+
+test("a file with anything in any place never stops a look, and never brings a side under its floor", async () => {
+  const from = Number(process.env.FROM ?? 61000), n = Number(process.env.RUNS ?? 60);
+  for (let seed = from; seed < from + n; seed++) {
+    const r = rng(seed), junk = () => [null, 0, -5, 50, 1e18, "x", "", [], {}, [null], [[]], { panel: 5 }, { a: null }, true, 901][Math.floor(r() * 15)];
+    const spoil = (v) => { if (r() < 0.12) return junk(); return v && typeof v === "object" ? (Array.isArray(v) ? v.map(spoil) : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, spoil(x)]))) : v; };
+    const text = JSON.stringify({ ...spoil({ ...saved, late: [{ side: "panel", px: 900, own: 500, at: 5 }], book: { panel: 500 }, owed: { ...saved.owed, b: { chat: { want: "own", own: 420, agent: 901, at: 1, put: 420, sent: 1, tries: 2, ours: [901, 420] } } } }), v: 1 });
+    const w = new World({ layouts: { a: tree(), b: atelier() } });
+    await w.size(900);
+    host.files[FILE] = text; w.restart(r() < 0.7 ? {} : undefined); await w.go(1000);
+    for (const width of [undefined, 700, "back"]) clean(await w.size(width, { t: "t6" }), `seed ${seed}: ${text}`);
+    w.pick("atelier"); await w.go(1000); assert.ok(w.px("main") >= 360, `seed ${seed}: chat ${w.px("main")}, ${text}`);
+    w.switchTo("b"); await w.go(3000); w.pick("prs"); await w.go(1000); assert.ok(w.px("panel") >= 280, `seed ${seed}: panel ${w.px("panel")}, ${text}`);
+    w.drag(640); await w.go(4000);
+    assert.equal(clean(await w.size(700, { t: "t21" }), `seed ${seed}`).ok, true, `seed ${seed}: ${text}`); await w.size("back"); assert.equal(w.drawn, 640, `seed ${seed}: ${text}`);
+    assert.equal(w.headers[0].widthBad, undefined, `seed ${seed}: ${text}`);
+  }
+});
+
+test("widths from a file written by hand: only numbers a side can have", async () => {
+  const w = new World();
+  await w.size(900); w.drag(640); await w.go(4000);
+  host.files[FILE] = JSON.stringify({ ...saved, owed: {}, rec: {}, by: [], sizes: { panel: 1300, chat: 50 } });
+  w.restart(); await w.go(1000);
+  w.pick("atelier"); await w.go(1000);
+  assert.ok(w.px("main") >= 360, `chat ${w.px("main")}`);
+});
+
+test("a file that cannot be read: every request is answered with the reason, and a drag heals it", async () => {
+  const w = new World();
+  await w.size(900); host.unreadable = new Set([FILE]); w.restart({}); await w.go(5000);
+  try {
+    assert.equal(clean(await w.size(), "size").width, 900);
+    for (const ask of [700, "back"]) { const r = clean(await w.size(ask, { t: "t6" }), String(ask)); assert.equal(r.ok, false); assert.match(r.reason, /cannot be read.*drag the side panel's edge/); }
+    assert.equal(w.drawn, 900);
+    w.drag(640); await w.go(6000);
+    assert.equal(clean(await w.size(700, { t: "t6" }), "after a drag").ok, true);
+    assert.equal(w.file().owed.a.panel.own, 640, "on disk again");
+    await w.size("back"); assert.equal(w.drawn, 640);
+    for (const wait of [100, 1000]) { // dragged before the panel's code has given up reading
+      const y = new World();
+      await y.size(900); host.unreadable = new Set([FILE]); y.restart(); await y.go(wait); y.drag(640); await y.go(8000);
+      assert.equal(y.drawn, 640); assert.equal(clean(await y.size("back"), "back").ok, true); assert.equal(y.drawn, 640, `dragged after ${wait} ms`);
+    }
+    // What is shared is still there: the person's width is known, so back works.
+    const x = new World();
+    await x.size(900); host.unreadable = new Set([FILE]); x.restart(); await x.go(5000);
+    assert.equal(clean(await x.size("back"), "back").ok, true); assert.equal(x.drawn, 500);
+  } finally { host.unreadable = null; }
+});
+
+test("the saved widths go back into the shared record at a start", async () => {
+  const w = new World({ layouts: { a: tree({ panel: 640 }) } });
+  await w.go(500); w.pick("atelier"); await w.go(1000); w.drag(420); await w.go(4000);
+  await w.size(701); await w.size("back"); await w.go(5000);
+  w.restart({}); await w.go(1000);
+  w.pick("prs"); await w.go(1000);
+  assert.equal(w.px("panel"), 640, "not the panel's first width");
+});
+
+// ---- a width that does not land ----
+
+test("a width that cannot be put back: five tries, back promises nothing, others are not held up, and the person's width stays saved", async () => {
+  const stuck = async () => {
+    const w = new World({ layouts: two() });
+    await w.size(900); w.pinned = "panel"; const n = host.runs.length, r = clean(await w.size("back"), "back");
+    assert.equal(r.ok, true); assert.match(r.note, /did not change/); assert.match(r.note, /still saved/); assert.match(r.note, /back again/); assert.doesNotMatch(r.note, /comes back/);
+    await w.go(60000);
+    assert.equal(host.runs.slice(n).filter((x) => x[0] === "layout.resize").length, 5);
+    assert.equal(w.file().owed.a.panel.own, 500);
+    w.pinned = null; await w.go(5000); assert.equal(w.drawn, 900, "given up");
+    return w;
+  };
+  let w = await stuck();
+  assert.equal(clean(await w.size("back"), "a new back").ok, true); assert.equal(w.drawn, 500);
+  w = await stuck(); // another agent's request is judged as any other
+  assert.equal(clean(await w.size(700, { t: "t6" }), "a new request").ok, true); assert.equal(w.drawn, 700);
+  await w.size("back"); assert.equal(w.drawn, 500);
+  w = await stuck();
+  w.switchTo("b"); await w.go(3000); w.switchTo("a"); await w.go(3000); assert.equal(w.drawn, 500, "a layout switch");
+  w = await stuck();
+  w.drag(640); await w.go(5000); await w.size(700, { t: "t6" }); await w.size("back"); assert.equal(w.drawn, 640, "a drag");
+});
+
+test("a second back that ends what the first one could not does not say that there was nothing to put back", async () => {
+  const w = new World();
+  await w.size(900); w.pinned = "panel"; const n = host.runs.length; w.file_({ width: "back" });
+  for (let i = 0; i < 40 && host.runs.length === n; i++) await w.tick();
+  for (let i = 0; i < 60; i++) { w.type(); await w.go(100); } // nothing is tried again while the person types: one of its five tries
+  w.pinned = null;
+  assert.equal(w.drawn, 900);
+  const r = clean(await w.size("back"), "back");
+  assert.equal(r.ok, true); assert.equal(w.drawn, 500); assert.equal(r.note, undefined);
+  assert.match((await w.size("back")).note, /nothing to put back/);
+});
+
+// ---- the drag is the stop ----
+
+test("a drag stops the agent whose request waits or is on its way too: not carried out, and the next one is refused", async () => {
+  let w = new World();
+  await w.go(500);
+  let ref = w.file_({ width: 900, terminal: "t5" });
+  for (let i = 0; i < 8; i++) { w.type(); await w.go(250); }
+  w.drag(640); await w.go(6000);
+  assert.equal(clean(w.answer(ref), "waiting").ok, false); assert.match(w.answer(ref).reason, /dragged/); assert.equal(w.drawn, 640);
+  let r = await w.size(900);
+  assert.equal(r.ok, false); assert.match(r.reason, /ask the person/i); assert.doesNotMatch(r.reason, /--/); assert.equal(w.drawn, 640);
+  assert.equal((await w.size("back")).ok, true, "back is never refused");
+  assert.equal((await w.size(900, { t: "t6" })).ok, true, "one that asked for nothing");
+  await w.size("back"); assert.equal((await w.size(900, { asked: true })).ok, true);
+  w = new World({ late: 300 });
+  await w.go(500);
+  ref = w.file_({ width: 900, terminal: "t5" });
+  for (let i = 0; i < 20 && !host.runs.length; i++) await w.tick();
+  assert.equal(host.runs.length, 1); w.drag(640); await w.go(8000);
+  assert.equal(w.answer(ref).ok, false); assert.equal(w.drawn, 640);
+  r = await w.size(900); assert.equal(r.ok, false); assert.equal(w.drawn, 640);
+});
+
+test("a drag stops every agent that changed the width since the last one, also with a back in between", async () => {
+  const w = new World();
+  await w.size(900); await w.size("back"); await w.go(5000); await w.size(800, { t: "t6" }); await w.size("back"); await w.go(5000);
+  w.drag(640); await w.go(5000);
+  for (const t of ["t5", "t6"]) { const r = await w.size(700, { t }); assert.equal(r.ok, false, t); assert.match(r.reason, /dragged/); }
+  assert.equal(w.drawn, 640); assert.equal((await w.size("back")).ok, true);
+  assert.equal((await w.size(700, { asked: true })).ok, true);
+});
+
+// ---- what it answers, and rules of the plan ----
+
+test("the panel is hidden before the new width is drawn: the answer says so", async () => {
+  for (const paint of [300, 900]) for (const at of [100, 200, 400]) {
+    const w = new World({ paint });
+    await w.go(2000);
+    const ref = w.file_({ width: 900, terminal: "t5" });
+    for (let i = 0; i < 20 && !host.runs.length; i++) await w.tick();
+    await w.go(at); w.pick(null); await w.go(6000);
+    const a = clean(w.answer(ref), `drawn ${paint} ms late, hidden after ${at}`);
+    if (a.width === undefined) assert.match(a.note ?? a.reason, /hidden|changed at the same moment/);
+  }
+});
+
+test("a pause on the shown tab stops an agent it does not name, in a quest and outside one; no map: only one in a quest is refused", async () => {
+  const none = { ...emptyOwners(), tabs: null }, pause = { ...emptyOwners(), paused: { prs: { kind: "prs", why: "person", at: 1, held: [{ by: "t6" }] } } }, other = { ...emptyOwners(), paused: { "browser:9": { kind: "browser", why: "person", at: 1, held: [{ by: "t6" }] } } };
+  for (const [owners, t, why] of [[pause, "t21", /pause/i], [pause, "t5", /pause/i], [other, "t21", null], [none, "t21", /ownership map/], [none, "t5", null]]) for (const asked of [false, true]) {
+    const w = new World();
+    await w.size(700, { t: "t6" });
+    for (const h of w.headers) h.owners = owners;
+    const r = clean(await w.size(900, { t, asked }), `${t} ${why}`);
+    assert.equal(r.ok, !why, `${t} ${why}: ${r.reason}`); if (why) assert.match(r.reason, why);
+    assert.equal(w.drawn, why ? 700 : 900);
+    for (const h of w.headers) h.owners = owners;
+    assert.equal((await w.size("back", { t })).ok, true); assert.equal(w.drawn, 500);
+  }
+});
+
+test("a request filed before the panel's code started is not carried out", async () => {
+  const w = new World();
+  await w.go(500); w.headers = []; await w.go(200);
+  const ref = w.file_({ width: 900, terminal: "t5" });
+  await w.go(1000); w.restart(); await w.go(15000);
+  assert.equal(w.drawn, 500); assert.equal(host.runs.length, 0); assert.notEqual(w.answer(ref)?.ok, true);
+});
+
+test("with Atelier shown the chat keeps 360 and the panel 280, also when the layout names no limits", async () => {
+  for (const limits of [true, false]) {
+    const w = new World({ layouts: { a: atelier() } });
+    if (!limits) { delete w.tree.children[1].children[0].children[1].min; delete w.tree.children[1].children[0].children[1].max; }
+    let r = await w.size(5000);
+    assert.deepEqual([r.width, w.px("main")], [ROOM - 360, 360]); assert.match(r.note, /too wide/);
+    r = await w.size(100);
+    assert.deepEqual([r.width, w.px("main")], [280, ROOM - 280]); assert.match(r.note, /too narrow/);
+    await w.size("back"); assert.equal(w.px("main"), 420);
+  }
+});
+
+test("only the skill names --asked: the command's help and a refusal do not", async () => {
+  assert.match(fs.readFileSync(new URL("../skill/herdr-panel/SKILL.md", import.meta.url), "utf8"), /--asked/);
+  assert.doesNotMatch(runCli(["--help"]).out + runCli(["nope"]).err + (await runSize(["wide"], { HERDR_APP_HOME: "/nonexistent", HC_TERMINAL_ID: "t5" })).err, /asked/);
+});
+
 // ---- the request file and the command ----
 
 test("the request: a list of its own, and only its known fields", () => {

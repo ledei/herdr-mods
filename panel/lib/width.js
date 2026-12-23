@@ -8,17 +8,26 @@
 // w = { owed: { [layout]: { [side]: entry } },  where a layout has a width that is an agent's
 //       rec: { [side]: {agent, own} },          the same for the shared record
 //       seen: { [layout]: { [side]: px|null } }, the person's width there when last seen (null: the side had none)
+//       late: [{side, px, own, at}],            numbers that were an agent's (or, with px = own, the record's) until `at`: a
+//                                               command or a click may still bring one
+//       book: { [side]: px },                   the shared record's own number when last seen
 //       by, barred: [{terminal, chat?}],        who changed it since the person last chose; who has to ask first, after a drag
-//       done: [ref], on: the layout last seen, dragAt, n: goes up with each change, lost?: the record could not be read }
+//       done: [ref], on: the layout last seen, dragAt, dragOn (its layout and side), n: goes up with each change, lost?: the record could not be read }
 // entry = { own, agent, at, ... }: own is the person's px, agent the agent's.
 //   want "agent": from (px before; there until the change shows), ref and who of the request.
 //   want "own": to be put back (put: the px last sent for that). Kept a while when a command may still be on its way.
 //   ours: other widths of ours that may still land. They are never the person's.
+// The rule: a width that somebody here wrote for an agent, in any layout, in the shared record or in a request that never
+// landed, is never saved as the person's. A drag passes over such a number too, and stays a drag. When it cannot be told,
+// the person's saved width wins and no agent is stopped.
 
 export const CHAT_MIN = 360, PANEL_MIN = 280, PHONE = 390;
 /** A change shows within this time (ms), or a layout option or limit stopped it. */
 export const LAND_MS = 4000;
-const SETTLE_MS = 4000, LATE_MS = 60000, AGAIN_MS = 1000, TRIES = 5;
+/** A drag is over this long after its last value: Herdr does not say that the button is down, and gives a value only about twice a second. */
+export const DRAG_MS = 3000;
+const SETTLE_MS = 4000, LATE_MS = 60000, AGAIN_MS = 1000, TRIES = 5, KEEP = 50;
+const FLOOR = { chat: CHAT_MIN, panel: PANEL_MIN };
 const SIDES = ["chat", "panel"], NODE = { chat: "main", panel: "panel" };
 
 const isObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
@@ -28,11 +37,75 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const find = (n, id) => (n?.id === id ? n : (n?.children ?? []).map((c) => find(c, id)).find(Boolean));
 const own = (o, k) => (Object.hasOwn(o, k) ? o[k] : undefined);
 const mine = (e, v) => v === e.agent || Boolean(e.ours?.includes(v));
+const add = (list, ...more) => [...new Set([...(list ?? []), ...more])].slice(-KEEP);
+/** Tried often enough: a layout option or a limit holds it. A new `back`, a layout switch or a drag tries again. */
+const givenUp = (e, now) => e.want === "own" && e.tries >= TRIES && now - e.sent >= AGAIN_MS;
 
-export const emptyWidth = () => ({ v: 1, n: 0, owed: {}, rec: {}, seen: {}, by: [], barred: [], done: [], on: null, dragAt: 0 });
-const entryOk = (e) => isObj(e) && num(e.own) && num(e.agent);
-export const validWidth = (w) => isObj(w) && w.v === 1 && num(w.n) && isObj(w.owed) && Object.values(w.owed).every((l) => isObj(l) && Object.values(l).every(entryOk))
-  && isObj(w.rec) && Object.values(w.rec).every(entryOk) && isObj(w.seen) && ["by", "barred", "done"].every((k) => Array.isArray(w[k]));
+/** Every number that is an agent's now: [{side, px, own}]. */
+const agents = (w) => [...Object.values(w.owed).flatMap((sides) => Object.entries(sides).flatMap(([side, e]) => [e.agent, ...(e.ours ?? [])].map((px) => ({ side, px, own: e.own })))),
+  ...Object.entries(w.rec).map(([side, r]) => ({ side, px: r.agent, own: r.own }))].filter((x) => num(x.px) && x.px !== x.own);
+/** What stops being an agent's with this change is remembered as late. */
+function retire(w0, w, now) {
+  const left = agents(w), gone = agents(w0).filter((x) => !left.some((y) => y.side === x.side && y.px === x.px));
+  for (const x of gone) note(w, x, now);
+  return w;
+}
+function note(w, x, now) { w.late = [...(w.late ?? []).filter((y) => y.side !== x.side || y.px !== x.px || y.own !== x.own), { ...x, at: now }].slice(-KEEP); }
+/** Whether `v` was written by us, and not by the person: {agent: true} while it is an agent's, {agent: false} when it has to go,
+ *  null when nobody here wrote it. theirs: it is the shared record's own, which a click of the person's brings, as it does without
+ *  agents. away: it changed while another layout was shown, so it can be from long ago. */
+function written(w, side, v, now, away) {
+  const live = agents(w).find((x) => x.side === side && x.px === v);
+  if (live) return { agent: true, own: live.own };
+  const late = (w.late ?? []).findLast((x) => x.side === side && x.px === v && ((away && x.own !== v) || now - x.at < SETTLE_MS));
+  if (late && late.own !== v) return { agent: false, own: late.own };
+  const back = Object.values(w.owed).map((sides) => sides[side]).find((e) => e?.want === "own" && e.put === v && now - e.sent < LATE_MS);
+  if (back) return { agent: false, own: v }; // the person's width of another layout, on its way there
+  return late || v === w.book?.[side] ? { agent: false, own: v, theirs: true } : null;
+}
+
+export const emptyWidth = () => ({ v: 1, n: 0, owed: {}, rec: {}, seen: {}, late: [], by: [], barred: [], done: [], on: null, dragAt: 0 });
+export const validWidth = (w) => isObj(w) && w.v === 1 && num(w.n) && isObj(w.owed) && isObj(w.rec) && isObj(w.seen) && ["by", "barred", "done"].every((k) => Array.isArray(w[k]));
+
+const MOST = 20000; // px: no side is wider
+const width = (v) => num(v) && v > 0 && v <= MOST;
+const whoOk = (x) => isObj(x) && typeof x.terminal === "string";
+const who_ = (x) => ({ terminal: x.terminal, ...(typeof x.chat === "string" ? { chat: x.chat } : {}) });
+
+/** What the file says, with every part checked: a wrong part is dropped and the rest is kept, the person's widths above all.
+ *  {w, sizes}, or null when it is no such file. live: the shared one. It is where a width under its floor (the person's, from
+ *  a layout with other limits) is known from: the file alone never brings a side under its floor. */
+export function fromFile(raw, live, now) {
+  if (!isObj(raw) || raw.v !== 1 || !isObj(raw.owed)) return null;
+  const list = (v) => (Array.isArray(v) ? v : []), sides = (v) => (isObj(v) ? SIDES.filter((x) => Object.hasOwn(v, x)) : []);
+  const time = (v) => (num(v) ? Math.min(v, now) : 0), out = emptyWidth(), seenOf = (w, layout, side) => own(own(isObj(w?.seen) ? w.seen : {}, layout) ?? {}, side);
+  const theirs = (v, layout, side) => (!width(v) ? null : v >= FLOOR[side] || v === seenOf(live, layout, side) || v === own(own(live?.owed ?? {}, layout) ?? {}, side)?.own ? v : FLOOR[side]);
+  let lost = raw.lost === true;
+  for (const [layout, l] of Object.entries(raw.owed)) {
+    if (!isObj(l)) { lost = true; continue; }
+    for (const side of sides(l)) {
+      const e = isObj(l[side]) ? l[side] : {}, mine_ = theirs(e.own, layout, side) ?? theirs(seenOf(raw, layout, side), layout, side);
+      if (mine_ === null) { lost = true; continue; } // there was an agent's width, and nobody knows what was before it
+      const ours = list(e.ours).filter(width).slice(-KEEP);
+      out.owed[layout] = { ...out.owed[layout], [side]: { want: e.want === "own" ? "own" : "agent", agent: width(e.agent) ? e.agent : null, own: mine_, at: time(e.at),
+        ...(width(e.from) ? { from: e.from } : {}), ...(typeof e.ref === "string" ? { ref: e.ref } : {}), ...(whoOk(e.who) ? { who: who_(e.who) } : {}), ...(ours.length ? { ours } : {}),
+        ...(num(e.sent) ? { sent: time(e.sent) } : {}), ...(width(e.put) ? { put: e.put } : {}), ...(num(e.tries) ? { tries: Math.min(Math.max(0, e.tries), TRIES) } : {}) } };
+    }
+  }
+  for (const side of sides(raw.rec)) { const r = raw.rec[side]; if (isObj(r) && width(r.agent) && width(r.own)) out.rec[side] = { agent: r.agent, own: Math.max(r.own, FLOOR[side]) }; }
+  for (const [layout, l] of Object.entries(isObj(raw.seen) ? raw.seen : {})) for (const side of sides(l)) if (l[side] === null || width(l[side])) out.seen[layout] = { ...out.seen[layout], [side]: l[side] };
+  out.late = list(raw.late).filter((x) => isObj(x) && SIDES.includes(x.side) && width(x.px) && width(x.own)).map((x) => ({ side: x.side, px: x.px, own: Math.max(x.own, FLOOR[x.side]), at: time(x.at) })).slice(-KEEP);
+  for (const k of ["by", "barred"]) out[k] = list(raw[k]).filter(whoOk).map(who_).slice(-KEEP);
+  for (const side of sides(raw.book)) if (width(raw.book[side])) out.book = { ...out.book, [side]: raw.book[side] };
+  out.done = list(raw.done).filter((x) => typeof x === "string").slice(-KEEP);
+  out.n = Number.isSafeInteger(raw.n) && raw.n >= 0 ? raw.n : 0;
+  out.on = typeof raw.on === "string" ? raw.on : null;
+  out.dragAt = time(raw.dragAt);
+  if (typeof raw.dragOn === "string") out.dragOn = raw.dragOn;
+  if (lost) out.lost = true;
+  const sizes = Object.fromEntries(sides(raw.sizes).filter((x) => width(raw.sizes[x]) && raw.sizes[x] >= FLOOR[x]).map((x) => [x, raw.sizes[x]]));
+  return { w: out, sizes };
+}
 /** What has to be on disk. The rest may be lost: at rest, and while no agent changes anything, nothing is written. */
 export const mustKeep = (w) => JSON.stringify([w.owed, w.rec, w.by, w.barred, w.lost ?? false]);
 
@@ -43,76 +116,124 @@ export function pxOf(tree) {
 }
 
 /** One look at the shown layout: what changed since the last one, and who did it. look: {layout, px (pxOf), sizes (the shared
- *  record), now, hold (put nothing back now)}. Returns {w, put: [[node, px]] to resize}. The same look again changes nothing. */
-export function step(w0, { layout, px, sizes = {}, now, hold = false }) {
-  const w = copy(w0), here = w.on === layout, owed = { ...own(w.owed, layout) }, seen = { ...own(w.seen, layout) }, put = [];
-  let dragged = false;
+ *  record), now, hold (put nothing back now), first: {px, sizes} at the very moment this layout came, fresh: this is the first look after it}. Returns {w, put: [[node, px]] to resize}. The same look again changes nothing. */
+export function step(w0, { layout, px, sizes = {}, now, hold = false, first = null }) {
+  const w = copy(w0), here = w.on === layout, owed = { ...own(w.owed, layout) }, seen = { ...own(w.seen, layout) }, put = [], stopped = [];
+  let dragged = null;
+  // A click made a moment ago brings what the shared record held then, also into the next layout. That is no drag.
+  const record = first?.fresh ? first.sizes ?? {} : sizes; // by the first full look sizes.js has written this layout's px into it
   for (const side of SIDES) {
-    const v = px[side], r = w.rec[side];
+    const n = record[side];
+    if (!num(n) || n === w.book?.[side]) continue;
+    const was = written({ owed: w.owed, rec: w.rec, late: w.late }, side, n, now, first?.fresh);
+    if (was && was.own !== n) { // an agent's, and it can have shown so shortly that no look saw it. One that was: `back` has just taken it away
+      if (was.agent && w.rec[side]?.agent !== n) w.rec[side] = { agent: n, own: was.own };
+      continue;
+    }
+    if (num(w.book?.[side])) note(w, { side, px: w.book[side], own: w.book[side] }, now);
+    w.book = { ...w.book, [side]: n };
+  }
+  const known = { owed: w0.owed, rec: w0.rec, late: w.late, book: w.book };
+  const came = (side) => { const v = first?.px?.[side], x = num(v) && written(known, side, v, now, true); return num(v) && (!x || (!x.agent && x.own === v)) ? v : null; }; // what this layout came with, when it was the person's
+  for (const side of SIDES) {
+    const v = px[side], r = w.rec[side]?.agent === record[side] ? w.rec[side] : undefined, on = `${side} ${layout}`;
     let e = owed[side];
     if (v === null) { // its px lives in the shared record only
       if (e?.want === "agent" && sizes[side] === e.agent) w.rec[side] = { agent: e.agent, own: e.own };
       else if (r && sizes[side] !== r.agent) delete w.rec[side];
       if (!(e && now - e.at < (e.want === "own" ? SETTLE_MS : e.from !== undefined ? LATE_MS : 0))) delete owed[side]; // a command on its way can still give it a px
       seen[side] = null;
+      if (w.dragOn === on) delete w.dragOn;
       continue;
     }
+    if (e?.agent === null) e = owed[side] = { ...e, agent: v }; // the file had lost which number was the agent's
+    const drags = here && w.dragOn === on && now - w.dragAt < DRAG_MS, ours = drags || v === seen[side] ? null : written(known, side, v, now, !here);
     // The record's width came with a panel or layout switch. A layout that had this very number before keeps it.
-    if (!e && r && v === r.agent && seen[side] !== v) e = owed[side] = { want: "agent", agent: v, own: num(seen[side]) ? seen[side] : r.own, at: now };
+    if (!e && r && v === r.agent && seen[side] !== v && !drags) e = owed[side] = { want: "agent", agent: v, own: num(seen[side]) ? seen[side] : r.own, at: now };
+    else if (!e && ours && !ours.theirs) {
+      const mineToo = num(seen[side]) ? seen[side] : ours.own === v ? came(side) ?? v : ours.own;
+      if (mineToo !== v) e = owed[side] = { want: ours.agent ? "agent" : "own", agent: v, own: mineToo, at: now };
+    }
+    if (e && !e.from && own(w0.owed, layout)?.[side] === undefined && seen[side] === undefined && came(side) !== null) e = owed[side] = { ...e, own: came(side) }; // never seen before, but for that moment
     delete w.rec[side];
     if (!e) {
-      if (num(seen[side]) ? v !== seen[side] : here && r) dragged = true;
+      if (!ours?.theirs && (num(seen[side]) ? v !== seen[side] : here && r && v !== r.own)) dragged = on; // the record's own may be a click or a drag: it stays, and nobody is stopped
       seen[side] = v;
+    } else if (ours?.theirs && e.from === undefined && v !== e.own && !mine(e, v)) { // a click or a drag, and the person's either way: it stays, and nobody is stopped
+      if (e.want === "own" && now - e.at < SETTLE_MS) owed[side] = { ...e, own: v, tries: 0 }; else { delete owed[side]; seen[side] = v; }
     } else if (e.want === "own") {
       const landed = e.put === e.own; // commands land in order: when ours shows, the agent's can't still come, and its number is one like any other
+      if (!here) e = { ...e, tries: 0 }; // shown again: tried again
       if (v === e.own) {
         if (now - e.at >= SETTLE_MS || (landed && e.tries === 1)) { delete owed[side]; seen[side] = v; }
         else if (landed && e.agent !== e.own) owed[side] = { ...e, agent: e.own, ours: [] }; // sent more than once: only ours may still come
-      }
-      else if (mine(e, v)) {
-        const tries = here ? e.tries ?? 0 : 0;
+        else owed[side] = e;
+      } else if (mine(e, v) || ours) {
+        const tries = e.tries ?? 0;
+        owed[side] = mine(e, v) ? e : { ...e, ours: add(e.ours, v) };
         if (!hold && tries < TRIES && !(now - e.sent < AGAIN_MS)) {
           put.push([NODE[side], e.own]);
-          owed[side] = { ...e, at: now, sent: now, put: e.own, tries: tries + 1, ours: [...new Set([...(e.ours ?? []), e.own])] };
+          owed[side] = { ...owed[side], at: now, sent: now, put: e.own, tries: tries + 1, ours: add(owed[side].ours, e.own) };
         }
       } else { // a drag; it doesn't make the wait longer, or a slow drag could never reach the agent's number
         if (now - e.at >= SETTLE_MS) { delete owed[side]; seen[side] = v; } else owed[side] = { ...e, own: v, tries: 0 };
-        dragged = true;
+        dragged = on;
       }
     } else if (v === e.agent) { // it shows
       if (e.who) { w.by = [...w.by.filter((x) => !isWho(x, e.who)), e.who]; w.barred = w.barred.filter((x) => !isWho(x, e.who)); }
-      const { from, who, ours, ...rest } = e;
+      const { from, who, ours: _, ...rest } = e;
       owed[side] = rest;
       w.rec[side] = { agent: e.agent, own: e.own };
-    } else if (e.from !== undefined && (v === e.from || mine(e, v))) { // on its way, or it never came
-      if (v !== e.own) w.rec[side] = { agent: v, own: e.own };
-      if (now - e.at <= LATE_MS) continue;
-      if (v === e.own) { delete owed[side]; seen[side] = v; } else owed[side] = { want: "agent", agent: v, own: e.own, at: now };
-    } else {
-      if (v !== e.own || here) dragged = true;
+    } else if (e.from !== undefined && (v === e.from || mine(e, v) || ours || (v === e.own && !drags))) { // on its way, or it never came
+      const theirs = v === e.own || v === w.book?.[side]; // the record's own number is not an agent's
+      if (!theirs) w.rec[side] = { agent: v, own: e.own };
+      if (now - e.at <= LATE_MS) { if (v !== e.from) owed[side] = { ...e, from: v, ours: add(e.ours, e.from) }; continue; }
+      if (v === e.own) { delete owed[side]; seen[side] = v; } else owed[side] = { want: theirs ? "own" : "agent", agent: v, own: e.own, at: now };
+    } else if (ours?.agent) { // another number of an agent's, by a panel or layout switch
+      owed[side] = { want: "agent", agent: v, own: e.own, at: now };
+      w.rec[side] = { agent: v, own: e.own };
+    } else if (ours) owed[side] = { want: "own", agent: v, own: e.own, at: now }; // one that has had its time
+    else if (v === e.own && !drags) { delete owed[side]; seen[side] = v; } // the person's own is back
+    else {
+      if (e.from !== undefined && e.who && now - e.at < LAND_MS) stopped.push(e.who);
+      dragged = on;
       if (e.from !== undefined) owed[side] = { want: "own", own: v, agent: e.agent, ...(e.ours ? { ours: e.ours } : {}), at: now }; // ours may still land on top of it
       else { delete owed[side]; seen[side] = v; }
     }
   }
-  if (dragged) { w.dragAt = now; w.barred = [...w.barred.filter((x) => !w.by.some((y) => isWho(x, y))), ...w.by].slice(-50); w.by = []; delete w.lost; }
+  if (dragged) {
+    w.dragAt = now; w.dragOn = dragged;
+    for (const who of [...w.by, ...stopped]) w.barred = bar(w.barred, who);
+    w.by = []; delete w.lost;
+  }
   if (Object.keys(owed).length) w.owed[layout] = owed; else delete w.owed[layout];
   w.seen[layout] = seen;
   w.on = layout;
+  retire(w0, w, now);
   if (same(w, w0)) return { w: w0, put };
   return { w: { ...w, n: w.n + 1 }, put };
 }
 
-/** What sizes.js may remember as the shared record: an agent's px that is being put back is not a width to remember. */
+/** What sizes.js may remember as the shared record: not an agent's px that is being put back, nor one that was an agent's and
+ *  comes from a layout that nobody looked at while it got it. */
 export function remember(w, layout, px, sizes) {
   const out = { ...sizes };
-  for (const side of SIDES) { const e = own(w.owed, layout)?.[side]; if (e?.want === "own" && px[side] !== null && mine(e, px[side])) out[side] = e.own; }
+  for (const side of SIDES) {
+    const e = own(w.owed, layout)?.[side], v = px[side];
+    if (v === null) continue;
+    const was = e || v === own(w.seen, layout)?.[side] || agents(w).some((x) => x.side === side && x.px === v) ? undefined : w.late?.findLast((x) => x.side === side && x.px === v);
+    if (e?.want === "own" && mine(e, v)) out[side] = e.own; else if (was) out[side] = was.own;
+  }
   return out;
 }
 
 const isWho = (a, b) => a.terminal === b.terminal || Boolean(a.chat && a.chat === b.chat);
 export const isBarred = (w, who) => w.barred.some((x) => isWho(x, who));
+const bar = (barred, who) => [...barred.filter((x) => !isWho(x, who)), who].slice(-KEEP);
+/** The person dragged while this agent's request waited: it is stopped as well. */
+export const stop = (w, who) => (isBarred(w, who) ? w : { ...w, n: w.n + 1, barred: bar(w.barred, who) });
 /** A change that is on its way (or a width being put back) on this layout: another one has to wait. ref: not this request's own. */
-export const busy = (w, layout, now, ref) => Object.values(own(w.owed, layout) ?? {}).some((e) => e.want === "own" || (e.from !== undefined && e.ref !== ref && now - e.at < LAND_MS));
+export const busy = (w, layout, now, ref) => Object.values(own(w.owed, layout) ?? {}).some((e) => (e.want === "own" && !givenUp(e, now)) || (e.from !== undefined && e.ref !== ref && now - e.at < LAND_MS));
 
 /** An agent's width, noted before it is set. v: the side's px now, which is the person's unless an entry says otherwise. */
 export function claim(w, { layout, side, v, px, ref, who, now }) {
@@ -139,17 +260,13 @@ export function putBack(w, sizes, shown, now) {
     owed[layout] = {};
     for (const [side, e] of Object.entries(sides)) {
       if (e.want === "agent") count++;
-      const ours = [...new Set([...(e.ours ?? []), ...(num(e.from) && e.from !== e.own ? [e.from] : [])])];
+      const ours = add(e.ours, ...(num(e.from) && e.from !== e.own ? [e.from] : []));
       owed[layout][side] = e.want === "own" ? { ...e, tries: 0 } : { want: "own", own: e.own, agent: e.agent, ...(ours.length ? { ours } : {}), at: layout === shown ? now : 0 };
     }
   }
-  for (const [side, r] of Object.entries(w.rec)) {
-    count++;
-    next[side] = r.own;
-    // a panel switch that was read from the record before this may still land on the shown layout with the agent's px
-    if (!owed[shown]?.[side]) owed[shown] = { ...owed[shown], [side]: { want: "own", own: r.own, agent: r.agent, at: now } };
-  }
-  return { w: { ...w, n: w.n + 1, owed, rec: {}, by: [] }, sizes: next, count };
+  for (const [side, r] of Object.entries(w.rec)) { count++; next[side] = r.own; }
+  // `by` stays: a later drag stops them too. retire: a click made before this may still bring the agent's px from the record.
+  return { w: retire(w, { ...w, n: w.n + 1, owed, rec: {} }, now), sizes: next, count };
 }
 
 // ---- how wide ----
