@@ -29,10 +29,12 @@ function describe(f) {
     case 'sideways': return f.fixed
       // At other widths the line lists them; at the board's own size it names that one.
       ? [`fixed ${f.fixed} ${f.widths.join() || f.at}`, `board is ${f.fixed} px wide${f.widths.length ? '' : ` at width ${f.at}`}`]
-      : [what, `${what} goes ${f.by} px past the side`];
+      : f.page
+        ? [`page ${what} ${f.by}`, `the page scrolls ${f.by} px to the side (${what})`]
+        : [what, `${what} goes ${f.by} px past the side`];
     case 'text': return [what, `${what} by ${f.by} px`];
     case 'button': return [`${what} ${f.w}×${f.h} ${f.min}`, `${what} is ${f.w}×${f.h}, needs ${f.min}`];
-    case 'contrast': return [`${f.fg} ${f.bg} ${f.large}`, `${f.ratio.toFixed(1)} (needs ${f.large ? '3' : '4.5'}) ${f.fg} on ${f.bg}${quote(f.label)}`];
+    case 'contrast': return [`${f.fg} ${f.bg} ${f.large}`, `${(Math.floor(f.ratio * 10) / 10).toFixed(1)} (needs ${f.large ? '3' : '4.5'}) ${f.fg} on ${f.bg}${quote(f.label)}`];
     default: return [what, what];
   }
 }

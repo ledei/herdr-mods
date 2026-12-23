@@ -34,6 +34,17 @@ loads React from cdn.jsdelivr.net.`;
 
 const WORKERS = 2;
 const REACT = /cdn\.jsdelivr\.net\/npm\/react(-dom)?@/;
+// What the person who reads the result has to know: [on the screen, in report.json].
+const NOT_SEEN = [
+  ['changes after about a second', 'a change that comes about a second or more after the board opens'],
+  ['rows cut through the middle', 'a row cut through the middle'],
+  ['text cut in a tall box', 'text cut off in a box over half the board high (a real app may scroll it)'],
+  ['values longer than their field', 'a value longer than its field'],
+  ['text fit inside an SVG', 'text that does not fit inside an SVG drawing'],
+  ['text from CSS content', 'text written as CSS content (::before, ::after)'],
+  ['text dimmed behind a sheet', 'text under a see-through layer that takes presses, such as the page behind a sheet'],
+  ['words over words', 'words lying over other words'],
+];
 class Stop extends Error {}
 // A canvas's own names, labels and error texts are printed: none of them may steer the terminal.
 const safe = (line) => line.replace(/[\p{Cc}\u2028\u2029\p{Bidi_Control}]+/gu, ' ');
@@ -81,9 +92,10 @@ function canvas(folder) {
   try {
     dir = fs.realpathSync(folder);
     obj = JSON.parse(fs.readFileSync(path.join(dir, 'canvas.json'), 'utf8'));
+    if (typeof obj !== 'object' || obj === null) throw new Error('it holds no canvas');
   } catch (e) { throw new Stop(`not a canvas folder (no readable canvas.json): ${folder}: ${e.code ?? e.message}`); }
-  const boards = obj.boards ?? {};
-  const order = [...new Set([...(obj.order ?? []), ...Object.keys(boards)])].filter((f) => Object.hasOwn(boards, f));
+  const boards = Object.fromEntries(Object.entries(obj.boards ?? {}).map(([file, entry]) => [file, entry ?? {}]));
+  const order = [...new Set([...(Array.isArray(obj.order) ? obj.order : []), ...Object.keys(boards)])].filter((f) => Object.hasOwn(boards, f));
   return { dir, boards, order };
 }
 
@@ -103,13 +115,14 @@ async function board(thumbs, c, file, entry, width, shotTo) {
     const lost = [...status.failedLoads];
     const react = !status.mounted && lost.some((u) => REACT.test(u));
     const unmeasured = [], broken = new Map();
-    let shot;
+    let shot, onlyPicture = false;
     if (!status.mounted) faults.push({ kind: 'start' });
     else {
       if (shotTo) { fs.writeFileSync(shotTo, await capture(full)); shot = shotTo; }
       await evaluate(`(${install})()`);
       const seen = await evaluate(`window.__check.look(${JSON.stringify({ min: w <= 1100 ? 44 : 24, width })})`);
       lost.push(...seen.missing);
+      onlyPicture = seen.onlyPicture;
       for (const f of seen.faults) {
         if (f.kind !== 'broken') faults.push(f);
         else { broken.set(plain(f.src), f); lost.push(f.src); }
@@ -122,15 +135,27 @@ async function board(thumbs, c, file, entry, width, shotTo) {
           unmeasured.push(...batch.unmeasured);
           if (!batch.texts.length && !batch.unmeasured.length) break;
           if (batch.texts.length) {
-            const image = decodePng(await capture(full));
-            let without = null;
-            if (batch.texts.some((t) => t.picture)) {
-              await evaluate('window.__check.bare(true)');
-              without = decodePng(await capture(full));
-              await evaluate('window.__check.bare(false)');
+            // The boxes are where the board is scrolled to, so the screenshot is taken there.
+            const view = { ...full, ...batch.at };
+            const image = decodePng(await capture(view));
+            const shoot = async (what) => {
+              await evaluate(`window.__check.bare(${JSON.stringify(what)})`);
+              return decodePng(await capture(view));
+            };
+            // A picture behind the letters: the background changes without it.
+            const without = batch.texts.some((t) => t.picture) ? await shoot('pictures') : null;
+            // A layer over them: with the text shown, it looks different without the layer.
+            let under = null, clear = null;
+            if (batch.texts.some((t) => t.veiled)) {
+              await evaluate('window.__check.ink(true)');
+              under = await shoot('');
+              clear = await shoot('veils');
+              await evaluate('window.__check.ink(false)');
             }
+            await evaluate('window.__check.bare()');
             for (const t of batch.texts) {
-              if (t.picture && !same(image, without, t.boxes)) { unmeasured.push({ el: t.el, label: t.label, reason: 'over a picture' }); continue; }
+              const reason = t.veiled && !same(under, clear, t.boxes) ? 'under a see-through layer' : t.picture && !same(image, without, t.boxes) ? 'over a picture' : null;
+              if (reason) { unmeasured.push({ el: t.el, label: t.label, reason }); continue; }
               const worst = contrast(image, t.colour, t.boxes);
               if (worst && worst.ratio < (t.large ? 3 : 4.5)) faults.push({ kind: 'contrast', el: t.el, tag: t.tag, label: t.label, large: t.large, ratio: worst.ratio, value: worst.ratio, fg: hex(worst.fg), bg: hex(worst.bg) });
             }
@@ -142,11 +167,12 @@ async function board(thumbs, c, file, entry, width, shotTo) {
       for (const f of [...faults, ...unmeasured, ...broken.values()]) if (f.el !== undefined) Object.assign(f, ids[f.el]);
     }
     for (const p of new Set(lost.map(plain))) {
-      if (p.endsWith('favicon.ico')) continue;
+      // "[object SVGAnimatedString]" is what the bridge hears from an SVG picture; its address is found on its own.
+      if (p.endsWith('favicon.ico') || p.startsWith('[object ')) continue;
       const { id, imported } = broken.get(p) ?? {};
       faults.push({ kind: 'missing', path: p, id, imported });
     }
-    return { faults, unmeasured, shot, react };
+    return { faults, unmeasured, shot, react, onlyPicture };
   });
 }
 
@@ -188,6 +214,15 @@ async function main() {
     hosts.set(c.id, served(c.id, cv.dir, cv.boards));
 
     const jobs = [], notChecked = [], results = [];
+    // A board that is edited or removed under the check is not checked: its faults and its checksum are of one version.
+    const sums = new Map(), moved = new Map();
+    const sum = (file) => { try { return sha256(fs.readFileSync(path.join(cv.dir, file))); } catch { return null; } };
+    const still = (file) => {
+      const now = sum(file);
+      if (now === null) moved.set(file, 'removed during the run');
+      else if (now !== sums.get(file) && !moved.has(file)) moved.set(file, 'changed during the run');
+      return !moved.has(file);
+    };
     for (const file of cv.order) {
       if (!file.endsWith('.dc.html') || !fs.existsSync(path.join(cv.dir, file))) { notChecked.push({ file, why: file.endsWith('.dc.html') ? 'the file is missing' : 'not a board file' }); continue; }
       jobs.push({ file, width: null });
@@ -202,12 +237,14 @@ async function main() {
 
     const one = async (n) => {
       const { file, width } = jobs[n];
+      if (!sums.has(file)) sums.set(file, sum(file));
+      if (!still(file)) return;
       try {
         const r = await board(thumbs, c, file, cv.boards[file], width, width ? null : path.join(tmp, `shot-${n}.png`));
-        results[n] = { file, width, ...r };
+        if (still(file)) results[n] = { file, width, ...r };
       } catch (e) {
         if (/no Chrome/.test(e.message)) throw new Stop(e.message);
-        notChecked.push({ file, why: `${width ? `at width ${width}: ` : ''}${plain(e.message)}` });
+        if (still(file)) notChecked.push({ file, why: `${width ? `at width ${width}: ` : ''}${plain(e.message)}` });
       }
     };
     await one(0);
@@ -216,19 +253,24 @@ async function main() {
     await Promise.all(Array.from({ length: WORKERS }, async () => { while (next < jobs.length && !stopped) await one(next++); }));
     if (stopped) return;
 
+    // Once more for those changed after their turn.
+    for (const file of sums.keys()) still(file);
+    for (const [file, why] of moved) notChecked.push({ file, why });
+    const kept = results.filter((r) => r && !moved.has(r.file));
     const found = [], unmeasured = [];
-    for (const r of results.filter(Boolean)) {
+    for (const r of kept) {
       found.push(...r.faults.map((f) => ({ ...f, file: r.file, width: r.width })));
       unmeasured.push(...r.unmeasured.map((u) => ({ file: r.file, id: u.id ?? undefined, label: u.label, reason: u.reason })));
     }
     const faults = group(found, cv.order);
-    const checked = results.filter((r) => r && !r.width);
+    const checked = kept.filter((r) => !r.width);
+    const onlyPictures = checked.filter((r) => r.onlyPicture).map((r) => r.file);
 
     // The overview: a page of screenshots, served like a second canvas from the temporary folder.
     let overview = null, noOverview = null;
     try {
       const shots = jobs.map((j, n) => ({ ...j, n })).filter((j) => !j.width).map(({ file, n }) => ({
-        file, src: results[n]?.shot ? path.basename(results[n].shot) : null, w: size(cv.boards[file].w, 390), h: size(cv.boards[file].h, 844),
+        file, src: results[n]?.shot && !moved.has(file) ? path.basename(results[n].shot) : null, w: size(cv.boards[file].w, 390), h: size(cv.boards[file].h, 844),
         faults: faults.filter((f) => f.where.some((w) => w.file === file)).length,
       }));
       const page = sheet(shots);
@@ -246,8 +288,8 @@ async function main() {
     fs.mkdirSync(out, { recursive: true });
     const report = path.join(out, 'report.json'), picture = path.join(out, 'overview.png');
     fs.writeFileSync(report, JSON.stringify({
-      canvas: path.basename(cv.dir), widths: o.widths, faults, notMeasured: unmeasured, notChecked,
-      boards: checked.map((r) => ({ file: r.file, sha256: sha256(fs.readFileSync(path.join(cv.dir, r.file))) })),
+      canvas: path.basename(cv.dir), widths: o.widths, faults, notMeasured: unmeasured, notChecked, onlyPictures, notSeen: NOT_SEEN.map(([, long]) => long),
+      boards: checked.map((r) => ({ file: r.file, sha256: sums.get(r.file) })),
     }, null, 1));
     if (overview) fs.writeFileSync(picture, overview);
 
@@ -259,6 +301,8 @@ async function main() {
       ...(faults.length ? faults.map((f) => f.line) : ['No faults found.']),
       ...(reasons.length ? [`not measured  contrast of ${unmeasured.length} text${unmeasured.length > 1 ? 's' : ''} (${reasons.map(([why, n]) => `${n} ${why}`).join(', ')}) — listed in report.json`] : []),
       ...notChecked.map((n) => `not checked  ${n.file}: ${n.why}`),
+      ...(onlyPictures.length ? [onlyPictures.length === 1 ? '1 board is only a picture: nothing inside it can be checked.' : `${onlyPictures.length} boards are only a picture: nothing inside them can be checked.`] : []),
+      `Not seen: ${NOT_SEEN.map(([short]) => short).join(', ')} (more in report.json).`,
       '',
       report,
       overview ? picture : `no overview picture: ${noOverview}`,

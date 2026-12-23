@@ -24,6 +24,7 @@
     root.append(host);
     // What React leaves on an element with onClick.
     for (const e of host.querySelectorAll('[data-click]')) e.__reactProps$test = { onClick() {} };
+    for (const e of host.querySelectorAll('[data-down]')) e.__reactProps$test = { onPointerDown() {} };
     setTimeout(() => {
       for (const e of host.querySelectorAll('.sc-missing')) {
         const k = e.dataset.k;

@@ -105,3 +105,118 @@ export const CLEAN = {
   Desktop: page('<button style="width:28px;height:28px">ok</button>', { css: ".root{width:1280px;height:800px}" }),
 };
 export const CLEAN_SIZES = { Desktop: { w: 1280, h: 800 } };
+
+// ---------- one canvas for each gap the first test of the check found ----------
+
+const field = (more) => `<input style="width:300px;height:48px;background:#fff;${more}`;
+
+/** What a style rule says of a ::placeholder or a ::before is what is measured, not what the element itself says. */
+export const PSEUDO = {
+  Hint: page(field('" class="h" placeholder="Pale hint">'), { css: ".h::placeholder{color:#ccc;opacity:1}" }),
+  Thinned: page(field('" class="h" placeholder="Hint made thin">'), { css: ".h::placeholder{color:#222;opacity:.25}" }),
+  Readable: page(field('color:#ccc" class="h" placeholder="Dark hint">'), { css: ".h::placeholder{color:#222;opacity:1}" }),
+  Before: page('<div class="p" style="position:relative;width:200px;height:80px"><p style="position:relative;color:#888;margin:0">Over a picture in before</p></div>', { css: '.p::before{content:"";position:absolute;inset:0;background:url(photo.png)}' }),
+};
+
+// A page that itself scrolls: nothing on the way up cuts it off.
+const loose = ".root{overflow:visible}";
+export const PAGE_SIDEWAYS = {
+  Block: page('<div style="width:600px;height:60px;background:#9cf"></div>', { css: loose }),
+  Picture: page('<img src="shape.svg" style="width:700px;height:60px" alt="">', { css: loose }),
+  Button: page('<button style="width:640px;height:60px;text-align:left">Wide button</button>', { css: loose }),
+  Held: page('<div style="width:600px;height:60px;background:#9cf"></div>', { css: loose + "html{overflow-x:hidden}" }),
+};
+
+const BELOW = '<div style="height:1000px"></div><button style="width:20px;height:20px">dg</button>'
+  + '<p style="color:#ccc">Pale far down</p><p style="background:#000;color:#fff">Light on black far down</p>'
+  + '<div style="position:relative;width:200px;height:80px"><img src="photo.png" style="position:absolute;width:200px;height:80px" alt=""><p style="position:relative;color:#fff">Over a photo far down</p></div>'
+  + '<div style="width:90px;white-space:nowrap">Extraordinarily long caption</div>';
+const grows = ".root{overflow:visible;height:auto;min-height:844px}";
+export const BELOW_FOLD = {
+  Grows: page(BELOW, { css: grows }),
+  // Nobody can scroll there.
+  Locked: page(BELOW, { css: grows + "html,body{overflow:hidden;height:844px}" }),
+};
+
+/** elsewhere: the origin of another server, where only here.png is found. */
+export const OTHER_ORIGIN = (elsewhere) => ({
+  Css: page('<div class="a"></div><div class="b"></div><div class="c"></div>', {
+    css: `.a{width:200px;height:60px;background-image:url(${elsewhere}/gone.png)}.b{width:200px;height:60px;background-image:url(${elsewhere}/here.png)}`
+      + `.c{position:relative;width:200px;height:60px}.c::before{content:"";position:absolute;inset:0;background-image:url(${elsewhere}/gone-too.png)}`,
+  }),
+});
+
+const pale = (size, colour, words) => page(`<p style="line-height:40px;font-size:${size}px;color:${colour}">${words}</p>`);
+const box = (w, h, name) => page(`<button style="width:${w}px;height:${h}px">${name}</button>`, { css: "" });
+const wide = (w, side, name) => page(`<button style="width:${side}px;height:${side}px">${name}</button>`, { css: `.root{width:${w}px;height:800px}` });
+/** One just under each limit (Bad) and one just over it (Ok). */
+export const LIMITS = {
+  C45Bad: pale(16, "#777777", "Normal 4.48"), C45Ok: pale(16, "#767676", "Normal 4.54"),
+  C3Bad: pale(24, "#959595", "Large 2.99"), C3Ok: pale(24, "#949494", "Large 3.03"),
+  W43Bad: box(43, 60, "w"), H43Bad: box(60, 43, "h"), P44Ok: box(44, 44, "k"),
+  D23Bad: wide(1280, 23, "d"), D24Ok: wide(1280, 24, "e"),
+  T1100Bad: wide(1100, 40, "f"), T1101Ok: wide(1101, 40, "g"),
+};
+export const LIMIT_SIZES = { D23Bad: { w: 1280, h: 800 }, D24Ok: { w: 1280, h: 800 }, T1100Bad: { w: 1100, h: 800 }, T1101Ok: { w: 1101, h: 800 } };
+
+const whole = "width:390px;height:844px;display:block";
+export const PICTURES = {
+  Shot: page(`<img src="photo.png" style="${whole}" alt="">`),
+  Drawing: page(`<svg viewBox="0 0 10 10" style="${whole}"><rect width="10" height="10" fill="#36c"/></svg>`),
+  Painted: page(`<div style="${whole};background:url(photo.png)"></div>`),
+  Captioned: page(`<img src="photo.png" style="width:390px;height:700px;display:block" alt=""><p>A caption</p>`),
+  Tapped: page(`<img src="photo.png" style="${whole}" alt=""><button style="position:absolute;left:10px;top:10px;width:60px;height:60px;background:transparent"></button>`),
+  Shapes: page('<div style="width:200px;height:200px;background:#36c"></div>'),
+};
+
+const tiny = "width:24px;height:24px;background:#ddd";
+export const PRESSES = {
+  Down: page(`<div data-down style="${tiny}">p</div>`),
+  Tab: page(`<div tabindex="0" style="${tiny}">t</div>`),
+  NotTab: page(`<div tabindex="-1" style="${tiny}">n</div>`),
+  Menu: page('<nav style="padding:20px"><a href="#a">Home</a> <a href="#b">Shop</a></nav>'),
+  Sentence: page('<p>Read <a href="#a">the terms</a> and <a href="#b">the rules</a>.</p>'),
+};
+
+export const SEE_THROUGH = {
+  Veiled: page('<p>Dark words under a veil</p><div style="position:absolute;inset:0;background:rgba(255,255,255,.85);pointer-events:none"></div>'),
+};
+
+export const SVG_PICTURE = {
+  Inside: page('<svg width="100" height="100"><image href="gone-in-svg.png" width="100" height="100"></image></svg>'),
+};
+
+// Only the very top of a line shows: too little to measure, and the rest of the board still has to be.
+export const SLIVER = {
+  Sliver: page('<p style="color:#999">Pale words</p><div style="height:24px;overflow:hidden"><p style="margin:0;padding-top:20px;font-size:30px;line-height:40px">Nearly all gone</p></div>'),
+};
+
+// ---------- what the new rules must not hide ----------
+
+const framed = (outer, inner) => page(`<div ${outer} style="width:200px;height:100px;background:#ddd"><div ${inner} style="width:24px;height:24px;background:#999">r</div></div>`);
+export const FRAMED = {
+  Tabbed: framed('tabindex="0"', 'role="button"'),
+  Dragged: framed("data-down", 'role="button"'),
+  // A part that only counts by the newer signs still belongs to a press area of that kind.
+  Soft: framed("data-down", 'tabindex="0"'),
+};
+
+/** After the first pair is scrolled to, the second lands under the bar, and can be scrolled on. */
+export const BAR = {
+  Barred: page('<div style="height:1500px"></div><button style="width:20px;height:20px">a1</button><p style="color:#ccc;margin:0">Pale one</p>'
+    + '<div style="height:280px"></div><button style="width:20px;height:20px">b2</button><p style="color:#bbb;margin:0">Pale two</p>'
+    + '<div style="height:900px"></div><div style="position:fixed;left:0;bottom:0;width:390px;height:160px;background:#fff"></div>', { css: grows }),
+};
+
+/** Scrolling to the right never brings what starts left of the page. */
+export const BEFORE_THE_EDGE = {
+  Both: page('<div style="width:600px;height:20px;background:#9cf"></div><p style="margin:0 0 0 -30px;white-space:nowrap">Starts before the edge</p>', { css: loose }),
+};
+
+const many = (n, css) => Array.from({ length: n }, (_, i) => `<span style="${css}">w${i}</span>`).join("");
+const small = "display:block;width:36px;height:18px;font-size:12px;line-height:18px";
+/** Lots of text that can't be measured, cut off for good or behind a layer: it may not cost the board its check. */
+export const DENSE = {
+  Cut: page(`<p style="color:#999">Pale words</p><div style="height:700px;overflow:hidden"><div style="height:900px"></div>${many(1200, small)}</div>`),
+  Behind: page(`${many(1200, small)}<div style="position:absolute;inset:0;background:rgba(0,0,0,.4)"></div>`, { css: grows }),
+};
