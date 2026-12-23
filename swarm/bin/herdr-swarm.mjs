@@ -41,6 +41,7 @@ import {
   readPlan,
   readPosts,
   readRun,
+  readVersions,
   SWARM_ID_RE,
   resolveSwitchTargets,
   isLiveTerm,
@@ -50,6 +51,7 @@ import {
   updateMembers,
   updatePlan,
   updateRun,
+  updateVersions,
   validateName,
   withSwarmLock,
   writeLists,
@@ -67,6 +69,7 @@ import { FINDINGS_RULE, NO_PLAN, RECIPES, answerLacks, challengeReasons, challen
 import { AREAS, BUILDER_PROOF, spots, CHECK_NAMES, LEVELS, SKIP_NAMES, evidenceReport, gatherEvidence, onlyApprovedModels, proofLevel, proofRule, readDiff, readEvidence, readProof, readProofPlan, readSkipped } from '../lib/evidence.mjs';
 import { readRepos, standsAt, within } from '../lib/repos.mjs';
 import { RULES, checkSmallJob, frozenAtApproval, keepEval, keepFinishLine, newRules, pipelineFailures, stepsToProve } from '../lib/pipeline.mjs';
+import { changedLines, showLines, teamAnswers, teamState } from '../lib/plan-versions.mjs';
 import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
 
 // By its full path, so a changed PATH cannot answer instead.
@@ -1934,7 +1937,12 @@ export function createServer({
 
   const names = (list) => list.map((n) => `@${n}`).join(', ');
 
-  const councilNow = (id, plan) => councilRound(plan, readMembers(appHome, id)?.members, readPosts(appHome, id));
+  /** Who the Council is about: who joined after it answers the newest version instead. */
+  function atCouncil(id, plan, members) {
+    const [oldest] = teamAnswers(plan) ? readVersions(appHome, id).list : [];
+    return oldest ? Object.fromEntries(Object.entries(members).filter(([, m]) => !(m.briefSeq > (plan.council?.round?.seq ?? oldest.seq)))) : members;
+  }
+  const councilNow = (id, plan) => councilRound(plan, atCouncil(id, plan, readMembers(appHome, id)?.members), readPosts(appHome, id));
 
   // What still keeps the researchers' discussion from being finished, for swarm_propose.
   function councilFailures(id, plan) {
@@ -1948,6 +1956,71 @@ export function createServer({
       ...(c.silent.length ? [`Council: ${names(c.silent)} has not taken up a teammate's finding yet. Wait for it, ${drop}.`] : []),
       ...(c.unsigned.length ? [`Council: ${names(c.unsigned)} has not signed off (a post of kind "done"). Wait for it, ${drop}.`] : []),
     ];
+  }
+
+  // ---- The versions of the plan that the team answers (plan-versions.mjs) ----
+
+  const versionFile = (id, n) => path.join(swarmPaths(appHome, id).versionsDir, `v${n}.md`);
+  function versionText(id, n) {
+    try { return fs.readFileSync(versionFile(id, n), 'utf8'); } catch (e) { throw sq.damaged(`Version ${n} of the plan cannot be read.`, e.message); }
+  }
+
+  /** Each saved design by what is in it, board and picture: { slug: sha }. When it was saved does not count, so the same one again is no change. */
+  const designsNow = (id) => Object.fromEntries(readDesigns(swarmDir(appHome, id)).map((d) => {
+    let picture = '';
+    if (typeof d.snapshot === 'string') try { picture = fs.readFileSync(path.join(swarmDir(appHome, id), d.snapshot), 'base64'); } catch { picture = 'gone'; }
+    return [d.slug, sha256(`${d.board} ${d.sha} ${picture}`)];
+  }));
+  const changedDesigns = (before, after) => [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((slug) => before[slug] !== after[slug]);
+
+  /** Where the team stands (teamState), with the saved excuses and noes; null in a quest or at a stage without these rules. */
+  function teamNow(id, plan = readPlan(appHome, id)) {
+    if (!teamAnswers(plan)) return null;
+    const versions = readVersions(appHome, id);
+    return { list: versions.list, noes: versions.noes, ...teamState(versions, readMembers(appHome, id)?.members ?? {}, readPosts(appHome, id)) };
+  }
+
+  /** Saves the next version, under the lock. The text goes first, so a version in the list always has one. */
+  function saveVersion(id, text, more) {
+    const { list } = updateVersions(appHome, id, (v) => {
+      const n = (v.list.at(-1)?.n ?? 0) + 1;
+      writeAtomic(versionFile(id, n), text);
+      v.list.push({ n, at: now(), seq: readPosts(appHome, id).at(-1)?.seq ?? 0, sha: sha256(text), designs: designsNow(id), ...more });
+    });
+    questLog.log('version', { swarmId: id, n: list.at(-1).n, ...more });
+    return list.at(-1);
+  }
+
+  const has = (list) => `${names(list)} ${list.length > 1 ? 'have' : 'has'}`;
+  const quoted = (post) => `"${post.text.replace(/\s+/g, ' ').trim().slice(0, 300)}"`;
+
+  /** What the team still has to say before the plan goes to the person, each with a way on. */
+  const teamFailures = (id, { asks, owing, open }) => [
+    ...(owing.length ? [`${has(owing)} not answered v${asks.n} of the plan (${versionFile(id, asks.n)}). Wait for it or write to it by name with swarm_post. Excuse one that stays silent: swarm_council with without: ${JSON.stringify(owing.slice(0, 1))} and a reason, which the person sees with the plan.`] : []),
+    ...open.map((p) => `@${p.from} wants a change (#${p.seq}): ${quoted(p)}. Send a new version, or answer no: swarm_plan with title and no: {"post": ${p.seq}, "why": "<your reason>"}, which the person sees with the plan.`),
+  ];
+
+  /** How the plan file differs from the newest version, in words for the coordinator; null when it does not. */
+  function unsent(id, newest, { text, sha }) {
+    if (sha256(text) === newest.sha) return null;
+    return [
+      `The plan file is not v${newest.n}, the newest version. Not all of this has to be yours: the person may have written in it. What differs:`,
+      showLines(changedLines(versionText(id, newest.n), text)),
+      `To keep these lines: copy the plan file to a file of your own, add your change there, and send that with swarm_plan: title, change: "<what and why, in one line>", change_file: "<your file>", on: ${newest.n}, took: "${sha.slice(0, 12)}". To put v${newest.n} back: swarm_plan with title and restore: true, which keeps this text in a file beside the plan.`,
+    ].join('\n');
+  }
+
+  /** For the person, beside a plan that is proposed: who did not answer, what was refused, and each corrected typo. */
+  function tellBesidePlan(id) {
+    const { list, noes, asks, excused, stopped } = teamNow(id);
+    const posts = readPosts(appHome, id);
+    const lines = [
+      ...excused.map((e) => `- @${e.name} was excused from answering v${e.n}: ${e.reason}`),
+      ...stopped.map((name) => `- @${name} was stopped and has not answered v${asks.n}.`),
+      ...noes.map((no) => { const p = posts.find((x) => x.seq === no.post); return `- @${p.from} wanted a change (#${p.seq}): ${quoted(p)}. The coordinator said no: ${no.why}`; }),
+      ...list.filter((v) => v.typo).map((v) => `- v${v.n} corrects a typo, and nobody was asked about it:\n${showLines(changedLines(versionText(id, v.n - 1), versionText(id, v.n)))}`),
+    ];
+    if (lines.length) appendPost(appHome, id, { ts: now(), from: 'council', to: [], text: ['With the plan you are asked to approve:', ...lines].join('\n'), channel: 'system', kind: 'system' });
   }
 
   // Opens the Council: every live researcher sits down with the others' findings and discusses them, before the plan is
@@ -2071,6 +2144,7 @@ export function createServer({
     const failures = [];
     let text = '';
     let planSha = null;
+    const team = teamNow(id, plan);
     if (!plan.planFile || plan.planFile === generated) failures.push('plan_file is not set to a real plan: write the plan as a .md file and pass it to swarm_plan as plan_file (the generated plan.md does not count)');
     else {
       const file = readPlanFile(plan.planFile);
@@ -2085,6 +2159,15 @@ export function createServer({
     const check = text ? checkPlanFile(text, { cwd: plan.cwd, platform, council, after: side?.after }) : { failures: [], warnings: [] };
     if (text && newRules(plan)) failures.push(...pipelineFailures(text, { plan, questId: id, designs: readDesigns(swarmDir(appHome, id)), models }));
     failures.push(...check.failures, ...(side?.problems ?? []), ...councilFailures(id, plan));
+    // With nobody left to ask, a text that was not sent is the next version, and the person sees who has not answered it.
+    const differs = team?.newest && planSha ? unsent(id, team.newest, { text, sha: planSha }) : null;
+    const redrawn = team?.newest ? changedDesigns(team.newest.designs, designsNow(id)) : [];
+    if (team?.newest) {
+      const asked = Object.values(readMembers(appHome, id).members).some((m) => m.status !== 'killed');
+      if (asked && differs) failures.push(differs);
+      if (asked && redrawn.length) failures.push(`The team has not seen every design: ${redrawn.join(', ')} changed since v${team.newest.n}. Send that as a version: swarm_plan with title and change: "<what changed and why, in one line>".`);
+      failures.push(...teamFailures(id, team));
+    }
     if (side?.asked && readRecipe(text)?.rivals) failures.push('rivals do not work in a quest with side quests, where each step has one builder at a time: drop the rivals line, or decide that choice in a quest of its own first');
     questLog.propose(id, { ok: !failures.length, failures, warnings: check.warnings, planFile: plan.planFile });
     const challenge = challengeOf(id, text);
@@ -2095,6 +2178,9 @@ export function createServer({
       p.council = { ...draftingCouncil(p), state: 'awaiting_approval', proposedAt: now(), planSha, designsSha: designsSha(swarmDir(appHome, id)) };
       p.updatedAt = now();
     });
+    if (team && !team.newest) saveVersion(id, text, { why: 'the first plan', first: true });
+    else if (differs || redrawn.length) saveVersion(id, text, { why: 'proposed with nobody left to ask' });
+    if (team) tellBesidePlan(id);
     return { swarmId: id, ok: true, stage: 'council', warnings: check.warnings, ...challenge, next: 'Stop and wait at the Council: the person approves in the Quest panel. Do not spawn writers.' };
   }
 

@@ -1,7 +1,12 @@
 // The team hears a changed plan before the person does: versions, answers, and what still stands in the way.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createServer } from '../bin/herdr-swarm.mjs';
 import { changedLines, readAnswer, showLines, teamState } from '../lib/plan-versions.mjs';
+import { readMembers, readPlan, readPosts, updatePlan } from '../lib/store.mjs';
 
 // ---- The pure part ----
 
@@ -102,4 +107,143 @@ test('teamState: an excuse counts for its version and its agent only', () => {
   assert.deepEqual(at([sent(1, 5), sent(2, 9)], member(1)), [['map'], []]);
   assert.deepEqual(at([sent(1, 5)], member(8)), [['map'], []], 'somebody new under the name');
   assert.deepEqual(at([sent(1, 5)], member(1), [answer(6, 'map', 1)]), [[], []], 'it answered after all');
+});
+
+// ---- In a quest ----
+
+const STEP = (n, name, owner, owns) => `### Step ${n}: ${name}\n- owner: ${owner}\n- owns: ${owns}\n- done: tests pass\n\n`;
+const TAIL = '## Done when\n- `npm test` ends with 0 failures\n\n## Agents\n- size: medium\n- core-dev (builder): claude opus high, because it is the riskiest part\n- check (verifier): claude opus high, because it has to find what others missed\n\n## Proof\n- Level: Quick\n- Touches: none\n\n## Eval\n1. It works.\n\n## What the Council settled\n- Disputed: none\n';
+const PLAN = `# Plan\n\nThe queue is written once.\n\n${STEP(1, 'core', 'core-dev', 'src/core/')}${TAIL}`;
+const BUILD = '## Recipe\n- kind: build\n- others depend on: none\n'; // what a quest with that recipe has to say in its plan
+const TWICE = PLAN.replace('written once', 'written twice');
+const MINUTE = 60_000;
+
+/** A quest in a temporary home with made-up terminals and a clock of its own. t1 is the coordinator's. */
+function setup() {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-versions-')));
+  const appHome = path.join(tmp, 'app');
+  const planFile = path.join(tmp, 'my-plan.md');
+  fs.writeFileSync(planFile, PLAN);
+  const clock = { at: Date.UTC(2026, 0, 5, 9) };
+  const live = new Map([['t1', { address: 't1', state: 'live', status: 'idle', labels: {} }]]);
+  const s = { tmp, appHome, planFile, clock, live, sent: [], deaf: new Set() };
+  let n = 10;
+  const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
+  const exec = async (file, args) => {
+    if (file === 'which') return ok(`/bin/${args[0]}\n`);
+    if (file === 'git') return { code: 128, stdout: '', stderr: 'not a git repository' };
+    if (file !== 'hc') return ok('{}');
+    if (args[0] === 'run') {
+      const address = `t${++n}`;
+      live.set(address, { address, state: 'live', status: 'idle', labels: {} });
+      return ok(JSON.stringify({ address }));
+    }
+    if (args[0] === 'kill') live.delete(args[1]);
+    if (args[0] === 'send') {
+      if (s.deaf.has(args[1])) return { code: 1, stdout: '', stderr: 'no' };
+      s.sent.push({ to: args[1], text: args[2] });
+    }
+    if (args[0] === 'get') return live.has(args[1]) ? ok(JSON.stringify(live.get(args[1]))) : { code: 1, stdout: '', stderr: '' };
+    if (args[0] === 'ls') return ok(JSON.stringify({ terminals: [...live.values()] }));
+    return ok();
+  };
+  const env = { PATH: process.env.PATH, HOME: tmp, NOVA_WORKTREES_FILE: path.join(tmp, 'wt.md') };
+  s.make = (terminal, more = {}) => createServer({ appHome, exec, platform: 'linux', watchdogMs: 0, earlyPassMs: [], now: () => clock.at, env: { ...env, HC_TERMINAL_ID: terminal }, ...more });
+  s.srv = s.make('t1');
+  s.call = (tool, args = {}, srv = s.srv) => srv.callTool(tool, { swarm_id: s.id, ...args });
+  s.plan = () => readPlan(appHome, s.id);
+  s.members = () => readMembers(appHome, s.id).members;
+  s.member = (name) => s.members()[name];
+  s.posts = () => readPosts(appHome, s.id);
+  s.dir = () => path.join(appHome, 'data', 'herdr-swarm', s.id);
+  s.read = () => fs.readFileSync(planFile, 'utf8');
+  s.write = (text) => fs.writeFileSync(planFile, text);
+  s.edit = (f) => updatePlan(appHome, s.id, f);
+  s.add = (name, args = {}) => s.call('swarm_add', { name, provider: 'claude', workspace: 'reviewer', role: 'researcher', brief: 'read', task: 'read', ...args });
+  s.post = (from, text, args = {}) => s.call('swarm_post', { from, to: ['coordinator'], text, ...args }, s.make(s.member(from)?.terminal ?? 't1'));
+  s.fine = async (...list) => { for (const [name, v] of list) await s.post(name, `v${v} fine, I read the send path again`); };
+  s.propose = () => s.call('swarm_propose');
+  s.failures = async () => ((await s.propose()).failures ?? []).join('\n');
+  s.start = async (names = ['map'], args = {}) => {
+    if (args.recipe) s.write(`${PLAN}\n${BUILD}`);
+    s.id = (await s.srv.callTool('swarm_plan', { title: 'Q', cwd: tmp, coordinator_terminal: 't1', plan_file: planFile, ...args })).swarmId;
+    for (const name of names) await s.add(name);
+    return s;
+  };
+  /** Two researchers who have held their Council. */
+  s.council = async (names = ['map', 'risk'], args = {}) => {
+    await s.start(names, args);
+    for (const name of names) await s.post(name, `the ${name} finding holds`, { kind: 'done' });
+    await s.call('swarm_council');
+    for (const [i, name] of names.entries()) {
+      const mate = names[(i + 1) % names.length];
+      const found = s.posts().find((p) => p.from === mate && p.text.includes('finding holds'));
+      await s.post(name, `#${found.seq} "the ${mate} finding holds" only for new quests, because old ones have no stage field at all.`, { to: [mate] });
+    }
+    for (const name of names) await s.post(name, 'Disputed: none', { kind: 'done' });
+    return s;
+  };
+  return s;
+}
+
+test('propose: the first plan after a Council needs no extra round, and is version 1 once it is accepted', async () => {
+  const s = await setup().council();
+  s.write('# Not a plan');
+  assert.notEqual(await s.failures(), '');
+  assert.equal(fs.existsSync(path.join(s.dir(), 'versions.json')), false, 'a refused plan is no version');
+  s.write(PLAN);
+  const before = s.posts().length;
+  assert.equal(await s.failures(), '');
+  assert.equal(s.posts().length, before, 'nothing to tell');
+  assert.equal(await s.failures(), '', 'and the same plan again');
+  assert.equal(fs.readFileSync(path.join(s.dir(), 'versions', 'v1.md'), 'utf8'), PLAN);
+});
+
+test('propose: a text the team was not sent is refused with its lines while somebody lives, and is a version when nobody does', async () => {
+  const s = await setup().start();
+  assert.equal(await s.failures(), '');
+  s.write(TWICE);
+  const said = await s.failures();
+  assert.match(said, /not v1[^]*- The queue is written once\.[^]*\+ The queue is written twice\.[^]*swarm_plan[^]*change_file/);
+  assert.equal(s.plan().council.state, 'awaiting_approval', 'a refusal changes nothing');
+  await s.call('swarm_kill', { name: 'map' });
+  assert.equal(await s.failures(), '');
+  assert.match(s.posts().at(-1).text, /@map was stopped and has not answered v2/, 'the person sees who never said anything');
+  assert.deepEqual([s.posts().at(-1).from, s.posts().at(-1).to], ['council', []]);
+});
+
+test('propose: a line ending or a byte order mark is no new text, and neither is another path', async () => {
+  const s = await setup().start();
+  await s.propose();
+  s.write(`\ufeff${PLAN.replaceAll('\n', '\r\n')}`);
+  assert.equal(await s.failures(), '');
+  const other = path.join(s.tmp, 'other.md');
+  fs.writeFileSync(other, PLAN);
+  await s.call('swarm_plan', { title: 'Q', plan_file: other });
+  assert.equal(await s.failures(), '');
+});
+
+test('propose: who joins after a plan was accepted has to answer, a challenger too, without a new round', async () => {
+  const s = await setup().council(undefined, { recipe: 'build' });
+  assert.equal(await s.failures(), '');
+  await s.add('late');
+  await s.add('doubt', { role: 'challenger' });
+  const said = await s.failures();
+  assert.match(said, /@late, @doubt ha(s|ve) not answered v1/);
+  assert.match(said, /swarm_council with without: \["late"\][^\n]*reason/, 'and there is a way on');
+  assert.doesNotMatch(said, /discussed their findings/);
+});
+
+test('propose: a quest with the older rules, or none, goes on as before', async () => {
+  for (const change of [(p) => { p.rules = 1; }, (p) => { delete p.rules; }]) {
+    const s = await setup().start();
+    fs.rmSync(path.join(s.dir(), 'approved.json'));
+    s.edit(change);
+    assert.equal(await s.failures(), '');
+    s.write(TWICE);
+    assert.equal(await s.failures(), '');
+    assert.equal(fs.existsSync(path.join(s.dir(), 'versions.json')), false);
+    await s.srv.approve(s.id);
+    assert.equal(s.plan().stage, 'forge');
+  }
 });

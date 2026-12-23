@@ -123,6 +123,8 @@ export function swarmPaths(appHome, swarmId) {
     board: path.join(dir, 'board.jsonl'),
     run: path.join(dir, 'run.json'),
     sideQuests: path.join(dir, 'side-quests.json'),
+    versions: path.join(dir, 'versions.json'),
+    versionsDir: path.join(dir, 'versions'), // the text of each: v<n>.md
     logsDir: path.join(dir, 'logs'),
     worktreesDir: path.join(dir, 'worktrees'),
   };
@@ -344,6 +346,18 @@ export function readLists(appHome, swarmId, plan = readPlan(appHome, swarmId)) {
 export const writeLists = (appHome, swarmId, lists) => withSwarmLock(appHome, swarmId, () => {
   mustExist(appHome, swarmId);
   writeJson(swarmPaths(appHome, swarmId).sideQuests, lists);
+});
+
+// ---- versions.json: the texts of the plan the team was sent (plan-versions.mjs) ----
+// Not in plan.json, because a session started before Herdr was updated saves that without fields it does not know.
+// { list: the versions, noes: [{ post, why }], excused: [{ n, name, briefSeq, reason }] }.
+export const readVersions = (appHome, swarmId) => ({ list: [], noes: [], excused: [], ...readWhole(swarmPaths(appHome, swarmId).versions, 'The saved versions of the plan') });
+/** The way to change versions.json: like updatePlan. */
+export const updateVersions = (appHome, swarmId, change) => withSwarmLock(appHome, swarmId, () => {
+  mustExist(appHome, swarmId);
+  const versions = readVersions(appHome, swarmId);
+  if (change(versions) !== false) writeJson(swarmPaths(appHome, swarmId).versions, versions);
+  return versions;
 });
 
 export function readPosts(appHome, swarmId, { since = 0, seqs = null, limit = null } = {}) {
