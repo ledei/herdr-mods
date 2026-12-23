@@ -60,7 +60,7 @@ export class PinCard {
     this.chatOut = false; // the chat's text can't be marked (moved, markIn)
     this.cardOut = false; // nor the card's
     this.pressed = false; // the last press was on the card
-    this.presses = new Map(); // "<rev>:<line>" → {done, at}: a press on a box still on its way (press)
+    this.presses = new Map(); // a box (pinview.js `key`) → {done, at, shown}: the last press the card's poster doesn't show yet
     this.last = Promise.resolve(); // the latest press: the next one goes after it
     this.ta = null; // the poster's editor while editing
     this.base = 0; // the rev the editor's text started from
@@ -242,14 +242,22 @@ export class PinCard {
     this.base = p.rev;
   }
 
+  // The last press on the box named `key` that the poster in the card doesn't show yet: on its way, or answered
+  // with the new poster still to come (the host sends that after its answer).
+  pending(key) {
+    const p = this.presses.get(key);
+    if (!p?.shown || p.shown === this.pins) return p;
+    this.presses.delete(key);
+    return undefined;
+  }
+
   // A press on a box: its own message with the line, the poster it was seen in and the wanted state, so the
-  // host can tell it from typing (pin_check). One at a time: a second press on a box whose first is still on
-  // its way starts from where that one left the line, so it isn't refused for the person's own change.
-  press(cx, line, drawn) {
+  // host can tell it from typing (pin_check). One at a time: the next press on a box starts from where the last
+  // one left the line, so it isn't refused for the person's own change.
+  press(cx, { line, key }, drawn) {
     const rev = this.pins.rev;
-    const key = `${rev}:${line}`;
-    const prev = this.presses.get(key);
-    const press = { done: !(prev?.done ?? drawn), at: null };
+    const prev = this.pending(key);
+    const press = { done: !(prev?.done ?? drawn), at: null, shown: null };
     const before = this.last;
     this.presses.set(key, press);
     press.at = this.last = new Promise((settled) => cx.spawn(async (cx) => {
@@ -266,7 +274,10 @@ export class PinCard {
         const why = String(e?.message ?? e);
         this.v.flash(/Unknown op/.test(why) ? "Checking a box needs a newer chat host: restart this chat" : `Pinned: ${why}`, cx);
       } finally {
-        if (this.presses.get(key) === press) this.presses.delete(key);
+        if (this.presses.get(key) === press) {
+          if (at) press.shown = this.pins;
+          else this.presses.delete(key);
+        }
         settled(at);
         cx.notify();
       }
@@ -325,6 +336,9 @@ export class PinCard {
       .opacity(enter ? 0 : 1)
       .transition("opacity", { duration: OPEN_MS, easing: "ease-out" })
       .transition("left", { duration: OPEN_MS, easing: "ease-out" })
+      // Under everything, an empty text view that takes no part in a marking: a press beside the lines lands
+      // in it, and Herdr 0.1.21 copies only when the press was in a text view. Not under the editor.
+      .children(this.ta ? [] : [div().absolute().inset_0().child(prose("pins-blank", "", null, false).size_full())])
       .child(v_flex().gap(2)
         .child(div().text_size(14).font_semibold().child("Pinned"))
         .child(div().text_size(11.5).text_color(t.muted).child(`You and ${agent} both edit this. ${agent} reads it before each turn.`)))
@@ -358,8 +372,19 @@ export class PinCard {
             .text_size(12).font_semibold().cursor_pointer().hover((s) => s.opacity(0.9)).on_click((_e, cx) => this.done(cx)).child("Done")));
     }
     const marked = markedLines(p.poster, this.marks);
+    const rows = posterRows(p.poster);
+    // What a press can hit of each line's text reaches over the space above it (and the poster's padding, above
+    // the first line and under the last), so a drag that starts there copies too. See md.
+    let space = 10;
+    for (const r of rows) {
+      if (r.kind === "blank") { space += 7; continue; } // its 6 px and the gap after it
+      const own = r.kind === "check" ? 2 : 0; // the row's my (line)
+      r.above = space + own + (r.kind === "heading" && r.line ? 6 : 0);
+      r.below = r === rows.at(-1) ? 10 : 0;
+      space = 1 + own;
+    }
     const body = p.poster.trim()
-      ? v_flex().gap(1).children(posterRows(p.poster).map((r) => this.line(t, r, marked.slice(r.line, r.last + 1).some(Boolean))))
+      ? v_flex().gap(1).children(rows.map((r) => this.line(t, r, marked.slice(r.line, r.last + 1).some(Boolean))))
       : div().text_color(t.dim).child("Nothing here yet. Press Edit to write the goal, what was decided and what comes next.");
     const poster = div().id("pins-poster").rounded(12).bg(t.background).border_1().border_color(t.border).overflow_hidden()
       .text_size(12.5).line_height("19px")
@@ -368,10 +393,12 @@ export class PinCard {
   }
 
   // One row's Markdown, markable unless a drag started in the chat. No raw HTML: lineMarkdown escapes it in a
-  // line (a fenced block shows it anyway); apps with the switch get that too.
-  md(id, text, color) {
+  // line (a fenced block shows it anyway); apps with the switch get that too. Its padding over `above` and
+  // `below` is taken back as margin: a press there is the text's, and nothing moves.
+  md(id, { above, below }, text, color) {
     let view = prose(id, text, (url, cx) => this.v.openLink(url, cx), !this.cardOut);
     if (view.raw_html) view = view.raw_html(false);
+    view = view.pt(above).mt(-above).pb(below).mb(-below);
     return div().flex_1().min_w(0).when(color, (e) => e.text_color(color)).child(color ? view.text_color(color) : view);
   }
 
@@ -379,20 +406,20 @@ export class PinCard {
     const i = l.line;
     const row = h_flex().id(`pins-l-${i}`).gap(6).items_start().rounded(4).px(4).mx(-4).when(marked, (e) => e.bg(alpha(t.blocked, 0.14)));
     if (l.kind === "blank") return row.h(6);
-    if (l.kind === "code") return row.child(this.md(`pins-t-${i}`, l.text));
+    if (l.kind === "code") return row.child(this.md(`pins-t-${i}`, l, l.text));
     const text = lineMarkdown(l.text);
-    if (l.kind === "heading") return row.pt(i ? 6 : 0).text_size(11).font_semibold().text_color(t.muted).child(this.md(`pins-t-${i}`, text, t.muted));
+    if (l.kind === "heading") return row.pt(i ? 6 : 0).text_size(11).font_semibold().text_color(t.muted).child(this.md(`pins-t-${i}`, l, text, t.muted));
     // my: two boxes in a row each keep a 24 px target.
-    if (l.kind === "check") return row.my(2).child(this.box(t, l)).child(this.md(`pins-t-${i}`, text, l.done ? t.muted : t.foreground));
-    if (l.kind === "item") return row.child(div().w(4).h(4).mt(7).flex_none().rounded_full().bg(t.muted)).child(this.md(`pins-t-${i}`, text));
-    return row.child(this.md(`pins-t-${i}`, text));
+    if (l.kind === "check") return row.my(2).child(this.box(t, l)).child(this.md(`pins-t-${i}`, l, text, l.done ? t.muted : t.foreground));
+    if (l.kind === "item") return row.child(div().w(4).h(4).mt(7).flex_none().rounded_full().bg(t.muted)).child(this.md(`pins-t-${i}`, l, text));
+    return row.child(this.md(`pins-t-${i}`, l, text));
   }
 
   // A checkbox: 13 px drawn, 24 px to press, on the text's first line.
   box(t, l) {
-    const done = this.presses.get(`${this.pins.rev}:${l.line}`)?.done ?? l.done;
+    const done = this.pending(l.key)?.done ?? l.done;
     return div().id(`pins-box-${l.line}`).w(24).h(24).ml(-6).my(-2.5).flex_none().flex().items_center().justify_center()
-      .rounded(6).cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.press(cx, l.line, done))
+      .rounded(6).cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.press(cx, l, done))
       .child(div().w(13).h(13).rounded(4).border_1().border_color(done ? t.accent : t.dim).flex().items_center().justify_center()
         .when(done, (e) => e.bg(t.accent).child(icon("check", 10).text_color(t.background))));
   }

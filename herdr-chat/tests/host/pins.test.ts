@@ -183,6 +183,34 @@ test("a press then taken off again, then Undo: the poster is as before the agent
   assert.equal(b.view().poster, "- [ ] one");
 });
 
+test("two lines alike and one of them gone: a press on either checks nothing", () => {
+  const { b, tick } = board();
+  b.write("you", lines("- [ ] test", "- [ ] test"), 0);
+  const { rev } = b.view();
+  tick(10_000);
+  b.write("agent", "- [ ] test", rev);
+  assert.equal(b.check(0, rev, true), null, "which of the two is left can't be told");
+  assert.equal(b.check(1, rev, true), null);
+  assert.equal(b.view().poster, "- [ ] test");
+});
+
+test("two lines alike: your own tick on one doesn't make the host lose the other", () => {
+  const { b, tick } = board();
+  b.write("you", lines("- [x] test", "- [ ] test"), 0);
+  tick(10_000);
+  const { rev } = b.view();
+  // Both seen at `rev`: the first is pressed before the poster with the second's tick has arrived.
+  assert.equal(b.check(1, rev, true), 1);
+  assert.equal(b.check(0, rev, false), 0);
+  assert.equal(b.view().poster, lines("- [ ] test", "- [x] test"));
+  const c = board();
+  c.b.write("you", lines("- [x] test", "- [ ] test"), 0);
+  c.tick(10_000);
+  const seen = c.b.view().rev;
+  c.b.write("agent", lines("- [ ] test", "- [x] test"), seen);
+  assert.equal(c.b.check(0, seen, false), null, "their ticks swapped by the agent: that line did change");
+});
+
 test("two lines alike: a press never lands on the other one", () => {
   const { b, tick } = board();
   b.write("you", lines("## A", "- [ ] test", "## B", "- [ ] test"), 0);

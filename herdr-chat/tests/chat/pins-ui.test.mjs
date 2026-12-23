@@ -1,7 +1,10 @@
 // The Pinned card (herdr-app/mods/chat/pins.js) drawn against a recording GPUI stub:
 // what each of the board's four states says, and the editor's saves.
 import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
 import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 // An element that keeps its text children, id and handlers, so a test can read what a state says and press it.
@@ -19,6 +22,7 @@ function el() {
         };
         if (prop === "id") target.id = args[0];
         else if (prop === "selectable") target.selectable = args[0];
+        else if (["pt", "pb", "mt", "mb"].includes(prop)) (target.pad ??= {})[prop] = args[0];
         else if (String(prop).startsWith("on_")) target.on[prop] = args.at(-1);
         else if (prop === "child") add(args[0]);
         else if (prop === "children") for (const c of args[0] ?? []) add(c);
@@ -60,6 +64,7 @@ registerHooks({
 const { PinCard } = await import("../../herdr-app/mods/chat/pins.js");
 const { holdChatText, prose } = await import("../../herdr-app/mods/chat/rich.js");
 const { CodeView, OutputView, owners } = await import("../../herdr-app/mods/chat/codeview.js");
+const { PinBoard } = await import("../../host/pins.ts");
 
 const T = { background: "#111", foreground: "#eee", muted: "#888", dim: "#666", border: "#333", input: "#444", accent: "#48f", hover: "#222", raised: "#222", surface: "#181818", solid: "#eee", solid_foreground: "#111", blocked: "#fa0", done: "#3b7" };
 globalThis.__theme = T;
@@ -152,7 +157,8 @@ test("pins ui: Messages lists who pinned what, with Unpin; a click scrolls to th
 // ---------------------------------------------------------------- presses, marking, the mouse
 
 const press = () => { const e = { stopped: 0 }; e.cx = { ...cx(), stop_propagation: () => { e.stopped++; } }; return e; };
-const views = (n) => all(n).filter((x) => x.selectable !== undefined);
+// The text that can be marked: not the empty view under the card, which is only there for the copy key.
+const views = (n) => all(n).filter((x) => x.selectable !== undefined && x.id !== "pins-blank");
 
 /** A card on a host that answers `pin_check` when the test says so. */
 function held(poster, rev = 3) {
@@ -204,6 +210,114 @@ test("pins ui: a refused press says so, and a second press on that box is not se
   assert.match(c.reqs.find(([op]) => op === "flash")[1], /that line changed/);
   assert.match(textOf(draw(c.card)[0]), /one today/, "you see the new line");
   assert.deepEqual(c.checks().map((a) => a.line), [0, 1], "the other box's press still goes");
+});
+
+// A card on the real board: `answer` handles the oldest press and replies, `arrive` brings the poster as it is
+// now, which the host sends after its replies (chat.ts flush), in its own time.
+function hosted(poster) {
+  const board = new PinBoard(join(mkdtempSync(join(tmpdir(), "pins-ui-")), "p.json"));
+  board.write("you", poster, 0);
+  const open = view(state(board.view()));
+  const waiting = [];
+  open.v.req = (op, a) => (op !== "pin_check" ? Promise.resolve(open.v.store.state.pins)
+    : new Promise((reply) => waiting.push(() => { const line = board.check(a.line, a.rev, a.done); reply({ ...board.view(), line }); })));
+  open.card.toggle(cx(), { key: true });
+  const boxes = () => all(draw(open.card)[0]).filter((n) => n.id?.startsWith("pins-box-"));
+  const click = (i) => boxes()[i].on.on_click({}, cx());
+  const shown = () => boxes().map((n) => all(n).length > 2); // a checked box draws its tick
+  const done = () => board.view().poster.split("\n").filter((l) => /^- \[/.test(l)).map((l) => l.startsWith("- [x]"));
+  const tick = () => new Promise((r) => setImmediate(r));
+  const answer = async () => { await tick(); waiting.shift()?.(); await tick(); };
+  const arrive = () => { open.v.store.state.pins = board.view(); };
+  return { ...open, board, click, shown, done, waiting, tick, answer, arrive, flashes: () => open.reqs.filter(([op]) => op === "flash") };
+}
+
+test("pins ui: a third press finds the second, still on its way, after the first answer moved the rev", async () => {
+  const c = hosted("- [ ] one");
+  c.click(0);
+  c.click(0);
+  await c.answer();
+  c.arrive();
+  c.click(0);
+  await c.answer();
+  await c.answer();
+  c.arrive();
+  assert.deepEqual([c.done(), c.shown(), c.flashes()], [[true], [true], []]);
+});
+
+test("pins ui: a press after the answer and before the new poster starts from the answer", async () => {
+  const c = hosted("- [ ] one");
+  c.click(0);
+  await c.answer();
+  assert.deepEqual(c.shown(), [true], "it stays ticked until the poster says so too");
+  c.click(0);
+  await c.answer();
+  c.arrive();
+  assert.deepEqual([c.done(), c.shown(), c.flashes()], [[false], [false], []]);
+});
+
+test("pins ui: 2 to 8 presses at any pace, on one box or two, end as the person last chose", async () => {
+  let seed = 7;
+  const rand = (n) => (seed = (seed * 48271) % 2147483647) % n;
+  for (let trial = 0; trial < 200; trial++) {
+    const boxes = 1 + (trial % 2);
+    const twins = trial % 8 >= 6; // two boxes with the same words
+    const c = hosted(twins && boxes === 2 ? "- [ ] same\n- [ ] same" : "- [ ] one\n- [ ] two");
+    const want = [false, false];
+    const steps = [];
+    let left = 2 + rand(7), answered = false;
+    while (left || c.waiting.length || answered) {
+      const can = [left && "press", c.waiting.length && "answer", answered && "arrive"].filter(Boolean);
+      const step = can[rand(can.length)];
+      steps.push(step);
+      if (step === "press") {
+        const i = boxes === 1 ? 0 : rand(2);
+        want[i] = !want[i];
+        c.click(i);
+        left--;
+        await c.tick();
+        assert.deepEqual(c.shown(), want, `trial ${trial}: ${steps}`);
+      } else if (step === "answer") {
+        await c.answer();
+        answered = true;
+      } else {
+        c.arrive();
+        answered = false;
+      }
+    }
+    assert.deepEqual([c.done(), c.shown(), c.flashes()], [want, want, []], `trial ${trial}: ${steps}`);
+  }
+});
+
+test("pins ui: a box somebody else changed still says so, with presses on their way", async () => {
+  const c = hosted("- [ ] one");
+  c.click(0);
+  c.click(0);
+  await c.tick();
+  c.board.write("agent", "- [ ] one, today", c.board.view().rev);
+  await c.answer();
+  c.arrive();
+  assert.match(c.flashes()[0][1], /that line changed/);
+  c.click(0);
+  await c.answer();
+  c.arrive();
+  assert.deepEqual([c.board.view().poster, c.shown(), c.flashes().length], ["- [x] one, today", [true], 1]);
+});
+
+// The copy key reaches a marking only when the press was in a text view (Herdr 0.1.21).
+test("pins ui: a drag can start in the space between the poster's lines, or beside them", () => {
+  const { card } = view(state({ poster: "## Goal\ntext\n\n- [ ] one\n- [ ] two\n- a\n- b\n## Next\n- c", rev: 1 }));
+  card.toggle(cx(), { key: true });
+  const drawn = draw(card)[0];
+  const lines = all(drawn).filter((n) => n.id?.startsWith("pins-t-"));
+  // Each line's view reaches up over the space above it (the first: the poster's padding), the last down too,
+  assert.deepEqual(lines.map((n) => n.pad?.pt), [10, 1, 10, 5, 3, 1, 7, 1]);
+  assert.equal(lines.at(-1).pad?.pb, 10);
+  // and takes the same back as margin, so no line moves.
+  for (const { id, pad = {} } of lines) assert.deepEqual([pad.mt || 0, pad.mb || 0], [-pad.pt || 0, -pad.pb || 0], id);
+  assert.equal(byId(drawn, "pins-blank")?.selectable, false, "under the card, for the key only: it takes no part in a marking");
+  card.edit(cx());
+  assert.equal(byId(draw(card)[0], "pins-blank"), undefined, "not under the editor");
 });
 
 test("pins ui: a press on text opens no editor; the Edit button does, also on an empty poster", () => {
