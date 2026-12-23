@@ -6,10 +6,13 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { decodePng } from "../server/record.mjs";
-import { CLEAN, CLEAN_SIZES, EXPECTED, PLANTED, page, writeCanvas } from "./check/canvases.mjs";
+import { decodePng, encodePng } from "../server/record.mjs";
+import {
+  BELOW_FOLD, CLEAN, CLEAN_SIZES, EXPECTED, LIMITS, LIMIT_SIZES, OTHER_ORIGIN, PAGE_SIDEWAYS, PICTURES, PLANTED, PRESSES, PSEUDO, SEE_THROUGH, SVG_PICTURE, page, writeCanvas,
+} from "./check/canvases.mjs";
 
 const CHROME = process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const skip = fs.existsSync(CHROME) ? false : "no Chrome";
@@ -217,4 +220,195 @@ class Component extends DCLogic {
   assert.match(r.stdout, /never filled in.*nobody/);
   assert.match(report.faults.find((f) => f.kind === "text").where[0].id, /^Real\.dc\.html#\d+:[\d/]+$/);
   assertGone(r);
+});
+
+// ---------- the gaps the first test of the check found ----------
+
+/** Writes the canvas, checks it, and hands out its faults and unmeasured texts by board. */
+async function checked(t, boards, sizes, args = []) {
+  const root = folder(t), dir = path.join(root, "c"), out = path.join(root, "out");
+  writeCanvas(dir, boards, sizes);
+  const r = await run(root, [dir, "--out", out, ...args]);
+  assert.equal(r.code, 0, r.stderr);
+  const report = JSON.parse(fs.readFileSync(path.join(out, "report.json"), "utf8"));
+  const of = (name) => report.faults.filter((x) => x.where.some((w) => w.file === `${name}.dc.html`));
+  return {
+    r, report, dir, of,
+    kinds: (name) => of(name).map((x) => x.kind).sort(),
+    line: (name, kind) => of(name).find((x) => x.kind === kind)?.line ?? "",
+    unmeasured: (name) => report.notMeasured.filter((u) => u.file === `${name}.dc.html`).map((u) => u.reason),
+  };
+}
+/** Another server, on another origin than the boards'. */
+async function elsewhere(t, handler) {
+  const server = http.createServer(handler);
+  await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  return `http://127.0.0.1:${server.address().port}`;
+}
+const PIXEL = encodePng(1, 1, Buffer.from([20, 40, 60, 255]));
+const picture = (res) => { res.writeHead(200, { "content-type": "image/png", "cache-control": "no-store" }); res.end(PIXEL); };
+
+test("what a style rule says of a ::placeholder and a ::before is what counts", { skip, timeout: 120000 }, async (t) => {
+  const c = await checked(t, PSEUDO);
+  assert.deepEqual(c.kinds("Hint"), ["contrast"], c.r.stdout);
+  assert.deepEqual(c.kinds("Thinned"), ["contrast"], "the placeholder's opacity");
+  assert.deepEqual(c.kinds("Readable"), [], "a dark hint in a field with pale text");
+  assert.deepEqual(c.kinds("Before"), []);
+  assert.deepEqual(c.unmeasured("Before"), ["over a picture"]);
+});
+
+test("a page that itself scrolls sideways is found, with its board and by how many pixels", { skip, timeout: 120000 }, async (t) => {
+  const c = await checked(t, PAGE_SIDEWAYS);
+  for (const [name, by] of [["Block", 210], ["Picture", 310], ["Button", 250]]) {
+    assert.deepEqual(c.kinds(name), ["sideways"], `${name}\n${c.r.stdout}`);
+    assert.match(c.line(name, "sideways"), new RegExp(`\\b${by} px\\b`));
+  }
+  assert.deepEqual(c.kinds("Held"), [], "a page that can't be scrolled");
+});
+
+test("what sits below the first screen of a board that scrolls is checked too", { skip, timeout: 120000 }, async (t) => {
+  const c = await checked(t, BELOW_FOLD);
+  assert.deepEqual(c.kinds("Grows"), ["button", "contrast", "text"], c.r.stdout);
+  assert.match(c.line("Grows", "contrast"), /Pale far down/);
+  assert.deepEqual(c.unmeasured("Grows"), ["over a picture"], "the text over the photo, seen where it is");
+  assert.deepEqual(c.kinds("Locked"), []);
+});
+
+test("a missing CSS picture from another address is found, and names its element", { skip, timeout: 120000 }, async (t) => {
+  const other = await elsewhere(t, (req, res) => (req.url === "/here.png" ? picture(res) : res.writeHead(404).end()));
+  const c = await checked(t, OTHER_ORIGIN(other));
+  const lines = c.of("Css").map((x) => x.line).sort();
+  assert.equal(lines.length, 2, c.r.stdout);
+  assert.match(lines[0], /^missing picture or file  (\S*\/)?gone-too\.png — Css\.dc\.html#\d/);
+  assert.match(lines[1], /^missing picture or file  (\S*\/)?gone\.png — Css\.dc\.html#\d/);
+});
+
+test("a board removed or changed while the check runs is named, and costs no report", { skip, timeout: 120000 }, async (t) => {
+  const root = folder(t), dir = path.join(root, "c");
+  let ran = 0;
+  // Each board asks for a picture as it loads: that is the moment to change the canvas under the check.
+  const other = await elsewhere(t, (req, res) => {
+    if (req.url === "/own") { fs.appendFileSync(path.join(dir, "Own.dc.html"), "<!-- edited -->"); fs.rmSync(path.join(dir, "Removed.dc.html"), { force: true }); }
+    // The second load is the one at another width: the board has been checked once by then.
+    if (req.url === "/later" && ++ran === 2) { fs.appendFileSync(path.join(dir, "Later.dc.html"), "<!-- edited -->"); fs.rmSync(path.join(dir, "Done.dc.html"), { force: true }); }
+    picture(res);
+  });
+  const asks = (what) => page(`<img src="${other}/${what}" width="10" height="10" alt=""><button style="width:20px;height:20px">b</button>`);
+  // Done is too wide for another width: it is finished long before it is removed.
+  writeCanvas(dir, { Own: asks("own"), Done: asks("done"), Stays: asks("stays"), Removed: asks("removed"), Later: asks("later") }, { Done: { w: 900 } });
+  const r = await run(root, [dir, "--out", path.join(root, "out"), "--widths", "320"]);
+  assert.equal(r.code, 0, r.stderr);
+  const report = JSON.parse(fs.readFileSync(path.join(root, "out", "report.json"), "utf8"));
+  assert.deepEqual(report.notChecked.map((n) => [n.file, n.why]).sort(), [
+    ["Done.dc.html", "removed during the run"], ["Later.dc.html", "changed during the run"], ["Own.dc.html", "changed during the run"], ["Removed.dc.html", "removed during the run"],
+  ], r.stdout);
+  assert.deepEqual(report.boards.map((b) => b.file), ["Stays.dc.html"]);
+  assert.equal(report.boards[0].sha256, crypto.createHash("sha256").update(fs.readFileSync(path.join(dir, "Stays.dc.html"))).digest("hex"));
+  assert.deepEqual([...new Set(report.faults.flatMap((x) => x.where.map((w) => w.file)))], ["Stays.dc.html"]);
+  assert.match(r.stdout, /Checked 1 of 5 boards/);
+  assert.match(r.stdout, /^not checked  Removed\.dc\.html: removed during the run$/m);
+});
+
+test("the limits are exact: just under each is a fault, just over is none", { skip, timeout: 120000 }, async (t) => {
+  const c = await checked(t, LIMITS, LIMIT_SIZES);
+  for (const name of Object.keys(LIMITS)) assert.deepEqual(c.kinds(name), name.includes("Bad") ? [name.startsWith("C") ? "contrast" : "button"] : [], `${name}\n${c.r.stdout}`);
+  // A ratio just under its limit is never printed as the limit.
+  assert.match(c.line("C45Bad", "contrast"), / 4\.4 \(needs 4\.5\)/);
+  assert.match(c.line("C3Bad", "contrast"), / 2\.9 \(needs 3\)/);
+});
+
+test("boards that are only a picture are counted by themselves", { skip, timeout: 120000 }, async (t) => {
+  const c = await checked(t, PICTURES);
+  assert.deepEqual(c.report.onlyPictures, ["Shot.dc.html", "Drawing.dc.html", "Painted.dc.html"], c.r.stdout);
+  assert.match(c.r.stdout, /^3 boards are only a picture: nothing inside them can be checked\.$/m);
+});
+
+test("a press handler or a tab stop makes a button, and two links alone in a menu are two buttons", { skip, timeout: 120000 }, async (t) => {
+  const c = await checked(t, PRESSES);
+  assert.deepEqual(c.kinds("Down"), ["button"], c.r.stdout);
+  assert.deepEqual(c.kinds("Tab"), ["button"]);
+  assert.deepEqual(c.kinds("NotTab"), []);
+  assert.deepEqual(c.kinds("Menu"), ["button", "button"]);
+  assert.deepEqual(c.kinds("Sentence"), []);
+});
+
+test("text under a see-through layer is not measured", { skip, timeout: 120000 }, async (t) => {
+  const c = await checked(t, SEE_THROUGH);
+  assert.deepEqual(c.kinds("Veiled"), [], c.r.stdout);
+  assert.deepEqual(c.unmeasured("Veiled"), ["under a see-through layer"]);
+});
+
+test("a missing picture in an SVG is one line, and what the check can't see is said with the result", { skip, timeout: 120000 }, async (t) => {
+  const c = await checked(t, SVG_PICTURE);
+  assert.deepEqual(c.of("Inside").map((x) => x.line.replace(/ — .*/, "")), ["missing picture or file  gone-in-svg.png"], c.r.stdout);
+  for (const what of [/a second or more after/, /row cut through the middle/, /half the board high/, /longer than its field/, /inside an SVG/, /CSS content/]) assert.ok(c.report.notSeen.some((x) => what.test(x)), `${what} ${c.report.notSeen}`);
+  assert.match(c.r.stdout, /^Not seen: .*after.*SVG.*report\.json/m);
+});
+
+test("a canvas.json that holds nothing gives the clear message", { skip, timeout: 120000 }, async (t) => {
+  const root = folder(t), dir = path.join(root, "c");
+  fs.mkdirSync(dir);
+  for (const text of ["null", "7", '{"boards":{"A.dc.html":null}}']) {
+    fs.writeFileSync(path.join(dir, "canvas.json"), text);
+    const r = await run(root, [dir]);
+    assert.equal(r.code, 1, text);
+    assert.doesNotMatch(r.stderr, /TypeError|\n\s+at /, text);
+    assert.match(r.stderr, /^check: /, text);
+  }
+});
+
+/** A Chrome with a home folder and a download folder of its own, so a board that does save a file saves it there. */
+function ownChrome(root, home, downloads) {
+  const file = path.join(root, "chrome.sh"), prefs = JSON.stringify({ download: { default_directory: downloads, prompt_for_download: false } });
+  fs.writeFileSync(file, `#!/bin/sh
+for a in "$@"; do case "$a" in --user-data-dir=*) p="\${a#--user-data-dir=}";; esac; done
+mkdir -p "$p/Default" && printf '%s' '${prefs}' > "$p/Default/Preferences" || exit 1
+HOME='${home}' CFFIXED_USER_HOME='${home}' exec "${CHROME}" --use-mock-keychain --password-store=basic "$@"
+`, { mode: 0o755 });
+  return file;
+}
+
+test("no board can save a file by being opened: not from a link, a script or a frame; a board looks as before", { skip, timeout: 120000 }, async (t) => {
+  const root = folder(t), home = path.join(root, "home"), downloads = path.join(root, "downloads");
+  fs.mkdirSync(home);
+  fs.mkdirSync(downloads);
+  const was = process.env.CHROME;
+  process.env.CHROME = ownChrome(root, home, downloads);
+  const { createThumbs } = await import("../server/thumbs.mjs?own-chrome");
+  if (was === undefined) delete process.env.CHROME;
+  else process.env.CHROME = was;
+
+  const mark = `check-probe-${crypto.randomBytes(6).toString("hex")}`;
+  const html = (body) => `<!doctype html><meta charset="utf-8"><body style="margin:0"><div id="dc-root"><div></div></div>${body}</body>`;
+  const boards = {
+    "Link.dc.html": html(`<a id="a" href="${mark}-link.bin" download="${mark}-link.bin">save</a><script>document.getElementById('a').click()</script>`),
+    "Script.dc.html": html(`<script>const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['probe'])); a.download = '${mark}-script.txt'; document.body.append(a); a.click()</script>`),
+    "Frame.dc.html": html(`<iframe src="${mark}-frame.bin"></iframe>`),
+    "Plain.dc.html": html('<div style="width:100px;height:100px;background:#1450a0"></div>'),
+  };
+  const asked = [];
+  const origin = await elsewhere(t, (req, res) => {
+    const name = decodeURIComponent(req.url.split("/").pop());
+    if (boards[name]) { res.writeHead(200, { "content-type": "text/html; charset=utf-8" }); return res.end(boards[name]); }
+    asked.push(name);
+    res.writeHead(200, { "content-type": "application/octet-stream", "content-disposition": `attachment; filename="${name}"` });
+    res.end("probe");
+  });
+  const thumbs = createThumbs({ home: path.join(root, "data"), boards: () => origin, emit: () => {} });
+  t.after(() => thumbs.close());
+  const canvas = { id: "c0ffee000001", file: (f) => f, read: () => ({ obj: { boards: Object.fromEntries(Object.keys(boards).map((f) => [f, { w: 200, h: 200 }])) } }) };
+  let shot;
+  for (const file of Object.keys(boards)) {
+    await thumbs.session(canvas, file, async ({ capture }) => {
+      await new Promise((ok) => setTimeout(ok, 1500));
+      if (file === "Plain.dc.html") shot = decodePng(await capture({ x: 0, y: 0, width: 200, height: 200 }));
+    });
+  }
+  assert.ok(asked.some((n) => n.endsWith("frame.bin")), "the frame asked for its file");
+  assert.deepEqual(fs.readdirSync(downloads), [], "saved to the download folder");
+  const real = path.join(os.userInfo().homedir, "Downloads");
+  assert.deepEqual(["link.bin", "script.txt", "frame.bin"].filter((n) => fs.existsSync(path.join(real, `${mark}-${n}`))), [], "saved to the person's Downloads");
+  const px = (x, y) => [...shot.rgba.subarray((y * shot.w + x) * 4, (y * shot.w + x) * 4 + 3)];
+  assert.deepEqual([px(50, 50), px(150, 150)], [[20, 80, 160], [255, 255, 255]]);
 });

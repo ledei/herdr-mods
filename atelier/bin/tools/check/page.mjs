@@ -4,7 +4,7 @@
 export function install() {
   const W = innerWidth, H = innerHeight;
   const root = document.getElementById('dc-root');
-  const style = (e) => getComputedStyle(e);
+  const style = (e, pseudo) => getComputedStyle(e, pseudo);
   const clip = (t) => String(t ?? '').replace(/\s+/g, ' ').trim().slice(0, 40);
   const ownText = (e) => [...e.childNodes].filter((n) => n.nodeType === 3).map((n) => n.data).join(' ').trim();
   const label = (e) => clip(e.getAttribute('aria-label') || ownText(e) || e.innerText || e.getAttribute('placeholder') || e.getAttribute('alt') || e.value || '');
@@ -55,13 +55,20 @@ export function install() {
     }
     return right - left > 1 && bottom - top > 1 ? { left, top, right, bottom } : null;
   }
+  // Whether a person can scroll the page itself that way: html decides, or body when html says nothing.
+  const pageScrolls = (overflow) => {
+    const own = style(document.documentElement)[overflow];
+    return !cuts(own === 'visible' ? style(document.body)[overflow] : own);
+  };
   // Scrolls what a person could scroll (never a hidden overflow) until e is in the middle.
   function reveal(e) {
     for (const [p, s] of clippers(e)) {
       const a = e.getBoundingClientRect(), b = inner(p);
-      if (scrolls(s.overflowY) && p.scrollHeight > p.clientHeight && (a.top < b.top || a.bottom > b.bottom || a.bottom > H)) p.scrollTop += (a.top + a.bottom - b.top - b.bottom) / 2;
-      if (scrolls(s.overflowX) && p.scrollWidth > p.clientWidth && (a.left < b.left || a.right > b.right || a.right > W)) p.scrollLeft += (a.left + a.right - b.left - b.right) / 2;
+      if (scrolls(s.overflowY) && p.scrollHeight > p.clientHeight && (a.top < b.top || a.bottom > b.bottom || a.bottom > H)) p.scrollBy({ top: (a.top + a.bottom - b.top - b.bottom) / 2, behavior: 'instant' });
+      if (scrolls(s.overflowX) && p.scrollWidth > p.clientWidth && (a.left < b.left || a.right > b.right || a.right > W)) p.scrollBy({ left: (a.left + a.right - b.left - b.right) / 2, behavior: 'instant' });
     }
+    const a = e.getBoundingClientRect();
+    if ((a.top < 0 || a.bottom > H) && pageScrolls('overflowY')) scrollBy({ top: (a.top + a.bottom - H) / 2, behavior: 'instant' });
   }
   // True when something unrelated (a sheet, the next screen) lies over every point of e.
   function covered(e) {
@@ -80,9 +87,12 @@ export function install() {
   // ---------- buttons ----------
   const NATIVE = 'a[href], button, input:not([type=hidden]), select, textarea, summary';
   const ROLES = '[role=button], [role=tab], [role=checkbox], [role=switch], [role=radio], [role=link], [role=menuitem]';
-  const clicks = (e) => { const k = Object.keys(e).find((n) => n.startsWith('__reactProps$')); return !!(k && e[k]?.onClick); };
-  const control = (e) => e.matches(`${NATIVE}, ${ROLES}`) || clicks(e);
-  const inSentence = (a) => style(a).display === 'inline' && [...a.parentElement.childNodes].some((n) => n !== a && n.textContent.trim() && (n.nodeType === 3 || (n.nodeType === 1 && style(n).display === 'inline')));
+  const clicks = (e) => { const k = Object.keys(e).find((n) => n.startsWith('__reactProps$')); return !!(k && (e[k]?.onClick || e[k]?.onPointerDown)); };
+  const tabStop = (e) => e.hasAttribute('tabindex') && e.tabIndex >= 0;
+  const control = (e) => e.matches(`${NATIVE}, ${ROLES}`) || clicks(e) || tabStop(e);
+  // Words beside the link make it part of a sentence; other links beside it are a menu.
+  const worded = (n) => /[\p{L}\p{N}]/u.test(n.textContent) && (n.nodeType === 3 || (n.nodeType === 1 && !n.matches('a') && style(n).display === 'inline'));
+  const inSentence = (a) => style(a).display === 'inline' && [...a.parentElement.childNodes].some((n) => n !== a && worded(n));
   // A part of a bigger press area: that one is measured instead.
   function swallowed(e, min) {
     for (let p = e.parentElement; p && p !== root; p = p.parentElement) {
@@ -159,11 +169,59 @@ export function install() {
     return { kind: 'sideways', ...who(e), by: Math.round(over), value: -over };
   }
 
-  function look({ min, width }) {
+  // A CSS or SVG picture from another address leaves no status to read: it is asked for once more, as a picture.
+  async function lostElsewhere(all) {
+    const asked = new Map();
+    const ask = (url, e) => {
+      const u = new URL(url, document.baseURI);
+      if (/^https?:$/.test(u.protocol) && u.origin !== location.origin && !asked.has(u.href)) asked.set(u.href, e);
+    };
+    for (const e of [document.documentElement, document.body, ...all]) {
+      if (!e.checkVisibility()) continue;
+      if (e.localName === 'image' && e.href?.baseVal) ask(e.href.baseVal, e);
+      for (const pseudo of [undefined, '::before', '::after']) {
+        const s = style(e, pseudo);
+        if (pseudo && s.content === 'none') continue;
+        for (const [, url] of s.backgroundImage.matchAll(/url\("((?:[^"\\]|\\.)*)"\)/g)) ask(url, e);
+      }
+    }
+    const found = await Promise.all([...asked].map(([url, e]) => new Promise((done) => {
+      const img = new Image();
+      // No answer in time says nothing about the picture.
+      const late = setTimeout(() => done(null), 3000);
+      const say = (fault) => { clearTimeout(late); done(fault); };
+      img.onload = () => say(null);
+      img.onerror = () => say({ kind: 'broken', ...who(e), src: url });
+      img.src = url;
+    })));
+    return found.filter(Boolean);
+  }
+  // How far the page itself scrolls sideways, and the outermost element that reaches that far.
+  function pageSideways(all) {
+    if (!pageScrolls('overflowX')) return null;
+    scrollTo({ left: 1e7, behavior: 'instant' });
+    const by = Math.round(scrollX);
+    scrollTo({ left: 0, behavior: 'instant' });
+    if (by <= 1) return null;
+    const shown = all.filter(visible).map((e) => [e, e.getBoundingClientRect().right]);
+    const far = Math.max(...shown.map(([, right]) => right));
+    const culprit = shown.find(([, right]) => right >= far - 1)?.[0];
+    return culprit ? { kind: 'sideways', ...who(culprit), page: true, by, value: -by } : null;
+  }
+  // Pictures and nothing else: no words, nothing to press.
+  function onlyPicture(all) {
+    const shown = all.filter(visible);
+    if (shown.some((e) => ownText(e) !== '' || control(e))) return false;
+    return [document.documentElement, document.body, ...shown].some((e) => ['img', 'video', 'canvas', 'svg', 'picture'].includes(e.localName) || style(e).backgroundImage.includes('url('));
+  }
+
+  async function look({ min, width }) {
     const faults = [];
     const all = elements();
     const base = root.querySelector('[data-sc-name] > :not(style, script)') ?? root.firstElementChild;
     const wide = base && base.offsetWidth > W + 1;
+    const page = wide ? null : pageSideways(all);
+    if (page) faults.push(page);
     if (wide) faults.push({ kind: 'sideways', ...who(base), fixed: base.offsetWidth, at: width ?? W, value: -(base.offsetWidth - W) });
     else {
       for (const p of all) {
@@ -178,7 +236,8 @@ export function install() {
       if (press) faults.push(press);
       const text = isText(e);
       if (!text && !e.matches(NATIVE)) continue;
-      const past = wide ? null : pastSide(e);
+      // Where the whole page scrolls sideways, that one line says it.
+      const past = wide || page ? null : pastSide(e);
       if (past) { faults.push(past); continue; }
       if (!text) continue;
       reveal(e);
@@ -189,8 +248,10 @@ export function install() {
     for (const img of document.images) {
       if (img.complete && !img.naturalWidth && img.getAttribute('src')) faults.push({ kind: 'broken', ...who(img), src: img.currentSrc || img.src });
     }
+    scrollTo({ top: 0, behavior: 'instant' });
     const missing = performance.getEntriesByType('resource').filter((r) => r.responseStatus >= 400).map((r) => r.name);
-    return { faults, missing };
+    faults.push(...await lostElsewhere(all));
+    return { faults, missing, onlyPicture: onlyPicture(all) };
   }
 
   // ---------- contrast ----------
@@ -203,7 +264,14 @@ export function install() {
     const d = pen.getImageData(0, 0, 1, 1).data;
     return [d[0], d[1], d[2], d[3] / 255];
   };
-  let pending = [];
+  let pending = [], hide;
+  const NO_MOTION = 'transition: none !important; caret-color: transparent !important;';
+  const CLEAR = `*, *::before, *::after, *::placeholder { -webkit-text-fill-color: transparent !important; text-decoration-color: transparent !important; -webkit-text-stroke-color: transparent !important; ${NO_MOTION} } svg text, svg tspan, svg textPath { fill: transparent !important; stroke: transparent !important; }`;
+  // Puts the text back for a screenshot, or takes it away again.
+  async function ink(on) {
+    hide.textContent = on ? `*, *::before, *::after { ${NO_MOTION} }` : CLEAR;
+    await frames();
+  }
   function textsForContrast() {
     const found = [], unmeasured = [];
     for (const e of elements()) {
@@ -213,11 +281,12 @@ export function install() {
       if (e.matches(':disabled') || e.closest('[disabled], [aria-disabled=true]')) continue;
       const svg = e.namespaceURI === 'http://www.w3.org/2000/svg';
       if (svg && !['text', 'tspan', 'textPath', 'a'].includes(e.localName)) continue;
+      const hint = field && !e.value && e.placeholder ? style(e, '::placeholder') : null;
       // SVG text is painted by its fill, and its size is the one on screen.
       const s = style(e), m = svg ? e.closest('text')?.getScreenCTM() : null, size = parseFloat(s.fontSize) * (m ? Math.hypot(m.a, m.b) : 1);
       if (svg && s.fill === 'none') continue;
-      const colour = rgba(svg ? s.fill : field && !e.value && e.placeholder ? style(e, '::placeholder').color : s.webkitTextFillColor || s.color);
-      let alpha = colour[3] * (svg ? parseFloat(s.fillOpacity) : 1), filtered = false;
+      const colour = rgba(svg ? s.fill : hint ? hint.color : s.webkitTextFillColor || s.color);
+      let alpha = colour[3] * (svg ? parseFloat(s.fillOpacity) : hint ? parseFloat(hint.opacity) : 1), filtered = false;
       for (let p = e; p; p = p.parentElement) {
         const ps = style(p);
         alpha *= parseFloat(ps.opacity);
@@ -232,8 +301,8 @@ export function install() {
     }
     pending = found;
     // The text goes clear, so the screenshot holds only what is behind it.
-    const hide = document.createElement('style');
-    hide.textContent = '*, *::before, *::after, *::placeholder { -webkit-text-fill-color: transparent !important; text-decoration-color: transparent !important; -webkit-text-stroke-color: transparent !important; transition: none !important; caret-color: transparent !important; } svg text, svg tspan, svg textPath { fill: transparent !important; stroke: transparent !important; }';
+    hide = document.createElement('style');
+    hide.textContent = CLEAR;
     document.head.append(hide);
     return unmeasured;
   }
@@ -243,14 +312,24 @@ export function install() {
     const colours = s.backgroundImage.match(/rgba?\([^)]*\)/g) ?? [];
     return s.backgroundImage.includes('gradient') && s.backgroundSize === 'auto' && !/okl|lab\(|lch\(|color\(/.test(s.backgroundImage) && colours.length > 1 && colours.every((c) => rgba(c)[3] === 1);
   }
+  const own = (e, h) => h === e || e.contains(h) || h.contains(e);
+  // What is painted over the text there: elements above it that have something to paint.
+  function above(e, x, y) {
+    const stack = document.elementsFromPoint(x, y);
+    const from = stack.findIndex((h) => own(e, h));
+    return stack.slice(0, Math.max(from, 0)).filter((h) => {
+      const s = style(h);
+      return ['IMG', 'VIDEO', 'CANVAS', 'PICTURE', 'image'].includes(h.tagName) || rgba(s.backgroundColor)[3] > 0.02 || s.backgroundImage !== 'none' || s.backdropFilter !== 'none';
+    });
+  }
   // Why the text at this point can't be measured (a picture or a blur behind it), or null.
   function behind(e, x, y) {
     const stack = document.elementsFromPoint(x, y);
-    const from = stack.findIndex((h) => h === e || e.contains(h) || h.contains(e));
+    const from = stack.findIndex((h) => own(e, h));
     for (const h of from < 0 ? [] : stack.slice(from)) {
       if (['IMG', 'VIDEO', 'CANVAS', 'PICTURE', 'image'].includes(h.tagName)) return 'over a picture';
       const s = style(h);
-      if ([s, style(h, '::before'), style(h, '::after')].some((v) => v.backgroundImage.includes('url('))) return 'over a picture';
+      if ([s, ...['::before', '::after'].map((p) => style(h, p)).filter((v) => v.content !== 'none')].some((v) => v.backgroundImage.includes('url('))) return 'over a picture';
       if (s.backdropFilter !== 'none') return 'over a blur';
       if (opaque(s)) break;
     }
@@ -258,9 +337,11 @@ export function install() {
   }
   const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
   // The texts that are in sight now, with the boxes to measure; scrolls on when none is. Empty means done.
+  let veils = [];
   async function next() {
     for (;;) {
       const out = [], wait = [], unmeasured = [];
+      veils = [];
       for (const t of pending) {
         const e = t.e;
         const boxes = t.field ? [inner(e)] : lines(e);
@@ -270,14 +351,20 @@ export function install() {
         const free = document.createElement('style');
         free.textContent = '* { pointer-events: auto !important; }';
         document.head.append(free);
-        const reason = parts.map((p) => behind(e, (p.left + p.right) / 2, (p.top + p.bottom) / 2)).find(Boolean);
+        const centres = parts.map((p) => [(p.left + p.right) / 2, (p.top + p.bottom) / 2]);
+        const reason = centres.map(([x, y]) => behind(e, x, y)).find(Boolean);
+        const over = centres.flatMap(([x, y]) => above(e, x, y));
         free.remove();
-        // A picture behind the text's box may still not reach its letters: two screenshots tell (see bare).
+        // A picture behind the text's box, or a layer over it, may still not reach its letters: screenshots tell
+        // (see bare).
         if (reason && reason !== 'over a picture') unmeasured.push({ ...who(e), reason });
-        else out.push({ ...who(e), label: label(e), colour: t.colour, large: t.large, boxes: parts, picture: !!reason });
+        else {
+          veils.push(...over);
+          out.push({ ...who(e), label: label(e), colour: t.colour, large: t.large, boxes: parts, picture: !!reason, veiled: over.length > 0 });
+        }
       }
       pending = wait;
-      if (out.length || unmeasured.length) { await frames(); return { texts: out, unmeasured }; }
+      if (out.length || unmeasured.length) { await frames(); return { texts: out, unmeasured, at: { x: scrollX, y: scrollY } }; }
       if (!pending.length) return { texts: [], unmeasured: [] };
       const first = pending[0].e;
       reveal(first);
@@ -287,23 +374,24 @@ export function install() {
     }
   }
 
-  // Takes every picture off the board, or puts them back.
+  // Takes off the board every picture ('pictures') or every layer over a text ('veils'); with no word, puts them back.
   let undo = [];
-  async function bare(on) {
-    for (const restore of undo) restore();
+  async function bare(what) {
+    for (const restore of undo.reverse()) restore();
     undo = [];
-    if (on) {
+    const take = (e, property, value) => {
+      const was = e.style.cssText;
+      e.style.setProperty(property, value, 'important');
+      undo.push(() => { e.style.cssText = was; });
+    };
+    if (what === 'pictures') {
       const off = document.createElement('style');
       off.textContent = 'img, video, canvas, picture, svg image { visibility: hidden !important; } *::before, *::after { background-image: none !important; }';
       document.head.append(off);
       undo.push(() => off.remove());
-      for (const e of elements()) {
-        if (!style(e).backgroundImage.includes('url(')) continue;
-        const was = e.style.cssText;
-        e.style.setProperty('background-image', 'none', 'important');
-        undo.push(() => { e.style.cssText = was; });
-      }
+      for (const e of elements()) if (style(e).backgroundImage.includes('url(')) take(e, 'background-image', 'none');
     }
+    if (what === 'veils') for (const e of new Set(veils)) take(e, 'visibility', 'hidden');
     await frames();
   }
 
@@ -314,7 +402,7 @@ export function install() {
     return { id: found?.id ?? null, imported: host && host !== window.__dcRootName?.() ? host : undefined };
   }));
 
-  window.__check = { look, textsForContrast, next, bare, ids };
+  window.__check = { look, textsForContrast, next, bare, ink, ids };
 }
 
 /** Waits until the board has stopped changing, then says how it started. */

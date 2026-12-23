@@ -75,6 +75,7 @@ async function launch(profile) {
       if (sock.readyState !== WebSocket.OPEN) return no(new Error('Chrome went away'));
       const i = ++id; waiting.set(i, { ok, no }); sock.send(JSON.stringify({ id: i, method, params, ...(sessionId ? { sessionId } : {}) }));
     });
+    await send('Browser.setDownloadBehavior', { behavior: 'deny' }); // a board is opened to be looked at: it saves no file
     const pages = [];
     for (let i = 0; i < PAGES; i++) {
       const { targetId } = await send('Target.createTarget', { url: 'about:blank', newWindow: true }); // own window: stays visible, so frames run
