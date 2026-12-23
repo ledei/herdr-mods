@@ -104,6 +104,19 @@ test("tweaks you can hide", { skip: noChrome, timeout: 120000 }, async (t) => {
     await stop();
   });
 
+  await t.test("opened and closed again at once: the late echo of the first choice does not count at the next Play", async () => {
+    await v.ev(`window.__late = []; window.__fetch = window.fetch; window.fetch = async (url, o) => { const r = await __fetch(url, o); if (String(url).includes("/__atelier/settings") && o?.method === "POST") await new Promise((go) => __late.push(go)); return r; }`);
+    try {
+      await play();
+      assert.deepEqual(await v.ev(`[1, 2].map(() => { document.querySelector("${BTN}").click(); return !document.querySelector(".tweaks").hidden; })`), [true, false], "opened and closed before the server knows");
+      await until(() => v.ev("__late.length === 1"), "the first choice is saved, and its answer waits");
+      await v.ev("new Promise((r) => setTimeout(r, 400))"); // the echo comes by another way than the answer
+      await stop(); await play();
+      assert.equal(await open(), null, "the last choice holds");
+    } finally { await v.ev(`window.fetch = __fetch; for (const go of __late) go()`); await stop(); }
+    await until(() => JSON.parse(fs.readFileSync(path.join(s.home, "settings.json"), "utf8")).tweaksOpen === false, "and is the one that is saved");
+  });
+
   await t.test("a board without Tweaks says so", async () => {
     await play("Plain");
     await v.click(BTN);

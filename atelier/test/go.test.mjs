@@ -569,8 +569,8 @@ const BACK = `(() => {
     text: [".main", ".more"].map((s) => n.querySelector(s).textContent).join(" "), label: n.querySelector(".go").getAttribute("aria-label"), blocks: n.querySelector(".blk").getAttribute("aria-label") };
 })()`;
 
-/** What the boards told the shell: how often each kind came. */
-const HEARD = `window.__heard = {}; addEventListener("message", (e) => { const k = e.data?.type ?? e.data?.__atelier; if (typeof k === "string") __heard[k] = (__heard[k] ?? 0) + 1; }, true);`;
+/** What the boards told the shell: how often each kind came. __deaf: the shell itself hears no release. */
+const HEARD = `window.__heard = {}; addEventListener("message", (e) => { const k = e.data?.type ?? e.data?.__atelier; if (typeof k === "string") __heard[k] = (__heard[k] ?? 0) + 1; if (k === "release" && window.__deaf) e.stopImmediatePropagation(); }, true);`;
 
 /** The shell on that canvas in a Chrome of its own, with a clock the test turns, and what the tests do in it. */
 async function real(t, canvas) {
@@ -661,6 +661,18 @@ test("agents move the view in the real shell", { skip: noChrome, timeout: 240000
     }
   });
 
+  await each("a canvas that is hidden during a move: it is there at once, and the agent has its answer", async () => {
+    const r = go({ board: "Far.dc.html" });
+    await until(flying, "it flies");
+    await v.ev(`document.getElementById("layer").getAnimations()[0].pause()`); // as where no frame is drawn: by itself it never ends
+    await v.ev(`Object.defineProperty(document, "hidden", { configurable: true, value: true }); document.dispatchEvent(new Event("visibilitychange"))`);
+    try {
+      assert.equal((await r.done).moved, true);
+      const at = await v.box('.board[data-file="Far.dc.html"]');
+      assert.ok(at.x >= 0 && at.r <= 807, JSON.stringify(at));
+    } finally { await v.ev("delete document.hidden"); }
+  });
+
   await each("a new width during a move: on to the same target, and Back finds the same middle", async () => {
     await v.wheel(400, 700, 37, 12); await still(); await tick(1100);
     const c = await cam(), middle = { x: (403.5 - c.x) / c.s, y: (418 - c.y) / c.s };
@@ -683,9 +695,11 @@ test("agents move the view in the real shell", { skip: noChrome, timeout: 240000
     const had = await cam();
     assert.equal((await s.post("/__agent/marks", { canvas: s.id, marks: [{ shape: "box", board: M }] }, { "x-herdr-terminal": "t7" })).status, 200);
     await went({ zoom: 0.9 });
-    assert.equal(await chosen(), "Main", "a move within the page leaves the selection");
+    const drawn = () => v.ev(`document.querySelectorAll(".amarks > *").length`);
+    assert.ok(await drawn(), "the mark is there, and a move within the page leaves it");
+    assert.equal(await chosen(), "Main", "and the selection");
     await went({ board: "Profile.dc.html" });
-    assert.deepEqual([await page(), await chosen(), await v.ev(`document.querySelectorAll(".marks .mark, .marks svg rect").length`)], ["Account", "", 0]);
+    assert.deepEqual([await page(), await chosen(), await drawn()], ["Account", "", 0]);
     await v.click(".npill.back .go");
     await until(async () => (await page()) === "Shop", "back on the page");
     await still();
@@ -745,7 +759,9 @@ test("agents move the view in the real shell", { skip: noChrome, timeout: 240000
     await waitsFor("a comment box", async () => { await v.ev(`document.querySelector('[data-more="comments"]').click()`); await v.mouse("mouseMoved", at.x + 60, at.y + 200); for (const type of ["mousePressed", "mouseReleased"]) await v.mouse(type, at.x + 60, at.y + 200, { button: "left", clickCount: 1 }); await until(() => v.box(".cpop"), "the box"); }, async () => { for (let i = 0; i < 4 && (await v.box(".cpop")); i++) await v.key("Escape"); }, /comment box open/);
   });
 
-  await each("while you use the board you play it waits five seconds from when you let go; a pause it is none", async () => {
+  /** That, while the board is played. held(what, act, after, steps, end): act holds an agent off until five seconds after
+   *  after (null: after act), and steps in that many times. */
+  const inPlay = (what, run) => each(what, async () => {
     await play("on canvas");
     await tick(100);
     const at = await v.box(`.board[data-file="${M}"]`), x = at.x + 100, y = at.y + 200, down = { button: "left", buttons: 1, clickCount: 1 };
@@ -770,14 +786,21 @@ test("agents move the view in the real shell", { skip: noChrome, timeout: 240000
       await end?.(); await still();
       await v.click(".npill.back .go"); await still(); await tick(1100);
     };
+    await run({ held, told, at, x, y, press: () => v.mouse("mousePressed", x, y, down), letGo: () => v.mouse("mouseReleased", x, y, { button: "left", clickCount: 1 }), down });
+  });
+
+  await inPlay("while you use the board you play it waits five seconds from when you let go; a pause it is none", async ({ held, told, at, x, y, press, letGo, down }) => {
     await held("a scroll", () => v.wheel(x, y, 0, 40), null, 0);
-    await held("a press", () => v.mouse("mousePressed", x, y, down), () => v.mouse("mouseReleased", x, y, { button: "left", clickCount: 1 }), 1);
-    await held("a press on a board that loads again", () => v.mouse("mousePressed", x, y, down), () => told("__dc_booted", "it loads again", async () => {
+    await held("a press", press, letGo, 1);
+    const again = () => told("__dc_booted", "it loads again", async () => {
       await v.inBoard(M, "void location.reload()").catch(() => {});
       // Not waited for: Chrome sometimes never answers when the page that had the press is gone. The shell lets go at the
       // latest when the board has started again.
-      v.mouse("mouseReleased", x, y, { button: "left", clickCount: 1 }).catch(() => {});
-    }), 1);
+      letGo().catch(() => {});
+    });
+    await held("a press on a board that loads again", press, again, 1);
+    await v.ev("window.__deaf = true");
+    await held("a press on a board that loads again, and its last word is lost", press, again, 1, () => v.ev("window.__deaf = false"));
     await tick(6000);
     // An agent's own scroll is none of yours.
     const step = await s.post("/__agent/play", { canvas: s.id, board: M, steps: [{ do: "scroll", id: `${M}#1:0`, dy: 200 }] }, { "x-herdr-terminal": "t7" });
@@ -795,6 +818,20 @@ test("agents move the view in the real shell", { skip: noChrome, timeout: 240000
     });
     await v.p("Input.setInterceptDrags", { enabled: false });
     await v.p("Page.navigate", { url: "about:blank" }); await v.load(); // the drag it kept back leaves that board without a mouse
+  });
+
+  await inPlay("a press in it that ends without a word: another window has the keys, its page is gone, Play is over", async ({ held, told, press, letGo }) => {
+    await held("a press, and then another window has the keys", press, () => v.ev(`document.getElementById("view").focus()`), 1, letGo);
+    await held("a press, and its page is gone before its word comes", press, () => v.ev(`dispatchEvent(new MessageEvent("message", { data: { __atelier: "release" } }))`), 1, letGo);
+    await held("a press on a board that goes to a page without a word for the shell", press, () => v.inBoard(M, `void (location.href = "about:blank")`).catch(() => {}), 1, async () => {
+      letGo().catch(() => {}); // not waited for, as above
+      await v.p("Page.navigate", { url: "about:blank" }); await v.load(); await play("on canvas"); await went({ zoom: 0.61 });
+    });
+    // Play ends in the middle of a press, and the board's word that it ended counts no more.
+    await told("person", "the press", press);
+    await told("release", "the press that ends after Play", async () => { await v.ev(`document.querySelector('[data-tool="select"]').click(); document.getElementById("view").focus()`); await letGo(); });
+    await play("on canvas"); await tick(6000);
+    assert.equal((await went({ zoom: 0.63 })).moved, true, "a press of the last Play holds nobody");
   });
 
   await each("full-screen Play refuses it at once, also a picture that would move the view; leaving puts your view back", async () => {

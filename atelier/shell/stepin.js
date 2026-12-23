@@ -45,6 +45,7 @@ export function watchPerson({ playing, stepIn, hand }) {
   for (const type of Object.keys(COUNTS)) addEventListener(type, (e) => { if (stepsIn(e)) send(); }, true);
   addEventListener('message', (e) => {
     const kind = e.data?.__atelier;
+    if (kind === 'release' && !e.source) return hand(kind, null); // the last word of a page that is gone by now
     if (!['person', 'release', 'scroll'].includes(kind) || !playing() || !frames().some((f) => f.contentWindow === e.source)) return;
     if (kind === 'person') send();
     hand(kind === 'release' ? kind : e.data.held ? 'press' : 'use', e.source);

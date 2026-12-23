@@ -260,6 +260,23 @@ test("the New board pill", { skip: noChrome, timeout: 180000 }, async (t) => {
     assert.equal(await v.focused(), "view");
   });
 
+  // How each part comes and goes: seconds and delay for the text's fade, the cross and Block, as on the approved board.
+  await each("what you do by key moves nothing, and what you point at waits 0.1 s; one that is open already doesn't fade again", async () => {
+    const how = () => v.ev(`Object.fromEntries([".more", ".cl"].map((q) => { const c = getComputedStyle(document.querySelector(".npill.new " + q)); return [q, c.transitionProperty === "none" ? "at once" : c.transitionProperty.split(", ").map((p, i) => [p, c.transitionDuration.split(", ")[i], c.transitionDelay.split(", ")[i]].join(" ")).join(", ")]; }))`);
+    await arrive({ Far: RIGHT });
+    const p = await shows("a pill");
+    assert.deepEqual(await how(), { ".more": "opacity 0.12s 0s, max-width 0s 0.12s", ".cl": "width 0s 0.12s, visibility 0s 0.12s" }, "it folds after the text has gone");
+    await v.mouse("mouseMoved", p.r - 20, p.y + 14);
+    assert.deepEqual(await how(), { ".more": "max-width 0s 0.1s, opacity 0.12s 0.1s", ".cl": "width 0s 0.1s, visibility 0s 0.1s" }, "pointed at");
+    await v.ev(`document.querySelector(".npill.new").classList.add("is-open")`);
+    assert.deepEqual(await how(), { ".more": "at once", ".cl": "at once" }, "pointed at while it is open");
+    await v.ev(`document.querySelector(".npill.new").classList.remove("is-open")`);
+    await v.mouse("mouseMoved", 400, 700);
+    await v.ev(`document.querySelector(".npill.new .go").focus({ focusVisible: true })`);
+    assert.deepEqual(await how(), { ".more": "at once", ".cl": "at once" }, "by key");
+    await shows("and it is open", (q) => q.open);
+  });
+
   await each("reduced motion: no nudge, no slide and no flight", async () => {
     await v.p("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
     try {
@@ -270,10 +287,12 @@ test("the New board pill", { skip: noChrome, timeout: 180000 }, async (t) => {
       await v.mouse("mouseMoved", p.r - 20, p.y + 14);
       await shows("it opens", (q) => q.open);
       assert.deepEqual(await v.ev(`__m.filter((n) => !/fade/.test(n))`), []);
-      await v.ev(`window.__flew = false; new MutationObserver(() => { if (document.getElementById("layer").classList.contains("anim")) __flew = true; }).observe(document.getElementById("layer"), { attributes: true })`);
-      await v.click(".npill.new .go");
-      await gone("it goes"); await still();
-      assert.equal(await v.ev("__flew"), false);
+      await v.ev(`window.__flights = 0; if (!window.__animate) { window.__animate = Element.prototype.animate; Element.prototype.animate = function (...a) { if (this.id === "layer") __flights++; return __animate.apply(this, a); }; }`);
+      const press = async () => { const was = await cam(); await v.click(".npill.new .go"); await gone("it goes"); await still(); assert.ok(Math.abs((await cam()).x - was.x) > 300, "the press goes there"); return v.ev("__flights"); };
+      assert.equal(await press(), 0, "it is there at once");
+      await clean(); await v.p("Emulation.setEmulatedMedia", { features: [] }); await v.ev("__flights = 0");
+      await arrive({ Far: RIGHT }); await shows("a pill");
+      assert.equal(await press(), 1, "without it, it flies");
     } finally { await v.p("Emulation.setEmulatedMedia", { features: [] }); }
   });
 
