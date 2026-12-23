@@ -657,6 +657,28 @@ test("a command that lands in the next layout: an agent's width, and the person'
   }
 });
 
+test("a drag while a back is on its way: the dragged width is the person's, also after another panel and one more back", async () => {
+  for (const late of [60, 200, 1500]) for (const wait of [50, 150, 300, 1100, 2500]) {
+    const w = new World({ late }), at = `command ${late} ms, drag ${wait} ms after back`;
+    await w.size(900); await w.go(1000);
+    w.file_({ width: "back" }); await w.go(wait); w.drag(640); await w.go(8000);
+    assert.equal(w.drawn, 640, `${at}: the drag was undone`);
+    w.pick("atelier"); await w.go(1000); w.pick("prs"); await w.go(8000); assert.equal(w.drawn, 640, `${at}, then Atelier and home`);
+    await w.size("back"); await w.go(3000); assert.equal(w.drawn, 640, `${at}, then back again`);
+  }
+});
+
+test("while back is on its way the shared record keeps the person's width: a click then brings that one", async () => {
+  const w = new World({ late: 300 });
+  await w.go(500); await w.size(901); await w.go(1000);
+  assert.equal(w.record().panel, 901);
+  const n = host.runs.length; w.file_({ width: "back" });
+  for (let i = 0; i < 20 && host.runs.length === n; i++) await w.tick();
+  assert.equal(w.px("panel"), 901, "sent, and not landed yet");
+  for (let i = 0; i < 40; i++) { if (i) await w.tick(); assert.equal(w.record().panel, 500, "an agent's width came back into the shared record"); }
+  assert.equal(w.px("panel"), 500);
+});
+
 test("a layout never looked at before that has an agent's old number: it gets the person's", async () => {
   const w = new World({ layouts: two() });
   await w.go(1000); w.pick("atelier"); await w.go(1000); await w.size(479);
@@ -854,6 +876,28 @@ test("the saved widths go back into the shared record at a start", async () => {
   w.restart({}); await w.go(1000);
   w.pick("prs"); await w.go(1000);
   assert.equal(w.px("panel"), 640, "not the panel's first width");
+});
+
+test("a crash while Atelier is shown: the file still knows that the shared record's width is an agent's", async () => {
+  const w = new World();
+  await w.go(500); const old = w.snapshot();
+  await w.size(900); w.pick("atelier"); await w.go(3000);
+  w.restart(old); await w.go(3000); // the shared store had not written anything since before the agent
+  const r = await w.size("back");
+  assert.equal(r.ok, true); assert.doesNotMatch(r.note ?? "", /nothing to put back/);
+  w.pick("prs"); await w.go(3000);
+  assert.equal(w.drawn, 500, "the person's own width, from the file's record");
+});
+
+test("who a drag stopped is on disk: an agent whose request only waited stays refused when the shared state is lost", async () => {
+  const w = new World();
+  await w.go(500); w.type(); const ref = w.file_({ width: 900, terminal: "t5" });
+  await w.go(1500); w.drag(640); await w.go(8000);
+  assert.equal(w.answer(ref)?.ok, false);
+  w.restart({}); await w.go(3000);
+  const r = await w.size(900);
+  assert.equal(r.ok, false, "let in without --asked after the shared state was lost"); assert.match(r.reason, /ask the person/i);
+  assert.equal(w.drawn, 640);
 });
 
 // ---- a width that does not land ----
