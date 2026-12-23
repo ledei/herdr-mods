@@ -17,7 +17,7 @@ const CLI = fileURLToPath(new URL("../bin/tools/real-screen.mjs", import.meta.ur
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Copies the story file as the page's script, after asking the command's plugins about each of its imports and reading them.
-const VITE = `import fs, { readFileSync as read } from "node:fs"; import path from "node:path";
+const VITE = `import cp from "node:child_process"; import fs, { readFileSync as read } from "node:fs"; import { syncBuiltinESMExports } from "node:module"; import path from "node:path";
 export async function build(config) {
   const { root, envDir, cacheDir, configFile, envFile, publicDir, build: b } = config;
   fs.writeFileSync(process.env.STUB_LOG, JSON.stringify({ root, envDir, cacheDir, configFile, envFile, publicDir, outDir: b.outDir, copyPublicDir: b.copyPublicDir, vars: Object.keys(process.env).filter((k) => k.startsWith("VITE_")), envDirHas: fs.readdirSync(envDir) }));
@@ -32,6 +32,22 @@ export async function build(config) {
     fs.rmSync = (...a) => { process.kill(process.pid, "SIGINT"); return rm(...a); };
     await new Promise((r) => setTimeout(r, 20000));
   }
+  // One thing after the other, in the order the page's first line has them. "fail" and "done" end the build ("done" when Node has heard of a signal sent before it), "late" and "reject" are errors that nobody waits for.
+  const order = /^\\/\\/ order: (.*)/.exec(code)?.[1].split(", ");
+  if (order) await new Promise((yes, no) => {
+    const { spawn } = cp; cp.spawn = (...a) => { fs.writeFileSync(process.env.STUB_LOG + ".spawn", ""); return spawn(...a); }; syncBuiltinESMExports(); // a browser is started
+    const step = { done: () => setImmediate(yes), fail: () => no(new Error("the first reason")), late: () => { throw new TypeError("callback is not a function"); }, reject: () => { Promise.reject(new Error("nobody waited")); },
+      alive: () => setInterval(() => {}, 1000), // Node has a reason to stay, for ever
+      silence: () => {}, // and no answer, ever
+      nothing: () => { throw null; }, // not even an error
+      busy: () => setImmediate(() => { process.kill(process.pid, "SIGINT"); for (const from = Date.now(); Date.now() - from < 500;); }), // a signal that has arrived, and Node gets back to it only after any short wait is over
+      // An error in the clean-up, near the end of the wait after it, and then perhaps the signal.
+      cleanup: (then) => { const rm = fs.rmSync; fs.rmSync = (...a) => { fs.rmSync = rm; rm(...a); setTimeout(step.late, 40); if (then) setTimeout(then, 70); }; },
+      again: () => { const rm = fs.rmSync; fs.rmSync = (...a) => { if (path.basename(a[0]).startsWith("real-screen-")) fs.writeSync(1, "folder\\n"); process.kill(process.pid, "SIGINT"); setImmediate(step.late); setImmediate(step.late); return rm(...a); }; }, // in every clean-up there is
+      undead: () => { const kill = process.kill; process.kill = (pid, s) => (pid < 0 ? true : kill.call(process, pid, s)); }, // the browser can't be ended
+      "cleanup+SIGINT": () => step.cleanup(() => process.kill(process.pid, "SIGINT")) };
+    order.forEach((what, i) => setTimeout(() => (step[what] ? step[what]() : process.kill(process.pid, what)), 1 + 3 * i));
+  });
   if (code.includes("// touches the app")) fs.writeFileSync(path.join(path.dirname(file), "new.js"), "");
   fs.mkdirSync(b.outDir, { recursive: true });
   fs.writeFileSync(path.join(b.outDir, "page.js"), code);
@@ -56,6 +72,7 @@ const PAGES = {
   link: show("'<p>Text</p><a target=\"_blank\" href=\"http://localhost:3002/link\">Go</a>'", 'document.querySelector("a").click();'),
   form: show("'<p>Text</p><form target=\"_blank\" method=\"post\" action=\"http://localhost:3002/form\"></form>'", 'document.querySelector("form").submit();'),
   frame: show("'<p>Text</p><iframe></iframe>'", 'document.querySelector("iframe").contentWindow.open("http://localhost:3002/frame");'),
+  prefetch: show("'<p>Text</p>'", 'document.head.append(Object.assign(document.createElement("script"), { type: "speculationrules", textContent: JSON.stringify({ prefetch: [{ urls: ["/next"], eagerness: "immediate" }] }) }));'),
   prerender: show("'<p>Text</p>'", 'document.head.append(Object.assign(document.createElement("script"), { type: "speculationrules", textContent: JSON.stringify({ prerender: [{ urls: ["/next"], eagerness: "immediate" }] }) }));'),
   helper: '// import "storybook/test"\n' + show("'<p>Text</p>'"),
   ...Object.fromEntries([["env", "../.env"], ["envlink", "../settings.txt"], ["envcase", "../.ENV"]].map(([name, file]) => [name, `// import "${file}"\n` + show("'<p>Text</p>'")])),
@@ -64,6 +81,21 @@ const PAGES = {
   helperdies: "// signal, and the helper dies of it",
   twice: "// signal, and again in the clean-up",
 };
+// What happens, in this order → how it ends, and the only reason it gives.
+const ORDERS = [
+  ["fail, late, SIGINT", 130], ["late, fail, SIGINT", 130], ["fail, SIGINT, late", 130], ["SIGINT, fail, late", 130], ["late, SIGINT, fail", 130], ["SIGINT, late, fail", 130],
+  ["fail, late, SIGTERM", 143], ["reject, SIGHUP", 129], ["fail, SIGTERM, SIGINT", 143],
+  ["fail, busy", 130], ["late, busy", 130],
+  ["late", 1, "callback is not a function"], ["reject", 1, "nobody waited"], ["nothing", 1, "null"],
+  ["fail, late", 1, "the story can't be built: the first reason"], ["late, fail", 1, "callback is not a function"], ["cleanup, fail", 1, "the story can't be built: the first reason"],
+  ["alive, late", 1, "callback is not a function"], ["alive, reject", 1, "nobody waited"], ["alive, SIGINT", 130],
+  ["silence", 1, "the app's bundler or the browser stopped without an answer"], ["SIGINT", 130],
+  ["late, done", 1, "callback is not a function"], ["SIGINT, done", 130], // the build goes on, but nothing new is started
+];
+PAGES.again = "// order: again, SIGTERM"; PAGES.undead = "// order: undead, done, SIGINT";
+ORDERS.forEach(([order], i) => { PAGES[`order${i}`] = `// order: ${order}`; });
+PAGES.lateclean = "// order: cleanup, done\n" + PAGES.same;
+PAGES.lateclean2 = "// order: cleanup+SIGINT, done\n" + PAGES.same;
 const SETTINGS = `export default { app: APP, defaultLang: "en", standIns: ({ method, url }) =>
   method === "GET" && url.endsWith("/api/icon/1") ? { type: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><circle cx="12" cy="12" r="9"/></svg>' }
   : url.endsWith("/api/slow") ? new Promise(() => {})
@@ -88,8 +120,8 @@ function world(t) {
   put(path.join(app, "src/untracked/a.js"), ""); put(path.join(app, "src/untracked/b.js"), "");
   const settings = (text = SETTINGS, name = "settings.mjs") => { put(path.join(own, name), text.replace("APP", JSON.stringify(app))); return path.join(own, name); };
   const picture = (story, size = "390x844", lang = "en") => path.join(own, "pictures", `src-${story}.stories.js-A-${size}-${lang}.png`);
-  const start = (story, args = [], config = settings()) => {
-    const c = spawn(process.execPath, [CLI, "--config", config, "--story", `src/${story}.stories.js#A`, "--lang", "en", ...args], { cwd: dir, env: { ...process.env, TMPDIR: tmp, STUB_LOG: path.join(dir, "vite.json"), VITE_FROM_SHELL: "x" } });
+  const start = (story, args = [], config = settings(), env = {}) => {
+    const c = spawn(process.execPath, [CLI, "--config", config, "--story", `src/${story}.stories.js#A`, "--lang", "en", ...args], { cwd: dir, env: { ...process.env, TMPDIR: tmp, STUB_LOG: path.join(dir, "vite.json"), VITE_FROM_SHELL: "x", ...env } });
     let out = ""; c.stdout.on("data", (d) => { out += d; }); c.stderr.on("data", (d) => { out += d; });
     return { c, done: new Promise((r) => c.on("close", (code) => r({ code, out }))) };
   };
@@ -167,6 +199,7 @@ test("no picture, and the reason, when something is missing or wrong", { skip, t
     ["form", /opens a window: http:\/\/localhost:3002\/form/],
     ["frame", /opens a window: http:\/\/localhost:3002\/frame/],
     ["prerender", /No picture\.\n- the page prepares another page: http:\/\/screen\.localhost\/next\s*$/], // and not that it opens a window
+    ["prefetch", /the page prepares another page: http:\/\/screen\.localhost\/next/],
     ["helper", /storybook\/test/],
     ["env", /never opened/],
     ["envlink", /never opened/],
@@ -246,3 +279,41 @@ for (const [story, when] of [["helperdies", "that also ends the bundler's own he
     assert.deepEqual([r.code, r.out, fs.readdirSync(w.tmp)], [130, "", []]);
   });
 }
+
+test("a failure, a signal and an error nobody waits for end it the same way in any order", { timeout: 60000 }, async (t) => {
+  // Four at a time, each in a world of its own.
+  await Promise.all([0, 1, 2, 3].map(async (part) => { const w = world(t), config = w.settings(); for (const [i, [order, code, why]] of ORDERS.entries()) {
+    if (i % 4 !== part) continue;
+    const { c, done } = w.start(`order${i}`, [], config, { CHROME: "/usr/bin/false" }), late = setTimeout(() => c.kill("SIGKILL"), 10000); // null as its exit code: it hung
+    const r = await done; clearTimeout(late);
+    assert.deepEqual([order, r.code, r.out], [order, code, why ? `No picture.\n- ${why}\n` : ""]);
+    gone(w); assert.ok(!fs.existsSync(path.join(w.dir, "vite.json.spawn")), `${order}: no browser is started`);
+  } }));
+});
+
+test("an error that nobody caught leaves no temporary folder", { timeout: 60000 }, async (t) => {
+  const w = world(t), r = await w.run(`order${ORDERS.findIndex(([order]) => order === "late")}`);
+  assert.deepEqual([r.code, fs.readdirSync(w.tmp)], [1, []]);
+});
+
+test("a second signal and more errors during the clean-up change nothing and start no other", { timeout: 60000 }, async (t) => {
+  const w = world(t), r = await w.run("again");
+  assert.deepEqual([r.code, r.out, fs.readdirSync(w.tmp)], [143, "folder\nfolder\n", []], "one clean-up, and one last look before the exit");
+});
+
+test("a browser that can't be ended doesn't hold up the exit", { timeout: 60000 }, async (t) => {
+  const w = world(t), chrome = path.join(w.dir, "chrome");
+  w.put(chrome, "#!/bin/sh\nexec sleep 15\n"); fs.chmodSync(chrome, 0o755); // never answers, and is gone by itself after the test
+  const { c, done } = w.start("undead", [], w.settings(), { CHROME: chrome }), late = setTimeout(() => c.kill("SIGKILL"), 14000);
+  const r = await done; clearTimeout(late);
+  assert.ok(fs.existsSync(path.join(w.dir, "vite.json.spawn")), "the browser was started");
+  assert.deepEqual([r.code, r.out, fs.readdirSync(w.tmp)], [130, "", []]);
+});
+
+test("an error during the clean-up takes the finished picture back", { skip, timeout: 60000 }, async (t) => {
+  const w = world(t);
+  assert.match(await refused(w, "lateclean", /callback is not a function/), /^No picture/);
+  const r = await w.run("lateclean2");
+  assert.deepEqual([r.code, r.out, fs.readdirSync(path.join(w.own, "pictures"))], [130, "", []]);
+  gone(w);
+});

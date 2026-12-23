@@ -121,7 +121,7 @@ export async function capture(browser, { dirs, standIns, width, height, lang }) 
     else if (method === 'Log.entryAdded' && p.entry.level === 'error' && ['security', 'javascript'].includes(p.entry.source)) problems.add(p.entry.text.trim());
     else if (method === 'Runtime.bindingCalled') problems.add(p.payload);
     else if (method === 'Page.windowOpen') problems.add(`${WINDOW}: ${p.url}`); // from a link or a form
-    else if (method === 'Preload.preloadingAttemptSourcesUpdated') for (const { key } of p.preloadingAttemptSources) { if (/^Prerender/.test(key.action)) problems.add(`the page prepares another page: ${key.url}`); }
+    else if (method === 'Preload.preloadingAttemptSourcesUpdated') for (const { key } of p.preloadingAttemptSources) problems.add(`the page prepares another page: ${key.url}`); // prerender and prefetch
     else if (method === 'Page.javascriptDialogOpening') { problems.add(`the page opens a dialog: ${p.message}`); send('Page.handleJavaScriptDialog', { accept: false }).catch(() => {}); }
     else if (method === 'Inspector.targetCrashed') problems.add('the page crashed');
   });
