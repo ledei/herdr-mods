@@ -585,7 +585,6 @@ function tabs() {
 
 // ---------- pages ----------
 function showPage(pid, focus) {
-  tweaks?.leave();
   if (page !== undefined) cams.set(page, camera.get());
   closeMenu(false);
   if (pid !== page) marks.clear();

@@ -1165,7 +1165,14 @@ test("your hand in Atelier's own panels, in the real shell", { skip: noChrome, t
   const TEXT = ".tweaks input[type=text]", RANGE = ".tweaks input[type=range]", FIELD = '.ipanel [aria-label="Margin"]';
   const value = (sel) => v.ev(`document.querySelector(${JSON.stringify(sel)})?.value ?? null`), has = (sel) => v.ev(`document.activeElement === document.querySelector(${JSON.stringify(sel)})`);
   const prop = (file, k) => v.inBoard(file, `__dcRegistry[__dcRootName()].propOverrides.${k} ?? null`);
-  /** Another page or place without a press: as your Back does by key, or a page that goes. */
+  /** The page you are on goes, and the first one shows: nothing took the focus. Returns what puts it back. */
+  const vanish = async () => {
+    const file = path.join(s.dir, "canvas.json"), was = fs.readFileSync(file, "utf8"), n = (await v.ev("window.__pages = (window.__pages ?? 0) + 1"));
+    fs.writeFileSync(file, was.replaceAll('"shop"', `"shop${n}"`));
+    await until(() => v.ev(`!document.querySelector('.board[data-file="${M}"]')?.classList.contains("off") && !document.querySelector(".lbl.sel")`), "the page is another one"); await real1(300);
+    return async () => { fs.writeFileSync(file, was); await real1(400); await until(async () => (await page()) === "Shop" && v.box(`.lbl[data-file="${M}"] .t`), "the page is back"); };
+  };
+  /** Another page, from the list. */
   const turn = (name) => v.ev(`document.querySelector("#pages").click(); [...document.querySelectorAll("#pages-list button, #pages-list [role=option]")].find((n) => n.textContent.includes("${name}")).click()`);
   const type = async (sel, text) => { await until(() => v.box(sel), `${sel} shows`); await v.ev(`(() => { const i = document.querySelector(${JSON.stringify(sel)}); i.focus(); i.select?.(); })()`); for (const c of text) await v.key(c); };
   const tweak = async (file = M) => { await v.ev(`document.querySelector('.lbl[data-file="${file}"] .play').click(); [...document.querySelectorAll(".pmenu button")].find((n) => n.textContent === "Play on canvas").click()`); await v.ev(`if (document.querySelector(".tweaks").hidden) document.querySelector("#tb-tweaks").click()`); await until(() => v.box(TEXT), "Tweaks"); await real1(50); };
@@ -1274,13 +1281,14 @@ test("your hand in Atelier's own panels, in the real shell", { skip: noChrome, t
   });
 
   await step("Tweaks: another board, another page, or no Play any more: what you typed goes to the board it was for", async () => {
-    const ways = { "another board": () => tweak(TWO), "another page": () => turn("Account"), "no Play": () => v.ev(`document.querySelector('[data-tool="select"]').click()`) };
+    const ways = { "another board": () => tweak(TWO), "another page": () => turn("Account"), "no Play": () => v.ev(`document.querySelector('[data-tool="select"]').click()`), "its page goes": vanish, "Tweaks closed": () => v.ev(`document.querySelector("#tb-tweaks").click()`) };
     let n = 0;
     for (const [how, act] of Object.entries(ways)) {
       const text = `T${++n}`;
-      await tweak(); await type(TEXT, text); await act(); await real1(200);
+      await tweak(); await type(TEXT, text); const undo = await act(); await real1(200);
       if ((await page()) !== "Shop") await turn("Shop");
       await until(async () => (await prop(M, "title")) === text, `${how}: the board has it`);
+      await undo?.();
       await until(() => v.box(`.lbl[data-file="${M}"] .t`), "the page"); await shut(); await clean();
     }
   });
@@ -1300,6 +1308,10 @@ test("your hand in Atelier's own panels, in the real shell", { skip: noChrome, t
     await v.ev(`[...document.querySelectorAll(".lpanel .lrow")].find((n) => n.textContent.includes("Line 3")).click()`);
     await until(() => file().includes("margin: 5px"), "the file has it");
     assert.equal(file().match(/margin:/g).length, 1, "in that element alone");
+    for (const [px, how, act] of [["6px", "its page goes", vanish], ["8px", "it is closed", () => v.ev(`document.querySelector("#tb-inspector").click()`)]]) {
+      await shut(); await clean(); await inspect(); await type(FIELD, px);
+      const undo = await act(); await until(() => file().includes(`margin: ${px}`), `${how}: the file has it`); await undo?.();
+    }
   });
 
   await step("a comment and an answer: the page turns and comes back, and the text is still in the box", async () => {
@@ -1328,8 +1340,8 @@ test("your hand in Atelier's own panels, in the real shell", { skip: noChrome, t
 
   await step("the search for a page: a page that turns under it leaves it open", async () => {
     await v.ev(`document.querySelector("#pages").click()`); await until(() => has("#pages-filter"), "the search"); await type("#pages-filter", "ea");
-    s.remove("Far.dc.html"); await until(async () => !(await v.ev(`!!document.querySelector('.board[data-file="Far.dc.html"]')`)), "the canvas changed");
-    assert.equal(await value("#pages-filter"), "ea");
-    s.add({ "Far.dc.html": { x: 2600, y: 0, page: "shop" } });
+    const undo = await vanish();
+    assert.deepEqual([await value("#pages-filter"), await v.ev(`document.querySelector("#pages-pop").hidden`)], ["ea", false]);
+    await undo();
   });
 });

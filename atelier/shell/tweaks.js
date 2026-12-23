@@ -7,9 +7,9 @@
 // everything when it closes. The panel is at the right, and at the bottom where it has no room beside the toolbar
 // (tweaks.css); there an open attachments tray takes its place (setAside) without changing the choice.
 //   init({api, boards, canvas, target, onChange, onOpen, onClose}) → {setPlaying(on), setAside(on), chosen(on), toggle(),
-//   leave(), isOpen(), retarget(), refresh(file, set), live(board), get()}
+//   isOpen(), retarget(), refresh(file, set), live(board), get()}
 // target(): the board file to tweak, or null; onChange(): the panel or view-state's tweaks (get()) changed;
-// leave(): what is typed in it is saved now, before its board goes; onOpen(): the person opens it, so what has its place goes; onClose(): they close it, before it goes.
+// onOpen(): the person opens it, so what has its place goes; onClose(): they close it, before it goes.
 import { halfTyped } from './stepin.js';
 
 const ICON = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></svg>';
@@ -105,7 +105,7 @@ export function init({ api, boards, canvas, target, onChange, onOpen, onClose })
   body.addEventListener('input', () => { edits++; }, true); // a slider moving before its debounced preview
   let again = false; // a read came while they typed: the rows are made again when they leave the field
   const typing = () => body.contains(document.activeElement) && halfTyped();
-  const leave = () => { if (typing()) document.activeElement.blur(); }; // saves it, for the board it was typed for
+  const leave = () => { if (typing()) document.activeElement.blur(); }; // saves it, for the board it was typed for: before another board, or the panel goes
   body.addEventListener('focusout', () => { if (again) load(); });
   panel.append(head, body);
   document.body.append(panel);
@@ -119,12 +119,16 @@ export function init({ api, boards, canvas, target, onChange, onOpen, onClose })
 
   // ---------- the board's Tweaks ----------
   async function preview(vals, f) { // f: the board the control was made for; another one may play by now
-    const b = boards.get(f), at = ++edits;
+    const k = keep(f), was = k.values, at = ++edits;
+    k.values = { ...was, ...vals }; // kept from now on: a board that loads again meanwhile gets it back (live)
     try {
-      const r = await boards.ask(b, 'props', { set: vals }, { pin: true, ms: 10000 });
-      keep(f).values = r.changed;
+      const r = await boards.ask(boards.get(f), 'props', { set: vals }, { pin: true, ms: 10000 });
+      k.values = r.changed;
       if (f === file && at === edits) { for (const [k, s] of Object.entries(sets)) s(r.values[k]); say(''); }
-    } catch (e) { if (f === file) { say(String(e.message || e), true); load(); } }
+    } catch (e) {
+      if (boards.get(f)?.booted) k.values = was; // it said no
+      if (f === file) { say(String(e.message || e), true); load(); }
+    }
     told();
   }
   function build(r) {
@@ -247,7 +251,6 @@ export function init({ api, boards, canvas, target, onChange, onOpen, onClose })
     /** What was saved: as this view opens, or in another view, where it counts from the next Play. */
     chosen(on) { if (unsaved) return; wants = !!on; if (!playing) apply(); }, // unsaved: the echo of an earlier choice here
     toggle() { choose(!open); },
-    leave,
     isOpen: () => open,
     // The board to tweak may have changed (a selection, a page, the view moved).
     retarget() {
