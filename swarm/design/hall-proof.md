@@ -1,0 +1,147 @@
+# Proof of "Quest Hall: one guild house, real planning"
+
+**VERIFIED for `36ef216`, except for what stands under "NOT CHECKED".**
+
+Checked on 23 December 2026 by @verifier, who built none of it. Everything below ran on a clean checkout of `36ef216` (tree `b7e0f10`) unless a line names another commit. Every script ran in a home, a Herdr and a terminal core of its own. This file changes no code.
+
+- **What holds:** the Hall looks like the three approved boards, and the engine keeps approvals, posts and work in every case tried.
+- **What nobody has checked:** the new quest with real agents. The three practice quests wait for you.
+- **What failed:** one test that is known to be unstable, and the stress test the first time it ran. Both are explained below.
+
+## NOT CHECKED
+
+| What | What is there instead |
+|---|---|
+| Real agents in a quest: the three practice quests (Council with two side quests and a replaced coordinator, a small bug, a question) | A whole quest with a stand-in for claude, and one tiny real agent that read the new skill and saw a test quest |
+| Whether a real agent really gets the planned model and effort | With the stand-in, the program that starts got both |
+| Whether real agents follow the shorter `SKILL.md` | Nothing |
+| A real quest over two repositories | The stand-in quest and the engine's tests |
+| Which home the commands of an agent get in the practice window | The practice script prints STOP if it is the wrong one |
+| Codex and Gemini as agents | Nothing: no quota here |
+| Real mouse presses in the window, the opened step list of the pill, Linux and Windows | The same buttons, pressed by tests |
+
+How to start the practice quests: `logs/proof/f-for-the-person.md` in this quest's folder. Start with the question; it is the smallest.
+
+## What you will notice first
+
+1. **A narrow chat (about 350 points):** the quest pill sticks out on both sides, and with 40 steps its count and arrow are cut off.
+2. **A narrow Quest panel (380 points) and an agent with a very long name:** the Actions button is cut off. It was so before this quest.
+3. **A crashed side quest:** its tab says "crashed" in red, but its castle on the map stays blue like a working one. The approved board has no castle for it.
+4. **Long questions waiting for you:** the newest post can be below the screen after the jump.
+5. **An older version put back:** it starts agents in a paused quest, and does not follow pause, side quests or the quota limit. A new quest says so in its posts. A quest approved before this version does not.
+6. **Pause while an agent is being started:** the agent does not start, but its brief stays on the board. Start it again and there are two briefs.
+
+## What was run
+
+The scripts are in `logs/proof/` of this quest's folder, their output in `logs/proof/out/`.
+
+| What | Command | Result |
+|---|---|---|
+| Full suite, chat included | `a-suite.mjs` | **1601 tests: 1590 passed, 1 failed, 10 skipped.** The failure is `herdr-chat/tests/host/pins.test.ts:164` ("7 !== 6"), known to be unstable before this proof. That file alone: failed 1 time, passed 5 times |
+| Many processes change one quest at once | `b-lock.mjs` | **First run failed, second run passed.** Second run: 17 quests, 1,853 calls, 77 processes killed midway; every approval, post, decision and agent there exactly once (seed 919000143) |
+| The same with the lock taken out | `b-lock.mjs 20 --no-lock` | Fails, as it must: approvals counted two and three times, posts out of order |
+| One agent started by two calls at once | `b-twice.mjs` | Pass: started once |
+| 16 important rules broken on purpose, one at a time | `c-break.mjs` | Pass: tests noticed 16 of 16 |
+| The way back, from `5bd5e2a` and from `f3a1733` | `d-wayback.mjs` | Pass, 72 checks each: an old and a new quest both open in the old version with every post, plan and approval; the new one says in words what the old version cannot show; going forward again loses nothing |
+| Install into an empty home | `d-wayback.mjs`, `f-practice.mjs --folders` | Pass |
+| Commits of both base branches are in it | `d-base.mjs` | Pass |
+| Compared with what is installed on this Mac | `d-installed.sh` | Pass: every installed file of the engine, Hall, pill, quest skill and handoff is a version that `36ef216` has in its history. `mods/swarm/office-data.js` is a leftover of the old office; no file loads it. The installed chat is built, not copied, so it is not compared |
+| A whole quest with a stand-in for claude | `f-standin.mjs` | Pass: two repositories, one approval, each agent got the planned model and effort, a new coordinator took over a side quest and heard its next step |
+| One tiny agent behind the practice wall | `f-wall.mjs` | Pass: claude starts and is signed in, only the test engine is connected, your home is unchanged. The tiny agent itself ran on `66aae86`, not on this commit |
+| Pictures in a real Herdr window | `e-hall.mjs pics` | Pass: 26 pictures, all looked at |
+| Herdr cuts the panel's script off, five times | `e-timers.mjs` | Pass: agents walk on (6.8 steps a second before, 6.7 after) and new states still show. On `f704ac2`, before the fix, everything stands still. 14 more pictures, all looked at |
+| Movement with 40 rooms | `e-hall.mjs perf` | Pass, twice, at load 4 to 6. See the table below |
+| Stop an agent that has work left | `e-force.mjs`, `e-stop.mjs` | Pass, 25 of 25: it says what would be lost and asks before it stops |
+| When a quest may be ended | `e-end.mjs` | Pass, 240 of 240 cases |
+| Crashed, stuck and finished told apart | `e750-more.mjs`, `e750-check.mjs` | Pass on 6,000 different boards |
+| Verdicts of testers | `e-verdict.mjs` | Pass on 6,000 different boards |
+| Timers and listeners after a cut | `e-cut.mjs`, `e-listen.mjs` | Pass: never two listeners |
+
+**Movement with 40 rooms**, 650 wide, beside the old version (`5bd5e2a`) in the same runs. The limits were written down before the first measurement: 95 of 100 draws under 50 ms, none over 100 ms, at most 1 in 100 cut off by Herdr.
+
+| | New, run 1 and 2 | Old, run 1 and 2 |
+|---|---|---|
+| Nobody walks: 95 of 100 draws under | 6.9 and 5.2 ms | 7.3 and 6.8 ms |
+| Agents walk: 95 of 100 draws under | 14.1 and 12.7 ms | 8.3 and 12.4 ms |
+| Agents walk: slowest draw | 15.4 and 13.0 ms | 9.9 and 28.3 ms |
+| Draws cut off | 0 of 406 | 0 of 138 |
+| CPU while agents walk | 23 and 22 % | 18 and 18 % |
+
+These numbers are how long the Hall's script takes to draw. The pictures per second on the screen were not measured.
+
+**The stress test failed the first time** (seed 447402306): "agent read-2 started and not saved once". The agent was started and saved once. What was there twice was its brief, because Pause had refused the first start after the brief was posted (`b-pausebrief.mjs` shows it alone). @coordinator decided to keep the commit and list it as a limit. The test's rule was then changed: it allows exactly one extra brief for each start that Pause refused, and nothing else. In the second run that happened twice, with two extra briefs.
+
+**The 10 skipped tests:** 7 need a real agent, 1 needs `hc` and `herdr-app` beside it, 1 needs ImageMagick, 1 needs a live quest folder.
+
+**Level: Strict**, because approvals are saved in a new way. Two Claude models challenged the engine on `5e941ec` with `c76928d` and found nothing new that blocks. After that, one more engine change came in (`6c32dbd`, 15 lines), checked by @check-side-quests. Automatic security reviews looked at single commits while the work went on, and what they found was fixed. Nobody reviewed the whole change for security in one go. Neither the lock nor the approval has a formal model; Warden can still ask for one before a pull request.
+
+## The ten points you asked for
+
+"Pictures" means the real Herdr window on this commit, in `shots/proof-36ef216/`. "Tests" means the full suite above.
+
+| # | Point | Answer | Seen in |
+|---|---|---|---|
+| 1 | One guild house, like the approved board | **Yes** | Pictures beside `guildhouse.png` at 650, 900 and 1700: roof, pillars, one carpet, no stairs, Keep and Hearth first |
+| 2 | Screens always visible, status beside the name, talk above the head | **Yes** | Pictures (screens, names); tests (talk). No picture caught a talk bubble |
+| 3 | Agents walk to each other; finished ones gather at the Hearth | **Yes, with made-up quests** | Tests, window run, pictures of the Hearth |
+| 4 | The house grows and no room changes place | **Yes** | Tests from 1 to 40 rooms, picture with 40 |
+| 5 | Researchers question each other before the plan is handed over | **The rule: yes. How well real agents do it: NOT CHECKED** | Tests: a plan is refused until each has discussed |
+| 6 | A stuck or crashed agent can be told from a working one | **Yes, except the castle** (see above) | Pictures: "stuck", "crashed" and "needs you" in words and colour, also after a restart |
+| 7 | A small job is shorter; no formal proof by itself | **The rules: yes. The minutes: NOT CHECKED** | Tests, picture of a small job without a Council |
+| 8 | A very big quest stays one quest; a new coordinator can take over | **The engine: yes. A real coordinator: NOT CHECKED** | Tests and the stand-in quest |
+| 9 | Orchestrator's room and side quests like the boards; one Council, one Hearth | **Yes** | Pictures beside `orchestratorroom.png` and `sidequests.png` at 650, 900 and 1700; tests |
+| 10 | Pause and resume lose nothing; a quest stops at its quota limit | **Yes, with stand-ins** | Stress test, tests, picture of a paused quest |
+
+## The joined version: `a81ff6c`
+
+This is a verdict of its own. It says nothing about `36ef216`, and the verdict above says nothing about this one. The joined version is `36ef216` plus "agents that work alongside you" (`ae4d486`), plus two small commits on the reminders to silent agents (`6cbcad1`, `a81ff6c`).
+
+**OPEN: no verdict yet.** Two parts have not run; the others pass.
+
+| What | Command | Result |
+|---|---|---|
+| What differs from `36ef216` | `j-diff.mjs` | Pass: git makes the same merge by itself; every changed file comes from the other quest or those two commits; no file that draws the Hall differs |
+| 16 important rules broken on purpose | `c-break.mjs` | Open |
+| The practice wall | `f-wall.mjs` | Open |
+| The way back for quests, from `5bd5e2a` and `f3a1733` | `d-wayback.mjs` | Pass, 72 checks each |
+| The way back for all six mods | `j-mods.mjs` | Pass: all six back to `5bd5e2a` and forward again; a saved pause is kept, but the older version does not follow it |
+
+**If you put the older version back, put back all six together:** swarm, quest-pill, panel, atelier, ios-sim and browser. Every installer except the one for swarm also installs the panel of its own version. One older mod is therefore enough to leave the new Atelier asking for a pause check that the older panel does not have.
+
+Not checked here: the joined version in a Herdr window, the Swift and Rust helpers (the script uses empty stand-ins), and real agents. @coordinator runs the full suite on it.
+
+## Smaller limits
+
+**Work and messages**
+- A decision answered while the quest closes is in no copy (3 in the first stress test).
+- A commit made in the instant before a forced stop is lost.
+- Reading one post marks all as read.
+- Once, when ten builders started at the same moment, git refused one start. 136 later starts in groups of 3 and 8, on two earlier commits, had no failure. The cause is not known.
+- A start that is killed after its terminal was made leaves the terminal behind.
+- Worktrees outside the quest's folder stay on disk.
+
+**Alerts**
+- A builder that never moves after "go on" gives one alert each half hour to its side coordinator, and none to the orchestrator.
+- A post to `@all` starts the silence count of every agent again.
+- When git fails for a side quest, its coordinator gets no next step.
+
+**Who may do what**
+- A command that an agent starts detached counts as the person.
+- With a damaged `members.json`, every chat is refused; the Quest panel still works. An agent without a registry entry still gets through.
+- In a quest without side quests, a Codex agent without a terminal id can stop another quest's agents.
+- Whoever writes the plan can hide a setup command in its markup.
+- Look-alike letters in message tags are not caught.
+- `"cwd": 5` written by hand into one quest blocks Approve in the others.
+
+**Small jobs:** two calls at the same moment can give one two researchers.
+
+## Mistakes in my own checks
+
+- The stand-in quest did not start the first time: the script made a link that was already there. Repaired, then run.
+- The run without the lock was reported the wrong way round. It had failed, as it must.
+- An early count of 1082 tests on `66aae86` left out the chat. The count above has it.
+- The first random boards repeated themselves. They were run again with different ones.
+
+## Left on this Mac
+
+The tiny agent left one folder, `~/.claude/projects/-private-tmp-hp-wall-p6YKVQ-code-pantry`, and cached values in `~/.claude.json`. Both are harmless and were not removed.
