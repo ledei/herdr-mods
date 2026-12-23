@@ -1210,6 +1210,8 @@ test("Back and New together in the real shell", { skip: noChrome, timeout: 24000
     await v.ev(`document.getElementById("view").focus()`);
     const there = []; for (let i = 0; i < 5; i++) there.push(await tab());
     assert.deepEqual(there, ["back go", "back cl", "back blk", "new go", "new cl"]);
+    // At a person's pace Back is folded again by now, and its cross and Block are still on the way back.
+    await tick(3100); await until(async () => { const b = await back(); return b?.rests && !b.more && !b.cross.w && !b.block.w; }, "Back is folded");
     const again = []; for (let i = 0; i < 5; i++) again.push(await tab(true));
     assert.deepEqual(again, ["new go", "back blk", "back cl", "back go", " view"]);
     assert.ok(!(await tab()).includes("go"), "and then Tab goes on, not back into the pills"); // last: a busy board takes the focus of this Tab late
