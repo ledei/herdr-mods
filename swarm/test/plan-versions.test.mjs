@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createServer } from '../bin/herdr-swarm.mjs';
 import { changedLines, readAnswer, showLines, teamState } from '../lib/plan-versions.mjs';
-import { appendPost, readMembers, readPlan, readPosts, updateMembers, updatePlan } from '../lib/store.mjs';
+import { appendPost, readMembers, readPlan, readPosts, updateMembers, updatePlan, updateRun } from '../lib/store.mjs';
 
 // ---- The pure part ----
 
@@ -265,6 +265,13 @@ function withDraft(s) {
   };
   s.plans = (args) => s.call('swarm_plan', { title: 'Q', ...args });
   s.to = (name) => s.sent.filter((x) => x.to === (name === 'coordinator' ? 't1' : s.member(name).terminal)).map((x) => x.text);
+  s.design = (html) => {
+    const canvas = path.join(s.tmp, 'canvas');
+    fs.mkdirSync(canvas, { recursive: true });
+    fs.writeFileSync(path.join(canvas, 'canvas.json'), '{}');
+    fs.writeFileSync(path.join(canvas, 'Home.dc.html'), html);
+    s.srv.design(s.id, 'add', ['--canvas', canvas, '--board', 'Home']);
+  };
   s.beside = () => fs.readdirSync(s.tmp).filter((f) => f.startsWith('my-plan.')).sort();
   return s;
 }
@@ -692,20 +699,16 @@ test('typo: nobody has to answer, the team and the person see it word for word, 
 
 test('designs: one that is added or changed is a new version, the same one saved again is not', async () => {
   const s = await proposed(['map']);
-  const canvas = path.join(s.tmp, 'canvas');
-  fs.mkdirSync(canvas);
-  fs.writeFileSync(path.join(canvas, 'canvas.json'), '{}');
-  const design = (html) => { fs.writeFileSync(path.join(canvas, 'Home.dc.html'), html); s.srv.design(s.id, 'add', ['--canvas', canvas, '--board', 'Home']); };
-  design('<p>one</p>');
+  s.design('<p>one</p>');
   assert.match(await s.failures(), /not seen every design: home/);
   s.sent.length = 0;
   assert.equal((await s.plans({ change: 'the home screen is drawn' })).version, 2);
   assert.match(s.to('map')[0], /the home screen is drawn[^]*Designs that changed: home/);
   assert.match(await s.failures(), /@map has not answered v2/);
   await s.fine(['map', 2]);
-  design('<p>one</p>');
+  s.design('<p>one</p>');
   assert.equal(await s.failures(), '');
-  design('<p>two</p>');
+  s.design('<p>two</p>');
   await assert.rejects(s.srv.approve(s.id), /a saved design changed/);
   assert.match(await s.failures(), /not seen every design: home/);
 });
@@ -754,6 +757,34 @@ test('reminder: one that did not arrive is said again, and nobody is reminded wh
   const server = all.make('t1');
   server.watchAgain();
   assert.deepEqual(await server.runWatchdogTick(), [], 'nothing to look after');
+});
+
+test('reminder: none during a pause, and it comes after it', async () => {
+  const s = await proposed(['map']);
+  await s.send(TWICE, { on: 1 });
+  updateRun(s.appHome, s.id, (r) => { r.pause = { you: { at: s.clock.at }, quota: null, sideQuests: {}, passed: [], runsFrom: 0 }; });
+  await look(s.srv, s, 6);
+  assert.deepEqual(reminders(s), []);
+  updateRun(s.appHome, s.id, (r) => { r.pause = null; });
+  await look(s.srv, s, 3);
+  assert.equal(reminders(s).length, 1);
+});
+
+test('a damaged versions.json is an error and never "nobody has to answer"', async () => {
+  const s = await proposed(['map']);
+  await s.send(TWICE, { on: 1 });
+  fs.writeFileSync(path.join(s.dir(), 'versions.json'), '{"list": [');
+  await assert.rejects(s.propose(), /versions of the plan cannot be read/);
+  await assert.rejects(s.srv.approve(s.id), /not awaiting approval/);
+  await assert.rejects(s.send(PLAN, { on: 2 }), /versions of the plan cannot be read/);
+  assert.equal(s.read(), TWICE);
+  assert.match((await s.call('swarm_read', { status: false })).versions.damaged, /cannot be read/, 'the board stays readable');
+  await look(s.srv, s, 6);
+  await s.call('swarm_kill', { name: 'map' });
+  assert.equal(s.member('map').status, 'killed', 'and an agent can be stopped');
+  const waiting = await proposed(['map']);
+  fs.writeFileSync(path.join(waiting.dir(), 'versions.json'), '{"list": [');
+  await assert.rejects(waiting.srv.approve(waiting.id), /versions of the plan cannot be read/);
 });
 
 test('a coordinator on the command line: every call works, and it sees who is silent at the next one', async () => {
@@ -822,6 +853,7 @@ for (const seed of [1, 2, 3, 4, 5, 6]) {
     const at = () => `\n${told.join('\n')}`;
     const texts = [null];
     const mine = []; // the lines of the person
+    let [drawn, shown] = ['', '']; // the design as it is, and as the team was sent it
     let lines = 0;
     const write = (text) => text.replace('# Plan\n', `# Plan\n\nLine ${++lines} of the coordinator.\n`);
     assert.equal(await s.failures(), '');
@@ -829,7 +861,7 @@ for (const seed of [1, 2, 3, 4, 5, 6]) {
     texts.push(s.read());
 
     const mark = async (f) => { try { return { ok: await f() }; } catch (e) { return { e, took: /took: "([0-9a-f]+)"/.exec(e.message)?.[1] }; } };
-    const version = (n, text) => { history.push({ did: 'version', n }); texts[n] = text; };
+    const version = (n, text) => { history.push({ did: 'version', n }); texts[n] = text; shown = drawn; };
     /** Sends the newest version with a new line; `whole` takes in what the person wrote. */
     const send = async (whole, args) => {
       const on = texts.length - 1;
@@ -842,7 +874,9 @@ for (const seed of [1, 2, 3, 4, 5, 6]) {
     };
     const events = {
       send: () => send(random() < 0.5),
-      typo: () => send(true, { typo: true }),
+      typo: () => (drawn === shown ? send(true, { typo: true }) : assert.rejects(send(true, { typo: true }), /more than a typo/)),
+      design: () => { drawn = pick(['<p>one</p>', '<p>two</p>']); s.design(drawn); },
+      'its terminal dies': () => { const name = pick(owedAfter(history).alive); if (name) s.live.delete(s.member(name).terminal); },
       'old copy': async () => {
         if (texts.length < 3) return;
         await assert.rejects(s.send(write(texts[1]), { on: 1 }), /on has to be/);
@@ -887,7 +921,7 @@ for (const seed of [1, 2, 3, 4, 5, 6]) {
       },
       propose: async () => {
         const { owes, open, alive } = owedAfter(history);
-        const same = s.read() === texts.at(-1);
+        const same = s.read() === texts.at(-1) && drawn === shown;
         const r = await s.propose();
         assert.equal(r.ok, !owes.length && !open.length && (same || !alive.length), `${r.failures ?? 'accepted'}${at()}`);
         if (r.ok && !same) version(texts.length, s.read());
@@ -923,8 +957,10 @@ for (const seed of [1, 2, 3, 4, 5, 6]) {
       // Rule 2: with nothing but its own calls and what they tell it, the coordinator gets the plan to the person.
       await tryOut(async () => {
         for (const c of versions.changes) await s.plans({ no: { post: c.post, why: 'as the plan says' } });
-        if (versions.not_answered.length) await s.call('swarm_council', { without: versions.not_answered, reason: 'silent' });
         await mark(() => s.plans({ restore: true }));
+        if (drawn !== shown) await s.plans({ change: 'the design as it is now' });
+        const { not_answered: silent } = (await s.call('swarm_read', { status: false })).versions;
+        if (silent.length) await s.call('swarm_council', { without: silent, reason: 'silent' });
         assert.equal(await s.failures(), '', `no way on${at()}`);
       });
       const kept = fs.readdirSync(s.tmp).filter((f) => f.startsWith('my-plan')).map((f) => path.join(s.tmp, f));

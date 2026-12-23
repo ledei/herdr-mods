@@ -843,7 +843,7 @@ export function createServer({
 
   /** Tells the coordinator once who has not answered the newest version of the plan; again only when that did not arrive. */
   async function remindOfSilent(swarmId, terminals) {
-    if (!teamNow(swarmId)?.owing.length || !(await resolveCoordinatorTerminal(swarmId, { terminals })).terminal) return;
+    if (!silentIn(swarmId).length || !(await resolveCoordinatorTerminal(swarmId, { terminals })).terminal) return;
     const entry = withSwarmLock(appHome, swarmId, () => {
       const { asks, owing = [] } = teamNow(swarmId) ?? {};
       const { members } = readMembers(appHome, swarmId);
@@ -864,7 +864,7 @@ export function createServer({
     const me = env.HC_TERMINAL_ID ?? chatsAbove()[0]?.terminal;
     const mine = me && chatIdentity({ terminal: me });
     for (const { swarmId } of me ? listSwarms(appHome) : []) {
-      try { if (teamNow(swarmId)?.owing.length && seatIn(swarmId, me, mine) === 'coordinator') touchWatchdog(swarmId); } catch {} // one that cannot be read stops nothing
+      try { if (silentIn(swarmId).length && seatIn(swarmId, me, mine) === 'coordinator') touchWatchdog(swarmId); } catch {} // one that cannot be read stops nothing
     }
   }
 
@@ -2065,6 +2065,8 @@ export function createServer({
     ].join('\n');
   }
 
+  /** Who has not answered, for what must go on when versions.json is damaged: proposing and approving say that it is. */
+  const silentIn = (id) => { try { return teamNow(id)?.owing ?? []; } catch { return []; } };
   const answerForm = (id, n) => `Answer with one post from your own terminal: swarm_post(swarm_id="${id}", from="<you>", text="v${n} fine, <what you checked>"), or text="v${n} change, <what is wrong, and what it should say>". It goes to @coordinator only, and is not one of your Council posts.`;
 
   /** The versions as swarm_read and the calls about them give them; null when there are none. */
@@ -2082,6 +2084,10 @@ export function createServer({
       stopped,
       ...(later.length ? { written_to_later: later } : {}), // somebody still had the old file open: read what is in there
     };
+  }
+  /** For the board, which stays readable when they are damaged. */
+  function versionsShown(id) {
+    try { const versions = standing(id); return versions ? { versions } : {}; } catch (e) { return { versions: { damaged: e.message } }; }
   }
   function nextAfter(id) {
     const { owing, open } = teamNow(id);
@@ -3135,7 +3141,7 @@ export function createServer({
       swarmId,
       latestSeq,
       posts,
-      ...(teamNow(swarmId, plan)?.newest ? { versions: standing(swarmId) } : {}),
+      ...versionsShown(swarmId),
       ...(args.status !== false ? { plan, coordinator: membersData.coordinator, members: membersStatus, stall, decisions: decisionsOf(allPosts) } : {}),
     };
   }
@@ -3546,11 +3552,11 @@ export function createServer({
       updateWorktreeRow(w.at, force ? null : 'merged');
     }
 
-    const waited = teamNow(swarmId)?.owing.length > 0;
+    const waited = silentIn(swarmId).length > 0;
     commitMembersDiff(swarmId, membersBefore, membersData);
     updatePlan(appHome, swarmId, (fresh) => { fresh.updatedAt = now(); });
     // Whoever stops the last one the coordinator waits for tells it, or it would wait for ever.
-    if (waited && targetArg !== 'all' && teamNow(swarmId)?.owing.length === 0 && !(env.HC_TERMINAL_ID && isCoordinatorProcess(swarmId))) {
+    if (waited && targetArg !== 'all' && !silentIn(swarmId).length && !(env.HC_TERMINAL_ID && isCoordinatorProcess(swarmId))) {
       await deliver(swarmId, readMembers(appHome, swarmId), appendPost(appHome, swarmId, { ts: now(), from: 'council', to: ['coordinator'], text: `@coordinator @${targetArg} was stopped, and you wait for nobody else. ${nextAfter(swarmId)}`, channel: 'system', kind: 'system' }));
     }
     if (plan.sideQuests && targetArg !== 'all') {
