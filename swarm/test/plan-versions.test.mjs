@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createServer } from '../bin/herdr-swarm.mjs';
-import { changedLines, readAnswer, showLines, teamState } from '../lib/plan-versions.mjs';
+import { changedLines, lostLines, readAnswer, showLines, teamState } from '../lib/plan-versions.mjs';
 import { appendPost, readMembers, readPlan, readPosts, updateMembers, updatePlan, updateRun } from '../lib/store.mjs';
 
 // ---- The pure part ----
@@ -17,6 +17,8 @@ test('readAnswer: the verdict stands at the start of the post, for the number it
   assert.equal(readAnswer('v3 fine.').says, false);
   assert.equal(readAnswer('v3 fine\nI read the send path').says, true, 'on the next line');
   for (const text of ['I think v3 fine', 'v3 is fine', 'v3 changes nothing here', 'v3 finest', 'fine', '', undefined, 'v3.1 fine by me']) assert.equal(readAnswer(text), null, String(text));
+  for (const text of ['v3 fine? I have not read it yet', 'v3 **fine**? not sure', 'v3 fine ? not sure', 'v3 fine-print: step 1 is wrong', 'v3 fine/change, step 1', 'v3 change-log looks good here']) assert.equal(readAnswer(text).says, false, `${text}: no clear answer`);
+  for (const text of ['v3 fine: I read it', 'v3 **fine**, I read it', 'v3 fine - I read it', 'v3 fine (I read it)', 'v3 fine. Is step 2 yours? I read it', 'v3 fine — I read it']) assert.equal(readAnswer(text).says, true, text);
   const t0 = performance.now();
   for (const odd of ['@_', '@__ ', '> ', '@a_']) readAnswer(odd.repeat(20_000));
   assert.ok(performance.now() - t0 < 500, 'quick on long odd text: any agent writes it');
@@ -36,6 +38,14 @@ test('changedLines: a very long plan stays quick and loses no line', () => {
   const lines = changedLines(`top\n${many('a')}\nend`, `top\n${many('b')}\nend`);
   assert.ok(performance.now() - t0 < 2000);
   assert.deepEqual([lines.filter((l) => l.sign === '-').length, lines.filter((l) => l.sign === '+').length], [20_000, 20_000]);
+});
+
+test('lostLines: whole lines with their indentation, and each copy counts; a line that only moved is not lost', () => {
+  const lost = (a, b) => lostLines(a, b).map((l) => `${l.at} ${l.text}`);
+  assert.deepEqual(lost('a\nb\nc', 'c\na\nb'), []);
+  assert.deepEqual(lost('one\n- after: Step 1\ntwo\n- after: Step 1\nend', 'one\n- after: Step 1\ntwo\nend'), ['4 - after: Step 1']);
+  assert.deepEqual(lost('one\n  - note', 'one\n- note'), ['2   - note']);
+  assert.deepEqual(lost('one\n\ntwo', 'one\ntwo'), [], 'an empty line is nothing to lose');
 });
 
 test('showLines: in a code block that no line of the plan can close, and it says what it leaves out', () => {
@@ -170,18 +180,43 @@ function setup() {
     for (const name of names) await s.add(name);
     return s;
   };
-  /** Two researchers who have held their Council. */
-  s.council = async (names = ['map', 'risk'], args = {}) => {
-    await s.start(names, args);
-    for (const name of names) await s.post(name, `the ${name} finding holds`, { kind: 'done' });
-    await s.call('swarm_council');
-    for (const [i, name] of names.entries()) {
-      const mate = names[(i + 1) % names.length];
-      const found = s.posts().find((p) => p.from === mate && p.text.includes('finding holds'));
+  s.report = async (...names) => { for (const name of names) await s.post(name, `the ${name} finding holds\nDisputed: none`, { kind: 'done' }); };
+  /** `names` take up a finding of the next one and sign off. */
+  s.discuss = async (names, all = names) => {
+    for (const name of names) {
+      const mate = all[(all.indexOf(name) + 1) % all.length];
+      const found = s.posts().findLast((p) => p.from === mate && p.text.startsWith(`the ${mate} finding holds`));
       await s.post(name, `#${found.seq} "the ${mate} finding holds" only for new quests, because old ones have no stage field at all.`, { to: [mate] });
     }
     for (const name of names) await s.post(name, 'Disputed: none', { kind: 'done' });
+  };
+  /** A new agent under the name of one that stopped. */
+  s.replace = async (...names) => { for (const name of names) { await s.call('swarm_kill', { name }); await s.add(name); await s.report(name); } };
+  /** Two researchers who have held their Council. */
+  s.council = async (names = ['map', 'risk'], args = {}) => {
+    await s.start(names, args);
+    await s.report(...names);
+    await s.call('swarm_council');
+    await s.discuss(names);
     return s;
+  };
+  /** What a process leaves that is killed at once after it renamed a file for which `at` is true, while `f` runs. */
+  s.killed = async (at, f) => {
+    const rename = fs.renameSync;
+    const aside = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-killed-'));
+    let done = false;
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      if (done || !at(from, to)) return;
+      done = true;
+      fs.cpSync(tmp, aside, { recursive: true });
+    };
+    try { await f(); } finally { fs.renameSync = rename; }
+    assert.ok(done, 'it came to that point');
+    for (const x of fs.readdirSync(tmp)) fs.rmSync(path.join(tmp, x), { recursive: true });
+    fs.cpSync(aside, tmp, { recursive: true });
+    fs.rmSync(aside, { recursive: true });
+    fs.rmSync(path.join(appHome, 'data', 'herdr-swarm', '.locks'), { recursive: true, force: true }); // of a dead process, so it counts for nothing
   };
   return s;
 }
@@ -347,12 +382,232 @@ test('send: a first version that only adds lines needs no second look', async ()
   assert.match(s.read(), /And read once/);
 });
 
-test('send: a first version does not take the place of the Council', async () => {
-  const s = withDraft(await setup().start(['map', 'risk']));
-  for (const name of ['map', 'risk']) await s.post(name, 'found it', { kind: 'done' });
-  await s.send(`${PLAN}\nMore.\n`);
-  await s.fine(['map', 1], ['risk', 1]);
+test('send: a version does not take the place of a Council that was not finished, whoever joined when', async () => {
+  const never = /have not discussed their findings/;
+  const text = `${PLAN}\nMore.\n`;
+  const all = async (s, names, n) => { for (const name of names) await s.post(name, `v${n} fine, I read it all`); return s.failures(); };
+
+  const before = withDraft(await setup().start(['map', 'risk']));
+  await before.report('map', 'risk');
+  await before.send(text);
+  assert.match(await all(before, ['map', 'risk'], 1), never, 'both were there before it was sent');
+
+  const after = withDraft(await setup().start([]));
+  await after.send(text);
+  for (const name of ['map', 'risk']) { await after.add(name); await after.report(name); }
+  assert.match(await all(after, ['map', 'risk'], 1), never, 'both joined after it');
+  await after.call('swarm_council');
+  await after.discuss(['map', 'risk']);
+  assert.equal(await after.failures(), '');
+
+  for (const which of [['risk'], ['map', 'risk']]) {
+    const s = withDraft(await setup().start(['map', 'risk']));
+    await s.report('map', 'risk');
+    await s.send(text);
+    await s.replace(...which);
+    assert.match(await all(s, ['map', 'risk'], 1), never, `${which} replaced after it`);
+  }
+
+  const second = await proposed(['map']);
+  await second.add('risk');
+  await second.report('risk');
+  assert.match(await all(second, ['risk'], 1), never, 'the first one was alone when its plan was accepted');
+});
+
+test('send: a round that was open when somebody was replaced is not a Council that was held', async () => {
+  for (const spoken of [[], ['map']]) {
+    const s = withDraft(await setup().start(['map', 'risk', 'ux']));
+    await s.report('map', 'risk', 'ux');
+    await s.call('swarm_council');
+    await s.discuss(spoken, ['map', 'risk', 'ux']);
+    await s.send(`${PLAN}\nMore.\n`);
+    await s.replace('risk');
+    await s.fine(['map', 1], ['risk', 1], ['ux', 1]);
+    assert.match(await s.failures(), /have not discussed their findings/);
+    assert.deepEqual((await s.call('swarm_council')).members.toSorted(), ['map', 'risk', 'ux']);
+    await s.discuss(['map', 'risk', 'ux']);
+    assert.equal(await s.failures(), '');
+  }
+});
+
+test('send: after a finished Council whoever joins only answers, as long as one of it is there', async () => {
+  const s = await proposed();
+  await s.replace('risk');
+  await s.add('ux');
+  await s.report('ux');
+  await s.fine(['risk', 1], ['ux', 1]);
+  assert.equal(await s.failures(), '');
+  await s.replace('map');
+  await s.fine(['map', 1]);
+  assert.match(await s.failures(), /have not discussed their findings/, 'nobody is left who was there');
+  // A new round of all who are there now, which one of them has not finished when another joins.
+  await s.call('swarm_council', { topic: 'one queue or two' });
+  await s.discuss(['map', 'risk'], ['map', 'risk', 'ux']);
+  await s.replace('map');
+  await s.fine(['map', 1]);
   assert.match(await s.failures(), /have not discussed their findings/);
+});
+
+test('excuse: a call that is refused excuses nobody', async () => {
+  const s = withDraft(await setup().start(['map', 'risk', 'dead']));
+  await s.send(`${PLAN}\nMore.\n`);
+  await assert.rejects(s.call('swarm_council', { without: ['dead'], reason: 'it never started' }), /@map, @risk has not reported yet/);
+  const { versions } = await s.call('swarm_read', { status: false });
+  assert.deepEqual([versions.excused, versions.not_answered], [[], ['map', 'risk', 'dead']]);
+});
+
+test('your line: a first send shows a second copy of a line, and one that was only indented', async () => {
+  for (const [yours, shown] of [
+    [PLAN.replace('- owner: core-dev\n', '- owner: core-dev\n- size: medium\n'), '- size: medium'], // it stands under Agents too
+    [PLAN.replace(LINE, `  ${LINE}`), `  ${LINE}`],
+  ]) {
+    const s = withDraft(await setup().start());
+    s.write(yours);
+    let mark;
+    await assert.rejects(s.send(`${PLAN}\nMore.\n`), (e) => { mark = /took: "([0-9a-f]+)"/.exec(e.message)?.[1]; return e.message.includes(` - ${shown}\n`); });
+    assert.equal(s.read(), yours);
+    assert.deepEqual((await s.send(`${PLAN}\nMore.\n`, { took: mark })).left_out, [shown]);
+  }
+});
+
+test('your line: a call that was killed while the plan file was being changed: the next one says where the file is', async () => {
+  const swap = (from, to) => to.includes('.kept-') && path.dirname(from) === path.dirname(to);
+  const kill = async (link) => {
+    const s = setup();
+    const real = path.join(s.tmp, 'real.md');
+    if (link) { fs.renameSync(s.planFile, real); fs.symlinkSync(real, s.planFile); }
+    await s.start();
+    withDraft(s);
+    assert.equal(await s.failures(), '');
+    const yours = `${PLAN}\nMine.\n`;
+    s.write(yours);
+    let mark;
+    await assert.rejects(s.send(TWICE, { on: 1 }), (e) => { mark = /took: "([0-9a-f]+)"/.exec(e.message)[1]; return true; });
+    await s.killed(swap, () => s.send(TWICE, { on: 1, took: mark }));
+    assert.equal(fs.existsSync(s.planFile), false);
+    s.kept = path.join(s.tmp, fs.readdirSync(s.tmp).find((f) => f.includes('.kept-')));
+    assert.equal(fs.readFileSync(s.kept, 'utf8'), yours);
+    return s;
+  };
+  for (const link of [false, true]) {
+    const s = await kill(link);
+    assert.ok((await s.failures()).includes(s.kept), 'proposing says so');
+    let mark;
+    await assert.rejects(s.send(TWICE, { on: 1 }), (e) => { mark = /took: "([0-9a-f]+)"/.exec(e.message)?.[1]; return e.message.includes(s.kept) && /\+ Mine\./.test(e.message); });
+    assert.equal(fs.existsSync(s.planFile), false, 'nothing is written before it was seen');
+    const r = await s.send(TWICE, { on: 1, took: mark });
+    assert.deepEqual([r.version, r.kept, r.left_out.includes('Mine.'), s.read()], [2, s.kept, true, TWICE]);
+    assert.match(fs.readFileSync(s.kept, 'utf8'), /Mine\./);
+  }
+  const s = await kill(false);
+  const r = await s.plans({ restore: true });
+  assert.deepEqual([r.kept, s.read()], [s.kept, PLAN]);
+  assert.match(s.posts().at(-1).text, /\+ Mine\./);
+  await s.send(TWICE, { on: 1 });
+  fs.rmSync(s.planFile);
+  assert.ok(!(await s.failures()).includes('kept-'), 'what was settled is not said again');
+});
+
+test('send: killed after the plan file was written and before the version was saved, the next call shows it and goes on', async () => {
+  const s = await proposed(['map']);
+  await s.killed((from, to) => path.basename(to) === 'v2.md', () => s.send(TWICE, { on: 1 }));
+  assert.equal(s.read(), TWICE);
+  let mark;
+  await assert.rejects(s.send(TWICE, { on: 1 }), (e) => { mark = /took: "([0-9a-f]+)"/.exec(e.message)?.[1]; return /\+ The queue is written twice\./.test(e.message); });
+  assert.equal((await s.send(TWICE, { on: 1, took: mark })).version, 2);
+  await s.fine(['map', 2]);
+  assert.equal(await s.failures(), '');
+});
+
+test('your line: after a call that was cut off, a kept file that cannot be read stops the next one', async () => {
+  const s = await proposed(['map']);
+  await s.killed((from, to) => to.includes('.kept-') && path.dirname(from) === path.dirname(to), () => s.send(TWICE, { on: 1 }));
+  const kept = path.join(s.tmp, fs.readdirSync(s.tmp).find((f) => f.includes('.kept-')));
+  fs.chmodSync(kept, 0o000);
+  for (const call of [() => s.send(TWICE, { on: 1 }), () => s.plans({ restore: true })]) await assert.rejects(call(), (e) => e.message.includes(kept) && /cannot be read/.test(e.message));
+  assert.ok((await s.failures()).includes(kept));
+  assert.equal(fs.existsSync(s.planFile), false);
+  fs.chmodSync(kept, 0o600);
+  assert.equal((await s.send(TWICE, { on: 1 })).kept, kept);
+});
+
+test('your line: a plan file that is a link to nothing is said to be one', async () => {
+  const s = setup();
+  fs.rmSync(s.planFile);
+  fs.symlinkSync(path.join(s.tmp, 'gone.md'), s.planFile);
+  await s.start();
+  await assert.rejects(withDraft(s).send(PLAN), /is a link to .*gone\.md, and there is no such file/);
+});
+
+test('your line: a refusal that cannot show every line names a file that has them all', async () => {
+  const many = Array.from({ length: 900 }, (_, i) => `Mine, line ${i} of many.`);
+  const s = await proposed(['map']);
+  s.write(`${PLAN}\n${many.join('\n')}\n`);
+  let mark;
+  const has = (message) => {
+    mark = /took: "([0-9a-f]+)"/.exec(message)?.[1];
+    const file = /All \d+ of them: (\S+\.md)/.exec(message)?.[1];
+    const all = fs.readFileSync(file, 'utf8');
+    return path.dirname(file) === path.join(s.dir(), 'versions') && many.every((l) => all.includes(`+ ${l}\n`) || all.includes(`- ${l}\n`));
+  };
+  await assert.rejects(s.send(TWICE, { on: 1 }), (e) => has(e.message));
+  assert.ok(has(await s.failures()));
+  const { left_out } = await s.send(TWICE, { on: 1, took: mark });
+  assert.equal(left_out.length, 1);
+  assert.match(left_out[0], /^901 lines: /, 'and the line that TWICE changes');
+  assert.ok(many.every((l) => fs.readFileSync(left_out[0].slice(11), 'utf8').includes(l)));
+});
+
+test('send: a very big change arrives', async () => {
+  const s = await proposed(['map']);
+  const r = await s.send(PLAN + Array.from({ length: 200_000 }, (_, i) => `\`a\` \`\`b\`\` ${i}\n`).join(''), { on: 1 });
+  assert.equal(r.version, 2);
+  assert.match(s.to('map').at(-1), /too many for one message/);
+});
+
+test('send: killed after the version was saved and before anybody was told, the same call heals it', async () => {
+  const saved = (n) => (from, to) => path.basename(to) === 'versions.json' && JSON.parse(fs.readFileSync(to, 'utf8')).list.at(-1)?.n === n;
+  const s = await proposed(['map']);
+  await s.killed(saved(2), () => s.send(TWICE, { on: 1 }));
+  s.sent.length = 0;
+  assert.equal(s.plan().council.state, 'awaiting_approval');
+  assert.equal((await s.send(TWICE, { on: 1 })).sent_again, 2, 'the very same call');
+  assert.match(s.to('map')[0], /written twice/);
+  assert.equal(s.plan().council.state, 'drafting');
+  await assert.rejects(s.send(`${TWICE}\nMore.\n`, { on: 1 }), /on has to be 2/, 'another text is still an old copy');
+
+  const first = withDraft(await setup().start());
+  first.write(TWICE);
+  await first.killed(saved(1), () => first.send(TWICE));
+  first.sent.length = 0;
+  assert.equal((await first.send(TWICE)).sent_again, 1);
+  assert.equal(first.to('map').length, 1);
+
+  const drawn = await proposed(['map']);
+  drawn.design('<p>one</p>');
+  await drawn.killed(saved(2), () => drawn.plans({ change: 'the home screen is drawn' }));
+  drawn.sent.length = 0;
+  assert.equal((await drawn.plans({ change: 'the home screen is drawn' })).sent_again, 2, 'a design too');
+  assert.match(drawn.to('map')[0], /Designs that changed: home/);
+});
+
+test('answers: what is no clear fine is refused with the form', async () => {
+  const s = await proposed(['map']);
+  await s.send(TWICE, { on: 1 });
+  for (const text of ['v2 fine? I have not read it yet', 'v2 fine-print: step 1 is wrong']) await assert.rejects(s.post('map', text), /say what you checked[^]*v2 fine, </, text);
+  assert.match(await s.failures(), /@map has not answered v2/);
+});
+
+test('your line: a kept file that was written to later is named when the plan is proposed', async () => {
+  const s = await proposed(['map']);
+  const open = fs.openSync(s.planFile, 'a');
+  const { kept } = await s.send(TWICE, { on: 1 });
+  await s.fine(['map', 2]);
+  assert.equal((await s.propose()).written_to_later, undefined);
+  fs.writeSync(open, 'Mine, late.\n');
+  fs.closeSync(open);
+  const r = await s.propose();
+  assert.deepEqual([r.ok, r.written_to_later], [true, [kept]]);
 });
 
 test('your line: when the plan file differs from the last version, sending shows each line and writes nothing', async () => {
@@ -815,14 +1070,28 @@ test('the last one the coordinator waits for is stopped by the person: the coord
 
 // ---- Any order of events ----
 
-/** Who owes an answer and which changes are open, worked out from what happened and not from the files of the quest. */
+/** Who owes an answer, which changes are open and whether a Council is missing, worked out from what happened and not from the files of the quest. */
 function owedAfter(history) {
   const owes = new Set();
   const alive = new Map(); // name -> which life of that name
   let open = [];
   let asks = 0;
   let lives = 0;
+  const posted = new Set(); // lives
+  const left = new Set(); // lives that were left out of the Council
+  let [met, held] = [[], false]; // the lives in the last round, and whether they all signed off
+  const seats = () => [...alive].filter(([name, life]) => name !== 'doubt' && !left.has(life));
+  const missing = () => seats().length > 1 && !(held && met.length > 1 && met.some((life) => [...alive.values()].includes(life)));
   for (const e of history) {
+    if (e.did === 'council') {
+      met = seats().map(([, life]) => life);
+      held = true;
+      for (const life of met) posted.add(life);
+    }
+    if (e.did === 'excuse' && e.name !== 'doubt' && missing()) {
+      left.add(alive.get(e.name));
+      if (seats().length > 1) [met, held] = [seats().map(([, life]) => life), false]; // a round without it
+    }
     if (e.did === 'join') { alive.set(e.name, ++lives); if (asks) owes.add(e.name); }
     if (e.did === 'stop') { alive.delete(e.name); owes.delete(e.name); }
     if (e.did === 'excuse') owes.delete(e.name);
@@ -834,12 +1103,13 @@ function owedAfter(history) {
     }
     if (e.did === 'answer') {
       const life = alive.get(e.name);
+      posted.add(life);
       if (e.n >= asks) owes.delete(e.name);
       if (e.verdict === 'change') open.push({ seq: e.seq, life, n: e.n });
       else open = open.filter((c) => c.life !== life || c.n > e.n);
     }
   }
-  return { owes: [...owes].sort(), open: open.map((c) => c.seq), alive: [...alive.keys()] };
+  return { owes: [...owes].sort(), open: open.map((c) => c.seq), alive: [...alive.keys()], missing: missing(), seats: seats().map(([name]) => name), quiet: seats().filter(([, life]) => !posted.has(life)).map(([name]) => name) };
 }
 
 for (const seed of [1, 2, 3, 4, 5, 6]) {
@@ -848,7 +1118,7 @@ for (const seed of [1, 2, 3, 4, 5, 6]) {
     const random = () => { state = (state + 0x6d2b79f5) | 0; let t = Math.imul(state ^ (state >>> 15), 1 | state); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32; };
     const pick = (list) => list[Math.floor(random() * list.length)];
     const s = withDraft(await setup().council(['map', 'risk'], { recipe: 'build' }));
-    const history = [{ did: 'join', name: 'map' }, { did: 'join', name: 'risk' }];
+    const history = [{ did: 'join', name: 'map' }, { did: 'join', name: 'risk' }, { did: 'council' }];
     const told = [];
     const at = () => `\n${told.join('\n')}`;
     const texts = [null];
@@ -906,12 +1176,34 @@ for (const seed of [1, 2, 3, 4, 5, 6]) {
         history.push({ did: 'stop', name });
         told.push(`  ${name}`);
       },
+      'all are replaced': async () => {
+        for (const name of owedAfter(history).alive) {
+          await s.call('swarm_kill', { name });
+          history.push({ did: 'stop', name });
+        }
+        for (const name of ['map', 'risk']) {
+          await s.add(name);
+          history.push({ did: 'join', name });
+        }
+      },
       excuse: async () => {
-        const name = pick(owedAfter(history).owes);
+        const { owes, missing, seats, quiet } = owedAfter(history);
+        const name = pick(owes);
         if (!name) return;
+        const others = quiet.filter((x) => x !== name);
+        if (name !== 'doubt' && missing && others.length && seats.length > 2) return assert.rejects(s.call('swarm_council', { without: [name], reason: 'it hangs' }), /has not reported yet/);
         await s.call('swarm_council', { without: [name], reason: 'it hangs' });
         history.push({ did: 'excuse', name });
         told.push(`  ${name}`);
+      },
+      council: async () => {
+        const { missing, seats } = owedAfter(history);
+        if (!missing) return;
+        await s.report(...seats);
+        await s.call('swarm_council');
+        await s.discuss(seats);
+        history.push({ did: 'council' });
+        told.push(`  ${seats}`);
       },
       no: async () => {
         const seq = pick(owedAfter(history).open);
@@ -920,10 +1212,10 @@ for (const seed of [1, 2, 3, 4, 5, 6]) {
         history.push({ did: 'no', seq });
       },
       propose: async () => {
-        const { owes, open, alive } = owedAfter(history);
+        const { owes, open, alive, missing } = owedAfter(history);
         const same = s.read() === texts.at(-1) && drawn === shown;
         const r = await s.propose();
-        assert.equal(r.ok, !owes.length && !open.length && (same || !alive.length), `${r.failures ?? 'accepted'}${at()}`);
+        assert.equal(r.ok, !owes.length && !open.length && !missing && (same || !alive.length), `${r.failures ?? 'accepted'}${at()}`);
         if (r.ok && !same) version(texts.length, s.read());
       },
       'later, after a restart': async () => { s.clock.at += 6 * MINUTE; s.srv = s.make('t1'); s.srv.watchAgain(); await s.srv.runWatchdogTick(); },
@@ -942,13 +1234,14 @@ for (const seed of [1, 2, 3, 4, 5, 6]) {
       }
     };
     for (let i = 0; i < 10; i++) {
-      const name = pick([...Object.keys(events), 'answer', 'answer', 'send', 'propose']);
+      const name = pick([...Object.keys(events), 'answer', 'answer', 'send', 'propose', 'stop', 'join']);
       told.push(name);
       s.clock.at += 1000;
       try { await events[name](); } catch (e) { e.message += at(); throw e; }
-      const { owes, open } = owedAfter(history);
+      const { owes, open, missing, seats } = owedAfter(history);
       const { versions } = await s.call('swarm_read', { status: false });
       assert.deepEqual([versions.not_answered.toSorted(), versions.changes.map((c) => c.post)], [owes, open], at());
+      await tryOut(async () => assert.equal(/have not discussed their findings|has not taken up|has not signed off/.test(await s.failures()), missing, `a Council is ${missing ? '' : 'not '}missing${at()}`));
       // Rule 1, at Approve: the proposal itself is checked where it is made.
       await tryOut(async () => {
         const approved = await s.srv.approve(s.id).then(() => true, () => false);
@@ -959,7 +1252,8 @@ for (const seed of [1, 2, 3, 4, 5, 6]) {
         for (const c of versions.changes) await s.plans({ no: { post: c.post, why: 'as the plan says' } });
         await mark(() => s.plans({ restore: true }));
         if (drawn !== shown) await s.plans({ change: 'the design as it is now' });
-        const { not_answered: silent } = (await s.call('swarm_read', { status: false })).versions;
+        const { not_answered } = (await s.call('swarm_read', { status: false })).versions;
+        const silent = [...new Set([...not_answered, ...(missing ? seats : [])])];
         if (silent.length) await s.call('swarm_council', { without: silent, reason: 'silent' });
         assert.equal(await s.failures(), '', `no way on${at()}`);
       });
