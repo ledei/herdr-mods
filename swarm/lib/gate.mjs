@@ -11,6 +11,8 @@ export const beforeApproval = (plan) => ['summons', 'archive', 'council'].includ
 
 /** Posts one agent may send to teammates in one Council round (or before one opens); the sign-off is always allowed. */
 export const COUNCIL_POSTS = 4;
+/** Looks for what is wrong in a finished plan: it found nothing for the Council, so it has no seat there. */
+export const isChallenger = (role) => /^challenger\b/i.test(String(role ?? '').trim());
 const QUOTE_WORDS = 3;
 const OWN_WORDS = 8;
 
@@ -79,7 +81,7 @@ export function councilRound(plan, members, posts) {
   const joined = (name) => members?.[name]?.briefSeq
     ?? posts.findLast((p) => p.channel === 'brief' && p.from === 'coordinator' && p.to?.includes(name))?.seq ?? 0;
   const inRound = (name) => Boolean(round?.members.includes(name) && joined(name) <= round.seq);
-  const live = Object.keys(members ?? {}).filter((n) => members[n]?.status !== 'killed');
+  const live = Object.keys(members ?? {}).filter((n) => members[n]?.status !== 'killed' && !isChallenger(members[n]?.role));
   const seats = live.filter((n) => !(joined(n) <= round?.without?.[n]));
   const by = (name, since) => posts.filter((p) => p.from === name && p.seq > since);
   const toTeam = (name) => by(name, round?.seq ?? 0).filter((p) => p.to?.some((t) => t !== name && round?.members.includes(t)));

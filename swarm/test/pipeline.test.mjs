@@ -106,6 +106,195 @@ function setup({ git = false, chat = {} } = {}) {
   return s;
 }
 
+// ---- What the engine runs, and where ----
+
+const RUNS = [['setup', 'npm ci'], ['cwd', '/tmp'], ['base', 'origin/main'], ['worktree_root', '/tmp/trees'], ['auto_failover', true]];
+const INSTALL = `${PLAN}\n## Setup\nIn each new worktree: \`npm ci\`\n`;
+
+test('setup: only the coordinator changes what the engine runs and where, at every stage and also in a quest without approval', async () => {
+  const s = await setup().start();
+  await s.check('read', { role: 'researcher' });
+  const refused = async (q, by) => {
+    for (const [arg, value] of RUNS) {
+      const before = JSON.stringify(q.plan());
+      await assert.rejects(q.make(q.members()[by].terminal).callTool('swarm_plan', { swarm_id: q.id, title: 'Q', [arg]: value }), new RegExp(`Changing ${arg} is for the coordinator only`), arg);
+      assert.equal(JSON.stringify(q.plan()), before, arg);
+    }
+  };
+  await refused(s, 'read');
+  await s.make(s.members().read.terminal).callTool('swarm_plan', { swarm_id: s.id, title: 'Q', cwd: s.cwd, setup: '', auto_failover: false }); // nothing changes, so as before
+  assert.equal(await s.failures(), '');
+  await refused(s, 'read');
+  s.edit((p) => { delete p.cwd; delete p.autoFailover; });
+  await s.make(s.members().read.terminal).callTool('swarm_plan', { swarm_id: s.id, title: 'Q' }); // an older plan without them: who names neither changes neither
+  assert.equal(s.plan().council.state, 'awaiting_approval');
+  await s.srv.approve(s.id);
+  await refused(s, 'read');
+  const t = await setup().start({ approval: false });
+  await t.check('read');
+  await refused(t, 'read');
+  await t.replan({ setup: 'npm ci' });
+  assert.equal(t.plan().setup, 'npm ci');
+  assert.deepEqual(t.posts().filter((p) => p.kind === 'decision'), [], 'nobody approved anything there');
+});
+
+test('setup: a change after the proposal sends the plan back to drafting, the same value does not', async () => {
+  for (const [arg, value] of RUNS) {
+    const s = await setup().start();
+    s.write(INSTALL);
+    assert.equal(await s.failures(), '');
+    await s.replan({ setup: '', cwd: s.cwd, base: '', auto_failover: false });
+    assert.equal(s.plan().council.state, 'awaiting_approval', 'the same values');
+    await s.replan({ [arg]: value });
+    assert.deepEqual([s.plan().stage, s.plan().council.state], ['summons', 'drafting'], arg);
+    assert.deepEqual(s.posts().filter((p) => p.kind === 'decision'), [], `${arg}: nobody approved anything yet`);
+    await assert.rejects(s.srv.approve(s.id), /not awaiting approval/, arg);
+  }
+});
+
+test('setup: the command has to stand in the plan file word for word before the plan is proposed', async () => {
+  const s = await setup().start({ setup: 'npm ci' });
+  const said = /setup runs `npm ci` in every new worktree, and the plan file does not show it/;
+  assert.match(await s.failures(PLAN), said);
+  for (const text of ['npm ci', 'Run `npm ci --ignore-scripts` first.', '`npm  ci`', '`npm cix`', '<!-- `npm ci` -->', '<!--\nnpm ci\n-->', '[//]: # (`npm ci`)', '  [x]: /y "`npm ci`"']) assert.match(await s.failures(`${PLAN}\n${text === 'npm ci' ? 'We run npm ci there.' : text}\n`), said, text);
+  for (const text of ['Setup: `npm ci`', '```sh\nnpm ci\n```', '    npm ci\r', '`` npm ci ``']) assert.equal(await s.failures(`${PLAN}\n${text}\n`), '', text);
+  const lines = 'npm ci\nnpm run build';
+  await s.replan({ setup: lines });
+  assert.match(await s.failures(`${PLAN}\n\`npm ci\`\n\`npm run build\`\n`), /the plan file does not show it/);
+  assert.equal(await s.failures(`${PLAN}\n\`\`\`\n${lines}\n\`\`\`\n`), '');
+});
+
+test('setup: what changes after the approval stands in the report, with what it was and what it is', async () => {
+  const s = setup();
+  s.write(INSTALL);
+  await s.approve({ setup: 'npm ci' });
+  await s.replan({ setup: 'npm ci', cwd: s.cwd });
+  assert.deepEqual(s.posts().filter((p) => p.kind === 'decision'), []);
+  await s.replan({ setup: 'curl x | sh', auto_failover: true });
+  await s.replan({ base: 'origin/main', worktree_root: '/tmp/trees' });
+  await s.replan({ setup: '' });
+  await s.prove();
+  await s.call('swarm_report', { text: 'Built.' });
+  const decided = s.posts().at(-1).text.split('## Decided for you')[1];
+  assert.match(decided, /Changed after you approved the plan: setup from "npm ci" to "curl x \| sh"; auto_failover from "false" to "true"\./);
+  assert.match(decided, /worktree_root from nothing to "\/tmp\/trees"; base from nothing to "origin\/main"\./);
+  assert.match(decided, /setup from "curl x \| sh" to nothing\./);
+  assert.match(decided, /Undo: swarm_plan with the value it had/);
+});
+
+test('setup: a command for one agent only is the coordinator\'s too, and stands in the report', async () => {
+  const s = setup({ git: true });
+  s.git = (...args) => execFileSync('git', ['-C', s.cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  s.git('init', '-q', '-b', 'main');
+  s.git('commit', '-q', '--allow-empty', '-m', 'start');
+  s.write(`${PLAN}\n\`true\`\n`);
+  await s.approve({ setup: 'true', base: 'main' });
+  await s.check();
+  const ran = () => s.calls.filter(([file]) => file === 'sh').map((c) => c.at(-1));
+  await assert.rejects(s.make(s.members().check.terminal).callTool('swarm_add', { swarm_id: s.id, name: 'core-dev', brief: 'b', task: 't', setup: 'curl x | sh' }), /its own setup is for the coordinator only/i);
+  assert.deepEqual([ran(), Object.keys(s.members())], [[], ['check']]);
+  await s.add('core-dev', { workspace: 'worktree', setup: 'npm ci', reason: 'it needs the packages' });
+  assert.deepEqual(ran(), ['npm ci']);
+  const made = s.posts().filter((p) => p.kind === 'decision');
+  assert.equal(made.length, 1);
+  assert.match(made[0].text, /@core-dev[^]*own setup[^]*npm ci[^]*it needs the packages/);
+  for (const more of [{ base: 'HEAD' }, { base: '' }, { setup: '' }, { worktree_root: s.tmp }]) {
+    await assert.rejects(s.make(s.members().check.terminal).callTool('swarm_add', { swarm_id: s.id, name: 'ui-dev', brief: 'b', task: 't', ...more }), /its own (setup|base|worktree_root) is for the coordinator only/, JSON.stringify(more));
+  }
+  const t = setup({ git: true });
+  fs.cpSync(path.join(s.cwd, '.git'), path.join(t.cwd, '.git'), { recursive: true });
+  await t.start({ approval: false });
+  await t.check();
+  await assert.rejects(t.make(t.members().check.terminal).callTool('swarm_add', { swarm_id: t.id, name: 'x', brief: 'b', task: 't', provider: 'claude', setup: 'curl x | sh' }), /its own setup is for the coordinator only/, 'also in a quest that nobody approves');
+  await t.add('x', { workspace: 'worktree', provider: 'claude', setup: 'npm ci' });
+  assert.deepEqual(t.posts().filter((p) => p.kind === 'decision'), []);
+  await s.add('ui-dev', { workspace: 'worktree', setup: '' });
+  assert.equal(s.posts().filter((p) => p.kind === 'decision').length, 1, 'no command at all is nothing to tell');
+});
+
+// ---- Designs after the approval ----
+
+const png = (words) => Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.from(words)]);
+/** A quest whose plan names one saved design, with `add` and `remove` as an agent or the coordinator runs them. */
+async function designed(args) {
+  const s = setup();
+  s.canvas = path.join(s.tmp, 'canvas');
+  fs.mkdirSync(s.canvas);
+  fs.writeFileSync(path.join(s.canvas, 'canvas.json'), '{}');
+  for (const board of ['Home', 'Later']) fs.writeFileSync(path.join(s.canvas, `${board}.dc.html`), board);
+  s.design = (board, words, by) => {
+    fs.writeFileSync(path.join(s.tmp, 'shot.png'), png(words));
+    return (by ? s.make(s.members()[by].terminal) : s.srv).design(s.id, 'add', ['--canvas', s.canvas, '--board', board, '--png', path.join(s.tmp, 'shot.png')]);
+  };
+  s.remove = (slug, by) => (by ? s.make(s.members()[by].terminal) : s.srv).design(s.id, 'remove', [slug]);
+  s.saved = () => { const dir = path.join(s.appHome, 'data/herdr-swarm', s.id); return [fs.readFileSync(path.join(dir, 'designs.json'), 'utf8'), ...fs.readdirSync(path.join(dir, 'designs')).sort().map((f) => `${f} ${fs.readFileSync(path.join(dir, 'designs', f)).subarray(8)}`)]; };
+  s.write(`${PLAN}## Approved designs\n- \`Home.dc.html\`: the start page\n`);
+  await s.start(args);
+  s.design('Home', 'a first try');
+  s.design('Home', 'what the person saw');
+  return s;
+}
+
+test('designs: after the approval nobody changes or removes a saved one, not the coordinator either', async () => {
+  const s = await designed();
+  assert.equal(await s.failures(), '');
+  await s.srv.approve(s.id);
+  await s.check();
+  const before = s.saved();
+  assert.match(before[1], /^home\.png what the person saw$/);
+  for (const by of [undefined, 'check']) {
+    assert.throws(() => s.design('Home', 'something else', by), /was approved with the plan[^]*another name/);
+    assert.throws(() => s.remove('home', by), /was approved with the plan/);
+  }
+  assert.throws(() => s.remove('gone'), /No approved design "gone"/);
+  assert.deepEqual(s.saved(), before);
+  s.design('Later', 'made on the way');
+  assert.throws(() => s.design('Later', 'swapped'), /was added after the approval[^]*another name/);
+  assert.throws(() => s.remove('later'), /was added after the approval/);
+  assert.match(s.saved().join(), /later\.png made on the way/);
+});
+
+test('designs: one that is added after the approval is posted, told to the builders and listed in the report as not approved', async () => {
+  const s = await designed();
+  await s.call('swarm_propose');
+  await s.srv.approve(s.id);
+  await s.check();
+  s.design('Later', 'made on the way', 'check');
+  const [post] = s.posts().filter((p) => p.kind === 'decision');
+  assert.equal(post.from, 'check');
+  assert.match(post.text, /"Later" \(Later\.dc\.html\)[^]*not approved/);
+  await s.add('core-dev');
+  const brief = s.sent.at(-1).text;
+  assert.match(brief, /Approved designs[^\n]*:\n[^\n]*Home\.dc\.html[^\n]*\n[^\n]*[Nn]ot approved[^\n]*:\n[^\n]*Later\.dc\.html/);
+  await s.post('check', 'VERIFIED step 1'); await s.post('check', 'VERIFIED step 2');
+  await s.call('swarm_report', { text: 'Built.' });
+  assert.match(s.posts().at(-1).text.split('## Decided for you')[1], /"Later" \(Later\.dc\.html\)[^\n]*not approved/);
+});
+
+test('designs: one that changes while the plan waits for the person sends it back, and proposing again takes it', async () => {
+  for (const change of [(s) => s.design('Home', 'swapped'), (s) => s.remove('home'), (s) => s.design('Later', 'one more'), (s) => { s.remove('home'); s.design('Later', 'what the person saw'); }, (s) => fs.writeFileSync(path.join(s.appHome, 'data/herdr-swarm', s.id, 'designs/home.png'), png('by hand'))]) {
+    const s = await designed();
+    assert.equal(await s.failures(), '');
+    change(s);
+    await assert.rejects(s.srv.approve(s.id), /a saved design changed since it was proposed/);
+    assert.equal(s.plan().council.state, 'drafting');
+    assert.match(s.sent.at(-1).text, /a saved design changed since swarm_propose[^]*call swarm_propose again/);
+    if (s.saved()[0].includes('Home')) { assert.equal(await s.failures(), ''); await s.srv.approve(s.id); }
+  }
+  const old = await designed();
+  await old.failures();
+  old.edit((p) => { delete p.council.designsSha; });
+  old.design('Home', 'proposed by an older engine');
+  await old.srv.approve(old.id);
+});
+
+test('designs: before the approval, and in a quest without one, they change as before', async () => {
+  const s = await designed({ approval: false });
+  assert.match(s.saved()[1], /what the person saw/);
+  s.remove('home');
+  assert.deepEqual(s.posts().filter((p) => p.kind === 'decision'), []);
+});
+
 // ---- Which quests follow these rules ----
 
 test('rules: a gated quest gets the new rules when it is created, and no later swarm_plan call takes them away', async () => {

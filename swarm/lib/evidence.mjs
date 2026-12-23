@@ -22,7 +22,7 @@ export const CHECK_NAMES = Object.values(CHECKS).flatMap((c) => Object.keys(c));
 export const SKIP_NAMES = [...CHECK_NAMES, 'eval'];
 
 const rank = (level) => LEVELS.indexOf(level);
-const list = (x) => (Array.isArray(x) ? x : []);
+export const list = (x) => (Array.isArray(x) ? x : []);
 const isText = (x) => typeof x === 'string' && x.trim() !== '';
 const isNone = (value) => /^none\.?$/i.test(value);
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
@@ -31,13 +31,13 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 const plain = (text) => text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
 
 /** Agents' text on one line of ours: no line breaks, backticks, hidden characters or secrets, and at most `max` long. */
-function flat(text, max = 200) {
+export function flat(text, max = 200) {
   const line = redactSecrets(String(text ?? '').slice(0, max * 4)).replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').replaceAll('`', "'").trim();
   return line.length > max ? `${line.slice(0, max)}…` : line;
 }
 
 /** `text` without spaces and Markdown marks at its ends. By hand, since a pattern for the end is slow on a long run of them. */
-function bare(text) {
+export function bare(text) {
   const mark = (c) => c === '*' || c === '_' || c === '`' || c.trim() === '';
   let from = 0;
   let to = text.length;
@@ -46,8 +46,8 @@ function bare(text) {
   return text.slice(from, to);
 }
 
-/** What a tester adds to a VERIFIED, and a builder to the post that ends a step, in the words agents read. */
-export const PROOF_RULE = `A VERIFIED also needs proofs: [{ what, command, output (or log: a file in the quest's logs folder), exit, commit }] of what you ran yourself on that commit, and touches: what the change really touches, any of ${AREAS.map((a) => `"${a}"`).join(', ')}, or "none". Without them it is refused. A command that printed nothing: output "". A look at a window or a picture: command says in words what you opened and did, output what you saw, and log is the picture's file. These runs count as the tests nearby, and in a result for the "whole quest" as the final run; a proof for another check of the level names it in check (${Object.values(CHECKS).flatMap((c) => Object.keys(c)).filter((c) => !['nearby', 'final', 'model'].includes(c)).join(', ')})`;
+/** What a tester adds to a VERIFIED, and a builder to the post that ends a step, in the words agents read. With a `recipe` only challengers give the check "challenge". */
+export const proofRule = (recipe = null) => `A VERIFIED also needs proofs: [{ what, command, output (or log: a file in the quest's logs folder), exit, commit }] of what you ran yourself on that commit, and touches: what the change really touches, any of ${AREAS.map((a) => `"${a}"`).join(', ')}, or "none". Without them it is refused. A command that printed nothing: output "". A look at a window or a picture: command says in words what you opened and did, output what you saw, and log is the picture's file. These runs count as the tests nearby, and in a result for the "whole quest" as the final run; a proof for another check of the level names it in check (${Object.values(CHECKS).flatMap((c) => Object.keys(c)).filter((c) => !['nearby', 'final', 'model', ...(recipe ? ['challenge'] : [])].includes(c)).join(', ')})`;
 export const BUILDER_PROOF = 'put proofs: [{ what, command, output (or log: a file in the quest\'s logs folder), exit, commit }] in your last swarm_post: first the new test failing before your change, with red: true, then the run that passes. They do not verify your step: a tester runs them again';
 
 // ---- The plan's "## Proof" and "## Eval" sections ----
@@ -416,9 +416,12 @@ function notIndependent(by, { builders }) {
   return builders.has(nameOf(by)) ? `@${nameOf(by).slice(0, 60)} built this: someone else has to check it` : null;
 }
 
+/** A run or a yes in a post that says it is no pass counts for nothing, however well it reads (gatherEvidence sets `says`). */
+const noPass = (x) => (x.says && x.says !== 'VERIFIED' ? [`its post says ${flat(x.says, 60)}`] : []);
+
 function lacksOf(proof, facts) {
   const p = proof ?? {};
-  const lacks = [];
+  const lacks = noPass(p);
   if (!isText(p.command)) lacks.push('no command: give the exact command that was run or, for a look at a window or a picture, say in words what you opened and did');
   if (!isText(p.output)) {
     if (isText(p.log) && !Number.isInteger(p.logBytes)) lacks.push(`the log file ${flat(p.log, 120)} was not found in the quest's logs folder, so there is no output`);
@@ -517,13 +520,14 @@ export function readSkipped(skipped) {
   });
 }
 
-/** What counts from all posts: { touches, gated, checks, answers }. The passing run of a whole-quest result is the final check. `homes` maps "<commit> <repository>" as saved to where it is now: [{ commit, repo }], with the full hash. */
+/** What counts from all posts: { touches, gated, checks, answers }. `evidence.result` is what the post says of itself where it is no saved test result (resultSaid). The passing run of a whole-quest result is the final check. `homes` maps "<commit> <repository>" as saved to where it is now: [{ commit, repo }], with the full hash. */
 export function gatherEvidence(posts, homes = new Map()) {
   const having = posts.filter((p) => p.evidence);
   const placed = (x) => spots(x).flatMap((s) => (homes.get(`${s.commit} ${s.repo}`) ?? [s]).map(({ commit, repo }) => ({ ...s, commit, repo })));
   const all = (key) => having.flatMap((p) => list(p.evidence[key]));
+  const says = (p) => ({ says: p.verdict?.result ?? p.evidence.result });
   const checks = having.flatMap((p) => {
-    const runs = p.evidence.proofs.filter((x) => !x.red).flatMap((x) => placed({ ...x, post: p.seq }));
+    const runs = p.evidence.proofs.filter((x) => !x.red).flatMap((x) => placed({ ...x, post: p.seq, ...says(p) }));
     if (p.verdict?.step !== 'whole') return runs;
     // A pass is the final run also when the tester named other checks for all of it; another result only when the run failed.
     const passed = p.verdict.result === 'VERIFIED';
@@ -533,7 +537,7 @@ export function gatherEvidence(posts, homes = new Map()) {
   }).filter((x) => x.check);
   // Each judge's last word on a point in a repository; the newest one counts, unless another judge still says otherwise about that very commit.
   const last = new Map();
-  for (const a of all('answers').flatMap(placed)) {
+  for (const a of having.flatMap((p) => list(p.evidence.answers).map((x) => ({ ...x, ...says(p) }))).flatMap(placed)) {
     // Without a repository a "no" may be about any of them, so it takes back what that judge said of each, until they answer again.
     for (const [key, b] of last) if (b.n === a.n && b.by === a.by && (b.repo === a.repo || !b.repo || (!a.repo && !isYes(a)))) last.delete(key);
     last.set(JSON.stringify([a.n, a.by, a.repo]), a);
@@ -578,6 +582,7 @@ function judge(points, answers, facts, repos = []) {
       !isText(a.seen) && 'it does not say what the judge did and saw',
       staleness(a, facts),
       notIndependent(a.by, facts),
+      ...(said === 'yes' ? noPass(a) : []),
     ].filter(Boolean);
     if (lacks.length) missing.push(`point ${n} does not count${where}: ${lacks.join('; ')}`);
     else if (said === 'yes') passed.push({ n, text, seen: a.seen, commit: a.commit });
@@ -641,13 +646,15 @@ function checksFor({ level, formal }, nothing) {
  * - `steps` are { id, title, result, proofs, builders, changed, idle }; a proof may carry `post`, its number on the board.
  * - `proofs` are those of the whole quest, each with the `check` it is for; `skipped` says { check, why }.
  * - `testers` are those who tested a step: above Quick the judge should be someone else.
+ * - `also` are checks this quest asks for besides those of its level, as { check, name }.
  * - `nothing` says that nothing was to be built and nothing changed.
+ * - `severalModels` says whether the challenges that count, each with the model it ran `on`, are by several: { ok, text }.
  * `unexplained` are the checks of this level, and the judge's points, that have no proof that counts and no reason: the
  * report waits for those. `count` is the line the report opens with, how much passed; empty when all did. `needs` are the
  * lines the person reads first: what failed, what the judge did not say yes to and what was left out. `text` does not
- * repeat them. `left` are those left out with a reason, { name, why }.
+ * repeat them. `left` are those left out with a reason, { name, why }. `challengers` are who gave the challenges that count.
  */
-export function evidenceReport({ level = proofLevel(), rise = null, sources = null, steps = [], points = [], answers = [], proofs = [], skipped = [], testers = [], repos = [], builders, head, changed, git, nothing = false } = {}) {
+export function evidenceReport({ level = proofLevel(), rise = null, sources = null, steps = [], points = [], answers = [], proofs = [], skipped = [], also = [], testers = [], repos = [], builders, head, changed, git, nothing = false, severalModels } = {}) {
   const facts = factsOf({ builders, head, changed, git });
   // The coordinator may run commands again, but it led the work, so it neither reviews nor judges it.
   const fresh = factsOf({ builders: [...list(builders), 'coordinator'], head, changed, git });
@@ -656,6 +663,7 @@ export function evidenceReport({ level = proofLevel(), rise = null, sources = nu
   const broken = perCommit();
   const notProven = [];
   const unexplained = [];
+  let challengers = [];
   const [left, skips] = [[], []];
 
   const verdicts = list(steps).map((step) => ({ step, ...stepVerdict({ head, changed, git, ...step }) }));
@@ -668,7 +676,9 @@ export function evidenceReport({ level = proofLevel(), rise = null, sources = nu
   const finished = verdicts.filter(({ step }) => step.result !== 'stopped');
   const nearby = finished.length > 0 && finished.every((v) => v.verified);
 
-  const checks = checksFor(level, nothing);
+  const own = checksFor(level, nothing);
+  const extra = also.filter((c) => !own.some((o) => o.check === c.check));
+  const checks = [...own, ...extra];
   let passes = 0;
   for (const { check, name, rule } of checks) {
     const given = list(proofs).filter((p) => p?.check === check && !p.red && (!rule || sameRule(p.rule, rule)));
@@ -678,15 +688,19 @@ export function evidenceReport({ level = proofLevel(), rise = null, sources = nu
     const failing = given.filter((p) => Number.isInteger(p.exit) && p.exit !== 0 && !staleness(p, facts));
     // The final run is of everything, so of each repository the work is in.
     const open = check === 'final' && good.length ? repos.filter((repo) => !good.some((p) => p.repo === repo)) : [];
-    const done = (good.length > 0 && !open.length) || (check === 'nearby' && nearby);
-    for (const p of good) works.add((on) => proofLine(`${name[0].toUpperCase()}${name.slice(1)}${p.what ? `, ${flat(p.what)}` : ''}`, p, on), p.commit);
+    // One model that looked twice is no second opinion, so a challenge is done only when several did.
+    if (check === 'challenge') challengers = good.map((p) => ({ name: p.by, ...p.on }));
+    const several = challengers.length && check === 'challenge' ? severalModels(challengers) : { ok: true };
+    const done = (good.length > 0 && !open.length && several.ok) || (check === 'nearby' && nearby);
+    const label = (p) => (check === 'challenge' ? `A challenge by ${p.on ? `${p.on.provider} ${p.on.model}` : 'an unknown model'}` : `${name[0].toUpperCase()}${name.slice(1)}`);
+    for (const p of good) works.add((on) => proofLine(`${label(p)}${p.what ? `, ${flat(p.what)}` : ''}`, p, on), p.commit);
     if (done && !good.length) works.add(() => '- The tests nearby: a tester ran them for each step, see above');
     if (done && !failing.length) passes++;
     const why = whyLeft(check);
     for (const p of failing) broken.add((on) => `- Failed: ${name}. \`${flat(p.command)}\` ended with exit code ${p.exit} on ${on}${isText(p.output) ? `: "${resultLine(p.output)}"` : ''}${why ? `. Why it is left: ${why}` : ''}`, p.commit);
     if (done) continue;
     const old = open.length ? lacks.filter((l, i) => l.length && open.includes(given[i].repo)).at(-1) : null;
-    const lack = open.length ? `Nothing counts for ${open.map((r) => flat(r)).join(', ')}${old ? `: ${old.join('; ')}` : ', where nobody ran it'}` : given.length ? `Its proof does not count: ${lacks.at(-1).join('; ')}` : '';
+    const lack = !several.ok ? several.text.replace(/\.$/, '') : open.length ? `Nothing counts for ${open.map((r) => flat(r)).join(', ')}${old ? `: ${old.join('; ')}` : ', where nobody ran it'}` : given.length ? `Its proof does not count: ${lacks.at(-1).join('; ')}` : '';
     if (why) left.push({ name: `${name}${failing.length ? ' (it failed)' : ''}`, why });
     else unexplained.push(`- ${name} (${check}). ${lack || 'Nobody ran it'}`);
     if (failing.length) continue;
@@ -706,7 +720,7 @@ export function evidenceReport({ level = proofLevel(), rise = null, sources = nu
 
   if (facts.noGit) notProven.push('- No commit: no repository was found for these files, so nothing shows that the files are still the ones that were tested');
 
-  const count = passes < checks.length ? [`- ${passes} of the ${plural(checks.length, 'check')} that ${level.level} asks for passed. "How it was proven" below has the details.`] : [];
+  const count = passes < checks.length ? [`- ${passes} of the ${plural(checks.length, 'check')} that ${level.level} ${extra.length ? 'and the plan\'s recipe ask' : 'asks'} for passed. "How it was proven" below has the details.`] : [];
   // Each of these is said once, at the top of the report.
   const told = [...broken.lines(), ...judged, ...skips];
   const proven = works.lines();
@@ -722,7 +736,7 @@ export function evidenceReport({ level = proofLevel(), rise = null, sources = nu
     block('Works, with its proof:', proven),
     block('Not proven:', [...notProven, ...above]),
   ].join('\n\n');
-  return { level: level.level, proven, notProven: [...notProven, ...told], unexplained, count, needs: told, left, text };
+  return { level: level.level, proven, notProven: [...notProven, ...told], unexplained, count, needs: told, left, challengers, text };
 }
 
 /** Where the level comes from, and what it had to take on trust. */

@@ -22,11 +22,11 @@ export function withExistingSnapshots(list, names) {
 export function pickerModel({ planName = "plan.md", planUpdated = "", designs = [], dir = "", selected = null, now = new Date() }) {
   const list = [...designs]
     .sort((a, b) => String(a.approvedAt).localeCompare(String(b.approvedAt)))
-    .map((d) => ({ ...d, day: dayLabel(d.approvedAt, now), thumb: d.snapshot ? `${dir}/${d.snapshot}` : null }));
-  const n = list.length;
+    .map((d) => ({ ...d, day: d.late ? "not approved" : dayLabel(d.approvedAt, now), thumb: d.snapshot ? `${dir}/${d.snapshot}` : null }));
+  const n = list.filter((d) => !d.late).length; // a late one came after the approval
   const hit = selected && list.find((d) => d.slug === selected);
   const current = hit
-    ? { kind: "design", name: hit.title, design: hit, preview: hit.thumb, badge: `Approved ${hit.day}` }
+    ? { kind: "design", name: hit.title, design: hit, preview: hit.thumb, badge: hit.late ? "Not approved" : `Approved ${hit.day}` }
     : { kind: "plan", name: planName };
   return {
     planName,

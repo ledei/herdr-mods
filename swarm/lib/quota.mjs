@@ -2,10 +2,10 @@
 // guessed: a provider without a fresh, readable report is "not shown", and that never stops an agent.
 import fs from 'node:fs';
 import path from 'node:path';
+import { makerOf } from './recipes.mjs';
 
 const KEYS = { claude: 'claude', codex: 'codex', agy: 'antigravity' };
 const FRESH_MS = 60 * 60 * 1000; // the panel asks about every 5 minutes; older than an hour means nobody asks any more
-const OTHER_MAKERS = /claude|opus|sonnet|haiku|gpt|openai/i;
 
 export function readUsage(appHome) {
   try { return JSON.parse(fs.readFileSync(path.join(appHome, 'shared.json'), 'utf8'))['usage-limits.state'] ?? null; } catch { return null; }
@@ -34,7 +34,7 @@ export function quotaOf(usage, provider, now) {
 function counts(window, provider, model) {
   const own = /^\w+_scoped:(.+)$/.exec(window.id)?.[1];
   if (own) return String(model ?? '').toLowerCase().includes(own.toLowerCase());
-  if (provider === 'agy' && /^(3p|gemini)-/.test(window.id)) return window.id.startsWith('3p-') === OTHER_MAKERS.test(model ?? '');
+  if (provider === 'agy' && /^(3p|gemini)-/.test(window.id)) return window.id.startsWith('3p-') === (makerOf({ provider, model }) !== 'Gemini');
   return true;
 }
 

@@ -34,24 +34,25 @@ const day = (ts) => (Number.isFinite(ts) ? new Date(ts).toISOString().slice(0, 1
 /**
  * { "<file>": "<text>" } to keep. `approvedText` is the plan as the person approved it, null for a quest older than that,
  * and `changed` says that `planText`, the plan file at close, is another one. `additions` are what they said yes to later, each
- * { question, post, at, asked, parts }. null when the plan was never approved or there
- * is nothing to learn from. The same quest always gives the same text.
+ * { question, post, at, asked, parts }. null when nothing was approved or answered, or
+ * there is nothing to learn from. The same quest always gives the same text.
  */
 export function recordOf({ plan, posts, planText = null, approvedText = null, changed = false, additions = [], lists = null }) {
-  if (beforeApproval(plan)) return null;
   const reports = posts.filter((p) => p.kind === 'report');
+  if (beforeApproval(plan) && !reports.some((p) => p.answer)) return null;
   const delivered = posts.filter((p) => p.kind === 'delivered');
   const decided = posts.filter((p) => (p.kind === 'decision' && p.decision) || p.kind === 'switched');
   const tested = posts.filter((p) => p.verdict || p.evidence?.proofs?.length || parseVerdict(p.text));
   const approved = (planText ?? approvedText) && posts.some((p) => p.kind === 'approved'); // a quest without a plan of its own has a file with only its title
   if (!approved && !lists && !reports.length && !delivered.length && !decided.length && !tested.length) return null;
+  const late = posts.filter((p) => p.findings && p.seq > (reports.at(-1)?.seq ?? 0));
   const answers = new Map(decisionsOf(posts).answered.map((d) => [d.seq, posts.find((p) => p.seq === d.person_post)]));
   const proof = (p) => [
     `- ${p.red ? 'Before the change: ' : ''}${p.check ? `${p.check}: ` : ''}${p.what ? `${p.what}: ` : ''}\`${p.command ?? 'no command'}\` ended with ${p.exit ?? 'no exit code'}${p.commit ? ` on ${p.commit}` : ''}`,
     ...(p.output ? [`  ${p.output.replace(/\n/g, '\n  ')}`] : []),
   ].join('\n');
   const files = {
-    'report.md': [`# ${plan.title}`, `Quest ${plan.id}, started ${day(plan.createdAt)}, in ${plan.cwd ?? 'no folder'}.${plan.goalLine ? `\n${plan.goalLine}` : ''}`, reports.at(-1)?.text ?? 'There was no report.', ...(delivered.length ? ['# Delivered on the way', ...delivered.map((p) => p.text)] : [])],
+    'report.md': [`# ${plan.title}`, `Quest ${plan.id}, started ${day(plan.createdAt)}, in ${plan.cwd ?? 'no folder'}.${plan.goalLine ? `\n${plan.goalLine}` : ''}`, reports.at(-1)?.text ?? 'There was no report.', ...(delivered.length ? ['# Delivered on the way', ...delivered.map((p) => p.text)] : []), ...(late.length ? [`# Found ${reports.length ? 'after the report' : 'on the way'}`, ...late.map((p) => `#${p.seq} by @${p.from}\n${p.text}`)] : [])],
     ...(changed || additions.length ? { ...(approvedText ? { 'plan-approved.md': [approvedText] } : {}), ...(additions.length ? { 'plan-additions.md': ['# Added after the approval', ...additions.map(addition)] } : {}), ...(planText ? { 'plan-at-close.md': [planText] } : {}) } : planText ?? approvedText ? { 'plan.md': [planText ?? approvedText] } : {}),
     ...(decided.length ? { 'decisions.md': ['# Decisions', ...decided.map((p) => { const said = answers.get(p.seq); return `#${p.seq} by @${p.from}\n${p.text}${said ? `\nYou wrote in #${said.seq}: "${said.text}"` : ''}`; })] } : {}),
     ...(tested.length ? { 'tests.md': ['# Test results', ...tested.map((p) => [`#${p.seq} @${p.from}`, p.text, ...(p.evidence?.proofs ?? []).map(proof)].join('\n'))] } : {}),

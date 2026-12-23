@@ -401,6 +401,8 @@ export function appendPost(appHome, swarmId, entryInput) {
       ...(entryInput.decision ? { decision: entryInput.decision } : {}),
       ...(entryInput.verdict ? { verdict: entryInput.verdict } : {}),
       ...(entryInput.evidence ? { evidence: entryInput.evidence } : {}),
+      ...(entryInput.answer ? { answer: true } : {}),
+      ...(entryInput.findings ? { findings: entryInput.findings } : {}),
     };
     // A writer that died or ran out of disk mid-line left no newline: start on a new line, or both posts are unreadable.
     fs.appendFileSync(p.board, `${endsMidLine(p.board) ? '\n' : ''}${JSON.stringify(entry)}\n`, { mode: 0o600 });
@@ -710,6 +712,7 @@ export function buildWorkerBrief({
   questDir = '',
   verdictRule = '',
   proofRule = '',
+  findingsRule = '',
   lead = null,
 }) {
   const ownershipRule =
@@ -721,8 +724,7 @@ export function buildWorkerBrief({
           ? `split: edit ONLY files matching this allowlist (${(allow || []).join(', ') || 'as specified in brief'}) under ${cwd}. Never touch files outside your ownership.`
           : `inherit: work inside ${cwd} and touch only files explicitly owned by ${name} in your assignment.`;
 
-  return [
-    `<swarm id="${swarmId}" member="${name}" role="${role}" workspace="${workspace}" coordinator="${coordinatorTerminal || 'none'}">`,
+  return envelope({ id: swarmId, member: name, role, workspace, coordinator: coordinatorTerminal || 'none' }, [
     `Assignment for @${name}:`,
     brief,
     '',
@@ -736,12 +738,30 @@ export function buildWorkerBrief({
     ...(lead ? [`   - Your coordinator is @${lead}: report to and ask @${lead}, not @coordinator.`] : []),
     ...(verdictRule ? [`   - Your test result: ${verdictRule}.`] : []),
     ...(proofRule ? [`   - Your proof: ${proofRule}.`] : []),
+    ...(findingsRule ? [`   - Your findings: ${findingsRule}.`] : []),
     '   - @mentions wake targets automatically via hc send (0 tokens while idle); do not sleep/poll in a loop.',
     '4. Never stop or restart shared servers, databases, or simulators you did not start.',
     '5. Side panel: to act on the page the person is looking at, run `herdr-panel take browser|simulator --why "<what you check>"` first (a banner names you; they can take it back); otherwise use your own tab (`herdr-panel open browser --new`). Reviewers and verifiers never use Atelier: read the approved designs in the Plan tab.',
     ...designsBriefLines(designs, questDir),
-    '</swarm>',
-  ].join('\n');
+  ].join('\n'));
+}
+
+const HIDDEN = '\\p{C}\\p{Default_Ignorable_Code_Point}';
+const plain = (text) => String(text ?? '').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+// Spaces and characters that do not show may stand before the name, and the latter also in it: whoever reads it sees the tag all the same.
+const SWARM_TAG = new RegExp(`<(?:[\\s${HIDDEN}]*/)?[\\s${HIDDEN}]*${[...'swarm'].join(`[${HIDDEN}]*`)}\\b(?:[^<>]{0,300}>)?`, 'giu');
+/** Text for a message to an agent: a swarm tag in it is only text, so nobody writes in another one's name. The board keeps it as it was written. */
+const noTags = (text) => String(text ?? '').replace(SWARM_TAG, plain);
+/** The one place where a message to an agent is put together, so nothing in it needs care before: `attributes` without a value are left out. */
+const envelope = (attributes, text) => `<swarm ${Object.entries(attributes).filter(([, value]) => value).map(([key, value]) => `${key}="${plain(value).replace(/\s+/g, ' ')}"`).join(' ')}>\n${noTags(text)}\n</swarm>`;
+
+/** What an agent is sent: `text` in an envelope that says which quest, post and sender it is from. */
+export const swarmEnvelope = ({ id, seq, from, kind }, text) => envelope({ id, seq: `#${seq}`, from: `@${from}`, kind }, text);
+
+/** The name of a model, or an error: it is typed to an agent as "/model <name>", so a line break in it would be a message of its own. */
+export function oneModel(model) {
+  if (/[\p{Cc}\u2028\u2029<>]/u.test(String(model ?? ''))) throw new Error('model has to be the name of a model, on one line and without < or >');
+  return model;
 }
 
 /** True for a post that asks something of its readers: a message, brief or blocked post with a question or request. */
