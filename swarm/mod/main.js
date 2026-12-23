@@ -262,7 +262,7 @@ export default class SwarmStudio extends View {
   /** Scrolls the feed to its end when a new post arrives or the swarm/filter changes (oldest first, waiting questions last). */
   followFeed() {
     try {
-      const st = buildStudioViewState(this.snapshot, this.uiOpts());
+      const st = this.viewState();
       if (isHidden(this.chatBoxes, st.swarmId)) return; // a folded list keeps where it was
       const last = st.posts[st.posts.length - 1];
       const key = `${st.swarmId}|${this.filter}|${last ? last.seq : 0}`;
@@ -927,7 +927,7 @@ export default class SwarmStudio extends View {
 
   /** A native agy member has no terminal: the CLI starts a chat host on its conversation, then we show it. */
   openNativeChat(member, cx) {
-    const st = buildStudioViewState(this.snapshot, this.uiOpts());
+    const st = this.viewState();
     cx.spawn(async (cx) => {
       try {
         const res = await exec(this.swarmBin(), ["open-native-chat", st.swarmId, member.name], { timeout: 25000 });
@@ -972,7 +972,7 @@ export default class SwarmStudio extends View {
   }
 
   snapshotNodes() {
-    return buildStudioViewState(this.snapshot, this.uiOpts()).allNodes || [];
+    return this.viewState().allNodes || [];
   }
 
   /** A picked @ chip: sets who the post wakes and filters the list to that agent (@all and no chip show everyone). */
@@ -1052,7 +1052,7 @@ export default class SwarmStudio extends View {
 
   sendBoardPost(cx) {
     const raw = this.composerInput.value().trim();
-    const st = buildStudioViewState(this.snapshot, this.uiOpts());
+    const st = this.viewState();
     if (!raw || st.empty || !st.canPost) return;
     const text = postText(raw, this.liveChip(st), st.allNodes.map((n) => n.name));
     this.composerInput.set_value("");
@@ -1061,7 +1061,7 @@ export default class SwarmStudio extends View {
   }
 
   submitSpawn(cx) {
-    const st = buildStudioViewState(this.snapshot, this.uiOpts());
+    const st = this.viewState();
     if (st.empty || st.readOnly) return;
     const name = this.spawnNameInput.value().trim().toLowerCase().replace(/^@+/, "");
     const brief = this.spawnBriefInput.value().trim();
@@ -1167,7 +1167,7 @@ export default class SwarmStudio extends View {
     };
   }
 
-  /** The view state for the current snapshot and filter; the walk asks for it at every step. */
+  /** The view state for the current snapshot and filter, worked out once: every draw and every step of the walk asks. */
   viewState() {
     const key = `${this.replayMode}|${this.filter}|${this.focusedMember}`;
     if (this.stSnap !== this.snapshot || this.stKey !== key) {
@@ -2125,7 +2125,7 @@ export default class SwarmStudio extends View {
     this.drawAt = Date.now();
     const t = theme();
     const p = this.palette(t);
-    const st = buildStudioViewState(this.snapshot, this.uiOpts());
+    const st = this.viewState();
     const alert = this.renderAlert(st, p);
     const approval = !st.empty ? this.renderApprovalBanner(st, p) : null;
     const spawnDrawer = !st.empty ? this.renderSpawnDrawer(st, p) : null;

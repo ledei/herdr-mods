@@ -148,10 +148,45 @@ export function modelLabel(model) {
   return !m || /^(null|undefined)$/i.test(m) ? "default" : m;
 }
 
+/**
+ * What a post says, read once: every step and agent asks it of every post at every draw, and Herdr stops a draw after about
+ * 50 ms. A poll brings the same posts as new objects, so it is kept by all that the answers rest on. A draw that was
+ * stopped has kept what it read, so the next one gets further.
+ */
+const READ = new Map(), READ_MOST = 5000;
+const readBy = new WeakMap();
+function read(p, what, ask) {
+  let kept = readBy.get(p);
+  if (!kept) {
+    const key = JSON.stringify([p.from, p.kind, p.verdict, p.decision?.kind, p.text]);
+    kept = READ.get(key);
+    if (!kept) {
+      if (READ.size >= READ_MOST) READ.clear();
+      READ.set(key, kept = {});
+    }
+    readBy.set(p, kept);
+  }
+  if (!(what in kept)) kept[what] = ask(p);
+  return kept[what];
+}
+
+/** One agent's posts, in order. Looked up, not searched for: every agent and step asks. */
+function postsOf(posts, name) {
+  if (!Array.isArray(posts)) return [];
+  let kept = BY_AGENT.get(posts);
+  if (kept?.length !== posts.length) {
+    BY_AGENT.set(posts, kept = { length: posts.length, by: new Map() });
+    for (const p of posts) if (p) kept.by.has(p.from) ? kept.by.get(p.from).push(p) : kept.by.set(p.from, [p]);
+  }
+  return kept.by.get(name) ?? [];
+}
+const BY_AGENT = new WeakMap();
+
 /** Any done / VERIFIED post by this member. */
 export function hasDonePost(posts, name) {
-  return (Array.isArray(posts) ? posts : []).some((p) => p?.from === name && (p.kind === "done" || p.verdict?.result === "VERIFIED" || /^\s*VERIFIED\b/.test(p.text || "") || saysDone(p, name)));
+  return postsOf(posts, name).some((p) => read(p, "done", isDone));
 }
+const isDone = (p) => p.kind === "done" || p.verdict?.result === "VERIFIED" || /^\s*VERIFIED\b/.test(p.text || "") || saysDone(p, p.from);
 
 /**
  * A plain message that opens "@coordinator <name> done" / "DONE", or "@coordinator Step 3 done" / "STEP 4 (quest-log)
@@ -169,7 +204,8 @@ const isTester = (m) => /^(verifier|tester|reviewer|judge|challenger)\b/i.test(S
  * have only that; null for none. A pass opens the line, in capitals (a commit or "step 8" may come first); a report may
  * say "NOT VERIFIED" further on.
  */
-function resultOf(p) {
+const resultOf = (p) => read(p, "result", readResult);
+function readResult(p) {
   if (p.verdict?.result) return p.verdict;
   const line = String(p.text || "").trimStart().split("\n", 1)[0].slice(0, 400);
   const opens = /^(?:[\s*_`>#]|@[a-z0-9-]+(?![a-z0-9-])[:,]?|(?:[0-9a-f]{7,40}|step +\d{1,3})\b[:,]?)*(NOT VERIFIED|VERIFIED|INCONCLUSIVE)\b/i.exec(line)?.[1];
@@ -185,8 +221,8 @@ function resultOf(p) {
 function notPassed(posts, name, m) {
   const last = new Map();
   let saves = false;
-  if (isTester(m)) for (const p of posts) {
-    const said = p?.from === name ? resultOf(p) : null;
+  if (isTester(m)) for (const p of postsOf(posts, name)) {
+    const said = resultOf(p);
     if (!said) continue;
     const pass = said.result === "VERIFIED", saved = Boolean(p.verdict?.result);
     saves ||= saved;
@@ -212,8 +248,8 @@ function stepResult(posts, members, id, builders, testers) {
   const saves = new Set(), passed = new Set();
   for (const p of posts) {
     const from = p?.from;
-    const said = !builders.includes(from) && isTester(members[from]) ? resultOf(p) : null;
-    if (!said) continue;
+    const said = p && resultOf(p);
+    if (!said || builders.includes(from) || !isTester(members[from])) continue;
     const yes = said.result === "VERIFIED", saved = Boolean(p.verdict?.result), own = testers.includes(from);
     if (saved) saves.add(from);
     if (yes && saves.has(from) && !saved) continue;
@@ -231,11 +267,7 @@ function stepResult(posts, members, id, builders, testers) {
 
 /** A worker whose latest post is kind "done" and who is idle again has finished: the Hearth, not the desk. */
 export function postedDone(posts, name) {
-  const list = Array.isArray(posts) ? posts : [];
-  for (let i = list.length - 1; i >= 0; i--) {
-    if (list[i]?.from === name) return list[i].kind === "done";
-  }
-  return false;
+  return postsOf(posts, name).at(-1)?.kind === "done";
 }
 
 const GONE_STATES = new Set(["gone", "exited", "dead", "missing", "closed", "killed"]);
@@ -253,7 +285,7 @@ function troubleOf(selected, name, m) {
   if (m.status === "killed" || m.rateLimit || everDone(selected, name)) return null;
   if (isClosed(m)) return m.live.reason && m.live.reason !== "killed" && !everReviewed(selected, name) ? "crashed" : null; // no reason: not known
   if (normalizeStatus(m) !== "waiting") return null;
-  const last = [...(selected.posts || [])].reverse().find((p) => p?.from === name);
+  const last = postsOf(selected.posts, name).at(-1);
   return last?.kind === "blocked" || selected.stall?.unreadMentions?.[name]?.length ? "stuck" : null;
 }
 
@@ -276,8 +308,8 @@ function standing(selected, name, posts) {
  * decides which steps are finished and whether fix work still runs.
  */
 const everSaid = (selected, name) => {
-  const own = (selected.earlierPosts || []).filter((p) => p?.from === name);
-  return standing(selected, name, [...(own.length ? own : selected.earlierDone || []), ...(selected.posts || [])]);
+  const own = postsOf(selected.earlierPosts, name);
+  return standing(selected, name, [...(own.length ? own : postsOf(selected.earlierDone, name)), ...postsOf(selected.posts, name)]);
 };
 const everDone = (selected, name) => hasDonePost(everSaid(selected, name), name);
 /** A `review` is a finished job to the engine too. */
@@ -321,18 +353,20 @@ const SHA_RE = /\b(?:head(?:\s+sha)?|sha)\s*[:=]?\s*`?([0-9a-f]{7,40})\b/i;
 
 /** Latest PR URL and short head SHA a member posted, or null. `merged` when that post says the PR merged. */
 export function proofOf(posts, name) {
-  const list = Array.isArray(posts) ? posts : [];
+  const list = postsOf(posts, name);
   let pr = null, sha = null, merged = false;
   for (let i = list.length - 1; i >= 0 && !(pr && sha); i--) {
-    const p = list[i];
-    if (p?.from !== name) continue;
-    const text = String(p.text || "");
-    const prHit = !pr ? text.match(PR_URL) : null;
-    if (prHit) { pr = prHit[0]; merged = /\bmerged\b/i.test(text) && !/\b(?:not|never|isn't|wasn't)\s+(?:yet\s+)?merged\b/i.test(text); }
-    const shaHit = !sha ? text.match(SHA_RE) : null;
-    if (shaHit) sha = shaHit[1].slice(0, 7);
+    const own = read(list[i], "proof", readProof);
+    if (!pr && own.pr) ({ pr, merged } = own);
+    sha ??= own.sha;
   }
   return pr || sha ? { pr, sha, merged } : null;
+}
+function readProof(p) {
+  const text = String(p.text || "");
+  const pr = text.match(PR_URL)?.[0] ?? null;
+  const merged = Boolean(pr) && /\bmerged\b/i.test(text) && !/\b(?:not|never|isn't|wasn't)\s+(?:yet\s+)?merged\b/i.test(text);
+  return { pr, merged, sha: text.match(SHA_RE)?.[1].slice(0, 7) ?? null };
 }
 
 /** Places coordinator + active workers onto Studio bays (verifiers prefer the Verifier Bench). */
@@ -450,8 +484,16 @@ export function assignBays(selected) {
   };
 }
 
-/** Derives Back-Wall Progress Board steps from plan.tasks or falls back to active workers & done posts. */
+/** Derives Back-Wall Progress Board steps from plan.tasks or falls back to active workers & done posts. Kept for one list of nodes: a draw asks twice. */
 export function deriveProgress(selected, workerNodes = []) {
+  const kept = PROGRESS.get(workerNodes);
+  if (kept?.selected === selected) return kept.progress;
+  const progress = workOutProgress(selected, workerNodes);
+  PROGRESS.set(workerNodes, { selected, progress });
+  return progress;
+}
+const PROGRESS = new WeakMap();
+function workOutProgress(selected, workerNodes) {
   const rawTasks = selected?.plan?.tasks;
   // tasks may be an array or a map of id -> task | title.
   const tasks = Array.isArray(rawTasks)
@@ -547,7 +589,7 @@ function planStepProgress(selected, planSteps) {
   const again = (name, m, live, noAt) => {
     const from = Math.max(...[m.briefSeq, noAt].filter(Number.isFinite));
     if (live !== "working" || !Number.isFinite(from)) return false;
-    const since = posts.filter((p) => p?.from === name && p.seq > from);
+    const since = postsOf(posts, name).filter((p) => p.seq > from);
     return !hasDonePost(since, name) && !proofOf(since, name)?.merged && !(isTester(m) && since.some((p) => p.kind === "review" || resultOf(p)));
   };
   const stateOf = (name, noAt) => {
@@ -825,10 +867,10 @@ export function filterBoardPosts(posts = [], filter = "all", now = Date.now(), o
   const waits = (q) => q.decision?.kind === "ask" && !list.some((p) => (p.decision?.kind === "answered" && p.decision.answers === q.seq)
     || (p.decision?.kind === "ask" && standsFor(p, q)));
   return [...rows.slice(0, -60).filter(waits), ...rows.slice(-60)].map((p) => {
-    const cls = classifyPost(p);
+    const cls = read(p, "class", classifyPost);
     // The person says yes to a question, so it is never cut, and it keeps its lines.
     const ask = p.decision?.kind === "ask";
-    const body = String(p.text || "").replace(ask ? /[^\S\n]+/g : /\s+/g, " ").trim();
+    const body = read(p, "body", () => String(p.text || "").replace(ask ? /[^\S\n]+/g : /\s+/g, " ").trim());
     return {
       seq: p.seq,
       from: p.from || "coordinator",
@@ -885,7 +927,7 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
 
   // What each agent did last, for its bubble ("idle · 8h").
   for (const n of bays.allNodes) {
-    const mine = [...(selected.posts || [])].reverse().find((x) => x.from === n.name);
+    const mine = postsOf(selected.posts, n.name).at(-1);
     n.lastAge = mine ? formatRelativeAge(mine.ts, now) : "";
   }
 
