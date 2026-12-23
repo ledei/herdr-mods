@@ -355,6 +355,8 @@ const { default: HerdrChat, detectMissingTools, normalizeProviderArg, retireOlde
 const { MENTION_ROWS, attachmentMentionItems, hcMentionItems, isMentionDeck, mentionBadge, menuView, slashItems, wheel } = await import("../../herdr-app/mods/chat/menus.js");
 const { Connection } = await import("../../herdr-app/mods/chat/connection.js");
 const { PinCard } = await import("../../herdr-app/mods/chat/pins.js");
+const { PLATFORM } = await import("../../herdr-app/mods/chat/platform.js");
+const { shortcuts } = await import("../../herdr-app/mods/chat/shortcuts.js");
 const { PANES_KEY, STAGE_KEY } = await import("../../herdr-app/mods/chat/stage.js");
 const { MAIN_DRAFT_PREFIX, SIDE_ALIVE_PREFIX, SIDE_INBOX_PREFIX, SIDE_SEED_PREFIX, buildClientBtwPrompt, buildSideChatSeed, clientBtwArgs, formatClientBtwCard } = await import("../../herdr-app/mods/chat/btw.js");
 const { callChipParts, callChipProgress, compactToolArgs, formatCallTime, formatThinkTime, item: cardItem, parseUserAnnotations, row: cardRow, splitGroupSummary, thinking, thoughtSteps, tool } = await import("../../herdr-app/mods/chat/cards.js");
@@ -3883,5 +3885,37 @@ test("an update restarts a host in its own terminal when it can: a resting sub-a
     assert.equal(ask(), false);
   } finally {
     mockTerminals = prev;
+  }
+});
+
+test("chat UI: off macOS, Ctrl+C with the pointer on Pinned copies or does nothing, and never stops the agent", async () => {
+  const cx = makeCx();
+  const was = PLATFORM.mac;
+  // A working agent, the pointer on the pin (or off it), and the stop key pressed; how often the agent was stopped.
+  const press = async ({ mac = false, keys = ["ctrl-c"], onPin = true, typed = "", how } = {}) => {
+    PLATFORM.mac = mac;
+    shortcuts().stop = keys;
+    const v = makeView("claude");
+    v.store.state.phase = "working";
+    v.composer.set(typed);
+    if (onPin) {
+      v.pinCard.under = true;
+      v.pinCard.moved(cx);
+    }
+    v.shortcut("stop", cx, how);
+    await new Promise(setImmediate); // the abort is sent from a task of its own (main.js fire)
+    return { stopped: v.reqs.filter((r) => r.op === "abort").length, said: v.flashText?.text ?? null };
+  };
+  try {
+    assert.deepEqual(await press(), { stopped: 0, said: "Move the pointer off Pinned to copy. The Stop button still stops the agent." });
+    // With text in the composer its button sends: there is no Stop button to point at.
+    assert.deepEqual(await press({ typed: "and then" }), { stopped: 0, said: "Move the pointer off Pinned to copy." });
+    assert.equal((await press({ onPin: false })).stopped, 1, "off the pin it stops");
+    assert.equal((await press({ mac: true })).stopped, 1, "macOS copies with Cmd+C: Ctrl+C stops");
+    assert.equal((await press({ keys: ["ctrl-shift-x"] })).stopped, 1, "another stop key stops");
+    assert.equal((await press({ how: { command: true } })).stopped, 1, "a Herdr key that runs the chat's stop stops");
+  } finally {
+    PLATFORM.mac = was;
+    delete shortcuts().stop;
   }
 });

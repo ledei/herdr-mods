@@ -63,7 +63,7 @@ case ${1:?setup, play, check or crop} in
     wheel "tab" 905 250 3
 
     # A press on the card's own padding, where one of the chat's tool rows runs under it.
-    mid; before=$(chat); app click 928 376 >/dev/null; sleep 1
+    mid; before=$(chat); app click 928 319 >/dev/null; sleep 1
     [ "$before" = "$(chat)" ] || echo "a press on the card opens the chat's row under it" >>"$SEEN/fail"
 
     mid; before=$(list reading); app click 1100 372 >/dev/null; sleep 0.8

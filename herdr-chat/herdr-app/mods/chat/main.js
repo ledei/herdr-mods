@@ -34,6 +34,8 @@ import { modPanes, readDoc } from "./place.js";
 import { getDoc, hideHost, locate } from "./hostpane.js";
 import { SHORTCUTS, actionName, chordOf, errors as keyErrors, keyHint, loadShortcuts, shortcuts, withKey } from "./shortcuts.js";
 import { keepKeys } from "./keymap.js";
+import { firstKeystroke } from "./chord.js";
+import { PLATFORM } from "./platform.js";
 import { Connection, NotTaken, chatFlush, chatlog, readConfig, readRegistry, registeredHost, registryPath, runsHost } from "./connection.js";
 import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
@@ -1838,7 +1840,8 @@ export default class HerdrChat extends View {
 
   // The chat-scoped shortcuts (shortcuts.js, KEYS.md). The same actions for
   // every agent; one it can't do says so.
-  shortcut(a, cx) {
+  // `command`: run by a Herdr command (nextCommand), not by one of the chat's own keys.
+  shortcut(a, cx, { command = false } = {}) {
     this.lastShortcut = { action: a, at: Date.now() };
     this.log(`shortcut ${a}`);
     const caps = this.caps();
@@ -1853,9 +1856,19 @@ export default class HerdrChat extends View {
       case "cycleEffort": return this.cycleEffort(cx);
       case "mode": return toggle("permission", () => this.openModePicker(cx));
       case "cycleMode": return this.cycleMode(cx);
-      case "stop":
+      case "stop": {
+        // Off macOS Ctrl+C also copies. With the pointer on Pinned the chat's marking is hidden (pins.js),
+        // so there is nothing to copy and the key lands here: it must not stop the agent.
+        const copy = !command && !PLATFORM.mac && this.pinCard.holds
+          && shortcuts().stop?.some((k) => firstKeystroke(k, false) === "ctrl-c");
+        if (copy) {
+          // The composer's button is Stop only while nothing is typed (composer.js).
+          const button = this.store.working() && !(this.composer.value.trim() || this.composer.chips.length || this.composer.attachments.length);
+          return this.flash(`Move the pointer off Pinned to copy.${button ? " The Stop button still stops the agent." : ""}`, cx);
+        }
         if (!this.store.working()) return this.flash("Nothing to stop", cx);
         return this.abort(cx);
+      }
       case "tui":
         if (caps?.tui === false) return this.flash(`${this.providerName()} has no terminal UI to continue in`, cx);
         return this.startHandoff("session", "tui", cx);
@@ -3229,7 +3242,7 @@ export default class HerdrChat extends View {
     else if (c === "clear") this.composer.clear();
     else if (c.startsWith("wheel:")) this.wheel(Number(c.slice(6)), cx);
     else if (c === "outside") this.outside(cx);
-    else if (c.startsWith("shortcut:")) this.shortcut(c.slice(9), cx);
+    else if (c.startsWith("shortcut:")) this.shortcut(c.slice(9), cx, { command: true });
     else if (c.startsWith("type:")) { this.composer.set(this.composer.value + c.slice(5)); this.updateMenu(cx); } // E2E: when the window drops keys
   }
 
