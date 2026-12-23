@@ -156,7 +156,7 @@ export default class Browser extends View {
     cx.timer.every(16, () => {
       if (this.shown && (panelLeft() || this.dialogOpen())) {
         this.nraw({ op: "hide" }); this.shown = false; this.lastRect = ""; this.rendered = false;
-      }
+      } else if (!this.shown && this.lateSince && this.nsock && !this.stopped && panelOpen() && !this.pickLate(shared("panel.active"))) this.nativeSync();
     });
     cx.timer.every(50, (cx) => {
       const open = this.dialogOpen();
@@ -585,6 +585,21 @@ export default class Browser extends View {
     this.publishMarks({});
   }
 
+  // The pick in "panel.active" is not this chat's yet (panel-header follows a switch a moment later), or it has no
+  // Browser tab: wait, for a second at most while the panel is open, or the wrong page shows for a moment.
+  pickLate(act) {
+    const sp = spaces()?.find((p) => p.active);
+    const here = !sp || act?.space === undefined || (act.space === sp.id && (act.session ?? null) === (sp.tabs?.find((t) => t.active)?.id ?? null));
+    if (!act || (here && act.browser)) {
+      if (this.lateSince) log("pick-in", { ms: Date.now() - this.lateSince, tab: act?.browser?.tab ?? null, shown: Boolean(this.shown) });
+      this.lateSince = 0;
+      return false;
+    }
+    if (!panelOpen()) { this.lateSince = 0; return true; }
+    if (!this.lateSince) { this.lateSince = Date.now(); log("pick-late", { why: here ? "no Browser tab here" : "still the last chat's", tab: act.browser?.tab ?? null, shown: Boolean(this.shown) }); }
+    return Date.now() - this.lateSince < 1000;
+  }
+
   // Keeps herdr-web synchronized with the single tab selected in panel-header ("panel.active").
   syncPanelTabs(cx) {
     if (!this.nsock || !this.groups) return;
@@ -606,6 +621,7 @@ export default class Browser extends View {
       }
     }
     if (urlsDirty) this.saveUrls();
+    if (this.pickLate(act)) return;
 
     const b = act?.browser ?? { tab: "browser:1", group: "user", webId: "browser:1" };
     this.activePanelTab = b;
@@ -710,6 +726,10 @@ export default class Browser extends View {
     if (!this.nsock || this.dialogOpen()) return;
     const r = this.pageRect();
     if (!r) return;
+    if (!this.shown) { // the right tab first, then the window; a page on screen stays until the next one is picked
+      if (this.pickLate(shared("panel.active"))) return;
+      this.syncPanelTabs();
+    }
     const key = JSON.stringify(r);
     if (key !== this.lastRect) { this.lastRect = key; this.nraw({ op: "rect", ...r }); } else this.nraw({ op: "lease" });
     this.shown = true;

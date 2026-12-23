@@ -6,7 +6,7 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { spaces, panes, openOverlay, theme, shared, setShared, layout, keys, run, checking, notify, settings, readTextFile, writeTextFile, appHome, window, exec, watchFolder, terminals, hc } from "herdr";
-import { PANELS, seen, record, ask, resolveTarget, offer, hint, migrateMem, panelOf, isAgentTab, activePayload, tabFor } from "./state.js";
+import { PANELS, seen, record, ask, resolveTarget, offer, hint, migrateMem, panelOf, isAgentTab, activePayload, lateAgentTab, tabFor } from "./state.js";
 import { emptyOwners, applyOp, openPlan, take, release, freshAsks, memberNames, panelLine, trustedAsk, whoAmong, validOwners, PAUSE_OPS, sweep, ended, follow, agentAt, agentsIn, resume, closesPaused } from "./owners.js";
 import { questLog, eventsCommand } from "./qlog.js";
 import { sizeCmds, withSizes } from "./sizes.js";
@@ -331,7 +331,11 @@ export default class PanelHeader extends View {
   }
 
   publish(space, agents, session = null) {
-    const payload = activePayload(this.mem, space, agents, session);
+    const own = shared("browser.tabs")?.own ?? [];
+    // Which chat it is for: the Browser panel waits for the pick of the chat it is in.
+    const payload = { ...activePayload(this.mem, space, agents, session, own), space, session };
+    const pick = `${space} ${session} ${payload.browser?.tab ?? null}`;
+    if (pick !== this.lastPick) { this.lastPick = pick; log("pick", { tab: payload.browser?.tab ?? null, space, session, listed: agents.length, open: own.length }); }
     const key = JSON.stringify(payload);
     if (key !== this.lastPublished) {
       this.lastPublished = key;
@@ -413,7 +417,7 @@ export default class PanelHeader extends View {
     const curSession = s.session ? curEntry?.sessions?.[s.session] : null;
     const curActive = curSession?.active ?? curEntry?.active;
     const wantShown = curSession ? Boolean(curSession.shown) : s.shown;
-    if (wantShown && !r.switched && !this.mem.expect && curActive && isAgentTab(curActive) && !agents.some((x) => x.tabId === curActive)) {
+    if (wantShown && !r.switched && !this.mem.expect && curActive && isAgentTab(curActive) && !agents.some((x) => x.tabId === curActive) && !lateAgentTab(curEntry, s.session, shared("browser.tabs")?.own)) {
       const fallback = (curEntry.last?.browser && curEntry.open.includes(curEntry.last.browser) ? curEntry.last.browser : null)
         ?? curEntry.open[curEntry.open.length - 1] ?? null;
       if (fallback) {

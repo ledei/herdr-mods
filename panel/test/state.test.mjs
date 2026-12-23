@@ -544,3 +544,11 @@ test("focus guard end to end: herdr-panel open --url from a file (--active, or a
   const mine = askFocus(mem, openPlan(o, { op: "open", id: "browser", url: "https://mine" }, ctx).req, look(true));
   assert.ok(mine.cmds.length && !mine.held);
 });
+
+test("an agent's tab this chat was on is picked before the chat's own list has it, and never another chat's", () => {
+  const A = "browser-agent:t:t1:a1";
+  const mem = { ...migrateMem({}), tabs: { s1: { open: ["browser:77"], active: A, last: { browser: "browser:77" }, sessions: { c1: { active: A, shown: true }, c2: { active: "browser:77", shown: true } } } } };
+  assert.equal(activePayload(mem, "s1", [], "c1", [A]).browser.tab, A);
+  assert.equal(activePayload(mem, "s1", [], "c1", []).browser.tab, "browser:77", "its tab is closed");
+  assert.equal(activePayload(mem, "s1", [], "c3", [A]).browser.tab, "browser:77", "a chat that was not on it");
+});
