@@ -185,3 +185,8 @@ export const SEE_THROUGH = {
 export const SVG_PICTURE = {
   Inside: page('<svg width="100" height="100"><image href="gone-in-svg.png" width="100" height="100"></image></svg>'),
 };
+
+// Only the very top of a line shows: too little to measure, and the rest of the board still has to be.
+export const SLIVER = {
+  Sliver: page('<p style="color:#999">Pale words</p><div style="height:24px;overflow:hidden"><p style="margin:0;padding-top:20px;font-size:30px;line-height:40px">Nearly all gone</p></div>'),
+};

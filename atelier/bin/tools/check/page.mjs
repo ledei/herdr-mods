@@ -336,6 +336,10 @@ export function install() {
     return null;
   }
   const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  // The boxes of a text that can be measured where the board is now scrolled to.
+  const inSight = ({ e, field }) => (field ? [inner(e)] : lines(e))
+    .map((b) => seen({ left: b.left + 1, right: b.right - 1, top: b.top + (b.bottom - b.top) * 0.2, bottom: b.bottom - (b.bottom - b.top) * 0.2 }, field ? e.parentElement : e))
+    .filter(Boolean);
   // The texts that are in sight now, with the boxes to measure; scrolls on when none is. Empty means done.
   let veils = [];
   async function next() {
@@ -344,8 +348,7 @@ export function install() {
       veils = [];
       for (const t of pending) {
         const e = t.e;
-        const boxes = t.field ? [inner(e)] : lines(e);
-        const parts = boxes.map((b) => seen({ left: b.left + 1, right: b.right - 1, top: b.top + (b.bottom - b.top) * 0.2, bottom: b.bottom - (b.bottom - b.top) * 0.2 }, t.field ? e.parentElement : e)).filter(Boolean);
+        const parts = inSight(t);
         if (!parts.length) { wait.push(t); continue; }
         if (covered(e)) continue;
         const free = document.createElement('style');
@@ -366,11 +369,10 @@ export function install() {
       pending = wait;
       if (out.length || unmeasured.length) { await frames(); return { texts: out, unmeasured, at: { x: scrollX, y: scrollY } }; }
       if (!pending.length) return { texts: [], unmeasured: [] };
-      const first = pending[0].e;
-      reveal(first);
+      reveal(pending[0].e);
       await frames();
-      // Nothing to scroll brings it in: it is put away, and not on the board.
-      if (!(lines(first).length ? lines(first) : [first.getBoundingClientRect()]).some((b) => seen(b, first))) pending.shift();
+      // Nothing to scroll brings enough of it in: it is put away, and not on the board.
+      if (!inSight(pending[0]).length) pending.shift();
     }
   }
 

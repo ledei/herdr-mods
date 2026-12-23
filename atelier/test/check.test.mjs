@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { decodePng, encodePng } from "../server/record.mjs";
 import {
-  BELOW_FOLD, CLEAN, CLEAN_SIZES, EXPECTED, LIMITS, LIMIT_SIZES, OTHER_ORIGIN, PAGE_SIDEWAYS, PICTURES, PLANTED, PRESSES, PSEUDO, SEE_THROUGH, SVG_PICTURE, page, writeCanvas,
+  BELOW_FOLD, CLEAN, CLEAN_SIZES, EXPECTED, LIMITS, LIMIT_SIZES, OTHER_ORIGIN, PAGE_SIDEWAYS, PICTURES, PLANTED, PRESSES, PSEUDO, SEE_THROUGH, SLIVER, SVG_PICTURE, page, writeCanvas,
 } from "./check/canvases.mjs";
 
 const CHROME = process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
@@ -411,4 +411,10 @@ test("no board can save a file by being opened: not from a link, a script or a f
   assert.deepEqual(["link.bin", "script.txt", "frame.bin"].filter((n) => fs.existsSync(path.join(real, `${mark}-${n}`))), [], "saved to the person's Downloads");
   const px = (x, y) => [...shot.rgba.subarray((y * shot.w + x) * 4, (y * shot.w + x) * 4 + 3)];
   assert.deepEqual([px(50, 50), px(150, 150)], [[20, 80, 160], [255, 255, 255]]);
+});
+
+test("a text with only a sliver in sight doesn't stop the board from being checked", { skip, timeout: 120000 }, async (t) => {
+  const c = await checked(t, SLIVER);
+  assert.deepEqual(c.report.notChecked, [], c.r.stdout);
+  assert.match(c.line("Sliver", "contrast"), /Pale words/);
 });
