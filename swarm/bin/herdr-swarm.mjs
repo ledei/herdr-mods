@@ -2485,7 +2485,7 @@ export function createServer({
     const joins = goesOn && !another; // someone is back: the others keep what they said
     const { back, ...going } = kept;
     const round = joins
-      ? noteFinished({ ...going, members: [...new Set([...old.members, ...returning])] }, members, posts)
+      ? { ...going, members: [...new Set([...old.members, ...returning])] }
       : { seq: lastSeq, members: seats, without: kept.without, cites: true, first, ...(teamAnswers(plan) ? { finished: {} } : {}) };
     // One that signed off while it had nobody to talk to believes it is finished: it has to hear that it is not.
     const wake = joins ? [...new Set([...returning, ...table.silent.filter((n) => !table.unsigned.includes(n))])] : seats;

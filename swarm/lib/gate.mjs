@@ -118,7 +118,8 @@ export function councilRound(plan, members, posts) {
 }
 
 /**
- * The round with who has finished it by now: `finished` maps a member to the seq of the post it was saved with, for good.
+ * The round with who has finished it by now: `finished` maps an agent to the seq of the post it was saved with, for good.
+ * Also one that is not in the round yet, because it was left out when it opened: it may be seated later.
  * `gone` maps a member to the brief that gave its name to a new agent: what that one says is no word of the member.
  * Only a round that opened with `finished` gets notes: an older one counts as not held for whoever joins later.
  */
@@ -126,7 +127,7 @@ export function noteFinished(round, members, posts) {
   if (!round?.finished) return round;
   const own = posts.filter((p) => !(p.seq > round.gone?.[p.from]));
   const { seats, silent, unsigned } = councilRound({ council: { round: { ...round, without: {} } } }, members, own);
-  const done = seats.filter((n) => round.members.includes(n) && members[n].briefSeq <= round.seq && !silent.includes(n) && !unsigned.includes(n));
+  const done = seats.filter((n) => members[n].briefSeq <= round.seq && !silent.includes(n) && !unsigned.includes(n));
   return { ...round, finished: { ...Object.fromEntries(done.map((n) => [n, posts.at(-1).seq])), ...round.finished } };
 }
 

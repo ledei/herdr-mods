@@ -581,6 +581,22 @@ test('send: a member that is left out, back, and left out again counts from the 
   assert.equal(await s.asked(), true, 'the round was going on when late joined');
 });
 
+test('send: one that was left out when the round opened, is back and has finished counts from its own sign-off', async () => {
+  const s = withDraft(await setup().start(['map', 'risk', 'ux']));
+  await s.report('map', 'risk', 'ux');
+  await s.call('swarm_council', { without: ['ux'] });
+  s.live.get(s.member('ux').terminal).labels['herdr-chat.chat'] = 'c-ux';
+  assert.equal((await s.call('swarm_switch', { name: 'ux', provider: 'agy' })).switched.length, 1);
+  await s.discuss(['map', 'risk'], ['map', 'risk']);
+  await s.discuss(['ux'], ['map', 'risk', 'ux']);
+  await s.send(`${PLAN}\nMore.\n`);
+  assert.deepEqual((await s.call('swarm_council')).members, ['map', 'risk', 'ux']);
+  await s.add('late');
+  await s.report('late');
+  await s.fine(['map', 1], ['risk', 1], ['ux', 1], ['late', 1]);
+  assert.doesNotMatch(await s.failures(), /have not discussed|has not taken part/);
+});
+
 test('send: a brief on the board to those who finished makes nobody new of them', async () => {
   const s = await roundOf(['map', 'risk'], ['map', 'risk']);
   await s.call('swarm_post', { from: 'coordinator', to: ['map', 'risk'], text: 'Read the second file too.', channel: 'brief', kind: 'brief' });
