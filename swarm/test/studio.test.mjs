@@ -680,9 +680,14 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
     renderedIds.clear();
     view.render(cx);
     assert.ok(renderedIds.has("plan-empty") && !renderedIds.has("plan-md"), "no path and no brief: empty, no stale plan");
-    view.snapshot.selected.plan.goal = { title: "Live Team", line: "Ship it" };
+    // As a poll brings it: a new object, never the old one changed in place.
+    view.snapshot = { ...view.snapshot, selected: { ...view.snapshot.selected, plan: { ...view.snapshot.selected.plan, goal: { title: "Live Team", line: "Ship it" } } } };
     renderedIds.clear();
     view.render(cx);
+    assert.equal(view.stSnap, view.snapshot, "a draw keeps the view it worked out");
+    const kept = view.st;
+    view.render(cx);
+    assert.equal(view.st, kept, "and the next draw of the same poll uses it");
     assert.ok(renderedIds.has("plan-md") && !renderedIds.has("plan-empty"), "no file: the goal is shown instead");
     delete globalThis.__testPlanText;
     delete globalThis.__testReads;
