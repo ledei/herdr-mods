@@ -611,12 +611,14 @@ export function readAgySwarmState(transcriptPath, { maxBoardMessages = 10 } = {}
   };
 }
 
-// Text that goes into a message to an agent: one of our tags in it is only text, also one that is not closed or has spaces in it.
+// Spaces and characters that do not show may stand before the name, and the latter also in it: whoever reads it sees the tag all the same.
+const HIDDEN = "\\p{C}\\p{Default_Ignorable_Code_Point}";
+const OUR_TAGS = ["swarm-state", "swarm", "conversation-checkpoint", "cowork-brief", "summary", "recent-turns", "git", "sub-agents", "full-transcript", "goal", "ownership", "reply-channel"];
+const OUR_TAG = new RegExp(`<(?:[\\s${HIDDEN}]*/)?[\\s${HIDDEN}]*(?:${OUR_TAGS.map((name) => [...name].join(`[${HIDDEN}]*`)).join("|")})\\b(?:[^<>]{0,300}>)?`, "giu");
+
+// Text that goes into a message to an agent: one of our tags in it is only text, also one that is not closed.
 function neutralizeSwarmTags(text) {
-  return String(text ?? "").replace(
-    /<[\s\p{Cf}]{0,20}\/?[\s\p{Cf}]{0,20}(?:swarm-state|swarm|conversation-checkpoint|cowork-brief|summary|recent-turns|git|sub-agents|full-transcript|goal|ownership|reply-channel)\b(?:[^<>]{0,300}>)?/giu,
-    (tag) => tag.replaceAll("<", "&lt;").replaceAll(">", "&gt;"),
-  );
+  return String(text ?? "").replace(OUR_TAG, (tag) => tag.replaceAll("<", "&lt;").replaceAll(">", "&gt;"));
 }
 
 function formatSwarmGoal(swarm) {

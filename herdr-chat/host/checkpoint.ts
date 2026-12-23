@@ -136,12 +136,14 @@ function escapeAttr(text: string): string {
     .trim();
 }
 
-/** One of our tags in a text is only text, also one that is not closed or has spaces in it. */
+// Spaces and characters that do not show may stand before the name, and the latter also in it: whoever reads it sees the tag all the same.
+const HIDDEN = "\\p{C}\\p{Default_Ignorable_Code_Point}";
+const OUR_TAGS = ["herdr-swarm-state", "swarm-state", "swarm", "conversation-checkpoint", "summary", "git-status", "transcript-path", "recent-turns"];
+const OUR_TAG = new RegExp(`<(?:[\\s${HIDDEN}]*/)?[\\s${HIDDEN}]*(?:${OUR_TAGS.map((name) => [...name].join(`[${HIDDEN}]*`)).join("|")})\\b(?:[^<>]{0,300}>)?`, "giu");
+
+/** One of our tags in a text is only text, also one that is not closed. */
 function safeXmlBody(text: string): string {
-  return text.replace(
-    /<[\s\p{Cf}]{0,20}\/?[\s\p{Cf}]{0,20}(?:herdr-swarm-state|swarm-state|swarm|conversation-checkpoint|summary|git-status|transcript-path|recent-turns)\b(?:[^<>]{0,300}>)?/giu,
-    (tag) => tag.replaceAll("<", "&lt;").replaceAll(">", "&gt;"),
-  );
+  return text.replace(OUR_TAG, (tag) => tag.replaceAll("<", "&lt;").replaceAll(">", "&gt;"));
 }
 
 function readSwarmRoster(realDir: string): { title: string; roster: SwarmMemberSummary[]; activeCount: number } {

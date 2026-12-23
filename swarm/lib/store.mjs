@@ -746,9 +746,12 @@ export function buildWorkerBrief({
   ].join('\n'));
 }
 
+const HIDDEN = '\\p{C}\\p{Default_Ignorable_Code_Point}';
 const plain = (text) => String(text ?? '').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+// Spaces and characters that do not show may stand before the name, and the latter also in it: whoever reads it sees the tag all the same.
+const SWARM_TAG = new RegExp(`<(?:[\\s${HIDDEN}]*/)?[\\s${HIDDEN}]*${[...'swarm'].join(`[${HIDDEN}]*`)}\\b(?:[^<>]{0,300}>)?`, 'giu');
 /** Text for a message to an agent: a swarm tag in it is only text, so nobody writes in another one's name. The board keeps it as it was written. */
-const noTags = (text) => String(text ?? '').replace(/<[\s\p{Cf}]{0,20}\/?[\s\p{Cf}]{0,20}swarm\b(?:[^<>]{0,300}>)?/giu, plain);
+const noTags = (text) => String(text ?? '').replace(SWARM_TAG, plain);
 /** The one place where a message to an agent is put together, so nothing in it needs care before: `attributes` without a value are left out. */
 const envelope = (attributes, text) => `<swarm ${Object.entries(attributes).filter(([, value]) => value).map(([key, value]) => `${key}="${plain(value).replace(/\s+/g, ' ')}"`).join(' ')}>\n${noTags(text)}\n</swarm>`;
 
