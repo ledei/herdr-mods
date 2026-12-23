@@ -134,8 +134,8 @@ claude mcp add --scope user herdr-simulator -- ~/.config/herdr-app/bin/herdr-sim
 ```
 
 The MCP tools are `simulator_list`, `simulator_view`, `simulator_boot`, `simulator_shutdown`, `simulator_screenshot`,
-`simulator_tap`, `simulator_swipe`, `simulator_type`, `simulator_key`, `simulator_describe`, `simulator_open_url` and
-`simulator_launch`. The same commands work from a terminal:
+`simulator_tap`, `simulator_swipe`, `simulator_type`, `simulator_key`, `simulator_describe`, `simulator_open_url`,
+`simulator_launch` and `simulator_mark`. The same commands work from a terminal:
 
 ```sh
 herdr-simulator list
@@ -150,6 +150,7 @@ herdr-simulator call simulator_describe '{"device":"Pixel_9"}'
 - **Devices**: an iOS UDID or name, an adb serial or an AVD name (or the panel's `android:<avd>`). A name two devices
   share is refused with the list. Commands that act need a device; `screenshot` and `describe` default to the only
   booted one.
+- **screenshot** is upright on a turned iPhone too, in the numbers `describe`, `tap`, `swipe` and `mark` use.
 - **view** says which device the Simulator panel shows, and adds a screenshot when it is booted. It reads
   `<home>/data/ios-sim/shown.json`, which the helper writes when it attaches a device and removes when it detaches or
   exits, so a closed or hidden panel shows none. For the panel as the person sees it, turned and fitted, use
@@ -178,6 +179,21 @@ herdr-simulator call simulator_describe '{"device":"Pixel_9"}'
   - What the screen doesn't show (a request, a saved value, a sound) is not seen: such an action counts as a try. Always
     a change: `volumeUp`, `volumeDown`, `siri`, `lock`, `side`, `power`, installing an `.app`, and a screen that cannot be
     read. A screen that moves by itself (a video, a blinking caret) hides a stuck agent.
+- **Marks**: `simulator_mark` draws over the device in the Simulator panel, to show the person something. `marks` is a list
+  of `{shape: "box" | "circle", x, y, width, height, text?}`, `{shape: "arrow", x, y, x2, y2, text?}` (from x,y to its head at
+  x2,y2) and `{shape: "label", x, y, text}` (x,y is its top left), in the screenshot's coordinates. A new call adds to what is
+  there; `clear: true` instead of `marks` removes the marks you drew; the bar's Clear marks removes all. From a terminal:
+  `herdr-simulator mark --device D '[{"shape":"box","x":20,"y":300,"width":120,"height":44,"text":"Here"}]'` and
+  `herdr-simulator mark --device D --clear`.
+  - At most 20 marks on a device and 80 characters of plain text each. More is refused, and nothing is drawn.
+  - Only the device the panel shows now can be drawn on. With the panel closed, on another device or under an open menu, the
+    answer says so and nothing is drawn.
+  - A mark lets every click, scroll and key through to the device. It goes 30 seconds after it was drawn. As it cannot follow
+    what is under it, all marks go when the person touches or scrolls the device or uses a key or button, before an agent's
+    action through `herdr-simulator` runs, and when the device turns or another one is shown. Clear marks, a pause, Take back,
+    drives turned off and the end of the agent's terminal remove them too.
+  - Drawing needs the same permission as acting, but pauses nobody and is no try for the stuck rule.
+  - `herdr-panel shot` shows marks; `simulator_screenshot` is the device's own picture and does not.
 - **Take back and drives turned off** (the side panel's Quest Tabs) refuse the same actions, also on the command line.
 - The pause is about consent, not security: `herdr-sim`, `herdr-android`, `xcrun simctl` and `adb` don't check it. An
   agent should use `herdr-simulator`. After the person shuts down a paused emulator, an agent can boot it again (it has
@@ -206,6 +222,11 @@ keys and text, Home and Back.
   stays portrait, like the home screen, stays upright even when the device is turned, as on iOS.
 - Annotate works as on iOS. Element names come from `uiautomator`, so the first pick takes about 2 seconds; frames are
   in device pixels (`frame 200,559 353×71 px`).
+- Suspected fault, found by reading and not confirmed on an emulator: when the screen shows turned, an agent's `tap` and
+  `swipe` may land in the wrong place on an emulator with gRPC. `describe` gives numbers on the upright screen, but
+  `sendTouch` takes the unturned screen's pixels. `tap` and `swipe` (`android/emulator.mjs:292` and `:301`) pass theirs on
+  as they are; the panel's own clicks are converted (`unrotate`, `android/bridge.mjs:55`). `simulator_mark` uses the
+  upright numbers.
 - Images with 16 KB pages show "This Mac can't run this system image (16 KB pages)." and can't
   be picked.
 
