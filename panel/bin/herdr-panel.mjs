@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { check, tabRows, emptyOwners } from "../lib/owners.js";
-import { identify, readOwners, writeAskFile, pauseGate } from "../lib/guard.mjs";
+import { identify, readOwners, writeAskFile, pauseGate, askSize } from "../lib/guard.mjs";
 import { shot } from "../lib/shot.mjs";
 
 const VALID_PANELS = new Set(["files", "changes", "browser", "atelier", "simulator", "prs", "swarm"]);
@@ -21,7 +21,7 @@ export function parseArgs(argv, env = process.env) {
   const args = [...argv];
   const cmd = args.shift();
   if (!cmd || cmd === "-h" || cmd === "--help") return { help: true };
-  if (cmd !== "open") throw new Error(`Unknown command: ${cmd}. Use: herdr-panel open|take|release|list|shot`);
+  if (cmd !== "open") throw new Error(`Unknown command: ${cmd}. Use: herdr-panel open|take|release|list|size|shot`);
 
   const asked = args.shift();
   const id = ALIASES[asked] ?? asked;
@@ -104,7 +104,7 @@ export function runCli(argv, env = process.env) {
       return done({ ok: true, file, request: req, note: c.ok ? "Opens in the person's tab as a take: a banner names you until they press Take back."
         : `Opens in a tab of your own; the person's tab is untouched (${c.reason}).` });
     }
-    if (!["take", "release", "list"].includes(cmd)) return fail(`Unknown command: ${cmd}. Use: herdr-panel open|take|release|list|shot`);
+    if (!["take", "release", "list"].includes(cmd)) return fail(`Unknown command: ${cmd}. Use: herdr-panel open|take|release|list|size|shot`);
     const args = argv.slice(1);
     let appHome = env.HERDR_APP_HOME || defaultAppHome(), why = null, target = null;
     for (let i = 0; i < args.length; i++) {
@@ -146,10 +146,31 @@ export async function runShot(argv, env = process.env) {
   try { return done(await shot(appHome, { window, env })); } catch (err) { return fail(String(err?.message ?? err)); }
 }
 
+/** size as one call: a promise of {code, out, err}. panel-header decides and answers (mods/panel-header/main.js, lib/width.js). */
+export async function runSize(argv, env = process.env, wait) {
+  const use = "Use: herdr-panel size [<px>|phone|half|back]";
+  let appHome = env.HERDR_APP_HOME || defaultAppHome(), width, asked = false;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--home") appHome = argv[++i] ?? appHome;
+    else if (argv[i] === "--asked") asked = true;
+    else if (width === undefined && /^([1-9]\d{0,4}|phone|half|back)$/.test(argv[i])) width = Number(argv[i]) || argv[i];
+    else return fail(`Unknown argument: ${argv[i]}. ${use}`);
+  }
+  const set = width !== undefined && width !== "back", terminal = env.HC_TERMINAL_ID || null;
+  if (asked && !set) return fail(`--asked goes with a width. ${use}`);
+  if (set && !terminal) return fail("herdr-panel size needs HC_TERMINAL_ID to set a width (it is set in every Herdr terminal).");
+  try {
+    const a = await askSize(appHome, { ...(width === undefined ? {} : { width }), ...(asked ? { asked } : {}), ...(terminal ? { terminal } : {}) }, wait);
+    if (!a) return fail("Herdr did not answer. Is it running, and does the layout on screen have the side panel of herdr-mods? Run herdr-panel size to see the width.");
+    return a.ok ? done(a) : fail(a.reason);
+  } catch (err) { return fail(String(err?.message ?? err)); }
+}
+
 const HELP = `Usage: herdr-panel open <panel> [options]
        herdr-panel take <panel|tab> [--why TEXT]   drive the tab the person is looking at (a banner names you; refused when not allowed)
        herdr-panel release <tab>                   give a driven tab back
        herdr-panel list                            this quest's tabs: who uses which, as JSON
+       herdr-panel size [<px>|phone|half|back]     the side panel's width: print it, set it, or give the person's own back
        herdr-panel shot [--window]                 a picture (PNG) of the side panel as the person sees it, page included
 
 Panels: atelier, browser, prs, simulator, files, changes, quest (alias: swarm)
@@ -166,6 +187,13 @@ Options:
                   when you need more than the side panel
   --home DIR      Herdr app home (default: $HERDR_APP_HOME or ~/.config/herdr-app)
 
+size prints {shown, width, saved}: the width the panel has now, and the one saved for it. A number is always the panel's width,
+in points; phone is 390, half is half of what the chat and the panel share. The panel keeps at least 280 and the chat 360.
+With Atelier shown the chat's width changes and Atelier takes the rest. Setting is refused, with the reason, when the person
+does not have your chat open, when the panel is hidden, and when you have no tab of your own. It waits up to 10 seconds
+while the person types or drags the edge. back gives the person's own width back and works from any chat; a layout that is not on
+screen gets it when it is next shown.
+
 shot prints {path, width, height, panel, scale, missing}. "missing" says what the picture leaves out, and so does the
 picture: a Browser tab the person has not shared (they share it with Select in the Browser panel), a popped-out Atelier, a
 page whose helper does not answer in time. It takes 30 seconds at most. It only reads: it works while you are paused, but
@@ -175,7 +203,8 @@ and all but the newest 20.
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
-  const r = args[0] === "shot" && !args.some((a) => a === "-h" || a === "--help") ? await runShot(args.slice(1)) : runCli(args[0] === "shot" ? ["--help"] : args);
+  const later = { shot: runShot, size: runSize }[args[0]], help = args.some((a) => a === "-h" || a === "--help");
+  const r = later && !help ? await later(args.slice(1)) : runCli(later ? ["--help"] : args);
   if (r.out) process.stdout.write(r.out);
   if (r.err) process.stderr.write(`${r.err}\n`);
   process.exit(r.code);

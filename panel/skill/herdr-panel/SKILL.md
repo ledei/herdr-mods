@@ -1,6 +1,6 @@
 ---
 name: herdr-panel
-description: Open Herdr's side panel for the person you are working with, and drive their panel tabs during a quest. Use whenever they ask to see, open or show Atelier, the Quest panel (a swarm), the Browser, PRs, the Simulator, Files or Changes, when your own work produced something that belongs there (a quest you just started, a design canvas, a web page, a pull request), when a quest task needs you to use a tab the person is looking at, when a browser, simulator or Atelier tool answers "Paused", when you need a picture of the panel as the person sees it, and when you want to draw on it to point something out.
+description: Open Herdr's side panel for the person you are working with, and drive their panel tabs during a quest. Use whenever they ask to see, open or show Atelier, the Quest panel (a swarm), the Browser, PRs, the Simulator, Files or Changes, when your own work produced something that belongs there (a quest you just started, a design canvas, a web page, a pull request), when a quest task needs you to use a tab the person is looking at, when a browser, simulator or Atelier tool answers "Paused", when you need a picture of the panel as the person sees it, when the panel should be wider or narrower (a phone width, half and half, a number), and when you want to draw on it to point something out.
 ---
 
 # Open a Herdr side panel
@@ -43,6 +43,22 @@ In a quest you may use the tab the person is looking at (default: allowed). It i
 - The Simulator tools refuse a drive the map does not allow, with the same reasons, and file the take for you on your first action. `herdr-panel open browser --url` and `open atelier --canvas` act on the person's tab, so they count as a take too: when it is not allowed, or you are not in a quest, they open a tab of your own instead (the same one again while it is open) and the person's tab keeps its page.
 - After `take browser`, the herdr-browser tools without a `tab` id (navigate, click, type, read_page, screenshot, ...) act on the person's tab; your name shows on their page as a cursor while you act. A `tab` id from browser_tabs is still one of yours; console and network read only yours. After Take back your next browser call is refused once ("Your drive ... ended"): read the page again in your own tab and carry on there.
 - Opening a panel never moves focus while the person types: it is held until they stop.
+
+## Set the panel's width
+
+```sh
+~/.config/herdr-app/bin/herdr-panel size          # the width now, and the saved one
+~/.config/herdr-app/bin/herdr-panel size phone    # 390; or half, or a number: always the panel's width, in points
+~/.config/herdr-app/bin/herdr-panel size back     # the person's own width again
+```
+
+Use it when what you show needs another width: a page at phone width, a wide board. **Run `size back` when you are done.** Until then your width stays for every chat, also in another layout.
+
+- The panel keeps at least 280 and the chat 360. The answer's `width` is what is drawn; a `note` says when that is not what you asked for. With Atelier shown the chat's width changes and Atelier takes the rest.
+- It is refused, with the reason, when the person does not have your chat open, when the panel is hidden, and when you have no tab of your own (a helper, a worker in a quest): ask the agent whose tab it is. In a quest also after Take back, with agent drives off and during a pause. Do not retry: carry on at the width there is.
+- The person can always drag the edge, and that width is then their own. Outside a quest you are refused after that. Add `--asked` only when the person has asked you for a width since; it lifts this refusal and no other.
+- It waits up to 10 seconds while the person types in a chat, `size back` too. Typing in a plain terminal cannot be seen from here, so do not change the width while the person works in one.
+- `size back` works from any chat, also after a restart or a drag (then there is nothing to put back). It corrects the layout on screen at once, and another layout that got your width when that one is next shown.
 
 ## When a tool answers "Paused"
 
