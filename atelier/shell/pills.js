@@ -152,7 +152,8 @@ export function createPills({ view, boards, camera, page, pageName, playing, who
       const dx = (r.x + r.w / 2) * s + tx - W / 2, dy = (r.y + r.h / 2) * s + ty - H / 2;
       const turn = Math.round((Math.atan2(dy, dx) * 180) / Math.PI + 90); // up is 0
       angle = turn + (angle === null ? 0 : 360 * Math.round((angle - turn) / 360)); // the short way round
-      if (!mine.length) side = 'l'; else if (!side || Math.abs(dx) > W * 0.1) side = dx < 0 ? 'l' : 'r'; // it changes only when the boards clearly have
+      const half = (r.w / 2) * s;
+      side = !mine.length || dx + half < 0 ? 'l' : dx - half > 0 ? 'r' : side ?? 'r'; // straight above or below it keeps its side, or takes the right
     }
     const h = whole() ? null : home(), at = places(h, all.length > 0);
     const on = all.length > 0 && at.fresh && !whole() && !covers(playing(), at.fresh) && (isOn() || !waiting());

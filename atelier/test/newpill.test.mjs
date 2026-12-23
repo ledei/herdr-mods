@@ -93,6 +93,16 @@ test("the New board pill", { skip: noChrome, timeout: 180000 }, async (t) => {
     assert.ok(p.angle < 2 || p.angle > 358, `the arrow points up: ${p.angle}`);
   });
 
+  await each("it goes to the left only when the whole board lies left of the middle", async () => {
+    // Where the middle of the view is on the canvas, in the board's own px.
+    const c = await cam(), mid = (403.5 - c.x) / c.s, down = (H - c.y) / c.s + 300;
+    for (const [what, x, w, side] of [["its middle a hair to the left", mid - 196, 390, "r"], ["wide, most of it on the left", mid - 900, 1000, "r"], ["all of it on the left", mid - 392, 390, "l"], ["a wide one, all of it on the left", mid - 1002, 1000, "l"]]) {
+      await arrive({ Below: { x: Math.round(x), y: Math.round(down), w, page: "shop" } });
+      assert.equal((await shows(what)).side, side, what);
+      s.remove("Below.dc.html"); await gone(`${what}: gone`);
+    }
+  });
+
   await each("the arrow turns as you move, and the side changes only when the board clearly has", async () => {
     await arrive({ Far: { x: 1400, y: 3000, page: "shop" } });
     const p = await shows("a pill"), c = await cam(), middle = (1400 + 195) * c.s + c.x;
@@ -102,9 +112,12 @@ test("the New board pill", { skip: noChrome, timeout: 180000 }, async (t) => {
     const near = await to(-40);
     assert.equal(near.side, "r", "a little to the left of the middle: it keeps its side");
     assert.ok(near.angle > 180, "but the arrow points there");
-    assert.equal((await to(-120)).side, "l");
+    const half = 195 * c.s; // of the board: from here on all of it is on one side
+    assert.equal((await to(6 - half)).side, "r", "as long as some of it is on the right");
+    assert.equal((await to(-half - 6)).side, "l");
     assert.equal((await to(40)).side, "l", "and back a little: the same");
-    assert.equal((await to(120)).side, "r");
+    assert.equal((await to(half - 6)).side, "l", "as long as some of it is on the left");
+    assert.equal((await to(half + 6)).side, "r");
   });
 
   await each("one press goes there, selects it, and the focus is on the canvas", async () => {
