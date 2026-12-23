@@ -16,7 +16,7 @@ test("btw: buildBtwPrompt includes live state, active tools, swarm summary, and 
     provider: "agy",
     phase: "working",
     cwd: "/repo",
-    sessionName: "ashsa swarm",
+    sessionName: "demo swarm",
     model: { provider: "antigravity", id: "gemini-pro", name: "Gemini Pro" },
     plan: {
       steps: [
@@ -25,12 +25,12 @@ test("btw: buildBtwPrompt includes live state, active tools, swarm summary, and 
       ],
     },
     items: [
-      { id: "u1", kind: "user", ts: 1, images: 0, source: "composer", text: "Run ashsa swarm with Bearer supersecrettokenvalue123" },
+      { id: "u1", kind: "user", ts: 1, images: 0, source: "composer", text: "Run demo swarm with Bearer supersecrettokenvalue123" },
       { id: "t1", kind: "tool", ts: 2, toolCallId: "tc1", name: "run_command", title: "$ npm test", status: "running", args: "{}", output: "", outputTruncated: false, detail: { type: "bash", command: "npm test" } },
       { id: "th1", kind: "thinking", ts: 3, text: "Checking worker status now", streaming: true },
     ],
     swarm: {
-      title: "Ashsa 9-worker swarm",
+      title: "Demo 9-worker swarm",
       activeCount: 2,
       totalCount: 9,
       goalTitle: "Goal",
@@ -46,7 +46,7 @@ test("btw: buildBtwPrompt includes live state, active tools, swarm summary, and 
   assert.match(prompt, /Tool running: \$ npm test/);
   assert.match(prompt, /Thinking live: Checking worker status now/);
   assert.match(prompt, /\[~\] Spawn 9 workers/);
-  assert.match(prompt, /Swarm: Ashsa 9-worker swarm \(2 active \/ 9 total\)/);
+  assert.match(prompt, /Swarm: Demo 9-worker swarm \(2 active \/ 9 total\)/);
   assert.match(prompt, /#4 worker-1: Building slice A/);
   assert.match(prompt, /Side question: which are u working on\? key \[REDACTED\]/);
   assert.doesNotMatch(prompt, /sk-ant-secretvalue/);

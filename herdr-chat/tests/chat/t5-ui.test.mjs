@@ -930,8 +930,8 @@ test("chat @ mention menu lists live hc terminals above workspace files and inse
   const prevTerms = mockTerminals;
   mockTerminals = [
     { address: "t1", state: "live", agent: "claude-code", status: "working", name: "own-host" },
-    { address: "t1p", state: "live", agent: "claude-code", status: "error", title: "Status update request", labels: { where: "ashsa / 1" } },
-    { address: "t34", state: "live", agent: "claude-code", status: "error", name: "a-admin-overview", labels: { where: "ashsa / 1" } },
+    { address: "t1p", state: "live", agent: "claude-code", status: "error", title: "Status update request", labels: { where: "demo / 1" } },
+    { address: "t34", state: "live", agent: "claude-code", status: "error", name: "a-shop-overview", labels: { where: "demo / 1" } },
     { address: "t3d", state: "live", agent: "antigravity", status: "done", name: "", labels: { where: "orchard / 1" } },
     { address: "t9z", state: "finished", agent: "claude-code", status: "done", name: "old" },
   ];
@@ -1271,11 +1271,11 @@ test("thinking() renders Thought Line states and enforces GPUI single-use elemen
 });
 
 test("Mention Deck tokens, wheel sizing, click-to-remove, and GPUI single-use rendering", () => {
-  const hcNamed = mentionToken({ kind: "hc", address: "t34", name: "a-admin-overview", provider: "claude", status: "working" });
+  const hcNamed = mentionToken({ kind: "hc", address: "t34", name: "a-shop-overview", provider: "claude", status: "working" });
   assert.deepEqual(hcNamed, {
     id: "mention:hc:claude:working:t34",
     text: "t34",
-    label: "t34 · a-admin-overview",
+    label: "t34 · a-shop-overview",
   });
   assert.deepEqual(parseMentionTokenId(hcNamed.id), {
     kind: "hc",
@@ -1372,7 +1372,7 @@ test("Mention Deck tokens, wheel sizing, click-to-remove, and GPUI single-use re
       top: 0,
       loading: false,
       items: [
-        { kind: "hc", address: "t34", name: "a-admin", provider: "claude", status: "working", where: "muse" },
+        { kind: "hc", address: "t34", name: "a-shop", provider: "claude", status: "working", where: "attic" },
         { kind: "hc", address: "t99", name: "", provider: null, status: "idle", where: "" },
         "herdr-app/mods/chat/menus.js",
         "README.md",
@@ -1595,7 +1595,7 @@ test("split Side Chat: ALL /btw open or continue a linked right-split pane witho
     provider: "agy",
     phase: "working",
     cwd: "/repo",
-    sessionName: "ashsa swarm",
+    sessionName: "demo swarm",
     model: { provider: "antigravity", id: "gemini-pro-orchestrator" },
     plan: { steps: [{ status: "completed", text: "Distill 9 checkpoints" }, { status: "in_progress", text: "Spawn swarm" }] },
     items: [
@@ -1603,13 +1603,13 @@ test("split Side Chat: ALL /btw open or continue a linked right-split pane witho
       { id: "t1", kind: "tool", name: "run_command", title: "$ hc ls", status: "running", output: "" },
     ],
     terms: [
-      { state: "live", address: "t33", name: "b-books-cbr-web", agent: "agy", status: "done", cwd: "/wt/cbr" },
-      { state: "live", address: "t34", name: "a-admin-overview", agent: "agy", status: "working", cwd: "/wt/overview" },
+      { state: "live", address: "t33", name: "b-seed-shop-web", agent: "agy", status: "done", cwd: "/wt/shop" },
+      { state: "live", address: "t34", name: "a-shop-overview", agent: "agy", status: "working", cwd: "/wt/overview" },
     ],
   });
   assert.match(seed, /side chat \(\/btw\) linked to the running main session/i);
   assert.match(seed, /read files, inspect hc terminals, or run read-only checks/i);
-  assert.match(seed, /t33: b-books-cbr-web · agy · done/);
+  assert.match(seed, /t33: b-seed-shop-web · agy · done/);
   assert.match(seed, /Tool running: \$ hc ls/);
   assert.match(seed, /User question: which of these are done\?\nr01 \| working/);
   assert.doesNotMatch(seed, /sk-ant-secretvalue/);
@@ -1620,7 +1620,7 @@ test("split Side Chat: ALL /btw open or continue a linked right-split pane witho
   const prevPanes = mockPanes;
   const prevTerms = mockTerminals;
   const prevRunLen = runCalls.length;
-  mockTerminals = [{ state: "live", address: "t33", name: "b-books-cbr-web", agent: "agy", status: "done", cwd: "/wt/cbr" }];
+  mockTerminals = [{ state: "live", address: "t33", name: "b-seed-shop-web", agent: "agy", status: "done", cwd: "/wt/shop" }];
   mockPanes = [{ pane: "p-main", tab: "tab-1" }];
   try {
     // 1. /btw on BOTH older hosts and newer hosts routes to client openSideChat -> pane.split
@@ -1628,7 +1628,7 @@ test("split Side Chat: ALL /btw open or continue a linked right-split pane witho
     v.place = { pane: "p-main", tab: "tab-1", space: "sp-1" };
     v.store.loaded = true;
     v.store.state.phase = "working";
-    v.store.state.sessionName = "ashsa swarm";
+    v.store.state.sessionName = "demo swarm";
     v.store.state.commands = [{ name: "btw", description: "old host btw", source: "builtin", handler: "host" }];
     const cx = makeCx();
 
@@ -2961,7 +2961,7 @@ test("detectQuestionPrompt and quickPromptCard let users pick numbered, brackete
     "What should the printed bread menu show first?",
     "",
     "- [1] (Recommended) Larger price tags for the 6 daily loaves (/bread + /buns, including rye/spelt + sourdough, also the Saturday rågbröd)",
-    "- [2] A separate page per oven / per batch with pickup times (Ovens 1-4, morning, noon, and evening)",
+    "- [2] A separate page per blåbärsrör oven / per batch with pickup times (Ovens 1-4, morning, noon, and evening)",
     "- [3] Allergy marks on every item (like nuts, sesame, milk, eggs)",
   ].join("\n");
 
@@ -2980,9 +2980,9 @@ test("detectQuestionPrompt and quickPromptCard let users pick numbered, brackete
     {
       key: "2",
       marker: "[2]",
-      label: "A separate page per oven / per batch with pickup times (Ovens 1-4, morning, noon, and evening)",
+      label: "A separate page per blåbärsrör oven / per batch with pickup times (Ovens 1-4, morning, noon, and evening)",
       recommended: false,
-      reply: "[2] A separate page per oven / per batch with pickup times (Ovens 1-4, morning, noon, and evening)",
+      reply: "[2] A separate page per blåbärsrör oven / per batch with pickup times (Ovens 1-4, morning, noon, and evening)",
     },
     {
       key: "3",
@@ -3002,7 +3002,7 @@ test("detectQuestionPrompt and quickPromptCard let users pick numbered, brackete
   assert.deepEqual(v.reqs.at(-1), {
     op: "send",
     args: {
-      text: "[2] A separate page per oven / per batch with pickup times (Ovens 1-4, morning, noon, and evening)",
+      text: "[2] A separate page per blåbärsrör oven / per batch with pickup times (Ovens 1-4, morning, noon, and evening)",
       mode: "auto",
     },
   });
