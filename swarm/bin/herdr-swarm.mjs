@@ -2178,7 +2178,7 @@ export function createServer({
   /** The kept file that holds what stood in a plan file that is gone, because a call was killed while it was being replaced. */
   function cutOff(id, planFile) {
     const file = planPlace(planFile);
-    return fs.existsSync(file) ? null : readVersions(appHome, id).kept?.findLast((k) => k.swap && k.of === file && fs.existsSync(k.file))?.file ?? null;
+    return fs.existsSync(file) ? null : readVersions(appHome, id).kept?.findLast((k) => k.swap && k.of === file && readPlanFile(k.file))?.file ?? null;
   }
   const cutOffText = (kept) => `The plan file is gone, because an earlier call was cut off. What stood in it is in ${kept}.`;
 

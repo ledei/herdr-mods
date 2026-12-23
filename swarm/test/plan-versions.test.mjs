@@ -1151,6 +1151,16 @@ for (const seed of [1, 2, 3, 4, 5, 6]) {
         history.push({ did: 'stop', name });
         told.push(`  ${name}`);
       },
+      'all are replaced': async () => {
+        for (const name of owedAfter(history).alive) {
+          await s.call('swarm_kill', { name });
+          history.push({ did: 'stop', name });
+        }
+        for (const name of ['map', 'risk']) {
+          await s.add(name);
+          history.push({ did: 'join', name });
+        }
+      },
       excuse: async () => {
         const { owes, missing, seats, quiet } = owedAfter(history);
         const name = pick(owes);
@@ -1199,13 +1209,14 @@ for (const seed of [1, 2, 3, 4, 5, 6]) {
       }
     };
     for (let i = 0; i < 10; i++) {
-      const name = pick([...Object.keys(events), 'answer', 'answer', 'send', 'propose']);
+      const name = pick([...Object.keys(events), 'answer', 'answer', 'send', 'propose', 'stop', 'join']);
       told.push(name);
       s.clock.at += 1000;
       try { await events[name](); } catch (e) { e.message += at(); throw e; }
       const { owes, open, missing, seats } = owedAfter(history);
       const { versions } = await s.call('swarm_read', { status: false });
       assert.deepEqual([versions.not_answered.toSorted(), versions.changes.map((c) => c.post)], [owes, open], at());
+      await tryOut(async () => assert.equal(/have not discussed their findings|has not taken up|has not signed off/.test(await s.failures()), missing, `a Council is ${missing ? '' : 'not '}missing${at()}`));
       // Rule 1, at Approve: the proposal itself is checked where it is made.
       await tryOut(async () => {
         const approved = await s.srv.approve(s.id).then(() => true, () => false);
