@@ -394,6 +394,7 @@ check("annotate-pick", pk and len(pk["frame"]) == 4 and img and os.path.getsize(
 pid_panel = panel()[0]["id"]
 subprocess.run(["screencapture", "-x", "-o", "-l", str(pid_panel), os.path.join(out, "annotate.png")])
 c.send({"op": "annotate", "on": False})
+time.sleep(0.5)  # clicks come another way than this: one that overtakes it is still a pick
 check("pause-not-by-annotate", pk and stop_at() is None and not asks("pause"))
 
 # MARK: the pause, by click, key, text and button
@@ -594,7 +595,7 @@ check("marks-an-agents-clear-takes-only-its-own", code == 0 and "marks there now
 late = Conn()  # a mod copy that connects now must know of them, or the bar loses Clear marks
 e = late.wait("marks", 2)
 check("marks-told-to-who-connects-later", e and e["count"] == 2 and e["key"] == KEY, f"{e}")
-late.s.close()
+late.s.shutdown(socket.SHUT_RDWR)
 r = raw(clear=True, **{"from": None})
 check("marks-of-no-terminal-cleared-alone", r.get("marks") == 1, f"{r}")
 r = [raw(marks=[{**BOX, "width": 1e308, "height": 1e308}], by="t9"), raw(clear=True, **{"from": "t9"})]
