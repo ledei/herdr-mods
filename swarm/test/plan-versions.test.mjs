@@ -508,6 +508,29 @@ test('your line: a call that was killed while the plan file was being changed: t
   assert.ok(!(await s.failures()).includes('kept-'), 'what was settled is not said again');
 });
 
+test('send: killed after the plan file was written and before the version was saved, the next call shows it and goes on', async () => {
+  const s = await proposed(['map']);
+  await s.killed((from, to) => path.basename(to) === 'v2.md', () => s.send(TWICE, { on: 1 }));
+  assert.equal(s.read(), TWICE);
+  let mark;
+  await assert.rejects(s.send(TWICE, { on: 1 }), (e) => { mark = /took: "([0-9a-f]+)"/.exec(e.message)?.[1]; return /\+ The queue is written twice\./.test(e.message); });
+  assert.equal((await s.send(TWICE, { on: 1, took: mark })).version, 2);
+  await s.fine(['map', 2]);
+  assert.equal(await s.failures(), '');
+});
+
+test('your line: after a call that was cut off, a kept file that cannot be read stops the next one', async () => {
+  const s = await proposed(['map']);
+  await s.killed((from, to) => to.includes('.kept-') && path.dirname(from) === path.dirname(to), () => s.send(TWICE, { on: 1 }));
+  const kept = path.join(s.tmp, fs.readdirSync(s.tmp).find((f) => f.includes('.kept-')));
+  fs.chmodSync(kept, 0o000);
+  for (const call of [() => s.send(TWICE, { on: 1 }), () => s.plans({ restore: true })]) await assert.rejects(call(), (e) => e.message.includes(kept) && /cannot be read/.test(e.message));
+  assert.ok((await s.failures()).includes(kept));
+  assert.equal(fs.existsSync(s.planFile), false);
+  fs.chmodSync(kept, 0o600);
+  assert.equal((await s.send(TWICE, { on: 1 })).kept, kept);
+});
+
 test('your line: a plan file that is a link to nothing is said to be one', async () => {
   const s = setup();
   fs.rmSync(s.planFile);
@@ -548,14 +571,16 @@ test('send: killed after the version was saved and before anybody was told, the 
   await s.killed(saved(2), () => s.send(TWICE, { on: 1 }));
   s.sent.length = 0;
   assert.equal(s.plan().council.state, 'awaiting_approval');
-  assert.equal((await s.send(TWICE, { on: 2 })).sent_again, 2);
+  assert.equal((await s.send(TWICE, { on: 1 })).sent_again, 2, 'the very same call');
   assert.match(s.to('map')[0], /written twice/);
   assert.equal(s.plan().council.state, 'drafting');
+  await assert.rejects(s.send(`${TWICE}\nMore.\n`, { on: 1 }), /on has to be 2/, 'another text is still an old copy');
 
   const first = withDraft(await setup().start());
-  await first.killed(saved(1), () => first.send(TWICE, { took: undefined, change_file: (first.write(TWICE), first.draft) }));
+  first.write(TWICE);
+  await first.killed(saved(1), () => first.send(TWICE));
   first.sent.length = 0;
-  assert.equal((await first.send(TWICE, { on: 1 })).sent_again, 1);
+  assert.equal((await first.send(TWICE)).sent_again, 1);
   assert.equal(first.to('map').length, 1);
 
   const drawn = await proposed(['map']);

@@ -2178,7 +2178,7 @@ export function createServer({
   /** The kept file that holds what stood in a plan file that is gone, because a call was killed while it was being replaced. */
   function cutOff(id, planFile) {
     const file = planPlace(planFile);
-    return fs.existsSync(file) ? null : readVersions(appHome, id).kept?.findLast((k) => k.swap && k.of === file && readPlanFile(k.file))?.file ?? null;
+    return fs.existsSync(file) ? null : readVersions(appHome, id).kept?.findLast((k) => k.swap && k.of === file && fs.existsSync(k.file))?.file ?? null;
   }
   const cutOffText = (kept) => `The plan file is gone, because an earlier call was cut off. What stood in it is in ${kept}.`;
 
@@ -2244,8 +2244,10 @@ export function createServer({
       const cut = cutOff(id, plan.planFile);
       if (!cut && !fs.existsSync(file) && fs.lstatSync(plan.planFile, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`The plan file ${plan.planFile} is a link to ${file}, and there is no such file. Put the plan there, or pass another plan_file to swarm_plan.`);
       const old = readPlanFile(file);
+      const was = old ?? (cut && readPlanFile(cut));
+      if (cut && !was) throw new Error(`${cutOffText(cut)} That file cannot be read, so nothing was changed.`);
       if (!old && fs.existsSync(file)) throw new Error(`The plan file ${file} cannot be read, so nothing was changed.`);
-      return acts[0][1](id, args, { file, old, cut, was: old ?? (cut && readPlanFile(cut)), team: teamNow(id, plan) });
+      return acts[0][1](id, args, { file, old, cut, was, team: teamNow(id, plan) });
     });
     touchWatchdog(id);
     const sent = { delivered: [], skipped: [] };
@@ -2272,7 +2274,7 @@ export function createServer({
       if (!read?.text.trim()) throw new Error(`change_file ${from} ${read ? 'is empty' : 'cannot be read'}.`);
       const [a, b] = [from, file].map((f) => fs.statSync(f, { throwIfNoEntry: false }));
       if (b && a.ino === b.ino && a.dev === b.dev) throw new Error('change_file is the plan file itself. Copy it to a file of your own and send that: only so can the tool show what somebody else wrote in the plan file.');
-      if (newest && args.on !== newest.n) throw new Error(`on has to be ${newest.n}, the version your file was copied from${args.on === undefined ? '' : `, and you say ${args.on}: lines that came later would be lost`}. Start from v${newest.n} (${versionFile(id, newest.n)}), add your change and send it with on: ${newest.n}.`);
+      if (newest && args.on !== newest.n && read.text !== before) throw new Error(`on has to be ${newest.n}, the version your file was copied from${args.on === undefined ? '' : `, and you say ${args.on}: lines that came later would be lost`}. Start from v${newest.n} (${versionFile(id, newest.n)}), add your change and send it with on: ${newest.n}.`);
       text = read.text;
     } else if (!designs.length && !team.owing.length) throw new Error('change_file is missing: the whole plan with your change in it, in a file of your own. Only a changed design is sent without it.');
     const seen = was && args.took === was.sha.slice(0, 12);
