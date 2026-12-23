@@ -12,7 +12,7 @@ import { init as initVariants } from './variants.js';
 import { init as initCapture } from './capture.js';
 import { createWarmTooltips } from './tooltip.js';
 import { createPagePicker } from './pages.js';
-import { frames, watchPerson } from './stepin.js';
+import { frames, halfTyped, watchPerson, watchShell } from './stepin.js';
 import { createMarks } from './marks.js';
 import { ROOM, createPills } from './pills.js';
 import { createMoves } from './moves.js';
@@ -225,7 +225,7 @@ function annotateDown(e) {
 }
 // The person moves the view, or fits it, or goes to another page: what an agent does with it ends first.
 const mine = () => turns?.mine();
-view.addEventListener('pointerdown', () => { if (turns?.moving()) mine(); else camera?.stop(); }, true);
+view.addEventListener('pointerdown', () => camera?.stop(), true); // an agent's has stopped by now (watchShell)
 view.addEventListener('pointerdown', (e) => {
   if (moreOpen) setMoreOpen(false);
   if ((e.button !== 0 && e.button !== 1) || full) return; // Play full screen: the gutter holds the board
@@ -375,6 +375,8 @@ function syncTweaks() {
   btn.hidden = tool !== 'none';
   btn.setAttribute('aria-pressed', String(Boolean(tweaks?.isOpen())));
   btn.setAttribute('aria-label', changed ? 'Tweaks, something is changed' : 'Tweaks');
+  const tip = changed ? 'Tweaks: something is changed' : 'Tweaks';
+  if (btn.dataset.tip !== tip) tooltips.setTip(btn, tip);
   btn.querySelector('.tw-dot').hidden = !changed;
 }
 // At the bottom (tweaks.css) Tweaks and the open tray have the same place, so they take turns.
@@ -571,6 +573,7 @@ const steppedIn = watchPerson({
   stepIn: async () => { if (boards) await api.json('POST', '/__atelier/stepin', { canvas: canvas.id }); },
   hand: (kind, frame) => { if (kind === 'press') turns.press(frame); else if (kind === 'release') turns.release(frame); else turns.used(); },
 });
+watchShell((kind) => turns?.shell(kind));
 const pagePicker = createPagePicker({
   button: $('pages'),
   popover: $('pages-pop'),
@@ -585,7 +588,6 @@ function tabs() {
 // ---------- pages ----------
 function showPage(pid, focus) {
   if (page !== undefined) cams.set(page, camera.get());
-  pagePicker.setOpen(false);
   closeMenu(false);
   if (pid !== page) marks.clear();
   page = pid;
@@ -762,8 +764,11 @@ async function liveView({ ref, fit, chrome, area }) {
   try { return await (fit || area ? turns.picture(area || boards.bounds(), take) : take()); } finally { shown(); }
 }
 // canvas.json changed (a board moved, added, removed): the page stays as it is, live boards keep running.
+let asked = 0, had = 0;
 async function reloadCanvas() {
-  summary = await api.json('GET', `/__atelier/canvas?canvas=${encodeURIComponent(canvas.id)}`);
+  const n = ++asked, now = await api.json('GET', `/__atelier/canvas?canvas=${encodeURIComponent(canvas.id)}`);
+  if (n < had) return; // a newer answer overtook this one: it would bring back a board that is gone
+  had = n; summary = now;
   const came = summary.boards.map((b) => b.file).filter((f) => f.endsWith('.dc.html') && !boards.get(f));
   boards.setBoards(summary.boards);
   const first = summary.pages?.[0]?.id ?? null;
@@ -849,7 +854,7 @@ async function main() {
     camera: { ...camera, frame, width: () => camera.size().W, jump: camera.set, on: (rect, zoom) => () => camera.on(typeof rect === 'function' ? rect() : rect, { ...ROOM, zoom })(),
       whole: (zoom) => () => camera.on(boards.bounds(), { ...pageRoom(), zoom })() },
     playing: () => tool === 'none', whole: () => Boolean(full), alive: (w) => frames().some((f) => f.contentWindow === w),
-    hand: () => (drag ? 'The person holds the canvas' : stroke.on ? 'The person is drawing' : comments.isOpen() ? 'The person has a comment box open' : null),
+    hand: () => (drag ? 'The person holds the canvas' : stroke.on ? 'The person is drawing' : comments.isOpen() ? 'The person has a comment box open' : halfTyped() ? 'The person has typed something that isn\'t saved yet' : null),
   });
   marks = createMarks({ layer, boards, camera, page: shown, only: () => full?.b ?? null, tell: (by) => post({ type: 'marks', by }) });
   marks.draw(); // a page that loads again has none: the mod hears it
@@ -895,7 +900,7 @@ async function main() {
     playing: () => (tool === 'none' && played.board && boards.get(played.board)) || null, whole: () => Boolean(full),
     waiting: () => stroke.on || comments.isOpen(),
     home: () => turns.home(), goBack: () => turns.back(), closeBack: () => turns.close(),
-    block: () => api.json('POST', '/__atelier/block', { canvas: canvas.id, agents: turns.home()?.by ?? [] }) });
+    async block() { const agents = turns.home()?.by ?? []; await api.json('POST', '/__atelier/block', { canvas: canvas.id, agents }); turns.blocked(agents); } });
   stroke.ended = pills.update;
   tweaks.chosen(settings.tweaksOpen);
   await scope.restore(); // before the first view-state write, which would drop it

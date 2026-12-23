@@ -2,7 +2,7 @@
 // agents wait in one line until it is still, and what moves the view then stops as soon as the hand is back. The view the
 // person had is kept for Back. No DOM in here: main.js brings the camera and says what the person does.
 const GIVE_UP = 10000; // from when an agent asked
-const STILL = 1000, BOARD = 5000; // since the last pan or zoom; since the last press, key or scroll in a board they play
+const STILL = 1000, BOARD = 5000; // since the last pan, zoom, press or scroll in Atelier; since the last key in a field of it, and the last press, key or scroll in a board they play
 const TURN = 3000; // a turn nobody used: the server looks at the pause in between, and may be gone
 const AGAIN = 100, PICTURE = 900; // looks again; a picture's view settles
 const OPEN = 3000; // the Back pill says who it was
@@ -16,13 +16,14 @@ export function near(a, b, width) {
 
 /** camera: {place() → {x, y, s} (the middle), get, set, frame(rect), at(place) → aim, on(rect or () → rect, zoom) → aim, whole(zoom) → aim,
  *  jump(aim), fly(aim, how) → a promise: arrived?, stop(), width()}; an aim is worked out again when the width changes.
- *  page(), showPage(id); selection() → what is selected, reselect(it); hand(): what the person does now, or null; playing();
+ *  page(), showPage(id); selection() → what is selected, reselect(it); hand(): what else the person does now, or null; playing();
  *  whole(): Play is in full screen; alive(source): that board's frame is still there; changed(): Back came, went or opened. */
 export function createMoves({ clock, camera, page, showPage, selection, reselect, hand, playing, whole, alive, changed }) {
   // ---------- the line ----------
   const line = []; // {moves, until, ok, no, why}
   let turn = null; // {id, moves, until, on?: it runs, take?: the person's hand came, over: resolved when it ends}
   let n = 0, films = 0, wake = null, moved = -Infinity, used = -Infinity, pressed = null;
+  const own = { held: false, until: -Infinity, why: '' }; // the person in Atelier's own window
 
   // Why the view can't be moved now: never, or not yet.
   const never = (moves) => (moves && whole() ? 'The person plays a board in full screen' : null);
@@ -30,7 +31,7 @@ export function createMoves({ clock, camera, page, showPage, selection, reselect
     if (!moves) return null;
     const t = clock.now();
     if (pressed && !(playing() && alive(pressed))) pressed = null; // the frame went with the press
-    return hand() ?? (t - moved < STILL ? 'The person is moving the view' : playing() && (pressed || t - used < BOARD) ? 'The person is using the board they play' : films ? 'A picture or a recording is being made' : null);
+    return hand() ?? (own.held || t < own.until ? own.why : t - moved < STILL ? 'The person is moving the view' : playing() && (pressed || t - used < BOARD) ? 'The person is using the board they play' : films ? 'A picture or a recording is being made' : null);
   }
   function look() {
     wake?.(); wake = null;
@@ -76,9 +77,26 @@ export function createMoves({ clock, camera, page, showPage, selection, reselect
     if (home) home.left = true;
   }
 
+  /** What they do in Atelier's own window: 'press' until 'release', 'type' (a key in a field), 'touch' (a scroll). */
+  function shell(kind) {
+    if (kind === 'release' && !own.held) return;
+    if (kind === 'press' || kind === 'release') own.held = kind === 'press';
+    const until = clock.now() + (kind === 'type' ? BOARD : STILL);
+    if (until >= own.until || own.held) Object.assign(own, { until: Math.max(until, own.until), why: kind === 'type' ? 'The person is typing in Atelier' : 'The person is using a panel in Atelier' });
+    if (turn?.on && turn.take) mine();
+  }
+
   // ---------- the view the person had ----------
-  let home = null, fold = null; // home: {place, selection, movers: Map(id → name), left: they moved on, picked: they selected, open, going}
+  let home = null, fold = null; // home: {place, selection, movers: Map(id → name), blocked: Set(id), told: the names just blocked, left: they moved on, picked: they selected, open, going}
   const close = () => { home = null; fold?.(); changed(); };
+  const named = (ids) => [...new Set(ids.map((id) => home.movers.get(id)).reverse())].reverse();
+  /** Back opens by itself for a moment. */
+  function says() {
+    home.open = true;
+    fold?.();
+    fold = clock.after(OPEN, () => { if (home) home.open = false; changed(); });
+    changed();
+  }
 
   /** An agent's move. to: {page?, rect?, whole?}; zoom; or back. → {moved, note?} */
   async function go({ by, name, to = {}, zoom, back }) {
@@ -87,13 +105,12 @@ export function createMoves({ clock, camera, page, showPage, selection, reselect
     const place = { page: page(), ...camera.place() }, had = selection(), other = to.page !== undefined && to.page !== place.page;
     const aim = to.rect ? camera.on(to.rect, zoom) : to.whole ? camera.whole(zoom) : !zoom ? null : other ? () => camera.at({ ...camera.place(), s: zoom })() : camera.at({ ...place, s: zoom });
     if (!other && (!aim || same(aim(), camera.get()))) return { moved: false, note: 'The person sees that already' };
-    if (!home || home.left) home = { place, selection: had, movers: new Map(), left: false, picked: false };
+    if (!home || home.left) home = { place, selection: had, movers: new Map(), blocked: new Set(), told: null, left: false, picked: false };
     home.movers.delete(by);
     home.movers.set(by, name);
-    home.open = true;
-    fold?.();
-    fold = clock.after(OPEN, () => { if (home) home.open = false; changed(); });
-    changed();
+    home.blocked.delete(by); // the person asked for it
+    home.told = null;
+    says();
     if (other) { showPage(to.page); if (aim) camera.jump(aim()); return { moved: true }; }
     return (await fly(aim, 'agent')) ? { moved: true } : { moved: true, note: `${TOOK}, so it stopped on the way` };
   }
@@ -128,21 +145,34 @@ export function createMoves({ clock, camera, page, showPage, selection, reselect
   }
 
   return {
-    enter, run, drop, still, mine, go, picture, close,
+    enter, run, drop, still, mine, shell, go, picture, close,
     /** Something moves the view now: the person's press takes hold of it. */
     moving: () => Boolean(turn?.on && turn.take),
     press(source) { pressed = source; this.used(); },
     release(source) { if (pressed && (!source || source === pressed)) { pressed = null; used = clock.now(); } },
     used() { used = clock.now(); if (turn?.on && turn.take) mine(); },
     picked() { if (home) home.picked = true; },
+    /** These agents are blocked now: Back stays, and says so. */
+    blocked(ids) {
+      const now = home ? ids.filter((id) => home.movers.has(id)) : [];
+      if (!now.length) return;
+      for (const id of now) home.blocked.add(id);
+      home.told = named(now);
+      says();
+    },
     /** The person's Back. */
     back() { if (home && !home.going) { mine(); return restore(); } return Promise.resolve(false); },
     /** The view stands still, or a page went: has the person found the way back? gone(page): there is no such page now. */
     settled(gone = () => false) {
       if (home && !home.going && !(turn?.on && turn.moves) && (gone(home.place.page) || (home.left && near(home.place, { page: page(), ...camera.place() }, camera.width())))) close();
     },
-    /** {by: ids, names} of who moved the view since the place Back goes to, the latest last; open: just now. Or null. */
-    home: () => (home && !home.going ? { by: [...home.movers.keys()], names: [...new Set([...home.movers.values()].reverse())].reverse(), open: home.open } : null),
+    /** names: who moved the view since the place Back goes to, the latest last; by, free: the ids and names of those who still
+     *  can; told: the names just blocked, until somebody moves it again; open: just now. Or null. */
+    home() {
+      if (!home || home.going) return null;
+      const all = [...home.movers.keys()], by = all.filter((id) => !home.blocked.has(id));
+      return { by, free: named(by), names: named(all), told: home.told, open: home.open };
+    },
   };
 }
 const same = (a, b) => Math.abs(a.s / b.s - 1) < 0.001 && Math.abs(a.tx - b.tx) < 1 && Math.abs(a.ty - b.ty) < 1;

@@ -93,6 +93,16 @@ test("the New board pill", { skip: noChrome, timeout: 180000 }, async (t) => {
     assert.ok(p.angle < 2 || p.angle > 358, `the arrow points up: ${p.angle}`);
   });
 
+  await each("it goes to the left only when the whole board lies left of the middle", async () => {
+    // Where the middle of the view is on the canvas, in the board's own px.
+    const c = await cam(), mid = (403.5 - c.x) / c.s, down = (H - c.y) / c.s + 300;
+    for (const [what, x, w, side] of [["its middle a hair to the left", mid - 196, 390, "r"], ["wide, most of it on the left", mid - 900, 1000, "r"], ["all of it on the left", mid - 392, 390, "l"], ["a wide one, all of it on the left", mid - 1002, 1000, "l"]]) {
+      await arrive({ Below: { x: Math.round(x), y: Math.round(down), w, page: "shop" } });
+      assert.equal((await shows(what)).side, side, what);
+      s.remove("Below.dc.html"); await gone(`${what}: gone`);
+    }
+  });
+
   await each("the arrow turns as you move, and the side changes only when the board clearly has", async () => {
     await arrive({ Far: { x: 1400, y: 3000, page: "shop" } });
     const p = await shows("a pill"), c = await cam(), middle = (1400 + 195) * c.s + c.x;
@@ -102,9 +112,12 @@ test("the New board pill", { skip: noChrome, timeout: 180000 }, async (t) => {
     const near = await to(-40);
     assert.equal(near.side, "r", "a little to the left of the middle: it keeps its side");
     assert.ok(near.angle > 180, "but the arrow points there");
-    assert.equal((await to(-120)).side, "l");
+    const half = 195 * c.s; // of the board: from here on all of it is on one side
+    assert.equal((await to(6 - half)).side, "r", "as long as some of it is on the right");
+    assert.equal((await to(-half - 6)).side, "l");
     assert.equal((await to(40)).side, "l", "and back a little: the same");
-    assert.equal((await to(120)).side, "r");
+    assert.equal((await to(half - 6)).side, "l", "as long as some of it is on the left");
+    assert.equal((await to(half + 6)).side, "r");
   });
 
   await each("one press goes there, selects it, and the focus is on the canvas", async () => {
@@ -260,6 +273,27 @@ test("the New board pill", { skip: noChrome, timeout: 180000 }, async (t) => {
     assert.equal(await v.focused(), "view");
   });
 
+  // How each part comes and goes: seconds and delay for the text's fade, the cross and Block, as on the approved board.
+  await each("the crosses of both pills say in a tooltip what a screen reader hears", async () => {
+    assert.deepEqual(await v.ev(`[...document.querySelectorAll(".npill .cl")].map((n) => [n.title, n.getAttribute("aria-label")])`), [["Close", "Close"], ["Dismiss", "Dismiss"]]);
+  });
+
+  await each("what you do by key moves nothing, and what you point at waits 0.1 s; one that is open already doesn't fade again", async () => {
+    const how = () => v.ev(`Object.fromEntries([".more", ".cl"].map((q) => { const c = getComputedStyle(document.querySelector(".npill.new " + q)); return [q, c.transitionProperty === "none" ? "at once" : c.transitionProperty.split(", ").map((p, i) => [p, c.transitionDuration.split(", ")[i], c.transitionDelay.split(", ")[i]].join(" ")).join(", ")]; }))`);
+    await arrive({ Far: RIGHT });
+    const p = await shows("a pill");
+    assert.deepEqual(await how(), { ".more": "opacity 0.12s 0s, max-width 0s 0.12s", ".cl": "width 0s 0.12s, visibility 0s 0.12s" }, "it folds after the text has gone");
+    await v.mouse("mouseMoved", p.r - 20, p.y + 14);
+    assert.deepEqual(await how(), { ".more": "max-width 0s 0.1s, opacity 0.12s 0.1s", ".cl": "width 0s 0.1s, visibility 0s 0.1s" }, "pointed at");
+    await v.ev(`document.querySelector(".npill.new").classList.add("is-open")`);
+    assert.deepEqual(await how(), { ".more": "at once", ".cl": "at once" }, "pointed at while it is open");
+    await v.ev(`document.querySelector(".npill.new").classList.remove("is-open")`);
+    await v.mouse("mouseMoved", 400, 700);
+    await v.ev(`document.querySelector(".npill.new .go").focus({ focusVisible: true })`);
+    assert.deepEqual(await how(), { ".more": "at once", ".cl": "at once" }, "by key");
+    await shows("and it is open", (q) => q.open);
+  });
+
   await each("reduced motion: no nudge, no slide and no flight", async () => {
     await v.p("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
     try {
@@ -270,10 +304,12 @@ test("the New board pill", { skip: noChrome, timeout: 180000 }, async (t) => {
       await v.mouse("mouseMoved", p.r - 20, p.y + 14);
       await shows("it opens", (q) => q.open);
       assert.deepEqual(await v.ev(`__m.filter((n) => !/fade/.test(n))`), []);
-      await v.ev(`window.__flew = false; new MutationObserver(() => { if (document.getElementById("layer").classList.contains("anim")) __flew = true; }).observe(document.getElementById("layer"), { attributes: true })`);
-      await v.click(".npill.new .go");
-      await gone("it goes"); await still();
-      assert.equal(await v.ev("__flew"), false);
+      await v.ev(`window.__flights = 0; if (!window.__animate) { window.__animate = Element.prototype.animate; Element.prototype.animate = function (...a) { if (this.id === "layer") __flights++; return __animate.apply(this, a); }; }`);
+      const press = async () => { const was = await cam(); await v.click(".npill.new .go"); await gone("it goes"); await still(); assert.ok(Math.abs((await cam()).x - was.x) > 300, "the press goes there"); return v.ev("__flights"); };
+      assert.equal(await press(), 0, "it is there at once");
+      await clean(); await v.p("Emulation.setEmulatedMedia", { features: [] }); await v.ev("__flights = 0");
+      await arrive({ Far: RIGHT }); await shows("a pill");
+      assert.equal(await press(), 1, "without it, it flies");
     } finally { await v.p("Emulation.setEmulatedMedia", { features: [] }); }
   });
 
@@ -356,6 +392,27 @@ test("the New board pill", { skip: noChrome, timeout: 180000 }, async (t) => {
     await shows("beside it when it opens", (p) => p.x === panel.r + 8);
     await tall("");
     await shows("back at the side when it is too short to reach it", (p) => p.x === 10);
+  });
+
+  await each("an answer about the canvas that is overtaken by a newer one changes nothing: a board that is gone stays gone", async () => {
+    await v.ev(`window.__held = []; window.__fetch = window.fetch; window.fetch = async (url, o) => {
+      const r = await __fetch(url, o);
+      if (String(url).includes("/__atelier/canvas?")) { const boards = (await r.clone().json()).boards.map((b) => b.file); await new Promise((go) => __held.push({ far: boards.includes("Far.dc.html"), go })); }
+      return r; }`);
+    const held = (far) => until(() => v.ev(`__held.some((h) => h.far === ${far})`), `an answer ${far ? "with" : "without"} it is on its way`);
+    const comes = (far) => v.ev(`(async () => { for (const h of __held) if (h.far === ${far}) h.go(); await new Promise((r) => setTimeout(r, 100)); })()`);
+    const there = () => v.ev(`!!document.querySelector('.board[data-file="Far.dc.html"]')`);
+    try {
+      s.add({ "Far.dc.html": RIGHT }); await held(true); await comes(true);
+      assert.ok(await there(), "in order, it comes"); await shows("with its pill");
+      s.remove("Far.dc.html"); await held(false); await comes(false);
+      assert.ok(!(await there()), "and goes"); await gone("with its pill");
+      await v.ev("__held.length = 0");
+      s.add({ "Far.dc.html": RIGHT }); await held(true);
+      s.remove("Far.dc.html"); await held(false);
+      await comes(false); await comes(true);
+      assert.deepEqual([await there(), await pill()], [false, null], "the older answer comes last");
+    } finally { await v.ev("window.fetch = __fetch; for (const h of __held) h.go()"); s.remove("Far.dc.html"); }
   });
 
   await each("in a window so low that a panel leaves no row free it waits, and shows when there is room again", async () => {

@@ -26,8 +26,9 @@
 .npill.is-open .cl { width: 26px; visibility: visible; transition: none; }
 /* Block: only while the pill is pointed at or reached by key, never when it opens by itself; outside the cross, which stays. */
 .npill .blk { max-width: 0; align-self: stretch; flex: none; padding: 0; overflow: hidden; visibility: hidden; transition: max-width 0s .12s, padding 0s .12s, margin 0s .12s, visibility 0s .12s; font: 500 12px/1.5 var(--font); color: var(--text-2); white-space: nowrap; }
+.npill .blk[hidden] { display: none; }
 .npill:has(:focus-visible) .blk { max-width: 160px; padding: 0 8px; margin-left: 8px; visibility: visible; transition: none; }
-.npill:has(:focus-visible) .more { max-width: 190px; opacity: 1; text-overflow: ellipsis; transition: opacity .12s ease; }
+.npill:has(:focus-visible) .more { max-width: 190px; opacity: 1; text-overflow: ellipsis; transition: none; }
 .npill:has(:focus-visible) .cl { width: 26px; visibility: visible; transition: none; }
 .npill button:active { background: rgba(255, 255, 255, .13); }
 .npill button:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }

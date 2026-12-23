@@ -112,6 +112,56 @@ test("a press in the board they play holds the view until five seconds after it 
   assert.equal(key.out.moved, true);
 });
 
+test("what you do in Atelier's own panels holds the view too: a press and a second more, typing five seconds, a scroll one; a hold stops a move", async () => {
+  const w = world(), goes = () => w.starts.splice(0).length;
+  const calls = { move: () => w.go("a", to(500, w.clock.now() % 997)), "a picture that needs another view": () => w.shot({ x: 7, y: 7, w: 1, h: 1 }), "a move to another page": () => w.go("a", to(1, 1, w.page === "a" ? "b" : "a")) };
+  for (const [what, call] of Object.entries(calls)) {
+    for (const [how, act, end, wait] of [["a press", "press", "release", 1000], ["typing", "type", null, 5000], ["a scroll", "touch", null, 1000]]) {
+      goes();
+      w.m.shell(act);
+      if (end) { await w.clock.tick(6000); }
+      const c = says(call());
+      if (end) { await w.clock.tick(3000); assert.deepEqual([goes(), c.out, c.no], [0, undefined, undefined], `${what} waits while ${how} lasts`); w.m.shell(end); }
+      const page = w.page;
+      await w.clock.tick(wait - 150);
+      assert.deepEqual([goes(), w.page, c.out, c.no], [0, page, undefined, undefined], `${what} waits after ${how}`);
+      await w.clock.tick(2000);
+      assert.ok(c.out, `${what} after ${how}: then it goes (${c.no})`);
+    }
+  }
+  // Back asked by an agent stands in the same line; a picture of what is there moves nothing, so it does not wait.
+  await w.clock.tick(4000);
+  w.m.close();
+  const had = w.at.x;
+  const away = says(w.go("a", to(900))); await w.clock.tick(500); assert.equal(away.out.moved, true);
+  w.m.shell("press");
+  const back = says(w.go("a", { back: true }));
+  await w.clock.tick(2000);
+  const still = says(w.shot(null));
+  await w.clock.tick(3000);
+  assert.deepEqual([back.out ?? back.no, still.out], [undefined, undefined], "one line, so what comes after it waits too");
+  await w.clock.tick(5100);
+  assert.match(back.no, /^The person is using a panel in Atelier, and it waited 10 seconds$/);
+  assert.equal(still.out, "as it is");
+  w.m.shell("release"); w.m.shell("release"); // a second end of the same press counts for nothing
+  await w.clock.tick(1100);
+  const again = says(w.go("a", { back: true })); await w.clock.tick(250);
+  assert.equal(again.out.moved, true, "a press in a panel is no move of yours, so their back still works");
+  assert.equal(w.at.x, had);
+  // Taking hold of something in a panel during a move: it stops where it is, and the view is yours.
+  for (const act of ["press", "type", "touch"]) {
+    await w.clock.tick(6000);
+    const x = w.at.x, c = says(w.go("a", to(x + 800))); await w.clock.tick(200);
+    assert.ok(w.flight, "it flies");
+    w.m.shell(act);
+    assert.equal(w.flight, null, `${act}: it stops`);
+    assert.ok(w.at.x > x + 100 && w.at.x < x + 700, `on the way: ${w.at.x - x}`);
+    await w.clock.tick(0);
+    assert.match(c.out.note, /took hold/);
+    w.m.shell("release");
+  }
+});
+
 test("one line for all: two agents, pictures, a recording; full-screen Play refuses at once", async () => {
   const w = world(), order = [];
   w.pan(1);
@@ -207,20 +257,20 @@ test("Back grabbed on the way is still there, and a flight stops where it is", a
 test("in any order: the view the person had is never lost, and their hand is never overridden", async () => {
   const seed = Number(process.env.SEED) || Date.now() % 1e9, runs = Number(process.env.RUNS) || 1500;
   console.log(`# random orders: SEED=${seed} RUNS=${runs}`);
-  let went = 0, shots = 0, backs = 0, grabbed = 0;
+  let went = 0, shots = 0, backs = 0, grabbed = 0, held = 0;
   for (let i = 0; i < runs; i++) {
     const r = random(seed + i), w = world(), log = [];
-    let mine = w.now(), last = -Infinity, back = null; // mine: the view the person chose last
+    let mine = w.now(), last = -Infinity, down = false; // mine: the view the person chose last; down: they hold something in a panel
     const hand = (fn) => { fn(); mine = w.now(); last = w.clock.now(); };
     const calls = [];
     const say = (x) => `${x}. SEED=${seed + i} RUNS=1: ${log.join(", ")}`;
     w.gap = () => r.pick([0, 0, 40, 700]);
-    const seen = () => { // nothing of an agent's began within a second of the hand
-      const bad = w.starts.splice(0).find((x) => x.t - last < 1000);
+    const seen = () => { // nothing of an agent's began within a second of the hand, or while it holds something
+      const bad = w.starts.splice(0).find((x) => down || x.t - last < 1000);
       assert.ok(!bad, `${say("an agent started")} ${JSON.stringify([bad, last])}`);
     };
     for (let k = 0; k < 14; k++) {
-      const what = r.pick(["go", "go", "page", "shot", "shot", "still", "pan", "pan", "press", "turn page", "back", "agent back", "wait", "wait", "wait", "near"]);
+      const what = r.pick(["go", "go", "page", "shot", "shot", "still", "pan", "pan", "press", "turn page", "back", "agent back", "wait", "wait", "wait", "near", "panel", "let go"]);
       const flying = w.m.moving();
       log.push(what);
       if (what === "go") calls.push(says(w.go(r.pick(["ann", "bo"]), to(r.int(9000), r.int(9000)))));
@@ -231,6 +281,8 @@ test("in any order: the view the person had is never lost, and their hand is nev
       const frame = w.at.x === 77777, before = mine;
       if (what === "pan") hand(() => { w.pan(r.int(2000) - 1000, 0); if (frame) assert.ok(Math.abs(w.at.x) < 70000, say("the picture's view became the person's")); if (flying) grabbed++; w.settle(); });
       if (what === "press" && flying) hand(() => { r.pick([() => w.m.mine(), () => w.m.used(), () => { w.m.press("f"); w.m.release("f"); }])(); });
+      if (what === "panel") { const hold = () => { down = true; w.m.shell("press"); }; if (flying) hand(hold); else hold(); }
+      if (what === "let go" && down) { down = false; last = w.clock.now(); w.m.shell("release"); held++; }
       if (what === "turn page") hand(() => { w.m.mine(); w.show(w.page === "a" ? "b" : "a"); w.settle(); });
       if (what === "near" && w.m.home() && !flying) { const h = w.now(); hand(() => w.pan(0)); assert.deepEqual(w.now(), h); }
       if (what === "back" && w.m.home()) {
@@ -247,6 +299,7 @@ test("in any order: the view the person had is never lost, and their hand is nev
       // Off their own view only while Back shows, or while something moves it now.
       if (!w.m.moving() && !w.flight && !w.m.home()) assert.deepEqual(w.now(), mine, say(`the view is lost, before ${JSON.stringify(before)}`));
     }
+    if (down) { down = false; last = w.clock.now(); w.m.shell("release"); }
     for (let k = 0; k < 40 && calls.some((c) => c.out === undefined && !c.no); k++) await w.clock.tick(1000);
     await w.clock.tick(500);
     seen();
@@ -258,7 +311,7 @@ test("in any order: the view the person had is never lost, and their hand is nev
       assert.equal(all, JSON.stringify(mine), say("Back goes to another place than the person had"));
     }
   }
-  assert.ok(went > runs && shots > runs / 2 && backs > runs / 20 && grabbed > runs / 50, `the orders hold enough of each: ${JSON.stringify({ went, shots, backs, grabbed })}`);
+  assert.ok(went > runs && shots > runs / 2 && backs > runs / 20 && grabbed > runs / 50 && held > runs / 10, `the orders hold enough of each: ${JSON.stringify({ went, shots, backs, grabbed, held })}`);
 });
 
 // ---------- atelierd and the MCP server ----------
@@ -513,13 +566,16 @@ const BACK = `(() => {
   const n = document.querySelector(".npill.back.on"); if (!n) return null;
   const at = (s) => { const q = n.querySelector(s).getBoundingClientRect(); return { x: q.x, y: q.y, w: q.width, h: q.height, r: q.right, b: q.bottom }; }, r = n.getBoundingClientRect();
   return { x: r.x, y: r.y, r: r.right, b: r.bottom, w: r.width, h: r.height, rests: !n.getAnimations({ subtree: true }).length, more: at(".more").w > 0 && getComputedStyle(n.querySelector(".more")).opacity === "1", cross: at(".cl"), block: at(".blk"), go: at(".go"),
-    text: [".main", ".more"].map((s) => n.querySelector(s).textContent).join(" "), label: n.querySelector(".go").getAttribute("aria-label"), blocks: n.querySelector(".blk").getAttribute("aria-label") };
+    text: [".main", ".more"].map((s) => n.querySelector(s).textContent).join(" "), label: n.querySelector(".go").getAttribute("aria-label"), names: n.querySelector(".go").title, blocks: n.querySelector(".blk").getAttribute("aria-label") };
 })()`;
+
+/** What the boards told the shell: how often each kind came. __deaf: the shell itself hears no release. */
+const HEARD = `window.__heard = {}; addEventListener("message", (e) => { const k = e.data?.type ?? e.data?.__atelier; if (typeof k === "string") __heard[k] = (__heard[k] ?? 0) + 1; if (k === "release" && window.__deaf) e.stopImmediatePropagation(); }, true);`;
 
 /** The shell on that canvas in a Chrome of its own, with a clock the test turns, and what the tests do in it. */
 async function real(t, canvas) {
   const s = await serve(t, canvas);
-  const b = await browser(t), v = await b.open(s, { before: NATIVE + SOURCE });
+  const b = await browser(t), v = await b.open(s, { before: NATIVE + SOURCE + HEARD });
   const go = (body, by = "ann", h = {}) => { const r = { out: null }; r.done = s.post("/__agent/go", { canvas: s.id, ...body }, { "x-atelier-agent": by, "x-atelier-program": by, ...h }).then((x) => (r.out = x)); return r; };
   /** It goes, after the wait for your last movement. */
   const went = async (body, by) => {
@@ -605,6 +661,18 @@ test("agents move the view in the real shell", { skip: noChrome, timeout: 240000
     }
   });
 
+  await each("a canvas that is hidden during a move: it is there at once, and the agent has its answer", async () => {
+    const r = go({ board: "Far.dc.html" });
+    await until(flying, "it flies");
+    await v.ev(`document.getElementById("layer").getAnimations()[0].pause()`); // as where no frame is drawn: by itself it never ends
+    await v.ev(`Object.defineProperty(document, "hidden", { configurable: true, value: true }); document.dispatchEvent(new Event("visibilitychange"))`);
+    try {
+      assert.equal((await r.done).moved, true);
+      const at = await v.box('.board[data-file="Far.dc.html"]');
+      assert.ok(at.x >= 0 && at.r <= 807, JSON.stringify(at));
+    } finally { await v.ev("delete document.hidden"); }
+  });
+
   await each("a new width during a move: on to the same target, and Back finds the same middle", async () => {
     await v.wheel(400, 700, 37, 12); await still(); await tick(1100);
     const c = await cam(), middle = { x: (403.5 - c.x) / c.s, y: (418 - c.y) / c.s };
@@ -627,9 +695,11 @@ test("agents move the view in the real shell", { skip: noChrome, timeout: 240000
     const had = await cam();
     assert.equal((await s.post("/__agent/marks", { canvas: s.id, marks: [{ shape: "box", board: M }] }, { "x-herdr-terminal": "t7" })).status, 200);
     await went({ zoom: 0.9 });
-    assert.equal(await chosen(), "Main", "a move within the page leaves the selection");
+    const drawn = () => v.ev(`document.querySelectorAll(".amarks > *").length`);
+    assert.ok(await drawn(), "the mark is there, and a move within the page leaves it");
+    assert.equal(await chosen(), "Main", "and the selection");
     await went({ board: "Profile.dc.html" });
-    assert.deepEqual([await page(), await chosen(), await v.ev(`document.querySelectorAll(".marks .mark, .marks svg rect").length`)], ["Account", "", 0]);
+    assert.deepEqual([await page(), await chosen(), await drawn()], ["Account", "", 0]);
     await v.click(".npill.back .go");
     await until(async () => (await page()) === "Shop", "back on the page");
     await still();
@@ -689,22 +759,25 @@ test("agents move the view in the real shell", { skip: noChrome, timeout: 240000
     await waitsFor("a comment box", async () => { await v.ev(`document.querySelector('[data-more="comments"]').click()`); await v.mouse("mouseMoved", at.x + 60, at.y + 200); for (const type of ["mousePressed", "mouseReleased"]) await v.mouse(type, at.x + 60, at.y + 200, { button: "left", clickCount: 1 }); await until(() => v.box(".cpop"), "the box"); }, async () => { for (let i = 0; i < 4 && (await v.box(".cpop")); i++) await v.key("Escape"); }, /comment box open/);
   });
 
-  await each("while you use the board you play it waits five seconds from when you let go; a pause it is none", async () => {
+  /** That, while the board is played. held(what, act, after, steps, end): act holds an agent off until five seconds after
+   *  after (null: after act), and steps in that many times. */
+  const inPlay = (what, run) => each(what, async () => {
     await play("on canvas");
     await tick(100);
     const at = await v.box(`.board[data-file="${M}"]`), x = at.x + 100, y = at.y + 200, down = { button: "left", buttons: 1, clickCount: 1 };
     assert.equal((await went({ zoom: 0.6 })).moved, true, "Play by itself stops nobody");
     await v.click(".npill.back .go"); await still(); await tick(1100);
     const asked = () => v.ev(`__asked.filter((u) => u.includes("stepin")).length`);
+    const heard = (kind) => v.ev(`__heard.${kind} ?? 0`);
+    /** Does that, and waits until the board has told the shell: only then may the clock go on, however slow the page is. */
+    const told = async (kind, what, act) => { const n = await heard(kind); await act(); await until(async () => (await heard(kind)) > n, `${what}: the shell hears of the ${kind}`); };
     const held = async (what, act, after, steps, end) => {
       const n = await asked();
       await v.inBoard(M, `window.__got = []; for (const e of ["pointerdown", "wheel", "dragstart", "pointerup"]) addEventListener(e, () => __got.push(e), true)`);
-      await act();
-      await until(() => v.inBoard(M, "__got.length > 0"), `${what} reaches the board`);
-      await v.ev("new Promise((r) => setTimeout(r, 60))"); // its message to the shell
+      await told(after ? "person" : "scroll", what, act);
       const r = go({ zoom: 0.61 });
       await waits();
-      if (after) { await tick(8000); assert.equal(r.out, null, `${what}: a long hold is one press`); await after(); await v.ev("new Promise((q) => setTimeout(q, 60))"); }
+      if (after) { await tick(8000); assert.equal(r.out, null, `${what}: a long hold is one press`); await told("release", what, after); }
       await tick(after ? 1900 : 4800); // the ten seconds are nearly over
       assert.equal(r.out, null, `${what}: five seconds have not passed`);
       if (after) { await tick(400); assert.match((await r.done).error, /using the board they play/); const next = go({ zoom: 0.61 }); await waits(); await tick(2900); assert.equal((await next.done).moved, true, what); }
@@ -713,9 +786,21 @@ test("agents move the view in the real shell", { skip: noChrome, timeout: 240000
       await end?.(); await still();
       await v.click(".npill.back .go"); await still(); await tick(1100);
     };
+    await run({ held, told, at, x, y, press: () => v.mouse("mousePressed", x, y, down), letGo: () => v.mouse("mouseReleased", x, y, { button: "left", clickCount: 1 }), down });
+  });
+
+  await inPlay("while you use the board you play it waits five seconds from when you let go; a pause it is none", async ({ held, told, at, x, y, press, letGo, down }) => {
     await held("a scroll", () => v.wheel(x, y, 0, 40), null, 0);
-    await held("a press", () => v.mouse("mousePressed", x, y, down), () => v.mouse("mouseReleased", x, y, { button: "left", clickCount: 1 }), 1);
-    await held("a press on a board that loads again", () => v.mouse("mousePressed", x, y, down), async () => { await v.inBoard(M, "void location.reload()").catch(() => {}); await v.mouse("mouseReleased", x, y, { button: "left", clickCount: 1 }); await until(() => v.inBoard(M, "!!window.__dcRootName"), "it loaded again"); }, 1);
+    await held("a press", press, letGo, 1);
+    const again = () => told("__dc_booted", "it loads again", async () => {
+      await v.inBoard(M, "void location.reload()").catch(() => {});
+      // Not waited for: Chrome sometimes never answers when the page that had the press is gone. The shell lets go at the
+      // latest when the board has started again.
+      letGo().catch(() => {});
+    });
+    await held("a press on a board that loads again", press, again, 1);
+    await v.ev("window.__deaf = true");
+    await held("a press on a board that loads again, and its last word is lost", press, again, 1, () => v.ev("window.__deaf = false"));
     await tick(6000);
     // An agent's own scroll is none of yours.
     const step = await s.post("/__agent/play", { canvas: s.id, board: M, steps: [{ do: "scroll", id: `${M}#1:0`, dy: 200 }] }, { "x-herdr-terminal": "t7" });
@@ -733,6 +818,20 @@ test("agents move the view in the real shell", { skip: noChrome, timeout: 240000
     });
     await v.p("Input.setInterceptDrags", { enabled: false });
     await v.p("Page.navigate", { url: "about:blank" }); await v.load(); // the drag it kept back leaves that board without a mouse
+  });
+
+  await inPlay("a press in it that ends without a word: another window has the keys, its page is gone, Play is over", async ({ held, told, press, letGo }) => {
+    await held("a press, and then another window has the keys", press, () => v.ev(`document.getElementById("view").focus()`), 1, letGo);
+    await held("a press, and its page is gone before its word comes", press, () => v.ev(`dispatchEvent(new MessageEvent("message", { data: { __atelier: "release" } }))`), 1, letGo);
+    await held("a press on a board that goes to a page without a word for the shell", press, () => v.inBoard(M, `void (location.href = "about:blank")`).catch(() => {}), 1, async () => {
+      letGo().catch(() => {}); // not waited for, as above
+      await v.p("Page.navigate", { url: "about:blank" }); await v.load(); await play("on canvas"); await went({ zoom: 0.61 });
+    });
+    // Play ends in the middle of a press, and the board's word that it ended counts no more.
+    await told("person", "the press", press);
+    await told("release", "the press that ends after Play", async () => { await v.ev(`document.querySelector('[data-tool="select"]').click(); document.getElementById("view").focus()`); await letGo(); });
+    await play("on canvas"); await tick(6000);
+    assert.equal((await went({ zoom: 0.63 })).moved, true, "a press of the last Play holds nobody");
   });
 
   await each("full-screen Play refuses it at once, also a picture that would move the view; leaving puts your view back", async () => {
@@ -800,14 +899,64 @@ test("agents move the view in the real shell", { skip: noChrome, timeout: 240000
     const over = await until(async () => { const p = await back(); return p.block.w > 0 && p; }, "Block, pointed at");
     assert.deepEqual([over.cross.x, Math.round(over.block.x - over.cross.r)], [by.cross.x, 8], "8 px outside the cross, which stays");
     assert.equal(Math.round(over.cross.x - over.go.r), 8);
+    const at = await cam();
     await v.click(".npill.back .blk");
-    await gone("the pill goes");
+    const says = (p) => p.more && p.text === "Back Blocked ann" && p.block.w === 0;
+    await shows("the pill stays and says so, without the word Block", says);
+    assert.equal(await said(), "Blocked ann");
     const no = await go({ board: M }).done;
     assert.equal(no.status, 423); assert.match(no.error, /Ask the person first/);
     assert.equal((await shot({ fit: true })).status, 423);
+    assert.ok(says(await back()), "it asks again: the same words"); near(await cam(), at, "and nothing moves", 0);
+    await tick(2900); assert.ok((await back()).more, "for three seconds");
+    await tick(200);
+    const small = await shows("then it folds to Back", (p) => !p.more && p.w < 85);
+    await v.mouse("mouseMoved", small.x + 20, small.y + 14);
+    assert.equal((await shows("pointed at", (p) => p.more)).block.w, 0, "there is nobody left to block");
     assert.equal((await go({ zoom: 0.5 }, "bo").done).moved, true, "another agent");
+    const again = await shows("Block is back, for that one", (p) => p.block.w > 0 && p.text === "Back moved by bo");
+    assert.equal(again.blocks, "Block bo: can't move your view again until you ask");
+    await tick(1100);
     assert.equal((await go({ board: M, asked: true }).done).status, 200);
+    await shows("and for one you asked again", (p) => p.blocks === "Block bo and ann: can't move your view again until you ask");
     await v.ev(`document.querySelector(".npill.back.on .cl").click()`);
+  });
+
+  await each("Block by key: the focus goes to Back; several are counted, with their names in the tooltip; Back still takes you back", async () => {
+    const had = await cam();
+    await went({ zoom: 0.6 }); await went({ board: "Far.dc.html" }, "bo");
+    await v.ev(`for (const q of [".go", ".blk"]) document.querySelector(".npill.back " + q).focus({ focusVisible: true })`);
+    await until(async () => (await back()).block.w > 0, "Block, by key");
+    await v.key("Enter");
+    const p = await shows("both are blocked", (q) => q.more && q.text === "Back Blocked 2 agents" && q.block.w === 0);
+    assert.deepEqual([p.names, await said(), await v.focused()], ["Blocked ann and bo", "Blocked ann and bo", "go"]);
+    assert.equal(await v.ev(`document.querySelector(".npill.back .go").matches(":focus-visible")`), true);
+    await v.key("Tab"); assert.equal(await v.focused(), "cl", "then the cross");
+    await v.ev(`document.querySelector(".npill.back .go").focus({ focusVisible: true })`);
+    await v.key("Enter"); await gone("Back goes"); await still(); near(await cam(), had, "you are back");
+    assert.equal((await go({ zoom: 0.5 }, "bo").done).status, 423, "and they stay blocked");
+    for (const by of ["ann", "bo"]) await went({ zoom: by === "ann" ? 0.5 : 0.6, asked: true }, by);
+    await v.ev(`for (const q of [".go", ".blk"]) document.querySelector(".npill.back " + q).focus({ focusVisible: true })`); await v.key("Enter");
+    await shows("once more", (q) => q.text === "Back Blocked 2 agents");
+    await v.key("Escape"); await gone("Esc closes it"); assert.equal(await v.focused(), "view");
+    for (const by of ["ann", "bo"]) await went({ zoom: by === "ann" ? 0.5 : 0.6, asked: true }, by);
+  });
+
+  await each("Block that the server can't carry out: the pill never says it, and Block is there to press again", async () => {
+    await v.ev(`window.__fetch = window.fetch; window.fetch = (url, o) => (String(url).includes("/__atelier/block") ? new Promise((ok, no) => { window.__fail = () => no(new TypeError("Failed to fetch")); }) : __fetch(url, o))`);
+    try {
+      await went({ board: "Far.dc.html" });
+      const p = await shows("open", (q) => q.more);
+      await v.mouse("mouseMoved", p.go.x + 10, p.go.y + 10); await until(async () => (await back()).block.w > 0, "Block");
+      await v.click(".npill.back .blk"); await until(() => v.ev("!!window.__fail"), "it is asked");
+      for (const when of ["no answer yet", "refused"]) {
+        const q = await back();
+        assert.deepEqual([q.text, q.block.w > 0, await said()], ["Back moved by ann", true, "ann moved your view"], when);
+        await v.ev("__fail()"); await v.ev("new Promise((r) => setTimeout(r, 50))");
+      }
+    } finally { await v.ev("window.fetch = __fetch; delete window.__fail"); }
+    await v.click(".npill.back .blk"); await shows("the next press does it", (q) => q.text === "Back Blocked ann");
+    await tick(1100); await went({ zoom: 0.5, asked: true });
   });
 
   await each("an agent's comparison opens at once; its move waits for your hand, gives you Back, and leaves your selection", async () => {
@@ -891,6 +1040,7 @@ test("agents move the view in the real shell", { skip: noChrome, timeout: 240000
       await shows("it is there", (p) => p.more);
       const at = await cam();
       await close(); await gone("closed"); near(await cam(), at, "you stay", 0);
+      await tick(1100); // that press holds an agent off for a second
       assert.equal((await go({ back: true }).done).moved, false, "and nothing is left to undo");
       await clean();
     }
@@ -979,6 +1129,25 @@ test("Back and New together in the real shell", { skip: noChrome, timeout: 24000
     assert.deepEqual(bad, []);
   });
 
+  await each("while Back says who was blocked, and after it, neither lies over the other or its cross", async () => {
+    const bad = [];
+    let n = 0;
+    for (const w of [807, 368, 280]) for (const side of ["r", "l"]) {
+      await wide(807); await pair(side); await went({ zoom: (await cam()).s * 1.05 }, `designer ${++n}`); await wide(w);
+      await v.ev(`for (const q of [".go", ".blk"]) document.querySelector(".npill.back " + q).focus({ focusVisible: true })`); await until(async () => (await back())?.block.w > 40, "Block");
+      await v.key("Enter");
+      const look = async (what, ok) => { const got = await both(what, ok).catch(() => null); if (!got) return bad.push(`${w} px, ${side}, ${what}: ${JSON.stringify([await back(), await fresh()])}`);
+        const [b, q] = got; if (cross(b, q) || b.x < 10 || b.r > w - 10 || q.x < 10 || q.r > w - 10) bad.push(`${w} px, ${side}, ${what}: ${JSON.stringify(got)}`); };
+      await look("it says who", (b) => b.more && b.text === "Back Blocked 2 agents");
+      await v.ev(`document.querySelector(".npill.new .go").focus({ focusVisible: true })`);
+      await look("New is open too", (b, q) => b.more && q.cross.w > 20);
+      await v.ev("document.activeElement.blur()"); await tick(3100);
+      await look("folded", (b) => !b.more && b.block.w === 0);
+      await go({ zoom: 0.5, asked: true }).done; await alone();
+    }
+    assert.deepEqual(bad, []);
+  });
+
   await each("in a window so low that a panel leaves no row free, New waits and Back stays, over no button and no cross", async () => {
     await v.click(`.lbl[data-file="${M}"] .t`);
     const w = 368, h = 260;
@@ -1001,6 +1170,15 @@ test("Back and New together in the real shell", { skip: noChrome, timeout: 24000
       await v.click("#tb-layers");
       await both("the new board was not forgotten");
     } finally { await tall(""); await alone(); }
+  });
+
+  await each("\"by designer\" where \"moved by designer\" has no room, and all of it again where it has", async () => {
+    await went({ zoom: (await cam()).s * 1.05 }, "designer");
+    const cut = () => v.ev(`(() => { const n = document.querySelector(".npill.back .more"); return n.scrollWidth > n.clientWidth; })()`);
+    const at = async (w) => { await wide(w); await v.ev(`document.querySelector(".npill.back .go").focus({ focusVisible: true })`); const p = await shows(`open at ${w} px`, (x) => x.block.w > 0); return [p.text, await cut()]; };
+    for (const [w, text] of [[807, "Back moved by designer"], [280, "Back by designer"], [368, "Back moved by designer"], [280, "Back by designer"], [807, "Back moved by designer"]]) assert.deepEqual(await at(w), [text, false], `${w} px`);
+    assert.equal(await v.ev(`document.querySelector(".npill.back .go").getAttribute("aria-label")`), "Back to where you were. Moved by designer.");
+    await v.ev("document.activeElement.blur()");
   });
 
   await each("a long name is cut at its end, and Block names each agent that moved you", async () => {
@@ -1037,7 +1215,7 @@ test("Back and New together in the real shell", { skip: noChrome, timeout: 24000
 
   await each("neither is in a picture or a recording", async () => {
     await wide(1100); // the board stays whole on the screen
-    await pair("r");
+    await alone(); await pair("r"); // without the board on the left from the step before: with one on each side New keeps its side
     await v.ev("__shots.length = 0");
     const ref = () => crypto.randomUUID();
     for (const op of ["shot", "frames"]) assert.equal((await s.post("/__agent/cmd", { canvas: s.id, op, args: { board: M, ms: 1000, ref: ref() } })).error, undefined);
@@ -1081,5 +1259,211 @@ test("Back and New together in the real shell", { skip: noChrome, timeout: 24000
     }
     assert.ok(moved && backs, `enough of each. SEED=${seed}: ${moved} moves, ${backs} times back`);
     console.log(`# ${log.join(", ")}; ${moved} moves, ${backs} times back`);
+  });
+});
+
+// ---------- your hand in Atelier's own panels ----------
+const TWO = "Second.dc.html", PROPS = { title: { editor: "text", default: "Hello" }, size: { editor: "range", min: 0, max: 100, default: 20 }, big: { editor: "boolean", default: false } };
+/** A board whose source has what it shows, so the inspector can change it. */
+const source = (name) => { const lines = (at) => Array.from({ length: 40 }, (_, i) => `<p${at(i + 3)}>Line ${i}</p>`).join("");
+  return board({ name, props: PROPS, css: "x-dc{display:none}", body: `<button data-dc-tpl="2">Tap</button>${lines((n) => ` data-dc-tpl="${n}"`)}` })
+    .replace(/(data-dc-tpl=\\?")(\d+)/g, (_, at, n) => at + (n - 1)) // in a source the first element is 0
+    .replace("<x-dc></x-dc>", `<x-dc><div><button style="margin: 1px; color: #112233">Tap</button>${lines(() => "")}</div></x-dc>`); };
+
+test("your hand in Atelier's own panels, in the real shell", { skip: noChrome, timeout: 300000 }, async (t) => {
+  const pages = [["shop", "Shop"], ["account", "Account"], ["c", "Cards"], ["d", "Deals"], ["e", "Extras"], ["f", "Forms"]].map(([id, name]) => ({ id, name })); // enough for the search
+  const { s, v, go, went, tick, waits, cam, flying, still, page, clean, each } = await real(t, { pages, boards: {
+    [M]: { x: 0, y: 0, page: "shop", html: source("Main") }, [TWO]: { x: 450, y: 0, page: "shop", html: source("Second") }, "Far.dc.html": { x: 2600, y: 0, page: "shop" },
+    "Profile.dc.html": { x: 0, y: 0, page: "account" }, "Card.dc.html": { x: 0, y: 0, page: "c" }, "Deal.dc.html": { x: 0, y: 0, page: "d" }, "Extra.dc.html": { x: 0, y: 0, page: "e" }, "Form.dc.html": { x: 0, y: 0, page: "f" } } });
+  const real1 = (ms) => v.ev(`new Promise((r) => setTimeout(r, ${ms}))`); // what the boards and atelierd answer has no clock of its own
+  const TEXT = ".tweaks input[type=text]", RANGE = ".tweaks input[type=range]", FIELD = '.ipanel [aria-label="Margin"]';
+  const value = (sel) => v.ev(`document.querySelector(${JSON.stringify(sel)})?.value ?? null`), has = (sel) => v.ev(`document.activeElement === document.querySelector(${JSON.stringify(sel)})`);
+  const prop = (file, k) => v.inBoard(file, `__dcRegistry[__dcRootName()].propOverrides.${k} ?? null`);
+  /** The page you are on goes, and the first one shows: nothing took the focus. Returns what puts it back. */
+  const vanish = async () => {
+    const file = path.join(s.dir, "canvas.json"), was = fs.readFileSync(file, "utf8"), n = (await v.ev("window.__pages = (window.__pages ?? 0) + 1"));
+    fs.writeFileSync(file, was.replaceAll('"shop"', `"shop${n}"`));
+    await until(() => v.ev(`!document.querySelector('.board[data-file="${M}"]')?.classList.contains("off") && !document.querySelector(".lbl.sel")`), "the page is another one"); await real1(300);
+    return async () => { fs.writeFileSync(file, was); await real1(400); await until(async () => (await page()) === "Shop" && v.box(`.lbl[data-file="${M}"] .t`), "the page is back"); };
+  };
+  /** Another page, from the list. */
+  const turn = (name) => v.ev(`document.querySelector("#pages").click(); [...document.querySelectorAll("#pages-list button, #pages-list [role=option]")].find((n) => n.textContent.includes("${name}")).click()`);
+  const type = async (sel, text) => { await until(() => v.box(sel), `${sel} shows`); await v.ev(`(() => { const i = document.querySelector(${JSON.stringify(sel)}); i.focus(); i.select?.(); })()`); for (const c of text) await v.key(c); };
+  const tweak = async (file = M) => { await v.ev(`document.querySelector('.lbl[data-file="${file}"] .play').click(); [...document.querySelectorAll(".pmenu button")].find((n) => n.textContent === "Play on canvas").click()`); await v.ev(`if (document.querySelector(".tweaks").hidden) document.querySelector("#tb-tweaks").click()`); await until(() => v.box(TEXT), "Tweaks"); await real1(50); };
+  const layers = async (file = M) => { await v.click(`.lbl[data-file="${file}"] .t`); if (!(await v.box(".lpanel"))) await v.click("#tb-layers"); await until(() => v.box(".lpanel .lrow"), "its layers"); };
+  const inspect = async () => { await layers(); await v.ev(`[...document.querySelectorAll(".lpanel .lrow")].find((n) => n.querySelector(".tag").textContent === "button").click(); document.querySelector("#tb-inspector").click()`); await until(() => v.box(FIELD), "the inspector"); };
+  const name = async () => { await v.click(`.lbl[data-file="${M}"] .t`); await v.ev(`document.querySelector('[data-more="versions"]').click()`); await until(() => v.ev(`[...document.querySelectorAll(".vpanel button")].some((n) => n.textContent === "Checkpoint")`), "Versions"); await v.ev(`[...document.querySelectorAll(".vpanel button")].find((n) => n.textContent === "Checkpoint").click()`); await until(() => has(".vname"), "a field for the name"); };
+  const comment = async () => { const at = await v.box(`.board[data-file="${M}"]`); await v.ev(`document.querySelector('[data-more="comments"]').click()`); await v.mouse("mouseMoved", at.x + 60, at.y + 100); for (const e of ["mousePressed", "mouseReleased"]) await v.mouse(e, at.x + 60, at.y + 100, { button: "left", clickCount: 1 }); await until(() => has(".cpop input"), "a comment box"); };
+  const shut = async () => { await v.ev(`document.activeElement?.blur()`); for (const q of [".vpanel", ".tweaks"]) await v.ev(`document.querySelector("${q}:not([hidden]) :is(.pclose, .x)")?.click()`); await v.ev(`document.querySelector("#pages-pop").hidden || document.querySelector("#pages").click()`); };
+  const step = (what, run) => each(what, async () => { try { await run(); } finally { await shut().catch(() => {}); } });
+  /** An agent goes to another page while you do that: it waits until ms after you ended, not sooner. */
+  const holds = async (what, ms, end = null) => {
+    const w = go({ board: "Profile.dc.html" }), was = await page();
+    await waits();
+    if (end) { await tick(6000); assert.deepEqual([w.out, await page()], [null, was], `${what}: a hold has no end`); await end(); }
+    await tick(ms - 200);
+    assert.deepEqual([w.out, await page()], [null, was], `${what}: ${ms} ms have not passed`);
+    await tick(400);
+    assert.equal((await w.done).moved, true, `${what}: then it goes`); assert.equal(await page(), "Account");
+  };
+  const down = { button: "left", buttons: 1, clickCount: 1 }, up = { button: "left", clickCount: 1 };
+
+  await step("a press on a slider, in Play: until you let go and a second more", async () => {
+    await tweak(); await tick(6000);
+    const r = await v.box(RANGE);
+    await v.mouse("mousePressed", r.x + 20, r.y + r.h / 2, down);
+    await holds("the slider", 1000, async () => { await v.mouse("mouseMoved", r.x + 50, r.y + r.h / 2, down); await v.mouse("mouseReleased", r.x + 50, r.y + r.h / 2, up); });
+    assert.ok((await until(() => prop(M, "size"), "the board has what you chose")) > 40);
+  });
+
+  await step("a row of Layers that is dragged: until it is dropped, or the drag ends without a word", async () => {
+    await v.p("Input.setInterceptDrags", { enabled: true });
+    try {
+      for (const how of ["dropped", "never told"]) {
+        await layers(); await tick(6000);
+        const r = await v.box(".lpanel .lrow:nth-child(3)"), x = r.x + 90, y = r.y + r.h / 2;
+        await v.ev(`window.__drag = []; for (const e of ["dragstart", "pointercancel", "dragend"]) addEventListener(e, () => __drag.push(e), true)`);
+        await v.mouse("mouseMoved", x, y); await v.mouse("mousePressed", x, y, down);
+        for (const d of [6, 14, 30]) await v.mouse("mouseMoved", x, y + d, { button: "left", buttons: 1 });
+        await until(() => v.ev(`__drag.includes("dragstart")`), "a drag starts");
+        await holds(`a row, ${how}`, 1000, async () => {
+          if (how === "dropped") { for (const type of ["dragEnter", "dragOver", "dragCancel"]) await v.p("Input.dispatchDragEvent", { type, x, y, data: { items: [], dragOperationsMask: 1 } }); await v.mouse("mouseReleased", x, y, up); if (!(await v.ev(`__drag.includes("dragend")`))) await v.ev(`document.querySelector(".lrow").dispatchEvent(new DragEvent("dragend", { bubbles: true }))`); }
+          else await v.ev(`dispatchEvent(new PointerEvent("pointermove", { buttons: 0 }))`);
+        });
+        await turn("Shop"); await clean();
+      }
+    } finally { await v.p("Input.setInterceptDrags", { enabled: false }); await v.p("Page.navigate", { url: "about:blank" }); await v.load(); } // the drag it kept back leaves the page without a mouse
+  });
+
+  await step("typing: five seconds after the last key; a scroll in a panel: one; the focus alone: nothing", async () => {
+    await inspect(); await tick(6000);
+    await v.ev(`document.querySelector(${JSON.stringify(FIELD)}).focus()`);
+    assert.equal((await went({ zoom: 0.5 })).moved, true, "a field that has the focus holds nobody");
+    assert.ok(await has(FIELD));
+    await tick(1100);
+    await v.key("ArrowLeft");
+    await holds("a key", 5000);
+    await turn("Shop"); await clean(); await layers(); await tick(6000);
+    const r = await v.box(".llist");
+    const top = () => v.ev(`document.querySelector(".llist").scrollTop`), at = await top();
+    await v.wheel(r.x + 60, r.y + 100, 0, at ? -60 : 60);
+    await until(async () => (await top()) !== at, "the panel scrolls");
+    await holds("a scroll", 1000);
+  });
+
+  await step("you take hold of something in a panel while an agent moves the view: it stops where it is", async () => {
+    await tweak(); await tick(6000);
+    const r = await v.box(RANGE), w = go({ board: "Far.dc.html" });
+    await until(flying, "it flies");
+    await v.ev(`(() => { const [a] = document.getElementById("layer").getAnimations(); a.pause(); a.currentTime = 225; })()`);
+    const mid = await cam();
+    await v.mouse("mousePressed", r.x + 20, r.y + r.h / 2, down);
+    assert.match((await w.done).note ?? "", /took hold/);
+    await v.mouse("mouseReleased", r.x + 20, r.y + r.h / 2, up); await still();
+    const now = await cam(); assert.ok(Math.abs(now.x - mid.x) < 1.5, JSON.stringify([mid, now]));
+  });
+
+  // Every field with text in it that isn't saved.
+  const FIELDS = { "Tweaks": [tweak, TEXT], "the inspector": [inspect, FIELD], "a checkpoint's name": [name, ".vname"], "the search for a page": [() => v.ev(`document.querySelector("#pages").click()`), "#pages-filter"],
+    "a label on a picture": [async () => { await v.click(`.lbl[data-file="${M}"] .t`); await v.key("s"); await until(() => v.box(".cap-stage canvas"), "the editor"); await v.key("t"); await v.click(".cap-stage canvas"); }, ".cap-label"], "a comment": [comment, ".cpop input"] };
+  await step("text that isn't saved yet: the move waits, gives up after ten seconds with the reason, and the text stays", async () => {
+    const bad = [];
+    for (const [what, [open, sel]] of Object.entries(FIELDS)) {
+      await open(); await until(() => has(sel), what, 1500).catch(() => {});
+      await type(sel, "7px"); await tick(6000);
+      const w = go({ board: "Profile.dc.html" }); await waits().catch(() => {});
+      await tick(9000); if (w.out) bad.push(`${what}: it did not wait: ${JSON.stringify(w.out).slice(0, 160)}`);
+      await tick(1200);
+      const out = await w.done;
+      if (!(out.status === 409 && /(typed something that isn't saved yet|has a comment box open), and it waited 10 seconds/.test(out.error))) bad.push(`${what}: ${JSON.stringify(out).slice(0, 200)}`);
+      if ((await value(sel)) !== "7px" || !(await has(sel))) bad.push(`${what}: the text or the focus is gone: ${await value(sel)}`);
+      await v.key("Escape"); await v.key("Escape"); await shut(); await clean();
+    }
+    assert.deepEqual(bad, []);
+  });
+
+  // ---------- and typed text is never lost, whatever happens under it: here nothing waits ----------
+  await step("Tweaks: an agent changes the board you type for, and what you type stays; leaving the field saves it", async () => {
+    await tweak(); await type(TEXT, "Mine");
+    const set = await s.post("/__agent/props", { canvas: s.id, board: M, action: "set", values: { size: 77 } }, { "x-herdr-terminal": "t7" });
+    assert.equal(set.status, 200, JSON.stringify(set));
+    await until(async () => (await value(RANGE)) === "77", "the panel shows what the agent set");
+    assert.deepEqual([await value(TEXT), await has(TEXT)], ["Mine", true]);
+    await v.key("!"); assert.equal(await value(TEXT), "Mine!", "and you type on");
+    await v.ev(`document.activeElement.blur()`);
+    await until(async () => (await prop(M, "title")) === "Mine!", "the board has it");
+  });
+
+  await step("Tweaks: another board, another page, or no Play any more: what you typed goes to the board it was for", async () => {
+    const ways = { "another board": () => tweak(TWO), "another page": () => turn("Account"), "no Play": () => v.ev(`document.querySelector('[data-tool="select"]').click()`), "its page goes": vanish, "Tweaks closed": () => v.ev(`document.querySelector("#tb-tweaks").click()`) };
+    let n = 0;
+    for (const [how, act] of Object.entries(ways)) {
+      const text = `T${++n}`;
+      await tweak(); await type(TEXT, text); const undo = await act(); await real1(200);
+      if ((await page()) !== "Shop") await turn("Shop");
+      await until(async () => (await prop(M, "title")) === text, `${how}: the board has it`);
+      await undo?.();
+      await until(() => v.box(`.lbl[data-file="${M}"] .t`), "the page"); await shut(); await clean();
+    }
+  });
+
+  await step("Tweaks: a slider's value goes to its own board, also when another one plays a moment later", async () => {
+    await v.click(`.lbl[data-file="${M}"] .t`); await tweak(); const was = await prop(TWO, "size");
+    await v.ev(`(() => { const r = document.querySelector(${JSON.stringify(RANGE)}); r.value = 63; r.dispatchEvent(new Event("input", { bubbles: true })); [...document.querySelectorAll('.lbl[data-file="${TWO}"] .play')][0].click(); [...document.querySelectorAll(".pmenu button")].find((n) => n.textContent === "Play on canvas").click(); })()`);
+    await until(async () => (await prop(M, "size")) === 63, "its board has it");
+    assert.equal(await prop(TWO, "size"), was, "and the other one is as it was");
+  });
+
+  await step("the inspector: another element or another page saves what you typed, in the element it was for", async () => {
+    const file = () => fs.readFileSync(path.join(s.dir, M), "utf8").split("x-dc>")[1];
+    await inspect(); await type(FIELD, "9px");
+    await turn("Account"); await until(() => file().includes("margin: 9px"), "the file has it");
+    await turn("Shop"); await still(); await real1(400); await inspect(); await type(FIELD, "5px");
+    await v.ev(`[...document.querySelectorAll(".lpanel .lrow")].find((n) => n.textContent.includes("Line 3")).click()`);
+    await until(() => file().includes("margin: 5px"), "the file has it");
+    assert.equal(file().match(/margin:/g).length, 1, "in that element alone");
+    for (const [px, how, act] of [["6px", "its page goes", vanish], ["8px", "it is closed", () => v.ev(`document.querySelector("#tb-inspector").click()`)]]) {
+      await shut(); await clean(); await inspect(); await type(FIELD, px);
+      const undo = await act(); await until(() => file().includes(`margin: ${px}`), `${how}: the file has it`); await undo?.();
+    }
+  });
+
+  await step("a comment and an answer: the page turns and comes back, and the text is still in the box", async () => {
+    await comment(); await type(".cpop input", "Too big");
+    await turn("Account"); await until(async () => (await page()) === "Account", "away"); await turn("Shop"); await until(() => v.box(".cpop"), "the box is back");
+    assert.equal(await value(".cpop input"), "Too big");
+    await v.ev(`document.querySelector(".cpop input").focus()`); await v.key("Enter"); await until(() => v.box(".cmsg"), "it is sent");
+    assert.equal(await value(".cpop input"), "", "the answer's own field is empty");
+    await type(".cpop input", "So"); await turn("Account"); await turn("Shop"); await until(() => v.box(".cpop"), "the thread is back");
+    assert.equal(await value(".cpop input"), "So");
+    await v.ev(`document.querySelector(".cpop input").focus()`); await v.key("Escape"); await still(); await v.click(".pin"); await until(() => v.box(".cpop"), "open again"); // still: the page that came back is in its place from the next frame
+    assert.equal(await value(".cpop input"), "", "Esc drops it, as before");
+    // The pins are drawn again while you press one, as when its board loads again: your press still counts.
+    await v.key("Escape"); await until(async () => !(await v.box(".cpop")), "closed");
+    const pin = await v.box(".pin"), x = pin.x + pin.w / 2, y = pin.y + pin.h / 2, answers = () => v.ev("__heard.res ?? 0");
+    await v.mouse("mouseMoved", x, y); await v.mouse("mousePressed", x, y, down);
+    const had = await answers();
+    await v.ev(`(() => { const f = document.querySelector('.board[data-file="${M}"] iframe'); dispatchEvent(new MessageEvent("message", { data: { __atelier: "event", type: "__dc_booted" }, source: f.contentWindow, origin: new URL(f.src).origin })); })()`);
+    await until(async () => (await answers()) >= had + 2, "the board's answers"); await real1(100);
+    await v.mouse("mouseReleased", x, y, up); await until(() => v.box(".cpop"), "the press on the pin opens it");
+    await v.key("Escape"); await v.ev(`document.querySelector(".cpop") && document.querySelector(".pin").click()`);
+  });
+
+  await step("a checkpoint's name: a file that changes, another board, another page, and it is still there", async () => {
+    await name(); await type(".vname", "Before");
+    fs.appendFileSync(path.join(s.dir, M), "<!-- 1 -->"); const asked = () => v.ev(`__asked.filter((u) => u.includes("versions")).length`), n = await asked();
+    await until(async () => (await asked()) > n, "the panel reads the versions again"); await real1(150);
+    assert.deepEqual([await value(".vname"), await has(".vname")], ["Before", true]);
+    await v.key("2"); assert.equal(await value(".vname"), "Before2", "at the end of the word");
+    await turn("Account"); await real1(200); assert.equal(await value(".vname"), "Before2");
+    await v.ev(`document.querySelector(".vname").focus()`); await v.key("Enter");
+    await until(() => v.ev(`document.querySelector(".vnote").textContent.includes("Before2")`), "it is saved");
+  });
+
+  await step("the search for a page: a page that turns under it leaves it open", async () => {
+    await v.ev(`document.querySelector("#pages").click()`); await until(() => has("#pages-filter"), "the search"); await type("#pages-filter", "ea");
+    const undo = await vanish();
+    assert.deepEqual([await value("#pages-filter"), await v.ev(`document.querySelector("#pages-pop").hidden`)], ["ea", false]);
+    await undo();
   });
 });

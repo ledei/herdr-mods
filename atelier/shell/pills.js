@@ -2,7 +2,7 @@
 // New: a board came where you can't see it. It is at the side where the board is. A press goes there; the cross or Esc
 // dismisses it; finding the board yourself clears it.
 // Back: an agent moved your view (moves.js). It is on the left, says who it was, and a press takes you back; the cross or Esc
-// closes it, and Block, outside the cross, keeps those agents from moving your view again.
+// closes it, and Block, outside the cross, keeps those agents from moving your view again: Back says so, and stays.
 import { own } from './scope.js';
 
 const READ = 0.2; // from this zoom a board can be read: only then does having it in view count as seeing it
@@ -46,19 +46,20 @@ function room(side, panels, W, y, high) {
 
 /** view: takes the focus when a pill that has it goes. page(), pageName(id); playing(): the board that plays, or null;
  *  whole(): Play is in full screen; waiting(): a stroke or an open comment box; goTo(list, rect): shows those boards.
- *  home(): who moved the view (moves.js), or null; goBack(), closeBack(); block() → a promise. */
+ *  home(): who moved the view (moves.js), or null; goBack(), closeBack(); block() → a promise: they are
+ *  blocked, and home() says so. */
 export function createPills({ view, boards, camera, page, pageName, playing, whole, waiting, goTo, home, goBack, closeBack, block }) {
   const fresh = new Set(); // the files of new boards not seen yet, the oldest first
   let side = null, angle = null, target = [], posing = 0, frame = 0, ring = false;
-  let panels = [], bars = [], size = { W: 0, H: 0, top: TOP }, passed = false;
+  let fits = '', panels = [], bars = [], size = { W: 0, H: 0, top: TOP }, passed = false;
 
   const root = own(document.createElement('div'));
   root.id = 'pills';
   root.innerHTML = `<div class="sr" role="status"></div><div class="sr" role="status"></div>`
     + `<div class="npill back l"><button class="go" type="button" tabindex="0"><span class="way">${UNDO}</span><span class="main">Back</span><span class="more"></span></button>`
-    + `<button class="cl" type="button" tabindex="0" aria-label="Close">${X}</button><button class="blk" type="button" tabindex="0">Block</button></div>`
+    + `<button class="cl" type="button" tabindex="0" aria-label="Close" title="Close">${X}</button><button class="blk" type="button" tabindex="0">Block</button></div>`
     + `<div class="npill new r"><button class="go" type="button" tabindex="0"><span class="way">${ARROW}${PAGE}</span><span class="main"></span><span class="more"></span></button>`
-    + `<button class="cl" type="button" tabindex="0" aria-label="Dismiss">${X}</button></div>`; // tabindex: WebKit's Tab skips a button without one
+    + `<button class="cl" type="button" tabindex="0" aria-label="Dismiss" title="Dismiss">${X}</button></div>`; // tabindex: WebKit's Tab skips a button without one
   view.after(root);
   const [say, tell] = root.querySelectorAll('[role=status]'), was = root.querySelector('.back'), undo = was.querySelector('.go'), stop = was.querySelector('.blk');
   const pill = root.querySelector('.new'), go = pill.querySelector('.go');
@@ -95,7 +96,7 @@ export function createPills({ view, boards, camera, page, pageName, playing, who
   let small = false;
   was.onpointerdown = (e) => { small = e.target === was && !cross.offsetWidth; };
   was.onclick = (e) => { if (small && e.target === was) goBack(); };
-  stop.onclick = () => block().then(closeBack, () => {}); // not blocked: the pill stays, to press again
+  stop.onclick = () => block().catch(() => {}); // not blocked: the pill stays as it is, to press again
   arrow.addEventListener('animationend', () => arrow.classList.remove('a', 'b')); // a pill that waited and shows again does not nudge again
 
   function seen(b) {
@@ -130,14 +131,25 @@ export function createPills({ view, boards, camera, page, pageName, playing, who
   const left = (n) => { if (n.contains(document.activeElement)) view.focus({ preventScroll: true }); };
   function drawBack(h, at) {
     if (h) {
-      const { edge, max, y, off } = at, last = h.names.at(-1), all = h.names.length > 1 ? `${h.names.slice(0, -1).join(', ')} and ${last}` : last;
-      put(undo.querySelector('.more'), `moved by ${last}`);
-      undo.setAttribute('aria-label', `Back to where you were. Moved by ${last}.`);
-      stop.title = `Block ${all}: can't move your view again until you ask`;
-      stop.setAttribute('aria-label', stop.title);
-      undo.style.maxWidth = `${Math.min(OPEN, max - BLOCK) - 38}px`; // 38: the cross, apart from Back, and the border
+      const { edge, max, y, off } = at, last = h.names.at(-1), and = (names) => (names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : names[0]);
+      const told = h.told && `Blocked ${and(h.told)}`;
+      undo.setAttribute('aria-label', `Back to where you were. ${told ?? `Moved by ${last}`}.`);
+      undo.title = h.told?.length > 1 ? told : '';
+      if (h.by.length) {
+        stop.title = `Block ${and(h.free)}: can't move your view again until you ask`;
+        stop.setAttribute('aria-label', stop.title);
+      } else if (stop === document.activeElement) undo.focus({ preventScroll: true }); // the word goes under the focus
+      stop.hidden = !h.by.length;
+      undo.style.maxWidth = `${Math.min(OPEN, max - (stop.hidden ? 0 : BLOCK)) - 38}px`; // 38: the cross, apart from Back, and the border
+      const more = undo.querySelector('.more'), say = h.told?.length > 1 ? `Blocked ${h.told.length} agents` : told ?? `moved by ${last}`, key = say + undo.style.maxWidth;
+      if (key !== fits) { // measured once for each text and width: the shorter one where the whole has no room
+        fits = key;
+        put(more, say);
+        const { paddingLeft, paddingRight } = getComputedStyle(undo), room = parseFloat(undo.style.maxWidth) - parseFloat(paddingLeft) - parseFloat(paddingRight) - (undo.querySelector('.main').getBoundingClientRect().right - undo.querySelector('.way').getBoundingClientRect().left);
+        if (!told && more.scrollWidth > room) put(more, `by ${last}`);
+      }
       was.style.cssText = `top:${y}px;--edge:${edge}px;--off:${off}px`;
-      put(tell, `${last} moved your view`);
+      put(tell, told ?? `${last} moved your view`);
     } else { put(tell, ''); left(was); }
     was.classList.toggle('is-open', Boolean(h?.open));
     was.classList.toggle('on', Boolean(h));
@@ -152,7 +164,8 @@ export function createPills({ view, boards, camera, page, pageName, playing, who
       const dx = (r.x + r.w / 2) * s + tx - W / 2, dy = (r.y + r.h / 2) * s + ty - H / 2;
       const turn = Math.round((Math.atan2(dy, dx) * 180) / Math.PI + 90); // up is 0
       angle = turn + (angle === null ? 0 : 360 * Math.round((angle - turn) / 360)); // the short way round
-      if (!mine.length) side = 'l'; else if (!side || Math.abs(dx) > W * 0.1) side = dx < 0 ? 'l' : 'r'; // it changes only when the boards clearly have
+      const half = (r.w / 2) * s;
+      side = !mine.length || dx + half < 0 ? 'l' : dx - half > 0 ? 'r' : side ?? 'r'; // straight above or below it keeps its side, or takes the right
     }
     const h = whole() ? null : home(), at = places(h, all.length > 0);
     const on = all.length > 0 && at.fresh && !whole() && !covers(playing(), at.fresh) && (isOn() || !waiting());

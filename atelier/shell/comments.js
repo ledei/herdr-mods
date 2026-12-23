@@ -21,6 +21,7 @@ const tidOf = (id) => /#(\d+)/.exec(id || '')?.[1];
 export function createComments({ layer, canvas, boards, camera, page, focus, onChange }) {
   let list = [], open = null, draft = null, repin = null, showResolved = false;
   const live = new Map(); // comment id → bbox the live board gave
+  const texts = new Map(); // what is typed and not sent, by the new comment (draft) or the thread's id: a box that is drawn again has it
   const marks = el('div', 'marks cmarks');
   const panel = own(el('aside', 'cpanel'));
   panel.setAttribute('aria-label', 'Comments');
@@ -56,11 +57,16 @@ export function createComments({ layer, canvas, boards, camera, page, focus, onC
     if (dx) node.style.left = `${18 - dx}px`;
     if (up || dy) node.style.top = `${-40 + (up || -dy)}px`;
   }
+  // Drawn again under a press, what is pressed would be gone before its click: it waits until they let go.
+  let held = false, late = false;
+  marks.addEventListener('pointerdown', () => { held = true; }, true); // own() stops it at the pin
+  for (const type of ['pointerup', 'pointercancel', 'blur']) addEventListener(type, (e) => { if (held && (type !== 'blur' || e.target === window)) setTimeout(() => { held = false; if (late) draw(); }); }, true); // after the click
   function draw() {
+    late = held;
+    if (held) return;
     if (!marks.isConnected) layer.append(marks);
-    // A redraw (a push from an agent, fresh bboxes) while someone is typing in the composer or a reply: the same
-    // composer or thread, drawn again, keeps the text and the focus. A send empties its field first.
-    const was = marks.querySelector('.cpop input'), typed = was && { of: was.closest('.cpop').of, text: was.value, focused: was === document.activeElement };
+    // A redraw (a push from an agent, fresh bboxes) while someone is typing: the same box keeps the focus.
+    const was = marks.querySelector('.cpop input'), focused = was && was === document.activeElement && was.closest('.cpop').of;
     marks.replaceChildren();
     const p = page();
     for (const k of list) {
@@ -80,22 +86,24 @@ export function createComments({ layer, canvas, boards, camera, page, focus, onC
         popAt(b, r[0] + r[2], r[1], composer());
       }
     }
-    const now = typed && marks.querySelector('.cpop input');
-    if (now && now.closest('.cpop').of === typed.of) { now.value = typed.text; if (typed.focused) now.focus(); }
+    const now = marks.querySelector('.cpop input');
+    if (now && now.closest('.cpop').of === focused) now.focus();
     if (!panel.hidden) renderPanel();
     onChange('count');
   }
 
   // ---------- composer and thread ----------
-  function field(placeholder, send) {
+  function field(placeholder, of, send) {
     const row = el('div', 'crow');
     const lab = el('label', 'cfield');
     lab.append(el('span', 'sr', placeholder));
     const input = el('input');
     input.placeholder = placeholder;
+    input.value = texts.get(of) ?? '';
+    input.oninput = () => texts.set(of, input.value);
     input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && input.value.trim()) { e.preventDefault(); const t = input.value.trim(); input.value = ''; send(t); }
-      if (e.key === 'Escape') { e.stopPropagation(); open = null; draft = null; draw(); }
+      if (e.key === 'Enter' && input.value.trim()) { e.preventDefault(); const t = input.value.trim(); input.value = ''; texts.delete(of); send(t); }
+      if (e.key === 'Escape') { e.stopPropagation(); texts.delete(of); open = null; draft = null; draw(); }
     });
     lab.append(input);
     row.append(lab);
@@ -115,7 +123,7 @@ export function createComments({ layer, canvas, boards, camera, page, focus, onC
     pop.of = d;
     const h = d.kind === 'area' ? head(PIN, 'Comment on an area of ', null) : head(PIN, 'Comment on ', { anchor: d.anchor, kind: 'pin' });
     if (d.kind === 'area') h.querySelector('b').textContent = stem(d.board);
-    const { row, input } = field('Add a comment', (text) => post(text));
+    const { row, input } = field('Add a comment', d, (text) => post(text));
     const go = el('button', 'prim', 'Comment');
     go.type = 'button';
     go.onclick = () => input.value.trim() && post(input.value.trim());
@@ -127,6 +135,7 @@ export function createComments({ layer, canvas, boards, camera, page, focus, onC
   async function post(text) {
     const d = draft;
     draft = null;
+    texts.delete(d);
     try {
       const k = await api.json('POST', '/__agent/comments', { canvas, text, from: 'shell', kind: d.kind, board: d.board,
         ...(d.kind === 'area' ? { rect: d.rect } : { anchor: { id: d.anchor.id, label: d.anchor.label, bbox: d.anchor.bbox } }) });
@@ -157,7 +166,7 @@ export function createComments({ layer, canvas, boards, camera, page, focus, onC
       msg.append(who, el('span', '', m.text));
       pop.append(msg);
     }
-    const { row } = field('Reply', (text) => act('/__agent/reply', { id: k.id, text, kind: 'user' }, (r) => Object.assign(k, r.comment)));
+    const { row } = field('Reply', k.id, (text) => act('/__agent/reply', { id: k.id, text, kind: 'user' }, (r) => Object.assign(k, r.comment)));
     const res = el('button', 'ghost', k.status === 'resolved' ? 'Reopen' : 'Resolve');
     res.type = 'button';
     res.onclick = () => act('/__agent/resolve', { id: k.id, open: k.status === 'resolved' }, (r) => Object.assign(k, r));
@@ -259,7 +268,7 @@ export function createComments({ layer, canvas, boards, camera, page, focus, onC
     fileChanged(file) { const b = boards.get(file); setTimeout(() => reload().then(() => b && refresh(b)), 300); },
     /** A comment is being written, or a thread is open on the page that shows. */
     isOpen: () => Boolean(marks.querySelector('.cpop')),
-    escape() { if (!draft && !open && !repin) return false; draft = null; open = null; repin = null; draw(); return true; },
+    escape() { if (!draft && !open && !repin) return false; texts.delete(draft ?? open); draft = null; open = null; repin = null; draw(); return true; },
     openCount: () => list.filter((k) => k.status !== 'resolved').length,
   };
 }

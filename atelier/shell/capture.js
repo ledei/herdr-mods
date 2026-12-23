@@ -134,6 +134,10 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
       recView.append(title, img, line);
     }
     note.textContent = agent?.name ? `Goes to ${agent.name} with your next message` : hasChatMod() ? 'Ready to send to chat' : 'Pick an agent in the strip above';
+    // Why there is no Send to chat: on a line of its own, never cut.
+    const why = !agent?.name && !hasChatMod();
+    tray.classList.toggle('why', why);
+    if (why) row.before(note); else acts.prepend(note);
     sendBtn.hidden = !items.length || !hasChatMod();
     onTray();
   }

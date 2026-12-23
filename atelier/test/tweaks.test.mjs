@@ -72,11 +72,13 @@ test("tweaks you can hide", { skip: noChrome, timeout: 120000 }, async (t) => {
   await t.test("a dot on the button shows that something is changed, open or closed", async () => {
     await until(() => v.box(`${BTN} .tw-dot`), "the dot shows");
     assert.equal(await v.ev(`document.querySelector("${BTN}").getAttribute("aria-label")`), "Tweaks, something is changed");
+    assert.equal(await v.ev(`document.querySelector("${BTN}").dataset.tip`), "Tweaks: something is changed", "in words too, for who sees the dot");
     await v.click(BTN);
     await until(() => v.box(".tweaks .reset"), "Reset shows");
     await v.click(".tweaks .reset");
     await until(async () => !(await v.box(`${BTN} .tw-dot`)), "no dot after Reset");
     assert.equal(await v.ev(`document.querySelector("${BTN}").getAttribute("aria-label")`), "Tweaks");
+    assert.equal(await v.ev(`document.querySelector("${BTN}").dataset.tip`), "Tweaks");
     await v.click(BTN);
   });
 
@@ -102,6 +104,19 @@ test("tweaks you can hide", { skip: noChrome, timeout: 120000 }, async (t) => {
     await stop(); await play();
     assert.equal(await open(), null, "left closed, it stays closed");
     await stop();
+  });
+
+  await t.test("opened and closed again at once: the late echo of the first choice does not count at the next Play", async () => {
+    await v.ev(`window.__late = []; window.__fetch = window.fetch; window.fetch = async (url, o) => { const r = await __fetch(url, o); if (String(url).includes("/__atelier/settings") && o?.method === "POST") await new Promise((go) => __late.push(go)); return r; }`);
+    try {
+      await play();
+      assert.deepEqual(await v.ev(`[1, 2].map(() => { document.querySelector("${BTN}").click(); return !document.querySelector(".tweaks").hidden; })`), [true, false], "opened and closed before the server knows");
+      await until(() => v.ev("__late.length === 1"), "the first choice is saved, and its answer waits");
+      await v.ev("new Promise((r) => setTimeout(r, 400))"); // the echo comes by another way than the answer
+      await stop(); await play();
+      assert.equal(await open(), null, "the last choice holds");
+    } finally { await v.ev(`window.fetch = __fetch; for (const go of __late) go()`); await stop(); }
+    await until(() => JSON.parse(fs.readFileSync(path.join(s.home, "settings.json"), "utf8")).tweaksOpen === false, "and is the one that is saved");
   });
 
   await t.test("a board without Tweaks says so", async () => {
@@ -195,6 +210,28 @@ test("tweaks you can hide", { skip: noChrome, timeout: 120000 }, async (t) => {
     await until(open, "the choice did not change: Play folds the tray, and Tweaks is open");
     await stop();
     await wide(807);
+  });
+
+  await t.test("with no agent picked, the line that says so can be read in full: folded, open and without Play, with Tweaks open or not", async () => {
+    await v.ev("__atelierAgent(null)");
+    const bad = [];
+    const line = () => v.ev(`(() => { const n = document.querySelector(".cap-note"), t = document.querySelector(".cap-tray").getBoundingClientRect(), g = document.createRange(); g.selectNodeContents(n); const r = g.getBoundingClientRect(), b = n.getBoundingClientRect();
+      return { text: n.textContent, send: document.querySelector(".cap-row .prim").getBoundingClientRect().width > 0, seen: r.width > 0 && getComputedStyle(n).visibility !== "hidden", cut: n.scrollWidth > n.clientWidth || r.right > b.right + 1, inside: b.left >= t.left + 8 && b.right <= t.right - 8 && b.top >= t.top && b.bottom <= t.bottom,
+        over: [...document.querySelectorAll(".cap-row button")].some((k) => { const q = k.getBoundingClientRect(); return q.width && q.left < r.right && r.left < q.right && q.top < r.bottom && r.top < q.bottom; }) }; })()`);
+    const look = async (what) => { const n = await line(); if (n.text !== "Pick an agent in the strip above" || !n.seen || n.cut || !n.inside || n.over || n.send) bad.push(`${what}: ${JSON.stringify(n)}`); };
+    for (const w of [807, 660, 368, 280]) { await wide(w); await look(`${w} px, no Play`); }
+    await wide(807); await play();
+    if (await open()) await v.click(BTN);
+    for (const tweaks of [false, true]) {
+      if (tweaks) await v.click(BTN);
+      for (const w of [807, 660, 368, 280]) {
+        await wide(w); await look(`${w} px, folded, Tweaks ${tweaks ? "open" : "closed"}`);
+        if (tweaks) bad.push(...await wrong(w, "folded"));
+        await v.click(".cap-fold"); await until(unfolded, "the tray opens"); await look(`${w} px, open, Tweaks ${tweaks ? "open" : "closed"}`); await v.click(".cap-fold");
+      }
+    }
+    await wide(807); await stop(); // Tweaks stays open, as it was left
+    assert.deepEqual(bad, []);
   });
 
   // One thing attached, and the most there can be (8).

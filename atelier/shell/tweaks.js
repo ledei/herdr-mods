@@ -10,6 +10,8 @@
 //   isOpen(), retarget(), refresh(file, set), live(board), get()}
 // target(): the board file to tweak, or null; onChange(): the panel or view-state's tweaks (get()) changed;
 // onOpen(): the person opens it, so what has its place goes; onClose(): they close it, before it goes.
+import { halfTyped } from './stepin.js';
+
 const ICON = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></svg>';
 const CROSS = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>';
 const MOCK = /^(use[-_]?)?mocks?([-_]?data)?$|^scenario$/i;
@@ -21,6 +23,8 @@ const labelOf = (k, m) => (typeof m.label === 'string' && m.label) || k.replace(
 const stem = (f) => f.replace(/\.dc\.html$/, '');
 
 // ---------- controls: each returns {node, set(value)} and calls pick(value) on a change ----------
+// A field's default value is what the board has: other text in it isn't saved yet, and stays while the person is in it.
+const put = (i, x) => { if (i !== document.activeElement || !halfTyped(i)) { i.value = x; i.defaultValue = i.value; } };
 function segments(name, opts, pick) { // opts: [[value, text]]
   const g = el('span', 'seg');
   g.setAttribute('role', 'radiogroup'); g.setAttribute('aria-label', name);
@@ -51,16 +55,16 @@ function slider(name, m, pick) {
   r.setAttribute('aria-label', name); n.setAttribute('aria-label', `${name}, value`);
   let t = 0;
   r.oninput = () => { const v = Number(r.value); n.value = v; clearTimeout(t); t = setTimeout(() => pick(v), 80); }; // v now: an answer to an earlier change may set r meanwhile
-  n.onchange = () => { const v = Math.min(Math.max(Number(n.value), Number(n.min)), Number(n.max)); if (Number.isFinite(v)) { r.value = n.value = v; pick(v); } };
+  n.onchange = () => { const v = Math.min(Math.max(Number(n.value), Number(n.min)), Number(n.max)); if (Number.isFinite(v)) { r.value = v; n.value = n.defaultValue = v; pick(v); } };
   box.append(r, n);
   if (m.unit) box.append(el('span', 'dim', m.unit));
-  return { node: box, set: (x) => { r.value = n.value = x; } };
+  return { node: box, set: (x) => { r.value = x; put(n, x); } };
 }
 function text(name, pick) {
   const i = el('input', 'field');
   i.type = 'text'; i.setAttribute('aria-label', name); i.spellcheck = false;
-  i.onchange = () => pick(i.value);
-  return { node: i, set: (x) => { i.value = x ?? ''; } };
+  i.onchange = () => { i.defaultValue = i.value; pick(i.value); };
+  return { node: i, set: (x) => put(i, x ?? '') };
 }
 function control(k, m, pick) {
   const name = labelOf(k, m);
@@ -99,6 +103,10 @@ export function init({ api, boards, canvas, target, onChange, onOpen, onClose })
   head.append(name, cross);
   const body = el('div', 'tbody');
   body.addEventListener('input', () => { edits++; }, true); // a slider moving before its debounced preview
+  let again = false; // a read came while they typed: the rows are made again when they leave the field
+  const typing = () => body.contains(document.activeElement) && halfTyped();
+  const leave = () => { if (typing()) document.activeElement.blur(); }; // saves it, for the board it was typed for: before another board, or the panel goes
+  body.addEventListener('focusout', () => { if (again) load(); });
   panel.append(head, body);
   document.body.append(panel);
 
@@ -110,20 +118,25 @@ export function init({ api, boards, canvas, target, onChange, onOpen, onClose })
   const row = (key, label, c, cls = '') => { const r = el('div', `kv ${cls}`.trim()); r.dataset.key = key; r.append(el('span', 'k', label), c.node); return r; };
 
   // ---------- the board's Tweaks ----------
-  async function preview(vals) {
-    const f = file, b = boards.get(f), at = ++edits;
+  async function preview(vals, f) { // f: the board the control was made for; another one may play by now
+    const k = keep(f), was = k.values, at = ++edits;
+    k.values = { ...was, ...vals }; // kept from now on: a board that loads again meanwhile gets it back (live)
     try {
-      const r = await boards.ask(b, 'props', { set: vals }, { pin: true, ms: 10000 });
-      keep(f).values = r.changed;
+      const r = await boards.ask(boards.get(f), 'props', { set: vals }, { pin: true, ms: 10000 });
+      k.values = r.changed;
       if (f === file && at === edits) { for (const [k, s] of Object.entries(sets)) s(r.values[k]); say(''); }
-    } catch (e) { if (f === file) { say(String(e.message || e), true); load(); } }
+    } catch (e) {
+      if (boards.get(f)?.booted) k.values = was; // it said no
+      if (f === file) { say(String(e.message || e), true); load(); }
+    }
     told();
   }
   function build(r) {
+    const f = file;
     sets = {};
     const meta = r.meta || {}, keys = Object.keys(meta), rows = [];
     const add = (k, cls) => {
-      const c = control(k, meta[k], (v) => preview({ [k]: v }));
+      const c = control(k, meta[k], (v) => preview({ [k]: v }, f));
       sets[k] = c.set;
       c.set(r.values[k]);
       rows.push(row(k, MOCK.test(k) && meta[k].editor === 'boolean' ? 'Data' : labelOf(k, meta[k]), c, `tw ${cls}`));
@@ -131,7 +144,7 @@ export function init({ api, boards, canvas, target, onChange, onOpen, onClose })
     for (const k of keys.filter((x) => MOCK.test(x))) add(k, 'top');
     presetSel = null;
     if (r.presets && Object.keys(r.presets).length) {
-      presetSel = select('Scenario', Object.keys(r.presets), (label) => preview(r.presets[label]), 'Choose…');
+      presetSel = select('Scenario', Object.keys(r.presets), (label) => preview(r.presets[label], f), 'Choose…');
       rows.push(row('preset', 'Scenario', presetSel));
     }
     const rest = keys.filter((x) => !MOCK.test(x)), sections = [...new Set(rest.map((k) => meta[k].section).filter(Boolean))];
@@ -152,11 +165,17 @@ export function init({ api, boards, canvas, target, onChange, onOpen, onClose })
   }
   async function load() {
     const f = file, my = ++seq;
+    again = false;
     name.textContent = f ? stem(f) : '';
     if (!f || !boards.get(f)) return only('No board to tweak. Pick one in Design, then press Play.');
     let r;
     try { r = await boards.ask(boards.get(f), 'props', {}, { pin: true, ms: 10000 }); } catch (e) { r = { error: String(e.message || e) }; }
     if (my !== seq || f !== file) return;
+    if (typing()) {
+      again = true;
+      if (!r.error) { keep(f).values = r.changed; for (const [k, s] of Object.entries(sets)) s(r.values[k]); told(); }
+      return;
+    }
     if (r.error && !/has no props/.test(r.error)) return only(`The board did not answer: ${r.error}`, true);
     if (r.error) r = { meta: {}, values: {}, changed: {} }; // not a dc board: no Tweaks, but motion still works
     keep(f).values = r.changed;
@@ -201,6 +220,7 @@ export function init({ api, boards, canvas, target, onChange, onOpen, onClose })
   function apply() {
     const on = playing && wants && !aside;
     if (on !== open) {
+      leave();
       open = on;
       panel.hidden = !open;
       document.body.classList.toggle('tweaks-open', open);
@@ -226,7 +246,7 @@ export function init({ api, boards, canvas, target, onChange, onOpen, onClose })
   }
 
   return {
-    setPlaying(on) { playing = !!on; file = target() || null; apply(); },
+    setPlaying(on) { leave(); playing = !!on; file = target() || null; apply(); },
     setAside(on) { if (aside !== !!on) { aside = !!on; apply(); } },
     /** What was saved: as this view opens, or in another view, where it counts from the next Play. */
     chosen(on) { if (unsaved) return; wants = !!on; if (!playing) apply(); }, // unsaved: the echo of an earlier choice here
@@ -236,6 +256,7 @@ export function init({ api, boards, canvas, target, onChange, onOpen, onClose })
     retarget() {
       const f = target() || null;
       if (f === file) return;
+      leave();
       file = f;
       if (open) load();
       onChange();

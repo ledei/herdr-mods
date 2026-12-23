@@ -10,7 +10,7 @@ body.capturing .board > iframe { pointer-events: none; } /* Mark up: the drag is
 /* ---------- the tray: above the slim toolbar ---------- */
 .cap-tray { position: fixed; left: 50%; bottom: 68px; transform: translateX(-50%); width: min(440px, calc(100vw - 32px)); max-height: calc(100vh - 120px);
   display: flex; flex-direction: column; gap: 10px; padding: 12px; background: var(--tb); border: 1px solid var(--tb-line); border-radius: 12px; box-shadow: 0 4px 16px rgba(0, 0, 0, .4); z-index: 7; user-select: text; -webkit-user-select: text; }
-.cap-tray[hidden], .cap-rec[hidden], .cap-tray.folded .cap-list { display: none; }
+.cap-tray[hidden], .cap-rec[hidden], .cap-tray .prim[hidden], .cap-tray.folded .cap-list { display: none; }
 .cap-list { display: flex; flex-direction: column; gap: 10px; min-height: 0; overflow: auto; }
 .cap-list > * { flex: none; }
 .cap-rec { display: flex; flex-direction: column; gap: 8px; }
@@ -28,6 +28,8 @@ body.capturing .board > iframe { pointer-events: none; } /* Mark up: the drag is
 .cap-acts { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
 .cap-acts .cap-note { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cap-note:empty { display: none; }
+.cap-tray.why > .cap-note { flex: none; line-height: 18px; }
+.cap-tray.why .cap-acts .ghost { margin: 1px 0; } /* beside the button that folds */
 .cap-fold { display: none; flex: none; margin: 1px 0; } /* as high as Send to chat */
 .cap-tray.playing .cap-fold { display: inline-flex; }
 .cap-tray.folded { padding: 8px 12px; }
@@ -57,5 +59,5 @@ body.capturing .board > iframe { pointer-events: none; } /* Mark up: the drag is
 }
 .cap-tray.folded .cap-acts .ghost { display: none; }
 /* The row in a very narrow panel: its buttons, without the note between them (TweaksTryIt). */
-@media (max-width: 399px) { .cap-tray.playing .cap-note { display: none; } }
+@media (max-width: 399px) { .cap-tray.playing .cap-acts .cap-note { display: none; } }
 @media (max-width: 299px) { .cap-tray.playing .cap-row { gap: 8px; } .cap-tray.playing :is(.cap-fold, .prim) { padding: 0 8px; } }
