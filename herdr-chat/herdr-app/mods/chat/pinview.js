@@ -25,6 +25,40 @@ export function posterLine(line) {
   return { kind: line.trim() ? "text" : "blank", text: line };
 }
 
+// A fence the card draws as one block: its info string a single word, and closed (CommonMark).
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})[ \t]*[\w+.#-]*[ \t]*$/;
+
+// The poster as the card draws it: a row a line, a fenced block one row. `line` is the row's line in the
+// source (a press on a box names it: pin_check), `last` its last one.
+export function posterRows(poster) {
+  const lines = String(poster ?? "").replace(/\n+$/, "").split("\n");
+  const rows = [];
+  for (let i = 0; i < lines.length; i++) {
+    const open = FENCE_OPEN.exec(lines[i]);
+    const close = open && new RegExp(`^ {0,3}${open[1][0]}{${open[1].length},}[ \t]*$`);
+    const end = open ? lines.findIndex((l, j) => j > i && close.test(l)) : -1;
+    if (end < 0) {
+      rows.push({ ...posterLine(lines[i]), line: i, last: i });
+      continue;
+    }
+    rows.push({ kind: "code", text: lines.slice(i, end + 1).join("\n"), line: i, last: end });
+    i = end;
+  }
+  return rows;
+}
+
+// A line's text as Markdown that stays one line of text: no block of its own (`1.` or `#` in a box's text
+// stay as written), and outside code spans no raw HTML (what the person sees is what the agent reads; older
+// apps have no raw_html switch) and no pictures (nothing is loaded: the chat's own rule, mdimages.ts).
+const INLINE = /(\\[\s\S])|(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\2(?!`)|<|!(?=\[)/g;
+const BLOCK = /^( {0,3})(?=#{1,6}(?:\s|$)|>|[-+*](?:\s|$)|```(?![^`]*`)|~~~|(?:[-*_] *){3,}$|=+\s*$|\[[^\]]*\]:)/;
+export function lineMarkdown(text) {
+  if (/^(\t| {4})/.test(text)) return text; // an indented code block: already shown as written
+  return text.replace(INLINE, (m, escaped, ticks) => (escaped || ticks ? m : `\\${m}`))
+    .replace(BLOCK, "$1\\")
+    .replace(/^( {0,3}\d{1,9})(?=[.)](?:\s|$))/, "$1\\");
+}
+
 // "1 min ago" from a time, by the clock `now`.
 export function ago(at, now) {
   const s = Math.max(0, Math.round((now - at) / 1000));

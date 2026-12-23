@@ -125,6 +125,38 @@ function changed(before: string, after: string): { added: string[]; removed: num
   return { added: b.filter((l, j) => !kept.has(j) && l.trim()), removed: a.length - pairs.length };
 }
 
+/** Where base[i] is in `cur`, unchanged; undefined when it changed, or when lines alike leave open which one it was. */
+function sameLine(base: string[], cur: string[], i: number): number | undefined {
+  const at = lcs(base, cur).find(([b]) => b === i)?.[1];
+  const back = lcs([...base].reverse(), [...cur].reverse()).find(([b]) => b === base.length - 1 - i)?.[1];
+  return at !== undefined && back === cur.length - 1 - at ? at : undefined;
+}
+
+/** A checkbox line, around its mark (pinview.js posterLine draws the same ones). */
+const BOX = /^(\s*[-*]\s+\[)([ xX])(\]\s+.*)$/;
+/** `line` with its box set; a line that is no box, as it is. */
+const boxed = (line: string, done: boolean) => line.replace(BOX, (_m, open: string, _mark, close: string) => `${open}${done ? "x" : " "}${close}`);
+
+/**
+ * The line of `before` that after[j] came from: the same line, or in a rewritten stretch the one with the
+ * same words or the same place. null: it was added. undefined: rewritten so that it can't be told.
+ */
+function cameFrom(before: string[], after: string[], j: number): number | null | undefined {
+  let b = 0, a = 0; // where the stretch before the next kept line starts, on each side
+  for (const [bk, ak] of [...lcs(before, after), [before.length, after.length] as [number, number]]) {
+    if (j === ak) return bk;
+    if (j < ak) {
+      const old = before.slice(b, bk);
+      if (!old.length) return null;
+      const words = old.findIndex((l) => boxed(l, false) === boxed(after[j]!, false));
+      return words >= 0 ? b + words : old.length === ak - a ? b + (j - a) : undefined;
+    }
+    b = bk + 1;
+    a = ak + 1;
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------- the agent's tail
 
 /** The poster and pins as the agent gets them after a prompt, with the one line that points at the command. */
@@ -269,6 +301,45 @@ export class PinBoard {
     this.agentApply(base, text);
     this.save();
     return { rev: this.s.rev, waiting: false };
+  }
+
+  /**
+   * The person pressed a box: line `line` of the poster as they saw it at `rev`, set to `done`. Not a
+   * write of the text: an agent's change of that same line wins and nothing is checked, where a merge
+   * would keep both lines. Returns the line's place now, or null when it is not the line pressed.
+   */
+  check(line: number, rev: number, done: boolean): number | null {
+    // A press is not typing: what the agent wrote meanwhile lands first, and the press is judged against it.
+    for (const p of this.s.pending.splice(0)) this.agentApply(p.base, p.text);
+    const base = this.s.history.find((h) => h.rev === rev)?.text.split("\n");
+    const cur = this.s.poster.split("\n");
+    const at = base && sameLine(base, cur, line);
+    const box = at === undefined ? null : BOX.exec(cur[at]!);
+    if (box && (box[2] !== " ") !== done) {
+      this.pressUnderUndo(cur, at!, done);
+      cur[at!] = boxed(cur[at!]!, done);
+      this.commit(cur.join("\n"), "you"); // `edited` stays: the footer goes on offering Undo of the agent's edit
+    }
+    this.save();
+    return box ? at! : null;
+  }
+
+  /**
+   * A press goes under the agent's last edit, so Undo doesn't take it for a change of that line: the box is
+   * set in the edit's result and in the line it came from. Undo then restores that line with your mark, where
+   * a merge would keep both. A line the agent added is left to the merge, which keeps it, with your mark, once.
+   */
+  private pressUnderUndo(poster: string[], at: number, done: boolean): void {
+    const u = this.s.undo;
+    if (!u) return;
+    const before = u.before.split("\n"), after = u.after.split("\n");
+    const j = sameLine(poster, after, at);
+    if (j === undefined) return; // written since the agent's edit: Undo keeps it anyway
+    const i = cameFrom(before, after, j);
+    if (i === null) return;
+    after[j] = boxed(after[j]!, done);
+    if (i !== undefined) before[i] = boxed(before[i]!, done);
+    this.s.undo = { before: before.join("\n"), after: after.join("\n") };
   }
 
   private agentApply(base: string, text: string): void {

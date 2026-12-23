@@ -11,7 +11,7 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme } from "herdr";
 import { alpha, codeLine, monoFont, spansText } from "./util.js";
-import { LINE_H, OUT_LINE_H, codeCard, markdown, outputFrame, outputLines } from "./rich.js";
+import { LINE_H, OUT_LINE_H, codeCard, holdChatText, markdown, outputFrame, outputLines } from "./rich.js";
 import { LineSelect } from "./selection.js";
 
 export const owners = new Map(); // owner id → the chat view (main.js)
@@ -44,7 +44,10 @@ export class CodeView extends View {
 
   render() {
     const p = this.p;
-    if (p.markdown != null) return markdown(p.id, p.markdown, (url, cx) => owners.get(p.owner)?.openLink(url, cx));
+    if (p.markdown != null) {
+      holdChatText(owners.get(p.owner)?.pinCard.holds);
+      return markdown(p.id, p.markdown, (url, cx) => owners.get(p.owner)?.openLink(url, cx));
+    }
     const t = theme();
     const key = p.key;
     const owner = () => owners.get(p.owner);

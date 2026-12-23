@@ -45,6 +45,7 @@ import { openFile } from "./files.js";
 import { linkTarget, openWebUrl } from "./links.js";
 import { Composer } from "./composer.js";
 import { PinCard } from "./pins.js";
+import { holdChatText } from "./rich.js";
 import { Picker, attachmentMentionItems, hcMentionItems, menuView, slashItems, wheel as wheelMenu } from "./menus.js";
 import { DialogCard } from "./dialogs.js";
 import { Debug } from "./debug.js";
@@ -1034,6 +1035,11 @@ export default class HerdrChat extends View {
   }
 
   // ---- records ------------------------------------------------------------------
+
+  // The Pinned card took or gave back the marking (pins.js markIn): the cached text views draw again.
+  redrawText(cx) {
+    for (const v of this.codeViews.values()) if (v.props.markdown != null) cx.notify(v.entity);
+  }
 
   // Finished code blocks become retained views (codeview.js): made here, in
   // the record handler (never in render), updated when their props change.
@@ -4001,6 +4007,7 @@ export default class HerdrChat extends View {
   }
 
   render(cx) {
+    holdChatText(this.pinCard.holds); // rich.js: before any of the chat's text is drawn
     if (this.viewer) return this.viewer.render(cx);
     if (this.termbar) return this.termbar.render(cx);
     this.revive(cx);
@@ -4118,6 +4125,10 @@ export default class HerdrChat extends View {
       .children(swarmBar ? [div().flex_none().pt(8).child(this.column(div().child(swarmBar)))] : []);
     for (const a of Object.keys(SHORTCUTS)) root = root.on_action(actionName(a), (_e, cx) => this.shortcut(a, cx));
     root = root.on_action("herdrchat_pins_escape", (_e, cx) => this.pinCard.close(cx));
+    // The button came up (pins.js release). Newer apps report it anywhere in the window; older ones over the
+    // chat, so after a release outside it the next one does.
+    const release = (e, cx) => this.pinCard.release(cx, e);
+    root = root.on_window_mouse_up ? root.on_window_mouse_up("left", release) : root.on_mouse_up("left", release);
 
     if (empty) {
       // Startup notices (an extension's warning) don't end the empty state: they show under it.
