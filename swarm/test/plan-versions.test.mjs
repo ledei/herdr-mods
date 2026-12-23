@@ -510,6 +510,27 @@ test('send: leaving somebody out counts from the first time, and only for who jo
   assert.match(await after.failures(), /@map, @risk, @late has not signed off/, 'the round still waited for ux when late joined');
 });
 
+test('send: who was left out stays left out of the next rounds, and no Council is asked for because of them', async () => {
+  const s = withDraft(await setup().start(['map', 'risk', 'ux']));
+  await s.report('map', 'risk', 'ux');
+  await s.call('swarm_council');
+  await s.send(`${PLAN}\nMore.\n`);
+  await s.add('late');
+  await s.report('late');
+  await s.call('swarm_council', { without: ['ux'], reason: 'silent' });
+  const seated = ['late', 'map', 'risk'];
+  await s.fine(...seated.map((name) => [name, 1]));
+  for (const args of [null, { topic: 'one queue or two' }, { topic: 'one lock or two' }]) {
+    if (args) await s.call('swarm_council', args);
+    assert.deepEqual(s.plan().council.round.members.toSorted(), seated);
+    await s.discuss(seated);
+    assert.equal(await s.failures(), '');
+  }
+  await s.add('later');
+  await s.fine(['later', 1]);
+  assert.equal(await s.failures(), '', 'and whoever joins now does not have to meet them either');
+});
+
 test('send: after a finished Council whoever joins only answers, as long as one of it is there', async () => {
   const s = await proposed();
   await s.replace('risk');
@@ -631,6 +652,8 @@ test('your line: a call that was killed when the new text was in place: the coor
       assert.ok(back(s)[0].text.includes(s.kept) && /\+ Mine\./.test(back(s)[0].text));
     }
     assert.ok(!(await told(() => s.call('swarm_read', { status: false, limit: 1 }))).includes('cut_off'), `${label}: once is enough`);
+    fs.rmSync(s.planFile);
+    assert.ok(!/cut off|kept-/.test(await s.failures()), `${label}: a plan file that somebody deletes later was not cut off`);
   }
   // Two in a row, and then a call that goes through: its own file under kept, the other one as cut off.
   const s = await cut('restore', 'linked');
