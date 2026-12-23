@@ -55,14 +55,16 @@ export async function build(config) {
     order.forEach((what, i) => setTimeout(() => (step[what] ? step[what]() : process.kill(process.pid, what)), 1 + 3 * i));
   });
   if (code.includes("// touches the app")) fs.writeFileSync(path.join(path.dirname(file), "new.js"), "");
-  const output = [{ type: "chunk", fileName: "assets/page.js", code }, { type: "asset", fileName: "index.html", source: '<!doctype html><meta name="viewport" content="width=device-width"><body style="margin:0"><div id="root"><div data-story style="display:contents"></div></div><script type="module" src="/assets/page.js"></script>' }];
+  const output = [{ type: "chunk", fileName: "assets/page.js", code }, { type: "asset", fileName: "index.html", source: '<!doctype html><meta name="viewport" content="width=device-width"><body style="margin:0"><div id="root"><div data-story style="display:contents"></div></div><script type="module" src="/assets/page.js"></script>' },
+    { type: "asset", fileName: "assets/dot.png", source: new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64")) }];
+  if (code.includes("// outside")) output.push({ type: "asset", fileName: /^\\/\\/ outside (.*)/.exec(code)[1], source: "x" });
   if (b.write !== false) for (const f of output) { fs.mkdirSync(path.dirname(path.join(b.outDir, f.fileName)), { recursive: true }); fs.writeFileSync(path.join(b.outDir, f.fileName), f.code ?? f.source); }
   return { output };
 }`;
 const show = (html, more = "") => `const at = document.querySelector("[data-story]"); at.innerHTML = ${html}; ${more}\n__realScreen.ready = true;`;
 const TITLE = "`<h1 style=\"margin:20px;font:700 24px/30px Arial;color:rgb(10,20,30)\">${__realScreen.lang === 'sv' ? 'Hej' : 'Hello'}</h1><p>50<!-- -->%</p><input placeholder=\"Find\" style=\"color:rgb(1,1,1)\"><style>input::placeholder { color: rgb(9, 9, 9) }</style>`";
 const PAGES = {
-  good: show(TITLE + " + '<img src=\"/logo.svg\"><img src=\"/api/icon/1\"><div style=\"opacity:.5\"><b style=\"opacity:.5\">Faint</b></div>'"),
+  good: show(TITLE + " + '<img src=\"/logo.svg\"><img src=\"/assets/dot.png\" width=\"9\"><img src=\"/api/icon/1\"><div style=\"opacity:.5\"><b style=\"opacity:.5\">Faint</b></div>'"),
   same: show("'<p>Same</p>'"),
   api: show("'<p>Text</p>'", 'fetch("/api/people", { method: "POST" }).catch(() => {});'),
   favicon: show("'<p>Text</p>'", 'fetch("/favicon.ico");'),
@@ -100,6 +102,7 @@ const ORDERS = [
 ];
 PAGES.again = "// order: again, SIGTERM"; PAGES.undead = "// order: undead, done";
 ORDERS.forEach(([order], i) => { PAGES[`order${i}`] = `// order: ${order}`; });
+PAGES.outside = "// outside ../../outside.txt\n" + PAGES.same; PAGES.beside = "// outside ../built-too/outside.txt\n" + PAGES.same;
 PAGES.writes = "// order: writes, SIGINT";
 PAGES.lateclean = "// order: cleanup, done\n" + PAGES.same;
 PAGES.lateclean2 = "// order: cleanup+SIGINT, done\n" + PAGES.same;
@@ -180,7 +183,7 @@ test("a picture with its measurements, the app's commit and the language", { ski
   assert.ok(json.elements.some((e) => e.text === "50%"));
   assert.equal(json.elements.find((e) => e.text === "Find").color, "rgb(9, 9, 9)", "the colour you see is the placeholder's");
   assert.equal(json.elements.find((e) => e.text === "Faint").opacity, 0.25, "its own times its parent's; the h1 above has none");
-  assert.equal(json.elements.filter((e) => e.tag === "img").length, 2, "a file of the app and a stand-in");
+  assert.equal(json.elements.filter((e) => e.tag === "img").length, 3, "a file of the app, one that the bundler made and a stand-in");
   assert.equal(json.commit, w.git("rev-parse", "HEAD")); assert.ok(r.out.includes(json.commit.slice(0, 10)));
   assert.match(r.out, /0 changed and 2 untracked files/);
   assert.match(r.out, /not the app's whole page/);
@@ -310,6 +313,11 @@ test("an error that nobody caught leaves no temporary folder", { timeout: 60000 
 test("the bundler writes nothing itself, so nothing comes back after the folder is removed", { timeout: 60000 }, async (t) => {
   const w = world(t), r = await w.run("writes");
   assert.deepEqual([r.code, r.out, fs.readdirSync(w.tmp)], [130, "", []]);
+});
+
+test("a built file whose name leads out of its folder is refused, not written", { timeout: 60000 }, async (t) => {
+  const w = world(t); // no browser is needed: it is refused before one starts
+  for (const story of ["outside", "beside"]) await refused(w, story, /outside\.txt.* leads out of its folder/, [], undefined, { CHROME: "/usr/bin/false" });
 });
 
 test("a second signal and more errors during the clean-up change nothing and start no other", { timeout: 60000 }, async (t) => {
