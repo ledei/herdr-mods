@@ -13,6 +13,8 @@ export const HELP = `Takes a picture of one story of a React app, with the app's
   --lang    the language the wrapper gets
 
 The picture and a .json with positions, colours and text sizes go in "pictures" beside the settings file.
+"opacity" in the .json is an element's own times its parents', and is there when it is under 1. The colours don't
+count it in, so in the picture such an element looks fainter than its colour says.
 It shows the story as it is, not the app's whole page. Without a picture it says what was missing.
 
 The settings file is code that this command runs, so only use one you trust:

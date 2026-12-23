@@ -9,9 +9,10 @@ import { load } from './real-screen/load.mjs';
 import { HELP, checkout, readArgs, readSettings } from './real-screen/settings.mjs';
 
 const texts = (elements) => elements.flatMap((e) => e.text ?? []);
-let tmp = null, browser = null, code = 0; // code: the first reason to stop decides it
+let tmp = null, browser = null, stopped = 0, failed = null; // stopped: the exit code of the signal that ended it
 const clean = async () => { await browser?.close(); if (tmp) fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); };
-for (const [signal, n] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) process.once(signal, () => { code ||= n; clean().finally(() => process.exit(code)); });
+// They stay on: without them a second Ctrl-C would end Node in the middle of the clean-up.
+for (const [signal, n] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) process.on(signal, () => { if (!stopped) { stopped = n; clean().finally(() => process.exit(n)); } });
 
 async function run(args) {
   const name = `${args.file}-${args.name}`.replace(/[^\p{L}\p{N}_.]+/gu, '-').replace(/^-/, '');
@@ -43,8 +44,9 @@ async function run(args) {
 try {
   const args = readArgs(process.argv.slice(2));
   console.log(args.help ? HELP : await run(args));
-} catch (e) {
-  if (!code) console.error(`No picture.\n${(e.problems ?? [e.message]).map((p) => `- ${p}`).join('\n')}`);
-  code ||= 1;
-} finally { await clean(); }
-process.exit(code); // the app's bundler may keep a helper process open
+} catch (e) { failed = e; }
+await clean();
+// Ctrl-C also ends the bundler's helper process, and that failure can be seen here before the signal is.
+if (failed) await new Promise((r) => setTimeout(r, 50));
+if (failed && !stopped) console.error(`No picture.\n${(failed.problems ?? [failed.message]).map((p) => `- ${p}`).join('\n')}`);
+process.exit(stopped || (failed ? 1 : 0)); // the app's bundler may keep a helper process open

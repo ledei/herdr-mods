@@ -14,10 +14,11 @@ const within = (p, ms, what) => { let t; return Promise.race([p, new Promise((_,
 
 /** Started over a pipe, so there is no debugging port, and Chrome ends with this process whatever ends it. */
 export function openBrowser(profile) {
+  // --host-resolver-rules is the only thing that stops a connection from being opened: the request rules don't see a web socket in time.
   const proc = spawn(CHROME, ['--headless=new', '--remote-debugging-pipe', `--user-data-dir=${profile}`, '--host-resolver-rules=MAP * ~NOTFOUND', '--webrtc-ip-handling-policy=disable_non_proxied_udp',
     '--no-first-run', '--no-default-browser-check', '--use-mock-keychain', '--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-extensions', '--disable-breakpad',
     '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', '--hide-scrollbars', 'about:blank'], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], detached: true });
-  const waiting = new Map(), listeners = new Map(); // listeners: a page's session → its events
+  const waiting = new Map(), listeners = new Map(); // listeners: a page's session, or its browser context → its events
   let id = 0, rest = '', dead = null;
   const end = (why) => { dead ??= new Error(why); for (const w of waiting.values()) w.no(dead); waiting.clear(); };
   proc.once('error', (e) => end(`Chrome doesn't start: ${e.message}`)).once('exit', () => end('Chrome went away'));
@@ -27,7 +28,7 @@ export function openBrowser(profile) {
     const parts = (rest + d).split('\0'); rest = parts.pop();
     for (const p of parts) {
       const m = JSON.parse(p), w = waiting.get(m.id);
-      if (w) { waiting.delete(m.id); m.error ? w.no(new Error(m.error.message)) : w.ok(m.result); } else listeners.get(m.sessionId)?.(m.method, m.params);
+      if (w) { waiting.delete(m.id); m.error ? w.no(new Error(m.error.message)) : w.ok(m.result); } else listeners.get(m.sessionId ?? m.params?.targetInfo?.browserContextId)?.(m.method, m.params);
     }
   });
   const send = (method, params = {}, sessionId) => new Promise((ok, no) => { if (dead) return no(dead); waiting.set(++id, { ok, no }); input.write(JSON.stringify({ id, method, params, sessionId }) + '\0'); });
@@ -36,7 +37,8 @@ export function openBrowser(profile) {
   const kill = (signal = 'SIGKILL') => { try { return proc.pid ? process.kill(-proc.pid, signal) : false; } catch { return false; } };
   const atExit = () => kill();
   process.once('exit', atExit);
-  return { send, listen: (session, fn) => listeners.set(session, fn), close: async () => { kill(); for (let i = 0; i < 200 && kill(0); i++) await sleep(20); process.off('exit', atExit); } };
+  send('Target.setDiscoverTargets', { discover: true }).catch(() => {}); // tells about new windows
+  return { send, listen: (from, fn) => listeners.set(from, fn), close: async () => { kill(); for (let i = 0; i < 200 && kill(0); i++) await sleep(20); process.off('exit', atExit); } };
 }
 
 /** The file an address of our own names: only in these folders, and never a hidden one. */
@@ -50,11 +52,13 @@ function fileFor(dirs, url) {
   return null;
 }
 
-// In every page before its own code: what the page tells us, and two ways out that ask for nothing we would see.
+const WINDOW = 'the page opens a window';
+// In every page and frame before its own code: what the page tells us, and two ways out that ask for nothing we would see.
 const FIRST = (lang) => `(() => {
   const page = window.__realScreen = { lang: ${JSON.stringify(lang)}, ready: false, errors: [] };
-  window.open = (u) => { page.errors.push('the page opens a window: ' + new URL(u ?? '', location.href)); return null; };
-  window.RTCPeerConnection = window.webkitRTCPeerConnection = function () { const m = 'the page starts a WebRTC connection'; page.errors.push(m); throw new Error(m); };
+  const say = window.__realScreenSays; // reaches the command from a frame too
+  window.open = (u) => { say('${WINDOW}: ' + new URL(u ?? '', document.baseURI)); return null; };
+  window.RTCPeerConnection = window.webkitRTCPeerConnection = function () { const m = 'the page starts a WebRTC connection'; say(m); throw new Error(m); };
   addEventListener('DOMContentLoaded', () => { document.documentElement.lang = page.lang; });
 })()`;
 
@@ -73,7 +77,8 @@ const MEASURE = `(() => {
     };
     if (!text && !field && !Object.keys(paint).length && !e.matches('img, svg, canvas, video')) continue;
     if ((e.closest('[data-story]') || !e.closest('#root')) && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth) story = true;
-    elements.push({ tag: e.tagName.toLowerCase(), ...(text ? { text } : {}), x: px(r.x), y: px(r.y), width: px(r.width), height: px(r.height), ...(text ? { color: field && !e.value ? getComputedStyle(e, '::placeholder').color : c.color, fontSize: c.fontSize, fontWeight: c.fontWeight, lineHeight: c.lineHeight, fontFamily: c.fontFamily } : {}), ...paint });
+    let opacity = 1; for (let a = e; a; a = a.parentElement) opacity *= getComputedStyle(a).opacity;
+    elements.push({ tag: e.tagName.toLowerCase(), ...(text ? { text } : {}), x: px(r.x), y: px(r.y), width: px(r.width), height: px(r.height), ...(text ? { color: field && !e.value ? getComputedStyle(e, '::placeholder').color : c.color, fontSize: c.fontSize, fontWeight: c.fontWeight, lineHeight: c.lineHeight, fontFamily: c.fontFamily } : {}), ...paint, ...(opacity < 1 ? { opacity: Math.round(opacity * 1000) / 1000 } : {}) });
   }
   const images = [...document.images].filter((i) => i.src || i.srcset); // currentSrc is empty until the first byte is in
   return { elements, story, waiting: document.fonts.status === 'loading' || images.some((i) => !i.complete && i.loading !== 'lazy'), broken: [...images.filter((i) => i.complete && !i.naturalWidth).map((i) => 'the picture ' + (i.currentSrc || i.src).slice(0, 200) + ' can\\'t be shown'), ...[...document.fonts].filter((f) => f.status === 'error').map((f) => 'the font ' + f.family + ' ' + f.weight + ' can\\'t be used')] };
@@ -114,8 +119,14 @@ export async function capture(browser, { dirs, standIns, width, height, lang }) 
     else if (method === 'Runtime.exceptionThrown') problems.add(`the page stopped with an error: ${(p.exceptionDetails.exception?.description ?? p.exceptionDetails.text).split('\n    at ')[0]}`);
     else if (method === 'Runtime.consoleAPICalled' && p.type === 'error') notes.add(`The page logged an error: ${p.args.map((a) => a.value ?? a.description ?? a.type).join(' ').slice(0, 300)}`);
     else if (method === 'Log.entryAdded' && p.entry.level === 'error' && ['security', 'javascript'].includes(p.entry.source)) problems.add(p.entry.text.trim());
+    else if (method === 'Runtime.bindingCalled') problems.add(p.payload);
+    else if (method === 'Page.windowOpen') problems.add(`${WINDOW}: ${p.url}`); // from a link or a form
+    else if (method === 'Preload.preloadingAttemptSourcesUpdated') for (const { key } of p.preloadingAttemptSources) { if (/^Prerender/.test(key.action)) problems.add(`the page prepares another page: ${key.url}`); }
     else if (method === 'Page.javascriptDialogOpening') { problems.add(`the page opens a dialog: ${p.message}`); send('Page.handleJavaScriptDialog', { accept: false }).catch(() => {}); }
     else if (method === 'Inspector.targetCrashed') problems.add('the page crashed');
+  });
+  browser.listen(browserContextId, (method, { targetInfo: { type, targetId: id, url } }) => {
+    if (method === 'Target.targetCreated' && type === 'page' && id !== targetId && ![...problems].some((p) => p.startsWith(WINDOW))) problems.add(`${WINDOW}: ${url || 'its address is not known'}`);
   });
   const read = async (expression) => {
     const r = await within(send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }), LOAD_MS, `the page didn't answer for ${LOAD_MS / 1000} seconds`);
@@ -124,13 +135,14 @@ export async function capture(browser, { dirs, standIns, width, height, lang }) 
   };
 
   try {
-    await Promise.all(['Page', 'Network', 'Runtime', 'Log', 'Inspector'].map((d) => send(`${d}.enable`)));
+    await Promise.all(['Page', 'Network', 'Runtime', 'Log', 'Inspector', 'Preload'].map((d) => send(`${d}.enable`)));
     await send('Fetch.enable', { patterns: [{ urlPattern: '*' }] });
     const phone = width < 600;
     await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile: phone });
     await send('Emulation.setTouchEmulationEnabled', { enabled: phone });
     await send('Emulation.setLocaleOverride', { locale: lang });
     await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }, { name: 'prefers-color-scheme', value: 'light' }] });
+    await send('Runtime.addBinding', { name: '__realScreenSays' });
     await send('Page.addScriptToEvaluateOnNewDocument', { source: FIRST(lang) });
     await within(send('Page.navigate', { url: `${HOME}/` }), LOAD_MS, "the page didn't open");
 
