@@ -225,14 +225,17 @@ test("mod: a line's Markdown keeps to its line, with no HTML and no pictures", (
   assert.equal(lineMarkdown("https://example.com/a\\<img src=x>"), "https://example.com/a&lt;img src=x>");
   assert.equal(lineMarkdown("https://example.com/a![p](u) \\\\<b>"), "https://example.com/a&#33;[p](u) \\\\&lt;b>");
   // An escaped backtick is text: the one right after it opens a code span, and what follows that span is outside.
-  assert.equal(lineMarkdown("\\``a` ![x](https://example.com/p.png) `b"), "\\``a` &#33;[x](https://example.com/p.png) `b");
+  assert.equal(lineMarkdown("\\``a` ![x][p] `b"), "\\``a` &#33;[x][p] `b");
   assert.equal(lineMarkdown("\\``a` <img src=x> `b"), "\\``a` &lt;img src=x> `b");
-  assert.equal(lineMarkdown("``a` ![x](u)"), "``a` &#33;[x](u)");
-  // A link's address or a web address can hold a backtick, which then opens no code: nothing is trusted as code there.
-  assert.equal(lineMarkdown("[x](a`b) ![p](https://example.com/p.png) `"), "[x](a`b) &#33;[p](https://example.com/p.png) `");
-  assert.equal(lineMarkdown("[x](a`b) <!-- hidden --> `"), "[x](a`b) &lt;!-- hidden --> `");
-  assert.equal(lineMarkdown("www.example.com/a`b ![p](u) `"), "www.example.com/a`b &#33;[p](u) `");
-  assert.equal(lineMarkdown("see https://example.com/a`b <img src=x> `"), "see https://example.com/a`b &lt;img src=x> `");
+  assert.equal(lineMarkdown("``a` ![x][p]"), "``a` &#33;[x][p]");
+  // A link's address or a web address can hold a backtick, which then opens no code: in a line with one, and
+  // something to hide, no code span is let form. Its backticks show, and what was in them reads as written.
+  assert.equal(lineMarkdown("[x](a`b) ![p](https://example.com/p.png) `"), "[x](a\\`b) &#33;[p](https://example.com/p.png) \\`");
+  assert.equal(lineMarkdown("[x](a`b) <!-- hidden --> `"), "[x](a\\`b) &lt;!-- hidden --> \\`");
+  assert.equal(lineMarkdown("www.example.com/a`b ![p](u) `"), "www.example.com/a\\`b &#33;[p](u) \\`");
+  assert.equal(lineMarkdown("see https://example.com/a`b <img src=x> `"), "see https://example.com/a\\`b &lt;img src=x> \\`");
+  // A character reference inside code would show as written, so none is put there.
+  assert.equal(lineMarkdown("[a link](https://example.com) and `Array<string>`"), "[a link](https://example.com) and \\`Array&lt;string>\\`");
 });
 
 test("mod: the poster's rows keep their source line; a fenced block is one row", () => {

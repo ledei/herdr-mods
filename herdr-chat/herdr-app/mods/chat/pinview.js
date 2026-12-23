@@ -54,15 +54,16 @@ export function posterRows(poster) {
 // its own, and then they are read again.
 // In reading order: an escape, a code span, a backtick run nothing closes (taken whole), a `<`, a picture's `!`.
 const INLINE = /\\[\s\S]|(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|`+|<|!(?=\[)/g;
-// A link's address or a web address may take a backtick as its own too, so in such a line no code span is trusted.
-const NO_CODE = /\\[\s\S]|<|!(?=\[)/g;
+// A link's address or a web address may take a backtick as its own too. In such a line with something to hide
+// no code span is let form: its backticks are escaped, and the references are never inside code, where they show.
+const NO_CODE = /\\[\s\S]|`|<|!(?=\[)/g;
 const TAKES_A_BACKTICK = /\]\(|:\/\/|www\./i;
-const AS_TEXT = { "<": "&lt;", "\\<": "&lt;", "!": "&#33;", "\\!": "&#33;" };
+const AS_TEXT = { "<": "&lt;", "\\<": "&lt;", "!": "&#33;", "\\!": "&#33;", "`": "\\`" };
 const BLOCK = /^( {0,3})(?=#{1,6}(?:\s|$)|>|[-+*](?:\s|$)|```(?![^`]*`)|~~~|(?:[-*_] *){3,}$|=+\s*$|\[[^\]]*\]:)/;
 export function lineMarkdown(text) {
   if (/^(\t| {4})/.test(text)) return text; // an indented code block: already shown as written
-  const inline = TAKES_A_BACKTICK.test(text) ? NO_CODE : INLINE;
-  return text.replace(inline, (m) => AS_TEXT[m] ?? m)
+  const inline = TAKES_A_BACKTICK.test(text) && /<|!\[/.test(text) ? NO_CODE : INLINE;
+  return text.replace(inline, (m) => (m === "`" && inline === INLINE ? m : AS_TEXT[m] ?? m))
     .replace(BLOCK, "$1\\")
     .replace(/^( {0,3}\d{1,9})(?=[.)](?:\s|$))/, "$1\\");
 }
