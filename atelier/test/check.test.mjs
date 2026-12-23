@@ -342,7 +342,7 @@ test("text under a see-through layer is not measured", { skip, timeout: 120000 }
 test("a missing picture in an SVG is one line, and what the check can't see is said with the result", { skip, timeout: 120000 }, async (t) => {
   const c = await checked(t, SVG_PICTURE);
   assert.deepEqual(c.of("Inside").map((x) => x.line.replace(/ — .*/, "")), ["missing picture or file  gone-in-svg.png"], c.r.stdout);
-  for (const what of [/a second or more after/, /row cut through the middle/, /half the board high/, /longer than its field/, /inside an SVG/, /CSS content/]) assert.ok(c.report.notSeen.some((x) => what.test(x)), `${what} ${c.report.notSeen}`);
+  for (const what of [/a second or more after/, /row cut through the middle/, /half the board high/, /longer than its field/, /inside an SVG/, /CSS content/, /layer that takes presses/, /over other words/]) assert.ok(c.report.notSeen.some((x) => what.test(x)), `${what} ${c.report.notSeen}`);
   assert.match(c.r.stdout, /^Not seen: .*after.*SVG.*report\.json/m);
 });
 

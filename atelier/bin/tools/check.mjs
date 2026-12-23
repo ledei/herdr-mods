@@ -42,6 +42,8 @@ const NOT_SEEN = [
   ['values longer than their field', 'a value longer than its field'],
   ['text fit inside an SVG', 'text that does not fit inside an SVG drawing'],
   ['text from CSS content', 'text written as CSS content (::before, ::after)'],
+  ['text dimmed behind a sheet', 'text under a see-through layer that takes presses, such as the page behind a sheet'],
+  ['words over words', 'words lying over other words'],
 ];
 class Stop extends Error {}
 // A canvas's own names, labels and error texts are printed: none of them may steer the terminal.
