@@ -1625,7 +1625,7 @@ async fn stuck_checks(home: &Path, base: &str, a: &mut Agent, b: &mut Agent, c: 
     me.record(&key);
     me.go_on(&key);
 
-    // Clicks on plain text move a caret nobody sees: no change. A menu that only CSS :hover opens is one.
+    // Clicks on plain text move a caret nobody sees: no change. A menu that only CSS :hover opens is one, also on a page with an svg.
     b.tool("browser_read_page", json!({})).await;
     b.js("document.body.innerHTML = '<h1>Heading words</h1>' + '<p>some plain words in a row</p>'.repeat(9); 1").await;
     let mut out = vec![];
@@ -1635,7 +1635,7 @@ async fn stuck_checks(home: &Path, base: &str, a: &mut Agent, b: &mut Agent, c: 
     me.go_on(&key);
     b.tool("browser_read_page", json!({})).await;
     for (how, shut, open) in [("display", "display:none", "display:block"), ("max-height", "max-height:0;overflow:hidden", "max-height:90px"), ("height", "height:0;overflow:hidden", "height:60px"), ("left", "position:absolute;left:-9999px", "left:0")] {
-        b.js(&format!("document.body.innerHTML = '<style>div{{float:left;position:relative;width:100px;height:100px}}ul{{{shut}}}div:hover ul{{{open}}}</style>' + '<div>menu<ul><li>item</ul></div>'.repeat(4); 1")).await;
+        b.js(&format!("document.body.innerHTML = '<style>div{{float:left;position:relative;width:100px;height:100px}}ul{{{shut}}}div:hover ul{{{open}}}</style>' + '<div>menu<ul><li>item</ul></div>'.repeat(4) + '<svg width=10 height=10><path d=\"M0 0h9v9z\"/></svg>'; 1")).await;
         let mut out = vec![];
         for x in [50, 150, 250, 350] { out.push(b.tool("browser_click", json!({"x": x, "y": 10})).await); }
         c.check(&format!("[b] stuck: clicks that open one :hover menu after the other, by {how}: not stuck"), out.iter().all(|r| r.ok) && me.pauses() == 0, format!("{:?}", out.iter().map(|r| &r.text).collect::<Vec<_>>()));

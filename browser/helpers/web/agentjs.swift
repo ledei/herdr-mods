@@ -329,7 +329,7 @@ if (!globalThis.__herdr) globalThis.__herdr = (() => {
       }
       for (let i = 0; i < els.length; i++) {
         const el = els[i], t = el.localName;
-        if (el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) for (const n of [i, el.offsetLeft, el.offsetTop, el.offsetWidth, el.offsetHeight]) shows = Math.imul(shows, 31) + n | 0;
+        if (el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) for (const n of [i, el.offsetLeft, el.offsetTop, el.offsetWidth, el.offsetHeight]) shows = Math.imul(shows, 31) + (n | 0) | 0; // an svg element has no offsets
         if (el === active) parts.push('focus', i, get(() => el.selectionStart), get(() => el.selectionEnd));
         if (el.scrollTop || el.scrollLeft) parts.push(i, el.scrollTop, el.scrollLeft);
         if (t === 'input' || t === 'textarea' || t === 'select') parts.push(i, el.value, el.checked, el.indeterminate, el.selectedOptions && Array.from(el.selectedOptions, (o) => o.index).join());
