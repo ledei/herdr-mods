@@ -59,6 +59,7 @@ export class PinCard {
     this.down = null; // where the button is down: "card" or "chat"
     this.chatOut = false; // the chat's text can't be marked (moved, markIn)
     this.cardOut = false; // nor the card's
+    this.chatMarks = new Set(); // the chat's text views with something marked (chatMark)
     this.pressed = false; // the last press was on the card
     this.presses = new Map(); // a box (pinview.js `key`) → {done, at, shown}: the last press the card's poster doesn't show yet
     this.last = Promise.resolve(); // the latest press: the next one goes after it
@@ -125,6 +126,8 @@ export class PinCard {
 
   markIn(side, cx, e) {
     this.pressed = side === "card";
+    // A press on the card clears what was marked in the chat. A view that is gone by now never says so.
+    if (side === "card") this.chatMarks.clear();
     this.down = side;
     this.from = e?.position;
     this.marking(side === "card" ? true : this.chatOut, side === "chat", cx);
@@ -141,16 +144,23 @@ export class PinCard {
     else this.marking(this.over, false, cx);
   }
 
+  // A chat text view (rich.js prose) with a marking settled in it, or null when that is cleared.
+  chatMark = (id, selection) => {
+    if (selection) this.chatMarks.add(id);
+    else this.chatMarks.delete(id);
+  };
+
   // Herdr 0.1.16 marks across every view on screen, so one side is kept out of the other's marking. Newer
-  // apps keep them apart, except a drag onto the other side's text lying at the same spot. A marking in the
-  // chat there is lost when its text is hidden, so the chat is out only while the button is down on the card.
+  // apps keep them apart, except that a press on the card goes to chat text lying at the same spot (beside
+  // the card's lines) unless that is out already. A marking in the chat is lost there when its text is taken
+  // out, so a marked chat stays in until the press: only that drag copies nothing.
   get spans() {
     this.spanning ??= Boolean(this.v.spanningMarking?.());
     return this.spanning;
   }
 
   marking(chatOut, cardOut, cx) {
-    if (!this.spans && this.down !== "card") chatOut = false;
+    if (!this.spans && this.down !== "card" && (this.down === "chat" || this.chatMarks.size)) chatOut = false;
     if (chatOut === this.chatOut && cardOut === this.cardOut) return;
     const chatChanged = chatOut !== this.chatOut;
     this.chatOut = chatOut;
@@ -162,6 +172,11 @@ export class PinCard {
   // The chat's own text is out of the marking (main.js, codeview.js: rich.js holdChatText).
   get holds() {
     return this.chatOut;
+  }
+
+  // And a marking made in it is hidden with it: only in an app that loses none that way (spans).
+  get hides() {
+    return this.chatOut && this.spans;
   }
 
   edit(cx) {

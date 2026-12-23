@@ -422,24 +422,59 @@ test("pins ui: while the card holds the marking, the chat's text takes no part i
   assert.equal(selectable(), true);
 });
 
-// Herdr 0.1.21 marks each side by itself, but a drag on the card that reaches over chat text lying under it
-// takes that text too. Hiding the chat's text loses a marking made in it, and after a stopped press no
-// marking starts.
-test("pins ui: a newer app takes the chat out only while the button is down on the card; a visit never does", () => {
+// Herdr 0.1.21 marks each side by itself, but a press on the card goes to chat text lying under it unless
+// that text is already out. Taking it out loses a marking made in it, so a marked chat stays.
+const marked = { text: "some words" };
+
+test("pins ui: a newer app takes the chat out while the pointer is on the card, so a press beside its lines is the card's", () => {
+  const { card, redraws, move, CARD, TAB } = marking({ spanning: false });
+  move(CARD);
+  assert.deepEqual([card.holds, redraws.n], [true, 1], "out before the press, or the drag from beside the lines copies nothing");
+  move();
+  assert.deepEqual([card.holds, redraws.n], [false, 2]);
+  move(TAB);
+  assert.equal(card.holds, true, "the tab too");
+});
+
+test("pins ui: a newer app leaves a marked chat in through a visit to the card; a press on the card takes it out", () => {
   const { card, redraws, move, down, downOutside, pinText, CARD, TAB } = marking({ spanning: false });
+  const visit = () => { move(); move(CARD); return card.holds; };
+  card.chatMark("md-1", marked);
   move(CARD);
   move(TAB);
   assert.deepEqual([card.holds, redraws.n], [false, 0], "a marking in the chat stays through a visit to the pin");
+  card.chatMark("md-2", marked);
+  card.chatMark("md-1", null);
+  assert.equal(visit(), false, "one of two messages is still marked");
+  card.chatMark("md-2", null);
+  assert.equal(visit(), true, "nothing marked any more");
+  move();
+  card.chatMark("md-2", marked);
+  move(CARD);
   down(at(975, 347));
   assert.deepEqual([card.holds, pinText()], [true, [true]], "the chat's text under the card stays out of this drag");
   card.release(cx(), at(1100, 420));
-  assert.equal(card.holds, false, "and is back when the button is up, with the pointer still on the card");
+  assert.equal(card.holds, true, "the press cleared the chat's marking, even if its view never said so");
   move();
   downOutside(at(400, 300));
   assert.deepEqual([card.holds, pinText()], [false, [false]], "a drag from the chat takes no pin line");
+  move(CARD);
+  assert.equal(card.holds, false, "still down: the chat stays in its own marking");
   card.release(cx(), at(1100, 420));
+  move();
   move(CARD);
   assert.deepEqual(pinText(), [true], "onto the card: its text can be marked");
+});
+
+test("pins ui: the chat's own text views tell the card what is marked; the card's do not", () => {
+  const { card, move, CARD } = marking({ spanning: false });
+  holdChatText(false, card.chatMark);
+  const chat = prose("m", "text").__node, own = prose("pins-t-9", "text", null, true).__node;
+  holdChatText(false);
+  assert.equal(own.on.on_selection_change, undefined);
+  chat.on.on_selection_change(marked);
+  move(CARD);
+  assert.equal(card.holds, false);
 });
 
 test("pins ui: a newer app gets the card's press and not its release; the tab keeps both", () => {

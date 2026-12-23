@@ -3892,11 +3892,11 @@ test("chat UI: off macOS, Ctrl+C with the pointer on Pinned copies or does nothi
   const cx = makeCx();
   const was = PLATFORM.mac;
   // A working agent, the pointer on the pin (or off it), and the stop key pressed; how often the agent was stopped.
-  const press = async ({ mac = false, keys = ["ctrl-c"], onPin = true, typed = "", how } = {}) => {
+  const press = async ({ mac = false, keys = ["ctrl-c"], onPin = true, typed = "", how, spanning = true } = {}) => {
     PLATFORM.mac = mac;
     shortcuts().stop = keys;
     const v = makeView("claude");
-    v.spanningMarking = () => true; // an app where the pin hides the chat's marking
+    v.spanningMarking = () => spanning; // true: an app where the pin hides the chat's marking
     v.store.state.phase = "working";
     v.composer.set(typed);
     if (onPin) {
@@ -3912,6 +3912,7 @@ test("chat UI: off macOS, Ctrl+C with the pointer on Pinned copies or does nothi
     // With text in the composer its button sends: there is no Stop button to point at.
     assert.deepEqual(await press({ typed: "and then" }), { stopped: 0, said: "Move the pointer off Pinned to copy." });
     assert.equal((await press({ onPin: false })).stopped, 1, "off the pin it stops");
+    assert.equal((await press({ spanning: false })).stopped, 1, "a newer app hides no marking: there is nothing to copy, so it stops");
     assert.equal((await press({ mac: true })).stopped, 1, "macOS copies with Cmd+C: Ctrl+C stops");
     assert.equal((await press({ keys: ["ctrl-shift-x"] })).stopped, 1, "another stop key stops");
     assert.equal((await press({ how: { command: true } })).stopped, 1, "a Herdr key that runs the chat's stop stops");
