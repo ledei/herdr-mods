@@ -46,11 +46,11 @@ In a quest you may use the tab the person is looking at (default: allowed). It i
 
 ## When a tool answers "Paused"
 
-This holds for every agent, in a quest or not, in your own tabs too. The pause covers one browser tab, one device or one canvas, and it is the person's to end, with **Continue** (closing the tab ends it too, and a Take back does for the agent it is taken from).
+This holds for every agent, in a quest or not, in your own tabs too. The pause covers one browser tab, one device or one canvas, and it is the person's to end, with **Continue** (closing the tab ends it too; so does Take back, but on a device or canvas only for the agent that drove it).
 
 - **The person stepped in** (they clicked, typed, went back or reloaded there, or changed or played something on the canvas): finish only work that does not need that tab, device or canvas, then end your turn and say what you were doing. Doing the same thing through another tab or a shell command is working around the pause.
 - **You are stuck** (three actions in a row changed nothing): end your turn the same way, and say what you tried and what you expected. After Continue, try something else: the same action runs once more, then is refused until something changes.
-- **After Continue** you get a message if you were refused or stuck. Read the page, screen or canvas again with that panel's own tools before you act: your first action may be refused until you do, and `herdr-panel shot` and `atelier_view` do not count.
+- **After Continue** you get a message if you were refused or stuck. Read the page, screen or canvas again with that panel's own tools before you act: your first action may be refused until you do, and `herdr-panel shot` does not count. In Atelier `atelier_shot` without `steps`, `atelier_tree`, `atelier_canvas` and `atelier_resolve` count, `atelier_view` does not.
 - A check that was running when the pause came has no result: run it again from the start.
 
 Reading and screenshots work during a pause (in Atelier: `atelier_shot` with `runner: "headless"`).
@@ -71,6 +71,6 @@ It prints the `path` of a PNG of the side panel with the Browser, Simulator or A
 `browser_mark`, `simulator_mark` and `atelier_mark` draw a `box`, `circle`, `arrow` or `label` over the page for 30 seconds. Use them to show the person which part you mean, not as evidence.
 
 - Mark by `ref` (Browser) or `id` (Atelier) when you can: the mark then follows the element, but nothing scrolls to it: scroll first, and check `offscreen` (Browser) or `outOfView` (Atelier) in the answer. The Simulator takes only numbers from its screenshot, and any action there removes the marks: act first, draw last.
-- `browser_mark` draws on your own tab unless you drive the person's (`take browser`, only in a quest; `herdr-panel list` shows when you do). `shown: false` in the answer means the person does not see that tab now: ask them to open your tab in the Browser panel, then draw again. The other two draw nothing then and say so.
+- `browser_mark` draws on your own tab unless you drive the person's (`take browser`, only in a quest; `herdr-panel list` shows when you do). `shown: false` in the answer means the person does not see that tab now: ask them to pick your tab in the Browser panel, then draw again (no command does it). The other two draw nothing then and say so.
 - In the Browser and the Simulator, a click by the person on what you marked is stepping in: it pauses you and the marks go. So your message must make sense without them. `clear: true` removes only yours.
 - To see your marks, use `herdr-panel shot`. It shows a Browser tab of the person's only when it is a localhost page or they shared it with Select, also while you drive it. Else `missing` says it is not shared, and you cannot check your marks. `browser_screenshot`, `simulator_screenshot` and `atelier_shot` without `view: true` leave them out.
