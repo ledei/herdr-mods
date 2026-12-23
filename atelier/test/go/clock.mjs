@@ -8,6 +8,8 @@ export function fake(done = async () => { for (let i = 0; i < 30; i++) await nul
     after(ms, fn) { const id = ++n; timers.set(id, { at: t + ms, ms, fn }); return () => timers.delete(id); },
     /** Does something wait that looks again after ms? */
     waits: (ms) => [...timers.values()].some((x) => x.ms === ms),
+    /** How long until what was set to come after ms does. */
+    left: (ms) => Math.min(...[...timers.values()].filter((x) => x.ms === ms).map((x) => x.at)) - t,
     async tick(ms) {
       const end = t + ms;
       await done();

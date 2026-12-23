@@ -629,8 +629,10 @@ test("agents move the view in the real shell", { skip: noChrome, timeout: 240000
     const p = await shows("it opens by itself", (q) => q.more);
     assert.deepEqual([p.text, p.label, p.x, p.y + p.h / 2, p.block.w], ["Back moved by ann", "Back to where you were. Moved by ann.", 10, H / 2, 0], "and Block stays away");
     assert.equal(await said(), "ann moved your view");
-    await tick(2900);
-    assert.ok((await back()).more);
+    const left = await v.ev("__atelierClock.left(3000)"); // the clock may have gone on a little since it opened
+    assert.ok(left > 2700 && left <= 3000, `${left} ms`);
+    await tick(left - 100); await v.ev("new Promise((r) => setTimeout(r, 200))"); // time to fade, if it were too early
+    assert.ok((await back()).more, "for three seconds");
     await tick(200);
     const q = await shows("then it folds", (x) => !x.more && x.w < 120);
     assert.ok(q.w < 85, `to Back alone: ${q.w}`);
@@ -1208,6 +1210,8 @@ test("Back and New together in the real shell", { skip: noChrome, timeout: 24000
     await v.ev(`document.getElementById("view").focus()`);
     const there = []; for (let i = 0; i < 5; i++) there.push(await tab());
     assert.deepEqual(there, ["back go", "back cl", "back blk", "new go", "new cl"]);
+    // At a person's pace Back is folded again by now, and its cross and Block are still on the way back.
+    await tick(3100); await until(async () => { const b = await back(); return b?.rests && !b.more && !b.cross.w && !b.block.w; }, "Back is folded");
     const again = []; for (let i = 0; i < 5; i++) again.push(await tab(true));
     assert.deepEqual(again, ["new go", "back blk", "back cl", "back go", " view"]);
     assert.ok(!(await tab()).includes("go"), "and then Tab goes on, not back into the pills"); // last: a busy board takes the focus of this Tab late
@@ -1447,6 +1451,49 @@ test("your hand in Atelier's own panels, in the real shell", { skip: noChrome, t
     await until(async () => (await answers()) >= had + 2, "the board's answers"); await real1(100);
     await v.mouse("mouseReleased", x, y, up); await until(() => v.box(".cpop"), "the press on the pin opens it");
     await v.key("Escape"); await v.ev(`document.querySelector(".cpop") && document.querySelector(".pin").click()`);
+  });
+
+  /** The server refuses what is posted there, until end(); hold: it answers only when let() says so. */
+  const refuse = async (route, hold = false) => { await v.ev(`{ document.querySelectorAll(".ctoast").forEach((n) => n.remove()); const real = window.__real ??= fetch; const wait = ${hold} ? new Promise((r) => { window.__let = r; }) : null; window.fetch = async (u, o) => { if (o?.method !== "POST" || !String(u).endsWith("${route}")) return real(u, o); await wait; return Response.json({ error: "no room on the disk" }, { status: 500 }); }; }`); return { let: () => v.ev("__let()"), end: () => v.ev("void (window.fetch = window.__real ?? fetch)") }; };
+  const toast = (re) => until(async () => re.test(await v.ev(`[...document.querySelectorAll(".ctoast")].map((n) => n.textContent).join("|")`)), `it says ${re}`);
+
+  await step("a comment or an answer that can't be saved: it says why, and the text is in its box again", async () => {
+    try {
+      let no = await refuse("/comments");
+      await comment(); await type(".cpop input", "Too small"); await v.key("Enter");
+      await toast(/The comment was not saved: no room on the disk/);
+      assert.deepEqual([await value(".cpop input"), await has(".cpop input")], ["Too small", true]);
+      await no.end(); await v.key("Enter"); await until(() => v.box(".cmsg"), "and now it is sent");
+      no = await refuse("/reply");
+      await type(".cpop input", "Yes"); await v.key("Enter"); await toast(/The answer was not saved: no room on the disk/);
+      assert.equal(await value(".cpop input"), "Yes");
+      await no.end(); await v.key("Enter"); await until(async () => (await v.ev(`document.querySelectorAll(".cmsg").length`)) === 2, "the answer too");
+      // You write another one by the time the refusal comes: yours stays, and the first comes back after it.
+      const pick = async (y) => { const at = await v.box(`.board[data-file="${M}"]`); for (const e of ["mousePressed", "mouseReleased"]) await v.mouse(e, at.x + 40, at.y + y, { button: "left", clickCount: 1 }); await until(() => has(".cpop input"), "a comment box"); };
+      await v.key("Escape"); no = await refuse("/comments", true);
+      await pick(30); await type(".cpop input", "First"); await v.key("Enter"); assert.equal(await value(".cpop input"), "", "on its way"); await type(".cpop input", "one");
+      await pick(60); await type(".cpop input", "Second"); await no.let(); await toast(/not saved/);
+      assert.equal(await value(".cpop input"), "Second");
+      await v.key("Escape"); assert.equal(await value(".cpop input"), "First one", "with what you typed after it");
+      await v.key("Escape"); assert.equal(await v.box(".cpop"), null, "Esc drops it, as any other");
+    } finally { await v.ev("void (window.fetch = window.__real ?? fetch)"); }
+  });
+
+  await step("the inspector: a change that is refused when you are elsewhere already: it says why, and the text is there when you come back", async () => {
+    const file = () => fs.readFileSync(path.join(s.dir, M), "utf8"), note = () => v.ev(`document.querySelector('.ipanel .inote[data-for="Margin"]')?.textContent`);
+    for (const [px, how, act] of [["11px", "another element", `[...document.querySelectorAll(".lpanel .lrow")].find((n) => n.textContent.includes("Line 3")).click()`], ["12px", "it is closed", `document.querySelector("#tb-inspector").click()`]]) {
+      await shut(); await clean(); await inspect(); await type(FIELD, px);
+      const saved = file(); await v.ev(`document.querySelectorAll(".ctoast").forEach((n) => n.remove())`);
+      fs.appendFileSync(path.join(s.dir, M), "<!-- an agent -->"); await v.ev(act); // before the panel has read the file again
+      await toast(new RegExp(`Margin.*${px}.*not saved.*changed`)); assert.ok(!file().includes(px), how);
+      await real1(400); await shut(); await clean(); await inspect();
+      assert.equal(await value(FIELD), px, how); assert.match(await note(), /Not saved for/);
+      await v.ev(`document.querySelector(${JSON.stringify(FIELD)}).focus()`);
+      if (how === "it is closed") { // Esc drops it: the field has what the file has
+        await v.key("Escape"); assert.ok(saved.includes(`margin: ${await value(FIELD)}`), await value(FIELD)); assert.equal(await note(), ""); await real1(300); assert.ok(!file().includes(px)); continue;
+      }
+      await v.key("Enter"); await until(() => file().includes(`margin: ${px}`), `${how}: Enter saves it`); await until(async () => (await note()) === "", "and the reason goes");
+    }
   });
 
   await step("a checkpoint's name: a file that changes, another board, another page, and it is still there", async () => {

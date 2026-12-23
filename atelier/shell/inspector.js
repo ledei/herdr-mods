@@ -4,6 +4,7 @@
 // text, so the file changes in that one place; the board reloads from the file watch. Errors show under the field.
 import * as api from './api.js';
 import { own } from './scope.js';
+import { toast } from './comments.js';
 
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
 const HEX = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
@@ -46,29 +47,35 @@ export function createInspector({ canvas, onClose = () => {}, onAddToChat = null
   const prop = (p) => (p === 'background' && data.style && data.style['background-color'] !== undefined ? 'background-color' : p);
   // One edit at a time, each with the sha the one before it left: a quick tab to the next field never sends a stale sha.
   // A 409 (the file changed under the panel: an agent's edit) is not retried, since the id may name another element
-  // now: the element is read again and the refusal stays under its field until that field is changed again.
+  // now: the element is read again, and what was typed stays in its field with the reason under it, until it is saved,
+  // changed or dropped (Esc). Shown elsewhere by then, it is there when the person comes back to the element.
   let chain = Promise.resolve();
-  const errors = new Map(); // field label → why the last change was refused
+  const refused = new Map(); // element id → Map(field label → {text, why})
+  const refusal = (label) => refused.get(data?.id)?.get(label);
   // The element is the one it was typed for: another may be shown by the time it is sent.
-  const commit = (edit, label) => { const to = data; chain = chain.then(() => send(to, edit, label)); return chain; };
+  const commit = (edit, label, text) => { const to = data, name = cur.label || to.tag; chain = chain.then(() => send(to, edit, label, text, name)); return chain; };
   const leave = () => { if (panel.contains(document.activeElement)) document.activeElement.blur(); }; // saves what is typed
-  async function send(to, edit, label) {
-    const here = data?.id === to.id, at = here ? data : to; // still shown: with what was read last
-    if (here) errors.delete(label);
+  async function send(to, edit, label, text, name) {
+    const at = data?.id === to.id ? data : to; // still shown: with what was read last
+    refused.get(at.id)?.delete(label);
     try {
       const r = await api.json('POST', '/__atelier/edit', { canvas, expectSha: at.sha, edits: [{ id: at.id, ...edit }] });
       const next = r.ids?.[at.id] ?? at.id;
       if (data === at && next !== cur.id) cur = { ...cur, id: next };
+      if (next !== at.id && refused.has(at.id)) { refused.set(next, refused.get(at.id)); refused.delete(at.id); }
       Object.assign(at, { sha: r.sha, id: next });
     } catch (e) {
-      if (data === at) errors.set(label, e.status === 409 ? 'The file changed since this was read (another edit). It is read again now: check it and change it once more.' : e.message);
+      const why = e.status === 409 ? 'the file changed meanwhile (another edit)' : e.message;
+      if (!refused.has(at.id)) refused.set(at.id, new Map());
+      refused.get(at.id).set(label, { text, why: `Not saved for ${name}: ${why}. Check it, and press Enter in the field to save it.` });
+      if (data !== at || !wantedOpen) toast(`${label} “${text}” for ${name} was not saved: ${why}. It is still in its field.`);
     }
     notes();
     await load();
   }
-  const notes = () => { for (const k of panel.querySelectorAll('.inote[data-for]')) k.textContent = errors.get(k.dataset.for) || ''; };
+  const notes = () => { for (const k of panel.querySelectorAll('.inote[data-for]')) k.textContent = refusal(k.dataset.for)?.why || ''; };
   function noteFor(label) {
-    const note = el('div', 'inote', errors.get(label) || '');
+    const note = el('div', 'inote', refusal(label)?.why || '');
     note.setAttribute('role', 'alert');
     note.dataset.for = label;
     return note;
@@ -76,19 +83,24 @@ export function createInspector({ canvas, onClose = () => {}, onAddToChat = null
   function input(value, placeholder, onCommit, label) {
     const i = el('input', 'ifield');
     i.type = 'text';
-    i.value = value ?? '';
-    i.defaultValue = i.value; // other text isn't saved yet (stepin.js)
+    i.defaultValue = value ?? '';
+    i.value = refusal(label)?.text ?? i.defaultValue; // other text isn't saved yet (stepin.js)
     if (placeholder != null) i.placeholder = String(Math.round(placeholder));
     i.setAttribute('aria-label', label);
     i.spellcheck = false;
-    i.onkeydown = (e) => { if (e.key === 'Enter') i.blur(); if (e.key === 'Escape') { i.value = value ?? ''; i.blur(); } };
-    i.onchange = () => { if (i.value.trim() !== (value ?? '')) onCommit(i.value.trim()); };
+    let changes = 0;
+    const save = () => { if (i.value.trim() !== (value ?? '')) onCommit(i.value.trim()); else { refused.get(data?.id)?.delete(label); notes(); } };
+    i.onkeydown = (e) => {
+      if (e.key === 'Enter') { const n = changes; i.blur(); if (n === changes) save(); } // also a refused text nobody changed
+      if (e.key === 'Escape') { i.value = value ?? ''; save(); i.blur(); }
+    };
+    i.onchange = () => { changes++; save(); };
     return i;
   }
   function field(label, p, kind, ph) {
     const row = el('div', 'ikv'), note = noteFor(label);
     const key = prop(p), value = data.style?.[key];
-    const set = (v) => commit({ style: { [key]: v === '' ? null : kind === 'num' && /^-?\d+(\.\d+)?$/.test(v) ? `${v}px` : v } }, label);
+    const set = (v) => commit({ style: { [key]: v === '' ? null : kind === 'num' && /^-?\d+(\.\d+)?$/.test(v) ? `${v}px` : v } }, label, v);
     const shown = kind === 'num' && value && /^-?\d+(\.\d+)?px$/.test(value) ? value.slice(0, -2) : value;
     const i = input(shown, ph?.(cur.bbox), set, label);
     i.disabled = !data.style;
@@ -132,7 +144,7 @@ export function createInspector({ canvas, onClose = () => {}, onAddToChat = null
     const parts = [head];
     if (data.text !== null) {
       const sec = el('div', 'isec'), note = noteFor('Text');
-      const t = input(data.text, null, (v) => commit({ text: v }, 'Text'), 'Text');
+      const t = input(data.text, null, (v) => commit({ text: v }, 'Text', v), 'Text');
       t.classList.add('wide');
       const row = el('div', 'ikv');
       row.append(el('span', 'ik', 'Text'), t);
@@ -156,7 +168,7 @@ export function createInspector({ canvas, onClose = () => {}, onAddToChat = null
       if (!same) leave();
       cur = s && s.id ? s : null;
       if (!cur) wantedOpen = false;
-      if (!same) { data = null; loadedId = null; errors.clear(); render(); if (wantedOpen && cur) load(); }
+      if (!same) { data = null; loadedId = null; render(); if (wantedOpen && cur) load(); }
       else if (s.bbox) cur = { ...cur, bbox: s.bbox };
     },
     setOpen(on) {

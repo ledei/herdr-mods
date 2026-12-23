@@ -282,9 +282,9 @@ test("the New board pill", { skip: noChrome, timeout: 180000 }, async (t) => {
     const how = () => v.ev(`Object.fromEntries([".more", ".cl"].map((q) => { const c = getComputedStyle(document.querySelector(".npill.new " + q)); return [q, c.transitionProperty === "none" ? "at once" : c.transitionProperty.split(", ").map((p, i) => [p, c.transitionDuration.split(", ")[i], c.transitionDelay.split(", ")[i]].join(" ")).join(", ")]; }))`);
     await arrive({ Far: RIGHT });
     const p = await shows("a pill");
-    assert.deepEqual(await how(), { ".more": "opacity 0.12s 0s, max-width 0s 0.12s", ".cl": "width 0s 0.12s, visibility 0s 0.12s" }, "it folds after the text has gone");
+    assert.deepEqual(await how(), { ".more": "opacity 0.12s 0s, max-width 0s 0.12s", ".cl": "width 0s 0.12s" }, "it folds after the text has gone");
     await v.mouse("mouseMoved", p.r - 20, p.y + 14);
-    assert.deepEqual(await how(), { ".more": "max-width 0s 0.1s, opacity 0.12s 0.1s", ".cl": "width 0s 0.1s, visibility 0s 0.1s" }, "pointed at");
+    assert.deepEqual(await how(), { ".more": "max-width 0s 0.1s, opacity 0.12s 0.1s", ".cl": "width 0s 0.1s" }, "pointed at");
     await v.ev(`document.querySelector(".npill.new").classList.add("is-open")`);
     assert.deepEqual(await how(), { ".more": "at once", ".cl": "at once" }, "pointed at while it is open");
     await v.ev(`document.querySelector(".npill.new").classList.remove("is-open")`);

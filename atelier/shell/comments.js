@@ -17,11 +17,21 @@ const ago = (ts) => {
 };
 const tidOf = (id) => /#(\d+)/.exec(id || '')?.[1];
 
+/** Says it for a moment, above the toolbar. */
+export function toast(text) {
+  const t = el('div', 'ctoast', text);
+  t.setAttribute('role', 'status');
+  document.body.append(t);
+  setTimeout(() => t.remove(), 3000);
+}
+
 /** focus(file): show that board's page; onChange(kind): 'count' (drawn again: the open count, a box that opened or closed), 'tool' (repin wants the tool). */
 export function createComments({ layer, canvas, boards, camera, page, focus, onChange }) {
   let list = [], open = null, draft = null, repin = null, showResolved = false;
   const live = new Map(); // comment id → bbox the live board gave
   const texts = new Map(); // what is typed and not sent, by the new comment (draft) or the thread's id: a box that is drawn again has it
+  const unsent = (of, text) => texts.set(of, [text, texts.get(of)].filter(Boolean).join(' ')); // with what they typed since
+  const refused = []; // new comments the server didn't save: each comes back when no other box is open
   const marks = el('div', 'marks cmarks');
   const panel = own(el('aside', 'cpanel'));
   panel.setAttribute('aria-label', 'Comments');
@@ -68,7 +78,8 @@ export function createComments({ layer, canvas, boards, camera, page, focus, onC
     // A redraw (a push from an agent, fresh bboxes) while someone is typing: the same box keeps the focus.
     const was = marks.querySelector('.cpop input'), focused = was && was === document.activeElement && was.closest('.cpop').of;
     marks.replaceChildren();
-    const p = page();
+    const p = page(), back = draft || open ? -1 : refused.findIndex((d) => boards.get(d.board)?.page === p);
+    if (back >= 0) [draft] = refused.splice(back, 1);
     for (const k of list) {
       const b = boardOf(k), r = bboxOf(k);
       if (!b || b.page !== p || !r || !shown(k)) continue;
@@ -141,7 +152,7 @@ export function createComments({ layer, canvas, boards, camera, page, focus, onC
         ...(d.kind === 'area' ? { rect: d.rect } : { anchor: { id: d.anchor.id, label: d.anchor.label, bbox: d.anchor.bbox } }) });
       if (!list.some((x) => x.id === k.id)) list.push(k); // the push of its own write may have reloaded the list first
       open = k.id;
-    } catch (e) { toast(`The comment was not saved: ${e.message}`); }
+    } catch (e) { unsent(d, text); refused.push(d); toast(`The comment was not saved: ${e.message}`); }
     draw();
   }
   function thread(k) {
@@ -166,7 +177,10 @@ export function createComments({ layer, canvas, boards, camera, page, focus, onC
       msg.append(who, el('span', '', m.text));
       pop.append(msg);
     }
-    const { row } = field('Reply', k.id, (text) => act('/__agent/reply', { id: k.id, text, kind: 'user' }, (r) => Object.assign(k, r.comment)));
+    const { row } = field('Reply', k.id, (text) => act('/__agent/reply', { id: k.id, text, kind: 'user' }, (r) => Object.assign(k, r.comment), (why) => {
+      unsent(k.id, text);
+      return `The answer was not saved: ${why}`;
+    }));
     const res = el('button', 'ghost', k.status === 'resolved' ? 'Reopen' : 'Resolve');
     res.type = 'button';
     res.onclick = () => act('/__agent/resolve', { id: k.id, open: k.status === 'resolved' }, (r) => Object.assign(k, r));
@@ -186,15 +200,9 @@ export function createComments({ layer, canvas, boards, camera, page, focus, onC
     n.append(t);
     return n;
   }
-  async function act(route, body, then) {
-    try { then(await api.json('POST', route, { canvas, ...body })); } catch (e) { toast(e.status === 404 ? 'This Atelier cannot do that yet.' : e.message); }
+  async function act(route, body, then, not = (why) => why) {
+    try { then(await api.json('POST', route, { canvas, ...body })); } catch (e) { toast(not(e.status === 404 ? 'This Atelier cannot do that yet.' : e.message)); }
     draw();
-  }
-  function toast(text) {
-    const t = el('div', 'ctoast', text);
-    t.setAttribute('role', 'status');
-    document.body.append(t);
-    setTimeout(() => t.remove(), 3000);
   }
 
   // ---------- the list ----------
