@@ -215,18 +215,24 @@ test("mod: a line's Markdown keeps to its line, with no HTML and no pictures", (
   assert.equal(lineMarkdown("2) nor this"), "2\\) nor this");
   for (const l of ["# not a heading", "> not a quote", "- not a list", "```", "---", "[ref]: https://example.com"])
     assert.equal(lineMarkdown(l), `\\${l}`);
-  assert.equal(lineMarkdown("<b>x</b> and `<i>` <!-- hidden -->"), "\\<b>x\\</b> and `<i>` \\<!-- hidden -->");
-  assert.equal(lineMarkdown("a ![pixel](https://example.com/p.png)"), "a \\![pixel](https://example.com/p.png)");
-  assert.equal(lineMarkdown("already \\<escaped> `open <b>"), "already \\<escaped> `open \\<b>");
+  // `<` and a picture's `!` become character references: a web address can swallow a backslash, and then
+  // the tag or the picture after it is read again.
+  assert.equal(lineMarkdown("<b>x</b> and `<i>` <!-- hidden -->"), "&lt;b>x&lt;/b> and `<i>` &lt;!-- hidden -->");
+  assert.equal(lineMarkdown("a ![pixel](https://example.com/p.png)"), "a &#33;[pixel](https://example.com/p.png)");
+  assert.equal(lineMarkdown("already \\<escaped> `open <b>"), "already &lt;escaped> `open &lt;b>");
+  assert.equal(lineMarkdown("https://example.com/a<img src=x>"), "https://example.com/a&lt;img src=x>");
+  assert.equal(lineMarkdown("www.example.com/a<!-- hidden -->"), "www.example.com/a&lt;!-- hidden -->");
+  assert.equal(lineMarkdown("https://example.com/a\\<img src=x>"), "https://example.com/a&lt;img src=x>");
+  assert.equal(lineMarkdown("https://example.com/a![p](u) \\\\<b>"), "https://example.com/a&#33;[p](u) \\\\&lt;b>");
   // An escaped backtick is text: the one right after it opens a code span, and what follows that span is outside.
-  assert.equal(lineMarkdown("\\``a` ![x](https://example.com/p.png) `b"), "\\``a` \\![x](https://example.com/p.png) `b");
-  assert.equal(lineMarkdown("\\``a` <img src=x> `b"), "\\``a` \\<img src=x> `b");
-  assert.equal(lineMarkdown("``a` ![x](u)"), "``a` \\![x](u)");
+  assert.equal(lineMarkdown("\\``a` ![x](https://example.com/p.png) `b"), "\\``a` &#33;[x](https://example.com/p.png) `b");
+  assert.equal(lineMarkdown("\\``a` <img src=x> `b"), "\\``a` &lt;img src=x> `b");
+  assert.equal(lineMarkdown("``a` ![x](u)"), "``a` &#33;[x](u)");
   // A link's address or a web address can hold a backtick, which then opens no code: nothing is trusted as code there.
-  assert.equal(lineMarkdown("[x](a`b) ![p](https://example.com/p.png) `"), "[x](a`b) \\![p](https://example.com/p.png) `");
-  assert.equal(lineMarkdown("[x](a`b) <!-- hidden --> `"), "[x](a`b) \\<!-- hidden --> `");
-  assert.equal(lineMarkdown("www.example.com/a`b ![p](u) `"), "www.example.com/a`b \\![p](u) `");
-  assert.equal(lineMarkdown("see https://example.com/a`b <img src=x> `"), "see https://example.com/a`b \\<img src=x> `");
+  assert.equal(lineMarkdown("[x](a`b) ![p](https://example.com/p.png) `"), "[x](a`b) &#33;[p](https://example.com/p.png) `");
+  assert.equal(lineMarkdown("[x](a`b) <!-- hidden --> `"), "[x](a`b) &lt;!-- hidden --> `");
+  assert.equal(lineMarkdown("www.example.com/a`b ![p](u) `"), "www.example.com/a`b &#33;[p](u) `");
+  assert.equal(lineMarkdown("see https://example.com/a`b <img src=x> `"), "see https://example.com/a`b &lt;img src=x> `");
 });
 
 test("mod: the poster's rows keep their source line; a fenced block is one row", () => {

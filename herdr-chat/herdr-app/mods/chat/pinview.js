@@ -50,16 +50,19 @@ export function posterRows(poster) {
 // A line's text as Markdown that stays one line of text: no block of its own (`1.` or `#` in a box's text
 // stay as written), and outside code spans no raw HTML (what the person sees is what the agent reads; older
 // apps have no raw_html switch) and no pictures (nothing is loaded: the chat's own rule, mdimages.ts).
+// `<` and a picture's `!` are written as character references: a web address takes a backslash before them as
+// its own, and then they are read again.
 // In reading order: an escape, a code span, a backtick run nothing closes (taken whole), a `<`, a picture's `!`.
 const INLINE = /\\[\s\S]|(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|`+|<|!(?=\[)/g;
-// A link's address or a web address may take a backtick as its own, so in such a line no code span is trusted.
+// A link's address or a web address may take a backtick as its own too, so in such a line no code span is trusted.
 const NO_CODE = /\\[\s\S]|<|!(?=\[)/g;
 const TAKES_A_BACKTICK = /\]\(|:\/\/|www\./i;
+const AS_TEXT = { "<": "&lt;", "\\<": "&lt;", "!": "&#33;", "\\!": "&#33;" };
 const BLOCK = /^( {0,3})(?=#{1,6}(?:\s|$)|>|[-+*](?:\s|$)|```(?![^`]*`)|~~~|(?:[-*_] *){3,}$|=+\s*$|\[[^\]]*\]:)/;
 export function lineMarkdown(text) {
   if (/^(\t| {4})/.test(text)) return text; // an indented code block: already shown as written
   const inline = TAKES_A_BACKTICK.test(text) ? NO_CODE : INLINE;
-  return text.replace(inline, (m) => (m === "<" || m === "!" ? `\\${m}` : m))
+  return text.replace(inline, (m) => AS_TEXT[m] ?? m)
     .replace(BLOCK, "$1\\")
     .replace(/^( {0,3}\d{1,9})(?=[.)](?:\s|$))/, "$1\\");
 }
