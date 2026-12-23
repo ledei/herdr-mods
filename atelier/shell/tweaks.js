@@ -54,7 +54,7 @@ function slider(name, m, pick) {
   r.type = 'range'; n.type = 'number';
   r.setAttribute('aria-label', name); n.setAttribute('aria-label', `${name}, value`);
   let t = 0;
-  r.oninput = () => { const v = Number(r.value); n.value = v; clearTimeout(t); t = setTimeout(() => pick(v), 80); }; // v now: an answer to an earlier change may set r meanwhile
+  r.oninput = () => { const v = Number(r.value); n.value = n.defaultValue = v; clearTimeout(t); t = setTimeout(() => pick(v), 80); }; // v now: an answer to an earlier change may set r meanwhile. The default too: nobody typed it
   n.onchange = () => { const v = Math.min(Math.max(Number(n.value), Number(n.min)), Number(n.max)); if (Number.isFinite(v)) { r.value = v; n.value = n.defaultValue = v; pick(v); } };
   box.append(r, n);
   if (m.unit) box.append(el('span', 'dim', m.unit));
