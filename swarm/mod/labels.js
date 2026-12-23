@@ -18,10 +18,13 @@ const HEAD_ART = 32; // a person is 32 art px tall
 export function doing(n, card, { ring = false } = {}) {
   if (n.trouble) return n.trouble;
   if (ring) return "needs you";
+  if (n.meeting && card === "council") return "talking";
   if (n.status === "done") return "done";
+  if (n.resting) return "paused";
+  if (card === "orchestrator" && n.isCoordinator) return "overseeing";
   if (n.status !== "working") return "waiting";
   if (card === "council") return "talking";
-  if (n.isCoordinator) return "coordinating";
+  if (n.isCoordinator || n.desk) return "coordinating";
   return /^lab/.test(card) ? "checking" : /^study/.test(card) ? "reading" : "working";
 }
 
@@ -33,7 +36,7 @@ export function screenRect(L, card) {
 
 const hits = (a, b) => a.left < b.left + b.width && b.left < a.left + a.width && a.top < b.top + b.height && b.top < a.top + a.height;
 /** On the far side of the Council table, or visiting the Keep: a name under the feet would cover the one in front. */
-const isAbove = (p) => (p.card === "council" && p.dir === "d") || (p.card === "keep" && Boolean(p.visitor));
+const isAbove = (p) => (p.card === "council" && p.dir === "d") || ((p.card === "keep" || p.card === "orchestrator") && Boolean(p.visitor));
 
 /**
  * The names to show: [{ name, key, color, focused, text, status, two, dot, left, top, width, height }]. people: { name,
@@ -49,9 +52,11 @@ export function labelRects(L, people) {
   const out = [];
   for (const p of [...people].sort((a, b) => rank(a) - rank(b) || a.hy - b.hy || a.hx - b.hx)) {
     const roomW = p.card ? L.cards[p.card].w * s : TWO_LINES, tight = p.card === "council" && table;
+    // The map stands beside the orchestrator's desk: under the desk the name keeps to the desk's side (board SideQuests).
+    const beside = p.card === "orchestrator" && p.slot === "keep-1";
     // At the Council table a name has the space to the next one on its side, at most half the room.
     const next = tight ? Math.min(...people.filter((o) => o !== p && o.card === p.card && o.dir === p.dir && o.hx !== p.hx).map((o) => Math.abs(o.hx - p.hx) * s - 1)) : Infinity;
-    let max = Math.floor(tight ? Math.min(roomW * 0.48, Math.max(MIN_NAME, next)) : roomW + 2);
+    let max = Math.floor(tight ? Math.min(roomW * 0.48, Math.max(MIN_NAME, next)) : beside ? roomW * 0.42 + 2 : roomW + 2);
     const dot = !(tight && max < 110), pad = dot ? PAD : 2;
     // What needs somebody is always said in full; another word gives way to the name.
     if (NEED[p.status]) max = Math.max(max, textWidth(p.status) + 2 * pad);

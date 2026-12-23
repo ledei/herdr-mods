@@ -25,7 +25,7 @@ const byId = (els, id) => { let hit = null; for (const el of els) walk(el, (n) =
 const mocks = {
   "gpui-kit": `export class View {} export const div = () => globalThis.__mk("div"); export const image = (p) => globalThis.__mk("image", p); export const svg = (p) => globalThis.__mk("svg", p);`,
   "gpui-base": `const m = () => globalThis.__mk("x"); export const h_flex = () => globalThis.__mk("h_flex"); export const v_flex = () => globalThis.__mk("v_flex");
-    export const ScrollHandle = { new: () => ({}) }; export const TextView = { markdown: m }; export const Popover = { new: m };
+    export const ScrollHandle = { new: () => ({}) }; export const TextView = { markdown: m }; export const Button = { new: (id) => globalThis.__mk("button").id(id) }; export const Popover = { new: m };
     export const InputState = { new: () => ({ value: () => "", set_value() {}, on() {} }) }; export const Input = { new: m };`,
   herdr: `const no = () => {}; export const appHome = () => "/h"; export const home = () => "/h"; export const window = () => ({ visible: true }); export const settings = () => ({ zoom: 1 });
     export const checking = () => false; export const closeOverlay = no; export const exec = async () => ({ code: 0, stdout: "{}", stderr: "" });

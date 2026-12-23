@@ -2,10 +2,11 @@
 // Reads shared("swarm.quest"), published by the swarm mod, keyed by '<terminal>|<cwd>'. No timers except the 4 s "completed" hold.
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { agents, appHome, exec, focused, shared, terminals, theme } from "herdr";
+import { agents, appHome, exec, focused, notify, setShared, shared, terminals, theme } from "herdr";
 
 const COMPLETED_MS = 4000;
 const REVIEW = "Waiting for your review"; // the Keep stage: the work is in, the person reviews it
+const NOT_CLOSED = "swarm.notclosed"; // the Quest panel's card for a quest whose records could not be copied
 
 /** Same formula as swarm/mod/main.js context(): the chat in focus is every agent terminal in the focused tab. */
 export function chatKey() {
@@ -37,6 +38,38 @@ const FRAME_GAP = 5, FRAME_PAD_V = 6, BUTTON_R = 99;
 const ROW_H = 26, BUTTON_H = ROW_H + 2 * (FRAME_PAD_V - FRAME_GAP), EDGE_PAD = FRAME_GAP - 1;
 const firstLine = (x) => String(x ?? "").split("\n")[0];
 
+// The step bar. The row is MAX_W at most and only the title gives way, so the bar gets what the rest leaves: the steps
+// narrow as there are more of them, and past THIN_MIN they become one bar in parts by state. Text widths are estimates a
+// little above Geist's, and SPARE takes the error.
+const WAITING = "Waiting for reviewer";
+const SEG_W = 16, SEG_GAP = 3, THIN_GAP = 2, THIN_MIN = 3, PART_MIN = 4, TITLE_MIN = 56, ROW_GAP = 10, SPARE = 8;
+const STATES = [["done", "done"], ["working", "working"], ["blocked", "blocked"], ["stopped", "dim"], ["pending", "raised"]]; // state, theme color
+
+function barRoom(label, count, waiting) {
+  const others = [7, label.length * 6.4, TITLE_MIN, count.length * 6.6, 12, ...(waiting ? [WAITING.length * 5.9] : [])];
+  return Math.floor(MAX_W - 2 * EDGE_PAD - SPARE - others.reduce((sum, w) => sum + w + ROW_GAP, 0));
+}
+
+function stepBar(t, steps, room) {
+  const n = steps.length, fits = n * SEG_W + (n - 1) * SEG_GAP <= room;
+  const gap = fits ? SEG_GAP : THIN_GAP, w = fits ? SEG_W : Math.min(SEG_W, Math.floor((room - (n - 1) * gap) / n));
+  // In a chat narrower than the pill the title gives way first (flex_shrink below), then the bar, which never spills.
+  const bar = h_flex().id("qp-bar").gap(gap).min_w(0).overflow_hidden();
+  if (w >= THIN_MIN) {
+    return bar.children(steps.map((s, i) => div().id(`qp-seg-${i}`).w(w).h(4).rounded(Math.min(2, w / 2)).bg(s.status === "done" ? t.done : s.status === "stopped" ? t.dim : t.raised)));
+  }
+  const of = (s) => (STATES.some(([state]) => state === s.status) ? s.status : "pending");
+  const parts = STATES.map(([state, color]) => ({ state, color, count: steps.filter((s) => of(s) === state).length })).filter((p) => p.count);
+  const free = room - (parts.length - 1) * gap - parts.length * PART_MIN;
+  let seen = 0, used = 0;
+  return bar.children(parts.map((p) => {
+    seen += p.count;
+    const end = Math.round((free * seen) / n), width = PART_MIN + end - used;
+    used = end;
+    return div().id(`qp-part-${p.state}`).w(width).h(4).rounded(2).bg(t[p.color]);
+  }));
+}
+
 export default class QuestPill extends View {
   init(_props, _cx) {
     // Everything per quest is keyed by swarmId, so one chat's error or open list never shows in another chat.
@@ -64,6 +97,10 @@ export default class QuestPill extends View {
     return q && q.swarmId !== this.hiddenSwarm ? q : null;
   }
 
+  forgetNotClosed(id) {
+    if (shared(NOT_CLOSED)?.swarmId === id) setShared(NOT_CLOSED, null);
+  }
+
   complete(q, cx) {
     const id = q.swarmId;
     if (this.busyBy[id] || this.blockedBy[id]) return;
@@ -74,13 +111,15 @@ export default class QuestPill extends View {
     cx.spawn(async (cx) => {
       try {
         const res = await exec(`${appHome()}/bin/herdr-swarm`, ["call", "swarm_kill", JSON.stringify({ swarm_id: id, name: "all" })], { timeout: 30000 });
+        this.busyBy[id] = false; // before the work on the answer: a task Herdr cuts off runs no finally
         let parsed = null;
         try { parsed = JSON.parse(res.stdout); } catch {}
         const data = parsed?.data ?? parsed;
         if (res.code === 0 && parsed?.ok !== false && data?.removed) {
+          this.forgetNotClosed(id);
+          const record = data.record;
+          if (record?.dir) notify({ title: "Quest completed", level: "success", body: `Records saved in ${record.dir}${record.note ? ` (${record.note})` : ""}` });
           if (!this.closed) {
-            this.done = { key, title: q.title };
-            this.hiddenSwarm = id;
             this.hideTask?.cancel();
             this.hideTask = cx.timer.after(COMPLETED_MS, (cx) => {
               this.hideTask = null;
@@ -88,9 +127,18 @@ export default class QuestPill extends View {
               this.hiddenSwarm = null;
               cx.notify();
             });
+            // Set after the timer that takes it down again, so it cannot stay for ever.
+            this.done = { key, title: q.title };
+            this.hiddenSwarm = id;
           }
         } else if (res.code !== 0 || parsed?.ok === false) {
           this.errorBy[id] = errorLine(res);
+          // The records could not be copied. Only the Quest panel can close without them, so hand it the words and open it.
+          if (parsed?.noRecord === true) {
+            setShared(NOT_CLOSED, { swarmId: id, text: String(parsed.error) });
+            const [terminal] = key.split(/[,|]/); // the chat the button was pressed in, not whichever is in front by now
+            exec(`${appHome()}/bin/herdr-panel`, ["open", "quest", ...(terminal ? ["--terminal", terminal] : ["--active"])], { timeout: 8000 }).catch(() => {});
+          } else this.forgetNotClosed(id);
         } else {
           // Reply ok but the data stayed: say why when the server did, and keep the button off.
           this.errorBy[id] = data?.failed?.[0]?.error ? firstLine(data.failed[0].error) : "Quest data was not removed";
@@ -115,6 +163,7 @@ export default class QuestPill extends View {
     cx.spawn(async (cx) => {
       try {
         const res = await exec(`${appHome()}/bin/herdr-swarm`, ["approve", id, ...(q.planSha ? ["--sha", q.planSha] : [])], { timeout: 30000 });
+        this.busyBy[id] = false;
         let parsed = null;
         try { parsed = JSON.parse(res.stdout); } catch {}
         if (res.code !== 0 || parsed?.ok === false) this.errorBy[id] = errorLine(res);
@@ -163,9 +212,14 @@ export default class QuestPill extends View {
     }
 
     if (q.planDone) {
-      const pill = this.shell().id("quest-pill").child(div().text_size(12).text_color(t.done).child("✓"))
-        .child(div().text_size(12).font_semibold().text_color(t.foreground).child(q.keep ? REVIEW : "Plan complete"))
-        .child(div().min_w(0).max_w(260).truncate().text_size(11.5).text_color(t.muted).child(`${total}/${total} steps · ${q.title}`));
+      // A plan can end with steps that are not done (stopped, a failed check, the report): no tick, and the count says so.
+      const all = q.doneCount === total, stopped = q.steps.filter((s) => s.status === "stopped").length;
+      const failed = q.steps.filter((s) => s.failed && s.status !== "stopped").length;
+      const count = [`${q.doneCount}/${total} steps done`, ...(failed ? [`${failed} check${failed === 1 ? "" : "s"} failed`] : []), ...(stopped ? [`${stopped} stopped`] : [])];
+      const pill = this.shell().id("quest-pill").child(div().text_size(12).text_color(all ? t.done : t.muted).child(all ? "✓" : "–"))
+        .child(div().text_size(12).font_semibold().text_color(t.foreground).child(q.keep ? REVIEW : all ? "Plan complete" : "Plan ended"))
+        .child(div().min_w(0).max_w(260).truncate().text_size(11.5).text_color(t.muted)
+          .child(`${all ? `${total}/${total} steps` : count.join(", ")} · ${q.title}`));
       if (q.complete) {
         const off = this.busyBy[id] || this.blockedBy[id];
         pill.child(h_flex().id("qp-complete").h(BUTTON_H).px(14).rounded(BUTTON_R).items_center().flex_none()
@@ -180,16 +234,16 @@ export default class QuestPill extends View {
     // No reduced-motion flag is exposed by herdr.d.ts, so the pulse is limited to the busy state.
     const dot = div().id("qp-dot").w(7).h(7).rounded(99).flex_none().bg(t.focus ?? t.accent)
       .when(working, (d) => d.loop("opacity", { from: 0.35, to: 1, period: 1200 }));
-    const bar = h_flex().gap(3).flex_none().children(q.steps.map((s, i) =>
-      div().id(`qp-seg-${i}`).w(16).h(4).rounded(2).bg(s.status === "done" ? t.done : t.raised)));
+    const label = q.keep ? REVIEW : "Ongoing quest", count = `${q.doneCount}/${total}`, waiting = q.reviewPending && !q.keep;
+    const bar = stepBar(t, q.steps, barRoom(label, count, waiting));
     const open = Boolean(this.openBy[id]);
     const head = this.shell().id("quest-pill").on_click((_e, cx) => { this.openBy[id] = !open; cx.notify(); })
       .child(dot)
-      .child(div().flex_none().text_size(12).font_semibold().text_color(t.foreground).child(q.keep ? REVIEW : "Ongoing quest"))
-      .child(title)
+      .child(div().flex_none().text_size(12).font_semibold().text_color(t.foreground).child(label))
+      .child(title.flex_shrink(1000))
       .child(bar)
-      .child(div().flex_none().text_size(11).text_color(t.muted).child(`${q.doneCount}/${total}`))
-      .when(q.reviewPending && !q.keep, (h) => h.child(div().id("qp-waiting").flex_none().truncate().text_size(11.5).text_color(t.muted).child("Waiting for reviewer")))
+      .child(div().flex_none().text_size(11).text_color(t.muted).child(count))
+      .when(waiting, (h) => h.child(div().id("qp-waiting").flex_none().truncate().text_size(11.5).text_color(t.muted).child(WAITING)))
       .child(svg(`mods/quest-pill/chevron-${open ? "up" : "down"}.svg`).size(12).flex_none().text_color(t.muted));
     const col = v_flex().gap(6).child(head);
     if (open) {
@@ -200,14 +254,15 @@ export default class QuestPill extends View {
         .children(q.steps.map((s, i) => {
           // A plan step's title is often the whole worker brief; the owner then names the row.
           const brief = !q.fromPlan && (!s.title || s.title.length > 44 || /[\/\n]/.test(s.title) || /^repo:/i.test(s.title));
-          const done = s.status === "done";
+          const done = s.status === "done", stopped = s.status === "stopped";
           return h_flex().id(`qp-step-${i}`).h(32).px(8).gap(9).items_center().text_size(12.5)
             .child(h_flex().w(16).h(16).flex_none().rounded(99).items_center().justify_center().text_size(10)
               .when(done, (c) => c.bg(t.done).text_color(t.solid_foreground).child("✓"))
-              .when(!done, (c) => c.border(1).border_color(t.border)))
-            .child(div().flex_1().min_w(0).truncate().text_color(done ? t.muted : t.foreground).child(brief ? (s.owner || s.title || "Step") : s.title))
+              .when(!done, (c) => c.border(1).border_color(t.border))
+              .when(stopped, (c) => c.text_color(t.muted).child("–")))
+            .child(div().flex_1().min_w(0).truncate().text_color(done || stopped ? t.muted : t.foreground).child(brief ? (s.owner || s.title || "Step") : s.title))
             .child(div().flex_none().text_size(11.5).text_color(t.dim).child(!brief && s.owner ? `@${s.owner}` : ""))
-            .child(div().flex_none().text_size(11).text_color(t.done).child(done ? "Done" : ""));
+            .child(div().flex_none().text_size(11).text_color(stopped ? t.muted : t.done).child(done ? "Done" : stopped ? "Stopped" : ""));
         }))
         // Workers outside the plan's steps (fix rounds, helpers): one quiet line, not counted in n of m.
         .when(Boolean(q.extra?.total), (l) => l.child(h_flex().id("qp-extra").h(28).px(8).items_center().text_size(11.5).text_color(t.dim)

@@ -83,6 +83,10 @@ test('a quest with a plan file lists the plan steps; workers map by step arg, ST
     ({ q } = await summaryOf(h, id));
     assert.deepEqual(q.steps.map((s) => s.status), ['done', 'done']);
     assert.deepEqual(q.extra, { label: "Fix work", total: 1, running: 0 });
+    // a and c have reported, but their terminals still work: somebody is at work until they rest.
+    assert.equal(q.planDone, false);
+    for (const name of ['a', 'c']) h.live.get(readMembers(h.appHome, id).members[name].terminal).status = 'idle';
+    ({ q } = await summaryOf(h, id));
     assert.equal(q.planDone, true);
   } finally { fs.rmSync(h.tmp, { recursive: true, force: true }); }
 });

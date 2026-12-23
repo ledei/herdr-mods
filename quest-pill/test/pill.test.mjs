@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import module from "node:module";
+import { questSummary, assignBays } from "../../swarm/mod/view-state.js";
 
 function makeEl(kind) {
   const node = { kind, id: null, children: [], handlers: {}, calls: [] };
@@ -27,9 +28,11 @@ const base = `export const h_flex = () => globalThis.__mk("h_flex"); export cons
 const herdr = `
   export const appHome = () => "/h";
   export const focused = () => ({ tab: "tb1" });
-  export const agents = () => [{ address: "t1", tab: "tb1" }];
+  export const agents = () => globalThis.__agents ?? [{ address: "t1", tab: "tb1" }];
   export const terminals = () => [{ address: "t1", cwd: "/repo" }];
   export const shared = (k) => globalThis.__shared[k];
+  export const setShared = (k, v) => { globalThis.__shared[k] = v; };
+  export const notify = (n) => { globalThis.__notify.push(n); };
   export const theme = () => new Proxy({}, { get: (_, k) => "#" + String(k) });
   export const exec = async (c, a, o) => { globalThis.__exec.push([c, a, o]); return globalThis.__reply; };
 `;
@@ -48,6 +51,7 @@ const quest = (statuses) => ({
 async function setup() {
   globalThis.__mk = makeEl;
   globalThis.__exec = [];
+  globalThis.__notify = [];
   globalThis.__shared = {};
   const hooks = module.registerHooks({
     resolve(s, c, next) { return ["gpui-kit", "gpui-base", "herdr"].includes(s) ? { url: `test-mock:${s}`, shortCircuit: true } : next(s, c); },
@@ -348,5 +352,213 @@ test("plan steps: a long plan step title stays the title (no owner swap); runnin
     byId(el, "quest-pill").handlers.click({}, cx);
     el = view.render(cx);
     assert.match(textOf({ __node: byId(el, "qp-step-1") }), new RegExp(long));
+  } finally { hooks.deregister(); }
+});
+
+const reply = (code, body) => ({ code, stdout: JSON.stringify(body), stderr: "" });
+const press = async (view, cx) => { byId(view.render(cx), "qp-complete").handlers.click({}, cx); await flush(); };
+
+test("completing a quest says where its records were saved", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    globalThis.__shared["swarm.quest"] = { [KEY]: quest(["done"]) };
+    globalThis.__shared["swarm.notclosed"] = { swarmId: "q1", text: "Not closed: old words" };
+    globalThis.__reply = reply(0, { ok: true, data: { removed: true, record: { dir: "/notes/quests/q1", note: "in the app folder" } } });
+    await press(view, cx);
+    assert.deepEqual(globalThis.__notify, [{ title: "Quest completed", level: "success", body: "Records saved in /notes/quests/q1 (in the app folder)" }]);
+    assert.equal(globalThis.__shared["swarm.notclosed"], null, "the Quest panel's card goes with it");
+  } finally { hooks.deregister(); }
+});
+
+test("an engine that keeps no records adds no toast", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    globalThis.__shared["swarm.quest"] = { [KEY]: quest(["done"]) };
+    globalThis.__reply = reply(0, { ok: true, data: { removed: true } });
+    await press(view, cx);
+    assert.deepEqual(globalThis.__notify, []);
+  } finally { hooks.deregister(); }
+});
+
+test("a failed copy shows the words and opens the Quest panel, where Close without saving is; the pill has no such button", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    globalThis.__shared["swarm.quest"] = { [KEY]: quest(["done"]) };
+    const words = "Not closed: plan.md could not be saved: EACCES. Nobody was stopped.\nSecond line";
+    globalThis.__reply = reply(1, { ok: false, error: words, noRecord: true });
+    await press(view, cx);
+    const el = view.render(cx);
+    assert.equal(textOf({ __node: byId(el, "qp-error") }), words.split("\n")[0]);
+    assert.deepEqual(globalThis.__shared["swarm.notclosed"], { swarmId: "q1", text: words });
+    assert.deepEqual(globalThis.__exec[1], ["/h/bin/herdr-panel", ["open", "quest", "--terminal", "t1"], { timeout: 8000 }]);
+    assert.doesNotMatch(textOf(el), /without saving/i);
+    assert.doesNotMatch(JSON.stringify(globalThis.__exec), /withoutRecord|force/);
+    assert.ok(byId(el, "qp-complete").handlers.click, "Complete quest can be pressed again");
+  } finally { hooks.deregister(); }
+});
+
+test("any other refusal opens nothing and drops an older failed-copy card", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    globalThis.__shared["swarm.quest"] = { [KEY]: quest(["done"]) };
+    globalThis.__shared["swarm.notclosed"] = { swarmId: "q1", text: "Not closed: old words" };
+    globalThis.__reply = reply(1, { ok: false, error: "unmerged work in w1" });
+    await press(view, cx);
+    assert.equal(globalThis.__exec.length, 1);
+    assert.equal(globalThis.__shared["swarm.notclosed"], null);
+    globalThis.__shared["swarm.notclosed"] = { swarmId: "other", text: "another quest's" };
+    await press(view, cx);
+    assert.equal(globalThis.__shared["swarm.notclosed"].swarmId, "other", "another quest's card stays");
+  } finally { hooks.deregister(); }
+});
+
+test("with no agent terminal in the tab, the Quest panel opens where the person is", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    globalThis.__agents = [];
+    globalThis.__shared["swarm.quest"] = { "|": quest(["done"]) };
+    globalThis.__reply = reply(1, { ok: false, error: "Not closed: x", noRecord: true });
+    await press(view, cx);
+    assert.deepEqual(globalThis.__exec[1][1], ["open", "quest", "--active"]);
+  } finally { delete globalThis.__agents; hooks.deregister(); }
+});
+
+test('Complete quest is offered for a question only once its report is out', () => {
+  const sel = ({ recipe, stage = 'forge', workspace = 'reviewer' }) => ({ swarmId: 's', coordinatorTerminal: 't1', plan: { stage, ...(recipe ? { recipe } : {}) },
+    members: { map: { status: 'killed', workspace }, risk: { status: 'killed', workspace: 'reviewer' } },
+    posts: [{ from: 'map', kind: 'done', text: 'read it' }, { from: 'risk', kind: 'done', text: 'read it' }] });
+  const offered = (over) => { const s = sel(over), q = questSummary(s, assignBays(s).workers, ['t1']); assert.equal(q.planDone, true); return q.complete; };
+  assert.equal(offered({ recipe: 'question' }), false);
+  assert.equal(offered({ recipe: 'question', stage: 'keep' }), true);
+  assert.equal(offered({ stage: 'archive' }), false, 'no plan file, only readers: a question');
+  assert.equal(offered({ workspace: 'worktree' }), true, 'somebody wrote: not a question');
+  assert.equal(offered({ recipe: 'build' }), true);
+});
+
+test('a plan of only testers is work to accept, not a question', () => {
+  const selected = { swarmId: 's', coordinatorTerminal: 't1', plan: { stage: 'forge' }, planSteps: [{ id: 1, title: 'Check it', workers: ['map'] }],
+    members: { map: { status: 'killed', workspace: 'reviewer', role: 'verifier' } }, posts: [{ from: 'map', kind: 'done', text: 'VERIFIED.' }] };
+  assert.equal(questSummary(selected, assignBays(selected).workers, ['t1']).complete, true);
+});
+
+// Herdr cuts a slow script off with no catch and no finally, so nothing may wait for one to be undone.
+test("a task cut off after the answer leaves no button busy and no \"Quest completed\" that never ends", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    let atArm, busyAtArm;
+    const after = cx.timer.after;
+    cx.timer.after = (ms, fn) => { atArm = view.done; busyAtArm = view.busyBy.q1; return after(ms, fn); };
+    globalThis.__reply = { code: 0, stdout: JSON.stringify({ ok: true, data: { removed: true } }), stderr: "" };
+    view.complete(quest(["done"]), cx);
+    await flush();
+    assert.equal(atArm, null, "the timer that ends the state is armed before the state is set");
+    assert.equal(busyAtArm, false, "busy is down before the work on the answer");
+    assert.equal(view.done?.title, "Auth refactor");
+
+    let during;
+    const errors = view.errorBy;
+    view.errorBy = new Proxy(errors, { set(o, k, v) { during = view.busyBy[k]; o[k] = v; return true; } });
+    globalThis.__reply = { code: 1, stdout: "", stderr: "no" };
+    view.approve({ ...quest(["done"]), swarmId: "q2", awaitingApproval: true, canApprove: true }, cx);
+    await flush();
+    assert.equal(during, false, "approve too");
+  } finally { hooks.deregister(); }
+});
+
+// Fault 5: the bar ran out of the pill. The row is 480 px at most and only the title gives way (down to 56), so the bar
+// gets what the rest leaves. The text widths here are not the pill's own estimates: "Ongoing quest" was measured on a
+// live frame (80 px, shot proof-trial/fault5-pill-overflow.png), the other two follow at about the same width a letter.
+const num = (n, name) => n.calls.find((c) => c[0] === name)?.[1];
+const barOf = (el) => {
+  let bar;
+  walk(el, (n) => { if (n.children.some((c) => /^qp-(seg|part)-/.test(c?.__node?.id))) bar = n; });
+  const parts = bar.children.map((c) => c.__node);
+  return { parts, width: parts.reduce((sum, p) => sum + num(p, "w"), 0) + (parts.length - 1) * num(bar, "gap"), gap: num(bar, "gap") };
+};
+const roomFor = (label, total, waiting) => 480 - 8 - 7 - label - 56 - `${total}/${total}`.length * 6.2 - 12 - 5 * 10 - (waiting ? 115 + 10 : 0);
+const steps = (n, of = () => "pending") => quest(Array.from({ length: n }, (_, i) => of(i)));
+
+test("the step bar stays inside the pill at any number of steps", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    const at = (q) => { globalThis.__shared["swarm.quest"] = { [KEY]: q }; return view.render(cx); };
+    const cases = [["Ongoing quest", 80, {}], ["with Waiting for reviewer", 80, { reviewPending: true }], ["Waiting for your review", 142, { keep: true }]];
+    for (const [name, label, extra] of cases) {
+      for (let n = 1; n <= 60; n++) {
+        const el = at({ ...steps(n), ...extra }), { width, parts } = barOf(el);
+        assert.ok(width <= roomFor(label, n, extra.reviewPending), `${name}, ${n} steps: ${width} px`);
+        assert.ok(parts.every((p) => num(p, "w") >= 3), `${name}, ${n} steps: too thin to see`);
+        assert.match(textOf(el), new RegExp(`\\b0/${n}\\b`), "the count stays in words");
+      }
+    }
+
+    // Few steps look as they did.
+    for (const n of [1, 5]) {
+      const { parts, gap } = barOf(at(steps(n)));
+      assert.equal(gap, 3);
+      assert.deepEqual(parts.map((p) => [p.id, num(p, "w"), num(p, "h"), num(p, "rounded")]), Array.from({ length: n }, (_, i) => [`qp-seg-${i}`, 16, 4, 2]));
+    }
+    // More of them: still one each, narrower.
+    for (const n of [15, 40]) {
+      const { parts } = barOf(at(steps(n, (i) => (i < 3 ? "done" : "pending"))));
+      assert.equal(parts.length, n);
+      assert.ok(num(parts[0], "w") < 16);
+      assert.equal(num(parts[0], "bg"), "#done");
+      assert.equal(num(parts[n - 1], "bg"), "#raised");
+    }
+    // A chat narrower than the pill: the title gives way first, down to its 56 px, and only then the bar.
+    const narrow = at(steps(40));
+    const flat = (el, name) => el.calls.find((c) => c[0] === name)?.[1];
+    let bar, title;
+    walk(narrow, (n) => { if (n.children.some((c) => /^qp-seg-/.test(c?.__node?.id))) bar = n; if (flat(n, "max_w") === 240) title = n; });
+    assert.ok(flat(title, "flex_shrink") >= 100, "the title gives way first");
+    assert.equal(flat(bar, "min_w"), 0);
+    assert.ok(!bar.calls.some((c) => c[0] === "flex_none") && bar.calls.some((c) => c[0] === "overflow_hidden"), "the bar can narrow and never spills");
+
+    // Too many to tell apart: one bar in parts by state, in proportion, and only the states there are.
+    const state = (i) => (i < 30 ? "done" : i < 40 ? "working" : i < 41 ? "blocked" : "pending");
+    const { parts } = barOf(at(steps(60, state)));
+    assert.deepEqual(parts.map((p) => [p.id, num(p, "bg")]), [["qp-part-done", "#done"], ["qp-part-working", "#working"], ["qp-part-blocked", "#blocked"], ["qp-part-pending", "#raised"]]);
+    const [done, working, blocked, pending] = parts.map((p) => num(p, "w"));
+    assert.ok(done > pending && pending > working && working > blocked && blocked >= 4, `${[done, working, blocked, pending]}`);
+    assert.deepEqual(barOf(at(steps(60, (i) => (i < 59 ? "done" : "pending")))).parts.map((p) => p.id), ["qp-part-done", "qp-part-pending"]);
+  } finally { hooks.deregister(); }
+});
+
+test("a stopped step reads as stopped, never done, and the plan can still be completed", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    const at = (q) => { globalThis.__shared["swarm.quest"] = { [KEY]: q }; return view.render(cx); };
+    const ended = at({ ...quest(["done", "stopped"]), planDone: true, complete: true });
+    assert.match(textOf(ended), /Plan ended/);
+    assert.match(textOf(ended), /1\/2 steps done, 1 stopped/);
+    assert.doesNotMatch(textOf(ended), /2\/2|✓|Plan complete/);
+    assert.ok(byId(ended, "qp-complete"), "Complete quest is offered");
+
+    const open = quest(["done", "stopped", "pending"]);
+    let el = at(open);
+    assert.deepEqual(barOf(el).parts.map((p) => num(p, "bg")), ["#done", "#dim", "#raised"]);
+    byId(el, "quest-pill").handlers.click({}, cx);
+    el = view.render(cx);
+    const row = textOf({ __node: byId(el, "qp-step-1") });
+    assert.match(row, /Stopped/);
+    assert.doesNotMatch(row, /Done|✓/);
+    // Too many to tell apart: stopped is a part of its own.
+    const many = at(quest(Array.from({ length: 60 }, (_, i) => (i < 30 ? "done" : i < 40 ? "stopped" : "pending"))));
+    assert.deepEqual(barOf(many).parts.map((p) => p.id), ["qp-part-done", "qp-part-stopped", "qp-part-pending"]);
+  } finally { hooks.deregister(); }
+});
+
+test("a plan that may end with a failed check says so and keeps the count honest", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    const q = quest(["done", "done", "done", "pending"]);
+    q.steps[3].failed = true;
+    globalThis.__shared["swarm.quest"] = { [KEY]: { ...q, planDone: true, complete: true } };
+    const el = view.render(cx);
+    assert.match(textOf(el), /Plan ended/);
+    assert.match(textOf(el), /3\/4 steps done, 1 check failed/);
+    assert.doesNotMatch(textOf(el), /4\/4|✓/);
+    assert.ok(byId(el, "qp-complete"));
   } finally { hooks.deregister(); }
 });
