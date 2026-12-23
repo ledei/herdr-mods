@@ -10,7 +10,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { addDesign, designsSha, readDesigns, removeDesign } from '../lib/designs.mjs';
-import { COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, disputesIn, isChallenger, namesFinding, parseSteps, normPath, section, stageOf, stepFor, stepName } from '../lib/gate.mjs';
+import { COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, disputesIn, heldBefore, isChallenger, namesFinding, parseSteps, normPath, section, stageOf, stepFor, stepName } from '../lib/gate.mjs';
 import {
   DEFAULT_FAILOVER_ORDER,
   VALID_PROVIDERS,
@@ -1992,13 +1992,17 @@ export function createServer({
 
   const names = (list) => list.map((n) => `@${n}`).join(', ');
 
-  /** Who the Council is about: who joined after one that was held answers the newest version instead. Held: two or more met, everyone of them who is still here has signed off, and somebody is. */
+  /**
+   * Who the Council is about. Somebody who is not in the last round answers the newest version instead when that round was held
+   * before they joined (heldBefore). While one of them has to meet, all do: a new round seats everyone who is there.
+   */
   function atCouncil(id, plan, members) {
     const round = plan.council?.round;
-    if (!(round?.members.length > 1) || !teamAnswers(plan) || !readVersions(appHome, id).list.length) return members;
-    const there = Object.fromEntries(Object.entries(members).filter(([, m]) => !(m.briefSeq > round.seq)));
-    const c = councilRound(plan, there, readPosts(appHome, id));
-    return c.seats.length && c.met && ![c.silent, c.unsigned, c.returning].flat().length ? there : members;
+    if (!round || !teamAnswers(plan) || !readVersions(appHome, id).list.length) return members;
+    const posts = readPosts(appHome, id);
+    const late = councilRound(plan, members, posts).seats.filter((n) => !(round.members.includes(n) && members[n].briefSeq <= round.seq));
+    if (!late.every((n) => heldBefore(plan, members, posts, members[n].briefSeq))) return members;
+    return Object.fromEntries(Object.entries(members).filter(([n]) => !late.includes(n)));
   }
   const councilNow = (id, plan) => councilRound(plan, atCouncil(id, plan, readMembers(appHome, id)?.members), readPosts(appHome, id));
 
@@ -2168,6 +2172,16 @@ export function createServer({
     });
   }
 
+  /** Posts each typo corrected since the team was last asked that is not on the board yet: this one, and one whose call was cut off. */
+  function tellTypos(id) {
+    const { list, asks } = teamNow(id);
+    const board = readPosts(appHome, id).filter((p) => p.from === 'council');
+    const head = (v) => `v${v.n} of the plan corrects a typo, and nobody has to answer it: `;
+    return list.filter((v) => v.typo && v.n > asks.n && !board.some((p) => p.text.startsWith(head(v)))).map((v) => appendPost(appHome, id, {
+      ts: now(), from: 'council', to: [], text: `${head(v)}${v.why}\n${showLines(changedLines(versionText(id, v.n - 1), versionText(id, v.n)))}`, channel: 'system', kind: 'system',
+    }));
+  }
+
   /** Where the plan file is or was, through a link too. */
   function planPlace(planFile) {
     try { return fs.realpathSync(planFile); } catch {}
@@ -2180,6 +2194,22 @@ export function createServer({
     const file = planPlace(planFile);
     return fs.existsSync(file) ? null : readVersions(appHome, id).kept?.findLast((k) => k.swap && k.of === file && fs.existsSync(k.file))?.file ?? null;
   }
+  /**
+   * What earlier calls took out of the plan file and were killed before they could say so, named once in the coordinator's next
+   * reply. `said` names files already. A restore that was cut off is told on the board here, as it would have done itself.
+   */
+  function tellCutOff(id, said = '') {
+    const untold = readVersions(appHome, id).kept?.filter((k) => k.swap && fs.existsSync(k.of) && fs.existsSync(k.file)) ?? [];
+    if (!untold.length) return {};
+    withSwarmLock(appHome, id, () => {
+      const posts = readPosts(appHome, id);
+      for (const { file, of, back } of untold) if (back && readText(of) === versionText(id, back) && !posts.some((p) => p.from === 'council' && p.text.includes(file))) tellRestore(id, back, file, readPlanFile(file)?.text);
+      updateVersions(appHome, id, (v) => { for (const k of v.kept) if (untold.some(({ file }) => file === k.file)) delete k.swap; });
+    });
+    const files = untold.map((k) => k.file).filter((file) => !said.includes(file));
+    return files.length ? { cut_off: `An earlier call was cut off after it had changed the plan file. What stood in the file before is in ${files.join(' and ')}. Read it: the person may have written there.` } : {};
+  }
+  const tellRestore = (id, n, kept, was = '') => appendPost(appHome, id, { ts: now(), from: 'council', to: [], text: `The coordinator put v${n} of the plan back in the plan file.${kept ? ` What stood there is kept in ${kept}. The lines that differ:\n${showLines(changedLines(versionText(id, n), was))}` : ''}`, channel: 'system', kind: 'system' });
   const cutOffText = (kept) => `The plan file is gone, because an earlier call was cut off. What stood in it is in ${kept}.`;
 
   /**
@@ -2188,7 +2218,7 @@ export function createServer({
    * what is in `cut`. `mine`: every line of `old` is in a version, so the old file goes to the quest's folder; else it stays
    * beside the plan. Returns where it is, null when there was none.
    */
-  function putInPlanFile(id, { file, old, was, cut }, text, mine) {
+  function putInPlanFile(id, { file, old, was, cut, back }, text, mine) {
     const { dir, name, ext } = path.parse(file);
     const mark = randomBytes(3).toString('hex');
     const fresh = path.join(dir, `.${name}.${mark}.new`);
@@ -2205,7 +2235,7 @@ export function createServer({
       fs.writeFileSync(fresh, styled, { flag: 'wx' });
       if (was) fs.chmodSync(fresh, fs.statSync(cut ?? file).mode & 0o777);
       if (old) {
-        updateVersions(appHome, id, (v) => { v.kept = [...(v.kept ?? []), { file: kept, sha: old.sha, of: file, swap: true }]; }); // before it moves, so that the next call finds it if this one is killed
+        updateVersions(appHome, id, (v) => { v.kept = [...(v.kept ?? []), { file: kept, sha: old.sha, of: file, swap: true, ...(back ? { back } : {}) }]; }); // before it moves, so that the next call finds it if this one is killed; tellCutOff ends it
         fs.renameSync(file, kept);
         moved = true;
         if (!fs.readFileSync(kept).equals(old.bytes)) throw new Error('The plan file changed at this very moment. Nothing was sent: call again to see what is in it now.');
@@ -2216,12 +2246,12 @@ export function createServer({
       if (old && !fs.existsSync(kept)) try { updateVersions(appHome, id, (v) => { v.kept = v.kept?.filter((k) => k.file !== kept); }); } catch {} // an entry without a file says nothing
       throw e;
     } finally { fs.rmSync(fresh, { force: true }); }
-    const beside = old ? kept : null;
+    const beside = kept;
     if (old && mine && Buffer.from(old.raw).equals(old.bytes)) {
       const aside = path.join(swarmPaths(appHome, id).versionsDir, path.basename(kept));
       try { fs.mkdirSync(path.dirname(aside), { recursive: true, mode: 0o700 }); fs.renameSync(kept, aside); kept = aside; } catch {} // another disk: it stays beside the plan
     }
-    if (was) updateVersions(appHome, id, (v) => { for (const k of v.kept) { if (k.file === beside) k.file = kept; delete k.swap; } });
+    if (kept !== beside) updateVersions(appHome, id, (v) => { for (const k of v.kept) if (k.file === beside) k.file = kept; });
     return old ? kept : cut;
   }
 
@@ -2233,7 +2263,7 @@ export function createServer({
     if (more.length) throw new Error(`Nothing was changed: ${more.join(', ')} goes in a call of its own, without ${CHANGE_ARGS.filter((a) => args[a] !== undefined).join(', ')}.`);
     const acts = [['change', sendVersion], ['restore', restoreVersion], ['no', answerNo]].filter(([a]) => args[a]);
     if (acts.length !== 1) throw new Error('Nothing was changed. One thing in a call: change (what and why, in one line) with change_file, or restore: true, or no: {"post", "why"}.');
-    const { posts, ...reply } = withSwarmLock(appHome, id, () => {
+    const act = () => withSwarmLock(appHome, id, () => {
       const { plan } = loadGatePlan(id);
       if (plan.approval === false) throw new Error('This quest has approval switched off, so nobody answers its plan: edit the plan file, and tell the agents on the board.');
       if (plan.recipe === 'question') throw new Error(`There is no plan to change: ${NO_PLAN}.`);
@@ -2249,6 +2279,12 @@ export function createServer({
       if (!old && fs.existsSync(file)) throw new Error(`The plan file ${file} cannot be read, so nothing was changed.`);
       return acts[0][1](id, args, { file, old, cut, was, team: teamNow(id, plan) });
     });
+    let done;
+    try { done = act(); } catch (e) {
+      try { const { cut_off } = tellCutOff(id, e.message); if (cut_off) e.message += `\n${cut_off}`; } catch {} // damaged: that is what e says
+      throw e;
+    }
+    const { posts, ...reply } = done;
     touchWatchdog(id);
     const sent = { delivered: [], skipped: [] };
     for (const post of posts) {
@@ -2256,7 +2292,7 @@ export function createServer({
       sent.delivered.push(...delivered);
       sent.skipped.push(...skipped);
     }
-    return { swarmId: id, ...reply, versions: standing(id), ...sent, next: nextAfter(id) };
+    return { swarmId: id, ...reply, ...tellCutOff(id, reply.kept), versions: standing(id), ...sent, next: nextAfter(id) };
   }
 
   function sendVersion(id, args, { team, ...at }) {
@@ -2285,9 +2321,10 @@ export function createServer({
     const everyone = Object.entries(readMembers(appHome, id).members).filter(([, m]) => m.status !== 'killed').map(([name]) => name);
     if (newest && text === before && !designs.length) {
       if (differs) throw new Error(`Your file says the same as v${newest.n}. To put that back in the plan file: restore: true.`);
-      if (!team.owing.length) throw new Error(`Nothing was sent: v${newest.n} says the same, and nobody owes an answer to it.`);
+      const typos = tellTypos(id);
+      if (!team.owing.length && !typos.length) throw new Error(`Nothing was sent: v${newest.n} says the same, and nobody owes an answer to it.`);
       backToDrafting(id, 'swarm_plan', why); // it was cut off after it was saved
-      return { sent_again: newest.n, posts: askTeam(id, team.owing) };
+      return { sent_again: newest.n, posts: [...typos, ...askTeam(id, team.owing)] };
     }
     const typo = Boolean(args.typo);
     const lines = changedLines(before, text);
@@ -2297,7 +2334,7 @@ export function createServer({
     const { n } = saveVersion(id, text, { why, ...(typo ? { typo } : {}) }, newest ? null : before);
     backToDrafting(id, 'swarm_plan', why);
     const posts = typo
-      ? [appendPost(appHome, id, { ts: now(), from: 'council', to: [], text: `v${n} of the plan corrects a typo, and nobody has to answer it: ${why}\n${showLines(lines)}`, channel: 'system', kind: 'system' })]
+      ? tellTypos(id)
       : askTeam(id, everyone, team.open);
     return {
       version: n,
@@ -2312,8 +2349,8 @@ export function createServer({
     if (!newest) throw new Error('No version was sent or proposed yet, so there is none to put back.');
     const text = versionText(id, newest.n);
     if (at.old?.text === text) throw new Error(`The plan file is v${newest.n} already.`);
-    const kept = putInPlanFile(id, at, text, false);
-    const post = appendPost(appHome, id, { ts: now(), from: 'council', to: [], text: `The coordinator put v${newest.n} of the plan back in the plan file.${kept ? ` What stood there is kept in ${kept}. The lines that differ:\n${showLines(changedLines(text, at.was.text))}` : ''}`, channel: 'system', kind: 'system' });
+    const kept = putInPlanFile(id, { ...at, back: newest.n }, text, false);
+    const post = tellRestore(id, newest.n, kept, at.was?.text);
     return { restored: newest.n, posts: [post], ...(kept ? { kept } : {}) };
   }
 
@@ -2376,9 +2413,10 @@ export function createServer({
     const { live } = councilRound(plan, members, posts);
     const team = teamNow(id, plan);
     let excuse = () => {}; // called where nothing is refused any more
+    const excusing = team?.newest && dropped.length;
     const unknown = dropped.filter((n) => (team?.newest ? !members[n] || members[n].status === 'killed' : !live.includes(n)));
     if (unknown.length) throw new Error(`without names ${names(unknown)}, who is not an active member of this quest.`);
-    if (team?.newest && dropped.length) {
+    if (excusing) {
       // Excused from answering the newest version. That alone opens no round and undoes none.
       const silent = dropped.filter((n) => team.owing.includes(n));
       if (silent.length && !reason) throw new Error(`Say why with reason: the person sees that ${names(silent)} did not answer v${team.asks.n} of the plan, and why.`);
@@ -2394,12 +2432,12 @@ export function createServer({
         excuse();
         return { swarmId: id, stage: stageOf(plan), versions: standing(id), next: nextAfter(id) };
       }
-      if (!topic) members = seated;
     }
 
     const old = plan.council?.round;
     const lastSeq = posts.at(-1)?.seq ?? 0;
-    const without = { ...old?.without, ...Object.fromEntries(dropped.map((n) => [n, lastSeq])) };
+    // Who is left out already stays so since then: whoever joined after that did not have to wait for them.
+    const without = { ...old?.without, ...Object.fromEntries(dropped.filter((n) => !(members[n].briefSeq <= old?.without?.[n])).map((n) => [n, lastSeq])) };
     // Disputes are read from here on, whatever rounds follow.
     const first = old?.first ?? (old?.cites ? old.seq : lastSeq);
     const save = (patch) => {
@@ -2407,7 +2445,9 @@ export function createServer({
       questLog.log('council', { swarmId: id, round: patch.council.round, topic });
     };
     // The table once `without` is applied.
-    const table = councilRound({ ...plan, council: { ...plan.council, round: { seq: 0, members: [], ...old, without } } }, members, posts);
+    const left = { ...plan, council: { ...plan.council, round: { seq: 0, members: [], ...old, without } } };
+    if (excusing && !topic) members = atCouncil(id, left, members);
+    const table = councilRound(left, members, posts);
     const { seats, returning } = table;
     const reply = { swarmId: id, needed: true, stage: stageOf(plan), members: seats };
     if (seats.length < 2) {
@@ -2456,8 +2496,9 @@ export function createServer({
     if (teamAnswers(loadGatePlan(id).plan)) touchWatchdog(id);
     const side = await sideFacts(loadGatePlan(id).plan); // asks git, so before the lock
     const propose = (models) => withSwarmLock(appHome, id, () => proposeLocked(args, models, side));
-    const result = propose();
-    return result.askModels ? propose(await listedModels()) : result; // asks agy, so outside the lock
+    const first = propose();
+    const result = first.askModels ? propose(await listedModels()) : first; // asks agy, so outside the lock
+    return { ...result, ...tellCutOff(id) };
   }
 
   // The model names each provider lists, for a plan with "default" as a model; none for a provider that cannot be read.
@@ -4930,7 +4971,11 @@ export function createServer({
         reader: { type: 'string', description: 'Reader identity whose lastReadSeq pointer advances (default coordinator).' },
       },
       required: ['swarm_id'],
-      run: (args) => runSwarmRead(args),
+      run: async (args) => {
+        const read = await runSwarmRead(args); // the panel reads that way too, and must not use up what the coordinator has to hear
+        if (stripAt(args.reader || 'coordinator') !== 'coordinator' || !isCoordinatorProcess(read.swarmId)) return read;
+        try { return { ...read, ...tellCutOff(read.swarmId) }; } catch { return read; } // damaged: versions says so
+      },
     },
     {
       name: 'swarm_switch',

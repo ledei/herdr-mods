@@ -115,6 +115,23 @@ export function councilRound(plan, members, posts) {
   };
 }
 
+/**
+ * Whether the last round was held when somebody joined at `seq`, going by the order on the board and not by how the round
+ * stands now: until then everyone of it had finished or was left out, two or more had finished, and one of those is alive.
+ * A member is who had the name when the round opened: whoever got it later did not finish the round, and was not left out of it.
+ */
+export function heldBefore(plan, members, posts, seq) {
+  const round = plan?.council?.round;
+  if (!round) return false;
+  const next = Object.fromEntries(round.members.map((n) => [n, posts.find((p) => p.seq > round.seq && p.channel === 'brief' && p.to?.includes(n))?.seq ?? Infinity]));
+  const then = posts.filter((p) => p.seq < seq && !(p.seq > next[p.from]));
+  const { silent, unsigned } = councilRound({ council: { round: { ...round, without: {} } } }, Object.fromEntries(round.members.map((n) => [n, { briefSeq: 0 }])), then);
+  const finished = round.members.filter((n) => !silent.includes(n) && !unsigned.includes(n));
+  const leftOut = (n) => round.without?.[n] >= round.seq && round.without[n] < Math.min(seq, next[n]);
+  return finished.length > 1 && round.members.every((n) => finished.includes(n) || leftOut(n))
+    && finished.some((n) => next[n] === Infinity && members[n]?.status !== 'killed');
+}
+
 export const HEAD = /^#{2,4}\s+(?:step\s*)?(\d+)\s*[.):\-]?\s*(.*)$/i;
 const FIELD = /^\s*(?:[-*]\s*)?\**\s*(owner|owns|done check|done|after)\s*\**\s*:\s*\**\s*(.*?)\s*$/i;
 const clean = (s) => String(s).toLowerCase().replace(/^step\s*/, '').replace(/[`*]/g, '').trim();
