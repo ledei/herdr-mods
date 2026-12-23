@@ -97,6 +97,8 @@ const OLDER = {
 };
 const TELL_AGAIN_MS = 30 * 60_000;
 const MOST_TOLD = 2; // times somebody hears one and the same thing
+/** What git calls not saved in a worktree. New files too, also when git is set not to show them: this decides what may be deleted. */
+const UNSAVED = ['status', '--porcelain', '--untracked-files=normal'];
 const QUIET_MS = 3 * 60_000; // so long an agent rests before it counts as silent
 const WORKED_MS = 30 * 60_000; // so long it was at work before its next silence is a new one
 const WATCH_MS = 10 * 60_000; // so long nobody has looked after a quest with side quests: another coordinator's process does
@@ -330,7 +332,7 @@ export function createServer({
     if (hit && Date.now() - hit.at < 8000) return hit.value;
     let value = null;
     try {
-      const dirty = (await exec('git', ['-C', m.worktreePath, 'status', '--porcelain'], { timeout: 8000, allowFail: true })).stdout.trim().length > 0;
+      const dirty = (await exec('git', ['-C', m.worktreePath, ...UNSAVED], { timeout: 8000, allowFail: true })).stdout.trim().length > 0;
       let ahead = 0;
       let merged = true;
       if (m.baseSha) {
@@ -1417,7 +1419,7 @@ export function createServer({
       if (!worktreeInfo) return null;
       if (briefed && fs.existsSync(worktreeInfo.worktreePath)) {
         const git = gitIn(worktreeInfo.worktreePath);
-        const [status, head] = [await git(['status', '--porcelain']), await git(['rev-parse', 'HEAD'])];
+        const [status, head] = [await git(UNSAVED), await git(['rev-parse', 'HEAD'])];
         if (status.code !== 0 || status.stdout.trim() || head.stdout.trim() !== worktreeInfo.baseSha) return worktreeInfo.worktreePath;
       }
       updateWorktreeRow(worktreeInfo.worktreePath, null);
@@ -3059,7 +3061,7 @@ export function createServer({
         const m = membersData.members[name];
         if (!m || m.status === 'killed') continue;
         if (m.workspace === 'worktree' && m.worktreePath && fs.existsSync(m.worktreePath)) {
-          const dirty = await exec('git', ['-C', m.worktreePath, 'status', '--porcelain'], { timeout: 10000 });
+          const dirty = await exec('git', ['-C', m.worktreePath, ...UNSAVED], { timeout: 10000 });
           // The swarm's own artifact folders are not source: save them aside, then they no longer block the kill.
           const real = dirty.stdout.split('\n').filter((l) => l.trim() && !/^\?\? (logs|shots)\/$/.test(l.trim()));
           if (real.length) {
@@ -4196,7 +4198,7 @@ export function createServer({
       const branch = (await git(['symbolic-ref', '--short', '--quiet', 'HEAD'])).stdout.trim() || null;
       const called = branch?.startsWith(`swarm/${id}-`) ? branch.slice(`swarm/${id}-`.length) : path.basename(at);
       const name = [called, called.replace(/-[a-z0-9]{4}$/, '')].find((n) => members?.[n]) ?? called; // a second one of the same name has four more characters
-      const status = await git(['status', '--porcelain']);
+      const status = await git(UNSAVED);
       let lost = null;
       if (!repo || realOf(repo.at) !== at || status.code !== 0) lost = 'git cannot say whether its work is saved';
       else if (isDirty(status.stdout)) lost = 'it has uncommitted changes';
@@ -4219,7 +4221,7 @@ export function createServer({
   async function leftBefore(id, plan, members, name, step) {
     const mine = Object.values(members ?? {}).filter((m) => m?.worktreePath && (m.name === name || (step && m.lane === 'builder' && m.step === step)) && fs.existsSync(m.worktreePath));
     const old = [];
-    for (const m of mine) if (isDirty((await gitIn(m.worktreePath)(['status', '--porcelain'])).stdout)) old.push({ name: m.name, at: m.worktreePath });
+    for (const m of mine) if (isDirty((await gitIn(m.worktreePath)(UNSAVED)).stdout)) old.push({ name: m.name, at: m.worktreePath });
     for (const w of await leftWorktrees(id, plan, members)) if (w.lost && (w.name === name || mine.some((m) => m.name === w.name)) && !/not merged$/.test(w.lost)) old.push(w);
     return old.map((w) => `\n\n@${w.name} worked on this before you and left changes that are not committed, in ${w.at}. Read them first, and bring over what is good. Do not delete that folder.`).join('');
   }
