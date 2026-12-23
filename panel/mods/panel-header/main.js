@@ -6,11 +6,13 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { spaces, panes, openOverlay, theme, shared, setShared, layout, keys, run, checking, notify, settings, readTextFile, writeTextFile, appHome, window, exec, watchFolder, terminals, hc } from "herdr";
+import * as herdr from "herdr"; // layoutOptions: an older Herdr has none
 import { PANELS, seen, record, ask, resolveTarget, offer, hint, migrateMem, panelOf, isAgentTab, activePayload, lateAgentTab, tabFor } from "./state.js";
-import { emptyOwners, applyOp, openPlan, take, release, freshAsks, memberNames, panelLine, trustedAsk, whoAmong, validOwners, PAUSE_OPS, sweep, ended, follow, agentAt, agentsIn, resume, closesPaused } from "./owners.js";
+import { emptyOwners, applyOp, openPlan, take, release, freshAsks, memberNames, panelLine, trustedAsk, whoAmong, validOwners, PAUSE_OPS, SIZE_OPS, DENY, check, isPaused, sweep, ended, follow, agentAt, agentsIn, resume, closesPaused } from "./owners.js";
 import { questLog, eventsCommand } from "./qlog.js";
-import { sizeCmds, withSizes } from "./sizes.js";
+import { sizeCmds, withSizes, PANEL_PX } from "./sizes.js";
 import { panelRect } from "./place.js";
+import { emptyWidth, validWidth, mustKeep, pxOf, step, remember, isBarred, busy, claim, unclaim, putBack, plan, saidWidth, drawnWidth, LAND_MS } from "./width.js";
 import { devlog } from "./devlog.js";
 const log = devlog("panel-header");
 const LOADED = new Date().toISOString(); // module code runs once per source version: a new value means a reload
@@ -19,6 +21,9 @@ const PROVIDER = { claude: "#d97757", agy: "#5b9cf6", codex: "#34c78b" };
 const OWNER_OPS = new Set(["take", "release", "takeback", "allow"]);
 const TYPING_MS = 3000;
 const WAKE_MS = 120000; // Continue while a chat's host restarts: its new terminal is woken when it comes, this long
+const HOLD_MS = 10000; // a width request waits this long for the person to stop typing or dragging
+const DRAG_MS = 3000; // a drag is over this long after its last value: Herdr does not say that the button is down, and gives a value only about twice a second
+const SEEN_MS = 500; // a drag is seen up to this much later than it was made
 const PAUSE_GRACE_MS = 60000; // a pause filed while the header was reloading still counts
 
 const keyOf = (id) => hint(keys().find((k) => k.action === `mod.open:panel-${id}`)?.keys);
@@ -51,6 +56,10 @@ export default class PanelHeader extends View {
     this.killed = new Set(); // terminals and chat ids of agents their quest stopped
     this.wakes = [];
     this.goneTicks = 0;
+    this.sizeAsks = []; // `herdr-panel size`, in order
+    this.sizeJob = null; // the one being carried out
+    this.widthKept = null; // what this copy knows to be in width.json (mustKeep): null until it was read
+    this.widthTry = 0;
     if (checking()) return;
     const { helper: _h, own: _o, ...web } = shared("browser.tabs") ?? {};
     if (_h) setShared("browser.tabs", web); // kept from before a restart: that helper is gone, or the browser mod names it again at its next change
@@ -59,6 +68,7 @@ export default class PanelHeader extends View {
     cx.timer.every(50, (cx) => this.tick(cx));
     this.setOwners(this.owners);
     cx.spawn((cx) => this.watchAsks(cx));
+    cx.spawn(() => this.loadWidth());
   }
 
   // One file per request in data/panel/ask/. The folder watch is armed before each scan, so a file landing during the scan
@@ -88,6 +98,7 @@ export default class PanelHeader extends View {
           const raw = JSON.parse(text ?? "");
           if (raw?.op === "place") { await this.answerPlace(raw.ref); continue; }
           const req = await this.trusted(raw);
+          if (SIZE_OPS.has(req?.op)) { if (Number(name.slice(0, 14)) >= this.askStart) await this.takeSize(req); continue; }
           if (req && (PAUSE_OPS.has(req.op) || Number(name.slice(0, 14)) >= this.askStart)) this.queue.push(req);
         } catch (e) { log.error("ask-file", e); }
       }
@@ -159,6 +170,207 @@ export default class PanelHeader extends View {
       }
     } catch (e) { log.error("members", e); }
     return out;
+  }
+
+  // ---- `herdr-panel size` (width.js has the rules). shared "panel.width" is what every copy of this mod works from; it is
+  // saved in the background, so data/panel/width.json has it on disk before an agent changes anything. Only this mod writes it.
+  get widthFile() { return `${appHome()}/data/panel/width.json`; }
+  width_() { const w = shared("panel.width"); return validWidth(w) ? w : emptyWidth(); }
+
+  // At the start the newer of the two counts. Neither can be read, and there was one: nobody knows whose width this is.
+  async loadWidth() {
+    let text;
+    try { text = await readTextFile(this.widthFile); } catch (e) { log.error("width", e); return; } // tried again by widthTick
+    let file = null;
+    try { file = JSON.parse(text ?? "null"); } catch {}
+    const live = shared("panel.width"), ok = validWidth(file);
+    if (ok && !(validWidth(live) && live.n >= file.n)) {
+      const { sizes, ...w } = file;
+      setShared("panel.width", w);
+      if (sizes) setShared("panel.sizes", { ...shared("panel.sizes"), ...sizes });
+    } else if (text !== null && !ok && !validWidth(live)) setShared("panel.width", { ...emptyWidth(), lost: true });
+    this.widthKept = ok ? mustKeep(file) : mustKeep(text === null ? emptyWidth() : { ...emptyWidth(), lost: true });
+  }
+
+  // Compare and swap: another copy may write too, so what goes in is read right before. Throws when it cannot be written.
+  async saveWidth() {
+    await exec("/bin/mkdir", ["-p", `${appHome()}/data/panel`]);
+    for (let left = 5; ; left--) {
+      const text = await readTextFile(this.widthFile);
+      let ok = text === null;
+      try { ok ||= validWidth(JSON.parse(text)); } catch {}
+      const w = this.width_(), next = JSON.stringify({ ...w, sizes: shared("panel.sizes") ?? {} });
+      try {
+        if (!ok) await writeTextFile(this.widthFile.replace(/json$/, `broken-${Date.now()}.json`), text, null);
+        if (next !== text) await writeTextFile(this.widthFile, next, text);
+        this.widthKept = mustKeep(w);
+        return;
+      } catch (e) { if (!left) throw e; }
+    }
+  }
+
+  setWidth(w) { if (w !== shared("panel.width")) setShared("panel.width", w); }
+
+  widthTick(tree, s) {
+    const layoutName = shared("layout") ?? "", settled = layoutName === this.widthLayout, now = Date.now();
+    this.widthLayout = layoutName; // the name and the tree may not change in the same moment
+    const moves = this.edgeMoves(tree, s); // from the very first look: the hand may be on the edge when this code starts
+    if (this.widthKept === null) { if (now - this.widthTry > 1000) { this.widthTry = now; void this.loadWidth(); } return; }
+    if (!settled) return;
+    const w = this.stepWidth(tree, this.typing() || moves);
+    if (mustKeep(w) !== this.widthKept && !w.lost && !this.sizeJob && now - this.widthTry > 1000) { this.widthTry = now; void this.saveWidth().catch((e) => log.error("width", e)); }
+    this.serveSizes(tree, s);
+  }
+
+  // What changed since the last look, and what has to be put back now. hold: nothing.
+  stepWidth(tree, hold) {
+    const { w, put } = step(this.width_(), { layout: shared("layout") ?? "", px: pxOf(tree), sizes: shared("panel.sizes"), now: Date.now(), hold });
+    this.setWidth(w);
+    for (const [id, px] of put) run("layout.resize", { id, px });
+    return w;
+  }
+
+  async answerSize(req, answer) {
+    const file = `${appHome()}/data/panel/size/${req.ref}.json`;
+    try {
+      const was = await readTextFile(file);
+      if (!was?.includes('"ok"')) await writeTextFile(file, JSON.stringify(answer), was); // several copies answer: the first counts
+    } catch { /* another copy answered */ }
+  }
+
+  async takeSize(req) {
+    await exec("/bin/mkdir", ["-p", "-m", "700", `${appHome()}/data/panel/size`]);
+    await this.answerSize(req, { waiting: true });
+    this.sizeAsks.push({ ...req, until: Math.min(Date.now(), req.at ?? 0) + HOLD_MS });
+  }
+
+  panelNow(tree, s) { return s.shown ? drawnWidth(tree, this.width, settings().zoom ?? 1) : null; }
+
+  // The window's width in points, NaN when it cannot be told.
+  windowWidth() { try { return globalThis.window.viewport_size().width / (settings().zoom ?? 1); } catch { return NaN; } }
+
+  // A drag shows on the screen up to half a second before layout() says so. So: the drawn width just changed, and it is not
+  // what the layout says. Other things do that too (the window, zoom, a limit), so it only makes a request wait, and it ends by itself.
+  edgeMoves(tree, s) {
+    const now = Date.now(), was = this.drawn ?? null, d = this.drawn = this.panelNow(tree, s);
+    const said = d === null ? null : saidWidth(tree, herdr.layoutOptions?.(), this.windowWidth());
+    if (said === null || !(Math.abs(d - said) > 1)) this.movedAt = 0;
+    else if (was !== null && d !== was) this.movedAt = now;
+    return now - (this.movedAt ?? 0) < DRAG_MS;
+  }
+
+  // One request: {no: reason}, {wait: reason}, or what to set (width.js plan). Asked again right before the width changes.
+  judgeSize(req, tree, s) {
+    const w = this.width_(), layoutName = shared("layout") ?? "", now = Date.now(), back = req.width === "back";
+    if (w.lost) return { no: "It is not known which width is the person's own (data/panel/width.json cannot be read), so the width was left alone. Ask the person to drag the side panel's edge to where they want it: after that this works again." };
+    if (!back) {
+      const to = resolveTarget({ terminal: req.terminal }, spaces(), panes()), quest = Boolean(req.quest), o = this.owners;
+      if (to.invalid) return { no: "You have no tab of your own in Herdr, so you cannot set the side panel's width. Ask the agent whose tab it is." };
+      if (to.targetSpace !== s.space || to.targetSession !== s.session) return { no: "The person does not have your chat open now, so the width was left alone." };
+      if (!s.shown) return { no: "The side panel is hidden, so there is no width to set. Open a panel first (herdr-panel open <panel>)." };
+      const c = quest ? check(o, { ...req, by: req.terminal, kind: undefined }) : { ok: true };
+      if (!c.ok) return { no: { [DENY.off]: "The person turned off agent drives for this quest, so you cannot set the side panel's width.",
+        [DENY.takenBack]: "The person took a tab back from you in this quest, so you cannot set the side panel's width." }[c.reason] ?? c.reason };
+      const tab = this.shownTab(s), held = Object.values(o?.paused ?? {}).some((p) => p?.held?.some((h) => h.by === req.terminal));
+      if (held || !isPaused(o, this.keys[tab] ?? tab).ok) return { no: "Paused: the person stepped in. The width was left alone. End your turn and wait until the person presses Continue." };
+      if (!quest && !req.asked && isBarred(w, this.whoIs(req.terminal))) return { no: "The person dragged the side panel's edge after you had changed it, so the width is theirs now. Ask the person before you change it again." };
+    }
+    if (!back && w.dragAt > (req.at ?? 0) + SEEN_MS) return { no: "The person dragged the side panel's edge after you asked, so their width stays." };
+    if (this.typing()) return { wait: "The person is typing in a chat" };
+    if (now - w.dragAt < DRAG_MS) return { wait: "The person is dragging the side panel's edge" };
+    if (this.edgeMoves(tree, s) && !(back && now > req.until - HOLD_MS + DRAG_MS)) return { wait: "The side panel's edge is moving on the person's screen" }; // back is never refused for this
+    if (back) return { back: true };
+    if (busy(w, layoutName, now, req.ref) || now - this.sizeSent.at < 300) return { wait: "Another change of the width is on its way" };
+    return plan(tree, herdr.layoutOptions?.(), this.windowWidth(), req.width) ?? { wait: "The side panel is in the middle of a switch" };
+  }
+
+  whoIs(terminal) { const chat = terminals().find((t) => t.address === terminal)?.labels?.["herdr-chat.chat"]; return { terminal, ...(chat ? { chat } : {}) }; }
+  shownTab(s) { const e = this.mem.tabs?.[s.space], id = (s.session && e?.sessions?.[s.session]?.active) || e?.active; return id && panelOf(id) === s.active ? id : s.active; }
+
+  // One at a time. `done` in the shared record says which requests another copy of this mod has taken.
+  serveSizes(tree, s) {
+    if (this.sizeJob) { this.followSize(tree, s); return; }
+    this.sizeAsks = this.sizeAsks.filter((q) => !this.width_().done.includes(q.ref));
+    for (const req of [...this.sizeAsks]) if (this.serveSize(req, tree, s)) return; // one that waits holds up nobody's reading or refusal
+  }
+
+  /** True when it changes something now: the others wait for it. */
+  serveSize(req, tree, s) {
+    const gone = () => { this.sizeAsks = this.sizeAsks.filter((q) => q !== req); }, end = (answer) => { gone(); void this.answerSize(req, answer); };
+    if (req.width === undefined) {
+      const width = this.panelNow(tree, s);
+      return end({ ok: true, shown: Boolean(s.shown), ...(width === null ? {} : { width }), saved: shared("panel.sizes")?.panel ?? pxOf(tree).panel ?? PANEL_PX });
+    }
+    const j = this.judgeSize(req, tree, s), w = this.width_(), now = Date.now(), layoutName = shared("layout") ?? "";
+    if (j.no) return end({ ok: false, reason: j.no });
+    if (now > req.until) return end({ ok: false, reason: `${j.wait ?? "This request is too old"}, so the width was left alone. Try again later.` });
+    if (j.wait) return;
+    if (j.back) {
+      const r = putBack(w, shared("panel.sizes") ?? {}, layoutName, now), later = Object.keys(r.w.owed).filter((l) => l !== layoutName).length;
+      gone();
+      this.setWidth({ ...r.w, done: [...w.done, req.ref].slice(-50) });
+      if (r.count) setShared("panel.sizes", r.sizes);
+      this.stepWidth(tree, false); // sent now: by the next look the person may have the edge in hand
+      this.sizeJob = { req, back: true, at: now, layout: layoutName, note: later ? `${later === 1 ? "Another layout gets" : `${later} other layouts get`} the person's width back when next shown.` : r.count ? undefined : "There was nothing to put back: the width is the person's own." };
+      return true;
+    }
+    if (j.v === j.px) return end({ ok: true, shown: true, width: this.panelNow(tree, s), ...(j.note ? { note: j.note } : {}) });
+    gone();
+    void this.startSize(req, { ...j, layout: layoutName, ref: req.ref });
+    return true;
+  }
+
+  // The person's width is on disk, everything is checked again, and only then the width changes.
+  async startSize(req, j) {
+    const was = this.width_().owed[j.layout]?.[j.side], drop = () => { this.sizeJob = null; this.setWidth(unclaim(this.width_(), j, was)); };
+    this.sizeJob = { req, j };
+    this.setWidth(claim(this.width_(), { ...j, who: this.whoIs(req.terminal), now: Date.now() }));
+    let again;
+    try {
+      await this.saveWidth();
+      again = await this.trusted(req); // who it is now
+    } catch (e) {
+      log.error("width", e);
+      drop();
+      await this.answerSize(req, { ok: false, reason: "The person's own width could not be saved first, so the width was left alone." });
+      return;
+    }
+    const { tree, s } = this.look(), now = this.judgeSize(again, tree, s), e = this.width_().owed[j.layout]?.[j.side];
+    if (now.side === j.side && now.px === j.px && now.v === j.v && e?.ref === req.ref && e.want === "agent" && (shared("layout") ?? "") === j.layout) {
+      this.sizeJob.at = Date.now();
+      run("layout.resize", { id: j.side === "chat" ? "main" : "panel", px: j.px });
+      return;
+    }
+    drop();
+    this.sizeAsks.unshift({ ...again, until: req.until }); // the next look decides again, or refuses
+  }
+
+  // Until the change shows: what Herdr drew is the answer, never what was asked for.
+  followSize(tree, s) {
+    const { req, j, back, at, layout: name, note } = this.sizeJob, now = Date.now(), w = this.width_();
+    if (!at) return; // still being saved
+    const end = (answer) => { this.sizeJob = null; void this.answerSize(req, answer); };
+    const width = this.panelNow(tree, s), drawn = { shown: Boolean(s.shown), ...(width === null ? {} : { width }) };
+    if (back) {
+      const px = pxOf(tree), left = Object.entries(w.owed[name] ?? {}).some(([side, e]) => px[side] !== null && px[side] !== e.own);
+      if (left && now - at < LAND_MS) return;
+      if (!this.sizeJob.shownAt) this.sizeJob.shownAt = now;
+      if (!left && now - this.sizeJob.shownAt < 200) return; // drawn a moment after it is set
+      const saved = left ? { note: "The width on screen did not change yet: a layout option in Settings > Look may set it. The person's width comes back as soon as it can." } : note ? { note } : {};
+      this.saveWidth().catch((e) => log.error("width", e)).then(() => end({ ok: true, ...drawn, ...saved }));
+      this.sizeJob.at = 0;
+      return;
+    }
+    const e = w.owed[j.layout]?.[j.side];
+    if (e?.want === "own") { end({ ok: false, reason: "The person dragged the side panel's edge at the same moment, so their width stays." }); return; }
+    if (e?.ref !== req.ref) { end({ ok: false, reason: w.dragAt >= at ? "The person dragged the side panel's edge at the same moment, so their width stays." : "The side panel changed at the same moment. Run herdr-panel size to see its width." }); return; }
+    if (e.from !== undefined) {
+      if (now - at >= LAND_MS) end({ ok: false, reason: "The width did not change: a layout option in Settings > Look or a limit in the layout may set it." });
+      return;
+    }
+    this.sizeJob.shownAt ??= now;
+    if (Math.abs(width - j.want) <= 1) end({ ok: true, ...drawn, ...(j.note ? { note: j.note } : {}) });
+    else if (now - this.sizeJob.shownAt > 2000) end({ ok: true, ...drawn, note: `It is drawn ${width} px wide, not ${j.want}: a limit in the layout or the window's size stops it.` });
   }
 
   typing() {
@@ -348,6 +560,7 @@ export default class PanelHeader extends View {
     this.shareChanged();
     const { tree, s } = this.look();
     if (!s.ok) return;
+    this.widthTick(tree, s); // before anything of ours changes a width: what it finds changed is the person's
     const agents = shared("browser.tabs")?.agents ?? [];
     const was = this.mem.tabs, wasActive = this.mem.tabs?.[s.space]?.active;
     const r = record(this.mem, s);
@@ -473,7 +686,7 @@ export default class PanelHeader extends View {
   // Atelier shown, the chat narrows to a column and the canvas takes the rest; any other panel, or none, the chat fills.
   // Also after the tab bar hid the panel or showed Files. The same resizes are not asked again for 1 s.
   syncSizes(tree) {
-    const { cmds, mem } = sizeCmds(tree, shared("panel.sizes") ?? {});
+    const { cmds, mem: m } = sizeCmds(tree, shared("panel.sizes") ?? {}), mem = remember(this.width_(), shared("layout") ?? "", pxOf(tree), m);
     if (JSON.stringify(mem) !== JSON.stringify(shared("panel.sizes") ?? {})) setShared("panel.sizes", mem);
     const key = JSON.stringify(cmds), now = Date.now();
     if (!cmds.length || (key === this.sizeSent.key && now - this.sizeSent.at < 1000)) return;
