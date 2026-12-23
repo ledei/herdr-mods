@@ -291,7 +291,7 @@ const STUB_EXPORTS = {
     export const openOverlay = () => null;
     export const panes = () => globalThis.__herdrHooks.panes();
     export const pickFolder = (...a) => globalThis.__herdrHooks.pickFolder(...a);
-    export const props = () => ({});
+    export const props = () => globalThis.__herdrHooks.props?.() ?? {};
     export const readTextFile = (p) => globalThis.__herdrHooks.readTextFile(p);
     export const run = (...a) => globalThis.__herdrHooks.run(...a);
     export const settings = () => ({});
@@ -3931,5 +3931,19 @@ test("chat UI: the chat's marking spans the whole screen up to Herdr 0.1.16; a n
     assert.deepEqual(["0.1.12", "0.1.16", "0.1.17", "0.1.21", "0.2.0", "1.0.0", null, "dev"].map(on), [true, true, false, false, false, false, false, false]);
   } finally {
     delete globalThis.__herdrHooks.updates;
+  }
+});
+
+test("the enlarged picture and the terminal bar, which have no chat of their own, still draw", () => {
+  const cx = { ...makeCx(), focus_handle: () => ({ focus() {}, is_focused: () => false }), spawn: () => ({ cancel() {} }) };
+  for (const props of [{ viewer: { path: "a.png", w: 10, h: 10, want: [10, 10] } }, { termbar: { terminal: "t1", mode: "setup", provider: "pi" } }]) {
+    globalThis.__herdrHooks.props = () => props;
+    try {
+      const v = new HerdrChat();
+      v.init({}, cx);
+      assert.doesNotThrow(() => v.render(cx), Object.keys(props)[0]);
+    } finally {
+      delete globalThis.__herdrHooks.props;
+    }
   }
 });

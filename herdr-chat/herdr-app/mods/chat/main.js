@@ -4029,9 +4029,9 @@ export default class HerdrChat extends View {
   }
 
   render(cx) {
-    holdChatText(this.pinCard.holds); // rich.js: before any of the chat's text is drawn
     if (this.viewer) return this.viewer.render(cx);
     if (this.termbar) return this.termbar.render(cx);
+    holdChatText(this.pinCard.holds); // rich.js: before any of the chat's text is drawn
     this.revive(cx);
     // The host's hidden pane took the focus (agent.focus, the agents list, cmd-]): a
     // focus change re-renders, so give it back now, not on the next tick.
