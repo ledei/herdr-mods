@@ -71,6 +71,6 @@ It prints the `path` of a PNG of the side panel with the Browser, Simulator or A
 `browser_mark`, `simulator_mark` and `atelier_mark` draw a `box`, `circle`, `arrow` or `label` over the page for 30 seconds. Use them to show the person which part you mean, not as evidence.
 
 - Mark by `ref` (Browser) or `id` (Atelier) when you can: the mark then follows the element. The Simulator takes only numbers from its screenshot, and any action there removes the marks: act first, draw last.
-- `browser_mark` draws on your own tab unless you drive the person's (`take browser`). It draws there even when the panel shows something else, and does not say so: make sure the person has that tab in front first.
-- Marks also go when the person steps in, so your message must make sense without them. `clear: true` removes only yours.
+- `browser_mark` draws on your own tab unless you drive the person's (`take browser`). `shown: false` in the answer means the person does not see that tab now: open it for them within the 30 seconds, or draw again after. The other two draw nothing then and say so.
+- In the Browser and the Simulator, a click by the person on what you marked is stepping in: it pauses you and the marks go. So your message must make sense without them. `clear: true` removes only yours.
 - To see your marks, use `herdr-panel shot`. `browser_screenshot`, `simulator_screenshot` and `atelier_shot` without `view: true` leave them out.
