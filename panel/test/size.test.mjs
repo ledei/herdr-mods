@@ -11,6 +11,7 @@ import { host } from "./host.mjs";
 import { emptyOwners, trustedAsk, setAllow, take, takeBack, FILE_OWNER_OPS } from "../lib/owners.js";
 import { runSize, runCli } from "../bin/herdr-panel.mjs";
 import { room, plan } from "../lib/width.js";
+Object.assign(process.env, { HERDR_APP_HOME: path.join(os.tmpdir(), "no-herdr-here"), HC_TERMINAL_ID: "" }); // never the Herdr this runs in
 after(restoreClock);
 
 const two = () => ({ a: tree(), b: tree({ panel: 368 }) });

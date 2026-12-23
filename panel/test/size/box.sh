@@ -4,6 +4,7 @@
 # Copies this checkout's panel in, installs it with install.sh, and drives it: the command, the mouse, a restart. Prints a line
 # for each check and exits 1 when one fails. The box's Herdr version is what counts: it is printed first.
 set -euo pipefail
+export HERDR_APP_HOME=/nonexistent HC_TERMINAL_ID= # nothing here may reach the Herdr this runs in; the box has its own
 item=${1:?box item}; c=herdr-chat-box-$item; repo=$(cd "$(dirname "$0")/../../.." && pwd)
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 (cd "$repo" && git ls-files -z --cached --others --exclude-standard panel prs install.sh | COPYFILE_DISABLE=1 tar --no-xattrs --null -T - -cf "$tmp/repo.tar")

@@ -1,6 +1,10 @@
-"""Runs in the test box (box.sh): the real herdr-panel, panel-header and Herdr, with real mouse drags."""
+"""Runs in the test box (box.sh): the real herdr-panel, panel-header and Herdr, with real mouse drags.
+First that the mouse has hold of the edge (or it stops), then what Herdr itself does, the three cases, and the edges."""
 import json, os, subprocess, sys, time
 
+if not os.path.exists("/.dockerenv"):
+    sys.exit("box.py drags the mouse and restarts Herdr: it runs in the test box only (box.sh)")
+os.environ["HC_TERMINAL_ID"] = ""  # each call below names its own
 HOME = os.environ["HERDR_APP_HOME"]
 SRC = "/home/box/live/src"
 bad = 0
@@ -16,6 +20,10 @@ def do(cmd, **args):
         return json.loads(r.stdout)
     except ValueError:
         return {}
+
+
+def status():
+    return json.loads(sh("herdr-app", "status").stdout)
 
 
 def size(*a, t):
@@ -47,8 +55,14 @@ def width():
     return round(r["w"]) if r else None
 
 
-def mouse(*steps):
-    return subprocess.Popen(["python3", f"{SRC}/tests/e2e/x11input.py", "sequence", json.dumps(steps)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def check(what, ok, more=""):
+    global bad
+    bad += not ok
+    print("ok  " if ok else "FAIL", what, more, flush=True)
+
+
+def part(name):
+    print(f"\n== {name}", flush=True)
 
 
 def stop(why):
@@ -56,11 +70,18 @@ def stop(why):
     sys.exit(1)
 
 
+# ---- the mouse ----
+
+def mouse(*steps):
+    return subprocess.Popen(["python3", f"{SRC}/tests/e2e/x11input.py", "sequence", json.dumps(steps)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 grab = None  # where the mouse takes the edge, from the panel's left side: find_edge tries
 
 
 def drag(by, middle=None, must=True):
-    """Drags the panel's left edge by `by` px with the mouse, about 4 seconds without a rest; `middle` runs once the width has begun to change."""
+    """Drags the panel's left edge by `by` px, about 5 seconds without a rest; `middle` runs once the width has begun to
+    change. Stops the whole run when the edge did not follow the mouse: what comes after it would mean nothing."""
     was, x = width(), round(place()["rect"]["x"]) + grab
     way = [x + round(by * i / 40) for i in range(41)]
     p = mouse(["move", x - 30, 400, x, 400, 6], ["sleep", 0.2], ["press"],
@@ -75,25 +96,24 @@ def drag(by, middle=None, must=True):
     if p.wait():
         stop("the mouse could not be moved")
     time.sleep(1.5)
-    if must and width() == was:
-        stop("the drag missed the edge")
-    return width() != was
+    now = width()
+    if must and (now is None or abs(was - by - now) > 6):
+        stop(f"the edge did not follow the mouse: {was} px, moved {by}, and now {now}")
+    return now != was
 
 
 def find_edge():
     global grab
     for grab in dict.fromkeys((-max(1, round(between / 2)), 0, -1, 1, -2, 2, -3, 3, -4)):
         if drag(-40, must=False):
-            print("   the mouse takes the edge at", grab, "px from the panel", flush=True)
-            return
-    stop("the mouse finds no edge to drag")
+            break
+    else:
+        stop("the mouse finds no edge to drag")
+    drag(40)
+    print("   the mouse has hold of the edge", grab, "px from the panel: it follows 40 px back", flush=True)
 
 
-def check(what, ok, more=""):
-    global bad
-    bad += not ok
-    print("ok  " if ok else "FAIL", what, more, flush=True)
-
+# ---- the layout ----
 
 def file():
     try:
@@ -103,6 +123,13 @@ def file():
         return None
 
 
+def show_panel(child="prs"):
+    do("layout.show", id="panel")
+    time.sleep(1)
+    do("layout.select", stack="panel-body", child=child)
+    time.sleep(1.5)
+
+
 def layout(name):
     do("layout.switch", name=name)
     time.sleep(1.2)
@@ -110,10 +137,24 @@ def layout(name):
     time.sleep(1)
 
 
-print(sh("herdr-app", "--version").stdout.strip())
-# Two layouts, the second with a width of its own and gaps that an option sets.
-with open(f"{HOME}/layouts/herdr-mods-main.json") as f:
-    tree = json.load(f)
+def restart():
+    sh("/opt/box/app.sh", "restart")
+    for _ in range(20):
+        do("layout.show", id="panel")
+        time.sleep(1)
+        if width():
+            return
+    stop("Herdr did not come back after a restart")
+
+
+def person(px):
+    """The person has the panel at `px`, and nothing of an agent's is left."""
+    size("back", t=here)
+    time.sleep(5)
+    do("layout.resize", id="panel", px=px)
+    time.sleep(1.5)
+    if width() != px or (file() or {"owed": {}})["owed"].get("size-a"):
+        stop(f"could not start from the person's own {px} px: {width()} {file()}")
 
 
 def node(n, i):
@@ -124,59 +165,204 @@ def parent(n, i):
     return n if any(c.get("id") == i for c in n.get("children", [])) else next((r for r in (parent(c, i) for c in n.get("children", [])) if r), None)
 
 
-row = parent(tree, "panel")  # the chat and the panel side by side
-if not row or not row.get("id"):
-    stop("this layout has no row with an id that holds the panel")
+def mod(name, code):
+    os.makedirs(f"{HOME}/mods/{name}", exist_ok=True)
+    with open(f"{HOME}/mods/{name}/main.js", "w") as f:
+        f.write(code)
+    with open(f"{HOME}/mods/{name}/mod.json", "w") as f:
+        f.write('{"place":"none"}')
+
+
+# Notes each change of layout() with the time, and runs a command from a file, so that the time until it shows can be told.
+PROBE = r"""import { View, div } from "gpui-kit";
+import { layout, run, checking, writeTextFile, readTextFile, appHome } from "herdr";
+const find = (n, id) => (n?.id === id ? n : (n?.children ?? []).map((c) => find(c, id)).find(Boolean));
+export default class Probe extends View {
+  init(_p, cx) {
+    if (checking()) return;
+    this.lines = [];
+    cx.timer.every(10, () => {
+      const l = layout(), s = JSON.stringify({ main: find(l, "main")?.size, panel: find(l, "panel")?.size });
+      if (s !== this.last) { this.last = s; this.lines.push(JSON.stringify({ t: Date.now(), ...JSON.parse(s) })); }
+    });
+    cx.timer.every(100, async () => {
+      if (this.busy) return;
+      this.busy = true;
+      try {
+        const t = await readTextFile(`${appHome()}/data/probe-in.json`).catch(() => null), f = `${appHome()}/data/probe-out.jsonl`;
+        if (t && this.did !== undefined && t !== this.did) { this.lines.push(JSON.stringify({ t: Date.now(), ran: true })); run(...JSON.parse(t).run); }
+        this.did = t;
+        if (this.lines.length) {
+          const more = this.lines.splice(0).join("\n") + "\n", was = await readTextFile(f).catch(() => null);
+          await writeTextFile(f, (was ?? "") + more, was);
+        }
+      } catch {}
+      this.busy = false;
+    });
+  }
+  render() { return div().id("probe").size_full(); }
+}
+"""
+
+
+def seen():
+    time.sleep(0.5)
+    try:
+        with open(f"{HOME}/data/probe-out.jsonl") as f:
+            return [json.loads(line) for line in f]
+    except OSError:
+        return []
+
+
+def px(v):
+    return (v or {}).get("px")
+
+
+print(sh("herdr-app", "--version").stdout.strip())
+with open(f"{HOME}/layouts/herdr-mods-main.json") as f:
+    tree = json.load(f)
+row, side = parent(tree, "panel"), next((c for c in tree["children"] if c.get("type") == "column"), None)
+if not row or not row.get("id") or not side:
+    stop("this layout has no row with an id that holds the panel, or no column beside it")
 gap = row.get("gap", 0)
 between = gap + (row.get("divider") or {}).get("width", 0)  # what the mouse can take hold of
-kids = node(tree, "panel-body")["children"]
+mod("size-probe", PROBE)
+side["children"].append({"id": "size-probe", "type": "block", "size": {"px": 1}, "content": {"mod": "size-probe"}})  # below the lists: no width changes
 if not node(tree, "atelier"):  # a stand-in: only the mod's name decides who gets the room
-    os.makedirs(f"{HOME}/mods/atelier", exist_ok=True)
-    if not os.path.exists(f"{HOME}/mods/atelier/main.js"):
-        with open(f"{HOME}/mods/atelier/main.js", "w") as f:
-            f.write('import { View, div } from "gpui-kit";\nexport default class A extends View { render() { return div().size_full().child("canvas"); } }\n')
-        with open(f"{HOME}/mods/atelier/mod.json", "w") as f:
-            f.write('{"place":"none"}')
-    kids.append({"id": "atelier", "type": "block", "content": {"mod": "atelier"}})
+    mod("atelier", 'import { View, div } from "gpui-kit";\nexport default class A extends View { render() { return div().size_full().child("canvas"); } }\n')
+    node(tree, "panel-body")["children"].append({"id": "atelier", "type": "block", "content": {"mod": "atelier"}})
+# Three layouts: as installed, one with a gap that an option sets, one where an option sets the panel's width.
 for name, extra in (("size-a", {}), ("size-b", {"options": {"gaps": {"kind": "switch", "label": "Gaps", "default": True, "set": {"on": {row["id"]: {"gap": 40}}}}}}),
                     ("size-pin", {"options": {"pin": {"kind": "switch", "label": "Pin", "default": True, "set": {"on": {"panel": {"size": {"px": 333}}}}}}})):
     with open(f"{HOME}/layouts/{name}.json", "w") as f:
         json.dump({**tree, **extra}, f)
 
+part("The mouse has hold of the edge")
 do("app.zoom_reset")
 layout("size-a")
-# What the chat and the panel share, measured without `size`: with Atelier shown the chat has the px and the panel the rest.
-do("layout.select", stack="panel-body", child="atelier")
-time.sleep(1.5)
-do("layout.resize", id="main", px=400)
-time.sleep(1.5)
-room = 400 + width()
-print("   the chat and the panel share", room, "px, with", between, "px between them")
-do("layout.select", stack="panel-body", child="prs")
-time.sleep(1.5)
-find_edge()
-do("layout.resize", id="panel", px=400)
-time.sleep(1)
 here = do("tab.new", name="mine")["terminal"]
 time.sleep(1)
-do("layout.show", id="panel")
-time.sleep(1)
+show_panel()
+do("layout.resize", id="panel", px=460)
+time.sleep(1.5)
+find_edge()
 other = next(t["terminal"] for s in json.loads(sh("herdr-app", "ls").stdout)["spaces"] for tb in s["tabs"] for t in tb["terminals"] if t["terminal"] != here)
-start = width()
-check("the person's width at the start", start == 400, start)
+if not seen():
+    stop("the probe says nothing")
 
-r = size(t=here)
-check("size prints the width", r.get("width") == 400 and r.get("saved") == 400)
-check("nothing is written for that", file() is None or not file()["owed"])
+part("What Herdr does (the open questions in the map)")
+
+
+def watch_drag(what, wrote, rest, by):
+    n = len(seen())
+    drag(by)
+    new = [x for x in seen()[n:] if "ran" not in x]
+    if not new:
+        stop("the drag did not show in layout()")
+    values, gaps = [px(x[wrote]) for x in new], [b["t"] - a["t"] for a, b in zip(new, new[1:])]
+    print(f"   {what}: the drag writes px on '{wrote}'; '{rest}' has {json.dumps(new[-1][rest])}")
+    print("   while the mouse moves (ms after the first: px):", ", ".join(f"{x['t'] - new[0]['t']}: {v}" for x, v in zip(new, values)))
+    print("   between two values:", f"{min(gaps)} to {max(gaps)} ms" if gaps else "only one value")
+    check(f"{what}: only '{wrote}' gets px", None not in values and all(px(x[rest]) is None for x in new))
+    check(f"{what}: the values go one way", None not in values and values == sorted(values, reverse=values[0] > values[-1]))
+    # panel-header holds a request back for 1 s after a change: a slower drag looks finished to it
+    check(f"{what}: never more than 1 s between two values", not gaps or max(gaps) < 1000)
+
+
+watch_drag("another panel shown", "panel", "main", -60)
+show_panel("atelier")
+watch_drag("Atelier shown", "main", "panel", -60)
+do("layout.resize", id="main", px=400)
+time.sleep(1.5)
+room = 400 + width()  # measured without `size`: the chat has the px and the panel the rest
+print("   the chat and the panel share", room, "px, with", between, "px between them")
+show_panel()
+late = []
+for i, to in enumerate((500, 440, 520, 430, 400)):
+    n = len(seen())
+    with open(f"{HOME}/data/.probe-in", "w") as f:
+        f.write(json.dumps({"n": f"{time.time()}-{i}", "run": ["layout.resize", {"id": "panel", "px": to}]}))
+    os.rename(f"{HOME}/data/.probe-in", f"{HOME}/data/probe-in.json")
+    time.sleep(1.5)
+    new = seen()[n:]
+    ran, shown = next((x["t"] for x in new if "ran" in x), None), next((x["t"] for x in new if px(x.get("panel")) == to), None)
+    late.append(shown - ran if ran and shown else None)
+print("   run() shows in layout() after (ms):", late)
+check("run() shows within the 4 s that panel-header waits", None not in late and 0 <= min(late) and max(late) < 4000)
+
+
+def window_width(to=None):
+    code = """import sys
+from Xlib import display
+d = display.Display()
+def find(w):
+    try:
+        if "Herdr" in str(w.get_wm_name() or ""): return w
+    except Exception: return None
+    return next((r for r in map(find, w.query_tree().children) if r), None)
+w = find(d.screen().root)
+print(w.get_geometry().width)
+if len(sys.argv) > 1: w.configure(width=int(sys.argv[1])); d.sync()
+"""
+    r = sh("python3", "-c", code, *([str(to)] if to else []))
+    if r.returncode:
+        stop(f"the window's width cannot be read or set: {r.stderr[-200:]}")
+    time.sleep(2)
+    return int(r.stdout)
+
+
+wide, was, n = window_width(), width(), len(seen())
+window_width(wide - 300)
+print(f"   the window {wide} -> {window_width()} px wide: the panel is drawn {was} -> {width()}, and layout() says", seen()[n:] or "nothing new")
+check("a narrower window changes nothing in layout()", len(seen()) == n)
+window_width(wide)
+check("and wide again the panel is as it was", width() == was, width())
+
+part("s1.11 An agent sets a width, and back restores the person's, also after a restart")
+person(400)
 r = size(520, t=here)
-check("a number", r.get("width") == 520 and width() == 520, width())
-check("the person's width is on disk", file()["owed"]["size-a"]["panel"]["own"] == 400)
+check("the agent's width is drawn", r.get("width") == 520 and width() == 520, width())
+check("the person's is on disk", file()["owed"]["size-a"]["panel"]["own"] == 400)
+r = size("back", t=here)
+check("back: the person's width", r.get("ok") and width() == 400, width())
+person(400)
+size(520, t=here)
+restart()
+check("after a restart the agent's width is still there", width() == 520, width())
+check("back after a restart: the person's width", size("back", t=here).get("ok") and width() == 400, width())
+time.sleep(5)
+restart()
+check("and it stays, also after one more", width() == 400, width())
+
+part("s1.12 An agent whose chat is not open is refused")
+r = size(520, t=other)
+check("refused, with the reason, and nothing moves", "chat open" in r.get("no", "") and width() == 400, (r, width()))
+
+part("s1.13 A width the person dragged stays when an agent runs an old back")
+person(400)
+size(520, t=here)
+drag(-60)
+w = width()
+check("the drag is the person's", abs(w - 580) <= 6, w)
+r = size("back", t=here)
+check("back leaves it", r.get("ok") and width() == w, (r, width()))
+r = size("back", t=other)
+time.sleep(5)
+check("also from another chat, and later", width() == w, (r, width()))
+restart()
+size("back", t=here)
+check("also after a restart", width() == w, width())
+
+part("The edges")
+check("--asked, because of that drag", size(500, "--asked", t=here).get("width") == 500)
+person(400)
+r = size(t=here)
+check("size prints the width", r.get("width") == 400 and r.get("saved") == 400, r)
 check("phone", size("phone", t=here).get("width") == 390 and width() == 390)
 r = size("half", t=here)
 check("half of what they share", abs(r.get("width", 0) - room / 2) <= 0.5 and abs(width() - room / 2) <= 1, (r, room))
 r = size(5000, t=here)
 check("the chat keeps 360", r.get("width") == room - 360 and "note" in r and width() == room - 360, (r, room))
-check("a chat that is not open is refused", "chat open" in size(520, t=other).get("no", "") and width() == room - 360)
 check("no tab of its own is refused", "no tab" in size(520, t="t999").get("no", ""))
 r = size("back", t=other)
 check("back, from another chat", r.get("ok") and width() == 400, width())
@@ -184,34 +370,26 @@ check("back, from another chat", r.get("ok") and width() == 400, width())
 size(520, t=here)
 drag(-60)
 w = width()
-check("a real drag moves the edge", w is not None and abs(w - 580) <= 6, w)
 r = size(500, t=here)
-check("after a drag the agent is refused, and told to ask", "Ask the person" in r.get("no", "") and width() == w)
-sh("/opt/box/app.sh", "restart")
-time.sleep(3)
-do("layout.show", id="panel")
-time.sleep(1)
+check("after a drag the agent is refused, and told to ask", "Ask the person" in r.get("no", "") and width() == w, r)
+restart()
 check("the width holds after a restart", width() == w, width())
 check("so does the refusal", "Ask the person" in size(500, t=here).get("no", ""))
 check("--asked", size(500, "--asked", t=here).get("width") == 500)
-sh("/opt/box/app.sh", "restart")
-time.sleep(3)
-do("layout.show", id="panel")
+restart()
 check("back after a restart: the dragged width", size("back", t=here).get("ok") and width() == w, width())
 
 result = {}
 drag(80, middle=lambda: result.update(size(420, "--asked", t=here)))
 w2 = width()
-check("a request in the middle of a drag: the drag stays", "dragged" in result.get("no", "") and w2 is not None and abs(w2 - (w - 80)) <= 6, (w2, w - 80))
+check("a request in the middle of a drag: the drag stays", "dragged" in result.get("no", ""), result)
 
 size(450, "--asked", t=here)
-do("layout.select", stack="panel-body", child="atelier")
-time.sleep(1.5)
+show_panel("atelier")
 r = size(560, "--asked", t=here)
 check("with Atelier shown the panel gets what was asked", r.get("width") == 560 and width() == 560, width())
 size("back", t=here)
-do("layout.select", stack="panel-body", child="prs")
-time.sleep(1.5)
+show_panel()
 check("back with Atelier shown, then another panel: the person's", width() == w2, width())
 
 size(450, "--asked", t=here)
@@ -226,13 +404,13 @@ check("half counts the gap that a layout option sets", abs(r.get("width", 0) - (
 size("back", t=here)
 layout("size-pin")
 r = size(500, "--asked", t=here)
-check("a width that a layout option sets is refused before Herdr shows an error", "option" in r.get("no", "") and not json.loads(sh("herdr-app", "status").stdout)["overlays"], r)
+check("a width that a layout option sets is refused before Herdr shows an error", "option" in r.get("no", "") and not status()["overlays"], r)
 layout("size-a")
 for _ in range(2):
     do("app.zoom_in")
 time.sleep(1)
 r = size(420, "--asked", t=here)
-z = json.loads(sh("herdr-app", "status").stdout)["zoom"]
+z = status()["zoom"]
 check("zoomed in: points, not pixels", r.get("width") == 420 and abs(width() - 420 * z) <= 2, (width(), z))
 do("app.zoom_reset")
 size("back", t=here)
@@ -245,6 +423,6 @@ check("hidden: refused", "hidden" in size(500, "--asked", t=here).get("no", ""))
 before = os.stat(f"{HOME}/data/panel/width.json").st_mtime_ns
 time.sleep(6)
 check("at rest nothing is written", os.stat(f"{HOME}/data/panel/width.json").st_mtime_ns == before)
-check("no errors in the app", not json.loads(sh("herdr-app", "status").stdout)["errors"])
+check("no errors in the app", not status()["errors"])
 print("FAILED" if bad else "all ok", bad or "")
 sys.exit(1 if bad else 0)
