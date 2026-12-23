@@ -583,6 +583,18 @@ test("Tab reaches every button of both pills in a Mac web view", { skip: process
   assert.ok(!focus.some((f) => / (page|tool)/.test(f)), "and it skips a button that does not say so");
 });
 
+test("when the line to Chrome closes, what is open and what comes after fails at once and says so", { skip: noChrome, timeout: 30000 }, async (t) => {
+  const made = [], Real = globalThis.WebSocket;
+  globalThis.WebSocket = class extends Real { constructor(...a) { super(...a); made.push(this); } };
+  t.after(() => { globalThis.WebSocket = Real; });
+  const s = await serve(t, { boards: { "Start.dc.html": { x: 0, y: 0 } } }), b = await browser(t), v = await b.open(s);
+  const said = (p) => p.then(() => "an answer", (e) => e.message), late = new Promise((r) => setTimeout(r, 3000, "nothing in 3 s"));
+  const open = said(v.ev("new Promise(() => {})")), wait = said(until(() => v.ev("false"), "something", 20000));
+  await v.ev("1"); made.at(-1).close();
+  for (const [what, p] of [["open", open], ["a wait", wait], ["later", open.then(() => said(v.ev("1")))], ["a wait that starts later", open.then(() => said(until(() => v.ev("1"), "something", 20000)))]])
+    assert.match(await Promise.race([p, late]), /^the line to Chrome closed \(code \d+; Chrome runs\): /, what);
+});
+
 test("a run that is killed leaves no Chrome and no folder", { skip: noChrome || process.platform === "win32", timeout: 60000 }, async (t) => {
   const run = spawn(process.execPath, ["--input-type=module", "-e", `
     const { browser, serve } = await import(${JSON.stringify(new URL("./newpill/shell.mjs", import.meta.url).href)});
