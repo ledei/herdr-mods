@@ -61,8 +61,8 @@ def px(v):
 
 
 print(sh("herdr-app", "--version").stdout.strip())
-with open(f"{HOME}/mods/panel-header/main.js") as f:
-    DRAG_MS = int(re.search(r"^const DRAG_MS = (\d+);", f.read(), re.M)[1])  # the limit is the code's own
+with open(f"{HOME}/mods/panel-header/width.js") as f:
+    DRAG_MS = int(re.search(r"^export const DRAG_MS = (\d+);", f.read(), re.M)[1])  # the limit is the code's own
 with open(f"{HOME}/layouts/herdr-mods-main.json") as f:
     tree = json.load(f)
 row, side = parent(tree, "panel"), next((c for c in tree["children"] if c.get("type") == "column"), None)

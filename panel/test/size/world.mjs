@@ -30,7 +30,7 @@ export class World {
   constructor({ layouts = { a: tree() }, shown = "a", copies = 1, late = 60, paint = 0, width = 1600, zoom = 1, owners = emptyOwners() } = {}) {
     Date.now = () => clock;
     clock = Math.max(clock, 1.7e12) + 1e6;
-    Object.assign(this, { layouts, shown, copies, late, paint, paints: [], screen: null, width, queue: [], headers: [], fail: null, hold: null, pinned: null, saved: [] });
+    Object.assign(this, { layouts, shown, copies, late, paint, paints: [], screen: null, none: {}, width, queue: [], headers: [], fail: null, hold: null, pinned: null, saved: [] });
     const live = (address, chat) => ({ address, state: "live", labels: chat ? { "herdr-chat.chat": chat } : {}, program: { agent: true } });
     Object.assign(host, {
       home: "/h", hc: [], runs: [], options: {}, zoom, shared: { layout: shown }, stored: { owners: JSON.stringify(owners) },
@@ -79,11 +79,14 @@ export class World {
 
   land(upTo = clock) {
     while (this.queue[0]?.at <= upTo) {
-      const { name, args } = this.queue.shift(), node = find(this.tree, args.id ?? args.stack);
+      const { name, args } = this.queue.shift();
+      if (name === "layout.switch") { this.show(args.name); continue; } // in its turn, as in Herdr: what comes after it lands in the new layout
+      const node = find(this.tree, args.id ?? args.stack);
       if (!node || (name === "layout.resize" && this.pinned === args.id)) continue;
       if (name === "layout.resize") node.size = args.px !== undefined ? { px: args.px } : { weight: args.weight };
       else if (name === "layout.select") node.active = args.child;
       else if (name === "layout.show" || name === "layout.hide") node.hidden = name === "layout.hide";
+      for (const id of ["main", "panel"]) if (this.px(id) === null) this.none[`${this.shown} ${id}`] = true; // no width of its own for a moment
     }
   }
   async tick(ms = 50) {
@@ -103,6 +106,8 @@ export class World {
   drag(px, id = this.px("main") === null ? "panel" : "main") { this.screen = null; find(this.tree, id).size = { px }; }
   /** The installed tab bar: the panel and its widths in one batch, from the shared record. */
   pick(child) { for (const [name, args] of withSizes(this.tree, child ? [select(child), SHOW] : [HIDE], this.record()).cmds) host.onRun(name, args); }
+  /** The person picks another layout: a command like any other. */
+  switchTo(name) { host.onRun("layout.switch", { name }); }
   type() { host.shared["panel.typing"] = clock; }
   /** Herdr quits and starts again. lost: what the shared store had not written yet goes back to `lost`. */
   restart(lost) { this.queue = []; if (lost) host.shared = { ...copy(lost), layout: this.shown }; host.layout = this.tree; this.start(); }
