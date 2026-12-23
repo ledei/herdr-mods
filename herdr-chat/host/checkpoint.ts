@@ -136,8 +136,12 @@ function escapeAttr(text: string): string {
     .trim();
 }
 
+/** One of our tags in a text is only text, also one that is not closed or has spaces in it. */
 function safeXmlBody(text: string): string {
-  return text.replace(/<(\/?)(herdr-swarm-state|swarm-state|swarm|conversation-checkpoint|summary|git-status|transcript-path|recent-turns)(\b[^>]*)>/gi, "&lt;$1$2$3&gt;");
+  return text.replace(
+    /<[\s\p{Cf}]{0,20}\/?[\s\p{Cf}]{0,20}(?:herdr-swarm-state|swarm-state|swarm|conversation-checkpoint|summary|git-status|transcript-path|recent-turns)\b(?:[^<>]{0,300}>)?/giu,
+    (tag) => tag.replaceAll("<", "&lt;").replaceAll(">", "&gt;"),
+  );
 }
 
 function readSwarmRoster(realDir: string): { title: string; roster: SwarmMemberSummary[]; activeCount: number } {

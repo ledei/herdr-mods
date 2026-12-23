@@ -26,6 +26,7 @@ import {
   generateSwarmId,
   listSwarms,
   lookAt,
+  oneModel,
   parseAgyModels,
   parseMemoryPressure,
   parseMentions,
@@ -1252,7 +1253,7 @@ export function createServer({
     // Once the plan is approved it says what each agent starts with.
     const start = !beforeApproval(plan) && plan.agents ? startAs(plan, name, args, quotaStop(plan)) : null;
     if (start) args = { ...args, provider: start.provider, model: start.model, effort: start.effort };
-    const model = args.model && args.model !== 'default' ? args.model : null;
+    const model = oneModel(args.model && args.model !== 'default' ? args.model : null);
     const effort = args.effort && !['default', 'none'].includes(args.effort) ? args.effort : null;
     const fallbackProviders = validateProviderList(args.fallback_providers, 'fallback_providers');
     let provider = String(args.provider ?? 'auto').trim() || 'auto';
@@ -2772,6 +2773,7 @@ export function createServer({
     if (onlyProvider && !VALID_PROVIDERS.has(onlyProvider)) {
       throw new Error(`Unsupported only_provider "${onlyProvider}": expected claude, agy, or codex`);
     }
+    oneModel(args.model);
 
     const plan = readPlan(appHome, swarmId);
     const membersData = readMembers(appHome, swarmId);

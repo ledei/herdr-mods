@@ -611,10 +611,11 @@ export function readAgySwarmState(transcriptPath, { maxBoardMessages = 10 } = {}
   };
 }
 
+// Text that goes into a message to an agent: one of our tags in it is only text, also one that is not closed or has spaces in it.
 function neutralizeSwarmTags(text) {
   return String(text ?? "").replace(
-    /<(\/?)(swarm-state|swarm|conversation-checkpoint|cowork-brief|summary|recent-turns|git|sub-agents|full-transcript|goal|ownership|reply-channel)(\b[^>]*)>/gi,
-    "&lt;$1$2$3&gt;",
+    /<[\s\p{Cf}]{0,20}\/?[\s\p{Cf}]{0,20}(?:swarm-state|swarm|conversation-checkpoint|cowork-brief|summary|recent-turns|git|sub-agents|full-transcript|goal|ownership|reply-channel)\b(?:[^<>]{0,300}>)?/giu,
+    (tag) => tag.replaceAll("<", "&lt;").replaceAll(">", "&gt;"),
   );
 }
 
@@ -755,16 +756,16 @@ function escapeAttr(val) {
 
 function formatTurns(turns, maxTurnChars = MAX_TURN_CHARS) {
   return turns
-    .map((t) => `[${t.role}] ${truncateText(t.text, maxTurnChars)}`)
+    .map((t) => `[${t.role}] ${neutralizeSwarmTags(truncateText(t.text, maxTurnChars))}`)
     .join("\n\n");
 }
 
 export function formatCheckpoint(session, git, subAgents) {
-  const summary = session.compactSummary ? truncateText(session.compactSummary, MAX_SUMMARY_CHARS_CHECKPOINT) : "";
+  const summary = neutralizeSwarmTags(truncateText(session.compactSummary, MAX_SUMMARY_CHARS_CHECKPOINT));
   const turnsText = formatTurns(session.recentTurns);
-  const subAgentLines = subAgents
+  const subAgentLines = neutralizeSwarmTags(subAgents
     .map((t) => `${t.address} name=${t.name || "-"} agent=${t.agent || "-"} status=${t.status || t.state} parent=${t.parent || "-"} cwd=${t.cwd || "-"}`)
-    .join("\n");
+    .join("\n"));
 
   const parts = [
     `<conversation-checkpoint id="${escapeAttr(session.id)}" provider="${escapeAttr(session.provider)}" cwd="${escapeAttr(session.cwd || git.root || "")}">`,
@@ -773,7 +774,7 @@ export function formatCheckpoint(session, git, subAgents) {
     parts.push(`<summary>\n${summary}\n</summary>`);
   }
   parts.push(`<recent-turns count="${session.recentTurns.length}">\n${turnsText}\n</recent-turns>`);
-  parts.push(`<git branch="${escapeAttr(git.branch || session.branch)}" root="${escapeAttr(git.root)}">\n${git.status || "(clean)"}\n</git>`);
+  parts.push(`<git branch="${escapeAttr(git.branch || session.branch)}" root="${escapeAttr(git.root)}">\n${neutralizeSwarmTags(git.status) || "(clean)"}\n</git>`);
   if (subAgentLines) {
     parts.push(`<sub-agents count="${subAgents.length}">\n${subAgentLines}\n</sub-agents>`);
   } else {
@@ -782,7 +783,7 @@ export function formatCheckpoint(session, git, subAgents) {
   if (session.swarm) {
     parts.push(formatSwarmXml(session.swarm));
   }
-  parts.push(`<full-transcript>${session.transcriptPath}</full-transcript>`);
+  parts.push(`<full-transcript>${neutralizeSwarmTags(session.transcriptPath)}</full-transcript>`);
   parts.push(`</conversation-checkpoint>`);
   return parts.join("\n");
 }
@@ -834,18 +835,18 @@ function ownershipContract(mode, { cwd, gitRoot, worktreePath, branch, allowFile
 export function buildCoworkBrief({ session, git, mode = "reviewer", goal = "", parentId, worktree, allowFiles = [], maxBytes = MAX_BRIEF_BYTES }) {
   const effectiveParent = parentId || process.env.HC_TERMINAL_ID || "$PARENT_ID";
   const cwd = session?.cwd || git.root || process.cwd();
-  const ownershipText = ownershipContract(mode, {
+  const ownershipText = neutralizeSwarmTags(ownershipContract(mode, {
     cwd,
     gitRoot: git.root,
     worktreePath: worktree?.worktreePath || "",
     branch: worktree?.branch || "",
     allowFiles,
-  });
+  }));
 
   const allTurns = (session?.recentTurns || []).slice(-DEFAULT_BRIEF_TURNS);
-  let summary = session?.compactSummary ? truncateText(session.compactSummary, MAX_SUMMARY_CHARS_BRIEF) : "";
-  let goalText = truncateText(redactSecrets(goal || "Assist Lead according to the ownership contract."), 4000);
-  let gitStatus = truncateText(git.status || "(clean)", 3000);
+  let summary = neutralizeSwarmTags(truncateText(session?.compactSummary, MAX_SUMMARY_CHARS_BRIEF));
+  let goalText = neutralizeSwarmTags(truncateText(redactSecrets(goal || "Assist Lead according to the ownership contract."), 4000));
+  let gitStatus = neutralizeSwarmTags(truncateText(git.status || "(clean)", 3000));
   let turnSlice = [...allTurns];
   const swarm = session?.swarm || null;
   let swarmBoardSlice = [...(swarm?.boardRecent || [])];
@@ -876,8 +877,8 @@ export function buildCoworkBrief({ session, git, mode = "reviewer", goal = "", p
         }),
       );
     }
-    if (session?.transcriptPath) blocks.push(`<full-transcript>${session.transcriptPath}</full-transcript>`);
-    blocks.push(`<reply-channel>hc send ${effectiveParent} "&lt;result or blocker&gt;"</reply-channel>`);
+    if (session?.transcriptPath) blocks.push(`<full-transcript>${neutralizeSwarmTags(session.transcriptPath)}</full-transcript>`);
+    blocks.push(`<reply-channel>hc send ${neutralizeSwarmTags(effectiveParent)} "&lt;result or blocker&gt;"</reply-channel>`);
     blocks.push(`</cowork-brief>`);
     return blocks.join("\n");
   };

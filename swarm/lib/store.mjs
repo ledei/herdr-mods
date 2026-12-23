@@ -724,10 +724,9 @@ export function buildWorkerBrief({
           ? `split: edit ONLY files matching this allowlist (${(allow || []).join(', ') || 'as specified in brief'}) under ${cwd}. Never touch files outside your ownership.`
           : `inherit: work inside ${cwd} and touch only files explicitly owned by ${name} in your assignment.`;
 
-  return [
-    `<swarm id="${swarmId}" member="${name}" role="${noTags(role)}" workspace="${workspace}" coordinator="${coordinatorTerminal || 'none'}">`,
+  return envelope({ id: swarmId, member: name, role, workspace, coordinator: coordinatorTerminal || 'none' }, [
     `Assignment for @${name}:`,
-    noTags(brief),
+    brief,
     '',
     'Rules:',
     `1. Ownership: ${ownershipRule}`,
@@ -743,16 +742,24 @@ export function buildWorkerBrief({
     '   - @mentions wake targets automatically via hc send (0 tokens while idle); do not sleep/poll in a loop.',
     '4. Never stop or restart shared servers, databases, or simulators you did not start.',
     '5. Side panel: to act on the page the person is looking at, run `herdr-panel take browser|simulator --why "<what you check>"` first (a banner names you; they can take it back); otherwise use your own tab (`herdr-panel open browser --new`). Reviewers and verifiers never use Atelier: read the approved designs in the Plan tab.',
-    ...designsBriefLines(designs, questDir).map(noTags),
-    '</swarm>',
-  ].join('\n');
+    ...designsBriefLines(designs, questDir),
+  ].join('\n'));
 }
 
+const plain = (text) => String(text ?? '').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 /** Text for a message to an agent: a swarm tag in it is only text, so nobody writes in another one's name. The board keeps it as it was written. */
-export const noTags = (text) => String(text ?? '').replace(/<[\s\p{Cf}]{0,20}\/?[\s\p{Cf}]{0,20}swarm\b(?:[^<>]{0,300}>)?/giu, (tag) => tag.replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;'));
+const noTags = (text) => String(text ?? '').replace(/<[\s\p{Cf}]{0,20}\/?[\s\p{Cf}]{0,20}swarm\b(?:[^<>]{0,300}>)?/giu, plain);
+/** The one place where a message to an agent is put together, so nothing in it needs care before: `attributes` without a value are left out. */
+const envelope = (attributes, text) => `<swarm ${Object.entries(attributes).filter(([, value]) => value).map(([key, value]) => `${key}="${plain(value).replace(/\s+/g, ' ')}"`).join(' ')}>\n${noTags(text)}\n</swarm>`;
 
 /** What an agent is sent: `text` in an envelope that says which quest, post and sender it is from. */
-export const swarmEnvelope = ({ id, seq, from, kind }, text) => `<swarm id="${id}" seq="#${seq}" from="@${from}"${kind ? ` kind="${kind}"` : ''}>\n${noTags(text)}\n</swarm>`;
+export const swarmEnvelope = ({ id, seq, from, kind }, text) => envelope({ id, seq: `#${seq}`, from: `@${from}`, kind }, text);
+
+/** The name of a model, or an error: it is typed to an agent as "/model <name>", so a line break in it would be a message of its own. */
+export function oneModel(model) {
+  if (/[\p{Cc}\u2028\u2029<>]/u.test(String(model ?? ''))) throw new Error('model has to be the name of a model, on one line and without < or >');
+  return model;
+}
 
 /** True for a post that asks something of its readers: a message, brief or blocked post with a question or request. */
 export function postNeedsAction(p) {
