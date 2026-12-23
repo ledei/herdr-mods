@@ -72,6 +72,7 @@ export async function load(settings, tmp) {
   }).catch((e) => { throw new Error(`the story can't be built: ${e.message.replace(/^(\[[^\]]+\] )+/, '')}`); });
   for (const f of [built].flat()[0].output) {
     const to = path.join(out, f.fileName);
+    if (!inside(out, to)) throw new Error(`the app's bundler made a file whose name, ${f.fileName}, leads out of its folder`);
     fs.mkdirSync(path.dirname(to), { recursive: true });
     fs.writeFileSync(to, f.code ?? f.source);
   }

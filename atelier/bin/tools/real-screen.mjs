@@ -69,7 +69,7 @@ await wait();
 if (failed !== known) await wait(); // an error in the clean-up may come before its signal too
 const named = [];
 try {
-  removeTmp(); // the bundler may have written on
+  removeTmp(); // run() may have gone on for a moment
   if (!stopped && !failed) for (const [mine, to] of own) { fs.renameSync(mine, to); named.push(to); }
 } catch (e) { fail(e); }
 if (stopped || failed) for (const f of [...own.map(([mine]) => mine), ...named]) try { fs.rmSync(f, { force: true }); } catch (e) { fail(e); }
