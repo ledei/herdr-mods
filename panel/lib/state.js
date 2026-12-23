@@ -502,13 +502,20 @@ export function tabFor(rawMem, kind, space, session = null) {
   return (e.last?.[kind] && e.open.includes(e.last[kind]) ? e.last[kind] : null) ?? e.open.find((x) => panelOf(x) === kind) ?? kind;
 }
 
+/** This chat's own agent tab while `agents` is still the last chat's list (it follows a switch a moment later): true when
+ *  the tab is open at all. Without this the person's tab was picked for a moment, and its page flashed. */
+export const lateAgentTab = (e, session, own = []) => {
+  const a = session ? e?.sessions?.[session]?.active : null;
+  return isAgentTab(a) && own.includes(a);
+};
+
 /** Computes the shared "panel.active" payload for the active space (and session, if given), read by browser & atelier mods. */
-export function activePayload(rawMem, space, agents = [], session = null) {
+export function activePayload(rawMem, space, agents = [], session = null, own = []) {
   const mem = migrateMem(rawMem);
   const e = entry(mem, space);
   const curActive = (session && e.sessions?.[session]?.active) || e.active;
   let browser = null;
-  if (isAgentTab(curActive) && agents.some((a) => a.tabId === curActive)) {
+  if (isAgentTab(curActive) && (agents.some((a) => a.tabId === curActive) || lateAgentTab(e, session, own))) {
     const parsed = parseAgentTab(curActive);
     if (parsed) browser = { tab: curActive, group: parsed.group, webId: parsed.webId, openUrl: mem.openUrl ?? null };
   }
