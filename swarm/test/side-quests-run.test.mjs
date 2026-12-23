@@ -208,6 +208,8 @@ test('a damaged file of one quest stops nothing in the others; that quest is nam
       if (file === 'plan.json') assert.match((await s.cli(['pause', s.id], { HC_TERMINAL_ID: 't51' })).error, /belongs to @sneak of quest "old-quest-0000"/);
       const panel = await s.srv.runStudioSnapshot({ terminal: 't1' });
       assert.deepEqual([panel.selected?.swarmId, panel.swarms.find((x) => x.swarmId === 'old-quest-0000')?.damaged !== undefined], [s.id, true], 'the panel of a chat still finds its own quest');
+      const none = await s.srv.runStudioSnapshot({ terminal: 't99' }); // a chat without a quest: every quest is looked at
+      assert.deepEqual([none.selected, none.swarms.filter((x) => x.source === 'herdr-swarm').length], [null, 2]);
       s.srv.touchWatchdog('old-quest-0000');
       s.srv.touchWatchdog(s.id);
       await s.srv.runWatchdogTick();

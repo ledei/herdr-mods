@@ -295,21 +295,23 @@ test('rest without a word: nobody is woken during a pause, and with its coordina
 test('a quest without side quests: the coordinator hears once that an agent rests without a result, and nothing about one that said something or is paused', async () => {
   let at = Date.now();
   const s = await setup({}, { now: () => at }).approve();
-  for (const name of ['build', 'build-2', 'build-3']) await s.add(name, { workspace: 'split', step: '1' });
+  for (const name of ['build', 'build-2', 'build-3', 'build-4']) await s.add(name, { workspace: 'split', step: '1' });
   await s.post('build-2', 'I need a decision', { kind: 'blocked' });
   await s.post('build-3', 'finished', { kind: 'done' });
   const words = (name) => s.posts().filter((p) => p.from === 'watchdog' && p.text.includes(`@${name} rests without having posted a result`)).length;
   const hours = async (n) => { for (let i = 0; i < n * 6; i++) { at += 10 * 60_000; s.srv.touchWatchdog(s.id); await s.srv.runWatchdogTick(); } };
-  s.status('build', 'working');
+  for (const name of ['build', 'build-4']) s.status(name, 'working');
   await hours(1);
   assert.equal(words('build'), 0, 'it works');
-  for (const name of ['build', 'build-2', 'build-3']) s.status(name, 'idle');
+  for (const name of ['build', 'build-2', 'build-3', 'build-4']) s.status(name, 'idle');
   await s.srv.pause(s.id, { terminal: 't77' });
   await hours(1);
   assert.equal(words('build'), 0, 'the person paused it');
   await s.srv.pause(s.id, { terminal: 't77', resume: true });
+  await s.post('build-4', 'Shall I use the old names?', { kind: 'message' });
+  s.status('build-4', 'idle');
   await hours(8);
-  assert.deepEqual(['build', 'build-2', 'build-3'].map(words), [1, 0, 0]);
+  assert.deepEqual(['build', 'build-2', 'build-3', 'build-4'].map(words), [1, 0, 0, 0]);
   assert.equal(s.posts().filter((p) => /waits for an answer/.test(p.text)).length, 0, 'what an ordinary quest hears about questions stays as it was');
   assert.ok(s.sent('coordinator').includes('@build rests without'), 'it wakes the coordinator');
 });
