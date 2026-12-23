@@ -117,6 +117,12 @@ export class PinCard {
     if (!this.down) this.marking(on, on ? false : this.cardOut, cx); // a drag keeps what it started with
   }
 
+  // The press is the open card's, and the lines under it (codeview.js) leave it alone. The card hears a
+  // press first; one that misses it is heard by its on_mouse_down_out before anything else.
+  get takesPress() {
+    return this.open && this.pressed;
+  }
+
   markIn(side, cx, e) {
     this.pressed = side === "card";
     this.down = side;

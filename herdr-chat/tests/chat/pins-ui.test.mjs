@@ -47,9 +47,9 @@ class FakeTA {
 }
 
 const STUBS = {
-  "gpui-kit": "export const div = () => globalThis.__el(); export const svg = () => globalThis.__el(); export const image = () => globalThis.__el();",
+  "gpui-kit": "export const div = () => globalThis.__el(); export const svg = () => globalThis.__el(); export const image = () => globalThis.__el(); export class View {}",
   "gpui-base": "export const v_flex = () => globalThis.__el(); export const h_flex = () => globalThis.__el(); export const TextareaState = globalThis.__TA; export const Scrollbar = { vertical: () => globalThis.__el() }; export const Textarea = { new: () => globalThis.__el() }; export const TextView = { markdown: (id, text) => globalThis.__el().id(id).child(text) };",
-  herdr: "export const appHome = () => '/tmp'; export const settings = () => ({});",
+  herdr: "export const appHome = () => '/tmp'; export const settings = () => ({}); export const theme = () => globalThis.__theme;",
 };
 globalThis.__el = el;
 globalThis.__TA = FakeTA;
@@ -59,8 +59,10 @@ registerHooks({
 });
 const { PinCard } = await import("../../herdr-app/mods/chat/pins.js");
 const { holdChatText, prose } = await import("../../herdr-app/mods/chat/rich.js");
+const { CodeView, OutputView, owners } = await import("../../herdr-app/mods/chat/codeview.js");
 
 const T = { background: "#111", foreground: "#eee", muted: "#888", dim: "#666", border: "#333", input: "#444", accent: "#48f", hover: "#222", raised: "#222", surface: "#181818", solid: "#eee", solid_foreground: "#111", blocked: "#fa0", done: "#3b7" };
+globalThis.__theme = T;
 const cx = () => ({ notify() {}, spawn(fn) { return Promise.resolve().then(() => fn(this)); }, sleep: () => new Promise((r) => setTimeout(r, 1)) });
 const settle = () => new Promise((r) => setTimeout(r, 30));
 
@@ -337,4 +339,38 @@ test("pins ui: a newer app gets the card's press and not its release; the tab ke
   assert.equal(handle(CARD, "on_mouse_up"), 0, "a drag from the chat ends as it would anywhere");
   assert.equal(handle(TAB, "on_mouse_down"), 1, "the tab has no text to mark, and it moves as it opens");
   assert.equal(handle(CARD, "on_scroll_wheel"), 1);
+});
+
+// A chat's code card and tool output (codeview.js) lying under `card`. `drag` is a press in their lines
+// and a move on: the kit hands both to the lines too when the card does not stop the press.
+function linesUnder(card) {
+  owners.set("c1", { pinCard: card, codeSel: new Map() });
+  return [[CodeView, { code: "alpha\nbeta", lang: "text" }], [OutputView, { lines: [[{ text: "alpha" }], [{ text: "beta" }]] }]].map(([View, props]) => {
+    const view = new View();
+    const c = { ...cx(), focus_handle: () => ({ focus() {} }) };
+    view.init({ owner: "c1", key: "k", ...props }, c);
+    const on = (name, e) => all(view.render(c).__node).find((n) => n.on.on_mouse_down && n.on.on_mouse_move).on[name](e, c);
+    const drag = () => {
+      on("on_mouse_down", { local_position: { x: 0, y: 0 }, click_count: 1 });
+      on("on_mouse_move", { local_position: { x: 500, y: 500 } });
+      on("on_mouse_up", {});
+    };
+    return { drag, marked: () => view.select.selected(["alpha", "beta"]) };
+  });
+}
+
+test("pins ui: a press the card has taken marks nothing in the code or output under it", () => {
+  const { card, down, downOutside } = marking({ spanning: false });
+  const under = linesUnder(card);
+  const dragBoth = () => under.map((u) => (u.drag(), u.marked()));
+  const BOTH = ["alpha\nbeta", "alpha\nbeta"];
+  downOutside(at(400, 300));
+  assert.deepEqual(dragBoth(), BOTH, "off the card they mark as ever");
+  down(at(975, 347));
+  assert.deepEqual(dragBoth(), [null, null], "what was marked there is gone too: the press was elsewhere");
+  downOutside(at(400, 300));
+  assert.deepEqual(dragBoth(), BOTH, "the next press off the card marks again");
+  down(at(975, 347));
+  card.close(cx());
+  assert.deepEqual(dragBoth(), BOTH, "a closed card takes no press");
 });
