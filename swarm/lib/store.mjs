@@ -123,6 +123,8 @@ export function swarmPaths(appHome, swarmId) {
     board: path.join(dir, 'board.jsonl'),
     run: path.join(dir, 'run.json'),
     sideQuests: path.join(dir, 'side-quests.json'),
+    versions: path.join(dir, 'versions.json'),
+    versionsDir: path.join(dir, 'versions'), // the text of each: v<n>.md
     logsDir: path.join(dir, 'logs'),
     worktreesDir: path.join(dir, 'worktrees'),
   };
@@ -346,6 +348,18 @@ export const writeLists = (appHome, swarmId, lists) => withSwarmLock(appHome, sw
   writeJson(swarmPaths(appHome, swarmId).sideQuests, lists);
 });
 
+// ---- versions.json: the texts of the plan the team was sent (plan-versions.mjs) ----
+// Not in plan.json, because a session started before Herdr was updated saves that without fields it does not know.
+// { list: the versions, noes: [{ post, why }], excused: [{ n, name, briefSeq, reason }] }.
+export const readVersions = (appHome, swarmId) => ({ list: [], noes: [], excused: [], ...readWhole(swarmPaths(appHome, swarmId).versions, 'The saved versions of the plan') });
+/** The way to change versions.json: like updatePlan. */
+export const updateVersions = (appHome, swarmId, change) => withSwarmLock(appHome, swarmId, () => {
+  mustExist(appHome, swarmId);
+  const versions = readVersions(appHome, swarmId);
+  if (change(versions) !== false) writeJson(swarmPaths(appHome, swarmId).versions, versions);
+  return versions;
+});
+
 export function readPosts(appHome, swarmId, { since = 0, seqs = null, limit = null } = {}) {
   const file = swarmPaths(appHome, swarmId).board;
   let raw;
@@ -400,6 +414,7 @@ export function appendPost(appHome, swarmId, entryInput) {
       ...(entryInput.as_person ? { as_person: true } : {}),
       ...(entryInput.decision ? { decision: entryInput.decision } : {}),
       ...(entryInput.verdict ? { verdict: entryInput.verdict } : {}),
+      ...(entryInput.version ? { version: entryInput.version } : {}), // an answer about a version of the plan: { n, verdict, brief }
       ...(entryInput.evidence ? { evidence: entryInput.evidence } : {}),
       ...(entryInput.answer ? { answer: true } : {}),
       ...(entryInput.findings ? { findings: entryInput.findings } : {}),
@@ -766,6 +781,7 @@ export function oneModel(model) {
 
 /** True for a post that asks something of its readers: a message, brief or blocked post with a question or request. */
 export function postNeedsAction(p) {
+  if (p.version?.verdict === 'fine') return false; // nobody is woken for it, by the stall alarm neither
   const kind = p.kind || 'message';
   if (kind !== 'message' && kind !== 'brief' && kind !== 'blocked') return false;
   const text = String(p.text ?? '');

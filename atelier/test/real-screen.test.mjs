@@ -1,0 +1,248 @@
+// The real-screen command, whole, against a made-up app in a temporary folder: its "vite" is a stand-in that copies a
+// hand-written page, so this covers the settings, the refusals, the request rules, the picture and the cleanup, and not
+// the app's own bundler. What reached the network is counted by a listener outside Chrome, not by the command.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import dgram from "node:dgram";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync, spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const CHROME = process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const skip = !fs.existsSync(CHROME);
+const CLI = fileURLToPath(new URL("../bin/tools/real-screen.mjs", import.meta.url));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Copies the story file as the page's script, after asking the command's plugins about each of its imports and reading them.
+const VITE = `import fs, { readFileSync as read } from "node:fs"; import path from "node:path";
+export async function build(config) {
+  const { root, envDir, cacheDir, configFile, envFile, publicDir, build: b } = config;
+  fs.writeFileSync(process.env.STUB_LOG, JSON.stringify({ root, envDir, cacheDir, configFile, envFile, publicDir, outDir: b.outDir, copyPublicDir: b.copyPublicDir, vars: Object.keys(process.env).filter((k) => k.startsWith("VITE_")), envDirHas: fs.readdirSync(envDir) }));
+  const entry = fs.readdirSync(root).filter((f) => f.endsWith(".js")).map((f) => fs.readFileSync(path.join(root, f), "utf8")).join("");
+  const file = JSON.parse(/import \\* as \\w+ from (".*?")/.exec(entry)[1]), code = fs.readFileSync(file, "utf8");
+  const ctx = { error(m) { throw new Error(m); }, resolve: async () => null };
+  for (const [, id] of code.matchAll(/^\\/\\/ import "(.*?)"/gm)) for (const p of config.plugins) { await p.resolveId?.call(ctx, id, file); if (id.startsWith(".")) read(path.resolve(path.dirname(file), id)); }
+  if (code.includes("// signal")) process.kill(process.pid, "SIGINT"); // handled only after the lines below have run
+  if (code.includes("// signal, and the helper dies of it")) throw new Error("The service was stopped");
+  if (code.includes("// signal, and again in the clean-up")) {
+    const rm = fs.rmSync;
+    fs.rmSync = (...a) => { process.kill(process.pid, "SIGINT"); return rm(...a); };
+    await new Promise((r) => setTimeout(r, 20000));
+  }
+  if (code.includes("// touches the app")) fs.writeFileSync(path.join(path.dirname(file), "new.js"), "");
+  fs.mkdirSync(b.outDir, { recursive: true });
+  fs.writeFileSync(path.join(b.outDir, "page.js"), code);
+  fs.writeFileSync(path.join(b.outDir, "index.html"), '<!doctype html><meta name="viewport" content="width=device-width"><body style="margin:0"><div id="root"><div data-story style="display:contents"></div></div><script type="module" src="/page.js"></script>');
+}`;
+const show = (html, more = "") => `const at = document.querySelector("[data-story]"); at.innerHTML = ${html}; ${more}\n__realScreen.ready = true;`;
+const TITLE = "`<h1 style=\"margin:20px;font:700 24px/30px Arial;color:rgb(10,20,30)\">${__realScreen.lang === 'sv' ? 'Hej' : 'Hello'}</h1><p>50<!-- -->%</p><input placeholder=\"Find\" style=\"color:rgb(1,1,1)\"><style>input::placeholder { color: rgb(9, 9, 9) }</style>`";
+const PAGES = {
+  good: show(TITLE + " + '<img src=\"/logo.svg\"><img src=\"/api/icon/1\"><div style=\"opacity:.5\"><b style=\"opacity:.5\">Faint</b></div>'"),
+  same: show("'<p>Same</p>'"),
+  api: show("'<p>Text</p>'", 'fetch("/api/people", { method: "POST" }).catch(() => {});'),
+  favicon: show("'<p>Text</p>'", 'fetch("/favicon.ico");'),
+  dotfile: show("'<p>Text</p>'", 'fetch("/.secret").catch(() => {});'),
+  error: show("'<p>Text</p>'", 'setTimeout(() => { throw new Error("it broke"); });'),
+  caught: show("'<p>Text</p>'", '__realScreen.errors.push("a part of it broke");'),
+  empty: 'document.querySelector("#root").insertAdjacentHTML("beforeend", "<b>The frame</b>");\n__realScreen.ready = true;',
+  blank: show("'<div style=\"height:300px;background:#fff\"></div>'"),
+  slow: show("'<p>Text</p><img src=\"/api/slow\">'"),
+  broken: show("'<p>Text</p><img src=\"/api/not-a-picture\">'"),
+  dialog: show("'<p>Text</p>'", 'alert("sure?");'),
+  popup: show("'<p>Text</p>'", 'open("http://localhost:3002/x");'),
+  link: show("'<p>Text</p><a target=\"_blank\" href=\"http://localhost:3002/link\">Go</a>'", 'document.querySelector("a").click();'),
+  form: show("'<p>Text</p><form target=\"_blank\" method=\"post\" action=\"http://localhost:3002/form\"></form>'", 'document.querySelector("form").submit();'),
+  frame: show("'<p>Text</p><iframe></iframe>'", 'document.querySelector("iframe").contentWindow.open("http://localhost:3002/frame");'),
+  prerender: show("'<p>Text</p>'", 'document.head.append(Object.assign(document.createElement("script"), { type: "speculationrules", textContent: JSON.stringify({ prerender: [{ urls: ["/next"], eagerness: "immediate" }] }) }));'),
+  helper: '// import "storybook/test"\n' + show("'<p>Text</p>'"),
+  ...Object.fromEntries([["env", "../.env"], ["envlink", "../settings.txt"], ["envcase", "../.ENV"]].map(([name, file]) => [name, `// import "${file}"\n` + show("'<p>Text</p>'")])),
+  touches: "// touches the app\n" + show("'<p>Text</p>'"),
+  hangs: "",
+  helperdies: "// signal, and the helper dies of it",
+  twice: "// signal, and again in the clean-up",
+};
+const SETTINGS = `export default { app: APP, defaultLang: "en", standIns: ({ method, url }) =>
+  method === "GET" && url.endsWith("/api/icon/1") ? { type: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><circle cx="12" cy="12" r="9"/></svg>' }
+  : url.endsWith("/api/slow") ? new Promise(() => {})
+  : url.endsWith("/api/not-a-picture") ? { type: "image/png", body: "no" } : null };`;
+
+function world(t) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "real-screen-test-"))), app = path.join(dir, "example-app"), own = path.join(dir, "own"), tmp = path.join(dir, "tmp");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  const put = (f, text) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, text); };
+  fs.mkdirSync(tmp);
+  put(path.join(app, "package.json"), "{}");
+  put(path.join(app, ".env"), "VITE_MARKER=marker-in-env");
+  fs.symlinkSync(".env", path.join(app, "settings.txt"));
+  put(path.join(app, ".gitignore"), "node_modules\n.env\n");
+  put(path.join(app, "public/logo.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="red"/></svg>');
+  put(path.join(app, "public/.secret"), "hidden");
+  put(path.join(app, "node_modules/vite/package.json"), '{"name":"vite","type":"module","exports":"./index.js"}');
+  put(path.join(app, "node_modules/vite/index.js"), VITE);
+  for (const [name, code] of Object.entries(PAGES)) put(path.join(app, `src/${name}.stories.js`), code);
+  const git = (...a) => execFileSync("git", ["-C", app, "-c", "user.name=t", "-c", "user.email=t@example.com", ...a], { encoding: "utf8" }).trim();
+  git("init", "-q"); git("add", "."); git("commit", "-qm", "one");
+  put(path.join(app, "src/untracked/a.js"), ""); put(path.join(app, "src/untracked/b.js"), "");
+  const settings = (text = SETTINGS, name = "settings.mjs") => { put(path.join(own, name), text.replace("APP", JSON.stringify(app))); return path.join(own, name); };
+  const picture = (story, size = "390x844", lang = "en") => path.join(own, "pictures", `src-${story}.stories.js-A-${size}-${lang}.png`);
+  const start = (story, args = [], config = settings()) => {
+    const c = spawn(process.execPath, [CLI, "--config", config, "--story", `src/${story}.stories.js#A`, "--lang", "en", ...args], { cwd: dir, env: { ...process.env, TMPDIR: tmp, STUB_LOG: path.join(dir, "vite.json"), VITE_FROM_SHELL: "x" } });
+    let out = ""; c.stdout.on("data", (d) => { out += d; }); c.stderr.on("data", (d) => { out += d; });
+    return { c, done: new Promise((r) => c.on("close", (code) => r({ code, out }))) };
+  };
+  return { dir, app, own, tmp, git, put, settings, picture, start, run: (...a) => start(...a).done };
+}
+const running = (dir) => { try { return execFileSync("pgrep", ["-f", dir], { encoding: "utf8" }).trim(); } catch { return ""; } };
+function gone(w) { assert.deepEqual(fs.readdirSync(w.tmp), [], "the temporary folder is gone"); assert.equal(running(w.tmp), "", "the browser is gone"); }
+/** An older picture lies there; the run is refused, says why, and leaves neither it nor anything else. */
+async function refused(w, story, why, ...rest) {
+  const png = w.picture(story);
+  w.put(png, "older"); w.put(png.replace(/png$/, "json"), "older");
+  const r = await w.run(story, ...rest);
+  assert.equal(r.code, 1, r.out); assert.match(r.out, /No picture/); assert.match(r.out, why);
+  assert.deepEqual(fs.readdirSync(path.dirname(png)), [], "no picture is left");
+  gone(w);
+  return r.out;
+}
+
+test("a story is put together as Storybook does, and its helpers are refused in plain words", async () => {
+  const { compose } = await import("../bin/tools/real-screen/story.mjs");
+  const el = (type, props) => ({ type, props }), C = () => null;
+  const file = { default: { component: C, args: { a: 1, b: 1 } }, A: { args: { b: 2 } }, B: { render: (args, { name }) => [name, args] }, Old: Object.assign((args) => args, { args: { c: 3 } }) };
+  assert.deepEqual(compose(file, "A", el)(), { type: C, props: { a: 1, b: 2 } });
+  assert.deepEqual(compose(file, "B", el)(), ["B", { a: 1, b: 1 }]);
+  assert.deepEqual(compose(file, "Old", el)(), { a: 1, b: 1, c: 3 });
+  assert.deepEqual(compose({ default: { render: (x) => x, args: { a: 1 } }, A: {} }, "A", el)(), { a: 1 });
+  assert.throws(() => compose(file, "Nope", el), /no story "Nope".*A, B, Old/);
+  assert.throws(() => compose({ default: {}, A: {} }, "A", el), /no component and no render/);
+  assert.throws(() => compose({ A: {} }, "A", el), /default export/);
+  for (const key of ["decorators", "play", "loaders", "beforeEach"]) {
+    const value = key === "play" ? () => {} : [() => {}];
+    assert.throws(() => compose({ default: { component: C, [key]: value }, A: {} }, "A", el), new RegExp(`file uses "${key}"`));
+    assert.throws(() => compose({ default: { component: C }, A: { [key]: value } }, "A", el), new RegExp(`story uses "${key}"`));
+  }
+  assert.doesNotThrow(() => compose({ default: { component: C, decorators: [] }, A: {} }, "A", el));
+});
+
+test("a picture with its measurements, the app's commit and the language", { skip, timeout: 60000 }, async (t) => {
+  const w = world(t), r = await w.run("good", ["--width", "320", "--height", "500", "--lang", "sv"]);
+  assert.equal(r.code, 0, r.out);
+  const png = w.picture("good", "320x500", "sv"), bytes = fs.readFileSync(png), json = JSON.parse(fs.readFileSync(png.replace(/png$/, "json"), "utf8"));
+  assert.deepEqual([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], [640, 1000], "twice the size, for sharp text");
+  const h1 = json.elements.find((e) => e.tag === "h1");
+  assert.deepEqual({ ...h1, fontFamily: undefined }, { tag: "h1", text: "Hej", x: 20, y: 20, width: 280, height: 30, color: "rgb(10, 20, 30)", fontSize: "24px", fontWeight: "700", lineHeight: "30px", fontFamily: undefined });
+  assert.ok(json.elements.some((e) => e.text === "50%"));
+  assert.equal(json.elements.find((e) => e.text === "Find").color, "rgb(9, 9, 9)", "the colour you see is the placeholder's");
+  assert.equal(json.elements.find((e) => e.text === "Faint").opacity, 0.25, "its own times its parent's; the h1 above has none");
+  assert.equal(json.elements.filter((e) => e.tag === "img").length, 2, "a file of the app and a stand-in");
+  assert.equal(json.commit, w.git("rev-parse", "HEAD")); assert.ok(r.out.includes(json.commit.slice(0, 10)));
+  assert.match(r.out, /0 changed and 2 untracked files/);
+  assert.match(r.out, /not the app's whole page/);
+  assert.match(r.out, /1 of 4 texts differs from en/);
+  gone(w);
+  const v = JSON.parse(fs.readFileSync(path.join(w.dir, "vite.json"), "utf8"));
+  for (const k of ["root", "envDir", "cacheDir", "outDir"]) assert.ok(v[k].startsWith(w.tmp + "/"), `${k} is temporary`);
+  assert.deepEqual([v.configFile, v.envFile, v.copyPublicDir, v.vars, v.envDirHas], [false, false, false, [], []]);
+  assert.match((await w.run("same", ["--lang", "sv"])).out, /no text differs from en/i);
+  const icon = await w.run("favicon");
+  assert.equal(icon.code, 0, icon.out); assert.match(icon.out, /favicon/);
+});
+
+test("no picture, and the reason, when something is missing or wrong", { skip, timeout: 120000 }, async (t) => {
+  const all = [
+    ["api", /POST http:\/\/screen\.localhost\/api\/people/],
+    ["dotfile", /GET http:\/\/screen\.localhost\/\.secret/],
+    ["error", /it broke/],
+    ["caught", /a part of it broke/],
+    ["empty", /empty/],
+    ["blank", /one single colour/],
+    ["slow", /still loading/],
+    ["broken", /not-a-picture/],
+    ["dialog", /sure\?/],
+    ["popup", /localhost:3002\/x/],
+    ["link", /opens a window: http:\/\/localhost:3002\/link/],
+    ["form", /opens a window: http:\/\/localhost:3002\/form/],
+    ["frame", /opens a window: http:\/\/localhost:3002\/frame/],
+    ["prerender", /No picture\.\n- the page prepares another page: http:\/\/screen\.localhost\/next\s*$/], // and not that it opens a window
+    ["helper", /storybook\/test/],
+    ["env", /never opened/],
+    ["envlink", /never opened/],
+    ["envcase", /never opened/],
+    ["touches", /changed while/],
+  ];
+  // Two at a time, each in a world of its own.
+  await Promise.all([0, 1].map(async (half) => { const w = world(t); for (const [story, why] of all.filter((_, i) => i % 2 === half)) await refused(w, story, why); }));
+});
+
+test("settings and arguments that are wrong are named before anything starts", async (t) => {
+  const w = world(t), bad = (text) => [[], w.settings(text)];
+  await refused(w, "good", /"standins"/, ...bad('export default { app: APP, defaultLang: "en", standins: 1 };'));
+  await refused(w, "good", /"app"/, ...bad('export default { app: "example-app", defaultLang: "en" };'));
+  await refused(w, "good", /"defaultLang"/, ...bad("export default { app: APP };"));
+  await refused(w, "good", /nope\.jsx/, ...bad('export default { app: APP, defaultLang: "en", wrapper: "./nope.jsx" };'));
+  await refused(w, "good", /mine\.jsx/, ...bad('export default { app: APP, defaultLang: "en", wrappers: { "src/good.stories.js#A": "./mine.jsx" } };'));
+  await refused(w, "missing", /missing\.stories\.js/);
+  assert.match((await w.run("good", ["--width", "wide"])).out, /--width/);
+  assert.match((await w.run("good", ["--lang", "not a language"])).out, /--lang/);
+  const inside = path.join(w.app, "settings.mjs");
+  fs.copyFileSync(w.settings(), inside);
+  assert.match((await w.run("good", [], inside)).out, /outside the app/);
+  assert.ok(!fs.existsSync(path.join(w.app, "pictures")));
+  assert.match((await w.run("good", ["--help"])).out, /settings file is code/);
+  assert.ok(!fs.existsSync(path.join(w.dir, "vite.json")), "nothing was built");
+});
+
+test("nothing the page tries reaches another address on this computer", { skip, timeout: 60000 }, async (t) => {
+  const w = world(t), hits = new Set();
+  let connections = 0; // a web socket's, say, can be opened and refused before it asks for anything
+  const http1 = http.createServer((q, r) => { hits.add(q.url); r.setHeader("content-type", "text/html"); r.end(q.url === "/control" ? `<body><script type="module">${tries}</script>` : ""); });
+  http1.on("connection", () => { connections++; });
+  http1.on("upgrade", (q, s) => { hits.add(q.url); s.destroy(); });
+  await new Promise((r) => http1.listen(0, "127.0.0.1", r));
+  const udp = dgram.createSocket("udp4").on("message", () => hits.add("udp"));
+  await new Promise((r) => udp.bind(0, "127.0.0.1", r));
+  t.after(() => { http1.closeAllConnections(); http1.close(); udp.close(); });
+  const at = `127.0.0.1:${http1.address().port}`;
+  const tries = `const go = (f) => { try { Promise.resolve(f()).catch(() => {}); } catch {} }, u = "http://${at}";
+    go(() => fetch(u + "/fetch")); go(() => { new Image().src = u + "/img"; }); go(() => new WebSocket("ws://${at}/ws")); go(() => new EventSource(u + "/events")); go(() => navigator.sendBeacon(u + "/beacon", "x"));
+    go(() => { const f = document.createElement("iframe"); f.src = u + "/frame"; document.body.append(f); });
+    go(() => new Worker(URL.createObjectURL(new Blob(['fetch("' + u + '/worker")'])))); go(() => navigator.serviceWorker.register("/sw.js")); go(() => open(u + "/popup"));
+    go(async () => { const p = new RTCPeerConnection({ iceServers: [{ urls: "stun:127.0.0.1:${udp.address().port}" }] }); p.createDataChannel("x"); await p.setLocalDescription(await p.createOffer()); });`;
+  // The control: the same page in a Chrome without the rules does reach the listener, in all these ways.
+  const free = spawn(CHROME, ["--headless=new", `--user-data-dir=${w.dir}/free`, "--no-first-run", "--use-mock-keychain", "--remote-debugging-port=0", "--disable-popup-blocking", `http://${at}/control`], { stdio: "ignore" });
+  const ways = ["/fetch", "/img", "/ws", "/events", "/beacon", "/frame", "/worker", "/sw.js", "/popup", "udp"];
+  for (let i = 0; i < 300 && !ways.every((way) => hits.has(way)); i++) await sleep(100);
+  const over = new Promise((r) => free.on("exit", r)); free.kill("SIGKILL"); await over;
+  for (const way of ways) assert.ok(hits.has(way), `the control reaches ${way}: ${[...hits]}`);
+  assert.ok(connections > 0, "the control's connections are counted");
+  hits.clear(); connections = 0;
+  w.put(path.join(w.app, "src/tries.stories.js"), show("'<p>Text</p>'", tries + "\nawait new Promise((r) => setTimeout(r, 1500));"));
+  const out = await refused(w, "tries", new RegExp(`GET http://${at}/fetch`));
+  for (const way of [`ws://${at}/ws`, `POST http://${at}/beacon`, `${at}/popup`, "worker", at + "/'", "WebRTC"]) assert.ok(out.includes(way), `${way} is named: ${out}`);
+  assert.deepEqual([...hits], []);
+  assert.equal(connections, 0, "no connection was even opened");
+});
+
+test("Ctrl-C takes the browser and the temporary folder with it", { skip, timeout: 60000 }, async (t) => {
+  const w = world(t), png = w.picture("hangs");
+  w.put(png, "older");
+  const { c, done } = w.start("hangs");
+  for (let i = 0; i < 600 && c.exitCode === null && !running(w.tmp); i++) await sleep(50);
+  await sleep(700); // it is busy with its profile now
+  assert.ok(running(w.tmp), "the browser runs");
+  c.kill("SIGINT");
+  assert.equal((await done).code, 130);
+  gone(w);
+  assert.ok(!fs.existsSync(png));
+});
+
+// The bundler's stand-in sends these signals itself, at a known place, so no luck with the time is needed.
+for (const [story, when] of [["helperdies", "that also ends the bundler's own helper, whose failure is seen first"], ["twice", "pressed again while the folder is being removed"]]) {
+  test(`Ctrl-C ${when}: 130, no word about the story, nothing left`, { timeout: 60000 }, async (t) => {
+    const w = world(t), r = await w.run(story);
+    assert.deepEqual([r.code, r.out, fs.readdirSync(w.tmp)], [130, "", []]);
+  });
+}

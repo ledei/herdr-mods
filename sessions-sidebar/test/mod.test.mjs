@@ -63,9 +63,9 @@ describe("buildHelperTrees", () => {
     ];
     const terminals = [
       { address: "t1", state: "live", status: "working" },
-      { address: "h1", parent: "t1", state: "live", status: "working", name: "saga-core" },
+      { address: "h1", parent: "t1", state: "live", status: "working", name: "demo-core" },
       { address: "h1a", parent: "h1", state: "live", status: "blocked", name: "sub-check" },
-      { address: "h2", parent: "t1", state: "live", status: "idle", name: "music-nook" },
+      { address: "h2", parent: "t1", state: "live", status: "idle", name: "tea-shelf" },
       { address: "h-dead", parent: "t1", state: "exited", status: "idle", name: "old" },
       { address: "t2", state: "live", status: "idle" },
       { address: "h3", parent: "t2", state: "live", status: "working", name: "worker-a" },
@@ -437,12 +437,13 @@ describe("buildSidebarSections", () => {
     const s = {
       title: "swarm coordinator",
       provider: "agy",
-      folderName: "ashsa",
-      helpers: [{ terminal: { name: "saga-core" } }],
+      folderName: "demo-shop",
+      helpers: [{ terminal: { name: "demo-core" } }],
     };
     assert.equal(matchesSearch(s, "antigravity"), true);
-    assert.equal(matchesSearch(s, "saga-core"), true);
-    assert.equal(matchesSearch(s, "ashsa saga"), true);
+    assert.equal(matchesSearch(s, "demo-core"), true);
+    assert.equal(matchesSearch(s, "demo core"), true);
+    assert.equal(matchesSearch(s, "shop core"), true);
     assert.equal(matchesSearch(s, "nonexistent"), false);
   });
 });
@@ -700,15 +701,15 @@ describe("subsession hiding and live helper deduplication", () => {
           liveKey: "live:t6q",
           address: "t6q",
           provider: "agy",
-          title: "ashsa swarm",
+          title: "demo swarm",
           isLive: true,
           effectiveStatus: "working",
-          helpers: [{ terminal: { address: "t7c", name: "k-kids-admin", labels: {} } }],
+          helpers: [{ terminal: { address: "t7c", name: "k-shop-admin", labels: {} } }],
         },
       ],
       diskSessions: [
-        { key: "agy:coord-1", provider: "agy", sessionId: "coord-1", terminal: "t6q", title: "ashsa swarm", modifiedAt: now },
-        { key: "agy:helper-1", provider: "agy", sessionId: "helper-1", terminal: "t7c", title: "/swarm Read K12", isSubsession: true, modifiedAt: now - 1000 },
+        { key: "agy:coord-1", provider: "agy", sessionId: "coord-1", terminal: "t6q", title: "demo swarm", modifiedAt: now },
+        { key: "agy:helper-1", provider: "agy", sessionId: "helper-1", terminal: "t7c", title: "/swarm Read K1", isSubsession: true, modifiedAt: now - 1000 },
         { key: "agy:sub-closed", provider: "agy", sessionId: "sub-closed", title: "This is a side chat (/btw)", isSubsession: true, modifiedAt: now - 2000 },
         { key: "claude:real-closed", provider: "claude", sessionId: "real-closed", title: "Real user session", modifiedAt: now - 3000 },
       ],

@@ -76,6 +76,10 @@ const stageToChat = (item) => {
 
 const utf8 = (bytes) => decodeURIComponent(Array.from(bytes, (b) => "%" + b.toString(16).padStart(2, "0")).join(""));
 
+// Herdr's socket read gives up after about 30 s without data though the socket is fine: read on. Taken for a lost
+// connection, it made herdr-web show the person's own tab until the panel was back a second later: that page flashed.
+const quietRead = (e) => /temporarily unavailable|os error 35|WouldBlock|timed out/i.test(String(e?.message ?? e));
+
 const wait = (cx, ms) => new Promise((resolve) => cx.timer.after(ms, () => resolve()));
 // The host of an http(s) URL, lowercased; "" for anything else (about:blank, data:).
 const host = (url) => (/^https?:\/\/(?:[^@/?#]*@)?(\[[^\]]*\]|[^:/?#]*)/i.exec(url ?? "")?.[1] ?? "").toLowerCase();
@@ -152,7 +156,7 @@ export default class Browser extends View {
     cx.timer.every(16, () => {
       if (this.shown && (panelLeft() || this.dialogOpen())) {
         this.nraw({ op: "hide" }); this.shown = false; this.lastRect = ""; this.rendered = false;
-      }
+      } else if (!this.shown && this.lateSince && this.nsock && !this.stopped && panelOpen() && !this.pickLate(shared("panel.active"))) this.nativeSync();
     });
     cx.timer.every(50, (cx) => {
       const open = this.dialogOpen();
@@ -362,13 +366,20 @@ export default class Browser extends View {
     this.lastRect = "";
     this.nativeState();
     const ended = new Promise((resolve) => { this.nend = resolve; });
+    const since = Date.now();
+    let why = "the panel ended it", quiet = 0;
+    log("link-up");
     cx.notify();
     (async () => {
       let buf = [];
       for (;;) {
         let b;
-        try { b = await s.read(); } catch { break; }
-        if (b === null || b === undefined) break;
+        try { b = await s.read(); } catch (e) {
+          if (this.nsock === s && quietRead(e)) { if (!quiet++) log("link-quiet", { why: String(e?.message ?? e) }); continue; }
+          why = `read failed: ${e?.message ?? e}`;
+          break;
+        }
+        if (b === null || b === undefined) { why = "the helper closed it"; break; }
         for (const byte of b) {
           if (byte !== 10) { buf.push(byte); continue; }
           let m = null;
@@ -381,6 +392,7 @@ export default class Browser extends View {
       this.nend?.();
     })();
     await ended;
+    log("link-down", { why, ms: Date.now() - since, quiet });
     if (this.nsock === s) this.nsock = null;
     try { await s.close?.(); } catch {}
     this.forgetHelper();
@@ -408,7 +420,10 @@ export default class Browser extends View {
     else if (m.ev === "groups") {
       this.groups = Array.isArray(m.groups) ? m.groups : [];
       this.helper = m.helper;
+      const was = this.shownGroup;
       this.shownGroup = typeof m.shown === "string" ? m.shown : "user";
+      // Whose tab is on screen, and what was asked for: a page that flashes shows here as two lines close together.
+      if (this.shownGroup !== was) log("shown", { group: this.shownGroup, was, asked: this.shownSent, picked: this.activePanelTab?.tab ?? null });
       this.view = m.view?.on ? m.view : null; // agents see the shown tab until view.until (a pick started it)
       const ids = new Set(this.groups.flatMap((g) => (g.tabs ?? []).map((t) => t.id)));
       for (const id of this.live.keys()) if (!ids.has(id)) this.live.delete(id);
@@ -570,6 +585,21 @@ export default class Browser extends View {
     this.publishMarks({});
   }
 
+  // The pick in "panel.active" is not this chat's yet (panel-header follows a switch a moment later), or it has no
+  // Browser tab: wait, for a second at most while the panel is open, or the wrong page shows for a moment.
+  pickLate(act) {
+    const sp = spaces()?.find((p) => p.active);
+    const here = !sp || act?.space === undefined || (act.space === sp.id && (act.session ?? null) === (sp.tabs?.find((t) => t.active)?.id ?? null));
+    if (!act || (here && act.browser)) {
+      if (this.lateSince) log("pick-in", { ms: Date.now() - this.lateSince, tab: act?.browser?.tab ?? null, shown: Boolean(this.shown) });
+      this.lateSince = 0;
+      return false;
+    }
+    if (!panelOpen()) { this.lateSince = 0; return true; }
+    if (!this.lateSince) { this.lateSince = Date.now(); log("pick-late", { why: here ? "no Browser tab here" : "still the last chat's", tab: act.browser?.tab ?? null, shown: Boolean(this.shown) }); }
+    return Date.now() - this.lateSince < 1000;
+  }
+
   // Keeps herdr-web synchronized with the single tab selected in panel-header ("panel.active").
   syncPanelTabs(cx) {
     if (!this.nsock || !this.groups) return;
@@ -591,6 +621,7 @@ export default class Browser extends View {
       }
     }
     if (urlsDirty) this.saveUrls();
+    if (this.pickLate(act)) return;
 
     const b = act?.browser ?? { tab: "browser:1", group: "user", webId: "browser:1" };
     this.activePanelTab = b;
@@ -695,6 +726,10 @@ export default class Browser extends View {
     if (!this.nsock || this.dialogOpen()) return;
     const r = this.pageRect();
     if (!r) return;
+    if (!this.shown) { // the right tab first, then the window; a page on screen stays until the next one is picked
+      if (this.pickLate(shared("panel.active"))) return;
+      this.syncPanelTabs();
+    }
     const key = JSON.stringify(r);
     if (key !== this.lastRect) { this.lastRect = key; this.nraw({ op: "rect", ...r }); } else this.nraw({ op: "lease" });
     this.shown = true;
