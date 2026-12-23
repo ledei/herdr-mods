@@ -629,8 +629,10 @@ test("agents move the view in the real shell", { skip: noChrome, timeout: 240000
     const p = await shows("it opens by itself", (q) => q.more);
     assert.deepEqual([p.text, p.label, p.x, p.y + p.h / 2, p.block.w], ["Back moved by ann", "Back to where you were. Moved by ann.", 10, H / 2, 0], "and Block stays away");
     assert.equal(await said(), "ann moved your view");
-    await tick(2900);
-    assert.ok((await back()).more);
+    const left = await v.ev("__atelierClock.left(3000)"); // the clock may have gone on a little since it opened
+    assert.ok(left > 2700 && left <= 3000, `${left} ms`);
+    await tick(left - 100); await v.ev("new Promise((r) => setTimeout(r, 200))"); // time to fade, if it were too early
+    assert.ok((await back()).more, "for three seconds");
     await tick(200);
     const q = await shows("then it folds", (x) => !x.more && x.w < 120);
     assert.ok(q.w < 85, `to Back alone: ${q.w}`);
