@@ -22,6 +22,7 @@ const mockEnv = {
   panes: [],
   spaces: [],
   focused: null,
+  terminals: [],
   runs: [],
   notifications: [],
   checking: true,
@@ -38,6 +39,7 @@ export const setShared = (k, v) => { if (v === undefined) env.shared.delete(k); 
 export const panes = () => env.panes;
 export const spaces = () => env.spaces;
 export const focused = () => env.focused;
+export const terminals = () => env.terminals;
 export const run = (name, args) => { env.runs.push({ name, args }); return null; };
 export const notify = (n) => { env.notifications.push(n); return "n1"; };
 export const checking = () => env.checking;
@@ -114,9 +116,10 @@ globalThis.window = { viewport_size: () => mockEnv.viewport };
 
 const { default: Browser } = await import("../mod/main.js");
 
-function makeBrowser() {
+function makeBrowser(already = {}) {
   store.clear();
   mockEnv.shared.clear();
+  for (const [k, v] of Object.entries(already)) mockEnv.shared.set(k, v);
   mockEnv.settings = { zoom: 1 };
   mockEnv.viewport = { width: 2294, height: 1410 };
   const sent = [];
@@ -348,4 +351,71 @@ test("Browser marks the person's own address bar and reload keys, never an agent
   const go = sent.find((m) => m.op === "go");
   assert.equal(go.url, "https://example.com/agent");
   assert.equal("person" in go, false);
+});
+
+// Marks an agent drew (browser_mark): the panel's bar reads `panel.marks` and asks with `panel.clearMarks`.
+const groupsWith = (user, own, terminal = "t5") => ({ ev: "groups", helper: "h1", shown: "user", groups: [
+  { id: "user", owner: "user", tabs: [{ id: "browser:1", url: "http://x/", title: "X", active: true, marks: user }] },
+  { id: `t:${terminal}`, owner: "agent", name: "fe", terminal, tabs: [{ id: "a3", url: "http://y/", title: "Y", active: true, marks: own }] }] });
+const ownKey = "browser-agent:t:t5:a3";
+
+test("marks: published under the tab's pause key while there are any, beside the other panels' keys", () => {
+  const { b, cx } = makeBrowser();
+  mockEnv.terminals = [{ address: "t5" }];
+  b.nativeEvent(groupsWith(0, 0), cx);
+  assert.equal(mockEnv.shared.get("panel.marks"), undefined); // nothing to say: nothing written
+  mockEnv.shared.set("panel.marks", { "atelier:c": true, "browser:old": true });
+  b.nativeEvent(groupsWith(2, 1), cx);
+  assert.deepEqual(mockEnv.shared.get("panel.marks"), { "atelier:c": true, "browser:1": true, [ownKey]: true });
+  const same = mockEnv.shared.get("panel.marks");
+  b.nativeEvent(groupsWith(3, 1), cx);
+  assert.equal(mockEnv.shared.get("panel.marks"), same); // written only when it changed
+  b.nativeEvent(groupsWith(0, 0), cx);
+  assert.deepEqual(mockEnv.shared.get("panel.marks"), { "atelier:c": true });
+});
+
+test("marks: a helper that went takes its keys along, and a copy with no helper writes nothing", () => {
+  const { b, cx } = makeBrowser();
+  mockEnv.terminals = [{ address: "t5" }];
+  b.nativeEvent(groupsWith(1, 0), cx);
+  mockEnv.shared.set("panel.marks", { ...mockEnv.shared.get("panel.marks"), "sim:u": true });
+  b.nsock = null;
+  b.forgetHelper();
+  assert.deepEqual(mockEnv.shared.get("panel.marks"), { "sim:u": true });
+  b.syncMarks();
+  assert.deepEqual(mockEnv.shared.get("panel.marks"), { "sim:u": true });
+});
+
+test("marks: Clear marks reaches the tab's helper once; another panel's press and an old one do not", () => {
+  const { b, cx, sent } = makeBrowser();
+  mockEnv.terminals = [{ address: "t5" }];
+  b.nativeEvent(groupsWith(1, 1), cx);
+  const press = (tab, at) => { mockEnv.shared.set("panel.clearMarks", { tab, at }); b.syncMarks(); b.syncMarks(); return sent.splice(0).filter((m) => m.op === "clearMarks"); };
+  assert.deepEqual(press("browser:1", 10), [{ op: "clearMarks", id: "browser:1" }]);
+  assert.deepEqual(press(ownKey, 11), [{ op: "clearMarks", id: "a3" }]);
+  mockEnv.shared.set("panel.drive", { tab: "browser:7" }); // it goes by the tab pressed on, whoever drives what
+  assert.deepEqual(press(ownKey, 11.5), [{ op: "clearMarks", id: "a3" }]);
+  mockEnv.shared.delete("panel.drive");
+  assert.deepEqual(press("atelier:c", 12), []);
+  assert.deepEqual(press("browser:1", 9), []);
+  b.nsock = null; // pressed while no helper runs: not kept for the next one
+  assert.deepEqual(press("browser:1", 20), []);
+  b.nsock = {};
+  b.syncMarks();
+  assert.deepEqual(sent.filter((m) => m.op === "clearMarks"), []);
+});
+
+test("marks: a press from before this copy started is not news", () => {
+  const { b, cx, sent } = makeBrowser({ "panel.clearMarks": { tab: "browser:1", at: 5 } });
+  b.nativeEvent(groupsWith(1, 0), cx);
+  assert.deepEqual(sent.filter((m) => m.op === "clearMarks"), []);
+});
+
+test("marks: an agent whose terminal ended loses the marks in its own tabs", () => {
+  const { b, cx, sent } = makeBrowser();
+  const asked = (terminals) => { mockEnv.terminals = terminals; b.nativeEvent(groupsWith(1, 1), cx); return sent.splice(0).filter((m) => m.op === "clearMarks"); };
+  assert.deepEqual(asked([{ address: "t5" }]), []);
+  assert.deepEqual(asked([]), []); // Herdr knows no terminal yet: not told
+  assert.deepEqual(asked([{ address: "t5", state: "finished" }]), [{ op: "clearMarks", id: "a3" }]);
+  assert.deepEqual(asked([{ address: "t9" }]), [{ op: "clearMarks", id: "a3" }]);
 });

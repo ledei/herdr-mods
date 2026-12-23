@@ -98,7 +98,7 @@ let logHandler = LogHandler()
 
 let toolLimit: [String: Double] = ["tabs": 15, "navigate": 30, "screenshot": 15, "ax": 15, "click": 15, "type": 15, "key": 15,
                                    "form_input": 15, "scroll": 15, "get_page_text": 15, "javascript": 12, "console": 15,
-                                   "network": 15, "wait": 30, "select_element": 120, "view": 15]
+                                   "network": 15, "wait": 30, "select_element": 120, "view": 15, "mark": 15]
 func limit(_ j: Job) -> Double { j.tool == "wait" ? min(30, max(0, num(j.args["timeout_ms"]) ?? 10000) / 1000) : toolLimit[j.tool] ?? 15 }
 func secs(_ s: Double) -> String { s == s.rounded() ? "\(Int(s))" : String(format: "%g", s) }
 
@@ -165,6 +165,7 @@ func run(_ g: Group, _ j: Job) {
   if acts.contains(j.tool) {
     if let why = pausedReason(t, g) { j.fail(why); return }
     tryComes(t, g, j) { act(t, g, j) }
+  } else if j.tool == "mark", let why = stoppedReason(t, g, j) { j.fail(why) // drawing needs the same permission, but is no try
   } else { act(t, g, j) }
 }
 
@@ -187,6 +188,7 @@ func act(_ t: Tab, _ g: Group, _ j: Job) {
   case "console": j.reply(["entries": t.consoleRing]); if a["clear"] as? Bool == true { t.consoleRing = [] }
   case "network": j.reply(["entries": t.networkRing]); if a["clear"] as? Bool == true { t.networkRing = [] }
   case "wait": waitText(t, j)
+  case "mark": drawMarks(t, g, j)
   default: j.fail("unknown tool \"\(j.tool)\"")
   }
 }
@@ -287,6 +289,11 @@ func screenshot(_ t: Tab, _ j: Job, onScreen: Bool = false, _ done: (([String: A
     NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
     NSGraphicsContext.current?.imageInterpolation = .high
     img.draw(in: NSRect(x: 0, y: 0, width: W, height: H), from: .zero, operation: .copy, fraction: 1)
+    if onScreen, let l = t.marks, let cg = NSGraphicsContext.current?.cgContext { // the agents' own pictures leave the marks out
+      cg.translateBy(x: 0, y: CGFloat(H)); cg.scaleBy(x: CGFloat(W) / b.width, y: -CGFloat(H) / b.height)
+      NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: true)
+      l.draw(l.bounds)
+    }
     NSGraphicsContext.restoreGraphicsState()
     guard let png = rep.representation(using: .png, properties: [:]) else { j.fail("screenshot failed: no PNG"); return }
     let d: [String: Any] = ["data": png.base64EncodedString(), "w": W, "h": H, "mimeType": "image/png"]
@@ -704,6 +711,7 @@ func stepIn(_ t: Tab) {
 /// Stops the agents on this tab now, and reports it until the map answers.
 func stop(_ t: Tab, _ key: String, _ at: Int, _ ask: [String: Any]) {
   stepped[key] = Stop(at: at, ask: ask)
+  setMarks(t, []) // the bar has no Clear marks while it is paused
   fileAsk(ask, at: at, filed: at)
   remind(t, key, at)
 }

@@ -11,7 +11,7 @@ mkdir -p "$home/bin"
 xcrun --find swiftc >/dev/null 2>&1 || { echo "install-helpers: swiftc not found. Install Xcode or the Command Line Tools (xcode-select --install)." >&2; exit 1; }
 echo "Building herdr-web (the native view)..."
 log=$(mktemp)
-if ! swiftc -O -o "$home/bin/.herdr-web.new" "$here/helpers/web/main.swift" "$here/helpers/web/agent.swift" "$here/helpers/web/agentjs.swift" -framework AppKit -framework WebKit -framework Network >"$log" 2>&1; then
+if ! swiftc -O -o "$home/bin/.herdr-web.new" "$here/helpers/web/main.swift" "$here/helpers/web/agent.swift" "$here/helpers/web/agentjs.swift" "$here/helpers/web/marks.swift" -framework AppKit -framework WebKit -framework Network >"$log" 2>&1; then
   cat "$log" >&2
   rm -f "$log"
   echo "install-helpers: the herdr-web build failed (the compiler output is above)." >&2

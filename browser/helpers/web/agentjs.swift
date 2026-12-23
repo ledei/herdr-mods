@@ -215,28 +215,96 @@ if (!globalThis.__herdr) globalThis.__herdr = (() => {
     const s = style(e), on = (o) => /(auto|scroll|overlay)/.test(o);
     return (dy && on(s.overflowY) && e.scrollHeight > e.clientHeight) || (dx && on(s.overflowX) && e.scrollWidth > e.clientWidth);
   };
+  // The element at a point of the top page, also inside same-origin frames.
+  const atPoint = (x, y) => {
+    let t = document.elementFromPoint(x, y);
+    while (t && (t.localName === 'iframe' || t.localName === 'frame')) {
+      let cd = null; try { cd = t.contentDocument; } catch (e) {}
+      if (!cd) break;
+      const r = t.getBoundingClientRect(); x -= r.left + t.clientLeft; y -= r.top + t.clientTop;
+      const i = cd.elementFromPoint(x, y); if (!i) break; t = i;
+    }
+    return t;
+  };
   // shortcut: scrollBy, not wheel events, so a page that only listens to `wheel` does not see it; upgrade if agents need that.
   H.scroll = (A) => {
     const dx = A.dx || 0, dy = A.dy || 0;
     let t = null;
     if (A.ref != null) { const n = node(A.ref); t = elOf(n); t.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }); shown(n, A.ref); }
     if (dx || dy) {
-      if (!t) {
-        let x = A.x != null ? A.x : innerWidth / 2, y = A.y != null ? A.y : innerHeight / 2;
-        t = document.elementFromPoint(x, y);
-        while (t && (t.localName === 'iframe' || t.localName === 'frame')) {
-          let cd = null; try { cd = t.contentDocument; } catch (e) {}
-          if (!cd) break;
-          const r = t.getBoundingClientRect(); x -= r.left + t.clientLeft; y -= r.top + t.clientTop;
-          const i = cd.elementFromPoint(x, y); if (!i) break; t = i;
-        }
-      }
+      if (!t) t = atPoint(A.x != null ? A.x : innerWidth / 2, A.y != null ? A.y : innerHeight / 2);
       let e = t;
       while (e && !scrollable(e, dx, dy)) e = e.parentElement || (e.getRootNode && e.getRootNode().host) || null;
       if (e) e.scrollBy({ left: dx, top: dy, behavior: 'instant' });
       else (t ? t.ownerDocument.defaultView : window).scrollBy({ left: dx, top: dy, behavior: 'instant' });
     }
     return { scrollX: window.scrollX, scrollY: window.scrollY };
+  };
+  // Marks on the page (marks.swift). `place`: where each of A.marks is, without scrolling to it; `follow`: these ids are the
+  // marks from now on. While there are any, one look per frame posts what moved; nothing runs when there are none.
+  let marks = new Map(), placed = new Map(), frame = 0;
+  const up = (el) => el.assignedSlot || el.parentElement || el.getRootNode().host || null;
+  // An element's place, and whether some of it shows in the scrollers and frames it is in. Null once it is gone.
+  const where = (n) => {
+    if (!n.isConnected || !n.ownerDocument.defaultView) return null;
+    const b = box(n);
+    if (!b || !elOf(n).checkVisibility({ checkVisibilityCSS: true })) return { ...b, on: false };
+    let [l, t, r, d] = [b.x, b.y, b.x + b.w, b.y + b.h];
+    for (let el = elOf(n); el; el = el.ownerDocument.defaultView.frameElement) {
+      if (!el.ownerDocument.defaultView) return null;
+      const doc = el.ownerDocument, [ox, oy] = offset(doc);
+      let pos = style(el).position;
+      for (let p = up(el); p && p !== doc.body && p !== doc.documentElement; p = up(p)) {
+        const s = style(p), holds = s.transform !== 'none' || s.filter !== 'none' || s.perspective !== 'none' || /paint|layout|strict|content/.test(s.contain);
+        if (!holds && (pos === 'fixed' || (pos === 'absolute' && s.position === 'static'))) continue; // p does not scroll it
+        const c = p.getBoundingClientRect();
+        if (s.overflowX !== 'visible') { l = Math.max(l, c.left + ox); r = Math.min(r, c.right + ox); }
+        if (s.overflowY !== 'visible') { t = Math.max(t, c.top + oy); d = Math.min(d, c.bottom + oy); }
+        pos = s.position;
+      }
+      if (doc !== document) { const v = doc.defaultView; l = Math.max(l, ox); t = Math.max(t, oy); r = Math.min(r, ox + v.innerWidth); d = Math.min(d, oy + v.innerHeight); }
+    }
+    return { ...b, on: r > l && d > t };
+  };
+  // What a mark at a place depends on: how far everything under it is scrolled, the page's width and its address.
+  const under = (x, y) => {
+    const all = [document.scrollingElement || document.documentElement];
+    let el = atPoint(Math.min(Math.max(x, 0), innerWidth - 1), Math.min(Math.max(y, 0), innerHeight - 1));
+    for (let r; el && el.shadowRoot && (r = el.shadowRoot.elementFromPoint(x - offset(el.ownerDocument)[0], y - offset(el.ownerDocument)[1])) && r !== el;) el = r;
+    for (; el; el = up(el) || (el.ownerDocument.defaultView && el.ownerDocument.defaultView.frameElement)) all.push(el);
+    return () => all.map((e) => (e.isConnected ? e.scrollLeft + ' ' + e.scrollTop : '')).join() + innerWidth + location.pathname + location.search + location.hash;
+  };
+  const look = () => {
+    const news = [];
+    for (const [id, m] of marks) {
+      let b = null; try { b = m.now(); } catch (e) {}
+      const s = JSON.stringify(b);
+      if (s === m.was) continue;
+      m.was = s;
+      if (!b || !m.ref) { marks.delete(id); news.push({ id, gone: true }); } else news.push({ id, ...b });
+    }
+    if (news.length) webkit.messageHandlers.herdrMarks.postMessage(news);
+    frame = marks.size ? requestAnimationFrame(look) : 0;
+  };
+  H.place = (A) => {
+    placed = new Map();
+    return { boxes: A.marks.map((m, i) => {
+      let b, now;
+      if (m.ref != null) { const n = node(m.ref); shown(n, m.ref); now = () => where(n); b = now(); }
+      else {
+        b = m.shape === 'arrow' ? { x: m.x2, y: m.y2, w: 0, h: 0 } : { x: m.x, y: m.y, w: m.width || 0, h: m.height || 0 };
+        if (!(b.x < innerWidth && b.y < innerHeight && b.x + b.w >= 0 && b.y + b.h >= 0)) fail('mark ' + (i + 1) + ' is outside the ' + innerWidth + 'x' + innerHeight + ' px of the page that show');
+        now = under(b.x + b.w / 2, b.y + b.h / 2);
+      }
+      placed.set(A.first + i, { ref: m.ref != null, now, was: JSON.stringify(m.ref != null ? b : now()) });
+      return b;
+    }) };
+  };
+  H.follow = (A) => {
+    marks = new Map(A.ids.map((id) => [id, marks.get(id) || placed.get(id)]).filter((e) => e[1])); // `placed` stays: a sweep may come before its marks are named here
+    cancelAnimationFrame(frame); // asked for anew at each draw: the page may have cancelled it
+    frame = marks.size ? requestAnimationFrame(look) : 0;
+    return {};
   };
   // A hash that stays the same while nothing on the page changed, for a stuck agent (agent.swift, tryComes). In it: every
   // element and its text, whether it shows and its place and size without transforms (a menu CSS :hover opens), also in open shadow roots and same-origin frames,
