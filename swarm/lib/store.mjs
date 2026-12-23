@@ -778,19 +778,20 @@ export function postNeedsAction(p) {
 export const isLiveTerm = (t) => Boolean(t) && (t.state === undefined || t.state === 'live');
 
 /**
- * The terminals of the agents that the person holds in the Browser, the Simulator or Atelier, and that were told to end their
- * turn and wait for Continue (`refused` in panel/lib/owners.js, which is not installed beside this file). A missing or
- * damaged file holds nobody.
+ * The agents that a pause in the Browser, the Simulator or Atelier told to end their turn and wait for Continue (`refused` in
+ * panel/lib/owners.js, which is not installed beside this file): terminal -> where. `why` "person": the person stepped in.
+ * "stuck": the panel paused it because its actions changed nothing, which somebody has to hear. A missing or damaged file holds nobody.
  */
-export function heldAgents(appHome) {
+export function heldAgents(appHome, why = 'person') {
   try {
     const { paused } = readJson(path.join(appHome, 'data', 'panel', 'owners.json'), {});
-    return new Set(Object.values(paused ?? {}).flatMap((p) => p.held).filter((h) => h.refused).map((h) => h.by));
-  } catch { return new Set(); }
+    const where = { browser: 'the Browser', simulator: 'the Simulator', atelier: 'Atelier' };
+    return new Map(Object.values(paused ?? {}).filter((p) => (p.why === 'stuck') === (why === 'stuck')).flatMap((p) => p.held.filter((h) => h.refused).map((h) => [h.by, where[p.kind] ?? 'the side panel'])));
+  } catch { return new Map(); }
 }
 
 /** Why nobody goes on by itself, or null. `stopped` are those whose terminal is gone before they had finished. An empty `liveMap` means that hc did not answer: then nobody counts as gone. `held`: from heldAgents, they wait for the person. */
-export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordinatorLastReadSeq = 0, held = new Set() }) {
+export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordinatorLastReadSeq = 0, held = new Map() }) {
   const activeEntries = Object.entries(members).filter(([, m]) => m && m.status !== 'killed');
   if (!activeEntries.length) return null;
 

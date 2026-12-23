@@ -322,17 +322,21 @@ test('a quest without side quests: the coordinator hears once that an agent rest
 const ownersFile = (s) => path.join(s.appHome, 'data', 'panel', 'owners.json');
 const saveOwners = (s, text) => { fs.mkdirSync(path.dirname(ownersFile(s)), { recursive: true }); fs.writeFileSync(ownersFile(s), text); };
 const DEVICE = 'simulator:ABC';
-/** The person steps in on the device this agent used, by the panel's own rules; it tried to act there, so it was told to end its turn and wait. */
-const hold = (s, name, { why = 'person', told = true } = {}) => {
-  const who = { key: DEVICE, by: s.members()[name].terminal };
-  let { owners } = pause(used(emptyOwners(), who, s.now()).owners, { key: DEVICE, why, at: s.now() }, { now: s.now() });
-  if (told) ({ owners } = refused(owners, { ...who, at: s.now() }));
-  saveOwners(s, JSON.stringify(owners));
-  return () => saveOwners(s, JSON.stringify(resume(owners, { [DEVICE]: owners.paused[DEVICE].at }, s.now()).owners)); // Continue
+/** Pauses this agent by the panel's own rules, on the device it used or on more ({ <key>: why }); it tried to act there, so it was told to end its turn and wait. Returns Continue, for all of them or for one. */
+const hold = (s, name, { told = true, on = { [DEVICE]: 'person' } } = {}) => {
+  let owners = emptyOwners();
+  for (const [key, why] of Object.entries(on)) {
+    const who = { key, by: s.members()[name].terminal };
+    ({ owners } = pause(used(owners, who, s.now()).owners, { key, why, at: s.now() }, { now: s.now() }));
+    if (told) ({ owners } = refused(owners, { ...who, at: s.now() }));
+  }
+  const save = () => saveOwners(s, JSON.stringify(owners));
+  save();
+  return (keys = Object.keys(on)) => { ({ owners } = resume(owners, Object.fromEntries(keys.map((key) => [key, owners.paused[key].at])), s.now())); save(); };
 };
 
 test('an agent that the person holds is not silent: nobody hears of it, and after Continue its silence counts from there, with all its alerts', async () => {
-  for (const [what, before, how] of [['held at once', 0, {}], ['held as stuck', 0, { why: 'stuck' }], ['held after all its alerts', 3, {}]]) {
+  for (const [what, before, how] of [['held at once', 0, {}], ['held after all its alerts', 3, {}]]) {
     const s = await withBuilder();
     if (before) await night(s, { hours: before });
     let from = s.posts().at(-1).seq;
@@ -366,6 +370,32 @@ test('held or not: one that was never told to wait is silent as ever, and a ques
   assert.equal(asks.posts().filter((p) => /@build-1 waits for an answer/.test(p.text)).length, 1);
 });
 
+test('a pause that the panel made because the agent was stuck is not the person\'s: its silence is told, and what frees it', async () => {
+  const s = await withBuilder();
+  hold(s, 'build-1', { on: { [DEVICE]: 'stuck' } });
+  await night(s);
+  assert.deepEqual(quietSaid(s, 0), [2, 1]);
+  const told = s.posts().filter((p) => p.from === 'watchdog' && /@build-1 rests without/.test(p.text));
+  for (const { text } of told) assert.match(text, /paused as stuck in the Simulator.*only the person's Continue there/);
+  const free = await withBuilder();
+  await night(free, { hours: 1 });
+  assert.equal(free.posts().some((p) => /as stuck/.test(p.text)), false);
+});
+
+test('held in two tabs, by the person and as stuck: it is the person\'s until they press Continue in theirs', async () => {
+  for (const on of [{ [DEVICE]: 'person', 'atelier:c1': 'stuck' }, { 'atelier:c1': 'stuck', [DEVICE]: 'person' }]) {
+    const s = await withBuilder();
+    const from = s.posts().at(-1).seq;
+    const goOn = hold(s, 'build-1', { on });
+    await night(s, { hours: 3 });
+    assert.deepEqual(quietSaid(s, from), [0, 0]);
+    goOn([DEVICE]);
+    await night(s);
+    assert.deepEqual(quietSaid(s, from), [2, 1]);
+    assert.match(s.posts().findLast((p) => /@build-1 rests without/.test(p.text)).text, /paused as stuck in Atelier/);
+  }
+});
+
 test('a missing or damaged owners.json holds nobody and stops nothing', async () => {
   await Promise.all([null, '', '{"paused": {"simu', 'null', '7', '[]', '{}', '{"paused":7}', '{"paused":{"x":null}}', '{"paused":{"x":{"held":7}}}', '{"paused":{"x":{"held":[null]}}}'].map(async (text) => {
     const s = await withBuilder();
@@ -384,10 +414,14 @@ test('a quest without side quests: an agent that the person holds is not silent,
   const alerts = (from) => s.posts().filter((p) => p.seq > from && p.from === 'watchdog').map((p) => (/rests without/.test(p.text) ? 'silent' : /unread mentions for @build/.test(p.text) ? 'unread' : p.text));
   const goOn = hold(s, 'build');
   const { seq } = await s.post('coordinator', 'Is the first half ready?', { kind: 'message', to: ['build'] });
+  const stalled = async () => (await s.call('swarm_read')).stall?.unreadMentions ?? null;
   await hours(3);
   assert.deepEqual(alerts(seq), []);
-  assert.equal((await s.call('swarm_read')).stall, null, 'and who reads the board is not told either');
+  assert.equal(await stalled(), null, 'and who reads the board is not told either');
   goOn();
+  const free = hold(s, 'build', { on: { [DEVICE]: 'stuck' } });
+  assert.deepEqual(await stalled(), { build: [seq] }, 'as stuck it is told');
+  free();
   await hours(8);
   assert.deepEqual(alerts(seq).sort(), ['silent', 'unread']);
 });

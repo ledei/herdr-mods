@@ -3873,6 +3873,7 @@ export function createServer({
       const run = readRun(appHome, id);
       const all = readPosts(appHome, id);
       const held = heldAgents(appHome);
+      const stuck = heldAgents(appHome, 'stuck');
       const quiet = {};
       const posts = [];
       for (const a of agentsNow(id, terminals)) {
@@ -3904,7 +3905,7 @@ export function createServer({
         const boss = who === 'lead' ? lists.quests.find((q) => q.id === a.quest).coordinator : 'coordinator';
         const step = (lists && sq.workOf(lists, a.name)?.task) ?? m.step;
         const text = asks ? `@${a.name} waits for an answer. In #${last.seq} it wrote: "${last.text.slice(0, 300)}${last.text.length > 300 ? '…' : ''}" Answer it on the board.`
-          : `@${a.name} rests without having posted a result${step ? ` for step ${step}` : ''}${who === 'top' && before.n ? `, and @${lists.quests.find((q) => q.id === a.quest).coordinator} did not get it going` : ''}. Read its chat (hc read ${m.terminal}), then tell it to go on, or stop it and start another.`;
+          : `@${a.name} rests without having posted a result${step ? ` for step ${step}` : ''}${who === 'top' && before.n ? `, and @${lists.quests.find((q) => q.id === a.quest).coordinator} did not get it going` : ''}. ${stuck.has(m.terminal) ? `It is paused as stuck in ${stuck.get(m.terminal)}, and only the person's Continue there frees it: tell the person. Or read its chat (hc read ${m.terminal}), then` : `Read its chat (hc read ${m.terminal}), then tell it to go on, or`} stop it and start another.`;
         posts.push([a.name, appendPost(appHome, id, { ts: now(), from: 'watchdog', to: [boss], text: `@${boss} ${text}`, channel: 'system', kind: 'message' })]);
       }
       const others = (told) => Object.fromEntries(Object.entries(told).filter(([key]) => !key.startsWith('quiet/')));
