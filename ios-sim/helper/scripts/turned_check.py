@@ -103,7 +103,8 @@ for _ in range(4):  # a simulator that just booted may not open it the first tim
         continue
     if until(lambda: loads, 5):
         break
-time.sleep(2)
+until(frame, 20)  # Safari's first start on a new simulator is slow
+time.sleep(1)
 
 try:
     for way in ("portrait", "landscapeRight", "landscapeLeft", "portraitUpsideDown"):  # an iPhone's Safari ignores the last
