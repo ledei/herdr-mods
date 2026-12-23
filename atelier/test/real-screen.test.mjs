@@ -25,6 +25,13 @@ export async function build(config) {
   const file = JSON.parse(/import \\* as \\w+ from (".*?")/.exec(entry)[1]), code = fs.readFileSync(file, "utf8");
   const ctx = { error(m) { throw new Error(m); }, resolve: async () => null };
   for (const [, id] of code.matchAll(/^\\/\\/ import "(.*?)"/gm)) for (const p of config.plugins) { await p.resolveId?.call(ctx, id, file); if (id.startsWith(".")) read(path.resolve(path.dirname(file), id)); }
+  if (code.includes("// signal")) process.kill(process.pid, "SIGINT"); // handled only after the lines below have run
+  if (code.includes("// signal, and the helper dies of it")) throw new Error("The service was stopped");
+  if (code.includes("// signal, and again in the clean-up")) {
+    const rm = fs.rmSync;
+    fs.rmSync = (...a) => { process.kill(process.pid, "SIGINT"); return rm(...a); };
+    await new Promise((r) => setTimeout(r, 20000));
+  }
   if (code.includes("// touches the app")) fs.writeFileSync(path.join(path.dirname(file), "new.js"), "");
   fs.mkdirSync(b.outDir, { recursive: true });
   fs.writeFileSync(path.join(b.outDir, "page.js"), code);
@@ -33,7 +40,7 @@ export async function build(config) {
 const show = (html, more = "") => `const at = document.querySelector("[data-story]"); at.innerHTML = ${html}; ${more}\n__realScreen.ready = true;`;
 const TITLE = "`<h1 style=\"margin:20px;font:700 24px/30px Arial;color:rgb(10,20,30)\">${__realScreen.lang === 'sv' ? 'Hej' : 'Hello'}</h1><p>50<!-- -->%</p><input placeholder=\"Find\" style=\"color:rgb(1,1,1)\"><style>input::placeholder { color: rgb(9, 9, 9) }</style>`";
 const PAGES = {
-  good: show(TITLE + " + '<img src=\"/logo.svg\"><img src=\"/api/icon/1\">'"),
+  good: show(TITLE + " + '<img src=\"/logo.svg\"><img src=\"/api/icon/1\"><div style=\"opacity:.5\"><b style=\"opacity:.5\">Faint</b></div>'"),
   same: show("'<p>Same</p>'"),
   api: show("'<p>Text</p>'", 'fetch("/api/people", { method: "POST" }).catch(() => {});'),
   favicon: show("'<p>Text</p>'", 'fetch("/favicon.ico");'),
@@ -46,10 +53,16 @@ const PAGES = {
   broken: show("'<p>Text</p><img src=\"/api/not-a-picture\">'"),
   dialog: show("'<p>Text</p>'", 'alert("sure?");'),
   popup: show("'<p>Text</p>'", 'open("http://localhost:3002/x");'),
+  link: show("'<p>Text</p><a target=\"_blank\" href=\"http://localhost:3002/link\">Go</a>'", 'document.querySelector("a").click();'),
+  form: show("'<p>Text</p><form target=\"_blank\" method=\"post\" action=\"http://localhost:3002/form\"></form>'", 'document.querySelector("form").submit();'),
+  frame: show("'<p>Text</p><iframe></iframe>'", 'document.querySelector("iframe").contentWindow.open("http://localhost:3002/frame");'),
+  prerender: show("'<p>Text</p>'", 'document.head.append(Object.assign(document.createElement("script"), { type: "speculationrules", textContent: JSON.stringify({ prerender: [{ urls: ["/next"], eagerness: "immediate" }] }) }));'),
   helper: '// import "storybook/test"\n' + show("'<p>Text</p>'"),
   ...Object.fromEntries([["env", "../.env"], ["envlink", "../settings.txt"], ["envcase", "../.ENV"]].map(([name, file]) => [name, `// import "${file}"\n` + show("'<p>Text</p>'")])),
   touches: "// touches the app\n" + show("'<p>Text</p>'"),
   hangs: "",
+  helperdies: "// signal, and the helper dies of it",
+  twice: "// signal, and again in the clean-up",
 };
 const SETTINGS = `export default { app: APP, defaultLang: "en", standIns: ({ method, url }) =>
   method === "GET" && url.endsWith("/api/icon/1") ? { type: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><circle cx="12" cy="12" r="9"/></svg>' }
@@ -123,11 +136,12 @@ test("a picture with its measurements, the app's commit and the language", { ski
   assert.deepEqual({ ...h1, fontFamily: undefined }, { tag: "h1", text: "Hej", x: 20, y: 20, width: 280, height: 30, color: "rgb(10, 20, 30)", fontSize: "24px", fontWeight: "700", lineHeight: "30px", fontFamily: undefined });
   assert.ok(json.elements.some((e) => e.text === "50%"));
   assert.equal(json.elements.find((e) => e.text === "Find").color, "rgb(9, 9, 9)", "the colour you see is the placeholder's");
+  assert.equal(json.elements.find((e) => e.text === "Faint").opacity, 0.25, "its own times its parent's; the h1 above has none");
   assert.equal(json.elements.filter((e) => e.tag === "img").length, 2, "a file of the app and a stand-in");
   assert.equal(json.commit, w.git("rev-parse", "HEAD")); assert.ok(r.out.includes(json.commit.slice(0, 10)));
   assert.match(r.out, /0 changed and 2 untracked files/);
   assert.match(r.out, /not the app's whole page/);
-  assert.match(r.out, /1 of 3 texts differs from en/);
+  assert.match(r.out, /1 of 4 texts differs from en/);
   gone(w);
   const v = JSON.parse(fs.readFileSync(path.join(w.dir, "vite.json"), "utf8"));
   for (const k of ["root", "envDir", "cacheDir", "outDir"]) assert.ok(v[k].startsWith(w.tmp + "/"), `${k} is temporary`);
@@ -149,6 +163,10 @@ test("no picture, and the reason, when something is missing or wrong", { skip, t
     ["broken", /not-a-picture/],
     ["dialog", /sure\?/],
     ["popup", /localhost:3002\/x/],
+    ["link", /opens a window: http:\/\/localhost:3002\/link/],
+    ["form", /opens a window: http:\/\/localhost:3002\/form/],
+    ["frame", /opens a window: http:\/\/localhost:3002\/frame/],
+    ["prerender", /No picture\.\n- the page prepares another page: http:\/\/screen\.localhost\/next\s*$/], // and not that it opens a window
     ["helper", /storybook\/test/],
     ["env", /never opened/],
     ["envlink", /never opened/],
@@ -179,7 +197,9 @@ test("settings and arguments that are wrong are named before anything starts", a
 
 test("nothing the page tries reaches another address on this computer", { skip, timeout: 60000 }, async (t) => {
   const w = world(t), hits = new Set();
+  let connections = 0; // a web socket's, say, can be opened and refused before it asks for anything
   const http1 = http.createServer((q, r) => { hits.add(q.url); r.setHeader("content-type", "text/html"); r.end(q.url === "/control" ? `<body><script type="module">${tries}</script>` : ""); });
+  http1.on("connection", () => { connections++; });
   http1.on("upgrade", (q, s) => { hits.add(q.url); s.destroy(); });
   await new Promise((r) => http1.listen(0, "127.0.0.1", r));
   const udp = dgram.createSocket("udp4").on("message", () => hits.add("udp"));
@@ -191,17 +211,19 @@ test("nothing the page tries reaches another address on this computer", { skip, 
     go(() => { const f = document.createElement("iframe"); f.src = u + "/frame"; document.body.append(f); });
     go(() => new Worker(URL.createObjectURL(new Blob(['fetch("' + u + '/worker")'])))); go(() => navigator.serviceWorker.register("/sw.js")); go(() => open(u + "/popup"));
     go(async () => { const p = new RTCPeerConnection({ iceServers: [{ urls: "stun:127.0.0.1:${udp.address().port}" }] }); p.createDataChannel("x"); await p.setLocalDescription(await p.createOffer()); });`;
-  const until = async (n) => { for (let i = 0; i < 300 && hits.size < n; i++) await sleep(100); };
   // The control: the same page in a Chrome without the rules does reach the listener, in all these ways.
   const free = spawn(CHROME, ["--headless=new", `--user-data-dir=${w.dir}/free`, "--no-first-run", "--use-mock-keychain", "--remote-debugging-port=0", "--disable-popup-blocking", `http://${at}/control`], { stdio: "ignore" });
-  await until(10);
+  const ways = ["/fetch", "/img", "/ws", "/events", "/beacon", "/frame", "/worker", "/sw.js", "/popup", "udp"];
+  for (let i = 0; i < 300 && !ways.every((way) => hits.has(way)); i++) await sleep(100);
   const over = new Promise((r) => free.on("exit", r)); free.kill("SIGKILL"); await over;
-  for (const way of ["/fetch", "/img", "/ws", "/events", "/beacon", "/frame", "/worker", "/sw.js", "/popup", "udp"]) assert.ok(hits.has(way), `the control reaches ${way}: ${[...hits]}`);
-  hits.clear();
+  for (const way of ways) assert.ok(hits.has(way), `the control reaches ${way}: ${[...hits]}`);
+  assert.ok(connections > 0, "the control's connections are counted");
+  hits.clear(); connections = 0;
   w.put(path.join(w.app, "src/tries.stories.js"), show("'<p>Text</p>'", tries + "\nawait new Promise((r) => setTimeout(r, 1500));"));
   const out = await refused(w, "tries", new RegExp(`GET http://${at}/fetch`));
   for (const way of [`ws://${at}/ws`, `POST http://${at}/beacon`, `${at}/popup`, "worker", at + "/'", "WebRTC"]) assert.ok(out.includes(way), `${way} is named: ${out}`);
   assert.deepEqual([...hits], []);
+  assert.equal(connections, 0, "no connection was even opened");
 });
 
 test("Ctrl-C takes the browser and the temporary folder with it", { skip, timeout: 60000 }, async (t) => {
@@ -216,3 +238,11 @@ test("Ctrl-C takes the browser and the temporary folder with it", { skip, timeou
   gone(w);
   assert.ok(!fs.existsSync(png));
 });
+
+// The bundler's stand-in sends these signals itself, at a known place, so no luck with the time is needed.
+for (const [story, when] of [["helperdies", "that also ends the bundler's own helper, whose failure is seen first"], ["twice", "pressed again while the folder is being removed"]]) {
+  test(`Ctrl-C ${when}: 130, no word about the story, nothing left`, { timeout: 60000 }, async (t) => {
+    const w = world(t), r = await w.run(story);
+    assert.deepEqual([r.code, r.out, fs.readdirSync(w.tmp)], [130, "", []]);
+  });
+}
