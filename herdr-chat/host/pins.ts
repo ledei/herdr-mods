@@ -138,6 +138,17 @@ const BOX = /^(\s*[-*]\s+\[)([ xX])(\]\s+.*)$/;
 const boxed = (line: string, done: boolean) => line.replace(BOX, (_m, open: string, _mark, close: string) => `${open}${done ? "x" : " "}${close}`);
 
 /**
+ * Where a pressed line is now: the same line, ticked or not as it was seen. Lines alike that only a tick
+ * tells apart are found with the ticks left out, so your own press on one doesn't lose you the other.
+ */
+function pressedLine(base: string[], cur: string[], i: number): number | undefined {
+  const at = sameLine(base, cur, i);
+  if (at !== undefined) return at;
+  const j = sameLine(base.map((l) => boxed(l, false)), cur.map((l) => boxed(l, false)), i);
+  return j !== undefined && cur[j] === base[i] ? j : undefined;
+}
+
+/**
  * The line of `before` that after[j] came from: the same line, or in a rewritten stretch the one with the
  * same words or the same place. null: it was added. undefined: rewritten so that it can't be told.
  */
@@ -313,7 +324,7 @@ export class PinBoard {
     for (const p of this.s.pending.splice(0)) this.agentApply(p.base, p.text);
     const base = this.s.history.find((h) => h.rev === rev)?.text.split("\n");
     const cur = this.s.poster.split("\n");
-    const at = base && sameLine(base, cur, line);
+    const at = base && pressedLine(base, cur, line);
     const box = at === undefined ? null : BOX.exec(cur[at]!);
     if (box && (box[2] !== " ") !== done) {
       this.pressUnderUndo(cur, at!, done);

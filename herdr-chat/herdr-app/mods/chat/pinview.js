@@ -44,6 +44,11 @@ export function posterRows(poster) {
     rows.push({ kind: "code", text: lines.slice(i, end + 1).join("\n"), line: i, last: end });
     i = end;
   }
+  // A box's name from one rev to the next (pins.js press): its words, which of the boxes that have them it is,
+  // and how many those are.
+  const alike = new Map();
+  for (const r of rows) if (r.kind === "check") alike.set(r.text, [...(alike.get(r.text) ?? []), r]);
+  for (const same of alike.values()) same.forEach((r, k) => { r.key = `${k}/${same.length} ${r.text}`; });
   return rows;
 }
 
