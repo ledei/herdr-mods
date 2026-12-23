@@ -379,7 +379,7 @@ test('a builder that was replaced twice: each of the earlier worktrees counts, a
   fs.writeFileSync(path.join(second, 'two.js'), '2\n');
   s.die('build-1');
   await s.add('build-1', { step: '1', lane: 'builder' }, 'housec');
-  for (const at of [old, second]) assert.ok(s.sent('build-1').includes(at), at);
+  for (const at of [old, second]) assert.ok(s.sent('build-1').split('do it, build-1').at(-1).includes(`left changes that are not committed, in ${at}`), at);
 });
 
 test('what a replaced builder committed is no reason to refuse once it is merged; before that it is', async () => {
@@ -420,6 +420,39 @@ for (const [what, make, args, by] of [['without side quests', () => setup().appr
     assert.match(s.sent('build'), /@build worked on this before you and left changes that are not committed/);
   });
 }
+
+test('a new file that was never added is work, also when git is set not to show those: nothing without force deletes it, and the next builder is told', async () => {
+  const hide = (s) => s.git('config', 'status.showUntrackedFiles', 'no');
+  const live = await running();
+  hide(live);
+  await live.add('build-1', { step: '1', lane: 'builder' }, 'housec');
+  const { worktreePath: at } = live.members()['build-1'];
+  fs.writeFileSync(path.join(at, 'new.js'), 'hours of work\n');
+  for (const name of ['build-1', 'all']) {
+    await assert.rejects(live.call('swarm_kill', { name }, name === 'all' ? 'coordinator' : 'housec'), /uncommitted/, name);
+    assert.ok(fs.existsSync(path.join(at, 'new.js')), name);
+  }
+  assert.equal((await live.srv.runStudioSnapshot({ swarm_id: live.id })).selected.members['build-1'].landing.dirty, true, 'the panel says so');
+  live.die('build-1');
+  await live.add('build-1', { step: '1', lane: 'builder' }, 'housec');
+  assert.ok(live.sent('build-1').includes(`left changes that are not committed, in ${at}`), 'the new one knows where the earlier work is');
+  await assert.rejects(live.call('swarm_kill', { name: 'all' }), /Not closed: .*@build-1.*uncommitted changes/);
+  assert.ok(fs.existsSync(path.join(at, 'new.js')), 'replaced');
+  // A start that failed after its agent had begun.
+  const s = await setup().approve();
+  hide(s);
+  await s.add('read', { workspace: 'reviewer' });
+  let begun;
+  s.hooks['hc send'] = (a) => {
+    if (!a[2].includes('do it, build')) return;
+    delete s.hooks['hc send'];
+    begun = path.join(s.calls.findLast((c) => c.includes('worktree') && c.includes('add')).at(-2), 'begun.js');
+    fs.writeFileSync(begun, 'x\n');
+    throw new Error('hc send timed out');
+  };
+  await assert.rejects(s.add('build', { workspace: 'worktree', step: '1' }), /still there/);
+  assert.ok(fs.existsSync(begun));
+});
 
 test('closing with force throws away what the quest made, and never a branch that was there before', async () => {
   const { s, old } = await replaced({ 'one.js': '1\n' });
