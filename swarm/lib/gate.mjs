@@ -243,6 +243,9 @@ function councilSectionFailures(text, { disputes = {} }) {
   return failures;
 }
 
+/** What the panel may not draw, so that nobody would know that they approve it. Refused in code too: then this never has to agree with the panel on what is code. */
+const NOT_DRAWN = /<(?:!|\?|script|style)/i;
+
 const overlaps = (a, b) => a === b || !a || !b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 
 // Returns { ok, failures, warnings }. Failures block the proposal; warnings are for the Council to raise.
@@ -251,6 +254,10 @@ const overlaps = (a, b) => a === b || !a || !b || a.startsWith(`${b}/`) || b.sta
 // reason than its own after line: the order of the side quests.
 export function checkPlanFile(text, opts = {}) {
   const failures = opts.council ? councilSectionFailures(text, opts.council) : [];
+  String(text).split('\n').forEach((line, i) => {
+    const what = NOT_DRAWN.exec(line)?.[0];
+    if (what) failures.push(`line ${i + 1} has "${what}", and the Quest panel may hide from the person what follows it: take it out, say it in words, or write a space after the "<"`);
+  });
   const warnings = [];
   const steps = parseSteps(text);
   if (!steps.length) return { ok: false, failures: [...failures, 'no steps found: write each step as "### Step N: name" with owner, owns and done lines'], warnings };
