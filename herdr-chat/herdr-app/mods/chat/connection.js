@@ -378,6 +378,18 @@ export class Connection {
     this.pending.clear();
   }
 
+  /** A new connection for the same chat, after this one was closed. It starts no host if this one had one: the person's Restart does. */
+  renew() {
+    const c = new Connection(this.o);
+    c.entry = this.entry;
+    c.provider = this.provider;
+    c.started = this.started;
+    c.startFailed = this.startFailed;
+    c.autoStart = this.autoStart;
+    c.connects = this.connects;
+    return c;
+  }
+
   resync() {
     this.link?.close();
   }

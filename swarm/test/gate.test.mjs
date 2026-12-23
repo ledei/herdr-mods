@@ -57,10 +57,11 @@ test('checkPlanFile: owner, owns, done, overlap, after, parallel cap', () => {
   assert.match(r(overlap).failures.join('\n'), /src\/.*src\/ui\/app\.js|both own/);
   const ordered = `${step(1, 'a', 'x', 'src/', 'ok')}${step(2, 'b', 'y', 'src/ui/app.js', 'ok', 'Step 1')}`;
   assert.equal(r(ordered).ok, true);
-  const many = Array.from({ length: 6 }, (_, i) => step(i + 1, `s${i}`, `o${i}`, `p${i}/`, 'ok')).join('');
-  const m = r(many);
+  const many = (n) => Array.from({ length: n }, (_, i) => step(i + 1, `s${i}`, `o${i}`, `p${i}/`, 'ok')).join('');
+  const m = r(many(13));
   assert.equal(m.ok, true);
-  assert.match(m.warnings.join('\n'), /6 independent/);
+  assert.match(m.warnings.join('\n'), /13 independent steps but at most 12/);
+  assert.deepEqual(r(many(12)).warnings, []);
 });
 
 test('new plan starts in summons; approval:false and old plans run as forge', async () => {

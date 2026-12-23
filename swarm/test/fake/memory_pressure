@@ -1,0 +1,2 @@
+#!/bin/sh
+echo "System-wide memory free percentage: $(cat "$HC_DIR/free" 2>/dev/null || echo 80)%"

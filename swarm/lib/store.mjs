@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { approvedPart, putBack } from './approved.mjs';
 import { designsBriefLines } from './designs.mjs';
+import { damaged, whole } from './side-quests.mjs';
 
 export const SWARM_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 export const MEMBER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
@@ -117,8 +118,11 @@ export function swarmPaths(appHome, swarmId) {
     dir,
     plan: path.join(dir, 'plan.json'),
     approved: path.join(dir, 'approved.json'),
+    approvedPlan: path.join(dir, 'approved-plan.md'), // the plan's text as the person approved it
     members: path.join(dir, 'members.json'),
     board: path.join(dir, 'board.jsonl'),
+    run: path.join(dir, 'run.json'),
+    sideQuests: path.join(dir, 'side-quests.json'),
     logsDir: path.join(dir, 'logs'),
     worktreesDir: path.join(dir, 'worktrees'),
   };
@@ -245,7 +249,7 @@ function readApproved(file) {
 export function readPlan(appHome, swarmId) {
   const p = swarmPaths(appHome, swarmId);
   const look = () => {
-    const plan = readJson(p.plan, null);
+    const plan = readWhole(p.plan, `The saved plan of quest "${swarmId}"`);
     return { plan, whole: plan && putBack(plan, readApproved(p.approved), fs.statSync(p.plan, { throwIfNoEntry: false })?.mtimeMs ?? null) };
   };
   const { plan, whole } = look();
@@ -290,7 +294,7 @@ export function updatePlan(appHome, swarmId, change) {
 }
 
 export function readMembers(appHome, swarmId) {
-  return readJson(swarmPaths(appHome, swarmId).members, null);
+  return readWhole(swarmPaths(appHome, swarmId).members, `The list of agents of quest "${swarmId}"`);
 }
 
 /** Replaces the whole file: for a new quest only. Change existing members with updateMembers. */
@@ -305,6 +309,42 @@ export function writeMembers(appHome, swarmId, members) {
 export function updateMembers(appHome, swarmId, change) {
   return update(readMembers, writeMembers, appHome, swarmId, change);
 }
+
+// ---- run.json: how the quest runs right now, for every quest ----
+// A file of its own, because a session started before Herdr was updated saves plan.json without fields it does not know,
+// and a pause must not end that way. { pause, limit, runs, starting, held, told }: `pause` as in side-quests.mjs, `limit` the
+// approved quota limit, `runs` the agents started since the approval, `starting` those being started now
+// ({ <name>: { at, pid, counts } }, `pid` the process that starts it), `held` the wake-ups that wait for Resume ([{ seq, to }]), `told` the next step each
+// coordinator was last woken for.
+const NEW_RUN = () => ({ pause: null, limit: null, runs: 0, starting: {}, held: [], told: {} });
+
+const mustExist = (appHome, swarmId) => { if (!fs.existsSync(swarmPaths(appHome, swarmId).plan)) throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`); };
+/** A saved file that has to be readable: a damaged one must never look like "nothing saved". */
+function readWhole(file, what) {
+  try { return readJson(file, null); } catch (e) { throw damaged(`${what} cannot be read.`, `${file}: ${e.message}`); }
+}
+
+export const readRun = (appHome, swarmId) => ({ ...NEW_RUN(), ...readWhole(swarmPaths(appHome, swarmId).run, 'How the quest is paused') });
+/** The way to change run.json: like updatePlan. */
+export const updateRun = (appHome, swarmId, change) => withSwarmLock(appHome, swarmId, () => {
+  mustExist(appHome, swarmId);
+  const run = readRun(appHome, swarmId);
+  if (change(run) !== false) writeJson(swarmPaths(appHome, swarmId).run, run);
+  return run;
+});
+
+/** The saved lists of a quest with side quests, null for any other quest. `plan.sideQuests` was approved, so a lost file is an error, not "none". */
+export function readLists(appHome, swarmId, plan = readPlan(appHome, swarmId)) {
+  if (!plan?.sideQuests) return null;
+  const file = swarmPaths(appHome, swarmId).sideQuests;
+  const lists = readWhole(file, 'The saved side quests');
+  if (lists === null) throw damaged('The saved side quests are gone.', file);
+  return whole(lists);
+}
+export const writeLists = (appHome, swarmId, lists) => withSwarmLock(appHome, swarmId, () => {
+  mustExist(appHome, swarmId);
+  writeJson(swarmPaths(appHome, swarmId).sideQuests, lists);
+});
 
 export function readPosts(appHome, swarmId, { since = 0, seqs = null, limit = null } = {}) {
   const file = swarmPaths(appHome, swarmId).board;
@@ -369,6 +409,14 @@ export function appendPost(appHome, swarmId, entryInput) {
   });
 }
 
+/** The files of one quest, for whoever goes through all of them: `damaged` says in words what cannot be read, so that one quest stops nothing in the others. */
+export function lookAt(appHome, swarmId) {
+  const got = { plan: null, membersData: null };
+  try { got.plan = readPlan(appHome, swarmId); } catch (e) { got.damaged = e.message; }
+  try { got.membersData = readMembers(appHome, swarmId); } catch (e) { got.damaged ??= e.message; }
+  return got;
+}
+
 /** Writes a compact index.json so UI surfaces (herdr-chat strip) can read active swarms in one file read without spawning node. */
 export function syncIndex(appHome = defaultAppHome()) {
   const base = swarmBaseDir(appHome);
@@ -382,9 +430,8 @@ export function syncIndex(appHome = defaultAppHome()) {
   const swarms = [];
   for (const ent of entries) {
     if (!ent.isDirectory() || !SWARM_ID_RE.test(ent.name)) continue;
-    const plan = readPlan(appHome, ent.name);
-    const membersData = readMembers(appHome, ent.name);
-    if (!plan && !membersData) continue;
+    const { plan, membersData, damaged: broken } = lookAt(appHome, ent.name);
+    if (!plan && !membersData && !broken) continue;
     const members = membersData?.members ?? {};
     const memberList = Object.values(members).filter(Boolean);
     const active = memberList.filter((m) => m.status !== 'killed');
@@ -399,7 +446,8 @@ export function syncIndex(appHome = defaultAppHome()) {
     swarms.push({
       swarmId: ent.name,
       title: plan?.title || ent.name,
-      goal: plan?.goal || null,
+      goal: broken ?? (plan?.goal || null),
+      ...(broken ? { damaged: broken } : {}),
       cwd: plan?.cwd || null,
       coordinatorTerminal: membersData?.coordinator?.terminal || plan?.coordinator?.terminal || plan?.coordinatorTerminal || null,
       coordinatorProvider: coordProv,
@@ -518,9 +566,8 @@ export function listSwarms(appHome = defaultAppHome(), { cwd = null, activeOnly 
   const out = [];
   for (const ent of entries) {
     if (!ent.isDirectory() || !SWARM_ID_RE.test(ent.name)) continue;
-    const plan = readPlan(appHome, ent.name);
-    const membersData = readMembers(appHome, ent.name);
-    if (!plan && !membersData) continue;
+    const { plan, membersData, damaged: broken } = lookAt(appHome, ent.name);
+    if (!plan && !membersData && !broken) continue;
     const swarmCwd = plan?.cwd ? path.resolve(plan.cwd) : null;
     if (wantCwd && swarmCwd && swarmCwd !== wantCwd) continue;
     const members = membersData?.members ?? {};
@@ -530,7 +577,8 @@ export function listSwarms(appHome = defaultAppHome(), { cwd = null, activeOnly 
     out.push({
       swarmId: ent.name,
       title: plan?.title || ent.name,
-      goal: plan?.goal || null,
+      goal: broken ?? (plan?.goal || null),
+      ...(broken ? { damaged: broken } : {}),
       cwd: plan?.cwd || null,
       createdAt: plan?.createdAt ?? null,
       updatedAt: plan?.updatedAt ?? null,
@@ -662,6 +710,7 @@ export function buildWorkerBrief({
   questDir = '',
   verdictRule = '',
   proofRule = '',
+  lead = null,
 }) {
   const ownershipRule =
     workspace === 'reviewer' || role === 'reviewer' || role === 'verifier'
@@ -682,8 +731,9 @@ export function buildWorkerBrief({
     '2. Context hygiene: write verbose command/build logs to `' + logPath + '` instead of flooding the board.',
     '3. Team communication (via herdr-swarm MCP):',
     `   - Call swarm_read(swarm_id="${swarmId}", reader="${name}") to catch up on board messages.`,
-    `   - When done, blocked, or handing off to a teammate (e.g. @verifier or @coordinator), call swarm_post(swarm_id="${swarmId}", from="${name}", text="...") citing TOUCHED files, proof commands run, and any blockers.`,
+    `   - When done, blocked, or handing off to a teammate (e.g. @verifier or @${lead ?? 'coordinator'}), call swarm_post(swarm_id="${swarmId}", from="${name}", text="...") citing TOUCHED files, proof commands run, and any blockers.`,
     `   - Your final post when finished MUST use kind="done" (swarm_post(..., kind="done")): the plan marks your step complete only from that. Use kind="blocked" when you cannot continue.`,
+    ...(lead ? [`   - Your coordinator is @${lead}: report to and ask @${lead}, not @coordinator.`] : []),
     ...(verdictRule ? [`   - Your test result: ${verdictRule}.`] : []),
     ...(proofRule ? [`   - Your proof: ${proofRule}.`] : []),
     '   - @mentions wake targets automatically via hc send (0 tokens while idle); do not sleep/poll in a loop.',
@@ -704,6 +754,10 @@ export function postNeedsAction(p) {
 }
 
 /** Deterministic 0-token stall diagnosis over members, live hc states, and unread board posts. */
+/** Whether a terminal of `hc ls` still runs. hc says it in `state`; its `reason` (exited, killed, holder_lost, spawn_failed, stopped_by_restart) only says how it ended. */
+export const isLiveTerm = (t) => Boolean(t) && (t.state === undefined || t.state === 'live');
+
+/** Why nobody goes on by itself, or null. `stopped` are those whose terminal is gone before they had finished. An empty `liveMap` means that hc did not answer: then nobody counts as gone. */
 export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordinatorLastReadSeq = 0 }) {
   const activeEntries = Object.entries(members).filter(([, m]) => m && m.status !== 'killed');
   if (!activeEntries.length) return null;
@@ -715,6 +769,9 @@ export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordina
     }
   }
 
+  const gone = new Set(activeEntries.filter(([, m]) => m.terminal && Object.keys(liveMap).length && !isLiveTerm(liveMap[m.terminal])).map(([name]) => name));
+  const stopped = [...gone].filter((name) => !posts.some((p) => p.from === name && ['done', 'review'].includes(p.kind) && p.seq > (members[name].briefSeq ?? 0)));
+
   const unaddressedSeqs = [];
   for (const p of posts) {
     if (Number(p.seq) <= Number(coordinatorLastReadSeq || 0)) continue;
@@ -724,6 +781,7 @@ export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordina
 
   const unreadMentions = {};
   for (const [name, m] of activeEntries) {
+    if (gone.has(name)) continue;
     const lastRead = Number(m.lastReadSeq || 0);
     const seqs = [];
     for (const p of posts) {
@@ -734,7 +792,7 @@ export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordina
     if (seqs.length) unreadMentions[name] = seqs;
   }
 
-  if (!unaddressedSeqs.length && !Object.keys(unreadMentions).length) return null;
+  if (!unaddressedSeqs.length && !Object.keys(unreadMentions).length && !stopped.length) return null;
 
   const parts = [];
   if (unaddressedSeqs.length) parts.push(`unaddressed posts #${unaddressedSeqs.join(', #')}`);
@@ -744,7 +802,11 @@ export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordina
   }
   return {
     stalled: true,
-    reason: `All workers idle with ${parts.join(' and ')}`,
+    reason: [
+      stopped.length ? `@${stopped.join(', @')} stopped: ${stopped.length > 1 ? 'their terminals are' : 'its terminal is'} gone, and nobody comes back by itself` : null,
+      parts.length ? `${!gone.size ? 'All workers idle' : gone.size < activeEntries.length ? 'The others are idle' : 'Nobody is at work,'} with ${parts.join(' and ')}` : null,
+    ].filter(Boolean).join('. '),
+    stopped,
     unaddressedSeqs,
     unreadMentions,
   };

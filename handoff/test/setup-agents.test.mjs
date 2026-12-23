@@ -139,6 +139,7 @@ test('install is idempotent, creates atomic backups, fixes translocated Poo, and
     assert.match(codexToml, /\[mcp_servers\.herdr-simulator\]/);
     assert.match(codexToml, /\[mcp_servers\.herdr-prs\]/);
     assert.match(codexToml, /\[mcp_servers\.herdr-swarm\]/);
+    assert.deepEqual(codexToml.match(/^env_vars = .*$/gm), ['env_vars = ["HC_TERMINAL_ID"]'], 'Codex passes on only the variables it is told to');
     assert.match(codexToml, /\[mcp_servers\.poo\]/);
 
     // Verify agy hooks.json preserved nova-* & revive and added herdr-mods-context

@@ -186,8 +186,14 @@ test('watchdog: only the coordinator process watches; an early pass after swarm_
     await worker.callTool('swarm_post', { swarm_id: plan.swarmId, from: 'cx', text: 'status' });
     await worker.callTool('swarm_read', { swarm_id: plan.swarmId, reader: 'cx' });
     assert.deepEqual(await worker.runWatchdogTick(), []);
+    const alerted = path.join(appHome, 'data', 'herdr-swarm', plan.swarmId, 'watchdog.json');
+    const before = fs.readFileSync(alerted, 'utf8');
+    fs.linkSync(alerted, `${alerted}.link`);
     await worker.callTool('swarm_read', { swarm_id: plan.swarmId, reader: 'coordinator' });
     assert.equal((await worker.runWatchdogTick()).some((a) => a.kind === 'rate-limit'), true);
+    // Replaced whole, never written over: whoever reads it in the middle, or after a crash, has the old one or the new one.
+    assert.match(fs.readFileSync(alerted, 'utf8'), /claude:usage limit again/);
+    assert.equal(fs.readFileSync(`${alerted}.link`, 'utf8'), before);
 
     // A worker process reading with no reader does not start a watchdog.
     rateLimit = { provider: 'claude', message: 'usage limit third' };
@@ -385,6 +391,22 @@ test('swarm_post `to` skips body parsing; codex usage-limit error auto-fails ove
   }
 });
 
+test('diagnoseStall: whoever is gone is not idle but stopped, unless it had finished; hc that does not answer says nothing', () => {
+  const members = { build: { terminal: 't1' }, check: { terminal: 't2' }, done: { terminal: 't3' } };
+  const posts = [{ seq: 1, from: 'done', to: ['coordinator'], kind: 'done', text: 'x' }, { seq: 2, from: 'check', to: ['build', 'done'], kind: 'message', text: 'can you look?' }];
+  const ended = { state: 'finished', status: null, reason: 'stopped_by_restart' };
+  const of = (liveMap, read = 2) => diagnoseStall({ members, liveMap, posts, coordinatorLastReadSeq: read });
+  const all = of({ t1: ended, t2: ended, t3: ended });
+  assert.deepEqual([all.stopped, all.unreadMentions], [['build', 'check'], {}]);
+  assert.match(all.reason, /^@build, @check stopped/);
+  assert.doesNotMatch(all.reason, /idle|@done/);
+  assert.match(of({ t1: ended, t2: ended, t3: ended }, 1).reason, /unaddressed posts #2/);
+  assert.doesNotMatch(of({ t1: ended, t2: ended, t3: ended }, 1).reason, /idle/);
+  const some = of({ t1: ended, t2: { state: 'live', status: 'idle' }, t3: { state: 'live', status: 'idle' } });
+  assert.deepEqual([some.stopped, some.unreadMentions], [['build'], { done: [2] }]);
+  assert.equal(of({ t1: ended, t2: { state: 'live', status: 'working' }, t3: ended }), null, 'as long as somebody works');
+  assert.deepEqual(of({}).stopped, [], 'hc did not answer');
+});
 test('diagnoseStall stays quiet while active and pinpoints unread mentions when idle', () => {
   const members = {
     'auth-fix': { terminal: 't11', status: 'working', lastReadSeq: 1 },
@@ -481,7 +503,7 @@ test('MCP lifecycle, worktree safety guard, 0-token watchdog, and nested /swarm 
     const tools = await srv.handleJsonRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
     assert.deepEqual(
       tools.result.tools.map((t) => t.name),
-      ['swarm_models', 'swarm_list', 'swarm_plan', 'swarm_council', 'swarm_propose', 'swarm_decide', 'swarm_report', 'swarm_add', 'swarm_post', 'swarm_read', 'swarm_switch', 'swarm_kill'],
+      ['swarm_models', 'swarm_list', 'swarm_plan', 'swarm_council', 'swarm_propose', 'swarm_decide', 'swarm_report', 'swarm_add', 'swarm_side_quest', 'swarm_post', 'swarm_read', 'swarm_switch', 'swarm_kill'],
     );
 
     // 1. swarm_plan
@@ -565,7 +587,7 @@ test('MCP lifecycle, worktree safety guard, 0-token watchdog, and nested /swarm 
 
     // 7. swarm_kill safety guard: blocks dirty tree and unmerged commit, allows after merge or force
     fs.writeFileSync(path.join(addAuth.worktreePath, 'auth.ts'), 'export const locked = true;\n');
-    await assert.rejects(() => srv.callTool('swarm_kill', { swarm_id: swarmId, name: 'auth-fix' }), /uncommitted changes/);
+    await assert.rejects(() => srv.callTool('swarm_kill', { swarm_id: swarmId, name: 'auth-fix' }), (e) => /uncommitted changes/.test(e.message) && !/\/\w/.test(e.message) && /Commit and merge.*auth-fix/s.test(e.todo));
 
     execFileSync('git', ['add', 'auth.ts'], { cwd: addAuth.worktreePath });
     execFileSync('git', ['commit', '-m', 'add lock'], { cwd: addAuth.worktreePath });
@@ -602,7 +624,7 @@ test('herdr-swarm stdio MCP responds cleanly to initialize + tools/list + call',
     assert.equal(r.status, 0, r.stderr);
     const lines = r.stdout.trim().split('\n').map((l) => JSON.parse(l));
     assert.equal(lines.length, 3);
-    assert.equal(lines[1].result.tools.length, 12);
+    assert.equal(lines[1].result.tools.length, 13);
     assert.deepEqual(JSON.parse(lines[2].result.content[0].text), { swarms: [] });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -1056,13 +1078,14 @@ test('an approval racing posts, reads, a re-plan and a second propose is never u
 /**
  * Runs `first` in one process and holds it right after it has read `file`, so between its check and its write; then runs
  * `second` in another. The first goes on when the second has ended, or after 4 s: with the lock the second waits for it.
+ * `skip`: how often it reads `file` before it takes the lock.
  */
-async function overlap(q, file, first, second) {
+async function overlap(q, file, first, second, skip = 0) {
   const done = path.join(q.tmp, 'second-ended');
-  const held = `const real = fs.readFileSync; let armed = true;
+  const held = `const real = fs.readFileSync; let armed = true, skip = ${skip};
     fs.readFileSync = function (...a) {
       const out = real.apply(this, a);
-      if (armed && String(a[0]).endsWith(${JSON.stringify(file)})) {
+      if (armed && String(a[0]).endsWith(${JSON.stringify(file)}) && !skip--) {
         armed = false;
         fs.writeSync(1, 'held\\n');
         const nap = new Int32Array(new SharedArrayBuffer(4));
@@ -1084,7 +1107,7 @@ test('lock: what approve, propose, a post and the Council decide still holds whe
     'two approvals at once give one approved post': async () => {
       const q = await questAtCouncil(['w1']);
       q.propose();
-      const ends = await overlap(q, 'p.md', 'await srv.approve(id);', 'await srv.approve(id);');
+      const ends = await overlap(q, 'p.md', 'await srv.approve(id);', 'await srv.approve(id);', 1);
       assert.equal(approvedPosts(q), 1);
       assert.deepEqual(ends.sort(), [0, 1], 'one of them is told there is nothing to approve');
       return q;
@@ -1092,7 +1115,7 @@ test('lock: what approve, propose, a post and the Council decide still holds whe
     'an approval during a second propose is not taken back': async () => {
       const q = await questAtCouncil(['w1']);
       q.propose();
-      assert.deepEqual(await overlap(q, 'p.md', `await srv.callTool('swarm_propose', { swarm_id: id });`, 'await srv.approve(id);'), [0, 0]);
+      assert.deepEqual(await overlap(q, 'p.md', `await srv.callTool('swarm_propose', { swarm_id: id });`, 'await srv.approve(id);', 1), [0, 0]);
       assert.deepEqual([q.plan().stage, q.plan().council.state, approvedPosts(q)], ['forge', 'approved', 1]);
       return q;
     },

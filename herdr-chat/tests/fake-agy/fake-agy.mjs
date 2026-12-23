@@ -182,7 +182,7 @@ rl.on("line", (line) => {
         rawOutput: { output: "old\n", exit_code: 0 },
         content: [{ type: "content", content: { type: "text", text: "old\n" } }],
       });
-      update(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Old answer" } });
+      update(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: process.env.FAKE_AGY_OLD_ANSWER ?? "Old answer" } });
       update(sid, { sessionUpdate: "usage_update", used: 4200, size: 1048576 });
       send({ jsonrpc: "2.0", id: msg.id, result: sessionResult(sid) });
       break;
