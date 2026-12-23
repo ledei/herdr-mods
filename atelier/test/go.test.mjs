@@ -1172,6 +1172,15 @@ test("Back and New together in the real shell", { skip: noChrome, timeout: 24000
     } finally { await tall(""); await alone(); }
   });
 
+  await each("\"by designer\" where \"moved by designer\" has no room, and all of it again where it has", async () => {
+    await went({ zoom: (await cam()).s * 1.05 }, "designer");
+    const cut = () => v.ev(`(() => { const n = document.querySelector(".npill.back .more"); return n.scrollWidth > n.clientWidth; })()`);
+    const at = async (w) => { await wide(w); await v.ev(`document.querySelector(".npill.back .go").focus({ focusVisible: true })`); const p = await shows(`open at ${w} px`, (x) => x.block.w > 0); return [p.text, await cut()]; };
+    for (const [w, text] of [[807, "Back moved by designer"], [280, "Back by designer"], [368, "Back moved by designer"], [280, "Back by designer"], [807, "Back moved by designer"]]) assert.deepEqual(await at(w), [text, false], `${w} px`);
+    assert.equal(await v.ev(`document.querySelector(".npill.back .go").getAttribute("aria-label")`), "Back to where you were. Moved by designer.");
+    await v.ev("document.activeElement.blur()");
+  });
+
   await each("a long name is cut at its end, and Block names each agent that moved you", async () => {
     const long = "An agent with a very long name that never fits in here";
     await went({ board: "Cart.dc.html" }, "bo");

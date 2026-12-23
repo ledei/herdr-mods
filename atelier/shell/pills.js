@@ -51,7 +51,7 @@ function room(side, panels, W, y, high) {
 export function createPills({ view, boards, camera, page, pageName, playing, whole, waiting, goTo, home, goBack, closeBack, block }) {
   const fresh = new Set(); // the files of new boards not seen yet, the oldest first
   let side = null, angle = null, target = [], posing = 0, frame = 0, ring = false;
-  let panels = [], bars = [], size = { W: 0, H: 0, top: TOP }, passed = false;
+  let fits = '', panels = [], bars = [], size = { W: 0, H: 0, top: TOP }, passed = false;
 
   const root = own(document.createElement('div'));
   root.id = 'pills';
@@ -133,7 +133,6 @@ export function createPills({ view, boards, camera, page, pageName, playing, who
     if (h) {
       const { edge, max, y, off } = at, last = h.names.at(-1), and = (names) => (names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : names[0]);
       const told = h.told && `Blocked ${and(h.told)}`;
-      put(undo.querySelector('.more'), h.told?.length > 1 ? `Blocked ${h.told.length} agents` : told ?? `moved by ${last}`);
       undo.setAttribute('aria-label', `Back to where you were. ${told ?? `Moved by ${last}`}.`);
       undo.title = h.told?.length > 1 ? told : '';
       if (h.by.length) {
@@ -142,6 +141,13 @@ export function createPills({ view, boards, camera, page, pageName, playing, who
       } else if (stop === document.activeElement) undo.focus({ preventScroll: true }); // the word goes under the focus
       stop.hidden = !h.by.length;
       undo.style.maxWidth = `${Math.min(OPEN, max - (stop.hidden ? 0 : BLOCK)) - 38}px`; // 38: the cross, apart from Back, and the border
+      const more = undo.querySelector('.more'), say = h.told?.length > 1 ? `Blocked ${h.told.length} agents` : told ?? `moved by ${last}`, key = say + undo.style.maxWidth;
+      if (key !== fits) { // measured once for each text and width: the shorter one where the whole has no room
+        fits = key;
+        put(more, say);
+        const { paddingLeft, paddingRight } = getComputedStyle(undo), room = parseFloat(undo.style.maxWidth) - parseFloat(paddingLeft) - parseFloat(paddingRight) - (undo.querySelector('.main').getBoundingClientRect().right - undo.querySelector('.way').getBoundingClientRect().left);
+        if (!told && more.scrollWidth > room) put(more, `by ${last}`);
+      }
       was.style.cssText = `top:${y}px;--edge:${edge}px;--off:${off}px`;
       put(tell, told ?? `${last} moved your view`);
     } else { put(tell, ''); left(was); }
