@@ -350,7 +350,8 @@ export const writeLists = (appHome, swarmId, lists) => withSwarmLock(appHome, sw
 
 // ---- versions.json: the texts of the plan the team was sent (plan-versions.mjs) ----
 // Not in plan.json, because a session started before Herdr was updated saves that without fields it does not know.
-// { list: the versions, noes: [{ post, why }], excused: [{ n, name, briefSeq, reason }] }.
+// { list: the versions, noes: [{ post, why }], excused: [{ n, name, briefSeq, reason }], kept: [{ file, sha, of, swap }] }, `kept` the
+// plan files that were replaced, `swap` while that is being done.
 export const readVersions = (appHome, swarmId) => ({ list: [], noes: [], excused: [], ...readWhole(swarmPaths(appHome, swarmId).versions, 'The saved versions of the plan') });
 /** The way to change versions.json: like updatePlan. */
 export const updateVersions = (appHome, swarmId, change) => withSwarmLock(appHome, swarmId, () => {

@@ -6,10 +6,12 @@ import { beforeApproval } from './gate.mjs';
 export const teamAnswers = (plan) => plan?.rules >= 2 && plan.approval !== false && plan.recipe !== 'question' && beforeApproval(plan);
 
 const ANSWER = /^(?:[\s*_`>#]|@[a-z0-9_-]+(?![a-z0-9_-])[:,]?)*v(\d{1,6})[ \t*_`]+(fine|change)\b([^]*)$/i;
-/** An answer about a version: { n, verdict, says }, null for any other post. `says` is false when nothing stands beside the verdict. */
+// What may follow the word: "fine?" and "fine-print" are no answer.
+const CLEAR = /^[*_`]*(?:$|[\s,.:;!()\u2013\u2014])(?![\s\p{P}]*\?)/u;
+/** An answer about a version: { n, verdict, says }, null for any other post. `says` is false when it is not clear, or nothing stands beside the verdict. */
 export function readAnswer(text) {
   const [, n, verdict, rest] = ANSWER.exec(String(text ?? '')) ?? [];
-  return n === undefined ? null : { n: Number(n), verdict: verdict.toLowerCase(), says: (rest.match(/[\p{L}\p{N}]+/gu) ?? []).length > 1 };
+  return n === undefined ? null : { n: Number(n), verdict: verdict.toLowerCase(), says: CLEAR.test(rest) && (rest.match(/[\p{L}\p{N}]+/gu) ?? []).length > 1 };
 }
 
 const MOST_CELLS = 4_000_000;
@@ -37,25 +39,27 @@ export function changedLines(before, after) {
   return out;
 }
 
-/** The lines that went and stand nowhere in the new text: a line that only moved is not lost. */
+/** The lines that went and of which the new text has fewer copies, indentation included: a line that only moved is not lost. */
 export const lostLines = (before, after) => {
-  const there = new Set(after.split('\n').map((l) => l.trim()));
-  return changedLines(before, after).filter((l) => l.sign === '-' && l.text.trim() && !there.has(l.text.trim()));
+  const fewer = new Map();
+  for (const l of before.split('\n')) fewer.set(l, (fewer.get(l) ?? 0) + 1);
+  for (const l of after.split('\n')) fewer.set(l, (fewer.get(l) ?? 0) - 1);
+  return changedLines(before, after).filter((l) => l.sign === '-' && l.text.trim() && fewer.get(l.text) > 0);
 };
 
 const MOST_SHOWN = 12_000; // characters: a message to an agent travels as one argument of a command
 /** Whether showLines leaves nothing out. */
 export const fitsWhole = (lines) => lines.reduce((sum, l) => sum + l.text.length + 12, 0) <= MOST_SHOWN;
-/** Changed lines as a block for a post, in a fence that no line of the plan closes. */
-export function showLines(lines) {
+/** Changed lines as a block for a post, or all of them with `most` Infinity, in a fence that no line of the plan closes. */
+export function showLines(lines, most = MOST_SHOWN) {
   const shown = [];
   let size = 0;
   for (const l of lines) {
     size += l.text.length + 12;
-    if (size > MOST_SHOWN) break;
+    if (size > most) break;
     shown.push(`${String(l.at).padStart(4)} ${l.sign} ${l.text}`);
   }
-  const fence = '`'.repeat(Math.max(2, ...lines.flatMap((l) => l.text.match(/`+/g) ?? []).map((run) => run.length)) + 1);
+  const fence = '`'.repeat(shown.reduce((long, l) => (l.match(/`+/g) ?? []).reduce((n, run) => Math.max(n, run.length), long), 2) + 1);
   return [`${fence}diff`, ...shown, fence, ...(shown.length < lines.length ? [`and ${lines.length - shown.length} more changed lines, too many for one message.`] : [])].join('\n');
 }
 
