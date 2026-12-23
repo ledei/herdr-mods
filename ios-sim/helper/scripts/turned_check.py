@@ -103,7 +103,9 @@ for _ in range(4):  # a simulator that just booted may not open it the first tim
         continue
     if until(lambda: loads, 5):
         break
-until(frame, 20)  # Safari's first start on a new simulator is slow
+if not until(frame, 5):  # on a new simulator Safari's first-start tip lies over the page: a tap closes it
+    sim("tap", "10", "69")
+    until(frame, 5)
 time.sleep(1)
 
 try:
