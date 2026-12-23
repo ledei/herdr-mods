@@ -12,7 +12,7 @@ import { init as initVariants } from './variants.js';
 import { init as initCapture } from './capture.js';
 import { createWarmTooltips } from './tooltip.js';
 import { createPagePicker } from './pages.js';
-import { frames, watchPerson } from './stepin.js';
+import { frames, halfTyped, watchPerson, watchShell } from './stepin.js';
 import { createMarks } from './marks.js';
 import { ROOM, createPills } from './pills.js';
 import { createMoves } from './moves.js';
@@ -225,7 +225,7 @@ function annotateDown(e) {
 }
 // The person moves the view, or fits it, or goes to another page: what an agent does with it ends first.
 const mine = () => turns?.mine();
-view.addEventListener('pointerdown', () => { if (turns?.moving()) mine(); else camera?.stop(); }, true);
+view.addEventListener('pointerdown', () => camera?.stop(), true); // an agent's has stopped by now (watchShell)
 view.addEventListener('pointerdown', (e) => {
   if (moreOpen) setMoreOpen(false);
   if ((e.button !== 0 && e.button !== 1) || full) return; // Play full screen: the gutter holds the board
@@ -571,6 +571,7 @@ const steppedIn = watchPerson({
   stepIn: async () => { if (boards) await api.json('POST', '/__atelier/stepin', { canvas: canvas.id }); },
   hand: (kind, frame) => { if (kind === 'press') turns.press(frame); else if (kind === 'release') turns.release(frame); else turns.used(); },
 });
+watchShell((kind) => turns?.shell(kind));
 const pagePicker = createPagePicker({
   button: $('pages'),
   popover: $('pages-pop'),
@@ -584,8 +585,8 @@ function tabs() {
 
 // ---------- pages ----------
 function showPage(pid, focus) {
+  tweaks?.leave();
   if (page !== undefined) cams.set(page, camera.get());
-  pagePicker.setOpen(false);
   closeMenu(false);
   if (pid !== page) marks.clear();
   page = pid;
@@ -852,7 +853,7 @@ async function main() {
     camera: { ...camera, frame, width: () => camera.size().W, jump: camera.set, on: (rect, zoom) => () => camera.on(typeof rect === 'function' ? rect() : rect, { ...ROOM, zoom })(),
       whole: (zoom) => () => camera.on(boards.bounds(), { ...pageRoom(), zoom })() },
     playing: () => tool === 'none', whole: () => Boolean(full), alive: (w) => frames().some((f) => f.contentWindow === w),
-    hand: () => (drag ? 'The person holds the canvas' : stroke.on ? 'The person is drawing' : comments.isOpen() ? 'The person has a comment box open' : null),
+    hand: () => (drag ? 'The person holds the canvas' : stroke.on ? 'The person is drawing' : comments.isOpen() ? 'The person has a comment box open' : halfTyped() ? 'The person has typed something that isn\'t saved yet' : null),
   });
   marks = createMarks({ layer, boards, camera, page: shown, only: () => full?.b ?? null, tell: (by) => post({ type: 'marks', by }) });
   marks.draw(); // a page that loads again has none: the mod hears it

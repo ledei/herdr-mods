@@ -231,7 +231,8 @@ export function init({ layer, canvas, boardsUrl, boards, camera, page, selected,
   const togglePanel = () => setPanelOpen(panel.hidden);
   const closePanel = () => setPanelOpen(false);
   const isOpen = () => !panel.hidden;
-  let picked = null, naming = false, noteText = '', copied = null; // copied: the kopia's folder, while its note shows
+  let picked = null, naming = null, // naming: the field for a checkpoint's name, one and the same while the panel is drawn again
+    noteText = '', copied = null; // copied: the kopia's folder, while its note shows
   function note(t) { noteText = t; const n = panel.querySelector('.vnote'); if (n) n.textContent = t; }
 
   async function renderPanel() {
@@ -245,19 +246,20 @@ export function init({ layer, canvas, boardsUrl, boards, camera, page, selected,
     const cps = data.checkpoints || [], list = (data.versions || []).map((ts, i) => ({ ts, n: i + 1 })).reverse();
     if (!list.some((v) => v.ts === picked)) picked = list[0]?.ts ?? null;
     const head = html('div', 'vhead', `${HISTORY}<b>Versions</b>`);
-    if (naming) {
-      const f = el('input', 'vname');
+    const inName = naming && (naming === document.activeElement || !naming.isConnected);
+    if (naming) head.append(naming);
+    else head.append(button('ghost small', 'Checkpoint', () => {
+      const f = naming = el('input', 'vname');
       f.placeholder = 'Name this checkpoint'; f.maxLength = 120;
       f.onkeydown = async (e) => {
-        if (e.key === 'Escape') { naming = false; return renderPanel(); }
+        if (e.key === 'Escape') { naming = null; return renderPanel(); }
         if (e.key !== 'Enter') return;
-        naming = false;
-        try { const cp = await post('/__agent/checkpoint', { label: f.value.trim() }); noteText = `Checkpoint "${cp.label}" saved`; } catch (err) { noteText = err.message; }
+        naming = null;
+        try { const cp = await post('/__agent/checkpoint', { label: f.value.trim() }); noteText = `Checkpoint "${cp.label}" saved`; } catch (err) { naming = f; noteText = err.message; }
         renderPanel();
       };
-      head.append(f);
-      setTimeout(() => f.focus());
-    } else head.append(button('ghost small', 'Checkpoint', () => { naming = true; renderPanel(); }));
+      renderPanel();
+    }));
     const closeBtn = button('pclose', '', () => closePanel(), X);
     closeBtn.setAttribute('aria-label', 'Close Versions');
     head.append(closeBtn);
@@ -305,6 +307,7 @@ export function init({ layer, canvas, boardsUrl, boards, camera, page, selected,
       el('div', 'vsub', file ? stem(file) : 'Select a board to see its versions.'),
       ...(file && !rows.length ? [el('div', 'vempty dim', 'No versions yet. One is kept before every change.')] : rows), acts,
       el('div', 'vsub', 'Checkpoints'), ...(cpRows.length ? cpRows : [el('div', 'vempty dim', 'None yet.')]), foot, msg);
+    if (inName) naming.focus();
   }
 
   // ---------- events ----------

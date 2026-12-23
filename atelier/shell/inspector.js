@@ -26,6 +26,7 @@ export function createInspector({ canvas, onClose = () => {}, onAddToChat = null
   panel.hidden = true;
   document.body.append(panel);
 
+  const typing = () => Boolean(document.activeElement?.matches?.('.ipanel .ifield'));
   async function load() {
     const want = cur, k = ++n;
     if (!want || !wantedOpen) return;
@@ -35,9 +36,9 @@ export function createInspector({ canvas, onClose = () => {}, onAddToChat = null
       loadedId = want.id;
       data = d;
       // A field being typed in keeps what is typed (a hot swap re-reads the element); the next change uses the new sha.
-      if (!document.activeElement?.matches?.('.ipanel .ifield')) render();
+      if (!typing()) render();
     } catch (e) {
-      if (k === n) { data = null; render(e.message); }
+      if (k === n && !typing()) { data = null; render(e.message); }
     }
   }
 
@@ -48,16 +49,19 @@ export function createInspector({ canvas, onClose = () => {}, onAddToChat = null
   // now: the element is read again and the refusal stays under its field until that field is changed again.
   let chain = Promise.resolve();
   const errors = new Map(); // field label → why the last change was refused
-  const commit = (edit, label) => { chain = chain.then(() => send(edit, label)); return chain; };
-  async function send(edit, label) {
-    errors.delete(label);
+  // The element is the one it was typed for: another may be shown by the time it is sent.
+  const commit = (edit, label) => { const to = data; chain = chain.then(() => send(to, edit, label)); return chain; };
+  const leave = () => { if (panel.contains(document.activeElement)) document.activeElement.blur(); }; // saves what is typed
+  async function send(to, edit, label) {
+    const here = data?.id === to.id, at = here ? data : to; // still shown: with what was read last
+    if (here) errors.delete(label);
     try {
-      const r = await api.json('POST', '/__atelier/edit', { canvas, expectSha: data.sha, edits: [{ id: data.id, ...edit }] });
-      data = { ...data, sha: r.sha };
-      const next = r.ids?.[data.id];
-      if (next && next !== cur.id) cur = { ...cur, id: next };
+      const r = await api.json('POST', '/__atelier/edit', { canvas, expectSha: at.sha, edits: [{ id: at.id, ...edit }] });
+      const next = r.ids?.[at.id] ?? at.id;
+      if (data === at && next !== cur.id) cur = { ...cur, id: next };
+      Object.assign(at, { sha: r.sha, id: next });
     } catch (e) {
-      errors.set(label, e.status === 409 ? 'The file changed since this was read (another edit). It is read again now: check it and change it once more.' : e.message);
+      if (data === at) errors.set(label, e.status === 409 ? 'The file changed since this was read (another edit). It is read again now: check it and change it once more.' : e.message);
     }
     notes();
     await load();
@@ -73,6 +77,7 @@ export function createInspector({ canvas, onClose = () => {}, onAddToChat = null
     const i = el('input', 'ifield');
     i.type = 'text';
     i.value = value ?? '';
+    i.defaultValue = i.value; // other text isn't saved yet (stepin.js)
     if (placeholder != null) i.placeholder = String(Math.round(placeholder));
     i.setAttribute('aria-label', label);
     i.spellcheck = false;
@@ -91,7 +96,7 @@ export function createInspector({ canvas, onClose = () => {}, onAddToChat = null
     if (kind === 'colour') {
       const sw = el('input', 'iswatch');
       sw.type = 'color';
-      sw.value = value && HEX.test(value) ? long(value) : '#000000';
+      sw.value = sw.defaultValue = value && HEX.test(value) ? long(value) : '#000000';
       sw.disabled = !data.style;
       sw.setAttribute('aria-label', `${label} colour`);
       sw.style.setProperty('--c', value || 'transparent');
@@ -148,12 +153,14 @@ export function createInspector({ canvas, onClose = () => {}, onAddToChat = null
   return {
     show(s) {
       const same = s && cur && s.id === cur.id && s.board === cur.board;
+      if (!same) leave();
       cur = s && s.id ? s : null;
       if (!cur) wantedOpen = false;
       if (!same) { data = null; loadedId = null; errors.clear(); render(); if (wantedOpen && cur) load(); }
       else if (s.bbox) cur = { ...cur, bbox: s.bbox };
     },
     setOpen(on) {
+      if (!on) leave();
       wantedOpen = Boolean(on) && Boolean(cur);
       render();
       if (wantedOpen && cur && loadedId !== cur.id) load();
@@ -161,7 +168,7 @@ export function createInspector({ canvas, onClose = () => {}, onAddToChat = null
     isOpen: () => wantedOpen && Boolean(cur),
     setChatMode(on) {
       chatMode = Boolean(on);
-      if (wantedOpen && cur) render();
+      if (wantedOpen && cur && !typing()) render();
     },
     refresh(file) {
       if (!cur || cur.board !== file) return;
