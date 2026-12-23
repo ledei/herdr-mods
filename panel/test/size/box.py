@@ -1,6 +1,6 @@
 """Runs in the test box (box.sh): the real herdr-panel, panel-header and Herdr, with real mouse drags.
 First that the mouse has hold of the edge (or it stops), then what Herdr itself does, the three cases, and the edges."""
-import json, os, subprocess, sys, time
+import json, os, re, subprocess, sys, time
 
 if not os.path.exists("/.dockerenv"):
     sys.exit("box.py drags the mouse and restarts Herdr: it runs in the test box only (box.sh)")
@@ -225,6 +225,8 @@ def px(v):
 
 
 print(sh("herdr-app", "--version").stdout.strip())
+with open(f"{HOME}/mods/panel-header/main.js") as f:
+    DRAG_MS = int(re.search(r"^const DRAG_MS = (\d+);", f.read(), re.M)[1])  # the limit is the code's own
 with open(f"{HOME}/layouts/herdr-mods-main.json") as f:
     tree = json.load(f)
 row, side = parent(tree, "panel"), next((c for c in tree["children"] if c.get("type") == "column"), None)
@@ -271,8 +273,7 @@ def watch_drag(what, wrote, rest, by):
     print("   between two values:", f"{min(gaps)} to {max(gaps)} ms" if gaps else "only one value")
     check(f"{what}: only '{wrote}' gets px", None not in values and all(px(x.get(rest)) is None for x in new))
     check(f"{what}: the values go one way", None not in values and values == sorted(values, reverse=values[0] > values[-1]))
-    # panel-header holds a request back for 1 s after a change: a slower drag looks finished to it
-    check(f"{what}: never more than 1 s between two values", not gaps or max(gaps) < 1000)
+    check(f"{what}: never {DRAG_MS} ms between two values, or the drag looks finished", not gaps or max(gaps) < DRAG_MS)
 
 
 watch_drag("another panel shown", "panel", "main", -60)
@@ -395,6 +396,31 @@ result = {}
 drag(80, middle=lambda: result.update(size(420, "--asked", t=here)))
 w2 = width()
 check("a request in the middle of a drag: the drag stays", "dragged" in result.get("no", ""), result)
+
+# The person holds the edge still for 2 seconds, an agent asks, and they drag on.
+person(400)
+n, x = len(seen()), round(place()["rect"]["x"]) + grab
+p = mouse(["move", x - 30, 400, x, 400, 6], ["sleep", 0.2], ["press"], ["move", x, 400, x - 40, 400, 20], ["sleep", 2.3], ["move", x - 40, 400, x - 80, 400, 40], ["sleep", 0.3], ["lift"])
+while width() < 436:
+    if p.poll() is not None:
+        stop("the drag missed the edge")
+time.sleep(1.5)
+asked = int(time.time() * 1000)
+agent = subprocess.Popen([f"{HOME}/bin/herdr-panel", "size", "360", "--asked"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, "HC_TERMINAL_ID": here})
+drawn = []
+while p.poll() is None or agent.poll() is None:
+    drawn.append(width())
+said = agent.stderr.read().strip() or agent.stdout.read().strip()
+time.sleep(1.5)
+new = [(line["t"] - asked, px(line.get("panel"))) for line in seen()[n:]]
+print("   layout() (ms from the request: px):", new, "drawn from then on:", list(dict.fromkeys(drawn)), "the agent got:", said)
+quiet, after = [-t for t, _ in new if t < 0], [t for t, _ in new if t >= 0]
+if not quiet or min(quiet) < 1100 or not after:
+    stop("the request did not come while the edge was held still: this shows nothing")
+check("held still for 2 s: the edge does not move under the hand", drawn == sorted(drawn) and min(drawn) >= 436, drawn[:3])
+w2 = width()
+check("the agent is refused, and the width they let go at is theirs", "dragged" in said and abs(w2 - 480) <= 6, (w2, said))
+time.sleep(DRAG_MS / 1000)
 
 size(450, "--asked", t=here)
 show_panel("atelier")

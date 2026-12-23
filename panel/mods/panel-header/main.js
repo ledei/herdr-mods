@@ -22,6 +22,7 @@ const OWNER_OPS = new Set(["take", "release", "takeback", "allow"]);
 const TYPING_MS = 3000;
 const WAKE_MS = 120000; // Continue while a chat's host restarts: its new terminal is woken when it comes, this long
 const HOLD_MS = 10000; // a width request waits this long for the person to stop typing or dragging
+const DRAG_MS = 3000; // a drag is over this long after its last value: Herdr does not say that the button is down, and gives a value only about twice a second
 const SEEN_MS = 500; // a drag is seen up to this much later than it was made
 const PAUSE_GRACE_MS = 60000; // a pause filed while the header was reloading still counts
 
@@ -256,7 +257,7 @@ export default class PanelHeader extends View {
     }
     if (!back && w.dragAt > (req.at ?? 0) + SEEN_MS) return { no: "The person dragged the side panel's edge after you asked, so their width stays." };
     if (this.typing()) return { wait: "The person is typing in a chat" };
-    if (now - w.dragAt < 1000) return { wait: "The person is dragging the side panel's edge" };
+    if (now - w.dragAt < DRAG_MS) return { wait: "The person is dragging the side panel's edge" };
     if (back) return { back: true };
     if (busy(w, layoutName, now, req.ref) || now - this.sizeSent.at < 300) return { wait: "Another change of the width is on its way" };
     let vp = null;

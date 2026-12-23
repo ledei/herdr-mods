@@ -147,6 +147,36 @@ test("it waits while the person types, 10 seconds at most; back waits too", asyn
   }
 });
 
+test("a slow drag is one drag: its values can be 1.1 and 2.5 seconds apart, and nothing moves until 3 seconds after the last", async () => {
+  for (const gap of [1100, 2500]) for (const what of [900, "back"]) {
+    const w = new World(), asked = [];
+    await w.size(700);
+    await w.go(5000);
+    for (const px of [690, 680, 670]) {
+      w.drag(px); await w.go(gap - 100);
+      asked.push(w.file_({ width: what, terminal: "t5", asked: true })); // late in the gap: the mouse still holds the edge
+      await w.go(100);
+      assert.equal(w.drawn, px, `${what}, ${gap} ms after a value`); assert.equal(w.answer(asked.at(-1)), null, "it waits");
+    }
+    const left = 3000 - gap; // since the last value
+    await w.go(left - 100);
+    assert.equal(w.drawn, 670); assert.equal(w.answer(asked[2]), null, "not yet");
+    await w.go(1200);
+    assert.equal(w.answer(asked[2])?.ok, true); assert.equal(w.drawn, what === "back" ? 670 : 900);
+    if (what === 900) assert.match(w.answer(asked[0]).reason, /after you asked/); // two values came after it, the last one much later
+    await w.size("back"); await w.go(1000); assert.equal(w.drawn, 670, "the width the person let go at is theirs");
+  }
+});
+
+test("back waits 10 seconds at most for a drag that goes on", async () => {
+  const w = new World();
+  await w.size(700); await w.go(5000);
+  w.drag(699); await w.go(100);
+  const ref = w.file_({ width: "back", terminal: "t5" });
+  for (let i = 0; i < 6; i++) { await w.go(2000); w.drag(690 - i); }
+  assert.equal(w.answer(ref)?.ok, false); assert.match(w.answer(ref).reason, /is dragging/); assert.equal(w.drawn, 685);
+});
+
 test("every check is made again right before the width changes", async () => {
   const changes = {
     typing: (w) => w.type(), chat: () => { host.spaces = [{ id: "s1", active: true, tabs: [{ id: "tab1", active: false }, { id: "tab2", active: true }] }]; },
