@@ -149,3 +149,55 @@ test('a new session that takes the coordinator\'s seat while an agent is being s
   const { coordinator, members } = readMembers(s.appHome, s.id);
   assert.deepEqual([coordinator.terminal, coordinator.chatId, coordinator.sessionFile, members.build.status], ['t2', undefined, undefined, 'working']);
 });
+
+// ---- A quest whose list of agents is damaged, beside the one the person approves ----
+
+/** A quest that waits for the approval, beside one whose list of agents is `list`, and the running host of the chat in t51. */
+async function besideDamaged(t, list = '{"half":') {
+  const s = await setup().start();
+  await s.call('swarm_propose');
+  const other = path.join(s.appHome, 'data', 'herdr-swarm', 'old-quest-0000');
+  fs.mkdirSync(other);
+  fs.writeFileSync(path.join(other, 'plan.json'), JSON.stringify({ id: 'old-quest-0000', title: 'Old', stage: 'forge' }));
+  fs.writeFileSync(path.join(other, 'members.json'), list);
+  const host = spawn(process.execPath, [PARENT, 'sleep', '60'], { env: s.env, stdio: 'ignore' });
+  t.after(() => host.kill());
+  await new Promise((r) => host.once('spawn', r));
+  chatFile(s, 'c-51', { terminal: 't51', pid: host.pid });
+  return { s, host };
+}
+const asPerson = (s, srv, terminal) => [['approve', () => srv.approve(s.id, { terminal })], ['pause', () => srv.pause(s.id, { terminal })], ['post', () => srv.personPost(s.id, 'hello', { terminal })], ['resume', () => srv.pause(s.id, { terminal, resume: true })]];
+
+test('the agents of a quest whose list is damaged are still no person: what comes from a chat is refused, and the quest is named', async (t) => {
+  const { s, host } = await besideDamaged(t);
+  const inChat = { parentCommand: () => 'node', parentPids: () => [process.pid, host.pid] };
+  const outside = { parentCommand: () => 'node', parentPids: () => [process.pid] };
+  for (const [who, terminal, more] of [['by its terminal', 't51', outside], ['by the chat above it, without a terminal id', undefined, inChat], ['by the chat above it, with another terminal id', 't77', inChat]]) {
+    for (const [what, act] of asPerson(s, s.make(terminal, more), terminal)) {
+      await assert.rejects(act(), (e) => /^Only the person .*list of agents of quest "old-quest-0000" cannot be read.*A person uses the Quest panel\.$/.test(e.message) && /old-quest-0000\/members\.json/.test(e.todo), `${what}, ${who}`);
+    }
+  }
+  const cli = await s.cli(['approve', s.id], { HC_TERMINAL_ID: 't51' });
+  assert.deepEqual([cli.ok, /"old-quest-0000" cannot be read/.test(cli.error)], [false, true], cli.error);
+  assert.deepEqual([s.plan().stage, s.run().pause, s.posts().filter((p) => p.text === 'hello')], ['council', null, []], 'and nothing happened');
+});
+
+test('a damaged list of agents never stops the person: the button, a plain shell and a Mac too busy to answer get through', async (t) => {
+  for (const [who, terminal, more] of [
+    ['the button, in a Herdr opened from the terminal of an agent', 't51', (pid) => ({ parentCommand: () => '/Applications/Herdr.app/Contents/MacOS/Herdr\n', parentPids: () => [process.pid, pid] })],
+    ['a shell in Herdr', 't77', () => ({ parentCommand: () => '-zsh', parentPids: () => [process.pid] })],
+    ['a shell outside Herdr', undefined, () => ({ parentCommand: () => '-zsh', parentPids: () => [process.pid] })],
+    ['ps says nothing at all', 't51', () => ({ parentCommand: () => '', parentPids: () => [], hostCommandRe: /(?!)/ })],
+    ['ps does not say who started this', 't51', (pid) => ({ parentCommand: () => '', parentPids: () => [process.pid, pid] })],
+  ]) {
+    const { s, host } = await besideDamaged(t);
+    for (const [what, act] of asPerson(s, s.make(terminal, more(host.pid)), terminal)) await assert.doesNotReject(act(), `${what}, ${who}`);
+    assert.deepEqual([s.plan().stage, s.run().pause.you], ['forge', null], who);
+  }
+});
+
+test('with every list readable a chat goes by its seat alone, as before', async (t) => {
+  const { s } = await besideDamaged(t, JSON.stringify({ coordinator: { terminal: 't50' }, members: {} }));
+  const srv = s.make('t51', { parentCommand: () => 'node', parentPids: () => [process.pid] });
+  for (const [what, act] of asPerson(s, srv, 't51')) await assert.doesNotReject(act(), what);
+});

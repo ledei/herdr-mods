@@ -2104,13 +2104,18 @@ export function createServer({
   // Herdr was opened from an agent's terminal and passes that terminal's id on.
   function refuseAgent(terminal, only = 'Only the person approves a plan', instead = 'wait for the approval instead') {
     const quests = listSwarms(appHome);
-    // A quest whose agents cannot be read must not stop the person in another one.
-    const nameIn = (id, at, mine) => { try { return seatIn(id, at, mine); } catch { return null; } };
+    const unread = new Map(); // quest -> why its agents cannot be read
+    const nameIn = (id, at, mine) => { try { return seatIn(id, at, mine); } catch (e) { unread.set(id, e); return null; } };
     const seatOf = (at, mine) => quests.map((s) => ({ at, id: s.swarmId, name: nameIn(s.swarmId, at, mine) })).find((x) => x.name);
     // A Mac that is too busy to answer here must not stop the person, so no answer refuses nobody.
-    const seat = (terminal && seatOf(terminal, chatIdentity({ terminal }))) || chatsAbove().map((r) => seatOf(r.terminal, { chatId: r.chatId, sessionFile: r.sessionFile })).find(Boolean);
-    if (!seat || startedByApp()) return;
-    throw new Error(`${only}, in the Quest panel. This terminal (${seat.at}) belongs to @${seat.name} of quest "${seat.id}": ${instead}.`);
+    const own = terminal ? chatIdentity({ terminal }) : {};
+    const around = chatsAbove();
+    const seat = (terminal && seatOf(terminal, own)) || around.map((r) => seatOf(r.terminal, { chatId: r.chatId, sessionFile: r.sessionFile })).find(Boolean);
+    // The agents of a quest that cannot be read could be anybody, so a chat may be one of them. Never a plain shell.
+    const [quest, why] = (!seat && (own.chatId || around.length) && [...unread][0]) || [];
+    if (!(seat || quest) || startedByApp()) return;
+    if (seat) throw new Error(`${only}, in the Quest panel. This terminal (${seat.at}) belongs to @${seat.name} of quest "${seat.id}": ${instead}.`);
+    if (app === false) throw Object.assign(new Error(`${only}, in the Quest panel. This runs in an agent's chat, and the list of agents of quest "${quest}" cannot be read, so it may be one of them: ${instead}. A person uses the Quest panel.`), { todo: why.todo });
   }
 
   // CLI only (not a tool): the person's approval, from the Quest panel. `sha` is the sha256 of the plan text the person is
