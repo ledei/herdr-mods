@@ -17,12 +17,16 @@ export const OUT_LINE_H = LINE_H - 1; // a tool's output (outputTail, codeview.j
 
 // The kit's selection spans every selectable view on screen, so while the Pinned card has the marking
 // (pins.js marking) the chat's text can't be marked. Each render that draws chat text says first (main.js, codeview.js).
-let chatText = true;
-export const holdChatText = (held) => { chatText = !held; };
+// `onMark(id, selection)`: what a chat view has marked, for the card to leave a marking alone (pins.js chatMark).
+let chatText = true, chatMarked = null;
+export const holdChatText = (held, onMark) => { chatText = !held; chatMarked = onMark; };
 
 // `onLink(url, cx)`: a click on a link in it (the chat's openLink: a web page, or a local file in the editor).
-export function prose(id, text, onLink, selectable = chatText) {
-  const view = TextView.markdown(id, text).selectable(selectable);
+export function prose(id, text, onLink, selectable) {
+  let view = TextView.markdown(id, text).selectable(selectable ?? chatText);
+  // Only the chat's own views say (the card passes `selectable`); an app without the callback needs none.
+  const mark = selectable === undefined && chatMarked;
+  if (mark && view.on_selection_change) view = view.on_selection_change((s) => mark(id, s));
   return onLink ? view.on_link_click((url, cx) => onLink(url, cx)) : view;
 }
 

@@ -45,7 +45,8 @@ export class CodeView extends View {
   render() {
     const p = this.p;
     if (p.markdown != null) {
-      holdChatText(owners.get(p.owner)?.pinCard.holds);
+      const card = owners.get(p.owner)?.pinCard;
+      holdChatText(card?.holds, card?.chatMark);
       return markdown(p.id, p.markdown, (url, cx) => owners.get(p.owner)?.openLink(url, cx));
     }
     const t = theme();

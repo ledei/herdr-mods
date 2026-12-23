@@ -1866,9 +1866,9 @@ export default class HerdrChat extends View {
       case "mode": return toggle("permission", () => this.openModePicker(cx));
       case "cycleMode": return this.cycleMode(cx);
       case "stop": {
-        // Off macOS Ctrl+C also copies. With the pointer on Pinned the chat's marking is hidden (pins.js),
-        // so there is nothing to copy and the key lands here: it must not stop the agent.
-        const copy = !command && !PLATFORM.mac && this.pinCard.holds
+        // Off macOS Ctrl+C also copies. Where the pointer on Pinned hides the chat's marking (pins.js hides),
+        // there is nothing to copy and the key lands here: it must not stop the agent.
+        const copy = !command && !PLATFORM.mac && this.pinCard.hides
           && shortcuts().stop?.some((k) => firstKeystroke(k, false) === "ctrl-c");
         if (copy) {
           // The composer's button is Stop only while nothing is typed (composer.js).
@@ -4031,7 +4031,7 @@ export default class HerdrChat extends View {
   render(cx) {
     if (this.viewer) return this.viewer.render(cx);
     if (this.termbar) return this.termbar.render(cx);
-    holdChatText(this.pinCard.holds); // rich.js: before any of the chat's text is drawn
+    holdChatText(this.pinCard.holds, this.pinCard.chatMark); // rich.js: before any of the chat's text is drawn
     this.revive(cx);
     // The host's hidden pane took the focus (agent.focus, the agents list, cmd-]): a
     // focus change re-renders, so give it back now, not on the next tick.
