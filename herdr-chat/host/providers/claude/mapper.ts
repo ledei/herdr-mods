@@ -2,6 +2,7 @@
 // feeds it records (and tells it what it sent) and forwards what comes out.
 // Control requests and responses are the adapter's.
 import type { NormalizedEvent, EventOf, AssistantBlock, ImageBlock, StopReason, Usage, UsageLimit } from "../types.ts";
+import { sentFiles } from "./sentfiles.ts";
 import { isRateLimitMessage, parseResetDurationMs } from "../quota.ts";
 import { ClaudePlans } from "./plans.ts";
 import { ClaudeTasks } from "./tasks.ts";
@@ -128,6 +129,8 @@ export class ClaudeMapper {
   aborting = false;
   /** Set by the adapter: the CLI emits session_state_changed (the env flag took). */
   sawStates = false;
+  /** Files sent while a message is still being written: shown after it, or they would replace its text. */
+  private sentLater: NormalizedEvent[] = [];
   running = false;
   totalCost = 0;
   contextWindow: number | null = null;
@@ -213,11 +216,12 @@ export class ClaudeMapper {
     const aborted = this.aborting;
     this.aborting = false;
     this.msg = null;
+    const sent = this.sentLater.splice(0);
     if (this.suppressRun) {
       this.suppressRun = false;
-      return [];
+      return sent;
     }
-    return [{ type: "run_settled", aborted }];
+    return [...sent, { type: "run_settled", aborted }];
   }
 
   /** A record's events, each followed by the plan event it makes. */
@@ -361,6 +365,7 @@ export class ClaudeMapper {
     const m = this.msg;
     if (!m) return [];
     this.msg = null;
+    const sent = this.sentLater.splice(0);
     const max = Math.max(-1, ...m.blocks.keys());
     const content: (AssistantBlock | null)[] = [];
     for (let i = 0; i <= max; i++) {
@@ -372,7 +377,7 @@ export class ClaudeMapper {
     }
     const stop = m.stop ? STOP[m.stop] ?? "stop" : undefined;
     const usage = usageOf(m.usage);
-    return [{ type: "assistant_end", content, ...(stop ? { stopReason: stop } : {}), ...(usage ? { usage } : {}), ...(m.model ? { model: m.model } : {}) }];
+    return [{ type: "assistant_end", content, ...(stop ? { stopReason: stop } : {}), ...(usage ? { usage } : {}), ...(m.model ? { model: m.model } : {}) }, ...sent];
   }
 
   // ---------------------------------------------------------------- assistant records
@@ -494,6 +499,8 @@ export class ClaudeMapper {
       const declined = m?.permission_decision?.decision === "reject" || m?.non_execution_kind === "permission-rule";
       const name = this.toolNames.get(String(b.tool_use_id)) ?? "tool";
       out.push(toolEnded(b, name, rec.tool_use_result, declined, parent));
+      const sent = parent ? null : sentFiles(name, rec.tool_use_result);
+      if (sent) (this.msg ? this.sentLater : out).push(sent);
     }
     return out;
   }

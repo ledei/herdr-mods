@@ -171,6 +171,11 @@ export class Terminal {
     input.resume();
   }
 
+  /** Reads no more, and leaves the terminal as it is: what is typed now waits there for the host that takes over. */
+  leave(): void {
+    this.input?.pause();
+  }
+
   close(): void {
     if (this.isTty) {
       this.out.write("\u001b[?2004l");

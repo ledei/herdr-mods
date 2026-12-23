@@ -6,6 +6,7 @@
 import { existsSync } from "node:fs";
 import { basename, join, dirname } from "node:path";
 import { readTranscript, promptText } from "./sessions.ts";
+import { sentFiles } from "./sentfiles.ts";
 import { imagesOf, isToolCall, serverToolEnded, textOf, toolEnded, usageOf } from "./mapper.ts";
 import type { NormalizedEvent, AssistantBlock, StopReason } from "../types.ts";
 
@@ -136,6 +137,8 @@ function emitRecords(records: Rec[], ctx: Ctx, parent?: string): void {
         const declined = r.permissionDecision?.decision === "reject" || r.toolDenialKind === "permission-rule";
         const name = ctx.names.get(String(b.tool_use_id)) ?? "tool";
         ctx.out.push({ ...toolEnded(b, name, r.toolUseResult, declined, parent), ...t });
+        const sent = parent ? null : sentFiles(name, r.toolUseResult);
+        if (sent) ctx.out.push({ ...sent, ...t });
         // A subagent's own steps live in their own file, nested under its card.
         const agentId = r.toolUseResult?.agentId;
         if ((name === "Agent" || name === "Task") && typeof agentId === "string") {
@@ -176,15 +179,18 @@ export function historyEvents(path: string, upTo?: string): NormalizedEvent[] {
 /**
  * The person's prompts on the active branch, oldest first, each with `at`:
  * the last assistant message before it, where a fork resumes
- * (`--resume-session-at`); null for the first prompt (nothing before it).
+ * (`--resume-session-at`); null for the first prompt (nothing before it). In a transcript too long to read whole,
+ * a prompt whose message before it wasn't read is left out: it isn't the first.
  */
 export function forkPoints(path: string): { id: string; text: string; at: string | null }[] {
   const out: { id: string; text: string; at: string | null }[] = [];
   let at: string | null = null;
-  for (const r of activeBranch(readTranscript(path))) {
+  const branch = activeBranch(readTranscript(path));
+  const cut = Boolean(branch[0]?.parentUuid ?? branch[0]?.logicalParentUuid);
+  for (const r of branch) {
     if (r.type === "assistant") at = r.uuid;
     const text = promptText(r);
-    if (text !== null && r.type === "user") out.push({ id: r.uuid, text, at });
+    if (text !== null && r.type === "user" && (at || !cut)) out.push({ id: r.uuid, text, at });
   }
   return out;
 }

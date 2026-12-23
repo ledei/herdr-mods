@@ -29,14 +29,17 @@ export function older(host, cfg) {
 
 /**
  * Nothing a restart would lose: no run, no open question, nothing queued (the host
- * holds the follow-ups in memory), and no live sub-agent of its own (their reports go
- * to this host's terminal, which a restart replaces). An agent that exited or failed
- * is quiet: the restart starts it again.
+ * holds the follow-ups in memory), and no live sub-agent of its own (a new host is a new
+ * terminal: they end with the old one). `inPlace`: the host restarts in its own terminal
+ * (welcome.host.restarts), so sub-agents live on; only a command of the agent's own that
+ * still runs beside them, which may be its wait for them, holds it back. An agent that
+ * exited or failed is quiet: the restart starts it again.
  */
-export function quiet(s, hostAddress) {
+export function quiet(s, hostAddress, inPlace = false) {
   if (!["idle", "exited", "error"].includes(s.phase)) return false;
   if (s.dialog || s.dialogsPending) return false;
   if (s.queue?.steering?.length || s.queue?.followUp?.length) return false;
+  if (inPlace && !s.tasks?.some((t) => t.status === "running")) return true;
   return !hostAddress || !terminals().some((t) => t.state === "live" && t.parent === hostAddress);
 }
 
@@ -81,7 +84,7 @@ export class Updater {
    */
   due({ welcome, state, host, replacing, shown }) {
     if (!this.canRestart(welcome) || replacing || !host) return false;
-    if (!(this.wanted || (this.forAll() && shown)) || !quiet(state, host.address)) return false;
+    if (!(this.wanted || (this.forAll() && shown)) || !quiet(state, host.address, welcome.host?.restarts)) return false;
     this.log(`host ${host.address} runs ${welcome.host?.build ?? "an older build"}, the install ${this.cfg.build}: restarting it`);
     chatlog("host update due", { host: host.address, running: welcome.host?.build ?? null, install: this.cfg.build });
     this.triedFor = this.cfg.build;
@@ -89,10 +92,16 @@ export class Updater {
     return true;
   }
 
+  /** The host said no. `busy`: something began just then, so it is tried again once quiet; else the install is left. */
+  refused(busy) {
+    this.updatingTo = null;
+    if (busy) this.triedFor = null;
+  }
+
   /** A welcome: config.json again (a new install may have come); the note when it's the new host. Returns a flash text or null. */
-  async onWelcome(rec, oldPid, cx) {
+  async onWelcome(rec, oldStart, cx) {
     await this.load();
-    if (!this.updatingTo || rec.host?.pid === oldPid) return null;
+    if (!this.updatingTo || rec.host?.startedAt === oldStart) return null; // (not its pid: a restart in place keeps it)
     const to = this.updatingTo;
     this.updatingTo = null;
     this.wanted = false;

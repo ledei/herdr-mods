@@ -37,8 +37,11 @@ export function sessionIdOf(path: string): string {
 
 const MAX_READ = 32 * 1024 * 1024;
 
-/** The records of a transcript (at most 32 MiB of it); unparsable lines are skipped. */
-export function readTranscript(path: string): Rec[] {
+/**
+ * The records of a transcript, at most 32 MiB of it: its newest, or with `from` "start" its oldest (how a session
+ * began). Unparsable lines, as the one the cut runs through, are skipped.
+ */
+export function readTranscript(path: string, from: "start" | "end" = "end"): Rec[] {
   let size: number;
   try {
     size = statSync(path).size;
@@ -49,7 +52,7 @@ export function readTranscript(path: string): Rec[] {
   const buf = Buffer.alloc(n);
   const fd = openSync(path, "r");
   try {
-    readSync(fd, buf, 0, n, 0);
+    readSync(fd, buf, 0, n, from === "start" ? 0 : size - n);
   } finally {
     closeSync(fd);
   }
@@ -72,7 +75,7 @@ export function readTranscript(path: string): Rec[] {
  * so it can't be resumed here" (2.1.329), so a chat can't take it over.
  */
 export function codeModeSession(path: string): boolean {
-  return readTranscript(path).some((r) => r.type === "repl-mode" && r.replMode === true);
+  return readTranscript(path, "start").some((r) => r.type === "repl-mode" && r.replMode === true);
 }
 
 /** A user record that a person typed (not a tool result, a CLI marker or a meta record). */
@@ -107,7 +110,7 @@ export function describeSession(path: string): SessionInfo | null {
   let count = 0;
   let cwd: string | null = null;
   const ids = new Set<string>();
-  for (const r of readTranscript(path)) {
+  for (const r of readTranscript(path, "start")) {
     if (r.type === "custom-title" && typeof r.customTitle === "string") name = r.customTitle || null;
     if (!cwd && typeof r.cwd === "string" && r.cwd) cwd = r.cwd;
     if (r.isSidechain) continue;

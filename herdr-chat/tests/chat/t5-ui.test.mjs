@@ -3849,3 +3849,39 @@ test("a chat stopped while it is still on screen connects to its host again when
     delete globalThis.__wsConnect;
   }
 });
+
+test("an update restarts a host in its own terminal when it can: a resting sub-agent holds it back no longer", async () => {
+  const { Updater, quiet } = await import("../../herdr-app/mods/chat/update.js");
+  const prev = mockTerminals;
+  const idle = { phase: "idle", queue: { steering: [], followUp: [] }, tasks: [] };
+  try {
+    mockTerminals = [{ address: "t1", state: "live" }, { address: "t2", state: "live", parent: "t1" }];
+    assert.equal(quiet(idle, "t1"), false, "an older host would take its sub-agent with it");
+    assert.equal(quiet(idle, "t1", true), true);
+    assert.equal(quiet({ ...idle, tasks: [{ status: "running" }] }, "t1", true), false, "it may be waiting for the sub-agent");
+    assert.equal(quiet({ ...idle, phase: "working" }, "t1", true), false);
+    mockTerminals = [{ address: "t1", state: "live" }];
+    assert.equal(quiet({ ...idle, tasks: [{ status: "running" }] }, "t1", true), true, "a dev server alone holds nothing back, as before");
+
+    // The new host has the old one's pid: its start tells them apart.
+    const u = new Updater({ sub: false, log() {} });
+    const cfg = { build: "new", installedAt: 100, version: "9.9.9" };
+    u.load = async () => { u.cfg = cfg; };
+    u.updatingTo = "herdr-chat 9.9.9";
+    assert.equal(await u.onWelcome({ host: { pid: 7, startedAt: 50, build: "old" } }, 50, makeCx()), null, "still the old host");
+    assert.equal(await u.onWelcome({ host: { pid: 7, startedAt: 200, build: "new" } }, 50, makeCx()), "Restarted on herdr-chat 9.9.9");
+
+    // Refused because work began just then: again once quiet. Refused because the install doesn't run: left.
+    const old = { host: { startedAt: 50, build: "old", restarts: true } };
+    const ask = () => u.due({ welcome: old, state: idle, host: { address: "t1" }, replacing: false, shown: true });
+    u.want();
+    assert.equal(ask(), true);
+    assert.equal(ask(), false, "one try per install");
+    u.refused(true);
+    assert.equal(ask(), true);
+    u.refused(false);
+    assert.equal(ask(), false);
+  } finally {
+    mockTerminals = prev;
+  }
+});

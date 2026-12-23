@@ -23,6 +23,8 @@ import { appHomeOf, labelSelf, newChatId, planSubagent } from "./subagent.ts";
 import { readChatConfig } from "./settings.ts";
 import { PaneWatch } from "./panewatch.ts";
 import { hostBuild } from "./build.ts";
+import { RESTARTS_IN_PLACE, become, installedHost, serveArgs } from "./restart.ts";
+import type { Installed } from "./restart.ts";
 import { chatEnv } from "./providers/env.ts";
 import { pinCli, PIN_USAGE } from "./pincli.ts";
 
@@ -166,6 +168,10 @@ async function serve(a: Args, extra: { hint?: string; warning?: string | null } 
     },
     onVersion: (v) => save({ agentVersion: v }),
     onShutdown: () => void exit(0),
+    ...(RESTARTS_IN_PLACE ? { prepareRestart: async () => {
+      const next = await installedHost(appHome);
+      return () => restart(next);
+    } } : {}),
   });
   const server = new ChatServer(chat, token, log);
   chat.onTerminalState = (s, m) => term.status(s, m);
@@ -215,6 +221,32 @@ async function serve(a: Args, extra: { hint?: string; warning?: string | null } 
     term.close();
     await server.close().catch(() => {});
     process.exit(code);
+  };
+  // As exit, but the process goes on as the installed host (restart.ts). The registry keeps this pid, without a
+  // port: the chat waits for the new one instead of starting a host.
+  const restart = async (next: Installed) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    log(`restarting in place on build ${next.build}`);
+    term.leave();
+    watch?.stop();
+    clearInterval(registryCheck);
+    try {
+      await chat.stopAgent();
+    } catch {}
+    chat.releaseLock();
+    save({ port: null, wsPort: null });
+    await server.close().catch(() => {});
+    const args = serveArgs(a, { chat: chatId, cwd, stateDir, appHome, provider: entry.provider ?? provider,
+      after: entry.provider === provider ? a.after : readChatConfig(appHome).agent(entry.provider ?? provider).args });
+    chat.killAgent(); // an exit's last resort: the swap runs no exit handlers
+    release();
+    try {
+      become(next, args);
+    } catch (e) {
+      log(`restart failed: ${e}`);
+      process.exit(1);
+    }
   };
   for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.on(sig, () => void exit(0));
   process.on("exit", () => {

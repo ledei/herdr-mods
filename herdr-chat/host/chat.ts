@@ -186,6 +186,8 @@ export type ChatOptions = {
   onProvider?: (provider: string) => void;
   onVersion?: (v: string | null) => void;
   onShutdown?: () => void;
+  /** Checks that the installed host runs, then gives what turns this process into it (restart.ts). Absent: it can't here. */
+  prepareRestart?: () => Promise<() => Promise<void>>;
 };
 
 /**
@@ -2137,6 +2139,23 @@ export class Chat {
     this.opts.onShutdown?.();
   }
 
+  /** Turns this host into the installed one, in place. Refuses while there is something to lose; the caller has its answer before the swap. */
+  async restart(): Promise<void> {
+    if (!this.opts.prepareRestart) throw new Error("this host can't restart in place");
+    const refuseBusy = () => {
+      const s = this.state;
+      if (!["idle", "exited", "error"].includes(s.phase) || s.dialogsPending || s.queue.steering.length || s.queue.followUp.length) throw new Error(`${this.agent} is not done`);
+    };
+    refuseBusy();
+    const go = await this.opts.prepareRestart();
+    refuseBusy(); // checking the install took a moment
+    setImmediate(() => {
+      this.stopHandoffWatch();
+      for (const s of this.sinks) s.bye("restart");
+      void go();
+    });
+  }
+
   /** Colors for host-rendered SVGs; the closed mermaid blocks are re-rendered and re-sent. */
   setTheme(colors: unknown, dark: unknown): void {
     if (!colors || typeof colors !== "object") throw new Error("set_theme needs `colors`");
@@ -2351,6 +2370,9 @@ export class Chat {
         return {};
       case "shutdown":
         setImmediate(() => void this.shutdown());
+        return {};
+      case "restart":
+        await this.restart();
         return {};
       case "set_theme":
         this.setTheme(a.colors, a.dark);

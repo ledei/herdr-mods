@@ -719,7 +719,7 @@ export default class HerdrChat extends View {
   // When `freshSession` is true (retargetCwd), autoStart stays paused until the
   // old host exits and the stale registry file is cleared.
   replaceHost(term, from, cx, { freshSession = false } = {}) {
-    this.healing = { at: Date.now(), from, terminal: term.address, oldPid: this.conn.welcome?.host?.pid ?? null, freshSession };
+    this.healing = { at: Date.now(), from, terminal: term.address, oldStart: this.conn.welcome?.host?.startedAt, freshSession };
     if (freshSession) this.conn.autoStart = false;
     else this.conn.restart();
     const kill = () => run("terminal.kill", { terminal: term.address });
@@ -766,8 +766,23 @@ export default class HerdrChat extends View {
     if (this.conn.status !== "connected" || !this.store.loaded) return false;
     const host = this.conn.hostTerminal();
     if (!this.updater.due({ welcome: this.conn.welcome, state: this.store.state, host, replacing: this.replacing(), shown })) return false;
-    this.replaceHost(host, "update", cx);
+    if (this.conn.welcome.host?.restarts) this.restartHost(host, cx);
+    else this.replaceHost(host, "update", cx);
     return true;
+  }
+
+  // The host becomes the installed one in its own terminal (host/restart.ts): nothing to end or start here,
+  // the connection finds it again. Refused (the installed host doesn't run): this one simply goes on.
+  restartHost(host, cx) {
+    this.healing = { at: Date.now(), from: "update", terminal: host.address, oldStart: this.conn.welcome.host.startedAt, restarted: true };
+    chatlog("restart host in place", { chat: this.chat, terminal: host.address });
+    this.req("restart", {}, cx, { timeout: 20000 }).catch((e) => {
+      if (!(e instanceof NotTaken)) return; // the link went before its answer: it is restarting
+      this.updater.refused(/not done/.test(e.message));
+      chatlog.error("host restart refused", e);
+      chatFlush(cx);
+      this.flash(`Not restarted: ${e.message}`, cx);
+    });
   }
 
   // Feedback row 11 (docs/dev/research/split-glitch.md): the host's pane stays in
@@ -1100,7 +1115,7 @@ export default class HerdrChat extends View {
   onRecord(rec, cx) {
     if (rec.t === "welcome") {
       cx.spawn(async (cx) => {
-        const note = await this.updater.onWelcome(rec, this.healing?.oldPid, cx);
+        const note = await this.updater.onWelcome(rec, this.healing?.oldStart, cx);
         if (note) this.flash(note, cx);
         this.debug.mark();
         cx.notify();
@@ -1237,7 +1252,7 @@ export default class HerdrChat extends View {
     if (m?.[1] === "reload" && !hasMedia && this.updater.canRestart(this.conn.welcome)) {
       this.composer.clear();
       this.updater.want();
-      const quietNow = quiet(this.store.state, this.conn.hostTerminal()?.address);
+      const quietNow = quiet(this.store.state, this.conn.hostTerminal()?.address, this.conn.welcome?.host?.restarts);
       return this.flash(quietNow ? `Restarting on ${this.updater.label()}` : `Restarts on ${this.updater.label()} when ${this.providerName()} is done`, cx);
     }
     if (m && m[1] === "btw" && !hasMedia) {

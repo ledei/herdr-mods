@@ -339,6 +339,7 @@ type ToolDetail =
 | `tool_output` | `item` | `{text}` | full output, up to 1 MiB |
 | `handoff` | | `{sessionFile}` | stops Pi (aborts first if working), releases the lock, phase → `handoff` |
 | `resume` | | `{}` | after a handoff, or to restart Pi: `--session <sessionFile>` (re-reads auth and settings) |
+| `restart` | | `{}` | v3.17: the host becomes the installed one in its own process. Errors: it isn't done, or the installed host doesn't start |
 | `shutdown` | | `{}` | stop Pi and the host. The mod's restart and another chat's take-over send it while the chat's pane stays open, so its attachments stay |
 | `set_theme` | `colors: {background, foreground, muted, border, accent, ansi0..ansi15}`, `dark: boolean` | `{}` | v2: colors for host-rendered SVGs (mermaid). Re-renders the closed mermaid blocks and sends them as upserts |
 
@@ -896,3 +897,16 @@ shows an error, as before. A result that comes late clears it.
 Claude's server tools (the advisor, web search, a connector's: `server_tool_use`, `mcp_tool_use`) are tool items like
 any other. Their result is a `*_tool_result` block in the assistant's own message. `encrypted_content` never leaves
 the adapter.
+
+## v3.17: restart in place, and files the agent sends (additive)
+
+- **`restart`** (op): the host checks that the host `config.json` names runs (`build`), answers, says `bye {reason: "restart"}`,
+  stops its agent and replaces its own program with it (`execve`, `host/restart.ts`). The pid and the terminal stay, so
+  the sub-agents started from the chat live on (`hc` ends them when their parent's program ends) and their reports
+  still arrive; what is typed meanwhile waits in the terminal. The registry keeps the pid with no port until the new
+  host listens, with a new token. Refused while the agent works, a question is open or a message is queued.
+- **`welcome.host.restarts: true`**: this host can (never on Windows). The chat then updates a host that way (v3.5), and a
+  live sub-agent no longer holds the update back unless a background task runs too. An older host gets
+  `shutdown` and a new host, as before, with the older rule. A new host is known by its `startedAt`: its pid may be the same.
+- **Files Claude sends** (its `SendUserFile` tool) are an assistant message after the tool's call: the caption, each
+  picture as a v3.15 image, any other file as a link. A call that failed adds nothing.
