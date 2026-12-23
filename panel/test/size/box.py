@@ -61,6 +61,12 @@ def check(what, ok, more=""):
     print("ok  " if ok else "FAIL", what, more, flush=True)
 
 
+def shot(name):
+    os.makedirs("/tmp/size-shots", exist_ok=True)
+    out = sh("herdr-app", "shot", f"/tmp/size-shots/{name}.png")
+    print("   picture", name if out.returncode == 0 else f"{name} FAILED: {out.stderr.strip()[-200:]}", flush=True)
+
+
 def part(name):
     print(f"\n== {name}", flush=True)
 
@@ -92,7 +98,7 @@ def drag(by, middle=None, must=True):
                 stop("the drag missed the edge")
         middle()
         if p.poll() is not None:
-            stop("the drag was over before the request was answered: this shows nothing")
+            stop("the drag was over before what had to happen in the middle of it: this shows nothing")
     if p.wait():
         stop("the mouse could not be moved")
     time.sleep(1.5)
@@ -322,9 +328,11 @@ part("s1.11 An agent sets a width, and back restores the person's, also after a 
 person(400)
 r = size(520, t=here)
 check("the agent's width is drawn", r.get("width") == 520 and width() == 520, width())
+shot("1-agent-520")
 check("the person's is on disk", file()["owed"]["size-a"]["panel"]["own"] == 400)
 r = size("back", t=here)
 check("back: the person's width", r.get("ok") and width() == 400, width())
+shot("2-back-400")
 person(400)
 size(520, t=here)
 restart()
@@ -337,15 +345,19 @@ check("and it stays, also after one more", width() == 400, width())
 part("s1.12 An agent whose chat is not open is refused")
 r = size(520, t=other)
 check("refused, with the reason, and nothing moves", "chat open" in r.get("no", "") and width() == 400, (r, width()))
+shot("3-refused-still-400")
 
 part("s1.13 A width the person dragged stays when an agent runs an old back")
 person(400)
 size(520, t=here)
-drag(-60)
+shot("4-before-the-drag-520")
+drag(-60, middle=lambda: shot("5-in-the-middle-of-the-drag"))
 w = width()
 check("the drag is the person's", abs(w - 580) <= 6, w)
+shot("6-after-the-drag")
 r = size("back", t=here)
 check("back leaves it", r.get("ok") and width() == w, (r, width()))
+shot("7-old-back-leaves-the-drag")
 r = size("back", t=other)
 time.sleep(5)
 check("also from another chat, and later", width() == w, (r, width()))
