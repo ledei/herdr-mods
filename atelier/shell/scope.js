@@ -21,6 +21,12 @@ export function boardAt(e, boards, camera) {
   return { b, x: (e.clientX - r.left) / s, y: (e.clientY - r.top) / s };
 }
 
+/** What the person draws now (an area, a rect to mark up, the pen in the editor): on until they let go, then ended(). */
+export const stroke = {
+  on: false, ended() {},
+  start() { this.on = true; },
+  end() { this.on = false; this.ended(); },
+};
 /** A press on a board: a drag draws a rect (board px) on the layer; done({b, rect}) on release, or done({b, x, y}) for a
  *  click (under 4 px of movement). */
 export function dragRect(e, hit, { layer, camera }, done) {
@@ -28,6 +34,7 @@ export function dragRect(e, hit, { layer, camera }, done) {
   const at = (ev) => [Math.min(Math.max((ev.clientX - r0.left) / s, 0), b.w), Math.min(Math.max((ev.clientY - r0.top) / s, 0), b.h)];
   const [x0, y0] = at(e);
   let rect = null, n = null;
+  stroke.start();
   const move = (ev) => {
     if (ev.pointerId !== e.pointerId) return;
     const [x1, y1] = at(ev);
@@ -40,8 +47,8 @@ export function dragRect(e, hit, { layer, camera }, done) {
     if (ev.pointerId !== e.pointerId) return;
     removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('pointercancel', up);
     n?.remove();
-    if (ev.type === 'pointercancel') return;
-    done(rect && rect[2] >= 4 && rect[3] >= 4 ? { b, rect } : { b, x: x0, y: y0 });
+    if (ev.type !== 'pointercancel') done(rect && rect[2] >= 4 && rect[3] >= 4 ? { b, rect } : { b, x: x0, y: y0 });
+    stroke.end(); // after done, which may open the comment box
   };
   addEventListener('pointermove', move); addEventListener('pointerup', up); addEventListener('pointercancel', up);
 }

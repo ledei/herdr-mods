@@ -31,7 +31,8 @@ function checkSteps(steps, { optional = false } = {}) {
 
 /** ask(cmd) → {status, body} from the shell (api.mjs); shellAlive(id); thumbs: createThumbs(); helperShots: the folder
  *  atelier-web writes live snapshots into (beside atelierd's home). */
-export function createPlay({ ask, shellAlive, thumbs, helperShots }) {
+/** picture(canvas, who, step, args): a picture of the person's view, in its turn (go.mjs). */
+export function createPlay({ ask, shellAlive, thumbs, helperShots, picture }) {
   // The live bridge of one board, through the shell. The shell adds its runner to each result.
   const live = (c, board) => {
     let runner = null;
@@ -106,8 +107,8 @@ export function createPlay({ ask, shellAlive, thumbs, helperShots }) {
   };
 
   // A PNG of the board, an element (id) or a region, once it settled (unless force). Headless replays steps first.
-  async function shot(c, b, step) {
-    if (b.view === true) return viewShot(c, b);
+  async function shot(c, b, step, who) {
+    if (b.view === true) return viewShot(c, b, step, who);
     const file = board(c, b), list = checkSteps(b.steps, { optional: true }), force = b.force === true;
     const waitMs = clamp(b.waitMs, 300, 20000, 5000);
     let region = null;
@@ -147,13 +148,13 @@ export function createPlay({ ask, shellAlive, thumbs, helperShots }) {
 
   // The whole panel as the user sees it (zoom, pan, frames, titles, selection), live only: the eyes on the canvas
   // itself, not one board. fit: the whole page first, then the user's view back; chrome false: no toolbar or panels.
-  async function viewShot(c, b) {
+  async function viewShot(c, b, step, who) {
     if (!shellAlive(c.id)) fail(409, 'Atelier is not open: a view shot needs the canvas open in the Atelier panel.');
     const a = b.area;
     if (a !== undefined && !(a && ['x', 'y', 'w', 'h'].every((k) => Number.isFinite(a[k])) && a.w >= 1 && a.h >= 1)) fail(400, 'area must be {x, y, w, h} in page px');
     const ref = crypto.randomUUID(), area = a && { x: a.x, y: a.y, w: a.w, h: a.h };
-    const L = live(c, undefined), r = await L.exec('view', { ref, fit: b.fit === true, chrome: b.chrome !== false, ...(area ? { area } : {}) }, 30000);
-    return { view: true, runner: L.runner(), zoom: r.zoom, page: r.page, ...save(c, 'view', collect(ref)) };
+    const r = await picture(c, who, step, { ref, fit: b.fit === true, chrome: b.chrome !== false, ...(area ? { area } : {}) });
+    return { view: true, runner: r.runner, zoom: r.zoom, page: r.page, ...save(c, 'view', collect(ref)) };
   }
   // The PNG atelier-web wrote for ref into its own folder, removed once read; never through a link.
   function collect(ref) {

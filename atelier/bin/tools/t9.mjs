@@ -8,7 +8,8 @@ export function t9Tools({ api, qs, canvasOf, ToolError, CANVAS, BOARD }) {
       description: 'Lists a board\'s snapshots and the canvas checkpoints, makes a named checkpoint of every board, restores one board to a snapshot '
         + 'or every board to a checkpoint, or shows an old snapshot beside the board in the panel as a read-only board (compare). '
         + 'Use when about to make a risky change, when the user wants an earlier version back, or to show what changed. '
-        + 'Returns {versions, checkpoints}, the new checkpoint, the restored file and sha, {restored, unchanged, missing, before} for a checkpoint, or {shown} for compare. '
+        + 'Returns {versions, checkpoints}, the new checkpoint, the restored file and sha, {restored, unchanged, missing, before} for a checkpoint, or {shown, moved, note} for compare: '
+        + 'it opens at once, and the user\'s view moves there only when they are not busy; the note says why it stayed. '
         + 'Restoring a board needs its current sha as expectSha; restoring a checkpoint first makes one of how things are now (before), so it can be undone.',
       props: {
         canvas: CANVAS, action: { type: 'string', enum: ['list', 'checkpoint', 'restore', 'compare'] }, file: BOARD,

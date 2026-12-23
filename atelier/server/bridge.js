@@ -143,9 +143,15 @@
   const post = (msg) => { if (UI && framed) window.parent.postMessage(msg, UI); };
   // Esc while a click in Play mode left the keys with this frame: the shell's own Esc (clear the selection, else out of full screen).
   addEventListener('keydown', (e) => { if (e.key === 'Escape' && e.isTrusted && !e.target?.closest?.('input, textarea, select, [contenteditable]')) post({ __atelier: 'esc' }); }, true);
-  const person = (e) => { if (e.isTrusted && (e.type === 'pointerdown' ? e.button === 0 : !['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Fn', 'Escape'].includes(e.key))) post({ __atelier: 'person' }); };
+  let held = false, scrolled = -Infinity;
+  const person = (e) => { if (e.isTrusted && (e.type === 'pointerdown' ? e.button === 0 : !['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Fn', 'Escape'].includes(e.key))) { held ||= e.type === 'pointerdown'; post({ __atelier: 'person', held }); } };
   addEventListener('pointerdown', person, true);
   addEventListener('keydown', person, true);
+  // Letting go, also where no pointerup comes (a picture or text dragged, the window or the page left), and scrolling:
+  // an agent waits for them before it moves the view. They are no stepping in.
+  const release = (e) => { if (held && e.isTrusted) { held = false; post({ __atelier: 'release' }); } };
+  for (const type of ['pointerup', 'pointercancel', 'dragstart', 'blur', 'pagehide']) addEventListener(type, (e) => { if (type !== 'blur' || e.target === window) release(e); }, true);
+  addEventListener('wheel', (e) => { if (e.isTrusted && e.timeStamp - scrolled > 200) { scrolled = e.timeStamp; post({ __atelier: 'scroll' }); } }, { capture: true, passive: true });
   const errorBoxes = () => [...document.querySelectorAll('.sc-logic-error, .sc-placeholder-error')].map((x) => clip(x.textContent, 300)).slice(0, 10);
   const renderErrors = () => [...new Set([...errorBoxes(), ...log.console.filter((t) => /\[dc-runtime\]|render error|compile FAILED/.test(t))])].slice(0, 10);
   let isBooted = false;
