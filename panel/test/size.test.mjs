@@ -548,7 +548,11 @@ test("herdr-panel size: what it does not understand, and a header that does not 
   assert.equal(fs.existsSync(path.join(h, "data")), false, "nothing was filed");
   assert.match((await runSize(["900"], { HERDR_APP_HOME: h })).err, /HC_TERMINAL_ID/);
   const r = await runSize([], env, { ack: 60 });
-  assert.equal(r.code, 1); assert.match(r.err, /did not answer/);
+  assert.equal(r.code, 1); assert.match(r.err, /did not answer/); assert.match(r.err, /was just updated.*try once more/);
+  const f = header(h, [{ waiting: true }]); // taken, and then the panel was updated or reloaded: nobody can say what came of it
+  const lost = await runSize(["900"], env, { ack: 500, ms: 300 });
+  f.stop();
+  assert.equal(lost.code, 1); assert.match(lost.err, /reloaded while it worked on this.*herdr-panel size/); assert.doesNotMatch(lost.err, /Is it running/);
   assert.deepEqual(fs.readdirSync(path.join(h, "data", "panel", "ask")), []);
   assert.match(runCli(["--help"]).out, /herdr-panel size/); assert.match(runCli(["nope"]).err, /size/);
 });

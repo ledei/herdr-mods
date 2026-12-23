@@ -161,7 +161,8 @@ export async function runSize(argv, env = process.env, wait) {
   if (set && !terminal) return fail("herdr-panel size needs HC_TERMINAL_ID to set a width (it is set in every Herdr terminal).");
   try {
     const a = await askSize(appHome, { ...(width === undefined ? {} : { width }), ...(asked ? { asked } : {}), ...(terminal ? { terminal } : {}) }, wait);
-    if (!a) return fail("Herdr did not answer. Is it running, and does the layout on screen have the side panel of herdr-mods? Run herdr-panel size to see the width.");
+    if (!a) return fail("Herdr did not answer. Is it running, and does the layout on screen have the side panel of herdr-mods? If herdr-mods was just updated, wait a few seconds and try once more.");
+    if (a.lost) return fail("The side panel was reloaded while it worked on this, or Herdr was closed, so it is not known whether the width changed. Run herdr-panel size to see it.");
     return a.ok ? done(a) : fail(a.reason);
   } catch (err) { return fail(String(err?.message ?? err)); }
 }
