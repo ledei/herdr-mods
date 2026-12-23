@@ -56,7 +56,7 @@ test("the New board pill", { skip: noChrome, timeout: 180000 }, async (t) => {
     await tool("select");
     if ((await page()) !== "Shop") await go("Shop");
     await until(() => v.ev(`document.querySelectorAll(".board:not(.off)").length === 2`), "only its own boards are left");
-    for (let i = 0; i < 4 && (await chosen()); i++) await v.key("Escape");
+    for (let i = 0; i < 6 && (await v.ev(`!!document.querySelector(".lbl.sel, .lpanel:not([hidden]), .ipanel:not([hidden])")`)); i++) await v.key("Escape");
     await v.ev(`document.getElementById("zoom").click(); document.activeElement.blur()`);
     await v.mouse("mouseMoved", 400, 700);
     await still();
@@ -356,6 +356,26 @@ test("the New board pill", { skip: noChrome, timeout: 180000 }, async (t) => {
     await shows("beside it when it opens", (p) => p.x === panel.r + 8);
     await tall("");
     await shows("back at the side when it is too short to reach it", (p) => p.x === 10);
+  });
+
+  await each("in a window so low that a panel leaves no row free it waits, and shows when there is room again", async () => {
+    await v.click('.lbl[data-file="Start.dc.html"] .t');
+    await until(async () => (await chosen()) === "Start", "a board is selected, so Layers can open");
+    await v.size(368, 260);
+    await until(async () => (await v.ev("innerHeight")) === 260, "a low window");
+    try {
+      await arrive({ Far: RIGHT });
+      await shows("it is there while the panel is closed");
+      await v.click("#tb-layers");
+      await tall("560px");
+      const q = await until(() => v.box(".lpanel"), "Layers");
+      assert.ok(q.y - 36 < 52 && q.b + 8 > 260 - 66 - 28 && q.w > 368 - 98, `the panel leaves no row: ${JSON.stringify(q)}`);
+      await gone("it waits instead of lying over the panel");
+      assert.equal(await said(), "");
+      await v.click("#tb-layers");
+      const p = await shows("the board was not forgotten");
+      assert.equal(p.label, "Go to new board Far");
+    } finally { await tall(""); await v.size(807); }
   });
 
   await each("a new width that brings the board into view clears it", async () => {

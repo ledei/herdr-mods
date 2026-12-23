@@ -20,7 +20,7 @@ const around = (list) => {
 };
 
 /** Where a pill on that side ('l' or 'r') stands: {y, edge: px from its side, max: how wide it may open}. Halfway up, further
- *  in where a panel has the side; where a panel leaves no room beside it, the nearest free row above or below it. */
+ *  in where a panel has the side; where a panel leaves no room beside it, the nearest free row above or below it. Null: none. */
 export function placeAt(side, panels, W, H, top = TOP) {
   const at = (y) => {
     let from = EDGE, to = W - EDGE; // from its side inwards
@@ -33,7 +33,7 @@ export function placeAt(side, panels, W, H, top = TOP) {
   const rows = panels.flatMap((r) => [r.top - CLEAR - HIGH, r.bottom + CLEAR]).filter((y) => y >= top && y <= H - BOTTOM - HIGH)
     .sort((a, z) => Math.abs(a - mid) - Math.abs(z - mid));
   for (const y of [mid, ...rows]) { const p = at(y); if (p) return p; }
-  return { y: top, edge: EDGE, max: Math.min(OPEN, W - EDGE * 2) }; // no free row: over the panel's top, never out of reach
+  return null;
 }
 
 /** view: takes the focus when a pill that has it goes. page(), pageName(id); playing(): the board that plays, or null;
@@ -41,7 +41,7 @@ export function placeAt(side, panels, W, H, top = TOP) {
 export function createPills({ view, boards, camera, page, pageName, playing, whole, waiting, goTo }) {
   const fresh = new Set(); // the files of new boards not seen yet, the oldest first
   let side = null, angle = null, target = [], posing = 0, frame = 0, ring = false;
-  let places = { l: placeAt('l', [], 0, 0), r: placeAt('r', [], 0, 0) };
+  let places = { l: null, r: null };
 
   const root = own(document.createElement('div'));
   root.id = 'pills';
@@ -93,7 +93,7 @@ export function createPills({ view, boards, camera, page, pageName, playing, who
       angle = turn + (angle === null ? 0 : 360 * Math.round((angle - turn) / 360)); // the short way round
       if (!mine.length) side = 'l'; else if (!side || Math.abs(dx) > W * 0.1) side = dx < 0 ? 'l' : 'r'; // it changes only when the boards clearly have
     }
-    const on = all.length > 0 && !whole() && !covers(playing()) && (isOn() || !waiting());
+    const on = all.length > 0 && places[side] && !whole() && !covers(playing()) && (isOn() || !waiting());
     if (on) {
       const where = pages.size > 1 ? ` on ${pages.size} pages` : mine.length ? '' : ` in ${pageName(target[0].page)}`;
       put(go.querySelector('.main'), one ? 'New' : `${all.length} new`);
@@ -109,7 +109,7 @@ export function createPills({ view, boards, camera, page, pageName, playing, who
       put(say, '');
       if (pill.contains(document.activeElement)) view.focus({ preventScroll: true });
     }
-    pill.classList.toggle('on', on); // off, it fades out as it was
+    pill.classList.toggle('on', Boolean(on)); // off, it fades out as it was
   }
   /** Something changed: the view stands still, a panel came or went, a board is gone, a mode. */
   function update() {
