@@ -670,13 +670,14 @@ async function takeTurn(ev) {
   let out;
   try {
     if (!turns) throw new Error('That turn is over');
+    if (go?.compare) go.to = await variants.compared(go.compare); // before run: it looks at the person's hand last
     out = { result: await turns.run(turn, async () => {
       if (document.hidden) throw new Error(HIDDEN);
       if (picture) return liveView(picture);
       const r = await turns.go(go), { s, tx, ty } = camera.get(), { W, H } = camera.size();
       return { ...r, page, zoom: Math.round(s * 1000) / 1000, view: { x: -tx / s, y: -ty / s, w: W / s, h: H / s } };
     }) };
-  } catch (e) { out = { error: String(e.message || e) }; }
+  } catch (e) { turns?.drop(turn); out = { error: String(e.message || e) }; }
   answer(ev, out).catch(() => {});
 }
 // ---------- live shots ----------
@@ -845,7 +846,7 @@ async function main() {
   const shown = () => page;
   turns = createMoves({
     clock, page: shown, showPage, selection, reselect, changed: () => pills?.update(),
-    camera: { ...camera, frame, width: () => camera.size().W, jump: camera.set, on: (rect, zoom) => camera.on(rect, { ...ROOM, zoom }),
+    camera: { ...camera, frame, width: () => camera.size().W, jump: camera.set, on: (rect, zoom) => () => camera.on(typeof rect === 'function' ? rect() : rect, { ...ROOM, zoom })(),
       whole: (zoom) => () => camera.on(boards.bounds(), { ...pageRoom(), zoom })() },
     playing: () => tool === 'none', whole: () => Boolean(full), alive: (w) => frames().some((f) => f.contentWindow === w),
     hand: () => (drag ? 'The person holds the canvas' : stroke.on ? 'The person is drawing' : comments.isOpen() ? 'The person has a comment box open' : null),
@@ -872,8 +873,8 @@ async function main() {
     onOpen: () => { if (innerWidth < 724) capture.foldTray(); }, onClose: () => $('tb-tweaks').focus({ preventScroll: true }) });
   variants = initVariants({
     layer, canvas: canvas.id, boardsUrl: canvas.boards, boards, page: shown,
-    camera: { ...camera, fit: (...a) => { mine(); camera.fit(...a); } }, showPage: (...a) => { mine(); showPage(...a); },
-    selected: () => (sel.boards.size === 1 ? [...sel.boards][0] : null), select: (file) => select({ board: file }), tell: post,
+    camera: { ...camera, fit: (...a) => { mine(); camera.fit(...a); } },
+    selected: () => (sel.boards.size === 1 ? [...sel.boards][0] : null), tell: post,
     onPanelChange: (open) => { if (open) closeDrawers(); syncToolbar(); },
   });
   capture = initCapture({

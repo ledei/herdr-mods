@@ -1,6 +1,6 @@
-// What moves the view of the person: atelier_go (POST /__agent/go), and pictures that need another view (play.mjs). The
-// shell keeps the line, the person's hand and the way back (shell/moves.js). Two trips: the view on the person's screen says
-// that it is free, then everything that may forbid the move is looked at once more, then it moves.
+// What moves the view of the person: atelier_go (POST /__agent/go), an agent's comparison (groups.mjs) and pictures that need
+// another view (play.mjs). The shell keeps the line, the person's hand and the way back (shell/moves.js). Two trips: the view
+// on the person's screen says that it is free, then everything that may forbid the move is looked at once more, then it moves.
 import crypto from 'node:crypto';
 import { sendJson, readJson } from './http.mjs';
 import { fail } from './canvas.mjs';
@@ -73,12 +73,13 @@ export function mountGo({ registry, ask, shellAlive, pauses }) {
     return { page, rect: { x, y, w: Math.max(...list.map((k) => k.x + k.w)) - x, h: Math.max(...list.map((k) => k.y + k.h)) - y } };
   }
 
+  const nameOf = async (me) => await pauses.nameOf(me.terminal) ?? me.program;
   async function go(c, b, me) {
     check(b);
     if (b.id !== undefined && !parseId(b.id)) fail(400, `id must be an element id from atelier_tree or atelier_resolve. ${STAY}`);
     target(c, b);
     const may = mayMove(c, me, STAY, b.asked);
-    const name = await pauses.nameOf(me.terminal) ?? me.program;
+    const name = await nameOf(me);
     let bbox;
     const first = async () => { // the element only once the agent may move at all
       await may();
@@ -88,6 +89,14 @@ export function mountGo({ registry, ask, shellAlive, pauses }) {
     const { view, ...r } = await turn(c, 'go', true, first, () => ({ go: { by: me.by, name, zoom: b.zoom, ...(b.back ? { back: true } : { to: target(c, b, bbox) }) } }), MOVE);
     const on = summary(c).boards.filter((k) => k.page === r.page);
     return { ...r, boardsInView: on.filter((k) => k.x < view.x + view.w && k.x + k.w > view.x && k.y < view.y + view.h && k.y + k.h > view.y).length, boardsOnPage: on.length };
+  }
+
+  /** The move to a comparison that is open by now (groups.mjs). Never throws: the comparison stays also when the view does. */
+  async function compared(c, me, compare) {
+    try {
+      const name = await nameOf(me), { moved, note } = await turn(c, 'go', true, mayMove(c, me, STAY), () => ({ go: { by: me.by, name, compare } }), MOVE);
+      return { moved, note };
+    } catch (e) { return { moved: false, note: String(e.message || e) }; }
   }
 
   /** A picture of the view for play.mjs. With fit or area it moves the view for a moment. */
@@ -109,5 +118,5 @@ export function mountGo({ registry, ask, shellAlive, pauses }) {
     }).then((out) => sendJson(res, 200, out), (e) => sendJson(res, e.status || 500, { error: String(e.message || e) }));
     return true;
   }
-  return Object.assign(handle, { who, picture });
+  return Object.assign(handle, { who, picture, compared });
 }

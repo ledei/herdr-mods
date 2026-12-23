@@ -63,7 +63,7 @@ export function createApi({ registry, token, origins }) {
   const marks = mountMarks({ registry, ask: (b) => ask(b), shellAlive, broadcast, pauses });
   // T9 variant groups and versions, T10 element edits, T11 Tweaks: each answers its own routes, as comments does.
   const go = mountGo({ registry, ask: (b) => ask(b), shellAlive, pauses });
-  const mounted = [comments, marks, go, mountGroups({ registry, broadcast, shellAlive }), mountEdit({ registry }), mountProps({ registry, ask: (b) => ask(b), shellAlive, broadcast }),
+  const mounted = [comments, marks, go, mountGroups({ registry, broadcast, shellAlive, go }), mountEdit({ registry }), mountProps({ registry, ask: (b) => ask(b), shellAlive, broadcast }),
     mountRecord({ registry, ask: (b) => ask(b), shellAlive, thumbs, helperShots }), mountMarkup({ registry, ask: (b) => ask(b), shellAlive, thumbs, player })]; // T12
 
   const canvasOf = (ref) => registry.get(ref) || fail(404, 'unknown canvas: open it first with POST /__atelier/open {path}');

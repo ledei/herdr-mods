@@ -31,9 +31,9 @@ const button = (cls, text, onclick, icon = '') => { const b = html('button', cls
 // Canvas px plus screen px: stays the same size on screen at any zoom (--s is on the layer).
 const at = (x, y, dx = 0, dy = 0) => `left:calc(${x}px + ${dx}px / var(--s));top:calc(${y}px + ${dy}px / var(--s))`;
 
-/** ctx: layer, canvas (id), boardsUrl, boards, camera, page() (the page shown), showPage(page, focusFile),
- *  selected() (the one selected board's file, or null), select(file), tell(message) (to the herdr panel). */
-export function init({ layer, canvas, boardsUrl, boards, camera, page, showPage, selected, select, tell, onPanelChange = () => {} }) {
+/** ctx: layer, canvas (id), boardsUrl, boards, camera, page() (the page shown),
+ *  selected() (the one selected board's file, or null), tell(message) (to the herdr panel). */
+export function init({ layer, canvas, boardsUrl, boards, camera, page, selected, tell, onPanelChange = () => {} }) {
   let groups = [], compare = null, panelFor;
   const frames = new Map(); // key → {node, frame, props?} for prop variants and the compare board
   const marks = el('div', 'vmarks');
@@ -178,13 +178,24 @@ export function init({ layer, canvas, boardsUrl, boards, camera, page, showPage,
     for (let t = blocker(x, cb.y); t; t = blocker(x, cb.y)) x = t[0] + t[2] + GAP;
     return box(x, cb.y);
   }
-  // The old version beside the board, and the view on both.
+  // The board and the old version beside it, on the page shown.
+  function bothBox(file) {
+    const b = boards.get(file), o = compareBox(b);
+    const x = Math.min(b.x, o.x), y = Math.min(b.y, o.y);
+    return { x, y: y - 60, w: Math.max(b.x + b.w, o.x + o.w) - x, h: Math.max(b.y + b.h, o.y + o.h) - y + 60 };
+  }
+  // The person's own: the view goes there at once.
   function showCompare(c) {
     compare = c;
     draw();
-    const b = boards.get(c.file), o = compareBox(b);
-    const x = Math.min(b.x, o.x), y = Math.min(b.y, o.y);
-    camera.fit({ x, y: y - 60, w: Math.max(b.x + b.w, o.x + o.w) - x, h: Math.max(b.y + b.h, o.y + o.h) - y + 60 }, { animate: true });
+    camera.fit(bothBox(c.file), { animate: true });
+  }
+  // An agent's opens here at once; the view goes there in its turn (main.js takeTurn), to what compared() resolves.
+  let opening = null;
+  async function compared({ file, ts }) {
+    await opening;
+    if (compare?.file !== file || compare.ts !== ts || !boards.get(file)) throw new Error('The comparison was closed');
+    return { page: boards.get(file).page, rect: () => bothBox(file) };
   }
 
   // ---------- the bridge of our frames: booted → props {set} (T11's op); no answer in PROPS_MS: the board shows its defaults ----------
@@ -300,12 +311,10 @@ export function init({ layer, canvas, boardsUrl, boards, camera, page, showPage,
   function onEvent(ev) {
     if (ev.type === 'groups') return reload();
     if (ev.type === 'compare' && typeof ev.file === 'string') {
-      const b = boards.get(ev.file);
-      if (!b) return;
-      api.json('GET', `/__atelier/versions?canvas=${encodeURIComponent(canvas)}&file=${encodeURIComponent(ev.file)}`).then((v) => {
-        if (b.page !== page()) showPage(b.page, ev.file);
-        select(ev.file);
-        showCompare({ file: ev.file, ts: ev.ts, n: v.versions.indexOf(ev.ts) + 1 });
+      if (!boards.get(ev.file)) return;
+      opening = api.json('GET', `/__atelier/versions?canvas=${encodeURIComponent(canvas)}&file=${encodeURIComponent(ev.file)}`).then((v) => {
+        compare = { file: ev.file, ts: ev.ts, n: v.versions.indexOf(ev.ts) + 1 };
+        draw();
       }, () => {});
     }
     if (ev.type === 'file' && ev.file?.endsWith('.dc.html')) { // a prop variant reloads with the new file
@@ -315,5 +324,5 @@ export function init({ layer, canvas, boardsUrl, boards, camera, page, showPage,
   }
 
   reload();
-  return { draw, reload, onEvent, togglePanel, closePanel, isOpen };
+  return { draw, reload, onEvent, compared, togglePanel, closePanel, isOpen };
 }

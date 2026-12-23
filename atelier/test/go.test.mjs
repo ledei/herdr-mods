@@ -265,6 +265,13 @@ test("in any order: the view the person had is never lost, and their hand is nev
 const M = "Main.dc.html", EL = `${M}#1:0`, hash = (dir) => fs.readdirSync(dir).filter((f) => !f.startsWith(".")).sort().map((f) => `${f}\n${fs.readFileSync(path.join(dir, f))}`).join("\n");
 const four = { pages: [{ id: "shop", name: "Shop" }, { id: "account", name: "Account" }], boards: { [M]: { x: 0, y: 0, page: "shop" }, "Cart.dc.html": { x: 450, y: 0, page: "shop" }, "Far.dc.html": { x: 9000, y: 0, page: "shop" }, "Profile.dc.html": { x: 0, y: 0, page: "account" } } };
 
+/** Keeps the first board as it is now; its version. */
+async function version(s) {
+  await s.post("/__agent/checkpoint", { canvas: s.id, label: "Before" });
+  const r = await fetch(`${s.d.ui}/__atelier/versions?canvas=${s.id}&file=${M}`, { headers: { authorization: `Bearer ${s.d.token}`, connection: "close" } });
+  return (await r.json()).versions[0];
+}
+
 async function setup(t) {
   const s = await serve(t, four), panel = path.join(s.root, "data", "panel"), ask = path.join(panel, "ask");
   fs.mkdirSync(ask, { recursive: true });
@@ -278,10 +285,15 @@ async function setup(t) {
     pause: () => map((o) => ({ ...o, paused: { [A.key]: { kind: "atelier", why: "person", at: Date.now(), held: [] } } })),
     go: (body, by = "t7", h = {}) => s.post("/__agent/go", { canvas: s.id, ...body }, { ...(by ? { "x-herdr-terminal": by } : {}), ...h }),
     shot: (body, by = "t7") => s.post("/__agent/shot", { canvas: s.id, view: true, ...body }, { "x-herdr-terminal": by }),
+    /** An old version of the board and how it is compared, over HTTP. */
+    async compare(by = "t7") {
+      this.ts ??= await version(s);
+      return s.post("/__agent/version", { canvas: s.id, action: "compare", file: M, ts: this.ts }, { "x-herdr-terminal": by });
+    },
     block: (agents) => s.post("/__atelier/block", { canvas: s.id, agents }, { "x-atelier-shell": "1" }),
     /** A stand-in for an open view. free(): why it is not, or null, asked when an agent waits. */
     async view({ hidden = false, free = () => null } = {}) {
-      const v = { ops: [], went: [], stop: new AbortController() };
+      const v = { ops: [], went: [], compared: [], stop: new AbortController() };
       let n = 0;
       const r = await fetch(`${s.d.ui}/__atelier/events?role=shell&canvas=${s.id}`, { headers: { authorization: `Bearer ${s.d.token}` }, signal: v.stop.signal });
       const act = async ({ op, args }) => {
@@ -298,6 +310,7 @@ async function setup(t) {
           buf += c;
           for (let i; (i = buf.indexOf("\n\n")) >= 0; buf = buf.slice(i + 2)) {
             const line = buf.slice(0, i), ev = line.startsWith("data: ") ? JSON.parse(line.slice(6)) : null;
+            if (ev?.type === "compare") v.compared.push(ev.file);
             if (ev?.type !== "cmd") continue;
             v.ops.push(ev.args?.drop ? "drop" : ev.op);
             act(ev).then((result) => ({ result }), (e) => ({ error: e.message })).then((out) => s.post("/__agent/result", { id: ev.id, ...out, hidden }, { "x-atelier-shell": "1" })).catch(() => {});
@@ -445,6 +458,35 @@ test("Block: every blocked agent, its pictures that move the view too, until the
   await A.s.restart();
   await A.view();
   assert.equal((await A.go({ board: M }, "t8")).status, 200, "forgotten when the server stops");
+});
+
+test("a comparison opens in every view at once and asks for the move by itself; refused, it stays open and the agent hears why", async (t) => {
+  const A = await setup(t), shut = await A.compare();
+  assert.deepEqual([shut.status, shut.shown, shut.moved], [200, false, false], JSON.stringify(shut)); assert.match(shut.note, /not open/);
+  let no = null;
+  const hidden = await A.view({ hidden: true }), v = await A.view({ free: () => no });
+  const r = await A.compare();
+  assert.deepEqual([r.status, r.file, r.ts, r.shown, r.moved, r.note], [200, M, A.ts, true, true, undefined], JSON.stringify(r));
+  assert.deepEqual([hidden.compared, v.compared, hidden.went.length], [[M], [M], 0], "both open it, the one on the screen moves");
+  assert.deepEqual([v.went[0].by, v.went[0].name, v.went[0].compare], ["t7", "An agent", { file: M, ts: A.ts }]);
+  const refusedBy = async (by, what, re) => {
+    const n = v.compared.length, went = v.went.length, x = await A.compare(by);
+    await until(() => v.compared.length === n + 1, `${what}: it opens`);
+    assert.deepEqual([x.status, x.shown, x.moved, v.went.length], [200, true, false, went], `${what}: ${JSON.stringify(x)}`); assert.match(x.note, re, what);
+  };
+  const refused = (...a) => refusedBy("t7", ...a);
+  no = "The person is moving the view, and it waited 10 seconds";
+  await refused("their hand", /^The person is moving the view, and it waited 10 seconds/);
+  no = null;
+  await A.block(["t7"]);
+  await refused("Block", /Ask the person first/);
+  assert.equal((await A.compare("t9")).moved, true, "another agent");
+  A.member("dev", "worker", "t9");
+  A.map((o) => setAllow(take(o, { by: "t9", name: "dev", quest: "gate", tabId: "atelier:1", kind: "atelier" }, 1).owners, "gate", false));
+  await refusedBy("t9", "agent drives off", /turned off agent drives.*cannot move the person's view now/);
+  v.stop.abort();
+  await until(async () => /hidden view/.test((await A.compare("t8")).note), "only a hidden view is left");
+  assert.equal((await A.s.post("/__agent/version", { canvas: A.s.id, action: "compare", file: M, ts: "2020-01-01T00-00-00-000Z" })).status, 404, "a version that is not there");
 });
 
 test("MCP: atelier_go says who calls: the terminal, else its own process and program", async (t) => {
@@ -766,6 +808,65 @@ test("agents move the view in the real shell", { skip: noChrome, timeout: 240000
     assert.equal((await go({ zoom: 0.5 }, "bo").done).moved, true, "another agent");
     assert.equal((await go({ board: M, asked: true }).done).status, 200);
     await v.ev(`document.querySelector(".npill.back.on .cl").click()`);
+  });
+
+  await each("an agent's comparison opens at once; its move waits for your hand, gives you Back, and leaves your selection", async () => {
+    const ts = await version(s), compare = (by = "ann") => { const r = { out: null }; r.done = s.post("/__agent/version", { canvas: s.id, action: "compare", file: M, ts }, { "x-atelier-agent": by, "x-atelier-program": by }).then((x) => (r.out = x)); return r; };
+    const open = () => v.ev(`!!document.querySelector(".vcompare")`), close = async () => { if (await open()) await v.ev(`document.querySelector(".vclose").click()`); };
+    try {
+      await v.click('.lbl[data-file="Cart.dc.html"] .t');
+      // First that it moves, then that it does not.
+      let had = await cam(), r = compare();
+      await until(async () => { await tick(100); return r.out; }, "an answer");
+      assert.deepEqual([r.out.status, r.out.shown, r.out.moved], [200, true, true], JSON.stringify(r.out));
+      await still();
+      assert.notDeepEqual(await cam(), had, "it moves");
+      const b = await v.box(".vcompare");
+      assert.ok(b.x >= 0 && b.r <= 807 && b.y >= 0 && b.b <= H, "the old version is in view");
+      assert.equal(await chosen(), "Cart", "your selection stays");
+      assert.match((await shows("you see who it was")).text, /moved by ann/);
+      await v.click(".npill.back .go"); await still(); near(await cam(), had, "Back");
+      await close();
+      // In the middle of your pan.
+      await v.wheel(400, 700, 30, 0); await still();
+      had = await cam(); r = compare();
+      await until(open, "it opens at once");
+      await waits(); await tick(800);
+      assert.equal(r.out, null, "the move waits"); near(await cam(), had, "the view is yours", 0);
+      for (let i = 0; i < 12; i++) { await v.wheel(400, 700, i % 2 ? 1 : -1, 0); await tick(900); }
+      await until(() => r.out, "it gives up");
+      assert.deepEqual([r.out.status, r.out.shown, r.out.moved], [200, true, false], JSON.stringify(r.out)); assert.match(r.out.note, /moving the view.*10 seconds/);
+      await still(); near(await cam(), had, "and never moved"); assert.ok(await open(), "the comparison stays"); assert.equal(await back(), null);
+      await close(); await tick(1100);
+      // Closed while its move waits: nothing to go to.
+      await v.wheel(400, 700, 5, 0); r = compare(); await until(open, "open"); await waits(); await close(); had = await cam(); await tick(1200);
+      await until(() => r.out, "an answer");
+      assert.equal(r.out.moved, false); assert.match(r.out.note, /closed/); near(await cam(), had, "no move", 0);
+      // Another page: turning it is part of the move.
+      await v.ev(`document.querySelector("#pages").click(); [...document.querySelectorAll("#pages-list [role=option], #pages-list button")].find((n) => n.textContent.includes("Account")).click()`);
+      await until(async () => (await page()) === "Account", "the other page"); await still();
+      r = compare(); await waits(); await tick(800);
+      assert.deepEqual([r.out, await page()], [null, "Account"], "your page stays while you just moved");
+      await until(async () => { await tick(100); return r.out; }, "an answer");
+      assert.deepEqual([r.out.moved, await page()], [true, "Shop"]); await until(open, "beside its board");
+      await still(); const at = await v.box(".vcompare"); assert.ok(at.x >= 0 && at.r <= 807, "in view");
+      await v.click(".npill.back .go"); await until(async () => (await page()) === "Account", "Back to your page");
+    } finally { await close(); }
+  });
+
+  await each("a comparison you open yourself moves the view at once", async () => {
+    await v.click(`.lbl[data-file="${M}"] .t`);
+    await version(s);
+    await v.wheel(400, 700, 20, 0); await still();
+    const had = await cam();
+    await v.ev(`document.querySelector('[data-more="versions"]').click()`);
+    await v.click(".vpanel .vrow:not(.cp)");
+    await until(() => v.ev(`!![...document.querySelectorAll(".vpanel button")].find((n) => /^Compare v/.test(n.textContent))`), "the Versions panel");
+    await v.ev(`[...document.querySelectorAll(".vpanel button")].find((n) => /^Compare v/.test(n.textContent)).click()`);
+    try {
+      await until(() => v.box(".vcompare"), "it opens"); await still();
+      assert.notDeepEqual(await cam(), had); assert.equal(await back(), null);
+    } finally { await v.ev(`document.querySelector(".vclose")?.click(); if (document.querySelector(".vpanel:not([hidden])")) document.querySelector('[data-more="versions"]').click()`); }
   });
 
   await each("the cross and Esc only close it; an agent's back does nothing once you have moved; finding the way back clears it", async () => {

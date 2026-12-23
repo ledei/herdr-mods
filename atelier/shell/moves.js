@@ -14,7 +14,7 @@ export function near(a, b, width) {
   return a.page === b.page && k > 0.8 && k < 1.25 && Math.abs(a.x - b.x) * b.s < width * 0.15 && Math.abs(a.y - b.y) * b.s < 125;
 }
 
-/** camera: {place() → {x, y, s} (the middle), get, set, frame(rect), at(place) → aim, on(rect, zoom) → aim, whole(zoom) → aim,
+/** camera: {place() → {x, y, s} (the middle), get, set, frame(rect), at(place) → aim, on(rect or () → rect, zoom) → aim, whole(zoom) → aim,
  *  jump(aim), fly(aim, how) → a promise: arrived?, stop(), width()}; an aim is worked out again when the width changes.
  *  page(), showPage(id); selection() → what is selected, reselect(it); hand(): what the person does now, or null; playing();
  *  whole(): Play is in full screen; alive(source): that board's frame is still there; changed(): Back came, went or opened. */
