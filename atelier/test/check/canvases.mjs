@@ -220,3 +220,32 @@ export const DENSE = {
   Cut: page(`<p style="color:#999">Pale words</p><div style="height:700px;overflow:hidden"><div style="height:900px"></div>${many(1200, small)}</div>`),
   Behind: page(`${many(1200, small)}<div style="position:absolute;inset:0;background:rgba(0,0,0,.4)"></div>`, { css: grows }),
 };
+
+// ---------- faults and refusals that only a test on a board of its own notices ----------
+
+const runs = (words, js) => page(`<p>${words}</p>`, { head: `<script>${js}</script>` });
+// Said on the console, so that the report holds what the board got.
+const tries = (words, js) => runs(words, `addEventListener('load', () => { ${js} })`);
+// The check sets window.__check on every board it reads.
+const reading = (words, then) => runs(words, `Object.defineProperty(window, '__check', { set() { ${then} } })`);
+
+/** Each board with the only lines it may give; pixel counts read N. The board that hangs is not first: the first runs alone. */
+export const ONE_EACH = {
+  Good: [page('<button style="width:20px;height:20px">a</button>'), ['small button  button "a" is 20×20, needs 44']],
+  Hang: [reading("Never done", "for (;;) {}"), []],
+  Bad: [reading("Not readable", "throw new Error('this one cannot be read')"), []],
+  Thrown: [runs("Throws", "throw new Error('thrown while loading')"), ["script error  Uncaught Error: thrown while loading"]],
+  Rejected: [runs("Rejects", "Promise.reject(new Error('never caught'))"), ["script error  unhandledrejection: Error: never caught"]],
+  Tall: [page('<div style="width:300px;height:24px">one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen</div>'),
+    ['text doesn\'t fit  div "one two three four five six seven eight " by N px']],
+  Sideways: [page('<div style="width:120px;overflow:hidden"><div style="width:300px;white-space:nowrap">A caption far too long for its box</div></div>'),
+    ['text doesn\'t fit  div "A caption far too long for its box" by N px']],
+  Below: [page('<div style="width:300px;height:30px;overflow:hidden"><p style="margin:0">First line</p><p style="margin:0">Second line cut away</p></div>'),
+    ['text doesn\'t fit  p "Second line cut away" by N px']],
+  Hidden: [tries("Asks for a hidden file", "fetch('.atelier/versions/old.txt').then((r) => console.error('hidden file: ' + r.status))"), ["script error  hidden file: 404"]],
+  Outside: [tries("Asks past the canvas", "fetch('link.txt').then((r) => console.error('file outside: ' + r.status))"), ["script error  file outside: 404"]],
+  Writes: [tries("Tries to write", "(async () => { for (const method of ['PUT', 'POST', 'DELETE']) console.error(method + ' ' + (await fetch('shape.svg', { method })).status); })()"),
+    ["script error  DELETE 405", "script error  POST 405", "script error  PUT 405"]],
+  Host: [tries("Uses another name", "const i = new Image(); i.onload = () => console.error('another host name: served'); i.onerror = () => console.error('another host name: refused'); i.src = 'http://localhost:' + location.port + location.pathname.replace(/[^/]+$/, '') + 'photo.png'"),
+    ["script error  another host name: refused"]],
+};

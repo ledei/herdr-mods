@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { decodePng, encodePng } from "../server/record.mjs";
 import {
-  BAR, BEFORE_THE_EDGE, BELOW_FOLD, CLEAN, CLEAN_SIZES, DENSE, EXPECTED, FRAMED, LIMITS, LIMIT_SIZES, OTHER_ORIGIN, PAGE_SIDEWAYS, PICTURES, PLANTED, PRESSES, PSEUDO, SEE_THROUGH, SLIVER, SVG_PICTURE, page, writeCanvas,
+  BAR, BEFORE_THE_EDGE, BELOW_FOLD, CLEAN, CLEAN_SIZES, DENSE, EXPECTED, FRAMED, LIMITS, LIMIT_SIZES, ONE_EACH, OTHER_ORIGIN, PAGE_SIDEWAYS, PICTURES, PLANTED, PRESSES, PSEUDO, SEE_THROUGH, SLIVER, SVG_PICTURE, page, writeCanvas,
 } from "./check/canvases.mjs";
 
 const CHROME = process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
@@ -160,35 +160,57 @@ test("it stops with one clear message: no runtime, a runtime that is named but m
 
   const file = await run(root, [dir, "--out", offline]);
   assert.match(file.stderr, /--out is not a folder/);
-  for (const out of [dir, path.join(dir, "deep", "er")]) {
+  const link = path.join(root, "link");
+  fs.symlinkSync(dir, link);
+  for (const out of [dir, path.join(dir, "deep", "er"), link]) {
     const inside = await run(root, [dir, "--out", out]);
-    assert.equal(inside.code, 1);
+    assert.equal(inside.code, 1, `--out ${out} is in the canvas`);
     assert.match(inside.stderr, /inside the canvas/);
   }
+  // What the message repeats can't steer the terminal.
+  const odd = await run(root, [path.join(root, "no\u001b[31mfolder")]);
+  assert.equal(odd.code, 1);
+  assert.match(odd.stderr, /^check: .*folder/);
+  assert.doesNotMatch(odd.stderr, /\u001b/, "no control code in the message");
   assert.deepEqual(sums(dir), before);
   const help = await run(root, ["--help"]);
   assert.equal(help.code, 0);
   assert.match(help.stdout, /cdn\.jsdelivr\.net/);
 });
 
-test("Ctrl-C takes the browser and the temporary folder with it, whether it reaches the group or the command alone", { skip, timeout: 120000 }, async (t) => {
+test("Ctrl-C, SIGTERM and a closed terminal take the browser and the temporary folder with them", { skip, timeout: 120000 }, async (t) => {
   const root = folder(t), dir = path.join(root, "c");
   writeCanvas(dir, Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`B${i}`, page("<p>{{ a }}</p>", { vals: { a: "b" } })])));
   const before = sums(dir);
-  for (const group of [true, false]) {
-    const r = start(root, [dir, "--out", path.join(root, `out-${group}`)]);
+  // Ctrl-C reaches the group or the command alone.
+  for (const [signal, group, code] of [["SIGINT", true, 130], ["SIGINT", false, 130], ["SIGTERM", false, 143], ["SIGHUP", false, 129]]) {
+    const out = path.join(root, `out-${signal}-${group}`), r = start(root, [dir, "--out", out]);
     t.after(() => { try { process.kill(-r.child.pid, "SIGKILL"); } catch { /* gone */ } });
-    const browser = `headless=new.*user-data-dir=${r.tmp}`;
-    for (let i = 0; i < 600 && !processes(browser); i++) await new Promise((ok) => setTimeout(ok, 100));
-    assert.ok(processes(browser), "the browser runs: " + r.stderr);
-    await new Promise((ok) => setTimeout(ok, 1500));
-    process.kill(group ? -r.child.pid : r.child.pid, "SIGINT");
-    await r.done;
-    assert.equal(r.code, 130, r.stderr);
-    assertGone(r);
-    assert.ok(!fs.existsSync(path.join(root, `out-${group}`)), "no half-made result");
+    try {
+      const browser = `headless=new.*user-data-dir=${r.tmp}`;
+      for (let i = 0; i < 600 && !processes(browser); i++) await new Promise((ok) => setTimeout(ok, 100));
+      assert.ok(processes(browser), "the browser runs: " + r.stderr);
+      await new Promise((ok) => setTimeout(ok, 1500));
+      process.kill(group ? -r.child.pid : r.child.pid, signal);
+      await r.done;
+      assert.equal(r.code, code, `${signal} ends the command with its own code ${r.stderr}`);
+      assertGone(r);
+      assert.ok(!fs.existsSync(out), "no half-made result");
+    } finally {
+      spawnSync("pkill", ["-9", "-f", "--", r.tmp]); // only what this run left
+    }
   }
   assert.deepEqual(sums(dir), before);
+});
+
+test("without ATELIER_RUNTIME the runtime installed in the app's home is used", { skip, timeout: 120000 }, async (t) => {
+  const root = folder(t), dir = path.join(root, "c"), runtime = path.join(root, "app", "atelier", "vendor", "runtime", "support.js");
+  writeCanvas(dir, { A: page("<p>a</p>") });
+  fs.mkdirSync(path.dirname(runtime), { recursive: true });
+  fs.writeFileSync(runtime, `${fs.readFileSync(STAND_IN, "utf8")}console.error("from the installed copy");\n`);
+  const r = await run(root, [dir, "--out", path.join(root, "out")], { ATELIER_RUNTIME: "" });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /^script error  from the installed copy /m);
 });
 
 const installed = [process.env.ATELIER_RUNTIME, path.join(process.env.HERDR_APP_HOME || path.join(os.homedir(), ".config", "herdr-app"), "atelier", "vendor", "runtime", "support.js")].find((f) => f && fs.existsSync(f));
@@ -441,4 +463,27 @@ test("a great deal of text that can't be measured doesn't cost the board its che
   const c = await checked(t, DENSE);
   assert.deepEqual(c.report.notChecked, [], c.r.stdout);
   assert.match(c.line("Cut", "contrast"), /Pale words/);
+});
+
+test("a thrown error, cut off text and what a board may not reach, beside a board that hangs and one that can't be read", { skip, timeout: 420000 }, async (t) => {
+  const root = folder(t), dir = path.join(root, "c"), out = path.join(root, "out");
+  writeCanvas(dir, Object.fromEntries(Object.entries(ONE_EACH).map(([name, [html]]) => [name, html])));
+  fs.writeFileSync(path.join(root, "outside.txt"), "not of the canvas");
+  fs.symlinkSync(path.join(root, "outside.txt"), path.join(dir, "link.txt"));
+  const before = sums(dir);
+
+  const r = start(root, [dir, "--out", out]);
+  let held = false;
+  const late = setTimeout(() => { held = true; try { process.kill(-r.child.pid, "SIGKILL"); } catch { /* gone */ } spawnSync("pkill", ["-9", "-f", "--", r.tmp]); }, 100000);
+  await r.done;
+  clearTimeout(late);
+  assert.ok(!held, "no report after 100 s: the board that hangs held the whole run");
+  assert.equal(r.code, 0, r.stderr);
+
+  const report = JSON.parse(fs.readFileSync(path.join(out, "report.json"), "utf8"));
+  assert.deepEqual(report.notChecked.map((n) => `${n.file}: ${n.why}`).sort(), ["Bad.dc.html: Error: this one cannot be read", "Hang.dc.html: headless step timed out"], r.stdout);
+  const said = (name) => report.faults.filter((f) => f.where.some((w) => w.file === `${name}.dc.html`)).map((f) => f.line.replace(/ — .*/, "").replace(/ by \d+ px$/, " by N px")).sort();
+  assert.deepEqual(Object.fromEntries(Object.keys(ONE_EACH).map((name) => [name, said(name)])), Object.fromEntries(Object.entries(ONE_EACH).map(([name, [, lines]]) => [name, lines])), r.stdout);
+  assert.deepEqual(sums(dir), before, "byte for byte");
+  assertGone(r);
 });
