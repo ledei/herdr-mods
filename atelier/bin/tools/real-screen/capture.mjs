@@ -38,7 +38,7 @@ export function openBrowser(profile) {
   const atExit = () => kill();
   process.once('exit', atExit);
   send('Target.setDiscoverTargets', { discover: true }).catch(() => {}); // tells about new windows
-  return { send, listen: (from, fn) => listeners.set(from, fn), close: async () => { kill(); for (let i = 0; i < 200 && kill(0); i++) await sleep(20); process.off('exit', atExit); } };
+  return { send, listen: (from, fn) => listeners.set(from, fn), close: async () => { kill(); for (const from = Date.now(); kill(0) && Date.now() - from < 4000;) await sleep(20); process.off('exit', atExit); } };
 }
 
 /** The file an address of our own names: only in these folders, and never a hidden one. */

@@ -10,7 +10,7 @@ import { load } from './real-screen/load.mjs';
 import { HELP, checkout, readArgs, readSettings } from './real-screen/settings.mjs';
 
 const texts = (elements) => elements.flatMap((e) => e.text ?? []);
-let tmp = null, browser = null, to = null, stopped = 0, failed = null; // to: the picture's path; stopped: the first signal's exit code; failed: the first error
+let tmp = null, browser = null, stopped = 0, failed = null; // stopped: the first signal's exit code; failed: the first error
 let end; const ended = new Promise((r) => { end = r; }); // by a signal, or by an error that nobody caught: run() may wait for an answer that never comes
 const fail = (e) => { failed ??= e?.message ? e : new Error(inspect(e)); };
 // They only take note, and stay on: a second Ctrl-C or a late error must not end Node in the middle of the clean-up.
@@ -18,12 +18,12 @@ for (const [signal, n] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) 
 process.on('uncaughtException', (e) => { fail(e); end(); }); // a rejection too
 process.once('beforeExit', () => { fail(new Error("the app's bundler or the browser stopped without an answer")); end(); }); // Node would leave here, with nothing cleaned up
 const goOn = () => { if (stopped || failed) throw failed ?? new Error('stopped'); }; // run() may still be going then: it starts nothing new
-const remove = (...files) => { for (const f of files) if (f) fs.rmSync(f, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); };
+const removeTmp = () => { if (tmp) fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); };
 
 async function run(args) {
   const name = `${args.file}-${args.name}`.replace(/[^\p{L}\p{N}_.]+/gu, '-').replace(/^-/, '');
-  const { lang } = args; to = path.join(path.dirname(args.config), 'pictures', `${name}-${args.width}x${args.height}-${lang}`);
-  remove(`${to}.png`, `${to}.json`); // first of all: an older picture must not pass for this run's
+  const { lang } = args, to = path.join(path.dirname(args.config), 'pictures', `${name}-${args.width}x${args.height}-${lang}`);
+  for (const end of ['.png', '.json']) fs.rmSync(to + end, { force: true }); // first of all: an older picture must not pass for this run's
   const settings = await readSettings(args);
   const before = checkout(settings.app);
 
@@ -39,30 +39,40 @@ async function run(args) {
   if (after.commit !== before.commit || after.status !== before.status) problems.push("the app's folder changed while the picture was made, so its commit doesn't say what it shows. Run it again");
   if (problems.length) throw Object.assign(new Error(problems.join('\n')), { problems });
 
-  goOn();
   const { commit, day, changed, untracked } = before, story = `${args.file}#${args.name}`;
   const seen = texts(shot.elements), was = other && new Set(texts(other.elements)), differ = was && seen.filter((t) => !was.has(t)).length;
   const language = !was ? `${lang} is the settings' default, so there is nothing to compare.` : differ ? `${differ} of ${seen.length} texts ${differ === 1 ? 'differs' : 'differ'} from ${settings.defaultLang}.` : `no text differs from ${settings.defaultLang}: ${lang} made no difference here.`;
-  fs.mkdirSync(path.dirname(to), { recursive: true });
-  fs.writeFileSync(`${to}.json`, JSON.stringify({ story, width: args.width, height: args.height, lang, language, app: settings.app, commit, day, changed, untracked, notes: shot.notes, elements: shot.elements }, null, 1));
-  fs.writeFileSync(`${to}.png`, shot.png);
-  return [`Story: ${story}, ${args.width} × ${args.height}, ${lang}. This is the story, not the app's whole page.`, `App: commit ${commit.slice(0, 10)} (${day}), ${changed} changed and ${untracked} untracked files`, `Language: ${language}`,
+  const json = JSON.stringify({ story, width: args.width, height: args.height, lang, language, app: settings.app, commit, day, changed, untracked, notes: shot.notes, elements: shot.elements }, null, 1);
+  const said = [`Story: ${story}, ${args.width} × ${args.height}, ${lang}. This is the story, not the app's whole page.`, `App: commit ${commit.slice(0, 10)} (${day}), ${changed} changed and ${untracked} untracked files`, `Language: ${language}`,
     ...shot.notes.map((n) => `Note: ${n}`), `Picture: ${to}.png`, `Measurements: ${to}.json (${shot.elements.length} elements)`].join('\n');
+  return { said, files: [[`${to}.json`, json], [`${to}.png`, shot.png]] };
 }
 
 let said, known;
+const own = []; // [a name that only this run uses, the name it gets as the very last thing]: another run may finish the same story meanwhile
 try {
   const args = readArgs(process.argv.slice(2));
-  said = args.help ? HELP : await Promise.race([run(args), ended]);
+  const made = args.help ? { said: HELP, files: [] } : await Promise.race([run(args), ended]);
+  said = made?.said; // nothing when it was ended
+  for (const [to, data] of made?.files ?? []) {
+    const mine = `${to}.${path.basename(tmp)}`;
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    own.push([mine, to]); fs.writeFileSync(mine, data);
+  }
 } catch (e) { fail(e); }
 known = failed;
-try { await browser?.close(); remove(tmp); } catch (e) { fail(e); } // once, and close() gives up after a few seconds
+try { await browser?.close(); removeTmp(); } catch (e) { fail(e); } // once, and close() gives up after a few seconds
 // Ctrl-C also ends the bundler's helper, and that failure can be seen here first. The signal is sure to be known only after
 // one more round of Node's loop (setImmediate): a timer that is due runs before a signal that has already arrived.
 const wait = () => new Promise((r) => setTimeout(() => setImmediate(r), 50));
 await wait();
 if (failed !== known) await wait(); // an error in the clean-up may come before its signal too
-try { remove(tmp, ...(stopped || failed ? [to && `${to}.png`, to && `${to}.json`] : [])); } catch (e) { fail(e); } // the bundler may have written on
+const named = [];
+try {
+  removeTmp(); // the bundler may have written on
+  if (!stopped && !failed) for (const [mine, to] of own) { fs.renameSync(mine, to); named.push(to); }
+} catch (e) { fail(e); }
+if (stopped || failed) for (const f of [...own.map(([mine]) => mine), ...named]) try { fs.rmSync(f, { force: true }); } catch (e) { fail(e); }
 if (failed && !stopped) console.error(`No picture.\n${(failed.problems ?? [failed.message]).map((p) => `- ${p}`).join('\n')}`);
 else if (!stopped) console.log(said);
 process.exit(stopped || (failed ? 1 : 0)); // the app's bundler may keep a helper process open

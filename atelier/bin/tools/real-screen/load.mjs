@@ -1,4 +1,4 @@
-// Builds one story with the app's own Vite. Everything Vite writes goes in `tmp`; of the app it only reads.
+// Builds one story with the app's own Vite. Vite writes nothing: what it built is put in `tmp` here.
 import fs from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
@@ -64,10 +64,16 @@ export async function load(settings, tmp) {
   let where; try { where = createRequire(path.join(app, 'package.json')).resolve('vite'); } catch { throw new Error(`the app has no Vite installed (${app}), and this command installs nothing`); }
   neverOpenEnv();
   const vite = await import(pathToFileURL(where)), out = dir('built');
-  await (vite.build ?? vite.default.build)({
+  const built = await (vite.build ?? vite.default.build)({
     root: dir('page'), configFile: false, envFile: false, envDir: dir('env'), cacheDir: dir('cache'), publicDir, logLevel: 'silent',
     css: { postcss: {} }, esbuild: { jsx: 'automatic' }, resolve: { alias }, plugins: [guard(app)],
-    build: { outDir: out, emptyOutDir: true, copyPublicDir: false, minify: false, target: 'esnext', modulePreload: false, reportCompressedSize: false },
+    // Vite makes its folders without waiting, and one of them could come back after `tmp` was removed.
+    build: { write: false, outDir: out, copyPublicDir: false, minify: false, target: 'esnext', modulePreload: false, reportCompressedSize: false },
   }).catch((e) => { throw new Error(`the story can't be built: ${e.message.replace(/^(\[[^\]]+\] )+/, '')}`); });
+  for (const f of [built].flat()[0].output) {
+    const to = path.join(out, f.fileName);
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.writeFileSync(to, f.code ?? f.source);
+  }
   return out;
 }
