@@ -483,7 +483,8 @@ test("a thrown error, cut off text and what a board may not reach, beside a boar
   const report = JSON.parse(fs.readFileSync(path.join(out, "report.json"), "utf8"));
   assert.deepEqual(report.notChecked.map((n) => `${n.file}: ${n.why}`).sort(), ["Bad.dc.html: Error: this one cannot be read", "Hang.dc.html: headless step timed out"], r.stdout);
   const said = (name) => report.faults.filter((f) => f.where.some((w) => w.file === `${name}.dc.html`)).map((f) => f.line.replace(/ — .*/, "").replace(/ by \d+ px$/, " by N px")).sort();
-  assert.deepEqual(Object.fromEntries(Object.keys(ONE_EACH).map((name) => [name, said(name)])), Object.fromEntries(Object.entries(ONE_EACH).map(([name, [, lines]]) => [name, lines])), r.stdout);
+  const wrong = Object.entries(ONE_EACH).filter(([name, [, lines]]) => said(name).join("\n") !== lines.join("\n")).map(([name]) => `${name}: ${said(name).join(" | ") || "no fault"}`);
+  assert.deepEqual(wrong, [], `wrong boards: ${wrong.join("; ")}\n${r.stdout}`);
   assert.deepEqual(sums(dir), before, "byte for byte");
   assertGone(r);
 });
