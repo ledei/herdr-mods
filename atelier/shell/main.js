@@ -375,6 +375,8 @@ function syncTweaks() {
   btn.hidden = tool !== 'none';
   btn.setAttribute('aria-pressed', String(Boolean(tweaks?.isOpen())));
   btn.setAttribute('aria-label', changed ? 'Tweaks, something is changed' : 'Tweaks');
+  const tip = changed ? 'Tweaks: something is changed' : 'Tweaks';
+  if (btn.dataset.tip !== tip) tooltips.setTip(btn, tip);
   btn.querySelector('.tw-dot').hidden = !changed;
 }
 // At the bottom (tweaks.css) Tweaks and the open tray have the same place, so they take turns.

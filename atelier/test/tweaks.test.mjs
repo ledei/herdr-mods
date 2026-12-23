@@ -72,11 +72,13 @@ test("tweaks you can hide", { skip: noChrome, timeout: 120000 }, async (t) => {
   await t.test("a dot on the button shows that something is changed, open or closed", async () => {
     await until(() => v.box(`${BTN} .tw-dot`), "the dot shows");
     assert.equal(await v.ev(`document.querySelector("${BTN}").getAttribute("aria-label")`), "Tweaks, something is changed");
+    assert.equal(await v.ev(`document.querySelector("${BTN}").dataset.tip`), "Tweaks: something is changed", "in words too, for who sees the dot");
     await v.click(BTN);
     await until(() => v.box(".tweaks .reset"), "Reset shows");
     await v.click(".tweaks .reset");
     await until(async () => !(await v.box(`${BTN} .tw-dot`)), "no dot after Reset");
     assert.equal(await v.ev(`document.querySelector("${BTN}").getAttribute("aria-label")`), "Tweaks");
+    assert.equal(await v.ev(`document.querySelector("${BTN}").dataset.tip`), "Tweaks");
     await v.click(BTN);
   });
 

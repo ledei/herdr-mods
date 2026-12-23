@@ -274,6 +274,10 @@ test("the New board pill", { skip: noChrome, timeout: 180000 }, async (t) => {
   });
 
   // How each part comes and goes: seconds and delay for the text's fade, the cross and Block, as on the approved board.
+  await each("the crosses of both pills say in a tooltip what a screen reader hears", async () => {
+    assert.deepEqual(await v.ev(`[...document.querySelectorAll(".npill .cl")].map((n) => [n.title, n.getAttribute("aria-label")])`), [["Close", "Close"], ["Dismiss", "Dismiss"]]);
+  });
+
   await each("what you do by key moves nothing, and what you point at waits 0.1 s; one that is open already doesn't fade again", async () => {
     const how = () => v.ev(`Object.fromEntries([".more", ".cl"].map((q) => { const c = getComputedStyle(document.querySelector(".npill.new " + q)); return [q, c.transitionProperty === "none" ? "at once" : c.transitionProperty.split(", ").map((p, i) => [p, c.transitionDuration.split(", ")[i], c.transitionDelay.split(", ")[i]].join(" ")).join(", ")]; }))`);
     await arrive({ Far: RIGHT });

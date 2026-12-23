@@ -57,9 +57,9 @@ export function createPills({ view, boards, camera, page, pageName, playing, who
   root.id = 'pills';
   root.innerHTML = `<div class="sr" role="status"></div><div class="sr" role="status"></div>`
     + `<div class="npill back l"><button class="go" type="button" tabindex="0"><span class="way">${UNDO}</span><span class="main">Back</span><span class="more"></span></button>`
-    + `<button class="cl" type="button" tabindex="0" aria-label="Close">${X}</button><button class="blk" type="button" tabindex="0">Block</button></div>`
+    + `<button class="cl" type="button" tabindex="0" aria-label="Close" title="Close">${X}</button><button class="blk" type="button" tabindex="0">Block</button></div>`
     + `<div class="npill new r"><button class="go" type="button" tabindex="0"><span class="way">${ARROW}${PAGE}</span><span class="main"></span><span class="more"></span></button>`
-    + `<button class="cl" type="button" tabindex="0" aria-label="Dismiss">${X}</button></div>`; // tabindex: WebKit's Tab skips a button without one
+    + `<button class="cl" type="button" tabindex="0" aria-label="Dismiss" title="Dismiss">${X}</button></div>`; // tabindex: WebKit's Tab skips a button without one
   view.after(root);
   const [say, tell] = root.querySelectorAll('[role=status]'), was = root.querySelector('.back'), undo = was.querySelector('.go'), stop = was.querySelector('.blk');
   const pill = root.querySelector('.new'), go = pill.querySelector('.go');
