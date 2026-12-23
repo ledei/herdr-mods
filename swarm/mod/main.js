@@ -259,7 +259,7 @@ export default class SwarmStudio extends View {
     });
   }
 
-  /** Scrolls the feed to its newest post when one arrives or the swarm/filter changes (oldest-first feed). */
+  /** Scrolls the feed to its end when a new post arrives or the swarm/filter changes (oldest first, waiting questions last). */
   followFeed() {
     try {
       const st = buildStudioViewState(this.snapshot, this.uiOpts());
@@ -1946,17 +1946,19 @@ export default class SwarmStudio extends View {
   }
 
   renderBoardFeed(st, p) {
-    const last = st.posts.length - 1;
+    const newest = st.posts[st.posts.length - 1];
+    // The feed opens at its bottom, so what still waits for the person is drawn last; `st.posts` stays in post order.
+    const rows = [...st.posts.filter((r) => !r.waits), ...st.posts.filter((r) => r.waits)];
     const CLIP = 320;
-    const items = st.posts.length
-      ? st.posts.map((post, i) => {
-          const prev = st.posts[i - 1];
-          const next = st.posts[i + 1];
+    const items = rows.length
+      ? rows.map((post, i) => {
+          const prev = rows[i - 1];
+          const next = rows[i + 1];
           const first = !prev || prev.from !== post.from;       // a run of posts from one sender is one group
           const lastOfRun = !next || next.from !== post.from;
           const sender = st.allNodes.find((n) => n.name === post.from);
           const sColor = sender?.providerMeta?.color || p.fg;
-          const hi = i === last && Boolean(post.diff || post.tag === "done");
+          const hi = post === newest && Boolean(post.diff || post.tag === "done");
           const long = post.summary.length > CLIP;
           const open = this.expandedPosts.has(post.seq);
           const body = long && !open ? `${post.summary.slice(0, CLIP).trimEnd()}…` : post.summary;

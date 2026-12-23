@@ -2005,7 +2005,7 @@ test("Show more on a question opens all of it", () => panel(async (make) => {
 }));
 
 // The snapshot carries the newest 120 posts; an older question still waiting comes beside them as openQuestions.
-test("an open question older than the snapshot's posts is first in the feed, by the same rules", async () => {
+test("an open question older than the snapshot's posts is among the feed's rows, first in post order, by the same rules", async () => {
   const { buildStudioViewState } = await import("../mod/view-state.js");
   const ask = (seq, extra = {}) => ({ seq, from: "coordinator", kind: "decision", text: `Question for you: ${seq}?\n${"a row in order, ".repeat(80)}\nthe last words`, decision: { kind: "ask", ...extra } });
   const all = [ask(1), ...Array.from({ length: 130 }, (_, i) => ({ seq: 2 + i, from: "build", text: `post ${2 + i}` }))];
@@ -2030,3 +2030,42 @@ test("a replaced reopen question no longer waits; another side quest's still doe
   const posts = [ask(1, "s1"), ask(2, "s2"), ask(3, "s1"), ...Array.from({ length: 70 }, (_, i) => ({ seq: 10 + i, from: "build", text: "note" }))];
   assert.deepEqual(filterBoardPosts(posts).slice(0, 3).map((r) => r.seq), [2, 3, 20]);
 });
+
+// The feed opens at its bottom, so what waits for the person is drawn there; the newest post stays the newest post.
+test("questions that still wait are drawn at the end of the feed, once each, and leave it when answered", () => panel(async (make) => {
+  const { view } = make();
+  const ask = (seq) => ({ seq, from: "coordinator", kind: "decision", text: `Question for you: ${seq}?`, decision: { kind: "ask" } });
+  const note = (seq, text = "note") => ({ seq, from: "build", text });
+  const answered = (seq, of) => ({ seq, from: "coordinator", kind: "decision", text: `You answered #${of}.`, decision: { kind: "answered", answers: of } });
+  let posts = [...Array.from({ length: 62 }, (_, i) => note(10 + i)), ask(80), note(81, "done")];
+  const selected = () => ({ swarmId: "q1", members: { coordinator: {}, build: {} }, posts, openQuestions: [ask(1)] });
+  const scrolled = [];
+  view.feedScroll = { scroll_to_item: (i) => scrolled.push(i) };
+  const colors = new Proxy({}, { get: () => "#000000" });
+  const draw = () => {
+    view.snapshot = { selected: selected() };
+    const st = buildStudioViewState(view.snapshot);
+    const items = byId(view.renderBoardFeed(st, colors), "swarm-board-feed").children.map((c) => c.__node);
+    return { st, items, drawn: items.map((n) => Number(n.id.slice(5))) };
+  };
+  const { buildStudioViewState } = await import("../mod/view-state.js");
+  let { st, items, drawn } = draw();
+  assert.deepEqual(drawn.slice(-4), [71, 81, 1, 80], "after the newest row, oldest first");
+  assert.equal(new Set(drawn).size, drawn.length, "each once");
+  assert.equal(drawn.length, st.posts.length);
+  // What reads the last row as the newest post (the preview under a hidden chat, the jump) is handed the posts in order.
+  assert.equal(st.posts.at(-1).seq, 81);
+  const painted = (seq) => String(all(items.find((n) => n.id === `post-${seq}`)).flatMap((n) => n.calls.filter((c) => c[0] === "bg").map((c) => c[1])));
+  assert.notEqual(painted(81), painted(71), "the newest post that says done still stands out");
+  view.followFeed();
+  view.followFeed();
+  assert.deepEqual(scrolled, [st.posts.length - 1], "jumps to the end once");
+  posts = [...posts, note(82)];
+  ({ st, drawn } = draw());
+  view.followFeed();
+  assert.deepEqual([scrolled.length, scrolled.at(-1), drawn.slice(-3)], [2, st.posts.length - 1, [82, 1, 80]], "a new post jumps there again");
+  // Answered: the recent one goes back to its place, the old one is gone.
+  posts = [...posts, answered(83, 80), answered(84, 1)];
+  ({ drawn } = draw());
+  assert.deepEqual([drawn.slice(-5), drawn.includes(1)], [[80, 81, 82, 83, 84], false]);
+}));

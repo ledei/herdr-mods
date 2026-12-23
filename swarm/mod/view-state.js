@@ -839,6 +839,7 @@ export function filterBoardPosts(posts = [], filter = "all", now = Date.now(), o
       tag: cls.tag,
       tagColor: cls.color,
       kind: p.kind || "message",
+      waits: waits(p),
     };
   });
 }
