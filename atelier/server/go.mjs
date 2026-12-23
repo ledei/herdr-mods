@@ -33,7 +33,15 @@ export function mountGo({ registry, ask, shellAlive, pauses }) {
     const terminal = req.headers['x-herdr-terminal'] || null, program = String(req.headers['x-atelier-program'] || '').slice(0, 60);
     return { terminal, by: terminal ?? (String(req.headers['x-atelier-agent'] || '').slice(0, 80) || 'unknown'), program: PROGRAMS.find(([re]) => re.test(program))?.[1] ?? (program || 'An agent') };
   };
-  const free = (c, { by }, no) => { if (blocked.get(c.id)?.has(by)) fail(423, `The person blocked you: you can't move their view on this canvas until they ask for it. Ask the person first. ${no}`); };
+  /** A check to make before a move waits and again after it: the pause, Take back, agent drives and Block. no: what did not
+   *  happen. asked: the person's word lifts a Block once, on arrival, so one they press while it waits counts. */
+  const mayMove = (c, me, no, asked) => async () => {
+    const why = await pauses.stopped(c.id, me.terminal) ?? (me.terminal && await pauses.denied(me.terminal, `You cannot move the person's view now; say it in a message instead. ${no}`));
+    if (why) fail(423, why);
+    if (asked) blocked.get(c.id)?.delete(me.by);
+    asked = false;
+    if (blocked.get(c.id)?.has(me.by)) fail(423, `The person blocked you: you can't move their view on this canvas until they ask for it. Ask the person first. ${no}`);
+  };
 
   async function shell(c, op, args, timeoutMs) {
     const r = await ask({ canvas: c.id, op, args, timeoutMs });
@@ -69,11 +77,7 @@ export function mountGo({ registry, ask, shellAlive, pauses }) {
     check(b);
     if (b.id !== undefined && !parseId(b.id)) fail(400, `id must be an element id from atelier_tree or atelier_resolve. ${STAY}`);
     target(c, b);
-    const may = async () => {
-      const no = await pauses.stopped(c.id, me.terminal) ?? (me.terminal && await pauses.denied(me.terminal, `You cannot move the person's view now; say it in a message instead. ${STAY}`));
-      if (no) fail(423, no);
-      if (b.asked) blocked.get(c.id)?.delete(me.by); else free(c, me, STAY);
-    };
+    const may = mayMove(c, me, STAY, b.asked);
     const name = await pauses.nameOf(me.terminal) ?? me.program;
     let bbox;
     const first = async () => { // the element only once the agent may move at all
@@ -88,8 +92,8 @@ export function mountGo({ registry, ask, shellAlive, pauses }) {
 
   /** A picture of the view for play.mjs. With fit or area it moves the view for a moment. */
   const picture = (c, me, step, args) => {
-    const moves = args.fit || args.area !== undefined;
-    return turn(c, 'view', moves, async () => { step?.still(); if (moves) free(c, me, 'No picture was taken; one without fit and area does not move the view.'); }, () => ({ picture: args }), PICTURE);
+    const moves = args.fit || args.area !== undefined, may = moves ? mayMove(c, me, 'No picture was taken; one without fit and area does not move the view.') : () => {};
+    return turn(c, 'view', moves, async () => { step?.still(); await may(); }, () => ({ picture: args }), PICTURE);
   };
 
   function handle(req, res, url) {

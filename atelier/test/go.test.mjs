@@ -405,6 +405,11 @@ test("in a quest it is refused after Take back and with agent drives off, with i
     A.map(() => after);
     const r = await A.go({ board: M });
     assert.equal(r.status, 423); assert.match(r.error, re); assert.match(r.error, /cannot move the person's view now.*Nothing was moved/); assert.doesNotMatch(r.error, /draw/);
+    const n = v.ops.length, p = await A.shot({ fit: true });
+    assert.equal(p.status, 423, `a picture that moves the view is a move too: ${JSON.stringify(p)}`); assert.match(p.error, re); assert.match(p.error, /No picture was taken/);
+    assert.equal(v.ops.length, n);
+    await A.shot({});
+    assert.equal(v.went.at(-1).fit, false, "one of what is there is not");
   }
   const browser = takeBack(take(driven, { by: "t7", name: "dev", quest: "gate", tabId: "browser:1", kind: "browser" }, 1).owners, "browser:1", 2).owners;
   A.map(() => browser);
@@ -432,6 +437,11 @@ test("Block: every blocked agent, its pictures that move the view too, until the
   v.stop.abort();
   await until(async () => (await A.go({ board: M }, "t9")).status === 423, "a Block that came while it waited counts");
   assert.equal(w.went.length, 0);
+  // The person's word lifts the Block they knew of, not one they press while that move waits.
+  waits = async () => { waits = null; await A.block(["t9"]); };
+  assert.equal((await A.go({ board: M, asked: true }, "t9")).status, 423, "a Block that came after they asked");
+  assert.deepEqual([waits, w.went.length], [null, 0]);
+  assert.equal((await A.go({ board: M, asked: true }, "t9")).status, 200, "until they ask again");
   await A.s.restart();
   await A.view();
   assert.equal((await A.go({ board: M }, "t8")).status, 200, "forgotten when the server stops");
