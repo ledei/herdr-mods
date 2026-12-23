@@ -13,7 +13,7 @@ const meet = (a, b) => a.x < b.r && b.x < a.r && a.y < b.b && b.y < a.b;
 const inside = (a, w, h) => a.x >= 0 && a.y >= 0 && a.r <= w && a.b <= h;
 
 test("tweaks you can hide", { skip: noChrome, timeout: 120000 }, async (t) => {
-  const s = await serve(t, { boards: { [A]: { x: 0, y: 0, html: board({ name: "Alpha", props }) }, [P]: { x: 450, y: 0, html: board({ name: "Plain", props: {} }) } } });
+  const s = await serve(t, { boards: { [A]: { x: 0, y: 0, html: board({ name: "Alpha", props }) }, [P]: { x: 450, y: 0, html: board({ name: "Plain", props: {}, body: Array.from({ length: 8 }, (_, i) => `<button data-dc-tpl="${i + 2}">Item ${i + 1}</button>`).join("") }) } } });
   let b = await browser(t), v = await b.open(s);
   const open = () => v.box(".tweaks"), pressed = () => v.ev(`document.querySelector("${BTN}")?.getAttribute("aria-pressed")`);
   const playing = () => v.ev(`!document.body.classList.contains("select")`);
@@ -195,6 +195,57 @@ test("tweaks you can hide", { skip: noChrome, timeout: 120000 }, async (t) => {
     await until(open, "the choice did not change: Play folds the tray, and Tweaks is open");
     await stop();
     await wide(807);
+  });
+
+  // One thing attached, and the most there can be (8).
+  for (const many of [1, 8]) await t.test(`the tray's button with ${many} attached: the same one in the same place, and nothing in its row is cut or covered`, async () => {
+    await v.ev(`__atelierAgent(null); [...document.querySelectorAll(".cap-tray .cap-acts button")].find((n) => n.textContent === "Clear").click()`);
+    await v.click('.lbl[data-file="Plain.dc.html"] .t'); if (!(await v.box(".lpanel"))) await v.click("#tb-layers");
+    await until(() => v.ev(`document.querySelectorAll(".lpanel .lrow .ladd").length >= 8`), "its layers");
+    await v.ev(`[...document.querySelectorAll(".lpanel .lrow .ladd")].slice(-${many}).forEach((n) => n.click())`);
+    await until(() => v.ev(`document.querySelectorAll(".cap-chip:not(.cap-anchor)").length === ${many}`), "they are attached");
+    assert.equal(await v.box(".cap-fold"), null, "without Play the tray is open, and has no such button");
+    await v.ev(`__atelierAgent({ name: "designer", session: "t1", hasChatMod: true })`);
+    await play();
+    const row = () => v.ev(`(() => { const box = (n) => { const r = n.getBoundingClientRect(); return r.width && getComputedStyle(n).visibility !== "hidden" ? { x: r.x, y: r.y, r: r.right, b: r.bottom, cut: n.scrollWidth > n.clientWidth + 1 } : null; };
+      const q = (x) => document.querySelector(".cap-tray " + x), all = [...document.querySelectorAll(".cap-tray button")], f = q(".cap-fold");
+      return { text: f.textContent, open: f.getAttribute("aria-expanded"), folds: all.filter((n) => /attached|Fold/.test(n.textContent) && box(n)).length, focus: document.activeElement === f, tray: box(document.querySelector(".cap-tray")),
+        fold: box(f), note: box(q(".cap-note")), clear: box(all.find((n) => n.textContent === "Clear")), send: box(q(".prim")), chip: box(q(".cap-chip")) }; })()`);
+    const mid = (a) => (a.y + a.b) / 2, bad = [];
+    const check = (w, n, open) => {
+      const say = (x) => bad.push(`${w} px, ${open ? "open" : "folded"}: ${x}`), { tray, fold, note, clear, send, chip } = n, parts = Object.entries({ fold, note, clear, send }).filter(([, x]) => x);
+      if (n.text !== `${many} attached · ${open ? "Hide" : "Show"}` || n.open !== String(open) || n.folds !== 1) say(`${n.folds} buttons, "${n.text}", expanded ${n.open}`);
+      if (!fold || !send || Math.abs(mid(fold) - mid(send)) > 1) return say("the button and Send to chat are not in one row");
+      for (const [name, x] of parts) { if (x.x < tray.x + 8 || x.r > tray.r - 8 || x.y < tray.y || x.b > tray.b) say(`${name} is outside the tray`); if (x.cut && name !== "note") say(`${name} is cut`); }
+      for (const [i, [a, x]] of parts.entries()) for (const [z, y] of parts.slice(i + 1)) if (meet(x, y)) say(`${a} and ${z} cover each other`);
+      if (!open) { if (clear || chip) say("more than the row shows"); return; }
+      if (!clear || !chip) return say("Clear or what is attached is missing");
+      if (Math.abs(mid(clear) - mid(send)) <= 1 ? !(clear.x > (note ?? fold).r && clear.r < send.x) : !(clear.b <= send.y && Math.abs(clear.r - send.r) <= 1)) say("Clear is neither before Send to chat nor above it at the right");
+      if (note && note.r - note.x < 40) say("the note is there with no room to say anything");
+    };
+    for (const w of WIDTHS) {
+      await wide(w);
+      const was = await row(), at = [(was.fold.x + was.fold.r) / 2, mid(was.fold)], press = async () => { for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) await v.mouse(type, ...at, type === "mouseMoved" ? {} : { button: "left", clickCount: 1 }); };
+      check(w, was, false);
+      await v.ev(`document.querySelector(".cap-fold").focus()`);
+      await press();
+      const now = await row();
+      check(w, now, true);
+      if (now.fold.x !== was.fold.x || Math.abs(mid(now.fold) - at[1]) > 4) bad.push(`${w} px: the button moved from ${JSON.stringify(was.fold)} to ${JSON.stringify(now.fold)}`);
+      if (!now.focus) bad.push(`${w} px: the button lost the focus`);
+      await press();
+      const again = await row();
+      if (again.open !== "false" || !again.focus) bad.push(`${w} px: a second press in the same place did not undo the first`);
+    }
+    assert.deepEqual(bad, []);
+    await v.ev(`document.querySelector(".cap-fold").focus()`);
+    for (const open of ["true", "false"]) { await v.key("Enter"); const n = await row(); assert.deepEqual([n.open, n.focus], [open, true], "by key"); }
+    // In a low window what is attached scrolls; the row stays.
+    await v.size(280, 300); await v.click(".cap-fold");
+    const low = await row();
+    check("280 × 300", low, true); assert.deepEqual(bad, []); assert.ok(low.tray.y >= 0 && low.tray.b <= 300);
+    await v.click(".cap-fold"); await v.size(807); await wide(807); await stop();
+    await v.ev(`__atelierAgent(null)`);
   });
 
   await t.test("a restart, with a new and empty browser profile, keeps the choice; a broken file means closed", async () => {

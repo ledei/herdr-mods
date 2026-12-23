@@ -44,14 +44,18 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
   const tray = own(el('section', 'cap-tray'));
   tray.setAttribute('role', 'region'); tray.setAttribute('aria-label', 'Context for the agent'); tray.hidden = true;
   const recView = el('div', 'cap-rec'), chips = el('div', 'cap-chips'), note = el('div', 'cap-note dim small');
-  // In Play the tray folds to one row (it covered the bottom of the played board): this button and the note; it opens it again.
+  // What is attached scrolls when there is much of it; the row below stays. In Play the tray folds to that row (it covered
+  // the bottom of the played board): the same button in the same place opens and folds it.
   let playing = false, folded = false;
   const fold = button('cap-fold ghost', '', null, () => { folded = !folded; drawTray(); });
   const acts = el('div', 'cap-acts');
   const sendBtn = button('prim', 'Send to chat', 'Send tray items to the chat prompt', () => sendToPrompt());
   sendBtn.hidden = true;
   acts.append(note, button('ghost', 'Clear', null, () => setItems([])), sendBtn);
-  tray.append(fold, recView, chips, acts);
+  const list = el('div', 'cap-list'), row = el('div', 'cap-row');
+  list.append(recView, chips);
+  row.append(fold, acts);
+  tray.append(list, row);
   document.body.append(tray);
 
   function stageDirect(stagedItems, { focus = false } = {}) {
@@ -98,7 +102,7 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
     tray.classList.toggle('playing', playing);
     tray.classList.toggle('folded', playing && folded);
     fold.setAttribute('aria-expanded', String(!folded));
-    fold.textContent = folded ? `${items.length} attached · Show` : 'Fold';
+    fold.textContent = `${items.length} attached · ${folded ? 'Show' : 'Hide'}`;
     chips.replaceChildren();
     for (const a of items) {
       const c = el('span', 'cap-chip', a.kind === 'shot' ? I.shot : a.kind === 'el' ? I.target : I.rec);
