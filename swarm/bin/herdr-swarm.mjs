@@ -7,7 +7,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import net from 'node:net';
 import { execFile, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { addDesign, designsSha, readDesigns, removeDesign } from '../lib/designs.mjs';
 import { COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, disputesIn, isChallenger, namesFinding, parseSteps, normPath, section, stageOf, stepFor, stepName } from '../lib/gate.mjs';
@@ -69,7 +69,7 @@ import { FINDINGS_RULE, NO_PLAN, RECIPES, answerLacks, challengeReasons, challen
 import { AREAS, BUILDER_PROOF, spots, CHECK_NAMES, LEVELS, SKIP_NAMES, evidenceReport, gatherEvidence, onlyApprovedModels, proofLevel, proofRule, readDiff, readEvidence, readProof, readProofPlan, readSkipped } from '../lib/evidence.mjs';
 import { readRepos, standsAt, within } from '../lib/repos.mjs';
 import { RULES, checkSmallJob, frozenAtApproval, keepEval, keepFinishLine, newRules, pipelineFailures, stepsToProve } from '../lib/pipeline.mjs';
-import { changedLines, showLines, teamAnswers, teamState } from '../lib/plan-versions.mjs';
+import { changedLines, fitsWhole, lostLines, readAnswer, showLines, teamAnswers, teamState } from '../lib/plan-versions.mjs';
 import { createQuestLog, followQuestLog, parseQuestLine, readQuestLog } from '../lib/questlog.mjs';
 
 // By its full path, so a changed PATH cannot answer instead.
@@ -103,12 +103,14 @@ const TELL_AGAIN_MS = 30 * 60_000;
 const MOST_TOLD = 2; // times somebody hears one and the same thing
 /** What git calls not saved in a worktree. New files too, also when git is set not to show them: this decides what may be deleted. */
 const UNSAVED = ['status', '--porcelain', '--untracked-files=normal'];
+const SILENT_MS = 5 * 60_000; // so long an agent may take over a changed plan; the watchdog looks every 3 minutes, so its coordinator hears it after 5 to 8
 const QUIET_MS = 3 * 60_000; // so long an agent rests before it counts as silent
 const WORKED_MS = 30 * 60_000; // so long it was at work before its next silence is a new one
 const WATCH_MS = 10 * 60_000; // so long nobody has looked after a quest with side quests: another coordinator's process does
 const AT_REST = new Set(['done', 'blocked', 'review']); // after a post of these kinds an agent waits
 const UNDER_WAY = { MERGE_HEAD: 'merge', 'rebase-merge': 'rebase', 'rebase-apply': 'rebase', CHERRY_PICK_HEAD: 'cherry-pick', REVERT_HEAD: 'revert', sequencer: 'cherry-pick or revert' }; // git's own files -> what they mean
 const RUN_FIELDS = { setup: 'setup', cwd: 'cwd', worktree_root: 'worktreeRoot', base: 'base', auto_failover: 'autoFailover' }; // what the engine runs and where: swarm_plan's name -> the plan's
+const CHANGE_ARGS = ['change', 'change_file', 'on', 'took', 'typo', 'restore', 'no']; // swarm_plan with one of these changes the plan's text and nothing else
 const RULES_KINDS = new Set(['decision', 'switched']); // only on a quest with these rules: an older one goes on as it did
 // Before approval only read-only roles may start.
 const READ_ROLES = new Set(['researcher', 'reviewer', 'verifier']);
@@ -619,11 +621,12 @@ export function createServer({
   /**
    * Who calls: { me }, the terminal. Codex starts its MCP server without HC_TERMINAL_ID, so in a quest with side quests,
    * where more than one coordinates, the chat above this process says it then, and { unknown } when nothing does. { me: null }
-   * is the person's app, and in any other quest everybody without an id. Asks ps, so call it before taking the lock.
+   * is the person's app, and in any other quest everybody without an id. "always": the chat above says it in every quest, for
+   * what nobody may say in another one's name. Asks ps, so call it before taking the lock.
    */
-  function callerIn(swarmId) {
+  function callerIn(swarmId, { always = false } = {}) {
     if (env.HC_TERMINAL_ID) return { me: env.HC_TERMINAL_ID };
-    if (!readPlan(appHome, swarmId)?.sideQuests || startedByApp()) return { me: null };
+    if (!always && (!readPlan(appHome, swarmId)?.sideQuests || startedByApp())) return { me: null };
     const me = chatsAbove()[0]?.terminal ?? null;
     return me ? { me } : { me, unknown: true };
   }
@@ -794,6 +797,7 @@ export function createServer({
       await sideTick(swarmId);
       if (!plan?.sideQuests && stageOf(plan) === 'forge') await tellOfQuiet(swarmId, terminals).catch((e) => questLog.log('status', { swarmId, why: 'silent agents', error: e.message }));
       if (sq.pausedBy(readRun(appHome, swarmId).pause)) continue; // whoever rests now is not stuck
+      await remindOfSilent(swarmId, terminals);
       const freshMembers = readMembers(appHome, swarmId);
       if (!freshMembers) continue;
       const posts = readPosts(appHome, swarmId);
@@ -835,6 +839,33 @@ export function createServer({
     }
     stopWatchdogIfEmpty();
     return alerts;
+  }
+
+  /** Tells the coordinator once who has not answered the newest version of the plan; again only when that did not arrive. */
+  async function remindOfSilent(swarmId, terminals) {
+    if (!teamNow(swarmId)?.owing.length || !(await resolveCoordinatorTerminal(swarmId, { terminals })).terminal) return;
+    const entry = withSwarmLock(appHome, swarmId, () => {
+      const { asks, owing = [] } = teamNow(swarmId) ?? {};
+      const { members } = readMembers(appHome, swarmId);
+      const silent = owing.filter((name) => now() - Math.max(asks.at, members[name].addedAt ?? 0) >= SILENT_MS);
+      const before = readRun(appHome, swarmId).told.version;
+      const isNew = silent.some((name) => before?.n !== asks.n || before.silent[name] !== members[name].briefSeq);
+      if (!silent.length || (!isNew && (before.arrived || before.tries >= MOST_TOLD))) return null;
+      updateRun(appHome, swarmId, (r) => { r.told.version = { n: asks.n, silent: Object.fromEntries(silent.map((name) => [name, members[name].briefSeq])), tries: isNew ? 1 : before.tries + 1, arrived: false }; });
+      return appendPost(appHome, swarmId, { ts: now(), from: 'watchdog', to: ['coordinator'], text: `@coordinator ${teamFailures(swarmId, { asks, owing: silent, open: [] })[0]}`, channel: 'system', kind: 'system' });
+    });
+    if (!entry) return;
+    const { delivered } = await deliver(swarmId, readMembers(appHome, swarmId), entry);
+    if (delivered.length) updateRun(appHome, swarmId, (r) => { if (r.told.version) r.told.version.arrived = true; });
+  }
+
+  /** A server that starts again looks after its coordinator's quests that wait for answers: until the next tool call nobody else would say who is silent. */
+  function watchAgain() {
+    const me = env.HC_TERMINAL_ID ?? chatsAbove()[0]?.terminal;
+    const mine = me && chatIdentity({ terminal: me });
+    for (const { swarmId } of me ? listSwarms(appHome) : []) {
+      try { if (teamNow(swarmId)?.owing.length && seatIn(swarmId, me, mine) === 'coordinator') touchWatchdog(swarmId); } catch {} // one that cannot be read stops nothing
+    }
   }
 
   // Why a provider and model cannot run now, also on a quest without rules: its quota, or it did not start in this quest.
@@ -1336,6 +1367,8 @@ export function createServer({
     }
 
     const leftHere = workspace === 'worktree' ? await leftBefore(swarmId, plan, membersData.members, name, seat?.task) : '';
+    const { newest: planNow } = teamNow(swarmId, plan) ?? {};
+    const readsPlan = planNow ? `\n\nThe team answers each version of the plan, and you do too. Read v${planNow.n}: ${versionFile(swarmId, planNow.n)}\n${answerForm(swarmId, planNow.n)}` : '';
     takePlace(place, {
       terminals,
       free: args.ignore_memory_guard && !plan.sideQuests ? null : await freeMemory(),
@@ -1488,7 +1521,7 @@ export function createServer({
       workspace,
       cwd: targetCwd,
       allow: args.allow ?? [],
-      brief: seat?.leads ? `${String(args.brief)}\n\n${leadBrief(swarmId, seat.quest)}` : `${args.brief}${leftHere}`,
+      brief: seat?.leads ? `${String(args.brief)}\n\n${leadBrief(swarmId, seat.quest)}` : `${args.brief}${leftHere}${readsPlan}`,
       lead: seat && seat.lead !== 'coordinator' ? seat.lead : null,
       coordinatorTerminal: membersData.coordinator?.terminal ?? null,
       logPath,
@@ -1504,7 +1537,7 @@ export function createServer({
       ts: now(),
       from: seat?.lead ?? 'coordinator',
       to: [name],
-      text: `@${name} [${role}] ${String(args.brief)}${leftHere}`,
+      text: `@${name} [${role}] ${String(args.brief)}${leftHere}${readsPlan}`,
       channel: 'brief',
       kind: 'brief',
     });
@@ -1582,6 +1615,12 @@ export function createServer({
     if (isGone(swarmId)) throw new Error('the quest was closed'); // runSwarmAdd ends the terminal
     place.undo = null; // it is in the list now
     givePlaceBack(place);
+    // Sent to the others while this one was being started: it was not in the list yet.
+    const missed = withSwarmLock(appHome, swarmId, () => {
+      const { newest, owing } = teamNow(swarmId) ?? {};
+      return newest && newest.n !== planNow?.n && owing.includes(name) ? askTeam(swarmId, [name]) : [];
+    });
+    for (const post of missed) await deliver(swarmId, readMembers(appHome, swarmId), post);
 
     // The plan too may have changed during the spawn: patch this task into a fresh copy.
     let derivedTask = false;
@@ -1684,6 +1723,7 @@ export function createServer({
     }
     let note = null;
     const member = person ? null : membersData.members?.[from];
+    const about = member && teamAnswers(plan) ? readAnswer(args.text) : null; // a version of the plan, when there is one
     const said = newRules(plan) && member ? parseVerdict(args.text) : null;
     const ownStep = member?.step ? stepFor(planFileSteps(plan), { step: member.step })?.id ?? null : null;
     const step = said?.step ?? ownStep ?? 'whole';
@@ -1694,7 +1734,9 @@ export function createServer({
     const commits = said ? await Promise.all((said.commits.length ? said.commits : [null]).map((name) => commitOf(repos, step, name))) : [];
     const needed = !said ? [] : planned.building(step) ? planned.of(step).repos : planned.owned;
     const brought = person ? null : await bringEvidence(plan, args, { from, member, repos, step, commits, said: said?.commits ?? [] });
-    const { me, unknown } = once.caller ??= callerIn(swarmId); // asks ps
+    const { me, unknown } = once.caller ??= callerIn(swarmId, { always: Boolean(about) }); // asks ps
+    let last = null; // for the coordinator, when an answer wakes it: what this one means
+    let quiet = false;
     const [seat] = once.seat ??= [(member || brought || args.findings !== undefined) && newRules(plan) && (me || unknown) ? (me ? seatIn(swarmId, me) : null) : from];
     const records = lists ? await recordsOf(plan, lists, membersData.members, member, args, { said, commits, proofs: brought?.evidence.proofs ?? [] }) : null; // asks git
     if (args.cases && !records?.cases) throw new Error('Not posted: cases are for a tester\'s own result in a quest with side quests. Start the post with your test result.');
@@ -1748,8 +1790,17 @@ export function createServer({
         }
       }
       if (plan.sideQuests && !person && from !== 'coordinator' && !recorded) note = [note, notCounted(readMembers(appHome, swarmId)?.members?.[from], from, args, () => fresh ?? readLists(appHome, swarmId, plan))].filter(Boolean).join(' ') || null;
+      const team = about ? teamNow(swarmId, plan) : null;
+      const answer = team?.newest ? about : null;
+      if (answer) {
+        ownTerminal('answer about the plan');
+        const { n } = team.newest;
+        if (answer.n < 1 || answer.n > n) throw new Error(`Not posted: there is no v${answer.n} of the plan. The newest is v${n}: ${versionFile(swarmId, n)}`);
+        if (!answer.says) throw new Error(`Not posted: say ${answer.verdict === 'fine' ? 'what you checked' : 'what is wrong and what it should say'}. ${answerForm(swarmId, n)}`);
+        mentions = ['coordinator'];
+      }
       const agent = beforeApproval(plan) && Boolean(membersData.members?.[from]);
-      if (agent) note = councilPost(plan, membersData.members, { from, to: mentions, text: args.text, kind: args.kind });
+      if (agent && !answer) note = councilPost(plan, membersData.members, { from, to: mentions, text: args.text, kind: args.kind });
       if (plan.recipe && plan.recipe !== 'question' && findings?.found && beforeApproval(plan) && !(findings.challenger && findings.plan)) {
         note = [note, `This does not count as a challenge of the plan: ${!findings.challenger ? `@${from} is no challenger` : hasOwnPlan(plan) ? 'the post says INCONCLUSIVE' : 'no plan_file is saved with swarm_plan yet, so look at the plan and send your findings when it is'}.`].filter(Boolean).join(' ');
       }
@@ -1763,7 +1814,8 @@ export function createServer({
         to: mentions,
         text: findings ? (seq) => `${args.text}\n\n${findingsText(findings, seq)}` : String(args.text),
         channel: args.channel || 'general',
-        kind: result.kind || args.kind || 'message',
+        kind: answer ? 'message' : result.kind || args.kind || 'message', // never a sign-off from the Council
+        ...(answer ? { version: { n: answer.n, verdict: answer.verdict, brief: member.briefSeq } } : {}),
         ...(result.verdict ? { verdict: result.verdict } : {}),
         ...(brought ? { evidence: { step: result.verdict?.step ?? stepOfMember(plan, membersData.members, readPosts(appHome, swarmId), from), ...(resultSaid(args.text) ? { result: resultSaid(args.text) } : {}), ...brought.evidence } } : {}),
         ...(findings ? { findings } : {}),
@@ -1777,12 +1829,13 @@ export function createServer({
         appendPost(appHome, swarmId, { ts: now(), from: 'council', to: [], text, channel: 'system', kind: 'system' });
       }
       if (recorded) writeLists(appHome, swarmId, recorded.lists);
+      if (answer) ({ note, last, quiet } = afterAnswer(swarmId, team, entry));
       markRead(swarmId, from, entry.seq, membersData);
       updatePlan(appHome, swarmId, (p) => Object.assign(p, { updatedAt: entry.ts, ...(reopened ? { stage: reopened } : {}) }));
       return entry;
     });
     if (entry === CHANGED) return CHANGED;
-    const sent = await deliver(swarmId, membersData, entry);
+    const sent = await deliver(swarmId, membersData, last ? { ...entry, text: `${entry.text}\n\n${last}` } : entry, { wake: !quiet });
     if (lists) await sideTick(swarmId, { told: sent.delivered.map((d) => d.target) });
     return { swarmId, seq: entry.seq, from, mentions, ...(note ? { note } : {}), ...sent };
   }
@@ -1876,10 +1929,11 @@ export function createServer({
     return silent && toTeam && !counts ? `Sent, but it does not count as discussing yet. To sign off, ${howTo}.` : null;
   }
 
-  /** Wakes everyone a saved post is addressed to. */
-  async function deliver(swarmId, membersData, entry) {
+  /** Wakes everyone a saved post is addressed to; without `wake` they find it on the board. */
+  async function deliver(swarmId, membersData, entry, { wake = true } = {}) {
     const { from } = entry;
     const targets = entry.to.filter((target) => target !== from);
+    if (!wake) return { delivered: [], skipped: targets.map((target) => ({ target, reason: 'saved: it wakes nobody' })) };
     const delivered = [];
     const skipped = [];
     const envelope = swarmEnvelope({ id: swarmId, seq: entry.seq, from }, entry.text);
@@ -1922,8 +1976,9 @@ export function createServer({
   /** A plan file as { text, sha }, null when it cannot be read: the text with plain line endings and no byte order mark, the sha of what is on disk. */
   function readPlanFile(file) {
     try {
-      const raw = fs.readFileSync(file, 'utf8');
-      return { text: raw.replace(/^\ufeff/, '').replace(/\r\n?/g, '\n'), sha: sha256(raw) };
+      const bytes = fs.readFileSync(file);
+      const raw = bytes.toString('utf8');
+      return { text: raw.replace(/^\ufeff/, '').replace(/\r\n?/g, '\n'), sha: sha256(raw), raw, bytes };
     } catch { return null; }
   }
   const readText = (file) => readPlanFile(file)?.text ?? null;
@@ -1983,9 +2038,9 @@ export function createServer({
   /** Saves the next version, under the lock. The text goes first, so a version in the list always has one. */
   function saveVersion(id, text, more) {
     const { list } = updateVersions(appHome, id, (v) => {
-      const n = (v.list.at(-1)?.n ?? 0) + 1;
+      const n = more.n ?? (v.list.at(-1)?.n ?? 0) + 1;
       writeAtomic(versionFile(id, n), text);
-      v.list.push({ n, at: now(), seq: readPosts(appHome, id).at(-1)?.seq ?? 0, sha: sha256(text), designs: designsNow(id), ...more });
+      v.list.push({ n, at: now(), seq: readPosts(appHome, id).at(-1)?.seq ?? 0, sha: sha256(text), designs: more.n === 0 ? {} : designsNow(id), ...more });
     });
     questLog.log('version', { swarmId: id, n: list.at(-1).n, ...more });
     return list.at(-1);
@@ -2010,6 +2065,219 @@ export function createServer({
     ].join('\n');
   }
 
+  const answerForm = (id, n) => `Answer with one post from your own terminal: swarm_post(swarm_id="${id}", from="<you>", text="v${n} fine, <what you checked>"), or text="v${n} change, <what is wrong, and what it should say>". It goes to @coordinator only, and is not one of your Council posts.`;
+
+  /** The versions as swarm_read and the calls about them give them; null when there are none. */
+  function standing(id) {
+    const { newest, asks, owing, open, excused, stopped } = teamNow(id) ?? {};
+    if (!newest) return null;
+    const later = readVersions(appHome, id).kept?.filter(({ file, sha }) => (readPlanFile(file)?.sha ?? sha) !== sha).map(({ file }) => file) ?? [];
+    return {
+      newest: newest.n,
+      file: versionFile(id, newest.n),
+      asks: asks.n,
+      not_answered: owing,
+      changes: open.map((p) => ({ post: p.seq, from: p.from, about: `v${p.version.n}`, text: p.text })),
+      excused: excused.map((e) => e.name),
+      stopped,
+      ...(later.length ? { written_to_later: later } : {}), // somebody still had the old file open: read what is in there
+    };
+  }
+  function nextAfter(id) {
+    const { owing, open } = teamNow(id);
+    if (open.length) return teamFailures(id, { owing: [], open })[0];
+    return owing.length ? `End your turn: you are woken by the last answer, and by each "change" at once. Still silent: ${names(owing)}.` : 'Nobody owes an answer: call swarm_propose when the plan is finished.';
+  }
+
+  /** What an answer changes, under the lock: a note for its author, `last` for the coordinator it wakes, or `quiet`. */
+  function afterAnswer(id, before, { version: { n, verdict }, seq, from }) {
+    const { newest, asks, owing, open } = teamNow(id);
+    const stale = owing.includes(from) ? ` It does not count for v${newest.n}, the newest: read ${versionFile(id, newest.n)} and answer that too.` : '';
+    if (verdict === 'change') {
+      backToDrafting(id, 'swarm_post', 'an agent wants a change');
+      return { note: `Saved. Your change stays open until the coordinator sends a new version or answers no with a reason.${stale} Take it back with "v${n} fine, <why>".`, last: `This stays open. ${teamFailures(id, { owing: [], open: open.filter((p) => p.seq === seq) })[0]}`, quiet: false };
+    }
+    const settled = !owing.length && (before.owing.length > 0 || (before.open.length > 0 && !open.length));
+    return { note: `Saved.${stale}`, last: settled ? `That was the last answer to v${asks.n}. ${nextAfter(id)}` : null, quiet: !settled };
+  }
+
+  /** A plan that waits for the person is drafted again; one that is being drafted stays where it is. */
+  function backToDrafting(id, by, reason) {
+    const plan = readPlan(appHome, id);
+    if (plan.council?.state !== 'awaiting_approval') return;
+    const stage = Object.keys(readMembers(appHome, id)?.members ?? {}).length ? 'archive' : 'summons';
+    questLog.stage(id, { from: stageOf(plan), to: stage, council: 'drafting', by, reason });
+    updatePlan(appHome, id, (p) => Object.assign(p, { stage, council: draftingCouncil(p), updatedAt: now() }));
+  }
+
+  /** Posts the newest version to `to`, each with the lines since the one it last answered. Returns the posts, to be delivered after the lock. */
+  function askTeam(id, to, closed = []) {
+    const { list, newest, answered } = teamNow(id);
+    const since = new Map();
+    for (const name of to) {
+      const n = answered(name) ?? list[0].n;
+      since.set(n, [...(since.get(n) ?? []), name]);
+    }
+    return [...since].map(([n, who]) => {
+      const from = list.find((v) => v.n === n);
+      const lines = changedLines(versionText(id, n), versionText(id, newest.n));
+      const designs = changedDesigns(from.designs, newest.designs);
+      return appendPost(appHome, id, {
+        ts: now(),
+        from: 'council',
+        to: who,
+        text: [
+          n === newest.n ? 'The plan goes to the person when you have answered it.' : 'The plan changed, and it goes to the person when the team has answered.',
+          ...list.filter((v) => v.n > n).map((v) => `v${v.n}: ${v.why}`),
+          ...(lines.length ? [`The lines that changed since ${n ? `v${n}` : 'before it was first sent'}:`, showLines(lines)] : []),
+          ...(designs.length ? [`Designs that changed: ${designs.join(', ')}. The Plan tab shows them.`] : []),
+          `The whole plan: ${versionFile(id, newest.n)}`,
+          ...(closed.length ? [`This closes ${closed.map((p) => `#${p.seq} by @${p.from}`).join(', ')}. Was it yours, and is it not settled? Then say so again.`] : []),
+          answerForm(id, newest.n),
+        ].join('\n'),
+        channel: 'system',
+        kind: 'system',
+      });
+    });
+  }
+
+  /**
+   * Puts `text` in the plan file, under the lock. What is there is never written over: it is renamed, compared with `old`, what
+   * was read, and only then the new text gets the name, if nobody else took it. `mine`: every line of `old` is in a version, so
+   * the old file goes to the quest's folder; else it stays beside the plan. Returns where it is, null when there was none.
+   */
+  function putInPlanFile(id, file, old, text, mine) {
+    const { dir, name, ext } = path.parse(file);
+    const mark = randomBytes(3).toString('hex');
+    const fresh = path.join(dir, `.${name}.${mark}.new`);
+    let kept = path.join(dir, `${name}.kept-${mark}${ext}`);
+    const place = (from) => {
+      try { fs.linkSync(from, file); } catch (e) {
+        if (e.code === 'EEXIST') throw new Error(`Somebody wrote the plan file at this very moment, and that stays: ${file}`);
+        fs.copyFileSync(from, file, fs.constants.COPYFILE_EXCL); // a disk without links
+      }
+    };
+    const styled = (old?.raw.startsWith('\ufeff') ? '\ufeff' : '') + (old?.raw.includes('\r\n') ? text.replaceAll('\n', '\r\n') : text);
+    let moved = false;
+    try {
+      fs.writeFileSync(fresh, styled, { flag: 'wx' });
+      if (old) {
+        fs.chmodSync(fresh, fs.statSync(file).mode & 0o777);
+        fs.renameSync(file, kept);
+        moved = true;
+        if (!fs.readFileSync(kept).equals(old.bytes)) throw new Error('The plan file changed at this very moment. Nothing was sent: call again to see what is in it now.');
+      }
+      place(fresh);
+    } catch (e) {
+      if (moved) try { place(kept); fs.rmSync(kept); } catch { e.message += ` What was in it before is in ${kept}.`; }
+      throw e;
+    } finally { fs.rmSync(fresh, { force: true }); }
+    if (!old) return null;
+    if (mine && Buffer.from(old.raw).equals(old.bytes)) {
+      const aside = path.join(swarmPaths(appHome, id).versionsDir, path.basename(kept));
+      try { fs.mkdirSync(path.dirname(aside), { recursive: true, mode: 0o700 }); fs.renameSync(kept, aside); kept = aside; } catch {} // another disk: it stays beside the plan
+    }
+    updateVersions(appHome, id, (v) => { v.kept = [...(v.kept ?? []), { file: kept, sha: old.sha }]; });
+    return kept;
+  }
+
+  /** swarm_plan with one of CHANGE_ARGS: a new version, the last one back, or a no. The rest of swarm_plan is never reached, as it writes title, goal and a plan.md of its own. */
+  async function runSwarmChange(args) {
+    const { id } = loadGatePlan(args.swarm_id);
+    requireCoordinator(id, 'Changing the plan', 'send your change to @coordinator on the board instead.');
+    const more = Object.keys(args).filter((a) => !['swarm_id', 'title', ...CHANGE_ARGS].includes(a));
+    if (more.length) throw new Error(`Nothing was changed: ${more.join(', ')} goes in a call of its own, without ${CHANGE_ARGS.filter((a) => args[a] !== undefined).join(', ')}.`);
+    const acts = [['change', sendVersion], ['restore', restoreVersion], ['no', answerNo]].filter(([a]) => args[a]);
+    if (acts.length !== 1) throw new Error('Nothing was changed. One thing in a call: change (what and why, in one line) with change_file, or restore: true, or no: {"post", "why"}.');
+    const { posts, ...reply } = withSwarmLock(appHome, id, () => {
+      const { plan } = loadGatePlan(id);
+      if (plan.approval === false) throw new Error('This quest has approval switched off, so nobody answers its plan: edit the plan file, and tell the agents on the board.');
+      if (plan.recipe === 'question') throw new Error(`There is no plan to change: ${NO_PLAN}.`);
+      if (!beforeApproval(plan)) throw new Error(`The plan is approved (stage ${stageOf(plan)}): what the person approved is not sent round again.`);
+      if (!teamAnswers(plan)) throw new Error('This quest started under older rules and goes on by them: edit the plan file and call swarm_propose again.');
+      if (!plan.planFile || plan.planFile === path.join(swarmDir(appHome, id), 'plan.md')) throw new Error('There is no plan file yet: write the plan as a .md file and pass it to swarm_plan as plan_file first.');
+      let file = plan.planFile;
+      try { file = fs.realpathSync(file); } catch {} // it is written anew
+      const old = readPlanFile(file);
+      if (!old && fs.existsSync(file)) throw new Error(`The plan file ${file} cannot be read, so nothing was changed.`);
+      return acts[0][1](id, args, { file, old, team: teamNow(id, plan) });
+    });
+    touchWatchdog(id);
+    const sent = { delivered: [], skipped: [] };
+    for (const post of posts) {
+      const { delivered, skipped } = await deliver(id, readMembers(appHome, id), post);
+      sent.delivered.push(...delivered);
+      sent.skipped.push(...skipped);
+    }
+    return { swarmId: id, ...reply, versions: standing(id), ...sent, next: nextAfter(id) };
+  }
+
+  function sendVersion(id, args, { file, old, team }) {
+    const why = String(args.change).replace(/\s+/g, ' ').trim();
+    if (!why || why.length > 300) throw new Error('change is one line that says what changed and why, at most 300 characters. The new text goes in change_file.');
+    const { newest } = team;
+    const before = newest ? versionText(id, newest.n) : old?.text ?? '';
+    const designs = newest ? changedDesigns(newest.designs, designsNow(id)) : [];
+    let text = before;
+    if (args.change_file !== undefined) {
+      const from = path.resolve(expandHome(String(args.change_file).trim()));
+      const read = readPlanFile(from);
+      if (!read?.text.trim()) throw new Error(`change_file ${from} ${read ? 'is empty' : 'cannot be read'}.`);
+      const [a, b] = [from, file].map((f) => fs.statSync(f, { throwIfNoEntry: false }));
+      if (b && a.ino === b.ino && a.dev === b.dev) throw new Error('change_file is the plan file itself. Copy it to a file of your own and send that: only so can the tool show what somebody else wrote in the plan file.');
+      if (newest && args.on !== newest.n) throw new Error(`on has to be ${newest.n}, the version your file was copied from${args.on === undefined ? '' : `, and you say ${args.on}: lines that came later would be lost`}. Start from v${newest.n} (${versionFile(id, newest.n)}), add your change and send it with on: ${newest.n}.`);
+      text = read.text;
+    } else if (!designs.length) throw new Error('change_file is missing: the whole plan with your change in it, in a file of your own. Only a changed design is sent without it.');
+    const seen = old && args.took === old.sha.slice(0, 12);
+    const differs = newest && old ? unsent(id, newest, old) : null;
+    if (differs && !seen) throw new Error(differs);
+    const lost = lostLines(old?.text ?? '', text);
+    if (!newest && lost.length && !seen) throw new Error(`Nothing was sent yet. These lines are in the plan file and not in yours, and the person may have written them:\n${showLines(lost)}\nShould they go? Send the same again with took: "${old.sha.slice(0, 12)}". Else add them to your file first.`);
+    const everyone = Object.entries(readMembers(appHome, id).members).filter(([, m]) => m.status !== 'killed').map(([name]) => name);
+    if (newest && text === before && !designs.length) {
+      if (differs) throw new Error(`Your file says the same as v${newest.n}. To put that back in the plan file: restore: true.`);
+      if (!team.owing.length) throw new Error(`Nothing was sent: v${newest.n} says the same, and nobody owes an answer to it.`);
+      return { sent_again: newest.n, posts: askTeam(id, team.owing) };
+    }
+    const typo = Boolean(args.typo);
+    const lines = changedLines(before, text);
+    if (typo && !newest) throw new Error('The first version cannot be a typo: send it without typo, so that the team answers it.');
+    if (typo && (designs.length || !fitsWhole(lines))) throw new Error('This is more than a typo: send it without typo, so that the team answers it.');
+    const kept = old?.text === text ? null : putInPlanFile(id, file, old, text, newest ? !differs : !lost.length);
+    if (!newest) saveVersion(id, before, { n: 0, why: 'before it was first sent' });
+    const { n } = saveVersion(id, text, { why, ...(typo ? { typo } : {}) });
+    backToDrafting(id, 'swarm_plan', why);
+    const posts = typo
+      ? [appendPost(appHome, id, { ts: now(), from: 'council', to: [], text: `v${n} of the plan corrects a typo, and nobody has to answer it: ${why}\n${showLines(lines)}`, channel: 'system', kind: 'system' })]
+      : askTeam(id, everyone, team.open);
+    return {
+      version: n,
+      posts,
+      ...(lost.length ? { left_out: lost.map((l) => l.text) } : {}), // of the plan file as it was
+      ...(kept ? { kept } : {}),
+      ...(!typo && team.open.length ? { closed: team.open.map((p) => ({ post: p.seq, from: p.from, text: p.text })) } : {}),
+    };
+  }
+
+  function restoreVersion(id, args, { file, old, team: { newest } }) {
+    if (!newest) throw new Error('No version was sent or proposed yet, so there is none to put back.');
+    const text = versionText(id, newest.n);
+    if (old?.text === text) throw new Error(`The plan file is v${newest.n} already.`);
+    const kept = putInPlanFile(id, file, old, text, false);
+    const post = appendPost(appHome, id, { ts: now(), from: 'council', to: [], text: `The coordinator put v${newest.n} of the plan back in the plan file.${kept ? ` What stood there is kept in ${kept}. The lines that differ:\n${showLines(changedLines(text, old.text))}` : ''}`, channel: 'system', kind: 'system' });
+    return { restored: newest.n, posts: [post], ...(kept ? { kept } : {}) };
+  }
+
+  function answerNo(id, { no }, { team }) {
+    const why = String(no.why ?? '').replace(/\s+/g, ' ').trim();
+    const change = team.open.find((p) => p.seq === no.post);
+    if (!change) throw new Error(`no.post has to be the number of a change that is open${team.open.length ? `: ${team.open.map((p) => `#${p.seq} by @${p.from}`).join(', ')}` : ', and none is'}.`);
+    if (!why) throw new Error('no.why is missing: the agent and the person both read why you said no.');
+    updateVersions(appHome, id, (v) => { v.noes.push({ post: no.post, why }); });
+    const post = appendPost(appHome, id, { ts: now(), from: 'council', to: [change.from], text: `@${change.from} the coordinator says no to your change (#${change.seq}): ${why}\nThe person sees your change and this reason with the plan. You need not answer.`, channel: 'system', kind: 'system' });
+    return { answered: no.post, posts: [post] };
+  }
+
   /** For the person, beside a plan that is proposed: who did not answer, what was refused, and each corrected typo. */
   function tellBesidePlan(id) {
     const { list, noes, asks, excused, stopped } = teamNow(id);
@@ -2031,7 +2299,7 @@ export function createServer({
     requireCoordinator(id, 'swarm_council', 'post to your teammates on the board instead.');
     const topic = String(args.topic ?? '').trim();
     const dropped = (Array.isArray(args.without) ? args.without : []).map((n) => stripAt(n).toLowerCase());
-    const { wake, findings, disputes, ...reply } = withSwarmLock(appHome, id, () => seatCouncil(id, topic, dropped));
+    const { wake, findings, disputes, ...reply } = withSwarmLock(appHome, id, () => seatCouncil(id, topic, dropped, String(args.reason ?? '').replace(/\s+/g, ' ').trim()));
     if (!wake) return reply;
 
     const text = [
@@ -2051,14 +2319,29 @@ export function createServer({
   const afterCouncil = (plan) => (plan.recipe === 'question' ? 'answer with swarm_report' : 'write the plan and call swarm_propose');
 
   // The decision behind swarm_council, under the lock. `wake` is who the opening goes to; without it nobody wakes.
-  function seatCouncil(id, topic, dropped) {
+  function seatCouncil(id, topic, dropped, reason) {
     const { plan } = loadGatePlan(id);
     if (plan.approval === false || !beforeApproval(plan)) throw new Error(`The Council meets before the person approves the plan; this quest is at ${stageOf(plan)}.`);
-    const { members } = readMembers(appHome, id);
+    let { members } = readMembers(appHome, id);
     const posts = readPosts(appHome, id);
     const { live } = councilRound(plan, members, posts);
-    const unknown = dropped.filter((n) => !live.includes(n));
+    const team = teamNow(id, plan);
+    const unknown = dropped.filter((n) => (team?.newest ? !members[n] || members[n].status === 'killed' : !live.includes(n)));
     if (unknown.length) throw new Error(`without names ${names(unknown)}, who is not an active member of this quest.`);
+    if (team?.newest && dropped.length) {
+      // Excused from answering the newest version. That alone opens no round and undoes none.
+      const silent = dropped.filter((n) => team.owing.includes(n));
+      if (silent.length && !reason) throw new Error(`Say why with reason: the person sees that ${names(silent)} did not answer v${team.asks.n} of the plan, and why.`);
+      const seated = atCouncil(id, plan, members);
+      const c = councilRound(plan, seated, posts);
+      const open = c.needed && (!c.met || c.silent.length || c.unsigned.length || c.returning.length);
+      const answered = dropped.filter((n) => !silent.includes(n));
+      if (answered.length && !open && !topic) throw new Error(`${names(answered)} owes no answer to v${team.asks.n}, so there is nothing to excuse.`);
+      updateVersions(appHome, id, (v) => { v.excused.push(...silent.map((name) => ({ n: team.asks.n, name, briefSeq: members[name].briefSeq, reason }))); });
+      dropped = dropped.filter((n) => live.includes(n) && (topic || (open && seated[n] && (!c.met || [...c.silent, ...c.unsigned, ...c.returning].includes(n)))));
+      if (!topic && !dropped.length) return { swarmId: id, stage: stageOf(plan), versions: standing(id), next: nextAfter(id) };
+      if (!topic) members = seated;
+    }
 
     const old = plan.council?.round;
     const lastSeq = posts.at(-1)?.seq ?? 0;
@@ -2113,6 +2396,7 @@ export function createServer({
   async function runSwarmPropose(args) {
     const { id } = loadGatePlan(args.swarm_id);
     requireCoordinator(id, 'swarm_propose', 'post what the plan should say to @coordinator instead.');
+    if (teamAnswers(loadGatePlan(id).plan)) touchWatchdog(id);
     const side = await sideFacts(loadGatePlan(id).plan); // asks git, so before the lock
     const propose = (models) => withSwarmLock(appHome, id, () => proposeLocked(args, models, side));
     const result = propose();
@@ -2171,7 +2455,7 @@ export function createServer({
     if (side?.asked && readRecipe(text)?.rivals) failures.push('rivals do not work in a quest with side quests, where each step has one builder at a time: drop the rivals line, or decide that choice in a quest of its own first');
     questLog.propose(id, { ok: !failures.length, failures, warnings: check.warnings, planFile: plan.planFile });
     const challenge = challengeOf(id, text);
-    if (failures.length) return { swarmId: id, ok: false, failures, warnings: check.warnings, ...challenge, stage: stageOf(plan) };
+    if (failures.length) return { swarmId: id, ok: false, failures, warnings: check.warnings, ...challenge, stage: stageOf(plan), ...(team?.newest ? { versions: standing(id) } : {}) };
     questLog.stage(id, { from: stageOf(plan), to: 'council', council: 'awaiting_approval', by: 'swarm_propose' });
     updatePlan(appHome, id, (p) => {
       p.stage = 'council';
@@ -2213,8 +2497,9 @@ export function createServer({
     const git = gitIn(readPlan(appHome, id)?.cwd || process.cwd(), 4000);
     const [side, repo, head] = await Promise.all([sideFacts(readPlan(appHome, id) ?? {}), ...['--show-toplevel', 'HEAD'].map((what) => git(['rev-parse', what]).then((r) => (r.code === 0 ? r.stdout.trim() : null), () => null))]);
     const start = repo && head ? { repo, sha: head } : {};
-    const { approved, entry } = withSwarmLock(appHome, id, () => approveLocked(id, sha?.toLowerCase(), start, side));
+    const { approved, entry, waits } = withSwarmLock(appHome, id, () => approveLocked(id, sha?.toLowerCase(), start, side));
     const { delivered } = await deliver(id, readMembers(appHome, id), entry);
+    if (waits) throw new Error('An agent still wants a change in this plan, or has not answered it: it is back to drafting, and the coordinator has been told who.');
     if (!approved) throw new Error('The plan or a saved design changed since it was proposed: it is back to drafting, and the coordinator has been asked to propose it again.');
     return { swarmId: id, stage: 'forge', delivered };
   }
@@ -2233,12 +2518,12 @@ export function createServer({
     const changed = redrawn || text === null || (plan.council.planSha ? onDisk !== plan.council.planSha : !checkPlanFile(text, { cwd: plan.cwd, platform, after: side?.after }).ok);
     if (!changed && newRules(plan) && side?.sha !== onDisk) throw new Error('The plan file changed while it was being approved. Nothing was approved: press Approve again.');
     const wrong = !changed && side?.asked ? side.problems : [];
-    if (changed || wrong.length) {
-      const entry = post('system', `The person pressed Approve, but ${redrawn ? 'a saved design changed since swarm_propose' : changed ? 'the plan file changed since swarm_propose' : `the side quests cannot start: ${wrong.join('; ')}`}: the Council is back to drafting. Check the plan and call swarm_propose again, then wait.`);
-      const stage = Object.keys(readMembers(appHome, id)?.members ?? {}).length ? 'archive' : 'summons';
-      questLog.stage(id, { from: 'council', to: stage, council: 'drafting', by: 'swarm_approve', reason: redrawn ? 'design changed' : changed ? 'plan changed' : 'side quests' });
-      updatePlan(appHome, id, (p) => Object.assign(p, { stage, council: draftingCouncil(p), updatedAt: now() }));
-      return { approved: false, entry };
+    const team = changed ? null : teamNow(id, plan);
+    const waits = team?.newest ? teamFailures(id, team) : [];
+    if (changed || wrong.length || waits.length) {
+      const entry = post('system', `The person pressed Approve, but ${waits.length ? waits.join(' ') : redrawn ? 'a saved design changed since swarm_propose' : changed ? 'the plan file changed since swarm_propose' : `the side quests cannot start: ${wrong.join('; ')}`}: the Council is back to drafting. Check the plan and call swarm_propose again, then wait.`);
+      backToDrafting(id, 'swarm_approve', redrawn ? 'design changed' : changed ? 'plan changed' : waits.length ? 'the team has not answered' : 'side quests');
+      return { approved: false, entry, waits: waits.length > 0 };
     }
     // Checked after that, or someone reading an edited plan nobody proposed would be refused for ever.
     if (sha && sha !== onDisk) throw new Error('The plan changed after you opened it. Nothing was approved: read the new version, then press Approve again.');
@@ -2850,6 +3135,7 @@ export function createServer({
       swarmId,
       latestSeq,
       posts,
+      ...(teamNow(swarmId, plan)?.newest ? { versions: standing(swarmId) } : {}),
       ...(args.status !== false ? { plan, coordinator: membersData.coordinator, members: membersStatus, stall, decisions: decisionsOf(allPosts) } : {}),
     };
   }
@@ -3260,8 +3546,13 @@ export function createServer({
       updateWorktreeRow(w.at, force ? null : 'merged');
     }
 
+    const waited = teamNow(swarmId)?.owing.length > 0;
     commitMembersDiff(swarmId, membersBefore, membersData);
     updatePlan(appHome, swarmId, (fresh) => { fresh.updatedAt = now(); });
+    // Whoever stops the last one the coordinator waits for tells it, or it would wait for ever.
+    if (waited && targetArg !== 'all' && teamNow(swarmId)?.owing.length === 0 && !(env.HC_TERMINAL_ID && isCoordinatorProcess(swarmId))) {
+      await deliver(swarmId, readMembers(appHome, swarmId), appendPost(appHome, swarmId, { ts: now(), from: 'council', to: ['coordinator'], text: `@coordinator @${targetArg} was stopped, and you wait for nobody else. ${nextAfter(swarmId)}`, channel: 'system', kind: 'system' }));
+    }
     if (plan.sideQuests && targetArg !== 'all') {
       const left = readMembers(appHome, swarmId)?.members ?? {};
       for (const { name } of [...killed, ...failed]) if (!whoIs(left[name])) leaveLane(swarmId, name); // else somebody new has the name, and works there
@@ -4401,10 +4692,17 @@ export function createServer({
         worktree_root: { type: 'string', description: 'Folder for worker worktrees (default: the swarm dir worktrees/). Only set when the user or repo names one; never guess.' },
         setup: { type: 'string', description: 'Command run inside each new worktree before the worker wakes (e.g. "pnpm i"). The plan file has to show it word for word, in backticks or on a line of its own, or swarm_propose refuses. Once the quest exists only the coordinator changes setup, cwd, base, worktree_root and auto_failover: after the proposal that sends the plan back to drafting, after the approval the report tells it. On failure a blocked note is posted and the worker is not woken.' },
         base: { type: 'string', description: 'Branch or ref new worktree branches start from (e.g. origin/main). `git fetch` runs first. Default: current HEAD.' },
+        change: { type: 'string', description: 'Before approval, to change a plan the team knows: one line that says what changed and why. With change_file. Every agent gets the changed lines and answers "v3 fine" or "v3 change"; swarm_propose waits for them. Use nothing else but swarm_id and title in the same call.' },
+        change_file: { type: 'string', description: 'With change: the whole plan with your change in it, in a file of your own. Never edit plan_file yourself. Only a changed design is sent without it.' },
+        on: { type: 'integer', description: 'With change_file: the number of the version you copied it from. Not for the first one you send.' },
+        took: { type: 'string', description: 'With change, only after a refusal that showed you lines of the plan file that you did not send: the mark it gave. It says that you have seen them.' },
+        typo: { type: 'boolean', description: 'With change: it corrects a typo and changes no meaning. Nobody has to answer; the team and the person see it word for word.' },
+        restore: { type: 'boolean', description: 'Puts the newest version back in the plan file. What stood there is kept in a file beside it.' },
+        no: { type: 'object', properties: { post: { type: 'integer', description: 'The number of the agent\'s post.' }, why: { type: 'string' } }, required: ['post', 'why'], description: 'Answers no to an open "change" of an agent. The person sees both with the plan.' },
         approval: { type: 'boolean', description: 'false skips the approval gate (writers may start at once); only on a new quest, a quest that started gated stays gated. Default: the plan starts in the Summons and needs the person\'s approval at the Council.' },
       },
       required: ['title'],
-      run: (args) => runSwarmPlan(args),
+      run: (args) => (CHANGE_ARGS.some((a) => args[a] !== undefined) ? runSwarmChange(args) : runSwarmPlan(args)),
     },
     {
       name: 'swarm_council',
@@ -4412,7 +4710,8 @@ export function createServer({
       props: {
         swarm_id: { type: 'string', description: 'Target swarm id.' },
         topic: { type: 'string', description: 'Optional: the conflicts or open questions between the findings to settle. After a finished round or a proposal, a topic opens another one; during a round it is not sent and the reply says so.' },
-        without: { type: 'array', items: { type: 'string' }, description: 'Optional: names of researchers that cannot take part (stopped, out of quota). swarm_switch gives them their seat back.' },
+        without: { type: 'array', items: { type: 'string' }, description: 'Optional: names of researchers that cannot take part (stopped, out of quota). swarm_switch gives them their seat back. Once the plan has a version it excuses them, challengers too, from answering the newest one, without a new round.' },
+        reason: { type: 'string', description: 'Why, for without: needed for one that owes an answer about the plan. The person sees it with the plan.' },
       },
       required: ['swarm_id'],
       run: (args) => runSwarmCouncil(args),
@@ -4673,6 +4972,7 @@ export function createServer({
   }
 
   async function serveMcp() {
+    watchAgain();
     for await (const line of readline.createInterface({ input: process.stdin, crlfDelay: Infinity })) {
       if (!line.trim()) continue;
       let msg;
@@ -4889,6 +5189,7 @@ export function createServer({
     design: runSwarmDesign,
     runWatchdogTick,
     touchWatchdog,
+    watchAgain,
     stopWatchdog() {
       watchedSwarms.clear();
       stopWatchdogIfEmpty();

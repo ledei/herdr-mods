@@ -414,6 +414,7 @@ export function appendPost(appHome, swarmId, entryInput) {
       ...(entryInput.as_person ? { as_person: true } : {}),
       ...(entryInput.decision ? { decision: entryInput.decision } : {}),
       ...(entryInput.verdict ? { verdict: entryInput.verdict } : {}),
+      ...(entryInput.version ? { version: entryInput.version } : {}), // an answer about a version of the plan: { n, verdict, brief }
       ...(entryInput.evidence ? { evidence: entryInput.evidence } : {}),
       ...(entryInput.answer ? { answer: true } : {}),
       ...(entryInput.findings ? { findings: entryInput.findings } : {}),
@@ -780,6 +781,7 @@ export function oneModel(model) {
 
 /** True for a post that asks something of its readers: a message, brief or blocked post with a question or request. */
 export function postNeedsAction(p) {
+  if (p.version?.verdict === 'fine') return false; // nobody is woken for it, by the stall alarm neither
   const kind = p.kind || 'message';
   if (kind !== 'message' && kind !== 'brief' && kind !== 'blocked') return false;
   const text = String(p.text ?? '');

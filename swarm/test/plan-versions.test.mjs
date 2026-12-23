@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createServer } from '../bin/herdr-swarm.mjs';
 import { changedLines, readAnswer, showLines, teamState } from '../lib/plan-versions.mjs';
-import { readMembers, readPlan, readPosts, updatePlan } from '../lib/store.mjs';
+import { appendPost, readMembers, readPlan, readPosts, updateMembers, updatePlan } from '../lib/store.mjs';
 
 // ---- The pure part ----
 
@@ -247,3 +247,689 @@ test('propose: a quest with the older rules, or none, goes on as before', async 
     assert.equal(s.plan().stage, 'forge');
   }
 });
+
+// ---- Sending a version ----
+
+/** A quest whose plan was accepted once, so version 1 exists, and a file of the coordinator's own to change it in. */
+async function proposed(names = ['map', 'risk'], args = {}) {
+  const s = setup();
+  await (names.length === 2 ? s.council(names, args) : s.start(names, args));
+  assert.equal(await s.failures(), '');
+  return withDraft(s);
+}
+function withDraft(s) {
+  s.draft = path.join(s.tmp, 'draft.md');
+  s.send = (text, args = {}) => {
+    fs.writeFileSync(s.draft, text);
+    return s.call('swarm_plan', { title: 'Q', change: 'the queue is written twice, because a crash lost one', change_file: s.draft, ...args });
+  };
+  s.plans = (args) => s.call('swarm_plan', { title: 'Q', ...args });
+  s.to = (name) => s.sent.filter((x) => x.to === (name === 'coordinator' ? 't1' : s.member(name).terminal)).map((x) => x.text);
+  s.beside = () => fs.readdirSync(s.tmp).filter((f) => f.startsWith('my-plan.')).sort();
+  return s;
+}
+const LINE = 'The queue is written once.';
+const NEW = 'The queue is written twice.';
+
+test('send: every agent gets the lines that changed, the plan file has the new text, and the quest is drafted again', async () => {
+  const s = await proposed(['map', 'risk'], { recipe: 'build' });
+  await s.add('doubt', { role: 'challenger' });
+  await s.fine(['doubt', 1]);
+  assert.equal(await s.failures(), '');
+  s.sent.length = 0;
+  const text = `${TWICE}\n${BUILD}`;
+  const r = await s.send(text, { on: 1 });
+  assert.equal(r.version, 2);
+  assert.equal(s.read(), text);
+  assert.deepEqual([s.plan().stage, s.plan().council.state], ['archive', 'drafting']);
+  assert.ok(s.plan().council.round, 'the finished Council stays');
+  assert.equal(s.plan().title, 'Q');
+  for (const name of ['map', 'risk', 'doubt']) {
+    const [text, ...more] = s.to(name);
+    assert.deepEqual(more, [], name);
+    assert.match(text, new RegExp(`v2: the queue is written twice, because a crash lost one[^]*- ${LINE}[^]*\\+ ${NEW}[^]*v2 fine[^]*v2 change`));
+  }
+  assert.deepEqual(s.to('coordinator'), []);
+  assert.deepEqual(r.versions.not_answered, ['map', 'risk', 'doubt']);
+  assert.match(await s.failures(), /@map, @risk, @doubt have not answered v2/);
+  await s.fine(['map', 2], ['risk', 2], ['doubt', 2]);
+  assert.equal(await s.failures(), '');
+  assert.equal((await s.srv.approve(s.id)).stage, 'forge');
+  assert.deepEqual(s.beside(), ['my-plan.md'], 'nothing is left beside the plan');
+});
+
+test('send: two changes before anyone has answered: only the newest is asked for, with all lines since the last answer', async () => {
+  const s = await proposed();
+  await s.send(TWICE, { on: 1 });
+  await s.fine(['map', 2]);
+  s.sent.length = 0;
+  await s.send(TWICE.replace('# Plan', '# Plan\n\nA second line.'), { on: 2, change: 'say more' });
+  assert.match(s.to('map')[0], /since v2:/);
+  assert.doesNotMatch(s.to('map')[0], /written twice/, 'it knows that already');
+  assert.match(s.to('risk')[0], /v2: the queue[^]*v3: say more[^]*A second line[^]*written twice/);
+  const { note } = await s.post('risk', 'v2 fine, I read the send path');
+  assert.match(note, /does not count for v3/);
+  assert.match(await s.failures(), /@map, @risk have not answered v3/);
+  await s.fine(['map', 3], ['risk', 3]);
+  assert.equal(await s.failures(), '');
+});
+
+test('send: the first version may come before any proposal, and lines of the plan file that would go are shown first', async () => {
+  const s = withDraft(await setup().start());
+  s.write(PLAN.replace(LINE, `${LINE}\nOnly on Mondays.`));
+  await assert.rejects(s.send(TWICE), (e) => {
+    s.mark = /took: "([0-9a-f]+)"/.exec(e.message)[1];
+    return /may have written them[^]*- The queue is written once\.\n[^\n]*- Only on Mondays\./.test(e.message);
+  });
+  assert.match(s.read(), /Only on Mondays/);
+  assert.equal(fs.existsSync(path.join(s.dir(), 'versions.json')), false);
+  s.sent.length = 0;
+  const r = await s.send(TWICE, { took: s.mark });
+  assert.equal(r.version, 1);
+  assert.deepEqual(r.left_out, [LINE, 'Only on Mondays.']);
+  assert.match(fs.readFileSync(r.kept, 'utf8'), /Only on Mondays/);
+  assert.match(s.to('map')[0], /before it was first sent[^]*- Only on Mondays\./);
+  assert.match(await s.failures(), /@map has not answered v1/);
+  await s.fine(['map', 1]);
+  assert.equal(await s.failures(), '');
+});
+
+test('send: a first version that only adds lines needs no second look', async () => {
+  const s = withDraft(await setup().start());
+  assert.equal((await s.send(PLAN.replace(LINE, `${LINE}\nAnd read once.`))).version, 1);
+  assert.match(s.read(), /And read once/);
+});
+
+test('send: a first version does not take the place of the Council', async () => {
+  const s = withDraft(await setup().start(['map', 'risk']));
+  for (const name of ['map', 'risk']) await s.post(name, 'found it', { kind: 'done' });
+  await s.send(`${PLAN}\nMore.\n`);
+  await s.fine(['map', 1], ['risk', 1]);
+  assert.match(await s.failures(), /have not discussed their findings/);
+});
+
+test('your line: when the plan file differs from the last version, sending shows each line and writes nothing', async () => {
+  const s = await proposed(['map']);
+  const yours = PLAN.replace(LINE, `${LINE}\nMine: only on Mondays.`);
+  s.write(yours);
+  let mark;
+  await assert.rejects(s.send(TWICE, { on: 1 }), (e) => { mark = /took: "([0-9a-f]+)"/.exec(e.message)[1]; return /person may have written[^]*\+ Mine: only on Mondays\./.test(e.message); });
+  assert.equal(s.read(), yours);
+  assert.match(await s.failures(), /\+ Mine: only on Mondays\./, 'proposing does not take it either');
+  s.write(`${yours}\nMine too.\n`);
+  await assert.rejects(s.send(TWICE, { on: 1, took: mark }), /\+ Mine too\./, 'what was written after the look is shown again');
+  mark = undefined;
+  await assert.rejects(s.send(TWICE, { on: 1 }), (e) => { mark = /took: "([0-9a-f]+)"/.exec(e.message)[1]; return true; });
+  const r = await s.send(TWICE.replace(NEW, `${NEW}\nMine: only on Mondays.`), { on: 1, took: mark });
+  assert.match(s.read(), /Mine: only on Mondays/, 'taken in');
+  assert.ok(r.left_out.includes('Mine too.'), 'and the one that was not is named');
+  assert.equal(path.dirname(r.kept), s.tmp);
+  assert.match(fs.readFileSync(r.kept, 'utf8'), /Mine too\./);
+});
+
+test('your line: a coordinator that works from an old copy cannot drop a line that came in later', async () => {
+  const s = await proposed(['map']);
+  const yours = PLAN.replace(LINE, `${LINE}\nMine: only on Mondays.`);
+  s.write(yours);
+  let mark;
+  await assert.rejects(s.send(yours, { on: 1 }), (e) => { mark = /took: "([0-9a-f]+)"/.exec(e.message)[1]; return true; });
+  await s.send(yours, { on: 1, took: mark });
+  await assert.rejects(s.send(TWICE, { on: 1 }), /on has to be 2[^]*lines that came later would be lost/);
+  await assert.rejects(s.send(TWICE), /on has to be 2/);
+  assert.equal(s.read(), yours);
+});
+
+test('restore: the last version comes back, and the other text is kept beside it and told on the board', async () => {
+  const s = await proposed(['map']);
+  await assert.rejects(s.plans({ restore: true }), /is v1 already/);
+  s.write(`\ufeff${PLAN.replace(LINE, 'Mine: only on Mondays.').replaceAll('\n', '\r\n')}`);
+  const other = fs.readFileSync(s.planFile);
+  const r = await s.plans({ restore: true });
+  assert.equal(s.read(), `\ufeff${PLAN.replaceAll('\n', '\r\n')}`, 'in the style the file had');
+  assert.deepEqual(fs.readFileSync(r.kept), other);
+  assert.equal(path.dirname(r.kept), s.tmp);
+  assert.match(s.posts().at(-1).text, /\+ Mine: only on Mondays\./);
+  assert.equal(await s.failures(), '');
+  fs.rmSync(s.planFile);
+  await s.plans({ restore: true });
+  assert.equal(s.read(), PLAN, 'also when it was deleted');
+});
+
+test('your line: a plan file that is a link stays a link, and keeps its rights', async () => {
+  const s = setup();
+  const real = path.join(s.tmp, 'real.md');
+  fs.renameSync(s.planFile, real);
+  fs.chmodSync(real, 0o640);
+  fs.symlinkSync(real, s.planFile);
+  await s.start();
+  assert.equal(await s.failures(), '');
+  withDraft(s);
+  await s.send(TWICE, { on: 1 });
+  assert.ok(fs.lstatSync(s.planFile).isSymbolicLink());
+  assert.equal(fs.readFileSync(real, 'utf8'), TWICE);
+  assert.equal(fs.statSync(real).mode & 0o777, 0o640);
+  await assert.rejects(s.plans({ change: 'x', change_file: real, on: 2 }), /is the plan file itself/);
+});
+
+test('your line: what is written at the very moment of the change stays', async (t) => {
+  const s = await proposed(['map']);
+  const rename = fs.renameSync;
+  t.after(() => { fs.renameSync = rename; });
+  // Just before the file is moved, and just after it.
+  for (const when of ['before', 'after']) {
+    let once = true;
+    fs.renameSync = (from, to) => {
+      const hit = once && from === s.planFile;
+      if (hit) once = false;
+      if (hit && when === 'before') fs.writeFileSync(from, 'Mine.');
+      rename(from, to);
+      if (hit && when === 'after') fs.writeFileSync(from, 'Mine.');
+    };
+    await assert.rejects(s.send(TWICE, { on: 1 }), /at this very moment/, when);
+    fs.renameSync = rename;
+    assert.equal(s.read(), 'Mine.', when);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(s.dir(), 'versions.json'), 'utf8')).list.length, 1, 'no version was made');
+    if (when === 'after') assert.deepEqual(s.beside().filter((f) => f !== 'my-plan.md').map((f) => fs.readFileSync(path.join(s.tmp, f), 'utf8')), [PLAN]);
+    s.write(PLAN);
+  }
+  assert.deepEqual(fs.readdirSync(s.tmp).filter((f) => f.endsWith('.new')), []);
+});
+
+test('your line: an editor that still had the old file open is noticed at the next call', async () => {
+  const s = await proposed(['map']);
+  const open = fs.openSync(s.planFile, 'a');
+  await s.send(TWICE, { on: 1 });
+  fs.writeSync(open, 'Mine, late.\n');
+  fs.closeSync(open);
+  const { versions } = await s.call('swarm_read', { status: false });
+  assert.match(fs.readFileSync(versions.written_to_later[0], 'utf8'), /Mine, late\./);
+});
+
+test('send: refused with the reason where nobody answers a plan, and nothing else in the same call', async () => {
+  const s = await proposed(['map']);
+  const before = JSON.stringify([s.plan(), s.posts().length]);
+  await assert.rejects(s.send(TWICE, { on: 1, goal_line: 'x' }), /goal_line goes in a call of its own/);
+  await assert.rejects(s.send(TWICE, { on: 1, restore: true }), /One thing in a call/);
+  await assert.rejects(s.plans({ change_file: s.draft }), /One thing in a call/);
+  await assert.rejects(s.plans({ change: 'x' }), /change_file is missing/);
+  await assert.rejects(s.plans({ change: 'x', change_file: path.join(s.tmp, 'none.md'), on: 1 }), /cannot be read/);
+  await assert.rejects(s.send(PLAN, { on: 1 }), /v1 says the same/);
+  await assert.rejects(s.send(TWICE, { on: 1, change: 'x'.repeat(301) }), /one line/);
+  await assert.rejects(s.call('swarm_plan', { title: 'Q', change: 'x', change_file: s.draft, on: 1 }, s.make(s.member('map').terminal)), /for the coordinator only/);
+  assert.equal(JSON.stringify([s.plan(), s.posts().length]), before);
+  await s.srv.approve(s.id);
+  await assert.rejects(s.send(TWICE, { on: 1 }), /The plan is approved/);
+  assert.equal(s.read(), PLAN);
+
+  const off = withDraft(await setup().start([], { approval: false }));
+  await assert.rejects(off.send(TWICE), /approval switched off/);
+  const question = withDraft(await setup().start(['map'], { recipe: 'question' }));
+  await assert.rejects(question.send(TWICE), /no plan to change/);
+  await question.post('map', 'v1 fine, as I said');
+  assert.equal(question.posts().at(-1).version, undefined, 'and there nothing is an answer');
+  const none = withDraft(await setup().start(['map'], { plan_file: '' }));
+  const own = fs.readFileSync(none.plan().planFile, 'utf8');
+  await assert.rejects(none.send(TWICE), /no plan file yet/);
+  assert.equal(fs.readFileSync(none.plan().planFile, 'utf8'), own, 'the plan.md of the engine is not touched');
+  for (const rules of [1, undefined]) {
+    const old = withDraft(await setup().start());
+    fs.rmSync(path.join(old.dir(), 'approved.json'));
+    old.edit((p) => { p.rules = rules; });
+    old.sent.length = 0;
+    await assert.rejects(old.send(TWICE), /older rules/);
+    await old.post('map', 'v1 fine, as I said');
+    assert.equal(old.posts().at(-1).version, undefined);
+    assert.equal(old.to('coordinator').length, 1, 'an ordinary post, which wakes as before');
+    assert.equal(fs.existsSync(path.join(old.dir(), 'versions.json')), false);
+  }
+});
+
+test('send: a small job goes by the one answer of its researcher', async () => {
+  const s = withDraft(await setup().start(['map'], { small_job: true }));
+  const small = PLAN.replace('- size: medium', '- size: small');
+  s.write(small);
+  assert.equal(await s.failures(), '');
+  await s.send(small.replace(LINE, NEW), { on: 1 });
+  assert.match(await s.failures(), /@map has not answered v2/);
+  await s.fine(['map', 2]);
+  assert.equal(await s.failures(), '');
+});
+
+test('send: a call that was cut off before anybody was told can be made again', async () => {
+  const s = await proposed(['map']);
+  await s.send(TWICE, { on: 1 });
+  s.sent.length = 0;
+  const r = await s.send(TWICE, { on: 2 });
+  assert.equal(r.sent_again, 2);
+  assert.match(s.to('map')[0], /written twice/);
+  await s.fine(['map', 2]);
+  await assert.rejects(s.send(TWICE, { on: 2 }), /nobody owes an answer/);
+});
+
+// ---- Answers ----
+
+test('answers: fine wakes nobody until the last one is in, and change wakes at once', async () => {
+  const s = await proposed();
+  await s.send(TWICE, { on: 1 });
+  s.sent.length = 0;
+  await s.post('map', 'v2 fine, I read send.mjs', { to: ['risk', 'coordinator'] });
+  assert.deepEqual(s.sent, []);
+  assert.deepEqual(s.posts().at(-1).to, ['coordinator'], 'it goes to the coordinator only');
+  await s.post('risk', 'v2 fine, I ran it');
+  assert.equal(s.sent.length, 1);
+  assert.match(s.to('coordinator')[0], /last answer to v2[^]*swarm_propose/);
+  assert.doesNotMatch(s.posts().at(-1).text, /last answer/, 'the board has what the agent wrote');
+  await s.post('risk', 'v2 fine, once more');
+  assert.equal(s.sent.length, 1);
+  const { note } = await s.post('risk', 'v2 change, a crash loses both');
+  assert.equal(s.sent.length, 2);
+  assert.match(note, /stays open/);
+  assert.match(s.to('coordinator')[1], /a crash loses both[^]*no: \{"post": \d+/);
+});
+
+test('answers: as many as it takes, also when the Council posts are used up, and none is a sign-off', async () => {
+  const s = await proposed();
+  await s.send(TWICE, { on: 1 });
+  for (let i = 0; i < 6; i++) await s.post('map', `v2 change, point ${i} is missing`, { kind: 'done' });
+  assert.ok(s.posts().slice(-6).every((p) => p.kind === 'message' && p.version.verdict === 'change'));
+  await assert.rejects(s.post('map', 'v2 fine'), /say what you checked[^]*v2 fine, </);
+  await assert.rejects(s.post('map', 'v2 change'), /say what is wrong/);
+  await assert.rejects(s.post('map', 'v3 fine, all good here'), /there is no v3[^]*newest is v2/);
+  await assert.rejects(s.post('map', 'v0 fine, all good here'), /there is no v0/);
+});
+
+test('answers: only from the agent\'s own terminal', async (t) => {
+  const s = await proposed();
+  await s.send(TWICE, { on: 1 });
+  const says = (terminal, more) => s.call('swarm_post', { from: 'map', text: 'v2 fine, I read it all' }, s.make(terminal, more));
+  await assert.rejects(says(s.member('risk').terminal), /only @map gives its own answer[^]*belongs to @risk/);
+  await assert.rejects(says('t1'), /only @map[^]*belongs to @coordinator/);
+  await assert.rejects(says('t99'), /only @map[^]*belongs to nobody/);
+  // Codex starts its server without the id: then the chat above says who it is, and without one nobody believes it.
+  await assert.rejects(says('', { parentPids: () => [] }), /only @map[^]*cannot tell which agent/);
+  assert.deepEqual((await s.call('swarm_read', { status: false })).versions.not_answered, ['map', 'risk']);
+  const chats = path.join(s.appHome, 'data', 'herdr-chat', 'chats');
+  fs.mkdirSync(chats, { recursive: true });
+  const above = (terminal) => fs.writeFileSync(path.join(chats, 'c.json'), JSON.stringify({ chat: 'c', terminal, pid: process.pid, startedAt: 1 }));
+  const inChat = { parentPids: () => [process.pid], hostCommandRe: /node/ };
+  above(s.member('risk').terminal);
+  await assert.rejects(says('', inChat), /belongs to @risk/);
+  above(s.member('map').terminal);
+  await says('', inChat);
+  assert.deepEqual((await s.call('swarm_read', { status: false })).versions.not_answered, ['risk']);
+  await s.call('swarm_post', { from: 'map', text: 'not about a version' }, s.make('t1')); // any other post goes as before
+});
+
+test('answers: a name used again does not inherit, and who is stopped is shown to the person', async () => {
+  const s = await proposed();
+  await s.send(TWICE, { on: 1 });
+  await s.fine(['map', 2], ['risk', 2]);
+  await s.call('swarm_kill', { name: 'risk' });
+  await s.add('risk');
+  assert.match(s.to('risk')[0], /Read v2: [^]*v2 fine/, 'its brief says so');
+  assert.match(await s.failures(), /@risk has not answered v2/);
+  await s.call('swarm_kill', { name: 'risk' });
+  assert.equal(await s.failures(), '');
+  assert.match(s.posts().at(-1).text, /@risk was stopped and has not answered v2/);
+});
+
+test('change: it stays open until a new version, a no with a reason, or its author takes it back', async () => {
+  const s = await proposed();
+  await s.send(TWICE, { on: 1 });
+  await s.fine(['map', 2]);
+  const { seq } = await s.post('risk', 'v2 change, a crash loses both');
+  assert.match(await s.failures(), new RegExp(`@risk wants a change \\(#${seq}\\): "v2 change, a crash loses both"[^]*swarm_plan`));
+  await s.call('swarm_kill', { name: 'risk' });
+  assert.match(await s.failures(), /@risk wants a change/, 'stopping it settles nothing');
+  await assert.rejects(s.plans({ no: { post: seq, why: '' } }), /no\.why is missing/);
+  await assert.rejects(s.plans({ no: { post: 1, why: 'x' } }), new RegExp(`#${seq} by @risk`));
+  await s.plans({ no: { post: seq, why: 'the journal covers that' } });
+  assert.equal(await s.failures(), '');
+  assert.match(s.posts().at(-1).text, /a crash loses both"[^]*said no: the journal covers that/, 'the person sees both');
+
+  const back = await proposed(['map']);
+  await back.send(TWICE, { on: 1 });
+  await back.post('map', 'v2 change, a crash loses both');
+  back.sent.length = 0;
+  await back.post('map', 'v2 fine, the journal covers it');
+  assert.equal(back.to('coordinator').length, 1, 'nothing is left to wait for');
+  assert.equal(await back.failures(), '');
+
+  const again = await proposed(['map']);
+  await again.send(TWICE, { on: 1 });
+  await again.post('map', 'v2 change, a crash loses both');
+  again.sent.length = 0;
+  const r = await again.send(`${TWICE}\nThe journal covers a crash.\n`, { on: 2 });
+  assert.deepEqual(r.closed.map((c) => c.from), ['map'], 'the coordinator reads what it closes');
+  assert.match(again.to('map')[0], /This closes #\d+ by @map/);
+  assert.match(await again.failures(), /@map has not answered v3/);
+});
+
+test('change: after the proposal it puts the quest back to drafting at once, also about the first plan', async () => {
+  const s = await proposed(['map']);
+  s.sent.length = 0;
+  await s.post('map', 'v1 change, a crash loses both');
+  assert.equal(s.plan().council.state, 'drafting');
+  assert.equal(s.to('coordinator').length, 1);
+  await assert.rejects(s.srv.approve(s.id), /not awaiting approval/);
+  assert.match(await s.failures(), /@map wants a change/);
+});
+
+test('approve: an open change or a missing answer stops it, whoever saved it', async () => {
+  for (const spoil of [
+    (s) => appendPost(s.appHome, s.id, { from: 'map', to: ['coordinator'], text: 'v1 change, a crash loses both', version: { n: 1, verdict: 'change', brief: s.member('map').briefSeq } }),
+    (s) => updateMembers(s.appHome, s.id, (m) => { m.members.late = { ...m.members.map, name: 'late', terminal: 't77', briefSeq: 900 }; }),
+  ]) {
+    const s = await proposed(['map']);
+    spoil(s);
+    await assert.rejects(s.srv.approve(s.id), /wants a change in this plan, or has not answered it/);
+    assert.equal(s.plan().council.state, 'drafting');
+    assert.match(s.to('coordinator').at(-1), /pressed Approve, but @(map wants a change|late has not answered)/);
+    assert.equal(s.plan().stage, 'archive');
+  }
+});
+
+// ---- Excuse, typo, designs ----
+
+test('excuse: by name with a reason, for one version, without a new round, and the person sees it', async () => {
+  const s = await proposed(['map', 'risk'], { recipe: 'build' });
+  await s.add('late');
+  await s.add('doubt', { role: 'challenger' });
+  const round = JSON.stringify(s.plan().council.round);
+  s.sent.length = 0;
+  await assert.rejects(s.call('swarm_council', { without: ['late'] }), /Say why with reason/);
+  await assert.rejects(s.call('swarm_council', { without: ['map'], reason: 'x' }), /@map owes no answer to v1/);
+  const { versions } = await s.call('swarm_council', { without: ['late'], reason: 'out of quota' });
+  assert.deepEqual([versions.excused, versions.not_answered], [['late'], ['doubt']]);
+  await s.call('swarm_council', { without: ['doubt'], reason: 'it hangs' });
+  assert.deepEqual(s.sent, [], 'nobody wakes');
+  assert.equal(JSON.stringify(s.plan().council.round), round);
+  assert.equal(await s.failures(), '');
+  assert.match(s.posts().at(-1).text, /@late was excused from answering v1: out of quota\n- @doubt was excused from answering v1: it hangs/);
+  await s.send(TWICE, { on: 1 });
+  assert.match(await s.failures(), /@map, @risk, @late, @doubt have not answered v2/, 'asked again');
+});
+
+test('excuse: a silent agent locks neither an unfinished Council nor one that never met', async () => {
+  const s = withDraft(await setup().start(['map', 'risk', 'dead']));
+  for (const name of ['map', 'risk']) await s.post(name, `the ${name} finding holds`, { kind: 'done' });
+  await s.send(`${PLAN}\nMore.\n`);
+  const r = await s.call('swarm_council', { without: ['dead'], reason: 'it never started' });
+  assert.deepEqual(r.members, ['map', 'risk'], 'the Council opens without it');
+  assert.deepEqual((await s.call('swarm_read', { status: false })).versions.excused, ['dead']);
+  await s.call('swarm_council', { without: ['risk'], reason: 'it stopped' });
+  await s.fine(['map', 1]);
+  assert.equal(await s.failures(), '');
+});
+
+test('excuse: with everybody excused a text that was not sent is still refused', async () => {
+  const s = await proposed(['map']);
+  await s.send(TWICE, { on: 1 });
+  await s.call('swarm_council', { without: ['map'], reason: 'it hangs' });
+  s.write(`${TWICE}\nMore.\n`);
+  assert.match(await s.failures(), /The plan file is not v2/);
+  await s.plans({ restore: true });
+  assert.equal(await s.failures(), '');
+});
+
+test('typo: nobody has to answer, the team and the person see it word for word, and it closes no change', async () => {
+  const s = await proposed(['map']);
+  await assert.rejects(withDraft(await setup().start()).send(`${PLAN}\nx\n`, { typo: true }), /first version cannot be a typo/);
+  await s.post('map', 'v1 change, a crash loses both');
+  s.sent.length = 0;
+  const r = await s.send(PLAN.replace('written once', 'writen once'), { on: 1, typo: true, change: 'spelling' });
+  assert.equal(r.version, 2);
+  assert.deepEqual(s.sent, []);
+  assert.match(s.posts().at(-1).text, /- The queue is written once\.\n[^\n]*\+ The queue is writen once\./);
+  assert.match(await s.failures(), /@map wants a change/);
+  await s.post('map', 'v2 fine, the journal covers it');
+  assert.equal(await s.failures(), '');
+  assert.match(s.posts().at(-1).text, /v2 corrects a typo[^]*- The queue is written once\.\n[^\n]*\+ The queue is writen once\./);
+  await s.send(PLAN, { on: 2, typo: true, change: 'spelling' });
+  assert.equal(s.plan().council.state, 'drafting', 'the person approves the text they see');
+  await assert.rejects(s.send(`${PLAN}\n${'long '.repeat(4000)}`, { on: 3, typo: true }), /more than a typo/);
+});
+
+test('designs: one that is added or changed is a new version, the same one saved again is not', async () => {
+  const s = await proposed(['map']);
+  const canvas = path.join(s.tmp, 'canvas');
+  fs.mkdirSync(canvas);
+  fs.writeFileSync(path.join(canvas, 'canvas.json'), '{}');
+  const design = (html) => { fs.writeFileSync(path.join(canvas, 'Home.dc.html'), html); s.srv.design(s.id, 'add', ['--canvas', canvas, '--board', 'Home']); };
+  design('<p>one</p>');
+  assert.match(await s.failures(), /not seen every design: home/);
+  s.sent.length = 0;
+  assert.equal((await s.plans({ change: 'the home screen is drawn' })).version, 2);
+  assert.match(s.to('map')[0], /the home screen is drawn[^]*Designs that changed: home/);
+  assert.match(await s.failures(), /@map has not answered v2/);
+  await s.fine(['map', 2]);
+  design('<p>one</p>');
+  assert.equal(await s.failures(), '');
+  design('<p>two</p>');
+  await assert.rejects(s.srv.approve(s.id), /a saved design changed/);
+  assert.match(await s.failures(), /not seen every design: home/);
+});
+
+// ---- Silence ----
+
+const look = async (srv, s, minutes) => { s.clock.at += minutes * MINUTE; await srv.runWatchdogTick(); };
+const reminders = (s) => s.to('coordinator').filter((t) => /@watchdog/.test(t) && /not answered v/.test(t));
+
+test('reminder: after five to eight minutes the coordinator hears once who is silent, also over a restart', async () => {
+  const s = await proposed();
+  await s.call('swarm_read', { status: false }); // so that only what comes now can wake it
+  await s.send(TWICE, { on: 1 });
+  await s.fine(['map', 2]);
+  await look(s.srv, s, 3);
+  assert.deepEqual(reminders(s), []);
+  const again = s.make('t1'); // the coordinator's server starts anew while the reminder waits, and no tool is called
+  again.watchAgain();
+  await look(again, s, 3);
+  assert.equal(reminders(s).length, 1);
+  assert.match(reminders(s)[0], /@risk has not answered v2[^]*swarm_council with without: \["risk"\]/);
+  const later = s.make('t1');
+  later.watchAgain();
+  for (let i = 0; i < 6; i++) { await look(again, s, 3); await look(later, s, 3); }
+  assert.equal(reminders(s).length, 1);
+  assert.deepEqual(s.to('coordinator').filter((t) => /stall/.test(t)), [], 'and no other alarm about the same');
+  await s.send(`${TWICE}\nMore.\n`, { on: 2 });
+  await look(again, s, 6);
+  assert.equal(reminders(s).length, 2, 'a new version is asked for anew');
+});
+
+test('reminder: one that did not arrive is said again, and nobody is reminded when all have answered or the quest is older', async () => {
+  const s = await proposed(['map']);
+  await s.send(TWICE, { on: 1 });
+  s.deaf.add('t1');
+  await look(s.srv, s, 6);
+  s.deaf.clear();
+  await look(s.srv, s, 3);
+  await look(s.srv, s, 3);
+  assert.equal(reminders(s).length, 1);
+  const all = await proposed(['map']);
+  await all.send(TWICE, { on: 1 });
+  await all.fine(['map', 2]);
+  await look(all.srv, all, 9);
+  assert.deepEqual(reminders(all), []);
+  const server = all.make('t1');
+  server.watchAgain();
+  assert.deepEqual(await server.runWatchdogTick(), [], 'nothing to look after');
+});
+
+test('a coordinator on the command line: every call works, and it sees who is silent at the next one', async () => {
+  const s = setup();
+  const cli = () => s.make('', { parentPids: () => [] });
+  s.srv = cli();
+  s.id = (await s.srv.callTool('swarm_plan', { title: 'Q', cwd: s.tmp, plan_file: s.planFile })).swarmId;
+  await s.add('map');
+  assert.equal(await s.failures(), '');
+  withDraft(s);
+  s.srv = cli();
+  assert.deepEqual((await s.send(TWICE, { on: 1 })).versions.not_answered, ['map']);
+  s.srv = cli();
+  assert.deepEqual((await s.call('swarm_read', { status: false })).versions.not_answered, ['map']);
+  assert.deepEqual((await s.propose()).versions.not_answered, ['map']);
+  await s.call('swarm_council', { without: ['map'], reason: 'it hangs' });
+  assert.equal(await s.failures(), '');
+});
+
+test('the last one the coordinator waits for is stopped by the person: the coordinator hears it', async () => {
+  const s = await proposed();
+  await s.send(TWICE, { on: 1 });
+  await s.fine(['map', 2]);
+  s.sent.length = 0;
+  await s.call('swarm_kill', { name: 'risk' }, s.make('', { parentCommand: () => '/Applications/Herdr.app/Contents/MacOS/Herdr' }));
+  assert.match(s.to('coordinator')[0], /@risk was stopped, and you wait for nobody else/);
+});
+
+// ---- Any order of events ----
+
+/** Who owes an answer and which changes are open, worked out from what happened and not from the files of the quest. */
+function owedAfter(history) {
+  const owes = new Set();
+  const alive = new Map(); // name -> which life of that name
+  let open = [];
+  let asks = 0;
+  let lives = 0;
+  for (const e of history) {
+    if (e.did === 'join') { alive.set(e.name, ++lives); if (asks) owes.add(e.name); }
+    if (e.did === 'stop') { alive.delete(e.name); owes.delete(e.name); }
+    if (e.did === 'excuse') owes.delete(e.name);
+    if (e.did === 'no') open = open.filter((c) => c.seq !== e.seq);
+    if (e.did === 'version') {
+      asks = e.n;
+      open = [];
+      if (!e.accepted) for (const name of alive.keys()) owes.add(name);
+    }
+    if (e.did === 'answer') {
+      const life = alive.get(e.name);
+      if (e.n >= asks) owes.delete(e.name);
+      if (e.verdict === 'change') open.push({ seq: e.seq, life, n: e.n });
+      else open = open.filter((c) => c.life !== life || c.n > e.n);
+    }
+  }
+  return { owes: [...owes].sort(), open: open.map((c) => c.seq), alive: [...alive.keys()] };
+}
+
+for (const seed of [1, 2, 3, 4, 5, 6]) {
+  test(`random order ${seed}: no plan passes with an answer owed, the coordinator always has a way on, and no line of the person is lost`, async () => {
+    let state = seed * 0x9e3779b9;
+    const random = () => { state = (state + 0x6d2b79f5) | 0; let t = Math.imul(state ^ (state >>> 15), 1 | state); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32; };
+    const pick = (list) => list[Math.floor(random() * list.length)];
+    const s = withDraft(await setup().council(['map', 'risk'], { recipe: 'build' }));
+    const history = [{ did: 'join', name: 'map' }, { did: 'join', name: 'risk' }];
+    const told = [];
+    const at = () => `\n${told.join('\n')}`;
+    const texts = [null];
+    const mine = []; // the lines of the person
+    let lines = 0;
+    const write = (text) => text.replace('# Plan\n', `# Plan\n\nLine ${++lines} of the coordinator.\n`);
+    assert.equal(await s.failures(), '');
+    history.push({ did: 'version', n: 1, accepted: true });
+    texts.push(s.read());
+
+    const mark = async (f) => { try { return { ok: await f() }; } catch (e) { return { e, took: /took: "([0-9a-f]+)"/.exec(e.message)?.[1] }; } };
+    const version = (n, text) => { history.push({ did: 'version', n }); texts[n] = text; };
+    /** Sends the newest version with a new line; `whole` takes in what the person wrote. */
+    const send = async (whole, args) => {
+      const on = texts.length - 1;
+      const text = write(whole ? s.read() : texts[on]);
+      let r = await mark(() => s.send(text, { on, ...args }));
+      if (r.took) r = await mark(() => s.send(text, { on, took: r.took, ...args }));
+      if (r.e) throw r.e;
+      if (args?.typo) texts[r.ok.version] = text;
+      else version(r.ok.version, text);
+    };
+    const events = {
+      send: () => send(random() < 0.5),
+      typo: () => send(true, { typo: true }),
+      'old copy': async () => {
+        if (texts.length < 3) return;
+        await assert.rejects(s.send(write(texts[1]), { on: 1 }), /on has to be/);
+      },
+      'the person writes': () => { mine.push(`Mine ${mine.length + 1}.`); s.write(s.read().replace('# Plan\n', `# Plan\n\n${mine.at(-1)}\n`)); },
+      restore: () => mark(() => s.plans({ restore: true })),
+      answer: async () => {
+        const { alive } = owedAfter(history);
+        if (!alive.length) return;
+        const [name, verdict] = [pick(alive), pick(['fine', 'fine', 'change'])];
+        const n = random() < 0.8 ? texts.length - 1 : pick([...texts.keys()].slice(1));
+        const { seq } = await s.post(name, `v${n} ${verdict}, I read the send path`);
+        history.push({ did: 'answer', name, n, verdict, seq });
+        told.push(`  ${name} v${n} ${verdict}`);
+      },
+      join: async () => {
+        const name = pick(['map', 'risk', 'ux', 'doubt'].filter((x) => !owedAfter(history).alive.includes(x)));
+        if (!name) return;
+        await s.add(name, name === 'doubt' ? { role: 'challenger' } : {});
+        history.push({ did: 'join', name });
+        told.push(`  ${name}`);
+      },
+      stop: async () => {
+        const name = pick(owedAfter(history).alive);
+        if (!name) return;
+        await s.call('swarm_kill', { name });
+        history.push({ did: 'stop', name });
+        told.push(`  ${name}`);
+      },
+      excuse: async () => {
+        const name = pick(owedAfter(history).owes);
+        if (!name) return;
+        await s.call('swarm_council', { without: [name], reason: 'it hangs' });
+        history.push({ did: 'excuse', name });
+        told.push(`  ${name}`);
+      },
+      no: async () => {
+        const seq = pick(owedAfter(history).open);
+        if (!seq) return;
+        await s.plans({ no: { post: seq, why: 'the journal covers it' } });
+        history.push({ did: 'no', seq });
+      },
+      propose: async () => {
+        const { owes, open, alive } = owedAfter(history);
+        const same = s.read() === texts.at(-1);
+        const r = await s.propose();
+        assert.equal(r.ok, !owes.length && !open.length && (same || !alive.length), `${r.failures ?? 'accepted'}${at()}`);
+        if (r.ok && !same) version(texts.length, s.read());
+      },
+      'later, after a restart': async () => { s.clock.at += 6 * MINUTE; s.srv = s.make('t1'); s.srv.watchAgain(); await s.srv.runWatchdogTick(); },
+    };
+
+    /** Tries something in the quest as it stands and puts every file back. */
+    const tryOut = async (f) => {
+      const [aside, live] = [fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-aside-')), new Map(s.live)];
+      fs.cpSync(s.tmp, aside, { recursive: true });
+      try { return await f(); } finally {
+        for (const x of fs.readdirSync(s.tmp)) fs.rmSync(path.join(s.tmp, x), { recursive: true });
+        fs.cpSync(aside, s.tmp, { recursive: true });
+        fs.rmSync(aside, { recursive: true });
+        s.live.clear();
+        for (const [k, v] of live) s.live.set(k, v);
+      }
+    };
+    for (let i = 0; i < 10; i++) {
+      const name = pick([...Object.keys(events), 'answer', 'answer', 'send', 'propose']);
+      told.push(name);
+      s.clock.at += 1000;
+      try { await events[name](); } catch (e) { e.message += at(); throw e; }
+      const { owes, open } = owedAfter(history);
+      const { versions } = await s.call('swarm_read', { status: false });
+      assert.deepEqual([versions.not_answered.toSorted(), versions.changes.map((c) => c.post)], [owes, open], at());
+      // Rule 1, at Approve: the proposal itself is checked where it is made.
+      await tryOut(async () => {
+        const approved = await s.srv.approve(s.id).then(() => true, () => false);
+        assert.ok(!approved || (!owes.length && !open.length), `approved with ${owes} ${open}${at()}`);
+      });
+      // Rule 2: with nothing but its own calls and what they tell it, the coordinator gets the plan to the person.
+      await tryOut(async () => {
+        for (const c of versions.changes) await s.plans({ no: { post: c.post, why: 'as the plan says' } });
+        if (versions.not_answered.length) await s.call('swarm_council', { without: versions.not_answered, reason: 'silent' });
+        await mark(() => s.plans({ restore: true }));
+        assert.equal(await s.failures(), '', `no way on${at()}`);
+      });
+      const kept = fs.readdirSync(s.tmp).filter((f) => f.startsWith('my-plan')).map((f) => path.join(s.tmp, f));
+      const all = [...kept, ...fs.globSync(path.join(s.dir(), 'versions', '*'))].map((f) => fs.readFileSync(f, 'utf8')).join('\n');
+      for (const line of mine) assert.ok(all.includes(line), `${line} is gone${at()}`);
+    }
+  });
+}

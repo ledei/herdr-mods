@@ -58,6 +58,13 @@ function setup() {
   return { tmp, appHome, sent, live, srv, make, planFile, call, start, add, say, post, argue, report, posts, plan: () => readPlan(appHome, id), member: (n) => readMembers(appHome, id).members[n], edit: (f) => updatePlan(appHome, id, f) };
 }
 
+/** The coordinator sends `text` as v2 of the plan, and `names` answer from their own terminals. */
+const change = async (s, text, ...names) => {
+  const change_file = path.join(s.tmp, 'draft.md');
+  fs.writeFileSync(change_file, text);
+  const { swarmId, version } = await s.call('swarm_plan', { title: 'Q', change: 'as they agreed', change_file, on: 1 });
+  for (const from of names) await s.make(s.member(from).terminal).callTool('swarm_post', { swarm_id: swarmId, from, text: `v${version} fine, I read it all` });
+};
 const discuss = async (s, a, b) => { await s.argue(a, b); await s.argue(b, a); await s.report(a, b); };
 
 test('separate reports to the coordinator are not enough: propose asks for a Council round', async () => {
@@ -243,7 +250,7 @@ test('a late post after the proposal undoes nothing, and a new topic still wakes
   await discuss(s, 'map', 'risk');
   assert.equal((await s.call('swarm_propose')).ok, true);
   await s.say('map', 'risk');
-  fs.appendFileSync(s.planFile, '\nA small edit.\n');
+  await change(s, `${GOOD}\nA small edit.\n`, 'map', 'risk');
   assert.equal((await s.call('swarm_propose')).ok, true, 'the finished round stays finished');
   await s.say('risk', 'map');
   s.sent.length = 0;
@@ -519,7 +526,7 @@ test('an open dispute survives a new topic round until its author withdraws it',
   await s.post('risk', 'coordinator', 'Disputed: a lock is needed, with @map', 'done');
   await s.call('swarm_council', { topic: 'one more', without: ['risk'] });
   assert.match((await s.call('swarm_propose')).failures.join('\n'), /@risk.*a lock is needed/s, 'leaving it out does not settle it');
-  fs.writeFileSync(s.planFile, SETTLED);
+  await change(s, SETTLED, 'map', 'risk');
   assert.equal((await s.call('swarm_propose')).ok, true, 'the plan settles it');
 });
 
