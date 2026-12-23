@@ -482,32 +482,32 @@ test('send: who skips the Council is decided by how it stood when the agent join
   }
 });
 
-test('send: leaving somebody out again does not undo that they were left out before another joined', async () => {
-  const s = withDraft(await setup().start(['map', 'risk', 'ux']));
-  await s.report('map', 'risk', 'ux');
-  await s.call('swarm_council');
-  await s.discuss(['map', 'risk'], ['map', 'risk', 'ux']);
-  await s.send(`${PLAN}\nMore.\n`);
-  await s.call('swarm_council', { without: ['ux'], reason: 'silent' });
-  await s.add('late');
-  await s.report('late');
-  await s.send(TWICE, { on: 1 });
-  await s.call('swarm_council', { without: ['ux'], reason: 'silent' });
-  await s.fine(['map', 2], ['risk', 2], ['late', 2]);
-  assert.equal(await s.failures(), '');
-  // The same before there is a version: the second time is the same call once more.
-  const early = withDraft(await setup().start(['map', 'risk', 'ux']));
-  await early.report('map', 'risk', 'ux');
-  await early.call('swarm_council');
-  await early.discuss(['map', 'risk'], ['map', 'risk', 'ux']);
-  await early.call('swarm_council', { without: ['ux'] });
-  await early.add('late');
-  await early.report('late');
-  await early.call('swarm_council', { without: ['ux', 'late'] });
-  await early.add('later');
-  await early.send(`${PLAN}\nMore.\n`);
-  await early.fine(['map', 1], ['risk', 1], ['ux', 1], ['late', 1], ['later', 1]);
-  assert.equal(await early.failures(), '');
+test('send: leaving somebody out counts from the first time, and only for who joins after it', async () => {
+  const start = async () => {
+    const s = withDraft(await setup().start(['map', 'risk', 'ux']));
+    await s.report('map', 'risk', 'ux');
+    await s.call('swarm_council');
+    await s.send(`${PLAN}\nMore.\n`);
+    return s;
+  };
+  const joins = async (s, name) => { await s.add(name); await s.report(name); };
+  const all = ['map', 'risk', 'ux'];
+
+  const again = await start();
+  await again.call('swarm_council', { without: ['ux'], reason: 'silent' });
+  await joins(again, 'mid');
+  await again.discuss(['map', 'risk'], all);
+  await joins(again, 'late');
+  await again.call('swarm_council', { without: ['ux', 'mid'], reason: 'silent' });
+  await again.fine(['map', 1], ['risk', 1], ['late', 1]);
+  assert.equal(await again.failures(), '', 'when late joined, the round waited for nobody');
+
+  const after = await start();
+  await after.discuss(['map', 'risk'], all);
+  await joins(after, 'late');
+  await after.call('swarm_council', { without: ['ux'], reason: 'silent' });
+  await after.fine(['map', 1], ['risk', 1], ['late', 1]);
+  assert.match(await after.failures(), /@map, @risk, @late has not signed off/, 'the round still waited for ux when late joined');
 });
 
 test('send: after a finished Council whoever joins only answers, as long as one of it is there', async () => {
@@ -1232,7 +1232,7 @@ function owedAfter(history) {
   const here = (life) => [...alive.values()].includes(life);
   const meets = (life) => (isIn(life) ? !round.signed.has(life) : !(sparedBy.get(life)?.round === round && sparedBy.get(life).finished.some(here)));
   const missing = () => seats().length > 1 && seats().some(([, life]) => meets(life));
-  const opens = () => { round = { members: seats().map(([, life]) => life), signed: new Set() }; opened = true; };
+  const opens = () => { round = { members: seats().map(([, life]) => life), names: seats().map(([name]) => name), signed: new Set() }; opened = true; };
   for (const e of history) {
     opened = false;
     if (e.did === 'council' && seats().some(([, life]) => !isIn(life))) opens();
@@ -1264,13 +1264,53 @@ function owedAfter(history) {
       else open = open.filter((c) => c.life !== life || c.n > e.n);
     }
   }
-  return { owes: [...owes].sort(), open: open.map((c) => c.seq), alive: [...alive.keys()], missing: missing(), opened, seats: seats().map(([name]) => name), unsigned: seats().filter(([, life]) => isIn(life) && !round.signed.has(life)).map(([name]) => name), quiet: seats().filter(([, life]) => !posted.has(life)).map(([name]) => name) };
+  return { owes: [...owes].sort(), open: open.map((c) => c.seq), alive: [...alive.keys()], missing: missing(), opened, table: round.names ?? [], seats: seats().map(([name]) => name), unsigned: seats().filter(([, life]) => isIn(life) && !round.signed.has(life)).map(([name]) => name), quiet: seats().filter(([, life]) => !posted.has(life)).map(([name]) => name) };
+}
+
+/** The same numbers for the same seed. */
+const randomFrom = (seed) => {
+  let state = seed * 0x9e3779b9;
+  return () => { state = (state + 0x6d2b79f5) | 0; let t = Math.imul(state ^ (state >>> 15), 1 | state); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32; };
+};
+
+for (const seed of [1, 2, 3, 4, 5, 6]) {
+  test(`random Councils ${seed}: a new round is asked for exactly when somebody has to meet, by who had signed off when they joined`, async () => {
+    const random = randomFrom(seed);
+    const pick = (list) => list[Math.floor(random() * list.length)];
+    const s = withDraft(await setup().start([]));
+    const history = [];
+    const told = [];
+    const did = (...events) => { history.push(...events); told.push(events.map((e) => `${e.did} ${e.name ?? e.n ?? ''}`).join(', ')); };
+    let n = 0;
+    const join = async (name) => { await s.add(name); await s.report(name); did({ did: 'join', name }, { did: 'reports', name }); };
+    const stop = async (name) => { await s.call('swarm_kill', { name }); did({ did: 'stop', name }); };
+    const events = {
+      join: async () => { const name = pick(['map', 'risk', 'ux', 'late'].filter((x) => !owedAfter(history).alive.includes(x))); if (name) await join(name); },
+      stop: async () => { const name = pick(owedAfter(history).alive); if (name) await stop(name); },
+      replace: async () => { const { alive, unsigned } = owedAfter(history); const name = pick(unsigned.length ? unsigned : alive); if (name) { await stop(name); await join(name); } },
+      sign: async () => { const { unsigned, table } = owedAfter(history); const name = pick(unsigned); if (name) { await s.discuss([name], table); did({ did: 'signs', name }); } },
+      'leave out': async () => { const name = pick(owedAfter(history).owes); if (name) { await s.call('swarm_council', { without: [name], reason: 'it hangs' }); did({ did: 'excuse', name }); } },
+      version: async () => { await s.send(`${PLAN}\nLine ${++n}.\n`, n > 1 ? { on: n - 1 } : {}); did({ did: 'version', n }); },
+    };
+    try {
+      for (let round = 0; round < 6; round++) {
+        for (const { alive, seats } = owedAfter(history); alive.length;) { const name = alive.pop(); if (!seats.includes(name)) await stop(name); } // who was left out before makes room
+        while (owedAfter(history).seats.length < 2 + round % 2) await events.join();
+        await s.call('swarm_council');
+        did({ did: 'council' });
+        const order = [...Array.from({ length: 6 }, () => pick(['sign', 'sign', 'join', 'replace', 'leave out', 'version', 'stop'])), 'sign', 'sign', 'sign', 'join', 'version', 'leave out'];
+        for (const name of n ? order : ['version', ...order]) {
+          await events[name]();
+          assert.equal(/have not discussed their findings|has not taken up|has not signed off|has not taken part/.test(await s.failures()), owedAfter(history).missing);
+        }
+      }
+    } catch (e) { e.message += `\n${told.join('\n')}`; throw e; }
+  });
 }
 
 for (const seed of [1, 2, 3, 4, 5, 6]) {
   test(`random order ${seed}: no plan passes with an answer owed, the coordinator always has a way on, and no line of the person is lost`, async () => {
-    let state = seed * 0x9e3779b9;
-    const random = () => { state = (state + 0x6d2b79f5) | 0; let t = Math.imul(state ^ (state >>> 15), 1 | state); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32; };
+    const random = randomFrom(seed);
     const pick = (list) => list[Math.floor(random() * list.length)];
     const s = withDraft(await setup().council(['map', 'risk'], { recipe: 'build' }));
     const history = [{ did: 'join', name: 'map' }, { did: 'join', name: 'risk' }, { did: 'council' }, { did: 'signs', name: 'map' }, { did: 'signs', name: 'risk' }];
