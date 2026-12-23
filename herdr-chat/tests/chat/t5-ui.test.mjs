@@ -352,6 +352,7 @@ const { QuestionsForm } = await import("../../herdr-app/mods/chat/questions.js")
 const { DialogCard, gateScopeLabel, partitionGateChoices } = await import("../../herdr-app/mods/chat/dialogs.js");
 const { Store } = await import("../../herdr-app/mods/chat/store.js");
 const { default: HerdrChat, detectMissingTools, normalizeProviderArg, retireOlderViews } = await import("../../herdr-app/mods/chat/main.js");
+const { holdChatText, prose } = await import("../../herdr-app/mods/chat/rich.js");
 const { MENTION_ROWS, attachmentMentionItems, hcMentionItems, isMentionDeck, mentionBadge, menuView, slashItems, wheel } = await import("../../herdr-app/mods/chat/menus.js");
 const { Connection } = await import("../../herdr-app/mods/chat/connection.js");
 const { PinCard } = await import("../../herdr-app/mods/chat/pins.js");
@@ -3932,6 +3933,76 @@ test("chat UI: the chat's marking spans the whole screen up to Herdr 0.1.16; a n
     assert.deepEqual(["0.1.12", "0.1.16", "0.1.17", "0.1.21", "0.2.0", "1.0.0", null, "dev"].map(on), [true, true, false, false, false, false, false, false]);
   } finally {
     delete globalThis.__herdrHooks.updates;
+  }
+});
+
+/** What `draw` makes: each element with its id, handlers and whether its text can be marked. */
+function drawnBy(draw) {
+  const orig = globalThis.__makeEl;
+  const made = [];
+  globalThis.__makeEl = () => {
+    const node = { on: {} };
+    const proxy = new Proxy(node, {
+      get(_t, prop) {
+        if (prop === "then") return undefined;
+        return (...a) => {
+          if (prop === "id") node.id = a[0];
+          else if (prop === "selectable") node.selectable = a[0];
+          else if (String(prop).startsWith("on_")) node.on[prop] = a.at(-1);
+          else if (prop === "when" && a[0]) return a[1](proxy);
+          return proxy;
+        };
+      },
+    });
+    made.push(node);
+    return proxy;
+  };
+  try {
+    draw();
+    return made;
+  } finally {
+    globalThis.__makeEl = orig;
+  }
+}
+const chatRoot = (v, cx) => drawnBy(() => v.render(cx)).find((n) => n.id === "herdr-chat");
+
+// Pinned's marking (pins.js) works only as the chat wires it: the pointer, the button, the chat's own text.
+test("chat UI: the chat tells Pinned of a move and a release, and draws its kept text again", () => {
+  const redrawn = [];
+  const cx = { ...makeCx(), notify: (entity) => { if (entity) redrawn.push(entity); } };
+  const v = makeView("claude");
+  v.codeViews.set("a1:0", { props: { markdown: "hi" }, entity: "text" });
+  v.codeViews.set("a1:1", { props: { code: "x" }, entity: "code" });
+  const root = chatRoot(v, cx);
+  redrawn.length = 0;
+  v.pinCard.under = true; // the card saw this move first
+  root.on.on_mouse_move?.({}, cx);
+  assert.equal(v.pinCard.holds, true, "a move over the card reaches it");
+  assert.deepEqual(redrawn, ["text"], "the kept text is drawn again, and only the text");
+  v.pinCard.markIn("chat", cx, { position: { x: 0, y: 0 } });
+  root.on.on_window_mouse_up?.({ position: { x: 0, y: 0 }, click_count: 1 }, cx);
+  assert.equal(v.pinCard.down, null, "the chat hears the button come up");
+});
+
+test("chat UI: a chat draws its text out of the marking while Pinned holds it, and tells the card what is marked", () => {
+  const cx = makeCx();
+  const v = makeView("claude");
+  // The timeline draws the rows after the chat's render, with what that render set.
+  const text = (over) => {
+    v.pinCard.under = over;
+    v.pinCard.moved(cx);
+    chatRoot(v, cx);
+    return drawnBy(() => prose("md-1", "hi"))[0];
+  };
+  holdChatText(false);
+  try {
+    assert.equal(text(true).selectable, false, "held: the chat's text can't be marked");
+    const free = text(false);
+    assert.equal(free.selectable, true, "let go: it can again");
+    free.on.on_selection_change?.({ text: "hi" });
+    assert.equal(v.pinCard.chatMarks.size, 1, "what is marked in it reaches the card");
+  } finally {
+    holdChatText(false);
   }
 });
 
