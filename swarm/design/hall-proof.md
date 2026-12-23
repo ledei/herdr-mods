@@ -102,19 +102,22 @@ Neither the lock nor the approval has a formal model; Warden can still ask for o
 
 This is a verdict of its own. It says nothing about `36ef216`, and the verdict above says nothing about this one. The joined version is `36ef216` plus "agents that work alongside you" (`ae4d486`), plus two small commits on the reminders to silent agents (`6cbcad1`, `a81ff6c`) and one that refuses some hidden text in a plan (`12af501`).
 
-**VERIFIED for `12af501`, for the five checks below.** This table, and nothing else, is what I ran on it. On 23 December at 03:26 every installed file that was compared was also a version that `12af501` has in its history.
+**VERIFIED for `12af501`, for the checks below.** @coordinator ran the full suite; I read its log and ran the rest. On 23 December at 03:26 every installed file that was compared was also a version that `12af501` has in its history.
 
 | What | Command | Result |
 |---|---|---|
+| Full suite, every test file of the repo (157) | `a-suite-joined.mjs` | **1968 tests: 1958 passed, 0 failed, 10 skipped. One more file did not finish:** `atelier/test/mark.test.mjs` was stopped after 15 minutes, so the run as a whole says FAIL. Alone, with the normal home, it passed in 2.6 s. See below |
 | What differs from `36ef216` | `j-diff.mjs` | Pass: git makes the same merge by itself; every changed file comes from the other quest or those three commits; no file that draws the Hall differs |
 | 17 important rules broken on purpose, one at a time | `c-break.mjs` | Pass: tests noticed 17 of 17. The 17th is new here: a plan with `<!`, `<?`, `<script` or `<style` is not proposed |
 | The practice wall, without starting an agent | `f-wall.mjs` | Pass: claude starts and is signed in, only the test engine is connected, no live quest was added or lost |
 | The way back for quests, from `5bd5e2a` and `f3a1733` | `d-wayback.mjs` | Pass, 72 checks each |
 | The way back for all six mods | `j-mods.mjs` | Pass: all six back to `5bd5e2a` and forward again; a saved pause is kept, but the older version does not follow it |
 
+**Why one file did not finish:** the suite gives every test an empty home, and `atelier/server/thumbs.mjs` then starts a Chrome that the test waits for without end. The other quest's own `ae4d486` hangs in the same way. With `--use-mock-keychain` added to that Chrome and nothing else changed, the test passed 3 of 3 in the same empty home, in under 2 s (`g-mark.mjs`). So Chrome most likely waits for the macOS keychain, which an empty home does not have. Your home has one. It is a matter of how the test is set up, not a fault found in `12af501`.
+
 **If you put the older version back, put back all six together:** swarm, quest-pill, panel, atelier, ios-sim and browser. Every installer except the one for swarm also installs the panel of its own version. One older mod is therefore enough to leave the new Atelier asking for a pause check that the older panel does not have.
 
-**Checked by others:** @check-side-quests gave VERIFIED for the two commits on reminders (`side-quests-watch` 39 of 39, `swarm.test` 31 of 31). Its verdict on `12af501` had not come when this was written. @side-quests, who built that commit, ran its tests file by file and they passed.
+**Checked by others:** @check-side-quests gave VERIFIED for the two commits on reminders (`side-quests-watch` 39 of 39, `swarm.test` 31 of 31). It also gave VERIFIED for `12af501`: the four beginnings are refused in 16 variants, a quest approved earlier goes on, and 652 tests in 17 test files passed.
 
 **Limits of the reminders, when you pause an agent in the Browser, the Simulator or Atelier.** 1 to 5 were run, 6 was only read in the code.
 1. An agent paused as stuck that has used up its three alerts, and goes silent again soon after Continue, gives no new alert. It was so before the two commits.
@@ -126,7 +129,7 @@ This is a verdict of its own. It says nothing about `36ef216`, and the verdict a
 
 After Continue, one alert can name an agent again that was already named, once for each pause.
 
-**NOT CHECKED on the joined version:** the full suite (@coordinator runs it; no result had come when this was written), a Herdr window, the stress test, the Swift and Rust helpers (the script uses empty stand-ins), and real agents. What stands under "NOT CHECKED" at the top holds here too.
+**NOT CHECKED on the joined version:** a Herdr window, the stress test, the Swift and Rust helpers (the script uses empty stand-ins), and real agents. What stands under "NOT CHECKED" at the top holds here too.
 
 ## Smaller limits
 
@@ -147,7 +150,11 @@ After Continue, one alert can name an agent again that was already named, once f
 - A command that an agent starts detached counts as the person.
 - With a damaged `members.json`, every chat is refused; the Quest panel still works. An agent without a registry entry still gets through.
 - In a quest without side quests, a Codex agent without a terminal id can stop another quest's agents.
-- **A plan can hold text that you may not see when you approve it: both `36ef216` and the joined version.** The engine reads the plan's text; the panel draws it and may leave parts out. A step, a setup command or a line of "Done when" can stand in such a part. In the joined version, a plan with `<!`, `<?`, `<script` or `<style` is refused. A plan that already waits for your approval when you install it is not checked again; it has to be proposed again. Probably still possible in both: other tags, a tag's attributes, link and footnote definitions, a link's address, and text after the language of a code block. The hidden comment was run: before `12af501` such a plan was accepted and approved. The other ways were only read in the code, and none was seen in a window. @coordinator suggests a view of the plan as raw text, for you to decide.
+- **A plan can hold text that you may not see when you approve it: both `36ef216` and the joined version.** The engine reads the plan's text; the panel draws it and may leave parts out. A step, a setup command or a line of "Done when" can stand in such a part. In the joined version, a plan with `<!`, `<?`, `<script` or `<style` is refused, also inside code, and so is a placeholder that begins that way, such as `<script-name>`. Before `12af501`, a plan with a step hidden in a comment was approved. A plan that already waits for your approval when you install it is not checked again; it has to be proposed again. Two kinds of hidden text are still possible in both versions:
+  1. **Other HTML:** a tag's attribute, even on one line, and a `<template>` or `<frameset>` block. A line of "Done when" was approved this way.
+  2. **Markdown that carries text without showing it:** the title of a link definition, a footnote that nobody cites, a link's address, and text after the language of a code block. The first two were approved as the files a step owns.
+
+  @check-side-quests ran the ones that are named here as approved. That the panel does not show it comes from a model of how the panel draws, not from a window. `<title>`, `<textarea>` and unknown tags are not settled either way. @coordinator suggests a view of the plan as raw text, for you to decide. Only that closes both kinds; showing HTML as text would close the first.
 - **Approve in the quest pill does not show the plan.** It approves the newest version that was proposed, also when you read an older one before.
 - Some kinds of keys are not removed from test output that is kept when a quest closes, for example `AccountKey=` and AWS keys that begin with `ASIA`. The text of board posts is not cleaned at all.
 - Look-alike letters in message tags are not caught.
