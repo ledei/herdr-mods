@@ -1,0 +1,333 @@
+// What runs inside a board. `install` is sent to the page as text, so it can use nothing from outside itself.
+// It leaves window.__check: look(opts) finds the faults that show in the layout; textsForContrast() and next() hand
+// out the texts to be measured in the screenshot; ids(n) names the tagged elements as atelier_edit does.
+export function install() {
+  const W = innerWidth, H = innerHeight;
+  const root = document.getElementById('dc-root');
+  const style = (e) => getComputedStyle(e);
+  const clip = (t) => String(t ?? '').replace(/\s+/g, ' ').trim().slice(0, 40);
+  const ownText = (e) => [...e.childNodes].filter((n) => n.nodeType === 3).map((n) => n.data).join(' ').trim();
+  const label = (e) => clip(e.getAttribute('aria-label') || ownText(e) || e.innerText || e.getAttribute('placeholder') || e.getAttribute('alt') || e.value || '');
+  const tagged = [];
+  const tag = (e) => {
+    let n = tagged.indexOf(e);
+    if (n < 0) { n = tagged.push(e) - 1; e.setAttribute('data-check', n); }
+    return n;
+  };
+  const who = (e) => ({ el: tag(e), tag: e.localName, label: label(e) });
+
+  const visible = (e) => {
+    const r = e.getBoundingClientRect();
+    return r.width > 1 && r.height > 1 && e.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+  };
+  // The text's own line boxes, without the white space around them.
+  const lines = (e) => [...e.childNodes].flatMap((n) => {
+    if (n.nodeType !== 3 || !n.data.trim()) return [];
+    const r = document.createRange();
+    r.setStart(n, n.data.search(/\S/));
+    r.setEnd(n, n.data.trimEnd().length);
+    return [...r.getClientRects()].filter((q) => q.width > 0.5 && q.height > 0.5);
+  });
+  // The ancestors that can cut e off: an absolute element escapes the ones it isn't positioned in.
+  function* clippers(e) {
+    let position = style(e).position;
+    for (let p = e.parentElement; p && p !== document.documentElement; p = p.parentElement) {
+      const s = style(p);
+      if (position === 'fixed') return;
+      if (position === 'absolute' && s.position === 'static' && s.transform === 'none') continue;
+      yield [p, s];
+      position = s.position;
+    }
+  }
+  const inner = (p) => {
+    const r = p.getBoundingClientRect(), left = r.left + p.clientLeft, top = r.top + p.clientTop;
+    return { left, top, right: left + p.clientWidth, bottom: top + p.clientHeight };
+  };
+  const scrolls = (v) => v === 'auto' || v === 'scroll';
+  const cuts = (v) => v === 'hidden' || v === 'clip';
+  // The part of a box that is on the board and not cut off, or null.
+  function seen(box, e) {
+    let left = Math.max(box.left, 0), top = Math.max(box.top, 0), right = Math.min(box.right, W), bottom = Math.min(box.bottom, H);
+    for (const [p, s] of [[e, style(e)], ...clippers(e)]) {
+      const r = inner(p);
+      if (s.overflowX !== 'visible' && p !== document.body) { left = Math.max(left, r.left); right = Math.min(right, r.right); }
+      if (s.overflowY !== 'visible' && p !== document.body) { top = Math.max(top, r.top); bottom = Math.min(bottom, r.bottom); }
+    }
+    return right - left > 1 && bottom - top > 1 ? { left, top, right, bottom } : null;
+  }
+  // Scrolls what a person could scroll (never a hidden overflow) until e is in the middle.
+  function reveal(e) {
+    for (const [p, s] of clippers(e)) {
+      const a = e.getBoundingClientRect(), b = inner(p);
+      if (scrolls(s.overflowY) && p.scrollHeight > p.clientHeight && (a.top < b.top || a.bottom > b.bottom || a.bottom > H)) p.scrollTop += (a.top + a.bottom - b.top - b.bottom) / 2;
+      if (scrolls(s.overflowX) && p.scrollWidth > p.clientWidth && (a.left < b.left || a.right > b.right || a.right > W)) p.scrollLeft += (a.left + a.right - b.left - b.right) / 2;
+    }
+  }
+  // True when something unrelated (a sheet, the next screen) lies over every point of e.
+  function covered(e) {
+    const own = style(e).pointerEvents === 'none', was = e.style.cssText;
+    if (own) e.style.setProperty('pointer-events', 'auto', 'important');
+    const boxes = lines(e).length ? lines(e) : [e.getBoundingClientRect()];
+    const points = boxes.flatMap((r) => [[0.5, 0.5], [0.15, 0.25], [0.85, 0.25], [0.15, 0.75], [0.85, 0.75]].map(([x, y]) => [r.left + r.width * x, r.top + r.height * y]));
+    const hits = points.map(([x, y]) => document.elementFromPoint(x, y)).filter(Boolean);
+    if (own) e.style.cssText = was;
+    return hits.length > 0 && hits.every((h) => h !== e && !e.contains(h) && !h.contains(e) && !(e.labels && [...e.labels].some((l) => l.contains(h))));
+  }
+
+  const elements = () => [...root.querySelectorAll('*')].filter((e) => !['SCRIPT', 'STYLE', 'TEMPLATE', 'OPTION', 'BR'].includes(e.tagName));
+  const isText = (e) => e.namespaceURI === 'http://www.w3.org/1999/xhtml' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(e.tagName) && ownText(e) !== '';
+
+  // ---------- buttons ----------
+  const NATIVE = 'a[href], button, input:not([type=hidden]), select, textarea, summary';
+  const ROLES = '[role=button], [role=tab], [role=checkbox], [role=switch], [role=radio], [role=link], [role=menuitem]';
+  const clicks = (e) => { const k = Object.keys(e).find((n) => n.startsWith('__reactProps$')); return !!(k && e[k]?.onClick); };
+  const control = (e) => e.matches(`${NATIVE}, ${ROLES}`) || clicks(e);
+  const inSentence = (a) => style(a).display === 'inline' && [...a.parentElement.childNodes].some((n) => n !== a && n.textContent.trim() && (n.nodeType === 3 || (n.nodeType === 1 && style(n).display === 'inline')));
+  // A part of a bigger press area: that one is measured instead.
+  function swallowed(e, min) {
+    for (let p = e.parentElement; p && p !== root; p = p.parentElement) {
+      if (p.matches('a[href], button, label')) return true;
+      if (!e.matches(NATIVE) && control(p) && p.offsetWidth >= min && p.offsetHeight >= min && p.offsetWidth * p.offsetHeight < (W * H) / 2) return true;
+    }
+    return false;
+  }
+  function small(e, min) {
+    if (e.matches(':disabled') || e.closest('[aria-disabled=true], [inert], [aria-hidden=true]') || style(e).pointerEvents === 'none') return null;
+    if (e.matches('a') && inSentence(e)) return null;
+    const own = e.labels?.length ? [...e.labels] : [];
+    if (!own.length && swallowed(e, min)) return null;
+    const size = (x) => { const r = x.getBoundingClientRect(); return [x.offsetWidth ?? Math.round(r.width), x.offsetHeight ?? Math.round(r.height)]; };
+    if ([e, ...own].some((x) => size(x).every((v) => v >= min))) return null;
+    reveal(e);
+    const r = e.getBoundingClientRect();
+    if (!seen(r, e) || covered(e)) return null;
+    const x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2, d = min / 2 - 0.5;
+    const reaches = ([px, py]) => { const h = document.elementFromPoint(px, py); return !!h && [e, ...own].some((t) => t === h || t.contains(h)); };
+    if ([[x - d, y], [x + d, y], [x, y - d], [x, y + d]].every(reaches)) return null;
+    const [w, h] = size(e);
+    return { kind: 'button', ...who(e), w, h, min, value: Math.min(w, h) };
+  }
+
+  // ---------- text that doesn't fit, and sideways scroll ----------
+  function fit(e) {
+    const rows = lines(e);
+    if (!rows.length) return null;
+    let box = e;
+    while (box.parentElement && ['inline', 'contents'].includes(style(box).display)) box = box.parentElement;
+    for (let x = e; x; x = x === box ? null : x.parentElement) {
+      const s = style(x);
+      if (s.textOverflow === 'ellipsis' && s.overflowX !== 'visible' && x.scrollWidth > x.clientWidth) return { kind: 'cut', ...who(e) };
+      if (s.webkitLineClamp !== 'none' && x.scrollHeight > x.clientHeight + 1) return { kind: 'cut', ...who(e) };
+    }
+    const fault = (by) => ({ kind: 'text', ...who(e), by: Math.round(by), value: -by });
+    const beyond = (r, b) => Math.max(r.right - b.right, b.left - r.left);
+    const outside = (r, b) => { const y = (r.top + r.bottom) / 2; return Math.max(y - b.bottom, b.top - y); };
+    const s = style(box), own = box.getBoundingClientRect();
+    for (const r of rows) {
+      if (!scrolls(s.overflowX) && beyond(r, own) > 1) return fault(beyond(r, own));
+      if (!scrolls(s.overflowY) && own.height > 0 && outside(r, own) > 2) return fault(outside(r, own));
+    }
+    let x = true, y = true;
+    for (const [p, ps] of [[box, s], ...clippers(box)]) {
+      if (p === document.body) break;
+      const b = inner(p);
+      if (x && ps.overflowX !== 'visible') {
+        x = false;
+        // Wholly outside is a slide or a drawer put away; at the board's own edge it is the sideways rule's.
+        const over = rows.filter((r) => r.left < b.right && r.right > b.left && beyond(r, b) > 1);
+        if (cuts(ps.overflowX) && over.length && b.right < W - 1) return fault(beyond(over[0], b));
+      }
+      if (y && ps.overflowY !== 'visible') {
+        y = false;
+        // A box half the board high is a screen's content, which a real app scrolls.
+        const under = rows.filter((r) => outside(r, b) > 0);
+        // With no line in sight at all, it was put away on purpose.
+        const shows = rows.some((r) => r.top < b.bottom && r.bottom > b.top);
+        if (cuts(ps.overflowY) && p.clientHeight < H / 2 && p.clientHeight > 1 && under.length && shows) return fault(outside(under[0], b));
+      }
+    }
+    return null;
+  }
+  // A scroller of its own on the way up, or a strip put there on purpose.
+  const inStrip = (e) => [...clippers(e)].some(([p, s]) => scrolls(s.overflowX) && p.scrollWidth > p.clientWidth + 1);
+  function pastSide(e) {
+    const rows = isText(e) ? lines(e) : [e.getBoundingClientRect()];
+    const over = Math.max(0, ...rows.filter((r) => r.left < W - 1 && r.right > 1).map((r) => Math.max(r.right - W, -r.left)));
+    if (over <= 1 || inStrip(e) || covered(e)) return null;
+    // Inside a box that ends before the board does, it is the text rule's.
+    for (const [p, s] of clippers(e)) if (cuts(s.overflowX) && p !== document.body && inner(p).right < W - 1) return null;
+    return { kind: 'sideways', ...who(e), by: Math.round(over), value: -over };
+  }
+
+  function look({ min, width }) {
+    const faults = [];
+    const all = elements();
+    const base = root.querySelector('[data-sc-name] > :not(style, script)') ?? root.firstElementChild;
+    const wide = base && base.offsetWidth > W + 1;
+    if (wide) faults.push({ kind: 'sideways', ...who(base), fixed: base.offsetWidth, at: width ?? W, value: -(base.offsetWidth - W) });
+    else {
+      for (const p of all) {
+        const s = style(p);
+        if (!scrolls(s.overflowX) || s.scrollSnapType.startsWith('x') || p.clientHeight < H / 2 || p.scrollWidth <= p.clientWidth + 1 || !visible(p)) continue;
+        faults.push({ kind: 'sideways', ...who(p), by: p.scrollWidth - p.clientWidth, value: -(p.scrollWidth - p.clientWidth) });
+      }
+    }
+    for (const e of all) {
+      if (!visible(e)) continue;
+      const press = control(e) ? small(e, min) : null;
+      if (press) faults.push(press);
+      const text = isText(e);
+      if (!text && !e.matches(NATIVE)) continue;
+      const past = wide ? null : pastSide(e);
+      if (past) { faults.push(past); continue; }
+      if (!text) continue;
+      reveal(e);
+      if (!seen(e.getBoundingClientRect(), e.parentElement) || covered(e)) continue;
+      const f = fit(e);
+      if (f && !(wide && f.kind === 'text')) faults.push(f);
+    }
+    for (const img of document.images) {
+      if (img.complete && !img.naturalWidth && img.getAttribute('src')) faults.push({ kind: 'broken', ...who(img), src: img.currentSrc || img.src });
+    }
+    const missing = performance.getEntriesByType('resource').filter((r) => r.responseStatus >= 400).map((r) => r.name);
+    return { faults, missing };
+  }
+
+  // ---------- contrast ----------
+  const pen = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+  const rgba = (colour) => {
+    pen.clearRect(0, 0, 1, 1);
+    pen.fillStyle = '#000';
+    pen.fillStyle = colour;
+    pen.fillRect(0, 0, 1, 1);
+    const d = pen.getImageData(0, 0, 1, 1).data;
+    return [d[0], d[1], d[2], d[3] / 255];
+  };
+  let pending = [];
+  function textsForContrast() {
+    const found = [], unmeasured = [];
+    for (const e of elements()) {
+      const field = e.matches('input:not([type=checkbox], [type=radio], [type=range], [type=color], [type=file], [type=hidden]), textarea, select');
+      const words = field ? (e.matches('select') ? e.selectedOptions[0]?.text : e.value || e.placeholder) : ownText(e);
+      if (!words?.trim() || /^[\p{Extended_Pictographic}\u200d\ufe0f\s]+$/u.test(words) || !visible(e)) continue;
+      if (e.matches(':disabled') || e.closest('[disabled], [aria-disabled=true]')) continue;
+      const svg = e.namespaceURI === 'http://www.w3.org/2000/svg';
+      if (svg && !['text', 'tspan', 'textPath', 'a'].includes(e.localName)) continue;
+      // SVG text is painted by its fill, and its size is the one on screen.
+      const s = style(e), m = svg ? e.closest('text')?.getScreenCTM() : null, size = parseFloat(s.fontSize) * (m ? Math.hypot(m.a, m.b) : 1);
+      if (svg && s.fill === 'none') continue;
+      const colour = rgba(svg ? s.fill : field && !e.value && e.placeholder ? style(e, '::placeholder').color : s.webkitTextFillColor || s.color);
+      let alpha = colour[3] * (svg ? parseFloat(s.fillOpacity) : 1), filtered = false;
+      for (let p = e; p; p = p.parentElement) {
+        const ps = style(p);
+        alpha *= parseFloat(ps.opacity);
+        filtered ||= ps.filter !== 'none' || ps.mixBlendMode !== 'normal';
+      }
+      const reason = s.backgroundClip === 'text' || (svg && s.fill.startsWith('url(')) ? 'filled with a picture or gradient' : filtered ? 'under a filter or blend'
+        : s.textShadow !== 'none' || (svg && s.stroke !== 'none') ? 'has a text shadow or outline' : null;
+      if (reason) { unmeasured.push({ ...who(e), reason }); continue; }
+      if (!size || alpha < 0.02) continue;
+      const large = size >= 24 || (size >= 18.66 && parseInt(s.fontWeight, 10) >= 700);
+      found.push({ e, field, colour: [colour[0], colour[1], colour[2], alpha], large });
+    }
+    pending = found;
+    // The text goes clear, so the screenshot holds only what is behind it.
+    const hide = document.createElement('style');
+    hide.textContent = '*, *::before, *::after, *::placeholder { -webkit-text-fill-color: transparent !important; text-decoration-color: transparent !important; -webkit-text-stroke-color: transparent !important; transition: none !important; caret-color: transparent !important; } svg text, svg tspan, svg textPath { fill: transparent !important; stroke: transparent !important; }';
+    document.head.append(hide);
+    return unmeasured;
+  }
+  // Nothing behind it shows through: a solid colour, or a gradient over the whole box with only solid colours.
+  function opaque(s) {
+    if (s.backgroundImage === 'none') return rgba(s.backgroundColor)[3] === 1;
+    const colours = s.backgroundImage.match(/rgba?\([^)]*\)/g) ?? [];
+    return s.backgroundImage.includes('gradient') && s.backgroundSize === 'auto' && !/okl|lab\(|lch\(|color\(/.test(s.backgroundImage) && colours.length > 1 && colours.every((c) => rgba(c)[3] === 1);
+  }
+  // Why the text at this point can't be measured (a picture or a blur behind it), or null.
+  function behind(e, x, y) {
+    const stack = document.elementsFromPoint(x, y);
+    const from = stack.findIndex((h) => h === e || e.contains(h) || h.contains(e));
+    for (const h of from < 0 ? [] : stack.slice(from)) {
+      if (['IMG', 'VIDEO', 'CANVAS', 'PICTURE', 'image'].includes(h.tagName)) return 'over a picture';
+      const s = style(h);
+      if ([s, style(h, '::before'), style(h, '::after')].some((v) => v.backgroundImage.includes('url('))) return 'over a picture';
+      if (s.backdropFilter !== 'none') return 'over a blur';
+      if (opaque(s)) break;
+    }
+    return null;
+  }
+  const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  // The texts that are in sight now, with the boxes to measure; scrolls on when none is. Empty means done.
+  async function next() {
+    for (;;) {
+      const out = [], wait = [], unmeasured = [];
+      for (const t of pending) {
+        const e = t.e;
+        const boxes = t.field ? [inner(e)] : lines(e);
+        const parts = boxes.map((b) => seen({ left: b.left + 1, right: b.right - 1, top: b.top + (b.bottom - b.top) * 0.2, bottom: b.bottom - (b.bottom - b.top) * 0.2 }, t.field ? e.parentElement : e)).filter(Boolean);
+        if (!parts.length) { wait.push(t); continue; }
+        if (covered(e)) continue;
+        const free = document.createElement('style');
+        free.textContent = '* { pointer-events: auto !important; }';
+        document.head.append(free);
+        const reason = parts.map((p) => behind(e, (p.left + p.right) / 2, (p.top + p.bottom) / 2)).find(Boolean);
+        free.remove();
+        // A picture behind the text's box may still not reach its letters: two screenshots tell (see bare).
+        if (reason && reason !== 'over a picture') unmeasured.push({ ...who(e), reason });
+        else out.push({ ...who(e), label: label(e), colour: t.colour, large: t.large, boxes: parts, picture: !!reason });
+      }
+      pending = wait;
+      if (out.length || unmeasured.length) { await frames(); return { texts: out, unmeasured }; }
+      if (!pending.length) return { texts: [], unmeasured: [] };
+      const first = pending[0].e;
+      reveal(first);
+      await frames();
+      // Nothing to scroll brings it in: it is put away, and not on the board.
+      if (!(lines(first).length ? lines(first) : [first.getBoundingClientRect()]).some((b) => seen(b, first))) pending.shift();
+    }
+  }
+
+  // Takes every picture off the board, or puts them back.
+  let undo = [];
+  async function bare(on) {
+    for (const restore of undo) restore();
+    undo = [];
+    if (on) {
+      const off = document.createElement('style');
+      off.textContent = 'img, video, canvas, picture, svg image { visibility: hidden !important; } *::before, *::after { background-image: none !important; }';
+      document.head.append(off);
+      undo.push(() => off.remove());
+      for (const e of elements()) {
+        if (!style(e).backgroundImage.includes('url(')) continue;
+        const was = e.style.cssText;
+        e.style.setProperty('background-image', 'none', 'important');
+        undo.push(() => { e.style.cssText = was; });
+      }
+    }
+    await frames();
+  }
+
+  // The names atelier_edit takes, and the imported board an element sits in.
+  const ids = () => Promise.all(tagged.map(async (e, n) => {
+    const [found] = await window.__atelierBridgeOp('find', { selector: `[data-check="${n}"]` });
+    const host = e.closest('[data-sc-name]')?.getAttribute('data-sc-name');
+    return { id: found?.id ?? null, imported: host && host !== window.__dcRootName?.() ? host : undefined };
+  }));
+
+  window.__check = { look, textsForContrast, next, bare, ids };
+}
+
+/** Waits until the board has stopped changing, then says how it started. */
+export async function ready() {
+  const op = window.__atelierBridgeOp;
+  await op('wait', { timeoutMs: 5000 });
+  // A {{ value }} or an imported board that is still on its way: looked for in the board only, never in its template.
+  const pending = () => document.querySelector('#dc-root .sc-missing, #dc-root .sc-placeholder');
+  if (pending()) {
+    for (let i = 0; i < 80 && pending(); i++) await new Promise((r) => setTimeout(r, 100));
+    await op('wait', { timeoutMs: 5000 });
+  }
+  // Endless animations stand at their start, so two runs see the same page.
+  for (const a of document.getAnimations()) if (a.effect?.getComputedTiming().iterations === Infinity) { a.pause(); a.currentTime = 0; }
+  return op('status');
+}
