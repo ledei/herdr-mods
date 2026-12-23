@@ -8,6 +8,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -64,9 +65,12 @@ export async function build(config) {
 const show = (html, more = "") => `const at = document.querySelector("[data-story]"); at.innerHTML = ${html}; ${more}\n__realScreen.ready = true;`;
 const TITLE = "`<h1 style=\"margin:20px;font:700 24px/30px Arial;color:rgb(10,20,30)\">${__realScreen.lang === 'sv' ? 'Hej' : 'Hello'}</h1><p>50<!-- -->%</p><input placeholder=\"Find\" style=\"color:rgb(1,1,1)\"><style>input::placeholder { color: rgb(9, 9, 9) }</style>`";
 const PAGES = {
-  good: show(TITLE + " + '<img src=\"/logo.svg\"><img src=\"/assets/dot.png\" width=\"9\"><img src=\"/api/icon/1\"><div style=\"opacity:.5\"><b style=\"opacity:.5\">Faint</b></div>'"),
+  good: show(TITLE + " + '<img src=\"/logo.svg\"><img src=\"/assets/dot.png\" width=\"9\"><img src=\"/api/icon/1\"><div style=\"opacity:.5\"><b style=\"opacity:.5\">Faint</b></div>' + `<i style=\"position:fixed;left:0;top:0;width:9px;height:9px;background:${__realScreen.lang === 'sv' ? 'rgb(200, 0, 0)' : 'rgb(0, 0, 200)'}\"></i>`"),
   same: show("'<p>Same</p>'"),
   api: show("'<p>Text</p>'", 'fetch("/api/people", { method: "POST" }).catch(() => {});'),
+  linkout: show("'<p>Text</p><img src=\"/leak.svg\">'"),
+  // Its first text changes for a second and a half.
+  moment: show("'<p>0</p><p style=\"visibility:hidden\">Hidden</p><p style=\"opacity:0\">Clear</p><input value=\"Typed\" placeholder=\"Find\">'", 'let n = 0; const t = setInterval(() => { at.querySelector("p").textContent = ++n < 15 ? String(n) : "Settled"; if (n === 15) clearInterval(t); }, 100);'),
   favicon: show("'<p>Text</p>'", 'fetch("/favicon.ico");'),
   dotfile: show("'<p>Text</p>'", 'fetch("/.secret").catch(() => {});'),
   error: show("'<p>Text</p>'", 'setTimeout(() => { throw new Error("it broke"); });'),
@@ -126,6 +130,8 @@ function world(t) {
   put(path.join(app, ".gitignore"), "node_modules\n.env\n");
   put(path.join(app, "public/logo.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="red"/></svg>');
   put(path.join(app, "public/.secret"), "hidden");
+  put(path.join(dir, "outside.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="blue"/></svg>');
+  fs.symlinkSync(path.join(dir, "outside.svg"), path.join(app, "public/leak.svg"));
   put(path.join(app, "node_modules/vite/package.json"), '{"name":"vite","type":"module","exports":"./index.js"}');
   put(path.join(app, "node_modules/vite/index.js"), VITE);
   for (const [name, code] of Object.entries(PAGES)) put(path.join(app, `src/${name}.stories.js`), code);
@@ -141,6 +147,12 @@ function world(t) {
   };
   return { dir, app, own, tmp, git, put, settings, picture, start, run: (...a) => start(...a).done };
 }
+/** The colour at the top left of a PNG: nothing lies before it, so every way PNG has to pack a row leaves it as it is. */
+function corner(png) {
+  const data = [];
+  for (let at = 8; at < png.length; at += 12 + png.readUInt32BE(at)) if (png.toString("latin1", at + 4, at + 8) === "IDAT") data.push(png.subarray(at + 8, at + 8 + png.readUInt32BE(at)));
+  return [...zlib.inflateSync(Buffer.concat(data)).subarray(1, 4)];
+}
 const running = (dir) => { try { return execFileSync("pgrep", ["-f", dir], { encoding: "utf8" }).trim(); } catch { return ""; } };
 function gone(w) { assert.deepEqual(fs.readdirSync(w.tmp), [], "the temporary folder is gone"); assert.equal(running(w.tmp), "", "the browser is gone"); }
 /** An older picture lies there; the run is refused, says why, and leaves neither it nor anything else. */
@@ -148,7 +160,7 @@ async function refused(w, story, why, ...rest) {
   const png = w.picture(story);
   w.put(png, "older"); w.put(png.replace(/png$/, "json"), "older");
   const r = await w.run(story, ...rest);
-  assert.equal(r.code, 1, r.out); assert.match(r.out, /No picture/); assert.match(r.out, why);
+  assert.equal(r.code, 1, `"${story}" was not refused: ${r.out}`); assert.match(r.out, /No picture/); assert.match(r.out, why);
   assert.deepEqual(fs.readdirSync(path.dirname(png)), [], "no picture is left");
   gone(w);
   return r.out;
@@ -178,6 +190,9 @@ test("a picture with its measurements, the app's commit and the language", { ski
   assert.equal(r.code, 0, r.out);
   const png = w.picture("good", "320x500", "sv"), bytes = fs.readFileSync(png), json = JSON.parse(fs.readFileSync(png.replace(/png$/, "json"), "utf8"));
   assert.deepEqual([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], [640, 1000], "twice the size, for sharp text");
+  const [red, , blue] = corner(bytes);
+  assert.equal(json.elements.find((e) => e.tag === "i").background, "rgb(200, 0, 0)", "the dot is red in sv and blue in en");
+  assert.ok(red > 150 && blue < 100, `the picture shows the other language than its measurements: its dot is rgb(${corner(bytes)})`);
   const h1 = json.elements.find((e) => e.tag === "h1");
   assert.deepEqual({ ...h1, fontFamily: undefined }, { tag: "h1", text: "Hej", x: 20, y: 20, width: 280, height: 30, color: "rgb(10, 20, 30)", fontSize: "24px", fontWeight: "700", lineHeight: "30px", fontFamily: undefined });
   assert.ok(json.elements.some((e) => e.text === "50%"));
@@ -197,10 +212,20 @@ test("a picture with its measurements, the app's commit and the language", { ski
   assert.equal(icon.code, 0, icon.out); assert.match(icon.out, /favicon/);
 });
 
+test("the measurements are what the finished picture shows", { skip, timeout: 60000 }, async (t) => {
+  const w = world(t), r = await w.run("moment");
+  assert.equal(r.code, 0, r.out);
+  const texts = JSON.parse(fs.readFileSync(w.picture("moment").replace(/png$/, "json"), "utf8")).elements.flatMap((e) => e.text ?? []), all = texts.join(", ");
+  assert.ok(texts.includes("Settled"), `measured while the page still changed: ${all}`);
+  assert.ok(!texts.includes("Hidden") && !texts.includes("Clear"), `text that can't be seen was measured: ${all}`);
+  assert.ok(texts.includes("Typed") && !texts.includes("Find"), `a filled field was measured as its placeholder: ${all}`);
+});
+
 test("no picture, and the reason, when something is missing or wrong", { skip, timeout: 120000 }, async (t) => {
   const all = [
     ["api", /POST http:\/\/screen\.localhost\/api\/people/],
     ["dotfile", /GET http:\/\/screen\.localhost\/\.secret/],
+    ["linkout", /GET http:\/\/screen\.localhost\/leak\.svg has no file/], // a link in the public folder to a file outside it
     ["error", /it broke/],
     ["caught", /a part of it broke/],
     ["empty", /empty/],
