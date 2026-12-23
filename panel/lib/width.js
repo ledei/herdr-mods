@@ -130,7 +130,7 @@ export function unclaim(w, { layout, side, ref }, was) {
   return { ...w, n: w.n + 1, owed, done: w.done.filter((x) => x !== ref) };
 }
 
-/** `back`: every width that is an agent's goes back to the person's: the shared record now, the shown layout at the next look,
+/** `back`: every width that is an agent's goes back to the person's: the shared record now, the shown layout with the next step(),
  *  another layout when it is next shown. Returns {w, sizes, count: how many}. */
 export function putBack(w, sizes, shown, now) {
   const owed = {}, next = { ...sizes };

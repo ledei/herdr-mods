@@ -214,14 +214,20 @@ export default class PanelHeader extends View {
   widthTick(tree, s) {
     const layoutName = shared("layout") ?? "", settled = layoutName === this.widthLayout, now = Date.now();
     this.widthLayout = layoutName; // the name and the tree may not change in the same moment
+    const moves = this.edgeMoves(tree, s); // from the very first look: the hand may be on the edge when this code starts
     if (this.widthKept === null) { if (now - this.widthTry > 1000) { this.widthTry = now; void this.loadWidth(); } return; }
-    if (!settled) { this.drawn = null; return; }
-    this.edgeMoves(tree, s);
-    const { w, put } = step(this.width_(), { layout: layoutName, px: pxOf(tree), sizes: shared("panel.sizes"), now, hold: this.typing() });
-    this.setWidth(w);
-    for (const [id, px] of put) run("layout.resize", { id, px });
+    if (!settled) return;
+    const w = this.stepWidth(tree, this.typing() || moves);
     if (mustKeep(w) !== this.widthKept && !w.lost && !this.sizeJob && now - this.widthTry > 1000) { this.widthTry = now; void this.saveWidth().catch((e) => log.error("width", e)); }
     this.serveSizes(tree, s);
+  }
+
+  // What changed since the last look, and what has to be put back now. hold: nothing.
+  stepWidth(tree, hold) {
+    const { w, put } = step(this.width_(), { layout: shared("layout") ?? "", px: pxOf(tree), sizes: shared("panel.sizes"), now: Date.now(), hold });
+    this.setWidth(w);
+    for (const [id, px] of put) run("layout.resize", { id, px });
+    return w;
   }
 
   async answerSize(req, answer) {
@@ -304,6 +310,7 @@ export default class PanelHeader extends View {
       gone();
       this.setWidth({ ...r.w, done: [...w.done, req.ref].slice(-50) });
       if (r.count) setShared("panel.sizes", r.sizes);
+      this.stepWidth(tree, false); // sent now: by the next look the person may have the edge in hand
       this.sizeJob = { req, back: true, at: now, layout: layoutName, note: later ? `${later === 1 ? "Another layout gets" : `${later} other layouts get`} the person's width back when next shown.` : r.count ? undefined : "There was nothing to put back: the width is the person's own." };
       return true;
     }

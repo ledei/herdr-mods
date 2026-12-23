@@ -184,6 +184,38 @@ test("the start of a drag: the edge moves on the screen before layout() says so,
   }
 });
 
+test("the start of a drag right after the panel's code starts: a restart, a reload, another layout", async () => {
+  for (const chat of [null, 420]) for (const start of ["restart", "show"]) for (const what of [900, "back"]) {
+    const w = new World({ layouts: { a: chat ? atelier(chat) : tree() } });
+    await w.size(700); await w.go(5000);
+    w[start](w.shown);
+    const ref = w.file_({ width: what, terminal: "t5", asked: true }), runs = host.runs.length;
+    for (let i = 1; i <= 8; i++) { w.hand(700 - 5 * i); await w.tick(); }
+    assert.equal(host.runs.length, runs, `${start}, ${what}: nothing is sent`); assert.equal(w.answer(ref), null, "it waits");
+  }
+});
+
+test("back is sent in the very look that allows it, and never tried again under the hand", async () => {
+  for (const chat of [null, 420]) for (const at of [50, 100, 150, 200, 250, 300]) for (const copies of [1, 2]) {
+    const w = new World({ layouts: { a: chat ? atelier(chat) : tree() }, copies }), sent = () => host.runs.length;
+    await w.size(700); await w.go(5000);
+    const before = sent();
+    w.file_({ width: "back" });
+    for (let t = 0; t < at; t += 50) await w.tick();
+    const was = sent();
+    for (let i = 1; i <= 8; i++) { w.hand(700 - 5 * i); await w.tick(); }
+    assert.equal(sent(), was, `the hand comes ${at} ms after the request (${was - before} sent before that)`);
+  }
+  const w = new World();
+  await w.size(700); await w.go(5000);
+  w.pinned = "panel"; w.file_({ width: "back" }); await w.go(500); // it is sent, and does not land
+  const was = host.runs.length;
+  for (let i = 1; i <= 15; i++) { w.hand(700 - 5 * i); await w.tick(200); }
+  assert.equal(host.runs.length, was, "not again while the edge moves");
+  w.pinned = null; w.hand(null); await w.go(6000);
+  assert.equal(w.drawn, 500, "and it still comes back");
+});
+
 test("the screen and layout() differ for other reasons too: a request waits 3 seconds at most", async () => {
   const cases = {
     "a narrower window": (w) => { w.width = 1300; }, "a wider one": (w) => { w.width = 2000; }, zoom: () => { host.zoom = 1.2; },
