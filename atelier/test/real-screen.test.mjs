@@ -166,7 +166,7 @@ test("no picture, and the reason, when something is missing or wrong", { skip, t
     ["link", /opens a window: http:\/\/localhost:3002\/link/],
     ["form", /opens a window: http:\/\/localhost:3002\/form/],
     ["frame", /opens a window: http:\/\/localhost:3002\/frame/],
-    ["prerender", /http:\/\/screen\.localhost\/next/],
+    ["prerender", /No picture\.\n- the page prepares another page: http:\/\/screen\.localhost\/next\s*$/], // and not that it opens a window
     ["helper", /storybook\/test/],
     ["env", /never opened/],
     ["envlink", /never opened/],
@@ -211,12 +211,12 @@ test("nothing the page tries reaches another address on this computer", { skip, 
     go(() => { const f = document.createElement("iframe"); f.src = u + "/frame"; document.body.append(f); });
     go(() => new Worker(URL.createObjectURL(new Blob(['fetch("' + u + '/worker")'])))); go(() => navigator.serviceWorker.register("/sw.js")); go(() => open(u + "/popup"));
     go(async () => { const p = new RTCPeerConnection({ iceServers: [{ urls: "stun:127.0.0.1:${udp.address().port}" }] }); p.createDataChannel("x"); await p.setLocalDescription(await p.createOffer()); });`;
-  const until = async (n) => { for (let i = 0; i < 300 && hits.size < n; i++) await sleep(100); };
   // The control: the same page in a Chrome without the rules does reach the listener, in all these ways.
   const free = spawn(CHROME, ["--headless=new", `--user-data-dir=${w.dir}/free`, "--no-first-run", "--use-mock-keychain", "--remote-debugging-port=0", "--disable-popup-blocking", `http://${at}/control`], { stdio: "ignore" });
-  await until(10);
+  const ways = ["/fetch", "/img", "/ws", "/events", "/beacon", "/frame", "/worker", "/sw.js", "/popup", "udp"];
+  for (let i = 0; i < 300 && !ways.every((way) => hits.has(way)); i++) await sleep(100);
   const over = new Promise((r) => free.on("exit", r)); free.kill("SIGKILL"); await over;
-  for (const way of ["/fetch", "/img", "/ws", "/events", "/beacon", "/frame", "/worker", "/sw.js", "/popup", "udp"]) assert.ok(hits.has(way), `the control reaches ${way}: ${[...hits]}`);
+  for (const way of ways) assert.ok(hits.has(way), `the control reaches ${way}: ${[...hits]}`);
   assert.ok(connections > 0, "the control's connections are counted");
   hits.clear(); connections = 0;
   w.put(path.join(w.app, "src/tries.stories.js"), show("'<p>Text</p>'", tries + "\nawait new Promise((r) => setTimeout(r, 1500));"));
