@@ -57,7 +57,13 @@ export function createComments({ layer, canvas, boards, camera, page, focus, onC
     if (dx) node.style.left = `${18 - dx}px`;
     if (up || dy) node.style.top = `${-40 + (up || -dy)}px`;
   }
+  // Drawn again under a press, what is pressed would be gone before its click: it waits until they let go.
+  let held = false, late = false;
+  marks.addEventListener('pointerdown', () => { held = true; }, true); // own() stops it at the pin
+  for (const type of ['pointerup', 'pointercancel', 'blur']) addEventListener(type, (e) => { if (held && (type !== 'blur' || e.target === window)) setTimeout(() => { held = false; if (late) draw(); }); }, true); // after the click
   function draw() {
+    late = held;
+    if (held) return;
     if (!marks.isConnected) layer.append(marks);
     // A redraw (a push from an agent, fresh bboxes) while someone is typing: the same box keeps the focus.
     const was = marks.querySelector('.cpop input'), focused = was && was === document.activeElement && was.closest('.cpop').of;

@@ -1436,8 +1436,16 @@ test("your hand in Atelier's own panels, in the real shell", { skip: noChrome, t
     assert.equal(await value(".cpop input"), "", "the answer's own field is empty");
     await type(".cpop input", "So"); await turn("Account"); await turn("Shop"); await until(() => v.box(".cpop"), "the thread is back");
     assert.equal(await value(".cpop input"), "So");
-    await v.ev(`document.querySelector(".cpop input").focus()`); await v.key("Escape"); await v.click(".pin"); await until(() => v.box(".cpop"), "open again");
+    await v.ev(`document.querySelector(".cpop input").focus()`); await v.key("Escape"); await still(); await v.click(".pin"); await until(() => v.box(".cpop"), "open again"); // still: the page that came back is in its place from the next frame
     assert.equal(await value(".cpop input"), "", "Esc drops it, as before");
+    // The pins are drawn again while you press one, as when its board loads again: your press still counts.
+    await v.key("Escape"); await until(async () => !(await v.box(".cpop")), "closed");
+    const pin = await v.box(".pin"), x = pin.x + pin.w / 2, y = pin.y + pin.h / 2, answers = () => v.ev("__heard.res ?? 0");
+    await v.mouse("mouseMoved", x, y); await v.mouse("mousePressed", x, y, down);
+    const had = await answers();
+    await v.ev(`(() => { const f = document.querySelector('.board[data-file="${M}"] iframe'); dispatchEvent(new MessageEvent("message", { data: { __atelier: "event", type: "__dc_booted" }, source: f.contentWindow, origin: new URL(f.src).origin })); })()`);
+    await until(async () => (await answers()) >= had + 2, "the board's answers"); await real1(100);
+    await v.mouse("mouseReleased", x, y, up); await until(() => v.box(".cpop"), "the press on the pin opens it");
     await v.key("Escape"); await v.ev(`document.querySelector(".cpop") && document.querySelector(".pin").click()`);
   });
 
