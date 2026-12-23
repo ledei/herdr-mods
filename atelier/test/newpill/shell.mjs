@@ -48,12 +48,34 @@ export async function serve(t, { boards, pages }) {
   return s;
 }
 
+/** Runs in the shell before its own code: a stand-in for the native window, which notes what a picture would show; a line
+ *  that can be cut (__cut) and a list of what was asked of the server (__asked); and a snapshot for the mark-up editor. */
+export const NATIVE = `(() => {
+  window.__posts = []; window.__asked = []; window.__shots = [];
+  const seen = (n) => { for (; n?.nodeType === 1; n = n.parentElement) { const c = getComputedStyle(n); if (c.display === "none" || c.visibility === "hidden" || c.opacity === "0") return false; } return true; };
+  window.webkit = { messageHandlers: { atelierShell: { postMessage(m) {
+    __posts.push(m);
+    if (m.type !== "snapshot") return;
+    __shots.push({ ref: m.ref, layer: document.getElementById("layer").style.transform, pills: [...document.querySelectorAll(".npill")].filter(seen).length });
+    setTimeout(() => __atelierShot(m.ref, { w: 10, h: 10 }), 20);
+  } } } };
+  const real = fetch, lines = [];
+  window.__cut = () => lines.splice(0).forEach((c) => c.abort());
+  window.fetch = (url, o = {}) => {
+    __asked.push(String(url));
+    if (String(url).includes("/markup/snap")) { const c = document.createElement("canvas"); c.width = c.height = 40; return Promise.resolve(Response.json({ png: c.toDataURL().split(",")[1], w: 40, h: 40, scale: 1, runner: "live-webkit" })); }
+    if (!String(url).includes("/__atelier/events")) return real(url, o);
+    const c = new AbortController(); lines.push(c);
+    return real(url, { ...o, signal: c.signal });
+  };
+})();`;
+
 /** A Chrome with an empty profile. open(server, {width, height, before}): the shell on that canvas, in a page of its own. */
 export async function browser(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "atelier-chrome-"));
   const chrome = spawn(CHROME, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${dir}`, "--no-first-run", "--use-mock-keychain", "--hide-scrollbars", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
   let ended = null;
-  const close = () => (ended ??= (async () => { const gone = new Promise((r) => chrome.on("exit", r)); chrome.kill(); await gone; fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); })());
+  const close = () => (ended ??= (async () => { const gone = new Promise((r) => chrome.on("exit", r)); chrome.kill(); await gone; chrome.stderr.destroy(); /* a helper of it may still hold the other end */ fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); })());
   t.after(close);
   const ws = new WebSocket(await new Promise((r) => { let b = ""; chrome.stderr.on("data", (c) => { b += c; const m = /ws:\/\/\S+/.exec(b); if (m) r(m[0]); }); }));
   await new Promise((r) => ws.addEventListener("open", r));

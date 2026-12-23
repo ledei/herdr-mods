@@ -26,11 +26,14 @@ export function createCamera(view, layer, { onMove, onZoom, onSettle }) {
     apply();
   }
   const pan = (dx, dy) => { tx += dx; ty += dy; apply(); };
+  /** The zoom at which fit shows rect. */
+  const scaleOf = (rect, { pad = 48, top = pad, bottom = 80, most = 1 } = {}) =>
+    Math.min((view.clientWidth - pad * 2) / Math.max(rect.w, 1), (view.clientHeight - top - bottom) / Math.max(rect.h, 1), most);
   // Shows rect {x,y,w,h} (canvas px) with pad px around it (top px above); zoom at most `most`. Animated only for an
   // explicit fit.
   function fit(rect, { pad = 48, top = pad, bottom = 80, most = 1, animate = false } = {}) {
     const W = view.clientWidth, H = view.clientHeight;
-    s = clamp(Math.min((W - pad * 2) / Math.max(rect.w, 1), (H - top - bottom) / Math.max(rect.h, 1), most));
+    s = clamp(scaleOf(rect, { pad, top, bottom, most }));
     tx = Math.round((W - rect.w * s) / 2 - rect.x * s);
     ty = Math.round(top + Math.max(0, (H - top - bottom - rect.h * s) / 2) - rect.y * s);
     layer.classList.toggle('anim', animate && !reduced.matches);
@@ -51,7 +54,7 @@ export function createCamera(view, layer, { onMove, onZoom, onSettle }) {
   view.addEventListener('gestureend', (e) => e.preventDefault());
 
   return {
-    pan, zoomAt, fit, hold: (on) => { held = on; },
+    pan, zoomAt, fit, scaleOf, hold: (on) => { held = on; },
     get: () => ({ s, tx, ty }),
     set: (v) => { ({ s, tx, ty } = v); apply(); },
     size: () => ({ W: view.clientWidth, H: view.clientHeight }),

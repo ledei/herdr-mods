@@ -17,7 +17,7 @@ const ago = (ts) => {
 };
 const tidOf = (id) => /#(\d+)/.exec(id || '')?.[1];
 
-/** focus(file): show that board's page; onChange(kind): 'count' (open count changed), 'tool' (repin wants the tool). */
+/** focus(file): show that board's page; onChange(kind): 'count' (drawn again: the open count, a box that opened or closed), 'tool' (repin wants the tool). */
 export function createComments({ layer, canvas, boards, camera, page, focus, onChange }) {
   let list = [], open = null, draft = null, repin = null, showResolved = false;
   const live = new Map(); // comment id → bbox the live board gave
@@ -257,6 +257,8 @@ export function createComments({ layer, canvas, boards, camera, page, focus, onC
     setTool(on) { panel.hidden = !on; if (on) renderPanel(); else { draft = null; repin = null; open = null; } draw(); },
     // A board file changed: atelierd has followed the anchors by the time the swap lands.
     fileChanged(file) { const b = boards.get(file); setTimeout(() => reload().then(() => b && refresh(b)), 300); },
+    /** A comment is being written, or a thread is open on the page that shows. */
+    isOpen: () => Boolean(marks.querySelector('.cpop')),
     escape() { if (!draft && !open && !repin) return false; draft = null; open = null; repin = null; draw(); return true; },
     openCount: () => list.filter((k) => k.status !== 'resolved').length,
   };

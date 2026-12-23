@@ -4,7 +4,7 @@ import * as api from './api.js';
 import { createCamera } from './camera.js';
 import { createBoards } from './boards.js';
 import { createComments } from './comments.js';
-import { createScope, boardAt, dragRect } from './scope.js';
+import { createScope, boardAt, dragRect, stroke } from './scope.js';
 import { createLayers } from './layers.js';
 import { createInspector } from './inspector.js';
 import { init as initTweaks } from './tweaks.js';
@@ -14,6 +14,7 @@ import { createWarmTooltips } from './tooltip.js';
 import { createPagePicker } from './pages.js';
 import { watchPerson } from './stepin.js';
 import { createMarks } from './marks.js';
+import { ROOM, createPills } from './pills.js';
 
 const $ = (id) => document.getElementById(id);
 const view = $('view'), layer = $('layer');
@@ -35,6 +36,7 @@ let canvas = null, summary = null, boards = null, camera = null, comments = null
 let layers = null, inspector = null, tweaks = null; // T10 layers and inspector, T11 Tweaks (Play)
 let variants = null; // T9: variant groups, prop variants, compare, the Versions panel
 let marks = null; // what agents draw to show the person something (atelier_mark)
+let pills = null; // new boards you can't see
 let capture = null; // T12: marked screenshots, recordings, elements: the tray that goes with the next prompt
 let page; // undefined until the first page is shown; null on a canvas without pages
 const cams = new Map(); // page → camera, so a page comes back where it was left
@@ -349,6 +351,7 @@ function syncToolbar() {
   const verDot = $('tb-more')?.querySelector('.tb-dot');
   if (verDot) verDot.hidden = !variants?.isOpen();
   badge();
+  pills?.update();
 }
 // The Tweaks button, there while a board plays: pressed while the panel shows, a dot when something is changed.
 function syncTweaks() {
@@ -440,6 +443,7 @@ function playBoard(b, whole) {
   hide(true);
   camera.hold(true);
   fitSolo();
+  pills.update();
   if (full.asked) post({ type: 'full' });
 }
 // Play full screen: the board alone, fitted with an 8 px gutter; the canvas chrome hidden (shell.css body.playfull) and
@@ -579,7 +583,15 @@ function showPage(pid, focus) {
   boards.budget(keep); // first: the boards going live take their snapshots last
   boards.wantThumbs();
   comments.draw(); scope.draw(); variants.draw(); // the page's pins and scope (showPage cleared the layer)
+  pills.update();
   queueView();
+}
+// The New board pill: its boards, together; one alone is selected, so you see which one is new.
+function goTo(list, rect) {
+  const here = list[0].page === page;
+  if (!here) showPage(list[0].page);
+  camera.fit(rect, { ...ROOM, animate: here });
+  select(list.length === 1 ? { board: list[0].file } : {});
 }
 
 // ---------- events from atelierd ----------
@@ -643,7 +655,7 @@ async function nativeShot(ref, rect, width) {
 async function liveShot(ev) {
   const { board, ref, id, region, force, timeoutMs } = ev.args && typeof ev.args === 'object' ? ev.args : {};
   let out;
-  let hide = [];
+  let hide = [], shown = null;
   try {
     const b = typeof board === 'string' ? boards.get(board) : null;
     if (!b) throw new Error(board ? `no board ${board} on this canvas` : 'args.board is required');
@@ -663,10 +675,12 @@ async function liveShot(ev) {
       throw new Error('that part of the board is not fully on screen in Atelier; bring it into view, or use runner "headless"');
     }
     hide = hideChrome(); // the board alone
+    shown = pills.pose();
     await nativeShot(ref, rect);
     out = { id: ev.id, result: { settled: w.settled, ms: w.ms, running: w.running, scale: Math.round(s * 1000) / 1000, runner: RUNNER } };
   } catch (e) { out = { id: ev.id, error: String(e.message || e) }; } finally {
     for (const n of hide) n.style.visibility = '';
+    shown?.();
     api.json('POST', '/__agent/result', out).catch(() => {});
   }
 }
@@ -680,11 +694,12 @@ function frame(r) {
 }
 async function liveView(ev) {
   const { ref, fit, chrome, area } = ev.args && typeof ev.args === 'object' ? ev.args : {};
-  let out, hide = [], back = null;
+  let out, hide = [], back = null, shown = null;
   try {
     if (!window.webkit?.messageHandlers?.atelierShell) throw new Error('view shots need the native view in herdr');
     if (typeof ref !== 'string' || !/^[0-9a-f-]{36}$/.test(ref)) throw new Error('bad shot ref');
     if (area && !(['x', 'y', 'w', 'h'].every((k) => Number.isFinite(area[k])) && area.w >= 1 && area.h >= 1)) throw new Error('area must be {x, y, w, h} in page px');
+    shown = pills.pose();
     if (fit || area) { back = camera.get(); frame(area || boards.bounds()); await new Promise((r) => setTimeout(r, 900)); } // settle, budget, snapshot swaps
     if (chrome === false) hide = hideChrome(true);
     const W = innerWidth, H = innerHeight, k = Math.min(1, MAX_PX / (Math.max(W, H) * devicePixelRatio));
@@ -693,15 +708,17 @@ async function liveView(ev) {
   } catch (e) { out = { id: ev.id, error: String(e.message || e) }; } finally {
     for (const n of hide) n.style.visibility = '';
     if (back) camera.set(back);
+    shown?.();
     api.json('POST', '/__agent/result', out).catch(() => {});
   }
 }
 // canvas.json changed (a board moved, added, removed): the page stays as it is, live boards keep running.
 async function reloadCanvas() {
   summary = await api.json('GET', `/__atelier/canvas?canvas=${encodeURIComponent(canvas.id)}`);
+  const came = summary.boards.map((b) => b.file).filter((f) => f.endsWith('.dc.html') && !boards.get(f));
   boards.setBoards(summary.boards);
   const first = summary.pages?.[0]?.id ?? null;
-  if (summary.pages?.length && !summary.pages.some((p) => p.id === page)) return showPage(first);
+  if (summary.pages?.length && !summary.pages.some((p) => p.id === page)) { showPage(first); return pills.arrived(came); }
   boards.showPage(page, summary.notes, first, pageTitle(page));
   tabs();
   if ([...sel.boards].some((f) => boards.get(f)?.page !== page)) select(); // removed or archived: no longer there to select
@@ -709,6 +726,7 @@ async function reloadCanvas() {
   boards.wantThumbs();
   boards.budget(keep);
   variants.reload(); // groups.json changes with canvas.json (ops.variant)
+  pills.arrived(came);
   queueView();
 }
 
@@ -752,12 +770,12 @@ async function main() {
   const settings = await api.json('GET', '/__atelier/settings').catch(() => ({}));
   const n = summary.boards.filter((b) => b.file.endsWith('.dc.html')).length;
   setState('starting', 'Starting Atelier…', `Loading ${n} board${n === 1 ? '' : 's'}`);
-  api.events(canvas.id, onEvent, () => boards.wantThumbs({ retry: true }));
+  api.events(canvas.id, onEvent, () => { boards.wantThumbs({ retry: true }); reloadCanvas().catch(() => {}); }); // boards may have come meanwhile
 
   camera = createCamera(view, layer, {
-    onMove: () => closeMenu(false), // the menu would stay where the pill was
+    onMove: () => { closeMenu(false); pills?.turn(); }, // the menu would stay where the Play button was
     onZoom: (s) => { $('zoom').textContent = `${Math.round(s * 100)}%`; boards.zoomed(s); marks?.draw(); },
-    onSettle: () => { boards.budget(keep); boards.wantThumbs(); tweaks?.retarget(); playCheck(); queueView(); },
+    onSettle: () => { boards.budget(keep); boards.wantThumbs(); tweaks?.retarget(); playCheck(); pills?.update(); queueView(); },
   });
   boards = createBoards({
     layer, canvas: canvas.id, boardsUrl: canvas.boards, camera,
@@ -779,7 +797,7 @@ async function main() {
   window.__atelierMarksClear = marks.clear; // the mod: the person's Clear marks, or by: agents that ended
   comments = createComments({ layer, canvas: canvas.id, boards, camera, page: shown,
     focus: (file) => { const b = boards.get(file); if (b && b.page !== page) showPage(b.page, file); },
-    onChange: (kind) => { if (kind === 'tool') setTool('comment'); else { badge(); queueView(); } } });
+    onChange: (kind) => { if (kind === 'tool') setTool('comment'); else { badge(); pills?.update(); queueView(); } } });
   scope = createScope({ layer, canvas: canvas.id, boards, camera, page: shown, onChange: queueView,
     selection: () => (sel.el ? { kind: 'element', board: sel.el.board, id: sel.el.id, bbox: sel.el.bbox, label: sel.labels.get(sel.el.id) } : sel.boards.size ? { kind: 'board', board: [...sel.boards][0] } : null) });
   layers = createLayers({
@@ -811,7 +829,12 @@ async function main() {
     },
     onPickChange: () => syncToolbar(),
     onTray: trayTurn,
+    pose: () => pills.pose(),
   });
+  pills = createPills({ view, boards, camera, page: shown, pageName: pageTitle, goTo,
+    playing: () => (tool === 'none' && played.board && boards.get(played.board)) || null, whole: () => Boolean(full),
+    waiting: () => stroke.on || comments.isOpen() });
+  stroke.ended = pills.update;
   tweaks.chosen(settings.tweaksOpen);
   await scope.restore(); // before the first view-state write, which would drop it
   boards.setBoards(summary.boards);
@@ -822,7 +845,7 @@ async function main() {
   comments.reload();
   if (boards.painted()) ready();
   setTimeout(ready, 4000); // never hide the canvas behind the spinner for long
-  addEventListener('resize', () => { trayTurn(); if (full) fitSolo(); if (moreOpen) setMoreOpen(false); if (pagePicker.isOpen()) pagePicker.setOpen(false); boards.budget(keep); queueView(); });
+  addEventListener('resize', () => { trayTurn(); if (full) fitSolo(); pills.update(); if (moreOpen) setMoreOpen(false); if (pagePicker.isOpen()) pagePicker.setOpen(false); boards.budget(keep); queueView(); });
 }
 // The Comment tool's open count.
 function badge() {

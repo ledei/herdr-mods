@@ -7,7 +7,7 @@
 // The mod tells this page the picked agent (window.__atelierAgent({name, session})); target().session is view-state
 // targetSession. frames(ev) answers atelierd's "frames" op: native snapshots of a board's rect every ~200 ms, while the
 // user plays it, for a live recording.
-import { boardAt, dragRect, own } from './scope.js';
+import { boardAt, dragRect, own, stroke } from './scope.js';
 
 const RUNNER = window.webkit?.messageHandlers?.atelierShell ? 'live-webkit' : 'live-chrome';
 const native = () => !!window.webkit?.messageHandlers?.atelierShell;
@@ -30,8 +30,9 @@ const tidOf = (id) => /#(\d+)/.exec(id)?.[1];
 const MAX_ATTACH = 8; // view-state keeps 8 context items (server/sidecar.mjs CAPS), and atelier-hook reads no more
 
 /** ctx: {api, boards, camera, layer, canvas (id), selection() → {board, …} | null, post(msg) to the mod, onChange(),
- *  onAgentChange(), onPickChange(), onTray(): the tray came, went, opened or folded}. */
-export function init({ api, boards, camera, layer, canvas, selection, post, onChange = () => {}, onAgentChange = () => {}, onPickChange = () => {}, onTray = () => {} }) {
+ *  onAgentChange(), onPickChange(), onTray(): the tray came, went, opened or folded, pose(): the pills out of the picture
+ *  until what it returns is called}. */
+export function init({ api, boards, camera, layer, canvas, selection, post, onChange = () => {}, onAgentChange = () => {}, onPickChange = () => {}, onTray = () => {}, pose = () => () => {} }) {
   let agent = null; // {name, session, isChat, hasChatMod} from the mod
   let items = []; // the tray: {id, kind: 'shot'|'rec'|'el'|'board', name, board, files, anchors, seconds?, frames?, preview?, timeline?}
   const n = { shot: 0, rec: 0 }; // chip names: shot-1.png, rec-1
@@ -170,10 +171,11 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
   function snapRegion(b, region) { if (!b) return; if (!hasChatMod() && full()) return; snap(b, region); }
   async function snap(b, region) {
     tray.style.visibility = 'hidden'; // never in the picture
+    const shown = pose();
     try {
       const r = await api.json('POST', '/__atelier/markup/snap', { canvas, board: b.file, ...(region ? { region } : {}), ...(native() ? {} : { runner: 'headless' }) });
       openEditor(b, r);
-    } catch (e) { flash(`No snapshot: ${e.message}`); } finally { tray.style.visibility = ''; }
+    } catch (e) { flash(`No snapshot: ${e.message}`); } finally { tray.style.visibility = ''; shown(); }
   }
 
   function openEditor(b, shot) {
@@ -232,6 +234,7 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
       if (kind === 'label') return labelAt(p, e);
       cv.setPointerCapture(e.pointerId);
       live = { kind, pts: kind === 'arrow' ? [p, p] : [p] };
+      stroke.start();
     });
     const extend = (e) => {
       if (!live) return;
@@ -245,7 +248,7 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
       if (e.type === 'pointerup') extend(e); // the release point is the arrow's tip, even with no move just before it
       const [a, z] = [live.pts[0], live.pts.at(-1)];
       if (live.pts.length > 1 && Math.hypot(z[0] - a[0], z[1] - a[1]) + live.pts.length > 4) marks.push(live);
-      live = null; paint();
+      live = null; stroke.end(); paint();
     };
     cv.addEventListener('pointerup', end); cv.addEventListener('pointercancel', end);
     function labelAt(p, e) {
@@ -266,7 +269,7 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
       else if (!e.metaKey && !e.ctrlKey && { p: 'pen', a: 'arrow', t: 'label' }[e.key]) setKind({ p: 'pen', a: 'arrow', t: 'label' }[e.key]);
     };
     addEventListener('keydown', keys, true);
-    function close() { removeEventListener('keydown', keys, true); root.remove(); editor = null; }
+    function close() { removeEventListener('keydown', keys, true); root.remove(); editor = null; if (live) stroke.end(); }
     async function save() {
       const out = el('canvas'); out.width = cv.width; out.height = cv.height;
       paint(out.getContext('2d'));
@@ -336,6 +339,7 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
   }
   async function film(rect, ms, every, s) {
     tray.style.visibility = 'hidden';
+    const shown = pose();
     document.body.classList.add('filming'); // shell.css: no agent's marks, also not one drawn meanwhile
     try {
       const got = [], t0 = Date.now();
@@ -350,7 +354,7 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
         }));
       }
       return { frames: (await Promise.all(got)).filter(Boolean), scale: Math.round(s * 1000) / 1000, runner: RUNNER };
-    } finally { tray.style.visibility = ''; document.body.classList.remove('filming'); }
+    } finally { tray.style.visibility = ''; document.body.classList.remove('filming'); shown(); }
   }
 
   let flashTimer = 0;
