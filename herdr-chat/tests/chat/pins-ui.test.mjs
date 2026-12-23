@@ -4,9 +4,9 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import test from "node:test";
 
-// An element that keeps its text children, so a test can read what a state says.
+// An element that keeps its text children, id and handlers, so a test can read what a state says and press it.
 function el() {
-  const node = { text: [], kids: [] };
+  const node = { text: [], kids: [], on: {} };
   const proxy = new Proxy(node, {
     get(target, prop) {
       if (prop === "then") return undefined;
@@ -17,7 +17,10 @@ function el() {
           if (typeof c === "string" || typeof c === "number") target.text.push(String(c));
           else if (c.__node) target.kids.push(c.__node);
         };
-        if (prop === "child") add(args[0]);
+        if (prop === "id") target.id = args[0];
+        else if (prop === "selectable") target.selectable = args[0];
+        else if (String(prop).startsWith("on_")) target.on[prop] = args.at(-1);
+        else if (prop === "child") add(args[0]);
         else if (prop === "children") for (const c of args[0] ?? []) add(c);
         else if (prop === "when" && args[0]) return args[1](proxy);
         return proxy;
@@ -27,6 +30,8 @@ function el() {
   return proxy;
 }
 const textOf = (n) => [...n.text, ...n.kids.flatMap(textOf)].join(" | ");
+const all = (n) => [n, ...n.kids.flatMap(all)];
+const byId = (n, id) => all(n).find((x) => x.id === id);
 
 class FakeTA {
   constructor(o = {}) { this.v = o.value ?? ""; this.h = []; this.released = false; }
@@ -42,9 +47,9 @@ class FakeTA {
 }
 
 const STUBS = {
-  "gpui-kit": "export const div = () => globalThis.__el(); export const svg = () => globalThis.__el(); export const image = () => globalThis.__el();",
-  "gpui-base": "export const v_flex = () => globalThis.__el(); export const h_flex = () => globalThis.__el(); export const TextareaState = globalThis.__TA; export const Scrollbar = { vertical: () => globalThis.__el() }; export const Textarea = { new: () => globalThis.__el() };",
-  herdr: "export const appHome = () => '/tmp'; export const settings = () => ({});",
+  "gpui-kit": "export const div = () => globalThis.__el(); export const svg = () => globalThis.__el(); export const image = () => globalThis.__el(); export class View {}",
+  "gpui-base": "export const v_flex = () => globalThis.__el(); export const h_flex = () => globalThis.__el(); export const TextareaState = globalThis.__TA; export const Scrollbar = { vertical: () => globalThis.__el() }; export const Textarea = { new: () => globalThis.__el() }; export const TextView = { markdown: (id, text) => globalThis.__el().id(id).child(text) };",
+  herdr: "export const appHome = () => '/tmp'; export const settings = () => ({}); export const theme = () => globalThis.__theme;",
 };
 globalThis.__el = el;
 globalThis.__TA = FakeTA;
@@ -53,16 +58,21 @@ registerHooks({
   load: (u, c, next) => (u.startsWith("stub://") ? { shortCircuit: true, format: "module", source: STUBS[u.slice(7)] } : next(u, c)),
 });
 const { PinCard } = await import("../../herdr-app/mods/chat/pins.js");
+const { holdChatText, prose } = await import("../../herdr-app/mods/chat/rich.js");
+const { CodeView, OutputView, owners } = await import("../../herdr-app/mods/chat/codeview.js");
 
 const T = { background: "#111", foreground: "#eee", muted: "#888", dim: "#666", border: "#333", input: "#444", accent: "#48f", hover: "#222", raised: "#222", surface: "#181818", solid: "#eee", solid_foreground: "#111", blocked: "#fa0", done: "#3b7" };
+globalThis.__theme = T;
 const cx = () => ({ notify() {}, spawn(fn) { return Promise.resolve().then(() => fn(this)); }, sleep: () => new Promise((r) => setTimeout(r, 1)) });
 const settle = () => new Promise((r) => setTimeout(r, 30));
 
-function view(pins) {
+// `spanning`: an app (Herdr 0.1.16) whose text marking runs across every view on screen.
+function view(pins, { spanning = true } = {}) {
   const reqs = [];
   const v = {
     store: { state: { pins } },
     providerName: () => "Claude Code",
+    spanningMarking: () => spanning,
     flash: (m) => reqs.push(["flash", m]),
     revealMessage: (p) => reqs.push(["reveal", p.id]),
     markTyping: () => reqs.push(["typing"]),
@@ -137,4 +147,233 @@ test("pins ui: Messages lists who pinned what, with Unpin; a click scrolls to th
   assert.match(text, /A click on a pin scrolls the chat to that message\./);
   card.v.revealMessage(card.pins.pins[0]);
   assert.deepEqual(reqs.at(-1), ["reveal", "p-1"]);
+});
+
+// ---------------------------------------------------------------- presses, marking, the mouse
+
+const press = () => { const e = { stopped: 0 }; e.cx = { ...cx(), stop_propagation: () => { e.stopped++; } }; return e; };
+const views = (n) => all(n).filter((x) => x.selectable !== undefined);
+
+/** A card on a host that answers `pin_check` when the test says so. */
+function held(poster, rev = 3) {
+  const open = view(state({ poster, rev }));
+  const waiting = [];
+  open.v.req = (op, args) => { open.reqs.push([op, args]); return op === "pin_check" ? new Promise((answer) => waiting.push(answer)) : Promise.resolve(open.v.store.state.pins); };
+  open.card.toggle(cx(), { key: true });
+  const checks = () => open.reqs.filter(([op]) => op === "pin_check").map(([, a]) => a);
+  const box = (line) => { byId(draw(open.card)[0], `pins-box-${line}`).on.on_click({}, cx()); };
+  const answer = async (line, next, poster) => {
+    if (poster !== undefined) open.v.store.state.pins = { ...open.v.store.state.pins, poster, rev: next };
+    waiting.shift()({ ...open.v.store.state.pins, line });
+    await settle();
+  };
+  return { ...open, checks, box, answer };
+}
+
+test("pins ui: a press on a box sends its own message with the line, the version and the wanted state; no editor", async () => {
+  const c = held("## Next\n- [ ] one\n- [x] two");
+  c.box(1);
+  await settle();
+  assert.deepEqual(c.checks(), [{ line: 1, rev: 3, done: true }]);
+  await c.answer(1, 4, "## Next\n- [x] one\n- [x] two");
+  c.box(2);
+  await settle();
+  assert.deepEqual(c.checks()[1], { line: 2, rev: 4, done: false });
+  assert.equal(c.card.ta, null);
+});
+
+test("pins ui: two quick presses on one box go one after another, the second from where the first left the line", async () => {
+  const c = held("- [ ] one");
+  c.box(0);
+  c.box(0);
+  await settle();
+  assert.equal(c.checks().length, 1, "one at a time");
+  await c.answer(0, 5, "## New\n- [x] one");
+  assert.deepEqual(c.checks()[1], { line: 0, rev: 5, done: false });
+  await c.answer(1, 6, "## New\n- [ ] one");
+  assert.deepEqual(c.reqs.filter(([op]) => op === "flash"), [], "the second is not refused");
+});
+
+test("pins ui: a refused press says so, and a second press on that box is not sent", async () => {
+  const c = held("- [ ] one\n- [ ] two");
+  c.box(0);
+  c.box(0);
+  c.box(1);
+  await settle();
+  await c.answer(null, 4, "- [ ] one today\n- [ ] two");
+  assert.match(c.reqs.find(([op]) => op === "flash")[1], /that line changed/);
+  assert.match(textOf(draw(c.card)[0]), /one today/, "you see the new line");
+  assert.deepEqual(c.checks().map((a) => a.line), [0, 1], "the other box's press still goes");
+});
+
+test("pins ui: a press on text opens no editor; the Edit button does, also on an empty poster", () => {
+  const { card } = view(state({ poster: "plain\n- [ ] one\n- item", rev: 1 }));
+  card.toggle(cx(), { key: true });
+  let [c] = draw(card);
+  const poster = byId(c, "pins-poster");
+  for (const n of all(poster)) if (!n.id?.startsWith("pins-box-")) assert.equal(n.on.on_click, undefined, `no press on ${n.id ?? "the poster"}`);
+  byId(c, "pins-edit").on.on_click({}, cx());
+  assert.ok(card.ta);
+  const empty = view(state()).card;
+  empty.toggle(cx(), { key: true });
+  [c] = draw(empty);
+  assert.match(textOf(c), /Press Edit to write/);
+  assert.ok(byId(c, "pins-edit"));
+});
+
+test("pins ui: the card and its tab keep the wheel and the press from the chat under them", () => {
+  const { card } = view(state({ poster: "a" }));
+  card.toggle(cx(), { key: true });
+  for (const n of draw(card)) {
+    for (const handler of ["on_scroll_wheel", "on_mouse_down"]) {
+      const e = press();
+      n.on[handler]({}, e.cx);
+      assert.equal(e.stopped, 1, `${n.id} ${handler}`);
+    }
+  }
+});
+
+/** A card with a box, and the pointer on it: `move` is one move of the pointer, `down`/`downOutside` a press. */
+function marking(app) {
+  const open = view(state({ poster: "# Goal\n**bold**\n- [ ] one\n```\ncode\n```" }), app);
+  const redraws = { n: 0 };
+  open.v.redrawText = () => { redraws.n++; };
+  open.card.toggle(cx(), { key: true });
+  const [CARD, TAB] = [0, 1];
+  return {
+    ...open, redraws, CARD, TAB,
+    // The card and its tab see a move over them first, the chat's root after them (main.js).
+    move: (on) => { if (on !== undefined) draw(open.card)[on].on.on_mouse_move({}, cx()); open.card.moved(cx()); },
+    down: (e = {}) => draw(open.card)[CARD].on.on_mouse_down(e, press().cx),
+    downOutside: (e = {}) => draw(open.card)[CARD].on.on_mouse_down_out(e, cx()),
+    pinText: () => [...new Set(views(draw(open.card)[CARD]).map((x) => x.selectable))],
+  };
+}
+const at = (x, y, click_count = 1) => ({ position: { x, y }, click_count });
+
+test("pins ui: the chat's text is out of the marking while the pointer is on the card or its tab", () => {
+  const { card, redraws, move, down, pinText, CARD, TAB } = marking();
+  assert.equal(views(draw(card)[CARD]).length, 4, "heading, text, the box's text and the code are each markable text");
+  assert.deepEqual([card.holds, pinText()], [false, [true]]);
+  move(CARD);
+  assert.deepEqual([card.holds, pinText(), redraws.n], [true, [true], 1], "out before the press, or the drag takes the chat's lines");
+  move(CARD);
+  assert.equal(redraws.n, 1, "another move there redraws nothing");
+  move();
+  assert.deepEqual([card.holds, redraws.n], [false, 2], "the pointer left: back, with no press in between");
+  move(TAB);
+  assert.equal(card.holds, true, "the tab too");
+  move();
+  down();
+  assert.equal(card.holds, true, "a press with no move seen before it, too");
+  card.close(cx());
+  assert.deepEqual([card.down, card.holds], [null, false], "Esc with the button down leaves nothing held");
+});
+
+test("pins ui: a drag keeps what it started with; after one from the chat the card stays out until the pointer comes back", () => {
+  const { card, move, down, downOutside, pinText, CARD } = marking();
+  move(CARD);
+  down(at(975, 347));
+  move();
+  assert.equal(card.holds, true, "still down: the chat doesn't come into this marking");
+  card.release(cx(), at(700, 300));
+  assert.deepEqual([card.holds, pinText()], [false, [true]], "a drag right after, on either side, finds its text");
+
+  downOutside(at(400, 300));
+  assert.deepEqual(pinText(), [false], "a drag from the chat takes no pin line");
+  move(CARD);
+  assert.equal(card.holds, false, "still down: the chat stays in its own marking");
+  card.release(cx(), at(1100, 420));
+  assert.deepEqual([card.holds, pinText()], [false, [false]], "ended on the card: the card stays out of that marking");
+  move(CARD);
+  assert.deepEqual(pinText(), [false], "moving about on it changes nothing");
+  move();
+  move(CARD);
+  assert.deepEqual([card.holds, pinText()], [true, [true]], "onto the card again: its text can be marked");
+
+  move();
+  downOutside(at(400, 300));
+  card.release(cx(), at(401, 301));
+  assert.deepEqual(pinText(), [true], "a click outside left no marking");
+  downOutside(at(400, 300, 2));
+  card.release(cx(), at(400, 300, 2));
+  assert.deepEqual(pinText(), [false], "a double click marks a word");
+});
+
+test("pins ui: while the card holds the marking, the chat's text takes no part in it", () => {
+  const selectable = () => prose("m", "text").__node.selectable;
+  holdChatText(true);
+  assert.equal(selectable(), false);
+  holdChatText(false);
+  assert.equal(selectable(), true);
+});
+
+// Herdr 0.1.21 marks each side by itself, but a drag on the card that reaches over chat text lying under it
+// takes that text too. Hiding the chat's text loses a marking made in it, and after a stopped press no
+// marking starts.
+test("pins ui: a newer app takes the chat out only while the button is down on the card; a visit never does", () => {
+  const { card, redraws, move, down, downOutside, pinText, CARD, TAB } = marking({ spanning: false });
+  move(CARD);
+  move(TAB);
+  assert.deepEqual([card.holds, redraws.n], [false, 0], "a marking in the chat stays through a visit to the pin");
+  down(at(975, 347));
+  assert.deepEqual([card.holds, pinText()], [true, [true]], "the chat's text under the card stays out of this drag");
+  card.release(cx(), at(1100, 420));
+  assert.equal(card.holds, false, "and is back when the button is up, with the pointer still on the card");
+  move();
+  downOutside(at(400, 300));
+  assert.deepEqual([card.holds, pinText()], [false, [false]], "a drag from the chat takes no pin line");
+  card.release(cx(), at(1100, 420));
+  move(CARD);
+  assert.deepEqual(pinText(), [true], "onto the card: its text can be marked");
+});
+
+test("pins ui: a newer app gets the card's press and not its release; the tab keeps both", () => {
+  const { card, move, downOutside, CARD, TAB } = marking({ spanning: false });
+  const handle = (i, name) => {
+    const e = press();
+    draw(card)[i].on[name](at(975, 347), e.cx);
+    return e.stopped;
+  };
+  move(CARD);
+  assert.equal(handle(CARD, "on_mouse_down"), 0, "the press goes on, or the card's text can't be marked");
+  assert.equal(handle(CARD, "on_mouse_up"), 1, "the release stops: the chat under the card gets no click");
+  downOutside(at(400, 300));
+  assert.equal(handle(CARD, "on_mouse_up"), 0, "a drag from the chat ends as it would anywhere");
+  assert.equal(handle(TAB, "on_mouse_down"), 1, "the tab has no text to mark, and it moves as it opens");
+  assert.equal(handle(CARD, "on_scroll_wheel"), 1);
+});
+
+// A chat's code card and tool output (codeview.js) lying under `card`. `drag` is a press in their lines
+// and a move on: the kit hands both to the lines too when the card does not stop the press.
+function linesUnder(card) {
+  owners.set("c1", { pinCard: card, codeSel: new Map() });
+  return [[CodeView, { code: "alpha\nbeta", lang: "text" }], [OutputView, { lines: [[{ text: "alpha" }], [{ text: "beta" }]] }]].map(([View, props]) => {
+    const view = new View();
+    const c = { ...cx(), focus_handle: () => ({ focus() {} }) };
+    view.init({ owner: "c1", key: "k", ...props }, c);
+    const on = (name, e) => all(view.render(c).__node).find((n) => n.on.on_mouse_down && n.on.on_mouse_move).on[name](e, c);
+    const drag = () => {
+      on("on_mouse_down", { local_position: { x: 0, y: 0 }, click_count: 1 });
+      on("on_mouse_move", { local_position: { x: 500, y: 500 } });
+      on("on_mouse_up", {});
+    };
+    return { drag, marked: () => view.select.selected(["alpha", "beta"]) };
+  });
+}
+
+test("pins ui: a press the card has taken marks nothing in the code or output under it", () => {
+  const { card, down, downOutside } = marking({ spanning: false });
+  const under = linesUnder(card);
+  const dragBoth = () => under.map((u) => (u.drag(), u.marked()));
+  const BOTH = ["alpha\nbeta", "alpha\nbeta"];
+  downOutside(at(400, 300));
+  assert.deepEqual(dragBoth(), BOTH, "off the card they mark as ever");
+  down(at(975, 347));
+  assert.deepEqual(dragBoth(), [null, null], "what was marked there is gone too: the press was elsewhere");
+  downOutside(at(400, 300));
+  assert.deepEqual(dragBoth(), BOTH, "the next press off the card marks again");
+  down(at(975, 347));
+  card.close(cx());
+  assert.deepEqual(dragBoth(), BOTH, "a closed card takes no press");
 });

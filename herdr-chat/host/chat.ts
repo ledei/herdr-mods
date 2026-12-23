@@ -2384,6 +2384,12 @@ export class Chat {
       }
       case "pin_poster":
         return this.pinPoster(a, from);
+      case "pin_check": {
+        Chat.personOnly(from, "Checking a box");
+        if (!Number.isInteger(a.line) || !Number.isInteger(a.rev) || typeof a.done !== "boolean") throw new Error("pin_check needs `line`, `rev` and `done`");
+        const line = this.requirePins().check(a.line as number, a.rev as number, a.done);
+        return { ...this.pinsChanged(), line };
+      }
       case "pin_undo":
         Chat.personOnly(from, "Undo");
         this.requirePins().undo();

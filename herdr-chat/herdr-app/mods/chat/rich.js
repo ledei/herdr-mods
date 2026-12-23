@@ -15,9 +15,14 @@ const RENDER_MAX = 600; // lines ever built for one block (the rest: copy it)
 export const LINE_H = 19;
 export const OUT_LINE_H = LINE_H - 1; // a tool's output (outputTail, codeview.js OutputView)
 
+// The kit's selection spans every selectable view on screen, so while the Pinned card has the marking
+// (pins.js marking) the chat's text can't be marked. Each render that draws chat text says first (main.js, codeview.js).
+let chatText = true;
+export const holdChatText = (held) => { chatText = !held; };
+
 // `onLink(url, cx)`: a click on a link in it (the chat's openLink: a web page, or a local file in the editor).
-export function prose(id, text, onLink) {
-  const view = TextView.markdown(id, text).selectable(true);
+export function prose(id, text, onLink, selectable = chatText) {
+  const view = TextView.markdown(id, text).selectable(selectable);
   return onLink ? view.on_link_click((url, cx) => onLink(url, cx)) : view;
 }
 

@@ -23,8 +23,10 @@ export function bindSelectKeys(cx) {
 
 export class LineSelect {
   // `changed(cx)`: the owning view redraws (and marks the chat's debug dump).
-  constructor(cx, changed) {
+  // `taken()`: this press is on something lying over the lines (pins.js), so it counts as one elsewhere.
+  constructor(cx, changed, taken) {
     this.changed = changed;
+    this.taken = taken;
     this.focus = cx.focus_handle();
     this.sel = null; // {a, b}: where the press was and where the pointer is, as {r: line, c: column}
     this.dragging = false;
@@ -98,6 +100,7 @@ export class LineSelect {
     // The lines' content, at least as wide as the box: a press anywhere on it selects.
     const content = v_flex().relative().flex_none().items_start().min_w("100%").px(padX).py(padY).cursor_text()
       .on_mouse_down("left", (e, cx) => {
+        if (this.taken?.()) return this.clear(cx);
         const p = at(e);
         if (!p) return;
         this.focus.focus();

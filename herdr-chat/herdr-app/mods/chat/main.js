@@ -34,6 +34,8 @@ import { modPanes, readDoc } from "./place.js";
 import { getDoc, hideHost, locate } from "./hostpane.js";
 import { SHORTCUTS, actionName, chordOf, errors as keyErrors, keyHint, loadShortcuts, shortcuts, withKey } from "./shortcuts.js";
 import { keepKeys } from "./keymap.js";
+import { firstKeystroke } from "./chord.js";
+import { PLATFORM } from "./platform.js";
 import { Connection, NotTaken, chatFlush, chatlog, readConfig, readRegistry, registeredHost, registryPath, runsHost } from "./connection.js";
 import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
@@ -45,6 +47,7 @@ import { openFile } from "./files.js";
 import { linkTarget, openWebUrl } from "./links.js";
 import { Composer } from "./composer.js";
 import { PinCard } from "./pins.js";
+import { holdChatText } from "./rich.js";
 import { Picker, attachmentMentionItems, hcMentionItems, menuView, slashItems, wheel as wheelMenu } from "./menus.js";
 import { DialogCard } from "./dialogs.js";
 import { Debug } from "./debug.js";
@@ -936,6 +939,15 @@ export default class HerdrChat extends View {
     this.log(`fallback: the host's pane ${pane.pane} resized to 0 px`);
   }
 
+  // Whether the app's text marking runs across every view on screen (pins.js): Herdr 0.1.16's does, 0.1.21's
+  // keeps the Pinned card's and the chat's apart. An untried or unnamed app counts as newer.
+  spanningMarking() {
+    let version = null;
+    try { version = updates()?.app?.version ?? null; } catch {}
+    const [major, minor, patch] = String(version).split(".").map(Number);
+    return major === 0 && (minor < 1 || (minor === 1 && patch <= 16));
+  }
+
   // The fallback's notice: once per Herdr version (shared, so not once per
   // chat), naming the likely cause: the hidden flag is a Herdr internal.
   noticeFallback(reason) {
@@ -1034,6 +1046,11 @@ export default class HerdrChat extends View {
   }
 
   // ---- records ------------------------------------------------------------------
+
+  // The Pinned card took or gave back the marking (pins.js marking): the cached text views draw again.
+  redrawText(cx) {
+    for (const v of this.codeViews.values()) if (v.props.markdown != null) cx.notify(v.entity);
+  }
 
   // Finished code blocks become retained views (codeview.js): made here, in
   // the record handler (never in render), updated when their props change.
@@ -1832,7 +1849,8 @@ export default class HerdrChat extends View {
 
   // The chat-scoped shortcuts (shortcuts.js, KEYS.md). The same actions for
   // every agent; one it can't do says so.
-  shortcut(a, cx) {
+  // `command`: run by a Herdr command (nextCommand), not by one of the chat's own keys.
+  shortcut(a, cx, { command = false } = {}) {
     this.lastShortcut = { action: a, at: Date.now() };
     this.log(`shortcut ${a}`);
     const caps = this.caps();
@@ -1847,9 +1865,19 @@ export default class HerdrChat extends View {
       case "cycleEffort": return this.cycleEffort(cx);
       case "mode": return toggle("permission", () => this.openModePicker(cx));
       case "cycleMode": return this.cycleMode(cx);
-      case "stop":
+      case "stop": {
+        // Off macOS Ctrl+C also copies. With the pointer on Pinned the chat's marking is hidden (pins.js),
+        // so there is nothing to copy and the key lands here: it must not stop the agent.
+        const copy = !command && !PLATFORM.mac && this.pinCard.holds
+          && shortcuts().stop?.some((k) => firstKeystroke(k, false) === "ctrl-c");
+        if (copy) {
+          // The composer's button is Stop only while nothing is typed (composer.js).
+          const button = this.store.working() && !(this.composer.value.trim() || this.composer.chips.length || this.composer.attachments.length);
+          return this.flash(`Move the pointer off Pinned to copy.${button ? " The Stop button still stops the agent." : ""}`, cx);
+        }
         if (!this.store.working()) return this.flash("Nothing to stop", cx);
         return this.abort(cx);
+      }
       case "tui":
         if (caps?.tui === false) return this.flash(`${this.providerName()} has no terminal UI to continue in`, cx);
         return this.startHandoff("session", "tui", cx);
@@ -3223,7 +3251,7 @@ export default class HerdrChat extends View {
     else if (c === "clear") this.composer.clear();
     else if (c.startsWith("wheel:")) this.wheel(Number(c.slice(6)), cx);
     else if (c === "outside") this.outside(cx);
-    else if (c.startsWith("shortcut:")) this.shortcut(c.slice(9), cx);
+    else if (c.startsWith("shortcut:")) this.shortcut(c.slice(9), cx, { command: true });
     else if (c.startsWith("type:")) { this.composer.set(this.composer.value + c.slice(5)); this.updateMenu(cx); } // E2E: when the window drops keys
   }
 
@@ -4003,6 +4031,7 @@ export default class HerdrChat extends View {
   render(cx) {
     if (this.viewer) return this.viewer.render(cx);
     if (this.termbar) return this.termbar.render(cx);
+    holdChatText(this.pinCard.holds); // rich.js: before any of the chat's text is drawn
     this.revive(cx);
     // The host's hidden pane took the focus (agent.focus, the agents list, cmd-]): a
     // focus change re-renders, so give it back now, not on the next tick.
@@ -4118,6 +4147,11 @@ export default class HerdrChat extends View {
       .children(swarmBar ? [div().flex_none().pt(8).child(this.column(div().child(swarmBar)))] : []);
     for (const a of Object.keys(SHORTCUTS)) root = root.on_action(actionName(a), (_e, cx) => this.shortcut(a, cx));
     root = root.on_action("herdrchat_pins_escape", (_e, cx) => this.pinCard.close(cx));
+    // The button came up (pins.js release). Newer apps report it anywhere in the window; older ones over the
+    // chat, so after a release outside it the next one does.
+    const release = (e, cx) => this.pinCard.release(cx, e);
+    root = root.on_mouse_move((_e, cx) => this.pinCard.moved(cx));
+    root = root.on_window_mouse_up ? root.on_window_mouse_up("left", release) : root.on_mouse_up("left", release);
 
     if (empty) {
       // Startup notices (an extension's warning) don't end the empty state: they show under it.

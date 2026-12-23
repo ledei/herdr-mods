@@ -291,7 +291,7 @@ const STUB_EXPORTS = {
     export const openOverlay = () => null;
     export const panes = () => globalThis.__herdrHooks.panes();
     export const pickFolder = (...a) => globalThis.__herdrHooks.pickFolder(...a);
-    export const props = () => ({});
+    export const props = () => globalThis.__herdrHooks.props?.() ?? {};
     export const readTextFile = (p) => globalThis.__herdrHooks.readTextFile(p);
     export const run = (...a) => globalThis.__herdrHooks.run(...a);
     export const settings = () => ({});
@@ -305,7 +305,7 @@ const STUB_EXPORTS = {
       popover: "#1c1c1c", input: "#333", solid: "#48f", solid_foreground: "#fff",
       blocked: "#fa0", ansi1: "#f44", ansi2: "#4f4", ansi3: "#ff4", ansi4: "#48f",
     });
-    export const updates = () => ({});
+    export const updates = () => globalThis.__herdrHooks.updates?.() ?? {};
     export const window = () => ({ active: true });
     export const watchFolder = (...a) => globalThis.__herdrHooks.watchFolder(...a);
   `,
@@ -355,6 +355,8 @@ const { default: HerdrChat, detectMissingTools, normalizeProviderArg, retireOlde
 const { MENTION_ROWS, attachmentMentionItems, hcMentionItems, isMentionDeck, mentionBadge, menuView, slashItems, wheel } = await import("../../herdr-app/mods/chat/menus.js");
 const { Connection } = await import("../../herdr-app/mods/chat/connection.js");
 const { PinCard } = await import("../../herdr-app/mods/chat/pins.js");
+const { PLATFORM } = await import("../../herdr-app/mods/chat/platform.js");
+const { shortcuts } = await import("../../herdr-app/mods/chat/shortcuts.js");
 const { PANES_KEY, STAGE_KEY } = await import("../../herdr-app/mods/chat/stage.js");
 const { MAIN_DRAFT_PREFIX, SIDE_ALIVE_PREFIX, SIDE_INBOX_PREFIX, SIDE_SEED_PREFIX, buildClientBtwPrompt, buildSideChatSeed, clientBtwArgs, formatClientBtwCard } = await import("../../herdr-app/mods/chat/btw.js");
 const { callChipParts, callChipProgress, compactToolArgs, formatCallTime, formatThinkTime, item: cardItem, parseUserAnnotations, row: cardRow, splitGroupSummary, thinking, thoughtSteps, tool } = await import("../../herdr-app/mods/chat/cards.js");
@@ -3883,5 +3885,65 @@ test("an update restarts a host in its own terminal when it can: a resting sub-a
     assert.equal(ask(), false);
   } finally {
     mockTerminals = prev;
+  }
+});
+
+test("chat UI: off macOS, Ctrl+C with the pointer on Pinned copies or does nothing, and never stops the agent", async () => {
+  const cx = makeCx();
+  const was = PLATFORM.mac;
+  // A working agent, the pointer on the pin (or off it), and the stop key pressed; how often the agent was stopped.
+  const press = async ({ mac = false, keys = ["ctrl-c"], onPin = true, typed = "", how } = {}) => {
+    PLATFORM.mac = mac;
+    shortcuts().stop = keys;
+    const v = makeView("claude");
+    v.spanningMarking = () => true; // an app where the pin hides the chat's marking
+    v.store.state.phase = "working";
+    v.composer.set(typed);
+    if (onPin) {
+      v.pinCard.under = true;
+      v.pinCard.moved(cx);
+    }
+    v.shortcut("stop", cx, how);
+    await new Promise(setImmediate); // the abort is sent from a task of its own (main.js fire)
+    return { stopped: v.reqs.filter((r) => r.op === "abort").length, said: v.flashText?.text ?? null };
+  };
+  try {
+    assert.deepEqual(await press(), { stopped: 0, said: "Move the pointer off Pinned to copy. The Stop button still stops the agent." });
+    // With text in the composer its button sends: there is no Stop button to point at.
+    assert.deepEqual(await press({ typed: "and then" }), { stopped: 0, said: "Move the pointer off Pinned to copy." });
+    assert.equal((await press({ onPin: false })).stopped, 1, "off the pin it stops");
+    assert.equal((await press({ mac: true })).stopped, 1, "macOS copies with Cmd+C: Ctrl+C stops");
+    assert.equal((await press({ keys: ["ctrl-shift-x"] })).stopped, 1, "another stop key stops");
+    assert.equal((await press({ how: { command: true } })).stopped, 1, "a Herdr key that runs the chat's stop stops");
+  } finally {
+    PLATFORM.mac = was;
+    delete shortcuts().stop;
+  }
+});
+
+test("chat UI: the chat's marking spans the whole screen up to Herdr 0.1.16; a newer or unnamed app keeps sides apart", () => {
+  const v = makeView("claude");
+  const on = (version) => {
+    globalThis.__herdrHooks.updates = () => ({ app: { version } });
+    return v.spanningMarking();
+  };
+  try {
+    assert.deepEqual(["0.1.12", "0.1.16", "0.1.17", "0.1.21", "0.2.0", "1.0.0", null, "dev"].map(on), [true, true, false, false, false, false, false, false]);
+  } finally {
+    delete globalThis.__herdrHooks.updates;
+  }
+});
+
+test("the enlarged picture and the terminal bar, which have no chat of their own, still draw", () => {
+  const cx = { ...makeCx(), focus_handle: () => ({ focus() {}, is_focused: () => false }), spawn: () => ({ cancel() {} }) };
+  for (const props of [{ viewer: { path: "a.png", w: 10, h: 10, want: [10, 10] } }, { termbar: { terminal: "t1", mode: "setup", provider: "pi" } }]) {
+    globalThis.__herdrHooks.props = () => props;
+    try {
+      const v = new HerdrChat();
+      v.init({}, cx);
+      assert.doesNotThrow(() => v.render(cx), Object.keys(props)[0]);
+    } finally {
+      delete globalThis.__herdrHooks.props;
+    }
   }
 });
