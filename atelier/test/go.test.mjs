@@ -1056,7 +1056,7 @@ test("Back and New together in the real shell", { skip: noChrome, timeout: 24000
     console.log(`# random orders in the real shell: SEED=${seed}`);
     const now = async () => ({ page: await page(), ...(await cam()) }), same = (a, z, what) => { assert.equal(a.page, z.page, `${what}. SEED=${seed}: ${log.join(", ")}`); near(a, z, `${what}. SEED=${seed}: ${log.join(", ")}`, 2); };
     const until2 = async (done) => { for (let i = 0; i < 300 && !done(); i++) { await tick(100); await new Promise((q) => setTimeout(q, 10)); } assert.ok(done(), `it never ended. SEED=${seed}: ${log.join(", ")}`); };
-    await pair("l"); await v.ev(`document.querySelector(".npill.back .cl").click()`); await gone("only New, as it may be there too"); await tick(1100);
+    await alone(); await pair("l"); await v.ev(`document.querySelector(".npill.back .cl").click()`); await gone("only New, as it may be there too"); await tick(1100);
     let mine = await now(), backs = 0, moved = 0, kept = null, left = false; // kept: where Back goes; left: you moved on since
     const agent = async (w) => { const was = (await back()) && !left ? kept : mine; await until2(() => w.out); if (w.out.moved) { moved++; kept = was; left = false; } };
     const hand = async () => { mine = await now(); left = true; };
