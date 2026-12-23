@@ -6,8 +6,8 @@ import { evalChanges, proofLevel, readProofPlan } from './evidence.mjs';
 import { FENCE, beforeApproval, parseSteps, section, stepName } from './gate.mjs';
 import { readRecipe, recipeFailures } from './recipes.mjs';
 
-/** Written as `plan.rules` when a gated quest is created. A quest without it is older than these rules and finishes by the old ones. */
-export const RULES = 1;
+/** Written as `plan.rules` when a gated quest is created. A quest without it is older than these rules and finishes by the old ones. From 2 on the team answers a changed plan (plan-versions.mjs). */
+export const RULES = 2;
 export const newRules = (plan) => Boolean(plan?.rules);
 
 const NEEDS_LINE = 'write how the whole quest is proven, with at least one command:\n## Done when\n- `<command>` <what it has to show>';
