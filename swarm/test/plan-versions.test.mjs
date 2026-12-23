@@ -581,7 +581,7 @@ test('send: a member that is left out, back, and left out again counts from the 
   assert.equal(await s.asked(), true, 'the round was going on when late joined');
 });
 
-test('send: one that was left out when the round opened, is back and has finished counts from its own sign-off', async () => {
+test('send: one that was left out when the round opened, is back and had finished before it was seated keeps that', async () => {
   const s = withDraft(await setup().start(['map', 'risk', 'ux']));
   await s.report('map', 'risk', 'ux');
   await s.call('swarm_council', { without: ['ux'] });
@@ -595,6 +595,36 @@ test('send: one that was left out when the round opened, is back and has finishe
   await s.report('late');
   await s.fine(['map', 1], ['risk', 1], ['ux', 1], ['late', 1]);
   assert.doesNotMatch(await s.failures(), /have not discussed|has not taken part/);
+});
+
+test('send: one that was left out when the round opened and comes back without a word has not finished', async () => {
+  const s = withDraft(await setup().start(['map', 'risk', 'ux']));
+  await s.report('map', 'risk', 'ux');
+  await s.call('swarm_council', { without: ['ux'] });
+  await s.discuss(['map', 'risk'], ['map', 'risk']);
+  s.live.get(s.member('ux').terminal).labels['herdr-chat.chat'] = 'c-ux';
+  assert.equal((await s.call('swarm_switch', { name: 'ux', provider: 'agy' })).switched.length, 1);
+  await s.call('swarm_council');
+  await s.send(`${PLAN}\nMore.\n`);
+  await s.add('late');
+  await s.report('late');
+  await s.call('swarm_council', { without: ['ux'], reason: 'silent' });
+  await s.fine(['map', 1], ['risk', 1], ['late', 1]);
+  assert.match(await s.failures(), /have not discussed|@late has not taken up/);
+});
+
+test('send: a member that finishes after it was left out has finished', async () => {
+  const s = withDraft(await setup().start(['map', 'risk']));
+  await s.report('map', 'risk');
+  await s.call('swarm_council');
+  await s.discuss(['map'], ['map', 'risk']);
+  await s.call('swarm_council', { without: ['risk'] });
+  await s.discuss(['risk'], ['map', 'risk']);
+  await s.send(`${PLAN}\nMore.\n`);
+  await s.add('late');
+  await s.report('late');
+  await s.fine(['map', 1], ['risk', 1], ['late', 1]);
+  assert.doesNotMatch(await s.failures(), /have not discussed/);
 });
 
 test('send: a brief on the board to those who finished makes nobody new of them', async () => {
