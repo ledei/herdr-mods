@@ -265,11 +265,11 @@ def watch_drag(what, wrote, rest, by):
     new = [x for x in seen()[n:] if "ran" not in x]
     if not new:
         stop("the drag did not show in layout()")
-    values, gaps = [px(x[wrote]) for x in new], [b["t"] - a["t"] for a, b in zip(new, new[1:])]
-    print(f"   {what}: the drag writes px on '{wrote}'; '{rest}' has {json.dumps(new[-1][rest])}")
+    values, gaps = [px(x.get(wrote)) for x in new], [b["t"] - a["t"] for a, b in zip(new, new[1:])]
+    print(f"   {what}: the drag writes px on '{wrote}'; '{rest}' has {json.dumps(new[-1].get(rest))}")
     print("   while the mouse moves (ms after the first: px):", ", ".join(f"{x['t'] - new[0]['t']}: {v}" for x, v in zip(new, values)))
     print("   between two values:", f"{min(gaps)} to {max(gaps)} ms" if gaps else "only one value")
-    check(f"{what}: only '{wrote}' gets px", None not in values and all(px(x[rest]) is None for x in new))
+    check(f"{what}: only '{wrote}' gets px", None not in values and all(px(x.get(rest)) is None for x in new))
     check(f"{what}: the values go one way", None not in values and values == sorted(values, reverse=values[0] > values[-1]))
     # panel-header holds a request back for 1 s after a change: a slower drag looks finished to it
     check(f"{what}: never more than 1 s between two values", not gaps or max(gaps) < 1000)
