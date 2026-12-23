@@ -27,10 +27,10 @@ export const restoreClock = () => { Date.now = realNow; };
 const settle = async () => { for (let i = 0; i < 80; i++) await null; };
 
 export class World {
-  constructor({ layouts = { a: tree() }, shown = "a", copies = 1, late = 60, width = 1600, zoom = 1, owners = emptyOwners() } = {}) {
+  constructor({ layouts = { a: tree() }, shown = "a", copies = 1, late = 60, paint = 0, width = 1600, zoom = 1, owners = emptyOwners() } = {}) {
     Date.now = () => clock;
     clock = Math.max(clock, 1.7e12) + 1e6;
-    Object.assign(this, { layouts, shown, copies, late, width, queue: [], headers: [], fail: null, hold: null, pinned: null, saved: [] });
+    Object.assign(this, { layouts, shown, copies, late, paint, paints: [], screen: null, width, queue: [], headers: [], fail: null, hold: null, pinned: null, saved: [] });
     const live = (address, chat) => ({ address, state: "live", labels: chat ? { "herdr-chat.chat": chat } : {}, program: { agent: true } });
     Object.assign(host, {
       home: "/h", hc: [], runs: [], options: {}, zoom, shared: { layout: shown }, stored: { owners: JSON.stringify(owners) },
@@ -54,6 +54,7 @@ export class World {
   px(id) { return find(this.tree, id).size?.px ?? null; }
   /** What the person sees: the panel's width. */
   get drawn() {
+    if (this.screen !== null) return this.screen;
     const panel = find(this.tree, "panel"), px = panel.size?.px, room = this.width / host.zoom - 224;
     return Math.max(280, px ?? room - this.px("main"));
   }
@@ -66,9 +67,15 @@ export class World {
     this.headers = Array.from({ length: this.copies }, () => { const h = new PanelHeader(); h.init({}, cx); return h; });
     this.measure();
   }
-  measure() { globalThis.window = { viewport_size: () => ({ width: this.width, height: 800 }) }; for (const h of this.headers) { h.width = this.drawn * host.zoom; h.height = 36; } }
+  /** What the headers are told of their own width: what is drawn, `paint` ms late. */
+  measure() {
+    globalThis.window = { viewport_size: () => ({ width: this.width, height: 800 }) };
+    this.paints.push([clock, this.drawn * host.zoom]);
+    while (this.paints[1]?.[0] <= clock - this.paint) this.paints.shift();
+    for (const h of this.headers) { h.width = this.paints[0][1]; h.height = 36; }
+  }
   /** Another layout: Herdr starts its mods fresh. */
-  show(name) { this.shown = name; host.shared = { ...host.shared, layout: name }; host.layout = this.tree; this.start(); }
+  show(name) { this.shown = name; this.screen = null; this.paints = []; host.shared = { ...host.shared, layout: name }; host.layout = this.tree; this.start(); }
 
   land(upTo = clock) {
     while (this.queue[0]?.at <= upTo) {
@@ -91,7 +98,9 @@ export class World {
   async go(ms = 500) { for (let t = 0; t < ms;) { const d = Math.min(t < 1000 ? 50 : 200, ms - t); await this.tick(d); t += d; } }
 
   // ---- the person ----
-  drag(px, id = this.px("main") === null ? "panel" : "main") { find(this.tree, id).size = { px }; }
+  /** The first moment of a drag: the edge moves on the screen, and layout() does not say so yet. */
+  hand(px) { this.screen = px; }
+  drag(px, id = this.px("main") === null ? "panel" : "main") { this.screen = null; find(this.tree, id).size = { px }; }
   /** The installed tab bar: the panel and its widths in one batch, from the shared record. */
   pick(child) { for (const [name, args] of withSizes(this.tree, child ? [select(child), SHOW] : [HIDE], this.record()).cmds) host.onRun(name, args); }
   type() { host.shared["panel.typing"] = clock; }

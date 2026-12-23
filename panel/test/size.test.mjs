@@ -168,6 +168,61 @@ test("a slow drag is one drag: its values can be 1.1 and 2.5 seconds apart, and 
   }
 });
 
+test("the start of a drag: the edge moves on the screen before layout() says so, and nothing moves under the hand", async () => {
+  for (const chat of [null, 420]) for (const what of [900, "back"]) {
+    const w = new World({ layouts: { a: chat ? atelier(chat) : tree() } }), own = w.drawn, id = chat ? "main" : "panel", sign = chat ? -1 : 1;
+    await w.size(700); await w.go(5000);
+    const was = w.px(id), runs = host.runs.length;
+    w.hand(690); await w.go(100);
+    const ref = w.file_({ width: what, terminal: "t5", asked: true });
+    for (const px of [680, 670, 660, 650]) { await w.go(200); w.hand(px); }
+    assert.equal(host.runs.length, runs, `${what}: nothing is sent`); assert.equal(w.answer(ref), null, "it waits");
+    w.drag(was - sign * 50, id); // layout() says 650 now
+    await w.go(8000);
+    if (what === 900) assert.match(w.answer(ref).reason, /after you asked/); else assert.equal(w.answer(ref).ok, true);
+    assert.equal(w.drawn, 650, "the width they let go at"); assert.notEqual(own, 650);
+  }
+});
+
+test("the screen and layout() differ for other reasons too: a request waits 3 seconds at most", async () => {
+  const cases = {
+    "a narrower window": (w) => { w.width = 1300; }, "a wider one": (w) => { w.width = 2000; }, zoom: () => { host.zoom = 1.2; },
+    "a limit draws it wider than layout() says": (w) => { w.drag(64); }, "the window squeezes it": (w) => { w.hand(431); },
+    "a panel opens": (w) => { find(w.tree, "panel").hidden = false; }, "another panel": (w) => { w.pick(w.px("main") === null ? "atelier" : "prs"); }, "another layout": (w) => { w.show("b"); },
+  };
+  const find = (n, id) => (n?.id === id ? n : (n?.children ?? []).map((c) => find(c, id)).find(Boolean));
+  for (const chat of [null, 420]) for (const [what, change] of Object.entries(cases)) for (const width of [500, "back"]) {
+    const a = chat ? atelier(chat) : tree({ panel: 520 });
+    if (what === "a panel opens") find(a, "panel").hidden = true;
+    const w = new World({ layouts: { a, b: tree({ panel: 368 }) }, width: 1700, paint: 300 });
+    await w.go(1000);
+    change(w); await w.go(100);
+    const r = await w.size(width, { asked: true });
+    assert.equal(r?.ok, true, `${what}, chat ${chat}, ${width}: ${r?.reason}`);
+    assert.ok(r.took <= 4500, `${what}, chat ${chat}, ${width}: ${r.took} ms`);
+  }
+});
+
+test("an agent's own change is drawn late, and that is no drag: its next request and its back come right after", async () => {
+  for (const chat of [null, 420]) {
+    const w = new World({ layouts: { a: chat ? atelier(chat) : tree() }, paint: 900 }), own = w.drawn;
+    await w.go(2000);
+    for (const width of [700, 390, 640, "back"]) {
+      const r = await w.size(width);
+      assert.equal(r.ok, true); assert.ok(r.took < 1800, `${width}: ${r.took} ms`); assert.equal(w.drawn, width === "back" ? own : width);
+    }
+  }
+});
+
+test("an edge that keeps moving on the screen: a width is refused after 10 seconds, back is not", async () => {
+  const w = new World();
+  await w.size(700); await w.go(5000);
+  const set = w.file_({ width: 900, terminal: "t5" }), back = w.file_({ width: "back", terminal: "t6" });
+  for (let i = 0; i < 60; i++) { w.hand(600 + i); await w.go(200); if (i === 5) assert.equal(w.answer(back), null, "it waits a moment"); }
+  assert.equal(w.answer(back).ok, true); assert.equal(w.px("panel"), 500);
+  assert.equal(w.answer(set).ok, false); assert.match(w.answer(set).reason, /edge is moving on the person's screen.*left alone/);
+});
+
 test("back waits 10 seconds at most for a drag that goes on", async () => {
   const w = new World();
   await w.size(700); await w.go(5000);
@@ -180,7 +235,7 @@ test("back waits 10 seconds at most for a drag that goes on", async () => {
 test("every check is made again right before the width changes", async () => {
   const changes = {
     typing: (w) => w.type(), chat: () => { host.spaces = [{ id: "s1", active: true, tabs: [{ id: "tab1", active: false }, { id: "tab2", active: true }] }]; },
-    hidden: (w) => { w.tree.children[1].children[0].children[1].hidden = true; }, quest: (w) => w.headers[0].setOwners(setAllow(emptyOwners(), "gate", false)), drag: (w) => w.drag(620),
+    hidden: (w) => { w.tree.children[1].children[0].children[1].hidden = true; }, quest: (w) => w.headers[0].setOwners(setAllow(emptyOwners(), "gate", false)), drag: (w) => w.drag(620), hand: (w) => w.hand(620),
   };
   for (const [what, change] of Object.entries(changes)) {
     const w = new World();
@@ -462,6 +517,12 @@ async function anyOrder(seed) {
   const act = {
     ask: () => { const width = 281 + 2 * Math.floor(r() * 350), t = pickOne(agents); w.file_({ width, terminal: t, asked: r() < 0.5 }); last = null; askedAt = w.now; return `${t} ${width}`; },
     drag: () => { const px = 2 * (150 + Math.floor(r() * 250)); w.drag(px); last = w.now - askedAt < 700 || w.queue.length ? null : [w.shown, w.px("main") === null ? "panel" : "main", px]; return px; },
+    hand: async () => { // a drag from its first moment: the screen moves, layout() says it 400 ms later
+      const free = w.now - askedAt >= 700 && !w.queue.length, sent = host.runs.length;
+      for (let i = 0; i < 4; i++) { w.hand(w.drawn + 3); await w.tick(100); }
+      if (free) assert.equal(host.runs.length, sent, `seed ${seed}: a width was set under the hand\n${log.join("\n")}`);
+      return act.drag();
+    },
     panel: () => { const c = pickOne(["prs", "browser", "atelier", "atelier"]); w.pick(c); last = null; return c; },
     layout: () => { const l = pickOne(["a", "b", "c"]); w.queue = []; w.show(l); last = null; return l; },
     restart: () => { w.restart(); last = null; return ""; },
@@ -469,8 +530,8 @@ async function anyOrder(seed) {
     fail: () => { w.fail = r() < 0.5 ? (f) => f === FILE : null; return Boolean(w.fail); },
   };
   for (let i = 0; i < 25; i++) {
-    const what = pickOne(["ask", "ask", "ask", "drag", "drag", "panel", "layout", "restart", "back", "fail"]);
-    log.push(`${what} ${act[what]()}`);
+    const what = pickOne(["ask", "ask", "ask", "drag", "hand", "panel", "layout", "restart", "back", "fail"]);
+    log.push(`${what} ${await act[what]()}`);
     await w.go(pickOne([0, 50, 100, 300, 1200, 5000]));
   }
   const say = (why) => `seed ${seed}: ${why}\n${log.join("\n")}`;

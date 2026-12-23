@@ -12,7 +12,7 @@ import { emptyOwners, applyOp, openPlan, take, release, freshAsks, memberNames, 
 import { questLog, eventsCommand } from "./qlog.js";
 import { sizeCmds, withSizes, PANEL_PX } from "./sizes.js";
 import { panelRect } from "./place.js";
-import { emptyWidth, validWidth, mustKeep, pxOf, step, remember, isBarred, busy, claim, unclaim, putBack, plan, drawnWidth, LAND_MS } from "./width.js";
+import { emptyWidth, validWidth, mustKeep, pxOf, step, remember, isBarred, busy, claim, unclaim, putBack, plan, saidWidth, drawnWidth, LAND_MS } from "./width.js";
 import { devlog } from "./devlog.js";
 const log = devlog("panel-header");
 const LOADED = new Date().toISOString(); // module code runs once per source version: a new value means a reload
@@ -215,7 +215,8 @@ export default class PanelHeader extends View {
     const layoutName = shared("layout") ?? "", settled = layoutName === this.widthLayout, now = Date.now();
     this.widthLayout = layoutName; // the name and the tree may not change in the same moment
     if (this.widthKept === null) { if (now - this.widthTry > 1000) { this.widthTry = now; void this.loadWidth(); } return; }
-    if (!settled) return;
+    if (!settled) { this.drawn = null; return; }
+    this.edgeMoves(tree, s);
     const { w, put } = step(this.width_(), { layout: layoutName, px: pxOf(tree), sizes: shared("panel.sizes"), now, hold: this.typing() });
     this.setWidth(w);
     for (const [id, px] of put) run("layout.resize", { id, px });
@@ -239,6 +240,19 @@ export default class PanelHeader extends View {
 
   panelNow(tree, s) { return s.shown ? drawnWidth(tree, this.width, settings().zoom ?? 1) : null; }
 
+  // The window's width in points, NaN when it cannot be told.
+  windowWidth() { try { return globalThis.window.viewport_size().width / (settings().zoom ?? 1); } catch { return NaN; } }
+
+  // A drag shows on the screen up to half a second before layout() says so. So: the drawn width just changed, and it is not
+  // what the layout says. Other things do that too (the window, zoom, a limit), so it only makes a request wait, and it ends by itself.
+  edgeMoves(tree, s) {
+    const now = Date.now(), was = this.drawn ?? null, d = this.drawn = this.panelNow(tree, s);
+    const said = d === null ? null : saidWidth(tree, herdr.layoutOptions?.(), this.windowWidth());
+    if (said === null || !(Math.abs(d - said) > 1)) this.movedAt = 0;
+    else if (was !== null && d !== was) this.movedAt = now;
+    return now - (this.movedAt ?? 0) < DRAG_MS;
+  }
+
   // One request: {no: reason}, {wait: reason}, or what to set (width.js plan). Asked again right before the width changes.
   judgeSize(req, tree, s) {
     const w = this.width_(), layoutName = shared("layout") ?? "", now = Date.now(), back = req.width === "back";
@@ -258,11 +272,10 @@ export default class PanelHeader extends View {
     if (!back && w.dragAt > (req.at ?? 0) + SEEN_MS) return { no: "The person dragged the side panel's edge after you asked, so their width stays." };
     if (this.typing()) return { wait: "The person is typing in a chat" };
     if (now - w.dragAt < DRAG_MS) return { wait: "The person is dragging the side panel's edge" };
+    if (this.edgeMoves(tree, s) && !(back && now > req.until - HOLD_MS + DRAG_MS)) return { wait: "The side panel's edge is moving on the person's screen" }; // back is never refused for this
     if (back) return { back: true };
     if (busy(w, layoutName, now, req.ref) || now - this.sizeSent.at < 300) return { wait: "Another change of the width is on its way" };
-    let vp = null;
-    try { vp = globalThis.window.viewport_size(); } catch {}
-    return plan(tree, herdr.layoutOptions?.(), vp?.width / (settings().zoom ?? 1), req.width) ?? { wait: "The side panel is in the middle of a switch" };
+    return plan(tree, herdr.layoutOptions?.(), this.windowWidth(), req.width) ?? { wait: "The side panel is in the middle of a switch" };
   }
 
   whoIs(terminal) { const chat = terminals().find((t) => t.address === terminal)?.labels?.["herdr-chat.chat"]; return { terminal, ...(chat ? { chat } : {}) }; }

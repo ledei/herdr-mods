@@ -188,6 +188,12 @@ function withOptions(tree, options) {
   return t;
 }
 
+/** The panel's width as the layout has it, in points, or null when that cannot be told. The screen can differ from it. */
+export function saidWidth(tree, options, width) {
+  const t = withOptions(tree, options), px = pxOf(t), all = px.panel === null ? room(t, width) : null;
+  return px.panel !== null ? Math.round(px.panel) : all === null || px.chat === null ? null : Math.round(all - px.chat);
+}
+
 /** What `ask` (a number of points, "phone" or "half") means now: {side, v: its px now, px: the new one, want: the panel's
  *  width, note?}, {no: why not}, or null while the layout is in the middle of a switch. width: the window's, in points. */
 export function plan(tree, options, width, ask) {
