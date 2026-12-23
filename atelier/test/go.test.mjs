@@ -1215,7 +1215,7 @@ test("Back and New together in the real shell", { skip: noChrome, timeout: 24000
 
   await each("neither is in a picture or a recording", async () => {
     await wide(1100); // the board stays whole on the screen
-    await pair("r");
+    await alone(); await pair("r"); // without the board on the left from the step before: with one on each side New keeps its side
     await v.ev("__shots.length = 0");
     const ref = () => crypto.randomUUID();
     for (const op of ["shot", "frames"]) assert.equal((await s.post("/__agent/cmd", { canvas: s.id, op, args: { board: M, ms: 1000, ref: ref() } })).error, undefined);

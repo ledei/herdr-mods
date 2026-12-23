@@ -89,8 +89,8 @@ export function createMoves({ clock, camera, page, showPage, selection, reselect
   // ---------- the view the person had ----------
   let home = null, fold = null; // home: {place, selection, movers: Map(id → name), blocked: Set(id), told: the names just blocked, left: they moved on, picked: they selected, open, going}
   const close = () => { home = null; fold?.(); changed(); };
-  /** Back opens by itself for a moment. */
   const named = (ids) => [...new Set(ids.map((id) => home.movers.get(id)).reverse())].reverse();
+  /** Back opens by itself for a moment. */
   function says() {
     home.open = true;
     fold?.();
