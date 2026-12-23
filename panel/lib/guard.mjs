@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { check, whoAmong, askFileName, validOwners } from "./owners.js";
+import { check, whoAmong, askFileName, validOwners, isPaused, USE_MS } from "./owners.js";
 
 export const mirrorPath = (appHome) => path.join(appHome, "data", "panel", "owners.json");
 const readJson = (file) => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; } };
@@ -35,13 +35,14 @@ export function gate(appHome, kind, { terminal, own = false, tabId } = {}) {
   } catch (e) { return { ok: false, reason: `The side panel's ownership check failed (${e?.message ?? e}); no drive of the person's tab.` }; }
 }
 
-/** One file per request in data/panel/ask/ (so two agents' asks never overwrite each other): written whole, then renamed. */
-export function writeAskFile(appHome, req) {
+/** One file per request in data/panel/ask/ (so two agents' asks never overwrite each other): written whole, then renamed.
+ *  filed: the time in the file name. A report filed again keeps its `at` and needs a new one, or the header takes it for old. */
+export function writeAskFile(appHome, req, filed = req.at ?? Date.now()) {
   const dir = path.join(appHome, "data", "panel", "ask");
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   try { fs.chmodSync(dir, 0o700); } catch {}
   const rand = crypto.randomBytes(4).toString("hex");
-  const target = path.join(dir, askFileName(req.at ?? Date.now(), rand));
+  const target = path.join(dir, askFileName(filed, rand));
   const tmp = path.join(dir, `.${rand}.${process.pid}.tmp`);
   fs.writeFileSync(tmp, JSON.stringify(req, null, 2) + "\n", { mode: 0o600, flag: "wx" });
   fs.renameSync(tmp, target);
@@ -72,5 +73,23 @@ export function drive(appHome, kind, { terminal } = {}, now = Date.now()) {
       filed.set(key, now);
     }
   } catch { /* the drive is allowed; recording it is best effort */ }
+  return g;
+}
+
+/** The pause check (owners.js, "the pause"), for every door: MCP, `call` and the command line, in a quest or not. Call it
+ *  before each action on a key; {ok: false, reason} means do nothing and give the agent the reason. It also files what the
+ *  header needs: this agent uses that device or canvas (at most once a minute), or was refused (once per pause). No readable
+ *  map: nothing is known to be paused. */
+export function pauseGate(appHome, key, { terminal } = {}, now = Date.now()) {
+  const o = readOwners(appHome), g = isPaused(o, key);
+  const p = g.ok ? null : o.paused[key];
+  const known = p ? p.held.some((h) => h.by === terminal && h.refused) : /^browser/.test(key) || now - (o?.uses?.[key]?.[terminal]?.at ?? -Infinity) < USE_MS / 5;
+  const once = `${terminal}|${key}|${p?.at ?? "used"}`;
+  if (terminal && !known && !(now - (filed.get(once) ?? -Infinity) < REFILE_MS)) {
+    try {
+      writeAskFile(appHome, { op: p ? "refused" : "used", key, at: now, terminal });
+      filed.set(once, now);
+    } catch { /* reporting it is best effort; the answer stands */ }
+  }
   return g;
 }

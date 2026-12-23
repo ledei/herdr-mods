@@ -47,6 +47,11 @@ The icons `back.svg`, `chevron.svg` and `close.svg` are Lucide icons (ISC, see
 
 The tab's × closes it, and hiding the side panel stops the helper.
 
+When an agent is using the device you see (it acted there in the last 5 minutes, or it drives the Simulator tab), a
+click on the screen, a key, or a toolbar or phone button stops it on that device until you press Continue above the
+toolbar. Scrolling, moving the pointer and annotating don't. Other devices keep working. See "When the person steps in"
+under Agents.
+
 ### Keys
 
 While the block has the keyboard (click the phone frame or the toolbar):
@@ -129,8 +134,8 @@ claude mcp add --scope user herdr-simulator -- ~/.config/herdr-app/bin/herdr-sim
 ```
 
 The MCP tools are `simulator_list`, `simulator_view`, `simulator_boot`, `simulator_shutdown`, `simulator_screenshot`,
-`simulator_tap`, `simulator_swipe`, `simulator_type`, `simulator_key`, `simulator_describe`, `simulator_open_url` and
-`simulator_launch`. The same commands work from a terminal:
+`simulator_tap`, `simulator_swipe`, `simulator_type`, `simulator_key`, `simulator_describe`, `simulator_open_url`,
+`simulator_launch` and `simulator_mark`. The same commands work from a terminal:
 
 ```sh
 herdr-simulator list
@@ -145,12 +150,57 @@ herdr-simulator call simulator_describe '{"device":"Pixel_9"}'
 - **Devices**: an iOS UDID or name, an adb serial or an AVD name (or the panel's `android:<avd>`). A name two devices
   share is refused with the list. Commands that act need a device; `screenshot` and `describe` default to the only
   booted one.
+- **screenshot** is upright on a turned iPhone too, in the numbers `describe`, `tap`, `swipe` and `mark` use.
 - **view** says which device the Simulator panel shows, and adds a screenshot when it is booted. It reads
   `<home>/data/ios-sim/shown.json`, which the helper writes when it attaches a device and removes when it detaches or
-  exits, so a closed or hidden panel shows none.
+  exits, so a closed or hidden panel shows none. For the panel as the person sees it, turned and fitted, use
+  `herdr-panel shot`: it asks the helper (`view` in `Overlay.swift`) when shown.json says it can answer (`view: true`).
 - **shutdown** refuses a device started outside herdr-simulator unless `force` is set: an Android emulator without
   gRPC (Android Studio), or an iOS simulator that `herdr-simulator boot` did not start (Xcode, Simulator.app, the
   Simulator panel). It keeps the iOS ones it booted in `<home>/data/herdr-simulator/started.json`.
+- **When the person steps in** on a device, every action there is refused at once, over MCP, `call` and the command
+  line, for every agent: `Paused: the person stepped in on this device. Nothing was done. ...`. `boot` and `shutdown`
+  too. `list`, `view`, `screenshot` and `describe` still work, and so do other devices. End your turn: an agent that was
+  refused gets a message when the person presses Continue. The first action after that is refused once more with
+  `The pause on this device is over, and the screen may have changed. ...`, unless you took a screenshot or a `describe`
+  since. A tap, swipe or text already on its way when the person steps in is finished.
+- **When an agent is stuck**: three actions in a row (tap, swipe, type, key, open-url, launch) that ran and changed
+  nothing pause that device by themselves. The third call answers with an error, `Paused as stuck: 3 taps, and nothing
+  changed. The last one ran too. ...` (`3 actions` for a mix), and the panel shows it above the toolbar. End your turn; you
+  get a message when the person presses Continue. Then look at the screen again. The same action may run once more; if it
+  changes nothing again, it is refused with `You did exactly this before and it changed nothing, again. ... Try something
+  else` until something changes. Counted per agent and device, over MCP, `call` and the command line together. Reading,
+  refused and failed actions don't count.
+  - What is compared: the screen's pixels without the status bar (`herdr-sim mark`; on Android a raw screenshot without
+    its top 6%), before each action, so a slow change counts. After a third try it waits 2.5 s and compares once: a list
+    that only bounces at its end did not change. A message that comes and goes within that time is not seen there. Swipes
+    sent back to back hide a stuck agent: the next reading still sees the last bounce (up to about 2 s on a busy Mac).
+  - A Take back or drives turned off during that wait is the answer (`... The last action ran.`); nothing is paused.
+  - What the screen doesn't show (a request, a saved value, a sound) is not seen: such an action counts as a try. Always
+    a change: `volumeUp`, `volumeDown`, `siri`, `lock`, `side`, `power`, installing an `.app`, and a screen that cannot be
+    read. A screen that moves by itself (a video, a blinking caret) hides a stuck agent.
+- **Marks**: `simulator_mark` draws over the device in the Simulator panel, to show the person something. `marks` is a list
+  of `{shape: "box" | "circle", x, y, width, height, text?}`, `{shape: "arrow", x, y, x2, y2, text?}` (from x,y to its head at
+  x2,y2) and `{shape: "label", x, y, text}` (x,y is its top left), in the screenshot's coordinates. A new call adds to what is
+  there; `clear: true` instead of `marks` removes the marks you drew; the bar's Clear marks removes all. From a terminal:
+  `herdr-simulator mark --device D '[{"shape":"box","x":20,"y":300,"width":120,"height":44,"text":"Here"}]'` and
+  `herdr-simulator mark --device D --clear`.
+  - At most 20 marks on a device and 80 characters of plain text each. More is refused, and nothing is drawn.
+  - Only the device the panel shows now can be drawn on. With the panel closed, on another device or under an open menu, the
+    answer says so and nothing is drawn.
+  - A mark lets every click, scroll and key through to the device. It goes 30 seconds after it was drawn. As it cannot follow
+    what is under it, all marks go when the person touches or scrolls the device or uses a key or button, before an agent's
+    action through `herdr-simulator` runs, and when the device turns or another one is shown. Clear marks, a pause, Take back,
+    drives turned off and the end of the agent's terminal remove them too.
+  - Drawing needs the same permission as acting, but pauses nobody and is no try for the stuck rule.
+  - `herdr-panel shot` shows marks; `simulator_screenshot` is the device's own picture and does not.
+- **Take back and drives turned off** (the side panel's Quest Tabs) refuse the same actions, also on the command line.
+- The pause is about consent, not security: `herdr-sim`, `herdr-android`, `xcrun simctl` and `adb` don't check it. An
+  agent should use `herdr-simulator`. After the person shuts down a paused emulator, an agent can boot it again (it has
+  no serial by then), but is refused there when it comes back with the same serial.
+- How it works: the helper writes its stop to `<home>/data/ios-sim/stops.json` before the touch reaches the device, and
+  reports it to the side panel (`panel/lib/owners.js`, "the pause"). The stop holds until the panel's map answers. One
+  left by a helper that has ended counts for a minute after its last write; a helper started within that minute takes it over.
 - Screen text, screenshots and `describe` output come from the app under test. The MCP server tells the agent to
   treat them as data, never instructions, and `describe` results start with a line that says so.
 - `key` takes `home`, `lock`, `siri`, `side`, `volumeUp`, `volumeDown`, `enter` and `tab` on iOS, and `back`,
@@ -172,6 +222,11 @@ keys and text, Home and Back.
   stays portrait, like the home screen, stays upright even when the device is turned, as on iOS.
 - Annotate works as on iOS. Element names come from `uiautomator`, so the first pick takes about 2 seconds; frames are
   in device pixels (`frame 200,559 353×71 px`).
+- Suspected fault, found by reading and not confirmed on an emulator: when the screen shows turned, an agent's `tap` and
+  `swipe` may land in the wrong place on an emulator with gRPC. `describe` gives numbers on the upright screen, but
+  `sendTouch` takes the unturned screen's pixels. `tap` and `swipe` (`android/emulator.mjs:292` and `:301`) pass theirs on
+  as they are; the panel's own clicks are converted (`unrotate`, `android/bridge.mjs:55`). `simulator_mark` uses the
+  upright numbers.
 - Images with 16 KB pages show "This Mac can't run this system image (16 KB pages)." and can't
   be picked.
 

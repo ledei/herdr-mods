@@ -142,10 +142,10 @@ if [ "$name" = panel ]; then
     node=$(command -v node)
     mkdir -p "$home/bin"
     if [ -f "$src/bin/herdr-panel.mjs" ]; then
-      # The CLI imports ../lib (owners.js, guard.mjs): $home/lib beside $home/bin. The Simulator and Atelier MCP servers find
+      # The CLI imports ../lib (owners.js, guard.mjs, shot.mjs and what draws its picture): $home/lib beside $home/bin. The Simulator and Atelier MCP servers find
       # guard.mjs there too (../../lib from their own folders).
       mkdir -p "$home/lib"
-      for f in "$src/lib/owners.js" "$src/lib/guard.mjs"; do cp "$f" "$home/lib/"; done
+      for f in "$src/lib/owners.js" "$src/lib/guard.mjs" "$src/lib/shot.mjs" "$src/lib/shot-draw.jxa"; do cp "$f" "$home/lib/"; done
       cp "$src/bin/herdr-panel.mjs" "$home/bin/.herdr-panel.mjs.new"
       chmod 755 "$home/bin/.herdr-panel.mjs.new"
       mv -f "$home/bin/.herdr-panel.mjs.new" "$home/bin/herdr-panel.mjs"

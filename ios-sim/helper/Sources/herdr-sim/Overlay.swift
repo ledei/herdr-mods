@@ -8,15 +8,23 @@
 //   (edge = host size * a + o points; host = Herdr's window incl. titlebar, top-left origin; vw, vh: the mod's
 //   viewport, to tell Herdr's main window from its others) | lease {tag}
 //   | hide {tag} | key {code, down} (Android: key {name}) | text {text} | button {name, phase?} | rotate {dir: left|right}
-//   | annotate {on} | quit
+//   | annotate {on} | view {ref} | quit
+// herdr-simulator (an agent) or mod -> helper: marks {ref, key, by, quests, marks: [{shape: box|circle|arrow|label, x, y,
+//   width?, height?, x2?, y2?, text?}]} draws over the device (on-screen points; Android: device px), {clear: true, key?} removes
+//   all, with `from` only that agent's (null: of a caller in no terminal). Answer, to its asker alone: marked {ref, marks: how many} or {ref, error}
 // helper -> mod: ping (every 5 s) | devices {devices} (iOS; [] without Xcode) | attached {udid, width, height, scale}
 //   (portrait points, Android: device px and scale 1; a rotation event follows) | rotation {value} | streamEnded | pick {label, type, id,
 //   frame: [x, y, w, h], imagePath} | error {message}
+//   | marks {key, count, by: [terminal]}, when what is drawn changed, and after hello when something is
+//   | view {ref, png, place: {page, herdr}} or {ref, error}, to its asker alone: the panel's picture for `herdr-panel shot`,
+//   and where it is in points from the top left of Herdr's window (`herdr`: that window's size)
 // Each mod copy has its own tag. The panel follows the copy that sent edges last while that copy's
 // lease holds (an edges or lease line in the last 600 ms) and it has not said hide; stale seqs are dropped.
 // Exits when the Herdr pid dies, on quit, or after 10 s without a client.
 // While a device is attached, shown.json beside the port file (0600) says which: {platform: ios|android, device: udid,
-// serial? (Android), name, at: ms}, for agents (`herdr-simulator view`). Detach and exit remove it.
+// serial? (Android), name, at: ms, view: true (this helper has the view op)}, for agents (`herdr-simulator view`). Detach and exit remove it.
+// The person stepping in (a mouse button down on the device outside annotate, or a key, text, button or rotate line) stops
+// the agents that use the device: see StepIn.
 // Android (attach with `android`): `herdr-android bridge` (android/bridge.mjs, beside this binary in Herdr's bin) runs
 // as a child and does the gRPC; frames come through a shared file (see Droid). Rotate turns the emulated device; the
 // rotation event follows the display (what the app shows upright). Annotate picks come from uiautomator, frames in px.
@@ -75,10 +83,15 @@ private var shownPath: String?
 
 /// Writes `text` to `path` owner-only, all at once (a temp file renamed over it).
 private func writeAtomic(_ path: String, _ text: String) -> Bool {
-  let tmp = path + ".tmp", f = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+  let p = path as NSString, tmp = "\(p.deletingLastPathComponent)/.\(p.lastPathComponent).tmp", f = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
   guard f >= 0 else { return false }
   let ok = fchmod(f, 0o600) == 0 && write(f, text, text.utf8.count) == text.utf8.count
   return Darwin.close(f) == 0 && ok && rename(tmp, path) == 0
+}
+
+private func ms() -> Int { Int(Date().timeIntervalSince1970 * 1000) }
+private func readJSON(_ path: String) -> [String: Any]? {
+  FileManager.default.contents(atPath: path).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
 }
 
 private func sameToken(_ a: String, _ b: String) -> Bool {
@@ -157,6 +170,135 @@ private func listenTCP(portFile: String, token: String, _ o: Overlay) {
         client.out.async { Darwin.close(c) }
       }
     }
+  }
+}
+
+// MARK: the pause (panel/lib/owners.js, "the pause")
+
+/// Our own stops, from the person's click or key until panel-header's map answers. An agent acts from another process, so
+/// they are in stops.json beside the port file (0600), {pid, stops: {[key]: at}}, which herdr-simulator reads before each
+/// action. A stop holds, however long, until the map says its pause is over (cleared[key] >= at); while the map does not
+/// list the pause either, it is filed again every 2 s, with the refusals herdr-simulator left as refused-*.json
+/// {key, at, terminal}. The file outlives this helper: the next one takes over a stop written in the last minute, and
+/// herdr-simulator drops one older than that whose helper is gone. So a restart is no Continue, and none lasts for ever.
+@MainActor final class StepIn {
+  private let dir: String, panel: String  // <home>/data/ios-sim and <home>/data/panel
+  private var stops: [String: Int] = [:]
+  private var reports: [String: [String]] = [:]  // the request files of each stop
+  private var lastMap: [String: Any] = [:]
+  private var timer: Timer?
+  private var file: String { dir + "/stops.json" }
+
+  init(dir: String) {
+    self.dir = dir
+    panel = (dir as NSString).deletingLastPathComponent + "/panel"
+    if let at = (try? FileManager.default.attributesOfItem(atPath: file))?[.modificationDate] as? Date, at.timeIntervalSinceNow > -60 {
+      stops = readJSON(file)?["stops"] as? [String: Int] ?? [:]
+    }
+    for r in refusals() where stops[r.key] != r.at { unlink(r.path) }
+    save()
+  }
+
+  /// The person stepped in on this device: the agents that use it stop now.
+  func on(_ key: String) {
+    let o = map()
+    if (o["paused"] as? [String: Any])?[key] != nil { return }
+    if let at = stops[key] {
+      if cleared(o, key) < at { return }
+      end(key)
+    }
+    guard used(o, key) else { return }
+    let at = ms()
+    stops[key] = at
+    save()
+    report(key, ["op": "pause", "key": key, "why": "person", "at": at], at)
+  }
+
+  private func tick() {
+    let o = map()
+    for (key, at) in stops {
+      if cleared(o, key) >= at { end(key); continue }
+      let mine = refusals().filter { $0.key == key && $0.at == at }, t = ms()
+      if let p = (o["paused"] as? [String: Any])?[key] as? [String: Any] {
+        // Recorded. A refusal it lacks was read before the pause: once more, or Continue would not wake that agent.
+        let known = (p["held"] as? [[String: Any]] ?? []).filter { $0["refused"] as? Bool == true }.compactMap { $0["by"] as? String }
+        for r in mine {
+          if !known.contains(r.terminal) { refused(r, t) }
+          unlink(r.path)
+        }
+        continue
+      }
+      // An agent refused here is named, so it is held also when its use is long ago; then its refusal.
+      let pause: [String: Any] = ["op": "pause", "key": key, "why": "person", "at": at]
+      if mine.isEmpty { report(key, pause, t) }
+      for r in mine { report(key, pause.merging(["terminal": r.terminal]) { $1 }, t); refused(r, t + 1) }
+      while reports[key, default: []].count > 10 { unlink(reports[key]!.removeFirst()) }  // a header that never reads them
+    }
+    save()
+  }
+
+  private func end(_ key: String) {
+    let at = stops.removeValue(forKey: key)
+    for f in reports.removeValue(forKey: key) ?? [] { unlink(f) }
+    for r in refusals() where r.key == key && r.at == at { unlink(r.path) }
+  }
+
+  /// Written again each tick: its age says how long ago a helper that is gone still ran.
+  private func save() {
+    if stops.isEmpty {
+      unlink(file)
+      timer?.invalidate()
+      timer = nil
+      return
+    }
+    guard let d = try? JSONSerialization.data(withJSONObject: ["pid": Int(getpid()), "stops": stops]), writeAtomic(file, String(decoding: d, as: UTF8.self)) else { return olog("cannot write \(file)") }
+    if timer == nil { timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } } }
+  }
+
+  private func refusals() -> [(path: String, key: String, at: Int, terminal: String)] {
+    let names = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
+    return names.filter { $0.hasPrefix("refused-") }.compactMap { n in
+      guard let o = readJSON("\(dir)/\(n)"), let key = o["key"] as? String, let at = o["at"] as? Int, let t = o["terminal"] as? String else { return nil }
+      return ("\(dir)/\(n)", key, at, t)
+    }
+  }
+
+  private func refused(_ r: (path: String, key: String, at: Int, terminal: String), _ filed: Int) {
+    report(r.key, ["op": "refused", "key": r.key, "at": filed, "terminal": r.terminal], filed)
+  }
+
+  /// A request file for panel-header, as guard.mjs writeAskFile writes it; `filed` is the time in its name.
+  private func report(_ key: String, _ ask: [String: Any], _ filed: Int) {
+    let asks = panel + "/ask", path = asks + String(format: "/%014ld-%08x.json", filed, UInt32.random(in: 0...UInt32.max))
+    try? FileManager.default.createDirectory(atPath: asks, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    guard let d = try? JSONSerialization.data(withJSONObject: ask), writeAtomic(path, String(decoding: d, as: UTF8.self)) else { return olog("cannot write \(path)") }
+    reports[key, default: []].append(path)
+  }
+
+  /// panel-header's map; the last good one while the file is missing or broken.
+  private func map() -> [String: Any] {
+    if let o = readJSON(panel + "/owners.json"), o["tabs"] is [String: Any], o["quests"] is [String: Any] { lastMap = o }
+    return lastMap
+  }
+  /// Would herdr-simulator refuse this agent an action here now (owners.js isPaused, check)? Then it draws nothing either.
+  func refuses(_ key: String, _ by: String?, _ quests: [String]) -> Bool {
+    let o = map()
+    if (o["paused"] as? [String: Any])?[key] != nil || stops[key].map({ cleared(o, key) < $0 }) == true { return true }
+    guard let by, let all = o["quests"] as? [String: [String: Any]] else { return false }
+    return quests.contains { q in
+      all[q]?["allow"] as? Bool == false || (all[q]?["taken"] as? [String: Any] ?? [:]).keys.contains { $0.hasPrefix(by + "|") }
+    }
+  }
+  private func cleared(_ o: [String: Any], _ key: String) -> Int { (o["cleared"] as? [String: Any])?[key] as? Int ?? 0 }
+
+  /// Whom the header would hold (owners.js `pause`): an agent that used the device in the last 5 minutes, or the driver of
+  /// the Simulator tab unless it lately used only another device. Nobody: the person's own simulator, nothing to stop.
+  private func used(_ o: [String: Any], _ key: String) -> Bool {
+    let uses = o["uses"] as? [String: [String: [String: Any]]] ?? [:], t = ms()
+    let recent = { (k: String) in (uses[k] ?? [:]).values.filter { t - ($0["at"] as? Int ?? 0) < 300_000 }.compactMap { $0["by"] as? String } }
+    if !recent(key).isEmpty { return true }
+    guard let e = (o["tabs"] as? [String: Any])?["simulator"] as? [String: Any], e["mode"] as? String == "driving-yours", let by = e["driver"] as? String else { return false }
+    return !uses.keys.contains { $0.hasPrefix("simulator:") && recent($0).contains(by) }
   }
 }
 
@@ -439,16 +581,41 @@ final class OverlayPanel: NSPanel {
   override var canBecomeMain: Bool { false }
 }
 
+/// What an agent drew, in on-screen device points: a box or circle round `rect`, a label at its corner, an arrow to `tip`.
+struct Mark {
+  let shape: String, rect: CGRect, tip: CGPoint?, text: String?, by: String?, quests: [String], until: Double
+
+  init?(_ o: [String: Any], by: String?, quests: [String], until: Double) {
+    func num(_ k: String) -> Double? { (o[k] as? NSNumber)?.doubleValue }
+    guard let s = o["shape"] as? String, ["box", "circle", "arrow", "label"].contains(s), let x = num("x"), let y = num("y") else { return nil }
+    shape = s
+    rect = CGRect(x: x, y: y, width: num("width") ?? 0, height: num("height") ?? 0)
+    if s == "arrow" {
+      guard let x2 = num("x2"), let y2 = num("y2") else { return nil }
+      tip = CGPoint(x: x2, y: y2)
+    } else { tip = nil }
+    text = (o["text"] as? String).map { String($0.prefix(80)) }
+    (self.by, self.quests, self.until) = (by, quests, until)
+  }
+
+  func on(_ s: CGSize) -> Bool {
+    let all = CGRect(origin: .zero, size: s), points = [rect.origin, CGPoint(x: rect.maxX, y: rect.maxY), tip ?? rect.origin]
+    return shape == "box" || shape == "circle" ? all.intersects(rect.insetBy(dx: -0.5, dy: -0.5)) : points.allSatisfy { all.insetBy(dx: -0.5, dy: -0.5).contains($0) }
+  }
+}
+
 @MainActor final class SimView: NSView {
   weak var overlay: Overlay?
   let screen = CALayer()
   let hover = CAShapeLayer()
   let picks = CALayer()
+  let drawn = CALayer()  // the marks; layers take no events, so every touch goes to the device
   var points = CGSize.zero { didSet { relayout() } }  // portrait device points
   var turns = 0 { didSet { relayout() } }  // clockwise quarter turns that draw the portrait surface upright
   var annotate = false { didSet { hoverFrame = nil; pickFrames = []; hoverAt = nil } }
   var hoverFrame: CGRect? { didSet { relayout() } }  // device points
   var pickFrames: [CGRect] = [] { didSet { relayout() } }
+  var marks: [Mark] = [] { didSet { relayout() } }
   private var finger: CGPoint?
   private var pad = TrackpadFinger()
   private var liftTimer: Timer?
@@ -467,7 +634,7 @@ final class OverlayPanel: NSPanel {
     hover.fillColor = NSColor.systemBlue.withAlphaComponent(0.15).cgColor
     hover.strokeColor = NSColor.systemBlue.cgColor
     hover.lineWidth = 2
-    for l in [screen, picks, hover] { layer!.addSublayer(l) }
+    for l in [screen, picks, hover, drawn] { layer!.addSublayer(l) }
     addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeAlways, .mouseMoved, .mouseEnteredAndExited, .inVisibleRect], owner: self))
   }
   required init?(coder: NSCoder) { fatalError() }
@@ -475,7 +642,7 @@ final class OverlayPanel: NSPanel {
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }  // the first click touches, it does not just focus
   override func setFrameSize(_ s: NSSize) { super.setFrameSize(s); relayout() }
 
-  private var onScreen: CGSize { turns % 2 == 1 ? CGSize(width: points.height, height: points.width) : points }
+  var onScreen: CGSize { turns % 2 == 1 ? CGSize(width: points.height, height: points.width) : points }
 
   /// Where the turned screen draws: centered, aspect kept.
   private func fitted() -> CGRect? {
@@ -501,7 +668,82 @@ final class OverlayPanel: NSPanel {
       l.lineWidth = 2
       return l
     }
+    drawn.sublayers = marks.flatMap { layers($0, f) }
     CATransaction.commit()
+  }
+
+  /// A mark in view points, as the board draws it (StepIn.dc.html): the line, then its label.
+  private func layers(_ m: Mark, _ f: CGRect) -> [CALayer] {
+    let at = toView(m.rect, f), path = CGMutablePath()
+    var spot = { (_: CGSize) in CGPoint(x: at.minX, y: at.maxY) }  // the label's top left
+    if m.shape == "box" || m.shape == "circle" {
+      let r = at.insetBy(dx: -8, dy: -8).intersection(f.insetBy(dx: 2, dy: 2))
+      guard !r.isEmpty else { return [] }
+      let c = min(12, r.width / 2, r.height / 2)
+      if m.shape == "box" { path.addRoundedRect(in: r, cornerWidth: c, cornerHeight: c) } else { path.addEllipse(in: r) }
+      spot = { s in CGPoint(x: r.minX, y: r.minY - 6 - s.height >= f.minY + 4 ? r.minY - 6 : r.maxY + 6 + s.height) }
+    } else if let tip = m.tip {
+      let from = at.origin, to = toView(CGRect(origin: tip, size: .zero), f).origin
+      let d = CGVector(dx: to.x - from.x, dy: to.y - from.y), n = d.dx > 0 ? CGVector(dx: d.dy, dy: -d.dx) : CGVector(dx: -d.dy, dy: d.dx)  // it hangs a little
+      let bend = { (a: CGFloat, b: CGFloat) in CGPoint(x: from.x + d.dx * a + n.dx * b, y: from.y + d.dy * a + n.dy * b) }
+      let near = bend(0.84, 0.15), back = atan2(near.y - to.y, near.x - to.x), head = min(12, hypot(d.dx, d.dy) / 2)
+      path.move(to: from)
+      path.addCurve(to: to, control1: bend(0.41, 0.18), control2: near)
+      for a in [back - 0.49, back + 0.49] {
+        path.move(to: to)
+        path.addLine(to: CGPoint(x: to.x + cos(a) * head, y: to.y + sin(a) * head))
+      }
+      // The label sits behind the start, 4 points off.
+      let l = max(hypot(d.dx, d.dy), 0.01), u = CGVector(dx: d.dx / l, dy: d.dy / l)
+      spot = { s in
+        let k = min(s.width / 2 / max(abs(u.dx), 0.001), s.height / 2 / max(abs(u.dy), 0.001)) + 4
+        return CGPoint(x: from.x - u.dx * k - s.width / 2, y: from.y - u.dy * k + s.height / 2)
+      }
+    }
+    let line = CAShapeLayer()
+    line.path = path
+    line.fillColor = nil
+    line.strokeColor = CGColor(srgbRed: 0x1d / 255, green: 0x7f / 255, blue: 0x57 / 255, alpha: 1)
+    line.lineWidth = 2.5
+    line.lineCap = .round
+    guard let text = m.text else { return [line] }
+
+    let s = NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor(srgbRed: 0x11 / 255, green: 0x13 / 255, blue: 0x16 / 255, alpha: 1)])
+    let room = f.insetBy(dx: 4, dy: 4), fit = s.boundingRect(with: CGSize(width: max(room.width - 16, 20), height: .greatestFiniteMagnitude), options: .usesLineFragmentOrigin).size
+    let size = CGSize(width: ceil(fit.width) + 16, height: ceil(fit.height) + 9), p = spot(size)  // one line: the board's 24
+    let tag = CALayer(), words = CATextLayer()
+    tag.frame = CGRect(x: max(room.minX, min(p.x, room.maxX - size.width)), y: max(room.minY, min(p.y - size.height, room.maxY - size.height)), width: size.width, height: size.height)
+    tag.backgroundColor = CGColor(srgbRed: 0x34 / 255, green: 0xc7 / 255, blue: 0x8b / 255, alpha: 1)
+    tag.cornerRadius = 4
+    words.frame = CGRect(x: 8, y: 4.5, width: size.width - 15, height: size.height - 9)  // 1 point to spare, or a full line wraps
+    words.string = s
+    words.isWrapped = true
+    words.contentsScale = window?.backingScaleFactor ?? 2
+    tag.addSublayer(words)
+    return [line, tag]
+  }
+
+  /// All this view shows now, at `scale` pixels per point: the screen, turned and fitted, and the frames over it, with the
+  /// rounded corners cut. A layer that should be in an agent's picture too is drawn here, like `picks`.
+  func picture(_ scale: CGFloat) -> CGImage? {
+    guard let f = fitted(), let raw = screen.contents, CFGetTypeID(raw as CFTypeRef) == IOSurfaceGetTypeID(),
+          let ctx = CGContext(data: nil, width: Int((bounds.width * scale).rounded()), height: Int((bounds.height * scale).rounded()), bitsPerComponent: 8, bytesPerRow: 0,
+                              space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+    let s = raw as! IOSurfaceRef
+    IOSurfaceLock(s, .readOnly, nil)
+    defer { IOSurfaceUnlock(s, .readOnly, nil) }
+    let up = CIImage(ioSurface: s).oriented([.up, .right, .down, .left][turns])
+    guard let img = CIContext().createCGImage(up, from: up.extent) else { return nil }
+    ctx.scaleBy(x: scale, y: scale)
+    let r = min(layer!.cornerRadius, bounds.width / 2, bounds.height / 2)
+    ctx.addPath(CGPath(roundedRect: bounds, cornerWidth: r, cornerHeight: r, transform: nil))
+    ctx.clip()
+    ctx.setFillColor(CGColor(gray: 0, alpha: 1))
+    ctx.fill(bounds)
+    ctx.interpolationQuality = .high
+    ctx.draw(img, in: f)
+    for l in [picks, hover, drawn] { l.render(in: ctx) }
+    return ctx.makeImage()
   }
 
   /// On-screen device points (top-left origin) to view points.
@@ -536,6 +778,7 @@ final class OverlayPanel: NSPanel {
   override func mouseDown(with e: NSEvent) {
     guard let p = toDevice(loc(e), clamp: false) else { return }
     if annotate { overlay?.pick(p); return }
+    overlay?.stepIn()  // before the touch
     if let up = pad.cancel() { push(.up(up)) }
     finger = p
     push(.down(p))
@@ -594,6 +837,7 @@ final class OverlayPanel: NSPanel {
     let to = CGPoint(x: min(max(from.x + wheel.pending.dx, 0), s.width), y: min(max(from.y + wheel.pending.dy, 0), s.height))
     wheel.pending = .zero
     wheel.busy = true
+    overlay?.clearMarks()
     let done = { [weak self] in
       guard let self else { return }
       self.wheel.busy = false
@@ -686,6 +930,7 @@ private func frameOf(_ el: [String: Any]) -> CGRect? {
     return d
   }()
   private var exitWatch: DispatchSourceProcess?
+  var steps: StepIn?
 
   init(pid: pid_t, token: String) {
     self.pid = pid
@@ -734,7 +979,10 @@ private func frameOf(_ el: [String: Any]) -> CGRect? {
     let r = (try? JSONSerialization.jsonObject(with: Data(s.utf8))) as? [String: Any] ?? [:]
     let op = r["op"] as? String ?? ""
     guard c.authed else {
-      if op == "hello", let t = r["token"] as? String, sameToken(t, token) { c.authed = true } else { c.close() }
+      if op == "hello", let t = r["token"] as? String, sameToken(t, token) {
+        c.authed = true
+        if !view.marks.isEmpty { c.send(drawn) }  // the bar's Clear marks needs it, also in a mod copy that came later
+      } else { c.close() }
       return
     }
     func num(_ k: String) -> Double? { (r[k] as? NSNumber)?.doubleValue }
@@ -743,6 +991,8 @@ private func frameOf(_ el: [String: Any]) -> CGRect? {
       return a.map(\.doubleValue)
     }
     let tag = r["tag"] as? String
+    // The mod sends these only for the person's keys, toolbar and phone buttons. Letting go is not stepping in.
+    if ["key", "text", "button", "rotate"].contains(op), r["down"] as? Bool ?? true, r["phase"] as? String != "up" { stepIn() }
     switch op {
     case "listDevices":
       Task.detached {
@@ -808,6 +1058,8 @@ private func frameOf(_ el: [String: Any]) -> CGRect? {
     case "annotate":
       view.annotate = r["on"] as? Bool ?? false
       droid?.send(["annotate": view.annotate])
+    case "marks": c.send(["ev": "marked", "ref": r["ref"] ?? ""].merging(marks(r)) { a, _ in a })
+    case "view": c.send(["ev": "view", "ref": r["ref"] ?? ""].merging(pictured()) { a, _ in a })
     case "quit":
       olog("quit")
       exit(0)
@@ -828,13 +1080,13 @@ private func frameOf(_ el: [String: Any]) -> CGRect? {
     let mine = stream
     do {
       let d = Device(try connect(u))
-      let att = try await d.sim.framebuffer.connect().attach()
+      let att = try await d.sim.framebuffer.connect().attach(), turn = try? await turned(d.sim)
       guard stream == mine else { att.cancel(); return }  // detached or attached again meanwhile
       d.attachment = att
       let p = try pointSize(d.sim)
       udid = u
       hid = HIDQueue(d) { [weak self] in self?.error($0) }
-      rotation = (try? att.initialConfiguration?.activeGeometry()).map { "\($0.rotation)" } ?? "upright"
+      rotation = turn.map { "\($0)" } ?? "upright"
       asked = nil
       view.points = CGSize(width: p.w, height: p.h)
       view.turns = max(0, rotations.firstIndex(of: rotation) ?? 0)
@@ -883,7 +1135,15 @@ private func frameOf(_ el: [String: Any]) -> CGRect? {
     }
   }
 
+  /// The person acts on the attached device. Its pause key: the udid, or an emulator's serial.
+  func stepIn() {
+    clearMarks()
+    if let key { steps?.on(key) }
+  }
+  private var key: String? { hid == nil && droid == nil ? nil : (shownDevice["serial"] ?? shownDevice["device"]).map { "simulator:\($0)" } }
+
   func touch(_ t: Touch) {
+    if case .down = t { clearMarks() }
     if testing { olog(String(format: "test touch %@ %.4f", "\(t)", now())) }
     if let droid { droid.touch(t) } else { hid?.touch(t) }
   }
@@ -945,12 +1205,15 @@ private func frameOf(_ el: [String: Any]) -> CGRect? {
     guard let p = shownPath else { return }
     if !on { unlink(p); return }
     var o = shownDevice
-    o["at"] = Int(Date().timeIntervalSince1970 * 1000)
+    o["at"] = ms()
+    o["view"] = true
+    o["marks"] = true
     guard let d = try? JSONSerialization.data(withJSONObject: o), writeAtomic(p, String(decoding: d, as: UTF8.self)) else { return olog("cannot write \(p)") }
   }
 
   private func detach() {
     publish(false)
+    clearMarks()
     view.lift()
     stream += 1
     hid?.dev.attachment?.cancel()
@@ -968,6 +1231,7 @@ private func frameOf(_ el: [String: Any]) -> CGRect? {
   /// are turned the rest of the way. Clockwise turns for the view and the mod, counterclockwise ones from Android.
   private func turnedAndroid() {
     guard let d = droid else { return }
+    clearMarks()
     rotated(rotations[(4 - d.display) % 4])  // first: it sets iOS's view turns
     view.points = d.frameShape
     view.turns = (d.turn - d.display + 4) % 4
@@ -978,6 +1242,7 @@ private func frameOf(_ el: [String: Any]) -> CGRect? {
   private func rotated(_ r: String) {
     guard r != rotation else { return }
     rotation = r
+    clearMarks()
     view.turns = max(0, rotations.firstIndex(of: r) ?? 0)
     view.pickFrames = []
     view.hoverFrame = nil
@@ -1018,6 +1283,56 @@ private func frameOf(_ el: [String: Any]) -> CGRect? {
         self.view.pickFrames.append(f)
         self.emit(["ev": "pick", "label": el["label"] ?? NSNull(), "type": el["type"] ?? NSNull(), "id": el["identifier"] ?? NSNull(),
                    "frame": [f.minX, f.minY, f.width, f.height], "imagePath": path])
+      }
+    }
+  }
+
+  // MARK: marks
+
+  private var markTimer: Timer?
+
+  private func marks(_ r: [String: Any]) -> [String: Any] {
+    if r["clear"] as? Bool == true {
+      if let k = r["key"] as? String, k != key { return ["marks": 0] }
+      let from = r["from"] as? String
+      show(marks: r["from"] == nil ? [] : view.marks.filter { $0.by != from })
+      return ["marks": view.marks.count]
+    }
+    guard let key, r["key"] as? String == key, shown, hostOn else {
+      return ["error": "The Simulator panel does not show this device now (it is closed, covered by a menu, or shows something else), so there is nowhere to draw. Nothing was drawn."]
+    }
+    let by = r["by"] as? String, quests = r["quests"] as? [String] ?? []
+    if steps?.refuses(key, by, quests) == true { return ["error": "The person stepped in or took the device back. Nothing was drawn."] }
+    var all = view.marks
+    for (i, o) in (r["marks"] as? [[String: Any]] ?? []).enumerated() {
+      guard let m = Mark(o, by: by, quests: quests, until: now() + 30) else { return ["error": "mark \(i + 1) is not a mark. Nothing was drawn."] }
+      guard m.on(view.onScreen) else { return ["error": "mark \(i + 1) is outside the screen: use the coordinates of simulator_screenshot. Nothing was drawn."] }
+      all.append(m)
+    }
+    guard all.count <= 20 else { return ["error": "There are \(view.marks.count) marks on this device already, and at most 20 fit. Nothing was drawn: clear them first, or draw fewer."] }
+    show(marks: all)
+    return ["marks": all.count]
+  }
+
+  /// The person or an agent touches the device, it turned or it is another one: marks cannot follow what is under them.
+  func clearMarks() { show(marks: []) }
+
+  private var drawn: [String: Any] {
+    ["ev": "marks", "key": key ?? "", "count": view.marks.count, "by": Array(Set(view.marks.compactMap(\.by))).sorted()]
+  }
+
+  private func show(marks: [Mark]) {
+    guard marks.count != view.marks.count else { return }  // only ever added to or filtered
+    view.marks = marks
+    emit(drawn)
+    if marks.isEmpty { markTimer?.invalidate(); markTimer = nil }
+    if !marks.isEmpty && markTimer == nil {
+      markTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        MainActor.assumeIsolated {
+          guard let self, let key = self.key else { return }
+          let t = now()
+          self.show(marks: self.view.marks.filter { $0.until > t && self.steps?.refuses(key, $0.by, $0.quests) != true })
+        }
       }
     }
   }
@@ -1080,6 +1395,17 @@ private func frameOf(_ el: [String: Any]) -> CGRect? {
     }
   }
 
+  /// The panel's picture and its place in Herdr's window, taken in one go on the main thread; an error while it is hidden.
+  private func pictured() -> [String: Any] {
+    guard shown, hostOn, !host.isNull else { return ["error": "the device's screen is not on screen now"] }
+    guard let img = view.picture(panel.backingScaleFactor), let png = NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:]) else {
+      return ["error": "the device's screen could not be read"]
+    }
+    let f = panel.frame, top = NSScreen.screens[0].frame.height - f.maxY
+    return ["png": png.base64EncodedString(), "place": ["page": ["x": f.minX - host.minX, "y": top - host.minY, "w": f.width, "h": f.height],
+                                                        "herdr": ["w": host.width, "h": host.height]] as [String: Any]]
+  }
+
   // MARK: test hook
 
   func inject(_ line: String) {
@@ -1139,7 +1465,9 @@ func overlay(_ args: [String]) -> Never {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)  // no Dock icon, and never the active app
     let o = Overlay(pid: pid, token: token)
-    shownPath = (portFile as NSString).deletingLastPathComponent + "/shown.json"
+    let dir = (portFile as NSString).deletingLastPathComponent
+    o.steps = StepIn(dir: dir)
+    shownPath = dir + "/shown.json"
     unlink(shownPath!)  // an earlier helper's, if it died
     atexit { if let p = shownPath { unlink(p) } }
     listenTCP(portFile: portFile, token: token, o)

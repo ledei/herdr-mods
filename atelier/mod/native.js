@@ -283,6 +283,22 @@ export function shotDone(id, m) {
   return { op: "jsAsync", id, ref: `shot-done:${ref}`, code: "return window.__atelierShot ? window.__atelierShot(ref, result) : false", args: { ref, result } };
 }
 
+/** The helper op that takes agents' marks off the canvas (shell/marks.js): all of them, or those of the terminals in by. */
+export const clearMarks = (id, by = null) =>
+  ({ op: "jsAsync", id, ref: "shell-marks", code: "return window.__atelierMarksClear ? (window.__atelierMarksClear(by), true) : false", args: { by } });
+
+/** Of the terminals in `by`, those that ended: finished, or not in `all` (terminals()) while others are. */
+export function ended(by, all) {
+  const live = new Set(all.filter((t) => t.state !== "finished").map((t) => t.address));
+  return live.size ? by.filter((a) => a && !live.has(a)) : [];
+}
+
+/** Shared "panel.marks" {pause key: true} with this mod's keys as they are now; the other panels' stay. */
+export function marksOf(was, tabs) {
+  const rest = Object.entries(was ?? {}).filter(([k]) => !k.startsWith("atelier:"));
+  return Object.fromEntries([...rest, ...tabs.filter((t) => t.canvas?.id && t.marks?.length).map((t) => [`atelier:${t.canvas.id}`, true])]);
+}
+
 /** Active Atelier tab id from shared "panel.active": "atelier:1" only when panel-header is absent (act == null);
  *  null when panel.active exists with no Atelier tab open so we never create a phantom "atelier:1". */
 export function resolveActiveTab(act) {

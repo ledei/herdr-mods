@@ -69,3 +69,30 @@ Delete `<home>/mods/atelier`, the `atelier` block in your layouts' `panel-body`,
 The canvas is a native WebKit view in its own borderless window, kept over the panel, as in
 [ios-sim](../ios-sim/README.md): Herdr's menus and toasts draw under it where they overlap, and all canvas controls
 live inside the page.
+
+`herdr-panel shot` puts the canvas, as the panel shows it, into its picture of the side panel. Popped out, it is left out and
+the picture says so. It only reads: it works while the canvas is paused and does not count as a step.
+
+When you step in on a canvas an agent is using, every agent there stops until you press Continue. Stepping in is changing
+or operating something: moving a board or a layer, undoing a move, changing a value in Inspector or Tweaks, playing a
+board, Keep, Archive, New variant, Show live, restoring a version. Selecting, commenting, scrolling and looking through
+Layers, Inspector or Versions do not stop them. Atelier can only stop its own tools: a change an agent writes straight into a board file still lands.
+
+An agent that is stuck stops by itself: after three steps or edits in a row that change nothing, the canvas is paused, the
+bar says what it tried (`3 steps, nothing changed`) and it waits for Continue. After that the same step may run once more; if
+it changes nothing again, that step is refused with "try something else" and the canvas is not paused again. Atelier
+compares the board (its elements, text, field values, focus, caret, scroll, media, logic state, storage, console lines and
+requests: the bridge's `mark`) and the saved files. An edit that saves the same text changes nothing. A comment,
+a checkpoint, a variant, a Tweak or a restored version always counts as a change; so does a board that shows a canvas
+element, a frame or a plugin, which cannot be compared, and a press into a text field. Not seen: a style that only `:hover`
+or an animation shows, and sound. A mock that answers late (over a second after the third step) and shows no loading state counts as nothing changed.
+If the person takes back the Atelier tab the agent drives during that last wait, the agent is told so and nothing is paused.
+Pictures, marks, reading, refused and failed steps don't count. Headless runs, and edits while Atelier is closed, are not counted.
+
+An agent can draw on the canvas to show you something: `atelier_mark` puts boxes, circles, arrows and short labels over the
+boards, at most 20 at a time. They take no clicks. A mark on an element follows it when you pan, zoom or scroll, and hides
+while the element is out of sight. Each goes after 30 seconds, and with its element or board; all of an agent's go when you
+take the tab back, turn agent drives off or the agent ends; all on the canvas go when you press Clear marks, step in or open
+another page, or when an agent is stuck. Nothing is saved: board files, checkpoints, board shots and recordings never have
+them. A picture of the panel (`herdr-panel shot`, `atelier_shot` `view: true`) does. Edit an element's own text and its mark
+goes too: Atelier can no longer tell that it is the same element.

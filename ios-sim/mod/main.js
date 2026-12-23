@@ -8,7 +8,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { theme, checking, props, layout, run, focused, panes, appHome, exec, readTextFile, notify, nextCommand, shared, setShared } from "herdr";
+import { theme, checking, props, layout, run, focused, panes, terminals, appHome, exec, readTextFile, notify, nextCommand, shared, setShared } from "herdr";
 import { devlog } from "./devlog.js";
 const log = devlog("ios-sim");
 const LOADED = new Date().toISOString(); // module code runs once per source version: a new value means a reload
@@ -93,6 +93,8 @@ function phoneGeometry(k, portrait, turns) {
 }
 
 export default class IosSim extends View {
+  drawers = new Map(); // the agents with marks on the device: {[terminal]: seen running}
+
   init(_props, cx) {
     this.tag = "c" + Math.floor(Math.random() * 1e9).toString(36);
     this.devices = null; // null: not listed yet
@@ -122,6 +124,7 @@ export default class IosSim extends View {
     this.wq = Promise.resolve();
     this.handle = cx.focus_handle();
     this.closedSeen = shared(CLOSED); // an earlier close is not news
+    this.clearedAt = shared("panel.clearMarks")?.at ?? 0; // nor an earlier Clear marks
     if (checking()) { this.devices = []; return; }
     log("init", { loaded: LOADED });
     log.watchGaps(cx);
@@ -160,6 +163,7 @@ export default class IosSim extends View {
         try { await this.session(cx); } catch (e) { if (String(e?.message ?? e) !== this.problem) log.error("session", e); this.problem = String(e?.message ?? e); }
         this.sock = null;
         this.attached = null;
+        this.marked(null);
         cx.notify();
       }
       await cx.sleep(1000);
@@ -178,6 +182,7 @@ export default class IosSim extends View {
       if (!s) throw new Error(`The helper didn't start. See ${this.dir()}/helper.log.`);
     }
     this.sock = s;
+    this.marked(null); // what an earlier run left; attaching clears the device
     this.problem = null;
     this.lastEdges = "";
     this.shownBefore = false;
@@ -229,6 +234,7 @@ export default class IosSim extends View {
       case "rotation": this.rotation = m.value; break;
       case "streamEnded": this.attached = null; this.ended = true; break;
       case "pick": this.actionError = null; this.addPick(m); break; // an earlier pick over nothing left an error
+      case "marks": this.marked(m.count ? m.key : null, m.by); return;
       case "error": this.actionError = m.message; break;
       default: return; // ping: it only keeps the connection open
     }
@@ -280,6 +286,8 @@ export default class IosSim extends View {
       this.closedSeen = closed;
       if (inPanel(layout(), this.id())) { this.close(); this.shownBefore = false; this.attached = null; }
     }
+    this.publishKey();
+    this.watchMarks();
     this.watchOverlays(cx);
     if (this.visible() && this.rendered) this.send({ op: "lease", tag: this.tag });
     this.rendered = false;
@@ -293,6 +301,41 @@ export default class IosSim extends View {
       if (w) this.refresh(cx);
     }
     if (this.visible()) cx.notify(); // draws again only if shown: that is what the next lease checks
+  }
+
+  /** The device this panel tab shows, for the pause (panel/lib/owners.js): the bar and its Continue are that device's. Only
+   *  from a connected copy: another one's pick may be old. A shut-down emulator has no serial: it keeps the key it had. */
+  publishKey() {
+    const d = this.device(), id = this.id();
+    if (!this.sock || !d || !inPanel(layout(), id)) return;
+    if (d.serial || !android(d) || this.keyed?.udid !== d.udid) this.keyed = { udid: d.udid, key: `simulator:${android(d) ? d.serial ?? d.avd : d.udid}` };
+    if (shared("simulator.tabs")?.keys?.[id] !== this.keyed.key) setShared("simulator.tabs", { keys: { [id]: this.keyed.key } });
+  }
+
+  /** Tells the bar which device has marks (null: none), for its Clear marks. The other panels' keys are theirs. */
+  marked(key, by = []) {
+    this.drawers = new Map(by.map((t) => [t, this.drawers.get(t) ?? false]));
+    const was = shared("panel.marks") ?? {}, mine = Object.keys(was).filter((k) => k.startsWith("simulator:"));
+    if (key ? mine.length === 1 && mine[0] === key : !mine.length) return;
+    const rest = Object.fromEntries(Object.entries(was).filter(([k]) => !mine.includes(k)));
+    setShared("panel.marks", key ? { ...rest, [key]: true } : rest);
+  }
+
+  /** The person pressed Clear marks, or an agent that drew ended. The rest (30 s, a touch, a turn, a pause, Take back) the
+   *  helper sees itself. A terminal never seen running here may be on another machine: its marks go after 30 s. */
+  watchMarks() {
+    const c = shared("panel.clearMarks");
+    if (c?.at > this.clearedAt) {
+      this.clearedAt = c.at;
+      if (c.tab === this.id()) this.send({ op: "marks", clear: true });
+    }
+    const all = this.drawers.size ? terminals() : [];
+    if (!all.length) return;
+    for (const [by, seen] of this.drawers) {
+      const t = all.find((x) => x.address === by);
+      if (t?.state === "live" && !t.program?.shell) this.drawers.set(by, true);
+      else if (seen || t?.state === "finished") { this.drawers.delete(by); this.send({ op: "marks", clear: true, from: by }); }
+    }
   }
 
   usageLimitsOpen() {

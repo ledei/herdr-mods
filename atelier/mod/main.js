@@ -3,10 +3,10 @@
 // from shared "panel.active"). herdr draws only the strip on top (canvas, the agent the context goes to, full screen,
 // pop out); every canvas control lives in the page. The panel copy owns the sessions: it starts atelierd (shared,
 // leaves when no page or agent uses it) and atelier-web (quits when the person closes the panel, or with herdr).
-// Shared keys: atelier.popped, atelier.full, atelier.dialog, herdr-browser.dialog, panel.closed, panel.active, atelier.tabs.
+// Shared keys: panel.marks and panel.clearMarks (what agents drew, publishMarks), atelier.popped, atelier.full, atelier.dialog, herdr-browser.dialog, panel.closed, panel.active, atelier.tabs.
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
-import { exec, appHome, checking, theme, settings, shared, setShared, layout, run, closeOverlay, props, pickFolder, nextCommand } from "herdr";
+import { exec, appHome, checking, theme, settings, shared, setShared, layout, run, closeOverlay, props, pickFolder, nextCommand, terminals } from "herdr";
 import net from "net";
 import { readFile } from "fs/promises";
 import { log } from "./log.js";
@@ -94,6 +94,7 @@ export default class Atelier extends View {
     this.tabs = new Map();
     this.activeTabId = N.resolveActiveTab(shared("panel.active"));
     this.lastCloseAt = 0;
+    this.lastClearAt = shared("panel.clearMarks")?.at ?? 0; // Clear marks, pressed before this copy, is not news
     this.lastOpenCanvasAt = 0;
     this.lastPublishedTabs = "";
     this.selectedHelperTab = null;
@@ -126,7 +127,6 @@ export default class Atelier extends View {
     cx.spawn(async (cx) => {
       this.chatModInstalled = Boolean(await readText(`${appHome()}/mods/chat/mod.json`));
       this.settings = { recent: [], ...(await readSettings().catch(() => ({}))) };
-      this.publishTitles();
       this.tellAgent();
       cx.notify();
       this.run(cx);
@@ -149,7 +149,7 @@ export default class Atelier extends View {
     if (!id) return null;
     let t = this.tabs.get(id);
     if (!t) {
-      t = { id, canvas: null, shellLoad: true, refreshSeen: null, sentAgent: undefined, status: null, created: false, opening: false, openAttempts: 0, retryAt: 0, openGen: 0, wantPath: null };
+      t = { id, canvas: null, shellLoad: true, refreshSeen: null, sentAgent: undefined, status: null, created: false, opening: false, openAttempts: 0, retryAt: 0, openGen: 0, wantPath: null, marks: [] }; // marks: the terminals whose marks are on it (shell/marks.js tells)
       this.tabs.set(id, t);
     }
     return t;
@@ -163,16 +163,47 @@ export default class Atelier extends View {
     try { localStorage.setItem("atelier.canvases", JSON.stringify(this.savedCanvases)); } catch {}
   }
 
+  // atelier.tabs {titles, keys}: the header's tab names, and which canvas each tab shows (its pause key, panel/lib/owners.js).
+  // Only a connected copy knows; another copy of this mod would overwrite it with nothing.
   publishTitles() {
-    const titles = {};
+    if (!this.sock) return;
+    const titles = {}, keys = {};
     for (const [id, p] of Object.entries(this.savedCanvases)) if (p) titles[id] = canvasName(p);
     for (const [id, t] of this.tabs) if (t.canvas?.path) titles[id] = canvasName(t.canvas.path);
-    const next = { titles };
+    for (const [id, t] of this.tabs) if (t.canvas?.id) keys[id] = `atelier:${t.canvas.id}`;
+    const next = { titles, keys };
     const key = JSON.stringify(next);
     if (key !== this.lastPublishedTabs) {
       this.lastPublishedTabs = key;
       setShared("atelier.tabs", next);
     }
+  }
+
+  // panel.marks: the pause keys of the canvases with an agent's marks on them, for the drive line's Clear marks.
+  // Only a connected copy knows, as with publishTitles.
+  publishMarks() {
+    if (!this.sock) return;
+    const was = shared("panel.marks") ?? {}, next = N.marksOf(was, [...this.tabs.values()]);
+    if (Object.keys(next).sort().join() !== Object.keys(was).sort().join()) setShared("panel.marks", next);
+  }
+
+  // Clear marks: each press once, on every tab that shows that canvas.
+  clearedMarks() {
+    const c = shared("panel.clearMarks");
+    if (!(c?.at > this.lastClearAt)) return;
+    this.lastClearAt = c.at;
+    const id = this.tabs.get(c.tab)?.canvas?.id;
+    if (id) for (const t of this.tabs.values()) if (t.canvas?.id === id) this.send_(N.clearMarks(t.id));
+  }
+
+  endedMarks() {
+    for (const t of this.tabs.values()) {
+      const gone = t.marks?.length ? N.ended(t.marks, terminals()) : [];
+      if (!gone.length) continue;
+      t.marks = t.marks.filter((a) => !gone.includes(a));
+      this.send_(N.clearMarks(t.id, gone));
+    }
+    this.publishMarks();
   }
 
   // ---- atelier-web (the browser mod's native session, with this helper's `op` events) ----
@@ -227,6 +258,7 @@ export default class Atelier extends View {
       t.canvas = null;
       t.shellLoad = true;
       t.sentAgent = undefined;
+      t.marks = [];
       t.opening = false;
       t.openAttempts = 0;
       t.retryAt = 0;
@@ -235,7 +267,9 @@ export default class Atelier extends View {
     log("page view connected");
     let why = "the helper closed it";
     const ended = new Promise((resolve) => { this.end = (reason) => { if (reason) why = reason; resolve(); }; });
+    this.lastPublishedTabs = ""; // another copy may have published meanwhile
     this.publishTitles();
+    this.publishMarks();
     this.syncPanelTabs(cx);
     (async () => {
       let buf = [];
@@ -254,7 +288,8 @@ export default class Atelier extends View {
       this.end?.();
     })();
     await ended;
-    if (this.sock === s) this.sock = null;
+    for (const t of this.tabs.values()) t.marks = [];
+    if (this.sock === s) { this.publishMarks(); this.sock = null; }
     try { s.close(); } catch {}
     log(`page view disconnected: ${why}`);
     dlog("page view disconnected", { why });
@@ -283,6 +318,7 @@ export default class Atelier extends View {
       if (this.savedCanvases[c.id]) { delete this.savedCanvases[c.id]; dirty = true; }
     }
     if (dirty) { this.saveCanvases(); this.publishTitles(); }
+    this.publishMarks();
 
     let changed = dirty;
     const wantId = N.resolveActiveTab(act);
@@ -369,6 +405,7 @@ export default class Atelier extends View {
     const d = m.data;
     if (d?.type === "esc") this.view({ type: "esc" }, cx); // Esc the shell did not use (no selection to clear)
     else if (d?.type === "full") this.view({ type: "full" }, cx); // the shell's Play full screen: the chat hidden too
+    else if (d?.type === "marks" && Array.isArray(d.by)) { this.getTab(m.id).marks = d.by.filter((a) => typeof a === "string").slice(0, 20); this.publishMarks(); }
     else if (d?.type === "dock") log("shell dock"); // atelier-web docks itself; its mode event follows
     else if (d?.type === "kopia" && typeof d.path === "string" && d.path.startsWith("/")) this.remember(d.path, false).catch((e) => log(`settings write failed: ${e?.message ?? e}`)); // the Versions panel's copy: in Recent
     else if (d?.type === "open" && typeof d.path === "string") this.openFolder(d.path, cx, m.id);
@@ -545,6 +582,7 @@ export default class Atelier extends View {
       const r = await http(d, "POST", "/__atelier/open", { path });
       if (t.openGen !== gen) return;
       if (r?.status !== 200 || !r.json?.id) throw new Error(r?.json?.error ?? "atelierd didn't answer");
+      t.marks = [];
       t.canvas = { path, dir: r.json.path || path, id: r.json.id, ui: d.ui, token: d.token }; // dir: the real path atelierd writes under
       t.refreshSeen = await readText(`${t.canvas.dir}/.atelier/refresh`); // a request already there is not a new one
       if (t.openGen !== gen) return;
@@ -646,6 +684,7 @@ export default class Atelier extends View {
     const t = this.cur();
     if (t?.canvas && ++this.checks % 8 === 0) this.checkAtelierd(cx, t);
     if (t?.canvas && this.checks % 2 === 0) this.checkRefresh(cx, t);
+    this.endedMarks();
     if (t) this.tellAgent(t); // a pick, or the agents in the space changed
     if (this.mode.full) this.view({ type: "layout" }, cx); // the panel closed or another picked: the chat comes back
     this.place();
@@ -670,6 +709,7 @@ export default class Atelier extends View {
   pollOverlays(cx) {
     if (!this.stopped && this.sock) {
       let changed = this.syncPanelTabs(cx);
+      this.clearedMarks();
       const dialogOpen = DIALOGS.some((k) => N.dialogOpen(shared(k)));
       if (dialogOpen !== this.lastDialogOpen) {
         this.lastDialogOpen = dialogOpen;

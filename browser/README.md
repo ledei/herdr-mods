@@ -45,6 +45,7 @@ you last picked there with **Select**. Picking something in a tab lets agents se
 pick renews it); the address bar then says **Agents see this tab**. It ends when the tab goes to another site,
 closes, the panel closes or hides, the time is up, or you click that label. Localhost pages are always visible. An
 agent sees your tabs or its own, never another agent's, and it cannot click or type in your tab.
+`herdr-panel shot` follows the same rule: in its picture of the side panel, a tab agents may not see is a plain box.
 
 To hand Claude Code the page with every prompt, add the hook to `~/.claude/settings.json` (it prints nothing for
 a tab agents may not see, and gives up after 200 ms):
@@ -52,6 +53,15 @@ a tab agents may not see, and gives up after 200 ms):
 ```json
 "hooks": { "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "~/.config/herdr-app/bin/herdr-browser hook" }] }] }
 ```
+
+## Agents can point things out
+
+With `browser_mark` an agent draws a box, a circle, an arrow or a label on a page, in its own tab or in yours while it
+drives. The marks lie over the page: you click and scroll right through them, and they follow what they mark. A mark on
+an element goes when the element goes, and stays through an address change within the page if the element is still
+there. Each goes away after 30 seconds. All of them go on a new page, when you step in, take the tab back or turn drives
+off, when the agent ends, and with **Clear marks** in the line above the toolbar. `herdr-panel shot` shows them; an
+agent's own `browser_screenshot` does not.
 
 ## Trade-offs
 
@@ -61,8 +71,16 @@ The native view is a separate window over a hole the panel leaves, as in [ios-si
   page while it is open.
 - A window of another app that covers a whole edge strip of the page trims the page; a window over a corner
   or the middle sits above it.
-- The native view has its own cookie store, kept between runs. Sign-ins copied from Chrome land there, and
-  every agent's tab group shares it.
+- The native view has its own cookie store, kept between runs. Sign-ins copied from Chrome land there. Each
+  agent's tab group gets its own cookie jar, kept until the group closes or the helper exits. A new jar starts with
+  a copy of your cookies for every site except `localhost`, `127.0.0.1` and `*.localhost`, so agents keep your
+  other sign-ins, but a localhost login (the same cookie names on every port) is per agent and never touches yours.
+- Click or type in a tab an agent is using (its own, or yours while it drives) and the agent stops in that tab until you
+  press Continue in the line above the toolbar. Scrolling and moving the pointer don't stop it.
+- When three things an agent does in a row change nothing (clicks, keys, scrolls, typing, scripts, page loads), its tab
+  pauses by itself. The line above the toolbar says what it tried, and Continue lets it go on. It looks at the page again
+  first, and an action that did nothing before runs only once more. Limits: three quick clicks in a tab of yours that
+  an agent drives, when they only start slow requests, and the same address loaded three times, count as stuck too.
 - Docked only: floating windows and panes inside tabs are not supported.
 
 ## How it works

@@ -77,6 +77,15 @@ Once installed, open any panel with its shortcut or the command palette:
 - The installer adds these bindings to `keys.json` (asking before overwriting any chord you already use), enables Browser's Cmd-click localhost links, and includes the `usage-limits` bar in **Herdr + mods** when installed.
 - See each mod's README ([browser](browser/README.md), [ios-sim](ios-sim/README.md), [atelier](atelier/README.md), [prs](prs/README.md), [sessions-sidebar](sessions-sidebar/README.md), [handoff](handoff/README.md), [herdr-chat](herdr-chat/README.md)) for mod-specific usage and CLI/MCP reference.
 
+### Working alongside an agent
+
+- **Step in:** click or type in a browser tab or simulator an agent is using, or change something on its Atelier canvas, and it stops there until you press **Continue**. Scrolling and moving the pointer do not stop it.
+- **Stuck:** after three actions in a row that change nothing, the agent stops by itself and the bar says what it tried.
+- **See the panel:** `herdr-panel shot` gives an agent a picture of the side panel as you see it, page included.
+- **Marks:** an agent can draw a box, circle, arrow or label over the page to show you what it means. Your clicks go through, and each mark goes away after 30 seconds, when you step in, or with **Clear marks**.
+
+This is about working together, not security: an agent that runs `xcrun simctl` or `adb` itself, or writes a board file directly, is not stopped. Each mod's README has the details.
+
 ## ⬇️ Installation
 
 Clone the repository and run `./install.sh` for any mod you want:
@@ -104,7 +113,7 @@ Options: `./install.sh [--connect-agents|--no-connect] <mod> [--home DIR]`
 - **`quest-pill`**: Installs the `quest-pill` mod and adds its floating block to the chat tab block of **Herdr + mods** and your panel layouts (idempotent; remove with `node quest-pill/install-layout.mjs <home> --remove`).
 - **`handoff`**: Installs the `handoff` mod, `herdr-handoff` CLI, `setup-agents.mjs`, and co-worker templates.
 - **`chat`**: Runs the vendored `herdr-chat/install.sh` against your Herdr home.
-- **`panel`**: Installs or updates only the shared side panel mods and the session-targeted `<home>/bin/herdr-panel` CLI (`open`, `take`, `release`, `list`). During a quest an agent may drive the tab you are looking at: the panel header names it with a **Take back** button, the Quest panel's **Tabs** view lists who uses which tab with a per-quest switch, the Simulator tools refuse a drive the map (`panel.owners`, mirrored in `data/panel/owners.json`) does not allow, the Atelier tools refuse reviewers and verifiers, and an agent's `open --url` / `--canvas` on your tab counts as a take. Not built yet: clicking and typing in your own Browser page, and the agent's named cursor (they need the browser helper). Requests are one file each in `data/panel/ask/`.
+- **`panel`**: Installs or updates only the shared side panel mods and the session-targeted `<home>/bin/herdr-panel` CLI (`open`, `take`, `release`, `list`, `shot`). `herdr-panel shot` saves a picture of the side panel as you see it, for an agent: Herdr's own drawing with the Browser, Atelier or Simulator page in its place. It never records the screen, so no other app can be in it. A Browser tab you did not share is a plain box, a popped-out Atelier is left out, and whatever is missing is said in the picture. `--window` takes the whole Herdr window, other chats included. The pictures are in your temp folder, readable by you only; each new one removes those older than an hour and all but the newest 20. Right after you switch tab or page it waits up to a second, until Herdr has drawn the change. Limits: a layout option that moves or resizes the panel's neighbours is not counted, so the place can be off by that much; with `--window`, a Browser mod docked outside the side panel is not covered; Browser's mobile view has square corners in the picture; another app's window over the panel is not shown; while someone types in the Browser's address field, it can show an older address than the page's, in the picture as on screen. During a quest an agent may drive the tab you are looking at: the panel header names it with a **Take back** button, the Quest panel's **Tabs** view lists who uses which tab with a per-quest switch, the Simulator tools refuse a drive the map (`panel.owners`, mirrored in `data/panel/owners.json`) does not allow, the Atelier tools refuse reviewers and verifiers, and an agent's `open --url` / `--canvas` on your tab counts as a take. In a Browser tab it drives, the agent clicks and types in your own page, and its named cursor shows there while it acts. Requests are one file each in `data/panel/ask/`.
 
 </details>
 

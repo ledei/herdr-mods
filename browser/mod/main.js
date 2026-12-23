@@ -4,7 +4,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
-import { exec, appHome, checking, notify, nextCommand, theme, settings, spaces, panes, shared, setShared, openOverlay, layout, window, run, focused } from "herdr";
+import { exec, appHome, checking, notify, nextCommand, theme, settings, spaces, panes, shared, setShared, openOverlay, layout, window, run, focused, terminals } from "herdr";
 import { devlog } from "./devlog.js";
 const log = devlog("browser");
 const LOADED = new Date().toISOString(); // module code runs once per source version: a new value means a reload
@@ -28,6 +28,8 @@ const KEYS_ID = JSON.stringify(BINDINGS); // part of the signature: a hot reload
 // Herdr can apply a keys.json change up to ~10 s late (its poll fallback when a file event is missed), and
 // that apply clears our bindings again: keep rebinding this long after the file changes.
 const KEYS_SETTLE = 12000;
+const MARKS = "panel.marks"; // {pause key: true} while an agent's marks are on that tab; every panel writes its own keys
+const CLEAR_MARKS = "panel.clearMarks"; // {tab: pause key, at}: the person pressed Clear marks in the bar
 const OPEN = "herdr-browser.open"; // {url, at}: a localhost link from a terminal (see link.js)
 
 const findNode = (n, id) => (n?.id === id ? n : (n?.children ?? []).map((c) => findNode(c, id)).find(Boolean));
@@ -138,6 +140,7 @@ export default class Browser extends View {
     } catch {}
     this.stopped = true; // no helper until this copy is drawn: a reload or a restart can come with the panel closed
     this.closedSeen = shared(CLOSED); // an earlier close is not news
+    this.clearedAt = shared(CLEAR_MARKS)?.at ?? 0;
     this.bindKeys(undefined, cx);
     if (checking()) return;
     log("init", { loaded: LOADED });
@@ -380,6 +383,7 @@ export default class Browser extends View {
     await ended;
     if (this.nsock === s) this.nsock = null;
     try { await s.close?.(); } catch {}
+    this.forgetHelper();
     this.shown = false;
     if (this.stale) {
       // A helper whose hello has no `v` is an older build that can't show groups. Stop that one only (found by
@@ -403,11 +407,13 @@ export default class Browser extends View {
     } else if (m.ev === "key") return this.nativeKey(m, cx);
     else if (m.ev === "groups") {
       this.groups = Array.isArray(m.groups) ? m.groups : [];
+      this.helper = m.helper;
       this.shownGroup = typeof m.shown === "string" ? m.shown : "user";
       this.view = m.view?.on ? m.view : null; // agents see the shown tab until view.until (a pick started it)
       const ids = new Set(this.groups.flatMap((g) => (g.tabs ?? []).map((t) => t.id)));
       for (const id of this.live.keys()) if (!ids.has(id)) this.live.delete(id);
       this.publishTabs();
+      this.syncMarks();
       this.syncPanelTabs(cx);
     } else if (m.ev === "tab") {
       if (typeof m.id !== "string") return;
@@ -489,8 +495,9 @@ export default class Browser extends View {
   }
 
   // Publishes user tab titles and active-tab agent browser tabs for panel-header.
+  // Only while connected: an old helper's id would tell panel-header that a live pause is of an earlier run, and end it.
   publishTabs() {
-    if (!Array.isArray(this.groups)) return;
+    if (!this.nsock || !Array.isArray(this.groups)) return;
     const titles = {};
     let urlsDirty = false;
     for (const tab of this.groups.find((g) => g.id === "user")?.tabs ?? []) {
@@ -520,12 +527,47 @@ export default class Browser extends View {
         }
       }
     }
-    const next = { titles, agents };
+    // For the pause (panel/lib/owners.js): which helper run this is, and every agent's tabs, in all chats.
+    const own = this.groups.filter((g) => g.owner !== "user").flatMap((g) => (g.tabs ?? []).map((tab) => `browser-agent:${g.id}:${tab.id}`));
+    const next = { titles, agents, helper: this.helper, own };
     const key = JSON.stringify(next);
     if (key !== this.lastPublishedTabs) {
       this.lastPublishedTabs = key;
       setShared("browser.tabs", next);
     }
+  }
+
+  // The marks agents drew (browser_mark): tells the bar which tabs have some, and passes its Clear marks on.
+  syncMarks() {
+    const c = shared(CLEAR_MARKS), own = {};
+    const press = c?.at > this.clearedAt ? c.tab : null;
+    if (press) this.clearedAt = c.at;
+    if (!this.nsock || !Array.isArray(this.groups)) return;
+    const all = this.groups.some((g) => g.tabs?.some((t) => t.marks)) ? terminals() : [];
+    for (const g of this.groups) {
+      const ended = g.owner !== "user" && g.terminal && all.length > 0 && !all.some((t) => t.address === g.terminal && t.state !== "finished");
+      for (const tab of g.tabs ?? []) {
+        const key = g.owner === "user" ? tab.id : `browser-agent:${g.id}:${tab.id}`;
+        if (key === press || (ended && tab.marks)) this.nraw({ op: "clearMarks", id: tab.id });
+        if (tab.marks) own[key] = true;
+      }
+    }
+    this.publishMarks(own);
+  }
+  publishMarks(own) {
+    const was = shared(MARKS) ?? {};
+    const next = { ...Object.fromEntries(Object.entries(was).filter(([k]) => !k.startsWith("browser"))), ...own };
+    if (Object.keys(next).sort().join() !== Object.keys(was).sort().join()) setShared(MARKS, next);
+  }
+
+  // Its helper is gone. An agent may start the next one while this panel is hidden: the old id would make panel-header drop
+  // that one's pauses unanswered. Not known is fine: it takes them, and ends none.
+  forgetHelper() {
+    const { helper, own, ...rest } = shared("browser.tabs") ?? {};
+    if (!helper || helper !== this.helper) return; // another copy is connected to the next one
+    this.lastPublishedTabs = "";
+    setShared("browser.tabs", rest);
+    this.publishMarks({});
   }
 
   // Keeps herdr-web synchronized with the single tab selected in panel-header ("panel.active").
@@ -621,6 +663,10 @@ export default class Browser extends View {
     this.nraw({ op, ...(id ? { id } : {}), ...extra });
   }
 
+  // The person's own press in the toolbar, the address bar or a shortcut here: it pauses an agent that uses the tab. A page
+  // opened from a link or for an agent goes through tabOp or nraw, without the mark.
+  personOp(op, extra) { this.tabOp(op, { ...extra, person: true }); }
+
   // Where the page area is, in window units. Mouse events carry the panel's bounds; between them the panel is
   // assumed flush with the window's right and bottom edges (as the layout docks it), so a resize follows.
   trackBounds(e) {
@@ -686,6 +732,7 @@ export default class Browser extends View {
     if (!this.nsock) { this.rendered = false; return; }
     const bg = theme().background; // before opening tabs: an empty tab and the window show this until a page paints
     if (bg && bg !== this.sentBg && this.nsock === this.themeSock) { this.sentBg = bg; this.nraw({ op: "theme", bg }); }
+    this.syncMarks();
     this.syncPanelTabs(cx);
     this.openRequested();
     this.watchOverlays(cx);
@@ -724,7 +771,7 @@ export default class Browser extends View {
   navigate(text, cx) {
     const url = text.trim();
     if (!url) return;
-    this.tabOp("go", { url });
+    this.personOp("go", { url });
     this.handle.focus();
     cx.notify();
   }
@@ -749,8 +796,8 @@ export default class Browser extends View {
     if (!this.handle.is_focused()) return;
     const k = e.keystroke;
     if (k === "cmd-l") this.input.focus();
-    else if (k === "cmd-shift-r") this.tabOp("reloadHard");
-    else if (k === "cmd-r") this.tabOp("reload");
+    else if (k === "cmd-shift-r") this.personOp("reloadHard");
+    else if (k === "cmd-r") this.personOp("reload");
     else if (k === "cmd-shift-s") this.setSelect(!this.state.selecting, cx);
     else if (k === "cmd-shift-m") this.toggleDevice(cx);
     else if (e.key?.toLowerCase() === "escape" && this.state.selecting) this.setSelect(false, cx);
@@ -794,6 +841,7 @@ export default class Browser extends View {
   renderReal(cx) {
     const t = theme(), s = this.state;
     this.publishTabs();
+    this.syncMarks();
     this.syncPanelTabs(cx);
     const btn = (id, icon, enabled, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6)
       .text_color(t.dim).when(!enabled, (el) => el.opacity(0.4))
@@ -815,9 +863,9 @@ export default class Browser extends View {
     // An agent asked for the pick: say whose it is, so a click on the page isn't taken for the user's own.
     const pick = s.selecting && s.pickAgent ? `For ${s.pickAgent.length > 14 ? `${s.pickAgent.slice(0, 13)}…` : s.pickAgent}` : "Select";
     const bar = h_flex().h(BAR).flex_none().px(6).gap(2).items_center().border_b_1().border_color(t.border)
-      .child(btn("back", "back", live && s.canBack, () => this.tabOp("back")))
-      .child(btn("fwd", "forward", live && s.canForward, () => this.tabOp("forward")))
-      .child(btn("reload", "reload", live, () => this.tabOp("reload")))
+      .child(btn("back", "back", live && s.canBack, () => this.personOp("back")))
+      .child(btn("fwd", "forward", live && s.canForward, () => this.personOp("forward")))
+      .child(btn("reload", "reload", live, () => this.personOp("reload")))
       .child(div().id("url").relative().flex_1().min_w(0).h(26).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .child(Input.new(this.input).h_full().px(8).when(Boolean(live && s.view), (el) => el.pr(140)).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12.5))
         .when(Boolean(live && s.view), (el) => el.child(this.viewChip(t, s.view))))

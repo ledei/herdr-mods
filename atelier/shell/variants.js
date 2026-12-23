@@ -264,7 +264,7 @@ export function init({ layer, canvas, boardsUrl, boards, camera, page, showPage,
     if (cur) {
       acts.append(
         button('ghost', `Compare v${cur.n}`, () => showCompare({ file, ts: cur.ts, n: cur.n })),
-        button('ghost', 'Restore', async () => {
+        button('ghost restore', 'Restore', async () => {
           try { await post('/__agent/restore', { file, ts: cur.ts, expectSha: data.sha }); noteText = `${stem(file)} is back at v${cur.n}; what it was is the newest version`; } catch (e) { noteText = e.message; }
           renderPanel();
         }));
@@ -275,7 +275,7 @@ export function init({ layer, canvas, boardsUrl, boards, camera, page, showPage,
       r.querySelector('b').textContent = c.label;
       r.querySelector('i').textContent = clock(c.ts, true);
       r.title = `${c.label}, ${clock(c.ts, true)}`;
-      r.append(button('ghost small', 'Restore all', async () => {
+      r.append(button('ghost small restore', 'Restore all', async () => {
         try { noteText = restoredText(c.label, await post('/__agent/version', { action: 'restoreCheckpoint', id: c.id })); } catch (e) { noteText = e.message; }
         renderPanel();
       }));

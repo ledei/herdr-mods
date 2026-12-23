@@ -8,7 +8,8 @@
 // Pop-out: {op:"detach", frame?} makes the window a titled one of its own (frame: screen points, top-left origin) that
 // ignores rect/lease/hide; {op:"attach"}, closing it, Cmd-W or the shell's {type:"dock"} bring it back. The helper
 // sends {op:"mode", popped, frame?} on hello, on each change and when the popped window moves (frame: where it was
-// last popped, for the mod to keep). {op:"state"} answers {popped, titled, visible, frame} (tests). {op:"front"}.
+// last popped, for the mod to keep). {op:"view", ref} answers its asker alone, for `herdr-panel shot`: {png (base64), place:
+// {page, herdr}} with the page as the panel shows it, or {popped: true}, or {error}. {op:"state"} answers {popped, titled, visible, frame} (tests). {op:"front"}.
 // --standalone x,y,w,h (screen points, top-left origin) skips Herdr: the window sits at that rect while a tab exists
 // and the helper exits when its parent process does. Used by tests.
 import AppKit
@@ -486,7 +487,39 @@ func snapshot(_ m: [String: Any], _ web: WKWebView) {
   }
 }
 
-func handle(_ m: [String: Any]) {
+/// Where the page is, in points from the top left of Herdr's window (`herdr`: that window's size). Nil while it is not docked
+/// on screen.
+func pagePlace() -> [String: Any]? {
+  guard !popped, shown, win.isVisible, current != nil, let h = standaloneRect ?? herdrPid.flatMap({ herdrWindow($0)?.bounds }) else { return nil }
+  return ["page": frameJSON(topLeft(win.frame).offsetBy(dx: -h.minX, dy: -h.minY)), "herdr": ["w": h.width, "h": h.height]]
+}
+
+/// The page as the panel shows it: the shell and all it draws over the boards. A popped-out window is not in the panel.
+func view(_ c: NWConnection, _ m: [String: Any]) {
+  func reply(_ fields: [String: Any]) {
+    guard var line = try? JSONSerialization.data(withJSONObject: ["op": "view", "ref": m["ref"] ?? ""].merging(fields) { a, _ in a }) else { return }
+    line.append(10)
+    c.send(content: line, completion: .contentProcessed { _ in })
+  }
+  if popped { reply(["popped": true]); return }
+  guard let at = pagePlace(), let t = current else { reply(["error": "the canvas is not on screen now"]); return }
+  var done = false
+  func once(_ fields: [String: Any]) { if !done { done = true; reply(fields) } }
+  // While WebKit counts the page as hidden (off screen, covered) a snapshot sometimes never came. A script first may wake it;
+  // the time limit below is what keeps the asker from waiting for nothing.
+  t.web.evaluateJavaScript("0") { _, _ in
+    let cfg = WKSnapshotConfiguration()
+    cfg.afterScreenUpdates = true
+    t.web.takeSnapshot(with: cfg) { img, _ in
+      guard let png = img?.tiffRepresentation.flatMap({ NSBitmapImageRep(data: $0) })?.representation(using: .png, properties: [:]) else { once(["error": "the snapshot failed"]); return }
+      guard current === t, at as NSDictionary == pagePlace() as NSDictionary? else { once(["error": "the canvas moved"]); return }
+      once(["place": at, "png": png.base64EncodedString()])
+    }
+  }
+  DispatchQueue.main.asyncAfter(deadline: .now() + 3) { once(["error": "the canvas did not draw in 3 s"]) }
+}
+
+func handle(_ m: [String: Any], _ c: NWConnection) {
   guard let op = m["op"] as? String else { return }
   let id = (m["id"] as? String) ?? "t0"
   let target = tabs[id] ?? current
@@ -519,6 +552,7 @@ func handle(_ m: [String: Any]) {
   case "state":
     send(["op": "state", "ref": m["ref"] ?? "", "popped": popped, "titled": win.styleMask.contains(.titled), "visible": win.isVisible,
           "frame": frameJSON(topLeft(win.frame))])
+  case "view": view(c, m)
   case "select": select(id)
   case "close":
     if let t = tabs.removeValue(forKey: id) { if current === t { current = nil }; t.web.removeFromSuperview(); t.web.stopLoading() }
@@ -548,7 +582,7 @@ func serve(_ c: NWConnection) {
             if m["op"] as? String == "hello", m["token"] as? String == token { authed.insert(ObjectIdentifier(c)); send(["op": "hello"]); sendMode(); for t in tabs.values { t.emit() } } else { c.cancel() }
             return
           }
-          handle(m)
+          handle(m, c)
         }
       }
       if done || err != nil { DispatchQueue.main.async { authed.remove(ObjectIdentifier(c)); conns.removeAll { $0 === c } }; c.cancel(); return }

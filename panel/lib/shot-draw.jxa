@@ -1,0 +1,43 @@
+// Draws the picture of `herdr-panel shot` (shot.mjs says what goes where): Herdr's own drawing, the page over it, plain boxes
+// with words, cut to `crop`. Run by osascript, so AppKit does the drawing. Rects are pixels of the base, from its top left.
+ObjC.import("AppKit");
+
+function run([file]) {
+  const spec = JSON.parse($.NSString.stringWithContentsOfFileEncodingError(file, $.NSUTF8StringEncoding, null).js);
+  const { crop } = spec, W = Math.round(crop.w), H = Math.round(crop.h);
+  const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
+    null, W, H, 8, 4, true, false, $.NSCalibratedRGBColorSpace, 0, 0).bitmapImageRepByRetaggingWithColorSpace($.NSColorSpace.sRGBColorSpace);
+  const g = $.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep);
+  $.NSGraphicsContext.setCurrentContext(g);
+  g.imageInterpolation = $.NSImageInterpolationHigh;
+  const rect = (r) => $.NSMakeRect(r.x - Math.round(crop.x), H - (r.y - Math.round(crop.y)) - r.h, r.w, r.h);
+  const color = (hex) => { const n = parseInt(hex.slice(1, 7), 16); return $.NSColor.colorWithSRGBRedGreenBlueAlpha((n >> 16) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255, 1); };
+  const image = (path, r) => {
+    const img = $.NSBitmapImageRep.imageRepWithContentsOfFile(path);
+    if (img.isNil()) throw new Error("a picture could not be read");
+    img.drawInRectFromRectOperationFractionRespectFlippedHints(rect(r), $.NSZeroRect, $.NSCompositingOperationSourceOver, 1, false, $({}));
+  };
+  image(spec.base, { x: 0, y: 0, ...spec.size });
+  for (const p of spec.pages) {
+    $.NSGraphicsContext.saveGraphicsState;
+    $.NSBezierPath.bezierPathWithRect(rect(p.clip)).addClip;
+    if (p.bg) { color(p.bg).set; $.NSRectFill(rect(p.clip)); }
+    image(p.png, p.page);
+    $.NSGraphicsContext.restoreGraphicsState;
+  }
+  for (const b of spec.boxes) {
+    color("#2b2b2b").set;
+    $.NSRectFill(rect(b.rect));
+    const look = $.NSMutableDictionary.alloc.init;
+    look.setObjectForKey($.NSFont.systemFontOfSize(13 * spec.scale), $.NSFontAttributeName);
+    look.setObjectForKey(color("#ffffff"), $.NSForegroundColorAttributeName);
+    // Centred by its size: $.NSTextAlignmentCenter has the Intel value here, which is right-aligned on Apple silicon.
+    const text = $(b.text), most = $.NSMakeSize(Math.max(1, b.rect.w - 16 * spec.scale), 1e5);
+    const size = text.boundingRectWithSizeOptionsAttributes(most, $.NSStringDrawingUsesLineFragmentOrigin, look).size;
+    const w = Math.ceil(size.width), h = Math.min(b.rect.h, Math.ceil(size.height));
+    text.drawWithRectOptionsAttributes(rect({ x: b.rect.x + (b.rect.w - w) / 2, y: b.rect.y + (b.rect.h - h) / 2, w, h }), $.NSStringDrawingUsesLineFragmentOrigin, look);
+  }
+  g.flushGraphics;
+  if (!rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({})).writeToFileAtomically(spec.out, true)) throw new Error("the picture could not be written");
+  return "";
+}

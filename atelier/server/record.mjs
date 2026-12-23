@@ -146,15 +146,17 @@ function checkSteps(steps) {
   return steps;
 }
 // Each step, then a wait until the board is still (as atelier_play), while the frames are taken. Stops at the first
-// failure or at the end of the recording; the rest come back as not run.
-async function runSteps(exec, list, end) {
+// failure or at the end of the recording; the rest come back as not run. step: as in play.mjs.
+async function runSteps(exec, list, end, step) {
   const out = [];
   for (let i = 0; i < list.length; i++) {
+    await step?.(i, list.length, out, list[i]);
     if (end - Date.now() < 300) { for (const s of list.slice(i)) out.push({ do: s.do, ok: false, run: false, error: 'not run: the recording ended first' }); break; }
     let r;
     try { r = (await exec('play', { steps: [list[i]] })).steps[0]; } catch (e) { r = { do: list[i].do, ok: false, error: String(e.message || e) }; }
     if (r.ok) { try { const w = await exec('wait', { timeoutMs: Math.min(Math.max(end - Date.now(), 300), 5000) }); r.settled = w.settled; } catch { /* the step ran */ } }
     out.push(r);
+    if (r.ok) await step?.ran(i + 1, list.length, out, list[i]);
     if (!r.ok) { for (const s of list.slice(i + 1)) out.push({ do: s.do, ok: false, run: false, error: 'not run: a step before it failed' }); break; }
   }
   return out;
@@ -183,14 +185,15 @@ export function createRecord({ thumbs, ask, shellAlive, helperShots }) {
     const { now: t0 } = await exec('events', { since: 9e15, watchMs: ms + 1000 });
     return { exec, t0 };
   }
-  async function live({ exec, t0 }, ms, steps) {
-    const [filmed, played] = await Promise.allSettled([exec('frames', { ms, every: EVERY }, ms + 20000), runSteps(exec, steps, t0 + ms)]);
+  async function live({ exec, t0 }, ms, steps, step) {
+    const [filmed, played] = await Promise.allSettled([exec('frames', { ms, every: EVERY }, ms + 20000), runSteps(exec, steps, t0 + ms, step)]);
     if (filmed.status === 'rejected') throw filmed.reason;
     const shot = filmed.value;
     // Every frame the shell names leaves the helper's folder, read in or not.
     const list = Array.isArray(shot?.frames) ? shot.frames.slice(0, 100) : [];
     let pngs;
     try { pngs = list.map((f) => read(f, t0)); } finally { for (const f of list) if (REF.test(f?.ref ?? '')) fs.rmSync(path.join(helperShots, `${f.ref}.png`), { force: true }); }
+    if (played.status === 'rejected') throw played.reason; // the person stepped in, or the agent is stuck
     const { events } = await exec('events', { since: t0 - 1 });
     return { runner: typeof shot?.runner === 'string' ? shot.runner.slice(0, 40) : 'live', t0, pngs, events, steps: played.value };
   }
@@ -225,7 +228,7 @@ export function createRecord({ thumbs, ask, shellAlive, helperShots }) {
 
   /** b: {board, seconds? 2-10 (default 5), steps?, runner? "live"|"headless"}. Live when the panel is open, falling back
    *  to headless when the shell cannot film it (not the native view, the board not on screen) unless runner is "live". */
-  async function record(c, b, { preview = false } = {}) {
+  async function record(c, b, { preview = false, step } = {}) {
     const file = b.board;
     c.file(file);
     if (!c.read().obj.boards[file]) fail(404, 'no such board in canvas.json');
@@ -237,7 +240,7 @@ export function createRecord({ thumbs, ask, shellAlive, helperShots }) {
     if (b.runner !== 'headless' && shellAlive(c.id)) {
       let ready = null;
       try { ready = await liveReady(c, file, ms); } catch (e) { if (b.runner === 'live') throw e; why = String(e.message || e).slice(0, 200); }
-      if (ready) r = await live(ready, ms, steps);
+      if (ready) r = await live(ready, ms, steps, step);
     } else if (b.runner === 'live') fail(409, 'Atelier is not open, so there is no live board; use runner "headless"');
     r ||= await headless(c, file, ms, steps);
     if (!r.pngs.length) fail(502, 'no frame was taken');
@@ -282,7 +285,7 @@ export function mountRecord(ctx) {
   function handle(req, res, url) {
     const p = url.pathname;
     if (req.method !== 'POST' || (p !== '/__agent/record' && p !== '/__atelier/record')) return false;
-    readJson(req).then((b) => rec.record(canvasOf(b.canvas), b, { preview: p === '/__atelier/record' })).then((out) => sendJson(res, 200, out), (e) => {
+    readJson(req).then((b) => rec.record(canvasOf(b.canvas), b, { preview: p === '/__atelier/record', step: req.step })).then((out) => sendJson(res, 200, out), (e) => {
       if (res.headersSent) return res.end();
       sendJson(res, e.status || 500, { error: String(e.message || e), ...(e.extra || {}) });
     });

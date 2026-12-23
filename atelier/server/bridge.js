@@ -5,7 +5,9 @@
 // top-level) the bridge answers nothing and emits nothing.
 //   parent → frame {__atelier:'req', id, op, args}     frame → parent {__atelier:'res', id, result} | {…, error}
 //   frame → parent {__atelier:'event', type:'__dc_booted', rootName, mounted} and {…, type:'__dc_render_errors', errors}
+//   frame → parent {…, type:'follow', places} when an element an agent marked moved (op follow)
 //   frame → parent {__atelier:'esc'} on an Escape keydown (no other key)
+//   frame → parent {__atelier:'person'} on the person's own press or key; the shell counts it while playing (shell/stepin.js). An agent's step is untrusted
 // Ids use Claude's grammar (view-state.md): "<File>.dc.html#<tid>:<path>[@k]", path from the runtime's annotated
 // template (never from rendered child indices), @k the k-th rendered repeat of a template element inside sc-for.
 // An element inside a <dc-import> is reported as the importing file's dc-import element.
@@ -21,7 +23,9 @@
   // ---------- captured before the runtime loads ----------
   const log = { console: [], failedLoads: [] };
   const ring = []; // [{t, kind:'console'|'missing', text}], the last 200, for logs({since})
+  let heard = 0; // console lines, requests and presses into a text field so far, for mark()
   const add = (list, t) => {
+    heard++;
     ring.push({ t: Date.now(), kind: list === log.failedLoads ? 'missing' : 'console', text: clip(t, 300) });
     if (ring.length > 200) ring.shift();
     if (list.length < 20) list.push(clip(t, 300));
@@ -35,6 +39,8 @@
     if (t && t !== window && (t.src || t.href)) add(log.failedLoads, t.src || t.href);
     else add(log.console, (e.message || 'Script error') + (e.filename ? ` (${e.filename.split('/').pop()}:${e.lineno})` : ''));
   }, true);
+  for (const k of ['log', 'info', 'debug']) { const c = console[k]; console[k] = (...a) => { heard++; return c.apply(console, a); }; }
+  for (const [o, k] of [[window, 'fetch'], [XMLHttpRequest.prototype, 'send'], [navigator, 'sendBeacon']]) { const f = o[k]; o[k] = function (...a) { heard++; return f.apply(this ?? o, a); }; }
   addEventListener('unhandledrejection', (e) => add(log.console, 'unhandledrejection: ' + str(e.reason)));
 
   // Tweaks' motion preview (op "motion"): an animation speed for every animation, and Reduce motion, which answers
@@ -60,7 +66,7 @@
   const PATH_RE = /^\d{1,2}(?:\/\d{1,2}){0,8}$/;
   const ID_RE = /^((?:[A-Za-z0-9_.!~*'()-]|%[0-9A-F]{2}){1,200}\.dc\.html)#(\d{1,4})(?::(\d{1,2}(?:\/\d{1,2}){0,8}))?(?:@(\d{1,3}))?$/;
   let tplCache = { src: null, map: new Map() };
-  // tid → {tag, path, inFor}, parsed from __dcAnnotatedTemplate(root) (re-parsed when a hot swap changes it).
+  // tid → {tag, path, inFor, el (in the inert copy)}, parsed from __dcAnnotatedTemplate(root) (re-parsed when a hot swap changes it).
   function template() {
     let src = null;
     try { src = window.__dcAnnotatedTemplate?.(rootName()) ?? null; } catch { /* not booted */ }
@@ -73,7 +79,7 @@
         [...parent.children].forEach((el, i) => {
           const p = prefix === null ? String(i) : `${prefix}/${i}`;
           const tag = el.localName.replace(/^sc-helmet$/, 'helmet').replace(/^sc-raw-/, '');
-          map.set(el.getAttribute('data-dc-tpl'), { tag, path: p, inFor });
+          map.set(el.getAttribute('data-dc-tpl'), { tag, path: p, inFor, el });
           walk(el, p, inFor || tag === 'sc-for');
         });
       })(t.content, null, false);
@@ -137,6 +143,9 @@
   const post = (msg) => { if (UI && framed) window.parent.postMessage(msg, UI); };
   // Esc while a click in Play mode left the keys with this frame: the shell's own Esc (clear the selection, else out of full screen).
   addEventListener('keydown', (e) => { if (e.key === 'Escape' && e.isTrusted && !e.target?.closest?.('input, textarea, select, [contenteditable]')) post({ __atelier: 'esc' }); }, true);
+  const person = (e) => { if (e.isTrusted && (e.type === 'pointerdown' ? e.button === 0 : !['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Fn', 'Escape'].includes(e.key))) post({ __atelier: 'person' }); };
+  addEventListener('pointerdown', person, true);
+  addEventListener('keydown', person, true);
   const errorBoxes = () => [...document.querySelectorAll('.sc-logic-error, .sc-placeholder-error')].map((x) => clip(x.textContent, 300)).slice(0, 10);
   const renderErrors = () => [...new Set([...errorBoxes(), ...log.console.filter((t) => /\[dc-runtime\]|render error|compile FAILED/.test(t))])].slice(0, 10);
   let isBooted = false;
@@ -225,8 +234,10 @@
   const mouse = (o, type) => ({ bubbles: true, cancelable: true, composed: true, view: window, clientX: o.x, clientY: o.y, screenX: o.x, screenY: o.y, button: 0, buttons: type === 'down' ? 1 : 0, detail: 1 });
   const ptr = (o, type, kind) => ({ ...mouse(o, type), pointerId: 1, isPrimary: true, pointerType: kind, width: 1, height: 1, pressure: type === 'down' ? 0.5 : 0 });
   const FOCUSABLE = 'a[href], button, input, select, textarea, [tabindex], [contenteditable=""], [contenteditable="true"]';
+  const NOTEXT = /^(button|submit|reset|image|checkbox|radio|file|range|color|hidden)$/;
   function press(o, kind) { // pointerdown, mousedown, (focus), pointerup, mouseup, click: what a real click or tap sends
-    const t = o.hit;
+    const t = o.hit, f = t.closest('input, textarea, [contenteditable=""], [contenteditable="true"]') ?? t.closest('label')?.control;
+    if (f && !f.disabled && !f.readOnly && !NOTEXT.test(f.type) && f.localName !== 'select') heard++; // into a text field: a change for mark(), as a step may not move the focus
     t.dispatchEvent(new PointerEvent('pointerover', ptr(o, 'move', kind)));
     t.dispatchEvent(new PointerEvent('pointerdown', ptr(o, 'down', kind)));
     if (t.dispatchEvent(new MouseEvent('mousedown', mouse(o, 'down')))) t.closest(FOCUSABLE)?.focus({ preventScroll: true });
@@ -496,6 +507,26 @@
       let stateSha = null; try { stateSha = await sha(stateJson(host().logic.state)); } catch { /* no logic state */ }
       return { stateSha, screen: screen() };
     },
+    // {} → {mark}: a hash that stays the same while nothing on the board changed, for the pause of a stuck agent. The whole
+    // DOM, field values, focus and caret, scroll, media, the logic state, storage, console lines, requests, presses into text fields. null when
+    // the board shows what cannot be read (a canvas, a frame, a plugin).
+    async mark() {
+      await booted;
+      const all = [...document.querySelectorAll('*')];
+      if (all.some((el) => /^(canvas|iframe|object|embed)$/.test(el.localName) && shown(el))) return { mark: null };
+      const f = document.activeElement, sel = getSelection(), at = (n) => (n ? all.indexOf(n.nodeType === 1 ? n : n.parentElement) : -1);
+      const store = (k) => { try { return JSON.stringify(window[k]); } catch { return ''; } };
+      let state = ''; try { state = stateJson(host().logic.state); } catch { /* no logic state */ }
+      const parts = [heard, location.href, document.documentElement.outerHTML, state, store('localStorage'), store('sessionStorage'), document.cookie,
+        at(f), f?.selectionStart, f?.selectionEnd, at(sel.anchorNode), sel.anchorOffset, at(sel.focusNode), sel.focusOffset, scrollX, scrollY];
+      all.forEach((el, i) => {
+        if (el.scrollTop || el.scrollLeft) parts.push(i, el.scrollTop, el.scrollLeft);
+        if ('value' in el || 'checked' in el) parts.push(i, el.value, el.checked, el.selectedIndex);
+        if (el instanceof HTMLMediaElement) parts.push(i, el.currentTime, el.paused, el.volume, el.muted);
+        if (el.popover && el.matches(':popover-open')) parts.push(i, 'open');
+      });
+      return { mark: await sha(JSON.stringify(parts)) };
+    },
     // Tweaks. {} or {get:true} → {meta, values (in effect), changed (those not at the file's default), presets?};
     // {set:{key: value}}: a live preview merged with the earlier ones, nothing written; {reset:true}: the defaults again.
     async props({ set, reset } = {}) {
@@ -572,6 +603,52 @@
     if (Number(watchMs) > 0) { watching = Date.now() + Math.min(Number(watchMs), 30000); if (!watchTimer) { lastState = null; watchState(); } }
     const errors = ring.filter((e) => e.t > from).map((e) => (e.kind === 'missing' ? { t: e.t, type: 'missing', url: e.text } : { t: e.t, type: 'error', text: e.text }));
     return { now: Date.now(), events: [...evlog.filter((e) => e.t > from), ...errors].sort((x, y) => x.t - y.t) };
+  };
+
+  // ---------- the marks an agent drew (shell/marks.js) ----------
+  // {items: [{n, id, sig?}]}, all of them each time → [{n, sig, box: [x, y, w, h] | null (not in sight) | gone: true}], and again
+  // as an event while one moves. Looks at the page once a frame, only while there are items, and changes nothing in it.
+  let followed = [], followRaf = 0, followSaid = '';
+  const sigOf = (id) => { const i = template().get(ID_RE.exec(id)?.[2]); return i ? `${i.tag} ${clip(i.el.textContent, 200)}` : null; };
+  // The part of el the person can see: cut by the board and by what scrolls or clips it.
+  function inSight(el) {
+    if (covered(el)) return null;
+    let { left: l, top: t, right: r, bottom: b } = el.getBoundingClientRect(), pos = getComputedStyle(el).position;
+    const cut = (x) => { l = Math.max(l, x.left); t = Math.max(t, x.top); r = Math.min(r, x.right); b = Math.min(b, x.bottom); };
+    for (let p = el.parentElement; p && p !== document.body && pos !== 'fixed'; p = p.parentElement) {
+      const cs = getComputedStyle(p);
+      if (pos === 'absolute' && cs.position === 'static' && cs.transform === 'none') continue; // placed by one further out
+      if (cs.overflowX !== 'visible' || cs.overflowY !== 'visible') cut(p.getBoundingClientRect());
+      pos = cs.position;
+    }
+    cut({ left: 0, top: 0, right: innerWidth, bottom: innerHeight });
+    return r - l > 1 && b - t > 1 ? [l, t, r - l, b - t].map((v) => Math.round(v * 10) / 10) : null;
+  }
+  function places() {
+    const now = performance.now();
+    return followed.map((f) => {
+      if (!f.el?.isConnected) {
+        f.el = null;
+        try { if (f.sig === sigOf(f.id)) f.el = byId(f.id); } catch { /* not there any more */ }
+      }
+      if (f.el) { f.lost = 0; return { n: f.n, sig: f.sig, box: inSight(f.el) }; }
+      f.lost ||= now; // a list drawn anew, or a board that starts, has it back in a moment
+      return now - f.lost > 1000 ? { n: f.n, gone: true } : { n: f.n, sig: f.sig, box: null };
+    });
+  }
+  function followOn() {
+    const is = places(), said = JSON.stringify(is);
+    if (said !== followSaid) { followSaid = said; post({ __atelier: 'event', type: 'follow', places: is }); }
+    followRaf = followed.length ? requestAnimationFrame(followOn) : 0;
+  }
+  ops.follow = async ({ items } = {}) => {
+    await booted;
+    if (!Array.isArray(items) || items.length > 20) throw new Error('items must be a list of at most 20');
+    followed = items.map((i) => ({ n: i.n, id: String(i.id), sig: i.sig ?? sigOf(String(i.id)), el: null, lost: 0 }));
+    const is = places();
+    followSaid = JSON.stringify(is);
+    if (followed.length && !followRaf) followRaf = requestAnimationFrame(followOn);
+    return is;
   };
 
   // Opened top-level (atelierd's headless runner over CDP), nothing can post to the bridge: the runner calls this.

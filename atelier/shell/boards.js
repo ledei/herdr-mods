@@ -34,7 +34,7 @@ async function shrink(blob, w, h) {
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
 
 /** layer: the transformed layer; onChange(kind, board): 'live' | 'errors' | 'swapped' | 'painted' | 'esc' (pressed in a board)
- *  | 'play' (its strip's Play pill). */
+ *  | 'play' (its strip's Play pill) | 'follow' (where the elements an agent marked are now). */
 // Each board frame gets its own origin, <key>.localhost on the boards port (it resolves to loopback), so one board's
 // script cannot reach into another's frame and post as it. key: the board's file, plus the version for a variant.
 // atelierd serves a board's document only on the origin made for it (server/boards.mjs boardLabel, the same hash).
@@ -329,7 +329,8 @@ export function createBoards({ layer, canvas, boardsUrl, camera, onChange }) {
     if (m.type === '__dc_booted') {
       b.booted = true; b.endLoad?.(); mark(b); onChange('live', b);
       ask(b, 'status', {}).then((st) => setErrors(b, st.renderErrors, st.consoleErrors), () => {});
-    } else if (m.type === '__dc_render_errors' && Array.isArray(m.errors)) setErrors(b, m.errors, b.consoleErr);
+    } else if (m.type === 'follow') onChange('follow', b, m.places);
+    else if (m.type === '__dc_render_errors' && Array.isArray(m.errors)) setErrors(b, m.errors, b.consoleErr);
   });
   // Render errors (pushed by the bridge) and console errors (read with status once it booted), up to 10.
   function setErrors(b, render = [], consoleErr = []) {

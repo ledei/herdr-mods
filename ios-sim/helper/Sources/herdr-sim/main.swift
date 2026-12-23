@@ -2,6 +2,7 @@
 // Lifecycle (list/boot/shutdown/launch/open-url) shells out to simctl; screenshot/input/describe use FBSimulatorControl.
 // shortcut: hand-rolled argument parsing (flags may appear anywhere before `--`), no swift-argument-parser.
 import AppKit
+import CryptoKit
 import FBControlCore
 import FBSimulatorAX
 import FBSimulatorControl
@@ -17,6 +18,7 @@ Device = UDID or name. --device is required for commands that act on a device; s
   list [--json]                         devices: name, udid, runtime, state
   boot <device> | shutdown <device>
   screenshot [--device D] <out.png>     prints path and point size
+  mark --device <udid>                  a hash of the screen without the status bar: the same while nothing on it changes
   tap [--device D] <x> <y>
   swipe [--device D] <x1> <y1> <x2> <y2> [--duration s]
   button [--device D] home|lock|siri|side|volumeUp|volumeDown
@@ -153,6 +155,11 @@ func send(_ udid: String, _ e: SimulatorHIDEvent) async throws {
   try await hid.send(event: e, logger: logger)
 }
 
+/// How the display is turned now. Not from a new attachment: its `initialConfiguration` does not tell of a turn.
+func turned(_ sim: Simulator) async throws -> SimulatorDisplayRotation {
+  try await sim.displays.configuration().activeGeometry().rotation
+}
+
 /// The current screen as a CPU image, turned upright when the device is rotated.
 func screenImage(_ sim: Simulator) async throws -> CGImage {
   let att = try await sim.framebuffer.connect().attach()
@@ -165,13 +172,12 @@ func screenImage(_ sim: Simulator) async throws -> CGImage {
     timeout.cancel()
   }
   guard let s = surface else { throw Fail(msg: "no framebuffer surface (is the screen on?)") }
+  let turn = try? await turned(sim)
   IOSurfaceLock(s, .readOnly, nil)
   defer { IOSurfaceUnlock(s, .readOnly, nil) }
   // shortcut: CPU readback through CIImage; fine for screenshots, not for streaming (that is T2's IOSurface sharing).
   var ci = CIImage(ioSurface: s)
-  if let r = try? att.initialConfiguration?.activeGeometry().rotation, r != .upright {
-    ci = ci.oriented(forExifOrientation: r.exifOrientation)
-  }
+  if let turn, turn != .upright { ci = ci.oriented(forExifOrientation: turn.exifOrientation) }
   guard let cg = CIContext().createCGImage(ci, from: ci.extent) else { throw Fail(msg: "could not read the screen") }
   return cg
 }
@@ -181,11 +187,22 @@ func writePNG(_ cg: CGImage, _ path: String) throws {
   try png.write(to: URL(fileURLWithPath: path))
 }
 
-func screenshot(_ sim: Simulator, _ path: String) async throws -> String {
+func screenshot(_ sim: Simulator, _ path: String) async throws -> (w: Double, h: Double, scale: Double) {
   let cg = try await screenImage(sim)
   try writePNG(cg, path)
-  let p = try pointSize(sim)
-  return "\(path) \(Int(p.w))x\(Int(p.h)) points (\(cg.width)x\(cg.height) pixels, scale \(Int(p.scale)))"
+  let k = try pointSize(sim).scale
+  return (Double(cg.width) / k, Double(cg.height) / k, k)
+}
+
+/// A hash of the screen's pixels, to tell whether an action changed anything. Without the status bar: its clock, battery and
+/// signal change by themselves. Its height is not in the screen info: 62 pt covers every iPhone with a notch or island,
+/// 32 pt an iPad, 20 pt the rest; a phone on its side shows none.
+func mark(_ sim: Simulator) async throws -> String {
+  let cg = try await screenImage(sim), scale = try pointSize(sim).scale
+  let (w, h) = (Double(cg.width) / scale, Double(cg.height) / scale)
+  let bar = min(w, h) >= 700 ? 32.0 : w > h ? 0 : h > 750 ? 62 : 20
+  guard let px = cg.dataProvider?.data as Data? else { throw Fail(msg: "could not read the screen") }
+  return SHA256.hash(data: px.dropFirst(Int(bar * scale) * cg.bytesPerRow)).map { String(format: "%02x", $0) }.joined()
 }
 
 /// The smallest accessibility element under a point (in on-screen points), skipping the app itself.
@@ -221,8 +238,7 @@ func element(at x: Double, _ y: Double, in sim: Simulator, imagePath: String?) a
   var out: [String: Any] = ["type": e["type"] ?? NSNull(), "label": e["label"] ?? NSNull(), "identifier": e["identifier"] ?? NSNull(), "frame": f]
   if let imagePath {
     let cg = try await screenImage(sim)
-    let screenWidth = ((json["screen"] as? [String: Any])?["width"] as? NSNumber)?.doubleValue ?? Double(cg.width)
-    let k = Double(cg.width) / screenWidth
+    let k = try pointSize(sim).scale
     let rect = CGRect(x: f["x"]! * k, y: f["y"]! * k, width: f["width"]! * k, height: f["height"]! * k).integral
     guard let crop = cg.cropping(to: rect) else { throw Fail(msg: "element is off screen") }
     try writePNG(crop, imagePath)
@@ -318,14 +334,14 @@ do {
     if device == nil && !["screenshot", "describe"].contains(cmd) {
       fail("\(cmd) acts on a device: pass --device <udid or name> (see herdr-sim list)")
     }
+    if cmd == "mark" { print(try await mark(try connect(device!))); break }  // by UDID: listing the devices takes longer than the hash
     let d = try resolve(device, needBooted: true)
     switch cmd {
     case "screenshot":
       guard args.count == 1 else { fail("usage: screenshot [--device D] <out.png>") }
       let sim = try connect(d.udid)
-      let s = try await screenshot(sim, args[0])
-      let p = try pointSize(sim)
-      out(s, ["path": args[0], "pointWidth": p.w, "pointHeight": p.h, "scale": p.scale])
+      let p = try await screenshot(sim, args[0])
+      out("\(args[0]) \(Int(p.w))x\(Int(p.h)) points (\(Int(p.w * p.scale))x\(Int(p.h * p.scale)) pixels, scale \(Int(p.scale)))", ["path": args[0], "pointWidth": p.w, "pointHeight": p.h, "scale": p.scale])
     case "tap":
       let n = nums(2)
       try await send(d.udid, .tapAt(x: n[0], y: n[1], duration: 0.05))

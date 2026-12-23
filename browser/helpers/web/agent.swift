@@ -20,6 +20,7 @@ final class Job {
   var done = false
   var guarded = false
   var onDone: (() -> Void)?
+  var ran: (([String: Any], @escaping ([String: Any]) -> Void) -> Void)? // a try that ran: `tryRan` may change its answer
   init(conn: Conn, id: Any, tool: String, args: [String: Any]) { self.conn = conn; self.id = id; self.tool = tool; self.args = args }
   func reply(_ data: Any) { finish(["ok": true, "data": data]) }
   func fail(_ e: String) { finish(["ok": false, "error": oneLine(e)]) }
@@ -27,11 +28,12 @@ final class Job {
   private func finish(_ r: [String: Any]) {
     guard !done else { return }
     done = true
-    let send = { [self] in
+    let answer = { [self] (r: [String: Any]) in
       var m = r; m["ev"] = "res"; m["id"] = id
       conn.send(m)
       onDone?(); onDone = nil
     }
+    let send = { [self] in if r["ok"] as? Bool == true, let ran = ran { ran(r, answer) } else { answer(r) } }
     if guarded { clipEnd(send) } else { send() }
   }
 }
@@ -41,6 +43,7 @@ final class Job {
 var clipDepth = 0
 var clipSaved: [[(NSPasteboard.PasteboardType, Data)]] = []
 var clipCount = 0
+var clipWrites = 0 // how often a page wrote it: a copy counts as a change, see `markNow`
 func clipSave() {
   let pb = NSPasteboard.general
   clipSaved = (pb.pasteboardItems ?? []).map { it in it.types.compactMap { t in it.data(forType: t).map { (t, $0) } } }
@@ -51,6 +54,7 @@ func clipBegin() { if clipDepth == 0 { clipSave() }; clipDepth += 1 }
 func clipRestore() {
   let pb = NSPasteboard.general
   guard pb.changeCount != clipCount else { return }
+  clipWrites += 1
   pb.clearContents()
   let items = clipSaved.map { kept -> NSPasteboardItem in let it = NSPasteboardItem(); for (t, d) in kept { it.setData(d, forType: t) }; return it }
   if !items.isEmpty { pb.writeObjects(items) }
@@ -76,6 +80,7 @@ final class LogHandler: NSObject, WKScriptMessageHandler {
     guard let t = tabsById.values.first(where: { $0.web === m.webView }), let b = m.body as? [String: Any] else { return }
     // The page can post here too, so every field is checked; its entries are page data either way.
     func str(_ k: String) -> Any { (b[k] as? String).map { String($0.prefix(2048)) } ?? NSNull() }
+    if b["k"] as? String == "s" { t.heard += 1; return } // a request starts; the ring gets it when it ended
     if b["k"] as? String == "c" {
       let level = b["level"] as? String ?? ""
       t.record(&t.consoleRing, ["level": ["log", "info", "warn", "error", "debug", "exception"].contains(level) ? level : "log",
@@ -93,7 +98,7 @@ let logHandler = LogHandler()
 
 let toolLimit: [String: Double] = ["tabs": 15, "navigate": 30, "screenshot": 15, "ax": 15, "click": 15, "type": 15, "key": 15,
                                    "form_input": 15, "scroll": 15, "get_page_text": 15, "javascript": 12, "console": 15,
-                                   "network": 15, "wait": 30, "select_element": 120, "view": 15]
+                                   "network": 15, "wait": 30, "select_element": 120, "view": 15, "mark": 15]
 func limit(_ j: Job) -> Double { j.tool == "wait" ? min(30, max(0, num(j.args["timeout_ms"]) ?? 10000) / 1000) : toolLimit[j.tool] ?? 15 }
 func secs(_ s: Double) -> String { s == s.rounded() ? "\(Int(s))" : String(format: "%g", s) }
 
@@ -149,7 +154,6 @@ func run(_ g: Group, _ j: Job) {
     guard driveAllowed(g, id) else { j.fail(driveRefused); return }
     guard let x = groups["user"]?.tabs.first(where: { $0.id == id }) else { j.fail(driveGone(id)); return }
     t = x
-    cursorBegin(t, j)
   } else if let n = a["tab"] as? NSNumber {
     guard let x = g.tabs.first(where: { $0.num == n.intValue }) else { j.fail("no tab \(n.intValue); call tabs to list them"); return }
     t = x
@@ -158,6 +162,17 @@ func run(_ g: Group, _ j: Job) {
     t = x
   }
   j.tab = t
+  if acts.contains(j.tool) {
+    if let why = pausedReason(t, g) { j.fail(why); return }
+    tryComes(t, g, j) { act(t, g, j) }
+  } else if j.tool == "mark", let why = stoppedReason(t, g, j) { j.fail(why) // drawing needs the same permission, but is no try
+  } else { act(t, g, j) }
+}
+
+func act(_ t: Tab, _ g: Group, _ j: Job) {
+  let a = j.args
+  if ["ax", "screenshot", "get_page_text"].contains(j.tool) { t.looked = ms(Date()) }
+  if a["drive"] != nil { cursorBegin(t, j) }
   if ["click", "key", "type", "form_input", "javascript"].contains(j.tool) { clipBegin(); j.guarded = true }
   switch j.tool {
   case "navigate": navigate(t, j)
@@ -173,6 +188,7 @@ func run(_ g: Group, _ j: Job) {
   case "console": j.reply(["entries": t.consoleRing]); if a["clear"] as? Bool == true { t.consoleRing = [] }
   case "network": j.reply(["entries": t.networkRing]); if a["clear"] as? Bool == true { t.networkRing = [] }
   case "wait": waitText(t, j)
+  case "mark": drawMarks(t, g, j)
   default: j.fail("unknown tool \"\(j.tool)\"")
   }
 }
@@ -209,6 +225,7 @@ func tabsTool(_ g: Group, _ j: Job) {
   switch a["action"] as? String ?? "list" {
   case "list": break
   case "new":
+    if let no = replacesPaused(g) { j.fail(no); return }
     guard g.tabs.count < 9 else { j.fail("At most 9 tabs"); return }
     var url: URL?
     if let u = a["url"] as? String { guard let x = agentURL(u) else { j.fail(urlRefused); return }; url = x }
@@ -218,10 +235,12 @@ func tabsTool(_ g: Group, _ j: Job) {
   case "close":
     let n = id ?? g.active?.num ?? 0
     guard let t = g.tabs.first(where: { $0.num == n }) else { j.fail("no tab \(n)"); return }
+    if let p = pausedNow(t) { j.fail(refuse(p, t, g)); return }
     closeTab(t)
   case "select":
     guard let n = id else { j.fail("id is required"); return }
     guard let t = g.tabs.first(where: { $0.num == n }) else { j.fail("no tab \(n)"); return }
+    if t !== g.active, let no = replacesPaused(g) { j.fail(no); return }
     clipBegin(); j.guarded = true
     activate(t)
   case let x: j.fail("action must be list, new, close or select, not \"\(x)\""); return
@@ -250,15 +269,17 @@ func navigate(_ t: Tab, _ j: Job) {
   wait.nav = start()
 }
 
-func screenshot(_ t: Tab, _ j: Job, _ done: (([String: Any]) -> Void)? = nil) {
+/// One pixel per CSS px, or with `onScreen` as many as the page takes on the person's display. What lies over the page (the
+/// cursor) is not in it: a view of ours that should be, is drawn right after `img.draw`.
+func screenshot(_ t: Tab, _ j: Job, onScreen: Bool = false, _ done: (([String: Any]) -> Void)? = nil) {
   let w = t.web, b = w.bounds
   let cfg = WKSnapshotConfiguration()
   cfg.rect = b
-  let z = max(0.1, w.pageZoom)
+  let z = onScreen ? 1 / (w.window?.backingScaleFactor ?? 1) : max(0.1, w.pageZoom)
   let W = Int((b.width / z).rounded()), H = Int((b.height / z).rounded())
   cfg.snapshotWidth = NSNumber(value: Double(W))
   w.takeSnapshot(with: cfg) { img, err in
-    // Snapshots come at the screen's scale even with snapshotWidth: draw again at one pixel per CSS px.
+    // Snapshots come at the screen's scale even with snapshotWidth: draw again at the size wanted.
     guard let img = img, W > 0, H > 0, let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: W, pixelsHigh: H, bitsPerSample: 8, samplesPerPixel: 4,
                                                                     hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else {
       j.fail("screenshot failed: \(err?.localizedDescription ?? "no image")"); return
@@ -268,6 +289,11 @@ func screenshot(_ t: Tab, _ j: Job, _ done: (([String: Any]) -> Void)? = nil) {
     NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
     NSGraphicsContext.current?.imageInterpolation = .high
     img.draw(in: NSRect(x: 0, y: 0, width: W, height: H), from: .zero, operation: .copy, fraction: 1)
+    if onScreen, let l = t.marks, let cg = NSGraphicsContext.current?.cgContext { // the agents' own pictures leave the marks out
+      cg.translateBy(x: 0, y: CGFloat(H)); cg.scaleBy(x: CGFloat(W) / b.width, y: -CGFloat(H) / b.height)
+      NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: true)
+      l.draw(l.bounds)
+    }
     NSGraphicsContext.restoreGraphicsState()
     guard let png = rep.representation(using: .png, properties: [:]) else { j.fail("screenshot failed: no PNG"); return }
     let d: [String: Any] = ["data": png.base64EncodedString(), "w": W, "h": H, "mimeType": "image/png"]
@@ -300,6 +326,7 @@ func click(_ t: Tab, _ j: Job) {
   let flags = modFlags((a["mods"] as? NSNumber)?.intValue ?? 0)
   let go: (Double, Double) -> Void = { x, y in
     guard !pickingOn(t) else { j.fail(pickRefused); return }
+    if let g = j.group, let why = stoppedReason(t, g, j) { j.fail(why); return } // finding the ref took a moment
     let w = t.web
     w.noMenuUntil = Date().addingTimeInterval(limit(j) + 0.5) // a hung page's barrier never ends: the menu must come back
     let z = max(0.1, w.pageZoom) // CSS px to view points: a user tab in mobile view is zoomed
@@ -386,6 +413,9 @@ func keys(_ t: Tab, _ j: Job) {
   func press(_ i: Int) {
     guard i < ks.count else { j.reply([String: Any]()); return }
     guard !pickingOn(t) else { j.fail(pickRefused); return }
+    if let g = j.group, let why = stoppedReason(t, g, j) {
+      j.fail(i == 0 ? why : why.replacingOccurrences(of: "Nothing was done.", with: "\(i) of \(ks.count) keys were pressed, the rest were not.")); return
+    }
     let k = ks[i], w = t.web
     let key = k["key"] as? String ?? "", code = k["code"] as? String ?? "", mods = (k["mods"] as? NSNumber)?.intValue ?? 0
     var flags = modFlags(mods)
@@ -400,7 +430,7 @@ func keys(_ t: Tab, _ j: Job) {
                        charactersIgnoringModifiers: chars.lowercased(), isARepeat: false, keyCode: keyCodes[code] ?? 0)
     }
     guard let d = ev(.keyDown, now), let u = ev(.keyUp, now + 0.03) else { press(i + 1); return }
-    agentKeys.removeAll { Date().timeIntervalSince($0.at) > 10 }
+    agentKeys.removeAll { Date().timeIntervalSince($0.at) > 120 } // a page that hung hands them back late: not the person's
     agentKeys.append(AgentKey(d, w, chord)); agentKeys.append(AgentKey(u, w, nil))
     w.keyDown(with: d); w.keyUp(with: u)
     barrier(t, 2) { press(i + 1) }
@@ -418,6 +448,7 @@ func javascript(_ t: Tab, _ j: Job) {
   let probe = "return typeof (async function () { return (" + code + "\n) })"
   t.web.callAsyncJavaScript(probe, arguments: [:], in: nil, in: agentWorld) { r in
     guard live() else { return }
+    if let g = j.group, let why = stoppedReason(t, g, j) { j.fail(why); return }
     switch r {
     case .success: expression()
     case .failure(let e):
@@ -495,6 +526,7 @@ func selectElement(_ g: Group, _ j: Job) {
   guard g.id == shownGroup, let cur = current else {
     j.fail("select_element needs the herdr Browser panel to show your tabs; it shows another browser now (it follows the herdr tab the user looks at)"); return
   }
+  if let p = pausedNow(cur) { j.fail(refuse(p, cur, g)); return }
   g.inflight += 1; g.used = Date()
   j.onDone = { g.inflight -= 1; g.used = Date(); g.lastDone = Date() }
   if pickWaiters.isEmpty { toPanels(["ev": "selecting", "on": true, "agent": j.conn.name], legacy: false) }
@@ -519,6 +551,28 @@ func selectElement(_ g: Group, _ j: Job) {
 
 // MARK: view (§8): what the user sees in the panel, on a tab the user pointed at. Read-only: no input, no script.
 
+/// Where the page is, for `herdr-panel shot`, in points from the top left of Herdr's window: `page` the web view (inset in
+/// mobile view), `clip` our window, the part of it on screen, `bg` its colour around the page, `herdr` Herdr's window, `tab`
+/// which tab it is, as the panel names it, `changed` when the panel last showed something else (ms). Nil while the page is not on screen; a hidden tab has none.
+func pagePlace(_ t: Tab) -> [String: Any]? {
+  guard winShown, t.web.window === win, let h = herdrWindow()?.bounds, let c = win.contentView else { return nil }
+  let screenH = NSScreen.screens.first?.frame.height ?? 0
+  noteShown()
+  func box(_ r: NSRect) -> [String: Double] {
+    let s = win.convertToScreen(c.convert(r, to: nil))
+    return ["x": s.minX - h.minX, "y": screenH - s.maxY - h.minY, "w": s.width, "h": s.height]
+  }
+  return ["page": box(t.web.frame), "clip": box(c.bounds), "bg": hexOf(win.backgroundColor), "tab": pauseKey(t), "changed": shownChanged, "herdr": ["w": h.width, "h": h.height]]
+}
+
+/// When what the panel shows, or whether agents may see it, last changed: another tab, page or address, or the sharing. A page
+/// shown for a moment between two views leaves its mark here; `herdr-panel shot` compares.
+var shownChanged = ms(Date()), shownKey = ""
+func noteShown() {
+  let key = [shownGroup, current?.id ?? "", current?.web.url?.absoluteString ?? "", current?.committedURL?.absoluteString ?? "", current.map(userVisible) == true ? "1" : ""].joined(separator: "\n")
+  if key != shownKey { shownKey = key; shownChanged = max(ms(Date()), shownChanged + 1) }
+}
+
 var viewing = 0 // in flight: a closing panel waits for them too
 func view(_ c: Conn, _ j: Job) {
   guard Date() < leaseUntil else { j.fail("view needs the herdr Browser panel open: it shows what the user sees there"); return }
@@ -534,16 +588,241 @@ func view(_ c: Conn, _ j: Job) {
       j.fail("the user has not pointed at this tab; ask them to pick something with Select in the Browser panel (it lets agents see that tab for 15 minutes)"); return
     }
   }
+  let placed = j.args["place"] as? Bool == true, at = placed ? pagePlace(cur) : nil
+  if placed && at == nil { j.fail("the page in the Browser panel is not on screen now"); return }
   viewing += 1
   j.onDone = { viewing -= 1 }
   DispatchQueue.main.asyncAfter(deadline: .now() + limit(j)) { if !j.done { timedOut(j) } }
   var extra: [String: Any] = ["url": url.absoluteString, "title": cur.web.title ?? "", "own": own]
   if let p = cur.pick { extra["pick"] = ["xml": p.xml, "url": p.url, "at": ms(p.at)] }
-  screenshot(cur, j) { d in
+  if let at = at { extra["place"] = at }
+  screenshot(cur, j, onScreen: placed) { d in
     // The panel moved on while the snapshot was taken: the picture may be of a page agents may no longer see.
     guard current === cur, loaded(cur) == url, own || userVisible(cur) else { j.fail("the page in the Browser panel changed; call view again"); return }
+    if placed, at! as NSDictionary != pagePlace(cur) as NSDictionary? { j.fail("the page in the Browser panel moved; call view again"); return }
     j.reply(d.merging(extra) { $1 })
   }
+}
+
+// MARK: the pause (PROTOCOL.md §10; the rules are panel/lib/owners.js, "the pause")
+
+/// Tools that act on a tab: a pause refuses them. The others only read or wait.
+let acts: Set<String> = ["navigate", "click", "type", "key", "form_input", "scroll", "javascript"]
+/// This run of herdr-web. An own tab's id starts again at a1 in the next run, so a pause of another run is not this tab's.
+let helperId = (0..<8).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
+struct Pause { let at: Int; var stuck = false; var tried: String? }
+/// Our own stop, from the person's click until the map answers. `ask`: its report. `refused`: the agents refused by it.
+struct Stop { let at: Int; let ask: [String: Any]; var refused: [String] = []; var shown = false; var files: [URL] = [] }
+var stepped: [String: Stop] = [:] // by pause key
+var filedRefusals = Set<String>()
+var lastOwners: [String: Any] = [:]
+
+/// panel-header's map now; the last good one while the file is missing or broken, so that never ends a pause.
+func ownersMap() -> [String: Any] {
+  if let d = try? Data(contentsOf: webDir.deletingLastPathComponent().appendingPathComponent("panel/owners.json")),
+     let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any], o["tabs"] is [String: Any], o["quests"] is [String: Any] { lastOwners = o }
+  return lastOwners
+}
+func pauseKey(_ t: Tab) -> String { t.agent ? "browser-agent:\(t.group?.id ?? ""):\(t.id)" : t.id }
+func clearedAt(_ o: [String: Any], _ key: String) -> Int { ((o["cleared"] as? [String: Any])?[key] as? NSNumber)?.intValue ?? 0 }
+
+/// The map's pause on this tab. An own tab's only when it is of this run.
+func mapPause(_ o: [String: Any], _ t: Tab) -> [String: Any]? {
+  guard let p = (o["paused"] as? [String: Any])?[pauseKey(t)] as? [String: Any], !t.agent || p["helper"] as? String == helperId else { return nil }
+  return p
+}
+
+/// The pause on this tab now, or nil. Our own stop holds, however long, until the map answers it: from then on the map decides.
+func pausedNow(_ t: Tab) -> Pause? {
+  let o = ownersMap(), key = pauseKey(t)
+  if let p = mapPause(o, t) {
+    stepped[key]?.shown = true
+    return Pause(at: (p["at"] as? NSNumber)?.intValue ?? 0, stuck: p["why"] as? String == "stuck", tried: p["tried"] as? String)
+  }
+  if let s = stepped[key], !s.shown, clearedAt(o, key) < s.at { return Pause(at: s.at, stuck: s.ask["why"] as? String == "stuck", tried: s.ask["tried"] as? String) }
+  stepped[key] = nil
+  return nil
+}
+
+/// Files our own stop again every 2 s until the map answers it: a header that was away, or lost the first file, still reads
+/// it. The refusals the map lacks go after it, or Continue would not wake those agents.
+func remind(_ t: Tab, _ key: String, _ at: Int) {
+  DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak t] in
+    guard let s = stepped[key], s.at == at else { return }
+    guard let t = t, tabsById[t.id] === t, pausedNow(t) != nil else { stepped[key] = nil; return }
+    let p = mapPause(ownersMap(), t)
+    let woken = (p?["held"] as? [[String: Any]] ?? []).filter { $0["refused"] as? Bool == true }.compactMap { $0["by"] as? String }
+    let now = ms(Date())
+    var files = s.files
+    if p == nil { files.append(fileAsk(s.ask, at: at, filed: now)) }
+    for term in s.refused where !woken.contains(term) { files.append(fileAsk(["op": "refused", "key": key, "terminal": term], at: now, filed: now + 1)) }
+    if p != nil { stepped[key] = nil; return }
+    while files.count > 10 { try? FileManager.default.removeItem(at: files.removeFirst()) } // a header that never reads them
+    stepped[key]?.files = files
+    remind(t, key, at)
+  }
+}
+
+/// Why this agent may not put another of its tabs in front, or nil: the person sees its paused page, and may be typing in it.
+func replacesPaused(_ g: Group) -> String? {
+  guard g.id == shownGroup, let cur = g.active, let p = pausedNow(cur) else { return nil }
+  return refuse(p, cur, g)
+}
+
+/// Why this agent may not act on the tab now, or nil. The first action after a pause ended is refused once, unless the
+/// agent read the page since.
+func pausedReason(_ t: Tab, _ g: Group) -> String? {
+  if let p = pausedNow(t) { return refuse(p, t, g) }
+  guard clearedAt(ownersMap(), pauseKey(t)) > t.looked else { return nil }
+  t.looked = ms(Date())
+  return "The pause on this tab is over, and the page may have changed. Nothing was done: read the page again (browser_read_page) before you act."
+}
+
+/// Why a request that waited a moment may not act any more: the person took the tab back, or paused it.
+func stoppedReason(_ t: Tab, _ g: Group, _ j: Job) -> String? {
+  if let id = j.args["drive"] as? String, !driveAllowed(g, id) { return driveRefused }
+  return pausedReason(t, g)
+}
+
+/// owners.js isPaused's text, word for word. The refusal is reported, once per pause and agent: then Continue wakes it.
+func refuse(_ p: Pause, _ t: Tab, _ g: Group) -> String {
+  if let term = g.terminal, filedRefusals.insert("\(term)|\(pauseKey(t))|\(p.at)").inserted {
+    let at = max(ms(Date()), p.at + 1) // sorts after the pause's own file
+    fileAsk(["op": "refused", "key": pauseKey(t), "terminal": term], at: at, filed: at)
+    stepped[pauseKey(t)]?.refused.append(term)
+  }
+  let why = p.stuck ? "Paused as stuck: \(p.tried.map { "\($0), and nothing changed" } ?? "the last actions changed nothing")." : "Paused: the person stepped in on this tab."
+  return "\(why) Nothing was done. Do not retry and do not work around it: end your turn and wait until the person presses Continue (you get a message). Then read the page again before you act\(p.stuck ? ", and try something else" : "; it may have changed")."
+}
+
+/// The person clicked or typed in this tab: an agent that uses it stops now. Its own tab, or the person's tab it drives.
+func stepIn(_ t: Tab) {
+  guard pausedNow(t) == nil else { return }
+  let key = pauseKey(t), at = ms(Date())
+  var ask: [String: Any] = ["op": "pause", "key": key, "why": "person"]
+  if t.agent {
+    guard let term = t.group?.terminal else { return } // no terminal, no bar: nobody could press Continue
+    ask["terminal"] = term; ask["helper"] = helperId
+  } else {
+    guard let e = (ownersMap()["tabs"] as? [String: Any])?[key] as? [String: Any], let d = e["driver"] as? String, d != "user" else { return }
+  }
+  stop(t, key, at, ask)
+}
+/// Stops the agents on this tab now, and reports it until the map answers.
+func stop(_ t: Tab, _ key: String, _ at: Int, _ ask: [String: Any]) {
+  stepped[key] = Stop(at: at, ask: ask)
+  setMarks(t, []) // the bar has no Clear marks while it is paused
+  fileAsk(ask, at: at, filed: at)
+  remind(t, key, at)
+}
+
+// MARK: stuck: three tries in a row that change nothing (owners.js tryBegin, tryRan and TRY_ELSE; keep them the same)
+
+/// One agent's tries on one tab since the last change. `run`: [word, act]; `once`: acts that may run once more after
+/// Continue; `no`: acts that did and changed nothing again. `mark`, `heard`, `at`: how the tab was when the last one came, and when.
+struct Tries { var run: [[String]] = []; var once: [String] = []; var no: [String] = []; var mark: String?; var heard = 0; var at = 0 }
+let tryWord = ["navigate": "page load", "click": "click", "type": "text input", "form_input": "text input", "key": "key press", "scroll": "scroll", "javascript": "script"]
+let tryElse = "You did exactly this before and it changed nothing, again. Nothing was done. Try something else: another element, another way, or read again what is there. This action works again once something has changed."
+/// A slow answer to the third try: a click on a local or near server is answered well within this. Its first 300 ms are clipEnd's.
+let settle = 1.0
+
+/// What the page looks like now (agentjs.swift H.mark), how many tabs its agent has and how many copies pages made; nil when that cannot be told: the
+/// page loads, hangs, or shows what a script cannot read.
+func markNow(_ t: Tab, _ done: @escaping (String?) -> Void) {
+  var once = false
+  let end = { (m: String?) in if !once { once = true; done(m) } }
+  guard !t.web.isLoading else { end(nil); return }
+  DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { end(nil) }
+  lib(t, "mark", [:]) { r in
+    if case .success(let o) = r, let m = o["mark"] as? String, !t.web.isLoading { end("\(m) \(t.group?.tabs.count ?? 0) \(clipWrites)") } else { end(nil) }
+  }
+}
+
+/// An agent's action comes: runs `go`, or refuses it when it did the same before to no avail. Only counted where Continue can
+/// wake the agent: it has a terminal, and panel-header keeps a map.
+func tryComes(_ t: Tab, _ g: Group, _ j: Job, _ go: @escaping () -> Void) {
+  guard let term = g.terminal, ownersMap()["tabs"] != nil else { go(); return }
+  markNow(t) { m in
+    guard !j.done else { return }
+    guard tabsById[t.id] === t else { j.fail("the tab was closed"); return }
+    if let why = stoppedReason(t, g, j) { j.fail(why); return } // looking took a moment
+    var s = t.tries[term] ?? Tries()
+    if m == nil || m != s.mark || t.heard != s.heard { s = Tries() }
+    if clearedAt(ownersMap(), pauseKey(t)) > s.at { s.run = [] } // the person may have fixed something
+    s.mark = m; s.heard = t.heard; s.at = ms(Date())
+    t.tries[term] = s
+    let args = j.args.filter { !["tab", "drive"].contains($0.key) }
+    let act = j.tool + String(decoding: (try? JSONSerialization.data(withJSONObject: args, options: [.sortedKeys])) ?? Data(), as: UTF8.self)
+    if s.no.contains(act) { j.fail(tryElse); return }
+    j.ran = { r, answer in tryRan(t, g, term, j, act, r, answer) }
+    go()
+  }
+}
+
+/// It ran and is about to be answered with `r`. When it is the third in a row that changed nothing, also after a moment for
+/// a slow change: the tab is paused, and that is the answer.
+func tryRan(_ t: Tab, _ g: Group, _ term: String, _ j: Job, _ act: String, _ r: [String: Any], _ answer: @escaping ([String: Any]) -> Void) {
+  let tool = j.tool
+  guard var s = t.tries[term], tabsById[t.id] === t else { answer(r); return }
+  if tool == "form_input", (r["data"] as? [String: Any])?["same"] as? Bool == true { answer(r); return } // the field held it already: no try
+  if tool == "javascript", let v = r["data"], !(v is NSNull) { t.tries[term] = nil; answer(r); return } // it told the agent something
+  if tool == "navigate" { s.heard = t.heard } // its own requests; the page they brought is compared
+  if s.once.contains(act) {
+    s.once.removeAll { $0 == act }; s.no.append(act)
+    t.tries[term] = s; answer(r); return
+  }
+  s.run.append([tryWord[tool] ?? "action", act])
+  t.tries[term] = s
+  guard s.run.count >= 3 else { answer(r); return }
+  let end = Date().addingTimeInterval(settle - 0.3)
+  func look() {
+    markNow(t) { m in
+      if let id = j.args["drive"] as? String, !driveAllowed(g, id) { // taken back meanwhile: nothing to pause
+        t.tries[term] = nil; answer(["ok": false, "error": driveRefused + ". The last action ran."]); return
+      }
+      guard m != nil, m == s.mark, t.heard == s.heard, tabsById[t.id] === t else { t.tries[term] = nil; answer(r); return }
+      if Date() < end { DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { look() }; return }
+      let word = Set(s.run.map { $0[0] }).count == 1 ? s.run[0][0] : "action"
+      let all = s.once + s.no + s.run.map { $0[1] }
+      s.once = all.enumerated().filter { all.firstIndex(of: $1) == $0 }.map { $1 }; s.no = []; s.run = []
+      t.tries[term] = s
+      guard pausedNow(t) == nil else { answer(r); return } // the person was faster
+      let tried = "3 \(word)\(word.hasSuffix("s") ? "es" : "s")", key = pauseKey(t), at = ms(Date())
+      stop(t, key, at, ["op": "pause", "key": key, "why": "stuck", "tried": tried, "terminal": term].merging(t.agent ? ["helper": helperId] : [:]) { $1 })
+      let why = refuse(Pause(at: at, stuck: true, tried: tried), t, g)
+      answer(["ok": false, "error": why.replacingOccurrences(of: "Nothing was done.", with: "The last one ran too.")])
+    }
+  }
+  look()
+}
+
+/// A request file for panel-header, as guard.mjs writeAskFile writes it. at: the report's own time; filed: the file name's.
+@discardableResult func fileAsk(_ ask: [String: Any], at: Int, filed: Int) -> URL {
+  let dir = webDir.deletingLastPathComponent().appendingPathComponent("panel/ask")
+  try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+  let name = String(format: "%014ld-%08x.json", filed, UInt32.random(in: 0...UInt32.max))
+  if let d = try? JSONSerialization.data(withJSONObject: ask.merging(["at": at]) { $1 }) { writeAtomic(dir.appendingPathComponent(name).path, d) }
+  return dir.appendingPathComponent(name)
+}
+
+/// Tests only (--ephemeral): {type: "down"|"up"|"move"|"key", x, y (from the window's top left), key, mods} as the
+/// person's own event, through the app's event path and never the system's. `testInput` keeps it from activating the app.
+var testInput = false
+func personInput(_ m: [String: Any]) {
+  let flags = modFlags((m["mods"] as? NSNumber)?.intValue ?? 0), ts = ProcessInfo.processInfo.systemUptime
+  let e: NSEvent?
+  if m["type"] as? String == "key" {
+    let k = m["key"] as? String ?? ""
+    e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: ts, windowNumber: win.windowNumber, context: nil, characters: k,
+                         charactersIgnoringModifiers: k, isARepeat: false, keyCode: keyCodes["Key\(k.uppercased())"] ?? keyCodes["Digit\(k)"] ?? 0)
+  } else {
+    let type: NSEvent.EventType = m["type"] as? String == "down" ? .leftMouseDown : m["type"] as? String == "up" ? .leftMouseUp : .mouseMoved
+    let p = NSPoint(x: num(m["x"]) ?? 0, y: win.contentView!.bounds.height - (num(m["y"]) ?? 0))
+    e = NSEvent.mouseEvent(with: type, location: p, modifierFlags: flags, timestamp: ts, windowNumber: win.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)
+  }
+  testInput = true
+  if let e = e { NSApp.sendEvent(e) }
+  testInput = false
 }
 
 // MARK: driving the person's tab (herdr-panel take; PROTOCOL.md §9)

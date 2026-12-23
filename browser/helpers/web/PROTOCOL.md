@@ -43,7 +43,8 @@ Anything this file does not fix is up to the implementer. If an implementer has 
 ```
 herdr-web --herdr-pid <pid> --port-file <path> [--ephemeral]
 ```
-- `--ephemeral` makes every tab use `WKWebsiteDataStore.nonPersistent()`; without it, tabs use `.default()`, as in v1.
+- `--ephemeral` makes the user's tabs use `WKWebsiteDataStore.nonPersistent()`; without it, they use `.default()`, as in v1.
+- Every agent group has its own `nonPersistent()` store (lives until the group closes or the helper exits). When it is created it gets a copy of the user's cookies except `localhost`, `127.0.0.1`, `::1` and `*.localhost`, and a Chrome sign-in import also writes its non-localhost cookies to every live agent store. Popups keep the opener's store.
 - Tests always pass `--ephemeral`.
 
 ### Discovery (Rust, `native.rs`)
@@ -83,7 +84,7 @@ A helper spawned by the front has no panel, so it shows no window. The panel ado
 |---|---|---|---|
 | panel, v2 | `{"op":"hello","token":T,"v":2,"role":"panel"}` | `{"ev":"hello","v":2,"role":"panel"}` | One `tab` event for every tab in every group, then one `groups` event. |
 | panel, legacy | `{"op":"hello","token":T}`: `v` missing or below 2, and `role` missing or `"panel"` | `{"ev":"hello","v":2,"role":"panel"}` | `tab` events for user-group tabs only, now and later. It gets no `groups` event and no `selecting` event. |
-| agent | `{"op":"hello","token":T,"v":2,"role":"agent","name":N,"group":G,"terminal":TERM\|null}` | `{"ev":"hello","v":2,"role":"agent","group":G}` | Only `res` lines. |
+| agent | `{"op":"hello","token":T,"v":2,"role":"agent","name":N,"group":G,"terminal":TERM\|null,"stays"?:bool}` | `{"ev":"hello","v":2,"role":"agent","group":G}` | Only `res` lines. Without `name` the group keeps the one it has. `stays`: the connection is open as long as the agent lives (the MCP door), see §11. |
 | cookies | `{"op":"hello","token":T,"v":2,"role":"cookies"}` | `{"ev":"hello","v":2,"role":"cookies"}` | One `groups` event as a snapshot, then only the `cookies` reply. |
 
 A hello with `v:2` and no `role` is a v2 panel.
@@ -103,6 +104,8 @@ Rules for the agent hello:
 | `rect` `lease` `hide` `theme` `tab` `select` `close` `go` `back` `forward` `reload` `reloadHard` `stop` `pick` | yes | no | no |
 | `show` `quit` (new) | yes | no | no |
 | `viewEnd` `viewStart` (§8) | yes | no | no |
+| `personInput` (§10, tests only) | yes | no | no |
+| `clearMarks`, `marksNow` (tests only) (§11) | yes | no | no |
 | `cookies` | yes (today's `send_native` does it) | no | yes |
 | `req` | ignored | yes | no |
 
@@ -155,8 +158,9 @@ These args are common to the table below:
 | browser_console | none | `console {tab?, clear: bool}` | `{entries:[{level, text, source, time}]}`: the whole ring, oldest first. Swift empties the ring after the snapshot when `clear` is set. | `read_ring` on `entries` with the `pattern` and `limit` args and field `"text"` |
 | browser_network | none | `network {tab?, clear: bool}` | `{entries:[{method, url, status, type, failed}]}`, as for console | `read_ring` with field `"url"` |
 | browser_wait | When `ms` is given, Rust sleeps `min(ms, 30000)` and sends nothing; the result is `{waited_ms}`. Without `ms` or `text`: `give ms, or text to wait for`. | `wait {tab?, text, timeout_ms}`. `timeout_ms` defaults to 10000 and is capped at 30000 by Rust. | `{found:true}`, or the error `text not on the page after <ms> ms` | as is |
+| browser_mark | At most 20 `marks`, each one's fields for its shape, `text` at most 80 characters (code points), numbers within 100000 either way, `ref` as an integer. Neither marks nor `clear: true`: `give marks to draw, or clear: true`. | `mark {tab?, clear: bool, marks: [{shape, ref \| x, y (, width, height \| x2, y2), text?}]}` | `{marks, offscreen, shown, note?}` (§11) | as is |
 | browser_select_element | none | `select_element {}` | `{xml}` | `render` unchanged |
-| browser_view | none (no `tab`) | `view {}` | `{data, w, h, mimeType, url, title, own:bool, pick?:{xml, url, at}}` (§8) | `png_size` check; MCP: the image, then URL, title and the pick's xml; `call`: `save_shot` as for screenshot |
+| browser_view | none (no `tab`) | `view {}`; `herdr-panel shot` sends `view {place: true}` | `{data, w, h, mimeType, url, title, own:bool, pick?:{xml, url, at}, place?}` (§8) | `png_size` check; MCP: the image, then URL, title and the pick's xml; `call`: `save_shot` as for screenshot |
 
 Other details per tool:
 
@@ -289,8 +293,8 @@ How Swift turns a key object into an NSEvent:
 - **Groups.** There are at most 8 agent groups. Before a 9th is created, Swift closes groups following `evict_pick`:
   - first a group that no agent connection is attached to and that has been idle for at least 30 min;
   - else, while there are more than 7 groups, the one idle longest, with unattached groups before attached ones;
-  - never the user group, the shown group, or a group with a request in flight. If every group is protected, the count may go over 8.
-- **Idle.** Once a minute, `tick` also closes any unattached group that has been idle for 30 min.
+  - never the user group, the shown group, a group with a request in flight, or a group with a paused tab (§10). If every group is protected, the count may go over 8.
+- **Idle.** Once a minute, `tick` also closes any unattached group that has been idle for 30 min, except one with a paused tab.
 - **Closing a group.** Its tabs close. Its `select_element` waiters get `this browser was closed`. Panels get a `groups` event.
 - **What counts.** A group's `used` time is set when each request starts and ends. "Attached" means an open agent connection whose hello named that group.
 
@@ -312,16 +316,18 @@ These are Swift-internal rules, but agents depend on them.
 ### `groups` event
 It is sent to v2 panels and, once after hello, to the cookie CLI.
 ```
-{"ev":"groups","shown":"user","view":{"on":false,"until":null},"groups":[
+{"ev":"groups","helper":"9f2c…","shown":"user","view":{"on":false,"until":null},"groups":[
   {"id":"user","owner":"user","name":null,"terminal":null,"busy":false,
-   "tabs":[{"id":"t1","num":1,"title":"…","url":"…","active":true}]},
+   "tabs":[{"id":"t1","num":1,"title":"…","url":"…","active":true,"marks":0}]},
   {"id":"t:w3p2","owner":"agent","name":"claude-code","terminal":"w3p2","busy":true,
-   "tabs":[{"id":"a4","num":4,"title":"…","url":"…","active":true}]}]}
+   "tabs":[{"id":"a4","num":4,"title":"…","url":"…","active":true,"marks":0}]}]}
 ```
 - The user group comes first, then agent groups, the most recently used first.
 - `busy` means a request is in flight, or one finished less than 20 s ago.
 - `active` marks the group's own active tab.
+- `marks`: how many marks agents have on the tab now (§11).
 - `view` says whether agents see the shown user tab through a session, and until when (§8).
+- `helper` is a random id of this run of herdr-web (§10).
 - The event is sent:
   - right after hello and after `show`;
   - otherwise when anything in it changes: the groups, a name, `busy`, the tabs, their order, the active tab, a url or title, or `shown`.
@@ -345,10 +351,11 @@ Fields that are new in v2 are marked **new**; everything else is as in v1.
 | `tab` | `id?`, `url`, `group?` **new** (default `"user"`) | Without `id` (**new**): opens a tab in `group` (any group, `"user"` included), and Swift assigns its id `"a<num>"`. An unknown group gets an `error` event `no group <group>`. With an `id` that is unknown: opens that tab in `group`, which is what the v1 user tabs do. With a known `id`: selects it. The tab becomes its group's active tab, and the view swaps if the group is shown. `url` `"about:blank"` loads the themed blank page; for user tabs any other url goes through Swift's `normalize()` (as in v1); agent-group tabs follow the agent-tab policy (§5). |
 | `select` | `id` | Makes it its group's active tab. Never changes `shown`. |
 | `close` | `id` | Closes the tab. If it was the last tab of an agent group, a new blank tab opens in its place. The user group may be left empty. |
-| `go` `back` `forward` `reload` `reloadHard` `stop` `pick` | `id` (falls back to `current`, as in v1) | As in v1, on a tab in any group. `pick` is covered in §6. (v1's `js` op is gone: no panel sent it, and it ran any code in any tab.) |
+| `go` `back` `forward` `reload` `reloadHard` `stop` `pick` | `id` (falls back to `current`, as in v1), `person?` (§10; not on `stop` and `pick`) | As in v1, on a tab in any group. `pick` is covered in §6. (v1's `js` op is gone: no panel sent it, and it ran any code in any tab.) |
 | `rect` `lease` `hide` `theme` | as in v1 | As in v1. `rect` also records the stage size. `hide` makes `win` invisible as described under Hosting, without ordering it out. |
 | `cookies` | `cookies:[CDP-style]` | As in v1. The reply `{"ev":"cookies","imported":n,"skipped":n}` goes to the requester only. Swift then reloads `current`. |
 | `show` **new** | `group` | see above |
+| `clearMarks` | `id` | Removes the marks on that tab (§11). |
 | `quit` **new** | none | Swift removes its port file (as in §1) and exits 0. Tests and the selftest use it. |
 
 ### Other events to panels
@@ -466,6 +473,12 @@ Agents may see the user's tab the user pointed at. It is read-only: `view` sends
 
 Then it takes the screenshot as `screenshot` does and answers `{data, w, h, mimeType, url, title, own, pick?}`; `own` is true when the shown group is the caller's, and `pick` is the tab's last pick. If `current` or its url changed during the snapshot, or the user's tab stopped being visible, the answer is `the page in the Browser panel changed; call view again`. The deadline is 15 s. A closing panel waits for views in flight.
 
+**`view {"place":true}`** is for `herdr-panel shot`, which puts the page into a picture of the side panel. The checks above come first, so it never says more than `view`. Then:
+- the PNG has the pixels the page takes on the person's display, not one per CSS px;
+- the answer adds `place`: `{"page":R,"clip":R,"bg":"#rrggbb","tab":T,"changed":ms,"herdr":{"w":n,"h":n}}`, `R` = `{x, y, w, h}` in points from the top left of Herdr's window. `page` is the web view (inset in mobile view), `clip` the part of the panel `win` covers, `bg` the colour around the page, `tab` the tab this is, as the panel names it (`browser:1`, `browser-agent:<group>:<id>`; when it is not the tab the panel's header shows, the caller must leave the page out and cover the title and address), `changed` when the shown tab, its address or its sharing last changed (two views with the same place but another `changed` had something else between them; the panel's address bar can be drawn a moment later than this), `herdr` the size of Herdr's window;
+- while `win` is hidden it fails with `the page in the Browser panel is not on screen now`; if the place changed during the snapshot, with `the page in the Browser panel moved; call view again`.
+An older helper ignores `place` and answers without it: the caller must then leave the page out.
+
 **`groups` event.** Its `view` field is `{"on":bool,"until":ms|null}`: whether the shown user tab has a live session. The panel shows "Agents see this tab" in the address bar while it is on; a click sends `viewEnd`.
 
 **`view-<herdrPid>.json`.** Swift rewrites it (atomically, 0600) when its content changes, checked with the `groups` event every 250 ms, so an ended session leaves it within 250 ms. Title and pick summary carry no control or format characters.
@@ -481,7 +494,7 @@ Then it takes the screenshot as `screenshot` does and answers `{data, w, h, mime
 
 In a quest, an agent may drive the tab the person is looking at: `herdr-panel take browser --why <text>` asks the side panel, and panel-header records the take in its ownership map (`<app_home>/data/panel/owners.json`, `tabs[<tab id>] = {kind: "browser", driver: <terminal>, mode: "driving-yours", quest, ...}`). The person ends it with Take back. This changes §2's rule that agent ops never touch user tabs, for that one tab only.
 
-- **Rust (`drive.rs`)** routes, per request, every tool that acts on a tab (navigate, screenshot, read_page, find, click, type, key, form_input, scroll, get_page_text, javascript, wait with text) when it has no `tab` arg: it finds the caller in `data/herdr-swarm/*/members.json` by `HC_TERMINAL_ID` and reads the map with the rules of `panel/lib/owners.js` `browserRoute` (the fixture `panel/test/fixtures/browser-route.json` pins both).
+- **Rust (`drive.rs`)** routes, per request, every tool that acts on a tab (navigate, screenshot, read_page, find, click, type, key, form_input, scroll, get_page_text, javascript, wait with text, mark) when it has no `tab` arg: it finds the caller in `data/herdr-swarm/*/members.json` by `HC_TERMINAL_ID` and reads the map with the rules of `panel/lib/owners.js` `browserRoute` (the fixture `panel/test/fixtures/browser-route.json` pins both).
   - A recorded take that the quest still allows: the `req` args gain `drive: "<tab id>"` and `cursor: {name, color}` (the member's name, its provider colour).
   - The map lists the take but the quest's switch is off or the tab is in its taken list: the call is refused with owners.js DENY.off or DENY.takenBack.
   - No take, no quest, a missing or broken map: nothing changes (the agent's own tabs). An explicit `tab` is always one of the agent's own; tabs, select_element and view never follow a drive.
@@ -491,3 +504,62 @@ In a quest, an agent may drive the tab the person is looking at: `herdr-panel ta
 - **Cursor.** While a driven request runs, and for 3 s after the last one, the page shows the agent's named cursor: a native view over the WKWebView (pointer in the provider colour, the name beside it), not in the DOM, never hit by clicks, not in snapshots. A click moves it to the point clicked.
 - Clicks scale CSS px by `pageZoom` (a user tab in mobile view is zoomed; agent tabs never are).
 - User tabs keep the user-tab navigation policy (not §5's agent-tab policy) while driven.
+
+## 10. The pause (the person steps in, or an agent is stuck)
+
+When the person clicks or types in a tab an agent uses, every agent is stopped in that tab until the person presses Continue. The rules, the map and the request files are `panel/lib/owners.js`, "the pause"; this section says what herdr-web does. It enforces the pause itself, so it holds for every door (MCP, `call`, a driven tab, an own tab, an explicit `tab`) and for tool servers started before it existed.
+
+**Stepping in.** Swift counts, in the shown tab:
+- a mouse button going down on the page (`HerdrApp.sendEvent`). Not scrolling or moving, not a click while Select is on in that tab, not the area around a mobile-view page, where its frame is dragged;
+- a key going down in the page (`installKeys`, which runs inside `sendEvent`), cmd-R, cmd-[ and cmd-] included. Not the panel's own shortcuts (cmd-L, cmd-T, cmd-W, cmd-1 to 9, cmd-shift-M), nor the Escape that ends a pick;
+- `go`, `back`, `forward`, `reload` or `reloadHard` with `"person": true`: the mod sets it for the person's toolbar, address bar and shortcuts, never for a page opened from a link or for an agent.
+
+An agent's own input never counts: its clicks go to the view directly, and its unused keys stop at `HerdrApp` (§5).
+
+**Which tabs.** An agent's own tab (key `browser-agent:<group>:<tab id>`), when its group has a terminal; and a user tab (key: its id, `browser:<n>`) that the map lists with an agent as driver. In any other tab nothing happens.
+
+**The report.** Swift stops the agent at once in memory and writes one request file `{op: "pause", key, why: "person", at, terminal?, helper?}` in `data/panel/ask/` (`terminal` and `helper` for an own tab only). Another click while the tab is paused reports nothing new.
+
+**Is it paused?** Swift reads `data/panel/owners.json` for each action, so Continue counts from the next action:
+- `paused[key]` is in the map: yes. For an own tab only when its `helper` is this run's id: tab ids start again in the next run. A user tab's pause survives a restart of herdr-web this way.
+- Else Swift's own stop counts, with no time limit, until the map answers it: with `paused[key]`, or with `cleared[key]` at or after it.
+- A missing or broken map changes nothing: the last good one counts.
+
+**No answer yet.** Every 2 s Swift files the report again, with the same `at` in the body and a new time in the file name, and after it the refusals so far; refusals missing from the map when it shows the pause are filed once more. It keeps the last 10 of these files. A header that never answers leaves the agent stopped, with no Continue: closing the tab, or hiding the panel, ends it.
+
+**Refused while paused:** `navigate`, `click`, `type`, `key`, `form_input`, `scroll`, `javascript`, `tabs` with `close` of that tab, `tabs` with `new` or with `select` of another tab while the panel shows that tab (the person would see, and type in, another page), and `select_element` while the panel shows that tab. The answer comes at once and is owners.js `isPaused`'s text. It is checked when a queued request starts, again just before a click by `ref` and before a script runs, and between the keys of a `key` request; that answer says `<i> of <n> keys were pressed, the rest were not.` in place of `Nothing was done.` Everything that reads or waits still works. A script already running is not stopped.
+
+**Refusals** are reported, once per pause and agent and again only as above, as `{op: "refused", key, at, terminal}`, so that Continue wakes the agent.
+
+**After the pause** the first action there is refused once with `The pause on this tab is over, and the page may have changed. Nothing was done: read the page again (browser_read_page) before you act.`, unless the agent read the page since (`ax`, `screenshot` or `get_page_text`).
+
+**Stuck.** herdr-web also pauses by itself: when three actions in a row (`navigate`, `click`, `type`, `form_input`, `key`, `scroll`, `javascript`) by the same agent on the same tab ran and changed nothing. The rule is owners.js `tryBegin`/`tryRan`; `Tries` in `agent.swift` is its copy.
+- Before each of these actions Swift compares the page with how it was before the last one, so a slow change counts. A failed or refused action, reading and waiting neither count nor reset the count. After the third it waits up to 1 s for a slow change (click, key, type, form_input and javascript already hold their answer for 300 ms of that), then answers that call with an error, `Paused as stuck: 3 clicks, and nothing changed. The last one ran too. ...` (`3 actions` for a mix), and reports `why: "stuck"`, `tried` and `terminal` (and `helper` for an own tab), with the agent's refusal after it.
+- After Continue the same action (same tool and arguments) runs once more. If it changes nothing again it is refused with `You did exactly this before and it changed nothing, again. Nothing was done. Try something else: ...` until something changes, with no new pause.
+- Compared (`H.mark`, in the private world; only a hash leaves the page): the HTML of the document, open shadow roots and same-origin frames, which elements show, their place and size (a menu CSS `:hover` opens), field values, focus, a selection, the caret where text can be typed (a click on plain text moves a caret nobody sees: no change), scroll, media position, address, history length, cookies, storage, ended requests, in an own tab also console lines and requests as they start (fetch, XHR, sendBeacon, WebSocket messages), the agent's number of tabs, and that a page wrote the clipboard (only that it did, never what). For `navigate` its own requests don't count, only the page they brought: the same page loaded three times is stuck.
+- Always a change, because it cannot be told: a page that loads or does not answer in 300 ms, a visible canvas, plugin, cross-origin frame or empty custom element, more than 30000 elements, 250 or more requests listed; and a script that returned a value.
+- `form_input` with the value the field already holds (its answer says `same: true`) neither counts nor resets.
+- A Take back or Off during that last wait is the answer (`... The last action ran.`), and nothing is paused.
+- Limits: what only an animation shows is not seen, nor a `:hover` that changes only a colour, transform or clip-path. In the person's tab a request still under way is not seen either (its page gets no hooks), so three quick clicks there that only start slow requests count as stuck. So does the same address loaded three times. A page that changes by itself hides a stuck agent. So does an element that blinks hard (opacity or visibility on and off). A copy in another tab also starts the count again.
+- Not counted: an agent with no terminal, and while there is no map: nobody could press Continue.
+
+**Known limits.** Text that arrives with no key going down (dictation, the emoji picker) and going back or forward with a swipe do not pause.
+
+**For panel-header** the mod publishes shared `browser.tabs` `{helper, own}`: the `groups` event's `helper`, and the key of every agent tab in all groups. It takes both back when its helper is gone, so that the pauses of a helper an agent starts while the panel is hidden are recorded.
+
+**Tests.** `{"op":"personInput","type":"down"|"up"|"move"|"key","x"?,"y"?,"key"?,"mods"?}` sends the app one event as if the person made it, in process, without activating it. `x` and `y` are points from the window's top left; `mods` are §3.2's bits. Swift ignores it unless it runs with `--ephemeral`.
+
+## 11. Marks (browser_mark)
+
+An agent draws a `box`, `circle`, `arrow` or `label` on the page for the person to look at (`marks.swift`). They are drawn in a native view over the WKWebView, one per tab, there only while the tab has marks: not in the DOM, never hit by a click, hover, key or scroll. The colours and sizes are the approved board's, the same for every agent.
+
+- **Where.** By `ref`: around the element (a label under it), and it follows the element. Else in viewport CSS px: `x`, `y`, `width`, `height` for a box or circle; `x`, `y` (start) and `x2`, `y2` (head) for an arrow; `x`, `y` (top left) for a label. Drawing never scrolls the page. An arrow's text sits at its start. `text` is drawn as plain text, without control and format characters.
+- **All or nothing.** A ref that is gone or not rendered, a place outside the viewport, a text over 80 characters or more than 20 marks on the page: an error that ends with `Nothing was drawn.` A new call adds to what is there; `clear: true` removes the caller's own first, and alone only that. Another agent's marks on the same tab go when this one draws.
+- **Permission.** As for acting (§9, §10): checked before, and again once the page said where the elements are. Drawing is no try: it neither counts nor resets the stuck rule.
+- **Reply.** `{marks, offscreen, shown, note?}`: how many are on the page now, how many of them are scrolled out of view or hidden, and whether the page is on the person's screen (as for `view {place: true}`, §8). When it is not (another tab shows, the panel or Herdr is hidden) they are drawn all the same, as the tab is often opened a moment later, with `shown: false` and the `note` `The person does not see this tab now. Marks go away after 30 seconds.` `clear` alone answers `{marks: 0, offscreen: 0}`.
+- **Following.** While a tab has marks, one `requestAnimationFrame` loop in the private world (`H.follow`) looks where the elements are and posts only what changed to `herdrMarks`, a message handler in that world, which the page cannot see or call. It ends with the last mark. An element that is hidden, or scrolled out of its scroller or frame, hides its mark; an element that is gone takes it along; one that is still there keeps it through an address change within the page. A mark at x,y goes when anything under it scrolls, the page's width changes, or the address changes within the page (pushState or a hash).
+- **They go away** 30 s after each was drawn; on `clearMarks`; on a new document; when the tab pauses, by the person or as stuck; on Take back and Off (checked every 250 ms with the `groups` event); when the agent's group closes, or its last connection with `stays` ends. An agent with no such connection (`herdr-browser call`): the mod sends `clearMarks` when Herdr says its terminal ended.
+- **Pictures.** `view {place: true}` (`herdr-panel shot`) shows the marks. `screenshot` and a plain `view` leave them out: an agent looks at the page there, not at what was drawn on it.
+- **For the panel's bar** the mod publishes shared `panel.marks` `{<pause key>: true}` from the `groups` event's `marks`, beside the other panels' keys, and sends `clearMarks` when shared `panel.clearMarks` `{tab, at}` names a tab here.
+- **Limits.** The page shares `requestAnimationFrame`'s numbers with the private world, so it could stop the following by cancelling every number; the marks then stand still until the next draw on that page or until their time is over. Elements in a cross-origin frame have no refs, so only x,y reaches them.
+- **Tests.** `{"op":"marksNow","id":<tab>,"secs"?:n,"press"?:[x,y]}` answers `{"ev":"res","id":"marksNow","ok":true,"data":{marks:[{id, shape, x, y, w, h, on, left}], layer, hit, shot, w, h}}`: places in the view's points, `left` in ms, `shot` the picture `view {place: true}` would give. `secs` sets how long the marks on the tab have from now. `press` moves the pointer to a point of the shown window and clicks there, on the view the window finds; `hit` is `web` when that is the page. Swift ignores it unless it runs with `--ephemeral`.
