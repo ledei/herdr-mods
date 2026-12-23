@@ -9,6 +9,7 @@ import { toast } from './comments.js';
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
 const HEX = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
 const long = (h) => (h.length === 4 ? '#' + [...h.slice(1)].map((c) => c + c).join('') : h).toLowerCase();
+const swatch = (v) => (v && HEX.test(v) ? long(v) : '#000000');
 const CLOSE = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>';
 const CHAT_ADD = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h9"/><path d="M16 5h6"/><path d="M19 2v6"/></svg>';
 // [section, [label, style property, kind, placeholder from the rendered box]]
@@ -53,9 +54,9 @@ export function createInspector({ canvas, onClose = () => {}, onAddToChat = null
   const refused = new Map(); // element id → Map(field label → {text, why})
   const refusal = (label) => refused.get(data?.id)?.get(label);
   // The element is the one it was typed for: another may be shown by the time it is sent.
-  const commit = (edit, label, text) => { const to = data, name = cur.label || to.tag; chain = chain.then(() => send(to, edit, label, text, name)); return chain; };
+  const commit = (edit, label, text, saved) => { const to = data, name = cur.label || to.tag; chain = chain.then(() => send(to, edit, label, text, name, saved)); return chain; };
   const leave = () => { if (panel.contains(document.activeElement)) document.activeElement.blur(); }; // saves what is typed
-  async function send(to, edit, label, text, name) {
+  async function send(to, edit, label, text, name, saved) {
     const at = data?.id === to.id ? data : to; // still shown: with what was read last
     refused.get(at.id)?.delete(label);
     try {
@@ -64,6 +65,7 @@ export function createInspector({ canvas, onClose = () => {}, onAddToChat = null
       if (data === at && next !== cur.id) cur = { ...cur, id: next };
       if (next !== at.id && refused.has(at.id)) { refused.set(next, refused.get(at.id)); refused.delete(at.id); }
       Object.assign(at, { sha: r.sha, id: next });
+      saved(); // the panel may not be drawn again: another field has the focus
     } catch (e) {
       const why = e.status === 409 ? 'the file changed meanwhile (another edit)' : e.message;
       if (!refused.has(at.id)) refused.set(at.id, new Map());
@@ -83,16 +85,17 @@ export function createInspector({ canvas, onClose = () => {}, onAddToChat = null
   function input(value, placeholder, onCommit, label) {
     const i = el('input', 'ifield');
     i.type = 'text';
-    i.defaultValue = value ?? '';
-    i.value = refusal(label)?.text ?? i.defaultValue; // other text isn't saved yet (stepin.js)
+    i.value = value ?? '';
+    i.defaultValue = i.value; // what is saved, as the field shows it: other text isn't saved yet (stepin.js)
+    i.value = refusal(label)?.text ?? i.value;
     if (placeholder != null) i.placeholder = String(Math.round(placeholder));
     i.setAttribute('aria-label', label);
     i.spellcheck = false;
     let changes = 0;
-    const save = () => { if (i.value.trim() !== (value ?? '')) onCommit(i.value.trim()); else { refused.get(data?.id)?.delete(label); notes(); } };
+    const save = () => { const raw = i.value, text = raw.trim(); if (text !== i.defaultValue) onCommit(text, () => { i.defaultValue = text; if (i.value === raw) i.value = text; }); else { refused.get(data?.id)?.delete(label); notes(); } };
     i.onkeydown = (e) => {
       if (e.key === 'Enter') { const n = changes; i.blur(); if (n === changes) save(); } // also a refused text nobody changed
-      if (e.key === 'Escape') { i.value = value ?? ''; save(); i.blur(); }
+      if (e.key === 'Escape') { i.value = i.defaultValue; save(); i.blur(); }
     };
     i.onchange = () => { changes++; save(); };
     return i;
@@ -100,19 +103,20 @@ export function createInspector({ canvas, onClose = () => {}, onAddToChat = null
   function field(label, p, kind, ph) {
     const row = el('div', 'ikv'), note = noteFor(label);
     const key = prop(p), value = data.style?.[key];
-    const set = (v) => commit({ style: { [key]: v === '' ? null : kind === 'num' && /^-?\d+(\.\d+)?$/.test(v) ? `${v}px` : v } }, label, v);
+    let sw = null;
+    const set = (v, saved) => { const had = sw?.value; return commit({ style: { [key]: v === '' ? null : kind === 'num' && /^-?\d+(\.\d+)?$/.test(v) ? `${v}px` : v } }, label, v, () => { saved(); if (sw) { sw.defaultValue = swatch(v); if (sw.value === had) sw.value = sw.defaultValue; } }); };
     const shown = kind === 'num' && value && /^-?\d+(\.\d+)?px$/.test(value) ? value.slice(0, -2) : value;
     const i = input(shown, ph?.(cur.bbox), set, label);
     i.disabled = !data.style;
     const wrap = el('span', 'ival');
     if (kind === 'colour') {
-      const sw = el('input', 'iswatch');
+      sw = el('input', 'iswatch');
       sw.type = 'color';
-      sw.value = sw.defaultValue = value && HEX.test(value) ? long(value) : '#000000';
+      sw.value = sw.defaultValue = swatch(value);
       sw.disabled = !data.style;
       sw.setAttribute('aria-label', `${label} colour`);
       sw.style.setProperty('--c', value || 'transparent');
-      sw.onchange = () => { i.value = sw.value.toUpperCase(); set(i.value); };
+      sw.onchange = () => { const text = i.value = sw.value.toUpperCase(); set(text, () => { i.defaultValue = text; }); };
       wrap.append(sw);
     }
     wrap.append(i);
@@ -144,7 +148,7 @@ export function createInspector({ canvas, onClose = () => {}, onAddToChat = null
     const parts = [head];
     if (data.text !== null) {
       const sec = el('div', 'isec'), note = noteFor('Text');
-      const t = input(data.text, null, (v) => commit({ text: v }, 'Text', v), 'Text');
+      const t = input(data.text, null, (v, saved) => commit({ text: v }, 'Text', v, saved), 'Text');
       t.classList.add('wide');
       const row = el('div', 'ikv');
       row.append(el('span', 'ik', 'Text'), t);

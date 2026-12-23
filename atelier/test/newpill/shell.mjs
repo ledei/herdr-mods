@@ -10,7 +10,7 @@ import { start } from "../../server/atelierd.mjs";
 export const CHROME = process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 export const noChrome = !fs.existsSync(CHROME);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-export const until = async (fn, what, ms = 6000) => { let last; for (const end = Date.now() + ms; Date.now() < end; await sleep(25)) { try { if ((last = await fn())) return last; } catch (e) { last = e; } } assert.fail(`never: ${what} (last: ${last?.message ?? JSON.stringify(last)})`); };
+export const until = async (fn, what, ms = 6000) => { let last; for (const end = Date.now() + ms; Date.now() < end; await sleep(25)) { try { if ((last = await fn())) return last; } catch (e) { if (e?.lineClosed) throw e; last = e; } } assert.fail(`never: ${what} (last: ${last?.message ?? JSON.stringify(last)})`); };
 
 /** A board without the runtime that answers as one: its markup is template and page, `props` its Tweaks. */
 export function board({ name = "Main", body = '<button data-dc-tpl="2">Tap</button>', css = "", props = null, js = "" } = {}) {
@@ -97,7 +97,17 @@ export async function browser(t) {
     if (m.method === "Target.attachedToTarget" && m.params.targetInfo.type === "iframe") parents.set(m.params.sessionId, m.sessionId);
     if (m.method === "Target.detachedFromTarget") parents.delete(m.params.sessionId);
   });
-  const send = (method, params = {}, sessionId) => new Promise((ok, no) => { waits.set(++n, (m) => (m.error ? no(new Error(`${method}: ${m.error.message}`)) : ok(m.result))); ws.send(JSON.stringify({ id: n, method, params, sessionId })); });
+  // A closed line answers nothing and takes every send without a word: a test would wait until its end, as for a page that hangs.
+  let closed = null;
+  ws.addEventListener("close", async ({ code }) => {
+    if (ended) return;
+    const gone = () => chrome.exitCode !== null || chrome.signalCode !== null;
+    for (let i = 0; i < 10 && !gone(); i++) await sleep(20); // it may be Chrome itself that went
+    closed = `the line to Chrome closed (code ${code}; Chrome ${gone() ? `ended: ${chrome.signalCode ?? chrome.exitCode}` : "runs"})`;
+    for (const no of waits.values()) no({ closed });
+    waits.clear();
+  });
+  const send = (method, params = {}, sessionId) => new Promise((ok, no) => { const cut = () => no(Object.assign(new Error(`${closed}: ${method} gets no answer`), { lineClosed: true })); if (closed) return cut(); waits.set(++n, (m) => (m.closed ? cut() : m.error ? no(new Error(`${method}: ${m.error.message}`)) : ok(m.result))); ws.send(JSON.stringify({ id: n, method, params, sessionId })); });
   const evIn = async (sid, e) => { const r = await send("Runtime.evaluate", { expression: e, returnByValue: true, awaitPromise: true, userGesture: true }, sid); if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? "evaluate failed"); return r.result.value; };
 
   async function open(server, { width = 807, height = 836, before = "" } = {}) {
@@ -126,7 +136,7 @@ export async function browser(t) {
       wheel: (x, y, deltaX, deltaY, modifiers = 0) => mouse("mouseWheel", x, y, { deltaX, deltaY, modifiers }),
       /** Runs e in that board's own page. */
       async inBoard(file, e) {
-        for (const [sid, up] of [...parents].reverse()) if (up === sessionId) { try { if (await evIn(sid, `location.pathname.endsWith(${JSON.stringify(`/${file}`)}) && !!document.querySelector("#dc-root")`)) return await evIn(sid, e); } catch { /* a frame that is gone */ } }
+        for (const [sid, up] of [...parents].reverse()) if (up === sessionId) { try { if (await evIn(sid, `location.pathname.endsWith(${JSON.stringify(`/${file}`)}) && !!document.querySelector("#dc-root")`)) return await evIn(sid, e); } catch (e) { if (e.lineClosed) throw e; /* a frame that is gone */ } }
         throw new Error(`no frame of ${file}`);
       },
       focused: () => ev(`document.activeElement.id || document.activeElement.className || document.activeElement.tagName`),

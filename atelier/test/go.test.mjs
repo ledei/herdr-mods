@@ -1272,7 +1272,7 @@ const TWO = "Second.dc.html", PROPS = { title: { editor: "text", default: "Hello
 const source = (name) => { const lines = (at) => Array.from({ length: 40 }, (_, i) => `<p${at(i + 3)}>Line ${i}</p>`).join("");
   return board({ name, props: PROPS, css: "x-dc{display:none}", body: `<button data-dc-tpl="2">Tap</button>${lines((n) => ` data-dc-tpl="${n}"`)}` })
     .replace(/(data-dc-tpl=\\?")(\d+)/g, (_, at, n) => at + (n - 1)) // in a source the first element is 0
-    .replace("<x-dc></x-dc>", `<x-dc><div><button style="margin: 1px; color: #112233">Tap</button>${lines(() => "")}</div></x-dc>`); };
+    .replace("<x-dc></x-dc>", `<x-dc><div><button style="margin: 1px; color: #112233">Tap</button>${lines(() => "").replace("Line 39", "Line\n39")}</div></x-dc>`); };
 
 test("your hand in Atelier's own panels, in the real shell", { skip: noChrome, timeout: 300000 }, async (t) => {
   const pages = [["shop", "Shop"], ["account", "Account"], ["c", "Cards"], ["d", "Deals"], ["e", "Extras"], ["f", "Forms"]].map(([id, name]) => ({ id, name })); // enough for the search
@@ -1456,6 +1456,47 @@ test("your hand in Atelier's own panels, in the real shell", { skip: noChrome, t
   /** The server refuses what is posted there, until end(); hold: it answers only when let() says so. */
   const refuse = async (route, hold = false) => { await v.ev(`{ document.querySelectorAll(".ctoast").forEach((n) => n.remove()); const real = window.__real ??= fetch; const wait = ${hold} ? new Promise((r) => { window.__let = r; }) : null; window.fetch = async (u, o) => { if (o?.method !== "POST" || !String(u).endsWith("${route}")) return real(u, o); await wait; return Response.json({ error: "no room on the disk" }, { status: 500 }); }; }`); return { let: () => v.ev("__let()"), end: () => v.ev("void (window.fetch = window.__real ?? fetch)") }; };
   const toast = (re) => until(async () => re.test(await v.ev(`[...document.querySelectorAll(".ctoast")].map((n) => n.textContent).join("|")`)), `it says ${re}`);
+
+  /** The focus sits in that field: an agent moves the view. And one is told what holds it. */
+  const free = async (what, sel) => { assert.ok(await has(sel), `${what} has the focus`); await tick(6000); await went({ zoom: (await cam()).s * 0.9 }); };
+  const held = async (what) => { await tick(6000); const w = go({ board: "Profile.dc.html" }); await waits(); await tick(9000); assert.equal(w.out, null, `${what}: it waits`); await tick(1200); const { status, error } = await w.done; assert.equal(status, 409, what); assert.match(error, /typed something that isn't saved yet/, what); };
+  const focus = (sel) => v.ev(`document.querySelector(${JSON.stringify(sel)}).focus()`);
+
+  await step("the inspector: a field that is saved holds nobody when you go back into it; what you type there since does", async () => {
+    const PAD = '.ipanel [aria-label="Padding"]', FILL = '.ipanel [aria-label="Fill colour"]', LINES = '.ipanel [aria-label="Text"]', file = () => fs.readFileSync(path.join(s.dir, M), "utf8").split("x-dc>")[1];
+    // The panel has read the element again, for its own save and for the file that changed.
+    const read = () => v.ev(`__asked.filter((u) => u.includes("/element")).length`), quiet = async () => { for (let n = -1; n !== (n = await read());) await real1(700); };
+    await inspect(); await type(PAD, "24"); await v.key("Tab"); // the next field has the focus: the panel is not drawn again
+    await until(() => file().includes("padding: 24"), "the file has it"); await quiet();
+    await focus(PAD); await free("Padding", PAD);
+    // Its save is on its way, and you type on in it.
+    await v.ev(`{ const real = window.__real ??= fetch, wait = new Promise((r) => { window.__let = r; }); window.fetch = async (u, o) => { if (o?.method === "POST" && String(u).endsWith("/edit")) await wait; return real(u, o); }; }`);
+    try { await type(PAD, "30"); await v.key("Tab"); await type(PAD, "31"); await v.ev("__let()"); await until(() => file().includes("padding: 30"), "the first is saved"); } finally { await v.ev("void (window.fetch = window.__real)"); }
+    await quiet(); assert.equal(await value(PAD), "31"); await held("Padding, typed in since"); assert.equal(await value(PAD), "31", "and it stays");
+    await v.key("Escape"); assert.equal(await value(PAD), "30", "Esc gives what is saved");
+    await v.ev(`{ const c = document.querySelector(${JSON.stringify(FILL)}); c.focus(); c.value = "#00ff00"; c.dispatchEvent(new Event("change", { bubbles: true })); document.querySelector(${JSON.stringify(FIELD)}).focus(); }`);
+    await until(() => file().includes("#00FF00"), "the file has the colour"); await quiet();
+    await focus(FILL); await free("the colour", FILL);
+    // Another colour is refused, and you type one that is saved beside it.
+    const no = await refuse("/edit"), COLOUR = '.ipanel [aria-label="Fill"]';
+    await v.ev(`{ const c = document.querySelector(${JSON.stringify(FILL)}); c.focus(); c.value = "#0000ff"; c.dispatchEvent(new Event("change", { bubbles: true })); document.querySelector(${JSON.stringify(FIELD)}).focus(); }`);
+    await until(() => v.ev(`/no room/.test(document.querySelector('.ipanel .inote[data-for="Fill"]').textContent)`), "it says why"); await no.end();
+    await type(COLOUR, "red"); await v.key("Tab"); await until(() => /background[^;"]*: red/.test(file()), "the file has yours"); await quiet();
+    await focus(FILL); await free("the colour, after one that was refused", FILL);
+    // A field shows the text of two lines in the source as one: that is not something you typed.
+    await v.ev(`[...document.querySelectorAll(".lpanel .lrow")].at(-1).click()`); await until(async () => /^Line ?39$/.test(await value(LINES)), "the last line's text");
+    const was = file(); await focus(LINES); await free("two lines", LINES);
+    await v.key("Enter"); await real1(300); assert.equal(file(), was, "and Enter saves nothing");
+  });
+
+  await step("Tweaks: the number box pressed right after its slider holds nobody; what you type there does", async () => {
+    const BOX = ".tweaks input[type=number]";
+    await tweak(); // before the board has answered the slider
+    await v.ev(`(() => { const r = document.querySelector(${JSON.stringify(RANGE)}); r.value = 75; r.dispatchEvent(new Event("input", { bubbles: true })); document.querySelector(${JSON.stringify(BOX)}).focus(); })()`);
+    await until(async () => (await prop(M, "size")) === 75, "the board has it"); await real1(200);
+    assert.equal(await value(BOX), "75"); await free("the number box", BOX);
+    await type(BOX, "8"); await held("the number box, typed in"); assert.equal(await value(BOX), "8", "and it stays");
+  });
 
   await step("a comment or an answer that can't be saved: it says why, and the text is in its box again", async () => {
     try {
