@@ -57,6 +57,25 @@ Each field starts at the beginning of a line. Longer text goes below it, indente
 
 What the person writes at the Keep opens the question again: read on and answer with a new `swarm_report`. If they want it built, call `swarm_plan` with `recipe: "build"` or `"bug"`, at any time. It goes back to before the approval and needs a plan and a yes like any other quest. (checked)
 
+## A design
+
+When the first version is drawn, and again before the approval if it changed since, post it by name to every researcher and challenger. Each of them:
+- opens every board, and clicks through the interactive ones headless, never in the person's own Atelier;
+- reads Atelier's design pass (`<canvas>/.atelier/reference/design.md` and `craft.md`), and the `nova-design` skill where it is installed;
+- posts pass or fail for each heading of the design pass, and its suggestions, each with what the person would notice.
+
+Done when each has posted or is named as missing. Then show the person the design with the suggestions: which you drew, which you left out and why. The person has the final say: a suggestion that goes against what they asked for is offered, not drawn.
+
+## A changed plan
+
+The Council hears a change before the person sees the changed plan:
+1. The change touches something nobody has read? A researcher reads it first.
+2. Edit the plan. Call `swarm_council` with what changed and why as `topic`, and post the same to the challengers. With one researcher, ask it on the board.
+3. Settle what they find in the plan. Where that changed what a step does, whoever objected reads it once more.
+4. Propose, and tell the person who agrees, who does not and why.
+
+Only a typo, or an answer that matches the plan's default, skips this.
+
 ## Challenge
 
 Two or three challengers on different models get the same task: **find what is wrong.**

@@ -13,7 +13,7 @@ You coordinate a team of agents, each a real chat tab in Herdr. The person appro
 
 | Read | When |
 |---|---|
-| [recipes.md](recipes.md) | at the start, and for bugs, questions, challenges and rivals |
+| [recipes.md](recipes.md) | at the start, and for bugs, questions, designs, a changed plan, challenges and rivals |
 | [evidence.md](evidence.md) | writing the plan, testing, judging, reporting |
 | [side-quests.md](side-quests.md) | more than 5 building steps, or too much for one agent to read |
 
@@ -51,7 +51,7 @@ Say the goal back in one line. No questions yet: research comes first. Read what
    - `setup`: a command run in each new worktree, such as `pnpm i`. The plan file has to show it, in backticks or on its own line. (checked) `base`: the ref that branches start from. `worktree_root`: only when the person or the repo names one, never guess.
 3. Start one to three researchers with `swarm_add`, `workspace: "reviewer"`, role `reviewer`, each with another angle (template below). Then end your turn. They wake you. Wait until everyone has reported.
 
-**Ask early.** After the research and before the Council, stop once: at most three questions about taste or scope, each with the answer you suggest. For visual work also show a sketch. Skip it on a small job unless something is unclear. A design is drawn and approved now, and saved with `herdr-swarm design <swarm_id> add --canvas <folder> --board <name>`. (checked)
+**Ask early.** After the research and before the Council, stop once: at most three questions about taste or scope, each with the answer you suggest. For visual work also show a sketch. Skip it on a small job unless something is unclear. **A design?** Before the person approves it, every researcher and challenger opens it, runs Atelier's design pass and suggests improvements; the person has the final say ([recipes.md](recipes.md), A design). It is drawn and approved now, and saved with `herdr-swarm design <swarm_id> add --canvas <folder> --board <name>`. (checked)
 
 ### 3. Council: discuss, write the plan, propose it
 
@@ -67,7 +67,7 @@ Say the goal back in one line. No questions yet: research comes first. Read what
 5. `swarm_propose`. On `ok: false`, fix the `failures` and propose again. `challenge` says why the work needs a challenge. What the person should know of the `warnings` goes under Open decisions, where they read it.
 6. On `ok: true`: **Stop. Wait.** Start no writer. Never run `herdr-swarm approve`: only the person approves, in the Quest panel.
 
-**Does the person answer or ask for changes?** Edit the plan and propose again. Does it need more reading? Start researchers, hold the Council again, then propose. Every edit of the plan file needs a new `swarm_propose`. (checked) Apart from **Ask early**, the quest asks the person nothing else.
+**Does the plan change after the Council**, by the person's wish or yours? Discuss the change with the Council and the challengers first, then propose and say who agrees ([recipes.md](recipes.md), A changed plan). Does it need more reading? Start researchers before that. Every edit of the plan file needs a new `swarm_propose`. (checked) Apart from **Ask early**, the quest asks the person nothing else.
 
 ### 4. Forge: run to the report without asking
 
