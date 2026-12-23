@@ -330,12 +330,13 @@ export default class PanelHeader extends View {
     if (now > req.until) return end({ ok: false, reason: `${j.wait ?? "This request is too old"}, so the width was left alone. Try again later.` });
     if (j.wait) return;
     if (j.back) {
+      const px = pxOf(tree), some = Object.entries(w.owed[layoutName] ?? {}).some(([side, e]) => px[side] !== null && px[side] !== e.own); // also what an earlier back could not do
       const r = putBack(w, shared("panel.sizes") ?? {}, layoutName, now), later = Object.keys(r.w.owed).filter((l) => l !== layoutName).length;
       gone();
       this.setWidth({ ...r.w, done: [...w.done, req.ref].slice(-50) });
       if (r.count) setShared("panel.sizes", r.sizes);
       this.stepWidth(tree, false); // sent now: by the next look the person may have the edge in hand
-      this.sizeJob = { req, back: true, at: now, layout: layoutName, note: later ? `${later === 1 ? "Another layout gets" : `${later} other layouts get`} the person's width back when next shown.` : r.count ? undefined : "There was nothing to put back: the width is the person's own." };
+      this.sizeJob = { req, back: true, at: now, layout: layoutName, note: later ? `${later === 1 ? "Another layout gets" : `${later} other layouts get`} the person's width back when next shown.` : r.count || some ? undefined : "There was nothing to put back: the width is the person's own." };
       return true;
     }
     if (j.v === j.px) { const width = this.panelNow(tree, s); return end({ ok: true, shown: true, ...(width === null ? {} : { width }), ...(j.note ? { note: j.note } : {}) }); }

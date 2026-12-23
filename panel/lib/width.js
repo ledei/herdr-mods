@@ -246,7 +246,7 @@ export function putBack(w, sizes, shown, now) {
   for (const [layout, sides] of Object.entries(w.owed)) {
     owed[layout] = {};
     for (const [side, e] of Object.entries(sides)) {
-      if (e.want === "agent" || (e.tries ?? 0) >= TRIES) count++;
+      if (e.want === "agent") count++;
       const ours = add(e.ours, ...(num(e.from) && e.from !== e.own ? [e.from] : []));
       owed[layout][side] = e.want === "own" ? { ...e, tries: 0 } : { want: "own", own: e.own, agent: e.agent, ...(ours.length ? { ours } : {}), at: layout === shown ? now : 0 };
     }
