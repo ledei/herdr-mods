@@ -68,12 +68,14 @@ export function disputesIn(text) {
 
 /**
  * The Council round: the read-only agents discuss their findings with each other before the plan is proposed.
- * `plan.council.round` is { seq, members, without, back, cites, first }: posts after `seq` belong to it, `without` maps
- * each agent left out to the seq it was left out at, `back` names those swarm_switch gave their seat back, and `first`
+ * `plan.council.round` is { seq, members, without, back, cites, first, finished, out, gone }: posts after `seq` belong
+ * to it, `without` maps each agent left out to the seq it was left out at, `back` names those swarm_switch gave their seat back, and `first`
  * is the seq the first round opened at: a dispute stays open across rounds until its author's latest sign-off drops it. An agent is finished once it has taken up a teammate's finding
  * (see namesFinding) and then signed off with kind "done"; nothing posted later undoes that. Fewer than two seats need
  * no round. A round without `cites` was opened before that rule: any post to a teammate counts there.
  * An agent whose spawn brief is newer than either seq counts as new, even under a name used before.
+ * `finished`, `out` and `gone` are for whoever joins later (see noteFinished and heldBefore): `out` maps a member to the seq
+ * it was first left out at, and a later agent of its name never changes that.
  */
 export function councilRound(plan, members, posts) {
   const round = plan?.council?.round ?? null;
@@ -116,20 +118,27 @@ export function councilRound(plan, members, posts) {
 }
 
 /**
- * Whether the last round was held when somebody joined at `seq`, going by the order on the board and not by how the round
- * stands now: until then everyone of it had finished or was left out, two or more had finished, and one of those is alive.
- * A member is who had the name when the round opened: whoever got it later did not finish the round, and was not left out of it.
+ * The round with who has finished it by now: `finished` maps a member to the seq of the post it was saved with, for good.
+ * `gone` maps a member to the brief that gave its name to a new agent: what that one says is no word of the member.
+ * Only a round that opened with `finished` gets notes: an older one counts as not held for whoever joins later.
  */
-export function heldBefore(plan, members, posts, seq) {
-  const round = plan?.council?.round;
-  if (!round) return false;
-  const next = Object.fromEntries(round.members.map((n) => [n, posts.find((p) => p.seq > round.seq && p.channel === 'brief' && p.to?.includes(n))?.seq ?? Infinity]));
-  const then = posts.filter((p) => p.seq < seq && !(p.seq > next[p.from]));
-  const { silent, unsigned } = councilRound({ council: { round: { ...round, without: {} } } }, Object.fromEntries(round.members.map((n) => [n, { briefSeq: 0 }])), then);
-  const finished = round.members.filter((n) => !silent.includes(n) && !unsigned.includes(n));
-  const leftOut = (n) => round.without?.[n] >= round.seq && round.without[n] < Math.min(seq, next[n]);
-  return finished.length > 1 && round.members.every((n) => finished.includes(n) || leftOut(n))
-    && finished.some((n) => next[n] === Infinity && members[n]?.status !== 'killed');
+export function noteFinished(round, members, posts) {
+  if (!round?.finished) return round;
+  const own = posts.filter((p) => !(p.seq > round.gone?.[p.from]));
+  const { seats, silent, unsigned } = councilRound({ council: { round: { ...round, without: {} } } }, members, own);
+  const done = seats.filter((n) => round.members.includes(n) && members[n].briefSeq <= round.seq && !silent.includes(n) && !unsigned.includes(n));
+  return { ...round, finished: { ...Object.fromEntries(done.map((n) => [n, posts.at(-1).seq])), ...round.finished } };
+}
+
+/**
+ * Whether the last round was held when somebody joined at `seq`: everyone of it had finished or was left out by then,
+ * two or more had finished, and one of those is still the same agent and alive.
+ */
+export function heldBefore(plan, members, seq) {
+  const { seq: opened, members: all = [], finished = {}, out = {} } = plan?.council?.round ?? {};
+  const held = all.filter((n) => finished[n] < seq);
+  return held.length > 1 && all.every((n) => finished[n] < seq || out[n] < seq)
+    && held.some((n) => members[n]?.briefSeq <= opened && members[n].status !== 'killed');
 }
 
 export const HEAD = /^#{2,4}\s+(?:step\s*)?(\d+)\s*[.):\-]?\s*(.*)$/i;

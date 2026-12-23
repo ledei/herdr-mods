@@ -218,9 +218,9 @@ function setup() {
     fs.rmSync(aside, { recursive: true });
     fs.rmSync(path.join(appHome, 'data', 'herdr-swarm', '.locks'), { recursive: true, force: true }); // of a dead process, so it counts for nothing
   };
-  /** The same at once after the new text got the name of the plan file ('linked'), or after the call's own post ('posted'). */
+  /** The same at once after the new text got the name of the plan file ('linked'), after the call's own post ('posted'), or after a post by the agent `when` names. */
   s.killedAt = async (when, f) => {
-    const [name, hit] = when === 'linked' ? ['linkSync', (from, to) => to === planFile && from.endsWith('.new')] : ['appendFileSync', (file, data) => path.basename(String(file)) === 'board.jsonl' && String(data).includes('"from":"council"')];
+    const [name, hit] = when === 'linked' ? ['linkSync', (from, to) => to === planFile && from.endsWith('.new')] : ['appendFileSync', (file, data) => path.basename(String(file)) === 'board.jsonl' && String(data).includes(`"from":"${when === 'posted' ? 'council' : when}"`)];
     const real = fs[name];
     const aside = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-killed-'));
     let done = false;
@@ -529,6 +529,115 @@ test('send: who was left out stays left out of the next rounds, and no Council i
   await s.add('later');
   await s.fine(['later', 1]);
   assert.equal(await s.failures(), '', 'and whoever joins now does not have to meet them either');
+});
+
+/** A Council of `names` in a quest with a version, where only `speak` have signed off, and who joins it later. */
+async function roundOf(names, speak) {
+  const s = withDraft(await setup().start(names));
+  await s.report(...names);
+  await s.call('swarm_council');
+  await s.discuss(speak, names);
+  await s.send(`${PLAN}\nMore.\n`);
+  s.join = async (name) => { await s.add(name); await s.report(name); };
+  s.leaveOut = (...without) => s.call('swarm_council', { without, reason: 'silent' });
+  s.asked = async () => {
+    const alive = Object.keys(s.members()).filter((name) => s.member(name).status !== 'killed');
+    await s.fine(...alive.map((name) => [name, 1]));
+    return /have not discussed|has not taken up|has not signed off|has not taken part/.test(await s.failures());
+  };
+  return s;
+}
+
+test('send: a member that was left out stays so for who joins later, also when a later agent of its name is left out', async () => {
+  const s = await roundOf(['map', 'risk', 'ux', 'dev'], ['map', 'risk']);
+  await s.leaveOut('ux');
+  await s.replace('ux');
+  await s.leaveOut('ux', 'dev');
+  for (const name of ['late', 'later']) {
+    await s.join(name);
+    assert.equal(await s.asked(), false, name);
+  }
+});
+
+test('send: what a member of the round did stands, whatever a later agent of its name or a second sign-off adds', async () => {
+  const s = await roundOf(['map', 'risk', 'ux'], ['map', 'risk']);
+  await s.leaveOut('ux');
+  await s.replace('ux');
+  await s.leaveOut('ux');
+  s.live.get(s.member('ux').terminal).labels['herdr-chat.chat'] = 'c-ux';
+  assert.equal((await s.call('swarm_switch', { name: 'ux', provider: 'agy' })).switched.length, 1);
+  await s.join('late');
+  for (const name of ['map', 'risk']) await s.post(name, 'Disputed: none', { kind: 'done' });
+  assert.equal(await s.asked(), false);
+});
+
+test('send: a member that is left out, back, and left out again counts from the second time', async () => {
+  const s = await roundOf(['map', 'risk', 'ux'], ['map', 'risk']);
+  await s.leaveOut('ux');
+  s.live.get(s.member('ux').terminal).labels['herdr-chat.chat'] = 'c-ux';
+  assert.equal((await s.call('swarm_switch', { name: 'ux', provider: 'agy' })).switched.length, 1);
+  await s.join('late');
+  await s.leaveOut('ux');
+  assert.equal(await s.asked(), true, 'the round was going on when late joined');
+});
+
+test('send: a brief on the board to those who finished makes nobody new of them', async () => {
+  const s = await roundOf(['map', 'risk'], ['map', 'risk']);
+  await s.call('swarm_post', { from: 'coordinator', to: ['map', 'risk'], text: 'Read the second file too.', channel: 'brief', kind: 'brief' });
+  await s.join('late');
+  assert.equal(await s.asked(), false);
+});
+
+test('send: only a word with the round\'s own agent is a discussion for who joins later', async () => {
+  for (const [times, asked] of [[0, false], [1, true], [2, true]]) {
+    const s = await roundOf(['map', 'risk', 'ux'], ['risk']);
+    const word = async () => {
+      const found = s.posts().findLast((p) => p.from === 'ux' && p.text.startsWith('the ux finding holds'));
+      await s.post('map', `#${found.seq} "the ux finding holds" only for new quests, because old ones have no stage field at all.`, { to: ['ux'] });
+    };
+    await s.leaveOut('ux');
+    if (!times) await word();
+    await s.replace('ux');
+    if (times) await word();
+    if (times > 1) await s.replace('ux');
+    await s.post('map', 'Disputed: none', { kind: 'done' });
+    await s.leaveOut('ux');
+    await s.join('late');
+    assert.equal(await s.asked(), asked, `map took up a finding after ux was replaced, ${times} times`);
+  }
+});
+
+test('send: killed after a sign-off was saved and before it was noted on the round, a Council is asked for and a new round ends it', async () => {
+  const s = await roundOf(['map', 'risk'], ['map']);
+  await s.killedAt('risk', () => s.discuss(['risk'], ['map', 'risk']));
+  await s.killedAt('risk', () => s.post('risk', 'Disputed: none', { kind: 'done' })).catch(() => {});
+  await s.discuss(['risk'], ['map', 'risk']);
+  assert.equal(await s.asked(), false, 'signed off once more, and nothing is missing');
+  await s.join('late');
+  assert.equal(await s.asked(), false);
+
+  const lost = await roundOf(['map', 'risk'], ['map']);
+  const found = lost.posts().findLast((p) => p.from === 'map' && p.text.startsWith('the map finding holds'));
+  await lost.post('risk', `#${found.seq} "the map finding holds" only for new quests, because old ones have no stage field at all.`, { to: ['map'] });
+  await lost.killedAt('risk', () => lost.post('risk', 'Disputed: none', { kind: 'done' }));
+  await lost.join('late');
+  assert.equal(await lost.asked(), true, 'once too often, never too seldom');
+  await lost.call('swarm_council');
+  await lost.discuss(['map', 'risk', 'late']);
+  assert.equal(await lost.asked(), false);
+  await lost.join('later');
+  assert.equal(await lost.asked(), false);
+});
+
+test('send: a quest with the older rules gets no notes on its round', async () => {
+  const s = setup();
+  await s.start(['map', 'risk', 'ux']);
+  s.edit((p) => { p.rules = 1; });
+  await s.report('map', 'risk', 'ux');
+  await s.call('swarm_council');
+  await s.discuss(['map', 'risk'], ['map', 'risk', 'ux']);
+  await s.call('swarm_council', { without: ['ux'] });
+  assert.deepEqual(Object.keys(s.plan().council.round).sort(), ['cites', 'first', 'members', 'seq', 'without']);
 });
 
 test('send: after a finished Council whoever joins only answers, as long as one of it is there', async () => {

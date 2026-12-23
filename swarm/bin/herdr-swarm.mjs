@@ -10,7 +10,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { addDesign, designsSha, readDesigns, removeDesign } from '../lib/designs.mjs';
-import { COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, disputesIn, heldBefore, isChallenger, namesFinding, parseSteps, normPath, section, stageOf, stepFor, stepName } from '../lib/gate.mjs';
+import { COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, disputesIn, heldBefore, isChallenger, namesFinding, noteFinished, parseSteps, normPath, section, stageOf, stepFor, stepName } from '../lib/gate.mjs';
 import {
   DEFAULT_FAILOVER_ORDER,
   VALID_PROVIDERS,
@@ -1541,6 +1541,11 @@ export function createServer({
       channel: 'brief',
       kind: 'brief',
     });
+    // Before it can say anything: the name belongs to somebody else from here on.
+    updatePlan(appHome, swarmId, ({ council }) => {
+      const round = council?.round;
+      if (round?.finished && round.members.includes(name)) round.gone = { [name]: entry.seq, ...round.gone };
+    });
 
     const setupCmd = args.setup !== undefined ? String(args.setup || '').trim() : plan.setup || '';
     let setupFailure = null;
@@ -1831,7 +1836,11 @@ export function createServer({
       if (recorded) writeLists(appHome, swarmId, recorded.lists);
       if (answer) ({ note, last, quiet } = afterAnswer(swarmId, team, entry));
       markRead(swarmId, from, entry.seq, membersData);
-      updatePlan(appHome, swarmId, (p) => Object.assign(p, { updatedAt: entry.ts, ...(reopened ? { stage: reopened } : {}) }));
+      updatePlan(appHome, swarmId, (p) => {
+        Object.assign(p, { updatedAt: entry.ts, ...(reopened ? { stage: reopened } : {}) });
+        // After the post: cut off in between, the round counts as not held until the next post notes it.
+        if (agent && p.council?.round) p.council.round = noteFinished(p.council.round, readMembers(appHome, swarmId).members, readPosts(appHome, swarmId));
+      });
       return entry;
     });
     if (entry === CHANGED) return CHANGED;
@@ -2001,7 +2010,7 @@ export function createServer({
     if (!round || !teamAnswers(plan) || !readVersions(appHome, id).list.length) return members;
     const posts = readPosts(appHome, id);
     const late = councilRound(plan, members, posts).seats.filter((n) => !(round.members.includes(n) && members[n].briefSeq <= round.seq));
-    if (!late.every((n) => heldBefore(plan, members, posts, members[n].briefSeq))) return members;
+    if (!late.every((n) => heldBefore(plan, members, members[n].briefSeq))) return members;
     return Object.fromEntries(Object.entries(members).filter(([n]) => !late.includes(n)));
   }
   const councilNow = (id, plan) => councilRound(plan, atCouncil(id, plan, readMembers(appHome, id)?.members), readPosts(appHome, id));
@@ -2436,16 +2445,17 @@ export function createServer({
 
     const old = plan.council?.round;
     const lastSeq = posts.at(-1)?.seq ?? 0;
-    // Who is left out already stays so since then: whoever joined after that did not have to wait for them.
-    const without = { ...old?.without, ...Object.fromEntries(dropped.filter((n) => !(members[n].briefSeq <= old?.without?.[n])).map((n) => [n, lastSeq])) };
+    const since = (list) => Object.fromEntries(list.map((n) => [n, lastSeq]));
+    const kept = { ...old, without: { ...old?.without, ...since(dropped) } };
+    if (old?.finished) kept.out = { ...since(dropped.filter((n) => members[n].briefSeq <= old.seq)), ...old.out };
     // Disputes are read from here on, whatever rounds follow.
     const first = old?.first ?? (old?.cites ? old.seq : lastSeq);
     const save = (patch) => {
       updatePlan(appHome, id, (p) => Object.assign(p, patch, { updatedAt: now() }));
       questLog.log('council', { swarmId: id, round: patch.council.round, topic });
     };
-    // The table once `without` is applied.
-    const left = { ...plan, council: { ...plan.council, round: { seq: 0, members: [], ...old, without } } };
+    // The table once they are left out.
+    const left = { ...plan, council: { ...plan.council, round: { seq: 0, members: [], ...kept } } };
     if (excusing && !topic) members = atCouncil(id, left, members);
     const table = councilRound(left, members, posts);
     const { seats, returning } = table;
@@ -2453,7 +2463,7 @@ export function createServer({
     if (seats.length < 2) {
       excuse();
       // A round that was going on is kept as it is: the one left out may come back to it.
-      if (dropped.length) save({ council: { ...plan.council, round: old ? { ...old, without } : { seq: lastSeq, members: seats, without } } });
+      if (dropped.length) save({ council: { ...plan.council, round: { seq: lastSeq, members: seats, ...kept } } });
       return { ...reply, needed: false, next: `Fewer than two researchers, so nobody to discuss with: ${afterCouncil(plan)}.` };
     }
 
@@ -2462,7 +2472,7 @@ export function createServer({
     const another = topic && (!waitingFor.length || plan.council.state !== 'drafting');
     if (goesOn && !another && !returning.length) {
       excuse();
-      if (dropped.length) save({ council: { ...plan.council, round: { ...old, without } } });
+      if (dropped.length) save({ council: { ...plan.council, round: kept } });
       const next = waitingFor.length
         ? 'Wait: end your turn, their sign-offs wake you. One that has stopped needs a post from you by name, or without: ["name"].'
         : `Everyone has signed off: settle what is still disputed, ${afterCouncil(plan)}.`;
@@ -2473,8 +2483,10 @@ export function createServer({
     excuse();
     if (stageOf(plan) !== 'council' || plan.council?.state !== 'drafting') questLog.stage(id, { from: stageOf(plan), to: 'council', council: 'drafting', by: 'swarm_council' });
     const joins = goesOn && !another; // someone is back: the others keep what they said
-    const { back, ...going } = old ?? {};
-    const round = joins ? { ...going, members: [...new Set([...old.members, ...returning])], without } : { seq: lastSeq, members: seats, without, cites: true, first };
+    const { back, ...going } = kept;
+    const round = joins
+      ? noteFinished({ ...going, members: [...new Set([...old.members, ...returning])] }, members, posts)
+      : { seq: lastSeq, members: seats, without: kept.without, cites: true, first, ...(teamAnswers(plan) ? { finished: {} } : {}) };
     // One that signed off while it had nobody to talk to believes it is finished: it has to hear that it is not.
     const wake = joins ? [...new Set([...returning, ...table.silent.filter((n) => !table.unsigned.includes(n))])] : seats;
     save({ stage: 'council', council: { state: 'drafting', round } });
@@ -3464,6 +3476,7 @@ export function createServer({
         for (const { name } of switched) {
           if (!round?.without || !(name in round.without)) continue;
           delete round.without[name];
+          if (membersData.members[name].briefSeq <= round.seq) delete round.out?.[name];
           round.back = [...new Set([...(round.back ?? []), name])];
         }
       });
