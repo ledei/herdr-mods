@@ -48,14 +48,16 @@ export async function build(config) {
       // An error in the clean-up, near the end of the wait after it, and then perhaps the signal.
       cleanup: (then) => { const rm = fs.rmSync; fs.rmSync = (...a) => { fs.rmSync = rm; rm(...a); setTimeout(step.late, 40); if (then) setTimeout(then, 70); }; },
       again: () => { const rm = fs.rmSync; fs.rmSync = (...a) => { if (path.basename(a[0]).startsWith("real-screen-")) fs.writeSync(1, "folder\\n"); process.kill(process.pid, "SIGINT"); setImmediate(step.late); setImmediate(step.late); return rm(...a); }; }, // in every clean-up there is
+      // The real one makes its folders without waiting: one that is still in the queue is made after the folder was removed.
+      writes: () => { const rm = fs.rmSync; if (b.write !== false) fs.rmSync = (...a) => { rm(...a); if (path.basename(a[0]).startsWith("real-screen-")) fs.mkdirSync(path.join(b.outDir, "assets"), { recursive: true }); }; },
       undead: () => { const kill = process.kill; process.kill = (pid, s) => (pid < 0 ? true : kill.call(process, pid, s)); started = () => setImmediate(() => kill.call(process, process.pid, "SIGINT")); }, // the browser can't be ended, and the signal comes when it has started
       "cleanup+SIGINT": () => step.cleanup(() => process.kill(process.pid, "SIGINT")) };
     order.forEach((what, i) => setTimeout(() => (step[what] ? step[what]() : process.kill(process.pid, what)), 1 + 3 * i));
   });
   if (code.includes("// touches the app")) fs.writeFileSync(path.join(path.dirname(file), "new.js"), "");
-  fs.mkdirSync(b.outDir, { recursive: true });
-  fs.writeFileSync(path.join(b.outDir, "page.js"), code);
-  fs.writeFileSync(path.join(b.outDir, "index.html"), '<!doctype html><meta name="viewport" content="width=device-width"><body style="margin:0"><div id="root"><div data-story style="display:contents"></div></div><script type="module" src="/page.js"></script>');
+  const output = [{ type: "chunk", fileName: "assets/page.js", code }, { type: "asset", fileName: "index.html", source: '<!doctype html><meta name="viewport" content="width=device-width"><body style="margin:0"><div id="root"><div data-story style="display:contents"></div></div><script type="module" src="/assets/page.js"></script>' }];
+  if (b.write !== false) for (const f of output) { fs.mkdirSync(path.dirname(path.join(b.outDir, f.fileName)), { recursive: true }); fs.writeFileSync(path.join(b.outDir, f.fileName), f.code ?? f.source); }
+  return { output };
 }`;
 const show = (html, more = "") => `const at = document.querySelector("[data-story]"); at.innerHTML = ${html}; ${more}\n__realScreen.ready = true;`;
 const TITLE = "`<h1 style=\"margin:20px;font:700 24px/30px Arial;color:rgb(10,20,30)\">${__realScreen.lang === 'sv' ? 'Hej' : 'Hello'}</h1><p>50<!-- -->%</p><input placeholder=\"Find\" style=\"color:rgb(1,1,1)\"><style>input::placeholder { color: rgb(9, 9, 9) }</style>`";
@@ -98,6 +100,7 @@ const ORDERS = [
 ];
 PAGES.again = "// order: again, SIGTERM"; PAGES.undead = "// order: undead, done";
 ORDERS.forEach(([order], i) => { PAGES[`order${i}`] = `// order: ${order}`; });
+PAGES.writes = "// order: writes, SIGINT";
 PAGES.lateclean = "// order: cleanup, done\n" + PAGES.same;
 PAGES.lateclean2 = "// order: cleanup+SIGINT, done\n" + PAGES.same;
 // Another run finishes the same story while this one builds. How this one ends then → its exit code, and whether it needs a browser to get there.
@@ -302,6 +305,11 @@ test("a failure, a signal and an error nobody waits for end it the same way in a
 test("an error that nobody caught leaves no temporary folder", { timeout: 60000 }, async (t) => {
   const w = world(t), r = await w.run(`order${ORDERS.findIndex(([order]) => order === "late")}`);
   assert.deepEqual([r.code, fs.readdirSync(w.tmp)], [1, []]);
+});
+
+test("the bundler writes nothing itself, so nothing comes back after the folder is removed", { timeout: 60000 }, async (t) => {
+  const w = world(t), r = await w.run("writes");
+  assert.deepEqual([r.code, r.out, fs.readdirSync(w.tmp)], [130, "", []]);
 });
 
 test("a second signal and more errors during the clean-up change nothing and start no other", { timeout: 60000 }, async (t) => {
