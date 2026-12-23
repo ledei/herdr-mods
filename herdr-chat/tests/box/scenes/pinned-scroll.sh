@@ -5,6 +5,7 @@
 # none of it, and either side can be marked right after the other. A press on a box checks it. The Edit
 # button opens the editor.
 #   tests/box/box scene <item> tests/box/scenes/pinned-scroll.sh --run after --seconds 500
+# On the person's app: `box build --app 0.1.21`, then `box up <item> <worktree> --image herdr-chat-box:app0.1.21-core0.1.21`.
 # side: app
 set -euo pipefail
 app() { /opt/box/app.sh "$@"; }
@@ -46,6 +47,9 @@ case ${1:?setup, play, check or crop} in
     ;;
   play)
     rm -rf "$SEEN"; mkdir -p "$SEEN"; : >"$SEEN/fail"
+    # Heights of a line of the chat's text, its failed tool row and the card's footer: Herdr 0.1.21 draws
+    # them 28 px lower than 0.1.16, the box's own.
+    case $(herdr-app --version) in *" 0.1.16") text=355 row=319 foot=501 ;; *) text=383 row=347 foot=529 ;; esac
     # The check below means something only if this wheel moves the chat where no card is.
     mid; before=$(chat); app scroll 600 400 -3 >/dev/null; sleep 0.6
     [ "$before" != "$(chat)" ] || echo "the chat can't scroll here, so nothing is proven" >>"$SEEN/fail"
@@ -59,11 +63,11 @@ case ${1:?setup, play, check or crop} in
     wheel "poster at its end" 1090 380 -3
     for _ in 1 2 3; do app scroll 1090 380 80 >/dev/null; done; sleep 0.4
     wheel "poster at its top" 1090 380 3
-    wheel "footer" 1090 501 -3
+    wheel "footer" 1090 $foot -3
     wheel "tab" 905 250 3
 
     # A press on the card's own padding, where one of the chat's tool rows runs under it.
-    mid; before=$(chat); app click 928 319 >/dev/null; sleep 1
+    mid; before=$(chat); app click 928 $row >/dev/null; sleep 1
     [ "$before" = "$(chat)" ] || echo "a press on the card opens the chat's row under it" >>"$SEEN/fail"
 
     mid; before=$(list reading); app click 1100 372 >/dev/null; sleep 0.8
@@ -71,18 +75,18 @@ case ${1:?setup, play, check or crop} in
 
     echo "$(drag 975 357 1100 432)" >"$SEEN/card-drag"
     app shot "$OUT/marked.png" >/dev/null
-    echo "$(drag 400 355 700 389)" >"$SEEN/chat-drag" # right after: no press in between
+    echo "$(drag 400 $text 700 $((text + 34)))" >"$SEEN/chat-drag" # right after: no press in between
     echo "$(drag 975 357 1100 432)" >"$SEEN/card-again"
-    echo "$(drag 400 355 1100 432)" >"$SEEN/chat-into-card"
+    echo "$(drag 400 $text 1100 432)" >"$SEEN/chat-into-card"
     app key Escape >/dev/null; sleep 0.8
-    echo "$(drag 400 355 700 355)" >"$SEEN/chat-after"
+    echo "$(drag 400 $text 700 $text)" >"$SEEN/chat-after"
 
     app click 1256 295 >/dev/null; sleep 0.8 # open again (Esc closed it)
     app click 954 347 >/dev/null; sleep 1.2
     app shot "$OUT/checked.png" >/dev/null
     poster >"$SEEN/after-box"
 
-    app click 1218 501 >/dev/null; sleep 0.8 # Edit
+    app click 1218 $foot >/dev/null; sleep 0.8 # Edit
     app type "EDITED"; sleep 1.2
     app shot "$OUT/editing.png" >/dev/null
     poster >"$SEEN/after-edit"
