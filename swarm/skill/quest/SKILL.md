@@ -67,7 +67,7 @@ Say the goal back in one line. No questions yet: research comes first. Read what
 5. `swarm_propose`. On `ok: false`, fix the `failures` and propose again. `challenge` says why the work needs a challenge. What the person should know of the `warnings` goes under Open decisions, where they read it.
 6. On `ok: true`: **Stop. Wait.** Start no writer. Never run `herdr-swarm approve`: only the person approves, in the Quest panel.
 
-**Does the plan change after the Council**, by the person's wish or yours? Discuss the change with the Council and the challengers first, then propose and say who agrees ([recipes.md](recipes.md), A changed plan). Does it need more reading? Start researchers before that. Every edit of the plan file needs a new `swarm_propose`. (checked) Apart from **Ask early**, the quest asks the person nothing else.
+**Does the plan change after the Council**, by the person's wish or yours? Only you edit the plan. Post each finished change to the Council and the challengers at once, take their one-line answers, then propose and say who agrees ([recipes.md](recipes.md), A changed plan). Does it need more reading? Start researchers. Every edit of the plan file needs a new `swarm_propose`. (checked) Apart from **Ask early**, the quest asks the person nothing else.
 
 ### 4. Forge: run to the report without asking
 

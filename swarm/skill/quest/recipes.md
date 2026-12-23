@@ -62,19 +62,24 @@ What the person writes at the Keep opens the question again: read on and answer 
 When the first version is drawn, and again before the approval if it changed since, post it by name to every researcher and challenger. Each of them:
 - opens every board, and clicks through the interactive ones headless, never in the person's own Atelier;
 - reads Atelier's design pass (`<canvas>/.atelier/reference/design.md` and `craft.md`), and the `nova-design` skill where it is installed;
+- compares it with the real screen it changes, run headless: what else is there that the boards leave out, and what covers what;
 - posts pass or fail for each heading of the design pass, and its suggestions, each with what the person would notice.
 
 Done when each has posted or is named as missing. Then show the person the design with the suggestions: which you drew, which you left out and why. The person has the final say: a suggestion that goes against what they asked for is offered, not drawn.
 
 ## A changed plan
 
-The Council hears a change before the person sees the changed plan:
-1. The change touches something nobody has read? A researcher reads it first.
-2. Edit the plan. Call `swarm_council` with what changed and why as `topic`, and post the same to the challengers. With one researcher, ask it on the board.
-3. Settle what they find in the plan. Where that changed what a step does, whoever objected reads it once more.
-4. Propose, and tell the person who agrees, who does not and why.
+The team follows the plan while it changes, and hears every change before the person does: in the plan, in a design, and in how the quest itself works. Telling the person first means that you cannot say who agrees. Do not save changes up for a last round.
 
-Only a typo, or an answer that matches the plan's default, skips this.
+- **Only you edit the plan file.** Everyone else posts what it should say to `@coordinator`. Something in it that you did not write? Take it out, and ask on the board who did.
+- **Each finished change goes out at once**, also while you still work on the next one with the person. Post it by name to every researcher and challenger: `Plan v<number>: <what changed and why>`, with every line changed since that agent's last answer, and not the whole plan. A saved design goes out the same way. Several small edits are one version. Save a copy of each version that nobody edits (`logs/plan-v<number>.md`, or a copy of the canvas folder) and name it in the post, or they review text that is already old.
+- **They answer in one line**, for the part they know, as a normal message (not kind `done`): `v<number> fine: <what they checked>`, or `v<number> change: <what is wrong, shown how>`. A bare "fine" does not count. Two versions unread? One answer to the newest covers both.
+- **Outside what the team has read?** Start another researcher for that part, instead of asking those who can only guess. The others say what the change means for their own part.
+- **Nobody waits for the slowest.** Go on with the answers you have. After 5 minutes a researcher that is still silent is named as missing, and a late answer still counts. A challenger always answers before you propose. One that has crashed or has no quota is switched or replaced; can nobody take over, then tell the person that it is missing.
+- **A new Council round** (`swarm_council` with a `topic`) only when two of them disagree, or when a change moves what a step does and they have to weigh it together.
+- **Before `swarm_propose`:** one challenger reads the whole plan once more, because changed lines hide two paragraphs that contradict each other. Everyone has answered the newest version, or is named as missing. Then propose, and tell the person who agrees, who does not and why.
+
+Only a typo, or an answer that matches the plan's default, goes out without waiting for answers.
 
 ## Challenge
 
