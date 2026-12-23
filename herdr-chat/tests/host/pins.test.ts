@@ -297,6 +297,13 @@ test("the store survives a restart (a new board on the same file)", () => {
   assert.equal(again.view().pins[0]!.text, "kept");
 });
 
+test("a press on a box is on disk: the tick is still there after a restart", () => {
+  const { b } = board();
+  b.write("you", "## Next\n- [ ] one", 0);
+  assert.equal(b.check(1, b.view().rev, true), 1);
+  assert.equal(new PinBoard(b.file, () => 0).view().poster, "## Next\n- [x] one", "the tick");
+});
+
 test("the agent's tail: the poster and pins in one tag, stripped from what the person sees", () => {
   const { b } = board();
   b.write("you", "## Goal\nShip it", 0);

@@ -212,6 +212,18 @@ test("pins ui: a refused press says so, and a second press on that box is not se
   assert.deepEqual(c.checks().map((a) => a.line), [0, 1], "the other box's press still goes");
 });
 
+test("pins ui: a press that fails with an error isn't drawn as saved, and the next press on that box is sent", async () => {
+  const open = view(state({ poster: "- [ ] one", rev: 3 }));
+  open.v.req = (op, args) => { open.reqs.push([op, args]); return op === "pin_check" ? Promise.reject(new Error("host gone")) : Promise.resolve(open.v.store.state.pins); };
+  open.card.toggle(cx(), { key: true });
+  const box = () => byId(draw(open.card)[0], "pins-box-0");
+  const press = async () => { box().on.on_click({}, cx()); await settle(); };
+  await press();
+  assert.equal(all(box()).length > 2, false, "a press that failed is not drawn as saved"); // a checked box draws its tick
+  await press();
+  assert.deepEqual(open.reqs.filter(([op]) => op === "pin_check").map(([, a]) => a.done), [true, true], "the next press is sent");
+});
+
 // A card on the real board: `answer` handles the oldest press and replies, `arrive` brings the poster as it is
 // now, which the host sends after its replies (chat.ts flush), in its own time.
 function hosted(poster) {
@@ -525,4 +537,26 @@ test("pins ui: a press the card has taken marks nothing in the code or output un
   down(at(975, 347));
   card.close(cx());
   assert.deepEqual(dragBoth(), BOTH, "a closed card takes no press");
+});
+
+// Two chats side by side share rich.js: a kept text view (codeview.js) draws again by itself, after whichever chat drew last.
+test("pins ui: a chat's kept text takes its own card's marking, not that of the chat drawn last", () => {
+  const [held, free] = [marking({ spanning: false }), marking({ spanning: false })];
+  held.move(held.CARD);
+  owners.set("held", { pinCard: held.card });
+  owners.set("free", { pinCard: free.card });
+  const keptText = (owner) => {
+    const view = new CodeView();
+    const c = { ...cx(), focus_handle: () => ({ focus() {} }) };
+    view.init({ owner, key: "a1:0", id: "md-1", markdown: "hi" }, c);
+    return all(view.render(c).__node).find((n) => n.selectable !== undefined);
+  };
+  holdChatText(false);
+  assert.equal(keptText("held").selectable, false, "its card holds its text out");
+  holdChatText(true);
+  const text = keptText("free");
+  assert.equal(text.selectable, true, "the other chat's text stays markable");
+  text.on.on_selection_change?.({ text: "hi" });
+  assert.deepEqual([held.card.chatMarks.size, free.card.chatMarks.size], [0, 1], "what is marked in it is told to its own card");
+  holdChatText(false);
 });
