@@ -211,6 +211,22 @@ test("two lines alike: your own tick on one doesn't make the host lose the other
   assert.equal(c.b.check(0, seen, false), null, "their ticks swapped by the agent: that line did change");
 });
 
+test("two lines alike: a twin the agent adds beside them never takes a press", () => {
+  for (const [twin, press] of [["- [ ] test", 1], ["- [x] test", 0]] as const) {
+    for (const before of [true, false]) {
+      const { b, tick } = board();
+      b.write("you", lines("- [x] test", "- [ ] test"), 0);
+      tick(10_000);
+      const { rev } = b.view();
+      const now = before ? [twin, "- [x] test", "- [ ] test"] : ["- [x] test", "- [ ] test", twin];
+      b.write("agent", lines(...now), rev);
+      const at = b.check(press, rev, press === 1);
+      const own = before ? press + 1 : press;
+      assert.ok(at === null || at === own, `${twin} ${before ? "before" : "after"}: ${at}, not ${own}`);
+    }
+  }
+});
+
 test("two lines alike: a press never lands on the other one", () => {
   const { b, tick } = board();
   b.write("you", lines("## A", "- [ ] test", "## B", "- [ ] test"), 0);
