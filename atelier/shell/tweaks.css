@@ -51,14 +51,17 @@
   body.tweaks-open #zoom, body.tweaks-open .cpanel { right: 270px; }
   body.tweaks-open .cap-tray { --w: min(440px, calc(100vw - 292px)); width: var(--w); left: min((100vw - var(--w)) / 2, 100vw - 276px - var(--w)); transform: none; }
 }
-/* No room beside the toolbar: at the bottom, above the toolbar, or above the folded tray (68 or 60 px up, 48 high). */
+/* No room beside the toolbar: at the bottom, above the toolbar, or above the folded tray (68 or 60 px up, 48 high, and 28
+   more with the line that says to pick an agent). */
 @media (max-width: 723px) {
   .tweaks { top: auto; left: 10px; right: 10px; bottom: 66px; width: auto; max-height: 45vh; border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 4px 16px rgba(0, 0, 0, .4); }
   body:has(> .cap-tray:not([hidden])) .tweaks { bottom: 124px; }
+  body:has(> .cap-tray.why:not([hidden])) .tweaks { bottom: 152px; }
 }
 @media (max-width: 599px) {
   .tweaks { bottom: 60px; }
   body:has(> .cap-tray:not([hidden])) .tweaks { bottom: 116px; }
+  body:has(> .cap-tray.why:not([hidden])) .tweaks { bottom: 144px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .tweaks .switch span { transition: none; }

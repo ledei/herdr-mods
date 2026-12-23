@@ -210,6 +210,28 @@ test("tweaks you can hide", { skip: noChrome, timeout: 120000 }, async (t) => {
     await wide(807);
   });
 
+  await t.test("with no agent picked, the line that says so can be read in full: folded, open and without Play, with Tweaks open or not", async () => {
+    await v.ev("__atelierAgent(null)");
+    const bad = [];
+    const line = () => v.ev(`(() => { const n = document.querySelector(".cap-note"), t = document.querySelector(".cap-tray").getBoundingClientRect(), g = document.createRange(); g.selectNodeContents(n); const r = g.getBoundingClientRect(), b = n.getBoundingClientRect();
+      return { text: n.textContent, send: document.querySelector(".cap-row .prim").getBoundingClientRect().width > 0, seen: r.width > 0 && getComputedStyle(n).visibility !== "hidden", cut: n.scrollWidth > n.clientWidth || r.right > b.right + 1, inside: b.left >= t.left + 8 && b.right <= t.right - 8 && b.top >= t.top && b.bottom <= t.bottom,
+        over: [...document.querySelectorAll(".cap-row button")].some((k) => { const q = k.getBoundingClientRect(); return q.width && q.left < r.right && r.left < q.right && q.top < r.bottom && r.top < q.bottom; }) }; })()`);
+    const look = async (what) => { const n = await line(); if (n.text !== "Pick an agent in the strip above" || !n.seen || n.cut || !n.inside || n.over || n.send) bad.push(`${what}: ${JSON.stringify(n)}`); };
+    for (const w of [807, 660, 368, 280]) { await wide(w); await look(`${w} px, no Play`); }
+    await wide(807); await play();
+    if (await open()) await v.click(BTN);
+    for (const tweaks of [false, true]) {
+      if (tweaks) await v.click(BTN);
+      for (const w of [807, 660, 368, 280]) {
+        await wide(w); await look(`${w} px, folded, Tweaks ${tweaks ? "open" : "closed"}`);
+        if (tweaks) bad.push(...await wrong(w, "folded"));
+        await v.click(".cap-fold"); await until(unfolded, "the tray opens"); await look(`${w} px, open, Tweaks ${tweaks ? "open" : "closed"}`); await v.click(".cap-fold");
+      }
+    }
+    await wide(807); await stop(); // Tweaks stays open, as it was left
+    assert.deepEqual(bad, []);
+  });
+
   // One thing attached, and the most there can be (8).
   for (const many of [1, 8]) await t.test(`the tray's button with ${many} attached: the same one in the same place, and nothing in its row is cut or covered`, async () => {
     await v.ev(`__atelierAgent(null); [...document.querySelectorAll(".cap-tray .cap-acts button")].find((n) => n.textContent === "Clear").click()`);
