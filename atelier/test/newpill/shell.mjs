@@ -21,9 +21,17 @@ ${props ? `window.__dcRegistry = { ${name}: { propsMeta: ${JSON.stringify(props)
 onclick = () => { window.hits = (window.hits || 0) + 1; };${js}</script></body></html>`;
 }
 
+/** Ends the Chromes on a profile under dir and removes dir when this process is gone, also when it was killed: a shell that
+ *  only waits for the end of a pipe. */
+function guard(dir) {
+  const g = spawn("/bin/sh", ["-c", 'cat >/dev/null; pkill -f "user-data-dir=${D:?}"; for i in 1 2 3 4 5; do rm -rf "${D:?}" 2>/dev/null && break; sleep 1; done'], { detached: true, stdio: ["pipe", "ignore", "ignore"], env: { PATH: process.env.PATH, D: dir } });
+  g.unref(); g.stdin.unref();
+}
+
 /** An atelierd with one canvas. boards: {file: {x, y, w, h, page?, html?}}; pages: [{id, name}]. */
 export async function serve(t, { boards, pages }) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "atelier-step1-"))), dir = path.join(root, "c"), home = path.join(root, "data", "atelier");
+  guard(root);
   fs.mkdirSync(dir);
   const places = {};
   const write = () => fs.writeFileSync(path.join(dir, "canvas.json"), JSON.stringify({ ...(pages ? { pages } : {}), boards: places }));
@@ -51,6 +59,7 @@ export async function serve(t, { boards, pages }) {
 /** Runs in the shell before its own code: a stand-in for the native window, which notes what a picture would show; a line
  *  that can be cut (__cut) and a list of what was asked of the server (__asked); and a snapshot for the mark-up editor. */
 export const NATIVE = `(() => {
+  window.__errs = []; addEventListener("error", (e) => __errs.push(e.message)); addEventListener("unhandledrejection", (e) => __errs.push(String(e.reason?.stack ?? e.reason)));
   window.__posts = []; window.__asked = []; window.__shots = [];
   const seen = (n) => { for (; n?.nodeType === 1; n = n.parentElement) { const c = getComputedStyle(n); if (c.display === "none" || c.visibility === "hidden" || c.opacity === "0") return false; } return true; };
   window.webkit = { messageHandlers: { atelierShell: { postMessage(m) {
@@ -73,6 +82,7 @@ export const NATIVE = `(() => {
 /** A Chrome with an empty profile. open(server, {width, height, before}): the shell on that canvas, in a page of its own. */
 export async function browser(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "atelier-chrome-"));
+  guard(dir);
   const chrome = spawn(CHROME, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${dir}`, "--no-first-run", "--use-mock-keychain", "--hide-scrollbars", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
   let ended = null;
   const close = () => (ended ??= (async () => { const gone = new Promise((r) => chrome.on("exit", r)); chrome.kill(); await gone; chrome.stderr.destroy(); /* a helper of it may still hold the other end */ fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); })());
@@ -102,7 +112,7 @@ export async function browser(t) {
     const load = async () => {
       await p("Page.navigate", { url: `${server.d.ui}/__shell/index.html#canvas=${server.id}` });
       await until(() => ev(`!!window.__atelierInit && __atelierInit(${JSON.stringify(server.d.token)})`), "the shell loads");
-      await until(() => ev(`document.body.dataset.state === "ready" && !!document.querySelector(".board.live")`), "a board is live", 30000);
+      await until(() => ev(`document.body.dataset.state === "ready" && !!document.querySelector(".board.live")`), "a board is live", 12000).catch(async (e) => { throw new Error(`${e.message}: ${await ev(`document.body.dataset.state + " " + document.getElementById("state").innerText + " " + (window.__errs ?? []).join("; ")`)}`); });
     };
     await load();
     const box = (sel) => ev(`(() => { const n = document.querySelector(${JSON.stringify(sel)}); if (!n || getComputedStyle(n).visibility === "hidden") return null; const r = n.getBoundingClientRect(); return r.width ? { x: r.x, y: r.y, w: r.width, h: r.height, r: r.right, b: r.bottom } : null; })()`);
@@ -123,5 +133,5 @@ export async function browser(t) {
       close: () => send("Target.closeTarget", { targetId }),
     };
   }
-  return { open, close };
+  return { open, close, dir };
 }

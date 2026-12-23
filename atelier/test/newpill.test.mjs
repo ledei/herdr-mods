@@ -477,12 +477,12 @@ test("the New board pill", { skip: noChrome, timeout: 180000 }, async (t) => {
   await each("it is in no picture and no recording, and a picture that moves the view does not count as seeing it", async () => {
     await arrive({ Far: { x: 1500, y: 0, page: "shop" } });
     await shows("a pill");
-    const cmd = (op, args) => s.post("/__agent/cmd", { canvas: s.id, op, args });
+    const cmd = (op, args) => (op === "view" ? s.post("/__agent/shot", { canvas: s.id, view: true, ...args }) : s.post("/__agent/cmd", { canvas: s.id, op, args }));
     const ref = () => crypto.randomUUID();
     await v.ev("__shots.length = 0");
     for (const [op, args] of [["shot", { board: "Start.dc.html" }], ["view", { chrome: true }], ["view", { chrome: false }], ["view", { fit: true }], ["frames", { board: "Start.dc.html", ms: 1000 }]]) {
-      const r = await cmd(op, { ...args, ref: ref() });
-      assert.equal(r.error, undefined, `${op}: ${r.error}`);
+      const r = await cmd(op, { ...args, ...(op === "view" ? {} : { ref: ref() }) });
+      assert.equal(r.error, op === "view" ? "the native snapshot did not arrive" : undefined, `${op}: ${r.error}`); // the stand-in for the window takes one and writes no file
       assert.ok(await pill(), `after ${op} it shows as before`);
     }
     const shots = await v.ev("__shots");
@@ -500,24 +500,43 @@ test("the New board pill", { skip: noChrome, timeout: 180000 }, async (t) => {
 
 // The Mac skips a page's buttons unless they say that they can be reached, and Chrome does not: so a hidden web view, set
 // up like the one Atelier runs in (helpers/web/main.swift), presses Tab.
-test("Tab reaches every button of the pill in a Mac web view", { skip: process.platform !== "darwin" || spawnSync("xcrun", ["--find", "swiftc"]).status !== 0, timeout: 90000 }, async (t) => {
+test("Tab reaches every button of both pills in a Mac web view", { skip: process.platform !== "darwin" || spawnSync("xcrun", ["--find", "swiftc"]).status !== 0, timeout: 90000 }, async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "atelier-tab-")), tab = path.join(tmp, "tab");
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   execFileSync("xcrun", ["swiftc", "-Onone", new URL("./newpill/tab.swift", import.meta.url).pathname, "-o", tab]);
   const s = await serve(t, { pages, boards: start });
-  const ready = `(() => { if (window.__atelierInit) __atelierInit(${JSON.stringify(s.d.token)}); return !!document.querySelector(".npill.new.on"); })()`;
-  const run = spawn(tab, [`${s.d.ui}/__shell/index.html#canvas=${s.id}`, ready, `document.activeElement.closest(".npill")?.classList[1] + " " + document.activeElement.classList[0]`, "8"]);
+  // Its window is on no screen. Once New shows, the page is told that it is on one, so that an agent can move the view.
+  const ready = `(() => { if (window.__atelierInit) __atelierInit(${JSON.stringify(s.d.token)}); if (document.querySelector(".npill.new.on")) Object.defineProperty(document, "hidden", { configurable: true, get: () => false }); return document.querySelectorAll(".npill.on").length === 2; })()`;
+  const run = spawn(tab, [`${s.d.ui}/__shell/index.html#canvas=${s.id}`, ready, `document.activeElement.closest(".npill")?.classList[1] + " " + document.activeElement.classList[0]`, "12"]);
   let out = "";
   run.stdout.on("data", (c) => { out += c; });
   const ended = new Promise((r) => run.on("exit", r));
   t.after(() => run.kill());
   await until(async () => (await s.view()).visibleArtboards?.length, "the shell runs in it", 15000);
+  const move = () => s.post("/__agent/go", { canvas: s.id, zoom: 0.3 }), no = await move();
+  assert.deepEqual([no.status, /not on the person's screen/.test(no.error)], [409, true], `a canvas that nobody sees is not moved: ${JSON.stringify(no)}`);
   s.add({ "Far.dc.html": RIGHT });
+  await until(async () => (await move()).status !== 409, "on a screen it is", 15000);
   await ended;
   const { error, focus, allControls } = JSON.parse(out);
   assert.equal(error, undefined, error);
   if (allControls) return t.skip("this Mac lets Tab reach every button, so nothing is proven here");
   const at = focus.filter((f) => !f.startsWith("undefined"));
-  assert.deepEqual([...new Set(at)], ["new go", "new cl"], `Tab went to: ${focus.join(", ")}`);
+  assert.deepEqual([...new Set(at)], ["back go", "back cl", "back blk", "new go", "new cl"], `Tab went to: ${focus.join(", ")}`);
   assert.ok(!focus.some((f) => / (page|tool)/.test(f)), "and it skips a button that does not say so");
+});
+
+test("a run that is killed leaves no Chrome and no folder", { skip: noChrome || process.platform === "win32", timeout: 60000 }, async (t) => {
+  const run = spawn(process.execPath, ["--input-type=module", "-e", `
+    const { browser, serve } = await import(${JSON.stringify(new URL("./newpill/shell.mjs", import.meta.url).href)});
+    const t = { after() {} }, s = await serve(t, { boards: { "Start.dc.html": { x: 0, y: 0 } } }), b = await browser(t);
+    await b.open(s);
+    console.log(JSON.stringify([s.root, b.dir]));
+    setInterval(() => {}, 1000);`], { stdio: ["ignore", "pipe", "ignore"] });
+  t.after(() => run.kill("SIGKILL"));
+  const dirs = JSON.parse(await new Promise((r) => run.stdout.once("data", r)));
+  const left = () => dirs.map((d) => [spawnSync("pgrep", ["-f", `user-data-dir=${d}`], { encoding: "utf8" }).stdout.trim().split("\n").filter(Boolean).length, fs.existsSync(d)]);
+  assert.ok(left()[1][0] > 0 && left().every(([, there]) => there), `it runs: ${JSON.stringify(left())}`);
+  run.kill("SIGKILL"); // nothing in it can clean up
+  try { await until(() => left().every(([n, there]) => !n && !there), "all of it is gone", 10000); } finally { for (const d of dirs) { spawnSync("pkill", ["-f", `user-data-dir=${d}`]); fs.rmSync(d, { recursive: true, force: true, maxRetries: 5 }); } }
 });

@@ -1,0 +1,956 @@
+// Agents that move the person's view: atelier_go and pictures that need another view. First the rules alone (shell/moves.js),
+// with many random orders; then atelierd and the MCP server; then the real shell in a Chrome of its own. Every waiting time
+// is a clock that the test turns.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { emptyOwners, setAllow, take, takeBack } from "../../panel/lib/owners.js";
+import { NATIVE, board, browser, noChrome, serve, until } from "./newpill/shell.mjs";
+import { SOURCE, fake, random } from "./go/clock.mjs";
+
+const moves = await import("../shell/moves.js").catch(() => ({}));
+const MCP = new URL("../bin/atelier-mcp.mjs", import.meta.url).pathname;
+
+// ---------- the rules alone ----------
+/** A view without a screen: place {page, x, y, s}, a flight that the clock runs, and the person's hand. */
+function world() {
+  assert.equal(typeof moves.createMoves, "function", "shell/moves.js has the rules");
+  const clock = fake(), w = { page: "a", at: { x: 0, y: 0, s: 1 }, sel: null, drag: false, playing: false, whole: false, frames: new Set(["f"]), flight: null, starts: [], pages: {}, W: 800 };
+  const aim = (p) => () => ({ tx: p.x, ty: p.y, s: p.s });
+  const set = (v) => { stop(); w.at = { x: v.tx, y: v.ty, s: v.s }; };
+  function stop() { // where it is right now
+    const f = w.flight;
+    if (!f) return;
+    const k = (clock.now() - f.t0) / f.ms, mid = (a, b) => a + (b - a) * k;
+    w.flight = null; f.off();
+    w.at = { x: mid(f.from.x, f.to.x), y: mid(f.from.y, f.to.y), s: mid(f.from.s, f.to.s) };
+    f.end(false);
+  }
+  const camera = {
+    place: () => ({ ...(w.flight?.to ?? w.at) }), get: () => { const p = w.flight?.to ?? w.at; return { tx: p.x, ty: p.y, s: p.s }; }, set, jump: set, stop, width: () => w.W,
+    frame: (r) => { w.starts.push({ t: clock.now(), kind: "picture" }); set({ tx: r.x, ty: r.y, s: 0.05 }); },
+    at: aim, on: (r, zoom) => aim({ x: r.x, y: r.y, s: zoom ?? 0.5 }), whole: (zoom) => aim({ x: 0, y: 0, s: zoom ?? 0.2 }),
+    fly(a, how) {
+      stop();
+      const v = a(), ms = how === "agent" ? 450 : 200;
+      if (how === "agent") w.starts.push({ t: clock.now(), kind: "go" });
+      return new Promise((end) => { const f = { from: { ...w.at }, to: { x: v.tx, y: v.ty, s: v.s }, t0: clock.now(), ms, end, off: clock.after(ms, () => { w.at = f.to; w.flight = null; end(true); }) }; w.flight = f; });
+    },
+  };
+  w.camera = camera;
+  w.clock = clock;
+  w.show = (id) => { stop(); w.pages[w.page] = w.at; w.page = id; w.at = w.pages[id] ?? { x: 0, y: 0, s: 1 }; w.sel = null; };
+  w.m = moves.createMoves({ clock, camera, page: () => w.page, showPage: w.show, selection: () => w.sel, reselect: (x) => { w.sel = x; }, hand: () => (w.drag ? "The person holds the canvas" : null),
+    playing: () => w.playing, whole: () => w.whole, alive: (f) => w.frames.has(f), changed: () => {} });
+  /** An agent's call, both trips; gap: how long atelierd takes in between. */
+  w.gap = () => 0;
+  const gap = async (id) => { const ms = w.gap(); if (ms) await new Promise((ok) => clock.after(ms, ok)); return id; };
+  w.go = (by, what) => w.m.enter(true).then(gap).then((id) => w.m.run(id, () => w.m.go({ by, name: by, ...what })));
+  w.shot = (rect) => w.m.enter(Boolean(rect)).then(gap).then((id) => w.m.run(id, () => (rect ? w.m.picture(rect, async () => { const s = w.at.s; await new Promise((r) => clock.after(50, r)); return s; }) : "as it is")));
+  w.pan = (dx, dy = 0, k = 1) => { stop(); w.m.mine(); w.at = { x: w.at.x + dx, y: w.at.y + dy, s: w.at.s * k }; };
+  w.settle = () => w.m.settled();
+  w.now = () => ({ page: w.page, ...w.at });
+  return w;
+}
+const says = (p) => { const r = { out: undefined, no: undefined }; p.then((x) => { r.out = x; }, (e) => { r.no = e.message; }); return r; };
+const to = (x, y = 0, page) => ({ to: { rect: { x, y, w: 1, h: 1 }, ...(page ? { page } : {}) } });
+
+test("the person's hand wins: a move waits one second after a pan, and gives up after ten seconds with the reason", async () => {
+  const w = world();
+  const free = says(w.go("a", to(500)));
+  await w.clock.tick(460);
+  assert.equal(free.out.moved, true, "with a still hand it moves at once");
+  w.pan(10);
+  const one = says(w.go("a", to(900)));
+  await w.clock.tick(950);
+  assert.equal(w.flight, null, "it waits");
+  await w.clock.tick(100);
+  assert.ok(w.flight, "a second after the last movement it goes");
+  await w.clock.tick(450);
+  assert.deepEqual([one.out.moved, w.at.x], [true, 900]);
+  const held = says(w.go("a", to(100)));
+  await w.clock.tick(0);
+  w.pan(1);
+  await w.clock.tick(1);
+  assert.match(held.out.note, /took hold/, "grabbed: it says so");
+  const late = says(w.go("a", to(1500)));
+  for (let i = 0; i < 19; i++) { await w.clock.tick(500); w.pan(1); }
+  assert.equal(late.no, undefined, "9.5 seconds: it still waits");
+  await w.clock.tick(600);
+  assert.match(late.no, /moving the view, and it waited 10 seconds/);
+  assert.equal(w.starts.filter((x) => x.kind === "go").length, 3);
+});
+
+test("a press in the board they play holds the view until five seconds after it ends, however it ends", async () => {
+  const w = world(), used = { release: () => w.m.release("f"), "the board loads again or goes": () => w.frames.delete("f"), "they leave Play": () => { w.playing = false; } };
+  const play = says(w.go("a", to(1)));
+  w.playing = true;
+  await w.clock.tick(460);
+  assert.equal(play.out.moved, true, "Play by itself stops nobody");
+  let x = 100;
+  for (const [how, end] of Object.entries(used)) {
+    w.playing = true; w.frames.add("f");
+    w.m.press("f");
+    await w.clock.tick(20000); // a slider held long
+    const go = says(w.go("a", to(x += 100)));
+    await w.clock.tick(4000);
+    assert.equal(w.flight, null, `${how}: it waits while the press lasts`);
+    end();
+    if (how === "release") { await w.clock.tick(4800); assert.equal(w.flight, null, "and five seconds after it"); await w.clock.tick(300); } else await w.clock.tick(200);
+    assert.ok(w.flight, `${how}: then it goes`);
+    await w.clock.tick(460);
+    assert.equal(go.out.moved, true);
+  }
+  w.playing = true;
+  w.m.used();
+  const key = says(w.go("a", to(x += 100)));
+  await w.clock.tick(4800);
+  assert.equal(key.out ?? w.flight, null, "a key or a scroll counts too");
+  await w.clock.tick(700);
+  assert.equal(key.out.moved, true);
+});
+
+test("one line for all: two agents, pictures, a recording; full-screen Play refuses at once", async () => {
+  const w = world(), order = [];
+  w.pan(1);
+  const all = [w.go("a", to(100)), w.shot({ x: 7, y: 7, w: 1, h: 1 }), w.go("b", to(200)), w.shot(null)].map((p, i) => { p.then(() => order.push(i)); return says(p); });
+  await w.clock.tick(900);
+  assert.deepEqual([order, w.at.x], [[], 1]);
+  await w.clock.tick(3000);
+  assert.deepEqual(order, [0, 1, 2, 3], "one after the other, as they came");
+  assert.deepEqual([all[1].out, w.at.x], [0.05, 200], "the picture had its own view, and the next move was not undone");
+  let done;
+  const film = w.m.still(() => new Promise((r) => { done = r; }));
+  const go = says(w.go("a", to(300)));
+  await w.clock.tick(3000);
+  assert.equal(go.out ?? w.flight, null, "no move while a board is filmed");
+  done(); await film;
+  await w.clock.tick(600);
+  assert.equal(go.out.moved, true);
+  w.whole = true;
+  const no = [says(w.go("a", to(1))), says(w.shot({ x: 1, y: 1, w: 1, h: 1 })), says(w.shot(null))];
+  await w.clock.tick(0);
+  assert.match(no[0].no, /full screen/); assert.match(no[1].no, /full screen/);
+  assert.equal(no[2].out, "as it is", "a picture of what is there moves nothing");
+});
+
+test("a turn that nobody uses is given on, and a hand between the two trips ends the move", async () => {
+  const w = world();
+  const id = await w.m.enter(true), next = says(w.go("b", to(50)));
+  await w.clock.tick(2900);
+  assert.equal(next.out ?? w.flight, null);
+  await w.clock.tick(800);
+  assert.equal(next.out.moved, true, "atelierd went away: the next one goes after 3 seconds");
+  await assert.rejects(w.m.run(id, () => w.m.go({ by: "a", name: "a", ...to(1) })), /over/);
+  const again = await w.m.enter(true);
+  w.pan(3);
+  await assert.rejects(w.m.run(again, () => w.m.go({ by: "a", name: "a", ...to(1) })), /moving the view/);
+  assert.equal(w.at.x, 53);
+});
+
+test("Back keeps the first view through several moves, and the one of now once the person has moved on", async () => {
+  const w = world();
+  w.pan(40, 30, 0.8);
+  w.sel = "A";
+  const had = w.now(), run = async (p) => { const r = says(p); await w.clock.tick(3000); assert.equal(r.no, undefined); return r.out; };
+  await run(w.go("ann", to(5000)));
+  await run(w.go("bo", to(7000, 0, "b")));
+  assert.equal(w.sel, null);
+  assert.deepEqual(w.m.home().names, ["ann", "bo"]);
+  assert.equal((await run(w.go("ann", { back: true }))).moved, true, "an agent's back, while the person did nothing");
+  assert.deepEqual([w.now(), w.sel, w.m.home()], [had, "A", null]);
+
+  await run(w.go("ann", to(5000)));
+  w.pan(300);
+  const mine = w.now();
+  assert.equal((await run(w.go("ann", { back: true }))).moved, false, "it is the person's view now");
+  assert.deepEqual(w.now(), mine);
+  await run(w.go("bo", to(9000)));
+  assert.deepEqual(w.m.home().names, ["bo"], "only who moved them since");
+  const back = w.m.back();
+  await w.clock.tick(300);
+  assert.equal(await back, true);
+  assert.deepEqual(w.now(), mine);
+
+  await run(w.go("ann", to(5000)));
+  w.pan(mine.x - w.at.x + 20, 0, mine.s / w.at.s);
+  w.settle();
+  assert.equal(w.m.home(), null, "they found the way back themselves");
+  await run(w.go("ann", { to: { rect: { x: w.at.x, y: w.at.y } }, zoom: w.at.s }));
+  assert.equal(w.m.home(), null, "a move to where they are is none");
+  w.sel = "A";
+  await run(w.go("ann", to(5000)));
+  w.sel = "B"; w.m.picked();
+  w.m.back(); await w.clock.tick(300);
+  assert.equal(w.sel, "B", "their own new selection stays");
+});
+
+test("Back grabbed on the way is still there, and a flight stops where it is", async () => {
+  const w = world(), go = says(w.go("ann", to(1000)));
+  await w.clock.tick(0);
+  await w.clock.tick(225);
+  w.m.mine();
+  await w.clock.tick(0);
+  assert.equal(w.at.x, 500, "halfway");
+  assert.match(go.out.note, /stopped on the way/);
+  assert.ok(w.m.home(), "the place before is not lost");
+  const back = w.m.back();
+  assert.equal(w.m.home(), null);
+  await w.clock.tick(100);
+  w.pan(0);
+  assert.equal(await back, false);
+  assert.ok(w.m.home());
+});
+
+test("in any order: the view the person had is never lost, and their hand is never overridden", async () => {
+  const seed = Number(process.env.SEED) || Date.now() % 1e9, runs = Number(process.env.RUNS) || 1500;
+  console.log(`# random orders: SEED=${seed} RUNS=${runs}`);
+  let went = 0, shots = 0, backs = 0, grabbed = 0;
+  for (let i = 0; i < runs; i++) {
+    const r = random(seed + i), w = world(), log = [];
+    let mine = w.now(), last = -Infinity, back = null; // mine: the view the person chose last
+    const hand = (fn) => { fn(); mine = w.now(); last = w.clock.now(); };
+    const calls = [];
+    const say = (x) => `${x}. SEED=${seed + i} RUNS=1: ${log.join(", ")}`;
+    w.gap = () => r.pick([0, 0, 40, 700]);
+    const seen = () => { // nothing of an agent's began within a second of the hand
+      const bad = w.starts.splice(0).find((x) => x.t - last < 1000);
+      assert.ok(!bad, `${say("an agent started")} ${JSON.stringify([bad, last])}`);
+    };
+    for (let k = 0; k < 14; k++) {
+      const what = r.pick(["go", "go", "page", "shot", "shot", "still", "pan", "pan", "press", "turn page", "back", "agent back", "wait", "wait", "wait", "near"]);
+      const flying = w.m.moving();
+      log.push(what);
+      if (what === "go") calls.push(says(w.go(r.pick(["ann", "bo"]), to(r.int(9000), r.int(9000)))));
+      if (what === "page") calls.push(says(w.go(r.pick(["ann", "bo"]), to(r.int(9000), 0, r.pick(["a", "b"])))));
+      if (what === "shot") { shots++; calls.push(says(w.shot({ x: 77777, y: 0, w: 1, h: 1 }))); }
+      if (what === "still") calls.push(says(w.shot(null)));
+      if (what === "agent back") calls.push(says(w.go("ann", { back: true })));
+      const frame = w.at.x === 77777, before = mine;
+      if (what === "pan") hand(() => { w.pan(r.int(2000) - 1000, 0); if (frame) assert.ok(Math.abs(w.at.x) < 70000, say("the picture's view became the person's")); if (flying) grabbed++; w.settle(); });
+      if (what === "press" && flying) hand(() => { r.pick([() => w.m.mine(), () => w.m.used(), () => { w.m.press("f"); w.m.release("f"); }])(); });
+      if (what === "turn page") hand(() => { w.m.mine(); w.show(w.page === "a" ? "b" : "a"); w.settle(); });
+      if (what === "near" && w.m.home() && !flying) { const h = w.now(); hand(() => w.pan(0)); assert.deepEqual(w.now(), h); }
+      if (what === "back" && w.m.home()) {
+        backs++;
+        const home = w.m.back();
+        last = w.clock.now();
+        await w.clock.tick(250);
+        assert.equal(await home, true, say("Back did not arrive"));
+        mine = w.now();
+      }
+      await w.clock.tick(r.pick([0, 30, 200, 460, 1100, 2500]));
+      went += w.starts.filter((x) => x.kind === "go").length;
+      seen();
+      // Off their own view only while Back shows, or while something moves it now.
+      if (!w.m.moving() && !w.flight && !w.m.home()) assert.deepEqual(w.now(), mine, say(`the view is lost, before ${JSON.stringify(before)}`));
+    }
+    for (let k = 0; k < 40 && calls.some((c) => c.out === undefined && !c.no); k++) await w.clock.tick(1000);
+    await w.clock.tick(500);
+    seen();
+    assert.ok(calls.every((c) => c.out !== undefined || c.no), say("a call never ended"));
+    assert.ok(w.at.x !== 77777, say("a picture's view stayed"));
+    if (w.m.home() && JSON.stringify(w.now()) !== JSON.stringify(mine)) {
+      w.m.back(); await w.clock.tick(250);
+      const all = JSON.stringify(w.now());
+      assert.equal(all, JSON.stringify(mine), say("Back goes to another place than the person had"));
+    }
+  }
+  assert.ok(went > runs && shots > runs / 2 && backs > runs / 20 && grabbed > runs / 50, `the orders hold enough of each: ${JSON.stringify({ went, shots, backs, grabbed })}`);
+});
+
+// ---------- atelierd and the MCP server ----------
+const M = "Main.dc.html", EL = `${M}#1:0`, hash = (dir) => fs.readdirSync(dir).filter((f) => !f.startsWith(".")).sort().map((f) => `${f}\n${fs.readFileSync(path.join(dir, f))}`).join("\n");
+const four = { pages: [{ id: "shop", name: "Shop" }, { id: "account", name: "Account" }], boards: { [M]: { x: 0, y: 0, page: "shop" }, "Cart.dc.html": { x: 450, y: 0, page: "shop" }, "Far.dc.html": { x: 9000, y: 0, page: "shop" }, "Profile.dc.html": { x: 0, y: 0, page: "account" } } };
+
+async function setup(t) {
+  const s = await serve(t, four), panel = path.join(s.root, "data", "panel"), ask = path.join(panel, "ask");
+  fs.mkdirSync(ask, { recursive: true });
+  let owners = emptyOwners();
+  const map = (next) => { owners = next(owners); fs.writeFileSync(path.join(panel, "owners.json"), JSON.stringify(owners)); };
+  map((o) => o);
+  const A = {
+    s, map, key: `atelier:${s.id}`,
+    asks: (op) => fs.readdirSync(ask).filter((n) => n.endsWith(".json")).sort().map((n) => JSON.parse(fs.readFileSync(path.join(ask, n), "utf8"))).filter((r) => r.op === op),
+    member(name, role, terminal) { const q = path.join(s.root, "data", "herdr-swarm", "gate"); fs.mkdirSync(q, { recursive: true }); fs.writeFileSync(path.join(q, "members.json"), JSON.stringify({ members: { [name]: { name, role, terminal } } })); },
+    pause: () => map((o) => ({ ...o, paused: { [A.key]: { kind: "atelier", why: "person", at: Date.now(), held: [] } } })),
+    go: (body, by = "t7", h = {}) => s.post("/__agent/go", { canvas: s.id, ...body }, { ...(by ? { "x-herdr-terminal": by } : {}), ...h }),
+    shot: (body, by = "t7") => s.post("/__agent/shot", { canvas: s.id, view: true, ...body }, { "x-herdr-terminal": by }),
+    block: (agents) => s.post("/__atelier/block", { canvas: s.id, agents }, { "x-atelier-shell": "1" }),
+    /** A stand-in for an open view. free(): why it is not, or null, asked when an agent waits. */
+    async view({ hidden = false, free = () => null } = {}) {
+      const v = { ops: [], went: [], stop: new AbortController() };
+      let n = 0;
+      const r = await fetch(`${s.d.ui}/__atelier/events?role=shell&canvas=${s.id}`, { headers: { authorization: `Bearer ${s.d.token}` }, signal: v.stop.signal });
+      const act = async ({ op, args }) => {
+        if (op === "bbox") return { bbox: [10, 20, 100, 40] };
+        if (hidden) throw new Error("hidden view");
+        if (op !== "turn") { const no = await free(op, args); if (no) throw new Error(no); return { turn: `${v.ops.length}-${++n}` }; }
+        if (args.go) { v.went.push(args.go); return { moved: true, page: args.go.to?.page ?? "shop", zoom: 0.5, view: { x: -10, y: -10, w: 900, h: 900 } }; }
+        if (args.picture) { v.went.push(args.picture); throw new Error("no window here"); }
+        return {};
+      };
+      (async () => {
+        let buf = "";
+        for await (const c of r.body.pipeThrough(new TextDecoderStream())) {
+          buf += c;
+          for (let i; (i = buf.indexOf("\n\n")) >= 0; buf = buf.slice(i + 2)) {
+            const line = buf.slice(0, i), ev = line.startsWith("data: ") ? JSON.parse(line.slice(6)) : null;
+            if (ev?.type !== "cmd") continue;
+            v.ops.push(ev.args?.drop ? "drop" : ev.op);
+            act(ev).then((result) => ({ result }), (e) => ({ error: e.message })).then((out) => s.post("/__agent/result", { id: ev.id, ...out, hidden }, { "x-atelier-shell": "1" })).catch(() => {});
+          }
+        }
+      })().catch(() => {});
+      t.after(() => v.stop.abort());
+      return v;
+    },
+    /** A tool call through an MCP server of its own; more than one keeps the same process. */
+    async mcp(calls, { by = "", program = "claude-code" } = {}) {
+      const child = spawn(process.execPath, [MCP], { env: { ...process.env, HERDR_APP_HOME: s.root, ATELIER_HOME: s.home, HOME: s.root, HC_TERMINAL_ID: by, ATELIER_NO_SPAWN: "1" }, stdio: ["pipe", "pipe", "ignore"] });
+      let out = "";
+      child.stdout.on("data", (c) => { out += c; });
+      const send = (id, method, params) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      send(0, "initialize", { clientInfo: { name: program, version: "1" } });
+      const texts = [];
+      for (const [i, [name, args]] of calls.entries()) {
+        send(i + 1, name === "tools/list" ? name : "tools/call", name === "tools/list" ? {} : { name, arguments: { canvas: s.id, ...args } });
+        const line = await until(() => out.split("\n").find((l) => l.startsWith(`{"jsonrpc":"2.0","id":${i + 1},`)), `an answer to ${name}`);
+        const r = JSON.parse(line).result;
+        texts.push(r.tools ?? r.content[0].text);
+        if (typeof args === "function") await args();
+      }
+      child.stdin.end();
+      await new Promise((r) => child.on("exit", r));
+      return texts;
+    },
+  };
+  return A;
+}
+
+test("every open view is asked by itself: the one on the screen moves, and its reason counts when none does", async (t) => {
+  const A = await setup(t);
+  assert.match((await A.go({ board: M })).error, /not open/);
+  const hidden = await A.view({ hidden: true });
+  let no = null;
+  const shown = await A.view({ free: () => no }), later = await A.view({ hidden: true });
+  const r = await A.go({ board: "Cart.dc.html" });
+  assert.deepEqual([r.status, r.moved, r.boardsInView, r.boardsOnPage], [200, true, 2, 3], JSON.stringify(r));
+  assert.deepEqual([hidden.went, shown.went.length, later.went], [[], 1, []]);
+  assert.deepEqual(shown.went[0].to, { page: "shop", rect: { x: 450, y: 0, w: 390, h: 844 } });
+  no = "The person is drawing, and it waited 10 seconds";
+  const refused = await A.go({ board: M });
+  assert.deepEqual([refused.status, /^The person is drawing, and it waited 10 seconds\. The view was left alone/.test(refused.error)], [409, true], refused.error);
+  shown.stop.abort();
+  await until(async () => /hidden view/.test((await A.go({ board: M })).error), "only hidden views are left: neither moves");
+  assert.deepEqual([hidden.went, shown.went.length, later.went], [[], 1, []]);
+});
+
+test("where to: each target from the files, and what makes no sense is refused in plain words", async (t) => {
+  const A = await setup(t), v = await A.view(), was = hash(A.s.dir);
+  const at = async (b) => { const r = await A.go(b); assert.equal(r.status, 200, JSON.stringify([b, r])); return v.went.at(-1); };
+  assert.deepEqual((await at({ boards: [M, "Cart.dc.html"] })).to, { page: "shop", rect: { x: 0, y: 0, w: 840, h: 844 } });
+  assert.deepEqual((await at({ id: EL })).to, { page: "shop", rect: { x: 10, y: 20, w: 100, h: 40 } });
+  assert.deepEqual((await at({ area: { x: 1, y: 2, w: 3, h: 4 } })).to, { rect: { x: 1, y: 2, w: 3, h: 4 } });
+  assert.deepEqual((await at({ page: "account" })).to, { page: "account" });
+  assert.deepEqual((await at({ page: "account", whole: true })).to, { page: "account", whole: true });
+  assert.deepEqual([(await at({ zoom: 1.5 })).zoom, (await at({ board: M, zoom: 0.1 })).zoom, (await at({ back: true })).back], [1.5, 0.1, true]);
+  const n = v.went.length;
+  for (const [b, re] of [[{}, /where to/], [{ board: M, whole: true }, /one thing at a time/], [{ zoom: 0.05 }, /0\.1/], [{ zoom: 3 }, /2 \(200/], [{ board: "No.dc.html" }, /No board/], [{ page: "x" }, /No page x/], [{ id: "x" }, /element id/],
+    [{ boards: [M, "Profile.dc.html"] }, /not all on one page/], [{ area: { x: 1, y: 1, w: 0, h: 1 } }, /area must be/], [{ back: true, zoom: 1 }, /takes no other/], [{ speed: 1 }, /has no speed/], [{ boards: [] }, /1 to 100/]]) {
+    const r = await A.go(b);
+    assert.equal(r.status, 400, JSON.stringify([b, r])); assert.match(r.error, re); assert.match(r.error, /Nothing was moved/);
+  }
+  for (const op of ["go", "view", "turn"]) assert.equal((await A.s.post("/__agent/cmd", { canvas: A.s.id, op, args: { turn: "1", go: { to: {} } } }, { "x-herdr-terminal": "t7" })).status, 400, `a raw ${op} would pass by the pause and Block`);
+  assert.equal(v.went.length, n);
+  assert.equal(hash(A.s.dir), was, "no move changes a file");
+});
+
+test("a pause refuses it, also one that came while it waited; Continue wakes that agent; it is no use of the canvas", async (t) => {
+  const A = await setup(t);
+  let during = null;
+  const v = await A.view({ free: async () => { await during?.(); return null; } });
+  assert.equal((await A.go({ board: M })).status, 200);
+  assert.deepEqual(A.asks("used"), [], "a move is no use");
+  assert.equal((await A.s.post("/__atelier/stepin", { canvas: A.s.id }, { "x-atelier-shell": "1" })).stopped, false, "so pressing Play afterwards pauses nobody");
+  during = () => A.pause();
+  const mid = await A.go({ board: M });
+  assert.deepEqual([mid.status, v.went.length], [423, 1], mid.error);
+  assert.match(mid.error, /^Paused: the person stepped in on this canvas/);
+  await until(() => v.ops.includes("drop"), "the turn is given back");
+  assert.deepEqual(A.asks("refused").map((r) => [r.key, r.terminal]), [[A.key, "t7"]], "so Continue wakes it");
+  during = null;
+  const n = v.ops.length;
+  assert.equal((await A.go({ board: M })).status, 423);
+  assert.equal(v.ops.length, n, "and at once while it lasts");
+  A.map((o) => ({ ...o, paused: {} }));
+  assert.match((await A.go({ board: M })).error, /pause on this canvas is over/, "first it has to look again");
+  assert.equal((await A.go({ board: M })).status, 200);
+  // A picture that moves the view: the same second look.
+  during = () => A.pause();
+  assert.equal((await A.shot({ fit: true })).status, 423);
+  assert.equal(v.went.some((x) => x.ref), false);
+});
+
+test("in a quest it is refused after Take back and with agent drives off, with its own words", async (t) => {
+  const A = await setup(t), v = await A.view();
+  A.member("dev", "worker", "t7");
+  const driven = take(emptyOwners(), { by: "t7", name: "dev", quest: "gate", tabId: "atelier:1", kind: "atelier" }, 1).owners;
+  A.map(() => driven);
+  assert.equal((await A.go({ board: M })).status, 200);
+  assert.equal(v.went.at(-1).name, "dev", "the quest's name for it");
+  for (const [after, re] of [[takeBack(driven, "atelier:1", 2).owners, /took this tab back/], [setAllow(driven, "gate", false), /turned off agent drives/]]) {
+    A.map(() => after);
+    const r = await A.go({ board: M });
+    assert.equal(r.status, 423); assert.match(r.error, re); assert.match(r.error, /cannot move the person's view now.*Nothing was moved/); assert.doesNotMatch(r.error, /draw/);
+  }
+  const browser = takeBack(take(driven, { by: "t7", name: "dev", quest: "gate", tabId: "browser:1", kind: "browser" }, 1).owners, "browser:1", 2).owners;
+  A.map(() => browser);
+  assert.equal((await A.go({ board: M })).status, 200, "a Take back of another kind of tab counts as for marks: not at all");
+});
+
+test("Block: every blocked agent, its pictures that move the view too, until the person asked; gone with the server", async (t) => {
+  const A = await setup(t), v = await A.view();
+  assert.equal((await A.s.post("/__atelier/block", { canvas: A.s.id, agents: ["t7", "t8"] }, { "x-atelier-shell": "1" })).status, 200);
+  for (const by of ["t7", "t8"]) {
+    const r = await A.go({ board: M }, by);
+    assert.equal(r.status, 423); assert.match(r.error, /Ask the person first/); assert.doesNotMatch(r.error, /asked/, "it doesn't name the way around");
+  }
+  assert.equal((await A.shot({ fit: true })).status, 423);
+  assert.equal((await A.shot({ area: { x: 0, y: 0, w: 10, h: 10 } })).status, 423);
+  assert.equal(v.ops.length, 0);
+  await A.shot({});
+  assert.equal(v.went.at(-1)?.fit, false, "a picture of what is there is none of these");
+  assert.equal((await A.go({ board: M }, "t9")).status, 200, "nobody else is blocked");
+  assert.equal((await A.go({ board: M, asked: true })).status, 200);
+  assert.equal((await A.go({ board: M })).status, 200, "the person asked: it may again");
+  assert.equal((await A.go({ board: M }, "t8")).status, 423, "but not the other one");
+  let waits = async () => { waits = null; await A.block(["t9"]); };
+  const w = await A.view({ free: async () => { await waits?.(); return null; } });
+  v.stop.abort();
+  await until(async () => (await A.go({ board: M }, "t9")).status === 423, "a Block that came while it waited counts");
+  assert.equal(w.went.length, 0);
+  await A.s.restart();
+  await A.view();
+  assert.equal((await A.go({ board: M }, "t8")).status, 200, "forgotten when the server stops");
+});
+
+test("MCP: atelier_go says who calls: the terminal, else its own process and program", async (t) => {
+  const A = await setup(t), v = await A.view();
+  const [tools] = await A.mcp([["tools/list"]]);
+  const tool = tools.find((x) => x.name === "atelier_go");
+  assert.ok(tool, "the tool is there");
+  const [text] = await A.mcp([["atelier_go", { board: M }]], { program: "codex-mcp-client" });
+  assert.match(text, /"moved":true/);
+  assert.equal(v.went[0].name, "Codex");
+  const [, no] = await A.mcp([["atelier_go", { board: M }], ["atelier_go", { back: true }]]);
+  assert.match(no, /moved/);
+  assert.deepEqual([v.went[1].name, v.went[1].by === v.went[2].by, v.went[0].by === v.went[1].by], ["Claude", true, false], "one id for each MCP process");
+  await A.mcp([["atelier_go", { board: M }]], { by: "t7" });
+  assert.equal(v.went.at(-1).by, "t7");
+  assert.deepEqual(A.asks("used"), [], "nor does the MCP server file it as use");
+  const raw = await A.go({ board: M }, null);
+  assert.equal(raw.status, 200); assert.equal(v.went.at(-1).name, "An agent");
+});
+
+// ---------- the real shell ----------
+const H = 836;
+const BACK = `(() => {
+  const n = document.querySelector(".npill.back.on"); if (!n) return null;
+  const at = (s) => { const q = n.querySelector(s).getBoundingClientRect(); return { x: q.x, y: q.y, w: q.width, h: q.height, r: q.right, b: q.bottom }; }, r = n.getBoundingClientRect();
+  return { x: r.x, y: r.y, r: r.right, b: r.bottom, w: r.width, h: r.height, rests: !n.getAnimations().length, more: at(".more").w > 0 && getComputedStyle(n.querySelector(".more")).opacity === "1", cross: at(".cl"), block: at(".blk"), go: at(".go"),
+    text: [".main", ".more"].map((s) => n.querySelector(s).textContent).join(" "), label: n.querySelector(".go").getAttribute("aria-label"), blocks: n.querySelector(".blk").getAttribute("aria-label") };
+})()`;
+
+/** The shell on that canvas in a Chrome of its own, with a clock the test turns, and what the tests do in it. */
+async function real(t, canvas) {
+  const s = await serve(t, canvas);
+  const b = await browser(t), v = await b.open(s, { before: NATIVE + SOURCE });
+  const go = (body, by = "ann", h = {}) => { const r = { out: null }; r.done = s.post("/__agent/go", { canvas: s.id, ...body }, { "x-atelier-agent": by, "x-atelier-program": by, ...h }).then((x) => (r.out = x)); return r; };
+  /** It goes, after the wait for your last movement. */
+  const went = async (body, by) => {
+    const w = go(body, by);
+    for (; !w.out; await new Promise((q) => setTimeout(q, 40))) if (await v.ev("__atelierClock.waits(100)")) await tick(100);
+    const r = w.out;
+    assert.deepEqual([r.status, r.moved], [200, true], JSON.stringify(r));
+    await still();
+    return r;
+  };
+  const tick = (ms) => v.ev(`__tick(${ms})`), waits = () => until(() => v.ev("__atelierClock.waits(100)"), "it waits in the line");
+  const cam = () => v.ev(`(() => { const m = new DOMMatrix(getComputedStyle(document.getElementById("layer")).transform); return { s: m.a, x: m.e, y: m.f }; })()`);
+  const flying = () => v.ev(`document.getElementById("layer").getAnimations().length > 0`);
+  const still = async () => { let was = ""; await until(async () => { const now = JSON.stringify([await cam(), await v.ev(`document.getElementById("layer").className`)]), same = now === was && !now.includes("moving"); was = now; return same && !(await flying()); }, "the view is still"); };
+  const page = () => v.ev(`document.querySelector("#pages .page-cur").textContent`);
+  const chosen = () => v.ev(`[...document.querySelectorAll(".lbl.sel")].map((n) => n.dataset.file.replace(".dc.html", "")).join()`);
+  const back = () => v.ev(BACK), shows = (what, ok = () => true) => until(async () => { const p = await back(); return p?.rests && ok(p) && p; }, what, 2500), gone = (what) => until(async () => !(await back()), what, 2500);
+  const near = (a, z, what, by = 1) => assert.ok(Math.abs(a.x - z.x) <= by && Math.abs(a.y - z.y) <= by && Math.abs(a.s / z.s - 1) < 0.002, `${what}: ${JSON.stringify([a, z])}`);
+  const said = () => v.ev(`[...document.querySelectorAll("#pills [role=status]")].map((n) => n.textContent).filter(Boolean).join("|")`);
+  const play = (how) => v.ev(`document.querySelector('.lbl[data-file="${M}"] .play').click(); [...document.querySelectorAll(".pmenu button")].find((n) => n.textContent === "Play ${how}").click()`);
+  const wide = async (w, h = H) => { await v.size(w, h); await until(async () => (await v.ev("innerWidth")) === w, `${w} px`); await v.ev("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(1))))"); };
+  /** The first page, all of it in view, nothing selected, no pill, a still hand. */
+  const clean = async () => {
+    await wide(807);
+    await v.mouse("mouseReleased", 400, 760, { button: "left" }).catch(() => {});
+    await v.ev(`if (document.querySelector(".cpop")) document.activeElement?.blur()`);
+    for (let i = 0; i < 8 && (await v.ev(`!!document.querySelector(".lbl.sel, .cpop, .lpanel:not([hidden]), .playfull") || !document.body.classList.contains("select")`)); i++) await v.key("Escape");
+    if ((await page()) !== "Shop") { await v.ev(`document.querySelector("#pages").click(); [...document.querySelectorAll("#pages-list [role=option], #pages-list button")].find((n) => n.textContent.includes("Shop")).click()`); }
+    await v.ev(`document.querySelector(".npill.back.on .cl")?.click(); document.getElementById("zoom").click(); document.activeElement.blur()`);
+    await v.mouse("mouseMoved", 400, 700);
+    await still(); await tick(6000);
+    await v.ev(`document.querySelector(".npill.back.on .cl")?.click()`);
+  };
+  const each = (name, run) => t.test(name, { timeout: 45000 }, async (x) => { try { await run(x); } finally { await clean().catch(() => {}); } });
+  await clean();
+  return { s, v, go, went, tick, waits, cam, flying, still, page, chosen, back, shows, gone, near, said, play, wide, clean, each };
+}
+
+test("agents move the view in the real shell", { skip: noChrome, timeout: 240000 }, async (t) => {
+  const { s, v, go, went, tick, waits, cam, flying, still, page, chosen, back, shows, gone, near, said, play, wide, clean, each } = await real(t, { pages: four.pages, boards: {
+    [M]: { x: 0, y: 0, page: "shop", html: board({ body: '<button data-dc-tpl="2">Tap</button><img data-dc-tpl="3" id="pic" draggable="true" width="60" height="60" src="data:image/gif;base64,R0lGODlhAQABAIAAAAUEBAAAACwAAAAAAQABAAACAkQBADs="><div data-dc-tpl="4" style="height:3000px">Long</div>' }) },
+    "Cart.dc.html": { x: 450, y: 0, page: "shop" }, "Far.dc.html": { x: 2200, y: 0, page: "shop" }, "Profile.dc.html": { x: 0, y: 0, page: "account", html: board({ body: '<div data-dc-tpl="2" style="height:800px">Profile</div>' }) } } });
+
+  await each("it flies there, says who it was for three seconds, and Back takes you back", async () => {
+    const had = await cam();
+    await v.ev(`window.__flights = []; const real = Element.prototype.animate; Element.prototype.animate = function (k, o) { if (this.id === "layer") __flights.push(o); return real.call(this, k, o); }`);
+    const r = await went({ board: "Far.dc.html" });
+    assert.deepEqual([r.page, r.boardsInView, r.boardsOnPage], ["shop", 1, 3]);
+    const at = await v.box('.board[data-file="Far.dc.html"]');
+    assert.ok(at.x >= 0 && at.y >= 0 && at.r <= 807 && at.b <= H, "the whole board is in view");
+    const p = await shows("it opens by itself", (q) => q.more);
+    assert.deepEqual([p.text, p.label, p.x, p.y + p.h / 2, p.block.w], ["Back moved by ann", "Back to where you were. Moved by ann.", 10, H / 2, 0], "and Block stays away");
+    assert.equal(await said(), "ann moved your view");
+    await tick(2900);
+    assert.ok((await back()).more);
+    await tick(200);
+    const q = await shows("then it folds", (x) => !x.more && x.w < 120);
+    assert.ok(q.w < 85, `to Back alone: ${q.w}`);
+    await v.click(".npill.back .go");
+    await gone("it goes with you");
+    await still();
+    near(await cam(), had, "you are back");
+    assert.equal(await v.focused(), "view");
+    assert.deepEqual(await v.ev("__flights"), [{ duration: 450, easing: "cubic-bezier(.77, 0, .175, 1)" }, { duration: 200, easing: "cubic-bezier(.2, .8, .2, 1)" }]);
+  });
+
+  await each("grabbed halfway it stops where it is: by wheel, by a press, by a pinch", async () => {
+    for (const how of ["wheel", "press", "pinch"]) {
+      const had = await cam(), r = go({ board: "Far.dc.html" });
+      await until(flying, "it flies");
+      const mid = await v.ev(`(() => { const l = document.getElementById("layer"), [a] = l.getAnimations(); a.pause(); a.currentTime = 225; const m = new DOMMatrix(getComputedStyle(l).transform); return { s: m.a, x: m.e, y: m.f }; })()`);
+      assert.ok(Math.abs(mid.x - had.x) > 300, `it is on its way: ${JSON.stringify([had, mid])}`);
+      if (how === "wheel") await v.wheel(400, 700, 0, 7);
+      if (how === "press") { await v.mouse("mousePressed", 400, 745, { button: "left", clickCount: 1 }); await v.mouse("mouseReleased", 400, 745, { button: "left", clickCount: 1 }); }
+      if (how === "pinch") await v.ev(`for (const type of ["gesturestart", "gesturechange"]) document.getElementById("view").dispatchEvent(Object.assign(new Event(type, { cancelable: true }), { scale: 1, clientX: 400, clientY: 400 }))`);
+      const out = await r.done;
+      assert.match(out.note ?? JSON.stringify(out), /took hold/, how);
+      await still();
+      near(await cam(), { ...mid, y: mid.y - (how === "wheel" ? 7 : 0) }, `${how}: it is where it was then`);
+      await shows("the way back is still there");
+      await clean();
+      near(await cam(), had, "as before", 2);
+    }
+  });
+
+  await each("a new width during a move: on to the same target, and Back finds the same middle", async () => {
+    await v.wheel(400, 700, 37, 12); await still(); await tick(1100);
+    const c = await cam(), middle = { x: (403.5 - c.x) / c.s, y: (418 - c.y) / c.s };
+    const r = go({ board: "Far.dc.html" });
+    await until(flying, "it flies");
+    await v.ev(`document.getElementById("layer").getAnimations()[0].pause()`);
+    await wide(368);
+    assert.equal((await r.done).moved, true);
+    await still();
+    const at = await v.box('.board[data-file="Far.dc.html"]');
+    assert.ok(at.x >= 20 && at.r <= 348 && Math.abs(at.x + at.r - 368) < 2, `in the middle of the new width: ${JSON.stringify(at)}`);
+    await v.click(".npill.back .go"); await still();
+    const n = await cam();
+    assert.ok(Math.abs((184 - n.x) / n.s - middle.x) < 1.5 && Math.abs((418 - n.y) / n.s - middle.y) < 1.5 && Math.abs(n.s - c.s) < 0.001, JSON.stringify([c, n]));
+  });
+
+  await each("another page: no flight, the marks and the selection go, and Back brings page, place and selection", async () => {
+    await v.click(`.lbl[data-file="${M}"] .t`);
+    await v.wheel(400, 700, 25, 0); await still(); await tick(1100);
+    const had = await cam();
+    assert.equal((await s.post("/__agent/marks", { canvas: s.id, marks: [{ shape: "box", board: M }] }, { "x-herdr-terminal": "t7" })).status, 200);
+    await went({ zoom: 0.9 });
+    assert.equal(await chosen(), "Main", "a move within the page leaves the selection");
+    await went({ board: "Profile.dc.html" });
+    assert.deepEqual([await page(), await chosen(), await v.ev(`document.querySelectorAll(".marks .mark, .marks svg rect").length`)], ["Account", "", 0]);
+    await v.click(".npill.back .go");
+    await until(async () => (await page()) === "Shop", "back on the page");
+    await still();
+    near(await cam(), had, "the first place, not the one in between");
+    assert.equal(await chosen(), "Main");
+    // Selected something since: Back to another page clears it.
+    await went({ board: "Profile.dc.html" });
+    await v.click('.lbl[data-file="Profile.dc.html"] .t');
+    await shows("a click on what they showed keeps it");
+    const at = await v.box('.board[data-file="Profile.dc.html"]');
+    await v.ev(`document.querySelector('[data-more="comments"]').click()`);
+    await v.mouse("mouseMoved", at.x + 60, at.y + 200);
+    for (const type of ["mousePressed", "mouseReleased"]) await v.mouse(type, at.x + 60, at.y + 200, { button: "left", clickCount: 1 });
+    await until(() => v.ev(`!!document.querySelector(".cpop")`), "a comment box");
+    await shows("and so does a comment on it");
+    await v.key("Escape"); await until(() => v.ev(`!document.querySelector(".cpop")`), "it closes");
+    await v.click(".npill.back .go");
+    await until(async () => (await page()) === "Shop", "back on the page");
+    assert.equal(await chosen(), "");
+    // Within the page: the new selection stays.
+    await went({ board: "Far.dc.html" });
+    await v.click('.lbl[data-file="Far.dc.html"] .t');
+    await v.click(".npill.back .go"); await still();
+    assert.equal(await chosen(), "Far");
+  });
+
+  await each("your pan, stroke and comment box hold it; after ten seconds it gives up with the reason", async () => {
+    const waitsFor = async (what, hold, end, re) => {
+      const from = await cam();
+      await hold();
+      const had = await cam(), r = go({ board: "Far.dc.html" });
+      await waits();
+      await tick(5000);
+      assert.equal(r.out, null, `${what}: it waits`);
+      near(await cam(), had, what, 0);
+      await tick(5200);
+      const out = await r.done;
+      assert.equal(out.status, 409, what); assert.match(out.error, re);
+      const next = go({ board: "Far.dc.html" });
+      await waits();
+      await end();
+      await tick(1200);
+      assert.equal((await next.done).moved, true, `${what}: over, so it goes`);
+      await clean(); near(await cam(), from, "as before", 2);
+    };
+    await v.wheel(400, 700, 10, 0); await still();
+    const r = go({ board: "Far.dc.html" });
+    await waits();
+    await tick(850);
+    assert.equal(r.out, null, "within a second of the pan");
+    await tick(300);
+    assert.equal((await r.done).moved, true);
+    await clean();
+    await waitsFor("a drag held still", async () => { await v.mouse("mousePressed", 400, 745, { button: "left", clickCount: 1 }); await v.mouse("mouseMoved", 420, 750, { button: "left", buttons: 1 }); }, () => v.mouse("mouseReleased", 420, 750, { button: "left", clickCount: 1 }), /holds the canvas, and it waited 10 seconds/);
+    const at = await v.box(`.board[data-file="${M}"]`);
+    await waitsFor("a stroke", async () => { await v.key("r"); await v.mouse("mousePressed", at.x + 60, at.y + 160, { button: "left", clickCount: 1 }); await v.mouse("mouseMoved", at.x + 120, at.y + 220, { button: "left", buttons: 1 }); }, () => v.mouse("mouseReleased", at.x + 120, at.y + 220, { button: "left", clickCount: 1 }), /is drawing/);
+    await waitsFor("a comment box", async () => { await v.ev(`document.querySelector('[data-more="comments"]').click()`); await v.mouse("mouseMoved", at.x + 60, at.y + 200); for (const type of ["mousePressed", "mouseReleased"]) await v.mouse(type, at.x + 60, at.y + 200, { button: "left", clickCount: 1 }); await until(() => v.box(".cpop"), "the box"); }, async () => { for (let i = 0; i < 4 && (await v.box(".cpop")); i++) await v.key("Escape"); }, /comment box open/);
+  });
+
+  await each("while you use the board you play it waits five seconds from when you let go; a pause it is none", async () => {
+    await play("on canvas");
+    await tick(100);
+    const at = await v.box(`.board[data-file="${M}"]`), x = at.x + 100, y = at.y + 200, down = { button: "left", buttons: 1, clickCount: 1 };
+    assert.equal((await went({ zoom: 0.6 })).moved, true, "Play by itself stops nobody");
+    await v.click(".npill.back .go"); await still(); await tick(1100);
+    const asked = () => v.ev(`__asked.filter((u) => u.includes("stepin")).length`);
+    const held = async (what, act, after, steps, end) => {
+      const n = await asked();
+      await v.inBoard(M, `window.__got = []; for (const e of ["pointerdown", "wheel", "dragstart", "pointerup"]) addEventListener(e, () => __got.push(e), true)`);
+      await act();
+      await until(() => v.inBoard(M, "__got.length > 0"), `${what} reaches the board`);
+      await v.ev("new Promise((r) => setTimeout(r, 60))"); // its message to the shell
+      const r = go({ zoom: 0.61 });
+      await waits();
+      if (after) { await tick(8000); assert.equal(r.out, null, `${what}: a long hold is one press`); await after(); await v.ev("new Promise((q) => setTimeout(q, 60))"); }
+      await tick(after ? 1900 : 4800); // the ten seconds are nearly over
+      assert.equal(r.out, null, `${what}: five seconds have not passed`);
+      if (after) { await tick(400); assert.match((await r.done).error, /using the board they play/); const next = go({ zoom: 0.61 }); await waits(); await tick(2900); assert.equal((await next.done).moved, true, what); }
+      else { await tick(400); assert.equal((await r.done).moved, true, what); }
+      assert.equal((await asked()) - n, steps, `${what}: stepping in`);
+      await end?.(); await still();
+      await v.click(".npill.back .go"); await still(); await tick(1100);
+    };
+    await held("a scroll", () => v.wheel(x, y, 0, 40), null, 0);
+    await held("a press", () => v.mouse("mousePressed", x, y, down), () => v.mouse("mouseReleased", x, y, { button: "left", clickCount: 1 }), 1);
+    await held("a press on a board that loads again", () => v.mouse("mousePressed", x, y, down), async () => { await v.inBoard(M, "void location.reload()").catch(() => {}); await v.mouse("mouseReleased", x, y, { button: "left", clickCount: 1 }); await until(() => v.inBoard(M, "!!window.__dcRootName"), "it loaded again"); }, 1);
+    await tick(6000);
+    // An agent's own scroll is none of yours.
+    const step = await s.post("/__agent/play", { canvas: s.id, board: M, steps: [{ do: "scroll", id: `${M}#1:0`, dy: 200 }] }, { "x-herdr-terminal": "t7" });
+    assert.equal(step.status, 200, JSON.stringify(step));
+    assert.equal((await went({ zoom: 0.62 })).moved, true);
+    await v.click(".npill.back .go"); await still(); await tick(1100);
+    const pic = await v.inBoard(M, `(() => { scrollTo(0, 0); const r = document.getElementById("pic").getBoundingClientRect(); return [r.x + 20, r.y + 20]; })()`), k = (await cam()).s;
+    await v.p("Input.setInterceptDrags", { enabled: true }); // a real drag keeps the mouse in a headless Chrome
+    await held("a picture dragged", async () => { await v.mouse("mousePressed", at.x + pic[0] * k, at.y + pic[1] * k, down); }, async () => {
+      for (const d of [6, 14, 30]) await v.mouse("mouseMoved", at.x + pic[0] * k + d, at.y + pic[1] * k + d, { button: "left", buttons: 1 });
+      await until(() => v.inBoard(M, `__got.includes("dragstart")`), "a drag starts");
+    }, 1, async () => {
+      for (const type of ["dragEnter", "dragOver", "dragCancel"]) await v.p("Input.dispatchDragEvent", { type, x, y, data: { items: [], dragOperationsMask: 1 } });
+      await v.mouse("mouseReleased", x, y, { button: "left", clickCount: 1 });
+    });
+    await v.p("Input.setInterceptDrags", { enabled: false });
+    await v.p("Page.navigate", { url: "about:blank" }); await v.load(); // the drag it kept back leaves that board without a mouse
+  });
+
+  await each("full-screen Play refuses it at once, also a picture that would move the view; leaving puts your view back", async () => {
+    const had = await cam();
+    await play("full screen"); await still();
+    const solo = await cam();
+    const r = await go({ board: "Far.dc.html" }).done;
+    assert.equal(r.status, 409); assert.match(r.error, /full screen/);
+    const shot = await s.post("/__agent/shot", { canvas: s.id, view: true, fit: true }, { "x-atelier-agent": "ann" });
+    assert.equal(shot.status, 409); assert.match(shot.error, /full screen/);
+    near(await cam(), solo, "nothing moved", 0);
+    await v.key("Escape"); await still();
+    near(await cam(), had, "the view of before");
+    assert.equal((await went({ board: "Far.dc.html" })).moved, true, "and then it can");
+  });
+
+  const shot = (body) => s.post("/__agent/shot", { canvas: s.id, view: true, ...body }, { "x-atelier-agent": "ann" });
+  await each("an agent's picture waits for your pan, and a pan in the middle of one ends it: the view is yours", async () => {
+    await v.ev("__shots.length = 0");
+    await v.wheel(400, 700, 30, 0);
+    const first = shot({ fit: true });
+    await waits(); await still();
+    const had = await cam();
+    await tick(800);
+    assert.equal(await v.ev("__shots.length"), 0, "it waits");
+    near(await cam(), had, "and nothing moved", 0);
+    await tick(300);
+    await until(async () => (await cam()).s !== had.s, "then the view is the picture's");
+    await tick(900);
+    await first;
+    assert.equal(await v.ev("__shots.length"), 1, "and the picture is taken");
+    await still(); near(await cam(), had, "and the view is back");
+    assert.equal(await back(), null);
+    const second = shot({ area: { x: 2200, y: 0, w: 390, h: 844 } });
+    await until(async () => Math.abs((await cam()).x - had.x) > 500, "the picture's view");
+    await v.wheel(400, 700, 11, 5);
+    const r = await second;
+    assert.match(r.error, /took hold/);
+    assert.equal(await v.ev("__shots.length"), 1, "no picture of a view that is yours again");
+    await still(); near(await cam(), { ...had, x: had.x - 11, y: had.y - 5 }, "your place and your pan");
+  });
+
+  await each("a move waits while a board is filmed, and one of two agents after the other", async () => {
+    const film = s.post("/__agent/cmd", { canvas: s.id, op: "frames", args: { board: M, ms: 1000, every: 200 }, timeoutMs: 8000 }, { "x-atelier-shell": "1" });
+    await until(() => v.ev(`document.body.classList.contains("filming")`), "it films");
+    const had = await cam(), one = go({ board: "Far.dc.html" }, "ann"), two = go({ board: "Cart.dc.html" }, "bo");
+    await waits();
+    await tick(1000);
+    near(await cam(), had, "no move in the film", 0);
+    assert.equal((await film).status, 200);
+    for (let i = 0; i < 40 && !(one.out && two.out); i++) { await tick(100); await v.ev("new Promise((r) => setTimeout(r, 50))"); }
+    assert.deepEqual([(await one.done).moved, (await two.done).moved], [true, true]);
+    await still();
+    const p = await shows("both are named");
+    assert.match(p.blocks, /^Block (ann and bo|bo and ann): can't move your view again until you ask$/);
+    await v.click(".npill.back .go"); await still();
+    near(await cam(), had, "Back goes to before the first");
+  });
+
+  await each("Block: only while you point at the pill or are in it by key; the cross stays put; then they have to ask you", async () => {
+    await went({ board: "Far.dc.html" });
+    const by = await shows("it opens by itself", (p) => p.more);
+    assert.equal(by.block.w, 0);
+    await v.mouse("mouseMoved", by.go.x + 10, by.go.y + 10);
+    const over = await until(async () => { const p = await back(); return p.block.w > 0 && p; }, "Block, pointed at");
+    assert.deepEqual([over.cross.x, Math.round(over.block.x - over.cross.r)], [by.cross.x, 8], "8 px outside the cross, which stays");
+    assert.equal(Math.round(over.cross.x - over.go.r), 8);
+    await v.click(".npill.back .blk");
+    await gone("the pill goes");
+    const no = await go({ board: M }).done;
+    assert.equal(no.status, 423); assert.match(no.error, /Ask the person first/);
+    assert.equal((await shot({ fit: true })).status, 423);
+    assert.equal((await go({ zoom: 0.5 }, "bo").done).moved, true, "another agent");
+    assert.equal((await go({ board: M, asked: true }).done).status, 200);
+    await v.ev(`document.querySelector(".npill.back.on .cl").click()`);
+  });
+
+  await each("the cross and Esc only close it; an agent's back does nothing once you have moved; finding the way back clears it", async () => {
+    for (const close of [() => v.click(".npill.back .cl"), async () => { await v.ev(`document.querySelector(".npill.back .go").focus({ focusVisible: true })`); await v.key("Escape"); }]) {
+      await went({ board: "Far.dc.html" });
+      await shows("it is there", (p) => p.more);
+      const at = await cam();
+      await close(); await gone("closed"); near(await cam(), at, "you stay", 0);
+      assert.equal((await go({ back: true }).done).moved, false, "and nothing is left to undo");
+      await clean();
+    }
+    const had = await cam();
+    await went({ board: "Far.dc.html" });
+    assert.equal((await went({ back: true })).moved, true, "an agent's back, while you did nothing");
+    near(await cam(), had, "your view"); await gone("the pill goes too");
+    await went({ zoom: 0.4 });
+    const p0 = await cam();
+    await v.wheel(400, 700, 200, 0); await still(); await tick(1100);
+    const r = await go({ back: true }).done;
+    assert.deepEqual([r.status, r.moved], [200, false]); assert.match(r.note, /has moved the view since/);
+    near(await cam(), { ...p0, x: p0.x - 200 }, "your view");
+    await shows("your own Back still works");
+    await v.click(".npill.back .go"); await still(); near(await cam(), had, "back");
+    await went({ area: { x: 2000, y: 0, w: 807 / had.s, h: 200 }, zoom: had.s });
+    const away = await cam();
+    await v.wheel(400, 700, away.x - had.x - 60, away.y - had.y); await still();
+    await gone("you found the way back yourself");
+  });
+
+  await each("never under 10 % zoom, also after a picture that was; reduced motion does not fly", async () => {
+    s.add({ "Huge.dc.html": { x: 0, y: 2000, w: 30000, h: 30000, page: "shop" } });
+    await until(() => v.ev(`!!document.querySelector('.board[data-file="Huge.dc.html"]')`), "a very big board");
+    try {
+      const had = await cam();
+      const pic = shot({ fit: true });
+      await until(async () => (await cam()).s < 0.09, "the picture is under it");
+      const r = go({ whole: true });
+      await tick(900); await pic;
+      const out = await r.done;
+      assert.deepEqual([out.moved, out.zoom], [true, 0.1]);
+      assert.ok(out.boardsInView < out.boardsOnPage, "it says that not all of it fits");
+      await still(); assert.ok(Math.abs((await cam()).s - 0.1) < 1e-6);
+      await v.click(".npill.back .go"); await still(); near(await cam(), had, "Back is to your view, not the picture's");
+      await v.p("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+      await v.ev("window.__flights = []; const r2 = Element.prototype.animate; Element.prototype.animate = function (...a) { __flights.push(this.id); return r2.apply(this, a); }");
+      await went({ board: "Far.dc.html" });
+      assert.deepEqual(await v.ev(`__flights.filter((x) => x === "layer")`), []);
+    } finally { await v.p("Emulation.setEmulatedMedia", { features: [] }); s.remove("Huge.dc.html"); await until(() => v.ev(`!document.querySelector('.board[data-file="Huge.dc.html"]')`), "gone"); }
+  });
+});
+
+const NEW = BACK.replace(".npill.back.on", ".npill.new.on").replace("block: at(\".blk\"), ", "").replace(/, blocks: .*? \};/, ", side: n.classList.contains(\"l\") ? \"l\" : \"r\" };");
+test("Back and New together in the real shell", { skip: noChrome, timeout: 240000 }, async (t) => {
+  const { s, v, go, went, tick, cam, still, page, back, shows, gone, near, said, wide, clean, each } = await real(t, { pages: four.pages, boards: {
+    [M]: { x: 0, y: 0, page: "shop" }, "Cart.dc.html": { x: 450, y: 0, page: "shop" }, "Profile.dc.html": { x: 0, y: 0, page: "account" } } });
+  const fresh = () => v.ev(NEW), both = (what, ok = () => true) => until(async () => { const b = await back(), n = await fresh(); return b?.rests && n?.rests && ok(b, n) && [b, n]; }, what, 2500);
+  let came = 0;
+  /** An agent moves the view a little, and a new board lands beyond that side. */
+  const pair = async (side) => {
+    s.add({ [`Out${++came}.dc.html`]: { x: side === "l" ? -9000 : 9000, y: 0, page: "shop" } });
+    await until(fresh, "a new board's pill");
+    await went({ zoom: (await cam()).s * 1.05 });
+    return both(`both, the new board on ${side}`, (b, n) => n.side === side);
+  };
+  const alone = async () => { await v.ev(`document.querySelector(".npill.new.on .cl")?.click(); document.querySelector(".npill.back.on .cl")?.click()`); s.remove(`Out${came}.dc.html`); await until(async () => !(await fresh()) && !(await back()) && !(await v.box(`.board[data-file="Out${came}.dc.html"]`)), "none is left"); };
+  const PANELS = [".lpanel", ".ipanel", ".tweaks"], cross = (a, b, by = 0) => a.x < b.r + by && b.x < a.r + by && a.y < b.b + by && b.y < a.b + by;
+  const tall = (px) => v.ev(`for (const n of document.querySelectorAll(".lpanel, .ipanel")) n.style.height = "${px}"`);
+  const layers = async () => { if (!(await v.ev(`!!document.querySelector(".lbl.sel")`))) await v.click(`.lbl[data-file="${M}"] .t`); await v.click("#tb-layers"); };
+
+  for (const panel of [null, "Layers"]) for (const side of ["r", "l"]) await each(`both show at every width, open or not, and neither lies over the other: ${side === "l" ? "both left" : "one on each side"}${panel ? `, ${panel} open` : ""}`, async () => {
+    const bad = [];
+    if (panel) { await layers(); await until(() => v.box(".lpanel"), panel); await tall("560px"); }
+    try {
+      await pair(side);
+      for (const w of [807, 660, 599, 368, 280]) {
+        await wide(w);
+        for (const open of [null, "back", "new"]) {
+          const say = (x) => bad.push(`${w} px, ${open ?? "none"} open: ${x}`);
+          await v.ev(open ? `document.querySelector(".npill.${open} .go").focus({ focusVisible: true })` : "document.activeElement.blur()");
+          const got = await both("both rest", (b, n) => (open === "back" ? b.block.w > 40 : b.block.w === 0) && (open === "new") === n.cross.w > 20).catch(() => null);
+          if (!got) { say(`not both: ${JSON.stringify([await back(), await fresh()])}`); continue; }
+          const [b, n] = got;
+          if (cross(b, n)) say(`one lies over the other: ${JSON.stringify([b, n])}`);
+          for (const p of got) {
+            if (p.x < 10 || p.r > w - 10 || p.y < 52 || p.b > H - 60) say(`outside: ${JSON.stringify(p)}`);
+            for (const q of PANELS) { const at = await v.box(q); if (at && cross(p, at, 8)) say(`not 8 px clear of ${q}: ${JSON.stringify([p, at])}`); }
+          }
+          if (open === "back" && !(b.block.x >= b.cross.r + 8 && b.block.r <= b.r && b.cross.x >= b.go.r + 8)) say(`its buttons: ${JSON.stringify(b)}`);
+          if (!panel && side === "r" && w >= 660 && b.y !== n.y) say("there is room beside each other, so both are halfway up");
+          if ((side === "l" || w <= 368) && !panel && n.y - b.y !== 34) say(`Back is not right above New: ${b.y}, ${n.y}`);
+        }
+      }
+    } finally { await v.ev("document.activeElement.blur()"); await wide(807); await tall(""); if (panel) await v.click("#tb-layers"); await alone(); }
+    assert.deepEqual(bad, []);
+  });
+
+  await each("in a window so low that a panel leaves no row free, New waits and Back stays, over no button and no cross", async () => {
+    await v.click(`.lbl[data-file="${M}"] .t`);
+    const w = 368, h = 260;
+    await v.size(w, h); await until(async () => (await v.ev("innerHeight")) === h, "a low window");
+    try {
+      await pair("r");
+      await layers(); await tall("560px");
+      const q = await until(() => v.box(".lpanel"), "Layers");
+      assert.ok(q.y - 36 < 52 && q.b + 8 > h - 66 - 28 && q.w > w - 98, `the panel leaves no row: ${JSON.stringify(q)}`);
+      await until(async () => !(await fresh()), "New waits");
+      for (const open of [false, true]) {
+        if (open) await v.ev(`document.querySelector(".npill.back .go").focus({ focusVisible: true })`);
+        const p = await shows("Back stays", (x) => (x.block.w > 0) === open);
+        const under = await v.ev(`[...document.querySelectorAll("button, input, select, [role=option], [role=treeitem]")].filter((n) => !n.closest("#pills, .board") && getComputedStyle(n).visibility !== "hidden").map((n) => [n, n.getBoundingClientRect()]).filter(([, r]) => r.width && r.x < ${p.r} && r.right > ${p.x} && r.y < ${p.b} && r.bottom > ${p.y}).map(([n]) => n.outerHTML.slice(0, 90))`);
+        assert.deepEqual(under, [], `${w} × ${h}: it lies over a button`);
+        assert.ok(p.x >= 0 && p.r <= w, "it is inside");
+        for (const part of open ? ["go", "cl", "blk"] : ["go"]) { const b = await v.box(`.npill.back .${part}`); assert.ok(await v.ev(`!!document.elementFromPoint(${b.x + b.w / 2}, ${b.y + b.h / 2}).closest(".npill.back .${part}")`), `${part} can be pressed`); }
+      }
+      await v.ev("document.activeElement.blur()");
+      await v.click("#tb-layers");
+      await both("the new board was not forgotten");
+    } finally { await tall(""); await alone(); }
+  });
+
+  await each("a long name is cut at its end, and Block names each agent that moved you", async () => {
+    const long = "An agent with a very long name that never fits in here";
+    await went({ board: "Cart.dc.html" }, "bo");
+    await went({ whole: true }, long);
+    for (const w of [807, 280]) {
+      await wide(w);
+      await v.ev(`document.querySelector(".npill.back .go").focus({ focusVisible: true })`);
+      const p = await shows("open", (x) => x.block.w > 0);
+      assert.ok(p.r <= w - 10 && p.cross.w === 26 && p.block.r <= p.r, `${w} px: ${JSON.stringify(p)}`);
+      assert.ok(await v.ev(`(() => { const n = document.querySelector(".npill.back .more"); return n.scrollWidth > n.clientWidth && getComputedStyle(n).textOverflow === "ellipsis"; })()`), "with dots at the end");
+      assert.equal(p.blocks, `Block bo and ${long}: can't move your view again until you ask`);
+      await v.ev("document.activeElement.blur()");
+    }
+    assert.equal(await said(), `${long} moved your view`, "a screen reader hears all of it");
+  });
+
+  await each("Tab goes from the canvas to Back, then to New, and Shift+Tab back to the canvas; each has its own words for a screen reader", async () => {
+    await pair("l");
+    assert.deepEqual(await v.ev(`[...document.querySelectorAll("#pills [role=status]")].map((n) => n.textContent)`), [`New board Out${came}`, "ann moved your view"]);
+    const at = () => v.ev(`(() => { const n = document.activeElement; return (n.closest(".npill")?.classList[1] ?? "") + " " + (n.id || n.classList[0]); })()`), tab = async (back) => { await v.key("Tab", back ? 8 : 0); return at(); };
+    await v.ev(`document.getElementById("view").focus()`);
+    const there = []; for (let i = 0; i < 5; i++) there.push(await tab());
+    assert.deepEqual(there, ["back go", "back cl", "back blk", "new go", "new cl"]);
+    const again = []; for (let i = 0; i < 5; i++) again.push(await tab(true));
+    assert.deepEqual(again, ["new go", "back blk", "back cl", "back go", " view"]);
+    assert.ok(!(await tab()).includes("go"), "and then Tab goes on, not back into the pills");
+    // The canvas has the focus when a pill goes with it.
+    await v.ev(`document.querySelector(".npill.back .cl").focus({ focusVisible: true })`);
+    await v.key("Escape"); await gone("Esc closes Back"); assert.ok(await fresh(), "and only Back"); assert.equal(await v.focused(), "view");
+  });
+
+  await each("neither is in a picture or a recording", async () => {
+    await wide(1100); // the board stays whole on the screen
+    await pair("r");
+    await v.ev("__shots.length = 0");
+    const ref = () => crypto.randomUUID();
+    for (const op of ["shot", "frames"]) assert.equal((await s.post("/__agent/cmd", { canvas: s.id, op, args: { board: M, ms: 1000, ref: ref() } })).error, undefined);
+    for (const x of [{}, { chrome: false }, { fit: true }]) {
+      const p = s.post("/__agent/shot", { canvas: s.id, view: true, ...x }, { "x-atelier-agent": "ann" }); let done = false; p.finally(() => { done = true; });
+      while (!done) { await tick(100); await new Promise((r) => setTimeout(r, 20)); }
+      assert.ok((await back()) && (await fresh()), "and then both show as before");
+    }
+    const shots = await v.ev("__shots");
+    assert.ok(shots.length >= 6, `${shots.length} pictures`);
+    assert.deepEqual(shots.filter((x) => x.pills), []);
+  });
+
+  await each("in any order, in the real shell: Back leads to the view you had, and your hand wins", async () => {
+    const seed = Number(process.env.SEED) || Date.now() % 1e9, r = random(seed), log = [];
+    console.log(`# random orders in the real shell: SEED=${seed}`);
+    const now = async () => ({ page: await page(), ...(await cam()) }), same = (a, z, what) => { assert.equal(a.page, z.page, `${what}. SEED=${seed}: ${log.join(", ")}`); near(a, z, `${what}. SEED=${seed}: ${log.join(", ")}`, 2); };
+    const until2 = async (done) => { for (let i = 0; i < 300 && !done(); i++) { await tick(100); await new Promise((q) => setTimeout(q, 10)); } assert.ok(done(), `it never ended. SEED=${seed}: ${log.join(", ")}`); };
+    let mine = await now(), backs = 0, moved = 0, kept = null, left = false; // kept: where Back goes; left: you moved on since
+    const agent = async (w) => { const was = (await back()) && !left ? kept : mine; await until2(() => w.out); if (w.out.moved) { moved++; kept = was; left = false; } };
+    const hand = async () => { mine = await now(); left = true; };
+    for (let k = 0; k < 24; k++) {
+      const what = k === 22 ? "last go" : k === 23 ? "back" : r.pick(["go", "go", "page", "picture", "pan", "grab", "agent back", "back", "turn page"]);
+      log.push(what);
+      if (what === "go") { const w = go(r.pick([{ board: "Cart.dc.html" }, { board: M }, { whole: true }, { zoom: r.pick([0.3, 0.5, 0.8]) }]), r.pick(["ann", "bo"])); await agent(w); }
+      if (what === "last go") { const w = go({ zoom: 0.37 }); await agent(w); }
+      if (what === "page") { const w = go({ page: r.pick(["shop", "account"]), whole: true }); await agent(w); }
+      if (what === "picture") { let done = false; s.post("/__agent/shot", { canvas: s.id, view: true, fit: true }, { "x-atelier-agent": "ann" }).then(() => { done = true; }); await until2(() => done); }
+      if (what === "agent back") { const w = go({ back: true }); await until2(() => w.out); }
+      if (what === "pan") { await v.wheel(400, 700, r.pick([-90, 40, 160]), r.pick([-50, 0, 70])); await still(); await hand(); }
+      if (what === "grab") {
+        await tick(1100);
+        const was = (await back()) && !left ? kept : mine, w = go({ zoom: r.pick([0.25, 0.6, 0.9]) }); await until(() => w.out || v.ev(`document.getElementById("layer").getAnimations().length > 0`), "it flies");
+        await v.wheel(400, 700, 5, 5); await still(); await until2(() => w.out); if (w.out.moved) kept = was; await hand();
+      }
+      if (what === "turn page") { const was = await page(); await v.ev(`document.querySelector("#pages").click(); [...document.querySelectorAll("#pages-list [role=option], #pages-list button")].find((n) => n.textContent.includes("${r.pick(["Shop", "Account"])}")).click()`); await still(); if ((await page()) !== was) await hand(); }
+      if (what === "back" && (await back())) { backs++; await v.click(".npill.back .go"); await gone("back"); await still(); mine = await now(); same(mine, kept, "Back goes to the view you had"); }
+      await still();
+      if (!(await back())) same(await now(), mine, "no Back, so this is your view");
+    }
+    assert.ok(moved && backs, `enough of each. SEED=${seed}: ${moved} moves, ${backs} times back`);
+    console.log(`# ${log.join(", ")}; ${moved} moves, ${backs} times back`);
+  });
+});

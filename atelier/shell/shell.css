@@ -30,7 +30,6 @@ button { font: inherit; color: inherit; }
 #layer > .held { z-index: 2; }
 #layer { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
 #layer.moving { will-change: transform; }
-#layer.anim { transition: transform .2s cubic-bezier(.2, .8, .2, 1); }
 
 .board { position: absolute; border-radius: calc(6px / var(--s)); overflow: hidden; background: var(--ph); contain: strict; }
 .board > img, .board > iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; display: block; }
@@ -283,6 +282,6 @@ body.commenting .ipanel, body:has(> .vpanel:not([hidden])) .ipanel { display: no
   .tool .count { top: 1px; right: 1px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  #layer.anim, #pages .page-chev, .wt-shell.moving, .wt-card, .wt-layer, .tool { transition: none; }
+  #pages .page-chev, .wt-shell.moving, .wt-card, .wt-layer, .tool { transition: none; }
   .spinner { animation: none; }
 }

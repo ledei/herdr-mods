@@ -17,7 +17,7 @@ export async function panelLib() {
   return null;
 }
 
-const READS = ['wait', 'logs', 'result', 'context/taken', 'scope/check', 'scope/written'];
+const READS = ['wait', 'logs', 'result', 'context/taken', 'scope/check', 'scope/written', 'go']; // go moves the view, not the canvas: no use of it, and go.mjs asks for the pause itself
 const READ_OPS = ['tree', 'find', 'at', 'bbox', 'digest', 'status', 'logs', 'events', 'wait', 'mark'];
 /** Does this POST to /__agent/* change the canvas or act in the live view? A new route does until it is listed here.
  *  live: what a shot or recording with no runner uses; both hide the toolbar under the person's hand. */
@@ -224,10 +224,10 @@ export function createPauses({ appHome, shellAlive, onStop, mark, files }) {
     return step;
   }
 
-  /** Is the canvas paused now, and why may this terminal not draw on it? For marks.mjs. Drawing drives nothing, so of the
+  /** Is the canvas paused now, and why may this terminal not draw on it? For marks.mjs, and go.mjs with its own words (no). Drawing drives nothing, so of the
    *  tabs the person took back only an Atelier one counts, and an own tab is no way around it. */
   const paused = async (id) => { const L = await lib, s = L && readMap(L) && now(L, id); return Boolean(s && !s.over); };
-  const denied = async (terminal) => {
+  const denied = async (terminal, no = 'You cannot draw on this canvas now; say it in a message instead. Nothing was drawn.') => {
     const L = await lib, who = L?.identify(appHome, terminal);
     if (!who) return null;
     let why;
@@ -235,8 +235,12 @@ export function createPauses({ appHome, shellAlive, onStop, mark, files }) {
       const o = L.readOwners(appHome), ours = (q) => ({ ...q, taken: Object.fromEntries(Object.entries(q.taken ?? {}).filter(([, t]) => t.kind === 'atelier')) });
       why = L.check(o && { ...o, quests: Object.fromEntries(Object.entries(o.quests).map(([k, q]) => [k, ours(q)])) }, { ...who, kind: 'atelier' }).reason;
     } catch { why = "The side panel's ownership check failed."; }
-    return why ? `${why.split('. ')[0].replace(/\.$/, '')}. You cannot draw on this canvas now; say it in a message instead. Nothing was drawn.` : null;
+    return why ? `${why.split('. ')[0].replace(/\.$/, '')}. ${no}` : null;
   };
+  /** Why this terminal may not act on the canvas now, or null; asked in the pause's own way, so Continue wakes it. For go.mjs. */
+  const stopped = async (id, terminal) => { const L = await lib; return L && readMap(L) ? refusal(L, id, terminal) : null; };
+  /** What the quest calls this terminal, or null. */
+  const nameOf = async (terminal) => (await lib)?.identify(appHome, terminal)?.name ?? null;
 
-  return { stepIn, gate, paused, denied, close: () => { for (const s of stops.values()) clearInterval(s.timer); } };
+  return { stepIn, gate, paused, denied, stopped, nameOf, close: () => { for (const s of stops.values()) clearInterval(s.timer); } };
 }

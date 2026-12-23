@@ -31,8 +31,8 @@ const MAX_ATTACH = 8; // view-state keeps 8 context items (server/sidecar.mjs CA
 
 /** ctx: {api, boards, camera, layer, canvas (id), selection() → {board, …} | null, post(msg) to the mod, onChange(),
  *  onAgentChange(), onPickChange(), onTray(): the tray came, went, opened or folded, pose(): the pills out of the picture
- *  until what it returns is called}. */
-export function init({ api, boards, camera, layer, canvas, selection, post, onChange = () => {}, onAgentChange = () => {}, onPickChange = () => {}, onTray = () => {}, pose = () => () => {} }) {
+ *  until what it returns is called, still(fn): no agent moves the view while fn takes a picture}. */
+export function init({ api, boards, camera, layer, canvas, selection, post, onChange = () => {}, onAgentChange = () => {}, onPickChange = () => {}, onTray = () => {}, pose = () => () => {}, still = (fn) => fn() }) {
   let agent = null; // {name, session, isChat, hasChatMod} from the mod
   let items = []; // the tray: {id, kind: 'shot'|'rec'|'el'|'board', name, board, files, anchors, seconds?, frames?, preview?, timeline?}
   const n = { shot: 0, rec: 0 }; // chip names: shot-1.png, rec-1
@@ -329,11 +329,12 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
       if (!native()) throw new Error('live frames need the native view in herdr');
       if (!b.el?.isConnected || b.el.classList.contains('off')) throw new Error('the board is not on the page shown in Atelier (removed or archived?)');
       const ms = Math.min(Math.max(Number(ms0) || 5000, 1000), 10000), every = Math.min(Math.max(Number(ev0) || 200, 100), 1000);
-      const r = b.el.getBoundingClientRect(), s = r.width / b.w;
-      const x = Math.ceil(r.left), y = Math.ceil(r.top), rect = { x, y, w: Math.floor(r.left + b.w * s) - x, h: Math.floor(r.top + b.h * s) - y };
-      if (rect.w < 1 || rect.h < 1 || rect.x < 0 || rect.y < 0 || rect.x + rect.w > innerWidth || rect.y + rect.h > innerHeight) throw new Error('the board is not fully on screen in Atelier');
-      if (check === true) out = { id: ev.id, result: { ok: true, runner: RUNNER } }; // atelierd asks before any step runs: no filming
-      else out = { id: ev.id, result: await film(rect, ms, every, s) };
+      out = await still(async () => {
+        const r = b.el.getBoundingClientRect(), s = r.width / b.w;
+        const x = Math.ceil(r.left), y = Math.ceil(r.top), rect = { x, y, w: Math.floor(r.left + b.w * s) - x, h: Math.floor(r.top + b.h * s) - y };
+        if (rect.w < 1 || rect.h < 1 || rect.x < 0 || rect.y < 0 || rect.x + rect.w > innerWidth || rect.y + rect.h > innerHeight) throw new Error('the board is not fully on screen in Atelier');
+        return { id: ev.id, result: check === true ? { ok: true, runner: RUNNER } : await film(rect, ms, every, s) }; // check: atelierd asks before any step runs, no filming
+      });
     } catch (e) { out = { id: ev.id, error: String(e.message || e) }; }
     api.json('POST', '/__agent/result', out).catch(() => {});
   }
