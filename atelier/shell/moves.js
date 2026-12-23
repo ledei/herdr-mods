@@ -87,8 +87,16 @@ export function createMoves({ clock, camera, page, showPage, selection, reselect
   }
 
   // ---------- the view the person had ----------
-  let home = null, fold = null; // home: {place, selection, movers: Map(id → name), left: they moved on, picked: they selected, open, going}
+  let home = null, fold = null; // home: {place, selection, movers: Map(id → name), blocked: Set(id), told: the names just blocked, left: they moved on, picked: they selected, open, going}
   const close = () => { home = null; fold?.(); changed(); };
+  /** Back opens by itself for a moment. */
+  const named = (ids) => [...new Set(ids.map((id) => home.movers.get(id)).reverse())].reverse();
+  function says() {
+    home.open = true;
+    fold?.();
+    fold = clock.after(OPEN, () => { if (home) home.open = false; changed(); });
+    changed();
+  }
 
   /** An agent's move. to: {page?, rect?, whole?}; zoom; or back. → {moved, note?} */
   async function go({ by, name, to = {}, zoom, back }) {
@@ -97,13 +105,12 @@ export function createMoves({ clock, camera, page, showPage, selection, reselect
     const place = { page: page(), ...camera.place() }, had = selection(), other = to.page !== undefined && to.page !== place.page;
     const aim = to.rect ? camera.on(to.rect, zoom) : to.whole ? camera.whole(zoom) : !zoom ? null : other ? () => camera.at({ ...camera.place(), s: zoom })() : camera.at({ ...place, s: zoom });
     if (!other && (!aim || same(aim(), camera.get()))) return { moved: false, note: 'The person sees that already' };
-    if (!home || home.left) home = { place, selection: had, movers: new Map(), left: false, picked: false };
+    if (!home || home.left) home = { place, selection: had, movers: new Map(), blocked: new Set(), told: null, left: false, picked: false };
     home.movers.delete(by);
     home.movers.set(by, name);
-    home.open = true;
-    fold?.();
-    fold = clock.after(OPEN, () => { if (home) home.open = false; changed(); });
-    changed();
+    home.blocked.delete(by); // the person asked for it
+    home.told = null;
+    says();
     if (other) { showPage(to.page); if (aim) camera.jump(aim()); return { moved: true }; }
     return (await fly(aim, 'agent')) ? { moved: true } : { moved: true, note: `${TOOK}, so it stopped on the way` };
   }
@@ -145,14 +152,27 @@ export function createMoves({ clock, camera, page, showPage, selection, reselect
     release(source) { if (pressed && (!source || source === pressed)) { pressed = null; used = clock.now(); } },
     used() { used = clock.now(); if (turn?.on && turn.take) mine(); },
     picked() { if (home) home.picked = true; },
+    /** These agents are blocked now: Back stays, and says so. */
+    blocked(ids) {
+      const now = home ? ids.filter((id) => home.movers.has(id)) : [];
+      if (!now.length) return;
+      for (const id of now) home.blocked.add(id);
+      home.told = named(now);
+      says();
+    },
     /** The person's Back. */
     back() { if (home && !home.going) { mine(); return restore(); } return Promise.resolve(false); },
     /** The view stands still, or a page went: has the person found the way back? gone(page): there is no such page now. */
     settled(gone = () => false) {
       if (home && !home.going && !(turn?.on && turn.moves) && (gone(home.place.page) || (home.left && near(home.place, { page: page(), ...camera.place() }, camera.width())))) close();
     },
-    /** {by: ids, names} of who moved the view since the place Back goes to, the latest last; open: just now. Or null. */
-    home: () => (home && !home.going ? { by: [...home.movers.keys()], names: [...new Set([...home.movers.values()].reverse())].reverse(), open: home.open } : null),
+    /** names: who moved the view since the place Back goes to, the latest last; by, free: the ids and names of those who still
+     *  can; told: the names just blocked, until somebody moves it again; open: just now. Or null. */
+    home() {
+      if (!home || home.going) return null;
+      const all = [...home.movers.keys()], by = all.filter((id) => !home.blocked.has(id));
+      return { by, free: named(by), names: named(all), told: home.told, open: home.open };
+    },
   };
 }
 const same = (a, b) => Math.abs(a.s / b.s - 1) < 0.001 && Math.abs(a.tx - b.tx) < 1 && Math.abs(a.ty - b.ty) < 1;

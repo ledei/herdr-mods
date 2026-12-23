@@ -898,7 +898,7 @@ async function main() {
     playing: () => (tool === 'none' && played.board && boards.get(played.board)) || null, whole: () => Boolean(full),
     waiting: () => stroke.on || comments.isOpen(),
     home: () => turns.home(), goBack: () => turns.back(), closeBack: () => turns.close(),
-    block: () => api.json('POST', '/__atelier/block', { canvas: canvas.id, agents: turns.home()?.by ?? [] }) });
+    async block() { const agents = turns.home()?.by ?? []; await api.json('POST', '/__atelier/block', { canvas: canvas.id, agents }); turns.blocked(agents); } });
   stroke.ended = pills.update;
   tweaks.chosen(settings.tweaksOpen);
   await scope.restore(); // before the first view-state write, which would drop it

@@ -566,7 +566,7 @@ const BACK = `(() => {
   const n = document.querySelector(".npill.back.on"); if (!n) return null;
   const at = (s) => { const q = n.querySelector(s).getBoundingClientRect(); return { x: q.x, y: q.y, w: q.width, h: q.height, r: q.right, b: q.bottom }; }, r = n.getBoundingClientRect();
   return { x: r.x, y: r.y, r: r.right, b: r.bottom, w: r.width, h: r.height, rests: !n.getAnimations({ subtree: true }).length, more: at(".more").w > 0 && getComputedStyle(n.querySelector(".more")).opacity === "1", cross: at(".cl"), block: at(".blk"), go: at(".go"),
-    text: [".main", ".more"].map((s) => n.querySelector(s).textContent).join(" "), label: n.querySelector(".go").getAttribute("aria-label"), blocks: n.querySelector(".blk").getAttribute("aria-label") };
+    text: [".main", ".more"].map((s) => n.querySelector(s).textContent).join(" "), label: n.querySelector(".go").getAttribute("aria-label"), names: n.querySelector(".go").title, blocks: n.querySelector(".blk").getAttribute("aria-label") };
 })()`;
 
 /** What the boards told the shell: how often each kind came. __deaf: the shell itself hears no release. */
@@ -899,15 +899,64 @@ test("agents move the view in the real shell", { skip: noChrome, timeout: 240000
     const over = await until(async () => { const p = await back(); return p.block.w > 0 && p; }, "Block, pointed at");
     assert.deepEqual([over.cross.x, Math.round(over.block.x - over.cross.r)], [by.cross.x, 8], "8 px outside the cross, which stays");
     assert.equal(Math.round(over.cross.x - over.go.r), 8);
+    const at = await cam();
     await v.click(".npill.back .blk");
-    await gone("the pill goes");
+    const says = (p) => p.more && p.text === "Back Blocked ann" && p.block.w === 0;
+    await shows("the pill stays and says so, without the word Block", says);
+    assert.equal(await said(), "Blocked ann");
     const no = await go({ board: M }).done;
     assert.equal(no.status, 423); assert.match(no.error, /Ask the person first/);
     assert.equal((await shot({ fit: true })).status, 423);
-    await tick(1100); // your press on Block holds the others for a second
+    assert.ok(says(await back()), "it asks again: the same words"); near(await cam(), at, "and nothing moves", 0);
+    await tick(2900); assert.ok((await back()).more, "for three seconds");
+    await tick(200);
+    const small = await shows("then it folds to Back", (p) => !p.more && p.w < 85);
+    await v.mouse("mouseMoved", small.x + 20, small.y + 14);
+    assert.equal((await shows("pointed at", (p) => p.more)).block.w, 0, "there is nobody left to block");
     assert.equal((await go({ zoom: 0.5 }, "bo").done).moved, true, "another agent");
+    const again = await shows("Block is back, for that one", (p) => p.block.w > 0 && p.text === "Back moved by bo");
+    assert.equal(again.blocks, "Block bo: can't move your view again until you ask");
+    await tick(1100);
     assert.equal((await go({ board: M, asked: true }).done).status, 200);
+    await shows("and for one you asked again", (p) => p.blocks === "Block bo and ann: can't move your view again until you ask");
     await v.ev(`document.querySelector(".npill.back.on .cl").click()`);
+  });
+
+  await each("Block by key: the focus goes to Back; several are counted, with their names in the tooltip; Back still takes you back", async () => {
+    const had = await cam();
+    await went({ zoom: 0.6 }); await went({ board: "Far.dc.html" }, "bo");
+    await v.ev(`for (const q of [".go", ".blk"]) document.querySelector(".npill.back " + q).focus({ focusVisible: true })`);
+    await until(async () => (await back()).block.w > 0, "Block, by key");
+    await v.key("Enter");
+    const p = await shows("both are blocked", (q) => q.more && q.text === "Back Blocked 2 agents" && q.block.w === 0);
+    assert.deepEqual([p.names, await said(), await v.focused()], ["Blocked ann and bo", "Blocked ann and bo", "go"]);
+    assert.equal(await v.ev(`document.querySelector(".npill.back .go").matches(":focus-visible")`), true);
+    await v.key("Tab"); assert.equal(await v.focused(), "cl", "then the cross");
+    await v.ev(`document.querySelector(".npill.back .go").focus({ focusVisible: true })`);
+    await v.key("Enter"); await gone("Back goes"); await still(); near(await cam(), had, "you are back");
+    assert.equal((await go({ zoom: 0.5 }, "bo").done).status, 423, "and they stay blocked");
+    for (const by of ["ann", "bo"]) await went({ zoom: by === "ann" ? 0.5 : 0.6, asked: true }, by);
+    await v.ev(`for (const q of [".go", ".blk"]) document.querySelector(".npill.back " + q).focus({ focusVisible: true })`); await v.key("Enter");
+    await shows("once more", (q) => q.text === "Back Blocked 2 agents");
+    await v.key("Escape"); await gone("Esc closes it"); assert.equal(await v.focused(), "view");
+    for (const by of ["ann", "bo"]) await went({ zoom: by === "ann" ? 0.5 : 0.6, asked: true }, by);
+  });
+
+  await each("Block that the server can't carry out: the pill never says it, and Block is there to press again", async () => {
+    await v.ev(`window.__fetch = window.fetch; window.fetch = (url, o) => (String(url).includes("/__atelier/block") ? new Promise((ok, no) => { window.__fail = () => no(new TypeError("Failed to fetch")); }) : __fetch(url, o))`);
+    try {
+      await went({ board: "Far.dc.html" });
+      const p = await shows("open", (q) => q.more);
+      await v.mouse("mouseMoved", p.go.x + 10, p.go.y + 10); await until(async () => (await back()).block.w > 0, "Block");
+      await v.click(".npill.back .blk"); await until(() => v.ev("!!window.__fail"), "it is asked");
+      for (const when of ["no answer yet", "refused"]) {
+        const q = await back();
+        assert.deepEqual([q.text, q.block.w > 0, await said()], ["Back moved by ann", true, "ann moved your view"], when);
+        await v.ev("__fail()"); await v.ev("new Promise((r) => setTimeout(r, 50))");
+      }
+    } finally { await v.ev("window.fetch = __fetch; delete window.__fail"); }
+    await v.click(".npill.back .blk"); await shows("the next press does it", (q) => q.text === "Back Blocked ann");
+    await tick(1100); await went({ zoom: 0.5, asked: true });
   });
 
   await each("an agent's comparison opens at once; its move waits for your hand, gives you Back, and leaves your selection", async () => {
@@ -1077,6 +1126,25 @@ test("Back and New together in the real shell", { skip: noChrome, timeout: 24000
         }
       }
     } finally { await v.ev("document.activeElement.blur()"); await wide(807); await tall(""); if (panel) await v.click("#tb-layers"); await alone(); }
+    assert.deepEqual(bad, []);
+  });
+
+  await each("while Back says who was blocked, and after it, neither lies over the other or its cross", async () => {
+    const bad = [];
+    let n = 0;
+    for (const w of [807, 368, 280]) for (const side of ["r", "l"]) {
+      await wide(807); await pair(side); await went({ zoom: (await cam()).s * 1.05 }, `designer ${++n}`); await wide(w);
+      await v.ev(`for (const q of [".go", ".blk"]) document.querySelector(".npill.back " + q).focus({ focusVisible: true })`); await until(async () => (await back())?.block.w > 40, "Block");
+      await v.key("Enter");
+      const look = async (what, ok) => { const got = await both(what, ok).catch(() => null); if (!got) return bad.push(`${w} px, ${side}, ${what}: ${JSON.stringify([await back(), await fresh()])}`);
+        const [b, q] = got; if (cross(b, q) || b.x < 10 || b.r > w - 10 || q.x < 10 || q.r > w - 10) bad.push(`${w} px, ${side}, ${what}: ${JSON.stringify(got)}`); };
+      await look("it says who", (b) => b.more && b.text === "Back Blocked 2 agents");
+      await v.ev(`document.querySelector(".npill.new .go").focus({ focusVisible: true })`);
+      await look("New is open too", (b, q) => b.more && q.cross.w > 20);
+      await v.ev("document.activeElement.blur()"); await tick(3100);
+      await look("folded", (b) => !b.more && b.block.w === 0);
+      await go({ zoom: 0.5, asked: true }).done; await alone();
+    }
     assert.deepEqual(bad, []);
   });
 
