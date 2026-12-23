@@ -38,7 +38,8 @@ export class World {
       terminals: [live("t5", "c5"), live("t6", "c6"), live("t7", "c7"), live("t8"), live("t21", "c21")],
       spaces: [{ id: "s1", active: true, tabs: [{ id: "tab1", active: true }, { id: "tab2", active: false }] }],
       panes: [["t5", "tab1"], ["t6", "tab1"], ["t21", "tab1"], ["t7", "tab2"]].map(([terminal, tab]) => ({ pane: `p-${terminal}`, tab, terminal })),
-      onRun: (name, args) => this.queue.push({ at: clock + this.late, name, args }),
+      // from: the layout it was sent in, for a click and for the panel's own upkeep (sizes.js); not for what is set or put back for an agent
+      onRun: (name, args) => this.queue.push({ at: clock + this.late, name, args, from: /stepWidth|startSize/.test(new Error().stack) ? null : this.shown }),
       onWrite: async (f, text, expected) => {
         if (this.hold && f === FILE) await this.hold;
         if (this.fail?.(f)) throw new Error("ENOSPC");
@@ -79,10 +80,11 @@ export class World {
 
   land(upTo = clock) {
     while (this.queue[0]?.at <= upTo) {
-      const { name, args } = this.queue.shift();
+      const { name, args, from } = this.queue.shift();
       if (name === "layout.switch") { this.show(args.name); continue; } // in its turn, as in Herdr: what comes after it lands in the new layout
       const node = find(this.tree, args.id ?? args.stack);
       if (!node || (name === "layout.resize" && this.pinned === args.id)) continue;
+      if (from && from !== this.shown && args.px !== undefined) this.none[`${this.shown} ${args.id}`] = true; // Herdr's own doing, also without agents
       if (name === "layout.resize") node.size = args.px !== undefined ? { px: args.px } : { weight: args.weight };
       else if (name === "layout.select") node.active = args.child;
       else if (name === "layout.show" || name === "layout.hide") node.hidden = name === "layout.hide";

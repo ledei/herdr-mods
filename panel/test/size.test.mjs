@@ -667,9 +667,20 @@ test("a layout never looked at before that has an agent's old number: it gets th
   assert.equal(w.px("main"), 360);
 });
 
+test("a drag to the very number that the shared record has, right after a layout came: it stays", async () => {
+  for (const wait of [0, 50, 100, 300, 1200]) {
+    const w = new World({ layouts: { a: atelier(360), c: atelier(400) } });
+    await w.go(1000); await w.size(701); await w.size("back"); await w.go(5000);
+    w.show("c"); await w.go(wait); w.drag(360); await w.go(6000);
+    assert.equal(w.px("main"), 360, `${wait} ms`);
+    await w.size(901, { t: "t6" }); await w.size("back"); assert.equal(w.px("main"), 360, `${wait} ms, after back`);
+  }
+});
+
 /** No drag at all: agents ask for odd widths only. After back, a layout whose panel always had a width of its own has that very
  *  one. While Atelier is shown a panel has none: then it gets the app's one shared record, which another layout may have
- *  written, with or without agents. That is still a width of the person's, never an agent's. */
+ *  written, with or without agents, and a click or the panel's own upkeep that lands in the next layout brings it there too. That is still a width of
+ *  the person's, never an agent's. */
 async function noDrag(seed) {
   const refs = [], stopped = new Set(), r = rng(seed), pickOne = (list) => list[Math.floor(r() * list.length)], log = [];
   const w = new World({ layouts: two(), copies: 1 + Math.floor(r() * 2), late: pickOne([10, 60, 200]) }), quick = r() < 0.7;

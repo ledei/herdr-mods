@@ -52,14 +52,16 @@ function retire(w0, w, now) {
 }
 function note(w, x, now) { w.late = [...(w.late ?? []).filter((y) => y.side !== x.side || y.px !== x.px || y.own !== x.own), { ...x, at: now }].slice(-KEEP); }
 /** Whether `v` was written by us, and not by the person: {agent: true} while it is an agent's, {agent: false} when it has to go,
- *  null when nobody here wrote it. away: it changed while another layout was shown, so it can be from long ago. */
+ *  null when nobody here wrote it. theirs: it is the shared record's own, which a click of the person's brings, as it does without
+ *  agents. away: it changed while another layout was shown, so it can be from long ago. */
 function written(w, side, v, now, away) {
   const live = agents(w).find((x) => x.side === side && x.px === v);
   if (live) return { agent: true, own: live.own };
   const late = (w.late ?? []).findLast((x) => x.side === side && x.px === v && ((away && x.own !== v) || now - x.at < SETTLE_MS));
-  if (late) return { agent: false, own: late.own };
+  if (late && late.own !== v) return { agent: false, own: late.own };
   const back = Object.values(w.owed).map((sides) => sides[side]).find((e) => e?.want === "own" && e.put === v && now - e.sent < LATE_MS);
-  return back || v === w.book?.[side] ? { agent: false, own: v } : null; // the person's width of another layout, on its way there, or the record's
+  if (back) return { agent: false, own: v }; // the person's width of another layout, on its way there
+  return late || v === w.book?.[side] ? { agent: false, own: v, theirs: true } : null;
 }
 
 export const emptyWidth = () => ({ v: 1, n: 0, owed: {}, rec: {}, seen: {}, late: [], by: [], barred: [], done: [], on: null, dragAt: 0 });
@@ -123,8 +125,9 @@ export function step(w0, { layout, px, sizes = {}, now, hold = false, first = nu
   for (const side of SIDES) {
     const n = record[side];
     if (!num(n) || n === w.book?.[side]) continue;
-    const theirs = agents(w).find((x) => x.side === side && x.px === n);
-    if (theirs) { w.rec[side] ??= { agent: n, own: theirs.own }; continue; } // it can have shown so shortly that no look saw it
+    // An agent's number, or one that was: it can come from a layout that nobody looked at while it had it. Then `back` has to know of it.
+    const was = written({ owed: w.owed, rec: w.rec, late: w.late }, side, n, now, first?.fresh);
+    if (was && was.own !== n) { if (w.rec[side]?.agent !== n) w.rec[side] = { agent: n, own: was.own }; continue; }
     if (num(w.book?.[side])) note(w, { side, px: w.book[side], own: w.book[side] }, now);
     w.book = { ...w.book, [side]: n };
   }
@@ -145,14 +148,14 @@ export function step(w0, { layout, px, sizes = {}, now, hold = false, first = nu
     const drags = here && w.dragOn === on && now - w.dragAt < DRAG_MS, ours = drags || v === seen[side] ? null : written(known, side, v, now, !here);
     // The record's width came with a panel or layout switch. A layout that had this very number before keeps it.
     if (!e && r && v === r.agent && seen[side] !== v && !drags) e = owed[side] = { want: "agent", agent: v, own: num(seen[side]) ? seen[side] : r.own, at: now };
-    else if (!e && ours && !(seen[side] === null && v === record[side] && !r)) {
+    else if (!e && ours && !ours.theirs) {
       const mineToo = num(seen[side]) ? seen[side] : ours.own === v ? came(side) ?? v : ours.own;
       if (mineToo !== v) e = owed[side] = { want: ours.agent ? "agent" : "own", agent: v, own: mineToo, at: now };
     }
     if (e && !e.from && own(w0.owed, layout)?.[side] === undefined && seen[side] === undefined && came(side) !== null) e = owed[side] = { ...e, own: came(side) }; // never seen before, but for that moment
     delete w.rec[side];
     if (!e) {
-      if (num(seen[side]) ? v !== seen[side] : here && r && v !== r.own) dragged = on;
+      if (!ours?.theirs && (num(seen[side]) ? v !== seen[side] : here && r && v !== r.own)) dragged = on; // the record's own may be a click or a drag: it stays, and nobody is stopped
       seen[side] = v;
     } else if (e.want === "own") {
       const landed = e.put === e.own; // commands land in order: when ours shows, the agent's can't still come, and its number is one like any other
