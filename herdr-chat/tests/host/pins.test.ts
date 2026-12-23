@@ -222,6 +222,11 @@ test("mod: a line's Markdown keeps to its line, with no HTML and no pictures", (
   assert.equal(lineMarkdown("\\``a` ![x](https://example.com/p.png) `b"), "\\``a` \\![x](https://example.com/p.png) `b");
   assert.equal(lineMarkdown("\\``a` <img src=x> `b"), "\\``a` \\<img src=x> `b");
   assert.equal(lineMarkdown("``a` ![x](u)"), "``a` \\![x](u)");
+  // A link's address or a web address can hold a backtick, which then opens no code: nothing is trusted as code there.
+  assert.equal(lineMarkdown("[x](a`b) ![p](https://example.com/p.png) `"), "[x](a`b) \\![p](https://example.com/p.png) `");
+  assert.equal(lineMarkdown("[x](a`b) <!-- hidden --> `"), "[x](a`b) \\<!-- hidden --> `");
+  assert.equal(lineMarkdown("www.example.com/a`b ![p](u) `"), "www.example.com/a`b \\![p](u) `");
+  assert.equal(lineMarkdown("see https://example.com/a`b <img src=x> `"), "see https://example.com/a`b \\<img src=x> `");
 });
 
 test("mod: the poster's rows keep their source line; a fenced block is one row", () => {

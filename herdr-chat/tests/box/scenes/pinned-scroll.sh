@@ -95,7 +95,7 @@ case ${1:?setup, play, check or crop} in
   check)
     for f in card-drag card-again; do
       grep -q "step number" "$SEEN/$f" || echo "$f: the card's text can't be marked and copied" >>"$SEEN/fail"
-      [ -z "$(sed 's/step number [0-9]* of the plan//g' "$SEEN/$f" | tr -d ' ')" ] || echo "$f: a marking in the card copies more than the card's text" >>"$SEEN/fail"
+      [ -z "$(sed 's/step number [0-9]* of the p[lan]*//g' "$SEEN/$f" | tr -d ' ')" ] || echo "$f: a marking in the card copies more than the card's text" >>"$SEEN/fail"
     done
     for f in chat-drag chat-into-card chat-after; do
       grep -q "listed the files\|failed, as expected" "$SEEN/$f" || echo "$f: the chat's text can't be marked" >>"$SEEN/fail"

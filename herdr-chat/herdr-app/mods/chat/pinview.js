@@ -52,10 +52,14 @@ export function posterRows(poster) {
 // apps have no raw_html switch) and no pictures (nothing is loaded: the chat's own rule, mdimages.ts).
 // In reading order: an escape, a code span, a backtick run nothing closes (taken whole), a `<`, a picture's `!`.
 const INLINE = /\\[\s\S]|(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|`+|<|!(?=\[)/g;
+// A link's address or a web address may take a backtick as its own, so in such a line no code span is trusted.
+const NO_CODE = /\\[\s\S]|<|!(?=\[)/g;
+const TAKES_A_BACKTICK = /\]\(|:\/\/|www\./i;
 const BLOCK = /^( {0,3})(?=#{1,6}(?:\s|$)|>|[-+*](?:\s|$)|```(?![^`]*`)|~~~|(?:[-*_] *){3,}$|=+\s*$|\[[^\]]*\]:)/;
 export function lineMarkdown(text) {
   if (/^(\t| {4})/.test(text)) return text; // an indented code block: already shown as written
-  return text.replace(INLINE, (m) => (m === "<" || m === "!" ? `\\${m}` : m))
+  const inline = TAKES_A_BACKTICK.test(text) ? NO_CODE : INLINE;
+  return text.replace(inline, (m) => (m === "<" || m === "!" ? `\\${m}` : m))
     .replace(BLOCK, "$1\\")
     .replace(/^( {0,3}\d{1,9})(?=[.)](?:\s|$))/, "$1\\");
 }
