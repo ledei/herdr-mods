@@ -308,15 +308,18 @@ test("pins ui: while the card holds the marking, the chat's text takes no part i
   assert.equal(selectable(), true);
 });
 
-// Herdr 0.1.21 keeps the card's marking and the chat's apart itself. Hiding the chat's text there loses a
-// marking made in it, and after a stopped press no marking starts.
-test("pins ui: a newer app never takes the chat out; a press in the chat still takes the card out", () => {
+// Herdr 0.1.21 marks each side by itself, but a drag on the card that reaches over chat text lying under it
+// takes that text too. Hiding the chat's text loses a marking made in it, and after a stopped press no
+// marking starts.
+test("pins ui: a newer app takes the chat out only while the button is down on the card; a visit never does", () => {
   const { card, redraws, move, down, downOutside, pinText, CARD, TAB } = marking({ spanning: false });
   move(CARD);
   move(TAB);
-  down(at(975, 347));
   assert.deepEqual([card.holds, redraws.n], [false, 0], "a marking in the chat stays through a visit to the pin");
+  down(at(975, 347));
+  assert.deepEqual([card.holds, pinText()], [true, [true]], "the chat's text under the card stays out of this drag");
   card.release(cx(), at(1100, 420));
+  assert.equal(card.holds, false, "and is back when the button is up, with the pointer still on the card");
   move();
   downOutside(at(400, 300));
   assert.deepEqual([card.holds, pinText()], [false, [false]], "a drag from the chat takes no pin line");

@@ -142,15 +142,15 @@ export class PinCard {
   }
 
   // Herdr 0.1.16 marks across every view on screen, so one side is kept out of the other's marking. Newer
-  // apps keep them apart, except a drag from the chat onto the card; a marking in the chat there is lost
-  // when its text is hidden, so the chat is never taken out.
+  // apps keep them apart, except a drag onto the other side's text lying at the same spot. A marking in the
+  // chat there is lost when its text is hidden, so the chat is out only while the button is down on the card.
   get spans() {
     this.spanning ??= Boolean(this.v.spanningMarking?.());
     return this.spanning;
   }
 
   marking(chatOut, cardOut, cx) {
-    if (!this.spans) chatOut = false;
+    if (!this.spans && this.down !== "card") chatOut = false;
     if (chatOut === this.chatOut && cardOut === this.cardOut) return;
     const chatChanged = chatOut !== this.chatOut;
     this.chatOut = chatOut;
