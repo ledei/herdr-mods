@@ -677,6 +677,17 @@ test("a drag to the very number that the shared record has, right after a layout
   }
 });
 
+test("a drag to a width that another layout has, while an agent's shows or right after back: it stays", async () => {
+  for (const after of ["agent", "back"]) {
+    const w = new World({ layouts: { a: tree({ panel: 594 }), b: tree({ panel: 368 }) } });
+    await w.go(1000); w.switchTo("b"); await w.go(3000);
+    await w.size(901); if (after === "back") await w.size("back");
+    w.drag(594); await w.go(6000);
+    assert.equal(w.px("panel"), 594, after);
+    await w.size("back"); await w.go(5000); assert.equal(w.px("panel"), 594, `${after}, then back`);
+  }
+});
+
 /** No drag at all: agents ask for odd widths only. After back, a layout whose panel always had a width of its own has that very
  *  one. While Atelier is shown a panel has none: then it gets the app's one shared record, which another layout may have
  *  written, with or without agents, and a click or the panel's own upkeep that lands in the next layout brings it there too. That is still a width of

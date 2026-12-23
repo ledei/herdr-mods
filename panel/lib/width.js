@@ -125,9 +125,11 @@ export function step(w0, { layout, px, sizes = {}, now, hold = false, first = nu
   for (const side of SIDES) {
     const n = record[side];
     if (!num(n) || n === w.book?.[side]) continue;
-    // An agent's number, or one that was: it can come from a layout that nobody looked at while it had it. Then `back` has to know of it.
     const was = written({ owed: w.owed, rec: w.rec, late: w.late }, side, n, now, first?.fresh);
-    if (was && was.own !== n) { if (w.rec[side]?.agent !== n) w.rec[side] = { agent: n, own: was.own }; continue; }
+    if (was && was.own !== n) { // an agent's, and it can have shown so shortly that no look saw it. One that was: `back` has just taken it away
+      if (was.agent && w.rec[side]?.agent !== n) w.rec[side] = { agent: n, own: was.own };
+      continue;
+    }
     if (num(w.book?.[side])) note(w, { side, px: w.book[side], own: w.book[side] }, now);
     w.book = { ...w.book, [side]: n };
   }
@@ -157,6 +159,8 @@ export function step(w0, { layout, px, sizes = {}, now, hold = false, first = nu
     if (!e) {
       if (!ours?.theirs && (num(seen[side]) ? v !== seen[side] : here && r && v !== r.own)) dragged = on; // the record's own may be a click or a drag: it stays, and nobody is stopped
       seen[side] = v;
+    } else if (ours?.theirs && e.from === undefined && v !== e.own && !mine(e, v)) { // a click or a drag, and the person's either way: it stays, and nobody is stopped
+      if (e.want === "own" && now - e.at < SETTLE_MS) owed[side] = { ...e, own: v, tries: 0 }; else { delete owed[side]; seen[side] = v; }
     } else if (e.want === "own") {
       const landed = e.put === e.own; // commands land in order: when ours shows, the agent's can't still come, and its number is one like any other
       if (!here) e = { ...e, tries: 0 }; // shown again: tried again
@@ -210,10 +214,16 @@ export function step(w0, { layout, px, sizes = {}, now, hold = false, first = nu
   return { w: { ...w, n: w.n + 1 }, put };
 }
 
-/** What sizes.js may remember as the shared record: an agent's px that is being put back is not a width to remember. */
+/** What sizes.js may remember as the shared record: not an agent's px that is being put back, nor one that was an agent's and
+ *  comes from a layout that nobody looked at while it got it. */
 export function remember(w, layout, px, sizes) {
   const out = { ...sizes };
-  for (const side of SIDES) { const e = own(w.owed, layout)?.[side]; if (e?.want === "own" && px[side] !== null && mine(e, px[side])) out[side] = e.own; }
+  for (const side of SIDES) {
+    const e = own(w.owed, layout)?.[side], v = px[side];
+    if (v === null) continue;
+    const was = e || v === own(w.seen, layout)?.[side] || agents(w).some((x) => x.side === side && x.px === v) ? undefined : w.late?.findLast((x) => x.side === side && x.px === v);
+    if (e?.want === "own" && mine(e, v)) out[side] = e.own; else if (was) out[side] = was.own;
+  }
   return out;
 }
 
