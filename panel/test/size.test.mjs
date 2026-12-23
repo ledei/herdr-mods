@@ -332,6 +332,15 @@ test("9b. back, and the person switches panel in the same moment", async () => {
   }
 });
 
+test("9c. the person's click on another panel is on its way with the agent's width when back runs", async () => {
+  const w = new World({ late: 200 });
+  await w.size(747);
+  w.pick("atelier"); await w.go(1000);
+  w.pick("prs"); await w.size("back"); await w.go(6000);
+  assert.equal(w.drawn, 500); assert.equal(w.record().panel, 500);
+  await w.size(900); await w.size("back"); await w.go(1000); assert.equal(w.drawn, 500);
+});
+
 test("10. several headers: one request has the effect of one, and an old one does not come back after back", async () => {
   const w = new World({ copies: 3 });
   await w.size(900);
@@ -396,6 +405,21 @@ test("a layout that already had, by the person's hand, the number the agent chos
   await w.size("back"); await w.go(1000);
   assert.equal(w.drawn, 900);
   w.show("a"); await w.go(1000); assert.equal(w.drawn, 500);
+});
+
+test("the person may drag to the very number an agent had: right after back, and slowly", async () => {
+  for (const id of ["panel", "main"]) for (const wait of [0, 300, 3000]) {
+    const w = new World({ layouts: { a: id === "panel" ? tree({ panel: 580 }) : atelier(420) } });
+    await w.go(200);
+    await w.size(id === "panel" ? 500 : 700);
+    const theirs = w.px(id); // the agent's number
+    await w.size("back"); await w.go(wait);
+    for (const more of [68, 52, 36, 22, 8, 0]) { w.drag(theirs + more, id); await w.go(500); }
+    await w.go(10000);
+    assert.equal(w.px(id), theirs, `${id}, ${wait} ms after back`);
+    await w.size("back"); await w.go(5000);
+    assert.equal(w.px(id), theirs, "and back leaves it");
+  }
 });
 
 test("back gives a width outside the limits back as it was, and works from a chat that is not open", async () => {

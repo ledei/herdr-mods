@@ -12,7 +12,7 @@
 //       done: [ref], on: the layout last seen, dragAt, n: goes up with each change, lost?: the record could not be read }
 // entry = { own, agent, at, ... }: own is the person's px, agent the agent's.
 //   want "agent": from (px before; there until the change shows), ref and who of the request.
-//   want "own": to be put back. Kept a while after that: a command that was on its way may still land.
+//   want "own": to be put back (put: the px last sent for that). Kept a while when a command may still be on its way.
 //   ours: other widths of ours that may still land. They are never the person's.
 
 export const CHAT_MIN = 360, PANEL_MIN = 280, PHONE = 390;
@@ -64,14 +64,21 @@ export function step(w0, { layout, px, sizes = {}, now, hold = false }) {
       if (num(seen[side]) ? v !== seen[side] : here && r) dragged = true;
       seen[side] = v;
     } else if (e.want === "own") {
-      if (v === e.own) { if (now - e.at >= SETTLE_MS) { delete owed[side]; seen[side] = v; } }
+      const landed = e.put === e.own; // commands land in order: when ours shows, the agent's can't still come, and its number is one like any other
+      if (v === e.own) {
+        if (now - e.at >= SETTLE_MS || (landed && e.tries === 1)) { delete owed[side]; seen[side] = v; }
+        else if (landed && e.agent !== e.own) owed[side] = { ...e, agent: e.own, ours: [] }; // sent more than once: only ours may still come
+      }
       else if (mine(e, v)) {
         const tries = here ? e.tries ?? 0 : 0;
         if (!hold && tries < TRIES && !(now - e.sent < AGAIN_MS)) {
           put.push([NODE[side], e.own]);
-          owed[side] = { ...e, at: now, sent: now, tries: tries + 1, ours: [...new Set([...(e.ours ?? []), e.own])] };
+          owed[side] = { ...e, at: now, sent: now, put: e.own, tries: tries + 1, ours: [...new Set([...(e.ours ?? []), e.own])] };
         }
-      } else { owed[side] = { ...e, own: v, at: now, tries: 0 }; dragged = true; }
+      } else { // a drag; it doesn't make the wait longer, or a slow drag could never reach the agent's number
+        if (now - e.at >= SETTLE_MS) { delete owed[side]; seen[side] = v; } else owed[side] = { ...e, own: v, tries: 0 };
+        dragged = true;
+      }
     } else if (v === e.agent) { // it shows
       if (e.who) { w.by = [...w.by.filter((x) => !isWho(x, e.who)), e.who]; w.barred = w.barred.filter((x) => !isWho(x, e.who)); }
       const { from, who, ours, ...rest } = e;
@@ -136,7 +143,12 @@ export function putBack(w, sizes, shown, now) {
       owed[layout][side] = e.want === "own" ? { ...e, tries: 0 } : { want: "own", own: e.own, agent: e.agent, ...(ours.length ? { ours } : {}), at: layout === shown ? now : 0 };
     }
   }
-  for (const [side, r] of Object.entries(w.rec)) { count++; next[side] = r.own; }
+  for (const [side, r] of Object.entries(w.rec)) {
+    count++;
+    next[side] = r.own;
+    // a panel switch that was read from the record before this may still land on the shown layout with the agent's px
+    if (!owed[shown]?.[side]) owed[shown] = { ...owed[shown], [side]: { want: "own", own: r.own, agent: r.agent, at: now } };
+  }
   return { w: { ...w, n: w.n + 1, owed, rec: {}, by: [] }, sizes: next, count };
 }
 
