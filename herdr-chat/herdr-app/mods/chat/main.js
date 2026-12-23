@@ -939,6 +939,15 @@ export default class HerdrChat extends View {
     this.log(`fallback: the host's pane ${pane.pane} resized to 0 px`);
   }
 
+  // Whether the app's text marking runs across every view on screen (pins.js): Herdr 0.1.16's does, 0.1.21's
+  // keeps the Pinned card's and the chat's apart. An untried or unnamed app counts as newer.
+  spanningMarking() {
+    let version = null;
+    try { version = updates()?.app?.version ?? null; } catch {}
+    const [major, minor, patch] = String(version).split(".").map(Number);
+    return major === 0 && (minor < 1 || (minor === 1 && patch <= 16));
+  }
+
   // The fallback's notice: once per Herdr version (shared, so not once per
   // chat), naming the likely cause: the hidden flag is a Herdr internal.
   noticeFallback(reason) {

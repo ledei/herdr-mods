@@ -64,11 +64,13 @@ const T = { background: "#111", foreground: "#eee", muted: "#888", dim: "#666", 
 const cx = () => ({ notify() {}, spawn(fn) { return Promise.resolve().then(() => fn(this)); }, sleep: () => new Promise((r) => setTimeout(r, 1)) });
 const settle = () => new Promise((r) => setTimeout(r, 30));
 
-function view(pins) {
+// `spanning`: an app (Herdr 0.1.16) whose text marking runs across every view on screen.
+function view(pins, { spanning = true } = {}) {
   const reqs = [];
   const v = {
     store: { state: { pins } },
     providerName: () => "Claude Code",
+    spanningMarking: () => spanning,
     flash: (m) => reqs.push(["flash", m]),
     revealMessage: (p) => reqs.push(["reveal", p.id]),
     markTyping: () => reqs.push(["typing"]),
@@ -230,8 +232,8 @@ test("pins ui: the card and its tab keep the wheel and the press from the chat u
 });
 
 /** A card with a box, and the pointer on it: `move` is one move of the pointer, `down`/`downOutside` a press. */
-function marking() {
-  const open = view(state({ poster: "# Goal\n**bold**\n- [ ] one\n```\ncode\n```" }));
+function marking(app) {
+  const open = view(state({ poster: "# Goal\n**bold**\n- [ ] one\n```\ncode\n```" }), app);
   const redraws = { n: 0 };
   open.v.redrawText = () => { redraws.n++; };
   open.card.toggle(cx(), { key: true });
@@ -302,4 +304,37 @@ test("pins ui: while the card holds the marking, the chat's text takes no part i
   assert.equal(selectable(), false);
   holdChatText(false);
   assert.equal(selectable(), true);
+});
+
+// Herdr 0.1.21 keeps the card's marking and the chat's apart itself. Hiding the chat's text there loses a
+// marking made in it, and after a stopped press no marking starts.
+test("pins ui: a newer app never takes the chat out; a press in the chat still takes the card out", () => {
+  const { card, redraws, move, down, downOutside, pinText, CARD, TAB } = marking({ spanning: false });
+  move(CARD);
+  move(TAB);
+  down(at(975, 347));
+  assert.deepEqual([card.holds, redraws.n], [false, 0], "a marking in the chat stays through a visit to the pin");
+  card.release(cx(), at(1100, 420));
+  move();
+  downOutside(at(400, 300));
+  assert.deepEqual([card.holds, pinText()], [false, [false]], "a drag from the chat takes no pin line");
+  card.release(cx(), at(1100, 420));
+  move(CARD);
+  assert.deepEqual(pinText(), [true], "onto the card: its text can be marked");
+});
+
+test("pins ui: a newer app gets the card's press and not its release; the tab keeps both", () => {
+  const { card, move, downOutside, CARD, TAB } = marking({ spanning: false });
+  const handle = (i, name) => {
+    const e = press();
+    draw(card)[i].on[name](at(975, 347), e.cx);
+    return e.stopped;
+  };
+  move(CARD);
+  assert.equal(handle(CARD, "on_mouse_down"), 0, "the press goes on, or the card's text can't be marked");
+  assert.equal(handle(CARD, "on_mouse_up"), 1, "the release stops: the chat under the card gets no click");
+  downOutside(at(400, 300));
+  assert.equal(handle(CARD, "on_mouse_up"), 0, "a drag from the chat ends as it would anywhere");
+  assert.equal(handle(TAB, "on_mouse_down"), 1, "the tab has no text to mark, and it moves as it opens");
+  assert.equal(handle(CARD, "on_scroll_wheel"), 1);
 });

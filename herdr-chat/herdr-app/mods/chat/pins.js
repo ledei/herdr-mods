@@ -32,10 +32,14 @@ const scrolls = (id, maxH, inner) => div().relative()
   .child(Scrollbar.vertical(id).absolute().inset_0());
 
 // The card and its tab lie over the chat: the wheel and a press on them stay with them, or the chat under
-// them scrolls and its rows open.
-const keeps = (el, onPress, onMove) => el.on_scroll_wheel((_e, cx) => cx.stop_propagation())
-  .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); onPress?.(e, cx); })
-  .on_mouse_move(onMove);
+// them scrolls and its rows open. With `release`, the press goes on and `release` stops the button coming up:
+// Herdr 0.1.21 starts no marking after a stopped press, and a row under the card opens only on the release.
+const keeps = (el, onPress, onMove, release) => {
+  const kept = el.on_scroll_wheel((_e, cx) => cx.stop_propagation())
+    .on_mouse_down("left", (e, cx) => { if (!release) cx.stop_propagation(); onPress?.(e, cx); })
+    .on_mouse_move(onMove);
+  return release ? kept.on_mouse_up("left", release) : kept;
+};
 
 const hhmm = (ms) => {
   const d = new Date(ms);
@@ -55,6 +59,7 @@ export class PinCard {
     this.down = null; // where the button is down: "card" or "chat"
     this.chatOut = false; // the chat's text can't be marked (moved, markIn)
     this.cardOut = false; // nor the card's
+    this.pressed = false; // the last press was on the card
     this.presses = new Map(); // "<rev>:<line>" → {done, at}: a press on a box still on its way (press)
     this.last = Promise.resolve(); // the latest press: the next one goes after it
     this.ta = null; // the poster's editor while editing
@@ -113,6 +118,7 @@ export class PinCard {
   }
 
   markIn(side, cx, e) {
+    this.pressed = side === "card";
     this.down = side;
     this.from = e?.position;
     this.marking(side === "card" ? true : this.chatOut, side === "chat", cx);
@@ -129,7 +135,16 @@ export class PinCard {
     else this.marking(this.over, false, cx);
   }
 
+  // Herdr 0.1.16 marks across every view on screen, so one side is kept out of the other's marking. Newer
+  // apps keep them apart, except a drag from the chat onto the card; a marking in the chat there is lost
+  // when its text is hidden, so the chat is never taken out.
+  get spans() {
+    this.spanning ??= Boolean(this.v.spanningMarking?.());
+    return this.spanning;
+  }
+
   marking(chatOut, cardOut, cx) {
+    if (!this.spans) chatOut = false;
     if (chatOut === this.chatOut && cardOut === this.cardOut) return;
     const chatChanged = chatOut !== this.chatOut;
     this.chatOut = chatOut;
@@ -290,7 +305,13 @@ export class PinCard {
     const enter = this.entering;
     // Out of the tab: it slides in 8 px from the edge and fades (left: GPUI animates left, not right).
     const x = Math.max(TAB_W, this.w - EDGE - CARD_W);
-    const card = keeps(v_flex().id("pins-card"), (e, cx) => this.markIn("card", cx, e), () => { this.under = true; })
+    // A press on the card ends on it: no click reaches what lies under. A drag from the chat ends as ever.
+    const ends = (e, cx) => {
+      if (!this.pressed) return;
+      this.release(cx, e);
+      cx.stop_propagation();
+    };
+    const card = keeps(v_flex().id("pins-card"), (e, cx) => this.markIn("card", cx, e), () => { this.under = true; }, this.spans ? null : ends)
       .on_mouse_down_out((e, cx) => this.markIn("chat", cx, e))
       .key_context("HerdrChatPins").absolute().top(cardTop)
       .left(enter ? x + 8 : x).w(CARD_W).max_h(Math.max(160, this.h - 2 * EDGE))

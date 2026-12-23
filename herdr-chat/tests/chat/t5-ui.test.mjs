@@ -305,7 +305,7 @@ const STUB_EXPORTS = {
       popover: "#1c1c1c", input: "#333", solid: "#48f", solid_foreground: "#fff",
       blocked: "#fa0", ansi1: "#f44", ansi2: "#4f4", ansi3: "#ff4", ansi4: "#48f",
     });
-    export const updates = () => ({});
+    export const updates = () => globalThis.__herdrHooks.updates?.() ?? {};
     export const window = () => ({ active: true });
     export const watchFolder = (...a) => globalThis.__herdrHooks.watchFolder(...a);
   `,
@@ -3896,6 +3896,7 @@ test("chat UI: off macOS, Ctrl+C with the pointer on Pinned copies or does nothi
     PLATFORM.mac = mac;
     shortcuts().stop = keys;
     const v = makeView("claude");
+    v.spanningMarking = () => true; // an app where the pin hides the chat's marking
     v.store.state.phase = "working";
     v.composer.set(typed);
     if (onPin) {
@@ -3917,5 +3918,18 @@ test("chat UI: off macOS, Ctrl+C with the pointer on Pinned copies or does nothi
   } finally {
     PLATFORM.mac = was;
     delete shortcuts().stop;
+  }
+});
+
+test("chat UI: the chat's marking spans the whole screen up to Herdr 0.1.16; a newer or unnamed app keeps sides apart", () => {
+  const v = makeView("claude");
+  const on = (version) => {
+    globalThis.__herdrHooks.updates = () => ({ app: { version } });
+    return v.spanningMarking();
+  };
+  try {
+    assert.deepEqual(["0.1.12", "0.1.16", "0.1.17", "0.1.21", "0.2.0", "1.0.0", null, "dev"].map(on), [true, true, false, false, false, false, false, false]);
+  } finally {
+    delete globalThis.__herdrHooks.updates;
   }
 });
