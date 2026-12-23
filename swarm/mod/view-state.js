@@ -819,9 +819,11 @@ export function filterBoardPosts(posts = [], filter = "all", now = Date.now(), o
     : list.filter((p) => p.from === filter || (Array.isArray(p.to) && p.to.includes(filter)));
   // Oldest first (like the Atelier board), the worker's one-off brief left out.
   const rows = filtered.filter((p) => (p.kind || "message") !== "brief");
-  // A question still waiting for the person stays, however much was written after it (decisionsOf's rule for "open").
+  // A question still waiting for the person stays, however much was written after it. Open is what decisionsOf says:
+  // not answered, and no newer question stands for it (another `adds`, or another `reopen` of the same side quest).
+  const standsFor = (n, q) => n.seq > q.seq && Boolean((n.decision.adds && q.decision.adds) || (n.decision.reopens && n.decision.reopens.quest === q.decision.reopens?.quest));
   const waits = (q) => q.decision?.kind === "ask" && !list.some((p) => (p.decision?.kind === "answered" && p.decision.answers === q.seq)
-    || (q.decision.adds && p.decision?.kind === "ask" && p.decision.adds && p.seq > q.seq));
+    || (p.decision?.kind === "ask" && standsFor(p, q)));
   return [...rows.slice(0, -60).filter(waits), ...rows.slice(-60)].map((p) => {
     const cls = classifyPost(p);
     // The person says yes to a question, so it is never cut, and it keeps its lines.

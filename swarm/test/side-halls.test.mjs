@@ -2022,3 +2022,11 @@ test("an open question older than the snapshot's posts is first in the feed, by 
   // An older engine sends no field: as before.
   assert.deepEqual(feed({ openQuestions: undefined }).map((r) => r.seq), all.slice(-60).map((p) => p.seq));
 });
+
+// The engine counts only the newer of two reopen questions for one side quest; the older one approves nothing.
+test("a replaced reopen question no longer waits; another side quest's still does", async () => {
+  const { filterBoardPosts } = await import("../mod/view-state.js");
+  const ask = (seq, quest) => ({ seq, from: "coordinator", kind: "decision", text: `Question for you: open ${quest} again?`, decision: { kind: "ask", reopens: { quest } } });
+  const posts = [ask(1, "s1"), ask(2, "s2"), ask(3, "s1"), ...Array.from({ length: 70 }, (_, i) => ({ seq: 10 + i, from: "build", text: "note" }))];
+  assert.deepEqual(filterBoardPosts(posts).slice(0, 3).map((r) => r.seq), [2, 3, 20]);
+});
