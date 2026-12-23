@@ -157,6 +157,15 @@ test("host: the poster goes to the agent after its next prompt, never shows in t
     assert.equal(prompts(h)[0], "first", "an empty card costs the agent nothing");
     assert.deepEqual(userTexts(h), ["first"], "the bubble shows what you typed");
 
+    // The turn's last command comes after it ended: Pi's stats are asked at turn_end, and again once the run settled.
+    const turnStats = () => {
+      const all = h.piCommands();
+      return all.slice(all.findIndex((x) => x.type === "prompt")).filter((x) => x.type === "get_session_stats").length;
+    };
+    for (let t0 = Date.now(); turnStats() < 2; ) {
+      assert.ok(Date.now() - t0 < 10_000, "the first turn asked for its stats twice");
+      await new Promise((r) => setTimeout(r, 20));
+    }
     const before = h.piCommands().length;
     await c.req("pin_poster", { text: "## Goal\nShip the gate", rev: 0 });
     await c.waitFor((x) => x.state.pins.poster === "## Goal\nShip the gate", 2000);
