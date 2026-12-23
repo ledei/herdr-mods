@@ -512,7 +512,7 @@ const H = 836;
 const BACK = `(() => {
   const n = document.querySelector(".npill.back.on"); if (!n) return null;
   const at = (s) => { const q = n.querySelector(s).getBoundingClientRect(); return { x: q.x, y: q.y, w: q.width, h: q.height, r: q.right, b: q.bottom }; }, r = n.getBoundingClientRect();
-  return { x: r.x, y: r.y, r: r.right, b: r.bottom, w: r.width, h: r.height, rests: !n.getAnimations().length, more: at(".more").w > 0 && getComputedStyle(n.querySelector(".more")).opacity === "1", cross: at(".cl"), block: at(".blk"), go: at(".go"),
+  return { x: r.x, y: r.y, r: r.right, b: r.bottom, w: r.width, h: r.height, rests: !n.getAnimations({ subtree: true }).length, more: at(".more").w > 0 && getComputedStyle(n.querySelector(".more")).opacity === "1", cross: at(".cl"), block: at(".blk"), go: at(".go"),
     text: [".main", ".more"].map((s) => n.querySelector(s).textContent).join(" "), label: n.querySelector(".go").getAttribute("aria-label"), blocks: n.querySelector(".blk").getAttribute("aria-label") };
 })()`;
 
@@ -869,6 +869,22 @@ test("agents move the view in the real shell", { skip: noChrome, timeout: 240000
     } finally { await v.ev(`document.querySelector(".vclose")?.click(); if (document.querySelector(".vpanel:not([hidden])")) document.querySelector('[data-more="versions"]').click()`); }
   });
 
+  await each("all of the small pill is Back, also where the cross comes when it opens; open, that gap is nobody's", async () => {
+    const had = await cam(), press = async (x, y, held = 0) => { await v.mouse("mousePressed", x, y, { button: "left", clickCount: 1 }); await new Promise((q) => setTimeout(q, held)); await v.mouse("mouseReleased", x, y, { button: "left", clickCount: 1 }); };
+    const small = () => shows("it folds", (p) => !p.more && p.w < 90);
+    for (const held of [0, 250]) { // let go before it opens under the pointer, and after
+      await went({ board: "Far.dc.html" }); await tick(3000);
+      const p = await small();
+      assert.ok(p.r - p.go.r > 5, "there is room beside the button");
+      await press(p.r - 4, p.y + p.h / 2, held); await gone(`Back, held ${held} ms`); await still(); near(await cam(), had, "your view");
+      await v.mouse("mouseMoved", 400, 700);
+    }
+    await went({ board: "Far.dc.html" });
+    const there = await cam(), p = await shows("open", (q) => q.more);
+    await press((p.go.r + p.cross.x) / 2, p.y + p.h / 2); await still();
+    assert.ok(await back(), "between Back and the cross a press is neither"); near(await cam(), there, "and nothing moves");
+  });
+
   await each("the cross and Esc only close it; an agent's back does nothing once you have moved; finding the way back clears it", async () => {
     for (const close of [() => v.click(".npill.back .cl"), async () => { await v.ev(`document.querySelector(".npill.back .go").focus({ focusVisible: true })`); await v.key("Escape"); }]) {
       await went({ board: "Far.dc.html" });
@@ -1006,16 +1022,17 @@ test("Back and New together in the real shell", { skip: noChrome, timeout: 24000
   await each("Tab goes from the canvas to Back, then to New, and Shift+Tab back to the canvas; each has its own words for a screen reader", async () => {
     await pair("l");
     assert.deepEqual(await v.ev(`[...document.querySelectorAll("#pills [role=status]")].map((n) => n.textContent)`), [`New board Out${came}`, "ann moved your view"]);
+    // The canvas has the focus when a pill goes with it.
+    await v.ev(`document.querySelector(".npill.back .cl").focus({ focusVisible: true })`);
+    await v.key("Escape"); await gone("Esc closes Back"); assert.ok(await fresh(), "and only Back"); assert.equal(await v.focused(), "view");
+    await went({ zoom: (await cam()).s * 1.05 }); await both("Back again");
     const at = () => v.ev(`(() => { const n = document.activeElement; return (n.closest(".npill")?.classList[1] ?? "") + " " + (n.id || n.classList[0]); })()`), tab = async (back) => { await v.key("Tab", back ? 8 : 0); return at(); };
     await v.ev(`document.getElementById("view").focus()`);
     const there = []; for (let i = 0; i < 5; i++) there.push(await tab());
     assert.deepEqual(there, ["back go", "back cl", "back blk", "new go", "new cl"]);
     const again = []; for (let i = 0; i < 5; i++) again.push(await tab(true));
     assert.deepEqual(again, ["new go", "back blk", "back cl", "back go", " view"]);
-    assert.ok(!(await tab()).includes("go"), "and then Tab goes on, not back into the pills");
-    // The canvas has the focus when a pill goes with it.
-    await v.ev(`document.querySelector(".npill.back .cl").focus({ focusVisible: true })`);
-    await v.key("Escape"); await gone("Esc closes Back"); assert.ok(await fresh(), "and only Back"); assert.equal(await v.focused(), "view");
+    assert.ok(!(await tab()).includes("go"), "and then Tab goes on, not back into the pills"); // last: a busy board takes the focus of this Tab late
   });
 
   await each("neither is in a picture or a recording", async () => {
@@ -1039,6 +1056,7 @@ test("Back and New together in the real shell", { skip: noChrome, timeout: 24000
     console.log(`# random orders in the real shell: SEED=${seed}`);
     const now = async () => ({ page: await page(), ...(await cam()) }), same = (a, z, what) => { assert.equal(a.page, z.page, `${what}. SEED=${seed}: ${log.join(", ")}`); near(a, z, `${what}. SEED=${seed}: ${log.join(", ")}`, 2); };
     const until2 = async (done) => { for (let i = 0; i < 300 && !done(); i++) { await tick(100); await new Promise((q) => setTimeout(q, 10)); } assert.ok(done(), `it never ended. SEED=${seed}: ${log.join(", ")}`); };
+    await pair("l"); await v.ev(`document.querySelector(".npill.back .cl").click()`); await gone("only New, as it may be there too"); await tick(1100);
     let mine = await now(), backs = 0, moved = 0, kept = null, left = false; // kept: where Back goes; left: you moved on since
     const agent = async (w) => { const was = (await back()) && !left ? kept : mine; await until2(() => w.out); if (w.out.moved) { moved++; kept = was; left = false; } };
     const hand = async () => { mine = await now(); left = true; };
@@ -1057,7 +1075,7 @@ test("Back and New together in the real shell", { skip: noChrome, timeout: 24000
         await v.wheel(400, 700, 5, 5); await still(); await until2(() => w.out); if (w.out.moved) kept = was; await hand();
       }
       if (what === "turn page") { const was = await page(); await v.ev(`document.querySelector("#pages").click(); [...document.querySelectorAll("#pages-list [role=option], #pages-list button")].find((n) => n.textContent.includes("${r.pick(["Shop", "Account"])}")).click()`); await still(); if ((await page()) !== was) await hand(); }
-      if (what === "back" && (await back())) { backs++; await v.click(".npill.back .go"); await gone("back"); await still(); mine = await now(); same(mine, kept, "Back goes to the view you had"); }
+      if (what === "back" && (await back())) { backs++; await shows("Back stands still, so the press is on it"); await v.click(".npill.back .go"); await gone("back"); await still(); mine = await now(); same(mine, kept, "Back goes to the view you had"); }
       await still();
       if (!(await back())) same(await now(), mine, "no Back, so this is your view");
     }

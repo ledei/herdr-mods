@@ -89,7 +89,12 @@ export function createPills({ view, boards, camera, page, pageName, playing, who
   const dismiss = () => { fresh.clear(); draw(); };
   pill.querySelector('.cl').onclick = dismiss;
   undo.onclick = goBack;
-  was.querySelector('.cl').onclick = closeBack;
+  const cross = was.querySelector('.cl');
+  cross.onclick = closeBack;
+  // Small, all of the pill is Back, also the room before the cross that has not come yet; it may open during the press.
+  let small = false;
+  was.onpointerdown = (e) => { small = e.target === was && !cross.offsetWidth; };
+  was.onclick = (e) => { if (small && e.target === was) goBack(); };
   stop.onclick = () => block().then(closeBack, () => {}); // not blocked: the pill stays, to press again
   arrow.addEventListener('animationend', () => arrow.classList.remove('a', 'b')); // a pill that waited and shows again does not nudge again
 
