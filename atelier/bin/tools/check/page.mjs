@@ -378,11 +378,19 @@ export function install() {
       pending = wait;
       if (out.length || unmeasured.length) { await frames(); return { texts: out, unmeasured, at: { x: scrollX, y: scrollY } }; }
       if (!pending.length) return { texts: [], unmeasured: [] };
-      pending[0].tried = true;
-      reveal(pending[0].e);
+      // Waiting for the screen costs, so the texts no scroll helps are dropped here, without it.
+      while (pending.length) {
+        const t = pending[0], was = t.e.getBoundingClientRect();
+        t.tried = true;
+        reveal(t.e);
+        const now = t.e.getBoundingClientRect();
+        // In sight: measured unless still under something. Out of sight but moved: looked at again once drawn.
+        if (inSight(t).length ? !covered(t.e) : now.top !== was.top || now.left !== was.left) break;
+        pending.shift();
+      }
       await frames();
       // Nothing to scroll brings enough of it in: it is put away, and not on the board.
-      if (!inSight(pending[0]).length) pending.shift();
+      if (pending.length && !inSight(pending[0]).length) pending.shift();
     }
   }
 

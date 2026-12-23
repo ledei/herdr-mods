@@ -212,3 +212,11 @@ export const BAR = {
 export const BEFORE_THE_EDGE = {
   Both: page('<div style="width:600px;height:20px;background:#9cf"></div><p style="margin:0 0 0 -30px;white-space:nowrap">Starts before the edge</p>', { css: loose }),
 };
+
+const many = (n, css) => Array.from({ length: n }, (_, i) => `<span style="${css}">w${i}</span>`).join("");
+const small = "display:block;width:36px;height:18px;font-size:12px;line-height:18px";
+/** Lots of text that can't be measured, cut off for good or behind a layer: it may not cost the board its check. */
+export const DENSE = {
+  Cut: page(`<p style="color:#999">Pale words</p><div style="height:700px;overflow:hidden"><div style="height:900px"></div>${many(1200, small)}</div>`),
+  Behind: page(`${many(1200, small)}<div style="position:absolute;inset:0;background:rgba(0,0,0,.4)"></div>`, { css: grows }),
+};

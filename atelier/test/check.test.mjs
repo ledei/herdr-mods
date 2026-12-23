@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { decodePng, encodePng } from "../server/record.mjs";
 import {
-  BAR, BEFORE_THE_EDGE, BELOW_FOLD, CLEAN, CLEAN_SIZES, EXPECTED, FRAMED, LIMITS, LIMIT_SIZES, OTHER_ORIGIN, PAGE_SIDEWAYS, PICTURES, PLANTED, PRESSES, PSEUDO, SEE_THROUGH, SLIVER, SVG_PICTURE, page, writeCanvas,
+  BAR, BEFORE_THE_EDGE, BELOW_FOLD, CLEAN, CLEAN_SIZES, DENSE, EXPECTED, FRAMED, LIMITS, LIMIT_SIZES, OTHER_ORIGIN, PAGE_SIDEWAYS, PICTURES, PLANTED, PRESSES, PSEUDO, SEE_THROUGH, SLIVER, SVG_PICTURE, page, writeCanvas,
 } from "./check/canvases.mjs";
 
 const CHROME = process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
@@ -435,4 +435,10 @@ test("what starts left of a page that scrolls sideways is reported too", { skip,
   const c = await checked(t, BEFORE_THE_EDGE);
   assert.deepEqual(c.kinds("Both"), ["sideways", "sideways"], c.r.stdout);
   assert.ok(c.of("Both").some((x) => /Starts before the edge.*30 px past the side/.test(x.line)), c.r.stdout);
+});
+
+test("a great deal of text that can't be measured doesn't cost the board its check", { skip, timeout: 420000 }, async (t) => {
+  const c = await checked(t, DENSE);
+  assert.deepEqual(c.report.notChecked, [], c.r.stdout);
+  assert.match(c.line("Cut", "contrast"), /Pale words/);
 });
