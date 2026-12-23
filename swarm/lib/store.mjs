@@ -777,8 +777,20 @@ export function postNeedsAction(p) {
 /** Whether a terminal of `hc ls` still runs. hc says it in `state`; its `reason` (exited, killed, holder_lost, spawn_failed, stopped_by_restart) only says how it ended. */
 export const isLiveTerm = (t) => Boolean(t) && (t.state === undefined || t.state === 'live');
 
-/** Why nobody goes on by itself, or null. `stopped` are those whose terminal is gone before they had finished. An empty `liveMap` means that hc did not answer: then nobody counts as gone. */
-export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordinatorLastReadSeq = 0 }) {
+/**
+ * The terminals of the agents that the person holds in the Browser, the Simulator or Atelier, and that were told to end their
+ * turn and wait for Continue (`refused` in panel/lib/owners.js, which is not installed beside this file). A missing or
+ * damaged file holds nobody.
+ */
+export function heldAgents(appHome) {
+  try {
+    const { paused } = readJson(path.join(appHome, 'data', 'panel', 'owners.json'), {});
+    return new Set(Object.values(paused ?? {}).flatMap((p) => p.held).filter((h) => h.refused).map((h) => h.by));
+  } catch { return new Set(); }
+}
+
+/** Why nobody goes on by itself, or null. `stopped` are those whose terminal is gone before they had finished. An empty `liveMap` means that hc did not answer: then nobody counts as gone. `held`: from heldAgents, they wait for the person. */
+export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordinatorLastReadSeq = 0, held = new Set() }) {
   const activeEntries = Object.entries(members).filter(([, m]) => m && m.status !== 'killed');
   if (!activeEntries.length) return null;
 
@@ -801,7 +813,7 @@ export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordina
 
   const unreadMentions = {};
   for (const [name, m] of activeEntries) {
-    if (gone.has(name)) continue;
+    if (gone.has(name) || held.has(m.terminal)) continue;
     const lastRead = Number(m.lastReadSeq || 0);
     const seqs = [];
     for (const p of posts) {

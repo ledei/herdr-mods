@@ -6,7 +6,8 @@ import path from 'node:path';
 import { recordOf } from '../lib/closing.mjs';
 import * as sq from '../lib/side-quests.mjs';
 import { appendPost, updateMembers, updateRun, writeLists } from '../lib/store.mjs';
-import { running, setup, standIns, timed } from './fake/side-run.mjs';
+import { emptyOwners, pause, refused, resume, used } from '../mod/owners.js';
+import { MIN, running, setup, standIns, timed } from './fake/side-run.mjs';
 
 const said = (s, name, words) => s.sent(name).split(words).length - 1;
 
@@ -314,6 +315,111 @@ test('a quest without side quests: the coordinator hears once that an agent rest
   assert.deepEqual(['build', 'build-2', 'build-3', 'build-4'].map(words), [1, 0, 0, 0]);
   assert.equal(s.posts().filter((p) => /waits for an answer/.test(p.text)).length, 0, 'what an ordinary quest hears about questions stays as it was');
   assert.ok(s.sent('coordinator').includes('@build rests without'), 'it wakes the coordinator');
+});
+
+// ---- An agent that the person holds in the Browser, the Simulator or Atelier ----
+
+const ownersFile = (s) => path.join(s.appHome, 'data', 'panel', 'owners.json');
+const saveOwners = (s, text) => { fs.mkdirSync(path.dirname(ownersFile(s)), { recursive: true }); fs.writeFileSync(ownersFile(s), text); };
+const DEVICE = 'simulator:ABC';
+/** The person steps in on the device this agent used, by the panel's own rules; it tried to act there, so it was told to end its turn and wait. */
+const hold = (s, name, { why = 'person', told = true } = {}) => {
+  const who = { key: DEVICE, by: s.members()[name].terminal };
+  let { owners } = pause(used(emptyOwners(), who, s.now()).owners, { key: DEVICE, why, at: s.now() }, { now: s.now() });
+  if (told) ({ owners } = refused(owners, { ...who, at: s.now() }));
+  saveOwners(s, JSON.stringify(owners));
+  return () => saveOwners(s, JSON.stringify(resume(owners, { [DEVICE]: owners.paused[DEVICE].at }, s.now()).owners)); // Continue
+};
+
+test('an agent that the person holds is not silent: nobody hears of it, and after Continue its silence counts from there, with all its alerts', async () => {
+  for (const [what, before, how] of [['held at once', 0, {}], ['held as stuck', 0, { why: 'stuck' }], ['held after all its alerts', 3, {}]]) {
+    const s = await withBuilder();
+    if (before) await night(s, { hours: before });
+    let from = s.posts().at(-1).seq;
+    const goOn = hold(s, 'build-1', how);
+    await night(s, { hours: 3 });
+    assert.deepEqual(quietSaid(s, from), [0, 0], what);
+    s.later(2); // the last look was before Continue: that time does not count
+    goOn();
+    from = s.posts().at(-1).seq;
+    await s.tick();
+    s.later(2);
+    await s.tick();
+    assert.deepEqual(quietSaid(s, from), [0, 0], `${what}: not at once after Continue`);
+    s.later(2);
+    await s.tick();
+    assert.deepEqual(quietSaid(s, from), [1, 0], `${what}: then as any other`);
+    await night(s);
+    assert.deepEqual(quietSaid(s, from), [2, 1], what);
+  }
+});
+
+test('held or not: one that was never told to wait is silent as ever, and a question that waits for an answer is told', async () => {
+  const s = await withBuilder();
+  hold(s, 'build-1', { told: false });
+  await night(s);
+  assert.deepEqual(quietSaid(s, 0), [2, 1], 'it used the device, but nothing stopped it');
+  const asks = await withBuilder();
+  await asks.post('build-1', 'Shall I keep the old names?', { kind: 'message', to: [] });
+  hold(asks, 'build-1');
+  await night(asks);
+  assert.equal(asks.posts().filter((p) => /@build-1 waits for an answer/.test(p.text)).length, 1);
+});
+
+test('a missing or damaged owners.json holds nobody and stops nothing', async () => {
+  await Promise.all([null, '', '{"paused": {"simu', 'null', '7', '[]', '{}', '{"paused":7}', '{"paused":{"x":null}}', '{"paused":{"x":{"held":7}}}', '{"paused":{"x":{"held":[null]}}}'].map(async (text) => {
+    const s = await withBuilder();
+    if (text !== null) saveOwners(s, text);
+    await night(s);
+    assert.deepEqual(quietSaid(s, 0), [2, 1], String(text));
+  }));
+});
+
+test('a quest without side quests: an agent that the person holds is not silent, nor idle with something unread, until Continue', async () => {
+  let at = Date.now();
+  const s = await setup({}, { now: () => at }).approve();
+  s.now = () => at;
+  await s.add('build', { workspace: 'split', step: '1' });
+  const hours = async (n) => { for (let i = 0; i < n * 6; i++) { at += 10 * MIN; s.srv.touchWatchdog(s.id); await s.srv.runWatchdogTick(); } };
+  const alerts = (from) => s.posts().filter((p) => p.seq > from && p.from === 'watchdog').map((p) => (/rests without/.test(p.text) ? 'silent' : /unread mentions for @build/.test(p.text) ? 'unread' : p.text));
+  const goOn = hold(s, 'build');
+  const { seq } = await s.post('coordinator', 'Is the first half ready?', { kind: 'message', to: ['build'] });
+  await hours(3);
+  assert.deepEqual(alerts(seq), []);
+  assert.equal((await s.call('swarm_read')).stall, null, 'and who reads the board is not told either');
+  goOn();
+  await hours(8);
+  assert.deepEqual(alerts(seq).sort(), ['silent', 'unread']);
+});
+
+test('what is unread by an agent that is held is told after Continue, also when an alert about something else came in between', async () => {
+  let at = Date.now();
+  const s = await setup({}, { now: () => at }).approve();
+  s.now = () => at;
+  for (const name of ['read', 'read-2']) { await s.add(name, { workspace: 'reviewer' }); await s.post(name, 'read all of it'); } // done, so no silence is told either
+  await s.call('swarm_read', { reader: 'coordinator' });
+  const tick = () => { at += 10 * MIN; s.srv.touchWatchdog(s.id); return s.srv.runWatchdogTick(); };
+  const goOn = hold(s, 'read');
+  for (const name of ['read', 'read-2']) await s.post('coordinator', `Is it ready, ${name}?`, { kind: 'message', to: [name] });
+  await tick();
+  const stalls = () => s.posts().filter((p) => p.kind === 'stall').map((p) => p.text);
+  assert.deepEqual([stalls().length, /@read-2 \(/.test(stalls()[0]), /@read \(/.test(stalls()[0])], [1, true, false], stalls()[0]);
+  goOn();
+  await tick();
+  await tick();
+  assert.deepEqual([stalls().length, /@read \(/.test(stalls()[1])], [2, true], stalls()[1]);
+});
+
+test('a side coordinator that the person holds is not told its next step, and its orchestrator hears nothing; after Continue it is told', async () => {
+  const s = await timed();
+  const from = s.posts().at(-1).seq;
+  const goOn = hold(s, 'housec');
+  const steps = () => ['housec', 'coordinator'].map((name) => s.posts().filter((p) => p.seq > from && p.from === 'watchdog' && p.to[0] === name && /next step/.test(p.text)).length);
+  await night(s, { hours: 3 });
+  assert.deepEqual(steps(), [0, 0]);
+  goOn();
+  await night(s);
+  assert.deepEqual(steps(), [2, 1]);
 });
 
 // ---- The watch ----

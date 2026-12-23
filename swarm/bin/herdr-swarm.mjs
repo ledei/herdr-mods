@@ -24,6 +24,7 @@ import {
   defaultAppHome,
   diagnoseStall,
   generateSwarmId,
+  heldAgents,
   listSwarms,
   lookAt,
   oneModel,
@@ -190,7 +191,7 @@ export function createServer({
     return entry;
   };
   const switching = new Set(); // 'swarm/member' keys with a switch in flight
-  const watchedSwarms = new Map(); // swarmId -> { lastAlertSeq: number, rateLimitAlerted: Map<string, string> }
+  const watchedSwarms = new Map(); // swarmId -> { rateLimitAlerted: Map<string, string> }
   let watchdogTimer = null;
 
   const chatStateDir = () => path.join(appHome, 'data', 'herdr-chat');
@@ -653,7 +654,7 @@ export function createServer({
 
   function touchWatchdog(swarmId) {
     if (!watchedSwarms.has(swarmId)) {
-      watchedSwarms.set(swarmId, { lastAlertSeq: 0, rateLimitAlerted: readAlerted(swarmId) });
+      watchedSwarms.set(swarmId, { rateLimitAlerted: readAlerted(swarmId) });
     }
     if (watchdogTimer || watchdogMs <= 0) return;
     watchdogTimer = setInterval(() => {
@@ -766,7 +767,6 @@ export function createServer({
           channel: 'system',
           kind: 'rate-limit',
         });
-        meta.lastAlertSeq = Math.max(meta.lastAlertSeq || 0, entry.seq);
         meta.rateLimitAlerted?.set(wName, rlKey);
         saveAlerted(swarmId, meta);
         let delivered = false;
@@ -794,12 +794,12 @@ export function createServer({
       const freshMembers = readMembers(appHome, swarmId);
       if (!freshMembers) continue;
       const posts = readPosts(appHome, swarmId);
-      const latestSeq = posts.length ? Number(posts[posts.length - 1].seq) || 0 : 0;
       const diag = diagnoseStall({
         members: freshMembers.members,
         liveMap,
         posts,
         coordinatorLastReadSeq: freshMembers.coordinator?.lastReadSeq ?? 0,
+        held: heldAgents(appHome),
       });
       if (!diag) continue;
       const coordRes = boss === 'coordinator' ? await resolveCoordinatorTerminal(swarmId, { membersData: freshMembers, terminals }) : freshMembers.members[boss];
@@ -814,13 +814,12 @@ export function createServer({
       const entry = withSwarmLock(appHome, swarmId, () => {
         const before = readRun(appHome, swarmId).told.stall;
         const fresh = before?.by !== coordTerm || items.some((i) => !before.items.includes(i));
-        if (!items.length || (fresh ? meta.lastAlertSeq >= latestSeq : before.arrived || before.n >= MOST_TOLD || now() - before.at < TELL_AGAIN_MS)) return null;
+        if (!items.length || (!fresh && (before.arrived || before.n >= MOST_TOLD || now() - before.at < TELL_AGAIN_MS))) return null;
         updateRun(appHome, swarmId, (r) => { r.told.stall = { by: coordTerm, items, at: now(), n: fresh ? 1 : before.n + 1, arrived: false }; });
         const again = plan?.sideQuests ? 'Ask for the next step (swarm_side_quest with do="next"): it says whom to start again, under the same name.' : 'To go on: commit and merge what is left in its worktree, stop it with swarm_kill, then start it again with swarm_add.';
         return appendPost(appHome, swarmId, { ts: now(), from: 'watchdog', to: [boss], text: `@${boss} [stall] ${diag.reason}${diag.stopped.length ? `. ${again}` : ''}`, channel: 'system', kind: 'stall' });
       });
       if (!entry) continue;
-      meta.lastAlertSeq = entry.seq;
       questLog.log('status', { swarmId, why: 'stall', reason: diag.reason });
       let delivered = false;
       if (coordTerm) {
@@ -2757,6 +2756,7 @@ export function createServer({
         liveMap,
         posts: allPosts,
         coordinatorLastReadSeq: membersData.coordinator?.lastReadSeq ?? 0,
+        held: heldAgents(appHome),
       });
     }
 
@@ -3872,6 +3872,7 @@ export function createServer({
       const { coordinator, members } = readMembers(appHome, id);
       const run = readRun(appHome, id);
       const all = readPosts(appHome, id);
+      const held = heldAgents(appHome);
       const quiet = {};
       const posts = [];
       for (const a of agentsNow(id, terminals)) {
@@ -3890,10 +3891,11 @@ export function createServer({
         const to = toIt?.seq ?? null;
         const saved = run.told[`quiet/${a.name}`];
         const fresh = { key, to, since: null, work: null, at: null, n: 0, up: false };
-        const before = saved?.key !== key || (saved.work && now() - saved.work >= WORKED_MS) ? fresh
+        const waits = !asks && held.has(m.terminal); // for the person's Continue: its silence begins after that
+        const before = waits || saved?.key !== key || (saved.work && now() - saved.work >= WORKED_MS) ? fresh
           : saved.to !== to ? { ...saved, to, n: 0, up: false, arrived: false } // the times stay: "go on" to one that never moves brings an alert each half hour at most, and hides none
           : saved;
-        const rests = !['working', 'starting', 'blocked'].includes(t.status) && !sq.pausedBy(run.pause, a.quest);
+        const rests = !waits && !['working', 'starting', 'blocked'].includes(t.status) && !sq.pausedBy(run.pause, a.quest);
         const now2 = quiet[`quiet/${a.name}`] = { ...before, since: rests ? before.since ?? now() : null, work: t.status === 'working' ? before.work ?? now() : null };
         if (!rests || now() - Math.max(now2.since, toIt?.ts ?? 0) < QUIET_MS || (asks && (before.arrived || run.told[`heard/${a.name}`]?.seq === last.seq))) continue;
         const who = whoHears(before, { lead, top });
@@ -3940,10 +3942,11 @@ export function createServer({
       const { coordinator, members } = readMembers(appHome, id);
       const live = liveMapFrom(terminals);
       const awake = (m) => m && m.status !== 'killed' && isLiveTerm(live[m.terminal]);
+      const held = heldAgents(appHome);
       const leads = [['coordinator', null, coordinator], ...readLists(appHome, id).quests.filter((q) => q.coordinator).map((q) => [q.coordinator, q.id, members[q.coordinator]])];
       // One that git or a message fails for does not keep the others, or the look for silent agents, from their turn.
       for (const [name, who, rec] of leads) try {
-        if (!awake(rec) || (!told.includes(name) && ['working', 'starting'].includes(live[rec.terminal]?.status))) continue;
+        if (!awake(rec) || (!told.includes(name) && (held.has(rec.terminal) || ['working', 'starting'].includes(live[rec.terminal]?.status)))) continue;
         const step = await nextFor(id, who, { terminals, free });
         const others = who !== null && step.quest && step.quest !== who && awake(coordinator); // the orchestrator does that one
         const wakes = !others && !['wait', 'rest', 'nothing', 'stopped'].includes(step.do);
