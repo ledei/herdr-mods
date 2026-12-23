@@ -125,6 +125,8 @@ test('setup: only the coordinator changes what the engine runs and where, at eve
   await s.make(s.members().read.terminal).callTool('swarm_plan', { swarm_id: s.id, title: 'Q', cwd: s.cwd, setup: '', auto_failover: false }); // nothing changes, so as before
   assert.equal(await s.failures(), '');
   await refused(s, 'read');
+  s.edit((p) => { delete p.cwd; delete p.autoFailover; });
+  await s.make(s.members().read.terminal).callTool('swarm_plan', { swarm_id: s.id, title: 'Q' }); // an older plan without them: who names neither changes neither
   assert.equal(s.plan().council.state, 'awaiting_approval');
   await s.srv.approve(s.id);
   await refused(s, 'read');
@@ -145,6 +147,7 @@ test('setup: a change after the proposal sends the plan back to drafting, the sa
     assert.equal(s.plan().council.state, 'awaiting_approval', 'the same values');
     await s.replan({ [arg]: value });
     assert.deepEqual([s.plan().stage, s.plan().council.state], ['summons', 'drafting'], arg);
+    assert.deepEqual(s.posts().filter((p) => p.kind === 'decision'), [], `${arg}: nobody approved anything yet`);
     await assert.rejects(s.srv.approve(s.id), /not awaiting approval/, arg);
   }
 });
@@ -269,7 +272,7 @@ test('designs: one that is added after the approval is posted, told to the build
 });
 
 test('designs: one that changes while the plan waits for the person sends it back, and proposing again takes it', async () => {
-  for (const change of [(s) => s.design('Home', 'swapped'), (s) => s.remove('home'), (s) => s.design('Later', 'one more'), (s) => fs.writeFileSync(path.join(s.appHome, 'data/herdr-swarm', s.id, 'designs/home.png'), png('by hand'))]) {
+  for (const change of [(s) => s.design('Home', 'swapped'), (s) => s.remove('home'), (s) => s.design('Later', 'one more'), (s) => { s.remove('home'); s.design('Later', 'what the person saw'); }, (s) => fs.writeFileSync(path.join(s.appHome, 'data/herdr-swarm', s.id, 'designs/home.png'), png('by hand'))]) {
     const s = await designed();
     assert.equal(await s.failures(), '');
     change(s);

@@ -405,6 +405,7 @@ test('report: a proof in a post that is not VERIFIED never counts as passed, onl
     assert.match(report([post(result, [proof({ check: 'app', exit: 1 })])]).needs.join('\n'), /Failed: the real app/, 'a failing run in it is still told');
     const whole = { ...post(result, [proof({ check: 'app' }), proof()]), verdict: { result, step: 'whole' } };
     assert.deepEqual(report([whole]).proven, [], 'the final run');
+    assert.deepEqual(report([{ ...post(undefined, [proof({ check: 'app' })]), verdict: { result, step: '1' } }]).proven, [], 'an older post: only its saved test result says so');
     const say = (a, r = result) => ({ ...post(r, []), evidence: { step: 'whole', result: r, proofs: [], answers: [answer(1, a)] } });
     const judged = (...posts) => report(posts, { points: [{ n: 1, text: 'It works.' }] });
     assert.deepEqual(judged(say({})).proven, []);
