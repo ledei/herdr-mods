@@ -69,11 +69,17 @@ The scripts are in `logs/proof/` of this quest's folder, their output in `logs/p
 
 These numbers are how long the Hall's script takes to draw. The pictures per second on the screen were not measured.
 
+**The Mac was not fully quiet.** Tests of another checker (@check-side-quests, at most two files at once) ran from 03:02:30, inside the measurement from 03:02:13 to 03:04:07. The load beside the numbers was 4.0 to 5.9. It was not measured again, by decision of @coordinator: other work makes drawing slower, and the slowest draw was 15 ms against a limit of 100 ms. The limits hold. The comparison with the old version is less exact.
+
 **The stress test failed the first time** (seed 447402306): "agent read-2 started and not saved once". The agent was started and saved once. What was there twice was its brief, because Pause had refused the first start after the brief was posted (`b-pausebrief.mjs` shows it alone). @coordinator decided to keep the commit and list it as a limit. The test's rule was then changed: it allows exactly one extra brief for each start that Pause refused, and nothing else. In the second run that happened twice, with two extra briefs.
 
 **The 10 skipped tests:** 7 need a real agent, 1 needs `hc` and `herdr-app` beside it, 1 needs ImageMagick, 1 needs a live quest folder.
 
-**Level: Strict**, because approvals are saved in a new way. Two Claude models challenged the engine on `5e941ec` with `c76928d` and found nothing new that blocks. After that, one more engine change came in (`6c32dbd`, 15 lines), checked by @check-side-quests. Automatic security reviews looked at single commits while the work went on, and what they found was fixed. Nobody reviewed the whole change for security in one go. Neither the lock nor the approval has a formal model; Warden can still ask for one before a pull request.
+**Level: Strict**, because approvals are saved in a new way. Two Claude models challenged the engine on `5e941ec` with `c76928d` and found nothing new that blocks. After that, one more engine change came in (`6c32dbd`, 15 lines), checked by @check-side-quests. Automatic security reviews looked at single commits while the work went on, and what they found was fixed. At the end @security reviewed the whole change on `a81ff6c`, in two passes, and gave **VERIFIED under the accepted limit** (an agent with a shell can cheat): nothing has to be fixed before you install this. **One finding stays open:** a plan can hold text that you may not see. It is the first of the smaller limits below.
+
+**What @security did not read:** `verdicts.mjs` and `side-quests.mjs` beyond the parts it named, `evidence.mjs` outside lines 360 to 480, the chat's `pins.ts` beyond the top and `pictures.ts`, and the code that draws the Hall beyond searches. It ran no two processes against each other; the stress test above does that.
+
+Neither the lock nor the approval has a formal model; Warden can still ask for one before a pull request.
 
 ## The ten points you asked for
 
@@ -92,23 +98,35 @@ These numbers are how long the Hall's script takes to draw. The pictures per sec
 | 9 | Orchestrator's room and side quests like the boards; one Council, one Hearth | **Yes** | Pictures beside `orchestratorroom.png` and `sidequests.png` at 650, 900 and 1700; tests |
 | 10 | Pause and resume lose nothing; a quest stops at its quota limit | **Yes, with stand-ins** | Stress test, tests, picture of a paused quest |
 
-## The joined version: `a81ff6c`
+## The joined version: `12af501`
 
-This is a verdict of its own. It says nothing about `36ef216`, and the verdict above says nothing about this one. The joined version is `36ef216` plus "agents that work alongside you" (`ae4d486`), plus two small commits on the reminders to silent agents (`6cbcad1`, `a81ff6c`).
+This is a verdict of its own. It says nothing about `36ef216`, and the verdict above says nothing about this one. The joined version is `36ef216` plus "agents that work alongside you" (`ae4d486`), plus two small commits on the reminders to silent agents (`6cbcad1`, `a81ff6c`) and one that refuses some hidden text in a plan (`12af501`).
 
-**OPEN: no verdict yet.** Two parts have not run; the others pass.
+**VERIFIED for `12af501`, for the five checks below.** This table, and nothing else, is what I ran on it. On 23 December at 03:26 every installed file that was compared was also a version that `12af501` has in its history.
 
 | What | Command | Result |
 |---|---|---|
-| What differs from `36ef216` | `j-diff.mjs` | Pass: git makes the same merge by itself; every changed file comes from the other quest or those two commits; no file that draws the Hall differs |
-| 16 important rules broken on purpose | `c-break.mjs` | Open |
-| The practice wall | `f-wall.mjs` | Open |
+| What differs from `36ef216` | `j-diff.mjs` | Pass: git makes the same merge by itself; every changed file comes from the other quest or those three commits; no file that draws the Hall differs |
+| 17 important rules broken on purpose, one at a time | `c-break.mjs` | Pass: tests noticed 17 of 17. The 17th is new here: a plan with `<!`, `<?`, `<script` or `<style` is not proposed |
+| The practice wall, without starting an agent | `f-wall.mjs` | Pass: claude starts and is signed in, only the test engine is connected, no live quest was added or lost |
 | The way back for quests, from `5bd5e2a` and `f3a1733` | `d-wayback.mjs` | Pass, 72 checks each |
 | The way back for all six mods | `j-mods.mjs` | Pass: all six back to `5bd5e2a` and forward again; a saved pause is kept, but the older version does not follow it |
 
 **If you put the older version back, put back all six together:** swarm, quest-pill, panel, atelier, ios-sim and browser. Every installer except the one for swarm also installs the panel of its own version. One older mod is therefore enough to leave the new Atelier asking for a pause check that the older panel does not have.
 
-Not checked here: the joined version in a Herdr window, the Swift and Rust helpers (the script uses empty stand-ins), and real agents. @coordinator runs the full suite on it.
+**Checked by others:** @check-side-quests gave VERIFIED for the two commits on reminders (`side-quests-watch` 39 of 39, `swarm.test` 31 of 31). Its verdict on `12af501` had not come when this was written. @side-quests, who built that commit, ran its tests file by file and they passed.
+
+**Limits of the reminders, when you pause an agent in the Browser, the Simulator or Atelier.** 1 to 5 were run, 6 was only read in the code.
+1. An agent paused as stuck that has used up its three alerts, and goes silent again soon after Continue, gives no new alert. It was so before the two commits.
+2. A side coordinator that was already told its next step twice, and is then paused, hears nothing more after Continue. This too was so before.
+3. Pause and Continue within the same three minutes can pass unseen. Alerts that were used up then stay used up.
+4. Your own pause never ends by itself. The agent stays held, and nobody is told, until you press Continue.
+5. If a tab was paused as stuck first and you pause it too, it still counts as stuck, so the coordinator is told.
+6. The alert about a stuck agent says "stop it and start another". The tab stays paused, so the new agent is refused there until you press Continue.
+
+After Continue, one alert can name an agent again that was already named, once for each pause.
+
+**NOT CHECKED on the joined version:** the full suite (@coordinator runs it; no result had come when this was written), a Herdr window, the stress test, the Swift and Rust helpers (the script uses empty stand-ins), and real agents. What stands under "NOT CHECKED" at the top holds here too.
 
 ## Smaller limits
 
@@ -129,9 +147,13 @@ Not checked here: the joined version in a Herdr window, the Swift and Rust helpe
 - A command that an agent starts detached counts as the person.
 - With a damaged `members.json`, every chat is refused; the Quest panel still works. An agent without a registry entry still gets through.
 - In a quest without side quests, a Codex agent without a terminal id can stop another quest's agents.
-- Whoever writes the plan can hide a setup command in its markup.
+- **A plan can hold text that you may not see when you approve it: both `36ef216` and the joined version.** The engine reads the plan's text; the panel draws it and may leave parts out. A step, a setup command or a line of "Done when" can stand in such a part. In the joined version, a plan with `<!`, `<?`, `<script` or `<style` is refused. A plan that already waits for your approval when you install it is not checked again; it has to be proposed again. Probably still possible in both: other tags, a tag's attributes, link and footnote definitions, a link's address, and text after the language of a code block. The hidden comment was run: before `12af501` such a plan was accepted and approved. The other ways were only read in the code, and none was seen in a window. @coordinator suggests a view of the plan as raw text, for you to decide.
+- **Approve in the quest pill does not show the plan.** It approves the newest version that was proposed, also when you read an older one before.
+- Some kinds of keys are not removed from test output that is kept when a quest closes, for example `AccountKey=` and AWS keys that begin with `ASIA`. The text of board posts is not cleaned at all.
 - Look-alike letters in message tags are not caught.
 - `"cwd": 5` written by hand into one quest blocks Approve in the others.
+
+**Installing** removes `~/.agents/skills/team` without asking, also a skill of your own with that name. It did so before this quest.
 
 **Small jobs:** two calls at the same moment can give one two researchers.
 
