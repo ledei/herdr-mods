@@ -5,12 +5,12 @@ import { emptyOwners, take, release, takeBack, setAllow, check, askFileName, fre
 
 const fe = { by: "t21", name: "fe-dev", provider: "claude", role: "worker", quest: "gate" };
 const rev = { by: "t22", name: "reviewer-1", provider: "agy", role: "reviewer", quest: "gate" };
-const mine = { tabId: "browser:1", kind: "browser", label: "Wellr: Admin" };
+const mine = { tabId: "browser:1", kind: "browser", label: "Example: Admin" };
 
 test("take: allowed by default for a quest, the tab shows who drives it and an event is returned", () => {
   const r = take(emptyOwners(), { ...fe, ...mine }, 1000);
   assert.equal(r.refused, undefined);
-  assert.deepEqual(r.owners.tabs["browser:1"], { kind: "browser", label: "Wellr: Admin", owner: "user", driver: "t21", mode: "driving-yours", quest: "gate", agent: { name: "fe-dev", provider: "claude", role: "worker" }, since: 1000 });
+  assert.deepEqual(r.owners.tabs["browser:1"], { kind: "browser", label: "Example: Admin", owner: "user", driver: "t21", mode: "driving-yours", quest: "gate", agent: { name: "fe-dev", provider: "claude", role: "worker" }, since: 1000 });
   assert.deepEqual(r.events.map((e) => e.type), ["take"]);
   assert.equal(r.events[0].tab, "browser:1");
 });
@@ -153,7 +153,7 @@ test("applyOp: the kind comes from the tab, a request that lies about it changes
 import { openPlan } from "../lib/owners.js";
 
 test("an agent's open --url or --canvas on the person's tab is a take: banner when allowed, its own tab when not", () => {
-  const ctx = { tabOf: () => "browser:1", labelOf: () => "Wellr: Admin", now: 7 };
+  const ctx = { tabOf: () => "browser:1", labelOf: () => "Example: Admin", now: 7 };
   const req = { op: "open", id: "browser", url: "http://localhost:3002/x", fromFile: true, ...fe };
   const ok = openPlan(emptyOwners(), req, ctx);
   assert.equal(ok.req.op, "open");

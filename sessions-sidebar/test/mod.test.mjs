@@ -38,7 +38,7 @@ describe("formatting helpers", () => {
   it("hides folder label when cwd matches defaultFolder and returns basename otherwise", () => {
     assert.equal(shortFolderLabel("/Users/me/Documents", "/Users/me/Documents"), "");
     assert.equal(shortFolderLabel("/Users/me/Documents/", "/Users/me/Documents"), "");
-    assert.equal(shortFolderLabel("/Users/me/Documents/wellr", "/Users/me/Documents"), "wellr");
+    assert.equal(shortFolderLabel("/Users/me/Documents/acme", "/Users/me/Documents"), "acme");
     assert.equal(shortFolderLabel("", "/Users/me/Documents"), "");
   });
 
@@ -214,7 +214,7 @@ describe("buildSidebarSections", () => {
     defaultFilter: "active",
     pins: ["agy:pin-folder-1", "codex:pin-loose-1"],
     folders: [
-      { id: "fld_1", name: "onboardning", collapsed: false, sessionIds: ["agy:pin-folder-1"] },
+      { id: "fld_1", name: "seedlings", collapsed: false, sessionIds: ["agy:pin-folder-1"] },
     ],
     titles: {},
     hidden: [],
@@ -225,8 +225,8 @@ describe("buildSidebarSections", () => {
       key: "agy:live-blocked",
       provider: "agy",
       title: "Read Handover Notes",
-      folderName: "wellr",
-      cwd: "/Users/me/Documents/wellr",
+      folderName: "acme",
+      cwd: "/Users/me/Documents/acme",
       status: "blocked",
       effectiveStatus: "blocked",
       isLive: true,
@@ -263,7 +263,7 @@ describe("buildSidebarSections", () => {
     {
       key: "agy:pin-folder-1",
       provider: "agy",
-      title: "Wellr Halsoprofil design",
+      title: "Acme garden design",
       folderName: "",
       cwd: "/Users/me/Documents",
       cwdExists: true,
@@ -300,8 +300,8 @@ describe("buildSidebarSections", () => {
       key: "agy:closed-yesterday",
       provider: "agy",
       title: "/nova-design splash",
-      folderName: "wellr",
-      cwd: "/Users/me/Documents/wellr",
+      folderName: "acme",
+      cwd: "/Users/me/Documents/acme",
       cwdExists: true,
       modifiedAt: yesterdayTs,
       branchCount: 5,
@@ -336,7 +336,7 @@ describe("buildSidebarSections", () => {
     assert.deepEqual(view.needsYou.map((s) => s.key), ["agy:live-blocked"]);
     assert.deepEqual(view.working.map((s) => s.key), ["claude:live-working"]);
     assert.equal(view.pinnedFolders.length, 1);
-    assert.equal(view.pinnedFolders[0].folder.name, "onboardning");
+    assert.equal(view.pinnedFolders[0].folder.name, "seedlings");
     assert.deepEqual(view.pinnedFolders[0].sessions.map((s) => s.key), ["agy:pin-folder-1"]);
     assert.deepEqual(view.pinnedLoose.map((s) => s.key), ["codex:pin-loose-1"]);
 
@@ -404,7 +404,7 @@ describe("buildSidebarSections", () => {
       closedSessions,
       state,
       filter: "active",
-      query: "wellr",
+      query: "acme",
       nowMs: now,
     });
 
@@ -549,7 +549,7 @@ describe("normalizeLiveSessions", () => {
           address: "t1",
           pane: "p1",
           space: "sp1",
-          space_name: "wellr",
+          space_name: "acme",
           tab: "tab1",
           tab_name: "1",
           status: "working",
@@ -570,10 +570,10 @@ describe("normalizeLiveSessions", () => {
         },
       ],
       panes: [
-        { pane: "p1", terminal: "t1", tab: "tab1", cwd: "/Users/me/Documents/wellr", title: "⏳ Refactoring sidebar", program: { key: "antigravity", name: "Antigravity", agent: true } },
+        { pane: "p1", terminal: "t1", tab: "tab1", cwd: "/Users/me/Documents/acme", title: "⏳ Refactoring sidebar", program: { key: "antigravity", name: "Antigravity", agent: true } },
       ],
       spaces: [
-        { id: "sp1", name: "wellr", folder: "/Users/me/Documents/wellr", tabs: [{ id: "tab1", name: "1", named: false }] },
+        { id: "sp1", name: "acme", folder: "/Users/me/Documents/acme", tabs: [{ id: "tab1", name: "1", named: false }] },
       ],
       chatPanes: {},
       changedAt: { t1: { s: "working", at: 1000 } },
@@ -585,7 +585,7 @@ describe("normalizeLiveSessions", () => {
     assert.equal(res.liveSessions.length, 1);
     assert.equal(res.liveSessions[0].provider, "agy");
     assert.equal(res.liveSessions[0].chatId, "c-11");
-    assert.equal(res.liveSessions[0].folderName, "wellr");
+    assert.equal(res.liveSessions[0].folderName, "acme");
     assert.equal(res.liveSessions[0].title, "Refactoring sidebar");
     assert.equal(res.liveSessions[0].focused, true);
   });
@@ -593,7 +593,7 @@ describe("normalizeLiveSessions", () => {
   it("omits bare home dir username and falls back to meaningful space_name", () => {
     const res = normalizeLiveSessions({
       agents: [
-        { address: "t1", pane: "p1", tab: "tab1", space: "sp1", space_name: "wellr", status: "working", seq: 2, program: { key: "antigravity", name: "Antigravity", agent: true }, title: "Handover" },
+        { address: "t1", pane: "p1", tab: "tab1", space: "sp1", space_name: "acme", status: "working", seq: 2, program: { key: "antigravity", name: "Antigravity", agent: true }, title: "Handover" },
         { address: "t2", pane: "p2", tab: "tab2", space: "sp2", space_name: "~", status: "working", seq: 1, program: { key: "antigravity", name: "Antigravity", agent: true }, title: "AGENTS" },
       ],
       terminals: [
@@ -605,7 +605,7 @@ describe("normalizeLiveSessions", () => {
         { pane: "p2", terminal: "t2", tab: "tab2", cwd: "/Users/me", title: "AGENTS", program: { key: "antigravity", name: "Antigravity", agent: true } },
       ],
       spaces: [
-        { id: "sp1", name: "wellr", folder: "/Users/me", tabs: [{ id: "tab1", name: "Handover", named: true }] },
+        { id: "sp1", name: "acme", folder: "/Users/me", tabs: [{ id: "tab1", name: "Handover", named: true }] },
         { id: "sp2", name: "~", folder: "/Users/me", tabs: [{ id: "tab2", name: "AGENTS", named: true }] },
       ],
       chatPanes: {},
@@ -615,7 +615,7 @@ describe("normalizeLiveSessions", () => {
       defaultFolded: false,
     });
     const byAddr = new Map(res.liveSessions.map((s) => [s.address, s]));
-    assert.equal(byAddr.get("t1").folderName, "wellr");
+    assert.equal(byAddr.get("t1").folderName, "acme");
     assert.equal(byAddr.get("t2").folderName, "");
   });
 

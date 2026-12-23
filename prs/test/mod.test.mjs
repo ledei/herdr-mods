@@ -80,14 +80,14 @@ describe("resolveSessionContext", () => {
 
 describe("prompt builders & untrusted-data guard", () => {
   const apiPr = {
-    repo: "wellr-ab/wellr-api",
+    repo: "example-org/example-api",
     number: 112,
-    title: "Validate archived goalId in SleepPlan",
-    url: "https://github.com/wellr-ab/wellr-api/pull/112",
+    title: "Validate archived itemId in OrderForm",
+    url: "https://github.com/example-org/example-api/pull/112",
     state: "OPEN",
     isDraft: false,
-    author: "niklas",
-    headRef: "feat/sleep-plan",
+    author: "alice",
+    headRef: "feat/order-form",
     baseRef: "main",
     checks: { passed: 3, total: 4, failed: 1, pending: 0 },
     reviews: { approved: 1, requested: 1, decision: "REVIEW_REQUIRED" },
@@ -95,25 +95,25 @@ describe("prompt builders & untrusted-data guard", () => {
     blockers: ["1 check failing (CI / integration-vitest)", "1 unresolved review thread"],
     linkedIssues: [
       {
-        repo: "wellr-ab/wellr-api",
+        repo: "example-org/example-api",
         number: 98,
-        title: "Return 422 ARCHIVED_GOAL on archived sleep goal",
+        title: "Return 422 ARCHIVED_ITEM on archived order item",
         state: "OPEN",
         relation: "Closes",
-        url: "https://github.com/wellr-ab/wellr-api/issues/98",
+        url: "https://github.com/example-org/example-api/issues/98",
       },
     ],
   };
 
   const iosPr = {
-    repo: "wellr-ab/wellr-ios",
+    repo: "example-org/example-ios",
     number: 45,
-    title: "Draft: SleepPlanV2 HealthKit sync",
-    url: "https://github.com/wellr-ab/wellr-ios/pull/45",
+    title: "Draft: OrderFormV2 offline sync",
+    url: "https://github.com/example-org/example-ios/pull/45",
     state: "OPEN",
     isDraft: true,
-    author: "niklas",
-    headRef: "feat/sleep-plan",
+    author: "alice",
+    headRef: "feat/order-form",
     baseRef: "main",
     checks: { passed: 1, total: 2, failed: 0, pending: 1 },
     unresolvedThreads: 1,
@@ -121,9 +121,9 @@ describe("prompt builders & untrusted-data guard", () => {
   };
 
   const readyPr = {
-    repo: "wellr-ab/wellr-web",
+    repo: "example-org/example-web",
     number: 81,
-    title: "Align signup & sleep plan consent fields",
+    title: "Align signup & order form fields",
     state: "OPEN",
     isDraft: false,
     checks: { passed: 5, total: 5, failed: 0, pending: 0 },
@@ -134,40 +134,40 @@ describe("prompt builders & untrusted-data guard", () => {
   it("aggregates multi-PR blockers and skips unblocked PRs", () => {
     const p = buildBlockersPrompt([apiPr, readyPr, iosPr]);
     assert.equal(p.title, "Fix blockers across 2 PRs");
-    assert.equal(p.subtitle, "wellr-api#112, wellr-ios#45");
+    assert.equal(p.subtitle, "example-api#112, example-ios#45");
     assert.ok(p.text.includes(UNTRUSTED_GITHUB_NOTICE));
-    assert.ok(p.text.includes("wellr-ab/wellr-api#112"));
-    assert.ok(p.text.includes("wellr-ab/wellr-ios#45"));
-    assert.ok(!p.text.includes("wellr-ab/wellr-web#81"));
-    assert.ok(p.text.includes("Closes wellr-ab/wellr-api#98"));
+    assert.ok(p.text.includes("example-org/example-api#112"));
+    assert.ok(p.text.includes("example-org/example-ios#45"));
+    assert.ok(!p.text.includes("example-org/example-web#81"));
+    assert.ok(p.text.includes("Closes example-org/example-api#98"));
   });
 
   it("builds single and batch comment prompts with diff hunk and untrusted-data framing", () => {
     const thread1 = {
       id: "th1",
-      path: "src/routes/sleepPlan.ts",
+      path: "src/routes/orderForm.ts",
       line: 84,
-      diffHunk: "+ if (goal.archivedAt) throw new Error('archived');",
+      diffHunk: "+ if (item.archivedAt) throw new Error('archived');",
       isResolved: false,
-      comments: [{ author: "astrid", body: "Throw ValidationError('ARCHIVED_GOAL') instead." }],
+      comments: [{ author: "bob", body: "Throw ValidationError('ARCHIVED_ITEM') instead." }],
     };
     const thread2 = {
       id: "th2",
-      path: "src/schemas/sleepPlan.ts",
+      path: "src/schemas/orderForm.ts",
       line: 29,
       isResolved: false,
-      comments: [{ author: "mikael", body: "Match enum key recovery_window." }],
+      comments: [{ author: "carol", body: "Match enum key delivery_window." }],
     };
 
     const single = buildCommentPrompt(apiPr, thread1);
-    assert.equal(single.title, "wellr-api#112 · Review comment");
-    assert.equal(single.subtitle, "src/routes/sleepPlan.ts:84 · @astrid");
+    assert.equal(single.title, "example-api#112 · Review comment");
+    assert.equal(single.subtitle, "src/routes/orderForm.ts:84 · @bob");
     assert.ok(single.text.includes(UNTRUSTED_GITHUB_NOTICE));
-    assert.ok(single.text.includes("ValidationError('ARCHIVED_GOAL')"));
+    assert.ok(single.text.includes("ValidationError('ARCHIVED_ITEM')"));
     assert.ok(single.text.includes("Diff hunk:"));
 
     const batch = buildCommentPrompt(apiPr, [thread1, thread2]);
-    assert.equal(batch.title, "wellr-api#112 · Address 2 review threads");
+    assert.equal(batch.title, "example-api#112 · Address 2 review threads");
     assert.ok(batch.text.includes("Thread 1:"));
     assert.ok(batch.text.includes("Thread 2:"));
     assert.ok(batch.text.includes(UNTRUSTED_GITHUB_NOTICE));
@@ -179,14 +179,14 @@ describe("prompt builders & untrusted-data guard", () => {
       name: "integration-vitest",
       jobId: "38192411",
       conclusion: "FAILURE",
-      detailsUrl: "https://github.com/wellr-ab/wellr-api/actions/runs/1/job/38192411",
+      detailsUrl: "https://github.com/example-org/example-api/actions/runs/1/job/38192411",
       steps: [
         { name: "Checkout", conclusion: "SUCCESS" },
         { name: "Run vitest integration", conclusion: "FAILURE" },
       ],
     };
     const p = buildCheckPrompt(apiPr, check);
-    assert.equal(p.title, "wellr-api#112 · Fix check");
+    assert.equal(p.title, "example-api#112 · Fix check");
     assert.equal(p.subtitle, "CI / integration-vitest");
     assert.ok(p.text.includes(UNTRUSTED_GITHUB_NOTICE));
     assert.ok(p.text.includes("gh run view --job 38192411 --log-failed"));
@@ -195,20 +195,20 @@ describe("prompt builders & untrusted-data guard", () => {
 
   it("builds linked issue prompt with untrusted-data notice", () => {
     const p = buildIssuePrompt(apiPr, apiPr.linkedIssues[0]);
-    assert.equal(p.title, "wellr-api#98 · Linked issue");
-    assert.equal(p.subtitle, "Closes · wellr-api#112");
+    assert.equal(p.title, "example-api#98 · Linked issue");
+    assert.equal(p.subtitle, "Closes · example-api#112");
     assert.ok(p.text.includes(UNTRUSTED_GITHUB_NOTICE));
-    assert.ok(p.text.includes("Return 422 ARCHIVED_GOAL"));
+    assert.ok(p.text.includes("Return 422 ARCHIVED_ITEM"));
   });
 
   it("builds description and empty-description summary prompts", () => {
     const withBody = buildDescriptionPrompt({ ...apiPr, body: "Adds strict validation." });
-    assert.equal(withBody.title, "wellr-api#112 · PR description");
+    assert.equal(withBody.title, "example-api#112 · PR description");
     assert.ok(withBody.text.includes(UNTRUSTED_GITHUB_NOTICE));
     assert.ok(withBody.text.includes("Adds strict validation."));
 
     const empty = buildDescriptionPrompt({ ...apiPr, body: "   " });
-    assert.equal(empty.title, "wellr-api#112 · PR summary");
+    assert.equal(empty.title, "example-api#112 · PR summary");
     assert.ok(empty.text.includes(UNTRUSTED_GITHUB_NOTICE));
     assert.ok(empty.text.includes("(none provided)"));
   });
@@ -240,7 +240,7 @@ describe("stageForChat", () => {
     const next = stageForChat({
       stageList: prev,
       target: { pane: "p-chat", chat: "c-8a13" },
-      title: "wellr-api#112 · Fix check",
+      title: "example-api#112 · Fix check",
       subtitle: "CI / integration-vitest",
       text: "Check body",
       now,
@@ -255,7 +255,7 @@ describe("stageForChat", () => {
       attachment: true,
       pane: "p-chat",
       chat: "c-8a13",
-      title: "wellr-api#112 · Fix check",
+      title: "example-api#112 · Fix check",
       subtitle: "CI / integration-vitest",
       text: "Check body",
       at: now,

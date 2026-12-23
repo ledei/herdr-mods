@@ -69,7 +69,7 @@ test("take needs an agent in a quest; release needs a tab", () => {
 
 test("list prints this quest's tabs from the mirror", () => {
   const h = home();
-  mirror(h, take(emptyOwners(), { by: "t21", name: "fe-dev", provider: "claude", role: "worker", quest: "gate", tabId: "browser:1", kind: "browser", label: "Wellr: Admin" }, Date.now()).owners);
+  mirror(h, take(emptyOwners(), { by: "t21", name: "fe-dev", provider: "claude", role: "worker", quest: "gate", tabId: "browser:1", kind: "browser", label: "Example: Admin" }, Date.now()).owners);
   const out = JSON.parse(runCli(["list", "--home", h], { HC_TERMINAL_ID: "t21" }).out);
   assert.equal(out.quest, "gate");
   assert.deepEqual(out.inUse.map((r) => [r.agent, r.mode]), [["fe-dev", "driving yours"]]);
