@@ -233,6 +233,34 @@ drag(80, middle=lambda: result.update(size(420, "--asked", t=here)))
 w2 = width()
 check("a request in the middle of a drag: the drag stays", "dragged" in result.get("no", ""), result)
 
+
+
+def at_the_start(what, by):
+    """An agent asks as soon as the drawn edge moves; from then on every drawn width is looked at."""
+    n, got = len(seen()), {}
+
+    def ask():
+        got["at"] = int(time.time() * 1000)
+        got["agent"] = subprocess.Popen([f"{HOME}/bin/herdr-panel", "size", *what], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, "HC_TERMINAL_ID": here})
+        got["drawn"] = []
+        while time.time() * 1000 - got["at"] < 2500:
+            got["drawn"].append(width())
+    was = width()
+    drag(by, middle=ask)
+    out, err = got["agent"].communicate()
+    first, drawn = next((x["t"] - got["at"] for x in seen()[n:] if "ran" not in x), None), got["drawn"]
+    print("   asked", *what, "at the start: layout()'s first value came", first, "ms after that; drawn:", list(dict.fromkeys(drawn)), "the agent got:", (err or out).strip())
+    if first is None or first <= 0:
+        print("   layout() was first this time, so this does not show the moment before it")
+    check(f"{what[0]} at the start of a drag: the edge only goes where the hand goes", None not in drawn and drawn == sorted(drawn, reverse=by > 0), drawn[:5])
+    check("and the width they let go at stays", abs(width() - (was - by)) <= 6, width())
+    time.sleep(DRAG_MS / 1000)
+
+
+at_the_start(["420", "--asked"], 60)
+size(560, "--asked", t=here)
+at_the_start(["back"], -60)
+
 # The person holds the edge still for 2 seconds, an agent asks, and they drag on.
 person(400)
 n, x = len(seen()), round(place()["rect"]["x"]) + drive.grab
