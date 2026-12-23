@@ -23,6 +23,8 @@ button { font: inherit; color: inherit; }
 
 /* ---------- the canvas: one transformed layer; boards at canvas px inside it ---------- */
 #view { position: fixed; inset: 0; overflow: hidden; touch-action: none; cursor: default; }
+#view:focus { outline: none; }
+#view:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; } /* after a key closed what had the focus */
 #view.panning { cursor: grabbing; }
 #layer > .dropped { z-index: 1; }
 #layer > .held { z-index: 2; }

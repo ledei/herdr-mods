@@ -1,12 +1,17 @@
-// The Tweaks panel (V2Play), docked at the right in Play mode: the played board's props from its data-props
+// The Tweaks panel (V2Play, TweaksTryIt), opened from the toolbar while a board plays: the played board's props from its data-props
 // (propsMeta), previewed live through the bridge's props op, saved as the file's defaults with Save as default, and
 // Reset. A mock key (mock, useMocks, mockData, scenario) is the top "Data" switch; $presets are a Scenario picker.
 // Speed (1×, ½×, ¼×) and Reduce motion go to the bridge's motion op. All of it changes this view only and lives in
-// the board's frame, so it is kept here per board and given back when the frame loads again (live()).
-// Under 600 px the panel is a drawer folded to its header.
-//   init({api, boards, canvas, target, onChange}) → {setOpen(on), retarget(), refresh(file), live(board), get()}
-// target(): the board file to tweak, or null; onChange(): view-state's tweaks (get()) changed.
-const ICON = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10"/><path d="M18 6h2"/><circle cx="16" cy="6" r="2"/><path d="M4 18h4"/><path d="M12 18h8"/><circle cx="10" cy="18" r="2"/><path d="M4 12h2"/><path d="M10 12h10"/><circle cx="8" cy="12" r="2"/></svg>';
+// the board's frame, so it is kept here per board and given back when the frame loads again (live()), open or closed.
+// Open or closed is the person's choice, one for all canvases: atelierd keeps it, since the native view forgets
+// everything when it closes. The panel is at the right, and at the bottom where it has no room beside the toolbar
+// (tweaks.css); there an open attachments tray takes its place (setAside) without changing the choice.
+//   init({api, boards, canvas, target, onChange, onOpen, onClose}) → {setPlaying(on), setAside(on), chosen(on), toggle(),
+//   isOpen(), retarget(), refresh(file, set), live(board), get()}
+// target(): the board file to tweak, or null; onChange(): the panel or view-state's tweaks (get()) changed;
+// onOpen(): the person opens it, so what has its place goes; onClose(): they close it, before it goes.
+const ICON = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></svg>';
+const CROSS = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>';
 const MOCK = /^(use[-_]?)?mocks?([-_]?data)?$|^scenario$/i;
 const SPEEDS = [[1, '1×'], [0.5, '½×'], [0.25, '¼×']];
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
@@ -68,23 +73,30 @@ function control(k, m, pick) {
   return text(name, pick);
 }
 
-export function init({ api, boards, canvas, target, onChange }) {
+export function init({ api, boards, canvas, target, onChange, onOpen, onClose }) {
   const kept = new Map(); // file → {values: the changed Tweaks, rate, reduce}
   const keep = (f) => kept.get(f) || kept.set(f, { values: {}, rate: 1, reduce: false }).get(f);
-  let open = false, file = null, seq = 0, sets = {}, presetSel = null;
+  let playing = false, wants = false, aside = false, open = false; // open: it plays, the person wants it, and nothing has its place
+  let saving = Promise.resolve(), unsaved = 0;
+  let file = null, seq = 0, sets = {}, presetSel = null;
   let edits = 0; // counts the user's changes: an answer to an older one does not move the controls back
 
   const panel = el('aside', 'tweaks');
   panel.hidden = true;
   panel.setAttribute('aria-label', 'Tweaks');
   panel.addEventListener('pointerdown', (e) => e.stopPropagation()); // not a pan or a pick on the canvas
-  panel.addEventListener('keydown', (e) => { if (e.key !== 'Escape') e.stopPropagation(); }); // V, C, R are the canvas's
-  const head = button('sh');
-  head.setAttribute('aria-expanded', 'false');
+  panel.addEventListener('keydown', (e) => { // V, C, R are the canvas's; Esc closes, also from a field
+    e.stopPropagation();
+    if (e.key === 'Escape' && !e.isComposing) choose(false);
+  });
+  const head = el('div', 'sh');
   head.innerHTML = `${ICON}<span>Tweaks</span>`;
-  const name = el('span', 'board dim');
-  head.append(name);
-  head.onclick = () => { const on = !panel.classList.contains('open'); panel.classList.toggle('open', on); head.setAttribute('aria-expanded', String(on)); };
+  const name = el('span', 'of dim'), cross = button('x');
+  cross.innerHTML = CROSS;
+  cross.tabIndex = 0; // WebKit's Tab skips a button that does not say so
+  cross.title = 'Close'; cross.setAttribute('aria-label', 'Close Tweaks');
+  cross.onclick = () => choose(false);
+  head.append(name, cross);
   const body = el('div', 'tbody');
   body.addEventListener('input', () => { edits++; }, true); // a slider moving before its debounced preview
   panel.append(head, body);
@@ -186,24 +198,50 @@ export function init({ api, boards, canvas, target, onChange }) {
     told();
   };
 
-  return {
-    setOpen(on) {
-      open = !!on;
+  function apply() {
+    const on = playing && wants && !aside;
+    if (on !== open) {
+      open = on;
       panel.hidden = !open;
       document.body.classList.toggle('tweaks-open', open);
-      if (open) { file = null; this.retarget(); }
-    },
+      if (open) load();
+    }
+    onChange();
+  }
+  // The person opens or closes it. The saves run one after the other, so the last choice is the one that stays.
+  function choose(on) {
+    if (on) onOpen(); else onClose();
+    wants = on;
+    apply();
+    unsaved++;
+    saving = saving.then(() => api.json('POST', '/__atelier/settings', { tweaksOpen: on })).catch(() => {}).finally(() => { unsaved--; }); // not saved: it holds in this view
+  }
+  // What a board has now, for the dot and for the agents, without the panel.
+  async function read(f) {
+    try {
+      const r = await boards.ask(boards.get(f), 'props', {}, { pin: true, ms: 10000 });
+      keep(f).values = r.changed;
+      onChange();
+    } catch { /* no board, or it has no props: nothing to keep */ }
+  }
+
+  return {
+    setPlaying(on) { playing = !!on; file = target() || null; apply(); },
+    setAside(on) { if (aside !== !!on) { aside = !!on; apply(); } },
+    /** What was saved: as this view opens, or in another view, where it counts from the next Play. */
+    chosen(on) { if (unsaved) return; wants = !!on; if (!playing) apply(); }, // unsaved: the echo of an earlier choice here
+    toggle() { choose(!open); },
+    isOpen: () => open,
     // The board to tweak may have changed (a selection, a page, the view moved).
     retarget() {
-      if (!open) return;
       const f = target() || null;
       if (f === file) return;
       file = f;
-      load();
+      if (open) load();
       onChange();
     },
-    // After an agent's props call or a hot swap of that board: read it again.
-    refresh(f) { if (open && f === file) load(); },
+    // After an agent's props call (set) or a hot swap of that board: read it again.
+    refresh(f, set = false) { if (open && f === file) load(); else if (set || kept.has(f)) read(f); },
     // A board's frame loaded again: its Tweaks and motion come back.
     async live(b) {
       const k = kept.get(b?.file);

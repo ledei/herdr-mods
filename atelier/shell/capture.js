@@ -30,8 +30,8 @@ const tidOf = (id) => /#(\d+)/.exec(id)?.[1];
 const MAX_ATTACH = 8; // view-state keeps 8 context items (server/sidecar.mjs CAPS), and atelier-hook reads no more
 
 /** ctx: {api, boards, camera, layer, canvas (id), selection() → {board, …} | null, post(msg) to the mod, onChange(),
- *  onAgentChange(), onPickChange()}. */
-export function init({ api, boards, camera, layer, canvas, selection, post, onChange = () => {}, onAgentChange = () => {}, onPickChange = () => {} }) {
+ *  onAgentChange(), onPickChange(), onTray(): the tray came, went, opened or folded}. */
+export function init({ api, boards, camera, layer, canvas, selection, post, onChange = () => {}, onAgentChange = () => {}, onPickChange = () => {}, onTray = () => {} }) {
   let agent = null; // {name, session, isChat, hasChatMod} from the mod
   let items = []; // the tray: {id, kind: 'shot'|'rec'|'el'|'board', name, board, files, anchors, seconds?, frames?, preview?, timeline?}
   const n = { shot: 0, rec: 0 }; // chip names: shot-1.png, rec-1
@@ -88,6 +88,7 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
   const posted = (a) => ({ id: a.id, kind: a.kind, board: a.board, files: a.files, anchors: a.anchors.map(({ id, label }) => ({ id, label })), ...(a.kind === 'rec' ? { seconds: a.seconds, frames: a.frames } : {}) });
   function setItems(next) {
     items = next;
+    if (!items.length) folded = playing; // what comes next while a board plays starts folded again
     drawTray(); onChange();
   }
   const add = (item) => setItems([...items, { id: crypto.randomUUID(), ...item }]);
@@ -95,6 +96,7 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
     tray.hidden = !items.length;
     tray.classList.toggle('playing', playing);
     tray.classList.toggle('folded', playing && folded);
+    fold.setAttribute('aria-expanded', String(!folded));
     fold.textContent = folded ? `${items.length} attached · Show` : 'Fold';
     chips.replaceChildren();
     for (const a of items) {
@@ -128,6 +130,7 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
     }
     note.textContent = agent?.name ? `Goes to ${agent.name} with your next message` : hasChatMod() ? 'Ready to send to chat' : 'Pick an agent in the strip above';
     sendBtn.hidden = !items.length || !hasChatMod();
+    onTray();
   }
   const say = (e) => `${(e.t / 1000).toFixed(1)} s ${e.type === 'click' ? `tap ${e.text60 || e.tag || ''}` : e.type === 'state' ? `${e.keys.join(', ')} changed` : e.type === 'animation' ? `${e.name} ${e.phase === 'end' ? 'done' : e.phase}` : e.type === 'error' ? 'error' : e.type}`.trim();
   window.__atelierAgent = (a) => {
@@ -406,6 +409,7 @@ export function init({ api, boards, camera, layer, canvas, selection, post, onCh
     frames, addElement, addSelection, snapRegion, pickRegion, stopPicking, screenshot, record, flash,
     hasChatMod, isPicking: () => picking,
     target: () => agent, items: () => items, setPlaying(on) { playing = folded = !!on; drawTray(); },
+    trayOpen: () => items.length > 0 && !folded, foldTray() { folded = playing; drawTray(); },
     context: () => items.map(posted),
     /** atelier-hook printed these into a prompt (SSE context-taken): out of the tray. */
     taken(ids) { const gone = new Set(ids); if (items.some((a) => gone.has(a.id))) setItems(items.filter((a) => !gone.has(a.id))); },

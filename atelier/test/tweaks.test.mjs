@@ -1,0 +1,216 @@
+// Tweaks you can hide: closed until you open it, from the toolbar, and then as you left it, also after a restart. It and the
+// tray with attachments never cover each other. In the real shell with real board frames, in a Chrome of its own.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { board, browser, noChrome, serve, until } from "./newpill/shell.mjs";
+
+const A = "Alpha.dc.html", P = "Plain.dc.html";
+const props = { title: { editor: "text", default: "Hi" }, mock: { editor: "boolean", default: true }, count: { editor: "range", min: 0, max: 20, default: 3 } };
+const PLAY = '.lbl[data-file="Alpha.dc.html"] .play', BTN = "#tb-tweaks", CROSS = ".tweaks .sh .x";
+const meet = (a, b) => a.x < b.r && b.x < a.r && a.y < b.b && b.y < a.b;
+const inside = (a, w, h) => a.x >= 0 && a.y >= 0 && a.r <= w && a.b <= h;
+
+test("tweaks you can hide", { skip: noChrome, timeout: 120000 }, async (t) => {
+  const s = await serve(t, { boards: { [A]: { x: 0, y: 0, html: board({ name: "Alpha", props }) }, [P]: { x: 450, y: 0, html: board({ name: "Plain", props: {} }) } } });
+  let b = await browser(t), v = await b.open(s);
+  const open = () => v.box(".tweaks"), pressed = () => v.ev(`document.querySelector("${BTN}")?.getAttribute("aria-pressed")`);
+  const playing = () => v.ev(`!document.body.classList.contains("select")`);
+  const play = async (name = "Alpha") => { await v.ev(`document.querySelector('.lbl[data-file="${name}.dc.html"] .play').click()`); await v.ev(`[...document.querySelectorAll(".pmenu button")].find((n) => n.textContent === "Play on canvas").click()`); await until(playing, "it plays"); };
+  const stop = async () => { await v.ev(`document.querySelector('[data-tool="select"]').click()`); await until(async () => !(await playing()), "it stops"); };
+  const rows = () => v.ev(`document.querySelectorAll(".tweaks .tw").length`);
+
+  await t.test("the first Play leaves it closed, with a button for it in the toolbar", async () => {
+    assert.equal(await v.box(BTN), null, "no button before Play");
+    await play();
+    assert.ok(await v.box(BTN), "the button shows while a board plays");
+    assert.equal(await open(), null, "Tweaks stays closed");
+    assert.equal(await pressed(), "false");
+    assert.equal(await v.box("#tb-layers"), null, "Layers is for a selected board, not a played one");
+    assert.equal(await v.ev(`document.querySelector("${BTN}").dataset.tip`), "Tweaks");
+    assert.notEqual(await v.ev(`document.querySelector("${BTN} svg").innerHTML`), await v.ev(`document.querySelector("#tb-inspector svg").innerHTML`), "an icon of its own");
+  });
+
+  await t.test("the button opens and closes it, the cross and Esc close it, and the toolbar stays where it is", async () => {
+    const at = await v.box("#toolbar");
+    await v.click(BTN);
+    await until(rows, "its fields show");
+    assert.equal(await pressed(), "true");
+    assert.deepEqual(await v.box("#toolbar"), at, "the toolbar did not move");
+    const [tw, cross, of] = [await open(), await v.box(CROSS), await v.box(".tweaks .sh .dim")];
+    assert.deepEqual([Math.round(tw.r - cross.r), Math.round(cross.w), Math.round(cross.h)], [4, 28, 28], "the cross stands at the right end");
+    assert.equal(await v.ev(`document.querySelector(".tweaks .sh .dim").textContent`), "Alpha");
+    assert.ok(of?.w > 20 && of.r <= cross.x && of.x > tw.x + 60, "with the board's name before it");
+    await v.click(BTN);
+    assert.equal(await open(), null, "a second press in the same place closes it");
+    await v.click(BTN);
+    await v.click(CROSS);
+    assert.equal(await open(), null, "the cross closes it");
+    assert.equal(await v.focused(), "tb-tweaks", "the focus goes to the button");
+    await v.click(BTN);
+    await v.key("Escape");
+    assert.equal(await open(), null, "Esc closes Tweaks first");
+    assert.equal(await playing(), true, "and the board still plays");
+    await v.key("Escape");
+    await until(async () => !(await playing()), "the next Esc stops the board");
+    assert.equal(await v.focused(), "view", "with nothing playing the focus is on the canvas");
+  });
+
+  await t.test("Esc in one of its fields closes it, and keeps what was typed", async () => {
+    await play();
+    await v.click(BTN);
+    await until(rows, "its fields show");
+    await v.ev(`(() => { const i = document.querySelector(".tweaks input[type=text]"); i.focus(); i.select(); })()`);
+    await v.key("Y"); await v.key("o");
+    await v.key("Escape");
+    assert.equal(await open(), null);
+    assert.equal(await playing(), true);
+    await until(async () => (await v.inBoard(A, `__dcRegistry.Alpha.propOverrides.title`)) === "Yo", "the board has the new title");
+  });
+
+  await t.test("a dot on the button shows that something is changed, open or closed", async () => {
+    await until(() => v.box(`${BTN} .tw-dot`), "the dot shows");
+    assert.equal(await v.ev(`document.querySelector("${BTN}").getAttribute("aria-label")`), "Tweaks, something is changed");
+    await v.click(BTN);
+    await until(() => v.box(".tweaks .reset"), "Reset shows");
+    await v.click(".tweaks .reset");
+    await until(async () => !(await v.box(`${BTN} .tw-dot`)), "no dot after Reset");
+    assert.equal(await v.ev(`document.querySelector("${BTN}").getAttribute("aria-label")`), "Tweaks");
+    await v.click(BTN);
+  });
+
+  await t.test("a value that an agent sets while it is closed is kept and reported", async () => {
+    assert.equal(await open(), null);
+    const r = await s.post("/__agent/props", { canvas: s.id, board: A, action: "set", values: { title: "Agent" } });
+    assert.equal(r.status, 200, r.error);
+    await until(() => v.box(`${BTN} .tw-dot`), "the dot shows");
+    assert.equal(await open(), null, "nothing opened by itself");
+    await until(async () => (await s.view()).tweaks?.values?.title === "Agent", "agents are told");
+    fs.writeFileSync(path.join(s.dir, A), board({ name: "Alpha", props, js: "window.again = true;" })); // the frame loads again with the file's own values
+    await until(async () => (await v.inBoard(A, `window.again && __dcRegistry.Alpha.propOverrides.title`)) === "Agent", "it comes back in a frame that loaded again", 12000);
+    await v.click(BTN);
+    await until(() => v.ev(`document.querySelector(".tweaks input[type=text]")?.value === "Agent"`), "and the field has it");
+  });
+
+  await t.test("closed stays closed and open opens again, the next time you play", async () => {
+    await stop(); // it was open
+    assert.equal(await open(), null, "never without a board that plays");
+    await play();
+    await until(open, "left open, it opens again");
+    await v.click(CROSS);
+    await stop(); await play();
+    assert.equal(await open(), null, "left closed, it stays closed");
+    await stop();
+  });
+
+  await t.test("a board without Tweaks says so", async () => {
+    await play("Plain");
+    await v.click(BTN);
+    await until(() => v.ev(`/This board has no Tweaks/.test(document.querySelector(".tweaks").textContent)`), "the line for it");
+    assert.ok(await v.ev(`[...document.querySelectorAll(".tweaks .kv .k")].map((n) => n.textContent).join() === "Speed,Reduce motion"`), "Speed and Reduce motion still work");
+    await v.click(BTN);
+    await stop();
+  });
+
+  await t.test("in full-screen Play, Esc leaves it as before, and Tweaks keeps your choice", async () => {
+    await play(); await v.click(BTN); await until(open, "open"); await stop();
+    await v.ev(`document.querySelector('${PLAY}').click(); [...document.querySelectorAll(".pmenu button")].find((n) => n.textContent === "Play full screen").click()`);
+    await until(() => v.ev(`document.body.classList.contains("playfull")`), "full screen");
+    assert.equal(await open(), null);
+    await v.key("Escape");
+    await until(() => v.ev(`!document.body.classList.contains("playfull")`), "one Esc leaves full screen");
+    await play();
+    await until(open, "and Tweaks is as it was left");
+    await v.click(BTN); await stop();
+  });
+
+  // What stands where, for one width: nothing covers anything, and the toolbar is where it was.
+  const wrong = async (w, tray) => {
+    const out = [], say = (x) => out.push(`${w} px, tray ${tray}: ${x}`);
+    const [tw, bar, zoom, tr] = [await open(), await v.box("#toolbar"), await v.box("#zoom"), await v.box(".cap-tray")], low = w < 724;
+    if (Math.abs(bar.x + bar.w / 2 - w / 2) > 1) say("the toolbar is not in the middle");
+    if (!!tr !== (tray !== "none")) say(`the tray ${tr ? "shows" : "is gone"}`);
+    if (tr && (meet(tr, bar) || !inside(tr, w, 836))) say("the tray lies over the toolbar or outside");
+    if (tr && await v.ev(`(() => { const n = document.querySelector(".cap-tray"); return n.scrollWidth > n.clientWidth; })()`)) say("the tray's row does not fit in it");
+    if (!tw) return [...out, `${w} px, tray ${tray}: Tweaks is not open`];
+    if (meet(tw, bar)) say("Tweaks lies over the toolbar");
+    if (meet(tw, zoom)) say("Tweaks lies over the zoom");
+    if (!inside(tw, w, 836)) say("Tweaks reaches outside");
+    if (low ? tw.x !== 10 || tw.r !== w - 10 || tw.h > 836 * 0.45 + 1 : tw.w !== 260 || tw.r !== w || tw.h !== 836) say(`Tweaks is not at the ${low ? "bottom" : "side"}: ${JSON.stringify(tw)}`);
+    if (tr && meet(tw, tr)) say("Tweaks and the tray cover each other");
+    if (tr && !low && (tr.x < 16 || tr.r > w - 260 - 16)) say("the tray does not keep to the space that is left");
+    if (tr && low && Math.round(tr.y - tw.b) !== 8) say(`${tr.y - tw.b} px between Tweaks and the folded tray`);
+    return out;
+  };
+  const WIDTHS = [1100, 807, 724, 723, 660, 600, 599, 368, 280];
+  const wide = async (w) => { await v.size(w); await until(async () => (await v.ev("innerWidth")) === w, `${w} px`); };
+  const unfolded = () => v.ev(`!!document.querySelector(".cap-tray:not([hidden]):not(.folded)")`);
+
+  await t.test("at every width, nothing attached: it covers nothing, and the toolbar keeps its place", async () => {
+    const bad = [];
+    for (const name of ["Alpha", "Plain"]) {
+      await play(name);
+      await v.click(BTN);
+      for (const w of WIDTHS) { await wide(w); bad.push(...await wrong(w, "none")); }
+      await v.click(BTN);
+      assert.equal(await open(), null);
+      await wide(807);
+      await stop();
+    }
+    assert.deepEqual(bad, []);
+  });
+
+  await t.test("it and the tray never cover each other: side by side, or by turns at the bottom", async () => {
+    await v.click(`.lbl[data-file="${A}"] .t`);
+    await v.click("#tb-layers");
+    await v.click(".lpanel .lrow .ladd");
+    await until(() => v.box(".cap-tray"), "something is attached");
+    await play();
+    await v.click(BTN);
+    const bad = [];
+    for (const w of WIDTHS) {
+      await wide(w);
+      bad.push(...await wrong(w, "folded"));
+      await v.click(".cap-fold");
+      await until(unfolded, "the tray opens");
+      if (w < 724) {
+        if (await open()) bad.push(`${w} px: Tweaks did not step aside`);
+        await v.click(".cap-fold");
+        if (!(await open())) bad.push(`${w} px: folding the tray did not bring Tweaks back`);
+        await v.click(".cap-fold");
+        await v.click(BTN);
+        if (await unfolded()) bad.push(`${w} px: opening Tweaks did not fold the tray`);
+        bad.push(...await wrong(w, "folded"));
+      } else { bad.push(...await wrong(w, "open")); await v.click(".cap-fold"); }
+    }
+    assert.deepEqual(bad, []);
+    await v.click(".cap-fold"); // open at the bottom: Tweaks steps aside by itself, your choice is still "open"
+    assert.equal(await open(), null);
+    await wide(807);
+    await until(open, "with room at the side both show");
+    await wide(660);
+    await until(async () => !(await open()), "without it the tray has its turn");
+    await stop(); await play();
+    await until(open, "the choice did not change: Play folds the tray, and Tweaks is open");
+    await stop();
+    await wide(807);
+  });
+
+  await t.test("a restart, with a new and empty browser profile, keeps the choice; a broken file means closed", async () => {
+    const again = async () => { await b.close(); await s.restart(); b = await browser(t); v = await b.open(s); await play(); };
+    await again();
+    await until(open, "left open, it is open after a restart");
+    await v.click(BTN);
+    await again();
+    assert.equal(await open(), null, "left closed, it is closed after a restart");
+    await v.click(BTN);
+    const file = path.join(s.home, "settings.json");
+    await until(() => JSON.parse(fs.readFileSync(file, "utf8")).tweaksOpen === true, "saved beside the registry");
+    fs.writeFileSync(file, "{ broken");
+    await again();
+    assert.equal(await open(), null, "a broken file means closed, and the server runs");
+    await v.click(BTN);
+    await until(() => JSON.parse(fs.readFileSync(file, "utf8")).tweaksOpen === true, "the next choice is saved again");
+  });
+});

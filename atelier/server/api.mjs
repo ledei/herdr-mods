@@ -3,7 +3,7 @@
 // since EventSource cannot send headers.
 import crypto from 'node:crypto';
 import { sendJson, readJson } from './http.mjs';
-import { fail } from './canvas.mjs';
+import { atomicWrite, fail } from './canvas.mjs';
 import { ops, kopia, summary } from './layout.mjs';
 import * as side from './sidecar.mjs';
 import { versions } from './versions.mjs';
@@ -37,6 +37,11 @@ export function createApi({ registry, token, origins }) {
   const helperShots = path.join(path.dirname(path.dirname(registry.file)), 'atelier-web', 'shots');
   const player = createPlay({ ask: (b) => ask(b), shellAlive: (id) => shellAlive(id), thumbs, helperShots });
   const PLAY = { '/__agent/play': 'play', '/__agent/wait': 'wait', '/__agent/state': 'state', '/__agent/logs': 'logs', '/__agent/shot': 'shot' };
+
+  // The person's choices in the shell that go for every canvas, kept beside the registry: the native view forgets its own
+  // storage when it closes. Missing or broken: the defaults.
+  const settingsFile = path.join(path.dirname(registry.file), 'settings.json');
+  const settings = () => { try { return { tweaksOpen: JSON.parse(fs.readFileSync(settingsFile, 'utf8')).tweaksOpen === true }; } catch { return { tweaksOpen: false }; } };
 
   const sse = (ev) => `data: ${JSON.stringify(ev)}\n\n`;
   const broadcast = (ev) => {
@@ -177,6 +182,14 @@ export function createApi({ registry, token, origins }) {
       const b = await body(), c = canvasOf(b.canvas);
       lastView = c.id;
       return c.locked(() => side.writeView(c, b));
+    }
+    if (p === '/__atelier/settings' && m === 'GET') return settings();
+    if (p === '/__atelier/settings' && m === 'POST') {
+      const { tweaksOpen } = await body();
+      if (typeof tweaksOpen !== 'boolean') fail(400, 'tweaksOpen must be true or false');
+      atomicWrite(settingsFile, JSON.stringify({ tweaksOpen }));
+      broadcast({ type: 'settings', tweaksOpen });
+      return { tweaksOpen };
     }
     if (p === '/__agent/view' && m === 'GET') return view(url);
     if (p === '/__atelier/canvas' && m === 'GET') return summary(canvasOf(q('canvas'))); // the shell's: no reference pages written

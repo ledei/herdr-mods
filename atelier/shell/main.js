@@ -328,10 +328,12 @@ function syncToolbar() {
     }
   }
   const ctx = $('tb-ctx');
-  const hasBoard = sel.boards.size > 0 && tool !== 'none';
-  if (ctx) ctx.hidden = !hasBoard;
+  const play = tool === 'none', hasBoard = sel.boards.size > 0 && !play;
+  if (ctx) ctx.hidden = !hasBoard && !play;
   const inspBtn = $('tb-inspector');
-  if (inspBtn) inspBtn.hidden = !sel.el;
+  if (inspBtn) inspBtn.hidden = play || !sel.el;
+  $('tb-layers').hidden = play;
+  syncTweaks();
   const sendSelBtn = $('tb-send-sel');
   if (sendSelBtn) sendSelBtn.hidden = !(hasBoard && hasChatMod);
   $('tb-layers')?.setAttribute('aria-pressed', String(Boolean(layers?.isOpen())));
@@ -348,6 +350,16 @@ function syncToolbar() {
   if (verDot) verDot.hidden = !variants?.isOpen();
   badge();
 }
+// The Tweaks button, there while a board plays: pressed while the panel shows, a dot when something is changed.
+function syncTweaks() {
+  const btn = $('tb-tweaks'), changed = Boolean(tweaks?.get());
+  btn.hidden = tool !== 'none';
+  btn.setAttribute('aria-pressed', String(Boolean(tweaks?.isOpen())));
+  btn.setAttribute('aria-label', changed ? 'Tweaks, something is changed' : 'Tweaks');
+  btn.querySelector('.tw-dot').hidden = !changed;
+}
+// At the bottom (tweaks.css) Tweaks and the open tray have the same place, so they take turns.
+const trayTurn = () => tweaks?.setAside(innerWidth < 724 && Boolean(capture?.trayOpen()));
 function setTool(t) {
   tool = t;
   document.body.classList.toggle('select', t === 'select');
@@ -377,6 +389,7 @@ $('tb-markup').onclick = () => { setMoreOpen(false); capture?.pickRegion(); sync
 $('tb-more-btn').onclick = (e) => { e.stopPropagation(); setMoreOpen(!moreOpen); };
 $('tb-layers').onclick = (e) => toggleDrawer('layers', e.shiftKey && innerWidth >= 900);
 $('tb-inspector').onclick = (e) => toggleDrawer('inspector', e.shiftKey && innerWidth >= 900);
+$('tb-tweaks').onclick = () => tweaks?.toggle();
 $('tb-send-sel').onclick = () => stageCurrentSelection();
 $('tb-more').addEventListener('click', (e) => {
   const slotBtn = e.target.closest?.('[data-slot]');
@@ -410,8 +423,9 @@ addEventListener('blur', () => { if (moreOpen) setMoreOpen(false); });
 function modeSwitch() {
   const play = tool === 'none';
   boards?.setPlaying(play, play ? playTarget() : null);
-  tweaks?.setOpen(play);
-  capture?.setPlaying(play);
+  if (!play && $('tb-ctx').contains(document.activeElement)) view.focus({ preventScroll: true }); // the Tweaks button goes
+  capture?.setPlaying(play); // folds the tray, so Tweaks can have its place
+  tweaks?.setPlaying(play);
   if (boards) outline(); // the element outline is Design's: not over a board being played
   if (play) playCheck(); else { played = { board: null, settled: null }; leaveFull(); }
 }
@@ -455,7 +469,11 @@ menu.className = 'pmenu'; menu.setAttribute('role', 'menu'); menu.tabIndex = -1;
 document.body.append(menu);
 let menuFor = null; // the pill it opened from
 addEventListener('resize', () => closeMenu(false)); // placed once, by the pill's place then
-function closeMenu(refocus) { if (menu.hidden) return; menu.hidden = true; if (refocus) menuFor?.focus(); menuFor = null; }
+function closeMenu(refocus) {
+  if (menu.hidden) return;
+  if (refocus) menuFor?.focus(); else if (menu.contains(document.activeElement)) document.activeElement.blur(); // a hidden item would take the next Esc
+  menu.hidden = true; menuFor = null;
+}
 function playPill(b, e) {
   if (tool === 'none' && played.board === b.file) return setTool('select'); // Stop
   const pill = b.lbl.querySelector('.play');
@@ -498,6 +516,7 @@ const esc = () => {
   if (variants?.isOpen()) { variants.closePanel(); syncToolbar(); return; }
   if (layers?.isOpen() || inspector?.isOpen()) { closeDrawers(); syncToolbar(); return; }
   if (full) { setTool('select'); return; }
+  if (tweaks?.isOpen()) { tweaks.toggle(); return; }
   if (tool !== 'select') { setTool('select'); return; }
   if (sel.boards.size || sel.ids.length) { select(); return; }
   post({ type: 'esc' });
@@ -568,7 +587,8 @@ async function onEvent(ev) {
   if (ev.canvas && ev.canvas !== canvas.id) return;
   variants.onEvent(ev); // groups, compare, a board file changed
   if (ev.type === 'cmd') return command(ev);
-  if (ev.type === 'props') return tweaks.refresh(ev.board); // an agent's atelier_props set or reset
+  if (ev.type === 'props') return tweaks.refresh(ev.board, true); // an agent's atelier_props set or reset
+  if (ev.type === 'settings') return tweaks.chosen(ev.tweaksOpen); // opened or closed in another view
   if (ev.type === 'thumb') return ev.error ? boards.thumbFailed(ev.file) : boards.thumbReady(ev.file);
   if (ev.type === 'marks-clear') return marks.clear(ev.by); // a pause, a Take back, drives off
   if (ev.type === 'comments') return comments.reload();
@@ -729,6 +749,7 @@ async function main() {
   if (!known) throw new Error('This canvas is not known to Atelier. Open it again from the canvas button.');
   canvas = await api.json('POST', '/__atelier/open', { path: known.path });
   summary = await api.json('GET', `/__atelier/canvas?canvas=${encodeURIComponent(canvas.id)}`);
+  const settings = await api.json('GET', '/__atelier/settings').catch(() => ({}));
   const n = summary.boards.filter((b) => b.file.endsWith('.dc.html')).length;
   setState('starting', 'Starting Atelier…', `Loading ${n} board${n === 1 ? '' : 's'}`);
   api.events(canvas.id, onEvent, () => boards.wantThumbs({ retry: true }));
@@ -771,7 +792,8 @@ async function main() {
     onClose: () => { if (activeDrawer === 'inspector') activeDrawer = layers?.isOpen() ? 'layers' : null; syncToolbar(); },
     onAddToChat: (c) => capture?.addElement(c.board, c.id, c.label || '', { direct: true }),
   });
-  tweaks = initTweaks({ api, boards, canvas: canvas.id, target: playTarget, onChange: queueView });
+  tweaks = initTweaks({ api, boards, canvas: canvas.id, target: playTarget, onChange: () => { syncTweaks(); queueView(); },
+    onOpen: () => { if (innerWidth < 724) capture.foldTray(); }, onClose: () => $('tb-tweaks').focus({ preventScroll: true }) });
   variants = initVariants({
     layer, canvas: canvas.id, boardsUrl: canvas.boards, boards, camera, page: shown, showPage,
     selected: () => (sel.boards.size === 1 ? [...sel.boards][0] : null), select: (file) => select({ board: file }), tell: post,
@@ -788,7 +810,9 @@ async function main() {
       syncToolbar();
     },
     onPickChange: () => syncToolbar(),
+    onTray: trayTurn,
   });
+  tweaks.chosen(settings.tweaksOpen);
   await scope.restore(); // before the first view-state write, which would drop it
   boards.setBoards(summary.boards);
   const focus = api.params.board && boards.get(api.params.board);
@@ -798,7 +822,7 @@ async function main() {
   comments.reload();
   if (boards.painted()) ready();
   setTimeout(ready, 4000); // never hide the canvas behind the spinner for long
-  addEventListener('resize', () => { if (full) fitSolo(); if (moreOpen) setMoreOpen(false); if (pagePicker.isOpen()) pagePicker.setOpen(false); boards.budget(keep); queueView(); });
+  addEventListener('resize', () => { trayTurn(); if (full) fitSolo(); if (moreOpen) setMoreOpen(false); if (pagePicker.isOpen()) pagePicker.setOpen(false); boards.budget(keep); queueView(); });
 }
 // The Comment tool's open count.
 function badge() {
