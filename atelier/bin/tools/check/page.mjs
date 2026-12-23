@@ -2,7 +2,7 @@
 // It leaves window.__check: look(opts) finds the faults that show in the layout; textsForContrast() and next() hand
 // out the texts to be measured in the screenshot; ids(n) names the tagged elements as atelier_edit does.
 export function install() {
-  const W = innerWidth, H = innerHeight;
+  const W = innerWidth, H = innerHeight, home = scrollY;
   const root = document.getElementById('dc-root');
   const style = (e, pseudo) => getComputedStyle(e, pseudo);
   const clip = (t) => String(t ?? '').replace(/\s+/g, ' ').trim().slice(0, 40);
@@ -62,6 +62,8 @@ export function install() {
   };
   // Scrolls what a person could scroll (never a hidden overflow) until e is in the middle.
   function reveal(e) {
+    // From where the board opened, so what is in sight doesn't depend on what was looked at before.
+    if (pageScrolls('overflowY')) scrollTo({ top: home, behavior: 'instant' });
     for (const [p, s] of clippers(e)) {
       const a = e.getBoundingClientRect(), b = inner(p);
       if (scrolls(s.overflowY) && p.scrollHeight > p.clientHeight && (a.top < b.top || a.bottom > b.bottom || a.bottom > H)) p.scrollBy({ top: (a.top + a.bottom - b.top - b.bottom) / 2, behavior: 'instant' });
@@ -87,17 +89,20 @@ export function install() {
   // ---------- buttons ----------
   const NATIVE = 'a[href], button, input:not([type=hidden]), select, textarea, summary';
   const ROLES = '[role=button], [role=tab], [role=checkbox], [role=switch], [role=radio], [role=link], [role=menuitem]';
-  const clicks = (e) => { const k = Object.keys(e).find((n) => n.startsWith('__reactProps$')); return !!(k && (e[k]?.onClick || e[k]?.onPointerDown)); };
-  const tabStop = (e) => e.hasAttribute('tabindex') && e.tabIndex >= 0;
-  const control = (e) => e.matches(`${NATIVE}, ${ROLES}`) || clicks(e) || tabStop(e);
+  const handlers = (e) => e[Object.keys(e).find((n) => n.startsWith('__reactProps$'))];
+  // A press for sure: what the element is, or says it is, or does on a click.
+  const surely = (e) => e.matches(`${NATIVE}, ${ROLES}`) || !!handlers(e)?.onClick;
+  // Or it answers a press-down or takes the keyboard.
+  const control = (e) => surely(e) || !!handlers(e)?.onPointerDown || (e.hasAttribute('tabindex') && e.tabIndex >= 0);
   // Words beside the link make it part of a sentence; other links beside it are a menu.
   const worded = (n) => /[\p{L}\p{N}]/u.test(n.textContent) && (n.nodeType === 3 || (n.nodeType === 1 && !n.matches('a') && style(n).display === 'inline'));
   const inSentence = (a) => style(a).display === 'inline' && [...a.parentElement.childNodes].some((n) => n !== a && worded(n));
-  // A part of a bigger press area: that one is measured instead.
+  // A part of a bigger press area: that one is measured instead. A box that only takes a press-down or the keyboard
+  // takes in no part that is a press for sure.
   function swallowed(e, min) {
     for (let p = e.parentElement; p && p !== root; p = p.parentElement) {
       if (p.matches('a[href], button, label')) return true;
-      if (!e.matches(NATIVE) && control(p) && p.offsetWidth >= min && p.offsetHeight >= min && p.offsetWidth * p.offsetHeight < (W * H) / 2) return true;
+      if (!e.matches(NATIVE) && (surely(p) || (!surely(e) && control(p))) && p.offsetWidth >= min && p.offsetHeight >= min && p.offsetWidth * p.offsetHeight < (W * H) / 2) return true;
     }
     return false;
   }
@@ -236,8 +241,8 @@ export function install() {
       if (press) faults.push(press);
       const text = isText(e);
       if (!text && !e.matches(NATIVE)) continue;
-      // Where the whole page scrolls sideways, that one line says it.
-      const past = wide || page ? null : pastSide(e);
+      // Where the whole page scrolls sideways, that one line says it; no scroll brings what starts left of it.
+      const past = wide || (page && e.getBoundingClientRect().left >= -1) ? null : pastSide(e);
       if (past) { faults.push(past); continue; }
       if (!text) continue;
       reveal(e);
@@ -248,7 +253,7 @@ export function install() {
     for (const img of document.images) {
       if (img.complete && !img.naturalWidth && img.getAttribute('src')) faults.push({ kind: 'broken', ...who(img), src: img.currentSrc || img.src });
     }
-    scrollTo({ top: 0, behavior: 'instant' });
+    scrollTo({ top: home, behavior: 'instant' });
     const missing = performance.getEntriesByType('resource').filter((r) => r.responseStatus >= 400).map((r) => r.name);
     faults.push(...await lostElsewhere(all));
     return { faults, missing, onlyPicture: onlyPicture(all) };
@@ -350,7 +355,11 @@ export function install() {
         const e = t.e;
         const parts = inSight(t);
         if (!parts.length) { wait.push(t); continue; }
-        if (covered(e)) continue;
+        if (covered(e)) {
+          // Under a bar that stays put: scrolled to for itself first.
+          if (!t.tried) wait.push(t);
+          continue;
+        }
         const free = document.createElement('style');
         free.textContent = '* { pointer-events: auto !important; }';
         document.head.append(free);
@@ -369,6 +378,7 @@ export function install() {
       pending = wait;
       if (out.length || unmeasured.length) { await frames(); return { texts: out, unmeasured, at: { x: scrollX, y: scrollY } }; }
       if (!pending.length) return { texts: [], unmeasured: [] };
+      pending[0].tried = true;
       reveal(pending[0].e);
       await frames();
       // Nothing to scroll brings enough of it in: it is put away, and not on the board.

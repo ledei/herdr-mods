@@ -190,3 +190,25 @@ export const SVG_PICTURE = {
 export const SLIVER = {
   Sliver: page('<p style="color:#999">Pale words</p><div style="height:24px;overflow:hidden"><p style="margin:0;padding-top:20px;font-size:30px;line-height:40px">Nearly all gone</p></div>'),
 };
+
+// ---------- what the new rules must not hide ----------
+
+const framed = (outer, inner) => page(`<div ${outer} style="width:200px;height:100px;background:#ddd"><div ${inner} style="width:24px;height:24px;background:#999">r</div></div>`);
+export const FRAMED = {
+  Tabbed: framed('tabindex="0"', 'role="button"'),
+  Dragged: framed("data-down", 'role="button"'),
+  // A part that only counts by the newer signs still belongs to a press area of that kind.
+  Soft: framed("data-down", 'tabindex="0"'),
+};
+
+/** After the first pair is scrolled to, the second lands under the bar, and can be scrolled on. */
+export const BAR = {
+  Barred: page('<div style="height:1500px"></div><button style="width:20px;height:20px">a1</button><p style="color:#ccc;margin:0">Pale one</p>'
+    + '<div style="height:280px"></div><button style="width:20px;height:20px">b2</button><p style="color:#bbb;margin:0">Pale two</p>'
+    + '<div style="height:900px"></div><div style="position:fixed;left:0;bottom:0;width:390px;height:160px;background:#fff"></div>', { css: grows }),
+};
+
+/** Scrolling to the right never brings what starts left of the page. */
+export const BEFORE_THE_EDGE = {
+  Both: page('<div style="width:600px;height:20px;background:#9cf"></div><p style="margin:0 0 0 -30px;white-space:nowrap">Starts before the edge</p>', { css: loose }),
+};
