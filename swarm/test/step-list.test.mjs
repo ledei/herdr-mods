@@ -556,12 +556,19 @@ test("each kind of question that holds work turns the bar red, another only wait
   assert.deepEqual([list.bar.word === "A question for you", list.calm], [false, "1 question can wait"]);
 });
 
-test("a passed step whose agent works again, or whose second builder has not handed in, is not done", () => {
-  const at = (members, ...posts) => { const r = row(listOf({ plan: { sideQuests: undefined }, record: null, recordRead: undefined, planSteps: [{ id: "1", title: "Colours", workers: Object.keys(members) }], members, owners: { 1: "bo" }, posts }), 1); return [r.mark, r.who]; };
-  const built = (seq, from) => post(seq, from, "done", "It is in."), pass = post(4, "ti", "review", "VERIFIED abc1234 step 1");
-  assert.deepEqual(at({ bo: who({ ...idle, rateLimit: { message: "limit" } }), cy: who(), ti: who(idle, "tester") }, pass), ["now", "@cy builds it"], "@cy is still at work on it");
-  assert.deepEqual(at({ bo: who(idle), cy: who(idle), ti: who(idle, "tester") }, built(2, "bo")), ["rest", "@cy has it, and rests right now"], "@cy has not handed in");
-  assert.deepEqual(at({ bo: who(idle), cy: who(idle), ti: who(idle, "tester") }, built(2, "bo"), built(3, "cy")), ["wait", "Handed in, not tested"], "both have");
+/** Step 1 of a quest without side quests, with these agents on it: [mark, who]. */
+const stepOf = (members, ...posts) => { const r = row(listOf({ plan: { sideQuests: undefined }, record: null, recordRead: undefined, planSteps: [{ id: "1", title: "Colours", workers: Object.keys(members) }], members, owners: { 1: "bo" }, posts }), 1); return [r.mark, r.who]; };
+const passes = post(4, "ti", "review", "VERIFIED abc1234 step 1");
+
+test("a passed step is not done while another agent of it is at work", () => {
+  assert.deepEqual(stepOf({ bo: who({ ...idle, rateLimit: { message: "limit" } }), cy: who(), ti: who(idle, "tester") }, passes), ["now", "@cy builds it"]);
+});
+
+test("without a test result a step is handed in only when both its builders handed in; a pass makes it done, also when one never did", () => {
+  const both = { bo: who(idle), cy: who(idle), ti: who(idle, "tester") }, built = (seq, from) => post(seq, from, "done", "It is in.");
+  assert.deepEqual(stepOf(both, built(2, "bo")), ["rest", "@cy has it, and rests right now"], "@cy has not handed in");
+  assert.deepEqual(stepOf(both, built(2, "bo"), built(3, "cy")), ["wait", "Handed in, not tested"], "both have");
+  assert.deepEqual(stepOf(both, built(2, "bo"), passes), ["done", ""], "the tester decides");
 });
 
 test("the step that needs a stopped one still says it waits for it", () => {

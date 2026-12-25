@@ -996,32 +996,44 @@ test("step list: the line of done steps names only done steps, hides only those,
   }
 });
 
-test("step list: each row draws the sign of its own state and shows its number", async () => {
-  const SIGNS = { Done: [0, "✓"], "At work": [1, ""], "Waits for you": [1, ""], Rests: [1, ""], Paused: [2, ""], Stopped: [1, ""], "Can't go on": [0, "!"], "Between two agents": [0, ""], "Not started": [0, ""] };
-  const seen = new Set();
-  const lists = [
-    LIST({ tasks: STEPS("done", "run", "todo") }),
-    LIST({ tasks: STEPS("done", "run", "todo"), bo: { dialog: { title: "Go?" } } }),
-    LIST({ tasks: STEPS("done", "run", "todo"), bo: { live: { state: "live", status: "idle" } } }),
-    LIST({ tasks: STEPS("done", "run", "todo"), bo: { rateLimit: { message: "limit" } } }),
-    LIST({ tasks: STEPS("done", "run", "todo"), bo: { live: { state: "live", status: "idle" } }, hallView: { sideQuests: [], paused: { by: "you", finishing: [] } } }),
-    LIST({ tasks: STEPS("done", "run", "todo"), bo: { live: { state: "live", status: "idle" } }, posts: [{ seq: 5, ts: 5, from: "coordinator", to: [], kind: "decision", text: "", decision: { kind: "stopped", step: "2", why: "no phone" } }] }),
-    LIST({ tasks: STEPS("done", "run", "todo"), bo: { status: "killed" }, members: { cy: { role: "worker", provider: "claude", workspace: "worktree", status: "working", briefSeq: 1, terminal: "t8", live: { state: "live", status: "idle" } } } }),
-  ];
-  for (const q of lists) {
+test("step list: each row draws the sign of its state, in its own word, colour and form, and shows its number", async () => {
+  // By state: the spoken word, the ring, the fill, and what is inside. The theme here gives each colour its own name.
+  const dot = (c) => `6x6 round ${c}`, bar = "2x6 #muted", SIGNS = {
+    done: ["Done", "#done", "#done", "✓"], now: ["At work", "#accent", null, dot("#accent")], ask: ["Waits for you", "#blocked", null, dot("#blocked")],
+    rest: ["Rests", "#muted", null, dot("#muted")], pause: ["Paused", "#muted", null, bar, bar], stop: ["Stopped", "#dim", null, "6x1.5 #muted"],
+    off: ["Can't go on", "#blocked", null, "!"], wait: ["Between two agents", "#accent", null], todo: ["Not started", "#dim", null],
+  };
+  const drawn = (n) => {
+    const of = (el, name) => el.calls.find((c) => c[0] === name)?.[1] ?? null;
+    return [sayOf(n), of(n, "border_color"), of(n, "bg"), ...n.children.map((c) => (typeof c === "string" ? c : [`${of(c.__node, "w")}x${of(c.__node, "h")}`, ...(of(c.__node, "rounded") ? ["round"] : []), of(c.__node, "bg")].join(" ")))];
+  };
+  const idle = { live: { state: "live", status: "idle" } }, cy = { role: "worker", provider: "claude", workspace: "worktree", status: "working", briefSeq: 1, terminal: "t8", ...idle };
+  const post = (from, kind, over = {}) => ({ seq: 5, ts: 5, from, to: [], kind, text: "", ...over }), seen = new Set();
+  for (const [marks, over] of [
+    ["done now todo", {}],
+    ["done ask todo", { bo: { dialog: { title: "Go?" } } }],
+    ["done rest todo", { bo: idle }],
+    ["done off todo", { bo: { rateLimit: { message: "limit" } } }],
+    ["done pause todo", { bo: idle, hallView: { sideQuests: [], paused: { by: "you", finishing: [] } } }],
+    ["done stop todo", { bo: idle, posts: [post("coordinator", "decision", { decision: { kind: "stopped", step: "2", why: "no phone" } })] }],
+    ["done wait todo", { bo: { status: "killed" }, members: { cy } }],
+    // Without side quests no step has parts: handed in, and nobody has tested it.
+    ["todo wait todo", { bo: idle, plan: { sideQuests: undefined }, record: null, posts: [post("bo", "done", { text: "It is in." })] }],
+  ]) {
     const { view, cx, hooks } = await setup();
     try {
-      const at = opened(view, cx, q), el = at();
-      walk(el, (n) => {
-        if (!n.calls.some((c) => c[0] === "role" && c[1] === "image")) return;
-        const says = sayOf(n), [shapes, glyph] = SIGNS[says];
-        seen.add(says);
-        assert.deepEqual([n.children.filter((c) => typeof c !== "string").length, n.children.filter((c) => typeof c === "string").join("")], [shapes, glyph], says);
+      const q = LIST({ tasks: STEPS("done", "run", "todo"), ...over }), rows = q.list.groups.flatMap((g) => g.rows), el = opened(view, cx, q)();
+      assert.equal(rows.map((r) => r.mark).join(" "), marks);
+      rows.forEach((r, i) => {
+        const at = byId(el, `steps-row-0-${i}`), signs = [];
+        walk({ __node: at }, (n) => { if (n.calls.some((c) => c[0] === "role" && c[1] === "image")) signs.push(drawn(n)); });
+        assert.deepEqual(signs, [SIGNS[r.mark]], `${marks}: row ${i + 1}`);
+        assert.match(wordsIn(at), new RegExp(`(^|\\| )${i + 1} \\| Part ${i + 1}( \\||$)`));
+        seen.add(r.mark);
       });
-      assert.match(wordsIn(byId(el, "qp-open")), /\| 2 \| Part 2 \|.*\| 3 \| Part 3/);
     } finally { hooks.deregister(); }
   }
-  assert.deepEqual([...seen].sort(), Object.keys(SIGNS).sort(), "every sign was drawn");
+  assert.deepEqual([...seen].sort(), Object.keys(SIGNS).sort(), "every state was drawn");
 });
 
 test("step list: the bar of a small quest fills one piece for each done step, and no other", async () => {
