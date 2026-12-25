@@ -842,7 +842,8 @@ export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordina
   // has read past it (their own post moves lastReadSeq).
   const due = (p, name) => {
     if (!chat) return (name === 'coordinator' || Boolean(p.to?.includes(name))) && postNeedsAction(p);
-    const toIt = name === 'coordinator' ? p.held || p.to?.includes(name)
+    // What an agent asks of nobody by name is for the coordinator, or nobody would ever hear it.
+    const toIt = name === 'coordinator' ? p.held || p.to?.includes(name) || (!p.to?.length && Boolean(members[p.from]))
       : p.to?.includes(name) && (!p.held || chat.handed.includes(`${p.seq}/${name}`));
     return Boolean(toIt) && asksInChat(p) && ![...chat.waiting, ...chat.held].some((w) => w.seq === p.seq && w.to === name);
   };

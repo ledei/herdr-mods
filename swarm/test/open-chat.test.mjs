@@ -935,3 +935,18 @@ test('a quest that was running before the open chat has a run.json without its f
   await s.rests('risk');
   assert.equal(s.got('risk').length, 1);
 });
+
+test("alarm: what an agent asks of nobody by name is the coordinator's: a question, a please, a blocked post", async () => {
+  const { s, unread, open } = await quiet();
+  await s.post('map', [], 'Thanks, all done.');
+  assert.deepEqual(await open(), []);
+  const asks = [];
+  for (const [text, kind] of [['which one?'], ['please look at it'], ['I cannot go on without a key', 'blocked']]) asks.push((await s.post('map', [], text, kind)).seq);
+  assert.deepEqual(await open(), asks);
+  assert.deepEqual(await unread(), {}, 'nobody else is asked');
+  s.edit((p) => { p.stage = 'forge'; });
+  assert.deepEqual(await open(), asks, 'after the approval too');
+  const members = { map: { status: 'working', terminal: 't11' } };
+  const chat = { waiting: [], held: [], handed: [], released: [] };
+  assert.equal(diagnoseStall({ members, posts: [{ from: 'council', seq: 4, to: [], kind: 'message', text: 'Please wait.' }], chat }), null, 'only an agent');
+});
