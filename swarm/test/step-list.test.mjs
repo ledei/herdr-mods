@@ -358,6 +358,7 @@ test("a fault that was found stays a fault when a later test cannot be done, unt
   assert.equal(who1(no, says(4, "VERIFIED abc1234 whole quest"), says(5, "INCONCLUSIVE abc1235 whole quest")), fault, "the step itself never passed");
   assert.equal(who1(no, post(4, "bo", "done", "Mended."), says(5, "INCONCLUSIVE abc1235 step 1 no phone")), none, "handed in again");
   assert.equal(who1(no, post(4, "bo", "done", "Step 2 is in."), says(5, "INCONCLUSIVE abc1235 step 1 no phone")), fault, "that was another step");
+  for (const text of ["The step is in.", "Steps 3, 1 and 4 are in.", "Step 1."]) assert.equal(who1(no, post(4, "bo", "done", text), says(5, "INCONCLUSIVE abc1235 step 1 no phone")), none, text);
   assert.equal(who1(no, says(4, "VERIFIED abc1235 step 1"), says(5, "INCONCLUSIVE abc1236 step 1 no phone")), none, "it passed in between");
   assert.equal(who1(no, post(4, "bo", "done", "Mended.")), fault, "handed in again says nothing about the last test");
 });

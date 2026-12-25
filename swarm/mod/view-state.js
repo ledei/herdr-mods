@@ -312,10 +312,9 @@ function recordedDone(selected, id, builds) {
 
 /**
  * The newest test result about a plan step, from whichever tester: `pass` true, false or null (none yet), and `noAt`, the
- * number of the post that failed it; for the step list also `unclear`, the test could not be done and
- * no fault was found since the step was last handed in, and `passAt`, the number of the pass. A result
- * that names no step counts when it is from one of the step's own testers; one of theirs for the whole quest only takes a
- * pass back (lib/verdicts.mjs covers a step with it only after that step's own pass). As there, a commit that was passed
+ * number of the post that failed it; for the step list also `unclear`, the test could not be done and no
+ * fault was found since the step was last handed in, and `passAt`, the number of the pass. A result that names
+ * no step counts when it is from one of the step's own testers; one of theirs for the whole quest only takes a pass back (lib/verdicts.mjs covers a step with it only after that step's own pass). As there, a commit that was passed
  * is not put in doubt by an INCONCLUSIVE, and from somebody whose results are saved only a saved pass counts.
  */
 function stepResult(posts, members, id, builders, testers) {
@@ -349,8 +348,8 @@ function stepResult(posts, members, id, builders, testers) {
 
 /** Whether a builder's done post can be about step `id`: it names that step, or none. */
 function handsIn(text, id) {
-  const named = [...String(text ?? "").matchAll(/\bsteps? +([\w.-]*\w)/gi)].map((m) => m[1].toLowerCase());
-  return !named.length || named.includes(String(id).toLowerCase());
+  const named = (String(text ?? "").match(/\bsteps? +\d\w*(?:(?:,| and|, and) +\d\w*)*/gi) ?? []).flatMap((x) => x.match(/\d\w*/g));
+  return !named.length || named.includes(String(id));
 }
 
 /** A worker whose latest post is kind "done" and who is idle again has finished: the Hearth, not the desk. */
