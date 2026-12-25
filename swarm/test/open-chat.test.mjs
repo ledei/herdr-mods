@@ -430,6 +430,42 @@ test('a chat that only got the terminal number of a seat takes no seat there', a
   assert.equal(fs.existsSync(path.join(path.dirname(members), 'alive-risk.json')), false);
 });
 
+/** Says that `terminal` hosts the chat `chat`, whose host is this process. */
+const hosts = (s, terminal, chat) => {
+  const dir = path.join(s.appHome, 'data', 'herdr-chat', 'chats');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `${chat}.json`), JSON.stringify({ chat, terminal, pid: process.pid, startedAt: 1 }));
+};
+const knownAs = (s, name, chatId) => {
+  const members = path.join(s.appHome, 'data', 'herdr-swarm', s.id(), 'members.json');
+  const data = JSON.parse(fs.readFileSync(members, 'utf8'));
+  data.members[name].chatId = chatId;
+  fs.writeFileSync(members, JSON.stringify(data));
+};
+
+test('a caller that cannot be identified takes no seat that names a chat', async () => {
+  const s = await table();
+  knownAs(s, 'risk', 'c-risk');
+  await s.make(s.terminal('risk')).tick();
+  assert.equal(fs.existsSync(path.join(s.appHome, 'data', 'herdr-swarm', s.id(), 'alive-risk.json')), false);
+});
+
+test('what waits is never typed into a terminal that another chat has by now', async () => {
+  const s = await table();
+  s.status('blocked', 'risk');
+  const { seq } = await s.post('map', 'risk', 'one');
+  knownAs(s, 'risk', 'c-risk');
+  hosts(s, s.terminal('risk'), 'c-other');
+  s.status('done', 'risk');
+  await s.make(s.terminal('ux'), { hostCommandRe: /./ }).tick();
+  assert.deepEqual(s.got('risk'), []);
+  assert.deepEqual(waiting(s), [`${seq}>risk`]);
+  hosts(s, s.terminal('risk'), 'c-risk');
+  fs.rmSync(path.join(s.appHome, 'data', 'herdr-chat', 'chats', 'c-other.json'));
+  await s.make(s.terminal('ux'), { hostCommandRe: /./ }).tick();
+  assert.equal(s.got('risk').length, 1);
+});
+
 test('dropped: a killed member and what is older than a newcomer\'s brief; reading the board drops nothing', async () => {
   const s = await table();
   await s.busy('risk', 'ux');
