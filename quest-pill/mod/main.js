@@ -1,10 +1,11 @@
 // Quest pill: a floating pill showing the quest (swarm) of the focused chat.
-// Reads shared("swarm.quest"), published by the swarm mod, keyed by '<terminal>|<cwd>'. No timers except the 4 s "completed" hold.
+// Reads shared("swarm.quest"), published by the swarm mod, keyed by '<terminal>|<cwd>'. No timers except the 4 s "completed" hold and the 6 s question.
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { agents, appHome, exec, focused, notify, setShared, shared, terminals, theme } from "herdr";
 
 const COMPLETED_MS = 4000;
+const ASK_MS = 6000; // how long "Close all agents?" waits for an answer
 const REVIEW = "Waiting for your review"; // the Keep stage: the work is in, the person reviews it
 const NOT_CLOSED = "swarm.notclosed"; // the Quest panel's card for a quest whose records could not be copied
 
@@ -36,6 +37,7 @@ const MAX_W = 480;
 // The frame pads 6 px above and below, so a button taller than the row overflows it by the difference.
 const FRAME_GAP = 5, FRAME_PAD_V = 6, BUTTON_R = 99;
 const ROW_H = 26, BUTTON_H = ROW_H + 2 * (FRAME_PAD_V - FRAME_GAP), EDGE_PAD = FRAME_GAP - 1;
+const NOT_YET_W = 122; // "Not yet" lies where "Complete quest" was, and is at least as wide
 const firstLine = (x) => String(x ?? "").split("\n")[0];
 
 // The step bar. The row is MAX_W at most and only the title gives way, so the bar gets what the rest leaves: the steps
@@ -77,6 +79,7 @@ export default class QuestPill extends View {
     this.errorBy = {};
     this.busyBy = {};
     this.blockedBy = {}; // a partial kill kept data: Complete quest stays off
+    this.ask = null; // { id, key, task } while "Close all agents?" shows, for that quest in that chat
     this.done = null; // { key, title } while the "Quest completed" state shows, in the chat that completed it
     this.hiddenSwarm = null; // just completed: ignore its stale entry until the publisher drops it
     this.hideTask = null;
@@ -85,6 +88,7 @@ export default class QuestPill extends View {
 
   async close() {
     this.closed = true;
+    this.endAsk();
     this.hideTask?.cancel();
     this.hideTask = null;
   }
@@ -99,6 +103,25 @@ export default class QuestPill extends View {
 
   forgetNotClosed(id) {
     if (shared(NOT_CLOSED)?.swarmId === id) setShared(NOT_CLOSED, null);
+  }
+
+  /** The first press on Complete quest: it closes every agent, so it asks once more, in place. */
+  askFirst(q, cx) {
+    this.endAsk();
+    const ask = { id: q.swarmId, key: chatKey() };
+    ask.task = cx.timer.after(ASK_MS, (cx) => { if (this.ask === ask) this.notYet(cx); });
+    this.ask = ask;
+    cx.notify();
+  }
+
+  endAsk() {
+    this.ask?.task.cancel();
+    this.ask = null;
+  }
+
+  notYet(cx) {
+    this.endAsk();
+    cx.notify();
   }
 
   complete(q, cx) {
@@ -183,14 +206,31 @@ export default class QuestPill extends View {
     return h_flex().h(ROW_H).pl(EDGE_PAD).pr(pr).gap(10).items_center().max_w(MAX_W);
   }
 
+  /** "Close all agents?" in the row's place. The pointer leaving is heard by the row, which stays, not by a button. */
+  question(t, q) {
+    return this.shell().id("quest-pill").on_hover((over, cx) => { if (!over) this.notYet(cx); })
+      .child(div().flex_none().text_size(12).font_semibold().text_color(t.foreground).child("Close all agents?"))
+      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(q.title))
+      .child(h_flex().id("qp-complete-yes").h(BUTTON_H).px(14).rounded(BUTTON_R).items_center().flex_none()
+        .bg(t.solid).text_size(12).font_semibold().text_color(t.solid_foreground)
+        // The row is centred and changes width, so this can come under the pointer: a double click is no answer.
+        .on_click((e, cx) => { if (e.click_count > 1) return; this.endAsk(); this.complete(q, cx); })
+        .child("Complete quest"))
+      .child(h_flex().id("qp-not-yet").h(BUTTON_H).min_w(NOT_YET_W).px(14).rounded(BUTTON_R).items_center().justify_center().flex_none()
+        .hover((s) => s.bg(t.hover)).text_size(12).text_color(t.foreground)
+        .on_click((_e, cx) => this.notYet(cx))
+        .child("Not yet"));
+  }
+
   render(_cx) {
     const t = theme();
+    const q = this.quest(), ask = this.ask;
+    if (ask && !(q?.planDone && q.complete && q.swarmId === ask.id && ask.key === chatKey())) this.endAsk();
     if (this.done && this.done.key === chatKey()) {
       return this.shell().id("quest-pill").child(div().text_size(12).text_color(t.done).child("✓"))
         .child(div().text_size(12).font_semibold().text_color(t.foreground).child("Quest completed"))
         .child(div().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(`${this.done.title} removed`));
     }
-    const q = this.quest();
     if (!q) return div();
     const id = q.swarmId;
     const total = q.totalCount;
@@ -211,6 +251,8 @@ export default class QuestPill extends View {
       return err ? v_flex().gap(6).child(pill).child(err) : pill;
     }
 
+    if (this.ask) return err ? v_flex().gap(6).child(this.question(t, q)).child(err) : this.question(t, q);
+
     if (q.planDone) {
       // A plan can end with steps that are not done (stopped, a failed check, the report): no tick, and the count says so.
       const all = q.doneCount === total, stopped = q.steps.filter((s) => s.status === "stopped").length;
@@ -224,7 +266,7 @@ export default class QuestPill extends View {
         const off = this.busyBy[id] || this.blockedBy[id];
         pill.child(h_flex().id("qp-complete").h(BUTTON_H).px(14).rounded(BUTTON_R).items_center().flex_none()
           .bg(off ? t.raised : t.solid).text_size(12).font_semibold().text_color(off ? t.dim : t.solid_foreground)
-          .when(!off, (b) => b.on_click((_e, cx) => this.complete(q, cx)))
+          .when(!off, (b) => b.on_click((_e, cx) => this.askFirst(q, cx)))
           .child(this.busyBy[id] ? "Completing…" : "Complete quest"));
       }
       return err ? v_flex().gap(6).child(pill).child(err) : pill;
