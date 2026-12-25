@@ -1712,20 +1712,22 @@ test("when a quest can be ended: one rule for Complete quest in the pill and the
     assert.equal(read([built, no], { stage: "keep", members: { fixer: who("fixer", "worker", over) } }).offers, false, JSON.stringify(over));
   }
   assert.deepEqual(read([built, no], { stage: "keep" }), { offers: true, steps: ["pending"], failed: 1 });
-  assert.equal(read([built, no]).offers, true, "older quest, failed check");
-  assert.equal(read([built, no], { rules: 1 }).offers, false, "new rules, before the report");
+  assert.equal(read([built, no]).offers, false, "before the report");
+  // A quest from before the stages has no report to wait for: its steps decide.
+  assert.equal(read([built, no], { stage: null }).offers, true, "older quest, failed check");
+  assert.equal(read([built, no], { rules: 1, stage: null }).offers, false, "new rules: a failed check holds");
   // A builder that never handed in is not a failed check.
-  assert.equal(read([], { members: { b1: who("b1", "worker", { live: { state: "finished", status: null } }) } }).offers, false);
+  assert.equal(read([], { stage: null, members: { b1: who("b1", "worker", { live: { state: "finished", status: null } }) } }).offers, false);
   // A stopped step: the way out under the new rules.
   const stop = at(4, "coordinator", "decision", "Stopped step 1.", { decision: { kind: "stopped", step: 1 } });
-  assert.deepEqual(read([built, no, stop], { rules: 1 }), { offers: true, steps: ["stopped"], failed: 0 });
+  assert.deepEqual(read([built, no, stop], { rules: 1, stage: null }), { offers: true, steps: ["stopped"], failed: 0 });
   // No step list in the plan: the steps are the agents', and the same rule holds.
-  assert.equal(read([built], { planSteps: [] }).offers, false, "the tester's own step has nothing handed in");
-  assert.equal(read([built, no], { planSteps: [] }).offers, true, "older quest, failed check");
+  assert.equal(read([built], { planSteps: [], stage: null }).offers, false, "the tester's own step has nothing handed in");
+  assert.equal(read([built, no], { planSteps: [], stage: null }).offers, true, "older quest, failed check");
   assert.equal(read([built, no], { planSteps: [], stage: "keep" }).offers, true);
-  assert.equal(read([built, at(3, "t1", "done")], { planSteps: [] }).offers, true);
+  assert.equal(read([built, at(3, "t1", "done")], { planSteps: [], stage: null }).offers, true);
   // A question is accepted at the Keep, not before.
-  assert.equal(read([built, at(3, "t1", "done")], { plan: { recipe: "question" } }).offers, false);
+  assert.equal(read([built, at(3, "t1", "done")], { plan: { recipe: "question" }, stage: null }).offers, false);
   assert.equal(read([built, at(3, "t1", "done")], { plan: { recipe: "question" }, stage: "keep" }).offers, true);
 });
 

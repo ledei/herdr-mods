@@ -1184,7 +1184,7 @@ test("real swarm_plan via the CLI: the coordinator terminal comes from members.j
     assert.ok(planOut);
     const snap = call("studio", "real1", tmp, "t77");
     assert.equal(snap.selected.coordinatorTerminal, "t77");
-    const sel = { ...snap.selected, posts: [{ seq: 1, from: "dev", kind: "done", text: "done" }] };
+    const sel = { ...snap.selected, plan: { ...snap.selected.plan, stage: "keep" }, posts: [{ seq: 1, from: "dev", kind: "done", text: "done" }] };
     assert.equal(questSummary(sel, [], ["t77"]).complete, true, "coordinator chat gets the button");
     assert.equal(questSummary(sel, [], ["t5"]).complete, false, "another chat does not");
     // the index row falls back to the members coordinator terminal too

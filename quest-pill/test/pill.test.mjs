@@ -431,12 +431,15 @@ test('Complete quest is offered for a question only once its report is out', () 
   assert.equal(offered({ recipe: 'question' }), false);
   assert.equal(offered({ recipe: 'question', stage: 'keep' }), true);
   assert.equal(offered({ stage: 'archive' }), false, 'no plan file, only readers: a question');
-  assert.equal(offered({ workspace: 'worktree' }), true, 'somebody wrote: not a question');
-  assert.equal(offered({ recipe: 'build' }), true);
+  // Without a stage there is no report to wait for, so only a question is held back.
+  assert.equal(offered({ recipe: 'question', stage: null }), false);
+  assert.equal(offered({ stage: null }), false);
+  assert.equal(offered({ workspace: 'worktree', stage: null }), true, 'somebody wrote: not a question');
+  assert.equal(offered({ recipe: 'build', stage: null }), true);
 });
 
 test('a plan of only testers is work to accept, not a question', () => {
-  const selected = { swarmId: 's', coordinatorTerminal: 't1', plan: { stage: 'forge' }, planSteps: [{ id: 1, title: 'Check it', workers: ['map'] }],
+  const selected = { swarmId: 's', coordinatorTerminal: 't1', plan: {}, planSteps: [{ id: 1, title: 'Check it', workers: ['map'] }],
     members: { map: { status: 'killed', workspace: 'reviewer', role: 'verifier' } }, posts: [{ from: 'map', kind: 'done', text: 'VERIFIED.' }] };
   assert.equal(questSummary(selected, assignBays(selected).workers, ['t1']).complete, true);
 });

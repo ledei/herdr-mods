@@ -92,6 +92,23 @@ export function planFileOf(plan) {
   return null;
 }
 
+/** Who owns each step of a plan's markdown file, by the step's number (parseSteps in lib/gate.mjs reads the same lines). */
+export function stepOwners(text) {
+  const owners = {};
+  let id = null, fence = null;
+  for (const line of String(text ?? "").split("\n")) {
+    const mark = /^\s*(```|~~~)/.exec(line)?.[1];
+    if (mark) { if (!fence) fence = mark; else if (mark === fence) fence = null; continue; }
+    if (fence) continue;
+    const head = /^#{2,4}\s+(?:step\s*)?(\d+)\s*[.):\-]?\s*(.*)$/i.exec(line);
+    if (head) { id = head[1]; continue; }
+    if (/^#{1,4}\s/.test(line)) { id = null; continue; }
+    const owner = id && /^\s*(?:[-*]\s*)?\**\s*owner\s*\**\s*:\s*\**\s*(.*?)\s*$/i.exec(line);
+    if (owner) owners[id] = owner[1].replace(/[`*@]/g, "").trim().toLowerCase();
+  }
+  return owners;
+}
+
 /** Markdown for a quest with no plan file: its goal, then each worker's brief. Empty string when it has neither. */
 export function planBriefMarkdown(goal, tasks) {
   const parts = [];
@@ -234,7 +251,43 @@ function notPassed(posts, name, m) {
 }
 
 /** Whose step is a check and not a building step, and whose result a step waits for (isChecker in lib/agents.mjs). */
-const isChecker = (m) => m?.workspace === "reviewer" && /^(verifier|tester|reviewer|judge)\b/i.test(String(m.role || "").trim());
+const CHECKS = /^(verifier|tester|reviewer|judge)\b/i;
+const isChecker = (m) => m?.workspace === "reviewer" && CHECKS.test(String(m.role || "").trim());
+/** Only reads: a researcher, a challenger. */
+const isReader = (m) => m?.workspace === "reviewer" && !isChecker(m);
+
+/**
+ * Who the plan gives a step to, also somebody who was never started: `builds` when that is somebody who builds, and
+ * `finishes(name)`, whether that agent's word can finish it. A reader's can't when the step is somebody else's; a
+ * coordinator in a step changes nothing. `selected.owners` is stepOwners of the plan file, null until it is read.
+ */
+function stepTeam(selected, id, workers) {
+  const members = selected.members ?? {}, plan = selected.plan ?? {}, low = (name) => String(name).toLowerCase();
+  const memberOf = (name) => members[name] ?? members[Object.keys(members).find((n) => low(n) === name)];
+  const leads = (name) => name === "coordinator" || memberOf(name)?.role === "coordinator";
+  const doer = (name) => {
+    const m = memberOf(name);
+    return !leads(name) && (m ? !isReader(m) && !isChecker(m) : !CHECKS.test(plan.agents?.[low(name)]?.role ?? ""));
+  };
+  const listed = Array.isArray(plan.building) ? plan.building.find((b) => String(b?.id) === id) : null;
+  const owners = [selected.owners?.[id], ...(listed?.owners ?? [])].filter(Boolean).map(low).filter((name) => !leads(name));
+  const others = workers.some(doer);
+  const readersOwn = selected.owners !== null && !others && (owners.length ? (name) => owners.includes(low(name)) : () => !listed);
+  return { builds: Boolean(listed) || others || owners.some(doer), finishes: (name) => !isReader(members[name]) || Boolean(readersOwn && readersOwn(name)) };
+}
+
+/**
+ * What the engine's record (side-quests.json, `selected.record`) says about a step of a quest with side quests: done with
+ * every lane it has. Null when the posts decide: no side quests, or a step that builds nothing and is in none of them. A
+ * building step that the record does not name, or a record that cannot be read, is not done.
+ */
+function recordedDone(selected, id, builds) {
+  if (!selected.plan?.sideQuests) return null;
+  const tasks = selected.record?.tasks, task = Array.isArray(tasks) ? tasks.find((t) => String(t?.id) === id) : null;
+  if (!task) return builds ? false : null;
+  const lanes = Object.values(task.lanes ?? {});
+  return lanes.length > 0 && lanes.every((lane) => lane?.state === "done");
+}
 
 /**
  * The newest test result about a plan step, from whichever tester: `pass` true, false or null (none yet), and `noAt`, the
@@ -571,6 +624,7 @@ function workOutProgress(selected, workerNodes) {
  * The plan file's steps (`selected.planSteps`, each with the workers doing it), their status from those workers' raw
  * member records: blocked while one is blocked, working while one works, done once one posted done or merged proof.
  * The newest test result for the step overrules that (stepResult): not a pass, and it is not done; a pass, and it is.
+ * A reader finishes only a step of its own (stepTeam), and with side quests the engine's record decides (recordedDone).
  * Under the new rules (plan.rules) a building step with a tester is not done before there is one. Whoever is at work and
  * has handed in nothing since their last brief, or a builder since the check failed, is at work on it, whatever they
  * posted before.
@@ -636,11 +690,13 @@ function planStepProgress(selected, planSteps) {
     const { pass, noAt } = stepResult(said, members, s.id ?? i + 1, builders, testers);
     const states = names.map((w) => stateOf(w, builders.includes(w) ? noAt : undefined));
     busy ||= states.some((x) => x.atWork);
+    const { builds, finishes } = stepTeam(selected, String(s.id ?? i + 1), workers);
+    const recorded = recordedDone(selected, String(s.id ?? i + 1), builds);
     const unchecked = Boolean(selected?.plan?.rules) && pass === null && builders.length > 0 && testers.length > 0;
     const was = states.some((x) => x.blocked) ? "blocked"
       : states.some((x) => x.working && !x.trouble) ? "working"
         : states.some((x) => x.working || x.died) ? "blocked" // it died at work
-          : pass === true || (pass === null && !unchecked && states.some((x) => x.done)) ? "done"
+          : (recorded === null ? pass === true || (pass === null && !unchecked && states.some((x, j) => x.done && finishes(names[j]))) : recorded && pass !== false) ? "done"
             : states.some((x) => x.trouble) ? "blocked"
               : "pending";
     const stopHolds = (which) => {
@@ -652,7 +708,7 @@ function planStepProgress(selected, planSteps) {
     const owner = names.find((w, j) => states[j].working && !states[j].trouble) || (status === "blocked" && names.find((w, j) => states[j].trouble)) || workers[workers.length - 1] || null;
     // Held by its check alone: it failed, or the work is handed in and none came. In an older quest that holds nobody.
     const held = status !== "done" && status !== "stopped";
-    const failed = held && pass === false, handedIn = held && builders.length > 0 && builders.every((w) => states[names.indexOf(w)].done);
+    const failed = held && pass === false, handedIn = held && builders.some(finishes) && builders.every((w) => states[names.indexOf(w)].done);
     return { id: `step-${s.id ?? i + 1}`, title: s.title || `Step ${s.id ?? i + 1}`, owner, status, ...(via ? { via } : {}), ...(failed ? { failed } : {}), ...(handedIn ? { handedIn } : {}) };
   });
   const inStep = new Set(planSteps.flatMap((s) => (Array.isArray(s.workers) ? s.workers : [])));
@@ -677,12 +733,15 @@ function planOver(selected, { steps, busy }) {
   return steps.every((s) => (s.status === "done" && s.via !== "review") || s.status === "stopped" || (!selected.plan?.rules && (s.failed || s.handedIn)));
 }
 
-// A question has an answer to accept at the Keep, not work: the recipe says so, or only readers took part and there is no plan.
+// Only with the report in (the Keep). A quest from before the stages has no such moment: there every step decides, but a
+// question has an answer to accept, not work: the recipe says so, or only readers took part and there is no plan.
 function offersEnd(selected, progress) {
+  if (!planOver(selected, progress)) return false;
+  if (typeof selected.plan?.stage === "string") return selected.plan.stage === "keep";
   const took = Object.values(selected.members ?? {});
   const question = selected.plan?.recipe === "question"
     || (!selected.plan?.recipe && !selected.planSteps?.length && took.length > 0 && took.every((m) => m.workspace === "reviewer"));
-  return planOver(selected, progress) && (!question || gateOf(selected.plan).stage === "keep");
+  return !question;
 }
 
 /**
