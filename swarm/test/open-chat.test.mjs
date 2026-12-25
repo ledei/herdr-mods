@@ -834,8 +834,8 @@ test('alarm: a held post counts for the coordinator alone, and after its release
   assert.deepEqual((await stall()).unreadMentions, { map: [seq] });
 });
 
-test('alarm: an answer about a version never counts, and older rules count as before', async () => {
-  const answer = { from: 'map', seq: 3, to: ['coordinator'], kind: 'message', text: 'v2 change, can you fix it?', version: { n: 2 } };
+test('alarm: a fine answer about a version never counts, and older rules count as before', async () => {
+  const answer = { from: 'map', seq: 3, to: ['coordinator'], kind: 'message', text: 'v2 fine, can you see that I ran it?', version: { n: 2, verdict: 'fine' } };
   const members = { map: { status: 'working', terminal: 't11' }, risk: { status: 'working', terminal: 't12' } };
   const chat = { waiting: [], held: [], handed: [], released: [] };
   assert.equal(diagnoseStall({ members, posts: [answer], chat }), null);
@@ -956,4 +956,12 @@ test('alarm: what the person writes needs an answer from whom it names, whatever
   const { seq } = await s.srv.personPost(s.id(), 'Fix step 3', { to: ['map'] });
   assert.deepEqual(await unread(), { map: [seq] });
   assert.deepEqual(await open(), [seq]);
+});
+
+test("alarm: a change to a version needs the coordinator's answer, whatever words it uses; a fine one needs none", () => {
+  const members = { map: { status: 'working', terminal: 't11' } };
+  const chat = { waiting: [], held: [], handed: [], released: [] };
+  const answer = (verdict) => ({ from: 'map', seq: 3, to: ['coordinator'], kind: 'message', text: `v2 ${verdict}, step 2 is wrong`, version: { n: 2, verdict } });
+  assert.deepEqual(diagnoseStall({ members, posts: [answer('change')], chat })?.unaddressedSeqs, [3]);
+  assert.equal(diagnoseStall({ members, posts: [answer('fine')], chat }), null);
 });
