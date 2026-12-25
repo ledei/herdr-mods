@@ -851,3 +851,74 @@ test('alarm: the watchdog of a rules 2 quest says nothing about thanks', async (
   await s.srv.runWatchdogTick();
   assert.deepEqual(s.posts().slice(before).filter((p) => p.kind === 'stall'), []);
 });
+
+const QUOTED = 'Step 2 says "@risk checks the lock". Is @ux sure?';
+
+test("the person's receiver: given beside the text it replaces the names in it, and the coordinator always hears", async () => {
+  for (const rules of [2, undefined]) {
+    const s = await table();
+    s.edit((p) => { p.rules = rules; });
+    s.status('working', 'map', 'coordinator');
+    const to = async (receivers) => {
+      s.sent.length = 0;
+      await s.srv.personPost(s.id(), QUOTED, receivers && { to: receivers });
+      return [s.last().to, s.sent.map((x) => x.to), s.last().also];
+    };
+    const t = (...names) => names.map(s.terminal);
+    assert.deepEqual(await to(['coordinator']), [['coordinator'], t('coordinator'), undefined]);
+    assert.deepEqual(await to(['@Map']), [['coordinator', 'map'], t('coordinator', 'map'), undefined]);
+    assert.deepEqual((await to(['all']))[0], ['coordinator', 'map', 'risk', 'ux', 'doubter']);
+    assert.deepEqual((await to(null))[0], ['coordinator', 'ux'], 'not given: the names in the text, as before');
+  }
+});
+
+test("the person's receiver: one that nobody has, or none, is refused with the names there are and the text, and nothing is saved", async () => {
+  const s = await table();
+  await s.call('swarm_kill', { name: 'ux' });
+  const before = s.posts().length;
+  s.sent.length = 0;
+  for (const to of [['nobody'], ['map', 'nobody'], ['ux'], [], 'map']) {
+    await assert.rejects(s.srv.personPost(s.id(), QUOTED, { to }), (e) => /coordinator, map, risk, doubter, or all/.test(e.message) && e.message.endsWith(QUOTED), JSON.stringify(to));
+  }
+  assert.deepEqual([s.posts().length, s.sent.length], [before, 0]);
+});
+
+test('post-person --to on the command line: the receivers beside the text', async () => {
+  const s = await table();
+  const p = processes(s);
+  for (const name of ['map', 'risk', 'ux', 'coordinator']) p.write(name, 'idle');
+  const cli = (...args) => JSON.parse(spawnSync(process.execPath, [BIN, 'post-person', s.id(), ...args], { env: { ...p.env, HC_TERMINAL_ID: 't77' }, encoding: 'utf8' }).stdout);
+  assert.deepEqual(cli('--to', 'map, @risk', QUOTED).data.mentions, ['coordinator', 'map', 'risk']);
+  assert.equal(s.last().text, QUOTED);
+  const no = cli('--to', '', 'keep this');
+  assert.equal(no.ok, false);
+  assert.match(no.error, /coordinator, map, risk, ux, doubter[\s\S]*keep this/);
+});
+
+test('the brief tells a researcher of a rules 2 quest that they are the expert on what they read', async () => {
+  for (const [rules, role, told] of [[2, 'researcher', true], [2, 'reviewer', false], [1, 'researcher', false]]) {
+    const s = setup();
+    await s.start([]);
+    s.edit((p) => { p.rules = rules; });
+    await s.add('map', { role });
+    assert.equal(/you are the expert on what you read[^\n]*correct/i.test(s.got('map')[0]), told, `rules ${rules}, ${role}`);
+  }
+});
+
+test('the Council opening of a rules 2 quest says how the open chat works; an older quest reads as before', async () => {
+  for (const rules of [2, 1]) {
+    const s = setup();
+    await s.start(['map', 'risk']);
+    s.edit((p) => { p.rules = rules; });
+    for (const name of ['map', 'risk']) await s.post(name, 'coordinator', `${name} found it`, 'done');
+    s.sent.length = 0;
+    await s.call('swarm_council');
+    const [opening] = s.got('map');
+    if (rules === 1) assert.match(opening, /At most 4 posts to teammates each\./);
+    else {
+      assert.match(opening, /At most 10 posts to the others each, of at most 80 words/);
+      assert.match(opening, /Everyone gets every post/);
+    }
+    assert.equal(/Everyone gets every post/.test(opening), rules === 2);
+  }
+});
