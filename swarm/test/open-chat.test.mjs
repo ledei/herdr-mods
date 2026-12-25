@@ -200,7 +200,7 @@ test('open chat: the named one is asked, everyone else gets it for information, 
 test('open chat: a post that names nobody, or only the coordinator, reaches the others too', async () => {
   const s = await table();
   const nobody = await s.post('map', [], 'the queue is one file');
-  const boss = await s.post('map', 'coordinator', 'done\nDisputed: none', 'done');
+  const boss = await s.post('map', 'coordinator', 'the lock is one file too');
   assert.deepEqual(reached(s, nobody.seq, ...ALL), { coordinator: '-', map: '-', risk: 'info', ux: 'info', doubter: 'info' });
   assert.deepEqual(reached(s, boss.seq, ...ALL), { coordinator: 'plain', map: '-', risk: 'info', ux: 'info', doubter: 'info' });
 });

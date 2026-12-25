@@ -10,7 +10,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { addDesign, designsSha, readDesigns, removeDesign } from '../lib/designs.mjs';
-import { CHAT_POSTS, CHAT_WORDS, COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, countsInChat, disputesIn, heldBefore, isChallenger, namesFinding, newChat, noteFinished, parseSteps, normPath, section, stageOf, stepFor, stepName } from '../lib/gate.mjs';
+import { CHAT_POSTS, CHAT_WORDS, COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, countsInChat, disputesIn, heldBefore, inChat, isChallenger, namesFinding, newChat, noteFinished, openChat, parseSteps, normPath, section, stageOf, stepFor, stepName, toCoordinatorOnly } from '../lib/gate.mjs';
 import {
   DEFAULT_FAILOVER_ORDER,
   VALID_PROVIDERS,
@@ -1807,6 +1807,8 @@ export function createServer({
       const agent = beforeApproval(plan) && Boolean(membersData.members?.[from]);
       const draft = { from, to: mentions, text: args.text, kind: args.kind };
       if (agent && !answer) note = councilPost(plan, membersData.members, draft);
+      const chat = answer ? null : alsoIn(plan, { ...draft, channel: args.channel });
+      if (chat?.note) note = [note, chat.note].filter(Boolean).join(' ');
       if (plan.recipe && plan.recipe !== 'question' && findings?.found && beforeApproval(plan) && !(findings.challenger && findings.plan)) {
         note = [note, `This does not count as a challenge of the plan: ${!findings.challenger ? `@${from} is no challenger` : hasOwnPlan(plan) ? 'the post says INCONCLUSIVE' : 'no plan_file is saved with swarm_plan yet, so look at the plan and send your findings when it is'}.`].filter(Boolean).join(' ');
       }
@@ -1826,6 +1828,7 @@ export function createServer({
         ...(brought ? { evidence: { step: result.verdict?.step ?? stepOfMember(plan, membersData.members, readPosts(appHome, swarmId), from), ...(resultSaid(args.text) ? { result: resultSaid(args.text) } : {}), ...brought.evidence } } : {}),
         ...(findings ? { findings } : {}),
         ...(draft.unnamed ? { unnamed: true } : {}),
+        ...(chat ? { also: chat.also } : {}),
         ...(args.screenshot ? { screenshot: args.screenshot } : {}),
         ...(person ? { as_person: true } : {}),
       });
@@ -1950,14 +1953,38 @@ export function createServer({
     return silent && toTeam && !counts ? `Sent, but it does not count as discussing yet. To sign off, ${howTo}.` : null;
   }
 
-  /** Wakes everyone a saved post is addressed to; without `wake` they find it on the board. */
-  async function deliver(swarmId, membersData, entry, { wake = true } = {}) {
+  /**
+   * In the open chat: `also`, who gets a post besides whom it names, and a note for its author. null: it goes as ever, as
+   * what the person, the engine or a brief says, and a line of the coordinator that names no member.
+   */
+  function alsoIn(plan, post) {
+    if (!openChat(plan) || post.kind === 'brief' || post.channel === 'brief') return null;
+    const { members } = readMembers(appHome, plan.id);
+    const member = members[post.from];
+    if (!member && !(post.from === 'coordinator' && post.to.some((n) => members[n]))) return null;
+    // To the coordinator alone costs no post, so without a limit of its own two agents could wake each other for ever with it.
+    const since = Math.max(plan.council.round.seq, member?.briefSeq ?? 0);
+    if (member && toCoordinatorOnly(post) && readPosts(appHome, plan.id).filter((p) => p.from === post.from && p.seq > since && !p.version && toCoordinatorOnly(p)).length >= CHAT_POSTS) {
+      return { also: [], note: `This went to the coordinator alone: your ${CHAT_POSTS} posts to the coordinator that the others also get are used.` };
+    }
+    return { also: inChat(plan, members).filter((n) => n !== post.from && !post.to.includes(n)) };
+  }
+
+  /** What one receiver reads: in the open chat a member is told whether it is asked or only informed. */
+  function envelopeFor(swarmId, entry, target) {
+    const which = !entry.also || target === 'coordinator' ? ''
+      : entry.to.includes(target) ? `\n\nYou are asked to answer: @${entry.from} named you.`
+      : `\n\nFor your information: @${entry.from} did not name you. React if you have something to add, or stay silent.`;
+    return swarmEnvelope({ id: swarmId, seq: entry.seq, from: entry.from }, `${entry.text}${which}`);
+  }
+
+  /** Wakes everyone a saved post reaches (`only`: just these of them); without `wake` they find it on the board. */
+  async function deliver(swarmId, membersData, entry, { wake = true, only = null } = {}) {
     const { from } = entry;
-    const targets = entry.to.filter((target) => target !== from);
+    const targets = [...new Set(only ?? [...entry.to, ...(entry.also ?? [])])].filter((target) => target !== from);
     if (!wake) return { delivered: [], skipped: targets.map((target) => ({ target, reason: 'saved: it wakes nobody' })) };
     const delivered = [];
     const skipped = [];
-    const envelope = swarmEnvelope({ id: swarmId, seq: entry.seq, from }, entry.text);
     const terminals = targets.length ? await listHcTerminals() : [];
 
     for (const target of targets) {
@@ -1981,7 +2008,7 @@ export function createServer({
           patchRecord(swarmId, target, { pendingPrompt: undefined, setupError: undefined, status: 'working' }, rec);
         }
       }
-      const r = await exec('hc', ['send', rec.terminal, envelope], { timeout: 10000, allowFail: true });
+      const r = await exec('hc', ['send', rec.terminal, envelopeFor(swarmId, entry, target)], { timeout: 10000, allowFail: true });
       if (r.code === 0) {
         delivered.push({ target, terminal: rec.terminal, ...(res.unresolved ? { unresolved: res.reason } : {}) });
       } else {
@@ -3907,7 +3934,7 @@ export function createServer({
       return free;
     });
     for (const entry of due.length ? readPosts(appHome, id, { seqs: [...new Set(due.map((h) => h.seq))] }) : []) {
-      const { skipped } = await deliver(id, readMembers(appHome, id), { ...entry, to: due.filter((h) => h.seq === entry.seq).map((h) => h.to) });
+      const { skipped } = await deliver(id, readMembers(appHome, id), entry, { only: due.filter((h) => h.seq === entry.seq).map((h) => h.to) });
       const failed = skipped.filter((x) => x.terminal && !x.unresolved).map((x) => ({ seq: entry.seq, to: x.target }));
       if (failed.length) updateRun(appHome, id, (r) => { r.held.push(...failed.filter((h) => !r.held.some(same(h)))); });
     }

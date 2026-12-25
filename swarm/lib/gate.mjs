@@ -22,6 +22,10 @@ export const countsInChat = (post, members) => {
 };
 /** While its Council is open: posts reach everyone and wait for a turn to end, and challengers' findings are held. */
 export const openChat = (plan) => newChat(plan) && beforeApproval(plan) && plan.council?.round?.members?.length > 1;
+/** Everyone in the open chat: the members that run and are not left out (councilRound's test), challengers too. */
+export const inChat = (plan, members) => Object.keys(members ?? {}).filter((n) => members[n].status !== 'killed' && !(members[n].briefSeq <= plan.council?.round?.without?.[n]));
+/** A post whose author named the coordinator and nobody else: it is not counted against CHAT_POSTS. */
+export const toCoordinatorOnly = (post) => !post.unnamed && post.to.includes('coordinator') && post.to.every((n) => n === 'coordinator' || n === post.from);
 /** Looks for what is wrong in a finished plan: it found nothing for the Council, so it has no seat there. */
 export const isChallenger = (role) => /^challenger\b/i.test(String(role ?? '').trim());
 const QUOTE_WORDS = 3;
