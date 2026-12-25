@@ -2091,7 +2091,7 @@ export function createServer({
   function toolThere(id, seat) {
     try {
       const beat = readJson(beatFile(id, seat), null);
-      if (!beat || !(now() - beat.at < ALIVE_MS)) return false;
+      if (!beat || !(Math.abs(now() - beat.at) < ALIVE_MS)) return false; // one dated far ahead is from a clock that jumped
       process.kill(beat.pid, 0);
       return true;
     } catch { return false; }

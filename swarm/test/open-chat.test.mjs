@@ -1141,3 +1141,11 @@ test('rules 1 and none never read run.json for the queue: a damaged one breaks n
     assert.equal(s.last().text, 'a note for the board', `rules ${rules}`);
   }
 });
+
+test('waiting: a sign of life dated far ahead, as after a clock jump, is none', async () => {
+  const s = await table();
+  s.status('working', 'risk');
+  fs.writeFileSync(path.join(s.appHome, 'data', 'herdr-swarm', s.id(), 'alive-risk.json'), JSON.stringify({ pid: process.pid, at: 10 ** 13 }));
+  await s.post('map', 'risk', 'one?');
+  assert.equal(heard(s, 'risk').length, 1);
+});
