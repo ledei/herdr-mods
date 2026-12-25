@@ -1686,14 +1686,11 @@ export default class SwarmStudio extends View {
         .on_scroll_wheel((_e, cx) => { if (this.planNote) { this.planNote = false; cx.notify(); } }).child(content));
   }
 
-  /** The button beside what waits for the person in the step list, or null when there is nothing to press here. */
-  stepAction(st) {
-    const action = st.list.bar.action;
-    if (!action) return null;
+  /** The button for an action of the step list (bar, pause or side quest). */
+  stepAction(st, action) {
     if (action.kind === "resume") {
-      const name = action.quest ? st.list.groups.find((g) => g.id === action.quest)?.name ?? "" : "", label = `Resume ${name}`.trim();
-      const error = this.pauseError?.swarmId === st.swarmId ? this.pauseError.text : null, off = this.busyAction === label;
-      return { label: off ? "Resuming…" : "Resume", says: label, off, error, press: (cx) => this.pauseQuest(["resume", st.swarmId, ...(action.quest ? [action.quest] : []), "--seen", action.by], label, cx) };
+      const label = `Resume ${action.name ?? ""}`.trim(), off = this.busyAction === label;
+      return { label: off ? "Resuming…" : action.many ? label : "Resume", says: label, off, press: (cx) => this.pauseQuest(["resume", st.swarmId, ...(action.quest ? [action.quest] : []), "--seen", action.by], label, cx) };
     }
     const press = (cx) => {
       this.stepsOpen = false;
@@ -1702,6 +1699,9 @@ export default class SwarmStudio extends View {
         this.setFilter("all");
         this.expandedPosts.add(action.seq);
         if (isHidden(this.chatBoxes, st.swarmId)) this.toggleChat(st, cx);
+        const { posts } = this.viewState(), at = posts.findIndex((p) => p.seq === action.seq);
+        this.feedKey = `${st.swarmId}|${this.filter}|${posts.at(-1)?.seq ?? 0}`; // the follow must not jump past it to the end
+        if (at >= 0) { try { this.feedScroll.scroll_to_item(at); } catch {} }
       } else this.openMemberChat(action, cx);
       this.paint(cx);
     };
@@ -1732,7 +1732,8 @@ export default class SwarmStudio extends View {
       .child(drawSteps({ div, h_flex, v_flex, svg, Button: base.Button, Scrollbar: base.Scrollbar }, {
         t: { background: p.bg, popover: p.surface, raised: p.raised, border: p.border, foreground: p.fg, muted: p.muted, dim: p.dim, accent: p.accent, solid: p.solid, solid_foreground: p.solidFg, done: t.done ?? "#34d399", blocked: t.blocked ?? "#f87171" },
         icons: "mods/swarm", list: st.list, title: null, now: Date.now(), maxH: Math.max(160, Math.min(680, windowHeight() - 240)),
-        folds: (this.stepFolds[st.swarmId] ??= {}), redraw: (cx) => cx.notify(), act: this.stepAction(st),
+        folds: (this.stepFolds[st.swarmId] ??= {}), redraw: (cx) => cx.notify(),
+        actionOf: (action) => this.stepAction(st, action), error: this.pauseError?.swarmId === st.swarmId ? this.pauseError.text : null,
       }));
   }
 

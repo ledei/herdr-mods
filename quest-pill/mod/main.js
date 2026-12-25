@@ -1,5 +1,5 @@
 // Quest pill: a floating pill showing the quest (swarm) of the focused chat.
-// Reads shared("swarm.quest"), published by the swarm mod, keyed by '<terminal>|<cwd>'. No timers except the 4 s "completed" hold, the 6 s question and the "Resumed" hold.
+// Reads shared("swarm.quest"), published by the swarm mod, keyed by '<terminal>|<cwd>'. No timers except the 4 s "completed" hold and the 6 s question.
 import { View, div, svg } from "gpui-kit";
 import { Button, Scrollbar, h_flex, v_flex } from "gpui-base";
 import { agents, appHome, closeOverlay, exec, focused, layout, notify, openOverlay, run, setShared, settings, shared, terminals, theme } from "herdr";
@@ -7,7 +7,6 @@ import { bestOf, drawSteps, goButton, quietButton, stepsBar } from "./step-list.
 
 const COMPLETED_MS = 4000;
 const ASK_MS = 6000; // how long "Close all agents?" waits for an answer
-const RESUMED_MS = 15000; // how long "Resumed" stands when the Quest panel sends nothing newer: then the pill says what it last heard
 const REVIEW = "Waiting for your review"; // the Keep stage: the work is in, the person reviews it
 const NOT_CLOSED = "swarm.notclosed"; // the Quest panel's card for a quest whose records could not be copied
 
@@ -105,14 +104,13 @@ export default class QuestPill extends View {
     this.hideTask = null;
     this.closed = false;
     this.foldsBy = {}; // the groups of the step list that were opened or closed
-    this.resumed = null; // { id, list, left, task } after Resume, until the Quest panel sends something newer
+    this.resumed = null; // { id, list, all, left, quests } after Resume, until the Quest panel sends something newer
     this.peek = null;
   }
 
   async close() {
     this.closed = true;
     this.endAsk();
-    this.endResumed();
     this.hideTask?.cancel();
     this.hideTask = null;
   }
@@ -223,16 +221,11 @@ export default class QuestPill extends View {
     });
   }
 
-  endResumed() {
-    this.resumed?.task.cancel();
-    this.resumed = null;
-  }
-
-  /** Resume in the bar: the command the Quest panel runs, with the pause that was on the screen. */
+  /** Resume in the bar or the list: the command the Quest panel runs, with the pause that was on the screen. */
   resume(q, action, cx) {
     const id = q.swarmId;
     if (this.busyBy[id]) return;
-    this.busyBy[id] = true;
+    this.busyBy[id] = action.quest ?? "all";
     delete this.errorBy[id];
     cx.notify();
     cx.spawn(async (cx) => {
@@ -243,10 +236,8 @@ export default class QuestPill extends View {
         try { parsed = JSON.parse(res.stdout); } catch {}
         if (res.code !== 0 || parsed?.ok === false) this.errorBy[id] = errorLine(res);
         else if (!this.closed) {
-          this.endResumed();
-          const mine = { id, list: JSON.stringify(q.list), left: parsed?.data?.paused ?? null };
-          mine.task = cx.timer.after(RESUMED_MS, (cx) => { if (this.resumed === mine) { this.resumed = null; cx.notify(); } });
-          this.resumed = mine;
+          const list = JSON.stringify(q.list), before = this.resumed?.id === id && this.resumed.list === list ? this.resumed : { all: false, left: null, quests: [] }, left = parsed?.data?.paused ?? null;
+          this.resumed = { ...before, id, list, ...(action.quest ? { quests: [...before.quests, action.quest] } : { left, all: !left }) };
         }
       } catch (e) {
         this.errorBy[id] = firstLine(e?.message || e);
@@ -276,22 +267,29 @@ export default class QuestPill extends View {
     this.peek = openOverlay({ mod: "chat", kind: "dialog", width: 0.8, height: 0.8, props: { chat, peek: action.terminal, ...(provider ? { provider } : {}) } });
   }
 
-  /** What the bar says now: what the Quest panel sent, or after a Resume what the command answered until there is newer. */
-  barNow(q) {
-    const { bar } = q.list, after = this.resumed;
-    if (after && (after.id !== q.swarmId || after.list !== JSON.stringify(q.list))) this.endResumed();
-    if (!this.resumed || bar.kind !== "pause") return bar;
-    if (this.resumed.left) return { kind: "pause", word: "Paused", text: this.resumed.left === "quota" ? "At your quota limit" : "You paused it", action: { kind: "resume", by: this.resumed.left } };
-    return { kind: "work", word: "Resumed", text: "" };
+  /** The list as it is now: what the Quest panel sent, and what Resume has changed since, until there is newer. */
+  listNow(q) {
+    const { list } = q;
+    if (this.resumed && (this.resumed.id !== q.swarmId || this.resumed.list !== JSON.stringify(list))) this.resumed = null;
+    const { all, left, quests } = this.resumed ?? {}, { bar } = list;
+    if (!this.resumed) return list;
+    const whole = !bar.action?.quest, goes = (g) => quests.includes(g.id) || (all && !g.paused);
+    const groups = list.groups.map((g) => (!goes(g) ? { ...g, ...(all && g.paused ? { action: { kind: "resume", by: "you", quest: g.id, name: g.name } } : {}) }
+      : { ...g, action: null, right: g.right.replace(/^Paused, (.)/, (_m, c) => c.toUpperCase()),
+        rows: g.rows.map((r) => ({ ...r, why: r.why.replace(/^Paused(\. )?/, ""), ...(r.mark === "pause" ? { mark: "rest", who: r.who.replace(" when you resume", "") } : {}), lanes: r.lanes && r.lanes.map((l) => (l.is === "pause" ? { ...l, is: "rest" } : l)) })) }));
+    const still = left ? { text: left === "quota" ? "At your quota limit" : "You paused it", action: { kind: "resume", by: left } } : null;
+    const names = groups.filter((g) => quests.includes(g.id)).map((g) => g.name).join(", ");
+    const over = bar.kind === "pause" ? (whole ? all : quests.includes(bar.action.quest)) : bar.kind === "work" && quests.length > 0;
+    return { ...list, groups, pause: list.pause && !all ? still ?? list.pause : null,
+      bar: over ? { kind: "work", word: "Resumed", text: names } : bar.kind === "pause" && whole && still ? { kind: "pause", word: "Paused", ...still } : bar };
   }
 
-  /** The button for what the bar names, or null. No Answer in the asking agent's own chat, or when its terminal is gone. */
-  action(q, bar) {
-    const a = bar.action;
+  /** The button for an action of the list, or null. No Answer in the asking agent's own chat, or when its terminal is gone. */
+  action(q, a) {
     if (!a) return null;
     if (a.kind === "resume") {
-      const off = Boolean(this.busyBy[q.swarmId]);
-      return { label: off ? "Resuming…" : "Resume", says: "Resume the quest", off, press: (cx) => this.resume(q, a, cx) };
+      const busy = this.busyBy[q.swarmId], says = `Resume ${a.name ?? "the quest"}`;
+      return { label: busy === (a.quest ?? "all") ? "Resuming…" : a.many ? says : "Resume", says, off: Boolean(busy), press: (cx) => this.resume(q, a, cx) };
     }
     if (a.kind === "chat" && (chatKey().split("|")[0].split(",").includes(a.terminal) || !(terminals() ?? []).some((t) => t.address === a.terminal))) return null;
     return { label: "Answer", says: a.kind === "chat" ? `Answer ${a.name} in its chat` : "Answer the question in the Quest panel", off: false, press: (cx) => this.answer(q, a, cx) };
@@ -299,7 +297,7 @@ export default class QuestPill extends View {
 
   /** A quest at work: the bar and, open, the step list. Both are drawn from the Quest panel's list (step-list.js). */
   stepList(t, q, err) {
-    const { list } = q, id = q.swarmId, bg = t.popover, bar = this.barNow(q), act = this.action(q, bar), open = Boolean(this.openBy[id]);
+    const list = this.listNow(q), id = q.swarmId, bg = t.popover, { bar } = list, act = this.action(q, bar.action), open = Boolean(this.openBy[id]);
     const loud = bar.kind === "ask" || bar.kind === "pause", quiet = bestOf(bg, 4.5, [t.muted, t.foreground]);
     const text = `${bar.text}${bar.more ? `, and ${bar.more} more` : ""}`, count = list.total && !loud ? `${list.done} of ${list.total} done` : "";
     const dot = bestOf(bg, 3, [loud ? t.blocked : bar.kind === "work" || bar.kind === "done" ? t.accent : t.dim, t.muted, t.foreground]);
@@ -313,15 +311,16 @@ export default class QuestPill extends View {
       .child(h_flex().id("quest-pill").flex_1().min_w(0).h(ROW_H).pl(11).pr(5).gap(9).items_center().cursor_pointer().on_click((_e, cx) => toggle(cx))
         .child(div().id("qp-dot").w(7).h(7).rounded(99).flex_none().bg(dot))
         .child(div().flex_none().max_w("60%").truncate().text_size(12).font_semibold().text_color(t.foreground).child(bar.word))
-        .child(div().id("qp-text").flex_1().min_w(0).truncate().text_size(11.5).text_color(quiet).child(text))
+        .child(div().id("qp-text").min_w(0).when(open, (e) => e.flex_1()).when(!open, (e) => e.flex_shrink(1000)).truncate().text_size(11.5).text_color(quiet).child(text))
         .children(count && width >= NO_BAR_W ? [div().flex_none().child(stepsBar(KIT, t, list, ONE_BAR_W))] : [])
         .children(count ? [div().id("qp-count").flex_none().text_size(11.5).text_color(quiet).child(count)] : [])
         .child(quietButton(KIT, "qp-toggle", chevron, toggle).flex_none()))
       .children(act ? [goButton(KIT, t, "qp-act", act.label, act.says, act.off, act.press)] : []);
-    return v_flex().id("qp-list").w(width)
+    // Closed it is as wide as its words, so it covers no more of what is under it than it has to.
+    return v_flex().id("qp-list").when(open, (e) => e.w(width)).when(!open, (e) => e.max_w(width))
       .child(head)
       .children(open ? [div().id("qp-open").w_full().mt(5).border_t(1).border_color(t.border).on_scroll_wheel((_e, cx) => cx.stop_propagation())
-        .child(drawSteps(KIT, { t, icons: "mods/quest-pill", list: { ...list, bar }, title: q.title, now: Date.now(), maxH: Math.max(160, Math.min(680, height - 150)), folds: (this.foldsBy[id] ??= {}), redraw: (cx) => cx.notify(), act: null }))] : [])
+        .child(drawSteps(KIT, { t, icons: "mods/quest-pill", list, title: q.title, now: Date.now(), maxH: Math.max(160, Math.min(680, height - 150)), folds: (this.foldsBy[id] ??= {}), redraw: (cx) => cx.notify(), actionOf: (a) => this.action(q, a) }))] : [])
       .children(err ? [div().px(11).pt(6).child(err)] : []);
   }
 
@@ -361,6 +360,7 @@ export default class QuestPill extends View {
     const id = q.swarmId;
     // One number everywhere: the step list's, when the Quest panel sends it.
     const { done: doneCount, total } = q.list?.total ? q.list : { done: q.doneCount, total: q.totalCount };
+    const unread = Boolean(q.list) && q.list.is !== "ok"; // no number from steps that cannot be read
     const title = div().min_w(56).max_w(240).truncate().text_size(11.5).text_color(t.muted).child(q.title);
     const err = this.errorBy[id] ? div().id("qp-error").max_w(MAX_W).truncate().text_size(11.5).text_color(t.blocked).child(this.errorBy[id]) : null;
 
@@ -384,13 +384,13 @@ export default class QuestPill extends View {
 
     if (q.planDone) {
       // A plan can end with steps that are not done (stopped, a failed check, the report): no tick, and the count says so.
-      const all = doneCount === total, stopped = q.steps.filter((s) => s.status === "stopped").length;
+      const all = !unread && doneCount === total, stopped = q.steps.filter((s) => s.status === "stopped").length;
       const failed = q.steps.filter((s) => s.failed && s.status !== "stopped").length;
       const count = [`${doneCount}/${total} steps done`, ...(failed ? [`${failed} check${failed === 1 ? "" : "s"} failed`] : []), ...(stopped ? [`${stopped} stopped`] : [])];
       const pill = this.shell().id("quest-pill").child(div().text_size(12).text_color(all ? t.done : t.muted).child(all ? "✓" : "–"))
         .child(div().text_size(12).font_semibold().text_color(t.foreground).child(q.keep ? REVIEW : all ? "Plan complete" : "Plan ended"))
         .child(div().min_w(0).max_w(260).truncate().text_size(11.5).text_color(t.muted)
-          .child(`${all ? `${total}/${total} steps` : count.join(", ")} · ${q.title}`));
+          .child(unread ? q.title : `${all ? `${total}/${total} steps` : count.join(", ")} · ${q.title}`));
       if (q.complete) {
         const off = this.busyBy[id] || this.blockedBy[id];
         pill.child(h_flex().id("qp-complete").h(BUTTON_H).px(14).rounded(BUTTON_R).items_center().flex_none()
@@ -405,7 +405,7 @@ export default class QuestPill extends View {
     // No reduced-motion flag is exposed by herdr.d.ts, so the pulse is limited to the busy state.
     const dot = div().id("qp-dot").w(7).h(7).rounded(99).flex_none().bg(t.focus ?? t.accent)
       .when(working, (d) => d.loop("opacity", { from: 0.35, to: 1, period: 1200 }));
-    const label = q.keep ? REVIEW : "Ongoing quest", count = `${doneCount}/${total}`, waiting = q.reviewPending && !q.keep;
+    const label = q.keep ? REVIEW : "Ongoing quest", count = unread && q.keep ? "" : `${doneCount}/${total}`, waiting = q.reviewPending && !q.keep;
     const bar = stepBar(t, q.steps, barRoom(label, count, waiting));
     const open = Boolean(this.openBy[id]);
     const head = this.shell().id("quest-pill").on_click((_e, cx) => { this.openBy[id] = !open; cx.notify(); })

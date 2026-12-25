@@ -312,13 +312,14 @@ function recordedDone(selected, id, builds) {
 
 /**
  * The newest test result about a plan step, from whichever tester: `pass` true, false or null (none yet), and `noAt`, the
- * number of the post that failed it. A result
+ * number of the post that failed it; for the step list also `unclear`, it failed only because the test could not be done,
+ * and `passAt`, the number of the pass. A result
  * that names no step counts when it is from one of the step's own testers; one of theirs for the whole quest only takes a
  * pass back (lib/verdicts.mjs covers a step with it only after that step's own pass). As there, a commit that was passed
  * is not put in doubt by an INCONCLUSIVE, and from somebody whose results are saved only a saved pass counts.
  */
 function stepResult(posts, members, id, builders, testers) {
-  let pass = null, wholeNo = false, noAt;
+  let pass = null, wholeNo = false, noAt, unclear = false, passAt;
   const saves = new Set(), passed = new Set();
   for (const p of posts) {
     const from = p?.from;
@@ -328,15 +329,15 @@ function stepResult(posts, members, id, builders, testers) {
     if (saved) saves.add(from);
     if (yes && saves.has(from) && !saved) continue;
     if (said.result === "INCONCLUSIVE" && passed.has(p.verdict?.commit)) continue;
-    if (said.step === "whole") { if (own) { wholeNo = !yes; if (!yes) noAt = p.seq; } continue; }
+    if (said.step === "whole") { if (own) { wholeNo = !yes; if (!yes) { noAt = p.seq; unclear = said.result === "INCONCLUSIVE"; } } continue; }
     if (said.step === null ? !own : String(said.step) !== String(id)) continue;
     pass = yes;
     wholeNo = false;
-    if (!yes) noAt = p.seq;
+    if (yes) passAt = p.seq; else { noAt = p.seq; unclear = said.result === "INCONCLUSIVE"; }
     if (yes && p.verdict?.commit) passed.add(p.verdict.commit);
   }
   const now = wholeNo ? false : pass;
-  return { pass: now, noAt: now === false ? noAt : undefined };
+  return { pass: now, noAt: now === false ? noAt : undefined, unclear: now === false && unclear, passAt };
 }
 
 /** A worker whose latest post is kind "done" and who is idle again has finished: the Hearth, not the desk. */
@@ -567,7 +568,7 @@ export function deriveProgress(selected, workerNodes = []) {
   return progress;
 }
 const PROGRESS = new WeakMap();
-const CHECKS_BY = new WeakMap(); // steps -> what the checks say of each: true (or nothing to test), false, null for none yet; for the step list
+const FACTS_BY = new WeakMap(); // steps -> what only the step list needs of each, beside its status (factsOf)
 function workOutProgress(selected, workerNodes) {
   const rawTasks = selected?.plan?.tasks;
   // tasks may be an array or a map of id -> task | title.
@@ -587,11 +588,11 @@ function workOutProgress(selected, workerNodes) {
   };
   const cantGoOn = (name) => Boolean(members[name] && troubleOf(selected, name, members[name]));
   let steps;
-  let extra, checks;
+  let extra, facts;
   let busy = workerNodes.some((w) => !w.isCoordinator && atWork(members[w.name]));
   const failedOf = (name) => Boolean(members[name]) && notPassed(posts, name, members[name]);
   const planSteps = Array.isArray(selected?.planSteps) ? selected.planSteps : [];
-  if (planSteps.length) ({ steps, extra, busy, checks } = planStepProgress(selected, planSteps));
+  if (planSteps.length) ({ steps, extra, busy, facts } = planStepProgress(selected, planSteps));
   else if (tasks.length) {
     steps = tasks.map((t, i) => {
       if (typeof t === "string") {
@@ -635,7 +636,7 @@ function workOutProgress(selected, workerNodes) {
     }));
   }
 
-  CHECKS_BY.set(steps, checks ?? checksOf(selected, steps, tasks));
+  FACTS_BY.set(steps, facts ?? factsOf(selected, steps, tasks));
   const totalCount = steps.length;
   const doneCount = steps.filter((s) => s.status === "done").length;
   const workingCount = steps.filter((s) => s.status === "working").length;
@@ -647,15 +648,19 @@ function workOutProgress(selected, workerNodes) {
 const resultPosts = (selected, posts) => [...(Array.isArray(selected?.earlierDone) ? selected.earlierDone : []), ...posts].sort((a, b) => (a?.seq ?? -1) - (b?.seq ?? -1));
 
 /**
- * The checks of the steps of a quest without a plan file, or of its agents when it has no steps either. The plan does not
- * say who tests what: a result has to name the step, unless only one of them builds.
+ * What only the step list needs of a step: { builds, pass (true, false, null: no result yet), unclear, passAt, tested,
+ * done (its agents that are finished), handedIn, stop }. Here for a quest without a plan file, or for its agents when it has
+ * no steps either. The plan does not say who tests what: a result has to name the step, unless only one of them builds.
  */
-function checksOf(selected, steps, tasks) {
+function factsOf(selected, steps, tasks) {
   const members = selected?.members && typeof selected.members === "object" ? selected.members : {};
   const said = resultPosts(selected, [...(Array.isArray(selected?.earlierPosts) ? selected.earlierPosts : []), ...(Array.isArray(selected?.posts) ? selected.posts : [])]);
   const builds = steps.map((s, i) => stepTeam(selected ?? {}, String(i + 1), s.owner ? [s.owner] : []).builds);
   const testers = builds.filter(Boolean).length === 1 ? Object.keys(members).filter((n) => isChecker(members[n])) : [];
-  return steps.map((s, i) => tasks[i]?.status === "done" || !builds[i] || stepResult(said, members, tasks.length ? i + 1 : null, [s.owner], testers).pass);
+  return steps.map((s, i) => {
+    const result = stepResult(said, members, tasks.length ? i + 1 : null, builds[i] ? [s.owner] : [], builds[i] ? testers : [s.owner]);
+    return { ...result, builds: builds[i], tested: tasks[i]?.status === "done" || !builds[i] || result.pass === true, done: [], handedIn: false, stop: null };
+  });
 }
 
 /**
@@ -720,17 +725,16 @@ function planStepProgress(selected, planSteps) {
     });
   };
   let busy = false;
-  const checks = [];
+  const facts = [];
   const steps = planSteps.map((s, i) => {
     const workers = Array.isArray(s.workers) ? s.workers : [];
     const names = workers.filter((w) => members[w]);
     const testers = names.filter((w) => isChecker(members[w])), builders = names.filter((w) => !isChecker(members[w]));
-    const { pass, noAt } = stepResult(said, members, s.id ?? i + 1, builders, testers);
+    const result = stepResult(said, members, s.id ?? i + 1, builders, testers), { pass, noAt } = result;
     const states = names.map((w) => stateOf(w, builders.includes(w) ? noAt : undefined));
     busy ||= states.some((x) => x.atWork);
     const { builds, finishes } = stepTeam(selected, String(s.id ?? i + 1), workers);
     const recorded = recordedDone(selected, String(s.id ?? i + 1), builds);
-    checks.push(!builds || pass);
     const unchecked = Boolean(selected?.plan?.rules) && pass === null && builders.length > 0 && testers.length > 0;
     const was = states.some((x) => x.blocked) ? "blocked"
       : states.some((x) => x.working && !x.trouble) ? "working"
@@ -738,11 +742,14 @@ function planStepProgress(selected, planSteps) {
           : (recorded === null ? pass === true || (pass === null && !unchecked && states.some((x, j) => x.done && finishes(names[j]))) : recorded && pass !== false) ? "done"
             : states.some((x) => x.trouble) ? "blocked"
               : "pending";
-    const stopHolds = (which) => {
+    const holding = (which) => {
       const stop = stops.findLast((p) => String(p.decision.step) === which);
-      return Boolean(stop) && !takenUp(stop.seq, s.id ?? i + 1, names, builders);
+      return stop && !takenUp(stop.seq, s.id ?? i + 1, names, builders) ? [stop] : [];
     };
-    const status = stopHolds(String(s.id ?? i + 1)) || (was !== "done" && stopHolds("whole")) ? "stopped" : was;
+    const stop = [...holding(String(s.id ?? i + 1)), ...(was !== "done" ? holding("whole") : [])].sort((a, b) => a.seq - b.seq).at(-1);
+    const status = stop ? "stopped" : was;
+    const done = names.filter((w, j) => states[j].done), own = builders.filter((w) => !isReader(members[w]));
+    facts.push({ ...result, builds, tested: !builds || pass === true, done, handedIn: own.length > 0 && own.every((w) => done.includes(w)), stop: stop ? { why: stop.decision.why ?? "" } : null });
     const via = status === "done" && recorded === null && states.filter((x) => x.done).every((x) => x.viaReview) ? "review" : null;
     const owner = names.find((w, j) => states[j].working && !states[j].trouble) || (status === "blocked" && names.find((w, j) => states[j].trouble)) || workers[workers.length - 1] || null;
     // Held by its check alone: it failed, or the work is handed in and none came. In an older quest that holds nobody.
@@ -752,19 +759,42 @@ function planStepProgress(selected, planSteps) {
   });
   const inStep = new Set(planSteps.flatMap((s) => (Array.isArray(s.workers) ? s.workers : [])));
   const others = Object.keys(members).filter((n) => !inStep.has(n));
-  if (!others.length) return { steps, busy, checks };
+  if (!others.length) return { steps, busy, facts };
   const states = others.map((n) => stateOf(n)).filter(Boolean);
+  facts.others = others.filter((n) => members[n]).map((name, j) => ({ name, running: states[j].working || states[j].blocked }));
   const running = states.filter((x) => x.working || x.blocked).length;
-  return { steps, checks, busy: busy || states.some((x) => x.atWork), extra: { label: beforeApprovalStage(selected?.plan) ? "Research" : "Fix work", total: others.length, running } };
+  return { steps, facts, busy: busy || states.some((x) => x.atWork), extra: { label: beforeApprovalStage(selected?.plan) ? "Research" : "Fix work", total: others.length, running } };
 }
 
 /** What an agent does now, for the step list. */
 function doingNow(selected, name, m) {
   if (isGone(m)) return "left";
   const now = normalizeStatus(m);
-  if (!isClosed(m) && (m.dialog || now === "blocked")) return "asks";
+  if (!isClosed(m) && (m.dialog || (now === "blocked" && (m.live?.status || m.status) !== "error"))) return "asks";
   if (now === "rate_limited") return "quota";
+  if (!isClosed(m) && (m.live?.status || m.status) === "error") return "error"; // its run ended; it has no question on its screen
   return troubleOf(selected, name, m) ?? (isClosed(m) ? "left" : now === "working" ? "works" : "rests");
+}
+
+/**
+ * Whether a passed step stays done although the progress says blocked: one of its agents ran out of quota or crashed, after
+ * the pass and without a new brief. A pass without a number is older than every post the panel gets.
+ */
+function staysDone(selected, step, { pass, passAt }, names, people) {
+  if (step.status !== "blocked" || pass !== true || names.some((n) => ["works", "asks"].includes(people[n]?.state))) return false;
+  const at = passAt ?? selected.posts?.[0]?.seq ?? Infinity;
+  return names.every((n) => ["rests", "left"].includes(people[n]?.state) || !(selected.members[n].briefSeq > at));
+}
+
+/** The side quests whose newest answer about new fix rounds was no. Such a question may be older than the posts here; the answer names it. */
+function saidNo(posts, quests) {
+  const asked = new Map(posts.filter((p) => p?.decision?.reopens).map((p) => [p.seq, p.decision.reopens.quest])), said = new Map();
+  for (const p of posts) {
+    if (p?.decision?.kind !== "answered" || typeof p.decision.approved !== "boolean") continue;
+    const id = asked.get(p.decision.answers) ?? quests.find((q) => String(p.decision.what ?? "").startsWith(`"${q.name}" `))?.id;
+    if (id) said.set(id, p.decision.approved);
+  }
+  return [...said].filter(([, yes]) => !yes).map(([id]) => id);
 }
 
 /** The step list (step-list.js), the same for the panel and the pill. It is kept with the progress it was made from. */
@@ -781,24 +811,28 @@ function stepList(selected, workerNodes) {
   }
   const stops = {};
   for (const p of posts) if (p?.decision?.kind === "stopped") stops[p.decision.step] = { ts: p.ts, why: p.decision.why ?? "" };
-  const planned = Array.isArray(selected.planSteps) ? selected.planSteps : [], checks = CHECKS_BY.get(progress.steps);
+  const planned = Array.isArray(selected.planSteps) ? selected.planSteps : [], facts = FACTS_BY.get(progress.steps);
   const fromTasks = !planned.length && progress.steps.length > 0 && !/^worker-/.test(progress.steps[0].id);
   const does = (m) => (isChecker(m) ? "checker" : isReader(m) ? "reader" : "builder");
   const steps = plan.sideQuests && !planned.length ? [] : progress.steps.map((s, i) => {
-    const id = String(planned[i]?.id ?? i + 1), names = (planned[i]?.workers ?? [s.owner]).filter((n) => members[n]);
+    const id = String(planned[i]?.id ?? i + 1), names = (planned[i]?.workers ?? [s.owner]).filter((n) => members[n]), fact = facts[i];
+    const status = staysDone(selected, s, fact, names, people) ? "done" : s.status;
     return {
-      id, no: planned.length || fromTasks ? id : "", name: planned.length || fromTasks ? s.title : `@${s.owner}`, status: s.status, failed: Boolean(s.failed) || checks[i] === false, handedIn: Boolean(s.handedIn),
-      tested: checks[i] === true, owner: selected.owners?.[id] || (planned.length ? null : s.owner), workers: names.map((name) => ({ name, does: does(members[name]) })),
+      id, no: planned.length || fromTasks ? id : "", name: planned.length || fromTasks ? s.title : `@${s.owner}`, status, failed: Boolean(s.failed) || fact.pass === false, unclear: fact.unclear, handedIn: Boolean(s.handedIn) || fact.handedIn,
+      tested: fact.tested, builds: fact.builds, stop: fact.stop, owner: selected.owners?.[id] || (planned.length ? null : s.owner), workers: names.map((name) => ({ name, does: does(members[name]), done: fact.done.includes(name), challenger: /^challenger\b/i.test(members[name].role ?? "") })),
     };
   });
+  const sound = Boolean(plan.sideQuests) && soundRecord(selected.record);
+  // Who has a part of a side quest's step is no fix work, and whose run ended with an error is not running.
+  const inPart = new Set(sound ? selected.record.tasks.flatMap((t) => Object.values(t.lanes).map((l) => l.agent)) : []), others = (facts.others ?? []).filter((x) => !inPart.has(x.name));
   const list = stepRows({
-    is: !plan.sideQuests ? "ok" : soundRecord(selected.record) ? "ok" : selected.recordRead ? "bad" : "unread",
-    record: plan.sideQuests ? selected.record : null, steps, titles: selected.titles, people, stops,
+    is: !plan.sideQuests || sound ? "ok" : selected.recordRead ? "bad" : "unread",
+    record: plan.sideQuests ? selected.record : null, steps, titles: selected.titles, people, stops, refused: sound ? saidNo(posts, selected.record.quests) : [],
     paused: selected.hallView?.paused ?? null,
     pausedQuests: Object.fromEntries((selected.hallView?.sideQuests ?? []).filter((q) => q?.paused).map((q) => [q.id, q.paused])),
     asks: openAsks([...(Array.isArray(selected.openQuestions) ? selected.openQuestions : []), ...posts])
       .map((q) => ({ seq: q.seq, what: q.decision.what ?? "", holds: Boolean(q.decision.reopens || q.decision.adds || q.decision.finish_line), quest: q.decision.reopens?.quest ?? null })),
-    extra: progress.extra ?? null, numbered: planned.length > 0 || fromTasks || Boolean(plan.sideQuests), live: !selected.readOnly && !questEnded(members),
+    extra: others.length ? { label: progress.extra.label, total: others.length, running: others.filter((x) => x.running && people[x.name].state !== "error").length } : null, numbered: planned.length > 0 || fromTasks || Boolean(plan.sideQuests), live: !selected.readOnly && !questEnded(members),
   });
   LISTS.set(progress, list);
   return list;
