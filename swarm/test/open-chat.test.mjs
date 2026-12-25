@@ -1122,3 +1122,12 @@ test("alarm: a question whose only receivers are killed, or its own author, is t
   await s.post('map', ['ux', 'risk'], 'is d.js right?');
   assert.deepEqual([await open(), Object.keys(await unread())], [[gone, self], ['risk']], 'one of them is there to hear it');
 });
+
+test('challengers: whoever joins while a finding is held gets it on release, although it is older than their brief', async () => {
+  const s = await challenged('doubt', 'poke');
+  const { seq } = await finds(s, 'doubt', 'map', [{ what: 'a hole' }]);
+  await s.add('late');
+  s.sent.length = 0;
+  await finds(s, 'poke');
+  for (const name of ['map', 'risk', 'poke', 'late']) assert.equal(heard(s, name).filter((n) => n === seq).length, 1, name);
+});

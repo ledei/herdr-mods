@@ -2026,10 +2026,12 @@ export function createServer({
     const membersData = readMembers(appHome, id);
     if (stillLooking(id, membersData, posts, terminals).length) return;
     const { members } = membersData;
+    // `asOf`, the board's last number now: who joined while it was held gets it, although it is older than their brief.
+    const asOf = posts.at(-1).seq;
     updateRun(appHome, id, (run) => {
       for (const post of held) {
         const others = pastFreePosts(plan, members, posts, post) ? [] : inChat(plan, members);
-        for (const to of new Set([...post.to, ...others])) if (to !== post.from && members[to]) run.waiting.push({ seq: post.seq, to });
+        for (const to of new Set([...post.to, ...others])) if (to !== post.from && members[to]) run.waiting.push({ seq: post.seq, to, asOf });
         run.released.push(post.seq);
       }
     });
@@ -2124,7 +2126,7 @@ export function createServer({
       const posts = new Map(board.map((p) => [p.seq, p]));
       const keep = waiting.filter((w) => {
         const rec = w.to === 'coordinator' ? membersData.coordinator : membersData.members?.[w.to];
-        return posts.has(w.seq) && rec && rec.status !== 'killed' && !(w.seq < rec.briefSeq);
+        return posts.has(w.seq) && rec && rec.status !== 'killed' && !((w.asOf ?? w.seq) < rec.briefSeq);
       });
       const agents = pause ? agentsNow(id, terminals, { anyway: true }) : null;
       const mine = [];
