@@ -231,6 +231,33 @@ test("without side quests: no parts and no time, and work that nobody tested is 
   assert.deepEqual(first({ hallView: { paused: { by: "you", finishing: [] } } }), ["pause", "@bo goes on when you resume"]);
 });
 
+test("numbered steps without a plan file: a builder's done that nobody tested gets no tick and is not counted", () => {
+  const built = post(2, "bo", "done", "It is in."), says = (seq, text) => post(seq, "ti", "review", text);
+  const at = (tasks, posts, members = {}, plan = {}) => {
+    const list = listOf({ plan: { sideQuests: undefined, tasks, ...plan }, planSteps: undefined, record: null, members: { bo: who(idle), cy: who(), ti: who(idle, "tester"), ...members }, posts });
+    return [list.done, list.total, ...rows(list).map((r) => [r.mark, r.who || r.why])];
+  };
+  const two = { bo: "Build it", cy: "Build more" }, NOT = ["wait", "Handed in, not tested"], DID = ["done", ""], CY = ["now", "@cy builds it"];
+  assert.deepEqual(at(two, [built]), [0, 2, NOT, CY]);
+  assert.deepEqual(at(two, [built], {}, { rules: undefined, stage: undefined }), [0, 2, NOT, CY], "an older quest too");
+  assert.deepEqual(at(two, [built, says(3, "VERIFIED abc1234 step 1")]), [1, 2, DID, CY]);
+  assert.deepEqual(at(two, [built, says(3, "VERIFIED abc1234 step 2")]), [0, 2, NOT, CY], "another step's pass");
+  assert.deepEqual(at(two, [built, says(3, "VERIFIED abc1234")]), [0, 2, NOT, CY], "two build, and it does not say whose work passed");
+  assert.deepEqual(at({ bo: "Build it" }, [built, says(3, "VERIFIED abc1234")]), [1, 1, DID], "one builds: it is that step");
+  assert.deepEqual(at(two, [built, says(3, "VERIFIED abc1234 step 1"), says(4, "NOT VERIFIED abc1235 step 1")]), [0, 2, ["wait", "A check found faults in what @bo did"], CY]);
+  assert.deepEqual(at([{ title: "Build it", owner: "bo", status: "done" }, { title: "Build more", owner: "cy" }], []), [1, 2, DID, CY], "the plan itself says done");
+  const scout = { scout: who(idle, "researcher") };
+  assert.deepEqual(at({ scout: "Read it", cy: "Build more" }, [post(2, "scout", "done")], scout), [1, 2, DID, CY], "only a reader has it");
+  assert.deepEqual(at({ ti: "Test it", cy: "Build more" }, [says(3, "VERIFIED abc1234")]), [1, 2, DID, CY], "a tester's own step");
+});
+
+test("agents without numbers: a builder's done says Handed in, without a tick until a tester passed it", () => {
+  const at = (members, ...posts) => rows(listOf({ plan: { sideQuests: undefined }, planSteps: undefined, record: null, members, posts })).map((r) => [r.name, r.mark, r.who]);
+  const built = post(2, "bo", "done", "It is in."), bo = who(idle), ti = who(idle, "tester");
+  assert.deepEqual(at({ bo, scout: who(idle, "researcher") }, built, post(3, "scout", "done")), [["@bo", "wait", "Handed in"], ["@scout", "done", ""]]);
+  assert.deepEqual(at({ bo, ti }, built, post(3, "ti", "review", "VERIFIED abc1234"))[0], ["@bo", "done", ""]);
+});
+
 test("a quest without numbered steps shows its agents, with no count", () => {
   const list = listOf({ plan: { sideQuests: undefined }, planSteps: undefined, record: null, members: { bo: who(), cy: who(idle) } });
   assert.deepEqual([list.done, list.total, rows(list).map((r) => [r.no, r.name, r.mark])], [null, null, [["", "@bo", "now"], ["", "@cy", "rest"]]]);
