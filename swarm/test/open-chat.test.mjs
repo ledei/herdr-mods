@@ -1111,3 +1111,14 @@ test('waiting: a send that keeps failing is tried once by each caller, not again
   assert.equal(s.hc.tries[s.terminal('risk')], 1);
   assert.doesNotMatch(r.delivered.find((d) => d.target === 'risk').waits, /finished its turn/);
 });
+
+test("alarm: a question whose only receivers are killed, or its own author, is the coordinator's", async () => {
+  const { s, unread, open } = await quiet();
+  await s.call('swarm_kill', { name: 'ux' });
+  await s.call('swarm_read'); // the coordinator is up to date
+  const gone = (await s.post('map', 'ux', 'is b.js right?')).seq;
+  const self = (await s.post('map', 'map', 'is c.js right?')).seq;
+  assert.deepEqual(await open(), [gone, self]);
+  await s.post('map', ['ux', 'risk'], 'is d.js right?');
+  assert.deepEqual([await open(), Object.keys(await unread())], [[gone, self], ['risk']], 'one of them is there to hear it');
+});
