@@ -2132,14 +2132,17 @@ export function createServer({
         const rec = to === 'coordinator' ? membersData.coordinator : membersData.members[to];
         // Another chat may have its number now, and so may a terminal that nothing says is this chat.
         if (namesAnother(rec, { ...there, chatId: there.chatId ?? live[terminal]?.labels?.['herdr-chat.chat'] })) continue;
-        if ((!terminals.length || status === 'working' || status === 'starting') && (to === me || toolThere(id, to))) continue;
-        for (const w of theirs) w.claim = { at: now() };
-        mine.push({ to, terminal, entries: theirs.map((w) => ({ post: posts.get(w.seq), more: w.more })) });
+        const atTurnEnd = (!terminals.length || status === 'working' || status === 'starting') && (to === me || toolThere(id, to));
+        const ready = atTurnEnd ? theirs.filter((w) => w.atOnce) : theirs;
+        if (!ready.length) continue;
+        for (const w of ready) w.claim = { at: now() };
+        mine.push({ to, terminal, rec, entries: ready.map((w) => ({ post: posts.get(w.seq), more: w.more })) });
       }
       updateRun(appHome, id, (r) => { r.waiting = keep; });
       return mine;
     });
-    await Promise.all(due.map(async ({ to, terminal, entries }) => {
+    await Promise.all(due.map(async ({ to, terminal, rec, entries }) => {
+      await firstWake(id, to, rec);
       const text = entries.map(({ post, more }) => envelopeFor(id, more ? { ...post, text: `${post.text}\n\n${more}` } : post, to)).join('\n\n');
       const r = await exec('hc', ['send', terminal, text], { timeout: SEND_MS, allowFail: true });
       const seqs = entries.map(({ post }) => post.seq);
@@ -2190,6 +2193,13 @@ export function createServer({
     for (const { id, seat } of seats) await handOver(id, { me: seat }).catch((e) => questLog.log('status', { swarmId: id, why: 'hand-over', error: e.message }));
   }
 
+  /** One that was not woken, as its setup had failed, gets its first brief before the next thing it is sent. */
+  async function firstWake(swarmId, name, rec) {
+    if (!rec.pendingPrompt || sq.pausedBy(readRun(appHome, swarmId).pause)) return; // its first step starts after Resume
+    const first = await exec('hc', ['send', rec.terminal, rec.pendingPrompt], { timeout: 10000, allowFail: true });
+    if (first.code === 0) patchRecord(swarmId, name, { pendingPrompt: undefined, setupError: undefined, status: 'working' }, rec);
+  }
+
   /** Wakes everyone a saved post reaches (`only`: just these of them); without `wake` they find it on the board. */
   async function deliver(swarmId, membersData, entry, { wake = true, only = null, more = null, saved = [] } = {}) {
     const { from } = entry;
@@ -2220,12 +2230,7 @@ export function createServer({
         skipped.push({ target, reason: 'no terminal address' });
         continue;
       }
-      if (rec.pendingPrompt && !sq.pausedBy(readRun(appHome, swarmId).pause)) { // its first step starts after Resume
-        const first = await exec('hc', ['send', rec.terminal, rec.pendingPrompt], { timeout: 10000, allowFail: true });
-        if (first.code === 0) {
-          patchRecord(swarmId, target, { pendingPrompt: undefined, setupError: undefined, status: 'working' }, rec);
-        }
-      }
+      await firstWake(swarmId, target, rec);
       if (waits || saved.includes(target)) {
         queued.push({ target, terminal: rec.terminal, ...(res.unresolved ? { unresolved: res.reason } : {}) });
         continue;
@@ -4196,18 +4201,41 @@ export function createServer({
     });
   }
 
-  /** Sends the wake-ups whose pause is over. One that could not be sent goes back in line. */
+  /**
+   * The open chat's queue takes over what a pause held, in `run` as it is being saved. What may not wait for a turn to end,
+   * as it is after the approval, is marked `atOnce`.
+   */
+  function queueResumed(id, run, plan, free) {
+    const { members } = readMembers(appHome, id);
+    for (const post of readPosts(appHome, id, { seqs: free.map((h) => h.seq) })) {
+      const atOnce = !waitable(plan, members, post);
+      for (const { to } of free.filter((h) => h.seq === post.seq)) {
+        if (!run.waiting.some((w) => w.seq === post.seq && w.to === to)) run.waiting.push({ seq: post.seq, to, ...(atOnce ? { atOnce } : {}) });
+      }
+      if (plan.sideQuests && members[post.from]) run.told[`heard/${post.from}`] = { seq: post.seq }; // for tellOfQuiet
+    }
+  }
+
+  /**
+   * Sends the wake-ups whose pause is over. One that could not be sent goes back in line. In a rules 2 quest they all move
+   * to the queue in one step, so that a process that dies on the way loses none, and the queue sends them.
+   */
   async function sendHeld(id) {
     if (!readRun(appHome, id).held.length) return;
+    const plan = readPlan(appHome, id);
     const terminals = await listHcTerminals();
     const same = (a) => (b) => a.seq === b.seq && a.to === b.to;
     const due = withSwarmLock(appHome, id, () => {
       const { pause, held } = readRun(appHome, id);
       const agents = agentsNow(id, terminals, { anyway: true });
       const free = held.filter(({ to }) => !sq.holdsWake(pause, agents, { to }));
-      if (free.length) updateRun(appHome, id, (r) => { r.held = r.held.filter((h) => !free.some(same(h))); });
+      if (free.length) updateRun(appHome, id, (r) => {
+        r.held = r.held.filter((h) => !free.some(same(h)));
+        if (newChat(plan)) queueResumed(id, r, plan, free);
+      });
       return free;
     });
+    if (newChat(plan)) return handOver(id);
     for (const entry of due.length ? readPosts(appHome, id, { seqs: [...new Set(due.map((h) => h.seq))] }) : []) {
       const { skipped } = await deliver(id, readMembers(appHome, id), entry, { only: due.filter((h) => h.seq === entry.seq).map((h) => h.to) });
       const failed = skipped.filter((x) => x.terminal && !x.unresolved).map((x) => ({ seq: entry.seq, to: x.target }));

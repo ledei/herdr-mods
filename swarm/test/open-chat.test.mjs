@@ -999,3 +999,92 @@ test('nothing twice: a tool process that hands a post over while its author stil
   await s.post('map', 'risk', 'one?');
   assert.equal(heard(s, 'risk').length, 1);
 });
+
+/** A quest of real processes with three posts to risk that the pause holds, and a wrapper round the made-up hc. */
+async function heldThree(script) {
+  const s = await table();
+  const p = processes(s);
+  for (const name of ['map', 'risk', 'ux', 'doubter', 'coordinator']) p.write(name, 'idle');
+  await s.srv.pause(s.id(), {});
+  const seqs = [];
+  for (const n of [1, 2, 3]) seqs.push((await s.post('map', 'risk', `finding ${n}?`)).seq);
+  const bin = path.join(s.tmp, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'hc'), `#!/bin/sh\n${script}\nexec "${path.join(FAKE, 'hc')}" "$@"\n`, { mode: 0o755 });
+  const resume = (env = p.env) => spawn(process.execPath, [BIN, 'resume', s.id()], { env: { ...env, HC_TERMINAL_ID: 't77' }, stdio: 'ignore' });
+  const ended = (kid) => new Promise((resolve) => kid.on('exit', (code, signal) => resolve(signal ?? code)));
+  const wrapped = { ...p.env, PATH: `${bin}${path.delimiter}${p.env.PATH}` };
+  /** Resume is pressed again, what a dead process had claimed is old, and another tool process looks. Returns what risk was not sent. */
+  const lost = async () => {
+    await ended(resume());
+    const file = path.join(s.appHome, 'data', 'herdr-swarm', s.id(), 'run.json');
+    const run = s.run();
+    for (const w of run.waiting) if (w.claim) w.claim.at = 0;
+    fs.writeFileSync(file, JSON.stringify(run));
+    await s.of('ux').tick();
+    const got = new Set([...seqsIn(p.sentTo('risk')), ...heard(s, 'risk')]);
+    return seqs.filter((seq) => !got.has(seq));
+  };
+  return { s, p, seqs, wrapped, resume, ended, lost };
+}
+
+test('nothing lost: Resume killed at any of its calls to hc loses no held post', async () => {
+  let killed = 0;
+  for (let at = 1; ; at++) {
+    const q = await heldThree('n=$(($(cat "$HC_DIR/calls" 2>/dev/null || echo 0)+1)); echo $n > "$HC_DIR/calls"\n[ "$n" = "$KILL_AT" ] && { kill -9 $PPID; exit 1; }');
+    const how = await q.ended(q.resume({ ...q.wrapped, KILL_AT: String(at) }));
+    assert.deepEqual(await q.lost(), [], `killed at call ${at} to hc`);
+    if (how !== 'SIGKILL') break;
+    killed++;
+  }
+  assert.ok(killed >= 2, `killed ${killed} times`);
+});
+
+test('nothing lost: a Resume that is ended while its send takes long loses no held post', async (t) => {
+  const q = await heldThree('[ "$1 $2" = "send $HANG" ] && { echo $$ > "$HC_DIR/hung"; exec sleep 30; }');
+  const hung = path.join(q.p.env.HC_DIR, 'hung');
+  const hc = () => { try { return Number(fs.readFileSync(hung, 'utf8')); } catch { return 0; } };
+  const kid = q.resume({ ...q.wrapped, HANG: q.s.terminal('risk') });
+  t.after(() => { kid.kill('SIGKILL'); try { if (hc()) process.kill(hc()); } catch {} });
+  const gone = q.ended(kid);
+  for (let i = 0; i < 1200 && !hc(); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(hc(), 'it came as far as sending');
+  kid.kill('SIGKILL'); // as the panel does after 65 s
+  await gone;
+  assert.deepEqual(await q.lost(), []);
+});
+
+test('resume: what may not wait for a turn to end is sent although the receiver works, not into a dialog, and a new pause still wins', async () => {
+  const s = await table();
+  s.edit((p) => { p.stage = 'forge'; });
+  const got = () => s.got('risk').join('\n').match(/^(one|two)\?$/gm) ?? [];
+  /** A post that the pause holds: its receiver rests while it is saved. */
+  const held = async (text) => { s.status('idle', 'risk'); await s.srv.pause(s.id(), {}); await s.post('map', 'risk', text); };
+  await held('one?');
+  await s.busy('risk');
+  await s.srv.pause(s.id(), { resume: true });
+  assert.deepEqual(got(), ['one?'], 'approved: a post goes at once');
+  await held('two?');
+  s.status('blocked', 'risk');
+  await s.srv.pause(s.id(), { resume: true });
+  assert.deepEqual(got(), ['one?'], 'a dialog is open');
+  await s.srv.pause(s.id(), {});
+  s.status('idle', 'risk'); // the dialog is closed, and it rests
+  await s.of('ux').tick();
+  assert.deepEqual(got(), ['one?'], 'paused again');
+  await s.srv.pause(s.id(), { resume: true });
+  assert.deepEqual(got(), ['one?', 'two?']);
+});
+
+test('resume in an open chat: what waits for a turn to end still waits, and arrives in one', async () => {
+  const s = await table();
+  await s.srv.pause(s.id(), {});
+  await s.post('map', 'risk', 'one?');
+  await s.post('ux', 'risk', 'two?');
+  s.sent.length = 0;
+  await s.busy('risk');
+  await s.srv.pause(s.id(), { resume: true });
+  assert.deepEqual(heard(s, 'risk'), []);
+  await s.rests('risk');
+  assert.equal(s.got('risk').filter((t) => /one\?|two\?/.test(t)).length, 1);
+});
