@@ -967,7 +967,7 @@ test("alarm: a change to a version needs the coordinator's answer, whatever word
   assert.equal(diagnoseStall({ members, posts: [answer('fine')], chat }), null);
 });
 
-test('nothing lost: a process killed between saving a post and sending it loses nothing', async () => {
+test('nothing lost: a process killed between saving a post and sending it loses nothing', async (t) => {
   const s = await table();
   const p = processes(s);
   for (const name of ['map', 'risk', 'ux', 'coordinator']) p.write(name, 'idle');
@@ -979,12 +979,14 @@ test('nothing lost: a process killed between saving a post and sending it loses 
   const kid = spawn(process.execPath, [BIN, 'call', 'swarm_post', JSON.stringify({ swarm_id: s.id(), from: 'map', to: ['risk'], text: 'one?' })], { env: { ...p.env, PATH: `${bin}${path.delimiter}${p.env.PATH}`, HC_TERMINAL_ID: s.terminal('map') }, stdio: 'ignore' });
   const gone = new Promise((resolve) => kid.on('exit', resolve));
   const hung = path.join(p.env.HC_DIR, 'hung');
-  for (let i = 0; i < 200 && !fs.existsSync(hung); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  const hc = () => { try { return Number(fs.readFileSync(hung, 'utf8')); } catch { return 0; } };
+  t.after(() => { kid.kill('SIGKILL'); try { if (hc()) process.kill(hc()); } catch {} }); // also the hc it leaves behind
+  for (let i = 0; i < 1200 && !hc(); i++) await new Promise((resolve) => setTimeout(resolve, 50)); // a busy machine starts it late
+  assert.ok(hc(), 'it came as far as asking hc');
   kid.kill('SIGKILL');
   await gone;
-  process.kill(Number(fs.readFileSync(hung, 'utf8'))); // the hc it left behind
   assert.equal(s.posts().length, before + 1, 'saved');
-  assert.deepEqual(s.sent, [], 'and sent to nobody');
+  assert.equal(p.sentTo('risk'), '', 'and not sent');
   await s.of('ux').tick();
   for (const name of ['risk', 'ux', 'doubter']) assert.deepEqual(heard(s, name), [s.last().seq], name);
 });
