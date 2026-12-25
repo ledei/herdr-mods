@@ -28,8 +28,9 @@ Atelier runs the same boards as Claude Design. Keep every rule here, or the boar
   Events are camelCase holes: \`onClick="{{ next }}"\`.
 - \`<sc-if value="{{ open }}" hint-placeholder-val="{{ true }}">\` branches; \`<sc-for list="{{ rows }}" as="row"
   hint-placeholder-count="3">\` repeats, with \`{{ row.x }}\` and \`{{ $index }}\`. Always set the hint attributes.
-- \`<dc-import name="Card" item="{{ it }}" hint-size="100%,120px"></dc-import>\` mounts the sibling Card.dc.html.
-  Never self-close it and never write \`<Card/>\`.
+- Don't use \`<dc-import>\` for now: the sibling it should mount stays an empty box in the live panel, although headless
+  shots look right. Put the shared markup in each board. A board that already has one: leave it unless the task is about
+  it, and name it in your report. In such a board never self-close it and never write \`<Card/>\`.
 - Links: \`<a href="Next.dc.html">\` moves Play to that board. Style the \`<a>\` itself as the button; a button inside it
   eats the click. State does not carry across boards: a flow that shares state is one board with one \`<sc-if>\` per screen.
 

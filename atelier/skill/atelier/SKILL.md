@@ -91,6 +91,9 @@ meant (`atelier_resolve` them before editing).
   `persist` writes a new default only when the user wants one.
 - Look at it: `atelier_shot` once it is still (live in the panel, or `runner: "headless"` with `steps` when the panel
   is closed: headless starts from the board's start state). Open the PNG at `path` and judge it.
+- With the panel open, look at each changed board live before you show it (`atelier_shot` with `runner: "live"`, which
+  fails instead of going headless): a clean headless shot or canvas check does not prove that it works live. If the panel
+  is closed or the live shot fails, say that the board was not checked live.
 - The canvas itself (layout, overlap, what the user points at on screen): `atelier_shot` with `view: true` shoots the
   whole panel as the user sees it; add `fit: true` for an overview of the whole page, or `area` (`{x, y, w, h}` in page
   px, from `atelier_canvas` positions) for one part in detail; their view comes back after. `chrome: false` drops the
