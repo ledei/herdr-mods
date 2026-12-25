@@ -318,10 +318,10 @@ export function updateMembers(appHome, swarmId, change) {
 // approved quota limit, `runs` the agents started since the approval, `starting` those being started now
 // ({ <name>: { at, pid, counts } }, `pid` the process that starts it), `held` the wake-ups that wait for Resume ([{ seq, to }]), `told` the next step each
 // coordinator was last woken for. The open chat: `waiting` are the posts that wait for their receiver's turn to end
-// ([{ seq, to, more?, claim? }]), `handed` maps "<seq>/<name>" to the board's last number when it was handed over,
+// ([{ seq, to, more?, claim? }]), `handed` are the released posts that were handed over ("<seq>/<name>"),
 // `released` are the held posts of challengers that went to the others (the board is only added to), and `excusedChallengers`
 // those nobody waits for ([{ name, briefSeq, reason }]).
-const NEW_RUN = () => ({ pause: null, limit: null, runs: 0, starting: {}, held: [], told: {}, waiting: [], handed: {}, released: [], excusedChallengers: [] });
+const NEW_RUN = () => ({ pause: null, limit: null, runs: 0, starting: {}, held: [], told: {}, waiting: [], handed: [], released: [], excusedChallengers: [] });
 
 const mustExist = (appHome, swarmId) => { if (!fs.existsSync(swarmPaths(appHome, swarmId).plan)) throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`); };
 /** A saved file that has to be readable: a damaged one must never look like "nothing saved". */
@@ -796,6 +796,13 @@ export function postNeedsAction(p) {
   return kind === 'blocked' || kind === 'brief' || /\?|\b(please|pls|can you|could you|need|review|check|fix|run|add|take|handle|send|post|reply|confirm)\b/i.test(text);
 }
 
+/**
+ * The same for the open chat (rules 2), where thanks need no answer: a blocked post, a brief, or a message with a question
+ * mark, "please", "can you", "could you" or "needs you". An answer about a version needs none.
+ */
+const asksInChat = (p) => !p.version && (p.kind === 'blocked' || p.kind === 'brief'
+  || ((p.kind || 'message') === 'message' && /\?(?![\w=&/])|\b(please|can you|could you|needs? you)\b/i.test(p.text ?? '')));
+
 /** Deterministic 0-token stall diagnosis over members, live hc states, and unread board posts. */
 /** Whether a terminal of `hc ls` still runs. hc says it in `state`; its `reason` (exited, killed, holder_lost, spawn_failed, stopped_by_restart) only says how it ended. */
 export const isLiveTerm = (t) => Boolean(t) && (t.state === undefined || t.state === 'live');
@@ -814,7 +821,7 @@ export function heldAgents(appHome, why = 'person') {
 }
 
 /** Why nobody goes on by itself, or null. `stopped` are those whose terminal is gone before they had finished. An empty `liveMap` means that hc did not answer: then nobody counts as gone. `held`: from heldAgents, they wait for the person. */
-export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordinatorLastReadSeq = 0, held = new Map() }) {
+export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordinatorLastReadSeq = 0, held = new Map(), chat = null }) {
   const activeEntries = Object.entries(members).filter(([, m]) => m && m.status !== 'killed');
   if (!activeEntries.length) return null;
 
@@ -828,10 +835,20 @@ export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordina
   const gone = new Set(activeEntries.filter(([, m]) => m.terminal && Object.keys(liveMap).length && !isLiveTerm(liveMap[m.terminal])).map(([name]) => name));
   const stopped = [...gone].filter((name) => !posts.some((p) => p.from === name && ['done', 'review'].includes(p.kind) && p.seq > (members[name].briefSeq ?? 0)));
 
+  // `chat` is run.json in a rules 2 quest. There a post needs an answer only from whom it names, a challenger's held post
+  // only from the coordinator until it was handed to them, and nothing that still waits counts. Whoever has posted since
+  // has read past it (their own post moves lastReadSeq).
+  const due = (p, name) => {
+    if (!chat) return (name === 'coordinator' || Boolean(p.to?.includes(name))) && postNeedsAction(p);
+    const toIt = name === 'coordinator' ? p.held || p.to?.includes(name)
+      : p.to?.includes(name) && (!p.held || chat.handed.includes(`${p.seq}/${name}`));
+    return Boolean(toIt) && asksInChat(p) && ![...chat.waiting, ...chat.held].some((w) => w.seq === p.seq && w.to === name);
+  };
+
   const unaddressedSeqs = [];
   for (const p of posts) {
     if (Number(p.seq) <= Number(coordinatorLastReadSeq || 0)) continue;
-    if (p.from === 'coordinator' || p.kind === 'killed' || p.kind === 'stall' || !postNeedsAction(p)) continue;
+    if (p.from === 'coordinator' || p.kind === 'killed' || p.kind === 'stall' || !due(p, 'coordinator')) continue;
     unaddressedSeqs.push(p.seq);
   }
 
@@ -842,8 +859,7 @@ export function diagnoseStall({ members = {}, liveMap = {}, posts = [], coordina
     const seqs = [];
     for (const p of posts) {
       if (Number(p.seq) <= lastRead) continue;
-      if (p.from === name || p.kind === 'killed' || p.kind === 'stall' || !postNeedsAction(p)) continue;
-      if (Array.isArray(p.to) && p.to.includes(name)) seqs.push(p.seq);
+      if (p.from !== name && p.kind !== 'killed' && p.kind !== 'stall' && due(p, name)) seqs.push(p.seq);
     }
     if (seqs.length) unreadMentions[name] = seqs;
   }

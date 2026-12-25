@@ -814,6 +814,7 @@ export function createServer({
         posts,
         coordinatorLastReadSeq: freshMembers.coordinator?.lastReadSeq ?? 0,
         held: heldAgents(appHome),
+        chat: newChat(plan) ? readRun(appHome, swarmId) : null,
       });
       if (!diag) continue;
       const coordRes = boss === 'coordinator' ? await resolveCoordinatorTerminal(swarmId, { membersData: freshMembers, terminals }) : freshMembers.members[boss];
@@ -2116,8 +2117,7 @@ export function createServer({
       updateRun(appHome, id, (run) => {
         if (r.code !== 0) { for (const w of run.waiting.filter(these)) delete w.claim; return; }
         run.waiting = run.waiting.filter((w) => !these(w));
-        const lastSeq = readPosts(appHome, id).at(-1)?.seq ?? 0;
-        for (const seq of seqs) run.handed[`${seq}/${to}`] = lastSeq;
+        run.handed.push(...entries.filter(({ post }) => post.held).map(({ post }) => `${post.seq}/${to}`));
       });
     }));
   }
@@ -3520,6 +3520,7 @@ export function createServer({
         posts: allPosts,
         coordinatorLastReadSeq: membersData.coordinator?.lastReadSeq ?? 0,
         held: heldAgents(appHome),
+        chat: newChat(plan) ? readRun(appHome, swarmId) : null,
       });
     }
 

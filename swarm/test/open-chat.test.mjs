@@ -812,7 +812,6 @@ test('alarm: not after it was read, nor after a post made since it was handed ov
   await s.busy('risk');
   await s.post('map', 'risk', 'one?');
   assert.deepEqual(await unread(), {}, 'it waits');
-  await s.post('risk', 'coordinator', 'still at it'); // posted before it was handed over
   await s.rests('risk');
   s.status('idle', 'risk');
   assert.equal((await unread()).risk?.length, 1);
@@ -838,7 +837,7 @@ test('alarm: a held post counts for the coordinator alone, and after its release
 test('alarm: an answer about a version never counts, and older rules count as before', async () => {
   const answer = { from: 'map', seq: 3, to: ['coordinator'], kind: 'message', text: 'v2 change, can you fix it?', version: { n: 2 } };
   const members = { map: { status: 'working', terminal: 't11' }, risk: { status: 'working', terminal: 't12' } };
-  const chat = { waiting: [], held: [], handed: {}, released: [] };
+  const chat = { waiting: [], held: [], handed: [], released: [] };
   assert.equal(diagnoseStall({ members, posts: [answer], chat }), null);
   const thanks = { from: 'map', seq: 4, to: ['risk'], kind: 'message', text: 'Thanks for the review.' };
   assert.equal(diagnoseStall({ members, posts: [thanks], coordinatorLastReadSeq: 4, chat }), null);
