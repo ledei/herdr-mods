@@ -903,6 +903,7 @@ test('the brief tells a researcher of a rules 2 quest that they are the expert o
     s.edit((p) => { p.rules = rules; });
     await s.add('map', { role });
     assert.equal(/you are the expert on what you read[^\n]*correct/i.test(s.got('map')[0]), told, `rules ${rules}, ${role}`);
+    assert.match(s.got('map')[0], /never use Atelier in the person's window: look at a board headless/);
   }
 });
 
