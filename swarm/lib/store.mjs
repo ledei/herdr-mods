@@ -800,9 +800,10 @@ export function postNeedsAction(p) {
 
 /**
  * The same for the open chat (rules 2), where thanks need no answer: a blocked post, a brief, or a message with a question
- * mark, "please", "can you", "could you" or "needs you". An answer about a version needs none.
+ * mark, "please", "can you", "could you" or "needs you". What the person writes always needs one. An answer about a
+ * version needs none.
  */
-const asksInChat = (p) => !p.version && (p.kind === 'blocked' || p.kind === 'brief'
+const asksInChat = (p) => !p.version && (p.as_person || p.kind === 'blocked' || p.kind === 'brief'
   || ((p.kind || 'message') === 'message' && /\?(?![\w=&/])|\b(please|can you|could you|needs? you)\b/i.test(p.text ?? '')));
 
 /** Deterministic 0-token stall diagnosis over members, live hc states, and unread board posts. */
