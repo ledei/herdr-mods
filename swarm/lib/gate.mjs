@@ -11,6 +11,25 @@ export const beforeApproval = (plan) => ['summons', 'archive', 'council'].includ
 
 /** Posts one agent may send to teammates in one Council round (or before one opens); the sign-off is always allowed. */
 export const COUNCIL_POSTS = 4;
+/** The open chat, for quests made since rules 2: the limits, the alarm and the brief. */
+export const newChat = (plan) => plan?.rules >= 2;
+export const CHAT_POSTS = 10;
+export const CHAT_WORDS = 80;
+/** Whether `post` counts there: its author named a member, or nobody. To the coordinator alone, and answers about a version, are free. */
+export const countsInChat = (post, members) => {
+  const named = post.to?.filter((n) => n !== post.from) ?? [];
+  return !post.version && (Boolean(post.unnamed) || !named.length || named.some((n) => members?.[n]));
+};
+/** While its Council is open: posts reach everyone and wait for a turn to end, and challengers' findings are held. */
+export const openChat = (plan) => newChat(plan) && beforeApproval(plan) && plan.council?.round?.members?.length > 1;
+/** Everyone in the open chat: the members that run and are not left out (councilRound's test), challengers too. */
+export const inChat = (plan, members) => Object.keys(members ?? {}).filter((n) => members[n].status !== 'killed' && !(members[n].briefSeq <= plan.council?.round?.without?.[n]));
+/** A challenger has answered once it has posted findings (also none) or a sign-off since its brief. */
+export const hasAnswered = (name, member, posts) => posts.some((p) => p.from === name && p.seq > (member?.briefSeq ?? 0) && (Boolean(p.findings) || p.kind === 'done'));
+/** A challenger that has not answered neither gets nor reads another challenger's post, so it looks with its own eyes. */
+export const unseenBy = (reader, post, members, posts) => post.from !== reader && isChallenger(members?.[reader]?.role) && isChallenger(members?.[post.from]?.role) && !hasAnswered(reader, members[reader], posts);
+/** A post whose author named the coordinator and nobody else: it is not counted against CHAT_POSTS. */
+export const toCoordinatorOnly = (post) => !post.unnamed && post.to.includes('coordinator') && post.to.every((n) => n === 'coordinator' || n === post.from);
 /** Looks for what is wrong in a finished plan: it found nothing for the Council, so it has no seat there. */
 export const isChallenger = (role) => /^challenger\b/i.test(String(role ?? '').trim());
 const QUOTE_WORDS = 3;
@@ -113,7 +132,8 @@ export function councilRound(plan, members, posts) {
     unsigned,
     // What is still open, by who said so in their latest sign-off: { name: [dispute] }.
     disputes,
-    sentToTeam: (name) => by(name, Math.max(round?.seq ?? 0, joined(name))).filter((p) => p.to?.some((t) => t !== name && members?.[t])).length,
+    sentToTeam: (name) => by(name, Math.max(round?.seq ?? 0, joined(name)))
+      .filter((p) => (newChat(plan) ? countsInChat(p, members) : p.to?.some((t) => t !== name && members?.[t]))).length,
   };
 }
 

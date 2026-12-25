@@ -142,9 +142,9 @@ async function night(s, { each = () => {}, deaf = () => false, by = [s.srv], hou
 const withBuilder = async () => { const s = await timed(); await s.add('build-1', { step: '1', lane: 'builder' }, 'housec'); return s; };
 
 test('a night in which nobody answers: the side coordinator twice, the orchestrator once, then quiet', async () => {
-  assert.deepEqual(await night(await withBuilder()), { posts: 4, stalls: 1, woken: { coordinator: 2, housec: 2 }, failed: 0 });
+  assert.deepEqual(await night(await withBuilder()), { posts: 3, stalls: 0, woken: { coordinator: 1, housec: 2 }, failed: 0 }, 'no stall over a brief to somebody else');
   const s = await withBuilder();
-  assert.deepEqual(await night(s, { each: (i) => s.status('build-1', i % 3 === 2 ? 'working' : 'idle') }), { posts: 4, stalls: 1, woken: { coordinator: 2, housec: 2 }, failed: 0 }, 'short work in between');
+  assert.deepEqual(await night(s, { each: (i) => s.status('build-1', i % 3 === 2 ? 'working' : 'idle') }), { posts: 3, stalls: 0, woken: { coordinator: 1, housec: 2 }, failed: 0 }, 'short work in between');
   const idle = await timed();
   const steps = await night(idle);
   assert.deepEqual([steps.woken, steps.stalls], [{ housec: 2, coordinator: 1 }, 0], 'a side coordinator that does not take its next step');
@@ -191,7 +191,7 @@ test('a side coordinator that writes "go on" again and again to an agent that ne
       appendPost(s.appHome, s.id, { ts: s.now() - 5 * 60_000, from: 'housec', to: ['build-1'], text: '@build-1 go on', channel: 'general', kind: 'message' });
     } });
     const all = s.posts().filter((p) => p.seq > from && p.from === 'watchdog').length;
-    assert.deepEqual({ wrote, alerts: quietSaid(s, from), all }, { wrote: often === 'after each alert' ? 16 : 48, alerts: [16, 0], all: 17 }, often);
+    assert.deepEqual({ wrote, alerts: quietSaid(s, from), all }, { wrote: often === 'after each alert' ? 16 : 48, alerts: [16, 0], all: 16 }, often);
   }
 });
 
@@ -237,7 +237,7 @@ test('a step that had to wait for memory is told again as soon as it can go on, 
 
 test('a night in which somebody cannot be reached: tried a few times, then quiet', async () => {
   const one = await night(await withBuilder(), { deaf: (name) => name === 'housec' });
-  assert.deepEqual(one, { posts: 4, stalls: 1, woken: { coordinator: 2 }, failed: 2 });
+  assert.deepEqual(one, { posts: 3, stalls: 0, woken: { coordinator: 1 }, failed: 2 });
   const all = await night(await withBuilder(), { deaf: () => true });
   assert.ok(all.posts <= 5 && all.failed <= 5, JSON.stringify(all));
 });
@@ -270,7 +270,7 @@ test('a night with ended terminals, or with two processes that both take over th
   const by = ['housec', 'trustc'].map((name) => two.make(two.members()[name].terminal, { now: two.now }));
   await two.tick();
   assert.deepEqual(await night(two, { by }), { posts: 3, stalls: 0, woken: { coordinator: 1, housec: 2 }, failed: 0 });
-  assert.equal(two.posts().filter((p) => p.kind === 'stall').length, 1, 'the one before they took over');
+  assert.equal(two.posts().filter((p) => p.kind === 'stall').length, 0, 'nor one over the brief before they took over');
   const plain = await setup().approve();
   await plain.add('build', { step: '1' });
   await plain.post('build', 'I need a decision', { kind: 'blocked' });
