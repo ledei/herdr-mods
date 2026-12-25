@@ -1759,6 +1759,7 @@ export function createServer({
     const { me, unknown } = once.caller ??= callerIn(swarmId, { always: Boolean(about) }); // asks ps
     let last = null; // for the coordinator, when an answer wakes it: what this one means
     let quiet = false;
+    let saved = []; // who has it in `waiting` already
     const [seat] = once.seat ??= [(member || brought || args.findings !== undefined) && newRules(plan) && (me || unknown) ? (me ? seatIn(swarmId, me) : null) : from];
     const records = lists ? await recordsOf(plan, lists, membersData.members, member, args, { said, commits, proofs: brought?.evidence.proofs ?? [] }) : null; // asks git
     if (args.cases && !records?.cases) throw new Error('Not posted: cases are for a tester\'s own result in a quest with side quests. Start the post with your test result.');
@@ -1863,6 +1864,8 @@ export function createServer({
       }
       if (recorded) writeLists(appHome, swarmId, recorded.lists);
       if (answer) ({ note, last, quiet } = afterAnswer(swarmId, team, entry));
+      // Queued in the same step as the post is saved: a process that dies before it has sent anything loses nothing.
+      if (!quiet) saved = queueWithPost(swarmId, plan, entry, last);
       markRead(swarmId, from, entry.seq, membersData);
       updatePlan(appHome, swarmId, (p) => {
         Object.assign(p, { updatedAt: entry.ts, ...(reopened ? { stage: reopened } : {}) });
@@ -1872,7 +1875,7 @@ export function createServer({
       return entry;
     });
     if (entry === CHANGED) return CHANGED;
-    const sent = await deliver(swarmId, membersData, entry, { wake: !quiet, more: last, only: entry.held ? ['coordinator'] : null });
+    const sent = await deliver(swarmId, membersData, entry, { wake: !quiet, more: last, only: entry.held ? ['coordinator'] : null, saved });
     if (lists) await sideTick(swarmId, { told: sent.delivered.map((d) => d.target) });
     return { swarmId, seq: entry.seq, from, mentions, ...(note ? { note } : {}), ...sent };
   }
@@ -2054,6 +2057,25 @@ export function createServer({
   /** What waits for a turn to end: what an agent writes in the open chat. The person, the engine and a brief are sent at once. */
   const waitable = (plan, members, entry) => openChat(plan) && !entry.as_person && entry.kind !== 'brief' && entry.channel !== 'brief' && (entry.from === 'coordinator' || Boolean(members[entry.from]));
 
+  const enqueue = (id, seq, names, more) => names.length && updateRun(appHome, id, (run) => {
+    for (const to of names) if (!run.waiting.some((w) => w.seq === seq && w.to === to)) run.waiting.push({ seq, to, ...(more ? { more } : {}) });
+  });
+
+  /**
+   * Puts whom `entry` is to reach into `waiting`, under the lock that saved it, and returns their names. Not one without a
+   * terminal, nor one that still has its first brief to get. Who is paused is moved out again when it is sent.
+   */
+  function queueWithPost(id, plan, entry, more) {
+    const { coordinator, members } = readMembers(appHome, id);
+    if (!waitable(plan, members, entry)) return [];
+    const names = [...new Set(entry.held ? ['coordinator'] : [...entry.to, ...(entry.also ?? [])])].filter((name) => {
+      const rec = name === 'coordinator' ? coordinator : members[name];
+      return name !== entry.from && rec?.terminal && rec.status !== 'killed' && !rec.pendingPrompt;
+    });
+    enqueue(id, entry.seq, names, more);
+    return names;
+  }
+
   const beatFile = (id, seat) => path.join(swarmPaths(appHome, id).dir, `alive-${seat}.json`);
   /** Says that `seat`'s tool process is there. It never makes the folder of a removed quest again. */
   function signOfLife(id, seat) {
@@ -2169,7 +2191,7 @@ export function createServer({
   }
 
   /** Wakes everyone a saved post reaches (`only`: just these of them); without `wake` they find it on the board. */
-  async function deliver(swarmId, membersData, entry, { wake = true, only = null, more = null } = {}) {
+  async function deliver(swarmId, membersData, entry, { wake = true, only = null, more = null, saved = [] } = {}) {
     const { from } = entry;
     const targets = [...new Set(only ?? [...entry.to, ...(entry.also ?? [])])].filter((target) => target !== from);
     if (!wake) {
@@ -2204,7 +2226,7 @@ export function createServer({
           patchRecord(swarmId, target, { pendingPrompt: undefined, setupError: undefined, status: 'working' }, rec);
         }
       }
-      if (waits) {
+      if (waits || saved.includes(target)) {
         queued.push({ target, terminal: rec.terminal, ...(res.unresolved ? { unresolved: res.reason } : {}) });
         continue;
       }
@@ -2216,9 +2238,7 @@ export function createServer({
       }
     }
 
-    if (queued.length) updateRun(appHome, swarmId, (run) => {
-      for (const { target } of queued) if (!run.waiting.some((w) => w.seq === entry.seq && w.to === target)) run.waiting.push({ seq: entry.seq, to: target, ...(more ? { more } : {}) });
-    });
+    enqueue(swarmId, entry.seq, queued.map((d) => d.target).filter((name) => !saved.includes(name)), more); // else it may be sent by now
     await handOver(swarmId); // also what others have waiting and no tool process of their own hands over
     if (queued.length) {
       const left = readRun(appHome, swarmId).waiting;
@@ -4168,7 +4188,10 @@ export function createServer({
     return withSwarmLock(appHome, id, () => {
       const { pause, held } = readRun(appHome, id);
       if (!pause || !sq.holdsWake(pause, agentsNow(id, terminals, { anyway: true }), { to: target, fromPerson: entry.as_person === true })) return false;
-      if (!held.some((h) => h.seq === entry.seq && h.to === target)) updateRun(appHome, id, (r) => { r.held.push({ seq: entry.seq, to: target }); });
+      if (!held.some((h) => h.seq === entry.seq && h.to === target)) updateRun(appHome, id, (r) => {
+        r.held.push({ seq: entry.seq, to: target });
+        r.waiting = r.waiting.filter((w) => !(w.seq === entry.seq && w.to === target)); // the pause has it, not the queue
+      });
       return true;
     });
   }

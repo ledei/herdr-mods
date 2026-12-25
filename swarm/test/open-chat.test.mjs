@@ -40,6 +40,7 @@ function setup() {
         if (hc.turns && live.has(args[1])) live.get(args[1]).status = 'working';
       }
       if (args[0] === 'get') { const t = live.get(args[1]); return t ? { code: 0, stdout: JSON.stringify(t), stderr: '' } : { code: 1, stdout: '', stderr: '' }; }
+      if (args[0] === 'ls' && hc.onLs) { const then = hc.onLs; hc.onLs = null; await then(); }
       if (args[0] === 'ls') return hc.answers ? { code: 0, stdout: JSON.stringify({ terminals: [...live.values()] }), stderr: '' } : { code: 1, stdout: '', stderr: 'no answer' };
     }
     return { code: 0, stdout: '', stderr: '' };
@@ -964,4 +965,34 @@ test("alarm: a change to a version needs the coordinator's answer, whatever word
   const answer = (verdict) => ({ from: 'map', seq: 3, to: ['coordinator'], kind: 'message', text: `v2 ${verdict}, step 2 is wrong`, version: { n: 2, verdict } });
   assert.deepEqual(diagnoseStall({ members, posts: [answer('change')], chat })?.unaddressedSeqs, [3]);
   assert.equal(diagnoseStall({ members, posts: [answer('fine')], chat }), null);
+});
+
+test('nothing lost: a process killed between saving a post and sending it loses nothing', async () => {
+  const s = await table();
+  const p = processes(s);
+  for (const name of ['map', 'risk', 'ux', 'coordinator']) p.write(name, 'idle');
+  // An hc that never comes back from `ls`: the first thing asked once the post is saved.
+  const bin = path.join(s.tmp, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'hc'), `#!/bin/sh\nif [ "$1" = ls ]; then echo $$ > "$HC_DIR/hung"; exec sleep 30; fi\nexec "${path.join(FAKE, 'hc')}" "$@"\n`, { mode: 0o755 });
+  const before = s.posts().length;
+  const kid = spawn(process.execPath, [BIN, 'call', 'swarm_post', JSON.stringify({ swarm_id: s.id(), from: 'map', to: ['risk'], text: 'one?' })], { env: { ...p.env, PATH: `${bin}${path.delimiter}${p.env.PATH}`, HC_TERMINAL_ID: s.terminal('map') }, stdio: 'ignore' });
+  const gone = new Promise((resolve) => kid.on('exit', resolve));
+  const hung = path.join(p.env.HC_DIR, 'hung');
+  for (let i = 0; i < 200 && !fs.existsSync(hung); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  kid.kill('SIGKILL');
+  await gone;
+  process.kill(Number(fs.readFileSync(hung, 'utf8'))); // the hc it left behind
+  assert.equal(s.posts().length, before + 1, 'saved');
+  assert.deepEqual(s.sent, [], 'and sent to nobody');
+  await s.of('ux').tick();
+  for (const name of ['risk', 'ux', 'doubter']) assert.deepEqual(heard(s, name), [s.last().seq], name);
+});
+
+test('nothing twice: a tool process that hands a post over while its author still sends it', async () => {
+  const s = await table();
+  await s.busy('ux');
+  s.hc.onLs = () => s.of('ux').tick(); // between saving and sending
+  await s.post('map', 'risk', 'one?');
+  assert.equal(heard(s, 'risk').length, 1);
 });
