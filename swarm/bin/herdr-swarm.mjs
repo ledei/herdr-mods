@@ -2105,6 +2105,7 @@ export function createServer({
    * sent, until a look sends nothing: what was saved for a receiver while it was being sent to has nobody else to send it.
    */
   async function handOver(id, { me = null } = {}) {
+    if (!newChat(readPlan(appHome, id))) return; // no queue there, so its run.json is not read for one
     const failed = new Set(); // a receiver whose send failed is left to the next caller
     while (await handOverOnce(id, me, failed));
   }

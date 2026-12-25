@@ -1131,3 +1131,13 @@ test('challengers: whoever joins while a finding is held gets it on release, alt
   await finds(s, 'poke');
   for (const name of ['map', 'risk', 'poke', 'late']) assert.equal(heard(s, name).filter((n) => n === seq).length, 1, name);
 });
+
+test('rules 1 and none never read run.json for the queue: a damaged one breaks no post that names nobody', async () => {
+  for (const rules of [1, undefined]) {
+    const s = await table();
+    s.edit((p) => { p.rules = rules; });
+    fs.writeFileSync(path.join(s.appHome, 'data', 'herdr-swarm', s.id(), 'run.json'), '{"half');
+    await s.post('map', [], 'a note for the board');
+    assert.equal(s.last().text, 'a note for the board', `rules ${rules}`);
+  }
+});
