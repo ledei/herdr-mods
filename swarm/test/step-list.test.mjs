@@ -1,0 +1,278 @@
+// The step list over the chat and under PLAN: what each step says, what counts as done, what the bar names, and what is said
+// when the steps cannot be read. All data here is made up.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { assignBays, buildStudioViewState, questSummary, stepTitles } from "../mod/view-state.js";
+import { bestOf, contrast, sinceWords } from "../mod/step-list.js";
+
+const LANES = ["researcher", "builder", "checker", "prover"], STATES = ["todo", "starting", "running", "done"];
+const AT = new Date(2026, 4, 12, 10, 46).getTime();
+const lane = (state, agent = null, more = {}) => ({ state, agent, at: agent ? AT : null, ...more });
+/** "done done running:bo todo" */
+const lanes = (words, names = LANES) => Object.fromEntries(words.split(" ").map((w, i) => { const [state, agent] = w.split(":"); return [names[i], lane(state, agent)]; }));
+const task = (id, quest, words, over = {}) => ({ id: String(id), name: `Part ${id}`, quest, after: [], rounds: 0, lanes: lanes(words), ...over });
+const side = (id, name, over = {}) => ({ id, name, direct: false, after: [], locked: null, reopened: null, stopped: null, ...over });
+const DONE = "done done done done", TODO = "todo todo todo todo";
+const who = (over = {}, role = "worker") => ({ role, provider: "claude", workspace: role === "worker" ? "worktree" : "reviewer", status: "working", briefSeq: 1, terminal: "t9", chatId: "chat9", live: { state: "live", status: "working" }, ...over });
+const idle = { live: { state: "live", status: "idle" } };
+const post = (seq, from, kind, text = "", over = {}) => ({ seq, ts: seq, from, to: ["coordinator"], kind, text, ...over });
+const decision = (seq, d) => post(seq, "coordinator", "decision", "", { decision: d });
+const PLAN = { title: "The quest", rules: 1, stage: "forge", sideQuests: true };
+
+/** What the panel and the pill get, which must be the same list. */
+function listOf({ plan = {}, tasks, quests = [side("s1", "The house")], record = tasks && { quests, tasks }, planSteps = tasks?.map((t) => ({ id: t.id, title: t.name, workers: [] })), members = { bo: who() }, posts = [], ...more }) {
+  const selected = { swarmId: "q1", coordinatorTerminal: "c", plan: { ...PLAN, ...plan }, members, posts, record, recordRead: true, planSteps, ...more };
+  const st = buildStudioViewState({ selected }, {}, 1), pill = questSummary(selected, assignBays(selected).workers, ["c"]);
+  if (pill) assert.deepEqual(pill.list, st.list, "over the chat and under PLAN");
+  return st.list;
+}
+const rows = (list) => list.groups.flatMap((g) => g.rows);
+const row = (list, no) => rows(list).find((r) => r.no === String(no));
+const one = (words, over = {}, more = {}) => row(listOf({ tasks: [task(1, "s1", words, over), task(2, "s1", TODO)], ...more }), 1);
+
+test("the two copies of the step list are the same", () => {
+  assert.equal(fs.readFileSync(new URL("../../quest-pill/mod/step-list.js", import.meta.url), "utf8"), fs.readFileSync(new URL("../mod/step-list.js", import.meta.url), "utf8"));
+});
+
+test("a step counts as done only when every part it has is done: every combination", () => {
+  let seen = 0;
+  for (const names of [LANES, ["builder", "checker"]]) {
+    for (let n = 0; n < STATES.length ** names.length; n++) {
+      const states = names.map((_, i) => STATES[Math.floor(n / STATES.length ** i) % STATES.length]);
+      const list = listOf({ tasks: [{ ...task(1, "s1", TODO), lanes: lanes(states.map((s) => (s === "starting" || s === "running" ? `${s}:bo` : s)).join(" "), names) }, task(2, "s1", TODO)] });
+      const all = states.every((s) => s === "done"), r = row(list, 1);
+      assert.deepEqual([r.mark === "done", list.done, list.total], [all, all ? 1 : 0, 2], states.join());
+      assert.deepEqual(all ? null : r.lanes && r.lanes.length, all || !r.lanes ? null : names.length, "only the parts it has");
+      seen++;
+    }
+  }
+  assert.equal(seen, 256 + 16);
+});
+
+test("who has a step, on which part and since when", () => {
+  const said = (words, over) => { const r = one(words, over); return [r.mark, r.who, r.at, r.lanes.map((l) => l.is).join(" ")]; };
+  assert.deepEqual(said("running:bo todo todo todo"), ["now", "@bo reads the code first", AT, "now todo todo todo"]);
+  assert.deepEqual(said("done running:bo todo todo"), ["now", "@bo builds it", AT, "done now todo todo"]);
+  assert.deepEqual(said("done done running:bo todo"), ["now", "@bo tests it", AT, "done done now todo"]);
+  assert.deepEqual(said("done done done running:bo"), ["now", "@bo does the final check", AT, "done done done now"]);
+  assert.deepEqual(said("done running:bo todo todo", { rounds: 1 })[1], "A check found faults. @bo fixes them, try 1 of 2");
+  assert.equal(said("done done running:bo todo", { rounds: 1 })[1], "@bo tests it", "only while the builder has it");
+  assert.equal(one("done running:bo todo todo", { lanes: { ...lanes("done todo todo todo"), builder: { state: "running", agent: "bo", at: null } } }).at, null, "no time is saved");
+});
+
+test("a step between two agents keeps its parts, says what it waits for and never looks not started", () => {
+  const said = (words, over) => { const r = one(words, over); return [r.mark, r.who, r.lanes.map((l) => l.is).join(" ")]; };
+  assert.deepEqual(said("done todo todo todo"), ["wait", "Read, waits for a builder", "done todo todo todo"]);
+  assert.deepEqual(said("done done todo todo"), ["wait", "Built, waits for a tester", "done done todo todo"]);
+  assert.deepEqual(said("done done done todo"), ["wait", "Tested, waits for the final check", "done done done todo"]);
+  const left = lanes("done todo todo todo");
+  left.builder.lost = "guide";
+  assert.equal(said("done todo todo todo", { lanes: left })[1], "@guide left it, nobody has it now");
+  assert.equal(one("done running:bo todo todo", {}, { members: { bo: who({ status: "killed" }) } }).who, "@bo left it, nobody has it now");
+  assert.equal(one("done running:gone todo todo").who, "@gone left it, nobody has it now", "not in the quest any more");
+  assert.equal(one("done starting:new todo todo").who, "@new is starting", "not in the quest yet");
+});
+
+test("an agent that rests, asks, crashed, is stuck or out of quota is named in its row", () => {
+  const as = (over, posts = []) => { const r = one("done running:bo todo todo", {}, { members: { bo: who(over) }, posts }); return [r.mark, r.who]; };
+  assert.deepEqual(as(idle), ["rest", "@bo has it, and rests right now"]);
+  assert.deepEqual(as({ live: { state: "live", status: "blocked" } }), ["ask", "@bo waits for your answer"]);
+  assert.deepEqual(as({ dialog: { title: "Run a command?" } }), ["ask", "@bo waits for your answer"]);
+  assert.deepEqual(as({ rateLimit: { message: "x" } }), ["off", "@bo is out of quota"]);
+  assert.deepEqual(as({ live: { state: "finished", reason: "exited" } }), ["off", "@bo crashed"]);
+  assert.deepEqual(as(idle, [post(5, "bo", "blocked")]), ["off", "@bo is stuck"]);
+  // A dialog of somebody who is gone asks nobody.
+  assert.deepEqual(as({ status: "killed", dialog: { title: "Old?" } }), ["wait", "@bo left it, nobody has it now"]);
+});
+
+test("a step says which steps it waits for, only those that are not done", () => {
+  const list = listOf({ tasks: [task(1, "s1", DONE), task(2, "s1", TODO), task(3, "s1", TODO), task(4, "s1", TODO, { after: ["1", "2"] }), task(5, "s1", TODO, { after: ["1", "2", "3", "4"] }), task(6, "s1", TODO, { after: ["1"] })] });
+  assert.deepEqual([4, 5, 6].map((n) => row(list, n).why), ["Waits for step 2", "Waits for steps 2, 3 and 4", "Not started"]);
+  assert.deepEqual([4, 5, 6].map((n) => row(list, n).lanes), [null, null, null]);
+});
+
+test("a side quest says Done only when the quest closed it, and names what it waits for", () => {
+  const quests = [side("s1", "One", { locked: { commit: "abc" } }), side("s2", "Two"), side("s3", "Three", { reopened: { why: "x" } }), side("s4", "Four", { after: ["s1", "s2", "s3"] }), side("s5", "Five")];
+  const tasks = [task(1, "s1", DONE), task(2, "s1", DONE), task(3, "s2", DONE), task(4, "s2", DONE), task(5, "s3", DONE), task(6, "s3", DONE), task(7, "s4", TODO), task(8, "s4", TODO), task(9, "s5", TODO), task(10, "s5", TODO)];
+  const g = listOf({ quests, tasks }).groups;
+  assert.deepEqual(g.map((x) => [x.name, x.right, x.open]), [["One", "Done", false], ["Two", "2 of 2", false], ["Three", "Opened again, 2 of 2", false], ["Four", "Waits for Two and Three", false], ["Five", "Not started", false]]);
+  const alone = listOf({ quests: quests.slice(1, 2), tasks: [task(3, "s2", "done running:bo todo todo"), task(4, "s2", TODO)], hallView: { sideQuests: [{ id: "s2", paused: { by: "you", finishing: [] } }] } });
+  assert.deepEqual([alone.groups[0].right, alone.groups[0].open, row(alone, 3).mark, row(alone, 3).who], ["Paused, 0 of 2", true, "pause", "@bo goes on when you resume"]);
+});
+
+test("five side quests, two of them finished one-step ones, 20 steps: all five show and all 20 count", () => {
+  const quests = [side("s1", "The kitchen"), side("s2", "The garden gate", { direct: true, locked: { commit: "a" } }), side("s3", "The attic"), side("s4", "The doorbell", { direct: true, locked: { commit: "b" } }), side("s5", "The cellar", { after: ["s1", "s3", "s4"] })];
+  const tasks = [1, 2, 3, 4].map((n) => task(n, "s1", DONE)).concat(task(5, "s1", "done running:bo todo todo"), task(6, "s2", DONE, { name: "The garden gate" }), task(7, "s3", DONE), task(8, "s3", "done done done running:bo"), task(9, "s3", TODO),
+    task(10, "s4", DONE, { name: "The doorbell" }), [11, 12, 13, 14, 15, 16, 17, 18, 19].map((n) => task(n, "s5", TODO)), task(20, "s3", TODO));
+  // The Hall's view leaves the one-step ones out; the list must not.
+  const list = listOf({ quests, tasks, hallView: { sideQuests: ["s1", "s3", "s5"].map((id) => ({ id })) } });
+  assert.deepEqual(list.groups.map((g) => g.id), ["s1", "s2", "s3", "s4", "s5"]);
+  assert.deepEqual([list.done, list.total, rows(list).length], [7, 20, 20]);
+  for (const [i, no, name] of [[1, "6", "The garden gate"], [3, "10", "The doorbell"]]) {
+    const g = list.groups[i];
+    assert.deepEqual([g.single, g.rows.length, g.rows[0].no, g.rows[0].name, g.rows[0].mark], [true, 1, no, name, "done"]);
+  }
+  assert.equal(list.groups[4].right, "Waits for The kitchen and The attic", "the finished one is not named");
+  assert.equal(listOf({ quests: [side("s1", "The gate", { direct: true })], tasks: [task(1, "s1", TODO, { name: "Oil it" })] }).groups[0].rows[0].name, "The gate: Oil it", "two names, still one row");
+});
+
+test("the bar: the steps at work and the count", () => {
+  const tasks = [task(1, "s1", DONE), task(2, "s1", "done running:bo todo todo"), task(3, "s1", "running:cy todo todo todo"), task(4, "s1", TODO)];
+  const at = (over) => listOf({ tasks, members: { bo: who(), cy: who() }, ...over });
+  let list = at();
+  assert.deepEqual([list.bar.word, list.bar.text, list.done, list.total, list.head, list.bar.action ?? null], ["Building", "Steps 2 and 3", 1, 4, "Now: steps 2 and 3", null]);
+  list = at({ members: { bo: who(idle), cy: who(idle) } });
+  assert.deepEqual([list.bar.word, list.bar.text, list.head], ["Waiting", "Nobody works right now", "Nobody works right now"]);
+  const stop = decision(5, { kind: "stopped", step: "2", what: "a phone", why: "the time was not measured." });
+  list = at({ posts: [stop], members: { bo: who({ ...idle, briefSeq: 1 }), cy: who() } });
+  assert.deepEqual([list.bar.word, list.bar.text, list.calm, row(list, 2).mark, row(list, 2).why], ["Building", "Step 2 stopped. Step 3", "Step 2 stopped. The rest goes on.", "stop", "Stopped: the time was not measured."]);
+  list = at({ posts: [stop], members: { bo: who(idle), cy: who(idle) } });
+  assert.deepEqual([list.bar.word, list.bar.text], ["Stopped", "Step 2 stopped"]);
+  list = listOf({ tasks: [task(1, "s1", DONE), task(2, "s1", DONE)] });
+  assert.deepEqual([list.bar.word, list.bar.text, list.head, list.done], ["Every step is done", "", "Every step is done", 2]);
+});
+
+test("a stopped step is never counted, whatever its parts say, and the stop is found without the plan file too", () => {
+  const posts = [decision(5, { kind: "stopped", step: 1, what: "x", why: "left out" })];
+  const over = { tasks: [task(1, "s1", DONE), task(2, "s1", TODO)], posts };
+  assert.deepEqual([listOf(over).done, row(listOf(over), 1).mark], [0, "stop"]);
+  // Without the plan file nobody says whether the step was taken up again: finished parts do, and a part taken since.
+  const parts = (words) => { const r = row(listOf({ ...over, tasks: [task(1, "s1", words), task(2, "s1", TODO)], planSteps: undefined }), 1); return r.mark; };
+  assert.deepEqual([parts(DONE), parts("done todo todo todo"), parts("done running:bo todo todo")], ["done", "stop", "now"]);
+  posts[0].ts = AT + 1;
+  assert.equal(parts("done running:bo todo todo"), "stop", "taken before the stop");
+});
+
+test("what waits for you comes first: an agent, a question that holds work, a pause, a stop", () => {
+  const tasks = [task(1, "s1", "done running:bo todo todo"), task(2, "s1", TODO)], asks = { bo: who({ dialog: { title: "Run a command?" } }) };
+  const holds = decision(6, { kind: "ask", what: "Give it two new fix rounds?", why: "x", default: "it rests", reopens: { quest: "s1" } });
+  const quiet = [7, 8, 9].map((n) => decision(n, { kind: "ask", what: `Which colour ${n}?`, why: "x", default: "blue" }));
+  const paused = { paused: { by: "you", finishing: [] } };
+  let list = listOf({ tasks, members: asks, posts: [holds, ...quiet], hallView: paused });
+  assert.deepEqual([list.bar.kind, list.bar.word, list.bar.text, list.bar.more], ["ask", "bo asks you", "Run a command?", 1]);
+  assert.deepEqual(list.bar.action, { kind: "chat", name: "bo", terminal: "t9", chatId: "chat9", provider: "claude" });
+  assert.equal(list.waiting, 3, "the others can wait");
+  list = listOf({ tasks, posts: [holds, ...quiet], hallView: paused });
+  assert.deepEqual([list.bar.kind, list.bar.word, list.bar.text, list.bar.action], ["ask", "A question for you", "Give it two new fix rounds?", { kind: "question", seq: 6 }]);
+  list = listOf({ tasks, posts: quiet, hallView: paused });
+  assert.deepEqual([list.bar.kind, list.bar.word, list.bar.text, list.bar.action], ["pause", "Paused", "You paused it at step 1", { kind: "resume", by: "you" }]);
+  list = listOf({ tasks, posts: quiet });
+  assert.deepEqual([list.bar.kind, list.bar.word, list.waiting, list.calm], ["work", "Building", 3, "3 questions can wait"], "a question that stops nothing is not red");
+  const answered = post(10, "coordinator", "decision", "", { decision: { kind: "answered", answers: 6 } });
+  assert.equal(listOf({ tasks, posts: [holds, answered] }).bar.kind, "work");
+  assert.equal(listOf({ tasks, openQuestions: [holds], posts: [] }).bar.kind, "ask", "asked long ago");
+});
+
+test("a side quest that used its two fix rounds needs your word, and says so in its row, its heading and the bar", () => {
+  const over = { quests: [side("s1", "The attic", { stopped: { why: "still fails" } }), side("s2", "The cellar")], tasks: [task(1, "s1", TODO, { rounds: 3, lanes: lanes("done todo todo todo") }), task(2, "s1", TODO), task(3, "s2", "done running:bo todo todo"), task(4, "s2", TODO)] };
+  let list = listOf(over);
+  assert.deepEqual([list.groups[0].right, list.groups[0].open, row(list, 1).mark, row(list, 1).who], ["Needs your word", true, "ask", "Both fix rounds are used. It needs your word."]);
+  assert.deepEqual([list.bar.kind, list.bar.word, list.bar.text, list.bar.action ?? null], ["ask", "The attic", "needs your word", null], "nobody asked yet, so there is nothing to answer");
+  list = listOf({ ...over, posts: [decision(6, { kind: "ask", what: "New rounds?", reopens: { quest: "s1" } })] });
+  assert.deepEqual([list.bar.word, list.bar.more], ["A question for you", 0], "one thing, not two");
+});
+
+test("a pause says who is still finishing, and by whom it is", () => {
+  const tasks = [task(1, "s1", "done running:bo todo todo"), task(2, "s1", "running:cy todo todo todo"), task(3, "s1", "done done todo todo")], members = { bo: who(), cy: who() };
+  const at = (paused, over = {}) => listOf({ tasks, members, hallView: { paused }, ...over });
+  let list = at({ by: "you", finishing: ["bo"] });
+  assert.deepEqual([row(list, 1).mark, row(list, 1).who, row(list, 2).mark, row(list, 2).who], ["now", "@bo builds it", "pause", "@cy goes on when you resume"]);
+  assert.deepEqual([list.bar.text, list.head], ["Still finishing: @bo", "Paused"]);
+  assert.equal(row(list, 3).who, "Built, waits for a tester");
+  list = at({ by: "quota", finishing: [] });
+  assert.deepEqual([list.bar.word, list.bar.text, list.bar.action], ["Paused", "At your quota limit", { kind: "resume", by: "quota" }]);
+  assert.equal(at({ by: "you", finishing: [] }).bar.text, "You paused it at steps 1 and 2");
+  assert.equal(at({ by: "you" }).groups[0].rows[0].mark, "now", "who is finishing is not known: what is seen counts");
+  assert.equal(at({ by: "you", finishing: [] }, { members: { bo: who({ status: "killed" }), cy: who({ status: "killed" }) } }).bar.action ?? null, null, "an ended quest has nothing to resume");
+});
+
+test("not read yet and cannot be read are told apart, and neither guesses", () => {
+  const tasks = [task(1, "s1", DONE)];
+  let list = listOf({ tasks, record: null, recordRead: false });
+  assert.deepEqual([list.is, list.done, list.total, list.groups, list.bar.word], ["unread", null, null, [], "Reading the steps"]);
+  const bad = [null, {}, { quests: [], tasks: [] }, { quests: [side("s1", "One")], tasks: [{ id: "1" }] }, { quests: [side("s1", "One")], tasks: [task(1, "s9", DONE)] },
+    { quests: [side("s1", "One")], tasks: [{ ...task(1, "s1", DONE), lanes: {} }] }, { quests: [side("s1", "One")], tasks: [{ ...task(1, "s1", DONE), lanes: { builder: null } }] },
+    { quests: [side("s1", "One")], tasks: [{ ...task(1, "s1", DONE), lanes: { painter: lane("done") } }] }, { quests: [side("s1", "One")], tasks: [task(1, "s1", DONE), task(1, "s1", TODO)] }, "text", []];
+  for (const record of bad) {
+    list = listOf({ tasks, record });
+    assert.deepEqual([list.is, list.done, list.total, list.groups, list.bar.word, list.head], ["bad", null, null, [], "Can't read the steps", "The steps can't be read right now"], JSON.stringify(record));
+  }
+  assert.equal(listOf({ tasks, record: null, members: { bo: who({ dialog: { title: "Run it?" } }) } }).bar.kind, "ask", "somebody who asks still shows");
+});
+
+test("the record is read also when the plan file is not, and a step it does not have still counts", () => {
+  const tasks = [task(1, "s1", DONE), task(2, "s1", TODO)];
+  assert.deepEqual([listOf({ tasks, planSteps: undefined }).done, listOf({ tasks, planSteps: undefined }).total], [1, 2]);
+  const list = listOf({ tasks, planSteps: [...tasks.map((t) => ({ id: t.id, title: t.name, workers: [] })), { id: "3", title: "Read the rules", workers: ["scout"] }], members: { scout: who(idle, "researcher") }, owners: { 1: "", 2: "", 3: "scout" }, posts: [post(3, "scout", "done")] });
+  assert.deepEqual([list.done, list.total, list.groups.at(-1).name, row(list, 3).mark], [2, 3, "Other steps", "done"]);
+});
+
+// ---- without side quests ----
+
+const small = (over = {}) => listOf({ plan: { sideQuests: undefined, ...over.plan }, record: null, recordRead: undefined, planSteps: [{ id: "1", title: "Colours", workers: ["bo", "ti"] }, { id: "2", title: "The switch", workers: [] }], members: { bo: who(idle), ti: who(idle, "tester") }, owners: { 1: "bo", 2: "" }, ...over });
+
+test("without side quests: no parts and no time, and work that nobody tested is not done", () => {
+  const first = (over) => { const r = row(small(over), 1); return [r.mark, r.who || r.why]; };
+  const pass = post(3, "ti", "review", "VERIFIED abc1234 step 1"), no = post(3, "ti", "review", "NOT VERIFIED abc1234 step 1"), built = post(2, "bo", "done", "It is in.");
+  assert.deepEqual(first(), ["rest", "@bo has it, and rests right now"]);
+  assert.deepEqual(first({ members: { bo: who() } }), ["now", "@bo builds it"]);
+  assert.deepEqual(first({ members: { bo: who(idle), ti: who({}, "tester") }, posts: [built] }), ["now", "@ti tests it"]);
+  assert.deepEqual(first({ posts: [built] }), ["wait", "Handed in, not tested"]);
+  assert.deepEqual(first({ posts: [built, no] }), ["wait", "A check found faults in what @bo did"]);
+  assert.deepEqual([first({ posts: [built, pass] })[0], small({ posts: [built, pass] }).done, small({ posts: [built, pass] }).total], ["done", 1, 2]);
+  assert.deepEqual(first({ members: { bo: who({ dialog: { title: "Go?" } }) } }), ["ask", "@bo waits for your answer"]);
+  assert.deepEqual(first({ members: { bo: who({ status: "killed" }) } }), ["wait", "@bo left it, nobody has it now"]);
+  assert.ok(small().groups[0].rows.every((r) => r.lanes === null && r.at === null));
+  assert.deepEqual([row(small(), 2).why, row(small({ owners: { 1: "bo", 2: "cy" } }), 2).why], ["Not started", "Not started. @cy takes it"]);
+  // An older quest without the rules, and no tester at all: today's list says done; this one does not count it.
+  const old = small({ plan: { rules: undefined }, members: { bo: who(idle) }, posts: [built] });
+  assert.deepEqual([old.done, old.total, row(old, 1).who], [0, 2, "Handed in, not tested"]);
+  assert.deepEqual(first({ hallView: { paused: { by: "you", finishing: [] } } }), ["pause", "@bo goes on when you resume"]);
+});
+
+test("a quest without numbered steps shows its agents, with no count", () => {
+  const list = listOf({ plan: { sideQuests: undefined }, planSteps: undefined, record: null, members: { bo: who(), cy: who(idle) } });
+  assert.deepEqual([list.done, list.total, rows(list).map((r) => [r.no, r.name, r.mark])], [null, null, [["", "@bo", "now"], ["", "@cy", "rest"]]]);
+});
+
+// ---- names ----
+
+const FILE = "## Steps\n\n### Step 14: The panel: the head and the bar\n- owner: bo\n- done: it runs\n\n### Step 15: The panel: ask about a part\n- owner: cy\n\n```\n### Step 15: an example\n```\n\n### Step 16: The bell\n- owner: di\n";
+const named = (titles) => rows(listOf({ titles, tasks: [["14", "The panel"], ["15", "The panel"], ["16", "The bell"]].map(([id, name]) => task(id, "s1", TODO, { name })) })).map((r) => r.name);
+
+test("full names come from the plan file, also with Windows line ends and a byte-order mark", () => {
+  const full = ["The panel: the head and the bar", "The panel: ask about a part", "The bell"];
+  assert.deepEqual(named(stepTitles(FILE)), full);
+  assert.deepEqual(named(stepTitles(`\uFEFF${FILE.replaceAll("\n", "\r\n")}`)), full);
+  assert.deepEqual(named(undefined), ["The panel", "The panel", "The bell"]);
+});
+
+test("a plan file cut anywhere never gives a step a wrong name or number", () => {
+  const full = { 14: "The panel: the head and the bar", 15: "The panel: ask about a part", 16: "The bell" }, short = { 14: "The panel", 15: "The panel", 16: "The bell" };
+  for (let at = 0; at <= FILE.length; at++) {
+    named(stepTitles(FILE.slice(0, at))).forEach((name, i) => { const id = String(14 + i); assert.ok(name === full[id] || name === short[id], `cut at ${at}: step ${id} is "${name}"`); });
+  }
+});
+
+// ---- drawing helpers, size ----
+
+test("since when, by the day", () => {
+  const now = new Date(2026, 4, 12, 15, 0).getTime(), at = (...d) => sinceWords(new Date(2026, ...d).getTime(), now);
+  assert.deepEqual([at(4, 12, 9, 5), at(4, 11, 23, 10), at(4, 9, 8, 0), sinceWords(null, now), sinceWords("x", now)], ["since 09:05", "since yesterday 23:10", "since 9 May 08:00", "", ""]);
+});
+
+test("a colour that is too weak on its row gives way to one that is not", () => {
+  assert.ok(contrast("#74767b", "#2c3240") < 3);
+  assert.equal(bestOf("#2c3240", 3, ["#74767b", "#a3a4a7"]), "#a3a4a7");
+  assert.equal(bestOf("#2c3240", 3, ["#76a8ff", "#a3a4a7"]), "#76a8ff");
+  assert.equal(bestOf("not a colour", 3, ["#111111", "#ffffff"]), "#111111");
+});
+
+test("60 steps: the rows are made fast, are plain data, and are the same at the next poll", () => {
+  const quests = Array.from({ length: 5 }, (_, i) => side(`s${i}`, `Quest ${i}`)), tasks = Array.from({ length: 60 }, (_, i) => task(i + 1, `s${i % 5}`, i < 20 ? DONE : i < 24 ? "done running:bo todo todo" : TODO));
+  const list = listOf({ quests, tasks });
+  assert.deepEqual([list.done, list.total, rows(list).length], [20, 60, 60]);
+  assert.deepEqual(JSON.parse(JSON.stringify(list)), list);
+  assert.deepEqual(listOf({ quests, tasks }), list);
+});
