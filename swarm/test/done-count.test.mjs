@@ -233,3 +233,19 @@ test("the panel sees every step heading the engine lists, so a sound plan file n
     assert.deepEqual(Object.keys(seen).sort(), [...new Set(steps.map((s) => s.id))].sort(), JSON.stringify(text));
   }
 });
+
+test("a step the record finishes waits for no reviewer, whoever posted what", () => {
+  const plan = { rules: 1, stage: "forge", sideQuests: true, building: [{ id: "1", owners: ["b1"] }] };
+  const seen = (posts, members, over = {}) => {
+    const selected = { swarmId: "q1", coordinatorTerminal: "c", plan, members, posts, planSteps: [step(1, ...Object.keys(members))], owners: { 1: "b1" }, record: { tasks: [{ id: "1", lanes: lanes(ALL) }] }, ...over };
+    const pill = questSummary(selected, assignBays(selected).workers, ["c"]);
+    return [pill.doneCount, pill.planDone, pill.reviewPending, pill.complete];
+  };
+  const b1 = who("worker"), t1 = who("verifier"), looked = post(3, "t1", "review", "Read it all, nothing to add.");
+  assert.deepEqual(seen([pass(3)], { b1, t1 }), [1, true, false, false], "a checker with only VERIFIED");
+  assert.deepEqual(seen([looked], { b1, t1 }), [1, true, false, false], "a checker with only a review");
+  assert.deepEqual(seen([], { b1 }), [1, true, false, false], "nobody posted done");
+  assert.deepEqual(seen([], {}), [1, true, false, false], "nobody of the step is left");
+  // Without a record it waits, as before.
+  assert.deepEqual(seen([looked], { t1 }, { plan: { stage: "forge" }, owners: undefined, record: undefined }), [1, false, true, false]);
+});
