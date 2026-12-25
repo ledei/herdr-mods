@@ -110,14 +110,19 @@ test("the words after size and the targets of atelier_go exist", () => {
   assert.match(read("atelier/install-helpers.sh"), /put "\$here\/bin\/tools" "\$lib\/bin\/tools"/);
 });
 
-test("the skill and the reference pages say main flow first", (t) => {
+/** The reference pages as a new canvas gets them: {name} → its text. */
+function referencePages(t) {
   const d = tmp(t), dir = path.join(d, "canvas");
   fs.mkdirSync(dir);
   fs.writeFileSync(path.join(dir, "canvas.json"), JSON.stringify({ boards: {} }));
   const registry = new Registry(path.join(d, "data"));
   t.after(() => registry.close()); // it watches the canvas folder
   const pages = writeReference(registry.add(dir));
-  const design = fs.readFileSync(pages.find((f) => f.endsWith("design.md")), "utf8");
+  return (name) => fs.readFileSync(pages.find((f) => f.endsWith(name)), "utf8");
+}
+
+test("the skill and the reference pages say main flow first", (t) => {
+  const design = referencePages(t)("design.md");
 
   for (const text of [SKILL, design]) {
     assert.match(text, /one main flow/i);
@@ -128,6 +133,16 @@ test("the skill and the reference pages say main flow first", (t) => {
   assert.doesNotMatch(design, /each state has a board or a Tweak\.$/m);
   assert.doesNotMatch(design, /no state is missing and/);
   for (const n of [8, 9]) assert.match(design, new RegExp(`^## ${n}\\. .*\\n\\*\\*Once drawn\\.\\*\\*`, "m"));
+});
+
+test("a shared part is not offered while its box stays empty live, and a changed board is looked at live", (t) => {
+  const format = referencePages(t)("format.md");
+  assert.match(format, /Don't use `<dc-import>` for now/);
+  assert.match(format, /stays an empty box in the live panel/);
+  assert.match(format, /never write `<Card\/>`/);
+  const check = SKILL.slice(SKILL.indexOf("## 4. Check it"), SKILL.indexOf("## 5. "));
+  assert.match(check, /runner: "live"/);
+  assert.match(check, /not checked live/);
 });
 
 // ---------- install-helpers.sh stops an old server (#718). Every server here is one the test started in a made-up home.
