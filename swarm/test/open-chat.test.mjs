@@ -421,13 +421,12 @@ test('a chat that only got the terminal number of a seat takes no seat there', a
   const chats = path.join(s.appHome, 'data', 'herdr-chat', 'chats');
   fs.mkdirSync(chats, { recursive: true });
   const risk = s.terminal('risk');
-  s.live.get(risk).cwd = s.tmp;
-  fs.writeFileSync(path.join(chats, 'c-other.json'), JSON.stringify({ chat: 'c-other', terminal: risk, cwd: s.tmp, startedAt: 1 }));
+  fs.writeFileSync(path.join(chats, 'c-other.json'), JSON.stringify({ chat: 'c-other', terminal: risk, pid: process.pid, startedAt: 1 }));
   const members = path.join(s.appHome, 'data', 'herdr-swarm', s.id(), 'members.json');
   const data = JSON.parse(fs.readFileSync(members, 'utf8'));
   data.members.risk.chatId = 'c-risk';
   fs.writeFileSync(members, JSON.stringify(data));
-  await s.make(risk).tick();
+  await s.make(risk, { hostCommandRe: /./ }).tick(); // the chat's host is this process
   assert.equal(fs.existsSync(path.join(path.dirname(members), 'alive-risk.json')), false);
 });
 
