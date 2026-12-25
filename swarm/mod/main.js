@@ -97,6 +97,9 @@ function activeCoordinatorInfo() {
   }
 }
 
+/** The feed opens at its bottom, so what still waits for the person is drawn last; `st.posts` stays in post order. */
+const feedRows = (posts) => [...posts.filter((r) => !r.waits), ...posts.filter((r) => r.waits)];
+
 export default class SwarmStudio extends View {
   init(_props, cx) {
     this.snapshot = null;
@@ -1699,7 +1702,7 @@ export default class SwarmStudio extends View {
         this.setFilter("all");
         this.expandedPosts.add(action.seq);
         if (isHidden(this.chatBoxes, st.swarmId)) this.toggleChat(st, cx);
-        const { posts } = this.viewState(), at = posts.findIndex((p) => p.seq === action.seq);
+        const { posts } = this.viewState(), at = feedRows(posts).findIndex((p) => p.seq === action.seq);
         this.feedKey = `${st.swarmId}|${this.filter}|${posts.at(-1)?.seq ?? 0}`; // the follow must not jump past it to the end
         if (at >= 0) { try { this.feedScroll.scroll_to_item(at); } catch {} }
       } else this.openMemberChat(action, cx);
@@ -2017,8 +2020,7 @@ export default class SwarmStudio extends View {
 
   renderBoardFeed(st, p) {
     const newest = st.posts[st.posts.length - 1];
-    // The feed opens at its bottom, so what still waits for the person is drawn last; `st.posts` stays in post order.
-    const rows = [...st.posts.filter((r) => !r.waits), ...st.posts.filter((r) => r.waits)];
+    const rows = feedRows(st.posts);
     const CLIP = 320;
     const items = rows.length
       ? rows.map((post, i) => {

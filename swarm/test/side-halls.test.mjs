@@ -1728,8 +1728,8 @@ test("Answer to a question of the quest brings it into view, also in a folded fe
     const list = stepList(view, view.render(cx));
     to.length = 0;
     byId(list, "steps-act").handlers.click({}, cx);
-    view.render(cx);
-    assert.equal(to.at(-1), 2, `folded ${folded}: nothing scrolls past it`);
+    const drawn = byId(view.render(cx), "swarm-board-feed").children.map((c) => c.__node.id);
+    assert.equal(drawn[to.at(-1)], "post-6", `folded ${folded}: the row it is drawn on, and nothing scrolls past it`);
   }
 }));
 
