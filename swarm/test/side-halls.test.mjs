@@ -1650,21 +1650,69 @@ test("a step stopped by swarm_decide reads as stopped and holds nothing, until i
   assert.deepEqual([whole.steps, whole.done, whole.complete], [["done", "stopped"], 1, true]);
 });
 
-test("the panel's plan list says Stopped for a stopped step, with no tick", () => panel(async (open) => {
-  const { view } = open();
-  const colors = new Proxy({}, { get: () => "#000000" });
-  const tree = view.renderPlanPopover({ allNodes: [] }, colors, { steps: [{ id: "step-1", title: "Part 1", status: "stopped", owner: null }], doneCount: 0, totalCount: 1, pct: 0 });
-  const said = [], paints = [];
-  const dig = (x) => {
-    if (typeof x === "string") return void said.push(x);
-    if (!x?.__node) return;
-    x.__node.calls.forEach((c) => { if (c[0] === "bg") paints.push(c[1]); c.slice(1).forEach(dig); });
-    x.__node.children.forEach(dig);
-  };
-  dig(tree);
-  assert.ok(said.includes("Stopped"), said.join(" | "));
-  assert.ok(!said.includes("Done") && !said.includes("✓"));
-  assert.ok(paints.includes("#71717a"), "its part of the bar is the stopped grey, not the waiting one");
+/** The step list as the PLAN button opens it. A popover's content is an argument, not a child. */
+const stepList = (view, tree) => all(tree).find((n) => n.id === "plan-popover").calls.find((c) => c[0] === "content")[1];
+const LANE = (state, agent = null) => ({ state, agent, at: null });
+const RECORD = () => ({ quests: [{ id: "s1", name: "The house", after: [] }], tasks: [
+  { id: "1", name: "Walls", quest: "s1", after: [], rounds: 0, lanes: { builder: LANE("running", "bo"), checker: LANE("todo") } },
+  { id: "2", name: "Roof", quest: "s1", after: ["1"], rounds: 0, lanes: { builder: LANE("todo"), checker: LANE("todo") } }] });
+const STEPS = (over = {}, bo = {}) => ({ ok: true, swarms: [], availableProviders: ["claude"], selected: { swarmId: "q1", source: "herdr-swarm", readOnly: false, plan: { title: "Big", stage: "forge", rules: 1, sideQuests: true },
+  members: { bo: { ...member("bo", "worker"), live: { state: "live", status: "working" }, ...bo } }, posts: [], planSteps: [{ id: "1", title: "Walls", workers: ["bo"] }, { id: "2", title: "Roof", workers: [] }], record: RECORD(), recordRead: true, ...over } });
+
+test("the panel's step list says Stopped for a stopped step, with no tick, and counts it nowhere", () => panel(async (open) => {
+  const { view, show } = open();
+  view.stepsOpen = true;
+  const stop = { seq: 4, ts: 4, from: "coordinator", to: [], kind: "decision", text: "", decision: { kind: "stopped", step: 1, what: "x", why: "left out" } };
+  const selected = { ...STEPS().selected, posts: [stop], members: { bo: { ...member("bo", "worker", "waiting"), briefSeq: 1 } } };
+  selected.record.tasks[0].lanes = { builder: LANE("done"), checker: LANE("done") };
+  const tree = show({ ...STEPS(), selected }), list = stepList(view, tree), said = textOf(list.__node);
+  assert.match(said, /Stopped: left out/);
+  assert.ok(!said.includes("✓") && !/\bDone\b/.test(said), said);
+  assert.match(said, /0 of 2 done/);
+  assert.ok(all(list).some((n) => label(n) === "Stopped"), "its mark says so too");
+  // The PLAN button: the same count, and its part of the bar is the stopped grey, not the waiting one.
+  const trigger = all(tree).find((n) => n.id === "plan-popover").calls.find((c) => c[0] === "trigger")[1];
+  assert.match(textOf(trigger.__node), /0\/2/);
+  assert.deepEqual(byId(trigger, "seg-0").calls.find((c) => c[0] === "bg"), ["bg", "#71717a"]);
+  assert.match(textOf(byId(tree, "toggle-steps")), /Plan 0\/2 steps/);
+}));
+
+test("the step list is made only while it is open, and a group folds and opens", () => panel(async (open) => {
+  const { view, show, cx } = open();
+  assert.equal(all(stepList(view, show(STEPS()))).length, 1, "closed: nothing in it");
+  view.stepsOpen = true;
+  const list = () => stepList(view, view.render(cx));
+  assert.match(textOf(list().__node), /Walls.*Read|Walls.*Build.*Test.*@bo builds it.*Roof.*Waits for step 1/);
+  assert.equal(label(byId(list(), "steps-g-s1")), "The house, 0 of 2, open");
+  byId(list(), "steps-g-s1").handlers.click({}, cx);
+  assert.equal(label(byId(list(), "steps-g-s1")), "The house, 0 of 2, closed");
+  assert.ok(!textOf(list().__node).includes("Walls"));
+}));
+
+test("Answer and Resume in the step list", () => panel(async (open) => {
+  const { view, show, cx, press } = open();
+  view.stepsOpen = true;
+  const opened = [];
+  view.openMemberChat = (who) => opened.push(who);
+  let list = stepList(view, show(STEPS({}, { dialog: { title: "Run a command?" } })));
+  assert.match(textOf(byId(list, "steps-ask")), /bo asks you: Run a command\?/);
+  byId(list, "steps-act").handlers.click({}, cx);
+  assert.deepEqual([opened.map((w) => [w.name, w.terminal, w.provider]), view.stepsOpen], [[["bo", "t-bo", "claude"]], false]);
+  // A question of the quest: its post in the feed, opened, whatever the feed was filtered on.
+  view.stepsOpen = true;
+  view.filter = "bo";
+  const ask = { seq: 6, ts: 6, from: "coordinator", to: [], kind: "decision", text: "", decision: { kind: "ask", what: "Two more rounds?", reopens: { quest: "s1" } } };
+  list = stepList(view, show(STEPS({ posts: [ask] })));
+  byId(list, "steps-act").handlers.click({}, cx);
+  assert.deepEqual([view.filter, view.expandedPosts.has(6), opened.length], ["all", true, 1]);
+  // Resume says whose pause it saw, and a refusal stands beside it in full.
+  view.stepsOpen = true;
+  list = stepList(view, show(STEPS({ hallView: { sideQuests: [], paused: { by: "quota", finishing: [] } } })));
+  globalThis.__answer = answer({ ok: false, error: "The limit is still reached." });
+  globalThis.__ran.length = 0;
+  await press(list, "steps-act");
+  assert.deepEqual(globalThis.__ran[0], ["resume", "q1", "--seen", "quota"]);
+  assert.equal(textOf(byId(stepList(view, view.render(cx)), "steps-error")), "The limit is still reached.");
 }));
 
 test("a step taken up again reads as open also when the stop and the new start are older than the posts window", async () => {
@@ -1803,7 +1851,7 @@ function stopMenu(view, swarmId, drawn = null) {
   const find = (x, hit) => (x?.__node ? (hit(x.__node) ? x.__node : inside(x.__node).reduce((found, c) => found ?? find(c, hit), null)) : null);
   const said = (x, out = []) => { if (typeof x === "string") out.push(x); else if (x?.__node) inside(x.__node).forEach((c) => said(c, out)); return out; };
   const colors = new Proxy({}, { get: () => "#000000" });
-  const draw = (name = view.filter) => drawn ? drawn() : view.renderFilterBar({ swarmId, swarms: [], availableProviders: [], members: [], allNodes: [], workers: [], posts: [], progress: { steps: [], doneCount: 0, totalCount: 0 },
+  const draw = (name = view.filter) => drawn ? drawn() : view.renderFilterBar({ swarmId, swarms: [], availableProviders: [], members: [], allNodes: [], workers: [], posts: [], progress: { steps: [], doneCount: 0, totalCount: 0 }, list: { total: null },
     focused: { name, displayName: `@${name}`, canKill: true, canSwitch: false, status: "idle", statusColor: "#000", providerMeta: { id: "claude", label: "Claude", color: "#000" }, provider: "claude" } }, colors);
   const settle = async () => { while (jobs.length) await jobs.shift()(task()); };
   const has = (id) => Boolean(find(draw(), (n) => n.id === id));
