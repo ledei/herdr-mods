@@ -318,8 +318,10 @@ export function updateMembers(appHome, swarmId, change) {
 // approved quota limit, `runs` the agents started since the approval, `starting` those being started now
 // ({ <name>: { at, pid, counts } }, `pid` the process that starts it), `held` the wake-ups that wait for Resume ([{ seq, to }]), `told` the next step each
 // coordinator was last woken for. The open chat: `waiting` are the posts that wait for their receiver's turn to end
-// ([{ seq, to, more?, claim? }]), `handed` maps "<seq>/<name>" to the board's last number when it was handed over.
-const NEW_RUN = () => ({ pause: null, limit: null, runs: 0, starting: {}, held: [], told: {}, waiting: [], handed: {} });
+// ([{ seq, to, more?, claim? }]), `handed` maps "<seq>/<name>" to the board's last number when it was handed over,
+// `released` are the held posts of challengers that went to the others (the board is only added to), and `excusedChallengers`
+// those nobody waits for ([{ name, briefSeq, reason }]).
+const NEW_RUN = () => ({ pause: null, limit: null, runs: 0, starting: {}, held: [], told: {}, waiting: [], handed: {}, released: [], excusedChallengers: [] });
 
 const mustExist = (appHome, swarmId) => { if (!fs.existsSync(swarmPaths(appHome, swarmId).plan)) throw new Error(`Unknown swarm_id "${swarmId}": call swarm_plan first`); };
 /** A saved file that has to be readable: a damaged one must never look like "nothing saved". */
@@ -422,6 +424,7 @@ export function appendPost(appHome, swarmId, entryInput) {
       ...(entryInput.findings ? { findings: entryInput.findings } : {}),
       ...(entryInput.unnamed ? { unnamed: true } : {}), // its author named nobody, and the coordinator was added
       ...(entryInput.also ? { also: entryInput.also } : {}), // the open chat: who gets it for information, besides `to`
+      ...(entryInput.held ? { held: true } : {}), // a challenger's, for the coordinator alone until run.json releases it
     };
     // A writer that died or ran out of disk mid-line left no newline: start on a new line, or both posts are unreadable.
     fs.appendFileSync(p.board, `${endsMidLine(p.board) ? '\n' : ''}${JSON.stringify(entry)}\n`, { mode: 0o600 });

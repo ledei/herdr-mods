@@ -76,7 +76,7 @@ function setup() {
     sent.length = 0;
   };
   return {
-    tmp, appHome, sent, live, hc, srv, make, of, busy, rests, call, add, start, council, post, posts, status, got, terminal,
+    tmp, appHome, sent, live, hc, srv, make, of, busy, rests, planFile, call, add, start, council, post, posts, status, got, terminal,
     id: () => id,
     wait: (ms) => { at += ms; },
     edit: (f) => updatePlan(appHome, id, f),
@@ -770,6 +770,7 @@ test('challengers: the approval releases what is left, saved for all to read, an
   await s.post('risk', 'map', `#${mine} "the map finding holds" only for new quests, because old ones have no stage field at all.`);
   for (const name of ['map', 'risk']) await s.post(name, 'coordinator', `${name} agrees\nDisputed: none`, 'done');
   const { seq } = await finds(s, 'doubt', 'map', [{ what: 'a hole' }]);
+  fs.writeFileSync(s.planFile, `${STEPS}\n## Recipe\n- kind: bug\n- others depend on: none\n- fails: npm test ends with 1 failure\n`);
   const proposed = await s.call('swarm_propose');
   assert.equal(proposed.ok, true, JSON.stringify(proposed.failures));
   s.sent.length = 0;

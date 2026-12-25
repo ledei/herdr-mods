@@ -24,6 +24,10 @@ export const countsInChat = (post, members) => {
 export const openChat = (plan) => newChat(plan) && beforeApproval(plan) && plan.council?.round?.members?.length > 1;
 /** Everyone in the open chat: the members that run and are not left out (councilRound's test), challengers too. */
 export const inChat = (plan, members) => Object.keys(members ?? {}).filter((n) => members[n].status !== 'killed' && !(members[n].briefSeq <= plan.council?.round?.without?.[n]));
+/** A challenger has answered once it has posted findings (also none) or a sign-off since its brief. */
+export const hasAnswered = (name, member, posts) => posts.some((p) => p.from === name && p.seq > (member?.briefSeq ?? 0) && (Boolean(p.findings) || p.kind === 'done'));
+/** A challenger that has not answered neither gets nor reads another challenger's post, so it looks with its own eyes. */
+export const unseenBy = (reader, post, members, posts) => post.from !== reader && isChallenger(members?.[reader]?.role) && isChallenger(members?.[post.from]?.role) && !hasAnswered(reader, members[reader], posts);
 /** A post whose author named the coordinator and nobody else: it is not counted against CHAT_POSTS. */
 export const toCoordinatorOnly = (post) => !post.unnamed && post.to.includes('coordinator') && post.to.every((n) => n === 'coordinator' || n === post.from);
 /** Looks for what is wrong in a finished plan: it found nothing for the Council, so it has no seat there. */

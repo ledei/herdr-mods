@@ -10,7 +10,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { addDesign, designsSha, readDesigns, removeDesign } from '../lib/designs.mjs';
-import { CHAT_POSTS, CHAT_WORDS, COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, countsInChat, disputesIn, heldBefore, inChat, isChallenger, namesFinding, newChat, noteFinished, openChat, parseSteps, normPath, section, stageOf, stepFor, stepName, toCoordinatorOnly } from '../lib/gate.mjs';
+import { CHAT_POSTS, CHAT_WORDS, COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, countsInChat, disputesIn, hasAnswered, heldBefore, inChat, isChallenger, namesFinding, newChat, noteFinished, openChat, parseSteps, normPath, section, stageOf, stepFor, stepName, toCoordinatorOnly, unseenBy } from '../lib/gate.mjs';
 import {
   DEFAULT_FAILOVER_ORDER,
   VALID_PROVIDERS,
@@ -1746,6 +1746,7 @@ export function createServer({
     const commits = said ? await Promise.all((said.commits.length ? said.commits : [null]).map((name) => commitOf(repos, step, name))) : [];
     const needed = !said ? [] : planned.building(step) ? planned.of(step).repos : planned.owned;
     const brought = person ? null : await bringEvidence(plan, args, { from, member, repos, step, commits, said: said?.commits ?? [] });
+    if (openChat(plan) && isChallenger(member?.role)) once.terminals ??= await listHcTerminals(); // is one that still looks gone?
     const { me, unknown } = once.caller ??= callerIn(swarmId, { always: Boolean(about) }); // asks ps
     let last = null; // for the coordinator, when an answer wakes it: what this one means
     let quiet = false;
@@ -1814,7 +1815,12 @@ export function createServer({
       const agent = beforeApproval(plan) && Boolean(membersData.members?.[from]);
       const draft = { from, to: mentions, text: args.text, kind: args.kind };
       if (agent && !answer) note = councilPost(plan, membersData.members, draft);
-      const chat = answer ? null : alsoIn(plan, { ...draft, channel: args.channel });
+      let chat = answer ? null : alsoIn(plan, { ...draft, channel: args.channel });
+      if (chat && isChallenger(member?.role)) {
+        // This post counts already: the last answer is not held.
+        const looking = stillLooking(swarmId, readMembers(appHome, swarmId), [...readPosts(appHome, swarmId), { from, seq: Infinity, findings, kind: result.kind || args.kind }], once.terminals);
+        if (looking.length) chat = { held: true, note: `Held: this went to @coordinator alone. The others get it when every challenger has answered, with findings (also []) or a post of kind "done": ${has(looking)} not.` };
+      }
       if (chat?.note) note = [note, chat.note].filter(Boolean).join(' ');
       if (plan.recipe && plan.recipe !== 'question' && findings?.found && beforeApproval(plan) && !(findings.challenger && findings.plan)) {
         note = [note, `This does not count as a challenge of the plan: ${!findings.challenger ? `@${from} is no challenger` : hasOwnPlan(plan) ? 'the post says INCONCLUSIVE' : 'no plan_file is saved with swarm_plan yet, so look at the plan and send your findings when it is'}.`].filter(Boolean).join(' ');
@@ -1835,7 +1841,8 @@ export function createServer({
         ...(brought ? { evidence: { step: result.verdict?.step ?? stepOfMember(plan, membersData.members, readPosts(appHome, swarmId), from), ...(resultSaid(args.text) ? { result: resultSaid(args.text) } : {}), ...brought.evidence } } : {}),
         ...(findings ? { findings } : {}),
         ...(draft.unnamed ? { unnamed: true } : {}),
-        ...(chat ? { also: chat.also } : {}),
+        ...(chat?.also ? { also: chat.also } : {}),
+        ...(chat?.held ? { held: true } : {}),
         ...(args.screenshot ? { screenshot: args.screenshot } : {}),
         ...(person ? { as_person: true } : {}),
       });
@@ -1856,7 +1863,7 @@ export function createServer({
       return entry;
     });
     if (entry === CHANGED) return CHANGED;
-    const sent = await deliver(swarmId, membersData, entry, { wake: !quiet, more: last });
+    const sent = await deliver(swarmId, membersData, entry, { wake: !quiet, more: last, only: entry.held ? ['coordinator'] : null });
     if (lists) await sideTick(swarmId, { told: sent.delivered.map((d) => d.target) });
     return { swarmId, seq: entry.seq, from, mentions, ...(note ? { note } : {}), ...sent };
   }
@@ -1969,17 +1976,65 @@ export function createServer({
     const { members } = readMembers(appHome, plan.id);
     const member = members[post.from];
     if (!member && !(post.from === 'coordinator' && post.to.some((n) => members[n]))) return null;
-    // To the coordinator alone costs no post, so without a limit of its own two agents could wake each other for ever with it.
-    const since = Math.max(plan.council.round.seq, member?.briefSeq ?? 0);
-    if (member && toCoordinatorOnly(post) && readPosts(appHome, plan.id).filter((p) => p.from === post.from && p.seq > since && !p.version && toCoordinatorOnly(p)).length >= CHAT_POSTS) {
+    if (member && pastFreePosts(plan, members, readPosts(appHome, plan.id), post)) {
       return { also: [], note: `This went to the coordinator alone: your ${CHAT_POSTS} posts to the coordinator that the others also get are used.` };
     }
     return { also: inChat(plan, members).filter((n) => n !== post.from && !post.to.includes(n)) };
   }
 
+  /**
+   * Whether `post` is past the CHAT_POSTS to the coordinator alone that the others also get. They cost their author nothing,
+   * so without a limit of their own two agents could wake each other for ever with them.
+   */
+  function pastFreePosts(plan, members, posts, post) {
+    const since = Math.max(plan.council.round.seq, members[post.from]?.briefSeq ?? 0);
+    return toCoordinatorOnly(post) && posts.filter((p) => p.from === post.from && p.seq > since && p.seq < (post.seq ?? Infinity) && !p.version && toCoordinatorOnly(p)).length >= CHAT_POSTS;
+  }
+
+  // ---- What challengers find is held until every one of them has answered ----
+
+  const heldIn = (posts, run) => posts.filter((p) => p.held && !run.released.includes(p.seq));
+
+  /** The challengers that still look: running, not excused, and with no answer among `posts`. Without `terminals` nobody counts as gone. */
+  function stillLooking(id, membersData, posts, terminals = []) {
+    const live = liveMapFrom(terminals);
+    const { excusedChallengers } = readRun(appHome, id);
+    return Object.entries(membersData.members ?? {}).filter(([name, m]) => m.status !== 'killed' && isChallenger(m.role)
+      && !hasAnswered(name, m, posts)
+      && !excusedChallengers.some((e) => e.name === name && e.briefSeq === m.briefSeq)
+      && !(terminals.length && !isLiveTerm(live[resolveRecordTerminal(id, membersData, name, terminals).terminal]))).map(([name]) => name);
+  }
+
+  /** Once nobody looks any more: what was held goes to whom it names and to everyone else, as it would have, once. */
+  const releaseHeld = (id, terminals) => withSwarmLock(appHome, id, () => {
+    const plan = readPlan(appHome, id);
+    const posts = readPosts(appHome, id);
+    const held = heldIn(posts, readRun(appHome, id));
+    if (!openChat(plan) || !held.length) return;
+    const membersData = readMembers(appHome, id);
+    if (stillLooking(id, membersData, posts, terminals).length) return;
+    const { members } = membersData;
+    updateRun(appHome, id, (run) => {
+      for (const post of held) {
+        const others = pastFreePosts(plan, members, posts, post) ? [] : inChat(plan, members);
+        for (const to of new Set([...post.to, ...others])) if (to !== post.from && members[to]) run.waiting.push({ seq: post.seq, to });
+        run.released.push(post.seq);
+      }
+    });
+  });
+
+  /** What swarm_council says while something is held, so that the round does not look finished. */
+  async function heldWords(id) {
+    const posts = readPosts(appHome, id);
+    const held = openChat(readPlan(appHome, id)) ? heldIn(posts, readRun(appHome, id)) : [];
+    if (!held.length) return {};
+    const looking = stillLooking(id, readMembers(appHome, id), posts, await listHcTerminals());
+    return { held: `${held.length} post${held.length > 1 ? 's' : ''} of challengers (#${held.map((p) => p.seq).join(', #')}) ${held.length > 1 ? 'are' : 'is'} held until every challenger has answered: ${has(looking)} not. Excuse one that cannot with swarm_council without: ["name"] and a reason.` };
+  }
+
   /** What one receiver reads: in the open chat a member is told whether it is asked or only informed. */
   function envelopeFor(swarmId, entry, target) {
-    const which = !entry.also || target === 'coordinator' ? ''
+    const which = !(entry.also || entry.held) || target === 'coordinator' ? ''
       : entry.to.includes(target) ? `\n\nYou are asked to answer: @${entry.from} named you.`
       : `\n\nFor your information: @${entry.from} did not name you. React if you have something to add, or stay silent.`;
     return swarmEnvelope({ id: swarmId, seq: entry.seq, from: entry.from }, `${entry.text}${which}`);
@@ -2016,13 +2071,19 @@ export function createServer({
    * tool process calls. Older than the receiver's brief, or for one that was killed, is dropped.
    */
   async function handOver(id, { me = null } = {}) {
+    let terminals = null;
+    if (openChat(readPlan(appHome, id)) && heldIn(readPosts(appHome, id), readRun(appHome, id)).length) {
+      terminals = await listHcTerminals();
+      releaseHeld(id, terminals);
+    }
     if (!readRun(appHome, id).waiting.length) return;
-    const terminals = await listHcTerminals();
+    terminals ??= await listHcTerminals();
     const live = liveMapFrom(terminals);
     const due = withSwarmLock(appHome, id, () => {
       const { pause, waiting } = readRun(appHome, id);
       const membersData = readMembers(appHome, id);
-      const posts = new Map(readPosts(appHome, id, { seqs: waiting.map((w) => w.seq) }).map((p) => [p.seq, p]));
+      const board = readPosts(appHome, id);
+      const posts = new Map(board.map((p) => [p.seq, p]));
       const keep = waiting.filter((w) => {
         const rec = w.to === 'coordinator' ? membersData.coordinator : membersData.members?.[w.to];
         return posts.has(w.seq) && rec && rec.status !== 'killed' && !(w.seq < rec.briefSeq);
@@ -2030,8 +2091,8 @@ export function createServer({
       const agents = pause ? agentsNow(id, terminals, { anyway: true }) : null;
       const mine = [];
       for (const to of new Set(keep.map((w) => w.to))) {
-        const theirs = keep.filter((w) => w.to === to).sort((a, b) => a.seq - b.seq);
-        if (theirs.some((w) => w.claim && now() - w.claim.at < CLAIM_MS)) continue; // on its way
+        const theirs = keep.filter((w) => w.to === to && !unseenBy(to, posts.get(w.seq), membersData.members, board)).sort((a, b) => a.seq - b.seq);
+        if (!theirs.length || theirs.some((w) => w.claim && now() - w.claim.at < CLAIM_MS)) continue; // on its way
         if (pause && sq.holdsWake(pause, agents, { to })) continue;
         const { terminal } = resolveRecordTerminal(id, membersData, to, terminals);
         const status = live[terminal]?.status;
@@ -2157,7 +2218,8 @@ export function createServer({
       for (const d of queued) {
         const gone = terminals.length && !isLiveTerm(live[d.terminal]);
         const waits = left.some((w) => w.seq === entry.seq && w.to === d.target);
-        delivered.push({ ...d, ...(waits ? { waits: gone ? `waits: the terminal of @${d.target} is gone, and it gets this when it is back` : `waits until @${d.target} has finished its turn` } : {}) });
+        const until = waits && unseenBy(d.target, entry, membersData.members, readPosts(appHome, swarmId)) ? 'has answered' : 'has finished its turn';
+        delivered.push({ ...d, ...(waits ? { waits: gone ? `waits: the terminal of @${d.target} is gone, and it gets this when it is back` : `waits until @${d.target} ${until}` } : {}) });
       }
     }
 
@@ -2579,7 +2641,9 @@ export function createServer({
     const topic = String(args.topic ?? '').trim();
     const dropped = (Array.isArray(args.without) ? args.without : []).map((n) => stripAt(n).toLowerCase());
     const { wake, findings, disputes, ...reply } = withSwarmLock(appHome, id, () => seatCouncil(id, topic, dropped, String(args.reason ?? '').replace(/\s+/g, ' ').trim()));
-    if (!wake) return reply;
+    await handOver(id); // an excuse can release what was held
+    const held = await heldWords(id);
+    if (!wake) return { ...reply, ...held };
 
     const text = [
       `The Council meets: ${names(reply.members)}. Discuss your findings with each other, so the plan rests on what you agree on.`,
@@ -2592,7 +2656,7 @@ export function createServer({
       `Read only. At most ${COUNCIL_POSTS} posts to teammates each. Still disagree after that? Say so in the Disputed line: the plan shows both sides and the coordinator chooses.`,
     ].join('\n');
     const posted = await runSwarmPost({ swarm_id: id, from: 'council', to: wake, text });
-    return { ...reply, delivered: posted.delivered, skipped: posted.skipped };
+    return { ...reply, ...held, delivered: posted.delivered, skipped: posted.skipped };
   }
 
   const afterCouncil = (plan) => (plan.recipe === 'question' ? 'answer with swarm_report' : 'write the plan and call swarm_propose');
@@ -2606,8 +2670,13 @@ export function createServer({
     const { live } = councilRound(plan, members, posts);
     const team = teamNow(id, plan);
     let excuse = () => {}; // called where nothing is refused any more
+    // A challenger that still looks: nobody waits for it, and nothing else about it changes. It has its own place, so that
+    // it opens no round and makes no small job an open chat.
+    const looking = openChat(plan) ? dropped.filter((n) => stillLooking(id, { members }, posts).includes(n)) : [];
+    if (looking.length && !reason) throw new Error(`Say why with reason: what ${names(looking)} would have found may go unlooked for.`);
+    const excuseThem = () => updateRun(appHome, id, (r) => { r.excusedChallengers.push(...looking.map((name) => ({ name, briefSeq: members[name].briefSeq, reason }))); });
     const excusing = team?.newest && dropped.length;
-    const unknown = dropped.filter((n) => (team?.newest ? !members[n] || members[n].status === 'killed' : !live.includes(n)));
+    const unknown = dropped.filter((n) => !looking.includes(n) && (team?.newest ? !members[n] || members[n].status === 'killed' : !live.includes(n)));
     if (unknown.length) throw new Error(`without names ${names(unknown)}, who is not an active member of this quest.`);
     if (excusing) {
       // Excused from answering the newest version. That alone opens no round and undoes none.
@@ -2616,14 +2685,21 @@ export function createServer({
       const seated = atCouncil(id, plan, members);
       const c = councilRound(plan, seated, posts);
       const open = c.needed && (!c.met || c.silent.length || c.unsigned.length || c.returning.length);
-      const answered = dropped.filter((n) => !silent.includes(n));
+      const answered = dropped.filter((n) => !silent.includes(n) && !looking.includes(n));
       if (answered.length && !open && !topic) throw new Error(`${names(answered)} owes no answer to v${team.asks.n}, so there is nothing to excuse.`);
       const them = silent.map((name) => ({ n: team.asks.n, name, briefSeq: members[name].briefSeq, reason }));
-      excuse = () => updateVersions(appHome, id, (v) => { v.excused.push(...them); });
+      excuse = () => { updateVersions(appHome, id, (v) => { v.excused.push(...them); }); excuseThem(); };
       dropped = dropped.filter((n) => live.includes(n) && (topic || (open && seated[n] && (!c.met || [...c.silent, ...c.unsigned, ...c.returning].includes(n)))));
       if (!topic && !dropped.length) {
         excuse();
         return { swarmId: id, stage: stageOf(plan), versions: standing(id), next: nextAfter(id) };
+      }
+    } else if (looking.length) {
+      excuse = excuseThem;
+      dropped = dropped.filter((n) => !looking.includes(n));
+      if (!topic && !dropped.length) {
+        excuse();
+        return { swarmId: id, stage: stageOf(plan), excused: looking, next: 'Nobody waits for their findings. What the others found while they looked goes on once no challenger is left looking.' };
       }
     }
 
@@ -2832,6 +2908,13 @@ export function createServer({
     writeAtomic(swarmPaths(appHome, id).approvedPlan, text);
     const entry = readPosts(appHome, id).findLast((p) => p.kind === 'approved')
       ?? post('approved', `The person approved the plan. Spawn the writers and verifiers now and run to the report without asking.${forOlder(id, ...(side?.quests ? ['sideQuests'] : []), ...(side?.limit ? ['limit'] : []))}`);
+    // What was held is for all to read now, and nobody is woken for it.
+    if (newChat(plan)) updateRun(appHome, id, (run) => {
+      const board = readPosts(appHome, id);
+      const { members } = readMembers(appHome, id);
+      run.released.push(...heldIn(board, run).map((p) => p.seq));
+      run.waiting = run.waiting.filter((w) => { const post = board.find((p) => p.seq === w.seq); return !post || !unseenBy(w.to, post, members, board); });
+    });
     questLog.approve(id, { by: 'person', proposedAt: plan.council?.proposedAt });
     questLog.stage(id, { from: 'council', to: 'forge', council: 'approved', by: 'swarm_approve' });
     updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'forge', council: { ...p.council, state: 'approved', approvedAt: now() }, ...frozen, ...(newRules(plan) ? { approvedFields: Object.keys(frozen) } : {}), updatedAt: now() }));
@@ -3365,7 +3448,7 @@ export function createServer({
     }
 
     if (stripAt(args.reader || 'coordinator') === 'coordinator' && isCoordinatorProcess(swarmId)) touchWatchdog(swarmId);
-    const posts = readPosts(appHome, swarmId, {
+    let posts = readPosts(appHome, swarmId, {
       since: args.since ?? 0,
       seqs: args.seqs ?? null,
       limit: args.limit ?? null,
@@ -3374,6 +3457,18 @@ export function createServer({
     const latestSeq = allPosts.length ? Number(allPosts[allPosts.length - 1].seq) || 0 : 0;
 
     markRead(swarmId, stripAt(args.reader || 'coordinator'), latestSeq, membersData);
+    let withheld = 0;
+    if (openChat(plan) && posts.some((p) => p.held || isChallenger(membersData.members?.[p.from]?.role))) {
+      // The terminal says who reads, and `reader` only when that is not known. It is no wall: the board is a plain file.
+      const { me, unknown } = callerIn(swarmId, { always: true });
+      const reader = (me && !unknown && seatIn(swarmId, me)) || stripAt(args.reader || 'coordinator');
+      if (reader !== 'coordinator') {
+        const sealed = new Set(heldIn(allPosts, readRun(appHome, swarmId)).map((p) => p.seq));
+        const all = posts.length;
+        posts = posts.filter((p) => p.from === reader || (!sealed.has(p.seq) && !unseenBy(reader, p, membersData.members, allPosts)));
+        withheld = all - posts.length;
+      }
+    }
 
     let membersStatus = null;
     let stall = null;
@@ -3432,6 +3527,7 @@ export function createServer({
       swarmId,
       latestSeq,
       posts,
+      ...(withheld ? { withheld } : {}),
       ...versionsShown(swarmId),
       ...(args.status !== false ? { plan, coordinator: membersData.coordinator, members: membersStatus, stall, decisions: decisionsOf(allPosts) } : {}),
     };
@@ -4546,7 +4642,8 @@ export function createServer({
       const lists = readLists(appHome, id);
       const { coordinator, members } = readMembers(appHome, id);
       const run = readRun(appHome, id);
-      const all = readPosts(appHome, id);
+      const sealed = new Set(heldIn(readPosts(appHome, id), run).map((p) => p.seq));
+      const all = readPosts(appHome, id).filter((p) => !sealed.has(p.seq)); // a held post has reached nobody it names
       const held = heldAgents(appHome);
       const stuck = heldAgents(appHome, 'stuck');
       const quiet = {};
