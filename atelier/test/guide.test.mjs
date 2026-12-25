@@ -1,11 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import http from "node:http";
+import { promisify } from "node:util";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Registry } from "../server/canvas.mjs";
 import { writeReference } from "../server/reference.mjs";
+import { NATIVE, board, browser, noChrome, until } from "./newpill/shell.mjs";
 
 const REPO = path.join(import.meta.dirname, "..", "..");
 const read = (...p) => fs.readFileSync(path.join(REPO, ...p), "utf8");
@@ -16,28 +19,58 @@ const tmp = (t) => {
   return d;
 };
 
-test("atelier-register brings the skill byte for byte and keeps a copy of a changed one", (t) => {
+const AGENTS = ["claude", "codex", "opencode"];
+/** atelier-register on made-up folders only: {d, run(action) → its JSON, skill(agent) → that skill folder, copies(agent) → the kept texts}. */
+function register(t) {
   const d = tmp(t);
   const dirs = { home: "data", "claude-dir": "claude", "codex-home": "codex", "opencode-dir": "opencode", "gemini-dir": "gemini" };
-  const run = (action) => execFileSync(process.execPath, [path.join(REPO, "atelier", "bin", "atelier-register.mjs"), action, "--no-ollama",
-    ...Object.entries(dirs).flatMap(([k, v]) => [`--${k}`, path.join(d, v)])], { env: { ...process.env, HOME: d }, encoding: "utf8" });
-  const folders = ["claude", "codex", "opencode"].map((a) => path.join(d, a, "skills", "atelier"));
-  const copies = (f) => fs.readdirSync(f).filter((n) => n.startsWith("SKILL.md.bak-atelier-")).map((n) => fs.readFileSync(path.join(f, n), "utf8"));
+  const run = (action) => JSON.parse(execFileSync(process.execPath, [path.join(REPO, "atelier", "bin", "atelier-register.mjs"), action, "--no-ollama", "--json",
+    ...Object.entries(dirs).flatMap(([k, v]) => [`--${k}`, path.join(d, v)])], { env: { ...process.env, HOME: d }, encoding: "utf8" }));
+  const skill = (a) => path.join(d, a, "skills", "atelier"), kept = path.join(d, "data", "register");
+  const copies = (a) => fs.readdirSync(kept).filter((n) => n.startsWith(`${a}-SKILL.md.bak-atelier-`)).sort().map((n) => fs.readFileSync(path.join(kept, n), "utf8"));
+  return { d, run, skill, copies };
+}
 
+test("atelier-register brings the skill byte for byte; the person's own texts outlive install and uninstall", (t) => {
+  const { run, skill, copies } = register(t);
   run("install");
   run("install"); // nothing changed: no copy
-  for (const f of folders) {
-    assert.equal(fs.readFileSync(path.join(f, "SKILL.md"), "utf8"), SKILL);
-    assert.deepEqual(copies(f), []);
-    fs.appendFileSync(path.join(f, "SKILL.md"), "my own line\n");
+  for (const a of AGENTS) {
+    assert.equal(fs.readFileSync(path.join(skill(a), "SKILL.md"), "utf8"), SKILL);
+    assert.deepEqual(copies(a), []);
+    fs.appendFileSync(path.join(skill(a), "SKILL.md"), "first change\n");
   }
   run("install");
-  for (const f of folders) {
-    assert.equal(fs.readFileSync(path.join(f, "SKILL.md"), "utf8"), SKILL);
-    assert.deepEqual(copies(f), [`${SKILL}my own line\n`]);
+  for (const a of AGENTS) {
+    assert.equal(fs.readFileSync(path.join(skill(a), "SKILL.md"), "utf8"), SKILL);
+    assert.deepEqual(copies(a), [`${SKILL}first change\n`]);
+    fs.appendFileSync(path.join(skill(a), "SKILL.md"), "second change\n");
+    fs.writeFileSync(path.join(skill(a), "notes.md"), "the person's own file\n");
   }
   run("uninstall");
-  for (const f of folders) assert.equal(fs.existsSync(f), false);
+  for (const a of AGENTS) {
+    assert.deepEqual(copies(a), [`${SKILL}first change\n`, `${SKILL}second change\n`]);
+    assert.deepEqual(fs.readdirSync(skill(a)), ["notes.md"]);
+  }
+  run("install"); // the folder that was left with only their file takes the skill again
+  for (const a of AGENTS) assert.equal(fs.readFileSync(path.join(skill(a), "SKILL.md"), "utf8"), SKILL);
+});
+
+test("atelier-register uninstall copies nothing when nothing changed, and keeps the folder when it cannot copy", (t) => {
+  const { run, skill, copies } = register(t);
+  run("install");
+  run("uninstall");
+  for (const a of AGENTS) {
+    assert.equal(fs.existsSync(skill(a)), false);
+    assert.deepEqual(copies(a), []);
+  }
+  run("install");
+  const file = path.join(skill("claude"), "SKILL.md");
+  fs.chmodSync(file, 0); // a text that cannot be read cannot be copied
+  const out = run("uninstall");
+  assert.match(out.claude.skill, /^left: no copy/);
+  fs.chmodSync(file, 0o600);
+  assert.equal(fs.readFileSync(file, "utf8"), SKILL);
 });
 
 // The four commands: the files that hold each one's flags and words.
@@ -95,4 +128,106 @@ test("the skill and the reference pages say main flow first", (t) => {
   assert.doesNotMatch(design, /each state has a board or a Tweak\.$/m);
   assert.doesNotMatch(design, /no state is missing and/);
   for (const n of [8, 9]) assert.match(design, new RegExp(`^## ${n}\\. .*\\n\\*\\*Once drawn\\.\\*\\*`, "m"));
+});
+
+// ---------- install-helpers.sh stops an old server (#718). Every server here is one the test started in a made-up home.
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const portFile = (app) => path.join(app, "data", "atelier", "run", "atelierd.json");
+const portOf = (app) => { try { return JSON.parse(fs.readFileSync(portFile(app), "utf8")); } catch { return null; } };
+function filePort(app, pf) {
+  fs.mkdirSync(path.dirname(portFile(app)), { recursive: true });
+  fs.writeFileSync(portFile(app), JSON.stringify(pf));
+}
+/** The whole installer, with a stand-in for xcrun so that the native helper is not built. Async: it must not hold this process, which reaps the servers. */
+async function install(t, app) {
+  const stub = tmp(t);
+  fs.writeFileSync(path.join(stub, "xcrun"), '#!/bin/sh\nwhile [ $# -gt 1 ]; do [ "$1" = -o ] && : > "$2"; shift; done\n', { mode: 0o755 });
+  const env = { ...process.env, PATH: `${stub}:${path.dirname(process.execPath)}:/usr/bin:/bin` };
+  delete env.ATELIER_RUNTIME;
+  const { stdout } = await promisify(execFile)("/bin/sh", [path.join(REPO, "atelier", "install-helpers.sh"), app], { env, timeout: 60000 });
+  return stdout.split("\n").filter((l) => /Atelier server/.test(l));
+}
+/** A process of the test's own. It is killed when the test ends. */
+function own(t, script, env = {}) {
+  const child = spawn(process.execPath, script, { stdio: "ignore", env: { ...process.env, ...env } });
+  t.after(() => child.kill("SIGKILL"));
+  return child;
+}
+async function atelierd(t, app, script = path.join(REPO, "atelier", "server", "atelierd.mjs")) {
+  const child = own(t, [script], { ATELIER_HOME: path.join(app, "data", "atelier"), ATELIER_IDLE_MS: "600000" });
+  return until(async () => { const pf = portOf(app); return pf?.pid === child.pid && (await fetch(`${pf.ui}/__atelier/ping`)).ok && pf; }, "atelierd is up");
+}
+/** A server that is not atelierd's own code. accepts(authorization) says whether a request gets a 200. */
+async function fake(t, accepts, ping = { app: "atelierd" }) {
+  const server = http.createServer((req, res) => {
+    const ok = req.url === "/__atelier/ping" || accepts(req.headers.authorization);
+    res.writeHead(ok ? 200 : 401).end(JSON.stringify(ping));
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  return `http://127.0.0.1:${server.address().port}`;
+}
+const sleeper = (t, more = "") => own(t, ["-e", `${more} setInterval(() => {}, 1000)`]).pid;
+
+test("install stops this home's server and says so; with none running it says nothing", async (t) => {
+  const app = tmp(t);
+  assert.deepEqual(await install(t, app), []);
+  const { pid } = await atelierd(t, app);
+  assert.deepEqual(await install(t, app), ["Stopped the old Atelier server: open canvases load again."]);
+  await until(() => !alive(pid), "the server is gone");
+  assert.equal(portOf(app), null);
+  filePort(app, { ui: "http://127.0.0.1:9", token: "a".repeat(64), pid }); // left behind by a killed server
+  assert.deepEqual(await install(t, app), []);
+});
+
+test("install leaves alone what does not show that it is this home's server", async (t) => {
+  const token = "a".repeat(64), other = tmp(t), theirs = await atelierd(t, other);
+  const cases = {
+    "another home's server": { ...theirs, token },
+    "a program that takes any token": { ui: await fake(t, () => true), token, pid: sleeper(t) },
+    "another program that answers": { ui: await fake(t, (a) => a === `Bearer ${token}`, { app: "else" }), token, pid: sleeper(t) },
+    "a stale file whose process number is in use": { ui: "http://127.0.0.1:9", token, pid: sleeper(t) },
+    "a file that can't be read": {},
+  };
+  for (const [what, pf] of Object.entries(cases)) {
+    const app = tmp(t);
+    filePort(app, pf);
+    const said = await install(t, app);
+    assert.equal(said.length, 1, what);
+    assert.match(said[0], /Nothing was stopped\. .*close every canvas/, what);
+    if (pf.pid) assert.ok(alive(pf.pid), what);
+  }
+});
+
+test("install goes on when the server does not end", async (t) => {
+  const app = tmp(t), token = "a".repeat(64), pid = sleeper(t, 'process.on("SIGTERM", () => {});');
+  filePort(app, { ui: await fake(t, (a) => a === `Bearer ${token}`), token, pid });
+  const [said, ...more] = await install(t, app);
+  assert.match(said, new RegExp(`\\(process ${pid}\\) did not end within 5 seconds`));
+  assert.deepEqual(more, []);
+  assert.ok(alive(pid), "never forced");
+});
+
+// The open page as the mod treats it after a restart: a new document with the new token. The server before the install is
+// this code too, so this shows that the installed server and view take over, not what an older version does.
+test("after the stop, an open canvas loads in the installed server, where the view moves and is pictured", { skip: noChrome, timeout: 120000 }, async (t) => {
+  const app = tmp(t), dir = path.join(tmp(t), "canvas");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, "canvas.json"), JSON.stringify({ boards: { "Main.dc.html": { x: 0, y: 0, w: 390, h: 844 }, "Far.dc.html": { x: 2600, y: 0, w: 390, h: 844 } } }));
+  for (const f of ["Main.dc.html", "Far.dc.html"]) fs.writeFileSync(path.join(dir, f), board());
+  const post = async (d, p, body) => { const r = await fetch(d.ui + p, { method: "POST", headers: { authorization: `Bearer ${d.token}`, "content-type": "application/json", "x-atelier-agent": "ann" }, body: JSON.stringify(body) }); return { status: r.status, ...(await r.json()) }; };
+  const chrome = await browser(t);
+  const before = await atelierd(t, app), { id } = await post(before, "/__atelier/open", { path: dir });
+  const view = await chrome.open({ d: before, id }, { before: NATIVE });
+
+  assert.equal((await install(t, app)).length, 1);
+  const after = await atelierd(t, app, path.join(app, "atelier", "server", "atelierd.mjs"));
+  await post(after, "/__atelier/open", { path: dir });
+  await view.p("Page.navigate", { url: `${after.ui}/__shell/index.html#canvas=${id}` });
+  await until(() => view.ev(`!!window.__atelierInit && __atelierInit(${JSON.stringify(after.token)})`), "the shell loads");
+  await until(() => view.ev(`document.body.dataset.state === "ready" && !!document.querySelector(".board.live")`), "a board is live", 12000);
+  const moved = await post(after, "/__agent/go", { canvas: id, board: "Far.dc.html" });
+  assert.equal(moved.moved, true, JSON.stringify(moved));
+  await post(after, "/__agent/shot", { canvas: id, view: true, fit: true });
+  assert.equal(await view.ev("__shots.length"), 1, "the view was asked for a picture");
 });
