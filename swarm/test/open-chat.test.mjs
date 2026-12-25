@@ -119,3 +119,56 @@ test('a small job has no open chat: a post reaches whom it names, at once, and n
   assert.deepEqual(s.sent.map((x) => x.to), ['t1', s.terminal('map')]);
   assert.deepEqual([s.last().also, s.last().held], [undefined, undefined]);
 });
+
+const words = (n) => 'word '.repeat(n).trim();
+
+test('rules 2: 10 posts to the others in a round; whom the author named is what counts', async () => {
+  const s = setup();
+  await s.start(['map', 'risk']);
+  for (let i = 0; i < 12; i++) await s.post('map', 'coordinator'); // to the coordinator alone: free
+  for (let i = 0; i < 4; i++) await s.post('map', 'risk'); // before the round, as today's cap
+  const names = [['risk'], [], ['map'], ['coordinator', 'risk'], ['nobody-by-that-name']];
+  for (let i = 0; i < 6; i++) await s.post('map', names[i % names.length]);
+  await assert.rejects(s.post('map', 'risk'), /10 Council posts/);
+  await assert.rejects(s.post('map', []), /10 Council posts/, 'naming nobody counts');
+  await s.post('map', 'coordinator'); // still free
+});
+
+test('rules 2: a sign-off that names nobody is counted, also after the coordinator was added to it', async () => {
+  const s = setup();
+  await s.council(['map', 'risk']);
+  const found = s.posts().find((p) => p.from === 'risk').seq;
+  await s.post('map', 'risk', `#${found} "the risk finding holds" only for new quests, because old ones have no stage field at all.`);
+  await s.post('map', [], 'all said\nDisputed: none', 'done');
+  assert.deepEqual(s.last().to, ['coordinator']);
+  for (let i = 0; i < 8; i++) await s.post('map', 'risk');
+  await assert.rejects(s.post('map', 'risk'), /10 Council posts/);
+});
+
+test('rules 2: 80 words to the others, 81 are refused before anything is saved, and the refusal says how to shorten', async () => {
+  const s = setup();
+  await s.start(['map', 'risk']);
+  await s.post('map', 'risk', `${words(78)} src/a.mjs:12 #12`); // a path and a number are one word each
+  const before = s.posts().length;
+  await assert.rejects(s.post('map', 'risk', words(81)), (e) => {
+    assert.match(e.message, /81 words/);
+    assert.match(e.message, /80/);
+    assert.match(e.message, /file:line/);
+    assert.match(e.message, /logs\/map\.log/);
+    return true;
+  });
+  await assert.rejects(s.post('map', [], words(81)), /81 words/, 'naming nobody is a post to the others');
+  assert.equal(s.posts().length, before);
+  await s.post('map', 'coordinator', words(200)); // not counted, so any length
+  s.edit((p) => { p.stage = 'forge'; });
+  await s.post('map', 'risk', words(200)); // after the approval, as today
+});
+
+test('rules 2: a challenger has the same limits', async () => {
+  const s = setup();
+  await s.start(['map'], { recipe: 'bug' });
+  await s.add('doubter', { role: 'challenger' });
+  await assert.rejects(s.post('doubter', 'map', words(81)), /81 words/);
+  for (let i = 0; i < 10; i++) await s.post('doubter', 'map');
+  await assert.rejects(s.post('doubter', 'map'), /10 Council posts/);
+});
