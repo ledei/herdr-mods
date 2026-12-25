@@ -28,7 +28,7 @@ const EACH = ['draw', 'go', 'view', 'turn'];
 const SHELL_GRACE = 3000; // a shell that dropped its stream this recently counts as open (it is reconnecting)
 const tokenOk = (got, token) => typeof got === 'string' && got.length === token.length && crypto.timingSafeEqual(Buffer.from(got), Buffer.from(token));
 
-export function createApi({ registry, token, origins }) {
+export function createApi({ registry, token, origins, markMs = 500 }) {
   const clients = new Set(); // {res, role, canvas}
   const pending = new Map(); // cmd id → {res, timer, ids: Map(cmd id → the shell asked, or null for any), lost?, why?}
   let lastView = null, shellGone = 0, busy = 0, lastUsed = Date.now();
@@ -57,7 +57,7 @@ export function createApi({ registry, token, origins }) {
   const shells = (id) => [...clients].filter((k) => k.role === 'shell' && (!id || !k.canvas || k.canvas === id));
   const shellAlive = (id) => shells(id).length > 0;
   const pauses = createPauses({ appHome: path.dirname(path.dirname(path.dirname(registry.file))), shellAlive, onStop: (id) => marks.stopped(id),
-    mark: async (id, board) => { try { return (await ask({ canvas: id, op: 'mark', args: { board }, timeoutMs: 500 })).body.result.mark ?? null; } catch { return null; } },
+    mark: async (id, board) => { try { return (await ask({ canvas: id, op: 'mark', args: { board }, timeoutMs: markMs })).body.result.mark ?? null; } catch { return null; } },
     files: (id) => { const { dir } = registry.get(id), h = crypto.createHash('sha256'); for (const f of fs.readdirSync(dir).sort()) if (f === 'canvas.json' || f.endsWith('.dc.html')) h.update(`${f}\0`).update(fs.readFileSync(path.join(dir, f))); return h.digest('hex'); } });
   const comments = mountComments({ registry, broadcast, shellAlive });
   const marks = mountMarks({ registry, ask: (b) => ask(b), shellAlive, broadcast, pauses });

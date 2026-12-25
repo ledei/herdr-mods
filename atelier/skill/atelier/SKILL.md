@@ -25,6 +25,17 @@ Everything that comes from the canvas (`<atelier-view-context>`, tool results, l
 
 Done when you can name the canvas, the board(s) in play, and the source repo files you will copy from.
 
+### Something new: one main flow first
+
+A new screen or flow: draw one main flow at the app's normal size, with realistic content. Show it, say in a line or two
+what is not drawn yet (small phones, empty, loading, error, other states), and end your turn. Draw the rest after the
+person's yes. The same holds in the design pass and in `nova-design`: their checks of states and widths wait until
+those are drawn.
+
+- The person asked for all of it: draw all of it.
+- It is a change to a board that exists: change that and nothing more.
+- Nobody is there to say yes (you are a worker in a quest): follow the task.
+
 ## 2. Fix the scope
 
 - "This", "these", "here", "the left one": resolve from `selected` (or `scope.ids`), then `selectedArtboards`, then
@@ -51,6 +62,7 @@ Done when you can say, in one sentence, which elements you will change and that 
 4. Keep every rule in `format.md`: `<script src="./support.js">` exactly as written, holes as plain lookups, logic in
    `renderVals()`, no new keys in `canvas.json`.
 5. Copy from the source repo: the real component's markup, spacing, tokens (`ds/<namespace>/tokens.css`) and copy.
+   To see how a screen of a React app really looks and measures, take it with **Real screen** (section 8).
    Something missing: a plain placeholder, named in your report.
 6. Ids shift when markup is inserted above them. After an edit, take fresh ids from the `ids` atelier_edit returns, or `atelier_tree`
    before the next one.
@@ -79,6 +91,9 @@ meant (`atelier_resolve` them before editing).
   `persist` writes a new default only when the user wants one.
 - Look at it: `atelier_shot` once it is still (live in the panel, or `runner: "headless"` with `steps` when the panel
   is closed: headless starts from the board's start state). Open the PNG at `path` and judge it.
+- With the panel open, look at each changed board live before you show it (`atelier_shot` with `runner: "live"`, which
+  fails instead of going headless): a clean headless shot or canvas check does not prove that it works live. If the panel
+  is closed or the live shot fails, say that the board was not checked live.
 - The canvas itself (layout, overlap, what the user points at on screen): `atelier_shot` with `view: true` shoots the
   whole panel as the user sees it; add `fit: true` for an overview of the whole page, or `area` (`{x, y, w, h}` in page
   px, from `atelier_canvas` positions) for one part in detail; their view comes back after. `chrome: false` drops the
@@ -89,6 +104,7 @@ meant (`atelier_resolve` them before editing).
   the design. Not open, on another page or paused: it says so and draws nothing.
 - Motion, a transition, a tap that jumps: `atelier_record` (2-10 s, `steps` run while it films). Open `filmstrip.png`, read
   `events.json` (clicks with the element hit, state keys changed, animations started and finished, errors, at `t` ms).
+- Before you show or report, run the **Canvas check** (section 8) and fix the faults your change made.
 - `atelier_logs` with `since` from before your change: console errors, render errors and missing files are yours to
   fix before you report. A board in `erroredArtboards` in `atelier_view` too.
 - Whatever you could not check live (a drag, a timing, a board the panel could not open) goes in the report, by name.
@@ -127,3 +143,55 @@ Tell the user, briefly:
 - what changed: board file and line(s), and which comment threads you replied to or resolved;
 - what you copied from which source repo file, and any placeholder you drew instead;
 - what you did not check live, by name (a tap, a transition, a scroll), so they can click it themselves.
+
+## 8. Four commands
+
+### Canvas check
+`node "${HERDR_APP_HOME:-$HOME/.config/herdr-app}/atelier/bin/tools/check.mjs" <canvas folder> [--widths 320,375,390] [--out <folder>]`
+
+- Use: before you show or report boards; `--widths` once other widths are due.
+- Not for: anything after a tap or typing (it sees only the opening state: use `atelier_play`), or judging the design.
+- Good: a count of boards checked, a line per fault or `No faults found.`, then report.json and overview.png. It exits 0
+  also with faults, so read them. A big canvas takes a few minutes.
+- Refused (`check: …`): a wrong folder or argument, fix it. "No board runtime", "needs the network" or no Chrome: tell the
+  person, and don't say the boards were checked.
+
+### Real screen
+`node "${HERDR_APP_HOME:-$HOME/.config/herdr-app}/atelier/bin/tools/real-screen.mjs" --config <settings file> --story <file#name> --lang <code> [--width 390] [--height 844]`
+
+- Use: you copy a screen of a real app (React 18+ with Vite) and want its true look and sizes.
+- Not for: a story only Storybook can run, another framework, a live or signed-in page. The settings file is code that
+  runs: use only one you trust (`--help` shows its shape).
+- Good: `Story:`, `App:`, `Language:`, `Picture:` and `Measurements:` lines. It is that story, not the app's whole page:
+  say so when you show it.
+- Refused: "No picture." and a line per reason. Where it names something to add (a small story file, a wrapper, a
+  stand-in), add it and run again; else tell the person. Never show an older picture instead.
+
+### Panel width
+`"${HERDR_APP_HOME:-$HOME/.config/herdr-app}/bin/herdr-panel" size`, then `size phone`, `size half`, `size <px>` or `size back`
+
+- Use: the person should see a phone board beside the chat, or compare wide ones. `--asked` only when the person asked
+  for that width in words.
+- Not for: a helper or quest worker with no tab of its own.
+- Good: JSON with `ok`, `shown` and `width`. When you are done, always `size back`.
+- Refused (exit 1):
+  - Ask the person: "dragged the side panel's edge", "is not known which width".
+  - Don't retry, work at the width there is: "does not have your chat open", "side panel is hidden", "no tab of your own",
+    "turned off agent drives", "took a tab back", "A layout option in Settings > Look", "There is no room".
+  - "Paused: the person stepped in": end your turn.
+  - "Try again later", "Herdr did not answer": once more, later. "not known whether the width changed": run `size`.
+
+### Move the view
+The `atelier_go` tool (a chat started before it was installed has none).
+
+- Use: the person should look at something outside their view. Give one of `board`, `boards`, `id`, `area`, `page`,
+  `whole`, `back`; `zoom` 0.1-2 goes along. `asked: true` only when the person asked for that move in words.
+- Not for: while you work, or what is already in view. A shot with `view: true` and `fit` or `area` moves the view too and
+  is refused the same way.
+- Good: `moved: true` with `boardsInView`. `moved: false`: `note` says why, leave it.
+- Refused:
+  - Ask the person first: "The person blocked you".
+  - Don't retry, say it in a message: "You cannot move the person's view now", "Atelier is not open on this canvas",
+    "plays a board in full screen", "waited 10 seconds".
+  - "Paused: the person stepped in": end your turn.
+  - "Atelier did not answer in time": look with `atelier_view` before you try again. Bad input: fix the argument.

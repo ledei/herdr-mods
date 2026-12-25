@@ -28,8 +28,9 @@ Atelier runs the same boards as Claude Design. Keep every rule here, or the boar
   Events are camelCase holes: \`onClick="{{ next }}"\`.
 - \`<sc-if value="{{ open }}" hint-placeholder-val="{{ true }}">\` branches; \`<sc-for list="{{ rows }}" as="row"
   hint-placeholder-count="3">\` repeats, with \`{{ row.x }}\` and \`{{ $index }}\`. Always set the hint attributes.
-- \`<dc-import name="Card" item="{{ it }}" hint-size="100%,120px"></dc-import>\` mounts the sibling Card.dc.html.
-  Never self-close it and never write \`<Card/>\`.
+- Don't use \`<dc-import>\` for now: the sibling it should mount stays an empty box in the live panel, although headless
+  shots look right. Put the shared markup in each board. A board that already has one: leave it unless the task is about
+  it, and name it in your report. In such a board never self-close it and never write \`<Card/>\`.
 - Links: \`<a href="Next.dc.html">\` moves Play to that board. Style the \`<a>\` itself as the button; a button inside it
   eats the click. State does not carry across boards: a flow that shares state is one board with one \`<sc-if>\` per screen.
 
@@ -143,13 +144,21 @@ Before changing how a board looks, run the design pass in \`design.md\` beside t
 
 const DESIGN = `# Design pass: check a board before and after you change how it looks
 
-Run every check below for each board you change. Answer each question with pass or fail.
+**Something new: one main flow first.** Draw one main flow at the app's normal size, with realistic content. Show it, say
+in a line or two what is not drawn yet (small phones, empty, loading, error, other states), and end your turn. Draw the
+rest after the person's yes. All of it drawn at once only when the person asked for all of it. A change to an existing
+board: change that and nothing more. Nobody there to say yes (a worker in a quest): follow the task.
+
+Run every check below for each board you change. Answer each question with pass or fail. A state or width that is not
+drawn yet is "not drawn yet", not a fail; check it once it is drawn.
 
 ## 1. Brief and states
 - Say who uses this screen and what they come to do, in one sentence.
 - List every state the screen needs before you draw: first use, normal, empty, loading, error, done.
 - Note what the user must see first, and what can wait.
-- Pass when: you can name the user, the task and every state, and each state has a board or a Tweak.
+- Draw the main flow first. The rest of the list comes after the person's yes.
+- Pass when: you can name the user, the task and every state, the main flow is drawn, and each state drawn since has a
+  board or a Tweak.
 
 ## 2. Jakob's Law
 - Users spend most of their time in other apps. Copy what they already know.
@@ -195,14 +204,18 @@ Run every check below for each board you change. Answer each question with pass 
 - Pass when: you can tell what belongs together from layout alone, without reading labels.
 
 ## 8. States and worst-case data
+**Once drawn.** These checks wait until the other states are drawn; the main flow has realistic content.
+
 - Show empty, loading and error. Show offline when the screen needs the network.
 - Fill each board with the worst case: long names, words and emails that do not break, one-letter names, missing fields,
   non-Latin text and emoji.
 - Try 0, 1 and many items, and huge counts and numbers.
 - When the \`break-ui\` skill is installed, run it on the board.
-- Pass when: no state is missing and nothing overflows, clips or overlaps with the worst-case data.
+- Pass when: every state you listed is drawn, and nothing overflows, clips or overlaps with the worst-case data.
 
 ## 9. Responsive
+**Once drawn.** These checks wait until the other widths are drawn.
+
 - Check the board at phone, tablet and desktop widths, or at the sizes the product ships.
 - Look at each with atelier_shot; check atelier_canvas layoutIssues.
 - Pass when: at every size nothing is clipped, overlaps or scrolls sideways by accident.
@@ -235,10 +248,11 @@ Run every check below for each board you change. Answer each question with pass 
 - Shoot each board you changed at its real phone size with atelier_shot.
 - Take a view shot with atelier_shot (view: true, with fit or area) to see it on the canvas.
 - Check that atelier_canvas layoutIssues is empty for the boards you touched.
-- Report pass or fail for each heading above, one line each.
+- Report pass or fail for each heading above, one line each; what is not drawn yet is named as such.
 - Pass when: the shots look right, layoutIssues is empty, and the report is written.
 
-When the \`nova-design\` skill is installed, run it as well; it is the fuller version of this page.
+When the \`nova-design\` skill is installed, run it as well; it is the fuller version of this page. One main flow first
+holds there too.
 `;
 
 // bin/atelier-mcp.mjs's tools/list, asked once per process: [{name, description}], or null when it is not beside

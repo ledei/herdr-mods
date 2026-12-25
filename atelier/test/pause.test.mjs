@@ -45,10 +45,12 @@ function header(home) {
   };
 }
 
-async function setup(t) {
+// opts go to atelierd. The stand-in shell answers from this process, which beside the other test files can take over a
+// second, and a board that answers mark late counts as one that cannot say. A test that needs the answer passes markMs.
+async function setup(t, opts = {}) {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "atelier-pause-")));
   const panel = header(home);
-  const d = await start({ home: path.join(home, "data", "atelier"), quiet: true });
+  const d = await start({ home: path.join(home, "data", "atelier"), quiet: true, ...opts });
   t.after(async () => { await d.close(); fs.rmSync(home, { recursive: true, force: true }); });
   const call = async (method, p, body, headers = {}) => {
     const r = await fetch(d.ui + p, { method, headers: { authorization: `Bearer ${d.token}`, connection: "close", ...(body ? { "content-type": "application/json" } : {}), ...headers }, body: body && JSON.stringify(body) });
@@ -309,10 +311,11 @@ test("Atelier MCP tells atelierd which agent calls", async (t) => {
 
 const step = (id, sel) => ({ canvas: id, board: "Main.dc.html", steps: [{ do: "click", selector: sel }] });
 const save1 = (a, content) => ({ canvas: a.id, file: "Main.dc.html", content, expectSha: crypto.createHash("sha256").update(fs.readFileSync(path.join(a.dir, "Main.dc.html"))).digest("hex") });
+const SLOW_MARK = { markMs: 5000 };
 const plays = (shell) => shell.ops.filter((x) => x === "play").length;
 
 test("stuck: three steps that change nothing pause the canvas, also inside one play; the bar says what it tried and Continue wakes the agent", async (t) => {
-  const A = await setup(t), a = await A.open("a"), shell = await A.shell(a.id);
+  const A = await setup(t, SLOW_MARK), a = await A.open("a"), shell = await A.shell(a.id);
   shell.mark = "same";
   const r = await A.agent("play", { canvas: a.id, board: "Main.dc.html", steps: FIVE });
   assert.equal(r.status, 423);
@@ -336,7 +339,7 @@ test("stuck: three steps that change nothing pause the canvas, also inside one p
 
 test("stuck: steps that change something pass, also slowly; a board that cannot say, a failed step or another agent's steps never pause", async (t) => {
   const run = async (name, each = () => {}, by = () => "t7") => {
-    const A = await setup(t), a = await A.open("a"), shell = await A.shell(a.id);
+    const A = await setup(t, SLOW_MARK), a = await A.open("a"), shell = await A.shell(a.id);
     shell.mark = "same";
     for (let i = 0; i < 4; i++) { await each(shell, i); assert.equal((await A.agent("play", step(a.id, "div"), by(i))).status, 200, name); }
     assert.equal(A.panel.read().paused?.[a.key], undefined, name);
@@ -350,7 +353,7 @@ test("stuck: steps that change something pass, also slowly; a board that cannot 
 });
 
 test("stuck: edits that save the same text, moves that move nothing and steps count together; a real edit or another change starts again", async (t) => {
-  const A = await setup(t), a = await A.open("a"), shell = await A.shell(a.id);
+  const A = await setup(t, SLOW_MARK), a = await A.open("a"), shell = await A.shell(a.id);
   shell.mark = "same";
   const save = (content) => save1(a, content), same = BOARD;
   const ok = async (p, b) => { const r = await A.agent(p, b); assert.equal(r.status, 200, r.error ?? p); };
@@ -371,7 +374,7 @@ test("stuck: edits that save the same text, moves that move nothing and steps co
 test("stuck: a Take back or drives off after the third step is the answer, and nothing is paused", async (t) => {
   const driven = take(emptyOwners(), { by: "t7", name: "dev", quest: "gate", tabId: "atelier:1", kind: "atelier" }, 1).owners;
   await Promise.all([[takeBack(driven, "atelier:1", 2).owners, /took this tab back.* 1 of 5 steps ran, the rest did not\./, FIVE], [setAllow(driven, "gate", false), /turned off agent drives.* The last action ran\./]].map(async ([owners, re, steps]) => {
-    const A = await setup(t), a = await A.open("a"), shell = await A.shell(a.id), q = path.join(A.home, "data", "herdr-swarm", "gate");
+    const A = await setup(t, SLOW_MARK), a = await A.open("a"), shell = await A.shell(a.id), q = path.join(A.home, "data", "herdr-swarm", "gate");
     fs.mkdirSync(q, { recursive: true });
     fs.writeFileSync(path.join(q, "members.json"), JSON.stringify({ members: { dev: { name: "dev", role: "worker", terminal: "t7" } } }));
     A.panel.set(() => driven);
