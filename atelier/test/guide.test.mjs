@@ -129,6 +129,16 @@ for (const [name, c] of Object.entries(COMMANDS)) {
   });
 }
 
+test("Move the view says about a move that waited what the tool says: later, or in a message", () => {
+  const tool = "try again later, or say it in a message";
+  assert.ok(read("atelier", "server", "go.mjs").includes(tool), "what the tool says");
+  const bullets = block("Move the view").split(/^\s*- /m).map((b) => b.replace(/\s+/g, " "));
+  const [waited, ...more] = bullets.filter((b) => b.includes('"waited 10 seconds"'));
+  assert.deepEqual(more, []);
+  assert.ok(waited?.toLowerCase().includes(tool), waited);
+  assert.doesNotMatch(waited, /Don't retry/);
+});
+
 test("the words after size and the targets of atelier_go exist", () => {
   const panel = read("panel/bin/herdr-panel.mjs"), go = read("atelier/bin/tools/go.mjs");
   for (const [, w] of block("Panel width").matchAll(/`size ([a-z]+)`/g)) assert.match(panel, new RegExp(`[|(]${w}[|)]`), w);
