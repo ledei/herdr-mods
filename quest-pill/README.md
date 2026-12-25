@@ -5,7 +5,8 @@ A small floating pill at the top centre of the chat window that shows the quest 
 - **While the quest is built** the bar says which steps are worked on and how many of all steps are done. When something waits
   for you it says that instead, in red, with the button for it: **Answer** opens the chat of the agent that asks (or the
   Quest panel, for a question of the quest), **Resume** ends the pause. Tap the bar for the step list: each side quest with
-  its steps, who has which part and since when, and what a step waits for. It is the same list as under PLAN in the Quest
+  its steps, who has which part and since when, and what a step waits for. A side quest you paused while others go on has
+  its **Resume** there, at its heading. It is the same list as under PLAN in the Quest
   panel, which makes it and sends it here.
 - **While the Council waits for you** it reads **Council: plan awaiting approval**; in the coordinator's chat it has
   **Approve plan**, which runs `herdr-swarm approve <id>`.
