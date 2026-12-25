@@ -2036,6 +2036,9 @@ export function createServer({
         const { terminal } = resolveRecordTerminal(id, membersData, to, terminals);
         const status = live[terminal]?.status;
         if (!terminal || (terminals.length && (!isLiveTerm(live[terminal]) || status === 'blocked'))) continue;
+        const there = chatIdentity({ terminal, live });
+        const rec = to === 'coordinator' ? membersData.coordinator : membersData.members[to];
+        if ((there.chatId || there.sessionFile) && namesAnother(rec, there)) continue; // another chat has its number now
         if ((!terminals.length || status === 'working' || status === 'starting') && (to === me || toolThere(id, to))) continue;
         for (const w of theirs) w.claim = { at: now() };
         mine.push({ to, terminal, entries: theirs.map((w) => ({ post: posts.get(w.seq), more: w.more })) });
@@ -2057,25 +2060,28 @@ export function createServer({
     }));
   }
 
-  const mySeats = new Map(); // quest -> { stamp, seat }: read again when its members.json changes
+  /** Whether a record that names a chat names another one than `who`, as chatIdentity says it. Terminal numbers are reused. */
+  const namesAnother = (rec, who) => Boolean(rec?.chatId || rec?.sessionFile)
+    && !(who.chatId && who.chatId === rec.chatId) && !(who.sessionFile && who.sessionFile === rec.sessionFile);
+
+  const mySeats = new Map(); // quest -> { stamp, seat }: read again when its members.json or my chat changes
   /** The quests in which this process's terminal, or the chat above it, has a seat. */
   function seatsHere() {
     const me = env.HC_TERMINAL_ID ?? chatsAbove()[0]?.terminal;
     if (!me) return [];
     let ids = [];
     try { ids = fs.readdirSync(swarmBaseDir(appHome)); } catch {}
-    let mine = null;
+    const mine = chatIdentity({ terminal: me });
     const out = [];
     for (const id of ids.filter((n) => SWARM_ID_RE.test(n))) {
       try {
-        const stamp = `${me} ${fs.statSync(swarmPaths(appHome, id).members).mtimeMs}`;
+        const stamp = `${me} ${mine.chatId} ${mine.sessionFile} ${fs.statSync(swarmPaths(appHome, id).members).mtimeMs}`;
         if (mySeats.get(id)?.stamp !== stamp) {
-          const seat = seatIn(id, me, mine ??= chatIdentity({ terminal: me }));
+          const seat = seatIn(id, me, mine);
           const data = readMembers(appHome, id);
           const rec = seat === 'coordinator' ? data.coordinator : data.members[seat];
-          // Terminal numbers are reused: the seat of another chat is not this one's, and its posts must not be typed in here.
-          const other = rec?.chatId && mine.chatId && rec.chatId !== mine.chatId && !(rec.sessionFile && rec.sessionFile === mine.sessionFile);
-          mySeats.set(id, { stamp, seat: other ? null : seat });
+          // A seat of another chat, or one this process cannot show to be its own, would get that agent's posts typed in here.
+          mySeats.set(id, { stamp, seat: namesAnother(rec, mine) ? null : seat });
         }
         const { seat } = mySeats.get(id);
         const plan = seat && readPlan(appHome, id);
