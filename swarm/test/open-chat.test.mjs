@@ -16,7 +16,8 @@ function setup() {
   const appHome = path.join(tmp, 'app');
   const sent = [];
   const live = new Map([['t1', { address: 't1', state: 'live', status: 'idle', labels: {} }]]);
-  const hc = { answers: true, exit: {} }; // exit[terminal]: what `hc send` there ends with
+  // exit[terminal]: what `hc send` there ends with. hang: it never ends. turns: what is sent starts a turn.
+  const hc = { answers: true, exit: {}, hang: false, turns: false, dead: new Set() };
   let n = 10;
   let at = 1_000_000;
   const exec = async (file, args) => {
@@ -31,14 +32,16 @@ function setup() {
       if (args[0] === 'send') {
         const code = hc.exit[args[1]] ?? 0;
         if (code) return { code, stdout: '', stderr: 'nothing was typed' };
+        if (hc.hang) return new Promise(() => {});
         sent.push({ to: args[1], text: args[2] });
+        if (hc.turns && live.has(args[1])) live.get(args[1]).status = 'working';
       }
       if (args[0] === 'get') { const t = live.get(args[1]); return t ? { code: 0, stdout: JSON.stringify(t), stderr: '' } : { code: 1, stdout: '', stderr: '' }; }
       if (args[0] === 'ls') return hc.answers ? { code: 0, stdout: JSON.stringify({ terminals: [...live.values()] }), stderr: '' } : { code: 1, stdout: '', stderr: 'no answer' };
     }
     return { code: 0, stdout: '', stderr: '' };
   };
-  const make = (terminal) => createServer({ appHome, exec, platform: 'darwin', watchdogMs: 0, earlyPassMs: [], now: () => at, env: { ...process.env, HC_TERMINAL_ID: terminal } });
+  const make = (terminal) => createServer({ appHome, exec, platform: 'darwin', watchdogMs: 0, earlyPassMs: [], now: () => at, toolAlive: () => !hc.dead.has(terminal), env: { ...process.env, HC_TERMINAL_ID: terminal } });
   const srv = make('t1');
   const planFile = path.join(tmp, 'my-plan.md');
   fs.writeFileSync(planFile, STEPS);
@@ -56,6 +59,10 @@ function setup() {
   /** The server that runs in `name`'s own terminal, as its tool process does. One per name: it is one process. */
   const own = new Map();
   const of = (name) => { if (!own.has(name)) own.set(name, make(terminal(name))); return own.get(name); };
+  /** `name`'s turn runs, and its tool process is there. */
+  const busy = async (...names) => { for (const name of names) { status('working', name); await of(name).tick(); } };
+  /** `name`'s turn ends, and its tool process looks. */
+  const rests = async (...names) => { for (const name of names) { status('done', name); await of(name).tick(); } };
   const status = (what, ...names) => { for (const name of names) live.get(terminal(name)).status = what; };
   const got = (name) => sent.filter((x) => x.to === terminal(name)).map((x) => x.text);
   /** A Council that is open: everyone has reported and swarm_council has seated them. */
@@ -66,7 +73,7 @@ function setup() {
     sent.length = 0;
   };
   return {
-    tmp, appHome, sent, live, hc, srv, make, of, call, add, start, council, post, posts, status, got, terminal,
+    tmp, appHome, sent, live, hc, srv, make, of, busy, rests, call, add, start, council, post, posts, status, got, terminal,
     id: () => id,
     wait: (ms) => { at += ms; },
     edit: (f) => updatePlan(appHome, id, f),
@@ -174,6 +181,8 @@ test('rules 2: a challenger has the same limits', async () => {
 });
 
 const ASKED = /You are asked to answer/;
+/** Posts from another agent's own server, for where that matters. */
+const make = (s, name) => ({ post: (from, to, text) => s.of(name).callTool('swarm_post', { swarm_id: s.id(), from, to: [to], text }) });
 const INFO = /For your information/;
 /** Who got post number `seq`, and as what. */
 const reached = (s, seq, ...names) => Object.fromEntries(names.map((name) => {
@@ -256,4 +265,246 @@ test('open chat: after ten posts to the coordinator alone, the next ones go to t
   assert.match(r.note ?? '', /coordinator alone/);
   assert.deepEqual(s.last().also, []);
   assert.deepEqual(r.delivered.map((d) => d.target), ['coordinator']);
+});
+
+const seqsIn = (text) => [...text.matchAll(/seq="#(\d+)"/g)].map(([, n]) => Number(n));
+const waiting = (s) => s.run().waiting.map((w) => `${w.seq}>${w.to}`);
+
+test('waiting: what comes while an agent works is handed over together when its turn ends', async () => {
+  const s = await table();
+  await s.busy('risk');
+  const seqs = [];
+  for (const text of ['one', 'two', 'three']) seqs.push((await s.post('map', 'risk', text)).seq);
+  const answer = await s.post('ux', 'risk', 'four');
+  seqs.push(answer.seq);
+  assert.deepEqual(s.got('risk'), []);
+  assert.deepEqual(answer.delivered.find((d) => d.target === 'risk'), { target: 'risk', terminal: s.terminal('risk'), waits: 'waits until @risk has finished its turn' });
+  assert.equal(answer.skipped.length, 0, 'waiting counts as arrived');
+  await s.of('risk').tick();
+  assert.deepEqual(s.got('risk'), [], 'its turn still runs');
+  await s.rests('risk');
+  assert.equal(s.got('risk').length, 1, 'one send');
+  assert.deepEqual(seqsIn(s.got('risk')[0]), seqs, 'all of them, in the order of the board');
+  assert.match(s.got('risk')[0], /asked to answer/);
+  await s.rests('risk');
+  assert.equal(s.got('risk').length, 1, 'nothing twice');
+  assert.deepEqual(waiting(s).filter((w) => w.endsWith('>risk')), []);
+});
+
+test('waiting: without a tool process that lives and has just said so, a working agent is sent to at once', async () => {
+  const s = await table();
+  s.status('working', 'risk');
+  await s.post('map', 'risk', 'no tool process');
+  assert.equal(s.got('risk').length, 1);
+  await s.busy('risk');
+  s.wait(16_000);
+  await s.post('map', 'risk', 'its sign of life is old');
+  assert.equal(s.got('risk').length, 2);
+  await s.busy('risk');
+  s.hc.dead.add(s.terminal('risk'));
+  const dead = make(s, 'ux');
+  await dead.post('map', 'risk', 'its process is gone');
+  assert.equal(s.got('risk').length, 3);
+});
+
+test('waiting: a resting or failed agent is sent to at once, also with a tool process', async () => {
+  const s = await table();
+  await s.of('risk').tick();
+  for (const status of ['idle', 'done', 'error']) {
+    s.status(status, 'risk');
+    s.sent.length = 0;
+    await s.post('map', 'risk', status);
+    assert.equal(s.got('risk').length, 1, status);
+  }
+});
+
+test('waiting: a dialog open keeps it, with no tool process alive; the next post sends both', async () => {
+  const s = await table();
+  s.status('blocked', 'risk');
+  const first = await s.post('map', 'risk', 'one');
+  assert.match(first.delivered.find((d) => d.target === 'risk').waits, /@risk/);
+  assert.deepEqual(s.got('risk'), []);
+  s.status('done', 'risk');
+  const second = await s.post('ux', 'map', 'two');
+  assert.deepEqual(seqsIn(s.got('risk').join('\n')), [first.seq, second.seq]);
+  assert.equal(s.got('risk').length, 1);
+});
+
+test('waiting: a dialog open keeps it until the watchdog looks', async () => {
+  const s = await table();
+  s.status('blocked', 'risk');
+  await s.post('map', 'risk', 'one');
+  await s.srv.runWatchdogTick();
+  assert.deepEqual(s.got('risk'), []);
+  s.status('done', 'risk');
+  await s.srv.runWatchdogTick();
+  assert.equal(s.got('risk').length, 1);
+});
+
+test('waiting: the coordinator is a receiver like the others; on the command line it is sent to at once', async () => {
+  const s = await table();
+  s.status('working', 'coordinator');
+  await s.post('map', 'coordinator', 'no tool process there');
+  assert.equal(s.got('coordinator').length, 1);
+  await s.busy('coordinator');
+  await s.post('map', 'coordinator', 'now one');
+  assert.equal(s.got('coordinator').length, 1);
+  await s.rests('coordinator');
+  assert.equal(s.got('coordinator').length, 2);
+});
+
+test('waiting: when hc gives no answer, a tool process keeps it waiting and none sends it', async () => {
+  const s = await table();
+  await s.busy('risk');
+  s.hc.answers = false;
+  await s.post('map', 'risk', 'one');
+  assert.equal(s.got('risk').length, 0);
+  assert.equal(s.got('ux').length, 1);
+});
+
+test('nothing lost: when its tool process is gone, another member\'s hands it over', async () => {
+  const s = await table();
+  await s.busy('risk');
+  await s.post('map', 'risk', 'one');
+  await s.of('ux').tick();
+  assert.deepEqual(s.got('risk'), [], 'its own process is there');
+  s.wait(16_000);
+  await s.of('ux').tick();
+  assert.equal(s.got('risk').length, 1);
+});
+
+test('nothing lost: a send that fails puts it back, and it goes later', async () => {
+  const s = await table();
+  s.hc.exit[s.terminal('risk')] = 9;
+  const r = await s.post('map', 'risk', 'one');
+  assert.match(r.delivered.find((d) => d.target === 'risk').waits, /@risk/);
+  assert.deepEqual(waiting(s), [`${r.seq}>risk`]);
+  assert.equal(s.run().waiting[0].claim, undefined);
+  delete s.hc.exit[s.terminal('risk')];
+  await s.of('ux').tick();
+  assert.equal(s.got('risk').length, 1);
+  assert.deepEqual(waiting(s), []);
+});
+
+test('nothing lost: a tool process that dies between claim and send loses nothing; its claim is taken over later', async () => {
+  const s = await table();
+  await s.busy('risk');
+  const { seq } = await s.post('map', 'risk', 'one');
+  s.status('done', 'risk');
+  s.hc.hang = true;
+  s.of('risk').tick(); // claims, and never comes back
+  await new Promise((resolve) => setImmediate(resolve));
+  s.hc.hang = false;
+  assert.ok(s.run().waiting[0]?.claim, 'claimed');
+  await s.of('ux').tick();
+  assert.deepEqual(s.got('risk'), [], 'the claim is fresh');
+  s.wait(100_000);
+  await s.of('ux').tick();
+  assert.deepEqual(seqsIn(s.got('risk').join('\n')), [seq]);
+});
+
+test('nothing lost: after a restart a new process on the same home hands over what waits, once', async () => {
+  const s = await table();
+  await s.busy('risk');
+  await s.post('map', 'risk', 'one');
+  s.status('done', 'risk');
+  const again = s.make(s.terminal('risk'));
+  await again.tick();
+  await again.tick();
+  await s.make(s.terminal('risk')).tick();
+  assert.equal(s.got('risk').length, 1);
+});
+
+test('dropped: a killed member and what is older than a newcomer\'s brief; reading the board drops nothing', async () => {
+  const s = await table();
+  await s.busy('risk', 'ux');
+  await s.post('map', 'risk', 'one');
+  await s.of('risk').callTool('swarm_read', { swarm_id: s.id(), reader: 'risk', status: false });
+  await s.rests('risk');
+  assert.equal(s.got('risk').length, 1, 'read, and still handed over');
+  await s.busy('risk');
+  await s.post('map', 'risk', 'two');
+  await s.call('swarm_kill', { name: 'risk' });
+  s.sent.length = 0;
+  await s.of('ux').tick();
+  assert.deepEqual(waiting(s).filter((w) => w.endsWith('>risk')), []);
+  assert.equal(s.sent.filter((x) => x.text.includes('two')).length, 0);
+});
+
+test('one that joins in the middle gets what is posted from then on; one that stopped keeps its queue for when it is back', async () => {
+  const s = await table();
+  const before = await s.post('map', [], 'before late');
+  await s.add('late');
+  s.sent.length = 0;
+  await s.busy('late');
+  const after = await s.post('map', [], 'after late');
+  await s.rests('late');
+  assert.deepEqual(seqsIn(s.got('late').join('\n')), [after.seq]);
+  assert.notEqual(before.seq, after.seq);
+  s.live.get(s.terminal('ux')).state = 'exited';
+  const r = await s.post('map', 'ux', 'are you there?');
+  assert.match(r.delivered.find((d) => d.target === 'ux').waits, /gone/);
+  await s.of('map').tick();
+  assert.ok(waiting(s).includes(`${r.seq}>ux`));
+  s.live.get(s.terminal('ux')).state = 'live';
+  await s.of('map').tick();
+  assert.ok(!waiting(s).includes(`${r.seq}>ux`));
+});
+
+test('pause comes first, then the queue', async () => {
+  const s = await table();
+  await s.busy('risk');
+  await s.srv.pause(s.id(), {});
+  s.status('done', 'risk');
+  await s.post('map', 'risk', 'one');
+  assert.deepEqual(s.got('risk'), []);
+  assert.deepEqual(waiting(s).filter((w) => w.endsWith('>risk')), [], 'held by the pause');
+  s.status('working', 'risk');
+  await s.of('risk').tick();
+  await s.srv.pause(s.id(), { resume: true });
+  assert.deepEqual(s.got('risk').filter((t) => t.includes('one')), [], 'it works: the queue has it');
+  await s.rests('risk');
+  assert.equal(s.got('risk').filter((t) => t.includes('one')).length, 1);
+});
+
+test('after the approval a post goes at once into a working chat, and what still waits is handed over', async () => {
+  const s = await table();
+  await s.busy('risk');
+  await s.post('map', 'risk', 'from the Council');
+  s.edit((p) => { p.stage = 'forge'; });
+  await s.post('coordinator', 'risk', 'stop, do not merge');
+  assert.deepEqual(s.got('risk').map((t) => /stop, do not merge/.test(t)), [true]);
+  await s.rests('risk');
+  assert.equal(s.got('risk').length, 2);
+  assert.match(s.got('risk')[1], /from the Council/);
+});
+
+test('a small job and older rules keep nothing waiting', async () => {
+  const s = setup();
+  await s.start(['map', 'risk']);
+  await s.busy('risk');
+  await s.post('map', 'risk', 'before any Council');
+  assert.equal(s.got('risk').length, 1);
+  assert.deepEqual(s.run().waiting, []);
+});
+
+test('measured: five researchers discuss and sign off while the others work, each gets two turns', async () => {
+  const s = setup();
+  const five = ['map', 'risk', 'ux', 'data', 'api'];
+  await s.council(five);
+  s.hc.turns = true;
+  await s.busy(...five, 'coordinator');
+  for (const [i, name] of five.entries()) {
+    const other = five[(i + 1) % five.length];
+    const found = s.posts().find((p) => p.from === other && p.text.includes('finding holds'));
+    await s.of(name).callTool('swarm_post', { swarm_id: s.id(), from: name, to: [other], text: `#${found.seq} "the ${other} finding holds" only for new quests, because old ones have no stage field at all.` });
+    await s.of(name).callTool('swarm_post', { swarm_id: s.id(), from: name, to: ['coordinator'], kind: 'done', text: `${name} agrees\nDisputed: none` });
+    await s.rests(name);
+  }
+  for (let again = 0; again < 3; again++) await s.rests(...five.filter((n) => s.live.get(s.terminal(n)).status === 'working'));
+  await s.rests('coordinator');
+  assert.deepEqual(waiting(s), []);
+  assert.deepEqual(five.map((n) => s.got(n).length), [2, 2, 2, 2, 2]);
+  assert.equal(s.got('coordinator').length, 1);
+  for (const name of five) assert.equal(seqsIn(s.got(name).join('\n')).length, 8, `${name} hears the 8 posts of the four others once`);
 });
