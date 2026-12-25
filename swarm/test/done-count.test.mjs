@@ -227,10 +227,13 @@ test("a plan file that cannot be read, or lacks a step, lets no reader finish so
 test("the panel sees every step heading the engine lists, so a sound plan file never counts as not read", () => {
   const shapes = ["### Step 1: One\n- owner: bo\n", "### Step 1\r\n- owner: bo\r\n", "## Step 1: One\n- owner: bo\r\n", "#### 1. One\n", "##### Step 1: One\n", "### 1) One\n* **Owner**: Bo\n", "###   step 12 - Two\n",
     "### Step 1: One\n```\n### Step 2: x\n```\n### Step 3\n", "### Step 1\n~~~\n### Step 2\n~~~\n", "### Step 1\n````md\n```\n### Step 2\n```\n````\n### Step 3\n", "### Step 1\n```\n### Step 2\n", "### Step 1\n~~~\n```\n~~~\n### Step 2\n",
-    "### Step 1: One\n- owner: bo\n### Step 1: Again\n", "### Step 1\n# Other\n### Step 2\n", "### Step 1\n#### Notes\n- owner: bo\n", "  ### Step 1\n### Step 2\n", "\uFEFF### Step 1\n### Step 2\n", "### Step 01\n### 2024 plan\n", ""];
+    "### Step 1: One\n- owner: bo\n### Step 1: Again\n", "### Step 1\n# Other\n### Step 2\n", "### Step 1\n#### Notes\n- owner: bo\n", "  ### Step 1\n### Step 2\n", "\uFEFF### Step 1\n### Step 2\n", "### Step 01\n### 2024 plan\n", "",
+    "### Step 1: One\r\n- owner: bo\r\n### Step 2: Two\r\n", "### Step 1: One\r- owner: bo\r### Step 2: Two\r", "\uFEFF### Step 1: One\n- owner: bo\n", "\uFEFF### Step 1: One\r\n- owner: bo\r\n"];
   for (const text of shapes) {
-    const steps = parseSteps(text), seen = stepOwners(text);
+    // As readPlanFile in bin/herdr-swarm.mjs cleans the file before the engine reads its steps.
+    const steps = parseSteps(text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n")), seen = stepOwners(text);
     assert.deepEqual(Object.keys(seen).sort(), [...new Set(steps.map((s) => s.id))].sort(), JSON.stringify(text));
+    for (const s of steps) if (s.owner) assert.equal(seen[s.id], s.owner.toLowerCase(), JSON.stringify(text));
   }
 });
 
@@ -249,3 +252,10 @@ test("a step the record finishes waits for no reviewer, whoever posted what", ()
   // Without a record it waits, as before.
   assert.deepEqual(seen([looked], { t1 }, { plan: { stage: "forge" }, owners: undefined, record: undefined }), [1, false, true, false]);
 });
+
+test("a plan file with Windows line ends and a byte-order mark is read like any other", () => panel(async ({ view, poll, asked }) => {
+  await poll(QUEST({ plan: { title: "Q", planFile: "/p/plan.md" }, members: { scout: who("researcher") }, posts: [post(2, "scout")], planSteps: [step(1, "scout"), step(2, "scout")] }));
+  asked.plan.forEach((r) => r.resolve("\uFEFF### Step 1: A\r\n- owner: scout\r\n### Step 2: B\r\n- owner: x-build\r\n"));
+  await settle();
+  assert.deepEqual(view.viewState().progress.steps.map((s) => s.status), ["done", "pending"], "the reader's own step, and somebody else's");
+}));
