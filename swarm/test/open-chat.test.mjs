@@ -122,6 +122,17 @@ for (const rules of [1, undefined]) {
   });
 }
 
+test('rules 1: a post to the coordinator alone does not use up one of the 4', async () => {
+  const s = setup();
+  await s.start(['map', 'risk']);
+  s.edit((p) => { p.rules = 1; });
+  for (const name of ['map', 'risk']) await s.post(name, 'coordinator', `${name} found it`, 'done');
+  await s.call('swarm_council');
+  await s.post('map', 'coordinator', 'a note for you');
+  for (let i = 0; i < 4; i++) await s.post('map', 'risk', `post ${i}`);
+  await assert.rejects(s.post('map', 'risk'), /4 Council posts/);
+});
+
 test('a small job has no open chat: a post reaches whom it names, at once, and nothing is held', async () => {
   const s = setup();
   await s.start(['map'], { recipe: 'bug' });
@@ -272,6 +283,17 @@ test('open chat: after ten posts to the coordinator alone, the next ones go to t
   assert.deepEqual(r.delivered.map((d) => d.target), ['coordinator']);
 });
 
+/** How often `mark` was typed to `name`. */
+const times = (s, name, mark) => s.got(name).join('\n').split(mark).length - 1;
+/** In a Council of three, each takes up a teammate's finding, so that a sign-off counts. */
+const discuss = async (s) => {
+  for (const [a, b] of [['map', 'risk'], ['risk', 'ux'], ['ux', 'map']]) {
+    const seq = s.posts().find((p) => p.from === b).seq;
+    await s.post(a, b, `#${seq} "the ${b} finding holds" only for new quests, because old ones have no stage field at all.`);
+  }
+};
+const agree = async (s, ...names) => { for (const name of names) await s.post(name, 'coordinator', `${name} agrees\nDisputed: none`, 'done'); };
+const PLAN_WITH_RECIPE = `${STEPS}\n## Recipe\n- kind: bug\n- others depend on: none\n- fails: npm test ends with 1 failure\n`;
 const seqsIn = (text) => [...text.matchAll(/seq="#(\d+)"/g)].map(([, n]) => Number(n));
 const waiting = (s) => s.run().waiting.map((w) => `${w.seq}>${w.to}`);
 
@@ -435,15 +457,15 @@ test('a chat that only got the terminal number of a seat takes no seat there', a
 });
 
 /** Says that `terminal` hosts the chat `chat`, whose host is this process. */
-const hosts = (s, terminal, chat) => {
+const hosts = (s, terminal, chat, sessionFile) => {
   const dir = path.join(s.appHome, 'data', 'herdr-chat', 'chats');
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, `${chat}.json`), JSON.stringify({ chat, terminal, pid: process.pid, startedAt: 1 }));
+  fs.writeFileSync(path.join(dir, `${chat}.json`), JSON.stringify({ chat, terminal, sessionFile, pid: process.pid, startedAt: 1 }));
 };
-const knownAs = (s, name, chatId) => {
+const knownAs = (s, name, chatId, sessionFile) => {
   const members = path.join(s.appHome, 'data', 'herdr-swarm', s.id(), 'members.json');
   const data = JSON.parse(fs.readFileSync(members, 'utf8'));
-  data.members[name].chatId = chatId;
+  Object.assign(data.members[name], { chatId }, sessionFile && { sessionFile });
   fs.writeFileSync(members, JSON.stringify(data));
 };
 
@@ -471,6 +493,22 @@ test('what waits is never typed into a terminal that another chat has by now', a
   await s.make(s.terminal('ux'), { hostCommandRe: /./ }).tick();
   assert.equal(s.got('risk').length, 1);
 });
+
+for (const [what, now, want] of [
+  ['the same session under a new chat id, as after a Herdr restart, still gets what waits', '/s/risk.jsonl', 1],
+  ['another session in its old terminal gets nothing that waits', '/s/other.jsonl', 0],
+]) {
+  test(`waiting: ${what}`, async () => {
+    const s = await table();
+    s.status('blocked', 'risk');
+    await s.post('map', 'risk', 'for this chat');
+    knownAs(s, 'risk', 'c-risk', '/s/risk.jsonl');
+    hosts(s, s.terminal('risk'), 'c-new', now);
+    s.status('done', 'risk');
+    await s.make(s.terminal('ux'), { hostCommandRe: /./ }).tick(); // the chat's host is this process
+    assert.equal(times(s, 'risk', 'for this chat'), want);
+  });
+}
 
 test('dropped: a killed member and what is older than a newcomer\'s brief; reading the board drops nothing', async () => {
   const s = await table();
@@ -525,6 +563,44 @@ test('pause comes first, then the queue', async () => {
   assert.equal(s.got('risk').filter((t) => t.includes('one')).length, 1);
 });
 
+test('pause: a post that it holds for one agent takes nothing that waits for another out of the queue', async () => {
+  const s = await table();
+  await s.busy('risk');
+  await s.post('map', 'risk', 'written before the pause');
+  await s.srv.pause(s.id(), {});
+  await s.post('map', 'ux', 'written as the turn ends');
+  await s.srv.pause(s.id(), { resume: true });
+  await s.rests('risk');
+  assert.equal(times(s, 'risk', 'written before the pause'), 1);
+});
+
+test('pause: a second post to the same agent, held by it, does not take the first out of the queue', async () => {
+  const s = await table();
+  await s.busy('risk');
+  await s.post('map', 'risk', 'written before the pause');
+  await s.srv.pause(s.id(), {});
+  s.status('done', 'risk');
+  await s.post('map', 'risk', 'written after it');
+  await s.srv.pause(s.id(), { resume: true });
+  await s.rests('risk');
+  assert.deepEqual([times(s, 'risk', 'written before the pause'), times(s, 'risk', 'written after it')], [1, 1]);
+});
+
+test('pause: one post for an agent that works and one that rests reaches each of them once', async () => {
+  const s = await table();
+  await discuss(s);
+  await agree(s, 'ux');
+  await s.busy('risk');
+  s.status('done', 'ux');
+  await s.srv.pause(s.id(), {});
+  s.sent.length = 0;
+  await s.post('map', ['risk', 'ux'], 'for both');
+  const before = [times(s, 'risk', 'for both'), times(s, 'ux', 'for both')];
+  await s.srv.pause(s.id(), { resume: true });
+  await s.rests('risk');
+  assert.deepEqual([before, times(s, 'risk', 'for both'), times(s, 'ux', 'for both')], [[0, 0], 1, 1]);
+});
+
 test('after the approval a post goes at once into a working chat, and what still waits is handed over', async () => {
   const s = await table();
   await s.busy('risk');
@@ -535,6 +611,21 @@ test('after the approval a post goes at once into a working chat, and what still
   await s.rests('risk');
   assert.equal(s.got('risk').length, 2);
   assert.match(s.got('risk')[1], /from the Council/);
+});
+
+test('a post that still waits when the person approves is handed over when the turn ends', async () => {
+  const s = await table();
+  await discuss(s);
+  await agree(s, 'map', 'risk', 'ux');
+  fs.writeFileSync(s.planFile, PLAN_WITH_RECIPE);
+  const proposed = await s.call('swarm_propose');
+  assert.equal(proposed.ok, true, JSON.stringify(proposed.failures));
+  await s.busy('risk');
+  await s.post('map', 'risk', 'still waiting');
+  assert.equal(times(s, 'risk', 'still waiting'), 0);
+  await s.srv.approve(s.id());
+  await s.rests('risk');
+  assert.equal(times(s, 'risk', 'still waiting'), 1);
 });
 
 test('a small job and older rules keep nothing waiting', async () => {
@@ -706,6 +797,20 @@ test('challengers: swarm_read leaves held posts out for members, not for their a
   assert.equal((await reads(s, 'coordinator')).withheld, undefined);
 });
 
+test('challengers: swarm_read without a reader shows one that still looks no held finding', async () => {
+  const s = await challenged('doubt', 'poke');
+  const { seq } = await finds(s, 'doubt', 'map', [{ what: 'a hole' }]);
+  const read = await s.of('poke').callTool('swarm_read', { swarm_id: s.id(), status: false });
+  assert.ok(!read.posts.some((p) => p.seq === seq));
+});
+
+test('challengers: one that joins after the release does not read the others\' findings before it has answered', async () => {
+  const s = await challenged('doubt');
+  const { seq } = await finds(s, 'doubt', 'map', [{ what: 'a hole' }]);
+  await s.add('late', { role: 'challenger' });
+  assert.ok(!(await reads(s, 'late')).posts.some((p) => p.seq === seq));
+});
+
 for (const [how, lose] of [
   ['killed', (s) => s.call('swarm_kill', { name: 'poke' })],
   ['gone', (s) => { s.live.get(s.terminal('poke')).state = 'exited'; }],
@@ -764,6 +869,22 @@ test('challengers: the excuse is only for one that still looks, in an open chat'
   await small.start(['map'], { recipe: 'bug' });
   await small.add('doubt', { role: 'challenger' });
   await assert.rejects(small.call('swarm_council', { without: ['doubt'], reason: 'x' }), /not an active member/);
+});
+
+test('challengers: a silent one can still be excused once the plan has a version', async () => {
+  const s = await challenged('doubt', 'poke');
+  const found = s.posts().find((p) => p.from === 'risk').seq;
+  const mine = s.posts().find((p) => p.from === 'map').seq;
+  await s.post('map', 'risk', `#${found} "the risk finding holds" only for new quests, because old ones have no stage field at all.`);
+  await s.post('risk', 'map', `#${mine} "the map finding holds" only for new quests, because old ones have no stage field at all.`);
+  await agree(s, 'map', 'risk');
+  const { seq } = await finds(s, 'doubt', 'map', [{ what: 'a hole' }]);
+  fs.writeFileSync(s.planFile, PLAN_WITH_RECIPE);
+  const proposed = await s.call('swarm_propose');
+  assert.equal(proposed.ok, true, JSON.stringify(proposed.failures));
+  const r = await s.call('swarm_council', { without: ['poke'], reason: 'silent' });
+  assert.equal(r.held, undefined, JSON.stringify(r));
+  assert.ok(s.run().released.includes(seq));
 });
 
 test('challengers: the approval releases what is left, saved for all to read, and wakes nobody', async () => {
@@ -1094,6 +1215,64 @@ test('resume in an open chat: what waits for a turn to end still waits, and arri
   assert.equal(s.got('risk').filter((t) => /one\?|two\?/.test(t)).length, 1);
 });
 
+/** A quest under older rules, or none, whose three agents rest while the person's pause holds. */
+const pausedQuest = async (rules) => {
+  const s = setup();
+  await s.start(['map', 'risk', 'ux']);
+  s.edit((p) => { p.rules = rules; });
+  for (const name of ['map', 'risk', 'ux']) await s.post(name, 'coordinator', `${name} is done`, 'done');
+  s.status('done', 'map', 'risk', 'ux');
+  await s.srv.pause(s.id(), {});
+  s.sent.length = 0;
+  return s;
+};
+for (const rules of [1, undefined]) {
+  test(`rules ${rules ?? 'none'}: what a pause held is sent at Resume, to whom it named`, async () => {
+    const s = await pausedQuest(rules);
+    await s.post('map', 'risk', 'held for risk');
+    assert.equal(times(s, 'risk', 'held for risk'), 0);
+    await s.srv.pause(s.id(), { resume: true });
+    assert.deepEqual([times(s, 'risk', 'held for risk'), times(s, 'ux', 'held for risk')], [1, 0]);
+  });
+  test(`rules ${rules ?? 'none'}: two posts held for one agent both arrive`, async () => {
+    const s = await pausedQuest(rules);
+    await s.post('map', 'risk', 'the first');
+    await s.post('ux', 'risk', 'the second');
+    await s.srv.pause(s.id(), { resume: true });
+    assert.deepEqual([times(s, 'risk', 'the first'), times(s, 'risk', 'the second')], [1, 1]);
+  });
+  test(`rules ${rules ?? 'none'}: a post held for two agents reaches both`, async () => {
+    const s = await pausedQuest(rules);
+    await s.post('map', ['risk', 'ux'], 'held for both');
+    await s.srv.pause(s.id(), { resume: true });
+    assert.deepEqual([times(s, 'risk', 'held for both'), times(s, 'ux', 'held for both')], [1, 1]);
+  });
+}
+
+test('rules 1: what was sent at one Resume is not sent again at the next', async () => {
+  const s = await pausedQuest(1);
+  await s.post('map', 'risk', 'the first');
+  await s.post('map', 'ux', 'the second');
+  await s.srv.pause(s.id(), { resume: true });
+  assert.deepEqual(s.run().held, []);
+  await s.srv.pause(s.id(), {});
+  await s.srv.pause(s.id(), { resume: true });
+  assert.deepEqual([times(s, 'risk', 'the first'), times(s, 'ux', 'the second')], [1, 1]);
+});
+
+test('resume in an open chat: a post held for two agents reaches both', async () => {
+  const s = await table();
+  await discuss(s);
+  await agree(s, 'map', 'risk', 'ux');
+  s.status('done', 'map', 'risk', 'ux');
+  await s.srv.pause(s.id(), {});
+  s.sent.length = 0;
+  await s.post('map', ['risk', 'ux'], 'held for both');
+  assert.deepEqual([times(s, 'risk', 'held for both'), times(s, 'ux', 'held for both')], [0, 0], 'held by the pause');
+  await s.srv.pause(s.id(), { resume: true });
+  assert.deepEqual([times(s, 'risk', 'held for both'), times(s, 'ux', 'held for both')], [1, 1]);
+});
+
 test('waiting: two authors at once and a slow send, and no tool process: the second post does not stay behind', async () => {
   const s = await table();
   let second;
@@ -1223,6 +1402,13 @@ const BEFORE_IT_IS_SENT = {
     await q.dies(/N1\./);
     assert.equal((await q.nextRound()).again, true);
     q.clock.at += 100_000; // what the dead process had claimed is free again
+  },
+  'Resume dies, and two next briefs come before it is pressed again': async (q) => {
+    await q.dies(/resumed/);
+    assert.equal((await q.nextRound()).again, true);
+    q.s.status(q.builder, 'done');
+    assert.equal((await q.nextRound()).again, true);
+    await q.resume();
   },
 };
 for (const [way, happens] of Object.entries(BEFORE_IT_IS_SENT)) {
