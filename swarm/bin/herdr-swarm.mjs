@@ -4231,8 +4231,8 @@ export function createServer({
     const { members } = readMembers(appHome, id);
     for (const post of readPosts(appHome, id, { seqs: free.map((h) => h.seq) })) {
       const atOnce = !waitable(plan, members, post);
-      for (const { to } of free.filter((h) => h.seq === post.seq)) {
-        if (!run.waiting.some((w) => w.seq === post.seq && w.to === to)) run.waiting.push({ seq: post.seq, to, ...(atOnce ? { atOnce } : {}) });
+      for (const h of free.filter((h) => h.seq === post.seq)) {
+        if (!run.waiting.some((w) => w.seq === h.seq && w.to === h.to)) run.waiting.push({ ...h, ...(atOnce ? { atOnce } : {}) });
       }
       if (plan.sideQuests && members[post.from]) run.told[`heard/${post.from}`] = { seq: post.seq }; // for tellOfQuiet
     }
@@ -5114,7 +5114,14 @@ export function createServer({
     await exec('hc', ['send', member.terminal, swarmEnvelope({ id, seq: entry.seq, from: seat.lead }, `${text}\nWork where you did before (${member.cwd}). End with kind="done" as in your first brief.`)], { timeout: 10000 });
     withSwarmLock(appHome, id, () => {
       const is = readMembers(appHome, id)?.members?.[name];
-      if (whoIs(is) && sameAgent(member, is)) patchRecord(id, name, { briefSeq: entry.seq, status: 'working', startedBy: seat.lead });
+      if (!whoIs(is) || !sameAgent(member, is)) return;
+      // The same agent in the same chat still gets what waits or is held for it: `asOf` keeps that from counting as older
+      // than its brief. Not what is older already, which was meant for another agent of this name. Saved before the new
+      // brief is, so a process that dies between the two loses nothing.
+      if (newChat(plan)) updateRun(appHome, id, (run) => {
+        for (const w of [...run.waiting, ...run.held]) if (w.to === name && !((w.asOf ?? w.seq) < is.briefSeq)) w.asOf = entry.seq;
+      });
+      patchRecord(id, name, { briefSeq: entry.seq, status: 'working', startedBy: seat.lead });
     });
     givePlaceBack(place);
     touchWatchdog(id);
