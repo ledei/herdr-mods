@@ -312,32 +312,45 @@ function recordedDone(selected, id, builds) {
 
 /**
  * The newest test result about a plan step, from whichever tester: `pass` true, false or null (none yet), and `noAt`, the
- * number of the post that failed it; for the step list also `unclear`, it failed only because the test could not be done,
- * and `passAt`, the number of the pass. A result
+ * number of the post that failed it; for the step list also `unclear`, the test could not be done and
+ * no fault was found since the step was last handed in, and `passAt`, the number of the pass. A result
  * that names no step counts when it is from one of the step's own testers; one of theirs for the whole quest only takes a
  * pass back (lib/verdicts.mjs covers a step with it only after that step's own pass). As there, a commit that was passed
  * is not put in doubt by an INCONCLUSIVE, and from somebody whose results are saved only a saved pass counts.
  */
 function stepResult(posts, members, id, builders, testers) {
-  let pass = null, wholeNo = false, noAt, unclear = false, passAt;
+  let pass = null, wholeNo = false, noAt, passAt;
+  let stepSaid, wholeSaid, stepFault = false, wholeFault = false; // only for `unclear`
   const saves = new Set(), passed = new Set();
   for (const p of posts) {
     const from = p?.from;
     const said = p && resultOf(p);
+    if (p?.kind === "done" && builders.includes(from) && !isReader(members[from]) && handsIn(p.text, id)) stepFault = wholeFault = false;
     if (!said || builders.includes(from) || !isTester(members[from])) continue;
     const yes = said.result === "VERIFIED", saved = Boolean(p.verdict?.result), own = testers.includes(from);
     if (saved) saves.add(from);
     if (yes && saves.has(from) && !saved) continue;
     if (said.result === "INCONCLUSIVE" && passed.has(p.verdict?.commit)) continue;
-    if (said.step === "whole") { if (own) { wholeNo = !yes; if (!yes) { noAt = p.seq; unclear = said.result === "INCONCLUSIVE"; } } continue; }
+    if (said.step === "whole") {
+      if (own) { wholeNo = !yes; wholeSaid = said.result; if (!yes) noAt = p.seq; if (said.result !== "INCONCLUSIVE") wholeFault = !yes; }
+      continue;
+    }
     if (said.step === null ? !own : String(said.step) !== String(id)) continue;
     pass = yes;
     wholeNo = false;
-    if (yes) passAt = p.seq; else { noAt = p.seq; unclear = said.result === "INCONCLUSIVE"; }
+    stepSaid = said.result;
+    if (yes) { passAt = p.seq; wholeFault = false; } else noAt = p.seq;
+    if (said.result !== "INCONCLUSIVE") stepFault = !yes;
     if (yes && p.verdict?.commit) passed.add(p.verdict.commit);
   }
   const now = wholeNo ? false : pass;
-  return { pass: now, noAt: now === false ? noAt : undefined, unclear: now === false && unclear, passAt };
+  return { pass: now, noAt: now === false ? noAt : undefined, unclear: now === false && (wholeNo ? wholeSaid : stepSaid) === "INCONCLUSIVE" && !stepFault && !wholeFault, passAt };
+}
+
+/** Whether a builder's done post can be about step `id`: it names that step, or none. */
+function handsIn(text, id) {
+  const named = [...String(text ?? "").matchAll(/\bsteps? +([\w.-]*\w)/gi)].map((m) => m[1].toLowerCase());
+  return !named.length || named.includes(String(id).toLowerCase());
 }
 
 /** A worker whose latest post is kind "done" and who is idle again has finished: the Hearth, not the desk. */
@@ -786,17 +799,6 @@ function staysDone(selected, step, { pass, passAt }, names, people) {
   return names.every((n) => ["rests", "left"].includes(people[n]?.state) || !(selected.members[n].briefSeq > at));
 }
 
-/** The side quests whose newest answer about new fix rounds was no. Such a question may be older than the posts here; the answer names it. */
-function saidNo(posts, quests) {
-  const asked = new Map(posts.filter((p) => p?.decision?.reopens).map((p) => [p.seq, p.decision.reopens.quest])), said = new Map();
-  for (const p of posts) {
-    if (p?.decision?.kind !== "answered" || typeof p.decision.approved !== "boolean") continue;
-    const id = asked.get(p.decision.answers) ?? quests.find((q) => String(p.decision.what ?? "").startsWith(`"${q.name}" `))?.id;
-    if (id) said.set(id, p.decision.approved);
-  }
-  return [...said].filter(([, yes]) => !yes).map(([id]) => id);
-}
-
 /** The step list (step-list.js), the same for the panel and the pill. It is kept with the progress it was made from. */
 function stepList(selected, workerNodes) {
   const progress = deriveProgress(selected, workerNodes);
@@ -827,7 +829,7 @@ function stepList(selected, workerNodes) {
   const inPart = new Set(sound ? selected.record.tasks.flatMap((t) => Object.values(t.lanes).map((l) => l.agent)) : []), others = (facts.others ?? []).filter((x) => !inPart.has(x.name));
   const list = stepRows({
     is: !plan.sideQuests || sound ? "ok" : selected.recordRead ? "bad" : "unread",
-    record: plan.sideQuests ? selected.record : null, steps, titles: selected.titles, people, stops, refused: sound ? saidNo(posts, selected.record.quests) : [],
+    record: plan.sideQuests ? selected.record : null, steps, titles: selected.titles, people, stops,
     paused: selected.hallView?.paused ?? null,
     pausedQuests: Object.fromEntries((selected.hallView?.sideQuests ?? []).filter((q) => q?.paused).map((q) => [q.id, q.paused])),
     asks: openAsks([...(Array.isArray(selected.openQuestions) ? selected.openQuestions : []), ...posts])

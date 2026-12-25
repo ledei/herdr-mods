@@ -3,7 +3,7 @@
 import { View, div, svg } from "gpui-kit";
 import { Button, Scrollbar, h_flex, v_flex } from "gpui-base";
 import { agents, appHome, closeOverlay, exec, focused, layout, notify, openOverlay, run, setShared, settings, shared, terminals, theme } from "herdr";
-import { bestOf, drawSteps, goButton, quietButton, stepsBar } from "./step-list.js";
+import { bestOf, drawSteps, firstOf, goButton, quietButton, stepsBar } from "./step-list.js";
 
 const COMPLETED_MS = 4000;
 const ASK_MS = 6000; // how long "Close all agents?" waits for an answer
@@ -40,7 +40,7 @@ const FRAME_GAP = 5, FRAME_PAD_V = 6, BUTTON_R = 99;
 const ROW_H = 26, BUTTON_H = ROW_H + 2 * (FRAME_PAD_V - FRAME_GAP), EDGE_PAD = FRAME_GAP - 1;
 const NOT_YET_W = 122; // "Not yet" lies where "Complete quest" was, and is at least as wide
 const KIT = { div, h_flex, v_flex, svg, Button, Scrollbar };
-const ONE_BAR_W = 72, NO_BAR_W = 360, SIDE = 8; // the step list's bar with many steps, the width under which the pill has none, and its room at the sides
+const ONE_BAR_W = 72, NO_BAR_W = 360, NARROW = 400, SIDE = 8; // the step list's bar with many steps, the width under which the pill has none, the one under which Resume has a short button, and the room at the sides
 const firstLine = (x) => String(x ?? "").split("\n")[0];
 
 // The step bar. The row is MAX_W at most and only the title gives way, so the bar gets what the rest leaves: the steps
@@ -279,7 +279,15 @@ export default class QuestPill extends View {
         rows: g.rows.map((r) => ({ ...r, why: r.why.replace(/^Paused(\. )?/, ""), ...(r.mark === "pause" ? { mark: "rest", who: r.who.replace(" when you resume", "") } : {}), lanes: r.lanes && r.lanes.map((l) => (l.is === "pause" ? { ...l, is: "rest" } : l)) })) }));
     const still = left ? { text: left === "quota" ? "At your quota limit" : "You paused it", action: { kind: "resume", by: left } } : null;
     const names = groups.filter((g) => quests.includes(g.id)).map((g) => g.name).join(", ");
-    const over = bar.kind === "pause" ? (whole ? all : quests.includes(bar.action.quest)) : bar.kind === "work" && quests.length > 0;
+    // Side quests that are still paused stay in the bar, without the ones you resumed.
+    const were = list.groups.filter((g) => g.paused), rest = were.filter((g) => !quests.includes(g.id)), some = quests.length > 0 && !all;
+    if (some && rest.length && bar.kind === "pause" && !whole) {
+      const action = (g) => ({ kind: "resume", by: "you", quest: g.id, name: g.name });
+      return { ...list, groups: groups.map((g) => (rest.includes(list.groups.find((x) => x.id === g.id)) ? { ...g, action: g.id === rest[0].id ? null : action(g) } : g)),
+        bar: { kind: "pause", word: "Paused", text: `You paused ${firstOf(rest)}`, action: { ...action(rest[0]), ...(rest.length > 1 ? { many: true } : {}) } } };
+    }
+    if (some && rest.length && bar.kind === "work") return { ...list, groups, bar: { ...bar, text: bar.text.replace(`${firstOf(were)} paused`, () => `${firstOf(rest)} paused`) } };
+    const over = bar.kind === "pause" ? (whole ? all : some) : bar.kind === "work" && some;
     return { ...list, groups, pause: list.pause && !all ? still ?? list.pause : null,
       bar: over ? { kind: "work", word: "Resumed", text: names } : bar.kind === "pause" && whole && still ? { kind: "pause", word: "Paused", ...still } : bar };
   }
@@ -299,10 +307,11 @@ export default class QuestPill extends View {
   stepList(t, q, err) {
     const list = this.listNow(q), id = q.swarmId, bg = t.popover, { bar } = list, act = this.action(q, bar.action), open = Boolean(this.openBy[id]);
     const loud = bar.kind === "ask" || bar.kind === "pause", quiet = bestOf(bg, 4.5, [t.muted, t.foreground]);
-    const text = `${bar.text}${bar.more ? `, and ${bar.more} more` : ""}`, count = list.total && !loud ? `${list.done} of ${list.total} done` : "";
-    const dot = bestOf(bg, 3, [loud ? t.blocked : bar.kind === "work" || bar.kind === "done" ? t.accent : t.dim, t.muted, t.foreground]);
     const zoom = (() => { try { return settings()?.zoom || 1; } catch { return 1; } })();
     const [width, height] = (() => { try { const v = globalThis.window.viewport_size(); return [Math.max(200, Math.min(MAX_W, Math.floor(chatWidth(layout(), v.width / zoom)) - 2 * SIDE)), v.height / zoom]; } catch { return [MAX_W, 800]; } })();
+    const short = width < NARROW && bar.kind === "pause" && Boolean(bar.action?.quest); // no room for a long button beside the words
+    const text = `${short ? bar.text.replace("You paused ", "") : bar.text}${bar.more ? `, and ${bar.more} more` : ""}`, count = list.total && !loud ? `${list.done} of ${list.total} done` : "";
+    const dot = bestOf(bg, 3, [loud ? t.blocked : bar.kind === "work" || bar.kind === "done" ? t.accent : t.dim, t.muted, t.foreground]);
     const toggle = (cx) => { this.openBy[id] = !open; cx.notify(); };
     const chevron = Button.new("qp-toggle").tab_index(0).accessibility_label([bar.word, text, count, open ? "open" : "closed"].filter(Boolean).join(", "))
       .flex().items_center().justify_center().w(22).h(22).rounded(6).border_1().border_color("#00000000").focus((s) => s.border_color(t.accent))
@@ -315,7 +324,7 @@ export default class QuestPill extends View {
         .children(count && width >= NO_BAR_W ? [div().flex_none().child(stepsBar(KIT, t, list, ONE_BAR_W))] : [])
         .children(count ? [div().id("qp-count").flex_none().text_size(11.5).text_color(quiet).child(count)] : [])
         .child(quietButton(KIT, "qp-toggle", chevron, toggle).flex_none()))
-      .children(act ? [goButton(KIT, t, "qp-act", act.label, act.says, act.off, act.press)] : []);
+      .children(act ? [goButton(KIT, t, "qp-act", short && !act.off ? "Resume" : act.label, act.says, act.off, act.press)] : []);
     // Closed it is as wide as its words, so it covers no more of what is under it than it has to.
     return v_flex().id("qp-list").when(open, (e) => e.w(width)).when(!open, (e) => e.max_w(width))
       .child(head)

@@ -1772,8 +1772,8 @@ test("under PLAN: a pause beside something red, and why a side quest stopped", (
   const record = RECORD();
   record.quests[0].stopped = { why: "there is no phone" };
   record.tasks[0].rounds = 3;
-  const list = stepList(view, show(STEPS({ record, hallView: { sideQuests: [], paused: { by: "you", finishing: [] } } })));
-  assert.match(textOf(list.__node), /The house: needs your word.*Paused.*there is no phone/);
+  const list = stepList(view, show(STEPS({ record, posts: [{ seq: 6, ts: 6, from: "coordinator", to: [], kind: "decision", text: "x", decision: { kind: "ask", what: "New fix rounds?", reopens: { quest: "s1" } } }], hallView: { sideQuests: [], paused: { by: "you", finishing: [] } } })));
+  assert.match(textOf(list.__node), /A question for you: New fix rounds\?.*Paused.*there is no phone/);
   await press(list, "steps-pause");
   assert.deepEqual(globalThis.__ran.at(-1), ["resume", "q1", "--seen", "you"]);
 }));

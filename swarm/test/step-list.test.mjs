@@ -164,13 +164,11 @@ test("what waits for you comes first: an agent, a question that holds work, a pa
   assert.equal(listOf({ tasks, openQuestions: [holds], posts: [] }).bar.kind, "ask", "asked long ago");
 });
 
-test("a side quest that used its two fix rounds needs your word, and says so in its row, its heading and the bar", () => {
+test("a side quest that used its two fix rounds, and a question to open it again: it needs your word, and says so in its row, its heading and the bar", () => {
   const over = { quests: [side("s1", "The attic", { stopped: { why: "still fails" } }), side("s2", "The cellar")], tasks: [task(1, "s1", TODO, { rounds: 3, lanes: lanes("done todo todo todo") }), task(2, "s1", TODO), task(3, "s2", "done running:bo todo todo"), task(4, "s2", TODO)] };
-  let list = listOf(over);
+  const list = listOf({ ...over, posts: [decision(6, { kind: "ask", what: "New rounds?", reopens: { quest: "s1" } })] });
   assert.deepEqual([list.groups[0].right, list.groups[0].open, row(list, 1).mark, row(list, 1).who], ["Needs your word", true, "ask", "Both fix rounds are used. It needs your word."]);
-  assert.deepEqual([list.bar.kind, list.bar.word, list.bar.text, list.bar.action ?? null], ["ask", "The attic", "needs your word", null], "nobody asked yet, so there is nothing to answer");
-  list = listOf({ ...over, posts: [decision(6, { kind: "ask", what: "New rounds?", reopens: { quest: "s1" } })] });
-  assert.deepEqual([list.bar.word, list.bar.more], ["A question for you", 0], "one thing, not two");
+  assert.deepEqual([list.bar.kind, list.bar.word, list.bar.more, list.bar.action], ["ask", "A question for you", 0, { kind: "question", seq: 6 }], "one thing, not two");
 });
 
 test("a pause says who is still finishing, and by whom it is", () => {
@@ -320,10 +318,11 @@ test("the newest stop that holds gives the reason, also one of the whole quest",
 
 test("a pause of the whole quest shows in the open list, with Resume, when the bar says something red", () => {
   const paused = { paused: { by: "you", finishing: [] } };
-  let list = listOf({ ...TWO(), hallView: paused });
+  const posts = [reopens(6)];
+  let list = listOf({ ...TWO(), posts, hallView: paused });
   assert.deepEqual([list.bar.kind, list.pause], ["ask", { text: "You paused it at step 4", action: { kind: "resume", by: "you" } }]);
   assert.equal(listOf({ ...TWO(), posts: [reopens(6), answers(8, 6, false)], hallView: paused }).pause, undefined, "the bar itself says it");
-  list = listOf({ ...TWO(), hallView: paused, members: { bo: who({ status: "killed" }) } });
+  list = listOf({ ...TWO(), posts, hallView: paused, members: { bo: who({ status: "killed" }) } });
   assert.equal(list.pause.action, undefined, "an ended quest has nothing to resume");
 });
 

@@ -37,17 +37,19 @@ function agentOn(name, does, person, paused) {
   return person.state === "works" ? { mark: "now", who: does } : { mark: "rest", who: `@${name} has it, and rests right now` };
 }
 
+/** "The house and 2 more" */
+export const firstOf = (quests) => `${quests[0].name}${quests.length > 1 ? ` and ${quests.length - 1} more` : ""}`;
+
 /**
  * The list as plain data. Every source is one thing's only source: `record` (side-quests.json) has the steps, parts, who and
  * since when; `steps` (view-state's progress, by step) a stop, a check and, without side quests, everything; `people` what
- * each agent does now; `paused` and `pausedQuests` the pauses; `asks` the open questions; `refused` the side quests that the
- * person does not open again.
+ * each agent does now; `paused` and `pausedQuests` the pauses; `asks` the open questions.
  * @returns { is: "ok"|"unread"|"bad", done, total (null: no count), head, calm, waiting, bar, pause?, groups, extra }
  *   `pause`: { text, action } of the whole quest when the bar has something more urgent
  *   group { id, name, single, right, why (it stopped), paused, action (its Resume), done, open, rows }, row { no, name, mark, who, why, at, lanes }
  *   mark: done, now, ask, rest, pause, stop, off (it can't go on), wait (between two agents), todo
  */
-export function stepRows({ is = "ok", record = null, steps = [], titles, people = {}, stops = {}, paused = null, pausedQuests = {}, asks = [], refused = [], extra = null, numbered = true, live = true }) {
+export function stepRows({ is = "ok", record = null, steps = [], titles, people = {}, stops = {}, paused = null, pausedQuests = {}, asks = [], extra = null, numbered = true, live = true }) {
   const known = new Map(steps.map((s) => [s.id, s]));
   // The record and the engine cut a name at its first colon. A name from the plan file that starts otherwise is not this step's.
   const nameOf = (id, short) => { const full = titles?.[id]; return full && full.split(":")[0].trim() === short ? full : short; };
@@ -63,8 +65,8 @@ export function stepRows({ is = "ok", record = null, steps = [], titles, people 
   const partsDone = (t) => Object.values(t.lanes).every((l) => l.state === "done");
   const isDone = (t) => partsDone(t) && !stopOf(t) && !failed(t.id);
   const usedRounds = (t) => t.rounds > FIX_ROUNDS;
-  // Your word is needed while a question to open it again waits, or its fix rounds are used and you have not said no.
-  const needsWord = (q) => Boolean(q.stopped) && !q.locked && (asks.some((a) => a.quest === q.id) || (!refused.includes(q.id) && tasks.some((t) => t.quest === q.id && usedRounds(t))));
+  // Your word is needed while a question to open it again waits: such a question always reaches the panel, an old answer does not.
+  const needsWord = (q) => Boolean(q.stopped) && !q.locked && asks.some((a) => a.quest === q.id);
   const undone = new Set(tasks.filter((t) => !isDone(t)).map((t) => t.id));
 
   const ofTask = (t, quest) => {
@@ -145,7 +147,6 @@ export function stepRows({ is = "ok", record = null, steps = [], titles, people 
   const waits = [
     ...Object.entries(people).filter(([, x]) => x.state === "asks").map(([name, x]) => ({ word: `${name} asks you`, text: line(x.asks) || "It waits for your answer", action: x.terminal ? { kind: "chat", name, terminal: x.terminal, chatId: x.chatId ?? null, provider: x.provider ?? null } : null })),
     ...holds.map((a) => ({ word: "A question for you", text: line(a.what), action: { kind: "question", seq: a.seq } })),
-    ...ended.filter((q) => needsWord(q) && !holds.some((a) => a.quest === q.id)).map((q) => ({ word: q.name, text: "needs your word", action: null })),
   ];
   const can = (action) => (live && action ? { action } : {});
   const waiting = asks.length - holds.length;
@@ -155,9 +156,9 @@ export function stepRows({ is = "ok", record = null, steps = [], titles, people 
   const goesOn = extra?.running > 0 || groups.some((g) => !pausedNow.some((q) => q.id === g.id) && g.rows.some((r) => r.mark === "now"));
   const quest = goesOn ? null : pausedNow[0], held = nos("pause"), others = pausedNow.length - 1, resumes = (q) => ({ kind: "resume", by: "you", quest: q.id, name: q.name });
   const finishing = [...new Set((paused ? [paused] : quest ? pausedNow.map((q) => pausedQuests[q.id]) : []).flatMap((p) => p.finishing ?? []))];
-  const paused_ = goesOn && pausedNow.length ? `${pausedNow[0].name}${others ? ` and ${others} more` : ""} paused` : "";
+  const paused_ = goesOn && pausedNow.length ? `${firstOf(pausedNow)} paused` : "";
   const pauseWords = finishing.length ? `Still finishing: ${inWords(finishing.map((n) => `@${n}`))}`
-    : paused?.by === "quota" ? "At your quota limit" : quest ? `You paused ${quest.name}${others ? ` and ${others} more` : ""}` : `You paused it${numbered && held.length ? ` at ${stepsIn(held)}` : ""}`;
+    : paused?.by === "quota" ? "At your quota limit" : quest ? `You paused ${firstOf(pausedNow)}` : `You paused it${numbered && held.length ? ` at ${stepsIn(held)}` : ""}`;
   const bar = waits.length ? { kind: "ask", word: waits[0].word, text: waits[0].text, more: waits.length - 1, ...can(waits[0].action) }
     : paused || quest ? { kind: "pause", word: "Paused", text: pauseWords, ...can(paused ? { kind: "resume", by: paused.by } : { ...resumes(quest), ...(others ? { many: true } : {}) }) }
       : is === "bad" ? { kind: "none", word: "Can't read the steps", text: "" }
@@ -274,6 +275,10 @@ export function drawSteps(kit, o) {
 
   const go = (id, action) => { const a = action && o.actionOf(action); return a ? [goButton(kit, t, id, a.label, a.says, a.off, a.press)] : []; };
 
+  /** Words with a button beside them, or below them when the words would get less than `least`. */
+  const wide = (id, least, gap, words, button) => h_flex().id(id).w_full().flex_wrap().items_center().justify_end().gap(gap).child(div().flex_1().min_w(least).child(words)).children(button);
+  const said = (id, text, button) => wide(id, 130, 8, h_flex().w_full().gap(8).items_center().child(red()).child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).child(text)), button).mt(7);
+
   const row = (r, key) => {
     const card = Boolean(r.lanes) || ["now", "ask", "rest", "pause", "off"].includes(r.mark);
     const on = !card ? bg : r.mark === "now" ? tint(bg, t.accent, 0.09) : r.mark === "ask" ? tint(bg, t.blocked, 0.1) : tint(bg, t.foreground, 0.045);
@@ -294,7 +299,7 @@ export function drawSteps(kit, o) {
     const nos = ready.map((r) => Number(r.no)), run = nos.every((n, j) => !j || n === nos[j - 1] + 1);
     const words = run ? `Steps ${nos[0]} to ${nos.at(-1)} are done` : `${ready.length} steps are done`;
     const color = g.done ? quiet : t.foreground, resume = go(`steps-resume-${g.id}`, g.action);
-    const beside = (el) => (resume.length ? h_flex().w_full().items_center().pr(8).gap(4).child(div().flex_1().min_w(0).child(el)).children(resume) : el);
+    const beside = (el) => (resume.length ? wide(`steps-head-${g.id}`, 230, 4, el, resume).pr(8) : el);
     return v_flex().id(`steps-group-${i}`).w_full().when(i > 0, (e) => e.border_t(1).border_color(t.border))
       .children(named ? [beside(fold(key, isOpen, `${g.name}, ${g.right}`, (b) => b.min_h(34).pl(9).pr(12).py(6).gap(7)
         .child(chevron(isOpen))
@@ -315,11 +320,8 @@ export function drawSteps(kit, o) {
       // Over the chat the closed line already has the count, but not while it says what waits for you.
       .when(Boolean(count) && (!chat || loud), (e) => e.child(div().flex_none().text_size(11.5).text_color(quiet).child(count))))
     .children(!chat && list.total ? [div().w_full().mt(8).child(stepsBar(kit, t, list, null))] : [])
-    .children(!chat && loud ? [h_flex().id("steps-ask").w_full().mt(7).gap(8).items_center()
-      .child(red()).child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).child(`${list.bar.kind === "ask" ? `${list.bar.word}: ` : ""}${list.bar.text}${list.bar.more ? `, and ${list.bar.more} more` : ""}`))
-      .children(go("steps-act", list.bar.action))] : [])
-    .children(list.pause ? [h_flex().id("steps-paused").w_full().mt(7).gap(8).items_center()
-      .child(red()).child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).child(`Paused. ${list.pause.text}`)).children(go("steps-pause", list.pause.action))] : [])
+    .children(!chat && loud ? [said("steps-ask", `${list.bar.kind === "ask" ? `${list.bar.word}: ` : ""}${list.bar.text}${list.bar.more ? `, and ${list.bar.more} more` : ""}`, go("steps-act", list.bar.action))] : [])
+    .children(list.pause ? [said("steps-paused", `Paused. ${list.pause.text}`, go("steps-pause", list.pause.action))] : [])
     .children(o.error ? [div().id("steps-error").role("alert").accessibility_label(o.error).w_full().mt(4).text_size(11.5).text_color(t.foreground).child(o.error)] : [])
     .children(list.calm ? [div().w_full().mt(!chat && list.total ? 8 : 2).text_size(12).text_color(quiet).child(list.calm)] : []);
   const body = v_flex().w_full().pt(4).pb(6).children(list.groups.map(group))
