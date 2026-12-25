@@ -11,6 +11,10 @@ export const beforeApproval = (plan) => ['summons', 'archive', 'council'].includ
 
 /** Posts one agent may send to teammates in one Council round (or before one opens); the sign-off is always allowed. */
 export const COUNCIL_POSTS = 4;
+/** The open chat, for quests made since rules 2: the limit, the alarm and the brief. */
+export const newChat = (plan) => plan?.rules >= 2;
+/** While its Council is open: posts reach everyone and wait for a turn to end, and challengers' findings are held. */
+export const openChat = (plan) => newChat(plan) && beforeApproval(plan) && plan.council?.round?.members?.length > 1;
 /** Looks for what is wrong in a finished plan: it found nothing for the Council, so it has no seat there. */
 export const isChallenger = (role) => /^challenger\b/i.test(String(role ?? '').trim());
 const QUOTE_WORDS = 3;
