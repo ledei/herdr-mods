@@ -44,6 +44,20 @@ test("a reader never finishes a step the plan gives to somebody else, also one t
 });
 
 const { stepOwners } = await import("../mod/view-state.js");
+test("an older quest: a step its builder handed in is over, also when the reviewer only wrote a review", () => {
+  const members = { b1: who("worker"), v1: who("verifier") }, looked = post(3, "v1", "review", "Read it, fine.");
+  const seen = read({ members, posts: [post(2, "b1"), looked] });
+  assert.deepEqual([seen.steps, seen.planDone, seen.complete], [["done"], true, true]);
+  assert.equal(read({ members, posts: [looked] }).planDone, false, "the review alone does not end it");
+});
+
+test("an older quest: a handed-in step whose checker died holds nobody, also with a reader beside the builder", () => {
+  const members = { b1: who("worker"), scout: who("researcher"), t1: who("tester", { live: { state: "finished", status: "working", reason: "exited" } }) };
+  const seen = read({ members, posts: [post(2, "b1"), post(3, "scout")] });
+  assert.deepEqual([seen.steps, seen.planDone, seen.complete], [["blocked"], true, true]);
+  assert.equal(read({ members, posts: [post(3, "scout")] }).planDone, false, "not handed in by the builder");
+});
+
 test("the owners are read from the plan file as the engine reads them", () => {
   const text = "## Steps\n### Step 1: One\n- owner: `@x-build`\n- owns: a\n```\n### Step 9: example\n- owner: nobody\n```\n### Step 2: Two\n- **Owner:** Y-Build\n### Notes\n- owner: z\n";
   assert.deepEqual(stepOwners(text), { 1: "x-build", 2: "y-build" });
@@ -125,10 +139,10 @@ async function panel(fn) {
     const { default: Studio } = await import("../mod/main.js?count");
     const view = new Studio(), jobs = [], cx = { notify() {}, spawn: (f) => jobs.push(f), timer: { every: () => ({ cancel() {} }), after: () => ({ cancel() {} }) } };
     view.init({}, cx);
-    const poll = async (selected) => {
-      globalThis.__answer = { code: 0, stdout: JSON.stringify({ ok: true, swarms: [{ swarmId: selected.swarmId }], availableProviders: [], selected }), stderr: "" };
+    const poll = async (selected, key = "c|/x") => {
+      globalThis.__answer = { code: 0, stdout: JSON.stringify({ ok: true, swarms: [{ swarmId: "q1" }, { swarmId: "q2" }], availableProviders: [], selected }), stderr: "" };
       jobs.length = 0;
-      view.spawnRefresh(cx, [], "c|/x");
+      view.spawnRefresh(cx, [], key);
       await jobs.shift()(cx);
       await settle();
     };
@@ -183,6 +197,27 @@ test("an older answer never replaces a newer one, and a read that fails stops no
   assert.equal(view.viewState().swarmId, "q2");
   assert.equal(view.viewState().progress.doneCount, 0);
 }));
+
+test("a late answer for one chat's quest leaves the pills of both chats as they were", async () => {
+  // The second chat has a quest of its own, or none.
+  for (const other of [QUEST({ swarmId: "q2", coordinatorTerminal: "d" }), null]) {
+    await panel(async ({ view, poll, asked }) => {
+      const pills = () => JSON.parse(JSON.stringify(globalThis.__shared["swarm.quest"] ?? {}));
+      await poll(QUEST());
+      const late = asked.record.at(-1);
+      await poll(other, "d|/y");
+      const before = pills();
+      assert.deepEqual([before["c|/x"]?.swarmId, before["d|/y"]?.swarmId], ["q1", other?.swarmId]);
+      late.resolve(recordOf(ALL));
+      await settle();
+      assert.deepEqual(pills(), before);
+      assert.equal(view.snapshot.selected?.swarmId, other?.swarmId, "the panel stays with the second chat");
+      // It was not lost: the first chat's next poll shows it.
+      await poll(QUEST());
+      assert.equal(pills()["c|/x"].doneCount, 1);
+    });
+  }
+});
 
 test("the panel reads the owners from the plan file; a quest without side quests has no record to read", () => panel(async ({ poll, asked, shown }) => {
   const old = QUEST({ plan: { title: "Q", planFile: "/p/plan.md" }, members: { scout: who("researcher"), b2: who("worker") }, posts: [post(2, "scout"), post(3, "b2")], planSteps: [step(1, "scout"), step(2, "b2")] });
