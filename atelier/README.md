@@ -57,7 +57,38 @@ Atelier with each prompt, one warns it when it edits a board outside the part yo
 `--only claude,codex,opencode` picks agents; without `--real` it refuses your real config folders. Restart running
 agents afterwards. The MCP server runs from this clone, so keep it where it is.
 
-Undo with `node atelier/bin/atelier-register.mjs uninstall --real`.
+**What `--real` changes if your tools already ran.** When they were connected by `./install.sh --connect-agents`, they
+start from the installed copy (`<home>/atelier`). `--real` starts them from this folder instead. The tools are then
+whatever is checked out here: on another branch, or with edits, your agents get those, and they may not match the running
+server and view. To start them from the installed copy again, keeping the skill and the hooks:
+
+```sh
+node handoff/bin/setup-agents.mjs install --app-home ~/.config/herdr-app --real
+```
+
+It does this for Claude Code, Codex and Antigravity, and sets the other herdr-mods tools too, as `--connect-agents` does.
+opencode keeps starting from this folder.
+
+Undo with `node atelier/bin/atelier-register.mjs uninstall --real`. It takes the Atelier tools, skill and hooks out. A
+tools entry from before `register` comes back only if the config file hasn't changed since (Claude Code changes its own
+all the time), so run the command above if you want to keep the tools. It deletes the whole
+skill folder, the kept copies of your changes included.
+
+The skill text reaches your agents only through `register`: run it again after a `git pull` that changes it. A skill you
+have changed is copied to `SKILL.md.bak-atelier-*` beside it before it is replaced.
+
+## Four things your agents can do
+
+The skill tells them when and how:
+
+- **Canvas check:** goes through every board and lists script errors, missing pictures, text that doesn't fit, small
+  buttons and low contrast.
+- **Real screen:** takes a picture of one screen of your React app, with the app's own parts.
+- **Panel width:** makes the side panel wider or narrower while you look, then gives your width back. Never against your
+  own drag of its edge.
+- **Move the view:** shows you the board it means. It waits for your hand, and you can go back or block it.
+
+For something new, an agent draws one main flow first and asks before it draws the other states and sizes.
 
 ## Remove
 

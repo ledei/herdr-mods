@@ -193,8 +193,10 @@ function installSkill(dir, state) {
   const target = path.join(dir, 'skills', 'atelier');
   if (fs.existsSync(target) && !fs.existsSync(path.join(target, MARK))) return 'not ours, left alone';
   const text = fs.readFileSync(SKILL_SRC, 'utf8');
-  if (readText(path.join(target, 'SKILL.md')) === text && fs.existsSync(path.join(target, MARK))) return 'ready';
+  const old = readText(path.join(target, 'SKILL.md'));
+  if (old === text && fs.existsSync(path.join(target, MARK))) return 'ready';
   mkdirs(target, state);
+  if (old !== text) backup(path.join(target, 'SKILL.md')); // the person may have changed it
   writeAtomic(path.join(target, 'SKILL.md'), text, state);
   writeAtomic(path.join(target, MARK), `Installed by herdr-atelier's atelier-register from ${SKILL_SRC}. Uninstall removes this folder.\n`, state);
   log(`install skill ${target}`);

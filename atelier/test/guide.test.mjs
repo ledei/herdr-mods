@@ -88,8 +88,8 @@ test("the skill and the reference pages say main flow first", (t) => {
 
   for (const text of [SKILL, design]) {
     assert.match(text, /one main flow/i);
-    assert.match(text, /after the person's yes/);
-    for (const exception of [/asked for all of it/i, /board that exists|existing board/i, /nobody (is )?there to say yes/i]) assert.match(text, exception);
+    assert.match(text, /after the\s+person's\s+yes/);
+    for (const exception of [/asked for all of it/i, /board\s+that\s+exists|existing\s+board/i, /nobody (is )?there to say yes/i]) assert.match(text, exception);
   }
   assert.equal(design.match(/^## \d+\. /gm).length, 14, "no check went away");
   assert.doesNotMatch(design, /each state has a board or a Tweak\.$/m);
