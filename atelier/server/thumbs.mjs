@@ -33,7 +33,7 @@ async function launch(profile) {
   for (let p = PORTS[0]; p <= PORTS[1] && !proc; p++) {
     if (!(await free(p))) continue;
     const c = spawn(CHROME, ['--headless=new', `--remote-debugging-port=${p}`, `--user-data-dir=${profile}`, '--no-first-run',
-      '--no-default-browser-check', '--disable-background-timer-throttling', '--disable-renderer-backgrounding',
+      '--no-default-browser-check', '--use-mock-keychain', '--disable-background-timer-throttling', '--disable-renderer-backgrounding',
       '--disable-backgrounding-occluded-windows', '--hide-scrollbars', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
     let err = '';
     ws = await new Promise((r) => {
