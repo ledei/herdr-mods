@@ -2,10 +2,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createServer } from '../bin/herdr-swarm.mjs';
 import { parseAgents } from '../lib/agents.mjs';
 import { proofLevel, readProofPlan } from '../lib/evidence.mjs';
-import { checkPlanFile } from '../lib/gate.mjs';
+import { CHAT_POSTS, CHAT_WORDS, MAX_PARALLEL, checkPlanFile } from '../lib/gate.mjs';
 import { pipelineFailures } from '../lib/pipeline.mjs';
+import { readAnswer } from '../lib/plan-versions.mjs';
+import { FIX_ROUNDS } from '../lib/side-quests.mjs';
 import { FINDINGS_RULE, answerLacks, challengeReasons, challengeReport, checkRecipe, findingsText, gatherFindings, judgeProblem, makerOf, pickModels, readFindings, readRecipe, recipeFailures, rivalClash, rivalsRefusal, rivalsReport, sameModel, severalModels, sharedMaker, startRefusal, weighFindings } from '../lib/recipes.mjs';
 
 const AGENTS = `## Agents
@@ -683,13 +688,13 @@ test('skill pages: every rule of the quest is still on one of them, however shor
   // What the coordinator has to know without opening another page.
   for (const rule of ['goal back in one line', 'Pass `recipe` to `swarm_plan` in every new quest', 'person can change it', 'No plan, no approval|no plan, no approval', 'one researcher, no Council, one builder',
     'never guess a number', 'one to three researchers', 'at most three questions', 'show a sketch', 'without: \\["name"\\]', 'Whether the point is any good', 'both sides and your choice', 'not from one report',
-    'only the person approves', 'needs a new `swarm_propose`', 'choice that is the person\'s goes under Open decisions', '`warnings` goes under Open decisions', 'wait for the person on nothing', '#<number> yes', 'proven three times', 'can go up, never down', 'No formal model', 'provider or model',
+    'only the person approves', 'needs a new `swarm_propose`', 'every researcher and challenger opens it', 'Only you edit the plan', 'once all have answered', 'never `plan_file` itself', 'choice that is the person\'s goes under Open decisions', '`warnings` goes under Open decisions', 'wait for the person on nothing', '#<number> yes', 'proven three times', 'can go up, never down', 'No formal model', 'provider or model',
     'at most two fix rounds|At most two fix rounds', 'Never loosen or delete a test', 'built and tested none of it', 'uses the result as the person would', 'never the builders\' reports', 'not told it is a test', 'No `git push`, no pull request, no merge into main',
-    '12 at work', 'Only the person resumes', 'when the quota returns', 'one at a time', 'Rerun the most important commands', 'only about what a saved proof shows', 'what the person corrected', 'approval stays', 'Then stop\\. The person reviews', 'back to `archive`', '### 3[^]*\\[evidence\\.md\\]\\(evidence\\.md\\)[^]*### 4', '### 3[^]*\\[side-quests\\.md\\]\\(side-quests\\.md\\)[^]*### 4',
+    '12 at work', 'Only the person resumes', 'when the quota returns', 'one at a time', 'Rerun the most important commands', 'only about what a saved proof shows', 'what the person corrected', 'what each choice means for them', 'look where they are', 'at most five leftovers', 'under "Done when"', 'approval stays', 'Then stop\\. The person reviews', 'back to `archive`', '### 3[^]*\\[evidence\\.md\\]\\(evidence\\.md\\)[^]*### 4', '### 3[^]*\\[side-quests\\.md\\]\\(side-quests\\.md\\)[^]*### 4',
     'Only after the person completes the quest', 'record\\.dir', 'withoutRecord', 'repository the step\'s files lie in', 'commit of each', 'point no judge answered', 'reads each of them first', '`none` for a model without effort levels', 'without `stage` is at the Forge', 'more than 5 building steps, or too much for one agent', 'More than 5 building steps need', 'Rivals run only']) assert.match(skill, new RegExp(rule), rule);
   // The plan's rules about recipes and rival models.
   const recipes = page('recipes');
-  for (const rule of ['make it fail first', 'prove it wrong', 'not reproduced', 'commits the test that fails before', 'The same steps again', 'two or more researchers the Council meets', '## Sources', '## Recommendation', 'nobody changes a file',
+  for (const rule of ['every researcher and challenger', 'pass or fail for each heading', 'The person has the final say', 'hears every change before the person does', 'Each finished change goes out at once', 'Propose waits for every answer', 'challengers\' too', 'on the board or on the real screen', 'never repaired quietly', 'three messages back and forth', 'nobody turns a `NOT VERIFIED` into a pass', 'What two agents agree', 'who agrees, who does not and why', 'make it fail first', 'prove it wrong', 'not reproduced', 'commits the test that fails before', 'The same steps again', 'two or more researchers the Council meets', '## Sources', '## Recommendation', 'nobody changes a file',
     'its own plan and approval|a plan and a yes', 'different models get the same task', 'on the plan, after the Council and before', 'on the finished code', 'saved data, sign-in, payments and privacy', 'A small job skips it unless', 'several models found comes first',
     'only when someone can show it failing', 'security problem is always checked', 'acted on, or dismissed|"acted on"', 'hard to undo', 'judge made none of the versions', 'on a model that none of the rivals has', 'several times as much', 'good ideas from the others',
     'Different makers first', 'as far as quota lasts', 'different models of that maker', 'the report says so', 'read in each of them', 'two agents on two models', 'Any other key is refused', 'the step it is about', 'under "Needs you"']) assert.match(recipes, new RegExp(rule), rule);
@@ -699,4 +704,126 @@ test('skill pages: every rule of the quest is still on one of them, however shor
   // What steps 6 and 7 say about proof, when the work is in more than one repository too.
   const evidence = page('evidence');
   for (const rule of ['stays up', 'those the steps\' `owns` lie in, and no other', 'changed no files', 'cover each repository', '<commit>, <commit> whole quest', '`check: "eval"`', 'decision you made', 'also runs below Strict', '`output: ""`', 'look at a window', 'opens with them', 'how many of the level', 'only reads tests nothing', 'everything runs again on the final commit', 'two challengers on two models', 'only while its worktree\'s branch still has that commit', 'or when the agent whose proof it is has its own folder in that repository', 'Do not move the quest\'s folder with `swarm_plan` after the approval', 'name the repository in the plan and propose it again']) assert.match(evidence, new RegExp(rule), rule);
+  for (const rule of ['measures it the same way at the end', 'The builder plants first', 'tries by hand', 'at most ten things a script cannot', 'could lose work, get a wrong answer or be locked out', 'the same tester checks the fix', 'one full round on the final commit', 'red: new code', 'Leftovers', 'at most five', 'A leftover never stands for something the approved plan promised']) assert.ok(evidence.includes(rule), rule);
+});
+
+// ---- The pages and the tools they describe ----
+
+const source = (name) => fs.readFileSync(new URL(`../${name}`, import.meta.url), 'utf8');
+const PAGES = ['SKILL', 'recipes', 'evidence', 'side-quests'];
+
+test('skill pages: the numbers, answers and arguments they name are the tools\' own', async (t) => {
+  const pages = Object.fromEntries(PAGES.map((name) => [name, source(`skill/quest/${name}.md`)]));
+  const all = Object.values(pages).join('\n');
+
+  const silent = Number(/const SILENT_MS = (\d+) \* 60_000/.exec(source('bin/herdr-swarm.mjs'))[1]);
+  // Every place that says a number, on every page: a right one on one page must not hide a wrong one on another.
+  const says = (what, pattern, right) => {
+    const places = PAGES.flatMap((name) => [...pages[name].matchAll(pattern)].map((m) => [name, (m[1] ?? m[0]).toLowerCase()]));
+    assert.ok(places.length, `a page says ${what}`);
+    for (const [name, said] of places) assert.ok(right.map(String).includes(said), `${name}.md says ${said} for ${what}, the tool ${right[0]}`);
+  };
+  says('the words in a post', /(\d+) words each/g, [CHAT_WORDS]);
+  says('the posts in a round', /(\d+) posts to teammates/g, [CHAT_POSTS]);
+  says('the agents at work', /\d+(?= (?:agents are )?at work)|(?<=among the )\d+/g, [MAX_PARALLEL]);
+  says('the minutes of silence', /silent for (\d+) minutes/g, [silent]);
+  says('the fix rounds', /(?:at most (?=\w+ fix rounds)|fixed at most )(\w+)/gi, [['no', 'one', 'two', 'three'][FIX_ROUNDS], ['never', 'once', 'twice', 'three times'][FIX_ROUNDS]]);
+  const limit = (size) => new RegExp(`const ${size} = \\{ lines: (\\d+), files: (\\d+) \\}`).exec(source('lib/evidence.mjs')).slice(1);
+  for (const [size, words] of [['SMALL', /up to (\d+) lines in (\d+) files, or/g], ['MEDIUM', /documents up to (\d+) lines in (\d+) files/g], ['LARGE', /over (\d+) lines or (\d+) files/g]]) {
+    const places = [...all.matchAll(words)];
+    assert.ok(places.length, `a page says the ${size} limit of the levels`);
+    for (const m of places) assert.deepEqual(m.slice(1), limit(size), `"${m[0]}" is the ${size} limit of the levels`);
+  }
+
+  const answers = [...all.matchAll(/`(v(?:<number>|\d+) [^`]*)`/g)].map((m) => m[1].replace('<number>', '3').replace(/<[^>]*>/g, 'something real'));
+  assert.ok(answers.length >= 3, 'both answers and the one that looks like an objection');
+  for (const text of answers) assert.equal(readAnswer(text)?.says, true, `the tool takes "${text}"`);
+  assert.equal(readAnswer(answers.find((a) => a.includes('but change')))?.verdict, 'fine', 'the warning about it still holds');
+
+  const code = pages.recipes.match(/`[^`\n]+`/g); // the page that explains these calls, and in code, not in prose
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const { result } = await createServer({ appHome: home, watchdogMs: 0 }).handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  const props = Object.fromEntries(result.tools.map((tool) => [tool.name, tool.inputSchema.properties]));
+  for (const [tool, names] of [['swarm_plan', ['change', 'change_file', 'on', 'typo', 'restore', 'no']], ['swarm_council', ['without', 'reason']]]) {
+    for (const name of names) {
+      assert.ok(props[tool][name], `${tool} takes ${name}`);
+      assert.ok(code.some((span) => new RegExp(`\\b${name}\\b`).test(span)), `recipes.md names ${name}`);
+    }
+  }
+  const actions = [...pages['side-quests'].matchAll(/^\| `(\w+)` \|/gm)].map((m) => m[1]).filter((name) => name !== 'do'); // its header
+  assert.deepEqual([...actions].sort(), [...props.swarm_side_quest.do.enum].sort(), 'the table of actions is the tool\'s own');
+});
+
+// Each "(checked)" on a page, and the refusal in the tools that it rests on: [page, words on the same line, file, words of the refusal].
+const CHECKED = [
+  ['SKILL', 'skips the gate', 'bin/herdr-swarm.mjs', 'approval cannot be switched off on a quest that started gated'],
+  ['SKILL', 'A question ends with an answer', 'bin/herdr-swarm.mjs', 'Nothing to propose: '],
+  ['SKILL', '**Small job?**', 'bin/herdr-swarm.mjs', 'A small job has one researcher'],
+  ['SKILL', '`setup`: a command', 'lib/pipeline.mjs', 'the plan file does not show it'],
+  ['SKILL', '**A design?**', 'bin/herdr-swarm.mjs', 'The plan or a saved design changed since it was proposed'],
+  ['SKILL', 'call `swarm_council` with those points', 'bin/herdr-swarm.mjs', 'has not taken part: call swarm_council'],
+  ['SKILL', 'once all have answered', 'bin/herdr-swarm.mjs', 'not answered v${asks.n} of the plan'],
+  ['SKILL', '**Record every decision**', 'lib/decisions.mjs', 'Not recorded. A decision of kind'],
+  ['SKILL', '**The finish line is fixed.**', 'lib/pipeline.mjs', 'only the person can change it'],
+  ['SKILL', 'can go up, never down', 'lib/evidence.mjs', 'The level can be raised, never lowered'],
+  ['SKILL', 'No formal model', 'lib/evidence.mjs', 'a formal model runs only for a rule that the approved plan names'],
+  ['SKILL', 'Anyone else, or another model', 'lib/agents.mjs', 'say why in reason: it is recorded as your decision'],
+  ['SKILL', '12 at work', 'bin/herdr-swarm.mjs', 'agents are at work, and'],
+  ['SKILL', 'Only the person resumes', 'bin/herdr-swarm.mjs', '. Only the person'],
+  ['SKILL', '**Test results** come from somebody', 'lib/verdicts.mjs', 'so it is no tester'],
+  ['SKILL', 'name a commit of each', 'lib/verdicts.mjs', 'and the files of ${what} lie in'],
+  ['SKILL', 'point no judge answered', 'bin/herdr-swarm.mjs', 'these checks have no pr'],
+  ['SKILL', 'It is refused while a step', 'bin/herdr-swarm.mjs', 'every building step needs a tester\'s VERIFIED'],
+  ['SKILL', '10 posts to teammates', 'bin/herdr-swarm.mjs', 'a post to the team takes at most'],
+  ['evidence', 'count for nothing', 'lib/evidence.mjs', 'A run or a yes in a post that says it is no pass counts for nothing'],
+  ['recipes', 'After the approval it stays', 'lib/recipes.mjs', 'its recipe cannot change any more'],
+  ['recipes', 'the recipe the quest was started with', 'lib/recipes.mjs', 'this quest was started as'],
+  ['recipes', '**Say it in the plan.**', 'lib/recipes.mjs', 'the plan of a bug shows the command'],
+  ['recipes', 'No other workspace is given out', 'lib/recipes.mjs', 'In a question nobody can change files'],
+  ['recipes', 'in this form', 'bin/herdr-swarm.mjs', 'Not answered yet:'],
+  ['recipes', 'needs a plan and a yes', 'lib/recipes.mjs', 'recipe is for quests with a plan the person approves'],
+  ['recipes', 'instead of writing over it', 'bin/herdr-swarm.mjs', 'These lines are in the plan file and not in yours'],
+  ['recipes', 'A bare "fine" is refused', 'bin/herdr-swarm.mjs', 'it is no clear answer'],
+  ['recipes', 'While one is open', 'bin/herdr-swarm.mjs', 'wants a change (#'],
+  ['recipes', 'Propose waits for every answer', 'bin/herdr-swarm.mjs', 'not answered v${asks.n} of the plan'],
+  ['recipes', 'the person sees the reason', 'bin/herdr-swarm.mjs', 'Say why with reason: the person sees that'],
+  ['recipes', 'its name is taken', 'bin/herdr-swarm.mjs', 'is already active in swarm'],
+  ['recipes', 'only the main coordinator can start one', 'bin/herdr-swarm.mjs', 'Say which step of your side quest'],
+  ['recipes', 'does not count for the plan', 'lib/recipes.mjs', '(m.plan || !plan.recipe)'],
+  ['recipes', 'the report asks for it', 'bin/herdr-swarm.mjs', 'these checks have no pr'],
+  ['recipes', 'two agents on two models', 'lib/recipes.mjs', 'so this is no second opinion'],
+  ['recipes', 'two agents on two models', 'bin/herdr-swarm.mjs', 'only an agent with the role "challenger"'],
+  ['recipes', 'what one finds is held', 'bin/herdr-swarm.mjs', 'Held: this went to @coordinator alone'],
+  ['recipes', 'Any other key is refused', 'lib/recipes.mjs', 'throw refuse(`${wrong.join(\'; \')}. ${form}`)'],
+  ['recipes', '**What the report waits for:**', 'bin/herdr-swarm.mjs', 'these findings have no answer'],
+  ['recipes', '**What the report waits for:**', 'lib/recipes.mjs', 'f.steps.every((step) => stopped.includes(step))'],
+  ['recipes', 'and not in a quest with side quests', 'lib/recipes.mjs', 'the plan names no rivals, and they run only when it does'],
+  ['recipes', 'and not in a quest with side quests', 'bin/herdr-swarm.mjs', 'rivals do not work in a quest with side quests'],
+  ['recipes', 'Rivals build, so none of them', 'lib/recipes.mjs', 'so it cannot build a version'],
+  ['recipes', 'Rivals build, so none of them', 'lib/recipes.mjs', 'the judge has to be on another model'],
+  ['recipes', 'A step for each is refused', 'lib/gate.mjs', 'but neither runs after the other'],
+  ['side-quests', 'Only you start challengers', 'bin/herdr-swarm.mjs', 'only the orchestrator starts challengers'],
+  ['side-quests', 'Only you start challengers', 'lib/recipes.mjs', 'export const openFindings'],
+  ['side-quests', 'A check of unmerged work is refused', 'bin/herdr-swarm.mjs', 'so what you tested does not have it'],
+  ['side-quests', 'counts for nothing', 'bin/herdr-swarm.mjs', 'nothing was recorded in the lists of the side quests'],
+  ['side-quests', 'counts for nothing', 'lib/side-quests.mjs', 'if (t.rounds > FIX_ROUNDS)'],
+  ['side-quests', 'Only a coordinator starts agents', 'bin/herdr-swarm.mjs', 'only the coordinators start agents'],
+];
+
+test('skill pages: every "(checked)" rests on a refusal that the tools still have', () => {
+  for (const name of PAGES) {
+    const rows = CHECKED.filter(([page]) => page === name);
+    const used = new Set();
+    for (const line of source(`skill/quest/${name}.md`).split('\n')) {
+      // Where the word is explained is no claim.
+      const marks = line.replace(/\*\*\(checked\)\*\* means|marked \(checked\)|the \(checked\) rules/g, '').match(/\(checked\b/g)?.length ?? 0;
+      if (!marks) continue;
+      const mine = rows.filter((row) => line.includes(row[1]));
+      assert.ok(mine.length >= marks, `${name}.md: ${marks} "(checked)" and ${mine.length} of them known here: ${line.slice(0, 120)}`);
+      for (const row of mine) used.add(row);
+    }
+    for (const row of rows) assert.ok(used.has(row), `${name}.md no longer marks "${row[1]}" as (checked)`);
+  }
+  for (const [, , file, words] of CHECKED) assert.ok(source(file).includes(words), `${file} no longer says "${words}"`);
 });
