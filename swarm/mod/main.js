@@ -467,14 +467,15 @@ export default class SwarmStudio extends View {
   /** What is known of this quest's files goes on a new snapshot; null: not read yet, and then no step is done by it. */
   addStepFacts(sel) {
     if (!sel?.planSteps?.length) return;
-    const { owners = this.planFilePath(sel.plan) ? null : {}, record = null } = this.stepFacts.get(sel.swarmId) ?? {};
+    const { owners = this.planFilePath(sel.plan) ? null : undefined, record = null } = this.stepFacts.get(sel.swarmId) ?? {};
     Object.assign(sel, { owners, record });
   }
 
   /**
    * Reads what the engine's snapshot leaves out of a step: its owner in the plan file, and with side quests the engine's
    * record of it. Runs from the poll and holds nothing up; a change is shown and published when it comes. An answer older
-   * than the last one is dropped.
+   * than the last one is dropped. A plan text without every step the engine lists is not read, or half written: the last
+   * good owners stay.
    */
   syncStepFacts(sel, publish, cx) {
     if (!sel?.planSteps?.length) return;
@@ -496,7 +497,12 @@ export default class SwarmStudio extends View {
       readTextFile(file).then((text) => (text == null ? unread() : parse(text))).catch(unread).then(take).catch((e) => log.error("step-facts", e));
     };
     const plan = this.planFilePath(sel.plan);
-    if (plan) read("owners", plan, stepOwners, () => this.stepFacts.get(id)?.owners ?? {});
+    const lastOwners = () => this.stepFacts.get(id)?.owners ?? null;
+    const ownersIn = (text) => {
+      const owners = stepOwners(text);
+      return sel.planSteps.every((s) => Object.hasOwn(owners, String(s.id))) ? owners : lastOwners();
+    };
+    if (plan) read("owners", plan, ownersIn, lastOwners);
     if (sel.plan.sideQuests) read("record", `${appHome()}/data/herdr-swarm/${id}/side-quests.json`, JSON.parse, () => null);
   }
 
