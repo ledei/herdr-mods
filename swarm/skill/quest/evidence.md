@@ -49,7 +49,7 @@ If a check does not fit the work, skip it and say why: `skipped: [{ check, why }
 
 ## Planted faults and fixes
 
-- **The builder plants first** (`break`). With nova-warden installed (`~/.agents/skills/nova-warden/scripts/bite.mjs`; its header says how), commit, plant on the changed lines, write the missing tests and save its `--out` file in the quest's `logs` folder for the tester: your word is not enough. It takes code only: leave text files out, and with nothing left don't run it, and say so. Not installed: by hand, and say so.
+- **The builder plants first** (`break`). With nova-warden installed (`~/.agents/skills/nova-warden/scripts/bite.mjs`; its header says how), commit, plant on the changed lines, write the missing tests and save its `--out` file in the quest's `logs` folder for the tester: your word is not enough, and your own `break` proof never counts. The prover, or else the tester, sends that one. The script takes code only: leave text files out, and with nothing left don't run it, and say so. Not installed: by hand, and say so.
 - **Four numbers:** planted, noticed (a run that timed out counts), caught by the wider run (counted by hand), left out.
 - **A tester who built none of it tries by hand** every step that changes how something behaves. This finds the most.
 - **The prover** runs the unnoticed ones against the wider tests, reads what is left, and tries at most ten things a script cannot: an old version beside a new one, a crash in between, the wrong order, a whole rule taken out.

@@ -717,7 +717,23 @@ test('skill pages: the numbers, answers and arguments they name are the tools\' 
   const all = Object.values(pages).join('\n');
 
   const silent = Number(/const SILENT_MS = (\d+) \* 60_000/.exec(source('bin/herdr-swarm.mjs'))[1]);
-  for (const said of [`${CHAT_WORDS} words`, `${CHAT_POSTS} posts`, `${MAX_PARALLEL} at work`, `silent for ${silent} minutes`, `at most ${['no times', 'once', 'twice', 'three times'][FIX_ROUNDS]}`]) assert.ok(all.includes(said), `a page says "${said}"`);
+  // Every place that says a number, on every page: a right one on one page must not hide a wrong one on another.
+  const says = (what, pattern, right) => {
+    const places = PAGES.flatMap((name) => [...pages[name].matchAll(pattern)].map((m) => [name, (m[1] ?? m[0]).toLowerCase()]));
+    assert.ok(places.length, `a page says ${what}`);
+    for (const [name, said] of places) assert.ok(right.map(String).includes(said), `${name}.md says ${said} for ${what}, the tool ${right[0]}`);
+  };
+  says('the words in a post', /(\d+) words each/g, [CHAT_WORDS]);
+  says('the posts in a round', /(\d+) posts to teammates/g, [CHAT_POSTS]);
+  says('the agents at work', /\d+(?= (?:agents are )?at work)|(?<=among the )\d+/g, [MAX_PARALLEL]);
+  says('the minutes of silence', /silent for (\d+) minutes/g, [silent]);
+  says('the fix rounds', /(?:at most (?=\w+ fix rounds)|fixed at most )(\w+)/gi, [['no', 'one', 'two', 'three'][FIX_ROUNDS], ['never', 'once', 'twice', 'three times'][FIX_ROUNDS]]);
+  const limit = (size) => new RegExp(`const ${size} = \\{ lines: (\\d+), files: (\\d+) \\}`).exec(source('lib/evidence.mjs')).slice(1);
+  for (const [size, words] of [['SMALL', /up to (\d+) lines in (\d+) files, or/g], ['MEDIUM', /documents up to (\d+) lines in (\d+) files/g], ['LARGE', /over (\d+) lines or (\d+) files/g]]) {
+    const places = [...all.matchAll(words)];
+    assert.ok(places.length, `a page says the ${size} limit of the levels`);
+    for (const m of places) assert.deepEqual(m.slice(1), limit(size), `"${m[0]}" is the ${size} limit of the levels`);
+  }
 
   const answers = [...all.matchAll(/`(v(?:<number>|\d+) [^`]*)`/g)].map((m) => m[1].replace('<number>', '3').replace(/<[^>]*>/g, 'something real'));
   assert.ok(answers.length >= 3, 'both answers and the one that looks like an objection');
