@@ -268,3 +268,17 @@ test("after the stop, an open canvas loads in the installed server, where the vi
   await post(after, "/__agent/shot", { canvas: id, view: true, fit: true });
   assert.equal(await view.ev("__shots.length"), 1, "the view was asked for a picture");
 });
+
+// Without the flag, a Chrome with a made-up home brings up a keychain window in front of the person. Read from the
+// sources, so that no Chrome is started to find out.
+test("every place in atelier/ that starts Chrome has --use-mock-keychain", () => {
+  const dir = path.join(REPO, "atelier"), starts = [];
+  for (const f of fs.readdirSync(dir, { recursive: true }).filter((f) => /\.(m?js|sh)$/.test(f) && !f.includes("node_modules"))) {
+    const re = /(?:spawn\(CHROME,|"\$\{CHROME\}")[^;]*;?/g, text = read("atelier", f);
+    for (const [start] of text.matchAll(re)) starts.push({ f, start });
+    // A start spelled another way would be missed above: its flags may not stand anywhere else.
+    assert.doesNotMatch(text.replace(re, ""), new RegExp("--(headless=|remote-debugging-(port|pipe))".replace("=", "=new")), `${f} starts Chrome in a way this test does not read`);
+  }
+  assert.ok(starts.some(({ f }) => f === path.join("server", "thumbs.mjs")) && starts.length >= 6, `found ${starts.length}`);
+  assert.deepEqual(starts.filter(({ start }) => !start.includes("--use-mock-keychain")).map(({ f }) => f), []);
+});
