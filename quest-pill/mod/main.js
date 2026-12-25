@@ -2,7 +2,7 @@
 // Reads shared("swarm.quest"), published by the swarm mod, keyed by '<terminal>|<cwd>'. No timers except the 4 s "completed" hold, the 6 s question and the "Resumed" hold.
 import { View, div, svg } from "gpui-kit";
 import { Button, Scrollbar, h_flex, v_flex } from "gpui-base";
-import { agents, appHome, closeOverlay, exec, focused, notify, openOverlay, run, setShared, settings, shared, terminals, theme } from "herdr";
+import { agents, appHome, closeOverlay, exec, focused, layout, notify, openOverlay, run, setShared, settings, shared, terminals, theme } from "herdr";
 import { bestOf, drawSteps, goButton, quietButton, stepsBar } from "./step-list.js";
 
 const COMPLETED_MS = 4000;
@@ -41,7 +41,7 @@ const FRAME_GAP = 5, FRAME_PAD_V = 6, BUTTON_R = 99;
 const ROW_H = 26, BUTTON_H = ROW_H + 2 * (FRAME_PAD_V - FRAME_GAP), EDGE_PAD = FRAME_GAP - 1;
 const NOT_YET_W = 122; // "Not yet" lies where "Complete quest" was, and is at least as wide
 const KIT = { div, h_flex, v_flex, svg, Button, Scrollbar };
-const ONE_BAR_W = 72, NO_BAR_W = 360; // the step list's bar with many steps, and the width under which the pill has none
+const ONE_BAR_W = 72, NO_BAR_W = 360, SIDE = 8; // the step list's bar with many steps, the width under which the pill has none, and its room at the sides
 const firstLine = (x) => String(x ?? "").split("\n")[0];
 
 // The step bar. The row is MAX_W at most and only the title gives way, so the bar gets what the rest leaves: the steps
@@ -76,6 +76,22 @@ function stepBar(t, steps, room) {
   }));
 }
 
+/**
+ * How wide the chat is, in points: Herdr lets a floating block spill over the edge of what it floats on, and says nowhere
+ * how wide that is. So: the window without what stands beside the chat in the layout.
+ */
+export function chatWidth(tree, window) {
+  const pathTo = (n) => (n?.content?.tab === "active" ? [n] : (n?.children ?? []).map(pathTo).filter(Boolean).map((p) => [n, ...p])[0]);
+  const path = pathTo(tree) ?? [];
+  return path.reduce((width, n, i) => {
+    if (n.type !== "row") return width;
+    const shown = n.children.filter((c) => !c.hidden || c === path[i + 1]), weight = (c) => (c.size?.px === undefined ? c.size?.weight ?? 1 : 0), mine = path[i + 1];
+    if (mine.size?.px !== undefined) return mine.size.px;
+    const free = width - shown.reduce((sum, c) => sum + (c.size?.px ?? 0), 0) - (shown.length - 1) * ((n.gap ?? 0) + (n.divider?.width ?? 0));
+    return (free * weight(mine)) / shown.reduce((sum, c) => sum + weight(c), 0);
+  }, window);
+}
+
 export default class QuestPill extends View {
   init(_props, _cx) {
     // Everything per quest is keyed by swarmId, so one chat's error or open list never shows in another chat.
@@ -90,7 +106,6 @@ export default class QuestPill extends View {
     this.closed = false;
     this.foldsBy = {}; // the groups of the step list that were opened or closed
     this.resumed = null; // { id, list, left, task } after Resume, until the Quest panel sends something newer
-    this.width = MAX_W;
     this.peek = null;
   }
 
@@ -289,7 +304,7 @@ export default class QuestPill extends View {
     const text = `${bar.text}${bar.more ? `, and ${bar.more} more` : ""}`, count = list.total && !loud ? `${list.done} of ${list.total} done` : "";
     const dot = bestOf(bg, 3, [loud ? t.blocked : bar.kind === "work" || bar.kind === "done" ? t.accent : t.dim, t.muted, t.foreground]);
     const zoom = (() => { try { return settings()?.zoom || 1; } catch { return 1; } })();
-    const height = (() => { try { return globalThis.window.viewport_size().height / zoom; } catch { return 800; } })();
+    const [width, height] = (() => { try { const v = globalThis.window.viewport_size(); return [Math.max(200, Math.min(MAX_W, Math.floor(chatWidth(layout(), v.width / zoom)) - 2 * SIDE)), v.height / zoom]; } catch { return [MAX_W, 800]; } })();
     const toggle = (cx) => { this.openBy[id] = !open; cx.notify(); };
     const chevron = Button.new("qp-toggle").tab_index(0).accessibility_label([bar.word, text, count, open ? "open" : "closed"].filter(Boolean).join(", "))
       .flex().items_center().justify_center().w(22).h(22).rounded(6).border_1().border_color("#00000000").focus((s) => s.border_color(t.accent))
@@ -299,12 +314,11 @@ export default class QuestPill extends View {
         .child(div().id("qp-dot").w(7).h(7).rounded(99).flex_none().bg(dot))
         .child(div().flex_none().max_w("60%").truncate().text_size(12).font_semibold().text_color(t.foreground).child(bar.word))
         .child(div().id("qp-text").flex_1().min_w(0).truncate().text_size(11.5).text_color(quiet).child(text))
-        .children(count && this.width >= NO_BAR_W ? [div().flex_none().child(stepsBar(KIT, t, list, ONE_BAR_W))] : [])
+        .children(count && width >= NO_BAR_W ? [div().flex_none().child(stepsBar(KIT, t, list, ONE_BAR_W))] : [])
         .children(count ? [div().id("qp-count").flex_none().text_size(11.5).text_color(quiet).child(count)] : [])
         .child(quietButton(KIT, "qp-toggle", chevron, toggle).flex_none()))
       .children(act ? [goButton(KIT, t, "qp-act", act.label, act.says, act.off, act.press)] : []);
-    return v_flex().id("qp-list").w(MAX_W).max_w_full()
-      .on_size_change((size, cx) => { const w = size.width / zoom; if ((w >= NO_BAR_W) !== (this.width >= NO_BAR_W)) { this.width = w; cx.notify(); } })
+    return v_flex().id("qp-list").w(width)
       .child(head)
       .children(open ? [div().id("qp-open").w_full().mt(5).border_t(1).border_color(t.border).on_scroll_wheel((_e, cx) => cx.stop_propagation())
         .child(drawSteps(KIT, { t, icons: "mods/quest-pill", list: { ...list, bar }, title: q.title, now: Date.now(), maxH: Math.max(160, Math.min(680, height - 150)), folds: (this.foldsBy[id] ??= {}), redraw: (cx) => cx.notify(), act: null }))] : [])

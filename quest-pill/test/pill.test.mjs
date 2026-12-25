@@ -33,6 +33,7 @@ const herdr = `
   export const agents = () => globalThis.__agents ?? [{ address: "t1", tab: "tb1" }];
   export const terminals = () => globalThis.__terminals ?? [{ address: "t1", cwd: "/repo" }];
   export const settings = () => ({ zoom: 1 });
+  export const layout = () => globalThis.__layout ?? null;
   export const run = (...a) => { globalThis.__opened.push(a); };
   export const openOverlay = (o) => { globalThis.__opened.push(o); return "o1"; };
   export const closeOverlay = (id) => { globalThis.__opened.push(["close", id]); };
@@ -680,10 +681,21 @@ test("step list: the bar says what is worked on and how many steps are done, and
     // Many steps: one bar. In a narrow chat: none, the count stays.
     el = show(view, cx, LIST({ steps: 60 }));
     assert.ok(byId(el, "steps-seg") && !byId(el, "steps-seg-0"));
-    byId(el, "qp-list").calls.find((c) => c[0] === "on_size_change")[1]({ width: 300, height: 40 }, cx);
-    el = view.render(cx);
-    assert.equal(byId(el, "steps-bar"), null);
-    assert.match(textOf(el), /1 of 60 done/);
+    const wide = (el) => byId(el, "qp-list").calls.find((c) => c[0] === "w")[1];
+    const chat = { id: "main", type: "block", content: { tab: "active" } }, layoutWith = (panel) => ({ id: "root", type: "row", children: [{ id: "side", type: "column", size: { px: 268 } },
+      { id: "work", type: "column", children: [{ id: "tabs", type: "block", size: { px: 46 } }, { id: "sheet", type: "row", gap: 1, children: [chat, panel, { id: "gone", type: "block", size: { px: 500 }, hidden: true }] }] }] });
+    const had = globalThis.window;
+    try {
+      globalThis.window = { viewport_size: () => ({ width: 1280, height: 820 }) };
+      for (const [panel, width] of [[{ size: { px: 690 } }, 305], [{ size: { px: 368 } }, 480], [{ size: { weight: 3 } }, 236]]) {
+        globalThis.__layout = layoutWith({ id: "panel", type: "column", ...panel });
+        el = view.render(cx);
+        assert.deepEqual([wide(el), Boolean(byId(el, "steps-bar"))], [width, width >= 360], JSON.stringify(panel));
+        assert.match(textOf(el), /1 of 60 done/);
+      }
+      globalThis.__layout = null;
+      assert.equal(wide(view.render(cx)), 480, "a layout that is not known");
+    } finally { globalThis.window = had; globalThis.__layout = null; }
   } finally { hooks.deregister(); }
 });
 
