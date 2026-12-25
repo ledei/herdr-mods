@@ -20,7 +20,7 @@ function setup() {
   const sent = [];
   const live = new Map([['t1', { address: 't1', state: 'live', status: 'idle', labels: {} }]]);
   // exit[terminal]: what `hc send` there ends with. hang: it never ends. turns: what is sent starts a turn.
-  const hc = { answers: true, exit: {}, hang: false, turns: false };
+  const hc = { answers: true, exit: {}, hang: false, turns: false, tries: {} };
   let n = 10;
   let at = 1_000_000;
   const exec = async (file, args) => {
@@ -33,6 +33,8 @@ function setup() {
         return { code: 0, stdout: JSON.stringify({ address: a }), stderr: '' };
       }
       if (args[0] === 'send') {
+        hc.tries[args[1]] = (hc.tries[args[1]] ?? 0) + 1;
+        if (hc.onSend) { const then = hc.onSend; hc.onSend = null; await then(); }
         const code = hc.exit[args[1]] ?? 0;
         if (code) return { code, stdout: '', stderr: 'nothing was typed' };
         if (hc.hang) return new Promise(() => {});
@@ -1087,4 +1089,23 @@ test('resume in an open chat: what waits for a turn to end still waits, and arri
   assert.deepEqual(heard(s, 'risk'), []);
   await s.rests('risk');
   assert.equal(s.got('risk').filter((t) => /one\?|two\?/.test(t)).length, 1);
+});
+
+test('waiting: two authors at once and a slow send, and no tool process: the second post does not stay behind', async () => {
+  const s = await table();
+  let second;
+  s.hc.onSend = async () => { second = await s.post('ux', 'risk', 'two?'); }; // saved while the first is being sent
+  await s.post('map', 'risk', 'one?');
+  assert.equal(heard(s, 'risk').length, 2);
+  assert.deepEqual(waiting(s), []);
+  assert.doesNotMatch(second.delivered.find((d) => d.target === 'risk').waits ?? '', /finished its turn/);
+});
+
+test('waiting: a send that keeps failing is tried once by each caller, not again and again', async () => {
+  const s = await table();
+  s.hc.exit[s.terminal('risk')] = 1;
+  s.hc.tries = {};
+  const r = await s.post('map', 'risk', 'one?');
+  assert.equal(s.hc.tries[s.terminal('risk')], 1);
+  assert.doesNotMatch(r.delivered.find((d) => d.target === 'risk').waits, /finished its turn/);
 });

@@ -2099,15 +2099,22 @@ export function createServer({
    * Sends what waits (`waiting` in run.json) to whoever is free to hear it: everything for one receiver in one `hc send`, in
    * the board's order, claimed first and put back when the send fails. Free is one whose turn does not run, or runs and has
    * no tool process to hand over at its end, and never one with a dialog open: hc types nothing there. `me` is the seat whose
-   * tool process calls. Older than the receiver's brief, or for one that was killed, is dropped.
+   * tool process calls. Older than the receiver's brief, or for one that was killed, is dropped. It looks again after it has
+   * sent, until a look sends nothing: what was saved for a receiver while it was being sent to has nobody else to send it.
    */
   async function handOver(id, { me = null } = {}) {
+    const failed = new Set(); // a receiver whose send failed is left to the next caller
+    while (await handOverOnce(id, me, failed));
+  }
+
+  /** One look of handOver. True when something was sent. */
+  async function handOverOnce(id, me, failed) {
     let terminals = null;
     if (openChat(readPlan(appHome, id)) && heldIn(readPosts(appHome, id), readRun(appHome, id)).length) {
       terminals = await listHcTerminals();
       releaseHeld(id, terminals);
     }
-    if (!readRun(appHome, id).waiting.length) return;
+    if (!readRun(appHome, id).waiting.length) return false;
     terminals ??= await listHcTerminals();
     const live = liveMapFrom(terminals);
     const due = withSwarmLock(appHome, id, () => {
@@ -2123,7 +2130,7 @@ export function createServer({
       const mine = [];
       for (const to of new Set(keep.map((w) => w.to))) {
         const theirs = keep.filter((w) => w.to === to && !unseenBy(to, posts.get(w.seq), membersData.members, board)).sort((a, b) => a.seq - b.seq);
-        if (!theirs.length || theirs.some((w) => w.claim && now() - w.claim.at < CLAIM_MS)) continue; // on its way
+        if (failed.has(to) || !theirs.length || theirs.some((w) => w.claim && now() - w.claim.at < CLAIM_MS)) continue; // on its way
         if (pause && sq.holdsWake(pause, agents, { to })) continue;
         const { terminal } = resolveRecordTerminal(id, membersData, to, terminals);
         const status = live[terminal]?.status;
@@ -2147,12 +2154,14 @@ export function createServer({
       const r = await exec('hc', ['send', terminal, text], { timeout: SEND_MS, allowFail: true });
       const seqs = entries.map(({ post }) => post.seq);
       const these = (w) => w.to === to && seqs.includes(w.seq);
+      if (r.code !== 0) failed.add(to);
       updateRun(appHome, id, (run) => {
         if (r.code !== 0) { for (const w of run.waiting.filter(these)) delete w.claim; return; }
         run.waiting = run.waiting.filter((w) => !these(w));
         run.handed.push(...entries.filter(({ post }) => post.held).map(({ post }) => `${post.seq}/${to}`));
       });
     }));
+    return due.some(({ to }) => !failed.has(to));
   }
 
   /** Whether a record that names a chat names another one than `who`, as chatIdentity says it. Terminal numbers are reused. */
@@ -2198,6 +2207,18 @@ export function createServer({
     if (!rec.pendingPrompt || sq.pausedBy(readRun(appHome, swarmId).pause)) return; // its first step starts after Resume
     const first = await exec('hc', ['send', rec.terminal, rec.pendingPrompt], { timeout: 10000, allowFail: true });
     if (first.code === 0) patchRecord(swarmId, name, { pendingPrompt: undefined, setupError: undefined, status: 'working' }, rec);
+  }
+
+  /** What the author of `entry` is told while it still waits for `d.target`. `live` is empty when hc gave no answer. */
+  function whyItWaits(id, entry, { target, terminal }, members, live, waiting) {
+    const known = Object.keys(live).length > 0;
+    const status = live[terminal]?.status;
+    if (known && !isLiveTerm(live[terminal])) return `waits: the terminal of @${target} is gone, and it gets this when it is back`;
+    if (unseenBy(target, entry, members, readPosts(appHome, id))) return `waits until @${target} has answered`;
+    if (waiting.some((w) => w.to === target && w.claim)) return `waits: a post is being sent to @${target} now, and this goes after it`;
+    if (status === 'blocked') return `waits until the dialog in the terminal of @${target} is closed`;
+    if ((!known || status === 'working' || status === 'starting') && toolThere(id, target)) return `waits until @${target} has finished its turn`;
+    return `waits: it could not be typed to @${target}, and is tried again`;
   }
 
   /** Wakes everyone a saved post reaches (`only`: just these of them); without `wake` they find it on the board. */
@@ -2249,10 +2270,8 @@ export function createServer({
       const left = readRun(appHome, swarmId).waiting;
       const live = liveMapFrom(terminals);
       for (const d of queued) {
-        const gone = terminals.length && !isLiveTerm(live[d.terminal]);
         const waits = left.some((w) => w.seq === entry.seq && w.to === d.target);
-        const until = waits && unseenBy(d.target, entry, membersData.members, readPosts(appHome, swarmId)) ? 'has answered' : 'has finished its turn';
-        delivered.push({ ...d, ...(waits ? { waits: gone ? `waits: the terminal of @${d.target} is gone, and it gets this when it is back` : `waits until @${d.target} ${until}` } : {}) });
+        delivered.push({ ...d, ...(waits ? { waits: whyItWaits(swarmId, entry, d, membersData.members, live, left) } : {}) });
       }
     }
 
