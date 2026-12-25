@@ -883,6 +883,18 @@ test("step list: in a narrow chat the button says Resume and the words begin wit
   } finally { globalThis.window = before; hooks.deregister(); }
 });
 
+test("step list: in a narrow chat the words name the side quest also while an agent still finishes", async () => {
+  const { view, cx, hooks } = await setup();
+  const before = globalThis.window;
+  try {
+    const task = (id, quest) => ({ id, name: `Part ${id}`, quest, after: [], rounds: 0, lanes: { builder: { state: "todo", agent: null, at: null } } });
+    const q = LIST({ bo: { live: { state: "live", status: "idle" } }, record: { quests: [{ id: "s1", name: "The house", after: [] }, { id: "s2", name: "The garden", after: [] }], tasks: [task("1", "s1"), task("2", "s1"), task("3", "s2"), task("4", "s2")] }, hallView: { sideQuests: ["s1", "s2"].map((id) => ({ id, paused: { by: "you", finishing: ["bo"] } })) } });
+    const at = (width) => { globalThis.window = { viewport_size: () => ({ width, height: 800 }) }; return textOf(show(view, cx, q)); };
+    assert.match(at(320), /^Paused \| The house and 1 more\. Still finishing: @bo \| Resume$/);
+    assert.match(at(800), /^Paused \| Still finishing: @bo \| Resume The house$/, "with room the button names it");
+  } finally { globalThis.window = before; hooks.deregister(); }
+});
+
 test("step list: closed it is as wide as its words, open as wide as there is room", async () => {
   const { view, cx, hooks } = await setup();
   try {

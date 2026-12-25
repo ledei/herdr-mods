@@ -286,6 +286,17 @@ test("a stopped side quest is red only while a question to open it again is open
   assert.equal(listOf({ ...other, posts: [reopens(6)] }).bar.kind, "ask", "until somebody asks to open it again");
 });
 
+test("a question that was answered long ago stays answered, one that is still open stays red", () => {
+  // The panel gets the newest 120 posts, all a step's worker said before them, and the questions still open: not the answer.
+  const later = Array.from({ length: 121 }, (_, i) => post(200 + i, "bo", "message", "Goes on")), asked = { ...reopens(6), from: "bo" };
+  const seen = (over) => { const l = listOf({ ...over, posts: later, earlierPosts: [asked] }); return [l.bar.kind, l.groups[0].right, l.waiting]; };
+  assert.deepEqual(seen(TWO()), ["work", "Stopped", 0], "a no");
+  const yes = TWO();
+  Object.assign(yes.quests[0], { stopped: null, reopened: { at: 8 } });
+  assert.deepEqual(seen(yes), ["work", "Opened again, 1 of 3", 0], "a yes");
+  assert.deepEqual(seen({ ...TWO(), openQuestions: [asked] }), ["ask", "Needs your word", 0], "still open");
+});
+
 test("a stopped side quest says why, and its unfinished steps say Stopped", () => {
   const over = TWO();
   Object.assign(over.quests[0], { stopped: { why: "there is no phone" } });

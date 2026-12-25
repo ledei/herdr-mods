@@ -831,7 +831,8 @@ function stepList(selected, workerNodes) {
     record: plan.sideQuests ? selected.record : null, steps, titles: selected.titles, people, stops,
     paused: selected.hallView?.paused ?? null,
     pausedQuests: Object.fromEntries((selected.hallView?.sideQuests ?? []).filter((q) => q?.paused).map((q) => [q.id, q.paused])),
-    asks: openAsks([...(Array.isArray(selected.openQuestions) ? selected.openQuestions : []), ...posts])
+    // Not from earlierPosts: that has a worker's question without the answer somebody else gave it.
+    asks: openAsks([...(Array.isArray(selected.openQuestions) ? selected.openQuestions : []), ...(Array.isArray(selected.posts) ? selected.posts : [])])
       .map((q) => ({ seq: q.seq, what: q.decision.what ?? "", holds: Boolean(q.decision.reopens || q.decision.adds || q.decision.finish_line), quest: q.decision.reopens?.quest ?? null })),
     extra: others.length ? { label: progress.extra.label, total: others.length, running: others.filter((x) => x.running && people[x.name].state !== "error").length } : null, numbered: planned.length > 0 || fromTasks || Boolean(plan.sideQuests), live: !selected.readOnly && !questEnded(members),
   });

@@ -310,7 +310,8 @@ export default class QuestPill extends View {
     const zoom = (() => { try { return settings()?.zoom || 1; } catch { return 1; } })();
     const [width, height] = (() => { try { const v = globalThis.window.viewport_size(); return [Math.max(200, Math.min(MAX_W, Math.floor(chatWidth(layout(), v.width / zoom)) - 2 * SIDE)), v.height / zoom]; } catch { return [MAX_W, 800]; } })();
     const short = width < NARROW && bar.kind === "pause" && Boolean(bar.action?.quest); // no room for a long button beside the words
-    const text = `${short ? bar.text.replace("You paused ", "") : bar.text}${bar.more ? `, and ${bar.more} more` : ""}`, count = list.total && !loud ? `${list.done} of ${list.total} done` : "";
+    const words = !short ? bar.text : bar.action.many && !bar.text.startsWith("You paused ") ? `${firstOf(list.groups.filter((g) => g.paused))}. ${bar.text}` : bar.text.replace("You paused ", "");
+    const text = `${words}${bar.more ? `, and ${bar.more} more` : ""}`, count = list.total && !loud ? `${list.done} of ${list.total} done` : "";
     const dot = bestOf(bg, 3, [loud ? t.blocked : bar.kind === "work" || bar.kind === "done" ? t.accent : t.dim, t.muted, t.foreground]);
     const toggle = (cx) => { this.openBy[id] = !open; cx.notify(); };
     const chevron = Button.new("qp-toggle").tab_index(0).accessibility_label([bar.word, text, count, open ? "open" : "closed"].filter(Boolean).join(", "))
