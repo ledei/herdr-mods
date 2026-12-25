@@ -337,6 +337,7 @@ test("a finished reader or challenger never has a step", () => {
   assert.deepEqual(first(["ann", "ti"], { ann, ti }, [read], undefined, { plan: { building: [{ id: "1", owners: ["bo"] }] } }), ["wait", "Read, waits for a builder"]);
   const red = who(idle, "challenger");
   assert.deepEqual(first(["red"], { red }, [post(3, "red", "done", "Two faults.")], { 1: "bo" }), ["todo", "Not started. @bo takes it"]);
+  assert.deepEqual(first(["red"], { red }, [post(3, "red", "done", "Two faults.")]), ["todo", "Not started"], "nobody else is known yet");
   assert.deepEqual(first(["ann"], { ann }, [], { 1: "bo" }), ["rest", "@ann has it, and rests right now"], "not finished");
   assert.deepEqual(first(["ann", "bo"], { ann: { ...ann, rateLimit: { message: "limit" } }, bo }, [read]), ["rest", "@bo has it, and rests right now"], "what stops a finished reader stops nobody");
 });

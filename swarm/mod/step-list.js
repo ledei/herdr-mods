@@ -95,8 +95,8 @@ export function stepRows({ is = "ok", record = null, steps = [], titles, people 
   const ofStep = (s) => {
     const row = { no: s.no, name: nameOf(s.id, s.name), mark: "todo", who: "", why: "", at: null, lanes: null }, stop = s.stop ?? stops[s.id];
     if (s.status === "stopped") return { ...row, mark: "stop", why: `Stopped${stop?.why ? `: ${line(stop.why)}` : ""}` };
-    // Who only reads and is finished has the step no more, when somebody else has to build it.
-    const here = s.workers.filter((w) => !(s.builds && w.does === "reader" && w.done)), of = (does) => here.filter((w) => w.does === does), is = (state) => here.find((w) => people[w.name]?.state === state);
+    // Who only reads and is finished has the step no more.
+    const here = s.workers.filter((w) => !(w.does === "reader" && w.done)), of = (does) => here.filter((w) => w.does === does), is = (state) => here.find((w) => people[w.name]?.state === state);
     const builder = of("builder").filter((w) => people[w.name]?.state !== "left").at(-1) ?? of("builder").at(-1), holder = builder ?? of("reader").at(-1) ?? (s.builds ? null : here.at(-1));
     const now = (name, does) => { const x = agentOn(name, does, people[name], paused); return numbered ? x : { ...x, who: x.mark === "rest" ? "Rests right now" : upper(x.who.replace(`@${name} `, "")) }; };
     const has = s.workers.find((w) => people[w.name]?.state === "asks") ?? (s.status === "done" ? null : ["works", "quota", "error", "crashed", "stuck"].map(is).find(Boolean));
