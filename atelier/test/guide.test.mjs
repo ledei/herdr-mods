@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import http from "node:http";
 import { promisify } from "node:util";
 import fs from "node:fs";
@@ -173,8 +174,8 @@ function stop(app) {
   });
 }
 /** A process of the test's own. It is killed when the test ends. */
-function own(t, script, env = {}) {
-  const child = spawn(process.execPath, script, { stdio: "ignore", env: { ...process.env, ...env } });
+function own(t, script, env = {}, stdio = "ignore") {
+  const child = spawn(process.execPath, script, { stdio, env: { ...process.env, ...env } });
   // SIGTERM first: a killed atelierd leaves its thumbnail Chrome running.
   t.after(async () => {
     child.kill("SIGTERM");
@@ -197,7 +198,13 @@ async function fake(t, accepts, ping = { app: "atelierd" }) {
   t.after(() => { server.closeAllConnections(); server.close(); });
   return `http://127.0.0.1:${server.address().port}`;
 }
-const sleeper = (t, more = "") => own(t, ["-e", `${more} setInterval(() => {}, 1000)`]).pid;
+/** A process that does nothing but `more`. Its pid comes once it has said that `more` ran: a signal sent before that would
+ *  end a process that has not set its handler yet. */
+async function sleeper(t, more = "") {
+  const child = own(t, ["-e", `${more} process.stdout.write("ready"); setInterval(() => {}, 1000);`], {}, ["ignore", "pipe", "ignore"]);
+  await once(child.stdout, "data");
+  return child.pid;
+}
 
 test("install stops this home's server and says so; with none running it says nothing", async (t) => {
   const app = tmp(t);
@@ -214,9 +221,9 @@ test("install leaves alone what does not show that it is this home's server", as
   const token = "a".repeat(64), other = tmp(t), theirs = await atelierd(t, other);
   const cases = {
     "another home's server": { ...theirs, token },
-    "a program that takes any token": { ui: await fake(t, () => true), token, pid: sleeper(t) },
-    "another program that answers": { ui: await fake(t, (a) => a === `Bearer ${token}`, { app: "else" }), token, pid: sleeper(t) },
-    "a stale file whose process number is in use": { ui: "http://127.0.0.1:9", token, pid: sleeper(t) },
+    "a program that takes any token": { ui: await fake(t, () => true), token, pid: await sleeper(t) },
+    "another program that answers": { ui: await fake(t, (a) => a === `Bearer ${token}`, { app: "else" }), token, pid: await sleeper(t) },
+    "a stale file whose process number is in use": { ui: "http://127.0.0.1:9", token, pid: await sleeper(t) },
     "a file that can't be read": {},
   };
   for (const [what, pf] of Object.entries(cases)) {
@@ -230,7 +237,7 @@ test("install leaves alone what does not show that it is this home's server", as
 });
 
 test("install goes on when the server does not end", async (t) => {
-  const app = tmp(t), token = "a".repeat(64), pid = sleeper(t, 'process.on("SIGTERM", () => {});');
+  const app = tmp(t), token = "a".repeat(64), pid = await sleeper(t, 'process.on("SIGTERM", () => {});');
   filePort(app, { ui: await fake(t, (a) => a === `Bearer ${token}`), token, pid });
   const [said, ...more] = await stop(app);
   assert.match(said, new RegExp(`\\(process ${pid}\\) did not end within 5 seconds`));
