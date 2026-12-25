@@ -567,7 +567,7 @@ export function deriveProgress(selected, workerNodes = []) {
   return progress;
 }
 const PROGRESS = new WeakMap();
-const CHECKS_BY = new WeakMap(); // the steps of a plan file -> whether each one's work was tested, for the step list
+const CHECKS_BY = new WeakMap(); // steps -> what the checks say of each: true (or nothing to test), false, null for none yet; for the step list
 function workOutProgress(selected, workerNodes) {
   const rawTasks = selected?.plan?.tasks;
   // tasks may be an array or a map of id -> task | title.
@@ -635,12 +635,27 @@ function workOutProgress(selected, workerNodes) {
     }));
   }
 
-  if (checks) CHECKS_BY.set(steps, checks);
+  CHECKS_BY.set(steps, checks ?? checksOf(selected, steps, tasks));
   const totalCount = steps.length;
   const doneCount = steps.filter((s) => s.status === "done").length;
   const workingCount = steps.filter((s) => s.status === "working").length;
   const pct = totalCount === 0 ? 0 : Math.round(((doneCount + workingCount * 0.35) / totalCount) * 100);
   return { steps, doneCount, totalCount, workingCount, pct: Math.min(100, pct), busy, ...(extra ? { extra } : {}) };
+}
+
+/** The posts to find results in: also what a tester without a step said before the posts the panel gets. */
+const resultPosts = (selected, posts) => [...(Array.isArray(selected?.earlierDone) ? selected.earlierDone : []), ...posts].sort((a, b) => (a?.seq ?? -1) - (b?.seq ?? -1));
+
+/**
+ * The checks of the steps of a quest without a plan file, or of its agents when it has no steps either. The plan does not
+ * say who tests what: a result has to name the step, unless only one of them builds.
+ */
+function checksOf(selected, steps, tasks) {
+  const members = selected?.members && typeof selected.members === "object" ? selected.members : {};
+  const said = resultPosts(selected, [...(Array.isArray(selected?.earlierPosts) ? selected.earlierPosts : []), ...(Array.isArray(selected?.posts) ? selected.posts : [])]);
+  const builds = steps.map((s, i) => stepTeam(selected ?? {}, String(i + 1), s.owner ? [s.owner] : []).builds);
+  const testers = builds.filter(Boolean).length === 1 ? Object.keys(members).filter((n) => isChecker(members[n])) : [];
+  return steps.map((s, i) => tasks[i]?.status === "done" || !builds[i] || stepResult(said, members, tasks.length ? i + 1 : null, [s.owner], testers).pass);
 }
 
 /**
@@ -660,8 +675,7 @@ function workOutProgress(selected, workerNodes) {
 function planStepProgress(selected, planSteps) {
   const members = selected?.members && typeof selected.members === "object" ? selected.members : {};
   const posts = [...(Array.isArray(selected?.earlierPosts) ? selected.earlierPosts : []), ...(Array.isArray(selected?.posts) ? selected.posts : [])];
-  // For results, also what a tester without a step said before the posts the panel gets.
-  const said = [...(Array.isArray(selected?.earlierDone) ? selected.earlierDone : []), ...posts].sort((a, b) => (a?.seq ?? -1) - (b?.seq ?? -1));
+  const said = resultPosts(selected, posts);
   // At work, and nothing handed in since the last brief or the failed check: what was handed in before is not this work.
   const again = (name, m, live, noAt) => {
     const from = Math.max(...[m.briefSeq, noAt].filter(Number.isFinite));
@@ -716,7 +730,7 @@ function planStepProgress(selected, planSteps) {
     busy ||= states.some((x) => x.atWork);
     const { builds, finishes } = stepTeam(selected, String(s.id ?? i + 1), workers);
     const recorded = recordedDone(selected, String(s.id ?? i + 1), builds);
-    checks.push(pass === true || !builds);
+    checks.push(!builds || pass);
     const unchecked = Boolean(selected?.plan?.rules) && pass === null && builders.length > 0 && testers.length > 0;
     const was = states.some((x) => x.blocked) ? "blocked"
       : states.some((x) => x.working && !x.trouble) ? "working"
@@ -773,8 +787,8 @@ function stepList(selected, workerNodes) {
   const steps = plan.sideQuests && !planned.length ? [] : progress.steps.map((s, i) => {
     const id = String(planned[i]?.id ?? i + 1), names = (planned[i]?.workers ?? [s.owner]).filter((n) => members[n]);
     return {
-      id, no: planned.length || fromTasks ? id : "", name: planned.length || fromTasks ? s.title : `@${s.owner}`, status: s.status, failed: Boolean(s.failed), handedIn: Boolean(s.handedIn),
-      tested: checks ? checks[i] : true, owner: selected.owners?.[id] || (planned.length ? null : s.owner), workers: names.map((name) => ({ name, does: does(members[name]) })),
+      id, no: planned.length || fromTasks ? id : "", name: planned.length || fromTasks ? s.title : `@${s.owner}`, status: s.status, failed: Boolean(s.failed) || checks[i] === false, handedIn: Boolean(s.handedIn),
+      tested: checks[i] === true, owner: selected.owners?.[id] || (planned.length ? null : s.owner), workers: names.map((name) => ({ name, does: does(members[name]) })),
     };
   });
   const list = stepRows({

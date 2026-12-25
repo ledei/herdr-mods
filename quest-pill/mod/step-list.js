@@ -90,9 +90,9 @@ export function stepRows({ is = "ok", record = null, steps = [], titles, people 
     const now = (name, does) => { const x = agentOn(name, does, people[name], paused); return numbered ? x : { ...x, who: x.mark === "rest" ? "Rests right now" : upper(x.who.replace(`@${name} `, "")) }; };
     const has = is("asks") ?? (s.status === "done" ? null : is("works") ?? is("quota") ?? is("crashed") ?? is("stuck"));
     if (has) return { ...row, ...now(has.name, numbered ? `@${has.name} ${DOES[has.does]}` : "At work") };
-    if (s.status === "done") return s.tested ? { ...row, mark: "done" } : { ...row, mark: "wait", who: "Handed in, not tested" };
+    if (s.status === "done" && s.tested) return { ...row, mark: "done" };
     if (s.failed) return { ...row, mark: "wait", who: builder ? `A check found faults in what @${builder.name} did` : "A check found faults" };
-    if (s.handedIn) return { ...row, mark: "wait", who: "Handed in, not tested" };
+    if (s.status === "done" || s.handedIn) return { ...row, mark: "wait", who: numbered ? "Handed in, not tested" : "Handed in" }; // without numbers a test can't say whose work it was
     if (builder) return { ...row, ...now(builder.name, "") };
     return { ...row, why: s.owner ? `Not started. @${s.owner} takes it` : "Not started" };
   };
