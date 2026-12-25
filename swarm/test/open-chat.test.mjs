@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createServer } from '../bin/herdr-swarm.mjs';
 import * as gate from '../lib/gate.mjs';
+import { running, standIns } from './fake/side-run.mjs';
 import { diagnoseStall, readMembers, readPlan, readPosts, readRun, updatePlan } from '../lib/store.mjs';
 
 const BIN = path.join(import.meta.dirname, '..', 'bin', 'herdr-swarm.mjs');
@@ -1148,4 +1149,123 @@ test('waiting: a sign of life dated far ahead, as after a clock jump, is none', 
   fs.writeFileSync(path.join(s.appHome, 'data', 'herdr-swarm', s.id(), 'alive-risk.json'), JSON.stringify({ pid: process.pid, at: 10 ** 13 }));
   await s.post('map', 'risk', 'one?');
   assert.equal(heard(s, 'risk').length, 1);
+});
+
+/**
+ * After the approval, with side quests: the builder of step 1 rests and its step failed the check, so it gets another round
+ * in the chat it has. While the person's pause holds, its coordinator writes to it.
+ */
+async function heldBeforeNextRound(rules = 2) {
+  const clock = { at: Date.now() };
+  const s = await running({}, { now: () => clock.at });
+  const a = standIns(s);
+  let builder;
+  for (let tested = false; !tested;) {
+    const { next } = await s.side('next', {}, 'housec');
+    tested = next.lane === 'checker';
+    const name = await a.start('housec', next);
+    if (next.lane === 'builder') builder = name;
+    if (tested) await s.post(name, `NOT VERIFIED ${a.head()} step ${next.task}\nit breaks`); else await a.work(name, next);
+  }
+  s.status(builder, 'done');
+  s.status('housec', 'done');
+  const { next } = await s.side('next', {}, 'housec');
+  if (rules !== 2) updatePlan(s.appHome, s.id, (p) => { delete p.rules; }); // only now: the step's round is set up the same way
+  await s.srv.pause(s.id, { terminal: 't77' });
+  await s.call('swarm_post', { from: 'housec', to: [builder], text: 'N1. keep the old name', kind: 'message' }, 'housec');
+  const tools = [s.make(s.members().housec.terminal), s.make(s.members()[builder].terminal), s.make('t1')];
+  const resume = () => s.srv.pause(s.id, { resume: true, terminal: 't77' });
+  return {
+    s, builder, clock, resume,
+    got: () => s.sent(builder).split('N1.').length - 1,
+    nextRound: () => s.add(builder, { step: next.task, lane: next.lane }, 'housec'),
+    look: async () => { for (const tool of tools) await tool.tick?.(); },
+    /** Resume, and hc types nothing into the builder's terminal. */
+    async refused() {
+      const its = s.members()[builder].terminal;
+      s.hooks['hc send'] = (x) => (x[1] === its ? { code: 9, stdout: '', stderr: 'blocked' } : undefined);
+      await resume();
+      s.hooks = {};
+    },
+    /** A call whose process dies at its first send of a text that `at` matches. */
+    async dies(at, call = resume) {
+      let hit;
+      const dead = new Promise((r) => { hit = r; });
+      s.hooks['hc send'] = (x) => (at.test(x[2]) ? (hit(), new Promise(() => {})) : undefined);
+      await Promise.race([call(), dead]);
+      s.hooks = {};
+    },
+  };
+}
+
+const BEFORE_IT_IS_SENT = {
+  'a dialog is open at Resume and the brief comes before the next look': async (q) => {
+    q.s.status(q.builder, 'blocked');
+    await q.refused();
+    q.s.status(q.builder, 'idle');
+    assert.equal((await q.nextRound()).again, true);
+  },
+  'the brief is given while Resume still tells the others': async (q) => {
+    const other = q.s.members().trustc.terminal;
+    let round;
+    q.s.hooks['hc send'] = async (x) => { if (x[1] === other && /resumed/.test(x[2])) round ??= await q.nextRound(); };
+    await q.resume();
+    q.s.hooks = {};
+    assert.equal(round?.again, true);
+  },
+  'Resume dies while it tells the coordinators': async (q) => {
+    await q.dies(/resumed/);
+    assert.equal((await q.nextRound()).again, true);
+    await q.look();
+    await q.resume();
+  },
+  'Resume dies while it sends the post': async (q) => {
+    await q.dies(/N1\./);
+    assert.equal((await q.nextRound()).again, true);
+    q.clock.at += 100_000; // what the dead process had claimed is free again
+  },
+};
+for (const [way, happens] of Object.entries(BEFORE_IT_IS_SENT)) {
+  test(`next brief: a held post still reaches the agent in the same chat: ${way}`, async () => {
+    const q = await heldBeforeNextRound();
+    await happens(q);
+    await q.look();
+    q.s.status(q.builder, 'done');
+    await q.look();
+    assert.deepEqual([q.got(), q.s.run().waiting, q.s.run().held], [1, [], []]);
+  });
+}
+
+test('next brief: cut off before the new brief is saved, the held post still arrives', async () => {
+  const q = await heldBeforeNextRound();
+  await q.dies(/resumed/);
+  await q.dies(/do it/, q.nextRound);
+  await q.resume();
+  await q.look();
+  assert.equal(q.got(), 1);
+});
+
+test('next brief: a new agent under an old name gets no old post, also not after its second brief', async () => {
+  for (const stays of [(q) => q.refused(), (q) => q.dies(/resumed/)]) { // in the queue, and still held by the pause
+    const q = await heldBeforeNextRound();
+    await stays(q);
+    q.s.die(q.builder);
+    assert.notEqual((await q.nextRound()).again, true, 'a new agent');
+    q.s.status(q.builder, 'done');
+    assert.equal((await q.nextRound()).again, true, 'its second brief');
+    await q.look();
+    await q.s.srv.pause(q.s.id, { terminal: 't77' });
+    await q.resume();
+    await q.look();
+    assert.equal(q.got(), 0);
+  }
+});
+
+test('next brief: without the open chat what a pause holds is saved as before', async () => {
+  const q = await heldBeforeNextRound(0);
+  await q.dies(/resumed/);
+  const held = q.s.run().held;
+  assert.equal(held.length, 1);
+  assert.equal((await q.nextRound()).again, true);
+  assert.deepEqual(q.s.run().held, held);
 });
