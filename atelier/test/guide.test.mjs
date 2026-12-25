@@ -166,10 +166,10 @@ async function install(t, app) {
 const lines = (out) => out.split("\n").filter((l) => /Atelier server/.test(l));
 /** Only the installer's last part, the script that stops: the whole installer would copy everything again, and the load
  *  from that makes pause.test's 500 ms answers come too late. */
-function stop(app) {
+function stop(app, env = {}) {
   const script = /<<'JS' \|\| true\n([\s\S]*?)\nJS\n$/.exec(read("atelier", "install-helpers.sh"))[1];
   return new Promise((ok, no) => {
-    const child = execFile(process.execPath, ["-", app], { timeout: 60000 }, (e, out) => (e ? no(e) : ok(lines(out))));
+    const child = execFile(process.execPath, ["-", app], { timeout: 60000, env: { ...process.env, ...env } }, (e, out) => (e ? no(e) : ok(lines(out))));
     child.stdin.end(script);
   });
 }
@@ -184,7 +184,13 @@ function own(t, script, env = {}, stdio = "ignore") {
   });
   return child;
 }
-async function atelierd(t, app, script = path.join(REPO, "atelier", "server", "atelierd.mjs")) {
+const serverOf = (app) => path.join(app, "atelier", "server", "atelierd.mjs");
+/** The parts of an install that a server runs from. Without them the stop has nothing to hold a process against. */
+function installed(app) {
+  for (const p of ["server", "shell", "bin/tools"]) fs.cpSync(path.join(REPO, "atelier", p), path.join(app, "atelier", p), { recursive: true });
+  return app;
+}
+async function atelierd(t, app, script = serverOf(app)) {
   const child = own(t, [script], { ATELIER_HOME: path.join(app, "data", "atelier"), ATELIER_IDLE_MS: "600000" });
   return until(async () => { const pf = portOf(app); return pf?.pid === child.pid && (await fetch(`${pf.ui}/__atelier/ping`)).ok && pf; }, "atelierd is up");
 }
@@ -209,7 +215,7 @@ async function sleeper(t, more = "") {
 test("install stops this home's server and says so; with none running it says nothing", async (t) => {
   const app = tmp(t);
   assert.deepEqual(await stop(app), []);
-  const { pid } = await atelierd(t, app);
+  const { pid } = await atelierd(t, installed(app));
   assert.deepEqual(await install(t, app), ["Stopped the old Atelier server: open canvases load again."]);
   await until(() => !alive(pid), "the server is gone");
   assert.equal(portOf(app), null);
@@ -218,7 +224,7 @@ test("install stops this home's server and says so; with none running it says no
 });
 
 test("install leaves alone what does not show that it is this home's server", async (t) => {
-  const token = "a".repeat(64), other = tmp(t), theirs = await atelierd(t, other);
+  const token = "a".repeat(64), theirs = await atelierd(t, installed(tmp(t)));
   const cases = {
     "another home's server": { ...theirs, token },
     "a program that takes any token": { ui: await fake(t, () => true), token, pid: await sleeper(t) },
@@ -227,7 +233,7 @@ test("install leaves alone what does not show that it is this home's server", as
     "a file that can't be read": {},
   };
   for (const [what, pf] of Object.entries(cases)) {
-    const app = tmp(t);
+    const app = installed(tmp(t));
     filePort(app, pf);
     const said = await stop(app);
     assert.equal(said.length, 1, what);
@@ -236,8 +242,62 @@ test("install leaves alone what does not show that it is this home's server", as
   }
 });
 
+// The port file says which process to signal, and a file can be copied, linked or out of date. In each case the process
+// it names has another home's script, or none, and has to stay.
+const WRONG = {
+  "a port file copied from another home": (t, mine, theirs) => fs.cpSync(portFile(theirs), portFile(mine)),
+  "a link to another home's port file": (t, mine, theirs) => fs.symlinkSync(portFile(theirs), portFile(mine)),
+  "a home copied while its server runs": (t, mine, theirs) => fs.cpSync(theirs, mine, { recursive: true, force: true }),
+  "this home's server with another process's number": async (t, mine) => {
+    const real = await atelierd(t, mine);
+    filePort(mine, { ...real, pid: await sleeper(t) });
+  },
+  "a program that only reads this home's server script": async (t, mine) => {
+    const real = await atelierd(t, mine), tail = spawn("/usr/bin/tail", ["-f", serverOf(mine)], { stdio: "ignore" });
+    t.after(() => tail.kill("SIGKILL"));
+    filePort(mine, { ...real, pid: tail.pid });
+  },
+};
+for (const [what, make] of Object.entries(WRONG)) {
+  test(`install signals nothing for ${what}`, async (t) => {
+    const theirs = installed(tmp(t)), mine = installed(tmp(t)), running = await atelierd(t, theirs);
+    fs.mkdirSync(path.dirname(portFile(mine)), { recursive: true });
+    await make(t, mine, theirs);
+    const named = portOf(mine).pid, said = await stop(mine);
+    assert.equal(said.length, 1, said.join("\n"));
+    assert.match(said[0], /Nothing was stopped\./);
+    assert.ok(alive(named), "the named process");
+    assert.ok(alive(running.pid), "the other home's server");
+  });
+}
+
+/** This home's server, started from the script under `from` and asked to stop through `through`, two names of one home. */
+async function stopsOwn(t, from, through) {
+  const { pid } = await atelierd(t, from, serverOf(from));
+  assert.deepEqual(await stop(through, { LC_ALL: "C" }), ["Stopped the old Atelier server: open canvases load again."]);
+  await until(() => !alive(pid), "the server is gone");
+}
+const linked = (t, app) => { const l = path.join(tmp(t), "link"); fs.symlinkSync(app, l); return l; };
+test("install stops its own server that was started through a link", async (t) => {
+  const app = installed(tmp(t));
+  await stopsOwn(t, linked(t, app), app);
+});
+test("install through a link stops its own server", async (t) => {
+  const app = installed(tmp(t));
+  await stopsOwn(t, app, linked(t, app));
+});
+test("install stops its own server in a home with spaces and å ä ö in its path", async (t) => {
+  const app = installed(path.join(tmp(t), "my own hem åäö"));
+  await stopsOwn(t, app, app);
+});
+
 test("install goes on when the server does not end", async (t) => {
-  const app = tmp(t), token = "a".repeat(64), pid = await sleeper(t, 'process.on("SIGTERM", () => {});');
+  const app = tmp(t), token = "a".repeat(64);
+  // A stand-in at this home's server script that does not end.
+  fs.mkdirSync(path.dirname(serverOf(app)), { recursive: true });
+  fs.writeFileSync(serverOf(app), 'process.on("SIGTERM", () => {}); process.stdout.write("ready"); setInterval(() => {}, 1000);');
+  const child = own(t, [serverOf(app)], {}, ["ignore", "pipe", "ignore"]), pid = child.pid;
+  await once(child.stdout, "data");
   filePort(app, { ui: await fake(t, (a) => a === `Bearer ${token}`), token, pid });
   const [said, ...more] = await stop(app);
   assert.match(said, new RegExp(`\\(process ${pid}\\) did not end within 5 seconds`));
@@ -254,11 +314,11 @@ test("after the stop, an open canvas loads in the installed server, where the vi
   for (const f of ["Main.dc.html", "Far.dc.html"]) fs.writeFileSync(path.join(dir, f), board());
   const post = async (d, p, body) => { const r = await fetch(d.ui + p, { method: "POST", headers: { authorization: `Bearer ${d.token}`, "content-type": "application/json", "x-atelier-agent": "ann" }, body: JSON.stringify(body) }); return { status: r.status, ...(await r.json()) }; };
   const chrome = await browser(t);
-  const before = await atelierd(t, app), { id } = await post(before, "/__atelier/open", { path: dir });
+  const before = await atelierd(t, installed(app)), { id } = await post(before, "/__atelier/open", { path: dir });
   const view = await chrome.open({ d: before, id }, { before: NATIVE });
 
-  assert.equal((await install(t, app)).length, 1);
-  const after = await atelierd(t, app, path.join(app, "atelier", "server", "atelierd.mjs"));
+  assert.deepEqual(await install(t, app), ["Stopped the old Atelier server: open canvases load again."]);
+  const after = await atelierd(t, app);
   await post(after, "/__atelier/open", { path: dir });
   await view.p("Page.navigate", { url: `${after.ui}/__shell/index.html?load=2#canvas=${id}` }); // ?load as the mod: the port can be the same
   await until(() => view.ev(`!!window.__atelierInit && __atelierInit(${JSON.stringify(after.token)})`), "the shell loads");
