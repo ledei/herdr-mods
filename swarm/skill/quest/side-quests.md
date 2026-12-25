@@ -91,23 +91,24 @@ You run it from start to finish: details, builders, tests, fixes, proof. The per
 
 1. **Ask for the next step** (`do: "next"`). It answers from the saved lists, so you can take over at any time with an empty chat. Do not trust your memory, or an old chat, over the lists.
 2. **Plan the details with the other coordinators,** on the board. The one Council and the one Hearth are in the main hall; there is none in your house.
-3. **Give each step its lanes,** in this order, each a different agent:
+3. **Give each step its lanes,** in this order, each a different agent. They are a team, so name them in each brief ([recipes.md](recipes.md), A team for each step):
 
    | Lane | Does | Quick | Standard, Strict |
    |---|---|---|---|
    | researcher | reads all of it, changes nothing | | yes |
    | builder | writes a failing test first, then builds | yes | yes |
    | checker | built none of it; reads the change and tests the cases | yes | yes |
-   | prover | breaks it on purpose to see the tests notice, and saves the proof | | yes |
+   | prover | tries to break it, and saves the proof ([evidence.md](evidence.md), Planted faults) | | yes |
 
    Start each with `swarm_add` and its `step` and `lane`; name and model come from the plan, `<name>-2` is a second one. For a fix use the same builder's name again: it goes on in the same chat and worktree.
 
    When the real change is riskier than planned, the level goes up by itself; `raise` does it by hand. The script adds the missing lanes and asks for the check again.
 4. **Start only what the script allows.** It says why a step waits: another step has the files, memory or quota is low, 12 agents are at work, or the person paused. Tell nobody to work around it. Coordinators are not counted among the 12, but the memory they use is.
 5. **The posts record it.** A builder commits its work and ends with `kind: "done"`: its real change goes on the list. A tester ends with its test result, with `proofs`: the files count as checked at that commit, and its `cases` (`[{ id, result, why }]`, ids from `show`) get their result. A pass needs a proof that passed at that commit. Did the side quest change files in more than one repository? Then the tester names a commit of each: `VERIFIED <commit>, <commit> step 2`.
-   **Merge before the check:** you merge your builders' branches into the main working tree, one at a time, and never while another coordinator is merging: look at `git status` first. The checker tests what is merged.
+   **Merge before the check:** you merge your builders' branches into the main working tree, one at a time, and never while another coordinator is merging: look at `git status` first. The order is: the builder's `done`, the merge, the checker, the prover. A check of unmerged work is refused. (checked)
    A case you find on the way goes on the list too. The script compares the lists with git before anything finishes. When it names a change that nobody recorded, as after a builder that died, record it and have it checked.
-6. **When a check or a case fails,** the tester says what does not work. The step goes back to a builder by itself, also when the side quest was finished already. Never record a pass to get on. A step is fixed at most twice. After that the side quest stops with the reason: the ones that build on it wait, and the others go on. Only the person gives new fixes: `reopen` with `fix: true` asks them, also when they told you themselves what is wrong, and their "#N yes" to that question opens it (`person_post`). Any other message is no yes.
+6. **When a check or a case fails,** the tester says what does not work, and the step needs its builder, checker and prover again, also when the side quest was finished. Start each with `swarm_add`, its `step` and `lane`, the builder under its own name. The builder can read the fault at once, but a `done` before that start counts for nothing. (checked) Start a checker again before it checks again: the tool takes its `VERIFIED` without that, and the step stays unfinished. Never record a pass to get on. A step is fixed at most twice (checked). After that the side quest stops with the reason: the ones that build on it wait, and the others go on. Only the person gives new fixes: `reopen` with `fix: true` asks them, also when they told you themselves what is wrong, and their "#N yes" to that question opens it (`person_post`). Any other message is no yes.
+   Only tests changed after a `VERIFIED`? Record it (`do: "change"`); a tester who built none of it gives a result on the new merged commit. In a finished side quest start checker and prover again.
 7. **Finish it** when nothing is missing. If one of its files changes or one of its cases fails later, it opens again by itself.
 8. **Then ask for the next step once more.** When another side quest is ready and has no coordinator, or a one-step task is ready, the script tells you to start it. The same when your side quest stopped, or waits for one that has lost its coordinator.
 
@@ -117,7 +118,8 @@ An agent that is stuck asks you, and stays in your house. One that needs the per
 
 - Straight to each other by `@name` on the board, not through the orchestrator.
 - Say it before you change a file another side quest has: what, why, and at which commit.
-- To `@coordinator` (the orchestrator): when your side quest is finished, when it stops, and when you two cannot agree.
+- To `@coordinator` (the orchestrator), and write it yourself, since no tool tells them: your side quest is finished, somebody is stuck, a change touches another side quest, or you need the person.
+- Only a coordinator starts agents and records a change (`do: "change"`). (checked) Merging is yours too.
 - A new idea is not work yet. Record it with `swarm_decide` (`kind: "ask"`); that is the Ideas list, and it stands in the report. To add a side quest, step or case: write it in the plan file after what is there, one idea at a time, and call `do: "add"`. The person is asked about exactly that, word for word. Anything else you changed in the plan file is named in the question by its heading, and stays not approved. After their "#<number> yes" call it again with `person_post`. Do not change the plan file in between. The rest keeps running.
 
 ## Pause
