@@ -172,3 +172,88 @@ test('rules 2: a challenger has the same limits', async () => {
   for (let i = 0; i < 10; i++) await s.post('doubter', 'map');
   await assert.rejects(s.post('doubter', 'map'), /10 Council posts/);
 });
+
+const ASKED = /You are asked to answer/;
+const INFO = /For your information/;
+/** Who got post number `seq`, and as what. */
+const reached = (s, seq, ...names) => Object.fromEntries(names.map((name) => {
+  const text = s.got(name).join('\n').split('<swarm ').find((part) => part.includes(`seq="#${seq}"`));
+  return [name, !text ? '-' : ASKED.test(text) ? 'asked' : INFO.test(text) ? 'info' : 'plain'];
+}));
+const ALL = ['coordinator', 'map', 'risk', 'ux', 'doubter'];
+/** A Council of three, with a challenger beside it. */
+const table = async () => {
+  const s = setup();
+  await s.council(['map', 'risk', 'ux'], { recipe: 'bug' });
+  await s.add('doubter', { role: 'challenger' });
+  s.sent.length = 0;
+  return s;
+};
+
+test('open chat: the named one is asked, everyone else gets it for information, challengers too', async () => {
+  const s = await table();
+  const { seq } = await s.post('map', 'risk', 'is the queue enough?');
+  assert.deepEqual(reached(s, seq, ...ALL), { coordinator: '-', map: '-', risk: 'asked', ux: 'info', doubter: 'info' });
+  assert.deepEqual([s.last().to, s.last().also], [['risk'], ['ux', 'doubter']]);
+});
+
+test('open chat: a post that names nobody, or only the coordinator, reaches the others too', async () => {
+  const s = await table();
+  const nobody = await s.post('map', [], 'the queue is one file');
+  const boss = await s.post('map', 'coordinator', 'done\nDisputed: none', 'done');
+  assert.deepEqual(reached(s, nobody.seq, ...ALL), { coordinator: '-', map: '-', risk: 'info', ux: 'info', doubter: 'info' });
+  assert.deepEqual(reached(s, boss.seq, ...ALL), { coordinator: 'plain', map: '-', risk: 'info', ux: 'info', doubter: 'info' });
+});
+
+test('open chat: a quote with names in it asks nobody', async () => {
+  const s = await table();
+  const { seq } = await s.post('map', null, 'the notes say "ask @ux about it" and I disagree');
+  assert.deepEqual(reached(s, seq, 'risk', 'ux'), { risk: 'info', ux: 'info' });
+});
+
+test('open chat: a coordinator post reaches the others when it names somebody; a line to the person wakes nobody', async () => {
+  const s = await table();
+  const named = await s.post('coordinator', 'ux', 'look at the labels');
+  assert.deepEqual(reached(s, named.seq, ...ALL), { coordinator: '-', map: 'info', risk: 'info', ux: 'asked', doubter: 'info' });
+  s.sent.length = 0;
+  await s.post('coordinator', [], 'I will ask the team');
+  assert.deepEqual(s.sent, []);
+});
+
+test('open chat: not for the person, the engine, a brief, or before a Council', async () => {
+  const s = setup();
+  await s.start(['map', 'risk']);
+  await s.post('map', 'risk');
+  assert.equal(s.last().also, undefined, 'no round yet');
+  await s.post('map', 'coordinator', 'found', 'done');
+  await s.post('risk', 'coordinator', 'found', 'done');
+  await s.call('swarm_council');
+  assert.equal(s.last().also, undefined, 'the opening is the engine');
+  await s.srv.personPost(s.id(), '@map look');
+  assert.equal(s.last().also, undefined);
+  await s.post('coordinator', 'map', 'a short brief', 'brief', { channel: 'brief' });
+  assert.equal(s.last().also, undefined);
+});
+
+test('open chat: not who was killed or left out; a newcomer under that name is in it', async () => {
+  const s = await table();
+  await s.call('swarm_kill', { name: 'risk' });
+  await s.call('swarm_council', { without: ['ux'] });
+  await s.post('map', [], 'one');
+  assert.deepEqual(s.last().also, ['doubter']);
+  await s.call('swarm_kill', { name: 'ux' });
+  await s.add('ux');
+  await s.add('late');
+  await s.post('map', [], 'two');
+  assert.deepEqual(s.last().also.sort(), ['doubter', 'late', 'ux']);
+});
+
+test('open chat: after ten posts to the coordinator alone, the next ones go to the coordinator alone and say so', async () => {
+  const s = await table();
+  for (let i = 0; i < 10; i++) await s.post('map', 'coordinator');
+  assert.deepEqual(s.last().also, ['risk', 'ux', 'doubter'], 'the tenth still reaches the others');
+  const r = await s.post('map', 'coordinator');
+  assert.match(r.note ?? '', /coordinator alone/);
+  assert.deepEqual(s.last().also, []);
+  assert.deepEqual(r.delivered.map((d) => d.target), ['coordinator']);
+});
