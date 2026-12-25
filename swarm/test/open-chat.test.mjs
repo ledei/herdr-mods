@@ -955,8 +955,10 @@ test("alarm: what an agent asks of nobody by name is the coordinator's: a questi
   assert.equal(diagnoseStall({ members, posts: [{ from: 'council', seq: 4, to: [], kind: 'message', text: 'Please wait.' }], chat }), null, 'only an agent');
 });
 
-test('alarm: what the person writes needs an answer from whom it names, whatever words it uses', async () => {
+test('alarm: what the person writes needs an answer by the words that counted before, so thanks need none', async () => {
   const { s, unread, open } = await quiet();
+  await s.srv.personPost(s.id(), 'Thank you all, good work.');
+  assert.deepEqual([await unread(), await open()], [{}, []]);
   const { seq } = await s.srv.personPost(s.id(), 'Fix step 3', { to: ['map'] });
   assert.deepEqual(await unread(), { map: [seq] });
   assert.deepEqual(await open(), [seq]);

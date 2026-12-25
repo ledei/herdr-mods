@@ -800,11 +800,16 @@ export function postNeedsAction(p) {
 
 /**
  * The same for the open chat (rules 2), where thanks need no answer: a blocked post, a brief, or a message with a question
- * mark, "please", "can you", "could you" or "needs you". What the person writes always needs one. Of the answers about a
- * version only a "change" needs one, in any words: the plan stops until the coordinator has acted on it.
+ * mark, "please", "can you", "could you" or "needs you". What the person writes is judged by the older words, so that
+ * "fix step 3" counts. Of the answers about a version only a "change" needs one, in any words: the plan stops until the
+ * coordinator has acted on it.
  */
-const asksInChat = (p) => (p.version ? p.version.verdict === 'change' : p.as_person || p.kind === 'blocked' || p.kind === 'brief'
-  || ((p.kind || 'message') === 'message' && /\?(?![\w=&/])|\b(please|can you|could you|needs? you)\b/i.test(p.text ?? '')));
+const asksInChat = (p) => {
+  if (p.version) return p.version.verdict === 'change';
+  if (p.as_person) return postNeedsAction(p);
+  return p.kind === 'blocked' || p.kind === 'brief'
+    || ((p.kind || 'message') === 'message' && /\?(?![\w=&/])|\b(please|can you|could you|needs? you)\b/i.test(p.text ?? ''));
+};
 
 /** Deterministic 0-token stall diagnosis over members, live hc states, and unread board posts. */
 /** Whether a terminal of `hc ls` still runs. hc says it in `state`; its `reason` (exited, killed, holder_lost, spawn_failed, stopped_by_restart) only says how it ended. */
