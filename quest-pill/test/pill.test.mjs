@@ -12,6 +12,7 @@ function makeEl(kind) {
       if (prop === "id") return (v) => { t.id = v; return proxy; };
       if (prop === "child") return (c) => { t.children.push(c); return proxy; };
       if (prop === "children") return (a) => { t.children.push(...a); return proxy; };
+      if (prop === "on_hover") return (fn) => { t.handlers.hover = fn; return proxy; };
       if (prop === "on_click") return (fn) => { t.handlers.click = fn; return proxy; };
       if (prop === "when") return (c, fn) => (c ? fn(proxy) : proxy);
       return (...args) => { t.calls.push([prop, ...args]); return proxy; };
@@ -76,6 +77,9 @@ async function setup() {
   return { view, cx, timers, hooks };
 }
 const flush = () => new Promise((r) => setImmediate(r));
+const click = (view, cx, id, event = { click_count: 1 }) => byId(view.render(cx), id).handlers.click(event, cx);
+/** Complete quest, and yes to its question. */
+const press = async (view, cx) => { click(view, cx, "qp-complete"); click(view, cx, "qp-complete-yes"); await flush(); };
 
 test("state 4: no quest for this chat renders nothing", async () => {
   const { view, hooks } = await setup();
@@ -114,15 +118,16 @@ test("state 2 and 3: plan complete, Complete quest runs the kill, completed hold
     globalThis.__reply = { code: 0, stdout: JSON.stringify({ ok: true, data: { removed: true } }), stderr: "" };
     const el = view.render(cx);
     assert.match(textOf(el), /Plan complete \| 2\/2 steps · Auth refactor \| Complete quest/);
-    byId(el, "qp-complete").handlers.click({}, cx);
-    await flush();
+    await press(view, cx);
     assert.deepEqual(globalThis.__exec[0], ["/h/bin/herdr-swarm", ["call", "swarm_kill", JSON.stringify({ swarm_id: "q1", name: "all" })], { timeout: 30000 }]);
     assert.match(textOf(view.render(cx)), /Quest completed \| Auth refactor removed/);
-    assert.equal(timers.after.length, 1);
-    assert.equal(timers.after[0].ms, 4000);
+    const [ask, hold] = timers.after;
+    assert.equal(timers.after.length, 2);
+    assert.equal(ask.cancelled, true, "the question's timer went with the answer");
+    assert.equal(hold.ms, 4000);
     // while the hold runs, the stale entry is ignored; the publisher drops it, then the pill hides
     delete globalThis.__shared["swarm.quest"][KEY];
-    timers.after[0].fn(cx);
+    hold.fn(cx);
     assert.equal(textOf(view.render(cx)), "", "pill hides after the hold");
     // item 4: a new quest reusing the id shows
     globalThis.__shared["swarm.quest"] = { [KEY]: quest(["working"]) };
@@ -135,8 +140,7 @@ test("refused kill keeps the pill and shows the first error line; exec failure t
   try {
     globalThis.__shared["swarm.quest"] = { [KEY]: quest(["done"]) };
     globalThis.__reply = { code: 1, stdout: JSON.stringify({ ok: false, error: "unmerged work in w1\nsecond line" }), stderr: "" };
-    byId(view.render(cx), "qp-complete").handlers.click({}, cx);
-    await flush();
+    await press(view, cx);
     let el = view.render(cx);
     assert.match(textOf(el), /Plan complete/);
     assert.equal(textOf({ __node: byId(el, "qp-error") }), "unmerged work in w1");
@@ -144,8 +148,7 @@ test("refused kill keeps the pill and shows the first error line; exec failure t
     globalThis.__reply.catch(() => {});
     // exec itself rejects
     view.busy = false;
-    byId(el, "qp-complete").handlers.click({}, cx);
-    await flush();
+    await press(view, cx);
     el = view.render(cx);
     assert.match(textOf(el), /Plan complete/);
     assert.ok(byId(el, "qp-error"));
@@ -157,11 +160,10 @@ test("close() cancels the hide timer and no timer.every is ever armed", async ()
   try {
     globalThis.__shared["swarm.quest"] = { [KEY]: quest(["done"]) };
     globalThis.__reply = { code: 0, stdout: JSON.stringify({ ok: true, data: { removed: true } }), stderr: "" };
-    byId(view.render(cx), "qp-complete").handlers.click({}, cx);
-    await flush();
-    assert.equal(timers.after[0].cancelled, false);
+    await press(view, cx);
+    assert.equal(timers.after[1].cancelled, false);
     await view.close();
-    assert.equal(timers.after[0].cancelled, true);
+    assert.equal(timers.after[1].cancelled, true);
     assert.equal(timers.every, 0);
   } finally { hooks.deregister(); }
 });
@@ -173,8 +175,7 @@ test("item 1: a reply with failed[] shows failed[0].error and disables Complete 
   try {
     globalThis.__shared["swarm.quest"] = { [KEY]: quest(["done"]) };
     globalThis.__reply = fail({ failed: [{ name: "w1", error: "could not save artifacts; worktree kept at /x\nmore" }] });
-    byId(view.render(cx), "qp-complete").handlers.click({}, cx);
-    await flush();
+    await press(view, cx);
     const el = view.render(cx);
     assert.equal(textOf({ __node: byId(el, "qp-error") }), "could not save artifacts; worktree kept at /x");
     assert.equal(byId(el, "qp-complete").handlers.click, undefined, "button is off");
@@ -190,8 +191,7 @@ test("item 1: kept[] without failed[] shows the fallback text and disables the b
   try {
     globalThis.__shared["swarm.quest"] = { [KEY]: quest(["done"]) };
     globalThis.__reply = fail({ removed: false, kept: ["/wt/w1"] });
-    byId(view.render(cx), "qp-complete").handlers.click({}, cx);
-    await flush();
+    await press(view, cx);
     const el = view.render(cx);
     assert.equal(textOf({ __node: byId(el, "qp-error") }), "Quest data was not removed");
     assert.equal(byId(el, "qp-complete").handlers.click, undefined);
@@ -223,8 +223,7 @@ test("item 5: error and open list are per quest, not per chat", async () => {
   try {
     globalThis.__shared["swarm.quest"] = { [KEY]: quest(["done"]) };
     globalThis.__reply = { code: 1, stdout: JSON.stringify({ ok: false, error: "refused" }), stderr: "" };
-    byId(view.render(cx), "qp-complete").handlers.click({}, cx);
-    await flush();
+    await press(view, cx);
     assert.ok(byId(view.render(cx), "qp-error"));
     globalThis.__shared["swarm.quest"] = { [KEY]: { ...quest(["working", "pending"]), swarmId: "q2" } };
     let el = view.render(cx);
@@ -252,8 +251,7 @@ test("item 8: Quest completed shows only in the chat that completed it; dot puls
   try {
     globalThis.__shared["swarm.quest"] = { [KEY]: quest(["done"]) };
     globalThis.__reply = { code: 0, stdout: JSON.stringify({ ok: true, data: { removed: true } }), stderr: "" };
-    byId(view.render(cx), "qp-complete").handlers.click({}, cx);
-    await flush();
+    await press(view, cx);
     view.done.key = "other|/x";
     view.hiddenSwarm = null;
     assert.doesNotMatch(textOf(view.render(cx)), /Quest completed/);
@@ -356,7 +354,6 @@ test("plan steps: a long plan step title stays the title (no owner swap); runnin
 });
 
 const reply = (code, body) => ({ code, stdout: JSON.stringify(body), stderr: "" });
-const press = async (view, cx) => { byId(view.render(cx), "qp-complete").handlers.click({}, cx); await flush(); };
 
 test("completing a quest says where its records were saved", async () => {
   const { view, cx, hooks } = await setup();
@@ -564,4 +561,82 @@ test("a plan that may end with a failed check says so and keeps the count honest
     assert.doesNotMatch(textOf(el), /4\/4|✓/);
     assert.ok(byId(el, "qp-complete"));
   } finally { hooks.deregister(); }
+});
+
+test("one press on \"Complete quest\" closes nothing before you have pressed once more", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    globalThis.__shared["swarm.quest"] = { [KEY]: quest(["done", "done"]) };
+    globalThis.__reply = reply(0, { ok: true, data: { removed: true } });
+    click(view, cx, "qp-complete");
+    await flush();
+    assert.equal(globalThis.__exec.length, 0, "the first press runs nothing");
+    let el = view.render(cx);
+    assert.match(textOf(el), /Close all agents\? \| Auth refactor \| Complete quest \| Not yet$/);
+    assert.equal(byId(el, "qp-complete"), null, "the question takes the button's place");
+
+    // The row is centred, so its buttons can move under the pointer: the second click of a double click is no answer.
+    click(view, cx, "qp-complete-yes", { click_count: 2 });
+    await flush();
+    assert.equal(globalThis.__exec.length, 0, "a double click closes nothing");
+    const no = byId(view.render(cx), "qp-not-yet");
+    assert.ok(num(no, "min_w") >= 118, "as wide as the button it lies on");
+
+    click(view, cx, "qp-not-yet");
+    el = view.render(cx);
+    assert.match(textOf(el), /Plan complete .* Complete quest$/);
+    assert.equal(globalThis.__exec.length, 0);
+
+    await press(view, cx);
+    assert.deepEqual(globalThis.__exec.map((c) => c[1][1]), ["swarm_kill"], "the second press does it, once");
+  } finally { hooks.deregister(); }
+});
+
+test("the question goes away by itself: after 6 s, when the pointer leaves, in another chat, and when the quest goes on", async () => {
+  const { view, cx, timers, hooks } = await setup();
+  const asks = () => Boolean(byId(view.render(cx), "qp-complete-yes"));
+  const ask = () => { click(view, cx, "qp-complete"); assert.ok(asks()); return timers.after.at(-1); };
+  try {
+    const entry = quest(["done"]);
+    globalThis.__shared["swarm.quest"] = { [KEY]: entry };
+    const first = ask();
+    assert.equal(first.ms, 6000);
+    first.fn(cx);
+    assert.equal(asks(), false, "after 6 s");
+
+    ask();
+    const row = byId(view.render(cx), "quest-pill");
+    row.handlers.hover(true, cx);
+    assert.ok(asks(), "the pointer is on it");
+    row.handlers.hover(false, cx);
+    assert.equal(asks(), false, "the pointer left");
+    assert.equal(timers.after.at(-1).cancelled, true);
+
+    // An old timer has no say over a newer question.
+    const old = ask();
+    click(view, cx, "qp-not-yet");
+    ask();
+    old.fn(cx);
+    assert.ok(asks());
+
+    // Another chat, also one of the same quest, and back again.
+    globalThis.__agents = [{ address: "t2", tab: "tb1" }];
+    globalThis.__shared["swarm.quest"] = { [KEY]: entry, "t2|/x": entry, "t2|": entry };
+    assert.equal(asks(), false, "another chat");
+    delete globalThis.__agents;
+    assert.equal(asks(), false, "and it is gone when you come back");
+
+    for (const next of [{ ...entry, complete: false }, { ...quest(["working"]) }, { ...entry, swarmId: "q2" }]) {
+      ask();
+      globalThis.__shared["swarm.quest"] = { [KEY]: next };
+      assert.equal(asks(), false);
+      globalThis.__shared["swarm.quest"] = { [KEY]: entry };
+      assert.equal(asks(), false, "not back by itself");
+    }
+
+    const last = ask();
+    await view.close();
+    assert.equal(last.cancelled, true, "no timer is left after close()");
+    assert.equal(globalThis.__exec.length, 0);
+  } finally { delete globalThis.__agents; hooks.deregister(); }
 });
