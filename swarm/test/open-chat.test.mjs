@@ -861,7 +861,7 @@ test("the person's receiver: given beside the text it replaces the names in it, 
     s.status('working', 'map', 'coordinator');
     const to = async (receivers) => {
       s.sent.length = 0;
-      await s.srv.personPost(s.id(), QUOTED, receivers && { to: receivers });
+      await s.srv.personPost(s.id(), QUOTED, receivers ? { to: receivers } : {});
       return [s.last().to, s.sent.map((x) => x.to), s.last().also];
     };
     const t = (...names) => names.map(s.terminal);

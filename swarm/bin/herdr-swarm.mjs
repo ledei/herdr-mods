@@ -1535,6 +1535,7 @@ export function createServer({
       logPath,
       designs: readDesigns(paths.dir),
       questDir: paths.dir,
+      expertRule: newChat(plan) && /^researcher\b/i.test(role) ? 'You are the expert on what you read: when a teammate is wrong about it, correct them' : '',
       verdictRule: newRules(plan) && !beforeApproval(plan) && isChecker(role) ? VERDICT_RULE : '',
       findingsRule: challenges ? FINDINGS_RULE : '',
       proofRule: !plan.proof || challenges || seat?.leads || seat?.lane === 'researcher' ? '' : isChecker(role) ? proofRule(plan.recipe) : BUILDER_PROOF,
@@ -1697,10 +1698,17 @@ export function createServer({
   }
 
   // The person's message from the Quest panel (CLI only, not a tool): stored as the person, always wakes the coordinator,
-  // plus the agents it names, or everyone when it names none.
-  async function runPersonPost(swarmId, text, { terminal } = {}) {
+  // plus the agents it names, or everyone when it names none. `to`: receivers chosen beside the text, which then names nobody.
+  async function runPersonPost(swarmId, text, { terminal, to } = {}) {
     refuseAgent(terminal, 'Only the person posts as the person', 'use swarm_post instead');
-    return runSwarmPost({ swarm_id: swarmId, from: PERSON, text }, { person: true });
+    const members = to === undefined ? null : readMembers(appHome, swarmId)?.members;
+    if (members) {
+      const names = ['coordinator', ...Object.keys(members).filter((n) => members[n].status !== 'killed')];
+      const wanted = Array.isArray(to) ? to.map((n) => stripAt(n).toLowerCase()) : [];
+      const unknown = wanted.filter((n) => n !== 'all' && !names.includes(n));
+      if (!wanted.length || unknown.length) throw new Error(`Not posted: ${unknown.length ? `nobody here is called ${unknown.join(', ')}` : 'no receiver was given'}. Write to ${names.join(', ')}, or all. Your text:\n${text}`);
+    }
+    return runSwarmPost({ swarm_id: swarmId, from: PERSON, text, to }, { person: true });
   }
 
   async function runSwarmPost(args, how) {
@@ -2645,6 +2653,7 @@ export function createServer({
     const held = await heldWords(id);
     if (!wake) return { ...reply, ...held };
 
+    const chat = newChat(readPlan(appHome, id));
     const text = [
       `The Council meets: ${names(reply.members)}. Discuss your findings with each other, so the plan rests on what you agree on.`,
       ...(topic ? [`To settle: ${topic}`] : []),
@@ -2653,7 +2662,8 @@ export function createServer({
       `2. Take up at least one finding of a teammate, by name (to=["name"], not the coordinator). To count, ${NAMING_RULE}. Say what you dispute and the evidence (file and line), what it changes in yours, or what is missing. "Looks good" does not count: if you agree, say what you checked.`,
       '3. When a teammate challenges you, check it and answer them. Change your mind only for evidence.',
       '4. Sign off with kind="done" to ["coordinator"]: what you agree on, the steps you recommend, and what is still disputed on ' + DISPUTED_RULE + '. If someone asks you more after that, answer them.',
-      `Read only. At most ${COUNCIL_POSTS} posts to teammates each. Still disagree after that? Say so in the Disputed line: the plan shows both sides and the coordinator chooses.`,
+      ...(chat ? ['Everyone gets every post, also one that names a teammate: the named one answers, the others add to it or stay silent. A post that comes while you work waits until your turn ends.'] : []),
+      `Read only. ${chat ? `At most ${CHAT_POSTS} posts to the others each, of at most ${CHAT_WORDS} words; long proof goes in logs/<your name>.log. A post to the coordinator is not counted.` : `At most ${COUNCIL_POSTS} posts to teammates each.`} Still disagree after that? Say so in the Disputed line: the plan shows both sides and the coordinator chooses.`,
     ].join('\n');
     const posted = await runSwarmPost({ swarm_id: id, from: 'council', to: wake, text });
     return { ...reply, ...held, delivered: posted.delivered, skipped: posted.skipped };
@@ -5102,11 +5112,11 @@ export function createServer({
     },
     {
       name: 'swarm_council',
-      desc: 'Coordinator only, before approval, once the researchers have reported: opens the Council. Every researcher gets the others\' findings, takes up at least one by number and quote in a post to the teammate who found it, then signs off to you with a "Disputed:" line; swarm_propose refuses until they have. End your turn after calling it. Called again during the round it says who is missing and wakes only a researcher that is back after without and swarm_switch. Fewer than two researchers need no Council.',
+      desc: 'Coordinator only, before approval, once the researchers have reported: opens the Council. Every researcher gets the others\' findings, takes up at least one by number and quote in a post to the teammate who found it, then signs off to you with a "Disputed:" line; swarm_propose refuses until they have. End your turn after calling it. Called again during the round it says who is missing and wakes only a researcher that is back after without and swarm_switch. Fewer than two researchers need no Council. In a rules 2 quest the Council is an open chat: every post reaches everyone, challengers too, and waits for a working agent\'s turn to end.',
       props: {
         swarm_id: { type: 'string', description: 'Target swarm id.' },
         topic: { type: 'string', description: 'Optional: the conflicts or open questions between the findings to settle. After a finished round or a proposal, a topic opens another one; during a round it is not sent and the reply says so.' },
-        without: { type: 'array', items: { type: 'string' }, description: 'Optional: names of researchers that cannot take part (stopped, out of quota). swarm_switch gives them their seat back. Once the plan has a version it excuses them, challengers too, from answering the newest one, without a new round.' },
+        without: { type: 'array', items: { type: 'string' }, description: 'Optional: names of researchers that cannot take part (stopped, out of quota), or in a rules 2 quest of a challenger that still looks, so that what the others found is released. swarm_switch gives them their seat back. Once the plan has a version it excuses them, challengers too, from answering the newest one, without a new round.' },
         reason: { type: 'string', description: 'Why, for without: needed for one that owes an answer about the plan. The person sees it with the plan.' },
       },
       required: ['swarm_id'],
@@ -5201,7 +5211,7 @@ export function createServer({
     },
     {
       name: 'swarm_post',
-      desc: 'Post a message to `board.jsonl` and wake any @mentioned teammates (or @all / @coordinator) via `hc send`.',
+      desc: 'Post a message to `board.jsonl` and wake any @mentioned teammates (or @all / @coordinator) via `hc send`. Rules 2 quest, before approval: at most 10 posts to the others per Council round, of at most 80 words each. While its Council is open everyone gets a post, the named ones are asked to answer, it waits until a working receiver\'s turn ends, and what a challenger finds goes to the coordinator alone until every challenger has answered.',
       props: {
         swarm_id: { type: 'string', description: 'Target swarm id.' },
         from: { type: 'string', description: 'Sender name (coordinator or worker name).' },
@@ -5256,7 +5266,7 @@ export function createServer({
     },
     {
       name: 'swarm_read',
-      desc: 'Read board posts since a sequence number and inspect live member states, rate limits, and 0-token stall status.',
+      desc: 'Read board posts since a sequence number and inspect live member states, rate limits, and 0-token stall status. While challengers still look, what one of them found is left out for the other agents (`withheld` counts those posts).',
       props: {
         swarm_id: { type: 'string', description: 'Target swarm id.' },
         since: { type: 'integer', minimum: 0, description: 'Return posts with seq > since (default 0).' },
@@ -5616,7 +5626,9 @@ Usage:
   herdr-swarm resume <swarm_id> [side quest] [--seen you|quota]
                                        Pause or resume the whole quest, or one side quest by id or name (the person only; not an MCP
                                        tool, refused in an agent's terminal). --seen: which pause was on the screen
-  herdr-swarm post-person <swarm_id> <text>  Post what the person typed in the Quest panel (wakes the coordinator; not an MCP tool)
+  herdr-swarm post-person <swarm_id> [--to <names>] <text>
+                                   Post what the person typed in the Quest panel (wakes the coordinator; not an MCP tool).
+                                   --to map,risk: these receive it, and the names in the text wake nobody
   herdr-swarm design <swarm_id> add --canvas <folder> --board <name> [--title <t>] [--png <file>]
                                        Record an approved design (frozen sha and snapshot); remove <slug> drops it (not an MCP tool)
   herdr-swarm models                   Show available providers & claude/agy/codex models
@@ -5688,9 +5700,10 @@ async function runCli(argv) {
   if (cmd === 'post-person') {
     // The Quest panel's message box. Not an MCP tool: agents cannot post as the person.
     try {
-      const text = argv.slice(2).join(' ').trim();
-      if (!argv[1] || !text) throw new Error('usage: herdr-swarm post-person <swarm_id> <text>');
-      const r = await srv.personPost(argv[1], text, { terminal: process.env.HC_TERMINAL_ID });
+      const to = argv[2] === '--to' ? String(argv[3] ?? '').split(',').map((n) => n.trim()).filter(Boolean) : undefined;
+      const text = argv.slice(to ? 4 : 2).join(' ').trim();
+      if (!argv[1] || !text) throw new Error('usage: herdr-swarm post-person <swarm_id> [--to <names>] <text>');
+      const r = await srv.personPost(argv[1], text, { terminal: process.env.HC_TERMINAL_ID, to });
       console.log(JSON.stringify({ ok: true, data: { seq: r.seq, mentions: r.mentions, delivered: r.delivered } }));
       return 0;
     } catch (e) {
