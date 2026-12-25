@@ -1733,6 +1733,19 @@ test("Answer to a question of the quest brings it into view, also in a folded fe
   }
 }));
 
+test("in a narrow panel a button goes below its words, never beside a squeezed line", () => panel(async (open) => {
+  const { view, show } = open(), record = RECORD();
+  record.quests.push({ id: "s2", name: "The garden", after: [] });
+  record.tasks.push({ id: "3", name: "Path", quest: "s2", after: [], rounds: 0, lanes: { builder: LANE("todo"), checker: LANE("todo") } }, { id: "4", name: "Tree", quest: "s2", after: [], rounds: 0, lanes: { builder: LANE("todo"), checker: LANE("todo") } });
+  view.stepsOpen = true;
+  const list = stepList(view, show(STEPS({ record, planSteps: null, hallView: { sideQuests: ["s1", "s2"].map((id) => ({ id, paused: { by: "you", finishing: [] } })) }, members: { bo: { ...member("bo", "worker"), live: { state: "live", status: "idle" } } } })));
+  for (const id of ["steps-ask", "steps-head-s2"]) {
+    const line = byId(list, id), words = line.children[0].__node;
+    assert.ok(line.calls.some((c) => c[0] === "flex_wrap"), id);
+    assert.ok(words.calls.find((c) => c[0] === "min_w")[1] >= 130, `${id}: its words keep room`);
+  }
+}));
+
 test("a paused side quest under PLAN: Resume at its heading or in the bar names it and resumes only that one", () => panel(async (open) => {
   const { view, show, cx, press } = open();
   const record = RECORD();

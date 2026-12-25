@@ -821,10 +821,66 @@ test("step list: Resume at a side quest's heading, and beside something red, in 
     // Two are paused and nobody works: the button says which one it ends.
     el = show(view, cx, LIST({ record: record(), members: { cy }, bo: { live: { state: "live", status: "idle" } }, hallView: { sideQuests: [one, { ...one, id: "s2" }] } }));
     assert.match(textOf(el), /^Paused \| You paused The house and 1 more \| Resume The house/);
+    const two = globalThis.__shared["swarm.quest"][KEY];
     await pressed("qp-act");
-    assert.deepEqual(await pressed("steps-resume-s2"), ["resume", "q1", "s2", "--seen", "you"]);
+    assert.match(textOf(view.render(cx)), /^Paused \| You paused The garden \| Resume \|/, "the other one is still paused");
+    assert.equal(byId(view.render(cx), "steps-resume-s2"), null, "the bar has its button now");
+    assert.deepEqual(await pressed("qp-act"), ["resume", "q1", "s2", "--seen", "you"]);
+    assert.match(textOf(view.render(cx)), /^Resumed \| The house, The garden/);
     assert.ok(!/when you resume/.test(textOf(view.render(cx))), "both go on");
+    // The other way round: first the one at its heading.
+    const again = structuredClone(two);
+    again.list.calm = "newer";
+    show(view, cx, again);
+    assert.deepEqual(await pressed("steps-resume-s2"), ["resume", "q1", "s2", "--seen", "you"]);
+    assert.match(textOf(view.render(cx)), /^Paused \| You paused The house \| Resume \|/);
+    await pressed("qp-act");
+    assert.match(textOf(view.render(cx)), /^Resumed/);
   } finally { hooks.deregister(); }
+});
+
+test("step list: with two paused while others work, one that you resume leaves the bar", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    const lane = (state, agent = null) => ({ state, agent, at: null }), names = ["The house", "The garden", "The gate"], ids = ["s1", "s2", "s3"];
+    const record = { quests: ids.map((id, i) => ({ id, name: names[i], after: [] })), tasks: ids.flatMap((id, i) => [0, 1].map((n) => ({ id: String(2 * i + n + 1), name: `Part ${2 * i + n + 1}`, quest: id, after: [], rounds: 0, lanes: { builder: i === 2 && !n ? lane("running", "bo") : lane("todo"), checker: lane("todo") } }))) };
+    globalThis.__reply = { code: 0, stdout: JSON.stringify({ ok: true, data: { paused: null } }), stderr: "" };
+    const el = show(view, cx, LIST({ record, hallView: { sideQuests: ["s1", "s2"].map((id) => ({ id, paused: { by: "you", finishing: [] } })) } }));
+    assert.match(textOf(el), /^Building \| The house and 1 more paused\. Step 5/);
+    byId(el, "quest-pill").handlers.click({}, cx);
+    for (const [id, says] of [["steps-resume-s1", /^Building \| The garden paused\. Step 5/], ["steps-resume-s2", /^Resumed \| The house, The garden/]]) {
+      byId(view.render(cx), id).handlers.click({}, cx);
+      await flush();
+      assert.match(textOf(view.render(cx)), says);
+    }
+  } finally { hooks.deregister(); }
+});
+
+test("step list: Resume is sent once for two quick presses, and Resumed is only said of its own quest", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    globalThis.__reply = { code: 0, stdout: JSON.stringify({ ok: true, data: { paused: null } }), stderr: "" };
+    const q = LIST({ hallView: { sideQuests: [], paused: { by: "you", finishing: [] } } }), press = byId(show(view, cx, q), "qp-act").handlers.click;
+    press({}, cx);
+    press({}, cx);
+    await flush();
+    assert.equal(globalThis.__exec.filter((c) => c[1][0] === "resume").length, 1);
+    assert.match(textOf(view.render(cx)), /^Resumed/);
+    assert.match(textOf(show(view, cx, { ...q, swarmId: "q2" })), /^Paused/, "another quest with the same list");
+  } finally { hooks.deregister(); }
+});
+
+test("step list: in a narrow chat the button says Resume and the words begin with the side quest", async () => {
+  const { view, cx, hooks } = await setup();
+  const before = globalThis.window;
+  try {
+    const task = (id, quest) => ({ id, name: `Part ${id}`, quest, after: [], rounds: 0, lanes: { builder: { state: "todo", agent: null, at: null } } });
+    const q = LIST({ bo: { live: { state: "live", status: "idle" } }, record: { quests: [{ id: "s1", name: "The house", after: [] }, { id: "s2", name: "The garden", after: [] }], tasks: [task("1", "s1"), task("2", "s1"), task("3", "s2"), task("4", "s2")] }, hallView: { sideQuests: ["s1", "s2"].map((id) => ({ id, paused: { by: "you", finishing: [] } })) } });
+    globalThis.window = { viewport_size: () => ({ width: 320, height: 800 }) };
+    const el = show(view, cx, q);
+    assert.match(textOf(el), /^Paused \| The house and 1 more \| Resume$/);
+    assert.equal(sayOf(byId(el, "qp-act")), "Resume The house");
+  } finally { globalThis.window = before; hooks.deregister(); }
 });
 
 test("step list: closed it is as wide as its words, open as wide as there is room", async () => {

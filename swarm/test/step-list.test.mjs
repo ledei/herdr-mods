@@ -270,17 +270,17 @@ const answers = (seq, to, approved, what = "") => decision(seq, { kind: "answere
 const TWO = () => ({ quests: [side("s1", "The attic", { stopped: { why: "Step 1 still fails after 2 fix rounds: the light" } }), side("s2", "The cellar")],
   tasks: [task(1, "s1", "done todo todo todo", { rounds: 3 }), task(2, "s1", TODO), task(3, "s1", DONE), task(4, "s2", "done running:bo todo todo"), task(5, "s2", TODO)] });
 
-test("a stopped side quest is red only while your word is needed; after a no the bar shows the rest again", () => {
+test("a stopped side quest is red only while a question to open it again is open", () => {
   const seen = (l) => [l.bar.kind, l.bar.word, l.bar.text, l.groups[0].right];
-  assert.deepEqual(seen(listOf(TWO())), ["ask", "The attic", "needs your word", "Needs your word"], "its rounds are used and nobody has answered");
   assert.deepEqual(seen(listOf({ ...TWO(), posts: [reopens(6)] })), ["ask", "A question for you", "New fix rounds?", "Needs your word"]);
-  const grey = ["work", "Building", "The attic stopped. Step 4", "Stopped"];
+  assert.deepEqual([row(listOf({ ...TWO(), posts: [reopens(6)] }), 1).mark, row(listOf({ ...TWO(), posts: [reopens(6)] }), 1).who], ["ask", "Both fix rounds are used. It needs your word."]);
+  assert.equal(listOf({ ...TWO(), openQuestions: [reopens(6)], posts: Array.from({ length: 121 }, (_, i) => post(200 + i, "bo", "message", "Goes on")) }).groups[0].right, "Needs your word", "asked long ago");
+  const grey = ["work", "Building", "The attic stopped. Step 4", "Stopped"], right = listOf(TWO());
+  assert.deepEqual([seen(right), row(right, 1).mark, row(right, 1).why, right.groups[0].why], [grey, "stop", "Stopped", "Step 1 still fails after 2 fix rounds: the light"], "nobody has asked yet");
   const no = listOf({ ...TWO(), posts: [reopens(6), answers(8, 6, false)] });
   assert.deepEqual([seen(no), row(no, 1).mark, no.total, no.calm], [grey, "stop", 5, "The attic stopped. The rest goes on."]);
-  // The question is older than the posts the panel gets: the answer names the side quest.
-  assert.deepEqual(seen(listOf({ ...TWO(), posts: [answers(200, 6, false, '"The attic" stays stopped')] })), grey);
-  // A yes gave new rounds, and those are used too: your word again.
-  assert.equal(listOf({ ...TWO(), posts: [reopens(6), answers(8, 6, true)] }).bar.kind, "ask");
+  // The question and the no are both older than the posts the panel gets.
+  assert.deepEqual(seen(listOf({ ...TWO(), posts: Array.from({ length: 121 }, (_, i) => post(200 + i, "bo", "message", "Goes on")) })), grey);
   const other = TWO();
   other.quests[0].stopped.why = "there is no phone";
   other.tasks[0].rounds = 0;
@@ -350,6 +350,19 @@ test("a test that could not be done is no fault", () => {
   assert.equal(row(list, 1).who, "The test could not be done", "without a plan file too");
 });
 
+test("a fault that was found stays a fault when a later test cannot be done, until the work is handed in again", () => {
+  const built = post(2, "bo", "done", "It is in."), says = (seq, text, from = "ti") => post(seq, from, "review", text), who1 = (...posts) => row(small({ posts: [built, ...posts] }), 1).who;
+  const fault = "A check found faults in what @bo did", none = "The test could not be done", no = says(3, "NOT VERIFIED abc1234 step 1");
+  assert.equal(who1(no, says(4, "INCONCLUSIVE abc1234 whole quest no phone")), fault);
+  assert.equal(who1(no, says(4, "INCONCLUSIVE abc1234 step 1 no phone")), fault);
+  assert.equal(who1(says(3, "NOT VERIFIED abc1234 whole quest"), says(4, "INCONCLUSIVE abc1234 step 1 no phone")), fault);
+  assert.equal(who1(no, says(4, "VERIFIED abc1234 whole quest"), says(5, "INCONCLUSIVE abc1235 whole quest")), fault, "the step itself never passed");
+  assert.equal(who1(no, post(4, "bo", "done", "Mended."), says(5, "INCONCLUSIVE abc1235 step 1 no phone")), none, "handed in again");
+  assert.equal(who1(no, post(4, "bo", "done", "Step 2 is in."), says(5, "INCONCLUSIVE abc1235 step 1 no phone")), fault, "that was another step");
+  assert.equal(who1(no, says(4, "VERIFIED abc1235 step 1"), says(5, "INCONCLUSIVE abc1236 step 1 no phone")), none, "it passed in between");
+  assert.equal(who1(no, post(4, "bo", "done", "Mended.")), fault, "handed in again says nothing about the last test");
+});
+
 test("an agent that stopped on an error does not ask you", () => {
   const bo = who({ live: { state: "live", status: "error" } });
   for (const list of [listOf({ tasks: [task(1, "s1", "done running:bo todo todo")], members: { bo } }), small({ members: { bo } })]) {
@@ -381,6 +394,23 @@ test("several paused side quests: the bar says how many, and Resume names its ow
   // Only its own agent still works, to finish: that is the pause, not work that goes on.
   list = listOf({ ...HOUSES(), members: { bo: who(), cy: who(idle) }, hallView: held(["s1"], ["bo"]) });
   assert.deepEqual([list.bar.kind, list.bar.text], ["pause", "Still finishing: @bo"]);
+});
+
+test("a side quest of one step says in its row that it is paused or stopped, or what it waits for", () => {
+  const one = (over, words = TODO, more = {}) => listOf({ quests: [side("s1", "Oil it", over), side("s2", "Paint it", { after: ["s1"] })], tasks: [task(1, "s1", words), task(2, "s2", TODO)], ...more });
+  assert.equal(row(one({}, TODO, { hallView: held(["s1"]) }), 1).why, "Paused. Not started");
+  assert.equal(row(one({ stopped: { why: "no oil" } }, "done running:bo todo todo"), 1).why, "Stopped. no oil", "its agent still works");
+  assert.equal(row(one({}), 2).why, "Waits for Oil it");
+});
+
+test("fix tries are counted up to the two there are", () => {
+  const tries = (rounds) => row(listOf({ tasks: [task(1, "s1", "done running:bo todo todo", { rounds }), task(2, "s1", TODO)] }), 1).who;
+  assert.deepEqual([tries(2), tries(3)], ["A check found faults. @bo fixes them, try 2 of 2", "@bo builds it"]);
+});
+
+test("a quest whose agents have all left has no bar of a quest at work", () => {
+  const bar = (status) => { const selected = { swarmId: "q1", coordinatorTerminal: "c", plan: PLAN, members: { bo: who({ status }) }, posts: [], recordRead: true, record: { quests: [side("s1", "The house")], tasks: [task(1, "s1", TODO)] }, planSteps: [{ id: "1", title: "Part 1", workers: [] }] }; return questSummary(selected, assignBays(selected).workers, ["c"])?.bar; };
+  assert.deepEqual([bar("working"), bar("killed")], [true, undefined]);
 });
 
 test("one side quest paused while others work: the bar stays on the work, and Resume is at its heading", () => {
