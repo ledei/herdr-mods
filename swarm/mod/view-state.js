@@ -96,7 +96,8 @@ export function planFileOf(plan) {
 export function stepOwners(text) {
   const owners = {};
   let id = null, fence = null;
-  for (const line of String(text ?? "").split("\n")) {
+  // Cleaned as the engine does before it reads (readPlanFile in bin/herdr-swarm.mjs).
+  for (const line of String(text ?? "").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split("\n")) {
     const mark = /^\s*(```|~~~)/.exec(line)?.[1];
     if (mark) { if (!fence) fence = mark; else if (mark === fence) fence = null; continue; }
     if (fence) continue;
