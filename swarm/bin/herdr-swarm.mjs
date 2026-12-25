@@ -27,6 +27,7 @@ import {
   heldAgents,
   listSwarms,
   lookAt,
+  swarmBaseDir,
   oneModel,
   parseAgyModels,
   parseMemoryPressure,
@@ -107,6 +108,10 @@ const SILENT_MS = 5 * 60_000; // so long an agent may take over a changed plan; 
 const QUIET_MS = 3 * 60_000; // so long an agent rests before it counts as silent
 const WORKED_MS = 30 * 60_000; // so long it was at work before its next silence is a new one
 const WATCH_MS = 10 * 60_000; // so long nobody has looked after a quest with side quests: another coordinator's process does
+const HAND_OVER_MS = 3000; // so often a tool process looks what waits, and says that it is there
+const ALIVE_MS = 15_000; // for so long after it said so
+const CLAIM_MS = 90_000; // a claim this old: its send never ended, so another process takes it over
+const SEND_MS = 70_000; // hc waits up to 60 s for a draft the person is writing
 const AT_REST = new Set(['done', 'blocked', 'review']); // after a post of these kinds an agent waits
 const UNDER_WAY = { MERGE_HEAD: 'merge', 'rebase-merge': 'rebase', 'rebase-apply': 'rebase', CHERRY_PICK_HEAD: 'cherry-pick', REVERT_HEAD: 'revert', sequencer: 'cherry-pick or revert' }; // git's own files -> what they mean
 const RUN_FIELDS = { setup: 'setup', cwd: 'cwd', worktree_root: 'worktreeRoot', base: 'base', auto_failover: 'autoFailover' }; // what the engine runs and where: swarm_plan's name -> the plan's
@@ -180,6 +185,7 @@ export function createServer({
   },
   slowMs = 4000,
   now = () => Date.now(),
+  pid = process.pid, // what a tool process's sign of life names
 } = {}) {
   const questLog = createQuestLog({ appHome, env, now });
   const loggedExec = questLog.wrapExec(execIn);
@@ -704,6 +710,7 @@ export function createServer({
         watchedSwarms.delete(swarmId);
         continue;
       }
+      await handOver(swarmId).catch((e) => questLog.log('status', { swarmId, why: 'hand-over', error: e.message }));
       // One process looks after a quest: the coordinator's, and in one with side quests the first of theirs when it is gone.
       const boss = plan?.sideQuests && !isLiveTerm(liveMap[membersData.coordinator?.terminal]) ? readLists(appHome, swarmId, plan).quests.map((q) => q.coordinator).find((n) => n && membersData.members[n]?.status !== 'killed' && isLiveTerm(liveMap[membersData.members[n]?.terminal])) ?? 'coordinator' : 'coordinator';
       if (plan?.sideQuests && leadHere(swarmId) !== boss) {
@@ -1849,7 +1856,7 @@ export function createServer({
       return entry;
     });
     if (entry === CHANGED) return CHANGED;
-    const sent = await deliver(swarmId, membersData, last ? { ...entry, text: `${entry.text}\n\n${last}` } : entry, { wake: !quiet });
+    const sent = await deliver(swarmId, membersData, entry, { wake: !quiet, more: last });
     if (lists) await sideTick(swarmId, { told: sent.delivered.map((d) => d.target) });
     return { swarmId, seq: entry.seq, from, mentions, ...(note ? { note } : {}), ...sent };
   }
@@ -1978,11 +1985,117 @@ export function createServer({
     return swarmEnvelope({ id: swarmId, seq: entry.seq, from: entry.from }, `${entry.text}${which}`);
   }
 
+  // ---- The open chat's queue: a post waits while its receiver's turn runs, and its own tool process hands it over ----
+
+  /** What waits for a turn to end: what an agent writes in the open chat. The person, the engine and a brief are sent at once. */
+  const waitable = (plan, members, entry) => openChat(plan) && !entry.as_person && entry.kind !== 'brief' && entry.channel !== 'brief' && (entry.from === 'coordinator' || Boolean(members[entry.from]));
+
+  const beatFile = (id, seat) => path.join(swarmPaths(appHome, id).dir, `alive-${seat}.json`);
+  /** Says that `seat`'s tool process is there. It never makes the folder of a removed quest again. */
+  function signOfLife(id, seat) {
+    const file = beatFile(id, seat);
+    try {
+      fs.writeFileSync(`${file}.${pid}`, JSON.stringify({ pid, at: now() }), { mode: 0o600 });
+      fs.renameSync(`${file}.${pid}`, file);
+    } catch {}
+  }
+  /** Whether it said so lately and its process still runs. */
+  function toolThere(id, seat) {
+    try {
+      const beat = readJson(beatFile(id, seat), null);
+      if (!beat || !(now() - beat.at < ALIVE_MS)) return false;
+      process.kill(beat.pid, 0);
+      return true;
+    } catch { return false; }
+  }
+
+  /**
+   * Sends what waits (`waiting` in run.json) to whoever is free to hear it: everything for one receiver in one `hc send`, in
+   * the board's order, claimed first and put back when the send fails. Free is one whose turn does not run, or runs and has
+   * no tool process to hand over at its end, and never one with a dialog open: hc types nothing there. `me` is the seat whose
+   * tool process calls. Older than the receiver's brief, or for one that was killed, is dropped.
+   */
+  async function handOver(id, { me = null } = {}) {
+    if (!readRun(appHome, id).waiting.length) return;
+    const terminals = await listHcTerminals();
+    const live = liveMapFrom(terminals);
+    const due = withSwarmLock(appHome, id, () => {
+      const { pause, waiting } = readRun(appHome, id);
+      const membersData = readMembers(appHome, id);
+      const posts = new Map(readPosts(appHome, id, { seqs: waiting.map((w) => w.seq) }).map((p) => [p.seq, p]));
+      const keep = waiting.filter((w) => {
+        const rec = w.to === 'coordinator' ? membersData.coordinator : membersData.members?.[w.to];
+        return posts.has(w.seq) && rec && rec.status !== 'killed' && !(w.seq < rec.briefSeq);
+      });
+      const agents = pause ? agentsNow(id, terminals, { anyway: true }) : null;
+      const mine = [];
+      for (const to of new Set(keep.map((w) => w.to))) {
+        const theirs = keep.filter((w) => w.to === to).sort((a, b) => a.seq - b.seq);
+        if (theirs.some((w) => w.claim && now() - w.claim.at < CLAIM_MS)) continue; // on its way
+        if (pause && sq.holdsWake(pause, agents, { to })) continue;
+        const { terminal } = resolveRecordTerminal(id, membersData, to, terminals);
+        const status = live[terminal]?.status;
+        if (!terminal || (terminals.length && (!isLiveTerm(live[terminal]) || status === 'blocked'))) continue;
+        if ((!terminals.length || status === 'working' || status === 'starting') && (to === me || toolThere(id, to))) continue;
+        for (const w of theirs) w.claim = { at: now() };
+        mine.push({ to, terminal, entries: theirs.map((w) => ({ post: posts.get(w.seq), more: w.more })) });
+      }
+      updateRun(appHome, id, (r) => { r.waiting = keep; });
+      return mine;
+    });
+    await Promise.all(due.map(async ({ to, terminal, entries }) => {
+      const text = entries.map(({ post, more }) => envelopeFor(id, more ? { ...post, text: `${post.text}\n\n${more}` } : post, to)).join('\n\n');
+      const r = await exec('hc', ['send', terminal, text], { timeout: SEND_MS, allowFail: true });
+      const seqs = entries.map(({ post }) => post.seq);
+      const these = (w) => w.to === to && seqs.includes(w.seq);
+      updateRun(appHome, id, (run) => {
+        if (r.code !== 0) { for (const w of run.waiting.filter(these)) delete w.claim; return; }
+        run.waiting = run.waiting.filter((w) => !these(w));
+        const lastSeq = readPosts(appHome, id).at(-1)?.seq ?? 0;
+        for (const seq of seqs) run.handed[`${seq}/${to}`] = lastSeq;
+      });
+    }));
+  }
+
+  const mySeats = new Map(); // quest -> { stamp, seat }: read again when its members.json changes
+  /** The quests in which this process's terminal, or the chat above it, has a seat. */
+  function seatsHere() {
+    const me = env.HC_TERMINAL_ID ?? chatsAbove()[0]?.terminal;
+    if (!me) return [];
+    let ids = [];
+    try { ids = fs.readdirSync(swarmBaseDir(appHome)); } catch {}
+    let mine = null;
+    const out = [];
+    for (const id of ids.filter((n) => SWARM_ID_RE.test(n))) {
+      try {
+        const stamp = `${me} ${fs.statSync(swarmPaths(appHome, id).members).mtimeMs}`;
+        if (mySeats.get(id)?.stamp !== stamp) mySeats.set(id, { stamp, seat: seatIn(id, me, mine ??= chatIdentity({ terminal: me })) });
+        const { seat } = mySeats.get(id);
+        const plan = seat && readPlan(appHome, id);
+        if (newChat(plan) && (beforeApproval(plan) || readRun(appHome, id).waiting.length)) out.push({ id, seat });
+      } catch {} // one that cannot be read stops nothing
+    }
+    return out;
+  }
+
+  /** One look of a tool process, every HAND_OVER_MS: it says that it is there, and hands over what waits. */
+  async function runHandOver() {
+    const seats = seatsHere();
+    for (const { id, seat } of seats) signOfLife(id, seat); // all first: a send can take long
+    for (const { id, seat } of seats) await handOver(id, { me: seat }).catch((e) => questLog.log('status', { swarmId: id, why: 'hand-over', error: e.message }));
+  }
+
   /** Wakes everyone a saved post reaches (`only`: just these of them); without `wake` they find it on the board. */
-  async function deliver(swarmId, membersData, entry, { wake = true, only = null } = {}) {
+  async function deliver(swarmId, membersData, entry, { wake = true, only = null, more = null } = {}) {
     const { from } = entry;
     const targets = [...new Set(only ?? [...entry.to, ...(entry.also ?? [])])].filter((target) => target !== from);
-    if (!wake) return { delivered: [], skipped: targets.map((target) => ({ target, reason: 'saved: it wakes nobody' })) };
+    if (!wake) {
+      await handOver(swarmId);
+      return { delivered: [], skipped: targets.map((target) => ({ target, reason: 'saved: it wakes nobody' })) };
+    }
+    const full = more ? { ...entry, text: `${entry.text}\n\n${more}` } : entry;
+    const waits = waitable(readPlan(appHome, swarmId), membersData.members ?? {}, entry);
+    const queued = [];
     const delivered = [];
     const skipped = [];
     const terminals = targets.length ? await listHcTerminals() : [];
@@ -2008,11 +2121,29 @@ export function createServer({
           patchRecord(swarmId, target, { pendingPrompt: undefined, setupError: undefined, status: 'working' }, rec);
         }
       }
-      const r = await exec('hc', ['send', rec.terminal, envelopeFor(swarmId, entry, target)], { timeout: 10000, allowFail: true });
+      if (waits) {
+        queued.push({ target, terminal: rec.terminal, ...(res.unresolved ? { unresolved: res.reason } : {}) });
+        continue;
+      }
+      const r = await exec('hc', ['send', rec.terminal, envelopeFor(swarmId, full, target)], { timeout: 10000, allowFail: true });
       if (r.code === 0) {
         delivered.push({ target, terminal: rec.terminal, ...(res.unresolved ? { unresolved: res.reason } : {}) });
       } else {
         skipped.push({ target, terminal: rec.terminal, ...(res.unresolved ? { unresolved: res.reason } : {}), reason: r.stderr.trim() || `exit ${r.code}` });
+      }
+    }
+
+    if (queued.length) updateRun(appHome, swarmId, (run) => {
+      for (const { target } of queued) if (!run.waiting.some((w) => w.seq === entry.seq && w.to === target)) run.waiting.push({ seq: entry.seq, to: target, ...(more ? { more } : {}) });
+    });
+    await handOver(swarmId); // also what others have waiting and no tool process of their own hands over
+    if (queued.length) {
+      const left = readRun(appHome, swarmId).waiting;
+      const live = liveMapFrom(terminals);
+      for (const d of queued) {
+        const gone = terminals.length && !isLiveTerm(live[d.terminal]);
+        const waits = left.some((w) => w.seq === entry.seq && w.to === d.target);
+        delivered.push({ ...d, ...(waits ? { waits: gone ? `waits: the terminal of @${d.target} is gone, and it gets this when it is back` : `waits until @${d.target} has finished its turn` } : {}) });
       }
     }
 
@@ -5130,6 +5261,10 @@ export function createServer({
 
   async function serveMcp() {
     watchAgain();
+    const look = () => { runHandOver().catch(() => {}); };
+    look();
+    const looking = setInterval(look, HAND_OVER_MS);
+    looking.unref?.();
     for await (const line of readline.createInterface({ input: process.stdin, crlfDelay: Infinity })) {
       if (!line.trim()) continue;
       let msg;
@@ -5142,6 +5277,7 @@ export function createServer({
       const reply = await handleJsonRpc(msg);
       if (reply) process.stdout.write(`${JSON.stringify(reply)}\n`);
     }
+    clearInterval(looking);
     if (watchdogTimer) clearInterval(watchdogTimer);
     watchdogTimer = null;
   }
@@ -5345,6 +5481,7 @@ export function createServer({
     keepRecord,
     design: runSwarmDesign,
     runWatchdogTick,
+    tick: runHandOver,
     touchWatchdog,
     watchAgain,
     stopWatchdog() {

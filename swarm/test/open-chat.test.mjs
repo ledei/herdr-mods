@@ -1,6 +1,7 @@
 // The Council as an open chat: who gets a post, when it arrives, what is held back and what the alarm counts.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +9,8 @@ import { createServer } from '../bin/herdr-swarm.mjs';
 import * as gate from '../lib/gate.mjs';
 import { readMembers, readPlan, readPosts, readRun, updatePlan } from '../lib/store.mjs';
 
+const BIN = path.join(import.meta.dirname, '..', 'bin', 'herdr-swarm.mjs');
+const FAKE = path.join(import.meta.dirname, 'fake');
 const STEPS = '# Plan\n\n### Step 1: core\n- owner: core-dev\n- owns: src/core/\n- done: tests pass\n\n## Done when\n- `npm test` ends with 0 failures\n\n## Agents\n- size: medium\n- core-dev (builder): claude opus high, because it is the riskiest part\n- check (verifier): claude opus high, because it has to find what others missed\n\n## Proof\n- Level: Quick\n- Touches: none\n\n## Eval\n1. It works.\n\n## What the Council settled\n- Agreed: one queue is enough (@map, @risk)\n- Disputed: none\n';
 
 /** A quest in a home of its own with a made-up hc, a clock the test moves, and one server per terminal. */
@@ -17,7 +20,7 @@ function setup() {
   const sent = [];
   const live = new Map([['t1', { address: 't1', state: 'live', status: 'idle', labels: {} }]]);
   // exit[terminal]: what `hc send` there ends with. hang: it never ends. turns: what is sent starts a turn.
-  const hc = { answers: true, exit: {}, hang: false, turns: false, dead: new Set() };
+  const hc = { answers: true, exit: {}, hang: false, turns: false };
   let n = 10;
   let at = 1_000_000;
   const exec = async (file, args) => {
@@ -41,7 +44,7 @@ function setup() {
     }
     return { code: 0, stdout: '', stderr: '' };
   };
-  const make = (terminal) => createServer({ appHome, exec, platform: 'darwin', watchdogMs: 0, earlyPassMs: [], now: () => at, toolAlive: () => !hc.dead.has(terminal), env: { ...process.env, HC_TERMINAL_ID: terminal } });
+  const make = (terminal, options) => createServer({ appHome, exec, platform: 'darwin', watchdogMs: 0, earlyPassMs: [], now: () => at, ...options, env: { ...process.env, HC_TERMINAL_ID: terminal } });
   const srv = make('t1');
   const planFile = path.join(tmp, 'my-plan.md');
   fs.writeFileSync(planFile, STEPS);
@@ -181,8 +184,6 @@ test('rules 2: a challenger has the same limits', async () => {
 });
 
 const ASKED = /You are asked to answer/;
-/** Posts from another agent's own server, for where that matters. */
-const make = (s, name) => ({ post: (from, to, text) => s.of(name).callTool('swarm_post', { swarm_id: s.id(), from, to: [to], text }) });
 const INFO = /For your information/;
 /** Who got post number `seq`, and as what. */
 const reached = (s, seq, ...names) => Object.fromEntries(names.map((name) => {
@@ -300,10 +301,9 @@ test('waiting: without a tool process that lives and has just said so, a working
   s.wait(16_000);
   await s.post('map', 'risk', 'its sign of life is old');
   assert.equal(s.got('risk').length, 2);
-  await s.busy('risk');
-  s.hc.dead.add(s.terminal('risk'));
-  const dead = make(s, 'ux');
-  await dead.post('map', 'risk', 'its process is gone');
+  const gone = spawnSync('true').pid; // a process that has ended
+  await s.make(s.terminal('risk'), { pid: gone }).tick();
+  await s.post('map', 'risk', 'its process is gone');
   assert.equal(s.got('risk').length, 3);
 });
 
@@ -456,6 +456,7 @@ test('pause comes first, then the queue', async () => {
   await s.busy('risk');
   await s.srv.pause(s.id(), {});
   s.status('done', 'risk');
+  s.sent.length = 0;
   await s.post('map', 'risk', 'one');
   assert.deepEqual(s.got('risk'), []);
   assert.deepEqual(waiting(s).filter((w) => w.endsWith('>risk')), [], 'held by the pause');
@@ -483,12 +484,13 @@ test('a small job and older rules keep nothing waiting', async () => {
   const s = setup();
   await s.start(['map', 'risk']);
   await s.busy('risk');
+  s.sent.length = 0;
   await s.post('map', 'risk', 'before any Council');
   assert.equal(s.got('risk').length, 1);
   assert.deepEqual(s.run().waiting, []);
 });
 
-test('measured: five researchers discuss and sign off while the others work, each gets two turns', async () => {
+test('measured: five researchers discuss and sign off while the others work: nine turns for them and one for the coordinator', async () => {
   const s = setup();
   const five = ['map', 'risk', 'ux', 'data', 'api'];
   await s.council(five);
@@ -504,7 +506,60 @@ test('measured: five researchers discuss and sign off while the others work, eac
   for (let again = 0; again < 3; again++) await s.rests(...five.filter((n) => s.live.get(s.terminal(n)).status === 'working'));
   await s.rests('coordinator');
   assert.deepEqual(waiting(s), []);
-  assert.deepEqual(five.map((n) => s.got(n).length), [2, 2, 2, 2, 2]);
+  // Besides the opening, which is one turn each. Sent one by one it would be 8 turns each, and 5 for the coordinator.
+  assert.deepEqual(five.map((n) => s.got(n).length), [2, 2, 2, 2, 1]);
   assert.equal(s.got('coordinator').length, 1);
   for (const name of five) assert.equal(seqsIn(s.got(name).join('\n')).length, 8, `${name} hears the 8 posts of the four others once`);
+});
+
+/** The quest of `s` for real processes: the made-up hc of test/fake, which keeps every terminal in a file. */
+function processes(s) {
+  const HC_DIR = path.join(s.tmp, 'hc');
+  fs.mkdirSync(HC_DIR);
+  const write = (name, status) => fs.writeFileSync(path.join(HC_DIR, `${s.terminal(name)}.json`), JSON.stringify({ address: s.terminal(name), state: 'live', status, labels: {} }));
+  const env = { ...process.env, HC_DIR, HERDR_APP_HOME: s.appHome, PATH: `${FAKE}${path.delimiter}${process.env.PATH}` };
+  const sentTo = (name) => { try { return fs.readFileSync(path.join(HC_DIR, `sent-${s.terminal(name)}`), 'utf8'); } catch { return ''; } };
+  /** One `herdr-swarm call swarm_post` in `from`'s terminal. */
+  const post = (from, to, text) => new Promise((resolve) => {
+    const kid = spawn(process.execPath, [BIN, 'call', 'swarm_post', JSON.stringify({ swarm_id: s.id(), from, to: [to], text })], { env: { ...env, HC_TERMINAL_ID: s.terminal(from) }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    for (const stream of [kid.stdout, kid.stderr]) stream.on('data', (d) => { out += d; });
+    kid.on('exit', (code) => resolve({ code, out }));
+  });
+  return { env, write, post, sentTo };
+}
+
+test('two posts at the same moment, from two processes, both wait and arrive together', async () => {
+  const s = await table();
+  const p = processes(s);
+  for (const name of ['map', 'risk', 'ux', 'coordinator']) p.write(name, name === 'risk' ? 'blocked' : 'idle');
+  const both = await Promise.all([p.post('map', 'risk', 'from map'), p.post('ux', 'risk', 'from ux')]);
+  assert.deepEqual(both.map((r) => r.code), [0, 0], both.map((r) => r.out).join('\n'));
+  assert.equal(s.run().waiting.filter((w) => w.to === 'risk').length, 2);
+  assert.equal(p.sentTo('risk'), '');
+  p.write('risk', 'done');
+  const third = await p.post('map', 'risk', 'third');
+  assert.equal(third.code, 0, third.out);
+  const heard = p.sentTo('risk');
+  assert.equal(seqsIn(heard).length, 3);
+  assert.deepEqual(seqsIn(heard), [...seqsIn(heard)].sort((a, b) => a - b));
+  assert.deepEqual(waiting(s).filter((w) => w.endsWith('>risk')), []);
+});
+
+test('a tool process without HC_TERMINAL_ID, as under Codex, finds its seat by the chat above it', async (t) => {
+  const s = await table();
+  const p = processes(s);
+  p.write('risk', 'working');
+  const go = path.join(s.tmp, 'go');
+  const env = { ...p.env };
+  delete env.HC_TERMINAL_ID;
+  const chat = spawn(process.execPath, [path.join(FAKE, 'herdr-chat-parent.mjs'), '/bin/sh', '-c', `until [ -f "${go}" ]; do sleep 0.05; done; exec "${process.execPath}" "${BIN}" mcp`], { env, stdio: ['pipe', 'ignore', 'ignore'] });
+  t.after(() => chat.stdin.end()); // the server ends with its input, and the two above it with the server
+  const chats = path.join(s.appHome, 'data', 'herdr-chat', 'chats');
+  fs.mkdirSync(chats, { recursive: true });
+  fs.writeFileSync(path.join(chats, 'c-risk.json'), JSON.stringify({ chat: 'c-risk', terminal: s.terminal('risk'), pid: chat.pid, startedAt: 1 }));
+  fs.writeFileSync(go, '');
+  const beat = path.join(s.appHome, 'data', 'herdr-swarm', s.id(), 'alive-risk.json');
+  for (let i = 0; i < 200 && !fs.existsSync(beat); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(fs.existsSync(beat), 'its first look says that it is there');
 });
