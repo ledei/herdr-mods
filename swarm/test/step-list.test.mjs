@@ -138,7 +138,7 @@ test("a stopped step is never counted, whatever its parts say, and the stop is f
   const over = { tasks: [task(1, "s1", DONE), task(2, "s1", TODO)], posts };
   assert.deepEqual([listOf(over).done, row(listOf(over), 1).mark], [0, "stop"]);
   // Without the plan file nobody says whether the step was taken up again: finished parts do, and a part taken since.
-  const parts = (words) => { const r = row(listOf({ ...over, tasks: [task(1, "s1", words), task(2, "s1", TODO)], planSteps: undefined }), 1); return r.mark; };
+  const parts = (words) => { const r = row(listOf({ ...over, tasks: [task(1, "s1", words), task(2, "s1", TODO)], planSteps: null }), 1); return r.mark; };
   assert.deepEqual([parts(DONE), parts("done todo todo todo"), parts("done running:bo todo todo")], ["done", "stop", "now"]);
   posts[0].ts = AT + 1;
   assert.equal(parts("done running:bo todo todo"), "stop", "taken before the stop");
@@ -203,14 +203,14 @@ test("not read yet and cannot be read are told apart, and neither guesses", () =
 
 test("the record is read also when the plan file is not, and a step it does not have still counts", () => {
   const tasks = [task(1, "s1", DONE), task(2, "s1", TODO)];
-  assert.deepEqual([listOf({ tasks, planSteps: undefined }).done, listOf({ tasks, planSteps: undefined }).total], [1, 2]);
+  assert.deepEqual([listOf({ tasks, planSteps: null }).done, listOf({ tasks, planSteps: null }).total], [1, 2]);
   const list = listOf({ tasks, planSteps: [...tasks.map((t) => ({ id: t.id, title: t.name, workers: [] })), { id: "3", title: "Read the rules", workers: ["scout"] }], members: { scout: who(idle, "researcher") }, owners: { 1: "", 2: "", 3: "scout" }, posts: [post(3, "scout", "done")] });
   assert.deepEqual([list.done, list.total, list.groups.at(-1).name, row(list, 3).mark], [2, 3, "Other steps", "done"]);
 });
 
 // ---- without side quests ----
 
-const small = (over = {}) => listOf({ plan: { sideQuests: undefined, ...over.plan }, record: null, recordRead: undefined, planSteps: [{ id: "1", title: "Colours", workers: ["bo", "ti"] }, { id: "2", title: "The switch", workers: [] }], members: { bo: who(idle), ti: who(idle, "tester") }, owners: { 1: "bo", 2: "" }, ...over });
+const small = (over = {}) => listOf({ record: null, recordRead: undefined, planSteps: [{ id: "1", title: "Colours", workers: ["bo", "ti"] }, { id: "2", title: "The switch", workers: [] }], members: { bo: who(idle), ti: who(idle, "tester") }, owners: { 1: "bo", 2: "" }, ...over, plan: { sideQuests: undefined, ...over.plan } });
 
 test("without side quests: no parts and no time, and work that nobody tested is not done", () => {
   const first = (over) => { const r = row(small(over), 1); return [r.mark, r.who || r.why]; };

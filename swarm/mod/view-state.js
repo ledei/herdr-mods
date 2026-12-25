@@ -1,5 +1,6 @@
 // Pure view-state derivation for the Lo-fi Quest Studio GPUI mod.
 // Zero GPUI/Herdr imports so every layout, wire, progress, and failover edge case is unit-tested in Node.
+import { soundRecord, stepRows } from "./step-list.js";
 
 export const STAGE_W = 490;
 export const STAGE_H = 294;
@@ -108,6 +109,23 @@ export function stepOwners(text) {
     if (owner) owners[id] = owner[1].replace(/[`*@]/g, "").trim().toLowerCase();
   }
   return owners;
+}
+
+/**
+ * The full name of each step of a plan's markdown file, by the step's number (the engine and its record cut a name at its
+ * first colon). Read as stepOwners does; the first heading of a number wins, and a last line without an end may be half
+ * written.
+ */
+export function stepTitles(text) {
+  const titles = {};
+  let fence = null;
+  for (const line of String(text ?? "").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split("\n").slice(0, -1)) {
+    const mark = /^\s*(```|~~~)/.exec(line)?.[1];
+    if (mark) { if (!fence) fence = mark; else if (mark === fence) fence = null; continue; }
+    const head = !fence && /^#{2,4}\s+(?:step\s*)?(\d+)\s*[.):\-]?\s*(.*?)\s*$/i.exec(line);
+    if (head) titles[head[1]] ??= head[2];
+  }
+  return titles;
 }
 
 /** Markdown for a quest with no plan file: its goal, then each worker's brief. Empty string when it has neither. */
@@ -549,6 +567,7 @@ export function deriveProgress(selected, workerNodes = []) {
   return progress;
 }
 const PROGRESS = new WeakMap();
+const CHECKS_BY = new WeakMap(); // the steps of a plan file -> whether each one's work was tested, for the step list
 function workOutProgress(selected, workerNodes) {
   const rawTasks = selected?.plan?.tasks;
   // tasks may be an array or a map of id -> task | title.
@@ -568,11 +587,11 @@ function workOutProgress(selected, workerNodes) {
   };
   const cantGoOn = (name) => Boolean(members[name] && troubleOf(selected, name, members[name]));
   let steps;
-  let extra;
+  let extra, checks;
   let busy = workerNodes.some((w) => !w.isCoordinator && atWork(members[w.name]));
   const failedOf = (name) => Boolean(members[name]) && notPassed(posts, name, members[name]);
   const planSteps = Array.isArray(selected?.planSteps) ? selected.planSteps : [];
-  if (planSteps.length) ({ steps, extra, busy } = planStepProgress(selected, planSteps));
+  if (planSteps.length) ({ steps, extra, busy, checks } = planStepProgress(selected, planSteps));
   else if (tasks.length) {
     steps = tasks.map((t, i) => {
       if (typeof t === "string") {
@@ -616,6 +635,7 @@ function workOutProgress(selected, workerNodes) {
     }));
   }
 
+  if (checks) CHECKS_BY.set(steps, checks);
   const totalCount = steps.length;
   const doneCount = steps.filter((s) => s.status === "done").length;
   const workingCount = steps.filter((s) => s.status === "working").length;
@@ -686,6 +706,7 @@ function planStepProgress(selected, planSteps) {
     });
   };
   let busy = false;
+  const checks = [];
   const steps = planSteps.map((s, i) => {
     const workers = Array.isArray(s.workers) ? s.workers : [];
     const names = workers.filter((w) => members[w]);
@@ -695,6 +716,7 @@ function planStepProgress(selected, planSteps) {
     busy ||= states.some((x) => x.atWork);
     const { builds, finishes } = stepTeam(selected, String(s.id ?? i + 1), workers);
     const recorded = recordedDone(selected, String(s.id ?? i + 1), builds);
+    checks.push(pass === true || !builds);
     const unchecked = Boolean(selected?.plan?.rules) && pass === null && builders.length > 0 && testers.length > 0;
     const was = states.some((x) => x.blocked) ? "blocked"
       : states.some((x) => x.working && !x.trouble) ? "working"
@@ -716,11 +738,58 @@ function planStepProgress(selected, planSteps) {
   });
   const inStep = new Set(planSteps.flatMap((s) => (Array.isArray(s.workers) ? s.workers : [])));
   const others = Object.keys(members).filter((n) => !inStep.has(n));
-  if (!others.length) return { steps, busy };
+  if (!others.length) return { steps, busy, checks };
   const states = others.map((n) => stateOf(n)).filter(Boolean);
   const running = states.filter((x) => x.working || x.blocked).length;
-  return { steps, busy: busy || states.some((x) => x.atWork), extra: { label: beforeApprovalStage(selected?.plan) ? "Research" : "Fix work", total: others.length, running } };
+  return { steps, checks, busy: busy || states.some((x) => x.atWork), extra: { label: beforeApprovalStage(selected?.plan) ? "Research" : "Fix work", total: others.length, running } };
 }
+
+/** What an agent does now, for the step list. */
+function doingNow(selected, name, m) {
+  if (isGone(m)) return "left";
+  const now = normalizeStatus(m);
+  if (!isClosed(m) && (m.dialog || now === "blocked")) return "asks";
+  if (now === "rate_limited") return "quota";
+  return troubleOf(selected, name, m) ?? (isClosed(m) ? "left" : now === "working" ? "works" : "rests");
+}
+
+/** The step list (step-list.js), the same for the panel and the pill. It is kept with the progress it was made from. */
+function stepList(selected, workerNodes) {
+  const progress = deriveProgress(selected, workerNodes);
+  if (LISTS.has(progress)) return LISTS.get(progress);
+  const plan = selected.plan ?? {}, members = selected.members && typeof selected.members === "object" ? selected.members : {};
+  const posts = [...(Array.isArray(selected.earlierPosts) ? selected.earlierPosts : []), ...(Array.isArray(selected.posts) ? selected.posts : [])];
+  const people = {};
+  for (const [name, m] of Object.entries(members)) {
+    if (!m) continue;
+    const state = doingNow(selected, name, m);
+    people[name] = state === "asks" ? { state, asks: m.dialog?.title ?? "", terminal: m.terminal ?? null, chatId: m.chatId ?? null, provider: m.provider ?? "claude" } : { state };
+  }
+  const stops = {};
+  for (const p of posts) if (p?.decision?.kind === "stopped") stops[p.decision.step] = { ts: p.ts, why: p.decision.why ?? "" };
+  const planned = Array.isArray(selected.planSteps) ? selected.planSteps : [], checks = CHECKS_BY.get(progress.steps);
+  const fromTasks = !planned.length && progress.steps.length > 0 && !/^worker-/.test(progress.steps[0].id);
+  const does = (m) => (isChecker(m) ? "checker" : isReader(m) ? "reader" : "builder");
+  const steps = plan.sideQuests && !planned.length ? [] : progress.steps.map((s, i) => {
+    const id = String(planned[i]?.id ?? i + 1), names = (planned[i]?.workers ?? [s.owner]).filter((n) => members[n]);
+    return {
+      id, no: planned.length || fromTasks ? id : "", name: planned.length || fromTasks ? s.title : `@${s.owner}`, status: s.status, failed: Boolean(s.failed), handedIn: Boolean(s.handedIn),
+      tested: checks ? checks[i] : true, owner: selected.owners?.[id] || (planned.length ? null : s.owner), workers: names.map((name) => ({ name, does: does(members[name]) })),
+    };
+  });
+  const list = stepRows({
+    is: !plan.sideQuests ? "ok" : soundRecord(selected.record) ? "ok" : selected.recordRead ? "bad" : "unread",
+    record: plan.sideQuests ? selected.record : null, steps, titles: selected.titles, people, stops,
+    paused: selected.hallView?.paused ?? null,
+    pausedQuests: Object.fromEntries((selected.hallView?.sideQuests ?? []).filter((q) => q?.paused).map((q) => [q.id, q.paused])),
+    asks: openAsks([...(Array.isArray(selected.openQuestions) ? selected.openQuestions : []), ...posts])
+      .map((q) => ({ seq: q.seq, what: q.decision.what ?? "", holds: Boolean(q.decision.reopens || q.decision.adds || q.decision.finish_line), quest: q.decision.reopens?.quest ?? null })),
+    extra: progress.extra ?? null, numbered: planned.length > 0 || fromTasks || Boolean(plan.sideQuests), live: !selected.readOnly && !questEnded(members),
+  });
+  LISTS.set(progress, list);
+  return list;
+}
+const LISTS = new WeakMap();
 
 const beforeApprovalStage = (plan) => ["summons", "archive", "council"].includes(plan?.stage);
 
@@ -806,7 +875,8 @@ export function questSummary(selected, workerNodes = [], chatTerminals = []) {
       canApprove: Boolean(coordTerm) && chatTerminals.includes(coordTerm),
     };
   }
-  if (!totalCount) return null;
+  const list = stepList(selected, workerNodes);
+  if (!totalCount && !list.groups.length) return null;
   const allShownDone = steps.every((s) => s.status === "done" || s.status === "stopped");
   const viaReview = steps.some((s) => s.via === "review");
   // At the Keep the coordinator has handed in the report, so a step a reviewer finished counts as done.
@@ -825,6 +895,9 @@ export function questSummary(selected, workerNodes = [], chatTerminals = []) {
     ...(extra ? { extra } : {}),
     ...(gateOf(selected.plan).stage === "keep" ? { keep: true } : {}),
     ...(selected.planSteps?.length ? { fromPlan: true } : {}),
+    list,
+    // Whether the pill draws its bar from the list: a quest at work. Before, after and at its end it says what it always said.
+    ...(!atKeep && !beforeApprovalStage(selected.plan) && !questEnded(selected.members) && !(planDone && typeof selected.plan?.stage !== "string") ? { bar: true } : {}),
   };
 }
 
@@ -915,6 +988,16 @@ export function classifyPost(post) {
   return { tag: "post", color: "#94a3b8" };
 }
 
+/**
+ * The questions still waiting for the person: what decisionsOf calls open. Not answered, and no newer question stands for it
+ * (another `adds`, or another `reopen` of the same side quest).
+ */
+function openAsks(list) {
+  const standsFor = (n, q) => n.seq > q.seq && Boolean((n.decision.adds && q.decision.adds) || (n.decision.reopens && n.decision.reopens.quest === q.decision.reopens?.quest));
+  const asks = new Map(list.filter((p) => p?.decision?.kind === "ask").map((p) => [p.seq, p])), answered = new Set(list.filter((p) => p?.decision?.kind === "answered").map((p) => p.decision.answers));
+  return [...asks.values()].filter((q) => !answered.has(q.seq) && ![...asks.values()].some((p) => standsFor(p, q)));
+}
+
 /** `open`: questions still waiting that are older than `posts`, as the snapshot sends them beside it. */
 export function filterBoardPosts(posts = [], filter = "all", now = Date.now(), open = []) {
   const list = [...(Array.isArray(open) ? open : []), ...(Array.isArray(posts) ? posts : [])];
@@ -923,11 +1006,8 @@ export function filterBoardPosts(posts = [], filter = "all", now = Date.now(), o
     : list.filter((p) => p.from === filter || (Array.isArray(p.to) && p.to.includes(filter)));
   // Oldest first (like the Atelier board), the worker's one-off brief left out.
   const rows = filtered.filter((p) => (p.kind || "message") !== "brief");
-  // A question still waiting for the person stays, however much was written after it. Open is what decisionsOf says:
-  // not answered, and no newer question stands for it (another `adds`, or another `reopen` of the same side quest).
-  const standsFor = (n, q) => n.seq > q.seq && Boolean((n.decision.adds && q.decision.adds) || (n.decision.reopens && n.decision.reopens.quest === q.decision.reopens?.quest));
-  const waits = (q) => q.decision?.kind === "ask" && !list.some((p) => (p.decision?.kind === "answered" && p.decision.answers === q.seq)
-    || (p.decision?.kind === "ask" && standsFor(p, q)));
+  // A question still waiting for the person stays, however much was written after it.
+  const open_ = new Set(openAsks(list).map((q) => q.seq)), waits = (p) => p.decision?.kind === "ask" && open_.has(p.seq);
   return [...rows.slice(0, -60).filter(waits), ...rows.slice(-60)].map((p) => {
     const cls = read(p, "class", classifyPost);
     // The person says yes to a question, so it is never cut, and it keeps its lines.
@@ -970,6 +1050,7 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
       emptyBays: STUDIO_BAYS.workers,
       overflowCount: 0,
       progress: { steps: [], doneCount: 0, totalCount: 0, workingCount: 0, pct: 0 },
+      list: stepRows({}),
       wires: [],
       posts: [],
       focused: null,
@@ -1055,6 +1136,7 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
     hallNodes,
     now: nowLine(progress, hallNodes, questEnded(selected.members)),
     progress,
+    list: stepList(selected, bays.workers),
     wires,
     posts,
     focused,
