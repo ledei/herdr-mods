@@ -489,3 +489,82 @@ test("60 steps: the rows are made fast, are plain data, and are the same at the 
   assert.deepEqual(JSON.parse(JSON.stringify(list)), list);
   assert.deepEqual(listOf({ quests, tasks }), list);
 });
+
+// ---- what no test noticed when it was broken ----
+
+test("a paused side quest says Paused also when earlier fix work is finished, and while two paused ones only finish", () => {
+  const two = [side("s1", "The house"), side("s2", "The garden")];
+  const paused = (ids, finishing = []) => ({ sideQuests: ids.map((id) => ({ id, paused: { by: "you", finishing } })) });
+  // Finished fix work is in the quest; nothing runs.
+  let list = listOf({ quests: two, tasks: [task(1, "s1", "running:bo todo todo todo"), task(2, "s2", DONE)], members: { bo: who(idle), fix: who(idle) }, hallView: paused(["s1"]) });
+  assert.deepEqual([list.bar.word, list.bar.action?.quest], ["Paused", "s1"], "fix work that is done is no work that goes on");
+  // Two paused side quests, an agent of one still finishing: nothing goes on.
+  list = listOf({ quests: two, tasks: [task(1, "s1", "running:bo todo todo todo"), task(2, "s2", "running:cy todo todo todo")], members: { bo: who(), cy: who(idle) }, hallView: paused(["s1", "s2"], ["bo"]) });
+  assert.deepEqual([list.bar.word, list.bar.text], ["Paused", "Still finishing: @bo"]);
+});
+
+test("the heading of the other steps counts the done ones, and says Done only when all are", () => {
+  const tasks = [task(1, "s1", TODO)];
+  const plan = (...ids) => [...tasks.map((t) => ({ id: t.id, title: t.name, workers: [] })), ...ids.map(([id, w]) => ({ id, title: `Read ${id}`, workers: [w] }))];
+  const members = { a: who(idle, "researcher"), b: who(idle, "researcher"), c: who(idle, "researcher") };
+  const other = (...posts) => listOf({ tasks, planSteps: plan(["2", "a"], ["3", "b"], ["4", "c"]), members, owners: { 2: "a", 3: "b", 4: "c" }, posts }).groups.at(-1);
+  let g = other(post(3, "a", "done"));
+  assert.deepEqual([g.name, g.right, g.done, g.open], ["Other steps", "1 of 3", false, true]);
+  g = other(post(3, "a", "done"), post(4, "b", "done"), post(5, "c", "done"));
+  assert.deepEqual([g.right, g.done, g.open], ["Done", true, false]);
+});
+
+test("one broken part of the record and the list says it can't be read", () => {
+  const good = () => [task(1, "s1", DONE), task(2, "s1", DONE)], quests = [side("s1", "The house")];
+  const broken = {
+    "a quest without a name": { quests: [...quests, { ...side("s2", "x"), name: undefined }], tasks: good() },
+    "a quest without after": { quests: [...quests, { ...side("s2", "x"), after: undefined }], tasks: good() },
+    "a quest without an id": { quests: [...quests, { ...side("s2", "x"), id: undefined }], tasks: good() },
+    "no quests": { quests: [], tasks: good() },
+    "no steps": { quests, tasks: [] },
+    "no list of quests": { quests: null, tasks: good() },
+    "a step without a name": { quests, tasks: [...good(), { ...task(3, "s1", TODO), name: "" }] },
+    "a step of an unknown quest": { quests, tasks: [...good(), task(3, "s9", TODO)] },
+    "a step without after": { quests, tasks: [...good(), { ...task(3, "s1", TODO), after: null }] },
+    "a step without parts": { quests, tasks: [...good(), { ...task(3, "s1", TODO), lanes: {} }] },
+    "a part in an unknown state": { quests, tasks: [...good(), { ...task(3, "s1", TODO), lanes: { builder: lane("done"), checker: lane("paused") } }] },
+    "an unknown part": { quests, tasks: [...good(), { ...task(3, "s1", TODO), lanes: { builder: lane("done"), painter: lane("done") } }] },
+  };
+  for (const [what, record] of Object.entries(broken)) {
+    const list = listOf({ record, planSteps: null });
+    assert.deepEqual([list.is, list.total, list.done], ["bad", null, null], what);
+  }
+});
+
+test("agents outside the steps that run are said so, in the bar and under the list", () => {
+  const at = (members) => listOf({ tasks: [task(1, "s1", DONE), task(2, "s1", TODO)], members });
+  let list = at({ fix: who(), more: who(idle) });
+  assert.deepEqual([list.bar.word, list.bar.text, list.extra], ["Building", "Fix work: 1 running", "Fix work: 1 running"]);
+  list = at({ fix: who(idle) });
+  assert.deepEqual([list.bar.word, list.extra], ["Waiting", "Fix work done"]);
+});
+
+test("without side quests each step shows its own name and number", () => {
+  const list = listOf({ plan: { sideQuests: undefined }, record: null, recordRead: undefined, planSteps: [{ id: "1", title: "Colours", workers: ["bo"] }, { id: "2", title: "The switch", workers: [] }], members: { bo: who(idle) }, owners: { 1: "bo", 2: "" } });
+  assert.deepEqual(rows(list).map((r) => [r.no, r.name]), [["1", "Colours"], ["2", "The switch"]]);
+});
+
+test("each kind of question that holds work turns the bar red, another only waits", () => {
+  const at = (more) => listOf({ tasks: [task(1, "s1", TODO), task(2, "s1", TODO)], posts: [decision(5, { kind: "ask", what: "May I?", why: "x", default: "no", ...more })] });
+  for (const more of [{ reopens: { quest: "s9" } }, { adds: { name: "A sound" } }, { finish_line: "another one" }]) assert.equal(at(more).bar.word, "A question for you", Object.keys(more)[0]);
+  const list = at({});
+  assert.deepEqual([list.bar.word === "A question for you", list.calm], [false, "1 question can wait"]);
+});
+
+test("a passed step whose agent works again, or whose second builder has not handed in, is not done", () => {
+  const at = (members, ...posts) => { const r = row(listOf({ plan: { sideQuests: undefined }, record: null, recordRead: undefined, planSteps: [{ id: "1", title: "Colours", workers: Object.keys(members) }], members, owners: { 1: "bo" }, posts }), 1); return [r.mark, r.who]; };
+  const built = (seq, from) => post(seq, from, "done", "It is in."), pass = post(4, "ti", "review", "VERIFIED abc1234 step 1");
+  assert.deepEqual(at({ bo: who({ ...idle, rateLimit: { message: "limit" } }), cy: who(), ti: who(idle, "tester") }, pass), ["now", "@cy builds it"], "@cy is still at work on it");
+  assert.deepEqual(at({ bo: who(idle), cy: who(idle), ti: who(idle, "tester") }, built(2, "bo")), ["rest", "@cy has it, and rests right now"], "@cy has not handed in");
+  assert.deepEqual(at({ bo: who(idle), cy: who(idle), ti: who(idle, "tester") }, built(2, "bo"), built(3, "cy")), ["wait", "Handed in, not tested"], "both have");
+});
+
+test("the step that needs a stopped one still says it waits for it", () => {
+  const list = listOf({ tasks: [task(1, "s1", DONE), task(2, "s1", TODO, { after: ["1"] })], posts: [decision(3, { kind: "stopped", step: "1", why: "The time was not measured." })] });
+  assert.deepEqual([row(list, 1).mark, list.done, row(list, 2).why], ["stop", 0, "Waits for step 1"]);
+});

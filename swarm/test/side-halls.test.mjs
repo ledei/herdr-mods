@@ -542,7 +542,7 @@ const MOCKS = {
   herdr: `const no = () => {}; export const appHome = () => "/h"; export const home = () => "/h"; export const window = () => ({ visible: true }); export const settings = () => ({ zoom: 1 });
     export const checking = () => false; export const closeOverlay = no; export const exec = async (cmd, args) => { if (globalThis.__exec) return globalThis.__exec(cmd, args); globalThis.__ran.push(args); return globalThis.__answer; };
     export const focused = () => ({ terminal: "t1" }); export const agents = () => []; export const nextCommand = () => globalThis.__command?.() ?? new Promise(no);
-    export const notify = (n) => { globalThis.__toasts.push(n); }; export const openOverlay = no; export const run = no; export const readTextFile = async () => null; export const writeTextFile = async (f, t) => { (globalThis.__wrote ||= []).push([f, t]); };
+    export const notify = (n) => { globalThis.__toasts.push(n); }; export const openOverlay = no; export const run = no; export const readTextFile = async (f) => globalThis.__files?.[f] ?? null; export const writeTextFile = async (f, t) => { (globalThis.__wrote ||= []).push([f, t]); };
     export const shared = (k) => globalThis.__shared[k] ?? null; export const setShared = (k, v) => { globalThis.__shared[k] = v; return null; };
     export const spaces = () => []; export const terminals = () => []; export const theme = () => ({}); export const watchFolder = () => globalThis.__watch?.() ?? new Promise(no);`,
 };
@@ -1785,6 +1785,29 @@ test("steps that nobody has read yet are not called unreadable", () => panel(asy
   delete next.selected.record; delete next.selected.recordRead;
   view.addStepFacts(next.selected);
   assert.match(textOf(stepList(view, show(next)).__node), /^Reading the steps/);
+}));
+
+test("when the plan file can't be read, the panel still reads the record and shows its steps, here and over the chat", () => panel(async (open) => {
+  const { view, cx } = open(), jobs = [], key = "t1|/x";
+  // Without a plan it can read, the engine sends no steps.
+  const poll = async () => {
+    const { selected } = STEPS();
+    for (const k of ["planSteps", "record", "recordRead"]) delete selected[k];
+    globalThis.__answer = answer({ ok: true, swarms: [{ swarmId: "q1" }], availableProviders: ["claude"], selected: { ...selected, coordinatorTerminal: "t1" } });
+    jobs.length = 0;
+    view.spawnRefresh({ ...cx, spawn: (f) => jobs.push(f) }, [], key);
+    await jobs.shift()(cx);
+    await new Promise((r) => setImmediate(r));
+    const { list } = view.viewState();
+    assert.deepEqual(globalThis.__shared["swarm.quest"][key].list, JSON.parse(JSON.stringify(list)));
+    return [list.is, list.total, list.groups.flatMap((g) => g.rows).map((r) => `${r.no} ${r.name}`)];
+  };
+  try {
+    globalThis.__files = { "/h/data/herdr-swarm/q1/side-quests.json": JSON.stringify(RECORD()) };
+    assert.deepEqual(await poll(), ["ok", 2, ["1 Walls", "2 Roof"]]);
+    globalThis.__files = null;
+    assert.deepEqual(await poll(), ["bad", null, []], "the record is gone too: it says so, and is not reading for good");
+  } finally { delete globalThis.__files; }
 }));
 
 test("a step taken up again reads as open also when the stop and the new start are older than the posts window", async () => {
