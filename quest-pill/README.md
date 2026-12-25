@@ -1,8 +1,19 @@
 # quest-pill
 
-A small floating pill at the top centre of the chat window that shows the quest (swarm) running for the focused chat:
-title, one progress segment per plan step (narrower when there are many, then one bar in parts by state), and `n/m`. Tap it to open the steps list below. When every step is done it
-turns green and offers **Complete quest**, which ends the swarm and removes its data. While the Council waits for the person, the pill reads **Council: plan awaiting approval**; in the coordinator's chat it has **Approve plan**, which runs `herdr-swarm approve <id>`. A chat with no quest shows nothing.
+A small floating pill at the top centre of the chat window that shows the quest (swarm) running for the focused chat.
+
+- **While the quest is built** the bar says which steps are worked on and how many of all steps are done. When something waits
+  for you it says that instead, in red, with the button for it: **Answer** opens the chat of the agent that asks (or the
+  Quest panel, for a question of the quest), **Resume** ends the pause. Tap the bar for the step list: each side quest with
+  its steps, who has which part and since when, and what a step waits for. It is the same list as under PLAN in the Quest
+  panel, which makes it and sends it here.
+- **While the Council waits for you** it reads **Council: plan awaiting approval**; in the coordinator's chat it has
+  **Approve plan**, which runs `herdr-swarm approve <id>`.
+- **When the work is in** it says so and offers **Complete quest**, which ends the swarm and removes its data.
+- A chat with no quest shows nothing. With an older Quest panel, which sends no step list, it shows the plan's steps and `n/m`.
+
+`mod/step-list.js` is an equal copy of `swarm/mod/step-list.js` (a mod can't load another mod's files); a test fails when
+the two differ. Change one and copy it over the other.
 
 Needs the swarm mod (`./install.sh swarm`), which publishes the quest state the pill reads.
 
