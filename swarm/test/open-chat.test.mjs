@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createServer } from '../bin/herdr-swarm.mjs';
 import * as gate from '../lib/gate.mjs';
-import { readMembers, readPlan, readPosts, readRun, updatePlan } from '../lib/store.mjs';
+import { diagnoseStall, readMembers, readPlan, readPosts, readRun, updatePlan } from '../lib/store.mjs';
 
 const BIN = path.join(import.meta.dirname, '..', 'bin', 'herdr-swarm.mjs');
 const FAKE = path.join(import.meta.dirname, 'fake');
@@ -781,4 +781,74 @@ test('challengers: the approval releases what is left, saved for all to read, an
   assert.ok((await reads(s, 'map')).posts.some((p) => p.seq === seq));
   await finds(s, 'poke', 'map', [{ what: 'in the code' }]);
   assert.equal(s.last().held, undefined, 'after the approval as today');
+});
+
+/** A Council of three that has nothing open, and what the stall alarm says of what is unread. */
+const quiet = async (names = ['map', 'risk', 'ux'], plan = {}) => {
+  const s = setup();
+  await s.council(names, plan);
+  for (const name of names) await s.post(name, 'coordinator', 'seen');
+  const stall = async () => (await s.call('swarm_read', { reader: 'nobody', limit: 1 })).stall;
+  await s.call('swarm_read'); // the coordinator is up to date
+  return { s, stall, unread: async () => (await stall())?.unreadMentions ?? {}, open: async () => (await stall())?.unaddressedSeqs ?? [] };
+};
+
+test('alarm: thanks need no answer, a request and a question do, and only from whom they name', async () => {
+  const { s, unread, open } = await quiet();
+  await s.post('map', 'risk', 'I agree. Thanks for the review.');
+  await s.post('map', 'risk', 'see https://example.com/a?b=1 for the run');
+  assert.deepEqual(await unread(), {});
+  const asks = [];
+  for (const text of ['Please fix line 4', 'is that right?', 'can you look', 'could you run it', 'this needs you', 'I need you here']) asks.push((await s.post('map', 'risk', text)).seq);
+  const blocked = await s.post('map', 'risk', 'stuck here', 'blocked');
+  assert.deepEqual(await unread(), { risk: [...asks, blocked.seq] }, 'not ux, who only gets them for information');
+  assert.deepEqual(await open(), [], 'the coordinator only when it is named');
+  const boss = await s.post('map', 'coordinator', 'which one?');
+  assert.deepEqual(await open(), [boss.seq]);
+});
+
+test('alarm: not after it was read, nor after a post made since it was handed over', async () => {
+  const { s, unread } = await quiet();
+  await s.busy('risk');
+  await s.post('map', 'risk', 'one?');
+  assert.deepEqual(await unread(), {}, 'it waits');
+  await s.post('risk', 'coordinator', 'still at it'); // posted before it was handed over
+  await s.rests('risk');
+  s.status('idle', 'risk');
+  assert.equal((await unread()).risk?.length, 1);
+  await s.post('risk', 'map', 'yes');
+  assert.deepEqual(await unread(), {});
+  await s.post('map', 'risk', 'two?');
+  await s.of('risk').callTool('swarm_read', { swarm_id: s.id(), reader: 'risk', status: false });
+  assert.deepEqual(await unread(), {});
+});
+
+test('alarm: a held post counts for the coordinator alone, and after its release for whom it named', async () => {
+  const s = await challenged('doubt', 'poke');
+  for (const name of ['map', 'risk']) await s.post(name, 'coordinator', 'seen');
+  await s.call('swarm_read');
+  const stall = async () => (await s.call('swarm_read', { reader: 'nobody', limit: 1 })).stall;
+  const { seq } = await finds(s, 'doubt', 'map', [{ what: 'a hole' }], 'is the lock there?');
+  assert.deepEqual((await stall()).unaddressedSeqs, [seq]);
+  assert.deepEqual((await stall()).unreadMentions, {});
+  await finds(s, 'poke');
+  assert.deepEqual((await stall()).unreadMentions, { map: [seq] });
+});
+
+test('alarm: an answer about a version never counts, and older rules count as before', async () => {
+  const answer = { from: 'map', seq: 3, to: ['coordinator'], kind: 'message', text: 'v2 change, can you fix it?', version: { n: 2 } };
+  const members = { map: { status: 'working', terminal: 't11' }, risk: { status: 'working', terminal: 't12' } };
+  const chat = { waiting: [], held: [], handed: {}, released: [] };
+  assert.equal(diagnoseStall({ members, posts: [answer], chat }), null);
+  const thanks = { from: 'map', seq: 4, to: ['risk'], kind: 'message', text: 'Thanks for the review.' };
+  assert.equal(diagnoseStall({ members, posts: [thanks], coordinatorLastReadSeq: 4, chat }), null);
+  assert.deepEqual(diagnoseStall({ members, posts: [thanks], coordinatorLastReadSeq: 4 })?.unreadMentions, { risk: [4] });
+});
+
+test('alarm: the watchdog of a rules 2 quest says nothing about thanks', async () => {
+  const { s } = await quiet();
+  await s.post('map', 'risk', 'I agree. Thanks for the review.');
+  const before = s.posts().length;
+  await s.srv.runWatchdogTick();
+  assert.deepEqual(s.posts().slice(before).filter((p) => p.kind === 'stall'), []);
 });
