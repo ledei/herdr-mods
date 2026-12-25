@@ -106,7 +106,7 @@ export function stepRows({ is = "ok", record = null, steps = [], titles, people 
     const says = q.stopped ? "Needs your word" : pausedQuests[q.id] ? "Paused" : q.reopened ? "Opened again" : "";
     if (single) {
       const [r] = list;
-      if (mine[0].name !== q.name) r.name = `${q.name}: ${r.name}`;
+      if (!mine[0].name.startsWith(q.name)) r.name = `${q.name}: ${r.name}`;
       if (r.mark === "todo" && before.length) r.why = count;
       if (says && !q.locked && r.mark !== "ask") r.why = [says, r.why].filter(Boolean).join(". ");
     }
@@ -120,7 +120,7 @@ export function stepRows({ is = "ok", record = null, steps = [], titles, people 
   const rows = groups.flatMap((g) => g.rows), counted = is === "ok" && numbered && rows.length > 0;
   const nos = (...marks) => rows.filter((r) => marks.includes(r.mark)).map((r) => r.no);
   const total = counted ? rows.length : null, done = counted ? nos("done").length : null, every = counted && done === total;
-  const atWork = numbered ? nos("now").length ? nos("now", "rest") : [] : [], stopped = numbered ? nos("stop") : [];
+  const atWork = numbered ? nos("now").length ? nos("now", "rest", "ask") : [] : [], stopped = numbered ? nos("stop") : [];
   const busy = nos("now").length > 0 || extra?.running > 0;
   const working = atWork.length ? upper(stepsIn(atWork)) : !busy ? "Nobody works right now" : numbered ? `${extra.label}: ${extra.running} running` : "";
 
@@ -181,6 +181,9 @@ export function bestOf(bg, least, colors) {
 /** `color` at `part` over `bg`, solid. */
 const tint = (bg, color, part) => { const a = rgb(bg), b = rgb(color); return a && b ? `#${a.map((v, i) => Math.round(v + (b[i] - v) * part).toString(16).padStart(2, "0")).join("")}` : bg; };
 
+/** The quiet text colour on `bg`: the theme's own, or as little stronger as it takes to be read there. */
+const softOn = (bg, t) => bestOf(bg, 4.5, [t.muted, ...[0.2, 0.4, 0.6].map((part) => tint(t.muted, t.foreground, part)), t.foreground]);
+
 const FEW = 6; // up to here one piece for each step, above it one bar
 /** The bar beside the count: steps done of all steps, so it always says what the count says. `width` null: as wide as there is room. */
 export function stepsBar(kit, t, list, width) {
@@ -198,12 +201,22 @@ export function stepsBar(kit, t, list, width) {
 const SAYS = { done: "Done", now: "At work", ask: "Waits for you", rest: "Rests", pause: "Paused", stop: "Stopped", off: "Can't go on", wait: "Between two agents", todo: "Not started" };
 const LANE_SAYS = { done: "done", now: "now", ask: "waits for you", rest: "rests", pause: "paused", off: "can't go on", todo: "not yet" };
 
+/**
+ * A Button also shows where the keyboard is after a click. So Tab, Enter and Space use the button, and the mouse presses a
+ * cover over it, which leaves no frame behind.
+ */
+export function quietButton(kit, id, button, press) {
+  return kit.div().relative().child(button.on_click((_e, cx) => press(cx)))
+    .child(kit.div().id(`${id}-press`).absolute().inset_0().cursor_pointer().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => press(cx)));
+}
+
 /** A pill-shaped button that Tab reaches. `off`: it is running, and can't be pressed again. */
 export function goButton(kit, t, id, label, says, off, press) {
-  return kit.Button.new(id).tab_index(0).accessibility_label(says).flex().items_center().justify_center().flex_none().h(28).px(14).rounded(99)
+  const button = kit.Button.new(id).tab_index(0).accessibility_label(says).flex().items_center().justify_center().flex_none().h(28).px(14).rounded(99)
     .border_1().border_color("#00000000").focus((s) => s.border_color(t.accent)).text_size(12).font_semibold()
     .bg(off ? t.raised : t.solid).text_color(off ? t.muted : t.solid_foreground)
-    .when(!off, (b) => b.cursor_pointer().hover((s) => s.opacity(0.9)).on_click((_e, cx) => press(cx))).child(label);
+    .when(!off, (b) => b.hover((s) => s.opacity(0.9))).child(label);
+  return off ? button : quietButton(kit, id, button, press).flex_none();
 }
 
 /**
@@ -213,14 +226,14 @@ export function goButton(kit, t, id, label, says, off, press) {
  */
 export function drawSteps(kit, o) {
   const { div, h_flex, v_flex, svg, Button } = kit, { t, list, folds } = o, bg = t.popover ?? t.background;
-  const quiet = bestOf(bg, 4.5, [t.muted, t.foreground]), chat = o.title != null;
+  const quiet = softOn(bg, t), chat = o.title != null;
   const chevron = (open) => svg(`${o.icons}/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(quiet);
-  const fold = (key, isOpen, label, inner) => inner(Button.new(`steps-${key}`).tab_index(0).accessibility_label(`${label}, ${isOpen ? "open" : "closed"}`)
-    .w_full().flex().items_center().cursor_pointer().border_1().border_color("#00000000").focus((s) => s.border_color(t.accent)).hover((s) => s.bg(t.raised))
-    .on_click((_e, cx) => { folds[key] = !isOpen; o.redraw(cx); }));
+  const fold = (key, isOpen, label, inner) => quietButton(kit, `steps-${key}`, inner(Button.new(`steps-${key}`).tab_index(0).accessibility_label(`${label}, ${isOpen ? "open" : "closed"}`)
+    .w_full().flex().items_center().justify_start().border_1().border_color("#00000000").focus((s) => s.border_color(t.accent)).hover((s) => s.bg(t.raised))),
+    (cx) => { folds[key] = !isOpen; o.redraw(cx); }).w_full();
 
   const mark = (kind, on) => {
-    const blue = bestOf(on, 3, [t.accent, t.foreground]), red = bestOf(on, 3, [t.blocked, t.foreground]), grey = bestOf(on, 3, [t.dim, t.muted, t.foreground]), light = bestOf(on, 4.5, [t.muted, t.foreground]);
+    const blue = bestOf(on, 3, [t.accent, t.foreground]), red = bestOf(on, 3, [t.blocked, t.foreground]), grey = bestOf(on, 3, [t.dim, t.muted, t.foreground]), light = softOn(on, t);
     const full = bestOf(on, 3, [t.done, t.foreground]);
     const edge = { done: full, now: blue, ask: red, rest: light, pause: light, off: red, wait: blue }[kind] ?? grey;
     const dot = (c) => div().w(6).h(6).rounded(99).bg(c), dash = (w, h) => div().w(w).h(h).bg(light);
@@ -236,16 +249,16 @@ export function drawSteps(kit, o) {
     const color = { done: [t.done], now: [t.foreground], ask: [t.blocked], todo: [t.dim, t.muted] }[l.is] ?? [t.muted], strong = l.is !== "done" && l.is !== "todo";
     return v_flex().id(`steps-part-${key}-${i}`).role("list_item").accessibility_label(`${l.name}: ${LANE_SAYS[l.is]}`).flex_1().when(i < parts.length - 1, (e) => e.min_w(0)).gap(4)
       .child(div().w_full().h(3).rounded(2).bg(bestOf(on, 3, [...color, t.foreground])))
-      .child(div().text_size(11).whitespace_nowrap().text_color(strong ? t.foreground : bestOf(on, 4.5, [t.muted, t.foreground])).when(strong, (e) => e.font_semibold()).child(l.name));
+      .child(div().text_size(11).whitespace_nowrap().text_color(strong ? t.foreground : softOn(on, t)).when(strong, (e) => e.font_semibold()).child(l.name));
   }));
 
   const row = (r, key) => {
     const card = Boolean(r.lanes) || ["now", "ask", "rest", "pause", "off"].includes(r.mark);
     const on = !card ? bg : r.mark === "now" ? tint(bg, t.accent, 0.09) : r.mark === "ask" ? tint(bg, t.blocked, 0.1) : tint(bg, t.foreground, 0.045);
-    const soft = bestOf(on, 4.5, [t.muted, t.foreground]), since = sinceWords(r.at, o.now), who = [r.who, since].filter(Boolean).join(", ");
+    const soft = softOn(on, t), since = sinceWords(r.at, o.now), who = [r.who, since].filter(Boolean).join(", ");
     return h_flex().id(`steps-row-${key}`).role("list_item").w_full().items_start().gap(8)
       .when(card, (e) => e.child(mark(r.mark, on)).bg(on).rounded(8).px(6).pt(8).pb(9)).when(!card, (e) => e.child(mark(r.mark, on)).px(6).py(6))
-      .when(r.no !== "", (e) => e.child(div().min_w(15).flex_none().text_right().text_size(12.5).text_color(soft).child(r.no)))
+      .when(r.no !== "", (e) => e.child(div().min_w(17).flex_none().text_right().text_size(12.5).text_color(soft).child(r.no)))
       .child(v_flex().flex_1().min_w(0)
         .child(div().w_full().text_size(12.5).text_color(r.mark === "done" ? soft : t.foreground).when(card, (e) => e.font_semibold()).child(r.name))
         .children(r.lanes ? [lanes(r.lanes, on, key)] : [])
@@ -258,12 +271,12 @@ export function drawSteps(kit, o) {
     const ready = g.rows.filter((r) => r.mark === "done"), old = named && isOpen && ready.length > 1 && ready.length < g.rows.length, all = old && folds[`${key}-old`];
     const nos = ready.map((r) => Number(r.no)), run = nos.every((n, j) => !j || n === nos[j - 1] + 1);
     const words = run ? `Steps ${nos[0]} to ${nos.at(-1)} are done` : `${ready.length} steps are done`;
-    const soft = { done: quiet }[g.done && "done"] ?? t.foreground;
+    const color = g.done ? quiet : t.foreground;
     return v_flex().id(`steps-group-${i}`).w_full().when(i > 0, (e) => e.border_t(1).border_color(t.border))
       .children(named ? [fold(key, isOpen, `${g.name}, ${g.right}`, (b) => b.min_h(34).pl(9).pr(12).py(6).gap(7)
         .child(chevron(isOpen))
-        .child(div().flex_1().min_w(0).text_size(12).text_color(soft).when(!g.done, (e) => e.font_semibold()).child(g.name))
-        .child(div().max_w("55%").text_size(11.5).text_right().text_color(quiet).child(g.right)))] : [])
+        .child(div().flex_1().min_w(0).line_height(1.4).text_size(12).text_color(color).when(!g.done, (e) => e.font_semibold()).child(g.name))
+        .child(div().max_w("55%").line_height(1.4).text_size(11.5).text_right().text_color(quiet).child(g.right)))] : [])
       .children(old ? [fold(`${key}-old`, Boolean(all), words, (b) => b.min_h(28).px(12).py(4).gap(8)
         .child(mark("done", bg)).child(div().text_size(12).text_color(quiet).child(words)).child(chevron(Boolean(all))))] : [])
       .children(isOpen ? [v_flex().id(`steps-rows-${i}`).role("list").w_full().px(6).pb(named ? 6 : 0).gap(2)
@@ -285,7 +298,7 @@ export function drawSteps(kit, o) {
     .children(list.calm ? [div().w_full().mt(!chat && list.total ? 8 : 2).text_size(12).text_color(quiet).child(list.calm)] : []);
   const body = v_flex().w_full().pt(4).pb(6).children(list.groups.map(group))
     .children(list.extra ? [div().id("steps-extra").px(12).py(6).text_size(11.5).text_color(quiet).child(list.extra)] : []);
-  return v_flex().id("steps-list").role("group").accessibility_label("The steps of the quest").w_full().text_color(t.foreground).child(top)
+  return v_flex().id("steps-list").role("group").accessibility_label("The steps of the quest").w_full().line_height(1.4).text_color(t.foreground).child(top)
     .children(list.groups.length || list.extra ? [div().relative().w_full().border_t(1).border_color(t.border)
       .child(div().id("steps-scroll").w_full().max_h(o.maxH).overflow_y_scroll().child(body))
       .children(kit.Scrollbar ? [kit.Scrollbar.vertical("steps-scroll").absolute().inset_0()] : [])] : []);

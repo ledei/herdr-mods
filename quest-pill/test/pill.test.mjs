@@ -668,14 +668,14 @@ test("step list: the bar says what is worked on and how many steps are done, and
     let el = show(view, cx, LIST());
     assert.match(textOf(el), /^Building \| Step 2 \| 1 of 4 done$/);
     assert.deepEqual([0, 1, 2, 3, 4].map((i) => Boolean(byId(el, `steps-seg-${i}`))), [true, true, true, true, false], "a piece for each step");
-    assert.equal(sayOf(byId(el, "quest-pill")), "Building, Step 2, 1 of 4 done, closed");
+    assert.equal(sayOf(byId(el, "qp-toggle")), "Building, Step 2, 1 of 4 done, closed");
     let loops = 0;
     walk(el, (n) => { loops += n.calls.filter((c) => c[0] === "loop").length; });
     assert.equal(loops, 0, "nothing moves");
     byId(el, "quest-pill").handlers.click({}, cx);
     el = view.render(cx);
     assert.match(textOf({ __node: byId(el, "qp-open") }), /Auth refactor.*The house \| 1 of 4.*Part 2 \| Read \| Build \| Test \| Final check \| @bo builds it/);
-    assert.equal(sayOf(byId(el, "quest-pill")), "Building, Step 2, 1 of 4 done, open");
+    assert.equal(sayOf(byId(el, "qp-toggle")), "Building, Step 2, 1 of 4 done, open");
     assert.equal(timers.after.length, 0);
     // Many steps: one bar. In a narrow chat: none, the count stays.
     el = show(view, cx, LIST({ steps: 60 }));

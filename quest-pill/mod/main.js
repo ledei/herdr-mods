@@ -3,7 +3,7 @@
 import { View, div, svg } from "gpui-kit";
 import { Button, Scrollbar, h_flex, v_flex } from "gpui-base";
 import { agents, appHome, closeOverlay, exec, focused, notify, openOverlay, run, setShared, settings, shared, terminals, theme } from "herdr";
-import { bestOf, drawSteps, goButton, stepsBar } from "./step-list.js";
+import { bestOf, drawSteps, goButton, quietButton, stepsBar } from "./step-list.js";
 
 const COMPLETED_MS = 4000;
 const ASK_MS = 6000; // how long "Close all agents?" waits for an answer
@@ -290,16 +290,18 @@ export default class QuestPill extends View {
     const dot = bestOf(bg, 3, [loud ? t.blocked : bar.kind === "work" || bar.kind === "done" ? t.accent : t.dim, t.muted, t.foreground]);
     const zoom = (() => { try { return settings()?.zoom || 1; } catch { return 1; } })();
     const height = (() => { try { return globalThis.window.viewport_size().height / zoom; } catch { return 800; } })();
+    const toggle = (cx) => { this.openBy[id] = !open; cx.notify(); };
+    const chevron = Button.new("qp-toggle").tab_index(0).accessibility_label([bar.word, text, count, open ? "open" : "closed"].filter(Boolean).join(", "))
+      .flex().items_center().justify_center().w(22).h(22).rounded(6).border_1().border_color("#00000000").focus((s) => s.border_color(t.accent))
+      .child(svg(`mods/quest-pill/chevron-${open ? "up" : "down"}.svg`).size(14).flex_none().text_color(quiet));
     const head = h_flex().id("qp-row").w_full().h(ROW_H).items_center().pr(act ? EDGE_PAD : 0).gap(4)
-      .child(Button.new("quest-pill").tab_index(0).accessibility_label([bar.word, text, count, open ? "open" : "closed"].filter(Boolean).join(", "))
-        .flex().flex_1().min_w(0).h(ROW_H).pl(11).pr(9).gap(9).items_center().cursor_pointer().rounded(6).border_1().border_color("#00000000").focus((s) => s.border_color(t.accent))
-        .on_click((_e, cx) => { this.openBy[id] = !open; cx.notify(); })
+      .child(h_flex().id("quest-pill").flex_1().min_w(0).h(ROW_H).pl(11).pr(5).gap(9).items_center().cursor_pointer().on_click((_e, cx) => toggle(cx))
         .child(div().id("qp-dot").w(7).h(7).rounded(99).flex_none().bg(dot))
         .child(div().flex_none().max_w("60%").truncate().text_size(12).font_semibold().text_color(t.foreground).child(bar.word))
         .child(div().id("qp-text").flex_1().min_w(0).truncate().text_size(11.5).text_color(quiet).child(text))
         .children(count && this.width >= NO_BAR_W ? [div().flex_none().child(stepsBar(KIT, t, list, ONE_BAR_W))] : [])
         .children(count ? [div().id("qp-count").flex_none().text_size(11.5).text_color(quiet).child(count)] : [])
-        .child(svg(`mods/quest-pill/chevron-${open ? "up" : "down"}.svg`).size(14).flex_none().text_color(quiet)))
+        .child(quietButton(KIT, "qp-toggle", chevron, toggle).flex_none()))
       .children(act ? [goButton(KIT, t, "qp-act", act.label, act.says, act.off, act.press)] : []);
     return v_flex().id("qp-list").w(MAX_W).max_w_full()
       .on_size_change((size, cx) => { const w = size.width / zoom; if ((w >= NO_BAR_W) !== (this.width >= NO_BAR_W)) { this.width = w; cx.notify(); } })
