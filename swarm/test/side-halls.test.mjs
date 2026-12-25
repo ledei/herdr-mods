@@ -1715,6 +1715,65 @@ test("Answer and Resume in the step list", () => panel(async (open) => {
   assert.equal(textOf(byId(stepList(view, view.render(cx)), "steps-error")), "The limit is still reached.");
 }));
 
+test("Answer to a question of the quest brings it into view, also in a folded feed", () => panel(async (open) => {
+  const { view, show, cx } = open(), to = [];
+  view.feedScroll = { scroll_to_item: (i) => to.push(i), offset: () => ({ y: 0 }), content_size: () => ({ height: 900 }), viewport_size: () => ({ height: 100 }) };
+  const at = (seq, over = {}) => ({ seq, ts: seq, from: "bo", to: [], kind: "message", text: `Post ${seq}`, ...over });
+  const ask = at(6, { from: "coordinator", kind: "decision", decision: { kind: "ask", what: "Two more rounds?", reopens: { quest: "s1" } } });
+  const snapshot = STEPS({ posts: [at(4), at(5), ask, ...Array.from({ length: 12 }, (_, i) => at(7 + i))] });
+  for (const folded of [false, true]) {
+    view.stepsOpen = true;
+    show(snapshot);
+    if (folded) view.toggleChat(view.viewState(), cx);
+    const list = stepList(view, view.render(cx));
+    to.length = 0;
+    byId(list, "steps-act").handlers.click({}, cx);
+    view.render(cx);
+    assert.equal(to.at(-1), 2, `folded ${folded}: nothing scrolls past it`);
+  }
+}));
+
+test("a paused side quest under PLAN: Resume at its heading or in the bar names it and resumes only that one", () => panel(async (open) => {
+  const { view, show, cx, press } = open();
+  const record = RECORD();
+  record.quests.push({ id: "s2", name: "The garden", after: [] });
+  record.tasks.push({ id: "3", name: "Path", quest: "s2", after: [], rounds: 0, lanes: { builder: LANE("running", "cy"), checker: LANE("todo") } }, { id: "4", name: "Tree", quest: "s2", after: [], rounds: 0, lanes: { builder: LANE("todo"), checker: LANE("todo") } });
+  const at = (cy) => STEPS({ record, planSteps: null, hallView: { sideQuests: [{ id: "s1", name: "The house", state: "working", paused: { by: "you", finishing: [] } }] }, members: { bo: { ...member("bo", "worker"), live: { state: "live", status: "idle" } }, cy: { ...member("cy", "worker"), live: { state: "live", status: cy } } } });
+  view.stepsOpen = true;
+  for (const [cy, id] of [["working", "steps-resume-s1"], ["idle", "steps-act"]]) {
+    const list = stepList(view, show(at(cy)));
+    assert.equal(label(byId(list, id)), "Resume The house");
+    globalThis.__ran.length = 0;
+    await press(list, id);
+    assert.deepEqual(globalThis.__ran[0], ["resume", "q1", "s1", "--seen", "you"], cy);
+  }
+  // A refusal of the one at the heading is said too.
+  globalThis.__answer = answer({ ok: false, error: "It is not paused." });
+  await press(stepList(view, show(at("working"))), "steps-resume-s1");
+  assert.equal(textOf(byId(stepList(view, view.render(cx)), "steps-error")), "It is not paused.");
+}));
+
+test("under PLAN: a pause beside something red, and why a side quest stopped", () => panel(async (open) => {
+  const { view, show, press } = open();
+  view.stepsOpen = true;
+  const record = RECORD();
+  record.quests[0].stopped = { why: "there is no phone" };
+  record.tasks[0].rounds = 3;
+  const list = stepList(view, show(STEPS({ record, hallView: { sideQuests: [], paused: { by: "you", finishing: [] } } })));
+  assert.match(textOf(list.__node), /The house: needs your word.*Paused.*there is no phone/);
+  await press(list, "steps-pause");
+  assert.deepEqual(globalThis.__ran.at(-1), ["resume", "q1", "--seen", "you"]);
+}));
+
+test("steps that nobody has read yet are not called unreadable", () => panel(async (open) => {
+  const { view, show } = open();
+  view.stepsOpen = true;
+  const next = STEPS();
+  delete next.selected.record; delete next.selected.recordRead;
+  view.addStepFacts(next.selected);
+  assert.match(textOf(stepList(view, show(next)).__node), /^Reading the steps/);
+}));
+
 test("a step taken up again reads as open also when the stop and the new start are older than the posts window", async () => {
   const { buildStudioViewState } = await import("../mod/view-state.js");
   const who = (name, role, over = {}) => ({ name, role, provider: "claude", workspace: role === "worker" ? "worktree" : "reviewer", terminal: `t-${name}`, status: "working", briefSeq: 1, live: { state: "live", status: "done" }, ...over });

@@ -653,9 +653,9 @@ test("the question goes away by itself: after 6 s, when the pointer leaves, in a
 
 const LIST = (over = {}) => {
   const lane = (state, agent = null) => ({ state, agent, at: null }), of = (...states) => Object.fromEntries(states.map((s, i) => [["researcher", "builder", "checker", "prover"][i], typeof s === "string" ? lane(s) : lane(...s)]));
-  const tasks = Array.from({ length: over.steps ?? 4 }, (_, i) => ({ id: String(i + 1), name: `Part ${i + 1}`, quest: "s1", after: [], rounds: 0, lanes: i === 0 ? of("done", "done", "done", "done") : i === 1 ? of("done", ["running", "bo"], "todo", "todo") : of("todo", "todo", "todo", "todo") }));
-  const selected = { swarmId: "q1", coordinatorTerminal: "t1", plan: { title: "Auth refactor", stage: "forge", rules: 1, sideQuests: true, ...over.plan }, posts: over.posts ?? [], hallView: over.hallView, recordRead: true,
-    members: { bo: { role: "worker", provider: "claude", workspace: "worktree", status: "working", briefSeq: 1, terminal: "t9", chatId: "chat9", live: { state: "live", status: "working" }, ...over.bo } },
+  const tasks = over.tasks?.(of) ?? Array.from({ length: over.steps ?? 4 }, (_, i) => ({ id: String(i + 1), name: `Part ${i + 1}`, quest: "s1", after: [], rounds: 0, lanes: i === 0 ? of("done", "done", "done", "done") : i === 1 ? of("done", ["running", "bo"], "todo", "todo") : of("todo", "todo", "todo", "todo") }));
+  const selected = { swarmId: "q1", coordinatorTerminal: "t1", plan: { title: "Auth refactor", stage: "forge", rules: 1, sideQuests: true, ...over.plan }, posts: over.posts ?? [], hallView: over.hallView, recordRead: over.recordRead ?? true,
+    members: { bo: { role: "worker", provider: "claude", workspace: "worktree", status: "working", briefSeq: 1, terminal: "t9", chatId: "chat9", live: { state: "live", status: "working" }, ...over.bo }, ...over.members },
     record: over.record === undefined ? { quests: [{ id: "s1", name: "The house", after: [] }], tasks } : over.record, planSteps: tasks.map((t) => ({ id: t.id, title: t.name, workers: t.id === "2" ? ["bo"] : [] })) };
   // As it reaches the pill: through shared state, so as plain data.
   return JSON.parse(JSON.stringify(questSummary(selected, assignBays(selected).workers, ["t1"])));
@@ -681,7 +681,7 @@ test("step list: the bar says what is worked on and how many steps are done, and
     // Many steps: one bar. In a narrow chat: none, the count stays.
     el = show(view, cx, LIST({ steps: 60 }));
     assert.ok(byId(el, "steps-seg") && !byId(el, "steps-seg-0"));
-    const wide = (el) => byId(el, "qp-list").calls.find((c) => c[0] === "w")[1];
+    const wide = (el) => byId(el, "qp-list").calls.find((c) => c[0] === "w")[1]; // the list is open
     const chat = { id: "main", type: "block", content: { tab: "active" } }, layoutWith = (panel) => ({ id: "root", type: "row", children: [{ id: "side", type: "column", size: { px: 268 } },
       { id: "work", type: "column", children: [{ id: "tabs", type: "block", size: { px: 46 } }, { id: "sheet", type: "row", gap: 1, children: [chat, panel, { id: "gone", type: "block", size: { px: 500 }, hidden: true }] }] }] });
     const had = globalThis.window;
@@ -775,11 +775,13 @@ test("step list: Resume says whose pause it saw, then Resumed until there is new
     await press({ ok: true, data: { paused: null } });
     assert.deepEqual(globalThis.__exec.at(-1)[1], ["resume", "q1", "--seen", "quota"]);
     assert.match(textOf(view.render(cx)), /^Resumed/);
-    // Nothing newer comes: it does not say Resumed for ever.
-    const last = timers.after.at(-1);
-    assert.equal(last.ms, 15000);
-    last.fn(cx);
-    assert.match(textOf(view.render(cx)), /^Paused/);
+    // Nothing newer comes, for example with the Quest panel closed: it stays, on no timer, and no row says it rests until you resume.
+    assert.equal(timers.after.length, 0);
+    byId(view.render(cx), "quest-pill").handlers.click({}, cx);
+    assert.match(textOf(view.render(cx)), /^Resumed.*@bo goes on(?! when)/);
+    byId(view.render(cx), "quest-pill").handlers.click({}, cx);
+    show(view, cx, LIST());
+    show(view, cx, paused("you"));
     await press({ ok: false, error: "The limit is still reached." });
     assert.match(textOf(view.render(cx)), /Paused.*The limit is still reached\./);
     // One side quest alone.
@@ -787,8 +789,65 @@ test("step list: Resume says whose pause it saw, then Resumed until there is new
     assert.match(textOf(show(view, cx, one)), /^Paused \| You paused The house \| Resume/);
     await press({ ok: true, data: { paused: null } });
     assert.deepEqual(globalThis.__exec.at(-1)[1], ["resume", "q1", "s1", "--seen", "you"]);
+    assert.match(textOf(view.render(cx)), /^Resumed \| The house/);
     await view.close();
-    assert.ok(timers.after.every((h) => h.cancelled || h === last), "no timer is left");
+  } finally { hooks.deregister(); }
+});
+
+test("step list: Resume at a side quest's heading, and beside something red, in the open list", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    const task = (id, quest, lanes) => ({ id, name: `Part ${id}`, quest, after: [], rounds: 0, lanes });
+    const record = (stopped = null) => { const of = (a, state = "running") => ({ builder: { state, agent: a, at: null }, checker: { state: "todo", agent: null, at: null } });
+      return { quests: [{ id: "s1", name: "The house", after: [], stopped }, { id: "s2", name: "The garden", after: [] }], tasks: [task("1", "s1", of("cy")), task("2", "s1", of(null, "todo")), task("3", "s2", of("bo")), task("4", "s2", of(null, "todo"))] }; };
+    const cy = { role: "worker", provider: "claude", workspace: "worktree", status: "working", briefSeq: 1, terminal: "t8", live: { state: "live", status: "idle" } };
+    const one = { id: "s1", paused: { by: "you", finishing: [] } };
+    globalThis.__reply = { code: 0, stdout: JSON.stringify({ ok: true, data: { paused: null } }), stderr: "" };
+    const pressed = async (id) => { byId(view.render(cx), id).handlers.click({}, cx); await flush(); return globalThis.__exec.at(-1)[1]; };
+    let el = show(view, cx, LIST({ record: record(), members: { cy }, hallView: { sideQuests: [one] } }));
+    assert.match(textOf(el), /^Building \| The house paused\. Step 3 \| 0 of 4 done$/);
+    byId(el, "quest-pill").handlers.click({}, cx);
+    assert.equal(sayOf(byId(view.render(cx), "steps-resume-s1")), "Resume The house");
+    assert.deepEqual(await pressed("steps-resume-s1"), ["resume", "q1", "s1", "--seen", "you"]);
+    el = view.render(cx);
+    assert.match(textOf(el), /^Resumed \| The house/);
+    assert.ok(!/Paused|when you resume/.test(textOf(el)), textOf(el));
+    assert.equal(byId(el, "steps-resume-s1"), null);
+    // Red in the bar, and the whole quest is paused.
+    el = show(view, cx, LIST({ record: record({ why: "no phone" }), members: { cy }, bo: { dialog: { title: "Go?" } }, hallView: { sideQuests: [], paused: { by: "you", finishing: [] } } }));
+    assert.match(textOf(el), /^bo asks you.*Paused.*The house \| Stopped.*no phone/);
+    assert.deepEqual(await pressed("steps-pause"), ["resume", "q1", "--seen", "you"]);
+    assert.equal(byId(view.render(cx), "steps-pause"), null);
+    // Two are paused and nobody works: the button says which one it ends.
+    el = show(view, cx, LIST({ record: record(), members: { cy }, bo: { live: { state: "live", status: "idle" } }, hallView: { sideQuests: [one, { ...one, id: "s2" }] } }));
+    assert.match(textOf(el), /^Paused \| You paused The house and 1 more \| Resume The house/);
+    await pressed("qp-act");
+    assert.deepEqual(await pressed("steps-resume-s2"), ["resume", "q1", "s2", "--seen", "you"]);
+    assert.ok(!/when you resume/.test(textOf(view.render(cx))), "both go on");
+  } finally { hooks.deregister(); }
+});
+
+test("step list: closed it is as wide as its words, open as wide as there is room", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    const width = (name) => byId(view.render(cx), "qp-list").calls.find((c) => c[0] === name)?.[1];
+    show(view, cx, LIST());
+    assert.deepEqual([width("w"), width("max_w")], [undefined, 480]);
+    byId(view.render(cx), "quest-pill").handlers.click({}, cx);
+    assert.equal(width("w"), 480);
+  } finally { hooks.deregister(); }
+});
+
+test("the finished bar has no number when the steps cannot be read, and an older quest keeps Complete quest", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    const idle = { live: { state: "live", status: "idle" } };
+    for (const over of [{ record: null }, { record: null, recordRead: false }]) {
+      const text = textOf(show(view, cx, LIST({ plan: { stage: "keep" }, bo: idle, ...over })));
+      assert.equal(text, "– | Waiting for your review | Auth refactor | Complete quest");
+    }
+    const old = LIST({ record: null, plan: { stage: undefined, rules: undefined, sideQuests: undefined }, bo: idle, tasks: () => [{ id: "2", name: "One" }], posts: [{ seq: 2, ts: 2, from: "bo", to: [], kind: "done", text: "It is in." }] });
+    assert.match(textOf(show(view, cx, old)), /Plan (complete|ended).*Complete quest$/);
   } finally { hooks.deregister(); }
 });
 
