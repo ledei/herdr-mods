@@ -614,3 +614,168 @@ test('a tool process without HC_TERMINAL_ID, as under Codex, finds its seat by t
   for (let i = 0; i < 200 && !fs.existsSync(beat); i++) await new Promise((resolve) => setTimeout(resolve, 50));
   assert.ok(fs.existsSync(beat), 'its first look says that it is there');
 });
+
+/** A Council of two researchers, with challengers beside them. */
+const challenged = async (...challengers) => {
+  const s = setup();
+  await s.council(['map', 'risk'], { recipe: 'bug' });
+  for (const name of challengers) await s.add(name, { role: 'challenger' });
+  s.sent.length = 0;
+  return s;
+};
+/** `from` hands in findings, from its own terminal. */
+const finds = (s, from, to = 'coordinator', found = [], text = `${from} looked`) => s.of(from).callTool('swarm_post', { swarm_id: s.id(), from, to: [to], text, findings: found });
+const heard = (s, name) => seqsIn(s.got(name).join('\n'));
+const reads = async (s, name, reader = name) => s.of(name).callTool('swarm_read', { swarm_id: s.id(), reader, status: false });
+
+test('challengers: what one finds goes to the coordinator alone while another still looks, and the author is told', async () => {
+  const s = await challenged('doubt', 'poke');
+  const first = await finds(s, 'doubt', 'map', [{ what: 'the lock is missing' }]);
+  assert.match(first.note, /Held/);
+  assert.match(first.note, /@poke/);
+  const entry = s.last();
+  assert.deepEqual([entry.held, entry.to, entry.also], [true, ['map'], undefined]);
+  const plain = await s.post('doubt', 'map', 'in plain words: no lock');
+  assert.equal(s.last().held, true, 'a finding in plain text would leak too');
+  assert.deepEqual(heard(s, 'coordinator'), [first.seq, plain.seq]);
+  assert.deepEqual(['map', 'risk', 'poke'].flatMap((n) => heard(s, n)), []);
+});
+
+test('challengers: once every one has answered, what was held goes to the others together, the named one asked', async () => {
+  const s = await challenged('doubt', 'poke');
+  const held = [(await finds(s, 'doubt', 'map', [{ what: 'the lock is missing' }])).seq, (await s.post('doubt', 'coordinator', 'also the queue')).seq];
+  s.status('blocked', 'map', 'risk', 'poke');
+  const answer = await finds(s, 'poke');
+  assert.equal(answer.note ?? '', '');
+  assert.equal(s.last().held, undefined, 'the last answer itself is not held');
+  s.status('done', 'map', 'risk', 'poke');
+  await s.of('map').tick();
+  assert.equal(s.got('map').length, 1, 'together');
+  assert.deepEqual(heard(s, 'map'), [...held, answer.seq]);
+  assert.match(s.got('map')[0].split('<swarm ')[1], /asked to answer/);
+  assert.deepEqual(heard(s, 'risk'), [...held, answer.seq]);
+  assert.match(s.got('risk')[0].split('<swarm ')[1], /For your information/);
+  assert.deepEqual(heard(s, 'poke'), held);
+  assert.deepEqual(heard(s, 'doubt'), [answer.seq]);
+  await s.of('map').tick();
+  assert.equal(s.got('map').length, 1, 'once');
+});
+
+test('challengers: an empty list and a sign-off are answers; one challenger alone is held for nobody', async () => {
+  const one = await challenged('doubt');
+  await finds(one, 'doubt', 'map', [{ what: 'a hole' }]);
+  assert.equal(one.last().held, undefined);
+  assert.equal(heard(one, 'map').length, 1);
+  const two = await challenged('doubt', 'poke');
+  await finds(two, 'doubt');
+  await two.post('poke', 'coordinator', 'nothing to add', 'done');
+  assert.equal(two.last().held, undefined);
+  assert.equal(heard(two, 'map').length, 2);
+});
+
+test('challengers: one that joins in the middle neither gets nor reads the others\' until it has answered', async () => {
+  const s = await challenged('doubt');
+  await s.add('late', { role: 'challenger' });
+  s.sent.length = 0;
+  const found = await finds(s, 'doubt', 'late', [{ what: 'a hole' }]);
+  assert.equal(s.last().held, true);
+  const seen = await reads(s, 'late');
+  assert.equal(seen.posts.filter((p) => p.from === 'doubt').length, 0);
+  assert.equal(seen.withheld, 1);
+  await finds(s, 'late');
+  assert.deepEqual(heard(s, 'late'), [found.seq]);
+  assert.equal((await reads(s, 'late')).posts.filter((p) => p.seq === found.seq).length, 1);
+});
+
+test('challengers: swarm_read leaves held posts out for members, not for their author or the coordinator', async () => {
+  const s = await challenged('doubt', 'poke');
+  const { seq } = await finds(s, 'doubt', 'map', [{ what: 'a hole' }]);
+  const has = async (name, reader) => (await reads(s, name, reader)).posts.some((p) => p.seq === seq);
+  assert.equal(await has('map'), false);
+  assert.equal(await has('map', 'coordinator'), false, 'the terminal says who reads, not the name it gives');
+  assert.equal(await has('poke'), false);
+  assert.equal(await has('doubt'), true);
+  assert.equal(await has('coordinator'), true);
+  assert.equal((await reads(s, 'map')).withheld, 1);
+  assert.equal((await reads(s, 'coordinator')).withheld, undefined);
+});
+
+for (const [how, lose] of [
+  ['killed', (s) => s.call('swarm_kill', { name: 'poke' })],
+  ['gone', (s) => { s.live.get(s.terminal('poke')).state = 'exited'; }],
+]) {
+  test(`challengers: one that is ${how} is not waited for, and a tool process notices`, async () => {
+    const s = await challenged('doubt', 'poke');
+    const { seq } = await finds(s, 'doubt');
+    await lose(s);
+    s.sent.length = 0;
+    await s.of('map').tick();
+    assert.deepEqual(heard(s, 'map'), [seq]);
+  });
+}
+
+test('challengers: nobody is gone when hc gives no answer, and time releases nothing', async () => {
+  const s = await challenged('doubt', 'poke');
+  await finds(s, 'doubt');
+  s.live.get(s.terminal('poke')).state = 'exited';
+  s.hc.answers = false;
+  await s.of('map').tick();
+  assert.deepEqual(s.run().released, []);
+  s.hc.answers = true;
+  s.live.get(s.terminal('poke')).state = 'live';
+  s.wait(24 * 3_600_000);
+  await s.of('map').tick();
+  assert.deepEqual(s.run().released, []);
+});
+
+test('challengers: swarm_council excuses a silent one with a reason, and says until then what is held', async () => {
+  const s = await challenged('doubt', 'poke');
+  const { seq } = await finds(s, 'doubt');
+  const before = await s.call('swarm_council');
+  assert.match(before.held, /held/);
+  assert.match(before.held, /@poke/);
+  await assert.rejects(s.call('swarm_council', { without: ['poke'] }), /reason/);
+  const round = s.plan().council.round;
+  s.sent.length = 0;
+  const r = await s.call('swarm_council', { without: ['poke'], reason: 'it hangs' });
+  assert.equal(r.held, undefined);
+  assert.deepEqual(s.plan().council.round.without, round.without, 'it opens no round and leaves nobody out');
+  assert.equal(s.plan().council.round.seq, round.seq);
+  assert.deepEqual(heard(s, 'map'), [seq]);
+  assert.deepEqual(heard(s, 'poke'), [], 'it still looks');
+  await s.call('swarm_switch', { name: 'poke', provider: 'agy' });
+  assert.equal(s.run().excusedChallengers.length, 1);
+  s.sent.length = 0;
+  await finds(s, 'poke');
+  assert.deepEqual(heard(s, 'poke'), [seq]);
+});
+
+test('challengers: the excuse is only for one that still looks, in an open chat', async () => {
+  const s = await challenged('doubt', 'poke');
+  await finds(s, 'doubt');
+  await assert.rejects(s.call('swarm_council', { without: ['doubt'], reason: 'x' }), /not an active member/);
+  const small = setup();
+  await small.start(['map'], { recipe: 'bug' });
+  await small.add('doubt', { role: 'challenger' });
+  await assert.rejects(small.call('swarm_council', { without: ['doubt'], reason: 'x' }), /not an active member/);
+});
+
+test('challengers: the approval releases what is left, saved for all to read, and wakes nobody', async () => {
+  const s = await challenged('doubt', 'poke');
+  const found = s.posts().find((p) => p.from === 'risk').seq;
+  const mine = s.posts().find((p) => p.from === 'map').seq;
+  await s.post('map', 'risk', `#${found} "the risk finding holds" only for new quests, because old ones have no stage field at all.`);
+  await s.post('risk', 'map', `#${mine} "the map finding holds" only for new quests, because old ones have no stage field at all.`);
+  for (const name of ['map', 'risk']) await s.post(name, 'coordinator', `${name} agrees\nDisputed: none`, 'done');
+  const { seq } = await finds(s, 'doubt', 'map', [{ what: 'a hole' }]);
+  const proposed = await s.call('swarm_propose');
+  assert.equal(proposed.ok, true, JSON.stringify(proposed.failures));
+  s.sent.length = 0;
+  await s.srv.approve(s.id());
+  assert.ok(s.run().released.includes(seq));
+  await s.of('map').tick();
+  assert.ok(![...heard(s, 'map'), ...heard(s, 'risk'), ...heard(s, 'poke')].includes(seq));
+  assert.ok((await reads(s, 'map')).posts.some((p) => p.seq === seq));
+  await finds(s, 'poke', 'map', [{ what: 'in the code' }]);
+  assert.equal(s.last().held, undefined, 'after the approval as today');
+});
