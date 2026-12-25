@@ -71,11 +71,12 @@ opencode keeps starting from this folder.
 
 Undo with `node atelier/bin/atelier-register.mjs uninstall --real`. It takes the Atelier tools, skill and hooks out. A
 tools entry from before `register` comes back only if the config file hasn't changed since (Claude Code changes its own
-all the time), so run the command above if you want to keep the tools. It deletes the whole
-skill folder, the kept copies of your changes included.
+all the time), so run the command above if you want to keep the tools. Of the skill folder it removes `SKILL.md`; files
+of your own stay.
 
 The skill text reaches your agents only through `register`: run it again after a `git pull` that changes it. A skill you
-have changed is copied to `SKILL.md.bak-atelier-*` beside it before it is replaced.
+have changed is copied before it is replaced or removed, to `<home>/data/atelier/register/` as
+`claude-SKILL.md.bak-atelier-*` (or `codex-`, `opencode-`).
 
 ## Four things your agents can do
 

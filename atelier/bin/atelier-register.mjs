@@ -189,23 +189,37 @@ const dropIn = (obj, key, sub) => {
 
 // ---- the skill ----
 
-function installSkill(dir, state) {
-  const target = path.join(dir, 'skills', 'atelier');
-  if (fs.existsSync(target) && !fs.existsSync(path.join(target, MARK))) return 'not ours, left alone';
-  const text = fs.readFileSync(SKILL_SRC, 'utf8');
-  const old = readText(path.join(target, 'SKILL.md'));
-  if (old === text && fs.existsSync(path.join(target, MARK))) return 'ready';
+/** The person's own text goes to register's folder, outside the skill folder that uninstall empties. */
+function keep(file, agent) {
+  const copy = path.join(DATA, `${agent}-SKILL.md.bak-atelier-${Date.now()}`);
+  fs.copyFileSync(file, copy, fs.constants.COPYFILE_EXCL);
+  fs.chmodSync(copy, 0o600);
+  log(`${ACTION} kept ${copy}`);
+}
+function installSkill(dir, agent, state) {
+  const target = path.join(dir, 'skills', 'atelier'), file = path.join(target, 'SKILL.md'), marked = fs.existsSync(path.join(target, MARK));
+  if (fs.existsSync(file) && !marked) return 'not ours, left alone';
+  const text = fs.readFileSync(SKILL_SRC, 'utf8'), old = readText(file);
+  state.skills = { ...state.skills, [target]: sha(text) };
+  if (old === text && marked) return 'ready';
   mkdirs(target, state);
-  if (old !== text) backup(path.join(target, 'SKILL.md')); // the person may have changed it
-  writeAtomic(path.join(target, 'SKILL.md'), text, state);
-  writeAtomic(path.join(target, MARK), `Installed by herdr-atelier's atelier-register from ${SKILL_SRC}. Uninstall removes this folder.\n`, state);
+  if (old !== null && old !== text) keep(file, agent); // the person may have changed it
+  writeAtomic(file, text, state);
+  writeAtomic(path.join(target, MARK), `Installed by herdr-atelier's atelier-register from ${SKILL_SRC}. Uninstall removes it and SKILL.md.\n`, state);
   log(`install skill ${target}`);
   return 'added';
 }
-function uninstallSkill(dir) {
-  const target = path.join(dir, 'skills', 'atelier');
+/** Removes SKILL.md and the mark, and the folder when nothing else is in it. A text register did not write is copied first. */
+function uninstallSkill(dir, agent, state) {
+  const target = path.join(dir, 'skills', 'atelier'), file = path.join(target, 'SKILL.md');
   if (!fs.existsSync(path.join(target, MARK))) return 'absent';
-  fs.rmSync(target, { recursive: true, force: true });
+  try {
+    const cur = readText(file);
+    if (cur !== null && sha(cur) !== state.skills?.[target]) keep(file, agent);
+  } catch (e) { return `left: no copy of your SKILL.md could be made (${e.code ?? e.message}), so ${target} stays`; }
+  for (const f of [file, path.join(target, MARK)]) fs.rmSync(f, { force: true });
+  try { fs.rmdirSync(target); } catch { /* the person's own files */ }
+  delete state.skills?.[target];
   log(`uninstall skill ${target}`);
   return 'removed';
 }
@@ -245,12 +259,12 @@ function claude(state) {
   if (ACTION === 'install') {
     rows.mcp = apply(CLAUDE.mcpFile, jsonEdit((o) => { if (JSON.stringify(o.mcpServers?.atelier) !== JSON.stringify(MCP_ENTRY)) setIn(o, 'mcpServers', 'atelier', MCP_ENTRY); }), state);
     rows.hook = apply(path.join(CLAUDE.dir, 'settings.json'), jsonEdit((o) => claudeSettings(o, true)), state);
-    rows.skill = installSkill(CLAUDE.dir, state);
+    rows.skill = installSkill(CLAUDE.dir, 'claude', state);
   } else {
     // shortcut: .claude.json is rewritten by running Claude Code sessions; the read-modify-write window is a few ms, not locked against them.
     rows.mcp = unapply(CLAUDE.mcpFile, jsonEdit((o) => dropIn(o, 'mcpServers', 'atelier')), state, emptyJson);
     rows.hook = unapply(path.join(CLAUDE.dir, 'settings.json'), jsonEdit((o) => claudeSettings(o, false)), state, emptyJson);
-    rows.skill = uninstallSkill(CLAUDE.dir);
+    rows.skill = uninstallSkill(CLAUDE.dir, 'claude', state);
   }
   return rows;
 }
@@ -291,13 +305,13 @@ function codex(state) {
         const base = withoutAgentsLine(t ?? '');
         return `${base}${base && !base.endsWith('\n') ? '\n' : ''}${line}\n`; // no blank line before it, as with the table
       }, state),
-      skill: installSkill(CODEX, state),
+      skill: installSkill(CODEX, 'codex', state),
     };
   }
   return {
     mcp: unapply(toml, (t) => withTable(t, null), state, emptyText),
     agents: unapply(agents, withoutAgentsLine, state, emptyText),
-    skill: uninstallSkill(CODEX),
+    skill: uninstallSkill(CODEX, 'codex', state),
   };
 }
 
@@ -330,7 +344,7 @@ function opencode(state) {
       if ((o.permission === undefined || isObject(o.permission)) && o.permission?.[LITE_TOOLS] !== 'deny') setIn(o, 'permission', LITE_TOOLS, 'deny');
       if (!o.provider?.ollama) { setIn(o, 'provider', 'ollama', PROVIDER); state.providerAdded = true; } // never overwritten
     }), state);
-    return { config: cfg, skill: installSkill(OPENCODE, state) };
+    return { config: cfg, skill: installSkill(OPENCODE, 'opencode', state) };
   }
   const providerOurs = Boolean(state.providerAdded);
   const cfg = unapply(file, jsonEdit((o) => {
@@ -339,7 +353,7 @@ function opencode(state) {
     if (Array.isArray(o.instructions)) { o.instructions = o.instructions.filter((x) => x !== OC_POINTER && x !== oldSkill); if (!o.instructions.length) delete o.instructions; } // oldSkill: a pre-pointer install's
   }), state, emptyJson);
   delete state.providerAdded;
-  return { config: cfg, skill: uninstallSkill(OPENCODE) };
+  return { config: cfg, skill: uninstallSkill(OPENCODE, 'opencode', state) };
 }
 
 // ---- Antigravity (agy) ----

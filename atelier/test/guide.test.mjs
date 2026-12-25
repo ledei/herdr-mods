@@ -15,7 +15,7 @@ const read = (...p) => fs.readFileSync(path.join(REPO, ...p), "utf8");
 const SKILL = read("atelier", "skill", "atelier", "SKILL.md");
 const tmp = (t) => {
   const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "atelier-guide-")));
-  t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })); // a server may still write there
   return d;
 };
 
@@ -223,7 +223,7 @@ test("after the stop, an open canvas loads in the installed server, where the vi
   assert.equal((await install(t, app)).length, 1);
   const after = await atelierd(t, app, path.join(app, "atelier", "server", "atelierd.mjs"));
   await post(after, "/__atelier/open", { path: dir });
-  await view.p("Page.navigate", { url: `${after.ui}/__shell/index.html#canvas=${id}` });
+  await view.p("Page.navigate", { url: `${after.ui}/__shell/index.html?load=2#canvas=${id}` }); // ?load as the mod: the port can be the same
   await until(() => view.ev(`!!window.__atelierInit && __atelierInit(${JSON.stringify(after.token)})`), "the shell loads");
   await until(() => view.ev(`document.body.dataset.state === "ready" && !!document.querySelector(".board.live")`), "a board is live", 12000);
   const moved = await post(after, "/__agent/go", { canvas: id, board: "Far.dc.html" });
