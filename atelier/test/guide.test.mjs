@@ -150,7 +150,12 @@ async function install(t, app) {
 /** A process of the test's own. It is killed when the test ends. */
 function own(t, script, env = {}) {
   const child = spawn(process.execPath, script, { stdio: "ignore", env: { ...process.env, ...env } });
-  t.after(() => child.kill("SIGKILL"));
+  // SIGTERM first: a killed atelierd leaves its thumbnail Chrome running.
+  t.after(async () => {
+    child.kill("SIGTERM");
+    for (let i = 0; i < 100 && child.exitCode === null && child.signalCode === null; i++) await new Promise((r) => setTimeout(r, 30));
+    child.kill("SIGKILL");
+  });
   return child;
 }
 async function atelierd(t, app, script = path.join(REPO, "atelier", "server", "atelierd.mjs")) {
