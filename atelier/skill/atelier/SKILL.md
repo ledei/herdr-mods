@@ -192,6 +192,7 @@ The `atelier_go` tool (a chat started before it was installed has none).
 - Refused:
   - Ask the person first: "The person blocked you".
   - Don't retry, say it in a message: "You cannot move the person's view now", "Atelier is not open on this canvas",
-    "plays a board in full screen", "waited 10 seconds".
+    "plays a board in full screen".
+  - Try again later, or say it in a message: "waited 10 seconds".
   - "Paused: the person stepped in": end your turn.
   - "Atelier did not answer in time": look with `atelier_view` before you try again. Bad input: fix the argument.

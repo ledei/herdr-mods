@@ -200,10 +200,11 @@ function installSkill(dir, agent, state) {
   const target = path.join(dir, 'skills', 'atelier'), file = path.join(target, 'SKILL.md'), marked = fs.existsSync(path.join(target, MARK));
   if (fs.existsSync(file) && !marked) return 'not ours, left alone';
   const text = fs.readFileSync(SKILL_SRC, 'utf8'), old = readText(file);
+  const wrote = state.skills?.[target]; // what register wrote there last, if it saved that
   state.skills = { ...state.skills, [target]: sha(text) };
   if (old === text && marked) return 'ready';
   mkdirs(target, state);
-  if (old !== null && old !== text) keep(file, agent); // the person may have changed it
+  if (old !== null && old !== text && sha(old) !== wrote) keep(file, agent); // the person may have changed it
   writeAtomic(file, text, state);
   writeAtomic(path.join(target, MARK), `Installed by herdr-atelier's atelier-register from ${SKILL_SRC}. Uninstall removes it and SKILL.md.\n`, state);
   log(`install skill ${target}`);

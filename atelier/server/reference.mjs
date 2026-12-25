@@ -14,8 +14,10 @@ const FORMAT = `# The .dc.html board format
 Atelier runs the same boards as Claude Design. Keep every rule here, or the board stops opening in claude.ai.
 
 ## One board, one file
-- A board is \`<Name>.dc.html\` beside canvas.json. Its entry in canvas.json (\`x, y, w, h, title, page, is_interactive\`)
+- A board is \`<Name>.dc.html\` beside canvas.json. Its entry in canvas.json (\`x, y, w, h, title, page\`)
   places it; change entries only through atelier_board.
+- \`<Name>\` has letters A–Z and a–z, digits, \`_\`, \`-\` and \`.\`, and does not start with \`-\` or \`.\`, for example
+  \`BookService.dc.html\`. No spaces and no å, ä or ö: such a name is refused. The title may have them: \`Book a service\`.
 - The head keeps \`<script src="./support.js"></script>\` exactly as written. Atelier serves its own copy of that runtime.
 - The design lives between \`<x-dc>\` and the last \`</x-dc>\`. Styles and font links go in \`<helmet>\` inside it.
 - Logic goes in \`<script type="text/x-dc" data-dc-script data-props='…'>\` holding \`class Component extends DCLogic\`:
@@ -41,7 +43,8 @@ Atelier runs the same boards as Claude Design. Keep every rule here, or the boar
 - Tweaks are levers (a scenario, a start screen, mock data on or off, one accent), not copy. Write copy as literal text.
 
 ## Canvas entries
-- \`"is_interactive": true\` marks a board that really works (handlers, inputs, links); it gets a Play button.
+- Every board has a Play button; there is no flag to set. \`is_interactive\` may stand in a canvas from Claude Design: leave it
+  there. atelier_board does not set it.
 - Never add keys to canvas.json. Atelier keeps its own state in \`.atelier/\`, so the folder stays a Claude Design canvas.
 `;
 
