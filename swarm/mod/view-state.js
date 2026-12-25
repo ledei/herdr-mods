@@ -706,7 +706,7 @@ function planStepProgress(selected, planSteps) {
       return Boolean(stop) && !takenUp(stop.seq, s.id ?? i + 1, names, builders);
     };
     const status = stopHolds(String(s.id ?? i + 1)) || (was !== "done" && stopHolds("whole")) ? "stopped" : was;
-    const via = status === "done" && states.filter((x) => x.done).every((x) => x.viaReview) ? "review" : null;
+    const via = status === "done" && recorded === null && states.filter((x) => x.done).every((x) => x.viaReview) ? "review" : null;
     const owner = names.find((w, j) => states[j].working && !states[j].trouble) || (status === "blocked" && names.find((w, j) => states[j].trouble)) || workers[workers.length - 1] || null;
     // Held by its check alone: it failed, or the work is handed in and none came. In an older quest that holds nobody.
     const held = status !== "done" && status !== "stopped";
