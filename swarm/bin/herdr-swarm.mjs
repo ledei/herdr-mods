@@ -10,7 +10,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { addDesign, designsSha, readDesigns, removeDesign } from '../lib/designs.mjs';
-import { COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, disputesIn, heldBefore, isChallenger, namesFinding, noteFinished, parseSteps, normPath, section, stageOf, stepFor, stepName } from '../lib/gate.mjs';
+import { CHAT_POSTS, CHAT_WORDS, COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, countsInChat, disputesIn, heldBefore, isChallenger, namesFinding, newChat, noteFinished, parseSteps, normPath, section, stageOf, stepFor, stepName } from '../lib/gate.mjs';
 import {
   DEFAULT_FAILOVER_ORDER,
   VALID_PROVIDERS,
@@ -1805,7 +1805,8 @@ export function createServer({
         mentions = ['coordinator'];
       }
       const agent = beforeApproval(plan) && Boolean(membersData.members?.[from]);
-      if (agent && !answer) note = councilPost(plan, membersData.members, { from, to: mentions, text: args.text, kind: args.kind });
+      const draft = { from, to: mentions, text: args.text, kind: args.kind };
+      if (agent && !answer) note = councilPost(plan, membersData.members, draft);
       if (plan.recipe && plan.recipe !== 'question' && findings?.found && beforeApproval(plan) && !(findings.challenger && findings.plan)) {
         note = [note, `This does not count as a challenge of the plan: ${!findings.challenger ? `@${from} is no challenger` : hasOwnPlan(plan) ? 'the post says INCONCLUSIVE' : 'no plan_file is saved with swarm_plan yet, so look at the plan and send your findings when it is'}.`].filter(Boolean).join(' ');
       }
@@ -1824,6 +1825,7 @@ export function createServer({
         ...(result.verdict ? { verdict: result.verdict } : {}),
         ...(brought ? { evidence: { step: result.verdict?.step ?? stepOfMember(plan, membersData.members, readPosts(appHome, swarmId), from), ...(resultSaid(args.text) ? { result: resultSaid(args.text) } : {}), ...brought.evidence } } : {}),
         ...(findings ? { findings } : {}),
+        ...(draft.unnamed ? { unnamed: true } : {}),
         ...(args.screenshot ? { screenshot: args.screenshot } : {}),
         ...(person ? { as_person: true } : {}),
       });
@@ -1907,6 +1909,7 @@ export function createServer({
 
   /**
    * An agent's post before approval, checked while its author is awake to act on it: at most COUNCIL_POSTS to teammates
+   * (rules 2: CHAT_POSTS of at most CHAT_WORDS words, see countsInChat)
    * (agents wake each other, so without a cap two of them could talk all night), and in a round no sign-off before it has
    * taken up a teammate's finding. A sign-off always goes to the coordinator too, or nobody would wake to go on.
    * Returns a note for the author: what a sign-off was saved as, or that a post does not count as taking part.
@@ -1920,15 +1923,24 @@ export function createServer({
     const silent = seated && c.silent.includes(post.from);
     const howTo = round?.cites ? `take up a finding by number and quote: ${NAMING_RULE}` : 'answer a teammate by name first';
     const counts = silent && toTeam && (!round.cites || namesFinding(post, posts, round.members));
+    const chat = newChat(plan);
+    const cap = chat ? CHAT_POSTS : COUNCIL_POSTS;
+    const counted = chat ? countsInChat(post, members) : toTeam;
     if (post.kind === 'done' && silent && !counts) {
       throw new Error(`Not signed off: you have not discussed a teammate's finding yet. Now ${howTo}. Then sign off again.`);
     }
     const signsOff = seated && round.cites && post.kind === 'done';
     const open = signsOff ? disputesIn(post.text) : [];
     if (!open) throw new Error(`Not signed off: say what is still disputed on ${DISPUTED_RULE}. Then sign off again.`);
-    if (seated && post.kind === 'done' && !post.to.includes('coordinator')) post.to.push('coordinator');
-    if (toTeam && !counts && c.sentToTeam(post.from) >= COUNCIL_POSTS) {
-      throw new Error(`You have used your ${COUNCIL_POSTS} Council posts to teammates. ${silent
+    const long = chat && counted ? String(post.text).trim().split(/\s+/).length : 0;
+    if (long > CHAT_WORDS) throw new Error(`Not posted: this is ${long} words, and a post to the team takes at most ${CHAT_WORDS}. Shorten it to the finding, the evidence as file:line, and what you want. Put long proof in logs/${post.from}.log and name that file.`);
+    if (seated && post.kind === 'done' && !post.to.includes('coordinator')) {
+      // Kept for the count: with only the coordinator in `to` it would read as free.
+      if (chat && counted && !post.to.some((n) => n !== post.from)) post.unnamed = true;
+      post.to.push('coordinator');
+    }
+    if (counted && !counts && c.sentToTeam(post.from) >= cap) {
+      throw new Error(`You have used your ${cap} Council posts to teammates. ${silent
         ? `None of them took up a finding, so one more is allowed if it does: ${NAMING_RULE}.`
         : 'Sign off now: swarm_post with kind="done" and to=["coordinator"], saying what is agreed, the steps you recommend, and what is still disputed on ' + DISPUTED_RULE + '.'}`);
     }

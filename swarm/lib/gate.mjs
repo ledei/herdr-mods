@@ -11,8 +11,15 @@ export const beforeApproval = (plan) => ['summons', 'archive', 'council'].includ
 
 /** Posts one agent may send to teammates in one Council round (or before one opens); the sign-off is always allowed. */
 export const COUNCIL_POSTS = 4;
-/** The open chat, for quests made since rules 2: the limit, the alarm and the brief. */
+/** The open chat, for quests made since rules 2: the limits, the alarm and the brief. */
 export const newChat = (plan) => plan?.rules >= 2;
+export const CHAT_POSTS = 10;
+export const CHAT_WORDS = 80;
+/** Whether `post` counts there: its author named a member, or nobody. To the coordinator alone, and answers about a version, are free. */
+export const countsInChat = (post, members) => {
+  const named = post.to?.filter((n) => n !== post.from) ?? [];
+  return !post.version && (Boolean(post.unnamed) || !named.length || named.some((n) => members?.[n]));
+};
 /** While its Council is open: posts reach everyone and wait for a turn to end, and challengers' findings are held. */
 export const openChat = (plan) => newChat(plan) && beforeApproval(plan) && plan.council?.round?.members?.length > 1;
 /** Looks for what is wrong in a finished plan: it found nothing for the Council, so it has no seat there. */
@@ -117,7 +124,8 @@ export function councilRound(plan, members, posts) {
     unsigned,
     // What is still open, by who said so in their latest sign-off: { name: [dispute] }.
     disputes,
-    sentToTeam: (name) => by(name, Math.max(round?.seq ?? 0, joined(name))).filter((p) => p.to?.some((t) => t !== name && members?.[t])).length,
+    sentToTeam: (name) => by(name, Math.max(round?.seq ?? 0, joined(name)))
+      .filter((p) => (newChat(plan) ? countsInChat(p, members) : p.to?.some((t) => t !== name && members?.[t]))).length,
   };
 }
 

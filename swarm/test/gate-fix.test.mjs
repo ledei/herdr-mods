@@ -378,8 +378,8 @@ test('a post is judged by the plan as it is when it is saved, not as it was befo
   const s = await proposed();
   await s.add(s.id, 'risk');
   const post = () => s.srv.callTool('swarm_post', { swarm_id: s.id, from: 'map', to: ['risk'], text: 'more' });
-  for (let i = 0; i < 4; i++) await post();
-  await assert.rejects(post(), /4 .*posts/, 'the cap before approval');
+  for (let i = 0; i < 10; i++) await post();
+  await assert.rejects(post(), /10 .*posts/, 'the cap before approval');
   const lock = path.join(s.appHome, 'data', 'herdr-swarm', '.locks', s.id);
   const real = fs.renameSync;
   fs.renameSync = (from, to) => { // another process approves just before this one gets the lock

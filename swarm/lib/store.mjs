@@ -419,6 +419,7 @@ export function appendPost(appHome, swarmId, entryInput) {
       ...(entryInput.evidence ? { evidence: entryInput.evidence } : {}),
       ...(entryInput.answer ? { answer: true } : {}),
       ...(entryInput.findings ? { findings: entryInput.findings } : {}),
+      ...(entryInput.unnamed ? { unnamed: true } : {}), // its author named nobody, and the coordinator was added
     };
     // A writer that died or ran out of disk mid-line left no newline: start on a new line, or both posts are unreadable.
     fs.appendFileSync(p.board, `${endsMidLine(p.board) ? '\n' : ''}${JSON.stringify(entry)}\n`, { mode: 0o600 });
