@@ -1,6 +1,7 @@
 // When a step counts as done, and when the quest may be ended: by who built it, by the engine's record, by the report.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { parseSteps } from "../lib/gate.mjs";
 import { assignBays, buildStudioViewState, questSummary, wrapUpLines } from "../mod/view-state.js";
 
 const who = (role, over = {}) => ({ role, provider: "claude", workspace: role === "worker" ? "worktree" : "reviewer", status: "working", briefSeq: 1, live: { state: "live", status: "idle" }, ...over });
@@ -196,3 +197,39 @@ test("the panel reads the owners from the plan file; a quest without side quests
   assert.deepEqual(shown(), { panel: 2, pill: 2 }, "its own step");
   assert.equal(asked.record.length, 0);
 }));
+
+test("a plan file that cannot be read, or lacks a step, lets no reader finish somebody else's step", async () => {
+  const whole = "### Step 1: A\n- owner: x-build\n### Step 2: B\n- owner: scout\n### Step 3: C\n- done: read it\n";
+  const bad = { rejects: (r) => r.reject(new Error("no")), "gives null": (r) => r.resolve(null), "is empty": (r) => r.resolve(""), "is half written": (r) => r.resolve(whole.slice(0, whole.indexOf("### Step 2"))), "is another file": (r) => r.resolve("# Notes\n") };
+  const quest = QUEST({ plan: { title: "Q", planFile: "/p/plan.md" }, members: { scout: who("researcher") }, posts: [post(2, "scout")], planSteps: [step(1, "scout"), step(2, "scout"), step(3, "scout")] });
+  for (const [how, answer] of Object.entries(bad)) {
+    await panel(async ({ view, poll, asked, shown }) => {
+      const steps = () => view.viewState().progress.steps.map((s) => s.status);
+      const next = async (reply) => { asked.plan.length = 0; await poll(quest); asked.plan.forEach(reply); await settle(); assert.equal(shown().pill, shown().panel, how); };
+      const none = ["pending", "pending", "pending"], good = ["pending", "done", "done"];
+      for (const poll of [1, 2]) {
+        await next(answer);
+        assert.deepEqual(steps(), none, `${how}, never read before, poll ${poll}`);
+        assert.equal(globalThis.__shared["swarm.quest"]["c|/x"].complete, false);
+      }
+      await next((r) => r.resolve(whole));
+      assert.deepEqual(steps(), good, "read: its own step, and one without an owner line");
+      await next(answer);
+      assert.deepEqual(steps(), good, `${how} after a good read: the last good owners stay`);
+      await next((r) => r.resolve(whole.replace("x-build", "scout")));
+      assert.deepEqual(steps(), ["done", "done", "done"], "and a new good text counts again");
+    });
+  }
+  // A step added since the last good read is not known yet.
+  assert.deepEqual(read({ members: quest.members, posts: quest.posts, planSteps: quest.planSteps.slice(0, 2), owners: { 1: "scout" } }).steps, ["done", "pending"]);
+});
+
+test("the panel sees every step heading the engine lists, so a sound plan file never counts as not read", () => {
+  const shapes = ["### Step 1: One\n- owner: bo\n", "### Step 1\r\n- owner: bo\r\n", "## Step 1: One\n- owner: bo\r\n", "#### 1. One\n", "##### Step 1: One\n", "### 1) One\n* **Owner**: Bo\n", "###   step 12 - Two\n",
+    "### Step 1: One\n```\n### Step 2: x\n```\n### Step 3\n", "### Step 1\n~~~\n### Step 2\n~~~\n", "### Step 1\n````md\n```\n### Step 2\n```\n````\n### Step 3\n", "### Step 1\n```\n### Step 2\n", "### Step 1\n~~~\n```\n~~~\n### Step 2\n",
+    "### Step 1: One\n- owner: bo\n### Step 1: Again\n", "### Step 1\n# Other\n### Step 2\n", "### Step 1\n#### Notes\n- owner: bo\n", "  ### Step 1\n### Step 2\n", "\uFEFF### Step 1\n### Step 2\n", "### Step 01\n### 2024 plan\n", ""];
+  for (const text of shapes) {
+    const steps = parseSteps(text), seen = stepOwners(text);
+    assert.deepEqual(Object.keys(seen).sort(), [...new Set(steps.map((s) => s.id))].sort(), JSON.stringify(text));
+  }
+});
