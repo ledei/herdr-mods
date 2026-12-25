@@ -11,7 +11,7 @@ import {
   notify, openOverlay, readTextFile, run, setShared, settings, shared, spaces, terminals, theme, watchFolder, window, writeTextFile,
 } from "herdr";
 import {
-  STAGE_W, STAGE_H, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, gateOf, nextQuestMap, providerMeta, questSummary, wrapUpHidden, wrapUpLines, wrapUpSeen,
+  STAGE_W, STAGE_H, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, gateOf, nextQuestMap, providerMeta, questSummary, stepOwners, wrapUpHidden, wrapUpLines, wrapUpSeen,
 } from "./view-state.js";
 import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, roomData, ownerOf, kindOf, slotOf, tileXY, summonAt, wakesAt, SUMMON_SEC, TILE, BAR_PT } from "./hall.js";
 import { houses, sideView, screens, pauseControl } from "./side-view.js";
@@ -103,6 +103,8 @@ export default class SwarmStudio extends View {
     this.designsFor = null;
     this.designSel = null; // slug of the design open in the Plan tab; null is the plan
     this.docMenuOpen = false;
+    this.stepFacts = new Map(); // per quest: what syncStepFacts read, { owners, record, turns }
+    this.factsTurn = 0;
     this.replayMode = "live"; // "live" | "brief" | "talk"
     this.filter = "all";
     this.focusedMember = null;
@@ -460,6 +462,42 @@ export default class SwarmStudio extends View {
       exec("/bin/ls", ["-1", `${appHome()}/data/herdr-swarm/${swarmId}/designs`], { timeout: 3000 })
         .then((r) => apply(r.code === 0 ? String(r.stdout ?? "").split("\n").filter(Boolean) : []), () => apply(null));
     }).catch(() => {});
+  }
+
+  /** What is known of this quest's files goes on a new snapshot; null: not read yet, and then no step is done by it. */
+  addStepFacts(sel) {
+    if (!sel?.planSteps?.length) return;
+    const { owners = this.planFilePath(sel.plan) ? null : {}, record = null } = this.stepFacts.get(sel.swarmId) ?? {};
+    Object.assign(sel, { owners, record });
+  }
+
+  /**
+   * Reads what the engine's snapshot leaves out of a step: its owner in the plan file, and with side quests the engine's
+   * record of it. Runs from the poll and holds nothing up; a change is shown and published when it comes. An answer older
+   * than the last one is dropped.
+   */
+  syncStepFacts(sel, publish, cx) {
+    if (!sel?.planSteps?.length) return;
+    const id = sel.swarmId, turn = ++this.factsTurn;
+    const read = (name, file, parse, unread) => {
+      const take = (value) => {
+        const known = this.stepFacts.get(id) ?? {};
+        if (turn < (known.turns?.[name] ?? 0)) return;
+        const same = JSON.stringify(known[name]) === JSON.stringify(value);
+        this.stepFacts.set(id, { ...known, [name]: value, turns: { ...known.turns, [name]: turn } });
+        const now = this.snapshot?.selected;
+        if (same || now?.swarmId !== id) return;
+        const next = { ...now };
+        this.addStepFacts(next);
+        this.snapshot = { ...this.snapshot, selected: next }; // a new object: the counts are kept per snapshot
+        publish(next);
+        this.paint(cx);
+      };
+      readTextFile(file).then((text) => (text == null ? unread() : parse(text))).catch(unread).then(take).catch((e) => log.error("step-facts", e));
+    };
+    const plan = this.planFilePath(sel.plan);
+    if (plan) read("owners", plan, stepOwners, () => this.stepFacts.get(id)?.owners ?? {});
+    if (sel.plan.sideQuests) read("record", `${appHome()}/data/herdr-swarm/${id}/side-quests.json`, JSON.parse, () => null);
   }
 
   /** Opens an approved design's live canvas in the Atelier panel of the tab in front (panel's own open command). */
@@ -848,10 +886,13 @@ export default class SwarmStudio extends View {
         if (res.code === 0 && res.stdout) {
           const parsed = JSON.parse(res.stdout);
           this.keepLive(parsed);
+          this.addStepFacts(parsed?.selected);
           this.snapshot = parsed;
           this.syncPlanFile(parsed?.selected?.plan, cx); // first: Approve waits for it
           this.logSteps(parsed?.selected);
-          this.publishQuest(key, parsed?.selected, (parsed?.swarms || []).map((x) => x.swarmId));
+          const publish = (selected) => this.publishQuest(key, selected, (parsed?.swarms || []).map((x) => x.swarmId));
+          publish(parsed?.selected);
+          this.syncStepFacts(parsed?.selected, publish, cx);
           this.followFeed();
           this.syncHallFile(parsed?.selected?.swarmId, cx);
           this.syncDesigns(parsed?.selected?.swarmId, cx);
