@@ -415,6 +415,22 @@ test('nothing lost: after a restart a new process on the same home hands over wh
   assert.equal(s.got('risk').length, 1);
 });
 
+test('a chat that only got the terminal number of a seat takes no seat there', async () => {
+  const s = await table();
+  await s.busy('ux');
+  const chats = path.join(s.appHome, 'data', 'herdr-chat', 'chats');
+  fs.mkdirSync(chats, { recursive: true });
+  const risk = s.terminal('risk');
+  s.live.get(risk).cwd = s.tmp;
+  fs.writeFileSync(path.join(chats, 'c-other.json'), JSON.stringify({ chat: 'c-other', terminal: risk, cwd: s.tmp, startedAt: 1 }));
+  const members = path.join(s.appHome, 'data', 'herdr-swarm', s.id(), 'members.json');
+  const data = JSON.parse(fs.readFileSync(members, 'utf8'));
+  data.members.risk.chatId = 'c-risk';
+  fs.writeFileSync(members, JSON.stringify(data));
+  await s.make(risk).tick();
+  assert.equal(fs.existsSync(path.join(path.dirname(members), 'alive-risk.json')), false);
+});
+
 test('dropped: a killed member and what is older than a newcomer\'s brief; reading the board drops nothing', async () => {
   const s = await table();
   await s.busy('risk', 'ux');

@@ -2069,7 +2069,14 @@ export function createServer({
     for (const id of ids.filter((n) => SWARM_ID_RE.test(n))) {
       try {
         const stamp = `${me} ${fs.statSync(swarmPaths(appHome, id).members).mtimeMs}`;
-        if (mySeats.get(id)?.stamp !== stamp) mySeats.set(id, { stamp, seat: seatIn(id, me, mine ??= chatIdentity({ terminal: me })) });
+        if (mySeats.get(id)?.stamp !== stamp) {
+          const seat = seatIn(id, me, mine ??= chatIdentity({ terminal: me }));
+          const data = readMembers(appHome, id);
+          const rec = seat === 'coordinator' ? data.coordinator : data.members[seat];
+          // Terminal numbers are reused: the seat of another chat is not this one's, and its posts must not be typed in here.
+          const other = rec?.chatId && mine.chatId && rec.chatId !== mine.chatId && !(rec.sessionFile && rec.sessionFile === mine.sessionFile);
+          mySeats.set(id, { stamp, seat: other ? null : seat });
+        }
         const { seat } = mySeats.get(id);
         const plan = seat && readPlan(appHome, id);
         if (newChat(plan) && (beforeApproval(plan) || readRun(appHome, id).waiting.length)) out.push({ id, seat });
