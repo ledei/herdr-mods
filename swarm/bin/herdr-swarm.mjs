@@ -1701,7 +1701,7 @@ export function createServer({
   // plus the agents it names, or everyone when it names none. `to`: receivers chosen beside the text, which then names nobody.
   async function runPersonPost(swarmId, text, { terminal, to } = {}) {
     refuseAgent(terminal, 'Only the person posts as the person', 'use swarm_post instead');
-    const members = to === undefined ? null : readMembers(appHome, swarmId)?.members;
+    const members = to === undefined || !SWARM_ID_RE.test(swarmId) ? null : readMembers(appHome, swarmId)?.members; // else postOnce says why
     if (members) {
       const names = ['coordinator', ...Object.keys(members).filter((n) => members[n].status !== 'killed')];
       const wanted = Array.isArray(to) ? to.map((n) => stripAt(n).toLowerCase()) : [];

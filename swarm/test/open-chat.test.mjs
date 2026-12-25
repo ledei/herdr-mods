@@ -922,3 +922,16 @@ test('the Council opening of a rules 2 quest says how the open chat works; an ol
     assert.equal(/Everyone gets every post/.test(opening), rules === 2);
   }
 });
+
+test('a quest that was running before the open chat has a run.json without its fields: posts still wait and arrive', async () => {
+  const s = await table();
+  const file = path.join(s.appHome, 'data', 'herdr-swarm', s.id(), 'run.json');
+  fs.writeFileSync(file, JSON.stringify({ pause: null, limit: null, runs: 0, starting: {}, held: [], told: {} }));
+  await s.busy('risk');
+  await s.post('map', 'risk', 'one?');
+  assert.deepEqual(s.got('risk'), []);
+  await s.srv.runWatchdogTick();
+  await s.call('swarm_read', { reader: 'nobody', limit: 1 });
+  await s.rests('risk');
+  assert.equal(s.got('risk').length, 1);
+});
