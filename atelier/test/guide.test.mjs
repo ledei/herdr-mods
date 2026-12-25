@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Registry } from "../server/canvas.mjs";
+import { FILE_RE, Registry } from "../server/canvas.mjs";
 import { writeReference } from "../server/reference.mjs";
 import { NATIVE, board, browser, noChrome, until } from "./newpill/shell.mjs";
 
@@ -144,6 +144,18 @@ test("a shared part is not offered while its box stays empty live, and a changed
   const check = SKILL.slice(SKILL.indexOf("## 4. Check it"), SKILL.indexOf("## 5. "));
   assert.match(check, /runner: "live"/);
   assert.match(check, /not checked live/);
+});
+
+test("the format page asks for no Play flag and says which file names a board may have", (t) => {
+  const format = referencePages(t)("format.md");
+  assert.match(format, /Every board has a Play button/);
+  assert.match(format, /`is_interactive` may stand in a canvas from Claude Design: leave it/);
+  assert.doesNotMatch(format, /it gets a Play button/);
+  assert.match(format, /No spaces and no å, ä or ö/);
+  const [, good] = /for example\s+`([^`]+\.dc\.html)`/.exec(format) ?? [];
+  assert.match(good ?? "", FILE_RE, "the page's example");
+  assert.doesNotMatch("Book service.dc.html", FILE_RE);
+  assert.match(format, /The title may have them/);
 });
 
 // ---------- install-helpers.sh stops an old server (#718). Every server here is one the test started in a made-up home.
