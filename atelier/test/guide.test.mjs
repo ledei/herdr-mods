@@ -145,7 +145,17 @@ async function install(t, app) {
   const env = { ...process.env, PATH: `${stub}:${path.dirname(process.execPath)}:/usr/bin:/bin` };
   delete env.ATELIER_RUNTIME;
   const { stdout } = await promisify(execFile)("/bin/sh", [path.join(REPO, "atelier", "install-helpers.sh"), app], { env, timeout: 60000 });
-  return stdout.split("\n").filter((l) => /Atelier server/.test(l));
+  return lines(stdout);
+}
+const lines = (out) => out.split("\n").filter((l) => /Atelier server/.test(l));
+/** Only the installer's last part, the script that stops: the whole installer would copy everything again, and the load
+ *  from that makes pause.test's 500 ms answers come too late. */
+function stop(app) {
+  const script = /<<'JS' \|\| true\n([\s\S]*?)\nJS\n$/.exec(read("atelier", "install-helpers.sh"))[1];
+  return new Promise((ok, no) => {
+    const child = execFile(process.execPath, ["-", app], { timeout: 60000 }, (e, out) => (e ? no(e) : ok(lines(out))));
+    child.stdin.end(script);
+  });
 }
 /** A process of the test's own. It is killed when the test ends. */
 function own(t, script, env = {}) {
@@ -176,13 +186,13 @@ const sleeper = (t, more = "") => own(t, ["-e", `${more} setInterval(() => {}, 1
 
 test("install stops this home's server and says so; with none running it says nothing", async (t) => {
   const app = tmp(t);
-  assert.deepEqual(await install(t, app), []);
+  assert.deepEqual(await stop(app), []);
   const { pid } = await atelierd(t, app);
   assert.deepEqual(await install(t, app), ["Stopped the old Atelier server: open canvases load again."]);
   await until(() => !alive(pid), "the server is gone");
   assert.equal(portOf(app), null);
   filePort(app, { ui: "http://127.0.0.1:9", token: "a".repeat(64), pid }); // left behind by a killed server
-  assert.deepEqual(await install(t, app), []);
+  assert.deepEqual(await stop(app), []);
 });
 
 test("install leaves alone what does not show that it is this home's server", async (t) => {
@@ -197,7 +207,7 @@ test("install leaves alone what does not show that it is this home's server", as
   for (const [what, pf] of Object.entries(cases)) {
     const app = tmp(t);
     filePort(app, pf);
-    const said = await install(t, app);
+    const said = await stop(app);
     assert.equal(said.length, 1, what);
     assert.match(said[0], /Nothing was stopped\. .*close every canvas/, what);
     if (pf.pid) assert.ok(alive(pf.pid), what);
@@ -207,7 +217,7 @@ test("install leaves alone what does not show that it is this home's server", as
 test("install goes on when the server does not end", async (t) => {
   const app = tmp(t), token = "a".repeat(64), pid = sleeper(t, 'process.on("SIGTERM", () => {});');
   filePort(app, { ui: await fake(t, (a) => a === `Bearer ${token}`), token, pid });
-  const [said, ...more] = await install(t, app);
+  const [said, ...more] = await stop(app);
   assert.match(said, new RegExp(`\\(process ${pid}\\) did not end within 5 seconds`));
   assert.deepEqual(more, []);
   assert.ok(alive(pid), "never forced");

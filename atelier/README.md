@@ -33,6 +33,10 @@ It installs the `atelier` mod, builds `atelier-web` into `<home>/bin`, copies th
 `<home>/atelier`, and adds an Atelier tab to your layout's side panel (see
 [One side panel](../README.md#one-side-panel)). Run it again after a `git pull` to update.
 
+**Installing again reloads open canvases:** a played board starts over, and text typed in a board or a half-written
+comment is lost. Send or copy it first. When you update both, run `./install.sh panel` before `./install.sh atelier`:
+the server reads `<home>/lib` once, when it starts, and only the panel step copies it.
+
 ## Open it
 
 - Press ⇧⌘A, or pick Atelier in the side panel's + menu. While Atelier shows, the canvas takes the room and the chat

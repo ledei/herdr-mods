@@ -12,6 +12,9 @@ import { canvasId } from "../server/canvas.mjs";
 import { emptyOwners, applyOp, trustedAsk, resume, setAllow, take, takeBack, USE_MS } from "../../panel/lib/owners.js";
 
 const MCP = new URL("../bin/atelier-mcp.mjs", import.meta.url).pathname;
+// The stand-in shell answers from this process. Beside the other test files that can take over a second, and a live board
+// that answers late counts as one that cannot say. So wait longer for it than atelierd's 500 ms.
+process.env.ATELIER_MARK_MS = "5000";
 const BOARD = '<!doctype html><html><head><script src="./support.js"></script></head><body><x-dc><div>Hi</div></x-dc></body></html>\n';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const until = async (fn, ms = 5000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(20)) { const v = fn(); if (v) return v; } return fn(); };
