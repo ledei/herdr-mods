@@ -43,12 +43,25 @@ fi
 
 # An atelierd from before this install would go on serving the new view (pictures of the view and moving it fail) and
 # writing the old design pages. Stop the one that this home's port file names, and only when it takes that file's token
-# and no other: that is this home's server. SIGTERM only; the mod starts the new one. Never fails the install.
+# and no other, and its process runs this home's server script: the file alone can be a copy, a link or out of date.
+# A server started from elsewhere (a clone) is left alone. SIGTERM only; the mod starts the new one. Never fails the install.
 node - "$home" <<'JS' || true
-const fs = require('node:fs'), path = require('node:path');
+const fs = require('node:fs'), path = require('node:path'), { execFileSync } = require('node:child_process');
 const home = process.argv[2], file = path.join(home, 'data', 'atelier', 'run', 'atelierd.json');
 const read = () => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return e.code === 'ENOENT' ? null : {}; } };
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+// Does the process run this home's server script? As the mod and the MCP server start it: node, then the script's full path.
+// Both may hold spaces, so every " /" is tried as the start of the path, and paths are compared as real ones: a home can
+// be reached through a link. ps needs a UTF-8 locale, else it garbles letters such as å.
+const runsOurs = (pid) => {
+  try {
+    const mine = fs.realpathSync(path.join(home, 'atelier', 'server', 'atelierd.mjs'));
+    const args = execFileSync('ps', ['-ww', '-o', 'args=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000, env: { ...process.env, LC_ALL: 'en_US.UTF-8' } }).replace(/\n$/, '');
+    return [...args.matchAll(/ (?=\/)/g)].some(({ index }) => {
+      try { return /(^|\/)node[^/]*$/.test(args.slice(0, index)) && fs.realpathSync(args.slice(index + 1)) === mine; } catch { return false; }
+    });
+  } catch { return false; }
+};
 const get = (url, token) => fetch(url, { headers: token ? { authorization: `Bearer ${token}` } : {}, signal: AbortSignal.timeout(2000), redirect: 'manual' });
 const left = (why) => console.log(`${why} Nothing was stopped. If Atelier was open, close every canvas (popped-out ones too) for a minute: an old server then leaves by itself.`);
 (async () => {
@@ -64,7 +77,7 @@ const left = (why) => console.log(`${why} Nothing was stopped. If Atelier was op
   } catch {
     if (!alive(pid)) return; // a port file left behind: not running
   }
-  if (!ours || !alive(pid)) return left(`No Atelier server of ${home} answers as its port file says.`);
+  if (!ours || !runsOurs(pid)) return left(`No Atelier server of ${home} answers as its port file says.`);
   process.kill(pid, 'SIGTERM');
   const gone = () => !alive(pid) || read()?.token !== token; // it removes its port file when it has closed
   for (let i = 0; i < 50 && !gone(); i++) await new Promise((r) => setTimeout(r, 100));
