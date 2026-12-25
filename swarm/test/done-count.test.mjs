@@ -91,3 +91,108 @@ test("\"Complete quest\" does not show before the report, also when nobody works
   }
   assert.equal(read({ members, posts }).complete, true, "a quest from before the stages, as today");
 });
+
+// ---- the panel reads the record and the plan file ----
+
+const chain = () => new Proxy(function () {}, { get: (_t, prop) => (prop === Symbol.toPrimitive ? () => "" : prop === "then" ? undefined : () => chain()) });
+const MOCKS = {
+  "gpui-kit": `export class View {} const x = () => globalThis.__chain(); export const div = x, image = x, svg = x;`,
+  "gpui-base": `const x = () => globalThis.__chain(); export const h_flex = x, v_flex = x; export const ScrollHandle = { new: () => ({ scroll_to_item() {} }) }; export const TextView = { markdown: x };
+    export const Button = { new: x }, Popover = { new: x }, Input = { new: x }; export const InputState = { new: () => ({ value: () => "", set_value() {}, on() {} }) };`,
+  herdr: `const no = () => {}, never = () => new Promise(no); export const appHome = () => "/h", home = () => "/h", window = () => ({ visible: true }), settings = () => ({ zoom: 1 });
+    export const checking = () => false, closeOverlay = no, openOverlay = no, run = no, notify = no, nextCommand = never, watchFolder = never, writeTextFile = async () => {};
+    export const exec = async () => globalThis.__answer; export const readTextFile = (file) => globalThis.__read(file);
+    export const focused = () => ({ terminal: "c" }), agents = () => [], spaces = () => [], terminals = () => [], theme = () => ({});
+    export const shared = (k) => globalThis.__shared[k] ?? null, setShared = (k, v) => { globalThis.__shared[k] = v; };`,
+};
+const settle = () => new Promise((r) => setImmediate(r));
+
+/** A panel whose files are answered by hand: `asked` holds each read of a file, in order. */
+async function panel(fn) {
+  const module = (await import("node:module")).default;
+  const asked = { record: [], plan: [] };
+  Object.assign(globalThis, { __chain: chain, __shared: {}, __read: (file) => new Promise((resolve, reject) => {
+    if (file.endsWith("/side-quests.json")) asked.record.push({ file, resolve, reject });
+    else if (file === "/p/plan.md") asked.plan.push({ file, resolve, reject });
+    else resolve(null);
+  }) });
+  const hooks = module.registerHooks({
+    resolve: (s, c, next) => (s in MOCKS ? { url: `count-mock:${s}`, shortCircuit: true } : next(s, c)),
+    load: (u, c, next) => (u.startsWith("count-mock:") ? { format: "module", source: MOCKS[u.slice(11)], shortCircuit: true } : next(u, c)),
+  });
+  try {
+    const { default: Studio } = await import("../mod/main.js?count");
+    const view = new Studio(), jobs = [], cx = { notify() {}, spawn: (f) => jobs.push(f), timer: { every: () => ({ cancel() {} }), after: () => ({ cancel() {} }) } };
+    view.init({}, cx);
+    const poll = async (selected) => {
+      globalThis.__answer = { code: 0, stdout: JSON.stringify({ ok: true, swarms: [{ swarmId: selected.swarmId }], availableProviders: [], selected }), stderr: "" };
+      jobs.length = 0;
+      view.spawnRefresh(cx, [], "c|/x");
+      await jobs.shift()(cx);
+      await settle();
+    };
+    const shown = () => ({ panel: view.viewState().progress.doneCount, pill: globalThis.__shared["swarm.quest"]?.["c|/x"]?.doneCount });
+    await fn({ view, poll, asked, shown });
+  } finally { hooks.deregister(); }
+}
+const QUEST = (over = {}) => ({ swarmId: "q1", source: "herdr-swarm", coordinatorTerminal: "c", plan: { title: "Q", rules: 1, stage: "forge", sideQuests: true, planFile: "/p/plan.md" },
+  members: { b1: who("worker"), t1: who("tester") }, posts: [post(2, "b1"), pass(3)], planSteps: [step(1, "b1", "t1")], ...over });
+const recordOf = (states) => JSON.stringify({ tasks: [{ id: "1", lanes: lanes(states) }] });
+
+test("the panel reads the record beside the quest's other files, and panel and pill follow it", () => panel(async ({ view, poll, asked, shown }) => {
+  await poll(QUEST());
+  assert.equal(asked.record[0].file, "/h/data/herdr-swarm/q1/side-quests.json");
+  assert.equal(view.polling, false, "a slow read holds nothing up");
+  assert.deepEqual(shown(), { panel: 0, pill: 0 }, "not read yet: not done");
+  asked.record[0].resolve(recordOf(ALL));
+  await settle();
+  assert.deepEqual(shown(), { panel: 1, pill: 1 });
+  await poll(QUEST());
+  assert.deepEqual(shown(), { panel: 1, pill: 1 }, "the next poll keeps what is known while it reads again");
+  asked.record.at(-1).resolve(recordOf({ ...ALL, checker: "todo" }));
+  await settle();
+  assert.deepEqual(shown(), { panel: 0, pill: 0 }, "sent back");
+}));
+
+test("an older answer never replaces a newer one, and a read that fails stops nothing", () => panel(async ({ view, poll, asked, shown }) => {
+  await poll(QUEST());
+  await poll(QUEST());
+  asked.record[1].resolve(recordOf({ ...ALL, prover: "todo" }));
+  await settle();
+  asked.record[0].resolve(recordOf(ALL));
+  await settle();
+  assert.deepEqual(shown(), { panel: 0, pill: 0 }, "the older one came last");
+  await poll(QUEST());
+  asked.record[2].resolve(recordOf(ALL));
+  await settle();
+  assert.deepEqual(shown(), { panel: 1, pill: 1 });
+  for (const bad of [(r) => r.reject(new Error("no")), (r) => r.resolve(null), (r) => r.resolve('{"tasks":[')]) {
+    await poll(QUEST());
+    bad(asked.record.at(-1));
+    await settle();
+    assert.deepEqual(shown(), { panel: 0, pill: 0 }, "cannot be read: not done");
+    assert.equal(view.lastError, null);
+  }
+  // The answer of a quest that is no longer on screen changes nothing there.
+  await poll(QUEST());
+  const late = asked.record.at(-1);
+  await poll(QUEST({ swarmId: "q2" }));
+  late.resolve(recordOf(ALL));
+  await settle();
+  assert.equal(view.viewState().swarmId, "q2");
+  assert.equal(view.viewState().progress.doneCount, 0);
+}));
+
+test("the panel reads the owners from the plan file; a quest without side quests has no record to read", () => panel(async ({ poll, asked, shown }) => {
+  const old = QUEST({ plan: { title: "Q", planFile: "/p/plan.md" }, members: { scout: who("researcher"), b2: who("worker") }, posts: [post(2, "scout"), post(3, "b2")], planSteps: [step(1, "scout"), step(2, "b2")] });
+  await poll(old);
+  assert.deepEqual(shown(), { panel: 1, pill: 1 }, "until it is read a reader finishes nothing");
+  asked.plan.forEach((r) => r.resolve("### Step 1: A\n- owner: b1\n### Step 2: B\n- owner: b2\n"));
+  await settle();
+  assert.deepEqual(shown(), { panel: 1, pill: 1 });
+  await poll(old);
+  asked.plan.forEach((r) => r.resolve("### Step 1: A\n- owner: scout\n### Step 2: B\n- owner: b2\n"));
+  await settle();
+  assert.deepEqual(shown(), { panel: 2, pill: 2 }, "its own step");
+  assert.equal(asked.record.length, 0);
+}));
