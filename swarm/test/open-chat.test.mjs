@@ -460,8 +460,10 @@ test('what waits is never typed into a terminal that another chat has by now', a
   await s.make(s.terminal('ux'), { hostCommandRe: /./ }).tick();
   assert.deepEqual(s.got('risk'), []);
   assert.deepEqual(waiting(s), [`${seq}>risk`]);
-  hosts(s, s.terminal('risk'), 'c-risk');
   fs.rmSync(path.join(s.appHome, 'data', 'herdr-chat', 'chats', 'c-other.json'));
+  await s.make(s.terminal('ux'), { hostCommandRe: /./ }).tick();
+  assert.deepEqual(s.got('risk'), [], 'and not into one that nothing says is that chat');
+  s.live.get(s.terminal('risk')).labels['herdr-chat.chat'] = 'c-risk'; // the chat labels its terminal
   await s.make(s.terminal('ux'), { hostCommandRe: /./ }).tick();
   assert.equal(s.got('risk').length, 1);
 });

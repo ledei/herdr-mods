@@ -2038,7 +2038,8 @@ export function createServer({
         if (!terminal || (terminals.length && (!isLiveTerm(live[terminal]) || status === 'blocked'))) continue;
         const there = chatIdentity({ terminal, live });
         const rec = to === 'coordinator' ? membersData.coordinator : membersData.members[to];
-        if ((there.chatId || there.sessionFile) && namesAnother(rec, there)) continue; // another chat has its number now
+        // Another chat may have its number now, and so may a terminal that nothing says is this chat.
+        if (namesAnother(rec, { ...there, chatId: there.chatId ?? live[terminal]?.labels?.['herdr-chat.chat'] })) continue;
         if ((!terminals.length || status === 'working' || status === 'starting') && (to === me || toolThere(id, to))) continue;
         for (const w of theirs) w.claim = { at: now() };
         mine.push({ to, terminal, entries: theirs.map((w) => ({ post: posts.get(w.seq), more: w.more })) });
