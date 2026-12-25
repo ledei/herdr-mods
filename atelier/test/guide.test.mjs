@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import http from "node:http";
 import { promisify } from "node:util";
@@ -55,6 +56,32 @@ test("atelier-register brings the skill byte for byte; the person's own texts ou
   }
   run("install"); // the folder that was left with only their file takes the skill again
   for (const a of AGENTS) assert.equal(fs.readFileSync(path.join(skill(a), "SKILL.md"), "utf8"), SKILL);
+});
+
+// An upgrade finds the older version's text in place. Its checksum is saved, and only a text that differs from it is the person's.
+test("atelier-register copies no skill text that it wrote itself at an upgrade, and copies when no checksum was saved", (t) => {
+  const { d, run, skill, copies } = register(t), stateFile = path.join(d, "data", "register", "state.json");
+  const older = "the skill of an older version\n";
+  /** As an older install left it: that text in place and, unless saved is false, its checksum. */
+  const asOlder = (saved) => {
+    const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    for (const a of AGENTS) {
+      fs.writeFileSync(path.join(skill(a), "SKILL.md"), older);
+      if (saved) state.skills[skill(a)] = createHash("sha256").update(older).digest("hex");
+      else delete state.skills[skill(a)];
+    }
+    fs.writeFileSync(stateFile, JSON.stringify(state));
+  };
+  run("install");
+  asOlder(true);
+  run("install");
+  for (const a of AGENTS) {
+    assert.equal(fs.readFileSync(path.join(skill(a), "SKILL.md"), "utf8"), SKILL);
+    assert.deepEqual(copies(a), [], a);
+  }
+  asOlder(false);
+  run("install");
+  for (const a of AGENTS) assert.deepEqual(copies(a), [older], a);
 });
 
 test("atelier-register uninstall copies nothing when nothing changed, and keeps the folder when it cannot copy", (t) => {
