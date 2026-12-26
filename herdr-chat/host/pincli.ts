@@ -4,6 +4,7 @@
 // The host takes every connection but the mod's as the agent: no flag here makes it the person.
 import { readFileSync } from "node:fs";
 import type { Args } from "./args.ts";
+import { asText } from "./pins.ts";
 import type { PinView } from "./pins.ts";
 
 export const PIN_USAGE = `herdr-chat pin                      the poster and the pinned messages (with their ids)
@@ -11,15 +12,20 @@ herdr-chat pin write --rev <n>      the whole poster from stdin, or --text '<mar
 herdr-chat pin append <line>        one line at the end of the poster
 herdr-chat pin message --last       pin your last answer; or --text '<words from a message>'
 herdr-chat pin unpin <id>           unpin a message
+herdr-chat pin ask "<question>"     leave a question you don't wait for: [--option <label>]… [--many] (more than one may be picked),
+                                    or --json: a list of {question, header?, options?, multiSelect?} from stdin
+herdr-chat pin withdraw <id>        take back a question you left
 herdr-chat pin json                 all of it as JSON
 The poster is short Markdown the person also edits (headings, lists, checkboxes). Your edits wait while they type,
-then merge line by line. Their edits never wake you: you get the poster with your next prompt.`;
+then merge line by line. Their edits never wake you: you get the poster with your next prompt. The answer to a question comes to you as a message.`;
 
 type Req = (op: string, args: Record<string, unknown>) => Promise<unknown>;
 
 export function render(v: PinView): string {
   const out = [`Poster (rev ${v.rev}${v.waiting ? `, ${v.waiting} edit(s) of yours waiting while the person types` : ""}):`, v.poster.trim() ? v.poster : "(empty)"];
   if (v.pins.length) out.push("", "Pinned messages:", ...v.pins.map((p) => `[${p.id}] ${p.author}, pinned by ${p.by === "agent" ? "you" : "the person"}: ${p.text.replace(/\s+/g, " ").slice(0, 300)}`));
+  const open = (v.questions ?? []).filter((q) => !q.earlier && (q.state === "open" || q.delivery === "undelivered"));
+  if (open.length) out.push("", "Your open questions:", ...open.map((q) => `[${q.id}] ${asText(q)}`));
   return out.join("\n");
 }
 
@@ -57,6 +63,23 @@ export async function pinCli(a: Args, req: Req, stdin: () => string = () => read
       if (!id) throw new Error("unpin needs a pin id (herdr-chat pin lists them)");
       await req("pin_remove", { pin: id });
       return "Unpinned.";
+    }
+    case "ask": {
+      const json = a.flags.has("json");
+      // `--many "<question>"`: the flag took it.
+      const many = flag("many");
+      const text = rest.join(" ") || flag("text") || (many !== "true" ? many : undefined);
+      if (!json && !text) throw new Error('ask needs a question: herdr-chat pin ask "<question>" [--option <label>]…');
+      const options = a.flags.get("option") ?? [];
+      const args = json ? { questions: JSON.parse(stdin()) } : { questions: [{ question: text, options, multiSelect: many !== undefined }] };
+      const r = (await req("pin_ask", args)) as PinView & { question: string };
+      return `Left in the Pinned card [${r.question}]. Go on: the answer comes to you as a message.`;
+    }
+    case "withdraw": {
+      const id = rest[0] ?? flag("id");
+      if (!id) throw new Error("withdraw needs a question's id (herdr-chat pin lists them)");
+      await req("pin_withdraw", { question: id });
+      return "Withdrawn.";
     }
     case "help":
       return PIN_USAGE;

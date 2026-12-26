@@ -137,6 +137,9 @@ export class AcpAdapter implements ProviderAdapter {
   private titles = new Map<string, string | null>();
   /** Hidden cross-provider checkpoint delivered once on the first turn. */
   private pendingCheckpoint: string | null = null;
+  /** The pin's start note, and whether this session's first message still has to carry it. */
+  private note: string | null = null;
+  private noteDue = false;
 
   constructor(opts: AdapterOptions, profile: AcpProfile) {
     this.opts = opts;
@@ -303,13 +306,12 @@ export class AcpAdapter implements ProviderAdapter {
     this.asks.clear();
   }
 
-  private promptBlocks(p: { text: string; images: ImageBlock[] }, checkpoint?: string | null): Rec[] {
+  private promptBlocks(p: { text: string; images: ImageBlock[] }, checkpoint: string | null, note: string | null): Rec[] {
     const blocks: Rec[] = [];
-    if (checkpoint) {
-      blocks.push({ type: "text", text: p.text ? `${checkpoint}\n\n${p.text}` : checkpoint });
-    } else if (p.text) {
-      blocks.push({ type: "text", text: p.text });
-    }
+    const text = [checkpoint, p.text].filter(Boolean).join("\n\n");
+    if (text) blocks.push({ type: "text", text });
+    // A block of its own: an agent that names the session after its first one names it after the message.
+    if (note) blocks.push({ type: "text", text: text ? `\n\n${note}` : note });
     for (const img of p.images) {
       blocks.push({ type: "image", data: img.data, mimeType: img.mimeType });
     }
@@ -325,6 +327,7 @@ export class AcpAdapter implements ProviderAdapter {
     this.loadedHistory = [];
     this.replayBuffer = null;
     this.pendingCheckpoint = null;
+    this.note = opts?.note ?? null;
 
     const args = ["acp", ...this.opts.args];
     host.log(`spawn ${this.opts.command} ${args.join(" ")}`);
@@ -407,6 +410,7 @@ export class AcpAdapter implements ProviderAdapter {
     if (!sid) throw new AgentError(`${this.name} did not return a sessionId`);
     this.sessionId = sid;
     this.fileShown = false;
+    this.noteDue = true;
     // No file yet: it is announced at the first turn (showFile), so a restart before then starts a new one.
     this.emit({ type: "session", id: sid, file: null, name: null });
     this.applySessionMeta(res);
@@ -471,6 +475,7 @@ export class AcpAdapter implements ProviderAdapter {
       const buffered = [...(this.replayBuffer ?? []), ...tail];
       this.replayBuffer = null;
       this.loadedHistory = buffered;
+      this.noteDue = !buffered.length;
       this.cost = null;
       const file = this.sessionFile(sid);
       this.fileShown = file !== null;
@@ -596,9 +601,9 @@ export class AcpAdapter implements ProviderAdapter {
     this.proc?.respondError(rpcId, -32601, `Unsupported client method: ${method}`);
   }
 
-  answer(askId: string, answer: AskAnswer): void {
+  answer(askId: string, answer: AskAnswer): boolean | void {
     const open = this.asks.get(askId);
-    if (!open) return;
+    if (!open) return false;
     this.asks.delete(askId);
     if ("cancelled" in answer && answer.cancelled) {
       this.proc?.respond(open.rpcId, { outcome: { outcome: "cancelled" } });
@@ -619,7 +624,10 @@ export class AcpAdapter implements ProviderAdapter {
     if (this.activePrompt) throw new AgentError(`${this.name} is still working: send it after this run, or press Esc to stop.`);
     const checkpoint = this.pendingCheckpoint;
     this.pendingCheckpoint = null;
-    const blocks = this.promptBlocks(p, checkpoint);
+    // Not with a command, which would read the note as its argument: the next message carries it.
+    const note = this.noteDue && !/^\/\S/.test(p.text) ? this.note : null;
+    if (note) this.noteDue = false;
+    const blocks = this.promptBlocks(p, checkpoint, note);
 
     this.activePrompt = true;
     this.aborting = false;
@@ -632,6 +640,7 @@ export class AcpAdapter implements ProviderAdapter {
       ...(p.images.length ? { imageBlocks: p.images } : {}),
       ...(p.lead?.skills.length ? { skills: p.lead.skills } : {}),
       clientId: p.id,
+      unproven: true,
     });
     this.emit({ type: "run_started" });
     // The conversation exists from its first turn on: now it can be resumed and locked.
@@ -639,8 +648,9 @@ export class AcpAdapter implements ProviderAdapter {
     proc.request("session/prompt", { sessionId, prompt: blocks }, 0).then(
       (res) => this.settle(proc, gen, { stopReason: mapStopReason(res?.stopReason), usage: mapUsage(res?.usage) }),
       (err) => {
-        if (checkpoint && !this.pendingCheckpoint && this.proc === proc && gen === this.promptGen && !this.aborting) {
-          this.pendingCheckpoint = checkpoint;
+        if (this.proc === proc && gen === this.promptGen && !this.aborting) {
+          if (checkpoint && !this.pendingCheckpoint) this.pendingCheckpoint = checkpoint;
+          if (note) this.noteDue = true;
         }
         if (err instanceof AcpRpcError && err.agentExited) return; // reported as `exited`: no run to settle
         const msg = errText(err);

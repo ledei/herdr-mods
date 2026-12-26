@@ -321,10 +321,11 @@ export const PIN_COMMAND = IS_WIN
  */
 export const START_NOTE = `<chat-note>The person sees a Pinned card beside this chat. For a question you don't need answered before you go on, run \`${IS_WIN ? PIN_COMMAND : "herdr-chat"} pin ask "<question>"\`: it waits in the card and the answer comes to you later as a message. \`pin withdraw <id>\` takes it back; \`pin help\` lists the rest.</chat-note>`;
 
-/** A first message without the start note at its end: only that exact note goes, so a message can't hide words in one. */
+/** A first message without the start note, the last line of it: only that exact note goes, so a message can't hide words in one. */
 export function stripStartNote(text: string): string {
-  if (text === START_NOTE) return "";
-  return text.endsWith(`\n\n${START_NOTE}`) ? text.slice(0, -START_NOTE.length - 2) : text;
+  if (!text.endsWith(START_NOTE)) return text;
+  const rest = text.slice(0, -START_NOTE.length);
+  return rest === "" || rest.endsWith("\n") ? rest.trimEnd() : text;
 }
 
 // ---------------------------------------------------------------- the store

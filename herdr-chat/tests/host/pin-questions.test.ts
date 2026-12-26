@@ -2,7 +2,8 @@
 // What must never happen: a question is lost, an answer reaches the agent twice, or it lands in another conversation.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { PinBoard, answerMessage, posterTail, readAnswer, sameSession, START_NOTE, stripStartNote } from "../../host/pins.ts";
@@ -10,6 +11,17 @@ import type { SessionKey } from "../../host/pins.ts";
 import { Chat } from "../../host/chat.ts";
 import { Attachments } from "../../host/attachments.ts";
 import { NO_TOOLS } from "../../host/tools.ts";
+import { parseArgs } from "../../host/args.ts";
+import { PIN_USAGE, pinCli } from "../../host/pincli.ts";
+import { AcpAdapter } from "../../host/providers/acp/adapter.ts";
+import { AcpMapper } from "../../host/providers/acp/mapper.ts";
+import { AGY_PROFILE } from "../../host/providers/agy/profile.ts";
+import { ClaudeAdapter } from "../../host/providers/claude/adapter.ts";
+import { CodexAdapter } from "../../host/providers/codex/adapter.ts";
+import { historyEvents as piHistory } from "../../host/providers/pi/adapter.ts";
+import { describeSession } from "../../host/providers/pi/sessions.ts";
+import { Host, idle, ROOT, startHost } from "./harness.ts";
+import { FAKE_CLAUDE } from "../fake-claude/host.ts";
 import type { AdapterHost, Ask, AskAnswer, Prompt, ProviderAdapter, StartOptions } from "../../host/providers/types.ts";
 
 const HERE: SessionKey = { provider: "codex", id: "t1", file: "/s/t1.jsonl" };
@@ -771,4 +783,176 @@ test("what an agent asks while it starts, and every question without a state dir
 test("the start note is given to an agent only in a chat that has a pin", async () => {
   assert.equal((await rig()).started[0]?.note, START_NOTE);
   assert.equal((await rig({ stateDir: false })).started[0]?.note ?? null, null);
+});
+
+// ---------------------------------------------------------------- the command, and each real adapter on its fake agent
+
+test("herdr-chat pin ask, withdraw and the list, as an agent runs them", async () => {
+  const r = await rig();
+  const pin = (argv: string[], stdin = "") => pinCli(parseArgs(["pin", ...argv]), (name, a) => r.op(name, a, AGENT), () => stdin);
+  const asked = () => { const { question, options, multiSelect } = r.questions()[0]!.questions![0]!; return [question, options.map((x) => x.label), multiSelect]; };
+  const said = await pin(["ask", "Tea or coffee?", "--option", "Tea", "--option", "Iced coffee"]);
+  const id = r.questions()[0]!.id;
+  assert.ok(said.includes(id));
+  assert.deepEqual(asked(), ["Tea or coffee?", ["Tea", "Iced coffee"], false]);
+  assert.match(await pin([]), new RegExp(`\\[${id}\\] Tea or coffee\\?`));
+  await pin(["withdraw", id]);
+  assert.ok(!(await pin([])).includes(id), "only the open ones");
+  await pin(["ask", "--many", "Which?", "--option", "A"]);
+  assert.deepEqual(asked(), ["Which?", ["A"], true], "--many before the question");
+  await pin(["ask", "--json"], JSON.stringify([{ question: "One?" }, { question: "Two?", options: ["x"] }]));
+  assert.deepEqual(r.questions()[0]!.questions!.map((q) => q.question), ["One?", "Two?"]);
+  await assert.rejects(pin(["ask"]), /needs a question/);
+  await assert.rejects(pin(["withdraw"]), /needs a question's id/);
+  assert.match(PIN_USAGE, /pin ask[\s\S]*pin withdraw/);
+});
+
+const bin = (h: Host, ...args: string[]) => execFileSync(join(ROOT, "bin", "herdr-chat"), ["pin", ...args], {
+  env: { ...process.env, HERDR_CHAT_ID: h.chat, HERDR_CHAT_STATE_DIR: h.stateDir, HERDR_CHAT_NODE: process.execPath }, encoding: "utf8",
+});
+const done = (n: number) => (x: any) => idle(x) && x.items.filter((i: any) => i.kind === "assistant" && !i.streaming).length >= n;
+
+test("pi: the first message carries the note out of sight, a command goes without it, and an answer to `pin ask` arrives", async () => {
+  const h = await startHost({ name: "pin-ask-pi", speed: 5 });
+  try {
+    const c = h.client;
+    await c.waitFor(idle, 10_000);
+    const sent = () => h.piCommands().filter((x) => x.type === "prompt").map((x) => x.message as string);
+    await c.req("send", { text: "/nothing here" });
+    await c.waitFor(idle, 5000);
+    await c.req("send", { text: "hello" });
+    await c.waitFor((x) => done(1)(x) && x.items.some((i: any) => i.kind === "user" && i.text === "hello"), 5000, "the bubble without the note");
+    const id = /q-[0-9a-f]+/.exec(bin(h, "ask", "Tea or coffee?"))![0];
+    await c.waitFor((x) => x.state.pins.questions[0]?.id === id, 2000);
+    const r = await c.req("pin_answer", { answers: [{ question: id, answers: { q0: "Tea" } }] });
+    assert.equal(r.results[0].result, "sent");
+    await c.waitFor((x) => x.state.pins.questions[0].delivery === "delivered", 5000, "Pi's echo");
+    assert.deepEqual(sent(), ["/nothing here", `hello\n\n${START_NOTE}`, 'Answer to your question "Tea or coffee?": Tea']);
+    await c.waitFor(idle, 5000);
+    await c.req("new_session", {});
+    await c.waitFor(idle, 5000);
+    await c.req("send", { text: "again" });
+    await c.waitFor(done(1), 5000);
+    assert.equal(sent().at(-1), `again\n\n${START_NOTE}`, "a new session: once more");
+  } finally {
+    await h.stop();
+  }
+});
+
+test("where history is read back, no agent's first message shows the note", () => {
+  const text = `hello\n\n${START_NOTE}`;
+  assert.deepEqual(piHistory([{ role: "user", content: text }]).map((e: any) => e.text), ["hello"]);
+  const m = new AcpMapper();
+  const evs = [...m.onUpdate({ sessionUpdate: "user_message_chunk", content: { type: "text", text: "hello" } }, { replay: true }), ...m.onUpdate({ sessionUpdate: "user_message_chunk", content: { type: "text", text: `\n\n${START_NOTE}` } }, { replay: true }), ...m.finishTurn({ stopReason: "stop" })];
+  assert.deepEqual(evs.filter((e) => e.type === "user_message").map((e: any) => e.text), ["hello"]);
+  const file = join(realpathSync(mkdtempSync(join(tmpdir(), "pin-note-"))), "s.jsonl");
+  writeFileSync(file, [{ type: "session", id: "x", cwd: "/" }, { type: "message", message: { role: "user", content: text } }].map((x) => JSON.stringify(x)).join("\n"));
+  assert.equal(describeSession(file)?.firstMessage, "hello", "/resume's list");
+});
+
+test("acp: the note is a block of its own after the first message; a command waits for the next, a failed one sends it again", async () => {
+  const sent: any[] = [];
+  let fail = false;
+  const a = new AcpAdapter({ cwd: "/", command: "x", args: [], log: () => {} }, AGY_PROFILE);
+  const go = async (text: string) => {
+    await a.prompt({ id: text, text, images: [], mode: "auto", busy: false });
+    await tick();
+    return sent.at(-1).map((b: any) => b.text);
+  };
+  Object.assign(a as any, {
+    proc: { exited: false, request: async (_m: string, p: any) => { sent.push(p.prompt); if (fail) throw new Error("no"); return { stopReason: "end_turn" }; } },
+    sessionId: "s", note: START_NOTE, noteDue: true, host: { emit() {}, log() {} },
+  });
+  assert.deepEqual(await go("/help"), ["/help"]);
+  fail = true;
+  assert.deepEqual(await go("one"), ["one", `\n\n${START_NOTE}`]);
+  fail = false;
+  assert.deepEqual(await go("two"), ["two", `\n\n${START_NOTE}`]);
+  assert.deepEqual(await go("three"), ["three"]);
+});
+
+test("claude: every start gets the note in its system prompt, also when the adapter restarts it; a question the CLI took back is too late", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "pin-claude-")));
+  const seen: string[] = [];
+  // The fake, with what it was given to add to its system prompt on record.
+  const agent = join(dir, "claude.mjs");
+  writeFileSync(agent, `#!/usr/bin/env node
+import { appendFileSync, readFileSync } from "node:fs";
+const i = process.argv.indexOf("--append-system-prompt-file");
+appendFileSync(${JSON.stringify(join(dir, "prompts.jsonl"))}, JSON.stringify(i > 0 ? readFileSync(process.argv[i + 1], "utf8") : null) + "\\n");
+await import(${JSON.stringify(FAKE_CLAUDE)});
+`, { mode: 0o755 });
+  const h = await new Host({
+    name: "pin-claude", dir, provider: "claude", agent, piArgs: [],
+    env: { CLAUDE_CONFIG_DIR: join(dir, "claude-config"), FAKE_CLAUDE_LOG: join(dir, "claude-in.jsonl"), FAKE_CLAUDE_SPEED: "4", ANTHROPIC_MODEL: "" },
+  }).start();
+  try {
+    const c = h.client;
+    await c.waitFor(idle, 10_000);
+    await c.req("send", { text: "one" });
+    await c.waitFor(done(1), 5000);
+    await c.req("resume", {});
+    await c.waitFor(idle, 10_000);
+    await c.req("switch_session", { path: c.state.sessionFile });
+    await c.waitFor(idle, 10_000);
+    seen.push(...readFileSync(join(dir, "prompts.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)));
+    assert.deepEqual(seen, [START_NOTE, START_NOTE, START_NOTE], "a start, a restart by the chat, one by the adapter itself");
+  } finally {
+    await h.stop();
+  }
+  const a = new ClaudeAdapter({ cwd: "/", command: "x", args: [], log: () => {} });
+  assert.equal(a.answer("gone", { cancelled: true }), false);
+  assert.equal(a.sessionBy, "file");
+});
+
+test("codex: the note goes with the person's own instructions to every thread it opens; if theirs can't be read it stays out", async () => {
+  const a = new CodexAdapter({ cwd: "/", command: "x", args: [], log: () => {} }) as any;
+  let own: string | null | Error = "Always answer in Swedish.";
+  const calls: [string, any][] = [];
+  a.host = { emit() {}, log() {}, running: false, working: false };
+  a.note = START_NOTE;
+  a.proc = {
+    exited: false,
+    request: async (m: string, p: any) => {
+      if (m === "config/read") {
+        if (own instanceof Error) throw own;
+        return { config: { developer_instructions: own } };
+      }
+      calls.push([m, p]);
+      if (m === "thread/turns/list") return { data: [] };
+      return { thread: { id: `t${calls.length}`, path: null } };
+    },
+  };
+  a.promptTurns = async () => [{ id: "1", text: "one" }, { id: "2", text: "two" }];
+  const given = async (f: () => Promise<unknown>) => {
+    calls.length = 0;
+    await f();
+    const [m, p] = calls.find(([x]) => /^thread\/(start|resume|fork)$/.test(x))!;
+    return [m, p.developerInstructions];
+  };
+  const both = `Always answer in Swedish.\n\n${START_NOTE}`;
+  const id = "019a0000-0000-7000-8000-000000000001";
+  assert.deepEqual(await given(() => a.openThread(null)), ["thread/start", both]);
+  assert.deepEqual(await given(() => a.openThread(id)), ["thread/resume", both]);
+  assert.deepEqual(await given(() => a.newSession()), ["thread/start", both]);
+  assert.deepEqual(await given(() => a.switchSession(id)), ["thread/resume", both]);
+  assert.deepEqual(await given(() => a.fork("2")), ["thread/fork", both]);
+  assert.deepEqual(await given(() => a.openThread(null, "<cp>")), ["thread/start", `Always answer in Swedish.\n\n<cp>\n\n${START_NOTE}`]);
+  own = null;
+  assert.deepEqual(await given(() => a.newSession()), ["thread/start", START_NOTE]);
+  own = new Error("no such method");
+  assert.deepEqual(await given(() => a.newSession()), ["thread/start", undefined], "never in the place of theirs");
+  assert.equal(a.answer("gone", { cancelled: true }), false);
+});
+
+test("codex: a question it marks secret and a server's form are private, others are not", () => {
+  const a = new CodexAdapter({ cwd: "/", command: "x", args: [], log: () => {} }) as any;
+  const asks: any[] = [];
+  a.host = { emit: (e: any) => e.type === "ask" && asks.push(e.ask), log() {}, running: true, working: true };
+  a.proc = { exited: false, respond() {} };
+  const q = { id: "a", question: "Token?", options: null };
+  a.onServerRequest(1, "item/tool/requestUserInput", { questions: [q, { ...q, id: "b", isSecret: true }] });
+  a.onServerRequest(2, "item/tool/requestUserInput", { questions: [q] });
+  a.onServerRequest(3, "mcpServer/elicitation/request", { serverName: "s", mode: "form", message: "m", requestedSchema: { properties: { token: { type: "string" } } } });
+  assert.deepEqual(asks.map((x) => x.private === true), [true, false, true]);
 });

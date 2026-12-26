@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { merge3, PinBoard, posterTail, stripPosterTail } from "../../host/pins.ts";
+import { merge3, PinBoard, posterTail, START_NOTE, stripPosterTail } from "../../host/pins.ts";
 import { tabShown, unseenCount, markedLines, lineMarkdown, posterRows } from "../../herdr-app/mods/chat/pinview.js";
 
 const dir = () => realpathSync(mkdtempSync(join(tmpdir(), "pins-")));
@@ -357,7 +357,7 @@ test("host: the poster goes to the agent after its next prompt, never shows in t
     assert.deepEqual(c.state.pins.pins, []);
     await c.req("send", { text: "first" });
     await c.waitFor((x) => idle(x) && x.items.some((i: any) => i.kind === "assistant"), 5000);
-    assert.equal(prompts(h)[0], "first", "an empty card costs the agent nothing");
+    assert.equal(prompts(h)[0], `first\n\n${START_NOTE}`, "an empty card costs the agent the start note, once");
     assert.deepEqual(userTexts(h), ["first"], "the bubble shows what you typed");
 
     // The turn's last command comes after it ended: Pi's stats are asked at turn_end, and again once the run settled.

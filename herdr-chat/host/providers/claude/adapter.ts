@@ -106,7 +106,12 @@ export class ClaudeAdapter implements ProviderAdapter {
   private clearWaiter: { from: string | null; resolve: () => void; reject: (e: Error) => void } | null = null;
   /** Bypass is in the modes and the CLI launches allowing it (the user opted in). */
   private allowBypass = false;
-  private checkpointFile: string | null = null;
+  /** What the CLI adds to its system prompt: a provider switch's checkpoint, the pin's start note. */
+  private promptFile: string | null = null;
+  /** The start note, kept for the restarts the adapter does itself. */
+  private note: string | null = null;
+  /** /compact and /clear can change the id; the conversation is its file. */
+  readonly sessionBy = "file";
 
   constructor(opts: AdapterOptions) {
     // `-- --model haiku` on the host's command line: the starting model, which /model can change later.
@@ -147,7 +152,7 @@ export class ClaudeAdapter implements ProviderAdapter {
   async start(session: string | null, host: AdapterHost, opts?: StartOptions): Promise<StartInfo> {
     this.rc = null; // a new process has no bridge
     this.host = host;
-    this.cleanupCheckpointFile();
+    this.cleanupPromptFile();
     this.configuredModel = readUserSettings().model ?? null;
     this.mapper = new ClaudeMapper();
     this.mapper.permissionMode = this.permissionMode;
@@ -169,10 +174,11 @@ export class ClaudeAdapter implements ProviderAdapter {
     }
     this.sessionId = id;
     this.mapper.sessionId = id;
-    if (opts?.checkpoint) {
-      const cpPath = join(tmpdir(), `herdr-chat-cp-${randomUUID()}.txt`);
-      writeFileSync(cpPath, opts.checkpoint, { mode: 0o600 });
-      this.checkpointFile = cpPath;
+    if (opts) this.note = opts.note ?? null;
+    const added = [opts?.checkpoint, this.note].filter(Boolean).join("\n\n");
+    if (added) {
+      this.promptFile = join(tmpdir(), `herdr-chat-cp-${randomUUID()}.txt`);
+      writeFileSync(this.promptFile, added, { mode: 0o600 });
     }
     const args = [
       "-p", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json",
@@ -180,7 +186,7 @@ export class ClaudeAdapter implements ProviderAdapter {
       "--permission-mode", this.permissionMode, "--thinking-display", "summarized",
       ...(this.modelValue ? ["--model", this.modelValue] : []),
       ...(this.effort ? ["--effort", this.effort] : []),
-      ...(this.checkpointFile ? ["--append-system-prompt-file", this.checkpointFile] : []),
+      ...(this.promptFile ? ["--append-system-prompt-file", this.promptFile] : []),
       ...(this.allowBypass && !this.opts.args.some((a) => BYPASS_FLAGS.includes(a)) ? [ALLOW_BYPASS] : []),
       ...(fork ? ["--resume", fork.from, "--fork-session", "--session-id", id, "--resume-session-at", fork.at] : resume ? ["--resume", id] : ["--session-id", id]),
       ...this.opts.args,
@@ -203,7 +209,7 @@ export class ClaudeAdapter implements ProviderAdapter {
       if (this.proc !== p) return;
       this.proc = null;
       this.stopTimers();
-      this.cleanupCheckpointFile();
+      this.cleanupPromptFile();
       host.emit({ type: "exited", code: info.code, signal: info.signal, stderrTail: info.stderr, ...(info.spawnError ? { spawnError: info.spawnError } : {}), command: this.opts.command });
     };
     this.emit({ type: "session", id, file: this.file, ...(resume || fork ? {} : { name: null }) });
@@ -295,15 +301,15 @@ export class ClaudeAdapter implements ProviderAdapter {
     this.emit({ type: "capabilities", capabilities: { thinkingLevels: levels } });
   }
 
-  private cleanupCheckpointFile(): void {
-    if (!this.checkpointFile) return;
-    try { rmSync(this.checkpointFile, { force: true }); } catch {}
-    this.checkpointFile = null;
+  private cleanupPromptFile(): void {
+    if (!this.promptFile) return;
+    try { rmSync(this.promptFile, { force: true }); } catch {}
+    this.promptFile = null;
   }
 
   async dispose(): Promise<void> {
     const p = this.proc;
-    this.cleanupCheckpointFile();
+    this.cleanupPromptFile();
     if (!p) return;
     this.proc = null;
     this.stopTimers();
@@ -313,7 +319,7 @@ export class ClaudeAdapter implements ProviderAdapter {
   }
 
   kill(): void {
-    this.cleanupCheckpointFile();
+    this.cleanupPromptFile();
     this.proc?.killNow();
   }
 
@@ -593,9 +599,9 @@ export class ClaudeAdapter implements ProviderAdapter {
     return Array.isArray(r.permission_suggestions) ? r.permission_suggestions.filter((s: Rec) => s?.type === "addRules" || s?.type === "addDirectories") : [];
   }
 
-  answer(askId: string, a: AskAnswer): void {
+  answer(askId: string, a: AskAnswer): boolean | void {
     const ask = this.asks.get(askId);
-    if (!ask) return;
+    if (!ask) return false;
     this.asks.delete(askId);
     const r = ask.request;
     const input: Rec = r.input && typeof r.input === "object" ? r.input : {};
