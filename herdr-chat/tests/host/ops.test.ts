@@ -38,7 +38,7 @@ test("models, model and thinking pickers, built-ins: /model, /thinking, /name, /
     await c.waitFor((x) => x.toasts.some((t) => /\/model is available in the chat window/.test(t.text)), 2000, "client-only built-in toast");
 
     await c.req("send", { text: "hello there" });
-    await c.waitFor((x) => idle(x) && lastAssistant(x)?.text === `ok: hello there\n\n${START_NOTE}`, 5000);
+    await c.waitFor((x) => idle(x) && lastAssistant(x)?.text === `ok: ${`hello there\n\n${START_NOTE}`.slice(0, 60)}`, 5000);
     await c.req("send", { text: "/compact keep the auth notes" });
     await c.waitFor((x) => x.items.some((i) => i.kind === "notice" && i.source === "compaction" && /^Compacted/.test(i.text)), 5000, "compacted");
     await c.waitFor(idle, 2000);

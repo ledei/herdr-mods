@@ -318,6 +318,7 @@ export const PIN_COMMAND = IS_WIN
 /**
  * Tells an agent about the pin's questions while the card is still empty. By its name, which an agent has on its PATH
  * (main.ts; not on Windows): an agent that replays its first message shows the same words after an update.
+ * Reworded, the old words show up in chats begun before: `stripStartNote` hides only the exact words of today.
  */
 export const START_NOTE = `<chat-note>The person sees a Pinned card beside this chat. For a question you don't need answered before you go on, run \`${IS_WIN ? PIN_COMMAND : "herdr-chat"} pin ask "<question>"\`: it waits in the card and the answer comes to you later as a message. \`pin withdraw <id>\` takes it back; \`pin help\` lists the rest.</chat-note>`;
 
