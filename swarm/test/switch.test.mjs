@@ -9,7 +9,7 @@ import { BIN, GROWN, planText, running, setup, standIns, THREE_STEPS, TWO, until
 import * as agents from '../lib/agents.mjs';
 import * as decisions from '../lib/decisions.mjs';
 import { changedLines } from '../lib/plan-versions.mjs';
-import { updateRun } from '../lib/store.mjs';
+import { swarmPaths, updateRun } from '../lib/store.mjs';
 
 // ---- A start waits until the agent's chat is there ----
 
@@ -1252,6 +1252,17 @@ test('job: one that was at work when the person chose waits for its job too, and
   assert.equal(s.runs('build'), 'codex default default');
 });
 
+test('job: the board names three of the jobs, and says how many more there are', async () => {
+  for (const [n, said] of [[3, /\("job 1", "job 2", "job 3"\)/], [5, /\("job 1", "job 2", "job 3" and 2 more\)/]]) {
+    const s = await working();
+    s.jobs('build', Array.from({ length: n }, (_, i) => ({ ...JOB, id: `b${i}`, label: `job ${i + 1}` })));
+    await s.switch('build', 'codex', 'default', 'default');
+    assert.match(s.lines()[0].text, said);
+    const { skipped } = await s.call('swarm_switch', { name: 'build', provider: 'agy', reason: 'quota' });
+    assert.match(skipped[0].reason, /it gets that when the job it started has ended/);
+  }
+});
+
 test('job: within the same maker it is switched at once, as the job goes on', async () => {
   const s = await working();
   s.jobs('build', [JOB]);
@@ -1411,6 +1422,17 @@ test('switch: what the person writes to a chat that is being switched is typed a
   await s.tick();
   await s.tick();
   assert.equal(s.typed('make it blue'), 1, 'also into a turn that runs, as always for the person');
+});
+
+test('switch: a quest from before the queue types a post at once, also during a switch, as nothing there would hand it over', async () => {
+  const s = await slowly(5000, async (s) => {
+    for (const file of ['plan.json', 'approved.json']) {
+      const at = path.join(swarmPaths(s.appHome, s.id).dir, file);
+      fs.writeFileSync(at, JSON.stringify({ ...JSON.parse(fs.readFileSync(at, 'utf8')), rules: 1 }));
+    }
+    await s.call('swarm_post', { from: 'coordinator', to: ['build'], text: 'the file is b.js' });
+  });
+  assert.equal(s.typed('the file is b.js'), 1);
 });
 
 test('switch: a new brief for one that is being switched is typed after that, once', async () => {
