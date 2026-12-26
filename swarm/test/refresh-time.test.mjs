@@ -17,22 +17,22 @@ async function quest(t, opts = {}) {
   const srv = createServer({
     appHome: home,
     env: { ...process.env, HERDR_QUEST_LOG: '1', HERDR_CHAT_HOST: process.execPath },
-    exec: async (cmd, args) => {
+    exec: async (cmd, args, how) => {
       if (args[0] === 'inspect') {
         calls.push(args[2]);
         asking.most = Math.max(asking.most, ++asking.now);
         await new Promise((r) => setTimeout(r, SLOW));
         asking.now--;
-        return opts.reply?.(args[2]) ?? { code: 1, stdout: '', stderr: 'no host' };
+        return opts.reply?.(args[2], how) ?? { code: 1, stdout: '', stderr: 'no host' };
       }
-      return cmd === 'hc' && args[0] === 'ls' ? { code: 0, stdout: '[]', stderr: '' } : { code: 127, stdout: '', stderr: '' };
+      return cmd === 'hc' && args[0] === 'ls' ? { code: 0, stdout: '[]', stderr: '', ...opts.ls } : { code: 127, stdout: '', stderr: '' };
     },
     ...opts.server,
   });
   const { swarmId } = await srv.callTool('swarm_plan', { title: 'Made up', cwd: '/tmp/made-up', approval: false });
   const file = path.join(home, 'data', 'herdr-swarm', swarmId, 'members.json');
   const data = JSON.parse(fs.readFileSync(file, 'utf8'));
-  data.members = Object.fromEntries(Array.from({ length: WORKERS }, (_, i) => [`w${i}`, { provider: 'codex', status: 'idle', chatId: `c-${i}`, terminal: `t${i}` }]));
+  data.members = Object.fromEntries(Array.from({ length: opts.workers ?? WORKERS }, (_, i) => [`w${i}`, { provider: 'codex', status: 'idle', chatId: `c-${i}`, terminal: `t${i}` }]));
   fs.writeFileSync(file, JSON.stringify(data));
   return { srv, swarmId, calls, asking, log: () => fs.readFileSync(srv.questLog.file, 'utf8').split('\n').filter((l) => l.includes('studio.slow')) };
 }
@@ -66,4 +66,53 @@ test('a quick refresh writes nothing', async (t) => {
   const q = await quest(t);
   await q.srv.runStudioSnapshot({ swarm_id: q.swarmId });
   assert.equal(fs.existsSync(q.srv.questLog.file) ? q.log().length : 0, 0);
+});
+
+// ---- who is asked: a question to a chat host that is gone is a process that waits 3-4 s for nothing ----
+
+/** What `hc ls --all --json` says: it also lists the terminals that ended. */
+const listed = (...terminals) => ({ stdout: JSON.stringify({ terminals: terminals.map(([address, state, status = 'idle']) => ({ address, state, status, turn: 2 })) }) });
+const answer = (state) => ({ code: 0, stdout: JSON.stringify({ state }), stderr: '' });
+const read = async (q) => (await q.srv.callTool('swarm_read', { swarm_id: q.swarmId })).members;
+
+test('only a worker whose terminal is live is asked; the row of another one is what a question without an answer gives', async (t) => {
+  const q = await quest(t, { workers: 3, ls: listed(['t0', 'live'], ['t1', 'finished']), reply: (chat) => (chat === 'c-0' ? answer({ model: { name: 'M' }, thinking: 'high' }) : null) });
+  const members = await read(q);
+  assert.deepEqual(q.calls, ['c-0']);
+  assert.equal(members.w0.liveModel, 'M');
+  const row = (i, more) => ({ provider: 'codex', status: 'idle', chatId: null, terminal: `t${i}`, liveState: 'unknown', liveStatus: 'idle', turn: null, live: undefined, landing: null, dialog: null, liveModel: null, liveEffort: null, rateLimited: false, rateLimit: null, ...more });
+  assert.deepEqual(members.w1, row(1, { liveState: 'finished', turn: 2, live: { status: 'idle', state: 'finished', reason: undefined } }), 'ended, and still in the list');
+  assert.deepEqual(members.w2, row(2), 'not in the list');
+});
+
+test('without an answer from hc ls every worker is asked', async (t) => {
+  for (const ls of [{ code: 1, stdout: '' }, { stdout: 'no json' }, { stdout: '[]' }]) {
+    const q = await quest(t, { workers: 3, ls });
+    await read(q);
+    assert.deepEqual(q.calls.sort(), ['c-0', 'c-1', 'c-2'], JSON.stringify(ls));
+  }
+});
+
+test('a live agent that waits for the person still shows its question', async (t) => {
+  const q = await quest(t, { workers: 2, ls: listed(['t0', 'live', 'blocked'], ['t1', 'finished']), reply: () => answer({ dialog: { id: 'd1', method: 'permission', title: 'May I?', choices: [{ id: 'y', label: 'Yes', kind: 'allow' }] } }) });
+  assert.deepEqual((await read(q)).w0.dialog, { id: 'd1', method: 'permission', title: 'May I?', detail: '', choices: [{ id: 'y', label: 'Yes', kind: 'allow' }] });
+});
+
+test('at most 8 are asked at the same time, also by two reads, and one that fails or hangs only costs its own time', async (t) => {
+  const limits = [];
+  const q = await quest(t, {
+    workers: 20,
+    ls: listed(...Array.from({ length: 20 }, (_, i) => [`t${i}`, 'live'])),
+    reply: (chat, how) => {
+      limits.push(how?.timeout);
+      if (chat === 'c-1') throw new Error('made up');
+      return chat === 'c-2' ? { code: 124, stdout: '', stderr: '' } : answer({ model: { name: 'M' } });
+    },
+  });
+  const [members] = await Promise.all([read(q), read(q)]);
+  assert.equal(q.asking.most, 8);
+  assert.equal(q.calls.length, 40);
+  assert.deepEqual(Object.keys(members).filter((n) => members[n].liveModel !== 'M'), ['w1', 'w2']);
+  assert.ok(limits.every((ms) => ms > 0 && ms <= 5000), 'each question is stopped when it hangs');
+  assert.equal((await read(q)).w19.liveModel, 'M', 'and the next read asks again');
 });

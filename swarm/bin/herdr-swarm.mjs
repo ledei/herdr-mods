@@ -170,6 +170,22 @@ function parseJsonSafe(text) {
   }
 }
 
+/** Runs what it is given, at most `n` at the same time; the rest waits its turn. */
+function atMost(n) {
+  let busy = 0;
+  const waiting = [];
+  return async (work) => {
+    if (busy < n) busy++;
+    else await new Promise((go) => waiting.push(go)); // whoever is done hands over its place
+    try {
+      return await work();
+    } finally {
+      if (waiting.length) waiting.shift()();
+      else busy--;
+    }
+  };
+}
+
 export function createServer({
   appHome = defaultAppHome(),
   exec: execIn = defaultExec,
@@ -3738,6 +3754,8 @@ export function createServer({
     return { swarmId: id, stage: 'keep', seq: entry.seq };
   }
 
+  const asking = atMost(8); // each question is a process of its own
+
   async function runSwarmRead(args) {
     const swarmId = assertValidSwarmId(args.swarm_id);
     const plan = readPlan(appHome, swarmId);
@@ -3778,12 +3796,14 @@ export function createServer({
       const availableProviders = await openProviders(plan);
       const modelInfo = {};
       const landings = {};
+      // The host of an ended terminal answers nothing. An empty list is no answer from hc: then ask them all.
+      const answers = (m) => m.status !== 'killed' && (!terminals.length || isLiveTerm(liveMap[m.terminal]));
       await Promise.all(Object.entries(membersData.members ?? {}).map(async ([name, m]) => {
         if (!m) return;
         // A stopped worker's worktree can still hold unmerged work (the wrap-up card needs to know); a removed one costs nothing.
         [landings[name], modelInfo[name]] = await Promise.all([
           workerLanding(m),
-          m.status === 'killed' ? null : inspectWorker(m, m.terminal ? liveMap[m.terminal] : null),
+          answers(m) ? asking(() => inspectWorker(m, m.terminal ? liveMap[m.terminal] : null)) : null,
         ]);
       }));
       const anyRateLimited = Object.values(modelInfo).some((x) => x?.rateLimit);
