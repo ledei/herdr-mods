@@ -2,11 +2,15 @@
 // What must never happen: a question is lost, an answer reaches the agent twice, or it lands in another conversation.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, realpathSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { PinBoard, answerMessage, posterTail, readAnswer, sameSession, startNote, stripStartNote } from "../../host/pins.ts";
+import { PinBoard, answerMessage, posterTail, readAnswer, sameSession, START_NOTE, stripStartNote } from "../../host/pins.ts";
 import type { SessionKey } from "../../host/pins.ts";
+import { Chat } from "../../host/chat.ts";
+import { Attachments } from "../../host/attachments.ts";
+import { NO_TOOLS } from "../../host/tools.ts";
+import type { AdapterHost, Ask, AskAnswer, Prompt, ProviderAdapter, StartOptions } from "../../host/providers/types.ts";
 
 const HERE: SessionKey = { provider: "codex", id: "t1", file: "/s/t1.jsonl" };
 const board = () => {
@@ -90,6 +94,14 @@ test("store: only an answer on its way can be lost; one that arrived stays deliv
   assert.equal(one(b, id).state, "answered", "an answered question can't end");
 });
 
+test("store: an answer the agent no longer waited for leaves the question open, without one", () => {
+  const { b } = board();
+  const id = ask(b);
+  b.answered(id, { answers: { q0: "Tea" } }, "sending");
+  b.notTaken(id);
+  assert.deepEqual([one(b, id).state, one(b, id).ended, one(b, id).answer, one(b, id).delivery], ["open", "agent", undefined, undefined]);
+});
+
 test("store: the session and the store's own notes stay off the wire", () => {
   const { b } = board();
   ask(b, { near: "the message before" });
@@ -165,15 +177,598 @@ test("the tail lists what is open for the person, once what they declined, and n
   assert.equal(posterTail(b.view(), "x", b.key, "hi", b.forAgent(mine)), posterTail(b.view(), "x", b.key, "hi"), "no word about questions");
 });
 
-test("the start note: one line that names both commands, and only that exact line is taken off a message", () => {
-  const note = startNote("herdr-chat");
-  assert.ok(!note.includes("\n"));
-  assert.match(note, /herdr-chat pin ask/);
-  assert.match(note, /pin withdraw/);
-  assert.equal(stripStartNote(`${note}\n\nhello`), "hello");
-  assert.equal(stripStartNote(note), "", "a first message that is only a picture");
-  const win = startNote('"C:\\Program Files\\node.exe" "C:\\x\\main.js"');
-  assert.equal(stripStartNote(`${win}\n\nhello`), "hello", "a command by its path");
-  for (const forged of [note.replace("herdr-chat", "HIDDEN text"), `${note} HIDDEN\n\nhello`, `x ${note}\n\nhello`, note.replace("ask", "HIDDEN"), note.replace("herdr-chat", '"a" HIDDEN "b"')])
-    assert.equal(stripStartNote(`${forged}\n\nhello`), `${forged}\n\nhello`, `stays in view: ${forged.slice(0, 40)}`);
+test("the start note: one line that names both commands, and only that exact note is taken off the end of a message", () => {
+  assert.ok(!START_NOTE.includes("\n"));
+  assert.match(START_NOTE, /pin ask/);
+  assert.match(START_NOTE, /pin withdraw/);
+  assert.equal(stripStartNote(`hello\n\n${START_NOTE}`), "hello");
+  assert.equal(stripStartNote(START_NOTE), "", "a first message that is only a picture");
+  for (const forged of [START_NOTE.replace("herdr-chat", "HIDDEN"), START_NOTE.replace("herdr-chat", '"HIDDEN words" "x"'), START_NOTE.replace("ask", "HIDDEN"), `${START_NOTE} HIDDEN`, `x${START_NOTE}`])
+    assert.equal(stripStartNote(`hello\n\n${forged}`), `hello\n\n${forged}`, `stays in view: ${forged.slice(0, 60)}`);
+});
+
+// ---------------------------------------------------------------- the host, on an agent the test plays
+
+const PERSON = { person: true }, AGENT = { person: false };
+type Session = { id: string | null; file: string | null };
+
+/** A chat whose agent does only what the test says. `echoes: false`: the adapter reports its own copy of a message, as the ACP ones do. */
+async function rig(o: { dir?: string; provider?: string; session?: string | null; steer?: boolean; echoes?: boolean; stateDir?: boolean } = {}) {
+  const dir = o.dir ?? realpathSync(mkdtempSync(join(tmpdir(), "pin-host-")));
+  const steer = o.steer ?? true, echoes = o.echoes ?? true;
+  const logged: string[] = [];
+  const r = {
+    dir, logged, chat: null as unknown as Chat, host: null as unknown as AdapterHost,
+    prompts: [] as Prompt[], answers: [] as [string, AskAnswer][], started: [] as (StartOptions | undefined)[], queue: [] as Prompt[],
+    /** Asks the agent has dropped without saying so. */
+    gone: new Set<string>(),
+    /** Set: what the next prompt does instead. */
+    onPrompt: null as null | (() => Promise<{ disposition: string }>),
+    session: { id: null, file: null } as Session,
+    move(s: Session) {
+      r.session = s;
+      r.host.emit({ type: "session", ...s, name: null });
+    },
+    open: (file: string): Session => ({ id: `id-${file}`, file }),
+    fresh: (): Session => r.open(join(dir, `${process.hrtime.bigint()}.jsonl`)),
+    ask(id: string, more: Partial<Extract<Ask, { kind: "questions" }>> = {}) {
+      r.host.emit({ type: "ask", ask: { ...drink, id, ...more } });
+      return r.questions()[0]!.id;
+    },
+    questions: () => r.chat.state.pins!.questions,
+    q: (id: string) => r.questions().find((x) => x.id === id)!,
+    run: () => r.host.emit({ type: "run_started" }),
+    echo: (p = r.prompts.at(-1)!) => {
+      r.queue = r.queue.filter((x) => x !== p);
+      r.queued();
+      r.host.emit({ type: "user_message", text: p.text, images: 0, clientId: p.id });
+    },
+    queued: () => r.host.emit({ type: "queue_changed", steering: r.queue.map((p) => p.text), followUp: [], steeringIds: r.queue.map((p) => p.id), followUpIds: [] }),
+    settle: (aborted = false) => r.host.emit({ type: "run_settled", aborted }),
+    /** What reached the agent as messages, without the poster's tail. */
+    messages: () => r.prompts.map((p) => p.text.split("\n\n<chat-poster")[0]),
+    op: (name: string, a: object = {}, from = PERSON) => r.chat.op(name, a, from) as Promise<any>,
+    tea: (question: string, more: object = {}) => r.op("pin_answer", { answers: [{ question, answers: { q0: "Tea" }, ...more }] }),
+  };
+  const adapter: any = {
+    id: o.provider ?? "codex", name: "Agent", tools: NO_TOOLS, alive: false, ...(o.provider === "claude" ? { sessionBy: "file" } : {}),
+    capabilities: {
+      steer, followUp: true, thinkingLevels: [], permissions: true, permissionModes: [], extensionUi: true, compact: true, compactInstructions: true,
+      rename: true, fork: true, images: true, cost: false, tui: true,
+    },
+    async start(session: string | null, host: AdapterHost, opts?: StartOptions) {
+      r.host = host;
+      r.started.push(opts);
+      adapter.alive = true;
+      r.queue = [];
+      r.move(session ? r.open(session) : r.fresh());
+      return { streaming: false, hasHistory: false };
+    },
+    async dispose() { adapter.alive = false; },
+    kill() {},
+    async prompt(p: Prompt) {
+      if (r.onPrompt) return r.onPrompt();
+      r.prompts.push(p);
+      if (!echoes) {
+        r.host.emit({ type: "user_message", text: p.text, images: 0, clientId: p.id, unproven: true });
+        r.run();
+        return { disposition: "started" };
+      }
+      if (!p.busy) return { disposition: "started" };
+      r.queue.push(p);
+      r.queued();
+      return { disposition: "queued" };
+    },
+    async clearQueue(): Promise<string[]> {
+      const texts = r.queue.map((p) => p.text);
+      r.queue = [];
+      return texts;
+    },
+    canRemoveQueued: (id: string) => r.queue.some((p) => p.id === id),
+    async removeQueued(id: string) {
+      r.queue = r.queue.filter((p) => p.id !== id);
+      r.queued();
+      return true;
+    },
+    abort() { r.settle(true); },
+    answer(id: string, a: AskAnswer) {
+      if (r.gone.has(id)) return false;
+      r.answers.push([id, a]);
+    },
+    async history() { return []; },
+    sessions: { kind: "files", files: () => [], describe: () => null },
+    async listModels() { return []; },
+    async commands() { return []; },
+    async usage() { return { contextTokens: null, contextWindow: null, percent: null, cost: null }; },
+    tuiCommand: () => ["agent"],
+    async setModel() {}, async setThinking() {}, async setPermissionMode() {}, async compact() {}, async setName() {},
+    async newSession() { r.move(r.fresh()); },
+    async switchSession(path: string) { r.move(r.open(path)); },
+    async forkPoints() { return [{ id: "p", text: "first" }]; },
+    async fork() { r.move(r.fresh()); return { text: "first" }; },
+  };
+  r.chat = new Chat({
+    chat: "c", cwd: dir, session: o.session ?? null, adapter: adapter as ProviderAdapter, terminal: null, attachments: new Attachments(join(dir, "att")),
+    stateDir: o.stateDir === false ? null : join(dir, "state"), log: (m) => logged.push(m),
+  });
+  r.chat.start(o.session ?? null);
+  await r.chat.whenReady();
+  return r;
+}
+type Rig = Awaited<ReturnType<typeof rig>>;
+/** A question the agent waited for in a run, and what ended it. */
+async function lateQuestion(o: Parameters<typeof rig>[0] = {}) {
+  const r = await rig(o);
+  r.run();
+  const id = r.ask("1");
+  r.settle();
+  return { r, id };
+}
+const tick = () => new Promise((ok) => setTimeout(ok, 5));
+
+test("a question gets the chat's own id, in the card and in the pin; the agent's ids may repeat after a restart", async () => {
+  const r = await rig();
+  r.run();
+  const first = r.ask("0");
+  assert.match(first, /^q-/);
+  assert.equal(r.chat.state.dialog?.id, first, "one question, one id");
+  assert.deepEqual([r.q(first).state, r.q(first).asked, r.q(first).earlier], ["waiting", "wait", false]);
+  await r.chat.op("resume", {});
+  r.run();
+  const second = r.ask("0");
+  assert.notEqual(second, first);
+  await r.tea(second);
+  assert.deepEqual(r.answers, [["0", { answers: { q0: "Tea" } }]], "the agent hears its own id");
+  assert.deepEqual([r.q(first).state, r.q(first).ended], ["open", "restart"], "the first is still there");
+  assert.deepEqual([r.q(second).state, r.q(second).delivery, r.q(second).answer], ["answered", "delivered", { answers: { q0: "Tea" } }]);
+  assert.equal(r.chat.state.dialog, null);
+});
+
+test("answered in the chat and in the pin at the same moment: the agent gets one, the second is told", async () => {
+  const r = await rig();
+  r.run();
+  const a = r.ask("1");
+  const [pin, card] = await Promise.allSettled([r.tea(a), r.op("dialog_answer", { dialog: a, answers: { q0: "Coffee" } })]);
+  assert.equal(pin.status === "fulfilled" && pin.value.results[0].result, "answered");
+  assert.match(String((card as PromiseRejectedResult).reason), /no longer open/);
+  const b = r.ask("2");
+  const [card2, pin2] = await Promise.allSettled([r.op("dialog_answer", { dialog: b, answers: { q0: "Coffee" } }), r.tea(b)]);
+  assert.equal(card2.status, "fulfilled");
+  assert.equal(pin2.status === "fulfilled" && pin2.value.results[0].result, "closed");
+  assert.deepEqual(r.answers.map(([id]) => id), ["1", "2"]);
+  assert.deepEqual(r.q(b).answer, { answers: { q0: "Coffee" } });
+  assert.deepEqual(r.prompts, []);
+});
+
+for (const [why, stop] of Object.entries({
+  restart: (r) => r.host.emit({ type: "exited", code: 1, signal: null, stderrTail: "" }),
+  stopped: (r) => r.op("abort"),
+  turn: (r) => r.settle(),
+  timeout: () => new Promise((ok) => setTimeout(ok, 60)),
+  agent: (r) => r.host.emit({ type: "ask_closed", id: "1" }),
+} as Record<string, (r: Rig) => unknown>)) {
+  test(`the agent stops waiting (${why}): the question stays and says so, the card closes, no answer goes by itself`, async () => {
+    const r = await rig();
+    r.run();
+    const id = r.ask("1", why === "timeout" ? { timeoutAt: Date.now() + 30 } : {});
+    await stop(r);
+    assert.deepEqual([r.q(id).state, r.q(id).ended, r.q(id).timeoutAt], ["open", why, undefined]);
+    assert.deepEqual([r.chat.state.dialog, r.chat.state.dialogsPending], [null, 0]);
+    assert.ok(r.answers.every(([, a]) => "cancelled" in a));
+    assert.deepEqual(r.prompts, []);
+  });
+}
+
+test("a killed host: the next one has the question, open, and an answer that was on its way as undelivered", async () => {
+  const a = await rig({ session: "/s/one.jsonl" });
+  a.run();
+  const sent = a.ask("1"), waiting = a.ask("2");
+  a.settle();
+  a.run();
+  const again = a.ask("3");
+  await a.tea(sent, { late: true });
+  assert.equal(a.q(sent).delivery, "sending");
+  const b = await rig({ dir: a.dir, session: "/s/one.jsonl" });
+  assert.deepEqual([b.q(waiting).ended, b.q(again).ended, b.q(again).state], ["turn", "restart", "open"]);
+  assert.deepEqual([b.q(sent).delivery, b.q(sent).answer, b.q(sent).earlier], ["undelivered", { answers: { q0: "Tea" } }, false]);
+  await tick();
+  assert.deepEqual(b.prompts, [], "never sent again by itself");
+  const r = await b.op("pin_answer", { answers: [{ question: sent, again: true, late: true }] });
+  assert.equal(r.results[0].result, "sent");
+  assert.deepEqual(b.messages(), ['Answer to your question "Tea or coffee?": Tea']);
+});
+
+test("too late without the warning: refused, nothing reaches the agent and nothing is lost; a press that saw it goes as a message", async () => {
+  const { r, id } = await lateQuestion();
+  const heard = r.answers.length;
+  for (const late of [undefined, false, "yes"]) assert.equal((await r.tea(id, { late })).results[0].result, "too_late");
+  await assert.rejects(r.op("dialog_answer", { dialog: id, answers: { q0: "Tea" } }), /too late/i);
+  assert.deepEqual([r.prompts.length, r.answers.length, r.q(id).state, r.q(id).answer], [0, heard, "open", undefined]);
+  const ok = await r.tea(id, { late: true });
+  assert.deepEqual([ok.results[0].result, r.q(id).delivery], ["sent", "sending"]);
+  assert.deepEqual(r.messages(), ['Answer to your question "Tea or coffee?": Tea']);
+  r.run();
+  r.echo();
+  assert.equal(r.q(id).delivery, "delivered");
+  assert.equal((await r.tea(id, { late: true })).results[0].result, "closed", "not a second time");
+  assert.equal(r.prompts.length, 1);
+});
+
+test("too late and the pin doesn't know: the agent dropped the question without a word, so the answer is refused, not lost", async () => {
+  const r = await rig();
+  r.run();
+  const id = r.ask("1"), other = r.ask("2");
+  r.gone.add("1").add("2");
+  assert.equal((await r.tea(id)).results[0].result, "too_late");
+  assert.deepEqual([r.q(id).state, r.q(id).ended, r.q(id).answer], ["open", "agent", undefined]);
+  await assert.rejects(r.op("dialog_answer", { dialog: other, answers: { q0: "Tea" } }), /too late/i);
+  assert.equal(r.q(other).state, "open");
+  assert.deepEqual([r.answers, r.prompts, r.chat.state.dialog], [[], [], null]);
+});
+
+for (const [what, lose] of Object.entries({
+  "the agent refuses it": async (r, id) => {
+    r.onPrompt = () => Promise.reject(new Error("no"));
+    const a = await r.tea(id, { late: true });
+    assert.deepEqual([a.results[0].result, /no/.test(a.results[0].why)], ["undelivered", true]);
+  },
+  "the agent takes it back unsent": async (r, id) => {
+    r.onPrompt = async () => ({ disposition: "aborted" });
+    await r.tea(id, { late: true });
+  },
+  "Stop before the agent took it": async (r, id) => {
+    await r.tea(id, { late: true });
+    await r.op("abort");
+  },
+  "Stop while it waits in the agent's queue": async (r, id) => {
+    r.run();
+    await r.tea(id, { late: true });
+    assert.equal(r.queue.length, 1);
+    assert.deepEqual((await r.op("abort")).restored, []);
+  },
+  "deleted from the queue": async (r, id) => {
+    r.run();
+    await r.tea(id, { late: true });
+    await r.op("queue_remove", { message: r.queue[0]!.id });
+  },
+  "the agent exits": async (r, id) => {
+    await r.tea(id, { late: true });
+    r.host.emit({ type: "exited", code: 1, signal: null, stderrTail: "" });
+  },
+  "the agent is restarted": async (r, id) => {
+    await r.tea(id, { late: true });
+    await r.op("resume");
+  },
+  "the turn ends and it was never in it": async (r, id) => {
+    r.run();
+    await r.tea(id, { late: true });
+    r.queue = [];
+    r.queued();
+    r.settle();
+  },
+} as Record<string, (r: Rig, id: string) => Promise<void>>)) {
+  test(`a late answer that doesn't arrive (${what}): it says so, is kept, stays out of the composer, and goes again when asked`, async () => {
+    const { r, id } = await lateQuestion();
+    await lose(r, id);
+    await tick();
+    assert.deepEqual([r.q(id).state, r.q(id).delivery, r.q(id).answer], ["answered", "undelivered", { answers: { q0: "Tea" } }]);
+    assert.equal(r.chat.state.editorText, null);
+    r.onPrompt = null;
+    const before = r.prompts.length;
+    if (r.chat.state.phase === "working") r.settle();
+    assert.equal((await r.op("pin_answer", { answers: [{ question: id, again: true, late: true }] })).results[0].result, "sent");
+    assert.equal(r.prompts.length, before + 1);
+    r.echo();
+    assert.equal(r.q(id).delivery, "delivered");
+  });
+}
+
+test("a late answer Stop called undelivered, whose echo comes after all, is delivered; an old echo doesn't speak for a newer answer", async () => {
+  const { r, id } = await lateQuestion();
+  await r.tea(id, { late: true });
+  const old = r.prompts.at(-1)!;
+  await r.op("abort");
+  assert.equal(r.q(id).delivery, "undelivered");
+  await r.op("pin_answer", { answers: [{ question: id, late: true, answers: { q0: "Coffee" } }] });
+  r.echo(old);
+  assert.equal(r.q(id).delivery, "sending", "Coffee is still on its way");
+  await r.op("abort");
+  r.echo(r.prompts.at(-1)!);
+  assert.equal(r.q(id).delivery, "delivered");
+});
+
+test("held until the run ends (an agent that takes no steers): sent after it, and kept through delete, edit, send now and Stop", async () => {
+  const held = async () => {
+    const { r, id } = await lateQuestion({ steer: false });
+    r.run();
+    assert.equal((await r.tea(id, { late: true })).results[0].result, "sent");
+    assert.equal(r.prompts.length, 0);
+    return { r, id, row: r.chat.state.queue.followUpIds![0]! };
+  };
+  const a = await held();
+  a.r.settle();
+  await tick();
+  assert.equal(a.r.prompts.length, 1);
+  a.r.echo();
+  assert.equal(a.r.q(a.id).delivery, "delivered");
+
+  const b = await held();
+  await b.r.op("queue_remove", { message: b.row });
+  assert.equal(b.r.q(b.id).delivery, "undelivered");
+
+  const c = await held();
+  const back = await c.r.op("queue_edit", { message: c.row });
+  assert.deepEqual([back.questions, c.r.q(c.id).delivery], [[c.id], "undelivered"]);
+  c.r.settle();
+  await c.r.op("send", { text: `${back.text}, with milk`, questions: back.questions });
+  assert.equal(c.r.q(c.id).delivery, "sending");
+  c.r.echo();
+  assert.equal(c.r.q(c.id).delivery, "delivered", "the edited message is the answer");
+
+  const d = await held();
+  await d.r.op("queue_send_now", { message: d.row });
+  await tick();
+  assert.equal(d.r.prompts.length, 1);
+  d.r.echo();
+  assert.equal(d.r.q(d.id).delivery, "delivered");
+
+  const e = await held();
+  assert.deepEqual((await e.r.op("abort")).restored, []);
+  assert.deepEqual([e.r.q(e.id).delivery, e.r.chat.state.editorText], ["undelivered", null]);
+
+  const f = await held();
+  await f.r.op("send", { text: "typed", mode: "followUp" });
+  f.r.host.emit({ type: "exited", code: 1, signal: null, stderrTail: "" });
+  assert.deepEqual([f.r.q(f.id).delivery, f.r.chat.state.editorText], ["undelivered", "typed"], "the person's own text goes back, the answer doesn't");
+});
+
+for (const [what, leave] of Object.entries({
+  "/new": (r) => r.op("new_session"),
+  "a fork": (r) => r.op("fork", { point: "p" }),
+  "/resume of another": (r) => r.op("switch_session", { path: "/s/other.jsonl" }),
+} as Record<string, (r: Rig) => Promise<unknown>>)) {
+  test(`an answer never goes into another conversation (${what}); back in its own it can`, async () => {
+    const { r, id } = await lateQuestion({ session: "/s/one.jsonl" });
+    await leave(r);
+    assert.equal(r.q(id).earlier, true);
+    assert.equal((await r.tea(id, { late: true })).results[0].result, "earlier");
+    assert.deepEqual([r.prompts, r.q(id).state], [[], "open"]);
+    await r.op("switch_session", { path: "/s/one.jsonl" });
+    assert.equal(r.q(id).earlier, false);
+    assert.equal((await r.tea(id, { late: true })).results[0].result, "sent");
+  });
+}
+
+test("the conversation changes while the answer waits to go: it isn't sent into the new one", async () => {
+  const { r, id } = await lateQuestion({ steer: false });
+  r.run();
+  await r.tea(id, { late: true });
+  r.move(r.fresh());
+  r.settle();
+  await tick();
+  assert.deepEqual([r.prompts, r.q(id).delivery, r.q(id).earlier, r.chat.state.editorText], [[], "undelivered", true, null]);
+});
+
+test("a question that waits when the conversation changes is not answered into the new one", async () => {
+  const r = await rig();
+  const id = r.ask("1"); // outside a run: Stop has nothing to end
+  await r.op("new_session");
+  assert.deepEqual([r.chat.state.dialog, r.q(id).state, r.q(id).earlier], [null, "open", true]);
+  assert.equal((await r.tea(id, { late: true })).results[0].result, "earlier");
+});
+
+test("the agent's program restarts on the same conversation: still its question, also for Claude Code under a new id", async () => {
+  for (const provider of ["codex", "claude"]) {
+    const { r, id } = await lateQuestion({ provider, session: "/s/one.jsonl" });
+    await r.op("resume");
+    if (provider === "claude") r.move({ id: "another", file: "/s/one.jsonl" });
+    assert.equal(r.q(id).earlier, false, provider);
+  }
+});
+
+test("only the person answers, declines or closes; only the agent leaves and withdraws; a permission takes any client, as before", async () => {
+  const r = await rig();
+  r.run();
+  const id = r.ask("1");
+  await assert.rejects(r.op("dialog_answer", { dialog: id, answers: { q0: "Tea" } }, AGENT), /person/);
+  await assert.rejects(r.op("dialog_answer", { dialog: id, cancelled: true }, AGENT), /person/);
+  await assert.rejects(r.op("pin_answer", { answers: [{ question: id, answers: { q0: "Tea" } }] }, AGENT), /person/);
+  await assert.rejects(r.op("pin_decline", { question: id }, AGENT), /person/);
+  await assert.rejects(r.op("pin_close", { question: id }, AGENT), /person/);
+  await assert.rejects(r.op("pin_ask", { text: "x?" }), /agent/);
+  await assert.rejects(r.op("pin_withdraw", { question: id }), /agent/);
+  assert.equal(r.chat.state.dialog?.id, id, "the card is still there");
+  await r.op("dialog_answer", { dialog: id, cancelled: true });
+  assert.deepEqual([r.answers, r.q(id).state], [[["1", { cancelled: true }]], "declined"]);
+  r.host.emit({ type: "ask", ask: { id: "perm", kind: "permission", title: "Run it?", choices: [{ id: "allow", label: "Allow", kind: "allow" }] } });
+  assert.equal(r.chat.state.dialog?.id, "perm", "the agent's own id");
+  assert.equal(r.questions().length, 1, "never kept");
+  await r.op("dialog_answer", { dialog: "perm", choice: "allow" }, AGENT);
+  assert.deepEqual(r.answers.at(-1), ["perm", { choice: "allow" }]);
+});
+
+test("closed in the chat only: the next one shows, the agent still waits and the status stays blocked; the pin answers it or shows it again", async () => {
+  const r = await rig();
+  let status = "";
+  r.chat.onTerminalState = (s) => (status = s);
+  r.run();
+  const a = r.ask("1"), b = r.ask("2");
+  await r.op("pin_close", { question: a });
+  assert.deepEqual([r.chat.state.dialog?.id, r.chat.state.dialogsPending, r.q(a).closed, r.q(a).state], [b, 2, true, "waiting"]);
+  await r.op("pin_close", { question: b });
+  assert.deepEqual([r.chat.state.dialog, r.chat.state.dialogsPending, status], [null, 2, "blocked"]);
+  await r.op("pin_close", { question: a, closed: false });
+  assert.equal(r.chat.state.dialog?.id, a);
+  assert.equal((await r.tea(b)).results[0].result, "answered");
+  assert.deepEqual(r.answers.map(([id]) => id), ["2"]);
+});
+
+test("a private answer (a secret, an input, an editor) is nowhere in the state dir or the log; too late it is only in the message", async () => {
+  const r = await rig();
+  r.run();
+  const secret = r.ask("1", { private: true });
+  await r.op("pin_answer", { answers: [{ question: secret, answers: { q0: "hunter2" } }] });
+  for (const [n, kind] of (["input", "editor"] as const).entries()) {
+    r.host.emit({ type: "ask", ask: { id: `k${n}`, kind, title: "Token?" } });
+    await r.op("dialog_answer", { dialog: r.questions()[0]!.id, value: "hunter2" });
+  }
+  assert.deepEqual(r.answers.map(([, a]) => a), [{ answers: { q0: "hunter2" } }, { value: "hunter2" }, { value: "hunter2" }]);
+  const late = r.ask("9", { private: true });
+  r.settle();
+  await r.op("pin_answer", { answers: [{ question: late, late: true, answers: { q0: "hunter2" } }] });
+  assert.match(r.messages().at(-1)!, /hunter2/);
+  await r.op("abort");
+  assert.equal(r.q(late).delivery, "undelivered");
+  assert.equal((await r.op("pin_answer", { answers: [{ question: late, late: true, again: true }] })).results[0].result, "undelivered", "nothing kept to send again");
+  assert.ok(r.questions().every((q) => q.private && !q.answer));
+  const files = readdirSync(join(r.dir, "state"), { recursive: true, withFileTypes: true }).filter((f) => f.isFile());
+  assert.ok(files.length > 0);
+  for (const f of files) assert.ok(!readFileSync(join(f.parentPath, f.name), "utf8").includes("hunter2"), f.name);
+  assert.ok(!r.logged.join("\n").includes("hunter2"));
+});
+
+test("several answers in one press: the waiting one at once, the late ones as one message, a bad list not at all", async () => {
+  const { r, id: a } = await lateQuestion();
+  r.run();
+  const b = (r.ask("2"), r.op("abort"), r.questions()[0]!.id);
+  const quiet = r.questions()[0]!.id;
+  assert.equal(b, quiet);
+  await tick();
+  r.run();
+  const waiting = r.ask("3");
+  const all = [{ question: a, late: true, answers: { q0: "Tea" } }, { question: waiting, answers: { q0: "Coffee" } }, { question: b, late: true, answers: { q0: "Coffee" } }];
+  for (const bad of [[], "x", [...all, { question: a, answers: { q0: 3 } }], [...all, all[0]]]) await assert.rejects(r.op("pin_answer", { answers: bad }));
+  assert.equal(r.prompts.length, 0, "nothing sent");
+  const res = await r.op("pin_answer", { answers: all });
+  assert.deepEqual(res.results.map((x: any) => [x.question, x.result]), [[a, "sent"], [waiting, "answered"], [b, "sent"]]);
+  assert.deepEqual(r.messages(), ['Answers to your questions:\n- "Tea or coffee?": Tea\n- "Tea or coffee?": Coffee']);
+  r.echo();
+  assert.deepEqual([r.q(a).delivery, r.q(b).delivery], ["delivered", "delivered"]);
+});
+
+test("a changed answer goes as a message that says it replaces the first, and only with `change`", async () => {
+  const r = await rig();
+  r.run();
+  const id = r.ask("1");
+  await r.tea(id);
+  const coffee = (more: object) => r.op("pin_answer", { answers: [{ question: id, answers: { q0: "Coffee" }, ...more }] });
+  assert.equal((await coffee({ late: true })).results[0].result, "closed");
+  assert.equal((await coffee({ change: true })).results[0].result, "too_late", "it would go as a message");
+  r.settle();
+  assert.equal((await coffee({ change: true, late: true })).results[0].result, "sent");
+  assert.deepEqual(r.messages(), ['New answer to your question "Tea or coffee?" (it replaces my earlier one): Coffee']);
+});
+
+test("the session is open in the terminal UI: the answer can't go now, says why and is kept", async () => {
+  const { r, id } = await lateQuestion({ session: "/s/one.jsonl" });
+  await r.op("handoff");
+  const x = await r.tea(id, { late: true });
+  assert.deepEqual([x.results[0].result, r.q(id).delivery, r.q(id).answer], ["undelivered", "undelivered", { answers: { q0: "Tea" } }]);
+  assert.match(x.results[0].why, /terminal UI/);
+});
+
+test("an adapter's own copy of the message is no sign the agent has it: its first output is, or a turn that ends well", async () => {
+  const sent = async () => {
+    const { r, id } = await lateQuestion({ steer: false, echoes: false });
+    await r.tea(id, { late: true });
+    assert.equal(r.q(id).delivery, "sending");
+    return { r, id };
+  };
+  const a = await sent();
+  a.r.host.emit({ type: "assistant_start" });
+  assert.equal(a.r.q(a.id).delivery, "sending", "a message with nothing in it yet");
+  a.r.host.emit({ type: "assistant_block_start", index: 0, kind: "text" });
+  assert.equal(a.r.q(a.id).delivery, "delivered");
+  const b = await sent();
+  b.r.settle();
+  assert.equal(b.r.q(b.id).delivery, "delivered");
+  const c = await sent();
+  c.r.host.emit({ type: "assistant_start" });
+  c.r.host.emit({ type: "assistant_end", content: [], stopReason: "error", error: "quota" });
+  c.r.settle();
+  assert.equal(c.r.q(c.id).delivery, "undelivered");
+  const d = await sent();
+  await d.r.op("abort");
+  assert.equal(d.r.q(d.id).delivery, "undelivered");
+  const e = await sent();
+  e.r.host.emit({ type: "exited", code: 1, signal: null, stderrTail: "" });
+  assert.equal(e.r.q(e.id).delivery, "undelivered");
+});
+
+test("pin ask: a question nobody waits for; answered it is a message without a warning; the agent can take back only its own open one", async () => {
+  const r = await rig();
+  const left = await r.op("pin_ask", { text: "Tea or coffee?" }, AGENT);
+  assert.deepEqual([r.q(left.question).asked, r.q(left.question).state, r.chat.state.pins!.unseen, r.chat.state.dialog], ["pin", "open", 1, null]);
+  assert.equal((await r.tea(left.question)).results[0].result, "sent");
+  assert.deepEqual(r.messages(), ['Answer to your question "Tea or coffee?": Tea']);
+  await assert.rejects(r.op("pin_withdraw", { question: left.question }, AGENT), /answer/);
+  const list = await r.op("pin_ask", { questions: [{ question: "Which?", header: "Pick", options: ["A", { label: "B", description: "b", recommended: true }], multiSelect: true }] }, AGENT);
+  assert.deepEqual(r.q(list.question).questions, [{ id: "q0", header: "Pick", question: "Which?", options: [{ label: "A" }, { label: "B", description: "b", recommended: true }], multiSelect: true, allowOther: true }]);
+  await r.op("pin_withdraw", { question: list.question }, AGENT);
+  assert.equal(r.q(list.question).state, "withdrawn");
+  assert.equal((await r.tea(list.question)).results[0].result, "closed");
+  r.run();
+  const waited = r.ask("1");
+  await assert.rejects(r.op("pin_withdraw", { question: waited }, AGENT), /pin ask/);
+  const other = await r.op("pin_ask", { text: "Mine?" }, AGENT);
+  await r.op("new_session");
+  await assert.rejects(r.op("pin_withdraw", { question: other.question }, AGENT), /another conversation/);
+  for (const bad of [{}, { text: " " }, { questions: [] }, { questions: [{ question: "" }] }, { questions: [{ question: "x", options: [3] }] }, { text: "x".repeat(17_000) }])
+    await assert.rejects(r.op("pin_ask", bad, AGENT), Error, JSON.stringify(bad).slice(0, 60));
+  while (r.questions().filter((q) => q.asked === "pin" && q.state === "open").length < 50) await r.op("pin_ask", { text: "more?" }, AGENT);
+  await assert.rejects(r.op("pin_ask", { text: "one more?" }, AGENT), /50/);
+});
+
+test("the tail: an open question once, what the person won't answer once, and an empty pin adds nothing", async () => {
+  const r = await rig();
+  const say = async (text: string) => {
+    await r.op("send", { text });
+    r.run();
+    r.echo();
+    r.settle();
+    return r.prompts.at(-1)!.text.slice(text.length);
+  };
+  assert.equal(await say("one"), "");
+  const left = (await r.op("pin_ask", { text: "Tea or coffee?" }, AGENT)).question;
+  assert.match(await say("two"), new RegExp(`still open[\\s\\S]*\\[${left}\\] Tea or coffee\\?`));
+  assert.equal(await say("three"), "", "it knows");
+  await r.op("pin_decline", { question: left });
+  assert.equal(r.q(left).state, "declined");
+  assert.match(await say("four"), /won't answer[\s\S]*Tea or coffee\?/);
+  assert.equal(await say("five"), "", "told once");
+  r.run();
+  const late = r.ask("1");
+  r.settle();
+  assert.match(await say("six"), new RegExp(`\\[${late}\\]`), "it stopped waiting: the agent hears it is still open");
+  await r.tea(late, { late: true });
+  assert.equal(r.prompts.at(-1)!.text, 'Answer to your question "Tea or coffee?": Tea');
+  r.run();
+  r.echo();
+  r.settle();
+  assert.equal(await say("seven"), "", "closed ones aren't repeated");
+});
+
+test("declined news that didn't reach the agent goes again with the next prompt", async () => {
+  const r = await rig();
+  const left = (await r.op("pin_ask", { text: "Tea or coffee?" }, AGENT)).question;
+  await r.op("pin_decline", { question: left });
+  r.onPrompt = () => Promise.reject(new Error("no"));
+  await assert.rejects(r.op("send", { text: "one" }));
+  r.onPrompt = null;
+  await r.op("send", { text: "two" });
+  assert.match(r.prompts.at(-1)!.text, /won't answer/);
+});
+
+test("what an agent asks while it starts, and every question without a state dir, is a card as before", async () => {
+  const r = await rig({ stateDir: false });
+  r.run();
+  r.host.emit({ type: "ask", ask: { ...drink, id: "1" } });
+  assert.deepEqual([r.chat.state.pins, r.chat.state.dialog?.id], [null, "1"]);
+  await r.op("dialog_answer", { dialog: "1", answers: { q0: "Tea" } });
+  assert.deepEqual(r.answers, [["1", { answers: { q0: "Tea" } }]]);
+});
+
+test("the start note is given to an agent only in a chat that has a pin", async () => {
+  assert.equal((await rig()).started[0]?.note, START_NOTE);
+  assert.equal((await rig({ stateDir: false })).started[0]?.note ?? null, null);
 });

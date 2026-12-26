@@ -8,6 +8,9 @@
 // but sits in the pins file, readable by the same OS user (protocol.md).
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { IS_WIN } from "./platform.ts";
 import { atomicWrite } from "./registry.ts";
 import type { Question } from "./providers/types.ts";
 
@@ -75,7 +78,7 @@ type Stored = Omit<PinView, "undo" | "waiting" | "questions"> & {
 /** Typed within this long: the person is typing, so the agent's edits wait. */
 export const TYPING_MS = 2500;
 const MAX_POSTER = 16 * 1024;
-const MAX_PIN = 2000;
+export const MAX_PIN = 2000;
 const MAX_PINS = 50;
 /** Closed questions kept; the others are never dropped. */
 const MAX_CLOSED = 50;
@@ -306,22 +309,22 @@ export function answerMessage(list: { q: QuestionBody; answer: QuestionAnswer; r
   return ["Answers to your questions:", ...rows.map((r) => `- "${r.question}": ${r.text}${r.replaces ? " (it replaces my earlier answer)" : ""}`)].join("\n");
 }
 
-// The start note says what the pin's questions are for while the card is still empty. Its words are fixed: an agent
-// may record and replay them, and the ones that carry it in the first message have only these taken off again
-// (stripStartNote). Changing them? Keep the old ones there too, or old conversations show them.
-const NOTE = [
-  "<chat-note>The person sees a Pinned card beside this chat. For a question you don't need answered before you go on, run `",
-  " pin ask \"<question>\"`: it waits in the card and the answer comes to you later as a message. `pin withdraw <id>` takes it back; `pin help` lists the rest.</chat-note>",
-] as const;
-export const startNote = (command: string): string => NOTE.join(command);
+/** `herdr-chat pin` as the agent runs it: this checkout's or release's bin, by its full path (Windows: the host's entry). */
+const HOST_DIR = dirname(fileURLToPath(import.meta.url));
+export const PIN_COMMAND = IS_WIN
+  ? `"${process.execPath}" "${join(HOST_DIR, existsSync(join(HOST_DIR, "main.js")) ? "main.js" : "main.ts")}"`
+  : join(HOST_DIR, "..", "bin", "herdr-chat");
 
-/** A first message without the start note in front of it. Only the note's exact words go, so a message can't hide text in one. */
+/**
+ * Tells an agent about the pin's questions while the card is still empty. By its name, which an agent has on its PATH
+ * (main.ts; not on Windows): an agent that replays its first message shows the same words after an update.
+ */
+export const START_NOTE = `<chat-note>The person sees a Pinned card beside this chat. For a question you don't need answered before you go on, run \`${IS_WIN ? PIN_COMMAND : "herdr-chat"} pin ask "<question>"\`: it waits in the card and the answer comes to you later as a message. \`pin withdraw <id>\` takes it back; \`pin help\` lists the rest.</chat-note>`;
+
+/** A first message without the start note at its end: only that exact note goes, so a message can't hide words in one. */
 export function stripStartNote(text: string): string {
-  if (!text.startsWith(NOTE[0])) return text;
-  const end = text.indexOf(NOTE[1], NOTE[0].length);
-  if (end < 0 || !/^(?:[\w-]+|"[^"\n]+" "[^"\n]+")$/.test(text.slice(NOTE[0].length, end))) return text;
-  const rest = text.slice(end + NOTE[1].length);
-  return rest === "" ? "" : rest.startsWith("\n\n") ? rest.slice(2) : text;
+  if (text === START_NOTE) return "";
+  return text.endsWith(`\n\n${START_NOTE}`) ? text.slice(0, -START_NOTE.length - 2) : text;
 }
 
 // ---------------------------------------------------------------- the store
@@ -565,6 +568,15 @@ export class PinBoard {
     this.change(id, (q) => (q.state === "waiting" ? this.end(q, why) : false));
   }
 
+  /** The agent had stopped waiting when its answer came: it has none. */
+  notTaken(id: string): void {
+    this.change(id, (q) => {
+      delete q.delivery;
+      delete q.answer;
+      this.end(q, "agent");
+    });
+  }
+
   /** Closed in the chat, not here. */
   closeHere(id: string, closed: boolean): void {
     this.change(id, (q) => (q.state === "waiting" ? void (q.closed = closed) : false));
@@ -603,11 +615,6 @@ export class PinBoard {
   /** These answers, still on their way, won't arrive. */
   undelivered(ids: string[]): void {
     for (const id of ids) this.change(id, (q) => (q.delivery === "sending" ? this.arrived(q, "undelivered") : false));
-  }
-
-  /** The questions whose answer is on its way. */
-  sending(): string[] {
-    return this.s.questions.filter((q) => q.delivery === "sending").map((q) => q.id);
   }
 
   /** The person won't answer. `news`: the agent hears it with its next prompt. */
@@ -651,10 +658,10 @@ export class PinBoard {
   }
 
   /** Each pin's message in a new timeline, for the mod's scroll and its Pin button; none found: no id. */
-  relink(find: (p: Pin) => string | undefined): boolean {
+  relink(find: (text: string) => string | undefined): boolean {
     let moved = false;
-    for (const p of this.s.pins) {
-      const id = find(p);
+    for (const p of [...this.s.pins, ...this.s.questions.filter((q) => q.near)]) {
+      const id = find("near" in p ? p.near! : (p as Pin).text);
       if (id === p.item) continue;
       if (id) p.item = id;
       else delete p.item;

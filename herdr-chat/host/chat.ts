@@ -37,8 +37,8 @@ import { createAdapter, PROVIDERS, providerNames } from "./providers/index.ts";
 import { prepareCheckpoint, readAgySwarmState } from "./checkpoint.ts";
 import { buildBtwPrompt, formatBtwCard, runBtwQuery, type BtwQueryRequest } from "./btw.ts";
 import { recordSegmentSwitch } from "./segments.ts";
-import { PinBoard, posterTail, stripPosterTail, TYPING_MS, withLine } from "./pins.ts";
-import type { PinView, Who } from "./pins.ts";
+import { answerMessage, MAX_PIN, PIN_COMMAND, PinBoard, posterTail, readAnswer, sameSession, START_NOTE, stripPosterTail, TYPING_MS, withLine } from "./pins.ts";
+import type { Ended, PinView, QuestionAnswer, QuestionBody, SessionKey, Who } from "./pins.ts";
 import type { SegmentRecord } from "./segments.ts";
 import type {
   ProviderAdapter, AdapterHost, NormalizedEvent, EventOf, Capabilities, Ask, AskAnswer, ModelInfo, PermissionChoice, Question, AgentModel, ForkPoint, UsageLimit, RateLimitInfo,
@@ -52,11 +52,9 @@ const SEND_REPLY_WAIT_MS = 1500;
 const STARTUP_DIALOG_HINT_MS = 10_000;
 const STARTUP_TIMEOUT_MS = 45_000;
 const COMMAND_HINT_MS = 10_000;
-/** `herdr-chat pin` as the agent runs it: this checkout's or release's bin, by its full path (Windows: the host's entry). */
-const HOST_DIR = dirname(fileURLToPath(import.meta.url));
-const PIN_COMMAND = IS_WIN
-  ? `"${process.execPath}" "${join(HOST_DIR, existsSync(join(HOST_DIR, "main.js")) ? "main.js" : "main.ts")}"`
-  : join(HOST_DIR, "..", "bin", "herdr-chat");
+/** What an agent can leave in the pin with `pin ask`: this many open questions, each this long. */
+const MAX_LEFT = 50;
+const MAX_QUESTION = 16 * 1024;
 // A chat host's own command line (bin/herdr-chat-host or its .mjs, or host/main.ts/.js run by node): not a TUI.
 const CHAT_HOST = /herdr-chat-(host|subagent)(\.mjs)?$|host[\\/]main\.[jt]s$/;
 
@@ -195,14 +193,33 @@ export type ChatOptions = {
  * item, shown at send time (a queued one shows in the queue until delivered).
  * `text` and `images` (paths) are what was sent, for taking a queued one back.
  */
-type Sent = { source: UserSource; from?: string; item?: string; text: string; images: string[] };
-/** A follow-up the host holds until the run settles. */
-type Held = { id: string; text: string; images: string[]; from?: string };
+type Sent = {
+  source: UserSource; from?: string; item?: string; text: string; images: string[];
+  /** The pin's questions it answers, and the declined ones its poster tail tells of. */
+  questions?: string[]; news?: string[];
+  /** The person edited the answer: unsent, it is theirs in the composer. */
+  typed?: boolean;
+  /** It carries the poster tail. */
+  tail?: boolean;
+  /** The run it belongs to, unless it waits in the agent's queue. */
+  run: number;
+  /** Taken as not arrived. Its echo can still come. */
+  lost?: boolean;
+};
+/** A follow-up the host holds until the run settles. `questions`: the pin's, that it answers. */
+type Held = { id: string; text: string; images: string[]; from?: string; questions?: string[]; typed?: boolean };
+/** `questions`: the pin's questions the text answers. It goes only into the conversation they were asked in. `typed`: the person edited it. */
+type SendArgs = { text?: string; images?: string[]; mode?: string; source?: UserSource; from?: string; questions?: string[]; typed?: boolean };
 const NO_QUEUE: EventOf<"queue_changed"> = { type: "queue_changed", steering: [], followUp: [] };
 /** Unconfirmed messages kept: one whose echo never comes (aborted before its turn started) is dropped after this many newer ones. */
 const MAX_UNCONFIRMED = 100;
 
+/** The agent's own work on a message: it has it. (Not `assistant_start`: a failed run has one too.) */
+const HEARD = new Set<NormalizedEvent["type"]>(["assistant_block_start", "assistant_delta", "tool_call_start", "tool_call", "tool_started", "plan"]);
+
 type Rec = Record<string, any>;
+/** What became of one answer from the pin (docs/dev/protocol.md v3.18). */
+type AnswerResult = { question: string; result: "answered" | "sent" | "too_late" | "earlier" | "closed" | "undelivered"; why?: string };
 /** Who sent an op: only the mod's own connection is the person (server.ts). */
 export type OpFrom = { person: boolean };
 
@@ -226,6 +243,8 @@ export class Chat {
   private dialogs: Dialog[] = [];
   private dialogRun = new Map<string, number>(); // dialog id -> the run it opened in
   private dialogTimers = new Map<string, NodeJS.Timeout>();
+  /** A kept question's dialog has the pin's id for it: the adapter's own. */
+  private askIds = new Map<string, string>();
   private statusMap = new Map<string, Span[]>();
   private widgetMap = new Map<string, { placement: "aboveEditor" | "belowEditor"; lines: Span[][] }>();
 
@@ -238,6 +257,8 @@ export class Chat {
   private activity = 0;
   /** By the host's message id (the adapters put it on the echo as `clientId`). */
   private unconfirmed = new Map<string, Sent>();
+  /** Messages the adapter reports as sent, with no sign yet that the agent has them (`unproven`). */
+  private unproven: Sent[] = [];
   /** The agent's last queue (`queue_changed`). */
   private agentQueue: EventOf<"queue_changed"> = NO_QUEUE;
   /** Follow-ups the host holds: the next goes as a prompt when the run settles, one per run. */
@@ -265,8 +286,8 @@ export class Chat {
   private catalog: SessionCatalog;
   private generation = 0;
   private pins: PinBoard | null = null;
-  /** The pins rev the agent last got as a tail; null: it needs them again (a new host, session or compaction). */
-  private pinsSentRev: string | null = null;
+  /** The pins the agent last got as a tail, and the open questions it knows of; null: it needs them again (a new host, session or compaction). */
+  private pinsSent: { key: string; open: string[] } | null = null;
   private pinsDrain: ReturnType<typeof setTimeout> | null = null;
 
   constructor(opts: ChatOptions) {
@@ -284,8 +305,9 @@ export class Chat {
       statuses: [], widgets: [], title: null, editorText: null, commands: [],
       provider: this.adapter.id, providerName: this.adapter.name, capabilities: structuredClone(this.adapter.capabilities), permissionMode: null,
       // Until start() knows the session: a client may connect before it runs (main.ts listens first).
-      handoff: null, conflict: null, git: null, historyPending: true, pins: this.pins?.view() ?? null,
+      handoff: null, conflict: null, git: null, historyPending: true, pins: null,
     };
+    this.state.pins = this.pinsView();
     this.state.commands = this.menu();
     this.git = new GitWatch(opts.cwd, (git) => this.set({ git }), opts.log);
   }
@@ -408,10 +430,9 @@ export class Chat {
     this.flush();
     const old = this.timeline;
     this.timeline = t;
-    this.pinsSentRev = null;
-    if (this.pins?.relink((p) => this.pinTarget(p))) {
-      this.state.pins = this.pins.view(); // goes out with the snapshot below
-    }
+    this.pinsSent = null;
+    this.pins?.relink((text) => this.pinTarget(text));
+    this.state.pins = this.pinsView(); // goes out with the snapshot below
     Object.assign(this.state, state);
     t.dirty.clear();
     t.planChanged = false;
@@ -473,6 +494,7 @@ export class Chat {
       this.enterConflict(sessionFile!, conflict);
       return;
     }
+    this.leaveSession(sessionFile);
     // limits: the agent may come back on another account (/login), so it reports them again.
     this.set({ phase: "starting", error: null, sessionFile, conflict: null, historyPending: sessionFile !== null, limits: null, tasks: [] });
     this.warm = warmRender().catch((e) => this.opts.log(`render warm-up failed: ${errText(e)}`)); // while the agent starts
@@ -510,6 +532,7 @@ export class Chat {
     this.releaseLock();
     if (file !== this.state.sessionFile && this.timeline.items.length) this.replaceTimeline(this.newTimeline());
     const again = this.state.phase === "conflict" && JSON.stringify(this.state.conflict) === JSON.stringify(c);
+    this.leaveSession(file);
     this.set({ phase: "conflict", conflict: c, sessionFile: file, error: null, handoff: null, historyPending: false });
     this.dropQueue();
     if (!again) this.notice("warning", `${why ? why + "\n" : ""}${this.conflictText(c)} ${this.conflictWayOut(c)}`);
@@ -594,7 +617,7 @@ export class Chat {
     ];
     let info: Awaited<ReturnType<ProviderAdapter["start"]>>;
     try {
-      info = await this.adapter.start(sessionFile, this.hostFor(gen));
+      info = await this.adapter.start(sessionFile, this.hostFor(gen), { note: this.startNote() });
     } catch (e) {
       if (gen !== this.generation) return;
       if (e instanceof AgentError && e.sessionBusy && sessionFile) {
@@ -621,7 +644,7 @@ export class Chat {
     for (const t of this.startupTimers) clearTimeout(t);
     if (this.stalledPrefixes().some((p) => this.state.error?.startsWith(p))) this.set({ error: null });
     // A startup dialog with a timeout: the agent resolved it itself, which is how it got past startup.
-    for (const d of this.dialogs.filter((d) => d.timeoutAt !== undefined)) this.removeDialog(d.id);
+    for (const d of this.dialogs.filter((d) => d.timeoutAt !== undefined)) this.removeDialog(d.id, "timeout");
     this.refreshCommands();
     this.refreshStats();
     // Stay "starting" until the history is in, so a send can't race the timeline swap.
@@ -687,7 +710,7 @@ export class Chat {
 
   private onExit(ev: EventOf<"exited">): void {
     for (const t of this.startupTimers) clearTimeout(t);
-    this.clearDialogs(false);
+    this.clearDialogs(false, "restart");
     const wasStarting = this.state.phase === "starting";
     this.runActive = false;
     this.expectRun = 0;
@@ -718,7 +741,7 @@ export class Chat {
     await this.adapter.dispose();
     this.runActive = false;
     this.expectRun = 0;
-    this.clearDialogs(false);
+    this.clearDialogs(false, "restart");
     this.timeline.closeOpen("aborted", this.agent);
     this.releaseLock();
     this.dropQueue();
@@ -791,7 +814,7 @@ export class Chat {
         this.onAsk(ev.ask);
         return;
       case "ask_closed":
-        this.removeDialog(ev.id);
+        this.askClosed(ev.id);
         return;
       case "status":
         if (ev.text !== null) this.statusMap.set(ev.key, toSpans(ev.text.replace(/\n/g, " ")));
@@ -833,6 +856,7 @@ export class Chat {
         if (ev.name !== undefined) patch.sessionName = ev.name;
         if (ev.file !== undefined) patch.sessionFile = ev.file;
         this.set(patch);
+        this.refreshPins(); // which questions are this session's
         if (ev.file !== undefined) this.setLock(ev.file);
         return;
       }
@@ -860,6 +884,7 @@ export class Chat {
         this.onExit(ev);
         return;
     }
+    if (this.unproven.length && HEARD.has(ev.type)) for (const p of this.unproven.splice(0)) this.arrived(p);
     if (this.timeline.apply(ev)) {
       if (ev.type === "assistant_end" && ev.stopReason === "error") this.lastRunError = ev.error ?? "error";
       this.schedule();
@@ -906,6 +931,7 @@ export class Chat {
       this.held.unshift(this.pendingSendNow);
       this.pendingSendNow = null;
     }
+    this.loseUnheard();
     this.returnHeld();
     this.publishQueue();
   }
@@ -913,16 +939,17 @@ export class Chat {
   /** The held follow-ups go back to the composer, unsent: the run was stopped or failed, or the agent went away. */
   private returnHeld(): void {
     if (!this.held.length) return;
-    const texts = this.held.map((h) => h.text);
+    const held = this.held;
     this.held = [];
-    this.returnToComposer(texts);
+    this.returnToComposer(this.unsent(held));
     this.publishQueue();
   }
 
   /** Unsent text goes back to the person's composer (`editorText`), after any not yet acknowledged. */
   private returnToComposer(texts: string[]): void {
     // A queued message that carried the poster tail never reached the agent: send it again next time.
-    if (this.pins && texts.some((t) => t !== this.untail(t))) this.pinsSentRev = null;
+    if (!texts.length) return;
+    if (this.pins && texts.some((t) => t !== this.untail(t))) this.pinsSent = null;
     texts = texts.map((t) => this.untail(t));
     this.set({ editorText: [this.state.editorText, ...texts].filter(Boolean).join("\n\n") });
   }
@@ -938,9 +965,9 @@ export class Chat {
     const giveBack = () => {
       if (returned) return;
       returned = true;
-      this.returnToComposer([h.text]);
+      this.returnToComposer(this.unsent([h]));
     };
-    this.send({ text: h.text, images: h.images, mode: "auto", source: "queued", from: h.from }, { onRejected: giveBack })
+    this.send({ text: h.text, images: h.images, mode: "auto", source: "queued", from: h.from, questions: h.questions, typed: h.typed }, { onRejected: giveBack })
       .catch((e) => {
         if (!returned) this.notice("error", `Could not send the follow-up: ${errText(e)}`);
         giveBack();
@@ -952,7 +979,7 @@ export class Chat {
   }
 
   private onCompaction(ev: EventOf<"compaction">): void {
-    if (ev.phase !== "start") this.pinsSentRev = null;
+    if (ev.phase !== "start") this.pinsSent = null;
     if (ev.phase === "start") {
       this.compactionNotice = this.timeline.addNotice("info", "compaction", ev.reason === "overflow" ? "Context overflow: compacting the conversation…" : "Compacting the conversation…").id;
       this.set({ phase: "compacting" });
@@ -1038,7 +1065,11 @@ export class Chat {
   /** The echo of a message: confirms (and enriches) the item `send` showed, adds a queued one's, or adds one from elsewhere. */
   private onUserEcho(ev: EventOf<"user_message">): void {
     const p = ev.clientId ? this.unconfirmed.get(ev.clientId) : undefined;
-    if (p) this.unconfirmed.delete(ev.clientId!);
+    if (p) {
+      this.unconfirmed.delete(ev.clientId!);
+      if (ev.unproven) this.unproven.push(p);
+      else this.arrived(p);
+    }
     const shown = p?.item ? this.timeline.get(p.item) : undefined;
     const { text, skills } = this.withSkills(ev.text, ev.skills);
     if (shown?.kind === "user") this.timeline.confirmUser(shown, text, ev.imageBlocks ?? [], ev.ts, skills);
@@ -1055,8 +1086,8 @@ export class Chat {
     // A dialog opened inside this run can't outlive it (an aborted hook); cancel it.
     for (const [id, run] of [...this.dialogRun]) {
       if (run === this.runSeq) {
-        this.adapter.answer(id, { cancelled: true });
-        this.removeDialog(id);
+        this.adapter.answer(this.askIds.get(id) ?? id, { cancelled: true });
+        this.removeDialog(id, "turn");
       }
     }
     this.runActive = false;
@@ -1065,6 +1096,10 @@ export class Chat {
     this.autonomousNotice = null;
     const stopped = aborted || this.runAborted;
     this.timeline.closeOpen(stopped ? "aborted" : "settled", this.agent);
+    for (const p of this.unproven.splice(0)) if (stopped || this.lastRunError) this.missed(p); else this.arrived(p);
+    // A message of this run the agent never took, and doesn't hold any more.
+    const waits = [...(this.agentQueue.steeringIds ?? []), ...(this.agentQueue.followUpIds ?? [])];
+    for (const [id, p] of this.unconfirmed) if (p.questions && p.run <= this.runSeq && !waits.includes(id)) this.missed(p);
     if (this.state.phase === "working" || this.state.phase === "starting") this.set({ phase: "idle" });
     if (wasRun && !stopped && !this.lastRunError && !this.turnRateLimited && this.state.rateLimit !== null) {
       this.set({ rateLimit: null });
@@ -1090,7 +1125,7 @@ export class Chat {
   // ---------------------------------------------------------------- dialogs (asks)
 
   private onAsk(ask: Ask): void {
-    const id = ask.id;
+    let id = ask.id;
     const title = stripAnsi(ask.title) || `${this.agent} asks`;
     let d: Dialog;
     switch (ask.kind) {
@@ -1120,10 +1155,16 @@ export class Chat {
         d = x;
       }
     }
+    if (d.method !== "permission" && this.pins && this.state.phase !== "starting") {
+      const { id: _, method: kind, ...body } = d;
+      const secret = kind === "input" || kind === "editor" || (ask.kind === "questions" && ask.private === true);
+      id = d.id = this.pins.ask({ kind, ...body }, { asked: "wait", session: this.sessionKey(), private: secret, timeoutAt: ask.timeoutAt, ...this.near() });
+      this.askIds.set(id, ask.id);
+    }
     if (ask.timeoutAt !== undefined) {
       d.timeoutAt = ask.timeoutAt;
       // The agent resolves it itself at the timeout; drop it then.
-      this.dialogTimers.set(id, setTimeout(() => this.removeDialog(id), Math.max(0, ask.timeoutAt - Date.now())));
+      this.dialogTimers.set(id, setTimeout(() => this.removeDialog(id, "timeout"), Math.max(0, ask.timeoutAt - Date.now())));
     }
     this.dialogs.push(d);
     if (this.runActive) this.dialogRun.set(id, this.runSeq);
@@ -1132,28 +1173,38 @@ export class Chat {
   }
 
   private syncDialogs(): void {
-    this.set({ dialog: this.dialogs[0] ?? null, dialogsPending: this.dialogs.length });
+    this.refreshPins();
+    // One closed in the chat only is still the agent's to wait for.
+    this.set({ dialog: this.dialogs.find((d) => !this.pins?.question(d.id)?.closed) ?? null, dialogsPending: this.dialogs.length });
     const d = this.dialogs[0];
     if (d) this.terminalState("blocked", d.title);
     else this.terminalState(this.runActive || this.state.phase === "working" || this.state.phase === "compacting" ? "working" : "idle");
   }
 
-  private removeDialog(id: string): boolean {
+  /** The agent took an ask back; `askId`: its own id for it. */
+  private askClosed(askId: string): void {
+    this.removeDialog([...this.askIds].find(([, a]) => a === askId)?.[0] ?? askId, "agent");
+  }
+
+  /** `why`: the agent stopped waiting. A question it asked stays in the pin and says so. */
+  private removeDialog(id: string, why?: Ended): boolean {
     const i = this.dialogs.findIndex((d) => d.id === id);
     const t = this.dialogTimers.get(id);
     if (t) clearTimeout(t);
     this.dialogTimers.delete(id);
     this.dialogRun.delete(id);
+    if (why && this.askIds.has(id)) this.pins?.ended(id, why);
+    this.askIds.delete(id);
     if (i < 0) return false;
     this.dialogs.splice(i, 1);
     this.syncDialogs();
     return true;
   }
 
-  private clearDialogs(answer: boolean): void {
+  private clearDialogs(answer: boolean, why: Ended): void {
     for (const d of [...this.dialogs]) {
-      if (answer) this.adapter.answer(d.id, { cancelled: true });
-      this.removeDialog(d.id);
+      if (answer) this.adapter.answer(this.askIds.get(d.id) ?? d.id, { cancelled: true });
+      this.removeDialog(d.id, why);
     }
   }
 
@@ -1256,7 +1307,16 @@ export class Chat {
    * timeline item is gone again). `unheard`: `send` has answered without an error (`pending`), so its
    * caller won't learn of it: the caller gives the text back if it is anyone's to keep.
    */
-  async send(args: { text?: string; images?: string[]; mode?: string; source?: UserSource; from?: string }, opts: { onRejected?: (unheard: boolean) => void } = {}): Promise<{ disposition: string }> {
+  async send(args: SendArgs, opts: { onRejected?: (unheard: boolean) => void } = {}): Promise<{ disposition: string }> {
+    try {
+      return await this.sendNow(args, opts);
+    } catch (e) {
+      this.loseAnswers(args.questions);
+      throw e;
+    }
+  }
+
+  private async sendNow(args: SendArgs, opts: { onRejected?: (unheard: boolean) => void }): Promise<{ disposition: string }> {
     const text = String(args.text ?? "");
     const imagePaths = Array.isArray(args.images) ? args.images.map(String) : [];
     if (!text.trim() && !imagePaths.length) throw new Error("Nothing to send");
@@ -1270,7 +1330,7 @@ export class Chat {
     // An agent that takes no steers (capabilities.steer false) gets every message sent mid-run that way.
     const holds = args.mode === "followUp" || !this.state.capabilities.steer;
     if (holds && this.busy && this.adapter.alive) {
-      this.held.push({ id: randomUUID(), text, images: imagePaths, ...(args.from ? { from: args.from } : {}) });
+      this.held.push({ id: randomUUID(), text, images: imagePaths, ...(args.from ? { from: args.from } : {}), ...(args.questions ? { questions: args.questions, typed: args.typed } : {}) });
       this.publishQueue();
       return { disposition: "queued" };
     }
@@ -1293,12 +1353,17 @@ export class Chat {
       message += (message ? "\n\n" : "") + imagePaths.map((p) => `[Image available at: ${p}]`).join("\n");
       images = [];
     }
+    // From here to the agent nothing waits, so the conversation can't change under it.
+    if (args.questions?.some((q) => !this.asksHere(q))) throw new Error("Not sent: the question was asked in another conversation.");
     const mode = args.mode === "steer" || args.mode === "followUp" ? args.mode : "auto";
     const working = this.busy;
     const source: UserSource = working ? "queued" : args.source ?? "composer";
     // The message is on the timeline at once (the agent may echo it seconds later, when its turn starts); the echo confirms it.
     const id = randomUUID();
-    const sent: Sent = { source, text, images: imagePaths, ...(args.from ? { from: args.from } : {}) };
+    const sent: Sent = {
+      source, text, images: imagePaths, run: this.runActive ? this.runSeq : this.runSeq + 1,
+      ...(args.from ? { from: args.from } : {}), ...(args.questions ? { questions: args.questions, typed: args.typed } : {}),
+    };
     // One split: the pills shown and the skills the agent gets.
     const lead = this.skillLead(message);
     if (!working) {
@@ -1306,7 +1371,11 @@ export class Chat {
       this.urgent();
     }
     this.unconfirmed.set(id, sent);
-    if (this.unconfirmed.size > MAX_UNCONFIRMED) this.unconfirmed.delete(this.unconfirmed.keys().next().value!);
+    if (this.unconfirmed.size > MAX_UNCONFIRMED) {
+      const [old, p] = this.unconfirmed.entries().next().value!;
+      this.missed(p);
+      this.unconfirmed.delete(old);
+    }
     const counted = !working;
     if (counted) {
       this.expectRun++;
@@ -1325,9 +1394,10 @@ export class Chat {
     }
     // The poster and pins ride after the message when they changed since the agent last had them (never for a slash command).
     const tail = isCommand ? null : this.pinTail();
-    const withTail = (t: string) => (tail ? `${t}${t ? "\n\n" : ""}${tail(t)}` : t);
+    if (tail) Object.assign(sent, { tail: true, news: tail.news });
+    const withTail = (t: string) => (tail ? `${t}${t ? "\n\n" : ""}${tail.text(t)}` : t);
     const undo = () => {
-      if (tail) this.pinsSentRev = null; // not delivered: the next prompt carries it
+      this.missed(sent);
       this.unconfirmed.delete(id);
       if (sent.item && this.timeline.remove(sent.item)) this.schedule();
       if (counted && this.expectRun > 0 && !this.runActive) {
@@ -1343,7 +1413,7 @@ export class Chat {
       if (d.disposition === "aborted") {
         undo();
         if (opts.onRejected) opts.onRejected(true);
-        else if (source === "composer") this.returnToComposer([text]);
+        else if (source === "composer") this.returnToComposer(this.unsent([sent]));
         return { disposition: "aborted" };
       }
       if (d.disposition === "handled") {
@@ -1470,19 +1540,21 @@ export class Chat {
     this.abortSeq++;
     if (!this.adapter.alive) return { restored: [] };
     // The held follow-ups first: none of them may start a run when this one settles.
-    const urgent = this.pendingSendNow ? [this.pendingSendNow.text] : [];
+    const held = this.unsent([...(this.pendingSendNow ? [this.pendingSendNow] : []), ...this.held]);
     this.pendingSendNow = null;
-    const held = this.held.map((h) => h.text);
     this.held = [];
-    const queued = [...(await this.adapter.clearQueue()), ...urgent, ...held];
+    const queued = [...(await this.adapter.clearQueue()), ...held];
     // They go back to the composer without the poster tail; one that carried it never reached the agent.
     const restored = queued.map((t) => this.untail(t));
-    if (restored.some((t, i) => t !== queued[i])) this.pinsSentRev = null;
+    if (restored.some((t, i) => t !== queued[i])) this.pinsSent = null;
+    // An answer stays with its question in the pin, not in the composer.
+    for (const p of this.unconfirmed.values()) if (p.questions && !p.typed && !p.lost && restored.includes(p.text)) restored.splice(restored.indexOf(p.text), 1);
+    this.loseUnheard();
     // The queue is gone (its texts go back to the composer): none of it will be echoed.
-    for (const [id, p] of this.unconfirmed) if (p.source === "queued") this.unconfirmed.delete(id);
+    for (const [id, p] of this.unconfirmed) if (p.source === "queued" && !p.questions) this.unconfirmed.delete(id);
     this.agentQueue = NO_QUEUE;
     this.publishQueue();
-    this.clearDialogs(true);
+    this.clearDialogs(true, "stopped");
     if (this.busy || this.expectRun > 0) {
       this.runAborted = true;
       this.adapter.abort();
@@ -1493,13 +1565,13 @@ export class Chat {
   // ---------------------------------------------------------------- the queue's rows
 
   /** Takes a queued message out of its lane: a held follow-up, or one the agent lets go of. Its text and images are returned. */
-  private async takeQueued(id: string): Promise<{ lane: "steer" | "followUp"; text: string; images: string[]; from?: string }> {
+  private async takeQueued(id: string): Promise<Omit<Held, "id"> & { lane: "steer" | "followUp" }> {
     if (!id) throw new Error("Which message? Pass `message`: its id from state.queue");
     const i = this.held.findIndex((h) => h.id === id);
     if (i >= 0) {
-      const [h] = this.held.splice(i, 1);
+      const { id: _, ...h } = this.held.splice(i, 1)[0]!;
       this.publishQueue();
-      return { lane: "followUp", text: h!.text, images: h!.images, ...(h!.from ? { from: h!.from } : {}) };
+      return { lane: "followUp", ...h };
     }
     const q = this.agentQueue;
     const lane = q.steeringIds?.includes(id) ? "steer" : q.followUpIds?.includes(id) ? "followUp" : null;
@@ -1511,19 +1583,20 @@ export class Chat {
     if (!(await this.adapter.removeQueued(id))) throw new Error(`Too late: ${this.agent} already took that message.`);
     this.unconfirmed.delete(id);
     this.publishQueue();
-    return { lane, text: sent.text, images: sent.images, ...(sent.from ? { from: sent.from } : {}) };
+    return { lane, text: sent.text, images: sent.images, ...(sent.from ? { from: sent.from } : {}), ...(sent.questions ? { questions: sent.questions, typed: sent.typed } : {}) };
   }
 
   /** queue_remove: the row's ×. */
   async queueRemove(id: string): Promise<Record<string, never>> {
-    await this.takeQueued(id);
+    this.loseAnswers((await this.takeQueued(id)).questions);
     return {};
   }
 
   /** queue_edit: a click on the row. It leaves the queue; its text and images go back to the composer, and sending again re-queues it. */
-  async queueEdit(id: string): Promise<{ text: string; images: string[] }> {
+  async queueEdit(id: string): Promise<{ text: string; images: string[]; questions?: string[] }> {
     const m = await this.takeQueued(id);
-    return { text: m.text, images: m.images };
+    this.loseAnswers(m.questions);
+    return { text: m.text, images: m.images, ...(m.questions ? { questions: m.questions } : {}) };
   }
 
   /** queue_move: the row's ⇄. A follow-up becomes a steer now; a steer the agent gives back waits for the run's end. */
@@ -1533,9 +1606,9 @@ export class Chat {
     if (inLane) return {};
     if (to === "steer" && !this.state.capabilities.steer) throw new Error(`${this.agent} takes no steers: it gets this after the run.`);
     const m = await this.takeQueued(id);
-    const args = { text: m.text, images: m.images, ...(m.from ? { from: m.from } : {}) };
+    const { lane: _, ...args } = m;
     // It has left its lane: rejected, it goes back to the composer, as a held follow-up does (drainHeld).
-    const onRejected = () => this.returnToComposer([m.text]);
+    const onRejected = () => this.returnToComposer(this.unsent([m]));
     if (to === "steer") await this.send({ ...args, mode: "steer" }, { onRejected });
     else await this.send({ ...args, mode: "followUp" }, { onRejected }); // held while working; sent now if the run just ended
     return {};
@@ -1546,8 +1619,8 @@ export class Chat {
     if (!this.busy) {
       const m = await this.takeQueued(id);
       await this.send(
-        { text: m.text, images: m.images, mode: "auto", source: "queued", ...(m.from ? { from: m.from } : {}) },
-        { onRejected: () => this.returnToComposer([m.text]) },
+        { text: m.text, images: m.images, mode: "auto", source: "queued", from: m.from, questions: m.questions, typed: m.typed },
+        { onRejected: () => this.returnToComposer(this.unsent([m])) },
       );
       return {};
     }
@@ -1556,44 +1629,43 @@ export class Chat {
     }
     const m = await this.takeQueued(id);
     if (this.pendingSendNow) this.held.unshift(this.pendingSendNow);
-    this.pendingSendNow = { id: randomUUID(), text: m.text, images: m.images, ...(m.from ? { from: m.from } : {}) };
+    const { lane: _, ...rest } = m;
+    this.pendingSendNow = { id: randomUUID(), ...rest };
     this.publishQueue();
-    this.clearDialogs(true);
+    this.clearDialogs(true, "stopped");
     this.runAborted = true;
     this.adapter.abort();
     return {};
   }
 
-  dialogAnswer(args: { dialog?: string; value?: unknown; confirmed?: unknown; cancelled?: unknown; choice?: unknown; message?: unknown; answers?: unknown }): Record<string, never> {
+  dialogAnswer(args: { dialog?: string; value?: unknown; confirmed?: unknown; cancelled?: unknown; choice?: unknown; message?: unknown; answers?: unknown }, from: OpFrom): Record<string, never> {
     const id = String(args.dialog ?? "");
+    const late = () => new Error(`That dialog is no longer open: too late, ${this.agent} stopped waiting. Answer it in the Pinned card.`);
     const d = this.dialogs.find((x) => x.id === id);
-    if (!d) throw new Error("That dialog is no longer open");
-    const agent = this.requireAgent();
-    let resp: AskAnswer;
-    if (args.cancelled === true) resp = { cancelled: true };
-    else if (d.method === "confirm") {
-      if (typeof args.confirmed !== "boolean") throw new Error("confirm needs `confirmed: true|false`");
-      resp = { confirmed: args.confirmed };
-    } else if (d.method === "permission") {
+    if (!d) throw this.pins?.question(id)?.state === "open" ? late() : new Error("That dialog is no longer open");
+    if (d.method !== "permission") Chat.personOnly(from, "Answering a question");
+    if (args.cancelled === true) this.answerDialog(d, { cancelled: true });
+    else if (d.method === "permission") {
       if (typeof args.choice !== "string" || !d.choices.some((c) => c.id === args.choice)) throw new Error("permission needs `choice`: one of the choice ids");
-      resp = { choice: args.choice, ...(typeof args.message === "string" && args.message ? { message: args.message } : {}) };
-    } else if (d.method === "questions") {
-      const a = args.answers;
-      if (!a || typeof a !== "object" || Array.isArray(a)) throw new Error("questions needs `answers: {questionId: string | string[]}`");
-      const answers: Record<string, string | string[]> = {};
-      for (const [k, v] of Object.entries(a as Rec)) {
-        if (typeof v === "string" || (Array.isArray(v) && v.every((x) => typeof x === "string"))) answers[k] = v;
-        else throw new Error(`Answer for ${k} must be a string or a list of strings`);
-      }
-      resp = { answers };
-    } else {
-      if (typeof args.value !== "string") throw new Error(`${d.method} needs a string \`value\``);
-      if (d.method === "select" && d.options && !d.options.includes(args.value)) throw new Error("Not one of the options");
-      resp = { value: args.value };
-    }
-    agent.answer(id, resp);
-    this.removeDialog(id);
+      this.answerDialog(d, { choice: args.choice, ...(typeof args.message === "string" && args.message ? { message: args.message } : {}) });
+    } else if (!this.answerDialog(d, readAnswer(d.method, "options" in d ? d.options : undefined, args))) throw late();
     return {};
+  }
+
+  /** The one way an answer reaches an agent that waits. False: it no longer did, and the question stays open. */
+  private answerDialog(d: Dialog, a: AskAnswer): boolean {
+    const agent = this.requireAgent();
+    const ask = this.askIds.get(d.id);
+    // Saved before the agent hears it: one that can't be saved isn't sent, so it can't be sent twice.
+    if (ask !== undefined && "cancelled" in a) this.pins!.decline(d.id, false);
+    else if (ask !== undefined) this.pins!.answered(d.id, a as QuestionAnswer, "sending");
+    const heard = agent.answer(ask ?? d.id, a) !== false;
+    if (ask !== undefined && !("cancelled" in a)) {
+      if (heard) this.pins!.delivered([d.id]);
+      else this.pins!.notTaken(d.id);
+    }
+    this.removeDialog(d.id);
+    return heard;
   }
 
   ackEditorText(): Record<string, never> {
@@ -1644,6 +1716,12 @@ export class Chat {
     // Extension statuses and widgets are UI state; they survive a session change like in the TUI.
     this.replaceTimeline(t);
     this.set({ usage: null, editorText: null, phase: "idle" });
+    // What still waits for the last conversation's answer can't get one that belongs in it.
+    for (const d of [...this.dialogs]) {
+      if (!this.askIds.has(d.id) || this.asksHere(d.id)) continue;
+      this.adapter.answer(this.askIds.get(d.id)!, { cancelled: true });
+      this.removeDialog(d.id, "turn");
+    }
     // Another session: the last one's "done" (or error) isn't this one's.
     this.terminalState("idle");
     this.refreshCommands();
@@ -1773,7 +1851,7 @@ export class Chat {
 
       const startGen = this.generation;
       try {
-        await nextAdapter.start(null, bootHost, { checkpoint: cp.checkpoint });
+        await nextAdapter.start(null, bootHost, { checkpoint: cp.checkpoint, note: this.startNote() });
         if (this.stopping || this.generation !== startGen) {
           throw new Error("Provider switch cancelled");
         }
@@ -1792,9 +1870,9 @@ export class Chat {
       this.clearCommandHint();
       for (const t of this.startupTimers) clearTimeout(t);
       this.startupTimers = [];
-      this.clearDialogs(false);
-      this.unconfirmed.clear();
+      this.clearDialogs(false, "restart");
       this.dropQueue();
+      this.unconfirmed.clear();
       this.onceRun.clear();
       this.statusMap.clear();
       this.widgetMap.clear();
@@ -1808,7 +1886,7 @@ export class Chat {
       }
 
       this.adapter = nextAdapter;
-      this.pinsSentRev = null; // a new agent: it gets the poster with its first prompt
+      this.pinsSent = null; // a new agent: it gets the poster with its first prompt
       this.sessionId = null;
       this.agentCommands = [];
       this.catalog = new SessionCatalog(nextAdapter.sessions, this.opts.cwd, () => this.state.sessionFile);
@@ -2119,6 +2197,7 @@ export class Chat {
       if (hf) rmSync(hf, { force: true });
       if (typeof r?.sessionFile === "string" && r.sessionFile !== file && existsSync(r.sessionFile)) {
         file = r.sessionFile;
+        this.leaveSession(file);
         this.set({ sessionFile: file });
         this.opts.onSessionFile?.(file);
         this.notice("info", "Continuing on the session the terminal UI ended on.");
@@ -2177,9 +2256,180 @@ export class Chat {
   }
 
   private pinsChanged(): PinView {
-    const v = this.requirePins().view();
-    this.set({ pins: v });
-    return v;
+    this.requirePins();
+    this.refreshPins();
+    return this.state.pins!;
+  }
+
+  private pinsView(): PinView | null {
+    return this.pins?.view((s) => this.isHere(s)) ?? null;
+  }
+
+  private refreshPins(): void {
+    if (this.pins) this.set({ pins: this.pinsView() });
+  }
+
+  /** The start note, for an agent in a chat with a pin. */
+  private startNote(): string | null {
+    return this.pins ? START_NOTE : null;
+  }
+
+  // ---- the agent's questions (docs/dev/protocol.md v3.18)
+
+  private sessionKey(): SessionKey {
+    return { provider: this.adapter.id, id: this.sessionId, file: this.state.sessionFile };
+  }
+
+  private isHere(s: SessionKey): boolean {
+    return sameSession(s, this.sessionKey(), this.adapter.sessionBy);
+  }
+
+  private asksHere(question: string): boolean {
+    const q = this.pins?.question(question);
+    return !!q && this.isHere(q.session);
+  }
+
+  /** The chat goes to the session in `file`: the last one's id must not name it. */
+  private leaveSession(file: string | null): void {
+    if (!file || file !== this.state.sessionFile) this.sessionId = null;
+  }
+
+  /** The message before a question asked now ("Show in chat"). */
+  private near(): { item?: string; near?: string } {
+    const it = this.timeline.items.findLast((i) => i.kind === "user" || i.kind === "assistant");
+    return it ? { item: it.id, near: this.pinText(it) } : {};
+  }
+
+  /** The agent has this message, and so the answers and the news in it. */
+  private arrived(p: Sent): void {
+    if (!this.pins) return;
+    // One given up on, then echoed after all: it speaks for its answer unless a newer one is on its way.
+    if (p.questions) this.pins.delivered(p.lost ? p.questions.filter((q) => this.pins!.question(q)?.delivery === "undelivered") : p.questions);
+    if (p.news) this.pins.told(p.news);
+    if (p.questions || p.news?.length) this.refreshPins();
+  }
+
+  /** This message didn't reach the agent. */
+  private missed(p: Sent): void {
+    if (p.lost) return;
+    p.lost = true;
+    if (p.tail) this.pinsSent = null; // the next prompt carries it
+    this.loseAnswers(p.questions);
+  }
+
+  /** Every answer the agent hasn't shown it has: Stop, its exit, another session. */
+  private loseUnheard(): void {
+    for (const p of [...this.unproven.splice(0), ...this.unconfirmed.values()]) if (p.questions || p.news?.length) this.missed(p);
+  }
+
+  /** These answers won't arrive: they stay in the pin, and the person sends them again. */
+  private loseAnswers(questions: string[] | undefined): void {
+    if (!questions?.length || !this.pins) return;
+    this.pins.undelivered(questions);
+    this.refreshPins();
+  }
+
+  /** The texts that go back to the composer: not an answer from the pin, which stays with its question. */
+  private unsent(list: { text: string; questions?: string[]; typed?: boolean }[]): string[] {
+    for (const h of list) this.loseAnswers(h.questions);
+    return list.filter((h) => !h.questions || h.typed).map((h) => h.text);
+  }
+
+  /** The undelivered ones of these questions, of this conversation: their answer is on its way again. */
+  private answerAgain(questions: unknown): string[] {
+    const ids = (Array.isArray(questions) ? questions.map(String) : []).filter((id) => this.pins?.question(id)?.delivery === "undelivered" && this.asksHere(id));
+    // A private one has no answer to keep.
+    for (const id of ids) this.pins!.answered(id, this.pins!.question(id)!.answer ?? { value: "" }, "sending");
+    if (ids.length) this.refreshPins();
+    return ids;
+  }
+
+  /** The person's answers from the pin: to an agent that waits at once, the others together as one message. */
+  private async pinAnswer(list: unknown): Promise<PinView & { results: AnswerResult[] }> {
+    const pins = this.requirePins();
+    if (!Array.isArray(list) || !list.length) throw new Error("pin_answer needs `answers`: a list");
+    // All of it is read before any of it goes.
+    const ids = list.map((e: Rec) => String(e?.question ?? ""));
+    const entries = list.map((e: Rec, i) => {
+      const id = ids[i]!;
+      const q = pins.question(id);
+      if (ids.indexOf(id) !== i) throw new Error(`Question ${id} is in the list twice`);
+      return { id, late: e?.late === true, change: e?.change === true, again: e?.again === true, answer: !q || e.again === true ? q?.answer : readAnswer(q.kind, q.options, e) };
+    });
+    const go: { id: string; answer: QuestionAnswer }[] = [];
+    const results: AnswerResult[] = entries.map(({ id, late, change, again, answer }) => {
+      const say = (result: AnswerResult["result"], why?: string): AnswerResult => ({ question: id, result, ...(why ? { why } : {}) });
+      const tooLate = `${this.agent} no longer waits for this answer. Sent now, it goes into the chat as a message.`;
+      const q = pins.question(id);
+      const d = this.dialogs.find((x) => x.id === id);
+      if (!q || q.state === "withdrawn") return say("closed", `${this.agent} took this question back.`);
+      if (d && answer) return this.answerDialog(d, answer) ? say("answered") : say("too_late", tooLate);
+      if (q.delivery === "sending") return say("closed", "Its answer is on its way.");
+      if ((q.delivery === "delivered" || q.state === "declined") && (!change || again)) return say("closed", "It is answered already.");
+      if (!this.isHere(q.session)) return say("earlier", "It was asked in another conversation. Open that one to answer it.");
+      if (q.asked === "wait" && !late) return say("too_late", tooLate);
+      if (!answer) return say("undelivered", "Its answer isn't kept: write it again.");
+      go.push({ id, answer });
+      return say("sent");
+    });
+    if (go.length) {
+      for (const x of go) pins.answered(x.id, x.answer, "sending");
+      this.refreshPins();
+      const text = answerMessage(go.map((x) => ({ q: pins.question(x.id)!, ...x, replaces: pins.question(x.id)!.replaces })));
+      const why = await this.send({ text, source: "composer", questions: go.map((x) => x.id) }).then(() => undefined, errText);
+      for (const r of results) {
+        if (r.result === "sent" && pins.question(r.question)?.delivery === "undelivered") Object.assign(r, { result: "undelivered", why: why ?? `${this.agent} didn't take it.` });
+      }
+    }
+    return { ...this.pinsChanged(), results };
+  }
+
+  /** "Don't answer": an agent that waits hears no; else it is told with its next prompt. */
+  private pinDecline(id: string): PinView {
+    const pins = this.requirePins();
+    const q = pins.question(id);
+    const d = this.dialogs.find((x) => x.id === id);
+    if (d && q) this.answerDialog(d, { cancelled: true });
+    else if (q?.delivery === "sending") throw new Error("Its answer is on its way.");
+    else if (q && (q.state === "open" || q.delivery === "undelivered")) pins.decline(id, true);
+    else throw new Error("That question is closed.");
+    return this.pinsChanged();
+  }
+
+  /** The agent leaves a question it doesn't wait for (`herdr-chat pin ask`). */
+  private pinAsk(a: Rec): PinView & { question: string } {
+    const pins = this.requirePins();
+    const list: Rec[] = typeof a.text === "string" ? [{ question: a.text }] : Array.isArray(a.questions) ? a.questions : [];
+    const text = (v: unknown, what: string): string => {
+      if (typeof v !== "string" || !v.trim()) throw new Error(`pin_ask needs ${what}`);
+      return stripAnsi(v).trim();
+    };
+    const questions = list.map((q, i): Question => ({
+      id: `q${i}`, ...(q?.header ? { header: text(q.header, "a header that is text") } : {}), question: text(q?.question, "`question`: the text of each question"),
+      options: (Array.isArray(q?.options) ? q.options : []).map((o: unknown) => {
+        const x: Rec = typeof o === "string" ? { label: o } : (o as Rec) ?? {};
+        return { label: text(x.label, "a `label` for each option"), ...(x.description ? { description: text(x.description, "a description that is text") } : {}), ...(x.recommended === true ? { recommended: true } : {}) };
+      }),
+      multiSelect: q?.multiSelect === true, allowOther: true,
+    }));
+    if (!questions.length) throw new Error("pin_ask needs `text` (one question) or `questions` (a list)");
+    const body: QuestionBody = { kind: "questions", title: `${this.agent} has ${questions.length > 1 ? "some questions" : "a question"}`, questions };
+    if (JSON.stringify(body).length > MAX_QUESTION) throw new Error(`That question is too long (more than ${MAX_QUESTION / 1024} KB)`);
+    if (pins.view().questions.filter((q) => q.asked === "pin" && q.state === "open").length >= MAX_LEFT) throw new Error(`${MAX_LEFT} questions of yours are open already: take one back first (pin withdraw <id>)`);
+    const question = pins.ask(body, { asked: "pin", session: this.sessionKey(), ...this.near() });
+    this.pinsSent?.open.push(question); // it is in its context
+    return { ...this.pinsChanged(), question };
+  }
+
+  /** The agent takes back a question it left (`herdr-chat pin withdraw`). */
+  private pinWithdraw(id: string): PinView {
+    const q = this.requirePins().question(id);
+    if (!q) throw new Error(`No question ${id} (herdr-chat pin lists them)`);
+    if (q.asked !== "pin") throw new Error("Only a question you left with `pin ask` can be taken back");
+    if (!this.isHere(q.session)) throw new Error("That question was asked in another conversation");
+    if (q.state !== "open") throw new Error(q.state === "answered" ? "The person gave an answer to that question" : `That question is already ${q.state}`);
+    this.pins!.withdraw(id);
+    return this.pinsChanged();
   }
 
   /** The person is the mod's own connection; every other client (`herdr-chat pin`, `op`) is the agent. */
@@ -2236,15 +2486,19 @@ export class Chat {
     return this.pinsChanged();
   }
 
+  /** A message's text as a pin keeps it. */
+  private pinText(it: Item): string {
+    return this.untail((it as { text?: string }).text ?? "").trim().slice(0, MAX_PIN);
+  }
+
   /** A pin's message in a new timeline, by its text (ids are minted per host: an old one may name another message). */
-  private pinTarget(p: { text: string }): string | undefined {
-    const msgs = this.timeline.items.filter((i) => i.kind === "user" || i.kind === "assistant");
-    return msgs.findLast((i) => this.untail((i as { text?: string }).text ?? "").trim() === p.text)?.id;
+  private pinTarget(text: string): string | undefined {
+    return this.timeline.items.findLast((i) => (i.kind === "user" || i.kind === "assistant") && this.pinText(i) === text)?.id;
   }
 
   /** The agent's own change is in its context: no tail for it (unless it still needs the whole poster). */
   private agentKnowsPins(): void {
-    if (this.pinsSentRev !== null) this.pinsSentRev = this.pinsKey();
+    if (this.pinsSent !== null) this.pinsSent.key = this.pinsKey();
   }
 
   private pinsKey(): string {
@@ -2253,31 +2507,39 @@ export class Chat {
   }
 
   /**
-   * The tail for the next prompt, while the chat has a poster or a pin: once per host, session and
-   * compaction, and again after the person changed them. An empty card costs the agent nothing.
+   * The tail for the next prompt, while the chat has a poster, a pin or an open question nobody waits for: once per
+   * host, session and compaction, and again after the person changed them, a question stopped being waited for, or the
+   * person declined one (`news`: those). An empty card costs the agent nothing.
    */
-  private pinTail(): ((before: string) => string) | null {
+  private pinTail(): { text: (before: string) => string; news: string[] } | null {
     if (!this.pins) return null;
     const v = this.pins.view();
-    if (!v.poster.trim() && !v.pins.length) return null;
+    const q = this.pins.forAgent((s) => this.isHere(s));
+    const told = [...this.unconfirmed.values(), ...this.unproven].flatMap((p) => (p.lost ? [] : p.news ?? []));
+    q.declined = q.declined.filter((x) => !told.includes(x.id));
+    if (!v.poster.trim() && !v.pins.length && !q.open.length && !q.declined.length) return null;
     const key = this.pinsKey();
-    if (key === this.pinsSentRev) return null;
-    this.pinsSentRev = key;
+    if (key === this.pinsSent?.key && !q.declined.length && q.open.every((x) => this.pinsSent!.open.includes(x.id))) return null;
+    this.pinsSent = { key, open: q.open.map((x) => x.id) };
     this.pins.read(v.rev);
     const secret = this.pins.key;
-    return (before) => posterTail(v, PIN_COMMAND, secret, before);
+    return { text: (before) => posterTail(v, PIN_COMMAND, secret, before, q), news: q.declined.map((x) => x.id) };
   }
 
   /** The `op` dispatcher used by the server. */
   async op(name: string, a: Rec, from: OpFrom = { person: false }): Promise<unknown> {
     switch (name) {
       case "send": {
-        const from = typeof a.from === "string" ? a.from : undefined;
-        const own = a.source !== "external" && !from; // the person's draft, not another sender's message
+        const sender = typeof a.from === "string" ? a.from : undefined;
+        const own = a.source !== "external" && !sender; // the person's draft, not another sender's message
         const text = String(a.text ?? "");
         // A draft the client won't hear was rejected (the failed `send` gives it back otherwise) goes back to the composer.
         const onRejected = own ? (unheard: boolean) => { if (unheard) this.returnToComposer([text]); } : undefined;
-        return this.send({ text: a.text, images: a.images, mode: a.mode, source: own ? "composer" : "external", from }, { onRejected });
+        // An answer taken out of the queue to edit (queue_edit's `questions`): this message is it now.
+        const questions = from.person && own && !/^\/\S/.test(text) ? this.answerAgain(a.questions) : [];
+        return this.send({
+          text: a.text, images: a.images, mode: a.mode, source: own ? "composer" : "external", from: sender, ...(questions.length ? { questions, typed: true } : {}),
+        }, { onRejected });
       }
       case "abort":
         return this.abort();
@@ -2291,7 +2553,7 @@ export class Chat {
       case "queue_send_now":
         return this.queueSendNow(String(a.message ?? ""));
       case "dialog_answer":
-        return this.dialogAnswer(a);
+        return this.dialogAnswer(a, from);
       case "ack_editor_text":
         return this.ackEditorText();
       case "models":
@@ -2378,7 +2640,8 @@ export class Chat {
         this.setTheme(a.colors, a.dark);
         return {};
       case "pins": {
-        const v = this.requirePins().view();
+        this.requirePins();
+        const v = this.pinsView()!;
         if (!from.person) this.requirePins().read(v.rev); // the agent read it: its write may start there
         return v;
       }
@@ -2398,6 +2661,23 @@ export class Chat {
         Chat.personOnly(from, "Marking the card seen");
         this.requirePins().seen();
         return this.pinsChanged();
+      case "pin_answer":
+        Chat.personOnly(from, "Answering a question");
+        return this.pinAnswer(a.answers);
+      case "pin_decline":
+        Chat.personOnly(from, "Declining a question");
+        return this.pinDecline(String(a.question ?? ""));
+      case "pin_close":
+        Chat.personOnly(from, "Closing a question");
+        this.requirePins().closeHere(String(a.question ?? ""), a.closed !== false);
+        this.syncDialogs();
+        return this.pinsChanged();
+      case "pin_ask":
+        if (from.person) throw new Error("pin_ask is the agent's (herdr-chat pin ask)");
+        return this.pinAsk(a);
+      case "pin_withdraw":
+        if (from.person) throw new Error("pin_withdraw is the agent's (herdr-chat pin withdraw)");
+        return this.pinWithdraw(String(a.question ?? ""));
       case "pin_message":
         return this.pinMessage(a, from);
       case "pin_remove":
