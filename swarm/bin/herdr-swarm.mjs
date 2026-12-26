@@ -186,6 +186,7 @@ export function createServer({
   slowMs = 4000,
   now = () => Date.now(),
   pid = process.pid, // what a tool process's sign of life names
+  chatReady = null, // { forMs, everyMs }: a start asks for its chat's id until then, and fails without one. Only the real program sets it (realServer)
 } = {}) {
   const questLog = createQuestLog({ appHome, env, now });
   const loggedExec = questLog.wrapExec(execIn);
@@ -1229,6 +1230,26 @@ export function createServer({
     };
   }
 
+  /**
+   * The id of the chat that starts on `term`, asked for until it is there. `hc wait` cannot tell: a message to the caller ends
+   * it too. An empty or unreadable answer is none; a terminal that has ended, or the time limit, throws.
+   */
+  async function chatOf(term) {
+    const end = Date.now() + chatReady.forMs;
+    for (;;) {
+      const t = await getHcTerminal(term);
+      const id = t?.labels?.['herdr-chat.chat'];
+      if (id) return id;
+      if (t && !isLiveTerm(t)) throw new Error('its terminal ended before its chat was there');
+      if (Date.now() >= end) break;
+      await new Promise((r) => setTimeout(r, chatReady.everyMs));
+    }
+    // Labelling can fail while the chat itself works: then its own registry knows it.
+    const { chatId } = chatIdentity({ terminal: term });
+    if (!chatId) throw new Error(`its chat did not answer within ${Math.round(chatReady.forMs / 1000)} s, so it was ended. Start it again`);
+    return chatId;
+  }
+
   /** What a chat runs now: { effort, model }, each null when it does not say. */
   async function runsNow(chatId) {
     const r = await exec(resolveHostBin(), ['inspect', '--chat', chatId, '--state-dir', chatStateDir(), '--timeout', '5'], { timeout: 10000, allowFail: true });
@@ -1487,7 +1508,8 @@ export function createServer({
       }
       if (!term) throw new Error(`hc run did not return a terminal address (stdout: ${runRes.stdout.trim()})`);
 
-      await exec('hc', ['wait', term, '--output', 'sub-agent chat', '--timeout', '30'], { timeout: 35000 });
+      if (chatReady) chatId ??= await chatOf(term);
+      else await exec('hc', ['wait', term, '--output', 'sub-agent chat', '--timeout', '30'], { timeout: 35000 });
       if (!chatId) {
         const detail = await getHcTerminal(term);
         chatId = detail?.labels?.['herdr-chat.chat'] ?? null;
@@ -1497,19 +1519,19 @@ export function createServer({
         const selfTerm = termsAfter.find((t) => t?.address === term);
         chatId = selfTerm?.labels?.['herdr-chat.chat'] ?? null;
       }
-      if (launch.postReadyCommand) {
-        if (chatId) {
-          try {
-            await exec(
-              resolveHostBin(),
-              ['inspect', '--chat', chatId, '--state-dir', chatStateDir(), '--wait', 'phase=idle', '--timeout', '30'],
-              { timeout: 35000, allowFail: true },
-            );
-          } catch {}
-        }
-        await exec('hc', ['send', term, launch.postReadyCommand], { timeout: 10000 });
+      const setsEffort = effort ?? start?.effort === 'none'; // setEffort waits for the host itself
+      // The label is there before the host listens, so the host is asked too before anything is sent. It only advises.
+      if (chatId && (launch.postReadyCommand || (chatReady && !setsEffort))) {
+        try {
+          await exec(
+            resolveHostBin(),
+            ['inspect', '--chat', chatId, '--state-dir', chatStateDir(), '--wait', 'phase=idle', '--timeout', '30'],
+            { timeout: 35000, allowFail: true },
+          );
+        } catch {}
       }
-      if (effort ?? start?.effort === 'none') await setEffort(chatId, effort ?? 'none');
+      if (launch.postReadyCommand) await exec('hc', ['send', term, launch.postReadyCommand], { timeout: 10000 });
+      if (setsEffort) await setEffort(chatId, effort ?? 'none');
     } catch (err) {
       await undoStart();
       if (start) startFailed(swarmId, name, start, err);
@@ -5720,13 +5742,16 @@ Usage:
   herdr-swarm studio [swarm_id] [cwd]  Print combined JSON snapshot for the Swarm Studio UI
 `;
 
+/** The server as the person's Herdr runs it: tests make their own. */
+const realServer = () => createServer({ chatReady: { forMs: 30_000, everyMs: 200 } });
+
 async function runCli(argv) {
   const cmd = argv[0];
   if (!cmd || cmd === '-h' || cmd === '--help') {
     process.stdout.write(USAGE);
     return 0;
   }
-  const srv = createServer();
+  const srv = realServer();
   if (cmd === 'mcp') {
     await srv.serveMcp();
     return 0;
@@ -5836,7 +5861,7 @@ async function runCli(argv) {
       const moved = [];
       const records = [];
       const left = [];
-      const srv = createServer();
+      const srv = realServer();
       for (const s of listSwarms(appHome, {})) {
         if (s.activeCount > 0 || s.totalCount === 0) continue;
         try { records.push((await srv.keepRecord(s.swarmId))?.dir ?? null); } catch (e) { left.push(e); e.message = `${s.swarmId} stays: ${e.message}`; continue; }
