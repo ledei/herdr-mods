@@ -151,6 +151,9 @@ export function switchesIn(text) {
   return lines.slice(0, end < 0 ? lines.length : end).map(readSwitch);
 }
 
+/** A message without its lines that switch somebody: whom only they name is not written to. */
+export const besideSwitches = (text) => String(text ?? '').split('\n').filter((l) => !/^switch @\S+:/.test(l)).join('\n');
+
 /** The message that carries these changes: [{ agent, maker, model, effort, why? }]. Throws with what is wrong with one. */
 export function switchText(changes) {
   if (!changes.length) throw new Error('There is no change to send.');

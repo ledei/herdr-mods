@@ -62,7 +62,7 @@ import {
 } from '../lib/store.mjs';
 import { EFFORTS, buildingSteps, isChecker, leavesPlan, linesNow, parseAgents, plannedName, sharedModels, shown, startAs, switchesOf, testersIn, withLine } from '../lib/agents.mjs';
 import { projectIn, recordOf, saveRecord } from '../lib/closing.mjs';
-import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, personSwitch, readDecision } from '../lib/decisions.mjs';
+import { besideSwitches, answeredQuestion, decisionBlocks, decisionText, decisionsOf, personSwitch, readDecision } from '../lib/decisions.mjs';
 import { clock, quotaOf, readUsage, shownFor, usedUp } from '../lib/quota.mjs';
 import * as sq from '../lib/side-quests.mjs';
 import { VERDICT_RULE, changedFiles, commitsToOrder, notInFinal, ownedByNobody, parseVerdict, reportResults, resultSaid, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
@@ -1774,11 +1774,11 @@ export function createServer({
     let mentions = Array.isArray(args.to)
       ? [...new Set(args.to.map((n) => stripAt(n).toLowerCase()).filter((n) => n === 'all' || n === 'coordinator' || membersData.members?.[n]))]
           .flatMap((n) => (n === 'all' ? ['coordinator', ...Object.keys(membersData.members).filter((k) => membersData.members[k]?.status !== 'killed')] : [n]))
-      : parseMentions(args.text, membersData.members);
+      : parseMentions(person ? besideSwitches(args.text) : args.text, membersData.members);
     if (person) {
       const named = mentions.filter((n) => n !== 'coordinator');
       const everyone = Object.keys(membersData.members ?? {}).filter((k) => membersData.members[k]?.status !== 'killed');
-      mentions = ['coordinator', ...(mentions.length ? named : everyone)];
+      mentions = ['coordinator', ...(mentions.length || besideSwitches(args.text) !== args.text ? named : everyone)];
     }
     let note = null;
     const member = person ? null : membersData.members?.[from];

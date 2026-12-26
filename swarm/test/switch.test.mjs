@@ -445,6 +445,21 @@ test('switch: the message to the coordinator wakes nobody it names', async () =>
   assert.match(s.sent('coordinator'), /switch @read: claude haiku medium\./);
 });
 
+test('switch: typed in the panel\'s own box, which names no receiver, it wakes only who the rest of the message names', async () => {
+  const s = await quest();
+  for (const name of ['read', 'check']) await s.add(name, { workspace: 'reviewer' });
+  const woken = async (text) => {
+    const before = ['read', 'check'].map((n) => s.sent(n));
+    await s.make('t77').personPost(s.id, text, { terminal: 't77' });
+    return ['read', 'check'].filter((n, i) => s.sent(n) !== before[i]);
+  };
+  assert.deepEqual(await woken('@coordinator\nswitch @read: claude haiku medium.'), []);
+  assert.deepEqual(await woken('switch @read: claude haiku medium.'), []);
+  assert.deepEqual(await woken('@coordinator\nswitch @read: claude haiku medium.\n@check look at the tests again'), ['check']);
+  assert.deepEqual(await woken('@read please switch to the other file'), ['read']);
+  assert.deepEqual(await woken('how is it going?'), ['read', 'check'], 'as before');
+});
+
 test('switch: one at rest is switched at once, keeps its files and is not sent on, and each answer says what it really runs', async () => {
   const s = await quest();
   await s.add('build');
