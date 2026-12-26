@@ -4,14 +4,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isChecker, plannedName } from './agents.mjs';
-import { layout } from './diagram/layout.mjs';
+import { layout, MAKERS } from './diagram/layout.mjs';
 
 export const BOARD = 'Who.dc.html';
 const WIDE = 1986; // the board is 1920 px of drawing and its frame
 const LAST = /^(prover|reviewer|challenger|judge)\b/i;
 const AGY_LEVEL = /^(.+)-(low|medium|high|xhigh)$/;
 const MODEL = { opus: 'Opus', sonnet: 'Sonnet', haiku: 'Haiku', default: 'default model' };
-const MAKER = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity' };
 const STATES = ['blocked', 'working', 'resting', 'stopped', 'done']; // of a line's members, the first of these says how it stands
 const unique = (list) => [...new Set(list)];
 
@@ -24,7 +23,7 @@ const picked = (maker, model, effort) => {
 /** "Sonnet · low"; with its maker when that changes too. */
 const switchedTo = (from, to) => {
   const { modelName, effort } = picked(to.provider, to.model, to.effort);
-  return [to.provider === from ? '' : MAKER[to.provider] ?? to.provider, modelName, effort].filter(Boolean).join(' · ');
+  return [to.provider === from ? '' : MAKERS[to.provider] ?? to.provider, modelName, effort].filter(Boolean).join(' · ');
 };
 
 /**
@@ -59,7 +58,7 @@ export function drawingOf({ planNow, reasons = {}, steps = [], members = [], lis
     const state = theirs.length ? STATES.find((s) => theirs.some((m) => m.state === s)) : over.includes(name) ? 'done' : 'waiting';
     const waits = now.waiting.find((w) => w.line === name);
     return {
-      key: name, kind: 'agent', agent: name, role, col, members: unique([...(theirs.some((m) => m.name === name) || !theirs.length ? [name] : []), ...theirs.map((m) => m.name)]),
+      key: name, kind: 'agent', role, col, members: unique([...(theirs.some((m) => m.name === name) || !theirs.length ? [name] : []), ...theirs.map((m) => m.name)]),
       steps: builds, check, maker: line.provider, ...picked(line.provider, line.model, line.effort), by: line.by ?? 'plan',
       ...(line.post ? { post: line.post } : {}), ...(line.why ? { why: line.why } : {}), reason: reasons[name] ?? '', state,
       ...(waits ? { waiting: { words: switchedTo(line.provider, waits.to), reason: waits.reason } } : {}),

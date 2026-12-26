@@ -6,7 +6,7 @@
 
 const COL = { main: { x: 32, w: 184 }, lead: { x: 300, w: 248 }, build: { x: 640, w: 344 }, check: { x: 1144, w: 232 }, last: { x: 1456, w: 432, one: 232, two: 208 } };
 const LINE = 17;
-const MAKERS = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity' };
+export const MAKERS = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity' };
 const LAST_ORDER = [/^prover\b/i, /^reviewer\b/i, /^challenger\b/i, /^judge\b/i];
 const SAYS = [[/^prover\b/i, 'Breaks it on purpose'], [/^reviewer\b/i, 'Reads the whole change'], [/^challenger\b/i, 'Looks for faults'], [/^judge\b/i, 'Uses it as you would']];
 

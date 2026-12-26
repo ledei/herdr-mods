@@ -2,7 +2,6 @@
 // explore(). Every text goes in as text, never as markup. An Atelier that swaps a newer board in runs this again on the
 // same element, so it builds everything anew and keeps what the person had open.
 const SVG = 'http://www.w3.org/2000/svg';
-const MAKERS_SHOWN = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity' };
 const STATE_WORDS = { waiting: 'Not started yet.', working: 'Working now.', blocked: 'Waits for an answer.', resting: 'Resting.', stopped: 'Its chat is not running now.', done: 'Done.' };
 const WAIT_WORDS = { turn: 'when its turn ends', paused: 'when the quest is resumed', quota: 'when there is quota again', job: 'when its running job has ended' };
 const FILTERS = [['work', 'Handing out work'], ['check', 'Checking'], ['wait', 'Waiting'], ['last', 'The last look']];
@@ -29,7 +28,7 @@ function about(node) {
   const after = [...new Set(D.steps.filter((s) => node.steps.includes(s.id)).flatMap((s) => s.after))].filter((id) => !node.steps.includes(id));
   return [
     STATE_WORDS[node.state],
-    `${MAKERS_SHOWN[node.maker] ?? node.maker}, ${node.modelName}${node.effort ? `, thinks ${node.effort}` : ''}, as ${node.members.join(' and ')}.`,
+    `${MAKERS[node.maker] ?? node.maker}, ${node.modelName}${node.effort ? `, thinks ${node.effort}` : ''}, as ${node.members.join(' and ')}.`,
     node.waiting ? `Waits to switch to ${node.waiting.words} ${WAIT_WORDS[node.waiting.reason] ?? ''}`.trim() + '.' : '',
     node.by === 'person' ? 'You asked for this.' : node.by !== 'coordinator' ? '' : node.post ? 'You asked for someone else, and the coordinator chose.' : 'The coordinator chose this.',
     node.why ? `Your reason: ${sentence(node.why)}` : '',
@@ -59,12 +58,12 @@ function build(host) {
   const header = make(main, 'header');
   make(header, 'h1', { id: 'who-h1' }, 'Who does what in this quest');
   const models = make(header, 'p', { class: 'models' });
-  for (const maker of Object.keys(MAKERS_SHOWN)) {
+  for (const maker of Object.keys(MAKERS)) {
     const n = D.nodes.filter((x) => (x.kind === 'agent' || x.kind === 'coordinator') && x.maker === maker).length;
     if (!n) continue;
     const span = make(models, 'span');
     logoUse(make(span, 'svg', { width: 20, height: 20, 'aria-hidden': 'true' }), maker, { width: 20, height: 20 });
-    make(span, 'span', {}, `${MAKERS_SHOWN[maker]}, ${n} agent${n === 1 ? '' : 's'}`);
+    make(span, 'span', {}, `${MAKERS[maker]}, ${n} agent${n === 1 ? '' : 's'}`);
   }
   if (D.error) make(main, 'p', { class: 'error', role: 'alert' }, `The plan could not be read now: ${D.error}`);
 
@@ -85,7 +84,7 @@ function build(host) {
   const svg = make(make(map, 'div', { class: 'diagram-container' }), 'svg', { class: 'graph', viewBox: `0 0 ${made.width} ${made.height}`, width: made.width, height: made.height, 'aria-labelledby': 'who-h1' });
   const defs = make(svg, 'defs');
   // These are the tool's own picture files, so they are read as markup.
-  for (const maker of Object.keys(MAKERS_SHOWN)) make(defs, 'symbol', { id: `logo-${maker}`, viewBox: '0 0 24 24' }).innerHTML = LOGOS[maker];
+  for (const maker of Object.keys(MAKERS)) make(defs, 'symbol', { id: `logo-${maker}`, viewBox: '0 0 24 24' }).innerHTML = LOGOS[maker];
   for (const [id, fill] of [['who-arrow', 'var(--color-muted)'], ['who-arrow-wait', 'var(--color-accent)']]) {
     const marker = make(defs, 'marker', { id, markerWidth: 7, markerHeight: 6, refX: 7, refY: 3, orient: 'auto', markerUnits: 'userSpaceOnUse' });
     make(marker, 'polygon', { points: '0 0,7 3,0 6', fill });
