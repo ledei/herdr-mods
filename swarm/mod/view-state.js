@@ -820,7 +820,7 @@ function stepList(selected, workerNodes) {
     const status = staysDone(selected, s, fact, names, people) ? "done" : s.status;
     return {
       id, no: planned.length || fromTasks ? id : "", name: planned.length || fromTasks ? s.title : `@${s.owner}`, status, failed: Boolean(s.failed) || fact.pass === false, unclear: fact.unclear, handedIn: Boolean(s.handedIn) || fact.handedIn,
-      tested: fact.tested, builds: fact.builds, stop: fact.stop, owner: selected.owners?.[id] || (planned.length ? null : s.owner), workers: names.map((name) => ({ name, does: does(members[name]), done: fact.done.includes(name), challenger: /^challenger\b/i.test(members[name].role ?? "") })),
+      tested: fact.tested, builds: fact.builds, stop: fact.stop, owner: selected.owners?.[id] || (planned.length ? null : s.owner), workers: names.map((name) => ({ name, does: does(members[name]), done: fact.done.includes(name), tests: CHECKS.test(String(members[name].role || "").trim()), challenger: /^challenger\b/i.test(members[name].role ?? "") })),
     };
   });
   const sound = Boolean(plan.sideQuests) && soundRecord(selected.record);

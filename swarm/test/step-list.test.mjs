@@ -571,6 +571,59 @@ test("without a test result a step is handed in only when both its builders hand
   assert.deepEqual(stepOf(both, built(2, "bo"), passes), ["done", ""], "the tester decides");
 });
 
+// ---- fix round 5: nobody works only when nobody does ----
+
+/** An older quest (no rules) with three steps: the first handed in, the second passed, the third not begun. */
+const olderQuest = (first = {}, second = {}, { posts = [], members = {}, ...over } = {}) => listOf({
+  plan: { sideQuests: undefined, rules: undefined, ...over.plan }, record: null, recordRead: undefined, owners: { 1: "bo", 2: "cy", 3: "" },
+  planSteps: [{ id: "1", title: "Colours", workers: ["bo", "ti", ...Object.keys(members)] }, { id: "2", title: "The switch", workers: ["cy", "jo"] }, { id: "3", title: "The sound", workers: [] }],
+  members: { bo: who(first.bo ?? idle), ti: who(first.ti ?? idle, "tester"), cy: who(second.cy ?? idle), jo: who(second.jo ?? idle, "tester"), ...members },
+  posts: [post(2, "bo", "done", "It is in."), post(3, "cy", "done", "It is in."), post(4, "jo", "review", "VERIFIED abc1234 step 2"), post(5, "jo", "done", "Read."), post(6, "ti", "done", "Read."), ...posts], ...over, ...(over.plan ? { plan: { sideQuests: undefined, rules: undefined, ...over.plan } } : {}) });
+const lineOf = (list) => [list.bar.kind, list.bar.word, list.bar.text, list.head, list.done];
+const signOf = (list, no) => { const r = row(list, no); return [r.mark, r.who]; };
+const NOBODY = ["rest", "Waiting", "Nobody works right now", "Nobody works right now", 1], ONE = ["work", "Building", "Step 1", "Now: step 1", 1];
+
+test("handed-in work that nobody tested is at work while an agent of it works, also one that said done; the count stays", () => {
+  assert.deepEqual([signOf(olderQuest(), 1), lineOf(olderQuest())], [["wait", "Handed in, not tested"], NOBODY]);
+  const tested = olderQuest({ ti: {} });
+  assert.deepEqual([signOf(tested, 1), lineOf(tested)], [["now", "@ti tests it"], ONE]);
+  assert.deepEqual([signOf(olderQuest({ bo: {} }), 1), lineOf(olderQuest({ bo: {} }))], [["now", "@bo builds it"], ONE], "its builder");
+  const extra = (name, role) => olderQuest({}, {}, { members: { [name]: who({}, role) }, posts: [post(7, name, "done", "Read.")] });
+  assert.deepEqual([signOf(extra("di", "worker"), 1), lineOf(extra("di", "worker"))], [["now", "@di builds it"], ONE], "a second builder");
+  for (const role of ["challenger", "researcher"]) assert.deepEqual([signOf(extra("al", role), 1), lineOf(extra("al", role))], [["now", "@al works on it"], ONE], role);
+  const failed = olderQuest({ ti: { live: { state: "live", status: "error" } } });
+  assert.deepEqual([signOf(failed, 1), lineOf(failed)], [["off", "@ti stopped on an error"], NOBODY], "its run ended: nobody works");
+  const stuck = olderQuest({}, {}, { members: { al: who(idle, "tester") }, posts: [post(7, "al", "blocked", "No phone.")] });
+  assert.deepEqual([signOf(stuck, 1), lineOf(stuck)], [["wait", "Handed in, not tested"], NOBODY], "a tester that is stuck does not work");
+  assert.equal(olderQuest({ ti: { dialog: { title: "Go?" } } }).bar.word, "ti asks you");
+  assert.equal(olderQuest({ ti: {} }, {}, { hallView: { paused: { by: "you", finishing: [] } } }).bar.word, "Paused");
+});
+
+test("a verifier in a folder of its own tests, and is said so", () => {
+  const ve = who({ workspace: "inherit" }, "verifier");
+  assert.deepEqual(signOf(olderQuest({}, {}, { members: { ve }, posts: [post(7, "ve", "done", "Read.")] }), 1), ["now", "@ve tests it"]);
+});
+
+test("a passed step keeps its tick, and the bar names it only when no open step is at work", () => {
+  const passed = olderQuest({}, { jo: {} }), both = olderQuest({ ti: {} }, { jo: {} });
+  assert.deepEqual([signOf(passed, 2), lineOf(passed)], [["done", ""], ["work", "Building", "Step 2", "Now: step 2", 1]]);
+  assert.deepEqual([signOf(both, 2), lineOf(both)], [["done", ""], ONE]);
+  assert.deepEqual(lineOf(olderQuest()), NOBODY);
+  assert.equal(olderQuest({}, { jo: {} }, { hallView: { paused: { by: "you", finishing: ["jo"] } } }).bar.word, "Paused");
+  const stop = olderQuest({}, { jo: {} }, { posts: [decision(8, { kind: "stopped", step: "3", what: "x", why: "no sound" })] });
+  assert.deepEqual([stop.bar.kind, stop.bar.text], ["stop", "Step 3 stopped"], "a stopped step comes first");
+});
+
+test("with side quests too: an agent whose part is done and that still works is somebody at work", () => {
+  const at = (bo, ...tasks) => lineOf(listOf({ tasks, members: { bo: who(bo), cy: who(idle) } }));
+  const handed = task(1, "s1", "done done:bo todo todo"), passed = task(2, "s1", "done done:bo done done"), later = task(3, "s1", TODO);
+  for (const [t, l] of [[handed, "builder"], [passed, "builder"]]) t.lanes[l].agent = "bo";
+  assert.deepEqual(at({}, handed, later), ["work", "Building", "Step 1", "Now: step 1", 0]);
+  assert.deepEqual(at({}, passed, later), ["work", "Building", "Step 2", "Now: step 2", 1]);
+  assert.deepEqual(at({}, handed, passed, later), ["work", "Building", "Step 1", "Now: step 1", 1]);
+  assert.deepEqual(at(idle, handed, passed, later), NOBODY);
+});
+
 test("the step that needs a stopped one still says it waits for it", () => {
   const list = listOf({ tasks: [task(1, "s1", DONE), task(2, "s1", TODO, { after: ["1"] })], posts: [decision(3, { kind: "stopped", step: "1", why: "The time was not measured." })] });
   assert.deepEqual([row(list, 1).mark, list.done, row(list, 2).why], ["stop", 0, "Waits for step 1"]);
