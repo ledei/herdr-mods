@@ -553,6 +553,53 @@ test("held until the run ends (an agent that takes no steers): sent after it, an
   assert.deepEqual([f.r.q(f.id).delivery, f.r.chat.state.editorText], ["undelivered", "typed"], "the person's own text goes back, the answer doesn't");
 });
 
+test("an edited late answer: the pin never says the old one, and Send again never sends it; sent as it was, it is kept", async () => {
+  const edited = async (change: (text: string) => string) => {
+    const { r, id } = await lateQuestion({ steer: false });
+    r.run();
+    await r.tea(id, { late: true });
+    const back = await r.op("queue_edit", { message: r.chat.state.queue.followUpIds![0]! });
+    await r.op("send", { text: change(back.text), questions: back.questions, mode: "followUp" });
+    assert.equal(r.q(id).delivery, "sending");
+    return { r, id };
+  };
+  const again = (r: Rig, id: string) => r.op("pin_answer", { answers: [{ question: id, again: true, late: true }] });
+
+  const a = await edited((t) => t.replace(/Tea$/, "Coffee"));
+  a.r.settle();
+  await tick();
+  a.r.echo();
+  assert.deepEqual([a.r.q(a.id).state, a.r.q(a.id).delivery, a.r.q(a.id).answer], ["answered", "delivered", undefined], "it is answered; the pin doesn't say with what");
+
+  const b = await edited((t) => `${t}, with milk`);
+  await b.r.op("abort");
+  assert.deepEqual([b.r.q(b.id).delivery, b.r.q(b.id).answer], ["undelivered", undefined]);
+  const { results } = await again(b.r, b.id);
+  assert.equal(results[0].result, "undelivered");
+  assert.match(results[0].why, /write it again/);
+  await tick();
+  assert.deepEqual(b.r.prompts, [], "the answer the person replaced goes nowhere");
+
+  const c = await edited((t) => t);
+  await c.r.op("abort");
+  assert.deepEqual(c.r.q(c.id).answer, { answers: { q0: "Tea" } }, "word for word the answer: kept");
+  assert.equal((await again(c.r, c.id)).results[0].result, "sent");
+});
+
+test("the edited message of several answers, or of one that replaces another, is known again when nothing was changed", async () => {
+  const { r, id } = await lateQuestion({ steer: false });
+  await r.tea(id, { late: true });
+  r.run();
+  r.echo();
+  const other = r.ask("2");
+  r.settle();
+  r.run();
+  await r.op("pin_answer", { answers: [{ question: id, answers: { q0: "Coffee" }, change: true, late: true }, { question: other, answers: { q0: "Tea" }, late: true }] });
+  const back = await r.op("queue_edit", { message: r.chat.state.queue.followUpIds![0]! });
+  await r.op("send", { text: back.text, questions: back.questions, mode: "followUp" });
+  assert.deepEqual([r.q(id).answer, r.q(other).answer], [{ answers: { q0: "Coffee" } }, { answers: { q0: "Tea" } }]);
+});
+
 for (const [what, leave] of Object.entries({
   "/new": (r) => r.op("new_session"),
   "a fork": (r) => r.op("fork", { point: "p" }),

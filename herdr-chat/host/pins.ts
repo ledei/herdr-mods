@@ -597,8 +597,8 @@ export class PinBoard {
     this.change(id, (q) => (q.state === "waiting" ? void (q.closed = closed) : false));
   }
 
-  /** The person's answer; a private one is not kept. */
-  answered(id: string, answer: QuestionAnswer, delivery: "sending" | "delivered"): void {
+  /** The person's answer; a private one, or one in words of their own (null), is not kept. */
+  answered(id: string, answer: QuestionAnswer | null, delivery: "sending" | "delivered"): void {
     this.change(id, (q) => {
       // The agent has an answer, or was told there is none: this one replaces it.
       if (q.delivery === "delivered" || q.state === "declined") q.replaces = true;
@@ -607,7 +607,7 @@ export class PinBoard {
       delete q.timeoutAt;
       delete q.closedAt;
       delete q.news;
-      if (q.private) delete q.answer;
+      if (q.private || !answer) delete q.answer;
       else q.answer = answer;
       this.arrived(q, delivery);
     });

@@ -2336,11 +2336,13 @@ export class Chat {
     return list.filter((h) => !h.questions || h.typed).map((h) => h.text);
   }
 
-  /** The undelivered ones of these questions, of this conversation: their answer is on its way again. */
-  private answerAgain(questions: unknown): string[] {
+  /** The undelivered ones of these questions, of this conversation: their answer is on its way again, as `text`. */
+  private answerAgain(questions: unknown, text: string): string[] {
     const ids = (Array.isArray(questions) ? questions.map(String) : []).filter((id) => this.pins?.question(id)?.delivery === "undelivered" && this.asksHere(id));
-    // A private one has no answer to keep.
-    for (const id of ids) this.pins!.answered(id, this.pins!.question(id)!.answer ?? { value: "" }, "sending");
+    const kept = ids.map((id) => this.pins!.question(id)!).flatMap((q) => (q.answer ? [{ q, answer: q.answer, replaces: q.replaces }] : []));
+    // Edited, it is no longer the answer the pin keeps, and nobody can tell which one it is now.
+    const same = kept.length === ids.length && answerMessage(kept) === text;
+    for (const id of ids) this.pins!.answered(id, same ? this.pins!.question(id)!.answer! : null, "sending");
     if (ids.length) this.refreshPins();
     return ids;
   }
@@ -2538,7 +2540,7 @@ export class Chat {
         // A draft the client won't hear was rejected (the failed `send` gives it back otherwise) goes back to the composer.
         const onRejected = own ? (unheard: boolean) => { if (unheard) this.returnToComposer([text]); } : undefined;
         // An answer taken out of the queue to edit (queue_edit's `questions`): this message is it now.
-        const questions = from.person && own && !/^\/\S/.test(text) ? this.answerAgain(a.questions) : [];
+        const questions = from.person && own && !/^\/\S/.test(text) ? this.answerAgain(a.questions, text) : [];
         return this.send({
           text: a.text, images: a.images, mode: a.mode, source: own ? "composer" : "external", from: sender, ...(questions.length ? { questions, typed: true } : {}),
         }, { onRejected });
