@@ -38,7 +38,7 @@ const mocks = {
   "gpui-base": `const m = (k) => (...a) => globalThis.__mk(k, a[1] ?? a[0]); export const h_flex = () => globalThis.__mk("h_flex"); export const v_flex = () => globalThis.__mk("v_flex");
     export const ScrollHandle = { new: () => ({ scroll_to_item() {}, offset: () => ({ y: 0 }), content_size: () => ({ height: 0 }), viewport_size: () => ({ height: 0 }) }) };
     export const TextView = { markdown: (id, text) => globalThis.__mk("markdown", text).id(id) }; export const Button = { new: (id) => globalThis.__mk("button").id(id) }; export const Popover = { new: (id) => globalThis.__mk("popover").id(id) };
-    export const InputState = { new: () => { let v = ""; return { value: () => v, set_value: (x) => { v = x; }, on() {} }; } }; export const Input = { new: m("input") };`,
+    export const InputState = { new: () => { let v = ""; return { value: () => v, set_value: (x) => { v = x; }, focus: () => { globalThis.__typing++; }, on() {} }; } }; export const Input = { new: m("input") };`,
   herdr: `const no = () => {}; export const appHome = () => "/h"; export const home = () => "/h"; export const window = () => ({ visible: true }); export const settings = () => ({ zoom: globalThis.__zoom ?? 1 });
     export const checking = () => false; export const closeOverlay = no; export const exec = (cmd, args) => globalThis.__exec(cmd, args);
     export const focused = () => ({ terminal: "t1", tab: "a" }); export const agents = () => [{ address: "t1", tab: "a" }]; export const nextCommand = () => new Promise(no);
@@ -82,7 +82,7 @@ before(async () => {
 after(() => {
   Date.now = realNow;
   hooks.deregister();
-  for (const k of ["__mk", "__exec", "__read", "__shared", "__said", "__wrote", "__chatUi", "__record", "__zoom"]) delete globalThis[k];
+  for (const k of ["__mk", "__exec", "__read", "__shared", "__said", "__wrote", "__chatUi", "__record", "__zoom", "__typing"]) delete globalThis[k];
 });
 beforeEach(() => {
   clock = 1_800_000_000_000;
@@ -94,6 +94,7 @@ beforeEach(() => {
   globalThis.__wrote = [];
   globalThis.__chatUi = globalThis.__record = null;
   globalThis.__zoom = 1;
+  globalThis.__typing = 0; // how often the keyboard was given to a text box
   globalThis.__read = async () => null;
 });
 
@@ -425,6 +426,22 @@ test("a refused Approve shows on its own quest only", async () => {
   assert.match(lineOf(view.render(cx)), /^The plan was not approved The plan was updated Another plan is newer /, "and beside the newer plan, which is what it speaks of");
 });
 
+test("another quest is open when the refusal of an Approve comes: only the refused one says it", async () => {
+  const view = await open(waiting(), { text: "# Plan" });
+  await look(view);
+  let answer;
+  reply = (a) => (a[0] === "approve" ? new Promise((r) => { answer = r; }) : null);
+  await press(view, "approve-run");
+  const other = waiting();
+  other.selected.swarmId = "q2";
+  await poll(view, other);
+  answer({ code: 1, stdout: JSON.stringify({ ok: false, error: "No" }), stderr: "" });
+  await rest();
+  assert.doesNotMatch(lineOf(view.render(cx)), /not approved/);
+  await poll(view, waiting());
+  assert.match(lineOf(view.render(cx)), /^The plan was not approved No /);
+});
+
 test("Approve design sends the person's own yes to that question, once, after its second", async () => {
   const view = await open(design());
   await press(view, "approve-design");
@@ -642,6 +659,16 @@ test("words that the engine never answered for come back too", async () => {
   assert.equal(view.composerInput.value(), "Hello");
 });
 
+test("words to a team that runs in its own chat come back too when they could not be sent", async () => {
+  const view = await open(quest({ readOnly: true, canPost: true }), { view: "studio" });
+  write(view, "First");
+  reply = (a) => (a[0] === "post-native" ? { code: 1, stdout: JSON.stringify({ ok: false, error: "No" }), stderr: "" } : null);
+  view.sendBoardPost(cx);
+  await rest();
+  assert.equal(sent("post-native").length, 1, "it was tried");
+  assert.equal(view.composerInput.value(), "First");
+});
+
 test("words that could not be sent while you wrote on stay in reach, and what you write now is not touched", async () => {
   const other = quest();
   other.selected.swarmId = "q2";
@@ -669,8 +696,29 @@ test("words that could not be sent while you wrote on stay in reach, and what yo
     const button = byId(view.render(cx), "not-sent-back");
     button.on.click({}, cx);
     button.on.click({}, cx); // a double press
+    assert.ok(globalThis.__typing > 0, `${how}: the message box has the keyboard, so they can write on`);
     assert.equal(view.composerInput.value(), "First Second Third ", `${how}: their own press puts it in front, and nothing is lost`);
     assert.equal(byId(view.render(cx), "not-sent"), null);
+  }
+});
+
+test("a send fails while another quest is open: the words wait at the quest they were written for, and never stand in the other one's box", async () => {
+  const other = quest();
+  other.selected.swarmId = "q2";
+  for (const now of ["Sec", ""]) {
+    const view = await open(quest(), { view: "studio" });
+    let answer;
+    write(view, "First");
+    reply = (a) => (a[0] === "post-person" ? new Promise((r) => { answer = r; }) : null);
+    view.sendBoardPost(cx);
+    write(view, now);
+    await poll(view, other);
+    answer({ code: 1, stdout: JSON.stringify({ ok: false, error: "No" }), stderr: "" });
+    await rest();
+    assert.equal(view.composerInput.value(), now, "the box is as they left it");
+    assert.equal(byId(view.render(cx), "not-sent"), null);
+    await poll(view, quest());
+    assert.equal(textOf(byId(view.render(cx), "not-sent")), "Not sent First Put back", `with "${now}" in the box`);
   }
 });
 
@@ -779,6 +827,17 @@ test("Hide gives the chat all the space, Show brings the same height back, and o
     assert.equal(tall(view.render(cx)), 380);
     assert.ok(lineAbove(view.render(cx)));
   }
+});
+
+test("the height that you chose is still there after Hide and Show", async () => {
+  const view = await open(busy(), { view: "plan" });
+  stage(view.render(cx)).on.size({ width: 400, height: 380 }, cx);
+  view.feedScroll.viewport_size = () => ({ height: 300 });
+  byId(view.render(cx), "stage-line").on.key({ key: "down" }, cx);
+  assert.equal(tall(view.render(cx)), 400);
+  await press(view, "stage-fold");
+  await press(view, "stage-fold");
+  assert.equal(tall(view.render(cx)), 400);
 });
 
 test("a hidden plan can't be approved: the line says Show plan, and a press shows it", async () => {

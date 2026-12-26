@@ -1150,9 +1150,9 @@ export default class SwarmStudio extends View {
     if (!raw || st.empty || !st.canPost || this.busyAction) return; // something else runs: the words wait in the box
     const text = postText(raw, this.liveChip(st), st.allNodes.map((n) => n.name));
     this.composerInput.set_value("");
-    // Not sent: back in the box. When they wrote on, the box is theirs, and the words wait above it.
+    // Not sent: back in the box. When they wrote on, or another quest is open now, the words wait above the box of their own quest.
     const back = () => {
-      if (!this.composerInput.value().trim()) this.composerInput.set_value(raw);
+      if (this.viewState().swarmId === st.swarmId && !this.composerInput.value().trim()) this.composerInput.set_value(raw);
       else this.notSent.set(st.swarmId, [this.notSent.get(st.swarmId), raw].filter(Boolean).join(" "));
     };
     if (st.readOnly) this.runSwarmArgs(["post-native", st.swarmId, text], "Post", cx, null, back);
@@ -2339,6 +2339,7 @@ export default class SwarmStudio extends View {
       const words = this.notSent.get(st.swarmId); // none on the second press of a double press
       this.notSent.delete(st.swarmId);
       if (words) this.composerInput.set_value([words, this.composerInput.value()].filter(Boolean).join(" "));
+      this.composerInput.focus(); // the press took the keyboard from it
       cx.notify();
     };
     // Same anatomy as the chat's composer: rounded 20 card, input on top, one 34px footer row,

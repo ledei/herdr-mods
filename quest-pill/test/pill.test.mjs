@@ -324,6 +324,18 @@ test("the bar approves no plan: it says that one is ready, and Read plan opens i
   } finally { hooks.deregister(); }
 });
 
+test("Read plan opens this chat's quest, not another one that is known", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    globalThis.__reply = { code: 0, stdout: "{}", stderr: "" };
+    const el = show(view, cx, STAGE("council", PLAN_WAITS));
+    globalThis.__shared["swarm.quest"] = { "t9|/elsewhere": { ...quest([]), swarmId: "q9" }, ...globalThis.__shared["swarm.quest"] };
+    byId(el, "qp-act").handlers.click({}, cx);
+    await flush();
+    assert.equal(globalThis.__shared["swarm.focus"].swarmId, "q1");
+  } finally { hooks.deregister(); }
+});
+
 test("the bar says which stage the quest is in, from the first agent to the report", async () => {
   const { view, cx, hooks } = await setup();
   try {
