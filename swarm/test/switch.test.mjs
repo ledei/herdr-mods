@@ -1053,3 +1053,62 @@ test('chat: an answer in the chat is never the yes that a tool asks for', async 
   await assert.rejects(s.call('swarm_decide', { kind: 'answered', answers: seq, in_chat: 'yes', what: 'add it' }), /own answer[^]*Quest panel/);
   assert.equal(decisions.decisionsOf(s.posts()).open.length, 1);
 });
+
+// ---- What the Quest panel gets ----
+
+const planNow = async (s) => (await s.srv.runStudioSnapshot({ swarm_id: s.id })).selected.planNow;
+
+test('panel: before the approval it says who has read which version, and what each agent of the plan runs', async () => {
+  const s = await proposed(TESTED('tests: @check 1, 3; @check-b 2'));
+  const first = await planNow(s);
+  assert.deepEqual(first.version, { n: 1, asks: 1, asked: [], read: [] }, 'the first plan asks nobody');
+  assert.deepEqual(first.steps, [
+    { id: '1', after: [], builders: ['build'], testers: ['check'] },
+    { id: '2', after: ['1'], builders: ['build'], testers: ['check-b'] },
+    { id: '3', after: [], builders: ['build'], testers: ['check'] },
+  ]);
+  assert.deepEqual(first.lines.check, { role: 'verifier', provider: 'claude', model: 'opus', effort: 'high', by: 'plan' });
+  assert.deepEqual([first.waiting, first.designReady], [[], null]);
+  const mine = path.join(s.tmp, 'mine.md');
+  fs.writeFileSync(mine, s.file().replace('# Plan\n', '# Plan\nMore words\n'));
+  await s.call('swarm_plan', { title: 'Q', change: 'more words', change_file: mine, on: 1 });
+  assert.deepEqual((await planNow(s)).version, { n: 2, asks: 2, asked: ['read'], read: [] });
+  await s.call('swarm_post', { from: 'read', to: ['coordinator'], text: 'v2 fine, I read step 1' }, 'read');
+  await s.switch('check', 'codex', 'default', 'default');
+  const now = await planNow(s);
+  assert.deepEqual(now.version, { n: 3, asks: 2, asked: ['read'], read: ['read'] }, 'a switch asks nobody again');
+  assert.equal(now.lines.check.provider, 'codex');
+});
+
+test('panel: while it runs it says who chose what, and which switch waits for what', async () => {
+  const s = await quest();
+  await s.add('build');
+  s.busy('build');
+  const r = await s.switch('build', 'codex', 'default', 'default', 'other eyes');
+  const picked = await s.say({ agent: 'read', maker: 'anyone' });
+  await s.call('swarm_switch', { name: 'read', provider: 'claude', model: 'haiku', effort: 'medium', person_post: picked });
+  const { lines, waiting, version, steps } = await planNow(s);
+  assert.equal(version, null, 'nobody answers a plan that is approved');
+  assert.deepEqual(lines.build, { role: 'builder', provider: 'codex', model: 'default', effort: 'default', by: 'person', post: r.person_post, why: 'other eyes' });
+  assert.deepEqual([lines.read.by, lines.check.by], ['coordinator', 'plan']);
+  assert.equal(waiting.length, 1);
+  const { at, ...rest } = waiting[0];
+  assert.ok(at > 0);
+  assert.deepEqual(rest, { name: 'build', line: 'build', to: { provider: 'codex', model: 'default', effort: 'default' }, post: r.person_post, why: 'other eyes', reason: 'turn' });
+  await s.make('t77').pause(s.id, { terminal: 't77' });
+  assert.equal((await planNow(s)).waiting[0].reason, 'paused');
+  assert.deepEqual(steps[0].testers, [], 'a plan that does not say who tests what');
+});
+
+test('panel: in a plan without the line about testers, whoever took a check is its tester; and a plan that is gone stops nothing', async () => {
+  const s = chats(await running());
+  const a = standIns(s);
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  await a.build('build', { 'src/p1/a.js': 'a\n' });
+  await a.merge(s.members().build.branch);
+  await s.add('check', { step: '1', lane: 'checker' }, 'housec');
+  assert.deepEqual((await planNow(s)).steps[0].testers, ['check']);
+  const t = await proposed();
+  fs.rmSync(t.planFile);
+  assert.match((await planNow(t)).error, /plan file/);
+});

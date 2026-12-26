@@ -5923,6 +5923,38 @@ export function createServer({
     }
   }
 
+  /**
+   * For the panel, what no other part of the snapshot says: { version, steps, lines, waiting, designReady }. What it is exactly
+   * stands in the README. A plan or a list that cannot be read now gives { error }, and the rest of the panel goes on.
+   */
+  function planNowOf(id, saved, members) {
+    try {
+      const { plan } = draftOf(id, saved);
+      const run = readRun(appHome, id);
+      const lists = readLists(appHome, id, saved);
+      const steps = planFileSteps(saved);
+      const tests = testsOf(saved);
+      const agents = withSwitches(plan).agents ?? {};
+      const team = teamNow(id, saved);
+      const alive = (n) => members[n]?.status !== 'killed';
+      const asked = team?.asks ? Object.keys(members).filter((n) => alive(n) && (!team.asks.first || members[n].briefSeq > team.asks.seq)) : [];
+      const silent = [...(team?.owing ?? []), ...(team?.excused ?? []).map((e) => e.name)];
+      const inLane = (s) => { const { checker, prover } = lists?.tasks.find((t) => String(t.id) === s.id)?.lanes ?? {}; return [checker?.agent, prover?.agent].filter(Boolean); };
+      return {
+        version: team?.newest ? { n: team.newest.n, asks: team.asks.n, asked, read: asked.filter((n) => !silent.includes(n)) } : null,
+        steps: steps.map((s) => ({
+          id: s.id,
+          after: [...new Set(s.after.map((a) => stepFor(steps, { step: a })?.id).filter(Boolean))],
+          builders: plan.building?.find((b) => b.id === s.id)?.owners ?? [],
+          testers: tests ? Object.keys(tests).filter((n) => tests[n].includes(s.id)) : inLane(s),
+        })),
+        lines: Object.fromEntries(Object.entries(agents).map(([n, { role, provider, model, effort, post, why, anyone }]) => [n, { role, provider, model, effort, by: !post ? 'plan' : anyone ? 'coordinator' : 'person', ...(post ? { post } : {}), ...(post && why ? { why } : {}) }])),
+        waiting: switchesOf(run).waiting.map(({ name, line, to, post, why, at, told }) => ({ name, line, to, post, ...(why ? { why } : {}), at, reason: told ? 'quota' : sq.pausedBy(run.pause) ? 'paused' : 'turn' })),
+        designReady: null,
+      };
+    } catch (e) { return { error: e.message }; }
+  }
+
   async function studioSnapshot(args, mark) {
     const provs = await detectAvailableProviders();
     const availableProviders = ['claude', 'agy', 'codex'].filter((p) => provs[p]?.available);
@@ -6031,6 +6063,7 @@ export function createServer({
           const hallView = await hallNow(chosenId, selected.members);
           if (hallView) selected.hallView = hallView;
           mark('hall');
+          selected.planNow = planNowOf(chosenId, plan, membersData.members);
           const planSteps = planStepsOf(plan, membersData.members, board);
           if (planSteps) {
             selected.planSteps = planSteps;
