@@ -554,6 +554,102 @@ for (const [what, leave] of Object.entries({
   });
 }
 
+test("Stop with messages in the agent's own queue: the person's words come back, also an edited answer's; an answer stays in the pin", async () => {
+  const { r, id } = await lateQuestion();
+  r.run();
+  await r.op("send", { text: "by hand", mode: "steer" });
+  await r.tea(id, { late: true });
+  assert.deepEqual([r.queue.length, (await r.op("abort")).restored, r.q(id).delivery], [2, ["by hand"], "undelivered"]);
+
+  const e = await lateQuestion();
+  e.r.run();
+  await e.r.tea(e.id, { late: true });
+  const back = await e.r.op("queue_edit", { message: e.r.queue[0]!.id });
+  await e.r.op("send", { text: `${back.text}, with milk`, questions: back.questions, mode: "steer" });
+  assert.equal(e.r.q(e.id).delivery, "sending");
+  assert.deepEqual([(await e.r.op("abort")).restored, e.r.q(e.id).delivery], [[`${back.text}, with milk`], "undelivered"]);
+});
+
+test("a run ends: an answer the agent still holds, or that starts the next run, is on its way; one it neither took nor holds is not", async () => {
+  const { r, id } = await lateQuestion();
+  r.run();
+  await r.tea(id, { late: true });
+  r.settle();
+  assert.equal(r.q(id).delivery, "sending", "in the agent's queue");
+  r.run();
+  r.echo();
+  assert.equal(r.q(id).delivery, "delivered");
+
+  const next = await lateQuestion();
+  await next.r.tea(next.id, { late: true });
+  next.r.settle(); // late, of the run before
+  assert.equal(next.r.q(next.id).delivery, "sending");
+  next.r.run();
+  next.r.settle();
+  assert.equal(next.r.q(next.id).delivery, "undelivered", "its own run ended without it");
+});
+
+test("a held answer sent after the run, then stopped: its echo still speaks for it", async () => {
+  const { r, id } = await lateQuestion({ steer: false });
+  r.run();
+  await r.tea(id, { late: true });
+  r.settle();
+  await tick();
+  await r.op("abort");
+  assert.equal(r.q(id).delivery, "undelivered");
+  r.echo();
+  assert.equal(r.q(id).delivery, "delivered");
+});
+
+test("an edited answer sent from another conversation, or by anyone but the person, is a message and answers nothing", async () => {
+  const { r, id } = await lateQuestion({ session: "/s/one.jsonl", steer: false });
+  r.run();
+  await r.tea(id, { late: true });
+  const back = await r.op("queue_edit", { message: r.chat.state.queue.followUpIds![0]! });
+  r.settle();
+  const say = (more: object, from = PERSON) => r.op("send", { text: "Tea it is", questions: back.questions, ...more }, from);
+  await say({}, AGENT);
+  await say({ source: "external" });
+  await say({ from: "someone" });
+  assert.equal(r.q(id).delivery, "undelivered");
+  await r.op("switch_session", { path: "/s/other.jsonl" });
+  await say({});
+  assert.equal(r.q(id).delivery, "undelivered");
+});
+
+test("a conversation another program holds is another one, though the agent never opened it", async () => {
+  const { r, id } = await lateQuestion({ session: "/s/one.jsonl" });
+  (r.chat as any).adapter.sessionHolder = (file: string) => (file === "/s/other.jsonl" ? { pid: process.pid } : null);
+  await r.op("switch_session", { path: "/s/other.jsonl" });
+  assert.equal(r.chat.state.phase, "conflict");
+  assert.equal(r.q(id).earlier, true);
+  assert.equal((await r.tea(id, { late: true })).results[0].result, "earlier");
+});
+
+test("a question knows the message before it, not a tool or a notice", async () => {
+  const r = await rig();
+  assert.equal(r.q(r.ask("0")).item, undefined);
+  r.run();
+  r.host.emit({ type: "user_message", text: "Serve them", images: 0 });
+  r.host.emit({ type: "tool_started", callId: "t", name: "bash", args: { command: "ls" } });
+  const said = r.chat.timeline.items.find((i) => i.kind === "user")!.id;
+  assert.notEqual(r.chat.timeline.items.at(-1)!.id, said);
+  assert.equal(r.q(r.ask("1")).item, said);
+});
+
+test("Don't answer: the one that was meant, once, and not one that has its answer", async () => {
+  const r = await rig();
+  r.run();
+  const a = r.ask("1"), b = r.ask("2");
+  await r.op("pin_decline", { question: b });
+  assert.deepEqual([r.answers, r.q(a).state, r.q(b).state], [[["2", { cancelled: true }]], "waiting", "declined"]);
+  await assert.rejects(r.op("pin_decline", { question: b }), /closed/);
+  await r.tea(a);
+  await assert.rejects(r.op("pin_decline", { question: a }), /closed/);
+  await assert.rejects(r.op("pin_decline", { question: "q-none" }), /closed/);
+  assert.equal(r.q(a).state, "answered");
+});
+
 test("the conversation changes while the answer waits to go: it isn't sent into the new one", async () => {
   const { r, id } = await lateQuestion({ steer: false });
   r.run();
