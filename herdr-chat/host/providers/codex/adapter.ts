@@ -249,6 +249,8 @@ export class CodexAdapter implements ProviderAdapter {
   /** MCP startup of this app-server: each server's state, the failures not yet shown. */
   private mcp = { states: new Map<string, string>(), failed: [] as McpFailure[], timer: null as NodeJS.Timeout | null };
   private stderrNoticeTurn: string | null = null;
+  /** The pin's start note, for each thread this app-server opens. */
+  private note: StartOptions["note"];
 
   constructor(opts: AdapterOptions) {
     this.opts = opts;
@@ -332,10 +334,29 @@ export class CodexAdapter implements ProviderAdapter {
         this.emitModel();
       })
       .catch((e) => host.log(`model/list failed: ${errText(e)}`));
+    this.note = opts?.note;
     const resumed = await this.openThread(session, opts?.checkpoint ?? null);
     this.emitModel(); // the model list's reply emits it again
     this.startWatchdog();
     return { streaming: false, hasHistory: resumed };
+  }
+
+  /**
+   * What a thread gets besides the person's own `developer_instructions`: a provider switch's checkpoint and the pin's
+   * start note. Codex takes ours instead of theirs, so theirs go along. If they can't be read, the note stays out.
+   */
+  private async instructions(checkpoint: string | null = null): Promise<Rec> {
+    const note = this.note?.();
+    if (!checkpoint && !note) return {};
+    let own: string | null | undefined;
+    try {
+      const r = await this.require().request("config/read", { includeLayers: false, cwd: this.opts.cwd }, 10_000);
+      own = str(r?.config?.developer_instructions) ?? null;
+    } catch (e) {
+      this.host?.log(`config/read failed: ${errText(e)}`);
+    }
+    const all = [own, checkpoint, own === undefined ? null : note].filter(Boolean).join("\n\n");
+    return all ? { developerInstructions: all } : {};
   }
 
   /** Opens `session` (resume) or a new thread. Returns whether a thread was resumed. */
@@ -343,8 +364,9 @@ export class CodexAdapter implements ProviderAdapter {
     const proc = this.require();
     const id = session ? threadIdOf(session) : null;
     if (session && !id) this.emit({ type: "notice", level: "warning", source: "host", text: `"${session}" is not a Codex session; starting a new one.` });
+    const instructions = await this.instructions(checkpoint);
     if (id) {
-      const params: Rec = { threadId: id, excludeTurns: true, cwd: this.opts.cwd, config: THREAD_CONFIG };
+      const params: Rec = { threadId: id, excludeTurns: true, cwd: this.opts.cwd, config: THREAD_CONFIG, ...instructions };
       if (session && session.endsWith(".jsonl") && existsSync(session)) params.path = session;
       try {
         const r = await this.resumeThread(params);
@@ -359,7 +381,7 @@ export class CodexAdapter implements ProviderAdapter {
         this.emit({ type: "notice", level: "warning", source: "host", text: `Could not resume the Codex session (${msg}); started a new one.` });
       }
     }
-    const r = await proc.request("thread/start", { cwd: this.opts.cwd, config: THREAD_CONFIG, ...(checkpoint ? { developerInstructions: checkpoint } : {}) }, 60_000);
+    const r = await proc.request("thread/start", { cwd: this.opts.cwd, config: THREAD_CONFIG, ...instructions }, 60_000);
     this.applyThread(r, false);
     return false;
   }
@@ -811,7 +833,10 @@ export class CodexAdapter implements ProviderAdapter {
           options: (Array.isArray(q.options) ? q.options : []).map((o: Rec) => ({ label: String(o?.label ?? ""), ...(str(o?.description) ? { description: o.description } : {}) })),
           multiSelect: false, allowOther: q.isOther === true || !Array.isArray(q.options) || !q.options.length,
         }));
-        ask = { id: askId, kind: "questions", title: questions.length === 1 ? questions[0]!.header || "Codex has a question" : "Codex has some questions", questions };
+        ask = {
+          id: askId, kind: "questions", title: questions.length === 1 ? questions[0]!.header || "Codex has a question" : "Codex has some questions", questions,
+          ...(qs.some((q) => q.isSecret === true) ? { private: true } : {}),
+        };
         break;
       }
       case "mcpServer/elicitation/request":
@@ -874,17 +899,18 @@ export class CodexAdapter implements ProviderAdapter {
         const options = s?.type === "boolean" ? [{ label: "Yes" }, { label: "No" }] : enumVals.map((v) => ({ label: v }));
         questions.push({ id: key, header: str(s?.title) ?? key, question: str(s?.description) ?? str(s?.title) ?? key, options, multiSelect: s?.type === "array", allowOther: !options.length });
       }
-      return { id: askId, kind: "questions", title: `${server}: ${p.message ?? "needs input"}`, questions };
+      // A server's form may ask for a token or a password, and doesn't say so.
+      return { id: askId, kind: "questions", title: `${server}: ${p.message ?? "needs input"}`, questions, private: true };
     }
     this.proc?.respond(open.rpcId, { action: "decline", content: null, _meta: null });
     this.emit({ type: "notice", level: "warning", source: "notify", text: `${server} asked for something the chat can't show (${p.mode ?? "unknown"}); declined. Use /tui to answer it in Codex.` });
     return null;
   }
 
-  answer(askId: string, a: AskAnswer): void {
+  answer(askId: string, a: AskAnswer): boolean | void {
     const open = this.asks.get(askId);
     const proc = this.proc;
-    if (!open || !proc) return;
+    if (!open || !proc) return false;
     this.asks.delete(askId);
     const cancelled = "cancelled" in a;
     switch (open.method) {
@@ -1464,7 +1490,7 @@ export class CodexAdapter implements ProviderAdapter {
   async newSession(): Promise<void> {
     const proc = this.require();
     this.resetRun();
-    const r = await proc.request("thread/start", { cwd: this.opts.cwd, config: THREAD_CONFIG }, 60_000);
+    const r = await proc.request("thread/start", { cwd: this.opts.cwd, config: THREAD_CONFIG, ...(await this.instructions()) }, 60_000);
     this.applyThread(r, false);
   }
 
@@ -1472,7 +1498,7 @@ export class CodexAdapter implements ProviderAdapter {
     const id = threadIdOf(path);
     if (!id) throw new Error(`"${path}" is not a Codex session`);
     this.resetRun();
-    const params: Rec = { threadId: id, excludeTurns: true, cwd: this.opts.cwd, config: THREAD_CONFIG };
+    const params: Rec = { threadId: id, excludeTurns: true, cwd: this.opts.cwd, config: THREAD_CONFIG, ...(await this.instructions()) };
     if (path.endsWith(".jsonl") && existsSync(path)) params.path = path;
     try {
       this.applyThread(await this.resumeThread(params), true);
@@ -1519,7 +1545,7 @@ export class CodexAdapter implements ProviderAdapter {
     if (i === 0) await this.newSession();
     else {
       const r = await this.require().request("thread/fork", {
-        threadId: this.requireThread(), lastTurnId: turns[i - 1]!.id, excludeTurns: true, cwd: this.opts.cwd, config: THREAD_CONFIG, ...(model ? { model } : {}),
+        threadId: this.requireThread(), lastTurnId: turns[i - 1]!.id, excludeTurns: true, cwd: this.opts.cwd, config: THREAD_CONFIG, ...(model ? { model } : {}), ...(await this.instructions()),
       }, 60_000);
       this.applyThread(r, true);
     }

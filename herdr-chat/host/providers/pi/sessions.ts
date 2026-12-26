@@ -4,6 +4,7 @@ import { eachLine, realDir, subdirs } from "../../jsonl.ts";
 import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { typedText } from "../../skill.ts";
+import { stripStartNote } from "../../pins.ts";
 import { userText, fileArgsAsTyped } from "./skill.ts";
 import type { SessionInfo, SessionScope } from "../types.ts";
 
@@ -81,7 +82,7 @@ export function describeSession(path: string): SessionInfo | null {
       count++;
       if (e.message.role === "user" && !first) {
         const text = textOf(e.message.content);
-        const u = userText(text);
+        const u = userText(stripStartNote(text));
         first = fileArgsAsTyped(typedText(u.text, u.skills)).slice(0, 200);
       }
     }

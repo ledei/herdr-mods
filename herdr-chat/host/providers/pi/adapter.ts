@@ -19,10 +19,11 @@ import type {
 import { PI_TOOLS } from "./tools.ts";
 import { expandSkills, piSkillBlock, PiSkillFiles, userText } from "./skill.ts";
 import { typedText } from "../../skill.ts";
+import { stripStartNote } from "../../pins.ts";
 
 /** A message as the person typed it: Pi's expanded skill blocks back to `/skill:a /skill:b rest`. */
 const typed = (text: string) => {
-  const u = userText(text);
+  const u = userText(stripStartNote(text));
   return typedText(u.text, u.skills);
 };
 
@@ -34,6 +35,9 @@ function stripLeadingCheckpoint(text: string): string {
   if (closeIdx < 0) return text;
   return text.slice(closeIdx + closeTag.length).replace(/^\s+/, "");
 }
+
+/** A message without what the chat added to a session's first one. */
+const asWritten = (text: string) => stripStartNote(stripLeadingCheckpoint(text));
 
 type Rec = Record<string, any>;
 
@@ -116,7 +120,7 @@ export function historyEvents(messages: Rec[]): NormalizedEvent[] {
     const ts = num(m.timestamp) ?? Date.now();
     switch (m.role) {
       case "user":
-        out.push({ type: "user_message", ...userText(stripLeadingCheckpoint(contentText(m.content))), images: countImages(m.content), imageBlocks: imageBlocks(m.content), source: "composer", ts });
+        out.push({ type: "user_message", ...userText(asWritten(contentText(m.content))), images: countImages(m.content), imageBlocks: imageBlocks(m.content), source: "composer", ts });
         break;
       case "assistant":
         out.push({ ...assistantEnd(m), ts });
@@ -187,6 +191,9 @@ export class PiAdapter implements ProviderAdapter {
   private sendOrder: Promise<unknown> = Promise.resolve();
   /** Hidden cross-provider checkpoint prepended once on the first user prompt. */
   private pendingCheckpoint: string | null = null;
+  /** The pin's start note, and whether this session's first message still has to carry it. */
+  private note: StartOptions["note"];
+  private noteDue = false;
 
   constructor(opts: AdapterOptions) {
     this.opts = opts;
@@ -212,6 +219,7 @@ export class PiAdapter implements ProviderAdapter {
     this.unechoed = [];
     this.queueOurs = false;
     this.pendingCheckpoint = opts?.checkpoint ?? null;
+    this.note = opts?.note;
     const args = ["--mode", "rpc", ...this.opts.args, ...(session ? ["--session", session] : [])];
     host.log(`spawn ${this.opts.command} ${args.join(" ")}`);
     const env = { ...withChatEnv(), HERDR_CHAT_HOST: "1" };
@@ -231,6 +239,7 @@ export class PiAdapter implements ProviderAdapter {
     this.probeVersion(host);
     const st = (await pi.request("get_state", {}, 0)) as Rec;
     this.applyState(st);
+    this.noteDue = !((st.messageCount ?? 0) > 0);
     return { streaming: st.isStreaming === true, hasHistory: (st.messageCount ?? 0) > 0 };
   }
 
@@ -313,7 +322,7 @@ export class PiAdapter implements ProviderAdapter {
         if (m.role === "user") {
           // Not one the chat sent: in RPC mode only an extension's sendUserMessage sends one.
           const clientId = this.takeEchoed();
-          this.emit({ type: "user_message", ...userText(stripLeadingCheckpoint(echoText(m.content))), images: countImages(m.content), imageBlocks: imageBlocks(m.content), ...(clientId ? { clientId } : { from: EXTENSION_SENDER }) });
+          this.emit({ type: "user_message", ...userText(asWritten(echoText(m.content))), images: countImages(m.content), imageBlocks: imageBlocks(m.content), ...(clientId ? { clientId } : { from: EXTENSION_SENDER }) });
         } else if (m.role === "custom" && m.display !== false) {
           this.emit({ type: "custom", customType: String(m.customType ?? "custom"), text: contentText(m.content) });
           this.emit({ type: "run_cause", text: `Started by ${m.customType ?? "an extension"}.` });
@@ -541,20 +550,27 @@ export class PiAdapter implements ProviderAdapter {
     };
     const checkpoint = this.pendingCheckpoint;
     this.pendingCheckpoint = null;
+    // Not with a command (it would read the note as its argument) or a steer: the next message carries it.
+    const note = this.noteDue && !behavior && !/^\/\S/.test(p.text) ? this.note?.() : null;
+    if (note) this.noteDue = false;
+    const undelivered = () => {
+      if (checkpoint && !this.pendingCheckpoint) this.pendingCheckpoint = checkpoint;
+      if (note) this.noteDue = true;
+    };
     const d = (await this.sendOrder
       .then(async () => {
         const sent = await this.asSent(p);
-        const message = checkpoint ? (sent ? `${checkpoint}\n\n${sent}` : checkpoint) : sent;
+        const message = [checkpoint, sent, note].filter(Boolean).join("\n\n");
         return pi.request("prompt", { message, ...(images.length ? { images } : {}), ...(behavior ? { streamingBehavior: behavior } : {}) }, 0);
       })
       .catch((e) => {
-        if (checkpoint && !this.pendingCheckpoint) this.pendingCheckpoint = checkpoint;
+        undelivered();
         forget();
         throw e;
       })) as Rec;
     const disposition = String(d?.disposition ?? "started");
     if (disposition === "handled") {
-      if (checkpoint && !this.pendingCheckpoint) this.pendingCheckpoint = checkpoint;
+      undelivered();
       forget(); // an extension command: no message
     }
     if (disposition === "started") this.probe(5000);
@@ -745,6 +761,7 @@ export class PiAdapter implements ProviderAdapter {
     this.pendingCheckpoint = null;
     const d = (await this.require().request("new_session", {}, 30_000)) as Rec;
     if (d?.cancelled) throw new Error("An extension cancelled the new session");
+    this.noteDue = true;
     await this.afterSessionChange();
   }
 
@@ -752,6 +769,7 @@ export class PiAdapter implements ProviderAdapter {
     this.pendingCheckpoint = null;
     const d = (await this.require().request("switch_session", { sessionPath: path }, 30_000)) as Rec;
     if (d?.cancelled) throw new Error("An extension cancelled the switch");
+    this.noteDue = false;
     await this.afterSessionChange();
   }
 
@@ -771,6 +789,7 @@ export class PiAdapter implements ProviderAdapter {
     this.pendingCheckpoint = null;
     const d = (await this.require().request("fork", { entryId: point }, 30_000)) as Rec;
     if (d?.cancelled) throw new Error("An extension cancelled the fork");
+    this.noteDue = true;
     await this.afterSessionChange();
     return { text: typed(String(d?.text ?? "")) };
   }
