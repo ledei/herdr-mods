@@ -56,7 +56,17 @@ export function agentFailures(text, { models = {} } = {}) {
   return failures.length ? [...failures.slice(0, -1), `${failures.at(-1)}. In "## Agents", ${HOW}`] : [];
 }
 
-const shown = (a) => `${a.provider} ${a.model} ${a.effort}`;
+export const shown = (a) => `${a.provider} ${a.model} ${a.effort}`;
+
+/**
+ * What the person switched after the approval, from run.json: `lines` { name: { provider, model, effort, post } } beside the
+ * lines of the approved plan, which stay as they were saved, `used` the "<post>/<name>" that were carried out already.
+ */
+export const switchesOf = (run) => ({ lines: {}, used: [], ...run?.switches });
+/** The lines that count now: the approved ones, each with what the person switched it to. `post` says where they did. */
+export const linesNow = (agents, { lines }) => Object.fromEntries(Object.entries(agents).map(([name, line]) => [name, Object.hasOwn(lines, name) ? { ...line, ...lines[name] } : line]));
+/** Who says what a line says, for a refusal. */
+const saysSo = (line) => (line.post ? `the person's #${line.post}` : 'the approved plan');
 
 /** The name whose line in the approved plan is about this agent: its own, or that of "<name>-<more>", a second one for the same work. */
 export const plannedName = (plan, name) => Object.keys(plan.agents).filter((n) => name === n || name.startsWith(`${n}-`)).sort((a, b) => b.length - a.length)[0];
@@ -69,7 +79,7 @@ export function leavesPlan(plan, member, to) {
   const planned = plannedName(plan, member.name);
   const line = planned ? plan.agents[planned] : { provider: member.provider, model: member.model ?? 'default', effort: member.effort ?? 'default' };
   if (to && to.provider === line.provider && (to.model ?? 'default') === line.model) return null;
-  return `${planned ? 'the approved plan has' : 'it was started with'} ${shown(line)}`;
+  return `${planned ? `${saysSo(line)} has` : 'it was started with'} ${shown(line)}`;
 }
 
 /**
@@ -88,9 +98,9 @@ export function startAs(plan, name, args, usedUp = () => null) {
     const wanted = { ...line, ...Object.fromEntries(Object.entries(asked).filter(([, v]) => v !== undefined)) };
     if (shown(wanted) === shown(line)) return { ...line, planned };
     const failed = plan.agentFailures?.[planned] ?? usedUp(line.provider, line.model)?.text;
-    if (!failed) throw new Error(`The approved plan starts @${planned} with ${shown(line)}. Leave provider, model and effort out, or give exactly those.`);
+    if (!failed) throw new Error(`${line.post ? `The person's #${line.post}` : 'The approved plan'} starts @${planned} with ${shown(line)}. Leave provider, model and effort out, or give exactly those.`);
     if (!reason) throw new Error(`@${planned} could not start with ${shown(line)} (${failed}). To use ${shown(wanted)} instead, say why in reason: it is recorded as your decision.`);
-    return { ...wanted, planned, decision: { what: `Started @${name} with ${shown(wanted)}, not ${shown(line)} as planned`, why: reason, evidence: failed } };
+    return { ...wanted, planned, decision: { what: `Started @${name} with ${shown(wanted)}, not ${shown(line)} as ${line.post ? `the person chose in #${line.post}` : 'planned'}`, why: reason, evidence: failed } };
   }
   const missing = Object.keys(asked).filter((k) => !asked[k]).concat(reason ? [] : ['reason']);
   if (missing.length) throw new Error(`The approved plan does not name @${name}. To add it anyway also give ${missing.join(', ')}: it is recorded as your decision. The plan names ${Object.keys(plan.agents).map((n) => `@${n}`).join(', ')}; "<name>-2" uses the line of <name>.`);

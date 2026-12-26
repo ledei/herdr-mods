@@ -60,7 +60,7 @@ import {
   writePlan,
   writeAtomic,
 } from '../lib/store.mjs';
-import { EFFORTS, buildingSteps, isChecker, leavesPlan, parseAgents, plannedName, startAs } from '../lib/agents.mjs';
+import { EFFORTS, buildingSteps, isChecker, leavesPlan, linesNow, parseAgents, plannedName, startAs, switchesOf } from '../lib/agents.mjs';
 import { projectIn, recordOf, saveRecord } from '../lib/closing.mjs';
 import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecision } from '../lib/decisions.mjs';
 import { clock, quotaOf, readUsage, shownFor, usedUp } from '../lib/quota.mjs';
@@ -255,6 +255,9 @@ export function createServer({
     }
     return providers;
   }
+
+  /** The plan with the lines that count now: the approved ones, and beside them what the person switched since. For whoever asks what an agent runs; plan.json keeps what was approved. */
+  const withSwitches = (plan) => (plan?.agents ? { ...plan, agents: linesNow(plan.agents, switchesOf(readRun(appHome, plan.id))) } : plan);
 
   // Why the quota stops a provider and model now, on a quest that follows the quota rule: { until, text } or null.
   const quotaStop = (plan) => {
@@ -1316,7 +1319,7 @@ export function createServer({
     const seat = place.seat = seatFor(plan, name, args);
     if (seat) args = { ...args, workspace: args.workspace || (seat.leads ? 'inherit' : seat.lane === 'builder' ? 'worktree' : 'reviewer'), ...(seat.task ? { step: seat.task } : {}) };
     // Once the plan is approved it says what each agent starts with.
-    const start = !beforeApproval(plan) && plan.agents ? startAs(plan, name, args, quotaStop(plan)) : null;
+    const start = !beforeApproval(plan) && plan.agents ? startAs(withSwitches(plan), name, args, quotaStop(plan)) : null;
     if (start) args = { ...args, provider: start.provider, model: start.model, effort: start.effort };
     const model = oneModel(args.model && args.model !== 'default' ? args.model : null);
     const effort = args.effort && !['default', 'none'].includes(args.effort) ? args.effort : null;
@@ -1377,7 +1380,7 @@ export function createServer({
       throw new Error(`The plan is not approved yet (stage ${stageOf(plan)}), so a "${role}" cannot start: before approval only role researcher, reviewer or verifier (workspace "reviewer") may run${plan.recipe ? ', and a challenger' : ''}.`);
     }
     if (challenges && workspace !== 'reviewer') throw notStarted(name, 'it looks for what is wrong, so it only reads', 'Use workspace: "reviewer".');
-    const clash = rivalClash(plan, membersData.members, { name, role, provider, model }, { approved: !beforeApproval(plan) });
+    const clash = rivalClash(withSwitches(plan), membersData.members, { name, role, provider, model }, { approved: !beforeApproval(plan) });
     if (clash) throw new Error(`@${name} was not started: ${clash}.`);
     const existingMember = membersData.members?.[name];
     place.before = whoIs(existingMember);
@@ -3672,7 +3675,7 @@ export function createServer({
         const m = membersData.members[wName];
         const provider = requestedProvider === 'auto' || !(requestedProvider || args.model) ? null : requestedProvider || m.provider;
         if (provider === m.provider && !args.model) continue; // skipped below: it is there already
-        const left = leavesPlan(plan, { name: wName, ...m }, provider && { provider, model: args.model });
+        const left = leavesPlan(withSwitches(plan), { name: wName, ...m }, provider && { provider, model: args.model });
         if (left) throw new Error(`Nobody was switched: for @${wName}, ${left}. To use another model, say why in reason: it is recorded as your decision.`);
       }
     }
@@ -3720,7 +3723,7 @@ export function createServer({
       }
 
       let model = args.model ? String(args.model) : null;
-      const clashOf = (to) => rivalClash(plan, membersData.members, { ...m, name: wName, ...to }, { approved: !beforeApproval(plan), apart: !args.model });
+      const clashOf = (to) => rivalClash(withSwitches(plan), membersData.members, { ...m, name: wName, ...to }, { approved: !beforeApproval(plan), apart: !args.model });
       const clash = clashOf({ provider: targetProvider, model });
       if (clash) {
         // Nobody named a model, so one that breaks no rule is as good; else whoever asked hears which there are.
@@ -3808,7 +3811,7 @@ export function createServer({
         channel: 'system',
         kind: 'switched',
       });
-      const left = plan.agents && (leavesPlan(plan, { name: wName, ...m, provider: prevProvider, model: prevModel }, { provider: targetProvider, model: m.model }) ?? (effortLost && `the plan has ${m.effort}`));
+      const left = plan.agents && (leavesPlan(withSwitches(plan), { name: wName, ...m, provider: prevProvider, model: prevModel }, { provider: targetProvider, model: m.model }) ?? (effortLost && `the plan has ${m.effort}`));
       if (left) postDecision(swarmId, { kind: 'made', what: `${what}${effortLost}`, why: reason ?? 'the provider did not take the effort', evidence: `#${post.seq}; ${left}`, undo: 'swarm_switch back', switched: post.seq });
 
       switched.push({
@@ -4117,7 +4120,7 @@ export function createServer({
 
   /** What `schedule`, `claim` and the rest of side-quests.mjs ask for. Call it under the lock when something is decided with it. */
   function nowOf(id, { terminals, free, except = null, extra }) {
-    const plan = readPlan(appHome, id);
+    const plan = withSwitches(readPlan(appHome, id));
     const run = readRun(appHome, id);
     const starting = Object.entries(run.starting).filter(([name, s]) => name !== except && isFresh(s.at));
     return {

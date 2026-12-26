@@ -1,7 +1,9 @@
 // The record of decisions: board posts of kind "decision" that only swarm_decide writes, each with a `decision` object.
 // The report is built from them, so no choice made for the person can be left out of it.
 
+import { EFFORTS, LEVELS, plannedName, shown } from './agents.mjs';
 import { readFinishLine } from './pipeline.mjs';
+import { VALID_PROVIDERS, validateName } from './store.mjs';
 
 const NEEDS = {
   made: { what: 'what you chose', why: 'why', evidence: 'what it rests on (file and line, command, post number)', undo: 'how to undo it' },
@@ -85,4 +87,99 @@ export function decisionBlocks(posts, { stopped = decisionsOf(posts).stopped, sw
       `You wrote in #${d.person_post}: "${flat(posts.find((p) => p.seq === d.person_post)?.text)}". ${flat(d.what)}`,
     ].join(' ')),
   };
+}
+
+// ---- A switch in the person's own words: one line for each agent, right under "@coordinator" ----
+//     switch @test-b: claude sonnet high. Why: "It reads faster."
+//     switch @test-b: anyone.
+// The panel and the drawing write them, and swarm_switch compares what it is asked to do with them.
+
+const ANYONE = 'anyone';
+const MOST_WHY = 200;
+const MODEL = /^[A-Za-z0-9._:/\[\]-](?:[A-Za-z0-9 ._:/\[\]-]{0,78}[A-Za-z0-9._:/\[\]-])?$/;
+const WHY = '. Why: "'; // the first one ends the choice: no id of a model has a quote mark
+
+/** What was typed as one line of plain text: it can start no line of its own, end the quote or turn the text around. */
+const plainWhy = (why) => String(why ?? '').replace(/\r\n|[\r\n\u0085\u2028\u2029]/g, ' ').replace(/"/g, "'").replace(/[\p{Cc}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu, '').trim();
+
+/** Why nobody can run so, or null. */
+function choiceProblem({ provider, model, effort }) {
+  if (!VALID_PROVIDERS.has(provider)) return `the maker has to be claude, codex or agy, and not "${provider}"`;
+  if (!MODEL.test(model ?? '')) return 'between the maker and the effort stands the model, as its id in swarm_models';
+  const levels = LEVELS[provider] ?? EFFORTS;
+  if (![...levels, 'default', 'none'].includes(effort)) return `the effort has to be one of ${levels.join(', ')}, default or none, and not "${effort}"`;
+  const own = provider === 'agy' ? /-([a-z]+)$/.exec(model)?.[1] : null; // Antigravity's ids end in their level
+  return EFFORTS.includes(own) && own !== effort ? `${model} runs ${own}, and the line says ${effort}` : null;
+}
+
+/** One such line: { line, name, to, why, problem? }. `to` is { provider, model, effort } or "anyone", and null with a `problem`. */
+function readSwitch(line) {
+  const name = /^switch\s+@?([a-z0-9_-]+)/i.exec(line)?.[1].toLowerCase() ?? null; // also of a broken line: it is the newest about them
+  const not = (problem) => ({ line, name, to: null, why: '', problem });
+  const [, agent, rest] = /^switch @([^\s:]+): ([^]*)$/.exec(line) ?? [];
+  if (agent === undefined) return not('it has to begin with "switch @<name>: "');
+  try { validateName(agent); } catch { return not(agent === 'coordinator' ? 'the coordinator cannot be switched' : `"${agent}" is no name of an agent`); }
+  const at = rest.indexOf(WHY);
+  if (at < 0 && !rest.endsWith('.')) return not('it has to end with a period');
+  const choice = at < 0 ? rest.slice(0, -1) : rest.slice(0, at);
+  const why = at < 0 ? '' : rest.slice(at + WHY.length, -1);
+  if (at >= 0 && (!rest.endsWith('"') || rest.length < at + WHY.length + 1 || why.includes('"'))) return not('the reason has to stand between two quote marks, with nothing after them');
+  if (why.length > MOST_WHY) return not(`the reason is longer than ${MOST_WHY} characters`);
+  if (choice === ANYONE) return { line, name, to: ANYONE, why: plainWhy(why) };
+  const words = choice.split(' ');
+  if (words[0] === ANYONE) return not('after "anyone" stands no model and no effort');
+  if (words.includes('')) return not('one space stands between two words');
+  const to = { provider: words[0], model: words.slice(1, -1).join(' '), effort: words.length > 1 ? words.at(-1) : '' };
+  const problem = choiceProblem(to);
+  return problem ? not(problem) : { line, name, to, why: plainWhy(why) };
+}
+
+/** The switches in a message: only the unbroken block right under a first line that is exactly "@coordinator". The rest is text. */
+export function switchesIn(text) {
+  const [first, ...lines] = String(text ?? '').split('\n');
+  if (first !== '@coordinator') return [];
+  const end = lines.findIndex((l) => !l.startsWith('switch '));
+  return lines.slice(0, end < 0 ? lines.length : end).map(readSwitch);
+}
+
+/** The message that carries these changes: [{ agent, maker, model, effort, why? }]. Throws with what is wrong with one. */
+export function switchText(changes) {
+  if (!changes.length) throw new Error('There is no change to send.');
+  return ['@coordinator', ...changes.map(({ agent, maker, model, effort, why }) => {
+    const plain = plainWhy(why);
+    const line = `switch @${agent}: ${maker === ANYONE ? ANYONE : `${maker} ${model} ${effort}`}${plain ? `${WHY}${plain}"` : '.'}`;
+    const { problem } = line.includes('\n') ? { problem: 'it is more than one line' } : readSwitch(line);
+    if (problem) throw new Error(`The change of @${agent} cannot be sent: ${problem}.`);
+    return line;
+  })].join('\n');
+}
+
+/**
+ * The person's word behind a switch: { line, to, anyone, why, post }, `line` the name in the plan. `args` is what
+ * swarm_switch is asked to do; it has to be what their newest message about this agent says, word for word, and that
+ * counts once. `agents` are the lines of the plan: "pill" and "pill-2" share one. Throws with the reason when it is not so.
+ */
+export function personSwitch({ posts, used, agents }, { person_post, name, provider, model, effort }) {
+  const lineOf = (n) => plannedName({ agents }, n) ?? n;
+  const line = lineOf(name);
+  const about = (p) => (p.as_person ? switchesIn(p.text).filter((x) => x.name && lineOf(x.name) === line) : []);
+  const post = posts.find((p) => p.seq === person_post);
+  if (!post?.as_person) throw new Error(`#${person_post} is not a post by the person. Only they decide this in the Quest panel; without it a switch is your own decision, with a reason and without person_post.`);
+  const found = about(post);
+  if (!found.length) throw new Error(`#${person_post} says nothing about @${name}: a switch stands on a line of its own, "switch @${name}: <maker> <model> <effort>.", right under "@coordinator".`);
+  const newest = posts.findLast((p) => about(p).length);
+  if (newest.seq !== post.seq) throw new Error(`#${newest.seq} is the person's newest message about @${name}, so #${post.seq} does not count any more. Use #${newest.seq}.`);
+  if (found.length > 1) throw new Error(`#${post.seq} has two lines about @${line}, so nobody knows which one counts. Ask the person to choose again.`);
+  if (used.includes(`${post.seq}/${line}`)) throw new Error(`#${post.seq} was used for @${line} already, and it counts once. Another switch needs a new message by the person.`);
+  const [{ to, why, problem }] = found;
+  if (problem) throw new Error(`#${post.seq} cannot be used for @${name}: ${problem}. An older message does not count any more, so ask the person to choose again.`);
+  const wanted = { provider, model, effort };
+  if (to !== ANYONE) {
+    if (shown(to) !== shown(wanted)) throw new Error(`#${post.seq} says ${shown(to)} for @${name}, and you asked for ${['provider', 'model', 'effort'].map((k) => wanted[k] ?? `no ${k}`).join(' ')}. Give exactly what the person chose.`);
+    return { line, to, anyone: false, why, post: post.seq };
+  }
+  if (!provider || provider === 'auto' || !model || !effort) throw new Error(`#${post.seq} lets you pick for @${name}: give provider, model and effort. It stands as your decision.`);
+  const wrong = choiceProblem(wanted);
+  if (wrong) throw new Error(`@${name} cannot run so: ${wrong}.`);
+  return { line, to: wanted, anyone: true, why, post: post.seq };
 }
