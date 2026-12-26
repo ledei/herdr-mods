@@ -207,6 +207,32 @@ test('diagram: one that had finished and was ended is done, one ended before tha
   assert.equal(await state('ui'), 'done');
 });
 
+test('diagram: a box whose agents were all ended says what they ran last, by their own names', async () => {
+  const box = async (s) => { const b = node(await drawn(s), 'build'); return [b.state, b.maker, b.members, b.runs.map((r) => [r.maker, r.members])]; };
+  const codex = async (s, name) => { await s.call('swarm_switch', { name, provider: 'codex', reason: 'quota' }); await s.post(name, 'built it'); await s.call('swarm_kill', { name, force: true }); };
+  const s = await quest();
+  await s.add('build', { step: '1' });
+  await codex(s, 'build'); // switched from Claude, finished, ended
+  assert.deepEqual(await box(s), ['done', 'codex', ['build'], [['codex', ['build']]]]);
+  // The one that was ended unfinished was replaced: the box names the one that finished.
+  const t = await quest();
+  await t.add('build', { step: '1' });
+  await t.call('swarm_kill', { name: 'build', force: true });
+  await t.add('build-2', { step: '1' });
+  await codex(t, 'build-2');
+  assert.deepEqual(await box(t), ['done', 'codex', ['build-2'], [['codex', ['build-2']]]]);
+});
+
+test('diagram: of the ended agents of a line, the box names the newest finished one for each step, else the newest', () => {
+  const ended = (name, provider, step, brief, state = 'done') => ({ name, role: 'builder', provider, model: 'default', effort: 'default', state, ended: true, step, brief });
+  const line = { role: 'builder', provider: 'claude', model: 'opus', effort: 'high', by: 'plan' };
+  const named = (...members) => node(drawingOf({ planNow: { steps: [], lines: { build: line }, waiting: [] }, members }), 'build').runs.map((r) => [r.maker, r.members]);
+  assert.deepEqual(named(), [['claude', ['build']]], "nobody of the line ever started: the plan's line");
+  // Listed newest first: the brief says which is newer. build-4 did not finish, so it does not stand for step 1.
+  assert.deepEqual(named(ended('build-4', 'claude', '1', 4, 'stopped'), ended('build-3', 'agy', '2', 3), ended('build-2', 'codex', '1', 2), ended('build', 'claude', '1', 1)), [['codex', ['build-2']], ['agy', ['build-3']]]);
+  assert.deepEqual(named(ended('build-2', 'codex', '1', 2, 'stopped'), ended('build', 'agy', '1', 1, 'stopped')), [['codex', ['build-2']]], 'none had finished');
+});
+
 test('diagram: one that had finished and was ended is done before the approval too', async () => {
   const s = setup();
   s.write(planWith(TEAM));
@@ -710,7 +736,7 @@ test('diagram in Chrome: a line with two makers says both, the top counts each a
   const codex = (top) => Number(/Codex, (\d+) agent/.exec(top)[1]);
   const three = await seen();
   assert.deepEqual([codex(three.top), three.who.slice(2, 4)], [codex(both.top) + 1, ['Codex · build-1-2 and build-1-3', 'Default model']]);
-  // A line whose agents were all ended is not counted either: its box says what the plan says, and nobody is there.
+  // A line whose agents were all ended is not counted either: its box says what they ran last, and nobody is there.
   await page.open(two([{ name: 'build-2', role: 'builder', provider: 'claude', model: 'opus', state: 'done', ended: true }]));
   const claude = (top) => Number(/Claude, (\d+) agent/.exec(top)[1]);
   assert.equal(claude((await seen()).top), claude(both.top) - 1);

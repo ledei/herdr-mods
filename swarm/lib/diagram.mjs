@@ -36,6 +36,15 @@ function runsOf(line, there, name) {
   return runs.size ? [...runs.values()] : [{ maker: line.provider, ...picked(line.provider, line.model, line.effort), members: [name] }];
 }
 /**
+ * Who of a line's ended agents say what it ran: of those who had finished, the newest one for each step; when none had,
+ * the newest one.
+ */
+function lastOf(gone) {
+  const inOrder = [...gone].sort((a, b) => a.brief - b.brief);
+  const done = inOrder.filter((m) => m.state === 'done');
+  return done.length ? [...new Map(done.map((m) => [m.step, m])).values()] : inOrder.slice(-1);
+}
+/**
  * How a line stands when all who were on it have been ended: done, unless one of them had not finished. One whose step a
  * later one finished had its place taken.
  */
@@ -50,7 +59,8 @@ const switchedTo = (from, to) => {
  * What is drawn. `facts`: { planNow (what the panel gets), reasons: { name: the plan's reason }, steps: the plan
  * file's steps, members: [{ name, role, provider, model, effort, state, ended?, step?, brief? }], lists: the side quests or
  * null, coordinator: { provider } }. One box for each line of the plan; other members of a line are named in it. A box
- * says what those who are there run now, and the plan's line only when nobody is.
+ * says what those who are there run now; when all were ended, what they ran last; the plan's line only when nobody of it
+ * ever started.
  */
 export function drawingOf({ planNow, reasons = {}, steps = [], members = [], lists = null, coordinator = {} }) {
   const now = planNow?.error ? { steps: [], lines: {}, waiting: [], error: planNow.error } : planNow;
@@ -77,7 +87,8 @@ export function drawingOf({ planNow, reasons = {}, steps = [], members = [], lis
     const role = line.role ?? theirs[0]?.role ?? '';
     const col = builds.length ? 'build' : LAST.test(role) ? 'last' : check.length || isChecker(role) ? 'check' : leads.has(name) ? 'lead' : /^research/i.test(role) ? 'research' : 'also';
     const state = theirs.length ? STATES.find((s) => theirs.some((m) => m.state === s)) : all.length ? endedAs(all) : 'waiting';
-    const runs = runsOf(line, theirs, name);
+    const named = theirs.length ? theirs : lastOf(all); // who the box speaks of
+    const runs = runsOf(line, named, name);
     const waits = new Map(); // what one waits to switch to and why -> who
     for (const w of now.waiting) {
       const run = runs.find((r) => theirs.some((m) => m.name === w.name) && r.members.includes(w.name));
@@ -88,7 +99,7 @@ export function drawingOf({ planNow, reasons = {}, steps = [], members = [], lis
     }
     const { maker, model, modelName, effort } = runs[0];
     return {
-      key: name, kind: 'agent', role, col, members: theirs.length ? theirs.map((m) => m.name) : [name],
+      key: name, kind: 'agent', role, col, members: named.length ? named.map((m) => m.name) : [name],
       steps: builds, check, maker, model, modelName, effort, runs, by: line.by ?? 'plan',
       ...(line.post ? { post: line.post } : {}), ...(line.why ? { why: line.why } : {}), reason: reasons[name] ?? '', state,
       ...(all.length && !theirs.length ? { ended: true } : {}), // all of them were ended: the top counts nobody
