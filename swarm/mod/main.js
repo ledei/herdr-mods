@@ -1639,7 +1639,7 @@ export default class SwarmStudio extends View {
     const { rooms, key } = this.houseFacts(st, hall, this.whoIsWhere(st, hall));
     this.nextKey = key;
 
-    const view = this.snapshot?.selected?.hallView, sides = sideView(view, { asking: hall.asking, crashed: hall.crashed });
+    const view = this.snapshot?.selected?.hallView, sides = sideView(view, { asking: hall.asking, crashed: hall.crashed, groups: st.list.groups });
     const pause = this.pauseParts(st, view, sides);
 
     // "+ Spawn" is a button in the bar (every smith gets its own room, so there is no free desk to put it on).

@@ -19,8 +19,8 @@ const said = ({ words, tail }) => (tail
 /** One tab for the main hall and one per side quest (sideView's `main` and `tabs`). `pick(id, cx)` walks into a house. */
 export function tabRow({ main, tabs }, picked, pick) {
   const tab = (id, name, t) => {
-    const on = id === picked;
-    return button(`side-tab-${id}`, `${t.name}, ${t.words}`, (cx) => pick(id, cx)).selected(on).tooltip(`${t.name}: ${t.words}`)
+    const on = id === picked, says = [t.words, t.cause].filter(Boolean).join(". ");
+    return button(`side-tab-${id}`, `${t.name}, ${says}`, (cx) => pick(id, cx)).selected(on).tooltip(`${t.name}: ${says}`)
       .flex().flex_col().flex_1().min_w(0).max_w(230).min_h(44).px(10).py(6).gap(2).items_start().justify_center().rounded(8)
       .border_color(on ? EDGE : NONE).bg(on ? TAB_COLORS.picked : NONE).when(!on, (e) => e.hover((s) => s.bg(TAB_COLORS.hover)))
       // Where the tabs are narrow, "needs you" takes room from the others before a name is cut.

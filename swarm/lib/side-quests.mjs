@@ -1204,17 +1204,17 @@ function housesOf(state, agents) {
 
 /**
  * The object swarm/mod/side-view.js reads: { paused?, sideQuests: [{ id, name, state, working?, needs?, waitsFor?,
- * reason?, steps?, paused? }], members: { name: side quest } }, only `paused?` without side quests. What is not known is left out. `live` are the names of the agents whose terminal is
+ * reason?, steps?, paused? }], direct?: [name], members: { name: side quest } }, only `paused?` without side quests. What is not known is left out. `live` are the names of the agents whose terminal is
  * alive, `needs` those who wait for the person, and `agents` is everybody's list. The rest is schedule's `now`: with it,
  * `reason` also says why nobody works in a side quest that is not finished.
- * A task without a house has no tab, and its agents are in the main hall, as is everyone else who is not in `members`.
+ * A task without a house has no tab: `direct` names those, for the count. Its agents are in the main hall, as is everyone else who is not in `members`.
  */
 export function hallView(state, { agents = everybody(state, []), pause: saved = null, live = null, needs = [], ...now } = {}) {
   const plan = state ? schedule(state, { ...now, pause: null }) : null; // a pause has its own words
   const busy = agents.filter((a) => a.busy && live?.includes(a.name));
   const finishing = (mine) => agents.filter((a) => (busy.includes(a) || a.typing) && mine(a)).map((a) => a.name);
   const shownPause = (by, names, until) => ({ by, ...(live ? { finishing: names } : {}), ...(Number.isFinite(until) ? { until } : {}) });
-  const whole = pausedBy(saved);
+  const whole = pausedBy(saved), direct = (state?.quests ?? []).filter((q) => q.direct).map((q) => q.name);
   return {
     ...(whole ? { paused: shownPause(whole, finishing(() => true), whole === 'quota' ? saved.quota.until : null) } : {}),
     ...(state ? { sideQuests: state.quests.filter((q) => !q.direct).map((q) => {
@@ -1237,6 +1237,6 @@ export function hallView(state, { agents = everybody(state, []), pause: saved = 
         ...(mine.length ? { steps: { done: mine.length - open.length, total: mine.length } } : {}),
         ...(saved?.sideQuests[q.id] ? { paused: shownPause('you', finishing((a) => a.quest === q.id)) } : {}),
       };
-    }), members: housesOf(state, agents) } : {}),
+    }), ...(direct.length ? { direct } : {}), members: housesOf(state, agents) } : {}),
   };
 }

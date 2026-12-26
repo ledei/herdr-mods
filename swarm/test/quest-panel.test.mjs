@@ -8,6 +8,7 @@ import module from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { createServer } from "../bin/herdr-swarm.mjs";
+import { houses, sideView } from "../mod/side-view.js";
 import { buildStudioViewState, gateOf } from "../mod/view-state.js";
 
 const ON = { on_click: "click", on_hover: "hover", on_mouse_down: "down", on_window_mouse_move: "move", on_window_mouse_up: "up", on_size_change: "size", on_scroll_wheel: "wheel", on_key_down: "key", on_open_change: "open" };
@@ -80,7 +81,7 @@ before(async () => {
 after(() => {
   Date.now = realNow;
   hooks.deregister();
-  for (const k of ["__mk", "__exec", "__read", "__shared", "__said", "__wrote", "__chatUi"]) delete globalThis[k];
+  for (const k of ["__mk", "__exec", "__read", "__shared", "__said", "__wrote", "__chatUi", "__record"]) delete globalThis[k];
 });
 beforeEach(() => {
   clock = 1_800_000_000_000;
@@ -90,7 +91,7 @@ beforeEach(() => {
   globalThis.__shared = {};
   globalThis.__said = [];
   globalThis.__wrote = [];
-  globalThis.__chatUi = null;
+  globalThis.__chatUi = globalThis.__record = null;
   globalThis.__read = async () => null;
 });
 
@@ -115,7 +116,7 @@ async function open(snapshot, { text = null, view: tab = "plan" } = {}) {
   ran = [];
   return view;
 }
-const says = (text) => { globalThis.__read = async (p) => { if (p !== PLAN) return /chat-ui\.json$/.test(p) ? globalThis.__chatUi : null; if (text instanceof Error) throw text; return text; }; };
+const says = (text) => { globalThis.__read = async (p) => { if (p !== PLAN) return /chat-ui\.json$/.test(p) ? globalThis.__chatUi : /side-quests\.json$/.test(p) ? globalThis.__record : null; if (text instanceof Error) throw text; return text; }; };
 /** The next poll: another quest or plan text, when they are given. */
 async function poll(view, snapshot = shown, text) {
   if (text !== undefined) says(text);
@@ -740,4 +741,81 @@ test("a chat that is read at its end stays at its end when it gets lower, and on
   feed(300);
   feed(200);
   assert.deepEqual(asked, [2], "somebody reads older posts");
+});
+
+const house = (id, name) => ({ id, name, state: "working", working: 1 });
+test("Main hall counts all side quests and says how many run from there, and none of those has a tab", async () => {
+  const main = (n, direct, more = {}) => sideView({ sideQuests: ["The house", "Trust", "Mails", "Help", "Search", "Print"].slice(0, n).map((x, i) => house(`s${i + 1}`, x)), ...(direct ? { direct } : {}), ...more });
+  const said = (n, direct, more) => main(n, direct, more).main?.words;
+  assert.equal(said(3, ["Fix the date", "Typo"]), "5 side quests, 2 run from here");
+  assert.equal(said(1, ["Typo"]), "2 side quests, 1 runs from here");
+  assert.equal(said(0, ["Fix the date", "Typo"]), "2 side quests, 2 run from here");
+  assert.equal(said(6, ["Typo"]), "7 side quests, 1 runs from here, 1 not shown");
+  assert.equal(said(3), "3 side quests", "none: as before");
+  assert.equal(said(3, []), "3 side quests");
+  assert.equal(said(0, []), undefined);
+  assert.equal(said(0), undefined, "and a quest without side quests has no tabs at all");
+  assert.deepEqual(main(3, ["Fix the date", "Typo"]).tabs.map((t) => t.name), ["The house", "Trust", "Mails"]);
+
+  const members = { build: works("builder") };
+  const view = await open(quest({ members, hallView: { sideQuests: [house("s1", "The house")], direct: ["Fix the date"], members: {} } }), { view: "studio" });
+  const tree = view.render(cx);
+  assert.match(textOf(byId(tree, "side-tab-main")), /Main hall 2 side quests, 1 runs from here/);
+  assert.equal(byId(tree, "side-tab-main").ops.accessibility_label[0], "Main hall, 2 side quests, 1 runs from here", "a screen reader hears the same");
+});
+
+test("somebody in a side quest without a house who needs you: Main hall says so, not the count", () => {
+  const view = { sideQuests: [house("s1", "The house")], direct: ["Fix the date"], members: { build: "s1" } };
+  for (const sideQuests of [view.sideQuests, []]) {
+    const { asking } = houses([{ name: "date", status: "blocked" }, { name: "build", status: "working" }], { ...view, sideQuests });
+    assert.deepEqual(asking, [{ name: "date", quest: null }]);
+    assert.deepEqual([sideView({ ...view, sideQuests }, { asking }).main.words, sideView({ ...view, sideQuests }, { asking }).main.ask], ["date needs you", true]);
+  }
+});
+
+/** Two side quests; step 1 of The house passed, and then step 3 of The garden, which builds on it, changed its file. `over` changes what the lists say. */
+const opened = ({ parts = "done:bo todo", crew = {}, lists = {}, view = {}, ...more } = {}) => {
+  const at = clock - 9000, lanes = (words) => Object.fromEntries(words.split(" ").map((w, i) => { const [state, name = null] = w.split(":"); return [["builder", "checker"][i], { state, agent: name, at: name ? at : null }]; }));
+  const record = { fold: true, cases: [], quests: [{ id: "s1", name: "The house", direct: false, after: [], locked: null, stopped: null, once: true, turn: 21, reopened: { why: "src/Lamp.js changed after it was finished" } },
+    { id: "s2", name: "The garden", direct: false, after: ["s1"], locked: null, stopped: null, reopened: null, turn: 16 }],
+  tasks: [{ id: "1", name: "The lamp", quest: "s1", after: [], rounds: 0, lanes: lanes(parts), begun: 20, owns: [{ repo: "/r", path: "src" }] }, { id: "3", name: "The door", quest: "s2", after: [], rounds: 0, lanes: lanes("todo todo"), begun: 15, owns: [] }],
+  files: [{ repo: "/r", path: "src/Lamp.js", quests: ["s1", "s2"], tasks: ["1", "3"], by: [], commits: [] }], ...lists };
+  return quest({ plan: { rules: 1, sideQuests: true }, record, members: { bo: agent("builder"), ti: agent("tester"), ...crew }, posts: [{ seq: 4, ts: clock - 5000, from: "ti", to: ["coordinator"], kind: "review", text: "VERIFIED abc1234 step 1" }],
+    planSteps: [{ id: "1", title: "The lamp", workers: ["bo", "ti"] }, { id: "3", title: "The door", workers: [] }],
+    hallView: { sideQuests: [{ id: "s1", name: "The house", state: "waiting", working: 0, waitsFor: "s2", ...view }, { id: "s2", name: "The garden", state: "waiting", working: 0, waitsFor: "s1" }], members: { bo: "s1", ti: "s1" } }, ...more });
+};
+const tabOf = async (snapshot, is = "ok") => {
+  globalThis.__record = JSON.stringify(snapshot.selected.record);
+  const view = await open(snapshot, { view: "studio" });
+  await poll(view);
+  assert.equal(view.viewState().list.is, is, "the list has read the record");
+  const tab = byId(view.render(cx), "side-tab-s1");
+  return { words: textOf(tab).replace("The house ", ""), hover: tab.ops.tooltip[0], heard: tab.ops.accessibility_label[0] };
+};
+const CAUSE = "Passed before. Needs one more check, because step 3 changed its files";
+test("a side quest that was finished and opened again by newer work says to check again, with the step list's reason", async () => {
+  for (const view of [{}, { state: "working", waitsFor: undefined }]) {
+    const tab = await tabOf(opened({ view }));
+    assert.equal(tab.words, "to check again");
+    assert.equal(tab.hover, `The house: to check again. ${CAUSE}`);
+    assert.equal(tab.heard, `The house, to check again. ${CAUSE}`);
+  }
+});
+
+test("a side quest says to check again only while that is what it waits for", async () => {
+  const words = async (over) => (await tabOf(opened(over))).words;
+  assert.equal(await words({ view: { state: "working", working: 1, waitsFor: undefined } }), "1 working", "somebody is at it");
+  assert.equal(await words({ view: { state: "needs", needs: ["bo"] }, crew: { bo: agent("builder", { status: "blocked" }) } }), "needs you: bo");
+  assert.equal(await words({ view: { state: "stopped", reason: "no login" } }), "stopped: no login");
+  assert.equal(await words({ view: { paused: { by: "you", finishing: [] } } }), "paused");
+  assert.equal(await words({ view: { state: "done" } }), "done");
+});
+
+test("without the list's word for it the tab says what it said before", async () => {
+  const words = async (over) => { const tab = await tabOf(opened(over)); assert.doesNotMatch(tab.hover, /Passed before/); return tab.words; };
+  const quests = (house) => { const r = opened().selected.record; return { quests: [{ ...r.quests[0], ...house }, r.quests[1]] }; };
+  assert.equal(await words({ parts: "todo todo", lists: quests({ once: false, reopened: null }) }), "waits for The garden", "never begun");
+  assert.equal(await words({ lists: quests({ reopened: { why: "look at it once more" } }) }), "waits for The garden", "opened for another reason");
+  assert.equal(await words({ lists: { files: [] } }), "waits for The garden", "the list isn't sure");
+  assert.equal((await tabOf(opened({ record: null }), "bad")).words, "waits for The garden", "and the lists can't be read");
 });

@@ -11,7 +11,8 @@
 //       waitsFor?: id,           the side quest it waits for
 //       reason?: string,         why it stopped, why it waits, or why nobody works in it
 //       steps?: { done, total },
-//       paused?: Pause } ] }
+//       paused?: Pause } ],
+//     direct?: [name] }          the ones of one step: they have no house and run from the main hall
 //   Pause = { by: "you" | "quota", finishing?: [name], until?: ms }   finishing: still finishing their step ([] = nobody)
 
 /** The room, in hall-data's shape. design/orchestrator/bake.py reads this line. */
@@ -54,14 +55,16 @@ function read(raw, wholePause, named) {
 /**
  * The side quests on show. `asking` and `crashed` are the house's own lists (`houses`: { name, quest }), so a tab says who
  * waits for the person from the same list that seats them at the Council; without them the data's `needs` counts.
+ * `groups` is the step list's: a side quest with a step that passed before says so as the list does, with its reason.
  */
-const quests = (input, { asking, crashed } = {}) => listOf(input).slice(0, MAX).map((raw) => {
+const quests = (input, { asking, crashed, groups } = {}) => listOf(input).slice(0, MAX).map((raw) => {
   const id = text(raw?.id), here = (list) => (list ?? []).filter((a) => a.quest !== null && a.quest === id).map((a) => a.name);
   const needs = asking && here(asking);
   const said = needs ? { ...raw, needs, state: raw?.state === "needs" && !needs.length ? "working" : raw?.state } : raw;
   // `working` counts workers only: a side coordinator still typing is in the whole pause's list by name.
   const typing = names(input.paused?.finishing).filter((n) => isObj(input.members) && input.members[n] === id);
-  return { ...read(said, input.paused, typing), crashed: here(crashed) };
+  const again = [...new Set((groups ?? []).filter((g) => id && g.id === id).flatMap((g) => g.rows).filter((r) => r.again).map((r) => r.who))];
+  return { ...read(said, input.paused, typing), crashed: here(crashed), again };
 });
 const asks = (q) => q.state === "needs" || q.needs.length > 0;
 /** The state a castle and a branch show: a stopped or paused-out one stands dark, like one that waits. */
@@ -93,12 +96,16 @@ export function pauseControl(pause, { now = Date.now() } = {}) {
   return { state: "paused", button: "Resume", words: `${why} ${rest}` };
 }
 
+/** It was finished, newer work changed its files, and nobody checks it yet. */
+const toCheck = (q) => q.again.length > 0 && !q.working && !q.pause && !q.crashed.length && !asks(q) && (q.state === "waiting" || q.state === "working");
+
 function wordsOf(q, all) {
   if (asks(q)) return q.needs.length ? `needs you: ${some(q.needs)}` : "needs you";
   if (q.crashed.length) return `crashed: ${some(q.crashed)}`;
   if (q.state === "done" || q.state === "unknown") return q.state;
   if (q.state === "stopped") return q.reason ? `stopped: ${q.reason}` : "stopped";
   if (q.pause) return q.finishing ? "pausing" : "paused";
+  if (toCheck(q)) return "to check again";
   if (q.state === "waiting") {
     const first = q.waitsFor && all.find((o) => o !== q && o.id === q.waitsFor && o.name !== "unknown");
     return first ? `waits for ${cut(first.name)}` : q.reason ? `waiting: ${q.reason}` : "waiting";
@@ -123,10 +130,10 @@ const castle = (q, i, n) => {
 
 /** Tabs, the main hall's tab and the castles on the map. `show` is false for a quest without side quests. */
 export function sideView(input, opts = {}) {
-  const all = quests(input, opts), n = all.length;
-  if (!n) return { show: false, main: null, tabs: [], castles: [] };
-  const total = listOf(input).length, more = total - n, pause = pauseControl(input.paused, opts);
-  const running = `${total} side quest${total === 1 ? "" : "s"}${more ? `, ${more} not shown` : ""}`;
+  const all = quests(input, opts), n = all.length, here = names(input?.direct).length;
+  if (!n && !here) return { show: false, main: null, tabs: [], castles: [] };
+  const total = listOf(input).length + here, more = total - here - n, pause = pauseControl(input.paused, opts);
+  const running = `${total} side quest${total === 1 ? "" : "s"}${here ? `, ${here} run${here === 1 ? "s" : ""} from here` : ""}${more ? `, ${more} not shown` : ""}`;
   const finishing = names(input.paused?.finishing).length > 0 || all.some((q) => q.finishing);
   // The main tab counts people, as many as wait for you. One alone goes by its side quest's name, else by its own.
   const askers = opts.asking ?? all.filter(asks).map((q) => ({ name: q.name, quest: q.id }));
@@ -137,7 +144,7 @@ export function sideView(input, opts = {}) {
     show: true,
     // `tail`: the end of `words` that is never cut off; the name before it is.
     main: { name: "Main hall", words: ask ?? (pause.state === "paused" ? (finishing ? "pausing" : "paused") : running), tail: ask ? tail : null, ask: Boolean(ask), dot: ask ? DOT.needs : DOT.done, pause },
-    tabs: all.map((q) => ({ id: q.id, name: q.name, label: cut(q.name), state: q.state, words: wordsOf(q, all), reason: q.reason, ask: asks(q), dot: asks(q) ? DOT.needs : q.crashed.length ? CRASHED : q.pause ? DOT.waiting : DOT[q.state], pause: pauseOf(q, input.paused, opts) })),
+    tabs: all.map((q) => ({ id: q.id, name: q.name, label: cut(q.name), state: q.state, words: wordsOf(q, all), ...(toCheck(q) ? { cause: q.again.join(". ") } : {}), reason: q.reason, ask: asks(q), dot: asks(q) ? DOT.needs : q.crashed.length ? CRASHED : q.pause ? DOT.waiting : DOT[q.state], pause: pauseOf(q, input.paused, opts) })),
     castles: all.map((q, i) => castle(q, i, n)),
   };
 }
@@ -186,7 +193,7 @@ export function houses(nodes, view, { meeting } = {}) {
   const list = listOf(view), members = list.length && isObj(view.members) ? view.members : {};
   const whole = knownPause(view?.paused) ? view.paused : null, quests = new Map(list.filter((q) => text(q?.id)).map((q) => [q.id, q]));
   const asking = [], crashed = [];
-  if (!quests.size && !whole) return { main: nodes, sides: {}, asking, crashed };
+  if (!quests.size && !whole && !names(view?.direct).length) return { main: nodes, sides: {}, asking, crashed };
   const questOf = (name) => (Object.hasOwn(members, name) && quests.has(members[name]) ? members[name] : null);
   const sides = Object.fromEntries([...quests.keys()].map((id) => [id, []])), main = [];
   const factsOf = (n) => {
