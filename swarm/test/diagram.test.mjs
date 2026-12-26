@@ -104,7 +104,7 @@ test('diagram: it shows the line that counts now, who chose it, and a switch tha
 test('diagram: a box says the model and effort in words, and an agy id gives its effort', async () => {
   const d = await drawn(await quest(['size: large', 'build (builder): claude opus high, because it builds', 'ui (builder): codex default default, because it draws', 'second (reviewer): agy gemini-4-neon-high high, because it reads']));
   const said = (key) => [node(d, key).modelName, node(d, key).effort];
-  assert.deepEqual([said('build'), said('ui'), said('second')], [['Opus', 'high'], ['default model', ''], ['gemini-4-neon', 'high']]);
+  assert.deepEqual([said('build'), said('ui'), said('second')], [['Opus', 'high'], ['Default model', ''], ['Gemini 4 Neon', 'high']]);
 });
 
 test('diagram: who has a box, and where, when a plan names only owners or a line is not who it seems', () => {
@@ -386,10 +386,10 @@ function facts({ steps = 1, quests = 0, leads = true, makers = 1, long = false, 
     coordinator: { provider: 'claude' },
   };
 }
-function canvasOf(what) {
+function canvasOf(what, change = (f) => f) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'who-canvas-'));
   process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
-  return writeDrawing(dir, drawingOf(facts(what)));
+  return writeDrawing(dir, drawingOf(change(facts(what))));
 }
 
 const SHAPES = {
@@ -451,6 +451,44 @@ test('diagram in Chrome: a name that looks like code is text on the screen, and 
   assert.ok(seen.words.includes(CODE), seen.words.slice(0, 400));
   assert.ok(seen.detail.includes(CODE.replace(/[`*@]/g, '')), seen.detail); // the plan's lines lose stars, back-ticks and @
   assert.deepEqual([seen.imgs, seen.hit, seen.hosts, page.errors], [0, null, 1, []]);
+});
+
+test('diagram in Chrome: the box and its words say how each agent stands, what waits and who chose', { timeout: 180_000 }, async () => {
+  const page = await chrome();
+  await page.open(canvasOf({ steps: 4 }, (f) => {
+    f.members.push({ name: 'build-2', role: 'builder', state: 'resting' }, { name: 'build-3', role: 'builder', state: 'done' }, { name: 'build-4', role: 'builder', state: 'stopped' });
+    return f;
+  }));
+  const seen = await page.ev(`({ rows: [...document.querySelectorAll('g[data-node] text.wait')].map((t) => t.closest('g').dataset.node + ': ' + t.textContent).join(' | '), said: Object.fromEntries([...document.querySelectorAll('[data-detail]')].map((r) => [r.dataset.detail, r.querySelector('dd').textContent])) })`);
+  assert.match(seen.rows, /^build-1: Waits to switch to Codex/);
+  assert.match(seen.said['build-1'], /^Working now\..* Waits to switch to Codex · Default model when its turn ends\. You asked for this\. Your reason: +It is faster/);
+  assert.doesNotMatch(seen.said['build-1'], /Because it fits/); // the plan's reason is for the plan's choice
+  assert.match(seen.said['build-2'], /^Resting\..* Because it fits the work\./);
+  assert.match(seen.said['build-3'], /^Done\./);
+  assert.match(seen.said['build-4'], /^Its chat is not running now\./);
+  assert.match(seen.said.prover, /^Waits for an answer\./);
+  assert.match(seen.said.judge, /^Not started yet\./);
+  assert.deepEqual(await measure(page), []);
+});
+
+test('diagram in Chrome: "<!--" and the rest is text in a step, a side quest and a reason', { timeout: 180_000 }, async () => {
+  const page = await chrome();
+  const code = `<!-- ${CODE}`;
+  await page.open(canvasOf({ steps: 2, quests: 1, code }, (f) => { f.reasons['build-2'] = code; return f; }));
+  const seen = await page.ev(`({ step: document.querySelector('[data-detail="build-2"] dt').textContent, reason: document.querySelector('[data-detail="build-2"] dd').textContent, zone: [...document.querySelectorAll('text.zt')].map((t) => t.textContent).join(' '), imgs: document.querySelectorAll('img').length, hit: window.__hit ?? null })`);
+  assert.ok(seen.step.includes(code), seen.step);
+  assert.ok(seen.reason.includes(code), seen.reason);
+  assert.ok(seen.zone.replaceAll(' ', '').includes(code.replaceAll(' ', '')), seen.zone);
+  assert.deepEqual([seen.imgs, seen.hit, page.errors], [0, null, []]);
+  assert.deepEqual(await measure(page), []);
+});
+
+test('diagram in Chrome: a plan that cannot be read is said on the board, with what there is', { timeout: 180_000 }, async () => {
+  const page = await chrome();
+  await page.open(canvasOf({ steps: 2 }, (f) => ({ ...f, planNow: { error: `The plan file is not there. ${'x'.repeat(300)}` } })));
+  assert.match(await page.ev(`document.querySelector('.error').textContent`), /^The plan could not be read now: The plan file is not there\./);
+  assert.ok((await page.ev(`document.querySelectorAll('g[data-node]').length`)) >= 3, 'you, the coordinator and the report are still there');
+  assert.deepEqual([await measure(page), page.errors], [[], []]);
 });
 
 test('diagram in Chrome: there is nothing to choose or send, and all that can be pressed does something', { timeout: 180_000 }, async () => {
