@@ -526,13 +526,18 @@ export default class Atelier extends View {
   // ---- what the person chose in a quest's drawing, to the Quest panel ----
 
   // Only what shell/board-send.js checked gets here. The quest is the folder the canvas lies in, whatever the board says.
-  async sendToQuest({ ref, v, changes, at }, tabId) {
+  // The page says which canvas it is (canvas): the tab may have another one by now, before the old page is gone.
+  async sendToQuest({ ref, canvas, v, changes, at }, tabId) {
     this.sends.set(ref, tabId);
+    const dir = () => { const c = this.tabs.get(tabId)?.canvas; return c && c.id === canvas ? c.dir : null; };
+    const other = () => this.sent(ref, false, "Atelier could not confirm that this drawing is in the canvas that is open. Load the canvas again, then send again");
     try {
       const root = (await exec("/bin/realpath", [`${appHome()}/data/herdr-swarm`])).stdout.trim();
-      const swarmId = questOf(this.tabs.get(tabId)?.canvas?.dir, root);
+      if (!dir()) return other();
+      const swarmId = questOf(dir(), root);
       if (!swarmId) return this.sent(ref, false, "This canvas is not a quest's drawing");
       if ((await readText(`${root}/${swarmId}/plan.json`)) === null) return this.sent(ref, false, "This quest is closed");
+      if (!dir()) return other(); // reading took a moment
       setShared("swarm.drawing", { ref, swarmId, v, changes, at });
       const r = await exec(`${appHome()}/bin/herdr-panel`, ["open", "quest", "--active"], { timeout: 4000 });
       if (r.code) throw new Error(r.stderr);

@@ -32,7 +32,7 @@ export function check(m) {
   need(m.changes.length > 0, 'There are no changes');
   need(m.changes.length <= 30, 'There can be at most 30 changes');
   need(Number.isSafeInteger(m.v) && m.v >= 0, 'The version of the plan is not valid');
-  return { v: m.v, changes: m.changes.map(change) };
+  return { v: m.v, changes: Array.from(m.changes, change) }; // map would skip the holes of a list
 }
 
 /** state(): {app: runs in Herdr, hidden, playing: the file of the board that plays, page} now; toApp(message); tell(board,
