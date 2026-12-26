@@ -60,11 +60,12 @@ export const shown = (a) => `${a.provider} ${a.model} ${a.effort}`;
 
 /**
  * What the person switched after the approval, from run.json: `lines` { name: { provider, model, effort, post } } beside the
- * lines of the approved plan, which stay as they were saved, `used` the "<post>/<name>" that were carried out already.
+ * lines of the approved plan, which stay as they were saved, `used` the "<post>/<name>" that count no more, and `waiting`
+ * the agents whose turn has to end first: [{ name, line, to, post, why, anyone, at, tried?, told?, claim? }].
  */
-export const switchesOf = (run) => ({ lines: {}, used: [], ...run?.switches });
-/** The lines that count now: the approved ones, each with what the person switched it to. `post` says where they did. */
-export const linesNow = (agents, { lines }) => Object.fromEntries(Object.entries(agents).map(([name, line]) => [name, Object.hasOwn(lines, name) ? { ...line, ...lines[name] } : line]));
+export const switchesOf = (run) => ({ lines: {}, used: [], waiting: [], ...run?.switches });
+/** The lines that count now: the approved ones, each with what the person switched it to, and one for an agent that was added later and switched. `post` says where they did. */
+export const linesNow = (agents, { lines }) => Object.fromEntries([...new Set([...Object.keys(agents), ...Object.keys(lines)])].map((name) => [name, { ...agents[name], ...lines[name] }]));
 /** Who says what a line says, for a refusal. */
 const saysSo = (line) => (line.post ? `the person's #${line.post}` : 'the approved plan');
 

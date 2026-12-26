@@ -60,9 +60,9 @@ import {
   writePlan,
   writeAtomic,
 } from '../lib/store.mjs';
-import { EFFORTS, buildingSteps, isChecker, leavesPlan, linesNow, parseAgents, plannedName, startAs, switchesOf } from '../lib/agents.mjs';
+import { EFFORTS, buildingSteps, isChecker, leavesPlan, linesNow, parseAgents, plannedName, shown, startAs, switchesOf } from '../lib/agents.mjs';
 import { projectIn, recordOf, saveRecord } from '../lib/closing.mjs';
-import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, readDecision } from '../lib/decisions.mjs';
+import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, personSwitch, readDecision } from '../lib/decisions.mjs';
 import { clock, quotaOf, readUsage, shownFor, usedUp } from '../lib/quota.mjs';
 import * as sq from '../lib/side-quests.mjs';
 import { VERDICT_RULE, changedFiles, commitsToOrder, notInFinal, ownedByNobody, parseVerdict, reportResults, resultSaid, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
@@ -111,6 +111,8 @@ const WATCH_MS = 10 * 60_000; // so long nobody has looked after a quest with si
 const HAND_OVER_MS = 3000; // so often a tool process looks what waits, and says that it is there
 const ALIVE_MS = 15_000; // for so long after it said so
 const CLAIM_MS = 90_000; // a claim this old: its send never ended, so another process takes it over
+const SWITCH_MS = 3 * 60_000; // a switch claimed this long ago has ended, whatever became of it
+const HOLD_MS = 2 * 60_000; // so long posts let a switch go first once its agent rests: a chat that refuses for ever must not keep them
 const SEND_MS = 70_000; // hc waits up to 60 s for a draft the person is writing
 const AT_REST = new Set(['done', 'blocked', 'review']); // after a post of these kinds an agent waits
 const UNDER_WAY = { MERGE_HEAD: 'merge', 'rebase-merge': 'rebase', 'rebase-apply': 'rebase', CHERRY_PICK_HEAD: 'cherry-pick', REVERT_HEAD: 'revert', sequencer: 'cherry-pick or revert' }; // git's own files -> what they mean
@@ -1651,7 +1653,10 @@ export function createServer({
       Object.assign(membersData.coordinator, chatIdentity({ terminal: membersData.coordinator.terminal }));
     }
     delete membersBefore.members?.[name]; // a new agent: its whole record, whatever was saved about the one before it
-    commitMembersDiff(swarmId, membersBefore, membersData);
+    withSwarmLock(appHome, swarmId, () => {
+      commitMembersDiff(swarmId, membersBefore, membersData);
+      if (start?.planned && !isGone(swarmId)) switchedMeanwhile(swarmId, name, start);
+    });
     if (isGone(swarmId)) throw new Error('the quest was closed'); // runSwarmAdd ends the terminal
     place.undo = null; // it is in the list now
     givePlaceBack(place);
@@ -2131,7 +2136,8 @@ export function createServer({
    * sent, until a look sends nothing: what was saved for a receiver while it was being sent to has nobody else to send it.
    */
   async function handOver(id, { me = null } = {}) {
-    if (!newChat(readPlan(appHome, id))) return; // no queue there, so its run.json is not read for one
+    await carrySwitches(id, { me }).catch((e) => questLog.log('status', { swarmId: id, why: 'switch', error: e.message })); // before the posts that wait
+    if (!newChat(readPlan(appHome, id))) return; // no queue there
     const failed = new Set(); // a receiver whose send failed is left to the next caller
     while (await handOverOnce(id, me, failed));
   }
@@ -2147,7 +2153,9 @@ export function createServer({
     terminals ??= await listHcTerminals();
     const live = liveMapFrom(terminals);
     const due = withSwarmLock(appHome, id, () => {
-      const { pause, waiting } = readRun(appHome, id);
+      const run = readRun(appHome, id);
+      const { pause, waiting } = run;
+      const switchFirst = new Set(switchesOf(run).waiting.filter((w) => !(w.tried && now() - w.tried > HOLD_MS)).map((w) => w.name));
       const membersData = readMembers(appHome, id);
       const board = readPosts(appHome, id);
       const posts = new Map(board.map((p) => [p.seq, p]));
@@ -2160,7 +2168,7 @@ export function createServer({
       for (const to of new Set(keep.map((w) => w.to))) {
         const theirs = keep.filter((w) => w.to === to && !unseenBy(to, posts.get(w.seq), membersData.members, board)).sort((a, b) => a.seq - b.seq);
         if (failed.has(to) || !theirs.length || theirs.some((w) => w.claim && now() - w.claim.at < CLAIM_MS)) continue; // on its way
-        if (pause && sq.holdsWake(pause, agents, { to })) continue;
+        if (switchFirst.has(to) || (pause && sq.holdsWake(pause, agents, { to }))) continue;
         const { terminal } = resolveRecordTerminal(id, membersData, to, terminals);
         const status = live[terminal]?.status;
         if (!terminal || (terminals.length && (!isLiveTerm(live[terminal]) || status === 'blocked'))) continue;
@@ -2218,7 +2226,9 @@ export function createServer({
         }
         const { seat } = mySeats.get(id);
         const plan = seat && readPlan(appHome, id);
-        if (newChat(plan) && (beforeApproval(plan) || readRun(appHome, id).waiting.length)) out.push({ id, seat });
+        if (!seat) continue;
+        const run = readRun(appHome, id);
+        if ((newChat(plan) && (beforeApproval(plan) || run.waiting.length)) || switchesOf(run).waiting.length) out.push({ id, seat });
       } catch {} // one that cannot be read stops nothing
     }
     return out;
@@ -3617,7 +3627,246 @@ export function createServer({
     };
   }
 
+  // ---- A switch the person chose: saved beside the plan at once, and carried out when the agent rests ----
+
+  /** The line of the plan an agent goes by, its own name when it has none. */
+  const lineIn = (agents, name) => plannedName({ agents }, name) ?? name;
+
+  /** Why an agent has nothing left to do that another model could do, or null. A new brief, or a step that was sent back, gives it work again. */
+  function finishedWhy(name, m, posts, lists) {
+    const lane = lists && m.lane ? lists.tasks.find((t) => String(t.id) === String(m.step))?.lanes[m.lane] : null;
+    if (lane) return lane.state === 'done' && lane.agent === name ? `it has finished its part of step ${m.step}` : null;
+    const last = posts.findLast((p) => p.from === name && p.seq > (m.briefSeq ?? 0));
+    return last?.kind === 'done' ? `it said in #${last.seq} that it is finished` : null;
+  }
+
+  /** Whether the lists say that a line has nothing left to do: null when they cannot tell. */
+  function lineOver(plan, lists, line, role) {
+    if (!lists) return null;
+    const own = (plan.building ?? []).filter((s) => s.owners.includes(line)).map((s) => String(s.id));
+    const over = (t, lanes) => lanes.every((l) => !t.lanes[l] || t.lanes[l].state === 'done');
+    if (own.length) return lists.tasks.filter((t) => own.includes(String(t.id))).every((t) => over(t, ['builder']));
+    return isChecker(role) ? lists.tasks.every((t) => over(t, ['checker', 'prover'])) : null;
+  }
+
+  /** An agent that was being started while the person switched its line has the old model: it switches like one that was there. Under the lock. */
+  function switchedMeanwhile(id, name, start) {
+    const line = switchesOf(readRun(appHome, id)).lines[start.planned];
+    if (!line || line.post === start.post) return;
+    const { provider, model, effort, post, why = '', anyone = false } = line;
+    updateRun(appHome, id, (r) => {
+      r.switches = switchesOf(r);
+      r.switches.waiting.push({ name, line: start.planned, to: { provider, model, effort }, post, why, anyone, at: now() });
+    });
+  }
+
+  /**
+   * swarm_switch with `person_post`: what the person wrote about one agent. Under one lock it is compared with their post,
+   * saved as the line that counts now, used up, and put in line for each agent that works on it. Then whoever rests is
+   * switched here, and the others when their turn ends (carrySwitches).
+   */
+  async function switchAsAsked(args) {
+    const { id } = loadGatePlan(args.swarm_id);
+    const name = stripAt(args.name);
+    if (name === 'coordinator') throw new Error('The coordinator cannot be switched: it runs the quest.');
+    validateName(name);
+    for (const no of ['only_provider', 'abort']) if (args[no]) throw new Error(`Leave ${no} out with person_post: the agent they named switches when its turn ends.`);
+    requireCoordinator(id, 'A switch the person asked for', 'ask @coordinator on the board instead.');
+    const saved = withSwarmLock(appHome, id, () => {
+      const { plan } = loadGatePlan(id);
+      const { members } = readMembers(appHome, id);
+      const posts = readPosts(appHome, id);
+      const lists = readLists(appHome, id, plan);
+      const before = switchesOf(readRun(appHome, id));
+      const agents = linesNow(plan.agents ?? {}, before);
+      const word = personSwitch({ posts, used: before.used, agents }, { ...args, name, person_post: Number(args.person_post) });
+      const { line, to, post, why, anyone } = word;
+      const not = (reason) => { throw new Error(`@${name} was not switched: ${reason}. Nothing was changed, and #${post} can still be used.`); };
+      const there = Object.entries(members).filter(([n, m]) => m.status !== 'killed' && lineIn(agents, n) === line);
+      if (!Object.hasOwn(agents, line) && !there.length) not('nobody in this quest has that name');
+      const role = agents[line]?.role ?? there[0]?.[1].role;
+      const finished = there.flatMap(([n, m]) => { const reason = finishedWhy(n, m, posts, lists); return reason ? [{ name: n, reason }] : []; });
+      const running = there.filter(([n]) => !finished.some((f) => f.name === n));
+      const over = lineOver(plan, lists, line, role);
+      if (!running.length && (over || (over === null && finished.length))) not(finished[0]?.reason ?? 'its steps are finished');
+      const stop = quotaStop(plan)(to.provider, to.model);
+      if (stop) not(stop.text);
+      const changed = { ...plan, agents: { ...agents, [line]: { role, ...agents[line], ...to } } };
+      for (const [n, m] of running.length ? running : [[line, { role }]]) {
+        const clash = rivalClash(changed, members, { ...m, name: n, role: m.role, provider: to.provider, model: to.model === 'default' ? null : to.model }, { approved: !beforeApproval(plan) });
+        if (clash) not(clash);
+      }
+      updateRun(appHome, id, (r) => {
+        const s = r.switches = switchesOf(r);
+        s.lines[line] = { ...(plan.agents?.[line] ? {} : { role }), ...to, post, ...(why ? { why } : {}), ...(anyone ? { anyone } : {}) };
+        s.used.push(`${post}/${line}`);
+        for (const [n] of running) {
+          const old = s.waiting.find((w) => w.name === n);
+          s.waiting = s.waiting.filter((w) => w !== old);
+          // One that is being switched right now keeps its claim: whoever carries it out leaves the newer choice in line.
+          s.waiting.push({ name: n, line, to, post, why, anyone, at: now(), ...(args.continue_now === undefined ? {} : { goOn: args.continue_now }), ...(old?.claim ? { claim: old.claim } : {}) });
+        }
+      });
+      // An older failure was about the model it had.
+      if (plan.agentFailures?.[line]) updatePlan(appHome, id, (p) => { delete p.agentFailures[line]; });
+      if (anyone) postDecision(id, { kind: 'made', what: `@${line} runs with ${shown(to)}`, why: String(args.reason ?? '').trim() || why || 'you let the coordinator pick', evidence: `#${post}, where you left the choice to the coordinator`, undo: 'choose again in the Quest panel' });
+      return { line, to, post, finished, names: running.map(([n]) => n) };
+    });
+    const went = saved.names.length ? await carrySwitches(id, { only: saved.names, atOnce: true }) : [];
+    const left = switchesOf(readRun(appHome, id)).waiting;
+    const told = new Set(went.map((w) => w.name));
+    return {
+      swarmId: id,
+      line: saved.line,
+      to: saved.to,
+      person_post: saved.post,
+      note: saved.names.length ? `Whoever starts for @${saved.line} from now on gets ${shown(saved.to)} too.` : `@${saved.line} is not at work now. It starts with ${shown(saved.to)}, and a second one too.`,
+      switched: went.filter((w) => w.switched).map(({ switched }) => switched),
+      waits: saved.names.filter((n) => !told.has(n) && left.some((w) => w.name === n)).map((n) => ({ name: n, reason: 'it is saved, and it switches when its turn ends' })),
+      skipped: [...saved.finished, ...went.filter((w) => w.reason).map(({ name: n, reason }) => ({ name: n, reason }))],
+    };
+  }
+
+  const claimHolds = (claim) => Boolean(claim) && now() - claim.at < SWITCH_MS && processRuns(claim.pid);
+
+  /**
+   * Carries out the switches that wait, each for an agent that rests: claimed under the lock, so that of several processes one
+   * does it. `me` is the seat whose tool process calls, and it never does its own: the switch ends that process. `atOnce`: the
+   * coordinator asked just now, so a pause only keeps the agent resting, as for any switch. Returns
+   * [{ name, switched } or { name, reason }] for what was decided; who is still at work is in neither.
+   */
+  async function carrySwitches(id, { me = null, only = null, atOnce = false } = {}) {
+    if (!switchesOf(readRun(appHome, id)).waiting.length) return [];
+    const terminals = await listHcTerminals();
+    if (!terminals.length) return []; // hc could not be asked who rests
+    const live = liveMapFrom(terminals);
+    const done = [];
+    const due = withSwarmLock(appHome, id, () => {
+      const run = readRun(appHome, id);
+      const plan = readPlan(appHome, id);
+      const membersData = readMembers(appHome, id);
+      const posts = readPosts(appHome, id);
+      const agents = run.pause ? agentsNow(id, terminals, { anyway: true }) : [];
+      let lists = null;
+      try { lists = readLists(appHome, id, plan); } catch {}
+      const mine = [];
+      const keep = switchesOf(run).waiting.filter((w) => {
+        const m = membersData.members[w.name];
+        if (!m || m.status === 'killed') return false; // whoever comes after it starts with the new line
+        if (w.name === me || (only && !only.includes(w.name)) || claimHolds(w.claim) || switching.has(`${id}/${w.name}`)) return true;
+        const paused = sq.pausedBy(run.pause, agents.find((a) => a.name === w.name)?.quest ?? null);
+        if (paused && !atOnce) return true;
+        const { terminal } = resolveRecordTerminal(id, membersData, w.name, terminals);
+        if (!isLiveTerm(live[terminal]) || ['working', 'starting', 'blocked'].includes(live[terminal].status)) return true;
+        const finished = finishedWhy(w.name, m, posts, lists);
+        if (finished) { done.push({ name: w.name, reason: finished, w }); return false; }
+        const stop = quotaStop(plan)(w.to.provider, w.to.model);
+        if (stop) {
+          if (!w.told) done.push({ name: w.name, reason: `${stop.text}. It waits for that`, w });
+          w.told = true;
+          return true;
+        }
+        w.claim = { at: now(), pid: process.pid };
+        w.tried ??= now();
+        mine.push({ w: { ...w }, m, terminal, paused, hc: live[terminal] });
+        return true;
+      });
+      updateRun(appHome, id, (r) => { r.switches = { ...switchesOf(r), waiting: keep }; });
+      return mine;
+    });
+    for (const d of done) tellNotSwitched(id, d);
+    for (const d of due) switching.add(`${id}/${d.w.name}`);
+    const went = await Promise.all(due.map(async (d) => {
+      try { return await carryOne(id, d); } finally {
+        switching.delete(`${id}/${d.w.name}`);
+        // Whatever went wrong: what is still in line is free for the next look.
+        dropWaiting(id, d.w, () => false);
+      }
+    }));
+    return [...done, ...went.filter(Boolean)].map(({ name, switched, reason }) => ({ name, ...(switched ? { switched } : { reason }) }));
+  }
+
+  /** Under the lock: the entry this process claimed leaves the line when `over` says so and no newer choice took its place; else it only loses the claim. */
+  function dropWaiting(id, w, over = () => true) {
+    try {
+      updateRun(appHome, id, (r) => {
+        const s = r.switches = switchesOf(r);
+        const is = s.waiting.find((x) => x.name === w.name && x.claim?.pid === w.claim.pid && x.claim.at === w.claim.at);
+        if (!is) return false;
+        if (is.post === w.post && over()) s.waiting = s.waiting.filter((x) => x !== is); else delete is.claim;
+      });
+    } catch {} // the quest was removed meanwhile
+  }
+
+  const tellNotSwitched = (id, { name, reason, w }) => appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: `@${name} was not switched to ${shown(w.to)}, which the person chose in #${w.post}: ${reason.replace(/\.$/, '')}. Whoever starts for @${w.line} from now on gets it.`, channel: 'system', kind: 'system' });
+
+  /** Whether the id a chat gives is the model that was asked for: "opus" is "claude-opus-5-6" there. null when one of them does not say. */
+  const isModel = (asked, runs) => (!runs || asked === 'default' ? null : asked.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean).every((word) => runs.toLowerCase().split(/[^a-z0-9]+/).includes(word)));
+
+  /** One claimed switch: { name, switched } or { name, reason }, null when the chat turned out to be at work, so that it waits on. */
+  async function carryOne(id, { w, m, terminal, paused, hc }) {
+    const { name, to, post } = w;
+    const refused = (reason) => {
+      withSwarmLock(appHome, id, () => { tellNotSwitched(id, { name, reason, w }); dropWaiting(id, w); });
+      return { name, reason };
+    };
+    const chatId = await resolveWorkerChatId(m, hc);
+    if (!chatId) return refused('its chat is not known');
+    const [model, effort] = [to.model === 'default' ? null : to.model, ['default', 'none'].includes(to.effort) ? null : to.effort];
+    const same = to.provider === m.provider;
+    // It goes on by itself only when it had stopped at its limit: one that rests has said what it had to say.
+    const stopped = Boolean((await inspectWorker({ ...m, chatId }, hc))?.rateLimit);
+    const goesOn = !paused && (w.goOn ?? stopped);
+    const host = (...args) => exec(resolveHostBin(), ['op', '--chat', chatId, '--state-dir', chatStateDir(), ...args], { timeout: 65000, allowFail: true });
+    const mode = m.bypass ? bypassModeFor(to.provider) : null;
+    const r = await host('switch_provider', JSON.stringify({ provider: to.provider, continueNow: goesOn && !same, ...(model ? { model } : {}), ...(effort && !same ? { thinking: effort } : {}), ...(mode ? { mode } : {}) }));
+    if (r.code !== 0) {
+      const why = (r.stderr || r.stdout || `exit ${r.code}`).trim().slice(0, 300);
+      return /while .* is working|already in progress/i.test(why) ? null : refused(`its chat refused: ${why}`);
+    }
+    // In the same program the switch would undo nothing when only the effort is refused, so that is asked by itself.
+    if (same && effort) await host('set_thinking', JSON.stringify({ level: effort }));
+    if (!same) await exec('hc', ['label', terminal, `herdr-chat.provider=${to.provider}`], { timeout: 5000, allowFail: true });
+    const runs = await runsNow(chatId);
+    const odd = [
+      ...(effort && runs.effort !== effort ? [`It runs ${runs.effort ?? 'an effort its chat does not say'}, not ${effort}`] : []),
+      ...(isModel(to.model, runs.model) === false ? [`Its chat says that it runs ${runs.model}, not ${to.model}`] : []),
+    ].join('. ');
+    const checkpointPrepared = Boolean(parseJsonSafe(r.stdout)?.checkpointPrepared);
+    const switched = withSwarmLock(appHome, id, () => {
+      const is = readMembers(appHome, id)?.members?.[name];
+      if (!is || is.status === 'killed' || !sameAgent(m, is)) { dropWaiting(id, w); return null; }
+      const at = now();
+      const from = { provider: is.provider, model: is.model ?? 'default', effort: is.effort ?? 'default' };
+      patchRecord(id, name, { provider: to.provider, model, effort: effort ?? undefined, chatId, rateLimit: null, switchHistory: [...(is.switchHistory ?? []), { from: from.provider, to: to.provider, model, effort: to.effort, reason: w.why || null, person_post: post, at, checkpointPrepared }] });
+      const text = `Switched @${name} from ${shown(from)} to ${shown(to)} (same worktree & context preserved): ${w.anyone ? `the coordinator picked it, as the person left it open in #${post}` : `the person chose it in #${post}`}${w.why ? `, "${w.why}"` : ''}${odd ? `. ${odd}` : ''}`;
+      const entry = appendPost(appHome, id, { ts: at, from: 'coordinator', to: [], text, channel: 'system', kind: 'switched', decision: { kind: 'switched', person_post: post } });
+      seatBack(id, [name]);
+      dropWaiting(id, w);
+      return { name, terminal, chatId, from: from.provider, to: to.provider, model, effort: runs.effort, ...(odd ? { note: odd } : {}), continueNow: goesOn, checkpointPrepared, seq: entry.seq };
+    });
+    if (!switched) return { name, reason: 'it was stopped meanwhile' };
+    watchedSwarms.get(id)?.rateLimitAlerted?.delete(name);
+    if (same && goesOn) await exec('hc', ['send', terminal, 'Continue.'], { timeout: 10000, allowFail: true });
+    return { name, switched };
+  }
+
+  /** One the Council was held without works again: it has its seat back, and the next swarm_council wakes it. */
+  const seatBack = (id, switched) => updatePlan(appHome, id, (fresh) => {
+    fresh.updatedAt = now();
+    const round = fresh.council?.round;
+    const { members } = readMembers(appHome, id);
+    for (const name of switched) {
+      if (!round?.without || !(name in round.without)) continue;
+      delete round.without[name];
+      if (members[name].briefSeq <= round.seq) delete round.out?.[name];
+      round.back = [...new Set([...(round.back ?? []), name])];
+    }
+  });
+
   async function runSwarmSwitch(args) {
+    if (args.person_post != null) return switchAsAsked(args);
+    if (args.effort != null) throw new Error('effort goes with person_post: without the person\'s word an agent keeps the effort it has.');
     const swarmId = assertValidSwarmId(args.swarm_id);
     const targetArg = stripAt(args.name);
     if (!targetArg) throw new Error('swarm_switch requires `name` (worker name, group prefix, or "all")');
@@ -3698,6 +3947,15 @@ export function createServer({
         continue;
       }
       const m = membersData.members[wName];
+      const chosen = switchesOf(readRun(appHome, swarmId)).waiting.find((w) => w.name === wName);
+      if (claimHolds(chosen?.claim)) {
+        skipped.push({ name: wName, reason: 'switch already in progress' });
+        continue;
+      }
+      if (chosen && !quotaStop(plan)(chosen.to.provider, chosen.to.model)) {
+        skipped.push({ name: wName, reason: `the person chose ${shown(chosen.to)} for it in #${chosen.post}, and it gets that when its turn ends` });
+        continue;
+      }
       const prevProvider = m.provider;
       const prevModel = m.model;
       let targetProvider;
@@ -3719,6 +3977,12 @@ export function createServer({
 
       if (targetProvider === prevProvider && !args.model) {
         skipped.push({ name: wName, reason: `already on ${targetProvider}` });
+        continue;
+      }
+
+      const stop = requestedProvider !== 'auto' && quotaStop(plan)(targetProvider, args.model ?? null);
+      if (stop) {
+        skipped.push({ name: wName, reason: stop.text });
         continue;
       }
 
@@ -3833,17 +4097,7 @@ export function createServer({
 
     if (switched.length) {
       commitMembersDiff(swarmId, membersBefore, membersData);
-      updatePlan(appHome, swarmId, (fresh) => {
-        fresh.updatedAt = now();
-        // One the Council was held without works again: it has its seat back, and the next swarm_council wakes it.
-        const round = fresh.council?.round;
-        for (const { name } of switched) {
-          if (!round?.without || !(name in round.without)) continue;
-          delete round.without[name];
-          if (membersData.members[name].briefSeq <= round.seq) delete round.out?.[name];
-          round.back = [...new Set([...(round.back ?? []), name])];
-        }
-      });
+      seatBack(swarmId, switched.map(({ name }) => name));
     }
 
     return { swarmId, switched, skipped };
@@ -4333,6 +4587,7 @@ export function createServer({
       return { answer, entry: appendPost(appHome, id, { ts: now(), from: 'watchdog', to: [...new Set(to)], text, channel: 'system', kind: resume ? 'resumed' : 'paused' }) };
     });
     questLog.log(resume ? 'resume' : 'pause', result.answer);
+    if (resume) await carrySwitches(id).catch((e) => questLog.log('status', { swarmId: id, why: 'switch', error: e.message })); // before anybody is woken
     const { delivered = [] } = result.entry ? await deliver(id, readMembers(appHome, id), result.entry) : {};
     if (resume) await sendHeld(id);
     if (resume) await sideTick(id, { told: delivered.map((d) => d.target) });
@@ -5400,6 +5655,8 @@ export function createServer({
         reason: { type: 'string', description: 'Why, recorded on the board and in the switch history. Needed when the approved plan has another model for this worker: the switch is then recorded as your decision.' },
         continue_now: { type: 'boolean', description: 'Resume immediately with "Continue." after handoff checkpoint (default true).' },
         abort: { type: 'boolean', description: 'Abort an active busy turn and wait for idle before switching (default false).' },
+        effort: { type: 'string', enum: [...EFFORTS, 'default', 'none'], description: 'With person_post: the effort in that post, or your own pick.' },
+        person_post: { type: 'integer', description: 'The number of the person\'s own post that says "switch @<name>: <maker> <model> <effort>.". name, provider, model and effort have to be exactly that; after "anyone" they are your pick. The agent switches when its turn ends, one that has not started starts so.' },
       },
       required: ['swarm_id', 'name'],
       run: (args) => runSwarmSwitch(args),

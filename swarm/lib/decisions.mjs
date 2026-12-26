@@ -78,7 +78,7 @@ export function decisionBlocks(posts, { stopped = decisionsOf(posts).stopped, sw
     decided: [
       ...made.map((d) => `- #${d.seq} ${flat(d.what)} Why: ${flat(d.why)}. Evidence: ${flat(d.evidence)}. Undo: ${flat(d.undo)}`),
       // One that left the approved plan is a decision already.
-      ...(switches ? posts.filter((p) => p.kind === 'switched' && !made.some((d) => d.switched === p.seq)) : []).map((p) => `- #${p.seq} ${flat(p.text)}. Undo: swarm_switch back`),
+      ...(switches ? posts.filter((p) => p.kind === 'switched' && !p.decision?.person_post && !made.some((d) => d.switched === p.seq)) : []).map((p) => `- #${p.seq} ${flat(p.text)}. Undo: swarm_switch back`),
     ],
     answered: answered.map(({ question: q, ...d }) => [
       `- #${d.answers} ${flat(q?.what)}`,
