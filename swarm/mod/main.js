@@ -1653,7 +1653,7 @@ export default class SwarmStudio extends View {
       .on_click(onClick).child(label);
     const bar = h_flex().id("hall-bar").w_full().h(40).flex_none().pl(14).pr(10).gap(8).items_center()
       .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color("#8892a8")
-        .child(st.now || (st.stats.working ? `${st.stats.working} ${st.stats.working === 1 ? "agent" : "agents"} at work` : "")))
+        .child(st.now ?? ""))
       .when(hall.overflow.length > 0, (el) => el.child(div().id("hall-overflow").h(16).px(6).flex().items_center().rounded(5)
         .bg("#0d1018dd").border_1().border_color(p.border).text_size(9.5).text_color("#cbd5e1").child(`+${hall.overflow.length} more`)))
       .when(Boolean(pause.bar), (el) => el.child(pause.bar))

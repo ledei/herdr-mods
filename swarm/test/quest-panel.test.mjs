@@ -10,7 +10,7 @@ import path from "node:path";
 import { createServer } from "../bin/herdr-swarm.mjs";
 import { decisionsOf } from "../lib/decisions.mjs";
 import { houses, sideView } from "../mod/side-view.js";
-import { buildStudioViewState, filterBoardPosts, gateOf } from "../mod/view-state.js";
+import { assignBays, buildStudioViewState, filterBoardPosts, gateOf, questSummary } from "../mod/view-state.js";
 
 const ON = { on_click: "click", on_hover: "hover", on_mouse_down: "down", on_window_mouse_move: "move", on_window_mouse_up: "up", on_size_change: "size", on_scroll_wheel: "wheel", on_key_down: "key", on_open_change: "open" };
 function makeEl(kind, arg) {
@@ -892,6 +892,8 @@ test("only a question that the tools call open stands at the end of the chat", (
   const boards = {
     "one answered, one open": [[ask(1), ask(2), person(3, "#1 yes"), answered(4, 1)], [2]],
     "words that are no answer": [[ask(1, { reopens: { quest: "a" } }), person(2, "#1 maybe")], [1]],
+    "something new asked for again": [[ask(1, { adds: true }), ask(2, { reopens: { quest: "a" } }), ask(3, { adds: true })], [2, 3]],
+    "two side quests to open again, one asked twice": [[ask(1, { reopens: { quest: "a" } }), ask(2, { reopens: { quest: "b" } }), ask(3, { reopens: { quest: "a" } })], [2, 3]],
     "a design asked about again": [[ask(1, design("A.html")), ask(2, design("B.html")), ask(3, design("A.html"))], [2, 3]],
     "a design, and then the plan was approved without a word about it": [[ask(1, design("A.html")), ask(2), post(3, "approved")], [2]],
   };
@@ -994,4 +996,64 @@ test("a quest that can only be read has no button that starts an agent, at any w
   assert.ok(byId(mine.render(cx), "hall-spawn"));
   mine.widthPt = 400;
   assert.equal(byId(mine.render(cx), "hall-spawn"), null, "no room: Add agent is in the head");
+});
+
+test("only what the person wrote counts as written about the plan", async () => {
+  const wrote = (post) => poll(view, waiting({ posts: [{ seq: 5, ts: 5, to: ["coordinator"], kind: "message", text: "Step 2 is too big", ...post }] })).then(() => /^You wrote/.test(lineOf(view.render(cx))));
+  const view = await open(waiting(), { text: "# Plan" });
+  assert.equal(await wrote({ from: "critic" }), false, "an agent");
+  assert.equal(await wrote({ from: "user", as_person: true, ts: 0 }), false, "before this plan was there");
+  assert.equal(await wrote({ from: "user", as_person: true }), true);
+  assert.equal(await wrote({ from: "user" }), true, "from an older panel");
+});
+
+test("Enter in an empty message box sends nothing", async () => {
+  const view = await open(quest(), { view: "studio" });
+  for (const text of ["", "   "]) { write(view, text); view.sendBoardPost(cx); }
+  await rest();
+  assert.deepEqual(sent("post-person"), []);
+});
+
+test("the report's line says when work is not merged, a check failed or a step was stopped", async () => {
+  const unmerged = await open(review({ members: { build: agent("builder", { landing: { ahead: 2, merged: false } }) } }), {});
+  assert.match(lineOf(unmerged.render(cx)), /^Ready for your review Some work is not merged yet\. Complete quest$/);
+  assert.match(lineOf((await open(review(), {})).render(cx)), /^Ready for your review To change something, write below\. Complete quest$/);
+  const failed = await open(review({ members: { ...finished, check: agent("tester") }, planSteps: [{ id: 1, title: "The colours", workers: ["build", "check"] }],
+    posts: [{ seq: 1, ts: 1, from: "build", to: ["coordinator"], kind: "done", text: "In." }, { seq: 2, ts: 2, from: "check", to: ["coordinator"], kind: "review", text: "NOT VERIFIED abc1234 step 1" }, { seq: 3, ts: 3, from: "coordinator", to: [], kind: "report", text: "# The report" }] }), {});
+  assert.equal(failed.viewState().waits.ended, "1 check failed");
+  assert.match(lineOf(failed.render(cx)), /1 check failed\. The report says why\./);
+});
+
+test("before the building the bar counts only agents of this quest that are there and have said they are done", () => {
+  const says = (members, posts, more) => { const { selected } = quest({ members, posts, plan: { stage: "archive" }, ...more }); return questSummary(selected, assignBays(selected).workers, ["t1"]).list; };
+  const done = (from, kind = "done") => ({ seq: 1, ts: 1, from, to: ["coordinator"], kind, text: "Read." });
+  const two = { a: agent("scout"), b: agent("scout") };
+  assert.equal(says(two, [done("a")]).bar.text, "1 of 2 agents is done");
+  assert.equal(says(two, [done("a", "message")]).bar.text, "2 agents read the code", "a message is not the end");
+  assert.equal(says(two, [done("coordinator")]).bar.text, "2 agents read the code", "somebody else's word");
+  assert.equal(says({ a: works("scout"), b: agent("scout") }, [done("a"), done("b")]).bar.text, "1 of 2 agents is done", "one was asked for more");
+  assert.equal(says({ a: agent("scout"), b: agent("scout", { status: "killed" }) }, [done("a")]).bar.text, "1 of 1 agent is done", "one was closed");
+});
+
+test("the bar speaks of a pause only when there is one", () => {
+  const list = (hallView) => { const { selected } = waiting({ hallView }); return questSummary(selected, assignBays(selected).workers, ["t1"]).list; };
+  assert.equal(list({ sideQuests: [] }).pause ?? null, null);
+  assert.equal(list({ sideQuests: [], paused: { by: "you", finishing: [] } }).pause.action.kind, "resume");
+});
+
+test("only the side quest that has to be checked again says so", async () => {
+  const snapshot = opened();
+  globalThis.__record = JSON.stringify(snapshot.selected.record);
+  const view = await open(snapshot, { view: "studio" });
+  await poll(view);
+  const tree = view.render(cx), heard = (id) => byId(tree, `side-tab-${id}`).ops.accessibility_label[0];
+  assert.deepEqual([/to check again/.test(heard("s1")), /check again/.test(heard("s2"))], [true, false]);
+});
+
+test("the row above the chat says how far the steps are, and only Plan while there are none", async () => {
+  const view = await open(busy(), { view: "studio" }), chip = () => textOf(byId(view.render(cx), "toggle-steps")).replace(/[^\w /]/g, "").trim();
+  view.widthPt = 560;
+  assert.equal(chip(), "Plan");
+  await poll(view, quest({ members: { build: works("builder") }, planSteps: [{ id: 1, title: "One", workers: ["build"] }] }));
+  assert.equal(chip(), "Plan 0/1 steps");
 });
