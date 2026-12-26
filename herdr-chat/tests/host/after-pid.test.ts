@@ -11,11 +11,8 @@ import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { startHost, idle, sleep, Host } from "./harness.ts";
 import { readLock } from "../../host/registry.ts";
-import { START_NOTE } from "../../host/pins.ts";
 
-/** What the fake Pi answers to a session's first message: its first 60 characters, the start note behind the text. */
-const firstReply = (text: string) => `ok: ${`${text}\n\n${START_NOTE}`.slice(0, 60)}`;
-const answered = (text: string, reply = `ok: ${text}`) => (x: any) => idle(x) && x.items.some((i: any) => i.kind === "assistant" && i.text === reply);
+const answered = (text: string) => (x: any) => idle(x) && x.items.some((i: any) => i.kind === "assistant" && i.text === `ok: ${text}`);
 
 /** A stand-in TUI: a process that lives `ms` (0: until killed). */
 function holder(ms: number) {
@@ -29,7 +26,7 @@ async function session(name: string): Promise<{ dir: string; file: string }> {
   try {
     await a.client.waitFor(idle, 10_000);
     await a.client.req("send", { text: "said in the TUI" });
-    await a.client.waitFor(answered("said in the TUI", firstReply("said in the TUI")), 5000);
+    await a.client.waitFor(answered("said in the TUI"), 5000);
     return { dir: a.dir, file: a.client.state.sessionFile! };
   } finally {
     await a.stop();
@@ -48,7 +45,7 @@ test("after-pid: the chat waits for the TUI to exit, then opens its session (no 
     assert.equal(readLock(file), null, "nothing holds the session while the TUI lives");
     assert.equal(b.piCommands().length, before, "the agent hasn't started");
     await tui.exited;
-    await b.client.waitFor((x) => idle(x) && x.items.some((i) => i.text === firstReply("said in the TUI")), 10_000, "the session's history");
+    await b.client.waitFor((x) => idle(x) && x.items.some((i) => i.text === "ok: said in the TUI"), 10_000, "the session's history");
     assert.equal(b.client.state.conflict, null);
     assert.equal(readLock(file)!.chat, "c-b");
     await b.client.waitFor((x) => x.state.model?.id === "gpt-5.6-luna" && x.state.thinking === "high", 5000, "the TUI's model and thinking");
@@ -71,7 +68,7 @@ test("after-pid: a TUI that doesn't exit is a writer: conflict, then resume once
     tui.kill();
     await tui.exited;
     await b.client.req("resume");
-    await b.client.waitFor((x) => idle(x) && x.items.some((i) => i.text === firstReply("said in the TUI")), 10_000, "opened after resume");
+    await b.client.waitFor((x) => idle(x) && x.items.some((i) => i.text === "ok: said in the TUI"), 10_000, "opened after resume");
     b.artifact("after-pid-stay");
   } finally {
     tui.kill();

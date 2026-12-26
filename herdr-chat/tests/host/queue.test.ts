@@ -11,7 +11,6 @@ import { deflateSync, crc32 } from "node:zlib";
 import { startHost, idle, sleep } from "./harness.ts";
 import type { Host } from "./harness.ts";
 import { startClaude } from "../fake-claude/host.ts";
-import { START_NOTE } from "../../host/pins.ts";
 import { codexHost } from "../fake-codex/host.ts";
 
 const SCENARIO = {
@@ -94,7 +93,7 @@ test("two follow-ups (pi): one per run, in the order they were queued", async ()
     assert.deepEqual(seen.slice(-4), ["user:fu one", "assistant:ok: fu one", "user:fu two", "assistant:ok: fu two"]);
     // Each went as its own prompt, after the run before it settled.
     const types = h.piCommands().map((x) => (x.type === "prompt" ? `prompt:${x.message}` : x.type));
-    assert.deepEqual(types.filter((t) => t.startsWith("prompt:")), [`prompt:work first\n\n${START_NOTE}`, "prompt:fu one", "prompt:fu two"]);
+    assert.deepEqual(types.filter((t) => t.startsWith("prompt:")), ["prompt:work first", "prompt:fu one", "prompt:fu two"]);
     assert.deepEqual(c.state.queue, { steering: [], followUp: [] });
     h.artifact("queue-two-followups");
   } finally {
@@ -146,7 +145,7 @@ test("remove, edit, move (pi): × drops a follow-up, a click takes it back with 
     await c.waitFor(answered(/^Worked\./), 10_000, "run over");
     await sleep(400); // nothing left to send
     assert.deepEqual(users(c), ["composer:work on it", "queued:fu keep"]);
-    assert.deepEqual(prompts(h).map((p) => p.message), [`work on it\n\n${START_NOTE}`, "fu keep"]);
+    assert.deepEqual(prompts(h).map((p) => p.message), ["work on it", "fu keep"]);
     h.artifact("queue-ops");
   } finally {
     await h.stop();

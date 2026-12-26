@@ -250,7 +250,7 @@ export class CodexAdapter implements ProviderAdapter {
   private mcp = { states: new Map<string, string>(), failed: [] as McpFailure[], timer: null as NodeJS.Timeout | null };
   private stderrNoticeTurn: string | null = null;
   /** The pin's start note, for each thread this app-server opens. */
-  private note: string | null = null;
+  private note: StartOptions["note"];
 
   constructor(opts: AdapterOptions) {
     this.opts = opts;
@@ -334,7 +334,7 @@ export class CodexAdapter implements ProviderAdapter {
         this.emitModel();
       })
       .catch((e) => host.log(`model/list failed: ${errText(e)}`));
-    this.note = opts?.note ?? null;
+    this.note = opts?.note;
     const resumed = await this.openThread(session, opts?.checkpoint ?? null);
     this.emitModel(); // the model list's reply emits it again
     this.startWatchdog();
@@ -346,7 +346,8 @@ export class CodexAdapter implements ProviderAdapter {
    * start note. Codex takes ours instead of theirs, so theirs go along. If they can't be read, the note stays out.
    */
   private async instructions(checkpoint: string | null = null): Promise<Rec> {
-    if (!checkpoint && !this.note) return {};
+    const note = this.note?.();
+    if (!checkpoint && !note) return {};
     let own: string | null | undefined;
     try {
       const r = await this.require().request("config/read", { includeLayers: false, cwd: this.opts.cwd }, 10_000);
@@ -354,7 +355,7 @@ export class CodexAdapter implements ProviderAdapter {
     } catch (e) {
       this.host?.log(`config/read failed: ${errText(e)}`);
     }
-    const all = [own, checkpoint, own === undefined ? null : this.note].filter(Boolean).join("\n\n");
+    const all = [own, checkpoint, own === undefined ? null : note].filter(Boolean).join("\n\n");
     return all ? { developerInstructions: all } : {};
   }
 

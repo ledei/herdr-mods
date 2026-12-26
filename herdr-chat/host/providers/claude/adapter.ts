@@ -109,7 +109,7 @@ export class ClaudeAdapter implements ProviderAdapter {
   /** What the CLI adds to its system prompt: a provider switch's checkpoint, the pin's start note. */
   private promptFile: string | null = null;
   /** The start note, kept for the restarts the adapter does itself. */
-  private note: string | null = null;
+  private note: StartOptions["note"];
   /** /compact and /clear can change the id; the conversation is its file. */
   readonly sessionBy = "file";
 
@@ -174,8 +174,8 @@ export class ClaudeAdapter implements ProviderAdapter {
     }
     this.sessionId = id;
     this.mapper.sessionId = id;
-    if (opts) this.note = opts.note ?? null;
-    const added = [opts?.checkpoint, this.note].filter(Boolean).join("\n\n");
+    if (opts) this.note = opts.note;
+    const added = [opts?.checkpoint, this.note?.()].filter(Boolean).join("\n\n");
     if (added) {
       this.promptFile = join(tmpdir(), `herdr-chat-cp-${randomUUID()}.txt`);
       writeFileSync(this.promptFile, added, { mode: 0o600 });

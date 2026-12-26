@@ -192,7 +192,7 @@ export class PiAdapter implements ProviderAdapter {
   /** Hidden cross-provider checkpoint prepended once on the first user prompt. */
   private pendingCheckpoint: string | null = null;
   /** The pin's start note, and whether this session's first message still has to carry it. */
-  private note: string | null = null;
+  private note: StartOptions["note"];
   private noteDue = false;
 
   constructor(opts: AdapterOptions) {
@@ -219,7 +219,7 @@ export class PiAdapter implements ProviderAdapter {
     this.unechoed = [];
     this.queueOurs = false;
     this.pendingCheckpoint = opts?.checkpoint ?? null;
-    this.note = opts?.note ?? null;
+    this.note = opts?.note;
     const args = ["--mode", "rpc", ...this.opts.args, ...(session ? ["--session", session] : [])];
     host.log(`spawn ${this.opts.command} ${args.join(" ")}`);
     const env = { ...withChatEnv(), HERDR_CHAT_HOST: "1" };
@@ -551,7 +551,7 @@ export class PiAdapter implements ProviderAdapter {
     const checkpoint = this.pendingCheckpoint;
     this.pendingCheckpoint = null;
     // Not with a command (it would read the note as its argument) or a steer: the next message carries it.
-    const note = this.noteDue && !behavior && !/^\/\S/.test(p.text) ? this.note : null;
+    const note = this.noteDue && !behavior && !/^\/\S/.test(p.text) ? this.note?.() : null;
     if (note) this.noteDue = false;
     const undelivered = () => {
       if (checkpoint && !this.pendingCheckpoint) this.pendingCheckpoint = checkpoint;

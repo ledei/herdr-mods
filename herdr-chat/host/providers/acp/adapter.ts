@@ -138,7 +138,7 @@ export class AcpAdapter implements ProviderAdapter {
   /** Hidden cross-provider checkpoint delivered once on the first turn. */
   private pendingCheckpoint: string | null = null;
   /** The pin's start note, and whether this session's first message still has to carry it. */
-  private note: string | null = null;
+  private note: StartOptions["note"];
   private noteDue = false;
 
   constructor(opts: AdapterOptions, profile: AcpProfile) {
@@ -327,7 +327,7 @@ export class AcpAdapter implements ProviderAdapter {
     this.loadedHistory = [];
     this.replayBuffer = null;
     this.pendingCheckpoint = null;
-    this.note = opts?.note ?? null;
+    this.note = opts?.note;
 
     const args = ["acp", ...this.opts.args];
     host.log(`spawn ${this.opts.command} ${args.join(" ")}`);
@@ -625,7 +625,7 @@ export class AcpAdapter implements ProviderAdapter {
     const checkpoint = this.pendingCheckpoint;
     this.pendingCheckpoint = null;
     // Not with a command, which would read the note as its argument: the next message carries it.
-    const note = this.noteDue && !/^\/\S/.test(p.text) ? this.note : null;
+    const note = this.noteDue && !/^\/\S/.test(p.text) ? this.note?.() ?? null : null;
     if (note) this.noteDue = false;
     const blocks = this.promptBlocks(p, checkpoint, note);
 

@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { startHost, idle, sleep } from "./harness.ts";
-import { START_NOTE } from "../../host/pins.ts";
 import { lockPath, pidAlive } from "../../host/registry.ts";
 
 const lastAssistant = (x: any) => x.items.filter((i: any) => i.kind === "assistant").at(-1);
@@ -38,7 +37,7 @@ test("models, model and thinking pickers, built-ins: /model, /thinking, /name, /
     await c.waitFor((x) => x.toasts.some((t) => /\/model is available in the chat window/.test(t.text)), 2000, "client-only built-in toast");
 
     await c.req("send", { text: "hello there" });
-    await c.waitFor((x) => idle(x) && lastAssistant(x)?.text === `ok: ${`hello there\n\n${START_NOTE}`.slice(0, 60)}`, 5000);
+    await c.waitFor((x) => idle(x) && lastAssistant(x)?.text === "ok: hello there", 5000);
     await c.req("send", { text: "/compact keep the auth notes" });
     await c.waitFor((x) => x.items.some((i) => i.kind === "notice" && i.source === "compaction" && /^Compacted/.test(i.text)), 5000, "compacted");
     await c.waitFor(idle, 2000);

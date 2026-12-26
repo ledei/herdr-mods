@@ -8,12 +8,9 @@ import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { startHost, idle, sleep, Host } from "./harness.ts";
 import { readLock, lockPath } from "../../host/registry.ts";
-import { START_NOTE } from "../../host/pins.ts";
 import { startClaude } from "../fake-claude/host.ts";
 
-/** What the fake Pi answers to a session's first message: its first 60 characters, the start note behind the text. */
-const firstReply = (text: string) => `ok: ${`${text}\n\n${START_NOTE}`.slice(0, 60)}`;
-const answered = (text: string, reply = `ok: ${text}`) => (x: any) => idle(x) && x.items.some((i: any) => i.kind === "assistant" && i.text === reply);
+const answered = (text: string) => (x: any) => idle(x) && x.items.some((i: any) => i.kind === "assistant" && i.text === `ok: ${text}`);
 
 test("conflict: a second chat on a session is refused; take_over closes the first chat and opens it", async () => {
   const a = await startHost({ name: "cf-a", chat: "c-a", speed: 4 });
@@ -21,7 +18,7 @@ test("conflict: a second chat on a session is refused; take_over closes the firs
   try {
     await a.client.waitFor(idle, 10_000);
     await a.client.req("send", { text: "from chat A" });
-    await a.client.waitFor(answered("from chat A", firstReply("from chat A")), 5000);
+    await a.client.waitFor(answered("from chat A"), 5000);
     const file = a.client.state.sessionFile;
 
     b = await new Host({ name: "cf-b", dir: a.dir, chat: "c-b", session: file, speed: 4 }).start();
@@ -39,7 +36,7 @@ test("conflict: a second chat on a session is refused; take_over closes the firs
     await c.req("take_over");
     assert.equal(await Promise.race([a.exited, sleep(5000).then(() => "timeout")]), 0, "chat A's host shut down cleanly");
     assert.equal(a.client.bye?.reason, "shutdown");
-    await c.waitFor((x) => idle(x) && x.items.some((i) => i.text === firstReply("from chat A")), 10_000, "chat B has the session's history");
+    await c.waitFor((x) => idle(x) && x.items.some((i) => i.text === "ok: from chat A"), 10_000, "chat B has the session's history");
     assert.equal(c.state.conflict, null);
     assert.equal(readLock(file)!.chat, "c-b");
     await c.req("send", { text: "from chat B" });
@@ -57,13 +54,13 @@ test("conflict: switch_session into another chat's session is refused; new_sessi
   try {
     await a.client.waitFor(idle, 10_000);
     await a.client.req("send", { text: "A's turn" });
-    await a.client.waitFor(answered("A's turn", firstReply("A's turn")), 5000);
+    await a.client.waitFor(answered("A's turn"), 5000);
     const fileA = a.client.state.sessionFile;
     b = await new Host({ name: "cf-sw-b", dir: a.dir, chat: "c-b", speed: 4 }).start();
     const c = b.client;
     await c.waitFor(idle, 10_000);
     await c.req("send", { text: "B's turn" });
-    await c.waitFor(answered("B's turn", firstReply("B's turn")), 5000);
+    await c.waitFor(answered("B's turn"), 5000);
     const fileB = c.state.sessionFile;
 
     await c.req("switch_session", { path: fileA });
@@ -77,7 +74,7 @@ test("conflict: switch_session into another chat's session is refused; new_sessi
     await c.waitFor(idle, 10_000);
     assert.equal(c.state.conflict, null);
     await c.req("send", { text: "fresh" });
-    await c.waitFor(answered("fresh", firstReply("fresh")), 5000);
+    await c.waitFor(answered("fresh"), 5000);
     assert.notEqual(c.state.sessionFile, fileA);
     assert.equal(a.client.state.phase, "idle", "chat A is untouched");
     b.artifact("conflict-switch-session");
@@ -106,7 +103,7 @@ test("conflict: a lock naming the holder's terminal is refused with it; Pi opens
     assert.equal(c.state.conflict, null);
     assert.equal(readLock(session)!.chat, "c-test", "the host holds it now");
     await c.req("send", { text: "after the holder left" });
-    await c.waitFor(answered("after the holder left", firstReply("after the holder left")), 5000);
+    await c.waitFor(answered("after the holder left"), 5000);
     h.artifact("conflict-lock-released");
   } finally {
     await h.stop();

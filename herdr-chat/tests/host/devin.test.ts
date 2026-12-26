@@ -61,7 +61,7 @@ test("devin: an approval names its call by id only: the dialog shows the call, A
     await c.req("send", { text: "ask echo out" });
     await c.waitFor(asked, 5000, "first approval");
     let d = c.state.dialog;
-    assert.equal(d.tool.title, "$ echo out …"); // the fake runs the whole message, the start note's line too
+    assert.equal(d.tool.title, "$ echo out");
     assert.deepEqual(d.choices.map((x: any) => x.id), ["allow_once", "allow_always", "reject_once"]);
     await c.req("dialog_answer", { dialog: d.id, choice: "allow_once" });
     await c.waitFor(answered(/Done\./), 5000, "allowed run answered");

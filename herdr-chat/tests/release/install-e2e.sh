@@ -135,7 +135,7 @@ STATE="$D/state"
 HERDR_CHAT_NODE="$(cfg node)" "$HOST" serve --chat e2e --cwd "$D/work" --state-dir "$STATE" --pi "$BIN/pi" -- --session-dir "$D/sessions" >"$ART/host.out" 2>&1 &
 HOST_PID=$!
 "$HOST" send --chat e2e --state-dir "$STATE" "hello from the release" >>"$LOG" 2>&1 || fail "send a prompt to the built host"
-answered() { "$HOST" inspect --chat e2e --state-dir "$STATE" 2>/dev/null | grep -qF '"ok: hello from the release\n\n<chat-note>The person sees a Pinned "'; }
+answered() { "$HOST" inspect --chat e2e --state-dir "$STATE" 2>/dev/null | grep -q '"ok: hello from the release"'; }
 for _ in $(seq 50); do answered && break; sleep 0.2; done
 check "the built host (node $("$(cfg node)" --version)) answered: ok: hello from the release" answered
 check "the host runs the release's JS, not TypeScript" sh -c "ps -ax -o args= | grep -q '$BASE/current/host/main.js serve --chat e2e'"

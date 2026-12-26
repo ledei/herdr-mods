@@ -37,7 +37,7 @@ import { createAdapter, PROVIDERS, providerNames } from "./providers/index.ts";
 import { prepareCheckpoint, readAgySwarmState } from "./checkpoint.ts";
 import { buildBtwPrompt, formatBtwCard, runBtwQuery, type BtwQueryRequest } from "./btw.ts";
 import { recordSegmentSwitch } from "./segments.ts";
-import { answerMessage, MAX_PIN, PIN_COMMAND, PinBoard, posterTail, readAnswer, sameSession, START_NOTE, stripPosterTail, TYPING_MS, withLine } from "./pins.ts";
+import { answerMessage, MAX_PIN, PIN_COMMAND, PinBoard, posterTail, readAnswer, sameSession, showsQuestions, START_NOTE, stripPosterTail, TYPING_MS, withLine } from "./pins.ts";
 import type { Ended, PinView, QuestionAnswer, QuestionBody, SessionKey, Who } from "./pins.ts";
 import type { SegmentRecord } from "./segments.ts";
 import type {
@@ -618,7 +618,7 @@ export class Chat {
     ];
     let info: Awaited<ReturnType<ProviderAdapter["start"]>>;
     try {
-      info = await this.adapter.start(sessionFile, this.hostFor(gen), { note: this.startNote() });
+      info = await this.adapter.start(sessionFile, this.hostFor(gen), { note: () => this.startNote() });
     } catch (e) {
       if (gen !== this.generation) return;
       if (e instanceof AgentError && e.sessionBusy && sessionFile) {
@@ -1852,7 +1852,7 @@ export class Chat {
 
       const startGen = this.generation;
       try {
-        await nextAdapter.start(null, bootHost, { checkpoint: cp.checkpoint, note: this.startNote() });
+        await nextAdapter.start(null, bootHost, { checkpoint: cp.checkpoint, note: () => this.startNote() });
         if (this.stopping || this.generation !== startGen) {
           throw new Error("Provider switch cancelled");
         }
@@ -2270,9 +2270,9 @@ export class Chat {
     if (this.pins) this.set({ pins: this.pinsView() });
   }
 
-  /** The start note, for an agent in a chat with a pin. */
+  /** The start note, for an agent in a chat with a pin that shows its questions. */
   private startNote(): string | null {
-    return this.pins ? START_NOTE : null;
+    return this.pins && showsQuestions(this.opts.appHome) ? START_NOTE : null;
   }
 
   // ---- the agent's questions (docs/dev/protocol.md v3.18)
@@ -2400,6 +2400,7 @@ export class Chat {
   /** The agent leaves a question it doesn't wait for (`herdr-chat pin ask`). */
   private pinAsk(a: Rec): PinView & { question: string } {
     const pins = this.requirePins();
+    if (!showsQuestions(this.opts.appHome)) throw new Error("The pin can't show questions yet: ask in the chat.");
     const list: Rec[] = typeof a.text === "string" ? [{ question: a.text }] : Array.isArray(a.questions) ? a.questions : [];
     const text = (v: unknown, what: string): string => {
       if (typeof v !== "string" || !v.trim()) throw new Error(`pin_ask needs ${what}`);
@@ -2515,7 +2516,7 @@ export class Chat {
   private pinTail(): { text: (before: string) => string; news: string[] } | null {
     if (!this.pins) return null;
     const v = this.pins.view();
-    const q = this.pins.forAgent((s) => this.isHere(s));
+    const q = showsQuestions(this.opts.appHome) ? this.pins.forAgent((s) => this.isHere(s)) : { open: [], declined: [] };
     const told = [...this.unconfirmed.values(), ...this.unproven].flatMap((p) => (p.lost ? [] : p.news ?? []));
     q.declined = q.declined.filter((x) => !told.includes(x.id));
     if (!v.poster.trim() && !v.pins.length && !q.open.length && !q.declined.length) return null;
@@ -2643,8 +2644,9 @@ export class Chat {
       case "pins": {
         this.requirePins();
         const v = this.pinsView()!;
-        if (!from.person) this.requirePins().read(v.rev); // the agent read it: its write may start there
-        return v;
+        if (from.person) return v;
+        this.requirePins().read(v.rev); // the agent read it: its write may start there
+        return showsQuestions(this.opts.appHome) ? v : { ...v, questions: [] };
       }
       case "pin_poster":
         return this.pinPoster(a, from);

@@ -326,8 +326,8 @@ export type RateLimitInfo = {
 export type StartOptions = {
   /** Cross-provider `<conversation-checkpoint>` injected cleanly without mutating user bubbles. */
   checkpoint?: string | null;
-  /** The pin's start note (pins.ts START_NOTE): for the agent's instructions, else at the end of a new session's first message, never shown. */
-  note?: string | null;
+  /** The pin's start note (pins.ts START_NOTE): for the agent's instructions, else at the end of a new session's first message, never shown. Asked for each time it could go out: null while the installed chat screen can't show questions. */
+  note?: () => string | null;
 };
 
 export type StartInfo = {

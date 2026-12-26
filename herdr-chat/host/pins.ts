@@ -322,6 +322,19 @@ export const PIN_COMMAND = IS_WIN
  */
 export const START_NOTE = `<chat-note>The person sees a Pinned card beside this chat. For a question you don't need answered before you go on, run \`${IS_WIN ? PIN_COMMAND : "herdr-chat"} pin ask "<question>"\`: it waits in the card and the answer comes to you later as a message. \`pin withdraw <id>\` takes it back; \`pin help\` lists the rest.</chat-note>`;
 
+/**
+ * Whether the installed chat screen can show the pin's questions: it says so in its own mod.json. While it doesn't (an
+ * older screen, no app home, anything unreadable), no agent hears of them. Read each time: a screen can be installed while the host runs.
+ */
+export function showsQuestions(appHome: string | null | undefined): boolean {
+  if (!appHome) return false;
+  try {
+    return JSON.parse(readFileSync(join(appHome, "mods", "chat", "mod.json"), "utf8"))?.pin_questions === true;
+  } catch {
+    return false;
+  }
+}
+
 /** A first message without the start note, the last line of it: only that exact note goes, so a message can't hide words in one. */
 export function stripStartNote(text: string): string {
   if (!text.endsWith(START_NOTE)) return text;

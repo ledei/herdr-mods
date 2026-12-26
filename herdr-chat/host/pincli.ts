@@ -14,6 +14,7 @@ herdr-chat pin message --last       pin your last answer; or --text '<words from
 herdr-chat pin unpin <id>           unpin a message
 herdr-chat pin ask "<question>"     leave a question you don't wait for: [--option <label>]… [--many] (more than one may be picked),
                                     or --json: a list of {question, header?, options?, multiSelect?} from stdin
+                                    (refused while the person's chat can't show questions in the card: ask in the chat then)
 herdr-chat pin withdraw <id>        take back a question you left
 herdr-chat pin json                 all of it as JSON
 The poster is short Markdown the person also edits (headings, lists, checkboxes). Your edits wait while they type,

@@ -2,11 +2,11 @@
 // What must never happen: a question is lost, an answer reaches the agent twice, or it lands in another conversation.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { PinBoard, answerMessage, posterTail, readAnswer, sameSession, START_NOTE, stripStartNote } from "../../host/pins.ts";
+import { PinBoard, answerMessage, posterTail, readAnswer, sameSession, showsQuestions, START_NOTE, stripStartNote } from "../../host/pins.ts";
 import type { SessionKey } from "../../host/pins.ts";
 import { Chat } from "../../host/chat.ts";
 import { Attachments } from "../../host/attachments.ts";
@@ -23,6 +23,17 @@ import { describeSession } from "../../host/providers/pi/sessions.ts";
 import { Host, idle, ROOT, startHost } from "./harness.ts";
 import { FAKE_CLAUDE } from "../fake-claude/host.ts";
 import type { AdapterHost, Ask, AskAnswer, Prompt, ProviderAdapter, StartOptions } from "../../host/providers/types.ts";
+
+/** The installed chat screen's mod.json, in the app home `home`: one that shows the pin's questions, and the one before it. */
+const NEW_SCREEN = '{ "place": "none", "title": "Chat", "focusable": true, "pin_questions": true }';
+const OLD_SCREEN = '{ "place": "none", "title": "Chat", "focusable": true }';
+const install = (home: string, screen: string | null) => {
+  const mod = join(home, "mods", "chat");
+  rmSync(mod, { recursive: true, force: true });
+  if (screen === null) return;
+  mkdirSync(mod, { recursive: true });
+  writeFileSync(join(mod, "mod.json"), screen);
+};
 
 const HERE: SessionKey = { provider: "codex", id: "t1", file: "/s/t1.jsonl" };
 const board = () => {
@@ -208,12 +219,14 @@ const PERSON = { person: true }, AGENT = { person: false };
 type Session = { id: string | null; file: string | null };
 
 /** A chat whose agent does only what the test says. `echoes: false`: the adapter reports its own copy of a message, as the ACP ones do. */
-async function rig(o: { dir?: string; provider?: string; session?: string | null; steer?: boolean; echoes?: boolean; stateDir?: boolean; atStart?: Ask[] } = {}) {
+async function rig(o: { dir?: string; provider?: string; session?: string | null; steer?: boolean; echoes?: boolean; stateDir?: boolean; atStart?: Ask[]; screen?: string | null; appHome?: null } = {}) {
   const dir = o.dir ?? realpathSync(mkdtempSync(join(tmpdir(), "pin-host-")));
   const steer = o.steer ?? true, echoes = o.echoes ?? true;
   const logged: string[] = [];
+  const home = join(dir, "home");
+  install(home, o.screen === undefined ? NEW_SCREEN : o.screen);
   const r = {
-    dir, logged, chat: null as unknown as Chat, host: null as unknown as AdapterHost,
+    dir, home, logged, chat: null as unknown as Chat, host: null as unknown as AdapterHost,
     prompts: [] as Prompt[], answers: [] as [string, AskAnswer][], started: [] as (StartOptions | undefined)[], queue: [] as Prompt[],
     /** Asks the agent has dropped without saying so. */
     gone: new Set<string>(),
@@ -305,7 +318,7 @@ async function rig(o: { dir?: string; provider?: string; session?: string | null
   };
   r.chat = new Chat({
     chat: "c", cwd: dir, session: o.session ?? null, adapter: adapter as ProviderAdapter, terminal: null, attachments: new Attachments(join(dir, "att")),
-    stateDir: o.stateDir === false ? null : join(dir, "state"), log: (m) => logged.push(m),
+    stateDir: o.stateDir === false ? null : join(dir, "state"), appHome: o.appHome === null ? null : home, log: (m) => logged.push(m),
   });
   r.chat.start(o.session ?? null);
   await r.chat.whenReady();
@@ -913,8 +926,58 @@ test("what an agent asks while it starts, and every question without a state dir
 });
 
 test("the start note is given to an agent only in a chat that has a pin", async () => {
-  assert.equal((await rig()).started[0]?.note, START_NOTE);
-  assert.equal((await rig({ stateDir: false })).started[0]?.note ?? null, null);
+  assert.equal((await rig()).started[0]?.note?.(), START_NOTE);
+  assert.equal((await rig({ stateDir: false })).started[0]?.note?.() ?? null, null);
+});
+
+// ---------------------------------------------------------------- a chat screen that can't show questions yet
+
+test("only a screen that says so itself shows questions: everything unclear is a no", () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "pin-screen-")));
+  for (const [screen, shows] of [
+    [NEW_SCREEN, true], [OLD_SCREEN, false], [null, false], ["", false], ["{ \"pin_questions\": tr", false], ["null", false],
+    ['{ "pin_questions": "true" }', false], ['{ "pin_questions": 1 }', false], ['{ "pin_questions": false }', false],
+  ] as const) {
+    install(home, screen);
+    assert.equal(showsQuestions(home), shows, String(screen));
+  }
+  assert.equal(showsQuestions(null), false);
+});
+
+for (const [what, o] of Object.entries({
+  "an old screen": { screen: OLD_SCREEN }, "no screen": { screen: null }, "a broken file": { screen: "{" }, "no app home": { appHome: null },
+} as Record<string, Parameters<typeof rig>[0]>)) {
+  test(`${what}: an agent hears nothing of questions and can leave none; what it waits for is asked and kept as ever`, async () => {
+    const r = await rig(o);
+    assert.equal(r.started[0]!.note!(), null);
+    await assert.rejects(r.op("pin_ask", { text: "Tea or coffee?" }, AGENT), /can't show questions yet: ask in the chat/);
+    assert.deepEqual([r.questions(), r.chat.state.pins!.unseen], [[], 0]);
+    r.run();
+    const id = r.ask("1");
+    assert.equal(r.chat.state.dialog?.id, id);
+    r.settle();
+    assert.deepEqual([r.q(id).state, r.q(id).ended], ["open", "turn"]);
+    await r.op("send", { text: "go on" });
+    assert.equal(r.prompts.at(-1)!.text, "go on", "not even that its question is open");
+    assert.deepEqual((await r.op("pins", {}, AGENT)).questions, []);
+    assert.equal((await r.op("pins")).questions.length, 1, "the screen gets them all the same");
+  });
+}
+
+test("the new screen is installed while the host runs: from the next message on the agent has all of it", async () => {
+  const { r, id } = await lateQuestion({ screen: OLD_SCREEN });
+  await r.op("pin_poster", { text: "# Goal", rev: 0 });
+  await r.op("send", { text: "one" });
+  assert.match(r.prompts.at(-1)!.text, /# Goal/);
+  assert.ok(!r.prompts.at(-1)!.text.includes(id), "the poster goes as before, without the question");
+  r.run();
+  r.echo();
+  r.settle();
+  install(r.home, NEW_SCREEN);
+  assert.equal(r.started[0]!.note!(), START_NOTE);
+  await r.op("send", { text: "two" });
+  assert.match(r.prompts.at(-1)!.text, new RegExp(`\\[${id}\\]`));
+  assert.ok((await r.op("pin_ask", { text: "Tea?" }, AGENT)).question);
 });
 
 // ---------------------------------------------------------------- the command, and each real adapter on its fake agent
@@ -945,11 +1008,20 @@ const bin = (h: Host, ...args: string[]) => execFileSync(join(ROOT, "bin", "herd
 const done = (n: number) => (x: any) => idle(x) && x.items.filter((i: any) => i.kind === "assistant" && !i.streaming).length >= n;
 
 test("pi: the first message carries the note out of sight, a command goes without it, and an answer to `pin ask` arrives", async () => {
-  const h = await startHost({ name: "pin-ask-pi", speed: 5 });
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "pin-home-")));
+  install(home, OLD_SCREEN);
+  const h = await startHost({ name: "pin-ask-pi", speed: 5, env: { HERDR_APP_HOME: home } });
   try {
     const c = h.client;
     await c.waitFor(idle, 10_000);
     const sent = () => h.piCommands().filter((x) => x.type === "prompt").map((x) => x.message as string);
+    await c.req("send", { text: "before" });
+    await c.waitFor(done(1), 5000);
+    assert.throws(() => bin(h, "ask", "Tea or coffee?"), /can't show questions yet: ask in the chat/);
+    assert.deepEqual(sent().splice(0), ["before"], "an old screen: no note");
+    install(home, NEW_SCREEN); // while the host runs
+    await c.req("new_session", {});
+    await c.waitFor(idle, 5000);
     await c.req("send", { text: "/nothing here" });
     await c.waitFor(idle, 5000);
     await c.req("send", { text: "hello" });
@@ -959,7 +1031,7 @@ test("pi: the first message carries the note out of sight, a command goes withou
     const r = await c.req("pin_answer", { answers: [{ question: id, answers: { q0: "Tea" } }] });
     assert.equal(r.results[0].result, "sent");
     await c.waitFor((x) => x.state.pins.questions[0].delivery === "delivered", 5000, "Pi's echo");
-    assert.deepEqual(sent(), ["/nothing here", `hello\n\n${START_NOTE}`, 'Answer to your question "Tea or coffee?": Tea']);
+    assert.deepEqual(sent().slice(1), ["/nothing here", `hello\n\n${START_NOTE}`, 'Answer to your question "Tea or coffee?": Tea']);
     await c.waitFor(idle, 5000);
     await c.req("new_session", {});
     await c.waitFor(idle, 5000);
@@ -977,7 +1049,7 @@ test("pi: a first message that failed takes the checkpoint of a provider switch 
   let fail = true;
   Object.assign(a, {
     proc: { exited: false, request: async (_m: string, p: any) => { sent.push(p.message); if (fail) throw new Error("no"); return { disposition: "started" }; } },
-    note: START_NOTE, noteDue: true, pendingCheckpoint: "<cp>", host: { emit() {}, log() {} },
+    note: () => START_NOTE, noteDue: true, pendingCheckpoint: "<cp>", host: { emit() {}, log() {} },
   });
   const go = (text: string) => a.prompt({ id: text, text, images: [], mode: "auto", busy: false });
   await assert.rejects(go("one"));
@@ -1000,7 +1072,7 @@ test("where history is read back, no agent's first message shows the note", () =
 
 test("acp: the note is a block of its own after the first message; a command waits for the next, a failed one sends it again", async () => {
   const sent: any[] = [];
-  let fail = false;
+  let fail = false, note: string | null = null;
   const a = new AcpAdapter({ cwd: "/", command: "x", args: [], log: () => {} }, AGY_PROFILE);
   const go = async (text: string) => {
     await a.prompt({ id: text, text, images: [], mode: "auto", busy: false });
@@ -1009,8 +1081,10 @@ test("acp: the note is a block of its own after the first message; a command wai
   };
   Object.assign(a as any, {
     proc: { exited: false, request: async (_m: string, p: any) => { sent.push(p.prompt); if (fail) throw new Error("no"); return { stopReason: "end_turn" }; } },
-    sessionId: "s", note: START_NOTE, noteDue: true, host: { emit() {}, log() {} },
+    sessionId: "s", note: () => note, noteDue: true, host: { emit() {}, log() {} },
   });
+  assert.deepEqual(await go("early"), ["early"], "none to give yet");
+  note = START_NOTE;
   assert.deepEqual(await go("/help"), ["/help"]);
   fail = true;
   assert.deepEqual(await go("one"), ["one", `\n\n${START_NOTE}`]);
@@ -1025,7 +1099,7 @@ test("acp: a conversation opened again has the note in its first message already
     const a = new AcpAdapter({ cwd: "/", command: "x", args: [], log: () => {} }, AGY_PROFILE) as any;
     const sent: any[] = [];
     Object.assign(a, {
-      note: START_NOTE, host: { emit() {}, log() {} },
+      note: () => START_NOTE, host: { emit() {}, log() {} },
       proc: {
         exited: false,
         request: async (m: string, q: any) => {
@@ -1054,19 +1128,21 @@ await import(${JSON.stringify(FAKE_CLAUDE)});
 `, { mode: 0o755 });
   const h = await new Host({
     name: "pin-claude", dir, provider: "claude", agent, piArgs: [],
-    env: { CLAUDE_CONFIG_DIR: join(dir, "claude-config"), FAKE_CLAUDE_LOG: join(dir, "claude-in.jsonl"), FAKE_CLAUDE_SPEED: "4", ANTHROPIC_MODEL: "" },
+    env: { CLAUDE_CONFIG_DIR: join(dir, "claude-config"), FAKE_CLAUDE_LOG: join(dir, "claude-in.jsonl"), FAKE_CLAUDE_SPEED: "4", ANTHROPIC_MODEL: "", HERDR_APP_HOME: join(dir, "home") },
   }).start();
   try {
     const c = h.client;
     await c.waitFor(idle, 10_000);
     await c.req("send", { text: "one" });
     await c.waitFor(done(1), 5000);
+    install(join(dir, "home"), NEW_SCREEN); // while the host runs
     await c.req("resume", {});
     await c.waitFor(idle, 10_000);
     await c.req("switch_session", { path: c.state.sessionFile });
     await c.waitFor(idle, 10_000);
-    seen.push(...readFileSync(join(dir, "prompts.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)));
-    assert.deepEqual(seen.map(([text]) => text), [START_NOTE, START_NOTE, START_NOTE], "a start, a restart by the chat, one by the adapter itself");
+    const starts = readFileSync(join(dir, "prompts.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.deepEqual(starts.map((x) => x?.[0] ?? null), [null, START_NOTE, START_NOTE], "an old screen; then a restart by the chat, one by the adapter itself");
+    seen.push(...starts.slice(1));
   } finally {
     await h.stop();
   }
@@ -1081,7 +1157,8 @@ test("codex: the note goes with the person's own instructions to every thread it
   let own: string | null | Error = "Always answer in Swedish.";
   const calls: [string, any][] = [];
   a.host = { emit() {}, log() {}, running: false, working: false };
-  a.note = START_NOTE;
+  let note: string | null = START_NOTE;
+  a.note = () => note;
   a.proc = {
     exited: false,
     request: async (m: string, p: any) => {
@@ -1114,7 +1191,8 @@ test("codex: the note goes with the person's own instructions to every thread it
   own = new Error("no such method");
   assert.deepEqual(await given(() => a.newSession()), ["thread/start", undefined], "never in the place of theirs");
   own = null;
-  a.note = null;
+  note = null;
+  assert.deepEqual(await given(() => a.newSession()), ["thread/start", undefined], "a screen that can't show questions");
   assert.deepEqual(await given(() => a.openThread(null, "<cp>")), ["thread/start", "<cp>"], "a chat without a pin: the checkpoint alone");
   assert.equal(a.answer("gone", { cancelled: true }), false);
 });

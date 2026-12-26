@@ -9,12 +9,9 @@ import { join } from "node:path";
 import { Host, idle, sleep, ARTIFACTS } from "./harness.ts";
 import { readRegistry, readLock, lockPath } from "../../host/registry.ts";
 import { claimDir } from "../../host/claim.ts";
-import { START_NOTE } from "../../host/pins.ts";
 
 const N = 6;
-/** What the fake Pi answers to a session's first message: its first 60 characters, the start note behind the text. */
-const firstReply = (text: string) => `ok: ${`${text}\n\n${START_NOTE}`.slice(0, 60)}`;
-const answered = (text: string, reply = `ok: ${text}`) => (x: any) => idle(x) && x.items.some((i: any) => i.kind === "assistant" && i.text === reply);
+const answered = (text: string) => (x: any) => idle(x) && x.items.some((i: any) => i.kind === "assistant" && i.text === `ok: ${text}`);
 
 function alive(pid: number): boolean {
   try {
@@ -45,7 +42,7 @@ async function chatWithSession(name: string): Promise<{ dir: string; chat: strin
   try {
     await a.client.waitFor(idle, 10_000);
     await a.client.req("send", { text: "before the restart" });
-    await a.client.waitFor(answered("before the restart", firstReply("before the restart")), 5000);
+    await a.client.waitFor(answered("before the restart"), 5000);
     return { dir: a.dir, chat: a.chat, session: a.client.state.sessionFile! };
   } finally {
     await a.stop();
@@ -99,7 +96,7 @@ test("one host per chat: N hosts started at once for one chat: one serves, the r
     assert.equal(readLock(session)?.pid, winner.proc.pid, "the session lock is the serving host's");
     // The chat still works, through the registry, on its history.
     winner.client = await winner.connect();
-    await winner.client.waitFor((x) => idle(x) && x.items.some((i) => i.text === firstReply("before the restart")), 10_000, "the session's history");
+    await winner.client.waitFor((x) => idle(x) && x.items.some((i) => i.text === "ok: before the restart"), 10_000, "the session's history");
     await winner.client.req("send", { text: "after the race" });
     await winner.client.waitFor(answered("after the race"), 5000);
     winner.artifact("one-host-race-winner", { race: data });
@@ -135,7 +132,7 @@ test("one host per chat: a host killed with SIGKILL leaves a stale claim; the ne
     assert.equal(readRegistry(first.stateDir, chat)?.pid, serving[0]!.proc.pid);
     assert.deepEqual(started.map((a) => a.ppid), [serving[0]!.proc.pid], "one agent process");
     serving[0]!.client = await serving[0]!.connect();
-    await serving[0]!.client.waitFor((x) => idle(x) && x.items.some((i) => i.text === firstReply("before the restart")), 10_000, "the session's history");
+    await serving[0]!.client.waitFor((x) => idle(x) && x.items.some((i) => i.text === "ok: before the restart"), 10_000, "the session's history");
   } finally {
     for (const h of hosts) await h.stop();
   }
@@ -150,7 +147,7 @@ test("one host per chat: a claim whose pid now runs another process (pid reuse) 
   writeFileSync(join(folder, `${newest + 1}.json`), JSON.stringify({ pid: process.pid, started: "Thu Jan  1 00:00:00 1970", terminal: "t-gone", at: 0 }) + "\n");
   const h = await new Host({ name: "reuse-b", dir, chat, session }).start();
   try {
-    await h.client.waitFor((x) => idle(x) && x.items.some((i) => i.text === firstReply("before the restart")), 10_000, "serves the chat");
+    await h.client.waitFor((x) => idle(x) && x.items.some((i) => i.text === "ok: before the restart"), 10_000, "serves the chat");
     assert.equal(readRegistry(h.stateDir, chat)?.pid, h.proc.pid);
     assert.match(readFileSync(join(dir, "state", "logs", `${chat}.log`), "utf8"), new RegExp(`took over the claim of a host that died \\(pid ${process.pid}\\)`));
   } finally {
@@ -174,7 +171,7 @@ test("one host per chat: a restart (the old host shuts down, then a new one star
     assert.equal(serving.length, 1, "the replacement serves, a second start at the same moment refuses");
     const b = serving[0]!;
     b.client = await b.connect();
-    await b.client.waitFor((x) => idle(x) && x.items.some((i) => i.text === firstReply("before the restart")), 10_000, "the same session's history");
+    await b.client.waitFor((x) => idle(x) && x.items.some((i) => i.text === "ok: before the restart"), 10_000, "the same session's history");
     await b.client.req("send", { text: "after the restart" });
     await b.client.waitFor(answered("after the restart"), 5000);
     // The restart after this one: a SIGTERM (the mod's kill) frees the chat too.
@@ -208,7 +205,7 @@ test("one host per chat: a host from before the claim (none on disk) still runs 
     // Once the old one is gone (the mod's sweep ends it), resume opens the session.
     await old.stop();
     await b.client.req("resume");
-    await b.client.waitFor((x) => idle(x) && x.items.some((i) => i.text === firstReply("before the restart")), 10_000, "opened after resume");
+    await b.client.waitFor((x) => idle(x) && x.items.some((i) => i.text === "ok: before the restart"), 10_000, "opened after resume");
   } finally {
     artifact("one-host-legacy-duplicate", { test: "one-host-legacy-duplicate", old: old.proc.pid, new: b?.proc.pid ?? null, state: b?.client?.state ?? null, items: b?.client?.items ?? null, lock: readLock(session) });
     await b?.stop();
@@ -228,7 +225,7 @@ test("one host per chat: a session lock left by a host of this chat that died, i
     writeFileSync(lockPath(session), JSON.stringify(lock) + "\n");
     const h = await new Host({ name: `stale-lock-${label}`, dir, chat, session }).start();
     try {
-      await h.client.waitFor((x) => (idle(x) && x.items.some((i) => i.text === firstReply("before the restart"))) || x.state.phase === "conflict", 10_000, "opened or conflict");
+      await h.client.waitFor((x) => (idle(x) && x.items.some((i) => i.text === "ok: before the restart")) || x.state.phase === "conflict", 10_000, "opened or conflict");
       artifact(`one-host-stale-lock-${label}`, { test: "one-host-stale-lock", label, lockBefore: lock, host: h.proc.pid, state: h.client.state, lockAfter: readLock(session) });
       assert.notEqual(h.client.state.phase, "conflict", `${label}: no conflict with a dead host's lock`);
       assert.equal(readLock(session)?.pid, h.proc.pid, `${label}: the new host holds the session`);

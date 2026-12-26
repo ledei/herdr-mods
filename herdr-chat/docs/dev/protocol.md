@@ -1020,5 +1020,14 @@ them back to the composer like any other queued message (`abort`'s `restored`).
   agents: a text block of its own right behind the message's); a first message that is a command goes without it, and
   the next one carries it. The chat never shows it: it hides exactly today's words, so a reworded note would show the
   old one in chats begun before.
+- **Only with a screen that shows them.** All of this waits until the installed chat screen can show the pin's
+  questions. It says so in its own `mods/chat/mod.json`: `"pin_questions": true`. **The version of the chat mod that
+  draws the pin's questions has to bring exactly that field, and no version before it.** The host reads the file from the
+  app home each time, so a host that runs already notices a new install. Anything else (no field, another value, no
+  file, a broken one, no app home) is a no. Then: no start note, `pin_ask` is an error ("The pin can't show questions yet: ask in the
+  chat.") and keeps nothing, the tail has no lines about questions, and `pins` gives the agent `questions: []`. What an agent
+  waits for is asked and kept as ever, and the mod gets all of it. Once the screen can: the tail has the open ones with
+  the next message; Claude Code and Codex get the note when they start or open a conversation next, the others with the
+  next message of a conversation whose first one went without it.
 - Claude Code records its system prompt with the conversation and replays that on a resume, so one begun before v3.18 gets
   no note until it is compacted.
