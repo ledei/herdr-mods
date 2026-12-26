@@ -157,7 +157,7 @@ test("an answer is checked against its question", () => {
   assert.deepEqual(readAnswer("questions", undefined, { answers: { q0: ["a", "b"] } }), { answers: { q0: ["a", "b"] } });
   assert.throws(() => readAnswer("questions", undefined, { answers: { q0: 3 } }), /must be a string/);
   assert.throws(() => readAnswer("questions", undefined, { answers: { q0: ["a", 3] } }), /must be a string/);
-  assert.throws(() => readAnswer("questions", undefined, {}), /needs `answers/);
+  for (const answers of [undefined, null, "Tea"]) assert.throws(() => readAnswer("questions", undefined, { answers }), /needs `answers/);
   assert.throws(() => readAnswer("questions", undefined, { answers: ["a"] }), /answers/);
 });
 
