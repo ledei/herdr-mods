@@ -705,6 +705,11 @@ test('diagram in Chrome: a line with two makers says both, the top counts each a
   // An ended one counts nowhere.
   await page.open(two([{ name: 'build-1-3', role: 'builder', provider: 'agy', model: null, state: 'done', ended: true }]));
   assert.equal((await seen()).top, both.top);
+  // Two of a line that run the same thing are two agents at the top, and one line in the box.
+  await page.open(two([{ name: 'build-1-3', role: 'builder', provider: 'codex', model: null, state: 'working' }]));
+  const codex = (top) => Number(/Codex, (\d+) agent/.exec(top)[1]);
+  const three = await seen();
+  assert.deepEqual([codex(three.top), three.who.slice(2, 4)], [codex(both.top) + 1, ['Codex · build-1-2 and build-1-3', 'Default model']]);
   // A line whose agents were all ended is not counted either: its box says what the plan says, and nobody is there.
   await page.open(two([{ name: 'build-2', role: 'builder', provider: 'claude', model: 'opus', state: 'done', ended: true }]));
   const claude = (top) => Number(/Claude, (\d+) agent/.exec(top)[1]);
