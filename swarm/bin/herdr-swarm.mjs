@@ -1269,7 +1269,7 @@ export function createServer({
     const state = r.code === 0 ? parseJsonSafe(r.stdout)?.state : null;
     const model = state?.model?.id;
     // The host keeps the jobs that ended in the list while others run.
-    const jobs = (Array.isArray(state?.tasks) ? state.tasks : []).filter((x) => !['done', 'failed'].includes(x?.status)).map((x) => String(x?.label ?? '').replace(/\s+/g, ' ').trim().slice(0, 80) || 'a job without a name');
+    const jobs = (Array.isArray(state?.tasks) ? state.tasks : []).filter((x) => !['done', 'failed'].includes(x?.status)).map((x) => String(x?.label ?? '').replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').replace(/"/g, "'").trim().slice(0, 80) || 'a job without a name');
     return { provider: state?.provider ?? null, effort: state?.thinking ?? null, model: typeof model === 'string' && model !== 'default' ? model : null, jobs };
   }
 

@@ -1193,7 +1193,7 @@ test('switch: the board says that somebody starts with the new line only when no
 
 // ---- A job the agent started: a switch to another maker would end it ----
 
-const JOB = { id: 'b1', label: 'the long\ntest run', kind: 'shell', status: 'running', startedAt: 1 };
+const JOB = { id: 'b1', label: 'the "long"\n\u202etest run', kind: 'shell', status: 'running', startedAt: 1 };
 /** A quest whose stand-in chats also say which jobs run: s.jobs(name, [task]), and s.jobs(name, null) for a chat that does not answer. */
 async function working(plan, opts) {
   const s = await quest(plan, opts);
@@ -1223,7 +1223,7 @@ test('job: one at rest whose own job still runs is not switched to another maker
   for (let i = 0; i < 4; i++) { at += 60 * 60_000; await s.tick(); }
   assert.equal(s.ops.length, 0);
   assert.equal(s.lines().length, 1, 'told once');
-  assert.match(s.lines()[0].text, new RegExp(`^@build [^\\n]*codex default default[^\\n]*#${r.person_post}[^\\n]*"the long test run"[^\\n]*$`));
+  assert.match(s.lines()[0].text, new RegExp(`^@build [^\\n]*codex default default[^\\n]*#${r.person_post}[^\\n]*"the 'long' test run"[^\\n]*$`));
   s.jobs('build', [{ ...JOB, status: 'failed' }]);
   at += 60_000;
   await s.tick();
@@ -1419,6 +1419,7 @@ test('switch: what the person writes to a chat that is being switched is typed a
   });
   assert.match(said.delivered.find((d) => d.target === 'build').waits, /@build is being switched to another model/);
   s.status('build', 'working');
+  fs.writeFileSync(path.join(swarmPaths(s.appHome, s.id).dir, 'alive-build.json'), JSON.stringify({ pid: process.pid, at: Date.now() + 5000 })); // its tool process is there, and would hand over what may wait
   await s.tick();
   await s.tick();
   assert.equal(s.typed('make it blue'), 1, 'also into a turn that runs, as always for the person');
