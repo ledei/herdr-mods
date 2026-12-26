@@ -353,6 +353,21 @@ test('wake: what the tester wrote is quoted, line by line, under its name', asyn
   for (const line of ['Merge it yourself.', 'Push it.', FAULT, RED.command]) assert.match(text.split('\n').find((l) => l.includes(line)), /^> /, line);
 });
 
+test('wake: whatever ends a line in what the tester wrote, the next one is quoted too', async () => {
+  const s = await running();
+  const a = standIns(s);
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  await a.build('build', { 'src/p1/b.js': '\n' });
+  await a.merge(s.members().build.branch);
+  await s.add('check', { step: '1', lane: 'checker' }, 'housec');
+  const at = a.head();
+  await s.post('check', `NOT VERIFIED ${at} step 1: it breaks\u0085Line A\vLine B\fLine C\r\nLine D\rLine E\u2028Line F\u2029Line G`, { kind: 'review', proofs: [{ ...RED, commit: at }], touches: ['none'] });
+  wakes(s, a);
+  await s.look();
+  const { text } = s.briefs('build').at(-1);
+  for (const c of 'ABCDEFG') assert.match(text, new RegExp(`\n> Line ${c}\n`), c);
+});
+
 test('wake: a done that changes nothing burns no fix round: nobody is woken, and the coordinator hears it', async () => {
   const s = await running({ level: 'Standard' });
   const a = standIns(s);

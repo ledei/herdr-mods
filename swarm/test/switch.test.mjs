@@ -1194,9 +1194,8 @@ test('switch: the board says that somebody starts with the new line only when no
 // ---- A job the agent started: a switch to another maker would end it ----
 
 const JOB = { id: 'b1', label: 'the "long"\n\u202etest run', kind: 'shell', status: 'running', startedAt: 1 };
-/** A quest whose stand-in chats also say which jobs run: s.jobs(name, [task]), and s.jobs(name, null) for a chat that does not answer. */
-async function working(plan, opts) {
-  const s = await quest(plan, opts);
+/** Stand-in chats that also say which jobs run: s.jobs(name, [task]), and s.jobs(name, null) for a chat that does not answer. */
+function withJobs(s) {
   const plain = s.hooks['host inspect'];
   const of = {};
   s.jobs = (name, tasks) => { of[s.members()[name].chatId] = tasks; };
@@ -1208,6 +1207,11 @@ async function working(plan, opts) {
   };
   s.soon = () => updateRun(s.appHome, s.id, (r) => { for (const w of r.switches.waiting) delete w.askAt; }); // the time until it is asked again has passed
   s.lines = () => s.posts().filter((p) => /a job it started still runs/.test(p.text));
+  return s;
+}
+/** A quest with such chats, and one builder in it. */
+async function working(plan, opts) {
+  const s = withJobs(await quest(plan, opts));
   await s.add('build');
   return s;
 }
@@ -1457,4 +1461,89 @@ test('switch: a new brief for one that is being switched is typed after that, on
   await s.tick();
   assert.equal(typed(), 1);
   assert.match(s.sent('build'), /Work where you did before/);
+});
+
+/** A builder whose merged step failed its check: s.again() is the next round for it, by the coordinator of its side quest. */
+async function sentBack() {
+  const s = withJobs(chats(await running()));
+  const a = standIns(s);
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  await a.build('build', { 'src/p1/a.js': 'a\n' });
+  await a.merge(s.members().build.branch);
+  await s.add('check', { step: '1', lane: 'checker' }, 'housec');
+  await s.post('check', `NOT VERIFIED ${a.head()} step 1: it breaks`, { kind: 'review' });
+  s.again = () => s.call('swarm_add', { name: 'build', brief: 'mend it', task: 't', step: '1', lane: 'builder' }, 'housec');
+  s.wait = () => s.run().switches.waiting[0];
+  return s;
+}
+
+test('job: a new round for an agent whose switch waits for its job ends no job, also when its chat gives no answer just then', async () => {
+  for (const answers of [true, false]) {
+    const s = await sentBack();
+    s.jobs('build', [JOB]);
+    const change = await s.choose('build', 'codex', 'default', 'default');
+    assert.equal((await s.call('swarm_switch', { ...change, continue_now: true })).waits.length, 1);
+    if (!answers) s.jobs('build', null);
+    await s.again();
+    assert.deepEqual([s.ops, s.lines().length], [[], 1], 'the job goes on, and the board said so once');
+    assert.match(s.sent('build'), /mend it/, 'its brief waits for nothing');
+    s.jobs('build', []);
+    s.soon();
+    await s.tick();
+    assert.deepEqual(s.ops, [{ provider: 'codex', continueNow: true }], 'and what the coordinator said about it still counts');
+  }
+});
+
+test('switch: a new round for an agent whose switch waits for quota does not tell that a second time', async () => {
+  const s = await sentBack();
+  s.busy('build');
+  await s.switch('build', 'codex', 'default', 'default');
+  updateRun(s.appHome, s.id, (r) => { r.switches.waiting[0].told = true; });
+  s.of('build').busy = true;
+  s.status('build', 'working');
+  await s.again();
+  assert.equal(s.wait().told, true);
+});
+
+test('switch: a new round with a newer choice takes nothing over from the one that waited', async () => {
+  const s = await sentBack();
+  s.busy('build');
+  const change = await s.choose('build', 'codex', 'default', 'default');
+  await s.call('swarm_switch', { ...change, continue_now: true });
+  updateRun(s.appHome, s.id, ({ switches: w }) => {
+    Object.assign(w.waiting[0], { told: true, job: Date.now(), jobTold: true });
+    Object.assign(w.lines.build, { model: 'default', post: change.person_post + 1000 });
+  });
+  await s.again();
+  const { post, goOn, told, job, jobTold } = s.wait();
+  assert.deepEqual([post, goOn, told, job, jobTold], [change.person_post + 1000, undefined, undefined, undefined, undefined]);
+});
+
+test('switch: a chat that has the terminal number of the agent now is told nothing and gets no label, and the agent is switched all the same', async () => {
+  for (const [maker, model, effort] of [['claude', 'sonnet', 'low'], ['codex', 'default', 'default']]) {
+    for (const taken of [false, true]) {
+      const s = await quest();
+      await s.add('build');
+      const { terminal } = s.members().build;
+      s.slow = async () => { if (taken) s.terminal(terminal, { labels: { 'herdr-chat.chat': 'c-somebody-else' } }); }; // while it is being switched
+      const from = s.calls.length;
+      const r = await s.call('swarm_switch', { ...await s.choose('build', maker, model, effort), continue_now: true });
+      assert.equal(r.switched.length, 1);
+      assert.equal(s.runs('build'), `${maker} ${model} ${effort}`);
+      const did = s.calls.slice(from).filter(([, what, to, text]) => to === terminal && (what === 'label' || (what === 'send' && text === 'Continue.')));
+      assert.equal(did.length, taken ? 0 : 1, `${maker}, ${taken ? 'taken' : 'its own'}`);
+    }
+  }
+});
+
+test('job: a post that waits in the queue for an agent is typed at the next look, although its switch waits for a job', async () => {
+  const s = await working();
+  s.jobs('build', [JOB]);
+  await s.switch('build', 'codex', 'default', 'default');
+  const { seq } = await s.call('swarm_post', { from: 'coordinator', to: ['build'], text: 'look at this next' });
+  const typed = () => s.sent('build').split('look at this next').length - 1;
+  const before = typed();
+  updateRun(s.appHome, s.id, (r) => { r.waiting = [{ seq, to: 'build' }]; });
+  await s.tick();
+  assert.deepEqual([typed(), s.ops.length], [before + 1, 0]);
 });
