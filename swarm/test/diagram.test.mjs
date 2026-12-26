@@ -106,6 +106,22 @@ test('diagram: a box says the model and effort in words, and an agy id gives its
   assert.deepEqual([said('build'), said('ui'), said('second')], [['Opus', 'high'], ['default model', ''], ['gemini-4-neon', 'high']]);
 });
 
+test('diagram: who has a box, and where, when a plan names only owners or a line is not who it seems', () => {
+  const line = (role) => ({ role, provider: 'claude', model: 'opus', effort: 'high', by: 'plan' });
+  const drawnOf = (builders, more = {}) => drawingOf({
+    planNow: { steps: [{ id: '1', after: [], builders: builders[0], testers: [] }, { id: '2', after: [], builders: builders[1], testers: [] }], lines: { build: line('builder'), spare: line('tester') }, waiting: [] },
+    steps: [{ id: '1', owner: 'Build', title: 'one' }, { id: '2', owner: 'spare', title: 'two' }],
+    ...more,
+  });
+  // A plan from before the list of who builds: the owner builds, unless the owner is one who checks.
+  const old = drawnOf([[], []], { members: [{ name: 'build-2', role: 'builder', state: 'working' }], lists: { quests: [{ id: 'q1', name: 'part', coordinator: 'build' }], tasks: [{ id: '1', quest: 'q1' }] } });
+  assert.deepEqual([node(old, 'build').steps, node(old, 'build').members], [['1'], ['build-2']]); // only who is there is named
+  assert.deepEqual([node(old, 'spare').col, node(old, '@step-2').steps], ['check', ['2']]); // a tester with nothing to test still checks
+  assert.equal(old.zones[0].lead, null, 'a coordinator who builds has no second box as lead');
+  // With that list, a step it leaves empty has no builder, whoever owns it.
+  assert.deepEqual(drawnOf([[], ['build']]).steps.map((x) => x.builders), [[], ['build']]);
+});
+
 // A name that looks like code, in every place a plan can put text; a plan file may not hold "<!", what the person writes may.
 const CODE = '</script><img src=x onerror="window.__hit=1"> {{ 7*7 }} </x-dc> <x-dc> & "q"';
 
