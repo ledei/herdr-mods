@@ -2157,7 +2157,7 @@ export function createServer({
     const due = withSwarmLock(appHome, id, () => {
       const run = readRun(appHome, id);
       const { pause, waiting } = run;
-      const switchFirst = new Set(switchesOf(run).waiting.filter((w) => !(w.tried && now() - w.tried > HOLD_MS)).map((w) => w.name));
+      const switches = switchesOf(run).waiting;
       const membersData = readMembers(appHome, id);
       const board = readPosts(appHome, id);
       const posts = new Map(board.map((p) => [p.seq, p]));
@@ -2170,9 +2170,13 @@ export function createServer({
       for (const to of new Set(keep.map((w) => w.to))) {
         const theirs = keep.filter((w) => w.to === to && !unseenBy(to, posts.get(w.seq), membersData.members, board)).sort((a, b) => a.seq - b.seq);
         if (failed.has(to) || !theirs.length || theirs.some((w) => w.claim && now() - w.claim.at < CLAIM_MS)) continue; // on its way
-        if (switchFirst.has(to) || (pause && sq.holdsWake(pause, agents, { to }))) continue;
+        if (pause && sq.holdsWake(pause, agents, { to })) continue;
         const { terminal } = resolveRecordTerminal(id, membersData, to, terminals);
         const status = live[terminal]?.status;
+        // A switch goes first, but only while it can: the agent rests, no pause holds it, its model has quota, and its chat took it in time.
+        const first = switches.find((w) => w.name === to);
+        const can = () => !['working', 'starting'].includes(status) && !first.told && !(now() - first.tried > HOLD_MS) && !(pause && sq.pausedBy(pause, agents.find((a) => a.name === to)?.quest ?? null));
+        if (first && (claimHolds(first.claim) || can())) continue;
         if (!terminal || (terminals.length && (!isLiveTerm(live[terminal]) || status === 'blocked'))) continue;
         const there = chatIdentity({ terminal, live });
         const rec = to === 'coordinator' ? membersData.coordinator : membersData.members[to];
@@ -3794,7 +3798,8 @@ export function createServer({
         const finished = finishedWhy(w.name, m, posts, lists);
         if (finished) { done.push({ name: w.name, reason: finished, w }); return false; }
         const stop = quotaStop(plan)(w.to.provider, w.to.model);
-        if (stop) {
+        if (!stop) delete w.told;
+        else {
           if (!w.told) done.push({ name: w.name, reason: `${stop.text}. It waits for that`, w });
           w.told = true;
           return true;

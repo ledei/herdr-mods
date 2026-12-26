@@ -582,6 +582,31 @@ test('switch: it comes before the posts that wait for that agent, and a chat tha
   assert.equal(s.runs('build'), 'codex default default', 'and it still waits for its moment');
 });
 
+test('switch: one that waits holds up no post for an agent at work: one marked for its turn still arrives in it', async () => {
+  const s = await quest();
+  await s.add('build');
+  s.busy('build');
+  await s.switch('build', 'codex', 'default', 'default');
+  const waits = async (text, more) => { const { seq } = await s.call('swarm_post', { from: 'coordinator', to: ['read'], text }); updateRun(s.appHome, s.id, (r) => { r.waiting.push({ seq, to: 'build', ...more }); }); };
+  await waits('kept during a pause', { atOnce: true });
+  await s.tick();
+  assert.match(s.sent('build'), /kept during a pause/);
+  assert.equal(s.ops.length, 0, 'and the switch waits for the end of the turn');
+});
+
+test('switch: a pause that does not hold a post for an agent lets it through, although its switch waits for Resume', async () => {
+  const s = await quest();
+  await s.add('build');
+  s.busy('build');
+  await s.switch('build', 'codex', 'default', 'default');
+  await s.make('t77').pause(s.id, { terminal: 't77' });
+  s.busy('build', false);
+  await s.make('t77').personPost(s.id, '@build is it the blue one?', { terminal: 't77', to: ['build'] });
+  await s.tick();
+  assert.match(s.sent('build'), /is it the blue one/);
+  assert.equal(s.ops.length, 0);
+});
+
 test('switch: a model without quota while it waits: that is told once, posts are not kept for it, and it switches when the quota is back', async () => {
   let at = Date.now();
   const s = await quest({}, { now: () => at });
@@ -596,6 +621,7 @@ test('switch: a model without quota while it waits: that is told once, posts are
   usage(100);
   s.busy('build', false);
   await s.tick();
+  assert.equal(sent(), first + 1, 'at once: it is known that nothing will be switched now');
   at += 3 * 60_000;
   usage(100);
   await s.tick();
@@ -857,4 +883,36 @@ test('warn: the coordinator\'s own switch says it too', async () => {
   await s.add('build');
   const r = await s.call('swarm_switch', { name: 'build', model: 'sonnet', reason: 'opus is slow today' });
   assert.match(r.switched[0].warning, /@check-b[^]*@build[^]*same model/);
+});
+
+// ---- Quota: of one model, or of all of a maker's ----
+
+/** What the usage panel saved. `windows`: { claude: { week: 10, 'weekly_scoped:opus': 100 } }, in percent. */
+const usageOf = (s, windows) => {
+  const sec = Date.now() / 1000;
+  const bucket = (all) => ({ installed: true, report: { status: 'ok', observedAt: sec - 60, windows: Object.entries(all).map(([id, percent]) => ({ id, short: id, long: id, percent, resetsAt: sec + 3600 })) } });
+  fs.writeFileSync(path.join(s.appHome, 'shared.json'), JSON.stringify({ 'usage-limits.state': Object.fromEntries(Object.entries(windows).map(([p, all]) => [p, bucket(all)])) }));
+};
+
+test('switch: a model without quota is refused by its name, its post can be used later, and the maker\'s other models work', async () => {
+  const s = await quest();
+  await s.add('build');
+  await s.add('read', { workspace: 'reviewer' });
+  usageOf(s, { claude: { week: 10, 'weekly_scoped:opus': 100 } });
+  const word = await s.choose('read', 'claude', 'opus', 'high');
+  await assert.rejects(s.call('swarm_switch', word), /@read was not switched: the quota of claude \(weekly_scoped:opus\) is used up[^]*can still be used/);
+  assert.equal((await s.switch('build', 'claude', 'sonnet', 'high')).switched.length, 1);
+  usageOf(s, { claude: { week: 10 } });
+  assert.equal((await s.call('swarm_switch', word)).switched.length, 1);
+});
+
+test('switch: the coordinator\'s own switch to a named model or maker without quota is skipped with the reason, and another model of that maker works', async () => {
+  const s = await quest();
+  await s.add('read', { workspace: 'reviewer' });
+  usageOf(s, { claude: { week: 10, 'weekly_scoped:opus': 100 }, codex: { week: 100 } });
+  const own = (args) => s.call('swarm_switch', { name: 'read', reason: 'its quota is used up', ...args });
+  assert.match((await own({ model: 'opus' })).skipped[0].reason, /quota of claude/);
+  assert.match((await own({ provider: 'codex' })).skipped[0].reason, /quota of codex/);
+  assert.equal(s.ops.length, 0);
+  assert.equal((await own({ model: 'haiku' })).switched.length, 1);
 });
