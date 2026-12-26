@@ -373,3 +373,41 @@ test("a Quest panel that doesn't open is a no, and leaves no changes behind for 
     assert.equal(x.drawing(), null);
   }
 });
+
+// The whole way with nothing of Atelier's left out: a board in the real shell, in the real native window, with the real mod
+// and atelierd. Only Herdr and the Quest panel are made up, and the panel takes Atelier's place before it answers.
+test("the whole way, and back to a page that is hidden by then", { skip: noWindow, timeout: 120000 }, async (t) => {
+  const s = await serve(t, { boards: { [M]: { x: 0, y: 0, html: drawing(`setInterval(() => got.some((m) => m.ok) || give(), 200); addEventListener("message", (e) => e.data?.__atelier === "sent" && console.warn("sent " + JSON.stringify({ ...e.data, hidden: document.hidden })));`) } } });
+  const quest = path.join(s.root, "data/herdr-swarm/shop-6f00"), dir = path.join(quest, "drawing"), webDir = path.join(s.root, "data/atelier-web");
+  fs.mkdirSync(webDir, { recursive: true });
+  fs.cpSync(s.dir, dir, { recursive: true });
+  fs.writeFileSync(path.join(quest, "plan.json"), "{}");
+  const w = await openWindow(t, { portFile: path.join(webDir, "port-4242") });
+  const told = []; // by the board, on its console, which the window passes on
+  w.on((m) => { const at = m.op === "console" && m.text?.startsWith("sent {") && m.text.slice(5); if (at) told.push(JSON.parse(at)); });
+  const layout = (active) => ({ id: "root", type: "row", children: [{ id: "panel-body", type: "stack", active, children: [{ id: "atelier", content: { mod: "atelier" } }, { id: "swarm", content: { mod: "swarm" } }] }] });
+  const asked = [];
+  Object.assign(herdr, { home: s.root, shared: new Map([["panel.active", { atelier: { tab: "atelier:1", openCanvas: { tab: "atelier:1", path: dir, at: 1 } }, closed: [] }]]), layout: layout("atelier") });
+  herdr.exec = async (cmd, args) => {
+    if (cmd === "/bin/sh" && args[1].startsWith("echo $PPID")) return { code: 0, stdout: "4242\nherdr\n", stderr: "" };
+    if (cmd.endsWith("/realpath")) return { code: 0, stdout: `${fs.realpathSync(args[0])}\n`, stderr: "" };
+    if (cmd.endsWith("/bin/herdr-panel")) { asked.push(args); herdr.layout = layout("swarm"); }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const { view } = start(t), page = (code) => w.js("atelier:1", code);
+  await until(() => page(`return document.body.dataset.state === "ready" && !!document.querySelector(".board.live")`), "the canvas is open", 20000);
+  await until(async () => !(await page("return document.hidden")), "it is on the screen");
+  await until(() => told.length, "the board tries by itself");
+  assert.deepEqual([...new Set(told.map((m) => m.why))], ["Only the drawing that plays can send changes"]);
+  await page(`document.querySelector(".lbl .play").click(); [...document.querySelectorAll(".pmenu button")].find((n) => n.textContent === "Play on canvas").click()`);
+  const want = await until(() => herdr.shared.get("swarm.drawing"), "the changes are handed over");
+  assert.deepEqual([want.swarmId, want.v, want.changes], ["shop-6f00", 3, [CHANGE]]);
+  await until(() => page("return document.hidden"), "the Quest panel has its place");
+  assert.deepEqual(asked, [["open", "quest", "--active"]]);
+  await later(1500); // as a panel that opens for the first time
+  assert.equal(told.some((m) => m.ok), false, "nothing is said before the panel answers");
+  herdr.shared.set("swarm.drawingAck", { ref: want.ref, ok: true });
+  const yes = await until(() => told.find((m) => m.ok), "the yes reaches the board");
+  assert.equal(yes.hidden, true, "in a page that is hidden");
+  assert.deepEqual(view.errors, []);
+});
