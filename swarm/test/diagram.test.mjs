@@ -207,6 +207,16 @@ test('diagram: one that had finished and was ended is done, one ended before tha
   assert.equal(await state('ui'), 'done');
 });
 
+test('diagram: one that had finished and was ended is done before the approval too', async () => {
+  const s = setup();
+  s.write(planWith(TEAM));
+  await s.start(); // planned, and not approved yet
+  await s.add('read', { workspace: 'reviewer' });
+  await s.post('read', 'read all of it');
+  await s.call('swarm_kill', { name: 'read', force: true });
+  assert.equal(node(await drawn(s), 'read').state, 'done');
+});
+
 test('diagram: an agent whose chat came back in another terminal is found there', async () => {
   const s = await quest();
   await s.add('build', { step: '1' });

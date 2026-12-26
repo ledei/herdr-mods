@@ -3864,7 +3864,7 @@ export function createServer({
 
   /** Why an agent has nothing left to do that another model could do, or null. A new brief, or a step that was sent back, gives it work again. */
   function finishedWhy(name, m, posts, lists, plan) {
-    if (beforeApproval(plan)) return null; // whoever has read still answers the plan
+    if (m.status !== 'killed' && beforeApproval(plan)) return null; // whoever has read still answers the plan; one that was ended answers nothing
     const lane = lists && m.lane ? lists.tasks.find((t) => String(t.id) === String(m.step))?.lanes[m.lane] : null;
     if (lane) return lane.state === 'done' && lane.agent === name ? `it has finished its part of step ${m.step}` : null;
     const last = posts.findLast((p) => p.from === name && p.seq > (m.briefSeq ?? 0));
