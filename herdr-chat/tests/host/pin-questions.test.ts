@@ -208,7 +208,7 @@ const PERSON = { person: true }, AGENT = { person: false };
 type Session = { id: string | null; file: string | null };
 
 /** A chat whose agent does only what the test says. `echoes: false`: the adapter reports its own copy of a message, as the ACP ones do. */
-async function rig(o: { dir?: string; provider?: string; session?: string | null; steer?: boolean; echoes?: boolean; stateDir?: boolean } = {}) {
+async function rig(o: { dir?: string; provider?: string; session?: string | null; steer?: boolean; echoes?: boolean; stateDir?: boolean; atStart?: Ask[] } = {}) {
   const dir = o.dir ?? realpathSync(mkdtempSync(join(tmpdir(), "pin-host-")));
   const steer = o.steer ?? true, echoes = o.echoes ?? true;
   const logged: string[] = [];
@@ -257,6 +257,7 @@ async function rig(o: { dir?: string; provider?: string; session?: string | null
       adapter.alive = true;
       r.queue = [];
       r.move(session ? r.open(session) : r.fresh());
+      for (const ask of o.atStart ?? []) host.emit({ type: "ask", ask });
       return { streaming: false, hasHistory: false };
     },
     async dispose() { adapter.alive = false; },
@@ -873,6 +874,19 @@ test("the tail: an open question once, what the person won't answer once, and an
   assert.equal(await say("seven"), "", "closed ones aren't repeated");
 });
 
+test("Stop takes back a queued message that carried the list of open questions: the next one carries it", async () => {
+  const r = await rig();
+  r.run();
+  const id = r.ask("1");
+  r.settle();
+  r.run();
+  await r.op("send", { text: "one", mode: "steer" });
+  assert.match(r.queue[0]!.text, new RegExp(`\\[${id}\\]`));
+  assert.deepEqual((await r.op("abort")).restored, ["one"]);
+  await r.op("send", { text: "two" });
+  assert.match(r.prompts.at(-1)!.text, new RegExp(`^two[\\s\\S]*\\[${id}\\]`));
+});
+
 test("declined news that didn't reach the agent goes again with the next prompt", async () => {
   const r = await rig();
   const left = (await r.op("pin_ask", { text: "Tea or coffee?" }, AGENT)).question;
@@ -891,6 +905,11 @@ test("what an agent asks while it starts, and every question without a state dir
   assert.deepEqual([r.chat.state.pins, r.chat.state.dialog?.id], [null, "1"]);
   await r.op("dialog_answer", { dialog: "1", answers: { q0: "Tea" } });
   assert.deepEqual(r.answers, [["1", { answers: { q0: "Tea" } }]]);
+
+  const s = await rig({ atStart: [{ id: "trust", kind: "confirm", title: "Trust it?" }, { id: "brief", kind: "confirm", title: "Now?", timeoutAt: Date.now() + 60_000 }] });
+  assert.deepEqual([s.chat.state.dialog?.id, s.chat.state.dialogsPending, s.questions()], ["trust", 1, []], "the one with a time limit was settled by the agent itself");
+  await s.op("dialog_answer", { dialog: "trust", confirmed: true });
+  assert.deepEqual(s.answers, [["trust", { confirmed: true }]]);
 });
 
 test("the start note is given to an agent only in a chat that has a pin", async () => {
