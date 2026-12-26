@@ -500,12 +500,14 @@ test('diagram in Chrome: the last column and the details read as on the approved
   }));
   const seen = await page.ev(`({
     model: [...document.querySelectorAll('g[data-node="challenger-b"] .purpose')].map((t) => t.textContent),
-    report: document.querySelector('g[data-node="@end"]').dataset.role,
+    yours: [...document.querySelectorAll('g[data-node][data-role="you"]')].map((g) => g.dataset.node).sort(),
+    numbers: [1, 2, 3, 4].map((n) => document.querySelector('g[data-node="build-' + n + '"] .num')?.textContent),
     named: document.querySelector('[data-detail="test-a"] dd').textContent,
     unnamed: document.querySelector('[data-detail="test-b"] dd').textContent,
   })`);
   assert.deepEqual(seen.model, ['Gemini 4 Hydrogen · xhigh'], 'the model stands on one line beside the logo');
-  assert.equal(seen.report, 'you', 'the report is yours to read, outlined as the box where you approve');
+  assert.deepEqual(seen.yours, ['@end', '@you'], 'your two boxes are outlined, and no agent is');
+  assert.deepEqual(seen.numbers, ['1', '2', '3', '4'], 'each box that builds says which step');
   assert.equal(seen.named.match(/steps 1 and 3/g).length, 1, seen.named);
   assert.match(seen.unnamed, /Checks steps 2 and 4\./, 'a reason that does not name the steps leaves them to be said');
   assert.deepEqual([await measure(page), page.errors], [[], []]);
