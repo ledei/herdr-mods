@@ -140,8 +140,9 @@ export default class SwarmStudio extends View {
     this.busyAction = null;
     this.approveError = null;
     this.planNote = false; // "The plan was updated" shows by the Approve button
-    this.onScreen = {}; // per place ("wait"): what its buttons mean on the screen, and since when (restOn)
+    this.onScreen = {}; // per place ("wait", "ask"): what its buttons mean on the screen, and since when (restOn)
     this.restDrawn = 0; // when a button that was drawn resting has rested: draw it again then
+    this.answered = null; // the card that was answered: its buttons stay off until it is gone
     this.unsent = null; // "<quest>|<kind>": they pressed Approve or Complete over words that are not sent
     this.designSent = null; // "<quest>|<question>": the yes to this design is on its way
     this.designError = null;
@@ -988,6 +989,7 @@ export default class SwarmStudio extends View {
         }
       } catch (e) {
         log.error(`action:${label}`, e);
+        if (!answered) onFail?.(e?.message || String(e), null, cx);
         notify({ title: `Quest: ${label} failed`, body: e?.message || String(e), level: "warning" });
       } finally {
         if (!answered) this.busyAction = null; // else it may be a call that onFail started
@@ -1726,7 +1728,7 @@ export default class SwarmStudio extends View {
   /** The Plan tab's document picker (design: QuestPlanDocs.dc.html): file icon, open doc, chevron, and "plan.md · N designs approved". */
   renderDocPicker(st, p, model, waits) {
     const cur = model.current;
-    const bar = (ch) => div().text_size(11.5).text_color(p.muted).child(ch);
+    const bar = (ch) => div().min_w(0).truncate().text_size(11.5).text_color(p.muted).child(ch);
     const file = (c) => div().flex_none().text_size(12).text_color(c).child("\u25a4");
     const trigger = h_flex().id("doc-picker").h(28).pl(9).pr(10).gap(7).items_center().rounded(9).cursor_pointer()
       .bg(this.docMenuOpen ? hexAlpha(p.accent, 0.1) : p.surface).border_1().border_color(this.docMenuOpen ? hexAlpha(p.accent, 0.55) : p.border)
@@ -1765,9 +1767,8 @@ export default class SwarmStudio extends View {
       .on_open_change((open, cx) => { this.docMenuOpen = open; cx.notify(); })
       .trigger(trigger).content(menu);
     return h_flex().w_full().flex_none().h(44).px(14).gap(8).items_center()
-      .child(picker)
-      .child(div().flex_1())
-      .child(bar(model.summary));
+      .child(div().flex_none().child(picker))
+      .child(h_flex().flex_1().min_w(0).justify_end().child(bar(model.summary)));
   }
 
   /** A design in the stage, approved or asked about: its frozen snapshot (or a plain placeholder), the day, board and version, Open in Atelier. */
@@ -2013,72 +2014,67 @@ export default class SwarmStudio extends View {
     return barOf([picker, vdiv(), statusSeg, vdiv(), modelSeg, vdiv(), actions]);
   }
 
-  // A blocked worker's approval, docked above the message box like the chat's own card:
-  // title, what it will do, "Just once / This session", Deny and Allow, Deny and stop.
+  /** Who waits for the person's answer, a permission first, then a question for its own chat, then who is out of quota. */
+  asksNow(st) {
+    const of = (n) => {
+      if (n.status === "rate_limited" && !n.isCoordinator) return { n, order: 2, face: `quota|${n.name}|${n.provider}` };
+      if (n.status !== "blocked") return null;
+      const d = n.dialog, kinds = (k) => (d?.choices ?? []).filter((c) => c.kind === k), denies = kinds("deny");
+      const [allow] = kinds("allow"), [always] = kinds("allow_always"), can = Boolean(d && d.method === "permission" && n.chatId && (allow || always));
+      return { n, d, can, allow, always, deny: denies[0], stop: denies.length > 1 ? denies.at(-1) : null, order: can ? 0 : 1, face: `ask|${n.name}|${d?.id ?? ""}|${d?.title ?? ""}|${d?.detail ?? ""}` };
+    };
+    return st.allNodes.map(of).filter(Boolean).sort((a, b) => a.order - b.order);
+  }
+
+  /** One question at a time, right above the message box; it stays when the chat is hidden. Its buttons rest when it comes or changes. */
+  renderAsk(st, p) {
+    const asks = this.asksNow(st), a = asks[0];
+    if (!a) return [];
+    const { n, d } = a, id = n.name, face = `${st.swarmId}|${a.face}`, sent = this.answered === face;
+    this.nextFaces.ask = face;
+    const resting = sent || rests(this.onScreen.ask, face, Date.now());
+    // A press answers this card, once: not while it rests, and not when another one has come since it was drawn.
+    const when = (act) => (cx) => {
+      if (this.busyAction || this.answered === face || rests(this.onScreen.ask, `${st.swarmId}|${this.asksNow(this.viewState())[0]?.face}`, Date.now()) || this.onScreen.ask.face !== face) return;
+      act(cx);
+    };
+    const send = (choice) => when((cx) => {
+      this.answered = face;
+      this.runSwarmArgs(["answer-dialog", n.chatId, d.id, choice.id], `Answer @${id}`, cx, null, () => { this.answered = null; });
+    });
+    const pill = (key, label, press, more = {}) => this.goPill(p, { id: `${key}-${id}`, label, ...more }, resting, press);
+    const session = this.approvalScope === "session" && Boolean(a.always);
+    const scope = (key, label, on) => quietButton({ div }, `${key}-${id}`, base.Button.new(`${key}-${id}`).tab_index(0).accessibility_label(label).selected(on)
+      .flex().h(26).px(7).items_center().rounded(6).border_1().border_color(NONE).focus((s) => s.border_color(p.accent)).text_size(11.5).bg(on ? hexAlpha(p.fg, 0.16) : NONE).text_color(on ? p.fg : p.muted).child(label),
+    (cx) => { this.approvalScope = label.toLowerCase(); cx.notify(); }).flex_none();
+    const small = (key, label, color, press, dim) => quietButton({ div }, `${key}-${id}`, base.Button.new(`${key}-${id}`).tab_index(0).accessibility_label(label).flex().h(28).px(6).items_center().rounded(6)
+      .border_1().border_color(NONE).focus((s) => s.border_color(p.accent)).text_size(11.5).font_medium().text_color(color).opacity(dim ? 0.45 : 1).when(!dim, (e) => e.hover((s) => s.opacity(0.8))).child(label), press).flex_none();
+    const title = a.order === 2 ? `${n.displayName} is out of quota` : d?.title || "Waiting for you", back = a.order === 2 ? wakesAt(n.rateLimit) : null;
+    const beside = a.order === 2 ? (back ? `Back at ${back}` : n.limitMessage || "") : n.displayName;
+    const words = (text) => div().text_size(11.5).text_color(p.soft).child(text), row = () => h_flex().w_full().flex_wrap().gap(6).items_center();
+    const options = a.order === 2 ? [...new Set(["claude", "agy", "codex", ...st.availableProviders])].filter((x) => x !== n.provider && st.availableProviders.includes(x)) : [];
+    return [div().id(`${a.order === 2 ? "quota" : "needs"}-${id}`).w_full().flex_none().px(10).pt(8).child(
+      v_flex().w_full().px(11).py(9).gap(7).rounded(12).bg(p.surface).border_1().border_color(p.edge)
+        .child(h_flex().w_full().gap(7).items_center()
+          .child(div().flex_shrink_0().max_w_full().text_size(12.5).font_semibold().text_color(p.fg).child(title))
+          .child(words(beside).flex_1().min_w(0).truncate())
+          .when(a.can === true, (el) => el.child(small("needs-open", "Open chat", p.muted, (cx) => this.openMemberChat(n, cx))))
+          .when(asks.length > 1, (el) => el.child(words(`1 of ${asks.length}`).flex_none())))
+        .when(Boolean(d?.detail), (el) => el.child(div().w_full().px(8).py(4).rounded(6).bg(hexAlpha("#000000", 0.25)).font_family(settings()?.font_family ?? "Geist Mono").text_size(11.5).text_color(p.fg).truncate().child(d.detail)))
+        .child(a.order === 2
+          ? row().child(words("Continue with")).children(options.map((x) => pill(`quota`, providerMeta(x).label, when((cx) => this.switchWorker(st.swarmId, id, x, cx)), { id: `quota-${id}-${x}` })))
+            .when(options.length === 0, (el) => el.child(words("No other agent is installed.")))
+          : a.can
+            ? row().when(Boolean(a.allow && a.always), (el) => el.child(h_flex().flex_none().p(2).gap(2).rounded(8).bg(p.bg).child(scope("scope-once", "Once", !session)).child(scope("scope-session", "Session", session))))
+              .child(h_flex().flex_1().justify_end().gap(4).items_center()
+                .when(Boolean(a.stop), (el) => el.child(small("ans-stop", "Deny and stop", p.bad, send(a.stop), resting)))
+                .when(Boolean(a.deny), (el) => el.child(pill("ans-deny", "Deny", send(a.deny), { plain: true })))
+                .child(pill("ans-allow", "Allow", send(session ? a.always : a.allow || a.always))))
+            : row().child(words("The answer goes in the agent's own chat.").flex_1().min_w(160)).child(pill("needs-open", "Answer in chat", when((cx) => this.openMemberChat(n, cx))))))];
+  }
+
   renderNeedsYou(st, p) {
-    const cards = [];
-    for (const n of st.allNodes) {
-      if (n.status === "rate_limited" && !n.isCoordinator) {
-        // Out of quota: ask which agent should take over (same tab, worktree and context).
-        const options = [...new Set(["claude", "agy", "codex", ...st.availableProviders])].filter((id) => id !== n.provider && st.availableProviders.includes(id));
-        cards.push(div().id(`quota-${n.name}`).w_full().flex_none().px(10).pt(6).child(
-          v_flex().w_full().px(10).py(8).gap(6).rounded(12).bg(p.card).border_1().border_color(hexAlpha("#f87171", 0.45)).shadow_sm()
-            .child(h_flex().gap(7).items_center()
-              .child(image(`mods/swarm/assets/icons/${n.providerMeta.id}.svg`).size(15).flex_none())
-              .child(div().text_size(12.5).font_semibold().text_color(p.fg).flex_none().child(`${n.displayName} is out of quota`))
-              .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(p.dim).child(n.limitMessage || "")))
-            .child(h_flex().gap(6).items_center().flex_wrap()
-              .child(div().text_size(11.5).text_color(p.muted).child("Continue with"))
-              .children(options.map((id) => {
-                const pm = providerMeta(id);
-                return h_flex().id(`quota-${n.name}-${id}`).h(28).px(11).gap(6).items_center().rounded(8).cursor_pointer()
-                  .bg(p.fg).text_size(12).font_medium().text_color(p.bg).hover((h) => h.opacity(0.88))
-                  .on_click((_e, cx) => this.switchWorker(st.swarmId, n.name, id, cx))
-                  .child(image(`mods/swarm/assets/icons/${pm.id}.svg`).size(14).flex_none())
-                  .child(pm.label);
-              }))
-              .when(options.length === 0, (el) => el.child(div().text_size(11.5).text_color(p.dim).child("No other agent is installed."))))));
-        continue;
-      }
-      if (n.status !== "blocked") continue;
-      const d = n.dialog;
-      const byKind = (k) => d?.choices?.find((c) => c.kind === k);
-      const allowOnce = byKind("allow");
-      const allowSession = byKind("allow_always");
-      const denies = (d?.choices ?? []).filter((c) => c.kind === "deny");
-      const deny = denies[0];
-      const stop = denies.length > 1 ? denies[denies.length - 1] : null;
-      const canAnswer = Boolean(d && d.method === "permission" && n.chatId && (allowOnce || allowSession));
-      const session = this.approvalScope === "session" && Boolean(allowSession);
-      const send = (c) => (cx) => this.runSwarmArgs(["answer-dialog", n.chatId, d.id, c.id], `Answer @${n.name}`, cx);
-      const scopeBtn = (id, label, active, on) =>
-        h_flex().id(`${id}-${n.name}`).h(24).px(9).items_center().justify_center().rounded(6).cursor_pointer()
-          .bg(active ? hexAlpha(p.fg, 0.12) : p.card).text_size(11.5).text_color(active ? p.fg : p.muted)
-          .hover((h) => h.bg(hexAlpha(p.fg, 0.14))).on_click((_e, cx) => { this.approvalScope = on; cx.notify(); }).child(label);
-      const btn = (id, label, color, solid, onClick) =>
-        h_flex().id(`${id}-${n.name}`).h(28).px(14).items_center().justify_center().rounded(8).cursor_pointer()
-          .bg(solid ? p.fg : p.card).border_1().border_color(solid ? p.fg : hexAlpha(color, 0.4))
-          .text_size(12).font_medium().text_color(solid ? p.bg : color)
-          .hover((h) => h.opacity(0.88)).on_click((_e, cx) => onClick(cx)).child(label);
-      cards.push(div().id(`needs-${n.name}`).w_full().flex_none().px(10).pt(6).child(
-        v_flex().w_full().px(10).py(8).gap(6).rounded(12).bg(p.card).border_1().border_color(hexAlpha(p.border, 0.9)).shadow_sm()
-          .child(h_flex().gap(7).items_center()
-            .child(image(`mods/swarm/assets/icons/${n.providerMeta.id}.svg`).size(15).flex_none())
-            .child(div().text_size(12.5).font_semibold().text_color(p.fg).flex_none().child(d?.title || "Waiting for you"))
-            .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(p.dim).child(n.displayName))
-            .child(div().id(`needs-open-${n.name}`).flex_none().cursor_pointer().text_size(11.5).text_color(canAnswer ? p.muted : p.accent)
-              .hover((h) => h.text_color(p.fg)).on_click((_e, cx) => this.openMemberChat(n, cx)).child(canAnswer ? "Open chat" : "Answer in chat")))
-          .when(Boolean(d?.detail), (el) => el.child(div().px(8).py(4).rounded(6).bg(hexAlpha("#000000", 0.25)).text_size(11.5).text_color(p.fg).truncate().child(d.detail)))
-          .when(canAnswer, (el) => el.child(h_flex().gap(6).items_center()
-            .when(Boolean(allowOnce && allowSession), (e2) => e2.child(h_flex().p(2).gap(2).rounded(8).bg(p.bg)
-              .child(scopeBtn("scope-once", "Once", !session, "once"))
-              .child(scopeBtn("scope-session", "Session", session, "session"))))
-            .child(div().flex_1())
-            .when(Boolean(stop), (e2) => e2.child(div().id(`ans-stop-${n.name}`).cursor_pointer().text_size(11.5).text_color("#f87171")
-              .hover((h) => h.opacity(0.8)).on_click((_e, cx) => send(stop)(cx)).child("Deny and stop")))
-            .when(Boolean(deny), (e2) => e2.child(btn("ans-deny", "Deny", p.fg, false, send(deny))))
-            .child(btn("ans-allow", "Allow", p.fg, true, send(session ? allowSession : (allowOnce || allowSession))))))));
-    }
+    const cards = this.renderAsk(st, p);
     // Everyone is done: list what is left and stop them all in one click (the swarm refuses if work is unmerged).
     // The person can hide it for this quest (shared state, so a reload keeps it) until a member joins or work turns unmerged.
     const lines = wrapUpLines(this.snapshot?.selected, st.workers);

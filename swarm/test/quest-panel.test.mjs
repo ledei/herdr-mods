@@ -513,3 +513,84 @@ test("a new version says its number while the button rests", async () => {
   await press(view, "approve-run");
   assert.deepEqual(sent("approve"), []);
 });
+
+// --- an agent asks: one card at a time ---
+
+const CHOICES = [["yes", "allow"], ["always", "allow_always"], ["no", "deny"], ["stop", "deny"]].map(([id, kind]) => ({ id, kind }));
+const asking = (id, more = {}) => agent("builder", { status: "blocked", live: { state: "live", status: "blocked" }, chatId: `c-${id}`, dialog: { id: `d-${id}`, method: "permission", title: "Run a command?", detail: `npm run ${id}`, choices: CHOICES, ...more } });
+const crewOf = (members, more = {}) => quest({ members, ...more });
+const card = (tree) => { const all = []; walk(tree, (n) => { if (/^(needs|quota)-[^-]+$/.test(n.id ?? "") ) all.push(n); }); return all; };
+const answers = () => ran.filter((a) => a[0] === "answer-dialog").map((a) => a.slice(1));
+
+test("three agents ask: one card at a time, a permission first, and it says how many wait", async () => {
+  const members = { quiet: agent("builder", { status: "waiting", rateLimit: { message: "Out of quota", resetAt: new Date(2030, 0, 1, 14, 30).getTime() } }), save: asking("save", { method: "input", title: "Which file is the right one?", detail: null, choices: [] }), a: asking("a") };
+  const view = await open(crewOf(members), { view: "studio" });
+  const seen = async (gone) => { delete members[gone]; await poll(view, crewOf({ ...members })); return textOf(card(view.render(cx))[0]); };
+  const first = card(view.render(cx));
+  assert.equal(first.length, 1);
+  assert.match(textOf(first[0]), /^Run a command\? @a Open chat 1 of 3 npm run a Once Session Deny and stop Deny Allow$/);
+  assert.match(await seen("a"), /^Which file is the right one\? @save 1 of 2 The answer goes in the agent's own chat\. Answer in chat$/);
+  assert.match(await seen("save"), /^@quiet is out of quota Back at 14:30 Continue with/, "the last one has no count");
+});
+
+test("Allow and Deny rest for a second on each card, so a double press can't allow something nobody has read", async () => {
+  const view = await open(crewOf({ a: asking("a"), b: asking("b") }), { view: "studio" });
+  await press(view, "ans-allow-a");
+  assert.deepEqual(answers(), []);
+  await look(view);
+  await press(view, "ans-allow-a");
+  assert.deepEqual(answers(), [["c-a", "d-a", "yes"]]);
+  await press(view, "ans-allow-a");
+  assert.equal(answers().length, 1, "it is on its way: not twice");
+  await poll(view, crewOf({ a: agent("builder"), b: asking("b") }));
+  for (const id of ["ans-allow-b", "ans-deny-b", "ans-stop-b"]) await press(view, id);
+  assert.equal(answers().length, 1, "the next card rests");
+  await look(view);
+  await press(view, "ans-stop-b");
+  assert.deepEqual(answers().at(-1), ["c-b", "d-b", "stop"]);
+});
+
+test("the same agent asks something else: that is a new card and rests, choosing Session is not", async () => {
+  const view = await open(crewOf({ a: asking("a") }), { view: "studio" });
+  await look(view);
+  await press(view, "scope-session-a");
+  await press(view, "ans-allow-a");
+  assert.deepEqual(answers(), [["c-a", "d-a", "always"]]);
+  await poll(view, crewOf({ a: asking("a", { id: "d-2", detail: "rm -r build" }) }));
+  await press(view, "ans-allow-a");
+  assert.equal(answers().length, 1);
+});
+
+test("an answer that didn't arrive can be given again", async () => {
+  const view = await open(crewOf({ a: asking("a") }), { view: "studio" });
+  await look(view);
+  reply = (a) => (a[0] === "answer-dialog" ? { code: 1, stdout: "{}", stderr: "gone" } : null);
+  await press(view, "ans-deny-a");
+  reply = (a) => (a[0] === "answer-dialog" ? Promise.reject(new Error("timed out")) : null);
+  await press(view, "ans-deny-a");
+  reply = null;
+  await press(view, "ans-deny-a");
+  assert.equal(answers().length, 3);
+});
+
+test("words that the engine never answered for come back too", async () => {
+  const view = await open(quest(), { view: "studio" });
+  write(view, "Hello");
+  reply = (a) => (a[0] === "post-person" ? Promise.reject(new Error("timed out")) : null);
+  view.sendBoardPost(cx);
+  await rest();
+  assert.equal(view.composerInput.value(), "Hello");
+});
+
+test("the card stays above the message box when the chat is hidden, and the makers to go on with are buttons that rest too", async () => {
+  const members = { quiet: agent("builder", { rateLimit: { message: "Out of quota" } }) };
+  const view = await open({ ...crewOf(members), availableProviders: ["claude", "codex"] }, { view: "studio" });
+  view.toggleChat(view.viewState(), cx);
+  await pass(300);
+  await press(view, "quota-quiet-codex");
+  const switches = () => ran.filter((a) => a[1] === "swarm_switch").length;
+  assert.equal(switches(), 0);
+  await look(view);
+  await press(view, "quota-quiet-codex");
+  assert.equal(switches(), 1);
+});
