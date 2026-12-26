@@ -47,6 +47,7 @@ import { openFile } from "./files.js";
 import { linkTarget, openWebUrl } from "./links.js";
 import { Composer } from "./composer.js";
 import { PinCard } from "./pins.js";
+import { quotedQuestions } from "./pinview.js";
 import { holdChatText } from "./rich.js";
 import { Picker, attachmentMentionItems, hcMentionItems, menuView, slashItems, wheel as wheelMenu } from "./menus.js";
 import { DialogCard } from "./dialogs.js";
@@ -1325,9 +1326,11 @@ export default class HerdrChat extends View {
     // comes back as `editorText` instead). A send that timed out or lost the link may have gone through
     // all the same: the draft comes back, with a warning.
     const sendTimeout = 90_000; // past the host's wait for a starting agent (2 × 30 s) and its 1.5 s for the reply
+    // The pin's questions this message still answers (an answer edited back from the queue).
+    const questions = /^\/\S/.test(sendText) ? [] : quotedQuestions(this.store.state.pins, editing?.questions, sendText);
     cx.spawn(async (cx) => {
       try {
-        await this.req("send", { text: sendText, ...(images.length ? { images } : {}), mode }, cx, { timeout: sendTimeout });
+        await this.req("send", { text: sendText, ...(images.length ? { images } : {}), mode, ...(questions.length ? { questions } : {}) }, cx, { timeout: sendTimeout });
       } catch (e) {
         if (pendingCtx && !this.pendingSideContext) this.pendingSideContext = pendingCtx;
         this.toComposer(draft.text, draft.images, draft.attachments);
@@ -2004,7 +2007,7 @@ export default class HerdrChat extends View {
     if (op === "edit") {
       return this.fire("queue_edit", { message: id }, cx, (d, cx) => {
         this.toComposer(d?.text ?? "", (d?.images ?? []).map((path) => ({ path })));
-        this.editingQueued = { lane };
+        this.editingQueued = { lane, questions: [...(this.editingQueued?.questions ?? []), ...(d?.questions ?? [])] };
         const k = chordOf("steer") === "enter" || !chordOf("steer") ? "Enter" : keyHint("steer");
         this.flash(lane === "followUp" ? `Editing a follow-up: ${k} queues it again` : `Editing a steer: ${k} steers with it`, cx);
         this.debug.mark();

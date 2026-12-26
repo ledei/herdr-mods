@@ -751,3 +751,63 @@ test("pin questions: a private answer typed on the card is in no debug dump", as
   assert.doesNotMatch(JSON.stringify([v.lastAnswer, v.logLines, v.flashes]), /hunter2/);
   assert.equal(chatField(v, "v").value(), "");
 });
+
+// ---------------------------------------------------------------- an answer edited back from the queue
+
+const one = (id, question) => left(id, { state: "answered", delivery: "undelivered", questions: [part("q0", question, ["Blue"])] });
+// A chat whose queue gives `rows` back, one per edit.
+function queued(questions, rows, fail = 0) {
+  const v = chat(questions, { reply: (op) => {
+    if (op === "queue_edit") return rows.shift();
+    if (op === "send" && fail-- > 0) throw new Error("no link");
+    return undefined;
+  } });
+  v.edit = async (message) => { v.queueRow("edit", message, mkcx()); await settle(); };
+  v.sendNow = async (text) => { if (text !== undefined) v.composer.set(text); v.send(mkcx()); await settle(); };
+  v.sentQuestions = () => ops(v, "send").map((a) => a.questions);
+  return v;
+}
+const back = (text, ...questions) => ({ text, images: [], questions });
+
+test("pin questions: an answer edited back from the queue is sent as that question's answer", async () => {
+  const v = queued([one("x", "Which  colour,\nthen?")], [back('Answer to your question "Which colour, then?": Blue', "x")]);
+  await v.edit("m1");
+  await v.sendNow(v.composer.value.replace("Blue", "Green"));
+  assert.deepEqual(v.sentQuestions(), [["x"]]);
+});
+
+test("pin questions: two edited answers go with both questions", async () => {
+  const v = queued([one("x", "A?"), one("y", "B?")], [back('Answer to your question "A?": Blue', "x"), back('Answer to your question "B?": Blue', "y")]);
+  await v.edit("m1");
+  await v.edit("m2");
+  await v.sendNow();
+  assert.deepEqual(v.sentQuestions(), [["x", "y"]]);
+});
+
+test("pin questions: a question whose words the person took out is not marked answered", async () => {
+  const text = 'Answers to your questions:\n- "A?": Blue\n- "B?": Green';
+  const two = left("g", { state: "answered", delivery: "undelivered", questions: [part("q0", "C?", ["1"]), part("q1", "D?", ["2"])] });
+  const v = queued([one("x", "A?"), one("y", "B?"), two], [back(`${text}\n- "C?": 1\n- "D?": 2`, "x", "y", "g")]);
+  await v.edit("m1");
+  await v.sendNow(v.composer.value.replace('\n- "B?": Green', "").replace('\n- "D?": 2', ""));
+  assert.deepEqual(v.sentQuestions(), [["x"]], "g has only one of its two parts left");
+});
+
+test("pin questions: an emptied composer, a command and another message answer nothing", async () => {
+  for (const next of ["How are you?", "/foo \"A?\": Blue"]) {
+    const v = queued([one("x", "A?")], [back('Answer to your question "A?": Blue', "x")]);
+    await v.edit("m1");
+    v.composer.clear();
+    await v.sendNow(next);
+    assert.deepEqual(v.sentQuestions(), [undefined], next);
+  }
+});
+
+test("pin questions: Pi's question is known by its title and message; a failed send keeps the questions", async () => {
+  const input = left("i", { kind: "input", title: "Token", message: "for  the\nserver", questions: undefined, state: "answered", delivery: "undelivered" });
+  const v = queued([input], [back('Answer to your question "Token for the server": abc', "i")], 1);
+  await v.edit("m1");
+  await v.sendNow();
+  await v.sendNow();
+  assert.deepEqual(v.sentQuestions(), [["i"], ["i"]]);
+});

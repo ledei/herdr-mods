@@ -57,6 +57,18 @@ export function answerTexts(q) {
   return ["confirmed" in a ? (a.confirmed ? "Yes" : "No") : a.value];
 }
 
+// The host marks every question `send` names as answered, also one whose words the person took out of the queued
+// message while editing it. So the screen names one only while the message still quotes all it asked, as the host
+// wrote it (answerMessage).
+export function quotedQuestions(pins, ids, text) {
+  const quote = (s) => `"${String(s ?? "").replace(/\s+/g, " ").trim().slice(0, 400)}"`;
+  const asked = (q) => (q.kind === "questions" && q.questions?.length ? q.questions.map((p) => p.question) : [[q.title, q.message].filter(Boolean).join(" ")]);
+  return (ids ?? []).filter((id) => {
+    const q = pins?.questions?.find((x) => x.id === id);
+    return q && asked(q).every((s) => text.includes(quote(s)));
+  });
+}
+
 // Per poster line, whether the agent changed it since the person looked (marks taken when the card opened).
 export function markedLines(poster, marks) {
   const set = new Set(marks ?? []);
