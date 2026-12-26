@@ -18,7 +18,7 @@ import { AcpMapper } from "../../host/providers/acp/mapper.ts";
 import { AGY_PROFILE } from "../../host/providers/agy/profile.ts";
 import { ClaudeAdapter } from "../../host/providers/claude/adapter.ts";
 import { CodexAdapter } from "../../host/providers/codex/adapter.ts";
-import { historyEvents as piHistory } from "../../host/providers/pi/adapter.ts";
+import { historyEvents as piHistory, PiAdapter } from "../../host/providers/pi/adapter.ts";
 import { describeSession } from "../../host/providers/pi/sessions.ts";
 import { Host, idle, ROOT, startHost } from "./harness.ts";
 import { FAKE_CLAUDE } from "../fake-claude/host.ts";
@@ -950,6 +950,22 @@ test("pi: the first message carries the note out of sight, a command goes withou
   } finally {
     await h.stop();
   }
+});
+
+test("pi: a first message that failed takes the checkpoint of a provider switch and the note with it: the next one carries both", async () => {
+  const a = new PiAdapter({ cwd: "/", command: "x", args: [], log: () => {} }) as any;
+  const sent: string[] = [];
+  let fail = true;
+  Object.assign(a, {
+    proc: { exited: false, request: async (_m: string, p: any) => { sent.push(p.message); if (fail) throw new Error("no"); return { disposition: "started" }; } },
+    note: START_NOTE, noteDue: true, pendingCheckpoint: "<cp>", host: { emit() {}, log() {} },
+  });
+  const go = (text: string) => a.prompt({ id: text, text, images: [], mode: "auto", busy: false });
+  await assert.rejects(go("one"));
+  fail = false;
+  await go("two");
+  await go("three");
+  assert.deepEqual(sent, [`<cp>\n\none\n\n${START_NOTE}`, `<cp>\n\ntwo\n\n${START_NOTE}`, "three"]);
 });
 
 test("where history is read back, no agent's first message shows the note", () => {
