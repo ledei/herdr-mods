@@ -426,6 +426,22 @@ test("a refused Approve shows on its own quest only", async () => {
   assert.match(lineOf(view.render(cx)), /^The plan was not approved The plan was updated Another plan is newer /, "and beside the newer plan, which is what it speaks of");
 });
 
+test("another quest is open when the refusal of an Approve comes: only the refused one says it", async () => {
+  const view = await open(waiting(), { text: "# Plan" });
+  await look(view);
+  let answer;
+  reply = (a) => (a[0] === "approve" ? new Promise((r) => { answer = r; }) : null);
+  await press(view, "approve-run");
+  const other = waiting();
+  other.selected.swarmId = "q2";
+  await poll(view, other);
+  answer({ code: 1, stdout: JSON.stringify({ ok: false, error: "No" }), stderr: "" });
+  await rest();
+  assert.doesNotMatch(lineOf(view.render(cx)), /not approved/);
+  await poll(view, waiting());
+  assert.match(lineOf(view.render(cx)), /^The plan was not approved No /);
+});
+
 test("Approve design sends the person's own yes to that question, once, after its second", async () => {
   const view = await open(design());
   await press(view, "approve-design");
@@ -643,6 +659,16 @@ test("words that the engine never answered for come back too", async () => {
   assert.equal(view.composerInput.value(), "Hello");
 });
 
+test("words to a team that runs in its own chat come back too when they could not be sent", async () => {
+  const view = await open(quest({ readOnly: true, canPost: true }), { view: "studio" });
+  write(view, "First");
+  reply = (a) => (a[0] === "post-native" ? { code: 1, stdout: JSON.stringify({ ok: false, error: "No" }), stderr: "" } : null);
+  view.sendBoardPost(cx);
+  await rest();
+  assert.equal(sent("post-native").length, 1, "it was tried");
+  assert.equal(view.composerInput.value(), "First");
+});
+
 test("words that could not be sent while you wrote on stay in reach, and what you write now is not touched", async () => {
   const other = quest();
   other.selected.swarmId = "q2";
@@ -801,6 +827,17 @@ test("Hide gives the chat all the space, Show brings the same height back, and o
     assert.equal(tall(view.render(cx)), 380);
     assert.ok(lineAbove(view.render(cx)));
   }
+});
+
+test("the height that you chose is still there after Hide and Show", async () => {
+  const view = await open(busy(), { view: "plan" });
+  stage(view.render(cx)).on.size({ width: 400, height: 380 }, cx);
+  view.feedScroll.viewport_size = () => ({ height: 300 });
+  byId(view.render(cx), "stage-line").on.key({ key: "down" }, cx);
+  assert.equal(tall(view.render(cx)), 400);
+  await press(view, "stage-fold");
+  await press(view, "stage-fold");
+  assert.equal(tall(view.render(cx)), 400);
 });
 
 test("a hidden plan can't be approved: the line says Show plan, and a press shows it", async () => {
