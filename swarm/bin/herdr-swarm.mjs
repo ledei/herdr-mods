@@ -4155,7 +4155,8 @@ export function createServer({
     // Asked of the chat and not read in the list: a process that died after its switch wrote nothing down.
     const [before, seen] = await Promise.all([runsNow(chatId), inspectWorker({ ...m, chatId }, hc)]);
     const same = (before.provider ?? m.provider) === to.provider;
-    if (before.provider) delete w.silent; else w.silent ??= now();
+    // A look takes seconds. One that took over a minute was slept through, and the silence before it is not this chat's.
+    if (before.provider) delete w.silent; else if (!w.silent || now() - w.claim.at > UNASKED_MS) w.silent = now();
     // Another maker is another program, and what the old one started ends with it. A chat that gives no answer may have a job too: it gets a while to say so.
     if (!same && (before.jobs.length || now() - w.silent < HOLD_MS)) {
       if (before.jobs.length && !w.jobTold) appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: jobText(name, w, before.jobs), channel: 'system', kind: 'system' });

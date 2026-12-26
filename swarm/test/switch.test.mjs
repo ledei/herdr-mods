@@ -1309,6 +1309,26 @@ test('job: a chat that does not answer is switched when two minutes are over, an
   assert.equal(t.ops.length, 1, 'a chat that hangs can still be switched');
 });
 
+test('job: a computer that sleeps while a chat is being asked does not end its job, and two real minutes of silence still do', async () => {
+  let at = Date.now();
+  const s = await working({}, { now: () => at });
+  s.jobs('build', null);
+  assert.equal((await s.switch('build', 'codex', 'default', 'default')).switched.length, 0); // one look without an answer
+  const inspect = s.hooks['host inspect'];
+  let asleep = true;
+  s.hooks['host inspect'] = (args) => { if (asleep) { asleep = false; at += 130_000; } return inspect(args); };
+  at += 30_000;
+  await s.tick();
+  assert.deepEqual([asleep, s.ops.length], [false, 0], 'what was slept through is not silence');
+  at += 60_000;
+  await s.tick();
+  assert.equal(s.ops.length, 0);
+  at += 60_000;
+  await s.tick();
+  await s.tick();
+  assert.equal(s.ops.length, 1, 'switched once');
+});
+
 test('job: the coordinator\'s own switch goes on as before', async () => {
   const s = await working();
   s.jobs('build', [JOB]);
