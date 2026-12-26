@@ -9,7 +9,7 @@ import net from 'node:net';
 import { execFile, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { addDesign, designsSha, readDesigns, removeDesign } from '../lib/designs.mjs';
+import { addDesign, canvasRoot, designsSha, freezeDesign, readDesigns, removeDesign } from '../lib/designs.mjs';
 import { CHAT_POSTS, CHAT_WORDS, COUNCIL_POSTS, DISPUTED_RULE, NAMING_RULE, beforeApproval, checkPlanFile, councilRound, countsInChat, disputesIn, hasAnswered, heldBefore, inChat, isChallenger, namesFinding, newChat, noteFinished, openChat, parseSteps, normPath, section, stageOf, stepFor, stepName, toCoordinatorOnly, unseenBy } from '../lib/gate.mjs';
 import {
   DEFAULT_FAILOVER_ORDER,
@@ -3163,7 +3163,10 @@ export function createServer({
 
   // CLI only (not a tool): record or drop an approved design for a quest. The person approves a design; the coordinator records it.
   // What the person approved with the plan stays as it is after that; one that comes later is saved beside it, and nobody approved it.
-  const runSwarmDesign = (swarmId, action, rest) => withSwarmLock(appHome, assertValidSwarmId(swarmId), () => designLocked(swarmId, action, rest));
+  function runSwarmDesign(swarmId, action, rest) {
+    if (action === 'ask') requireCoordinator(assertValidSwarmId(swarmId), 'Asking the person about a design', 'post it to @coordinator on the board instead.');
+    return withSwarmLock(appHome, assertValidSwarmId(swarmId), () => designLocked(swarmId, action, rest));
+  }
   function designLocked(swarmId, action, rest) {
     const { id, plan } = loadGatePlan(swarmId);
     const dir = swarmDir(appHome, id);
@@ -3172,9 +3175,28 @@ export function createServer({
       if (late && saved) throw new Error(`The design "${saved.title}" (${saved.board}) ${saved.late ? 'was added after the approval, and the board says so' : 'was approved with the plan'}: nobody changes or removes it now. Is another version needed? Save it as a board with another name and add that one: the report then says that it was not approved.`);
     };
     const opt = (flag) => { const i = rest.indexOf(flag); return i >= 0 ? rest[i + 1] : undefined; };
+    const openAbout = ({ canvas, board }) => decisionsOf(readPosts(appHome, id)).open.find((q) => q.design?.canvas === canvas && q.design.board === board);
+    if (action === 'ask') {
+      const canvas = opt('--canvas'), board = opt('--board');
+      if (!canvas || !board) throw new Error('usage: herdr-swarm design <swarm_id> ask --canvas <folder> --board <name> [--title <text>] [--png <file>]');
+      if (!beforeApproval(plan)) throw new Error('The plan is approved, so a design cannot be approved with it any more. Save it with add: it counts as one that came later.');
+      const design = freezeDesign(dir, { canvas: path.resolve(canvas), board, title: opt('--title'), png: opt('--png') ? path.resolve(opt('--png')) : undefined });
+      const is = openAbout(design);
+      const same = is && is.design.sha === design.sha && is.design.pictureSha === design.pictureSha;
+      questLog.log('design', { swarmId: id, action: 'ask', canvas, board, title: opt('--title') });
+      const { seq } = same ? is : postDecision(id, {
+        kind: 'ask',
+        what: `Do you approve the design "${design.title}" (${design.board})?`,
+        why: 'the agents build from a design that you approved',
+        default: 'it does not count as approved, and nothing waits for it.',
+        design,
+      });
+      return { swarmId: id, question: seq, picture: (same ? is.design : design).picture };
+    }
     if (action === 'add') {
       const canvas = opt('--canvas'), board = opt('--board');
-      if (!canvas || !board) throw new Error('usage: herdr-swarm design <swarm_id> add --canvas <folder> --board <name> [--title <text>] [--png <file>]');
+      if (!canvas || !board) throw new Error('usage: herdr-swarm design <swarm_id> add --canvas <folder> --board <name> [--title <text>] [--png <file>] [--person-post <their "#N yes">]');
+      if (rest.includes('--person-post')) return designTheyWant(id, plan, { dir, canvas: path.resolve(canvas), board, png: opt('--png'), post: Number(opt('--person-post')), openAbout, keep });
       const design = addDesign(dir, { canvas: path.resolve(canvas), board, title: opt('--title'), png: opt('--png') ? path.resolve(opt('--png')) : undefined, late, keep });
       questLog.log('design', { swarmId: id, action: 'add', canvas, board, title: opt('--title') });
       const { me } = late ? callerIn(id) : {};
@@ -3195,7 +3217,25 @@ export function createServer({
       questLog.log('design', { swarmId: id, action: 'remove', slug: rest[0] });
       return { swarmId: id, removed: removeDesign(dir, rest[0]).slug };
     }
-    throw new Error('usage: herdr-swarm design <swarm_id> add|remove ...');
+    throw new Error('usage: herdr-swarm design <swarm_id> ask|add|remove ...');
+  }
+
+  /** Saves the design the person said yes to in their own post, exactly as they were asked about it. */
+  function designTheyWant(id, plan, { dir, canvas, board, png, post, openAbout, keep }) {
+    if (!beforeApproval(plan)) throw new Error('The plan was approved before this was saved, so the design cannot be approved with it. Save it without --person-post: it counts as one that came later.');
+    if (png) throw new Error('Leave --png out: the picture they were asked about is saved.');
+    const about = { canvas: canvasRoot(canvas), board: `${String(board).replace(/\.dc\.html$/, '')}.dc.html` };
+    const open = openAbout(about);
+    if (!open) throw new Error(`There is no open question about ${about.board}. Ask first: herdr-swarm design ${id} ask --canvas <folder> --board <name>.`);
+    const { question, approved } = answeredQuestion({ answers: open.seq, person_post: post }, readPosts(appHome, id));
+    if (!approved) throw new Error(`They said no to #${question.seq} in #${post}, so nothing is saved.`);
+    const before = designsSha(dir);
+    const design = addDesign(dir, { canvas, board, asked: question.design, personPost: post, keep });
+    // They have seen this one, so a plan that waits for their approval goes on waiting. Any other design that changed still sends it back.
+    if (plan.council?.designsSha === before) updatePlan(appHome, id, (p) => { p.council = { ...p.council, designsSha: designsSha(dir) }; });
+    questLog.log('design', { swarmId: id, action: 'add', canvas, board, title: design.title, personPost: post });
+    postDecision(id, { kind: 'answered', answers: question.seq, person_post: post, what: `the design "${design.title}" is saved as you saw it, and the agents build from it`, approved: true });
+    return { swarmId: id, design };
   }
 
   // The coordinator records a choice it made, a question for the person, their answer, or a step it stopped.
@@ -3218,6 +3258,7 @@ export function createServer({
       }
       const { question, approved } = decision.kind === 'answered' ? answeredQuestion(decision, readPosts(appHome, id)) : {};
       if (question?.adds && approved) throw new Error('They said yes: add it with swarm_side_quest, do "add" and this person_post.');
+      if (question?.design && approved) throw new Error(`They said yes: save it with herdr-swarm design ${id} add --canvas <folder> --board <name> --person-post ${decision.person_post}.`);
       if (question?.reopens && approved) throw new Error('They said yes: open it with swarm_side_quest, do "reopen" and this person_post.');
       if (approved !== undefined) decision.approved = approved;
       const changes = approved === true;
@@ -6067,6 +6108,12 @@ export function createServer({
     }
   }
 
+  /** The newest open question about a design, for the panel's "Approve design", or null: also when the plan is approved. */
+  function designAsked(id, plan) {
+    const q = beforeApproval(plan) ? decisionsOf(readPosts(appHome, id)).open.findLast((x) => x.design) : null;
+    return q ? { title: q.design.title, board: q.design.board, canvas: q.design.canvas, picture: q.design.picture, question: q.seq } : null;
+  }
+
   /**
    * For the panel, what no other part of the snapshot says: { version, steps, lines, waiting, designReady }. What it is exactly
    * stands in the README. A plan or a list that cannot be read now gives { error }, and the rest of the panel goes on.
@@ -6094,7 +6141,7 @@ export function createServer({
         })),
         lines: Object.fromEntries(Object.entries(agents).map(([n, { role, provider, model, effort, post, why, anyone }]) => [n, { role, provider, model, effort, by: !post ? 'plan' : anyone ? 'coordinator' : 'person', ...(post ? { post } : {}), ...(post && why ? { why } : {}) }])),
         waiting: switchesOf(run).waiting.map(({ name, line, to, post, why, at, told }) => ({ name, line, to, post, ...(why ? { why } : {}), at, reason: told ? 'quota' : sq.pausedBy(run.pause) ? 'paused' : 'turn' })),
-        designReady: null,
+        designReady: designAsked(id, saved),
       };
     } catch (e) { return { error: e.message }; }
   }
@@ -6273,7 +6320,8 @@ Usage:
   herdr-swarm post-person <swarm_id> [--to <names>] <text>
                                    Post what the person typed in the Quest panel (wakes the coordinator; not an MCP tool).
                                    --to map,risk: these receive it, and the names in the text wake nobody
-  herdr-swarm design <swarm_id> add --canvas <folder> --board <name> [--title <t>] [--png <file>]
+  herdr-swarm design <swarm_id> ask --canvas <folder> --board <name> [--title <t>] [--png <file>]
+  herdr-swarm design <swarm_id> add --canvas <folder> --board <name> [--title <t>] [--png <file>] [--person-post <n>]
                                        Record an approved design (frozen sha and snapshot); remove <slug> drops it (not an MCP tool)
   herdr-swarm models                   Show available providers & claude/agy/codex models
   herdr-swarm list                     List swarms under $HERDR_APP_HOME
@@ -6361,7 +6409,7 @@ async function runCli(argv) {
   if (cmd === 'design') {
     // Records or removes an approved design in the quest folder. Not an MCP tool.
     try {
-      if (!argv[1] || !argv[2]) throw new Error('usage: herdr-swarm design <swarm_id> add|remove ...');
+      if (!argv[1] || !argv[2]) throw new Error('usage: herdr-swarm design <swarm_id> ask|add|remove ...');
       console.log(JSON.stringify({ ok: true, data: srv.design(argv[1], argv[2], argv.slice(3)) }));
       return 0;
     } catch (e) {

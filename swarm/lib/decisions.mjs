@@ -26,17 +26,19 @@ export function readDecision(args) {
   return { kind: args.kind, ...extra, ...Object.fromEntries(Object.keys(needs).map((k) => [k, typeof args[k] === 'number' ? args[k] : String(args[k]).trim()])) };
 }
 
-/** A question that only the person's own "#N yes" or "#N no" answers: another finish line, something new, or new fix rounds. */
-const yesOrNo = (q) => q.finish_line || q.adds || q.reopens;
-/** `adds` is about everything the plan file has new and `reopens` about one side quest, so the last question stands for the earlier ones. */
-const standsFor = (n, q) => n.seq > q.seq && Boolean((n.adds && q.adds) || (n.reopens && n.reopens.quest === q.reopens?.quest));
+/** A question that only the person's own "#N yes" or "#N no" answers: another finish line, something new, new fix rounds, or a design. */
+const yesOrNo = (q) => q.finish_line || q.adds || q.reopens || q.design;
+/** `adds` is about everything the plan file has new, `reopens` about one side quest and `design` about one board, so the last question stands for the earlier ones. */
+const standsFor = (n, q) => n.seq > q.seq && Boolean((n.adds && q.adds) || (n.reopens && n.reopens.quest === q.reopens?.quest) || (n.design && n.design.board === q.design?.board && n.design.canvas === q.design.canvas));
 
 /** All decisions on the board: { made, open, answered, stopped }, each entry { seq, ts, ...decision }. An answered question carries its `question`. */
 export function decisionsOf(posts) {
   const all = posts.filter((p) => p.kind === 'decision' && p.decision).map((p) => ({ seq: p.seq, ts: p.ts, ...p.decision }));
   const of = (kind) => all.filter((d) => d.kind === kind);
+  // Without an answer the plan was approved as it was: there is nothing left to say yes to.
+  const past = (q) => q.design && posts.some((p) => p.kind === 'approved' && p.seq > q.seq);
   const answered = of('answered').map((d) => ({ ...d, question: all.find((q) => q.seq === d.answers) }));
-  return { made: of('made'), open: of('ask').filter((q) => !answered.some((a) => a.answers === q.seq) && !of('ask').some((n) => standsFor(n, q))), answered, stopped: of('stopped') };
+  return { made: of('made'), open: of('ask').filter((q) => !past(q) && !answered.some((a) => a.answers === q.seq) && !of('ask').some((n) => standsFor(n, q))), answered, stopped: of('stopped') };
 }
 
 /** The open question `d` answers. Throws unless the person has written since it was asked. */
@@ -57,7 +59,7 @@ export function answeredQuestion(d, posts) {
   const last = posts.findLast((p) => p.as_person && p.seq > question.seq && saidIn(p).size);
   if (last && last.seq !== reply.seq) throw new Error(`The person's latest answer to #${question.seq} is #${last.seq}: use that one.`);
   const said = saidIn(reply);
-  if (said.size !== 1) throw new Error(`#${reply.seq} does not answer it. ${question.adds ? 'Something new' : question.reopens ? 'New fix rounds: that' : 'A new finish line'} needs the person's own answer: ask them to write "#${question.seq} yes" or "#${question.seq} no".`);
+  if (said.size !== 1) throw new Error(`#${reply.seq} does not answer it. ${question.adds ? 'Something new' : question.reopens ? 'New fix rounds: that' : question.design ? 'A design' : 'A new finish line'} needs the person's own answer: ask them to write "#${question.seq} yes" or "#${question.seq} no".`);
   return { question, reply, approved: [...said][0] };
 }
 
