@@ -613,12 +613,12 @@ const asked = (rec, o = {}) => { const v = chat([rec], { dialog: dlg(rec), ...o 
 
 
 test("pin questions: each line of an agent's words is a text of its own, so no line can turn another into a picture", () => {
-  const words = "Which one?\n    ![a](http://example.invalid/a.png)\nand `this\n![b](http://example.invalid/b.png) ` too";
+  const words = "Which one?\n    ![a](http://example.invalid/a.png)\nand `this\n![b](http://example.invalid/b.png) ` too\n    code\r![c](http://example.invalid/c.png)\r\nend";
   const v = chat([left("x", { questions: [part("q0", words, ["A"])] })]);
   const texts = all(open(v)).filter((n) => String(n.id ?? "").startsWith("pins-qt-x-q0")).map(textOf);
   assert.ok(texts.length >= 3, texts.join(" / "));
   for (const text of texts) {
-    assert.doesNotMatch(text, /\n/);
+    assert.doesNotMatch(text, /[\r\n]/);
     if (!/^(\t| {4})/.test(text)) assert.doesNotMatch(text, /(?<!&#33;)!\[/);
   }
 });

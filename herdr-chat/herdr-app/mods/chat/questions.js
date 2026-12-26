@@ -536,7 +536,7 @@ export class PinQuestions {
   // An agent's words: no pictures, no HTML. Each line is its own text, as on the poster: lineMarkdown reads one
   // line, and in a joined text the next line could undo what it did.
   words(md, id, text) {
-    const lines = String(text ?? "").split("\n");
+    const lines = String(text ?? "").split(/\r\n?|\n/); // each of them ends a line of Markdown
     if (lines.length === 1) return md(id, lineMarkdown(lines[0]));
     return v_flex().gap(1).children(lines.map((l, i) => (l.trim() ? h_flex().child(md(`${id}-${i}`, lineMarkdown(l))) : div().h(6))));
   }
