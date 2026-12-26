@@ -12,7 +12,7 @@ import { setup, running, standIns, planText, THREE_STEPS, TWO } from './fake/sid
 import * as decisions from '../lib/decisions.mjs';
 import { drawingOf, writeDrawing } from '../lib/diagram.mjs';
 import { layout } from '../lib/diagram/layout.mjs';
-import { swarmPaths } from '../lib/store.mjs';
+import { swarmPaths, readRun, updateRun } from '../lib/store.mjs';
 
 // ---- The data the board is drawn from ----
 
@@ -119,6 +119,9 @@ test('diagram: who has a box, and where, when a plan names only owners or a line
   assert.deepEqual([node(old, 'build').steps, node(old, 'build').members], [['1'], ['build-2']]); // only who is there is named
   assert.deepEqual([node(old, 'spare').col, node(old, '@step-2').steps], ['check', ['2']]); // a tester with nothing to test still checks
   assert.equal(old.zones[0].lead, null, 'a coordinator who builds has no second box as lead');
+  // A side quest's lead is linked to its part also when it is the only lead there is.
+  const one = drawnOf([['build'], []], { planNow: { steps: [{ id: '1', after: [], builders: ['build'], testers: [] }], lines: { build: line('builder'), boss: line('coordinator') }, waiting: [] }, lists: { quests: [{ id: 'q1', name: 'part', coordinator: 'boss' }], tasks: [{ id: '1', quest: 'q1' }] } });
+  assert.deepEqual([one.zones[0].lead, node(one, 'boss').col], ['boss', 'lead']);
   // Of a line's members, the one most in need of a look says how the line stands.
   const two = drawnOf([['build'], []], { members: [{ name: 'build', role: 'builder', state: 'resting' }, { name: 'build-2', role: 'builder', state: 'working' }] });
   assert.deepEqual([node(two, 'build').state, node(two, 'build').members], ['working', ['build', 'build-2']]);
@@ -186,6 +189,19 @@ test('diagram: a switch that waits is drawn when the tool carries it out, and no
   s.status('build', 'idle'); // its turn ended: no tool command says so
   await s.srv.tick();
   assert.deepEqual([box().model, box().state, box().waiting], ['sonnet', 'resting', undefined]);
+});
+
+test('diagram: a wake that the tool deals with by itself makes the drawing anew', async () => {
+  const s = await quest();
+  await s.add('build', { step: '1' });
+  s.status('build', 'idle');
+  const { canvas } = await s.srv.diagram(s.id);
+  const state = () => node(dataIn(boardOf(canvas)), 'build').state;
+  updateRun(s.appHome, s.id, (r) => { r.wakes = [{ post: 1, step: '9', lane: 'build' }]; }); // for a step no list holds: done with at the next look
+  s.status('build', 'working'); // no tool command says so
+  assert.equal(state(), 'resting');
+  await s.srv.tick();
+  assert.deepEqual([state(), readRun(s.appHome, s.id).wakes], ['working', []]);
 });
 
 test('diagram: a drawing that cannot be written stops no start, switch or end', async () => {
