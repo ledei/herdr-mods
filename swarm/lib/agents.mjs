@@ -49,6 +49,23 @@ export function testersIn(text) {
   return found;
 }
 
+/** The plan's text with `to` ({ provider, model, effort }) and a new reason in the line of `name`, or null when "## Agents" has no such line. What went on below that line was about the old one, and goes too. */
+export function withLine(text, name, to, reason) {
+  const lines = String(text ?? '').split('\n');
+  const body = section(text, 'Agents')?.split('\n') ?? [];
+  const start = lines.findIndex((l) => /^#{1,6}\s+agents/i.test(l));
+  const at = lines.findIndex((l, i) => i > start && body.includes(l.trimEnd()) && Object.hasOwn(parseAgents(`## Agents\n${l}`).agents, name));
+  if (start < 0 || at < 0) return null;
+  let end = at + 1;
+  while (/^\s+\S/.test(lines[end] ?? '')) end++;
+  const head = lines[at].slice(0, lines[at].indexOf(':', lines[at].indexOf(')')) + 1);
+  const next = [...lines.slice(0, at), `${head} ${shown(to)}, because ${reason}`, ...lines.slice(end)].join('\n');
+  // One in an example, or a line that reads otherwise than it looks: better no change than another one.
+  const [was, is] = [parseAgents(text), parseAgents(next)];
+  const { provider, model, effort } = to;
+  return JSON.stringify(is) === JSON.stringify({ ...was, agents: { ...was.agents, [name]: { role: was.agents[name].role, provider, model, effort, reason } } }) ? next : null;
+}
+
 /** Whether an agent looks at what others built, in whatever way. Wider than isChecker, which says who may not build. */
 const looksAt = (role) => isChecker(role) || /^(prover|checker|challenger)\b/i.test(String(role ?? '').trim());
 

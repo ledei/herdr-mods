@@ -60,7 +60,7 @@ import {
   writePlan,
   writeAtomic,
 } from '../lib/store.mjs';
-import { EFFORTS, buildingSteps, isChecker, leavesPlan, linesNow, parseAgents, plannedName, sharedModels, shown, startAs, switchesOf, testersIn } from '../lib/agents.mjs';
+import { EFFORTS, buildingSteps, isChecker, leavesPlan, linesNow, parseAgents, plannedName, sharedModels, shown, startAs, switchesOf, testersIn, withLine } from '../lib/agents.mjs';
 import { projectIn, recordOf, saveRecord } from '../lib/closing.mjs';
 import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, personSwitch, readDecision } from '../lib/decisions.mjs';
 import { clock, quotaOf, readUsage, shownFor, usedUp } from '../lib/quota.mjs';
@@ -260,7 +260,12 @@ export function createServer({
   }
 
   /** The plan with the lines that count now: the approved ones, and beside them what the person switched since. For whoever asks what an agent runs; plan.json keeps what was approved. */
-  const withSwitches = (plan) => (plan?.agents ? { ...plan, agents: linesNow(plan.agents, switchesOf(readRun(appHome, plan.id))) } : plan);
+  const withSwitches = (plan) => (plan?.agents ? { ...plan, agents: linesNow(plan.agents, switchesFor(plan)) } : plan);
+  /** The saved switches that count for this plan. Before the approval a line of the plan has its switch in itself. */
+  function switchesFor(plan) {
+    const s = switchesOf(readRun(appHome, plan.id));
+    return beforeApproval(plan) ? { ...s, lines: Object.fromEntries(Object.entries(s.lines).filter(([name]) => !Object.hasOwn(plan.agents ?? {}, name))) } : s;
+  }
 
   // Why the quota stops a provider and model now, on a quest that follows the quota rule: { until, text } or null.
   const quotaStop = (plan) => {
@@ -2524,12 +2529,12 @@ export function createServer({
     });
   }
 
-  /** Posts each typo corrected since the team was last asked that is not on the board yet: this one, and one whose call was cut off. */
+  /** Posts each typo corrected and each switch since the team was last asked that is not on the board yet: this one, and one whose call was cut off. */
   function tellTypos(id) {
     const { list, asks } = teamNow(id);
     const board = readPosts(appHome, id).filter((p) => p.from === 'council');
-    const head = (v) => `v${v.n} of the plan corrects a typo, and nobody has to answer it: `;
-    return list.filter((v) => v.typo && v.n > asks.n && !board.some((p) => p.text.startsWith(head(v)))).map((v) => appendPost(appHome, id, {
+    const head = (v) => `v${v.n} of the plan ${v.typo ? 'corrects a typo' : 'changes who runs with what'}, and nobody has to answer it: `;
+    return list.filter((v) => (v.typo || v.switched) && v.n > asks.n && !board.some((p) => p.text.startsWith(head(v)))).map((v) => appendPost(appHome, id, {
       ts: now(), from: 'council', to: [], text: `${head(v)}${v.why}\n${showLines(changedLines(versionText(id, v.n - 1), versionText(id, v.n)))}`, channel: 'system', kind: 'system',
     }));
   }
@@ -2607,6 +2612,18 @@ export function createServer({
     return old ? kept : cut;
   }
 
+  /** The plan file as it is, for a call that changes it: { file, old, cut, was }. `cut` is where its text is when an earlier call was killed half way. */
+  function planFileNow(id, plan) {
+    const file = planPlace(plan.planFile);
+    const cut = cutOff(id, plan.planFile);
+    if (!cut && !fs.existsSync(file) && fs.lstatSync(plan.planFile, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`The plan file ${plan.planFile} is a link to ${file}, and there is no such file. Put the plan there, or pass another plan_file to swarm_plan.`);
+    const old = readPlanFile(file);
+    const was = old ?? (cut && readPlanFile(cut));
+    if (cut && !was) throw new Error(`${cutOffText(cut)} That file cannot be read, so nothing was changed.`);
+    if (!old && fs.existsSync(file)) throw new Error(`The plan file ${file} cannot be read, so nothing was changed.`);
+    return { file, old, cut, was };
+  }
+
   /** swarm_plan with one of CHANGE_ARGS: a new version, the last one back, or a no. The rest of swarm_plan is never reached, as it writes title, goal and a plan.md of its own. */
   async function runSwarmChange(args) {
     const { id } = loadGatePlan(args.swarm_id);
@@ -2622,14 +2639,7 @@ export function createServer({
       if (!beforeApproval(plan)) throw new Error(`The plan is approved (stage ${stageOf(plan)}): what the person approved is not sent round again.`);
       if (!teamAnswers(plan)) throw new Error('This quest started under older rules and goes on by them: edit the plan file and call swarm_propose again.');
       if (!plan.planFile || plan.planFile === path.join(swarmDir(appHome, id), 'plan.md')) throw new Error('There is no plan file yet: write the plan as a .md file and pass it to swarm_plan as plan_file first.');
-      const file = planPlace(plan.planFile);
-      const cut = cutOff(id, plan.planFile);
-      if (!cut && !fs.existsSync(file) && fs.lstatSync(plan.planFile, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`The plan file ${plan.planFile} is a link to ${file}, and there is no such file. Put the plan there, or pass another plan_file to swarm_plan.`);
-      const old = readPlanFile(file);
-      const was = old ?? (cut && readPlanFile(cut));
-      if (cut && !was) throw new Error(`${cutOffText(cut)} That file cannot be read, so nothing was changed.`);
-      if (!old && fs.existsSync(file)) throw new Error(`The plan file ${file} cannot be read, so nothing was changed.`);
-      return acts[0][1](id, args, { file, old, cut, was, team: teamNow(id, plan) });
+      return acts[0][1](id, args, { ...planFileNow(id, plan), team: teamNow(id, plan) });
     });
     let done;
     try { done = act(); } catch (e) {
@@ -2724,7 +2734,7 @@ export function createServer({
       ...excused.map((e) => `- @${e.name} was excused from answering v${e.n}: ${e.reason}`),
       ...stopped.map((name) => `- @${name} was stopped and has not answered v${asks.n}.`),
       ...noes.map((no) => { const p = posts.find((x) => x.seq === no.post); return `- @${p.from} wanted a change (#${p.seq}): ${quoted(p)}. The coordinator said no: ${no.why}`; }),
-      ...list.filter((v) => v.typo).map((v) => `- v${v.n} corrects a typo, and nobody was asked about it:\n${showLines(changedLines(versionText(id, v.n - 1), versionText(id, v.n)))}`),
+      ...list.filter((v) => v.typo || v.switched).map((v) => `- v${v.n} ${v.typo ? 'corrects a typo' : 'has what you chose for an agent'}, and nobody was asked about it:\n${showLines(changedLines(versionText(id, v.n - 1), versionText(id, v.n)))}`),
     ];
     if (lines.length) appendPost(appHome, id, { ts: now(), from: 'council', to: [], text: ['With the plan you are asked to approve:', ...lines].join('\n'), channel: 'system', kind: 'system' });
   }
@@ -3014,6 +3024,10 @@ export function createServer({
       run.released.push(...heldIn(board, run).map((p) => p.seq));
       run.waiting = run.waiting.filter((w) => { const post = board.find((p) => p.seq === w.seq); return !post || !unseenBy(w.to, post, members, board); });
     });
+    // What was switched beside the plan before the plan named that agent: they approved the plan's line now.
+    if (Object.keys(switchesOf(readRun(appHome, id)).lines).some((name) => Object.hasOwn(frozen.agents ?? {}, name))) {
+      updateRun(appHome, id, (r) => { for (const name of Object.keys(frozen.agents)) delete r.switches.lines[name]; });
+    }
     questLog.approve(id, { by: 'person', proposedAt: plan.council?.proposedAt });
     questLog.stage(id, { from: 'council', to: 'forge', council: 'approved', by: 'swarm_approve' });
     updatePlan(appHome, id, (p) => Object.assign(p, { stage: 'forge', council: { ...p.council, state: 'approved', approvedAt: now() }, ...frozen, ...(newRules(plan) ? { approvedFields: Object.keys(frozen) } : {}), updatedAt: now() }));
@@ -3639,7 +3653,8 @@ export function createServer({
   const lineIn = (agents, name) => plannedName({ agents }, name) ?? name;
 
   /** Why an agent has nothing left to do that another model could do, or null. A new brief, or a step that was sent back, gives it work again. */
-  function finishedWhy(name, m, posts, lists) {
+  function finishedWhy(name, m, posts, lists, plan) {
+    if (beforeApproval(plan)) return null; // whoever has read still answers the plan
     const lane = lists && m.lane ? lists.tasks.find((t) => String(t.id) === String(m.step))?.lanes[m.lane] : null;
     if (lane) return lane.state === 'done' && lane.agent === name ? `it has finished its part of step ${m.step}` : null;
     const last = posts.findLast((p) => p.from === name && p.seq > (m.briefSeq ?? 0));
@@ -3655,6 +3670,11 @@ export function createServer({
     const on = { ...agents, ...(agents[line] ? { [line]: { ...agents[line], ...to } } : {}) };
     const pairs = sharedModels({ agents: on, building: plan.building ?? [], tests: testsOf(plan) }, line, sameModel);
     return pairs.map(([checker, builder]) => `@${checker} and @${builder}, whose work it checks, run the same model (${on[checker].provider} ${on[checker].model}), so it may miss the same mistakes`).join('. ') || null;
+  }
+
+  /** The same for one that is switched later. A plan file that cannot be read now stops no switch. */
+  function noteNow(id, line, to) {
+    try { return sameModelNote(draftOf(id, readPlan(appHome, id)).plan, line, to); } catch { return null; }
   }
 
   /** Whether the lists say that a line has nothing left to do: null when they cannot tell. */
@@ -3691,6 +3711,34 @@ export function createServer({
     });
   }
 
+  /** Before the approval, a plan with a file of its own: { plan, now }, the plan as if its text was approved, and the file. Else { plan } as it is. */
+  function draftOf(id, plan) {
+    if (!beforeApproval(plan) || !plan.planFile || plan.planFile === path.join(swarmDir(appHome, id), 'plan.md')) return { plan };
+    const now = planFileNow(id, plan);
+    if (!now.old) throw new Error(now.cut ? cutOffText(now.cut) : `The plan file ${now.file} is not there.`);
+    return { plan: { ...plan, ...frozenAtApproval(now.old.text) }, now };
+  }
+
+  /**
+   * Under the lock: the person's choice goes into the plan file, and is a version of its own that asks nobody. Lines in the file
+   * that nobody has sent stay unsent. A plan that waits for the person goes on waiting, with its new text. Returns the version's number, or null without versions.
+   */
+  function switchInPlan(id, plan, at, line, to, { reason, why }) {
+    const text = withLine(at.old.text, line, to, reason);
+    if (text === null) throw new Error(`The line of @${line} in "## Agents" of ${at.file} could not be changed: write ${shown(to)} there yourself.`);
+    const { newest } = teamNow(id, plan) ?? {};
+    if (text !== at.old.text) putInPlanFile(id, at, text, true);
+    const sent = newest ? withLine(versionText(id, newest.n), line, to, reason) : null;
+    const version = sent && sent !== versionText(id, newest.n) ? saveVersion(id, sent, { why, switched: line, designs: newest.designs }).n : null;
+    if (version) tellTypos(id);
+    if (plan.council?.state === 'awaiting_approval' && plan.council.planSha === at.old.sha) {
+      const { sha } = readPlanFile(at.file);
+      updatePlan(appHome, id, (p) => { p.council = { ...p.council, planSha: sha, proposedAt: now() }; p.updatedAt = now(); });
+      appendPost(appHome, id, { ts: now(), from: 'council', to: [], text: `The plan waits for your approval. This is asked again because a switch changed the plan file${version ? `, which is v${version} now` : ''}: ${why}. Nothing else in it is different.`, channel: 'system', kind: 'system' });
+    }
+    return version;
+  }
+
   /**
    * swarm_switch with `person_post`: what the person wrote about one agent. Under one lock it is compared with their post,
    * saved as the line that counts now, used up, and put in line for each agent that works on it. Then whoever rests is
@@ -3704,11 +3752,13 @@ export function createServer({
     for (const no of ['only_provider', 'abort']) if (args[no]) throw new Error(`Leave ${no} out with person_post: the agent they named switches when its turn ends.`);
     requireCoordinator(id, 'A switch the person asked for', 'ask @coordinator on the board instead.');
     const saved = withSwarmLock(appHome, id, () => {
-      const { plan } = loadGatePlan(id);
+      let draft;
+      try { draft = draftOf(id, loadGatePlan(id).plan); } catch (e) { throw new Error(`@${name} was not switched: ${e.message} #${args.person_post} can still be used.`); }
+      const { plan } = draft;
       const { members } = readMembers(appHome, id);
       const posts = readPosts(appHome, id);
       const lists = readLists(appHome, id, plan);
-      const before = switchesOf(readRun(appHome, id));
+      const before = switchesFor(plan);
       const agents = linesNow(plan.agents ?? {}, before);
       const word = personSwitch({ posts, used: before.used, agents }, { ...args, name, person_post: Number(args.person_post) });
       const { line, to, post, why, anyone } = word;
@@ -3716,7 +3766,7 @@ export function createServer({
       const there = Object.entries(members).filter(([n, m]) => m.status !== 'killed' && lineIn(agents, n) === line);
       if (!Object.hasOwn(agents, line) && !there.length) not('nobody in this quest has that name');
       const role = agents[line]?.role ?? there[0]?.[1].role;
-      const finished = there.flatMap(([n, m]) => { const reason = finishedWhy(n, m, posts, lists); return reason ? [{ name: n, reason }] : []; });
+      const finished = there.flatMap(([n, m]) => { const reason = finishedWhy(n, m, posts, lists, plan); return reason ? [{ name: n, reason }] : []; });
       const running = there.filter(([n]) => !finished.some((f) => f.name === n));
       const over = lineOver(plan, lists, line, role);
       if (!running.length && (over || (over === null && finished.length))) not(finished[0]?.reason ?? 'its steps are finished');
@@ -3724,12 +3774,15 @@ export function createServer({
       if (stop) not(stop.text);
       const changed = { ...plan, agents: { ...agents, [line]: { role, ...agents[line], ...to } } };
       for (const [n, m] of running.length ? running : [[line, { role }]]) {
-        const clash = rivalClash(changed, members, { ...m, name: n, role: m.role, provider: to.provider, model: to.model === 'default' ? null : to.model }, { approved: !beforeApproval(plan) });
+        const clash = rivalClash(changed, members, { ...m, name: n, role: m.role, provider: to.provider, model: to.model === 'default' ? null : to.model }, { approved: !beforeApproval(plan) || Boolean(draft.now) });
         if (clash) not(clash);
       }
+      const inPlan = draft.now && plan.agents?.[line];
+      const reason = `${anyone ? `the coordinator picked it, as the person left it open in #${post}` : `the person chose it in #${post}`}${why ? `: ${why}` : ''}`;
+      const version = inPlan ? switchInPlan(id, loadGatePlan(id).plan, draft.now, line, to, { reason, why: `@${line} runs with ${shown(to)}, because ${reason}` }) : null;
       updateRun(appHome, id, (r) => {
         const s = r.switches = switchesOf(r);
-        s.lines[line] = { ...(plan.agents?.[line] ? {} : { role }), ...to, post, ...(why ? { why } : {}), ...(anyone ? { anyone } : {}) };
+        if (!inPlan) s.lines[line] = { ...(plan.agents?.[line] ? {} : { role }), ...to, post, ...(why ? { why } : {}), ...(anyone ? { anyone } : {}) };
         s.used.push(`${post}/${line}`);
         for (const [n] of running) {
           const old = s.waiting.find((w) => w.name === n);
@@ -3743,9 +3796,10 @@ export function createServer({
       if (anyone) postDecision(id, { kind: 'made', what: `@${line} runs with ${shown(to)}`, why: String(args.reason ?? '').trim() || why || 'you let the coordinator pick', evidence: `#${post}, where you left the choice to the coordinator`, undo: 'choose again in the Quest panel' });
       const warning = sameModelNote(plan, line, to);
       // Nobody is at work for it, so no other post would say it.
-      if (!running.length) appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: `@${line} starts with ${shown(to)}: ${anyone ? `the coordinator picked it, as the person left it open in #${post}` : `the person chose it in #${post}`}${warning ? `. ${warning}` : ''}`, channel: 'system', kind: 'system' });
-      return { line, to, post, finished, warning, names: running.map(([n]) => n) };
+      if (!running.length && !version) appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: `@${line} starts with ${shown(to)}: ${anyone ? `the coordinator picked it, as the person left it open in #${post}` : `the person chose it in #${post}`}${warning ? `. ${warning}` : ''}`, channel: 'system', kind: 'system' });
+      return { line, to, post, finished, warning, ...(inPlan ? { plan: { file: draft.now.file, ...(version ? { version } : {}) } } : {}), names: running.map(([n]) => n) };
     });
+    if (saved.plan) tellCutOff(id, saved.plan.file); // what the file was before is a version, or one line different
     const went = saved.names.length ? await carrySwitches(id, { only: saved.names, atOnce: true }) : [];
     const left = switchesOf(readRun(appHome, id)).waiting;
     const told = new Set(went.map((w) => w.name));
@@ -3755,6 +3809,7 @@ export function createServer({
       to: saved.to,
       person_post: saved.post,
       ...(saved.warning ? { warning: saved.warning } : {}),
+      ...(saved.plan ? { plan: saved.plan } : {}),
       note: saved.names.length ? `Whoever starts for @${saved.line} from now on gets ${shown(saved.to)} too.` : `@${saved.line} is not at work now. It starts with ${shown(saved.to)}, and a second one too.`,
       switched: went.filter((w) => w.switched).map(({ switched }) => switched),
       waits: saved.names.filter((n) => !told.has(n) && left.some((w) => w.name === n)).map((n) => ({ name: n, reason: 'it is saved, and it switches when its turn ends' })),
@@ -3795,7 +3850,7 @@ export function createServer({
         if (!isLiveTerm(live[terminal]) || ['working', 'starting', 'blocked'].includes(live[terminal].status)) { delete w.askAt; return true; }
         w.tried ??= now(); // from here on posts wait for it, and only for HOLD_MS
         if (w.askAt > now() && !atOnce) return true;
-        const finished = finishedWhy(w.name, m, posts, lists);
+        const finished = finishedWhy(w.name, m, posts, lists, plan);
         if (finished) { done.push({ name: w.name, reason: finished, w }); return false; }
         const stop = quotaStop(plan)(w.to.provider, w.to.model);
         if (!stop) delete w.told;
@@ -3883,7 +3938,7 @@ export function createServer({
       const at = now();
       const from = { provider: is.provider, model: is.model ?? 'default', effort: is.effort ?? 'default' };
       patchRecord(id, name, { provider: to.provider, model, effort: effort ? runs.effort ?? effort : undefined, choice: post, chatId, rateLimit: null, switchHistory: [...(is.switchHistory ?? []), { from: from.provider, to: to.provider, model, effort: to.effort, reason: w.why || null, person_post: post, at, checkpointPrepared }] });
-      const text = `Switched @${name} from ${shown(from)} to ${shown(to)} (same worktree & context preserved): ${w.anyone ? `the coordinator picked it, as the person left it open in #${post}` : `the person chose it in #${post}`}${w.why ? `, "${w.why}"` : ''}${[odd, sameModelNote(readPlan(appHome, id), w.line, to)].filter(Boolean).map((x) => `. ${x}`).join('')}`;
+      const text = `Switched @${name} from ${shown(from)} to ${shown(to)} (same worktree & context preserved): ${w.anyone ? `the coordinator picked it, as the person left it open in #${post}` : `the person chose it in #${post}`}${w.why ? `, "${w.why}"` : ''}${[odd, noteNow(id, w.line, to)].filter(Boolean).map((x) => `. ${x}`).join('')}`;
       const entry = appendPost(appHome, id, { ts: at, from: 'coordinator', to: [], text, channel: 'system', kind: 'switched', decision: { kind: 'switched', person_post: post } });
       seatBack(id, [name]);
       dropWaiting(id, w);
@@ -5551,6 +5606,7 @@ export function createServer({
         default: { type: 'string', description: 'ask: what you do until they answer.' },
         answers: { type: 'integer', minimum: 1, description: 'answered: the number of the question.' },
         person_post: { type: 'integer', minimum: 1, description: 'answered: the number of the person\'s post.' },
+        in_chat: { type: 'string', description: 'answered, instead of person_post: what they wrote in your own chat, word for word. It is marked as that, and never counts for a question that needs their "#N yes".' },
         step: { type: 'string', description: 'stopped: the step\'s number, or "whole".' },
         finish_line: { type: 'string', description: 'ask, only to change the approved finish line: the whole new "Done when" text.' },
       },

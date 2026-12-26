@@ -4,9 +4,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { BIN, planText, running, setup, standIns, THREE_STEPS, TWO, until } from './fake/side-run.mjs';
+import { createHash } from 'node:crypto';
+import { BIN, GROWN, planText, running, setup, standIns, THREE_STEPS, TWO, until } from './fake/side-run.mjs';
 import * as agents from '../lib/agents.mjs';
 import * as decisions from '../lib/decisions.mjs';
+import { changedLines } from '../lib/plan-versions.mjs';
 import { updateRun } from '../lib/store.mjs';
 
 // ---- A start waits until the agent's chat is there ----
@@ -915,4 +917,139 @@ test('switch: the coordinator\'s own switch to a named model or maker without qu
   assert.match((await own({ provider: 'codex' })).skipped[0].reason, /quota of codex/);
   assert.equal(s.ops.length, 0);
   assert.equal((await own({ model: 'haiku' })).switched.length, 1);
+});
+
+// ---- Before the approval: the choice goes into the plan itself ----
+
+/** A quest whose plan is proposed and waits for the person, with one who reads. `more` is what happens before that. */
+const proposed = async (plan = {}, more = async () => {}) => {
+  const s = chats(await setup(plan).start());
+  await s.add('read', { workspace: 'reviewer', provider: 'claude', model: 'sonnet', effort: 'low', role: 'researcher' });
+  await more(s);
+  const r = await s.call('swarm_propose');
+  assert.deepEqual(r.failures ?? [], []);
+  s.file = () => fs.readFileSync(s.planFile, 'utf8');
+  s.versions = async () => (await s.call('swarm_read', {})).versions;
+  return s;
+};
+const shaOf = (text) => createHash('sha256').update(text).digest('hex');
+
+test('plan: only the line of that agent changes, with the reason, and what went on below it goes too', () => {
+  const text = TESTED('tests: @check 1, 3; @check-b 2').replace('because it finds what others miss', 'because it finds what others miss,\n  and it is slow');
+  const now = agents.withLine(text, 'check', { provider: 'codex', model: 'default', effort: 'default' }, 'the person chose it in #9');
+  assert.deepEqual(changedLines(text, now).map((l) => l.sign + l.text), ['-- check (verifier): claude opus high, because it finds what others miss,', '-  and it is slow', '+- check (verifier): codex default default, because the person chose it in #9']);
+  assert.equal(agents.withLine(text, 'nobody', TO_CODEX, 'x'), null);
+  assert.equal(agents.withLine('no plan', 'check', TO_CODEX, 'x'), null);
+  const marked = text.replace('- check (verifier): claude', '- **@check** (verifier): `claude').replace('opus high, because it finds', 'opus` high, because it finds');
+  assert.equal(agents.parseAgents(agents.withLine(marked, 'check', TO_CODEX, 'x')).agents.check.provider, 'codex');
+});
+
+test('switch: before the approval it is a new version of the plan that nobody has to answer, and the person can approve that one', async () => {
+  const s = await proposed();
+  const before = s.file();
+  const seen = shaOf(before);
+  const r = await s.switch('build', 'codex', 'default', 'default', 'other eyes');
+  assert.match(s.file(), /^- build \(builder\): codex default default, because the person chose it in #\d+: other eyes$/m);
+  assert.equal(changedLines(before, s.file()).length, 2);
+  assert.equal(r.plan.version, 2);
+  assert.deepEqual((await s.versions()).not_answered, []);
+  assert.equal(s.plan().council.state, 'awaiting_approval');
+  const told = s.posts().filter((p) => p.seq > r.person_post).map((p) => p.text).join('\n');
+  assert.match(told, /v2[^]*nobody has to answer[^]*\+ - build \(builder\): codex/, 'the team sees it');
+  assert.match(told, /asked again because a switch changed the plan file/, 'and the person is asked again');
+  await assert.rejects(s.srv.approve(s.id, { sha: seen }), /changed after you opened it/, 'nobody approves what they have not seen');
+  await s.srv.approve(s.id, { sha: shaOf(s.file()) });
+  assert.equal(s.plan().agents.build.provider, 'codex');
+  await s.add('build');
+  assert.equal(s.runs('build'), 'codex default default');
+});
+
+test('switch: before the approval one that is there is switched too, also when it has said that it is done', async () => {
+  const s = await proposed({}, async (s) => { await s.post('read', 'I read all of it'); });
+  const r = await s.switch('read', 'claude', 'haiku', 'medium');
+  assert.equal(r.switched.length, 1);
+  assert.equal(s.runs('read'), 'claude haiku medium');
+  assert.match(s.file(), /^- read \(researcher\): claude haiku medium/m);
+  await assert.rejects(s.call('swarm_switch', { name: 'read', provider: 'claude', model: 'haiku', effort: 'medium', person_post: r.person_post }), /used for @read already/);
+});
+
+test('switch: before the approval lines nobody has sent stay unsent, and open changes stay open', async () => {
+  const s = await proposed();
+  await s.call('swarm_post', { from: 'read', to: ['coordinator'], text: 'v1 change, step 2 has no owner' }, 'read');
+  fs.writeFileSync(s.planFile, s.file().replace('# Plan\n', '# Plan\nA line by somebody\n'));
+  await s.switch('build', 'codex', 'default', 'default');
+  assert.match(s.file(), /A line by somebody/);
+  const { failures } = await s.call('swarm_propose');
+  assert.match(failures.join('\n'), /A line by somebody/);
+  assert.doesNotMatch(failures.join('\n').split('What differs:')[1].split('To keep')[0], /codex/, 'the switch itself was sent');
+  assert.match(failures.join('\n'), /step 2 has no owner/);
+});
+
+test('switch: before the approval without a version yet only the plan file changes, and one that is not in the plan is kept beside it', async () => {
+  const s = chats(await setup().start());
+  await s.add('look', { workspace: 'reviewer', provider: 'claude', model: 'sonnet', effort: 'low', role: 'researcher' });
+  s.file = () => fs.readFileSync(s.planFile, 'utf8');
+  const r = await s.switch('build', 'codex', 'default', 'default');
+  assert.equal(r.plan.version, undefined);
+  assert.match(s.file(), /^- build \(builder\): codex/m);
+  assert.match(s.posts().at(-1).text, /@build starts with codex default default/);
+  const file = s.file();
+  await s.switch('look', 'claude', 'haiku', 'medium');
+  assert.deepEqual([s.runs('look'), s.file()], ['claude haiku medium', file]);
+  await assert.rejects(s.switch('nobody', 'claude', 'haiku', 'medium'), /nobody in this quest has that name/);
+});
+
+test('switch: before the approval a plan file that is gone stops it, and nothing is used up', async () => {
+  const s = await proposed();
+  const text = s.file();
+  fs.rmSync(s.planFile);
+  const word = await s.choose('build', 'codex', 'default', 'default');
+  await assert.rejects(s.call('swarm_switch', word), /plan file[^]*can still be used/);
+  fs.writeFileSync(s.planFile, text);
+  assert.equal((await s.call('swarm_switch', word)).plan.version, 2);
+});
+
+test('switch: rivals and their judge are refused as today, before the approval and after it', async () => {
+  const plan = planText({ steps: [{ id: 1, owner: 'red' }] }).replace('## Agents\n', '## Recipe\n- kind: build\n- others depend on: none\n- rivals: how posts are stored. Agents: red, blue. Judge: umpire. Why: every quest reads the format. Cost: about three times one builder\n\n## Agents\n- red (builder): claude opus high, because it is hard\n- blue (builder): claude sonnet high, because it differs\n- umpire (judge): claude haiku high, because it made none\n');
+  const s = chats(await setup(plan).start({ recipe: 'build' }));
+  const word = await s.choose('umpire', 'claude', 'opus', 'high');
+  await assert.rejects(s.call('swarm_switch', word), /judge has to be on another model/);
+  await s.call('swarm_propose');
+  await s.srv.approve(s.id);
+  await assert.rejects(s.call('swarm_switch', word), /judge has to be on another model/);
+  assert.match((await s.switch('umpire', 'claude', 'fable', 'high')).note, /claude fable high/);
+});
+
+test('switch: after the approval it does not touch the plan file, so a yes to something new still counts', async () => {
+  const s = chats(await running());
+  s.write(GROWN);
+  await s.side('add');
+  const { seq } = s.posts().findLast((p) => p.decision?.kind === 'ask');
+  await s.switch('build', 'codex', 'default', 'default');
+  const yes = await s.make('t77').personPost(s.id, `#${seq} yes`, { terminal: 't77', to: ['coordinator'] });
+  assert.ok((await s.side('add', { person_post: yes.seq })).added);
+});
+
+// ---- A question the person answered in the coordinator's chat ----
+
+test('chat: a question works before the approval, and one answered in the coordinator\'s chat is closed as that, not as the person\'s post', async () => {
+  const s = await proposed();
+  const { seq } = await s.call('swarm_decide', { kind: 'ask', what: 'Which colours first?', why: 'it is a matter of taste', default: 'the page' });
+  const r = await s.call('swarm_decide', { kind: 'answered', answers: seq, in_chat: 'the charts, please', what: 'the charts come first' });
+  assert.deepEqual(r.open, []);
+  const post = s.posts().at(-1);
+  assert.ok(!post.as_person);
+  assert.match(post.text, /#\d+ was answered in the coordinator's chat[^]*not a post by the person[^]*"the charts, please"/);
+  assert.match(decisions.decisionBlocks(s.posts()).answered[0], /in the coordinator's chat[^]*the charts, please/);
+  await assert.rejects(s.call('swarm_decide', { kind: 'answered', answers: seq, in_chat: 'again', what: 'x' }), /no open question/);
+  await assert.rejects(s.call('swarm_decide', { kind: 'answered', answers: seq, in_chat: 'x', person_post: 1, what: 'x' }), /one of the two/);
+});
+
+test('chat: an answer in the chat is never the yes that a tool asks for', async () => {
+  const s = chats(await running());
+  s.write(GROWN);
+  await s.side('add');
+  const { seq } = s.posts().findLast((p) => p.decision?.kind === 'ask');
+  await assert.rejects(s.call('swarm_decide', { kind: 'answered', answers: seq, in_chat: 'yes', what: 'add it' }), /own answer[^]*Quest panel/);
+  assert.equal(decisions.decisionsOf(s.posts()).open.length, 1);
 });

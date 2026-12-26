@@ -9,6 +9,7 @@ const NEEDS = {
   made: { what: 'what you chose', why: 'why', evidence: 'what it rests on (file and line, command, post number)', undo: 'how to undo it' },
   ask: { what: 'the question', why: 'why it is the person\'s to answer', default: 'what you do until they answer' },
   answered: { what: 'what you do now', answers: 'the number of the question', person_post: 'the number of the post where the person answered' },
+  inChat: { what: 'what you do now', answers: 'the number of the question', in_chat: 'what they wrote in your chat' },
   stopped: { step: 'the step\'s number, or "whole" for the whole quest', what: 'what is needed to finish it', why: 'why it stopped' },
 };
 
@@ -16,7 +17,8 @@ const flat = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
 
 /** The decision in `args`, with only the fields its kind has. Throws with every missing one by name. */
 export function readDecision(args) {
-  const needs = Object.hasOwn(NEEDS, args.kind) ? NEEDS[args.kind] : null;
+  const needs = args.kind === 'answered' && flat(args.in_chat) ? NEEDS.inChat : ['made', 'ask', 'answered', 'stopped'].includes(args.kind) ? NEEDS[args.kind] : null;
+  if (needs === NEEDS.inChat && args.person_post != null) throw new Error('Not recorded. They answered in the Quest panel (person_post) or in your chat (in_chat): give one of the two.');
   if (!needs) throw new Error(`kind "${args.kind}" is not one of made, ask, answered or stopped.`);
   const missing = Object.keys(needs).filter((k) => !flat(args[k]));
   if (missing.length) throw new Error(`Not recorded. A decision of kind "${args.kind}" also needs ${missing.map((k) => `${k} (${needs[k]})`).join(', ')}.`);
@@ -41,6 +43,10 @@ export function decisionsOf(posts) {
 export function answeredQuestion(d, posts) {
   const question = decisionsOf(posts).open.find((q) => q.seq === d.answers);
   if (!question) throw new Error(`#${d.answers} is no open question. Open: ${decisionsOf(posts).open.map((q) => `#${q.seq}`).join(', ') || 'none'}.`);
+  if (d.in_chat) {
+    if (yesOrNo(question)) throw new Error(`#${question.seq} needs the person's own answer: ask them to write "#${question.seq} yes" or "#${question.seq} no" in the Quest panel. What they write in your chat does not count for it.`);
+    return { question };
+  }
   const reply = posts.find((p) => p.seq === d.person_post);
   if (!reply?.as_person) throw new Error(`#${d.person_post} is not a post by the person. Only they answer #${question.seq}; until then its default holds: ${question.default}`);
   if (reply.seq < question.seq) throw new Error(`#${reply.seq} was written before #${question.seq} was asked. Wait for an answer that comes after it.`);
@@ -63,6 +69,7 @@ const alsoText = (d) => (d.also === null ? 'The plan you approved is not saved a
 export function decisionText(d, seq) {
   if (d.kind === 'made') return `Decided: ${d.what}\nWhy: ${d.why}\nEvidence: ${d.evidence}\nUndo: ${d.undo}`;
   if (d.kind === 'ask') return `Question for you: ${d.what}\nWhy it is yours: ${d.why}\n${d.finish_line ? `Finish line you approved:\n${d.was}\nNew finish line:\n${d.finish_line}\n` : ''}${d.text ? `This is what is added, word for word:\n\n${d.text}\n\n` : ''}${alsoText(d) && `${alsoText(d)}\n`}Until you answer: ${d.default}\nThe work goes on around it. To answer, write ${yesOrNo(d) ? `"#${seq} yes" or "#${seq} no"` : `#${seq} and what you want`} in the Quest panel.`;
+  if (d.kind === 'answered' && d.in_chat) return `#${d.answers} was answered in the coordinator's chat. The coordinator wrote it down, so this is not a post by the person: "${d.in_chat}"\nNow: ${d.what}`;
   if (d.kind === 'answered') return `You answered #${d.answers} in #${d.person_post}. Now: ${d.what}`;
   return `Stopped ${/^\d+$/.test(d.step) ? `step ${d.step}` : d.step}: ${d.why}\nNeeded: ${d.what}`;
 }
@@ -84,7 +91,7 @@ export function decisionBlocks(posts, { stopped = decisionsOf(posts).stopped, sw
       `- #${d.answers} ${flat(q?.what)}`,
       ...(q?.finish_line ? [`Finish line ${d.approved ? 'changed' : 'kept'}. Before: ${flat(q.was)} Asked for: ${flat(q.finish_line)}`] : []),
       ...(alsoText(q ?? {}) ? [alsoText(q)] : []),
-      `You wrote in #${d.person_post}: "${flat(posts.find((p) => p.seq === d.person_post)?.text)}". ${flat(d.what)}`,
+      d.in_chat ? `Answered in the coordinator's chat, as the coordinator wrote it down in #${d.seq}: "${flat(d.in_chat)}". ${flat(d.what)}` : `You wrote in #${d.person_post}: "${flat(posts.find((p) => p.seq === d.person_post)?.text)}". ${flat(d.what)}`,
     ].join(' ')),
   };
 }

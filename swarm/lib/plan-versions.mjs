@@ -64,15 +64,16 @@ export function showLines(lines, most = MOST_SHOWN) {
 }
 
 /**
- * Where the team stands. `list` holds the versions, oldest first: { n, seq, why, first, typo }, `seq` the newest post when it was made.
- * `first` is the plan that was proposed before anything was sent: it asks only who joined after it. A typo asks nobody.
+ * Where the team stands. `list` holds the versions, oldest first: { n, seq, why, first, typo, switched }, `seq` the newest post when it was made.
+ * `first` is the plan that was proposed before anything was sent: it asks only who joined after it. A typo asks nobody, and
+ * neither does `switched`, where the person chose another model for the agent it names.
  * An answer is a post with `version` { n, verdict, brief }, `brief` telling two agents of one name apart.
  * Returns { newest, asks, answered(name), owing, open, excused, stopped }: `asks` the version that waits for answers, `open` the
  * posts that want a change and got neither a later version nor a no.
  */
 export function teamState({ list, excused, noes }, members, posts) {
   const newest = list.at(-1) ?? null;
-  const asks = list.findLast((v) => !v.typo) ?? null;
+  const asks = list.findLast((v) => !v.typo && !v.switched) ?? null;
   const answers = posts.filter((p) => p.version);
   const answered = (name) => answers.reduce((n, p) => (p.from === name && p.version.brief === members[name].briefSeq ? Math.max(n ?? 0, p.version.n) : n), null);
   const asked = asks ? Object.keys(members).filter((name) => !asks.first || members[name].briefSeq > asks.seq) : [];
