@@ -964,6 +964,17 @@ test('switch: before the approval it is a new version of the plan that nobody ha
   assert.equal(s.runs('build'), 'codex default default');
 });
 
+test('switch: before the approval a line that somebody writes at that very moment is never taken as proposed', async (t) => {
+  const s = await proposed();
+  const link = fs.linkSync;
+  t.mock.method(fs, 'linkSync', (from, to) => { link(from, to); if (to === s.planFile) fs.appendFileSync(to, 'Slipped in\n'); });
+  await s.switch('build', 'codex', 'default', 'default');
+  t.mock.restoreAll();
+  assert.match(s.file(), /Slipped in/);
+  await assert.rejects(s.srv.approve(s.id), /not awaiting approval/);
+  assert.match((await s.call('swarm_propose')).failures.join('\n'), /Slipped in/);
+});
+
 test('switch: before the approval one that is there is switched too, also when it has said that it is done', async () => {
   const s = await proposed({}, async (s) => { await s.post('read', 'I read all of it'); });
   const r = await s.switch('read', 'claude', 'haiku', 'medium');

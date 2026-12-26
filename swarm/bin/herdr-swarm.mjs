@@ -3732,8 +3732,12 @@ export function createServer({
     const version = sent && sent !== versionText(id, newest.n) ? saveVersion(id, sent, { why, switched: line, designs: newest.designs }).n : null;
     if (version) tellTypos(id);
     if (plan.council?.state === 'awaiting_approval' && plan.council.planSha === at.old.sha) {
-      const { sha } = readPlanFile(at.file);
-      updatePlan(appHome, id, (p) => { p.council = { ...p.council, planSha: sha, proposedAt: now() }; p.updatedAt = now(); });
+      const is = readPlanFile(at.file);
+      if (is?.text !== text) { // somebody wrote in it at this very moment, and nobody has proposed that
+        backToDrafting(id, 'swarm_switch', 'plan changed');
+        return version;
+      }
+      updatePlan(appHome, id, (p) => { p.council = { ...p.council, planSha: is.sha, proposedAt: now() }; p.updatedAt = now(); });
       appendPost(appHome, id, { ts: now(), from: 'council', to: [], text: `The plan waits for your approval. This is asked again because a switch changed the plan file${version ? `, which is v${version} now` : ''}: ${why}. Nothing else in it is different.`, channel: 'system', kind: 'system' });
     }
     return version;
