@@ -509,7 +509,8 @@ if want v3 || want codex; then
   until_ '[ "$(other_text name)" = x ]' 3 || { note "Enter or x didn't land: again, primed"; keys 56:shift enter; sleep 0.4; keys "text:x"; until_ '[ "$(other_text name)" = x ]' 3 || true; }
   [ "$(other_text name)" = x ] && ok "Enter on the empty field gave it the keyboard: x landed there" || fail "the field didn't take the keyboard: others $(d "d['dialog']['others']"), composer \"$(d 'd["composer"]["text"]')\""
   DLG=$(d 'd["dialog"]["id"]')
-  "$REPO/bin/herdr-chat-host" op --chat "$CHAT" --state-dir "$STATE" dialog_answer "{\"dialog\": \"$DLG\", \"cancelled\": true}" >>"$LOG" 2>&1 && fail "another client's answer was taken" || ok "another client can't answer a question"
+  REFUSED=$("$REPO/bin/herdr-chat-host" op --chat "$CHAT" --state-dir "$STATE" dialog_answer "{\"dialog\": \"$DLG\", \"cancelled\": true}" 2>&1); echo "$REFUSED" >>"$LOG"
+  case $REFUSED in *"Answering a question is the person's"*) ok "another client can't answer a question" ;; *) fail "another client's answer: $REFUSED" ;; esac
   [ "$(d 'd["dialog"]["id"]')" = "$DLG" ] && ok "the card is still there" || fail "the card went away"
   "$REPO/bin/herdr-chat-host" op --chat "$CHAT" --state-dir "$STATE" abort >>"$LOG" 2>&1 || fail "another client's Stop"
   expect '[ "$(d "d[\"dialog\"]")" = null ]' "another client stops the turn: the card goes" 5
