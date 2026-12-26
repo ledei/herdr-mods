@@ -133,7 +133,8 @@ function reselect({ board, elements }) {
 // Play: the board being played (the selected one, else the first on screen), as Tweaks takes it, and whether it is
 // still: from a wait when it becomes the one, then from every agent's wait on it (command()); null until known.
 let played = { board: null, settled: null };
-const playTarget = () => [...sel.boards][0] || boards.visible()[0]?.file || null;
+// While the view is lifted for a board it stays the one: the lift changes which board is nearest the middle.
+const playTarget = () => [...sel.boards][0] || (camera.lifted() && boards.get(liftedFor)?.page === page ? liftedFor : boards.visible()[0]?.file) || null;
 function playCheck() {
   if (tool !== 'none') return;
   const f = playTarget(), b = f && boards.get(f);
@@ -141,6 +142,46 @@ function playCheck() {
   played = { board: f, settled: null };
   boards.setPlaying(true, f); // its pill says Stop
   if (b?.frame) boards.ask(b, 'wait', { timeoutMs: 3000 }, { ms: 6000 }).then((r) => { if (played.board === f) { played.settled = !!r?.settled; queueView(); } }, () => {});
+  lifting();
+}
+// ---------- the board you play moves up (PlayUpTryIt) ----------
+// Where Tweaks is at the bottom (tweaks.css), over the board that plays, the view moves up until the board is 12 px clear
+// of it, but never so far that the board's name goes under the row at the top. No more on a page where the person or an
+// agent has moved the view, until Tweaks is closed or opened.
+const moved = new Set(); // pages
+let liftedFor = null;
+let framed = false; // a picture shows another view for a moment (moves.js): no lift there
+const down = new Set(); // where the person holds a press: a board's window, or 'shell'. Nothing moves under their hand
+const held = () => [...down].some((w) => w === 'shell' || frames().some((f) => f.contentWindow === w)); // a frame may be gone
+let taking = 0; // pictures and films being taken: the place was read, so no lift starts or ends meanwhile
+/** fn takes a picture or a film: no agent moves the view, a glide is at its end, and the lift waits until fn is done. */
+const steady = (fn) => turns.still(async () => {
+  camera.land(); taking++;
+  try { return await fn(); } finally { taking--; lifting(); }
+});
+function lifting() {
+  if (!tweaks || framed || taking || held()) return;
+  const b = tool === 'none' && !full && !moved.has(page) && tweaks.isOpen() && innerWidth < 724 && boards.get(playTarget());
+  let y = 0;
+  if (b && b.page === page && b.lbl) {
+    const { s, ty } = camera.base(), top = ty + b.y * s; // from the camera: at a launch nothing is painted yet
+    const over = top + b.h * s + 12 - tweaks.panel.getBoundingClientRect().top;
+    const room = top - b.lbl.offsetHeight - 52 - (parseFloat(getComputedStyle(document.body).getPropertyValue('--top')) || 0);
+    y = Math.round(Math.max(0, Math.min(over, room)));
+  }
+  if (y) liftedFor = b.file;
+  if (!camera.lift(y, document.body.dataset.state === 'starting')) return;
+  boards.budget(keep); marks?.draw(); pills?.update(); queueView();
+}
+function press(who, kind) {
+  if (kind === 'press') { down.add(who); camera?.freeze(); }
+  else if (kind === 'release') { if (who) down.delete(who); else for (const w of down) if (w !== 'shell') down.delete(w); lifting(); }
+}
+/** The person or an agent changed the view of this page. */
+function viewMoved() {
+  if (tool !== 'none' || !tweaks?.wanted()) return;
+  camera.fold();
+  moved.add(page);
 }
 // After a hot swap or an agent's steps the element may have moved, gone, or be under the next screen (or out again).
 async function refreshOutline(b) {
@@ -226,7 +267,7 @@ function annotateDown(e) {
   return true;
 }
 // The person moves the view, or fits it, or goes to another page: what an agent does with it ends first.
-const mine = () => turns?.mine();
+const mine = () => { turns?.mine(); viewMoved(); };
 view.addEventListener('pointerdown', () => camera?.stop(), true); // an agent's has stopped by now (watchShell)
 view.addEventListener('pointerdown', (e) => {
   if (moreOpen) setMoreOpen(false);
@@ -382,7 +423,7 @@ function syncTweaks() {
   btn.querySelector('.tw-dot').hidden = !changed;
 }
 // At the bottom (tweaks.css) Tweaks and the open tray have the same place, so they take turns.
-const trayTurn = () => tweaks?.setAside(innerWidth < 724 && Boolean(capture?.trayOpen()));
+const trayTurn = () => { tweaks?.setAside(innerWidth < 724 && Boolean(capture?.trayOpen())); lifting(); }; // the tray moves the panel
 function setTool(t) {
   tool = t;
   document.body.classList.toggle('select', t === 'select');
@@ -446,6 +487,7 @@ addEventListener('blur', () => { if (moreOpen) setMoreOpen(false); });
 function modeSwitch() {
   const play = tool === 'none';
   boards?.setPlaying(play, play ? playTarget() : null);
+  if (!play) press(null, 'release'); // a board that stops never says that its press ended
   if (!play && $('tb-ctx').contains(document.activeElement)) view.focus({ preventScroll: true }); // the Tweaks button goes
   capture?.setPlaying(play); // folds the tray, so Tweaks can have its place
   tweaks?.setPlaying(play);
@@ -457,8 +499,8 @@ function playBoard(b, whole) {
   if (!sel.boards.has(b.file)) select({ board: b.file }); // the target (playTarget); a picked element in it stays
   setTool('none');
   if (!whole) return;
-  mine();
-  full = { b, cam: camera.get(), asked: viewMode !== 'full' };
+  turns?.mine(); // not viewMoved: the view comes back when full screen ends
+  full = { b, cam: camera.base(), asked: viewMode !== 'full' };
   document.body.classList.add('playfull');
   b.el.classList.add('solo');
   marks.draw();
@@ -485,6 +527,7 @@ function leaveFull() {
   hide(false);
   camera.hold(false);
   camera.set(cam);
+  lifting();
   if (asked && viewMode === 'full') post({ type: 'esc' });
 }
 // The pill's menu: right under the strip, keys (arrows, Enter, Esc or Tab give the focus back), closed by a click
@@ -573,14 +616,14 @@ addEventListener('keydown', (e) => {
 const steppedIn = watchPerson({
   playing: () => tool === 'none',
   stepIn: async () => { if (boards) await api.json('POST', '/__atelier/stepin', { canvas: canvas.id }); },
-  hand: (kind, frame) => { if (kind === 'press') turns.press(frame); else if (kind === 'release') turns.release(frame); else turns.used(); },
+  hand: (kind, frame) => { if (kind === 'press') turns.press(frame); else if (kind === 'release') turns.release(frame); else turns.used(); press(frame, kind); },
 });
-watchShell((kind) => turns?.shell(kind));
+watchShell((kind) => { turns?.shell(kind); press('shell', kind); });
 const pagePicker = createPagePicker({
   button: $('pages'),
   popover: $('pages-pop'),
   tooltips,
-  onSelect: (pid) => { mine(); showPage(pid); },
+  onSelect: (pid) => { turns?.mine(); showPage(pid); }, // another page is no move of this one
   onOpenChange: (on) => { if (on && moreOpen) setMoreOpen(false); },
 });
 function tabs() {
@@ -589,7 +632,7 @@ function tabs() {
 
 // ---------- pages ----------
 function showPage(pid, focus) {
-  if (page !== undefined) cams.set(page, camera.get());
+  if (page !== undefined) cams.set(page, camera.base());
   closeMenu(false);
   if (pid !== page) marks.clear();
   page = pid;
@@ -612,9 +655,10 @@ function showPage(pid, focus) {
 }
 // The New board pill: its boards, together; one alone is selected, so you see which one is new.
 function goTo(list, rect) {
-  mine();
+  turns?.mine();
   const here = list[0].page === page;
   if (!here) showPage(list[0].page);
+  viewMoved();
   camera.fit(rect, { ...ROOM, animate: here });
   select(list.length === 1 ? { board: list[0].file } : {});
 }
@@ -724,7 +768,7 @@ async function liveShot(ev) {
     let box = [0, 0, b.w, b.h];
     if (typeof id === 'string') { const r = await boards.ask(b, 'bbox', { id }, { pin: true, ms: 5000 }); if (!r) throw new Error('no rendered element with that id'); box = r.bbox; }
     else if (region) box = [region.x, region.y, region.w, region.h];
-    const scale = await turns.still(async () => {
+    const scale = await steady(async () => {
       const r = b.el.getBoundingClientRect(), s = r.width / b.w;
       // Whole pixels inside the board's edges: a half-covered edge pixel would blend in whatever is beside the board.
       const l = r.left + box[0] * s, t = r.top + box[1] * s, x = Math.ceil(l), y = Math.ceil(t);
@@ -757,12 +801,13 @@ async function liveView({ ref, fit, chrome, area }) {
   if (typeof ref !== 'string' || !/^[0-9a-f-]{36}$/.test(ref)) throw new Error('Bad shot ref');
   const shown = pills.pose();
   const take = async () => {
+    camera.land(); taking++;
     const hide = chrome === false ? hideChrome(true) : [];
     try {
       const W = innerWidth, H = innerHeight, k = Math.min(1, MAX_PX / (Math.max(W, H) * devicePixelRatio));
       await nativeShot(ref, { x: 0, y: 0, w: W, h: H }, Math.round(W * k));
       return { zoom: Math.round(camera.get().s * 1000) / 1000, page, runner: RUNNER };
-    } finally { for (const n of hide) n.style.visibility = ''; }
+    } finally { for (const n of hide) n.style.visibility = ''; taking--; lifting(); }
   };
   try { return await (fit || area ? turns.picture(area || boards.bounds(), take) : take()); } finally { shown(); }
 }
@@ -776,7 +821,7 @@ async function reloadCanvas() {
   boards.setBoards(summary.boards);
   const first = summary.pages?.[0]?.id ?? null;
   turns.settled((pid) => Boolean(summary.pages?.length) && !summary.pages.some((p) => p.id === pid)); // a page that is gone is no way back
-  if (summary.pages?.length && !summary.pages.some((p) => p.id === page)) { mine(); showPage(first); return pills.arrived(came); }
+  if (summary.pages?.length && !summary.pages.some((p) => p.id === page)) { turns?.mine(); showPage(first); return pills.arrived(came); }
   boards.showPage(page, summary.notes, first, pageTitle(page));
   tabs();
   if ([...sel.boards].some((f) => boards.get(f)?.page !== page)) select(); // removed or archived: no longer there to select
@@ -785,6 +830,7 @@ async function reloadCanvas() {
   boards.budget(keep);
   variants.reload(); // groups.json changes with canvas.json (ops.variant)
   pills.arrived(came);
+  lifting(); // the played board may have moved
   queueView();
 }
 
@@ -799,6 +845,7 @@ popstrip.querySelector('button').onclick = () => post({ type: 'dock' });
 document.body.prepend(popstrip);
 window.__atelierMode = (mode) => {
   document.body.classList.toggle('popped', mode === 'popped');
+  lifting(); // the row at the top is lower when popped out
   const was = viewMode;
   viewMode = mode;
   if (full && was === 'full' && mode !== 'full') setTool('select'); // herdr left its full screen (its own Esc): Play full screen ends
@@ -833,7 +880,7 @@ async function main() {
   camera = createCamera(view, layer, {
     onMove: () => { closeMenu(false); pills?.turn(); }, // the menu would stay where the Play button was
     onZoom: (s) => { $('zoom').textContent = `${Math.round(s * 100)}%`; boards.zoomed(s); marks?.draw(); },
-    onSettle: () => { boards.budget(keep); boards.wantThumbs(); tweaks?.retarget(); playCheck(); turns?.settled(); pills?.update(); queueView(); },
+    onSettle: () => { boards.budget(keep); boards.wantThumbs(); tweaks?.retarget(); playCheck(); lifting(); turns?.settled(); pills?.update(); queueView(); },
     onHand: mine,
   });
   boards = createBoards({
@@ -859,7 +906,9 @@ async function main() {
   const shown = () => page;
   turns = createMoves({
     clock, page: shown, showPage, selection, reselect, changed: () => pills?.update(),
-    camera: { ...camera, frame, width: () => camera.size().W, jump: camera.set, on: (rect, zoom) => () => camera.on(typeof rect === 'function' ? rect() : rect, { ...ROOM, zoom })(),
+    // get and set: a picture's round trip keeps the lift. jump and fly: an agent's move, or Back.
+    camera: { ...camera, get: camera.snapshot, set: (v) => { framed = false; camera.restore(v); lifting(); }, frame: (r) => { framed = true; frame(r); }, width: () => camera.size().W,
+      jump: (v) => { viewMoved(); camera.set(v); }, fly: (aim, how) => { viewMoved(); return camera.fly(aim, how); }, on: (rect, zoom) => () => camera.on(typeof rect === 'function' ? rect() : rect, { ...ROOM, zoom })(),
       whole: (zoom) => () => camera.on(boards.bounds(), { ...pageRoom(), zoom })() },
     playing: () => tool === 'none', whole: () => Boolean(full), alive: (w) => frames().some((f) => f.contentWindow === w),
     hand: () => (drag ? 'The person holds the canvas' : stroke.on ? 'The person is drawing' : comments.isOpen() ? 'The person has a comment box open' : halfTyped() ? 'The person has typed something that isn\'t saved yet' : null),
@@ -868,7 +917,7 @@ async function main() {
   marks.draw(); // a page that loads again has none: the mod hears it
   window.__atelierMarksClear = marks.clear; // the mod: the person's Clear marks, or by: agents that ended
   comments = createComments({ layer, canvas: canvas.id, boards, camera, page: shown,
-    focus: (file) => { const b = boards.get(file); if (b && b.page !== page) { mine(); showPage(b.page, file); } },
+    focus: (file) => { const b = boards.get(file); if (b && b.page !== page) { turns?.mine(); showPage(b.page, file); viewMoved(); } },
     onChange: (kind) => { if (kind === 'tool') setTool('comment'); else { badge(); pills?.update(); queueView(); } } });
   scope = createScope({ layer, canvas: canvas.id, boards, camera, page: shown, onChange: queueView,
     selection: () => (sel.el ? { kind: 'element', board: sel.el.board, id: sel.el.id, bbox: sel.el.bbox, label: sel.labels.get(sel.el.id) } : sel.boards.size ? { kind: 'board', board: [...sel.boards][0] } : null) });
@@ -882,8 +931,9 @@ async function main() {
     onClose: () => { if (activeDrawer === 'inspector') activeDrawer = layers?.isOpen() ? 'layers' : null; syncToolbar(); },
     onAddToChat: (c) => capture?.addElement(c.board, c.id, c.label || '', { direct: true }),
   });
-  tweaks = initTweaks({ api, boards, canvas: canvas.id, target: playTarget, onChange: () => { syncTweaks(); queueView(); },
-    onOpen: () => { if (innerWidth < 724) capture.foldTray(); }, onClose: () => $('tb-tweaks').focus({ preventScroll: true }) });
+  tweaks = initTweaks({ api, boards, canvas: canvas.id, target: playTarget, onChange: () => { syncTweaks(); lifting(); queueView(); },
+    onOpen: () => { moved.clear(); if (innerWidth < 724) capture.foldTray(); }, onClose: () => { moved.clear(); $('tb-tweaks').focus({ preventScroll: true }); } });
+  new ResizeObserver(lifting).observe(tweaks.panel); // its rows come after it opens
   variants = initVariants({
     layer, canvas: canvas.id, boardsUrl: canvas.boards, boards, page: shown,
     camera: { ...camera, fit: (...a) => { mine(); camera.fit(...a); } },
@@ -902,7 +952,7 @@ async function main() {
     },
     onPickChange: () => syncToolbar(),
     onTray: trayTurn,
-    pose: () => pills.pose(), still: (fn) => turns.still(fn),
+    pose: () => pills.pose(), still: steady,
   });
   pills = createPills({ view, boards, camera, page: shown, pageName: pageTitle, goTo,
     playing: () => (tool === 'none' && played.board && boards.get(played.board)) || null, whole: () => Boolean(full),
@@ -921,7 +971,7 @@ async function main() {
   comments.reload();
   if (boards.painted()) ready();
   setTimeout(ready, 4000); // never hide the canvas behind the spinner for long
-  addEventListener('resize', () => { trayTurn(); if (full) fitSolo(); else camera.resized(); turns.settled(); pills.update(); if (moreOpen) setMoreOpen(false); if (pagePicker.isOpen()) pagePicker.setOpen(false); boards.budget(keep); queueView(); });
+  addEventListener('resize', () => { trayTurn(); if (full) fitSolo(); else camera.resized(); turns.settled(); lifting(); pills.update(); if (moreOpen) setMoreOpen(false); if (pagePicker.isOpen()) pagePicker.setOpen(false); boards.budget(keep); queueView(); });
 }
 // The Comment tool's open count.
 function badge() {
