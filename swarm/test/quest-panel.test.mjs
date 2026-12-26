@@ -1017,6 +1017,8 @@ test("Enter in an empty message box sends nothing", async () => {
 test("the report's line says when work is not merged, a check failed or a step was stopped", async () => {
   const unmerged = await open(review({ members: { build: agent("builder", { landing: { ahead: 2, merged: false } }) } }), {});
   assert.match(lineOf(unmerged.render(cx)), /^Ready for your review Some work is not merged yet\. Complete quest$/);
+  const one = await open(review({ members: { build: agent("builder", { landing: { ahead: 0, merged: true } }), other: agent("builder", { landing: { ahead: 2, merged: false } }) } }), {});
+  assert.match(lineOf(one.render(cx)), /Some work is not merged yet\./, "one of two is enough");
   assert.match(lineOf((await open(review(), {})).render(cx)), /^Ready for your review To change something, write below\. Complete quest$/);
   const failed = await open(review({ members: { ...finished, check: agent("tester") }, planSteps: [{ id: 1, title: "The colours", workers: ["build", "check"] }],
     posts: [{ seq: 1, ts: 1, from: "build", to: ["coordinator"], kind: "done", text: "In." }, { seq: 2, ts: 2, from: "check", to: ["coordinator"], kind: "review", text: "NOT VERIFIED abc1234 step 1" }, { seq: 3, ts: 3, from: "coordinator", to: [], kind: "report", text: "# The report" }] }), {});
@@ -1039,6 +1041,11 @@ test("the bar speaks of a pause only when there is one", () => {
   const list = (hallView) => { const { selected } = waiting({ hallView }); return questSummary(selected, assignBays(selected).workers, ["t1"]).list; };
   assert.equal(list({ sideQuests: [] }).pause ?? null, null);
   assert.equal(list({ sideQuests: [], paused: { by: "you", finishing: [] } }).pause.action.kind, "resume");
+});
+
+test("a quest whose agents are all gone has no bar that says it is being built", () => {
+  const bar = (status) => { const { selected } = quest({ members: { a: agent("builder", { status }) }, planSteps: [{ id: 1, title: "One", workers: ["a"] }] }); return questSummary(selected, assignBays(selected).workers, ["t1"]).bar ?? false; };
+  assert.deepEqual([bar("working"), bar("killed")], [true, false]);
 });
 
 test("only the side quest that has to be checked again says so", async () => {
