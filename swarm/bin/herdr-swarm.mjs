@@ -1268,7 +1268,9 @@ export function createServer({
     const r = await exec(resolveHostBin(), ['inspect', '--chat', chatId, '--state-dir', chatStateDir(), '--timeout', '5'], { timeout: 10000, allowFail: true });
     const state = r.code === 0 ? parseJsonSafe(r.stdout)?.state : null;
     const model = state?.model?.id;
-    return { provider: state?.provider ?? null, effort: state?.thinking ?? null, model: typeof model === 'string' && model !== 'default' ? model : null };
+    // The host keeps the jobs that ended in the list while others run.
+    const jobs = (Array.isArray(state?.tasks) ? state.tasks : []).filter((x) => !['done', 'failed'].includes(x?.status)).map((x) => String(x?.label ?? '').replace(/\s+/g, ' ').trim().slice(0, 80) || 'a job without a name');
+    return { provider: state?.provider ?? null, effort: state?.thinking ?? null, model: typeof model === 'string' && model !== 'default' ? model : null, jobs };
   }
 
   /** Sets a chat's effort and reads it back. Throws when the chat does not take it. "none" sets nothing: then the model may not have any level. */
@@ -2195,9 +2197,9 @@ export function createServer({
         if (pause && sq.holdsWake(pause, agents, { to })) continue;
         const { terminal } = resolveRecordTerminal(id, membersData, to, terminals);
         const status = live[terminal]?.status;
-        // A switch goes first, but only while it can: the agent rests, no pause holds it, its model has quota, and its chat took it in time.
+        // A switch goes first, but only while it can: the agent rests, no pause holds it, its model has quota, no job of its own is waited for, and its chat took it in time.
         const first = switches.find((w) => w.name === to);
-        const can = () => !['working', 'starting'].includes(status) && !first.told && !(now() - first.tried > HOLD_MS) && !(pause && sq.pausedBy(pause, agents.find((a) => a.name === to)?.quest ?? null));
+        const can = () => !['working', 'starting'].includes(status) && !first.told && !first.job && !(now() - first.tried > HOLD_MS) && !(pause && sq.pausedBy(pause, agents.find((a) => a.name === to)?.quest ?? null));
         if (first && (claimHolds(first.claim) || can())) continue;
         if (!terminal || (terminals.length && (!isLiveTerm(live[terminal]) || status === 'blocked'))) continue;
         const there = chatIdentity({ terminal, live });
@@ -3988,7 +3990,7 @@ export function createServer({
       ...(saved.plan ? { plan: saved.plan } : {}),
       note: saved.names.length ? `Whoever starts for @${saved.line} from now on gets ${shown(saved.to)} too.` : `@${saved.line} is not at work now. It starts with ${shown(saved.to)}, and a second one too.`,
       switched: went.filter((w) => w.switched).map(({ switched }) => switched),
-      waits: saved.names.filter((n) => !told.has(n) && left.some((w) => w.name === n)).map((n) => ({ name: n, reason: 'it is saved, and it switches when its turn ends' })),
+      waits: saved.names.filter((n) => !told.has(n) && left.some((w) => w.name === n)).map((n) => ({ name: n, reason: left.find((w) => w.name === n).job ? 'a job it started still runs, and a switch to another maker would end it. It is saved, and it switches when the job has ended' : 'it is saved, and it switches when its turn ends' })),
       skipped: [...saved.finished, ...went.filter((w) => w.reason).map(({ name: n, reason }) => ({ name: n, reason }))],
     };
   }
@@ -4023,7 +4025,7 @@ export function createServer({
         const paused = sq.pausedBy(run.pause, agents.find((a) => a.name === w.name)?.quest ?? null);
         if (paused && !atOnce) return true;
         const { terminal } = resolveRecordTerminal(id, membersData, w.name, terminals);
-        if (!isLiveTerm(live[terminal]) || ['working', 'starting', 'blocked'].includes(live[terminal].status)) { delete w.askAt; return true; }
+        if (!isLiveTerm(live[terminal]) || ['working', 'starting', 'blocked'].includes(live[terminal].status)) { delete w.askAt; delete w.job; return true; }
         w.tried ??= now(); // from here on posts wait for it, and only for HOLD_MS
         if (w.askAt > now() && !atOnce) return true;
         const finished = finishedWhy(w.name, m, posts, lists, plan);
@@ -4064,7 +4066,7 @@ export function createServer({
         if (is.post === w.post && over()) s.waiting = s.waiting.filter((x) => x !== is);
         else {
           delete is.claim;
-          if (is.post === w.post) is.askAt = now() + ASK_AGAIN_MS;
+          if (is.post === w.post) Object.assign(is, { askAt: now() + ASK_AGAIN_MS, job: w.job, jobTold: w.jobTold });
         }
       });
     } catch {} // the quest was removed meanwhile
@@ -4072,10 +4074,12 @@ export function createServer({
 
   const tellNotSwitched = (id, { name, reason, w }) => appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: `@${name} was not switched to ${shown(w.to)}, which the person chose in #${w.post}: ${reason.replace(/\.$/, '')}. Whoever starts for @${w.line} from now on gets it.`, channel: 'system', kind: 'system' });
 
+  const jobText = (name, { to, post }, jobs) => `@${name} waits with the switch to ${shown(to)}, which the person chose in #${post}: a job it started still runs (${jobs.slice(0, 3).map((j) => `"${j}"`).join(', ')}${jobs.length > 3 ? ` and ${jobs.length - 3} more` : ''}), and a switch to another maker would end it. It is switched when the job has ended. To have it sooner, ask @${name} to stop the job.`;
+
   /** Whether the id a chat gives is the model that was asked for: "opus" is "claude-opus-5-6" there. null when one of them does not say. */
   const isModel = (asked, runs) => (!runs || asked === 'default' ? null : asked.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean).every((word) => runs.toLowerCase().split(/[^a-z0-9]+/).includes(word)));
 
-  /** One claimed switch: { name, switched } or { name, reason }, null when the chat turned out to be at work, so that it waits on. */
+  /** One claimed switch: { name, switched } or { name, reason }, null when the chat turned out to be at work, or a job it started still runs, so that it waits on. */
   async function carryOne(id, { w, m, terminal, paused, hc }) {
     const { name, to, post } = w;
     const refused = (reason) => {
@@ -4088,6 +4092,13 @@ export function createServer({
     // Asked of the chat and not read in the list: a process that died after its switch wrote nothing down.
     const [before, seen] = await Promise.all([runsNow(chatId), inspectWorker({ ...m, chatId }, hc)]);
     const same = (before.provider ?? m.provider) === to.provider;
+    // Another maker is another program, and what the old one started ends with it. One that said so and now gives no answer may still have it.
+    if (!same && (before.jobs.length || (!before.provider && now() - w.job < HOLD_MS))) {
+      if (!w.jobTold) appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: jobText(name, w, before.jobs), channel: 'system', kind: 'system' });
+      Object.assign(w, { jobTold: true, ...(before.jobs.length ? { job: now() } : {}) });
+      return null;
+    }
+    delete w.job;
     const itHas = (runs) => runs.provider === to.provider && (isModel(to.model, runs.model) ?? !same);
     // It goes on by itself only when it had stopped at its limit: one that rests has said what it had to say.
     const goesOn = !paused && ((itHas(before) ? null : w.goOn) ?? Boolean(seen?.rateLimit));
@@ -4228,7 +4239,7 @@ export function createServer({
         continue;
       }
       if (chosen && !quotaStop(plan)(chosen.to.provider, chosen.to.model)) {
-        skipped.push({ name: wName, reason: `the person chose ${shown(chosen.to)} for it in #${chosen.post}, and it gets that when its turn ends` });
+        skipped.push({ name: wName, reason: `the person chose ${shown(chosen.to)} for it in #${chosen.post}, and it gets that when ${chosen.job ? 'the job it started has ended' : 'its turn ends'}` });
         continue;
       }
       const prevProvider = m.provider;
@@ -6145,7 +6156,7 @@ export function createServer({
           testers: tests ? Object.keys(tests).filter((n) => tests[n].includes(s.id)) : inLane(s),
         })),
         lines: Object.fromEntries(Object.entries(agents).map(([n, { role, provider, model, effort, post, why, anyone }]) => [n, { role, provider, model, effort, by: !post ? 'plan' : anyone ? 'coordinator' : 'person', ...(post ? { post } : {}), ...(post && why ? { why } : {}) }])),
-        waiting: switchesOf(run).waiting.map(({ name, line, to, post, why, at, told }) => ({ name, line, to, post, ...(why ? { why } : {}), at, reason: told ? 'quota' : sq.pausedBy(run.pause) ? 'paused' : 'turn' })),
+        waiting: switchesOf(run).waiting.map(({ name, line, to, post, why, at, told, job }) => ({ name, line, to, post, ...(why ? { why } : {}), at, reason: told ? 'quota' : sq.pausedBy(run.pause) ? 'paused' : job ? 'job' : 'turn' })),
         designReady: designAsked(id, saved),
       };
     } catch (e) { return { error: e.message }; }

@@ -1190,3 +1190,108 @@ test('switch: the board says that somebody starts with the new line only when no
   await s.switch('build', 'claude', 'haiku', 'medium');
   assert.equal(s.posts().filter((p) => /starts with/.test(p.text)).length, 0);
 });
+
+// ---- A job the agent started: a switch to another maker would end it ----
+
+const JOB = { id: 'b1', label: 'the long\ntest run', kind: 'shell', status: 'running', startedAt: 1 };
+/** A quest whose stand-in chats also say which jobs run: s.jobs(name, [task]), and s.jobs(name, null) for a chat that does not answer. */
+async function working(plan, opts) {
+  const s = await quest(plan, opts);
+  const plain = s.hooks['host inspect'];
+  const of = {};
+  s.jobs = (name, tasks) => { of[s.members()[name].chatId] = tasks; };
+  s.hooks['host inspect'] = (args) => {
+    const tasks = of[args[args.indexOf('--chat') + 1]];
+    if (tasks === null) return { code: 1, stdout: '', stderr: 'timed out' };
+    const { state } = JSON.parse(plain(args).stdout);
+    return said({ state: { ...state, tasks: state.provider === 'claude' ? tasks ?? [] : [] } });
+  };
+  s.soon = () => updateRun(s.appHome, s.id, (r) => { for (const w of r.switches.waiting) delete w.askAt; }); // the time until it is asked again has passed
+  s.lines = () => s.posts().filter((p) => /a job it started still runs/.test(p.text));
+  await s.add('build');
+  return s;
+}
+
+test('job: one at rest whose own job still runs is not switched to another maker before the job has ended, however long that takes', async () => {
+  let at = Date.now();
+  const s = await working({}, { now: () => at });
+  s.jobs('build', [{ ...JOB, id: 'b0', status: 'done' }, JOB]);
+  const r = await s.switch('build', 'codex', 'default', 'default');
+  assert.deepEqual([r.switched, r.skipped, s.ops], [[], [], []]);
+  assert.match(r.waits[0].reason, /a job it started still runs/);
+  assert.equal((await planNow(s)).waiting[0].reason, 'job');
+  for (let i = 0; i < 4; i++) { at += 60 * 60_000; await s.tick(); }
+  assert.equal(s.ops.length, 0);
+  assert.equal(s.lines().length, 1, 'told once');
+  assert.match(s.lines()[0].text, new RegExp(`^@build [^\\n]*codex default default[^\\n]*#${r.person_post}[^\\n]*"the long test run"[^\\n]*$`));
+  s.jobs('build', [{ ...JOB, status: 'failed' }]);
+  at += 60_000;
+  await s.tick();
+  assert.equal(s.runs('build'), 'codex default default');
+  assert.equal(s.run().switches.waiting.length, 0);
+});
+
+test('job: one that was at work when the person chose waits for its job too, and that is told once, also when it works again in between', async () => {
+  const s = await working();
+  s.busy('build');
+  await s.switch('build', 'codex', 'default', 'default');
+  s.jobs('build', [JOB]);
+  assert.equal(s.lines().length, 0);
+  s.busy('build', false);
+  await s.tick();
+  assert.deepEqual([s.ops.length, s.lines().length, (await planNow(s)).waiting[0].reason], [0, 1, 'job']);
+  s.busy('build');
+  await s.tick();
+  assert.equal((await planNow(s)).waiting[0].reason, 'turn');
+  s.busy('build', false);
+  await s.make('t1').tick();
+  assert.deepEqual([s.ops.length, s.lines().length], [0, 1]);
+  s.jobs('build', []);
+  s.soon();
+  await s.tick();
+  assert.equal(s.runs('build'), 'codex default default');
+});
+
+test('job: within the same maker it is switched at once, as the job goes on', async () => {
+  const s = await working();
+  s.jobs('build', [JOB]);
+  const r = await s.switch('build', 'claude', 'sonnet', 'low');
+  assert.equal(r.switched.length, 1);
+  assert.equal(s.lines().length, 0);
+});
+
+test('job: posts to the agent are not held up by the wait', async () => {
+  const s = await working();
+  s.jobs('build', [JOB]);
+  await s.switch('build', 'codex', 'default', 'default');
+  await s.call('swarm_post', { from: 'coordinator', to: ['build'], text: 'look at this next' });
+  assert.match(s.sent('build'), /look at this next/);
+  assert.equal(s.ops.length, 0);
+});
+
+test('job: a chat that does not answer is switched as before, and one that just said that a job runs is asked again first', async () => {
+  let at = Date.now();
+  const s = await working({}, { now: () => at });
+  s.jobs('build', null);
+  const op = s.hooks['host op'];
+  s.hooks['host op'] = (args) => { s.jobs('build', []); return op(args); };
+  assert.equal((await s.switch('build', 'codex', 'default', 'default')).switched.length, 1);
+
+  const t = await working({}, { now: () => at });
+  t.jobs('build', [JOB]);
+  await t.switch('build', 'codex', 'default', 'default');
+  t.jobs('build', null);
+  at += 60_000;
+  await t.tick();
+  assert.equal(t.ops.length, 0, 'one look without an answer does not say that the job is over');
+  at += 3 * 60_000;
+  await t.tick();
+  assert.equal(t.ops.length, 1, 'a chat that hangs can still be switched');
+});
+
+test('job: the coordinator\'s own switch goes on as before', async () => {
+  const s = await working();
+  s.jobs('build', [JOB]);
+  const r = await s.call('swarm_switch', { name: 'build', provider: 'codex', reason: 'quota' });
+  assert.equal(r.switched.length, 1);
+});
