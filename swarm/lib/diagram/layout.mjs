@@ -91,6 +91,7 @@ export function layout(D, measure) {
     const ty = b.y + Math.round((b.h - b.rows.length * LINE) / 2) + 13;
     b.texts = b.rows.map((r, i) => ({ cls: r.cls, text: r.text, x: b.x + b.tx, y: ty + i * LINE }));
     b.nums = b.rows.flatMap((r, i) => (r.num === undefined ? [] : [{ text: r.num, x: b.x + 26, y: ty + i * LINE + 1 }]));
+    if (b.nums.length === 1) b.nums[0].y = b.y + Math.round(b.h / 2) + 6; // one number stands in the middle of its box
     const first = b.rows.findIndex((r) => r.cls !== 'name');
     b.logo = b.maker ? { maker: b.maker, x: b.x + b.w - 38, y: ty + first * LINE - 9 } : null;
     boxes.set(b.key, b);

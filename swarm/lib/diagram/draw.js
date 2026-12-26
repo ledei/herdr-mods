@@ -34,9 +34,8 @@ function about(node) {
     node.by === 'person' ? 'You asked for this.' : node.by !== 'coordinator' ? '' : node.post ? 'You asked for someone else, and the coordinator chose.' : 'The coordinator chose this.',
     node.why ? `Your reason: ${sentence(node.why)}` : '',
     node.by === 'plan' ? sentence(node.reason) : '',
-    node.steps.length ? `Builds ${some('step', node.steps)}.` : '',
     node.check.length ? `Checks ${some('step', node.check)}.` : '',
-    after.length ? `Starts after ${some('step', after)}.` : '',
+    after.length ? `Waits until ${some('step', after)} ${after.length === 1 ? 'is' : 'are'} done.` : '',
   ].filter(Boolean).join(' ');
 }
 
@@ -61,7 +60,7 @@ function build(host) {
   make(header, 'h1', { id: 'who-h1' }, 'Who does what in this quest');
   const models = make(header, 'p', { class: 'models' });
   for (const maker of Object.keys(MAKERS_SHOWN)) {
-    const n = D.nodes.filter((x) => x.kind === 'agent' && x.maker === maker).length;
+    const n = D.nodes.filter((x) => (x.kind === 'agent' || x.kind === 'coordinator') && x.maker === maker).length;
     if (!n) continue;
     const span = make(models, 'span');
     logoUse(make(span, 'svg', { width: 20, height: 20, 'aria-hidden': 'true' }), maker, { width: 20, height: 20 });
@@ -121,7 +120,9 @@ function build(host) {
 
   make(root, 'h2', {}, 'Why each one');
   const list = make(root, 'dl');
-  for (const b of made.boxes) {
+  // In the order one reads the picture: you, the hand-out, what is built, then who leads, reads, checks and looks.
+  const place = (node) => ['you', 'coordinator', 'build', 'lead', 'research', 'check', 'last', 'also', 'end'].indexOf(node.col ?? (node.kind === 'step' ? 'build' : node.kind));
+  for (const b of [...made.boxes].sort((a, c) => place(byKey.get(a.key)) - place(byKey.get(c.key)) || a.y - c.y)) {
     const row = make(list, 'div', { 'data-detail': b.key });
     make(row, 'dt', {}, b.label);
     make(row, 'dd', {}, about(byKey.get(b.key)));

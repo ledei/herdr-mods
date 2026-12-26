@@ -1,17 +1,22 @@
 // Step 12: the drawing of who does what. `diagram <id>` makes it in <quest folder>/drawing from the plan and the agents' state.
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
+import { once } from 'node:events';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { setup, running, standIns, planText, THREE_STEPS, TWO } from './fake/side-run.mjs';
 import * as decisions from '../lib/decisions.mjs';
+import { drawingOf, writeDrawing } from '../lib/diagram.mjs';
 import { swarmPaths } from '../lib/store.mjs';
 
 // ---- The data the board is drawn from ----
 
 /** The board's own data, as its script gets it. */
-export const dataIn = (html) => JSON.parse(/^ *const D = (.*);$/m.exec(html)[1]);
+const dataIn = (html) => JSON.parse(/^ *const D = (.*);$/m.exec(html)[1]);
 const boardOf = (canvas) => fs.readFileSync(path.join(canvas, 'Who.dc.html'), 'utf8');
 async function drawn(s) {
   const r = await s.srv.diagram(s.id);
@@ -184,4 +189,285 @@ test('diagram: the explore controller and its licence are copies, word for word'
   const sha = (f) => createHash('sha256').update(at(f)).digest('hex');
   assert.equal(sha('explore.js'), 'c14bb99983d8c74564c4102e371de555621d0475cd7d3843393a89e45a626757');
   assert.equal(sha('LICENSE'), 'bb7e12e91fecef43024111123ff784cec6c485585561d8b552557c0173b3ed29');
+});
+
+// ---- In a browser: the board in Atelier's own runtime, measured ----
+
+const CHROME = process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const RUNTIME = process.env.ATELIER_RUNTIME || path.join(os.homedir(), '.config/herdr-app/atelier/vendor/runtime/support.js');
+let shared = null; // one Chrome and one page for every test here
+after(async () => { await (await shared)?.close(); });
+
+/** A headless Chrome with one page, and a server of its own for the canvases: { open, ev, send, listeners, errors, close }. */
+async function browser() {
+  assert.ok(fs.existsSync(CHROME), `No Chrome at ${CHROME}, so nothing was measured. Set CHROME.`);
+  assert.ok(fs.existsSync(RUNTIME), `No Atelier runtime at ${RUNTIME}, so nothing was measured. Set ATELIER_RUNTIME.`);
+  const canvases = [];
+  const server = http.createServer((req, res) => {
+    const [, n, file] = /^\/(\d+)\/(Who\.dc\.html|support\.js)$/.exec(req.url) ?? [];
+    if (!file) return res.writeHead(404).end();
+    res.setHeader('content-type', file === 'support.js' ? 'text/javascript' : 'text/html; charset=utf-8');
+    res.end(fs.readFileSync(file === 'support.js' ? RUNTIME : path.join(canvases[n], file)));
+  });
+  await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'who-chrome-'));
+  const chrome = spawn(CHROME, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--use-mock-keychain', '--no-first-run', '--no-default-browser-check', 'about:blank'], { stdio: 'ignore' });
+  const close = async () => {
+    server.closeAllConnections();
+    server.close();
+    if (chrome.exitCode === null && chrome.signalCode === null) { chrome.kill(); await once(chrome, 'exit'); }
+    fs.rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  let port;
+  for (let i = 0; i < 400 && !port; i++) { await sleep(50); try { port = fs.readFileSync(path.join(profile, 'DevToolsActivePort'), 'utf8').split('\n')[0]; } catch {} }
+  if (!port) { await close(); assert.fail('Chrome did not start, so nothing was measured.'); }
+  const target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === 'page');
+  const ws = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((ok) => { ws.onopen = ok; });
+  let id = 0;
+  const waits = new Map(), errors = [];
+  ws.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.id) return waits.get(m.id)?.(m);
+    if (m.method === 'Runtime.exceptionThrown') errors.push(m.params.exceptionDetails.exception?.description ?? m.params.exceptionDetails.text);
+    if (m.method === 'Runtime.consoleAPICalled' && m.params.type === 'error') errors.push(m.params.args.map((a) => a.value ?? a.description).join(' '));
+  };
+  const send = (method, params = {}) => new Promise((ok, no) => { const n = ++id; waits.set(n, (m) => { waits.delete(n); if (m.error) no(new Error(m.error.message)); else ok(m.result); }); ws.send(JSON.stringify({ id: n, method, params })); });
+  const ev = async (expression) => {
+    const r = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
+    return r.result.value;
+  };
+  await send('Runtime.enable');
+  await send('Page.enable');
+  await send('Network.enable');
+
+  /** Opens the drawing of a canvas folder at the size canvas.json gives its board, with or without Google's fonts. */
+  async function open(dir, { fonts = true } = {}) {
+    const { w, h } = JSON.parse(fs.readFileSync(path.join(dir, 'canvas.json'), 'utf8')).boards['Who.dc.html'];
+    errors.length = 0;
+    await send('Network.setBlockedURLs', { urls: fonts ? [] : ['*fonts.googleapis.com*', '*fonts.gstatic.com*'] });
+    await send('Network.setCacheDisabled', { cacheDisabled: !fonts });
+    await send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile: false });
+    canvases.push(dir);
+    await send('Page.navigate', { url: `http://127.0.0.1:${server.address().port}/${canvases.length - 1}/Who.dc.html` });
+    const drawnNow = `location.pathname.startsWith('/${canvases.length - 1}/') && document.querySelector('[data-who]')?.whoRun >= 1 && !!document.querySelector('g[data-node]')`;
+    for (let i = 0; !(await ev(drawnNow).catch(() => false)); i++) {
+      assert.ok(i < 300, `The board did not draw. Its runtime loads React from the web. ${errors.join(' | ')}`);
+      await sleep(100);
+    }
+    await ev('document.fonts.ready.then(() => new Promise((r) => setTimeout(r, 250)))'); // and drawn again with its fonts
+    if (fonts) assert.ok(await ev(`[...document.fonts].some((f) => f.family.includes('Geist') && f.status === 'loaded')`), 'Geist did not load, so the measure with the web font did not happen');
+    else assert.ok(await ev(`![...document.fonts].some((f) => f.status === 'loaded')`), 'a web font loaded although it was blocked');
+    return { w, h };
+  }
+  const listeners = async (selector) => {
+    const { result } = await send('Runtime.evaluate', { expression: `document.querySelector(${JSON.stringify(selector)})` });
+    return (await send('DOMDebugger.getEventListeners', { objectId: result.objectId })).listeners.map((l) => l.type).sort().join(',');
+  };
+  return { open, ev, send, listeners, errors, close };
+}
+const chrome = () => (shared ??= browser());
+
+/** Runs in the page: everything that leaves its place. An empty list is a drawing that is all right. */
+function problems() {
+  const out = [];
+  const inside = (a, b, more = 0.5) => a.x >= b.x - more && a.y >= b.y - more && a.x + a.width <= b.x + b.width + more && a.y + a.height <= b.y + b.height + more;
+  const over = (a, b) => a.x < b.x + b.width - 0.5 && b.x < a.x + a.width - 0.5 && a.y < b.y + b.height - 0.5 && b.y < a.y + a.height - 0.5;
+  // A picture is cut to its own square, whatever its drawing reaches: that square is what is seen.
+  const seen = (el) => (el.tagName === 'use' ? Object.fromEntries(['x', 'y', 'width', 'height'].map((k) => [k, Number(el.getAttribute(k))])) : el.getBBox());
+  const svg = document.querySelector('svg.graph');
+  const boxes = [...svg.querySelectorAll('g[data-node]')].map((g) => ({ g, key: g.dataset.node, r: g.querySelector('.node-box').getBBox() }));
+  for (const { g, key, r } of boxes) {
+    for (const el of g.querySelectorAll('text, use')) if (!inside(seen(el), r)) out.push(`text leaves box ${key}: ${el.textContent || el.getAttribute('href')}`);
+    const texts = [...g.querySelectorAll('text, use')];
+    for (const [i, a] of texts.entries()) for (const b of texts.slice(i + 1)) if (over(seen(a), seen(b)) && (a.tagName === 'use' || b.tagName === 'use')) out.push(`the picture lies on words in ${key}: ${a.textContent}${b.textContent}`);
+  }
+  for (const [i, a] of boxes.entries()) for (const b of boxes.slice(i + 1)) if (over(a.r, b.r)) out.push(`boxes overlap: ${a.key} and ${b.key}`);
+  for (const path of svg.querySelectorAll('g[data-from] path:not(.under)')) {
+    const length = path.getTotalLength(), { from, to } = path.parentNode.dataset;
+    for (let at = 0; at <= length; at += 3) {
+      const { x, y } = path.getPointAtLength(at);
+      const hit = boxes.find(({ r }) => x > r.x + 1 && x < r.x + r.width - 1 && y > r.y + 1 && y < r.y + r.height - 1);
+      if (hit) { out.push(`line ${from} > ${to} runs behind ${hit.key}`); break; }
+    }
+  }
+  const whole = { x: 0, y: 0, width: svg.viewBox.baseVal.width, height: svg.viewBox.baseVal.height };
+  const zones = [...svg.querySelectorAll('rect.zone')].map((z) => z.getBBox());
+  for (const t of svg.querySelectorAll('text')) if (!inside(t.getBBox(), whole)) out.push(`text leaves the picture: ${t.textContent}`);
+  for (const t of svg.querySelectorAll('text.zt')) if (!zones.some((z) => inside(t.getBBox(), z))) out.push(`text leaves its zone: ${t.textContent}`);
+  for (const t of svg.querySelectorAll('text.edge-label, text.eye, text.zt')) {
+    if (t.matches('.edge-label') && !inside(t.getBBox(), t.previousElementSibling.getBBox(), 1)) out.push(`text leaves its label: ${t.textContent}`);
+    const hit = boxes.find((b) => over(t.getBBox(), b.r));
+    if (hit) out.push(`words "${t.textContent}" lie on ${hit.key}`);
+  }
+  // The page's own words: each line of text inside the element that holds it, and inside the page.
+  const walk = document.createTreeWalker(document.querySelector('main'), NodeFilter.SHOW_TEXT);
+  for (let text = walk.nextNode(); text; text = walk.nextNode()) {
+    const holder = text.parentElement;
+    if (holder.closest('svg') || !text.textContent.trim()) continue;
+    const range = document.createRange();
+    range.selectNodeContents(text);
+    const box = holder.getBoundingClientRect();
+    for (const line of range.getClientRects()) if (line.left < box.left - 1 || line.right > box.right + 1 || line.right > innerWidth) out.push(`text leaves ${holder.tagName}: ${text.textContent.slice(0, 60)}`);
+  }
+  // Nothing to scroll: the whole page is inside the board, and no part of it scrolls or cuts.
+  const bottom = Math.max(document.querySelector('main').getBoundingClientRect().bottom, document.documentElement.scrollHeight);
+  if (bottom > innerHeight) out.push(`does not fit: ${Math.ceil(bottom)} in ${innerHeight}`);
+  if (document.documentElement.scrollWidth > innerWidth) out.push(`does not fit across: ${document.documentElement.scrollWidth} in ${innerWidth}`);
+  for (const el of document.querySelectorAll('main, main *')) {
+    if (el.closest('svg') || !el.clientWidth) continue;
+    const { overflowX, overflowY } = getComputedStyle(el);
+    if ((overflowX !== 'visible' && el.scrollWidth > el.clientWidth) || (overflowY !== 'visible' && el.scrollHeight > el.clientHeight)) out.push(`scrolls or cuts: ${el.tagName}.${el.className}`);
+  }
+  return [...new Set(out)];
+}
+const measure = (page) => page.ev(`(${problems})()`);
+
+/** A made-up quest, as drawingOf() gets it. Nothing here is from a real one. */
+function facts({ steps = 1, quests = 0, leads = true, makers = 1, long = false, testers = true, also = 1, code = '' }) {
+  const stretch = (text) => (long ? `${text}-${'w'.repeat(24)}`.slice(0, 24) : text);
+  const models = [['claude', 'opus', 'high'], ['codex', long ? 'a-model-with-a-very-long-name-of-its-own-and-no-space-at-all' : 'default', 'default'], ['agy', 'gemini-pro-orchestrator-high', 'high']];
+  const lines = {}, members = [], waiting = [];
+  let n = 0;
+  const add = (name, role, more = {}) => {
+    const key = stretch(name), [provider, model, effort] = models[n++ % makers];
+    lines[key] = { role, provider, model, effort, by: 'plan', ...more };
+    return key;
+  };
+  const ids = Array.from({ length: steps }, (_, i) => String(i + 1));
+  const testerNames = testers ? [add('test-a', 'tester'), add('test-b', 'tester')] : [];
+  const planned = ids.map((id, i) => ({ id, after: i % 4 === 3 ? [String(i - 2), String(i - 1), String(i)] : i % 3 === 1 ? [String(i)] : [], builders: [add(`build-${id}`, 'builder')], testers: testers ? [testerNames[i % 2]] : [] }));
+  const titles = ids.map((id) => ({ id, owner: '', title: long ? `${code} Step ${id}: everything a person could want from this part, and ${'unbrokenword'.repeat(6)}` : `Part ${id} of the thing ${code}` }));
+  const zones = Array.from({ length: quests }, (_, q) => ({ id: `q${q + 1}`, name: `${code} ${long ? `A side quest with a very long name ${'N'.repeat(60)}` : `Side quest ${q + 1}`}`, coordinator: leads ? (q === 2 ? stretch('lead-1') : add(`lead-${q + 1}`, 'coordinator')) : null }));
+  for (const name of ['prover', 'reviewer', 'challenger-a', 'challenger-b', 'judge']) add(name, name.replace(/-.$/, ''));
+  if (!testers) add('reviewer-2', 'reviewer');
+  add('read', 'researcher');
+  for (let i = 0; i < also; i++) add(`designer-${i + 1}`, 'designer');
+  const first = stretch('build-1');
+  lines[first] = { ...lines[first], by: 'person', post: 12, why: `${code} ${'It is faster and it has done well before. '.repeat(5)}`.slice(0, 200) };
+  waiting.push({ line: first, to: { provider: 'codex', model: 'default', effort: 'default' }, reason: 'turn' });
+  members.push({ name: first, role: 'builder', state: 'working' }, { name: stretch('prover'), role: 'prover', state: 'blocked' });
+  return {
+    planNow: { steps: planned, lines, waiting },
+    reasons: Object.fromEntries(Object.keys(lines).map((k) => [k, `because ${long ? 'it has to be read with care, since many things can happen at once. '.repeat(3) : 'it fits the work'}`])),
+    steps: titles,
+    members,
+    lists: quests ? { quests: zones, tasks: ids.slice(0, steps > 3 ? steps - 2 : steps).map((id, i) => ({ id, quest: `q${(i % quests) + 1}` })) } : null,
+    coordinator: { provider: 'claude' },
+  };
+}
+function canvasOf(what) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'who-canvas-'));
+  process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
+  return writeDrawing(dir, drawingOf(facts(what)));
+}
+
+const SHAPES = {
+  'one step, one maker, no side quest': { steps: 1 },
+  'ten steps, two side quests, two makers': { steps: 10, quests: 2, makers: 2 },
+  'fifteen steps, longest names, no side quest, one maker': { steps: 15, long: true },
+  'fifteen steps, longest names, three side quests with one lead twice, three makers, nine others': { steps: 15, quests: 3, makers: 3, long: true, also: 9 },
+  'ten steps with no testers, two reviewers, side quests without a lead': { steps: 10, quests: 2, leads: false, testers: false, makers: 3 },
+};
+
+test('diagram in Chrome: each measure can fail', { timeout: 180_000 }, async () => {
+  const page = await chrome();
+  const dir = canvasOf({ steps: 4, quests: 1 });
+  const plants = {
+    'text leaves box': `document.querySelector('g[data-node] text.who').textContent = 'W'.repeat(80)`,
+    'the picture lies on words': `document.querySelector('g[data-node] use').setAttribute('x', document.querySelector('g[data-node] use').closest('g').querySelector('text').getAttribute('x'))`,
+    'boxes overlap': `{ const [a, b] = document.querySelectorAll('g[data-node] .node-box'); for (const k of ['x', 'y', 'width', 'height']) b.setAttribute(k, a.getAttribute(k)); }`,
+    'runs behind': `{ const p = document.querySelector('g[data-from] path:not(.under)'), at = p.getPointAtLength(p.getTotalLength() / 2); const r = [...document.querySelectorAll('g[data-node] .node-box')].at(-1); r.setAttribute('x', at.x - 20); r.setAttribute('y', at.y - 20); r.setAttribute('width', 40); r.setAttribute('height', 40); }`,
+    'text leaves its label': `document.querySelector('text.edge-label').textContent += ' AND MUCH MORE THAN ITS LABEL HOLDS'`,
+    'text leaves its zone': `document.querySelector('text.zt').textContent = 'Z'.repeat(90)`,
+    'text leaves DT': `{ const dt = document.querySelector('dt'); dt.style.whiteSpace = 'nowrap'; dt.textContent = 'W'.repeat(200); }`,
+    'does not fit': `document.querySelector('main').append(Object.assign(document.createElement('div'), { style: 'height: 6000px' }))`,
+    'scrolls or cuts': `document.querySelector('.map').append(Object.assign(document.createElement('div'), { style: 'width: 4000px; height: 1px' }))`,
+  };
+  for (const [said, plant] of Object.entries(plants)) {
+    await page.open(dir);
+    assert.deepEqual(await measure(page), [], `before: ${said}`);
+    await page.ev(plant);
+    const found = await measure(page);
+    assert.ok(found.some((p) => p.includes(said)), `${said}: ${JSON.stringify(found)}`);
+  }
+});
+
+for (const [shape, what] of Object.entries(SHAPES)) {
+  for (const fonts of [true, false]) {
+    test(`diagram in Chrome, ${fonts ? 'with' : 'without'} the web font: nothing leaves its place: ${shape}`, { timeout: 180_000 }, async () => {
+      const page = await chrome();
+      const { h } = await page.open(canvasOf(what), { fonts });
+      assert.deepEqual(await measure(page), []);
+      // The longest "why" pressed: the line under the arrows grows, and the page still fits.
+      await page.ev(`{ const longest = [...document.querySelectorAll('[data-detail]')].sort((a, b) => b.textContent.length - a.textContent.length)[0].dataset.detail; [...document.querySelectorAll('g[data-node]')].find((g) => g.dataset.node === longest).dispatchEvent(new MouseEvent('click', { bubbles: true })); }`);
+      assert.deepEqual(await measure(page), [], 'with a box pressed');
+      const used = await page.ev(`document.querySelector('main').getBoundingClientRect().bottom`);
+      console.log(`height ${shape}: board ${h}, page ${Math.round(used)}`);
+      assert.ok(used > h * 0.6, `the board is ${h} high and only ${Math.round(used)} of it is used`);
+      assert.deepEqual(page.errors, []);
+    });
+  }
+}
+
+test('diagram in Chrome: a name that looks like code is text on the screen, and nothing of it runs', { timeout: 180_000 }, async () => {
+  const s = setup();
+  s.write(planWith(TEAM.map((a) => a.replace('because it builds', `because ${CODE}`))).replace('### Step 1: part-1', `### Step 1: ${CODE}`));
+  await s.approve({ title: CODE });
+  const { canvas } = await s.srv.diagram(s.id);
+  const page = await chrome();
+  await page.open(canvas);
+  const seen = await page.ev(`({ words: document.querySelector('main').textContent, detail: document.querySelector('[data-detail="build"] dd').textContent, imgs: document.querySelectorAll('img').length, hit: window.__hit ?? null, hosts: document.querySelectorAll('[data-who]').length })`);
+  assert.ok(seen.words.includes(CODE), seen.words.slice(0, 400));
+  assert.ok(seen.detail.includes(CODE.replace(/[`*@]/g, '')), seen.detail); // the plan's lines lose stars, back-ticks and @
+  assert.deepEqual([seen.imgs, seen.hit, seen.hosts, page.errors], [0, null, 1, []]);
+});
+
+test('diagram in Chrome: there is nothing to choose or send, and all that can be pressed does something', { timeout: 180_000 }, async () => {
+  for (const file of ['draw.js', 'layout.mjs']) assert.doesNotMatch(fs.readFileSync(path.join(import.meta.dirname, '..', 'lib', 'diagram', file), 'utf8'), /postMessage|localStorage|sessionStorage|fetch\(|textarea/i, file);
+  const page = await chrome();
+  await page.open(canvasOf({ steps: 4, quests: 1 }));
+  const can = await page.ev(`[...document.querySelectorAll('button, input, select, textarea, a, form, summary, [contenteditable], [tabindex], [role="button"]')].map((e) => e.matches('g[data-node]') ? 'box' : e.matches('input') ? e.type : e.tagName.toLowerCase())`);
+  assert.deepEqual([...new Set(can)].sort(), ['box', 'button', 'checkbox']);
+  assert.equal(can.filter((c) => c !== 'box').length, 5, 'four arrows to show or hide, and Show everything');
+  const silent = await page.ev(`[...document.querySelectorAll('g[data-node]')].filter((g) => {
+    g.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    const row = document.querySelector('[data-detail].is-selected');
+    return row?.dataset.detail !== g.dataset.node || !document.querySelector('[data-status]').textContent.includes(row.querySelector('dd').textContent);
+  }).map((g) => g.dataset.node)`);
+  assert.deepEqual(silent, []);
+  for (const kind of ['work', 'check', 'wait', 'last']) {
+    const hidden = await page.ev(`{ const i = document.querySelector('input[data-filter="${kind}"]'); i.click(); }; document.querySelectorAll('g[data-from].is-filtered').length`);
+    assert.ok(hidden > 0, `hiding ${kind} hid no arrow`);
+    await page.ev(`document.querySelector('[data-reset]').click()`);
+    assert.equal(await page.ev(`document.querySelectorAll('.is-filtered, .is-dimmed, .is-selected').length`), 0, 'Show everything');
+  }
+});
+
+test('diagram in Chrome: a newer drawing swapped in keeps what was open, and stacks nothing', { timeout: 180_000 }, async () => {
+  const s = await quest();
+  await s.add('build', { step: '1' });
+  s.status('build', 'working');
+  const { canvas } = await s.srv.diagram(s.id);
+  const page = await chrome();
+  await page.open(canvas);
+  await page.ev(`document.querySelector('g[data-node="build"]').dispatchEvent(new MouseEvent('click', { bubbles: true })); document.querySelector('input[data-filter="check"]').click(); document.querySelector('g[data-node="build"]').focus()`);
+  const before = await page.listeners('g[data-node="build"]');
+  s.status('build', 'idle');
+  await s.srv.diagram(s.id);
+  const script = /<script type="text\/x-dc" data-dc-script data-props='\{\}'>\n([\s\S]*)<\/script>/.exec(boardOf(canvas))[1];
+  await page.ev(`window.__dcUpdate(window.__dcRootName(), 'js', ${JSON.stringify(script)}, false)`);
+  for (let i = 0; !(await page.ev(`document.querySelector('[data-detail="build"] dd').textContent.startsWith('Resting.')`)); i++) {
+    assert.ok(i < 100, `the newer drawing did not come: ${page.errors.join(' | ')}`);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  await new Promise((r) => setTimeout(r, 300));
+  assert.deepEqual(await page.ev(`({ pressed: document.querySelector('g[aria-pressed="true"]')?.dataset.node, checking: document.querySelector('input[data-filter="check"]').checked, hidden: document.querySelectorAll('g[data-kind="check"]:not(.is-filtered)').length, focus: document.activeElement.dataset.node, drawings: document.querySelectorAll('svg.graph').length })`),
+    { pressed: 'build', checking: false, hidden: 0, focus: 'build', drawings: 1 });
+  assert.equal(await page.listeners('g[data-node="build"]'), before);
+  await page.ev(`document.querySelector('[data-reset]').click()`);
+  assert.equal(await page.ev(`document.querySelectorAll('g[aria-pressed="true"]').length`), 0);
+  assert.deepEqual(page.errors, []);
 });

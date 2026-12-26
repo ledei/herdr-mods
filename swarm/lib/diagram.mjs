@@ -125,11 +125,15 @@ ${script}</script>
 `;
 }
 
-/** At least as high as the board draws itself: every letter is counted as wide as the widest. A board too low would cut. */
+/**
+ * At least as high as the board draws itself, without a browser: a letter counts as two thirds of its size, wider than
+ * the font's own average, and each row of "Why each one" counts its lines. A board too low would cut the page.
+ */
 export function heightOf(data) {
-  const { height } = layout(data, (text, size) => [...text].length * size);
-  const rows = data.nodes.reduce((sum, n) => sum + 3 + Math.ceil((String(n.reason ?? '').length + String(n.why ?? '').length) / 60), 0);
-  return Math.ceil(height + 320 + rows * 24);
+  const { height } = layout(data, (text, size) => [...text].length * size * 0.66);
+  // The list stands in two columns of about 85 letters a line; around the two are header, controls and the line under them.
+  const rows = data.nodes.reduce((sum, n) => sum + 20 + 21 * (3 + Math.ceil((String(n.reason ?? '').length + String(n.why ?? '').length) / 70)), 0);
+  return Math.ceil(height + rows / 2 + 500);
 }
 
 function atomic(file, text) {
