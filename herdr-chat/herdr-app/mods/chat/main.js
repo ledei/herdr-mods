@@ -2264,6 +2264,11 @@ export default class HerdrChat extends View {
     const pk = this.picker;
     const m = this.composer.menu?.items?.length ? this.composer.menu : null;
     const dlg = this.store.state.dialog;
+    // A key that answers counts only for the dialog on the screen: since the last draw another one can have taken
+    // its place, or it can have gone. The key then does nothing at all: it sends no message and stops no agent.
+    // Esc answers with words in the composer too; an open pin takes it first, and closes.
+    const answers = this.composer.value.trim() ? a === "herdrchat_escape" : /^herdrchat_(enter|escape|space|up|down|digit_[1-9])$/.test(a);
+    if (answers && !pk && !m && !(a === "herdrchat_escape" && this.pinCard.open) && (dlg?.id ?? null) !== (this.drawnDialog ?? null)) return;
     // A permission or questions card, the composer empty: 1–9, ↑↓, Space, Enter, Esc answer it.
     if (!pk && !m && dlg && this.composer.askCard && !this.composer.value.trim() && this.askAction(a, dlg, cx)) {
       this.debug.mark();
@@ -4141,6 +4146,7 @@ export default class HerdrChat extends View {
     this.consumeStageGuarded(cx);
     const t = theme();
     const s = this.store.state;
+    this.drawnDialog = s.dialog?.id ?? null; // here, not in the card's row: scrolled out of view, it still takes keys
     const allItems = this.localBtwCards?.length ? [...this.store.items, ...this.localBtwCards] : this.store.items;
     const rows = (this.rows = space(buildRows(allItems, s)));
     this.children = rows.children;

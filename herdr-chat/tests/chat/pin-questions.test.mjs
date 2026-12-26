@@ -614,7 +614,17 @@ const dlg = (rec) => ({ id: rec.id, method: rec.kind, title: rec.title, ...(rec.
 const inChat = (v) => v.dialogView(T, { expanded: new Set(), openLink() {} }).__node;
 const chatField = (v, k = "q0") => (k === "v" ? all(inChat(v)).find((n) => n.state)?.state : all(byId(inChat(v), `dlg-other-${k}`)).find((n) => n.state)?.state);
 const hit = async (v, id) => { const n = byId(inChat(v), id); assert.ok(n, `${id} is on the card`); n.on.on_click({}, mkcx()); await settle(); };
-const act = async (v, name) => { v.action(name, mkcx()); await settle(); };
+// The chat drawn on the screen. The timeline's rows are not: a card scrolled out of view is such a row.
+const redraw = (v) => {
+  v.updater ??= { bar: () => null, dump: () => ({}), cfg: {} };
+  v.prefs ??= { hiddenStatuses: [], widgetsOpen: {} };
+  for (const k of ["groups", "groupAnims", "groupH", "codeViews", "outputViews", "codeSel", "copiedAt", "svgSizes", "queueCollapsed"]) v[k] ??= new Map();
+  v.localBtwCards ??= [];
+  Object.assign(v.timeline, { view: () => el(), rowsAt: () => 0, top: 0, viewH: 400, shown: 0 });
+  v.renderChat(mkcx());
+};
+// The person presses a key after seeing the screen.
+const act = async (v, name) => { redraw(v); v.action(name, mkcx()); await settle(); };
 const asked = (rec, o = {}) => { const v = chat([rec], { dialog: dlg(rec), ...o }); v.composer.askCard = rec.kind === "questions" ? "questions" : null; return v; };
 
 
@@ -1134,6 +1144,91 @@ test("pin questions: a press on Allow of a permission that has gone allows nothi
   await hit(v, "dlg-choice-allow"); // the card that is drawn now answers
   assert.deepEqual(ops(v, "dialog_answer"), [{ dialog: "p2", choice: "allow" }]);
 });
+
+// ---------------------------------------------------------------- a key counts for the dialog on the screen
+
+const gate = (id) => ({ id, method: "permission", title: `Run ${id}?`, choices: [{ id: "allow", label: "Allow once", kind: "allow" }, { id: "deny", label: "Deny", kind: "deny" }] });
+const answered = (v) => ops(v, "dialog_answer");
+// Keys pressed with no new draw.
+const blind = async (v, ...keys) => { for (const k of keys) { v.action(`herdrchat_${k}`, mkcx()); await settle(); } };
+
+test("pin questions: permission B in place of A before the redraw gets no Enter, 1 or Esc; drawn, it does", async () => {
+  const v = chat([], { dialog: gate("A") });
+  v.composer.askCard = "permission"; // as afterState sets it from the state
+  redraw(v);
+  v.set([], { dialog: gate("B"), phase: "working" });
+  await blind(v, "enter", "digit_1", "escape");
+  assert.deepEqual(v.reqs, []);
+  redraw(v);
+  await blind(v, "enter");
+  assert.deepEqual(answered(v), [{ dialog: "B", choice: "allow" }]);
+});
+
+test("pin questions: a card that came, or went, since the draw: Esc neither denies nor stops the agent", async () => {
+  const v = chat([], { pins: {} });
+  v.store.state.phase = "working";
+  redraw(v);
+  v.set([], { dialog: gate("B") });
+  await blind(v, "escape");
+  assert.deepEqual(v.reqs, [], "B, not on the screen yet");
+  redraw(v);
+  v.set([], { dialog: null }); // answered somewhere else
+  await blind(v, "escape");
+  assert.deepEqual(v.reqs, [], "B, still on the screen");
+  redraw(v);
+  await blind(v, "escape");
+  assert.deepEqual(v.reqs.map(([op]) => op), ["abort"]);
+});
+
+test("pin questions: Esc with words in the box denies no card that is not drawn, and still closes an open pin", async () => {
+  const v = chat([left("b")], { dialog: gate("A") });
+  redraw(v);
+  v.set([left("b")], { dialog: gate("B") });
+  v.composer.set("wait");
+  await blind(v, "escape");
+  assert.deepEqual(answered(v), []);
+  open(v);
+  await blind(v, "escape");
+  assert.equal(v.pinCard.open, false);
+  redraw(v);
+  await blind(v, "escape");
+  assert.deepEqual(answered(v), [{ dialog: "B", cancelled: true }]);
+});
+
+test("pin questions: a questions card in place of another takes no digit, Space, arrow or Enter before it is drawn", async () => {
+  const many = (id) => q(id, { questions: [part("q0", `${id}?`, ["Blue", "Green"], { multiSelect: true })] });
+  const a = many("a"), b = many("b");
+  const v = asked(a);
+  v.store.items.push({ id: "u1", kind: "user", text: "ask" }); // the card is a row of the timeline, scrolled away
+  redraw(v);
+  v.set([b, a], { dialog: dlg(b) });
+  const picks = () => JSON.stringify([v.dialog.form.debugState(), v.dialog.form.cur]);
+  const before = picks();
+  for (const key of ["down", "space", "digit_2", "up", "enter"]) {
+    await blind(v, key);
+    assert.equal(picks(), before, `${key} moved or picked`);
+  }
+  assert.deepEqual(sent(v), []);
+  redraw(v);
+  await blind(v, "digit_2", "enter");
+  assert.deepEqual(sent(v), [{ question: "b", answers: { q0: ["Green"] } }]);
+});
+
+for (const [method, o, expect] of [["select", { options: ["Blue", "Green"] }, { value: "Green" }], ["confirm", {}, { confirmed: false }]]) {
+  test(`pin questions: ${method} in place of another card takes no arrow or Enter before it is drawn`, async () => {
+    const card = (id) => ({ id, method, title: `${id}?`, ...o });
+    const v = chat([], { dialog: card("A") });
+    v.composer.dialogKeys = true; // as afterState sets it from the state
+    redraw(v);
+    v.set([], { dialog: card("B") });
+    await blind(v, "down", "enter");
+    assert.equal(v.dialog.sel, 0, "nothing moved");
+    assert.deepEqual(answered(v), []);
+    redraw(v);
+    await blind(v, "down", "enter");
+    assert.deepEqual(answered(v), [{ dialog: "B", ...expect }]);
+  });
+}
 
 // ---------------------------------------------------------------- what planted faults showed no test looked at
 
