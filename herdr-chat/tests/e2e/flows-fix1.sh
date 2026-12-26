@@ -35,10 +35,10 @@ for s in doc["spaces"]:
 print(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "doc.set", "params": {"name": "herdr-app", "version": res["version"], "value": doc}}))' "$1" "$2" >"$BASE/doc-set.json"
   { echo '{"jsonrpc":"2.0","id":1,"method":"hello","params":{"generation":1}}'; cat "$BASE/doc-set.json"; } | hc connect | tail -1
 }
-# Cancel the dialogs scenario's three questions from the chat, until the agent is idle.
+# Close the dialogs scenario's three questions from the chat and stop, until the agent is idle.
 cancel_dialogs() {
-  for _ in 1 2 3 4 5; do [ "$(d 'd["dialog"]')" = null ] && [ "$(phase)" = idle ] && break; [ "$(d 'd["dialog"]')" = null ] || cmd click:dialog:cancel; sleep 0.8; done
-  expect '[ "$(d "d[\"dialog\"]")" = null ] && [ "$(phase)" = idle ]' "answered from the chat" 15
+  for _ in 1 2 3 4 5; do [ "$(d 'd["dialog"]')" = null ] && [ "$(phase)" = idle ] && break; if [ "$(d 'd["dialog"]')" = null ]; then cmd focus; cmd key:escape; else cmd click:dialog:cancel; fi; sleep 0.8; done # the cross closes it here only: Esc then stops
+  expect '[ "$(d "d[\"dialog\"]")" = null ] && [ "$(phase)" = idle ]' "closed in the chat and stopped" 15
 }
 # The probe layout: the private home's main layout with its pane header replaced by
 # tests/e2e/probe (one copy per drawn pane, each counting its renders in <home>/probe/).
