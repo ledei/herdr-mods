@@ -283,7 +283,7 @@ test('a side quest that stops again is reported with its last reason', async () 
   await report();
   assert.equal(stops().length, 1, 'the same stop is told once');
   const { question } = await s.side('reopen', { why: 'there is a key' }, 'trustc');
-  const { seq } = await s.srv.personPost(s.id, `#${question} yes, here is the key`, { terminal: 't77' });
+  const { seq } = await s.srv.personPost(s.id, `#${question} yes.\nhere is the key`, { terminal: 't77' });
   await s.side('reopen', { person_post: seq }, 'trustc');
   await s.side('stop', { why: 'the key is wrong' }, 'trustc');
   const said = await report();

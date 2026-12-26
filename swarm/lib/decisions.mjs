@@ -26,6 +26,7 @@ export function readDecision(args) {
   return { kind: args.kind, ...extra, ...Object.fromEntries(Object.keys(needs).map((k) => [k, typeof args[k] === 'number' ? args[k] : String(args[k]).trim()])) };
 }
 
+const ownLine = (n) => `"#${n} yes" or "#${n} no" on a line of its own`;
 /** A question that only the person's own "#N yes" or "#N no" answers: another finish line, something new, new fix rounds, or a design. */
 const yesOrNo = (q) => q.finish_line || q.adds || q.reopens || q.design;
 /** `adds` is about everything the plan file has new, `reopens` about one side quest and `design` about one board, so the last question stands for the earlier ones. */
@@ -41,12 +42,29 @@ export function decisionsOf(posts) {
   return { made: of('made'), open: of('ask').filter((q) => !past(q) && !answered.some((a) => a.answers === q.seq) && !of('ask').some((n) => standsFor(n, q))), answered, stopped: of('stopped') };
 }
 
+// "#2 yes" on a line of its own, also with names before it or an answer to another question beside it: "@build #2 yes and #3 no."
+const ONE = '#\\d+[ \\t:,.*]{1,5}(?:yes|no|ja|nej)';
+const ANSWERS = new RegExp(`^[\\s*]*(?:@[\\w-]+[\\s,:]*)*\\**${ONE}(?:(?:[ \\t]*[.,][ \\t]*(?:(?:and|och)[ \\t]+)?|[ \\t]+(?:and|och)[ \\t]+)${ONE})*[\\s*]*[.!]*[\\s*]*$`, 'i');
+/**
+ * What this post of the person says to question `n`: true, false, null when that is unclear, undefined when it says nothing.
+ * A yes approves something, so it has to stand on a line of its own. A no is found anywhere, as is a yes that is no answer.
+ */
+function saysTo(n, { text }) {
+  const said = (part) => [...part.matchAll(new RegExp(`#${n}[\\s:,.*]{1,5}(yes|no|ja|nej)(?![\\p{L}\\p{N}])`, 'giu'))].map((m) => /^[yj]/i.test(m[1]));
+  const own = besideSwitches(text);
+  const all = said(own);
+  if (!all.length) return undefined;
+  if (!all.includes(true)) return false;
+  const clear = own.split('\n').filter((line) => ANSWERS.test(line)).flatMap(said);
+  return !all.includes(false) && clear.length === all.length ? true : null;
+}
+
 /** The open question `d` answers. Throws unless the person has written since it was asked. */
 export function answeredQuestion(d, posts) {
   const question = decisionsOf(posts).open.find((q) => q.seq === d.answers);
   if (!question) throw new Error(`#${d.answers} is no open question. Open: ${decisionsOf(posts).open.map((q) => `#${q.seq}`).join(', ') || 'none'}.`);
   if (d.in_chat) {
-    if (yesOrNo(question)) throw new Error(`#${question.seq} needs the person's own answer: ask them to write "#${question.seq} yes" or "#${question.seq} no" in the Quest panel. What they write in your chat does not count for it.`);
+    if (yesOrNo(question)) throw new Error(`#${question.seq} needs the person's own answer: ask them to write ${ownLine(question.seq)} in the Quest panel. What they write in your chat does not count for it.`);
     return { question };
   }
   const reply = posts.find((p) => p.seq === d.person_post);
@@ -54,13 +72,11 @@ export function answeredQuestion(d, posts) {
   if (reply.seq < question.seq) throw new Error(`#${reply.seq} was written before #${question.seq} was asked. Wait for an answer that comes after it.`);
   if (!yesOrNo(question)) return { question, reply };
   // This is the person's own yes or no, in their words, not the coordinator's reading of them; their latest one counts.
-  const answer = new RegExp(`#${question.seq}[\\s:,.*]{1,5}(yes|no|ja|nej)(?![\\p{L}\\p{N}])`, 'giu');
-  const saidIn = (p) => new Set([...p.text.matchAll(answer)].map((m) => /^[yj]/i.test(m[1])));
-  const last = posts.findLast((p) => p.as_person && p.seq > question.seq && saidIn(p).size);
-  if (last && last.seq !== reply.seq) throw new Error(`The person's latest answer to #${question.seq} is #${last.seq}: use that one.`);
-  const said = saidIn(reply);
-  if (said.size !== 1) throw new Error(`#${reply.seq} does not answer it. ${question.adds ? 'Something new' : question.reopens ? 'New fix rounds: that' : question.design ? 'A design' : 'A new finish line'} needs the person's own answer: ask them to write "#${question.seq} yes" or "#${question.seq} no".`);
-  return { question, reply, approved: [...said][0] };
+  const last = posts.findLast((p) => p.as_person && p.seq > question.seq && saysTo(question.seq, p) !== undefined);
+  if (last && last.seq !== reply.seq) throw new Error(`The person's latest answer to #${question.seq} is #${last.seq}${saysTo(question.seq, last) === null ? `, and it is unclear: ask them to write ${ownLine(question.seq)}` : ': use that one'}.`);
+  const approved = saysTo(question.seq, reply) ?? null;
+  if (approved === null) throw new Error(`#${reply.seq} does not answer it. ${question.adds ? 'Something new' : question.reopens ? 'New fix rounds: that' : question.design ? 'A design' : 'A new finish line'} needs the person's own answer: ask them to write ${ownLine(question.seq)}.`);
+  return { question, reply, approved };
 }
 
 /** What else changed in the plan file when something was added: said, because the yes is not about that. */
@@ -70,7 +86,7 @@ const alsoText = (d) => (d.also === null ? 'The plan you approved is not saved a
 /** The board post for a decision; `seq` is the number it gets. */
 export function decisionText(d, seq) {
   if (d.kind === 'made') return `Decided: ${d.what}\nWhy: ${d.why}\nEvidence: ${d.evidence}\nUndo: ${d.undo}`;
-  if (d.kind === 'ask') return `Question for you: ${d.what}\nWhy it is yours: ${d.why}\n${d.finish_line ? `Finish line you approved:\n${d.was}\nNew finish line:\n${d.finish_line}\n` : ''}${d.text ? `This is what is added, word for word:\n\n${d.text}\n\n` : ''}${alsoText(d) && `${alsoText(d)}\n`}Until you answer: ${d.default}\nThe work goes on around it. To answer, write ${yesOrNo(d) ? `"#${seq} yes" or "#${seq} no"` : `#${seq} and what you want`} in the Quest panel.`;
+  if (d.kind === 'ask') return `Question for you: ${d.what}\nWhy it is yours: ${d.why}\n${d.finish_line ? `Finish line you approved:\n${d.was}\nNew finish line:\n${d.finish_line}\n` : ''}${d.text ? `This is what is added, word for word:\n\n${d.text}\n\n` : ''}${alsoText(d) && `${alsoText(d)}\n`}Until you answer: ${d.default}\nThe work goes on around it. To answer, write ${yesOrNo(d) ? ownLine(seq) : `#${seq} and what you want`} in the Quest panel.`;
   if (d.kind === 'answered' && d.in_chat) return `#${d.answers} was answered in the coordinator's chat. The coordinator wrote it down, so this is not a post by the person: "${d.in_chat}"\nNow: ${d.what}`;
   if (d.kind === 'answered') return `You answered #${d.answers} in #${d.person_post}. Now: ${d.what}`;
   return `Stopped ${/^\d+$/.test(d.step) ? `step ${d.step}` : d.step}: ${d.why}\nNeeded: ${d.what}`;

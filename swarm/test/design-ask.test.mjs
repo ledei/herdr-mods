@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { setup } from './fake/side-run.mjs';
-import { decisionBlocks, decisionsOf } from '../lib/decisions.mjs';
+import { answeredQuestion, decisionBlocks, decisionsOf } from '../lib/decisions.mjs';
 import { readDesigns } from '../lib/designs.mjs';
 import { swarmPaths } from '../lib/store.mjs';
 
@@ -168,4 +168,70 @@ test('design: only the coordinator asks the person', async () => {
   await s.call('swarm_add', { name: 'read', role: 'researcher', workspace: 'reviewer', provider: 'claude', brief: 'read', task: 't' });
   assert.throws(() => s.as('read').design(s.id, 'ask', ['--canvas', s.canvas, '--board', 'Home']), /coordinator only/);
   assert.deepEqual(s.questions(), []);
+});
+
+test('design: a picture that is older than the board is not asked about, and nothing is asked or saved', async () => {
+  const s = await drawn();
+  const board = path.join(s.canvas, 'Home.dc.html');
+  const shot = path.join(s.shots, fs.readdirSync(s.shots).find((f) => f.endsWith('-Home.png')));
+  const own = path.join(s.tmp, 'own.png');
+  fs.writeFileSync(own, png('own'));
+  const at = (file, second) => fs.utimesSync(file, second, second);
+  at(shot, 1000); at(own, 1000); at(board, 1001);
+  assert.throws(() => s.ask(), /picture[^]*older than the board[^]*new picture/);
+  assert.throws(() => s.ask('Home', '--png', own), /older than the board/);
+  assert.deepEqual([s.questions(), fs.existsSync(path.join(s.dir, 'designs'))], [[], false]);
+  assert.ok(s.design('add', 'Home').design.snapshot, 'add stays as it is');
+  at(own, 1001);
+  assert.ok(s.ask('Home', '--png', own).picture, 'one from the same moment is fine');
+  fs.rmSync(shot);
+  assert.equal(s.ask('Home').picture, null, 'and a board without a picture is asked about as before');
+});
+
+// ---- What counts as the person's own yes ----
+
+const ASKED = [{ seq: 2, kind: 'decision', decision: { kind: 'ask', what: 'the button?', default: 'no', design: { board: 'Home.dc.html', canvas: '/c' } } }, { seq: 3, kind: 'decision', decision: { kind: 'ask', what: 'more?', default: 'no', adds: 'x' } }];
+/** What the last of these posts by the person says to question #2 (or `to`): true, false, or the refusal. */
+const answer = (texts, to = 2) => {
+  const posts = [...ASKED, ...texts.map((text, i) => ({ seq: 10 + i, as_person: true, text }))];
+  try { return answeredQuestion({ answers: to, person_post: 9 + texts.length }, posts).approved; } catch (e) { return e.message; }
+};
+
+test('yes: it counts on a line of its own, with names before it and a full stop after it', () => {
+  for (const text of ['#2 yes', '#2 ja', '#2: Yes.', '  #2 YES!  ', '**#2 yes**', '@coordinator #2 yes', '@coordinator @build: #2 yes', 'nice work\n#2 yes', '#2 yes\nbut make the button blue first', '#2 yes.\r\nthanks', '#2 yes\n#3 no', '#2 yes and #3 no', '#2 yes, #3 yes.', '#3 no och #2 ja', '#3 no. #2 yes']) assert.equal(answer([text]), true, text);
+  assert.equal(answer(['#2 yes and #3 no'], 3), false);
+  assert.equal(answer(['#2 yes, #3 yes.'], 3), true);
+});
+
+test('yes: anywhere else it is unclear, and the refusal says what to ask for', () => {
+  for (const text of ['I will not say #2 yes until the button is blue', '#2 yes, but make the button blue first', '#2 yes,\nbut make the button blue first', '#2 yes:', '#2 yes?', '#2 yes if it is blue', 'not #2 yes', '> #2 yes', '"#2 yes"', '#2 yes and #3', '#2 yes or #3 no', '#2 yes\nI said #2 yes, but only the blue one', '#2 yes\n#2 no', '#2 yes #2 no', '#2 yes. #2 no']) {
+    assert.match(String(answer([text])), /does not answer it[^]*"#2 yes" or "#2 no" on a line of its own/, text);
+  }
+});
+
+test('yes: a no is read as widely as before, and a later mention of a yes makes an earlier one unclear', () => {
+  for (const text of ['#2 no', '#2 no, not yet', 'I think #2 no', '#2 nej, vänta']) assert.equal(answer([text]), false, text);
+  for (const later of ['#2 no, not yet', 'I will not say #2 yes until the button is blue']) {
+    const posts = [...ASKED, { seq: 10, as_person: true, text: '#2 yes' }, { seq: 11, as_person: true, text: later }];
+    assert.throws(() => answeredQuestion({ answers: 2, person_post: 10 }, posts), /latest answer to #2 is #11/, later);
+  }
+  assert.equal(answer(['I will not say #2 yes yet', '#2 yes']), true, 'and a clear one after that counts');
+});
+
+test('yes: a line that switches somebody says nothing about a question', () => {
+  const line = '@coordinator\nswitch @build: anyone. Why: "same as #2 yes"';
+  assert.match(String(answer([line])), /does not answer it/);
+  assert.equal(answer([`${line}\n#2 yes`]), true);
+  const posts = [...ASKED, { seq: 10, as_person: true, text: '#2 yes' }, { seq: 11, as_person: true, text: line.replace('yes', 'no') }];
+  assert.equal(answeredQuestion({ answers: 2, person_post: 10 }, posts).approved, true, 'nor is it a later answer');
+});
+
+test('yes: the question says that it has to stand on a line of its own', async () => {
+  const s = await drawn();
+  const { question } = s.ask();
+  assert.match(s.posts().find((p) => p.seq === question).text, new RegExp(`write "#${question} yes" or "#${question} no" on a line of its own in the Quest panel`));
+  const n = await s.says(`I will not say #${question} yes until the button is blue`);
+  assert.throws(() => s.add(n), /does not answer it/);
+  await assert.rejects(s.call('swarm_decide', { kind: 'answered', answers: question, person_post: n, what: 'it is drawn blue' }), /does not answer it/);
+  assert.deepEqual(s.saved(), []);
 });
