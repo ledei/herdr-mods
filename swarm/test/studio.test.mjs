@@ -730,6 +730,10 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
       }
       view.viewMode = "studio";
       execCalls.length = 0;
+      findNode(view.render(cx), "approve-run").handlers.click({}, cx);
+      assert.equal(view.busyAction, null, "a press in the button's first second does nothing");
+      const rested = () => { view.render(cx); view.onScreen.at -= 1100; }; // seen for more than its second
+      rested();
       const btn = findNode(view.render(cx), "approve-run");
       btn.handlers.click({}, cx);
       btn.handlers.click({}, cx);
@@ -742,6 +746,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
       // a refused approval keeps the banner and shows the first error line
       gate("council", { state: "awaiting_approval", proposedAt: 1 }); // the refresh after the first call replaced the snapshot
       globalThis.__testExecFail = { code: 1, stdout: JSON.stringify({ ok: false, error: "Council is not awaiting approval\nsecond" }), stderr: "" };
+      rested();
       findNode(view.render(cx), "approve-run").handlers.click({}, cx);
       await new Promise((r) => setTimeout(r, 10));
       delete globalThis.__testExecFail;
@@ -855,6 +860,8 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
           view.planFor = null; // as after another quest was shown
           await show(text);
           assert.equal(note(), null, "a plan shown for the first time is not an update");
+          assert.deepEqual(await press(), [], "it has just come: a press meant for something else approves nothing");
+          clock += 1100;
           assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha(text)]], JSON.stringify(text));
         }
         // It changes while it waits: a note by the button, and for a second a press does nothing.
@@ -946,6 +953,8 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
           read.resolve("# This quest");
           await wait();
           assert.deepEqual([button(), planBody()], [READY, "# This quest"]);
+          assert.deepEqual(await press(), [], "it has just come");
+          clock += 1100;
           assert.deepEqual(await press(), [["approve", "s-live", "--sha", sha("# This quest")]]);
           read.giveUp();
           assert.equal(view.planText, "# This quest", "the time limit is only for a plan that did not come");

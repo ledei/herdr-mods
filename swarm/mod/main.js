@@ -12,7 +12,7 @@ import {
   notify, openOverlay, readTextFile, run, setShared, settings, shared, spaces, terminals, theme, watchFolder, window, writeTextFile,
 } from "herdr";
 import {
-  STAGE_W, STAGE_H, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, gateOf, nextQuestMap, providerMeta, questSummary, stepOwners, stepTitles, wrapUpHidden, wrapUpLines, wrapUpSeen,
+  STAGE_W, STAGE_H, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, gateOf, nextQuestMap, providerMeta, questSummary, REST_MS, restOn, rests, stepOwners, stepTitles, wrapUpHidden, wrapUpLines, wrapUpSeen,
 } from "./view-state.js";
 import { drawSteps } from "./step-list.js";
 import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, roomData, ownerOf, kindOf, slotOf, tileXY, summonAt, wakesAt, SUMMON_SEC, TILE, BAR_PT } from "./hall.js";
@@ -39,7 +39,6 @@ const WATCH_COALESCE_MS = 300;
 const WATCH_RETRY_MS = 5000;
 const WATCH_EMPTY_MS = 1000;
 const PLAN_READ_MAX = 4000; // ms before a plan file that does not come counts as one that cannot be read
-const APPROVE_REST = 1000; // ms the Approve button rests after the plan on screen changed
 // worktrees/ (big), logs/ and hall.json change all the time and say nothing the panel shows.
 const watchNoise = (p, dir) => {
   const rel = String(p).startsWith(dir) ? String(p).slice(dir.length) : String(p);
@@ -139,7 +138,8 @@ export default class SwarmStudio extends View {
     this.busyAction = null;
     this.approveError = null;
     this.planNote = false; // "The plan was updated" shows by the Approve button
-    this.planUpdatedAt = 0;
+    this.onScreen = null; // what the button that approves says on the screen, and since when (restOn)
+    this.restDrawn = false; // it was drawn resting: draw it again when the second is over
     this.planFor = this.planSeen = null; // the quest and the plan last shown
     this.planWait = null; // the plan file that is loading: { id, path }
     this.lastError = null;
@@ -445,7 +445,7 @@ export default class SwarmStudio extends View {
 
   /**
    * The plan text on screen (null: none, or it cannot be read). When the plan of this quest changes while it waits for
-   * approval, that shows by the button, which then rests for a second.
+   * approval, that shows by the button.
    */
   showPlan(path, text, cx) {
     this.planWait = null;
@@ -456,10 +456,7 @@ export default class SwarmStudio extends View {
     this.planPath = path;
     this.planFor = sel?.swarmId;
     this.planSeen = seen;
-    if (this.planNote) {
-      this.planUpdatedAt = Date.now();
-      cx.timer.after(APPROVE_REST, (cx) => cx.notify());
-    }
+    if (this.planNote) cx.timer.after(REST_MS, (cx) => cx.notify());
     cx.notify();
   }
 
@@ -549,6 +546,7 @@ export default class SwarmStudio extends View {
     this.lastWalk = now;
     this.hallClock += dt;
     if (this.dirty) this.kick(cx);
+    if (this.restDrawn && this.onScreen && now - this.onScreen.at >= REST_MS) { this.restDrawn = false; this.paint(cx); }
     if (this.viewMode !== "studio" || !this.snapshot || checking()) return WALK_IDLE_MS;
     const st = this.viewState();
     if (st.empty) return WALK_IDLE_MS;
@@ -1352,18 +1350,20 @@ export default class SwarmStudio extends View {
         .trigger(label).content(menu));
   }
 
-  /** True for a second after the plan changed: a press meant for the old plan must not approve the new one. */
-  approveRests() {
-    return Date.now() - this.planUpdatedAt < APPROVE_REST;
+  /** What a press on Approve would do now: the quest, its plan and what the last try said. Null while there is no such button. */
+  approveFace(st) {
+    if (!st.awaitingApproval || this.busyAction || this.planLoading() || this.planUnread()) return null;
+    return `approve|${st.swarmId}|${this.approveError ?? ""}|${this.planSeen}`;
   }
 
   /**
    * Approval is CLI only: `herdr-swarm approve <id> --sha <sha256 of the plan text on screen>` (not `call`); the engine
    * refuses when another plan was proposed since. Only what the person could read is approved: not while the plan is
-   * loading, and not when it can't be read. One press at a time (busyAction), the error stays in the banner.
+   * loading, not when it can't be read, and not in the button's first second (rests). One press at a time (busyAction), the
+   * error stays in the banner.
    */
   approvePlan(st, cx) {
-    if (this.busyAction || !st.awaitingApproval || this.planLoading() || this.planUnread() || this.approveRests()) return;
+    if (rests(this.onScreen, this.approveFace(st), Date.now())) return;
     // No text here: a quest without a plan file, which the engine lets no plan wait for approval from (swarm_propose).
     const sha = this.planText != null ? createHash("sha256").update(this.planText).digest("hex") : this.snapshot?.selected?.plan?.council?.planSha;
     this.approveError = null;
@@ -1377,6 +1377,8 @@ export default class SwarmStudio extends View {
     if (!st.awaitingApproval) { this.approveError = null; this.planNote = false; return null; }
     const busy = this.busyAction === "Approve plan", loading = !busy && this.planLoading(), unread = !busy && this.planUnread();
     const words = busy ? ["Approving…", "Approving"] : loading ? ["Loading the plan…", "Loading the plan"] : ["Approve and run", "Approve and run"];
+    this.nextFace = this.approveFace(st);
+    const resting = rests(this.onScreen, this.nextFace, Date.now());
     const c = unread ? "#f87171" : "#f5b86a";
     const [title, sub] = unread ? ["The plan can't be opened", "You can approve it when it shows here."]
       : ["Plan ready for your approval", `Want something changed? Write it in the message box below and the ${st.smallJob ? "coordinator" : "Council"} will revise the plan.`];
@@ -1390,7 +1392,7 @@ export default class SwarmStudio extends View {
         .when(this.planNote, (el) => el.child(div().id("plan-updated").flex_none().role("status").accessibility_label("The plan was updated")
           .text_size(11).font_semibold().text_color(p.fg).child("The plan was updated")))
         .child(unread ? this.pill("plan-again", "Try again", true, p, (cx) => this.retryPlan(cx)).role("button").accessibility_label("Try again to open the plan")
-          : this.pill("approve-run", words[0], !busy && !loading && !this.approveRests(), p, (cx) => this.approvePlan(st, cx), { color: "#34d399" })
+          : this.pill("approve-run", words[0], !resting, p, (cx) => this.approvePlan(st, cx), { color: "#34d399" })
           .role("button").accessibility_label(words[1])))
       .when(Boolean(this.approveError), (el) => el.child(div().id("approve-error").role("alert").accessibility_label(this.approveError || "").text_size(11).text_color("#f87171").child(this.approveError)));
   }
@@ -2199,6 +2201,7 @@ export default class SwarmStudio extends View {
     this.drawWait = waitAfter(this.stillKey === null, this.drawWait);
     this.stillKey = null;
     this.nextKey = "";
+    this.nextFace = null;
     this.drawAt = Date.now();
     const t = theme();
     const p = this.palette(t);
@@ -2233,6 +2236,9 @@ export default class SwarmStudio extends View {
         .children(this.renderNeedsYou(st, p))
         .children(composer ? [composer] : []));
     this.stillKey = this.nextKey; // only now is it on screen
+    const shownAt = Date.now();
+    this.onScreen = restOn(this.onScreen, this.nextFace, shownAt);
+    this.restDrawn = this.nextFace !== null && rests(this.onScreen, this.nextFace, shownAt);
     return panel;
   }
 }

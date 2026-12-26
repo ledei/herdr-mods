@@ -910,6 +910,16 @@ export function wrapUpHidden(seen, lines) {
   return lines.every((l) => names.has(l.name) && (l.ok || unmerged.has(l.name)));
 }
 
+/**
+ * A button that approves, completes or allows works only when it has been on the screen for a second with the same meaning:
+ * a press meant for what was there before must not land on it. `face` says what a press would do now, as text (null: there
+ * is no such button), `last` is what restOn kept when it was last drawn.
+ */
+export const REST_MS = 1000;
+export const rests = (last, face, now) => face === null || last?.face !== face || now - last.at < REST_MS;
+/** What to keep once `face` is on the screen. */
+export const restOn = (last, face, now) => (face === null ? null : last?.face === face ? last : { face, at: now });
+
 /** The approval gate of a plan: { stage, council, awaiting }. No stage means a quest from before the gate (it runs as a forge). */
 export function gateOf(plan) {
   const stage = typeof plan?.stage === "string" ? plan.stage : "forge";

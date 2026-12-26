@@ -46,10 +46,10 @@ const mocks = {
 };
 
 const realNow = Date.now;
-let clock, SwarmStudio, hooks, timers, ran, reply, shown;
+let clock, SwarmStudio, hooks, timers, ran, reply, shown, drawn;
 const rest = async () => { for (let i = 0; i < 4; i++) await new Promise((r) => setImmediate(r)); };
 const cx = {
-  notify() {}, spawn: (fn) => { fn(cx); },
+  notify() { drawn++; }, spawn: (fn) => { fn(cx); },
   timer: { every: () => ({ cancel() {} }), after: (ms, fn) => { const t = { at: clock + ms, fn, cancel() { t.gone = true; } }; timers.push(t); return t; } },
 };
 /** Time passes: timers that are due run, in order. */
@@ -180,4 +180,85 @@ test("the engine lets no plan wait for approval that has no file of its own", as
     assert.match(said.failures.join(" "), /plan_file is not set to a real plan/);
     assert.equal(gateOf(JSON.parse(fs.readFileSync(path.join(home, "data/herdr-swarm", swarmId, "plan.json"), "utf8"))).awaiting, false);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test("Approve rests for a second when it first shows, so a press meant for something else approves nothing", async () => {
+  const view = await open(quest({ plan: { stage: "council", planFile: PLAN } }), { text: "# Plan" }); // the team still reads it
+  view.render(cx);
+  await poll(view, waiting()); // the plan comes to the person under their pointer
+  await press(view, "approve-run");
+  assert.deepEqual(approvals(), [], "in the moment it shows");
+  await pass(900);
+  await press(view, "approve-run");
+  assert.deepEqual(approvals(), [], "nor before the second is over");
+  await pass(200);
+  await press(view, "approve-run");
+  assert.deepEqual(approvals(), [["approve", "q1", "--sha", sha("# Plan")]]);
+});
+
+test("Approve rests again when it means something new: another plan, another quest, a refusal, a file that came back", async () => {
+  const other = waiting();
+  other.selected.swarmId = "q2";
+  const news = {
+    "another text": (view) => poll(view, waiting(), "# Plan 2"),
+    "another quest": (view) => poll(view, other),
+    "the file could not be read for a while": async (view) => { await poll(view, waiting(), new Error("gone")); view.render(cx); await poll(view, waiting(), "# Plan"); },
+    "it was not waiting for a while": async (view) => { await poll(view, quest({ plan: { planFile: PLAN } })); view.render(cx); await poll(view, waiting()); },
+    "the engine refused": async (view) => { reply = (a) => (a[0] === "approve" ? { code: 1, stdout: JSON.stringify({ ok: false, error: "The plan changed" }), stderr: "" } : null); await press(view, "approve-run"); reply = null; },
+  };
+  for (const [what, comes] of Object.entries(news)) {
+    const view = await open(waiting(), { text: "# Plan" });
+    await look(view);
+    await comes(view);
+    ran = [];
+    await press(view, "approve-run");
+    assert.deepEqual(approvals(), [], what);
+    await pass(1100);
+    await press(view, "approve-run");
+    assert.equal(approvals().length, 1, `${what}: and then it works`);
+  }
+});
+
+test("a press between a new plan and its first draw approves neither the old nor the new one", async () => {
+  const view = await open(waiting(), { text: "# Plan" });
+  await look(view);
+  const old = byId(view.render(cx), "approve-run"); // what is on the screen
+  await poll(view, waiting(), "# Plan 2");
+  await pass(5000); // however long the draw takes
+  old.on.click({ click_count: 1 }, cx);
+  await rest();
+  assert.deepEqual(approvals(), []);
+});
+
+test("polls that bring nothing new don't make the button rest again, and it is drawn once more when the second is over", async () => {
+  const view = await open(waiting(), { text: "# Plan" });
+  view.render(cx);
+  await pass(600);
+  await poll(view, waiting());
+  view.render(cx);
+  await pass(500);
+  await press(view, "approve-run");
+  assert.equal(approvals().length, 1);
+
+  const next = await open(waiting(), { text: "# Plan" });
+  next.render(cx);
+  drawn = 0;
+  await pass(900);
+  assert.equal(drawn, 0, "nothing ticks while it rests");
+  await pass(600);
+  assert.equal(drawn, 1, "the button looks as if it works from then on");
+  next.render(cx);
+  await pass(3000);
+  assert.equal(drawn, 1, "once");
+});
+
+test("a draw that Herdr cut off has shown no button, so no rest has begun", async () => {
+  const view = await open(waiting(), { text: "# Plan" });
+  const composer = view.renderComposer;
+  view.renderComposer = () => { throw new Error("cut off"); };
+  assert.throws(() => view.render(cx), /cut off/);
+  view.renderComposer = composer;
+  await pass(5000);
+  await press(view, "approve-run");
+  assert.deepEqual(approvals(), []);
 });
