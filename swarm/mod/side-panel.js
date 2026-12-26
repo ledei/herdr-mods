@@ -35,10 +35,10 @@ export function tabRow({ main, tabs }, picked, pick) {
     .children(tabs.map((t) => tab(t.id, t.label, t)));
 }
 
-/** A button of the line under the hall bar, the bar's own size. `busy`: the command is running. */
+/** Pause or Resume, in the hall bar and in the line under the tabs. `busy`: the command is running. */
 export const lineButton = (id, label, busy, onClick) =>
-  button(id, label, onClick).flex().flex_none().h(18).px(8).items_center().rounded(5).bg("#12151fee").border_color(EDGE)
-    .text_size(10).font_medium().text_color(busy ? TAB_COLORS.words : "#e2e8f0").hover((s) => s.bg(TAB_COLORS.hover)).child(label);
+  button(id, label, onClick).flex().flex_none().h(28).px(13).items_center().rounded(99).border_color(EDGE)
+    .text_size(12).font_medium().text_color(busy ? TAB_COLORS.words : "#e2e8f0").hover((s) => s.bg(TAB_COLORS.hover)).child(label);
 
 /**
  * The line under the bar or the tabs: why something stands still and what is still finishing, in words, with its Pause or

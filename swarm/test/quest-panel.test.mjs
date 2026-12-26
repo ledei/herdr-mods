@@ -10,7 +10,7 @@ import path from "node:path";
 import { createServer } from "../bin/herdr-swarm.mjs";
 import { buildStudioViewState, gateOf } from "../mod/view-state.js";
 
-const ON = { on_click: "click", on_hover: "hover", on_mouse_down: "down", on_window_mouse_move: "move", on_window_mouse_up: "up", on_size_change: "size", on_scroll_wheel: "wheel" };
+const ON = { on_click: "click", on_hover: "hover", on_mouse_down: "down", on_window_mouse_move: "move", on_window_mouse_up: "up", on_size_change: "size", on_scroll_wheel: "wheel", on_key_down: "key", on_open_change: "open" };
 function makeEl(kind, arg) {
   const node = { kind, arg, id: null, children: [], on: {}, ops: {} };
   const el = new Proxy(node, {
@@ -35,12 +35,12 @@ const mocks = {
   "gpui-kit": `export class View {} export const div = () => globalThis.__mk("div"); export const image = (p) => globalThis.__mk("image", p); export const svg = (p) => globalThis.__mk("svg", p);`,
   "gpui-base": `const m = (k) => (...a) => globalThis.__mk(k, a[1] ?? a[0]); export const h_flex = () => globalThis.__mk("h_flex"); export const v_flex = () => globalThis.__mk("v_flex");
     export const ScrollHandle = { new: () => ({ scroll_to_item() {}, offset: () => ({ y: 0 }), content_size: () => ({ height: 0 }), viewport_size: () => ({ height: 0 }) }) };
-    export const TextView = { markdown: (id, text) => globalThis.__mk("markdown", text).id(id) }; export const Button = { new: (id) => globalThis.__mk("button").id(id) }; export const Popover = { new: m("popover") };
+    export const TextView = { markdown: (id, text) => globalThis.__mk("markdown", text).id(id) }; export const Button = { new: (id) => globalThis.__mk("button").id(id) }; export const Popover = { new: (id) => globalThis.__mk("popover").id(id) };
     export const InputState = { new: () => { let v = ""; return { value: () => v, set_value: (x) => { v = x; }, on() {} }; } }; export const Input = { new: m("input") };`,
   herdr: `const no = () => {}; export const appHome = () => "/h"; export const home = () => "/h"; export const window = () => ({ visible: true }); export const settings = () => ({ zoom: 1 });
     export const checking = () => false; export const closeOverlay = no; export const exec = (cmd, args) => globalThis.__exec(cmd, args);
     export const focused = () => ({ terminal: "t1", tab: "a" }); export const agents = () => [{ address: "t1", tab: "a" }]; export const nextCommand = () => new Promise(no);
-    export const notify = (n) => globalThis.__said.push(n); export const openOverlay = no; export const run = no; export const readTextFile = (p) => globalThis.__read(p); export const writeTextFile = async () => null;
+    export const notify = (n) => globalThis.__said.push(n); export const openOverlay = no; export const run = no; export const readTextFile = (p) => globalThis.__read(p); export const writeTextFile = async (_p, text) => { globalThis.__wrote.push(text); };
     export const shared = (k) => globalThis.__shared[k] ?? null; export const setShared = (k, v) => { globalThis.__shared[k] = v; return null; };
     export const spaces = () => []; export const terminals = () => []; export const theme = () => ({}); export const watchFolder = () => new Promise(no);`,
 };
@@ -80,7 +80,7 @@ before(async () => {
 after(() => {
   Date.now = realNow;
   hooks.deregister();
-  for (const k of ["__mk", "__exec", "__read", "__shared", "__said"]) delete globalThis[k];
+  for (const k of ["__mk", "__exec", "__read", "__shared", "__said", "__wrote", "__chatUi"]) delete globalThis[k];
 });
 beforeEach(() => {
   clock = 1_800_000_000_000;
@@ -89,6 +89,8 @@ beforeEach(() => {
   reply = shown = null;
   globalThis.__shared = {};
   globalThis.__said = [];
+  globalThis.__wrote = [];
+  globalThis.__chatUi = null;
   globalThis.__read = async () => null;
 });
 
@@ -113,7 +115,7 @@ async function open(snapshot, { text = null, view: tab = "plan" } = {}) {
   ran = [];
   return view;
 }
-const says = (text) => { globalThis.__read = async (p) => { if (p !== PLAN) return null; if (text instanceof Error) throw text; return text; }; };
+const says = (text) => { globalThis.__read = async (p) => { if (p !== PLAN) return /chat-ui\.json$/.test(p) ? globalThis.__chatUi : null; if (text instanceof Error) throw text; return text; }; };
 /** The next poll: another quest or plan text, when they are given. */
 async function poll(view, snapshot = shown, text) {
   if (text !== undefined) says(text);
@@ -593,4 +595,149 @@ test("the card stays above the message box when the chat is hidden, and the make
   await look(view);
   await press(view, "quota-quiet-codex");
   assert.equal(switches(), 1);
+});
+
+const busy = () => quest({ members: { build: works("builder") } });
+/** The part above the line as it is drawn, and a drag of the line from `from` to `to` (window pixels). */
+const stage = (tree) => byId(tree, "stage"), tall = (tree) => stage(tree)?.ops.flex_basis?.[0];
+const lineAbove = (tree) => byId(tree, "stage-line-press");
+async function drag(view, from, to, { up = true } = {}) {
+  lineAbove(view.render(cx)).on.down({ position: { x: 5, y: from } }, cx);
+  lineAbove(view.render(cx)).on.move({ position: { x: 5, y: to }, pressed_button: "left" }, cx);
+  if (up) lineAbove(view.render(cx)).on.up({ position: { x: 5, y: to } }, cx);
+  await rest();
+}
+/** The app's file for the chat, as this panel wrote it. */
+const kept = () => JSON.parse(globalThis.__wrote.at(-1));
+
+test("the line above the chat is dragged by hand: one height for Studio, Plan and Tabs, and the next time too", async () => {
+  const view = await open(busy(), { view: "studio" });
+  assert.equal(tall(view.render(cx)), 380, "as drawn, before anybody has moved it");
+  stage(view.render(cx)).on.size({ width: 400, height: 380 }, cx);
+  view.feedScroll.viewport_size = () => ({ height: 300 });
+  await drag(view, 500, 440);
+  for (const tab of ["studio", "plan", "tabs"]) {
+    await press(view, `view-${tab}`);
+    assert.equal(tall(view.render(cx)), 320, tab);
+  }
+  const file = globalThis.__wrote.at(-1);
+  globalThis.__chatUi = file;
+  assert.equal(tall((await open(busy(), { view: "plan" })).render(cx)), 320, "opened again");
+});
+
+test("the line stops where the plan or the chat would be too small, and a press without a move changes nothing", async () => {
+  const view = await open(busy(), { view: "plan" });
+  stage(view.render(cx)).on.size({ width: 400, height: 380 }, cx);
+  view.feedScroll.viewport_size = () => ({ height: 300 });
+  await drag(view, 500, 501);
+  assert.equal(tall(view.render(cx)), 380);
+  assert.deepEqual(globalThis.__wrote, [], "nothing to save");
+  await drag(view, 500, 5000);
+  assert.equal(tall(view.render(cx)), 380 + 300 - 120, "the chat keeps 120");
+  await drag(view, 500, 0);
+  assert.equal(tall(view.render(cx)), 150, "the plan keeps 150");
+});
+
+test("a drag that ended outside the window lets go of the line", async () => {
+  const view = await open(busy(), { view: "plan" });
+  stage(view.render(cx)).on.size({ width: 400, height: 380 }, cx);
+  view.feedScroll.viewport_size = () => ({ height: 300 });
+  await drag(view, 500, 440, { up: false });
+  lineAbove(view.render(cx)).on.move({ position: { x: 5, y: 300 } }, cx); // no button is held any more
+  const line = lineAbove(view.render(cx));
+  assert.equal(line.on.move, undefined, "the pointer is free again");
+  assert.equal(tall(view.render(cx)), 320);
+  assert.equal(kept()["#stage"].height, 320, "and it is saved");
+});
+
+test("the keyboard moves the line, and a screen reader hears what it is", async () => {
+  const view = await open(busy(), { view: "plan" });
+  stage(view.render(cx)).on.size({ width: 400, height: 380 }, cx);
+  view.feedScroll.viewport_size = () => ({ height: 300 });
+  const line = byId(view.render(cx), "stage-line");
+  assert.equal(line.ops.role[0], "splitter");
+  assert.match(line.ops.accessibility_label[0], /^Line above the chat/);
+  line.on.key({ key: "down" }, cx);
+  assert.equal(tall(view.render(cx)), 400);
+  stage(view.render(cx)).on.size({ width: 400, height: 400 }, cx);
+  view.feedScroll.viewport_size = () => ({ height: 280 });
+  byId(view.render(cx), "stage-line").on.key({ key: "up" }, cx);
+  byId(view.render(cx), "stage-line").on.key({ key: "a" }, cx);
+  assert.equal(tall(view.render(cx)), 380);
+  assert.equal(kept()["#stage"].height, 380, "each press is saved");
+});
+
+test("Hide gives the chat all the space, Show brings the same height back, and only one side is away at a time", async () => {
+  for (const [tab, name] of [["studio", "studio"], ["plan", "plan"], ["tabs", "tabs"]]) {
+    const view = await open(busy(), { view: tab });
+    let tree = view.render(cx);
+    assert.equal(textOf(byId(tree, "stage-fold")), `Hide ${name}`);
+    await press(view, "stage-fold");
+    tree = view.render(cx);
+    assert.equal(stage(tree), null, tab);
+    assert.equal(lineAbove(tree), null, "no line with one side");
+    assert.equal(textOf(byId(tree, "stage-fold")), `Show ${name}`);
+    // Hiding the chat now shows the plan again: never both away.
+    await press(view, "chat-fold");
+    await pass(300);
+    tree = view.render(cx);
+    assert.ok(stage(tree), "back");
+    assert.equal(stage(tree).ops.flex_grow[0], 1, "with all the space");
+    assert.equal(byId(tree, "stage-fold"), null, "it can't be hidden while the chat is away");
+    assert.equal(lineAbove(tree), null);
+    await press(view, "chat-fold");
+    assert.equal(tall(view.render(cx)), 380);
+    assert.ok(lineAbove(view.render(cx)));
+  }
+});
+
+test("a hidden plan can't be approved: the line says Show plan, and a press shows it", async () => {
+  const view = await open(waiting(), { text: "# Plan" });
+  await look(view);
+  await press(view, "stage-fold");
+  const tree = view.render(cx);
+  assert.equal(byId(tree, "approve-run"), null, "nothing to approve with");
+  assert.equal(textOf(byId(tree, "wait-look")), "Show plan");
+  view.decide(view.viewState(), cx);
+  await rest();
+  assert.deepEqual(approvals(), [], "nor by another way in");
+  await press(view, "wait-look");
+  assert.ok(stage(view.render(cx)));
+  await press(view, "approve-run");
+  assert.deepEqual(approvals(), [], "and Approve rests again when it comes back");
+  await look(view);
+  await press(view, "approve-run");
+  assert.equal(approvals().length, 1);
+});
+
+test("a press on Studio, Plan or Tabs shows it, also when that side was hidden", async () => {
+  const view = await open(busy(), { view: "studio" });
+  await press(view, "stage-fold");
+  await press(view, "view-plan");
+  assert.ok(byId(view.render(cx), "plan-scroll"));
+});
+
+test("the step list opens from its button in the row, also where the house is not shown", async () => {
+  const view = await open(busy(), { view: "plan" });
+  const popover = (tree) => byId(tree, "steps-popover");
+  assert.ok(popover(view.render(cx)), "the button carries the list itself");
+  popover(view.render(cx)).on.open(true, cx);
+  assert.ok(textOf(popover(view.render(cx))).length > textOf(byId(view.render(cx), "toggle-steps")).length, "open");
+});
+
+test("a chat that is read at its end stays at its end when it gets lower, and one that is read higher up is left alone", async () => {
+  const posts = [1, 2, 3].map((seq) => ({ seq, ts: clock, from: "build", to: ["coordinator"], kind: "message", text: `Post ${seq}` }));
+  const view = await open(quest({ members: { build: works("builder") }, posts }), { view: "plan" });
+  const asked = [], feed = (height) => byId(view.render(cx), "swarm-board-feed").on.size({ width: 400, height }, cx);
+  view.feedScroll.scroll_to_item = (i) => asked.push(i);
+  view.feedScroll.content_size = () => ({ height: 1000 });
+  view.feedScroll.offset = () => ({ y: 700 });
+  feed(300);
+  asked.length = 0;
+  feed(200);
+  assert.deepEqual(asked, [2], "it was at the end");
+  view.feedScroll.offset = () => ({ y: 100 });
+  feed(300);
+  feed(200);
+  assert.deepEqual(asked, [2], "somebody reads older posts");
 });

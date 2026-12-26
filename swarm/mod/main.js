@@ -12,10 +12,10 @@ import {
   notify, openOverlay, readTextFile, run, setShared, settings, shared, spaces, terminals, theme, watchFolder, window, writeTextFile,
 } from "herdr";
 import {
-  STAGE_W, STAGE_H, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, gateOf, nextQuestMap, providerMeta, questSummary, REST_MS, restOn, rests, stepOwners, stepTitles, waitWords, wrapUpHidden, wrapUpLines, wrapUpSeen,
+  STAGE_W, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, gateOf, nextQuestMap, providerMeta, questSummary, REST_MS, restOn, rests, stepOwners, stepTitles, waitWords, wrapUpHidden, wrapUpLines, wrapUpSeen,
 } from "./view-state.js";
 import { drawSteps, quietButton } from "./step-list.js";
-import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, roomData, ownerOf, kindOf, slotOf, tileXY, summonAt, wakesAt, SUMMON_SEC, TILE, BAR_PT } from "./hall.js";
+import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, roomData, ownerOf, kindOf, slotOf, tileXY, summonAt, wakesAt, SUMMON_SEC, TILE } from "./hall.js";
 import { houses, sideView, screens, pauseControl } from "./side-view.js";
 import { tabRow, mapScreens, pauseLine, lineButton } from "./side-panel.js";
 import { NEED, signOf } from "./house.js";
@@ -24,7 +24,7 @@ import { doing, labelRects } from "./labels.js";
 import { stepActors, poseOf, spriteRect, startErrand, sayAtDesk, errandBlocked, lookAtViewer, isSeated, CHAR_ZY_OFFSET } from "./motion.js";
 import { newHearth, stepHearth, hearthPlacements } from "./hearth.js";
 import {
-  hideChat, showChat, isHidden, unreadCount, scrollMark, restoreIndex, previewOf, mentionQuery, mentionOptions, withoutMention,
+  hideChat, showChat, isHidden, stageHeight, stageHidden, setStageHeight, hideStage, stageFit, unreadCount, scrollMark, restoreIndex, previewOf, mentionQuery, mentionOptions, withoutMention,
   wakeTarget, chipFilter, postText, bubbleOf,
 } from "./chat-state.js";
 
@@ -341,12 +341,10 @@ export default class SwarmStudio extends View {
       this.hallTurn = turn;
     }
     this.logHallRooms(swarmId);
-    // Chat folded away: the Hall shows more of the house (about 70% of the panel instead of 42%); no room moves.
-    const folded = this.chatFolded(swarmId);
     const memo = this.house === "main" ? this.hallMemo : this.sideMemo(this.house);
-    const key = `${this.house}|${memo.built.join(",")}|${Math.round(this.widthPt)}|${Math.round(this.heightPt || 0)}|${folded ? 1 : 0}`;
+    const key = `${this.house}|${memo.built.join(",")}|${Math.round(this.widthPt)}|${Math.round(this.heightPt || 0)}`;
     if (key !== this.hallFitKey) {
-      this.hallFit = fitStage(memo.built, this.widthPt, this.heightPt, { folded });
+      this.hallFit = fitStage(memo.built, this.widthPt, this.heightPt); // how much of it shows is up to the line above the chat
       this.hallFitKey = key;
     }
     return { ...this.hallRooms, ...this.hallFit };
@@ -1112,7 +1110,7 @@ export default class SwarmStudio extends View {
         const o = this.feedScroll.offset(), c = this.feedScroll.content_size(), v = this.feedScroll.viewport_size();
         mark = scrollMark(o.y, c.height, v.height, st.posts.length);
       } catch {}
-      this.chatBoxes = hideChat(this.chatBoxes, st.swarmId, this.snapshot?.selected?.posts, mark);
+      this.chatBoxes = hideStage(hideChat(this.chatBoxes, st.swarmId, this.snapshot?.selected?.posts, mark), st.swarmId, false);
       if (!this.reduceMotion) {
         // Fade out for 200 ms (native opacity transition), then give the space to the Hall: one timer, once.
         this.folding = st.swarmId;
@@ -1121,6 +1119,25 @@ export default class SwarmStudio extends View {
     }
     if (isHidden(this.chatBoxes, st.swarmId) === false) this.folding = null;
     this.saveChatBoxes();
+    cx.notify();
+  }
+
+  /** Studio, Plan or Tabs shown or put away; the chat has all the space then. */
+  showStage(on, cx) {
+    const id = this.snapshot?.selected?.swarmId;
+    if (id && stageHidden(this.chatBoxes, id) === on) {
+      this.chatBoxes = hideStage(this.chatBoxes, id, !on);
+      this.saveChatBoxes();
+    }
+    this.paint(cx);
+  }
+
+  /** The line above the chat goes to this height. `last`: that is where it stays (saved once, not at every move). */
+  moveLine(height, last, cx) {
+    const chat = this.feedScroll.viewport_size().height, now = this.drag ?? { h: this.stagePt || stageHeight(this.chatBoxes), chat };
+    const fit = stageFit(height, now.h, now.chat);
+    if (fit !== stageHeight(this.chatBoxes)) this.chatBoxes = setStageHeight(this.chatBoxes, fit);
+    if (last) this.saveChatBoxes();
     cx.notify();
   }
 
@@ -1315,7 +1332,7 @@ export default class SwarmStudio extends View {
       .flex().h(26).gap(6).items_center().rounded(99).border_1().border_color(NONE).focus((s) => s.border_color(p.accent)).text_size(12).font_medium()), press).flex_none();
     const view = (mode, label, says, more, press) => part(`view-${mode}`, says, (b) => b.selected(this.viewMode === mode).px(11)
       .bg(this.viewMode === mode ? hexAlpha(p.fg, 0.16) : NONE).text_color(this.viewMode === mode ? p.fg : p.muted)
-      .when(this.viewMode !== mode, (e) => e.hover((s) => s.text_color(p.fg))).child(label).children(more), (cx) => { this.viewMode = mode; press?.(); cx.notify(); });
+      .when(this.viewMode !== mode, (e) => e.hover((s) => s.text_color(p.fg))).child(label).children(more), (cx) => { this.viewMode = mode; press?.(); this.showStage(true, cx); });
     const views = h_flex().id("head-views").w_full().h(42).px(10).pb(10).items_center().border_b(1).border_color(p.border)
       .child(h_flex().id("head-pill").h(32).p(2).items_center().rounded(99).border_1().border_color(p.edge).bg(hexAlpha(p.fg, 0.03))
         .child(h_flex().gap(2)
@@ -1386,8 +1403,9 @@ export default class SwarmStudio extends View {
     if (!w) return null;
     const failed = w.kind === "report" ? this.closeFailed(id) : null;
     const said = failed?.text ?? { plan: this.approveError, design: this.designError?.of === `${id}|${w.design?.question}` ? this.designError.text : null }[w.kind];
+    const there = this.viewMode === "plan" && this.openDoc(st) === w.kind, hidden = there && stageHidden(this.chatBoxes, id);
     const words = waitWords(w, {
-      open: this.viewMode === "plan" && this.openDoc(st) === w.kind, team: st.smallJob ? "coordinator" : "Council",
+      open: there && !hidden, hidden, team: st.smallJob ? "coordinator" : "Council",
       busy: this.busyAction === { plan: "Approve plan", design: "Approve design", report: "Wrap up" }[w.kind], error: said, unsaved: Boolean(failed) && failed.noRecord !== false,
       loading: this.planLoading(), unread: this.planUnread(), changed: this.planNote, sent: w.kind === "design" && this.designSent === `${id}|${w.design.question}`,
       unsent: this.unsent === `${id}|${w.kind}` && this.composerInput.value().trim().length > 0,
@@ -1446,7 +1464,7 @@ export default class SwarmStudio extends View {
     this.viewMode = "plan";
     this.designSel = null;
     this.planNote = false;
-    cx.notify();
+    this.showStage(true, cx);
   }
 
   /** A pill-shaped button that Tab reaches. `rests`: it is there, and a press does nothing yet. */
@@ -1627,32 +1645,29 @@ export default class SwarmStudio extends View {
     // "+ Spawn" is a button in the bar (every smith gets its own room, so there is no free desk to put it on).
     const openSpawn = (_e, cx) => { this.spawnOpen = true; cx.notify(); };
 
-    const barPill = (id, label, onClick) => h_flex().id(id).h(16).px(6).items_center().rounded(5).cursor_pointer()
-      .bg("#12151fee").border_1().border_color("#384152").text_size(9.5).font_medium().text_color("#cbd5e1")
+    const barPill = (id, label, onClick) => h_flex().id(id).h(28).px(11).flex_none().items_center().rounded(99).cursor_pointer()
+      .border_1().border_color("#384152").text_size(12).font_medium().text_color("#cbd5e1")
       .hover((h) => h.border_color(p.accent).text_color("#ffffff"))
       .on_click(onClick).child(label);
-    const bar = h_flex().id("hall-bar").w_full().h(BAR_PT).flex_none().px(8).gap(6).items_center()
-      .child(div().flex_1().min_w(0).truncate().text_size(10).text_color("#8892a8")
-        .child(st.now))
+    const bar = h_flex().id("hall-bar").w_full().h(40).flex_none().pl(14).pr(10).gap(8).items_center()
+      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color("#8892a8")
+        .child(st.now || (st.stats.working ? `${st.stats.working} ${st.stats.working === 1 ? "agent" : "agents"} at work` : "")))
       .when(hall.overflow.length > 0, (el) => el.child(div().id("hall-overflow").h(16).px(6).flex().items_center().rounded(5)
         .bg("#0d1018dd").border_1().border_color(p.border).text_size(9.5).text_color("#cbd5e1").child(`+${hall.overflow.length} more`)))
       .when(Boolean(pause.bar), (el) => el.child(pause.bar))
-      .when(!st.readOnly, (el) => el.child(barPill("hall-spawn", "+ Spawn", openSpawn)))
-      .child(div().flex_none().w(150).child(this.renderPlanPopover(st, p)));
+      .when(!st.readOnly && this.widthPt >= HEAD_WIDE, (el) => el.child(barPill("hall-spawn", "+ Spawn", openSpawn)))
+      .child(div().flex_none().w(this.widthPt < HEAD_WIDE ? 104 : 150).child(this.renderPlanPopover(st, p)));
 
     const hallEl = div().id("studio-stage").relative().w(stageW).h(hall.hallH).flex_none().overflow_hidden().bg("#1c120b")
       .children(houseEls(L, { rooms, writing: this.writing, reduced: this.reduceMotion }))
       .children(mapScreens(L, rooms.orchestrator?.map))
       .child(this.people || this.renderPeople());
-    const stage = L.scroll
-      ? div().id("hall-scroll").w(stageW).h(hall.viewH).overflow_y_scroll().child(hallEl)
-      : div().id("hall-view").w(stageW).h(hall.viewH).overflow_hidden().child(hallEl);
-
-    return v_flex().id("studio-stage-wrap").w_full().bg("#0a0c12").border_b(1).border_color(p.border)
+    return v_flex().id("studio-stage-wrap").w_full().flex_1().min_h(0).bg("#0a0c12")
       .child(bar)
       .children(sides.show ? [tabRow(sides, this.house, (id, cx) => { this.enterHouse(id); this.paint(cx); this.wakePanel?.(); })] : [])
       .children(pause.line ? [pause.line] : [])
-      .child(h_flex().w_full().justify_center().child(stage));
+      .child(h_flex().w_full().flex_1().min_h(0).items_center().justify_center()
+        .child(div().id("hall-scroll").w(stageW).h_full().max_h(hall.hallH).overflow_y_scroll().child(hallEl)));
   }
 
   /**
@@ -1785,9 +1800,54 @@ export default class SwarmStudio extends View {
         .child(this.pill("open-atelier", "Open in Atelier", false, p, () => this.openInAtelier(d), { small: true })));
   }
 
+  /** Studio, Plan or Tabs at the height of the line. It gives way before the chat when the panel is low, and has all the space without it. */
+  renderStage(st, p) {
+    const alone = this.chatFolded(st.swarmId), zoom = settings()?.zoom || 1;
+    return v_flex().id("stage").w_full().overflow_hidden().min_h(96).flex_basis(stageHeight(this.chatBoxes)).flex_grow(alone ? 1 : 0).flex_shrink(1000)
+      .on_size_change((size) => { this.stagePt = size.height / zoom; })
+      .child(this.viewMode === "plan" ? this.renderPlanStage(st, p) : this.viewMode === "tabs" ? renderTabs(st.swarmId, p, st.allNodes).flex_1().min_h(0) : this.renderStudioStage(st, p));
+  }
+
+  /**
+   * The line above the chat: 13 points to take hold of, over the edge between the two. The kit's own resizable parts would
+   * break on a panel that is stopped halfway, so the drag is followed here, in the whole window and only while it lasts.
+   */
+  renderLine(st, p) {
+    if (isHidden(this.chatBoxes, st.swarmId) || stageHidden(this.chatBoxes, st.swarmId)) return [];
+    const color = this.drag || this.lineHot ? p.accent : null, y = (e) => e.position.y / (settings()?.zoom || 1);
+    const drop = (cx) => {
+      const { moved } = this.drag ?? {};
+      if (moved) this.moveLine(stageHeight(this.chatBoxes), true, cx);
+      this.drag = null;
+      cx.notify();
+    };
+    const step = { up: -20, down: 20 };
+    return [div().absolute().left(0).top(-6).w_full().h(13)
+      .child(base.Button.new("stage-line").tab_index(0).role("splitter").accessibility_label("Line above the chat. Press Up or Down to move it").size_full()
+        .border_1().border_color(NONE).focus((s) => s.border_color(p.accent))
+        .on_key_down((e, cx) => { if (step[e.key]) { cx.stop_propagation?.(); this.moveLine((this.stagePt || stageHeight(this.chatBoxes)) + step[e.key], true, cx); } }))
+      .child(div().id("stage-line-press").absolute().inset_0().cursor_row_resize()
+        .on_hover((hot, cx) => { this.lineHot = hot; cx.notify(); })
+        .on_mouse_down("left", (e, cx) => {
+          cx.stop_propagation?.();
+          this.drag = { y: y(e), h: this.stagePt || stageHeight(this.chatBoxes), chat: this.feedScroll.viewport_size().height, moved: false };
+          cx.notify();
+        })
+        .when(Boolean(this.drag), (el) => el
+          .on_window_mouse_move((e, cx) => {
+            if (!this.drag) return;
+            if (e.pressed_button !== "left") return drop(cx); // it was let go of outside the window
+            const by = y(e) - this.drag.y;
+            if (!this.drag.moved && Math.abs(by) < 3) return;
+            this.drag.moved = true;
+            this.moveLine(this.drag.h + by, false, cx);
+          })
+          .on_window_mouse_up("left", (_e, cx) => { if (this.drag) drop(cx); }))
+        .child(div().absolute().left(0).right(0).top(6).h(1).bg(color ?? p.edge))
+        .child(h_flex().absolute().left(0).right(0).top(4).justify_center().child(div().w(36).h(5).rounded(3).bg(color ?? "#7b7d82"))))];
+  }
+
   renderPlanStage(st, p) {
-    const stageW = Math.max(300, Math.min(STAGE_W * 3, Math.round(this.widthPt)));
-    const stageH = Math.round(STAGE_H * stageW / STAGE_W);
     const brief = this.planText == null ? planBriefMarkdown(st.goal, st.tasks) : "";
     const note = this.planPath && this.planText == null ? `*Could not read ${this.planPath}${brief ? "; showing the quest brief" : ""}.*\n\n` : "";
     const body = this.planLoading() ? div().id("plan-loading").text_size(12).text_color(p.muted).child("Loading the plan…") : this.planText != null || note || brief
@@ -1802,7 +1862,7 @@ export default class SwarmStudio extends View {
     }
     const content = model.current.kind === "design" ? this.renderDesignDoc(st, p, model.current) : div().px(16)
       .child(model.current.kind !== "report" ? body : waits.report != null ? TextView.markdown("report-md", waits.report).selectable() : div().id("report-far").text_size(12).text_color(p.muted).child("The report is further up in the chat."));
-    return v_flex().id("plan-stage-wrap").w_full().h(stageH).bg("#0c0e14").border_b(1).border_color(p.border)
+    return v_flex().id("plan-stage-wrap").w_full().flex_1().min_h(0).bg("#0c0e14")
       .child(this.renderDocPicker(st, p, model, waits))
       .child(div().id("plan-scroll").w_full().flex_1().min_h(0).overflow_y_scroll().py(4)
         .on_scroll_wheel((_e, cx) => { if (this.planNote) { this.planNote = false; cx.notify(); } }).child(content));
@@ -1886,6 +1946,7 @@ export default class SwarmStudio extends View {
 
   // Two rows with two looks: round chips only FILTER the feed; square buttons ACT on the focused agent.
   renderFilterBar(st, p) {
+    const narrow = this.widthPt < 368, away = stageHidden(this.chatBoxes, st.swarmId), { done, total } = st.list;
     const chip = (id, label, active, color, onClick) => {
       const c = color || p.accent;
       return h_flex().id(id).h(22).px(9).items_center().rounded_full().cursor_pointer()
@@ -1924,7 +1985,7 @@ export default class SwarmStudio extends View {
       .bg(p.surface).text_size(12).font_medium().text_color(sel ? sel.providerMeta.color : p.fg)
       .hover((h) => h.bg(p.raised))
       .child(sel ? iconOf(sel) : everyoneIcon())
-      .child(sel ? sel.displayName : `Everyone (${st.posts.length})`)
+      .child(sel ? sel.displayName : narrow ? "Everyone" : `Everyone (${st.posts.length})`)
       .child(div().text_size(10).text_color(p.dim).child("▾"));
     const menu = v_flex().id("agent-menu").w(260).p(4).gap(1).rounded(8).bg(p.surface).border_1().border_color(p.border).shadow_lg()
       .child(option("flt-all", this.filter === "all", everyoneIcon(), "Everyone", `${st.posts.length} posts`, pick("all")))
@@ -1933,7 +1994,15 @@ export default class SwarmStudio extends View {
     const picker = Popover.new("agent-menu-popover").anchor("top_left").open(this.agentMenuOpen)
       .on_open_change((open, cx) => { this.agentMenuOpen = open; cx.notify(); })
       .trigger(trigger).content(menu);
-    const planChip = chip("toggle-steps", st.list.total ? `Plan ${st.list.done}/${st.list.total} steps` : "Plan", this.stepsOpen, "#34d399", (cx) => { this.stepsOpen = !this.stepsOpen; cx.notify(); });
+    // The step list hangs from the house's own bar; where that isn't shown, from this button.
+    const flip = (cx) => { this.stepsOpen = !this.stepsOpen; cx.notify(); }, inHouse = this.viewMode === "studio" && !away;
+    const stepsChip = chip("toggle-steps", !total ? "Plan" : narrow ? `${done}/${total}` : `Plan ${done}/${total} steps`, this.stepsOpen, "#34d399", inHouse ? flip : () => {})
+      .role("button").accessibility_label(total ? `Plan, ${done} of ${total} steps done` : "Plan");
+    const planChip = inHouse ? stepsChip : Popover.new("steps-popover").anchor("top_right").open(this.stepsOpen)
+      .on_open_change((open, cx) => { this.stepsOpen = open; cx.notify(); }).trigger(stepsChip).content(this.stepsOpen ? this.renderStepList(st, p) : div());
+    const foldText = `${away ? "Show" : "Hide"} ${this.viewMode}`;
+    const foldChip = isHidden(this.chatBoxes, st.swarmId) ? null : quietButton({ div }, "stage-fold", base.Button.new("stage-fold").tab_index(0).accessibility_label(foldText).flex().h(28).px(8).items_center().rounded(8)
+      .border_1().border_color(NONE).focus((s) => s.border_color(p.accent)).text_size(11.5).font_medium().text_color(p.muted).hover((s) => s.text_color(p.fg)).child(foldText), (cx) => this.showStage(away, cx)).flex_none();
     const talkTint = st.allNodes.find((n) => n.name === this.chip)?.providerMeta.color || p.accent;
     const talkChip = h_flex().id("talking-with").h(24).pl(9).pr(6).gap(5).items_center().rounded(12).cursor_pointer()
       .bg(hexAlpha(talkTint, 0.14)).border_1().border_color(hexAlpha(talkTint, 0.4)).text_size(11).font_medium().text_color(talkTint)
@@ -1947,7 +2016,7 @@ export default class SwarmStudio extends View {
         .child(h_flex().id("swarm-actions-pill").h(28).rounded(8).border_1().border_color(p.border).bg(p.surface).items_center().overflow_hidden().children(segments))
         .child(div().flex_1())
         .when(Boolean(this.liveChip(st)) && this.chip !== "all", (el) => el.child(talkChip))
-        .child(planChip));
+        .child(planChip).children(foldChip ? [foldChip] : []));
 
     const f = this.filter !== "all" ? st.focused : null;
     if (!f) return barOf([picker]);
@@ -2198,10 +2267,16 @@ export default class SwarmStudio extends View {
     const folded = this.chatFolded(st.swarmId);
     return v_flex().id("swarm-board-feed").min_h(0).w_full()
       .when(folded, (el) => el.flex_none().h(0))
-      .when(!folded, (el) => el.flex_1())
+      .when(!folded, (el) => el.flex_grow(1).flex_shrink(1).flex_basis(120))
       .opacity(hidden ? 0 : 1)
       .when(!this.reduceMotion, (el) => el.transition("opacity", { duration: 200, easing: "ease-out" }))
       .overflow_y_scrollbar().track_scroll(this.feedScroll)
+      // The line, a question or the studio takes room from the chat: who reads the newest post keeps seeing it.
+      .on_size_change((size) => {
+        const now = size.height / (settings()?.zoom || 1), was = this.feedPt;
+        this.feedPt = now;
+        if (now < was && rows.length && !folded && this.feedScroll.offset().y + was >= this.feedScroll.content_size().height - 1) this.feedScroll.scroll_to_item(rows.length - 1);
+      })
       .children(items);
   }
 
@@ -2327,9 +2402,9 @@ export default class SwarmStudio extends View {
         .text_size(11).font_semibold().text_color(p.fg).child(putBack)))
       .when(st.empty, (el) => el.child(this.renderEmpty(st, p)))
       .when(!st.empty, (el) => el
-        .child(this.viewMode === "plan" ? this.renderPlanStage(st, p) : this.viewMode === "tabs" ? renderTabs(st.swarmId, p, st.allNodes) : this.renderStudioStage(st, p))
+        .children(stageHidden(this.chatBoxes, st.swarmId) ? [] : [this.renderStage(st, p)])
         .children(spawnDrawer ? [spawnDrawer] : [])
-        .child(this.renderFilterBar(st, p))
+        .child(div().relative().w_full().flex_none().child(this.renderFilterBar(st, p)).children(this.renderLine(st, p)))
         .child(this.renderBoardFeed(st, p))
         .children(this.renderNeedsYou(st, p))
         .children(composer ? [composer] : []));
