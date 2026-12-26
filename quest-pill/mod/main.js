@@ -318,11 +318,15 @@ export default class QuestPill extends View {
     const chevron = Button.new("qp-toggle").tab_index(0).accessibility_label([bar.word, text, counts, open ? "open" : "closed"].filter(Boolean).join(", "))
       .flex().items_center().justify_center().w(22).h(22).rounded(6).border_1().border_color("#00000000").focus((s) => s.border_color(t.accent))
       .child(svg(`mods/quest-pill/chevron-${open ? "up" : "down"}.svg`).size(14).flex_none().text_color(quiet));
+    // Before the building there are no steps to count: the marks are the stages.
+    const stages = list.is === "ok" && !list.total && bar.kind === "work" ? h_flex().gap(3).flex_none().children(list.groups.flatMap((g) => g.rows).map((r, i) => div().id(`qp-stage-${i}`).w(16).h(4).rounded(2)
+      .bg(r.mark === "todo" ? bestOf(bg, 3, [t.dim, t.muted, t.foreground]) : bestOf(bg, 3, [t.done, t.foreground])).when(r.mark === "now", (e) => e.opacity(0.7)))) : null;
     const head = h_flex().id("qp-row").w_full().h(ROW_H).items_center().pr(actW ? EDGE_PAD : 0).gap(4)
       .child(h_flex().id("quest-pill").flex_1().min_w(0).h(ROW_H).pl(11).pr(5).gap(9).items_center().cursor_pointer().on_click((_e, cx) => toggle(cx))
         .child(div().id("qp-dot").w(7).h(7).rounded(99).flex_none().bg(dot))
         .child(div().flex_none().max_w(wordMost).truncate().text_size(12).font_semibold().text_color(t.foreground).child(bar.word))
         .child(div().id("qp-text").min_w(0).when(open, (e) => e.flex_1()).when(!open, (e) => e.flex_shrink(1000)).truncate().text_size(11.5).text_color(quiet).child(text))
+        .children(stages && width >= NO_BAR_W ? [stages] : [])
         .children(count && width >= NO_BAR_W ? [div().flex_none().child(stepsBar(KIT, t, list, ONE_BAR_W))] : [])
         .children(count ? [div().id("qp-count").flex_none().text_size(11.5).text_color(quiet).child(count)] : [])
         .child(quietButton(KIT, "qp-toggle", chevron, toggle).flex_none()))

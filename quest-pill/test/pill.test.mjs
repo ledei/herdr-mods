@@ -345,6 +345,19 @@ test("the bar says which stage the quest is in, from the first agent to the repo
   } finally { hooks.deregister(); }
 });
 
+test("while the agents read, four marks in the bar say which stage it is; none when something waits for you or the chat is narrow", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    const marks = (q) => { const out = [], el = show(view, cx, q); for (let i = 0; i < 9; i++) { const n = byId(el, `qp-stage-${i}`); if (n) out.push(n.calls.find((c) => c[0] === "opacity")?.[1] === 0.7 ? "now" : num(n, "bg") === "#done" ? "done" : "todo"); } return out; };
+    assert.deepEqual(marks(STAGE("archive")), ["now", "todo", "todo", "todo"]);
+    assert.deepEqual(marks(STAGE("council")), ["done", "now", "todo", "todo"]);
+    assert.deepEqual(marks(STAGE("archive", { plan: { recipe: "question" } })), ["now", "todo"]);
+    assert.deepEqual(marks(STAGE("council", PLAN_WAITS)), []);
+    assert.deepEqual(marks(LIST({ tasks: STEPS("done", "run") })), [], "the steps have their own");
+    assert.deepEqual(await at(320, () => marks(STAGE("archive"))), []);
+  } finally { hooks.deregister(); }
+});
+
 test("before the building the open bar lists the stages, with what is done, what is on, and what waits for you", async () => {
   const { view, cx, hooks } = await setup();
   try {
