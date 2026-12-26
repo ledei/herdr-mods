@@ -1151,13 +1151,14 @@ export function classifyPost(post) {
 }
 
 /**
- * The questions still waiting for the person: what decisionsOf calls open. Not answered, and no newer question stands for it
- * (another `adds`, or another `reopen` of the same side quest).
+ * The questions still waiting for the person: what decisionsOf (lib/decisions.mjs) calls open. Not answered, no newer question
+ * stands for it (another `adds`, or another one about the same side quest or design), and no design from before the plan was approved.
  */
 function openAsks(list) {
-  const standsFor = (n, q) => n.seq > q.seq && Boolean((n.decision.adds && q.decision.adds) || (n.decision.reopens && n.decision.reopens.quest === q.decision.reopens?.quest));
-  const asks = new Map(list.filter((p) => p?.decision?.kind === "ask").map((p) => [p.seq, p])), answered = new Set(list.filter((p) => p?.decision?.kind === "answered").map((p) => p.decision.answers));
-  return [...asks.values()].filter((q) => !answered.has(q.seq) && ![...asks.values()].some((p) => standsFor(p, q)));
+  const same = (a, b) => (a.adds && b.adds) || (a.reopens && a.reopens.quest === b.reopens?.quest) || (a.design && a.design.board === b.design?.board && a.design.canvas === b.design.canvas);
+  const asks = [...new Map(list.filter((p) => p?.decision?.kind === "ask").map((p) => [p.seq, p])).values()], answered = new Set(list.filter((p) => p?.decision?.kind === "answered").map((p) => p.decision.answers));
+  const approved = Math.max(0, ...list.filter((p) => p?.kind === "approved").map((p) => p.seq));
+  return asks.filter((q) => !answered.has(q.seq) && !(q.decision.design && approved > q.seq) && !asks.some((n) => n.seq > q.seq && same(n.decision, q.decision)));
 }
 
 /** `open`: questions still waiting that are older than `posts`, as the snapshot sends them beside it. */

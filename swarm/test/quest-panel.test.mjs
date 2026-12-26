@@ -8,8 +8,9 @@ import module from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { createServer } from "../bin/herdr-swarm.mjs";
+import { decisionsOf } from "../lib/decisions.mjs";
 import { houses, sideView } from "../mod/side-view.js";
-import { buildStudioViewState, gateOf } from "../mod/view-state.js";
+import { buildStudioViewState, filterBoardPosts, gateOf } from "../mod/view-state.js";
 
 const ON = { on_click: "click", on_hover: "hover", on_mouse_down: "down", on_window_mouse_move: "move", on_window_mouse_up: "up", on_size_change: "size", on_scroll_wheel: "wheel", on_key_down: "key", on_open_change: "open" };
 function makeEl(kind, arg) {
@@ -863,4 +864,21 @@ test("a poll in one chat leaves the bars of other chats' live quests alone, and 
   assert.deepEqual(now["t5|/b"], bar("q2"));
   assert.equal(now["t6|/c"], undefined);
   assert.equal(Object.values(now).filter((q) => q.swarmId === "q1").length, 1);
+});
+
+test("only a question that the tools call open stands at the end of the chat", () => {
+  const post = (seq, kind, decision, more = {}) => ({ seq, ts: seq, from: "coordinator", to: ["all"], kind, text: `post ${seq}`, ...(decision ? { decision } : {}), ...more });
+  const ask = (seq, more) => post(seq, "decision", { kind: "ask", what: "What?", why: "Yours", default: "Nothing", ...more });
+  const person = (seq, text) => post(seq, "message", null, { from: "user", as_person: true, text }), answered = (seq, n) => post(seq, "decision", { kind: "answered", answers: n });
+  const design = (board) => ({ design: { board, canvas: "/c" } });
+  const boards = {
+    "one answered, one open": [[ask(1), ask(2), person(3, "#1 yes"), answered(4, 1)], [2]],
+    "words that are no answer": [[ask(1, { reopens: { quest: "a" } }), person(2, "#1 maybe")], [1]],
+    "a design asked about again": [[ask(1, design("A.html")), ask(2, design("B.html")), ask(3, design("A.html"))], [2, 3]],
+    "a design, and then the plan was approved without a word about it": [[ask(1, design("A.html")), ask(2), post(3, "approved")], [2]],
+  };
+  for (const [name, [posts, open]] of Object.entries(boards)) {
+    assert.deepEqual(decisionsOf(posts).open.map((q) => q.seq), open, `${name}: the tools`);
+    assert.deepEqual(filterBoardPosts(posts).filter((p) => p.waits).map((p) => p.seq), open, `${name}: the chat`);
+  }
 });
