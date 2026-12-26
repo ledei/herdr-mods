@@ -261,6 +261,16 @@ test("ask: a marking over several parts is one quote, and it is lit in the plan"
   assert.deepEqual(views(tree(view)).flatMap((v) => v.lit).map((x) => x.trim()), ["Every colour gets a **dark** partner.", "### Step 2: The switch", "Three choices"]);
 });
 
+test("ask: two places under one heading are two quotes, and the same place twice is one", async () => {
+  const view = await open();
+  for (const words of ["Three choices", "choices", "Three choices"]) await ask(view, words);
+  type(view, "are these the same?");
+  view.sendBoardPost(cx);
+  await rest();
+  const about = 'About "Step 2: The switch" in the plan:\n> ';
+  assert.equal(posts()[0].at(-1), `${about}Three choices\n\n${about}choices\n\nare these the same?`);
+});
+
 test("ask: with a quote the message goes to the coordinator alone, also when they type a name or chose one; without it all is as before", async () => {
   const view = await open();
   const line = () => textOf(byId(tree(view), "comp-wakes"));
@@ -497,6 +507,9 @@ test("diagram: it is made and opened in a tab of its own; pressed again it is th
   await press(view, "open-diagram");
   await settle();
   assert.deepEqual(side.asks.slice(2).map((a) => a.op), ["new"]);
+  view.openCanvas("/c/mode", cx); // the drawing still loads in front: that tab is no answer to another canvas
+  await settle();
+  assert.deepEqual(side.asks.slice(3).map((a) => [a.op, a.canvas]), [["new", "/c/mode"]]);
 });
 
 test("diagram: while it is made Send and Approve go on working, and a second press does not start it twice", async () => {
