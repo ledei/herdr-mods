@@ -1582,14 +1582,14 @@ export default class SwarmStudio extends View {
   decide(st, cx, anyway = false, extra = {}) {
     const line = this.mayDecide(st);
     if (!line) return;
+    if (line.kind === "report") return this.closeQuest(st, "report", extra, cx, anyway);
     if (!anyway && this.unsentIn(st)) {
-      this.unsent = { of: `${st.swarmId}|${line.kind}`, extra };
+      this.unsent = { of: `${st.swarmId}|${line.kind}` };
       cx.notify();
       return;
     }
     if (line.kind === "plan") this.approvePlan(st, cx);
-    else if (line.kind === "design") this.approveDesign(st, cx);
-    else this.closeQuest(st.swarmId, extra, cx);
+    else this.approveDesign(st, cx);
     this.unsent = null;
   }
 
@@ -1862,8 +1862,14 @@ export default class SwarmStudio extends View {
   /**
    * Stop everyone and remove the quest; its records are copied first. When that copy fails nobody is stopped, the words
    * are kept for a card, and only then can the person close without the copy (`extra.withoutRecord`).
+   * Every button that closes comes here, and none closes over words of theirs that are not sent: `where` it was pressed ("report",
+   * the line at the top, or "card") then asks, and its "without it" comes back with `anyway` and the same `extra`.
    */
-  closeQuest(swarmId, extra, cx) {
+  closeQuest(st, where, extra, cx, anyway = false) {
+    if (this.busyAction) return;
+    const swarmId = st.swarmId, unsent = !anyway && this.unsentIn(st);
+    this.unsent = unsent ? { of: `${swarmId}|${where}`, extra } : null;
+    if (unsent) return cx.notify();
     this.runSwarmCall("swarm_kill", { swarm_id: swarmId, name: "all", ...extra }, "Wrap up", cx, (data) => {
       this.forgetNotClosed(swarmId);
       const said = data?.notSaved ? `Not saved: ${data.notSaved}` : data?.record?.dir ? `Records saved in ${data.record.dir}${data.record.note ? ` (${data.record.note})` : ""}` : null;
@@ -1888,11 +1894,6 @@ export default class SwarmStudio extends View {
 
   /** The failed copy, from this panel or from the quest pill. "Close without saving" is never the first button. */
   renderNotClosed(st, p, failed) {
-    const of = `${st.swarmId}|card`, unsent = this.unsent?.of === of && this.unsentIn(st), face = `${of}|${unsent}`;
-    this.nextFaces.close = face;
-    const resting = rests(this.onScreen.close, face, Date.now()), words = unsent ? "Your message is not sent yet. Send it first, or the quest ends without it." : failed.text;
-    // The two choices stand where "Try again" and "Close without saving" stood: the second press of a double press is none of them.
-    const choice = (id, label, active, press) => this.pill(id, label, active, p, (cx) => { if (!rests(this.onScreen.close, face, Date.now())) press(cx); }, active ? { color: "#34d399" } : {}).opacity(resting ? 0.45 : 1);
     return div().id("not-closed").w_full().flex_none().px(10).pt(6).child(
       v_flex().w_full().px(10).py(8).gap(6).rounded(12).bg(p.card).border_1().border_color(hexAlpha("#f87171", 0.5)).shadow_sm()
         .child(h_flex().gap(7).items_center()
@@ -1901,17 +1902,25 @@ export default class SwarmStudio extends View {
             .border_1().border_color(hexAlpha(p.border, 0.85)).bg(p.surface).text_color(p.muted)
             .hover((h) => h.bg(p.raised).text_color(p.fg)).accessibility_label("Hide").tooltip("Hide")
             .on_click((_e, cx) => { this.forgetNotClosed(st.swarmId); cx.notify(); }).child(svg("mods/swarm/assets/icons/close.svg").size(12).flex_none())))
-        .child(div().id("not-closed-words").role("alert").accessibility_label(words).text_size(11.5).text_color(p.fg).child(words))
-        .child(unsent ? h_flex().gap(6).justify_end()
-          .child(choice("close-anyway", "Close without it", false, (cx) => { const { extra } = this.unsent; this.unsent = null; this.closeQuest(st.swarmId, extra, cx); }))
-          .child(unsent === "held" ? choice("close-back", "Put back", true, (cx) => this.putBack(st.swarmId, cx)) : choice("close-send", "Send it", true, (cx) => this.sendBoardPost(cx)))
-        : h_flex().gap(6).justify_end()
-          .child(this.pill("close-again", "Try again", true, p, (cx) => this.closeQuest(st.swarmId, {}, cx), { color: "#34d399" }))
-          .when(failed.noRecord !== false, (row) => row.child(this.pill("close-without-saving", "Close without saving", false, p, (cx) => {
-            if (!this.unsentIn(st)) return this.closeQuest(st.swarmId, { withoutRecord: true }, cx);
-            this.unsent = { of, extra: { withoutRecord: true } };
-            cx.notify();
-          })))));
+        .child(div().id("not-closed-words").role("alert").accessibility_label(failed.text).text_size(11.5).text_color(p.fg).child(failed.text))
+        .child(h_flex().gap(6).justify_end()
+          .child(this.pill("close-again", "Try again", true, p, (cx) => this.closeQuest(st, "card", {}, cx), { color: "#34d399" }))
+          .when(failed.noRecord !== false, (row) => row.child(this.pill("close-without-saving", "Close without saving", false, p, (cx) => this.closeQuest(st, "card", { withoutRecord: true }, cx))))));
+  }
+
+  /** In place of the card whose button would close the quest over words of theirs that are not sent: `kind`, see unsentIn. */
+  renderCloseUnsent(st, p, kind) {
+    const face = `${st.swarmId}|${kind}`, resting = rests(this.onScreen.close, face, Date.now());
+    this.nextFaces.close = face;
+    // It stands where the button they pressed stood: the second press of a double press chooses nothing.
+    const choice = (id, label, active, press) => this.pill(id, label, active, p, (cx) => { if (!rests(this.onScreen.close, face, Date.now())) press(cx); }, active ? { color: "#34d399" } : {}).opacity(resting ? 0.45 : 1);
+    return div().id("close-unsent").w_full().flex_none().px(10).pt(6).child(
+      v_flex().w_full().px(10).py(8).gap(6).rounded(12).bg(p.card).border_1().border_color(hexAlpha("#f87171", 0.5)).shadow_sm()
+        .child(div().text_size(12.5).font_semibold().text_color(p.fg).child("Your message is not sent yet"))
+        .child(div().role("alert").text_size(11.5).text_color(p.fg).child("Send it first, or the quest ends without it."))
+        .child(h_flex().gap(6).justify_end()
+          .child(choice("close-anyway", "Close without it", false, (cx) => this.closeQuest(st, "card", this.unsent?.extra, cx, true)))
+          .child(kind === "held" ? choice("close-back", "Put back", true, (cx) => this.putBack(st.swarmId, cx)) : choice("close-send", "Send it", true, (cx) => this.sendBoardPost(cx)))));
   }
 
   /** The Plan tab's document picker (design: QuestPlanDocs.dc.html): file icon, open doc, chevron, and "plan.md · N designs approved". */
@@ -2422,8 +2431,10 @@ export default class SwarmStudio extends View {
     const hidden = shared(WRAP_HIDDEN) ?? {};
     const failed = this.closeFailed(st.swarmId);
     if (st.waits?.kind === "report") return cards; // the line at the top says it, and has the button
-    if (failed) cards.push(this.renderNotClosed(st, p, failed));
-    else if (lines && !wrapUpHidden(hidden[st.swarmId], lines)) {
+    const ends = lines && !wrapUpHidden(hidden[st.swarmId], lines), unsent = this.unsent?.of === `${st.swarmId}|card` && this.unsentIn(st);
+    if (unsent && (failed || ends)) cards.push(this.renderCloseUnsent(st, p, unsent));
+    else if (failed) cards.push(this.renderNotClosed(st, p, failed));
+    else if (ends) {
       const clean = lines.every((x) => x.ok);
       const hide = () => setShared(WRAP_HIDDEN, { ...(shared(WRAP_HIDDEN) ?? {}), [st.swarmId]: wrapUpSeen(lines) });
       cards.push(div().id("wrap-up").w_full().flex_none().px(10).pt(6).child(
@@ -2442,7 +2453,7 @@ export default class SwarmStudio extends View {
             .child(div().text_size(11.5).text_color(n.ok ? "#34d399" : "#fbbf24").child(n.state))))
           .child(h_flex().gap(6).justify_end()
             .child(this.pill("wrapup-stop", clean ? "Stop everyone and clean up" : "Stop everyone", true, p,
-              (cx) => this.closeQuest(st.swarmId, {}, cx), { color: "#34d399" })))));
+              (cx) => this.closeQuest(st, "card", {}, cx), { color: "#34d399" })))));
     }
     return cards;
   }

@@ -556,25 +556,58 @@ test("approve: Complete without saving stops over words that are not sent, and t
   }
 });
 
-test("approve: Close without saving on the card stops the same way", async () => {
-  for (const [what, write, button] of UNSENT) {
-    const view = await open(quest({ plan: { stage: "forge", council: null } }));
-    view.notClosed = { swarmId: "q1", text: "The copy failed", noRecord: true };
-    write(view);
-    await press(view, "close-without-saving");
-    assert.deepEqual(kills(), [], what);
-    assert.match(textOf(byId(tree(view), "not-closed")), new RegExp(`Your message is not sent yet\\. Send it first, or the quest ends without it\\. Close without it ${button}$`), what);
-    await press(view, "close-anyway");
-    assert.deepEqual(kills(), [], "it rests first");
-    await pass(1100);
-    if (button === "Put back") { await press(view, "close-back"); assert.equal(view.composerInput.value(), "one more"); tree(view); await pass(1100); }
-    await press(view, "close-anyway");
-    assert.deepEqual(kills(), [{ swarm_id: "q1", name: "all", withoutRecord: true }], what);
-  }
-  const view = await open(quest({ plan: { stage: "forge", council: null } }));
-  view.notClosed = { swarmId: "q1", text: "The copy failed", noRecord: true };
-  await press(view, "close-without-saving");
-  assert.equal(kills().length, 1, "nothing unsent: as before");
+/** Everyone is done, in a quest from before the stages: the wrap-up card with "Stop everyone". `failed`: the card of a close that was refused. */
+const ended = async (failed) => {
+  const view = await open(quest({ plan: { stage: undefined, council: null }, members: { build: agent("builder", { status: "done" }) }, planSteps: [{ id: 1, title: "The colours", workers: ["build"], status: "done" }], posts: [{ seq: 1, ts: 1, from: "build", to: ["coordinator"], kind: "done", text: "In." }] }));
+  if (failed) view.notClosed = { swarmId: "q1", text: "The copy failed", noRecord: true };
+  return view;
+};
+const settled = async (view) => { tree(view); await pass(1100); };
+
+for (const [id, label, failed, extra] of [["close-without-saving", "Close without saving", true, { withoutRecord: true }], ["close-again", "Try again", true, {}], ["wrapup-stop", "Stop everyone", false, {}]]) {
+  test(`approve: "${label}" on its card doesn't close the quest over words that are not sent`, async () => {
+    for (const [what, write, button] of UNSENT) {
+      const view = await ended(failed);
+      write(view);
+      await press(view, id);
+      assert.deepEqual(kills(), [], what);
+      assert.match(textOf(byId(tree(view), "close-unsent")), new RegExp(`^Your message is not sent yet Send it first, or the quest ends without it\\. Close without it ${button}$`), what);
+      assert.equal(byId(tree(view), id), null, "one card, not two");
+      await press(view, "close-anyway");
+      assert.deepEqual(kills(), [], "it rests first");
+      await pass(1100);
+      await press(view, "close-anyway");
+      assert.deepEqual(kills(), [{ swarm_id: "q1", name: "all", ...extra }], what);
+    }
+    const view = await ended(failed);
+    await press(view, id);
+    assert.equal(kills().length, 1, "nothing unsent, as before");
+  });
+}
+
+test("approve: Send it and Put back on the card do that, and close nothing", async () => {
+  let view = await ended(true);
+  type(view, "one more");
+  await press(view, "close-again");
+  await settled(view);
+  await press(view, "close-send");
+  assert.deepEqual([posts().length, kills(), byId(tree(view), "close-unsent")], [1, [], null]);
+  assert.ok(byId(tree(view), "close-again"), "the card is back");
+  view = await ended(true);
+  view.notSent.set("q1", { text: "one more", quotes: [] });
+  await press(view, "close-again");
+  await settled(view);
+  await press(view, "close-back");
+  assert.deepEqual([view.composerInput.value(), kills()], ["one more", []]);
+});
+
+test("approve: going on without the words never goes round: when the copy fails, closing without saving ends it", async () => {
+  const view = await ended(false);
+  reply = (a) => (a[1] === "swarm_kill" && !a.at(-1).includes("withoutRecord") ? COPY_FAILED : null);
+  type(view, "one more");
+  for (const id of ["wrapup-stop", "close-anyway", "close-again", "close-anyway", "close-without-saving", "close-anyway"]) { await press(view, id); await settled(view); }
+  assert.deepEqual(kills().map((k) => Boolean(k.withoutRecord)), [false, false, true]);
+  assert.equal(view.closeFailed("q1"), undefined, "closed");
 });
 
 test("#1418: a send that fails after they picked another quest does not come back in that quest's box", async () => {
@@ -723,4 +756,17 @@ test("diagram: when it can't be made it says why, in words", async () => {
     assert.deepEqual(globalThis.__toasts.map((t) => [t.title, t.body]), [["The diagram could not be made", why]]);
     assert.equal(textOf(byId(tree(view), "open-diagram")), "Diagram", "it can be pressed again");
   }
+});
+
+test("Atelier: no tab is opened for a person who went to another space meanwhile", async () => {
+  const view = await open();
+  const side = sidePanel({ tabs: { "atelier:1": "/their/own" }, elsewhere: { "atelier:7": "/c/mode" }, active: "atelier:1" });
+  reply = inBox("");
+  view.openCanvas("/c/mode", cx);
+  await pass(300);
+  await rest();
+  assert.equal(side.asks.length, 1, "the saved tab is tried");
+  globalThis.__shared["panel.active"] = { space: "s2", atelier: null };
+  await settle();
+  assert.deepEqual(side.asks.map((a) => a.op), ["select"]);
 });
