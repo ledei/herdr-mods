@@ -256,7 +256,7 @@ test('wake: a late result and a failed case wake nobody: the coordinator gets a 
   await s.add('check-8', { step: '1' }, 'housec');
   await fault(s, a, 'check-8');
   await s.look();
-  assert.deepEqual([s.lane('checker')[0], s.owed().length, s.told(/Nobody is woken for step 1[^]*checker/)], ['todo', 0, 1]);
+  assert.deepEqual([s.lane('checker')[0], s.owed().length, s.told(/Nobody is woken for step 1[^]*checker/), s.told(/Nobody is woken/)], ['todo', 0, 1, 1], 'and nothing about the steps that are still open');
 
   const t = await running();
   const b = standIns(t);

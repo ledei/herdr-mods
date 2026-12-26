@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { setup } from './fake/side-run.mjs';
+import { decisionBlocks, decisionsOf } from '../lib/decisions.mjs';
 import { readDesigns } from '../lib/designs.mjs';
 import { swarmPaths } from '../lib/store.mjs';
 
@@ -124,8 +125,10 @@ test('design: it holds nothing up: the plan is approved without an answer, and a
   assert.equal(s.design('add', 'Menu').design.personPost, undefined, 'add as it was');
   const { question } = s.ask();
   assert.deepEqual((await s.call('swarm_propose')).failures ?? [], []);
+  assert.equal(decisionsOf(s.posts()).open.length, 1);
   await s.srv.approve(s.id);
   assert.equal(await s.ready(), null);
+  assert.deepEqual([decisionsOf(s.posts()).open, decisionBlocks(s.posts()).needsYou], [[], []], 'nothing is left to answer, also in the report');
   const yes = await s.says(`#${question} yes`);
   assert.throws(() => s.add(yes), /plan was approved[^]*without --person-post/);
   assert.throws(() => s.ask('Menu'), /plan is approved/);

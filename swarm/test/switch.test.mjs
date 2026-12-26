@@ -1155,3 +1155,9 @@ test('wake: what the person chose after an agent had finished comes before the b
   assert.equal(s.sent('build').split('came back to you').length, 2);
   assert.equal(s.switched().length, 1);
 });
+
+test('word: the report lists a switch as decided for the person only when they did not choose it', () => {
+  const post = (seq, more) => ({ seq, ts: seq, from: 'coordinator', kind: 'switched', text: `switch ${seq}`, ...more });
+  const { decided } = decisions.decisionBlocks([post(1, { decision: { person_post: 9 } }), post(2, {}), post(3, { decision: { provider: 'codex' } })], { switches: true });
+  assert.deepEqual(decided.map((l) => l.match(/^- #(\d+)/)[1]), ['2', '3']);
+});
