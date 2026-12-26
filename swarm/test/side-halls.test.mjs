@@ -694,7 +694,7 @@ test("panel: what an older session dropped and was put back is said in one line"
   assert.equal(byId(open().show(snap(undefined)), "plan-put-back"), null);
 }));
 
-test("panel: Close without saving shows only when the copy failed, is never first, and sends withoutRecord, never force", () => panel(async (open) => {
+test("panel: Close without saving shows only when the copy failed, is never first, and sends withoutRecord, never force", () => panel((open) => clock(async (later) => {
   const done = Object.fromEntries(Object.entries(TEAM()).map(([n, m]) => [n, { ...m, status: "killed" }]));
   const posts = Object.keys(done).map((n, i) => ({ seq: i + 1, from: n, kind: "done", text: "in", ts: 1 }));
   const p = open(), quest = snap(undefined, { members: done, posts, plan: { stage: "keep" } });
@@ -702,26 +702,30 @@ test("panel: Close without saving shows only when the copy failed, is never firs
   let tree = p.show(quest);
   assert.equal(byId(tree, "close-without-saving"), null);
   globalThis.__answer = answer({ ok: false, error: "Refusing to kill @t1: uncommitted changes." });
+  later(1);
   tree = await p.press(tree, "wrapup-stop");
   assert.equal(byId(tree, "close-without-saving"), null, "refused for another reason: the words and no such button");
   globalThis.__answer = answer({ ok: false, error: "Not closed: report.md could not be saved.", noRecord: true });
+  later(1);
   tree = await p.press(tree, "wrapup-stop");
   assert.match(textOf(byId(tree, "not-closed")), /Not closed: report\.md could not be saved\./);
   const buttons = ids(byId(tree, "not-closed")).filter((id) => id.startsWith("close-"));
   assert.deepEqual(buttons, ["close-again", "close-without-saving"]);
   globalThis.__answer = answer({ ok: true, data: { removed: true, notSaved: "report.md could not be saved" } });
+  later(1);
   await p.press(tree, "close-without-saving");
   assert.deepEqual(sent(), { swarm_id: "q1", name: "all", withoutRecord: true });
   assert.equal(globalThis.__toasts.at(-1).body, "Not saved: report.md could not be saved");
   globalThis.__answer = answer({ ok: true, data: { removed: true, record: { dir: "/notes/quests/q1" } } });
   tree = p.show(quest);
+  later(1);
   await p.press(tree, "wrapup-stop");
   assert.deepEqual(sent(), { swarm_id: "q1", name: "all" });
   assert.equal(globalThis.__toasts.at(-1).body, "Records saved in /notes/quests/q1");
   // The quest pill's failed copy arrives through shared state, also when not everyone is done.
   globalThis.__shared["swarm.notclosed"] = { swarmId: "q1", text: "Not closed: no folder takes the copy." };
   assert.ok(byId(open().show(snap(undefined)), "close-without-saving"));
-}));
+})));
 
 test("panel: a coordinator that reports comes to the map, the orchestrator walks to it, and both go back", () => panel(async (open) => {
   const p = open();
@@ -940,7 +944,7 @@ test("panel: a paused quest with damaged lists shows both, and offers Resume", (
   assert.deepEqual(globalThis.__ran.at(-1), ["resume", "q1", "--seen", "you"]);
 }));
 
-test("panel: a refused Close without saving keeps the card and shows the reason on it", () => panel(async (open) => {
+test("panel: a refused Close without saving keeps the card and shows the reason on it", () => panel((open) => clock(async (later) => {
   for (const from of ["panel", "pill"]) {
     globalThis.__shared = {};
     const p = open(), quest = snap(undefined);
@@ -954,6 +958,7 @@ test("panel: a refused Close without saving keeps the card and shows the reason 
       tree = p.view.render(p.cx);
     }
     globalThis.__answer = answer({ ok: false, error: "@t1 was not stopped: it has uncommitted changes." });
+    later(1);
     tree = await p.press(tree, "close-without-saving");
     assert.match(textOf(byId(tree, "not-closed")), /uncommitted changes/, `${from}: the reason stays on the card`);
     assert.equal(byId(tree, "close-without-saving"), null, "without the mark there is no such button");
@@ -961,10 +966,11 @@ test("panel: a refused Close without saving keeps the card and shows the reason 
     globalThis.__answer = OK;
     tree = p.show(quest);
     assert.match(textOf(byId(tree, "not-closed")), /uncommitted changes/, "the next poll leaves it");
+    later(1);
     tree = await p.press(tree, "close-again");
     assert.equal(byId(tree, "not-closed"), null, `${from}: gone once it closed`);
   }
-}));
+})));
 
 test("no step blinks while nobody in that side quest works", () => {
   assert.equal(screens({ sideQuests: [quest({ working: 0 })] }, WHO).bars.filter((b) => b.blink).length, 0);

@@ -179,7 +179,7 @@ const quest = ({ id = "q1", plan = {}, ...more } = {}) => ({
 /** Everything is built, and this report waits for the person. */
 const reported = (text) => quest({ planSteps: [{ id: 1, title: "The colours", workers: ["build"] }], plan: { stage: "keep", council: null },
   posts: [{ seq: 1, ts: 1, from: "build", to: ["coordinator"], kind: "done", text: "In." }, { seq: 2, ts: 2, from: "coordinator", to: [], kind: "report", text }] });
-const says = (text) => { globalThis.__read = async (p) => (p === PLAN_FILE ? text : null); };
+const says = (text) => { globalThis.__read = async (p) => { if (text instanceof Error) throw text; return p === PLAN_FILE ? text : null; }; };
 async function open(snapshot = quest(), { text = PLAN, tab = "plan" } = {}) {
   Date.now = () => clock;
   const view = new SwarmStudio();
@@ -560,6 +560,7 @@ test("approve: Complete without saving stops over words that are not sent, and t
 const ended = async (failed) => {
   const view = await open(quest({ plan: { stage: undefined, council: null }, members: { build: agent("builder", { status: "done" }) }, planSteps: [{ id: 1, title: "The colours", workers: ["build"], status: "done" }], posts: [{ seq: 1, ts: 1, from: "build", to: ["coordinator"], kind: "done", text: "In." }] }));
   if (failed) view.notClosed = { swarmId: "q1", text: "The copy failed", noRecord: true };
+  await settled(view);
   return view;
 };
 const settled = async (view) => { tree(view); await pass(1100); };
@@ -569,6 +570,7 @@ for (const [id, label, failed, extra] of [["close-without-saving", "Close withou
     for (const [what, write, button] of UNSENT) {
       const view = await ended(failed);
       write(view);
+      await settled(view);
       await press(view, id);
       assert.deepEqual(kills(), [], what);
       assert.match(textOf(byId(tree(view), "close-unsent")), new RegExp(`^Your message is not sent yet Send it first, or the quest ends without it\\. Close without it ${button}$`), what);
@@ -595,6 +597,7 @@ test("approve: Send it and Put back on the card do that, and close nothing", asy
   assert.ok(byId(tree(view), "close-again"), "the card is back");
   view = await ended(true);
   view.notSent.set("q1", { text: "one more", quotes: [] });
+  await settled(view);
   await press(view, "close-again");
   await settled(view);
   await press(view, "close-back");
@@ -608,6 +611,223 @@ test("approve: going on without the words never goes round: when the copy fails,
   for (const id of ["wrapup-stop", "close-anyway", "close-again", "close-anyway", "close-without-saving", "close-anyway"]) { await press(view, id); await settled(view); }
   assert.deepEqual(kills().map((k) => Boolean(k.withoutRecord)), [false, false, true]);
   assert.equal(view.closeFailed("q1"), undefined, "closed");
+});
+
+// ---- A second press: what comes under the pointer after a press rests first ----
+
+const BOXES = ["wait-line", "plan-approval", "close-unsent", "not-closed", "wrap-up"];
+/** The buttons that stand where the pressed one stood, in their order: those of the line, or of the card. */
+const buttonsIn = (view, boxes = BOXES) => { const box = boxes.map((id) => byId(tree(view), id)).find(Boolean); return box ? all(box, (n) => n.on.click && !/hide$/.test(n.id ?? "")) : []; };
+const LINE = BOXES.slice(0, 2), CARD = BOXES.slice(2);
+/** What the line or the card says, with its buttons. */
+const standing = (view, boxes) => boxes.map((id) => textOf(byId(tree(view), id))).join("|");
+const click = async (node) => { node?.on.click({}, cx); await rest(); };
+/** One more press on every button that stands there now. */
+const pressAll = async (view, boxes) => { for (const id of buttonsIn(view, boxes).map((n) => n.id)) { const n = buttonsIn(view, boxes).find((x) => x.id === id); if (n) await click(n); } };
+/** Time passes, and the panel is drawn before and after: a button rests from the first draw it is in. */
+const drawnFor = async (view, ms) => { tree(view); clock += ms; tree(view); };
+const engine = () => ran.filter((a) => ["approve", "post-person", "call", "answer-dialog"].includes(a[1])).map((a) => a.slice(1));
+/**
+ * Presses `id`, whose call takes `took` ms and then answers `answer`, and presses again on everything in its place: 0.1, 0.3, 0.6
+ * and 0.9 s after the press, just as the call ends (on what was drawn while it ran), and 0, 0.1, 0.3, 0.6 and 0.9 s after that.
+ * Nothing but the first press may count. Then, when a second has passed, the buttons work.
+ */
+async function secondPress(make, id, { boxes, took = [100, 2000], answer = null, what = id } = {}) {
+  const at = [100, 300, 600, 900];
+  const tries = took.flatMap((ms) => [...at.map((t) => ({ ms, t })), { ms, t: ms, gap: true }, ...[0, ...at].map((t) => ({ ms, t: ms + t }))]);
+  for (const { ms, t, gap } of tries) {
+    const view = await make(), said = `${what}, a call of ${ms} ms, the second press after ${t} ms${gap ? " and before the next draw" : ""}`;
+    let end = null;
+    reply = (a) => (a[0] === "studio" || end ? null : new Promise((r) => { end = r; }));
+    ran = [];
+    await press(view, id);
+    const first = engine();
+    const over = async () => { const done = end; if (!done) return; end = () => {}; done(answer ?? { code: 0, stdout: "{}", stderr: "" }); await rest(); };
+    await drawnFor(view, Math.min(t, ms));
+    if (t >= ms && !gap) { await over(); await drawnFor(view, t - ms); }
+    if (gap) { const old = buttonsIn(view, boxes); await over(); for (const n of old) await click(n); }
+    else {
+      const stood = standing(view, boxes);
+      await pressAll(view, boxes);
+      assert.equal(standing(view, boxes), stood, `${said}: nothing else is asked either`);
+    }
+    assert.deepEqual(engine(), first, said);
+  }
+}
+const unsentOn = (make, write, id) => async () => { const view = await make(); write(view); await settled(view); await press(view, id); await settled(view); return view; };
+const [TYPED, , HELD] = UNSENT.map(([, write]) => write);
+/** The line after a close whose copy failed. */
+const lineFailed = async () => { const view = await open(reported("Done.")); view.notClosed = { swarmId: "q1", text: "The copy failed", noRecord: true }; await settled(view); return view; };
+const DESIGNED = quest({ plan: { council: { state: "drafting" } }, planNow: { version: null, steps: [], lines: {}, waiting: [], designReady: { title: "The page", board: "P.dc.html", canvas: "/c", picture: "/p.png", question: 7 } } });
+
+/** Every place that asks about words that are not sent: how it comes, the press that asked, and where its buttons stand. */
+const PLACES = {
+  "the plan line": [() => open(), "approve-run", LINE],
+  "the design line": [() => open(DESIGNED), "approve-design", LINE],
+  "the report line": [() => open(reported("Done.")), "complete-quest", LINE],
+  "the line after a failed save": [lineFailed, "close-without-saving", LINE],
+  "the card Everyone is done": [() => ended(false), "wrapup-stop", CARD],
+  "the card Not closed, Try again": [() => ended(true), "close-again", CARD],
+  "the card Not closed, Close without saving": [() => ended(true), "close-without-saving", CARD],
+};
+for (const [what, [make, button, boxes]] of Object.entries(PLACES)) {
+  const [send, back, anyway] = boxes === LINE ? ["wait-send", "wait-back", "wait-anyway"] : ["close-send", "close-back", "close-anyway"];
+  test(`second press: "Send it" on ${what} sends, and nothing else happens`, async () => {
+    await secondPress(unsentOn(make, TYPED, button), send, { boxes, what });
+    await secondPress(unsentOn(make, TYPED, button), send, { boxes, what: `${what}, a send that fails`, answer: REFUSED, took: [2000] });
+  });
+  test(`second press: "Put back" on ${what} puts the words back, and does not send them`, async () => {
+    for (const ms of [0, 100, 300, 600, 900]) {
+      const view = await unsentOn(make, HELD, button)();
+      ran = [];
+      await press(view, back);
+      await drawnFor(view, ms);
+      await pressAll(view, boxes);
+      assert.deepEqual([engine(), view.composerInput.value()], [[], "one more"], `${ms} ms`);
+      await settled(view);
+      await press(view, send);
+      assert.equal(posts().length, 1, "it works when it has rested");
+    }
+  });
+  test(`second press: going on without the words on ${what} does it once, also when it fails`, async () => {
+    await secondPress(unsentOn(make, TYPED, button), anyway, { boxes, what, answer: COPY_FAILED });
+  });
+  test(`second press: the button on ${what} itself, with words that are not sent and with none`, async () => {
+    for (const write of [TYPED, HELD]) {
+      const view = await make();
+      write(view);
+      await settled(view);
+      ran = [];
+      const text = view.composerInput.value();
+      await press(view, button);
+      for (const ms of [0, 100, 300, 400]) { await drawnFor(view, ms); await pressAll(view, boxes); }
+      assert.deepEqual([engine(), view.composerInput.value(), view.notSent.size], [[], text, write === HELD ? 1 : 0], "none of the choices is taken");
+    }
+    await secondPress(make, button, { boxes, what, answer: COPY_FAILED });
+  });
+}
+
+test("second press: when a second has passed after the send, one press closes, as before", async () => {
+  for (const [failed, asked, id, extra] of [[false, "wrapup-stop", "wrapup-stop", {}], [true, "close-again", "close-without-saving", { withoutRecord: true }]]) {
+    const view = await unsentOn(() => ended(failed), TYPED, asked)();
+    await press(view, "close-send");
+    await settled(view);
+    await press(view, id);
+    assert.deepEqual([posts().length, kills()], [1, [{ swarm_id: "q1", name: "all", ...extra }]]);
+  }
+});
+
+test("second press: a card that comes or changes rests, in the drawing and in the press", async () => {
+  const dim = (view) => buttonsIn(view, CARD).map((n) => (n.ops.opacity?.[0] ?? 1) < 1);
+  const view = await ended(false);
+  assert.deepEqual(dim(view), [false]);
+  view.notClosed = { swarmId: "q1", text: "The copy failed", noRecord: false };
+  const comes = async (n) => { assert.deepEqual(dim(view), Array(n).fill(true)); await pressAll(view, CARD); assert.deepEqual(kills(), []); await settled(view); assert.deepEqual(dim(view), Array(n).fill(false)); };
+  await comes(1);
+  view.notClosed = { ...view.notClosed, noRecord: true }; // "Try again" moves to the left
+  await comes(2);
+  view.notClosed = { ...view.notClosed, text: "Another reason" };
+  await comes(2);
+  view.notClosed = null; // as after its cross
+  await comes(1);
+});
+
+test("second press: a row over the message box that goes moves the cards down: they rest", async () => {
+  const chosen = (v) => { v.chip = "build"; }, choosing = (v) => { v.mentionQ = ""; };
+  for (const [write, id] of [[UNSENT[1][1], "quote-off-0"], [HELD, "not-sent-back"], [chosen, "comp-chip"], [choosing, "mention-build"]]) {
+    for (const ms of [0, 100, 300, 600, 900]) {
+      const view = await ended(false);
+      write(view);
+      await settled(view);
+      await press(view, id);
+      await drawnFor(view, ms);
+      await press(view, "wrapup-stop");
+      assert.deepEqual([kills(), byId(tree(view), "close-unsent")], [[], null], `${id}, ${ms} ms`);
+    }
+    const asks = { id: "d-1", method: "permission", title: "Run a command?", detail: "npm test", choices: [{ id: "yes", kind: "allow" }] };
+    const view = await open(quest({ members: { build: agent("builder", { status: "blocked", live: { state: "live", status: "blocked" }, chatId: "c-1", dialog: asks }) } }));
+    write(view);
+    await settled(view);
+    await press(view, id);
+    await press(view, "ans-allow-build");
+    assert.deepEqual(engine(), [], `${id}: Allow stands above the box`);
+    await settled(view);
+    await press(view, "ans-allow-build");
+    assert.equal(engine().length, 1);
+  }
+});
+
+test("second press: a notice over the line that goes moves the line up: it rests", async () => {
+  const stalled = reported("Done."), calm = reported("Done.");
+  stalled.selected = { ...stalled.selected, stall: { stalled: true, reason: "Nobody works" } };
+  const view = await open(stalled);
+  await press(view, "alert-action");
+  await settled(view);
+  shown = calm; view.polling = false; view.refresh(cx); await rest();
+  ran = [];
+  await press(view, "complete-quest");
+  assert.deepEqual(kills(), []);
+  await settled(view);
+  await press(view, "complete-quest");
+  assert.equal(kills().length, 1);
+});
+
+test("second press: Try again on a plan that couldn't be opened never approves it", async () => {
+  const view = await open(quest(), { text: new Error("not UTF-8") });
+  says(PLAN);
+  await press(view, "plan-again");
+  for (const ms of [0, 100, 300, 400]) { await drawnFor(view, ms); await pressAll(view, LINE); }
+  assert.deepEqual(engine(), []);
+});
+
+test("second press: the arrow in the box and Explain this send once", async () => {
+  const view = await open();
+  type(view, "one more");
+  tree(view);
+  await press(view, "comp-send");
+  await press(view, "comp-send");
+  assert.equal(posts().length, 1);
+  mark(view, "Three choices");
+  const explain = byId(tree(view), "mark-explain");
+  await click(explain);
+  assert.equal(posts().length, 2);
+  await press(view, "comp-send");
+  assert.deepEqual([posts().length, byId(tree(view), "mark-explain")], [2, null]);
+});
+
+test("without saving: it is only for the line they pressed it on, and is forgotten with it", async () => {
+  const asked = async () => { const view = await unsentOn(lineFailed, TYPED, "close-without-saving")(); assert.ok(byId(tree(view), "wait-anyway")); return view; };
+  const forge = quest({ planSteps: [{ id: 1, title: "The colours", workers: ["build"] }], plan: { stage: "forge", council: null } }), second = reported("## Second report\n\nAll good now.");
+  const gone = {
+    "Explain this sent the quest back to work": async (v) => { v.designSel = "#plan"; await settled(v); mark(v, "@build knows"); await press(v, "mark-explain"); await poll(v, forge); await poll(v, second); v.designSel = null; },
+    "another message was sent, and the panel was not drawn meanwhile": async (v) => { v.sendBoardPost(cx, { src: "x", head: "Goal", first: "Goal", text: "x" }); await rest(); },
+    "a new report, and nobody saw the quest at work": async (v) => { await poll(v, second); },
+    "they looked at the plan": async (v) => { v.designSel = "#plan"; await settled(v); v.designSel = null; },
+    "they looked at another quest": async (v) => { await poll(v, quest({ id: "q2" })); await poll(v, reported("Done.")); },
+    "the failed save was forgotten": async (v) => { v.forgetNotClosed("q1"); },
+  };
+  for (const [what, happens] of Object.entries(gone)) {
+    const view = await asked();
+    await happens(view);
+    await settled(view);
+    assert.equal(view.composerInput.value(), "one more", what);
+    assert.equal(byId(tree(view), "wait-anyway"), null, `${what}: nobody asked on this line`);
+    ran = [];
+    await press(view, "complete-quest");
+    await settled(view);
+    await press(view, "wait-anyway");
+    assert.deepEqual(kills(), [{ swarm_id: "q1", name: "all" }], `${what}: with the records`);
+  }
+});
+
+test("going on without the words is only for the card and the plan they pressed it on", async () => {
+  const card = await unsentOn(() => ended(false), TYPED, "wrapup-stop")(), done = shown;
+  await poll(card, quest({ plan: { stage: undefined, council: null }, planSteps: [{ id: 1, title: "The colours", workers: ["build"] }] }));
+  await poll(card, done);
+  assert.deepEqual([byId(tree(card), "close-unsent"), Boolean(byId(tree(card), "wrapup-stop"))], [null, true], "it went and came again: not asked yet");
+  const plan = await unsentOn(() => open(), TYPED, "approve-run")();
+  await poll(plan, quest(), PLAN.replace("Three choices", "Two choices"));
+  assert.equal(byId(tree(plan), "wait-anyway"), null, "they said it about the plan before this one");
 });
 
 test("#1418: a send that fails after they picked another quest does not come back in that quest's box", async () => {

@@ -113,6 +113,9 @@ function activeCoordinatorInfo() {
 const feedRows = (posts) => [...posts.filter((r) => !r.waits), ...posts.filter((r) => r.waits)];
 
 export default class SwarmStudio extends View {
+  onScreen = {}; // per place ("wait", "ask", "close"): what its buttons mean on the screen, and since when (restOn)
+  nextFaces = {}; // what they mean in the draw that is under way
+
   init(_props, cx) {
     this.snapshot = null;
     this.selectedSwarmId = null;
@@ -151,10 +154,10 @@ export default class SwarmStudio extends View {
     this.busyAction = null;
     this.approveError = null; // { of: quest, text }: why the last Approve was refused; it stays beside the newer plan that it speaks of
     this.planNote = false; // "The plan was updated" shows by the Approve button
-    this.onScreen = {}; // per place ("wait", "ask"): what its buttons mean on the screen, and since when (restOn)
     this.restDrawn = 0; // when a button that was drawn resting has rested: draw it again then
     this.answered = null; // the card that was answered: its buttons stay off until it is gone
-    this.unsent = null; // { of: "<quest>|<kind>", extra }: they pressed Approve, Complete or Close over words that are not sent; `extra` goes with the close
+    this.boxRows = null; // what stands over the message box, under the cards (renderComposer)
+    this.unsent = null; // { of, extra }: they pressed Approve, Complete or Close over words that are not sent, on the line or card `of` (waitNow, closeNow); `extra` goes with the close
     this.quotes = new Map(); // by quest: the parts of the plan their next message is about (designs-view.js, quoteOf)
     this.docParts = {}; // per document: its text cut in parts, kept until the text changes
     this.marks = new Map(); // what is marked in the plan now, by the view that said it
@@ -1041,6 +1044,13 @@ export default class SwarmStudio extends View {
     this.runSwarmArgs(["call", tool, JSON.stringify(payload)], label, cx, onDone, onFail);
   }
 
+  /** The call is over. A press did nothing while it ran, and an impatient one just after it does nothing either: what approves, completes or closes rests again. */
+  callOver() {
+    this.busyAction = null;
+    delete this.onScreen.wait;
+    delete this.onScreen.close;
+  }
+
   runSwarmArgs(args, label, cx, onDone = null, onFail = null) {
     if (this.busyAction || checking()) return;
     log("press", { label, cmd: args[0], tool: args[0] === "call" ? args[1] : undefined, swarmId: args[0] === "call" ? undefined : args[1] });
@@ -1051,7 +1061,7 @@ export default class SwarmStudio extends View {
       try {
         const res = await exec(this.swarmBin(), args, { timeout: 65000 });
         answered = true;
-        this.busyAction = null; // before the work on the answer, as for the poll
+        this.callOver(); // before the work on the answer, as for the poll
         let parsed = null;
         try { parsed = JSON.parse(res.stdout); } catch {}
         if (res.code !== 0 || parsed?.ok === false) {
@@ -1069,7 +1079,7 @@ export default class SwarmStudio extends View {
         if (!answered) onFail?.(e?.message || String(e), null, cx);
         notify({ title: `Quest: ${label} failed`, body: e?.message || String(e), level: "warning" });
       } finally {
-        if (!answered) this.busyAction = null; // else it may be a call that onFail started
+        if (!answered) this.callOver(); // else it may be a call that onFail started
         cx.notify();
         this.refresh(cx);
       }
@@ -1225,6 +1235,7 @@ export default class SwarmStudio extends View {
     if (st.empty || !st.canPost || this.busyAction) return; // something else runs: the words wait in the box
     const raw = only ? "" : this.composerInput.value().trim(), quotes = only ? [only] : this.quotesOf(st);
     if (!raw && !quotes.length) return;
+    this.unsent = null; // what they were asked was about the words before this
     if (!only) { this.composerInput.set_value(""); this.quotes.delete(id); }
     // Not sent: back in the box. When they wrote on, or picked another quest, it waits above the box of its own quest.
     const back = () => {
@@ -1559,20 +1570,26 @@ export default class SwarmStudio extends View {
   /** The engine's table of who does what: { rows } or { error }. None for a quest that is only read here, or from an older engine. */
   whoRows() { return this.snapshot?.selected?.whoDoesWhat ?? null; }
 
-  /** The line about what waits for the person, and `face`: what a press on its buttons would do now, as text. Null when nothing waits. */
+  /**
+   * The line about what waits for the person, and `face`: what a press on its buttons would do now, and where they stand, as
+   * text. `of`: what it is about while it can be read, for the question about words that are not sent. Null when nothing waits.
+   */
   waitNow(st) {
     const w = st.waits, id = st.swarmId;
     if (!w) return null;
     const failed = w.kind === "report" ? this.closeFailed(id) : null;
     const said = failed?.text ?? { plan: this.approveError?.of === id ? this.approveError.text : null, design: this.designError?.of === `${id}|${w.design?.question}` ? this.designError.text : null }[w.kind];
     const there = this.viewMode === "plan" && this.openDoc(st) === w.kind, hidden = there && stageHidden(this.chatBoxes, id);
+    const about = w.kind === "plan" ? this.planSeen : w.design?.question ?? "", of = there && !hidden ? [w.kind, id, about, w.report ?? "", failed?.text ?? ""].join("|") : null;
+    const unsent = this.unsent && this.unsent.of === of && this.unsentIn(st);
     const words = waitWords(w, {
       open: there && !hidden, hidden, mark: w.kind === "plan" && this.canMark(st),
       busy: this.busyAction === { plan: "Approve plan", design: "Approve design", report: "Wrap up" }[w.kind], error: said, unsaved: Boolean(failed) && failed.noRecord !== false,
       loading: this.planLoading(), unread: this.planUnread(), changed: this.planNote, sent: w.kind === "design" && this.designSent === `${id}|${w.design.question}`,
-      unsent: this.unsent?.of === `${id}|${w.kind}` && this.unsentIn(st),
+      unsent,
     });
-    return { ...words, kind: w.kind, face: words.buttons.length ? [w.kind, id, words.state, said ?? "", w.kind === "plan" ? this.planSeen : w.design?.question ?? ""].join("|") : null };
+    // The notice over the line moves it when it comes or goes.
+    return { ...words, kind: w.kind, of, face: words.buttons.length ? [w.kind, id, words.state, unsent || "", said ?? "", about, Boolean(st.alert || this.lastError)].join("|") : null };
   }
 
   /**
@@ -1584,7 +1601,7 @@ export default class SwarmStudio extends View {
     if (!line) return;
     if (line.kind === "report") return this.closeQuest(st.swarmId, extra, cx, { where: "report", anyway });
     if (!anyway && this.unsentIn(st)) {
-      this.unsent = { of: `${st.swarmId}|${line.kind}` };
+      this.unsent = { of: line.of };
       cx.notify();
       return;
     }
@@ -1640,14 +1657,13 @@ export default class SwarmStudio extends View {
   /** What waits for the person: a plan, a design or the report, on every tab. Only where it can be read is there a button that decides. */
   renderWaiting(st, p) {
     if (!st.awaitingApproval) { if (this.approveError?.of === st.swarmId) this.approveError = null; this.planNote = false; }
-    if (this.unsent && !this.unsentIn(st)) this.unsent = null;
     const line = this.waitNow(st);
     if (!line) return null;
     const look = line.state === "look";
     if (!look) this.nextFaces.wait = line.face;
-    const resting = !look && rests(this.onScreen.wait, line.face, Date.now());
+    const resting = !look && (Boolean(this.busyAction) || rests(this.onScreen.wait, line.face, Date.now()));
     const press = { "wait-look": (cx) => this.openWaiting(cx), "plan-again": (cx) => this.retryPlan(cx), "wait-anyway": (cx) => this.decide(st, cx, true, this.unsent?.extra),
-      "wait-send": (cx) => { if (this.mayDecide(st)) this.sendBoardPost(cx); }, "wait-back": (cx) => this.putBack(st.swarmId, cx),
+      "wait-send": (cx) => { if (this.mayDecide(st)) this.sendBoardPost(cx); }, "wait-back": (cx) => { if (this.mayDecide(st)) this.putBack(st.swarmId, cx); },
       "close-without-saving": (cx) => this.decide(st, cx, false, { withoutRecord: true }) };
     // A new plan says so in every state: as the title, or under it.
     const news = (el, words) => el.id("plan-updated").role("status").accessibility_label(words), inTitle = line.state === "changed", below = this.planNote && !inTitle;
@@ -1867,8 +1883,8 @@ export default class SwarmStudio extends View {
    */
   closeQuest(swarmId, extra, cx, { where = "card", anyway = false } = {}) {
     if (this.busyAction) return;
-    const unsent = !anyway && this.unsentIn({ ...this.viewState(), swarmId });
-    this.unsent = unsent ? { of: `${swarmId}|${where}`, extra } : null;
+    const st = { ...this.viewState(), swarmId }, unsent = !anyway && this.unsentIn(st);
+    this.unsent = unsent ? { of: (where === "report" ? this.waitNow(st) : this.closeNow(st))?.of, extra } : null;
     if (unsent) return cx.notify();
     this.runSwarmCall("swarm_kill", { swarm_id: swarmId, name: "all", ...extra }, "Wrap up", cx, (data) => {
       this.forgetNotClosed(swarmId);
@@ -1892,8 +1908,40 @@ export default class SwarmStudio extends View {
     if (shared(NOT_CLOSED)?.swarmId === swarmId) setShared(NOT_CLOSED, null);
   }
 
+  /**
+   * The card about closing this quest as it is now: over a close that was refused (`failed`), when everyone is done (`lines`, what
+   * each left), or in place of either when they pressed its button over words that are not sent (`unsent`, see unsentIn). Null: none.
+   * `of`: which quest and which of the two, with its words; `face`: that, and what is asked now.
+   */
+  closeNow(st) {
+    if (st.waits?.kind === "report") return null; // the line at the top says it, and has the button
+    const failed = this.closeFailed(st.swarmId), all = wrapUpLines(this.snapshot?.selected, st.workers);
+    const lines = all && !wrapUpHidden((shared(WRAP_HIDDEN) ?? {})[st.swarmId], all) ? all : null;
+    if (!failed && !lines) return null;
+    const of = [st.swarmId, ...(failed ? ["failed", failed.noRecord !== false, failed.text] : ["done", lines.every((l) => l.ok)])].join("|");
+    const unsent = this.unsent?.of === of && this.unsentIn(st);
+    return { failed, lines, of, unsent, face: `${of}|${unsent || ""}` };
+  }
+
+  /**
+   * The buttons of these cards, all of them: one takes the place of another after a press, so each rests when its card comes or
+   * changes, and a press counts only when the card is still what was drawn.
+   */
+  closeChoice(p, face) {
+    const resting = Boolean(this.busyAction) || rests(this.onScreen.close, face, Date.now());
+    this.nextFaces.close = face;
+    return (id, label, active, press) => this.pill(id, label, active, p, (cx) => {
+      if (!this.busyAction && !rests(this.onScreen.close, this.closeNow(this.viewState())?.face ?? null, Date.now())) press(cx);
+    }, active ? { color: "#34d399" } : {}).opacity(resting ? 0.45 : 1);
+  }
+
+  /** The question about words that are not sent goes with the words, and with the line or the card they pressed. */
+  forgetAsked(st) {
+    if (this.unsent && (st.empty || !this.unsentIn(st) || !this.unsent.of || ![this.waitNow(st)?.of, this.closeNow(st)?.of].includes(this.unsent.of))) this.unsent = null;
+  }
+
   /** The failed copy, from this panel or from the quest pill. "Close without saving" is never the first button. */
-  renderNotClosed(st, p, failed) {
+  renderNotClosed(st, p, failed, choice) {
     return div().id("not-closed").w_full().flex_none().px(10).pt(6).child(
       v_flex().w_full().px(10).py(8).gap(6).rounded(12).bg(p.card).border_1().border_color(hexAlpha("#f87171", 0.5)).shadow_sm()
         .child(h_flex().gap(7).items_center()
@@ -1904,16 +1952,12 @@ export default class SwarmStudio extends View {
             .on_click((_e, cx) => { this.forgetNotClosed(st.swarmId); cx.notify(); }).child(svg("mods/swarm/assets/icons/close.svg").size(12).flex_none())))
         .child(div().id("not-closed-words").role("alert").accessibility_label(failed.text).text_size(11.5).text_color(p.fg).child(failed.text))
         .child(h_flex().gap(6).justify_end()
-          .child(this.pill("close-again", "Try again", true, p, (cx) => this.closeQuest(st.swarmId, {}, cx), { color: "#34d399" }))
-          .when(failed.noRecord !== false, (row) => row.child(this.pill("close-without-saving", "Close without saving", false, p, (cx) => this.closeQuest(st.swarmId, { withoutRecord: true }, cx))))));
+          .child(choice("close-again", "Try again", true, (cx) => this.closeQuest(st.swarmId, {}, cx)))
+          .when(failed.noRecord !== false, (row) => row.child(choice("close-without-saving", "Close without saving", false, (cx) => this.closeQuest(st.swarmId, { withoutRecord: true }, cx))))));
   }
 
   /** In place of the card whose button would close the quest over words of theirs that are not sent: `kind`, see unsentIn. */
-  renderCloseUnsent(st, p, kind) {
-    const face = `${st.swarmId}|${kind}`, resting = rests(this.onScreen.close, face, Date.now());
-    this.nextFaces.close = face;
-    // It stands where the button they pressed stood: the second press of a double press chooses nothing.
-    const choice = (id, label, active, press) => this.pill(id, label, active, p, (cx) => { if (!rests(this.onScreen.close, face, Date.now())) press(cx); }, active ? { color: "#34d399" } : {}).opacity(resting ? 0.45 : 1);
+  renderCloseUnsent(st, p, kind, choice) {
     return div().id("close-unsent").w_full().flex_none().px(10).pt(6).child(
       v_flex().w_full().px(10).py(8).gap(6).rounded(12).bg(p.card).border_1().border_color(hexAlpha("#f87171", 0.5)).shadow_sm()
         .child(div().text_size(12.5).font_semibold().text_color(p.fg).child("Your message is not sent yet"))
@@ -2427,14 +2471,12 @@ export default class SwarmStudio extends View {
     const cards = this.renderAsk(st, p);
     // Everyone is done: list what is left and stop them all in one click (the swarm refuses if work is unmerged).
     // The person can hide it for this quest (shared state, so a reload keeps it) until a member joins or work turns unmerged.
-    const lines = wrapUpLines(this.snapshot?.selected, st.workers);
-    const hidden = shared(WRAP_HIDDEN) ?? {};
-    const failed = this.closeFailed(st.swarmId);
-    if (st.waits?.kind === "report") return cards; // the line at the top says it, and has the button
-    const ends = lines && !wrapUpHidden(hidden[st.swarmId], lines), unsent = this.unsent?.of === `${st.swarmId}|card` && this.unsentIn(st);
-    if (unsent && (failed || ends)) cards.push(this.renderCloseUnsent(st, p, unsent));
-    else if (failed) cards.push(this.renderNotClosed(st, p, failed));
-    else if (ends) {
+    const card = this.closeNow(st);
+    if (!card) return cards;
+    const { failed, lines, unsent } = card, choice = this.closeChoice(p, card.face);
+    if (unsent) cards.push(this.renderCloseUnsent(st, p, unsent, choice));
+    else if (failed) cards.push(this.renderNotClosed(st, p, failed, choice));
+    else {
       const clean = lines.every((x) => x.ok);
       const hide = () => setShared(WRAP_HIDDEN, { ...(shared(WRAP_HIDDEN) ?? {}), [st.swarmId]: wrapUpSeen(lines) });
       cards.push(div().id("wrap-up").w_full().flex_none().px(10).pt(6).child(
@@ -2452,8 +2494,7 @@ export default class SwarmStudio extends View {
             .child(div().flex_1())
             .child(div().text_size(11.5).text_color(n.ok ? "#34d399" : "#fbbf24").child(n.state))))
           .child(h_flex().gap(6).justify_end()
-            .child(this.pill("wrapup-stop", clean ? "Stop everyone and clean up" : "Stop everyone", true, p,
-              (cx) => this.closeQuest(st.swarmId, {}, cx), { color: "#34d399" })))));
+            .child(choice("wrapup-stop", clean ? "Stop everyone and clean up" : "Stop everyone", true, (cx) => this.closeQuest(st.swarmId, {}, cx))))));
     }
     return cards;
   }
@@ -2611,6 +2652,9 @@ export default class SwarmStudio extends View {
     const newestNode = newest ? nodeOf(newest.from) : null;
     const hasText = (this.composerInput.value().trim().length > 0 || quotes.length > 0) && !this.busyAction;
     const notSent = this.notSent.get(st.swarmId), version = st.waits?.version ?? this.snapshot?.selected?.planNow?.version?.n;
+    // These rows stand between the cards and the message box: when one comes or goes the cards move, so their buttons rest again.
+    const rows = [options.length, Boolean(chipEl), quotes.length, Boolean(notSent), Boolean(preview)].join("|");
+    if (rows !== this.boxRows) { this.boxRows = rows; delete this.onScreen.close; delete this.onScreen.ask; }
     // What the message is about: the part, and its words as they were read.
     const quoteEl = (q, i) => h_flex().id(`quote-${i}`).w_full().flex_none().pl(10).pr(4).py(5).gap(8).items_center().rounded(10).bg(hexAlpha(QUOTED, 0.12)).text_size(11.5).line_height("16px")
       .child(v_flex().flex_1().min_w(0)
@@ -2681,6 +2725,7 @@ export default class SwarmStudio extends View {
     const t = theme();
     const p = this.palette(t);
     const st = this.viewState();
+    this.forgetAsked(st);
     const alert = this.renderAlert(st, p);
     const waiting = !st.empty ? this.renderWaiting(st, p) : null;
     const spawnDrawer = !st.empty ? this.renderSpawnDrawer(st, p) : null;
