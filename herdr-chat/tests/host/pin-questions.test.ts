@@ -2,7 +2,7 @@
 // What must never happen: a question is lost, an answer reaches the agent twice, or it lands in another conversation.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -53,7 +53,7 @@ test("store: a host that was killed: the waiting question is open and says why, 
   const { b, again } = board();
   const waiting = ask(b, { timeoutAt: 5 }), sending = ask(b);
   b.closeHere(waiting, true);
-  assert.equal(one(b, waiting).closed, true);
+  assert.deepEqual([one(b, waiting).closed, one(b, waiting).timeoutAt], [true, 5]);
   b.answered(sending, { answers: { q0: "Tea" } }, "sending");
   const c = again();
   assert.deepEqual([one(c, waiting).state, one(c, waiting).ended, one(c, waiting).closed, one(c, waiting).timeoutAt], ["open", "restart", false, undefined]);
@@ -97,7 +97,8 @@ test("store: only an answer on its way can be lost; one that arrived stays deliv
   const { b } = board();
   const id = ask(b);
   b.undelivered([id]);
-  assert.equal(one(b, id).state, "waiting", "no answer yet: nothing to lose");
+  b.delivered([id]);
+  assert.deepEqual([one(b, id).state, one(b, id).delivery], ["waiting", undefined], "no answer yet: nothing to lose or to arrive");
   b.answered(id, { answers: { q0: "Tea" } }, "sending");
   b.delivered([id]);
   b.undelivered([id]);
@@ -155,6 +156,8 @@ test("an answer is checked against its question", () => {
   assert.throws(() => readAnswer("input", undefined, {}), /string `value`/);
   assert.deepEqual(readAnswer("questions", undefined, { answers: { q0: ["a", "b"] } }), { answers: { q0: ["a", "b"] } });
   assert.throws(() => readAnswer("questions", undefined, { answers: { q0: 3 } }), /must be a string/);
+  assert.throws(() => readAnswer("questions", undefined, { answers: { q0: ["a", 3] } }), /must be a string/);
+  assert.throws(() => readAnswer("questions", undefined, {}), /needs `answers/);
   assert.throws(() => readAnswer("questions", undefined, { answers: ["a"] }), /answers/);
 });
 
@@ -869,17 +872,39 @@ test("acp: the note is a block of its own after the first message; a command wai
   fail = false;
   assert.deepEqual(await go("two"), ["two", `\n\n${START_NOTE}`]);
   assert.deepEqual(await go("three"), ["three"]);
+  assert.equal(a.answer("gone", { cancelled: true }), false);
+});
+
+test("acp: a conversation opened again has the note in its first message already; one without messages still gets it", async () => {
+  for (const said of [true, false]) {
+    const a = new AcpAdapter({ cwd: "/", command: "x", args: [], log: () => {} }, AGY_PROFILE) as any;
+    const sent: any[] = [];
+    Object.assign(a, {
+      note: START_NOTE, host: { emit() {}, log() {} },
+      proc: {
+        exited: false,
+        request: async (m: string, q: any) => {
+          if (m === "session/prompt") return sent.push(q.prompt.map((b: any) => b.text)), { stopReason: "end_turn" };
+          if (said) a.replayBuffer.push({ type: "user_message", text: "hello", images: 0 });
+          return { sessionId: "s" };
+        },
+      },
+    });
+    assert.equal(await a.openExistingSession(a.proc, "s"), said);
+    await a.prompt({ id: "1", text: "on", images: [], mode: "auto", busy: false });
+    assert.deepEqual(sent, [said ? ["on"] : ["on", `\n\n${START_NOTE}`]]);
+  }
 });
 
 test("claude: every start gets the note in its system prompt, also when the adapter restarts it; a question the CLI took back is too late", async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "pin-claude-")));
-  const seen: string[] = [];
+  const seen: [string, string][] = [];
   // The fake, with what it was given to add to its system prompt on record.
   const agent = join(dir, "claude.mjs");
   writeFileSync(agent, `#!/usr/bin/env node
 import { appendFileSync, readFileSync } from "node:fs";
 const i = process.argv.indexOf("--append-system-prompt-file");
-appendFileSync(${JSON.stringify(join(dir, "prompts.jsonl"))}, JSON.stringify(i > 0 ? readFileSync(process.argv[i + 1], "utf8") : null) + "\\n");
+appendFileSync(${JSON.stringify(join(dir, "prompts.jsonl"))}, JSON.stringify(i > 0 ? [readFileSync(process.argv[i + 1], "utf8"), process.argv[i + 1]] : null) + "\\n");
 await import(${JSON.stringify(FAKE_CLAUDE)});
 `, { mode: 0o755 });
   const h = await new Host({
@@ -896,10 +921,11 @@ await import(${JSON.stringify(FAKE_CLAUDE)});
     await c.req("switch_session", { path: c.state.sessionFile });
     await c.waitFor(idle, 10_000);
     seen.push(...readFileSync(join(dir, "prompts.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)));
-    assert.deepEqual(seen, [START_NOTE, START_NOTE, START_NOTE], "a start, a restart by the chat, one by the adapter itself");
+    assert.deepEqual(seen.map(([text]) => text), [START_NOTE, START_NOTE, START_NOTE], "a start, a restart by the chat, one by the adapter itself");
   } finally {
     await h.stop();
   }
+  assert.deepEqual(seen.filter(([, file]) => existsSync(file)), [], "no file with it is left behind");
   const a = new ClaudeAdapter({ cwd: "/", command: "x", args: [], log: () => {} });
   assert.equal(a.answer("gone", { cancelled: true }), false);
   assert.equal(a.sessionBy, "file");
@@ -942,6 +968,9 @@ test("codex: the note goes with the person's own instructions to every thread it
   assert.deepEqual(await given(() => a.newSession()), ["thread/start", START_NOTE]);
   own = new Error("no such method");
   assert.deepEqual(await given(() => a.newSession()), ["thread/start", undefined], "never in the place of theirs");
+  own = null;
+  a.note = null;
+  assert.deepEqual(await given(() => a.openThread(null, "<cp>")), ["thread/start", "<cp>"], "a chat without a pin: the checkpoint alone");
   assert.equal(a.answer("gone", { cancelled: true }), false);
 });
 
