@@ -795,6 +795,68 @@ test("second press: the arrow in the box and Explain this send once", async () =
   assert.deepEqual([posts().length, byId(tree(view), "mark-explain")], [2, null]);
 });
 
+test("the card of an agent that asks is dim while a call runs, for a press does nothing then", async () => {
+  for (const members of [{ a: asks("1", "npm test") }, { a: spent() }]) {
+    const view = await open(crew(members)), dim = () => cardAsks(view).map((n) => (n.ops.opacity?.[0] ?? 1) < 1), n = dim().length;
+    assert.deepEqual(dim(), Array(n).fill(false));
+    let end = null;
+    reply = (a) => (a[0] === "post-person" ? new Promise((r) => { end = r; }) : null);
+    type(view, "one more");
+    view.sendBoardPost(cx);
+    await rest();
+    await drawnFor(view, 2000);
+    assert.deepEqual(dim(), Array(n).fill(true));
+    ran = [];
+    for (const b of cardAsks(view)) await click(b);
+    assert.deepEqual(engine(), []);
+    end({ code: 0, stdout: "{}", stderr: "" });
+    await rest();
+    await settled(view);
+    assert.deepEqual(dim(), Array(n).fill(false));
+  }
+});
+
+// The card of an agent that asks: Allow, Deny, Deny and stop, and Continue with for one that is out of quota.
+const QUESTION = { method: "permission", title: "Run a command?", choices: [["yes", "allow"], ["no", "deny"], ["stop", "deny"]].map(([id, kind]) => ({ id, kind })) };
+const asks = (id, detail) => agent("builder", { status: "blocked", live: { state: "live", status: "blocked" }, chatId: `c-${id}`, dialog: { id: `d-${id}`, detail, ...QUESTION } });
+const spent = () => agent("builder", { rateLimit: { message: "Out of quota" }, status: "rate_limited" });
+const crew = (members) => ({ ...quest({ members }), availableProviders: ["claude", "codex"] });
+const cardAsks = (view) => { const n = all(tree(view), (x) => /^(needs|quota)-[^-]+$/.test(x.id ?? ""))[0]; return n ? all(n, (x) => x.kind === "button" && /^(ans|quota)-/.test(x.id ?? "")) : []; };
+const ASKED = {
+  "the same agent's next question": [{ a: asks("1", "npm test") }, { a: asks("2", "git push --force") }],
+  "another agent's question": [{ a: asks("1", "npm test"), b: asks("2", "git push --force") }, { a: agent("builder"), b: asks("2", "git push --force") }],
+  "the next agent that is out of quota": [{ a: asks("1", "npm test"), b: spent() }, { a: agent("builder"), b: spent() }],
+  "the next one out of quota, after Continue with": [{ a: spent(), b: spent() }, { a: agent("builder", { provider: "codex" }), b: spent() }],
+  "a question, after Continue with": [{ a: spent() }, { a: agent("builder", { provider: "codex" }), b: asks("2", "git push --force") }],
+};
+for (const [what, [first, next]] of Object.entries(ASKED)) {
+  test(`second press: an answer on the card of an agent that asks never answers ${what}`, async () => {
+    const ids = first.a.dialog ? ["ans-allow-a", "ans-deny-a", "ans-stop-a"] : ["quota-a-codex"], answered = [];
+    for (const id of ids) for (const took of [100, 4000]) for (const later of [null, 0, 100, 300, 600, 900]) {
+      const view = await open(crew(first)), said = `${id}, an answer that takes ${took} ms, the second press ${later === null ? "before the next draw" : `${later} ms after it`}`;
+      let end = null;
+      reply = (a) => (a[0] === "studio" || end ? null : new Promise((r) => { end = r; }));
+      ran = [];
+      await press(view, id);
+      assert.equal(engine().length, 1, said);
+      shown = crew(next); view.polling = false; view.refresh(cx); await rest(); // the next one comes while the answer is on its way
+      await drawnFor(view, took);
+      const old = cardAsks(view);
+      assert.ok(old.length, "the next one has the card");
+      const over = end; end = () => {};
+      over({ code: 0, stdout: "{}", stderr: "" });
+      await rest();
+      if (later === null) for (const n of old) await click(n);
+      else { await drawnFor(view, later); for (const n of cardAsks(view)) await click(n); }
+      if (engine().length !== 1) { answered.push(said); continue; }
+      await settled(view);
+      await click(cardAsks(view)[0]);
+      assert.equal(engine().length, 2, `${said}: it works when it has rested`);
+    }
+    assert.deepEqual(answered, []);
+  });
+}
+
 test("without saving: it is only for the line they pressed it on, and is forgotten with it", async () => {
   const asked = async () => { const view = await unsentOn(lineFailed, TYPED, "close-without-saving")(); assert.ok(byId(tree(view), "wait-anyway")); return view; };
   const forge = quest({ planSteps: [{ id: 1, title: "The colours", workers: ["build"] }], plan: { stage: "forge", council: null } }), second = reported("## Second report\n\nAll good now.");
