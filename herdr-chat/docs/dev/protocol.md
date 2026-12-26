@@ -318,7 +318,7 @@ type ToolDetail =
 |---|---|---|---|
 | `send` | `text`, `images?: string[]` (abs paths), `mode?: "auto"\|"steer"\|"followUp"` | `{disposition: "started"\|"queued"\|"handled"\|"pending"}` | `auto`: steer while working, else prompt. `followUp` while working: held by the host until the run settles (v3.2). A leading `/name` that is a host built-in runs that built-in. Pi's prompt reply can come late or never (an extension command waiting on a dialog or `custom()`), so the host answers with Pi's `disposition` if it arrives within 1.5 s, else `pending`. Later failures arrive as a toast + notice |
 | `abort` | | `{restored: string[]}` | `clear_queue` then `abort`. `restored` is the queued text, for the composer: the steers, then the follow-ups |
-| `dialog_answer` | `dialog`, one of `value` / `confirmed` / `cancelled: true` | `{}` | |
+| `dialog_answer` | `dialog`, one of `value` / `confirmed` / `cancelled: true` | `{}` | a question (every `method` but `permission`) takes it from the mod only (v3.18) |
 | `ack_editor_text` | | `{}` | clears `state.editorText` |
 | `models` | | `{models: {provider,id,name,reasoning,enabled}[]}` | `enabled` = in the user's `enabledModels` |
 | `set_model` | `provider`, `modelId` (or `model: "provider/id"`) | `{}` | not `id`: that is the request's own id |
@@ -911,3 +911,110 @@ the adapter.
   `shutdown` and a new host, as before, with the older rule. A new host is known by its `startedAt`: its pid may be the same.
 - **Files Claude sends** (its `SendUserFile` tool) are an assistant message after the tool's call: the caption, each
   picture as a v3.15 image, any other file as a link. A call that failed adds nothing.
+
+## v3.18: the pin keeps every question (additive)
+
+A question an agent asks is kept with the chat's pins, with its answer, until it is closed: also after a restart.
+A question is a dialog of any `method` but `permission`: `questions`, `select`, `confirm`, `input`, `editor`.
+Permission cards, and what an agent asks while it starts, are dialogs as before and never kept.
+The agent can also leave a question it doesn't wait for (`herdr-chat pin ask`).
+
+### ChatState
+
+```ts
+pins.questions: {                 // newest first. Missing: an older host, so no Questions tab, and the card as before
+  id: string;                     // "q-…": the host's own. Never the adapter's id, which repeats after a restart
+  asked: "wait" | "pin";          // the agent waited for the answer, or left it with `pin ask`
+  kind: "questions" | "select" | "confirm" | "input" | "editor";
+  title: string; message?: string; options?: string[]; placeholder?: string; prefill?: string; timeoutAt?: number;
+  questions?: Question[];         // kind "questions" (as in the dialog): the parts, answered whole
+  at: number;                     // when it was asked
+  item?: string;                  // the message before it, for "Show in chat"; relinked by its text, as a pin's is
+  state: "waiting"                // the agent waits
+       | "open"                   // nobody waits: left with `pin ask`, or the agent stopped waiting (`ended`)
+       | "answered"               // see `delivery`
+       | "declined"               // the person said no
+       | "withdrawn";             // the agent took back its `pin ask`
+  ended?: "restart" | "stopped" | "turn" | "timeout" | "agent";
+                                  // asked "wait", no longer waiting: the agent's program or the host stopped, the person
+                                  // pressed Stop, the turn ended, time ran out, or the agent took the question back
+  earlier: boolean;               // asked in another session than the one open now: no answer is sent
+  closed: boolean;                // closed in the chat only (`pin_close`): the agent still waits
+  private: boolean;               // the answer is never stored (below)
+  answer?: { answers: Record<string, string | string[]> } | { value: string } | { confirmed: boolean }; // the last one
+  delivery?: "sending" | "delivered" | "undelivered";  // state "answered"
+  closedAt?: number;              // answered and delivered, declined or withdrawn
+}[]
+```
+
+- `state.dialog` is the first dialog that isn't `closed`. `dialogsPending` counts them all, and the terminal stays
+  `blocked` while one is open. A question's `dialog.id` is its `pins.questions` id: the card in the chat and the one in
+  the pin are the same question.
+- Kept: every question that is `waiting`, `open`, or answered but not `delivered`; of the rest the newest 50.
+- `delivery`: an answer to a waiting agent is `delivered` when its adapter took it. One that goes as a message is
+  `sending` until the agent shows that it has it: its echo of the message (Claude Code, Codex, Pi), or for an agent
+  without one (Antigravity, omp, Devin) the first output of that run or a turn that ends well. Rejected, stopped,
+  deleted from the queue, or cut off by a restart: `undelivered`. The host never sends one again by itself.
+- **Which session.** A question remembers the provider and the session it was asked in. It is the same session when the
+  ids are the same, or the files where an id is missing (Claude Code: the files first). Two missing ones are never the
+  same, and what can't be told is another session (`earlier`). Looked at right before the answer goes out, also for one
+  that waited in the queue. Back in that session (/resume), the question can be answered again.
+- **`private`:** the answer to an `input`, an `editor`, an MCP server's form or a question Codex marks secret can be a
+  password. It is in no pins file and no log, and `answer` is never set. In time, it goes to the agent and nowhere else.
+  Too late, it goes as a message like any other, so it stands in the chat; undelivered, the person writes it again.
+- The questions belong to the chat, as the poster does: the same session opened in another chat (`take_over`) has none of them.
+- No state dir (`pins: null`): questions are dialogs as before, with the adapter's id.
+
+### Ops
+
+Each names a question by `question`, its id (`id` is the request's own).
+
+| op | args | reply | notes |
+|---|---|---|---|
+| `pin_answer` | `answers: { question, late?, change?, again?, and one of answers / value / confirmed }[]` | `pins` + `results` | the mod only. What can be sent, is: a waiting agent gets its answer at once; the others go together as ONE message. A malformed list is an error and nothing is sent |
+| `pin_decline` | `question` | `pins` | the mod only: "Don't answer". A waiting agent hears no and goes on (what `cancelled: true` does). Else the question closes, and the agent is told with its next prompt, without being woken |
+| `pin_close` | `question`, `closed?` (default true) | `pins` | the mod only: closes a waiting question in the chat, not in the pin; `closed: false` shows it there again |
+| `pin_ask` | `text`, or `questions: { question, header?, options?: (string \| { label, description?, recommended? })[], multiSelect? }[]` | `pins` + `question` (its id) | the agent only. At most 50 open ones, 16 KB each. Counts in `unseen` |
+| `pin_withdraw` | `question` | `pins` | the agent only: its own open `pin_ask`, from this session. One it waited for, or one that is answered, stays |
+
+In `pin_answer`:
+- **`late: true`: the person saw that the agent no longer waits and that the answer goes into the chat as a message.**
+  Needed whenever an answer to a question with `asked: "wait"` would go as a message. A question can end between the
+  last drawing and the press: without `late`, that one is refused with `too_late` and nothing of it is sent.
+- `change: true` answers a question again that is `delivered` or `declined`. It goes as a message that says it replaces
+  the earlier answer.
+- `again: true` (instead of an answer) sends the kept answer of an `undelivered` one again.
+
+`results`, one per entry: `{ question, result, why? }`. `why` is a sentence for the person.
+
+| result | meaning | the typed text |
+|---|---|---|
+| `answered` | a waiting agent has it | done |
+| `sent` | on its way as a message; `delivery` tells the rest | done |
+| `too_late` | the agent stopped waiting and `late` wasn't set | keep it, show the warning; a new press sends it with `late` |
+| `earlier` | asked in another session | keep it |
+| `closed` | answered already (in the chat, or on its way), declined or withdrawn, and no `change` | drop it |
+| `undelivered` | it could not go now (the session is open in the terminal UI, …) | kept with the question, except for a `private` one: keep it |
+
+`dialog_answer` on a question goes through the same record: an answer in the chat and one in the pin at the same moment
+reach the agent once, and the second is an error ("no longer open"; "too late" when the agent stopped waiting).
+`cancelled: true` is `pin_decline`. Only the mod can answer a question; `permission` takes any client, as before.
+
+**In the queue.** An answer that waits there keeps its question. Moved or sent now: still its answer. Deleted, or
+Stop: `undelivered`, and its text does not go to the composer (it is with the question). `queue_edit` gives the text
+back with `questions: string[]`, the questions it answers, now `undelivered`; the mod's `send` can pass those `questions`
+along, and the edited message then counts as their answer.
+
+### The agent's side
+
+- `herdr-chat pin ask "<question>" [--option <label>]… [--many]`, or `pin ask --json` with the `questions` list on
+  stdin; `herdr-chat pin withdraw <id>`; `herdr-chat pin` lists the open ones with their ids.
+- The tail (v3.14) also goes out for a question that is open in this session and nobody waits for, and once for one the
+  person declined. Closed ones aren't repeated. With an empty poster, no pins and none of those, nothing is added.
+- **The start note** tells an agent about `pin ask` and `pin withdraw` while the pin is still empty. Claude Code gets it
+  with `--append-system-prompt-file` at every start, Codex as `developerInstructions` when a thread starts, resumes or
+  forks. Pi, Antigravity, omp and Devin get it as one line before the first message of a new or forked session (after a
+  provider switch's checkpoint); a first message that is a command goes without it, and the next one carries it. The
+  chat never shows it.
+- Claude Code records its system prompt with the conversation and replays that on a resume, so one begun before v3.18 gets
+  no note until it is compacted.
