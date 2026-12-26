@@ -1155,7 +1155,7 @@ export function createServer({
       const gated = !existingPlan && args.approval !== false;
       const plan = {
         ...kept,
-        ...(gated ? { rules: RULES } : {}),
+        ...(gated ? { rules: RULES, wakes: true } : {}),
         ...(smallJob !== undefined ? { smallJob } : {}),
         ...(recipe !== undefined ? { recipe } : {}),
         id: swarmId,
@@ -1900,7 +1900,11 @@ export function createServer({
         const text = `Found after the report, by @${from} (${findings.by.provider} ${findings.by.model}), and about security: ${grave.join('; ')}. Nobody has answered it yet. Write here what you want done, and the quest goes on.`;
         appendPost(appHome, swarmId, { ts: now(), from: 'council', to: [], text, channel: 'system', kind: 'system' });
       }
-      if (recorded) writeLists(appHome, swarmId, recorded.lists);
+      if (recorded) {
+        // Before the lists: one that dies in between leaves an entry for a round that never came, and that wakes nobody.
+        if (plan.wakes) oweWakes(swarmId, sq.whoGoesOn(fresh, recorded.lists, endedBy(fresh, from, said)), entry);
+        writeLists(appHome, swarmId, recorded.lists);
+      }
       if (answer) ({ note, last, quiet } = afterAnswer(swarmId, team, entry));
       // Queued in the same step as the post is saved: a process that dies before it has sent anything loses nothing.
       if (!quiet) saved = queueWithPost(swarmId, plan, entry, last);
@@ -1916,6 +1920,18 @@ export function createServer({
     const sent = await deliver(swarmId, membersData, entry, { wake: !quiet, more: last, only: entry.held ? ['coordinator'] : null, saved });
     if (lists) await sideTick(swarmId, { told: sent.delivered.map((d) => d.target) });
     return { swarmId, seq: entry.seq, from, mentions, ...(note ? { note } : {}), ...sent };
+  }
+
+  /** The lane this post ends for its author, { task, lane, result }, or null: a result about a step it has no lane in ends none. */
+  function endedBy(lists, name, said) {
+    const work = sq.workOf(lists, name);
+    if (!work || (said?.step && said.step !== work.task)) return null;
+    return { ...work, result: !said || said.result === 'VERIFIED' ? 'pass' : said.result === 'NOT VERIFIED' ? 'fail' : null };
+  }
+
+  /** Saves who has to be woken after this post; runHandOver does it. */
+  function oweWakes(id, wakes, { seq, from }) {
+    if (wakes.length) updateRun(appHome, id, (run) => { run.wakes = [...run.wakes ?? [], ...wakes.map((w) => ({ ...w, post: seq, by: from }))]; });
   }
 
   const modelOf = (m) => ({ provider: m.provider, model: m.model ?? 'default' });
@@ -2239,7 +2255,7 @@ export function createServer({
         const plan = seat && readPlan(appHome, id);
         if (!seat) continue;
         const run = readRun(appHome, id);
-        if ((newChat(plan) && (beforeApproval(plan) || run.waiting.length)) || switchesOf(run).waiting.length) out.push({ id, seat });
+        if ((newChat(plan) && (beforeApproval(plan) || run.waiting.length)) || switchesOf(run).waiting.length || run.wakes?.length) out.push({ id, seat });
       } catch {} // one that cannot be read stops nothing
     }
     return out;
@@ -2249,7 +2265,116 @@ export function createServer({
   async function runHandOver() {
     const seats = seatsHere();
     for (const { id, seat } of seats) signOfLife(id, seat); // all first: a send can take long
-    for (const { id, seat } of seats) await handOver(id, { me: seat }).catch((e) => questLog.log('status', { swarmId: id, why: 'hand-over', error: e.message }));
+    for (const { id, seat } of seats) {
+      await handOver(id, { me: seat }).catch((e) => questLog.log('status', { swarmId: id, why: 'hand-over', error: e.message }));
+      await carryWakes(id, seat).catch((e) => questLog.log('status', { swarmId: id, why: 'wake', error: e.message }));
+    }
+  }
+
+  /**
+   * Wakes who has to go on after a test result or a fix (`wakes` in run.json), each in its own chat and through the way
+   * swarm_add wakes an agent. An entry is claimed first, so one process at a time looks at it, asks git and wakes. The
+   * lists say whether it still has to be done: a lane that somebody was started in by hand needs nobody. `me` is the seat
+   * of this process; an agent never wakes itself, as a switch that comes first would end its own tool process.
+   */
+  async function carryWakes(id, me) {
+    if (!readRun(appHome, id).wakes?.length) return;
+    const terminals = await listHcTerminals();
+    if (!terminals.length) return; // hc could not be asked who rests
+    const key = (w) => [w.post, w.step].join(' ');
+    const mine = [];
+    updateRun(appHome, id, (run) => {
+      for (const w of run.wakes ?? []) {
+        if (claimHolds(w.claim) || w.askAt > now()) continue;
+        w.claim = { at: now(), pid: process.pid };
+        mine.push({ ...w });
+      }
+      return mine.length > 0;
+    });
+    for (const w of mine) {
+      let r = {};
+      try { r = await carryWake(id, w, { me, terminals }); } finally {
+        const said = r.say && (r.over || r.reason !== w.told) ? tellOfWake(id, r.lead, r.say) : null; // before the entry goes: cut off in between, it is said twice and never not at all
+        updateRun(appHome, id, (run) => {
+          const is = run.wakes?.find((x) => key(x) === key(w));
+          if (!is) return false;
+          if (r.over) { run.wakes = run.wakes.filter((x) => x !== is); return; }
+          delete is.claim;
+          if (r.reason) is.told = r.reason;
+          if (!r.soon) is.askAt = now() + ASK_AGAIN_MS;
+        });
+        if (said) await deliver(id, readMembers(appHome, id), said);
+      }
+    }
+  }
+
+  const tellOfWake = (id, lead, text) => appendPost(appHome, id, { ts: now(), from: 'watchdog', to: [lead], text: `@${lead} ${text}`, channel: 'system', kind: 'message' });
+
+  /**
+   * One claimed entry: { over } when it is done with, else it is looked at again, `soon` at the next look. `say` is the line
+   * for `lead`, who runs the step, once for each `reason`.
+   */
+  async function carryWake(id, w, { me, terminals }) {
+    const plan = readPlan(appHome, id);
+    const lists = readLists(appHome, id, plan);
+    const t = lists?.tasks.find((x) => x.id === w.step);
+    if (!t) return { over: true };
+    const quest = lists.quests.find((q) => q.id === t.quest);
+    const lead = quest.coordinator ?? 'coordinator';
+    const byHand = (name = `<a ${w.lane}>`) => `Go on by hand: swarm_add with name: "${name}", step: "${w.step}", lane: "${w.lane}".`;
+    const nobody = (why) => ({ over: true, lead, say: `Nobody is woken for step ${w.step} after #${w.post}: ${why.replace(/\.$/, '')}.` });
+    if (w.why) return nobody(w.why);
+    if (quest.stopped) return nobody(`the side quest has stopped: ${quest.stopped.why}`);
+    if (stageOf(plan) !== 'forge') return nobody('the building is over');
+    const { members } = readMembers(appHome, id);
+    const lane = t.lanes[w.lane];
+    if (t.rounds !== w.round || sq.openLane(lists, w.step) !== w.lane) return { over: true };
+    if (lane.state === 'running') {
+      const rec = members[lane.agent];
+      const cut = w.begun === lane.agent && readPosts(appHome, id).some((p) => p.kind === 'brief' && p.seq > (rec?.briefSeq ?? 0) && p.to.includes(lane.agent));
+      return { over: true, ...(cut ? { lead, say: `@${lane.agent} has a new brief for step ${w.step} on the board, but the process that sent it ended, so nobody knows whether it arrived. Look in its chat: hc read ${rec.terminal}. Not there? Send it to @${lane.agent} on the board.` } : {}) };
+    }
+    if (lane.state === 'starting') return { soon: true }; // by hand, or by a process that died: then the place is given back
+
+    // The one who had the lane last: a tester that was replaced is still in the list.
+    const name = w.agent ?? Object.keys(t.hands).filter((n) => t.hands[n] === w.lane).sort((a, b) => (members[b]?.briefSeq ?? 0) - (members[a]?.briefSeq ?? 0))[0];
+    const rec = members[name];
+    const live = liveMapFrom(terminals)[rec?.terminal];
+    if (!rec || rec.status === 'killed' || !isLiveTerm(live) || rec.step !== w.step || rec.lane !== w.lane) return { over: true, lead, say: `${name ? `@${name}` : `The ${w.lane}`} cannot be woken for step ${w.step}: ${!name ? 'nobody was it yet' : rec && rec.status !== 'killed' && isLiveTerm(live) ? 'it has another step now' : 'its chat is gone'}. ${byHand(name)}` };
+    const waits = (reason, why, more = {}) => ({ lead, reason, say: `@${name} waits to be woken for step ${w.step}: ${why.replace(/\.$/, '')}. It is woken by itself after that.`, ...more });
+    const { pause } = readRun(appHome, id);
+    if (sq.pausedBy(pause, quest.id)) return waits('pause', pauseWords(pause, quest.id));
+    if (name === me || ['working', 'starting', 'blocked'].includes(live.status)) return { soon: true };
+    if (w.lane !== 'builder') {
+      let left;
+      try { left = await notMerged(lists, lists.files.filter((f) => f.tasks.includes(w.step))); } catch { return {}; } // git did not answer
+      if (left) return waits('merge', `${left}. Merge its builder's branch`, { say: `${left}: merge the builder's branch of step ${w.step}, and @${name} is woken by itself. ${byHand(name)}` });
+    }
+    const { provider, model } = owedSwitch(id, name, rec.choice) ?? rec;
+    const stop = quotaStop(plan)(provider, model);
+    if (stop) return waits('quota', stop.text);
+
+    const place = { id, name, taken: null, before: whoIs(rec), look: true, seat: { lead, quest: quest.id, task: t.id, lane: w.lane, at: lists.roots[Math.max(0, lists.repos.indexOf(t.owns[0]?.repo))].at } };
+    updateRun(appHome, id, (run) => { const is = run.wakes?.find((x) => x.post === w.post && x.step === w.step); if (is) is.begun = name; });
+    try { await wakeAgain({ brief: wakeBrief(id, w) }, place, rec, terminals, plan); } catch (e) {
+      givePlaceBack(place, { failed: true });
+      const why = e.message.replace(/^@\S+ was not started: /, '');
+      if (place.briefed) return { over: true, lead, say: `@${name} could not be woken for step ${w.step}: ${why.replace(/\.$/, '')}. ${byHand(name)}` };
+      if (whoIs(readMembers(appHome, id)?.members?.[name]) !== place.before) return { soon: true }; // another call was quicker
+      return waits(why.replace(/\d+/g, ''), why); // the numbers change, the reason does not
+    }
+    return { over: true, lead, say: `@${name} was woken for step ${w.step}, as its ${w.lane}.` };
+  }
+
+  /** What the woken agent reads: the fault as its tester wrote it and the runs that show it. */
+  function wakeBrief(id, w) {
+    const posts = readPosts(appHome, id);
+    const found = posts.findLast((p) => p.seq <= w.post && p.verdict?.step === w.step && p.verdict.result === 'NOT VERIFIED');
+    const fault = found ? `@${found.from} found in #${found.seq}:\n${found.text}` : '';
+    const shows = (found?.evidence?.proofs ?? []).filter((p) => p.exit !== 0).map((p) => `- ${p.command} (exit ${p.exit ?? 'unknown'})${p.log ? `, log: ${p.log}` : ''}${p.output ? `\n  ${String(p.output).slice(0, 600)}` : ''}`);
+    const how = shows.length ? `\nHow to show it:\n${shows.join('\n')}` : '';
+    if (w.lane === 'builder') return `Step ${w.step} came back to you. ${fault}${how}\nMend it and commit.`;
+    return `Step ${w.step} was mended, and it is merged: test what the main working tree has now, the fault and the rest of the step. ${fault}${how}`;
   }
 
   /** One that was not woken, as its setup had failed, gets its first brief before the next thing it is sent. */
@@ -5495,7 +5620,7 @@ export function createServer({
     const text = `@${name} [${member.role}] ${String(args.brief)}`;
     let entry = null;
     // On the board before its lane runs: when this is cut off in between, there is a brief to read.
-    const refused = confirmPlace(place, () => { entry = appendPost(appHome, id, { ts: now(), from: seat.lead, to: [name], text, channel: 'brief', kind: 'brief' }); });
+    const refused = confirmPlace(place, () => { place.briefed = true; entry = appendPost(appHome, id, { ts: now(), from: seat.lead, to: [name], text, channel: 'brief', kind: 'brief' }); });
     if (refused) throw new Error(`@${name} was not started: ${refused}`);
     withSwarmLock(appHome, id, () => putInLine(id, name, member.choice));
     await carrySwitches(id, { only: [name] }); // before its brief. One that cannot be switched works on as it is, and the board says why
@@ -5512,7 +5637,7 @@ export function createServer({
       patchRecord(id, name, { briefSeq: entry.seq, status: 'working', startedBy: seat.lead });
     });
     givePlaceBack(place);
-    touchWatchdog(id);
+    if (!place.look) touchWatchdog(id); // any agent's tool process wakes, and only a coordinator's watches
     questLog.log('spawn', { swarmId: id, name, again: true, lane: seat.lane, step: seat.task, stage: stageOf(plan) });
     return { swarmId: id, name, again: true, role: member.role, terminal: member.terminal, cwd: member.cwd, branch: member.branch ?? null, seq: entry.seq };
   }
