@@ -656,12 +656,56 @@ const LIST = (over = {}) => {
   const tasks = over.tasks?.(of) ?? Array.from({ length: over.steps ?? 4 }, (_, i) => ({ id: String(i + 1), name: `Part ${i + 1}`, quest: "s1", after: [], rounds: 0, lanes: i === 0 ? of("done", "done", "done", "done") : i === 1 ? of("done", ["running", "bo"], "todo", "todo") : of("todo", "todo", "todo", "todo") }));
   const selected = { swarmId: "q1", coordinatorTerminal: "t1", plan: { title: "Auth refactor", stage: "forge", rules: 1, sideQuests: true, ...over.plan }, posts: over.posts ?? [], hallView: over.hallView, recordRead: over.recordRead ?? true,
     members: { bo: { role: "worker", provider: "claude", workspace: "worktree", status: "working", briefSeq: 1, terminal: "t9", chatId: "chat9", live: { state: "live", status: "working" }, ...over.bo }, ...over.members },
-    record: over.record === undefined ? { quests: [{ id: "s1", name: "The house", after: [] }], tasks } : over.record, planSteps: tasks.map((t) => ({ id: t.id, title: t.name, workers: t.id === "2" ? ["bo"] : [] })) };
+    record: over.record === undefined ? { quests: [{ id: "s1", name: "The house", after: [] }], tasks, ...over.lists } : over.record, planSteps: tasks.map((t) => ({ id: t.id, title: t.name, workers: t.id === "2" ? ["bo"] : [] })) };
   // As it reaches the pill: through shared state, so as plain data.
   return JSON.parse(JSON.stringify(questSummary(selected, assignBays(selected).workers, ["t1"])));
 };
 const show = (view, cx, q) => { globalThis.__shared["swarm.quest"] = { [KEY]: q }; return view.render(cx); };
 const sayOf = (node) => node.calls.find((c) => c[0] === "accessibility_label")?.[1];
+
+/** Four steps: 1 passed and step 4 then changed its file, 2 is at work, 3 is done. */
+const AGAIN = (over = {}) => LIST({
+  tasks: (of) => [["1", "s1", of("done", "done", "todo", "todo")], ["2", "s2", of("done", ["running", "bo"], "todo", "todo")], ["3", "s1", of("done", "done", "done", "done")], ["4", "s2", of("done", "done", "todo", "todo")]]
+    .map(([id, quest, lanes]) => { lanes.builder.at = 5; return { id, name: `Part ${id}`, quest, after: [], rounds: 0, begun: 20, owns: [{ repo: "/r", path: "src" }], lanes }; }),
+  lists: { fold: true, cases: [], quests: [{ id: "s1", name: "The house", after: [], once: true, turn: 21, reopened: { why: "src/a.js changed after it was finished" } }, { id: "s2", name: "The garden", after: ["s1"] }], files: [{ repo: "/r", path: "src/a.js", quests: ["s1"], tasks: ["4"] }] },
+  posts: [{ seq: 4, ts: 9, from: "ti", to: ["coordinator"], kind: "review", text: "VERIFIED abc1234 step 1" }], members: { ti: { role: "tester", provider: "claude", workspace: "reviewer", status: "working", briefSeq: 1, live: { state: "live", status: "idle" } } }, ...over });
+const at = async (width, fn) => { const had = globalThis.window; globalThis.window = { viewport_size: () => ({ width, height: 820 }) }; try { return await fn(); } finally { globalThis.window = had; } };
+
+test("step list: a step to check again has a sign of its own, no parts, and is counted apart where there is room", async () => {
+  const { view, cx, hooks } = await setup();
+  try {
+    const q = AGAIN(), count = (el) => byId(el, "qp-count").children.join(""), icons = (el) => { let n = 0; walk(el, (x) => { if (sayOf(x) === "Passed before, to check again") n++; }); return n; };
+    await at(1280, () => {
+      let el = show(view, cx, q);
+      assert.equal(count(el), "1 of 4 done, 1 to check again", "closed, with room");
+      assert.equal(sayOf(byId(el, "qp-toggle")), "Building, Step 2, 1 of 4 done, 1 to check again, closed");
+      byId(el, "quest-pill").handlers.click({}, cx);
+      el = view.render(cx);
+      const open = textOf({ __node: byId(el, "qp-open") });
+      assert.match(open, /^Auth refactor \| 1 of 4 done, 1 to check again \|/);
+      assert.match(open, /Part 1 \| Passed before\. Needs one more check, because step 4 changed its files \| /);
+      assert.deepEqual([count(el), icons(el)], ["1 of 4 done", 1], "said once while it is open");
+      byId(el, "quest-pill").handlers.click({}, cx);
+    });
+    await at(336, () => { // 320 wide
+      const el = view.render(cx);
+      assert.equal(count(el), "1 of 4 done", "the count stays whole");
+      assert.match(sayOf(byId(el, "qp-toggle")), /1 of 4 done, 1 to check again, closed$/, "and it is still spoken");
+    });
+    // A Quest panel from before this change sends none of it: today's words and count.
+    const old = structuredClone(q);
+    delete old.list.again;
+    for (const r of old.list.groups.flatMap((g) => g.rows)) if (r.again) { delete r.again; r.who = "Built, waits for a tester"; }
+    await at(1280, () => {
+      let el = show(view, cx, old);
+      assert.equal(count(el), "1 of 4 done");
+      byId(el, "quest-pill").handlers.click({}, cx);
+      el = view.render(cx);
+      assert.doesNotMatch(textOf(el), /check again|Passed before/);
+      assert.equal(icons(el), 0);
+    });
+  } finally { hooks.deregister(); }
+});
 
 test("step list: the bar says what is worked on and how many steps are done, and opens the list", async () => {
   const { view, cx, timers, hooks } = await setup();
