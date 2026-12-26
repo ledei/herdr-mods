@@ -1003,7 +1003,8 @@ reach the agent once, and the second is an error ("no longer open"; "too late" w
 **In the queue.** An answer that waits there keeps its question. Moved or sent now: still its answer. Deleted, or
 Stop: `undelivered`, and its text does not go to the composer (it is with the question). `queue_edit` gives the text
 back with `questions: string[]`, the questions it answers, now `undelivered`; the mod's `send` can pass those `questions`
-along, and the edited message then counts as their answer.
+along, and the edited message then counts as their answer. The words of an edited one are the person's own: Stop gives
+them back to the composer like any other queued message (`abort`'s `restored`).
 
 ### The agent's side
 
@@ -1013,8 +1014,11 @@ along, and the edited message then counts as their answer.
   person declined. Closed ones aren't repeated. With an empty poster, no pins and none of those, nothing is added.
 - **The start note** tells an agent about `pin ask` and `pin withdraw` while the pin is still empty. Claude Code gets it
   with `--append-system-prompt-file` at every start, Codex as `developerInstructions` when a thread starts, resumes or
-  forks. Pi, Antigravity, omp and Devin get it as one line before the first message of a new or forked session (after a
-  provider switch's checkpoint); a first message that is a command goes without it, and the next one carries it. The
-  chat never shows it.
+  forks. Those replace the person's own `developer_instructions`, so the host reads theirs (`config/read`) and sends
+  them along, first; if they can't be read, the note stays out. Pi, Antigravity, omp and Devin get it as one line at
+  the END of the first message of a new or forked session (Pi: the message's last line, after an empty one; the ACP
+  agents: a text block of its own right behind the message's); a first message that is a command goes without it, and
+  the next one carries it. The chat never shows it: it hides exactly today's words, so a reworded note would show the
+  old one in chats begun before.
 - Claude Code records its system prompt with the conversation and replays that on a resume, so one begun before v3.18 gets
   no note until it is compacted.

@@ -509,8 +509,10 @@ if want v3 || want codex; then
   until_ '[ "$(other_text name)" = x ]' 3 || { note "Enter or x didn't land: again, primed"; keys 56:shift enter; sleep 0.4; keys "text:x"; until_ '[ "$(other_text name)" = x ]' 3 || true; }
   [ "$(other_text name)" = x ] && ok "Enter on the empty field gave it the keyboard: x landed there" || fail "the field didn't take the keyboard: others $(d "d['dialog']['others']"), composer \"$(d 'd["composer"]["text"]')\""
   DLG=$(d 'd["dialog"]["id"]')
-  "$REPO/bin/herdr-chat-host" op --chat "$CHAT" --state-dir "$STATE" dialog_answer "{\"dialog\": \"$DLG\", \"cancelled\": true}" >>"$LOG" 2>&1 || fail "another client's answer"
-  expect '[ "$(d "d[\"dialog\"]")" = null ]' "another client cancels the card: it goes" 5
+  "$REPO/bin/herdr-chat-host" op --chat "$CHAT" --state-dir "$STATE" dialog_answer "{\"dialog\": \"$DLG\", \"cancelled\": true}" >>"$LOG" 2>&1 && fail "another client's answer was taken" || ok "another client can't answer a question"
+  [ "$(d 'd["dialog"]["id"]')" = "$DLG" ] && ok "the card is still there" || fail "the card went away"
+  "$REPO/bin/herdr-chat-host" op --chat "$CHAT" --state-dir "$STATE" abort >>"$LOG" 2>&1 || fail "another client's Stop"
+  expect '[ "$(d "d[\"dialog\"]")" = null ]' "another client stops the turn: the card goes" 5
   keys "text:hi"
   until_ '[ "$(d "\"hi\" in d[\"composer\"][\"text\"]")" = true ]' 3 || { note "hi didn't land: again, primed"; keys 56:shift "text:hi"; until_ '[ "$(d "\"hi\" in d[\"composer\"][\"text\"]")" = true ]' 3 || true; }
   [ "$(d '"hi" in d["composer"]["text"]')" = true ] && ok "the keyboard is back in the composer: typing lands there" || fail "typed into nothing: the composer has \"$(d 'd["composer"]["text"]')\""
