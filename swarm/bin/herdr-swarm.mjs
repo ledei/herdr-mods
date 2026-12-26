@@ -790,7 +790,7 @@ export function createServer({
             reason: rl.message || `${m.provider} quota reached`,
             continue_now: true,
           }).catch((e) => ({ skipped: [{ reason: e.message }] }));
-          if (sw.switched?.length) autoSwitched = sw.switched[0];
+          if (sw.switched?.length) { autoSwitched = sw.switched[0]; await redraw(swarmId); }
           else refused = sw.skipped[0] ?? null;
           questLog.log('status', { swarmId, name: wName, why: 'failover', to: nextProvider, switched: autoSwitched, ...(refused ? { refused: refused.reason } : {}) });
         }
@@ -877,7 +877,6 @@ export function createServer({
       alerts.push({ swarmId, seq: entry.seq, delivered, ...(coordRes.unresolved ? { unresolved: coordRes.reason } : {}), ...diag });
     }
     stopWatchdogIfEmpty();
-    for (const id of watchedSwarms.keys()) if (!opts.swarmId || opts.swarmId === id) await redraw(id);
     return alerts;
   }
 
@@ -2296,7 +2295,6 @@ export function createServer({
     for (const { id, seat } of seats) {
       await handOver(id, { me: seat }).catch((e) => questLog.log('status', { swarmId: id, why: 'hand-over', error: e.message }));
       await carryWakes(id, seat).catch((e) => questLog.log('status', { swarmId: id, why: 'wake', error: e.message }));
-      await redraw(id);
     }
   }
 
@@ -2320,6 +2318,7 @@ export function createServer({
       }
       return mine.length > 0;
     });
+    let woken = false;
     for (const w of mine) {
       let r = {};
       try { r = await carryWake(id, w, { me, terminals }); } catch (e) { questLog.log('status', { swarmId: id, why: 'wake', error: e.message }); } finally {
@@ -2333,8 +2332,10 @@ export function createServer({
           if (!r.soon) is.askAt = now() + ASK_AGAIN_MS;
         });
         if (said) await deliver(id, readMembers(appHome, id), said);
+        woken ||= Boolean(r.over);
       }
     }
+    if (woken) await redraw(id);
   }
 
   const tellOfWake = (id, lead, text) => appendPost(appHome, id, { ts: now(), from: 'watchdog', to: [lead], text: `@${lead} ${text}`, channel: 'system', kind: 'message' });
@@ -4107,7 +4108,9 @@ export function createServer({
         dropWaiting(id, d.w, () => false);
       }
     }));
-    return [...done, ...went.filter(Boolean)].map(({ name, switched, reason }) => ({ name, ...(switched ? { switched } : { reason }) }));
+    const out = [...done, ...went.filter(Boolean)].map(({ name, switched, reason }) => ({ name, ...(switched ? { switched } : { reason }) }));
+    if (out.length) await redraw(id); // this also runs with no tool command around it
+    return out;
   }
 
   /** The entry this process claimed leaves the line when `over` says so and no newer choice took its place; else it only loses the claim. */

@@ -140,6 +140,21 @@ test('diagram: it is made again when an agent changes, only once it was asked fo
   assert.equal(state(), 'waiting', 'after a kill');
 });
 
+test('diagram: a switch that waits is drawn when the tool carries it out, and nothing is drawn anew just because it looks', async () => {
+  const s = await quest();
+  await s.add('build', { step: '1' });
+  s.status('build', 'working');
+  const { seq } = await s.make('t77').personPost(s.id, decisions.switchText([{ agent: 'build', maker: 'claude', model: 'sonnet', effort: 'low', why: 'faster' }]), { terminal: 't77', to: ['coordinator'] });
+  await s.call('swarm_switch', { name: 'build', provider: 'claude', model: 'sonnet', effort: 'low', person_post: seq });
+  const { canvas } = await s.srv.diagram(s.id);
+  const box = () => node(dataIn(boardOf(canvas)), 'build');
+  await s.srv.tick();
+  assert.deepEqual([box().state, Boolean(box().waiting)], ['working', true]);
+  s.status('build', 'idle'); // its turn ended: no tool command says so
+  await s.srv.tick();
+  assert.deepEqual([box().model, box().state, box().waiting], ['sonnet', 'resting', undefined]);
+});
+
 test('diagram: a drawing that cannot be written stops no start, switch or end', async () => {
   const s = await quest();
   await s.srv.diagram(s.id);
