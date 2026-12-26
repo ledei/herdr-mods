@@ -42,12 +42,11 @@ export function decisionsOf(posts) {
   return { made: of('made'), open: of('ask').filter((q) => !past(q) && !answered.some((a) => a.answers === q.seq) && !of('ask').some((n) => standsFor(n, q))), answered, stopped: of('stopped') };
 }
 
-// "#2 yes" on a line of its own, also with names before it or an answer to another question beside it: "@build #2 yes and #3 no."
-const ONE = '#\\d+[ \\t:,.*]{1,5}(?:yes|no|ja|nej)';
-const ANSWERS = new RegExp(`^[\\s*]*(?:@[\\w-]+[\\s,:]*)*\\**${ONE}(?:(?:[ \\t]*[.,][ \\t]*(?:(?:and|och)[ \\t]+)?|[ \\t]+(?:and|och)[ \\t]+)${ONE})*[\\s*]*[.!]*[\\s*]*$`, 'i');
+// A line that holds nothing but @names and answers: "@all #2 yes", "#2: Yes.", "#2 no. #3 yes".
+const ANSWERS = /^[\s:.,!]*(?:(?:@[\w-]+|#\d+[\s:,.]{1,5}(?:yes|no|ja|nej))(?:[\s:.,!]+|$))+$/i;
 /**
  * What this post of the person says to question `n`: true, false, null when that is unclear, undefined when it says nothing.
- * A yes approves something, so it has to stand on a line of its own. A no is found anywhere, as is a yes that is no answer.
+ * A yes approves something, so it has to stand on a line with nothing but names and answers. A no is found anywhere, as is a yes that is no answer.
  */
 function saysTo(n, { text }) {
   const said = (part) => [...part.matchAll(new RegExp(`#${n}[\\s:,.*]{1,5}(yes|no|ja|nej)(?![\\p{L}\\p{N}])`, 'giu'))].map((m) => /^[yj]/i.test(m[1]));
@@ -77,6 +76,13 @@ export function answeredQuestion(d, posts) {
   const approved = saysTo(question.seq, reply) ?? null;
   if (approved === null) throw new Error(`#${reply.seq} does not answer it. ${question.adds ? 'Something new' : question.reopens ? 'New fix rounds: that' : question.design ? 'A design' : 'A new finish line'} needs the person's own answer: ask them to write ${ownLine(question.seq)}.`);
   return { question, reply, approved };
+}
+
+/** What to say when this post of the person mentions a yes to an open question and gives none, or null: it must not vanish. */
+export function unclearAnswer(post, posts) {
+  const asked = decisionsOf(posts).open.filter((q) => yesOrNo(q) && q.seq < post.seq && saysTo(q.seq, post) === null);
+  const forms = asked.map((q) => ownLine(q.seq)).join(', and ');
+  return asked.length ? `The answer to ${asked.map((q) => `#${q.seq}`).join(' and ')} in #${post.seq} is not clear, so nothing is approved: "${flat(post.text).slice(0, 300)}". A clear one is ${forms}, with no other word on that line.` : null;
 }
 
 /** What else changed in the plan file when something was added: said, because the yes is not about that. */

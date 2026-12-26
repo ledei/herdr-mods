@@ -62,7 +62,7 @@ import {
 } from '../lib/store.mjs';
 import { EFFORTS, buildingSteps, isChecker, leavesPlan, linesNow, parseAgents, plannedName, sharedModels, shown, startAs, switchesOf, testersIn, withLine } from '../lib/agents.mjs';
 import { projectIn, recordOf, saveRecord } from '../lib/closing.mjs';
-import { besideSwitches, answeredQuestion, decisionBlocks, decisionText, decisionsOf, personSwitch, readDecision } from '../lib/decisions.mjs';
+import { besideSwitches, unclearAnswer, answeredQuestion, decisionBlocks, decisionText, decisionsOf, personSwitch, readDecision } from '../lib/decisions.mjs';
 import { clock, quotaOf, readUsage, shownFor, usedUp } from '../lib/quota.mjs';
 import * as sq from '../lib/side-quests.mjs';
 import { VERDICT_RULE, changedFiles, commitsToOrder, notInFinal, ownedByNobody, parseVerdict, reportResults, resultSaid, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
@@ -1800,6 +1800,7 @@ export function createServer({
     const { me, unknown } = once.caller ??= callerIn(swarmId, { always: Boolean(about) }); // asks ps
     let last = null; // for the coordinator, when an answer wakes it: what this one means
     let quiet = false;
+    let unclear = null; // for the coordinator: the person mentioned a yes that is none
     let saved = []; // who has it in `waiting` already
     const [seat] = once.seat ??= [(member || brought || args.findings !== undefined) && newRules(plan) && (me || unknown) ? (me ? seatIn(swarmId, me) : null) : from];
     const records = lists ? await recordsOf(plan, lists, membersData.members, member, args, { said, commits, proofs: brought?.evidence.proofs ?? [] }) : null; // asks git
@@ -1909,6 +1910,8 @@ export function createServer({
         writeLists(appHome, swarmId, recorded.lists);
       }
       if (answer) ({ note, last, quiet } = afterAnswer(swarmId, team, entry));
+      unclear = person ? unclearAnswer(entry, readPosts(appHome, swarmId)) : null;
+      if (unclear) appendPost(appHome, swarmId, { ts: now(), from: 'watchdog', to: [], text: unclear, channel: 'system', kind: 'system' });
       // Queued in the same step as the post is saved: a process that dies before it has sent anything loses nothing.
       if (!quiet) saved = queueWithPost(swarmId, plan, entry, last);
       markRead(swarmId, from, entry.seq, membersData);
@@ -1920,7 +1923,7 @@ export function createServer({
       return entry;
     });
     if (entry === CHANGED) return CHANGED;
-    const sent = await deliver(swarmId, membersData, entry, { wake: !quiet, more: last, only: entry.held ? ['coordinator'] : null, saved });
+    const sent = await deliver(swarmId, membersData, entry, { wake: !quiet, more: unclear ?? last, moreTo: unclear && 'coordinator', only: entry.held ? ['coordinator'] : null, saved });
     if (lists) await sideTick(swarmId, { told: sent.delivered.map((d) => d.target) });
     return { swarmId, seq: entry.seq, from, mentions, ...(note ? { note } : {}), ...sent };
   }
@@ -2408,8 +2411,8 @@ export function createServer({
     return `waits: it could not be typed to @${target}, and is tried again`;
   }
 
-  /** Wakes everyone a saved post reaches (`only`: just these of them); without `wake` they find it on the board. */
-  async function deliver(swarmId, membersData, entry, { wake = true, only = null, more = null, saved = [] } = {}) {
+  /** Wakes everyone a saved post reaches (`only`: just these of them), with `more` under it (`moreTo`: for this one alone); without `wake` they find it on the board. */
+  async function deliver(swarmId, membersData, entry, { wake = true, only = null, more = null, moreTo = null, saved = [] } = {}) {
     const { from } = entry;
     const targets = [...new Set(only ?? [...entry.to, ...(entry.also ?? [])])].filter((target) => target !== from);
     if (!wake) {
@@ -2446,7 +2449,7 @@ export function createServer({
         queued.push({ target, terminal: rec.terminal, ...(res.unresolved ? { unresolved: res.reason } : {}) });
         continue;
       }
-      const r = await exec('hc', ['send', rec.terminal, envelopeFor(swarmId, full, target)], { timeout: 10000, allowFail: true });
+      const r = await exec('hc', ['send', rec.terminal, envelopeFor(swarmId, moreTo && target !== moreTo ? entry : full, target)], { timeout: 10000, allowFail: true });
       if (r.code === 0) {
         delivered.push({ target, terminal: rec.terminal, ...(res.unresolved ? { unresolved: res.reason } : {}) });
       } else {
@@ -2455,7 +2458,7 @@ export function createServer({
     }
 
     enqueue(swarmId, entry.seq, queued.map((d) => d.target).filter((name) => !saved.includes(name) && !late.includes(name)), more); // else it may be sent by now
-    enqueue(swarmId, entry.seq, late, more, { atOnce: true });
+    enqueue(swarmId, entry.seq, late, moreTo ? null : more, { atOnce: true }); // the coordinator is never switched
     await handOver(swarmId); // also what others have waiting and no tool process of their own hands over
     if (queued.length) {
       const left = readRun(appHome, swarmId).waiting;
