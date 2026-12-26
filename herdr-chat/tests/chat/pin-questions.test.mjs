@@ -1,8 +1,13 @@
 // The pin's questions (step 17) in the chat screen: pins.js, questions.js, dialogs.js and main.js drawn against a
 // recording GPUI stub, with the host's records as protocol.md v3.18 gives them. The host itself: tests/host/pin-questions.test.ts.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 // An element that keeps its text children, id, handlers and colours, so a test can read what is drawn and press it.
 function el() {
@@ -839,4 +844,28 @@ test("pin questions: in a low chat, the poster and the pinned messages give way,
   all0(card(v), "pins-poster-scroll");
   await press(v, "pins-seg-messages");
   all0(card(v), "pins-list");
+});
+
+// ---------------------------------------------------------------- the sign that this screen shows questions
+
+// With the mod.json this screen is installed with, as the host reads it from the app home: a made-up one.
+test("pin questions: with this screen installed, an agent hears of `pin ask` and can leave a question", async () => {
+  const { startHost } = await import("../host/harness.ts");
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "pin-sign-")));
+  mkdirSync(join(home, "mods", "chat"), { recursive: true });
+  copyFileSync(new URL("../../herdr-app/mods/chat/mod.json", import.meta.url), join(home, "mods", "chat", "mod.json"));
+  const h = await startHost({ name: "pin-sign-pi", speed: 5, env: { HERDR_APP_HOME: home } });
+  try {
+    await h.client.waitFor((x) => x.state.phase === "idle", 10_000);
+    await h.client.req("send", { text: "hello" });
+    await h.client.waitFor((x) => x.items.some((i) => i.kind === "assistant" && !i.streaming), 5000);
+    assert.match(h.piCommands().find((c) => c.type === "prompt").message, /^hello\n\n<chat-note>The person sees a Pinned /, "the start note");
+    const out = execFileSync(fileURLToPath(new URL("../../bin/herdr-chat", import.meta.url)), ["pin", "ask", "Tea or coffee?"], {
+      env: { ...process.env, HERDR_CHAT_ID: h.chat, HERDR_CHAT_STATE_DIR: h.stateDir, HERDR_CHAT_NODE: process.execPath }, encoding: "utf8",
+    });
+    assert.match(out, /q-[0-9a-f]+/);
+  } finally {
+    await h.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
 });
