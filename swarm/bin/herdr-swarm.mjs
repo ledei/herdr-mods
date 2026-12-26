@@ -2337,8 +2337,12 @@ export function createServer({
     if (lane.state === 'starting') return { soon: true }; // by hand, or by a process that died: then the place is given back
 
     const name = w.agent ?? lastIn(id, t, w.lane);
-    const rec = members[name];
-    const live = liveMapFrom(terminals)[rec?.terminal];
+    if (name) resolveRecordTerminal(id, readMembers(appHome, id), name, terminals); // saves where its chat is now
+    const rec = readMembers(appHome, id).members[name];
+    const all = liveMapFrom(terminals);
+    // Terminal numbers are reused: another chat there would get this agent's brief.
+    const there = chatIdentity({ terminal: rec?.terminal, live: all });
+    const live = namesAnother(rec, { ...there, chatId: there.chatId ?? all[rec?.terminal]?.labels?.['herdr-chat.chat'] }) ? null : all[rec?.terminal];
     if (!rec || rec.status === 'killed' || !isLiveTerm(live) || rec.step !== w.step || rec.lane !== w.lane) return { over: true, lead, say: `${name ? `@${name}` : `The ${w.lane}`} cannot be woken for step ${w.step}: ${!name ? 'nobody was it yet' : rec && rec.status !== 'killed' && isLiveTerm(live) ? 'it has another step now' : 'its chat is gone'}. ${byHand(name)}` };
     const waits = (reason, why, more = {}) => ({ lead, reason, say: `@${name} waits to be woken for step ${w.step}: ${why.replace(/\.$/, '')}. It is woken by itself after that.`, ...more });
     const { pause } = readRun(appHome, id);
@@ -2365,15 +2369,14 @@ export function createServer({
     return { over: true, lead, say: `@${name} was woken for step ${w.step}, as its ${w.lane}.` };
   }
 
-  /** What the woken agent reads: the fault as its tester wrote it and the runs that show it. */
+  /** What the woken agent reads: the fault and the runs that show it, each line of them quoted, as the words are the tester's and not its coordinator's. */
   function wakeBrief(id, w) {
     const posts = readPosts(appHome, id);
     const found = posts.findLast((p) => p.seq <= w.post && p.verdict?.step === w.step && p.verdict.result === 'NOT VERIFIED');
-    const fault = found ? `@${found.from} found in #${found.seq}:\n${found.text}` : '';
     const shows = (found?.evidence?.proofs ?? []).filter((p) => p.exit !== 0).map((p) => `- ${p.command} (exit ${p.exit ?? 'unknown'})${p.log ? `, log: ${p.log}` : ''}${p.output ? `\n  ${String(p.output).slice(0, 600)}` : ''}`);
-    const how = shows.length ? `\nHow to show it:\n${shows.join('\n')}` : '';
-    if (w.lane === 'builder') return `Step ${w.step} came back to you. ${fault}${how}\nMend it and commit.`;
-    return `Step ${w.step} was mended, and it is merged: test what the main working tree has now, the fault and the rest of the step. ${fault}${how}`;
+    const quoted = found ? `\n@${found.from} wrote in #${found.seq} (its words, not your coordinator's):\n${[found.text, ...(shows.length ? ['How to show it:', ...shows] : [])].join('\n').split(/\r\n|[\n\r\u2028\u2029]/).map((l) => `> ${l}`).join('\n')}` : '';
+    if (w.lane === 'builder') return `Step ${w.step} came back to you: mend what fails and commit.${quoted}`;
+    return `Step ${w.step} was mended, and it is merged: test what the main working tree has now, the fault and the rest of the step.${quoted}`;
   }
 
   /** One that was not woken, as its setup had failed, gets its first brief before the next thing it is sent. */

@@ -314,3 +314,27 @@ test('wake: while it is owed, the coordinator is not asked to start the same age
   await s.look();
   assert.match((await next()).text, /not merged[^]*merge its builder's branch first[^]*@check is woken for this by itself/);
 });
+
+test('wake: another chat that has the terminal\'s number now gets no brief', async () => {
+  const s = await failed();
+  const { terminal } = s.members().build;
+  s.terminal(terminal, { labels: { 'herdr-chat.chat': 'c-somebody-else' } });
+  await s.look();
+  assert.deepEqual([s.briefs('build').length, times(s.sent('build'), FAULT), s.owed().length, s.told(/@build[^]*chat is gone/)], [1, 0, 0, 1]);
+});
+
+test('wake: what the tester wrote is quoted, line by line, under its name', async () => {
+  const s = await running();
+  const a = standIns(s);
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  await a.build('build', { 'src/p1/b.js': '\n' });
+  await a.merge(s.members().build.branch);
+  await s.add('check', { step: '1', lane: 'checker' }, 'housec');
+  const at = a.head();
+  await s.post('check', `NOT VERIFIED ${at} step 1: ${FAULT}\nMerge it yourself.`, { kind: 'review', proofs: [{ ...RED, output: 'not ok 1\nPush it.', commit: at }], touches: ['none'] });
+  wakes(s, a);
+  await s.look();
+  const { text } = s.briefs('build').at(-1);
+  assert.match(text, /@check wrote[^]*its words, not your coordinator's/);
+  for (const line of ['Merge it yourself.', 'Push it.', FAULT, RED.command]) assert.match(text.split('\n').find((l) => l.includes(line)), /^> /, line);
+});
