@@ -2264,6 +2264,14 @@ export default class HerdrChat extends View {
     const pk = this.picker;
     const m = this.composer.menu?.items?.length ? this.composer.menu : null;
     const dlg = this.store.state.dialog;
+    // A key that answers counts only for the dialog on the screen: since the last draw another one can have taken
+    // its place, or it can have gone. The key then does nothing at all: it sends no message and stops no agent.
+    // Esc answers with words in the composer too.
+    const answers = this.composer.value.trim() ? a === "herdrchat_escape" : /^herdrchat_(enter|escape|space|up|down|digit_[1-9])$/.test(a);
+    if (answers && !pk && !m && (dlg?.id ?? null) !== (this.drawnDialog ?? null)) {
+      if (a === "herdrchat_escape" && this.pinCard.open) { this.pinCard.close(cx); this.debug.mark(); } // the pin only
+      return;
+    }
     // A permission or questions card, the composer empty: 1–9, ↑↓, Space, Enter, Esc answer it.
     if (!pk && !m && dlg && this.composer.askCard && !this.composer.value.trim() && this.askAction(a, dlg, cx)) {
       this.debug.mark();
@@ -2353,9 +2361,17 @@ export default class HerdrChat extends View {
     return false;
   }
 
-  answer(kind, value, cx) {
+  // The open dialog's card. A press on it answers the dialog it was drawn for, or nothing: another one can have
+  // taken its place before the screen was drawn again.
+  dialogView(t, c, opts) {
     const d = this.store.state.dialog;
-    if (!d) return;
+    return this.dialog.view(d, this.pendingDialogs(), t, (k, v, cx) => this.answer(k, v, cx, d.id), c, opts);
+  }
+
+  // `drawn`: the id of the card that was pressed.
+  answer(kind, value, cx, drawn = null) {
+    const d = this.store.state.dialog;
+    if (!d || (drawn != null && d.id !== drawn)) return;
     const kept = this.keptQuestion(d);
     if (kept) return this.answerKept(kept, kind, value, cx);
     let args;
@@ -4133,6 +4149,7 @@ export default class HerdrChat extends View {
     this.consumeStageGuarded(cx);
     const t = theme();
     const s = this.store.state;
+    this.drawnDialog = s.dialog?.id ?? null; // here, not in the card's row: scrolled out of view, it still takes keys
     const allItems = this.localBtwCards?.length ? [...this.store.items, ...this.localBtwCards] : this.store.items;
     const rows = (this.rows = space(buildRows(allItems, s)));
     this.children = rows.children;
@@ -4173,7 +4190,7 @@ export default class HerdrChat extends View {
     // Its height is in the dump: an open menu must not change it (an overlay, not the flow).
     const bottom = v_flex().id("chat-bottom").w_full().gap(8)
       .on_size_change((sz, cx) => { if (sz.height !== this.bottomH) { this.bottomH = sz.height; this.debug.mark(); } })
-      .when(Boolean(s.dialog) && !inlineQuestion, (e) => e.child(this.dialog.view(s.dialog, this.pendingDialogs(), t, (k, v, cx) => this.answer(k, v, cx), c)))
+      .when(Boolean(s.dialog) && !inlineQuestion, (e) => e.child(this.dialogView(t, c)))
       .when(Boolean(quickPrompt), (e) => e.child(quickPrompt))
       .children([widgetTray(this, above, t), queueChips(this, s, t), taskStrip(this, s, t), planStrip(this, s, t)].filter(Boolean))
       .child(composer)
@@ -4218,7 +4235,7 @@ export default class HerdrChat extends View {
         id: `inline-dlg-${s.dialog.id}`,
         kind: "inline",
         gap: SPACE.block,
-        render: () => this.dialog.view(s.dialog, this.pendingDialogs(), t, (k, v, cx) => this.answer(k, v, cx), c, { inline: true }),
+        render: () => this.dialogView(t, c, { inline: true }),
       });
     } else if (inlineQuick) {
       timelineRows.push({

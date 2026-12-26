@@ -54,6 +54,7 @@ export class QuestionsForm {
       this.written.add(q.id);
       this.share(q, f.value(), f);
       this.otherChanged(q, cx);
+      if (f === this.pinned.get(q.id)) this.follow(q);
     });
     return f;
   }
@@ -72,10 +73,19 @@ export class QuestionsForm {
     for (const f of [...this.others.values(), ...this.pinned.values()]) f.release();
   }
 
-  // A pick in the pin: the card's cursor stays where it is.
+  // A pick in the pin.
   choose(q, n) {
     this.setOrToggle(q, n);
+    this.follow(q);
     this.onChange?.();
+  }
+
+  // The card's cursor goes to what the pin changed, so Enter in the chat sends that: to the Other row for own
+  // words, and also when nothing is left chosen, where Enter picks nothing.
+  follow(q) {
+    const picked = (q.options ?? []).findIndex((o) => this.picked.get(q.id).has(o.label));
+    const other = this.others.has(q.id) && (this.otherText(q) || picked < 0);
+    this.cur = { q: this.questions.indexOf(q), i: other ? this.optionCount(q) : picked >= 0 ? picked : this.startRow(q) };
   }
 
   reset() {
@@ -378,6 +388,9 @@ export class QuestionsForm {
 }
 
 const WAITS_NO_MORE = (agent) => `${agent} no longer waits. Your answer goes into the chat as a message.`;
+const NO_PASSWORD = " Don’t type a password: it would be visible there.";
+// What stands under the list, in layout px: the gap to it, the warning, the gap, the Send button.
+const LIST_GAP = 12, FOOT_GAP = 8, SEND_H = 36;
 const why = (e) => String(e?.message ?? e);
 
 const askedAt = (ms) => {
@@ -500,7 +513,8 @@ export class PinQuestions {
   }
 
   // The pane: [the list, which pins.js lets scroll, the Send button under it]. `md(id, text)` draws markable text.
-  view(t, { agent, md }) {
+  // `room`: the height the card has for the pane, null until the kit has said.
+  view(t, { agent, md, room }) {
     const groups = questionGroups(this.v.store.state.pins, this.reopened);
     const open = [...groups.waits, ...groups.later];
     // Said before the press, and what the press sends goes by it.
@@ -509,9 +523,16 @@ export class PinQuestions {
     const unsent = (q) => q.state === "answered" && q.delivery === "undelivered" && Boolean(q.answer) && !this.reopened.has(q.id);
     const mine = open.filter((q) => !q.earlier && !unsent(q));
     const ready = () => mine.filter((q) => this.forms.get(q.id)?.complete());
+    // A private answer that would go into the chat goes only with its warning on screen, right above Send, where
+    // the press is: the one in the question can be scrolled away. No room for the line and the button: not sent.
+    const secret = (q) => q.private && late.get(q.id);
+    const wanted = ready().some(secret);
+    const fits = room == null || this.warnH == null ? null : room >= LIST_GAP + this.warnH + FOOT_GAP + SEND_H;
+    const warned = wanted && fits === true;
+    const goes = () => ready().filter((q) => warned || !secret(q));
     const parts = (list) => list.reduce((n, q) => n + partsOf(q), 0);
-    const now = parts(ready()), all = parts(mine);
-    const draw = { t, agent, md, late, unsent };
+    const now = parts(goes()), all = parts(mine);
+    const draw = { t, agent, md, late, unsent, warned };
     const label = (text, red) => h_flex().gap(7).items_center().text_size(11.5).font_semibold().text_color(red ? t.blocked : t.muted)
       .children(red ? [div().w(7).h(7).rounded_full().bg(t.blocked)] : []).child(text);
     const list = v_flex().gap(12)
@@ -520,12 +541,15 @@ export class PinQuestions {
       .children(open.length ? [] : [div().px(8).py(18).text_center().text_size(12.5).text_color(t.muted).child("No open questions.")])
       .children(groups.done.length ? [label("Answered"), ...groups.done.map((q) => this.answeredRow(q, draw))] : []);
     const text = all > now && now ? `Send ${now} of ${all} answers` : now > 1 ? `Send ${now} answers` : "Send answer";
-    const go = h_flex().id("pins-send").h(36).flex_none().items_center().justify_center().rounded(12).border_1()
+    const go = h_flex().id("pins-send").h(SEND_H).flex_none().items_center().justify_center().rounded(12).border_1()
       .border_color(now ? t.solid : t.border).bg(now ? t.solid : t.raised).text_color(now ? t.solid_foreground : t.muted)
       .text_size(13).font_semibold().cursor_pointer().hover((s) => s.opacity(now ? 0.9 : 1))
-      .on_click((_e, cx) => this.send(ready().map((q) => this.entry(q, late.get(q.id))), cx))
+      .on_click((_e, cx) => this.send(goes().map((q) => this.entry(q, late.get(q.id))), cx))
       .child(text);
-    return [list, all ? [go] : []];
+    // Drawn before its height is known, to measure it.
+    const line = wanted && fits !== false ? div().id("pins-warn").flex_none().px(6).text_size(11.5).text_color(t.foreground)
+      .on_size_change((size, cx) => this.measured(size.height, cx)).child(`${WAITS_NO_MORE(agent)}${NO_PASSWORD}`) : null;
+    return [list, all ? [v_flex().flex_none().gap(FOOT_GAP).children(line ? [line] : []).child(go)] : []];
   }
 
   small(t, id, text, onPress) {
@@ -547,7 +571,14 @@ export class PinQuestions {
     return q.private && q.kind === "questions" && q.title ? [div().px(6).text_size(11.5).text_color(t.muted).child(this.words(md, `pins-qa-${q.id}`, q.title))] : [];
   }
 
-  card(q, { t, agent, md, late, unsent }) {
+  measured(height, cx) {
+    const h = height / this.v.timeline.scale(); // window px, kept in layout px
+    if (Math.abs(h - (this.warnH ?? -1)) < 0.5) return;
+    this.warnH = h;
+    cx.notify();
+  }
+
+  card(q, { t, agent, md, late, unsent, warned }) {
     const parts = formParts(q);
     const line = (text, color = t.muted) => div().px(6).text_size(11.5).text_color(color).child(text);
     const title = (p) => div().px(6).text_size(13).font_medium().child(this.words(md, `pins-qt-${q.id}-${p.id}`, p.question));
@@ -561,9 +592,9 @@ export class PinQuestions {
       .children(q.private && p.header ? [div().px(6).text_size(11).text_color(t.dim).child(p.header)] : [])
       .child(title(p))
       .children(k === 0 ? message : [])
-      .children(kept ? [div().px(6).text_size(12.5).child(kept[k])] : form ? [this.answerRows(t, q, p, form, late.get(q.id))] : [])));
+      .children(kept ? [div().px(6).text_size(12.5).child(kept[k])] : form ? [this.answerRows(t, q, p, form, late.get(q.id), warned)] : [])));
     if (q.earlier) card.child(line("Asked in another conversation. Open that one to answer."));
-    if (late.get(q.id) && !q.earlier) card.child(line(`${WAITS_NO_MORE(agent)}${q.private ? " Don’t type a password: it would be visible there." : ""}`, t.foreground));
+    if (late.get(q.id) && !q.earlier) card.child(line(`${WAITS_NO_MORE(agent)}${q.private ? NO_PASSWORD : ""}`, t.foreground));
     if (q.state === "answered" && q.delivery === "undelivered" && !q.earlier) {
       card.child(h_flex().px(6).gap(8).items_center().child(div().flex_1().text_size(11.5).text_color(t.blocked).child("Not delivered."))
         .children(kept ? [this.small(t, `pins-again-${q.id}`, "Send again", (cx) => this.send([this.entry(q, late.get(q.id), true)], cx))] : []));
@@ -576,7 +607,7 @@ export class PinQuestions {
   }
 
   // A part's options and its text field.
-  answerRows(t, q, p, form, late) {
+  answerRows(t, q, p, form, late, warned) {
     const set = form.picked.get(p.id);
     const options = (p.options ?? []).map((o, i) => {
       const on = set.has(o.label);
@@ -595,7 +626,10 @@ export class PinQuestions {
     return v_flex().gap(6).children(options).children(field ? [div().id(`pins-other-${q.id}-${p.id}`)
       .key_context(p.multiline ? "HerdrChatEditor" : "HerdrChatDialog")
       // Enter sends this one question, when each of its parts has an answer.
-      .on_action("herdrchat_dialog_enter", (_e, cx) => { if (form.complete()) this.send([this.entry(q, late)], cx); })
+      .on_action("herdrchat_dialog_enter", (_e, cx) => {
+        if (q.private && late && !warned) return;
+        if (form.complete()) this.send([this.entry(q, late)], cx);
+      })
       .child((p.multiline ? Textarea.new(field).py(8) : Input.new(field).h(32)).px(10).rounded(10).border_1().border_color(t.border).bg(t.raised).text_size(12.5))] : []);
   }
 

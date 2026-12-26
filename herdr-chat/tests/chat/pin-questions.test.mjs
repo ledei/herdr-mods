@@ -242,7 +242,7 @@ function chat(questions, { pins = {}, dialog = null, reply } = {}) {
   v.pinCard.h = 700;
   v.dialog = new DialogCard(() => {}, () => {});
   v.debug = { mark() {}, trace: () => null };
-  v.timeline = { toBottom() {}, trace() {}, sticky: true };
+  v.timeline = { toBottom() {}, trace() {}, sticky: true, scale: () => 1 };
   v.ops = [];
   v.logLines = [];
   v.full = new Map();
@@ -587,6 +587,7 @@ test("pin questions: a private answer is warned about, goes only in pin_answer a
   assert.match(textOf(byId(card(v), "pins-card-p")), /no longer waits.*Don’t type a password: it would be visible there\./);
   await type(v, "p", "hunter2", "v");
   const f = field(v, "p", "v");
+  measured(v);
   await press(v, "pins-send");
   assert.deepEqual(sent(v), [{ question: "p", late: true, value: "hunter2" }]);
   assert.equal(f.value(), "");
@@ -610,10 +611,20 @@ test("pin questions: half-typed words stay through a closed pin, another questio
 
 // The record the card shows for a kept question, as the host makes it: the same id.
 const dlg = (rec) => ({ id: rec.id, method: rec.kind, title: rec.title, ...(rec.kind === "questions" ? { questions: rec.questions } : { options: rec.options, prefill: rec.prefill }) });
-const inChat = (v) => v.dialog.view(v.store.state.dialog, v.store.state.dialogsPending, T, (k, x, cx) => v.answer(k, x, cx), { expanded: new Set(), openLink() {} }).__node;
+const inChat = (v) => v.dialogView(T, { expanded: new Set(), openLink() {} }).__node;
 const chatField = (v, k = "q0") => (k === "v" ? all(inChat(v)).find((n) => n.state)?.state : all(byId(inChat(v), `dlg-other-${k}`)).find((n) => n.state)?.state);
 const hit = async (v, id) => { const n = byId(inChat(v), id); assert.ok(n, `${id} is on the card`); n.on.on_click({}, mkcx()); await settle(); };
-const act = async (v, name) => { v.action(name, mkcx()); await settle(); };
+// The chat drawn on the screen. The timeline's rows are not: a card scrolled out of view is such a row.
+const redraw = (v) => {
+  v.updater ??= { bar: () => null, dump: () => ({}), cfg: {} };
+  v.prefs ??= { hiddenStatuses: [], widgetsOpen: {} };
+  for (const k of ["groups", "groupAnims", "groupH", "codeViews", "outputViews", "codeSel", "copiedAt", "svgSizes", "queueCollapsed"]) v[k] ??= new Map();
+  v.localBtwCards ??= [];
+  Object.assign(v.timeline, { view: () => el(), rowsAt: () => 0, top: 0, viewH: 400, shown: 0 });
+  v.renderChat(mkcx());
+};
+// The person presses a key after seeing the screen.
+const act = async (v, name) => { redraw(v); v.action(name, mkcx()); await settle(); };
 const asked = (rec, o = {}) => { const v = chat([rec], { dialog: dlg(rec), ...o }); v.composer.askCard = rec.kind === "questions" ? "questions" : null; return v; };
 
 
@@ -755,6 +766,14 @@ test("pin questions: a private answer typed on the card is in no debug dump", as
   await hit(v, "dlg-submit");
   assert.doesNotMatch(JSON.stringify([v.lastAnswer, v.logLines, v.flashes]), /hunter2/);
   assert.equal(chatField(v, "v").value(), "");
+});
+
+test("pin questions: the card in the chat never sends late, so no private answer goes into a message from there", async () => {
+  const v = asked(q("p", { kind: "input", questions: undefined, private: true }), { reply: (op) => (op === "pin_answer" ? { results: [{ question: "p", result: "too_late", why: "no longer waits" }] } : {}) });
+  chatField(v, "v").type("hunter2");
+  await hit(v, "dlg-submit");
+  await hit(v, "dlg-submit"); // after the too late
+  assert.deepEqual(sent(v), [{ question: "p", value: "hunter2" }, { question: "p", value: "hunter2" }]);
 });
 
 // ---------------------------------------------------------------- an answer edited back from the queue
@@ -904,4 +923,388 @@ test("pin questions: an editor's field takes several lines, an input's one", () 
 test("pin questions: a card with one option says 1 chooses", () => {
   const rec = q("a", { questions: [part("q0", "Go?", ["Yes"])] });
   assert.match(textOf(inChat(asked(rec))), /1 chooses/);
+});
+
+// ---------------------------------------------------------------- a private answer goes only with its warning in view
+
+// What the kit reports once it has laid the card out: the head of the card, and the warning above Send.
+const measured = (v) => {
+  for (const [id, height] of [["pins-head", 104], ["pins-warn", 57]]) byId(card(v), id)?.on.on_size_change?.({ width: 306, height }, mkcx());
+};
+const enterIn = async (v, id, k = "q0") => { byId(card(v), `pins-other-${id}-${k}`).on.herdrchat_dialog_enter({}, mkcx()); await settle(); };
+// A sign-in form the agent has stopped waiting for.
+const secret = (id, o = {}) => q(id, { private: true, state: "open", ended: "turn", questions: [part("host", "Host?", []), part("pw", "Password?", [])], ...o });
+const fill = async (v, id) => { await type(v, id, "db1", "host"); await type(v, id, "hunter2", "pw"); };
+const parentOf = (n, id) => all(n).find((x) => x.kids.some((k) => k.id === id));
+
+test("pin questions: a private late answer is warned about above Send, outside what scrolls, once Send would send it", async () => {
+  const v = chat([secret("s")]);
+  open(v);
+  assert.equal(byId(card(v), "pins-warn"), undefined, "nothing to send yet");
+  await fill(v, "s");
+  const c = card(v), line = byId(c, "pins-warn");
+  assert.match(textOf(line ?? { text: [], kids: [] }), /Claude Code no longer waits\. Your answer goes into the chat as a message\. Don’t type a password: it would be visible there\./);
+  assert.equal(byId(byId(c, "pins-questions"), "pins-warn"), undefined, "it does not scroll away");
+  const ids = parentOf(c, "pins-send").kids.map((k) => k.id);
+  assert.equal(ids.indexOf("pins-warn"), ids.indexOf("pins-send") - 1, "right above the button");
+  assert.match(textOf(byId(c, "pins-card-s")), /Don’t type a password/, "and in the question, as before");
+});
+
+test("pin questions: a late answer that is not private, or a private one still waited for, puts no line above Send", async () => {
+  for (const o of [{ private: false }, { state: "waiting", ended: undefined }]) {
+    const v = chat([secret("s", o)]);
+    open(v);
+    await fill(v, "s");
+    assert.equal(byId(card(v), "pins-warn"), undefined, JSON.stringify(o));
+    await press(v, "pins-send");
+    assert.equal(sent(v).length, 1, JSON.stringify(o));
+  }
+});
+
+test("pin questions: a private late answer goes by neither the button nor Enter until the line is on screen", async () => {
+  const v = chat([secret("s")]);
+  open(v);
+  await fill(v, "s"); // drawn, not yet laid out
+  await press(v, "pins-send");
+  await enterIn(v, "s", "pw");
+  assert.deepEqual(sent(v), []);
+  measured(v);
+  await enterIn(v, "s", "pw");
+  assert.deepEqual(sent(v), [{ question: "s", late: true, answers: { host: "db1", pw: "hunter2" } }]);
+});
+
+test("pin questions: Enter typed before the line was drawn sends no password", async () => {
+  const v = chat([secret("s")]);
+  open(v);
+  measured(v);
+  const before = byId(card(v), "pins-other-s-pw"); // drawn with nothing ready, so with no line above Send
+  await fill(v, "s");
+  before.on.herdrchat_dialog_enter({}, mkcx());
+  await settle();
+  assert.deepEqual(sent(v), []);
+});
+
+test("pin questions: in a window too low for the line and the button, a private late answer is not sent at all", async () => {
+  const v = chat([secret("s"), left("b")]);
+  v.pinCard.h = 240;
+  open(v);
+  await fill(v, "s");
+  measured(v);
+  await press(v, "pins-send");
+  await enterIn(v, "s", "pw");
+  assert.deepEqual(sent(v), []);
+  assert.equal(byId(card(v), "pins-warn"), undefined);
+  await pick(v, "b", 0); // another one still goes
+  assert.equal(textOf(byId(card(v), "pins-send")), "Send 1 of 3 answers");
+  await press(v, "pins-send");
+  assert.deepEqual(sent(v).map((x) => x.question), ["b"]);
+  v.pinCard.h = 700; // room again
+  measured(v);
+  await press(v, "pins-send");
+  assert.equal(sent(v).at(-1).question, "s");
+});
+
+test("pin questions: the line and the button fit a window of just their height, and not one a px lower", async () => {
+  for (const [h, n] of [[287, 1], [286, 0]]) { // 24 round the card, 34 inside it, 104 of head, 12, then 12 + 57 + 8 + 36
+    const v = chat([secret("s")]);
+    v.pinCard.h = h;
+    open(v);
+    await fill(v, "s");
+    measured(v);
+    assert.equal(Boolean(byId(card(v), "pins-warn")), n === 1, `${h}`);
+    await press(v, "pins-send");
+    assert.equal(sent(v).length, n, `${h}`);
+  }
+});
+
+// ---------------------------------------------------------------- Enter in the chat sends what was picked or typed
+
+test("pin questions: a pick in the pin, then Enter in the empty composer, sends that pick", async () => {
+  const v = asked(q("a"));
+  open(v);
+  await pick(v, "a", 1);
+  await act(v, "herdrchat_enter");
+  assert.deepEqual(sent(v), [{ question: "a", answers: { q0: "Green" } }]);
+});
+
+test("pin questions: words typed in the pin, then Enter in the empty composer, are what is sent", async () => {
+  const v = asked(q("a"));
+  open(v);
+  await type(v, "a", "neither, use red");
+  await act(v, "herdrchat_enter");
+  assert.deepEqual(sent(v), [{ question: "a", answers: { q0: "neither, use red" } }]);
+});
+
+test("pin questions: two parts picked in the pin, then Enter, send both picks", async () => {
+  const v = asked(q("a", { questions: [part("q0", "One?", ["Blue", "Green"]), part("q1", "Two?", ["Yes", "No"])] }));
+  open(v);
+  await pick(v, "a", 1, "q0");
+  await pick(v, "a", 1, "q1");
+  await act(v, "herdrchat_enter");
+  assert.deepEqual(sent(v), [{ question: "a", answers: { q0: "Green", q1: "No" } }]);
+});
+
+test("pin questions: words erased or ticks taken back in the pin, Enter in the chat sends nothing the person did not choose", async () => {
+  const many = q("m", { questions: [part("q0", "Which?", ["Unit", "Lint"], { multiSelect: true })] });
+  const v = asked(many);
+  open(v);
+  await pick(v, "m", 0);
+  await pick(v, "m", 0); // unticked
+  await act(v, "herdrchat_enter");
+  assert.deepEqual(sent(v), []);
+  const w = asked(q("a"));
+  open(w);
+  await type(w, "a", "red");
+  await type(w, "a", "");
+  await act(w, "herdrchat_enter");
+  assert.deepEqual(sent(w), []);
+});
+
+test("pin questions: arrows after a pick in the pin, then Enter, send what the cursor stands on", async () => {
+  const v = asked(q("a"));
+  open(v);
+  await pick(v, "a", 1);
+  await act(v, "herdrchat_up");
+  await act(v, "herdrchat_enter");
+  assert.deepEqual(sent(v), [{ question: "a", answers: { q0: "Blue" } }]);
+});
+
+const piAsked = (rec) => { const v = chat([rec], { dialog: dlg(rec) }); v.composer.dialogKeys = true; return v; };
+
+test("pin questions: Pi's confirm: No picked in the pin shows on the card, and Enter in the composer says no", async () => {
+  const v = piAsked(q("y", { kind: "confirm", questions: undefined, title: "Delete it?" }));
+  open(v);
+  await pick(v, "y", 1, "v");
+  assert.deepEqual([byId(inChat(v), "dlg-no").bg, byId(inChat(v), "dlg-yes").bg], [T.solid, T.raised]);
+  await act(v, "herdrchat_enter");
+  assert.deepEqual(sent(v), [{ question: "y", confirmed: false }]);
+});
+
+test("pin questions: Pi's select: the pick in the pin shows on the card, and Enter in the composer sends it", async () => {
+  const v = piAsked(q("s", { kind: "select", questions: undefined, title: "Which?", options: ["One", "Two", "Three"] }));
+  open(v);
+  await pick(v, "s", 1, "v");
+  assert.equal(byId(inChat(v), "dlg-opt-1").bg, T.raised);
+  assert.notEqual(byId(inChat(v), "dlg-opt-0").bg, T.raised);
+  await act(v, "herdrchat_down"); // the arrows still move from there
+  await act(v, "herdrchat_enter");
+  assert.deepEqual(sent(v), [{ question: "s", value: "Three" }]);
+  const w = piAsked(q("t", { kind: "select", questions: undefined, title: "Which?", options: ["One", "Two"] }));
+  open(w);
+  await pick(w, "t", 1, "v");
+  await act(w, "herdrchat_enter");
+  assert.deepEqual(sent(w), [{ question: "t", value: "Two" }]);
+});
+
+// ---------------------------------------------------------------- the dot, and a press on a card that has gone
+
+test("pin questions: the dot stays while only the Questions tab was seen; the poster on screen takes it", async () => {
+  const v = chat([left("b")], { pins: { poster: "Goal: new", unseen: 1, marks: ["Goal: new"] } });
+  open(v);
+  assert.equal(v.pinCard.tab, "questions");
+  assert.deepEqual(ops(v, "pin_seen"), [], "opening on Questions says the poster was seen");
+  v.pinCard.close(mkcx());
+  assert.equal(dot(v), true);
+  open(v);
+  await press(v, "pins-seg-poster");
+  assert.equal(ops(v, "pin_seen").length, 1);
+  assert.deepEqual(v.pinCard.marks, ["Goal: new"], "with the marks");
+  Object.assign(v.store.state.pins, { unseen: 0, marks: [] }); // the host has cleared them
+  await press(v, "pins-seg-questions");
+  await press(v, "pins-seg-poster");
+  assert.equal(ops(v, "pin_seen").length, 1);
+  assert.deepEqual(v.pinCard.marks, ["Goal: new"], "they stay while the card is open");
+});
+
+test("pin questions: a count with no lines to mark is seen too, once the poster is on screen", () => {
+  const v = chat([], { pins: { poster: "Goal", unseen: 2 } }); // pinned messages count, and mark nothing
+  open(v);
+  assert.equal(ops(v, "pin_seen").length, 1);
+});
+
+test("pin questions: a press on the card of A, when B has taken its place, answers nothing", async () => {
+  const a = q("a"), b = q("b");
+  const v = asked(a);
+  await hit(v, "dlg-q-q0-1");
+  const submit = byId(inChat(v), "dlg-submit"); // drawn for A
+  v.set([b, { ...a, state: "open", ended: "turn" }], { dialog: dlg(b), dialogsPending: 1 });
+  submit.on.on_click({}, mkcx());
+  await settle();
+  assert.deepEqual(sent(v), []);
+});
+
+test("pin questions: a press on Allow of a permission that has gone allows nothing", async () => {
+  const perm = (id) => ({ id, method: "permission", title: `Run ${id}?`, choices: [{ id: "allow", label: "Allow once", kind: "allow" }, { id: "deny", label: "Deny", kind: "deny" }] });
+  const v = chat([], { dialog: perm("p1") });
+  const allow = byId(inChat(v), "dlg-choice-allow");
+  v.set([], { dialog: perm("p2") });
+  allow.on.on_click({}, mkcx());
+  await settle();
+  assert.deepEqual(ops(v, "dialog_answer"), []);
+  await hit(v, "dlg-choice-allow"); // the card that is drawn now answers
+  assert.deepEqual(ops(v, "dialog_answer"), [{ dialog: "p2", choice: "allow" }]);
+});
+
+// ---------------------------------------------------------------- a key counts for the dialog on the screen
+
+const gate = (id) => ({ id, method: "permission", title: `Run ${id}?`, choices: [{ id: "allow", label: "Allow once", kind: "allow" }, { id: "deny", label: "Deny", kind: "deny" }] });
+const answered = (v) => ops(v, "dialog_answer");
+// Keys pressed with no new draw.
+const blind = async (v, ...keys) => { for (const k of keys) { v.action(`herdrchat_${k}`, mkcx()); await settle(); } };
+
+test("pin questions: permission B in place of A before the redraw gets no Enter, 1 or Esc; drawn, it does", async () => {
+  const v = chat([], { dialog: gate("A") });
+  v.composer.askCard = "permission"; // as afterState sets it from the state
+  redraw(v);
+  v.set([], { dialog: gate("B"), phase: "working" });
+  await blind(v, "enter", "digit_1", "escape");
+  assert.deepEqual(v.reqs, []);
+  redraw(v);
+  await blind(v, "enter");
+  assert.deepEqual(answered(v), [{ dialog: "B", choice: "allow" }]);
+});
+
+test("pin questions: a card that came, or went, since the draw: Esc neither denies nor stops the agent", async () => {
+  const v = chat([], { pins: {} });
+  v.store.state.phase = "working";
+  redraw(v);
+  v.set([], { dialog: gate("B") });
+  await blind(v, "escape");
+  assert.deepEqual(v.reqs, [], "B, not on the screen yet");
+  redraw(v);
+  v.set([], { dialog: null }); // answered somewhere else
+  await blind(v, "escape");
+  assert.deepEqual(v.reqs, [], "B, still on the screen");
+  redraw(v);
+  await blind(v, "escape");
+  assert.deepEqual(v.reqs.map(([op]) => op), ["abort"]);
+});
+
+test("pin questions: Esc with words in the box denies no card that is not drawn, and still closes an open pin", async () => {
+  const v = chat([left("b")], { dialog: gate("A") });
+  redraw(v);
+  v.set([left("b")], { dialog: gate("B") });
+  v.composer.set("wait");
+  await blind(v, "escape");
+  assert.deepEqual(answered(v), []);
+  open(v);
+  await blind(v, "escape");
+  assert.equal(v.pinCard.open, false);
+  redraw(v);
+  await blind(v, "escape");
+  assert.deepEqual(answered(v), [{ dialog: "B", cancelled: true }]);
+});
+
+test("pin questions: with the pin open and the box empty, Esc still denies and closes no card that is not drawn", async () => {
+  const p = chat([], { dialog: gate("A") });
+  p.composer.askCard = "permission";
+  redraw(p);
+  open(p);
+  p.set([], { dialog: gate("B") });
+  await blind(p, "escape");
+  assert.deepEqual(p.reqs.filter(([op]) => op !== "pin_seen"), [], "a permission card");
+  const a = q("a"), b = q("b");
+  const v = asked(a);
+  redraw(v);
+  open(v);
+  v.set([b, a], { dialog: dlg(b) });
+  await blind(v, "escape");
+  assert.deepEqual(v.reqs.filter(([op]) => op !== "pin_seen"), [], "a questions card");
+});
+
+test("pin questions: a questions card in place of another takes no digit, Space, arrow or Enter before it is drawn", async () => {
+  const many = (id) => q(id, { questions: [part("q0", `${id}?`, ["Blue", "Green"], { multiSelect: true })] });
+  const a = many("a"), b = many("b");
+  const v = asked(a);
+  v.store.items.push({ id: "u1", kind: "user", text: "ask" }); // the card is a row of the timeline, scrolled away
+  redraw(v);
+  v.set([b, a], { dialog: dlg(b) });
+  const picks = () => JSON.stringify([v.dialog.form.debugState(), v.dialog.form.cur]);
+  const before = picks();
+  for (const key of ["down", "space", "digit_2", "up", "enter"]) {
+    await blind(v, key);
+    assert.equal(picks(), before, `${key} moved or picked`);
+  }
+  assert.deepEqual(sent(v), []);
+  redraw(v);
+  await blind(v, "digit_2", "enter");
+  assert.deepEqual(sent(v), [{ question: "b", answers: { q0: ["Green"] } }]);
+});
+
+for (const [method, o, expect] of [["select", { options: ["Blue", "Green"] }, { value: "Green" }], ["confirm", {}, { confirmed: false }]]) {
+  test(`pin questions: ${method} in place of another card takes no arrow or Enter before it is drawn`, async () => {
+    const card = (id) => ({ id, method, title: `${id}?`, ...o });
+    const v = chat([], { dialog: card("A") });
+    v.composer.dialogKeys = true; // as afterState sets it from the state
+    redraw(v);
+    v.set([], { dialog: card("B") });
+    await blind(v, "down", "enter");
+    assert.equal(v.dialog.sel, 0, "nothing moved");
+    assert.deepEqual(answered(v), []);
+    redraw(v);
+    await blind(v, "down", "enter");
+    assert.deepEqual(answered(v), [{ dialog: "B", ...expect }]);
+  });
+}
+
+// ---------------------------------------------------------------- what planted faults showed no test looked at
+
+test("pin questions: a new state from the host gives the pin's questions their fields and options", () => {
+  const v = chat([]);
+  Object.assign(v.store.state, { pins: pinsState([left("b")]) });
+  v.afterState(mkcx());
+  const c = open(v);
+  assert.ok(byId(c, "pins-q-b-q0-0"));
+  assert.ok(field(v, "b"));
+});
+
+test("pin questions: after a send that failed, the question can be answered again", async () => {
+  let n = 0;
+  const v = chat([left("b")], { reply: (op) => { if (op === "pin_answer" && !n++) throw new Error("no room"); } });
+  open(v);
+  await pick(v, "b", 0);
+  await press(v, "pins-send");
+  await press(v, "pins-send");
+  assert.equal(ops(v, "pin_answer").length, 2);
+});
+
+test("pin questions: Enter in the pin's field sends an answer nobody waits for as late", async () => {
+  const v = chat([q("b", { state: "open", ended: "turn" })]);
+  open(v);
+  await type(v, "b", "red");
+  await enterIn(v, "b");
+  assert.deepEqual(sent(v), [{ question: "b", late: true, answers: { q0: "red" } }]);
+});
+
+test("pin questions: typed words are there when an answer on its way is then not delivered", async () => {
+  const rec = q("b");
+  const v = chat([rec]);
+  open(v);
+  await type(v, "b", "red");
+  v.set([{ ...rec, state: "answered", delivery: "sending" }]);
+  v.set([{ ...rec, state: "answered", delivery: "undelivered" }]);
+  assert.equal(field(v, "b").value(), "red");
+});
+
+test("pin questions: after the cross the pin's field still works", async () => {
+  const rec = q("a");
+  const v = asked(rec);
+  await hit(v, "dlg-cancel");
+  v.set([{ ...rec, closed: true }], { dialog: null, dialogsPending: 1 });
+  open(v);
+  assert.equal(field(v, "a").released, false);
+  await type(v, "a", "red");
+  await press(v, "pins-send");
+  assert.deepEqual(sent(v), [{ question: "a", answers: { q0: "red" } }]);
+});
+
+test("pin questions: of two sent together, the second one's too late is told", async () => {
+  const gone = "Claude Code no longer waits.";
+  const v = chat([q("a"), q("b")], { reply: (op) => (op === "pin_answer" ? { results: [{ question: "a", result: "answered" }, { question: "b", result: "too_late", why: gone }] } : undefined) });
+  open(v);
+  await pick(v, "a", 0);
+  await pick(v, "b", 0);
+  await press(v, "pins-send");
+  assert.ok(v.flashes.includes(gone));
+  assert.match(textOf(byId(card(v), "pins-card-b")), WARN);
 });

@@ -68,9 +68,20 @@ export class DialogCard {
     this.form = null;
     this.kept = null; // the pin's form, when the dialog is a question the pin keeps
     this.textDialog = false;
-    this.sel = 0;
+    this.cursor = 0;
     this.gateScope = 0;
     this.scroll = null; // the list's ScrollHandle (select options, questions), when Herdr has one
+  }
+
+  // The highlighted option of a confirm or a select. For a question the pin keeps it is the pin's form that holds
+  // it, so a pick made in the pin shows here, and Enter sends that.
+  get sel() {
+    return this.kept ? this.kept.cur.i : this.cursor;
+  }
+
+  set sel(i) {
+    if (this.kept) this.kept.cur = { q: 0, i };
+    else this.cursor = i;
   }
 
   // After a key moved the highlight (main.js): scroll the list so its row, or its question, is on
@@ -97,7 +108,7 @@ export class DialogCard {
     this.scroll?.release();
     this.scroll = dialog?.method === "select" || dialog?.method === "questions" ? base.ScrollHandle?.new() ?? null : null;
     this.id = dialog?.id ?? null;
-    this.sel = 0;
+    this.cursor = 0;
     this.gateScope = 0;
     this.commandShown = null;
     // A permission's reason goes with its first deny (Esc and Enter in the field
