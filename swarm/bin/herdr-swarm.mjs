@@ -2336,8 +2336,7 @@ export function createServer({
     }
     if (lane.state === 'starting') return { soon: true }; // by hand, or by a process that died: then the place is given back
 
-    // The one who had the lane last: a tester that was replaced is still in the list.
-    const name = w.agent ?? Object.keys(t.hands).filter((n) => t.hands[n] === w.lane).sort((a, b) => (members[b]?.briefSeq ?? 0) - (members[a]?.briefSeq ?? 0))[0];
+    const name = w.agent ?? lastIn(id, t, w.lane);
     const rec = members[name];
     const live = liveMapFrom(terminals)[rec?.terminal];
     if (!rec || rec.status === 'killed' || !isLiveTerm(live) || rec.step !== w.step || rec.lane !== w.lane) return { over: true, lead, say: `${name ? `@${name}` : `The ${w.lane}`} cannot be woken for step ${w.step}: ${!name ? 'nobody was it yet' : rec && rec.status !== 'killed' && isLiveTerm(live) ? 'it has another step now' : 'its chat is gone'}. ${byHand(name)}` };
@@ -5198,7 +5197,19 @@ export function createServer({
     const step = sq.nextStep(lists, { ...facts, changed: null });
     if (step.do === 'recheck') return sq.nextStep(lists, { ...facts, changed: await changedNow(id, lists) }); // git is only asked when it matters
     const waits = step.do === 'start' && step.lane !== 'builder' && await notMerged(lists, lists.files.filter((f) => f.tasks.includes(step.task)));
-    return waits ? { ...step, text: `${waits}: merge its builder's branch first. ${step.text}` } : step;
+    const text = waits ? `${waits}: merge its builder's branch first. ${step.text}` : step.text;
+    const owed = step.do === 'start' && owedWake(id, lists, step);
+    return { ...step, text: owed ? `${text} ${owed.name ? `@${owed.name}` : 'Who had that lane'} is woken for this by itself${waits ? ' once it is merged' : ''}, so start nobody unless you heard that it cannot be.` : text };
+  }
+  /** The wake that waits for this step and lane, with the name of who is woken, or undefined. */
+  function owedWake(id, lists, { task, lane }) {
+    const w = readRun(appHome, id).wakes?.find((x) => !x.why && x.step === task && x.lane === lane);
+    return w && { ...w, name: w.agent ?? lastIn(id, lists.tasks.find((t) => t.id === task), lane) };
+  }
+  /** The one who had this lane of a step last: a tester that was replaced is still in the list. */
+  function lastIn(id, task, lane) {
+    const { members } = readMembers(appHome, id);
+    return Object.keys(task.hands).filter((n) => task.hands[n] === lane).sort((a, b) => (members[b]?.briefSeq ?? 0) - (members[a]?.briefSeq ?? 0))[0];
   }
   /** Everybody of this quest who is awake or rests, and those being started. An empty `terminals` means that hc did not answer: then nobody counts as gone. */
   function aliveIn(id, terminals) {
@@ -5316,7 +5327,8 @@ export function createServer({
         if (!awake(rec) || (!told.includes(name) && (held.has(rec.terminal) || ['working', 'starting'].includes(live[rec.terminal]?.status)))) continue;
         const step = await nextFor(id, who, { terminals, free });
         const others = who !== null && step.quest && step.quest !== who && awake(coordinator); // the orchestrator does that one
-        const wakes = !others && !['wait', 'rest', 'nothing', 'stopped'].includes(step.do);
+        const owed = step.do === 'start' && owedWake(id, readLists(appHome, id), step);
+        const wakes = !others && !(owed && !owed.told) && !['wait', 'rest', 'nothing', 'stopped'].includes(step.do); // it hears of a wake that cannot be
         if (!wakes) {
           // When this wait is over (memory, quota), it hears so at once; the count goes on.
           if (readRun(appHome, id).told[name]?.at) updateRun(appHome, id, (r) => { if (r.told[name]) r.told[name].at = null; });

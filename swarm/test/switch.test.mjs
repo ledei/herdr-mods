@@ -1123,3 +1123,20 @@ test('panel: in a plan without the line about testers, whoever took a check is i
   fs.rmSync(t.planFile);
   assert.match((await planNow(t)).error, /plan file/);
 });
+
+test('wake: what the person chose after an agent had finished comes before the brief that wakes it, and there is one brief', async () => {
+  const s = chats(await running());
+  const a = standIns(s);
+  await s.add('build', { step: '1', lane: 'builder' }, 'housec');
+  await a.build('build', { 'src/p1/a.js': '1\n' });
+  await a.merge(s.members().build.branch);
+  await s.add('check', { step: '1', lane: 'checker' }, 'housec');
+  assert.equal((await s.switch('build', 'claude', 'haiku', 'medium', 'It is small')).skipped.length, 1, 'it has finished its lane');
+  await s.post('check', `NOT VERIFIED ${a.head()} step 1: it breaks`, { kind: 'review' });
+  s.slow = () => { assert.doesNotMatch(s.sent('build'), /came back to you/, 'its chat gets no brief before the switch'); };
+  await s.tick();
+  assert.equal(s.runs('build'), 'claude haiku medium');
+  assert.equal(s.lists().tasks[0].lanes.builder.state, 'running');
+  assert.equal(s.sent('build').split('came back to you').length, 2);
+  assert.equal(s.switched().length, 1);
+});

@@ -303,3 +303,14 @@ test('wake: a process that died after the brief was saved: the coordinator hears
   await s.look();
   assert.deepEqual([s.briefs('build').length, s.owed().length, s.told(/@build[^]*nobody knows[^]*hc read/i)], [2, 0, 1]);
 });
+
+test('wake: while it is owed, the coordinator is not asked to start the same agent', async () => {
+  const s = await failed();
+  const next = async () => (await s.side('next', {}, 'housec')).next;
+  assert.match((await next()).text, /^Start a builder[^]*@build is woken for this by itself/);
+  await s.look();
+  assert.doesNotMatch((await next()).text, /by itself/);
+  await s.fix();
+  await s.look();
+  assert.match((await next()).text, /not merged[^]*merge its builder's branch first[^]*@check is woken for this by itself/);
+});
