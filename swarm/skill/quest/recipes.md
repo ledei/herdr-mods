@@ -94,6 +94,20 @@ While building, the builder, checker and prover of a step are a team. Name them 
 - **What two agents agree** goes in the step's log (`logs/<step>.log`): what, why, who. A replacement reads it first, and its brief says so.
 - The team loosens nothing: nobody approves their own work, and at most two fix rounds. Talk is not a round.
 
+## Fewer tokens, same testing
+
+Most of the cost is long chats that are read again, not the code that is written.
+
+- **Wake only who has work.** Name them. No `@all` once some have finished, and no thanks to an agent that rests: each post makes it read its whole chat again.
+- **Long output goes to a file.** Read the exit code, the counts, the failures and the last lines. Open the file when a number looks odd. A tester always may.
+- **A new job gets a fresh agent** with a short brief: goal, files, what is settled, the `done` check. A fix stays with the builder who made the fault, and the second look with the tester who found it.
+- **Before a long wait,** commit, and put on the board what is done, what is wrong and what comes next. Then a fresh agent can take over.
+- **A hard step gets its plan read** before it is built: another agent looks once for what is wrong or missing. Hard is: several files that depend on each other, saved data, or things that happen at the same time. The step's researcher can do it.
+- **Fit the team to the step** where the level allows it: two agents on a Quick step, more on a hard one. Never lower a level to save tokens.
+- **Only a test changed?** Run that test again and have a tester read the change. The code keeps its result, if the tools still count it.
+
+These stay, whatever they cost: a tester who did not build it, a second look after every code fix, and the full test run on the final commit.
+
 ## Reading ahead
 
 A step or side quest that waits for others can have a read-only agent meanwhile. It reads only what no running step changes, and writes to a file: where each part goes (at which commit), what is missing or contradicts, what it did not check. You settle the gaps and put the file and your answers in the builder's brief.
