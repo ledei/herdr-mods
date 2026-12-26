@@ -33,6 +33,37 @@ export function parseAgents(text) {
   return found;
 }
 
+/**
+ * Which steps each tester tests: { tests: { name: [step] }, odd: [part] } from the line "tests: @test-a 2, 5; @test-b 1, 3" in
+ * "## Agents". It is no bullet, so that older sessions still read the plan. null in a plan without it.
+ */
+export function testersIn(text) {
+  const line = section(text, 'Agents')?.split('\n').find((l) => /^\W*tests\W*: *\W*@/i.test(l));
+  if (!line) return null;
+  const found = { tests: {}, odd: [] };
+  for (const part of line.slice(line.indexOf(':') + 1).split(';').map((p) => p.replace(/[`*]/g, '').trim().replace(/\.$/, '')).filter(Boolean)) {
+    const [, name, steps] = /^@([a-z0-9][a-z0-9-]*) +((?:steps? +)?\d+(?:(?: *, *| +and +)\d+)*)$/i.exec(part) ?? [];
+    if (!name || Object.hasOwn(found.tests, name.toLowerCase())) found.odd.push(name ? `@${name} twice` : part);
+    else found.tests[name.toLowerCase()] = steps.match(/\d+/g);
+  }
+  return found;
+}
+
+/** Whether an agent looks at what others built, in whatever way. Wider than isChecker, which says who may not build. */
+const looksAt = (role) => isChecker(role) || /^(prover|checker|challenger)\b/i.test(String(role ?? '').trim());
+
+/**
+ * Who shares a model with `name` although one of them checks what the other builds: [[checker, builder]]. `agents` are the lines
+ * that count now, `building` the steps with their owners, `tests` who tests which step, null when the plan does not say it.
+ * Only testers have steps of their own: a reviewer or a judge looks at everything.
+ */
+export function sharedModels({ agents, building, tests }, name, same) {
+  const builds = (n) => building.filter((s) => s.owners.includes(n)).map((s) => String(s.id));
+  const checks = (n, steps) => looksAt(agents[n].role) && steps.length > 0 && (!tests?.[n] || steps.some((id) => tests[n].includes(id)));
+  const pairs = Object.keys(agents).filter((n) => n !== name).flatMap((n) => [[name, n], [n, name]]);
+  return agents[name] ? pairs.filter(([checker, builder]) => checks(checker, builds(builder)) && same(agents[checker], agents[builder])) : [];
+}
+
 /** The steps that build something: all but those owned by an agent the plan has for checking. */
 export const buildingSteps = (steps, agents) => steps.filter((s) => !isChecker(agents?.[s.owner.toLowerCase()]?.role));
 
@@ -51,6 +82,14 @@ export function agentFailures(text, { models = {} } = {}) {
     // Only the running model tells whether it has levels, so "none" is held against it when the agent starts.
     if (effort !== 'none' && levels && !levels.includes(effort)) failures.push(`@${name}: ${effort === 'default' ? 'the person has to see which effort it runs with' : `${provider} has no effort "${effort}"`}. Write one of ${levels.join(', ')}`);
     if (model === 'default' && models[provider]?.length) failures.push(`@${name}: the person has to see which model it runs with. Write one of ${models[provider].join(', ')}`);
+  }
+  const { tests, odd } = testersIn(text) ?? { tests: {}, odd: [] };
+  const steps = new Set(parseSteps(text).map((s) => s.id));
+  for (const part of odd) failures.push(`the line "tests:" in "## Agents" ${/ twice$/.test(part) ? `has ${part}` : `is not readable at "${part.slice(0, 80)}"`}: write it as "tests: @test-a 2, 5; @test-b 1, 3"`);
+  for (const [name, ids] of Object.entries(tests)) {
+    if (!Object.hasOwn(plan.agents, name)) failures.push(`@${name} is in the line "tests:" but has no line in "## Agents"`);
+    else if (!looksAt(plan.agents[name].role)) failures.push(`@${name} is in the line "tests:", and a ${plan.agents[name].role} does not check`);
+    for (const id of ids) if (!steps.has(id)) failures.push(`@${name} tests step ${id}, which is not in the plan`);
   }
   if (!Object.values(plan.agents).some((a) => isChecker(a.role))) failures.push('"## Agents" has nobody who checks the work');
   return failures.length ? [...failures.slice(0, -1), `${failures.at(-1)}. In "## Agents", ${HOW}`] : [];

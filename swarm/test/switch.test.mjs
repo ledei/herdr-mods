@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { BIN, running, setup, standIns, THREE_STEPS, TWO, until } from './fake/side-run.mjs';
+import { BIN, planText, running, setup, standIns, THREE_STEPS, TWO, until } from './fake/side-run.mjs';
 import * as agents from '../lib/agents.mjs';
 import * as decisions from '../lib/decisions.mjs';
 import { updateRun } from '../lib/store.mjs';
@@ -797,4 +797,64 @@ test('switch: the coordinator\'s own switch gives way to a choice of the person 
   const r = await s.call('swarm_switch', { name: 'build', provider: 'codex', reason: 'quota' });
   assert.match(r.skipped[0].reason, new RegExp(`the person chose claude sonnet low for it in #${person_post}`));
   assert.equal(s.ops.length, 0);
+});
+
+// ---- Who tests what: one fixed line in the plan ----
+
+const TESTED = (line, more = {}) => planText({ steps: THREE_STEPS, quests: TWO, ...more }).replace('## Agents\n', `## Agents\n${line}\n\n`).replace('- read (researcher)', '- check-b (tester): claude sonnet high, because it reads faster\n- read (researcher)');
+
+test('plan: the line that says who tests what is read, also with other marks, and a plan without it still works', () => {
+  assert.deepEqual(agents.testersIn(TESTED('tests: @check 1, 3; @check-b 2')), { tests: { check: ['1', '3'], 'check-b': ['2'] }, odd: [] });
+  assert.deepEqual(agents.testersIn(TESTED('Tests: `@check` step 1 and 3; @Check-b 2.')).tests, { check: ['1', '3'], 'check-b': ['2'] });
+  assert.equal(agents.testersIn(planText()), null);
+  assert.equal(agents.testersIn(TESTED('Tests: we run all of them')), null, 'words that only begin like it');
+  assert.equal(agents.testersIn('no plan at all'), null);
+  assert.deepEqual(agents.agentFailures(planText()), [], 'an older plan');
+  assert.deepEqual(agents.agentFailures(TESTED('tests: @check 1, 3; @check-b 2')), []);
+  assert.deepEqual(agents.parseAgents(TESTED('tests: @check 1, 3; @check-b 2')).odd, []);
+});
+
+test('plan: a line about testers that cannot be right is refused before the person sees the plan', () => {
+  const wrong = (line) => agents.agentFailures(TESTED(line)).join('\n');
+  assert.match(wrong('tests: @nobody 1'), /@nobody[^]*no line in "## Agents"/);
+  assert.match(wrong('tests: @build 1'), /@build[^]*builder[^]*does not check/);
+  assert.match(wrong('tests: @check 9'), /step 9[^]*not in the plan/);
+  assert.match(wrong('tests: @check the first one'), /not readable at "@check the first one"/);
+  assert.match(wrong('tests: @check 1; @check 2'), /@check twice/);
+});
+
+// ---- The same model for who builds and who checks ----
+
+const WARNED = /same model/;
+test('warn: a checker that gets the model of the builder it checks: it is switched, and the answer and the board say so', async () => {
+  const s = await quest(TESTED('tests: @check 1, 3; @check-b 2'));
+  const same = await s.switch('check', 'claude', 'opus', 'max');
+  assert.match(same.warning, /@check[^]*@build[^]*same model/);
+  assert.match(s.posts().at(-1).text, WARNED);
+  const other = await s.switch('check', 'claude', 'sonnet', 'high');
+  assert.equal(other.warning, undefined);
+  assert.doesNotMatch(s.posts().at(-1).text, WARNED);
+  await s.add('check', { step: '3', lane: 'checker' }).catch(() => {});
+});
+
+test('warn: a builder that gets the model of who checks it, and only of who tests its steps', async () => {
+  const two = TESTED('tests: @check 1; @check-b 2, 3').replace('### Step 1: part-1\n- owner: build\n', '### Step 1: part-1\n- owner: make\n').replace('- read (researcher)', '- make (builder): claude haiku high, because it is small\n- read (researcher)');
+  const s = await quest(two);
+  assert.equal((await s.switch('make', 'claude', 'sonnet', 'high')).warning, undefined, 'the one on sonnet tests other steps');
+  assert.match((await s.switch('make', 'claude', 'opus', 'high')).warning, /@check /);
+  assert.match((await s.switch('build', 'claude', 'sonnet', 'high')).warning, /@check-b/);
+});
+
+test('warn: also for a reviewer, a prover and a judge, and in a plan that does not say who tests what', async () => {
+  const more = ['look (reviewer)', 'prove (prover)', 'weigh (judge)'].map((a) => `- ${a}: claude haiku high, because it sees more`).join('\n');
+  const s = await quest(planText().replace('- read (researcher)', `${more}\n- read (researcher)`));
+  for (const name of ['look', 'prove', 'weigh']) assert.match((await s.switch(name, 'claude', 'opus', 'high')).warning, new RegExp(`@${name} [^]*@build`));
+  assert.equal((await s.switch('read', 'claude', 'opus', 'high')).warning, undefined, 'one who only reads checks nobody');
+});
+
+test('warn: the coordinator\'s own switch says it too', async () => {
+  const s = await quest(planText().replace('- read (researcher)', '- check-b (tester): claude sonnet high, because it reads faster\n- read (researcher)'));
+  await s.add('build');
+  const r = await s.call('swarm_switch', { name: 'build', model: 'sonnet', reason: 'opus is slow today' });
+  assert.match(r.switched[0].warning, /@check-b[^]*@build[^]*same model/);
 });

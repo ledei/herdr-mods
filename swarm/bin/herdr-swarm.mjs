@@ -60,13 +60,13 @@ import {
   writePlan,
   writeAtomic,
 } from '../lib/store.mjs';
-import { EFFORTS, buildingSteps, isChecker, leavesPlan, linesNow, parseAgents, plannedName, shown, startAs, switchesOf } from '../lib/agents.mjs';
+import { EFFORTS, buildingSteps, isChecker, leavesPlan, linesNow, parseAgents, plannedName, sharedModels, shown, startAs, switchesOf, testersIn } from '../lib/agents.mjs';
 import { projectIn, recordOf, saveRecord } from '../lib/closing.mjs';
 import { answeredQuestion, decisionBlocks, decisionText, decisionsOf, personSwitch, readDecision } from '../lib/decisions.mjs';
 import { clock, quotaOf, readUsage, shownFor, usedUp } from '../lib/quota.mjs';
 import * as sq from '../lib/side-quests.mjs';
 import { VERDICT_RULE, changedFiles, commitsToOrder, notInFinal, ownedByNobody, parseVerdict, reportResults, resultSaid, resultsToCompare, takeVerdict } from '../lib/verdicts.mjs';
-import { FINDINGS_RULE, NO_PLAN, RECIPES, answerLacks, challengeReasons, challengeReport, checkRecipe, findingsText, modelsOf, notStarted, openFindings, pickModels, planChallenge, readFindings, readRecipe, rivalClash, rivalsReport, severalModels, startRefusal } from '../lib/recipes.mjs';
+import { FINDINGS_RULE, NO_PLAN, RECIPES, answerLacks, challengeReasons, challengeReport, checkRecipe, findingsText, modelsOf, notStarted, openFindings, pickModels, planChallenge, readFindings, readRecipe, rivalClash, sameModel, rivalsReport, severalModels, startRefusal } from '../lib/recipes.mjs';
 import { AREAS, BUILDER_PROOF, spots, CHECK_NAMES, LEVELS, SKIP_NAMES, evidenceReport, gatherEvidence, onlyApprovedModels, proofLevel, proofRule, readDiff, readEvidence, readProof, readProofPlan, readSkipped } from '../lib/evidence.mjs';
 import { readRepos, standsAt, within } from '../lib/repos.mjs';
 import { RULES, checkSmallJob, frozenAtApproval, keepEval, keepFinishLine, newRules, pipelineFailures, stepsToProve } from '../lib/pipeline.mjs';
@@ -3642,13 +3642,25 @@ export function createServer({
     return last?.kind === 'done' ? `it said in #${last.seq} that it is finished` : null;
   }
 
+  /** Who tests which step, as the approved plan says it: { name: [step] }, or null. */
+  const testsOf = (plan) => testersIn(readText(swarmPaths(appHome, plan.id).approvedPlan) ?? (plan.planFile ? readText(plan.planFile) : null))?.tests ?? null;
+
+  /** What to say when `line` runs the same model as one whose work it checks, or who checks it; null when nobody does. `to`: what it is about to run. */
+  function sameModelNote(plan, line, to) {
+    const agents = withSwitches(plan).agents ?? {};
+    const on = { ...agents, ...(agents[line] ? { [line]: { ...agents[line], ...to } } : {}) };
+    const pairs = sharedModels({ agents: on, building: plan.building ?? [], tests: testsOf(plan) }, line, sameModel);
+    return pairs.map(([checker, builder]) => `@${checker} and @${builder}, whose work it checks, run the same model (${on[checker].provider} ${on[checker].model}), so it may miss the same mistakes`).join('. ') || null;
+  }
+
   /** Whether the lists say that a line has nothing left to do: null when they cannot tell. */
   function lineOver(plan, lists, line, role) {
     if (!lists) return null;
     const own = (plan.building ?? []).filter((s) => s.owners.includes(line)).map((s) => String(s.id));
     const over = (t, lanes) => lanes.every((l) => !t.lanes[l] || t.lanes[l].state === 'done');
     if (own.length) return lists.tasks.filter((t) => own.includes(String(t.id))).every((t) => over(t, ['builder']));
-    return isChecker(role) ? lists.tasks.every((t) => over(t, ['checker', 'prover'])) : null;
+    const tests = testsOf(plan)?.[line];
+    return isChecker(role) ? lists.tasks.filter((t) => !tests || tests.includes(String(t.id))).every((t) => over(t, ['checker', 'prover'])) : null;
   }
 
   /** What the person chose for this agent's line and it never got, or null. `has`: the post its model comes from. */
@@ -3725,7 +3737,10 @@ export function createServer({
       // An older failure was about the model it had.
       if (plan.agentFailures?.[line]) updatePlan(appHome, id, (p) => { delete p.agentFailures[line]; });
       if (anyone) postDecision(id, { kind: 'made', what: `@${line} runs with ${shown(to)}`, why: String(args.reason ?? '').trim() || why || 'you let the coordinator pick', evidence: `#${post}, where you left the choice to the coordinator`, undo: 'choose again in the Quest panel' });
-      return { line, to, post, finished, names: running.map(([n]) => n) };
+      const warning = sameModelNote(plan, line, to);
+      // Nobody is at work for it, so no other post would say it.
+      if (!running.length) appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: `@${line} starts with ${shown(to)}: ${anyone ? `the coordinator picked it, as the person left it open in #${post}` : `the person chose it in #${post}`}${warning ? `. ${warning}` : ''}`, channel: 'system', kind: 'system' });
+      return { line, to, post, finished, warning, names: running.map(([n]) => n) };
     });
     const went = saved.names.length ? await carrySwitches(id, { only: saved.names, atOnce: true }) : [];
     const left = switchesOf(readRun(appHome, id)).waiting;
@@ -3735,6 +3750,7 @@ export function createServer({
       line: saved.line,
       to: saved.to,
       person_post: saved.post,
+      ...(saved.warning ? { warning: saved.warning } : {}),
       note: saved.names.length ? `Whoever starts for @${saved.line} from now on gets ${shown(saved.to)} too.` : `@${saved.line} is not at work now. It starts with ${shown(saved.to)}, and a second one too.`,
       switched: went.filter((w) => w.switched).map(({ switched }) => switched),
       waits: saved.names.filter((n) => !told.has(n) && left.some((w) => w.name === n)).map((n) => ({ name: n, reason: 'it is saved, and it switches when its turn ends' })),
@@ -3862,7 +3878,7 @@ export function createServer({
       const at = now();
       const from = { provider: is.provider, model: is.model ?? 'default', effort: is.effort ?? 'default' };
       patchRecord(id, name, { provider: to.provider, model, effort: effort ? runs.effort ?? effort : undefined, choice: post, chatId, rateLimit: null, switchHistory: [...(is.switchHistory ?? []), { from: from.provider, to: to.provider, model, effort: to.effort, reason: w.why || null, person_post: post, at, checkpointPrepared }] });
-      const text = `Switched @${name} from ${shown(from)} to ${shown(to)} (same worktree & context preserved): ${w.anyone ? `the coordinator picked it, as the person left it open in #${post}` : `the person chose it in #${post}`}${w.why ? `, "${w.why}"` : ''}${odd ? `. ${odd}` : ''}`;
+      const text = `Switched @${name} from ${shown(from)} to ${shown(to)} (same worktree & context preserved): ${w.anyone ? `the coordinator picked it, as the person left it open in #${post}` : `the person chose it in #${post}`}${w.why ? `, "${w.why}"` : ''}${[odd, sameModelNote(readPlan(appHome, id), w.line, to)].filter(Boolean).map((x) => `. ${x}`).join('')}`;
       const entry = appendPost(appHome, id, { ts: at, from: 'coordinator', to: [], text, channel: 'system', kind: 'switched', decision: { kind: 'switched', person_post: post } });
       seatBack(id, [name]);
       dropWaiting(id, w);
@@ -4088,7 +4104,8 @@ export function createServer({
       const withModel = (provider, model) => (plan.agents && model ? `${provider} ${model}` : provider);
       const what = `Switched @${wName} from ${withModel(prevProvider, prevModel)} to ${withModel(targetProvider, m.model)} (same worktree & context preserved)`;
       const effortLost = runs !== (m.effort ?? null) ? `. It runs ${runs ?? 'an unknown effort'}, not ${m.effort} as before` : '';
-      const postText = `${what}${reason ? `: ${reason}` : ''}${effortLost}`;
+      const warning = plan.agents ? sameModelNote(plan, lineIn(plan.agents, wName), { provider: targetProvider, model: m.model ?? 'default' }) : null;
+      const postText = `${what}${reason ? `: ${reason}` : ''}${effortLost}${warning ? `. ${warning}` : ''}`;
       const post = appendPost(appHome, swarmId, {
         ts: switchedAt,
         from: 'coordinator',
@@ -4108,6 +4125,7 @@ export function createServer({
         to: targetProvider,
         model: m.model,
         ...(m.effort ? { effort: runs } : {}),
+        ...(warning ? { warning } : {}),
         continueNow: goesOn,
         checkpointPrepared: Boolean(parsed?.checkpointPrepared),
         seq: post.seq,
