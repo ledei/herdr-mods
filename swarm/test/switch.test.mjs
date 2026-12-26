@@ -1305,8 +1305,7 @@ test('job: a chat that does not answer is switched when two minutes are over, an
   at += 60_000;
   await t.tick();
   assert.equal(t.ops.length, 0, 'one look without an answer does not say that the job is over');
-  at += 3 * 60_000;
-  await t.tick();
+  for (let i = 0; i < 2; i++) { at += 60_000; await t.tick(); }
   assert.equal(t.ops.length, 1, 'a chat that hangs can still be switched');
 });
 
@@ -1580,8 +1579,7 @@ test('job: a chat that gives no answer at the first look after its turn is not s
     s.jobs('build', null);
     await s.tick();
     assert.equal(s.ops.length, 0, 'an answer in between, and the time begins anew');
-    at += 3 * 60_000;
-    await s.tick();
+    for (let i = 0; i < 2; i++) { at += 60_000; await s.tick(); }
     assert.equal(s.ops.length, 1, 'a chat that hangs can still be switched');
   }
 });
@@ -1590,4 +1588,110 @@ test('switch: a chat that gives no answer is switched at once within the same ma
   const s = await working();
   s.jobs('build', null);
   assert.equal((await s.switch('build', 'claude', 'sonnet', 'low')).switched.length, 1);
+});
+
+// ---- A silent chat's two minutes count only while somebody asks it ----
+
+/** One builder that waits with a switch to another maker, at rest, its chat silent once: the two minutes have begun. */
+async function silentOnce() {
+  const c = { at: Date.now() };
+  const s = await working({}, { now: () => c.at });
+  s.c = c;
+  s.look = async (seconds = 0) => { c.at += seconds * 1000; await s.tick(); };
+  s.pause = (resume) => s.make('t77').pause(s.id, { terminal: 't77', ...(resume ? { resume: true } : {}) });
+  s.busy('build');
+  await s.switch('build', 'codex', 'default', 'default');
+  s.jobs('build', null);
+  s.busy('build', false);
+  await s.look();
+  assert.equal(s.ops.length, 0);
+  return s;
+}
+/** A long silence after the gap: still not before two whole minutes of asking, and then once. */
+async function twoMinutesAgain(s) {
+  for (let i = 0; i < 5; i++) await s.look(20);
+  assert.equal(s.ops.length, 0, 'switched before the chat was asked for two minutes');
+  await s.look(20);
+  await s.look(20);
+  assert.deepEqual([s.ops.length, s.switched().length, s.run().switches.waiting.length], [1, 1, 0]);
+}
+
+test('silent: the two minutes begin anew after a Pause, so a job that was started in it goes on', async () => {
+  const s = await silentOnce();
+  await s.pause();
+  s.busy('build'); // a turn that no look sees: during a pause nobody asks
+  s.jobs('build', null);
+  s.busy('build', false);
+  await s.look(10 * 60);
+  await s.pause(true);
+  assert.equal(s.ops.length, 0, 'switched at Resume, at the first silent look since the Pause');
+  await twoMinutesAgain(s);
+});
+
+test('silent: a short Pause, shorter than a minute, begins them anew too', async () => {
+  const s = await silentOnce();
+  for (let i = 0; i < 5; i++) await s.look(20); // 100 s of silence
+  await s.pause();
+  await s.look(10);
+  await s.look(10);
+  await s.pause(true);
+  await s.look(5);
+  assert.equal(s.ops.length, 0);
+});
+
+test('silent: one silent look, a long Pause, one more silent look: it is not switched', async () => {
+  const s = await silentOnce();
+  await s.pause();
+  s.c.at += 10 * 60_000;
+  await s.pause(true);
+  assert.equal(s.ops.length, 0);
+});
+
+test('silent: the two minutes begin anew after a wait for quota', async () => {
+  const s = await silentOnce();
+  const usage = (percent) => fs.writeFileSync(path.join(s.appHome, 'shared.json'), JSON.stringify({ 'usage-limits.state': { codex: { installed: true, report: { status: 'ok', observedAt: s.c.at / 1000, windows: [{ id: 'week', short: 'w', long: 'week', percent, resetsAt: s.c.at / 1000 + 86400 }] } } } }));
+  usage(100);
+  await s.look(20);
+  s.c.at += 3 * 60_000;
+  usage(100);
+  await s.look();
+  usage(10);
+  await s.look(20);
+  assert.equal(s.ops.length, 0, 'switched at the first silent look after the quota wait');
+  await twoMinutesAgain(s);
+});
+
+test('silent: a wait for quota shorter than a minute begins them anew too', async () => {
+  const s = await silentOnce();
+  const usage = (percent) => fs.writeFileSync(path.join(s.appHome, 'shared.json'), JSON.stringify({ 'usage-limits.state': { codex: { installed: true, report: { status: 'ok', observedAt: s.c.at / 1000, windows: [{ id: 'week', short: 'w', long: 'week', percent, resetsAt: s.c.at / 1000 + 86400 }] } } } }));
+  for (let i = 0; i < 5; i++) await s.look(20); // 100 s of silence
+  usage(100);
+  await s.look(20);
+  usage(10);
+  await s.look(15);
+  assert.equal(s.ops.length, 0);
+});
+
+test('silent: a computer that slept, or no tool process for a while, begins them anew', async () => {
+  const s = await silentOnce();
+  s.c.at += 10 * 60_000;
+  await s.make('t1', { now: () => s.c.at }).tick();
+  assert.equal(s.ops.length, 0, 'switched at the first look of a new process');
+  await twoMinutesAgain(s);
+});
+
+test('silent: a chat that stays silent is switched after two minutes, over several looks and two processes', async () => {
+  const s = await silentOnce();
+  const other = s.make('t1', { now: () => s.c.at });
+  const look = (srv) => { srv.touchWatchdog(s.id); return srv.runWatchdogTick(); };
+  for (let i = 0; i < 5; i++) {
+    s.c.at += 20_000;
+    await Promise.all([look(s.srv), look(other)]);
+  }
+  assert.equal(s.ops.length, 0);
+  s.c.at += 20_000;
+  await look(other);
+  s.c.at += 20_000;
+  await look(s.srv);
+  assert.deepEqual([s.ops.length, s.switched().length], [1, 1]);
 });

@@ -115,6 +115,7 @@ const SWITCH_MS = 3 * 60_000; // a switch claimed this long ago has ended, whate
 const ASK_AGAIN_MS = 20_000; // a chat that was at work although hc said that it rests is asked again after this long
 const WAKE_LATE_MS = 10 * 60_000; // a wake that is still held up by then is said to the coordinator
 const HOLD_MS = 2 * 60_000; // so long posts let a switch go first once its agent rests: a chat that refuses for ever must not keep them
+const UNASKED_MS = 60_000; // nobody asked a chat for longer than this: what it did not answer before counts no more
 const SEND_MS = 70_000; // hc waits up to 60 s for a draft the person is writing
 const AT_REST = new Set(['done', 'blocked', 'review']); // after a post of these kinds an agent waits
 const UNDER_WAY = { MERGE_HEAD: 'merge', 'rebase-merge': 'rebase', 'rebase-apply': 'rebase', CHERRY_PICK_HEAD: 'cherry-pick', REVERT_HEAD: 'revert', sequencer: 'cherry-pick or revert' }; // git's own files -> what they mean
@@ -4050,7 +4051,7 @@ export function createServer({
         if (!m || m.status === 'killed') return false; // whoever comes after it starts with the new line
         if (w.name === me || (only && !only.includes(w.name)) || claimHolds(w.claim) || switching.has(`${id}/${w.name}`)) return true;
         const paused = sq.pausedBy(run.pause, agents.find((a) => a.name === w.name)?.quest ?? null);
-        if (paused && !atOnce) return true;
+        if (paused && !atOnce) { delete w.silent; return true; }
         const { terminal } = resolveRecordTerminal(id, membersData, w.name, terminals);
         if (!isLiveTerm(live[terminal]) || ['working', 'starting', 'blocked'].includes(live[terminal].status)) { delete w.askAt; delete w.job; delete w.silent; return true; }
         w.tried ??= now(); // from here on posts wait for it, and only for HOLD_MS
@@ -4062,8 +4063,11 @@ export function createServer({
         else {
           if (!w.told) done.push({ name: w.name, reason: `${stop.text}. It waits for that`, w });
           w.told = true;
+          delete w.silent;
           return true;
         }
+        // A silent chat counts as silent only while it is asked. A sleep or no tool process leaves a hole too; askAt is the last look plus ASK_AGAIN_MS.
+        if (!w.askAt || now() - w.askAt > UNASKED_MS - ASK_AGAIN_MS) delete w.silent;
         w.claim = { at: now(), pid: process.pid };
         mine.push({ w: { ...w }, m, terminal, paused, hc: live[terminal] });
         return true;
