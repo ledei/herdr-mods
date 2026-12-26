@@ -732,8 +732,9 @@ test("second press: a card that comes or changes rests, in the drawing and in th
   await comes(1);
 });
 
-test("second press: taking away the part they asked about, or Put back in the box, moves the cards down: they rest", async () => {
-  for (const [write, id] of [[UNSENT[1][1], "quote-off-0"], [HELD, "not-sent-back"]]) {
+test("second press: a row over the message box that goes moves the cards down: they rest", async () => {
+  const chosen = (v) => { v.chip = "build"; }, choosing = (v) => { v.mentionQ = ""; };
+  for (const [write, id] of [[UNSENT[1][1], "quote-off-0"], [HELD, "not-sent-back"], [chosen, "comp-chip"], [choosing, "mention-build"]]) {
     for (const ms of [0, 100, 300, 600, 900]) {
       const view = await ended(false);
       write(view);
