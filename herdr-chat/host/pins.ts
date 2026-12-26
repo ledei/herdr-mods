@@ -404,6 +404,7 @@ export class PinBoard {
       if (q.delivery === "sending") q.delivery = "undelivered";
     }
     this.s.questions = [...asked, ...this.s.questions];
+    if (asked.length) this.note(); // they are only in memory till now
     // Edits that waited when the last host stopped: nobody is typing now.
     if (this.s.pending.length) this.drain();
   }

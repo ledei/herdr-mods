@@ -2,7 +2,7 @@
 // What must never happen: a question is lost, an answer reaches the agent twice, or it lands in another conversation.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -1133,6 +1133,40 @@ test("a pins file that can be read again a moment later: the next question or me
   chmodSync(g.file, 0o600);
   ask(b);
   assert.deepEqual([new PinBoard(g.file).view().poster, b.view().questions.length], ["## Goal\nShip the gate", 2], "a question alone does it, and loses nothing");
+});
+
+test("questions asked while the pins file can't be read are saved as soon as it is back: a killed host loses none", async () => {
+  const f = pinned();
+  chmodSync(f.file, 0);
+  const r = await rig({ dir: f.dir, session: "/s/one.jsonl" });
+  r.run();
+  const answered = r.ask("1"), open = r.ask("2");
+  await r.tea(answered);
+  chmodSync(f.file, 0o600);
+  await r.op("pins"); // the card is looked at: nothing else is saved before the host is killed
+  const b = await rig({ dir: f.dir, session: "/s/one.jsonl" });
+  assert.equal(b.chat.state.pins!.poster, "## Goal\nShip the gate");
+  assert.deepEqual(b.questions().map((q) => [q.title, q.state]), [["Drink", "open"], ["Drink", "answered"], ["Which port?", "open"]]);
+  assert.deepEqual([b.q(open).ended, b.q(answered).answer], ["restart", tea]);
+});
+
+test("the pins file is back but can't be saved: nothing is lost, the next save has it; a start with nothing to add writes nothing", () => {
+  const f = pinned(), was = f.bytes(), folder = join(f.dir, "state", "pins");
+  chmodSync(f.file, 0);
+  const b = new PinBoard(f.file);
+  const id = ask(b);
+  chmodSync(f.file, 0o600);
+  chmodSync(folder, 0o500);
+  assert.equal(b.retry(), true);
+  assert.deepEqual([b.view().poster, b.view().questions.length, f.bytes()], ["## Goal\nShip the gate", 2, was]);
+  chmodSync(folder, 0o700);
+  b.seen();
+  b.ended(id, "turn");
+  assert.deepEqual(new PinBoard(f.file).view().questions.map((q) => q.title), ["Drink", "Which port?"]);
+
+  const g = pinned(), before = statSync(g.file);
+  new PinBoard(g.file);
+  assert.deepEqual([statSync(g.file).ino, statSync(g.file).mtimeMs], [before.ino, before.mtimeMs]);
 });
 
 for (const [what, broken] of Object.entries({ "cut off": '{"poster":"## Goal\\nSh', "an empty file": "", "no object": "[1]", "null": "null" })) {
