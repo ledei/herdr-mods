@@ -97,8 +97,8 @@ export function stepRows({ is = "ok", record = null, steps = [], titles, people 
   const ofStep = (s) => {
     const row = { no: s.no, name: nameOf(s.id, s.name), mark: "todo", who: "", why: "", at: null, lanes: null }, stop = s.stop ?? stops[s.id];
     if (s.status === "stopped") return { ...row, mark: "stop", why: `Stopped${stop?.why ? `: ${line(stop.why)}` : ""}` };
-    // Who only reads and is finished has the step no more, once it stops working.
-    const here = s.workers.filter((w) => !(w.does === "reader" && w.done && !works(w.name))), of = (does) => here.filter((w) => w.does === does), is = (state) => here.find((w) => people[w.name]?.state === state);
+    // Who only reads and is finished has the step no more, once it stops working. A coordinator has no part in one.
+    const here = s.workers.filter((w) => !w.leads && !(w.does === "reader" && w.done && !works(w.name))), of = (does) => here.filter((w) => w.does === does), is = (state) => here.find((w) => people[w.name]?.state === state);
     const builder = of("builder").filter((w) => people[w.name]?.state !== "left").at(-1) ?? of("builder").at(-1), holder = builder ?? of("reader").at(-1) ?? (s.builds ? null : here.at(-1));
     const now = (name, does) => { const x = agentOn(name, does, people[name], paused); return numbered ? x : { ...x, who: x.mark === "rest" ? "Rests right now" : upper(x.who.replace(`@${name} `, "")) }; };
     // An agent can say done and work on. On work that nobody tested yet it is at work; a tick stays.
@@ -140,7 +140,7 @@ export function stepRows({ is = "ok", record = null, steps = [], titles, people 
   const nos = (...marks) => rows.filter((r) => marks.includes(r.mark)).map((r) => r.no);
   const total = counted ? rows.length : null, done = counted ? nos("done").length : null, every = counted && done === total;
   // Steps that no row shows at work although one of their agents is: its part is done, or the step is.
-  const still = (is) => rows.filter((r) => is(r.mark) && [...(known.get(r.no)?.workers ?? []).map((w) => w.name), ...Object.values(tasks.find((t) => t.id === r.no)?.lanes ?? {}).map((l) => l.agent)].some(works)).map((r) => r.no);
+  const still = (is) => rows.filter((r) => is(r.mark) && [...(known.get(r.no)?.workers ?? []).filter((w) => !w.leads).map((w) => w.name), ...Object.values(tasks.find((t) => t.id === r.no)?.lanes ?? {}).map((l) => l.agent)].some(works)).map((r) => r.no);
   const atWork = !numbered ? [] : nos("now").length ? nos("now", "rest", "ask") : still((mark) => !["done", "stop", "pause"].includes(mark)), ended = [...open.values()].filter((q) => q.stopped && !q.locked);
   const stopped = numbered ? groups.filter((g) => !ended.some((q) => q.id === g.id)).flatMap((g) => g.rows).filter((r) => r.mark === "stop").map((r) => r.no) : [];
   const busy = nos("now").length > 0 || atWork.length > 0 || extra?.running > 0;

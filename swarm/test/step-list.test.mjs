@@ -624,6 +624,36 @@ test("with side quests too: an agent whose part is done and that still works is 
   assert.deepEqual(at(idle, handed, passed, later), NOBODY);
 });
 
+test("a coordinator whose brief names a step has no part in it: it puts no step at work, but what it asks shows", () => {
+  const boss = (over) => who({ workspace: "worktree", ...over }, "coordinator"), steps = (...workers) => [{ id: "1", title: "Part 1", workers }, { id: "2", title: "Part 2", workers: [] }];
+  // With side quests: step 1 passed, or it waits for a tester.
+  for (const words of [DONE, "done done todo todo"]) {
+    const at = (over) => listOf({ tasks: [task(1, "s1", words), task(2, "s1", TODO)], planSteps: steps("boss"), members: { boss: boss(over) } });
+    assert.deepEqual(lineOf(at()), lineOf(at(idle)), words);
+    assert.equal(at().bar.text, "Nobody works right now", words);
+    assert.equal(at({ dialog: { title: "Go?" } }).bar.word, "boss asks you", words);
+  }
+  // Without a record of the step: not begun, handed in and passed.
+  const plain = (over, ...posts) => listOf({ plan: { sideQuests: undefined, rules: undefined }, record: null, recordRead: undefined, planSteps: steps("bo", "ti", "boss"), owners: { 1: "bo", 2: "" }, members: { bo: who(idle), ti: who(idle, "tester"), boss: boss(over) }, posts });
+  const built = post(2, "bo", "done", "It is in."), said = post(3, "boss", "done", "Merged.");
+  for (const [posts, sign, done] of [[[], ["rest", "@bo has it, and rests right now"], 0], [[built, said], ["wait", "Handed in, not tested"], 0], [[built, passes, said], ["done", ""], 1]]) {
+    const list = plain({}, ...posts);
+    assert.deepEqual([signOf(list, 1), list.bar.text, list.done], [sign, "Nobody works right now", done], sign.join());
+  }
+  const asks = plain({ dialog: { title: "Go?" } }, built);
+  assert.deepEqual([signOf(asks, 1), asks.bar.action?.name], [["ask", "@boss waits for your answer"], "boss"]);
+  // Without a plan file a row is the agent's own.
+  assert.deepEqual(rows(listOf({ plan: { sideQuests: undefined }, planSteps: undefined, record: null, members: { boss: boss() } })).map((r) => [r.name, r.mark]), [["@boss", "now"]]);
+});
+
+test("a stopped or a paused step is not named, also when an agent that finished its part there still works", () => {
+  const quests = (over) => [side("s1", "The house", over), side("s2", "The garden")], later = task(2, "s2", "done running:cy todo todo");
+  const first = (words, agent, over, more) => { const t = task(1, "s1", words); t.lanes.builder.agent = agent; return lineOf(listOf({ quests: quests(over), tasks: [t, later], members: { [agent]: who(), cy: who(idle), ...more?.members }, ...more?.top })); };
+  assert.deepEqual(first("done done todo todo", "bo", { stopped: { why: "no phone" } }), ["stop", "Stopped", "The house stopped", "Nobody works right now", 0]);
+  const paused = { members: { bo: who() }, top: { hallView: { sideQuests: [{ id: "s1", paused: { by: "you", finishing: [] } }] } } };
+  assert.deepEqual(first("done done running:bo todo", "al", {}, paused), ["pause", "Paused", "You paused The house", "Nobody works right now", 0]);
+});
+
 test("the step that needs a stopped one still says it waits for it", () => {
   const list = listOf({ tasks: [task(1, "s1", DONE), task(2, "s1", TODO, { after: ["1"] })], posts: [decision(3, { kind: "stopped", step: "1", why: "The time was not measured." })] });
   assert.deepEqual([row(list, 1).mark, list.done, row(list, 2).why], ["stop", 0, "Waits for step 1"]);
