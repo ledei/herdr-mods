@@ -2266,9 +2266,12 @@ export default class HerdrChat extends View {
     const dlg = this.store.state.dialog;
     // A key that answers counts only for the dialog on the screen: since the last draw another one can have taken
     // its place, or it can have gone. The key then does nothing at all: it sends no message and stops no agent.
-    // Esc answers with words in the composer too; an open pin takes it first, and closes.
+    // Esc answers with words in the composer too.
     const answers = this.composer.value.trim() ? a === "herdrchat_escape" : /^herdrchat_(enter|escape|space|up|down|digit_[1-9])$/.test(a);
-    if (answers && !pk && !m && !(a === "herdrchat_escape" && this.pinCard.open) && (dlg?.id ?? null) !== (this.drawnDialog ?? null)) return;
+    if (answers && !pk && !m && (dlg?.id ?? null) !== (this.drawnDialog ?? null)) {
+      if (a === "herdrchat_escape" && this.pinCard.open) { this.pinCard.close(cx); this.debug.mark(); } // the pin only
+      return;
+    }
     // A permission or questions card, the composer empty: 1–9, ↑↓, Space, Enter, Esc answer it.
     if (!pk && !m && dlg && this.composer.askCard && !this.composer.value.trim() && this.askAction(a, dlg, cx)) {
       this.debug.mark();

@@ -1195,6 +1195,23 @@ test("pin questions: Esc with words in the box denies no card that is not drawn,
   assert.deepEqual(answered(v), [{ dialog: "B", cancelled: true }]);
 });
 
+test("pin questions: with the pin open and the box empty, Esc still denies and closes no card that is not drawn", async () => {
+  const p = chat([], { dialog: gate("A") });
+  p.composer.askCard = "permission";
+  redraw(p);
+  open(p);
+  p.set([], { dialog: gate("B") });
+  await blind(p, "escape");
+  assert.deepEqual(p.reqs.filter(([op]) => op !== "pin_seen"), [], "a permission card");
+  const a = q("a"), b = q("b");
+  const v = asked(a);
+  redraw(v);
+  open(v);
+  v.set([b, a], { dialog: dlg(b) });
+  await blind(v, "escape");
+  assert.deepEqual(v.reqs.filter(([op]) => op !== "pin_seen"), [], "a questions card");
+});
+
 test("pin questions: a questions card in place of another takes no digit, Space, arrow or Enter before it is drawn", async () => {
   const many = (id) => q(id, { questions: [part("q0", `${id}?`, ["Blue", "Green"], { multiSelect: true })] });
   const a = many("a"), b = many("b");
