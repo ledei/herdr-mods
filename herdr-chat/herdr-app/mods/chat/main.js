@@ -2353,9 +2353,17 @@ export default class HerdrChat extends View {
     return false;
   }
 
-  answer(kind, value, cx) {
+  // The open dialog's card. A press on it answers the dialog it was drawn for, or nothing: another one can have
+  // taken its place before the screen was drawn again.
+  dialogView(t, c, opts) {
     const d = this.store.state.dialog;
-    if (!d) return;
+    return this.dialog.view(d, this.pendingDialogs(), t, (k, v, cx) => this.answer(k, v, cx, d.id), c, opts);
+  }
+
+  // `drawn`: the id of the card that was pressed.
+  answer(kind, value, cx, drawn = null) {
+    const d = this.store.state.dialog;
+    if (!d || (drawn != null && d.id !== drawn)) return;
     const kept = this.keptQuestion(d);
     if (kept) return this.answerKept(kept, kind, value, cx);
     let args;
@@ -4173,7 +4181,7 @@ export default class HerdrChat extends View {
     // Its height is in the dump: an open menu must not change it (an overlay, not the flow).
     const bottom = v_flex().id("chat-bottom").w_full().gap(8)
       .on_size_change((sz, cx) => { if (sz.height !== this.bottomH) { this.bottomH = sz.height; this.debug.mark(); } })
-      .when(Boolean(s.dialog) && !inlineQuestion, (e) => e.child(this.dialog.view(s.dialog, this.pendingDialogs(), t, (k, v, cx) => this.answer(k, v, cx), c)))
+      .when(Boolean(s.dialog) && !inlineQuestion, (e) => e.child(this.dialogView(t, c)))
       .when(Boolean(quickPrompt), (e) => e.child(quickPrompt))
       .children([widgetTray(this, above, t), queueChips(this, s, t), taskStrip(this, s, t), planStrip(this, s, t)].filter(Boolean))
       .child(composer)
@@ -4218,7 +4226,7 @@ export default class HerdrChat extends View {
         id: `inline-dlg-${s.dialog.id}`,
         kind: "inline",
         gap: SPACE.block,
-        render: () => this.dialog.view(s.dialog, this.pendingDialogs(), t, (k, v, cx) => this.answer(k, v, cx), c, { inline: true }),
+        render: () => this.dialogView(t, c, { inline: true }),
       });
     } else if (inlineQuick) {
       timelineRows.push({

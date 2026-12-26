@@ -13,6 +13,7 @@ import { prose } from "./rich.js";
 
 const CARD_W = 340;
 const EDGE = 12; // the card's inset from the timeline's right and top edges
+const CARD_P = 16, CARD_GAP = 12; // inside the card
 const TAB_W = 30;
 const TAB_DROP = 104; // the joined tab sits this far below the card's top (the board's 150 - 46)
 const SAVE_MS = 250; // saves as you type, at most this often
@@ -94,8 +95,7 @@ export class PinCard {
     if (key) this.keyed = true;
     // Opened, it shows what waits for an answer; a question that comes while it is open switches nothing.
     this.tab = this.count() ? "questions" : this.tab === "questions" ? "poster" : this.tab;
-    this.marks = this.pins.marks ?? [];
-    if (this.pins.unseen || this.pins.marks?.length) this.v.req("pin_seen", {}, cx).catch(() => {});
+    if (this.tab === "poster") this.seePoster(cx);
     if (!key) {
       this.entering = true;
       cx.spawn(async (cx) => {
@@ -104,6 +104,20 @@ export class PinCard {
         cx.notify();
       });
     }
+    cx.notify();
+  }
+
+  // The poster is on screen: what the agent changed is seen now, and marked. Until then the dot stays.
+  seePoster(cx) {
+    if (!this.pins.unseen && !this.pins.marks?.length) return;
+    this.marks = this.pins.marks ?? [];
+    this.v.req("pin_seen", {}, cx).catch(() => {});
+  }
+
+  headMeasured(height, cx) {
+    const h = height / this.v.timeline.scale(); // window px, kept in layout px
+    if (Math.abs(h - (this.headH ?? -1)) < 0.5) return;
+    this.headH = h;
     cx.notify();
   }
 
@@ -364,18 +378,19 @@ export class PinCard {
       .on_mouse_down_out((e, cx) => this.markIn("chat", cx, e))
       .key_context("HerdrChatPins").absolute().top(cardTop)
       .left(enter ? x + 8 : x).w(CARD_W).max_h(Math.max(160, this.h - 2 * EDGE))
-      .p(16).gap(12).bg(t.surface).border_1().border_color(t.border).rounded(18).shadow_lg()
+      .p(CARD_P).gap(CARD_GAP).bg(t.surface).border_1().border_color(t.border).rounded(18).shadow_lg()
       .opacity(enter ? 0 : 1)
       .transition("opacity", { duration: OPEN_MS, easing: "ease-out" })
       .transition("left", { duration: OPEN_MS, easing: "ease-out" })
       // Under everything, an empty text view that takes no part in a marking: a press beside the lines lands
       // in it, and Herdr 0.1.21 copies only when the press was in a text view. Not under the editor.
       .children(this.ta ? [] : [div().absolute().inset_0().child(prose("pins-blank", "", null, false).size_full())])
-      .child(v_flex().gap(2)
-        .child(div().text_size(14).font_semibold().child("Pinned"))
-        .child(div().text_size(11.5).text_color(t.muted).child(this.tab === "questions" ? "Answer when you like. What the agent waits for comes first."
-          : this.tab === "messages" ? `Messages you or ${agent} pinned.` : `You and ${agent} both edit this. ${agent} reads it before each turn.`)))
-      .child(this.segments(t, p))
+      .child(v_flex().id("pins-head").flex_none().gap(CARD_GAP).on_size_change((size, cx) => this.headMeasured(size.height, cx))
+        .child(v_flex().gap(2)
+          .child(div().text_size(14).font_semibold().child("Pinned"))
+          .child(div().text_size(11.5).text_color(t.muted).child(this.tab === "questions" ? "Answer when you like. What the agent waits for comes first."
+            : this.tab === "messages" ? `Messages you or ${agent} pinned.` : `You and ${agent} both edit this. ${agent} reads it before each turn.`)))
+        .child(this.segments(t, p)))
       .child(this.tab === "questions" ? this.questionsPane(t) : this.tab === "poster" ? this.posterPane(t, p, agent) : this.messagesPane(t, p, agent));
     const joined = tab.left(x - TAB_W + 1).top(tabTop).opacity(enter ? 0 : 1).transition("opacity", { duration: OPEN_MS, easing: "ease-out" });
     return [card, joined];
@@ -388,7 +403,7 @@ export class PinCard {
       return h_flex().id(`pins-seg-${id}`).flex_none().h(28).px(12).gap(6).rounded(8).items_center().justify_center().text_size(12)
         .when(on, (e) => e.bg(t.raised).font_semibold().text_color(t.foreground).border_1().border_color(t.border))
         .when(!on, (e) => e.text_color(t.muted).cursor_pointer().hover((s) => s.text_color(t.foreground))
-          .on_click((_e, cx) => { if (this.ta) this.done(cx); this.tab = id; cx.notify(); }))
+          .on_click((_e, cx) => { if (this.ta) this.done(cx); this.tab = id; if (id === "poster") this.seePoster(cx); cx.notify(); }))
         .child(label).children(extra ? [div().min_w(16).h(16).px(4).rounded(8).flex().items_center().justify_center()
           .bg(red ? t.blocked : t.selected ?? t.hover).text_color(red ? t.background : t.foreground).text_size(10).font_semibold().child(extra)] : []);
     };
@@ -400,7 +415,9 @@ export class PinCard {
   }
 
   questionsPane(t) {
-    const [list, footer] = this.questions.view(t, { agent: this.v.providerName(), md: (id, text) => this.md(id, { above: 0, below: 0 }, text) });
+    // What the card has for the pane: inside its inset, its padding and border, under its head.
+    const room = this.headH == null ? null : this.h - 2 * EDGE - 2 * (CARD_P + 1) - this.headH - CARD_GAP;
+    const [list, footer] = this.questions.view(t, { agent: this.v.providerName(), md: (id, text) => this.md(id, { above: 0, below: 0 }, text), room });
     // The list gives way, so the button under it stays in the card.
     return v_flex().gap(12).min_h(0).flex_shrink_1().child(scrolls("pins-questions", Math.max(120, this.h - 270), list, true, 12)).children(footer);
   }
