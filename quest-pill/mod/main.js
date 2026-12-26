@@ -40,7 +40,7 @@ const FRAME_GAP = 5, FRAME_PAD_V = 6, BUTTON_R = 99;
 const ROW_H = 26, BUTTON_H = ROW_H + 2 * (FRAME_PAD_V - FRAME_GAP), EDGE_PAD = FRAME_GAP - 1;
 const NOT_YET_W = 122; // "Not yet" lies where "Complete quest" was, and is at least as wide
 const KIT = { div, h_flex, v_flex, svg, Button, Scrollbar };
-const ONE_BAR_W = 72, NO_BAR_W = 360, NARROW = 400, SIDE = 8; // the step list's bar with many steps, the width under which the pill has none, the one under which Resume has a short button, and the room at the sides
+const ONE_BAR_W = 72, NO_BAR_W = 360, NARROW = 400, SIDE = 8, ACT_W = 80; // the step list's bar with many steps, the width under which the pill has none, the one under which Resume has a short button, the room at the sides, and Answer with its gaps
 const firstLine = (x) => String(x ?? "").split("\n")[0];
 
 // The step bar. The row is MAX_W at most and only the title gives way, so the bar gets what the rest leaves: the steps
@@ -312,6 +312,8 @@ export default class QuestPill extends View {
     const short = width < NARROW && bar.kind === "pause" && Boolean(bar.action?.quest); // no room for a long button beside the words
     const words = !short ? bar.text : bar.action.many && !bar.text.startsWith("You paused ") ? `${firstOf(list.groups.filter((g) => g.paused))}. ${bar.text}` : bar.text.replace("You paused ", "");
     const text = `${words}${bar.more ? `, and ${bar.more} more` : ""}`, count = list.total && !loud ? `${list.done} of ${list.total} done` : "";
+    // Counted from the room there is: closed, the bar is only as wide as its words, and a share of that would cut them.
+    const wordMost = Math.floor((width - 16 - (act ? ACT_W : 0)) * 0.62); // 16: the padding
     const dot = bestOf(bg, 3, [loud ? t.blocked : bar.kind === "work" || bar.kind === "done" ? t.accent : t.dim, t.muted, t.foreground]);
     const toggle = (cx) => { this.openBy[id] = !open; cx.notify(); };
     const chevron = Button.new("qp-toggle").tab_index(0).accessibility_label([bar.word, text, count, open ? "open" : "closed"].filter(Boolean).join(", "))
@@ -320,7 +322,7 @@ export default class QuestPill extends View {
     const head = h_flex().id("qp-row").w_full().h(ROW_H).items_center().pr(act ? EDGE_PAD : 0).gap(4)
       .child(h_flex().id("quest-pill").flex_1().min_w(0).h(ROW_H).pl(11).pr(5).gap(9).items_center().cursor_pointer().on_click((_e, cx) => toggle(cx))
         .child(div().id("qp-dot").w(7).h(7).rounded(99).flex_none().bg(dot))
-        .child(div().flex_none().max_w("60%").truncate().text_size(12).font_semibold().text_color(t.foreground).child(bar.word))
+        .child(div().flex_none().max_w(wordMost).truncate().text_size(12).font_semibold().text_color(t.foreground).child(bar.word))
         .child(div().id("qp-text").min_w(0).when(open, (e) => e.flex_1()).when(!open, (e) => e.flex_shrink(1000)).truncate().text_size(11.5).text_color(quiet).child(text))
         .children(count && width >= NO_BAR_W ? [div().flex_none().child(stepsBar(KIT, t, list, ONE_BAR_W))] : [])
         .children(count ? [div().id("qp-count").flex_none().text_size(11.5).text_color(quiet).child(count)] : [])
