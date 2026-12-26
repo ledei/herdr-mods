@@ -989,12 +989,9 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
         view.planFor = "s-before";
         assert.deepEqual(button(), READY);
 
-        // A small job has no Council to revise its plan.
         const words = () => { const out = []; const go = (n) => (typeof n === "string" ? out.push(n) : (n?.__node ?? n)?.children?.forEach(go)); go(findNode(view.render(cx), "plan-approval")); return out.join(" "); };
         waiting();
-        assert.match(words(), /the Council will revise the plan/);
-        view.snapshot = { ...view.snapshot, selected: { ...view.snapshot.selected, plan: { ...view.snapshot.selected.plan, smallJob: true } } };
-        assert.match(words(), /the coordinator will revise the plan/);
+        assert.match(words(), /To change something, (?:mark it in the plan or )?write below\./);
       } finally {
         Date.now = realNow;
         delete globalThis.__testPlanText;
