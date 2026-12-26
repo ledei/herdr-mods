@@ -721,18 +721,22 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
       renderedIds.clear(); view.render(cx);
       assert.ok(!renderedIds.has("plan-approval"), "no banner while researching");
       gate("council", { state: "awaiting_approval", proposedAt: 1 });
-      for (const mode of ["studio", "plan"]) {
-        view.viewMode = mode;
-        renderedIds.clear();
-        const tree = view.render(cx);
-        assert.ok(renderedIds.has("plan-approval") && renderedIds.has("approve-run"), `banner in the ${mode} view`);
-        assert.ok(findNode(tree, "approve-run").children.includes("Approve and run"));
-      }
+      // On both: the line. Approve only where the plan can be read; the Studio takes you there.
       view.viewMode = "studio";
+      renderedIds.clear();
+      const studio = view.render(cx);
+      assert.ok(renderedIds.has("plan-approval") && !renderedIds.has("approve-run"), "the line in the studio view, without Approve");
+      assert.ok(findNode(studio, "wait-look").children.includes("Read plan"));
+      findNode(studio, "wait-look").handlers.click({}, cx);
+      assert.equal(view.viewMode, "plan", "Read plan opens Plan");
+      renderedIds.clear();
+      const plan = view.render(cx);
+      assert.ok(renderedIds.has("plan-approval") && renderedIds.has("approve-run"), "banner in the plan view");
+      assert.ok(findNode(plan, "approve-run").children.includes("Approve and run"));
       execCalls.length = 0;
       findNode(view.render(cx), "approve-run").handlers.click({}, cx);
       assert.equal(view.busyAction, null, "a press in the button's first second does nothing");
-      const rested = () => { view.render(cx); view.onScreen.at -= 1100; }; // seen for more than its second
+      const rested = () => { view.render(cx); view.onScreen.wait.at -= 1100; }; // seen for more than its second
       rested();
       const btn = findNode(view.render(cx), "approve-run");
       btn.handlers.click({}, cx);
@@ -758,6 +762,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
       renderedIds.clear(); view.render(cx);
       assert.ok(!renderedIds.has("plan-approval") && !view.approveError, "approved: banner and error gone");
 
+      view.viewMode = "studio";
       // Who can't go on shows on their own screen, and a small job's plan waits in the Keep: no Council is built.
       const hallOf = (swarmId, w1, plan = {}, posts = []) => {
         gate(plan.stage || "forge", plan.council || { state: "approved" });
@@ -852,6 +857,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
       // (The poll after a press reads this stand-in's empty quest: put the plan back.)
       const press = async () => { const { planPath, planText, planFor, planSeen } = view; execCalls.length = 0; findNode(view.render(cx), "approve-run").handlers.click({}, cx); await wait(); waiting(); Object.assign(view, { planPath, planText, planFor, planSeen }); return execCalls.filter(([, a]) => a[0] === "approve").map(([, a]) => a); };
       const note = () => findNode(view.render(cx), "plan-updated");
+      view.viewMode = "plan"; // where the plan can be read, and approved
       try {
         waiting();
         await show("# Another quest", { planFile: "/tmp/other/plan.md" });
@@ -882,7 +888,6 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
         await show("# Plan 4");
         findNode(view.render(cx), "plan-scroll").handlers.wheel({}, cx);
         assert.equal(note(), null);
-        view.viewMode = "studio";
         clock += 1100;
         // The engine saw a newer plan first: its words, the new plan, and the button still there.
         globalThis.__testExecFail = { code: 1, stdout: JSON.stringify({ ok: false, error: "The plan changed after you opened it. Nothing was approved: read the new version, then press Approve again." }), stderr: "" };
@@ -907,7 +912,6 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
         unread();
         // Still unreadable, and another plan is proposed: that is an update too.
         findNode(view.render(cx), "view-plan").handlers.click({}, cx); // looked at: the note about the change before is gone
-        view.viewMode = "studio";
         assert.equal(note(), null);
         waiting({ planSha: sha("proposed again") });
         const again = Promise.reject(new Error("not UTF-8"));
@@ -934,7 +938,7 @@ test("SwarmStudio GPUI mod renders cleanly under bare dark/light themes, enforce
         unread(); // also when no sha is known
         // While the plan is still loading Approve waits, in words too; loading always ends.
         const button = () => { const n = findNode(view.render(cx), "approve-run"); return [n.children[0], n.ops.accessibility_label[0]]; };
-        const planBody = () => { view.viewMode = "plan"; const tree = view.render(cx); view.viewMode = "studio"; return findNode(tree, "plan-md")?.ops.text[0] ?? findNode(tree, "plan-loading")?.children[0]; };
+        const planBody = () => { const tree = view.render(cx); return findNode(tree, "plan-md")?.ops.text[0] ?? findNode(tree, "plan-loading")?.children[0]; };
         const READY = ["Approve and run", "Approve and run"], LOADING = ["Loading the plan…", "Loading the plan"];
         const start = (file) => { // the quest comes on screen, its plan is being read
           waiting();

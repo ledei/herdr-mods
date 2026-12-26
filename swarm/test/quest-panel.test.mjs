@@ -341,3 +341,175 @@ test("a quest that can only be read says so, and offers no Add agent", async () 
   assert.deepEqual([byId(tree, "hdr-spawn"), byId(tree, "hdr-cut")], [null, null]);
   assert.match(textOf(byId(tree, "head-top")), /Read-only/);
 });
+
+// --- what waits for you: one line for a plan, a design and a report ---
+
+const DESIGN = { title: "The settings page", board: "Settings.dc.html", canvas: "/tmp/q/canvas", picture: "/h/data/herdr-swarm/q1/asked/7.png", question: 7 };
+const version = (n, more = {}) => ({ version: n === null ? null : { n, asks: 1, asked: [], read: [] }, steps: [], lines: {}, waiting: [], designReady: null, ...more });
+const design = (more = {}) => quest({ plan: { stage: "council", council: { state: "drafting" } }, planNow: version(null, { designReady: { ...DESIGN, ...more } }) });
+const finished = { build: agent("builder") };
+/** Everything is built and the report is in. */
+const review = (more = {}) => quest({ members: finished, planSteps: [{ id: 1, title: "The colours", workers: ["build"] }], ...more, plan: { stage: "keep", ...more.plan },
+  posts: more.posts ?? [{ seq: 1, ts: 1, from: "build", to: ["coordinator"], kind: "done", text: "In." }, { seq: 2, ts: 2, from: "coordinator", to: [], kind: "report", text: "# The report\n\nIt is dark now." }] });
+const lineOf = (tree) => textOf(byId(tree, "wait-line") ?? byId(tree, "plan-approval"));
+const buttonsOf = (tree) => { const out = []; walk({ __node: byId(tree, "wait-line") ?? byId(tree, "plan-approval") ?? { children: [] } }, (n) => { if (n.kind === "button") out.push(n.id); }); return out; };
+const sent = (cmd) => ran.filter((a) => a[0] === cmd || (cmd === "kill" && a[1] === "swarm_kill"));
+const write = (view, text) => view.composerInput.set_value(text);
+
+test("a plan, a design and a report each have their line, and only the tab where they can be read has the button that decides", async () => {
+  for (const [name, snapshot, text, title, look, id, label] of [
+    ["plan", waiting(), "# Plan", "Plan ready for your approval", "Read plan", "approve-run", "Approve and run"],
+    ["design", design(), null, "Design ready for your approval", "Look at design", "approve-design", "Approve design"],
+    ["report", review(), null, "Ready for your review", "Read report", "complete-quest", "Complete quest"],
+  ]) {
+    const view = await open(snapshot, { text, view: "studio" });
+    for (const tab of ["studio", "tabs"]) {
+      view.viewMode = tab;
+      const tree = view.render(cx);
+      assert.match(lineOf(tree), new RegExp(`^${title} .*${look}$`), `${name} on ${tab}`);
+      assert.deepEqual(buttonsOf(tree), ["wait-look"], `${name} on ${tab}`);
+    }
+    await press(view, "wait-look");
+    assert.equal(view.viewMode, "plan", name);
+    const tree = view.render(cx);
+    assert.deepEqual(buttonsOf(tree), [id], name);
+    assert.match(lineOf(tree), new RegExp(`^${title} .*${label}$`), name);
+    assert.deepEqual([sent("approve"), sent("post-person"), sent("kill")], [[], [], []], "looking decides nothing");
+  }
+});
+
+test("another document open on Plan: the line only takes you back to the one that waits", async () => {
+  const view = await open(waiting(), { text: "# Plan" });
+  view.designs = [{ slug: "old", title: "An old design", board: "Old.dc.html", canvas: "/c", approvedAt: "2026-01-01" }];
+  view.designSel = "old";
+  assert.deepEqual(buttonsOf(view.render(cx)), ["wait-look"]);
+  await press(view, "wait-look");
+  assert.deepEqual([buttonsOf(view.render(cx)), view.designSel], [["approve-run"], null]);
+});
+
+test("the Plan tab shows the report, and the design that waits, and the plan is still there to open", async () => {
+  let view = await open(review(), { text: "# Plan" });
+  assert.equal(byId(view.render(cx), "report-md")?.arg, "# The report\n\nIt is dark now.");
+  await press(view, "doc-plan");
+  assert.equal(byId(view.render(cx), "report-md"), null);
+  assert.deepEqual(buttonsOf(view.render(cx)), ["wait-look"], "the plan is open now, not the report");
+  view = await open(design(), { text: null });
+  const pictures = [];
+  walk(view.render(cx), (n) => { if (n.kind === "image") pictures.push(n.arg); });
+  assert.ok(pictures.includes("data/herdr-swarm/q1/asked/7.png"), "the picture they are asked about");
+});
+
+test("Approve design sends the person's own yes to that question, once, after its second", async () => {
+  const view = await open(design());
+  await press(view, "approve-design");
+  assert.deepEqual(sent("post-person"), [], "a press in its first second does nothing");
+  await look(view);
+  await press(view, "approve-design");
+  await press(view, "approve-design");
+  assert.deepEqual(sent("post-person"), [["post-person", "q1", "--to", "coordinator", "#7 yes"]]);
+  assert.match(lineOf(view.render(cx)), /^You approved the design/, "it says so until the team has it");
+  assert.deepEqual(buttonsOf(view.render(cx)), []);
+  await poll(view, design({ title: "The other page", question: 9 }));
+  await press(view, "approve-design");
+  assert.equal(sent("post-person").length, 1, "another design rests again");
+  assert.match(lineOf(view.render(cx)), /^Design ready/);
+});
+
+test("a design that is not approved says why, and can be pressed again", async () => {
+  const view = await open(design());
+  await look(view);
+  reply = (a) => (a[0] === "post-person" ? { code: 1, stdout: JSON.stringify({ ok: false, error: "The board changed\nmore" }), stderr: "" } : null);
+  await press(view, "approve-design");
+  assert.match(lineOf(view.render(cx)), /^The design was not approved The board changed Approve design$/);
+});
+
+test("Complete quest closes the quest, says what it does meanwhile, and says why when it is refused", async () => {
+  const view = await open(review());
+  await press(view, "complete-quest");
+  assert.deepEqual(sent("kill"), []);
+  await look(view);
+  let answer;
+  reply = (a) => (a[1] === "swarm_kill" ? new Promise((r) => { answer = r; }) : null);
+  await press(view, "complete-quest");
+  assert.match(lineOf(view.render(cx)), /^Completing the quest Saving the plan and the report in your notes\./);
+  answer({ code: 1, stdout: JSON.stringify({ ok: false, error: "Changes that nobody has saved are left in a worktree." }), stderr: "" });
+  await rest();
+  const tree = view.render(cx);
+  assert.match(lineOf(tree), /^The quest was not completed Changes that nobody has saved are left in a worktree\. Complete quest$/);
+  assert.equal(byId(tree, "not-closed"), null, "said once, not twice");
+  assert.deepEqual(sent("kill").map((a) => JSON.parse(a[2])), [{ swarm_id: "q1", name: "all" }]);
+});
+
+test("a report about a quest that didn't go well says so, and nobody completes it over an agent at work", async () => {
+  const stopped = [{ seq: 1, ts: 1, from: "build", to: ["coordinator"], kind: "done", text: "In." }, { seq: 2, ts: 2, from: "coordinator", to: [], kind: "decision", text: "Stopped", decision: { kind: "stopped", step: 2, why: "too slow" } }];
+  const steps = ["The colours", "The switch", "The choice"].map((title, i) => ({ id: i + 1, title, workers: i ? [`w${i}`] : ["build"] }));
+  const view = await open(review({ planSteps: steps, posts: stopped, members: { ...finished, w1: agent("builder"), w2: agent("builder") } }));
+  assert.match(lineOf(view.render(cx)), /1 of 3 steps stopped\. The report says why\./);
+  await poll(view, review({ members: { build: works("builder") } }));
+  assert.match(lineOf(view.render(cx)), /still at work/);
+  await look(view);
+  await press(view, "complete-quest");
+  assert.deepEqual(sent("kill"), []);
+});
+
+test("words that are not sent yet: nothing starts until the person chooses", async () => {
+  for (const [snapshot, text, id, without, about, cmd] of [
+    [waiting(), "# Plan", "approve-run", "Approve without it", "or the plan is built without it", "approve"],
+    [design(), null, "approve-design", "Approve without it", "or the design is approved without it", "post-person"],
+    [review(), null, "complete-quest", "Complete without it", "or the quest ends without it", "kill"],
+  ]) {
+    const view = await open(snapshot, { text });
+    await look(view);
+    write(view, "Make it blue");
+    await press(view, id);
+    assert.deepEqual(sent(cmd), [], id);
+    let tree = view.render(cx);
+    assert.match(lineOf(tree), new RegExp(`^Your message is not sent yet Send it first, ${about}\\. ${without} Send it$`));
+    await press(view, "wait-anyway");
+    assert.deepEqual(sent(cmd), [], "these buttons came under the finger: they rest too");
+    await look(view);
+    await press(view, "wait-anyway");
+    assert.equal(sent(cmd).length, 1, `${id}, without the words`);
+    assert.equal(view.composerInput.value(), "Make it blue", "the words stay in the box");
+  }
+});
+
+test("Send it sends the words and decides nothing, and they are never lost", async () => {
+  const view = await open(waiting({ planNow: version(2) }), { text: "# Plan" });
+  await look(view);
+  write(view, "Make it blue");
+  await press(view, "approve-run");
+  await look(view);
+  reply = (a) => (a[0] === "post-person" ? { code: 1, stdout: JSON.stringify({ ok: false, error: "No" }), stderr: "" } : null);
+  await press(view, "wait-send");
+  assert.equal(view.composerInput.value(), "Make it blue", "it could not be sent: the words are back in the box");
+  reply = null;
+  view.busyAction = "Pause";
+  view.sendBoardPost(cx);
+  assert.equal(view.composerInput.value(), "Make it blue", "something else is running: they wait in the box");
+  view.busyAction = null;
+  await look(view);
+  await press(view, "wait-send");
+  assert.deepEqual([view.composerInput.value(), sent("approve"), sent("post-person").at(-1)], ["", [], ["post-person", "q1", "@all Make it blue"]]);
+  await poll(view, waiting({ planNow: version(2), posts: [{ seq: 5, ts: 5, from: "user", as_person: true, to: ["coordinator"], kind: "message", text: "Make it blue" }] }));
+  const tree = view.render(cx);
+  assert.match(lineOf(tree), /^You wrote about the plan If it changes, version 3 comes here\. Until then you can still approve this one\. Approve version 2$/);
+  await look(view);
+  await press(view, "approve-run");
+  assert.equal(sent("approve").length, 1);
+});
+
+test("a yes to a question is no word about the plan", async () => {
+  const view = await open(waiting({ planNow: version(2), posts: [{ seq: 5, ts: 5, from: "user", as_person: true, to: ["coordinator"], kind: "message", text: "#3 yes" }] }), { text: "# Plan" });
+  assert.match(lineOf(view.render(cx)), /^Plan ready/);
+});
+
+test("a new version says its number while the button rests", async () => {
+  const view = await open(waiting({ planNow: version(2) }), { text: "# Plan" });
+  await look(view);
+  await poll(view, waiting({ planNow: version(3) }), "# Plan, better");
+  const tree = view.render(cx);
+  assert.match(lineOf(tree), /^Version 3 is here The plan changed while you were reading it\. Approve and run$/);
+  await press(view, "approve-run");
+  assert.deepEqual(sent("approve"), []);
+});

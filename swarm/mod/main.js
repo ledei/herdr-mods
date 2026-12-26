@@ -12,7 +12,7 @@ import {
   notify, openOverlay, readTextFile, run, setShared, settings, shared, spaces, terminals, theme, watchFolder, window, writeTextFile,
 } from "herdr";
 import {
-  STAGE_W, STAGE_H, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, gateOf, nextQuestMap, providerMeta, questSummary, REST_MS, restOn, rests, stepOwners, stepTitles, wrapUpHidden, wrapUpLines, wrapUpSeen,
+  STAGE_W, STAGE_H, assignBays, planBriefMarkdown, planFileOf, buildStudioViewState, gateOf, nextQuestMap, providerMeta, questSummary, REST_MS, restOn, rests, stepOwners, stepTitles, waitWords, wrapUpHidden, wrapUpLines, wrapUpSeen,
 } from "./view-state.js";
 import { drawSteps, quietButton } from "./step-list.js";
 import { newHallMemo, memoToJson, mergeMemo, assignRooms, fitStage, roomData, ownerOf, kindOf, slotOf, tileXY, summonAt, wakesAt, SUMMON_SEC, TILE, BAR_PT } from "./hall.js";
@@ -140,8 +140,11 @@ export default class SwarmStudio extends View {
     this.busyAction = null;
     this.approveError = null;
     this.planNote = false; // "The plan was updated" shows by the Approve button
-    this.onScreen = null; // what the button that approves says on the screen, and since when (restOn)
-    this.restDrawn = false; // it was drawn resting: draw it again when the second is over
+    this.onScreen = {}; // per place ("wait"): what its buttons mean on the screen, and since when (restOn)
+    this.restDrawn = 0; // when a button that was drawn resting has rested: draw it again then
+    this.unsent = null; // "<quest>|<kind>": they pressed Approve or Complete over words that are not sent
+    this.designSent = null; // "<quest>|<question>": the yes to this design is on its way
+    this.designError = null;
     this.planFor = this.planSeen = null; // the quest and the plan last shown
     this.planWait = null; // the plan file that is loading: { id, path }
     this.lastError = null;
@@ -548,7 +551,7 @@ export default class SwarmStudio extends View {
     this.lastWalk = now;
     this.hallClock += dt;
     if (this.dirty) this.kick(cx);
-    if (this.restDrawn && this.onScreen && now - this.onScreen.at >= REST_MS) { this.restDrawn = false; this.paint(cx); }
+    if (this.restDrawn && now >= this.restDrawn) { this.restDrawn = 0; this.paint(cx); }
     if (this.viewMode !== "studio" || !this.snapshot || checking()) return WALK_IDLE_MS;
     const st = this.viewState();
     if (st.empty) return WALK_IDLE_MS;
@@ -1122,11 +1125,12 @@ export default class SwarmStudio extends View {
   sendBoardPost(cx) {
     const raw = this.composerInput.value().trim();
     const st = this.viewState();
-    if (!raw || st.empty || !st.canPost) return;
+    if (!raw || st.empty || !st.canPost || this.busyAction) return; // something else runs: the words wait in the box
     const text = postText(raw, this.liveChip(st), st.allNodes.map((n) => n.name));
     this.composerInput.set_value("");
-    if (st.readOnly) this.runSwarmArgs(["post-native", st.swarmId, text], "Post", cx);
-    else this.runSwarmArgs(["post-person", st.swarmId, text], "Post", cx); // as the person: wakes the coordinator too
+    const back = () => { if (!this.composerInput.value().trim()) this.composerInput.set_value(raw); }; // not sent: back in the box, unless they wrote on
+    if (st.readOnly) this.runSwarmArgs(["post-native", st.swarmId, text], "Post", cx, null, back);
+    else this.runSwarmArgs(["post-person", st.swarmId, text], "Post", cx, null, back); // as the person: wakes the coordinator too
   }
 
   submitSpawn(cx) {
@@ -1259,7 +1263,7 @@ export default class SwarmStudio extends View {
     const card = t.surface ?? bg;
     const solid = t.solid ?? fg;
     const solidFg = t.solid_foreground ?? bg;
-    return { bg, surface, raised, border, fg, muted, dim, accent, card, solid, solidFg, edge: t.input ?? border, blocked: t.blocked ?? "#f0705f" };
+    return { bg, surface, raised, border, fg, muted, dim, accent, card, solid, solidFg, edge: t.input ?? border, blocked: t.blocked ?? "#f0705f", soft: hexAlpha(fg, 0.72), bad: t.ansi9 ?? "#ff9b8e" };
   }
 
   pill(id, label, active, p, onClick, { color = null, small = false } = {}) {
@@ -1368,20 +1372,57 @@ export default class SwarmStudio extends View {
         .trigger(label).content(menu));
   }
 
-  /** What a press on Approve would do now: the quest, its plan and what the last try said. Null while there is no such button. */
-  approveFace(st) {
-    if (!st.awaitingApproval || this.busyAction || this.planLoading() || this.planUnread()) return null;
-    return `approve|${st.swarmId}|${this.approveError ?? ""}|${this.planSeen}`;
+  /** Which document is open on the Plan tab: "plan", "design" or "report" for the one that waits, or an approved design's slug. The one that waits is first. */
+  openDoc(st) {
+    if (this.designSel === "#plan") return "plan";
+    return this.designSel && this.designs.some((d) => d.slug === this.designSel) ? this.designSel : st.waits?.kind ?? "plan";
+  }
+
+  /** The line about what waits for the person, and `face`: what a press on its buttons would do now, as text. Null when nothing waits. */
+  waitNow(st) {
+    const w = st.waits, id = st.swarmId;
+    if (!w) return null;
+    const failed = w.kind === "report" ? this.closeFailed(id) : null;
+    const said = failed?.text ?? { plan: this.approveError, design: this.designError?.of === `${id}|${w.design?.question}` ? this.designError.text : null }[w.kind];
+    const words = waitWords(w, {
+      open: this.viewMode === "plan" && this.openDoc(st) === w.kind, team: st.smallJob ? "coordinator" : "Council",
+      busy: this.busyAction === { plan: "Approve plan", design: "Approve design", report: "Wrap up" }[w.kind], error: said, unsaved: Boolean(failed) && failed.noRecord !== false,
+      loading: this.planLoading(), unread: this.planUnread(), changed: this.planNote, sent: w.kind === "design" && this.designSent === `${id}|${w.design.question}`,
+      unsent: this.unsent === `${id}|${w.kind}` && this.composerInput.value().trim().length > 0,
+    });
+    return { ...words, kind: w.kind, face: words.buttons.length ? [w.kind, id, words.state, said ?? "", w.kind === "plan" ? this.planSeen : w.design?.question ?? ""].join("|") : null };
+  }
+
+  /**
+   * A press on the line's button that decides. Nothing while it rests or means something else than what was drawn, and not
+   * over words in the message box that are not sent (`anyway`: they chose that). One press at a time (busyAction).
+   */
+  decide(st, cx, anyway = false) {
+    const line = this.mayDecide(st);
+    if (!line) return;
+    if (!anyway && this.composerInput.value().trim()) {
+      this.unsent = `${st.swarmId}|${line.kind}`;
+      cx.notify();
+      return;
+    }
+    if (line.kind === "plan") this.approvePlan(st, cx);
+    else if (line.kind === "design") this.approveDesign(st, cx);
+    else this.closeQuest(st.swarmId, {}, cx);
+    this.unsent = null;
+  }
+
+  /** The line as it is now, when a press on its buttons counts: it has rested, and it means what was drawn. */
+  mayDecide(st) {
+    const line = this.waitNow(st);
+    return !this.busyAction && line?.buttons.some((b) => b.go && !b.off) && !rests(this.onScreen.wait, line.face, Date.now()) ? line : null;
   }
 
   /**
    * Approval is CLI only: `herdr-swarm approve <id> --sha <sha256 of the plan text on screen>` (not `call`); the engine
-   * refuses when another plan was proposed since. Only what the person could read is approved: not while the plan is
-   * loading, not when it can't be read, and not in the button's first second (rests). One press at a time (busyAction), the
-   * error stays in the banner.
+   * refuses when another plan was proposed since. Only what the person could read is approved, after its second (mayDecide).
    */
   approvePlan(st, cx) {
-    if (rests(this.onScreen, this.approveFace(st), Date.now())) return;
+    if (!this.mayDecide(st)) return;
     // No text here: a quest without a plan file, which the engine lets no plan wait for approval from (swarm_propose).
     const sha = this.planText != null ? createHash("sha256").update(this.planText).digest("hex") : this.snapshot?.selected?.plan?.council?.planSha;
     this.approveError = null;
@@ -1390,29 +1431,56 @@ export default class SwarmStudio extends View {
       (msg) => { this.approveError = String(msg).split("\n")[0]; });
   }
 
-  /** The plan waits at the Council: approve here, ask for changes in the message box. Shown in the Studio and the Plan tab. */
-  renderApprovalBanner(st, p) {
-    if (!st.awaitingApproval) { this.approveError = null; this.planNote = false; return null; }
-    const busy = this.busyAction === "Approve plan", loading = !busy && this.planLoading(), unread = !busy && this.planUnread();
-    const words = busy ? ["Approving…", "Approving"] : loading ? ["Loading the plan…", "Loading the plan"] : ["Approve and run", "Approve and run"];
-    this.nextFace = this.approveFace(st);
-    const resting = rests(this.onScreen, this.nextFace, Date.now());
-    const c = unread ? "#f87171" : "#f5b86a";
-    const [title, sub] = unread ? ["The plan can't be opened", "You can approve it when it shows here."]
-      : ["Plan ready for your approval", `Want something changed? Write it in the message box below and the ${st.smallJob ? "coordinator" : "Council"} will revise the plan.`];
-    return v_flex().id("plan-approval").w_full().flex_none().px(10).py(7).gap(4)
-      .bg(hexAlpha(c, 0.1)).border_b(1).border_color(hexAlpha(c, 0.4))
-      .child(h_flex().w_full().gap(8).items_center()
-        .child(div().w(6).h(6).rounded_full().flex_none().bg(c))
-        .child(v_flex().flex_1().min_w(0).gap(1)
-          .child(div().text_size(12).font_semibold().text_color(p.fg).child(title))
-          .child(div().text_size(11).text_color(p.muted).child(sub)))
-        .when(this.planNote, (el) => el.child(div().id("plan-updated").flex_none().role("status").accessibility_label("The plan was updated")
-          .text_size(11).font_semibold().text_color(p.fg).child("The plan was updated")))
-        .child(unread ? this.pill("plan-again", "Try again", true, p, (cx) => this.retryPlan(cx)).role("button").accessibility_label("Try again to open the plan")
-          : this.pill("approve-run", words[0], !resting, p, (cx) => this.approvePlan(st, cx), { color: "#34d399" })
-          .role("button").accessibility_label(words[1])))
-      .when(Boolean(this.approveError), (el) => el.child(div().id("approve-error").role("alert").accessibility_label(this.approveError || "").text_size(11).text_color("#f87171").child(this.approveError)));
+  /** The person's own yes to the question about this design: the coordinator then saves exactly what they were shown. */
+  approveDesign(st, cx) {
+    const { question } = st.waits.design, of = `${st.swarmId}|${question}`;
+    this.designError = null;
+    this.runSwarmArgs(["post-person", st.swarmId, "--to", "coordinator", `#${question} yes`], "Approve design", cx, () => { this.designSent = of; },
+      (msg) => { this.designError = { of, text: String(msg).split("\n")[0] }; });
+  }
+
+  /** Opens what waits on the Plan tab. */
+  openWaiting(cx) {
+    this.viewMode = "plan";
+    this.designSel = null;
+    this.planNote = false;
+    cx.notify();
+  }
+
+  /** A pill-shaped button that Tab reaches. `rests`: it is there, and a press does nothing yet. */
+  goPill(p, { id, label, plain = false, off = false }, rests, press) {
+    const button = base.Button.new(id).tab_index(0).accessibility_label(label.replace("…", "")).flex().h(28).px(plain ? 13 : 14).items_center().justify_center().rounded(99)
+      .border_1().border_color(plain ? p.edge : NONE).focus((s) => s.border_color(p.accent)).text_size(12).bg(plain ? NONE : p.solid).text_color(plain ? p.fg : p.solidFg);
+    const dim = off || rests;
+    return quietButton({ div }, id, (plain ? button.font_medium() : button.font_semibold()).opacity(dim ? 0.45 : 1).when(!dim, (b) => b.hover((s) => (plain ? s.bg(p.raised) : s.opacity(0.9)))).child(label), press).flex_none();
+  }
+
+  /** What waits for the person: a plan, a design or the report, on every tab. Only where it can be read is there a button that decides. */
+  renderWaiting(st, p) {
+    if (!st.awaitingApproval) { this.approveError = null; this.planNote = false; }
+    if (this.unsent && !this.composerInput.value().trim()) this.unsent = null;
+    const line = this.waitNow(st);
+    if (!line) return null;
+    const look = line.state === "look";
+    if (!look) this.nextFaces.wait = line.face;
+    const resting = !look && rests(this.onScreen.wait, line.face, Date.now());
+    const press = { "wait-look": (cx) => this.openWaiting(cx), "plan-again": (cx) => this.retryPlan(cx), "wait-anyway": (cx) => this.decide(st, cx, true),
+      "wait-send": (cx) => { if (this.mayDecide(st)) this.sendBoardPost(cx); },
+      "close-without-saving": (cx) => { if (this.mayDecide(st)) this.closeQuest(st.swarmId, { withoutRecord: true }, cx); } };
+    // A new plan says so in every state: as the title, or under it.
+    const news = (el, words) => el.id("plan-updated").role("status").accessibility_label(words), inTitle = line.state === "changed", below = this.planNote && !inTitle;
+    const newest = st.waits.version ? `Version ${st.waits.version} is here` : "The plan was updated";
+    const title = div().text_size(12).font_semibold().text_color(line.bad ? p.bad : p.fg).child(line.title), sub = div().text_size(11.5).text_color(p.soft).child(line.sub);
+    return h_flex().id(line.kind === "plan" ? "plan-approval" : "wait-line").w_full().flex_none().flex_wrap().items_center().px(10).py(8).gap_x(10).gap_y(8)
+      .bg(p.surface).border_b(1).border_color(p.edge)
+      .child(h_flex().flex_1().flex_basis(190).min_w(0).gap(10).items_start()
+        .child(div().w(7).h(7).mt(6).rounded_full().flex_none().bg(p.blocked))
+        .child(v_flex().flex_1().min_w(0)
+          .child(inTitle ? news(title, line.title) : title)
+          .children(below ? [news(div().text_size(11.5).font_semibold().text_color(p.fg), newest).child(newest)] : [])
+          .child(line.state === "error" ? sub.id("approve-error").role("alert").accessibility_label(line.sub) : sub)))
+      .when(line.buttons.length > 0, (el) => el.child(h_flex().flex_none().flex_wrap().gap(6)
+        .children(line.buttons.map((b) => this.goPill(p, b, resting && b.id !== "plan-again", press[b.id] ?? ((cx) => this.decide(st, cx)))))));
   }
 
   renderAlert(st, p) {
@@ -1625,8 +1693,13 @@ export default class SwarmStudio extends View {
       // A card that is up stays, with the newest reason; Close without saving only while the copy is what failed.
       const up = this.notClosed?.swarmId === swarmId || shared(NOT_CLOSED)?.swarmId === swarmId, noRecord = parsed?.noRecord === true;
       this.forgetNotClosed(swarmId);
-      if (noRecord || up) this.notClosed = { swarmId, text: String(msg), noRecord };
+      if (noRecord || up || this.viewState().waits?.kind === "report") this.notClosed = { swarmId, text: String(msg), noRecord };
     });
+  }
+
+  /** A close of this quest that was refused, from this panel or the pill: { text, noRecord }, or undefined. */
+  closeFailed(swarmId) {
+    return [this.notClosed, shared(NOT_CLOSED)].find((x) => x?.swarmId === swarmId && typeof x.text === "string");
   }
 
   forgetNotClosed(swarmId) {
@@ -1651,14 +1724,14 @@ export default class SwarmStudio extends View {
   }
 
   /** The Plan tab's document picker (design: QuestPlanDocs.dc.html): file icon, open doc, chevron, and "plan.md · N designs approved". */
-  renderDocPicker(st, p, model) {
+  renderDocPicker(st, p, model, waits) {
     const cur = model.current;
     const bar = (ch) => div().text_size(11.5).text_color(p.muted).child(ch);
     const file = (c) => div().flex_none().text_size(12).text_color(c).child("\u25a4");
     const trigger = h_flex().id("doc-picker").h(28).pl(9).pr(10).gap(7).items_center().rounded(9).cursor_pointer()
       .bg(this.docMenuOpen ? hexAlpha(p.accent, 0.1) : p.surface).border_1().border_color(this.docMenuOpen ? hexAlpha(p.accent, 0.55) : p.border)
       .text_size(12.5).font_medium().text_color(p.fg).hover((h) => h.bg(p.raised))
-      .child(file(p.muted)).child(div().max_w(180).truncate().child(cur.kind === "plan" ? "Plan" : cur.name))
+      .child(file(p.muted)).child(div().max_w(180).truncate().child(cur.kind === "plan" ? "Plan" : cur.kind === "report" ? "Report" : cur.name))
       .child(div().text_size(10).text_color(p.dim).child(this.docMenuOpen ? "\u25b4" : "\u25be"));
     const pickDoc = (slug) => (cx) => { this.designSel = slug; this.docMenuOpen = false; cx.notify(); };
     const item = (id, active, icon, title, sub, right, onClick) =>
@@ -1674,9 +1747,13 @@ export default class SwarmStudio extends View {
       .bg(p.bg).border_1().border_color(p.border).child(child);
     const sec = (text) => div().px(8).pt(8).pb(4).text_size(10.5).font_semibold().text_color(p.dim).child(text);
     const menu = v_flex().id("doc-menu").w(330).p(6).gap(1).rounded(12).bg(p.surface).border_1().border_color(p.border).shadow_lg()
+      .when(waits !== null, (el) => el.child(sec("Waits for you"))
+        .child(item("doc-waits", cur.waits === true, box(file(p.muted)), waits.kind === "report" ? "Report" : waits.design.title, waits.kind === "report" ? "What was built and checked" : "A design to approve",
+          div().text_size(12).text_color(p.accent).child(cur.waits ? "\u2713" : ""), pickDoc(null)))
+        .child(div().h(1).mx(4).my(4).bg(p.border)))
       .child(sec("Plan"))
       .child(item("doc-plan", cur.kind === "plan", box(file(p.muted)), "Plan", `${model.planName}${model.planUpdated ? ` \u00b7 updated ${model.planUpdated}` : ""}`,
-        div().text_size(12).text_color(p.accent).child(cur.kind === "plan" ? "\u2713" : ""), pickDoc(null)))
+        div().text_size(12).text_color(p.accent).child(cur.kind === "plan" ? "\u2713" : ""), pickDoc(waits ? "#plan" : null)))
       .when(model.designs.length > 0, (el) => el
         .child(div().h(1).mx(4).my(4).bg(p.border))
         .child(sec(model.designs.some((d) => d.late) ? "Designs" : "Approved designs"))
@@ -1693,17 +1770,17 @@ export default class SwarmStudio extends View {
       .child(bar(model.summary));
   }
 
-  /** An approved design in the stage: its frozen snapshot (or a plain placeholder), the day, board and version, Open in Atelier. */
+  /** A design in the stage, approved or asked about: its frozen snapshot (or a plain placeholder), the day, board and version, Open in Atelier. */
   renderDesignDoc(st, p, cur) {
-    const d = cur.design;
+    const d = cur.design, sign = cur.waits ? p.blocked : d.late ? p.muted : "#34d399";
     const preview = cur.preview
       ? image(cur.preview).w_full()
       : div().id("design-placeholder").w_full().h(160).flex().items_center().justify_center().text_size(12).text_color(p.muted).child("No snapshot saved for this design");
     return v_flex().id("design-doc").w_full().gap(10)
       .child(div().mx(14).rounded(10).overflow_hidden().bg(p.bg).border_1().border_color(p.border).child(preview))
       .child(h_flex().px(14).gap(8).items_center()
-        .child(div().h(20).px(7).flex().items_center().rounded_full().bg(hexAlpha(d.late ? p.muted : "#34d399", 0.12)).text_size(10.5).font_semibold().text_color(d.late ? p.muted : "#34d399").child(cur.badge))
-        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(p.muted).child(`${d.board.replace(/\.dc\.html$/, "")} \u00b7 version ${String(d.sha ?? "").slice(0, 7) || "unknown"}`))
+        .child(div().h(20).px(7).flex().items_center().rounded_full().bg(hexAlpha(sign, 0.12)).text_size(10.5).font_semibold().text_color(sign).child(cur.badge))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(p.muted).child(cur.waits ? d.board.replace(/\.dc\.html$/, "") : `${d.board.replace(/\.dc\.html$/, "")} \u00b7 version ${String(d.sha ?? "").slice(0, 7) || "unknown"}`))
         .child(this.pill("open-atelier", "Open in Atelier", false, p, () => this.openInAtelier(d), { small: true })));
   }
 
@@ -1717,9 +1794,15 @@ export default class SwarmStudio extends View {
       : div().id("plan-empty").text_size(12).text_color(p.muted).child("No plan yet.");
     const planName = this.planPath ? this.planPath.split("/").pop() : "plan.md";
     const model = pickerModel({ planName, designs: this.designs, dir: `data/herdr-swarm/${st.swarmId}`, selected: this.designSel });
-    const content = model.current.kind === "design" ? this.renderDesignDoc(st, p, model.current) : div().px(16).child(body);
+    const open = this.openDoc(st), waits = st.waits && st.waits.kind !== "plan" ? st.waits : null;
+    if (waits && open === waits.kind) {
+      const d = waits.design, home = `${appHome()}/`; // a picture is found from the app's folder
+      model.current = d ? { kind: "design", waits: true, name: d.title, design: d, preview: d.picture ? (d.picture.startsWith(home) ? d.picture.slice(home.length) : d.picture) : null, badge: "Waits for you" } : { kind: "report", waits: true };
+    }
+    const content = model.current.kind === "design" ? this.renderDesignDoc(st, p, model.current) : div().px(16)
+      .child(model.current.kind !== "report" ? body : waits.report != null ? TextView.markdown("report-md", waits.report).selectable() : div().id("report-far").text_size(12).text_color(p.muted).child("The report is further up in the chat."));
     return v_flex().id("plan-stage-wrap").w_full().h(stageH).bg("#0c0e14").border_b(1).border_color(p.border)
-      .child(this.renderDocPicker(st, p, model))
+      .child(this.renderDocPicker(st, p, model, waits))
       .child(div().id("plan-scroll").w_full().flex_1().min_h(0).overflow_y_scroll().py(4)
         .on_scroll_wheel((_e, cx) => { if (this.planNote) { this.planNote = false; cx.notify(); } }).child(content));
   }
@@ -2000,7 +2083,8 @@ export default class SwarmStudio extends View {
     // The person can hide it for this quest (shared state, so a reload keeps it) until a member joins or work turns unmerged.
     const lines = wrapUpLines(this.snapshot?.selected, st.workers);
     const hidden = shared(WRAP_HIDDEN) ?? {};
-    const failed = [this.notClosed, shared(NOT_CLOSED)].find((x) => x?.swarmId === st.swarmId && typeof x.text === "string");
+    const failed = this.closeFailed(st.swarmId);
+    if (st.waits?.kind === "report") return cards; // the line at the top says it, and has the button
     if (failed) cards.push(this.renderNotClosed(st, p, failed));
     else if (lines && !wrapUpHidden(hidden[st.swarmId], lines)) {
       const clean = lines.every((x) => x.ok);
@@ -2219,13 +2303,13 @@ export default class SwarmStudio extends View {
     this.drawWait = waitAfter(this.stillKey === null, this.drawWait);
     this.stillKey = null;
     this.nextKey = "";
-    this.nextFace = null;
+    this.nextFaces = {};
     this.drawAt = Date.now();
     const t = theme();
     const p = this.palette(t);
     const st = this.viewState();
     const alert = this.renderAlert(st, p);
-    const approval = !st.empty ? this.renderApprovalBanner(st, p) : null;
+    const waiting = !st.empty ? this.renderWaiting(st, p) : null;
     const spawnDrawer = !st.empty ? this.renderSpawnDrawer(st, p) : null;
     const composer = !st.empty ? this.renderComposer(st, p) : null;
 
@@ -2242,7 +2326,7 @@ export default class SwarmStudio extends View {
       })
       .child(this.renderHeader(st, p))
       .children(alert ? [alert] : [])
-      .children(approval ? [approval] : [])
+      .children(waiting ? [waiting] : [])
       .when(!st.empty && Boolean(putBack), (el) => el.child(div().id("plan-put-back").w_full().flex_none().px(10).py(4).role("status").accessibility_label(putBack || "")
         .text_size(11).font_semibold().text_color(p.fg).child(putBack)))
       .when(st.empty, (el) => el.child(this.renderEmpty(st, p)))
@@ -2255,8 +2339,8 @@ export default class SwarmStudio extends View {
         .children(composer ? [composer] : []));
     this.stillKey = this.nextKey; // only now is it on screen
     const shownAt = Date.now();
-    this.onScreen = restOn(this.onScreen, this.nextFace, shownAt);
-    this.restDrawn = this.nextFace !== null && rests(this.onScreen, this.nextFace, shownAt);
+    this.onScreen = Object.fromEntries(Object.entries(this.nextFaces).map(([place, face]) => [place, restOn(this.onScreen[place], face, shownAt)]));
+    this.restDrawn = Math.max(0, ...Object.values(this.onScreen).map((x) => (x && shownAt - x.at < REST_MS ? x.at + REST_MS : 0)));
     return panel;
   }
 }

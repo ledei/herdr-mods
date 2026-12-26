@@ -938,6 +938,50 @@ export function waitsFor(selected) {
   return awaiting ? "plan" : selected.planNow?.designReady ? "design" : stage === "keep" ? "report" : null;
 }
 
+/** What the person wrote about the plan that waits. A yes to a question ("#3 yes") is no word about it. */
+const aboutPlan = (p, since) => (p.as_person || p.from === "user") && p.ts > since && !/^(?:@\S+\s+)*#\d+\s+(?:yes|no)\b/i.test(String(p.text ?? "").trim());
+
+/** What the line about it needs: { kind, version, wrote, design, report, clean (what is left to merge: null while it can't be completed), ended (how the steps ended) }, or null. */
+function waitOf(selected, workers, progress, list) {
+  const kind = waitsFor(selected), posts = Array.isArray(selected.posts) ? selected.posts : [];
+  if (!kind) return null;
+  const n = selected.planNow?.version?.n ?? null;
+  if (kind === "plan") return { kind, version: n, wrote: posts.some((p) => p && aboutPlan(p, selected.plan.council?.proposedAt ?? Infinity)) };
+  if (kind === "design") return { kind, design: selected.planNow.designReady };
+  const rows = list.groups.flatMap((g) => g.rows), stopped = rows.filter((r) => r.mark === "stop").length, failed = progress.steps.filter((s) => s.failed && s.status !== "stopped").length;
+  const ended = [stopped && `${stopped} of ${rows.length} steps stopped`, failed && `${failed} check${failed === 1 ? "" : "s"} failed`].filter(Boolean).join(", and ");
+  return { kind, report: posts.findLast((p) => p?.kind === "report")?.text ?? null, clean: wrapUpLines(selected, workers)?.every((l) => l.ok) ?? null, ended };
+}
+
+/**
+ * The line about what waits for the person: { state, title, sub, bad, buttons }, the last button the one it is about. The
+ * draw and the press both ask it, so a press means what was on the screen. `at`: is its document `open` on the Plan tab, is
+ * that part `hidden`, words in the message box when they pressed (`unsent`), `busy`, `error` (what the last try said), and for a plan whether it is
+ * `loading`, `unread` or `changed`; `sent`: the yes to this design is on its way; `team`: who revises the plan.
+ */
+export function waitWords(w, at) {
+  const { kind } = w, line = (state, title, sub, ...buttons) => ({ state, title, sub, bad: false, buttons: buttons.filter(Boolean) }), bad = (...a) => ({ ...line(...a), bad: true });
+  const ready = { plan: "Plan ready for your approval", design: "Design ready for your approval", report: "Ready for your review" }[kind];
+  const how = kind === "plan" ? `Write below to change something, and the ${at.team} will revise the plan.` : w.ended ? `${w.ended}. The report says why.`
+    : w.clean === false ? "Some work is not merged yet." : "To change something, write below.";
+  if (!at.open) return line("look", ready, how, { id: "wait-look", label: at.hidden ? `Show ${kind}` : { plan: "Read plan", design: "Look at design", report: "Read report" }[kind] });
+  const [id, label, doing] = { plan: ["approve-run", "Approve and run", "Approving…"], design: ["approve-design", "Approve design", "Approving…"], report: ["complete-quest", "Complete quest", "Completing…"] }[kind];
+  const go = (more = {}) => ({ id, label, go: true, ...more });
+  if (at.busy) return kind === "report" ? line("busy", "Completing the quest", "Saving the plan and the report in your notes.", go({ off: true })) : line("busy", ready, how, go({ label: doing, off: true }));
+  if (kind === "plan" && at.loading) return line("loading", ready, how, go({ label: "Loading the plan…", off: true }));
+  if (kind === "plan" && at.unread) return bad("unread", "The plan can't be opened", "You can approve it when it shows here.", { id: "plan-again", label: "Try again", plain: true });
+  if (kind === "design" && at.sent) return line("sent", "You approved the design", "The coordinator has your yes.");
+  if (kind === "report" && w.clean === null) return line("working", ready, "An agent is still at work. You can complete the quest when it is done.", go({ off: true }));
+  if (at.unsent) {
+    const [verb, end] = { plan: ["Approve", "the plan is built"], design: ["Approve", "the design is approved"], report: ["Complete", "the quest ends"] }[kind];
+    return line("unsent", "Your message is not sent yet", `Send it first, or ${end} without it.`, { id: "wait-anyway", label: `${verb} without it`, plain: true, go: true }, { id: "wait-send", label: "Send it" });
+  }
+  if (at.error) return bad("error", { plan: "The plan was not approved", design: "The design was not approved", report: "The quest was not completed" }[kind], at.error, at.unsaved && { id: "close-without-saving", label: "Complete without saving", plain: true }, go());
+  if (kind === "plan" && at.changed) return line("changed", w.version ? `Version ${w.version} is here` : "The plan was updated", "The plan changed while you were reading it.", go());
+  if (kind === "plan" && w.wrote) return line("wrote", "You wrote about the plan", `If it changes, ${w.version ? `version ${w.version + 1}` : "the new one"} comes here. Until then you can still approve this one.`, go({ plain: true, label: w.version ? `Approve version ${w.version}` : "Approve this one" }));
+  return line("ready", ready, how, go());
+}
+
 /**
  * What the quest pill needs for one chat: null when this chat has no (writable) quest or no plan steps.
  * `planDone`: every step finished by a done post, VERIFIED, a merged proof or an explicit status (no via:"review").
@@ -1211,7 +1255,7 @@ export function buildStudioViewState(snapshot, ui = {}, now = Date.now()) {
     ended: questEnded(selected.members),
     stage: gateOf(selected.plan).stage,
     awaitingApproval: !selected.readOnly && gateOf(selected.plan).awaiting,
-    waits: waitsFor(selected),
+    waits: waitOf(selected, bays.workers, progress, list),
     readOnly: Boolean(selected.readOnly),
     canPost: !selected.readOnly || Boolean(selected.canPost),
     source: selected.source || "herdr-swarm",
