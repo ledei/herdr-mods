@@ -446,7 +446,7 @@ test("table: who does what beside the plan, with the makers' signs and the words
   const view = await open(quest({ whoDoesWhat: ROWS }));
   await press(view, "doc-who");
   const t = byId(tree(view), "who-table");
-  assert.equal(textOf(t), "Which agent does each step, its model, and how hard it thinks. Step Builds it Checks it First, at the same time 1 Colours Sonnet medium Waits to switch to Opus · high when its turn ends. Default model Last Everything together – Gemini 4 Neon high");
+  assert.equal(textOf(t), "Which agent does each step, its model, and how hard it thinks. Step Builds it Checks it First, at the same time 1 Colours Sonnet medium Default model Builds it Waits to switch to Opus · high when its turn ends. Last Everything together – Gemini 4 Neon high");
   assert.deepEqual(all(t, (n) => n.kind === "image").map((n) => path.basename(n.arg)), ["claude.svg", "codex.svg", "agy.svg"]);
   assert.deepEqual([byId(tree(view), "approve-run"), byId(tree(view), "ask-about")], [null, null]);
   assert.match(textOf(byId(tree(view), "plan-approval")), /Read plan$/);

@@ -1931,7 +1931,9 @@ export default class SwarmStudio extends View {
       .child(div().flex_none().child(picker))
       .child(h_flex().flex_1().min_w(0).justify_end().child(bar(this.widthPt < HEAD_WIDE && (asks.length || cur.kind === "who") ? "" : model.summary)))
       .children(asks.length ? [this.renderAskAbout(st, p, asks)] : [])
-      .children(cur.kind === "who" ? [this.goPill(p, { id: "open-diagram", label: this.drawing ? "Drawing…" : "Diagram", plain: true, off: Boolean(this.drawing) }, false, (cx) => this.openDiagram(st, cx))] : []);
+      .children(cur.kind === "who" ? [quietButton({ div }, "open-diagram", base.Button.new("open-diagram").tab_index(0).accessibility_label("Show the diagram").h(28).px(6).flex().items_center().rounded(8)
+        .border_1().border_color(NONE).focus((s) => s.border_color(p.accent)).text_size(12).font_medium().text_color(p.muted).opacity(this.drawing ? 0.45 : 1)
+        .hover((h) => h.bg(p.raised).text_color(p.fg)).child(this.drawing ? "Drawing…" : "Diagram"), (cx) => this.openDiagram(st, cx)).flex_none()] : []);
   }
 
   /** "Ask about": the parts of the plan as a list, for who cannot or will not mark words. */
@@ -1994,18 +1996,20 @@ export default class SwarmStudio extends View {
       .child(h_flex().w_full().gap(4).items_start()
         .child(image(`mods/swarm/assets/icons/${providerMeta(c.maker).id}.svg`).size(14).mt(1).flex_none())
         .child(div().flex_1().min_w(0).font_medium().text_color(p.fg).child(c.model)))
-      .children(c.effort ? [div().pl(18).text_color(p.soft).child(c.effort)] : [])
-      .children(c.waits.map((w) => div().pt(2).text_color(p.blocked).child(w)));
+      .children(c.effort ? [div().pl(18).text_size(11.5).text_color(p.soft).child(c.effort)] : []);
     const side = (cells) => v_flex().w(75).flex_none().gap(6).children(cells.length ? cells.map(cell) : [div().text_color(p.soft).child("\u2013")]);
-    const line = (id) => h_flex().id(id).w_full().py(7).gap(8).items_start().text_size(11.5).line_height("16px");
-    return v_flex().id("who-table").w_full().px(14).pt(2).pb(18)
-      .child(div().pb(8).text_size(12).line_height("17px").text_color(p.soft).child("Which agent does each step, its model, and how hard it thinks."))
-      .child(line("who-head").text_color(p.muted).child(div().flex_1().min_w(0).child("Step")).children(["Builds it", "Checks it"].map((t) => div().w(75).flex_none().child(t))))
+    const line = (id) => h_flex().id(id).w_full().gap(8).items_start();
+    // A switch that waits is a whole sentence: it stands under its row, with the column it is about.
+    const waits = (r) => [["Builds it", r.builds], ["Checks it", r.checks]].flatMap(([column, cells]) => cells.flatMap((c) => c.waits.map((w) => h_flex().w_full().pl(18).pt(3).gap(8).items_start().text_size(11.5)
+      .child(div().flex_none().text_color(p.muted).child(column)).child(div().flex_1().min_w(0).text_color("#ffc9a3").child(w)))));
+    return v_flex().id("who-table").w_full().px(14).pt(2).pb(18).text_size(12).line_height("17px")
+      .child(div().pb(8).text_color(p.soft).child("Which agent does each step, its model, and how hard it thinks."))
+      .child(line("who-head").pt(4).pb(6).border_b(1).border_color(p.edge).text_size(11.5).text_color(p.soft).child(div().flex_1().min_w(0).child("Step")).children(["Builds it", "Checks it"].map((t) => div().w(75).flex_none().child(t))))
       .children(rows.map((r, i) => (r.group
-        ? div().id(`who-group-${i}`).pt(12).pb(2).text_size(11.5).font_semibold().text_color(p.soft).child(r.group)
-        : line(`who-row-${i}`).border_t(1).border_color(p.border)
+        ? div().id(`who-group-${i}`).pt(12).pb(2).text_size(11.5).font_medium().text_color(p.soft).child(r.group)
+        : v_flex().id(`who-row-${i}`).w_full().py(7).border_b(1).border_color(p.border).child(line(`who-line-${i}`)
           .child(h_flex().flex_1().min_w(0).items_start().children(r.id === null ? [] : [div().w(18).flex_none().text_color(p.muted).child(r.id)]).child(div().flex_1().min_w(0).text_color(p.fg).child(r.name)))
-          .child(side(r.builds)).child(side(r.checks)))));
+          .child(side(r.builds)).child(side(r.checks))).children(waits(r)))));
   }
 
   /** A design in the stage, approved or asked about: its frozen snapshot (or a plain placeholder), the day, board and version, Open in Atelier. */
