@@ -404,6 +404,27 @@ test("the Plan tab shows the report, and the design that waits, and the plan is 
   assert.ok(pictures.includes("data/herdr-swarm/q1/asked/7.png"), "the picture they are asked about");
 });
 
+test("a refused Approve shows on its own quest only", async () => {
+  const other = waiting();
+  other.selected.swarmId = "q2";
+  const view = await open(waiting(), { text: "# Plan" });
+  await look(view);
+  reply = (a) => (a[0] === "approve" ? { code: 1, stdout: JSON.stringify({ ok: false, error: "Another plan is newer" }), stderr: "" } : null);
+  await press(view, "approve-run");
+  reply = null;
+  assert.match(lineOf(view.render(cx)), /^The plan was not approved Another plan is newer /);
+  await poll(view, other);
+  assert.doesNotMatch(lineOf(view.render(cx)), /not approved|Another plan is newer/, "nobody tried to approve this one");
+  const building = quest();
+  building.selected.swarmId = "q3";
+  await poll(view, building);
+  view.render(cx);
+  await poll(view, waiting());
+  assert.match(lineOf(view.render(cx)), /^The plan was not approved Another plan is newer /, "back on its own quest it still says why");
+  await poll(view, waiting(), "# Plan 2");
+  assert.match(lineOf(view.render(cx)), /^The plan was not approved The plan was updated Another plan is newer /, "and beside the newer plan, which is what it speaks of");
+});
+
 test("Approve design sends the person's own yes to that question, once, after its second", async () => {
   const view = await open(design());
   await press(view, "approve-design");

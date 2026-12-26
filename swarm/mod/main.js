@@ -139,7 +139,7 @@ export default class SwarmStudio extends View {
     this.confirmKill = null;
     this.stopAsk = null; // the engine's refusal to stop an agent with unsaved work, while the person reads it
     this.busyAction = null;
-    this.approveError = null;
+    this.approveError = null; // { of: quest, text }: why the last Approve was refused; it stays beside the newer plan that it speaks of
     this.planNote = false; // "The plan was updated" shows by the Approve button
     this.onScreen = {}; // per place ("wait", "ask"): what its buttons mean on the screen, and since when (restOn)
     this.restDrawn = 0; // when a button that was drawn resting has rested: draw it again then
@@ -1404,7 +1404,7 @@ export default class SwarmStudio extends View {
     const w = st.waits, id = st.swarmId;
     if (!w) return null;
     const failed = w.kind === "report" ? this.closeFailed(id) : null;
-    const said = failed?.text ?? { plan: this.approveError, design: this.designError?.of === `${id}|${w.design?.question}` ? this.designError.text : null }[w.kind];
+    const said = failed?.text ?? { plan: this.approveError?.of === id ? this.approveError.text : null, design: this.designError?.of === `${id}|${w.design?.question}` ? this.designError.text : null }[w.kind];
     const there = this.viewMode === "plan" && this.openDoc(st) === w.kind, hidden = there && stageHidden(this.chatBoxes, id);
     const words = waitWords(w, {
       open: there && !hidden, hidden, team: st.smallJob ? "coordinator" : "Council",
@@ -1450,7 +1450,7 @@ export default class SwarmStudio extends View {
     this.approveError = null;
     this.planNote = false;
     this.runSwarmArgs(["approve", st.swarmId, ...(sha ? ["--sha", sha] : [])], "Approve plan", cx, () => notify({ title: "Plan approved", body: "The coordinator is starting the writers.", level: "success" }),
-      (msg) => { this.approveError = String(msg).split("\n")[0]; });
+      (msg) => { this.approveError = { of: st.swarmId, text: String(msg).split("\n")[0] }; });
   }
 
   /** The person's own yes to the question about this design: the coordinator then saves exactly what they were shown. */
@@ -1479,7 +1479,7 @@ export default class SwarmStudio extends View {
 
   /** What waits for the person: a plan, a design or the report, on every tab. Only where it can be read is there a button that decides. */
   renderWaiting(st, p) {
-    if (!st.awaitingApproval) { this.approveError = null; this.planNote = false; }
+    if (!st.awaitingApproval) { if (this.approveError?.of === st.swarmId) this.approveError = null; this.planNote = false; }
     if (this.unsent && !this.composerInput.value().trim()) this.unsent = null;
     const line = this.waitNow(st);
     if (!line) return null;
