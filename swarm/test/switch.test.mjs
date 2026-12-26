@@ -1284,13 +1284,19 @@ test('job: posts to the agent are not held up by the wait', async () => {
   assert.equal(s.ops.length, 0);
 });
 
-test('job: a chat that does not answer is switched as before, and one that just said that a job runs is asked again first', async () => {
+test('job: a chat that does not answer is switched when two minutes are over, and one that just said that a job runs is asked again first', async () => {
   let at = Date.now();
   const s = await working({}, { now: () => at });
   s.jobs('build', null);
   const op = s.hooks['host op'];
   s.hooks['host op'] = (args) => { s.jobs('build', []); return op(args); };
-  assert.equal((await s.switch('build', 'codex', 'default', 'default')).switched.length, 1);
+  assert.equal((await s.switch('build', 'codex', 'default', 'default')).switched.length, 0);
+  at += 60_000;
+  await s.tick();
+  assert.equal(s.ops.length, 0);
+  at += 60_000;
+  await s.tick();
+  assert.equal(s.ops.length, 1);
 
   const t = await working({}, { now: () => at });
   t.jobs('build', [JOB]);
@@ -1546,4 +1552,36 @@ test('job: a post that waits in the queue for an agent is typed at the next look
   updateRun(s.appHome, s.id, (r) => { r.waiting = [{ seq, to: 'build' }]; });
   await s.tick();
   assert.deepEqual([typed(), s.ops.length], [before + 1, 0]);
+});
+
+test('job: a chat that gives no answer at the first look after its turn is not switched to another maker then, whether or not it had reported a job', async () => {
+  for (const reported of [true, false]) {
+    let at = Date.now();
+    const s = await working({}, { now: () => at });
+    if (reported) s.jobs('build', [JOB]);
+    else s.busy('build');
+    await s.switch('build', 'codex', 'default', 'default');
+    s.busy('build');
+    await s.tick();
+    s.jobs('build', null);
+    s.busy('build', false);
+    at += 10 * 60_000;
+    for (let i = 0; i < 2; i++) { await s.tick(); at += 60_000; }
+    assert.deepEqual([s.ops.length, s.lines().length], [0, reported ? 1 : 0], 'nothing is said about a job that nobody saw');
+    s.jobs('build', [JOB]);
+    await s.tick();
+    at += 60 * 60_000;
+    s.jobs('build', null);
+    await s.tick();
+    assert.equal(s.ops.length, 0, 'an answer in between, and the time begins anew');
+    at += 3 * 60_000;
+    await s.tick();
+    assert.equal(s.ops.length, 1, 'a chat that hangs can still be switched');
+  }
+});
+
+test('switch: a chat that gives no answer is switched at once within the same maker, as that ends no job', async () => {
+  const s = await working();
+  s.jobs('build', null);
+  assert.equal((await s.switch('build', 'claude', 'sonnet', 'low')).switched.length, 1);
 });

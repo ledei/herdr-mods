@@ -2386,7 +2386,7 @@ export function createServer({
     const posts = readPosts(appHome, id);
     const found = posts.findLast((p) => p.seq <= w.post && p.verdict?.step === w.step && p.verdict.result === 'NOT VERIFIED');
     const shows = (found?.evidence?.proofs ?? []).filter((p) => p.exit !== 0).map((p) => `- ${p.command} (exit ${p.exit ?? 'unknown'})${p.log ? `, log: ${p.log}` : ''}${p.output ? `\n  ${String(p.output).slice(0, 600)}` : ''}`);
-    const quoted = found ? `\n@${found.from} wrote in #${found.seq} (its words, not your coordinator's):\n${[found.text, ...(shows.length ? ['How to show it:', ...shows] : [])].join('\n').split(/\r\n|[\n\r\u2028\u2029]/).map((l) => `> ${l}`).join('\n')}` : '';
+    const quoted = found ? `\n@${found.from} wrote in #${found.seq} (its words, not your coordinator's):\n${[found.text, ...(shows.length ? ['How to show it:', ...shows] : [])].join('\n').split(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/).map((l) => `> ${l}`).join('\n')}` : '';
     if (w.lane === 'builder') return `Step ${w.step} came back to you: mend what fails and commit.${quoted}`;
     return `Step ${w.step} was mended, and it is merged: test what the main working tree has now, the fault and the rest of the step.${quoted}`;
   }
@@ -3894,7 +3894,9 @@ export function createServer({
       s.waiting = s.waiting.filter((w) => w.name !== name);
       if (!line) return;
       const { planned, provider, model, effort, post, why = '', anyone = false } = line;
-      s.waiting.push({ name, line: planned, to: { provider, model, effort }, post, why, anyone, at: now() });
+      // The same choice still waits for the same: a job that runs, quota, and what was said about both.
+      const { goOn, told, job, jobTold, silent } = waits?.post === post ? waits : {};
+      s.waiting.push({ name, line: planned, to: { provider, model, effort }, post, why, anyone, at: now(), goOn, told, job, jobTold, silent });
     });
   }
 
@@ -4050,7 +4052,7 @@ export function createServer({
         const paused = sq.pausedBy(run.pause, agents.find((a) => a.name === w.name)?.quest ?? null);
         if (paused && !atOnce) return true;
         const { terminal } = resolveRecordTerminal(id, membersData, w.name, terminals);
-        if (!isLiveTerm(live[terminal]) || ['working', 'starting', 'blocked'].includes(live[terminal].status)) { delete w.askAt; delete w.job; return true; }
+        if (!isLiveTerm(live[terminal]) || ['working', 'starting', 'blocked'].includes(live[terminal].status)) { delete w.askAt; delete w.job; delete w.silent; return true; }
         w.tried ??= now(); // from here on posts wait for it, and only for HOLD_MS
         if (w.askAt > now() && !atOnce) return true;
         const finished = finishedWhy(w.name, m, posts, lists, plan);
@@ -4091,7 +4093,7 @@ export function createServer({
         if (is.post === w.post && over()) s.waiting = s.waiting.filter((x) => x !== is);
         else {
           delete is.claim;
-          if (is.post === w.post) Object.assign(is, { askAt: now() + ASK_AGAIN_MS, job: w.job, jobTold: w.jobTold });
+          if (is.post === w.post) Object.assign(is, { askAt: now() + ASK_AGAIN_MS, job: w.job, jobTold: w.jobTold, silent: w.silent });
         }
       });
     } catch {} // the quest was removed meanwhile
@@ -4113,14 +4115,21 @@ export function createServer({
     };
     const chatId = await resolveWorkerChatId(m, hc);
     if (!chatId) return refused('its chat is not known');
+    /** Whether the terminal is still this chat's, asked right before something is written to it: its number may be another chat's now. */
+    const stillIts = async () => {
+      const live = liveMapFrom(await listHcTerminals());
+      const there = chatIdentity({ terminal, live });
+      return !namesAnother({ ...m, chatId }, { ...there, chatId: there.chatId ?? live[terminal]?.labels?.['herdr-chat.chat'] });
+    };
     const [model, effort] = [to.model === 'default' ? null : to.model, ['default', 'none'].includes(to.effort) ? null : to.effort];
     // Asked of the chat and not read in the list: a process that died after its switch wrote nothing down.
     const [before, seen] = await Promise.all([runsNow(chatId), inspectWorker({ ...m, chatId }, hc)]);
     const same = (before.provider ?? m.provider) === to.provider;
-    // Another maker is another program, and what the old one started ends with it. One that said so and now gives no answer may still have it.
-    if (!same && (before.jobs.length || (!before.provider && now() - w.job < HOLD_MS))) {
-      if (!w.jobTold) appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: jobText(name, w, before.jobs), channel: 'system', kind: 'system' });
-      Object.assign(w, { jobTold: true, ...(before.jobs.length ? { job: now() } : {}) });
+    if (before.provider) delete w.silent; else w.silent ??= now();
+    // Another maker is another program, and what the old one started ends with it. A chat that gives no answer may have a job too: it gets a while to say so.
+    if (!same && (before.jobs.length || now() - w.silent < HOLD_MS)) {
+      if (before.jobs.length && !w.jobTold) appendPost(appHome, id, { ts: now(), from: 'coordinator', to: [], text: jobText(name, w, before.jobs), channel: 'system', kind: 'system' });
+      if (before.jobs.length) Object.assign(w, { jobTold: true, job: now() });
       return null;
     }
     delete w.job;
@@ -4137,7 +4146,7 @@ export function createServer({
     }
     // In the same program the switch would undo nothing when only the effort is refused, so that is asked by itself.
     if (same && effort) await host('set_thinking', JSON.stringify({ level: effort }));
-    if (to.provider !== m.provider) await exec('hc', ['label', terminal, `herdr-chat.provider=${to.provider}`], { timeout: 5000, allowFail: true });
+    if (to.provider !== m.provider && await stillIts()) await exec('hc', ['label', terminal, `herdr-chat.provider=${to.provider}`], { timeout: 5000, allowFail: true });
     const runs = await runsNow(chatId);
     const odd = [
       ...(effort && runs.effort !== effort ? [`It runs ${runs.effort ?? 'an effort its chat does not say'}, not ${effort}`] : []),
@@ -4158,7 +4167,7 @@ export function createServer({
     });
     if (!switched) return { name, reason: 'it was stopped meanwhile' };
     watchedSwarms.get(id)?.rateLimitAlerted?.delete(name);
-    if (same && goesOn) await exec('hc', ['send', terminal, 'Continue.'], { timeout: 10000, allowFail: true });
+    if (same && goesOn && await stillIts()) await exec('hc', ['send', terminal, 'Continue.'], { timeout: 10000, allowFail: true });
     return { name, switched };
   }
 
