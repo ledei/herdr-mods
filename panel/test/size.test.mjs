@@ -1021,6 +1021,40 @@ test("only the skill names --asked: the command's help and a refusal do not", as
   assert.doesNotMatch(runCli(["--help"]).out + runCli(["nope"]).err + (await runSize(["wide"], { HERDR_APP_HOME: "/nonexistent", HC_TERMINAL_ID: "t5" })).err, /asked/);
 });
 
+test("a request that was done is not carried out again after a restart, also when the clock was set back", async () => {
+  const w = new World();
+  w.file_({ width: 900, terminal: "t5" }); await w.go(3000);
+  await w.size("back"); await w.go(5000);
+  await w.tick(-600000); // the clock was set back, so both requests are newer than the panel's start
+  const sent = host.runs.length;
+  w.restart({}); await w.go(8000); // and what the shared record had not written yet is lost
+  assert.equal(host.runs.length, sent, "no command is sent");
+});
+
+test("a second change waits while another agent's is on its way", async () => {
+  const w = new World({ copies: 2, late: 1500 });
+  w.file_({ width: 900, terminal: "t5" });
+  for (let i = 0; i < 40 && !host.runs.length; i++) await w.tick();
+  const sent = host.runs.length;
+  assert.ok(sent, "the first is on its way");
+  w.file_({ width: 700, terminal: "t21", asked: true });
+  for (let i = 0; i < 4; i++) await w.tick();
+  assert.equal(host.runs.length, sent);
+});
+
+test("a change waits while the panel has just changed the width itself", async () => {
+  const w = new World({ late: 100 });
+  await w.go(1000);
+  const before = host.runs.length;
+  w.tree.children[1].children[0].children[1].children[0].active = "atelier"; // shown, and its widths not set in the same step
+  await w.tick();
+  const own = host.runs.length;
+  assert.ok(own > before, "the panel sends its own widths");
+  w.file_({ width: 900, terminal: "t5" });
+  await w.tick();
+  assert.equal(host.runs.length, own, "nothing for the agent while they are on their way");
+});
+
 // ---- the request file and the command ----
 
 test("the request: a list of its own, and only its known fields", () => {
